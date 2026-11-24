@@ -2,7 +2,7 @@
 
 所有测试均经 `skills.testing.drive()` 驱动，严格验证"一次阻塞动作对应一次 yield"、
 不伪造完成状态（只要 `in_water` 或 `submerged` 仍为 True 绝不返回 True）、
-只拆软顶（1-3 层且顶部确认为 AIR）与安全抢占即时透传。
+软顶/实心顶板脱困与安全抢占即时透传。
 """
 from __future__ import annotations
 
@@ -46,19 +46,27 @@ class EscapeWorld(GridWorld):
         self.control_requests: list[dict] = []
         self.find_blocks_reply: Optional[dict] = None
         self.on_move: Optional[Callable[[list[float]], None]] = None
+        self.on_equip: Optional[Callable[[], None]] = None
         self.on_dig: Optional[Callable[[list[int]], None]] = None
         self.on_place: Optional[Callable[[str, list[int]], None]] = None
         self.on_use_item: Optional[Callable[[str], None]] = None
         self.on_control: Optional[Callable[[dict], None]] = None
+        self.uncached_blocks: list[tuple[int, int, int]] = []
 
-    def get_block(self, pos) -> dict:
+    def get_block(self, pos, *, use_cache=True) -> dict:
         key = (math.floor(pos[0]), math.floor(pos[1]), math.floor(pos[2]))
+        if not use_cache:
+            self.uncached_blocks.append(key)
         raw = self.blocks.get(key, "air")
+        if raw is None:
+            raise ApiError("not_loaded", "unknown fixture block")
         return dict(raw) if isinstance(raw, dict) else {"name": raw}
 
     def equip(self, item, slot="hand", *, stop_on=None) -> dict:
         res = super().equip(item, slot=slot, stop_on=stop_on)
         self.st["held"] = {"name": item, "count": self.items.get(item, 1)}
+        if self.on_equip is not None:
+            self.on_equip()
         return res
 
     def dig(self, pos, collect=True, *, stop_on=None) -> dict:
@@ -132,6 +140,37 @@ def _basin_blocks(fx: int = 0, fy: int = 64, fz: int = 0, *, depth: int = 1, rad
     return blocks
 
 
+_NO_COVERED_EXIT = "^上浮未完成：实心顶板下无已验证脱险路径$"
+
+
+def _covered_basin(roof="stone", *, open_above=False) -> dict:
+    blocks = _basin_blocks(depth=2, radius=0)
+    blocks[(0, 66, 0)] = roof
+    blocks[(0, 67, 0)] = "air" if open_above else "stone"
+    blocks[(0, 68, 0)] = "air"
+    return blocks
+
+
+def _low_east_shore(blocks: dict) -> None:
+    # 水道下沉一格后才接到 y=62 干岸；初始脚底 y=64 的普通探岸最低只查 y=63。
+    blocks.update({(1, y, 0): "water" for y in range(63, 66)})
+    blocks[(1, 62, 0)] = "stone"
+    blocks.update({(2, y, 0): "air" for y in range(62, 66)})
+    blocks[(2, 61, 0)] = "stone"
+    blocks[(2, 66, 0)] = "stone"
+    blocks[(2, 67, 0)] = "stone"
+    blocks.update({(3, y, 0): "stone" for y in range(61, 68)})
+
+
+def _normal_shore(blocks: dict) -> None:
+    blocks[(0, 63, -3)] = "stone"
+    blocks[(0, 64, -3)] = blocks[(0, 65, -3)] = "air"
+
+
+def _unreachable_shore(_dest) -> None:
+    raise ApiError("path_not_found", "blocked")
+
+
 class TestEscapeWater(unittest.TestCase):
     def setUp(self) -> None:
         reset_all_voxel_caches()
@@ -185,7 +224,7 @@ class TestEscapeWater(unittest.TestCase):
         self.assertEqual([s["pos"] for s in dig_steps], [[0, 64, 0], [0, 65, 0]])
         self.assertEqual(ex.acts[:2], ["dig", "dig"])
 
-    def test_does_not_break_stone_bedrock_or_unconfirmed_air_cover(self) -> None:
+    def test_solid_roof_without_verified_opening_never_blind_swims(self) -> None:
         for roof_case in (
             {(0, 64, 0): "stone", (0, 65, 0): "air"},
             {(0, 64, 0): "bedrock", (0, 65, 0): "air"},
@@ -198,11 +237,177 @@ class TestEscapeWater(unittest.TestCase):
                 world = EscapeWorld(pos=(0.5, 62.0, 0.5), blocks=blocks, in_water=True, submerged=True)
                 ex, state = world.session()
 
-                ok, steps = _drive_result(escape_water_to_shore(ex, state, max_steps=2), ex)
+                with self.assertRaisesRegex(Replan, _NO_COVERED_EXIT):
+                    _drive_result(escape_water_to_shore(ex, state, max_steps=2), ex)
+                self.assertEqual(ex.acts, [])
 
-                self.assertFalse(ok)
-                self.assertNotIn("dig", ex.acts)
-                self.assertTrue(all(s["op"] == "control" for s in steps if s))
+    def test_first_shore_failure_switches_to_connected_lower_shore(self) -> None:
+        blocks = _covered_basin()
+        _low_east_shore(blocks)
+        _normal_shore(blocks)
+        blocks[(0, 63, 3)] = "stone"  # a second ordinary candidate must not win
+        world = EscapeWorld(blocks=blocks, in_water=True, submerged=True)
+        world.on_move = _unreachable_shore
+
+        def observe_pulse(req):
+            self.assertAlmostEqual(req["yaw"], -math.pi / 2)
+            self.assertTrue(req["forward"])
+            self.assertFalse(req.get("jump", False))
+            self.assertLessEqual(req["ms"], 600)
+            if len(world.control_requests) == 1:
+                world.st["pos"] = [1.5, 63.0, 0.5]
+            else:
+                world.st.update(pos=[2.5, 62.0, 0.5], in_water=False, submerged=False)
+
+        world.on_control = observe_pulse
+        ex, state = world.session()
+        ok, steps = _drive_result(escape_water_to_shore(ex, state, max_steps=3), ex)
+
+        self.assertTrue(ok)
+        self.assertEqual(ex.acts, ["move_to", "control", "control"])
+        self.assertEqual(steps[0]["error_code"], "path_not_found")
+
+    def test_rejects_unknown_waterlogged_lava_blocked_and_unsupported_corridors(self) -> None:
+        cases = [
+            ((1, 65, 0), None),
+            ((1, 65, 0), {}),
+            ((1, 65, 0), {"name": "oak_slab", "properties": {"waterlogged": "true"}}),
+            ((1, 65, 0), "lava"),
+            ((1, 65, 0), "stone"),
+            ((1, 62, 0), "air"),
+            ((3, 62, 0), "air"),  # the dry ledge has no safe forward runout
+        ]
+        for cell, block in cases:
+            with self.subTest(cell=cell, block=block):
+                blocks = _covered_basin()
+                _low_east_shore(blocks)
+                blocks[cell] = block
+                world = EscapeWorld(blocks=blocks, in_water=True, submerged=True)
+                ex, state = world.session()
+                with self.assertRaisesRegex(Replan, _NO_COVERED_EXIT):
+                    _drive_result(escape_water_to_shore(ex, state), ex)
+                self.assertEqual(ex.acts, [])
+
+    def test_stone_requires_pick_diggability_and_two_proven_air_cells(self) -> None:
+        for roof, upper, items in (
+            ("stone", "air", {}),
+            ({"name": "stone", "diggable": False}, "air", {"stone_pickaxe": 1}),
+            ("stone", None, {"stone_pickaxe": 1}),
+            ("stone", {"name": "air", "properties": {"waterlogged": True}}, {"stone_pickaxe": 1}),
+            ("stone", "stone", {"stone_pickaxe": 1}),
+            ("stone", "short_grass", {"stone_pickaxe": 1}),
+        ):
+            with self.subTest(roof=roof, upper=upper, items=items):
+                blocks = _covered_basin(roof, open_above=True)
+                blocks[(0, 68, 0)] = upper
+                world = EscapeWorld(blocks=blocks, items=items, in_water=True, submerged=True)
+                ex, state = world.session()
+                with self.assertRaisesRegex(Replan, _NO_COVERED_EXIT):
+                    _drive_result(escape_water_to_shore(ex, state), ex)
+                self.assertEqual(ex.acts, [])
+
+    def test_single_stone_equips_digs_and_pulses_vertically_before_normal_shore(self) -> None:
+        blocks = _covered_basin(open_above=True)
+        blocks[(0, 66, 2)] = "stone"  # only enters ordinary scan after the ascent
+        world = EscapeWorld(blocks=blocks, items={"stone_pickaxe": 1}, in_water=True, submerged=True)
+
+        def observe_pulse(req):
+            self.assertTrue(req["jump"])
+            self.assertFalse(req.get("forward", False))
+            self.assertFalse(req.get("back", False))
+            self.assertLessEqual(req["ms"], 600)
+            world.st.update(pos=[0.5, 65.0, 0.5], submerged=False)
+
+        world.on_control = observe_pulse
+        world.on_move = lambda _: world.st.update(in_water=False)
+        ex, state = world.session()
+        ok, steps = _drive_result(escape_water_to_shore(ex, state, max_steps=4), ex)
+
+        self.assertTrue(ok)
+        self.assertEqual(ex.acts, ["equip", "dig", "control", "move_to"])
+        self.assertEqual(steps[1]["pos"], [0, 66, 0])
+        self.assertNotIn("stone", world.items)
+        self.assertTrue({(0, 66, 0), (0, 67, 0), (0, 68, 0)} <= set(world.uncached_blocks))
+
+    def test_rechecks_dig_after_equipping_and_opening_after_dig(self) -> None:
+        for change in ("column", "held", "stone", "air", "resealed"):
+            with self.subTest(change=change):
+                world = EscapeWorld(
+                    blocks=_covered_basin(open_above=True),
+                    items={"stone_pickaxe": 1}, in_water=True, submerged=True,
+                )
+                def after_equip():
+                    if change == "column":
+                        world.st["pos"] = [-0.5, 64.0, 0.5]
+                    elif change == "held":
+                        world.st["held"] = None
+                    elif change == "stone":
+                        world.blocks[(0, 66, 0)] = "bedrock"
+                    elif change == "air":
+                        world.blocks[(0, 67, 0)] = None
+
+                world.on_equip = after_equip
+                if change == "resealed":
+                    world.on_dig = lambda _: world.blocks.update({(0, 66, 0): "stone"})
+                ex, state = world.session()
+                with self.assertRaisesRegex(Replan, _NO_COVERED_EXIT):
+                    _drive_result(escape_water_to_shore(ex, state), ex)
+                self.assertEqual(ex.acts, ["equip", "dig"] if change == "resealed" else ["equip"])
+
+    def test_sideways_drift_does_not_retry_failed_edge_and_another_route_can_win(self) -> None:
+        blocks = _covered_basin()
+        # Equal-length east/west routes with solid runout backstops; east is considered first.
+        for x in (-1, 1):
+            blocks[(x, 63, 0)] = "stone"
+            for y in (64, 65):
+                blocks[(x, y, 0)] = "air"
+                blocks[(2 * x, y, 0)] = "stone"
+        world = EscapeWorld(blocks=blocks, in_water=True, submerged=True)
+
+        def observe_pulse(req):
+            if len(world.control_requests) == 1:
+                self.assertAlmostEqual(req["yaw"], -math.pi / 2)
+                world.st["pos"] = [0.5, 64.0, 0.7]
+            else:
+                self.assertGreater(req["yaw"], 0)
+                self.assertLess(req["yaw"], math.pi / 2)  # West and back toward the original z center.
+                world.st.update(pos=[-0.5, 64.0, 0.5], in_water=False, submerged=False)
+
+        world.on_move = _unreachable_shore
+        world.on_control = observe_pulse
+        ex, state = world.session()
+        ok, _ = _drive_result(escape_water_to_shore(ex, state, max_steps=3), ex)
+
+        self.assertTrue(ok)
+        self.assertEqual(ex.acts, ["move_to", "control", "control"])
+
+    def test_covered_budget_counts_failed_shore_equip_and_dig(self) -> None:
+        for limit in (1, 2, 3, 4):
+            with self.subTest(limit=limit):
+                blocks = _covered_basin(open_above=True)
+                _normal_shore(blocks)
+                world = EscapeWorld(blocks=blocks, items={"stone_pickaxe": 1}, in_water=True, submerged=True)
+                world.on_move = _unreachable_shore
+                ex, state = world.session()
+                with self.assertRaisesRegex(Replan, _NO_COVERED_EXIT):
+                    _drive_result(escape_water_to_shore(ex, state, max_steps=limit), ex)
+                self.assertEqual(ex.acts, ["move_to", "equip", "dig", "control"][:limit])
+
+    def test_covered_control_preemption_propagates_the_same_exception(self) -> None:
+        for err in (Replan("动作被安全层抢占: escape_lava"), ApiError("interrupted", "stop")):
+            with self.subTest(err=err):
+                blocks = _covered_basin()
+                _low_east_shore(blocks)
+                world = EscapeWorld(blocks=blocks, in_water=True, submerged=True)
+                world.on_control = lambda _: (_ for _ in ()).throw(err)
+                ex, state = world.session()
+                with self.assertRaises(Replan) as raised:
+                    _drive_result(escape_water_to_shore(ex, state), ex)
+                if isinstance(err, Replan):
+                    self.assertIs(raised.exception, err)
+                else:
+                    self.assertIs(raised.exception.__cause__, err)
+                self.assertEqual(ex.acts, ["control"])
 
     def test_confirmed_dry_shore_triggers_bounded_move_to_and_returns_true(self) -> None:
         blocks = {

@@ -7,16 +7,19 @@ from __future__ import annotations
 
 import math
 import time
+from collections import deque
 from collections.abc import Sequence
+from contextlib import closing
 from typing import TYPE_CHECKING, Any, Callable, Generator, Optional
 
 from ..client import ApiError
 from ..runtime import Replan, effective_hostile_flee_dist, has_equipped_armor
 from .base import failure, rec
 from .items import (
-    AIR, NAV_FAIL_CODES, bare, best_pickaxe, is_clear_space, is_safe_solid_floor, pick_placeable, total_placeable,
+    AIR, NAV_FAIL_CODES, PICKAXE_ORDER, bare, best_pickaxe, is_clear_space, is_safe_solid_floor,
+    pick_placeable, total_placeable,
 )
-from .sightline import DIG_EYE_REACH, block_cell, eye_to_block_dist, voxel_line_cells
+from .sightline import DIG_EYE_REACH, block_cell, can_reach_block, eye_to_block_dist, voxel_line_cells
 from .voxel_cache import has_batch_get_blocks, voxel_cache_for
 
 if TYPE_CHECKING:
@@ -25,6 +28,9 @@ if TYPE_CHECKING:
 Cell = tuple[int, int, int]
 PLACE_EYE_REACH: float = DIG_EYE_REACH
 _WATER_BLOCKS = frozenset({"water", "flowing_water", "bubble_column"})
+_COVERED_AIR = AIR - {"void_air"}
+_COVERED_CLEAR = _COVERED_AIR | _WATER_BLOCKS
+_NO_COVERED_EXIT = "上浮未完成：实心顶板下无已验证脱险路径"
 _FLUID_OR_FIRE = _WATER_BLOCKS | {"lava", "flowing_lava", "fire", "soul_fire"}
 _RANGED_HOSTILES = frozenset({"skeleton", "stray", "bogged", "pillager", "parched"})
 _FAST_PURSUERS = frozenset({"spider", "cave_spider", "baby_zombie"})
@@ -79,9 +85,11 @@ def _refresh_status(ex: "Executor", state: "State") -> dict:
     return state.refresh_status(ex.client, max_age_s=0) or {}
 
 
-def _read_block(cache: Any, client: Any, cell: Cell, dim: str) -> Optional[dict]:
+def _read_block(cache: Any, client: Any, cell: Cell, dim: str, *, fresh: bool = False) -> Optional[dict]:
     try:
-        blk = cache.get_block(client, list(cell), dimension=dim)
+        blk = client.get_block(list(cell), use_cache=False) if fresh else cache.get_block(
+            client, list(cell), dimension=dim,
+        )
     except ApiError as err:
         if err.code in ("not_loaded", "not_ready"):
             return None
@@ -154,6 +162,7 @@ def _move_to_bounded(
     rng: float = 1,
     timeout: float = 15.0,
     stop_on: tuple[str, ...] = ("death",),
+    retry_busy: Optional[Callable[[], bool]] = None,
     **fields: Any,
 ) -> Generator[dict, None, bool]:
     # 默认使用 stop_on=("death",)：逃离怪群/岩浆/火焰时挨一下或受灼烧绝不能中途停步；
@@ -169,6 +178,8 @@ def _move_to_bounded(
             code, _ = failure(err)
             if code == "busy" and attempt == 0:
                 yield rec("move_to", pos=target_pos, error_code="busy", **fields)
+                if retry_busy is not None and not retry_busy():
+                    return False
                 stop_fn = getattr(ex, "stop", None)
                 if callable(stop_fn):
                     stop_fn(raise_on_error=False)
@@ -296,8 +307,295 @@ def _find_step_cell(ex: "Executor", st: dict, cache: Any, dim: str, tried_places
     return None
 
 
+def _covered_block_name(blk: Optional[dict]) -> str:
+    if not blk or (blk.get("properties") or {}).get("waterlogged") in (True, "true"):
+        return ""
+    return bare(blk.get("name"))
+
+
+def _covered_floor(blk: Optional[dict]) -> bool:
+    return bool(_covered_block_name(blk)) and is_safe_solid_floor(blk)
+
+
+def _solid_overhead(read: Callable[[Cell], Optional[dict]], feet: Cell) -> Optional[Cell]:
+    x, y, z = feet
+    for top in range(y + 1, y + 5):
+        cell = (x, top, z)
+        blk = read(cell)
+        if _covered_block_name(blk) in _COVERED_CLEAR:
+            continue
+        # Passable cover, hazards, and missing observations do not prove a solid roof.
+        return cell if _is_solid_wall_block(blk) and is_safe_solid_floor(blk) else None
+    return None
+
+
+def _covered_breathing(read: Callable[[Cell], Optional[dict]], feet: Cell) -> bool:
+    x, y, z = feet
+    return (
+        _covered_block_name(read(feet)) in _COVERED_CLEAR
+        and _covered_block_name(read((x, y + 1, z))) in _COVERED_AIR
+        and _covered_block_name(read((x, y + 2, z))) in _COVERED_AIR
+    )
+
+
+def _covered_water_floor(read: Callable[[Cell], Optional[dict]], cell: Cell) -> bool:
+    x, y, z = cell
+    for below in range(y - 1, y - 4, -1):
+        block = read((x, below, z))
+        if _covered_floor(block):
+            return True
+        if _covered_block_name(block) not in _WATER_BLOCKS:
+            break
+    return False
+
+
+def _in_covered_bounds(cell: Cell, origin: Cell) -> bool:
+    x, y, z = cell
+    ox, oy, oz = origin
+    return max(abs(x - ox), abs(z - oz)) <= 4 and oy - 3 <= y <= oy + 2
+
+
+def _covered_edge(
+    read: Callable[[Cell], Optional[dict]], start: Cell, target: Cell, *, headroom: int = 1,
+) -> bool:
+    x, y, z = start
+    tx, ty, tz = target
+    if _covered_block_name(read(start)) not in _WATER_BLOCKS or not _covered_water_floor(read, start):
+        return False
+    if any(_covered_block_name(read((x, top, z))) not in _COVERED_CLEAR
+           for top in range(y + 1, y + headroom + 1)):
+        return False
+    head_y = max(y, ty) + headroom
+    # A drop crosses into the *upper* part of the receiving column first.
+    if any(_covered_block_name(read((tx, top, tz))) not in _COVERED_CLEAR
+           for top in range(ty, head_y + 1)):
+        return False
+    if _covered_block_name(read(target)) in _WATER_BLOCKS:
+        # No unsupported plunge into an unobserved water column.
+        return _covered_water_floor(read, target)
+    if (tx, tz) == (x, z) or not _covered_floor(read((tx, ty - 1, tz))):
+        return False
+    if _covered_block_name(read((tx, ty + 1, tz))) not in _COVERED_AIR:
+        return False
+    # A dry landing must have supported runout or a solid backstop. A timed
+    # keypress cannot promise to stop before an unobserved or unsupported edge.
+    rx, rz = 2 * tx - x, 2 * tz - z
+    forward = [read((rx, top, rz)) for top in range(ty, head_y + 1)]
+    if all(_covered_floor(blk) for blk in forward):
+        return True
+    return all(_covered_block_name(blk) in _COVERED_CLEAR for blk in forward) and _covered_floor(
+        read((rx, ty - 1, rz))
+    )
+
+
+def _find_covered_water_exit(
+    ex: "Executor", st: dict, cache: Any, dim: str, *,
+    origin: Optional[Cell] = None, excluded: Optional[set[tuple[Cell, Cell]]] = None,
+) -> Optional[Cell]:
+    """Return only the first edge of a shortest observed water route."""
+    pos = _valid_vec3(st.get("pos"))
+    if pos is None:
+        return None
+    start = block_cell(pos)
+    origin = start if origin is None else origin
+    if not _in_covered_bounds(start, origin):
+        return None
+    observed: dict[Cell, Optional[dict]] = {}
+
+    def read(cell: Cell) -> Optional[dict]:
+        if cell not in observed:
+            observed[cell] = _read_block(cache, ex.client, cell, dim)
+        return observed[cell]
+
+    queue = deque([(start, start)])
+    seen = {start}
+    while queue:
+        cell, first = queue.popleft()
+        x, y, z = cell
+        headroom = math.floor(pos[1] + 1.8) - y if cell == start else 1
+        neighbors = [(x + dx, y + dy, z + dz) for dx, dz in _CARDINALS for dy in (0, -1)]
+        neighbors.append((x, y + 1, z))
+        for target in neighbors:
+            if target in seen or not _in_covered_bounds(target, origin) or (excluded and (cell, target) in excluded):
+                continue
+            if not _covered_edge(read, cell, target, headroom=headroom):
+                continue
+            first_step = target if cell == start else first
+            if _covered_block_name(read(target)) in _COVERED_AIR:
+                if _is_dry_standable(cache, ex.client, target, dim):
+                    return first_step
+                continue
+            if _covered_breathing(read, target):
+                return first_step
+            seen.add(target)
+            queue.append((target, first_step))
+    return None
+
+
+def _escape_covered_water(
+    ex: "Executor", state: "State", st: dict, cache: Any, dim: str, steps_left: int, stone_attempted: bool,
+) -> Generator[dict, None, tuple[dict, int, bool]]:
+    observations: dict[Cell, Optional[dict]] = {}
+
+    def fresh(cell: Cell) -> Optional[dict]:
+        if cell not in observations:
+            observations[cell] = _read_block(cache, ex.client, cell, dim, fresh=True)
+        return observations[cell]
+
+    def emerged() -> bool:
+        if st.get("submerged"):
+            return False
+        if not st.get("in_water"):
+            return True
+        pos = _valid_vec3(st.get("pos"))
+        return pos is not None and _covered_breathing(fresh, block_cell(pos))
+
+    pos = _valid_vec3(st.get("pos"))
+    if pos is None or str(st.get("dimension") or "overworld") != dim:
+        raise Replan(_NO_COVERED_EXIT)
+    if emerged():
+        return st, steps_left, stone_attempted
+    origin = block_cell(pos)
+    excluded: set[tuple[Cell, Cell]] = set()
+    while steps_left > 0 and str(st.get("dimension") or "overworld") == dim:
+        pos = _valid_vec3(st.get("pos"))
+        if pos is None:
+            break
+        start = block_cell(pos)
+        target = _find_covered_water_exit(ex, st, cache, dim, origin=origin, excluded=excluded)
+        if target is None:
+            break
+        vertical = (start[0], start[2]) == (target[0], target[2])
+        dx, dz = target[0] + 0.5 - pos[0], target[2] + 0.5 - pos[2]
+        length = math.hypot(dx, dz)
+        # Stay within the verified columns, including the player's 0.3-block half width.
+        axes = (0, 2) if vertical else ((2,) if start[0] != target[0] else (0,))
+        if (any(not start[i] + 0.3 <= pos[i] <= start[i] + 0.7 for i in axes)
+                or not _covered_edge(fresh, start, target, headroom=math.floor(pos[1] + 1.8) - start[1])):
+            excluded.add((start, target))
+            continue
+        steps_left -= 1
+        if vertical:
+            ok, code = yield from _control_step(ex, jump=True, ms=350)
+        else:
+            # No jump or assumed dive. For a low transfer, leave the verified
+            # ledge in the receiving column and measure where the pulse actually went.
+            ok, code = yield from _control_step(
+                ex, forward=True, yaw=math.atan2(-dx, -dz), ms=min(350, max(100, int(250 * length))),
+            )
+        st = _refresh_status(ex, state)
+        observations.clear()
+        if str(st.get("dimension") or "overworld") != dim:
+            raise Replan(_NO_COVERED_EXIT)
+        after = _valid_vec3(st.get("pos"))
+        # Check the full cells before projecting progress, including the two levels of a drop.
+        if after is not None and block_cell(after) in (start, target):
+            progress = after[1] - pos[1] if vertical else (
+                ((after[0] - pos[0]) * dx + (after[2] - pos[2]) * dz) / length
+            )
+        else:
+            progress = 0.0
+        directed = ok and progress >= 0.08
+        if not directed:
+            excluded.add((start, target))
+        if not st.get("submerged") and (not st.get("in_water") or (directed and emerged())):
+            return st, steps_left, stone_attempted
+        if code == "unsupported_api":
+            raise Replan(_NO_COVERED_EXIT)
+
+    if not steps_left or stone_attempted or not st.get("submerged") or str(st.get("dimension") or "overworld") != dim:
+        raise Replan(_NO_COVERED_EXIT)
+    pos = _valid_vec3(st.get("pos"))
+    if pos is None:
+        raise Replan(_NO_COVERED_EXIT)
+    feet = block_cell(pos)
+    if not _in_covered_bounds(feet, origin):
+        raise Replan(_NO_COVERED_EXIT)
+    target = _solid_overhead(fresh, feet)
+    if target is None:
+        raise Replan(_NO_COVERED_EXIT)
+    tx, ty, tz = target
+    upper = ((tx, ty + 1, tz), (tx, ty + 2, tz))
+
+    def checked_stone() -> bool:
+        pos_now = _valid_vec3(st.get("pos"))
+        if pos_now is None:
+            return False
+        fx, fy, fz = block_cell(pos_now)
+        if ((fx, fz) != (tx, tz) or not fy < ty <= fy + 4 or not _in_covered_bounds((fx, fy, fz), origin)
+                or not (tx + 0.3 <= pos_now[0] <= tx + 0.7 and tz + 0.3 <= pos_now[2] <= tz + 0.7)
+                or _covered_block_name(fresh((fx, fy, fz))) not in _WATER_BLOCKS):
+            return False
+        blocks = {(tx, y, tz): fresh((tx, y, tz)) or {} for y in range(fy + 1, ty + 3)}
+        return (
+            _covered_block_name(blocks[target]) == "stone"
+            and blocks[target].get("diggable") is not False
+            and all(_covered_block_name(blocks[cell]) in _COVERED_AIR for cell in upper)
+            and all(_covered_block_name(blocks[(tx, y, tz)]) in _COVERED_CLEAR for y in range(fy + 1, ty))
+            and can_reach_block(
+                ex, st, target, passable=_COVERED_CLEAR, reject_waterlogged=True, face_fallback=False, cache=blocks,
+            )
+        )
+
+    if not checked_stone():
+        raise Replan(_NO_COVERED_EXIT)
+    held = bare((st.get("held") or {}).get("name"))
+    if held not in PICKAXE_ORDER:
+        state.refresh_inventory(ex.client)
+        pick = best_pickaxe(state)
+        if pick is None:
+            raise Replan(_NO_COVERED_EXIT)
+        steps_left -= 1
+        equipped = yield from _exec_step("equip", lambda: ex.equip(pick, "hand"), item=pick, slot="hand")
+        st = _refresh_status(ex, state)
+        observations.clear()
+        if str(st.get("dimension") or "overworld") != dim:
+            raise Replan(_NO_COVERED_EXIT)
+        if emerged():
+            return st, steps_left, True
+        if (not equipped or not steps_left or not st.get("submerged")
+                or bare((st.get("held") or {}).get("name")) not in PICKAXE_ORDER or not checked_stone()):
+            raise Replan(_NO_COVERED_EXIT)
+
+    steps_left -= 1
+    dig_pos = list(target)
+    dug = yield from _exec_step(
+        "dig", lambda: ex.dig(dig_pos, collect=False, stop_on=("death",)),
+        on_ok=lambda: cache.invalidate(target, dimension=dim), pos=dig_pos,
+    )
+    st = _refresh_status(ex, state)
+    observations.clear()
+    if not dug or str(st.get("dimension") or "overworld") != dim:
+        raise Replan(_NO_COVERED_EXIT)
+    while True:
+        if emerged():
+            return st, steps_left, True
+        pos = _valid_vec3(st.get("pos"))
+        if not steps_left or pos is None:
+            break
+        fx, fy, fz = block_cell(pos)
+        if (fx, fz) != (tx, tz) or fy > ty or not (
+            tx + 0.3 <= pos[0] <= tx + 0.7 and tz + 0.3 <= pos[2] <= tz + 0.7
+        ):
+            break
+        if not all(_covered_block_name(fresh((tx, y, tz))) in _COVERED_CLEAR for y in range(fy, ty + 1)):
+            break
+        if not all(_covered_block_name(fresh(cell)) in _COVERED_AIR for cell in upper):
+            break
+        steps_left -= 1
+        ok, _ = yield from _control_step(ex, jump=True, ms=400)
+        st = _refresh_status(ex, state)
+        observations.clear()
+        after = _valid_vec3(st.get("pos"))
+        if not ok or after is None or after[1] - pos[1] < 0.08 or (
+            str(st.get("dimension") or "overworld") != dim or (math.floor(after[0]), math.floor(after[2])) != (tx, tz)
+        ):
+            break
+    raise Replan(_NO_COVERED_EXIT)
+
+
 def escape_water_to_shore(ex: "Executor", state: "State", *, max_steps: int = 10) -> Generator[dict, None, bool]:
-    """水中/水下受困脱困：软顶破拆 -> 确认干岸移动 -> 浅盆垫脚 -> 主动上浮游泳；遇敌怪时改短超时避敌登岸或切入水中逃敌。"""
+    """脱困：优先软顶、干岸和垫脚；实心顶下只走已验证的局部路线。"""
     st = _refresh_status(ex, state)
     if not st.get("in_water") and not st.get("submerged"):
         return True
@@ -305,8 +603,17 @@ def escape_water_to_shore(ex: "Executor", state: "State", *, max_steps: int = 10
     cache = voxel_cache_for(state)
     tried_shores, tried_digs, tried_places = set(), set(), set()
     swim_idx, control_unsupported, shore_fails = 0, False, 0
+    steps_left = max(0, int(max_steps))
+    stone_attempted = False
 
-    for _ in range(max(0, int(max_steps))):
+    def under_solid_roof() -> bool:
+        pos = _valid_vec3(st.get("pos"))
+        return bool(st.get("submerged") and pos is not None and _solid_overhead(
+            lambda cell: _read_block(cache, ex.client, cell, dim), block_cell(pos),
+        ))
+
+    while steps_left > 0:
+        steps_left -= 1
         dim = str(st.get("dimension") or "overworld")
         nh_cur = st.get("nearest_hostile") if isinstance(st.get("nearest_hostile"), dict) else None
         nh_name = bare(nh_cur.get("name")).strip().lower() if nh_cur else ""
@@ -320,7 +627,14 @@ def escape_water_to_shore(ex: "Executor", state: "State", *, max_steps: int = 10
         if under_hostile_fire and not st.get("submerged") and (
             isinstance(recent_hurt, dict) or (nh_cur is not None and nh_dist < flee_thresh)
         ):
-            return (yield from _flee_hostile(ex, state))
+            with closing(_flee_hostile(ex, state)) as flee:
+                for _ in range(steps_left + 1):
+                    try:
+                        yield next(flee)
+                    except StopIteration:
+                        break
+                    st = _refresh_status(ex, state)
+            return not st.get("in_water") and not st.get("submerged")
         if (dig_cell := _find_soft_overhang(ex, st, cache, dim, tried_digs)) is not None:
             tried_digs.add(dig_cell)
             dig_pos = list(dig_cell)
@@ -349,77 +663,93 @@ def escape_water_to_shore(ex: "Executor", state: "State", *, max_steps: int = 10
                 if shore is None:
                     shore = _find_dry_shore(ex, st, cache, dim, tried_shores)
             shore_climbable = shore is not None and (cur_fy is None or shore[1] <= cur_fy + 1)
-            if shore_climbable and shore is not None:
+            step_cell = soft_dig = None
+            if not shore_climbable:
+                state.refresh_inventory(ex.client)
+                if total_placeable(state) >= 1:
+                    step_cell = _find_step_cell(ex, st, cache, dim, tried_places)
+                if step_cell is None:
+                    soft_dig = _find_soft_bank_dig_cell(ex, st, cache, dim, tried_digs)
+            if step_cell is not None:
+                tried_places.add(step_cell)
+                step_pos = list(step_cell)
+                block = pick_placeable(state)
+                yield from _exec_step(
+                    "place",
+                    lambda: ex.place(block, pos=step_pos),
+                    on_ok=lambda: cache.invalidate(step_pos, dimension=dim),
+                    item=block,
+                    pos=step_pos,
+                )
+            elif soft_dig is not None:
+                # 2 格高松软土岸：先快挖一格登岸台阶，避免无效寻路。
+                tried_digs.add(soft_dig)
+                dig_pos = list(soft_dig)
+                yield from _exec_step(
+                    "dig",
+                    lambda: ex.dig(dig_pos),
+                    on_ok=lambda: cache.invalidate(dig_pos, dimension=dim),
+                    pos=dig_pos,
+                )
+            elif shore is not None:
                 tried_shores.add(shore)
-                shore_timeout = 2.2 if under_hostile_fire else 5.0
+                covered = under_solid_roof()
+
+                def retry_busy() -> bool:
+                    nonlocal st, steps_left
+                    st = _refresh_status(ex, state)
+                    if (not steps_left or covered or (not st.get("in_water") and not st.get("submerged"))
+                            or str(st.get("dimension") or "overworld") != dim or under_solid_roof()):
+                        return False
+                    steps_left -= 1
+                    return True
+
                 moved_shore = yield from _move_to_bounded(
                     ex,
                     [shore[0] + 0.5, float(shore[1]), shore[2] + 0.5],
                     rng=1,
-                    timeout=shore_timeout,
+                    timeout=2.2 if under_hostile_fire else (5.0 if shore_climbable else 4.0),
                     stop_on=("hurt", "death"),
+                    retry_busy=retry_busy,
                 )
+                st = _refresh_status(ex, state)
+                if not st.get("in_water") and not st.get("submerged"):
+                    return True
+                if not moved_shore and str(st.get("dimension") or "overworld") == dim and (covered or under_solid_roof()):
+                    st, steps_left, stone_attempted = yield from _escape_covered_water(
+                        ex, state, st, cache, dim, steps_left, stone_attempted,
+                    )
+                    if not st.get("in_water") and not st.get("submerged"):
+                        return True
                 shore_fails = 0 if moved_shore else (shore_fails + 1)
+                continue
+            elif under_solid_roof():
+                st, steps_left, stone_attempted = yield from _escape_covered_water(
+                    ex, state, st, cache, dim, steps_left + 1, stone_attempted,
+                )
+                if not st.get("in_water") and not st.get("submerged"):
+                    return True
+                continue
+            elif control_unsupported:
+                break
             else:
-                state.refresh_inventory(ex.client)
-                step_cell = _find_step_cell(ex, st, cache, dim, tried_places) if total_placeable(state) >= 1 else None
-                if step_cell is not None:
-                    tried_places.add(step_cell)
-                    step_pos = list(step_cell)
-                    block = pick_placeable(state)
-                    yield from _exec_step(
-                        "place",
-                        lambda: ex.place(block, pos=step_pos),
-                        on_ok=lambda: cache.invalidate(step_pos, dimension=dim),
-                        item=block,
-                        pos=step_pos,
-                    )
-                elif (soft_dig := _find_soft_bank_dig_cell(ex, st, cache, dim, tried_digs)) is not None:
-                    # 2 格高泥土/草水坑且无垫脚方块时，先快挖 1 格紧邻松软土岸开出 1 格登岸台阶，严禁干等 15s 寻路超时
-                    tried_digs.add(soft_dig)
-                    dig_pos = list(soft_dig)
-                    yield from _exec_step(
-                        "dig",
-                        lambda dp=dig_pos: ex.dig(dp),
-                        on_ok=lambda dp=dig_pos: cache.invalidate(dp, dimension=dim),
-                        pos=dig_pos,
-                    )
-                elif shore is not None:
-                    tried_shores.add(shore)
-                    shore_timeout = 2.2 if under_hostile_fire else 4.0
-                    moved_hi = yield from _move_to_bounded(
-                        ex,
-                        [shore[0] + 0.5, float(shore[1]), shore[2] + 0.5],
-                        rng=1,
-                        timeout=shore_timeout,
-                        stop_on=("hurt", "death"),
-                    )
-                    shore_fails = 0 if moved_hi else (shore_fails + 1)
-                elif control_unsupported:
-                    break
-                else:
-                    before_pos = _valid_vec3(st.get("pos"))
-                    nh = st.get("nearest_hostile") if isinstance(st.get("nearest_hostile"), dict) else None
-                    hp = _valid_vec3(nh.get("pos")) if nh else None
-                    yaw_offset = _SWIM_YAWS[swim_idx % len(_SWIM_YAWS)]
-                    if before_pos is not None and hp is not None and math.hypot(before_pos[0] - hp[0], before_pos[2] - hp[2]) <= 16.0:
-                        ux, uz = before_pos[0] - hp[0], before_pos[2] - hp[2]
-                        yaw = (math.atan2(-ux, -uz) + yaw_offset) if math.hypot(ux, uz) > 1e-4 else yaw_offset
-                    else:
-                        yaw = yaw_offset
-                    ok, err_code = yield from _control_step(ex, forward=True, jump=True, yaw=yaw, ms=600)
-                    if not ok and err_code == "unsupported_api":
-                        control_unsupported = True
-                    else:
-                        st = _refresh_status(ex, state)
-                        after_pos = _valid_vec3(st.get("pos"))
-                        moved_xz = math.hypot(after_pos[0] - before_pos[0], after_pos[2] - before_pos[2]) if (before_pos and after_pos) else 0.0
-                        if not ok or moved_xz < 0.4:
-                            swim_idx += 1
-                        if not st.get("in_water") and not st.get("submerged"):
-                            return True
-                        continue
-
+                hp = _valid_vec3(nh_cur.get("pos")) if nh_cur else None
+                yaw = _SWIM_YAWS[swim_idx % len(_SWIM_YAWS)]
+                if p_cur is not None and hp is not None:
+                    ux, uz = p_cur[0] - hp[0], p_cur[2] - hp[2]
+                    if 1e-4 < math.hypot(ux, uz) <= 16.0:
+                        yaw += math.atan2(-ux, -uz)
+                ok, err_code = yield from _control_step(ex, forward=True, jump=True, yaw=yaw, ms=600)
+                st = _refresh_status(ex, state)
+                after_pos = _valid_vec3(st.get("pos"))
+                moved_xz = math.hypot(after_pos[0] - p_cur[0], after_pos[2] - p_cur[2]) if (p_cur and after_pos) else 0.0
+                if not ok and err_code == "unsupported_api":
+                    control_unsupported = True
+                elif not ok or moved_xz < 0.4:
+                    swim_idx += 1
+                if not st.get("in_water") and not st.get("submerged"):
+                    return True
+                continue
         st = _refresh_status(ex, state)
         if not st.get("in_water") and not st.get("submerged"):
             return True
