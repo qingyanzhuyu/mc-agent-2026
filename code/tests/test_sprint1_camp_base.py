@@ -789,6 +789,20 @@ class ManageCampChestSkillTests(unittest.TestCase):
         self.assertEqual(world_b.blocks.get(tuple(camp_b["chest"])), "chest")
         self.assertEqual(world_b.blocks.get(tuple(camp_b["crafting_table"])), "crafting_table")
 
+    def test_setup_clears_ground_cover_at_the_chest_placement_cell(self):
+        blocks = self._flat_floor(-2, 2, -2, 2)
+        blocks.update({(x, y + 1, z): "short_grass" for x, y, z in tuple(blocks)})
+        world = CampGridWorld(blocks=blocks, items={"chest": 1})
+        ex, state = world.session()
+        skill = make("manage_camp_chest", {"mode": "setup"})
+
+        steps = drive(skill, ex, state)
+
+        self.assertEqual([s["op"] for s in steps], ["dig", "place"])
+        chest = memo_for(state).get_camp()["chest"]
+        self.assertEqual(steps[0]["pos"], chest)
+        self.assertEqual(world.blocks[tuple(chest)], "chest")
+
     def test_deposit_end_to_end_preserves_carry_quotas_and_syncs_memo(self):
         blocks = {**self._flat_floor(), (8, 64, 0): "chest"}
         initial_items = {
