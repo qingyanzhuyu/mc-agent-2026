@@ -478,7 +478,7 @@ class Phase1MineReturnShelterDeathTests(unittest.TestCase):
         self.assertEqual(camp["pos"], [10, 67, 0])
         self.assertGreaterEqual(int(camp["shelter_tier"]), 1)
 
-    def test_shelter_site_stops_at_nearby_two_edit_hill_before_searching_rings(self) -> None:
+    def test_shelter_site_prefers_flat_first_ring_over_two_edit_priority_site(self) -> None:
         blocks = {(x, y, z): "dirt" for x in range(-2, 3) for z in range(-2, 3) for y in (62, 63)}
         del blocks[(-2, 63, -2)]  # pad at a sampled corner
         blocks[(0, 64, 1)] = "dirt"  # trim outside the coarse sample
@@ -488,9 +488,9 @@ class Phase1MineReturnShelterDeathTests(unittest.TestCase):
 
         center = select_shelter_center(ex, state, "overworld")
 
-        self.assertEqual(center, (0, 64, 0))
-        self.assertTrue(all(abs(x) <= 2 and abs(z) <= 2 for x, _, z in world.block_reads))
-        self.assertEqual(evaluate_shelter_site(ex, *center)["edit_cost"], 2)
+        self.assertEqual(center, (10, 64, 0))
+        self.assertNotIn((18, 63, 0), world.block_reads)
+        self.assertEqual(evaluate_shelter_site(ex, *center)["edit_cost"], 0)
 
     def test_shelter_site_rejects_fluid_in_sampled_and_unsampled_columns(self) -> None:
         for water_pos in ((-2, 64, -2), (1, 64, 1)):
