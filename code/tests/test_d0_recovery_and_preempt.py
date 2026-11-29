@@ -6,13 +6,14 @@ import json
 import threading
 import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Callable
 from unittest import mock
 
 import requests
 
-from mcagent.client import CODE_CLASS, REPLAN, Client, Config
-from mcagent.runtime import Executor, Replan, SafetyMonitor, State
+from mcagent.client import CODE_CLASS, REPLAN, ApiError, Client, Config
+from mcagent.runtime import Executor, Replan, RuntimeConfig, SafetyMonitor, State
 from mcagent.skills.base import failure
 
 
@@ -441,6 +442,45 @@ class ServerTimeoutNonIdempotentTests(unittest.TestCase):
         self.assertNotIn("inventory", self.calls)
         self.assertNotIn("status", self.calls)
 
+    def test_move_to_default_budget_uses_distance_and_normalizes_read_timeout(self) -> None:
+        def handler(method: str, url: str, headers: dict, body: Any) -> FakeResponse:
+            if url.endswith("/move_to"):
+                raise requests.ReadTimeout("read timed out")
+            if url.endswith("/stop"):
+                return FakeResponse(200, {"ok": True, "result": {"stopped": True}})
+            raise AssertionError(url)
+
+        ex = self._executor(handler)
+        seen_timeouts = self._capture_move_to_timeouts(ex)
+        for origin, args, expected in (
+            ([0, 64, 0], {"pos": [1, 64, 1]}, 6.0),
+            ([0, 64, 0], {"x": 9, "z": 0}, 9.0),
+            ([0, 64, 0], {"pos": [0, 82, 0]}, 14.0),
+            ([0, 64, 0], {"x": 100, "z": 0}, 22.0),
+            ([0, 64, 0], {"entity_id": 1}, 22.0),
+            (None, {"x": 0, "z": 0}, 22.0),
+        ):
+            with self.subTest(origin=origin, args=args):
+                ex.state.set_status({"pos": origin})
+                self.calls.clear()
+                with self.assertRaises(Replan) as ctx:
+                    ex.move_to(**args, retries=0)
+                self.assertAlmostEqual(seen_timeouts[-1], expected)
+                self.assertEqual(failure(ctx.exception)[0], "timeout")
+                self.assertEqual(self.calls, ["move_to", "stop"])
+
+    def test_move_to_caps_explicit_budget_unless_marked_long_distance(self) -> None:
+        from mcagent.runtime import LongMoveTimeout
+
+        def handler(method: str, url: str, headers: dict, body: Any) -> FakeResponse:
+            return FakeResponse(200, {"ok": True, "result": {"pos": [30, 64, 0]}})
+
+        ex = self._executor(handler)
+        seen_timeouts = self._capture_move_to_timeouts(ex)
+        for budget in (12.0, 45.0, LongMoveTimeout(45.0)):
+            ex.move_to(30, 0, timeout=budget)
+        self.assertEqual(seen_timeouts, [12.0, 30.0, 45.0])
+
     def test_move_to_long_attempt_elapsed_skips_retry(self) -> None:
         """单次尝试耗时 >= 20s 的 timeout 不再重试，直接 /stop 后 Replan(timeout)。"""
         moves = 0
@@ -490,6 +530,103 @@ class ServerTimeoutNonIdempotentTests(unittest.TestCase):
         self.assertEqual(moves, 3)
         self.assertEqual(self.calls.count("stop"), 3)
         self.assertEqual(failure(ctx.exception)[0], "timeout")
+
+
+class MoveWatchdogTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.now = 100.0
+        clock = mock.patch("mcagent.runtime.time.monotonic", side_effect=lambda: self.now)
+        clock.start()
+        self.addCleanup(clock.stop)
+        self.client = mock.Mock(spec=Client)
+        self.client.events.return_value = {"events": [], "last_seq": 0}
+        self.client.stop.return_value = {"stopped": True, "action": "move_to", "released": True}
+        self.state = State(RuntimeConfig(status_ttl_s=60.0))
+        self.state.set_status({"ready": True, "pos": [0, 64, 0]})
+        self.executor = Executor(self.client, self.state, log=lambda *_: None)
+        self.monitor = SafetyMonitor(self.client, self.state, self.executor)
+        self.worker = ThreadPoolExecutor(max_workers=1)
+        self.addCleanup(self.worker.shutdown)
+        self.finish = threading.Event()
+        self.addCleanup(self.finish.set)
+
+    def _start_move(self):
+        started = threading.Event()
+        interrupted = threading.Event()
+
+        def move(*args, **kwargs):
+            started.set()
+            if not self.finish.wait(timeout=2.0):
+                raise AssertionError("blocked move was not released")
+            if interrupted.is_set():
+                raise ApiError("interrupted", "stopped", {"cause": "stop"})
+            return {"pos": [10, 64, 0]}
+
+        def stop():
+            interrupted.set()
+            self.finish.set()
+            return self.client.stop.return_value
+
+        self.client.move_to.side_effect = move
+        self.client.stop.side_effect = stop
+        result = self.worker.submit(self.executor.move_to, 10, 0)
+        self.assertTrue(started.wait(timeout=1.0))
+        return result
+
+    def _poll(self, elapsed, pos=(0, 64, 0), *, fresh=True, **status):
+        self.now = 100.0 + elapsed
+        self.client.status.return_value = {
+            "ready": True, "busy": "move_to", "pos": list(pos), **status,
+        }
+        self.monitor.tick(force_status=fresh)
+
+    def test_stops_blocked_move_only_after_startup_and_stationary_window(self) -> None:
+        result = self._start_move()
+        for elapsed in (0.25, 1.25, 2.25, 3.25, 4.25):
+            self._poll(elapsed)
+        self.client.stop.assert_not_called()
+        self._poll(4.5)
+        with self.assertRaisesRegex(Replan, "^stalled_early$") as ctx:
+            result.result(timeout=1.0)
+        self.assertEqual(failure(ctx.exception)[0], "stalled")
+        self.client.move_to.assert_called_once()
+        self.client.stop.assert_called_once()
+        self.assertEqual(self.client.status.call_count, 6)
+
+    def test_recent_vertical_progress_blocks_stop_until_a_full_stationary_window(self) -> None:
+        result = self._start_move()
+        for tick in range(1, 6):
+            self._poll(tick, (0, 64 + tick, 0))
+        for tick in (6, 7, 8):
+            self._poll(tick, (0, 69, 0))
+        self.client.stop.assert_not_called()
+        self._poll(9, (0, 69, 0))
+        with self.assertRaisesRegex(Replan, "^stalled_early$"):
+            result.result(timeout=1.0)
+
+    def test_cached_status_does_not_prove_stationarity(self) -> None:
+        result = self._start_move()
+        self._poll(0.5)
+        for elapsed in (1.5, 2.5, 3.5, 4.5, 5.5):
+            self._poll(elapsed, fresh=False)
+        self._poll(6.0)
+        self.client.stop.assert_not_called()
+        self.assertEqual(self.client.status.call_count, 2)
+        self.finish.set()
+        self.assertEqual(result.result(timeout=1.0)["pos"], [10, 64, 0])
+
+    def test_urgent_hazard_wins_when_stationary_window_is_already_full(self) -> None:
+        self.monitor.on_hazard = lambda hz, ex, st: ex.control(back=True, ms=200)
+        self.client.control.return_value = {}
+        result = self._start_move()
+        for elapsed in (0.5, 1.5, 2.5, 3.5):
+            self._poll(elapsed)
+        self._poll(4.5, in_lava=True)
+        with self.assertRaisesRegex(Replan, "动作被安全层抢占") as ctx:
+            result.result(timeout=1.0)
+        self.assertEqual(failure(ctx.exception)[0], "interrupted")
+        self.client.stop.assert_called_once()
+        self.client.control.assert_called_once_with(back=True, ms=200)
 
 
 class PreemptionAndSessionTests(unittest.TestCase):

@@ -12,7 +12,7 @@ import inspect
 import json
 import copy
 import math
-from dataclasses import dataclass, fields
+from dataclasses import dataclass, field, fields
 from functools import wraps
 import os
 import threading
@@ -824,7 +824,7 @@ def validate_controlled_totem_conditions(
     else:
         lx, lz = fx, fz
 
-    supports_use_cache = _accepts_use_cache(get_block)
+    supports_use_cache = _accepts_keyword(get_block, "use_cache")
 
     def _read_bname(probe: list[int]) -> str:
         blk = get_block(probe, use_cache=False) if supports_use_cache else get_block(probe)
@@ -1204,6 +1204,74 @@ STOP_ON_TIMEOUT_ACTIONS: frozenset[str] = frozenset({
 })
 # 单次尝试耗时已达到该阈值再触发 timeout 时不再无谓原地重试，直接清理并 Replan
 _NO_RETRY_TIMEOUT_ELAPSED_S = 20.0
+_MOVE_DEFAULT_MAX_S = 22.0
+_MOVE_EXPLICIT_MAX_S = 30.0
+_MOVE_STARTUP_GRACE_S = 4.5  # v1.3.21 寻路启动期 thinkTimeout=4s
+_MOVE_STILL_WINDOW_S = 4.0
+_MOVE_STILL_DIST = 0.35
+
+
+class LongMoveTimeout(float):
+    """显式长途预算（秒）；作为 Executor.move_to(timeout=...) 的值绕过 30s 上限。"""
+
+
+def _move_coordinate(value: Any) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+
+
+def _move_position(pos: Any) -> bool:
+    return isinstance(pos, (list, tuple)) and len(pos) == 3 and all(map(_move_coordinate, pos))
+
+
+def _move_budget(origin, x, y, z, pos, entity_id, timeout) -> float:
+    if timeout:
+        return float(timeout) if isinstance(timeout, LongMoveTimeout) else min(timeout, _MOVE_EXPLICIT_MAX_S)
+    if entity_id is not None or not _move_position(origin):
+        return _MOVE_DEFAULT_MAX_S
+    if pos is not None:
+        if not _move_position(pos):
+            return _MOVE_DEFAULT_MAX_S
+        dist = math.dist(origin, pos)
+    elif _move_coordinate(x) and _move_coordinate(z) and (y is None or _move_coordinate(y)):
+        dy = 0.0 if y is None else y - origin[1]
+        dist = math.hypot(x - origin[0], dy, z - origin[2])
+    else:
+        return _MOVE_DEFAULT_MAX_S
+    return min(_MOVE_DEFAULT_MAX_S, max(6.0, 4.0 + dist / 1.8))
+
+
+@dataclass(slots=True)
+class _MoveAttempt:
+    started_at: float
+    samples: deque[tuple[float, list[float]]] = field(default_factory=deque)
+    stop_pending: bool = False
+    stopped: Optional[bool] = None  # None: watchdog 尚未尝试 /stop
+
+    def observe(self, at: float, pos: Optional[list[float]]) -> bool:
+        samples = self.samples
+        if at <= self.started_at or (samples and at <= samples[-1][0]):
+            return False  # 旧动作或缓存的状态，不计入观察窗口
+        if not _move_position(pos):
+            samples.clear()
+            return False
+        if samples and at - samples[-1][0] >= _MOVE_STILL_WINDOW_S:
+            samples.clear()  # 两个相距过远的观测不能证明连续静止
+        samples.append((at, pos))
+        cutoff = at - _MOVE_STILL_WINDOW_S
+        while len(samples) > 1 and samples[1][0] <= cutoff:
+            samples.popleft()
+        oldest, previous_pos = samples[0]
+        return (
+            at - self.started_at >= _MOVE_STARTUP_GRACE_S
+            and oldest <= cutoff
+            and math.dist(previous_pos, pos) < _MOVE_STILL_DIST
+        )
+
+
+class _EarlyMoveStall(ApiError):
+    def __init__(self, extra: dict):
+        # 保留 stalled 分类，现有 nav.recover_move 分支无需识别一个新错误码。
+        super().__init__("stalled", "stalled_early", extra)
 
 
 def _inv_fingerprint(inv: Optional[dict]) -> Optional[dict[str, int]]:
@@ -1245,6 +1313,7 @@ class Executor:
         self._emergency_tid: Optional[int] = None
         self._preempt_epoch = 0
         self._preempt_reason = ""
+        self._in_flight_move: Optional[_MoveAttempt] = None
 
     def _record(self, row: dict) -> None:
         if not self.log_path:
@@ -1358,6 +1427,50 @@ class Executor:
                 self._emergency_pending -= 1
                 self._cond.notify_all()
 
+    def _run_move_attempt(self, fn: Callable[[], dict], started_at: float, epoch: int) -> dict:
+        move = _MoveAttempt(started_at)
+        with self._cond:
+            self._in_flight_move = move
+        try:
+            try:
+                result = fn()
+            finally:
+                with self._cond:
+                    self._in_flight_move = None
+                    # /stop 无目标参数。发出后须等回执再释放单飞锁，不能误停下一个动作。
+                    while move.stop_pending:
+                        self._cond.wait()
+                    stopped = move.stopped and self._preempt_epoch == epoch
+        except ApiError as err:
+            if stopped and err.code == "interrupted" and err.extra.get("cause") in (None, "stop"):
+                raise _EarlyMoveStall(err.extra) from err
+            raise
+        if stopped and isinstance(result, dict) and result.get("interrupted_by") == "stop":
+            raise _EarlyMoveStall(result)
+        return result
+
+    def _stop_stalled_move(self, move: _MoveAttempt, at: float, pos: Optional[list[float]]) -> None:
+        with self._cond:
+            if (
+                self._in_flight_move is not move or self._emergency_pending
+                or move.stop_pending or move.stopped is not None
+                or not move.observe(at, pos)
+            ):
+                return
+            move.stop_pending = True
+        stopped = False
+        try:
+            self.stop(raise_on_error=True)
+            stopped = True
+        except Exception:
+            # stop() 已记录失败；保留原移动回执或 HTTP 超时，不重复发送 watchdog /stop。
+            pass
+        finally:
+            with self._cond:
+                move.stopped = stopped
+                move.stop_pending = False
+                self._cond.notify_all()
+
     def act(
         self,
         name: str,
@@ -1397,7 +1510,10 @@ class Executor:
                 attempt += 1
                 attempt_started = time.monotonic()
                 try:
-                    result = fn()
+                    if name == "move_to" and eff_priority != "emergency":
+                        result = self._run_move_attempt(fn, attempt_started, start_epoch)
+                    else:
+                        result = fn()
                     self.n_actions += 1
                     self._record({
                         "t": round(t0, 3), "name": name, "ms": round((time.time() - t0) * 1000),
@@ -1462,7 +1578,7 @@ class Executor:
                             self.log(f"  [{name}] {e} -> {wait_s:.1f}s 后重试 ({attempt}/{retries})")
                             time.sleep(wait_s)
                         continue
-                    raise Replan(str(e)) from e
+                    raise Replan(e.message if isinstance(e, _EarlyMoveStall) else str(e)) from e
         finally:
             if name in NON_IDEMPOTENT_ACTIONS or name in ("dig", "attack", "equip"):
                 self.state.invalidate_inventory()
@@ -1491,6 +1607,10 @@ class Executor:
         retries=2,
         stop_on=None,
     ) -> dict:
+        """执行有界寻路：默认按距离使用 6–22s，无可用距离时使用 22s。
+
+        显式预算上限为 30s；长途可传 LongMoveTimeout(seconds)，仍受零位移早停保护。
+        """
         if retries is None:
             retries = 2
 
@@ -1498,15 +1618,17 @@ class Executor:
         if allow_partial is not None:
             extra["allow_partial"] = allow_partial
 
+        call = self.client.move_to
+        # 旧离线替身没有 HTTP 预算参数；真实 Client 及其继承者直接走快路径。
+        supports_timeout = getattr(call, "__func__", None) is Client.move_to or _accepts_keyword(call, "timeout")
+
         def _call() -> dict:
-            if timeout is None:
-                return self.client.move_to(
-                    x, z, y=y, entity_id=entity_id, rng=rng, pos=pos, stop_on=stop_on, **extra
-                )
+            if supports_timeout:
+                extra["timeout"] = _move_budget(self.state.st.get("pos"), x, y, z, pos, entity_id, timeout)
             try:
-                return self.client.move_to(
-                    x, z, y=y, entity_id=entity_id, rng=rng, pos=pos, timeout=timeout, stop_on=stop_on, **extra
-                )
+                return call(x, z, y=y, entity_id=entity_id, rng=rng, pos=pos, stop_on=stop_on, **extra)
+            except requests.ReadTimeout as err:
+                raise ApiError("timeout", str(err)) from err
             except ApiError as err:
                 if err.code == "network" and isinstance(err.__cause__, requests.ReadTimeout):
                     raise ApiError("timeout", err.message, err.extra) from err
@@ -1626,15 +1748,15 @@ class Executor:
 
 
 # ---------------------------------------------------------------- 后台监控与抢占闭环
-def _accepts_use_cache(fn: Any) -> bool:
-    """检查 fn 是否接受 use_cache 关键字参数。"""
+def _accepts_keyword(fn: Any, keyword: str) -> bool:
+    """检查方法（或测试替身）是否接受可选关键字参数。"""
     side_effect = getattr(fn, "side_effect", None)
     target = side_effect if callable(side_effect) and not isinstance(side_effect, type) else fn
     try:
         sig = inspect.signature(target)
     except (TypeError, ValueError):
         return False
-    param = sig.parameters.get("use_cache")
+    param = sig.parameters.get(keyword)
     if param is not None and param.kind in (
         inspect.Parameter.POSITIONAL_OR_KEYWORD,
         inspect.Parameter.KEYWORD_ONLY,
@@ -1750,12 +1872,12 @@ class SafetyMonitor:
     def _get_block_uncached(self, pos: list[int]) -> dict:
         fn = self.client.get_block
         if hasattr(fn, "_mock_calls"):
-            supports_use_cache = _accepts_use_cache(fn)
+            supports_use_cache = _accepts_keyword(fn, "use_cache")
         else:
             key = (getattr(fn, "__func__", fn), getattr(fn, "__self__", None))
             if self._get_block_key != key or self._get_block_supports_use_cache is None:
                 self._get_block_key = key
-                self._get_block_supports_use_cache = _accepts_use_cache(fn)
+                self._get_block_supports_use_cache = _accepts_keyword(fn, "use_cache")
             supports_use_cache = self._get_block_supports_use_cache
         return fn(pos, use_cache=False) if supports_use_cache else fn(pos)
 
@@ -1870,7 +1992,16 @@ class SafetyMonitor:
     def tick(self, *, force_status: Optional[bool] = None) -> Optional[dict]:
         self._tick_seq += 1
         force = self.continuous if force_status is None else force_status
+        move = (
+            getattr(self.executor, "_in_flight_move", None)
+            if self.executor.active_action == "move_to" else None
+        )
         self.state.refresh_status(self.client, max_age_s=0 if force else None)
+        if move is not None:
+            with self.state._lock:
+                st = self.state.st
+                at = self.state.status_at
+                pos = st.get("pos") if st.get("ready") and st.get("busy") == "move_to" else None
         # 先处理致命状态，再查支撑与事件，避免慢请求延误已观察到的岩浆/缺氧抢占。
         hazard = self._dispatch(reconcile=False)
         self._check_support()
@@ -1887,9 +2018,14 @@ class SafetyMonitor:
         if should_drain:
             self.state.drain(self.client)
             after_events = self._dispatch(reconcile=False)
+        hazard = after_events or hazard
+        if move is not None:
+            if (hazard and hazard["severity"] == "urgent") or self.state.get_active_escape():
+                pos = None
+            self.executor._stop_stalled_move(move, at, pos)
         if (self.refresh_inventory or self.continuous) and (self.state.inventory_dirty or not self.state.inventory):
             self.state.refresh_inventory(self.client)
-        return after_events or hazard
+        return hazard
 
     def _dispatch(self, reconcile: bool = True) -> Optional[dict]:
         hazards = self.safety.hazards(self.state)
