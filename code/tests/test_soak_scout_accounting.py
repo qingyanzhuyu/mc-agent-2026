@@ -3,7 +3,6 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import Mock
 
 from mcagent.client import ApiError
 from mcagent.loop import CampaignPlanner, LoopConfig, MainLoop, SoakObserver, reset_world_memo
@@ -11,7 +10,6 @@ from mcagent.runtime import Replan
 from mcagent.skills import make
 from mcagent.skills.base import _COOLDOWN, failure
 from mcagent.skills.testing import drive
-from mcagent.skills.voxel_cache import voxel_cache_for
 from tests.test_loop_soak import RichGridWorld
 
 
@@ -35,7 +33,6 @@ class ScoutAccountingTests(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.world = ScoutAccountingWorld()
         self.ex, self.state = self.world.session()
-        self.clock = voxel_cache_for(self.state)._clock = Mock(return_value=0.0)
         self.obs = SoakObserver(self.tmp.name)
 
     def tearDown(self):
@@ -46,8 +43,6 @@ class ScoutAccountingTests(unittest.TestCase):
         return [json.loads(p.read_text(encoding="utf-8")) for p in sorted(Path(self.tmp.name, "incidents").glob("*.json"))]
 
     def scout(self, error_code="", *, postcondition_error=""):
-        # These assertions count actual failures, not dispatches with only cooling anchors.
-        self.clock.return_value += 120.0
         self.world.nav_error = error_code
         skill = make("scout_island")
         if postcondition_error:
@@ -66,7 +61,6 @@ class ScoutAccountingTests(unittest.TestCase):
             self.obs.on_skill_end(skill, "completed", self.state)
 
     def budget_stop(self, *, leak_posture=False):
-        self.clock.return_value += 120.0
         self.world.nav_error = "path_not_found"
         skill = make("scout_island")
         self.obs.on_skill_start(skill, "focus", "budget regression", self.state)
@@ -170,7 +164,6 @@ class ScoutAccountingTests(unittest.TestCase):
     def test_loop_step_budget_after_failed_action_is_not_a_third_skill_failure(self):
         self.scout("path_not_found")
         self.scout("path_not_found")
-        self.clock.return_value += 120.0
         planner = CampaignPlanner(mode="focus", focus_skill="scout_island")
         loop = MainLoop(self.world, self.state, self.ex, planner, observer=self.obs,
                         config=LoopConfig(mode="focus", max_steps=1, enable_monitor=False, idle_sleep_s=0),
