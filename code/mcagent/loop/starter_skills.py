@@ -14,11 +14,11 @@ import math
 import time
 from typing import TYPE_CHECKING, Generator, Iterator, Optional
 
-from ..client import ApiError, Client
+from ..client import ApiError
 from ..runtime import EnvBlocked, Replan, has_equipped_armor
 from ..skills import nav
 from ..skills.base import Param, Skill, failure, rec
-from ..skills.items import AIR, MINE_TRAILS, NAV_FAIL_CODES, bare, best_axe, best_pickaxe, is_clear_space, pick_placeable, total_placeable
+from ..skills.items import AIR, MINE_TRAILS, NAV_FAIL_CODES, bare, best_pickaxe, is_clear_space, pick_placeable, total_placeable
 from ..skills.mine_return import is_underground_in_mine, return_to_surface_from_mine
 from ..skills.ore_ledger import mine_reachable_ores_and_record
 from ..skills.recipes import craft_recipe
@@ -40,6 +40,9 @@ ALL_LOGS: tuple[str, ...] = (
 ALL_PLANKS: tuple[str, ...] = (
     "oak_planks", "birch_planks", "spruce_planks", "jungle_planks",
     "acacia_planks", "dark_oak_planks", "cherry_planks", "mangrove_planks", "pale_oak_planks",
+)
+AXE_ORDER: tuple[str, ...] = (
+    "netherite_axe", "diamond_axe", "iron_axe", "copper_axe", "stone_axe", "golden_axe", "wooden_axe",
 )
 STONE_Targets: tuple[str, ...] = ("stone", "cobblestone", "deepslate", "cobbled_deepslate")
 PEEL_SURFACE: tuple[str, ...] = ("grass_block", "dirt", "coarse_dirt", "podzol", "leaf_litter")
@@ -221,12 +224,10 @@ def _run_nav_recovery(
     return math.dist(after, before_pos) >= min_displacement, after
 
 
-def _probe_block_name(ex: "Executor", pos: list, vc=None, dim: str = "overworld", *, fresh: bool = False) -> Optional[str]:
+def _probe_block_name(ex: "Executor", pos: list, vc=None, dim: str = "overworld") -> Optional[str]:
     """只读查询目标格方块名；未加载或未就绪时返回 None。"""
     try:
-        if fresh and isinstance(ex.client, Client):
-            return bare(ex.client.get_block(pos, use_cache=False).get("name"))
-        return bare(_get_block(ex, vc, pos, dim, force=fresh).get("name"))
+        return bare(_get_block(ex, vc, pos, dim).get("name"))
     except ApiError as e:
         if e.code in ("not_loaded", "not_ready"):
             return None
@@ -393,6 +394,10 @@ def total_cobble(state: "State") -> int:
     return state.count("cobblestone") + state.count("cobbled_deepslate")
 
 
+def best_axe(state: "State") -> Optional[str]:
+    return next((a for a in AXE_ORDER if state.count(a) >= 1), None)
+
+
 def best_food(state: "State") -> Optional[str]:
     return next((f for f in EDIBLE_FOODS if state.count(f) >= 1), None)
 
@@ -476,76 +481,59 @@ def _wait_craft_inventory_sync(
 def _craft_with_space(
     ex: "Executor", state: "State", item: str, *, table_pos: Optional[list] = None,
 ) -> Iterator[dict]:
-    """合成一次；背包延迟先复查，原地空产出至多重试一次。"""
+    """库存满时尝试用一份现有无附魔食物腾位，no_window 时遗忘失效工作台。"""
     before = state.count(item)
-    dim = _dim_of(state.st)
-    no_output = f"合成 {item} 后背包数量未增加"
-    for attempt in range(2):
-        try:
-            result = ex.craft(item, 1)
-        except Replan as e:
-            code, extra = failure(e)
-            if code == "no_window":
-                table = extra.get("table")
-                _forget_stale_table(state, table if _is_valid_pos3(table) else table_pos)
-            if code in ("bad_args", "window_timeout") and ("updateslot" in str(e).lower() or "timeout" in str(e).lower()):
-                yield rec("craft", item=item, error_code=code)
-                if _wait_craft_inventory_sync(ex, state, item, before) > before:
-                    return
-                _forget_stale_table(state, table_pos)
-                raise
-            if code != "inventory_full":
-                raise
+    try:
+        result = ex.craft(item, 1)
+    except Replan as e:
+        code, extra = failure(e)
+        if code == "no_window":
+            table = extra.get("table")
+            _forget_stale_table(state, table if _is_valid_pos3(table) else table_pos)
+        if code in ("bad_args", "window_timeout") and ("updateslot" in str(e).lower() or "timeout" in str(e).lower()):
             yield rec("craft", item=item, error_code=code)
-            inv = state.refresh_inventory(ex.client)
-            gained = extra.get("gained")
-            if state.count(item) > before:
+            if _wait_craft_inventory_sync(ex, state, item, before) > before:
                 return
-            if isinstance(gained, (int, float)) and not isinstance(gained, bool) and gained > 0:
-                if table_pos is None or _wait_craft_inventory_sync(ex, state, item, before) > before:
-                    return
-                raise Replan(no_output) from e
-            if attempt:
-                raise
-            if inv.get("empty_slots") == 0:
-                st = state.refresh_status(ex.client, max_age_s=0)
-                raw_food = st.get("food", 20)
-                if not isinstance(raw_food, (int, float)) or isinstance(raw_food, bool) or raw_food >= 20:
-                    raise
-                food = next(
-                    (
-                        name
-                        for entry in inv.get("items", [])
-                        if isinstance(entry, dict)
-                        and (name := bare(entry.get("name"))) in EDIBLE_FOODS
-                        and entry.get("count") == 1
-                        and state.count(name) == 1
-                        and not entry.get("custom_name")
-                        and not entry.get("enchantments")
-                    ),
-                    None,
-                )
-                if food is None:
-                    raise
-                yield rec("use_item", ex.use_item(food), item=food)
-                inv = state.refresh_inventory(ex.client)
-            empty_slots = inv.get("empty_slots")
-            if not isinstance(empty_slots, int) or isinstance(empty_slots, bool) or empty_slots <= 0:
-                raise
-            result = ex.craft(item, 1)
-        yield rec("craft", result, item=item)
-        if state.count(item) > before or _wait_craft_inventory_sync(ex, state, item, before) > before:
-            return
-        # 不重发已报告产出的非幂等动作；只有确认零产出且工作台仍可原地使用才重试。
-        if attempt or table_pos is None or result.get("gained") != 0:
-            raise Replan(no_output)
-        st, _ = _refresh_stance(ex, state)
-        if (
-            _dim_of(st) != dim
-            or not can_reach_block(ex, st, table_pos, reach=STATION_EYE_REACH)
-            or _probe_block_name(ex, table_pos, fresh=True) != "crafting_table"
+            _forget_stale_table(state, table_pos)
+            raise
+        if code != "inventory_full":
+            raise
+        yield rec("craft", item=item, error_code=code)
+        inv = state.refresh_inventory(ex.client)
+        gained = extra.get("gained")
+        if state.count(item) > before or (
+            isinstance(gained, (int, float)) and not isinstance(gained, bool) and gained > 0
         ):
-            raise Replan(f"{no_output}，且工作台已不在原地触达范围内")
+            return
+        if inv.get("empty_slots") == 0:
+            st = state.refresh_status(ex.client, max_age_s=0)
+            raw_food = st.get("food", 20)
+            if not isinstance(raw_food, (int, float)) or isinstance(raw_food, bool) or raw_food >= 20:
+                raise
+            food = next(
+                (
+                    name
+                    for entry in inv.get("items", [])
+                    if isinstance(entry, dict)
+                    and (name := bare(entry.get("name"))) in EDIBLE_FOODS
+                    and entry.get("count") == 1
+                    and state.count(name) == 1
+                    and not entry.get("custom_name")
+                    and not entry.get("enchantments")
+                ),
+                None,
+            )
+            if food is None:
+                raise
+            yield rec("use_item", ex.use_item(food), item=food)
+            inv = state.refresh_inventory(ex.client)
+        empty_slots = inv.get("empty_slots")
+        if not isinstance(empty_slots, int) or isinstance(empty_slots, bool) or empty_slots <= 0:
+            raise
+        result = ex.craft(item, 1)
+    yield rec("craft", result, item=item)
+    if state.count(item) <= before:
+        _wait_craft_inventory_sync(ex, state, item, before)
 
 
 def _prepare_recipe_planks(ex: "Executor", state: "State", needed: int, target: str) -> Iterator[dict]:
@@ -1812,6 +1800,7 @@ class CraftGear(Skill):
                 raise
         yield from _prepare_recipe_planks(ex, state, p_need, target)
         yield from _craft_with_space(ex, state, target, table_pos=active_table_pos)
+        state.refresh_inventory(ex.client)
         if newly_placed_table and active_table_pos is not None:
             reclaimed = yield from reclaim_field_station(
                 ex, state, "crafting_table", active_table_pos, dimension=dim, newly_placed=True,

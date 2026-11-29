@@ -40,46 +40,6 @@ class P8LogRegressionTests(unittest.TestCase):
         self.assertEqual([s["op"] for s in steps], ["craft"])
         self.assertEqual(state.count("stick"), 4)
 
-    def test_delayed_table_output_does_not_trigger_duplicate_craft(self):
-        pos = (2, 64, 0)
-        world = ScriptedWorld(blocks={pos: "crafting_table"}, items={"oak_planks": 3, "stick": 2})
-        world.queue("craft", {"crafted": "wooden_pickaxe", "gained": 0, "used_table": True})
-        ex, state = world.session()
-        world.queue(
-            "inventory",
-            {"items": []},
-            {"items": [{"name": "wooden_pickaxe", "count": 1, "slot": 0}]},
-        )
-        with mock.patch("mcagent.loop.starter_skills.time.sleep"):
-            steps = drive(_craft_with_space(ex, state, "wooden_pickaxe", table_pos=list(pos)), ex, state)
-        self.assertEqual([s["op"] for s in steps], ["craft"])
-        self.assertEqual(state.count("wooden_pickaxe"), 1)
-        world.assert_exhausted()
-
-    def test_empty_craft_does_not_retry_if_table_disappears_or_is_no_longer_reachable(self):
-        pos = (2, 64, 0)
-        for case in ("removed", "too_far", "occluded"):
-            with self.subTest(case=case):
-                world = ScriptedWorld(blocks={pos: "crafting_table"}, items={"oak_planks": 3, "stick": 2})
-
-                def empty_craft(w, **_):
-                    if case == "removed":
-                        del w.blocks[pos]
-                    elif case == "too_far":
-                        w.st["pos"] = [6.5, 64.0, 0.5]
-                    else:
-                        w.blocks.update({(1, 64, 0): "stone", (1, 65, 0): "stone"})
-                    return {"crafted": "wooden_pickaxe", "gained": 0}
-
-                world.queue("craft", empty_craft)
-                ex, state = world.session()
-                with (
-                    mock.patch("mcagent.loop.starter_skills.time.sleep"),
-                    self.assertRaisesRegex(Replan, "工作台"),
-                ):
-                    drive(_craft_with_space(ex, state, "wooden_pickaxe", table_pos=list(pos)), ex, state)
-                self.assertEqual(ex.acts, ["craft"])
-
     def test_craft_with_space_recovers_or_forgets_table_on_updateslot_timeout(self):
         """复现 p8_s1_iron seq=1366：mineflayer updateSlot:0 timeout 包成 bad_args。"""
         # 情况 1：实际已产出，刷背包后直接视作成功，不误抛 Replan

@@ -1,8 +1,8 @@
 """统一工作站台账记账、现场核验销账与四级安全回收辅助原语（L2，不注册到 REGISTRY）。
 
 分级回收规则：
-1. 野外新放（`newly_placed=True` 且非 `camp` 基地设施）且不在保护区：
-   `smithing_table`、`jukebox` 用完即收；`crafting_table` 仅远离营地/出生点或在深地下时用斧回收。
+1. 野外用完即收（`TIER1_IMMEDIATE_RECLAIM`）：`crafting_table`、`smithing_table`、`jukebox`
+   —— 仅限野外新放（`newly_placed=True` 且非 `camp` 基地设施）且不在保护区 → `ex.dig(..., collect=True)` + `remove_station`；
 2. 有镐且清空才收（`TIER2_PICKAXE_RECLAIM`）：`furnace`、`blast_furnace`、`smoker`、`anvil`、`chipped_anvil`、`damaged_anvil`、`stonecutter`、`brewing_stand`、`crafter`、`grindstone`
    —— 须持有木镐及以上（防徒手挖碎销毁）；若为熔炼站还必须无活跃 `FurnaceLease` 且确认炉内已取空；
 3. 高价值严苛工具回收（`TIER3_DIAMOND_PICK_RECLAIM`）：`enchanting_table`
@@ -20,8 +20,8 @@ from ..client import ApiError
 from ..runtime import Replan
 from .base import failure, rec
 from .furnace_lease import lease_book_for
-from .items import bare, best_axe, best_pickaxe
-from .sightline import DIG_EYE_REACH, block_cell, can_reach_block, eye_to_block_dist
+from .items import bare, best_pickaxe
+from .sightline import DIG_EYE_REACH, block_cell, eye_to_block_dist
 from .voxel_cache import voxel_cache_for
 from .world_memo import BED_BLOCKS, CATEGORY_BLOCKS, memo_for
 
@@ -57,7 +57,7 @@ if TYPE_CHECKING:
 STATION_BLOCKS: frozenset[str] = frozenset(CATEGORY_BLOCKS.get("station", ())) | frozenset(BED_BLOCKS)
 
 TIER1_IMMEDIATE_RECLAIM: frozenset[str] = frozenset({
-    "smithing_table", "jukebox",
+    "crafting_table", "smithing_table", "jukebox",
 })
 TIER2_PICKAXE_RECLAIM: frozenset[str] = frozenset({
     "furnace", "blast_furnace", "smoker",
@@ -72,7 +72,6 @@ NEVER_AUTO_RECLAIM: frozenset[str] = frozenset({
     "campfire", "soul_campfire", "respawn_anchor", "beacon",
 })
 _SMELTING_STATIONS: frozenset[str] = frozenset({"furnace", "blast_furnace", "smoker"})
-_CRAFTING_TABLE_KEEP_RADIUS = 32.0
 _DIAMOND_OR_BETTER_PICKS: tuple[str, ...] = ("netherite_pickaxe", "diamond_pickaxe")
 
 
@@ -200,7 +199,7 @@ def can_reclaim_station(
     newly_placed: bool = False,
     furnace_emptied: bool = True,
 ) -> tuple[bool, str, Optional[str]]:
-    """按分级回收规则返回 `(可回收, 原因, 需装备的工具名或None)`。"""
+    """按四级回收规则校验是否允许自动拆除回收，返回 `(可回收, 原因, 需装备的镐名或None)`。"""
     if not newly_placed:
         return False, "复用已有工作站不自动拆除", None
     k = bare(kind).strip().lower()
@@ -213,25 +212,8 @@ def can_reclaim_station(
         return False, "坐标无效", None
     if _is_protected_cell(cell):
         return False, "位于保护区内禁止拆除", None
-    memo = memo_for(state)
-    if memo.is_camp_station(k, cell, dimension=dim):
+    if memo_for(state).is_camp_station(k, cell, dimension=dim):
         return False, "基地常驻工作站禁止自动拆除", None
-
-    if k == "crafting_table":
-        axe = best_axe(state)
-        if not axe:
-            return False, "无斧时保留工作台供复用", None
-        camp = memo.get_camp(dimension=dim)
-        spawn = memo.get_spawn(dimension=dim)
-        if dim == "overworld" and camp is None and spawn is None:
-            return False, "营地与出生点尚未确认，保留工作台供复用", None
-        for anchor in (camp["pos"] if camp else None, spawn):
-            if anchor is None or math.dist(cell, anchor) > _CRAFTING_TABLE_KEEP_RADIUS:
-                continue
-            # 沿用 mine_return 的高度判据：Y<=56 且比地表锚点至少低 8 格。
-            if dim != "overworld" or cell[1] > min(56, anchor[1] - 8):
-                return False, "营地或出生点附近保留工作台供复用", None
-        return True, "field_crafting_table_axe", axe
 
     if k in TIER1_IMMEDIATE_RECLAIM:
         return True, "tier1_immediate", None
@@ -270,7 +252,7 @@ def reclaim_field_station(
 
     严格遵守 1 阻塞动作 = 1 `yield`；任何可恢复失败均安全降级返回 `False`（保留台账，不阻断已完成的主技能）。
     """
-    allowed, _why, req_tool = can_reclaim_station(
+    allowed, _why, req_pick = can_reclaim_station(
         state, kind, pos, dimension=dimension, newly_placed=newly_placed, furnace_emptied=furnace_emptied,
     )
     if not allowed:
@@ -291,20 +273,17 @@ def reclaim_field_station(
             return False
 
     try:
-        if k == "crafting_table":
-            if not can_reach_block(ex, st, cell, reach=DIG_EYE_REACH):
-                return False
-        elif eye_to_block_dist(st, cell) > DIG_EYE_REACH:
+        if eye_to_block_dist(st, cell) > DIG_EYE_REACH:
             return False
     except Exception:
         return False
 
-    if req_tool:
+    if req_pick:
         held = bare((((getattr(state, "inventory", None) or {}).get("held") or {}).get("name")) or ((st.get("held") or {}).get("name")))
-        if held != req_tool:
+        if held != req_pick and hasattr(ex, "equip"):
             try:
-                res_eq = ex.equip(req_tool, slot="hand")
-                yield rec("equip", res_eq, item=req_tool, slot="hand", reason="reclaim_station")
+                res_eq = ex.equip(req_pick, slot="hand")
+                yield rec("equip", res_eq, item=req_pick, slot="hand", reason="reclaim_station")
             except (Replan, ApiError) as exc:
                 code = failure(exc)[0]
                 if code in ("interrupted", "dead", "not_connected", "death_loop_cooldown") or "抢占" in str(exc):

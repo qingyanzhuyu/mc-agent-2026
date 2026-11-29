@@ -49,9 +49,6 @@ PICKAXE_ORDER: tuple[str, ...] = (
     "netherite_pickaxe", "diamond_pickaxe", "iron_pickaxe",
     "copper_pickaxe", "stone_pickaxe", "golden_pickaxe", "wooden_pickaxe",
 )
-AXE_ORDER: tuple[str, ...] = (
-    "netherite_axe", "diamond_axe", "iron_axe", "copper_axe", "stone_axe", "golden_axe", "wooden_axe",
-)
 STONE_OR_BETTER_PICKS = frozenset({
     "stone_pickaxe", "copper_pickaxe", "iron_pickaxe", "diamond_pickaxe", "netherite_pickaxe",
 })
@@ -128,10 +125,6 @@ def best_pickaxe(state: "State") -> Optional[str]:
         if state.count(p) >= 1:
             return p
     return None
-
-
-def best_axe(state: "State") -> Optional[str]:
-    return next((axe for axe in AXE_ORDER if state.count(axe) >= 1), None)
 
 
 def total_placeable(state: "State", preferred: Optional[str] = None) -> int:
