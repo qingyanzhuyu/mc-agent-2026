@@ -14,13 +14,12 @@ from typing import TYPE_CHECKING, Any, Callable, Generator, Optional
 
 from ..client import ApiError
 from ..runtime import Replan, effective_hostile_flee_dist, has_equipped_armor
-from . import nav
 from .base import failure, rec
 from .items import (
     AIR, NAV_FAIL_CODES, PICKAXE_ORDER, bare, best_pickaxe, is_clear_space, is_safe_solid_floor,
     pick_placeable, total_placeable,
 )
-from .sightline import DIG_EYE_REACH, block_cell, can_reach_block, eye_pos, eye_to_block_dist, voxel_line_cells
+from .sightline import DIG_EYE_REACH, block_cell, can_reach_block, eye_to_block_dist, voxel_line_cells
 from .voxel_cache import has_batch_get_blocks, voxel_cache_for
 
 if TYPE_CHECKING:
@@ -156,11 +155,7 @@ def _call_move_once(
             return ex.move_to(pos=target_pos, rng=rng)
 
 
-def _move_to_bounded(ex: "Executor", target_pos: list[float], **kwargs: Any) -> Generator[dict, None, bool]:
-    return not (yield from _move_to_error(ex, target_pos, **kwargs))
-
-
-def _move_to_error(
+def _move_to_bounded(
     ex: "Executor",
     target_pos: list[float],
     *,
@@ -169,14 +164,14 @@ def _move_to_error(
     stop_on: tuple[str, ...] = ("death",),
     retry_busy: Optional[Callable[[], bool]] = None,
     **fields: Any,
-) -> Generator[dict, None, str]:
+) -> Generator[dict, None, bool]:
     # 默认使用 stop_on=("death",)：逃离怪群/岩浆/火焰时挨一下或受灼烧绝不能中途停步；
     # 无怪上岸寻路可传 stop_on=("hurt", "death")，一旦中途遭偷袭立即打断并移交敌怪逃离。
     for attempt in range(2):
         try:
             res = _call_move_once(ex, target_pos, rng=rng, timeout=timeout, stop_on=stop_on)
             yield rec("move_to", res, pos=target_pos, **fields)
-            return ""
+            return True
         except Replan as err:
             if _is_preemption(err):
                 raise
@@ -184,16 +179,16 @@ def _move_to_error(
             if code == "busy" and attempt == 0:
                 yield rec("move_to", pos=target_pos, error_code="busy", **fields)
                 if retry_busy is not None and not retry_busy():
-                    return code
+                    return False
                 stop_fn = getattr(ex, "stop", None)
                 if callable(stop_fn):
                     stop_fn(raise_on_error=False)
                 continue
             if code in NAV_FAIL_CODES or code == "timeout" or ("hurt" in stop_on and code == "interrupted"):
                 yield rec("move_to", pos=target_pos, error_code=code, **fields)
-                return code
+                return False
             raise
-    return "busy"
+    return False
 
 
 def _control_step(ex: "Executor", *, record_extra: Optional[dict[str, Any]] = None, **kwargs: Any) -> Generator[dict, None, tuple[bool, str]]:
@@ -1202,7 +1197,7 @@ def _resolve_flee_vector(
 
 
 def _is_ranged_los_blocked(
-    ex: "Executor", px: float, py: float, pz: float, h_pos: Optional[Sequence[float]], cache: Any, dim: str,
+    ex: "Executor", px: float, py: float, pz: float, h_pos: Optional[list[float]], cache: Any, dim: str,
 ) -> bool:
     """检查玩家当前眼位与远程敌怪眼位之间是否已有实心墙体阻挡射界。"""
     hp = _valid_vec3(h_pos)
@@ -1801,21 +1796,10 @@ def _find_skeleton_cover_cell(
     return min(candidates, key=lambda item: (item[0], item[1]))[2]
 
 
-def _ranged_threat_pos(ex: "Executor", p: tuple[float, float, float], hostile: dict) -> Optional[tuple[float, float, float]]:
-    if (pos := _valid_vec3(hostile.get("pos"))) is not None:
-        return pos
-    eid = hostile.get("id")
-    if eid is not None:
-        for ent in _collect_nearby_hostiles(ex, *p, hostile, radius=24):
-            if ent.get("id") == eid:
-                return _valid_vec3(ent.get("pos"))
-    return None
-
-
 def _try_place_ranged_barricade(
-    ex: "Executor", state: "State", st: dict, h_pos: Optional[Sequence[float]], cache: Any, dim: str,
+    ex: "Executor", state: "State", st: dict, h_pos: Optional[list[float]], cache: Any, dim: str,
 ) -> Generator[dict, None, bool]:
-    """朝远程敌怪立一至两块掩体；只有实际遮住射线才成功。"""
+    """遭遇骷髅等远程敌怪且缺少天然掩体时，朝敌怪方向原地立 2 格高挡箭墙切断射界。"""
     p = _valid_vec3(st.get("pos"))
     hp = _valid_vec3(h_pos)
     if p is None or hp is None:
@@ -1831,206 +1815,46 @@ def _try_place_ranged_barricade(
             state.refresh_inventory(ex.client)
         except AttributeError:
             pass
-    if total_placeable(state) < 1 or _is_ranged_los_blocked(ex, *p, h_pos, cache, dim):
+    if total_placeable(state) < 2:
         return False
 
-    # 选射线穿过的脚前邻格；已有矮墙时只需补上方的一块。
-    for target in voxel_line_cells(eye_pos(p), eye_pos(hp)):
-        x, y, z = target
-        if max(abs(x - fx), abs(z - fz)) != 1 or y not in (fy, fy + 1):
-            continue
-        if bare((_read_block(cache, ex.client, target, dim) or {}).get("name")) not in _COVERED_AIR:
-            continue
-        support = (x, y - 1, z)
-        floor = _read_block(cache, ex.client, support, dim)
-        cells = (target,)
-        if not is_safe_solid_floor(floor):
-            if (
-                y != fy + 1 or bare((floor or {}).get("name")) not in _COVERED_AIR
-                or total_placeable(state) < 2
-            ):
-                continue
-            cells = (support, target)
-            support = (x, fy - 1, z)
-            if not is_safe_solid_floor(_read_block(cache, ex.client, support, dim)):
-                continue
-        if not can_reach_block(ex, st, support, reach=PLACE_EYE_REACH):
-            continue
-        hostile = st.get("nearest_hostile") or {}
-        for cell in cells:
-            if total_placeable(state) < 1 or not can_reach_block(ex, st, cell, reach=PLACE_EYE_REACH):
-                return False
-            item = pick_placeable(state)
-            pos = list(cell)
-            if not (yield from _exec_step(
-                "place", lambda: ex.place(item, pos=pos),
-                on_ok=lambda: cache.invalidate(cell, dimension=dim),
-                item=item, pos=pos, skeleton_cover=True,
-            )):
-                return False
-            st = _refresh_status(ex, state)
-            p = _valid_vec3(st.get("pos"))
-            now = st.get("nearest_hostile") or {}
-            if st.get("alive") is False or p is None or now.get("id") != hostile.get("id"):
-                return False
-            if _is_ranged_los_blocked(ex, *p, _ranged_threat_pos(ex, p, now), cache, dim):
-                return True
-            if getattr(state, "inventory_dirty", False):
-                state.refresh_inventory(ex.client)
+    dx, dz = ((1 if hx > 0 else -1), 0) if abs(hx) >= abs(hz) else (0, (1 if hz > 0 else -1))
+    floor_blk = _read_block(cache, ex.client, (fx + dx, fy - 1, fz + dz), dim)
+    foot_cell = (fx + dx, fy, fz + dz)
+    head_cell = (fx + dx, fy + 1, fz + dz)
+    foot_blk = _read_block(cache, ex.client, foot_cell, dim)
+    head_blk = _read_block(cache, ex.client, head_cell, dim)
+    if not (floor_blk and is_safe_solid_floor(floor_blk)):
         return False
-    return False
-
-
-def _try_climb_ranged_pit(
-    ex: "Executor", state: "State", st: dict, threat: tuple[float, float, float], cache: Any, dim: str,
-) -> Generator[dict, None, bool]:
-    """短梯最多升三格；先确认整条路线，且每一级都必须实际踩上去。"""
-    fx, fy, fz = block_cell(st["pos"])
-
-    def block(cell: Cell) -> Optional[dict]:
-        return _read_block(cache, ex.client, cell, dim)
-
-    def clear(cell: Cell) -> bool:
-        b = block(cell)
-        return is_clear_space(b) and not _is_water_cell(b)
-
-    def stand(cell: Cell) -> Generator[dict, None, bool]:
-        x, y, z = cell
-        if not _is_dry_standable(cache, ex.client, cell, dim):
-            return False
-        target = [x + 0.5, float(y), z + 0.5]
-        if not (yield from _move_to_bounded(ex, target, rng=0, timeout=2.2, ranged_pit_step=True)):
-            return False
-        after = _refresh_status(ex, state)
-        p = _valid_vec3(after.get("pos"))
-        return (
-            after.get("alive") is not False and after.get("on_ground") is True
-            and p is not None and math.dist(p, target) <= 0.35
-        )
-
-    if not clear((fx, fy + 2, fz)):
+    if not (foot_blk and head_blk and is_clear_space(foot_blk) and is_clear_space(head_blk)):
         return False
-    ax, az = st["pos"][0] - threat[0], st["pos"][2] - threat[2]
-    dirs = sorted(_CARDINALS, key=lambda d: -(d[0] * ax + d[1] * az))
-    materials = total_placeable(state)
-    for dx, dz in dirs:
-        if dx * ax + dz * az < 0:
+
+    placed = 0
+    for cell in (foot_cell, head_cell):
+        if eye_to_block_dist(st, cell) > PLACE_EYE_REACH or total_placeable(state) < 1:
             break
-        nx, nz = fx + dx, fz + dz
-        for distance in (1, 2):
-            rx, rz = fx + distance * dx, fz + distance * dz
-            for rise in (2, 3):
-                rim = (rx, fy + rise, rz)
-                if not _is_dry_standable(cache, ex.client, rim, dim):
-                    continue
-                if distance == 2 and rise == 2:
-                    # 有一步台阶但被单格墙/顶卡住：只拆一格，随后踏上已知安全的坑沿。
-                    first = (nx, fy + 1, nz)
-                    head = (nx, fy + 2, nz)
-                    if is_safe_solid_floor(block((nx, fy, nz))) and clear((nx, fy + 3, nz)):
-                        dig = head if clear(first) and not clear(head) else first if clear(head) and not clear(first) else None
-                        if (
-                            dig is not None and _is_fast_breachable(block(dig), bool(best_pickaxe(state)))
-                            and can_reach_block(ex, st, dig)
-                        ):
-                            return (
-                                (yield from _dig_breach_cell(ex, state, cache, dim, dig))
-                                and (yield from stand(first))
-                                and (yield from stand(rim))
-                            )
-                if not materials:
-                    continue
-                sides = ((dx, dz),) if distance == 2 else tuple(d for d in dirs if d != (dx, dz))
-                for sx, sz in sides:
-                    bx, bz = fx + sx, fz + sz
-                    steps = [(bx, fy + 1, bz)]
-                    if distance == 1 or rise == 3:
-                        steps.append((fx, fy + rise - 1, fz))
-                    if distance == 2 and rise == 3:
-                        steps.append((bx, fy + 2, bz))
-                    # 为每个落脚点从下往上补支撑，不依赖悬空或对角放置。
-                    added: set[Cell] = set()
-                    plan: list[tuple[Cell, list[list[int]]]] = []
-                    for x, y, z in steps:
-                        if not all(clear((x, y + dy, z)) for dy in (0, 1, 2)):
-                            break
-                        column = []
-                        for by in range(y - 1, fy - 2, -1):
-                            cell = (x, by, z)
-                            b = block(cell)
-                            if cell in added or is_safe_solid_floor(b):
-                                break
-                            if bare((b or {}).get("name")) not in _COVERED_AIR:
-                                break
-                            column.append(cell)
-                        else:
-                            break
-                        if cell not in added and not is_safe_solid_floor(b):
-                            break
-                        added.update(column)
-                        plan.append(((x, y, z), [list(c) for c in reversed(column)]))
-                    if len(plan) != len(steps) or not 0 < len(added) <= materials:
-                        continue
-                    for dest, cells in plan:
-                        for cell in cells:
-                            current = _refresh_status(ex, state)
-                            if current.get("alive") is False or not can_reach_block(
-                                ex, current, [cell[0], cell[1] - 1, cell[2]], reach=PLACE_EYE_REACH,
-                            ):
-                                return False
-                            try:
-                                # 每次只铺一格；台阶移动仍走紧急逃生的 2.2s 上限。
-                                yield from nav.step_up_1x2(ex, state, [cell])
-                            except Replan as err:
-                                if _is_preemption(err):
-                                    raise
-                                yield rec("place", pos=cell, error_code=failure(err)[0])
-                                return False
-                        if not (yield from stand(dest)):
-                            return False
-                    return (yield from stand(rim))
-    return False
-
-
-def _try_recover_ranged_pit(
-    ex: "Executor", state: "State", st: dict, cache: Any, dim: str,
-) -> Generator[dict, None, bool]:
-    def dry_position(status: dict) -> Optional[tuple[float, float, float]]:
-        if (
-            status.get("alive") is False or status.get("on_ground") is not True
-            or status.get("in_water") or status.get("submerged") or status.get("in_lava")
-        ):
-            return None
-        return _valid_vec3(status.get("pos"))
-
-    hostile = st.get("nearest_hostile") or {}
-    p = dry_position(st)
-    if p is None or bare(hostile.get("name")).strip().lower() not in _RANGED_HOSTILES:
-        return False
-    threat = _ranged_threat_pos(ex, p, hostile)
-    if threat is None:
-        return False
-    if math.dist(p, threat) >= 4.5:
-        covered = yield from _try_place_ranged_barricade(ex, state, st, threat, cache, dim)
-        st = _refresh_status(ex, state)
-        p = dry_position(st)
-        if p is None:
-            return False
-        hostile = st.get("nearest_hostile") or {}
-        if not hostile:
-            return True
-        if bare(hostile.get("name")).strip().lower() not in _RANGED_HOSTILES:
-            return False
-        threat = _ranged_threat_pos(ex, p, hostile)
-        if threat is None:
-            return False
-        if covered and math.dist(p, threat) >= 4.5 and _is_ranged_los_blocked(ex, *p, threat, cache, dim):
-            return True
-    if not (yield from _try_climb_ranged_pit(ex, state, st, threat, cache, dim)):
-        return False
-    setattr(state, "_escape_blocked_yaws", None)
-    yield rec("ranged_pit_exit", pos=state.snapshot().get("pos"), threat_id=hostile.get("id"))
-    return True
+        block = pick_placeable(state)
+        cell_pos = list(cell)
+        ok = yield from _exec_step(
+            "place",
+            lambda b=block, p_pos=cell_pos: ex.place(b, pos=p_pos),
+            on_ok=lambda p_pos=cell_pos: cache.invalidate(p_pos, dimension=dim),
+            item=block,
+            pos=cell_pos,
+            skeleton_cover=True,
+        )
+        if not ok:
+            break
+        placed += 1
+        if getattr(state, "inventory_dirty", False):
+            try:
+                state.refresh_inventory(ex.client)
+            except AttributeError:
+                pass
+        st_next = _refresh_status(ex, state)
+        if st_next.get("pos"):
+            st = st_next
+    return placed >= 2
 
 
 def _strafe_control_keys(dx: float, dz: float, face_yaw: float) -> dict[str, bool]:
@@ -2100,13 +1924,6 @@ def _flee_hostile(ex: "Executor", state: "State") -> Generator[dict, None, bool]
     hurt_ent_name = bare(hurt_ent_now.get("name")).strip().lower() if hurt_ent_now else ""
     recent_hurt_ranged = hurt_src_now in ("arrow", "trident") or hurt_ent_name in _RANGED_HOSTILES
     is_ranged = (h_name in _RANGED_HOSTILES) or recent_hurt_ranged
-    ranged_stalls = 0
-
-    def note_ranged_control(ok: bool, before: tuple[float, float, float], after: Any) -> None:
-        nonlocal ranged_stalls
-        if h_name in _RANGED_HOSTILES:
-            p = _valid_vec3(after) if ok else None
-            ranged_stalls = ranged_stalls + 1 if p and math.hypot(p[0] - before[0], p[2] - before[2]) < 0.35 else 0
 
     # 无敌对生物时的 void_risk 脱险：禁止执行盲目 12 格 move_to + 悬崖疾跑跳，仅就近踏上已确认实心干地
     if not hostile and not _collect_nearby_hostiles(ex, px, py, pz, hostile, radius=18):
@@ -2279,7 +2096,7 @@ def _flee_hostile(ex: "Executor", state: "State") -> Generator[dict, None, bool]
                     hostile_dir=(-ux, -uz) if h_pos is not None else None,
                 )
                 if safe_hold_yaw is not None:
-                    ok_hold, _ = yield from _control_step(
+                    yield from _control_step(
                         ex,
                         record_extra={"skeleton_cover": True},
                         forward=True,
@@ -2289,7 +2106,6 @@ def _flee_hostile(ex: "Executor", state: "State") -> Generator[dict, None, bool]
                         ms=850,
                     )
                     st_hold = _refresh_status(ex, state)
-                    note_ranged_control(ok_hold, (px, py, pz), st_hold.get("pos"))
                     if st_hold.get("alive") is False:
                         return False
                     hp_after = st_hold.get("pos") or [px, py, pz]
@@ -2333,7 +2149,6 @@ def _flee_hostile(ex: "Executor", state: "State") -> Generator[dict, None, bool]
                             _set_shield(ex, state, False)
                     if ok_strafe:
                         st_after_cov = _refresh_status(ex, state)
-                        note_ranged_control(ok_strafe, (px, py, pz), st_after_cov.get("pos"))
                         ap = st_after_cov.get("pos") or [px, py, pz]
                         if (
                             math.hypot(float(ap[0]) - px, float(ap[2]) - pz) >= 0.5
@@ -2356,13 +2171,12 @@ def _flee_hostile(ex: "Executor", state: "State") -> Generator[dict, None, bool]
                 shield_up = _set_shield(ex, state, True)
                 try:
                     _look_at_hostile(ex, h_pos, shield_yaw, prefer_yaw=use_bisector)
-                    ok_back, _ = yield from _control_step(ex, back=True, yaw=shield_yaw, ms=550)
+                    yield from _control_step(ex, back=True, yaw=shield_yaw, ms=550)
                 finally:
                     if shield_up:
                         _set_shield(ex, state, False)
                 st_mid = _refresh_status(ex, state)
                 mid_pos = st_mid.get("pos")
-                note_ranged_control(ok_back, (px, py, pz), mid_pos)
                 if mid_pos and len(mid_pos) >= 3:
                     px, py, pz = float(mid_pos[0]), float(mid_pos[1]), float(mid_pos[2])
             elif (
@@ -2868,14 +2682,12 @@ def _flee_hostile(ex: "Executor", state: "State") -> Generator[dict, None, bool]
                     ex, forward=True, sprint=True, jump=blk_jump, yaw=safe_blk_yaw, ms=800,
                 )
                 if not ok_blk:
-                    ranged_stalls = 0
                     break
                 st_blk = _refresh_status(ex, state)
                 if st_blk.get("alive") is False:
                     return False
                 st_cur = st_blk
                 bpos = st_blk.get("pos")
-                note_ranged_control(ok_blk, before_blk, bpos)
                 moved_blk_xz = 0.0
                 if isinstance(bpos, (list, tuple)) and len(bpos) >= 3:
                     px, py, pz = float(bpos[0]), float(bpos[1]), float(bpos[2])
@@ -2964,17 +2776,14 @@ def _flee_hostile(ex: "Executor", state: "State") -> Generator[dict, None, bool]
     # 脱险寻路超时上限压紧至 2.2s（原 5.0s）：一旦地形/矿洞墙体导致 pathfinder 原地重算卡滞，
     # 最多 2.2s 即中止并转入实时换向疾跑跳，严禁原地站桩 5s 连吃 3~4 箭/刀致死。
     before_mt = (px, py, pz)
-    move_error = yield from _move_to_error(
+    moved = yield from _move_to_bounded(
         ex, [round(px + ux * flee_stride, 2), py, round(pz + uz * flee_stride, 2)], rng=2, timeout=2.2,
     )
-    moved = not move_error
     if not moved:
         st_retry = _refresh_status(ex, state)
         rpos = st_retry.get("pos")
         if isinstance(rpos, (list, tuple)) and len(rpos) >= 3:
             px, py, pz = float(rpos[0]), float(rpos[1]), float(rpos[2])
-        if not _valid_vec3(rpos) or math.hypot(px - before_mt[0], pz - before_mt[2]) >= 0.35:
-            ranged_stalls = 0
         # move_to 超时/失败期间角色可能已移动数格，兜底疾跑前必须在新坐标重扫敌群，避免盲冲苦力怕/骷髅
         retry_hostile = st_retry.get("nearest_hostile") or {}
         in_w_retry = bool(st_retry.get("in_water") or st_retry.get("submerged"))
@@ -3019,14 +2828,11 @@ def _flee_hostile(ex: "Executor", state: "State") -> Generator[dict, None, bool]
             ok_rt, _ = yield from _control_step(
                 ex, forward=True, sprint=True, jump=not zero_stall, yaw=safe_retry_yaw, ms=800,
             )
-            if not ok_rt:
-                ranged_stalls = 0
             if ok_rt:
                 st_rt_chk = _refresh_status(ex, state)
                 if st_rt_chk.get("alive") is False:
                     return False
                 rt_pos_chk = st_rt_chk.get("pos")
-                note_ranged_control(ok_rt, before_retry, rt_pos_chk)
                 moved_rt_xz = (
                     math.hypot(float(rt_pos_chk[0]) - before_retry[0], float(rt_pos_chk[2]) - before_retry[2])
                     if (isinstance(rt_pos_chk, (list, tuple)) and len(rt_pos_chk) >= 3)
@@ -3064,12 +2870,9 @@ def _flee_hostile(ex: "Executor", state: "State") -> Generator[dict, None, bool]
                         )
                         if safe_pivot is not None:
                             piv_jump = _needs_step_jump(ex, px, py, pz, safe_pivot, cache, dim)
-                            ok_piv, _ = yield from _control_step(
+                            yield from _control_step(
                                 ex, forward=True, sprint=True, jump=piv_jump, yaw=safe_pivot, ms=700,
                             )
-                            if h_name in _RANGED_HOSTILES:
-                                pivot_pos = _refresh_status(ex, state).get("pos")
-                                note_ranged_control(ok_piv, _valid_vec3(rt_pos_chk) or before_retry, pivot_pos)
             # 无盾遭远程弓箭/三叉戟追射（骷髅仇恨/射程 16~20 格）：若首段兜底疾跑通畅（>=2m）但敌怪仍在 18m 内且无掩体遮挡，
             # 顺势补第二段 800ms 疾跑跳一次性拉断 16m 仇恨链，避免停在 14.8m 空地 4s 后再挨箭
             if ok_rt and is_ranged and not has_shield:
@@ -3113,8 +2916,6 @@ def _flee_hostile(ex: "Executor", state: "State") -> Generator[dict, None, bool]
                     _set_shield(ex, state, False)
 
     st_after = _refresh_status(ex, state)
-    if st_after.get("alive") is False:
-        return False
     after_hostile = st_after.get("nearest_hostile") or {}
     if moved and isinstance(after_hostile, dict) and after_hostile:
         after_d = after_hostile.get("dist")
@@ -3148,8 +2949,6 @@ def _flee_hostile(ex: "Executor", state: "State") -> Generator[dict, None, bool]
         if isinstance(h_pos, (list, tuple)) and len(h_pos) >= 3:
             return math.dist(after_pos[:3], h_pos[:3]) > math.dist([px, py, pz], h_pos[:3]) + 0.5
         return True
-    if move_error == "path_not_found" and h_name in _RANGED_HOSTILES and h_dist >= 4.5 and ranged_stalls >= 2:
-        return (yield from _try_recover_ranged_pit(ex, state, st_after, cache, dim))
     return False
 
 
