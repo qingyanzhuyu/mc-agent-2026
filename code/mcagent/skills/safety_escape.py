@@ -6,6 +6,7 @@ import time
 from collections.abc import Mapping
 from typing import Any, Callable, Generator, Optional
 
+from ..runtime import Replan
 from .base import Param, Skill, rec
 from .registry import register
 
@@ -202,6 +203,13 @@ class EmergencyEscape(Skill):
                         close()
                 self._sealed_corridor = bool(ok and sealed_places >= 2)
                 self._cover_taken = bool(ok and cover_ok)
+                if intent == "flee":
+                    # Skill.step() treats any generator return as success. Fail here so
+                    # the loop keeps the hazard active and can dispatch its scout fallback.
+                    if reason := self.verify_done(state):
+                        raise Replan(reason)
+                    if not ok:
+                        raise Replan("脱离未完成：未找到可确认的安全退路")
                 return ok
             return (yield from _fallback_escape_step(ex, state, intent))
         finally:

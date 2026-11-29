@@ -7,10 +7,12 @@ import unittest
 from typing import Any, Iterator
 from unittest.mock import patch
 
+from mcagent.client import ApiError
 from mcagent.loop import CampaignPlanner, LoopConfig, MainLoop, RulePlanner, reset_world_memo
 from mcagent.runtime import Replan, RuntimeConfig, State
 from mcagent.skills import Param, Skill, rec
 from mcagent.skills.base import _COOLDOWN
+from mcagent.skills.safety_escape import EmergencyEscape
 from mcagent.skills.testing import CountingExecutor, GridWorld
 
 
@@ -438,6 +440,47 @@ class TestMainLoopSafetyIntentAck(unittest.TestCase):
         self.assertEqual(executed[1], ("gather_wood", {"count": 3}))
         self.assertEqual(sum(1 for name, _ in executed if name == "emergency_escape"), 1)
         self.assertIsNone(state.safety_intent)
+
+    def test_pinned_flee_replans_into_scout_without_acknowledging_failure(self) -> None:
+        class PinnedEscapeWorld(_LoopMockClient):
+            def control(self, **keys: Any) -> dict:
+                return {"pos": list(self.st["pos"]), "moved": 0, "on_ground": False}
+
+            def move_to(self, *args, rng=1, **kwargs) -> dict:
+                if rng == 2:
+                    raise ApiError("timeout", "Read timed out")
+                result = super().move_to(*args, rng=rng, **kwargs)
+                self.st.pop("nearest_hostile", None)
+                return result
+
+        client = PinnedEscapeWorld(blocks={(x, 63, z): "stone" for x in range(-5, 6) for z in range(-5, 6)})
+        client.st.update(
+            nearest_hostile={"id": 1, "name": "enderman", "dist": 1.6, "pos": [0.5, 65.0, 1.75]},
+            dimension="overworld",
+            on_ground=False,
+        )
+        state = State(dataclasses.replace(RuntimeConfig(), status_ttl_s=0.0))
+        state.set_safety_intent({"kind": "flee", "why": "monitor: enderman 距离 1.6", "severity": "soft"})
+        ex = CountingExecutor(client, state)
+        planner = CampaignPlanner(
+            mode="campaign", strategy="rule", min_verified="offline",
+            registry=_make_registry(escape_cls=EmergencyEscape),
+        )
+        logs = []
+        loop = MainLoop(
+            client, state, ex, planner,
+            config=LoopConfig(max_steps=20, idle_sleep_s=0, enable_monitor=False, enable_roadside_scan=False),
+            log=logs.append,
+        )
+        with patch("mcagent.skills.base.time.time", return_value=1000.0):
+            res = loop.run()
+        self.assertEqual(res.skills_replan, 1)
+        self.assertIn("control", ex.acts)
+        self.assertTrue(any("敌对生物仍处于近战威胁距离" in line for line in logs))
+        self.assertTrue(any(
+            "<scout_island:explore:island>" in line and "安全意图兜底脱险 (flee: monitor:" in line
+            for line in logs
+        ))
 
     def test_mainloop_replan_clears_resolved_hazard_intent(self) -> None:
         executed: list[tuple[str, dict[str, Any]]] = []

@@ -1319,6 +1319,7 @@ def _pick_cliff_safe_yaw(
     dim: str,
     *,
     avoid_water: bool = False,
+    tried_yaws: Sequence[float] = (),
     hostile_dir: Optional[tuple[float, float]] = None,
     lookahead: int = 5,
 ) -> Optional[float]:
@@ -1336,15 +1337,21 @@ def _pick_cliff_safe_yaw(
         dx, dz = -math.sin(yaw), -math.cos(yaw)
         return (dx * h_unit[0] + dz * h_unit[1]) > 0.70
 
-    primary_cands = [preferred_yaw + off for off in offsets[:5] if not _toward_hostile(preferred_yaw + off)]
-    secondary_cands = [preferred_yaw + off for off in offsets[5:] if not _toward_hostile(preferred_yaw + off)]
+    # 选出换向角后仍要防坠，但防坠过滤不能把已确认零位移的朝向重新选回来。
+    candidates = [
+        (idx, cand)
+        for idx, cand in enumerate(preferred_yaw + off for off in offsets)
+        if not any(_yaw_diff(cand, ty) < 0.65 for ty in tried_yaws)
+    ]
+    away = [(idx, cand) for idx, cand in candidates if not _toward_hostile(cand)]
+    primary_cands = [cand for idx, cand in away if idx < 5]
+    secondary_cands = [cand for idx, cand in away if idx >= 5]
     _prefetch_cells(
         ex, cache,
         _sprint_yaw_probe_cells(px, py, pz, primary_cands, lookahead=lookahead, include_under=True),
         dim,
     )
     secondary_prefetched = False
-    fallback_prefetched = False
 
     def _ensure_secondary(idx: int) -> None:
         nonlocal secondary_prefetched
@@ -1356,34 +1363,17 @@ def _pick_cliff_safe_yaw(
             )
             secondary_prefetched = True
 
-    if avoid_water:
-        for idx, offset in enumerate(offsets):
-            cand = preferred_yaw + offset
-            if _toward_hostile(cand):
-                continue
+    for aw in ((True, False) if avoid_water else (False,)):
+        for idx, cand in away:
             _ensure_secondary(idx)
-            if _is_sprint_yaw_safe(ex, px, py, pz, cand, cache, dim, lookahead=lookahead, avoid_water=True):
+            if _is_sprint_yaw_safe(ex, px, py, pz, cand, cache, dim, lookahead=lookahead, avoid_water=aw):
                 return cand
-    for idx, offset in enumerate(offsets):
-        cand = preferred_yaw + offset
-        if _toward_hostile(cand):
-            continue
-        _ensure_secondary(idx)
-        if _is_sprint_yaw_safe(ex, px, py, pz, cand, cache, dim, lookahead=lookahead, avoid_water=False):
-            return cand
     if h_unit is not None:
-        # 仅当所有非直冲方向全部为深崖/岩浆时才允许回退兜底
-        if not fallback_prefetched:
-            fallback_cands = [preferred_yaw + off for off in offsets if _toward_hostile(preferred_yaw + off)]
-            _prefetch_cells(
-                ex, cache,
-                _sprint_yaw_probe_cells(px, py, pz, fallback_cands, lookahead=lookahead),
-                dim,
-            )
-            fallback_prefetched = True
+        # 仅当所有非直冲方向均不可用时，才考虑未试过的朝敌方向。
+        toward = [cand for _, cand in candidates if _toward_hostile(cand)]
+        _prefetch_cells(ex, cache, _sprint_yaw_probe_cells(px, py, pz, toward, lookahead=lookahead), dim)
         for aw in ((True, False) if avoid_water else (False,)):
-            for offset in offsets:
-                cand = preferred_yaw + offset
+            for cand in toward:
                 if _is_sprint_yaw_safe(ex, px, py, pz, cand, cache, dim, lookahead=lookahead, avoid_water=aw):
                     return cand
     return None
@@ -2023,6 +2013,7 @@ def _flee_hostile(ex: "Executor", state: "State") -> Generator[dict, None, bool]
                 safe_creeper_yaw = _pick_cliff_safe_yaw(
                     ex, px, py, pz, creeper_pref_yaw, cache, dim,
                     avoid_water=not in_water_init,
+                    tried_yaws=tried_yaws,
                     hostile_dir=(-ux, -uz) if h_pos is not None else None,
                     lookahead=3 if close_fast_escape else 5,
                 )
@@ -2101,6 +2092,7 @@ def _flee_hostile(ex: "Executor", state: "State") -> Generator[dict, None, bool]
                 safe_hold_yaw = _pick_cliff_safe_yaw(
                     ex, px, py, pz, hold_pref_yaw, cache, dim,
                     avoid_water=True,
+                    tried_yaws=tried_yaws,
                     hostile_dir=(-ux, -uz) if h_pos is not None else None,
                 )
                 if safe_hold_yaw is not None:
@@ -2224,6 +2216,7 @@ def _flee_hostile(ex: "Executor", state: "State") -> Generator[dict, None, bool]
             safe_burst_yaw = _pick_cliff_safe_yaw(
                 ex, px, py, pz, burst_pref_yaw, cache, dim,
                 avoid_water=not in_water_init,
+                tried_yaws=tried_yaws,
                 hostile_dir=(-ux, -uz) if h_pos is not None else None,
                 lookahead=3,
             )
@@ -2298,6 +2291,7 @@ def _flee_hostile(ex: "Executor", state: "State") -> Generator[dict, None, bool]
                     safe_alt_yaw = _pick_cliff_safe_yaw(
                         ex, px, py, pz, alt_yaw, cache, dim,
                         avoid_water=not bool(st_mid.get("in_water") or st_mid.get("submerged")),
+                        tried_yaws=tried_yaws,
                         hostile_dir=(-ux, -uz) if h_pos is not None else None,
                         lookahead=3 if (float(mid_dist_val) < 3.5 or (mid_name == "creeper" and float(mid_dist_val) <= 6.5 and not has_shield)) else 5,
                     )
@@ -2363,6 +2357,7 @@ def _flee_hostile(ex: "Executor", state: "State") -> Generator[dict, None, bool]
                 cand_yaw = away_yaw
             safe_fast_yaw = _pick_cliff_safe_yaw(
                 ex, px, py, pz, cand_yaw, cache, dim, lookahead=3 if cur_fast_dist < 3.5 else 5,
+                tried_yaws=tried_yaws,
             )
             if safe_fast_yaw is None:
                 sprint_supported = False
@@ -2676,6 +2671,7 @@ def _flee_hostile(ex: "Executor", state: "State") -> Generator[dict, None, bool]
                 safe_blk_yaw = _pick_cliff_safe_yaw(
                     ex, px, py, pz, blk_alt_yaw, cache, dim,
                     avoid_water=True,
+                    tried_yaws=tried_yaws,
                     hostile_dir=(-ux, -uz) if h_pos is not None else None,
                 )
                 if safe_blk_yaw is None:
@@ -2739,6 +2735,7 @@ def _flee_hostile(ex: "Executor", state: "State") -> Generator[dict, None, bool]
         )
         safe_pb = _pick_cliff_safe_yaw(
             ex, px, py, pz, pb_yaw, cache, dim, avoid_water=True, hostile_dir=(-ux, -uz), lookahead=3,
+            tried_yaws=tried_yaws,
         )
         if safe_pb is not None:
             ok_pb, _ = yield from _control_step(
@@ -2755,8 +2752,12 @@ def _flee_hostile(ex: "Executor", state: "State") -> Generator[dict, None, bool]
                 if isinstance(d_pb, (int, float)) and not isinstance(d_pb, bool) and float(d_pb) >= effective_hostile_flee_dist(state, h_name):
                     return True
                 p_pb = st_pb.get("pos")
-                if isinstance(p_pb, (list, tuple)) and len(p_pb) >= 3 and math.hypot(float(p_pb[0]) - px, float(p_pb[2]) - pz) >= 1.5:
-                    return True
+                if p_pb and len(p_pb) >= 3:
+                    moved_pb = math.hypot(float(p_pb[0]) - px, float(p_pb[2]) - pz)
+                    if moved_pb >= 1.5:
+                        return True
+                    if moved_pb < 0.35:
+                        _record_blocked_yaw(state, dim, px, pz, safe_pb)
                 return False
 
     flee_stride = 18.0 if (is_ranged and not has_shield) else (16.0 if is_creeper else 12.0)
@@ -2817,6 +2818,7 @@ def _flee_hostile(ex: "Executor", state: "State") -> Generator[dict, None, bool]
             safe_retry_yaw = _pick_cliff_safe_yaw(
                 ex, px, py, pz, retry_yaw, cache, dim,
                 avoid_water=not in_w_retry,
+                tried_yaws=tried_yaws,
                 hostile_dir=(-ux, -uz) if h_pos is not None else None,
             )
         else:
@@ -2863,6 +2865,7 @@ def _flee_hostile(ex: "Executor", state: "State") -> Generator[dict, None, bool]
                         safe_pivot = _pick_cliff_safe_yaw(
                             ex, px, py, pz, pivot_yaw, cache, dim,
                             avoid_water=not in_w_retry,
+                            tried_yaws=tried_yaws,
                             hostile_dir=(-ux, -uz) if h_pos is not None else None,
                         )
                         if safe_pivot is not None:

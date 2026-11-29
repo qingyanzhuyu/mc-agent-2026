@@ -710,7 +710,7 @@ class RulePlanner:
         esc = self._build_emergency_escape(intent, state)
         if esc is not None:
             return PlanDecision(esc, "rule", f"安全意图应急脱险 ({intent}: {why})", safety_escape=True)
-        # 窄测试注册表未注册 emergency_escape 时，平稳回退到现有 scout_island 脱困
+        # 应急技能不可用或本轮失败尚在冷却：换 scout 的地形脱困路线，不立即重跑同一技能。
         radius = 16 if intent in ("surface", "douse", "escape_lava") else 24
         sc = self._try_make("scout_island", {"radius": radius}, state)
         if sc is not None:

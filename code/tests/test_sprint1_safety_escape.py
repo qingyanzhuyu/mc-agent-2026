@@ -22,6 +22,7 @@ from typing import Any, Callable, Optional
 
 from mcagent.runtime import (
     Executor,
+    Replan,
     RuntimeConfig,
     Safety,
     SafetyMonitor,
@@ -31,10 +32,10 @@ from mcagent.runtime import (
     has_equipped_armor,
 )
 from mcagent.skills.base import _COOLDOWN
-from mcagent.skills.escape import _try_seal_underground_tunnel, escape_hazard_step
+from mcagent.skills.escape import _pick_cliff_safe_yaw, _try_seal_underground_tunnel, escape_hazard_step
 from mcagent.skills.safety_escape import EmergencyEscape
 from mcagent.skills.testing import CountingExecutor, GridWorld, drive
-from mcagent.skills.voxel_cache import reset_all_voxel_caches
+from mcagent.skills.voxel_cache import reset_all_voxel_caches, voxel_cache_for
 
 
 class _ProbeSafetyClient:
@@ -603,10 +604,18 @@ class Sprint1SkillsEscapeTests(unittest.TestCase):
         )
         ex, state = world.session()
         skill = EmergencyEscape(intent="flee")
-        drive(skill, ex, state)
+        with self.assertRaisesRegex(Replan, "敌对生物仍处于近战威胁距离"):
+            drive(skill, ex, state)
 
         reason = skill.verify_done(state)
         self.assertTrue(bool(reason))
+
+    def test_cliff_filter_does_not_turn_back_into_a_stalled_heading(self) -> None:
+        world = _Sprint1World(blocks={(x, 63, 0): "stone" for x in range(-5, 1)})
+        ex, state = world.session()
+        args = (ex, 0.5, 64.0, 0.5, 0.0, voxel_cache_for(state), "overworld")
+        self.assertAlmostEqual(_pick_cliff_safe_yaw(*args), math.pi / 2)
+        self.assertIsNone(_pick_cliff_safe_yaw(*args, tried_yaws=[math.pi / 2]))
 
     def test_scenario_e_skeleton_los_break_cover_preferred_and_verified(self) -> None:
         for hp in (20.0, 10.0):
