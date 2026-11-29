@@ -16,7 +16,7 @@ from ..planner.scheduler import DecisionScheduler
 from ..runtime import State
 from ..skills.world_memo import memo_for
 from .context import DecisionContext, ObjectiveRecord, build_decision_context, classify_failure_kind, is_daytime
-from .goals import is_goal_achieved
+from .goals import _locality_bonus_multiplier, is_goal_achieved, normalize_goal_ids, survival_readiness_multiplier
 from .strategy_async import (
     dispatch_async_objective, dispatch_async_skill_fallback, invalidate_pending_async, poll_async_scheduler,
 )
@@ -26,6 +26,7 @@ if TYPE_CHECKING:
 
 DEFAULT_STRATEGY_REVIEW_S: float = 600.0
 DEFAULT_LANDMARK_COOLDOWN_S: float = 15.0
+_STARTUP_MILESTONES = frozenset({"mine_stone", "upgrade_tools", "smelt_iron"})
 _UTILITY_SURVIVAL_SKILLS: frozenset[str] = frozenset({
     "eat_food", "scout_island", "survey_island", "gather_food", "manage_camp_chest",
 })
@@ -133,26 +134,55 @@ class StrategyOrchestrator:
             return True
         return state.count("iron_ingot") >= 1 or state.count("iron_pickaxe") >= 1
 
-    def rule_objective(self, state: State, *, exclude_goals: Collection[str] = (), now: Optional[float] = None) -> Optional[Objective]:
-        """规则战略：取现有 `_rank()` 性价比第一名且战术可展开的 `root_goal` 封装为 `Objective`。"""
+    def rule_objective(
+        self, state: State, *, exclude_goals: Collection[str] = (), now: Optional[float] = None,
+        prefer_near_term: bool = False,
+    ) -> Optional[Objective]:
+        """从所有可展开的根目标选取贴现 ROI 最高者，不先按共享战术步裁剪。"""
         p = self.planner
+        rules = p.rules
         t_now = self.clock() if now is None else float(now)
-        excluded, seen_roots = set(exclude_goals), set()
-        woken_hubs = p.rules.refresh_environment_blocks(state)
-        for gid in woken_hubs or ():
+        for gid in rules.refresh_environment_blocks(state):
             self._consecutive_goal_fails[gid] = 0
-        for step in p.rules._rank(state):
-            root = step.root_goal
-            if root.id in seen_roots or root.id in excluded:
-                continue
-            seen_roots.add(root.id)
-            candidate_obj = Objective(
-                goal_id=root.id, budget_s=objective.clamp_budget(root.budget_s),
-                why=f"规则性价比第1（{step.path_score}分/{step.path_cost:.0f}s）", source="rule", started_at=t_now,
+        candidates, _ = objective.collect_objective_candidates(
+            state, ledger=rules.ledger, registry=p.registry, min_verified=p.min_verified,
+            include_stages=rules.include_stages, focus_goals=p.target_goal, completed_advs=rules.completed_advancements,
+            ep_goal_fails=rules.ep_goal_fails, ep_goal_elapsed=rules.ep_goal_elapsed, telemetry=rules.telemetry,
+            environment_blocks=rules._environment_blocks, reservation_book=p.reservations,
+            hub_suspensions=rules._hub_suspensions, abandoned_goals=rules._abandoned_goals,
+            exclude_goals=exclude_goals,
+        )
+        if not candidates:
+            return None
+
+        focus_roots = set(normalize_goal_ids(p.target_goal))
+        memo = memo_for(state)
+        defer_unscouted = prefer_near_term or objective.has_quick_iron_candidate(candidates)
+        bootstrap = not self.is_iron_complete(state)
+
+        def _rank_key(c: objective.ObjectiveCandidate) -> tuple[bool, bool, bool, bool, float]:
+            root = rules.ledger_map[c.goal_id]
+            step = rules.ledger_map[c.missing_prereqs[0]] if c.missing_prereqs else root
+            focused = root.id in focus_roots
+            mult = 1.0 if focused else survival_readiness_multiplier(
+                step, root, state, rules.completed_advancements, active_goals_by_id=rules.ledger_map, memo=memo,
+            ) * _locality_bonus_multiplier(root, state, memo)
+            # 只在空手阶段补偿木石底座的复用价值，不盖过已经能直接拿的顺路分。
+            if bootstrap and not focused and step.id == "prep_wood" and root.id in _STARTUP_MILESTONES:
+                mult *= 1.6
+            return (
+                focused,
+                root.id == step.id == "sleep_in_bed" and mult >= 5.0,
+                not (defer_unscouted and c.unscouted_resource),
+                prefer_near_term and c.score > 0 and len(c.missing_prereqs) <= 1,
+                (c.marginal_roi or 0.0) * mult,
             )
-            if self.make_tactical_planner(root.id).expand_objective_skill(state)[0] is not None:
-                return candidate_obj
-        return None
+
+        best = max(candidates, key=_rank_key)
+        return Objective(
+            goal_id=best.goal_id, budget_s=best.default_budget_s, source="rule", started_at=t_now,
+            why=f"规则贴现ROI={best.marginal_roi:.4f}（预计剩余{best.est_remaining_cost_s:.0f}s）",
+        )
 
     def build_context(
         self, state: State, *, current_objective: Optional[Objective] = None,
@@ -279,9 +309,10 @@ class StrategyOrchestrator:
                 p.rules.ep_goal_elapsed[spec.id] = max(p.rules.ep_goal_elapsed.get(spec.id, 0.0), prev_obj.budget_s)
                 excluded.add(spec.id)
 
-        rule_obj = self.rule_objective(state, exclude_goals=excluded, now=now)
-        if rule_obj is None and excluded and trigger == "budget_exceeded":
-            rule_obj = self.rule_objective(state, now=now)
+        timed_out = trigger == "budget_exceeded"
+        rule_obj = self.rule_objective(state, exclude_goals=excluded, now=now, prefer_near_term=timed_out)
+        if rule_obj is None and excluded and timed_out:
+            rule_obj = self.rule_objective(state, now=now, prefer_near_term=True)
         self.apply_objective(rule_obj, now=now)
         self._last_objective_decision_at = now
         if trigger == "landmark_opportunity":

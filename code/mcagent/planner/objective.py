@@ -15,7 +15,7 @@ import time
 from typing import TYPE_CHECKING, Any, Callable, Collection, Mapping, Optional, Sequence
 
 from ..runtime import State
-from ..skills.world_memo import memo_for
+from ..skills.world_memo import WorldResourceMemo, memo_for
 from .llm import LLMClient, LLMError
 
 if TYPE_CHECKING:
@@ -26,6 +26,12 @@ OBJECTIVE_SOURCES: tuple[str, ...] = ("rule", "llm")
 MIN_BUDGET_S: float = 60.0
 MAX_BUDGET_S: float = 1800.0
 _FORBIDDEN_KEYS: frozenset[str] = frozenset({"pos", "x", "y", "z", "entity_id"})
+_DISCOUNT_HORIZON_S = 600.0
+_UNMET_PREREQ_DISCOUNT = 0.85
+_QUICK_IRON_GOALS = frozenset({
+    "smelt_iron", "iron_tools", "obtain_armor", "lava_bucket", "deflect_arrow",
+    "tactical_fishing", "use_lodestone",
+})
 
 OBJECTIVE_SYSTEM_PROMPT = """你是 Minecraft 8 小时生存赛的战略目标规划器。每次只输出一个单行 JSON 对象，不要输出任何额外文字，不要使用 Markdown 代码块。
 
@@ -85,7 +91,7 @@ class Objective:
 
 @dataclass(frozen=True)
 class ObjectiveCandidate:
-    """目标菜单中的单行可选目标视图（按台账声明顺序展示，不透传规则排序）。"""
+    """目标菜单中的单行视图；边际 ROI 按到手时点贴现，不含战术排序倍率。"""
 
     goal_id: str
     title: str
@@ -95,6 +101,7 @@ class ObjectiveCandidate:
     missing_prereqs: tuple[str, ...] = ()
     default_budget_s: float = 180.0
     marginal_roi: Optional[float] = None
+    unscouted_resource: bool = False
 
 
 @dataclass(frozen=True)
@@ -124,36 +131,41 @@ def effective_include_stages(
     return goals_mod.OFFICIAL_CAMPAIGN_STAGES if min_verified == "live" else goals_mod.DEFAULT_CAMPAIGN_STAGES
 
 
-def compute_remaining_cost_and_prereqs(
-    goal: "GoalSpec", state: State, ledger_map: Mapping[str, "GoalSpec"], *,
-    completed_advs: Collection[str] = (), telemetry: Optional[Mapping[str, Mapping[str, Any]]] = None,
-) -> tuple[float, bool, tuple[str, ...]]:
-    """计算目标剩余链路预计成本（秒）、直接/传递前置是否全部满足及缺失前置列表。"""
+def _remaining_chain(
+    goal: "GoalSpec", state: State, ledger_map: Mapping[str, "GoalSpec"],
+    completed_advs: Collection[str], memo: WorldResourceMemo,
+) -> list["GoalSpec"]:
+    """以依赖优先的执行顺序收集未满足节点，合流前置只计一次。"""
     goals_mod, _ = _loop_modules()
     seen: set[str] = set()
-    missing_prereqs: list[str] = []
-    remaining_cost = 0.0
+    chain: list["GoalSpec"] = []
 
-    def _walk(node: "GoalSpec", is_root: bool) -> None:
-        nonlocal remaining_cost
+    def _walk(node: "GoalSpec") -> None:
         if node.id in seen:
             return
         seen.add(node.id)
-        if not is_root and goals_mod.is_prereq_satisfied(node, state, completed_advs):
-            return
         for pid in node.prereq_goals:
             parent = ledger_map.get(pid)
-            if parent is not None:
-                _walk(parent, False)
-        if not is_root:
-            missing_prereqs.append(node.id)
-        if is_root and goals_mod.is_goal_achieved(node, state, completed_advs):
-            return
-        remaining_cost += goals_mod.effective_goal_cost(node, telemetry)
+            if parent is not None and not goals_mod.is_prereq_satisfied(parent, state, completed_advs, memo=memo):
+                _walk(parent)
+        chain.append(node)
 
-    _walk(goal, True)
-    items_ok = all(goals_mod.check_item_expr(state, expr) for expr in goal.prereq_items)
-    return round(max(1.0, remaining_cost), 1), (not missing_prereqs and items_ok), tuple(missing_prereqs)
+    _walk(goal)
+    return chain
+
+
+def _discounted_chain_roi(
+    chain: Sequence["GoalSpec"], state: State, completed_advs: Collection[str], memo: WorldResourceMemo,
+    telemetry: Optional[Mapping[str, Mapping[str, Any]]],
+) -> tuple[float, float]:
+    goals_mod, _ = _loop_modules()
+    elapsed_s = discounted_score = 0.0
+    for step in chain:
+        elapsed_s += goals_mod.effective_goal_cost(step, telemetry)
+        # 死亡后补做已得分工具仍耗时，但不会再次得分。
+        if step.score and not goals_mod.is_goal_achieved(step, state, completed_advs, memo=memo):
+            discounted_score += step.score * math.exp(-elapsed_s / _DISCOUNT_HORIZON_S)
+    return elapsed_s, discounted_score / elapsed_s * _UNMET_PREREQ_DISCOUNT ** (len(chain) - 1)
 
 
 def _make_probe_planner(
@@ -196,36 +208,27 @@ def _format_hub_suspension_info(goal: "GoalSpec", susp: Any) -> SuspendedGoalInf
     )
 
 
-def _unmet_chain_landmarks(
-    goal: "GoalSpec",
-    state: State,
-    ledger_map: Mapping[str, "GoalSpec"],
-    completed_advs: Collection[str],
-    memo: Any,
-    goals_mod: Any,
-) -> tuple[str, ...]:
-    """收集目标自身及其未满足传递前置链上尚未在 WorldResourceMemo 中探明的地标/群系先验。"""
-    visited: set[str] = set()
-    missing: list[str] = []
-    seen_reqs: set[str] = set()
-
-    def _walk(node: "GoalSpec", is_root: bool) -> None:
-        if node.id in visited:
-            return
-        visited.add(node.id)
-        if not is_root and goals_mod.is_prereq_satisfied(node, state, completed_advs, memo=memo):
-            return
+def _chain_landmarks(
+    chain: Sequence["GoalSpec"], state: State, memo: WorldResourceMemo,
+) -> tuple[set[str], bool]:
+    """保留硬地标门；没见过且未持有的涂蜡、钻甲材料只影响优先级。"""
+    goals_mod, _ = _loop_modules()
+    missing: set[str] = set()
+    unscouted = False
+    for node in chain:
+        if node.id == "shiny_gear" and state.count("diamond") < 4:
+            unscouted |= not memo.query("diamond_ore", include_unreachable=True)
         for req in goals_mod.unmet_required_landmarks(node, memo):
-            if req not in seen_reqs:
-                seen_reqs.add(req)
-                missing.append(req)
-        for pid in node.prereq_goals:
-            parent = ledger_map.get(pid)
-            if parent is not None:
-                _walk(parent, False)
+            if node.id == "wax_on" and req == "bee_nest":
+                if state.count("honeycomb") < 1 and not memo.has_landmark("beehive"):
+                    unscouted = True
+            else:
+                missing.add(req)
+    return missing, unscouted
 
-    _walk(goal, True)
-    return tuple(missing)
+
+def has_quick_iron_candidate(candidates: Sequence[ObjectiveCandidate]) -> bool:
+    return any(c.goal_id in _QUICK_IRON_GOALS and not c.unscouted_resource for c in candidates)
 
 
 def collect_objective_candidates(
@@ -237,8 +240,9 @@ def collect_objective_candidates(
     reservation_book: Optional[ReservationBook] = None,
     hub_suspensions: Optional[Mapping[str, Any]] = None,
     abandoned_goals: Collection[str] = (),
+    exclude_goals: Collection[str] = (),
 ) -> tuple[list[ObjectiveCandidate], list[SuspendedGoalInfo]]:
-    """按台账静态声明顺序收集「可选且未达成目标」与「被环境挂起目标」（不透传规则性价比排序）。"""
+    """按台账声明顺序收集可选与挂起目标；已知铁器快分可做时，将盲找资源的路线后置。"""
     goals_mod, _ = _loop_modules()
     all_goals: tuple["GoalSpec", ...] = tuple(goals_mod.GOALS if ledger is None else ledger)
     ledger_map = {g.id: g for g in all_goals}
@@ -255,24 +259,16 @@ def collect_objective_candidates(
     memo = memo_for(state)
     susp_hub_map = dict(hub_suspensions or {})
     abandoned_set = set(abandoned_goals or ())
-    marginal_rois = goals_mod.compute_goal_marginal_rois(
-        state,
-        active_pool,
-        completed_advs=completed_advs,
-        target_goal=focus_goals,
-        ep_goal_fails=ep_goal_fails,
-        ep_goal_elapsed=ep_goal_elapsed,
-        telemetry=telemetry,
-        suspended_goals=set(susp_hub_map) | abandoned_set,
-        memo=memo,
-    )
+    focus_roots = set(goals_mod.normalize_goal_ids(focus_goals))
 
     eligible: list[ObjectiveCandidate] = []
     suspended: list[SuspendedGoalInfo] = []
     for g in active_pool:
-        if goals_mod.is_goal_achieved(g, state, completed_advs, memo=memo):
+        if g.id in exclude_goals or goals_mod.is_goal_achieved(g, state, completed_advs, memo=memo):
             continue
-        if focus_ids is None and _unmet_chain_landmarks(g, state, ledger_map, completed_advs, memo, goals_mod):
+        chain = _remaining_chain(g, state, ledger_map, completed_advs, memo)
+        missing_landmarks, unscouted = _chain_landmarks(chain, state, memo)
+        if focus_ids is None and missing_landmarks:
             continue
         if g.id in susp_hub_map:
             suspended.append(_format_hub_suspension_info(g, susp_hub_map[g.id]))
@@ -297,13 +293,15 @@ def collect_objective_candidates(
         if probe.expand_objective_skill(state)[0] is None:
             continue
 
-        rem_cost, prereqs_met, missing = compute_remaining_cost_and_prereqs(
-            g, state, ledger_map, completed_advs=completed_advs, telemetry=telemetry
-        )
-        m_roi = marginal_rois.get(g.id)
+        remaining_cost, roi = _discounted_chain_roi(chain, state, completed_advs, memo, telemetry)
+        missing = tuple(node.id for node in chain[:-1])
+        prereqs_met = not missing and all(goals_mod.check_item_expr(state, expr) for expr in g.prereq_items)
         eligible.append(ObjectiveCandidate(
-            g.id, g.title, g.score, rem_cost, prereqs_met, missing, clamp_budget(g.budget_s), marginal_roi=m_roi
+            g.id, g.title, g.score, round(remaining_cost, 1), prereqs_met, missing,
+            clamp_budget(g.budget_s), marginal_roi=roi, unscouted_resource=unscouted,
         ))
+    if has_quick_iron_candidate(eligible):
+        eligible.sort(key=lambda c: c.unscouted_resource and c.goal_id not in focus_roots)
     return eligible, suspended
 
 
@@ -416,9 +414,10 @@ def resolve_objective(
         return None, [f"目标 {goal_id} 当前处于枢纽临时挂起（唤醒条件={info.wake_on}），请改选其他平行目标"]
     if not focus_goals:
         memo = memo_for(state)
-        unmet = _unmet_chain_landmarks(goal, state, ledger_map, completed_advs, memo, goals_mod)
+        chain = _remaining_chain(goal, state, ledger_map, completed_advs, memo)
+        unmet, _ = _chain_landmarks(chain, state, memo)
         if unmet:
-            return None, [f"目标 {goal_id} 依赖尚未探明的地标 {list(unmet)}，请先通过岛体检或探索发现后再选"]
+            return None, [f"目标 {goal_id} 依赖尚未探明的地标 {sorted(unmet)}，请先通过岛体检或探索发现后再选"]
 
     probe = _make_probe_planner(goal_id, **common_kw)
     probe.refresh_environment_blocks(state)

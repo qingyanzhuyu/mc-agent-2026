@@ -19,6 +19,7 @@ from ..planner.objective import (
     collect_objective_candidates,
     effective_include_stages,
     format_objective_candidate_line,
+    has_quick_iron_candidate,
     render_objective_menu,
     render_suspended_section,
 )
@@ -478,7 +479,7 @@ class DecisionContext:
         if len(full_text) <= max_chars:
             return full_text
 
-        # 超长台账保护：按边际 ROI 截取可选目标 Top-K，同时保留被挂起目标与唤醒条件，严格保证 <= max_chars
+        # 超长台账保护：按贴现边际 ROI 截取，同时保留被挂起目标与唤醒条件，严格保证 <= max_chars。
         susp_block = render_suspended_section(self.suspended_goals, max_items=4)
         if len(susp_block) > 360:
             susp_block = render_suspended_section(self.suspended_goals, max_items=2)
@@ -486,8 +487,9 @@ class DecisionContext:
             susp_block = susp_block[:357] + "..."
 
         cur_gid = self.current_objective.goal_id if self.current_objective is not None else None
+        defer_unscouted = has_quick_iron_candidate(self.eligible_goals)
 
-        def _roi_key(pair: tuple[int, ObjectiveCandidate]) -> tuple[int, int, float, int, int, float, int]:
+        def _roi_key(pair: tuple[int, ObjectiveCandidate]) -> tuple[int, int, int, float, int, int, float, int]:
             idx, c = pair
             m_roi = (
                 float(c.marginal_roi)
@@ -496,6 +498,7 @@ class DecisionContext:
             )
             return (
                 1 if (cur_gid is not None and c.goal_id == cur_gid) else 0,
+                0 if defer_unscouted and c.unscouted_resource else 1,
                 1 if c.score > 0 else 0,
                 round(m_roi, 6),
                 1 if c.prereqs_met else 0,
