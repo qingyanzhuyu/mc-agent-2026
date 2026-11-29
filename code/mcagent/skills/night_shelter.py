@@ -354,15 +354,13 @@ def _plan_alcove(
             continue
 
         dig_ok = True
-        needs_pick = False
         guaranteed_drops = 0
         for c in dig_cells:
             blk = snap.get(c)
-            ok, np = _can_dig_cell(blk, has_pick=has_pick)
+            ok, _ = _can_dig_cell(blk, has_pick=has_pick)
             if not ok:
                 dig_ok = False
                 break
-            needs_pick = needs_pick or np
             if not is_clear_space(blk) and _guaranteed_cap_drop(blk, has_pick=has_pick):
                 guaranteed_drops += 1
         if not dig_ok or inv_caps + guaranteed_drops < 2:
@@ -375,7 +373,6 @@ def _plan_alcove(
             "inner_cell": (fx + 2 * dx, fy, fz + 2 * dz),
             "cap_cell": c1_1,
             "stand_y": fy,
-            "needs_pick": needs_pick,
         }
     return None
 
@@ -422,16 +419,14 @@ def _plan_dig3_fill1(
     if not _is_solid_non_fluid(snap.get(floor)):
         return None
 
-    needs_pick = False
     guaranteed_drops = 0
     for c in pit_cells:
         blk = snap.get(c)
         if is_clear_space(blk):
             return None  # 不挖入空洞/地下洞穴
-        ok, np = _can_dig_cell(blk, has_pick=has_pick)
+        ok, _ = _can_dig_cell(blk, has_pick=has_pick)
         if not ok:
             return None
-        needs_pick = needs_pick or np
         if _guaranteed_cap_drop(blk, has_pick=has_pick):
             guaranteed_drops += 1
 
@@ -491,7 +486,6 @@ def _plan_dig3_fill1(
             "stand_y": fy - 3,
             "exit_dir": (edx, edz),
             "step3_y": s3_y,
-            "needs_pick": needs_pick,
             "exit_needs_pick": bool(np1 or np2 or np3),
         }
     return None
@@ -515,16 +509,14 @@ def _plan_dig2_anchor_fill1(
     if not _is_solid_non_fluid(snap.get(floor)):
         return None
 
-    needs_pick = False
     guaranteed_drops = 0
     for c in (d1, d2):
         blk = snap.get(c)
         if is_clear_space(blk):
             return None
-        ok, np = _can_dig_cell(blk, has_pick=has_pick)
+        ok, _ = _can_dig_cell(blk, has_pick=has_pick)
         if not ok:
             return None
-        needs_pick = needs_pick or np
         if _guaranteed_cap_drop(blk, has_pick=has_pick):
             guaranteed_drops += 1
 
@@ -586,7 +578,6 @@ def _plan_dig2_anchor_fill1(
                 "stand_y": fy - 2,
                 "exit_dir": (edx, edz),
                 "step2_y": s2_y,
-                "needs_pick": needs_pick,
                 "exit_needs_pick": bool(np1 or np2),
             }
     return None
@@ -614,16 +605,27 @@ class NightShelter(Skill):
         return ""
 
     def _ensure_pickaxe(self, ex: "Executor", state: "State"):
+        # Executor 在 dig 后使背包失效，即使 collect=False 也可能损耗或折断镐。
+        inv = state.refresh_inventory(ex.client)
         pick = best_pickaxe(state)
         if pick is None:
             raise Replan("缺少挖掘硬方块的镐")
-        held = bare((((state.inventory or {}).get("held") or {}).get("name")) or ((state_snap(state).get("held") or {}).get("name")))
+        held = bare((inv.get("held") or {}).get("name"))
         if held == pick:
             return
         yield rec("equip", ex.equip(pick, slot="hand", stop_on=("death",)), item=pick, slot="hand")
-        state.refresh_inventory(ex.client)
+        inv = state.refresh_inventory(ex.client)
+        if bare((inv.get("held") or {}).get("name")) != pick:
+            raise Replan(f"挖掘硬方块前未确认手持 {pick}")
 
-    def _dig_cell(self, ex: "Executor", state: "State", cell: tuple[int, int, int], *, collect: bool, dim: str):
+    def _dig_cell(self, ex: "Executor", state: "State", cell: tuple[int, int, int], blk: Any, *, collect: bool, dim: str):
+        if is_clear_space(blk):
+            return
+        ok, needs_pick = _can_dig_cell(blk, has_pick=True)
+        if not ok:
+            raise Replan(f"挖掘格 {list(cell)} 被不可挖掘方块 {_block_name(blk)} 阻挡")
+        if needs_pick:
+            yield from self._ensure_pickaxe(ex, state)
         try:
             res = ex.dig(list(cell), collect=collect, stop_on=("death",))
         except Replan as exc:
@@ -653,14 +655,7 @@ class NightShelter(Skill):
             if exc.code in ("not_loaded", "not_ready"):
                 return
             raise
-        if is_clear_space(blk):
-            return
-        ok, needs_pick = _can_dig_cell(blk, has_pick=best_pickaxe(state) is not None)
-        if not ok:
-            raise Replan(f"出坑格 {list(cell)} 被不可挖掘方块 {_block_name(blk)} 阻挡")
-        if needs_pick:
-            yield from self._ensure_pickaxe(ex, state)
-        yield from self._dig_cell(ex, state, cell, collect=False, dim=dim)
+        yield from self._dig_cell(ex, state, cell, blk, collect=False, dim=dim)
 
     def _wait_inside(self, ex: "Executor", state: "State", *, mode: str, entered_at: float, entry_hp: float) -> Any:
         max_wait_s = float(self.args["max_wait_s"])
@@ -826,15 +821,11 @@ class NightShelter(Skill):
             )
 
         mode = plan["mode"]
-        if plan.get("needs_pick"):
-            yield from self._ensure_pickaxe(ex, state)
 
         if mode == "alcove":
             for cell in plan["dig_cells"]:
-                if is_clear_space(snap.get(cell)):
-                    continue
                 need_collect = _count_cap_blocks(state) < 2
-                yield from self._dig_cell(ex, state, cell, collect=need_collect, dim=dim)
+                yield from self._dig_cell(ex, state, cell, snap[cell], collect=need_collect, dim=dim)
             icx, icy, icz = plan["inner_cell"]
             inner_pt = [icx + 0.5, float(icy), icz + 0.5]
             yield rec("move_to", ex.move_to(pos=inner_pt, rng=0.4, timeout=8.0, retries=0, stop_on=("death",)), pos=inner_pt)
@@ -858,7 +849,7 @@ class NightShelter(Skill):
             req_caps = 1 if mode == "dig3_fill1" else 2
             for cell in plan["dig_cells"]:
                 need_collect = _count_cap_blocks(state) < req_caps
-                yield from self._dig_cell(ex, state, cell, collect=need_collect, dim=dim)
+                yield from self._dig_cell(ex, state, cell, snap[cell], collect=need_collect, dim=dim)
 
             # 实机中等待重力落地稳定再封口（GridWorld 等无重力桩 on_ground=True 不等待）
             st_pit = state.refresh_status(ex.client, max_age_s=0)
