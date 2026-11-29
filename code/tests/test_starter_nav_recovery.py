@@ -325,8 +325,8 @@ class StalledNavRecoveryIntegrationTests(unittest.TestCase):
         self.assertIn(("dig", {"pos": [-37, 71, 2]}), world.calls)
         self.assertNotIn((-37, 71, 2), world.blocks)
 
-    def test_gather_wood_stalled_unmocked_recover_move_and_retry(self):
-        """GatherWood 移动前往原木遇到 stalled，脱困 >=0.8m 后不拉黑目标并重试成功砍伐。"""
+    def test_gather_wood_stalled_recovers_from_snow_without_retrying_failed_log(self):
+        """只有失败原木时仍脱困，但不向同一目标再发 move_to。"""
         blocks = {
             (-37, 70, 2): "grass_block",
             (-37, 71, 2): "snow",
@@ -339,7 +339,6 @@ class StalledNavRecoveryIntegrationTests(unittest.TestCase):
         props = {
             (-37, 71, 2): {"layers": 1},
         }
-        # 第一次前往原木产生 stalled 错误，脱困重试时成功
         world = NavRecoverySkillWorld(
             pos=(-36.3, 71.0, 2.3),
             blocks=blocks,
@@ -348,18 +347,14 @@ class StalledNavRecoveryIntegrationTests(unittest.TestCase):
         )
         ex, state = world.session()
 
-        steps = drive(make("gather_wood", {"count": 1}), ex, state)
-        ops = [s["op"] for s in steps]
-        self.assertIn("move_to", ops)
-        self.assertEqual(steps[0]["error_code"], "stalled")
-        self.assertIn("dig", ops)
-        self.assertEqual(state.count("oak_log"), 1)
-        # 目标未被 mark_unreachable 拉黑，而是成功砍伐后标为 depleted
-        entry = memo_for(state)._entries.get(("overworld", "wood", (-28, 71, 2)))
-        self.assertIsNotNone(entry)
-        self.assertEqual(entry.status, "depleted")
-        self.assertNotEqual(entry.status, "unreachable")
-        self.assertEqual(entry.error_code, "")
+        with self.assertRaisesRegex(Replan, "stalled"):
+            drive(make("gather_wood", {"count": 1}), ex, state)
+        log_moves = [
+            args["pos"] for op, args in world.calls if op == "move_to" and tuple(args["pos"]) == (-28, 71, 2)
+        ]
+        self.assertEqual(log_moves, [[-28, 71, 2]])
+        self.assertEqual(state.count("oak_log"), 0)
+        self.assertTrue(memo_for(state).is_blocked((-28, 71, 2), category="wood"))
         # 强化断言：确认脚下雪被清除
         self.assertIn(("dig", {"pos": [-37, 71, 2]}), world.calls)
         self.assertNotIn((-37, 71, 2), world.blocks)
