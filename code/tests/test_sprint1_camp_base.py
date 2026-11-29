@@ -7,11 +7,13 @@ from pathlib import Path
 import re
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from mcagent.client import ApiError
-from mcagent.runtime import Replan, State
+from mcagent.loop.policy import RulePlanner
+from mcagent.runtime import EnvBlocked, Replan, State
 from mcagent.skills import REGISTRY, contract_errors, load_all, make
-from mcagent.skills.base import FORBIDDEN_PARAMS, PARAM_TYPES, _COOLDOWN
+from mcagent.skills.base import FORBIDDEN_PARAMS, PARAM_TYPES, _COOLDOWN, failure
 from mcagent.skills.camp_base import (
     ManageCampChest,
     compute_deposit_plan,
@@ -788,6 +790,78 @@ class ManageCampChestSkillTests(unittest.TestCase):
         self.assertIsNotNone(camp_b["crafting_table"])
         self.assertEqual(world_b.blocks.get(tuple(camp_b["chest"])), "chest")
         self.assertEqual(world_b.blocks.get(tuple(camp_b["crafting_table"])), "crafting_table")
+
+    def test_setup_suspends_when_fresh_inventory_lacks_eight_planks(self):
+        world = CampGridWorld(items={"oak_planks": 8, "crafting_table": 1})
+        ex, state = world.session()
+        skill = ManageCampChest(mode="setup")
+        self.assertTrue(skill.can_start(state))
+        world.items["oak_planks"] = 7
+
+        with self.assertRaisesRegex(EnvBlocked, "需要 8 块木板") as blocked:
+            drive(skill, ex, state)
+
+        self.assertEqual(blocked.exception.wake_on, "inventory_changed")
+        self.assertEqual(ex.acts, [])
+
+    def test_setup_suspends_when_cached_table_is_gone_and_twelve_planks_are_missing(self):
+        world = CampGridWorld(
+            blocks=self._flat_floor(),
+            items={"oak_planks": 8, "stone_pickaxe": 1, "furnace": 1, "cooked_beef": 4},
+        )
+        ex, state = world.session()
+        memo_for(state).record_station("crafting_table", [2, 64, 0])
+        planner = RulePlanner(min_verified="offline")
+        dec = planner.choose_proactive_survival(state)
+        self.assertIsNotNone(dec)
+        self.assertEqual(dec.skill.args["mode"], "setup")
+
+        with self.assertRaisesRegex(EnvBlocked, "附近无工作台，且木板不足 12 份") as blocked:
+            drive(dec.skill, ex, state)
+
+        self.assertEqual(ex.acts, [])
+        planner.record_environment_block(dec.skill, blocked.exception, state)
+        planner.refresh_environment_blocks(state)
+        self.assertIsNone(planner.choose_proactive_survival(state))
+
+        # 补到 12 块，无须跨区块即可恢复建箱。
+        world.items["oak_planks"] = 12
+        state.set_inventory(world.inventory())
+        planner.refresh_environment_blocks(state)
+        dec = planner.choose_proactive_survival(state)
+        self.assertIsNotNone(dec)
+        drive(dec.skill, ex, state)
+        self.assertEqual(dec.skill.verify_done(state), "")
+
+    def test_setup_suspends_on_server_missing_ingredients_until_inventory_changes(self):
+        world = CampGridWorld(
+            blocks={**self._flat_floor(), (2, 64, 0): "crafting_table"},
+            items={"oak_planks": 8, "stone_pickaxe": 1, "furnace": 1, "cooked_beef": 4},
+        )
+        ex, state = world.session()
+        memo_for(state).record_station("crafting_table", [2, 64, 0])
+        planner = RulePlanner(min_verified="offline")
+        dec = planner.choose_proactive_survival(state)
+        self.assertIsNotNone(dec)
+        with patch.object(world, "craft", side_effect=ApiError("missing_ingredients", "缺材料")) as craft:
+            with self.assertRaises(EnvBlocked) as blocked:
+                drive(dec.skill, ex, state)
+        craft.assert_called_once_with("chest", 1, stop_on=None)
+        self.assertEqual(failure(blocked.exception)[0], "missing_ingredients")
+        planner.record_environment_block(dec.skill, blocked.exception, state)
+
+        # 时间推移不解锁；用真实执行器的失败路径验证库存唤醒基线。
+        with patch("mcagent.skills.base.time.time", return_value=10**10):
+            planner.refresh_environment_blocks(state)
+            self.assertIsNone(planner.choose_proactive_survival(state))
+
+        world.items["oak_planks"] = 9
+        state.set_inventory(world.inventory())
+        planner.refresh_environment_blocks(state)
+        dec = planner.choose_proactive_survival(state)
+        self.assertIsNotNone(dec)
+        drive(dec.skill, ex, state)
+        self.assertEqual(dec.skill.verify_done(state), "")
 
     def test_deposit_end_to_end_preserves_carry_quotas_and_syncs_memo(self):
         blocks = {**self._flat_floor(), (8, 64, 0): "chest"}

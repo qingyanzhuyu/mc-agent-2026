@@ -20,7 +20,7 @@ from .field import _drop_name, _observed_block, collect_drops, place_block, scan
 from .items import AIR, PICKAXE_ORDER, STONE_OR_BETTER_PICKS, bare, is_safe_solid_floor
 from .mine_return import is_underground_in_mine, return_to_surface_from_mine
 from .observations import refresh_inventory
-from .recipes import RECIPES, _table_position, craft_recipe
+from .recipes import _table_position, craft_recipe
 from .registry import register
 from .sightline import block_cell, can_reach_block, eye_to_block_dist, point3
 from .windows import is_storage_window, put_window_item, take_container_item, window_view
@@ -104,23 +104,43 @@ def _ensure_chest_item(ex: "Executor", state: "State", dim: str):
         return
     yield from _craft_planks_until(ex, state, 8)
     if sum(state.count(p) for p in _PLANK_ITEMS) < 8:
-        raise Replan("制作箱子需要 8 块木板，当前木板与原木不足")
+        raise EnvBlocked(
+            "制作箱子需要 8 块木板，当前木板与原木不足",
+            missing_predicate="camp_chest_materials",
+            searched_volume="背包木板与原木",
+            wake_on="inventory_changed",
+        )
     try:
         yield from _table_position(ex, state)
-    except EnvBlocked:
+    except EnvBlocked as exc:
         state.refresh_inventory(ex.client)
         if state.count("crafting_table") < 1:
             yield from _craft_planks_until(ex, state, 12)
             if sum(state.count(p) for p in _PLANK_ITEMS) < 12:
-                raise Replan("附近无工作台，且木板不足 12 份（无法同时制作工作台与箱子）")
+                raise EnvBlocked(
+                    "附近无工作台，且木板不足 12 份（无法同时制作工作台与箱子）",
+                    missing_predicate=exc.missing_predicate,
+                    searched_volume=f"{exc.searched_volume}及背包木料",
+                    wake_on="cell_or_inventory_changed",
+                ) from exc
             yield from craft_recipe(ex, state, "crafting_table", goal_qty=1)
         table_pos = yield from _place_with_protection_retry(ex, state, "crafting_table", dim, require_top_air=False)
         memo_for(state).record_station("crafting_table", table_pos, dimension=dim)
-    if "chest" in RECIPES:
-        yield from craft_recipe(ex, state, "chest", goal_qty=1)
-        return
     before = state.count("chest")
-    yield rec("craft", ex.craft("chest", 1), item="chest", count=1)
+    try:
+        receipt = ex.craft("chest", 1)
+    except Replan as exc:
+        if failure(exc)[0] != "missing_ingredients":
+            raise
+        # 合成失败也会使库存失效；先补读，才能按这次失败后的背包变化唤醒。
+        state.refresh_inventory(ex.client)
+        raise EnvBlocked(
+            f"合成 chest 缺材料：{exc}",
+            missing_predicate="camp_chest_materials",
+            searched_volume="网关合成材料检查与背包",
+            wake_on="inventory_changed",
+        ) from exc
+    yield rec("craft", receipt, item="chest", count=1)
     refresh_inventory(ex, state)
     if state.count("chest") <= before:
         raise Replan("合成 chest 后背包未确认产出")

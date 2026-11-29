@@ -14,14 +14,14 @@ from ..planner import skill_choice
 from ..planner.llm import LLMClient
 from ..planner.objective import Objective
 from ..planner.scheduler import DecisionScheduler
-from ..runtime import OXYGEN_FULL, EnvBlocked, State, _inv_fingerprint, effective_hostile_flee_dist, has_equipped_armor
+from ..runtime import OXYGEN_FULL, EnvBlocked, Replan, State, _inv_fingerprint, effective_hostile_flee_dist, has_equipped_armor
 from ..skills import REGISTRY, Skill, bind_args, make
 from ..skills import base as skill_base
 from ..skills import camp_plan as _camp_plan
 from ..skills.furnace_lease import best_fuel_for, lease_book_for
 from ..skills.items import best_pickaxe
 from ..skills.nether_portal import nether_preflight_missing
-from ..skills.sightline import eye_to_block_dist
+from ..skills.sightline import STATION_EYE_REACH, eye_to_block_dist
 from ..skills.survival_camp import _can_sleep_now
 from ..skills.survival_food import (
     COOKED_FOODS,
@@ -1193,9 +1193,17 @@ class RulePlanner:
         has_table_or_12 = (
             state.count("chest") >= 1
             or state.count("crafting_table") >= 1
-            or memo.has_station("crafting_table", dimension=dim)
             or (total_planks(state) + total_logs(state) * 4 >= 12)
         )
+        if not has_table_or_12:
+            # 只把近场缓存作为派发线索；技能仍须现场核验工作台及视线。
+            try:
+                has_table_or_12 = any(
+                    eye_to_block_dist(st, pos) <= STATION_EYE_REACH
+                    for pos in memo.stations("crafting_table", dimension=dim)
+                )
+            except Replan:
+                pass  # 无有效玩家坐标时，缓存不能证明工作台在近场。
         cur_pos_y = None
         if isinstance(st.get("pos"), (list, tuple)) and len(st["pos"]) >= 2:
             try:

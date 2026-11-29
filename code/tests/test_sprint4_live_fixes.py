@@ -43,8 +43,24 @@ class Sprint4LiveSoakRegressionTests(unittest.TestCase):
         dec = rp.choose_proactive_survival(state)
         self.assertTrue(dec is None or dec.skill.name != "manage_camp_chest")
 
-        # 登记已有工作台后，8 木板即可派发 setup
-        memo_for(state).record_station("crafting_table", [2, 64, 0], dimension="overworld")
+        # 同区块内但超出工作台眼距：缓存仍不满足造箱前置。
+        memo_for(state).record_station("crafting_table", [8, 64, 0], dimension="overworld")
+        dec = rp.choose_proactive_survival(state)
+        self.assertTrue(dec is None or dec.skill.name != "manage_camp_chest")
+
+        w.items["oak_log"] = 3
+        state.set_inventory(w.inventory())
+        dec = rp.choose_proactive_survival(state)
+        self.assertIsNotNone(dec)
+        self.assertEqual(dec.skill.name, "manage_camp_chest")
+        self.assertEqual(dec.skill.args["mode"], "setup")
+
+        w.items["oak_log"] = 2
+        state.set_inventory(w.inventory())
+
+        # 走到缓存工作台近处后，8 木板即可派发 setup。
+        w.st["pos"] = [6.5, 64.0, 0.5]
+        state.set_status(w.status())
         dec2 = rp.choose_proactive_survival(state)
         self.assertIsNotNone(dec2)
         assert dec2 is not None
