@@ -137,7 +137,8 @@ class TestSurvivalReadinessGates(unittest.TestCase):
             or GoalSpec(id=gid, title=gid, tier="T2", score=15, skill="scout_island")
             for gid in risky_ids
         }
-        bare_state = _make_state(items={"stone_pickaxe": 1}, is_day=True)
+        sighting = {"name": "spider", "dist": 6.0}
+        bare_state = _make_state(items={"stone_pickaxe": 1}, is_day=True, nearest_hostile=sighting)
         for gid, g in risky_specs.items():
             self.assertAlmostEqual(
                 survival_readiness_multiplier(g, g, bare_state, ()),
@@ -146,7 +147,9 @@ class TestSurvivalReadinessGates(unittest.TestCase):
             )
 
         # Even when stone_sword is held (making kill_a_mob directly actionable), lack of food keeps 0.35 discount
-        sword_no_food = _make_state(items={"stone_pickaxe": 1, "stone_sword": 1}, is_day=True)
+        sword_no_food = _make_state(
+            items={"stone_pickaxe": 1, "stone_sword": 1}, is_day=True, nearest_hostile=sighting,
+        )
         self.assertAlmostEqual(
             survival_readiness_multiplier(GOAL_MAP["kill_a_mob"], GOAL_MAP["kill_a_mob"], sword_no_food, ()),
             0.35,
@@ -169,12 +172,16 @@ class TestSurvivalReadinessGates(unittest.TestCase):
         self.assertLess(idx_wood["upgrade_tools"], idx_wood["kill_a_mob"])
 
         # Holding stone_sword + cooked_beef >= 6 unlocks 1.0
-        ready_beef = _make_state(items={"stone_pickaxe": 1, "stone_sword": 1, "cooked_beef": 6}, is_day=True)
+        ready_beef = _make_state(
+            items={"stone_pickaxe": 1, "stone_sword": 1, "cooked_beef": 6}, is_day=True, nearest_hostile=sighting,
+        )
         for gid, g in risky_specs.items():
             self.assertAlmostEqual(survival_readiness_multiplier(g, g, ready_beef, ()), 1.0)
 
         # Holding stone_sword + bread x4 (restore 20 >= 18) also unlocks 1.0
-        ready_bread = _make_state(items={"stone_pickaxe": 1, "stone_sword": 1, "bread": 4}, is_day=True)
+        ready_bread = _make_state(
+            items={"stone_pickaxe": 1, "stone_sword": 1, "bread": 4}, is_day=True, nearest_hostile=sighting,
+        )
         for gid, g in risky_specs.items():
             self.assertAlmostEqual(survival_readiness_multiplier(g, g, ready_bread, ()), 1.0)
 
@@ -214,7 +221,7 @@ class TestSurvivalReadinessGates(unittest.TestCase):
             1.0,
         )
         ranked_empty = rank_actionable_goals(empty_state, GOALS, is_day=True)
-        self.assertEqual(ranked_empty[0].root_goal.id, "shiny_gear")
+        self.assertEqual(ranked_empty[0].root_goal.id, "upgrade_tools")
         self.assertEqual(ranked_empty[0].step_goal.id, "prep_wood")
 
         stone_state = _make_state(items={"stone_pickaxe": 1, "cobblestone": 8}, is_day=True)
@@ -226,8 +233,22 @@ class TestSurvivalReadinessGates(unittest.TestCase):
         self.assertEqual(ranked_stone[0].root_goal.id, "shiny_gear")
         self.assertIn(ranked_stone[0].step_goal.id, ("prep_stone_sword", "prep_furnace"))
 
+    def test_early_iron_score_boost_requires_three_ingots_or_smelt_completion(self) -> None:
+        smelted = {"minecraft:story/smelt_iron"}
+        for gid in ("iron_tools", "obtain_armor", "lava_bucket"):
+            spec = GOAL_MAP[gid]
+            for ingots, completed, expected in (
+                (2, (), 1.0),
+                (3, (), 2.5),
+                (0, smelted, 2.5),
+                (3, smelted | set(spec.done_advancements), 1.0),
+            ):
+                with self.subTest(goal=gid, ingots=ingots, completed=completed):
+                    state = _make_state(items={"iron_ingot": ingots}, is_day=True)
+                    self.assertAlmostEqual(survival_readiness_multiplier(spec, spec, state, completed), expected)
+
     def test_post_iron_foundation_gate_progression_and_armor_shield_unlock(self) -> None:
-        # 1) smelt_iron achieved, no iron_pickaxe -> iron_tools (3.5x) outranks naked risky roots (0.2x)
+        # 1) 铁期三项得分权重为 2.5x，裸装深挖/跨维仍为 0.2x。
         post_smelt = _make_state(
             items={"stone_pickaxe": 1, "stone_sword": 1, "cooked_beef": 6, "furnace": 1, "stick": 4, "iron_ingot": 4},
             is_day=True,
@@ -235,9 +256,9 @@ class TestSurvivalReadinessGates(unittest.TestCase):
         completed = {"minecraft:story/mine_stone", "minecraft:story/upgrade_tools", "minecraft:story/smelt_iron"}
         self.assertAlmostEqual(
             survival_readiness_multiplier(GOAL_MAP["iron_tools"], GOAL_MAP["iron_tools"], post_smelt, completed),
-            3.5,
+            2.5,
         )
-        for naked_gid in ("shiny_gear", "mine_diamond", "enter_the_nether", "lava_bucket"):
+        for naked_gid in ("shiny_gear", "mine_diamond", "enter_the_nether"):
             self.assertAlmostEqual(
                 survival_readiness_multiplier(GOAL_MAP[naked_gid], GOAL_MAP[naked_gid], post_smelt, completed),
                 0.2,
@@ -247,7 +268,7 @@ class TestSurvivalReadinessGates(unittest.TestCase):
         idx_no_pick = {s.root_goal.id: i for i, s in enumerate(ranked_no_pick)}
         self.assertLess(idx_no_pick["iron_tools"], idx_no_pick["lava_bucket"])
 
-        # 2) iron_pickaxe=1, iron_ingot=4, unarmored & no shield -> obtain_armor (3.5x) & deflect_arrow (2.8x if hp>=14)
+        # 2) 铁靴保留铁期加权；盾牌进度仍取决于铁镐、盾牌与血量。
         post_pick = _make_state(
             items={
                 "iron_pickaxe": 1,
@@ -263,7 +284,7 @@ class TestSurvivalReadinessGates(unittest.TestCase):
         completed_pick = completed | {"minecraft:story/iron_tools"}
         self.assertAlmostEqual(
             survival_readiness_multiplier(GOAL_MAP["obtain_armor"], GOAL_MAP["obtain_armor"], post_pick, completed_pick),
-            3.5,
+            2.5,
         )
         self.assertAlmostEqual(
             survival_readiness_multiplier(GOAL_MAP["deflect_arrow"], GOAL_MAP["deflect_arrow"], post_pick, completed_pick),
@@ -289,9 +310,8 @@ class TestSurvivalReadinessGates(unittest.TestCase):
         diamond_slot_root = next(
             s.root_goal.id for s in ranked_naked if s.step_goal.id == "mine_diamond"
         )
-        for priority_gid in ("obtain_armor", "deflect_arrow"):
+        for priority_gid in ("obtain_armor", "deflect_arrow", "lava_bucket"):
             self.assertLess(idx_naked[priority_gid], idx_naked[diamond_slot_root])
-            self.assertLess(idx_naked[priority_gid], idx_naked["lava_bucket"])
 
         # Verify deflect_arrow loses 2.8x boost when hp < 14
         low_hp = _make_state(
@@ -310,7 +330,7 @@ class TestSurvivalReadinessGates(unittest.TestCase):
             1.0,
         )
 
-        # 3) Equipped armor + shield -> shiny_gear / mine_diamond reclaim top rank
+        # 3) 铁期三项达成且已有护甲与盾牌后，恢复钻石链优先。
         for armor_kwargs in (
             {"armor_points": 2},
             {"items_extra": {"iron_boots": 1}},
@@ -330,12 +350,18 @@ class TestSurvivalReadinessGates(unittest.TestCase):
                 health=20.0,
                 is_day=True,
             )
-            ranked_geared = rank_actionable_goals(geared, GOALS, completed_advs=completed_pick, is_day=True)
+            completed_iron = completed_pick | {"minecraft:story/obtain_armor", "minecraft:story/lava_bucket"}
+            ranked_geared = rank_actionable_goals(geared, GOALS, completed_advs=completed_iron, is_day=True)
             self.assertIn(ranked_geared[0].root_goal.id, ("shiny_gear", "mine_diamond"))
 
     def test_raw_step_roi_fields_unmodified_by_multiplier(self) -> None:
-        state_early = _make_state(items={"stone_pickaxe": 1, "stone_sword": 1}, is_day=True)
-        state_ready = _make_state(items={"stone_pickaxe": 1, "stone_sword": 1, "cooked_beef": 6}, is_day=True)
+        sighting = {"name": "spider", "dist": 6.0}
+        state_early = _make_state(
+            items={"stone_pickaxe": 1, "stone_sword": 1}, is_day=True, nearest_hostile=sighting,
+        )
+        state_ready = _make_state(
+            items={"stone_pickaxe": 1, "stone_sword": 1, "cooked_beef": 6}, is_day=True, nearest_hostile=sighting,
+        )
         # Ensure multiplier genuinely differs for kill_a_mob
         self.assertAlmostEqual(
             survival_readiness_multiplier(GOAL_MAP["kill_a_mob"], GOAL_MAP["kill_a_mob"], state_early, ()),

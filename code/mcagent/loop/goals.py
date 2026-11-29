@@ -20,6 +20,7 @@ from ..runtime import State, has_equipped_armor
 from ..skills import REGISTRY, bind_args
 from ..skills.furnace_lease import lease_book_for
 from ..skills.items import STONE_OR_BETTER_PICKS, best_pickaxe
+from ..skills.survival_camp import plan_wool_dyeing
 from ..skills.survival_food import cooked_food_count, inventory_food_restore
 from ..skills.world_memo import memo_for
 from . import subgoals
@@ -390,7 +391,7 @@ GOALS: tuple[GoalSpec, ...] = (
         budget_s=90.0,
         max_fails_per_ep=3,
         stop_loss=True,
-        est_cost_s=30.0,
+        est_cost_s=90.0,
         stage="graduated",
         editable_files=("code/mcagent/skills/survival.py", "code/mcagent/skills/survival_farm.py",
                         "code/tests/test_survival.py"),
@@ -507,7 +508,7 @@ GOALS: tuple[GoalSpec, ...] = (
                         "code/tests/test_survival.py"),
     ),
 
-    # ---- 批次 4：钻石层高分核心与下界门（shiny_gear 4 钻 60 分，性价比全表第一） ----
+    # ---- 批次 4：深层钻石与下界门（首颗钻石与凑够 4 颗分别估算成本） ----
     GoalSpec(
         id="mine_diamond",
         title="钻石！（深层掘进与暴露面扫描）",
@@ -522,7 +523,7 @@ GOALS: tuple[GoalSpec, ...] = (
         budget_s=420.0,
         max_fails_per_ep=4,
         stop_loss=True,
-        est_cost_s=150.0,
+        est_cost_s=260.0,
         stage="graduated",
         editable_files=("code/mcagent/skills/diamond.py", "code/mcagent/skills/diamond_site.py",
                         "code/tests/test_diamond.py"),
@@ -543,7 +544,7 @@ GOALS: tuple[GoalSpec, ...] = (
         ),
         budget_s=120.0,
         max_fails_per_ep=3,
-        est_cost_s=25.0,
+        est_cost_s=95.0,
         stage="graduated",
         editable_files=("code/mcagent/skills/diamond.py", "code/mcagent/skills/diamond_site.py",
                         "code/tests/test_diamond.py"),
@@ -2751,13 +2752,15 @@ _EARLY_RISKY_ROOT_GOALS: frozenset[str] = frozenset({
     "minecraft_trials_edition",
     "revaulting",
 })
+_EARLY_IRON_SCORE_GOALS = frozenset({"iron_tools", "obtain_armor", "lava_bucket"})
+_DAY_HUNT_ROOT_GOALS = frozenset({"kill_a_mob", "fishy_business", "shoot_arrow"})
+_EARLY_PLANT_SEEDS = ("wheat_seeds", "pumpkin_seeds", "melon_seeds", "beetroot_seeds")
 _NAKED_POST_IRON_RISKY_ROOTS: frozenset[str] = frozenset({
     "mine_diamond",
     "shiny_gear",
     "prep_diamond_pickaxe",
     "form_obsidian",
     "enter_the_nether",
-    "lava_bucket",
 })
 _NIGHT_UNDERGROUND_GOALS: frozenset[str] = frozenset({
     "smelt_iron",
@@ -2859,20 +2862,26 @@ def survival_readiness_multiplier(
     lookup = active_goals_by_id if active_goals_by_id is not None else GOAL_MAP
     smelt_iron_spec = lookup.get("smelt_iron") or GOAL_MAP.get("smelt_iron")
     iron_tools_spec = lookup.get("iron_tools") or GOAL_MAP.get("iron_tools")
+    iron_ingots = state.count("iron_ingot")
+    if (
+        root_goal.id in _EARLY_IRON_SCORE_GOALS
+        and (iron_ingots >= 3 or (
+            smelt_iron_spec is not None and any(a in completed_advs for a in smelt_iron_spec.done_advancements)
+        ))
+        and not is_goal_achieved(root_goal, state, completed_advs, memo=resolved_memo)
+    ):
+        mult *= 2.5
+
     iron_stage_started = (
         (smelt_iron_spec is not None and is_goal_achieved(smelt_iron_spec, state, completed_advs, memo=resolved_memo))
-        or state.count("iron_ingot") >= 1
+        or iron_ingots >= 1
         or state.count("iron_pickaxe") >= 1
     )
     iron_tools_done = has_iron_pick or (
         iron_tools_spec is not None and is_goal_achieved(iron_tools_spec, state, completed_advs, memo=resolved_memo)
     )
     if iron_stage_started:
-        if root_goal.id == "iron_tools" and not has_iron_pick:
-            mult *= 3.5
-        elif root_goal.id == "obtain_armor" and iron_tools_done and not has_iron_armor:
-            mult *= 3.5
-        elif root_goal.id == "deflect_arrow" and iron_tools_done and not has_shield and hp >= 14.0:
+        if root_goal.id == "deflect_arrow" and iron_tools_done and not has_shield and hp >= 14.0:
             mult *= 2.8
         if not has_iron_armor and not has_shield:
             if root_goal.id in _NAKED_POST_IRON_RISKY_ROOTS or (
@@ -2896,10 +2905,27 @@ def survival_readiness_multiplier(
         if not (has_camp_kit or has_shelter):
             mult *= 0.35
 
+    if root_goal.id == "plant_seed" and any(state.count(seed) >= 1 for seed in _EARLY_PLANT_SEEDS):
+        mult *= 2.5
+
+    sleep_goal = step_goal.id == "sleep_in_bed" or root_goal.id == "sleep_in_bed"
+    bed_ready = False
+    if dim == "overworld" and sleep_goal:
+        bed_ready = _has_sleep_bed_ready(state, resolved_memo, dim)
+        if not bed_ready:
+            if sum(state.count(wool) for wool in _WOOL_ITEMS) >= 3:
+                bed_ready = resolved_day is False and plan_wool_dyeing(state) is not None
+            elif not (
+                hasattr(resolved_memo, "has_landmark")
+                and (resolved_memo.has_landmark("sheep_flock", dimension=dim)
+                     or resolved_memo.has_landmark("sheep", dimension=dim))
+            ):
+                mult *= 0.15
+
     # (c) Day/Night Dual-Track Weighting (Overworld only)
     if resolved_day is not None and dim == "overworld":
         if resolved_day is False:
-            if (step_goal.id == "sleep_in_bed" or root_goal.id == "sleep_in_bed") and _has_sleep_bed_ready(state, resolved_memo, dim):
+            if bed_ready:
                 mult *= 6.0
             elif step_goal.id in _NIGHT_SURFACE_GOALS:
                 mult *= 0.15 if (not has_iron_armor and not has_shield) else 0.5
@@ -2908,9 +2934,16 @@ def survival_readiness_multiplier(
                     mult *= 0.15
             elif step_goal.id in _NIGHT_UNDERGROUND_GOALS:
                 mult *= 1.6
-        elif resolved_day is True:
-            if step_goal.id == "sleep_in_bed" or root_goal.id == "sleep_in_bed":
+        else:
+            if sleep_goal:
                 mult *= 0.1
+            # 共享前置也要降权，否则其他根目标仍会在白天派发同一个 hunt_mob。
+            if (
+                (step_goal.id == "kill_a_mob" or root_goal.id in _DAY_HUNT_ROOT_GOALS)
+                and not st.get("nearest_hostile")
+                and state.count("string") < 2
+            ):
+                mult *= 0.15
 
     return mult
 

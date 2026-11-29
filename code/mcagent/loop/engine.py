@@ -79,6 +79,7 @@ _ROADSIDE_OPPORTUNITY_ENTITIES: tuple[str, ...] = (
     "wandering_trader",
     "zombie_villager",
     "villager",
+    "sheep",
     "pillager",
     "allay",
     "breeze",
