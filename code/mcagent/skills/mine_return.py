@@ -55,8 +55,6 @@ _HAND_ESCAPE_ROCKS: frozenset[str] = frozenset({
     "calcite", "dripstone_block", "netherrack",
 })
 _ROUTE_ERRS: frozenset[str] = frozenset((*NAV_FAIL_CODES, "timeout"))
-_STEP_PLACE_ERRORS = frozenset({"place_failed", "no_support", "occupied", "blocked_by_self", "out_of_reach", "protected_region"})
-_STEP_DIG_ERRORS = frozenset({"dig_unconfirmed", "undiggable", "out_of_reach", "protected_region"})
 _NATURAL_MINE_CEILING = (_SOFT_HAND_DIG | SOLID_SUPPORT | {"bedrock"}) - {
     "cobblestone", "cobbled_deepslate", "mossy_cobblestone", "stone_bricks",
 }
@@ -67,7 +65,7 @@ def _is_preemption(err: BaseException) -> bool:
     return isinstance(err, EnvBlocked) or failure(err)[0] == "interrupted" or "抢占" in str(err)
 
 
-def _bounded_move_to(ex: Executor, pos: Sequence[float | int], *, rng: float = 2, timeout: float = 30.0) -> dict:
+def _bounded_move_to(ex: Executor, pos: Sequence[float | int], *, rng: int = 2, timeout: float = 30.0) -> dict:
     dest = list(pos)
     try:
         return ex.move_to(pos=dest, rng=rng, timeout=timeout, retries=0)
@@ -200,7 +198,7 @@ def _climb_out_stairs(
 ) -> Generator[dict, None, bool]:
     """当既有矿井路径不通时，在安全实心岩体中向上开凿有界 1×2 阶梯脱困（支持垫块跨空与无镐防软锁徒手破岩）。"""
     vc = voxel_cache_for(state)
-    failed_steps: set[tuple[Cell, Cell]] = set()
+    failed_steps: set[Cell] = set()
     no_rise_streak = 0
     last_dir: Optional[tuple[int, int]] = None
     min_exit_y = target_y - 2.0
@@ -215,8 +213,8 @@ def _climb_out_stairs(
             return False
         has_pick = best_pickaxe(state) is not None
         can_place = total_placeable(state) >= 1
-        stance = ix, fy, iz = block_cell(cur)
-        chosen: Optional[tuple[Cell, bool, bool]] = None  # (台阶承重格, 需垫块, 徒手破岩)
+        ix, fy, iz = block_cell(cur)
+        chosen: Optional[tuple[int, int, bool, bool]] = None  # (nx, nz, need_place_step, hand_rock_mode)
 
         dir_order: list[tuple[int, int]] = [(1, 0), (-1, 0), (0, 1), (0, -1)]
         if last_dir in dir_order:
@@ -260,8 +258,7 @@ def _climb_out_stairs(
         for need_place, hand_rock in passes:
             for dx, dz in dir_order:
                 nx, nz = ix + dx, iz + dz
-                step = (nx, fy, nz)
-                if (stance, step) in failed_steps:
+                if (nx, fy, nz) in failed_steps:
                     continue
                 floor_n = _probe_name(ex, (nx, fy, nz), vc=vc, dim=dim)
                 if need_place:
@@ -283,38 +280,38 @@ def _climb_out_stairs(
                 dig_cells = ((ix, fy + 2, iz), (nx, fy + 1, nz), (nx, fy + 2, nz))
                 if _step_touches_lava(ex, dig_cells, vc=vc, dim=dim):
                     continue
-                chosen = (step, need_place, hand_rock)
+                chosen = (nx, nz, need_place, hand_rock)
+                last_dir = (dx, dz)
                 break
             if chosen is not None:
                 break
         if chosen is None:
             return False
-        step, need_place, hand_rock = chosen
-        nx, _, nz = step
-        edge = (stance, step)
+        nx, nz, need_place, hand_rock = chosen
         if need_place:
-            step_cell = list(step)
+            step_cell = [nx, fy, nz]
             blk = pick_placeable(state)
             if not blk:
                 return False
             try:
                 pres = ex.place(blk, pos=step_cell)
             except Replan as err:
-                if _is_preemption(err) or failure(err)[0] not in _STEP_PLACE_ERRORS:
+                if _is_preemption(err):
                     raise
                 yield rec("place", item=blk, pos=step_cell, error_code=failure(err)[0], reason="mine_return_climb")
-                failed_steps.add(edge)
-                continue
+                return False
             vc.invalidate(step_cell, dimension=dim); state.refresh_inventory(ex.client)
             yield rec("place", pres, item=blk, pos=step_cell, reason="mine_return_climb")
-        # 只挖非空块，并核对原地视线，避免 dig 自动寻路踏入半成品台阶。
+        # 仅取真正需要开挖的非空块，避免无谓的重复查块与装备
+        dig_targets: list[list[int]] = []
         for cell in ([ix, fy + 2, iz], [nx, fy + 1, nz], [nx, fy + 2, nz]):
             bn = _probe_name(ex, cell, vc=vc, dim=dim)
-            if is_clear_space(bn):
+            if bn and not is_clear_space(bn):
+                dig_targets.append(cell)
+        for cell in dig_targets:
+            bn = _probe_name(ex, cell, vc=vc, dim=dim)
+            if not bn or is_clear_space(bn):
                 continue
-            if not bn or not can_reach_block(ex, st, cell, reach=DIG_EYE_REACH):
-                failed_steps.add(edge)
-                break
             if best_pickaxe(state) is not None:
                 try:
                     yield from prepare_mining_pick(ex, state, allowed=_ANY_PICKAXE)
@@ -327,30 +324,40 @@ def _climb_out_stairs(
             try:
                 res = ex.dig(cell, collect=False)
             except Replan as err:
-                if _is_preemption(err) or failure(err)[0] not in _STEP_DIG_ERRORS:
+                if _is_preemption(err):
                     raise
                 yield rec("dig", pos=cell, error_code=failure(err)[0], reason="mine_return_climb")
-                failed_steps.add(edge)
-                break
+                return False
             vc.invalidate(cell, dimension=dim); state.refresh_inventory(ex.client)
             yield rec("dig", res, pos=cell, reason="mine_return_climb")
+        up = [nx + 0.5, float(fy + 1), nz + 0.5]
+        try:
+            res = _bounded_move_to(ex, up, rng=0.4, timeout=20.0)
+        except Replan as err:
+            if _is_preemption(err):
+                raise
+            yield rec("move_to", pos=up, error_code=failure(err)[0], reason="mine_return_climb")
+            return False
+        yield rec("move_to", res, pos=up, reason="mine_return_climb")
+        # 核验实际海拔是否成功抬升 >=0.5 格；若停在同层未爬升，封禁该阶并在连续 3 次零抬升后及时退出防空转
+        after_pos = res.get("pos") if isinstance(res, Mapping) else None
+        if isinstance(after_pos, (list, tuple)) and len(after_pos) >= 3:
+            after_y = float(after_pos[1])
         else:
-            up = [nx + 0.5, float(fy + 1), nz + 0.5]
-            _, after = yield from _try_move_wp(ex, state, up, reason="mine_return_climb", rng=0.4, timeout=20.0)
-            # 以实测落点判定；失败或假成功时不从同一站位重试同一阶。
-            if block_cell(after) == (nx, fy + 1, nz):
-                last_dir = (nx - ix, nz - iz)
-                no_rise_streak = 0
-            else:
-                failed_steps.add(edge)
-                no_rise_streak += 1
-                if no_rise_streak >= 3:
-                    return False
+            after_y = float(_cur_status(ex, state)[1][1])
+        if after_y < fy + 0.5:
+            failed_steps.add((nx, fy, nz))
+            no_rise_streak += 1
+            if no_rise_streak >= 3:
+                return False
+        else:
+            failed_steps.clear()
+            no_rise_streak = 0
     st, cur_end, _ = _cur_status(ex, state)
     return st.get("alive") is not False and cur_end[1] >= min_exit_y and not _has_solid_mine_ceiling(ex, cur_end)
 
 
-def _try_move_wp(ex: Executor, state: State, wp: Sequence[float], *, reason: str, rng: float = 2, timeout: float = 30.0) -> Generator[dict, None, tuple[bool, list[float]]]:
+def _try_move_wp(ex: Executor, state: State, wp: Sequence[float], *, reason: str, rng: int = 2, timeout: float = 30.0) -> Generator[dict, None, tuple[bool, list[float]]]:
     try:
         moved = _bounded_move_to(ex, wp, rng=rng, timeout=timeout)
     except Replan as err:

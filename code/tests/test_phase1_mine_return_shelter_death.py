@@ -10,9 +10,9 @@ from types import SimpleNamespace
 from mcagent.client import ApiError
 from mcagent.loop.__main__ import build_parser
 from mcagent.loop.engine import LoopConfig, MainLoop
-from mcagent.loop.policy import PlanDecision, RulePlanner
-from mcagent.loop.starter_skills import CraftGear, GatherWood, ScoutIsland, reset_world_memo
-from mcagent.runtime import EnvBlocked, Executor, Replan, State
+from mcagent.loop.policy import PlanDecision
+from mcagent.loop.starter_skills import CraftGear, GatherWood, reset_world_memo
+from mcagent.runtime import Executor, Replan, State
 from mcagent.skills.base import Skill
 from mcagent.skills.iron_gear import CraftIronGear
 from mcagent.skills.items import MINE_TRAILS, bare
@@ -218,58 +218,10 @@ class Phase1MineReturnShelterDeathTests(unittest.TestCase):
         memo = memo_for(state)
         memo.set_mine_shaft([0, 64, 0], dimension="overworld", lowest_y=34, lowest_pos=[0, 34, 0])
 
-        planner = RulePlanner(ledger=(), registry={"gather_wood": GatherWood, "scout_island": ScoutIsland})
-        wood = planner.choose(state).skill
-        self.assertIsInstance(wood, GatherWood)
-        with self.assertRaisesRegex(EnvBlocked, "地下矿道") as blocked:
-            drive(wood, ex, state)
-        planner.record_environment_block(wood, blocked.exception, state)
-        self.assertIsInstance(planner.choose(state).skill, ScoutIsland)
-        self.assertIsInstance(planner.choose(state).skill, ScoutIsland)
-
-        # 只抬升一格、仍在同一区块也应重新评估返程。
-        world.st["pos"][1] += 1
-        state.set_status(world.status())
-        self.assertIsInstance(planner.choose(state).skill, GatherWood)
+        with self.assertRaisesRegex(Replan, "地下矿道"):
+            drive(GatherWood(count=1), ex, state)
         # 地表原木不得因在地下盲搜而被拉黑
         self.assertFalse(memo.is_blocked((4, 64, 0), dimension="overworld", category="wood"))
-
-    def test_gather_wood_tries_another_safe_step_after_local_climb_failure(self) -> None:
-        class StuckStepWorld(_MineWorld):
-            def move_to(self, x=None, z=None, y=None, entity_id=None, rng=1, pos=None, timeout=None, *, stop_on=None):
-                if pos == [1.5, 70.0, 0.5]:
-                    raise ApiError("stalled", "first stair won't move")
-                return super().move_to(x, z, y, entity_id, rng, pos, timeout, stop_on=stop_on)
-
-            def place(self, item, pos=None, *, stop_on=None):
-                if pos == [1, 69, 0]:
-                    raise ApiError("place_failed", "first stair support was refused")
-                return super().place(item, pos, stop_on=stop_on)
-
-        for failure_code in ("stalled", "place_failed"):
-            with self.subTest(code=failure_code):
-                blocks = {
-                    (0, 68, 0): "stone",
-                    (0, 72, 0): "stone",
-                    (-1, 69, 0): "stone",
-                    (-1, 70, 0): "stone",
-                    (-1, 71, 0): "stone",
-                    (-12, 69, 0): "grass_block",
-                    (-12, 70, 0): "oak_log",
-                }
-                blocks[(1, 69 if failure_code == "stalled" else 68, 0)] = "stone"
-                world = StuckStepWorld(
-                    pos=(0.5, 69.0, 0.5), blocks=blocks, items={"cobblestone": 2}, block_shaft_nav=True,
-                )
-                ex, state = world.session()
-                memo_for(state).set_mine_shaft([7, 72, 0], lowest_y=69, lowest_pos=[0, 69, 0])
-
-                steps = drive(GatherWood(count=1), ex, state)
-
-                climb = [s for s in steps if s.get("reason") == "mine_return_climb"]
-                self.assertEqual([s["error_code"] for s in climb if s.get("error_code")], [failure_code])
-                self.assertIn([-0.5, 70.0, 0.5], world.move_targets)
-                self.assertEqual(world.items.get("oak_log", 0), 1)
 
     @staticmethod
     def _drive_mine_return(flow, ex, state) -> bool:

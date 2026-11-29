@@ -1450,12 +1450,7 @@ class GatherWood(Skill):
             if not has_level_log:
                 returned = yield from return_to_surface_from_mine(ex, state)
                 if not returned and is_underground_in_mine(ex, state):
-                    raise EnvBlocked(
-                        "身处地下矿道，当前站位无可通行的返程路线，停止盲搜地表原木",
-                        missing_predicate="mine_exit_route",
-                        searched_volume="半径 10 内同层原木、已知回程锚点与有界向上阶梯",
-                        wake_on="cell_or_inventory_changed",
-                    )
+                    raise Replan("身处地下矿道且尚未沿主矿井返回地表，停止盲搜地表原木")
 
         preferred_species: Optional[str] = next((lg for lg in ALL_LOGS if state.count(lg) >= 1), None)
         bad_positions: set[tuple[int, int, int]] = set()
