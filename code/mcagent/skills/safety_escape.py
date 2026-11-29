@@ -136,6 +136,7 @@ class EmergencyEscape(Skill):
     _start_pos: Optional[tuple[float, float, float]] = None
     _sealed_corridor: bool = False
     _cover_taken: bool = False
+    _pit_exit_threat: Optional[int] = None
 
     @staticmethod
     def _has_active_hazard(state: Any) -> bool:
@@ -173,6 +174,7 @@ class EmergencyEscape(Skill):
         self._start_pos = _valid_pos(_state_dict(state).get("pos"))
         self._sealed_corridor = False
         self._cover_taken = False
+        self._pit_exit_threat = None
         intent = self.args["intent"]
         setter = getattr(state, "set_active_escape", None)
         if callable(setter):
@@ -183,6 +185,7 @@ class EmergencyEscape(Skill):
                 gen = escape_step(ex, state, intent)
                 sealed_places = 0
                 cover_ok = False
+                pit_exit = None
                 ok = False
                 try:
                     while True:
@@ -196,13 +199,16 @@ class EmergencyEscape(Skill):
                                 sealed_places += 1
                             if step.get("skeleton_cover"):
                                 cover_ok = True
+                            if step.get("op") == "ranged_pit_exit":
+                                pit_exit = step.get("threat_id")
                         yield step
                 finally:
                     close = getattr(gen, "close", None)
                     if callable(close):
                         close()
                 self._sealed_corridor = bool(ok and sealed_places >= 2)
-                self._cover_taken = bool(ok and cover_ok)
+                self._pit_exit_threat = pit_exit if ok else None
+                self._cover_taken = bool(ok and cover_ok and pit_exit is None)
                 if intent == "flee":
                     # Skill.step() treats any generator return as success. Fail here so
                     # the loop keeps the hazard active and can dispatch its scout fallback.
@@ -247,6 +253,11 @@ class EmergencyEscape(Skill):
             safe_dist = 7.0 if h_name == "creeper" else 6.0
             dist = hostile.get("dist")
             if _is_number(dist) and dist >= safe_dist:
+                return ""
+            if (
+                self._pit_exit_threat is not None and hostile.get("id") == self._pit_exit_threat
+                and _is_number(dist) and dist >= 4.5
+            ):
                 return ""
             cur_pos = _valid_pos(st.get("pos"))
             if self._start_pos is not None and cur_pos is not None:
