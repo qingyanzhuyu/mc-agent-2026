@@ -330,7 +330,7 @@ def _pick_approach_dest(ex: Any, state: Any, target_cell: tuple[int, int, int], 
 def _sample_site(ex: Any, state: Any, memo: Any, st: Mapping[str, Any], dim: str, sector_idx: int, scan_r: int) -> tuple[str, set[str], int]:
     if st.get("pos"):
         memo.mark_grid_visited(st["pos"], dimension=dim)
-    memo.record_biome(st.get("biome", ""), pos=st.get("pos"), dimension=dim)
+    memo.record_biome(st.get("biome", ""), pos=st.get("pos"), dimension=dim, observed_at=state.status_at)
     _, tags, ingested = _sweep_blocks(ex, state, radius=scan_r, limit=64, landmark_meta={"sector": sector_idx})
     return bare(st.get("biome", "")).strip().lower(), set(tags) | _sweep_entities(ex, state, dim), ingested
 
@@ -523,7 +523,7 @@ class DiscoverStructure(Skill):
             st_cur = state.refresh_status(ex.client, max_age_s=0)
             cur = feet_pos(st_cur)
             memo.mark_grid_visited(cur, dimension=dim)
-            memo.record_biome(st_cur.get("biome", ""), pos=cur, dimension=dim)
+            memo.record_biome(st_cur.get("biome", ""), pos=cur, dimension=dim, observed_at=state.status_at)
             if cands := self._collect_targets(ex, state, "stronghold", dim, radius):
                 return cands
             rem = math.hypot(ix - cur[0], iz - cur[2])
@@ -543,7 +543,7 @@ class DiscoverStructure(Skill):
         memo = memo_for(state)
         anchor = _spiral_anchor(memo, st, cur_dim)
         if structure == "nether_biomes":
-            memo.record_biome(st.get("biome", ""), pos=st.get("pos"), dimension=cur_dim)
+            memo.record_biome(st.get("biome", ""), pos=st.get("pos"), dimension=cur_dim, observed_at=state.status_at)
             self._before_biomes = memo.biomes(dimension=cur_dim) & NETHER_BIOMES
             if self._before_biomes >= NETHER_BIOMES:
                 self._done = True; return
@@ -581,7 +581,7 @@ class DiscoverStructure(Skill):
         if eye_to_block_dist(st, target_cell) > 3.5:
             yield from _move_step(ex, _pick_approach_dest(ex, state, target_cell, cur_dim), raise_on_replan=True, structure=structure)
         st2 = state.refresh_status(ex.client, max_age_s=0)
-        memo.record_biome(st2.get("biome", ""), pos=st2.get("pos"), dimension=cur_dim)
+        memo.record_biome(st2.get("biome", ""), pos=st2.get("pos"), dimension=cur_dim, observed_at=state.status_at)
         memo.record_landmark(structure, target_cell, dimension=cur_dim, meta={"visited": True})
         self._done = True
 

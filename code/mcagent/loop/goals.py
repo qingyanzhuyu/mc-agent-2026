@@ -70,6 +70,7 @@ class GoalSpec:
     gather_when_blocked: bool = False          # 允许主技能先观察复用场景，无法启动时再尝试补料
     done_predicates: tuple[str, ...] = ()      # 子目标/世界记忆复合达成谓词表达式
     requires_landmarks: tuple[str, ...] = ()   # 静默地标/群系先验门控（支持 "a|b" OR 表达式）
+    biome_evidence_entities: tuple[str, ...] = ()  # 非空时，群系门控要求确认到访或邻近实体佐证
 
     @property
     def args_dict(self) -> dict[str, Any]:
@@ -1376,17 +1377,18 @@ GOALS: tuple[GoalSpec, ...] = (
         score=30,
         skill="manage_wolf_armor",
         skill_args=(("mode", "remove"),),
-        prereq_goals=("tame_an_animal", "brush_armadillo"),
+        prereq_goals=("smelt_iron", "tame_an_animal", "brush_armadillo"),
         done_advancements=("minecraft:husbandry/remove_wolf_armor",),
         gather_when_blocked=True,
         gather_fallbacks=(("shears>=1", "craft_iron_gear", (("item", "shears"),)),),
         budget_s=360.0,
         max_fails_per_ep=2,
         stop_loss=True,
-        est_cost_s=220.0,
+        est_cost_s=480.0,
         stage="graduated",
         editable_files=_T3_BIOMES_EDITABLE,
         requires_landmarks=("savanna|badlands",),
+        biome_evidence_entities=("wolf", "armadillo"),
     ),
     GoalSpec(
         id="repair_wolf_armor",
@@ -1401,10 +1403,11 @@ GOALS: tuple[GoalSpec, ...] = (
         budget_s=360.0,
         max_fails_per_ep=2,
         stop_loss=True,
-        est_cost_s=220.0,
+        est_cost_s=480.0,
         stage="graduated",
         editable_files=_T3_BIOMES_EDITABLE,
         requires_landmarks=("savanna|badlands",),
+        biome_evidence_entities=("wolf", "armadillo"),
     ),
     GoalSpec(
         id="allay_deliver_item_to_player",
@@ -2319,12 +2322,24 @@ def _biome_matches(alt: str, visited_biome: str) -> bool:
     return b == alt or b.startswith(f"{alt}_") or b.endswith(f"_{alt}") or f"_{alt}_" in b
 
 
-def _landmark_req_satisfied(req: str, memo: Any) -> bool:
+def _landmark_req_satisfied(
+    req: str, memo: Any, *, state: State | None = None, biome_evidence_entities: tuple[str, ...] = (),
+) -> bool:
     alts = [a.strip().lower() for a in str(req).split("|") if a.strip()]
     if not alts:
         return True
     if memo is None:
         return False
+    if biome_evidence_entities:
+        evidence = getattr(memo, "has_biome_evidence", None)
+        if not callable(evidence):
+            return False
+        st = (state.st or {}) if state is not None else {}
+        cur_dim = str(st.get("dimension") or "overworld").removeprefix("minecraft:").strip().lower()
+        return any(evidence(
+            req, dimension=dim, pos=st.get("pos") if dim == cur_dim else None,
+            entities=biome_evidence_entities,
+        ) for dim in _LANDMARK_DIMS)
     has_lm = getattr(memo, "has_landmark", None)
     get_biomes = getattr(memo, "biomes", None)
     for dim in _LANDMARK_DIMS:
@@ -2340,27 +2355,34 @@ def _landmark_req_satisfied(req: str, memo: Any) -> bool:
     return False
 
 
-def goal_landmarks_satisfied(goal: GoalSpec, memo: Any) -> bool:
+def goal_landmarks_satisfied(goal: GoalSpec, memo: Any, *, state: State | None = None) -> bool:
     """检查目标所需的全部结构地标/生物群系先验是否已在 WorldResourceMemo 中探明。"""
-    if not goal.requires_landmarks:
-        return True
-    if memo is None:
-        return False
-    return all(_landmark_req_satisfied(req, memo) for req in goal.requires_landmarks)
+    return not unmet_required_landmarks(goal, memo, state=state)
 
 
-def unmet_required_landmarks(goal: GoalSpec, memo: Any) -> tuple[str, ...]:
+def unmet_required_landmarks(goal: GoalSpec, memo: Any, *, state: State | None = None) -> tuple[str, ...]:
     """返回目标当前尚未在 WorldResourceMemo 中探明的地标/群系先验表达式元组。"""
     if not goal.requires_landmarks:
         return ()
     if memo is None:
         return tuple(goal.requires_landmarks)
-    return tuple(req for req in goal.requires_landmarks if not _landmark_req_satisfied(req, memo))
+    return tuple(req for req in goal.requires_landmarks if not _landmark_req_satisfied(
+        req, memo, state=state, biome_evidence_entities=goal.biome_evidence_entities,
+    ))
 
 
-def chain_landmarks_satisfied(chain: Sequence[GoalSpec], memo: Any) -> bool:
+def chain_landmarks_satisfied(chain: Sequence[GoalSpec], memo: Any, *, state: State | None = None) -> bool:
     """检查未满足前置链路上的每个目标节点是否都满足地标/群系先验。"""
-    return all(goal_landmarks_satisfied(node, memo) for node in chain)
+    return all(goal_landmarks_satisfied(node, memo, state=state) for node in chain)
+
+
+def goal_defers_to_smelting(
+    goal: GoalSpec, state: State, completed_advs: Collection[str],
+) -> bool:
+    """Don't advertise the removal chain as the reason to start smelting."""
+    return goal.id == "remove_wolf_armor" and not is_prereq_satisfied(
+        GOAL_MAP["smelt_iron"], state, completed_advs,
+    )
 
 
 def _locality_bonus_multiplier(goal: GoalSpec, state: State, memo: Any) -> float:
@@ -2643,6 +2665,8 @@ def compute_goal_marginal_rois(
     for g in goals_tuple:
         if is_goal_achieved(g, state, completed_advs, memo=resolved_memo):
             continue
+        if g.id not in target_ids and goal_defers_to_smelting(g, state, completed_advs):
+            continue
         chain = _unmet_chain(g)
         if not chain:
             continue
@@ -2655,7 +2679,7 @@ def compute_goal_marginal_rois(
             and not all(check_item_expr(state, expr) for expr in g.prereq_items)
         ):
             continue
-        if g.id not in target_ids and not chain_landmarks_satisfied(chain, resolved_memo):
+        if g.id not in target_ids and not chain_landmarks_satisfied(chain, resolved_memo, state=state):
             continue
         chains.append((g, chain))
         if g.score > 0:
@@ -2944,6 +2968,8 @@ def rank_actionable_goals(
     for g in active_goals:
         if is_goal_achieved(g, state, completed_advs, memo=resolved_memo):
             continue
+        if g.id not in target_ids and goal_defers_to_smelting(g, state, completed_advs):
+            continue
         if (
             g.id not in target_ids
             and not g.prereq_goals
@@ -2964,7 +2990,7 @@ def rank_actionable_goals(
             and not all(check_item_expr(state, expr) for expr in g.prereq_items)
         ):
             continue
-        if g.id not in target_ids and not chain_landmarks_satisfied(chain, resolved_memo):
+        if g.id not in target_ids and not chain_landmarks_satisfied(chain, resolved_memo, state=state):
             continue
         actionable_chains.append((g, chain))
         if g.score > 0:
