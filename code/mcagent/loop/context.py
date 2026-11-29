@@ -324,7 +324,7 @@ def count_pending_landmark_goals(
             seen.add(node.id)
             if not is_root and is_prereq_satisfied(node, state, completed_advs, memo=resolved_memo):
                 continue
-            if not goal_landmarks_satisfied(node, resolved_memo):
+            if not goal_landmarks_satisfied(node, resolved_memo, state=state):
                 needs_landmark = True
                 break
             for pid in node.prereq_goals:
