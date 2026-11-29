@@ -281,14 +281,14 @@ GOALS: tuple[GoalSpec, ...] = (
         tier="T1",
         score=5,
         skill="smelt_iron",
-        skill_args=(("count", 10),),  # 铁镐 3 + 铁靴 4 + 桶 3
+        skill_args=(("count", 6),),
         prereq_goals=("upgrade_tools", "prep_furnace"),
         done_advancements=("minecraft:story/smelt_iron",),
         done_items=("iron_ingot>=1",),
         must_hold_for_children=False,
-        budget_s=270.0,
+        budget_s=210.0,
         max_fails_per_ep=4,
-        est_cost_s=180.0,
+        est_cost_s=60.0,
         stage="graduated",
         editable_files=("code/mcagent/skills/iron.py", "code/tests/test_iron.py"),
     ),
@@ -389,7 +389,7 @@ GOALS: tuple[GoalSpec, ...] = (
         budget_s=90.0,
         max_fails_per_ep=3,
         stop_loss=True,
-        est_cost_s=25.0,
+        est_cost_s=30.0,
         stage="graduated",
         editable_files=("code/mcagent/skills/survival.py", "code/mcagent/skills/survival_farm.py",
                         "code/tests/test_survival.py"),
@@ -2975,7 +2975,7 @@ def rank_actionable_goals(
                     node_downstream_score[x.id] = node_downstream_score.get(x.id, 0) + g.score
 
     # 第 2 遍：保留原始 path_score / path_cost / roi，同时按共享子图分摊成本计算 marginal_roi 排序
-    raw_candidates: list[tuple[tuple[int, int, bool, int, float, float, int], GoalPlanStep]] = []
+    raw_candidates: list[tuple[tuple[int, int, int, float, float, int], GoalPlanStep]] = []
     for g, chain in actionable_chains:
         p_score = sum(x.score for x in chain if not is_goal_achieved(x, state, completed_advs, memo=resolved_memo))
         p_cost = sum(effective_goal_cost(x, telemetry) for x in chain)
@@ -3013,21 +3013,9 @@ def rank_actionable_goals(
             )
             else 0
         )
-        # 开局有木后先拿白天可做的农耕分；远期铁链的共享成本分摊仍可能压过它的 ROI。
-        early_plant = (
-            g.id == "plant_seed"
-            and len(chain) == 1
-            and not target_ids
-            and _resolve_is_day(state, is_day) is True
-            and (iron := by_id.get("smelt_iron")) is not None
-            and not is_goal_achieved(iron, state, completed_advs, memo=resolved_memo)
-            and (plant_skill := REGISTRY.get(g.skill)) is not None
-            and not plant_skill.blocked(state)
-        )
         prio = (
             1 if g.id in target_ids else 0,
             sleep_prio,
-            early_plant,
             1 if p_score > 0 else 0,
             round(m_roi * mult, 6),
             round(roi * mult, 6),
