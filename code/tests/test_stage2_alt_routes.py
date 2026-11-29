@@ -112,7 +112,7 @@ class IronAltRoutesTests(unittest.TestCase):
             ],
         )
         ex, state = world.session()
-        steps = drive(SmeltIron(count=3, async_lease=False), ex, state)
+        steps = drive(SmeltIron(count=3), ex, state)
         self.assertEqual(state.count("iron_ingot"), 3)
         moved_targets = [s["pos"] for s in steps if s["op"] == "move_to"]
         self.assertEqual(moved_targets, [[4, 64, 0]])
@@ -131,7 +131,7 @@ class IronAltRoutesTests(unittest.TestCase):
         ex, state = world.session()
         self.assertEqual(SmeltIron.blocked(state), "")
         self.assertIn(("lava_bucket", 1, "consume"), SmeltIron.material_plan({"count": 3}, state))
-        drive(SmeltIron(count=3, async_lease=False), ex, state)
+        drive(SmeltIron(count=3), ex, state)
         self.assertEqual(state.count("iron_ingot"), 3)
         self.assertEqual(state.count("lava_bucket"), 0)
         self.assertEqual(state.count("bucket"), 1)
@@ -173,10 +173,6 @@ class IronAltRoutesTests(unittest.TestCase):
                 _station_view("blast_furnace", output=4, fuel="bucket"),
             ],
         )
-        world.advancements = lambda **_: {
-            "ready": True,
-            "advancements": [{"id": "minecraft:story/smelt_iron", "status": "completed"}],
-        }
         ex, state = world.session()
         skill_start = SmeltIron(count=4, async_lease=True)
         steps_start = drive(skill_start, ex, state)

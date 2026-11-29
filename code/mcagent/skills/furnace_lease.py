@@ -12,15 +12,13 @@ from typing import Any, Optional
 
 from ..runtime import Executor, Replan, State
 from .base import failure
-from .furnace import load_furnace
 from .items import bare
 from .recipes import craft_recipe
-from .windows import _positive_count, _take, window_amount, window_section, window_view
+from .windows import _positive_count, _put, _take, window_amount, window_section, window_view
 from .world_memo import memo_for
 
 SMELTING_STATIONS: tuple[str, ...] = ("furnace", "blast_furnace", "smoker")
 STATION_SECONDS_PER_ITEM: dict[str, float] = {"furnace": 10.0, "blast_furnace": 5.0, "smoker": 5.0}
-IRON_LEASE_PICKUP_LEAD_S = 2.0
 _WOODS = ("oak", "spruce", "birch", "jungle", "acacia", "dark_oak", "cherry", "mangrove", "pale_oak")
 LOG_TO_PLANK_FUEL: dict[str, str] = {
     **{f"{w}_log": f"{w}_planks" for w in _WOODS},
@@ -220,11 +218,9 @@ class FurnaceLeaseBook:
         out.sort(key=lambda item: (item.ready_at, item.pos))
         return out
 
-    def ready_leases(
-        self, *, now: float | None = None, dimension: str | None = None, lead_s: float = 0.0,
-    ) -> list[FurnaceLease]:
-        """Return leases due within the lead time, sorted by `(ready_at, pos)`."""
-        cutoff = (float(self._clock()) if now is None else float(now)) + lead_s
+    def ready_leases(self, *, now: float | None = None, dimension: str | None = None) -> list[FurnaceLease]:
+        """Return leases whose `ready_at` has elapsed, sorted by `(ready_at, pos)`."""
+        cutoff = float(self._clock()) if now is None else float(now)
         return self._list_leases(dimension=dimension, cutoff=cutoff)
 
     def active_leases(self, *, dimension: str | None = None) -> list[FurnaceLease]:
@@ -240,22 +236,6 @@ class FurnaceLeaseBook:
         """Pop and return the active lease at `(dimension, pos)` if present."""
         with self._lock:
             return self._leases.pop((_norm_dim(dimension), _norm_pos(pos)), None)
-
-    def update_after_pickup(
-        self, lease: FurnaceLease, *, count: int, wait_for_bucket: bool, batch_done: bool,
-    ) -> None:
-        with self._lock:
-            lease.count = count
-            lease.returns_empty_bucket = wait_for_bucket
-            key = (lease.dimension, lease.pos)
-            if self._leases.get(key) is not lease:
-                return
-            if batch_done and not wait_for_bucket:
-                del self._leases[key]
-            elif lease.expected_output == "iron_ingot":
-                # If we arrived just before the last item, yield back to the planner
-                # instead of dispatching the same pickup again on the next tick.
-                lease.ready_at = max(lease.ready_at, self._clock() + IRON_LEASE_PICKUP_LEAD_S + 1.0)
 
     def clear(self) -> None:
         """Remove all active leases."""
@@ -294,70 +274,81 @@ def reset_all_furnace_leases() -> None:
         _FALLBACK_BOOK = None
 
 
+def _sync_lease_fields(book: FurnaceLeaseBook, lease: FurnaceLease, *, count: int, returns_empty_bucket: bool) -> None:
+    with book._lock:
+        active = book.get_lease(lease.pos, dimension=lease.dimension)
+        for item in (lease,) if active is None or active is lease else (lease, active):
+            item.count = count
+            item.returns_empty_bucket = returns_empty_bucket
+
+
 def load_and_lease(
     ex: Executor, state: State, pos: Sequence[int | float], *, input_item: str,
     count: int, fuel_item: str, fuel_count: int = 1, station_kind: str = "furnace",
     expected_output: str | None = None, consumer: str = "", reservation_book: Any = None,
-    view: dict | None = None, replace_fuel: bool = False,
 ) -> Generator[dict, None, FurnaceLease]:
-    """Load a batch and register it without waiting for output."""
+    """Load input and fuel into an empty station and register an active lease without sleeping."""
     kind = bare(station_kind).strip()
     smelt_seconds_per_item(kind)
+    _positive_count(count)
+    _positive_count(fuel_count)
     raw, fuel = bare(input_item).strip(), bare(fuel_item).strip()
     if not raw or not fuel:
         raise Replan("熔炉装料需要有效的输入物品与燃料物品")
     exp_out, cell = smelt_output_for(raw, expected_output), _norm_pos(pos)
     target = {"pos": list(cell)}
-    dim = _norm_dim(state.snapshot().get("dimension"))
-    book = lease_book_for(state)
-    if book.get_lease(cell, dimension=dim) is not None:
-        raise Replan(f"熔炉 {cell} 已有活跃租约，停止装料")
-    if view is None:
-        view = yield from window_view(ex, target)
-    if bare(view.get("window")).strip() not in (kind, "furnace"):
+    state.refresh_inventory(ex.client)
+    if raw == fuel:
+        if state.count(raw) < count + fuel_count:
+            raise Replan(f"熔炉装料需 {count + fuel_count} 个 {raw}，背包不足")
+    elif state.count(raw) < count or state.count(fuel) < fuel_count:
+        raise Replan(f"熔炉装料所需 {raw}/{fuel} 背包库存不足")
+    view = yield from window_view(ex, target)
+    if bare(view.get("window")).strip() != kind:
         raise Replan(f"目标窗口 {view.get('window')!r} 与预期工作站 {kind} 不符")
-    yield from load_furnace(
-        ex, state, target, raw_item=raw, raw_count=count, fuel_item=fuel, fuel_count=fuel_count,
-        view=view, replace_fuel=replace_fuel, output_item=exp_out,
-    )
+    if window_section(view, "input") or window_section(view, "fuel"):
+        raise Replan(f"熔炉 {cell} 的 input 或 fuel 槽非空，停止装料")
+    yield from _put(ex, state, target, {"op": "put", "item": raw, "count": count, "to": "input"})
+    yield from _put(ex, state, target, {"op": "put", "item": fuel, "count": fuel_count, "to": "fuel"})
+    dim = _norm_dim((state.snapshot() or {}).get("dimension"))
     try:
         rec_fn = getattr(memo_for(state), "record_station", None)
         if callable(rec_fn):
             rec_fn(kind, cell, dimension=dim)
     except Exception:
         pass
-    return book.register_lease(
+    return lease_book_for(state).register_lease(
         cell, dimension=dim, station_kind=kind, input_item=raw, expected_output=exp_out,
         count=count, consumer=consumer, returns_empty_bucket=(fuel == "lava_bucket"),
         reservation_book=reservation_book, state=state, fuel_item=fuel, fuel_count=fuel_count,
     )
 
 
-def collect_leased(
-    ex: Executor, state: State, lease: FurnaceLease, *, view: dict | None = None,
-) -> Generator[dict, None, int]:
-    """Collect the witnessed output, including an early partial batch."""
+def collect_leased(ex: Executor, state: State, lease: FurnaceLease) -> Generator[dict, None, int]:
+    """Collect available smelted output (and empty bucket if returned) for a lease."""
     target = {"pos": list(lease.pos)}
-    if view is None:
-        view = yield from window_view(ex, target)
+    view = yield from window_view(ex, target)
     if bare(view.get("window")).strip() not in SMELTING_STATIONS:
         raise Replan(f"目标窗口 {view.get('window')!r} 不是有效熔炼工作站")
     out_item = bare(lease.expected_output).strip()
-    available = window_amount(view, "output", out_item)
-    collected = 0
+    available, orig_count, collected = window_amount(view, "output", out_item), lease.count, 0
     if available > 0:
-        _, collected, _ = yield from _take(ex, state, target, "output", out_item, available)
-    remaining = max(0, lease.count - collected)
-    batch_done = remaining == 0 or not window_section(view, "input")
-    book = lease_book_for(state)
-    wait_for_bucket = lease.returns_empty_bucket
-    bucket_avail = window_amount(view, "fuel", "bucket") if batch_done and wait_for_bucket else 0
+        _, gained, inv_full = yield from _take(ex, state, target, "output", out_item, available)
+        collected = min(gained, available) if inv_full else available
+    remaining, book = max(0, orig_count - collected), lease_book_for(state)
+    if collected > 0:
+        _sync_lease_fields(book, lease, count=remaining, returns_empty_bucket=lease.returns_empty_bucket)
+    bucket_collected = False
+    bucket_avail = window_amount(view, "fuel", "bucket") if lease.returns_empty_bucket else 0
     if bucket_avail > 0:
-        # Commit confirmed output before another interruptible window action.
-        book.update_after_pickup(lease, count=remaining, wait_for_bucket=True, batch_done=batch_done)
         _, bucket_gained, _ = yield from _take(
             ex, state, target, "fuel", "bucket", bucket_avail, allow_partial_on_full=True,
         )
-        wait_for_bucket = bucket_gained < bucket_avail
-    book.update_after_pickup(lease, count=remaining, wait_for_bucket=wait_for_bucket, batch_done=batch_done)
+        bucket_collected = bucket_gained >= bucket_avail
+    batch_done = collected >= orig_count or not window_section(view, "input")
+    bucket_done = (not lease.returns_empty_bucket) or bucket_collected
+    if batch_done and bucket_done:
+        book.complete_lease(lease.pos, dimension=lease.dimension)
+    else:
+        _sync_lease_fields(book, lease, count=remaining, returns_empty_bucket=(not bucket_done))
     return collected

@@ -19,7 +19,6 @@ from ..skills import REGISTRY, Skill, bind_args, make
 from ..skills import base as skill_base
 from ..skills import camp_plan as _camp_plan
 from ..skills.furnace_lease import best_fuel_for, lease_book_for
-from ..skills.iron import has_ready_iron_lease
 from ..skills.items import best_pickaxe
 from ..skills.nether_portal import nether_preflight_missing
 from ..skills.sightline import STATION_EYE_REACH, eye_to_block_dist
@@ -1140,11 +1139,19 @@ class RulePlanner:
 
     def choose_proactive_survival(self, state: State) -> Optional[PlanDecision]:
         """Sprint 1.4 主动生存策略层（营地存取、受控捡尸、食物底仓、夜宿跳过、铁盾补齐）。"""
-        if not self.target_goal and (bunker := self._choose_nether_landing_bunker(state)) is not None:
+        if self.target_goal:
+            return None
+
+        bunker = self._choose_nether_landing_bunker(state)
+        if bunker is not None:
             return bunker
 
         st = state.snapshot()
         hp = float(st.get("health", 20))
+        food = float(st.get("food", 20))
+        dim = str(st.get("dimension") or "overworld").removeprefix("minecraft:").strip().lower() or "overworld"
+        day = is_daytime(state)
+        memo = memo_for(state)
 
         hostile = st.get("nearest_hostile") or {}
         hdist = 99.0
@@ -1158,19 +1165,6 @@ class RulePlanner:
         safe_10 = hdist >= 10.0
         safe_12 = hdist >= 12.0
         safe_gt_12 = hdist > 12.0
-
-        lease_hp_ok = hp >= 10.0 or has_equipped_armor(state)
-        if safe_12 and lease_hp_ok and not state.in_safe_mode and has_ready_iron_lease(state):
-            pickup = self._try_make("smelt_iron", {"collect_only": True}, state)
-            if pickup is not None:
-                return PlanDecision(pickup, "rule", "附近铁锭熔炉租约即将到期，优先回炉取铁")
-        if self.target_goal:
-            return None
-
-        food = float(st.get("food", 20))
-        dim = str(st.get("dimension") or "overworld").removeprefix("minecraft:").strip().lower() or "overworld"
-        day = is_daytime(state)
-        memo = memo_for(state)
 
         # 5. Respawn Step 1: Camp Chest Withdraw (kit_chest 热备自动穿甲举盾 / vault_chest 取基础料)
         if _camp_plan.needs_camp_withdraw(state) and _camp_plan.is_near_camp(state, max_dist=64.0):
@@ -1266,7 +1260,7 @@ class RulePlanner:
             if sh_sk is not None:
                 return PlanDecision(sh_sk, "rule", "圆石充足，建造出生点 5x5 圆石防爆避难所(Tier 1)")
 
-        # 7. Food Reserve Gate & Ready Food Lease Retrieval
+        # 7. Food Reserve Gate & Ready Food/Iron Lease Retrieval
         cur_pos3 = st.get("pos") if (isinstance(st.get("pos"), (list, tuple)) and len(st["pos"]) >= 3) else None
 
         def _lease_nearby(lease) -> bool:
@@ -1283,6 +1277,7 @@ class RulePlanner:
                 return True
 
         ready_leases = lease_book_for(state).ready_leases(dimension=dim)
+        lease_hp_ok = hp >= 10.0 or has_equipped_armor(state)
         has_near_food_lease = any(
             (l.expected_output in COOKED_FOODS or l.consumer == "gather_food") and _lease_nearby(l)
             for l in ready_leases
@@ -1291,6 +1286,10 @@ class RulePlanner:
             gf_lease = self._try_make("gather_food", {"target_restore": TWO_DAY_FOOD_RESTORE, "cook": True, "hunt": False}, state)
             if gf_lease is not None:
                 return PlanDecision(gf_lease, "rule", "熟食熔炉租约已就绪，回炉取回熟肉防遗弃")
+        if any(l.expected_output == "iron_ingot" and _lease_nearby(l) for l in ready_leases) and safe_12 and lease_hp_ok:
+            ir_lease = self._try_make("smelt_iron", {"count": 12, "async_lease": True}, state)
+            if ir_lease is not None:
+                return PlanDecision(ir_lease, "rule", "铁锭熔炉租约已就绪，回炉取回铁锭防遗弃")
         eff_restore = effective_food_restore(state)
         needs_food_now = food <= 17.0 or hp < 18.0
         proactive_food_ok = has_sword and not (self._hub_suspensions and not self._rank(state))
@@ -1993,8 +1992,6 @@ class CampaignPlanner:
         if self.mode != "campaign" or self.target_goal or choice.skill is None:
             return choice
         if choice.skill.name not in ("smelt_iron", "mine_diamond"):
-            return choice
-        if choice.skill.args.get("collect_only"):
             return choice
         if is_daytime(state) is not True:
             return choice

@@ -13,7 +13,7 @@ from .field import (
     scan_blocks, scan_entities,
 )
 from .furnace import collect_furnace, load_furnace
-from .furnace_lease import ensure_plank_fuel, lease_book_for
+from .furnace_lease import ensure_plank_fuel
 from .interaction import _clear_posture, use_item_on
 from .items import AIR, STONE_OR_BETTER_PICKS, bare, best_pickaxe
 from .landmark_nav import goto_known_landmark_or_biome
@@ -404,27 +404,19 @@ def _smelt_copper_ingots(ex, state, target_ingots: int, radius: int):
     need = target_ingots - state.count("copper_ingot")
     if need <= 0 or state.count("raw_copper") < need:
         return
-    book = lease_book_for(state)
-    dim = bare(state.st.get("dimension") or "overworld")
     scan = scan_blocks(ex, state, ("blast_furnace", "furnace"), radius=16, limit=6)
     fpos = None
     station_kind = "furnace"
     newly_placed = False
-    stations = [
-        b for b in scan["blocks"] if book.get_lease(b["pos"], dimension=dim) is None
-    ] if scan.get("ready") is not False else []
-    if stations:
+    if scan.get("ready") is not False and scan["blocks"]:
         st = state.refresh_status(ex.client, max_age_s=0)
-        best = min(stations, key=lambda b: eye_to_block_dist(st, b["pos"]))
+        best = min(scan["blocks"], key=lambda b: eye_to_block_dist(st, b["pos"]))
         fpos = tuple(best["pos"])
         station_kind = bare(best.get("name")) or "furnace"
-    elif (
-        (known := find_known_station(ex, state, "furnace", max_dist=16.0)) is not None
-        and book.get_lease(known, dimension=dim) is None
-    ):
+    elif (known := find_known_station(ex, state, "furnace", max_dist=16.0)) is not None:
         fpos = known
-    if fpos is None:
-        bag_furnace = next((kind for kind in ("blast_furnace", "furnace") if state.count(kind)), None)
+    else:
+        bag_furnace = "blast_furnace" if state.count("blast_furnace") >= 1 else ("furnace" if state.count("furnace") >= 1 else None)
         if bag_furnace and (site := _clear_floor_site(ex, state, 3)) is not None:
             yield from place_block(ex, state, bag_furnace, site)
             fpos = site

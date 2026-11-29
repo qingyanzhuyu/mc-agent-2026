@@ -97,6 +97,17 @@ class ProgressionFixesTests(unittest.TestCase):
         reset_all_world_memos()
         reset_all_furnace_leases()
 
+    def test_blocking_iron_goals_use_synchronous_smelt_not_async_lease(self):
+        """seg-30/31: early iron goals must smelt synchronously instead of abandoning cave furnaces."""
+        self.assertFalse(GOAL_MAP["smelt_iron"].args_dict.get("async_lease", False))
+        for gid in ("iron_tools", "obtain_armor", "lava_bucket", "axolotl_in_a_bucket", "wax_on"):
+            for _, sk_name, sk_args in GOAL_MAP[gid].gather_fallbacks:
+                if sk_name == "smelt_iron":
+                    self.assertFalse(
+                        dict(sk_args).get("async_lease", False),
+                        f"{gid} fallback smelt_iron should not abandon iron via async_lease=True",
+                    )
+
     def test_eval_item_expr_recognizes_memo_crafting_table_for_prep_furnace(self):
         """seg-31: @gear_ready:furnace>=1 uses world_memo crafting_table within 24m (no false gather_wood)."""
         st = _make_state(items={"cobblestone": 16, "stone_pickaxe": 1}, pos=[-63.5, 69.0, 27.5])

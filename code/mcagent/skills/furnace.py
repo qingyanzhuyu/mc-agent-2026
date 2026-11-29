@@ -36,6 +36,10 @@ def load_furnace(
     pos = target.get("pos")
     if raw_item is not None and window_section(view, "input"):
         raise Replan(f"观察熔炉 {pos} input 仍有原料，先处理已有冶炼任务后重规划")
+    if output_item is not None and any(
+            bare(slot.get("name")) != bare(output_item) for slot in window_section(view, "output")):
+        raise Replan(f"观察熔炉 {pos} output 被非铁产物占用，停止放料" if output_item == "iron_ingot"
+                     else f"观察熔炉 {pos} output 被其他产物占用，停止放料")
     fuel_slot = window_section(view, "fuel")
     if fuel_slot and not replace_fuel:
         raise Replan(f"观察熔炉 {pos} fuel 槽仍被占用，请先确认燃料")
@@ -50,23 +54,6 @@ def load_furnace(
         if state.count(item) < count:
             raise Replan(f"熔炉投放需 {count} 个 {item}，请补足材料")
     receipts = []
-    output = window_section(view, "output")
-    if output_item is not None and any(bare(slot.get("name")) != bare(output_item) for slot in output):
-        old_item, old_count = bare(output[0].get("name")), output[0].get("count")
-        if len(output) != 1 or not old_item:
-            raise Replan(f"熔炉 {pos} output 槽观测不明确，停止装料")
-        _positive_count(old_count)
-        # §4.9: the server checks stack capacity and leaves the entire output if it won't fit.
-        receipt, _, _ = yield from _take(ex, state, target, "output", old_item, old_count)
-        receipts.append(receipt)
-        view = yield from window_view(ex, target)
-        if window_section(view, "output"):
-            raise Replan(f"熔炉 {pos} output 仍有产物，停止装料")
-        if raw_item is not None and window_section(view, "input"):
-            raise Replan(f"观察熔炉 {pos} input 仍有原料，先处理已有冶炼任务后重规划")
-        fuel_slot = window_section(view, "fuel")
-        if fuel_slot and not replace_fuel:
-            raise Replan(f"观察熔炉 {pos} fuel 槽仍被占用，请先确认燃料")
     if fuel_slot:
         witness = fuel_slot[0]
         old_item, old_count = bare(witness.get("name")), witness.get("count")
