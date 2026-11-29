@@ -87,7 +87,6 @@ _ROADSIDE_OPPORTUNITY_ENTITIES: tuple[str, ...] = (
     "tadpole",
     "frog",
     "armadillo",
-    "wolf",
     "shulker",
     "parrot",
     "ghast",
@@ -300,16 +299,14 @@ class MainLoop:
         """零额外 HTTP 成本：直接从当前 `/status` 快照将脚下群系及锚点坐标写入 `WorldResourceMemo`。"""
         if not self.state.ready or self._is_dead_now():
             return None
-        observed_at = self.state.status_at
         st = self.state.st or {}
         raw_biome = st.get("biome")
         if not isinstance(raw_biome, str) or not raw_biome.strip():
             return None
         dim = str(st.get("dimension") or "overworld")
-        if observed_at != self.state.status_at:
-            return None
+        pos = self._pos_tuple(self.state)
         try:
-            if memo_for(self.state).record_biome(raw_biome, pos=st.get("pos"), dimension=dim, observed_at=observed_at):
+            if memo_for(self.state).record_biome(raw_biome, pos=pos, dimension=dim):
                 return bare(raw_biome).strip().lower()
         except Exception:
             return None

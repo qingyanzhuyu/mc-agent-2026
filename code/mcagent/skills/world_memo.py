@@ -21,7 +21,6 @@ import time
 from typing import Any, Callable, Optional
 import weakref
 
-from ..runtime import Replan
 from .items import bare
 from .sightline import Cell, block_cell, block_center, eye_to_block_dist, point3
 
@@ -99,7 +98,6 @@ ENTITY_LANDMARK_TAGS: dict[str, tuple[str, ...]] = {
     "shulker": ("end_city",),
     "axolotl": ("lush_caves",),
     "armadillo": ("savanna",),
-    "wolf": ("wolf",),
     "parrot": ("jungle",),
     "goat": ("meadow",),
     "tadpole": ("swamp",),
@@ -108,9 +106,6 @@ ENTITY_LANDMARK_TAGS: dict[str, tuple[str, ...]] = {
 }
 VALID_STATUSES: tuple[str, ...] = ("untested", "reachable", "unreachable", "protected", "depleted")
 SPIRAL_RING_RADII: tuple[int, ...] = (48, 96, 160, 240, 320)
-_BIOME_DWELL_S = 5.0
-_BIOME_MAX_SAMPLE_GAP_S = 2.0
-_BIOME_ENTITY_RADIUS = 96.0
 
 _BLOCK_TO_CATEGORY: dict[str, str] = {b: c for c, bs in CATEGORY_BLOCKS.items() for b in bs}
 _CATEGORY_LABELS: dict[str, str] = {
@@ -373,9 +368,6 @@ class WorldResourceMemo:
         self._portals: dict[str, list[Cell]] = {}
         self._blocked_regions: dict[tuple[str, tuple[int, ...]], float] = {}
         self.visited_biomes: dict[str, set[str]] = {}
-        self._confirmed_biomes: dict[str, set[str]] = {}
-        self._biome_progress: dict[tuple[str, str], tuple[float, tuple[int, int]]] = {}
-        self._last_biome_sample: tuple[tuple[str, str], float] | None = None
         self.survey_sectors_done: dict[str, set[int]] = {}
         self._camps: dict[str, dict[str, Any]] = {}
         self._mine_shafts: dict[str, dict[str, Any]] = {}
@@ -400,9 +392,6 @@ class WorldResourceMemo:
             self._portals.clear()
             self._blocked_regions.clear()
             self.visited_biomes.clear()
-            self._confirmed_biomes.clear()
-            self._biome_progress.clear()
-            self._last_biome_sample = None
             self.survey_sectors_done.clear()
             self._camps.clear()
             self._mine_shafts.clear()
@@ -770,30 +759,8 @@ class WorldResourceMemo:
         with self._lock:
             return bool(self._portals.get(dim))
 
-    def _observe_biome_locked(self, dim: str, biome: str, cell: Cell, now: float) -> bool:
-        """Promote a biome once, from short same-biome sample intervals or two observed chunks."""
-        key = (dim, biome)
-        prev = self._last_biome_sample
-        if prev is not None and now <= prev[1]:
-            return False  # Cached or out-of-order status; its position may have been patched by an action.
-        self._last_biome_sample = (key, now)
-        if biome in self._confirmed_biomes.get(dim, ()):
-            return False
-        chunk = (cell[0] // 16, cell[2] // 16)
-        elapsed, first_chunk = self._biome_progress.get(key, (0.0, chunk))
-        if prev is not None and prev[0] == key and now - prev[1] <= _BIOME_MAX_SAMPLE_GAP_S:
-            elapsed += now - prev[1]
-        if elapsed >= _BIOME_DWELL_S or chunk != first_chunk:
-            self._confirmed_biomes.setdefault(dim, set()).add(biome)
-            self._biome_progress.pop(key, None)
-            return True
-        self._biome_progress[key] = (elapsed, first_chunk)
-        return False
-
-    def record_biome(
-        self, biome: str, *, pos: Any = None, dimension: str = "overworld", observed_at: float | None = None,
-    ) -> bool:
-        """Record a navigation sighting; return whether it is new, not whether it is confirmed."""
+    def record_biome(self, biome: str, *, pos: Any = None, dimension: str = "overworld") -> bool:
+        """记录已访问生物群系（按维度隔离）；提供 `pos` 时同步登记群系锚点，首次发现递增 `landmark_version`。"""
         b = bare(biome).strip().lower() if isinstance(biome, str) else ""
         if not b:
             return False
@@ -809,15 +776,11 @@ class WorldResourceMemo:
             is_new = b not in biomes
             if is_new:
                 biomes.add(b)
-            confirmed_now = False
             if cell is not None:
                 items = self._landmarks.setdefault((dim, b), [])
                 if len(items) < 4 and not any(math.dist(cell, existing_cell) <= 32.0 for existing_cell, _ in items):
                     items.append((cell, {"biome": b, "source": "biome"}))
-                now = _finite_float(self._clock() if observed_at is None else observed_at)
-                if now is not None:
-                    confirmed_now = self._observe_biome_locked(dim, b, cell, now)
-            if is_new or confirmed_now:
+            if is_new:
                 self.landmark_version += 1
             return is_new
 
@@ -845,35 +808,6 @@ class WorldResourceMemo:
                             seen.add(cell)
                             out.append(tuple(cell))
             return out
-
-    def has_biome_evidence(
-        self, req: str, *, dimension: str = "overworld", pos: Any = None, entities: tuple[str, ...] = (),
-    ) -> bool:
-        """A confirmed visit, or both a matching anchor and a relevant entity within 96 blocks."""
-        alts = [bare(a).strip().lower() for a in req.split("|") if bare(a).strip()]
-        dim = _norm_dim(dimension)
-        with self._lock:
-            if any(_biome_tag_matches(alt, b) for b in self._confirmed_biomes.get(dim, ()) for alt in alts):
-                return True
-            if pos is None or not entities:
-                return False
-            try:
-                origin = point3(pos)
-            except Replan:
-                return False
-            near_biome = near_entity = False
-            for (d, tag), items in self._landmarks.items():
-                if d != dim:
-                    continue
-                biome_tag = not near_biome and any(_biome_tag_matches(alt, tag) for alt in alts)
-                for cell, meta in items:
-                    key_entity = not near_entity and meta.get("entity") in entities
-                    if (biome_tag or key_entity) and math.dist(origin, cell) <= _BIOME_ENTITY_RADIUS:
-                        near_biome |= biome_tag
-                        near_entity |= key_entity
-                        if near_biome and near_entity:
-                            return True
-            return False
 
     def is_island_survey_exhausted(self, *, dimension: str = "overworld") -> bool:
         """判断指定维度虚空岛是否已探尽（完成全部螺旋环，或已在 >=6 个方位扇区触达虚空边界且至少完成 4 个扇区）。"""
@@ -1554,7 +1488,6 @@ class WorldResourceMemo:
                 "portals": portals_out,
                 "resources": resources_out,
                 "visited_biomes": {dim: sorted(bs) for dim, bs in self.visited_biomes.items() if bs},
-                "confirmed_biomes": {dim: sorted(bs) for dim, bs in self._confirmed_biomes.items()},
                 "survey_sectors_done": {dim: sorted(ss) for dim, ss in self.survey_sectors_done.items() if ss},
                 "camps": {dim: _copy_camp(camp) for dim, camp in self._camps.items()},
                 "primary_mine_shafts": {dim: _copy_shaft(s) for dim, s in self._mine_shafts.items()},
@@ -1718,9 +1651,9 @@ class WorldResourceMemo:
                     cat, bare(block).strip(), cell, dim, status, error_code, last_dist, attempts, updated_at, tag
                 )
 
-            biome_sets: dict[str, dict[str, set[str]]] = {"visited_biomes": {}, "confirmed_biomes": {}}
-            for field, biome_map in biome_sets.items():
-                biomes_raw = data.get(field, {})
+            new_biomes: dict[str, set[str]] = {}
+            if "visited_biomes" in data:
+                biomes_raw = data["visited_biomes"]
                 if not isinstance(biomes_raw, Mapping):
                     return False
                 for raw_dim, biome_list in biomes_raw.items():
@@ -1736,7 +1669,7 @@ class WorldResourceMemo:
                             return False
                         parsed_biomes.add(b)
                     if parsed_biomes:
-                        biome_map.setdefault(dim, set()).update(parsed_biomes)
+                        new_biomes.setdefault(dim, set()).update(parsed_biomes)
 
             new_sectors: dict[str, set[int]] = {}
             if "survey_sectors_done" in data:
@@ -2019,10 +1952,7 @@ class WorldResourceMemo:
                 self._station_meta = new_station_meta
                 self._landmarks = new_landmarks
                 self._portals = new_portals
-                self.visited_biomes = biome_sets["visited_biomes"]
-                self._confirmed_biomes = biome_sets["confirmed_biomes"]
-                self._biome_progress.clear()
-                self._last_biome_sample = None
+                self.visited_biomes = new_biomes
                 self.survey_sectors_done = new_sectors
                 self._camps = new_camps
                 self._mine_shafts = new_mine_shafts

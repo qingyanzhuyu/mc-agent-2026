@@ -215,7 +215,7 @@ def _unmet_chain_landmarks(
         visited.add(node.id)
         if not is_root and goals_mod.is_prereq_satisfied(node, state, completed_advs, memo=memo):
             return
-        for req in goals_mod.unmet_required_landmarks(node, memo, state=state):
+        for req in goals_mod.unmet_required_landmarks(node, memo):
             if req not in seen_reqs:
                 seen_reqs.add(req)
                 missing.append(req)
@@ -272,10 +272,7 @@ def collect_objective_candidates(
     for g in active_pool:
         if goals_mod.is_goal_achieved(g, state, completed_advs, memo=memo):
             continue
-        if focus_ids is None and (
-            goals_mod.goal_defers_to_smelting(g, state, completed_advs)
-            or _unmet_chain_landmarks(g, state, ledger_map, completed_advs, memo, goals_mod)
-        ):
+        if focus_ids is None and _unmet_chain_landmarks(g, state, ledger_map, completed_advs, memo, goals_mod):
             continue
         if g.id in susp_hub_map:
             suspended.append(_format_hub_suspension_info(g, susp_hub_map[g.id]))
