@@ -80,8 +80,8 @@ class ScoutRecoveryTests(unittest.TestCase):
     def test_repeated_failed_scouts_do_not_create_fictitious_visit_history(self):
         # ep-0004: repeated failures from below the surface used to mark each
         # unreachable destination visited, changing the next invocation's ranking.
-        blocks = {(x, 63, 0): "grass_block" for x in (6, 10, 14, 18, 22)}
-        failures = {(x + 0.5, 64, 0.5): "path_not_found" for x, _, _ in blocks}
+        blocks = {(x, 63, z): "grass_block" for x in (6, 12, 18) for z in (0, 6, 12)}
+        failures = {(x + 0.5, 64, z + 0.5): "path_not_found" for x, _, z in blocks}
         world = ScoutFailureWorld(blocks=blocks, failures=failures)
         world.st["pos"][1] = 60.0
         ex, state = world.session()
@@ -95,8 +95,7 @@ class ScoutRecoveryTests(unittest.TestCase):
             destinations.append([args["pos"] for op, args in world.calls[before:] if op == "move_to"])
             self.assertEqual(VISITED_ANCHORS, real_visits)
         self.assertEqual([len(attempts) for attempts in destinations], [3, 3, 3])
-        self.assertEqual(destinations[0], destinations[1])
-        self.assertEqual(destinations[1], destinations[2])
+        self.assertEqual(len({tuple(pos) for attempts in destinations for pos in attempts}), 9)
         self.assertEqual(ex.acts, ["move_to"] * 9)
 
     def test_fallback_success_records_observed_arrival_instead_of_requested_target(self):
