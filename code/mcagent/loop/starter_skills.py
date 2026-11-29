@@ -1844,14 +1844,6 @@ class MineStone(Skill):
             if "held" in inv and bare((inv.get("held") or {}).get("name")) != pick:
                 raise Replan("装备镐后手持未确认，停止采石并重新观察工具")
 
-    def _prepare_stair_pickaxe(self, ex: "Executor", state: "State", name: str) -> Iterator[dict]:
-        if (
-            name not in PEEL_SURFACE
-            and name not in ("sand", "red_sand", "gravel", "clay", "snow", "snow_layer", "snow_block", "powder_snow", "leaves")
-            and not name.endswith("_leaves")
-        ):
-            yield from self._prepare_pickaxe(ex, state)
-
     def _check_dig_tool(self, state: "State", result: dict) -> None:
         if result.get("warning"):
             raise Replan(f"挖掘工具告警，停止采石：{result['warning']}")
@@ -2003,7 +1995,8 @@ class MineStone(Skill):
                             blk = _get_block(ex, vc, [sx, clear_y, sz], dim)
                             bname = bare(blk.get("name", ""))
                             if bname and bname not in AIR and bname not in ("water", "lava", "crafting_table"):
-                                yield from self._prepare_stair_pickaxe(ex, state, bname)
+                                if bname in STONE_Targets:
+                                    yield from self._prepare_pickaxe(ex, state)
                                 st_now = state.refresh_status(ex.client, max_age_s=0)
                                 for _ in range(4):
                                     if (st_now.get("on_ground") is not False or not st_now.get("alive", True)
@@ -2034,8 +2027,6 @@ class MineStone(Skill):
                                         known_air=known_stair_air,
                                         player_cell=prev_c,
                                     )):
-                                        # 封堵的 /place 会占用主手，转向前把镐换回来。
-                                        yield from self._prepare_pickaxe(ex, state)
                                         stair_origin, reobserve_stair = None, True
                                         break
                                 state.refresh_inventory(ex.client)
@@ -2045,32 +2036,30 @@ class MineStone(Skill):
                         if reobserve_stair:
                             continue
                         for clear_y in (sy + 2, sy + 1, sy):
-                            clear_pos = [sx, clear_y, sz]
-                            blk = _get_block(ex, vc, clear_pos, dim, force=True)
+                            blk = _get_block(ex, vc, [sx, clear_y, sz], dim, force=True)
                             bname = bare(blk.get("name", ""))
                             if bname in AIR:
                                 continue
                             # 仅对“刚刚挖过的非重力实心块”原位幽灵回滚补挖一次；
                             # 新坠入的沙/砾石或此前为空的格被回填一律立即中止，守住坍塌安全不变量。
+                            cur = state.refresh_status(ex.client, max_age_s=0).get("pos") or state.pos
                             if (
                                 bname
                                 and bname == dug_stair_cells.get(clear_y)
                                 and bname not in ("sand", "red_sand", "gravel", "water", "lava", "flowing_water", "flowing_lava", "crafting_table", "bedrock")
+                                and not _is_under_feet(cur, [sx, clear_y, sz])
                             ):
-                                yield from self._prepare_stair_pickaxe(ex, state, bname)
-                                cur = state.refresh_status(ex.client, max_age_s=0).get("pos") or state.pos
-                                if not _is_under_feet(cur, clear_pos):
-                                    dug_res = yield from nav.dig_with_recovery(
-                                        ex, state, clear_pos, collect=bname not in PEEL_SURFACE
-                                    )
-                                    vc and vc.invalidate_radius(clear_pos, radius=1, dimension=dim)
-                                    state.refresh_inventory(ex.client)
-                                    if total_cobble(state) - start_cobble >= want:
-                                        return
-                                    self._check_dig_tool(state, dug_res)
-                                    blk2 = _get_block(ex, vc, clear_pos, dim, force=True)
-                                    if bare(blk2.get("name", "")) in AIR:
-                                        continue
+                                dug_res = yield from nav.dig_with_recovery(
+                                    ex, state, [sx, clear_y, sz], collect=bname not in PEEL_SURFACE
+                                )
+                                vc and vc.invalidate_radius([sx, clear_y, sz], radius=1, dimension=dim)
+                                state.refresh_inventory(ex.client)
+                                if total_cobble(state) - start_cobble >= want:
+                                    return
+                                self._check_dig_tool(state, dug_res)
+                                blk2 = _get_block(ex, vc, [sx, clear_y, sz], dim, force=True)
+                                if bare(blk2.get("name", "")) in AIR:
+                                    continue
                             raise Replan("阶梯净空发生变化，停止进入并重新观察")
                         try:
                             step_dest = [sx + 0.5, float(sy), sz + 0.5]

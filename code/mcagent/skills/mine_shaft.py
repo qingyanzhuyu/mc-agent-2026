@@ -351,7 +351,6 @@ def plug_cave_breach(
     except Replan as err:
         if _is_preemption(err):
             raise
-        yield rec("place", item=plug_blk, pos=list(cell), reason="plug_cave_breach", error_code=failure(err)[0])
         return False
     yield rec("place", res, item=plug_blk, pos=list(cell), reason="plug_cave_breach")
     state.refresh_inventory(ex.client)
