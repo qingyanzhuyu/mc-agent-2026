@@ -4,8 +4,7 @@
 1. `validate_ledger` 台账静态契约检查：默认 `GOALS` 通过，捕获重复 ID、前置环路、多 `candidate`（WIP=1 违规）、
    未注册技能与非法参数；
 2. `rank_actionable_goals` 与 `RulePlanner` / `CampaignPlanner`：
-   - 0 分准备项（`prep_wood` / `prep_wooden_pickaxe` / `prep_furnace`）继承下游链路分值，高价值链（如 `shiny_gear` 60 分）
-     自动压过低分旁支；
+   - 0 分准备项继承下游链路分值，前期铁器与已具备资源的机会目标优先于深层或缺前提的目标；
    - `must_hold_for_children=True` 在 `keepInventory=False` 重生丢包后自动重补前置工具；
    - 挂机实测遥测（`p50_elapsed_s`、`hit_rate`、连败惩罚）动态重排优先级；
    - 单轮止损（`max_fails_per_ep` 与 `stop_loss=True` + `budget_s`）跳过卡死支线并切往下一目标；
@@ -61,6 +60,7 @@ from mcagent.runtime import Executor, State
 from mcagent.skills import REGISTRY, Skill, rec, register
 from mcagent.skills import base as skill_base
 from mcagent.skills.testing import CountingExecutor
+from mcagent.skills.world_memo import memo_for
 from tests.test_loop_soak import RichGridWorld
 
 
@@ -149,19 +149,19 @@ class RankingTelemetryStopLossAndLlmHintTests(unittest.TestCase):
         st.set_inventory({"items": []})
         return st
 
-    def test_zero_point_prereqs_inherit_downstream_chain_and_shiny_gear_beats_side_goals(self):
+    def test_zero_point_prereqs_inherit_downstream_chain_score(self):
         state = self._empty_state()
         # 激活全部台账目标（模拟全技能就绪后的全局性价比竞争）
         all_active = tuple(replace(g, stage="graduated") for g in GOALS)
         ranked = rank_actionable_goals(state, all_active)
         self.assertGreater(len(ranked), 0)
 
-        # 空包首步必定是 0 分前置 prep_wood，且其驱动根目标继承高价值下游链（分值远超 0）
+        # 空包首步仍是 0 分的备木，但继承的是低成本石器链的分值。
         top = ranked[0]
         self.assertEqual(top.step_goal.id, "prep_wood")
         self.assertEqual(top.step_goal.score, 0)
-        self.assertGreaterEqual(top.path_score, 60)
-        self.assertEqual(top.root_goal.id, "shiny_gear")
+        self.assertEqual(top.root_goal.id, "upgrade_tools")
+        self.assertEqual(top.path_score, GOAL_MAP["mine_stone"].score + GOAL_MAP["upgrade_tools"].score)
 
         # 当已持有石镐与石剑时：通往 shiny_gear(60分) 的 0 分前置 prep_furnace 排在低分旁支 breed_an_animal(5分) 之前
         mid_state = self._empty_state()
@@ -182,6 +182,114 @@ class RankingTelemetryStopLossAndLlmHintTests(unittest.TestCase):
         self.assertEqual(ranked_mid[0].step_goal.id, "prep_furnace")
         self.assertEqual(ranked_mid[0].root_goal.id, "shiny_gear")
         self.assertLess(step_ids.index("prep_furnace"), step_ids.index("breed_an_animal"))
+
+    def test_iron_stage_scores_pickaxe_boots_and_lava_before_deep_diamonds(self):
+        completed = {"minecraft:story/smelt_iron"}
+        state = self._empty_state()
+        state.set_status({**state.st, "is_day": True})
+        for stock, expected_iron_steps in (
+            ({"iron_ingot": 10}, {"iron_tools", "obtain_armor", "lava_bucket"}),
+            ({"iron_pickaxe": 1, "iron_ingot": 7}, {"obtain_armor", "lava_bucket"}),
+            ({"iron_pickaxe": 1, "iron_boots": 1, "iron_ingot": 3}, {"lava_bucket"}),
+        ):
+            with self.subTest(stock=stock):
+                items = {"stone_pickaxe": 1, "stone_sword": 1, "oak_log": 4, "stick": 2,
+                         "furnace": 1, "cooked_beef": 6, **stock}
+                state.set_inventory({"items": [{"name": k, "count": v} for k, v in items.items()]})
+                ranked = rank_actionable_goals(state, GOALS, completed_advs=completed)
+                ids = [s.step_goal.id for s in ranked]
+                if "iron_pickaxe" not in stock:
+                    self.assertIn(ids[0], expected_iron_steps)
+                    self.assertEqual(ranked[0].root_goal.id, ids[0])
+                else:
+                    first_deep = ids.index("mine_diamond")
+                    self.assertTrue(expected_iron_steps <= set(ids[:first_deep]), ids)
+
+    def test_diamond_chain_cost_includes_both_mining_and_armor(self):
+        state = self._empty_state()
+        state.set_inventory({"items": [{"name": "iron_pickaxe", "count": 1}]})
+        ledger = tuple(GOAL_MAP[gid] for gid in ("mine_diamond", "shiny_gear"))
+        chain = rank_actionable_goals(state, ledger, target_goal="shiny_gear")[0]
+        self.assertEqual(chain.step_goal.id, "mine_diamond")
+        self.assertEqual(chain.path_cost, 355.0)
+        after_diamond = rank_actionable_goals(
+            state, ledger, completed_advs={"minecraft:story/mine_diamond"}
+        )[0]
+        self.assertEqual(after_diamond.step_goal.id, "shiny_gear")
+        self.assertEqual(after_diamond.path_cost, 95.0)
+
+    def test_sleep_ranking_distinguishes_missing_wool_sheep_and_ready_bed(self):
+        state = self._empty_state()
+        state.set_status({**state.st, "is_day": False})
+        ledger = tuple(GOAL_MAP[gid] for gid in ("sleep_in_bed", "plant_seed", "breed_an_animal"))
+
+        def sleep_index():
+            return [s.step_goal.id for s in rank_actionable_goals(state, ledger)].index("sleep_in_bed")
+
+        state.set_inventory({"items": [{"name": "white_wool", "count": 2}, {"name": "iron_boots", "count": 1}]})
+        self.assertEqual(sleep_index(), 2)
+        memo = memo_for(state)
+        memo.record_landmark("sheep_flock", state.pos, dimension="the_nether")
+        self.assertEqual(sleep_index(), 2)
+        for items in ({"white_wool": 3}, {"white_bed": 1}, {"white_wool": 2, "red_wool": 1, "white_dye": 1}):
+            with self.subTest(items=items):
+                state.set_inventory({"items": [{"name": k, "count": v} for k, v in items.items()]})
+                self.assertEqual(
+                    rank_actionable_goals(state, GOALS, completed_advs=(), memo=memo)[0].root_goal.id,
+                    "sleep_in_bed",
+                )
+        state.set_inventory({"items": []})
+        memo.record_landmark("sheep_flock", state.pos, dimension="overworld")
+        self.assertEqual(sleep_index(), 0)
+
+    def test_daytime_combat_chains_rank_below_side_goal_without_mobs_or_string(self):
+        for goal_id in ("kill_a_mob", "fishy_business", "shoot_arrow", "ol_betsy"):
+            with self.subTest(goal=goal_id):
+                state = self._empty_state()
+                state.set_status({**state.st, "is_day": True})
+                ledger = [GOAL_MAP["breed_an_animal"], GOAL_MAP["kill_a_mob"]]
+                if goal_id != "kill_a_mob":
+                    ledger.append(GOAL_MAP[goal_id])
+                items = {"stone_sword": 1, "cooked_beef": 6, "string": 1}
+
+                def first_step():
+                    state.set_inventory({"items": [{"name": k, "count": v} for k, v in items.items()]})
+                    return rank_actionable_goals(state, tuple(ledger))[0].step_goal.id
+
+                self.assertEqual(first_step(), "breed_an_animal")
+                for mob in ("spider", "zombie"):
+                    state.set_status({**state.st, "nearest_hostile": {"name": mob, "dist": 6.0}})
+                    self.assertEqual(first_step(), "kill_a_mob")
+                state.set_status({**state.st, "nearest_hostile": None})
+                items["string"] = 2
+                self.assertEqual(first_step(), "kill_a_mob")
+
+    def test_daytime_fishing_and_shooting_still_discount_after_first_kill(self):
+        state = self._empty_state()
+        state.set_status({**state.st, "is_day": True})
+        completed = {"minecraft:adventure/kill_a_mob"}
+        for goal_id in ("fishy_business", "shoot_arrow"):
+            with self.subTest(goal=goal_id):
+                ledger = tuple(GOAL_MAP[gid] for gid in ("smelt_iron", goal_id))
+                for count, expected in ((1, "smelt_iron"), (2, goal_id)):
+                    state.set_inventory({"items": [
+                        {"name": "stone_sword", "count": 1}, {"name": "cooked_beef", "count": 6},
+                        {"name": "string", "count": count},
+                    ]})
+                    self.assertEqual(rank_actionable_goals(state, ledger, completed_advs=completed)[0].root_goal.id,
+                                     expected)
+
+    def test_plant_seed_ranks_higher_only_for_supported_early_seeds(self):
+        state = self._empty_state()
+        state.set_status({**state.st, "is_day": True})
+        ledger = tuple(GOAL_MAP[gid] for gid in ("plant_seed", "breed_an_animal"))
+        for item, expected in (
+            ("carrot", "breed_an_animal"), ("wheat_seeds", "plant_seed"),
+            ("pumpkin_seeds", "plant_seed"), ("melon_seeds", "plant_seed"), ("beetroot_seeds", "plant_seed"),
+        ):
+            with self.subTest(item=item):
+                state.set_inventory({"items": [{"name": item, "count": 1}]})
+                self.assertEqual(rank_actionable_goals(state, ledger)[0].root_goal.id, expected)
 
     def test_must_hold_for_children_rebuilds_tools_when_keep_inventory_false(self):
         state = self._empty_state()
