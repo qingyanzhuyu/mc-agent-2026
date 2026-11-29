@@ -7,8 +7,8 @@ from typing import Any
 
 from mcagent.client import Client, Config
 from mcagent.loop.engine import _roadside_structure_blocks
-from mcagent.loop.policy import RulePlanner
-from mcagent.runtime import Executor, Replan, RuntimeConfig, Safety, SafetyMonitor, State
+from mcagent.loop.policy import CampaignPlanner, RulePlanner
+from mcagent.runtime import EnvBlocked, Executor, Replan, RuntimeConfig, Safety, SafetyMonitor, State
 from mcagent.skills import REGISTRY, contract_errors
 from mcagent.skills import base as skill_base
 from mcagent.skills.field import scan_blocks
@@ -196,6 +196,52 @@ class NightShelterSkillTests(unittest.TestCase):
         ex, state = w.session()
         with self.assertRaises(Replan):
             drive(NightShelter(max_wait_s=10, poll_interval_s=0.0), ex, state)
+
+    def test_canopy_without_shelter_dispatches_one_relocation_then_wakes_on_new_cell(self) -> None:
+        # ep-000062: two leaf layers over air, and a neighboring leaf wall with no roof.
+        terrain = {(0, 63, 0): "oak_leaves", (0, 62, 0): "oak_leaves"}
+        for c in ((0, 63, 1), (0, 64, 1), (0, 63, 2), (0, 64, 2), (0, 65, 2)):
+            terrain[c] = "oak_leaves"
+        for strategy in ("rule", "legacy"):
+            with self.subTest(strategy=strategy):
+                w = _ShelterGridWorld(blocks=terrain, tod_seq=[18000])
+                ex, state = w.session()
+                planner = CampaignPlanner(strategy=strategy, min_verified="live")
+                shelter = planner.select(state, []).skill
+                self.assertIsInstance(shelter, NightShelter)
+                with self.assertRaises(EnvBlocked) as failed:
+                    drive(shelter, ex, state)
+                self.assertEqual(ex.acts, [])
+                self.assertIn("oak_leaves,oak_leaves,air,air", str(failed.exception))
+                planner.record_environment_block(shelter, failed.exception, state)
+
+                # If relocation leaves us in the same cell, neither it nor the dig should be reissued.
+                state.set_status({**state.snapshot(), "pos": [0.55, 64.0, 0.55]})
+                self.assertEqual(planner.select(state, []).skill.name, "scout_island")
+                self.assertIsNone(planner.select(state, []).skill)
+                state.set_status({**state.snapshot(), "pos": [1.5, 64.0, 0.5]})
+                self.assertIsInstance(planner.select(state, []).skill, NightShelter)
+
+    def test_shelter_site_is_reconsidered_when_seal_material_arrives(self) -> None:
+        blocks = _flat_terrain()
+        for y in (61, 62, 63):
+            blocks[(0, y, 0)] = "oak_leaves"  # can dig these, but cannot seal the pit with their drops
+        w = _ShelterGridWorld(blocks=blocks, tod_seq=[18000, 18000, 18000, 23600])
+        ex, state = w.session()
+        planner = CampaignPlanner(mode="focus", focus_skill="night_shelter", focus_args={"poll_interval_s": 0})
+        shelter = planner.select(state, []).skill
+        with self.assertRaises(EnvBlocked) as failed:
+            drive(shelter, ex, state)
+        planner.record_environment_block(shelter, failed.exception, state)
+        self.assertIsNone(planner.select(state, []).skill)
+
+        w.items["dirt"] = 1
+        state.invalidate_inventory()
+        state.refresh_inventory(w)
+        retry = planner.select(state, []).skill
+        self.assertIsInstance(retry, NightShelter)
+        self.assertTrue(any(step["op"] == "place" for step in drive(retry, ex, state)))
+        self.assertEqual(retry.verify_done(state), "")
 
     def test_sealed_shelter_suppresses_roof_mob_flee_and_breaks_on_hurt(self) -> None:
         st = _make_state(

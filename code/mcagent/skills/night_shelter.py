@@ -16,7 +16,7 @@ from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Optional
 
 from ..client import ApiError
-from ..runtime import Replan
+from ..runtime import EnvBlocked, Replan
 from .base import Param, Skill, failure, rec
 from .camp_plan import COOKED_FOOD_ORDER, EDIBLE_FOODS, is_protected_cell, record_protected_cell, state_dim, state_snap
 from .items import AIR, PLACEABLE_BLOCKS, bare, best_pickaxe, is_clear_space, is_safe_solid_floor
@@ -815,7 +815,15 @@ class NightShelter(Skill):
                     break
 
         if plan is None:
-            raise Replan("当前地形或方块/工具条件不满足挖洞避险安全检查")
+            if any(not _block_name(blk) for blk in snap.values()):
+                raise Replan("挖洞避险预检未完成：缺少部分方块观测")
+            column = ",".join(_block_name(snap[(fx, fy - depth, fz)]) for depth in range(1, 5))
+            raise EnvBlocked(
+                f"当前站位没有通过预检的避难所（脚下 y-1..y-4={column}，有镐={has_pick}，封口块={inv_caps}）",
+                missing_predicate="safe_night_shelter_site",
+                searched_volume="脚下四格及四向壁龛/阶梯出口",
+                wake_on="cell_or_inventory_changed",
+            )
 
         mode = plan["mode"]
         if plan.get("needs_pick"):

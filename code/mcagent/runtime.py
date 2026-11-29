@@ -32,7 +32,7 @@ class Replan(Exception):
     """前置条件不成立，当前任务作废，换一个目标。"""
 
 
-EnvironmentWake = Literal["chunk_moved", "day", "night", "inventory_changed"]
+EnvironmentWake = Literal["chunk_moved", "day", "night", "inventory_changed", "cell_or_inventory_changed"]
 
 
 class EnvBlocked(Replan):
@@ -42,7 +42,7 @@ class EnvBlocked(Replan):
         self, message: str, *, missing_predicate: str, searched_volume: str, wake_on: EnvironmentWake,
     ) -> None:
         super().__init__(message)
-        if wake_on not in ("chunk_moved", "day", "night", "inventory_changed"):
+        if wake_on not in ("chunk_moved", "day", "night", "inventory_changed", "cell_or_inventory_changed"):
             raise ValueError(f"未知环境唤醒条件: {wake_on}")
         self.missing_predicate = missing_predicate
         self.searched_volume = searched_volume

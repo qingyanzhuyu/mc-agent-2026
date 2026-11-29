@@ -329,6 +329,10 @@ class _EnvironmentBlock:
         pos = status.get("pos")
         if not isinstance(pos, (list, tuple)) or len(pos) != 3:
             return None
+        if error.wake_on == "cell_or_inventory_changed":
+            if not all(isinstance(n, (int, float)) and math.isfinite(n) for n in pos):
+                return None
+            return status.get("dimension"), tuple(map(math.floor, pos)), _inv_fingerprint(state.inventory)
         if not all(isinstance(n, (int, float)) and math.isfinite(n) for n in (pos[0], pos[2])):
             return None
         return status.get("dimension"), math.floor(pos[0] / 16), math.floor(pos[2] / 16)
@@ -1310,6 +1314,14 @@ class RulePlanner:
                 ns = self._try_make("night_shelter", {}, state)
                 if ns is not None:
                     return PlanDecision(ns, "rule", f"夜间/黄昏主动挖洞封口避险 ({ns_why})")
+                if safe_12 and hp >= 16.0 and st.get("on_ground") is not False and self.environment_block("safety:night_shelter"):
+                    # 有现场证据才尝试近处陆地；同区块只派发一次，不把挖洞循环换成夜间外迁循环。
+                    cell = self._cell_key(state)
+                    if not self._env_recovery_counts.get(cell):
+                        scout = self._try_make("scout_island", {"radius": 12}, state)
+                        if scout is not None:
+                            self._env_recovery_counts[cell] = 1
+                            return PlanDecision(scout, "rule", "当前站位无法安全封洞，尝试外迁到附近陆地")
             if day is False:
                 unarmored = not has_equipped_armor(state)
                 if hp <= 8.0 and unarmored:
@@ -1625,12 +1637,12 @@ class RulePlanner:
 
     def choose(self, state: State) -> PlanDecision:
         self._last_selected_goal_id = None
+        self.refresh_environment_blocks(state)
         urgent = self.choose_survival_or_safe_mode(state)
         if urgent is not None:
             return urgent
 
         # 3) 目标台账解析与按性价比顺序派发
-        self.refresh_environment_blocks(state)
         ranked = self._rank(state)
         if ranked:
             cooling_goal_id: Optional[str] = None
