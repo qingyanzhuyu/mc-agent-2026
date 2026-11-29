@@ -1980,7 +1980,7 @@ class CampaignPlanner:
         return PlanDecision(skill, "focus", f"定向验收 {skill}")
 
     def _apply_pre_mine_food_gate(self, state: State, choice: PlanDecision) -> PlanDecision:
-        """白天地表：首铁不等满食物底仓；饥饿或入深矿时仍要求 8 点储备。"""
+        """白天地表首铁可直通；缺粮时优先补给，避免找不到食物就罚站。"""
         if self.mode != "campaign" or self.target_goal or choice.skill is None:
             return choice
         if choice.skill.name not in ("smelt_iron", "mine_diamond"):
@@ -2001,26 +2001,27 @@ class CampaignPlanner:
                 pass
         food = float(st.get("food", 20))
         hp = float(st.get("health", 20))
-        needs_reserve = food < 14 or choice.skill.name == "mine_diamond"
         restore = effective_food_restore(state)
         if restore >= 8:
             return choice
 
-        if not needs_reserve:
+        if choice.skill.name == "smelt_iron" and food >= 14:
             first_iron = (
                 "minecraft:story/smelt_iron" not in self.rules.completed_advancements
                 or not state.count("iron_pickaxe")
             )
-            if not first_iron or hp >= 16 or state.count("bread") or state.count("wheat") >= 3:
+            if (first_iron and hp >= 16) or state.count("bread") or state.count("wheat") >= 3:
                 return choice
             if self.rules._try_make("catch_fish", {}, state) is not None and any(
                 eye_to_block_dist(st, site.pos) <= 16 for site in memo_for(state).query("water")
             ):
                 return choice
-        else:
-            gf = self.rules._try_make("gather_food", {"target_restore": TWO_DAY_FOOD_RESTORE, "cook": True, "hunt": True}, state)
-            if gf is not None:
-                return PlanDecision(gf, "rule", f"下矿前食物底仓不足(有效={restore}<8)，白天先在地表补粮")
+
+        gf = self.rules._try_make(
+            "gather_food", {"target_restore": TWO_DAY_FOOD_RESTORE, "cook": True, "hunt": True}, state,
+        )
+        if gf is not None:
+            return PlanDecision(gf, "rule", f"下矿前食物底仓不足(有效={restore}<8)，白天先在地表补粮")
 
         now = self._clock()
         last_scout = self._last_pre_mine_food_scout_at
@@ -2033,8 +2034,7 @@ class CampaignPlanner:
             if sc is not None:
                 self._last_pre_mine_food_scout_at = now
                 return PlanDecision(sc, "rule", f"下矿前食物底仓不足(有效={restore}<8)，短程外迁寻粮（600s 内一次）")
-        if needs_reserve:
-            return replace(choice, skill=None, source="idle", reason=f"下矿需食物底仓 >=8（有效={restore}），暂未找到可用补给")
+        # 没有可派发的补粮动作时保留原计划；在这里返回 idle 不会触发脱困。
         return choice
 
     def select(self, state: State, recent_failures: list[str]) -> PlanDecision:
