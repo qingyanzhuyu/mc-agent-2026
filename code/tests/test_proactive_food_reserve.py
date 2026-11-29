@@ -8,7 +8,7 @@ from mcagent.loop.context import summarize_inventory_and_status
 from mcagent.loop.policy import CampaignPlanner, PlanDecision, RulePlanner, build_state_summary
 from mcagent.planner.objective import OBJECTIVE_SYSTEM_PROMPT
 from mcagent.planner.skill_choice import SKILL_SYSTEM_PROMPT, validate_choice
-from mcagent.runtime import RuntimeConfig, State
+from mcagent.runtime import EnvBlocked, RuntimeConfig, State
 from mcagent.skills import make
 from mcagent.skills.furnace_lease import lease_book_for
 from mcagent.skills.survival_food import (

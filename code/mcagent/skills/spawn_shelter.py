@@ -2,12 +2,14 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from functools import partial
 import math
 from typing import TYPE_CHECKING, Any, Optional
 
 from ..runtime import EnvBlocked, Replan
 from .base import Param, Skill, failure, rec
-from .camp_plan import is_protected_cell, record_protected_cell, state_dim, state_snap
+from .camp_plan import record_protected_cell, state_dim, state_snap
 from .field import _observed_block, place_block, scan_blocks
 from .items import AIR, PASSABLE_COVER, bare
 from .observations import refresh_inventory
@@ -16,7 +18,7 @@ from .shelter_site import (
     evaluate_shelter_site,
     is_clearable_cover,
     level_shelter_footprint,
-    select_shelter_center,
+    select_shelter_site,
 )
 from .sightline import DIG_EYE_REACH, STATION_EYE_REACH, block_cell, can_reach_block, eye_to_block_dist
 from .world_memo import BED_BLOCKS, memo_for
@@ -30,6 +32,17 @@ _DOORS: tuple[str, ...] = ("oak_door", "spruce_door", "birch_door", "jungle_door
 _PASSABLE = AIR | PASSABLE_COVER
 _BED_SET: frozenset[str] = frozenset(BED_BLOCKS)
 _MIN_SHELTER_COBBLE, _MIN_BUNKER_COBBLE = 36, 20
+_MOVE_TIMEOUT_S = 12.0
+_UNREACHABLE_MOVES = frozenset({"path_not_found", "stalled", "stuck", "timeout", "drive_timeout", "out_of_reach"})
+
+
+class _ShelterSiteUnreachable(Replan):
+    """Three consecutive approach failures at this site."""
+
+
+@dataclass
+class _SiteMoves:
+    consecutive_failures: int = 0
 
 
 def _blast_block_count(state: "State") -> int:
@@ -40,20 +53,8 @@ def _pick_blast_block(state: "State") -> Optional[str]:
     return next((b for b in _BLAST_BLOCKS if state.count(b) >= 1), None)
 
 
-def _bounded_move_to(ex: "Executor", pos: Sequence[float], *, rng: int = 2, timeout: float = 30.0) -> dict:
-    dest = list(pos)
-    try:
-        return ex.move_to(pos=dest, rng=rng, timeout=timeout, retries=0)
-    except TypeError:
-        return ex.move_to(pos=dest, rng=rng)
-
-
 def _site_is_valid(ex: "Executor", cx: int, cy: int, cz: int, *, radius: int = 2) -> bool:
     return evaluate_shelter_site(ex, cx, cy, cz, radius=radius) is not None
-
-
-def _select_shelter_center(ex: "Executor", state: "State", dim: str) -> tuple[int, int, int]:
-    return select_shelter_center(ex, state, dim)
 
 
 def _approach_cell(
@@ -63,6 +64,7 @@ def _approach_cell(
     *,
     reach: float = STATION_EYE_REACH,
     avoid_overlap: bool = False,
+    moves: Optional[_SiteMoves] = None,
 ):
     st = state.refresh_status(ex.client, max_age_s=0)
     if can_reach_block(ex, st, cell, reach=reach) or eye_to_block_dist(st, cell) <= reach:
@@ -78,20 +80,34 @@ def _approach_cell(
         else:
             dest = [cell[0] + 1.5, float(cell[1] + 1), cell[2] + 0.5]
     try:
-        yield rec("move_to", _bounded_move_to(ex, dest, rng=2, timeout=30.0), pos=dest)
+        result = ex.move_to(pos=dest, rng=2, timeout=_MOVE_TIMEOUT_S, retries=0)
     except Replan as exc:
-        yield rec("move_to", pos=dest, error_code=failure(exc)[0])
+        code, _ = failure(exc)
+        yield rec("move_to", pos=dest, error_code=code)
+        if code not in _UNREACHABLE_MOVES or "抢占" in str(exc):
+            # Executor may attach a simultaneous path error to a safety preemption.
+            raise
+        if moves is not None:
+            moves.consecutive_failures += 1
+            if moves.consecutive_failures >= 3:
+                raise _ShelterSiteUnreachable("连续三次无法到达避难所施工点") from exc
         return False
+    if moves is not None:
+        moves.consecutive_failures = 0
+    yield rec("move_to", result, pos=dest)
     return True
 
 
-def _clear_if_needed(ex: "Executor", state: "State", cell: tuple[int, int, int], *, skip_names: frozenset[str] = frozenset()):
+def _clear_if_needed(
+    ex: "Executor", state: "State", cell: tuple[int, int, int], *,
+    skip_names: frozenset[str] = frozenset(), moves: Optional[_SiteMoves] = None,
+):
     bname = bare(_observed_block(ex, cell).get("name"))
     if not bname or bname in AIR or bname in skip_names:
         return True
     if bname in ("bedrock", "obsidian", "nether_portal", "water", "lava", "flowing_water", "flowing_lava"):
         return False
-    if not (yield from _approach_cell(ex, state, cell, reach=DIG_EYE_REACH)):
+    if not (yield from _approach_cell(ex, state, cell, reach=DIG_EYE_REACH, moves=moves)):
         return False
     try:
         yield rec("dig", ex.dig(list(cell), collect=True), pos=list(cell))
@@ -104,7 +120,10 @@ def _clear_if_needed(ex: "Executor", state: "State", cell: tuple[int, int, int],
         return False
 
 
-def _place_structural(ex: "Executor", state: "State", cell: tuple[int, int, int], item: str, *, memo: Any, dim: str) -> Any:
+def _place_structural(
+    ex: "Executor", state: "State", cell: tuple[int, int, int], item: str, *,
+    memo: Any, dim: str, moves: Optional[_SiteMoves] = None,
+):
     st = state.refresh_status(ex.client, max_age_s=0)
     px, py, pz = block_cell(st.get("pos"))
     if cell[0] == px and cell[2] == pz and abs(cell[1] - py) <= 1:
@@ -114,13 +133,13 @@ def _place_structural(ex: "Executor", state: "State", cell: tuple[int, int, int]
         return True
     if cur_name and cur_name not in AIR:
         if is_clearable_cover(cur_name):
-            if not (yield from _clear_if_needed(ex, state, cell)):
+            if not (yield from _clear_if_needed(ex, state, cell, moves=moves)):
                 return False
         else:
             return False
     if state.count(item) < 1:
         return False
-    if not (yield from _approach_cell(ex, state, cell, reach=STATION_EYE_REACH, avoid_overlap=True)):
+    if not (yield from _approach_cell(ex, state, cell, avoid_overlap=True, moves=moves)):
         return False
     try:
         yield from place_block(ex, state, item, cell)
@@ -150,7 +169,9 @@ def shelter_blueprint(cx: int, cy: int, cz: int) -> dict[str, Any]:
     }
 
 
-def _place_shelter_facilities(ex: "Executor", state: "State", bp: Mapping[str, Any], dim: str, memo: Any) -> Any:
+def _place_shelter_facilities(
+    ex: "Executor", state: "State", bp: Mapping[str, Any], dim: str, memo: Any, *, clear, place,
+):
     placed_stations: dict[str, list[int]] = {}
     placed_chests: dict[str, list[int]] = {}
     camp = memo.get_camp(dimension=dim) or {}
@@ -160,7 +181,7 @@ def _place_shelter_facilities(ex: "Executor", state: "State", bp: Mapping[str, A
 
     # 1. 清理箱顶净空（cy+1 必须为 AIR 防无法开箱）
     for head_cell in bp["chest_headroom"]:
-        yield from _clear_if_needed(ex, state, head_cell)
+        yield from clear(ex, state, head_cell)
 
     # 2. 按需放置独立单箱（kit -> vault -> bulk）
     for role in ("kit", "vault", "bulk"):
@@ -171,8 +192,8 @@ def _place_shelter_facilities(ex: "Executor", state: "State", bp: Mapping[str, A
         if state.count("chest") < 1:
             break
         pos = bp["chests"][role]
-        yield from _clear_if_needed(ex, state, pos, skip_names=frozenset({"chest"}))
-        if (yield from _place_structural(ex, state, pos, "chest", memo=memo, dim=dim)):
+        yield from clear(ex, state, pos, skip_names=frozenset({"chest"}))
+        if (yield from place(ex, state, pos, "chest", memo=memo, dim=dim)):
             placed_chests[role] = list(pos)
             memo.record_station("chest", pos, dimension=dim)
 
@@ -184,8 +205,8 @@ def _place_shelter_facilities(ex: "Executor", state: "State", bp: Mapping[str, A
         refresh_inventory(ex, state)
         if state.count(kind) >= 1:
             pos = bp[kind]
-            yield from _clear_if_needed(ex, state, pos, skip_names=frozenset({kind}))
-            if (yield from _place_structural(ex, state, pos, kind, memo=memo, dim=dim)):
+            yield from clear(ex, state, pos, skip_names=frozenset({kind}))
+            if (yield from place(ex, state, pos, kind, memo=memo, dim=dim)):
                 placed_stations[kind] = list(pos)
                 memo.record_station(kind, pos, dimension=dim)
 
@@ -193,14 +214,14 @@ def _place_shelter_facilities(ex: "Executor", state: "State", bp: Mapping[str, A
     if state.count("torch") >= 1:
         tpos = bp["torch"]
         if bare(_observed_block(ex, tpos).get("name")) in AIR:
-            yield from _place_structural(ex, state, tpos, "torch", memo=memo, dim=dim)
+            yield from place(ex, state, tpos, "torch", memo=memo, dim=dim)
 
     if not camp.get("bed"):
         bed_item = next((b for b in BED_BLOCKS if state.count(b) >= 1), None)
         if bed_item is not None:
             bpos = bp["bed"]
-            yield from _clear_if_needed(ex, state, bpos, skip_names=_BED_SET)
-            if (yield from _place_structural(ex, state, bpos, bed_item, memo=memo, dim=dim)):
+            yield from clear(ex, state, bpos, skip_names=_BED_SET)
+            if (yield from place(ex, state, bpos, bed_item, memo=memo, dim=dim)):
                 placed_stations["bed"] = list(bpos)
                 memo.record_station("bed", bpos, dimension=dim)
 
@@ -208,11 +229,11 @@ def _place_shelter_facilities(ex: "Executor", state: "State", bp: Mapping[str, A
     refresh_inventory(ex, state)
     door_item = next((d for d in _DOORS if state.count(d) >= 1), None)
     if door_item is not None:
-        yield from _place_structural(ex, state, bp["door_cells"][0], door_item, memo=memo, dim=dim)
+        yield from place(ex, state, bp["door_cells"][0], door_item, memo=memo, dim=dim)
     else:
         for dcell in bp["door_cells"]:
             if (blk := _pick_blast_block(state)) is not None:
-                yield from _place_structural(ex, state, dcell, blk, memo=memo, dim=dim)
+                yield from place(ex, state, dcell, blk, memo=memo, dim=dim)
 
     return placed_chests, placed_stations
 
@@ -271,7 +292,7 @@ class BuildSpawnShelter(Skill):
     description = "在出生点保护区外缘建造5x5圆石防爆避难所或下界门3x3圆石碉堡"
     params = {"mode": Param(str, "避难所建造模式", default="tier1_shelter", choices=("tier1_shelter", "nether_bunker"))}
     goal = "camp:shelter:{mode}"
-    verified = "live"
+    verified = "offline"
     cooldown_s = 20.0
 
     @classmethod
@@ -321,66 +342,72 @@ class BuildSpawnShelter(Skill):
         if dim != "overworld":
             raise Replan("tier1_shelter 模式仅在主世界执行")
 
-        center = None
-        probe_cell = None
-        chosen_eval: Optional[dict[str, Any]] = None
-        for _attempt in range(3):
-            cand_center = _select_shelter_center(ex, state, dim)
-            bp = shelter_blueprint(*cand_center)
-            ev = evaluate_shelter_site(ex, *cand_center, radius=2) or {}
-            pad_set = set(ev.get("pad_cells") or ())
-            trim_set = set(ev.get("trim_cells") or ())
-            # 优先选择地基已平实且无需削平的外墙格试放，验证非保护区
-            probe_cell = next(
-                (wc for wc in bp["wall_cells"]
-                 if wc[1] == cand_center[1] and (wc[0], wc[1] - 1, wc[2]) not in pad_set and wc not in trim_set),
-                bp["wall_cells"][0],
-            )
-            blk = _pick_blast_block(state)
-            if blk is None:
-                raise Replan("防爆建材已耗尽")
+        excluded: set[tuple[int, int]] = set()
+        for _ in range(3):
+            site = select_shelter_site(ex, state, dim, excluded=excluded)
+            center = site["center"]
             try:
-                if (probe_cell[0], probe_cell[1] - 1, probe_cell[2]) in pad_set:
-                    yield from _place_structural(ex, state, (probe_cell[0], probe_cell[1] - 1, probe_cell[2]), blk, memo=memo, dim=dim)
-                if probe_cell in trim_set:
-                    yield from _clear_if_needed(ex, state, probe_cell)
-                yield from _place_structural(ex, state, probe_cell, blk, memo=memo, dim=dim)
-                center = cand_center
-                chosen_eval = ev
-                break
+                self._build_result = yield from self._build_tier1_site(ex, state, memo, dim, site)
+            except _ShelterSiteUnreachable:
+                yield rec("unreachable_site_skip", pos=list(center))
             except Replan as exc:
                 if failure(exc)[0] != "protected_region":
                     raise
-                record_protected_cell(cand_center, memo, dim)
-                yield rec("protected_region_skip", pos=list(cand_center))
-                continue
-        if center is None:
-            raise EnvBlocked("出生点周边多次试放均命中保护区，暂无法锁定避难所坐标", missing_predicate="shelter_flat_site", searched_volume="出生点外缘环带", wake_on="chunk_moved")
+                record_protected_cell(center, memo, dim)
+                yield rec("protected_region_skip", pos=list(center))
+            if self._build_result is not None:
+                return
+            excluded.add((center[0], center[2]))
+        raise EnvBlocked(
+            "多个避难所地基不可达或无法试放", missing_predicate="shelter_flat_site",
+            searched_volume="出生点外缘环带", wake_on="chunk_moved",
+        )
 
+    def _build_tier1_site(self, ex: "Executor", state: "State", memo: Any, dim: str, site: dict[str, Any]):
+        center = site["center"]
         bp = shelter_blueprint(*center)
-        # 轻量整平 5×5 基座（清草/花/低叶、削平 1 格凸起、垫平 1 格低洼，绝不破坏既有营地箱/台/炉/床）
-        skip_probe = [probe_cell] if probe_cell is not None else []
+        moves = _SiteMoves()
+        clear = partial(_clear_if_needed, moves=moves)
+        place = partial(_place_structural, moves=moves)
+        pad_set = set(site["pad_cells"])
+        trim_set = set(site["trim_cells"])
+        # 先试无需整平的底层墙格；试放未成功时不能把地基登记为营地。
+        for probe_cell in bp["wall_cells"]:
+            x, y, z = probe_cell
+            if y != center[1] or (x, y - 1, z) in pad_set or probe_cell in trim_set:
+                continue
+            blk = _pick_blast_block(state)
+            if blk is None:
+                raise Replan("防爆建材已耗尽")
+            if (yield from place(ex, state, probe_cell, blk, memo=memo, dim=dim)):
+                break
+        else:
+            return None
+
+        # 用已验证的方案整平；实际挖/放动作仍逐格复核。
         yield from level_shelter_footprint(
-            ex, state, center, memo=memo, dim=dim, clear_fn=_clear_if_needed, place_fn=_place_structural,
-            site_eval=chosen_eval, skip_cells=skip_probe,
+            ex, state, center, memo=memo, dim=dim, clear_fn=clear, place_fn=place,
+            site_eval=site, skip_cells=(probe_cell,),
         )
         placed = 1
         # 再清室内净空（保证中心与箱顶均为 AIR），随后砌墙封顶
         skip_keep = frozenset({"chest", "furnace", "crafting_table", "torch"}) | _BED_SET
         for dx, dz, dy in ((dx, dz, dy) for dx in (-1, 0, 1) for dz in (-1, 0, 1) for dy in (0, 1)):
-            yield from _clear_if_needed(ex, state, (center[0] + dx, center[1] + dy, center[2] + dz), skip_names=skip_keep)
+            yield from clear(ex, state, (center[0] + dx, center[1] + dy, center[2] + dz), skip_names=skip_keep)
         remaining_walls = [c for c in bp["wall_cells"] if c != probe_cell]
         for cell in (*remaining_walls, *bp["roof_cells"]):
             if (blk := _pick_blast_block(state)) is None:
                 break
-            if (yield from _place_structural(ex, state, cell, blk, memo=memo, dim=dim)):
+            if (yield from place(ex, state, cell, blk, memo=memo, dim=dim)):
                 placed += 1
-        placed_chests, placed_stations = yield from _place_shelter_facilities(ex, state, bp, dim, memo)
+        placed_chests, placed_stations = yield from _place_shelter_facilities(
+            ex, state, bp, dim, memo, clear=clear, place=place,
+        )
         tier = 2 if len(placed_chests) >= 3 else 1
         memo.set_camp(list(center), dimension=dim, chests=placed_chests or None,
                       shelter_tier=tier, mine_entry=list(bp["mine_entry"]), **placed_stations)
-        self._build_result = {"mode": "tier1_shelter", "center": list(center), "placed": placed,
-                              "shelter_tier": tier, "chests": placed_chests, "mine_entry": list(bp["mine_entry"])}
+        return {"mode": "tier1_shelter", "center": list(center), "placed": placed,
+                "shelter_tier": tier, "chests": placed_chests, "mine_entry": list(bp["mine_entry"])}
 
     def verify_done(self, state: "State", before_counts: Optional[dict[str, int]] = None) -> str:
         dim = "the_nether" if self.args["mode"] == "nether_bunker" else "overworld"
