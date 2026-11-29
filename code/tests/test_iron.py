@@ -108,7 +108,7 @@ class SmeltIronTests(unittest.TestCase):
 
     def run_skill(self, world, count=3):
         ex, state = world.session()
-        return drive(SmeltIron(count=count), ex, state), ex, state
+        return drive(SmeltIron(count=count, async_lease=False), ex, state), ex, state
 
     def test_registered_and_normal_mine_place_smelt_take(self):
         self.assertIs(REGISTRY["smelt_iron"], SmeltIron)

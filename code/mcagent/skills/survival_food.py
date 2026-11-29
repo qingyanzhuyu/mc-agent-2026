@@ -312,6 +312,9 @@ class GatherFood(Skill):
         dim, book = _state_dim(state), lease_book_for(state)
         newly_placed_furnaces: set[tuple[int, int, int]] = set()
         for _, pos in (yield from _find_or_place_stations(ex, state, "furnace", ("smoker", "furnace"), self.name, newly_placed=newly_placed_furnaces)):
+            lease = book.get_lease(pos, dimension=dim)
+            if lease is not None and lease.expected_output == "iron_ingot":
+                continue
             if not (yield from _reach_block(ex, state, pos, STATION_EYE_REACH)):
                 continue
             target = {"pos": list(pos)}

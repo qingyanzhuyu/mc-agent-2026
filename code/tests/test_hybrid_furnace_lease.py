@@ -1,0 +1,151 @@
+"""Offline coverage of first-ingot collection, shared slots, and asynchronous retrieval."""
+from __future__ import annotations
+
+import unittest
+from unittest.mock import patch
+
+from mcagent.client import ApiError
+from mcagent.loop.goals import GOAL_MAP
+from mcagent.loop.policy import CampaignPlanner, RulePlanner
+from mcagent.runtime import Replan
+from mcagent.skills.furnace import load_furnace
+from mcagent.skills.furnace_lease import lease_book_for
+from mcagent.skills.iron import SmeltIron
+from mcagent.skills.t2_overworld import _smelt_copper_ingots
+from mcagent.skills.testing import drive
+from test_stage2_alt_routes import _AltIronWorld, _station_view
+
+FURNACE = (2, 64, 0)
+
+
+class FurnaceWorld(_AltIronWorld):
+    def __init__(self, views, *, items=None, completed=False, pos=(0.5, 64.0, 0.5)):
+        super().__init__(items={"raw_iron": 5, "coal": 1} if items is None else items,
+                         blocks={FURNACE: "furnace"}, views=views, pos=pos)
+        self.completed = completed
+
+    def find_blocks(self, types=None, radius=16, limit=20, *, properties=None, mature=None):
+        return super().find_blocks(types, radius, limit)
+
+    def advancements(self, **kwargs):
+        return {"ready": True, "advancements": [
+            {"id": "minecraft:story/smelt_iron", "status": "completed"},
+        ] if self.completed else []}
+
+    def ops(self):
+        return [req["ops"][0] for op, req in self.calls if op == "window_act"]
+
+
+def food_residue():
+    view = _station_view()
+    view["sections"]["output"] = [{"name": "cooked_beef", "count": 2}]
+    return view
+
+
+class HybridFurnaceTests(unittest.TestCase):
+    def setUp(self):
+        sleep = patch("mcagent.skills.iron.time.sleep")
+        self.sleep = sleep.start()
+        self.addCleanup(sleep.stop)
+
+    def test_first_batch_clears_leftover_food_then_takes_first_ingot(self):
+        world = FurnaceWorld([
+            food_residue(), _station_view(), _station_view(input_count=5),
+            _station_view(input_count=4, output=1),
+        ])
+        ex, state = world.session()
+        # Omit async_lease as the normal story goal does.
+        skill = SmeltIron(**{**GOAL_MAP["smelt_iron"].args_dict, "count": 5})
+        drive(skill, ex, state)
+        self.assertEqual(world.ops(), [
+            {"op": "take", "from": "output", "item": "cooked_beef", "count": 2},
+            {"op": "put", "to": "input", "item": "raw_iron", "count": 5},
+            {"op": "put", "to": "fuel", "item": "coal", "count": 1},
+            {"op": "take", "from": "output", "item": "iron_ingot", "count": 1},
+        ])
+        self.assertEqual((state.count("cooked_beef"), state.count("iron_ingot")), (2, 1))
+        self.sleep.assert_called_once()
+        lease, = lease_book_for(state).active_leases(dimension="overworld")
+        self.assertEqual(lease.count, 4)
+        self.assertEqual(lease.ready_at - lease.started_at, 50)
+        self.assertEqual(skill.verify_done(state, {}), "")
+
+    def test_later_batch_needs_no_output_poll_or_sleep(self):
+        for ingots, completed in ((1, False), (0, True)):
+            with self.subTest(ingots=ingots, completed=completed):
+                world = FurnaceWorld([_station_view()], completed=completed,
+                                     items={"raw_iron": 5, "coal": 1, "iron_ingot": ingots})
+                ex, state = world.session()
+                skill = SmeltIron(count=5)
+                drive(skill, ex, state)
+                self.assertEqual(sum(op == "window_view" for op, _ in world.calls), 1)
+                self.assertEqual([op["op"] for op in world.ops()], ["put", "put"])
+                self.assertEqual(state.count("iron_ingot"), ingots)
+                book = lease_book_for(state)
+                lease, = book.active_leases()
+                self.assertEqual(lease.count, 5)
+                before = {"iron_ingot": ingots}
+                self.assertEqual(skill.verify_done(state, before), "")
+                self.assertTrue(SmeltIron(count=5).verify_done(state, before))
+                book.complete_lease(lease.pos, dimension=lease.dimension)
+                self.assertTrue(skill.verify_done(state, before))
+        self.sleep.assert_not_called()
+
+    def test_full_inventory_leaves_output_and_raw_unmodified(self):
+        world = FurnaceWorld([food_residue()])
+        ex, state = world.session()
+
+        def cannot_take(target, ops, **kwargs):
+            if ops[0].get("from") == "output":
+                raise ApiError("inventory_full", "no fit")
+            self.fail(f"changed furnace despite full output: {ops}")
+
+        world.window_act = cannot_take
+        with self.assertRaisesRegex(Replan, "inventory_full"):
+            drive(load_furnace(ex, state, {"pos": list(FURNACE)}, raw_item="raw_iron", raw_count=5,
+                               fuel_item="coal", fuel_count=1, output_item="iron_ingot"), ex, state)
+        self.assertEqual(state.count("raw_iron"), 5)
+        self.assertEqual(world.last_view["sections"]["output"], food_residue()["sections"]["output"])
+
+    def test_pickup_preempts_target_and_ignores_earlier_distant_lease(self):
+        world = FurnaceWorld([_station_view(output=4)], pos=(2, 112, 0))
+        ex, state = world.session()
+        book = lease_book_for(state)
+        with patch.object(book, "_clock", return_value=100.0):
+            book.register_lease((90, 64, 0), input_item="raw_iron", count=4, ready_at=90)
+            nearby = book.register_lease(FURNACE, input_item="raw_iron", count=4, ready_at=102.5)
+            planner = CampaignPlanner(target_goal="iron_tools")
+            self.assertIsNone(planner.rules.choose_proactive_survival(state))
+            nearby.ready_at = 102.0
+            drive(planner.select(state, []).skill, ex, state)
+        self.assertEqual(world.ops(), [{"op": "take", "from": "output", "item": "iron_ingot", "count": 4}])
+        self.assertEqual(state.count("iron_ingot"), 4)
+        self.assertEqual([lease.pos for lease in book.active_leases()], [(90, 64, 0)])
+
+    def test_early_arrival_takes_available_iron_then_yields_until_final_ingot(self):
+        world = FurnaceWorld([_station_view(input_count=1, output=3), _station_view(output=1)])
+        ex, state = world.session()
+        book = lease_book_for(state)
+        planner = RulePlanner(target_goal="iron_tools")
+        with patch.object(book, "_clock", return_value=100.0) as clock:
+            lease = book.register_lease(FURNACE, input_item="raw_iron", count=4, ready_at=101.5)
+            decision = planner.choose_proactive_survival(state)
+            self.assertIsNotNone(decision)
+            drive(decision.skill, ex, state)
+            self.assertEqual((state.count("iron_ingot"), lease.count), (3, 1))
+            self.assertIsNone(planner.choose_proactive_survival(state))
+            clock.return_value = 104.0
+            drive(planner.choose_proactive_survival(state).skill, ex, state)
+        self.assertEqual([op["count"] for op in world.ops()], [3, 1])
+        self.assertEqual(state.count("iron_ingot"), 4)
+        self.assertEqual(book.active_leases(), [])
+        self.sleep.assert_not_called()
+
+    def test_copper_smelting_leaves_finished_iron_batch_for_pickup(self):
+        world = FurnaceWorld([_station_view(output=4)], items={"raw_copper": 1, "coal": 1})
+        ex, state = world.session()
+        book = lease_book_for(state)
+        lease = book.register_lease(FURNACE, input_item="raw_iron", count=4)
+        drive(_smelt_copper_ingots(ex, state, 1, 16), ex, state)
+        self.assertEqual(world.ops(), [])
+        self.assertIs(book.get_lease(FURNACE), lease)
