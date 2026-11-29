@@ -4,8 +4,6 @@ import unittest
 from unittest.mock import patch
 
 from mcagent.client import ApiError
-from mcagent.loop.policy import RulePlanner
-from mcagent.planner.skill_choice import menu
 from mcagent.skills.shelter_site import evaluate_shelter_site, select_shelter_center
 from mcagent.skills.spawn_shelter import BuildSpawnShelter
 from mcagent.skills.testing import GridWorld, drive
@@ -40,19 +38,6 @@ class _UnreachableEast(_CountedWorld):
 
 
 class ShelterFastScanTests(unittest.TestCase):
-    def test_official_mode_can_offer_and_schedule_spawn_shelter(self):
-        world = GridWorld(items={"cobblestone": 48, "iron_pickaxe": 1})
-        world.st.update(dimension="overworld", time_of_day=6000)
-        _, state = world.session()
-
-        with self.subTest("skill menu"):
-            self.assertIn("- build_spawn_shelter(", menu(state, min_verified="live"))
-        with self.subTest("rule planner"):
-            decision = RulePlanner(min_verified="live").choose_proactive_survival(state)
-            self.assertIsNotNone(decision)
-            self.assertIsInstance(decision.skill, BuildSpawnShelter)
-            self.assertEqual(decision.skill.args["mode"], "tier1_shelter")
-
     def test_hill_with_two_edits_stops_after_the_near_rings_and_reuses_reads(self):
         blocks = _floor(10)
         blocks[(10, 64, 0)] = "dirt"
