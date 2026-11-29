@@ -17,17 +17,22 @@ _GEAR = (
 _PLANK_ITEMS = tuple(item for item in RECIPES if item.endswith("_planks"))
 
 
-def _shield_affordable_with_logs(state) -> bool:
-    if state.count("iron_ingot") < 1:
-        return False
-    return sum(state.count(p) for p in _PLANK_ITEMS) + sum(state.count(l) for l in ALL_LOG_BLOCKS) * 4 >= 6
+def _gear_ingredients(item, state):
+    for ingredient, qty in RECIPES[item].ingredients:
+        if item == "iron_pickaxe" and ingredient == "stick" and state.count("stick") < qty:
+            yield from RECIPES["stick"].ingredients
+        else:
+            yield ingredient, qty
 
 
 def _affordable(item, state):
-    if item == "shield" and _shield_affordable_with_logs(state):
-        return True
-    return all(sum(state.count(name) for name in _ingredient_items(ingredient)) >= qty
-               for ingredient, qty in RECIPES[item].ingredients)
+    for ingredient, qty in _gear_ingredients(item, state):
+        available = sum(state.count(name) for name in _ingredient_items(ingredient))
+        if ingredient == "#planks" and available < qty:
+            available += 4 * sum(state.count(log) for log in ALL_LOG_BLOCKS)
+        if available < qty:
+            return False
+    return True
 
 
 @register
@@ -54,7 +59,7 @@ class CraftIronGear(Skill):
         if state.count(item):
             return ()
         materials: dict[str, int] = {}
-        for ingredient, count in RECIPES[item].ingredients:
+        for ingredient, count in _gear_ingredients(item, state):
             alternatives = _ingredient_items(ingredient)
             for name in alternatives:
                 available = max(0, state.count(name) - materials.get(name, 0))
@@ -64,6 +69,14 @@ class CraftIronGear(Skill):
                     count -= take
                 if not count:
                     break
+            if count and ingredient == "#planks":
+                for log in ALL_LOG_BLOCKS:
+                    take = min(state.count(log), (count + 3) // 4)
+                    if take:
+                        materials[log] = take
+                        count = max(0, count - take * 4)
+                    if not count:
+                        break
             if count:
                 name = alternatives[0]
                 materials[name] = materials.get(name, 0) + count
@@ -71,13 +84,16 @@ class CraftIronGear(Skill):
 
     def run(self, ex, state):
         item = self.args["item"]
-        if item == "shield":
-            while sum(state.count(p) for p in _PLANK_ITEMS) < 6:
-                log = next((l for l in ALL_LOG_BLOCKS if state.count(l) >= 1), None)
+        if not state.count(item) and _affordable(item, state):
+            plank_qty = next((qty for ingredient, qty in _gear_ingredients(item, state) if ingredient == "#planks"), 0)
+            while sum(state.count(p) for p in _PLANK_ITEMS) < plank_qty:
+                log = next((l for l in ALL_LOG_BLOCKS if state.count(l)), None)
                 if log is None:
                     break
                 plank = log.removesuffix("_log") + "_planks"
                 yield from craft_recipe(ex, state, plank, goal_qty=state.count(plank) + 4)
+            if item == "iron_pickaxe" and state.count("stick") < 2:
+                yield from craft_recipe(ex, state, "stick", goal_qty=2)
         try:
             crafted = yield from craft_recipe(ex, state, item, goal_qty=1)
         except EnvBlocked as err:

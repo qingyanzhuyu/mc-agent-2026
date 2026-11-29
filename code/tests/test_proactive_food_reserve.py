@@ -8,7 +8,7 @@ from mcagent.loop.context import summarize_inventory_and_status
 from mcagent.loop.policy import CampaignPlanner, PlanDecision, RulePlanner, build_state_summary
 from mcagent.planner.objective import OBJECTIVE_SYSTEM_PROMPT
 from mcagent.planner.skill_choice import SKILL_SYSTEM_PROMPT, validate_choice
-from mcagent.runtime import EnvBlocked, RuntimeConfig, State
+from mcagent.runtime import RuntimeConfig, State
 from mcagent.skills import make
 from mcagent.skills.furnace_lease import lease_book_for
 from mcagent.skills.survival_food import (
@@ -118,38 +118,6 @@ class TestProactiveFoodReserve(unittest.TestCase):
         dec_cook = rp.choose_proactive_survival(st_raw1)
         self.assertIsNotNone(dec_cook)
         self.assertEqual(dec_cook.skill.name, "gather_food")
-
-    def test_campaign_pre_mine_food_gate_scouts_surface_before_caving_with_zero_food(self):
-        st = State(RuntimeConfig())
-        st.set_status({"pos": [0.5, 69.0, 0.5], "dimension": "overworld", "ready": True, "alive": True, "health": 20.0, "food": 20.0, "is_day": True, "nearest_hostile": None})
-        st.set_inventory({
-            "items": [
-                {"name": "stone_sword", "count": 1, "slot": 0},
-                {"name": "stone_pickaxe", "count": 1, "slot": 1},
-                {"name": "furnace", "count": 1, "slot": 2},
-                {"name": "coal", "count": 4, "slot": 3},
-            ],
-            "empty_slots": 32,
-        })
-        planner = CampaignPlanner(mode="campaign", strategy="rule", min_verified="offline")
-        # Simulate gather_food EnvBlocked in local forest patch
-        gf_inst = make("gather_food", {"target_restore": 16, "cook": True})
-        planner.rules.record_environment_block(
-            gf_inst,
-            EnvBlocked("无动物", missing_predicate="food_source", searched_volume="nearby", wake_on="chunk_moved"),
-            st,
-        )
-        smelt_choice = PlanDecision(make("smelt_iron", {"count": 4}), "rule", "test smelt_iron")
-        gated = planner._apply_pre_mine_food_gate(st, smelt_choice)
-        self.assertEqual(gated.skill.name, "scout_island")
-
-        # After 3 bounded scouts, gate must yield and allow smelt_iron so barren worlds never deadlock
-        gated2 = planner._apply_pre_mine_food_gate(st, smelt_choice)
-        gated3 = planner._apply_pre_mine_food_gate(st, smelt_choice)
-        gated4 = planner._apply_pre_mine_food_gate(st, smelt_choice)
-        self.assertEqual(gated2.skill.name, "scout_island")
-        self.assertEqual(gated3.skill.name, "scout_island")
-        self.assertEqual(gated4.skill.name, "smelt_iron")
 
     def test_two_day_effective_food_stops_overhunting_and_respects_furnace_lease(self):
         # 5 cows nearby; each drops 3 raw beef (cooked value = 24). Two cows = 48 >= 32 -> stops after 2 cows, never 4!

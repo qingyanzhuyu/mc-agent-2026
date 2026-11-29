@@ -21,6 +21,7 @@ from ..skills import camp_plan as _camp_plan
 from ..skills.furnace_lease import best_fuel_for, lease_book_for
 from ..skills.items import best_pickaxe
 from ..skills.nether_portal import nether_preflight_missing
+from ..skills.sightline import eye_to_block_dist
 from ..skills.survival_camp import _can_sleep_now
 from ..skills.survival_food import (
     COOKED_FOODS,
@@ -1313,8 +1314,8 @@ class RulePlanner:
                 if sleep_sk is not None:
                     return PlanDecision(sleep_sk, "rule", "夜晚安全入睡跳过黑夜并绑定重生点")
 
-        # 8.2 Nighttime/Dusk Sealed Underground Mining（夜间未睡觉时，持镐且血量安全则优先转入封口矿道挖矿，
-        # 挖穿自然矿洞即封堵、入井后封堵地表井口挡怪；缺镐/残血/敌怪逼近时再退回 8.5 应急挖洞避险）
+        # 8.2 Nighttime/Dusk Sealed Underground Mining（先兑现到手铁器，再转入封口矿道；
+        # 缺镐/残血/敌怪逼近时退回 8.5 应急挖洞避险）
         if dim == "overworld" and _is_dusk_or_night(state):
             nm = self._choose_night_mining_skill(state, hp=hp, hdist=hdist, cur_pos_y=cur_pos_y)
             if nm is not None:
@@ -1538,7 +1539,7 @@ class RulePlanner:
         hdist: float,
         cur_pos_y: Optional[float],
     ) -> Optional[tuple[Skill, str]]:
-        """夜间无睡眠时优先转入封口矿道安全挖矿（避怪且持续推进石/铁/钻进度）。"""
+        """夜间无睡眠时，先在安全处补铁器，再转入封口矿道挖矿。"""
         st = state.snapshot()
         if st.get("ready") is False or st.get("alive") is False:
             return None
@@ -1549,24 +1550,38 @@ class RulePlanner:
             return None
         if any(st.get(flag) for flag in ("in_water", "submerged", "in_lava", "on_fire")):
             return None
-        is_sealed = getattr(state, "is_in_sealed_shelter", None)
-        if callable(is_sealed) and is_sealed():
-            return None
         get_hurt = getattr(state, "get_recent_hurt", None)
         if callable(get_hurt) and get_hurt(max_age_s=2.0):
             return None
+        on_surface = cur_pos_y is None or cur_pos_y >= 52.0
+        in_shelter = state.is_in_sealed_shelter()
+        if on_surface and hdist < 10.0 and not in_shelter:
+            return None
+
+        iron_ingots = state.count("iron_ingot")
+        if iron_ingots >= 1:
+            for item, cost in (("iron_pickaxe", 3), ("shield", 1), ("iron_boots", 4), ("bucket", 3)):
+                if iron_ingots < cost or state.count(item):
+                    continue
+                if item == "iron_boots" and any(
+                    state.count(piece) for piece in ("iron_chestplate", "iron_leggings", "iron_helmet")
+                ):
+                    continue
+                gear = self._try_make("craft_iron_gear", {"item": item}, state)
+                if gear is not None:
+                    return gear, f"夜间封口挖矿前先用现有铁锭合成 {item}"
+
+        if in_shelter:
+            return None
         pick = best_pickaxe(state)
         if pick is None:
-            return None
-        on_surface = cur_pos_y is None or cur_pos_y >= 52.0
-        if on_surface and hdist < 10.0:
             return None
 
         candidates: list[tuple[str, dict[str, Any], str]] = []
         if pick in ("iron_pickaxe", "diamond_pickaxe", "netherite_pickaxe") and state.count("diamond") < 5:
             candidates.append(("mine_diamond", {"count": 3}, "夜间无睡眠，转入封口矿道深层采钻"))
         if pick in STONE_OR_BETTER_PICKS and (
-            state.count("iron_ingot") < 12
+            iron_ingots < 12
             or not has_equipped_armor(state)
             or state.count("shield") < 1
             or state.count("iron_pickaxe") < 1
@@ -1620,7 +1635,7 @@ class RulePlanner:
                 hdist_f = 99.0
             nm_fb = self._choose_night_mining_skill(state, hp=hp_f, hdist=hdist_f, cur_pos_y=cur_y)
             if nm_fb is not None:
-                return nm_fb[0], f"夜间禁止地表盲探图，改为封口挖矿 ({nm_fb[1]})", False
+                return nm_fb[0], f"夜间禁止地表盲探图 ({nm_fb[1]})", False
             if (ns_why := _night_shelter_reason(state)) is not None:
                 ns_inst, _, ns_cool = self._diagnose_skill("night_shelter", {}, state)
                 if ns_inst is not None:
@@ -1811,6 +1826,7 @@ class CampaignPlanner:
         self.require_iron = env_bool("MC_STRATEGY_REQUIRE_IRON", False) if require_iron is None else bool(require_iron)
         self.max_seconds, self._clock = max(0.0, float(max_seconds)), clock
         self._started_mono = self._clock()
+        self._last_pre_mine_food_scout_at: Optional[float] = None
         self.subgoal_provider = self._subgoal_snapshot if subgoal_provider is None else subgoal_provider
         self.reserve_provider = self._reservation_snapshot if reserve_provider is None else reserve_provider
         self._last_selected_goal_id: Optional[str] = None
@@ -1964,17 +1980,12 @@ class CampaignPlanner:
         return PlanDecision(skill, "focus", f"定向验收 {skill}")
 
     def _apply_pre_mine_food_gate(self, state: State, choice: PlanDecision) -> PlanDecision:
-        """白天身处地表且准备下矿（smelt_iron/mine_diamond）时，若食物底仓 <8，先补粮或有界外迁寻粮（<=3 次）再下矿。"""
+        """白天地表：首铁不等满食物底仓；饥饿或入深矿时仍要求 8 点储备。"""
         if self.mode != "campaign" or self.target_goal or choice.skill is None:
             return choice
         if choice.skill.name not in ("smelt_iron", "mine_diamond"):
             return choice
-        restore = effective_food_restore(state)
-        now = time.monotonic()
-        if restore >= 8 or (now - getattr(self, "_pre_mine_food_scout_ts", 0.0)) >= 300.0:
-            self._pre_mine_food_scouts = 0
-            self._pre_mine_food_scout_ts = now
-        if restore >= 8 or is_daytime(state) is not True:
+        if is_daytime(state) is not True:
             return choice
         st = state.snapshot()
         dim = str(st.get("dimension") or "overworld").removeprefix("minecraft:").strip().lower() or "overworld"
@@ -1988,18 +1999,42 @@ class CampaignPlanner:
                     return choice
             except (TypeError, ValueError):
                 pass
-        if not any(state.count(s) >= 1 for s in _SURVIVAL_SWORDS):
+        food = float(st.get("food", 20))
+        hp = float(st.get("health", 20))
+        needs_reserve = food < 14 or choice.skill.name == "mine_diamond"
+        restore = effective_food_restore(state)
+        if restore >= 8:
             return choice
-        gf = self.rules._try_make("gather_food", {"target_restore": TWO_DAY_FOOD_RESTORE, "cook": True, "hunt": True}, state)
-        if gf is not None:
-            return PlanDecision(gf, "rule", f"下矿前食物底仓不足(有效={restore}<8)，白天先在地表储备两天熟食({TWO_DAY_FOOD_RESTORE})")
-        scouts_used = int(getattr(self, "_pre_mine_food_scouts", 0))
-        if scouts_used < 3 and self.rules.environment_block("survival:gather_food") is not None:
-            sc = self.rules._try_make("scout_island", {"radius": 36}, state)
+
+        if not needs_reserve:
+            first_iron = (
+                "minecraft:story/smelt_iron" not in self.rules.completed_advancements
+                or not state.count("iron_pickaxe")
+            )
+            if not first_iron or hp >= 16 or state.count("bread") or state.count("wheat") >= 3:
+                return choice
+            if self.rules._try_make("catch_fish", {}, state) is not None and any(
+                eye_to_block_dist(st, site.pos) <= 16 for site in memo_for(state).query("water")
+            ):
+                return choice
+        else:
+            gf = self.rules._try_make("gather_food", {"target_restore": TWO_DAY_FOOD_RESTORE, "cook": True, "hunt": True}, state)
+            if gf is not None:
+                return PlanDecision(gf, "rule", f"下矿前食物底仓不足(有效={restore}<8)，白天先在地表补粮")
+
+        now = self._clock()
+        last_scout = self._last_pre_mine_food_scout_at
+        if (
+            (last_scout is None or now - last_scout >= 600.0)
+            and any(state.count(s) for s in _SURVIVAL_SWORDS)
+            and self.rules.environment_block("survival:gather_food") is not None
+        ):
+            sc = self.rules._try_make("scout_island", {"radius": 12}, state)
             if sc is not None:
-                self._pre_mine_food_scouts = scouts_used + 1
-                self._pre_mine_food_scout_ts = now
-                return PlanDecision(sc, "rule", f"下矿前食物底仓为空(restore={restore}<8)，白天先地表外迁寻粮({self._pre_mine_food_scouts}/3)")
+                self._last_pre_mine_food_scout_at = now
+                return PlanDecision(sc, "rule", f"下矿前食物底仓不足(有效={restore}<8)，短程外迁寻粮（600s 内一次）")
+        if needs_reserve:
+            return replace(choice, skill=None, source="idle", reason=f"下矿需食物底仓 >=8（有效={restore}），暂未找到可用补给")
         return choice
 
     def select(self, state: State, recent_failures: list[str]) -> PlanDecision:
