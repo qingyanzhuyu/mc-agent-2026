@@ -279,6 +279,11 @@ class GatherFood(Skill):
             or self._loaded_furnace
         )
 
+    def _require_cooking_progress(self, state) -> None:
+        if not self._made_progress(state):
+            raise EnvBlocked("未能装炉烤肉或取回熟食", missing_predicate="station_ready:furnace",
+                             searched_volume="半径 16 格熔炉或烟熏炉及已知租约", wake_on="chunk_moved")
+
     def _collect_food_leases(self, ex, state, *, ready_only: bool = True):
         dim = _state_dim(state)
         book = lease_book_for(state)
@@ -376,9 +381,8 @@ class GatherFood(Skill):
                     ex, state, win, pos, dimension=dim, newly_placed=True, furnace_emptied=True,
                 )
             return True
-        if _is_night(state.refresh_status(ex.client, max_age_s=0)) and not self._made_progress(state):
-            raise EnvBlocked("附近未找到可用熔炉或烟熏炉以烤熟生肉", missing_predicate="station_ready:furnace",
-                             searched_volume="半径 16 格熔炉或烟熏炉", wake_on="chunk_moved")
+        if self.args["hunt"] and _is_night(state.refresh_status(ex.client, max_age_s=0)):
+            self._require_cooking_progress(state)
         return collected_lease
 
     @staticmethod
@@ -556,6 +560,7 @@ class GatherFood(Skill):
         self._before_cooked, self._loaded_furnace = cooked_food_count(state), False
         yield from self._cook_raw_meat(ex, state)
         if not self.args["hunt"]:
+            self._require_cooking_progress(state)
             return
         st, target_restore = state.refresh_status(ex.client, max_age_s=0), self.args["target_restore"]
         if not _is_night(st) and self._current_restore(state) < target_restore:

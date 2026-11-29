@@ -178,15 +178,26 @@ class TestProactiveFoodReserve(unittest.TestCase):
         self.assertTrue(errs)
         self.assertTrue(make("gather_food", {"target_restore": 64, "cook": True}).can_start(st_fed))
 
-        # 4) hunt=False never attacks nearby animals even if inventory_food_restore < target_restore
+        # 4) Pure cook on a site without a safe placement cell neither hunts nor immediately dispatches again.
         w_nohunt = _ForageFoodWorld(
-            items={"stone_sword": 1},
+            items={"stone_sword": 1, "beef": 2, "coal": 1, "furnace": 1},
+            blocks={(0, 63, 0): "stone"},
             entities=[{"id": 401, "type": "animal", "name": "cow", "pos": [2.5, 64.0, 0.5], "health": 10, "alive": True}],
         )
         ex, st_nh = w_nohunt.session()
-        skill_nh = make("gather_food", {"target_restore": 32, "cook": True, "hunt": False})
-        drive(skill_nh, ex, st_nh)
+        decision = rp.choose_proactive_survival(st_nh)
+        self.assertEqual(decision.skill.name, "gather_food")
+        self.assertFalse(decision.skill.args["hunt"])
+        with self.assertRaises(EnvBlocked) as caught:
+            drive(decision.skill, ex, st_nh)
         self.assertTrue(w_nohunt.entities[0]["alive"])
+        rp.record_environment_block(decision.skill, caught.exception, st_nh)
+        rp.refresh_environment_blocks(st_nh)
+        self.assertIsNone(rp.choose_proactive_survival(st_nh))
+
+        st_nh.set_status({**st_nh.snapshot(), "pos": [16.5, 64.0, 0.5]})
+        rp.refresh_environment_blocks(st_nh)
+        self.assertEqual(rp.choose_proactive_survival(st_nh).skill.name, "gather_food")
 
     def test_prompts_and_summaries_surface_two_day_food_threshold(self):
         st_fed = State(RuntimeConfig())

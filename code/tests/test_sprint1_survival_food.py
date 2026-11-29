@@ -10,6 +10,7 @@ from mcagent.client import ApiError
 from mcagent.runtime import EnvBlocked
 from mcagent.skills import REGISTRY, contract_errors, make
 from mcagent.skills.base import FORBIDDEN_PARAMS
+from mcagent.skills.furnace_lease import lease_book_for
 from mcagent.skills.items import bare
 from mcagent.skills.survival_food import (
     COOKED_FOODS,
@@ -711,7 +712,7 @@ class TestFurnaceCooking(unittest.TestCase):
             is_day=True,
         )
         ex, state = world.session()
-        skill = make("gather_food", {"target_restore": 16, "cook": True})
+        skill = make("gather_food", {"target_restore": 16, "cook": True, "hunt": False})
 
         with patch("time.sleep", return_value=None):
             drive(skill, ex, state)
@@ -744,6 +745,45 @@ class TestFurnaceCooking(unittest.TestCase):
         self.assertEqual(world.items.get("cooked_beef", 0), 2)
         self.assertTrue(memo_for(state).has_station("furnace", dimension="overworld"))
         self.assertEqual(skill.verify_done(state), "")
+
+    def test_cook_only_places_held_furnace_on_leaf_litter_and_cooks(self):
+        world = FoodWorld(
+            items={"beef": 2, "coal": 1, "furnace": 1},
+            blocks={(x, 64, z): "minecraft:leaf_litter" for x in range(-1, 2) for z in range(-1, 2)},
+        )
+        ex, state = world.session()
+        skill = make("gather_food", {"target_restore": 16, "cook": True, "hunt": False})
+
+        with patch("time.sleep", return_value=None):
+            steps = drive(skill, ex, state)
+
+        self.assertEqual([s["op"] for s in steps[:2]], ["dig", "place"])
+        self.assertEqual(steps[0]["pos"], steps[1]["pos"])
+        self.assertEqual(state.count("cooked_beef"), 2)
+
+    def test_cook_only_with_no_station_blocks_until_chunk_changes_day_or_night(self):
+        for is_day, time_of_day in ((True, 1000), (False, 15000)):
+            with self.subTest(is_day=is_day):
+                world = FoodWorld(items={"beef": 2, "coal": 1}, is_day=is_day, time_of_day=time_of_day)
+                ex, state = world.session()
+                skill = make("gather_food", {"cook": True, "hunt": False})
+
+                with self.assertRaises(EnvBlocked) as caught:
+                    drive(skill, ex, state)
+                self.assertEqual(caught.exception.missing_predicate, "station_ready:furnace")
+                self.assertEqual(caught.exception.wake_on, "chunk_moved")
+
+    def test_cook_only_with_empty_ready_lease_blocks_even_without_raw_meat(self):
+        pos = (2, 64, 0)
+        world = FoodWorld(blocks={pos: "furnace"})
+        ex, state = world.session()
+        lease_book_for(state).register_lease(pos, input_item="beef", count=1, ready_at=0, consumer="gather_food")
+        skill = make("gather_food", {"cook": True, "hunt": False})
+
+        with self.assertRaises(EnvBlocked) as caught:
+            drive(skill, ex, state)
+        self.assertEqual(caught.exception.missing_predicate, "station_ready:furnace")
+        self.assertEqual(caught.exception.wake_on, "chunk_moved")
 
     def test_cooks_raw_meat_in_smoker(self):
         class SmokerWorld(FoodWorld):

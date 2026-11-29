@@ -215,23 +215,48 @@ def move_local(ex, state, pos, *, rng=1, max_distance=16, require_move=False):
     return after
 
 
+def is_placement_space(block):
+    """只判断目标格：已是空气，或是可挖且未含水的地表覆盖物。"""
+    name = bare(block.get("name"))
+    return name in AIR or (
+        name in PASSABLE_COVER
+        and block.get("diggable") is not False
+        and (block.get("properties") or {}).get("waterlogged") not in (True, "true")
+    )
+
+
+def clear_placement_cover(ex, state, pos, stance):
+    """清掉已由 is_placement_space 确认为可挖的覆盖物，复读空气后才允许放置。"""
+    if not can_reach_block(ex, stance, pos, reach=API_DIG_EYE_REACH,
+                           passable=_PASSABLE, reject_waterlogged=True):
+        raise Replan(f"放置前无法安全清理 {pos} 的地表覆盖物")
+    target = list(pos)
+    receipt = ex.dig(target, collect=False)
+    voxel_cache_for(state).invalidate(pos, dimension=_state_dim(state))
+    yield rec("dig", receipt, pos=target)
+    if bare(_observed_block(ex, pos).get("name")) not in AIR:
+        raise Replan(f"清理覆盖物后 {pos} 空位未确认")
+
+
 def place_block(ex, state, item, pos, *, expected_block=None, properties=None):
-    """§3.4、§4.3：从已观察的空格放置，完成以世界方块为准。"""
+    """§3.4、§4.2–4.3：清理可挖的覆盖物再放置，完成以世界方块为准。"""
     item = bare(item)
     pos = _cell(pos)
     names = {bare(expected_block or item)}
     before = _observed_block(ex, pos)
     if _block_matches(before, names, properties):
         return before
-    if bare(before.get("name")) not in AIR:
+    if not is_placement_space(before):
         raise Replan(f"放置前 {pos} 空位未确认")
     state.refresh_inventory(ex.client)
     if state.count(item) < 1:
         raise Replan(f"缺少要放置的 {item}")
-    cur = state.refresh_status(ex.client, max_age_s=0).get("pos")
-    x, y, z = _cell(cur)
+    stance = state.refresh_status(ex.client, max_age_s=0)
+    x, y, z = _cell(stance.get("pos"))
     if abs(pos[1] - y) <= 1 and pos[0] == x and pos[2] == z:
         raise Replan(f"放置点 {pos} 与自身站位重叠")
+    if bare(before.get("name")) not in AIR:
+        yield from clear_placement_cover(ex, state, pos, stance)
     receipt = ex.place(item, pos=list(pos))
     voxel_cache_for(state).invalidate(pos, dimension=_state_dim(state))
     yield rec("place", receipt, item=item, pos=list(pos))
