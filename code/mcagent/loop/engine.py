@@ -57,6 +57,8 @@ class LoopConfig:
 
 # 会话级错误：交给 `_recover_session_or_respawn` 处理，而不是按瞬时故障退避
 SESSION_CODES: frozenset[str] = frozenset({"dead", "not_connected", "wrong_server", "death_loop_cooldown"})
+_SPAWN_STALL_CONNECT_AFTER_S = 20.0
+_SPAWN_STALL_DEADLINE_S = 35.0
 
 # 沿途低频增量扫描：按维度分组的结构指纹标签与高价值机会实体白名单
 _ROADSIDE_DIM_STRUCTURES: dict[str, tuple[str, ...]] = {
@@ -167,6 +169,7 @@ class MainLoop:
         self._sleep = self._do_sleep
         self._clock = clock
         self._outage_since: Optional[float] = None
+        self._refresh_not_ready_streak = 0
         self.transient_faults = 0
         # 3 层同位冷却空转脱困状态机（normal -> local_retry -> relocate -> goal_abandoned）
         self._idle_spin_count: int = 0
@@ -620,12 +623,24 @@ class MainLoop:
         """刷新状态；非致命、非会话类错误按指数退避重试。
 
         返回 True 表示刷新成功；False 表示重试用尽、本拍应跳过。
-        会话类错误（`SESSION_CODES`）与致命错误原样抛出，由调用方处理。
+        会话类错误、状态异常或连续出现的 `not_ready`、致命错误原样抛出。
         """
         for attempt in range(max(0, self.config.transient_retries) + 1):
             try:
                 self._refresh_world_state(inventory_only=inventory_only)
             except ApiError as e:
+                if e.code == "not_ready":
+                    self._refresh_not_ready_streak += 1
+                    st = self.state.st
+                    if (
+                        self._refresh_not_ready_streak >= 2
+                        or st.get("ready") is False
+                        or st.get("alive") is False
+                        or st.get("pos") == [0, 0, 0]
+                    ):
+                        raise
+                else:
+                    self._refresh_not_ready_streak = 0
                 if e.kind == FATAL or e.code in SESSION_CODES:
                     raise
                 self._note_outage(e)
@@ -637,6 +652,7 @@ class MainLoop:
                 self.log(f"[loop] 读状态瞬时故障（{e}），{wait_s:.1f}s 后重试 ({attempt + 1}/{self.config.transient_retries})")
                 self._sleep(wait_s)
                 continue
+            self._refresh_not_ready_streak = 0
             self._outage_since = None
             return True
         return False
@@ -654,6 +670,7 @@ class MainLoop:
             self.log(f"[loop] 会话恢复未完成（{e}），{wait_s:.1f}s 后下一拍重试")
             self._sleep(wait_s)
             return False
+        self._refresh_not_ready_streak = 0
         self._outage_since = None
         return True
 
@@ -701,76 +718,95 @@ class MainLoop:
         *,
         initial_err: Optional[ApiError] = None,
     ) -> bool:
-        """等待角色重生并回到比赛服 `ready=True`，刷新真实背包，不发多余 `/posture`。"""
-        t0 = time.monotonic()
+        """等待会话 ready 且背包可读；死亡姿态由服务端复位。"""
+        t0 = self._clock()
         deadline = t0 + self.config.respawn_timeout_s
         triggered_death_loop = bool(initial_err and initial_err.code == "death_loop_cooldown")
         last_st = self.state.snapshot()
+        waiting_for_spawn = bool(initial_err and initial_err.code == "not_ready")
+        spawn_stalled_since: Optional[float] = None
+        spawn_connect_attempted = False
 
         if initial_err is not None and initial_err.code == "death_loop_cooldown":
             rem = float(initial_err.extra.get("cooldown_remaining_seconds", 60) or 60)
             wait_s = min(310.0, max(1.0, rem + 2.0))
             self.log(f"[loop] 触发 death_loop_cooldown，冷却 {wait_s:.1f}s 后重连...")
-            time.sleep(wait_s)
-            deadline = max(deadline, time.monotonic() + max(60.0, self.config.respawn_timeout_s))
+            self._sleep(wait_s)
+            deadline = max(deadline, self._clock() + max(60.0, self.config.respawn_timeout_s))
             self.client.connect(timeout=20)
 
-        while time.monotonic() < deadline:
+        poll_s = max(0.01, self.config.respawn_poll_s)
+        while self._clock() < deadline:
+            not_ready = False
             try:
                 st = self.client.status()
                 self.state.set_status(st)
                 last_st = st
-                if st.get("alive", True) and st.get("ready", False):
-                    break
-                if not st.get("ready", False) and st.get("alive", True):
-                    self.client.wait_ready(timeout=min(45.0, max(5.0, deadline - time.monotonic())))
-                    st = self.client.status()
-                    self.state.set_status(st)
-                    last_st = st
-                    if st.get("alive", True) and st.get("ready", False):
-                        break
+                alive = st.get("alive", True)
+                ready = alive and st.get("ready", False)
+                if not ready:
+                    if st.get("pos") == [0, 0, 0] and (alive or waiting_for_spawn):
+                        not_ready = True
+                    elif alive and not waiting_for_spawn:
+                        self.client.wait_ready(timeout=min(45.0, max(5.0, deadline - self._clock())))
             except ApiError as e:
-                if e.code == "not_connected":
+                if e.kind == FATAL:
+                    raise
+                if e.code == "not_ready":
+                    not_ready = True
+                elif e.code == "not_connected":
+                    if spawn_connect_attempted:
+                        raise
+                    last_st = {}
                     self.log("[loop] 断线恢复：按 ≥30s 间隔重连...")
                     try:
                         self.client.ensure_connected()
-                        st = self.client.wait_ready(timeout=60)
-                        self.state.set_status(st)
-                        last_st = st
-                        if st.get("alive", True) and st.get("ready", False):
-                            break
                     except ApiError as e2:
-                        if e2.code == "death_loop_cooldown":
-                            e = e2
-                        else:
-                            time.sleep(max(0.05, self.config.respawn_poll_s))
-                            continue
+                        if e2.kind == FATAL:
+                            raise
+                        e = e2
                 if e.code == "death_loop_cooldown":
                     triggered_death_loop = True
                     rem = float(e.extra.get("cooldown_remaining_seconds", 60) or 60)
                     wait_s = min(310.0, max(1.0, rem + 2.0))
                     self.log(f"[loop] 触发 death_loop_cooldown，冷却 {wait_s:.1f}s 后重连...")
-                    time.sleep(wait_s)
-                    deadline = max(deadline, time.monotonic() + max(60.0, self.config.respawn_timeout_s))
+                    self._sleep(wait_s)
+                    deadline = max(deadline, self._clock() + max(60.0, self.config.respawn_timeout_s))
                     self.client.connect(timeout=20)
-                    st = self.client.wait_ready(timeout=60)
-                    self.state.set_status(st)
-                    last_st = st
-                    if st.get("alive", True) and st.get("ready", False):
+                elif e.code == "wrong_server" and not spawn_connect_attempted:
+                    self.client.wait_ready(timeout=45)
+            else:
+                if ready:
+                    # 即使 status 声称已就绪，背包仍可能返回 not_ready。
+                    self.state.invalidate_inventory()
+                    try:
+                        inv = self.state.refresh_inventory(self.client)
+                    except ApiError as e:
+                        if e.code != "not_ready":
+                            raise
+                        not_ready = True
+                    else:
                         break
-                elif e.code == "wrong_server":
-                    st = self.client.wait_ready(timeout=45)
-                    self.state.set_status(st)
-                    last_st = st
-                    if st.get("alive", True) and st.get("ready", False):
-                        break
-            time.sleep(max(0.01, self.config.respawn_poll_s))
-        else:
-            raise ApiError("not_ready", f"重生/会话恢复超时 ({self.config.respawn_timeout_s}s)")
 
-        respawn_ms = (time.monotonic() - t0) * 1000.0
-        self.state.invalidate_inventory()
-        inv = self.state.refresh_inventory(self.client)
+            waiting_for_spawn |= not_ready
+            if not_ready and last_st.get("pos") == [0, 0, 0]:
+                now = self._clock()
+                if spawn_stalled_since is None:
+                    spawn_stalled_since = now
+                if not spawn_connect_attempted and now - spawn_stalled_since >= _SPAWN_STALL_CONNECT_AFTER_S:
+                    spawn_connect_attempted = True
+                    deadline = min(deadline, spawn_stalled_since + _SPAWN_STALL_DEADLINE_S)
+                    # wait_ready 会自行重复 /connect；这里显式请求一次后只轮询观察。
+                    self.log("[loop] 出生就绪卡在零坐标，主动请求一次 /connect")
+                    self.client.connect(timeout=20)
+                    continue
+            else:
+                spawn_stalled_since = None
+            self._sleep(max(0.0, min(poll_s, deadline - self._clock())))
+        else:
+            raise ApiError("not_ready", f"重生/会话恢复超时 ({self._clock() - t0:.1f}s)")
+
+        respawn_ms = (self._clock() - t0) * 1000.0
         self.state.drain(self.client)
         self._seen_deaths_len = len(self.state.deaths)
 
@@ -952,7 +988,7 @@ class MainLoop:
                     else:
                         refreshed = self._refresh_with_backoff()
                 except ApiError as e:
-                    if e.code not in SESSION_CODES:
+                    if e.code not in SESSION_CODES and e.code != "not_ready":
                         raise  # 只剩致命错误
                     if self.config.stop_on_death and (e.code in ("dead", "death_loop_cooldown") or self._is_dead_now()):
                         self._record_death_and_stop(pre_inv_fp, initial_err=e, cause_hint=str(e))
