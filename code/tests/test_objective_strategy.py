@@ -38,6 +38,7 @@ from mcagent.skills import REGISTRY, Param, Skill
 from mcagent.skills import base as skill_base
 from mcagent.skills.base import rec
 from mcagent.skills.testing import CountingExecutor
+from mcagent.skills.world_memo import memo_for
 from tests.test_loop_soak import RichGridWorld
 
 
@@ -128,6 +129,55 @@ class ObjectiveStrategyAsyncAndTriggersTests(unittest.TestCase):
         if worker is not None:
             worker.join(timeout=3.0)
             self.assertFalse(worker.is_alive(), "后台规划线程未在预期事件释放后退出")
+
+    def test_empty_initial_retries_after_backoff_without_repeating_empty_telemetry(self) -> None:
+        state = self._fresh_state()
+        rows: list[dict] = []
+        planner = CampaignPlanner(
+            strategy="llm", llm=LLMClient(key="k", fast_proxy="", clock=self.clock, log=None),
+            ledger=(GOAL_MAP["prep_wood"],), clock=self.clock, on_objective_telemetry=rows.append,
+        )
+        with (
+            patch.object(planner._strategy, "rule_objective", return_value=None) as rule_objective,
+            patch("mcagent.loop.strategy.dispatch_async_objective") as dispatch,
+        ):
+            triggers = []
+            for _ in range(10):
+                decision = planner.select(state, [])
+                triggers.append(decision.objective_trigger)
+                self.assertEqual(decision.skill.name, "gather_wood")  # 战术兜底不随战略退避
+                self.clock.advance(0.5)
+            self.assertEqual(triggers, ["initial"] + [None] * 9)
+            rule_objective.assert_called_once()
+            dispatch.assert_called_once()
+            self.assertEqual([(row["trigger"], row["goal_id"]) for row in rows], [("initial", None)])
+
+            # 退避到期重新评估；仍然空选时保持遥测静默并重启退避。
+            self.assertEqual(planner.select(state, []).objective_trigger, "initial")
+            self.assertIsNone(planner.select(state, []).objective_trigger)
+            self.assertEqual(rule_objective.call_count, 2)
+            self.assertEqual(len(rows), 1)
+
+        self.clock.advance(5.0)
+        recovered = planner.select(state, [])
+        self.assertEqual(recovered.objective.goal_id, "prep_wood")
+        self.assertEqual(recovered.objective_trigger, "initial")
+        self.assertEqual([(row["trigger"], row["goal_id"]) for row in rows], [("initial", None), ("initial", "prep_wood")])
+
+    def test_landmark_wakes_empty_strategy_during_initial_backoff(self) -> None:
+        state = self._fresh_state()
+        rows: list[dict] = []
+        planner = CampaignPlanner(
+            ledger=(GOAL_MAP["prep_wood"],), clock=self.clock, on_objective_telemetry=rows.append,
+        )
+        with patch.object(planner._strategy, "rule_objective", return_value=None):
+            self.assertIsNone(planner.select(state, []).objective)
+
+        memo_for(state).landmark_version += 1
+        decision = planner.select(state, [])
+        self.assertEqual(decision.objective.goal_id, "prep_wood")
+        self.assertEqual(decision.objective_trigger, "landmark_opportunity")
+        self.assertEqual([row["trigger"] for row in rows], ["initial", "landmark_opportunity"])
 
     def test_timeout_and_exception_never_block_select_and_return_rule_objective(self) -> None:
         state = self._fresh_state()

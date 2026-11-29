@@ -26,6 +26,7 @@ if TYPE_CHECKING:
 
 DEFAULT_STRATEGY_REVIEW_S: float = 600.0
 DEFAULT_LANDMARK_COOLDOWN_S: float = 15.0
+_EMPTY_OBJECTIVE_RETRY_S = 5.0
 _UTILITY_SURVIVAL_SKILLS: frozenset[str] = frozenset({
     "eat_food", "scout_island", "survey_island", "gather_food", "manage_camp_chest",
 })
@@ -53,6 +54,7 @@ class StrategyOrchestrator:
         self.current_objective: Optional[Objective] = None
         self._tracked_objective: Optional[Objective] = None
         self._objective_skill_elapsed_s, self._last_objective_decision_at = 0.0, float("-inf")
+        self._last_none_objective_at: Optional[float] = None
         self.recent_objectives: deque[ObjectiveRecord] = deque(maxlen=10)
         self._consecutive_goal_fails: dict[str, int] = {}
         self._last_failure_kind, self._last_failure_detail = {}, {}
@@ -88,6 +90,7 @@ class StrategyOrchestrator:
     def apply_objective(self, obj: Optional[Objective], *, now: Optional[float] = None) -> None:
         self.current_objective = self._tracked_objective = obj
         self._objective_skill_elapsed_s = 0.0
+        self._last_none_objective_at = None
         if obj is not None:
             self._last_objective_decision_at = self.clock() if now is None else float(now)
 
@@ -99,6 +102,7 @@ class StrategyOrchestrator:
     def sync_external_objective(self) -> None:
         if self.current_objective is not self._tracked_objective:
             self._tracked_objective, self._objective_skill_elapsed_s = self.current_objective, 0.0
+            self._last_none_objective_at = None
             if self.current_objective is not None and self._last_objective_decision_at == float("-inf"):
                 self._last_objective_decision_at = self.current_objective.started_at
 
@@ -247,6 +251,11 @@ class StrategyOrchestrator:
             self._deferred_trigger = None
             return "landmark_opportunity", "switched", "none"
         if self.current_objective is None:
+            if self._last_none_objective_at is not None:
+                if landmark_discovered:
+                    return "landmark_opportunity", "switched", "none"
+                if now - self._last_none_objective_at < _EMPTY_OBJECTIVE_RETRY_S:
+                    return None
             return "initial", "none", "none"
         spec = p.rules.ledger_map.get(self.current_objective.goal_id)
         if spec is None:
@@ -290,14 +299,21 @@ class StrategyOrchestrator:
         rule_obj = self.rule_objective(state, exclude_goals=excluded, now=now)
         if rule_obj is None and excluded and trigger == "budget_exceeded":
             rule_obj = self.rule_objective(state, now=now)
+        # 同一段无目标期只记录首次规则空选；到期仍允许重选。
+        repeated_empty_initial = (
+            trigger == "initial" and rule_obj is None and self._last_none_objective_at is not None
+        )
         self.apply_objective(rule_obj, now=now)
+        if prev_obj is None and rule_obj is None:
+            self._last_none_objective_at = now
         self._last_objective_decision_at = now
         if trigger == "landmark_opportunity":
             self._last_landmark_trigger_at = now
-        self.emit_objective_telemetry(
-            trigger=trigger, source="rule", obj=rule_obj, ms=0.0,
-            adopted=rule_obj is not None, replaced_goal_id=replaced_gid,
-        )
+        if not repeated_empty_initial:
+            self.emit_objective_telemetry(
+                trigger=trigger, source="rule", obj=rule_obj, ms=0.0,
+                adopted=rule_obj is not None, replaced_goal_id=replaced_gid,
+            )
         if p.strategy == "llm":
             dispatch_async_objective(self, state, trigger=trigger, prev_objective=prev_obj, prev_elapsed_s=prev_elapsed, now=now)
 
