@@ -65,6 +65,50 @@ class CraftGearReuseTableTests(unittest.TestCase):
         reset_world_memo()
         skill_base._COOLDOWN.clear()
 
+    def test_new_table_zero_output_retry_crafts_and_retains_table_for_next_gear(self):
+        world = GridWorld(items={"crafting_table": 1, "stick": 3, "cobblestone": 5})
+        ex, state = world.session()
+        world.find_blocks = lambda **_: {"blocks": []}  # 复用只能来自台账
+        orig_craft = world.craft
+
+        def empty_craft(item, count=1, **kwargs):
+            world.craft = orig_craft
+            return {"crafted": item, "gained": 0, "used_table": True}
+
+        world.craft = empty_craft
+        with patch("mcagent.loop.starter_skills.time.sleep"):
+            steps = drive(CraftGear(item="stone_pickaxe"), ex, state)
+        self.assertEqual([s["op"] for s in steps], ["place", "craft", "craft"])
+        pos = tuple(steps[0]["result"]["pos"])
+        self.assertIn(pos, memo_for(state).stations("crafting_table"))
+        self.assertEqual(world.blocks[pos], "crafting_table")
+        self.assertEqual(state.count("stone_pickaxe"), 1)
+        self.assertEqual(state.count("crafting_table"), 0)
+
+        KNOWN_TABLES.clear()
+        steps = drive(CraftGear(item="stone_sword"), ex, state)
+        self.assertEqual([s["op"] for s in steps], ["craft"])
+        self.assertEqual(state.count("stone_sword"), 1)
+
+    def test_two_empty_crafts_replan_without_reclaiming_even_on_expedition(self):
+        world = GridWorld(pos=(40.5, 64, 0.5), items={
+            "stone_axe": 1, "crafting_table": 1, "stick": 2, "cobblestone": 3,
+        })
+        ex, state = world.session()
+        memo = memo_for(state)
+        memo.set_spawn([0, 64, 0])
+        with (
+            patch.object(world, "craft", return_value={"crafted": "stone_pickaxe", "gained": 0}) as craft,
+            patch("mcagent.loop.starter_skills.time.sleep"),
+            self.assertRaisesRegex(Replan, "stone_pickaxe.*未增加"),
+        ):
+            drive(CraftGear(item="stone_pickaxe"), ex, state)
+
+        self.assertEqual(craft.call_count, 2)
+        self.assertEqual(ex.acts, ["place", "craft", "craft"])
+        self.assertEqual(memo.stations("crafting_table"), [(41, 64, 0)])
+        self.assertEqual(world.blocks[(41, 64, 0)], "crafting_table")
+
     def test_craft_furnace_reuses_memo_station_table_without_extra_planks(self):
         # 复现官方 t=158s：背包有 127 圆石、仅 1 块云杉木板（不够造新工作台），
         # find_blocks(crafting_table, r=16) 未直接返回，但 memo.stations 记着 [10, 64, 0] 的工作台。
