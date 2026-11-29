@@ -22,7 +22,7 @@ from mcagent.skills.mine_return import (
     is_underground_in_mine,
     return_to_surface_from_mine,
 )
-from mcagent.skills.shelter_site import evaluate_shelter_site
+from mcagent.skills.shelter_site import evaluate_shelter_site, select_shelter_center
 from mcagent.skills.spawn_shelter import BuildSpawnShelter, _site_is_valid
 from mcagent.skills.testing import GridWorld, drive
 from mcagent.skills.voxel_cache import reset_all_voxel_caches
@@ -118,6 +118,11 @@ class _HillyShelterWorld(GridWorld):
         self.st.update(dimension="overworld", ready=True, alive=True, on_ground=True, health=20.0, food=20.0)
         self.dug_cells: list[tuple[int, int, int]] = []
         self.placed_cells: list[tuple[tuple[int, int, int], str]] = []
+        self.block_reads: list[tuple[int, int, int]] = []
+
+    def get_block(self, pos):
+        self.block_reads.append(tuple(pos))
+        return super().get_block(pos)
 
     def dig(self, pos, collect=True, *, stop_on=None):
         cell = (int(pos[0]), int(pos[1]), int(pos[2]))
@@ -424,6 +429,42 @@ class Phase1MineReturnShelterDeathTests(unittest.TestCase):
         camp = memo_for(state).get_camp(dimension="overworld")
         self.assertEqual(camp["pos"], [10, 67, 0])
         self.assertGreaterEqual(int(camp["shelter_tier"]), 1)
+
+    def test_shelter_site_stops_at_nearby_two_edit_hill_before_searching_rings(self) -> None:
+        blocks = {(x, y, z): "dirt" for x in range(-2, 3) for z in range(-2, 3) for y in (62, 63)}
+        del blocks[(-2, 63, -2)]  # pad at a sampled corner
+        blocks[(0, 64, 1)] = "dirt"  # trim outside the coarse sample
+        blocks.update({(x, 63, z): "grass_block" for x in range(8, 13) for z in range(-2, 3)})
+        world = _HillyShelterWorld(blocks=blocks)
+        ex, state = world.session()
+
+        center = select_shelter_center(ex, state, "overworld")
+
+        self.assertEqual(center, (0, 64, 0))
+        self.assertTrue(all(abs(x) <= 2 and abs(z) <= 2 for x, _, z in world.block_reads))
+        self.assertEqual(evaluate_shelter_site(ex, *center)["edit_cost"], 2)
+
+    def test_shelter_site_rejects_fluid_in_sampled_and_unsampled_columns(self) -> None:
+        for water_pos in ((-2, 64, -2), (1, 64, 1)):
+            with self.subTest(water_pos=water_pos):
+                blocks = {(x, 63, z): "grass_block" for x in range(-2, 13) for z in range(-2, 3)}
+                blocks[water_pos] = "water"
+                blocks[(10, 64, 0)] = "dirt"  # raised center: prefer trimming to raising the entire base
+                world = _HillyShelterWorld(blocks=blocks)
+                ex, state = world.session()
+
+                self.assertEqual(select_shelter_center(ex, state, "overworld"), (10, 64, 0))
+                if water_pos == (-2, 64, -2):
+                    self.assertNotIn((1, 63, 1), world.block_reads)
+
+    def test_shelter_site_bounds_reads_and_keeps_best_when_no_two_edit_site_exists(self) -> None:
+        blocks = {(x, 63, z): "grass_block" for x in range(-40, 41) for z in range(-40, 41)}
+        blocks.update({(x, 64, z): "dirt" for x in range(-39, 40, 2) for z in range(-39, 40, 2)})
+        world = _HillyShelterWorld(blocks=blocks)
+        ex, state = world.session()
+
+        self.assertEqual(select_shelter_center(ex, state, "overworld"), (0, 64, 0))
+        self.assertLess(len(world.block_reads), 500)
 
     def test_cli_stop_on_death_flag_defaults_false_and_parses_true(self) -> None:
         parser = build_parser()

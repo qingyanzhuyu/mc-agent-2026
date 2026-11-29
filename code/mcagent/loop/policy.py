@@ -1225,9 +1225,28 @@ class RulePlanner:
             if setup_sk is not None:
                 return PlanDecision(setup_sk, "rule", "冷启动石镐与熔炉就绪，自动建出生点营地箱(Tier 0)")
 
-        # 6.6 Tier 1 Blast-Proof Spawn Shelter Auto Upgrade
+        has_existing_or_held_bed = (
+            any(state.count(b) >= 1 for b in _BED_ITEMS)
+            or memo.has_station("bed", dimension=dim)
+            or (isinstance(camp, Mapping) and camp.get("bed") is not None)
+        )
+
+        # 6.6 白天优先炼铁；黄昏无床时允许提前建避难所，已入夜维持原策略。
         shelter_tier = int(camp.get("shelter_tier", 0)) if isinstance(camp, Mapping) else 0
-        if dim == "overworld" and safe_12 and near_surface_for_camp and shelter_tier < 1 and total_cobble(state) >= 48:
+        if (
+            dim == "overworld"
+            and safe_12
+            and near_surface_for_camp
+            and shelter_tier < 1
+            and total_cobble(state) >= 48
+            and (
+                day is False
+                or "minecraft:story/smelt_iron" in self.completed_advancements
+                or state.count("iron_pickaxe") >= 1
+                or state.count("shield") >= 1
+                or (_is_dusk_or_night(state) and not has_existing_or_held_bed)
+            )
+        ):
             sh_sk = self._try_make("build_spawn_shelter", {"mode": "tier1_shelter"}, state)
             if sh_sk is not None:
                 return PlanDecision(sh_sk, "rule", "圆石充足，建造出生点 5x5 圆石防爆避难所(Tier 1)")
@@ -1281,11 +1300,6 @@ class RulePlanner:
                 return PlanDecision(gf_cook, "rule", f"营地有熔炉且持有生肉({raw_meat_count(state)})与燃料，仅烤肉熟化(不狩猎)")
 
         # 8. Night Bed Sleep Fast-Path（提前到原版早夜 12542 / 雷暴抢睡，抢在 13000 刷怪前 23s 过夜）
-        has_existing_or_held_bed = (
-            any(state.count(b) >= 1 for b in _BED_ITEMS)
-            or memo.has_station("bed", dimension=dim)
-            or (isinstance(camp, Mapping) and camp.get("bed") is not None)
-        )
         has_wool_for_bed = any(state.count(w) >= 3 for w in _WOOL_ITEMS)
         has_bed_ready = has_existing_or_held_bed or has_wool_for_bed
         can_sleep_window = _can_sleep_now(st) is True

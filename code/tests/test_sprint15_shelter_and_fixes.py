@@ -258,6 +258,54 @@ class Sprint15CoreFixesAndShelterTests(unittest.TestCase):
         drive(make("craft_iron_gear", {"item": "shield"}), ex, ws)
         self.assertEqual(world.items.get("shield", 0), 1)
 
+    def test_tier1_shelter_leaves_daytime_for_ready_iron_lease(self) -> None:
+        state = _make_state(items={"cobblestone": 48, "stone_pickaxe": 1})
+        lease_book_for(state).register_lease(
+            (2, 64, 0), input_item="raw_iron", count=3, ready_at=0.0, consumer="smelt_iron",
+        )
+
+        decision = RulePlanner().choose(state)
+
+        self.assertEqual(decision.skill.name, "smelt_iron")
+        self.assertTrue(decision.skill.args["async_lease"])
+
+    def test_tier1_shelter_can_build_in_daytime_after_iron_progress(self) -> None:
+        for item, advancement in (
+            (None, "minecraft:story/smelt_iron"),
+            ("iron_pickaxe", None),
+            ("shield", None),
+        ):
+            with self.subTest(item=item, advancement=advancement):
+                state = _make_state(items={"cobblestone": 48, **({item: 1} if item else {})})
+                planner = RulePlanner()
+                if advancement:
+                    planner.completed_advancements.add(advancement)
+
+                decision = planner.choose_proactive_survival(state)
+
+                self.assertIsNotNone(decision)
+                self.assertEqual(decision.skill.name, "build_spawn_shelter")
+                self.assertEqual(decision.skill.args["mode"], "tier1_shelter")
+
+    def test_tier1_shelter_dusk_exception_requires_no_existing_or_held_bed(self) -> None:
+        for bed in (None, "held", "camp"):
+            with self.subTest(bed=bed):
+                items = {"cobblestone": 48}
+                if bed == "held":
+                    items["white_bed"] = 1
+                state = _make_state(items=items)
+                state.set_status({**state.snapshot(), "time_of_day": 11900})
+                if bed == "camp":
+                    memo_for(state).set_camp([0, 64, 0], bed=[1, 64, 0])
+
+                decision = RulePlanner().choose_proactive_survival(state)
+                skill = decision.skill.name if decision and decision.skill else None
+
+                if bed is None:
+                    self.assertEqual(skill, "build_spawn_shelter")
+                else:
+                    self.assertNotEqual(skill, "build_spawn_shelter")
+
     def test_p0_cook_raw_meat_uses_lease_and_retrieves_when_raw_meat_zero(self) -> None:
         fpos = (2, 64, 0)
         world = _Sprint15World(
