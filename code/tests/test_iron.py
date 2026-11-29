@@ -415,17 +415,6 @@ class SmeltIronTests(unittest.TestCase):
         self.assertEqual(state.count("iron_ingot"), 5)
         self.assertFalse(any(c[0] == "place" for c in world.calls))
 
-    def test_smelts_with_a_held_furnace_when_adjacent_floor_is_covered(self):
-        world = IronWorld(
-            items={"raw_iron": 1, "coal": 1, "furnace": 1},
-            blocks={(dx, 64, dz): "leaf_litter" for dx, dz in ((1, 0), (-1, 0), (0, 1), (0, -1))},
-            views=[view(), view(output=1), view()],
-        )
-        steps, _, state = self.run_skill(world, count=1)
-        self.assertEqual([s["op"] for s in steps[:2]], ["dig", "place"])
-        self.assertEqual(steps[0]["pos"], steps[1]["pos"])
-        self.assertEqual(state.count("iron_ingot"), 1)
-
     def test_no_furnace_or_safe_ground(self):
         world = IronWorld(items={"raw_iron": 3, "coal": 1})
         with self.assertRaisesRegex(Replan, "背包缺熔炉"):

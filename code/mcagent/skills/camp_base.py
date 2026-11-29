@@ -16,7 +16,7 @@ from .camp_plan import (
     record_protected_cell as _record_protected_cell, state_dim as _state_dim, state_snap as _state_snap,
     sync_camp_memo as _sync_camp_memo,
 )
-from .field import _drop_name, _observed_block, collect_drops, is_placement_space, place_block, scan_blocks, scan_entities
+from .field import _drop_name, _observed_block, collect_drops, place_block, scan_blocks, scan_entities
 from .items import AIR, PICKAXE_ORDER, STONE_OR_BETTER_PICKS, bare, is_safe_solid_floor
 from .mine_return import is_underground_in_mine, return_to_surface_from_mine
 from .observations import refresh_inventory
@@ -53,7 +53,7 @@ def _find_place_spot(
                 continue
             if avoid_chests and _adjacent_to_any_chest(cand, avoid_chests):
                 continue
-            if not is_placement_space(_observed_block(ex, cand)):
+            if bare(_observed_block(ex, cand).get("name")) not in AIR:
                 continue
             if (is_safe_solid_floor(_observed_block(ex, (cand[0], cand[1] - 1, cand[2])))
                     and (not require_top_air or bare(_observed_block(ex, (cand[0], cand[1] + 1, cand[2])).get("name")) in AIR)
