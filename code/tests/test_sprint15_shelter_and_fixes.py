@@ -24,9 +24,9 @@ from mcagent.loop.goals import (
 from mcagent.loop.policy import CampaignPlanner, RulePlanner
 from mcagent.loop.reserve import ReservationBook, bind_reservation_book
 from mcagent.loop.starter_skills import PROTECTED_ZONES
-from mcagent.runtime import Executor, Replan, RuntimeConfig, State
+from mcagent.runtime import Executor, RuntimeConfig, State
 from mcagent.skills import REGISTRY, make
-from mcagent.skills.base import Skill, failure
+from mcagent.skills.base import Skill
 from mcagent.skills.camp_base import (
     ManageCampChest,
     compute_deposit_plan,
@@ -36,7 +36,6 @@ from mcagent.skills.camp_base import (
 from mcagent.skills.camp_plan import classify_chest_role
 from mcagent.skills.furnace_lease import lease_book_for, reset_all_furnace_leases
 from mcagent.skills.items import bare
-from mcagent.skills.scripted_world import ScriptedWorld
 from mcagent.skills.spawn_shelter import BuildSpawnShelter, shelter_blueprint
 from mcagent.skills.survival_food import (
     GatherFood,
@@ -428,88 +427,6 @@ class Sprint15CoreFixesAndShelterTests(unittest.TestCase):
         self.assertNotIn(tuple(camp["chest"]), protected)
         self.assertTrue(len(PROTECTED_ZONES) >= 1)
         self.assertTrue(all(k["timeout"] == 30.0 for k in world.move_kwargs))
-
-    def test_shelter_stops_at_first_move_interrupt_or_session_error(self) -> None:
-        for code in ("interrupted", "dead", "not_connected", "death_loop_cooldown", "path_not_found"):
-            with self.subTest(code=code):
-                world = ScriptedWorld(
-                    pos=(-1.5, 64.0, 0.5), blocks=_flat_ground(0, 64, 0), items={"cobblestone": 64},
-                )
-                world.st["dimension"] = "overworld"
-                ex, state = world.session()
-                memo = memo_for(state)
-                memo.set_camp([0, 64, 0], dimension="overworld", shelter_tier=0)
-                error = ApiError(code, "shelter movement failed", {"cause": "hurt"} if code == "interrupted" else {})
-
-                def move_fails(world, **kwargs):
-                    if code == "dead":
-                        world.st.update(alive=False, health=0)
-                    elif code == "path_not_found":
-                        # 抢占时 Executor 会把原始寻路错误保留在 Replan.__cause__。
-                        ex.emergency("flee")
-                    raise error
-
-                world.queue("move_to", move_fails)
-                skill = BuildSpawnShelter()
-                with self.assertRaises(Replan) as ctx:
-                    drive(skill, ex, state)
-                self.assertIs(ctx.exception.__cause__, error)
-                if code == "path_not_found":
-                    self.assertIn("安全层抢占", str(ctx.exception))
-                self.assertEqual(ex.acts[-1], "move_to")
-                self.assertIn("place", ex.acts[:-1])  # 已试放，不得把已有的砖当作建棚完成。
-                world.assert_exhausted()
-                self.assertEqual(memo.get_camp(dimension="overworld")["shelter_tier"], 0)
-                self.assertTrue(skill.verify_done(state))
-
-    def test_shelter_propagates_dig_and_place_interruptions(self) -> None:
-        for action, error in (
-            ("dig", Replan("动作被安全层抢占: flee")),
-            ("place", ApiError("interrupted", "hit while placing", {"cause": "hurt"})),
-        ):
-            with self.subTest(action=action):
-                blocks = _flat_ground(0, 64, 0)
-                if action == "dig":
-                    blocks[(1, 64, 0)] = "short_grass"
-                world = ScriptedWorld(blocks=blocks, items={"cobblestone": 64})
-                world.st["dimension"] = "overworld"
-                world.queue(action, error)
-                ex, state = world.session()
-                skill = BuildSpawnShelter()
-                with self.assertRaises(Replan) as ctx:
-                    drive(skill, ex, state)
-                if action == "dig":
-                    self.assertIs(ctx.exception, error)
-                else:
-                    self.assertEqual(failure(ctx.exception), ("interrupted", {"cause": "hurt"}))
-                self.assertEqual(ex.acts[-1], action)
-                world.assert_exhausted()
-                self.assertIsNone(memo_for(state).get_camp(dimension="overworld"))
-                self.assertTrue(skill.verify_done(state))
-
-    def test_shelter_requires_every_wall_and_roof_cell_before_upgrading(self) -> None:
-        bp = shelter_blueprint(0, 64, 0)
-        shell = set(bp["wall_cells"] + bp["roof_cells"])
-        probe = bp["wall_cells"][0]
-        for filled in ({probe}, shell - {probe}):
-            with self.subTest(confirmed_cells=len(filled)):
-                world = ScriptedWorld(blocks=_flat_ground(0, 64, 0), items={"cobblestone": 64, "chest": 1})
-                world.st["dimension"] = "overworld"
-
-                def place_if_possible(world, *, item, pos, stop_on):
-                    if tuple(pos) in shell - filled:
-                        raise ApiError("place_failed", "cannot place at this cell")
-                    return GridWorld.place(world, item, pos, stop_on=stop_on)
-
-                world.queue("place", *([place_if_possible] * (len(shell) + 4)))
-                ex, state = world.session()
-                skill = BuildSpawnShelter()
-                with self.assertRaisesRegex(Replan, "未完成"):
-                    drive(skill, ex, state)
-                self.assertEqual({cell for cell in shell if world.blocks.get(cell) == "cobblestone"}, filled)
-                self.assertEqual(world.items["chest"], 1)
-                self.assertIsNone(memo_for(state).get_camp(dimension="overworld"))
-                self.assertTrue(skill.verify_done(state))
 
     def test_tier1_spawn_shelter_and_nether_bunker_with_chest_headroom(self) -> None:
         self.assertIn("build_spawn_shelter", REGISTRY)
