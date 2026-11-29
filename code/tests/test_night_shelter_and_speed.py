@@ -86,6 +86,35 @@ def _flat_terrain(*, y3_block: str = "dirt") -> dict[tuple[int, int, int], str]:
     return blocks
 
 
+class _FragilePickShelterWorld(_ShelterGridWorld):
+    """第一块石头挖完后木镐损坏；dig 仍回报本次使用的镐。"""
+
+    def __init__(self, blocks, *, pickaxes: int):
+        super().__init__(blocks=blocks, items={"dirt": 4, "wooden_pickaxe": pickaxes})
+        self._break_next_pick = True
+        self._hold("wooden_pickaxe")
+
+    def _hold(self, item: str | None) -> None:
+        self.st["held"] = {"name": item, "count": 1} if item else None
+
+    def inventory(self, timeout: float = 10) -> dict:
+        return {**super().inventory(timeout=timeout), "held": self.st["held"]}
+
+    def equip(self, item, slot="hand", *, stop_on=None) -> dict:
+        super().equip(item, slot, stop_on=stop_on)
+        self._hold(item)
+        return {"held": self.st["held"]}
+
+    def dig(self, pos, collect=True, *, stop_on=None) -> dict:
+        tool = (self.st["held"] or {}).get("name")
+        res = super().dig(pos, collect=collect, stop_on=stop_on)
+        if res["dug"] == "stone" and tool == "wooden_pickaxe" and self._break_next_pick:
+            self.items[tool] -= 1
+            self._hold(None)
+            self._break_next_pick = False
+        return {**res, "tool": tool}
+
+
 def _make_state(
     *,
     items: dict[str, int] | None = None,
@@ -152,6 +181,40 @@ class NightShelterSkillTests(unittest.TestCase):
         self.assertIsNone(state.get_sealed_shelter())
         self.assertEqual(sk.verify_done(state), "")
         self.assertGreaterEqual(w.st["pos"][1], 63.0)
+
+    def test_stops_before_next_stone_when_last_pick_breaks(self) -> None:
+        for mode, first, second in (
+            ("pit", (0, 63, 0), (0, 62, 0)),
+            ("alcove", (1, 64, 0), (1, 65, 0)),
+            ("exit", (1, 63, 0), (1, 62, 0)),
+        ):
+            with self.subTest(mode=mode):
+                blocks = _flat_terrain()
+                if mode == "alcove":
+                    for x in (1, 2, 3):
+                        for y in (64, 65, 66):
+                            for z in (-1, 0, 1):
+                                blocks[(x, y, z)] = "dirt"
+                blocks[first] = blocks[second] = "stone"
+                w = _FragilePickShelterWorld(blocks, pickaxes=1)
+                ex, state = w.session()
+                with self.assertRaisesRegex(Replan, "缺少挖掘硬方块的镐"):
+                    drive(NightShelter(max_wait_s=10, poll_interval_s=0.0), ex, state)
+                self.assertEqual(state.count("wooden_pickaxe"), 0)
+                self.assertNotIn(first, w.blocks)
+                self.assertEqual(w.blocks[second], "stone")
+                self.assertNotIn(("dig", {"pos": list(second)}), w.calls)
+
+    def test_equips_same_type_spare_pick_before_next_stone(self) -> None:
+        blocks = _flat_terrain()
+        blocks[(0, 63, 0)] = blocks[(0, 62, 0)] = "stone"
+        w = _FragilePickShelterWorld(blocks, pickaxes=2)
+        ex, state = w.session()
+        sk = NightShelter(max_wait_s=10, poll_interval_s=0.0)
+        steps = drive(sk, ex, state)
+        second_dig = next(s for s in steps if s["op"] == "dig" and s["pos"] == [0, 62, 0])
+        self.assertEqual(second_dig["result"]["tool"], "wooden_pickaxe")
+        self.assertEqual(sk.verify_done(state), "")
 
     def test_dig2_anchor_fill1_empty_handed_on_stone_y3(self) -> None:
         # 空手无镐且 y-3 为石头：自动降级为挖二 + 侧锚点 + 封顶，不困死在坑里
