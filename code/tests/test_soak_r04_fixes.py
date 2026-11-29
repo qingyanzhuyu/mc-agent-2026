@@ -41,7 +41,7 @@ class _DeepClimbClient:
         self.target_y = target_y
         self.held = {"name": "iron_pickaxe", "count": 1}
         self.inv_items = [{"name": "iron_pickaxe", "count": 1}]
-        self.dug_count = 0
+        self.air_cells = {(0, start_y, 0), (0, start_y + 1, 0)}
 
     def status(self):
         return {
@@ -59,14 +59,14 @@ class _DeepClimbClient:
         return {"items": list(self.inv_items), "held": self.held, "armor": {}, "offhand": None}
 
     def get_block(self, pos):
-        return {"name": "stone"}
+        return {"name": "air" if tuple(pos) in self.air_cells or pos[1] >= self.target_y else "stone"}
 
     def equip(self, item, dest="hand"):
         self.held = {"name": item, "count": 1}
         return {"ok": True}
 
     def dig(self, pos, collect=False):
-        self.dug_count += 1
+        self.air_cells.add(tuple(pos))
         return {"dug": "stone"}
 
     def move_to(self, pos, rng=1, timeout=30.0, **kwargs):

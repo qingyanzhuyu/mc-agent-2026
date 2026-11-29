@@ -55,7 +55,10 @@ _HAND_ESCAPE_ROCKS: frozenset[str] = frozenset({
     "calcite", "dripstone_block", "netherrack",
 })
 _ROUTE_ERRS: frozenset[str] = frozenset((*NAV_FAIL_CODES, "timeout"))
-_CEILING_CHECK_MAX_Y: float = 52.0
+_NATURAL_MINE_CEILING = (_SOFT_HAND_DIG | SOLID_SUPPORT | {"bedrock"}) - {
+    "cobblestone", "cobbled_deepslate", "mossy_cobblestone", "stone_bricks",
+}
+_MAX_CLIMB_ABOVE_TARGET = 16
 
 
 def _is_preemption(err: BaseException) -> bool:
@@ -103,40 +106,59 @@ def _reference_surface_y(state: State, dim: str) -> Optional[float]:
     return max(ys) if ys else None
 
 
-def _has_solid_mine_ceiling(ex: Executor, pos: Sequence[float | int]) -> bool:
-    """检查角色正上方 2..8 格是否存在非树冠实心岩顶/土顶（区分山谷露天河岸与真实山洞/矿道）。"""
+def _has_solid_mine_ceiling(ex: Executor, pos: Sequence[float | int], *, natural_only: bool = False) -> bool:
+    """检查正上方 2..20 格的实体顶板；矿道识别时只以天然岩土为证据。"""
     cx, cy, cz = block_cell(pos)
-    cells = [(cx, cy + dy, cz) for dy in (2, 3, 4, 5, 6, 7, 8)]
-    if has_batch_get_blocks(getattr(ex, "client", None)):
+    cells = [(cx, cy + dy, cz) for dy in range(2, 21)]
+    if has_batch_get_blocks(ex.client):
         snap = client_get_blocks_batch(ex.client, cells)
-        names = [bare((snap.get(c) or {}).get("name")) for c in cells]
+        names = (bare(snap[c].get("name")) for c in cells)
     else:
-        names = [_probe_name(ex, c) for c in cells]
-    return any(
-        n and not is_clear_space(n) and not n.endswith("_leaves") and not n.endswith("_log")
-        for n in names
-    )
+        names = (_probe_name(ex, c) for c in cells)
+    if natural_only:
+        return any(n in _NATURAL_MINE_CEILING for n in names)
+    return any(n and not is_clear_space(n) and not n.endswith(("_leaves", "_log")) for n in names)
 
 
 def is_underground_in_mine(ex: Executor, state: State) -> bool:
-    """判断角色是否身处主世界地下矿道（低于海平面深矿，或虽低于高坡营地但头顶确有实心岩顶；露天河谷/海滩不误判）。"""
+    """以已知避难所、矿道记录和头顶岩土区分地下矿道与地表。"""
     st = state.st if isinstance(state.st, Mapping) and state.st.get("pos") is not None else state.refresh_status(ex.client, max_age_s=0)
     if not isinstance(st, Mapping) or (bare(st.get("dimension")).strip().lower() or "overworld") != "overworld":
         return False
     pos = st.get("pos") or state.pos
     if not isinstance(pos, (list, tuple)) or len(pos) < 3:
         return False
-    py = float(pos[1])
-    ref_y = _reference_surface_y(state, "overworld")
-    if ref_y is not None and py <= ref_y - 8.0:
-        # 低于海平面浅层（Y<=56）直接判地下；Y>56（如 Y=62 河岸/林地而营地在 Y=73 山顶）必须核验头顶实心岩顶，
-        # 避免把露天河谷误判为矿井并触发 gather_wood 徒手挖石头爬山。
-        if py <= 56.0:
-            return True
-        return _has_solid_mine_ceiling(ex, pos)
-    if py >= _CEILING_CHECK_MAX_Y:
+    if state.is_in_sealed_shelter():
         return False
-    return _has_solid_mine_ceiling(ex, pos)
+    cx, cy, cz = block_cell(pos)
+    memo = memo_for(state)
+    camp = memo.get_camp(dimension="overworld")
+    if camp and camp["shelter_tier"] >= 1:
+        sx, sy, sz = camp["pos"]
+        # 避难所蓝图的 5×5 屋檐下两格；不能把同一列更深的矿道也排除掉。
+        if sy <= cy <= sy + 1 and max(abs(cx - sx), abs(cz - sz)) <= 2:
+            return False
+
+    # 井口和附近露天区域不能仅因存在一条旧矿道记录而被判成地下。
+    shaft = memo.get_mine_shaft(dimension="overworld")
+    if shaft:
+        sx, sy, sz = shaft["entry"]
+        hx, hz = shaft["heading"]
+        depth = sy - cy
+        if shaft["lowest_y"] <= cy < sy and (
+            (cx, cz) == (sx + depth * hx, sz + depth * hz) or [cx, cy, cz] == shaft["lowest_pos"]
+        ):
+            return True
+    for trail in MINE_TRAILS:
+        if trail and pos[1] < trail[0][1] and any(block_cell(pt) == (cx, cy, cz) for pt in trail):
+            return True
+
+    py = float(pos[1])
+    if py <= 56.0:
+        ref_y = _reference_surface_y(state, "overworld")
+        if ref_y is not None and py <= ref_y - 8.0:
+            return True
+    return _has_solid_mine_ceiling(ex, pos, natural_only=True)
 
 
 def _shaft_return_waypoints(cur: Sequence[float], entry: Sequence[float]) -> list[list[float]]:
@@ -179,10 +201,16 @@ def _climb_out_stairs(
     failed_steps: set[Cell] = set()
     no_rise_streak = 0
     last_dir: Optional[tuple[int, int]] = None
+    min_exit_y = target_y - 2.0
+    max_y = math.floor(target_y + _MAX_CLIMB_ABOVE_TARGET)
     for _ in range(max(1, int(max_steps))):
         st, cur, dim = _cur_status(ex, state)
-        if st.get("alive") is False or float(cur[1]) >= target_y - 2.0:
-            return float(cur[1]) >= target_y - 2.0
+        if st.get("alive") is False:
+            return False
+        if cur[1] >= min_exit_y and not _has_solid_mine_ceiling(ex, cur):
+            return True
+        if cur[1] >= max_y:
+            return False
         has_pick = best_pickaxe(state) is not None
         can_place = total_placeable(state) >= 1
         ix, fy, iz = block_cell(cur)
@@ -325,8 +353,8 @@ def _climb_out_stairs(
         else:
             failed_steps.clear()
             no_rise_streak = 0
-    _, cur_end, _ = _cur_status(ex, state)
-    return float(cur_end[1]) >= target_y - 2.0
+    st, cur_end, _ = _cur_status(ex, state)
+    return st.get("alive") is not False and cur_end[1] >= min_exit_y and not _has_solid_mine_ceiling(ex, cur_end)
 
 
 def _try_move_wp(ex: Executor, state: State, wp: Sequence[float], *, reason: str, rng: int = 2, timeout: float = 30.0) -> Generator[dict, None, tuple[bool, list[float]]]:
@@ -389,11 +417,9 @@ def return_to_surface_from_mine(
 
     def _at_surface(pt: Sequence[float]) -> bool:
         py_now = float(pt[1])
-        if py_now >= ref_y - 3.0:
-            return True
-        # 与 is_underground_in_mine 的 Y>56 露天校验保持一致：回到露天矿井口（Y>=57 且头顶无实心岩顶）即已出井，
-        # 不得继续强追 Y=73 山顶营地/出生点导致跌入河谷反复超时。
-        return target_y is None and py_now >= 57.0 and not _has_solid_mine_ceiling(ex, pt)
+        # 露天矿井口可低于坡顶营地；指定目标高度时仍须达到目标容差。
+        height_ok = py_now >= ref_y - 3.0 or (target_y is None and py_now >= 57.0)
+        return height_ok and not _has_solid_mine_ceiling(ex, pt)
 
     shaft_init = memo.get_mine_shaft(dimension=dim)
     if (
@@ -408,11 +434,7 @@ def return_to_surface_from_mine(
         unsealed, cur = yield from _unseal_shaft_from_inside(ex, state, dim, cur)
         if unsealed:
             entry_dest = [float(shaft_init["entry"][0]) + 0.5, float(shaft_init["entry"][1]), float(shaft_init["entry"][2]) + 0.5]
-            ok_entry, cur = yield from _try_move_wp(ex, state, entry_dest, reason="return_primary_mine_shaft")
-            if ok_entry and _at_surface(cur):
-                return True
-            if _at_surface(cur):
-                return True
+            _, cur = yield from _try_move_wp(ex, state, entry_dest, reason="return_primary_mine_shaft")
 
     if _at_surface(cur):
         return True
@@ -441,8 +463,6 @@ def return_to_surface_from_mine(
                     if MINE_TRAILS and MINE_TRAILS[-1] is trail:
                         MINE_TRAILS.pop()
                     return True
-            if MINE_TRAILS and MINE_TRAILS[-1] is trail and float(cur[1]) >= float(trail[0][1]) - 2.0:
-                MINE_TRAILS.pop()
 
     # 2. 沿持久化 primary_mine_shaft 井口与营地/出生点锚点返回地表
     anchors: list[tuple[str, list[float]]] = []
@@ -487,7 +507,7 @@ def return_to_surface_from_mine(
             break
 
     # 3. 若矿井寻路受阻且仍处地下，安全向上挖有界阶梯脱困（初始已无镐时启用防软锁徒手破岩）
-    if is_underground_in_mine(ex, state) and max_climb_steps > 0:
+    if max_climb_steps > 0 and is_underground_in_mine(ex, state):
         if (yield from _climb_out_stairs(
             ex,
             state,
@@ -496,8 +516,8 @@ def return_to_surface_from_mine(
             allow_hand_rock=(best_pickaxe(state) is None),
         )):
             return True
-    _, cur_final, _ = _cur_status(ex, state)
-    return float(cur_final[1]) >= ref_y - 3.0 or not is_underground_in_mine(ex, state)
+    st, cur_final, _ = _cur_status(ex, state)
+    return st.get("alive") is not False and _at_surface(cur_final)
 
 
 def _find_adjacent_table_spot(ex: Executor, state: State) -> Optional[list[int]]:

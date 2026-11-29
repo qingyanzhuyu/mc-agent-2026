@@ -16,7 +16,12 @@ from mcagent.runtime import Executor, Replan, State
 from mcagent.skills.base import Skill
 from mcagent.skills.iron_gear import CraftIronGear
 from mcagent.skills.items import MINE_TRAILS, bare
-from mcagent.skills.mine_return import is_underground_in_mine
+from mcagent.skills.mine_return import (
+    _climb_out_stairs,
+    _has_solid_mine_ceiling,
+    is_underground_in_mine,
+    return_to_surface_from_mine,
+)
 from mcagent.skills.shelter_site import evaluate_shelter_site
 from mcagent.skills.spawn_shelter import BuildSpawnShelter, _site_is_valid
 from mcagent.skills.testing import GridWorld, drive
@@ -212,6 +217,123 @@ class Phase1MineReturnShelterDeathTests(unittest.TestCase):
             drive(GatherWood(count=1), ex, state)
         # 地表原木不得因在地下盲搜而被拉黑
         self.assertFalse(memo.is_blocked((4, 64, 0), dimension="overworld", category="wood"))
+
+    @staticmethod
+    def _drive_mine_return(flow, ex, state) -> bool:
+        result = []
+
+        def capture():
+            result.append((yield from flow))
+
+        drive(capture(), ex, state)
+        return result[0]
+
+    @staticmethod
+    def _covered_stairs(start_y: int, covered_steps: int, material: str = "stone") -> _MineWorld:
+        # A rising rock face with a walkable top at the end; start with room for the bot.
+        blocks = {(0, start_y - 1, 0): material, (0, start_y + 2, 0): material}
+        for x in range(1, covered_steps + 2):
+            fy = start_y + x - 1
+            for dy in range(4 if x <= covered_steps else 1):
+                blocks[x, fy + dy, 0] = material
+        return _MineWorld(pos=(0.5, start_y, 0.5), blocks=blocks, items={"stone_pickaxe": 1})
+
+    def test_return_near_reference_height_stays_in_mine_until_open_sky(self) -> None:
+        for material in ("stone", "dirt"):
+            with self.subTest(material=material):
+                world = self._covered_stairs(start_y=62, covered_steps=1, material=material)
+                ex, state = world.session()
+                memo_for(state).set_spawn([0, 64, 0], dimension="overworld")
+                self.assertFalse(self._drive_mine_return(
+                    return_to_surface_from_mine(ex, state, max_climb_steps=0), ex, state,
+                ))
+                self.assertTrue(self._drive_mine_return(
+                    return_to_surface_from_mine(ex, state, max_climb_steps=2), ex, state,
+                ))
+                self.assertEqual(world.st["pos"], [2.5, 64.0, 0.5])
+                self.assertNotIn((1, 65, 0), world.blocks)
+                self.assertFalse(_has_solid_mine_ceiling(ex, world.st["pos"]))
+
+    def test_stair_climb_checks_roof_after_last_step_and_keeps_climbing_past_target(self) -> None:
+        world = self._covered_stairs(start_y=61, covered_steps=3)
+        ex, state = world.session()
+        self.assertFalse(self._drive_mine_return(
+            _climb_out_stairs(ex, state, target_y=64, max_steps=2), ex, state,
+        ))
+        self.assertEqual(world.st["pos"][1], 63.0)
+        self.assertTrue(self._drive_mine_return(
+            _climb_out_stairs(ex, state, target_y=64, max_steps=2), ex, state,
+        ))
+        self.assertEqual(world.st["pos"], [4.5, 65.0, 0.5])
+        self.assertFalse(_has_solid_mine_ceiling(ex, world.st["pos"]))
+
+    def test_stair_climb_stops_at_height_limit_if_still_covered(self) -> None:
+        world = self._covered_stairs(start_y=79, covered_steps=2)
+        ex, state = world.session()
+        self.assertFalse(self._drive_mine_return(
+            _climb_out_stairs(ex, state, target_y=64, max_steps=3), ex, state,
+        ))
+        self.assertEqual(world.st["pos"][1], 80.0)
+        self.assertTrue(_has_solid_mine_ceiling(ex, world.st["pos"]))
+
+    def test_near_surface_stone_roof_counts_as_mine_without_shaft_record(self) -> None:
+        world = _MineWorld(pos=(0.5, 59.0, 0.5), blocks={(0, 61, 0): "stone"})
+        ex, state = world.session()
+        memo_for(state).set_spawn([0, 64, 0], dimension="overworld")
+        self.assertTrue(is_underground_in_mine(ex, state))
+
+    def test_mine_record_only_applies_inside_recorded_descent(self) -> None:
+        for record in ("shaft", "trail"):
+            with self.subTest(record=record):
+                world = _MineWorld(pos=(5.5, 59.0, 0.5))
+                ex, state = world.session()
+                if record == "shaft":
+                    memo_for(state).set_mine_shaft([0, 64, 0], lowest_y=54, lowest_pos=[10, 54, 0])
+                else:
+                    MINE_TRAILS.append([(0.5, 64.0, 0.5), (5.5, 59.0, 0.5)])
+                self.assertTrue(is_underground_in_mine(ex, state))
+                for pos in ([10.5, 59.0, 0.5], [0.5, 64.0, 0.5]):
+                    world.st["pos"] = pos
+                    state.set_status(world.status())
+                    self.assertFalse(is_underground_in_mine(ex, state))
+
+    def test_ceiling_probe_detects_high_cavern_roof(self) -> None:
+        class BatchMineWorld(_MineWorld):
+            def get_blocks_batch(self, positions, **kwargs):
+                return {cell: self.get_block(cell) for cell in positions}
+
+        world = BatchMineWorld(pos=(0.5, 64.0, 0.5), blocks={(0, 76, 0): "stone"})
+        ex, _ = world.session()
+        self.assertTrue(_has_solid_mine_ceiling(ex, world.st["pos"]))
+
+    def test_tree_canopy_and_known_shelters_are_not_mines(self) -> None:
+        world = _MineWorld(pos=(0.5, 59.0, 0.5), blocks={
+            (0, 63, 0): "oak_log", (0, 64, 0): "oak_leaves", (0, 65, 0): "vine",
+        })
+        ex, state = world.session()
+        memo = memo_for(state)
+        memo.set_spawn([10, 64, 0], dimension="overworld")
+        self.assertFalse(is_underground_in_mine(ex, state))
+        self.assertFalse(_has_solid_mine_ceiling(ex, world.st["pos"]))
+
+        world.blocks[0, 61, 0] = "oak_planks"
+        self.assertFalse(is_underground_in_mine(ex, state))
+
+        world.blocks[0, 61, 0] = "stone"
+        memo.set_camp([0, 59, 0], dimension="overworld", shelter_tier=1)
+        self.assertFalse(is_underground_in_mine(ex, state))
+        world.st["pos"][1] = 55.0
+        state.set_status(world.status())
+        self.assertTrue(is_underground_in_mine(ex, state))
+        state.set_sealed_shelter({"dim": "overworld", "pos": world.st["pos"]})
+        self.assertFalse(is_underground_in_mine(ex, state))
+
+    def test_open_sky_alone_does_not_satisfy_explicit_return_height(self) -> None:
+        world = _MineWorld(pos=(0.5, 58.0, 0.5))
+        ex, state = world.session()
+        self.assertFalse(self._drive_mine_return(
+            return_to_surface_from_mine(ex, state, target_y=64, max_climb_steps=0), ex, state,
+        ))
 
     def test_craft_gear_underground_local_table_and_shaft_return(self) -> None:
         blocks = {(x, 33, z): "stone" for x in range(-2, 3) for z in range(-2, 3)}

@@ -44,7 +44,7 @@ class _ClimbClient:
 
     def get_block(self, pos):
         key = (int(pos[0]), int(pos[1]), int(pos[2]))
-        return {"name": self.blocks.get(key, "stone")}
+        return {"name": self.blocks.get(key, "air")}
 
     def equip(self, item, dest="hand"):
         self.held = {"name": item, "count": 1}
@@ -53,7 +53,7 @@ class _ClimbClient:
     def dig(self, pos, collect=False):
         key = (int(pos[0]), int(pos[1]), int(pos[2]))
         self.dug.append(list(key))
-        old = self.blocks.get(key, "stone")
+        old = self.blocks.get(key, "air")
         self.blocks[key] = "air"
         return {"dug": old, "tool": (self.held or {}).get("name", "hand")}
 
@@ -90,15 +90,11 @@ class TestSoakR03Fixes(unittest.TestCase):
         reset_all_world_memos()
 
     def test_climb_out_stairs_allows_wooden_pickaxe_without_stone_pick_replan(self):
-        blocks = {
-            (0, 50, 0): "air",
-            (0, 51, 0): "air",
-            (0, 52, 0): "stone",
-            (1, 50, 0): "stone",
-            (1, 51, 0): "stone",
-            (1, 52, 0): "stone",
-            (1, 53, 0): "stone",
-        }
+        blocks = {(0, 49, 0): "stone", (0, 52, 0): "stone"}
+        for x in (1, 2, 3):
+            # The first two steps remain roofed; step 3 reaches open sky at Y=53.
+            for dy in range(4 if x < 3 else 1):
+                blocks[(x, 49 + x + dy, 0)] = "stone"
         client = _ClimbClient(
             pos=[0.5, 50.0, 0.5],
             inv_items=[{"name": "wooden_pickaxe", "count": 1}],
@@ -127,7 +123,7 @@ class TestSoakR03Fixes(unittest.TestCase):
             returned = stop.value
 
         self.assertTrue(returned)
-        self.assertGreaterEqual(client.pos[1], 51.0)
+        self.assertGreaterEqual(client.pos[1], 53.0)
         self.assertTrue(any(r.get("op") == "dig" for r in records))
         self.assertEqual((client.held or {}).get("name"), "wooden_pickaxe")
 
@@ -135,7 +131,7 @@ class TestSoakR03Fixes(unittest.TestCase):
         client = _ClimbClient(
             pos=[-14.5, 58.0, 102.5],
             inv_items=[],
-            blocks={},
+            blocks={(-15, 60, 102): "stone"},  # Covered start, exposed shaft entry.
         )
         state = State(RuntimeConfig())
         ex = _DirectExecutor(client, state)
