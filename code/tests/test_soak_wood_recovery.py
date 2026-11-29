@@ -94,7 +94,7 @@ class WoodRecoveryTests(unittest.TestCase):
         self.assertEqual(steps[0]["error_code"], "unreachable")
         self.assertEqual(state.count("oak_log"), 1)
 
-    def test_all_failed_candidates_keep_error_and_existing_attempt_budget(self):
+    def test_all_failed_candidates_keep_error_without_retrying_the_same_cluster(self):
         blocks = {(x, 64, 0): "oak_log" for x in range(6, 16)}
         world = WoodFailureWorld(blocks=blocks,
                                  failures={p: "path_not_found" for p in blocks})
@@ -102,7 +102,8 @@ class WoodRecoveryTests(unittest.TestCase):
         skill = make("gather_wood", {"count": 1})
         with self.assertRaisesRegex(Replan, "path_not_found"):
             drive(skill, ex, state)
-        self.assertEqual(ex.acts, ["move_to"] * 7)
+        self.assertEqual([args["pos"] for name, args in world.calls if name == "move_to"],
+                         [[6, 64, 0], [9, 64, 0], [12, 64, 0], [15, 64, 0]])
         self.assertEqual(skill.last["error_code"], "path_not_found")
         self.assertEqual(state.count("oak_log"), 0)
 

@@ -206,9 +206,9 @@ class StarterSkillsContractTests(unittest.TestCase):
         expected = {
             "eat_food": "live",
             "scout_island": "live",
-            "gather_wood": "live",
+            "gather_wood": "offline",
             "craft_gear": "live",
-            "mine_stone": "live",
+            "mine_stone": "offline",
         }
         self.assertTrue(set(expected).issubset(set(REGISTRY)))
         for name, level in expected.items():

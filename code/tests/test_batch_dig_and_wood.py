@@ -1,0 +1,177 @@
+"""Batch sequencing and navigation fault injection; no pickup-physics simulation."""
+import unittest
+from unittest.mock import patch
+
+from mcagent.client import ApiError
+from mcagent.loop.starter_skills import GatherWood, MineStone, reset_world_memo
+from mcagent.runtime import Replan
+from mcagent.skills import nav
+from mcagent.skills.batch_dig import batch_dig_and_collect
+from mcagent.skills.testing import drive
+from mcagent.skills.voxel_cache import voxel_cache_for
+from mcagent.skills.world_memo import memo_for
+from tests.test_loop_soak import RichGridWorld
+
+
+class BatchWorld(RichGridWorld):
+    def __init__(self, blocks, *, items=None, remaining=25):
+        super().__init__(blocks=blocks, items=items)
+        if self.items.get("wooden_pickaxe"):
+            self.st["held"] = {"name": "wooden_pickaxe", "durability": [remaining, 59]}
+        self.digs = []
+        self.moves = []
+        self.drop_observations = 0
+        self.inventory_reads = []
+        self.visible_drops = []
+        self.move_failures = {}
+        self.dig_failures = {}
+        self.extra_cobble_on_collect = {}
+        self.cobble_on_move = {}
+
+    def inventory(self, timeout=10):
+        self.inventory_reads.append(len(self.digs))
+        return {**super().inventory(timeout), "held": self.st.get("held")}
+
+    def dig(self, pos, collect=True, *, stop_on=None):
+        cell = tuple(pos)
+        self.digs.append((cell, collect))
+        if cell in self.dig_failures:
+            raise ApiError(self.dig_failures[cell], "injected dig failure")
+        result = super().dig(pos, collect=collect, stop_on=stop_on)
+        if collect and cell in self.extra_cobble_on_collect:
+            self.items["cobblestone"] += self.extra_cobble_on_collect[cell]
+        return result
+
+    def move_to(self, x=None, z=None, y=None, entity_id=None, rng=1, pos=None, timeout=None, *, stop_on=None):
+        target = tuple(pos) if pos is not None else entity_id
+        self.moves.append((target, timeout))
+        if target in self.move_failures:
+            raise ApiError(self.move_failures[target], "injected move failure")
+        if entity_id is not None:
+            if entity_id in self.cobble_on_move:
+                self.items["cobblestone"] = self.cobble_on_move[entity_id]
+            return {"pos": list(self.st["pos"])}
+        return super().move_to(x, z, y, entity_id, rng, pos, timeout, stop_on=stop_on)
+
+    def get_entities(self, radius=32, types=None):
+        self.drop_observations += 1
+        return {"entities": self.visible_drops}
+
+
+class BatchDigAndWoodTests(unittest.TestCase):
+    def setUp(self):
+        reset_world_memo()
+        self.addCleanup(reset_world_memo)
+
+    def test_completed_batches_including_singleton_do_not_look_for_drops(self):
+        cells = [(2, 64, z) for z in (-2, -1, 0, 1, 2)]
+        world = BatchWorld(dict.fromkeys(cells, "stone"))
+        world.visible_drops = [{"id": 17, "item": "cobblestonex1", "pos": [2.5, 64, 0.5]}]
+        ex, state = world.session()
+        steps = drive(batch_dig_and_collect(ex, state, cells), ex)
+        self.assertEqual(world.digs, list(zip(cells, (False, False, False, True, True))))
+        self.assertEqual(ex.acts, [step["op"] for step in steps])
+        self.assertEqual(world.drop_observations, 0)
+        self.assertEqual(world.moves, [])
+
+    def test_live_occlusion_interrupts_batch_and_pickup_has_one_short_attempt(self):
+        first, last = (1, 65, 0), (3, 65, 0)
+        world = BatchWorld(dict.fromkeys((first, last), "stone"))
+        world.visible_drops = [
+            {"id": 16, "item": "dirtx1", "pos": [1.25, 65, 0.5]},
+            {"id": 17, "item": "cobblestonex1", "pos": [1.5, 65, 0.5]},
+            {"id": 18, "item": "cobblestonex1", "pos": [1.6, 65, 0.5]},
+        ]
+        world.move_failures[17] = "timeout"
+        ex, state = world.session()
+        flow = batch_dig_and_collect(ex, state, [first, last])
+        self.assertEqual(next(flow)["op"], "dig")
+        world.blocks[(2, 65, 0)] = "obsidian"
+        steps = drive(flow, ex)
+        self.assertEqual(world.digs, [(first, False)])
+        self.assertEqual(world.moves, [(17, 1.5)])
+        self.assertEqual([(s["op"], s["error_code"]) for s in steps], [("move_to", "timeout")])
+
+    def test_failed_final_dig_yields_before_pickup_and_preserves_error(self):
+        first, last = (1, 65, 0), (2, 65, 0)
+        world = BatchWorld(dict.fromkeys((first, last), "stone"))
+        world.dig_failures[last] = "out_of_reach"
+        world.visible_drops = [{"id": 17, "item": "cobblestonex1", "pos": [1.5, 65, 0.5]}]
+        world.cobble_on_move[17] = 1
+        ex, state = world.session()
+        flow = batch_dig_and_collect(ex, state, [first, last])
+        self.assertEqual(next(flow)["op"], "dig")
+        self.assertEqual(next(flow)["error_code"], "out_of_reach")
+        self.assertEqual(world.moves, [])
+        state.refresh_inventory(world)
+        self.assertEqual(state.count("cobblestone"), 0)
+        self.assertEqual(next(flow)["op"], "move_to")
+        self.assertEqual(world.moves, [(17, 1.5)])
+        with self.assertRaisesRegex(Replan, "out_of_reach"):
+            next(flow)
+        state.refresh_inventory(world)
+        self.assertEqual(state.count("cobblestone"), 1)
+
+    def test_safety_interrupt_on_last_dig_does_not_chase_prefix(self):
+        first, last = (1, 65, 0), (2, 65, 0)
+        world = BatchWorld(dict.fromkeys((first, last), "stone"))
+        world.dig_failures[last] = "interrupted"
+        ex, state = world.session()
+        with self.assertRaisesRegex(Replan, "interrupted"):
+            drive(batch_dig_and_collect(ex, state, [first, last]), ex)
+        self.assertEqual(world.digs, [(first, False), (last, True)])
+        self.assertEqual(world.drop_observations, 0)
+
+    def test_stone_batches_an_exposed_chain_whose_far_cells_are_initially_occluded(self):
+        face = [(x, 65, 0) for x in range(1, 5)]
+        unsafe = [(0, 63, 0), (1, 65, 1)]
+        world = BatchWorld({**dict.fromkeys(face + unsafe, "stone"), (1, 64, 1): "lava"},
+                           items={"wooden_pickaxe": 1})
+        world.extra_cobble_on_collect[face[-1]] = 3
+        ex, state = world.session()
+        drive(MineStone(count=4), ex, state)
+        self.assertEqual(world.digs, list(zip(face, (False, False, False, True))))
+        self.assertFalse(set(world.inventory_reads) & {1, 2, 3})
+        self.assertEqual(state.count("cobblestone"), 4)
+        self.assertTrue(all(pos in world.blocks for pos in unsafe))
+
+    def test_stone_collects_before_last_tool_use(self):
+        first, second = (1, 65, 0), (2, 65, 0)
+        world = BatchWorld(dict.fromkeys((first, second), "stone"),
+                           items={"wooden_pickaxe": 1}, remaining=1)
+        ex, state = world.session()
+        skill = MineStone(count=2)
+        self.assertFalse(skill.step(ex, state))
+        self.assertEqual(world.digs, [(first, True)])
+        skill.abort()
+
+    def test_wood_keeps_per_log_collection_without_an_axe(self):
+        trunk = [(2, y, 0) for y in range(64, 67)]
+        world = BatchWorld(dict.fromkeys(trunk, "oak_log"))
+        ex, state = world.session()
+        drive(GatherWood(count=3), ex, state)
+        self.assertEqual(world.digs, [(pos, True) for pos in trunk])
+        self.assertEqual(state.count("oak_log"), 3)
+        self.assertEqual(world.drop_observations, 0)
+
+    def test_two_distinct_stalled_clusters_replan_and_cache_full_volume_for_180s(self):
+        first, same_cluster, second, third = (7, 64, 1), (8, 66, 0), (15, 66, 0), (22, 66, 0)
+        world = BatchWorld(dict.fromkeys((first, same_cluster, second, third), "oak_log"))
+        world.move_failures.update({first: "stalled", second: "stalled"})
+        ex, state = world.session()
+        cache = voxel_cache_for(state)
+        with (patch.object(nav, "recover_move", return_value=iter(())) as recovery,
+              patch.object(cache, "_clock", return_value=0.0) as clock):
+            with self.assertRaisesRegex(Replan, "scout_island"):
+                drive(GatherWood(count=1), ex, state)
+            recovery.assert_called_once()
+            self.assertEqual(world.moves, [(first, 14.0), (second, 14.0)])
+            self.assertEqual(memo_for(state).get_spiral_cursor()["sector"], 1)
+            cache.clear_stance_blacklist_if_moved([100, 64, 100])
+            clock.return_value = 179.9
+            for x, y, z in (first, second):
+                self.assertTrue(all(cache.is_unreachable("gather_wood", (x + dx, y + dy, z + dz))
+                                    for dx in range(-2, 3) for dy in range(-4, 5) for dz in range(-2, 3)))
+            self.assertFalse(cache.is_unreachable("gather_wood", third))
+            clock.return_value = 180.0
+            self.assertFalse(cache.is_unreachable("gather_wood", same_cluster))

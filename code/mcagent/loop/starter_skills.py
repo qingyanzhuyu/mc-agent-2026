@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING, Generator, Iterator, Optional
 from ..client import ApiError
 from ..runtime import EnvBlocked, Replan, has_equipped_armor
 from ..skills import nav
+from ..skills.batch_dig import DIG_TARGET_ERRORS, FAST_DIG_REACH, batch_dig_and_collect
 from ..skills.base import Param, Skill, failure, rec
 from ..skills.items import AIR, MINE_TRAILS, NAV_FAIL_CODES, bare, best_pickaxe, is_clear_space, pick_placeable, total_placeable
 from ..skills.mine_return import is_underground_in_mine, return_to_surface_from_mine
@@ -45,6 +46,9 @@ AXE_ORDER: tuple[str, ...] = (
     "netherite_axe", "diamond_axe", "iron_axe", "copper_axe", "stone_axe", "golden_axe", "wooden_axe",
 )
 STONE_Targets: tuple[str, ...] = ("stone", "cobblestone", "deepslate", "cobbled_deepslate")
+_STONE_BATCH_SIZE = 4
+_WOOD_STALL_CODES = frozenset({"stalled", "move_timeout", "timeout"})
+_WOOD_CLUSTER_FAIL_CODES = _WOOD_STALL_CODES | {"path_not_found"}
 PEEL_SURFACE: tuple[str, ...] = ("grass_block", "dirt", "coarse_dirt", "podzol", "leaf_litter")
 SAFE_GROUND: tuple[str, ...] = (
     "grass_block", "dirt", "coarse_dirt", "stone", "cobblestone",
@@ -351,6 +355,8 @@ def _collect_live_woods(
             continue
         raw_pt = (int(p[0]), int(p[1]), int(p[2]))
         live_keys.add(raw_pt)
+        if raw_pt in bad_positions or (vc and vc.is_unreachable("gather_wood", raw_pt, dimension=dim, stance_cell=cur_cell)):
+            continue
         pt, base_name = _resolve_log_base(ex, state, vc, raw_pt, cur, dim)
         live_keys.add(pt)
         if pt in seen_pts:
@@ -1428,7 +1434,6 @@ class GatherWood(Skill):
     params = {"count": Param(int, "要砍几块原木", default=3, min=1, max=16)}
     goal = "acq:wood"
     cooldown_s = 20.0
-    verified = "live"
 
     def run(self, ex: "Executor", state: "State") -> Iterator[dict]:
         state.refresh_status(ex.client, max_age_s=0)
@@ -1460,16 +1465,8 @@ class GatherWood(Skill):
         preferred_species: Optional[str] = next((lg for lg in ALL_LOGS if state.count(lg) >= 1), None)
         bad_positions: set[tuple[int, int, int]] = set()
         last_nav_err: Optional[Replan] = None
-        used_recovery, attempts, stale_memo_skips = False, 0, 0
-
-        def _mark_nav_unreachable(err: Replan, code_str: str) -> None:
-            nonlocal last_nav_err
-            bad_positions.add(t_key)
-            memo.mark_unreachable(t_key, dimension=dim, category="wood", error_code=code_str, block=chosen["name"])
-            vc and vc.mark_unreachable("gather_wood", t_key, dimension=dim, stance_cell=cur_cell)
-            if target[1] > cur[1] + 3:
-                bad_positions.update((t_key[0], t_key[1] + dy, t_key[2]) for dy in range(5))
-            last_nav_err = err
+        used_recovery = False
+        attempts = stale_memo_skips = consecutive_stalls = 0
 
         while total_logs(state) - start_logs < want and attempts < want + 6 and stale_memo_skips < 32:
             st, cur = _refresh_stance(ex, state)
@@ -1502,16 +1499,13 @@ class GatherWood(Skill):
                 if total_logs(state) > start_logs:
                     return
                 if last_nav_err is not None:
-                    if not used_recovery and failure(last_nav_err)[0] == "stalled":
-                        used_recovery = True
-                        st, cur = _refresh_stance(ex, state)
-                        yield from _run_nav_recovery(ex, state, cur)
                     raise last_nav_err
                 raise _no_wood_blocked()
 
             if preferred_species is None:
                 preferred_species = bare(cands[0].get("name", "")) or None
             cands.sort(key=lambda b: (
+                abs(float(b["pos"][1]) - cur[1]) > 6.0,
                 0 if not b["from_memo"] else 1,
                 0 if b["memo_status"] in ("live", "reachable", "untested") else 1,
                 float(b["pos"][1]) > cur[1] + 4.0 and eye_to_block_dist(st, b["pos"]) > DIG_EYE_REACH,
@@ -1555,24 +1549,40 @@ class GatherWood(Skill):
                     st, cur = _refresh_stance(ex, state)
                 if (from_memo and eye_to_block_dist(st, target) > 36.0) or not can_reach_block(ex, st, target, reach=DIG_EYE_REACH):
                     try:
-                        yield rec("move_to", _bounded_move_to(ex, target, rng=3, timeout=30.0), pos=target)
+                        yield rec("move_to", _bounded_move_to(ex, target, rng=3, timeout=14.0), pos=target)
                     except Replan as e:
                         code, _ = failure(e)
-                        if code not in NAV_FAIL_CODES:
+                        if "抢占" in str(e) or (code not in NAV_FAIL_CODES and code != "timeout"):
                             raise
+                        yield rec("move_to", pos=target, error_code=code)
                         if code == "stalled" and not used_recovery:
-                            yield rec("move_to", pos=target, error_code=code)
                             used_recovery = True
-                            st, cur = _refresh_stance(ex, state)
+                            _, cur = _refresh_stance(ex, state)
                             escaped, _ = yield from _run_nav_recovery(ex, state, cur, dest=target)
                             if escaped:
+                                # Retry from a genuinely new stance, not the failed route.
+                                consecutive_stalls = 0
                                 continue
-                            _mark_nav_unreachable(e, code)
-                            continue
-                        _mark_nav_unreachable(e, code)
-                        yield rec("move_to", pos=target, error_code=code)
+                        last_nav_err = e
+                        memo.mark_unreachable(t_key, dimension=dim, category="wood", error_code=code, block=chosen["name"])
+                        if code in _WOOD_CLUSTER_FAIL_CODES:
+                            tx, ty, tz = t_key
+                            for x in range(tx - 2, tx + 3):
+                                for y in range(ty - 4, ty + 5):
+                                    for z in range(tz - 2, tz + 3):
+                                        cell = (x, y, z)
+                                        bad_positions.add(cell)
+                                        vc and vc.mark_unreachable("gather_wood", cell, dimension=dim, ttl_s=180.0)
+                        else:
+                            bad_positions.add(t_key)
+                            vc and vc.mark_unreachable("gather_wood", t_key, dimension=dim, stance_cell=cur_cell)
+                        consecutive_stalls = consecutive_stalls + 1 if code in _WOOD_STALL_CODES else 0
+                        if consecutive_stalls >= 2:
+                            memo.advance_spiral_cursor(dimension=dim)
+                            raise Replan("连续两个树簇寻路卡停或超时，交给 scout_island 换方向") from e
                         continue
                     moved_for_target = True
+                    consecutive_stalls = 0
                     st, cur = _refresh_stance(ex, state)
                     if eye_to_block_dist(st, target) <= DIG_EYE_REACH and not can_reach_block(ex, st, target, reach=DIG_EYE_REACH):
                         yield from _clear_los(ex, state, st, target, max_clear=2, reach=DIG_EYE_REACH, vc=vc, dim=dim)
@@ -1596,6 +1606,7 @@ class GatherWood(Skill):
                 after_name = _probe_block_name(ex, target, vc=vc, dim=dim)
                 if after_name is not None and after_name not in ALL_LOGS:
                     memo.mark_depleted(t_key, dimension=dim, category="wood")
+                consecutive_stalls = 0
             except Replan as e:
                 code, _ = failure(e)
                 if code == "protected_region":
@@ -1615,10 +1626,6 @@ class GatherWood(Skill):
 
         if total_logs(state) <= start_logs:
             if last_nav_err is not None:
-                if not used_recovery and failure(last_nav_err)[0] == "stalled":
-                    used_recovery = True
-                    st, cur = _refresh_stance(ex, state)
-                    yield from _run_nav_recovery(ex, state, cur)
                 raise last_nav_err
             raise _no_wood_blocked()
 
@@ -1819,7 +1826,6 @@ class MineStone(Skill):
     params = {"count": Param(int, "期望新增圆石数", default=8, min=1, max=32)}
     goal = "acq:cobblestone"
     cooldown_s = 20.0
-    verified = "live"
 
     @classmethod
     def blocked(cls, state: "State") -> str:
@@ -1890,6 +1896,35 @@ class MineStone(Skill):
                         and all(bare(_get_block(ex, vc, [sx, y + dy, sz], dim).get("name", "")) in AIR for dy in (1, 2, 3))):
                     return [sx + 0.5, y + 1, sz + 0.5]
         return None
+
+    def _stone_work_face(self, ex, st, cur, target, cands, limit, *, vc, dim):
+        """Grow a connected face from observed stone, allowing earlier digs to open the ray."""
+        face = [target]
+        if limit <= 1 or eye_to_block_dist(st, target) > FAST_DIG_REACH:
+            return face
+        cleared = {"name": "air"}
+        sight_cache = {tuple(target): cleared}
+        selected = {tuple(target)}
+        rejected = set()
+        while len(face) < limit:
+            for pos in cands:
+                cell = tuple(pos)
+                if cell in selected or cell in rejected or _is_under_feet(cur, pos):
+                    continue
+                if not any(sum(abs(a - b) for a, b in zip(cell, pt)) == 1 for pt in selected):
+                    continue
+                if not can_reach_block(ex, st, pos, reach=FAST_DIG_REACH, cache=sight_cache):
+                    continue
+                if _probe_block_name(ex, pos, vc=vc, dim=dim) not in STONE_Targets or self._touches_lava(ex, pos, vc=vc, dim=dim):
+                    rejected.add(cell)
+                    continue
+                face.append(pos)
+                selected.add(cell)
+                sight_cache[cell] = cleared
+                break
+            else:
+                break
+        return face
 
     def run(self, ex: "Executor", state: "State") -> Iterator[dict]:
         state.refresh_status(ex.client, max_age_s=0)
@@ -2137,6 +2172,7 @@ class MineStone(Skill):
                             yield rec("move_to", pos=target, error_code=code)
                             continue
                         raise
+            dig_pos, dug_res = target, None
             try:
                 yield from self._prepare_pickaxe(ex, state)
                 st, cur = _refresh_stance(ex, state)
@@ -2145,25 +2181,39 @@ class MineStone(Skill):
                     vc and vc.mark_unreachable("mine_stone", t_key, dimension=dim, stance_cell=cur_cell)
                     continue
                 before_dig_cobble = total_cobble(state)
-                dug_res = yield from nav.dig_with_recovery(ex, state, target, collect=True)
-                vc and vc.invalidate(t_key, dimension=dim)
+                durability = (state.inventory.get("held", st.get("held")) or {}).get("durability")
+                limit = 1
+                if isinstance(durability, (list, tuple)) and durability and isinstance(durability[0], int):
+                    limit = min(_STONE_BATCH_SIZE, durability[0], want - (before_dig_cobble - start_cobble))
+                positions = self._stone_work_face(ex, st, cur, target, cands, limit, vc=vc, dim=dim)
+                for step in batch_dig_and_collect(ex, state, positions):
+                    if step["op"] == "dig":
+                        dig_pos = step["pos"]
+                        if step["result"] is not None:
+                            dug_res = step["result"]
+                    yield step
             except Replan as e:
                 code, _ = failure(e)
+                if "抢占" in str(e):
+                    raise
                 if code == "protected_region":
-                    _mark_protected(target)
-                    memo.mark_protected(target, dimension=dim)
-                    raise Replan(f"方块 {target} 位于出生点保护区，已标记外迁") from e
-                if code in ("unreachable", "dig_timeout", "path_not_found"):
-                    bad_positions.add(t_key)
-                    vc and vc.mark_unreachable("mine_stone", t_key, dimension=dim, stance_cell=cur_cell)
-                    yield rec("dig", pos=target, error_code=code)
+                    _mark_protected(dig_pos)
+                    memo.mark_protected(dig_pos, dimension=dim)
+                    raise Replan(f"方块 {list(dig_pos)} 位于出生点保护区，已标记外迁") from e
+                if code in DIG_TARGET_ERRORS:
+                    bad_positions.add(tuple(dig_pos))
+                    vc and vc.mark_unreachable("mine_stone", dig_pos, dimension=dim, stance_cell=cur_cell)
+                    state.refresh_inventory(ex.client)
                     continue
                 raise
+            if dug_res is None:
+                bad_positions.add(t_key)
+                continue
             state.refresh_inventory(ex.client)
             if total_cobble(state) - start_cobble >= want:
                 return
             self._check_dig_tool(state, dug_res)
-            if total_cobble(state) <= before_dig_cobble:
+            if total_cobble(state) <= before_dig_cobble and dig_pos == positions[-1]:
                 bad_positions.update((bx, by, bz)
                                      for bx in range(t_key[0] - 2, t_key[0] + 3)
                                      for by in range(t_key[1] - 2, t_key[1] + 3)
