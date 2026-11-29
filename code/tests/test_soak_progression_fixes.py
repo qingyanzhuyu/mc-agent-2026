@@ -148,7 +148,7 @@ class ProgressionFixesTests(unittest.TestCase):
             memo=memo,
             is_day=True,
         )
-        self.assertGreater(m_armor, max(m_strider, m_allay))
+        self.assertAlmostEqual(m_armor, 3.5)
         self.assertAlmostEqual(m_strider, 0.2)
         self.assertAlmostEqual(m_allay, 0.25)
 

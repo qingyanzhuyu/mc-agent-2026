@@ -1180,9 +1180,11 @@ class WaveDLedgerAndContractTests(_WaveDTestBase):
         st_no_trident = _state_with(dimension="overworld", items=[])
         ranked_without = rank_actionable_goals(st_no_trident, GOALS)
         self.assertTrue(ranked_without)
-        # Without a trident, the goal does not enter passive campaign ranking.
+        # Without trident: omitted from passive campaign ranking; prep_wood -> shiny_gear stays rank #0
         self.assertFalse(any(s.root_goal.id == "throw_trident" for s in ranked_without))
         self.assertFalse(any(s.step_goal.id == "throw_trident" for s in ranked_without))
+        self.assertEqual(ranked_without[0].step_goal.id, "prep_wood")
+        self.assertEqual(ranked_without[0].root_goal.id, "shiny_gear")
 
         # The instant trident enters inventory: throw_trident jumps immediately to rank #0 (roi=2.0)
         st_with_trident = _state_with(

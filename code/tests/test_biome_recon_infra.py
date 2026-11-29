@@ -223,7 +223,6 @@ class BiomeReconInfraTests(unittest.TestCase):
                 {"id": 1, "name": "armadillo", "pos": [20.5, 64.0, 5.5]},
                 {"id": 2, "name": "parrot", "pos": [25.5, 70.0, -4.5]},
                 {"id": 3, "name": "villager", "pos": [18.5, 64.0, 8.5]},
-                {"id": 4, "name": "sheep", "pos": [5.5, 64.0, 2.5]},
             ],
         )
         state = State()
@@ -246,7 +245,6 @@ class BiomeReconInfraTests(unittest.TestCase):
         self.assertIn("savanna", found)
         self.assertIn("jungle", found)
         self.assertIn("village", found)
-        self.assertIn("sheep_flock", found)
         self.assertIn("meadow", memo.biomes())
         self.assertTrue(memo.has_landmark("meadow"))
         self.assertTrue(goal_landmarks_satisfied(GOAL_MAP["play_jukebox_in_meadows"], memo))

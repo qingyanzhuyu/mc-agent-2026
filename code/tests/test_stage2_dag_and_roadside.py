@@ -1,11 +1,12 @@
 """Stage 2 Wave 3: Multi-Goal Shared-Subgraph Marginal ROI & Roadside Incremental Scan tests (verified: offline)."""
 from __future__ import annotations
 
+from dataclasses import replace
 import unittest
 
 from mcagent.client import FATAL, ApiError
 from mcagent.loop import CampaignPlanner, GoalSpec, LoopConfig, MainLoop, reset_world_memo
-from mcagent.loop.goals import GoalPlanStep, rank_actionable_goals
+from mcagent.loop.goals import GOALS, GoalPlanStep, rank_actionable_goals
 from mcagent.runtime import State
 from mcagent.skills import Skill, base as skill_base
 from mcagent.skills.base import rec
@@ -217,6 +218,34 @@ class SharedSubgraphMarginalRoiTests(unittest.TestCase):
         compat = GoalPlanStep(ledger[0], ledger[0], (ledger[0],), 5, 50.0, 0.1)
         self.assertEqual(compat.shared_dependents, 1)
         self.assertIsNone(compat.marginal_roi)
+
+    def test_all_76_goals_keep_shiny_gear_rank_1_on_empty_and_mid_state(self) -> None:
+        all_active = tuple(replace(g, stage="graduated") for g in GOALS)
+        self.assertGreaterEqual(len(all_active), 76)
+
+        ranked_empty = rank_actionable_goals(self._empty_state(), all_active)
+        self.assertEqual(ranked_empty[0].step_goal.id, "prep_wood")
+        self.assertEqual(ranked_empty[0].root_goal.id, "shiny_gear")
+        self.assertGreater(ranked_empty[0].shared_dependents, 1)
+        assert ranked_empty[0].marginal_roi is not None
+        self.assertGreater(ranked_empty[0].marginal_roi, ranked_empty[0].roi)
+
+        mid_state = self._empty_state()
+        mid_state.set_inventory({
+            "items": [
+                {"name": "stone_pickaxe", "count": 1, "slot": 0},
+                {"name": "stone_sword", "count": 1, "slot": 1},
+                {"name": "oak_log", "count": 4, "slot": 2},
+                {"name": "cobblestone", "count": 8, "slot": 3},
+            ]
+        })
+        ranked_mid = rank_actionable_goals(
+            mid_state,
+            all_active,
+            completed_advs={"minecraft:story/mine_stone", "minecraft:story/upgrade_tools"},
+        )
+        self.assertEqual(ranked_mid[0].step_goal.id, "prep_furnace")
+        self.assertEqual(ranked_mid[0].root_goal.id, "shiny_gear")
 
 
 class RoadsideIncrementalScanTests(unittest.TestCase):
