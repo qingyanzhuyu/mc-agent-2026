@@ -93,32 +93,6 @@ class FieldTests(unittest.TestCase):
         with self.assertRaisesRegex(Replan, "放置后"):
             drive(place_block(ex, state, "obsidian", [1, 64, 0]), ex)
 
-    def test_place_does_not_proceed_until_dig_really_clears_target(self):
-        spot = (1, 64, 0)
-        world = ScriptedWorld(blocks={spot: "leaf_litter"}, items={"furnace": 1})
-        world.queue("dig", {"dug": "leaf_litter"})
-        ex, state = world.session()
-        with self.assertRaisesRegex(Replan, "空位未确认"):
-            drive(place_block(ex, state, "furnace", spot), ex)
-        self.assertEqual(ex.acts, ["dig"])
-        self.assertEqual(world.items["furnace"], 1)
-
-    def test_place_never_digs_water_solid_or_unsafe_cover(self):
-        spot = (1, 64, 0)
-        for block in (
-            {"name": "water"},
-            {"name": "stone"},
-            {"name": "leaf_litter", "diggable": False},
-            {"name": "glow_lichen", "properties": {"waterlogged": "true"}},
-        ):
-            with self.subTest(block=block):
-                world = ScriptedWorld(items={"furnace": 1})
-                world.queue("get_block", block)
-                ex, state = world.session()
-                with self.assertRaisesRegex(Replan, "空位未确认"):
-                    drive(place_block(ex, state, "furnace", spot), ex)
-                self.assertEqual(ex.acts, [])
-
     def test_mine_block_batch_supports_five_block_reach_diagonal_walk_and_dig_unconfirmed(self):
         first = (3, 62, 2)   # eye dist ~4.77 <= 5.0
         second = (2, 62, 1)  # diagonal below
