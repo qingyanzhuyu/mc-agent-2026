@@ -2,8 +2,15 @@
 from __future__ import annotations
 
 import unittest
+from types import SimpleNamespace
+from unittest.mock import Mock
 
+from mcagent.client import ApiError
 from mcagent.runtime import State
+from mcagent.skills.mine_shaft import plug_or_detour_water
+from mcagent.skills.observations import observe_block
+from mcagent.skills.sightline import ray_clear_to_point
+from mcagent.skills.testing import GridWorld, drive
 from mcagent.skills.voxel_cache import (
     VoxelCache,
     reset_all_voxel_caches,
@@ -24,6 +31,8 @@ class _FakeClock:
 
 
 class _FakeClient:
+    smoothed_rtt_s = 0.0
+
     def __init__(self, blocks: dict[tuple[int, int, int], dict] | None = None) -> None:
         self._block_cache_gen = 0
         self.blocks: dict[tuple[int, int, int], dict] = dict(blocks or {})
@@ -36,6 +45,16 @@ class _FakeClient:
         if blk is None:
             return {"name": "air", "pos": cell}
         return dict(blk)
+
+
+class _BatchClient(_FakeClient):
+    def __init__(self):
+        super().__init__()
+        self.batches = []
+
+    def get_blocks_batch(self, positions, **kwargs):
+        self.batches.append(tuple(positions))
+        return {pos: self.get_block(pos) for pos in positions}
 
 
 class VoxelCacheTests(unittest.TestCase):
@@ -218,6 +237,179 @@ class VoxelCacheTests(unittest.TestCase):
                     res = cache.get_block(client, [10 + dx, 64 + dy, 10 + dz], dimension="overworld")
                     self.assertEqual(res["name"], "air")
         self.assertEqual(len(client.calls), 1 + 27)
+
+    def test_local_mutation_keeps_neighbors_for_one_or_two_generation_increments(self):
+        target, neighbor, above = (0, 64, 0), (1, 64, 0), (0, 65, 0)
+        for delta in (1, 2):
+            with self.subTest(delta=delta):
+                cache, client = VoxelCache(clock=_FakeClock()), _FakeClient()
+                client.blocks[target] = {"name": "stone"}
+                for pos in (target, neighbor, above):
+                    cache.get_block(client, pos, dimension="the_nether")
+
+                client._block_cache_gen += delta
+                del client.blocks[target]
+                baseline = {
+                    "ex": SimpleNamespace(n_actions=Mock(spec=int)), "actions_before": 10,
+                } if delta == 1 else {
+                    "gen_before": 0, "ex": SimpleNamespace(n_actions=11), "actions_before": 10,
+                }
+                cache.note_local_mutation(client, target, dimension="the_nether", **baseline)
+
+                self.assertEqual(cache.get_block(client, target, dimension="the_nether")["name"], "air")
+                for pos in (neighbor, above):
+                    self.assertEqual(cache.get_block(client, pos, dimension="the_nether")["name"], "air")
+                self.assertEqual(client.calls, list(map(list, (target, neighbor, above, target))))
+
+                client._block_cache_gen += 1  # An action elsewhere wasn't attributed.
+                client.blocks[neighbor] = {"name": "gravel"}
+                self.assertEqual(cache.get_block(client, neighbor, dimension="the_nether")["name"], "gravel")
+
+    def test_local_mutation_invalidates_eight_blocks_above_gravity_or_unknown(self):
+        target = (0, 64, 0)
+        column = [(0, 64 + dy, 0) for dy in range(1, 10)]
+        neighbor = (1, 65, 0)
+        for above in (None, "sand", "red_sand", "gravel", "suspicious_sand", "suspicious_gravel",
+                      "minecraft:anvil", "chipped_anvil", "pointed_dripstone", "blue_concrete_powder"):
+            with self.subTest(above=above):
+                cache, client = VoxelCache(clock=_FakeClock()), _FakeClient()
+                if above is not None:
+                    client.blocks[column[0]] = {"name": above}
+                    cache.get_block(client, column[0])
+                for pos in (*column[1:], neighbor):
+                    cache.get_block(client, pos)
+                client._block_cache_gen += 1
+                cache.note_local_mutation(client, target)
+
+                client.calls.clear()
+                for pos in (*column, neighbor):
+                    cache.get_block(client, pos)
+                self.assertEqual(client.calls, list(map(list, column[:8])))
+
+    def test_local_mutation_invalidates_fluid_radius_but_not_other_dimensions(self):
+        target, trigger = (0, 64, 0), (0, 63, 0)
+        edge, outside = (2, 62, 2), (3, 64, 0)
+        for fluid in (None, {"name": "water"}, {"name": "lava"}, {"name": "flowing_water"},
+                      {"name": "bubble_column"}, {"name": "oak_slab", "properties": {"waterlogged": "true"}}):
+            with self.subTest(fluid=fluid):
+                cache, client = VoxelCache(clock=_FakeClock()), _FakeClient()
+                cache.get_block(client, edge, dimension="the_nether")
+                if fluid is not None:
+                    client.blocks[trigger] = fluid
+                for pos in (target, trigger, edge, outside):
+                    cache.get_block(client, pos)
+                client._block_cache_gen += 2
+                cache.note_local_mutation(client, target, kind="fluid" if fluid is None else "dig")
+
+                client.calls.clear()
+                for pos in (target, trigger, edge, outside):
+                    cache.get_block(client, pos)
+                cache.get_block(client, edge, dimension="the_nether")
+                self.assertEqual(client.calls, list(map(list, (target, trigger, edge))))
+
+    def test_unattributed_local_mutation_clears_even_unbound_entries(self):
+        neighbor, scan_cell = (1, 64, 0), (7, 64, 0)
+        for gen_before, cur_gen, action_delta in (
+            (0, 3, 1), (0, 0, 1), (0, -1, 1), (0, 2, 0), (0, 2, 2), (1, 2, 1),
+        ):
+            with self.subTest(gen_before=gen_before, cur_gen=cur_gen, action_delta=action_delta):
+                cache, client = VoxelCache(clock=_FakeClock()), _FakeClient()
+                cache.get_block(client, neighbor)
+                cache.ingest_find_blocks({"blocks": [{"name": "air", "pos": scan_cell}]})
+                client._block_cache_gen = cur_gen
+                client.blocks.update({neighbor: {"name": "stone"}, scan_cell: {"name": "gravel"}})
+                cache.note_local_mutation(
+                    client, (0, 64, 0), gen_before=gen_before,
+                    ex=SimpleNamespace(n_actions=10 + action_delta), actions_before=10,
+                )
+                self.assertEqual(cache.get_block(client, neighbor)["name"], "stone")
+                self.assertEqual(cache.get_block(client, scan_cell)["name"], "gravel")
+
+    def test_low_rtt_batch_ray_and_observe_block_share_cache(self):
+        client = _BatchClient()
+        ex = SimpleNamespace(client=client, state=State())
+        start, end = (0.5, 64.5, 0.5), (3.5, 64.5, 0.5)
+        self.assertEqual(observe_block(ex, (0, 64, 0))["name"], "air")
+        self.assertTrue(ray_clear_to_point(ex, start, end))
+        self.assertTrue(ray_clear_to_point(ex, start, end))
+        self.assertEqual(observe_block(ex, (2, 64, 0))["name"], "air")
+        self.assertEqual(client.batches, [((1, 64, 0), (2, 64, 0))])
+        self.assertEqual(client.calls, [[0, 64, 0], [1, 64, 0], [2, 64, 0]])
+
+    def test_low_rtt_single_ray_reads_are_shared_with_observe_block(self):
+        client = _FakeClient()
+        ex = SimpleNamespace(client=client, state=State())
+        start, end = (0.5, 64.5, 0.5), (1.5, 64.5, 0.5)
+        self.assertTrue(ray_clear_to_point(ex, start, end))
+        self.assertEqual(observe_block(ex, (0, 64, 0))["name"], "air")
+        self.assertEqual(client.calls, [[0, 64, 0]])
+
+    def test_observe_block_and_waterlogged_check_do_not_use_partial_scan_rows(self):
+        client, state = _FakeClient(), State()
+        ex = SimpleNamespace(client=client, state=state)
+        cache = voxel_cache_for(state)
+        cell = (0, 64, 0)
+        client.blocks[cell] = {"name": "oak_slab", "properties": {"waterlogged": True}, "diggable": True}
+        cache.ingest_find_blocks({"blocks": {"oak_slab": {"nearest": cell}}}, client=client)
+
+        self.assertFalse(ray_clear_to_point(ex, (0.5, 64.5, 0.5), (1.5, 64.5, 0.5),
+                                            passable={"oak_slab"}, reject_waterlogged=True))
+        self.assertTrue(observe_block(ex, cell)["diggable"])
+        self.assertEqual(client.calls, [list(cell)])
+
+    def test_observe_block_does_not_cache_unknown_or_swallow_unrelated_errors(self):
+        client = _FakeClient()
+        ex = SimpleNamespace(client=client, state=State())
+        cell = (0, 64, 0)
+        client.get_block = Mock(side_effect=[
+            ApiError("not_ready"), ApiError("not_loaded"), {}, {"name": "stone"}, ApiError("bad_args"),
+        ])
+        for _ in range(3):
+            self.assertEqual(observe_block(ex, cell), {})
+        self.assertEqual(observe_block(ex, cell), {"name": "stone"})
+        self.assertEqual(observe_block(ex, cell), {"name": "stone"})
+        with self.assertRaises(ApiError) as caught:
+            observe_block(ex, (1, 64, 0))
+        self.assertEqual(caught.exception.code, "bad_args")
+        self.assertEqual(client.get_block.call_count, 5)
+
+    def test_ray_and_observe_block_ignore_implicit_mock_state(self):
+        client = _FakeClient()
+        ex = Mock(client=client)
+        start, end = (0.5, 64.5, 0.5), (1.5, 64.5, 0.5)
+        self.assertTrue(ray_clear_to_point(ex, start, end))
+        client.blocks[(0, 64, 0)] = {"name": "stone"}
+        self.assertEqual(observe_block(ex, (0, 64, 0))["name"], "stone")
+        self.assertFalse(ray_clear_to_point(ex, start, end))
+
+    def test_water_plug_invalidates_fluid_radius_before_yielding(self):
+        class World(GridWorld):
+            def place(self, *args, **kwargs):
+                try:
+                    return super().place(*args, **kwargs)
+                finally:
+                    self.invalidate_block_cache()  # Client-side bump in addition to Executor.act.
+
+        target, flooded, far = (1, 63, 0), (3, 63, 0), (4, 63, 0)
+        world = World(blocks={target: "water", (1, 62, 0): "stone", flooded: "water"},
+                      items={"cobblestone": 1})
+        ex, state = world.session()
+        for pos in (target, flooded, far):
+            observe_block(ex, pos)
+
+        def flow():
+            for step in plug_or_detour_water(ex, state, (0, 64, 0), (1, 0)):
+                # Model a fluid update at radius two. The watchpoint outside that radius stays cached.
+                world.blocks.pop(flooded)
+                self.assertEqual(observe_block(ex, target)["name"], "cobblestone")
+                self.assertEqual(observe_block(ex, flooded)["name"], "air")
+                self.assertEqual(voxel_cache_for(state).stats()["hits"], 0)
+                self.assertEqual(observe_block(ex, far)["name"], "air")
+                self.assertEqual(voxel_cache_for(state).stats()["hits"], 1)
+                yield step
+
+        self.assertEqual(len(drive(flow(), ex)), 1)
+
 
     def test_unreachable_blacklist_and_clear_if_moved(self) -> None:
         clock = _FakeClock(500.0)

@@ -10,7 +10,7 @@ from ..runtime import Executor, Replan, State
 from .base import failure, rec
 from .items import AIR, PICKAXE_ORDER, STONE_OR_BETTER_PICKS, bare, block_name
 from .sightline import DIG_EYE_REACH
-from .voxel_cache import client_get_blocks_batch, has_batch_get_blocks, voxel_cache_for
+from .voxel_cache import client_get_blocks_batch, has_batch_get_blocks, track_local_mutation
 
 PEEL_SURFACE = frozenset(("grass_block", "dirt", "coarse_dirt", "podzol", "leaf_litter"))
 SOLID_SUPPORT = frozenset((
@@ -120,7 +120,8 @@ def mine_step(ex: Executor, state: State, pos: Sequence[int], *,
             raise MineStepUnsafe("cut", "探矿阶梯目标方块变化，停止挖掘以保留支撑")
         try:
             # 阶梯开凿非矿石填充块不启用 collect，防止服务端寻路捡圆石把角色提前拉进半挖坑位
-            result = ex.dig(target, collect=name.endswith("_ore"))
+            with track_local_mutation(ex, state, target, dimension=str(current.get("dimension") or "overworld")):
+                result = ex.dig(target, collect=name.endswith("_ore"))
         except Replan as exc:
             code, _ = failure(exc)
             after_err = state.refresh_status(ex.client, max_age_s=0)
@@ -131,7 +132,6 @@ def mine_step(ex: Executor, state: State, pos: Sequence[int], *,
                     and _same_world(start, after_err)):
                 raise MineStepUnsafe("cut", f"探矿阶梯开凿 {target} 返回 {code}，改试其他方向") from exc
             raise
-        voxel_cache_for(state).invalidate(target, dimension=str(start.get("dimension") or "overworld"))
         yield rec("dig", result, pos=target)
         after_dig_status = state.refresh_status(ex.client, max_age_s=0)
         state.refresh_inventory(ex.client)

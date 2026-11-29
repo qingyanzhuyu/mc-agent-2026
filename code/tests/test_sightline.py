@@ -87,13 +87,14 @@ class SightlineGeometryTests(unittest.TestCase):
 class SightlineRaycastTests(unittest.TestCase):
     def test_clear_sightline_over_single_low_block_vs_blocked_by_head_wall(self):
         # 站立眼高 65.62 可越过 (1, 64, 0) 的 1 格矮块看到 (2, 64, 0)
-        world = GridWorld(pos=(0.5, 64.0, 0.5), blocks={(1, 64, 0): "stone", (2, 64, 0): "iron_ore"})
+        world = GridWorld(pos=(0.5, 64.0, 0.5), blocks={(1, 64, 0): "stone", (2, 64, 0): "iron_ore"},
+                          items={"stone": 1})
         ex, state = world.session()
         self.assertTrue(can_see_block(ex, state.st, [2, 64, 0]))
         self.assertTrue(can_reach_block(ex, state.st, [2, 64, 0]))
 
         # 再加 (1, 65, 0) 形成 2 格实心石墙后，视线被完全阻断
-        world.blocks[(1, 65, 0)] = "stone"
+        ex.place("stone", pos=[1, 65, 0])
         self.assertFalse(can_see_block(ex, state.st, [2, 64, 0]))
         self.assertFalse(can_reach_block(ex, state.st, [2, 64, 0]))
 

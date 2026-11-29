@@ -104,7 +104,11 @@ def _safe_excavation(ex, origin: Cell, cuts, protected, *, landing: Cell | None 
             probe.append(_above(cut, 1))
             probe.extend((cx + dx, cy + dy, cz + dz) for dx, dy, dz in _FACES)
         batch = client_get_blocks_batch(ex.client, probe)
-    read_blk = (lambda cell: batch[cell] if cell in batch else _block(ex, cell)) if batch else (lambda cell: _block(ex, cell))
+
+    def read_blk(cell):
+        # A fresh cut can expose previously unseen fluid; old air nearby is not evidence.
+        return batch[cell] if cell in batch else _block(ex, cell, force=True)
+
     for cell in {origin, *protected[-2:]}:
         if not (_dry_name(read_blk(_above(cell, -1))) in _STABLE
                 and all(_dry_name(read_blk(_above(cell, dy))) in AIR for dy in (0, 1))):

@@ -21,8 +21,8 @@ _CARDINALS = ((1, 0), (-1, 0), (0, 1), (0, -1))
 _SUPPORT = SOLID_SUPPORT | set(PLACEABLE_BLOCKS) | {"bedrock", "obsidian", "blackstone"}
 
 
-def _observe(ex, pos):
-    return observe_block(ex, list(pos))
+def _observe(ex, pos, *, force=False):
+    return observe_block(ex, list(pos), force=force)
 
 
 def _lava_source(block):
@@ -34,10 +34,10 @@ def _lava_source(block):
     return name == "lava" and str(level) == "0"
 
 
-def _dry_stance(ex, cell):
+def _dry_stance(ex, cell, *, force=False):
     x, y, z = cell
-    return (bare(_observe(ex, (x, y - 1, z)).get("name")) in _SUPPORT
-            and all(bare(_observe(ex, (x, y + dy, z)).get("name")) in AIR for dy in (0, 1)))
+    return (bare(_observe(ex, (x, y - 1, z), force=force).get("name")) in _SUPPORT
+            and all(bare(_observe(ex, (x, y + dy, z), force=force).get("name")) in AIR for dy in (0, 1)))
 
 
 def _grounded_cell(ex, status):
@@ -50,15 +50,15 @@ def _grounded_cell(ex, status):
     return cell
 
 
-def _approach_safe(ex, source, stance, direction):
+def _approach_safe(ex, source, stance, direction, *, force=False):
     """The source stays two cells away with one observed dry retreat cell and unobstructed §4.4 sightline."""
     dx, dz = direction
     x, y, z = stance
-    if y > source[1] and bare(_observe(ex, (source[0], source[1] + 1, source[2])).get("name")) not in AIR:
+    if y > source[1] and bare(_observe(ex, (source[0], source[1] + 1, source[2]), force=force).get("name")) not in AIR:
         return False
-    return (_dry_stance(ex, stance)
-            and _dry_stance(ex, (x + dx, y, z + dz))
-            and all(bare(_observe(ex, (x - dx, y + dy, z - dz)).get("name")) in AIR
+    return (_dry_stance(ex, stance, force=force)
+            and _dry_stance(ex, (x + dx, y, z + dz), force=force)
+            and all(bare(_observe(ex, (x - dx, y + dy, z - dz), force=force).get("name")) in AIR
                     for dy in (0, 1))
             and _lava_source(_observe(ex, source)))
 
@@ -142,9 +142,10 @@ class FillLavaBucket(Skill):
         status = state.refresh_status(ex.client, max_age_s=0)
         if status.get("dimension") != scan["dimension"] or _grounded_cell(ex, status) != stance:
             raise Replan("未到达预先核对的岩浆装桶站位")
-        if not _lava_source(_observe(ex, source)):
+        # Fluid can change while moving even though the client generation did not advance.
+        if not _lava_source(_observe(ex, source, force=True)):
             raise _blocked("lava_source")
-        if not _approach_safe(ex, source, stance, direction):
+        if not _approach_safe(ex, source, stance, direction, force=True):
             raise _blocked("safe_lava_access")
         state.invalidate_inventory()
         state.refresh_inventory(ex.client)

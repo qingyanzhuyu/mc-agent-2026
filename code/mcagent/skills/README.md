@@ -100,6 +100,8 @@ assert [s["op"] for s in steps] == ["equip", "dig"]
 只读端点还可能抛 `ApiError`，执行器保留底层 `Fatal` 和抢占语义。
 端点章节出自 [比赛 API v1.3.11](../../../docs/99-原始记录/api-spec-v1.3.11.md)。
 
+方块观察与视线共用按 `State` 和维度隔离的 `VoxelCache`，不以 RTT 为启用条件。矿井挖放只有在 `Client` 世代和动作计数能归因到单次动作时才做局部失效：目标格、疑似坠落纵列及已知流体邻域。无法归因时丢弃旧缓存。`find_blocks` 结果不是完整的 `/get_block` 快照；需要完整属性或复核新涌入的流体时，分别要求完整快照或强制复读。
+
 | 模块及签名 | 前置、返回与后验 | 失败 | 端点、规范与待实测 |
 |---|---|---|---|
 | `sightline.eye_pos(source, *, sneaking=None)`、`block_center(pos)`、`eye_to_block_dist(source, block_pos, ...)`、`eye_to_aabb_dist(source, block_pos, ...)`、`eye_to_point_dist(source, target_point, ...)`、`voxel_line_cells(start, end)`、`ray_clear_to_point(...)`、`can_see_block(ex, source, block_pos, ...)`、`can_reach_block(ex, source, block_pos, *, reach=DIG_EYE_REACH, ...)` | 统一将 `/status.pos` 脚底坐标换算为站立/潜行眼睛坐标（`EYE_HEIGHT_STANDING=1.62`、`EYE_HEIGHT_SNEAKING=1.27`），将整数角点换算为方块中心 `(bx+0.5, by+0.5, bz+0.5)`；导出触达常量 `DIG_EYE_REACH=4.5`、`API_DIG_EYE_REACH=5.0`、`STATION_EYE_REACH=3.5`、`ENTITY_EYE_REACH=4.0`，并提供两段式零请求眼距粗筛 + 3D 体素视线遮挡复核（单次调用内缓存 `get_block`，拦截对角双石夹缝） | R 坐标缺失、布尔值或非有限数。`not_loaded` / `not_ready` 视为不可穿透；上送其余 `ApiError` | 纯计算或 `/get_block` §3.1、§3.3–3.4、§4.2、§8 1.3.10 ①。不发阻塞动作 |
@@ -120,7 +122,7 @@ assert [s["op"] for s in steps] == ["equip", "dig"]
 | `windows.select_window_option(ex, state, target, option, *, times=1, verify)` | 一次 `select`，重读窗口和背包。调用方必须提供最终后验 `verify(before_view, after_view, state)`。返回 `{receipt,view}` | R 次数非法、选项拒绝或后验不足 | `/window/view /window/act /inventory` §4.9、§3.2 |
 | `windows.take_container_item(ex, state, target, section, item, count, *, view=None)` 与 `is_storage_window(view, expected_block=None)` | 识别 `generic_9x3` 等存储容器窗口与 `target` 方块名；从分区取物时兼容部分入包 `inventory_full: true`（`output` 除外），返回 `{receipt,view,count,inventory_full}` | R 数量、视图不足，或零可放返回 `inventory_full`（物品留原处） | `/window/view /window/act /inventory` §4.9、§5、§8 1.3.11 ① |
 | `windows.window_section(view, section)` 与 `window_amount(view, section, item, *, slot=None)` | 纯读取，分别返回槽位列表及匹配物品数量。指定槽位只计有对应整数 `slot` 的条目 | 视图由调用者预先校验 | 无。按 §4.9 快照结构读取 |
-| `observations.observe_block(ex, pos)` | 按现场坐标读取方块快照，`not_loaded` 或 `not_ready` 返回 `{}` | 上送其余 `ApiError` | `/get_block` §3.4、§5 |
+| `observations.observe_block(ex, pos, *, require_snapshot=True, force=False)` | 默认只复用完整的 `/get_block` 快照；`force=True` 跳过 `State` 缓存复读。`not_loaded` 或 `not_ready` 返回 `{}`，不缓存空结果 | 上送其余 `ApiError` | `/get_block` §3.4、§5 |
 | `observations.refresh_inventory(ex, state)` | 强制刷新背包并返回快照，供材料和事后对账 | `not_ready` 转瞬态 R；上送其余 `ApiError` | `/inventory` §3.2、§5 |
 | `observations.completed_advancements(ex, *, require_ready=True)` | 返回可见、明确完成的进度 ID 集合，返回值去掉 `minecraft:` 前缀。默认要求 `ready=True`，未就绪返回空 | 上送 `not_ready` 以外的 `ApiError` | `/advancements` §3.7。进度传播延迟与 `ready` 时序待实测 |
 | `furnace.inspect_furnace(ex, target)` | 读取一次普通炉窗口，返回含 `sections` 的快照 | R 非普通炉或视图字段不可用 | `/window/view` §4.9。待测燃烧负载时序 |

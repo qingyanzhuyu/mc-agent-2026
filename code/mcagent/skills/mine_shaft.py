@@ -21,7 +21,7 @@ from .ore_ledger import (
     record_ore_observations,
 )
 from .sightline import DIG_EYE_REACH, block_cell, can_reach_block, eye_to_block_dist
-from .voxel_cache import client_get_blocks_batch, has_batch_get_blocks, voxel_cache_for
+from .voxel_cache import client_get_blocks_batch, has_batch_get_blocks, track_local_mutation, voxel_cache_for
 from .world_memo import memo_for
 
 Cell = tuple[int, int, int]
@@ -80,12 +80,12 @@ def _dig_and_record(
     ex: Executor, state: State, pos: list[int], *, collect: bool, dim: str, **rec_fields: Any,
 ) -> Generator[dict, None, bool]:
     try:
-        res = ex.dig(pos, collect=collect)
+        with track_local_mutation(ex, state, pos, dimension=dim):
+            res = ex.dig(pos, collect=collect)
     except Replan as err:
         if not _is_preemption(err) and failure(err)[0] in _DIG_FAIL_CODES:
             return False
         raise
-    voxel_cache_for(state).invalidate(pos, dimension=dim)
     yield rec("dig", res, pos=pos, **rec_fields)
     state.refresh_inventory(ex.client)
     return True
@@ -346,12 +346,12 @@ def plug_cave_breach(
         return False
     dim = str(st.get("dimension") or "overworld")
     try:
-        res = ex.place(plug_blk, pos=list(cell), stop_on=("death",))
+        with track_local_mutation(ex, state, cell, kind="place", dimension=dim):
+            res = ex.place(plug_blk, pos=list(cell), stop_on=("death",))
     except Replan as err:
         if _is_preemption(err):
             raise
         return False
-    voxel_cache_for(state).invalidate(list(cell), dimension=dim)
     yield rec("place", res, item=plug_blk, pos=list(cell), reason="plug_cave_breach")
     state.refresh_inventory(ex.client)
     return True
@@ -478,12 +478,12 @@ def plug_or_detour_water(
             if eye_to_block_dist(stance, wpos) > PLACE_EYE_REACH:
                 continue
             try:
-                res = ex.place(blk, pos=wpos)
+                with track_local_mutation(ex, state, wpos, kind="fluid", dimension=dim):
+                    res = ex.place(blk, pos=wpos)
             except Replan as err:
                 if _is_preemption(err):
                     raise
                 break
-            voxel_cache_for(state).invalidate(wpos, dimension=dim)
             yield rec("place", res, item=blk, pos=wpos, reason="plug_water")
             state.refresh_inventory(ex.client)
             if safe_mine_column(ex, fwd_col, solid=solid):
@@ -850,12 +850,12 @@ def seal_shaft_entrance(
         if cell in (cur_now, (cur_now[0], cur_now[1] + 1, cur_now[2])) or eye_to_block_dist(stance_now, cell) > DIG_EYE_REACH:
             break
         try:
-            res = ex.place(plug_blk, pos=list(cell), stop_on=("death",))
+            with track_local_mutation(ex, state, cell, kind="place", dimension=str(st_now.get("dimension") or dim)):
+                res = ex.place(plug_blk, pos=list(cell), stop_on=("death",))
         except Replan as err:
             if _is_preemption(err):
                 raise
             break
-        voxel_cache_for(state).invalidate(list(cell), dimension=dim)
         yield rec("place", res, item=plug_blk, pos=list(cell), reason="seal_shaft_entrance")
         state.refresh_inventory(ex.client)
         placed_cells.append(list(cell))
@@ -888,7 +888,6 @@ def unseal_shaft_entrance(
         if bname in AIR:
             continue
         st, cur = _cur_cell(ex, state)
-        dim = str(st.get("dimension") or dimension)
         stance = st if st.get("pos") is not None else state.pos
         if eye_to_block_dist(stance, cell) > DIG_EYE_REACH:
             move_pos = (
@@ -915,14 +914,14 @@ def unseal_shaft_entrance(
         if bname not in ("dirt", "grass_block", "coarse_dirt") and (pick := best_pickaxe(state)) is not None:
             yield from prepare_mining_pick(ex, state, allowed=frozenset({pick}))
         try:
-            res = ex.dig(list(cell), collect=False)
+            with track_local_mutation(ex, state, cell, dimension=str(st.get("dimension") or dimension)):
+                res = ex.dig(list(cell), collect=False)
         except Replan as err:
             if _is_preemption(err):
                 raise
             yield rec("dig", pos=list(cell), error_code=failure(err)[0], reason="unseal_shaft_entrance")
             remaining.append(list(cell))
             continue
-        voxel_cache_for(state).invalidate(list(cell), dimension=dim)
         yield rec("dig", res, pos=list(cell), reason="unseal_shaft_entrance")
         state.refresh_inventory(ex.client)
         if block_name(ex, list(cell)) in AIR:

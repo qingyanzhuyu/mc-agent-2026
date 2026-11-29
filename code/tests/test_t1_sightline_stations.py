@@ -85,13 +85,14 @@ class T1SightlineStationsTests(unittest.TestCase):
         wet_world = GridWorld(
             pos=(0.5, 64.0, 0.5),
             blocks={(1, 64, 0): "water", (1, 65, 0): "water", (2, 64, 0): "obsidian"},
+            items={"stone": 2},
         )
         wet_ex, _ = wet_world.session()
         self.assertFalse(_line_clear(wet_ex, sneaking, (2, 64, 0), wet=False))
         self.assertTrue(_line_clear(wet_ex, sneaking, (2, 64, 0), wet=True))
 
-        wet_world.blocks[(1, 64, 0)] = "stone"
-        wet_world.blocks[(1, 65, 0)] = "stone"
+        wet_ex.place("stone", pos=[1, 64, 0])
+        wet_ex.place("stone", pos=[1, 65, 0])
         self.assertFalse(_line_clear(wet_ex, sneaking, (2, 64, 0), wet=True))
 
         pinch_world = GridWorld(

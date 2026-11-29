@@ -29,6 +29,7 @@ class GridWorld:
         self.items: dict[str, int] = dict(items or {})
         #: 每个发到"服务端"的调用：(方法名, 参数字典)
         self.calls: list[tuple[str, dict]] = []
+        self._block_cache_gen = 0
 
     def session(self) -> tuple["CountingExecutor", State]:
         """配好的 (执行器, 状态)，状态和背包已读过一次。"""
@@ -50,6 +51,10 @@ class GridWorld:
 
     def get_block(self, pos) -> dict:
         return {"name": self.blocks.get(tuple(pos), "air")}
+
+    def invalidate_block_cache(self) -> None:
+        # Executor calls this after world actions, just as it does with Client.
+        self._block_cache_gen += 1
 
     # ---- 动作
     def _need(self, item: str) -> None:
