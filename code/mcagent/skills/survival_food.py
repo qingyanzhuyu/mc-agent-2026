@@ -245,6 +245,8 @@ def _find_or_place_stations(
                     yield from place_block(ex, state, item, cand)
                 except Replan as exc:
                     code, _ = failure(exc)
+                    if code == "interrupted":
+                        raise
                     yield rec("place", item=item, pos=list(cand), error_code=code)
                     continue
                 memo.record_station(item, cand, dimension=dim)
@@ -434,7 +436,8 @@ class GatherFood(Skill):
                     ex, state, win, pos, dimension=dim, newly_placed=True, furnace_emptied=True,
                 )
             return
-        if is_night_shelter_window(state.refresh_status(ex.client, max_age_s=0)) and not self._made_progress(state):
+        if (self.args["hunt"] and is_night_shelter_window(state.refresh_status(ex.client, max_age_s=0))
+                and not self._made_progress(state)):
             raise EnvBlocked("附近未找到可用熔炉或烟熏炉以烹煮食物", missing_predicate="station_ready:furnace",
                              searched_volume="半径 16 格熔炉或烟熏炉", wake_on="chunk_moved")
 
@@ -621,11 +624,16 @@ class GatherFood(Skill):
             )
             if not self._loaded_furnace:
                 _refresh_inv(ex, state)
-            return
-        yield from self._cook_food(ex, state)
+        else:
+            yield from self._cook_food(ex, state)
         if not self.args["hunt"]:
-            if self._lease_pickup_failure and not self._made_progress(state):
-                raise Replan(self._lease_pickup_failure)
+            if not self._made_progress(state):
+                raise EnvBlocked(
+                    self._lease_pickup_failure or "未能装炉烹煮食物或取回熟食",
+                    missing_predicate="station_ready:furnace",
+                    searched_volume="半径 16 格熔炉或烟熏炉、已知工作站与就绪租约",
+                    wake_on="chunk_moved",
+                )
             return
         st, target_restore = state.refresh_status(ex.client, max_age_s=0), self.args["target_restore"]
         if not is_night_shelter_window(st) and self._current_restore(state) < target_restore:

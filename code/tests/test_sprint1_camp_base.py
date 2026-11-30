@@ -791,6 +791,23 @@ class ManageCampChestSkillTests(unittest.TestCase):
         self.assertEqual(world_b.blocks.get(tuple(camp_b["chest"])), "chest")
         self.assertEqual(world_b.blocks.get(tuple(camp_b["crafting_table"])), "crafting_table")
 
+    def test_setup_only_clears_ground_cover_at_table_and_chest_cells(self):
+        floor = self._flat_floor(-2, 2, -2, 2)
+        cover = {(x, y + 1, z): "short_grass" for x, y, z in floor}
+        world = CampGridWorld(blocks={**floor, **cover}, items={"oak_log": 3})
+        ex, state = world.session()
+
+        steps = drive(make("manage_camp_chest", {"mode": "setup"}), ex, state)
+
+        changes = [s for s in steps if s["op"] in ("dig", "place")]
+        self.assertEqual([s["op"] for s in changes], ["dig", "place", "dig", "place"])
+        self.assertEqual(changes[0]["pos"], changes[1]["pos"])
+        self.assertEqual(changes[2]["pos"], changes[3]["pos"])
+        camp = memo_for(state).get_camp()
+        self.assertEqual(world.blocks[tuple(camp["crafting_table"])], "crafting_table")
+        self.assertEqual(world.blocks[tuple(camp["chest"])], "chest")
+        self.assertEqual(sum(block == "short_grass" for block in world.blocks.values()), len(cover) - 2)
+
     def test_setup_suspends_when_fresh_inventory_lacks_eight_planks(self):
         world = CampGridWorld(items={"oak_planks": 8, "crafting_table": 1})
         ex, state = world.session()

@@ -93,6 +93,57 @@ class FieldTests(unittest.TestCase):
         with self.assertRaisesRegex(Replan, "放置后"):
             drive(place_block(ex, state, "obsidian", [1, 64, 0]), ex)
 
+    def test_place_requires_observed_air_after_digging_cover(self):
+        spot = (1, 64, 0)
+        world = ScriptedWorld(blocks={spot: "leaf_litter"}, items={"furnace": 1})
+        world.queue("dig", {"dug": "leaf_litter"})  # Receipt without a world change.
+        ex, state = world.session()
+
+        with self.assertRaisesRegex(Replan, "空位未确认"):
+            drive(place_block(ex, state, "furnace", spot), ex)
+
+        self.assertEqual(ex.acts, ["dig"])
+        self.assertEqual(world.items["furnace"], 1)
+
+    def test_place_does_not_dig_liquid_or_undiggable_cover(self):
+        for block in (
+            {"name": "water"},
+            {"name": "leaf_litter", "diggable": False},
+            {"name": "glow_lichen", "properties": {"waterlogged": "true"}},
+        ):
+            with self.subTest(block=block):
+                world = ScriptedWorld(items={"furnace": 1})
+                world.queue("get_block", block)
+                ex, state = world.session()
+                with self.assertRaisesRegex(Replan, "空位未确认"):
+                    drive(place_block(ex, state, "furnace", (1, 64, 0)), ex)
+                self.assertEqual(ex.acts, [])
+
+    def test_place_does_not_dig_a_solid_block_in_place_of_cached_cover(self):
+        spot = (1, 64, 0)
+        world = ScriptedWorld(blocks={spot: "leaf_litter"}, items={"furnace": 1})
+        ex, state = world.session()
+        observe_block(ex, spot)
+        world.blocks[spot] = "stone"
+
+        with self.assertRaisesRegex(Replan, "空位未确认"):
+            drive(place_block(ex, state, "furnace", spot), ex)
+
+        self.assertEqual(ex.acts, [])
+        self.assertEqual(world.blocks[spot], "stone")
+
+    def test_place_does_not_dig_cover_behind_a_wall(self):
+        spot = (2, 64, 0)
+        wall = {(1, y, 0): "stone" for y in (64, 65, 66)}
+        world = ScriptedWorld(blocks={**wall, spot: "leaf_litter"}, items={"furnace": 1})
+        ex, state = world.session()
+
+        with self.assertRaises(Replan):
+            drive(place_block(ex, state, "furnace", spot), ex)
+
+        self.assertEqual(ex.acts, [])
+        self.assertEqual(world.blocks[spot], "leaf_litter")
+
     def test_mine_block_batch_supports_five_block_reach_diagonal_walk_and_dig_unconfirmed(self):
         first = (3, 62, 2)   # eye dist ~4.77 <= 5.0
         second = (2, 62, 1)  # diagonal below

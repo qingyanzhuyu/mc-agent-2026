@@ -456,6 +456,20 @@ class SmeltIronTests(unittest.TestCase):
         self.assertEqual(state.count("iron_ingot"), 1)
         self.assertFalse(any(c[0] == "dig" for c in world.calls))
 
+    def test_smelts_with_held_furnace_when_adjacent_floor_is_covered(self):
+        cover = {(dx, 64, dz): "leaf_litter" for dx, dz in ((1, 0), (-1, 0), (0, 1), (0, -1))}
+        world = IronWorld(
+            items={"raw_iron": 1, "coal": 1, "furnace": 1},
+            blocks=cover,
+            views=[view(), view(output=1), view()],
+        )
+
+        steps, _, state = self.run_skill(world, count=1)
+
+        self.assertEqual([s["op"] for s in steps[:2]], ["dig", "place"])
+        self.assertEqual(steps[0]["pos"], steps[1]["pos"])
+        self.assertEqual(state.count("iron_ingot"), 1)
+
     def test_partial_ore_supply_finishes_available(self):
         world = IronWorld(blocks={(2, 64, 0): "deepslate_iron_ore"},
                           views=[view(), view(output=1), view()])

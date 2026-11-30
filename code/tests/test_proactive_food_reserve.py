@@ -149,8 +149,8 @@ class TestProactiveFoodReserve(unittest.TestCase):
         smelt_choice = PlanDecision(make("smelt_iron", {"count": 4}), "rule", "test smelt_iron")
         self.assertEqual(cp._apply_pre_mine_food_gate(st_lease, smelt_choice).skill.name, "smelt_iron")
 
-    def test_cook_only_and_ready_lease_dispatch_never_hunt_and_full_two_day_blocks_redisp(self):
-        # 1) Policy dispatches hunt=False when cooking camp raw meat or retrieving ready food lease
+    def test_cook_only_dispatch_and_full_two_day_blocks_redispatch(self):
+        # 1) Policy dispatches hunt=False when cooking camp raw meat
         rp = RulePlanner(min_verified="offline")
         st_raw = State(RuntimeConfig())
         st_raw.set_status({"pos": [0.5, 64.0, 0.5], "dimension": "overworld", "ready": True, "alive": True, "health": 20.0, "food": 20.0, "is_day": True, "nearest_hostile": None})
@@ -179,15 +179,35 @@ class TestProactiveFoodReserve(unittest.TestCase):
         self.assertTrue(errs)
         self.assertTrue(make("gather_food", {"target_restore": 64, "cook": True}).can_start(st_fed))
 
-        # 4) hunt=False never attacks nearby animals even if inventory_food_restore < target_restore
-        w_nohunt = _ForageFoodWorld(
-            items={"stone_sword": 1},
+    def test_cook_only_no_progress_blocks_redispatch_until_chunk_changes_without_hunting(self):
+        planner = RulePlanner(min_verified="offline")
+        world = _ForageFoodWorld(
+            items={"stone_sword": 1, "cooked_beef": 2, "beef": 2, "coal": 1, "furnace": 1},
+            blocks={(0, 63, 0): "stone"},
             entities=[{"id": 401, "type": "animal", "name": "cow", "pos": [2.5, 64.0, 0.5], "health": 10, "alive": True}],
         )
-        ex, st_nh = w_nohunt.session()
-        skill_nh = make("gather_food", {"target_restore": 32, "cook": True, "hunt": False})
-        drive(skill_nh, ex, st_nh)
-        self.assertTrue(w_nohunt.entities[0]["alive"])
+        ex, state = world.session()
+        decision = planner.choose_proactive_survival(state)
+        self.assertEqual(decision.skill.name, "gather_food")
+        self.assertFalse(decision.skill.args["hunt"])
+
+        with self.assertRaises(EnvBlocked) as blocked:
+            drive(decision.skill, ex, state)
+
+        self.assertNotIn("attack", ex.acts)
+        self.assertTrue(world.entities[0]["alive"])
+        self.assertEqual(blocked.exception.missing_predicate, "station_ready:furnace")
+        self.assertEqual(blocked.exception.wake_on, "chunk_moved")
+        planner.record_environment_block(decision.skill, blocked.exception, state)
+        state.set_status({**state.snapshot(), "pos": [15.5, 64.0, 0.5]})
+        planner.refresh_environment_blocks(state)
+        self.assertIsNone(planner.choose_proactive_survival(state))
+
+        state.set_status({**state.snapshot(), "pos": [16.5, 64.0, 0.5]})
+        planner.refresh_environment_blocks(state)
+        resumed = planner.choose_proactive_survival(state)
+        self.assertEqual(resumed.skill.name, "gather_food")
+        self.assertFalse(resumed.skill.args["hunt"])
 
     def test_prompts_and_summaries_surface_two_day_food_threshold(self):
         st_fed = State(RuntimeConfig())

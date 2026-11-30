@@ -10,6 +10,7 @@ from mcagent.client import ApiError
 from mcagent.runtime import EnvBlocked
 from mcagent.skills import REGISTRY, contract_errors, make
 from mcagent.skills.base import FORBIDDEN_PARAMS
+from mcagent.skills.furnace_lease import lease_book_for
 from mcagent.skills.items import bare
 from mcagent.skills.survival_food import (
     COOKED_FOODS,
@@ -744,6 +745,38 @@ class TestFurnaceCooking(unittest.TestCase):
         self.assertEqual(world.items.get("cooked_beef", 0), 2)
         self.assertTrue(memo_for(state).has_station("furnace", dimension="overworld"))
         self.assertEqual(skill.verify_done(state), "")
+
+    def test_cook_only_places_held_furnace_on_leaf_litter_and_cooks(self):
+        world = FoodWorld(
+            items={"beef": 2, "coal": 1, "furnace": 1},
+            blocks={(x, 64, z): "minecraft:leaf_litter" for x in range(-1, 2) for z in range(-1, 2)},
+        )
+        ex, state = world.session()
+        skill = make("gather_food", {"target_restore": 16, "cook": True, "hunt": False})
+
+        with patch("time.sleep", return_value=None):
+            steps = drive(skill, ex, state)
+
+        self.assertEqual([s["op"] for s in steps[:2]], ["dig", "place"])
+        self.assertEqual(steps[0]["pos"], steps[1]["pos"])
+        self.assertEqual(state.count("cooked_beef"), 2)
+
+    def test_cook_only_blocks_if_ready_lease_yields_no_food_day_or_night(self):
+        pos = (2, 64, 0)
+        for day, time_of_day in ((True, 1000), (False, 15000)):
+            with self.subTest(day=day):
+                world = FoodWorld(blocks={pos: "furnace"}, is_day=day, time_of_day=time_of_day)
+                world.furnace["input"] = [{"name": "beef", "count": 1}]
+                ex, state = world.session()
+                lease_book_for(state).register_lease(pos, input_item="beef", count=1, ready_at=0, consumer="gather_food")
+                skill = make("gather_food", {"cook": True, "hunt": False})
+
+                with self.assertRaises(EnvBlocked) as blocked:
+                    drive(skill, ex, state)
+
+                self.assertEqual(blocked.exception.missing_predicate, "station_ready:furnace")
+                self.assertEqual(blocked.exception.wake_on, "chunk_moved")
+                self.assertIn("尚无可取成品", str(blocked.exception))
 
     def test_cooks_raw_meat_in_smoker(self):
         class SmokerWorld(FoodWorld):

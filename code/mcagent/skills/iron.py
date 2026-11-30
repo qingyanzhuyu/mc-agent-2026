@@ -11,7 +11,7 @@ from weakref import WeakKeyDictionary
 
 from ..runtime import EnvBlocked, Replan, has_equipped_armor
 from .base import Param, Skill, _COOLDOWN, failure, rec
-from .field import collect_drops, move_local
+from .field import clear_placement_cover, collect_drops, is_placement_space, move_local
 from .furnace import collect_furnace, inspect_furnace, load_furnace
 from .furnace_lease import (
     EXTENDED_FUEL_BURNS, IRON_LEASE_PICKUP_LEAD_S, FurnaceLease, SMELTING_STATIONS,
@@ -1153,7 +1153,7 @@ class SmeltIron(Skill):
         dim = str(st.get("dimension") or dim)
         x, y, z = map(math.floor, state.pos)
         valid_supports = SOLID_SUPPORT | {f"{w}_planks" for w in WOODS}
-        # 先查平层与高一格台阶（适配 1x3 下行阶梯内转身往上一级台阶放炉），无需额外开凿。
+        # 先查平层与高一格台阶（可在下行阶梯转身放炉），只清理落点的地表覆盖物。
         if has_batch_get_blocks(ex.client):
             client_get_blocks_batch(
                 ex.client,
@@ -1169,10 +1169,13 @@ class SmeltIron(Skill):
                 support = bare(ex.client.get_block([pos[0], py - 1, pos[2]]).get("name"))
                 if support not in valid_supports:
                     continue
-                if bare(ex.client.get_block(pos).get("name")) not in AIR:
+                block = ex.client.get_block(pos)
+                if not is_placement_space(block):
                     continue
                 if bare(ex.client.get_block([pos[0], py + 1, pos[2]]).get("name")) not in AIR:
                     continue
+                if bare(block.get("name")) not in AIR:
+                    yield from clear_placement_cover(ex, state, pos, st)
                 yield rec("place", ex.place(station_item, pos=pos), item=station_item, pos=pos)
                 if bare(ex.client.get_block(pos).get("name")) != station_item:
                     raise Replan(f"放置后 get_block 在 {pos} 未确认熔炉")
