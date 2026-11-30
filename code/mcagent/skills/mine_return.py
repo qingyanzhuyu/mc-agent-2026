@@ -33,7 +33,7 @@ from .mine_shaft import unseal_shaft_entrance
 from .mining import SOLID_SUPPORT, MiningToolUnavailable, prepare_mining_pick
 from .recipes import RECIPES, _ingredient_items, craft_recipe
 from .sightline import DIG_EYE_REACH, STATION_EYE_REACH, block_cell, can_reach_block, eye_to_block_dist
-from .voxel_cache import client_get_blocks_batch, has_batch_get_blocks, voxel_cache_for
+from .voxel_cache import get_cached_blocks, has_batch_get_blocks, voxel_cache_for
 from .world_memo import ALL_LOG_BLOCKS, memo_for
 
 Cell = tuple[int, int, int]
@@ -116,7 +116,7 @@ def _ceiling_names(ex: Executor, pos: Sequence[float | int]) -> Generator[str, N
     cx, cy, cz = block_cell(pos)
     cells = [(cx, cy + dy, cz) for dy in range(2, 21)]
     if has_batch_get_blocks(ex.client):
-        snap = client_get_blocks_batch(ex.client, cells)
+        snap = get_cached_blocks(ex, cells)
         yield from (bare(snap[c].get("name")) for c in cells)
     else:
         yield from (_probe_name(ex, c) for c in cells)
@@ -632,22 +632,28 @@ def return_to_surface_from_mine(
     return st.get("alive") is not False and _at_surface(cur_final)
 
 
-def _find_adjacent_table_spot(ex: Executor, st: dict, cur: Sequence[float]) -> Optional[tuple[list[int], str]]:
-    x, y, z = block_cell(cur)
+def _find_adjacent_table_spot(ex: Executor, state: State, st: dict) -> Optional[tuple[list[int], str]]:
+    x, y, z = block_cell(st.get("pos") or state.pos)
     probe = [[x + dx, y + dy, z + dz] for dy in (-1, 0, 1) for dx, dz in ((1, 0), (-1, 0), (0, 1), (0, -1))]
     if has_batch_get_blocks(getattr(ex, "client", None)):
-        client_get_blocks_batch(ex.client, probe)
+        snap = get_cached_blocks(ex, probe, state=state, dimension=st.get("dimension"))
+    else:
+        snap = {}
+
+    def observed_name(cell: Cell) -> str:
+        return bare(snap[cell].get("name")) if snap.get(cell) else _probe_name(ex, cell)
+
     cover = None
     for dy in (0, 1):
         py = y + dy
         for dx, dz in ((1, 0), (-1, 0), (0, 1), (0, -1)):
             pos = [x + dx, py, z + dz]
-            spot = _probe_name(ex, pos)
+            spot = observed_name((pos[0], py, pos[2]))
             if spot not in _TABLE_OPEN_CELLS or (cover is not None and spot not in AIR):
                 continue
-            support = _probe_name(ex, (pos[0], py - 1, pos[2]))
+            support = observed_name((pos[0], py - 1, pos[2]))
             if support not in _VALID_TABLE_SUPPORTS and not any(
-                _probe_name(ex, (pos[0] + ox, py + oy, pos[2] + oz)) in _VALID_TABLE_SUPPORTS
+                observed_name((pos[0] + ox, py + oy, pos[2] + oz)) in _VALID_TABLE_SUPPORTS
                 for ox, oy, oz in _BLOCK_FACES if oy != -1
             ):
                 continue
@@ -663,7 +669,7 @@ def prepare_crafting_table_spot(
     ex: Executor, state: State, st: dict, *, clear_cover: bool = True,
 ) -> Generator[dict, None, Optional[list[int]]]:
     """优先选有支撑的空气格；只有地被时清理并复查，再把坐标交给放置方。"""
-    found = _find_adjacent_table_spot(ex, st, st.get("pos") or state.pos)
+    found = _find_adjacent_table_spot(ex, state, st)
     if found is None:
         return None
     pos, spot = found
