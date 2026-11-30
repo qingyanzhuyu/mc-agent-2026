@@ -8,7 +8,7 @@ from typing import Iterator, Optional
 from ..client import ApiError
 from ..runtime import EnvBlocked, Replan
 from .base import Param, Skill, failure, rec
-from .field import _drop_name, _standable_cell, collect_drops, place_block, scan_blocks, scan_entities
+from .field import _drop_name, _fresh_block, _standable_cell, collect_drops, place_block, scan_blocks, scan_entities
 from .food_forage import collect_fallen_apples, forage_surface_stride, harvest_shore_kelp
 from .furnace import collect_furnace, load_furnace
 from .furnace_lease import (
@@ -68,6 +68,7 @@ _HUNT_MAX_HOPS = 2
 _HUNT_REACQUIRE_DIST = 3.5
 _HUNT_MELEE_RANGE = 3.2  # /attack 的站桩近战距离。
 TWO_DAY_FOOD_RESTORE: int = 32
+COOK_ONLY_COOLDOWN_KEY = "survival:cook_food"
 FOOD_RESERVE_LOW_WATER: int = 14
 MAX_HUNT_ANIMALS_PER_RUN: int = 3
 
@@ -92,13 +93,8 @@ def _food_leases(state, *, ready_only: bool) -> Iterator[FurnaceLease]:
     leases = book.ready_leases(dimension=dim) if ready_only else book.active_leases(dimension=dim)
     if not leases:
         return
-    if ready_only and (shelter := shelter_at_stance(state, st)) is not None:
-        stations = shelter.get("work_stations", {})
-        for lease in leases:
-            if (lease.consumer == "gather_food" and lease.station_kind in _FOOD_STATIONS
-                    and lease.pos == tuple(stations.get(lease.station_kind, ()))):
-                yield lease
-        return
+    shelter = shelter_at_stance(state, st) if ready_only else None
+    stations = shelter.get("work_stations", {}) if shelter is not None else {}
     try:
         feet = point3(st.get("pos"))
     except Replan:
@@ -106,11 +102,16 @@ def _food_leases(state, *, ready_only: bool) -> Iterator[FurnaceLease]:
     stance = _cell(feet) if feet is not None else None
     cache = voxel_cache_for(state)
     for lease in leases:
-        if lease.expected_output not in COOKED_FOODS and lease.consumer != "gather_food":
-            continue
-        if ready_only and (feet is None or abs(feet[1] - lease.pos[1]) > _MAX_FOOD_LEASE_ELEVATION_DELTA
-                           or eye_to_block_dist(st, lease.pos) > _MAX_FOOD_LEASE_DIST):
-            continue
+        if shelter is not None:
+            if (lease.consumer != "gather_food" or lease.station_kind not in _FOOD_STATIONS
+                    or lease.pos != tuple(stations.get(lease.station_kind, ()))):
+                continue
+        else:
+            if lease.expected_output not in COOKED_FOODS and lease.consumer != "gather_food":
+                continue
+            if ready_only and (feet is None or abs(feet[1] - lease.pos[1]) > _MAX_FOOD_LEASE_ELEVATION_DELTA
+                               or eye_to_block_dist(st, lease.pos) > _MAX_FOOD_LEASE_DIST):
+                continue
         if not cache.is_unreachable("gather_food", lease.pos, dimension=dim, stance_cell=stance):
             yield lease
 
@@ -282,6 +283,10 @@ class GatherFood(Skill):
         super().__init__(**args)
         self._before_restore, self._before_effective, self._before_cooked, self._loaded_furnace = 0, 0, 0, False
         self._lease_pickup_failure = ""
+        self._lease_unreachable = False
+
+    def _fail_key(self) -> str:
+        return self.goal if self.args["hunt"] else COOK_ONLY_COOLDOWN_KEY
 
     def _current_restore(self, state) -> int:
         return effective_food_restore(state) if self.args["cook"] else inventory_food_restore(state)
@@ -324,33 +329,54 @@ class GatherFood(Skill):
         return ""
 
     def _made_progress(self, state) -> bool:
-        return (
+        if self._loaded_furnace or cooked_food_count(state) > self._before_cooked:
+            return True
+        return (not self.args["cook"] or self.args["hunt"]) and (
             inventory_food_restore(state) > self._before_restore
             or effective_food_restore(state) > self._before_effective
-            or cooked_food_count(state) > self._before_cooked
-            or self._loaded_furnace
         )
 
-    def _collect_food_leases(self, ex, state):
+    def _collect_food_leases(self, ex, state, *, local_status=None):
+        book = lease_book_for(state)
         for lease in _food_leases(state, ready_only=True):
-            if not (yield from _reach_block(ex, state, lease.pos, STATION_EYE_REACH)):
-                st = state.refresh_status(ex.client, max_age_s=0)
-                if _state_dim(st) == lease.dimension:
-                    voxel_cache_for(state).mark_unreachable(
-                        self.name, lease.pos, dimension=lease.dimension, stance_cell=block_cell(st["pos"]),
-                    )
-                self._lease_pickup_failure = f"熟食熔炉 {lease.pos} 无法到达交互距离"
+            pos, dim = list(lease.pos), lease.dimension
+            kind = bare(_fresh_block(ex, pos).get("name"))
+            if kind and kind != lease.station_kind:
+                book.complete_lease(pos, dimension=dim)
+                self._lease_pickup_failure = f"熟食熔炉 {lease.pos} 已不存在"
                 continue
-            try:
-                got = yield from collect_leased(ex, state, lease)
-            except Replan as exc:
-                if failure(exc)[0] == "interrupted":
-                    raise
-                self._lease_pickup_failure = f"熟食熔炉 {lease.pos} 取回失败：{exc}"
-                continue
-            _refresh_inv(ex, state)
-            if got <= 0:
-                self._lease_pickup_failure = f"熟食熔炉 {lease.pos} 尚无可取成品"
+            if local_status is None:
+                reached = yield from _reach_block(ex, state, pos, STATION_EYE_REACH)
+                st = state.snapshot() if reached else state.refresh_status(ex.client, max_age_s=0)
+            else:
+                st = local_status
+                reached = can_reach_block(ex, st, pos, reach=STATION_EYE_REACH)
+            if _state_dim(st) != dim:
+                raise Replan("回炉期间维度已变化")
+            if reached:
+                target = {"pos": pos}
+                try:
+                    view = yield from window_view(ex, target)
+                except Replan as exc:
+                    if failure(exc)[0] != "out_of_reach":
+                        raise
+                    yield rec("window_view", target=target, error_code="out_of_reach")
+                else:
+                    if (not window_section(view, "input") and not window_section(view, "output")
+                            and not lease.returns_empty_bucket):
+                        book.complete_lease(pos, dimension=dim)
+                        self._lease_pickup_failure = f"熟食熔炉 {lease.pos} 已空"
+                    elif (yield from collect_leased(ex, state, lease, view=view)) > 0:
+                        _refresh_inv(ex, state)
+                    else:
+                        self._lease_pickup_failure = f"熟食熔炉 {lease.pos} 尚无可取成品"
+                    continue
+            if st.get("pos"):
+                voxel_cache_for(state).mark_unreachable(
+                    self.name, pos, dimension=dim, stance_cell=block_cell(st["pos"]),
+                )
+            self._lease_unreachable = True
+            self._lease_pickup_failure = f"熟食熔炉 {lease.pos} 无法到达交互距离"
 
     def _cook_food(self, ex, state):
         if not self.args["cook"]:
@@ -608,22 +634,24 @@ class GatherFood(Skill):
         if st.get("ready") is False or st.get("alive") is False:
             raise Replan("角色未就绪，暂停补粮")
         _refresh_inv(ex, state)
-        self._before_restore = inventory_food_restore(state)
-        self._before_effective = effective_food_restore(state)
+        if not self.args["cook"] or self.args["hunt"]:
+            self._before_restore = inventory_food_restore(state)
+            self._before_effective = effective_food_restore(state)
         self._before_cooked, self._loaded_furnace = cooked_food_count(state), False
         self._lease_pickup_failure = ""
+        self._lease_unreachable = False
         if shelter_at_stance(state, st) is not None:
             if not self.args["cook"] or self.args["hunt"]:
                 raise Replan("封口避难所内只允许原地烹煮或取回熟食，不外出补粮")
-            from .shelter_work import smelt_in_shelter
+            from .shelter_work import load_in_shelter, require_shelter_worksite
 
-            raw_item = _cooking_input(state)
-            cooked_item = smelt_output_for(raw_item, RAW_MEAT_TO_COOKED.get(raw_item))
-            self._loaded_furnace = yield from smelt_in_shelter(
-                ex, state, input_item=raw_item, output_item=cooked_item, kinds=_FOOD_STATIONS, consumer=self.name,
-            )
-            if not self._loaded_furnace:
-                _refresh_inv(ex, state)
+            st, _ = require_shelter_worksite(ex, state)
+            yield from self._collect_food_leases(ex, state, local_status=st)
+            if not self._made_progress(state) and state.count(raw_item := _cooking_input(state)) and _has_cooking_fuel(state):
+                cooked_item = smelt_output_for(raw_item, RAW_MEAT_TO_COOKED.get(raw_item))
+                self._loaded_furnace = yield from load_in_shelter(
+                    ex, state, input_item=raw_item, output_item=cooked_item, kinds=_FOOD_STATIONS, consumer=self.name,
+                )
         else:
             yield from self._cook_food(ex, state)
         if not self.args["hunt"]:
@@ -632,7 +660,7 @@ class GatherFood(Skill):
                     self._lease_pickup_failure or "未能装炉烹煮食物或取回熟食",
                     missing_predicate="station_ready:furnace",
                     searched_volume="半径 16 格熔炉或烟熏炉、已知工作站与就绪租约",
-                    wake_on="chunk_moved",
+                    wake_on="cell_or_inventory_changed" if self._lease_unreachable else "chunk_moved",
                 )
             return
         st, target_restore = state.refresh_status(ex.client, max_age_s=0), self.args["target_restore"]
@@ -661,4 +689,6 @@ class GatherFood(Skill):
                                  wake_on="chunk_moved")
 
     def verify_done(self, state, before_counts=None) -> str:
-        return "" if (self._current_restore(state) >= self.args["target_restore"] or self._made_progress(state)) else "补粮结束后食物回复量与熟食均未增加且未装炉"
+        if (self.args["hunt"] or not self.args["cook"]) and self._current_restore(state) >= self.args["target_restore"]:
+            return ""
+        return "" if self._made_progress(state) else "补粮结束后食物回复量与熟食均未增加且未装炉"

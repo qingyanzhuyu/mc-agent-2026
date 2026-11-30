@@ -253,6 +253,20 @@ class Phase1MineReturnShelterDeathTests(unittest.TestCase):
         self.assertEqual(world.move_kwargs, [])
         self.assertEqual(world.blocks[0, 66, 0], "dirt")
 
+    def test_sealed_food_drops_stale_local_lease_without_roaming(self) -> None:
+        local = (1, 64, 0)
+        world = _Sprint15World(blocks=_sealed_room(), is_day=False)
+        ex, state = _sealed_session(world, work_stations={"furnace": local})
+        book = lease_book_for(state)
+        book.register_lease(local, input_item="beef", count=1, ready_at=0, consumer="gather_food")
+        skill = GatherFood(cook=True, hunt=False)
+        self.assertTrue(skill.can_start(state))
+        with self.assertRaises(Replan):
+            drive(skill, ex, state)
+        self.assertIsNone(book.get_lease(local))
+        self.assertFalse(has_ready_food_lease(state))
+        self.assertEqual(world.move_kwargs, [])
+
     def test_craft_iron_gear_underground_returns_along_shaft_to_camp_table_when_no_wood(self) -> None:
         blocks = {
             (0, 33, 0): "stone",

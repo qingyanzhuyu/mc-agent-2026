@@ -52,7 +52,7 @@ def _can_load(state, info, kinds):
 def shelter_work_candidates(state, info):
     """Inventory prerequisite and priority shared by the waiting skill and the planner."""
     from ..loop.starter_skills import can_afford_gear, total_cobble
-    from .survival_food import raw_meat_count
+    from .survival_food import has_ready_food_lease, raw_meat_count
 
     if not info.get("cap"):
         return
@@ -74,7 +74,7 @@ def shelter_work_candidates(state, info):
             yield "craft_gear", {"item": item}
 
     raw_food, raw_iron = raw_meat_count(state) or state.count("kelp"), state.count("raw_iron")
-    if (raw_food and _can_load(state, info, _FOOD_STATIONS)) or next(_ready_leases(state, info, "gather_food"), None):
+    if (raw_food and _can_load(state, info, _FOOD_STATIONS)) or has_ready_food_lease(state):
         yield "gather_food", {"cook": True, "hunt": False}
     if (raw_iron and _can_load(state, info, _IRON_STATIONS)) or next(_ready_leases(state, info, SmeltShelterIron.name), None):
         yield SmeltShelterIron.name, {}
@@ -275,6 +275,12 @@ def smelt_in_shelter(ex, state, *, input_item, output_item, kinds, consumer):
             yield from collect_leased(ex, state, lease)
         ) > 0:
             return False
+    return (yield from load_in_shelter(
+        ex, state, input_item=input_item, output_item=output_item, kinds=kinds, consumer=consumer,
+    ))
+
+
+def load_in_shelter(ex, state, *, input_item, output_item, kinds, consumer):
     for count in range(min(6, state.count(input_item)), 0, -1):
         if (fuel := best_fuel_for(state, count, allow_lava_bucket=False)) is not None:
             break

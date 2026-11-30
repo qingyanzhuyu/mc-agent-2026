@@ -30,6 +30,7 @@ from ..skills.shelter_work import shelter_work_candidates
 from ..skills.sightline import STATION_EYE_REACH, eye_to_block_dist
 from ..skills.survival_camp import _can_sleep_now
 from ..skills.survival_food import (
+    COOK_ONLY_COOLDOWN_KEY,
     FOOD_RESERVE_LOW_WATER,
     TWO_DAY_FOOD_RESTORE,
     cooked_food_count,
@@ -707,6 +708,8 @@ class RulePlanner:
                             if not e2:
                                 keys.add(cls.goal.format(**b2))
 
+        # 回炉/仅烹煮失败不妨碍目标推进，不能用原地解冻逻辑重派。
+        keys.discard(COOK_ONLY_COOLDOWN_KEY)
         cleared: list[str] = []
         for k in sorted(keys):
             if k in skill_base._COOLDOWN:
@@ -727,7 +730,7 @@ class RulePlanner:
                             if not e2:
                                 reloc_goals.add(cls.goal.format(**b2))
             for k in list(skill_base._COOLDOWN):
-                if not include_relocate and k in reloc_goals:
+                if k == COOK_ONLY_COOLDOWN_KEY or (not include_relocate and k in reloc_goals):
                     continue
                 skill_base._COOLDOWN.pop(k, None)
                 cleared.append(k)

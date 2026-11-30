@@ -24,7 +24,7 @@ from mcagent.loop.goals import (
 from mcagent.loop.policy import CampaignPlanner, RulePlanner
 from mcagent.loop.reserve import ReservationBook, bind_reservation_book
 from mcagent.loop.starter_skills import PROTECTED_ZONES
-from mcagent.runtime import Executor, Replan, RuntimeConfig, State
+from mcagent.runtime import EnvBlocked, Executor, Replan, RuntimeConfig, State
 from mcagent.skills import REGISTRY, make
 from mcagent.skills.base import Skill
 from mcagent.skills.camp_base import (
@@ -353,6 +353,29 @@ class Sprint15CoreFixesAndShelterTests(unittest.TestCase):
         memo_for(st_nofuel).record_station("furnace", fpos, dimension="overworld")
         self.assertIsNone(planner.choose_survival_or_safe_mode(st_nofuel))
 
+    def test_stale_food_leases_are_not_dispatched_again(self) -> None:
+        fpos = (2, 64, 0)
+        for block in ("air", "furnace"):
+            with self.subTest(block=block):
+                world = _Sprint15World(blocks={fpos: block}, items={"cooked_beef": 4})
+                world.furnace_fuel[fpos] = {"coal": 1}
+                ex, state = world.session()
+                book = lease_book_for(state)
+                book.register_lease(fpos, input_item="beef", count=2, ready_at=0, consumer="gather_food")
+                other_dim = book.register_lease(
+                    fpos, dimension="the_nether", input_item="beef", count=1, ready_at=0, consumer="gather_food",
+                )
+                planner = RulePlanner()
+                first = planner.choose_proactive_survival(state)
+                self.assertFalse(first.skill.args["hunt"])
+                with self.assertRaises(EnvBlocked):
+                    drive(first.skill, ex, state)
+                self.assertNotEqual(first.skill.verify_done(state), "")
+                self.assertIsNone(book.get_lease(fpos))
+                self.assertIs(book.get_lease(fpos, dimension="the_nether"), other_dim)
+                self.assertEqual(effective_food_restore(state), 32)
+                self.assertIsNone(planner.choose_proactive_survival(state))
+
     def test_stalled_food_lease_yields_to_sleep_then_recovers_from_new_stance(self) -> None:
         fpos = (15, 80, 0)
         world = _Sprint15World(
@@ -368,21 +391,21 @@ class Sprint15CoreFixesAndShelterTests(unittest.TestCase):
         first = planner.choose_proactive_survival(state)
         self.assertEqual(first.skill.name, "gather_food")
 
-        error = None
         with patch.object(world, "move_to", side_effect=ApiError("stalled", "stalled_early")) as move:
-            try:
+            with self.assertRaisesRegex(EnvBlocked, "无法到达交互距离") as blocked:
                 drive(first.skill, ex, state)
-            except Replan as exc:
-                error = exc
             self.assertEqual(move.call_count, 1)
         self.assertEqual(book.get_lease(fpos).count, 2)
         self.assertEqual(planner.choose_proactive_survival(state).skill.name, "sleep_in_bed")
         self.assertEqual(effective_food_restore(state), 6)
-        self.assertRegex(str(error), "无法到达交互距离")
+        planner.record_environment_block(first.skill, blocked.exception, state)
+        planner.refresh_environment_blocks(state)
+        self.assertEqual(planner.choose_proactive_survival(state).skill.name, "sleep_in_bed")
 
         # 只换站位（甚至没换 X/Z 区块），炉内物资和背包保持不变。
         world.st["pos"] = [14.5, 80.0, 0.5]
         state.set_status(world.status())
+        planner.refresh_environment_blocks(state)
         pickup = planner.choose_proactive_survival(state)
         self.assertEqual(pickup.skill.name, "gather_food")
         drive(pickup.skill, ex, state)

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import math
 import unittest
+from unittest.mock import patch
 
 from mcagent.loop.context import summarize_inventory_and_status
 from mcagent.loop.policy import CampaignPlanner, PlanDecision, RulePlanner, build_state_summary
@@ -10,6 +11,7 @@ from mcagent.planner.objective import OBJECTIVE_SYSTEM_PROMPT
 from mcagent.planner.skill_choice import SKILL_SYSTEM_PROMPT, validate_choice
 from mcagent.runtime import EnvBlocked, RuntimeConfig, State
 from mcagent.skills import make
+from mcagent.skills.base import _COOLDOWN
 from mcagent.skills.furnace_lease import lease_book_for
 from mcagent.skills.survival_food import (
     TWO_DAY_FOOD_RESTORE,
@@ -182,7 +184,7 @@ class TestProactiveFoodReserve(unittest.TestCase):
     def test_cook_only_no_progress_blocks_redispatch_until_chunk_changes_without_hunting(self):
         planner = RulePlanner(min_verified="offline")
         world = _ForageFoodWorld(
-            items={"stone_sword": 1, "cooked_beef": 2, "beef": 2, "coal": 1, "furnace": 1},
+            items={"stone_sword": 1, "cooked_beef": 2, "beef": 4, "coal": 1, "furnace": 1},
             blocks={(0, 63, 0): "stone"},
             entities=[{"id": 401, "type": "animal", "name": "cow", "pos": [2.5, 64.0, 0.5], "health": 10, "alive": True}],
         )
@@ -190,9 +192,12 @@ class TestProactiveFoodReserve(unittest.TestCase):
         decision = planner.choose_proactive_survival(state)
         self.assertEqual(decision.skill.name, "gather_food")
         self.assertFalse(decision.skill.args["hunt"])
+        self.assertGreaterEqual(effective_food_restore(state), TWO_DAY_FOOD_RESTORE)
+        self.assertLess(cooked_food_restore(state), TWO_DAY_FOOD_RESTORE)
 
         with self.assertRaises(EnvBlocked) as blocked:
             drive(decision.skill, ex, state)
+        self.assertNotEqual(decision.skill.verify_done(state), "")
 
         self.assertNotIn("attack", ex.acts)
         self.assertTrue(world.entities[0]["alive"])
@@ -208,6 +213,33 @@ class TestProactiveFoodReserve(unittest.TestCase):
         resumed = planner.choose_proactive_survival(state)
         self.assertEqual(resumed.skill.name, "gather_food")
         self.assertFalse(resumed.skill.args["hunt"])
+
+    def test_cook_only_failure_cooldown_survives_tactical_reset_without_blocking_hunting(self):
+        planner = RulePlanner(min_verified="offline")
+        world = _ForageFoodWorld(items={"beef": 4, "coal": 1, "furnace": 1, "stone_sword": 1})
+        _, state = world.session()
+        with patch.dict(_COOLDOWN, {}, clear=True), patch("mcagent.skills.base.time.time", return_value=100.0) as clock:
+            attempt = planner.choose_proactive_survival(state).skill
+            self.assertFalse(attempt.args["hunt"])
+            attempt.mark_failed()
+            planner.clear_tactical_cooldowns(state, include_relocate=True)
+            clock.return_value = 100.1
+            self.assertIsNone(planner.choose_proactive_survival(state))
+
+            world.items["beef"] = 1
+            world.st["food"] = 12
+            state.set_inventory(world.inventory())
+            state.set_status(world.status())
+            hunt = planner.choose_proactive_survival(state).skill
+            self.assertEqual(hunt.name, "gather_food")
+            self.assertTrue(hunt.args["hunt"])
+
+            world.items["beef"] = 4
+            world.st["food"] = 20
+            state.set_inventory(world.inventory())
+            state.set_status(world.status())
+            clock.return_value = 100.0 + attempt.cooldown_s
+            self.assertFalse(planner.choose_proactive_survival(state).skill.args["hunt"])
 
     def test_prompts_and_summaries_surface_two_day_food_threshold(self):
         st_fed = State(RuntimeConfig())
