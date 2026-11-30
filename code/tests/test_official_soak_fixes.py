@@ -92,6 +92,85 @@ class CraftGearReuseTableTests(unittest.TestCase):
         self.assertEqual([s["op"] for s in steps], ["craft"])
         self.assertEqual(state.count("stone_sword"), 1)
 
+    def _mine_craft_session(self, items, *, blocks=None):
+        origin = (0.5, 59.0, 0.5)
+        world = GridWorld(
+            pos=origin,
+            blocks={(0, 58, 0): "stone", (1, 58, 0): "stone",
+                    (8, 67, 0): "crafting_table", (7, 66, 0): "grass_block",
+                    **(blocks or {})},
+            items=items,
+        )
+        ex, state = world.session()
+        record_mine_trail(state, [(7.5, 67.0, 0.5), origin], scope=state.world_scope())
+        return world, ex, state
+
+    def test_mine_sword_and_furnace_reuse_the_left_pickaxe_table_without_returning(self):
+        world, ex, state = self._mine_craft_session(
+            {"crafting_table": 1, "stick": 3, "cobblestone": 13},
+        )
+        steps = drive(CraftGear(item="stone_pickaxe"), ex, state)
+        self.assertEqual([s["op"] for s in steps], ["place", "craft"])
+        table = tuple(steps[0]["pos"])
+        self.assertEqual(state.count("stone_pickaxe"), 1)
+        self.assertEqual(state.count("stone_sword"), 0)
+        self.assertEqual(state.count("furnace"), 0)
+
+        for item in ("stone_sword", "furnace"):
+            with self.subTest(item=item):
+                ex.acts.clear()
+                steps = drive(CraftGear(item=item), ex, state)
+                self.assertEqual(ex.acts, ["craft"])
+                self.assertEqual(steps[0]["item"], item)
+                self.assertEqual(state.count(item), 1)
+                self.assertEqual(world.blocks[table], "crafting_table")
+
+    def test_mine_sword_falls_back_if_the_near_table_disappears_or_is_occluded(self):
+        near = (2, 59, 0)
+        for occluded in (False, True):
+            with self.subTest(occluded=occluded):
+                blocks = {near: "crafting_table"}
+                if occluded:
+                    blocks.update({(1, 59, 0): "stone", (1, 60, 0): "stone"})
+                world, ex, state = self._mine_craft_session(
+                    {"stone_pickaxe": 1, "stick": 1, "cobblestone": 2}, blocks=blocks,
+                )
+                find_blocks = world.find_blocks
+
+                def scan(**kwargs):
+                    result = find_blocks(**kwargs)
+                    if not occluded:
+                        world.blocks.pop(near, None)
+                    return result
+
+                with patch.object(world, "find_blocks", side_effect=scan):
+                    steps = drive(CraftGear(item="stone_sword"), ex, state)
+                self.assertEqual(steps[0]["reason"], "return_mine_trail")
+                if not occluded:
+                    self.assertEqual(ex.acts, ["move_to", "craft"])
+                self.assertEqual(state.count("stone_sword"), 1)
+
+    def test_mine_sword_falls_back_if_near_table_disappears_while_making_sticks(self):
+        near = (1, 59, 0)
+        world, ex, state = self._mine_craft_session(
+            {"stone_pickaxe": 1, "oak_planks": 2, "cobblestone": 2},
+            blocks={near: "crafting_table"},
+        )
+        craft = world.craft
+
+        def craft_and_remove_near_table(item, count, **kwargs):
+            result = craft(item, count, **kwargs)
+            if item == "stick":
+                del world.blocks[near]
+            return result
+
+        with patch.object(world, "craft", side_effect=craft_and_remove_near_table):
+            steps = drive(CraftGear(item="stone_sword"), ex, state)
+        self.assertEqual(ex.acts, ["craft", "move_to", "craft"])
+        self.assertEqual(steps[0]["item"], "stick")
+        self.assertEqual(steps[1]["reason"], "return_mine_trail")
+        self.assertEqual(state.count("stone_sword"), 1)
+
     def test_exhausted_empty_crafts_replan_instead_of_reclaiming_expedition_table(self):
         world = GridWorld(
             pos=(40.5, 64, 0.5), blocks={(41, 63, 0): "grass_block"},

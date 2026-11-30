@@ -2437,6 +2437,61 @@ class CraftGear(Skill):
                 _add_table_cand(kpos, from_memo=True)
         valid_tables.sort(key=lambda b: eye_to_block_dist(st, b["pos"]))
 
+        def record_table(pos: list) -> None:
+            _record_known_table(pos)
+            memo.mark_reachable(pos, dimension=dim, category="station", block="crafting_table")
+            _record_station(memo, "crafting_table", pos, dim)
+
+        def probe_table(pos: list, *, force: bool = False) -> Optional[str]:
+            name = _probe_block_name(ex, pos, force=force)
+            if name is not None and name != "crafting_table":
+                _forget_known_table(pos)
+                memo.mark_depleted(pos, dimension=dim, category="station")
+                memo.remove_station("crafting_table", pos, dimension=dim)
+            return name
+
+        def require_materials(*, assume_no_table: bool) -> None:
+            if not can_afford_gear(state, target, assume_no_table=assume_no_table):
+                raise Replan(f"合成 {target} 木板不足：同种材料无法完成木棍、工作台与目标配方，需补充原木")
+
+        unconfirmed_tables: set[tuple[int, int, int]] = set()
+
+        def local_table_ready(pos: list) -> bool:
+            # 扫描结果和留台台账都可能过期；视线检查不验证终点方块的类型。
+            if probe_table(pos, force=True) != "crafting_table":
+                unconfirmed_tables.add(tuple(pos))
+                return False
+            return can_reach_block(ex, st, pos, reach=STATION_EYE_REACH)
+
+        # 先复用眼前的台，不让同一批候选里的高处旧台触发返表。
+        for tb in valid_tables:
+            tpos = tb["pos"]
+            if eye_to_block_dist(st, tpos) > STATION_EYE_REACH:
+                break
+            if not local_table_ready(tpos):
+                continue
+            require_materials(assume_no_table=False)
+            scope = state.world_scope()
+            prepared = False
+            for step in chain(
+                _prepare_gear_sticks(ex, state, s_need, check_safety=check_safety),
+                _prepare_recipe_planks(ex, state, p_need, target, check_safety=check_safety),
+            ):
+                prepared = True
+                yield step
+            if prepared:
+                st, _ = _refresh_stance(ex, state)
+                if state.world_scope() != scope or st.get("alive") is False:
+                    raise Replan("备料期间已离开原工作台会话")
+                if not local_table_ready(tpos):
+                    break
+            record_table(tpos)
+            yield from _craft_with_space(ex, state, target, table_pos=tpos, check_safety=check_safety)
+            return
+
+        if unconfirmed_tables:
+            valid_tables = [tb for tb in valid_tables if tuple(tb["pos"]) not in unconfirmed_tables]
+
         cur_pos_now = st.get("pos") or state.pos
         underground_now = not night_starter and is_underground_in_mine(ex, state)
         local_level_tables = [
@@ -2467,11 +2522,8 @@ class CraftGear(Skill):
         for tb in valid_tables:
             tpos, from_memo = tb["pos"], bool(tb.get("from_memo"))
             if from_memo and eye_to_block_dist(st, tpos) <= 36.0:
-                probed = _probe_block_name(ex, tpos)
+                probed = probe_table(tpos)
                 if probed is not None and probed != "crafting_table":
-                    _forget_known_table(tpos)
-                    memo.mark_depleted(tpos, dimension=dim, category="station")
-                    memo.remove_station("crafting_table", tpos, dimension=dim)
                     continue
                 if probed is None and eye_to_block_dist(st, tpos) <= STATION_EYE_REACH:
                     continue
@@ -2491,25 +2543,19 @@ class CraftGear(Skill):
                     continue
                 yield rec("move_to", moved, pos=tpos)
                 st, _ = _refresh_stance(ex, state)
-                if from_memo and (probed := _probe_block_name(ex, tpos)) != "crafting_table":
+                if from_memo and probe_table(tpos) != "crafting_table":
                     _forget_known_table(tpos)
-                    if probed is not None:
-                        memo.mark_depleted(tpos, dimension=dim, category="station")
-                        memo.remove_station("crafting_table", tpos, dimension=dim)
                     continue
                 if not can_reach_block(ex, st, tpos, reach=STATION_EYE_REACH):
                     _forget_known_table(tpos)
                     memo.mark_unreachable(tpos, dimension=dim, category="station", error_code="unreachable", block="crafting_table")
                     continue
-            _record_known_table(tpos)
-            memo.mark_reachable(tpos, dimension=dim, category="station", block="crafting_table")
-            _record_station(memo, "crafting_table", tpos, dim)
+            record_table(tpos)
             active_table_pos = tpos
             table_ready = True
             break
 
-        if not can_afford_gear(state, target, assume_no_table=not table_ready and state.count("crafting_table") < 1):
-            raise Replan(f"合成 {target} 木板不足：同种材料无法完成木棍、工作台与目标配方，需补充原木")
+        require_materials(assume_no_table=not table_ready)
 
         yield from _prepare_gear_sticks(ex, state, s_need, check_safety=check_safety)
 
@@ -2528,9 +2574,7 @@ class CraftGear(Skill):
                 if check_safety is not None:
                     check_safety()
                 placed = ex.place("crafting_table", pos=placed_pos)
-                _record_known_table(placed_pos)
-                memo.mark_reachable(placed_pos, dimension=dim, category="station", block="crafting_table")
-                _record_station(memo, "crafting_table", placed_pos, dim)
+                record_table(placed_pos)
                 active_table_pos = placed_pos
                 newly_placed_table = True
                 yield rec("place", placed, item="crafting_table", pos=placed_pos)
