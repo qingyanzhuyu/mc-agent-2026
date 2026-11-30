@@ -7,7 +7,7 @@ from unittest.mock import patch
 from mcagent.client import ApiError
 from mcagent.loop.goals import GOAL_MAP
 from mcagent.loop.policy import CampaignPlanner, RulePlanner
-from mcagent.runtime import Replan
+from mcagent.runtime import EnvBlocked, Replan
 from mcagent.skills.furnace import load_furnace
 from mcagent.skills.furnace_lease import collect_leased, lease_book_for
 from mcagent.skills.iron import SmeltIron, _collect_station
@@ -200,10 +200,14 @@ class HybridFurnaceTests(unittest.TestCase):
         self.sleep.assert_not_called()
 
     def test_three_stalled_pickups_release_lease_and_stop_priority_dispatch(self):
-        world = FurnaceWorld([], items={"raw_iron": 1, "coal": 1}, pos=(12.5, 64, 0.5))
+        world = FurnaceWorld([_station_view()], items={
+            "raw_iron": 4, "coal": 1, "iron_ingot": 1, "furnace": 1,
+        }, pos=(8.5, 64, 0.5))
         ex, state = world.session()
         book = lease_book_for(state)
         planner = RulePlanner(target_goal="iron_tools")
+        memo = memo_for(state)
+        memo.record_station("furnace", FURNACE)
         with patch.object(book, "_clock", return_value=100.0) as clock, patch.object(
             world, "move_to", side_effect=ApiError("stalled", "stalled_early"),
         ) as move:
@@ -221,8 +225,98 @@ class HybridFurnaceTests(unittest.TestCase):
             self.assertIsNone(book.get_lease(FURNACE))
             self.assertIsNone(planner.choose_proactive_survival(state))
             self.assertTrue(SmeltIron().can_start(state))
+            drive(SmeltIron(count=4), ex, state)
         self.assertEqual(move.call_count, 3)
-        self.assertNotIn("window_view", ex.acts)
+        local, = [tuple(req["pos"]) for op, req in world.calls if op == "place"]
+        self.assertNotEqual(local, FURNACE)
+        self.assertEqual(world.ops(), [
+            {"op": "put", "to": "input", "item": "raw_iron", "count": 4},
+            {"op": "put", "to": "fuel", "item": "coal", "count": 1},
+        ])
+        self.assertEqual([tuple(req["target"]["pos"]) for op, req in world.calls if op == "window_act"],
+                         [local, local])
+        self.assertIn(FURNACE, memo.stations("furnace"))
+        self.assertEqual(world.blocks[FURNACE], "furnace")
+
+    def test_stalled_observed_and_known_furnaces_fall_through_in_one_dispatch(self):
+        known_bad, known_good = (26, 64, 0), (28, 64, 0)
+        world = FurnaceWorld([_station_view()], items={"raw_iron": 4, "coal": 1, "iron_ingot": 1},
+                             pos=(8.5, 64, 0.5))
+        world.blocks.update({known_bad: "furnace", known_good: "furnace"})
+        ex, state = world.session()
+        memo = memo_for(state)
+        for pos in (FURNACE, known_bad, known_good):
+            memo.record_station("furnace", pos)
+        move = world.move_to
+
+        def try_move(*args, **kwargs):
+            target = tuple(kwargs["pos"])
+            if target == known_bad:
+                # A nominally successful move that stopped short of interaction range.
+                return {"pos": list(world.st["pos"])}
+            if target != known_good:
+                raise ApiError("stalled", "stalled_early")
+            return move(*args, **kwargs)
+
+        with patch.object(world, "move_to", side_effect=try_move) as attempts:
+            drive(SmeltIron(count=4), ex, state)
+        self.assertEqual([tuple(c.kwargs["pos"]) for c in attempts.call_args_list],
+                         [FURNACE, known_bad, known_good])
+        self.assertEqual([tuple(req["target"]["pos"]) for op, req in world.calls if op == "window_act"],
+                         [known_good, known_good])
+        self.assertCountEqual(memo.stations("furnace"), [FURNACE, known_bad, known_good])
+
+    def test_normal_route_failure_recovers_old_output_after_reach_move_expiry_or_dimension_change(self):
+        for reason, start, new_start, delta, dimension, should_move in (
+            ("sightline", (8.5, 64, 0.5), (5.5, 64, 0.5), 0, "overworld", False),
+            ("vertical departure", (8.5, 64, 0.5), (8.5, 70, 0.5), 0, "overworld", True),
+            ("expiry", (8.5, 64, 0.5), (8.5, 64, 0.5), 120, "overworld", True),
+            ("dimension", (8.5, 64, 0.5), (8.5, 64, 0.5), 0, "the_nether", True),
+        ):
+            with self.subTest(reason=reason):
+                world = FurnaceWorld([_station_view(output=4)], pos=start,
+                                     items={"raw_iron": 4, "coal": 1, "iron_ingot": 1})
+                ex, state = world.session()
+                book = lease_book_for(state)
+                memo_for(state).record_station("furnace", FURNACE)
+                with patch.object(book, "_clock", return_value=100.0) as clock:
+                    with patch.object(world, "move_to", side_effect=ApiError("path_not_found")) as move:
+                        with self.assertRaises(EnvBlocked) as blocked:
+                            drive(SmeltIron(count=4), ex, state)
+                        self.assertEqual(blocked.exception.wake_on, "cell_or_inventory_changed")
+                        world.st["pos"] = [8.5, 69, 0.5]  # Still within six 3D feet cells.
+                        clock.return_value = 219.0
+                        with self.assertRaises(EnvBlocked):
+                            drive(SmeltIron(count=4), ex, state)
+                        self.assertEqual(move.call_count, 1)
+                        world.items.pop("raw_iron")
+                        with self.assertRaisesRegex(Replan, "缺石镐"):
+                            drive(SmeltIron(count=4), ex, state)
+                        self.assertEqual(move.call_count, 1)
+                    world.st.update(pos=list(new_start), dimension=dimension)
+                    clock.return_value = 100.0 + (delta or 119)
+                    drive(SmeltIron(count=4), ex, state)
+                self.assertEqual([tuple(req["pos"]) for op, req in world.calls if op == "move_to"],
+                                 [FURNACE] if should_move else [])
+                self.assertEqual(state.count("iron_ingot"), 5)
+                self.assertEqual(world.ops(), [{"op": "take", "from": "output", "item": "iron_ingot", "count": 4}])
+
+    def test_normal_approach_interruption_does_not_switch_candidates_or_poison_route(self):
+        for failure in (ApiError("interrupted", "hurt"), ApiError("not_connected"),
+                        {"interrupted_by": "hurt", "pos": [8.5, 64, 0.5]}):
+            with self.subTest(failure=failure):
+                world = FurnaceWorld([_station_view()], pos=(8.5, 64, 0.5),
+                                     items={"raw_iron": 4, "coal": 1, "iron_ingot": 1, "furnace": 1})
+                ex, state = world.session()
+                with patch.object(world, "move_to", side_effect=[failure]) as move:
+                    with self.assertRaises(Replan):
+                        drive(SmeltIron(count=4), ex, state)
+                    move.assert_called_once()
+                self.assertFalse(any(op in ("place", "window_view") for op, _ in world.calls))
+                drive(SmeltIron(count=4), ex, state)
+                self.assertEqual([tuple(req["pos"]) for op, req in world.calls if op == "move_to"], [FURNACE])
+                self.assertEqual([tuple(req["target"]["pos"]) for op, req in world.calls if op == "window_act"],
+                                 [FURNACE, FURNACE])
 
     def test_partial_pickup_resets_route_failure_streak(self):
         start = (12.5, 64, 0.5)

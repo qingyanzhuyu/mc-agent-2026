@@ -26,6 +26,8 @@ STATION_SECONDS_PER_ITEM: dict[str, float] = {"furnace": 10.0, "blast_furnace": 
 IRON_LEASE_PICKUP_LEAD_S = 2.0
 _IRON_LEASE_PICKUP_RETRY_S = 15.0
 _IRON_LEASE_MAX_PICKUP_FAILURES = 3
+_IRON_APPROACH_RETRY_S = 120.0
+_IRON_APPROACH_ORIGIN_RADIUS = 6.0
 _WOODS = ("oak", "spruce", "birch", "jungle", "acacia", "dark_oak", "cherry", "mangrove", "pale_oak")
 LOG_TO_PLANK_FUEL: dict[str, str] = {
     **{f"{w}_log": f"{w}_planks" for w in _WOODS},
@@ -184,6 +186,8 @@ class FurnaceLeaseBook:
         self._clock = clock
         self._lock = threading.RLock()
         self._leases: dict[tuple[str, tuple[int, int, int]], FurnaceLease] = {}
+        # Route failures outlive lease release; starting in another area does not erase them.
+        self._iron_approach_failures: dict[tuple[str, tuple[int, int, int], tuple[int, int, int]], float] = {}
 
     def register_lease(
         self, pos: Sequence[int | float], *, dimension: str = "overworld",
@@ -247,14 +251,37 @@ class FurnaceLeaseBook:
         with self._lock:
             return self._leases.pop((_norm_dim(dimension), _norm_pos(pos)), None)
 
-    def record_iron_pickup_failure(self, lease: FurnaceLease) -> None:
-        """Defer a failed return trip; release the station after repeated route failures."""
+    def iron_approach_deferred(
+        self, pos: Sequence[int | float], *, dimension: str, origin: tuple[int, int, int],
+    ) -> bool:
+        dim, cell = _norm_dim(dimension), _norm_pos(pos)
+        with self._lock:
+            now = self._clock()
+            return any(
+                dim == ldim and cell == target and now < until
+                and math.dist(origin, start) < _IRON_APPROACH_ORIGIN_RADIUS
+                for (ldim, target, start), until in self._iron_approach_failures.items()
+            )
+
+    def record_iron_approach_failure(
+        self, pos: Sequence[int | float], *, dimension: str, origin: tuple[int, int, int],
+    ) -> None:
+        with self._lock:
+            now = self._clock()
+            failures = self._iron_approach_failures
+            for key in [key for key, until in failures.items() if until <= now]:
+                del failures[key]
+            failures[(_norm_dim(dimension), _norm_pos(pos), origin)] = now + _IRON_APPROACH_RETRY_S
+
+    def record_iron_pickup_failure(self, lease: FurnaceLease, *, origin: tuple[int, int, int]) -> None:
+        """Defer pickup, then release after repeated failures without forgetting the failed approach."""
         key = (lease.dimension, lease.pos)
         with self._lock:
             if self._leases.get(key) is not lease:
                 return
             lease.pickup_failures += 1
             if lease.pickup_failures >= _IRON_LEASE_MAX_PICKUP_FAILURES:
+                self.record_iron_approach_failure(lease.pos, dimension=lease.dimension, origin=origin)
                 del self._leases[key]
             else:
                 lease.ready_at = max(

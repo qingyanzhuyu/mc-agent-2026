@@ -11,7 +11,7 @@ from weakref import WeakKeyDictionary
 
 from ..runtime import EnvBlocked, Replan, has_equipped_armor
 from .base import Param, Skill, _COOLDOWN, failure, rec
-from .field import clear_placement_cover, collect_drops, is_placement_space, move_local
+from .field import _fresh_block, clear_placement_cover, collect_drops, is_placement_space, move_local
 from .furnace import collect_furnace, inspect_furnace, load_furnace
 from .furnace_lease import (
     EXTENDED_FUEL_BURNS, IRON_LEASE_PICKUP_LEAD_S, FurnaceLease, SMELTING_STATIONS,
@@ -35,12 +35,13 @@ from .ore_ledger import (
 from .recipes import craft_recipe
 from .registry import register
 from .sightline import (
-    API_DIG_EYE_REACH, DIG_EYE_REACH, STATION_EYE_REACH, block_cell, can_reach_block, eye_to_block_dist,
+    API_DIG_EYE_REACH, DIG_EYE_REACH, STATION_EYE_REACH, block_cell, block_center, can_reach_block,
+    eye_to_block_dist,
 )
 from .survival_food import inventory_food_restore
 from .voxel_cache import has_batch_get_blocks, voxel_cache_for
 from .windows import window_amount, window_section, window_view
-from .workstations import find_known_station, reclaim_field_station
+from .workstations import reclaim_field_station
 from .world_memo import memo_for
 
 if TYPE_CHECKING:
@@ -182,22 +183,58 @@ def _bounded_move_to(ex: "Executor", pos, *, rng: int = 2, timeout: float = 30.0
         return ex.move_to(pos=pos, rng=rng)
 
 
+def _station_dimension(status: dict) -> str:
+    return bare(status.get("dimension")).strip() or "overworld"
+
+
+def _furnace_stance(ex: "Executor", state: "State", dimension: str) -> dict:
+    status = state.refresh_status(ex.client, max_age_s=0)
+    if (_station_dimension(status) != dimension or not status.get("pos")
+            or status.get("ready") is False or status.get("alive") is False):
+        raise Replan("接近熔炉期间世界状态已变化，需重新观察")
+    return status
+
+
+def _approach_furnace(
+    ex: "Executor", state: "State", pos: list, dimension: str, *, lease: FurnaceLease | None = None,
+) -> Iterator[dict]:
+    """Use direct reach first; only proven route misses permit trying another furnace."""
+    stance = _furnace_stance(ex, state, dimension)
+    if can_reach_block(ex, stance, pos, reach=STATION_EYE_REACH):
+        return True
+    origin = block_cell(stance["pos"])
+    book = lease_book_for(state)
+    if lease is None and book.iron_approach_deferred(pos, dimension=dimension, origin=origin):
+        return False
+    try:
+        receipt = _bounded_move_to(ex, pos, rng=2, timeout=30.0)
+    except Replan as exc:
+        code, extra = failure(exc)
+        if (code not in (*NAV_FAIL_CODES, "timeout", "read_timeout") or _is_ore_preemption(exc, code)
+                or extra.get("dimension_changed") or extra.get("cause") in ("hurt", "death", "server_changed")):
+            raise
+        if lease is not None:
+            book.record_iron_pickup_failure(lease, origin=origin)
+            raise
+        book.record_iron_approach_failure(pos, dimension=dimension, origin=origin)
+        yield rec("move_to", pos=pos, error_code=code, error_msg=str(exc))
+        return False
+    yield rec("move_to", receipt, pos=pos)
+    if receipt.get("interrupted_by") or receipt.get("dimension_changed"):
+        raise Replan("接近熔炉的移动被打断或切换维度")
+    after = _furnace_stance(ex, state, dimension)
+    if can_reach_block(ex, after, pos, reach=STATION_EYE_REACH):
+        return True
+    if lease is not None:
+        book.record_iron_pickup_failure(lease, origin=origin)
+        raise Replan(f"熔炉 {pos} 未到达交互距离")
+    book.record_iron_approach_failure(pos, dimension=dimension, origin=origin)
+    return False
+
+
 def collect_smelt_lease(ex: "Executor", state: "State", lease: FurnaceLease) -> Iterator[dict]:
     """Move into station reach if needed and collect output/bucket for `lease`."""
-    status = state.refresh_status(ex.client, max_age_s=0)
-    stance = status if status.get("pos") is not None else (
-        state.st if (state.st or {}).get("pos") is not None else state.pos
-    )
-    if not can_reach_block(ex, stance, lease.pos, reach=STATION_EYE_REACH):
-        pos = list(lease.pos)
-        try:
-            receipt = _bounded_move_to(ex, pos, rng=2, timeout=30.0)
-        except Replan as exc:
-            code, _ = failure(exc)
-            if (code in NAV_FAIL_CODES or code == "timeout") and "抢占" not in str(exc):
-                lease_book_for(state).record_iron_pickup_failure(lease)
-            raise
-        yield rec("move_to", receipt, pos=pos)
+    yield from _approach_furnace(ex, state, list(lease.pos), lease.dimension, lease=lease)
     return (yield from collect_leased(ex, state, lease))
 
 
@@ -1106,7 +1143,8 @@ class SmeltIron(Skill):
     def _furnace(self, ex: "Executor", state: "State", *, item: str = "raw_iron") -> Iterator[dict]:
         self._furnace_newly_placed = False
         valid_stations = stations_for_item(item)
-        dim = str((state.st or {}).get("dimension") or "overworld")
+        st = state.refresh_status(ex.client, max_age_s=0)
+        dim = _station_dimension(st)
         book = lease_book_for(state)
         vc = voxel_cache_for(state)
         blocks = {}
@@ -1118,7 +1156,7 @@ class SmeltIron(Skill):
             lease = book.get_lease(pos, dimension=dim)
             return lease is not None and lease.expected_output == "iron_ingot"
 
-        stance = state.st if (state.st or {}).get("pos") is not None else state.pos
+        stance = st if st.get("pos") is not None else state.pos
         found = ex.client.find_blocks(types=list(valid_stations), radius=16, limit=8).get("blocks") or []
         valid_pos_list = [b.get("pos") for b in found if isinstance(b.get("pos"), list) and len(b.get("pos")) == 3]
         if len(valid_pos_list) > 1 and has_batch_get_blocks(ex.client):
@@ -1128,30 +1166,41 @@ class SmeltIron(Skill):
             block_name = bare(observed_block(pos).get("name"))
             if block_name in valid_stations and not leased_for_iron(pos):
                 observed.append((block_name, pos))
-        if observed:
-            observed.sort(key=lambda entry: (valid_stations.index(entry[0]), eye_to_block_dist(stance, entry[1])))
-            block_name, pos = observed[0]
-            yield rec("move_to", _bounded_move_to(ex, pos, rng=2, timeout=30.0), pos=pos)
-            _record_station(state, block_name, pos, dimension=dim)
-            self._station_kind = block_name
-            return pos
-        # 附近 16 格未见熔炉时，回查世界台账 32 格内已知熔炉复用，避免重复放置。
-        known = find_known_station(
-            ex, state, "furnace", dimension=dim, max_dist=32.0, expected_names=valid_stations,
+        observed.sort(key=lambda entry: (valid_stations.index(entry[0]), eye_to_block_dist(stance, entry[1])))
+        tried = set()
+        for kind, pos in observed:
+            cell = tuple(pos)
+            if cell in tried:
+                continue
+            tried.add(cell)
+            if (yield from _approach_furnace(ex, state, pos, dim)):
+                _record_station(state, kind, pos, dimension=dim)
+                self._station_kind = kind
+                return pos
+
+        # 台账中其余 32 格内的炉，按距离逐个复核。接近失败不是销账证据。
+        origin = state.pos
+        memo = memo_for(state)
+        known = sorted(
+            (math.dist(origin, block_center(cell)), cell)
+            for cell in memo.stations("furnace", dimension=dim)
+            if cell not in tried and not leased_for_iron(cell)
+            and not memo.is_blocked(cell, dimension=dim, category="station")
         )
-        if known is not None and not leased_for_iron(known):
-            k_pos = list(known)
-            try:
-                yield rec("move_to", _bounded_move_to(ex, k_pos, rng=2, timeout=30.0), pos=k_pos)
-                k_name = bare(ex.client.get_block(k_pos).get("name"))
-                if k_name in valid_stations:
-                    _record_station(state, k_name, k_pos, dimension=dim)
-                    self._station_kind = k_name
-                    return k_pos
-                memo_for(state).remove_station("furnace", k_pos, dimension=dim)
-            except Replan as err:
-                if failure(err)[0] not in NAV_FAIL_CODES:
-                    raise
+        for dist, cell in known:
+            if dist > 32.0:
+                break
+            pos = list(cell)
+            kind = bare(_fresh_block(ex, pos).get("name"))
+            if kind not in valid_stations:
+                if kind and kind not in SMELTING_STATIONS:
+                    memo.remove_station("furnace", pos, dimension=dim)
+                    vc.invalidate(pos, dimension=dim)
+                continue
+            if (yield from _approach_furnace(ex, state, pos, dim)):
+                _record_station(state, kind, pos, dimension=dim)
+                self._station_kind = kind
+                return pos
         station_item = next((kind for kind in valid_stations if state.count(kind) >= 1), None)
         if station_item is None:
             raise EnvBlocked(
@@ -1230,7 +1279,12 @@ class SmeltIron(Skill):
                     self._station_kind = station_item
                     self._furnace_newly_placed = True
                     return pos
-        raise Replan("观察脚边四个方向的落点/净空/底板后无安全熔炉位置，环境缺安全承重落点")
+        raise EnvBlocked(
+            "观察脚边四个方向的落点/净空/底板后无安全熔炉位置，环境缺安全承重落点",
+            missing_predicate="station_ready:furnace",
+            searched_volume="脚边四向平层、上一级台阶及安全壁龛",
+            wake_on="cell_or_inventory_changed",
+        )
 
     def _poll_and_take(
         self,
@@ -1282,7 +1336,7 @@ class SmeltIron(Skill):
 
     def _recover_placed_furnace(self, ex: "Executor", state: "State") -> Iterator[dict]:
         """抢占或重连后若粗铁与熔炉均已离手，先检查附近已放熔炉回收在途铁锭，避免重复下矿。"""
-        dim = str((state.st or {}).get("dimension") or "overworld")
+        dim = _station_dimension(state.refresh_status(ex.client, max_age_s=0))
         valid_stations = stations_for_item("raw_iron")
         book = lease_book_for(state)
         found = ex.client.find_blocks(types=list(valid_stations), radius=16, limit=8).get("blocks") or []
@@ -1294,7 +1348,8 @@ class SmeltIron(Skill):
             block_name = bare(ex.client.get_block(pos).get("name"))
             if block_name not in valid_stations:
                 continue
-            yield rec("move_to", _bounded_move_to(ex, pos, rng=2, timeout=30.0), pos=pos)
+            if not (yield from _approach_furnace(ex, state, pos, dim)):
+                continue
             _record_station(state, block_name, pos, dimension=dim)
             self._station_kind = block_name
             target = {"pos": pos}
