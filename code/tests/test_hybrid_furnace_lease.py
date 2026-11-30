@@ -141,6 +141,67 @@ class HybridFurnaceTests(unittest.TestCase):
         self.assertEqual(book.active_leases(), [])
         self.sleep.assert_not_called()
 
+    def test_three_stalled_pickups_release_lease_and_stop_priority_dispatch(self):
+        world = FurnaceWorld([], items={"raw_iron": 1, "coal": 1}, pos=(12.5, 64, 0.5))
+        ex, state = world.session()
+        book = lease_book_for(state)
+        planner = RulePlanner(target_goal="iron_tools")
+        with patch.object(book, "_clock", return_value=100.0) as clock, patch.object(
+            world, "move_to", side_effect=ApiError("stalled", "stalled_early"),
+        ) as move:
+            lease = book.register_lease(FURNACE, input_item="raw_iron", count=4, ready_at=100.0)
+            for attempt in range(3):
+                decision = planner.choose_proactive_survival(state)
+                self.assertIsNotNone(decision)
+                self.assertTrue(decision.skill.args["collect_only"])
+                with self.assertRaisesRegex(Replan, "stalled_early"):
+                    drive(decision.skill, ex, state)
+                if attempt < 2:
+                    self.assertIs(book.get_lease(FURNACE), lease)
+                self.assertIsNone(planner.choose_proactive_survival(state))
+                clock.return_value += 60.0
+            self.assertIsNone(book.get_lease(FURNACE))
+            self.assertIsNone(planner.choose_proactive_survival(state))
+            self.assertTrue(SmeltIron().can_start(state))
+        self.assertEqual(move.call_count, 3)
+        self.assertNotIn("window_view", ex.acts)
+
+    def test_partial_pickup_resets_route_failure_streak(self):
+        start = (12.5, 64, 0.5)
+        world = FurnaceWorld([_station_view(input_count=1, output=3)], pos=start)
+        ex, state = world.session()
+        book = lease_book_for(state)
+        with patch.object(book, "_clock", return_value=100.0) as clock:
+            lease = book.register_lease(FURNACE, input_item="raw_iron", count=4, ready_at=100.0)
+
+            def miss():
+                with patch.object(world, "move_to", side_effect=ApiError("path_not_found", "no route")):
+                    with self.assertRaisesRegex(Replan, "path_not_found"):
+                        drive(SmeltIron(collect_only=True), ex, state)
+                clock.return_value += 60.0
+
+            miss()
+            miss()
+            drive(SmeltIron(collect_only=True), ex, state)
+            self.assertEqual((state.count("iron_ingot"), lease.count), (3, 1))
+            world.st["pos"] = list(start)
+            state.set_status(world.status())
+            clock.return_value += 60.0
+            miss()
+            self.assertIs(book.get_lease(FURNACE), lease)
+
+    def test_interruption_does_not_consume_route_failure_budget(self):
+        world = FurnaceWorld([_station_view(output=4)], pos=(12.5, 64, 0.5))
+        ex, state = world.session()
+        book = lease_book_for(state)
+        book.register_lease(FURNACE, input_item="raw_iron", count=4, ready_at=0)
+        with patch.object(world, "move_to", side_effect=ApiError("interrupted", "hurt")):
+            for _ in range(3):
+                with self.assertRaisesRegex(Replan, "interrupted"):
+                    drive(SmeltIron(collect_only=True), ex, state)
+        drive(SmeltIron(collect_only=True), ex, state)
+        self.assertEqual(state.count("iron_ingot"), 4)
+
     def test_copper_smelting_leaves_finished_iron_batch_for_pickup(self):
         world = FurnaceWorld([_station_view(output=4)], items={"raw_copper": 1, "coal": 1})
         ex, state = world.session()

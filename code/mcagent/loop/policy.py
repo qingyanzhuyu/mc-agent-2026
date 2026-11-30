@@ -1238,6 +1238,7 @@ class RulePlanner:
         safe_gt_12 = hdist > 12.0
 
         lease_hp_ok = hp >= 10.0 or has_equipped_armor(state)
+        # The shared readiness gate excludes leases in pickup backoff or already released.
         if safe_12 and lease_hp_ok and not state.in_safe_mode and has_ready_iron_lease(state):
             pickup = self._try_make("smelt_iron", {"collect_only": True}, state)
             if pickup is not None:

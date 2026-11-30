@@ -21,6 +21,8 @@ from .world_memo import memo_for
 SMELTING_STATIONS: tuple[str, ...] = ("furnace", "blast_furnace", "smoker")
 STATION_SECONDS_PER_ITEM: dict[str, float] = {"furnace": 10.0, "blast_furnace": 5.0, "smoker": 5.0}
 IRON_LEASE_PICKUP_LEAD_S = 2.0
+_IRON_LEASE_PICKUP_RETRY_S = 15.0
+_IRON_LEASE_MAX_PICKUP_FAILURES = 3
 _WOODS = ("oak", "spruce", "birch", "jungle", "acacia", "dark_oak", "cherry", "mangrove", "pale_oak")
 LOG_TO_PLANK_FUEL: dict[str, str] = {
     **{f"{w}_log": f"{w}_planks" for w in _WOODS},
@@ -169,6 +171,7 @@ class FurnaceLease:
     ready_at: float
     consumer: str
     returns_empty_bucket: bool = False
+    pickup_failures: int = 0
 
 
 class FurnaceLeaseBook:
@@ -241,6 +244,20 @@ class FurnaceLeaseBook:
         with self._lock:
             return self._leases.pop((_norm_dim(dimension), _norm_pos(pos)), None)
 
+    def record_iron_pickup_failure(self, lease: FurnaceLease) -> None:
+        """Defer a failed return trip; release the station after repeated route failures."""
+        key = (lease.dimension, lease.pos)
+        with self._lock:
+            if self._leases.get(key) is not lease:
+                return
+            lease.pickup_failures += 1
+            if lease.pickup_failures >= _IRON_LEASE_MAX_PICKUP_FAILURES:
+                del self._leases[key]
+            else:
+                lease.ready_at = max(
+                    lease.ready_at, self._clock() + IRON_LEASE_PICKUP_LEAD_S + _IRON_LEASE_PICKUP_RETRY_S,
+                )
+
     def update_after_pickup(
         self, lease: FurnaceLease, *, count: int, wait_for_bucket: bool, batch_done: bool,
     ) -> None:
@@ -250,6 +267,7 @@ class FurnaceLeaseBook:
             key = (lease.dimension, lease.pos)
             if self._leases.get(key) is not lease:
                 return
+            lease.pickup_failures = 0
             if batch_done and not wait_for_bucket:
                 del self._leases[key]
             elif lease.expected_output == "iron_ingot":

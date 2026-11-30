@@ -17,7 +17,7 @@ from .furnace_lease import (
     EXTENDED_FUEL_BURNS, IRON_LEASE_PICKUP_LEAD_S, FurnaceLease, SMELTING_STATIONS,
     collect_leased, lease_book_for, load_and_lease, smelt_seconds_per_item,
 )
-from .items import AIR, STONE_OR_BETTER_PICKS, bare, best_pickaxe, block_name, record_mine_trail
+from .items import AIR, NAV_FAIL_CODES, STONE_OR_BETTER_PICKS, bare, best_pickaxe, block_name, record_mine_trail
 from .mine_shaft import (
     branch_mine_level, column_has_water, navigate_to_shaft, plug_or_detour_water,
 )
@@ -111,7 +111,7 @@ def _nearby_iron_lease(state: "State", *, due_only: bool) -> FurnaceLease | None
 
 
 def has_ready_iron_lease(state: "State") -> bool:
-    """Whether a nearby iron lease is due now or within the travel lead time."""
+    """Whether a nearby iron lease is dispatchable, respecting pickup backoff and abandonment."""
     return _nearby_iron_lease(state, due_only=True) is not None
 
 
@@ -181,7 +181,15 @@ def collect_smelt_lease(ex: "Executor", state: "State", lease: FurnaceLease) -> 
         state.st if (state.st or {}).get("pos") is not None else state.pos
     )
     if not can_reach_block(ex, stance, lease.pos, reach=STATION_EYE_REACH):
-        yield rec("move_to", _bounded_move_to(ex, list(lease.pos), rng=2, timeout=30.0), pos=list(lease.pos))
+        pos = list(lease.pos)
+        try:
+            receipt = _bounded_move_to(ex, pos, rng=2, timeout=30.0)
+        except Replan as exc:
+            code, _ = failure(exc)
+            if (code in NAV_FAIL_CODES or code == "timeout") and "抢占" not in str(exc):
+                lease_book_for(state).record_iron_pickup_failure(lease)
+            raise
+        yield rec("move_to", receipt, pos=pos)
     return (yield from collect_leased(ex, state, lease))
 
 
