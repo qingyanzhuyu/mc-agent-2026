@@ -20,8 +20,7 @@ from ..runtime import EnvBlocked, Replan
 from .base import Param, Skill, failure, rec
 from .camp_plan import COOKED_FOOD_ORDER, EDIBLE_FOODS, is_protected_cell, record_protected_cell, state_dim, state_snap
 from .encounter import pillar_up
-from .items import AIR, PASSABLE_COVER, PLACEABLE_BLOCKS, bare, best_pickaxe, is_clear_space, is_safe_solid_floor
-from .nav import PLACE_REACH, block_overlaps_player
+from .items import AIR, PLACEABLE_BLOCKS, bare, best_pickaxe, is_clear_space, is_safe_solid_floor
 from .registry import register
 from .sightline import block_cell, can_reach_block, feet_pos
 from .voxel_cache import voxel_cache_for
@@ -82,7 +81,6 @@ _PREFERRED_CAP_BLOCKS: tuple[str, ...] = (
 )
 _CAP_BLOCK_ORDER: tuple[str, ...] = tuple(dict.fromkeys(_PREFERRED_CAP_BLOCKS))
 _CAP_BLOCK_SET: frozenset[str] = frozenset(_CAP_BLOCK_ORDER)
-_CAP_SIGHT_PASSABLE = AIR | PASSABLE_COVER | {"grass"}
 
 #: 挖掘后必然直接掉落可放置非重力方块（无需精准采集）的方块名
 _GUARANTEED_CAP_DROPS: frozenset[str] = frozenset({
@@ -193,13 +191,10 @@ def _count_cap_blocks(state: "State") -> int:
     return sum(state.count(name) for name in _inventory_cap_names(state))
 
 
-def _pick_cap_block(state: "State", *, exclude: str | None = None) -> Optional[str]:
-    # 换料仍须能按当前装备拆封，不能让无镐的角色被备用岩石困住。
-    has_pick = exclude is not None and best_pickaxe(state) is not None
+def _pick_cap_block(state: "State") -> Optional[str]:
     for name in _inventory_cap_names(state):
-        if name != exclude and state.count(name) >= 1:
-            if exclude is None or _can_dig_cell({"name": name}, has_pick=has_pick)[0]:
-                return name
+        if state.count(name) >= 1:
+            return name
     return None
 
 
@@ -621,10 +616,6 @@ class NightShelter(Skill):
             raise Replan(f"挖掘格 {list(cell)} 被不可挖掘方块 {_block_name(blk)} 阻挡")
         if needs_pick:
             yield from self._ensure_pickaxe(ex, state)
-        yield from self._dig_at(ex, state, cell, collect=collect, dim=dim)
-
-    @staticmethod
-    def _dig_at(ex: "Executor", state: "State", cell: tuple[int, int, int], *, collect: bool, dim: str):
         try:
             res = ex.dig(list(cell), collect=collect, stop_on=("death",))
         except Replan as exc:
@@ -636,110 +627,15 @@ class NightShelter(Skill):
         if collect:
             state.refresh_inventory(ex.client)
 
-    def _cap_status(self, ex: "Executor", state: "State", stand_cell: tuple[int, int, int], dim: str) -> dict:
-        st = self._settle(ex, state)
-        if self._ground_cell(st) != stand_cell or state_dim(state) != dim:
-            raise Replan("封口前未确认落在预定避难格")
-        return st
-
-    @staticmethod
-    def _can_place_cap(ex: "Executor", st: dict, cell: tuple[int, int, int]) -> bool:
-        return not block_overlaps_player(feet_pos(st), cell) and can_reach_block(
-            ex, st, cell, reach=PLACE_REACH, sneaking=True, passable=_CAP_SIGHT_PASSABLE,
-        )
-
-    @staticmethod
-    def _adjust_cap_stance(ex: "Executor", st: dict, stand_cell: tuple[int, int, int], *, retry: bool = False):
-        x, y, z = stand_cell
-        px, _, pz = feet_pos(st)
-        cx, cz = x + 0.5, z + 0.5
-        # 微调始终留在洞内同一格；不寻路到洞外，也不踩未确认的支撑。
-        if retry and math.hypot(px - cx, pz - cz) <= 0.15:
-            cx, cz = max(
-                ((cx + dx, cz + dz) for dx, dz in ((0.2, 0), (-0.2, 0), (0, 0.2), (0, -0.2))),
-                key=lambda p: math.hypot(px - p[0], pz - p[1]),
-            )
-        if (
-            math.hypot(px - cx, pz - cz) <= 0.15
-            or not _is_solid_stable(ex.client.get_block([x, y - 1, z]))
-            or not all(is_clear_space(ex.client.get_block([x, y + dy, z])) for dy in (0, 1))
-        ):
-            raise Replan("封口格不可原地触达，且无安全微调站位")
-        pos = [cx, float(y), cz]
-        yield rec("move_to", ex.move_to(pos=pos, rng=0, timeout=2.0, retries=0, stop_on=("death",)), pos=pos)
-
-    def _place_cell(
-        self, ex: "Executor", state: "State", item: str, cell: tuple[int, int, int], *,
-        stand_cell: tuple[int, int, int], dim: str,
-    ):
-        st = self._cap_status(ex, state, stand_cell, dim)
-        if not self._can_place_cap(ex, st, cell):
-            yield from self._adjust_cap_stance(ex, st, stand_cell)
-            st = self._cap_status(ex, state, stand_cell, dim)
-            if not self._can_place_cap(ex, st, cell):
-                raise Replan(f"封口格 {cell} 仍与自身重叠或不可原地触达")
-
-        pos = list(cell)
-        blk = ex.client.get_block(pos, use_cache=False)
-        name = _block_name(blk)
-        if name not in AIR:
-            if (
-                not (is_clear_space(blk) or name == "grass")
-                or _is_waterlogged(blk) or blk.get("diggable") is False or is_protected_cell(cell)
-            ):
-                raise Replan(f"封口格 {cell} 被不可清理方块 {name} 占用")
-            yield from self._dig_at(ex, state, cell, collect=False, dim=dim)
-            if _block_name(ex.client.get_block(pos, use_cache=False)) not in AIR:
-                raise Replan(f"清除地被后封口格 {cell} 未净空")
-            st = self._cap_status(ex, state, stand_cell, dim)
-            if not self._can_place_cap(ex, st, cell):
-                raise Replan(f"清除地被后无法原地触达封口格 {cell}")
-
-        cache = voxel_cache_for(state)
-        first_item = item
-        for attempt in range(2):
-            try:
-                res = ex.place(item, pos=pos, stop_on=("death",))
-            except Replan as exc:
-                cache.invalidate(cell, dimension=dim)
-                code, _ = failure(exc)
-                if code == "protected_region":
-                    record_protected_cell(cell, memo_for(state), dim)
-                if code != "place_failed" or "抢占" in str(exc):
-                    raise
-                placed = _block_name(ex.client.get_block(pos, use_cache=False))
-                if placed in (first_item, item):
-                    yield rec("place", {"placed": placed, "pos": pos}, item=placed, pos=pos, recovered=True)
-                    break
-                if attempt or placed not in AIR:
-                    raise
-                yield rec("place", item=item, pos=pos, error_code=code)
-
-                state.refresh_inventory(ex.client)
-                backup = _pick_cap_block(state, exclude=item)
-                if backup is None and state.count(item) == 0:
-                    raise
-                st = self._cap_status(ex, state, stand_cell, dim)
-                can_place = self._can_place_cap(ex, st, cell)
-                shifted = False
-                if backup is None or not can_place:
-                    before = feet_pos(st)
-                    yield from self._adjust_cap_stance(ex, st, stand_cell, retry=True)
-                    st = self._cap_status(ex, state, stand_cell, dim)
-                    shifted = math.dist(before, feet_pos(st)) > 0.05
-                    can_place = self._can_place_cap(ex, st, cell)
-                # 上一步 yield 或微调期间，第一次放置仍可能迟到。
-                placed = _block_name(ex.client.get_block(pos, use_cache=False))
-                if placed == first_item:
-                    yield rec("place_confirmed", {"placed": placed, "pos": pos}, item=placed, pos=pos)
-                    break
-                if placed not in AIR or not can_place or (backup is None and not shifted):
-                    raise
-                item = backup or item
-            else:
-                cache.invalidate(cell, dimension=dim)
-                yield rec("place", res, item=item, pos=pos)
-                break
+    def _place_cell(self, ex: "Executor", state: "State", item: str, cell: tuple[int, int, int], *, dim: str):
+        try:
+            res = ex.place(item, pos=list(cell), stop_on=("death",))
+        except Replan as exc:
+            if failure(exc)[0] == "protected_region":
+                record_protected_cell(cell, memo_for(state), dim)
+            raise
+        voxel_cache_for(state).invalidate(cell, dimension=dim)
+        yield rec("place", res, item=item, pos=list(cell))
         state.refresh_inventory(ex.client)
 
     def _dig_if_solid(
@@ -1001,13 +897,17 @@ class NightShelter(Skill):
             icx, icy, icz = plan["inner_cell"]
             inner_pt = [icx + 0.5, float(icy), icz + 0.5]
             yield rec("move_to", ex.move_to(pos=inner_pt, rng=0.4, timeout=8.0, retries=0, stop_on=("death",)), pos=inner_pt)
-            stand_cell = (icx, icy, icz)
+            st_in = state.refresh_status(ex.client, max_age_s=0)
             c1_0, c1_1 = plan["seal_cells"]
+            cur_pos = st_in.get("pos") or inner_pt
+            if math.hypot(float(cur_pos[0]) - (c1_0[0] + 0.5), float(cur_pos[2]) - (c1_0[2] + 0.5)) < 0.81:
+                yield rec("move_to", ex.move_to(pos=inner_pt, rng=0.25, timeout=5.0, retries=0, stop_on=("death",)), pos=inner_pt)
             for sc in (c1_0, c1_1):
                 cap_item = _pick_cap_block(state)
                 if cap_item is None:
                     raise Replan("缺少非重力封口方块")
-                yield from self._place_cell(ex, state, cap_item, sc, stand_cell=stand_cell, dim=dim)
+                yield from self._place_cell(ex, state, cap_item, sc, dim=dim)
+            stand_pos = [icx, int(plan["stand_y"]), icz]
         else:
             # 垂直下挖前若脚底偏移格心过多，先居中防卡边导致 blocked_by_self
             if abs(float(px) - (fx + 0.5)) > 0.2 or abs(float(pz) - (fz + 0.5)) > 0.2:
@@ -1019,26 +919,28 @@ class NightShelter(Skill):
                 need_collect = _count_cap_blocks(state) < req_caps
                 yield from self._dig_cell(ex, state, cell, snap[cell], collect=need_collect, dim=dim)
 
-            stand_cell = (fx, int(plan["stand_y"]), fz)
+            # 实机中等待重力落地稳定再封口（GridWorld 等无重力桩 on_ground=True 不等待）
+            self._settle(ex, state)
 
             if mode == "dig2_anchor_fill1":
                 anchor_item = _pick_cap_block(state)
                 if anchor_item is None:
                     raise Replan("缺少锚点方块")
-                yield from self._place_cell(ex, state, anchor_item, plan["anchor_cell"], stand_cell=stand_cell, dim=dim)
+                yield from self._place_cell(ex, state, anchor_item, plan["anchor_cell"], dim=dim)
 
             cap_item = _pick_cap_block(state)
             if cap_item is None:
                 raise Replan("缺少非重力封顶方块")
-            yield from self._place_cell(ex, state, cap_item, plan["cap_cell"], stand_cell=stand_cell, dim=dim)
+            yield from self._place_cell(ex, state, cap_item, plan["cap_cell"], dim=dim)
+            stand_pos = [fx, int(plan["stand_y"]), fz]
 
         setter = getattr(state, "set_sealed_shelter", None)
         entered_at = time.monotonic()
         if callable(setter):
             setter({
+                "pos": stand_pos,
                 "cap": list(plan["cap_cell"]),
                 "kind": mode,
-                "pos": list(stand_cell),
                 "dim": "overworld",
                 "entered_at": entered_at,
             })

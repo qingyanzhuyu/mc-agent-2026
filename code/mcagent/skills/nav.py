@@ -45,17 +45,6 @@ PLACE_REACH = 3.5
 SELF_OVERLAP = 0.81
 PLAYER_HEIGHT = 1.8
 
-
-def block_overlaps_player(feet: Pos, block: Pos) -> bool:
-    """Test a full block against the standing player's box, with horizontal margin."""
-    return (
-        abs(feet[0] - (block[0] + 0.5)) < SELF_OVERLAP
-        and abs(feet[2] - (block[2] + 0.5)) < SELF_OVERLAP
-        and feet[1] < block[1] + 1.0
-        and feet[1] + PLAYER_HEIGHT > block[1]
-    )
-
-
 _CARDINAL_DIRS: tuple[tuple[int, int], ...] = ((1, 0), (-1, 0), (0, 1), (0, -1))
 
 #: 破拆时上方不能是重力或液体方块，否则会掉落伤害或淹没
@@ -247,7 +236,9 @@ def step_up_1x2(ex: "Executor", state: "State", blocks: Sequence[Pos],
     last: Optional[list[float]] = None
     for pos in blocks:
         cur = _fresh_pos(ex, state)
-        if block_overlaps_player(cur, pos) and last is not None:
+        horiz = abs(cur[0] - (pos[0] + 0.5)) < SELF_OVERLAP and abs(cur[2] - (pos[2] + 0.5)) < SELF_OVERLAP
+        vert = cur[1] < pos[1] + 1.0 and cur[1] + PLAYER_HEIGHT > pos[1]
+        if horiz and vert and last is not None:
             top = [last[0] + 0.5, last[1] + 1, last[2] + 0.5]
             yield rec("step_up_to", ex.move_to(pos=top, rng=0.4, timeout=20.0, retries=0), pos=top)
         if block_name(ex, pos) in AIR:
