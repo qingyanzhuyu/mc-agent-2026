@@ -1885,9 +1885,8 @@ def _same_escape_kind(active_escape: Optional[str], hazard_kind: str) -> bool:
     )
 
 
-_VOID_NON_SOLID: frozenset[str] = frozenset({
-    "air", "cave_air", "void_air", "lava", "flowing_lava",
-})
+_VOID_LAVA = frozenset({"lava", "flowing_lava"})
+_VOID_NON_SOLID = _VOID_LAVA | {"air", "cave_air", "void_air"}
 
 
 class SafetyMonitor:
@@ -1906,6 +1905,7 @@ class SafetyMonitor:
         self.interval_s = interval_s
         self.continuous = continuous
         self.refresh_inventory = refresh_inventory
+        self._fall_frame: tuple[float, dict, bool, bool] | None = None
         self._get_block_key: Optional[tuple] = None
         self._get_block_supports_use_cache: Optional[bool] = None
         self._active: set[str] = set()
@@ -1988,10 +1988,102 @@ class SafetyMonitor:
             supports_use_cache = self._get_block_supports_use_cache
         return fn(pos, use_cache=False) if supports_use_cache else fn(pos)
 
+    @staticmethod
+    def _support_corners(pos, under: list[int]):
+        # 0.3 格半宽 + /status 一位小数的 0.05 舍入容差。中心格已单查。
+        x, _, z = pos
+        cx, by, cz = under
+        for bx in range(math.floor(x - 0.35), math.floor(x + 0.35) + 1):
+            for bz in range(math.floor(z - 0.35), math.floor(z + 0.35) + 1):
+                if (bx, bz) != (cx, cz):
+                    yield (bx, by, bz)
+
+    def _observe_fall(self, st: dict, at: float, vy: float | None, *, reset: bool) -> bool:
+        if st.get("ready") is False:
+            self._fall_frame = None
+            return False
+        previous = None if reset else self._fall_frame
+        drop = 0.0
+        was_descending = False
+        if previous is not None:
+            last_at, last, descending, confirmed = previous
+            if at == last_at:
+                # 缓存状态和动作回执不是新样本；不按监控循环次数累计。
+                return st == last and confirmed
+            if (st.get("dimension") == last.get("dimension") and st.get("server") == last.get("server")
+                    and st.get("last_death") == last.get("last_death")):
+                drop = last["pos"][1] - st["pos"][1]
+                was_descending = descending
+        descending = st.get("on_ground") is False and (vy < 0 if vy is not None else drop > 0)
+        # §3.1: velocity 为格/秒，缺失时沿用相邻真实状态间的大幅落差兜底。
+        fast = vy <= -0.25 if vy is not None else drop >= self.config.void_fall_delta
+        confirmed = descending and (fast or was_descending)
+        self._fall_frame = (at, st, descending, confirmed)
+        return confirmed
+
+    def _check_fall_footprint(self, evidence: dict, name: str, *, world_bottom: bool) -> None:
+        from .skills.items import is_clear_space
+        from .skills.voxel_cache import has_batch_get_blocks
+
+        def is_landing(block, block_name: str) -> bool:
+            return bool(block_name and block_name not in _VOID_LAVA and (
+                not is_clear_space(block) or (block.get("properties") or {}).get("waterlogged") in (True, "true")
+            ))
+
+        if is_landing(evidence.get("block", {}), name):
+            return
+        under = evidence["pos"]
+        pos = evidence["status_pos"]
+        corners = list(self._support_corners(pos, under))
+        # 缓存只复用静止时的中心实心块。边缘与下坠探测不复用角点或深度；
+        # 同一个中心格内移动也能改变脚底覆盖范围。
+        columns = corners.copy()
+        if name not in _VOID_LAVA:
+            columns.insert(0, tuple(under))
+        incomplete = not name
+        # 四层含脚下第一格；恰好落三格时第四层已有支撑。
+        depth = 1 if name == "void_air" or world_bottom else 4
+        for dy in range(depth):
+            cells = [(x, y - dy, z) for x, y, z in columns] if dy else corners
+            if not cells:
+                continue
+            batch = None
+            if len(cells) > 1 and has_batch_get_blocks(self.client):
+                batch = self.client.get_blocks_batch(cells, use_cache=False)
+            checked = evidence.setdefault("below_checked" if dy else "aabb_checked", [])
+            for cell in cells:
+                bpos = list(cell)
+                try:
+                    block = self._get_block_uncached(bpos) if batch is None else batch.get(cell, {})
+                except ApiError as err:
+                    if err.code != "not_loaded":
+                        raise
+                    evidence["error"] = err.code
+                    block = {}
+                bname = str(block.get("name") or "").removeprefix("minecraft:")
+                checked.append({"pos": bpos, "name": bname})
+                if is_landing(block, bname):
+                    if not dy:
+                        evidence["aabb_support"] = checked[-1]
+                    return
+                if not bname:
+                    incomplete = True
+                elif bname in _VOID_LAVA:
+                    columns.remove((cell[0], under[1], cell[2]))  # 岩浆下的实心块不是落点。
+        if name == "void_air":
+            evidence["risk"] = "脚下虚空空气(void_air)：疑似坠入虚空"
+        elif world_bottom:
+            evidence["risk"] = "接近世界底部(y<=-60)且脚下无实心支撑：疑似坠入虚空"
+        elif not incomplete:
+            evidence["risk"] = "脚下连续空气且正在下落：疑似坠落/深坑"
+        elif pos[1] <= 8:
+            evidence["risk"] = "接近虚空(y<=8)且未确认落点：疑似坠入虚空"
+
     def _check_support(self) -> None:
         s = self.state
         with s._lock:
             st, site, revision = s.st, s._support_site, s._support_revision
+            at = s.status_at
             cached, edit = s.support, s._support_edit
             rc = s.risk_context
             guard = rc["void_guard"] or rc["near_void"]
@@ -2017,6 +2109,7 @@ class SafetyMonitor:
             falling = prev_y is not None and prev_y - y >= self.config.void_fall_delta
             ascending = prev_y is not None and y - prev_y > 0.05
         self._last_y = y
+        confirmed_fall = self._observe_fall(st, at, velocity[1] if velocity is not None else None, reset=prev_y is None)
         # 潜行且仍在地面上（如搭桥探边准备放下一块）受原版潜行防坠保护，不把待放空气格误判为坠落
         if on_ground is True and st.get("sneaking") and not falling:
             s._publish_support(revision, {
@@ -2050,9 +2143,15 @@ class SafetyMonitor:
                 s._publish_support(revision, evidence)
                 return
         try:
-            block = self._get_block_uncached(under)
+            try:
+                block = self._get_block_uncached(under)
+            except ApiError as err:
+                if guard or err.code != "not_loaded" or y > 8:
+                    raise
+                evidence["error"] = err.code
+                block = {}
             evidence["block"] = block
-            name = str(block.get("name", "")).removeprefix("minecraft:")
+            name = str(block.get("name") or "").removeprefix("minecraft:")
             if guard:
                 if name in ("air", "cave_air", "void_air"):
                     # 玩家水平碰撞箱 0.6×0.6（半宽 0.3，叠加上 /status 一位小数四舍五入容差 0.05 → ±0.35）：
@@ -2060,10 +2159,7 @@ class SafetyMonitor:
                     # 需核对碰撞箱四角是否存在实心承重块，避免把正常贴边行走误判为悬空并误发 /stop。
                     has_aabb_support = False
                     if on_ground is True and not falling:
-                        corners = sorted({
-                            (math.floor(pos[0] + dx), under[1], math.floor(pos[2] + dz))
-                            for dx in (-0.35, 0.35) for dz in (-0.35, 0.35)
-                        } - {tuple(under)})
+                        corners = self._support_corners(pos, under)
                         aabb_checked = []
                         for cx, cy, cz in corners:
                             cpos = [cx, cy, cz]
@@ -2081,30 +2177,9 @@ class SafetyMonitor:
                 elif not name:
                     evidence["risk"] = "高风险路径脚下方块未知"
             else:
-                near_world_bottom = y <= -60.0
-                if name == "void_air":
-                    evidence["risk"] = "脚下虚空空气(void_air)：疑似坠入虚空"
-                elif near_world_bottom and name in ("air", "cave_air", "") and not ascending:
-                    evidence["risk"] = "接近世界底部(y<=-60)且脚下无实心支撑：疑似坠入虚空"
-                elif name in ("air", "cave_air") and falling:
-                    # 普通地形下落时再往下探 3 格，区分正常下 1~3 格零摔伤台阶/山坡与真悬空/深坑（>=4 格）
-                    has_near_ground = False
-                    below_checked = []
-                    for dy in (1, 2, 3):
-                        bpos = [under[0], under[1] - dy, under[2]]
-                        b = self._get_block_uncached(bpos)
-                        bname = str(b.get("name", "")).removeprefix("minecraft:")
-                        below_checked.append({"pos": bpos, "name": bname})
-                        if bname in ("lava", "flowing_lava"):
-                            break
-                        if bname and bname not in _VOID_NON_SOLID:
-                            has_near_ground = True
-                            break
-                    evidence["below_checked"] = below_checked
-                    if not has_near_ground:
-                        evidence["risk"] = "脚下连续空气且正在下落：疑似坠落/深坑"
-                elif not name and falling:
-                    evidence["risk"] = "脚下方块未知且正在下落：疑似虚空边缘"
+                world_bottom = y <= -60 and name in ("air", "cave_air", "") and not ascending
+                if confirmed_fall or name == "void_air" or world_bottom:
+                    self._check_fall_footprint(evidence, name, world_bottom=world_bottom)
         except ApiError as e:
             evidence["error"] = e.code
             if guard:

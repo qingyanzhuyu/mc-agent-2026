@@ -135,6 +135,13 @@ class _OreDropUncollected(Replan):
     """合规工具挖掘且无告警，但掉落物未立即入包；矿脉尚有邻矿时可继续采完。"""
 
 
+def _is_ore_preemption(err: Replan, code: str) -> bool:
+    message = str(err)
+    return code in ("interrupted", "void_risk") or any(
+        marker in message for marker in ("抢占", "void_risk", "interrupted")
+    )
+
+
 def _halt_residual_motion(ex: "Executor", state: "State") -> dict:
     """残留水平速度过高时主动刹停，防止 path_not_found 后惯性/按键粘连导致阶梯站位偏移。"""
     status = state.refresh_status(ex.client, max_age_s=0)
@@ -896,7 +903,9 @@ class SmeltIron(Skill):
             vpos = nearby[0]
             try:
                 yield from self._mine(ex, state, vpos, IRON_ORES, "raw_iron")
-            except Replan:
+            except Replan as err:
+                if _is_ore_preemption(err, failure(err)[0]):
+                    raise
                 excluded.add(tuple(vpos))
                 state.refresh_inventory(ex.client)
                 if best_pickaxe(state) not in STONE_OR_BETTER_PICKS:
@@ -963,6 +972,9 @@ class SmeltIron(Skill):
                 continue
             except Replan as err:
                 code, _ = failure(err)
+                # 安全层抢占不是不可达证据，也不能用 /stop 打断安全层的逃生动作。
+                if _is_ore_preemption(err, code):
+                    raise
                 if isinstance(err, _OreRouteUnconfirmed) or (isinstance(err, NavRouteBlocked) and err.__cause__ is None):
                     code = "arrival_unconfirmed"
                 elif code == "read_timeout":
@@ -975,20 +987,6 @@ class SmeltIron(Skill):
                 )
                 if route_skip:
                     _halt_residual_motion(ex, state)
-                if "void_risk" in str(err):
-                    # 趋近悬崖/深坑暴露矿时触发 void_risk 抢占：以非站位绑定全局拉黑（stance_cell=None, ttl=300s），
-                    # 防止脱险位移跨区块或 clear_stance_blacklist_if_moved 后下拍重复跳崖死循环
-                    excluded.add(tuple(pos))
-                    err_st = state.refresh_status(ex.client, max_age_s=0)
-                    _session_excluded_for(ex.client, state, err_st).add(tuple(pos))
-                    voxel_cache_for(state).mark_unreachable(
-                        "smelt_iron",
-                        pos,
-                        dimension=str(err_st.get("dimension") or "overworld"),
-                        stance_cell=None,
-                        ttl_s=300.0,
-                    )
-                    raise
                 if not dig_skip and (
                     (
                         in_reach_only

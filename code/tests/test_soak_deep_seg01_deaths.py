@@ -669,8 +669,8 @@ class TestSoakDeepSeg01Deaths(unittest.TestCase):
         self.assertTrue(any(c[0] == -1 for c in w.dug), f"expected safe -X climb cells: {w.dug}")
         self.assertLess(w.st["pos"][0], 0.0)
 
-    def test_smelt_iron_void_risk_blacklist_persists_across_chunks_and_escape_move(self) -> None:
-        # 复现 seg-05 INC-001：smelt_iron 趋近悬崖铁矿 [-40, 60, 92] 触发 void_risk，脱险位移跨区块后仍必须持续拉黑该矿
+    def test_smelt_iron_void_preemption_keeps_target_after_cross_chunk_escape(self) -> None:
+        # seg-05 INC-001：安全抢占不是矿点不可达的证据。
         from mcagent.runtime import Replan
         from mcagent.skills.iron import SmeltIron, reset_iron_memo
 
@@ -701,7 +701,7 @@ class TestSoakDeepSeg01Deaths(unittest.TestCase):
         w.st["pos"] = [-52.7, 54.2, 83.7]
         state.refresh_status(ex.client, max_age_s=0)
         cands = SmeltIron()._ore_candidates(ex, state, radius=32)
-        self.assertNotIn(cliff_ore, cands, "cliff ore must remain globally blacklisted across chunks after void_risk")
+        self.assertIn(cliff_ore, cands)
 
     def test_smelt_iron_blocks_low_hp_unarmored_deep_cave_descent(self) -> None:
         # 复现 seg-05 t=239s：hp=5 无甲无盾无粗铁时禁止再下矿寻铁；hp=9.5 时过滤深洞远矿 [-77, 43, 60]

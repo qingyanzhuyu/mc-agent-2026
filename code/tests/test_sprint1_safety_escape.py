@@ -403,7 +403,7 @@ class Sprint1RuntimeSafetyTests(unittest.TestCase):
         self.assertEqual(client.stops, 1)
         self.assertTrue(state.get_support().get("risk"))
 
-    def test_check_support_empty_unknown_block_while_falling_triggers_void_risk(self) -> None:
+    def test_check_support_unknown_block_does_not_prove_a_pit_away_from_void(self) -> None:
         client = _ProbeSafetyClient(
             blocks={(1, 63, 0): {"name": ""}},
             st={
@@ -414,8 +414,8 @@ class Sprint1RuntimeSafetyTests(unittest.TestCase):
         state = State(dataclasses.replace(RuntimeConfig(), stop_cooldown_s=10))
         mon = SafetyMonitor(client, state, Executor(client, state, log=lambda *_: None))
         mon.tick()
-        self.assertEqual(client.stops, 1)
-        self.assertTrue(state.get_support().get("risk"))
+        self.assertEqual(client.stops, 0)
+        self.assertFalse(state.get_support().get("risk"))
 
     def test_check_support_void_guard_true_triggers_immediately_on_air(self) -> None:
         client = _ProbeSafetyClient(

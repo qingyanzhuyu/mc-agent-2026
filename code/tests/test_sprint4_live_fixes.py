@@ -4,10 +4,9 @@ from __future__ import annotations
 import unittest
 
 from mcagent.loop.policy import RulePlanner
-from mcagent.runtime import Executor, Replan, SafetyMonitor, State
-from mcagent.skills.iron import SmeltIron, reset_iron_memo
+from mcagent.runtime import SafetyMonitor
 from mcagent.skills.testing import GridWorld, drive
-from mcagent.skills.voxel_cache import reset_all_voxel_caches, voxel_cache_for
+from mcagent.skills.voxel_cache import reset_all_voxel_caches
 from mcagent.skills.world_memo import memo_for, reset_all_world_memos
 
 
@@ -15,7 +14,6 @@ class Sprint4LiveSoakRegressionTests(unittest.TestCase):
     def setUp(self) -> None:
         reset_all_world_memos()
         reset_all_voxel_caches()
-        reset_iron_memo()
 
     def test_heal_does_not_preempt_passive_hunt_when_foraging_without_food(self) -> None:
         w = GridWorld(pos=[0.5, 64.0, 0.5], items={"stone_sword": 1})
@@ -66,31 +64,6 @@ class Sprint4LiveSoakRegressionTests(unittest.TestCase):
         assert dec2 is not None
         self.assertEqual(dec2.skill.name, "manage_camp_chest")
         self.assertEqual(dec2.skill.args["mode"], "setup")
-
-    def test_smelt_iron_blacklists_cliff_ore_on_void_risk_preemption(self) -> None:
-        ore_pos = [10, 58, 0]
-
-        class _CliffIronWorld(GridWorld):
-            def find_blocks(self, types=None, radius=16, limit=20, **_):
-                if types and any("iron" in t for t in types):
-                    return {"blocks": [{"name": "iron_ore", "pos": list(ore_pos)}]}
-                return {"blocks": []}
-
-            def move_to(self, *args, **kwargs):
-                raise Replan("动作被安全层抢占: void_risk: 脚下连续空气且正在下落：疑似坠落/深坑")
-
-        w = _CliffIronWorld(
-            blocks={(0, 63, 0): "stone", (6, 59, 0): "stone", tuple(ore_pos): "iron_ore"},
-            pos=[0.5, 64.0, 0.5],
-            items={"stone_pickaxe": 1, "coal": 4, "furnace": 1},
-        )
-        ex, state = w.session()
-        state.st.update(dimension="overworld", ready=True, alive=True)
-        with self.assertRaisesRegex(Replan, "void_risk"):
-            drive(SmeltIron(count=3), ex, state)
-        self.assertTrue(
-            voxel_cache_for(state).is_unreachable("smelt_iron", ore_pos, dimension="overworld", stance_cell=(0, 64, 0))
-        )
 
     def test_skeleton_cover_zero_displacement_falls_through_to_real_flee(self) -> None:
         from mcagent.skills.safety_escape import EmergencyEscape
