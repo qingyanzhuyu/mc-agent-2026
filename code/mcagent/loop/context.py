@@ -19,6 +19,7 @@ from ..planner.objective import (
     collect_objective_candidates,
     effective_include_stages,
     format_objective_candidate_line,
+    has_quick_iron_candidate,
     render_objective_menu,
     render_suspended_section,
 )
@@ -486,8 +487,9 @@ class DecisionContext:
             susp_block = susp_block[:357] + "..."
 
         cur_gid = self.current_objective.goal_id if self.current_objective is not None else None
+        defer_unscouted = has_quick_iron_candidate(self.eligible_goals)
 
-        def _roi_key(pair: tuple[int, ObjectiveCandidate]) -> tuple[int, int, float, int, int, float, int]:
+        def _roi_key(pair: tuple[int, ObjectiveCandidate]) -> tuple[int, bool, int, float, int, int, float, int]:
             idx, c = pair
             m_roi = (
                 float(c.marginal_roi)
@@ -496,6 +498,7 @@ class DecisionContext:
             )
             return (
                 1 if (cur_gid is not None and c.goal_id == cur_gid) else 0,
+                not (defer_unscouted and c.unscouted_resource),
                 1 if c.score > 0 else 0,
                 round(m_roi, 6),
                 1 if c.prereqs_met else 0,
