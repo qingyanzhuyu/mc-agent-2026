@@ -8,7 +8,7 @@ from typing import Any, Iterator
 from unittest.mock import patch
 
 from mcagent.client import ApiError
-from mcagent.loop import CampaignPlanner, LoopConfig, MainLoop, RulePlanner, reset_world_memo
+from mcagent.loop import GOAL_MAP, CampaignPlanner, LoopConfig, MainLoop, RulePlanner, reset_world_memo
 from mcagent.runtime import Replan, RuntimeConfig, State
 from mcagent.skills import Param, Skill, rec
 from mcagent.skills.base import _COOLDOWN
@@ -437,7 +437,7 @@ class TestMainLoopSafetyIntentAck(unittest.TestCase):
         self.assertEqual(res.stop_reason, "max_steps_reached")
         self.assertGreaterEqual(res.skills_completed, 2)
         self.assertEqual(executed[0], ("emergency_escape", {"intent": "flee"}))
-        self.assertEqual(executed[1], ("gather_wood", {"count": 3}))
+        self.assertEqual(executed[1], ("gather_wood", GOAL_MAP["prep_wood"].args_dict))
         self.assertEqual(sum(1 for name, _ in executed if name == "emergency_escape"), 1)
         self.assertIsNone(state.safety_intent)
 
@@ -527,7 +527,7 @@ class TestMainLoopSafetyIntentAck(unittest.TestCase):
 
         self.assertEqual(res.stop_reason, "max_steps_reached")
         self.assertEqual(executed[0], ("emergency_escape", {"intent": "douse"}))
-        self.assertEqual(executed[1], ("gather_wood", {"count": 3}))
+        self.assertEqual(executed[1], ("gather_wood", GOAL_MAP["prep_wood"].args_dict))
         self.assertIsNone(state.safety_intent)
 
 

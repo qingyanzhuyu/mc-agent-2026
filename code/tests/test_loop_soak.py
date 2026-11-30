@@ -361,7 +361,7 @@ class MainLoopDeathAndProgressionTests(unittest.TestCase):
 
     def _make_island_blocks(self) -> dict:
         blocks = {(x, 63, 0): "grass_block" for x in range(-1, 10)}
-        for i in range(6):
+        for i in range(14):  # 两轮起步批次：首次采集及清包重生后再采集
             blocks[(2 + i, 64, 0)] = "oak_log"
         for i in range(12):
             blocks[(2 + i, 64, 2)] = "stone"
@@ -420,7 +420,7 @@ class MainLoopDeathAndProgressionTests(unittest.TestCase):
             obs = SoakObserver(tmp, world_snapshot_id="void-snap-drop", source="local-target")
             planner = CampaignPlanner(mode="campaign", min_verified="offline")
             cfg = LoopConfig(
-                max_steps=26, idle_sleep_s=0.0, respawn_poll_s=0.001, enable_monitor=False
+                max_steps=50, idle_sleep_s=0.0, respawn_poll_s=0.001, enable_monitor=False
             )
             loop = MainLoop(world, state, ex, planner, config=cfg, observer=obs, log=lambda *_: None)
 

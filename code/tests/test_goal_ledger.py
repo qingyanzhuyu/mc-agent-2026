@@ -156,12 +156,14 @@ class RankingTelemetryStopLossAndLlmHintTests(unittest.TestCase):
         ranked = rank_actionable_goals(state, all_active)
         self.assertGreater(len(ranked), 0)
 
-        # 空包首步仍是 0 分的备木，但继承的是低成本石器链的分值。
+        # 空包首步为 0 分的备木；根目标可随成本估计变化。
         top = ranked[0]
         self.assertEqual(top.step_goal.id, "prep_wood")
         self.assertEqual(top.step_goal.score, 0)
-        self.assertEqual(top.root_goal.id, "upgrade_tools")
-        self.assertEqual(top.path_score, GOAL_MAP["mine_stone"].score + GOAL_MAP["upgrade_tools"].score)
+        self.assertGreater(top.path_score, top.step_goal.score)
+        stone_path = rank_actionable_goals(state, all_active, target_goal="upgrade_tools")[0]
+        self.assertEqual(stone_path.step_goal.id, "prep_wood")
+        self.assertEqual(stone_path.path_score, GOAL_MAP["mine_stone"].score + GOAL_MAP["upgrade_tools"].score)
 
         # 当已持有石镐与石剑时：通往 shiny_gear(60分) 的 0 分前置 prep_furnace 排在低分旁支 breed_an_animal(5分) 之前
         mid_state = self._empty_state()
@@ -481,10 +483,9 @@ class SingleGoalLifecycleAndIncidentTests(unittest.TestCase):
 
     def _make_island_blocks(self) -> dict:
         blocks = {(x, 63, 0): "grass_block" for x in range(-1, 10)}
-        for i in range(6):
-            blocks[(2 + i, 64, 0)] = "oak_log"
-        for i in range(12):
-            blocks[(2 + i, 64, 2)] = "stone"
+        blocks.update({(2 + i, 64, 0): "oak_log" for i in range(7)})
+        # 两面采石墙在砍完树的位置附近，移动不会踩到待挖的石块上。
+        blocks.update({(x, y, z): "stone" for x in range(3, 7) for y in (64, 65) for z in (-2, 2)})
         blocks[(12, 63, 5)] = "grass_block"
         return blocks
 
@@ -529,6 +530,30 @@ class SingleGoalLifecycleAndIncidentTests(unittest.TestCase):
 
             summary = (Path(tmp) / "summary.md").read_text(encoding="utf-8")
             self.assertIn("`upgrade_tools` -> ✅ 已达成", summary)
+
+    def test_mainloop_stocks_furnace_and_spare_pick_materials_on_first_trips(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            world = RichGridWorld(blocks=self._make_island_blocks())
+            state = State()
+            ex = CountingExecutor(world, state)
+            goal = "prep_furnace"
+            obs = SoakObserver(tmp, target_goal=goal)
+            planner = CampaignPlanner(mode="campaign", min_verified="offline", target_goal=goal)
+            cfg = LoopConfig(
+                max_steps=80, idle_sleep_s=0.0, enable_monitor=False,
+                target_goal=goal, stop_on_goal=True,
+            )
+            res = MainLoop(world, state, ex, planner, config=cfg, observer=obs, log=lambda *_: None).run()
+
+            self.assertEqual(res.stop_reason, "goal_reached")
+            self.assertEqual(state.count("furnace"), 1)
+            with self.subTest(material="stone"):
+                self.assertEqual(obs.skill_stats["mine_stone"]["started"], 1)
+                self.assertGreaterEqual(state.count("cobblestone"), 3)  # 备用石镐
+            with self.subTest(material="wood"):
+                self.assertEqual(obs.skill_stats["gather_wood"]["started"], 1)
+                # 盾牌 6 + 两把镐的木棍 2 + 燃料和火把 8。
+                self.assertGreaterEqual(4 * state.count("oak_log") + state.count("oak_planks"), 16)
 
     def test_advancement_only_target_goal_detected_immediately_without_25s_throttle(self):
         @register

@@ -221,7 +221,6 @@ class TestSurvivalReadinessGates(unittest.TestCase):
             1.0,
         )
         ranked_empty = rank_actionable_goals(empty_state, GOALS, is_day=True)
-        self.assertEqual(ranked_empty[0].root_goal.id, "upgrade_tools")
         self.assertEqual(ranked_empty[0].step_goal.id, "prep_wood")
 
         stone_state = _make_state(items={"stone_pickaxe": 1, "cobblestone": 8}, is_day=True)

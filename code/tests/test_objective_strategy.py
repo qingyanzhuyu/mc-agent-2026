@@ -765,8 +765,8 @@ class ObjectiveStrategyAsyncAndTriggersTests(unittest.TestCase):
         )
         with patch.object(ok_llm, "ask_json", side_effect=AssertionError("legacy 必须直接使用规则")):
             d_leg = cp_leg_llm.select(st_llm, [])
-        self.assertEqual((d_leg.source, d_leg.skill.name, d_leg.skill.args),
-                         ("rule", "gather_wood", {"count": 3, "night_start": False}))
+        rule_skill = RulePlanner(min_verified="offline").choose(st_llm).skill
+        self.assertEqual((d_leg.source, d_leg.skill.name, d_leg.skill.args), ("rule", rule_skill.name, rule_skill.args))
         self.assertIsNone(d_leg.objective)
         self.assertEqual(llm_rows, [])
 
@@ -785,8 +785,10 @@ class ObjectiveStrategyAsyncAndTriggersTests(unittest.TestCase):
         )
         cp_rule_fb = CampaignPlanner(mode="campaign", strategy="rule", use_llm=True, llm=bad_llm, min_verified="offline")
         d_fb = cp_rule_fb.select(st_llm, [])
-        self.assertEqual((d_fb.source, d_fb.skill.name, d_fb.skill.args),
-                         ("llm_fallback_rule", "gather_wood", {"count": 3, "night_start": False}))
+        self.assertEqual(
+            (d_fb.source, d_fb.skill.name, d_fb.skill.args),
+            ("llm_fallback_rule", rule_skill.name, rule_skill.args),
+        )
 
         out = io.StringIO()
         with patch.object(loop_main.Client, "probe", return_value="unauthorized"), redirect_stdout(out):
