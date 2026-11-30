@@ -329,6 +329,8 @@ class _EnvironmentBlock:
         if error.wake_on == "inventory_changed":
             return _inv_fingerprint(state.inventory) if not state.inventory_dirty else None
         status = state.snapshot()
+        if error.wake_on == "survey_spiral_ready":
+            return status.get("dimension") or "overworld"
         if error.wake_on in ("day", "night"):
             return status.get("is_day") if isinstance(status.get("is_day"), bool) else None
         pos = status.get("pos")
@@ -344,6 +346,13 @@ class _EnvironmentBlock:
         return status.get("dimension"), math.floor(pos[0] / 16), math.floor(pos[2] / 16)
 
     def wake_if_changed(self, state: State) -> bool:
+        if self.error.wake_on == "survey_spiral_ready":
+            # 与体检前置共用站位冷却：同区块脱困或原地到期都能唤醒。
+            status = state.snapshot()
+            dim = status.get("dimension") or "overworld"
+            return dim != self.observation or not memo_for(state).is_survey_spiral_blocked(
+                status.get("pos"), dimension=dim,
+            )
         current = self.observe(self.error, state)
         if current is None or current == self.observation:
             return False
