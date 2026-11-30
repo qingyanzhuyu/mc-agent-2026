@@ -8,19 +8,26 @@ from ..runtime import EnvBlocked, Replan
 from .base import Param, Skill, failure, rec
 from .batch_dig import FAST_DIG_REACH
 from .camp_plan import state_dim
-from .field import LocalMoveMiss, _drop_name, collect_drops, move_local, scan_blocks, scan_entities, settle_local_status
+from .field import (
+    LocalMoveMiss, _drop_name, clear_placement_cover, collect_drops, is_placement_space, move_local,
+    place_block, scan_blocks, scan_entities, settle_local_status,
+)
 from .interaction import use_item_on
 from .items import AIR, bare
+from .nav import overlaps_player_aabb
+from .observations import observe_block
 from .recipes import RECIPES, _ingredient_items, craft_recipe
 from .registry import register
-from .sightline import DIG_EYE_REACH, ENTITY_EYE_REACH, block_center, can_reach_block, eye_to_block_dist
+from .sightline import (
+    DIG_EYE_REACH, ENTITY_EYE_REACH, STATION_EYE_REACH, block_center, can_reach_block, eye_to_block_dist,
+)
 from .survival import (
     _BREED_PROGRESS, _PASSABLE, _PLANKS, _PLANT_PROGRESS, _SUPPORT, _above, _approach, _block,
     _can_reach, _cell, _center, _fresh_inventory, _has_progress, _neighbors, _on_ground,
     _plank_plan, _require_ready, _site_missing, _stand_for,
 )
 from .voxel_cache import voxel_cache_for
-from .workstations import reclaim_field_station, record_placed_station
+from .workstations import reclaim_field_station
 
 
 # criteria-1.21.11.json husbandry/plant_seed，物品映射到本次必须观察到的作物方块。
@@ -89,19 +96,49 @@ def _craft_planks_from_logs(ex, state, needed_planks: int):
             break
 
 
+def _safe_table_spot(ex, stance, pos):
+    return (
+        not overlaps_player_aabb(stance["pos"], pos)
+        and bare(observe_block(ex, _above(pos, -1), force=True).get("name")) in _SUPPORT
+        and can_reach_block(ex, stance, pos, reach=STATION_EYE_REACH, reject_waterlogged=True)
+    )
+
+
 def _place_local_table(ex, state):
-    status = state.refresh_status(ex.client, max_age_s=0)
-    _require_ready(status)
-    self_cell = _cell(status["pos"])
-    for cand in _neighbors(self_cell):
-        if _block(ex, cand) in AIR and _block(ex, _above(cand, -1)) in _SUPPORT:
-            res = ex.place(item="crafting_table", pos=list(cand))
-            voxel_cache_for(state).invalidate(cand, dimension=state_dim(state))
-            yield rec("place", res, item="crafting_table", pos=list(cand))
-            record_placed_station(state, "crafting_table", cand)
-            _fresh_inventory(ex, state)
-            return cand
-    return None
+    stance = state.refresh_status(ex.client, max_age_s=0)
+    if not _on_ground(stance):
+        raise Replan("未确认安全落地，暂停放置工作台")
+    cover = None
+    for pos in _neighbors(_cell(stance["pos"])):
+        block = observe_block(ex, pos, force=True)
+        name = bare(block.get("name"))
+        if name not in AIR and (cover is not None or name != "leaf_litter" or not is_placement_space(block)):
+            continue
+        if not _safe_table_spot(ex, stance, pos):
+            continue
+        if name in AIR:
+            break
+        cover = pos
+    else:
+        if cover is None:
+            raise EnvBlocked(
+                "当前站位四邻无安全工作台放置位，请换站位",
+                missing_predicate="safe_placement_site:crafting_table",
+                searched_volume="当前站位同高四邻",
+                wake_on="cell_or_inventory_changed",
+            )
+        pos = cover
+        yield from clear_placement_cover(ex, state, pos, stance)
+        after = state.refresh_status(ex.client, max_age_s=0)
+        if (not _on_ground(after) or after.get("dimension") != stance.get("dimension")
+                or not _safe_table_spot(ex, after, pos)):
+            raise Replan("清理地被后工作台放置位已不安全，请重新观察")
+
+    newly_placed = False
+    for record in place_block(ex, state, "crafting_table", pos):
+        newly_placed |= record["op"] == "place"
+        yield record
+    return pos, newly_placed
 
 
 def _craft_wooden_hoe(ex, state):
@@ -121,11 +158,9 @@ def _craft_wooden_hoe(ex, state):
                 raise
             yield from _craft_planks_from_logs(ex, state, 6)
             yield from craft_recipe(ex, state, "crafting_table", goal_qty=1)
-        tpos = yield from _place_local_table(ex, state)
-        if not tpos:
-            raise
-    yield from craft_recipe(ex, state, "wooden_hoe", goal_qty=1)
-    yield from reclaim_field_station(ex, state, "crafting_table", tpos, newly_placed=True)
+    tpos, newly_placed = yield from _place_local_table(ex, state)
+    yield from craft_recipe(ex, state, "wooden_hoe", goal_qty=1, table_pos=tpos)
+    yield from reclaim_field_station(ex, state, "crafting_table", tpos, newly_placed=newly_placed)
 
 
 def _seed_stance(ex, state, dimension):

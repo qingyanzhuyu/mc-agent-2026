@@ -62,6 +62,21 @@ def cut_grass(world, *, pos, **_):
     return {"dug": world.blocks.pop(tuple(pos))}
 
 
+def place_table(world, *, item, pos, **_):
+    if tuple(pos) in world.blocks:
+        raise AssertionError(f"放置前目标格不为空: {pos}")
+    world.items[item] -= 1
+    world.blocks[tuple(pos)] = item
+    return {"placed": item, "pos": pos}
+
+
+def craft_hoe(world, *, item, **_):
+    world.items["oak_planks"] -= 2
+    world.items["stick"] -= 2
+    world.items[item] = 1
+    return {"crafted": item}
+
+
 def till(world, *, pos, **_):
     world.blocks[tuple(pos)] = "farmland"
     return {"block": "farmland", "changed": True}
@@ -117,6 +132,86 @@ class SurvivalTests(unittest.TestCase):
         world = SurvivalWorld(items if items is not None else {"wheat_seeds": 3}, extra={FIELD: base})
         world.queue("find_blocks", blocks((FIELD, base)))
         return world
+
+    def plant_with_owned_table(self, extra, **status):
+        plot = (0, 63, 2)
+        world = SurvivalWorld(
+            {"wheat_seeds": 1, "crafting_table": 1, "oak_planks": 2, "stick": 2},
+            extra={plot: "dirt", **extra}, **status,
+        )
+        world.queue("advancements", progress())
+        world.queue("find_blocks", blocks((plot, "dirt")), blocks())
+        return world, plot
+
+    def test_plant_places_owned_table_through_leaf_litter_or_prefers_safe_air(self):
+        leaves = dict.fromkeys(((1, 64, 0), (-1, 64, 0), (0, 64, 1), (0, 64, -1)), "leaf_litter")
+        for needs_clear in (True, False):
+            with self.subTest(needs_clear=needs_clear):
+                extra = leaves.copy()
+                if not needs_clear:
+                    del extra[(-1, 64, 0)]
+                world, plot = self.plant_with_owned_table(extra)
+                world.queue("advancements", progress(PLANT))
+                world.queue("find_blocks", blocks((plot, "dirt")))
+                if needs_clear:
+                    world.queue("dig", cut_grass)
+                world.queue("place", place_table)
+                world.queue("craft", craft_hoe)
+                world.queue("interact", till, plant)
+
+                actions, steps = self.run_skill(world, "plant_seed")
+
+                self.assertEqual(actions, (["dig"] if needs_clear else []) +
+                                 ["place", "craft", "interact", "interact"])
+                placed = next(req for op, req in world.calls if op == "place")
+                table_pos = tuple(placed["pos"])
+                self.assertEqual(world.blocks[table_pos], "crafting_table")
+                if needs_clear:
+                    dig = next(req for op, req in world.calls if op == "dig")
+                    self.assertEqual(tuple(dig["pos"]), table_pos)
+                    self.assertFalse(dig["collect"])
+                else:
+                    self.assertEqual(table_pos, (-1, 64, 0))
+                self.assertEqual(world.items["wooden_hoe"], 1)
+                self.assertEqual(world.items["wheat_seeds"], 0)
+                self.assertEqual(world.blocks[(plot[0], plot[1] + 1, plot[2])], "wheat")
+                self.assertEqual(steps[-1]["result"], {"crop": "wheat", "advancement_confirmed": True})
+
+    def test_plant_suspends_on_no_safe_table_spot_without_digging_or_placing(self):
+        wet = (0, 64, -1)
+        world, _ = self.plant_with_owned_table({
+            (1, 64, 0): "leaf_litter",   # Overlaps the player at x=0.8.
+            (-1, 64, 0): "leaf_litter", (-1, 63, 0): "magma_block",
+            (0, 63, 1): "air",          # No support under the only air candidate.
+            wet: "leaf_litter",
+        }, pos=[0.8, 64.0, 0.5])
+        get_block = world.get_block
+
+        def with_waterlogged(pos):
+            block = get_block(pos)
+            if tuple(pos) == wet:
+                block["properties"] = {"waterlogged": "true"}
+            return block
+
+        ex, state = world.session()
+        with (patch.object(world, "get_block", side_effect=with_waterlogged),
+              self.assertRaisesRegex(EnvBlocked, "无安全工作台放置位") as ctx):
+            drive(make("plant_seed", {}), ex, state)
+
+        world.assert_exhausted()
+        self.assertEqual(ex.acts, [])
+        self.assertEqual(ctx.exception.missing_predicate, "safe_placement_site:crafting_table")
+        self.assertEqual(ctx.exception.wake_on, "cell_or_inventory_changed")
+
+    def test_plant_does_not_place_if_leaf_litter_remains_after_dig(self):
+        leaves = dict.fromkeys(((1, 64, 0), (-1, 64, 0), (0, 64, 1), (0, 64, -1)), "leaf_litter")
+        world, _ = self.plant_with_owned_table(leaves)
+        world.queue("dig", {"dug": "leaf_litter"})
+        ex, state = world.session()
+        with self.assertRaisesRegex(Replan, "清理覆盖物后.+空位未确认"):
+            drive(make("plant_seed", {}), ex, state)
+        world.assert_exhausted()
+        self.assertEqual(ex.acts, ["dig"])
 
     def test_plant_reuses_farmland_and_verifies_seed_debit_and_crop(self):
         world = self.plant_world()
@@ -579,14 +674,12 @@ class SurvivalTests(unittest.TestCase):
                 self.assertEqual(PlantSeed.blocked(state) == "", expect_unblocked)
 
     def test_plant_crafts_planks_sticks_table_and_hoe_from_raw_logs(self):
-        table_pos = [1, 64, 0]
         world = SurvivalWorld({"wheat_seeds": 1, "oak_log": 2}, extra={FIELD: "dirt"})
         world.queue("advancements", progress(), progress(PLANT))
         world.queue(
             "find_blocks",
             blocks((FIELD, "dirt")),      # initial _planting_site
             blocks(),                     # craft_recipe(wooden_hoe) table check -> none
-            blocks((table_pos, "crafting_table")),  # retry craft_recipe(wooden_hoe) table check
             blocks((FIELD, "dirt")),      # post-hoe _planting_site
         )
 
@@ -601,15 +694,8 @@ class SurvivalTests(unittest.TestCase):
                 w.items["oak_planks"] -= 4
                 w.items["crafting_table"] = w.items.get("crafting_table", 0) + 1
             elif item == "wooden_hoe":
-                w.items["oak_planks"] -= 2
-                w.items["stick"] -= 2
-                w.items["wooden_hoe"] = w.items.get("wooden_hoe", 0) + 1
+                return craft_hoe(w, item=item)
             return {"crafted": item}
-
-        def place_table(w, *, item, pos, **_):
-            w.items[item] -= 1
-            w.blocks[tuple(pos)] = item
-            return {"placed": item, "pos": pos}
 
         world.queue("craft", craft_step, craft_step, craft_step, craft_step, craft_step)
         world.queue("place", place_table)
