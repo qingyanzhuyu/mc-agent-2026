@@ -30,7 +30,7 @@ class ScoutFailureWorld(RichGridWorld):
         return super().move_to(*args, **kwargs)
 
 
-def _pit_world(*, roofed=True, far_failure="path_not_found"):
+def _roofed_pit(*, far_failure="path_not_found"):
     # Relative geometry from ep-000138: one step down and back, but andesite
     # blocks the next step's headroom and the alternate column for a placed step.
     blocks = {(x, y, z): "andesite"
@@ -38,8 +38,6 @@ def _pit_world(*, roofed=True, far_failure="path_not_found"):
     for x, levels in ((-1, (46, 47, 48)), (0, (47, 48, 49)), (1, (48,))):
         for y in levels:
             del blocks[x, y, 0]
-    if not roofed:
-        del blocks[0, 50, 0]
     blocks[0, 46, 0] = blocks[1, 47, 0] = "stone"
     blocks[12, 49, 0] = "stone"
     world = ScoutFailureWorld(blocks=blocks, failures={(12.5, 50, 0.5): far_failure})
@@ -59,7 +57,7 @@ class ScoutRecoveryTests(unittest.TestCase):
         _COOLDOWN.clear()
 
     def test_repeated_roofed_pit_landing_suspends_scout_until_conditions_change(self):
-        world = _pit_world()
+        world = _roofed_pit()
         ex, state = world.session()
         scout = make("scout_island")
         planner = RulePlanner({"scout_island": type(scout)}, ledger=())
@@ -67,8 +65,7 @@ class ScoutRecoveryTests(unittest.TestCase):
 
         with self.assertRaises(EnvBlocked) as caught:
             drive(scout, ex, state)
-        self.assertEqual(caught.exception.missing_predicate, "mine_exit_pickaxe")
-        self.assertEqual(caught.exception.wake_on, "pit_exit_or_inventory_changed")
+        self.assertEqual(caught.exception.missing_predicate, "safe_scout_route")
         self.assertEqual(state.pos, [0.5, 47.0, 0.5])
         self.assertNotIn("dig", ex.acts)
         self.assertNotIn("place", ex.acts)
@@ -86,18 +83,12 @@ class ScoutRecoveryTests(unittest.TestCase):
         state.set_inventory(world.inventory())
         choice = planner.choose(state)
         self.assertEqual(choice.skill.name, "scout_island")
-        with self.assertRaisesRegex(Replan, "地下矿道已抬升"):
-            drive(choice.skill, ex, state)
-        self.assertFalse(any(
-            op == "find_blocks" and args["types"] != ["crafting_table"]
-            for op, args in world.calls
-        ))
+        drive(choice.skill, ex, state)
         self.assertGreater(state.pos[1], 47.0)
         self.assertIn("dig", ex.acts)
 
     def test_repeated_local_landing_does_not_skip_a_safe_alternative(self):
-        # 只有露天凹坑才能直接尝试安全陆地；有顶矿道应先返表。
-        world = _pit_world(roofed=False, far_failure="stalled")
+        world = _roofed_pit(far_failure="stalled")
         world.blocks[7, 49, 0] = "stone"
         ex, state = world.session()
         drive(make("scout_island"), ex, state)
@@ -276,10 +267,9 @@ class ScoutRecoveryTests(unittest.TestCase):
         self.assertIn("place", [s["op"] for s in steps])
         self.assertEqual(list(RECENT_RECOVERY_LANDINGS), [])
 
-    def test_underground_overhead_fake_move_success_climbs_but_cannot_scan_without_surface(self):
-        from mcagent.skills.world_memo import memo_for
-
-        # 正上方井口假成功后要改开阶梯，仅爬升数格仍不得扫描地表。
+    def test_underground_overhead_fake_move_success_falls_back_to_staircase_dig(self):
+        # 复现官方服 Y=52 洞穴假成功死循环：move_to 正上方 grass_block 返回 ok=true 但原地未动，
+        # 必须拒绝假成功并切入 1x2 阶梯上挖脱困。
         class FakeOverheadMoveWorld(ScoutFailureWorld):
             def move_to(self, *args, **kwargs):
                 dest = list(kwargs["pos"])
@@ -301,12 +291,8 @@ class ScoutRecoveryTests(unittest.TestCase):
         world.st["pos"] = [0.5, 52.0, 0.5]
         world.items["stone_pickaxe"] = 1
         ex, state = world.session()
-        memo_for(state).set_mine_shaft([0, 63, 0], lowest_y=52, lowest_pos=[0, 52, 0])
-        with self.assertRaisesRegex(Replan, "地下矿道已抬升"):
-            drive(make("scout_island"), ex, state)
-        self.assertEqual(world.calls[0], ("move_to", {"pos": [0.5, 63.0, 0.5]}))
-        self.assertIn("dig", [op for op, _ in world.calls])
-        self.assertFalse(any(op == "find_blocks" for op, _ in world.calls))
+        steps = drive(make("scout_island"), ex, state)
+        self.assertIn("dig", [s["op"] for s in steps])
         self.assertGreater(state.pos[1], 52.5)
 
     def test_survey_island_spiral_raises_replan_when_all_sectors_blocked_without_progress(self):

@@ -338,9 +338,7 @@ def _climb_out_stairs(
             for dx, dz in dir_order:
                 nx, nz = ix + dx, iz + dz
                 step = (nx, fy, nz)
-                if (stance, step) in failed_steps or vc.is_unreachable(
-                    "mine_return_step", step, dimension=dim, stance_cell=stance,
-                ):
+                if (stance, step) in failed_steps:
                     continue
                 floor_n = _probe_name(ex, (nx, fy, nz), vc=vc, dim=dim)
                 if need_place:
@@ -445,7 +443,6 @@ def _climb_out_stairs(
                 interrupted_by_pick_loss = None
             else:
                 failed_steps.add(edge)
-                vc.mark_unreachable("mine_return_step", step, dimension=dim, stance_cell=stance)
                 no_rise_streak += 1
                 if no_rise_streak >= 3:
                     return False
@@ -515,7 +512,6 @@ def return_to_surface_from_mine(
     if dim != "overworld":
         return True
     memo = memo_for(state)
-    vc = voxel_cache_for(state)
     ref_y = _reference_surface_y(state, dim) if target_y is None else None
     min_target_y = target_y - 3.0 if target_y is not None else None
     shaft_init = memo.get_mine_shaft(dimension=dim)
@@ -530,7 +526,6 @@ def return_to_surface_from_mine(
         and shaft_init.get("seal_cells")
         and isinstance(shaft_init.get("entry"), (list, tuple))
         and len(shaft_init["entry"]) >= 3
-        and not vc.is_unreachable("mine_return_anchor", shaft_init["entry"], dimension=dim)
         and float(cur[1]) < float(shaft_init["entry"][1]) - 0.5
         and math.dist(cur, shaft_init["entry"]) <= 96.0
     ):
@@ -545,7 +540,7 @@ def return_to_surface_from_mine(
     # 1. 若有当前会话记录的阶梯轨迹且起点在上方，先分段原路退回井口
     if MINE_TRAILS and MINE_TRAILS[-1] and MINE_TRAILS[-1][0][1] > cur[1] + 2.0:
         trail = MINE_TRAILS[-1]
-        if math.dist(cur, trail[-1]) <= 24.0 and not vc.is_unreachable("mine_return_trail", trail[0], dimension=dim):
+        if math.dist(cur, trail[-1]) <= 24.0:
             wps_t: list[Sequence[float]] = []
             last_wp = list(cur)
             for idx in range(len(trail) - 1, -1, -1):
@@ -566,8 +561,6 @@ def return_to_surface_from_mine(
                     if MINE_TRAILS and MINE_TRAILS[-1] is trail:
                         MINE_TRAILS.pop()
                     return True
-            if math.dist(cur, trail[0]) > 3.0:
-                vc.mark_unreachable("mine_return_trail", trail[0], dimension=dim)
 
     # 2. 沿持久化 primary_mine_shaft 井口与营地/出生点锚点返回地表
     anchors: list[tuple[str, list[float]]] = []
@@ -587,10 +580,7 @@ def return_to_surface_from_mine(
     seen_anchors: set[Cell] = set()
     for label, anchor in anchors:
         acell = block_cell(anchor)
-        if (
-            acell in seen_anchors or float(anchor[1]) <= float(cur[1]) + 2.0
-            or math.dist(cur, anchor) > 96.0 or vc.is_unreachable("mine_return_anchor", acell, dimension=dim)
-        ):
+        if acell in seen_anchors or float(anchor[1]) <= float(cur[1]) + 2.0 or math.dist(cur, anchor) > 96.0:
             continue
         seen_anchors.add(acell)
         wps = _shaft_return_waypoints(cur, anchor)
@@ -613,9 +603,6 @@ def return_to_surface_from_mine(
                 if ok2 and _at_surface(cur):
                     return True
             break
-        # 只冷却未到达的锚点；到达较低锚点但未满足返表高度不等于寻路失败。
-        if math.dist(cur, anchor) > 3.0:
-            vc.mark_unreachable("mine_return_anchor", acell, dimension=dim)
 
     # 3. 若既有矿道不可通行且仍处地下，尝试安全向上开凿有界阶梯。
     if max_climb_steps > 0 and is_underground_in_mine(ex, state):

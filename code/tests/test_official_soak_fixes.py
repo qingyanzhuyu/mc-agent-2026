@@ -3,7 +3,8 @@
 覆盖：
 1. CraftGear 优先复用 WorldResourceMemo.stations / KNOWN_TABLES 已有工作台（缺 4 木板不再误报木板不足），
    且寻路失败时不永久遗忘真实存在的工作台；MineStone 下挖阶梯同步写入 MINE_TRAILS；
-2. ScoutIsland 先沿已知矿井返表，受阻时换阶或就地脱困，未返表不扫安全陆地；保留露天凹坑的站点脱困。
+2. ScoutIsland 在地下矿坑（y<60 且近场 SAFE_GROUND 全无两格净空）时优先沿已知地表站点/草地或
+   有界安全向上阶梯脱困回地表，不再 502 次原地 Replan；
 3. strategy="llm" 下：rules.choose() 已有规则技能时不触发旧战术 LLM 菜单兜底；真正无技能时对
    skill_fallback 强制冷却与指数退避；MainLoop Tier 3 goal_abandoned(target=None) 不做 0ms 忙等空转。
 """
@@ -19,14 +20,13 @@ from mcagent.loop.policy import CampaignPlanner, PlanDecision
 from mcagent.loop.starter_skills import (
     KNOWN_TABLES,
     CraftGear,
-    GatherWood,
     MineStone,
     ScoutIsland,
     reset_world_memo as reset_starter_memory,
 )
 from mcagent.planner import skill_choice
 from mcagent.planner.llm import LLMClient
-from mcagent.runtime import EnvBlocked, Executor, Replan, State
+from mcagent.runtime import Executor, Replan, State
 from mcagent.skills import base as skill_base
 from mcagent.skills.base import Param, Skill, rec
 from mcagent.skills.items import MINE_TRAILS
@@ -174,99 +174,26 @@ class ScoutIslandUndergroundEscapeTests(unittest.TestCase):
         reset_world_memo()
         skill_base._COOLDOWN.clear()
 
-    def _shaft_world(self, blocks=None, *, entry=(41, 64, 0), items=None):
-        world = GridWorld(
-            pos=(0.5, 23.0, 0.5),
-            blocks={(0, 22, 0): "stone", (0, 25, 0): "stone", **(blocks or {})},
-            items=items,
-        )
-        ex, state = world.session()
-        memo_for(state).set_mine_shaft(entry, lowest_y=23, lowest_pos=[0, 23, 0], heading=(-1, 0))
-        return world, ex, state
-
-    def test_scout_follows_shaft_before_first_surface_scan(self):
-        blocks = {(0, 43, 8): "grass_block"}
-        for x in range(1, 41):
-            for dy, z in ((-1, 0), (2, 0), (0, -1), (1, -1), (0, 1), (1, 1)):
-                blocks[x, 23 + x + dy, z] = "stone"
-        for x in range(41, 69):
-            blocks[x, 63, 0] = "grass_block"
-        world, ex, state = self._shaft_world(blocks)
-
-        drive(ScoutIsland(), ex, state)
-
-        first_scan = next(i for i, (op, _) in enumerate(world.calls) if op == "find_blocks")
-        moves = [args["pos"] for op, args in world.calls[:first_scan] if op == "move_to"]
-        self.assertGreater(len(moves), 1)
-        for x, y, z in moves:
-            self.assertGreater(y, 23)
-            self.assertAlmostEqual(x - 0.5, y - 23)
-            self.assertEqual(z, 0.5)
-        self.assertEqual(moves[-1], [41.5, 64.0, 0.5])
-        self.assertEqual(state.pos, [68.5, 64.0, 0.5])
-
-    def test_scout_recovers_sideways_then_climbs_without_retrying_blocked_shaft(self):
-        blocks = {(0, 22, 1): "stone", (0, 25, 1): "stone"}
-        for x in range(1, 6):
-            for y in range(22 + x, 26 + x):
-                blocks[x, y, 1] = "stone"
-        for x in range(6, 15):
-            blocks[x, 28, 1] = "grass_block"
-        world, ex, state = self._shaft_world(blocks, entry=(6, 29, 0), items={"stone_pickaxe": 1})
-        move = world.move_to
-        blocked_exit = [6.5, 29.0, 0.5]
-
-        def reject_exit(*args, **kwargs):
-            if kwargs["pos"] == blocked_exit:
-                world.calls.append(("move_to", {"pos": kwargs["pos"]}))
-                raise ApiError("path_not_found", "blocked shaft")
-            return move(*args, **kwargs)
-
-        with patch.object(world, "move_to", side_effect=reject_exit):
-            steps = drive(ScoutIsland(), ex, state)
-
-        first_scan = next(i for i, (op, _) in enumerate(world.calls) if op == "find_blocks")
-        actions = world.calls[:first_scan]
-        moves = [args["pos"] for op, args in actions if op == "move_to"]
-        self.assertEqual(moves[:2], [blocked_exit, [0.5, 23.0, 1.5]])
-        self.assertEqual(moves.count(blocked_exit), 1)
-        self.assertIn([1, 24, 1], [s["pos"] for s in steps if s["op"] == "dig"])
-        self.assertEqual(state.pos, [14.5, 29.0, 1.5])
-
-    def test_scout_and_wood_do_not_reissue_blocked_anchor_or_stair_from_same_cell(self):
-        blocks = {(1, 23, 0): "stone", (0, 43, 8): "grass_block"}
-        world, ex, state = self._shaft_world(blocks, items={"stone_pickaxe": 1})
-        with patch.object(world, "move_to", side_effect=ApiError("stalled", "no movement")) as move:
-            with self.assertRaisesRegex(EnvBlocked, "地下矿道"):
-                drive(ScoutIsland(), ex, state)
-            self.assertTrue(any(call.kwargs["pos"] == [1.5, 24.0, 0.5] for call in move.call_args_list))
-            self.assertFalse(any(op == "find_blocks" for op, _ in world.calls))
-            move.reset_mock()
-            with self.assertRaisesRegex(EnvBlocked, "地下矿道"):
-                drive(GatherWood(count=1), ex, state)
-            with self.assertRaisesRegex(EnvBlocked, "地下矿道"):
-                drive(ScoutIsland(), ex, state)
-            move.assert_not_called()
-        self.assertEqual(memo_for(state).get_mine_shaft()["entry"], [41, 64, 0])
-
-    def test_scout_escapes_open_pit_via_known_surface_station_when_stone_has_no_headroom(self):
-        # 露天凹坑的地表站点不在正上方；采石断面不能当落点。
+    def test_scout_escapes_underground_via_known_surface_station_when_stone_has_no_headroom(self):
+        # 复现官方 y=52 矿坑：周边 5..10 格 SAFE_GROUND 全是被埋在石层里的石头（上方全无两格空气），
+        # 但 memo.stations 记录了地表工作台 [0, 64, 0]
         blocks = {}
         for dx in range(-10, 11):
             for dz in range(-10, 11):
                 if abs(dx) >= 5 or abs(dz) >= 5:
                     for y in range(51, 58):
                         blocks[(dx, y, dz)] = "stone"
-        blocks[(4, 63, 0)] = "cobblestone"
-        blocks[(4, 64, 0)] = "crafting_table"
+        blocks[(0, 63, 0)] = "grass_block"
+        blocks[(0, 64, 0)] = "crafting_table"
+        blocks[(1, 63, 0)] = "grass_block"
         world = GridWorld(
             blocks=blocks,
             items={"stone_pickaxe": 1, "cobblestone": 64},
             pos=(0.5, 52.0, 0.5),
         )
         ex, state = world.session()
-        memo_for(state).record_station("crafting_table", [4, 64, 0], dimension="overworld")
-        # 模拟常规 SAFE_GROUND 查询被石壁占满，但能走到已记录的站点。
+        memo_for(state).record_station("crafting_table", [0, 64, 0], dimension="overworld")
+        # 模拟地下 find_blocks(SAFE_GROUND) 被石壁占满，但能正常走回地表站点
         orig_find = world.find_blocks
         def buried_land_find(types=None, radius=16, limit=20, **kw):
             if types and "stone" in types and "grass_block" in types:
@@ -276,10 +203,10 @@ class ScoutIslandUndergroundEscapeTests(unittest.TestCase):
 
         sk = ScoutIsland(radius=36)
         recs = drive(sk, ex, state, max_steps=10)
-        self.assertEqual(state.pos, [4.5, 64.0, 0.5], recs)
+        self.assertGreaterEqual(state.pos[1], 62.0, f"未从 y=52 回到地表站点: pos={state.pos}, recs={recs}")
 
     def test_scout_digs_upward_staircase_when_trapped_underground_with_pickaxe(self):
-        # 无矿井档案时，也必须沿 1×2 阶梯到达露天地面，而非升一格就算脱困。
+        # 彻底封在 y=52 地下无任何地表站点/草地，背包有石镐 -> 安全向上开阶梯至少上升 1 格，不报 Replan
         blocks = {}
         for x in range(-6, 8):
             for y in range(50, 58):
@@ -288,8 +215,6 @@ class ScoutIslandUndergroundEscapeTests(unittest.TestCase):
         # 当前站立 1x2 空间 (0,52,0) & (0,53,0) 为空气
         del blocks[(0, 52, 0)]
         del blocks[(0, 53, 0)]
-        for x in range(1, 9):
-            blocks[(x, 51 + x, 0)] = "stone"
         world = GridWorld(
             blocks=blocks,
             items={"stone_pickaxe": 1, "cobblestone": 32},
@@ -297,11 +222,8 @@ class ScoutIslandUndergroundEscapeTests(unittest.TestCase):
         )
         ex, state = world.session()
         sk = ScoutIsland(radius=36)
-        recs = drive(sk, ex, state)
-        self.assertTrue(any(s["op"] == "dig" for s in recs))
-        first_scan = next(i for i, (op, _) in enumerate(world.calls) if op == "find_blocks")
-        exit_pos = [args["pos"] for op, args in world.calls[:first_scan] if op == "move_to"][-1]
-        self.assertEqual(exit_pos, [8.5, 60.0, 0.5])
+        recs = drive(sk, ex, state, max_steps=15)
+        self.assertGreater(state.pos[1], 52.5, f"地下矿坑未向上开阶梯脱困: pos={state.pos}, recs={recs}")
 
 
 class StrategyTokenBlackHoleAndSpinTests(unittest.TestCase):

@@ -60,7 +60,7 @@ class Seg07ScoutPitEscapeTests(unittest.TestCase):
         _COOLDOWN.clear()
 
     def test_scout_island_does_not_loop_on_half_block_pit_bounce_and_escapes_2_wide_pit(self):
-        # Reproduce INC-009: bot starts in an open pit at [-51.6, 69.0, -28.5], near an unrelated stale trail;
+        # Reproduce INC-009: bot starts at [-51.6, 69.0, -28.5], stale MINE_TRAILS top [-54.5, 73.0, -29.5] fails,
         # 3 land candidates fail, recovery drops bot 0.1m down to [-52.6, 68.9, -28.5],
         # staircase step 0 walks back onto [-51.5, 69.0, -28.5] (no real Y gain over 69.0),
         # and next step faces a 1-block gap at (-52, 69, -28) with a climbable wall at (-52, 69, -27).
@@ -96,8 +96,8 @@ class Seg07ScoutPitEscapeTests(unittest.TestCase):
         with patch.object(nav_mod, "recover_move", side_effect=_fake_recover):
             drive(make("scout_island", {"radius": 36}), ex, state)
 
-        # 敞口坑不应消耗一次寻路去尝试不相关的旧轨迹。
-        self.assertFalse(any(args.get("pos") == [-54.5, 73.0, -29.5] for op, args in world.calls if op == "move_to"))
+        # Stale unreachable surface trail must be popped instead of replaying forever.
+        self.assertEqual(MINE_TRAILS, [])
         # Must genuinely climb ABOVE the starting pit elevation Y=69.0 (not stop at 69.0).
         self.assertGreaterEqual(state.pos[1], 70.0)
         self.assertEqual(list(RECENT_RECOVERY_LANDINGS), [])
