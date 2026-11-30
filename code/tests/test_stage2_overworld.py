@@ -845,13 +845,15 @@ class BiomePrepAndLandmarkTests(unittest.TestCase):
             self.assertEqual(GOAL_MAP[gid].stage, "graduated", gid)
             self.assertTrue(GOAL_MAP[gid].requires_landmarks, gid)
 
-        # axolotl_in_a_bucket: with iron_ingot=3 (no bucket) -> expands to craft_iron_gear(bucket)
+        # The axolotl bucket fallback may not spend the three ingots reserved for a first iron pickaxe.
         st_axo = State()
         st_axo.set_status({"ready": True, "alive": True, "health": 20, "food": 20, "dimension": "overworld", "pos": [0.5, 64.0, 0.5]})
         st_axo.set_inventory({"items": [{"name": "iron_ingot", "count": 3, "slot": 0}]})
         memo_for(st_axo).record_biome("lush_caves", pos=[30, 64, 0], dimension="overworld")
         rp_axo = RulePlanner(REGISTRY, ledger=(replace(GOAL_MAP["axolotl_in_a_bucket"], stage="graduated"),), include_stages=("graduated",), min_verified="offline")
         rp_axo.completed_advancements.add("minecraft:story/smelt_iron")
+        self.assertIsNone(rp_axo.expand_objective_skill(st_axo)[0])
+        rp_axo.completed_advancements.add("minecraft:story/iron_tools")
         sk_axo, _ = rp_axo.expand_objective_skill(st_axo)
         self.assertIsNotNone(sk_axo)
         self.assertEqual(sk_axo.name, "craft_iron_gear")
