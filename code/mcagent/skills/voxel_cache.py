@@ -456,6 +456,25 @@ def voxel_cache_for(state: Any) -> VoxelCache:
             return _FALLBACK_CACHE
 
 
+def get_cached_blocks(
+    ex: Any, positions: Sequence[Any], *, state: Any = None, dimension: Optional[str] = None, force: bool = False,
+) -> dict[Cell, dict]:
+    """Read full snapshots from the current session and dimension."""
+    client = getattr(ex, "client", None)
+    if client is None:
+        return {}
+    if state is None:
+        state = getattr(ex, "state", None)
+    status = getattr(state, "st", None)
+    if not isinstance(status, Mapping):
+        # Stateless adapters cannot share observations safely.
+        return client_get_blocks_batch(client, positions, use_cache=not force)
+    return voxel_cache_for(state).get_blocks_batch(
+        client, positions, dimension=dimension or status.get("dimension") or "overworld",
+        force=force, require_snapshot=True,
+    )
+
+
 @contextmanager
 def track_local_mutation(
     ex: Any, state: Any, pos: Any, *, kind: str = "dig", dimension: str = "overworld",

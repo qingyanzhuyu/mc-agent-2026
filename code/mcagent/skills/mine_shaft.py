@@ -22,7 +22,7 @@ from .ore_ledger import (
     record_ore_observations,
 )
 from .sightline import DIG_EYE_REACH, block_cell, can_reach_block, eye_to_block_dist
-from .voxel_cache import client_get_blocks_batch, has_batch_get_blocks, track_local_mutation, voxel_cache_for
+from .voxel_cache import get_cached_blocks, track_local_mutation, voxel_cache_for
 from .world_memo import memo_for
 
 Cell = tuple[int, int, int]
@@ -59,12 +59,6 @@ def _matches_fluid(blk: Any, names: frozenset[str]) -> bool:
         return False
     props = blk.get("properties")
     return bare(blk.get("name")) in names or (isinstance(props, Mapping) and props.get("waterlogged") in (True, "true"))
-
-def _batch_blocks(ex: Executor, cells: Sequence[Cell]) -> dict[Cell, dict]:
-    client = getattr(ex, "client", None)
-    if not cells or client is None:
-        return {}
-    return client_get_blocks_batch(client, cells)
 
 def _bounded_move_to(ex: Executor, pos: Sequence[float | int], *, rng: int = 2, timeout: float = 30.0) -> dict:
     try:
@@ -188,7 +182,7 @@ def find_water_cells(ex: Executor, pos: Sequence[int]) -> list[list[int]]:
     """检查给定脚底基准坐标列 `dy in (-1, 0, 1, 2, 3)` 内的含水方块。"""
     x, y, z = int(pos[0]), int(pos[1]), int(pos[2])
     cells = [(x, y + dy, z) for dy in (-1, 0, 1, 2, 3)]
-    blocks = _batch_blocks(ex, cells)
+    blocks = get_cached_blocks(ex, cells)
     return [list(c) for c in cells if _matches_fluid(blocks.get(c), WATER_BLOCKS)]
 
 
@@ -246,7 +240,7 @@ def find_natural_cave_breach_cells(
             if c not in seen_nb:
                 probe_cells.append(c)
 
-    blocks = _batch_blocks(ex, probe_cells)
+    blocks = get_cached_blocks(ex, probe_cells)
     breaches: list[Cell] = []
     breach_set: set[Cell] = set()
     air_candidates: list[Cell] = []
@@ -278,7 +272,7 @@ def find_natural_cave_breach_cells(
                     if nb2 not in known and nb2 not in blocks and nb2 not in seen_out:
                         seen_out.add(nb2)
                         outward_cells.append(nb2)
-            blocks2 = _batch_blocks(ex, outward_cells) if outward_cells else {}
+            blocks2 = get_cached_blocks(ex, outward_cells) if outward_cells else {}
             all_blocks = {**blocks, **blocks2}
             for nb in air_candidates:
                 if nb in breach_set:
@@ -388,12 +382,13 @@ def safe_horizontal_cell(
     avoid_caves: bool = False,
     known_air: Collection[Sequence[int]] = (),
     player_cell: Sequence[int] | None = None,
+    force: bool = False,
 ) -> bool:
     """校验 1x2 水平步进目标格的支撑、顶板、净空、邻格无水无岩浆与可选自然矿洞避让。"""
     x, y, z = int(cell[0]), int(cell[1]), int(cell[2])
     floor_c, body0, body1, roof_c = (x, y - 1, z), (x, y, z), (x, y + 1, z), (x, y + 2, z)
     neighbors = [(x + dx, by + dy, z + dz) for by in (y, y + 1) for dx, dy, dz in _FACES]
-    blocks = _batch_blocks(ex, [floor_c, body0, body1, roof_c, *neighbors])
+    blocks = get_cached_blocks(ex, [floor_c, body0, body1, roof_c, *neighbors], force=force)
     allow = AIR | solid
     ok = (
         bare((blocks.get(floor_c) or {}).get("name")) in solid
@@ -439,6 +434,7 @@ def horizontal_step(
             or not _same_world(start, cur_st)
             or not safe_horizontal_cell(
                 ex, (x, y, z), solid=solid, avoid_caves=avoid_caves, known_air=known_air_set, player_cell=(cx, cy, cz),
+                force=True,
             )
         ):
             raise MineStepUnsafe("cut" if cur_c == (cx, cy, cz) else "stance", "水平掘进站位或承重变化，停止挖掘")
@@ -456,6 +452,7 @@ def horizontal_step(
     if (
         not safe_horizontal_cell(
             ex, (x, y, z), solid=solid, avoid_caves=avoid_caves, known_air=known_air_set, player_cell=(cx, cy, cz),
+            force=True,
         )
         or any(block_name(ex, [x, y + dy, z]) not in AIR for dy in (1, 0))
     ):
@@ -492,10 +489,10 @@ def plug_or_detour_water(
     dx, dz = int(heading[0]), int(heading[1])
     fwd_col = [ox + dx, oy - 1, oz + dz]
     probe = [(ox + dx, oy - 1 + dy, oz + dz) for dy in (0, 1, 2, -1)]
-    blocks = _batch_blocks(ex, probe)
-    water_cells = [list(c) for c in probe if _matches_fluid(blocks.get(c), WATER_BLOCKS)]
     st = state.refresh_status(ex.client, max_age_s=0) or {}
     dim, stance = str(st.get("dimension") or "overworld"), (st if st.get("pos") is not None else state.pos)
+    blocks = get_cached_blocks(ex, probe, state=state, dimension=dim)
+    water_cells = [list(c) for c in probe if _matches_fluid(blocks.get(c), WATER_BLOCKS)]
     if water_cells and (blk := _choose_plug_block(ex, state)) is not None:
         for wpos in water_cells:
             if eye_to_block_dist(stance, wpos) > PLACE_EYE_REACH:
@@ -532,10 +529,11 @@ def plug_or_detour_water(
             return False, (dx, dz)
     return False, (dx, dz)
 
-def _no_adjacent_fluids(ex: Executor, pos: Sequence[int]) -> bool:
+def _no_adjacent_fluids(ex: Executor, pos: Sequence[int], *, force: bool = False) -> bool:
     bx, by, bz = int(pos[0]), int(pos[1]), int(pos[2])
     cells = [(bx, by, bz), *((bx + dx, by + dy, bz + dz) for dx, dy, dz in _FACES)]
-    return not any(_matches_fluid(_batch_blocks(ex, cells).get(c), _FLUID_BLOCKS) for c in cells)
+    blocks = get_cached_blocks(ex, cells, force=force)
+    return not any(_matches_fluid(blocks.get(c), _FLUID_BLOCKS) for c in cells)
 
 _ORE_VALUE_RANK: dict[str, int] = {
     "diamond_ore": 0,
@@ -612,7 +610,8 @@ def _scan_and_collect_bonus(
         yield from prepare_mining_pick(ex, state, allowed=frozenset((pick,)))
         st_now, cur_now = _cur_cell(ex, state)
         pos_now, stance_now = st_now.get("pos") or state.pos, (st_now if st_now.get("pos") is not None else state.pos)
-        if under_feet(pos_now, bp) or not can_reach_block(ex, stance_now, bp, reach=DIG_EYE_REACH) or not _no_adjacent_fluids(ex, bp):
+        if (under_feet(pos_now, bp) or not can_reach_block(ex, stance_now, bp, reach=DIG_EYE_REACH)
+                or not _no_adjacent_fluids(ex, bp, force=True)):
             continue
         if not (yield from _dig_and_record(ex, state, bp, collect=True, dim=dim, reason="bonus_ore")):
             vc.mark_unreachable("mine_shaft", bp, dimension=dim, stance_cell=cur_now)
@@ -652,7 +651,7 @@ def branch_mine_level(
             known_air_cells.add(pc)
             known_air_cells.add((pc[0], pc[1] + 1, pc[2]))
     back_cells = [(spine_node[0] - hx, spine_node[1] + dy, spine_node[2] - hz) for dy in (0, 1, 2)]
-    back_blocks = _batch_blocks(ex, back_cells)
+    back_blocks = get_cached_blocks(ex, back_cells, state=state)
     for bc in back_cells:
         if bare((back_blocks.get(bc) or {}).get("name")) in AIR:
             known_air_cells.add(bc)
@@ -776,7 +775,7 @@ def branch_mine_level(
             for d in (left_dir, right_dir)
             for dy in (-1, 0, 1)
         ]
-        perp_blocks = _batch_blocks(ex, perp_cells)
+        perp_blocks = get_cached_blocks(ex, perp_cells, state=state)
         if not any((n := bare((perp_blocks.get(c) or {}).get("name"))) and n not in AIR for c in perp_cells):
             return []
     if (hits := (yield from _dig_straight_corridor((hx, hz), spacing))):
@@ -818,6 +817,7 @@ def seal_shaft_entrance(
     if _choose_plug_block(ex, state) is None:
         return []
 
+    dim = str(st.get("dimension") or dimension)
     stance = st if st.get("pos") is not None else state.pos
     body = {cur, (cur[0], cur[1] + 1, cur[2])}
     # 按真实 1x3 下行阶梯几何从深到浅尝试井口喉道：
@@ -837,7 +837,7 @@ def seal_shaft_entrance(
             nb = (c_lo[0] + dx, c_lo[1] + dy, c_lo[2] + dz)
             if nb != c_hi:
                 probe_cells.append(nb)
-    blocks = _batch_blocks(ex, probe_cells)
+    blocks = get_cached_blocks(ex, probe_cells, state=state, dimension=dim)
 
     chosen_pair: tuple[Cell, Cell] | None = None
     for (c_lo, c_hi), horiz_only in candidates:
@@ -860,7 +860,6 @@ def seal_shaft_entrance(
     if chosen_pair is None:
         return []
 
-    dim = str(st.get("dimension") or dimension)
     placed_cells: list[list[int]] = []
     for cell in chosen_pair:
         if bare((blocks.get(cell) or {}).get("name")) not in AIR:

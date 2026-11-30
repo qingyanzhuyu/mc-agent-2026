@@ -11,7 +11,7 @@ from ..runtime import Executor, Replan, State
 from .base import failure, rec
 from .items import AIR, PICKAXE_ORDER, STONE_OR_BETTER_PICKS, bare, block_name
 from .sightline import DIG_EYE_REACH
-from .voxel_cache import client_get_blocks_batch, has_batch_get_blocks, track_local_mutation
+from .voxel_cache import get_cached_blocks, has_batch_get_blocks, track_local_mutation
 
 PEEL_SURFACE = frozenset(("grass_block", "dirt", "coarse_dirt", "podzol", "leaf_litter"))
 SOLID_SUPPORT = frozenset((
@@ -44,20 +44,30 @@ def under_feet(cur: Sequence[float], pos: Sequence[int]) -> bool:
             and pos[1] < cur[1])
 
 
+def _mine_column(
+    ex: Executor, pos: Sequence[int], solid: frozenset[str], *, force: bool = False,
+) -> tuple[str, str, str] | None:
+    """Return the cut names from the same snapshot that passed the support/roof checks."""
+    x, y, z = pos
+    cells = [(x, y + dy, z) for dy in (-1, 3, 2, 1, 0)]
+    if has_batch_get_blocks(getattr(ex, "client", None)):
+        blocks = get_cached_blocks(ex, cells, force=force)
+        names = (bare(blocks[c].get("name")) for c in cells)
+    else:
+        names = (block_name(ex, list(c)) for c in cells)
+    allowed = AIR | solid
+    if next(names) not in solid or next(names) not in allowed:
+        return None
+    head, body, feet = names
+    if head not in allowed or body not in allowed or feet not in allowed:
+        return None
+    return head, body, feet
+
+
 def safe_mine_column(ex: Executor, pos: Sequence[int], *,
                      solid: frozenset[str] = SOLID_SUPPORT) -> bool:
     """Check support, roof and the three cells that would be cut."""
-    x, y, z = pos
-    if has_batch_get_blocks(getattr(ex, "client", None)):
-        cells = [(x, y - 1, z), (x, y + 3, z), (x, y + 2, z), (x, y + 1, z), (x, y, z)]
-        batch = client_get_blocks_batch(ex.client, cells)
-        names = {c: bare((batch.get(c) or {}).get("name", "")) for c in cells}
-        return (names[(x, y - 1, z)] in solid
-                and names[(x, y + 3, z)] in AIR | solid
-                and all(names[(x, y + dy, z)] in AIR | solid for dy in (2, 1, 0)))
-    return (block_name(ex, [x, y - 1, z]) in solid
-            and block_name(ex, [x, y + 3, z]) in AIR | solid
-            and all(block_name(ex, [x, y + dy, z]) in AIR | solid for dy in (2, 1, 0)))
+    return _mine_column(ex, pos, solid) is not None
 
 
 def _best_allowed_pick(state: State, allowed: frozenset[str]) -> str | None:
@@ -82,7 +92,7 @@ def prepare_mining_pick(ex: Executor, state: State, *,
 def _dry_footing(ex: Executor, cell: tuple[int, int, int], solid: frozenset[str]) -> bool:
     x, y, z = cell
     floor, head = (x, y - 1, z), (x, y + 1, z)
-    blocks = client_get_blocks_batch(ex.client, [floor, cell, head], use_cache=False)
+    blocks = get_cached_blocks(ex, [floor, cell, head], force=True)
     support = blocks.get(floor) or {}
     return (bare(support.get("name")) in solid
             and (support.get("properties") or {}).get("waterlogged") not in (True, "true")
@@ -179,14 +189,14 @@ def mine_step(ex: Executor, state: State, pos: Sequence[int], *,
         yield from prepare_mining_pick(ex, state, allowed=allowed_picks)
         current = state.refresh_status(ex.client, max_age_s=0)
         yield from restore_stance(current, "探矿阶梯站位或承重/净空变化，停止挖掘以保留支撑")
-        if not safe_mine_column(ex, pos, solid=solid):
+        # Recheck after action yields without trusting a prior route-selection snapshot.
+        cut = _mine_column(ex, pos, solid, force=True)
+        if cut is None:
             raise MineStepUnsafe("cut", "探矿阶梯站位或承重/净空变化，停止挖掘以保留支撑")
-        name = block_name(ex, target)
+        name = cut[2 - dy]
         if name in AIR:
             known_air_set.add((x, y + dy, z))
             continue
-        if name not in solid:
-            raise MineStepUnsafe("cut", "探矿阶梯目标方块变化，停止挖掘以保留支撑")
         try:
             # 阶梯开凿非矿石填充块不启用 collect，防止服务端寻路捡圆石把角色提前拉进半挖坑位
             with track_local_mutation(ex, state, target, dimension=str(current.get("dimension") or "overworld")):
@@ -229,8 +239,8 @@ def mine_step(ex: Executor, state: State, pos: Sequence[int], *,
     if not already_landed:
         yield from restore_stance(current, "探矿阶梯站位变化，停止下行")
 
-    if not safe_mine_column(ex, pos, solid=solid) or any(
-            block_name(ex, [x, y + dy, z]) not in AIR for dy in (2, 1, 0)):
+    cut = _mine_column(ex, pos, solid, force=True)
+    if cut is None or any(name not in AIR for name in cut):
         raise MineStepUnsafe("move", "探矿阶梯承重/净空变化，停止下行")
     dest = [x + 0.5, float(y), z + 0.5]
     if not already_landed:
