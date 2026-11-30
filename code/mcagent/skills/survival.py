@@ -83,7 +83,7 @@ def _can_reach(source, target, reach):
     return eye_to_point_dist(source, target) <= reach
 
 
-def _stand_for(ex, status, target=None, reach=4, clear=None, *, block_pos=None, max_distance=16):
+def _stand_for(ex, status, target=None, reach=4, clear=None, *, block_pos=None):
     """仅使用目标周围已复核的整格站位。实际交互触达阈值待实测。"""
     if not _on_ground(status):
         return None
@@ -104,7 +104,7 @@ def _stand_for(ex, status, target=None, reach=4, clear=None, *, block_pos=None, 
         spot = _center(pos)
         candidate = {"pos": spot, "sneaking": sneaking}
         if (
-            math.dist(current, spot) <= max_distance
+            math.dist(current, spot) <= 16
             and _can_reach(candidate, aim, reach)
             and _standable(ex, pos)
             and (block_pos is None or can_see_block(ex, candidate, block_pos, passable=_PASSABLE))
