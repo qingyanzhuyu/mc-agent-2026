@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING, Any, Callable, Collection, Mapping, Optional
 
 from ..planner import skill_choice
 from ..planner.llm import LLMClient
-from ..planner.objective import Objective, campaign_tier_exclusions
+from ..planner.objective import Objective
 from ..planner.scheduler import DecisionScheduler
 from ..runtime import OXYGEN_FULL, EnvBlocked, Replan, State, _inv_fingerprint, effective_hostile_flee_dist, has_equipped_armor
 from ..skills import REGISTRY, Skill, bind_args, make
@@ -421,7 +421,6 @@ class RulePlanner:
         recon_interval_s: float = DEFAULT_RECON_INTERVAL_S,
         recon_initial_delay_s: float = DEFAULT_RECON_INITIAL_DELAY_S,
         clock: Callable[[], float] = time.monotonic,
-        gate_campaign_tiers: bool = False,
     ):
         self.registry = REGISTRY if registry is None else registry
         self.min_verified = min_verified
@@ -431,7 +430,6 @@ class RulePlanner:
         default_stages = OFFICIAL_CAMPAIGN_STAGES if min_verified == "live" else DEFAULT_CAMPAIGN_STAGES
         self.include_stages: tuple[str, ...] = tuple(default_stages if include_stages is None else include_stages)
         self.target_goal: Optional[str] = target_goal
-        self._gate_campaign_tiers = gate_campaign_tiers
         self.telemetry: dict[str, Any] = dict(telemetry) if telemetry else {}
         self.active_goals: tuple[GoalSpec, ...] = resolve_active_goals(
             self.ledger,
@@ -1438,19 +1436,14 @@ class RulePlanner:
 
     def _rank(self, state: State):
         self._extract_pos(state)
-        active_goals = self.active_goals
-        if self._gate_campaign_tiers and not self.target_goal:
-            excluded = campaign_tier_exclusions(state, self.ledger_map, self.completed_advancements)
-            if excluded:
-                active_goals = tuple(g for g in active_goals if g.id not in excluded)
         suspended = (
-            {g.id for g in active_goals if self._environment_blocks and self._block_for_goal(g, state)}
+            {g.id for g in self.active_goals if self._environment_blocks and self._block_for_goal(g, state)}
             | set(self._abandoned_goals)
             | set(self._hub_suspensions)
         )
         return rank_actionable_goals(
             state,
-            active_goals,
+            self.active_goals,
             completed_advs=self.completed_advancements,
             target_goal=self.target_goal,
             ep_goal_fails=self.ep_goal_fails,
@@ -1834,9 +1827,6 @@ class CampaignPlanner:
             recon_interval_s=resolved_recon_interval,
             recon_initial_delay_s=resolved_recon_delay,
             clock=clock,
-            gate_campaign_tiers=mode == "campaign" and (
-                resolved_strategy == "llm" or (resolved_strategy == "rule" and not self.use_llm)
-            ),
         )
         self.on_llm_telemetry, self.on_objective_telemetry = on_llm_telemetry, on_objective_telemetry
         self.review_interval_s = (
