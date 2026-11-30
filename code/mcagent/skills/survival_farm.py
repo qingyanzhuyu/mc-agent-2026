@@ -6,18 +6,17 @@ from itertools import combinations
 
 from ..runtime import EnvBlocked, Replan
 from .base import Param, Skill, failure, rec
-from .batch_dig import FAST_DIG_REACH
 from .camp_plan import state_dim
-from .field import LocalMoveMiss, _drop_name, collect_drops, move_local, scan_blocks, scan_entities, settle_local_status
+from .field import collect_drops, scan_blocks, scan_entities
 from .interaction import use_item_on
 from .items import AIR, bare
 from .recipes import RECIPES, _ingredient_items, craft_recipe
 from .registry import register
-from .sightline import DIG_EYE_REACH, ENTITY_EYE_REACH, block_center, can_reach_block, eye_to_block_dist
+from .sightline import ENTITY_EYE_REACH, block_center
 from .survival import (
-    _BREED_PROGRESS, _PASSABLE, _PLANKS, _PLANT_PROGRESS, _SUPPORT, _above, _approach, _block,
-    _can_reach, _cell, _center, _fresh_inventory, _has_progress, _neighbors, _on_ground,
-    _plank_plan, _require_ready, _site_missing, _stand_for,
+    _BREED_PROGRESS, _PLANKS, _PLANT_PROGRESS, _SUPPORT, _above, _approach, _block,
+    _can_reach, _cell, _fresh_inventory, _has_progress, _neighbors, _plank_plan,
+    _require_ready, _site_missing, _stand_for,
 )
 from .voxel_cache import voxel_cache_for
 from .workstations import reclaim_field_station, record_placed_station
@@ -30,14 +29,12 @@ _CROPS = {
     "pitcher_pod": "pitcher_crop",
 }
 _WHEAT = "wheat_seeds"
-_PUMPKIN_SEEDS = "pumpkin_seeds"
 _HOES = ("netherite_hoe", "diamond_hoe", "iron_hoe", "copper_hoe", "stone_hoe", "wooden_hoe", "golden_hoe")
 _TILLABLE = ("dirt", "grass_block")
 _GRASS = ("short_grass", "tall_grass")
 _BLOCK_RADIUS, _BLOCK_LIMIT = 12, 10
 _ANIMAL_RADIUS = 32
-_GRASS_RADIUS, _GRASS_LIMIT, _GRASS_BATCH = 20, 32, 6
-_PUMPKIN_RADIUS = 16
+_GRASS_RADIUS, _GRASS_LIMIT = 32, 48
 _FEEDS = {
     "chicken": (_WHEAT,), "cow": ("wheat",), "sheep": ("wheat",),
     "pig": ("carrot", "potato", "beetroot"),
@@ -128,131 +125,49 @@ def _craft_wooden_hoe(ex, state):
     yield from reclaim_field_station(ex, state, "crafting_table", tpos, newly_placed=True)
 
 
-def _seed_stance(ex, state, dimension):
-    status = settle_local_status(ex, state)
-    if not _on_ground(status) or status.get("dimension") != dimension:
-        raise Replan("采种前未确认在原维度安全落地，请重新观察")
-    return status
-
-
-def _dig_seed_source(ex, state, pos, *, collect):
-    try:
-        dug = ex.dig(pos, collect=collect, stop_on=("hurt", "death"))
-    except Replan as exc:
-        code, extra = failure(exc)
-        if code not in {"dig_unconfirmed", "out_of_reach", "protected_region", "nothing_to_dig"} or "抢占" in str(exc):
-            raise
-        yield rec("dig", pos=pos, error_code=code, error=extra)
-        return False
-    voxel_cache_for(state).invalidate(pos, dimension=state_dim(state))
-    yield rec("dig", dug, pos=pos)
-    if dug.get("interrupted_by"):
-        raise Replan(f"采种中断：{dug['interrupted_by']}")
-    return True
-
-
-def _move_to_seed_patch(ex, state, stand, max_distance):
-    try:
-        yield from move_local(ex, state, stand, rng=1, retries=0, max_distance=max_distance, require_move=True)
-    except LocalMoveMiss:
-        pass  # 可能已经走到别处；调用者应从重新观察到的站位继续。
-
-
-def _harvest_pumpkin(ex, state):
-    scan = scan_blocks(ex, state, ("pumpkin", "carved_pumpkin"), radius=_PUMPKIN_RADIUS,
-                       limit=_BLOCK_LIMIT, verify=False)
-    if not scan["ready"]:
-        raise Replan("世界区块加载尚未就绪（not_ready），暂无法扫描南瓜")
-    dimension = scan["dimension"]
-    for row in scan["blocks"]:
-        # Java 1.21.11 recipe/pumpkin_seeds.json only accepts an uncarved pumpkin.
-        if row["name"] != "pumpkin":
-            continue
+def _gather_wheat(ex, state, goal_qty, *, radius=_GRASS_RADIUS, limit=_GRASS_LIMIT):
+    grass = scan_blocks(ex, state, _GRASS, radius=radius, limit=limit)
+    if grass.get("ready") is False:
+        raise Replan("世界区块加载尚未就绪（not_ready），暂无法扫描草丛")
+    for row in grass["blocks"]:
         pos = tuple(row["pos"])
-        status = _seed_stance(ex, state, dimension)
-        stand = _stand_for(ex, status, reach=DIG_EYE_REACH, block_pos=pos)
+        status = state.refresh_status(ex.client, max_age_s=0)
+        _fresh_inventory(ex, state)
+        if state.count(_WHEAT) >= goal_qty:
+            return
+        target = block_center(pos)
+        stand = _stand_for(ex, status, target, block_pos=pos)
         if stand is None:
             continue
-        if stand != tuple(status["pos"]):
-            yield from _move_to_seed_patch(ex, state, stand, _PUMPKIN_RADIUS)
-            status = _seed_stance(ex, state, dimension)
-        if _block(ex, pos) != "pumpkin" or not can_reach_block(ex, status, pos, passable=_PASSABLE):
+        try:
+            yield from _approach(ex, state, status, stand, target, block_pos=pos)
+        except Replan:
             continue
-        if (yield from _dig_seed_source(ex, state, pos, collect=True)):
+        if _block(ex, pos) not in _GRASS:
+            continue
+        try:
+            dug = ex.dig(pos, collect=True, stop_on=("hurt", "death"))
+        except Replan as exc:
+            code, extra = failure(exc)
+            state.refresh_status(ex.client, max_age_s=0)
             _fresh_inventory(ex, state)
-            return state.count("pumpkin") >= 1
-    return False
-
-
-def _sweep_wheat_seeds(ex, state, goal_qty, dimension):
-    _fresh_inventory(ex, state)
-    if (missing := goal_qty - state.count(_WHEAT)) <= 0:
-        return
-    scan = scan_entities(ex, state, "item", radius=8)
-    if not scan["ready"] or scan["dimension"] != dimension:
-        raise Replan("世界未就绪或维度已变化，暂无法扫种子掉落物")
-    drops = [drop for drop in scan["entities"] if _drop_name(drop) == _WHEAT]
-    if drops:
-        _seed_stance(ex, state, dimension)
-        yield from collect_drops(ex, state, _WHEAT, count=missing, max_targets=missing, observed=drops)
-
-
-def _can_cut_grass(ex, status, pos):
-    # The bridge auto-walks beyond 4.2 even with collect=False, using standing eye height.
-    if status.get("sneaking") and eye_to_block_dist(status, pos, sneaking=False) > FAST_DIG_REACH:
-        return False
-    return can_reach_block(ex, status, pos, reach=FAST_DIG_REACH, passable=_PASSABLE)
-
-
-def _gather_wheat(ex, state, goal_qty, *, radius=_GRASS_RADIUS, limit=_GRASS_LIMIT):
-    grass = scan_blocks(ex, state, _GRASS, radius=radius, limit=limit, verify=False)
-    if not grass["ready"]:
-        raise Replan("世界区块加载尚未就绪（not_ready），暂无法扫描草丛")
-    dimension = grass["dimension"]
-    pending = dict.fromkeys(tuple(row["pos"]) for row in grass["blocks"] if row["name"] in _GRASS)
-    tried_anchors, tried_stands = set(), set()
-    max_distance = min(radius, _GRASS_RADIUS)
-    while pending:
-        status = _seed_stance(ex, state, dimension)
-        cut = 0
-        attempted = False
-        for pos in tuple(pending):
-            if not _can_cut_grass(ex, status, pos):
+            if code in {"dig_unconfirmed", "out_of_reach", "protected_region"}:
+                yield rec("dig", pos=pos, error_code=code, error=extra)
                 continue
-            del pending[pos]
-            if _block(ex, pos) not in _GRASS:
-                continue
-            attempted = True
-            cut += (yield from _dig_seed_source(ex, state, pos, collect=False))
-            current = state.snapshot()
-            if (cut == _GRASS_BATCH or not _on_ground(current) or current.get("dimension") != dimension
-                    or current["pos"] != status["pos"] or current.get("sneaking") != status.get("sneaking")):
-                break
-        if attempted:
-            if cut:
-                yield from _sweep_wheat_seeds(ex, state, goal_qty, dimension)
-                if state.count(_WHEAT) >= goal_qty:
-                    return
+            raise
+        yield rec("dig", dug, pos=pos)
+        state.refresh_status(ex.client, max_age_s=0)
+        _fresh_inventory(ex, state)
+        if _block(ex, pos) not in AIR:
             continue
-
-        def cluster_rank(anchor):
-            feet = _center(anchor)
-            density = sum(eye_to_block_dist(feet, pos) <= FAST_DIG_REACH for pos in pending)
-            return -density, eye_to_block_dist(status, anchor)
-
-        def new_stand(spot):
-            return spot != tuple(status["pos"]) and spot not in tried_stands
-
-        for anchor in sorted(pending.keys() - tried_anchors, key=cluster_rank):
-            stand = _stand_for(ex, status, reach=FAST_DIG_REACH, clear=new_stand,
-                               block_pos=anchor, max_distance=max_distance)
-            if stand is not None:
-                tried_anchors.add(anchor)
-                tried_stands.add(stand)
-                yield from _move_to_seed_patch(ex, state, stand, max_distance)
-                break
-        else:
-            break
+        if state.count(_WHEAT) >= goal_qty:
+            return
+        try:
+            yield from collect_drops(ex, state, _WHEAT, count=1)
+        except EnvBlocked:
+            continue  # 草不保证掉种子，仍可试其余有界候选。
+        if state.count(_WHEAT) >= goal_qty:
+            return
     raise _site_missing(f"可达草丛未凑齐 {goal_qty} 粒小麦种子，请换观测区或补种子",
                         "reachable_wheat_seeds", radius, limit)
 
@@ -294,8 +209,6 @@ class PlantSeed(Skill):
     def material_plan(cls, args: dict, state) -> tuple[tuple[str, int, str], ...]:
         seed = _find_seed(state)
         plan = ((seed, 1, "consume"),) if seed else ()
-        if seed is None and state.count("pumpkin"):
-            plan = (("pumpkin", 1, "consume"),)
         if seed == "nether_wart":
             return plan
         if hoe := _held_hoe(state):
@@ -308,16 +221,9 @@ class PlantSeed(Skill):
         if _has_progress(ex, _PLANT_PROGRESS):
             return
         _fresh_inventory(ex, state)
-        seed = _find_seed(state)
-        if seed is None:
-            if state.count("pumpkin") or (yield from _harvest_pumpkin(ex, state)):
-                seed = _PUMPKIN_SEEDS
-                crafted = yield from craft_recipe(ex, state, seed, goal_qty=4)
-                if crafted["consumed"].get("pumpkin") != 1:
-                    raise Replan("合成南瓜种子后未确认只消耗了一个南瓜")
-            else:
-                yield from _gather_wheat(ex, state, 1)
-                seed = _WHEAT
+        seed = _find_seed(state) or _WHEAT
+        if state.count(seed) == 0:
+            yield from _gather_wheat(ex, state, 1)
         base, pos, stand, status = _planting_site(ex, state, seed)
         if base == "farmland" and _block(ex, pos) in _TILLABLE:
             hoe = _held_hoe(state)
@@ -462,7 +368,7 @@ class BreedAnimal(Skill):
         if state.count(food) < 2:
             if food != _WHEAT:
                 raise Replan(f"附近有成对 {species}，但需要两份 {food}，请先备足饲料")
-            yield from _gather_wheat(ex, state, 2, radius=32, limit=48)
+            yield from _gather_wheat(ex, state, 2, radius=_GRASS_RADIUS, limit=_GRASS_LIMIT)
         ids = tuple(parent["id"] for parent in parents)
         baseline = set(ids)
         for remaining, parent_id in zip((2, 1), ids):
