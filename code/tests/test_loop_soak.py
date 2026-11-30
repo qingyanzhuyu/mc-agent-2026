@@ -16,6 +16,7 @@ import tempfile
 import threading
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from mcagent.client import ApiError, Config
 from mcagent.loop import (
@@ -29,11 +30,14 @@ from mcagent.loop import (
     replay_incident,
     reset_world_memo,
 )
+from mcagent.loop.goals import GOAL_MAP, rank_actionable_goals
 from mcagent.planner.llm import LLMClient
-from mcagent.runtime import Executor, Replan, State
+from mcagent.runtime import EnvBlocked, Executor, Replan, State
 from mcagent.skills import REGISTRY, Skill, contract_errors, make, rec, register
 from mcagent.skills import base as skill_base
+from mcagent.skills.field import scan_blocks, scan_entities
 from mcagent.skills.testing import CountingExecutor, GridWorld, drive
+from mcagent.skills.world_memo import memo_for
 
 
 class RichGridWorld(GridWorld):
@@ -641,6 +645,124 @@ class AuditorNoiseAndTapeReplayTests(unittest.TestCase):
                 elif isinstance(node, ast.ImportFrom) and node.module:
                     parts = set(node.module.lower().split("."))
                     self.assertFalse(parts & forbidden, f"{py}: {node.module}")
+
+
+class PassiveLandmarkAndEnvironmentTests(unittest.TestCase):
+    def test_tactical_and_sync_llm_retry_shelter_on_first_selection_after_moving(self):
+        llm = LLMClient(key="dummy", poster=lambda *a: self.fail("夜间避险不应调用模型"))
+        with patch.dict(skill_base._COOLDOWN, {}, clear=True):
+            for entry in ("objective", "sync_llm"):
+                with self.subTest(entry=entry):
+                    world = RichGridWorld(items={"stone_sword": 1})
+                    world.st.update(dimension="overworld", is_day=False, time_of_day=15000)
+                    _, state = world.session()
+                    planner = CampaignPlanner(strategy="rule", use_llm=True, llm=llm, min_verified="live")
+
+                    def select():
+                        if entry == "objective":
+                            return planner.rules.choose_for_objective(state)
+                        return planner.select(state, [])
+
+                    planner.record_environment_block(make("night_shelter"), EnvBlocked(
+                        "当前站位没有安全避难所",
+                        missing_predicate="safe_night_shelter_site",
+                        searched_volume="脚下四格",
+                        wake_on="cell_or_inventory_changed",
+                    ), state)
+
+                    self.assertEqual(select().skill.name, "scout_island")
+                    state.set_status({**state.st, "pos": [1.5, 64, 0.5]})
+                    self.assertEqual(select().skill.name, "night_shelter")
+
+    def test_block_scan_summary_unlocks_honey_without_extra_reads(self):
+        world = RichGridWorld(blocks={
+            (2, 64, 0): "beehive",
+            (4, 64, 0): "crying_obsidian",
+            (6, 64, 0): "rail",
+            (4, 50, 1): "lava",
+        }, items={"oak_log": 3, "glass_bottle": 1, "campfire": 1})
+        ex, state = world.session()
+        goals = (GOAL_MAP["prep_wood"], GOAL_MAP["safely_harvest_honey"])
+        self.assertEqual(rank_actionable_goals(state, goals), [])
+
+        with patch.object(world, "status", wraps=world.status) as status, \
+                patch.object(world, "get_block", wraps=world.get_block) as get_block:
+            scan_blocks(ex, state, radius=24)
+            status.assert_called_once()
+            get_block.assert_not_called()
+        self.assertEqual([name for name, _ in world.calls], ["find_blocks"])
+        self.assertEqual([step.step_goal.id for step in rank_actionable_goals(state, goals)],
+                         ["safely_harvest_honey"])
+        memo = memo_for(state)
+        for tag, pos in (("bee_nest", (2, 64, 0)), ("ruined_portal", (4, 64, 0)),
+                         ("mineshaft", (6, 64, 0)), ("surface_lava", (4, 50, 1))):
+            self.assertEqual(memo.landmarks(tag), [pos])
+
+    def test_verified_block_scan_uses_current_hits_and_dimension(self):
+        world = RichGridWorld(blocks={
+            (1, 64, 0): "cobweb", (2, 64, 0): "obsidian",
+            (3, 64, 0): "bee_nest", (4, 49, 0): "lava",
+        })
+        world.st["dimension"] = "minecraft:the_nether"
+        ex, state = world.session()
+        original = world.get_block
+        with patch.object(world, "get_block", side_effect=lambda pos: (
+            {"name": "air"} if tuple(pos) == (3, 64, 0) else original(pos)
+        )):
+            scan_blocks(ex, state, ["cobweb", "obsidian", "bee_nest", "lava"], radius=24)
+        memo = memo_for(state)
+        self.assertEqual(memo.landmarks("mineshaft", dimension="the_nether"), [(1, 64, 0)])
+        self.assertEqual(memo.landmarks("ruined_portal", dimension="the_nether"), [(2, 64, 0)])
+        self.assertFalse(memo.has_landmark("bee_nest", dimension="the_nether"))
+        self.assertFalse(memo.has_landmark("surface_lava", dimension="the_nether"))
+        self.assertFalse(memo.has_landmark("ruined_portal", dimension="overworld"))
+
+    def test_entity_scan_unlocks_armadillo_but_bee_sighting_is_not_a_nest(self):
+        world = RichGridWorld(items={"brush": 1, "oak_log": 3, "glass_bottle": 1, "campfire": 1})
+        ex, state = world.session()
+        entities = [
+            {"id": 1, "name": "minecraft:bee", "type": "animal", "pos": [-2.5, 65.4, 0.5]},
+            {"id": 2, "name": "armadillo", "type": "animal", "pos": [4.5, 64.0, 0.5]},
+        ]
+        goals = tuple(GOAL_MAP[g] for g in ("prep_wood", "safely_harvest_honey", "brush_armadillo"))
+        self.assertEqual(rank_actionable_goals(state, goals), [])
+        with patch.object(world, "get_entities", return_value={"entities": entities}) as query:
+            scan_entities(ex, state, types="animal")
+            query.assert_called_once_with(radius=32, types=["animal"])
+        memo = memo_for(state)
+        self.assertEqual(memo.landmarks("bee_sighting"), [(-3, 65, 0)])
+        self.assertEqual(memo.landmarks("savanna"), [(4, 64, 0)])
+        self.assertEqual([step.step_goal.id for step in rank_actionable_goals(state, goals)], ["brush_armadillo"])
+
+    def test_biome_observed_during_empty_scan_unlocks_armadillo_goal(self):
+        for biome in ("badlands", "wooded_badlands", "eroded_badlands",
+                      "savanna", "savanna_plateau", "windswept_savanna"):
+            with self.subTest(biome=biome):
+                world = RichGridWorld(items={"brush": 1})
+                world.st["biome"] = f"minecraft:{biome}"
+                ex, state = world.session()
+                goals = (GOAL_MAP["brush_armadillo"],)
+                self.assertEqual(rank_actionable_goals(state, goals), [])
+                scan_blocks(ex, state)
+                self.assertEqual(memo_for(state).landmarks(biome), [(0, 64, 0)])
+                self.assertEqual([step.step_goal.id for step in rank_actionable_goals(state, goals)],
+                                 ["brush_armadillo"])
+
+    def test_cached_status_does_not_confirm_a_second_biome_chunk(self):
+        world = RichGridWorld()
+        world.st["biome"] = "badlands"
+        world.smoothed_rtt_s = 0.3
+        with patch("mcagent.runtime.time.monotonic", return_value=100.0) as clock:
+            ex, state = world.session()
+            memo = memo_for(state)
+            with patch.object(memo, "_clock", new=clock), patch.object(world, "status", wraps=world.status) as status:
+                scan_blocks(ex, state)
+                state.patch_action({"pos": [16.5, 64, 0.5]}, action="move_to")
+                clock.return_value = 100.5
+                scan_blocks(ex, state)
+                status.assert_not_called()
+        self.assertTrue(memo.has_landmark("badlands"))
+        self.assertFalse(memo.has_biome_evidence("badlands"))
 
 
 if __name__ == "__main__":

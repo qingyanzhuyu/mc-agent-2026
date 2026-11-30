@@ -12,6 +12,7 @@ from .items import AIR, PASSABLE_COVER, PLACEABLE_BLOCKS, bare
 from .observations import observe_block as _observed_block
 from .sightline import API_DIG_EYE_REACH, can_reach_block
 from .voxel_cache import has_batch_get_blocks, voxel_cache_for
+from .world_memo import harvest_passive_landmarks
 
 
 _UNSAFE_SUPPORT = AIR | {"water", "lava", "bubble_column", "fire", "soul_fire",
@@ -51,7 +52,13 @@ def _block_matches(block, names, properties=None, mature=None):
             and (mature is None or block.get("mature") is mature))
 
 
-def _scan_result(snapshot, observed_at, radius, key, hits, *, ready=True):
+def _finish_scan(state, snapshot, observed_at, radius, key, hits, *, ready=True):
+    if ready:
+        harvest_passive_landmarks(
+            state, snapshot=snapshot, biome=snapshot.get("biome"),
+            blocks=hits if key == "blocks" else None,
+            entities=hits if key == "entities" else None,
+        )
     return {
         "status": "found" if hits else "unknown",
         key: hits,
@@ -76,7 +83,7 @@ def scan_blocks(
     snapshot = state.refresh_status(ex.client, max_age_s=status_max_age)
     observed_at = time.monotonic()
     if snapshot.get("ready") is False:
-        return _scan_result(snapshot, observed_at, radius, "blocks", [], ready=False)
+        return _finish_scan(state, snapshot, observed_at, radius, "blocks", [], ready=False)
     cache = voxel_cache_for(state)
     dim = str(snapshot.get("dimension") or "overworld")
     stance_cell = None
@@ -90,7 +97,7 @@ def scan_blocks(
                                       limit=limit, properties=properties, mature=mature)
     except ApiError as exc:
         if exc.code in ("not_ready", "not_loaded"):
-            return _scan_result(snapshot, observed_at, radius, "blocks", [], ready=False)
+            return _finish_scan(state, snapshot, observed_at, radius, "blocks", [], ready=False)
         raise
     cache.ingest_find_blocks(found, dimension=dim, client=ex.client)
     blocks = found.get("blocks") or []
@@ -111,7 +118,7 @@ def scan_blocks(
     skip_verify = (not verify) or (not names and properties is None and mature is None)
     if skip_verify:
         hits = [{**candidate, "pos": list(pos), "name": name} for candidate, name, pos in filtered]
-        return _scan_result(snapshot, observed_at, radius, "blocks", hits, ready=True)
+        return _finish_scan(state, snapshot, observed_at, radius, "blocks", hits)
     prefetched = {}
     if len(filtered) > 1 and has_batch_get_blocks(getattr(ex, "client", None)):
         prefetched = cache.get_blocks_batch(
@@ -126,7 +133,7 @@ def scan_blocks(
             hits.append({**candidate, **observed, "pos": list(pos), "name": bare(observed["name"])})
         else:
             cache.invalidate(pos, dimension=dim)
-    return _scan_result(snapshot, observed_at, radius, "blocks", hits, ready=True)
+    return _finish_scan(state, snapshot, observed_at, radius, "blocks", hits)
 
 
 def scan_entities(ex, state, types=None, *, radius=32, limit=40):
@@ -137,19 +144,19 @@ def scan_entities(ex, state, types=None, *, radius=32, limit=40):
     snapshot = state.refresh_status(ex.client, max_age_s=0)
     observed_at = time.monotonic()
     if snapshot.get("ready") is False:
-        return _scan_result(snapshot, observed_at, radius, "entities", [], ready=False)
+        return _finish_scan(state, snapshot, observed_at, radius, "entities", [], ready=False)
     try:
         entities = ex.client.get_entities(radius=radius, types=names or None).get("entities") or []
     except ApiError as exc:
         if exc.code == "not_ready":
-            return _scan_result(snapshot, observed_at, radius, "entities", [], ready=False)
+            return _finish_scan(state, snapshot, observed_at, radius, "entities", [], ready=False)
         raise
     hits = [
         entity for entity in entities[:limit]
         if type(entity.get("id")) is int and entity.get("pos")
         and (not names or bare(entity.get("name")) in names or entity.get("type") in names)
     ]
-    return _scan_result(snapshot, observed_at, radius, "entities", hits, ready=True)
+    return _finish_scan(state, snapshot, observed_at, radius, "entities", hits)
 
 
 def _safe_support(ex, pos):

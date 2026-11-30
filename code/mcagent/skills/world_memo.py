@@ -3,6 +3,7 @@
 遵守 `AGENTS.md` §9（一文件一职责、零阻塞动作、零 HTTP 调用、导入不触发 `@register`）：
 - 坐标经 `skills.sightline.block_cell` 规整为整数角点 `(bx, by, bz)`；
 - 兼容 `/find_blocks` 明细与摘要模式；`crying_obsidian`/`obsidian` 同记资源与结构指纹；
+- 常规技能复用已返回的扫描结果与状态快照采集地标，不发额外观察请求；
 - 状态粘性：`protected`/`depleted` 永久保留，`reachable` 不被 `untested` 降级，
   `unreachable` 在冷却窗（默认 120s，可注入单调时钟）内不被重扫洗白；
 - 按 `State` 弱引用隔离台账；`summarize()`/`format_memo_summary()` 绝不输出三维坐标（J17）。
@@ -106,6 +107,21 @@ ENTITY_LANDMARK_TAGS: dict[str, tuple[str, ...]] = {
     "frog": ("swamp",),
     "sheep": ("sheep_flock",),
 }
+_PASSIVE_BLOCK_LANDMARKS = {
+    "bee_nest": "bee_nest",
+    "beehive": "bee_nest",
+    "obsidian": "ruined_portal",
+    "crying_obsidian": "ruined_portal",
+    "cobweb": "mineshaft",
+    "rail": "mineshaft",
+    "lava": "surface_lava",
+}
+_PASSIVE_ENTITY_LANDMARKS = {"armadillo": ENTITY_LANDMARK_TAGS["armadillo"][0], "bee": "bee_sighting"}
+_PASSIVE_BIOMES = frozenset({
+    "badlands", "wooded_badlands", "eroded_badlands",
+    "savanna", "savanna_plateau", "windswept_savanna",
+})
+
 VALID_STATUSES: tuple[str, ...] = ("untested", "reachable", "unreachable", "protected", "depleted")
 SPIRAL_RING_RADII: tuple[int, ...] = (48, 96, 160, 240, 320)
 _SURVEY_SPIRAL_ESCAPE_DIST = 6.0
@@ -797,8 +813,9 @@ class WorldResourceMemo:
 
     def record_biome(
         self, biome: str, *, pos: Any = None, dimension: str = "overworld", observed_at: float | None = None,
+        count_sample: bool = True,
     ) -> bool:
-        """Record a navigation sighting; return whether it is new, not whether it is confirmed."""
+        """Return whether the biome is newly seen; count_sample=False records only a navigation sighting."""
         b = bare(biome).strip().lower() if isinstance(biome, str) else ""
         if not b:
             return False
@@ -819,9 +836,10 @@ class WorldResourceMemo:
                 items = self._landmarks.setdefault((dim, b), [])
                 if len(items) < 4 and not any(math.dist(cell, existing_cell) <= 32.0 for existing_cell, _ in items):
                     items.append((cell, {"biome": b, "source": "biome"}))
-                now = _finite_float(self._clock() if observed_at is None else observed_at)
-                if now is not None:
-                    confirmed_now = self._observe_biome_locked(dim, b, cell, now)
+                if count_sample:
+                    now = _finite_float(self._clock() if observed_at is None else observed_at)
+                    if now is not None:
+                        confirmed_now = self._observe_biome_locked(dim, b, cell, now)
             if is_new or confirmed_now:
                 self.landmark_version += 1
             return is_new
@@ -2100,6 +2118,47 @@ def memo_for(state: Any) -> WorldResourceMemo:
             return _DEFAULT_MEMO
 
 
+def harvest_passive_landmarks(
+    state: Any, *,
+    blocks: Iterable[Mapping[str, Any]] | None = None,
+    entities: Iterable[Mapping[str, Any]] | None = None,
+    biome: str | None = None,
+    snapshot: Mapping[str, Any] | None = None,
+) -> None:
+    """Record already observed hits in their scan dimension, without reading from the API."""
+    st = (state.st or {}) if snapshot is None else snapshot
+    if st.get("ready") is False or st.get("alive") is False:
+        return
+    dim = st.get("dimension") or "overworld"
+    memo = None
+    for rows, tags, source in (
+        (blocks, _PASSIVE_BLOCK_LANDMARKS, "block"),
+        (entities, _PASSIVE_ENTITY_LANDMARKS, "entity"),
+    ):
+        for row in rows or ():
+            name = bare(row.get("name"))
+            if (tag := tags.get(name)) is None:
+                continue
+            pos = row.get("pos")
+            if tag == "surface_lava" and (
+                not isinstance(pos, (list, tuple)) or len(pos) != 3
+                or (y := _finite_float(pos[1])) is None or y < 50
+            ):
+                continue
+            if memo is None:
+                memo = memo_for(state)
+            try:
+                memo.record_landmark(tag, pos, dimension=dim, meta={source: name, "source": "passive_scan"})
+            except Replan:
+                continue  # Invalid coordinates must not interrupt the scan caller.
+
+    if (name := bare(biome).strip().lower()) in _PASSIVE_BIOMES:
+        if memo is None:
+            memo = memo_for(state)
+        # Cached status may contain a position patched by movement, not a fresh biome sample.
+        memo.record_biome(name, pos=st.get("pos"), dimension=dim, count_sample=False)
+
+
 def reset_all_world_memos() -> None:
     """清空全部按 `State` 隔离的弱引用台账与全局默认台账。"""
     with _MEMO_LOCK:
@@ -2124,5 +2183,6 @@ __all__ = [
     "ALL_LOG_BLOCKS", "BED_BLOCKS", "BIOME_BLOCK_FINGERPRINTS", "CATEGORY_BLOCKS", "ENTITY_LANDMARK_TAGS",
     "SPIRAL_RING_RADII", "STRUCTURE_FINGERPRINTS", "VALID_STATUSES",
     "ResourceEntry", "WorldResourceMemo", "classify_block", "entity_landmark_tags", "structure_tags_for",
+    "harvest_passive_landmarks",
     "memo_for", "reset_all_world_memos", "format_memo_summary",
 ]

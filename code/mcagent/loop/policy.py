@@ -1476,10 +1476,10 @@ class RulePlanner:
     def choose_for_objective(self, state: State) -> PlanDecision:
         """战术层入口：先处理生存补给与 `safe_mode`，再针对 `target_goal` 展开下一技能。"""
         self._last_selected_goal_id = None
+        self.refresh_environment_blocks(state)
         urgent = self.choose_survival_or_safe_mode(state)
         if urgent is not None:
             return urgent
-        self.refresh_environment_blocks(state)
         inst, reason = self.expand_objective_skill(state)
         if inst is not None:
             return PlanDecision(inst, "rule", reason)
