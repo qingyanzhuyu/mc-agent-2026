@@ -14,6 +14,7 @@ from mcagent.loop.policy import PlanDecision, RulePlanner
 from mcagent.loop.starter_skills import CraftGear, GatherWood, ScoutIsland, reset_world_memo
 from mcagent.runtime import EnvBlocked, Executor, Replan, State
 from mcagent.skills.base import Skill
+from mcagent.skills.furnace_lease import lease_book_for
 from mcagent.skills.iron_gear import CraftIronGear
 from mcagent.skills.items import MINE_TRAILS, bare
 from mcagent.skills.mine_return import (
@@ -22,11 +23,27 @@ from mcagent.skills.mine_return import (
     is_underground_in_mine,
     return_to_surface_from_mine,
 )
+from mcagent.skills.recipes import craft_recipe
 from mcagent.skills.shelter_site import evaluate_shelter_site, select_shelter_center
 from mcagent.skills.spawn_shelter import BuildSpawnShelter, _site_is_valid
+from mcagent.skills.survival_food import GatherFood, has_ready_food_lease
 from mcagent.skills.testing import GridWorld, drive
 from mcagent.skills.voxel_cache import reset_all_voxel_caches
 from mcagent.skills.world_memo import memo_for, reset_all_world_memos
+from tests.test_sprint15_shelter_and_fixes import _Sprint15World
+
+
+def _sealed_room():
+    blocks = {(x, y, z): "dirt" for x in range(-2, 3) for z in range(-2, 3) for y in range(63, 67)}
+    del blocks[0, 64, 0], blocks[0, 65, 0]
+    return blocks
+
+
+def _sealed_session(world, **info):
+    world.st.update(time_of_day=18000, is_day=False)
+    ex, state = world.session()
+    state.set_sealed_shelter({"pos": [0, 64, 0], "cap": [0, 66, 0], "dim": "overworld", **info})
+    return ex, state
 
 
 class _MineWorld(GridWorld):
@@ -166,6 +183,74 @@ class Phase1MineReturnShelterDeathTests(unittest.TestCase):
         self.assertTrue(memo_for(state).has_station("crafting_table", dimension="overworld"))
         # 就地合成放台，无需回地表
         self.assertLess(float(world.st["pos"][1]), 40.0)
+
+    def test_sealed_iron_gear_checks_and_reuses_recorded_table_without_roaming(self) -> None:
+        local, outside = (1, 64, 0), (2, 67, 0)
+        blocks = _sealed_room()
+        blocks[outside] = "crafting_table"
+        world = _MineWorld(pos=(0.5, 64, 0.5), blocks=blocks, items={"iron_ingot": 3, "stick": 2})
+        ex, state = _sealed_session(world)
+        skill = CraftIronGear(item="iron_pickaxe")
+        self.assertFalse(skill.can_start(state))
+        with self.assertRaises(Replan):
+            drive(craft_recipe(ex, state, "iron_pickaxe"), ex, state)
+        self.assertEqual(ex.acts, [])
+
+        world.blocks[local] = "crafting_table"
+
+        state.set_sealed_shelter({**state.get_sealed_shelter(), "work_stations": {"crafting_table": local}})
+        world.st["nearest_hostile"] = {"name": "zombie", "dist": 2}
+        state.set_status(world.status())
+        self.assertFalse(skill.can_start(state))
+        with self.assertRaisesRegex(Replan, "避难所当前不适合"):
+            drive(CraftIronGear(item="iron_pickaxe"), ex, state)
+        self.assertEqual(ex.acts, [])
+        del world.st["nearest_hostile"]
+        state.set_status(world.status())
+        self.assertTrue(skill.can_start(state))
+        steps = drive(skill, ex, state)
+        self.assertIn("craft", [step["op"] for step in steps])
+        self.assertEqual(skill.verify_done(state, {}), "")
+        self.assertEqual(world.move_targets, [])
+        self.assertEqual(world.blocks[0, 66, 0], "dirt")
+
+    def test_sealed_food_loads_then_collects_only_local_lease(self) -> None:
+        local, outside = (1, 64, 0), (2, 67, 0)
+        blocks = _sealed_room()
+        blocks[local] = blocks[outside] = "furnace"
+        world = _Sprint15World(blocks=blocks, items={"beef": 2, "coal": 1})
+        ex, state = _sealed_session(world, work_stations={"furnace": local})
+        book = lease_book_for(state)
+        remote = book.register_lease(
+            outside, dimension="overworld", station_kind="furnace",
+            input_item="beef", expected_output="cooked_beef", count=1, consumer="gather_food",
+        )
+        remote.ready_at = 0
+        self.assertFalse(has_ready_food_lease(state))
+        cook = GatherFood(cook=True, hunt=False, target_restore=32)
+        self.assertTrue(cook.can_start(state))
+        drive(cook, ex, state)
+        self.assertEqual(world.furnace_in[local], {"beef": 2})
+        self.assertEqual(state.count("cooked_beef"), 0)
+        self.assertEqual(cook.verify_done(state), "")
+        self.assertFalse(has_ready_food_lease(state))
+
+        world.furnace_in[local].clear()
+        world.furnace_out[local] = {"cooked_beef": 2}
+        lease = book.get_lease(local)
+        self.assertIsNotNone(lease)
+        lease.ready_at = 0
+        self.assertTrue(has_ready_food_lease(state))
+        pickup = GatherFood(cook=True, hunt=False, target_restore=32)
+        self.assertTrue(pickup.can_start(state))
+        drive(pickup, ex, state)
+        self.assertEqual(state.count("cooked_beef"), 2)
+        self.assertEqual(pickup.verify_done(state), "")
+        self.assertIs(book.get_lease(outside), remote)
+        self.assertTrue(all(tuple(args["target"]["pos"]) == local
+                            for op, args in world.calls if op in ("window_view", "window_act")))
+        self.assertEqual(world.move_kwargs, [])
+        self.assertEqual(world.blocks[0, 66, 0], "dirt")
 
     def test_craft_iron_gear_underground_returns_along_shaft_to_camp_table_when_no_wood(self) -> None:
         blocks = {

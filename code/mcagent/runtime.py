@@ -186,6 +186,7 @@ class State:
             return False
 
         self.deaths.append(ts)
+        self.sealed_shelter = None
         if self.deaths_in(60) >= 2:
             self.safe_mode_until = max(self.safe_mode_until, now_mono + self.SAFE_COOLDOWN_S)
         return True
@@ -480,12 +481,12 @@ class State:
     def is_in_sealed_shelter(self) -> bool:
         """确认角色当前仍安全位于已封口避难洞内且未受伤害/物理致命险情。"""
         info = self.sealed_shelter
-        if not isinstance(info, dict):
+        if not isinstance(info, dict) or info.get("opening"):
             return False
         st = self.st or {}
         if not st.get("alive", True):
             return False
-        if st.get("in_lava") or st.get("submerged") or st.get("on_fire"):
+        if st.get("in_water") or st.get("in_lava") or st.get("submerged") or st.get("on_fire"):
             return False
         s_dim = str(info.get("dim") or "overworld").removeprefix("minecraft:").strip().lower()
         cur_dim = str(st.get("dimension") or "overworld").removeprefix("minecraft:").strip().lower()

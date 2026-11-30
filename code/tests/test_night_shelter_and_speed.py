@@ -15,7 +15,7 @@ from mcagent.skills.field import scan_blocks
 from mcagent.skills.night_shelter import NightShelter, can_dig_night_shelter, is_night_shelter_window
 from mcagent.skills.scripted_world import ScriptedWorld
 from mcagent.skills.testing import GridWorld, drive
-from mcagent.skills.world_memo import reset_all_world_memos
+from mcagent.skills.world_memo import memo_for, reset_all_world_memos
 from tests.test_d0_core import FakeResponse, FakeSession
 
 
@@ -263,6 +263,65 @@ class NightShelterSkillTests(unittest.TestCase):
         self.assertEqual(sk.verify_done(state), "")
         self.assertGreaterEqual(w.st["pos"][1], 63.0)
 
+    def test_productive_shelter_handoff_keeps_seal_then_resumes_exit_at_dawn(self) -> None:
+        w = _ShelterGridWorld(
+            blocks=_flat_terrain(), items={"dirt": 4, "stone_pickaxe": 1}, tod_seq=[18000],
+        )
+        ex, state = w.session()
+        first = NightShelter(poll_interval_s=0.0)
+        steps = drive(first, ex, state)
+        self.assertEqual(first.verify_done(state), "")
+        self.assertTrue(state.is_in_sealed_shelter())
+        seal = tuple(state.get_sealed_shelter()["cap"])
+        self.assertEqual(w.blocks[seal], "dirt")
+        self.assertNotIn("move_to", [step["op"] for step in steps])
+        self.assertNotIn("shelter_wait", [step["op"] for step in steps])
+
+        planner = RulePlanner(min_verified="offline")
+        self.assertEqual(planner.choose(state).skill.name, "mine_stone")
+        w._tod_seq = [23600]
+        state.refresh_status(w, max_age_s=0)
+        leave = planner.choose(state).skill
+        self.assertIsInstance(leave, NightShelter)
+        steps = drive(leave, ex, state)
+        self.assertNotIn("place", [step["op"] for step in steps])
+        self.assertNotIn(seal, w.blocks)
+        self.assertIsNone(state.get_sealed_shelter())
+
+    def test_injured_shelter_occupant_does_not_work_or_open_early(self) -> None:
+        w = _ShelterGridWorld(
+            blocks=_flat_terrain(), items={"dirt": 4, "stone_pickaxe": 1},
+            tod_seq=[18000, 18000, 18000, 18000, 18000, 18000, 23600],
+        )
+        w.st["health"] = 13.0
+        ex, state = w.session()
+        sk = NightShelter(poll_interval_s=0.0)
+        steps = drive(sk, ex, state)
+        self.assertIn("shelter_wait", [step["op"] for step in steps])
+        self.assertIsNone(state.get_sealed_shelter())
+        self.assertEqual(sk.verify_done(state), "")
+
+    def test_shelter_mining_leaves_cap_protected_rock_and_fluid_barrier_intact(self) -> None:
+        blocks = _flat_terrain(y3_block="stone")
+        blocks[0, 61, 0] = "dirt"
+        protected = (-1, 61, 0)
+        barrier = (0, 61, -1)
+        blocks[0, 60, -1] = "lava"
+        world = _ShelterGridWorld(blocks=blocks, items={"dirt": 4, "stone_pickaxe": 1}, tod_seq=[18000])
+        ex, state = world.session()
+        drive(NightShelter(poll_interval_s=0), ex, state)
+        seal = tuple(state.get_sealed_shelter()["cap"])
+        memo_for(state).mark_protected(protected, dimension="overworld")
+
+        mine = RulePlanner().choose(state).skill
+        steps = drive(mine, ex, state)
+        self.assertGreater(state.count("cobblestone"), 0)
+        self.assertFalse(any(step["op"] in ("move_to", "place") for step in steps))
+        self.assertEqual(world.blocks[protected], "stone")
+        self.assertEqual(world.blocks[barrier], "stone")
+        self.assertEqual(world.blocks[seal], "dirt")
+        self.assertTrue(state.is_in_sealed_shelter())
+
     def test_cap_timeout_with_landed_block_does_not_place_again(self) -> None:
         w = _CapPlacementWorld(first="landed", items={"dirt": 2, "cobblestone": 2})
         ex, state = w.session()
@@ -406,6 +465,13 @@ class NightShelterSkillTests(unittest.TestCase):
             drive(NightShelter(max_wait_s=10, poll_interval_s=0.0), ex, state)
         self.assertTrue(w.attempted_step)
         self.assertNotIn((0, w.pit_y, 0), w.blocks)
+        self.assertTrue(state.get_sealed_shelter()["opening"])
+        self.assertFalse(state.is_in_sealed_shelter())
+        w.error = "path_not_found"
+        leave = RulePlanner().choose(state).skill
+        self.assertIsInstance(leave, NightShelter)
+        drive(leave, ex, state)
+        self.assertEqual(w.st["pos"], [2.5, 64.0, 0.5])
         self.assertIsNone(state.get_sealed_shelter())
 
     def test_dig2_rejects_unbreakable_shaft_ceiling_before_digging(self) -> None:
@@ -532,37 +598,26 @@ class RelaxedNightPolicyTests(unittest.TestCase):
         skill_base._COOLDOWN.clear()
         reset_all_world_memos()
 
-    def test_dusk_11900_triggers_night_shelter_before_mob_spawns(self) -> None:
+    def test_night_policy_and_skill_share_12600_boundary(self) -> None:
         planner = RulePlanner(min_verified="live")
-        # 黄昏 11900 持镐健康无床：优先转入封口矿道挖矿（而非露天罚站）
-        st_dusk_pick = _make_state(items={"stone_sword": 1, "stone_pickaxe": 1}, is_day=True, time_of_day=11900, armor_points=0.0)
-        dec_pick = planner.choose_survival_or_safe_mode(st_dusk_pick)
-        self.assertIsNotNone(dec_pick)
-        assert dec_pick is not None and dec_pick.skill is not None
-        self.assertIn(dec_pick.skill.name, ("smelt_iron", "mine_stone", "mine_diamond"))
+        state = _make_state(is_day=True, time_of_day=12200)
+        self.assertFalse(is_night_shelter_window(state.snapshot()))
+        self.assertIsNone(planner.choose_survival_or_safe_mode(state))
+        state.set_status({**state.snapshot(), "time_of_day": 12600})
+        self.assertTrue(is_night_shelter_window(state.snapshot()))
+        self.assertEqual(planner.choose_survival_or_safe_mode(state).skill.name, "night_shelter")
 
-        # 黄昏 11900 无镐无床：立即触发挖洞封口避险
-        st_dusk = _make_state(items={"stone_sword": 1}, is_day=True, time_of_day=11900, armor_points=0.0)
-        dec = planner.choose_survival_or_safe_mode(st_dusk)
-        self.assertIsNotNone(dec)
-        assert dec is not None and dec.skill is not None
-        self.assertEqual(dec.skill.name, "night_shelter")
-
-    def test_partial_armor_and_low_hp_relaxed_conditions(self) -> None:
+    def test_light_defense_allows_work_only_while_healthy_and_clear(self) -> None:
         planner = RulePlanner(min_verified="live")
-        # 穿半套甲（armor_points=6 < 10）夜间也触发挖洞
-        st_partial = _make_state(items={"stone_sword": 1}, is_day=False, time_of_day=15000, armor_points=6.0)
-        dec1 = planner.choose_survival_or_safe_mode(st_partial)
-        self.assertIsNotNone(dec1)
-        assert dec1 is not None and dec1.skill is not None
-        self.assertEqual(dec1.skill.name, "night_shelter")
-
-        # 即使穿全套铁甲（armor=15）+ 持盾，血量 <= 14 也允许挖洞避险
-        st_low_hp = _make_state(items={"shield": 1, "iron_sword": 1}, is_day=False, time_of_day=15000, armor_points=15.0, health=13.0)
-        dec2 = planner.choose_survival_or_safe_mode(st_low_hp)
-        self.assertIsNotNone(dec2)
-        assert dec2 is not None and dec2.skill is not None
-        self.assertEqual(dec2.skill.name, "night_shelter")
+        for items, armor in (({"stone_sword": 1, "shield": 1}, 0), ({"stone_sword": 1}, 6)):
+            with self.subTest(items=items, armor=armor):
+                st = _make_state(items=items, armor_points=armor, health=14.0)
+                self.assertIsNone(planner.choose_survival_or_safe_mode(st))
+                st.set_status({**st.snapshot(), "health": 13.0})
+                self.assertEqual(planner.choose_survival_or_safe_mode(st).skill.name, "night_shelter")
+                st.set_status({**st.snapshot(), "health": 20.0,
+                               "nearest_hostile": {"name": "zombie", "dist": 11.0}})
+                self.assertEqual(planner.choose_survival_or_safe_mode(st).skill.name, "night_shelter")
 
     def test_mob_at_7_5m_prefers_dig_in_while_close_mob_flees_first(self) -> None:
         planner = RulePlanner(min_verified="live")

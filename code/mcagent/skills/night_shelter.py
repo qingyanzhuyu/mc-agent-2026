@@ -190,17 +190,16 @@ def _inventory_cap_names(state: "State") -> list[str]:
 
 
 def _count_cap_blocks(state: "State") -> int:
-    return sum(state.count(name) for name in _inventory_cap_names(state))
+    has_pick = best_pickaxe(state) is not None
+    return sum(state.count(name) for name in _inventory_cap_names(state)
+               if _can_dig_cell({"name": name}, has_pick=has_pick)[0])
 
 
 def _pick_cap_block(state: "State", *, exclude: str | None = None) -> Optional[str]:
-    # 换料仍须能按当前装备拆封，不能让无镐的角色被备用岩石困住。
-    has_pick = exclude is not None and best_pickaxe(state) is not None
-    for name in _inventory_cap_names(state):
-        if name != exclude and state.count(name) >= 1:
-            if exclude is None or _can_dig_cell({"name": name}, has_pick=has_pick)[0]:
-                return name
-    return None
+    has_pick = best_pickaxe(state) is not None
+    return next((name for name in _inventory_cap_names(state)
+                 if name != exclude and state.count(name)
+                 and _can_dig_cell({"name": name}, has_pick=has_pick)[0]), None)
 
 
 def _pick_edible_food(state: "State") -> Optional[str]:
@@ -231,7 +230,7 @@ def _hostile_dist(hostile: Mapping[str, Any], player_pos: Any) -> Optional[float
 
 
 def is_night_shelter_window(st: Mapping[str, Any]) -> bool:
-    """判断当前是否处于主世界黄昏/夜间避险窗口（`11800 <= tod <= 23500`，缺 `tod` 时回退 `is_day is False`）。"""
+    """主世界避险窗口 12600–23500；缺时间戳时回退到 is_day。"""
     if not isinstance(st, Mapping):
         return False
     dim = bare(st.get("dimension") or "overworld").strip() or "overworld"
@@ -240,8 +239,63 @@ def is_night_shelter_window(st: Mapping[str, Any]) -> bool:
     tod = st.get("time_of_day")
     if _is_finite_num(tod):
         tod_mod = float(tod) % 24000.0
-        return 11800.0 <= tod_mod <= 23500.0
+        return 12600.0 <= tod_mod <= 23500.0
     return st.get("is_day") is False
+
+
+def hostile_clear(st: Mapping[str, Any], distance: float) -> bool:
+    hostile = st.get("nearest_hostile")
+    if not hostile:
+        return True
+    dist = _hostile_dist(hostile, st.get("pos")) if isinstance(hostile, Mapping) else None
+    return dist is not None and dist >= distance
+
+
+def safe_for_night_work(state: "State", st: Mapping[str, Any], *, clear_dist: float) -> bool:
+    hp = st.get("health", 20.0)
+    return (
+        st.get("ready") is not False and st.get("alive") is not False and not state.in_safe_mode
+        and _is_finite_num(hp) and hp >= 14.0 and hostile_clear(st, clear_dist)
+        and not any(st.get(k) for k in ("in_water", "submerged", "on_fire", "in_lava", "in_vehicle"))
+        and not state.get_recent_hurt(max_age_s=3.0)
+    )
+
+
+def shelter_at_stance(state: "State", st: Mapping[str, Any]) -> Optional[dict]:
+    """定位当前避难站位，不把受伤或进水误判为已经出洞。"""
+    info = state.get_sealed_shelter()
+    if (not info or st.get("ready") is False or st.get("alive") is False
+            or bare(st.get("dimension") or "overworld") != info.get("dim", "overworld")
+            or not st.get("pos") or not info.get("pos")):
+        return None
+    here = block_cell(st["pos"])
+    x, y, z = block_cell(info["pos"])
+    if here == (x, y, z):
+        return info
+    if info.get("opening"):
+        if here in info.get("exit_cells", ()) or (info.get("kind") != "alcove" and here == (x, y + 1, z)):
+            return info
+    return None
+
+
+def shelter_hazard(state: "State", st: Mapping[str, Any]) -> bool:
+    if any(st.get(k) for k in ("in_water", "submerged", "on_fire", "in_lava")):
+        return True
+    hurt = state.get_recent_hurt(max_age_s=3.0) or {}
+    source = bare(hurt.get("source")).replace("_", "").lower()
+    return source in ("inwall", "suffocation", "fallingblock", "fallinganvil")
+
+
+def should_open_shelter(state: "State", st: Mapping[str, Any]) -> bool:
+    if shelter_hazard(state, st):
+        return True
+    if state.in_safe_mode or is_night_shelter_window(st):
+        return False
+    tod = st.get("time_of_day")
+    if not _is_finite_num(tod):
+        return st.get("is_day") is True
+    # 破晓时近怪尚未散去，保持现有至多十秒的缓冲。
+    return not (23500.0 < float(tod) % 24000.0 < 23700.0) or hostile_clear(st, 4.0)
 
 
 def _shelter_precondition_reason(state: "State") -> str:
@@ -592,6 +646,8 @@ class NightShelter(Skill):
 
     @classmethod
     def blocked(cls, state: "State") -> str:
+        if (info := shelter_at_stance(state, state_snap(state))) is not None:
+            return "" if info.get("exit_plan") else "缺少当前避难所的安全出口"
         reason = _shelter_precondition_reason(state)
         if reason:
             return reason
@@ -670,7 +726,7 @@ class NightShelter(Skill):
 
     def _place_cell(
         self, ex: "Executor", state: "State", item: str, cell: tuple[int, int, int], *,
-        stand_cell: tuple[int, int, int], dim: str,
+        stand_cell: tuple[int, int, int], dim: str, shelter: Optional[dict] = None,
     ):
         st = self._cap_status(ex, state, stand_cell, dim)
         if not self._can_place_cap(ex, st, cell):
@@ -697,6 +753,12 @@ class NightShelter(Skill):
 
         cache = voxel_cache_for(state)
         first_item = item
+
+        def mark_sealed(placed: str) -> None:
+            if shelter is not None:
+                needed = shelter["exit_pick_uses"] + int(_can_dig_cell({"name": placed}, has_pick=True)[1])
+                state.set_sealed_shelter({**shelter, "entered_at": time.monotonic(), "exit_pick_uses": needed})
+
         for attempt in range(2):
             try:
                 res = ex.place(item, pos=pos, stop_on=("death",))
@@ -709,6 +771,7 @@ class NightShelter(Skill):
                     raise
                 placed = _block_name(ex.client.get_block(pos, use_cache=False))
                 if placed in (first_item, item):
+                    mark_sealed(placed)
                     yield rec("place", {"placed": placed, "pos": pos}, item=placed, pos=pos, recovered=True)
                     break
                 if attempt or placed not in AIR:
@@ -731,6 +794,7 @@ class NightShelter(Skill):
                 # 上一步 yield 或微调期间，第一次放置仍可能迟到。
                 placed = _block_name(ex.client.get_block(pos, use_cache=False))
                 if placed == first_item:
+                    mark_sealed(placed)
                     yield rec("place_confirmed", {"placed": placed, "pos": pos}, item=placed, pos=pos)
                     break
                 if placed not in AIR or not can_place or (backup is None and not shifted):
@@ -738,6 +802,7 @@ class NightShelter(Skill):
                 item = backup or item
             else:
                 cache.invalidate(cell, dimension=dim)
+                mark_sealed(item)
                 yield rec("place", res, item=item, pos=pos)
                 break
         state.refresh_inventory(ex.client)
@@ -753,6 +818,8 @@ class NightShelter(Skill):
             raise
         if is_clear_space(blk):
             return
+        if is_protected_cell(cell):
+            raise Replan(f"避难所出口格 {cell} 位于保护区")
         collect = (
             first_stair and _guaranteed_cap_drop(blk, has_pick=True)
             and _pick_cap_block(state) is None
@@ -815,64 +882,46 @@ class NightShelter(Skill):
     def _move_stair(ex: "Executor", pos: list[float]):
         yield rec("move_to", ex.move_to(pos=pos, rng=0.6, timeout=8.0, retries=0, stop_on=("death",)), pos=pos)
 
-    def _wait_inside(self, ex: "Executor", state: "State", *, mode: str, entered_at: float, entry_hp: float) -> Any:
-        max_wait_s = float(self.args["max_wait_s"])
-        poll_interval_s = float(self.args["poll_interval_s"])
-        eff_ttl = min(1.0, max(0.0, poll_interval_s * 0.5)) if poll_interval_s >= 0.5 else 0.0
-        dawn_seen_at: Optional[float] = None
-        best_hp = entry_hp
+    def _wait_inside(self, ex: "Executor", state: "State") -> str:
+        from .shelter_work import shelter_work_candidates
+        from .registry import make
 
-        while time.monotonic() - entered_at < max_wait_s:
-            try:
-                st = state.refresh_status(ex.client, max_age_s=eff_ttl)
-            except ApiError:
-                st = state.refresh_status(ex.client, max_age_s=0)
-
+        deadline = time.monotonic() + self.args["max_wait_s"]
+        interval = self.args["poll_interval_s"]
+        while True:
+            st = state.refresh_status(ex.client, max_age_s=min(1.0, interval * 0.5))
             if st.get("alive") is False:
-                return False
-            if st.get("in_lava") or st.get("submerged") or st.get("on_fire"):
-                return True
-
-            now_m = time.monotonic()
-            cur_hp = float(st.get("health", best_hp) or best_hp)
-            recent_hurt = state.get_recent_hurt(max_age_s=3.0) if hasattr(state, "get_recent_hurt") else None
-            if (recent_hurt and now_m >= entered_at + 1.0) or (best_hp - cur_hp >= 2.0):
-                return True
-            best_hp = max(best_hp, cur_hp)
-
-            tod = st.get("time_of_day")
-            tod_mod = (float(tod) % 24000.0) if _is_finite_num(tod) else None
-            dawn_reached = (
-                (0.0 <= tod_mod <= 11500.0 or tod_mod >= 23500.0)
-                if tod_mod is not None
-                else (st.get("is_day") is True)
-            )
-            if dawn_reached and not getattr(state, "in_safe_mode", False):
-                nh = st.get("nearest_hostile")
-                nh_dist = _hostile_dist(nh, st.get("pos")) if isinstance(nh, Mapping) else None
-                hostile_close = nh_dist is not None and nh_dist < 4.0
-                if hostile_close and tod_mod is not None and 23500.0 <= tod_mod < 23700.0:
-                    if dawn_seen_at is None:
-                        dawn_seen_at = now_m
-                    if now_m - dawn_seen_at >= 10.0:
-                        return True
-                else:
-                    return True
-
-            food = float(st.get("food", 20.0) or 20.0)
-            if (food < 18.0 or (cur_hp < 18.0 and food < 20.0)) and (food_item := _pick_edible_food(state)) is not None:
-                yield rec("use_item", ex.use_item(food_item, stop_on=("death",)), item=food_item)
+                return "dead"
+            info = shelter_at_stance(state, st)
+            if info is None:
+                raise Replan("未确认角色仍在避难站位")
+            if should_open_shelter(state, st):
+                return "exit"
+            hp, food = float(st.get("health", 20.0)), float(st.get("food", 20.0))
+            if (food < 18.0 or (hp < 18.0 and food < 20.0)) and (item := _pick_edible_food(state)):
+                yield rec("use_item", ex.use_item(item, stop_on=("death",)), item=item)
                 state.refresh_inventory(ex.client)
                 continue
 
-            if poll_interval_s > 0.0:
-                rem = max(0.0, max_wait_s - (time.monotonic() - entered_at))
-                if rem > 0.0:
-                    time.sleep(min(poll_interval_s, rem))
-            yield rec("shelter_wait", {"mode": mode, "tod": tod, "hp": cur_hp})
-        return True
+            if (is_night_shelter_window(st) and state.is_in_sealed_shelter()
+                    and safe_for_night_work(state, st, clear_dist=5.0)):
+                for name, args in shelter_work_candidates(state, info):
+                    skill = make(name, args)
+                    if not skill.is_cooling() and not skill.blocked(state) and skill.can_start(state):
+                        return "stay"
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return "stay"
+            if interval > 0:
+                time.sleep(min(interval, remaining))
+            yield rec("shelter_wait", {"mode": info["kind"], "tod": st.get("time_of_day"), "hp": hp})
 
-    def _exit_shelter(self, ex: "Executor", state: "State", plan: Mapping[str, Any], fx: int, fy: int, fz: int, *, dim: str):
+    def _exit_shelter(self, ex: "Executor", state: "State", info: Mapping[str, Any]):
+        dim, plan = info["dim"], info["exit_plan"]
+        fx, fy, fz = info["entrance"]
+        here, route = block_cell(state.pos), info["exit_cells"]
+        if here == route[-1]:
+            return
         mode = plan["mode"]
         if mode == "alcove":
             c1_0, c1_1 = plan["seal_cells"]
@@ -882,22 +931,28 @@ class NightShelter(Skill):
             yield rec("move_to", ex.move_to(pos=exit_pt, rng=0.5, timeout=8.0, retries=0, stop_on=("death",)), pos=exit_pt)
             return
 
-        edx, edz = plan["exit_dir"]
-        nx, nz = fx + edx, fz + edz
+        if here not in route:
+            yield from self._exit_first_stair(ex, state, plan, fx, fy, fz, route[0], dim=dim)
+        start = route.index(here) + 1 if here in route else 1
+        for x, y, z in route[start:]:
+            yield from self._dig_if_solid(ex, state, (x, y + 1, z), dim=dim)
+            yield from self._dig_if_solid(ex, state, (x, y, z), dim=dim)
+            yield from self._move_stair(ex, [x + 0.5, float(y), z + 0.5])
+
+    def _exit_first_stair(self, ex, state, plan, fx, fy, fz, first, *, dim):
+        nx, step_y, nz = first
         stand_y = plan["stand_y"]
-        step_y = stand_y + 1
         yield from self._dig_if_solid(ex, state, plan["cap_cell"], dim=dim, first_stair=True)
         yield from self._dig_if_solid(ex, state, (nx, step_y + 1, nz), dim=dim, first_stair=True)
-        yield from self._dig_if_solid(ex, state, (nx, step_y, nz), dim=dim, first_stair=True)
+        yield from self._dig_if_solid(ex, state, first, dim=dim, first_stair=True)
         # 挖三填一还需打开 y 层，才能够到顶格且给第一跳留足净空。
-        if mode == "dig3_fill1":
+        if plan["mode"] == "dig3_fill1":
             yield from self._clear_jump_headroom(ex, state, (fx, fy, fz), dim=dim)
             yield from self._clear_jump_headroom(ex, state, (nx, fy, nz), dim=dim)
         yield from self._clear_jump_headroom(ex, state, (fx, fy + 1, fz), dim=dim)
         yield from self._clear_jump_headroom(ex, state, (nx, fy + 1, nz), dim=dim)
         if not _is_solid_stable(ex.client.get_block([nx, stand_y, nz])):
             raise Replan("出坑第一阶未确认落脚支撑")
-
         p1 = [nx + 0.5, float(step_y), nz + 0.5]
         try:
             yield from self._move_stair(ex, p1)
@@ -910,30 +965,39 @@ class NightShelter(Skill):
             if not (yield from self._recover_first_stair(ex, state, (fx, stand_y, fz), p1)):
                 raise
 
-        if mode == "dig3_fill1":
-            yield from self._dig_if_solid(ex, state, (fx + 2 * edx, fy, fz + 2 * edz), dim=dim)
-            yield from self._dig_if_solid(ex, state, (fx + 2 * edx, fy - 1, fz + 2 * edz), dim=dim)
-            p2 = [fx + 2 * edx + 0.5, float(fy - 1), fz + 2 * edz + 0.5]
-            yield from self._move_stair(ex, p2)
-
-            s3_y = int(plan["step3_y"])
-            yield from self._dig_if_solid(ex, state, (fx + 3 * edx, s3_y + 1, fz + 3 * edz), dim=dim)
-            yield from self._dig_if_solid(ex, state, (fx + 3 * edx, s3_y, fz + 3 * edz), dim=dim)
-            p3 = [fx + 3 * edx + 0.5, float(s3_y), fz + 3 * edz + 0.5]
-            yield from self._move_stair(ex, p3)
-            return
-
-        # mode == "dig2_anchor_fill1"
-        s2_y = int(plan["step2_y"])
-        yield from self._dig_if_solid(ex, state, (fx + 2 * edx, s2_y + 1, fz + 2 * edz), dim=dim)
-        yield from self._dig_if_solid(ex, state, (fx + 2 * edx, s2_y, fz + 2 * edz), dim=dim)
-        p2 = [fx + 2 * edx + 0.5, float(s2_y), fz + 2 * edz + 0.5]
-        yield from self._move_stair(ex, p2)
+    @staticmethod
+    def _shelter_info(plan, snap, fx, fy, fz, dim):
+        mode = plan["mode"]
+        if mode == "alcove":
+            route = ((fx, fy, fz),)
+            exit_digs = ()
+        else:
+            dx, dz = plan["exit_dir"]
+            heights = (fy - 2, fy - 1, plan["step3_y"]) if mode == "dig3_fill1" else (fy - 1, plan["step2_y"])
+            route = tuple((fx + i * dx, y, fz + i * dz) for i, y in enumerate(heights, 1))
+            nx, step_y, nz = route[0]
+            exit_digs = (
+                *((x, y + dy, z) for x, y, z in route for dy in (0, 1)),
+                *((x, y, z) for x, z in ((fx, fz), (nx, nz)) for y in range(step_y + 2, fy + 2)),
+            )
+        return {
+            "kind": mode, "dim": dim, "pos": list(plan.get("inner_cell", (fx, plan["stand_y"], fz))),
+            "cap": list(plan["cap_cell"]), "entrance": (fx, fy, fz), "exit_plan": plan,
+            "exit_cells": route,
+            "exit_pick_uses": sum(_block_name(snap.get(cell)) in _HARD_DIG_BLOCKS for cell in exit_digs),
+        }
 
     def run(self, ex: "Executor", state: "State"):
-        self._exited_cleanly = False
+        self._completed_safely = False
         st = state.refresh_status(ex.client, max_age_s=0)
         state.refresh_inventory(ex.client)
+        if (info := shelter_at_stance(state, st)) is not None:
+            if not info.get("exit_plan"):
+                raise Replan("缺少当前避难所的安全出口")
+            yield from self._finish_inside(ex, state, info)
+            return
+        if not is_night_shelter_window(st):
+            raise Replan("当前非黄昏/夜间窗口，暂无需挖洞避险")
         reason = _shelter_precondition_reason(state)
         if reason:
             raise Replan(reason)
@@ -993,6 +1057,7 @@ class NightShelter(Skill):
             )
 
         mode = plan["mode"]
+        info = self._shelter_info(plan, snap, fx, fy, fz, dim)
 
         if mode == "alcove":
             for cell in plan["dig_cells"]:
@@ -1007,7 +1072,13 @@ class NightShelter(Skill):
                 cap_item = _pick_cap_block(state)
                 if cap_item is None:
                     raise Replan("缺少非重力封口方块")
-                yield from self._place_cell(ex, state, cap_item, sc, stand_cell=stand_cell, dim=dim)
+                yield from self._place_cell(
+                    ex, state, cap_item, sc, stand_cell=stand_cell, dim=dim,
+                    shelter=info if sc == c1_1 else None,
+                )
+                if sc == c1_0:
+                    actual = ex.client.get_block(list(sc))
+                    info["exit_pick_uses"] += int(_can_dig_cell(actual, has_pick=True)[1])
         else:
             # 垂直下挖前若脚底偏移格心过多，先居中防卡边导致 blocked_by_self
             if abs(float(px) - (fx + 0.5)) > 0.2 or abs(float(pz) - (fz + 0.5)) > 0.2:
@@ -1026,37 +1097,33 @@ class NightShelter(Skill):
                 if anchor_item is None:
                     raise Replan("缺少锚点方块")
                 yield from self._place_cell(ex, state, anchor_item, plan["anchor_cell"], stand_cell=stand_cell, dim=dim)
+                sx, sy, sz = info["exit_cells"][0]
+                if plan["anchor_cell"] == (sx, sy + 1, sz):
+                    actual = ex.client.get_block(list(plan["anchor_cell"]))
+                    info["exit_pick_uses"] += int(_can_dig_cell(actual, has_pick=True)[1])
 
             cap_item = _pick_cap_block(state)
             if cap_item is None:
                 raise Replan("缺少非重力封顶方块")
-            yield from self._place_cell(ex, state, cap_item, plan["cap_cell"], stand_cell=stand_cell, dim=dim)
+            yield from self._place_cell(
+                ex, state, cap_item, plan["cap_cell"], stand_cell=stand_cell, dim=dim, shelter=info,
+            )
+        yield from self._finish_inside(ex, state, state.get_sealed_shelter())
 
-        setter = getattr(state, "set_sealed_shelter", None)
-        entered_at = time.monotonic()
-        if callable(setter):
-            setter({
-                "cap": list(plan["cap_cell"]),
-                "kind": mode,
-                "pos": list(stand_cell),
-                "dim": "overworld",
-                "entered_at": entered_at,
-            })
-        try:
-            st_inside = state.refresh_status(ex.client, max_age_s=0)
-            entry_hp = float(st_inside.get("health", 20.0) or 20.0)
-            should_exit = yield from self._wait_inside(ex, state, mode=mode, entered_at=entered_at, entry_hp=entry_hp)
-            if not should_exit:
-                return False
-            yield from self._exit_shelter(ex, state, plan, fx, fy, fz, dim=dim)
-            self._exited_cleanly = True
-        finally:
-            if callable(setter):
-                setter(None)
+    def _finish_inside(self, ex, state, info):
+        if info is None:
+            raise Replan("避难状态已失效")
+        outcome = "exit" if info.get("opening") else (yield from self._wait_inside(ex, state))
+        if outcome == "dead":
+            state.set_sealed_shelter(None)
+            return
+        if outcome == "exit":
+            state.set_sealed_shelter({**info, "opening": True})
+            yield from self._exit_shelter(ex, state, info)
+            state.set_sealed_shelter(None)
+        self._completed_safely = True
 
     def verify_done(self, state: "State", before_counts: Optional[dict[str, int]] = None) -> str:
         if state_snap(state).get("alive") is False:
             return "角色在避难期间未存活"
-        if getattr(self, "_exited_cleanly", False):
-            return ""
-        return "避难所尚未完成安全出坑"
+        return "" if getattr(self, "_completed_safely", False) else "未确认安全留洞或出洞"

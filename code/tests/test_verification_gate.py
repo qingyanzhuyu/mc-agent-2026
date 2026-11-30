@@ -64,7 +64,7 @@ class VerificationGateTests(unittest.TestCase):
                 decision = planner.select(self.state, [])
                 if allowed:
                     self.assertIsInstance(decision.skill, cls)
-                    self.assertEqual(decision.skill.args, {"count": 2})
+                    self.assertEqual(decision.skill.args, {"count": 2, "night_start": False})
                 else:
                     self.assertIsNone(decision.skill)
                     self.assertIn("verified=live", decision.reason)

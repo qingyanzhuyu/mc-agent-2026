@@ -576,12 +576,12 @@ class TestSurvivalPolicyLayer(unittest.TestCase):
         st_fed = _make_state(items={"stone_sword": 1, "cooked_beef": 2}, is_day=True)
         self.assertIsNone(self.planner.choose_survival_or_safe_mode(st_fed))
 
-        # 5) Night without raw meat + furnace -> does NOT trigger gather_food (unarmored bot now digs night_shelter)
+        # Safe night starter without ingredients looks for nearby wood, not animals or a surface furnace.
         st_night = _make_state(items={"stone_sword": 1}, is_day=False)
-        dec_night = self.planner.choose_survival_or_safe_mode(st_night)
-        if dec_night is not None and dec_night.skill is not None:
-            self.assertNotEqual(dec_night.skill.name, "gather_food")
-            self.assertEqual(dec_night.skill.name, "night_shelter")
+        wood = self.planner.choose_survival_or_safe_mode(st_night).skill
+        self.assertEqual(wood.name, "gather_wood")
+        self.assertTrue(wood.args["night_start"])
+        self.assertEqual(self.planner.choose_survival_or_safe_mode(st_night).skill.name, "night_shelter")
 
         # 6) Raw meat cooking gate at night: beef=3, coal=2, cooked=0, furnace in memo -> triggers gather_food
         st_cook = _make_state(items={"beef": 3, "coal": 2}, is_day=False)
@@ -590,6 +590,7 @@ class TestSurvivalPolicyLayer(unittest.TestCase):
         self.assertIsNotNone(dec_cook)
         self.assertIsNotNone(dec_cook.skill)
         self.assertEqual(dec_cook.skill.name, "gather_food")
+        self.assertFalse(dec_cook.skill.args["hunt"])
 
         # 7) Blocked when gather_food is env-blocked
         p_blk = RulePlanner(min_verified="offline")
@@ -608,6 +609,32 @@ class TestSurvivalPolicyLayer(unittest.TestCase):
             nearest_hostile={"name": "zombie", "dist": 10.5},
         )
         self.assertIsNone(self.planner.choose_survival_or_safe_mode(st_hostile))
+
+    def test_sealed_night_only_dispatches_local_work_in_priority_order(self) -> None:
+        items = {"stone_pickaxe": 1, "iron_ingot": 3, "stick": 2, "beef": 2, "coal": 1}
+        state = _make_state(items=items, is_day=False)
+        state.set_sealed_shelter({
+            "dim": "overworld", "pos": [0, 64, 0], "cap": [0, 66, 0],
+            "work_stations": {"crafting_table": (1, 64, 0), "furnace": (-1, 64, 0)},
+        })
+        craft = self.planner.choose(state).skill
+        self.assertEqual((craft.name, craft.args["item"]), ("craft_iron_gear", "iron_pickaxe"))
+        del items["iron_ingot"]
+        state.set_inventory(_make_state(items=items).inventory)
+        cook = self.planner.choose(state).skill
+        self.assertEqual(cook.name, "gather_food")
+        self.assertTrue(cook.args["cook"])
+        self.assertFalse(cook.args["hunt"])
+        del items["beef"]
+        items["raw_iron"] = 2
+        state.set_inventory(_make_state(items=items).inventory)
+        self.assertEqual(self.planner.choose(state).skill.name, "smelt_shelter_iron")
+        del items["raw_iron"]
+        state.set_inventory(_make_state(items=items).inventory)
+        self.assertEqual(self.planner.choose(state).skill.name, "mine_stone")
+        state.set_status({**state.snapshot(), "health": 13.0})
+        self.assertIsNone(self.planner.choose(state).skill)
+        self.assertTrue(state.is_in_sealed_shelter())
 
     def test_night_bed_sleep_fast_path_and_guards(self) -> None:
         # Triggers with white_bed, 3 white_wool + planks, or memo bed when night & hdist > 12

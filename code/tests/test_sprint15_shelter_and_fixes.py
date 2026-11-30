@@ -296,7 +296,7 @@ class Sprint15CoreFixesAndShelterTests(unittest.TestCase):
                 if bed == "held":
                     items["white_bed"] = 1
                 state = _make_state(items=items)
-                state.set_status({**state.snapshot(), "time_of_day": 11900})
+                state.set_status({**state.snapshot(), "time_of_day": 12600})
                 if bed == "camp":
                     memo_for(state).set_camp([0, 64, 0], bed=[1, 64, 0])
 

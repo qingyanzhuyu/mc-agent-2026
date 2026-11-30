@@ -353,7 +353,6 @@ class NightCheckMiningPolicyTests(unittest.TestCase):
         dec_low = planner.choose_survival_or_safe_mode(st_low_hp)
         assert dec_low is not None and dec_low.skill is not None
         self.assertEqual(dec_low.skill.name, "night_shelter")
-
         # 7) 夜间无床 + 持镐但处于 safe_mode -> 退回应急挖洞避险
         st_safe = _make_night_state(items={"stone_pickaxe": 1}, safe_mode=True, time_of_day=15000)
         dec_safe = planner.choose_survival_or_safe_mode(st_safe)
@@ -369,6 +368,24 @@ class NightCheckMiningPolicyTests(unittest.TestCase):
         dec_mob = planner.choose_survival_or_safe_mode(st_mob)
         assert dec_mob is not None and dec_mob.skill is not None
         self.assertEqual(dec_mob.skill.name, "night_shelter")
+
+    def test_healthy_night_spawn_gets_one_wood_trip_then_crafts_and_mines(self) -> None:
+        planner = RulePlanner(min_verified="offline")
+        state = _make_night_state(items={})
+        trip = planner.choose(state).skill
+        self.assertEqual((trip.name, trip.args["count"]), ("gather_wood", 3))
+        self.assertTrue(trip.args["night_start"])
+        self.assertEqual(planner.choose(state).skill.name, "night_shelter")
+
+        state.set_inventory({"items": [{"name": "oak_log", "count": 3, "slot": 0}]})
+        craft = planner.choose(state).skill
+        self.assertEqual((craft.name, craft.args["item"]), ("craft_gear", "wooden_pickaxe"))
+        state.set_inventory({"items": [{"name": "wooden_pickaxe", "count": 1, "slot": 0}]})
+        mine = planner.choose(state).skill
+        self.assertEqual((mine.name, mine.args["count"]), ("mine_stone", 12))
+        self.assertTrue(mine.args["night_start"])
+        state.set_status({**state.snapshot(), "nearest_hostile": {"name": "zombie", "dist": 11.0}})
+        self.assertEqual(planner.choose(state).skill.name, "night_shelter")
 
 
 if __name__ == "__main__":

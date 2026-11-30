@@ -5,7 +5,8 @@ from ..runtime import EnvBlocked, Replan
 from .base import Param, Skill, rec
 from .camp_plan import armor_equip_slot_for
 from .mine_return import ensure_crafting_table_ready
-from .recipes import RECIPES, _ingredient_items, craft_recipe
+from .night_shelter import shelter_at_stance
+from .recipes import RECIPES, _ingredient_items, craft_recipe, shelter_crafting_allowed
 from .registry import register
 from .world_memo import ALL_LOG_BLOCKS
 
@@ -35,6 +36,17 @@ def _affordable(item, state):
     return True
 
 
+def _can_craft(item, state, shelter):
+    if not _affordable(item, state):
+        return False
+    if (shelter is None or not RECIPES[item].requires_table or state.count("crafting_table")
+            or "crafting_table" in shelter.get("work_stations", {})):
+        return True
+    plank_cost = sum(qty for ingredient, qty in _gear_ingredients(item, state) if ingredient == "#planks")
+    wood = sum(state.count(p) for p in _PLANK_ITEMS) + 4 * sum(state.count(log) for log in ALL_LOG_BLOCKS)
+    return wood >= plank_cost + 4
+
+
 @register
 class CraftIronGear(Skill):
     name = "craft_iron_gear"
@@ -45,13 +57,21 @@ class CraftIronGear(Skill):
 
     @classmethod
     def blocked(cls, state):
-        if any(state.count(item) or _affordable(item, state) for item in _GEAR):
+        st = state.snapshot()
+        shelter = shelter_at_stance(state, st)
+        if shelter is not None and not shelter_crafting_allowed(state, st, shelter):
+            return "避难所当前不适合继续制作铁器"
+        if any(state.count(item) or _can_craft(item, state, shelter) for item in _GEAR):
             return ""
         return "缺少铁锭或配套材料，当前无法制作铁器"
 
     def can_start(self, state):
         item = self.args["item"]
-        return bool(state.count(item) or _affordable(item, state))
+        st = state.snapshot()
+        shelter = shelter_at_stance(state, st)
+        if shelter is not None and not shelter_crafting_allowed(state, st, shelter):
+            return False
+        return bool(state.count(item) or _can_craft(item, state, shelter))
 
     @classmethod
     def material_plan(cls, args: dict, state) -> tuple[tuple[str, int, str], ...]:
@@ -84,6 +104,11 @@ class CraftIronGear(Skill):
 
     def run(self, ex, state):
         item = self.args["item"]
+        st = state.refresh_status(ex.client, max_age_s=0)
+        shelter = shelter_at_stance(state, st)
+        indoor = shelter is not None
+        if indoor and not state.count(item) and not shelter_crafting_allowed(state, st, shelter):
+            raise Replan("避难所当前不适合继续制作铁器")
         if not state.count(item) and _affordable(item, state):
             plank_qty = next((qty for ingredient, qty in _gear_ingredients(item, state) if ingredient == "#planks"), 0)
             while sum(state.count(p) for p in _PLANK_ITEMS) < plank_qty:
@@ -91,13 +116,13 @@ class CraftIronGear(Skill):
                 if log is None:
                     break
                 plank = log.removesuffix("_log") + "_planks"
-                yield from craft_recipe(ex, state, plank, goal_qty=state.count(plank) + 4)
+                yield from craft_recipe(ex, state, plank, goal_qty=state.count(plank) + 4, shelter_only=indoor)
             if item == "iron_pickaxe" and state.count("stick") < 2:
-                yield from craft_recipe(ex, state, "stick", goal_qty=2)
+                yield from craft_recipe(ex, state, "stick", goal_qty=2, shelter_only=indoor)
         try:
-            crafted = yield from craft_recipe(ex, state, item, goal_qty=1)
+            crafted = yield from craft_recipe(ex, state, item, goal_qty=1, shelter_only=indoor)
         except EnvBlocked as err:
-            if err.missing_predicate != "station_ready:crafting_table":
+            if indoor or err.missing_predicate != "station_ready:crafting_table":
                 raise
             ready_pos = yield from ensure_crafting_table_ready(
                 ex,

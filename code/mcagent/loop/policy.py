@@ -22,6 +22,10 @@ from ..skills.furnace_lease import best_fuel_for
 from ..skills.iron import SmeltIron, has_ready_iron_lease
 from ..skills.items import best_pickaxe
 from ..skills.nether_portal import nether_preflight_missing
+from ..skills.night_shelter import (
+    hostile_clear, is_night_shelter_window, safe_for_night_work, shelter_at_stance, shelter_hazard, should_open_shelter,
+)
+from ..skills.shelter_work import shelter_work_candidates
 from ..skills.sightline import STATION_EYE_REACH, eye_to_block_dist
 from ..skills.survival_camp import _can_sleep_now
 from ..skills.survival_food import (
@@ -110,27 +114,19 @@ def _armor_points_of(state: State) -> float:
 
 
 def _is_dusk_or_night(state: State) -> bool:
-    """黄昏 11800 起（刷怪前约 60 秒）至破晓 23500 均视为夜间挖洞避险窗口。"""
-    st = state.snapshot()
-    tod = st.get("time_of_day")
-    if isinstance(tod, (int, float)) and not isinstance(tod, bool) and math.isfinite(float(tod)):
-        t = int(tod) % 24000
-        return 11800 <= t <= 23500
-    return is_daytime(state) is False
+    return is_night_shelter_window(state.snapshot())
 
 
-def _night_shelter_reason(state: State, *, allow_safe_mode: bool = False) -> Optional[str]:
-    """放宽后的夜间/黄昏挖洞封口触发判定：返回触发原因，否则 None。"""
+def _night_shelter_reason(state: State) -> Optional[str]:
+    """返回地表避险原因；贴脸敌怪和液体险情先交给逃生层。"""
     st = state.snapshot()
     if st.get("ready") is False or st.get("alive") is False:
         return None
-    dim = str(st.get("dimension") or "overworld").removeprefix("minecraft:").strip().lower() or "overworld"
-    if dim != "overworld" or not _is_dusk_or_night(state):
+    if not is_night_shelter_window(st):
         return None
     if any(st.get(flag) for flag in ("in_water", "submerged", "in_lava", "on_fire")):
         return None
-    is_sealed = getattr(state, "is_in_sealed_shelter", None)
-    if callable(is_sealed) and is_sealed():
+    if state.is_in_sealed_shelter():
         return None
     pos = st.get("pos")
     if isinstance(pos, (list, tuple)) and len(pos) >= 2:
@@ -139,10 +135,6 @@ def _night_shelter_reason(state: State, *, allow_safe_mode: bool = False) -> Opt
                 return None
         except (TypeError, ValueError):
             pass
-    # 近 2 秒刚受伤时先交由逃生层拉距，不原地站桩挖洞
-    get_hurt = getattr(state, "get_recent_hurt", None)
-    if callable(get_hurt) and get_hurt(max_age_s=2.0):
-        return None
     hostile = st.get("nearest_hostile") or {}
     if isinstance(hostile, Mapping) and hostile:
         hname = str(hostile.get("name") or "").removeprefix("minecraft:").strip().lower()
@@ -154,19 +146,18 @@ def _night_shelter_reason(state: State, *, allow_safe_mode: bool = False) -> Opt
         if math.isfinite(hdist) and hdist < min_clear:
             return None
     hp = float(st.get("health", 20.0))
-    armor_pts = _armor_points_of(state)
-    unarmored = not has_equipped_armor(state)
-    if allow_safe_mode and state.in_safe_mode:
+    if state.in_safe_mode:
         return "safe_mode 夜间挖洞避险"
-    if unarmored:
-        return f"无甲夜间避险(hp={hp:.1f})"
-    if armor_pts < 10.0:
-        return f"低护甲夜间避险(armor={armor_pts:.0f},hp={hp:.1f})"
-    if hp <= 14.0:
+    if hp < 14.0:
         return f"低血量夜间避险(hp={hp:.1f})"
-    if state.count("shield") < 1 and hp < 18.0:
-        return f"无盾非满血夜间避险(hp={hp:.1f})"
-    return None
+    if not hostile_clear(st, 12.0):
+        return "近处敌怪，夜间挖洞避险"
+    if state.get_recent_hurt(max_age_s=3.0):
+        return "最近受伤，夜间挖洞避险"
+    armor = _armor_points_of(state)
+    if (state.count("shield") or armor >= 6.0) and any(state.count(s) for s in _SURVIVAL_SWORDS):
+        return None
+    return f"缺少夜间防卫装备(armor={armor:.0f})"
 
 
 def _extract_escape_intent(state: State) -> Optional[tuple[str, str]]:
@@ -461,6 +452,7 @@ class RulePlanner:
         self._hub_restart_counts: dict[str, int] = {}
         self._last_observed_pos: tuple[str, float, float] = ("overworld", 0.0, 0.0)
         self._fallback_explore_turn: int = 0
+        self._night_wood_attempted = False
         self.recon_interval_s: float = max(0.0, float(recon_interval_s))
         self.recon_initial_delay_s: float = max(0.0, float(recon_initial_delay_s))
         self._recon_started_at: float = float(self._clock())
@@ -1018,20 +1010,10 @@ class RulePlanner:
                     reasons.append(f"{g.id}: 缺少前置物资 {unmet} 且无补料技能")
 
         if cooling_step_id is not None:
-            st_cool = state.snapshot()
-            cool_dim = str(st_cool.get("dimension") or "overworld").removeprefix("minecraft:").strip().lower() or "overworld"
-            cool_pos = st_cool.get("pos")
-            cool_y = float(cool_pos[1]) if (isinstance(cool_pos, (list, tuple)) and len(cool_pos) >= 2 and isinstance(cool_pos[1], (int, float)) and not isinstance(cool_pos[1], bool)) else None
-            if (
-                cool_dim == "overworld"
-                and (cool_y is None or cool_y >= 50.0)
-                and _is_dusk_or_night(state)
-                and (not has_equipped_armor(state) or _armor_points_of(state) < 10.0)
-            ):
-                if (ns_why := _night_shelter_reason(state)) is not None:
-                    ns = self._try_make("night_shelter", {}, state)
-                    if ns is not None:
-                        return ns, f"夜间目标 {cooling_step_id} 冷却，禁止地表外迁改为挖洞避险 ({ns_why})"
+            if (ns_why := _night_shelter_reason(state)) is not None:
+                ns = self._try_make("night_shelter", {}, state)
+                if ns is not None:
+                    return ns, f"夜间目标 {cooling_step_id} 冷却，禁止地表外迁改为挖洞避险 ({ns_why})"
             self._last_expand_cooldown_blocked = True
             self._last_expand_blocked_goal_id = cooling_step_id
 
@@ -1064,13 +1046,16 @@ class RulePlanner:
 
     def choose_urgent_survival_or_safe_mode(self, state: State) -> Optional[PlanDecision]:
         """在一切目标之上的致命抢占脱险、生存补给、`safe_mode` 避险与软安全意图处理。"""
+        st = state.snapshot()
+        shelter = shelter_at_stance(state, st)
+        if shelter is not None and (shelter.get("opening") or should_open_shelter(state, st)):
+            return self._choose_shelter_work(state, st, shelter)
         # 致命物理险情（岩浆/濒溺/近身苦力怕 <5 格）必须先于进食与 safe_mode 脱险
-        if _is_urgent_escape_hazard(state):
+        if shelter is None and _is_urgent_escape_hazard(state):
             urgent_escape = self._choose_safety_escape(state)
             if urgent_escape is not None:
                 return urgent_escape
 
-        st = state.st
         hp = float(st.get("health", 20))
         food = float(st.get("food", 20))
         raw_intent = getattr(state, "safety_intent", None)
@@ -1087,21 +1072,23 @@ class RulePlanner:
             eat = self._try_make("eat_food", {}, state)
             if eat is not None:
                 return PlanDecision(eat, "rule", f"生存补给 hp={hp} food={food}")
+        if shelter is not None:
+            return self._choose_shelter_work(state, st, shelter)
 
         if state.in_safe_mode:
+            if not self.target_goal and is_night_shelter_window(st):
+                if (reason := _night_shelter_reason(state)) is not None:
+                    return self._night_surface_guard(state, st, reason)
+                return self._choose_safety_escape(state) or PlanDecision(None, "idle", "safe_mode 夜间避险驻留")
             for item in ("stone_sword", "stone_pickaxe", "wooden_pickaxe"):
                 if state.count(item) < 1 and can_afford_gear(state, item, assume_no_table=True):
                     c = self._try_make("craft_gear", {"item": item}, state)
                     if c is not None:
                         return PlanDecision(c, "rule", f"safe_mode 期间原地合成 {item}")
-            if not self.target_goal and (ns_why := _night_shelter_reason(state, allow_safe_mode=True)):
-                ns = self._try_make("night_shelter", {}, state)
-                if ns is not None:
-                    return PlanDecision(ns, "rule", f"safe_mode 夜间挖洞封口避险 ({ns_why})")
             return PlanDecision(None, "idle", f"safe_mode 避险驻留中（剩 {state.safe_mode_remaining:.0f}s）")
 
         # 夜间/黄昏怪多且敌怪在 6.5m+（苦力怕 8m+）缓冲外时，优先就地挖洞封口而非反复盲跑拉怪
-        if not self.target_goal and (ns_why := _night_shelter_reason(state)):
+        if not self.target_goal and not state.get_recent_hurt(max_age_s=2.0) and (ns_why := _night_shelter_reason(state)):
             st_cur = state.snapshot()
             hostile_cur = st_cur.get("nearest_hostile") or {}
             if isinstance(hostile_cur, Mapping) and hostile_cur:
@@ -1118,6 +1105,10 @@ class RulePlanner:
         escape = self._choose_safety_escape(state)
         if escape is not None:
             return escape
+        if not self.target_goal and is_night_shelter_window(st) and not safe_for_night_work(state, st, clear_dist=12.0):
+            if (reason := _night_shelter_reason(state)) is not None:
+                return self._night_surface_guard(state, st, reason)
+            return PlanDecision(None, "idle", "夜间险情，停止推进")
         bunker = self._choose_nether_landing_bunker(state)
         if bunker is not None:
             return bunker
@@ -1151,6 +1142,16 @@ class RulePlanner:
             return bunker
 
         st = state.snapshot()
+        if (shelter := shelter_at_stance(state, st)) is not None:
+            return self._choose_shelter_work(state, st, shelter)
+        night = is_night_shelter_window(st)
+        if not night:
+            self._night_wood_attempted = False
+        night_safe = night and safe_for_night_work(state, st, clear_dist=12.0)
+        if night and not night_safe and not self.target_goal:
+            if (reason := _night_shelter_reason(state)) is not None:
+                return self._night_surface_guard(state, st, reason)
+            return self._choose_safety_escape(state) or PlanDecision(None, "idle", "夜间险情，停止推进")
         hp = float(st.get("health", 20))
 
         hostile = st.get("nearest_hostile") or {}
@@ -1262,11 +1263,10 @@ class RulePlanner:
             and shelter_tier < 1
             and total_cobble(state) >= 48
             and (
-                day is False
+                (night and (day is False or not has_existing_or_held_bed))
                 or "minecraft:story/smelt_iron" in self.completed_advancements
                 or state.count("iron_pickaxe") >= 1
                 or state.count("shield") >= 1
-                or (_is_dusk_or_night(state) and not has_existing_or_held_bed)
             )
         ):
             sh_sk = self._try_make("build_spawn_shelter", {"mode": "tier1_shelter"}, state)
@@ -1279,7 +1279,7 @@ class RulePlanner:
             if gf_lease is not None:
                 return PlanDecision(gf_lease, "rule", "熟食熔炉租约已就绪，回炉取回熟肉防遗弃")
         if (
-            near_surface_for_camp and day is True and not _is_dusk_or_night(state) and safe_12
+            near_surface_for_camp and day is True and not night and safe_12
             and (_needs_surface_food(food, hp) or (
                 self._has_first_iron(state)
                 and (food <= 17.0 or hp < 18.0 or (has_sword and not (self._hub_suspensions and not self._rank(state))))
@@ -1314,43 +1314,17 @@ class RulePlanner:
                 if sleep_sk is not None:
                     return PlanDecision(sleep_sk, "rule", "夜晚安全入睡跳过黑夜并绑定重生点")
 
-        # 8.2 Nighttime/Dusk Sealed Underground Mining（先兑现到手铁器，再转入封口矿道；
-        # 缺镐/残血/敌怪逼近时退回 8.5 应急挖洞避险）
-        if dim == "overworld" and _is_dusk_or_night(state):
-            nm = self._choose_night_mining_skill(state, hp=hp, hdist=hdist, cur_pos_y=cur_pos_y)
-            if nm is not None:
-                nm_sk, nm_reason = nm
-                return PlanDecision(nm_sk, "rule", nm_reason)
+        # 8.2 无床夜间：先补开局工具，已有石镐再走地下采矿线。
+        if night_safe:
+            if best_pickaxe(state) not in STONE_OR_BETTER_PICKS:
+                if (starter := self._choose_night_starter(state, allow_wood=near_surface_for_camp)) is not None:
+                    return starter
+            elif (nm := self._choose_night_mining_skill(state)) is not None:
+                return PlanDecision(nm[0], "rule", nm[1])
 
-        # 8.5 Nighttime/Dusk Overworld Dig-and-Cover Shelter Guard（夜间应急避险兜底：
-        # 缺镐/残血/safe_mode/敌怪逼近或挖矿不可用时，挖洞封口避险，替代露天罚站送死）
-        if dim == "overworld" and near_surface_for_camp and _is_dusk_or_night(state):
-            if (ns_why := _night_shelter_reason(state)) is not None:
-                ns = self._try_make("night_shelter", {}, state)
-                if ns is not None:
-                    return PlanDecision(ns, "rule", f"夜间/黄昏主动挖洞封口避险 ({ns_why})")
-                if safe_12 and hp >= 16.0 and st.get("on_ground") is not False and self.environment_block("safety:night_shelter"):
-                    # 有现场证据才尝试近处陆地；同区块只派发一次，不把挖洞循环换成夜间外迁循环。
-                    cell = self._cell_key(state)
-                    if not self._env_recovery_counts.get(cell):
-                        scout = self._try_make("scout_island", {"radius": 12}, state)
-                        if scout is not None:
-                            self._env_recovery_counts[cell] = 1
-                            return PlanDecision(scout, "rule", "当前站位无法安全封洞，尝试外迁到附近陆地")
-            if day is False:
-                unarmored = not has_equipped_armor(state)
-                if hp <= 8.0 and unarmored:
-                    return PlanDecision(None, "idle", f"夜间残血无甲原地避险待天亮 (hp={hp:.1f})")
-                if (
-                    not has_bed_ready
-                    and unarmored
-                    and not has_sword
-                    and best_pickaxe(state) not in STONE_OR_BETTER_PICKS
-                    and state.count("shield") < 1
-                    and not can_afford_gear(state, "stone_sword", assume_no_table=True)
-                    and not can_afford_gear(state, "wooden_pickaxe", assume_no_table=True)
-                ):
-                    return PlanDecision(None, "idle", "夜间空手无甲避险驻留待天亮（防夜盲林区裸奔送死）")
+        # 8.5 缺乏夜间防卫能力且没有可做事项时就地封洞；不再露天罚站过夜。
+        if night and (reason := _night_shelter_reason(state)) is not None:
+            return self._night_surface_guard(state, st, reason)
 
         # 9. Camp Surplus Deposit (尊重 ReservationBook 预留物资；距营地 <=96 格高价/满包回存)
         if _camp_plan.has_surplus_for_deposit(state, reservations=self.reservations) and _camp_plan.is_near_camp(state, max_dist=96.0) and safe_12:
@@ -1536,32 +1510,52 @@ class RulePlanner:
         self._last_selected_goal_id = None
         return gid
 
-    def _choose_night_mining_skill(
-        self,
-        state: State,
-        *,
-        hp: float,
-        hdist: float,
-        cur_pos_y: Optional[float],
-    ) -> Optional[tuple[Skill, str]]:
-        """夜间无睡眠时，先在安全处补铁器，再转入封口矿道挖矿。"""
-        st = state.snapshot()
-        if st.get("ready") is False or st.get("alive") is False:
-            return None
-        dim = str(st.get("dimension") or "overworld").removeprefix("minecraft:").strip().lower() or "overworld"
-        if dim != "overworld" or not _is_dusk_or_night(state):
-            return None
-        if state.in_safe_mode or hp <= 10.0:
-            return None
-        if any(st.get(flag) for flag in ("in_water", "submerged", "in_lava", "on_fire")):
-            return None
-        get_hurt = getattr(state, "get_recent_hurt", None)
-        if callable(get_hurt) and get_hurt(max_age_s=2.0):
-            return None
-        on_surface = cur_pos_y is None or cur_pos_y >= 52.0
-        in_shelter = state.is_in_sealed_shelter()
-        if on_surface and hdist < 10.0 and not in_shelter:
-            return None
+    def _choose_shelter_work(self, state: State, st: Mapping[str, Any], info: dict) -> PlanDecision:
+        if info.get("opening") or should_open_shelter(state, st):
+            if (leave := self._try_make("night_shelter", {}, state)) is not None:
+                return PlanDecision(leave, "rule", "从已记录的避难所出口出坑")
+            if shelter_hazard(state, st) and (escape := self._choose_safety_escape(state)) is not None:
+                return escape
+        elif (is_night_shelter_window(st) and state.is_in_sealed_shelter()
+              and safe_for_night_work(state, st, clear_dist=5.0)):
+            for name, args in shelter_work_candidates(state, info):
+                if (skill := self._try_make(name, args, state)) is not None:
+                    return PlanDecision(skill, "rule", "夜间留在封口避难所就地作业")
+        return PlanDecision(None, "idle", "封口避难所内驻留，等待安全作业或天亮")
+
+    def _night_surface_guard(self, state: State, st: Mapping[str, Any], reason: str) -> PlanDecision:
+        if (shelter := self._try_make("night_shelter", {}, state)) is not None:
+            return PlanDecision(shelter, "rule", f"夜间/黄昏主动挖洞封口避险 ({reason})")
+        # 已确认无法就地封洞时，才允许现有的一次短程陆地恢复。
+        if (safe_for_night_work(state, st, clear_dist=12.0) and state.hp >= 16.0
+                and st.get("on_ground") is not False and self.environment_block("safety:night_shelter")):
+            cell = self._cell_key(state)
+            if not self._env_recovery_counts.get(cell):
+                if (scout := self._try_make("scout_island", {"radius": 12}, state)) is not None:
+                    self._env_recovery_counts[cell] = 1
+                    return PlanDecision(scout, "rule", "当前站位无法安全封洞，尝试外迁到附近陆地")
+        return PlanDecision(None, "idle", f"夜间避险驻留 ({reason})")
+
+    def _choose_night_starter(self, state: State, *, allow_wood: bool) -> Optional[PlanDecision]:
+        wooden_pick_ready = can_afford_gear(state, "wooden_pickaxe")
+        for item in ("stone_pickaxe", "wooden_pickaxe", "stone_sword"):
+            if item == "stone_sword" and any(state.count(sword) for sword in _SURVIVAL_SWORDS):
+                continue
+            if can_afford_gear(state, item):
+                if (craft := self._try_make("craft_gear", {"item": item}, state)) is not None:
+                    return PlanDecision(craft, "rule", f"夜间安全就地合成 {item}")
+        pick = best_pickaxe(state)
+        if pick == "wooden_pickaxe" and total_cobble(state) < 16:
+            if (mine := self._try_make("mine_stone", {"count": 12, "night_start": True}, state)) is not None:
+                return PlanDecision(mine, "rule", "夜间安全采集开局圆石")
+        if allow_wood and pick is None and not wooden_pick_ready and not self._night_wood_attempted:
+            if (wood := self._try_make("gather_wood", {"count": 3, "night_start": True}, state)) is not None:
+                self._night_wood_attempted = True
+                return PlanDecision(wood, "rule", "夜间安全短程补木")
+        return None
+
+    def _choose_night_mining_skill(self, state: State) -> Optional[tuple[Skill, str]]:
+        """已通过夜间安全检查，先兑现铁器，再转入现有地下采矿线。"""
 
         iron_ingots = state.count("iron_ingot")
         if iron_ingots >= 1:
@@ -1576,8 +1570,6 @@ class RulePlanner:
                 if gear is not None:
                     return gear, f"夜间封口挖矿前先用现有铁锭合成 {item}"
 
-        if in_shelter:
-            return None
         pick = best_pickaxe(state)
         if pick is None:
             return None
@@ -1624,29 +1616,17 @@ class RulePlanner:
                 cur_y = float(pos_snap[1])
             except (TypeError, ValueError):
                 cur_y = None
-        # 主世界黄昏/黑夜地表且无甲/低护甲时，硬禁止派发地表盲探图送死，优先转入封口挖矿，否则挖洞避险
-        if (
-            survey_dim == "overworld"
-            and (cur_y is None or cur_y >= 50.0)
-            and _is_dusk_or_night(state)
-            and (not has_equipped_armor(state) or _armor_points_of(state) < 10.0)
-        ):
-            raw_hp_f = st_snap.get("health", 20.0)
-            hp_f = float(raw_hp_f) if isinstance(raw_hp_f, (int, float)) and not isinstance(raw_hp_f, bool) and math.isfinite(raw_hp_f) else 20.0
-            hostile_f = st_snap.get("nearest_hostile") or {}
-            try:
-                hdist_f = float(hostile_f.get("dist", 99.0)) if isinstance(hostile_f, Mapping) and hostile_f else 99.0
-            except (TypeError, ValueError):
-                hdist_f = 99.0
-            nm_fb = self._choose_night_mining_skill(state, hp=hp_f, hdist=hdist_f, cur_pos_y=cur_y)
-            if nm_fb is not None:
-                return nm_fb[0], f"夜间禁止地表盲探图 ({nm_fb[1]})", False
-            if (ns_why := _night_shelter_reason(state)) is not None:
-                ns_inst, _, ns_cool = self._diagnose_skill("night_shelter", {}, state)
-                if ns_inst is not None:
-                    return ns_inst, f"夜间禁止无甲地表探图，改为挖洞避险 ({ns_why})", False
-                return None, "", ns_cool
-            return None, "", False
+        if (shelter := shelter_at_stance(state, st_snap)) is not None:
+            decision = self._choose_shelter_work(state, st_snap, shelter)
+            return decision.skill, decision.reason, False
+        # 弱装或危险时禁止定向任务冷却兜底改去夜间探图。
+        if survey_dim == "overworld" and (cur_y is None or cur_y >= 50.0) and is_night_shelter_window(st_snap):
+            reason = _night_shelter_reason(state)
+            if reason is not None:
+                ns, _, cooling = self._diagnose_skill("night_shelter", {}, state)
+                return ns, f"夜间禁止地表盲探图 ({reason})", cooling
+            if not safe_for_night_work(state, st_snap, clear_dist=12.0):
+                return None, "", False
         # 主世界地下（Y<58）直接派发 scout_island 挖阶梯出坑，禁止浪费数百秒跑水平 survey_island 扫块
         if survey_dim == "overworld" and cur_y is not None and cur_y < 58.0:
             sc_inst, _, sc_cool = self._diagnose_skill("scout_island", {"radius": scout_radius}, state)
@@ -2017,7 +1997,7 @@ class CampaignPlanner:
             return choice
         if choice.skill.args.get("collect_only"):
             return choice
-        if is_daytime(state) is not True:
+        if is_daytime(state) is not True or _is_dusk_or_night(state):
             return choice
         st = state.snapshot()
         dim = str(st.get("dimension") or "overworld").removeprefix("minecraft:").strip().lower() or "overworld"

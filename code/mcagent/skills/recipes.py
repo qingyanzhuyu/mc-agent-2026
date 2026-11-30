@@ -126,7 +126,6 @@ def _at_table(ex: Executor, state: State, pos: list[int]) -> bool:
 
 
 def _table_position(ex: Executor, state: State) -> Generator[dict, None, list[int]]:
-    state.refresh_status(ex.client, max_age_s=0)
     observed = ex.client.find_blocks(types=["crafting_table"], radius=_TABLE_RADIUS, limit=_TABLE_LIMIT)
     candidates = [
         block["pos"] for block in (observed.get("blocks") or [])[:_TABLE_LIMIT]
@@ -161,8 +160,22 @@ def _table_position(ex: Executor, state: State) -> Generator[dict, None, list[in
     )
 
 
-def craft_recipe(ex: Executor, state: State, item: str, *, goal_qty: int = 1) -> Generator[dict, None, dict]:
-    """逐次合成至至少持有 goal_qty 件成品，返回前后库存和实耗差量。"""
+def shelter_crafting_allowed(state: State, st: dict, shelter: dict) -> bool:
+    from .night_shelter import is_night_shelter_window, safe_for_night_work
+
+    return (
+        not shelter.get("opening")
+        and is_night_shelter_window(st)
+        and safe_for_night_work(state, st, clear_dist=5.0)
+    )
+
+
+def craft_recipe(
+    ex: Executor, state: State, item: str, *, goal_qty: int = 1, shelter_only: bool = False,
+) -> Generator[dict, None, dict]:
+    """逐次合成至目标数量；从避难所开始的合成全程只在原地作业。"""
+    from .night_shelter import shelter_at_stance
+
     item = bare(item)
     recipe = RECIPES.get(item)
     if recipe is None:
@@ -195,17 +208,29 @@ def craft_recipe(ex: Executor, state: State, item: str, *, goal_qty: int = 1) ->
             )
             raise Replan(f"合成 {item} 缺材料：还需 {goal_qty - current} 件成品，每批需要 {requirements}")
 
-        if recipe.requires_table:
-            if table is None:
-                table = yield from _table_position(ex, state)
+        if recipe.requires_table or shelter_only or state.get_sealed_shelter() is not None:
+            current_status = state.refresh_status(ex.client, max_age_s=0)
+            if current_status.get("ready") is False or current_status.get("alive") is False:
+                raise Replan(f"角色未就绪，暂停合成 {item}")
+            shelter_only = shelter_only or shelter_at_stance(state, current_status) is not None
+            if recipe.requires_table and table is None:
+                if shelter_only:
+                    from .shelter_work import shelter_crafting_table
+
+                    table = yield from shelter_crafting_table(ex, state)
+                else:
+                    table = yield from _table_position(ex, state)
                 table_dimension = state.snapshot().get("dimension")
                 state.invalidate_inventory()
                 inventory = state.refresh_inventory(ex.client)
                 current = state.count(item)
                 continue
-            current_status = state.refresh_status(ex.client, max_age_s=0)
-            if (current_status.get("dimension") != table_dimension or current_status.get("alive") is False
-                    or not _at_table(ex, state, table)):
+            if shelter_only:
+                from .shelter_work import require_shelter_worksite
+
+                current_status, _ = require_shelter_worksite(ex, state)
+            if recipe.requires_table and (current_status.get("dimension") != table_dimension
+                                          or not _at_table(ex, state, table)):
                 raise Replan(f"合成 {item} 的工作台已不在当前可达范围，需重新核实")
 
         # 服务端按产物 ID 选配方。即使走未建模的替代路线，也记录背包实际净减少的材料。

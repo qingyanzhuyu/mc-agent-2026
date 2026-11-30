@@ -12,10 +12,11 @@ from .field import _drop_name, _standable_cell, collect_drops, place_block, scan
 from .food_forage import collect_fallen_apples, forage_surface_stride, harvest_shore_kelp
 from .furnace import collect_furnace, load_furnace
 from .furnace_lease import (
-    LOG_TO_PLANK_FUEL, SMELTING_STATIONS, FurnaceLease, best_fuel_for, collect_leased, ensure_plank_fuel,
+    LOG_TO_PLANK_FUEL, FurnaceLease, best_fuel_for, collect_leased, ensure_plank_fuel,
     lease_book_for, smelt_output_for, smelt_seconds_per_item,
 )
 from .items import bare
+from .night_shelter import is_night_shelter_window, safe_for_night_work, shelter_at_stance
 from .recipes import RECIPES, craft_recipe
 from .registry import register
 from .sightline import (
@@ -55,6 +56,7 @@ _WEAPONS = (
 _WOOLS = tuple(f"{c}_wool" for c in ("white", "orange", "magenta", "light_blue", "yellow", "lime", "pink",
     "gray", "light_gray", "cyan", "purple", "blue", "brown", "green", "red", "black"))
 _HUNT_DROPS = frozenset(RAW_MEAT_TO_COOKED) | frozenset(_WOOLS) | {"leather"}
+_FOOD_STATIONS = ("smoker", "furnace")
 _SKIP_ERRS = frozenset({"not_found", "out_of_reach", "path_not_found", "unreachable", "timeout", "move_timeout", "stalled"})
 COOK_POLL_SLEEP_S: float = 1.5
 _MAX_MEMO_STATION_DIST: float = 32.0
@@ -89,6 +91,13 @@ def _food_leases(state, *, ready_only: bool) -> Iterator[FurnaceLease]:
     book = lease_book_for(state)
     leases = book.ready_leases(dimension=dim) if ready_only else book.active_leases(dimension=dim)
     if not leases:
+        return
+    if ready_only and (shelter := shelter_at_stance(state, st)) is not None:
+        stations = shelter.get("work_stations", {})
+        for lease in leases:
+            if (lease.consumer == "gather_food" and lease.station_kind in _FOOD_STATIONS
+                    and lease.pos == tuple(stations.get(lease.station_kind, ()))):
+                yield lease
         return
     try:
         feet = point3(st.get("pos"))
@@ -125,7 +134,7 @@ def effective_food_restore(state) -> int:
     return total + leased_food_restore(state)
 
 def has_ready_food_lease(state) -> bool:
-    """当前维度是否有到时、在回收范围内且未证实不可达的熟食租约。"""
+    """是否有到时的熟食租约；在避难站位只认已登记的室内烹煮站。"""
     return next(_food_leases(state, ready_only=True), None) is not None
 
 def _has_cooking_fuel(state) -> bool:
@@ -141,9 +150,10 @@ def has_cookable_food(state) -> bool:
         (raw_meat_count(state) > 0 or state.count("kelp") > 0) and _has_cooking_fuel(state)
     )
 
-def _is_night(st: dict) -> bool:
-    tod = st.get("time_of_day")
-    return st.get("is_day") is False or (isinstance(tod, (int, float)) and not isinstance(tod, bool) and 12500 <= int(tod) % 24000 < 23459)
+def _cooking_input(state) -> str:
+    raw_item = max(RAW_MEAT_TO_COOKED, key=state.count)
+    return raw_item if state.count(raw_item) else "kelp"
+
 
 def _refresh_inv(ex, state) -> dict:
     state.invalidate_inventory()
@@ -275,6 +285,13 @@ class GatherFood(Skill):
         return effective_food_restore(state) if self.args["cook"] else inventory_food_restore(state)
 
     def can_start(self, state) -> bool:
+        st = state.snapshot()
+        if (shelter := shelter_at_stance(state, st)) is not None:
+            return (
+                self.args["cook"] and not self.args["hunt"] and not shelter.get("opening")
+                and is_night_shelter_window(st) and safe_for_night_work(state, st, clear_dist=5.0)
+                and has_cookable_food(state)
+            )
         if not self.args["hunt"]:
             return bool(self.args["cook"] and has_cookable_food(state))
         target = self.args["target_restore"]
@@ -297,7 +314,7 @@ class GatherFood(Skill):
         if bare(st.get("dimension") or "overworld") != "overworld":
             return "仅在主世界执行地表补粮"
         has_cookable = has_cookable_food(state)
-        if _is_night(st) and not has_cookable:
+        if is_night_shelter_window(st) and not has_cookable:
             return "夜晚停止地表狩猎补粮"
         has_weapon = any(state.count(w) > 0 for w in _WEAPONS)
         if not has_weapon and not has_cookable and float(st.get("food", 20)) >= 18 and float(st.get("health", 20)) >= 18:
@@ -337,16 +354,14 @@ class GatherFood(Skill):
         if not self.args["cook"]:
             return
         yield from self._collect_food_leases(ex, state)
-        raw_item = max(RAW_MEAT_TO_COOKED, key=state.count)
-        if not state.count(raw_item):
-            raw_item = "kelp"
+        raw_item = _cooking_input(state)
         raw_qty = state.count(raw_item)
         if not raw_qty or not _has_cooking_fuel(state):
             return
         cooked_item = smelt_output_for(raw_item, RAW_MEAT_TO_COOKED.get(raw_item))
         dim, book = _state_dim(state.snapshot()), lease_book_for(state)
         newly_placed_furnaces: set[tuple[int, int, int]] = set()
-        for _, pos in (yield from _find_or_place_stations(ex, state, "furnace", ("smoker", "furnace"), self.name, newly_placed=newly_placed_furnaces)):
+        for _, pos in (yield from _find_or_place_stations(ex, state, "furnace", _FOOD_STATIONS, self.name, newly_placed=newly_placed_furnaces)):
             if book.get_lease(pos, dimension=dim) is not None:
                 continue
             if not (yield from _reach_block(ex, state, pos, STATION_EYE_REACH)):
@@ -354,7 +369,7 @@ class GatherFood(Skill):
             target = {"pos": list(pos)}
             view = yield from window_view(ex, target)
             win = bare(view.get("window"))
-            if win not in ("furnace", "smoker") or win not in SMELTING_STATIONS:
+            if win not in _FOOD_STATIONS:
                 continue
             used = False
             if (out := window_amount(view, "output", cooked_item)) > 0:
@@ -419,7 +434,7 @@ class GatherFood(Skill):
                     ex, state, win, pos, dimension=dim, newly_placed=True, furnace_emptied=True,
                 )
             return
-        if _is_night(state.refresh_status(ex.client, max_age_s=0)) and not self._made_progress(state):
+        if is_night_shelter_window(state.refresh_status(ex.client, max_age_s=0)) and not self._made_progress(state):
             raise EnvBlocked("附近未找到可用熔炉或烟熏炉以烹煮食物", missing_predicate="station_ready:furnace",
                              searched_volume="半径 16 格熔炉或烟熏炉", wake_on="chunk_moved")
 
@@ -586,18 +601,34 @@ class GatherFood(Skill):
                 yield from _collect_visible_drops(ex, state, frozenset({"sweet_berries"})); _refresh_inv(ex, state)
 
     def run(self, ex, state):
-        state.refresh_status(ex.client, max_age_s=0); _refresh_inv(ex, state)
+        st = state.refresh_status(ex.client, max_age_s=0)
+        if st.get("ready") is False or st.get("alive") is False:
+            raise Replan("角色未就绪，暂停补粮")
+        _refresh_inv(ex, state)
         self._before_restore = inventory_food_restore(state)
         self._before_effective = effective_food_restore(state)
         self._before_cooked, self._loaded_furnace = cooked_food_count(state), False
         self._lease_pickup_failure = ""
+        if shelter_at_stance(state, st) is not None:
+            if not self.args["cook"] or self.args["hunt"]:
+                raise Replan("封口避难所内只允许原地烹煮或取回熟食，不外出补粮")
+            from .shelter_work import smelt_in_shelter
+
+            raw_item = _cooking_input(state)
+            cooked_item = smelt_output_for(raw_item, RAW_MEAT_TO_COOKED.get(raw_item))
+            self._loaded_furnace = yield from smelt_in_shelter(
+                ex, state, input_item=raw_item, output_item=cooked_item, kinds=_FOOD_STATIONS, consumer=self.name,
+            )
+            if not self._loaded_furnace:
+                _refresh_inv(ex, state)
+            return
         yield from self._cook_food(ex, state)
         if not self.args["hunt"]:
             if self._lease_pickup_failure and not self._made_progress(state):
                 raise Replan(self._lease_pickup_failure)
             return
         st, target_restore = state.refresh_status(ex.client, max_age_s=0), self.args["target_restore"]
-        if not _is_night(st) and self._current_restore(state) < target_restore:
+        if not is_night_shelter_window(st) and self._current_restore(state) < target_restore:
             attempted: set[int] = set()
             for attempt in range(2):
                 hunted = yield from self._hunt_animals(ex, state, target_restore, attempted)

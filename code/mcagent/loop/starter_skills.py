@@ -10,7 +10,7 @@
 from __future__ import annotations
 
 from collections import deque
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 import math
 import time
 from typing import TYPE_CHECKING, Generator, Iterator, Optional
@@ -20,13 +20,15 @@ from ..runtime import EnvBlocked, Replan, has_equipped_armor
 from ..skills import nav
 from ..skills.batch_dig import DIG_TARGET_ERRORS, FAST_DIG_REACH, batch_dig_and_collect
 from ..skills.base import Param, Skill, failure, rec
-from ..skills.items import AIR, MINE_TRAILS, NAV_FAIL_CODES, bare, best_pickaxe, is_clear_space, pick_placeable, total_placeable
+from ..skills.items import AIR, MINE_TRAILS, NAV_FAIL_CODES, STONE_OR_BETTER_PICKS, bare, best_pickaxe, is_clear_space, pick_placeable, total_placeable
 from ..skills.mine_return import is_underground_in_mine, prepare_crafting_table_spot, return_to_surface_from_mine
 from ..skills.mining import MiningToolUnavailable, prepare_mining_pick
+from ..skills.night_shelter import is_night_shelter_window, safe_for_night_work, shelter_at_stance
 from ..skills.ore_ledger import mine_reachable_ores_and_record, ore_category
 from ..skills.reach import settle_dry_landing
 from ..skills.recipes import craft_recipe
 from ..skills.registry import register
+from ..skills.shelter_work import MINING_DROPS, mine_in_shelter, require_shelter_worksite, shelter_crafting_table
 from ..skills.sightline import (
     API_DIG_EYE_REACH, DIG_EYE_REACH, STATION_EYE_REACH,
     block_center, can_reach_block, eye_pos, eye_to_block_dist, voxel_line_cells,
@@ -202,6 +204,40 @@ def _refresh_stance(ex: "Executor", state: "State") -> tuple[dict, list[float]]:
 
 def _dim_of(st: dict) -> str:
     return str(st.get("dimension") or "overworld")
+
+
+def _check_night_starter(state: "State", st: dict) -> None:
+    if (bare(st.get("dimension") or "overworld") != "overworld" or st.get("on_ground") is False
+            or not safe_for_night_work(state, st, clear_dist=12.0) or shelter_at_stance(state, st) is not None):
+        raise Replan("夜间险情或已在避难所内，停止露天开局作业")
+
+
+def _refresh_night_starter_stance(
+    ex: "Executor", state: "State", origin: list[float], *, radius: float, min_health: float,
+) -> tuple[dict, list[float]]:
+    st, cur = _refresh_stance(ex, state)
+    _check_night_starter(state, st)
+    if st.get("health", 20) < min_health or math.dist(cur, origin) > radius:
+        raise Replan("夜间开局受伤或偏离允许作业范围")
+    return st, cur
+
+
+def _check_local_action(result: dict) -> None:
+    if cause := result.get("interrupted_by"):
+        raise Replan(f"就地作业中断：{cause}")
+
+
+def _nearby_starter_blocks(ex: "Executor", origin, materials: tuple[str, ...], *, radius: int, limit: int) -> list[list]:
+    """Use one live scan, bounded independently of the server's radius and limit."""
+    found = ex.client.find_blocks(types=list(materials), radius=radius, limit=limit)
+    floor_y = math.floor(origin[1])
+    return [
+        list(pos) for block in (found.get("blocks") or ())[:limit]
+        if _is_valid_pos3(pos := block.get("pos")) and bare(block.get("name")) in materials
+        and floor_y - 1 <= pos[1] <= floor_y + 2
+        and math.dist(origin, block_center(pos)) <= radius
+        and not _is_under_feet(origin, pos) and not _is_protected(pos)
+    ]
 
 
 def _run_nav_recovery(
@@ -488,9 +524,12 @@ def _wait_craft_inventory_sync(
 
 def _craft_with_space(
     ex: "Executor", state: "State", item: str, *, table_pos: Optional[list] = None,
+    check_safety: Callable[[], None] | None = None,
 ) -> Iterator[dict]:
     """库存满时尝试用一份现有无附魔食物腾位，no_window 时遗忘失效工作台。"""
     before = state.count(item)
+    if check_safety is not None:
+        check_safety()
     try:
         result = ex.craft(item, 1)
     except Replan as e:
@@ -533,18 +572,30 @@ def _craft_with_space(
             )
             if food is None:
                 raise
-            yield rec("use_item", ex.use_item(food), item=food)
+            if check_safety is not None:
+                check_safety()
+            used = ex.use_item(food)
+            yield rec("use_item", used, item=food)
+            if check_safety is not None:
+                _check_local_action(used)
             inv = state.refresh_inventory(ex.client)
         empty_slots = inv.get("empty_slots")
         if not isinstance(empty_slots, int) or isinstance(empty_slots, bool) or empty_slots <= 0:
             raise
+        if check_safety is not None:
+            check_safety()
         result = ex.craft(item, 1)
     yield rec("craft", result, item=item)
+    if check_safety is not None:
+        _check_local_action(result)
     if state.count(item) <= before:
         _wait_craft_inventory_sync(ex, state, item, before)
 
 
-def _prepare_recipe_planks(ex: "Executor", state: "State", needed: int, target: str) -> Iterator[dict]:
+def _prepare_recipe_planks(
+    ex: "Executor", state: "State", needed: int, target: str, *,
+    check_safety: Callable[[], None] | None = None,
+) -> Iterator[dict]:
     """每次配方前现查同种木板；最多 needed 次有进展的转化，动作后立即让出。"""
     for _ in range(needed):
         if max(state.count(p) for p in ALL_PLANKS) >= needed:
@@ -554,12 +605,24 @@ def _prepare_recipe_planks(ex: "Executor", state: "State", needed: int, target: 
             raise Replan(f"合成 {target} 同种木板不足：单次需 {needed}，需补充原木")
         plank_item = _planks_for_log(max(logs, key=lambda lg: (state.count(_planks_for_log(lg)), state.count(lg))))
         before = state.count(plank_item)
-        yield from _craft_with_space(ex, state, plank_item)
+        yield from _craft_with_space(ex, state, plank_item, check_safety=check_safety)
         state.refresh_inventory(ex.client)
         if state.count(plank_item) <= before:
             raise Replan(f"合成 {plank_item} 后木板未增加，停止准备 {target}")
     if max(state.count(p) for p in ALL_PLANKS) < needed:
         raise Replan(f"合成 {target} 同种木板仍不足：单次需 {needed}，停止转化原木")
+
+
+def _prepare_gear_sticks(
+    ex: "Executor", state: "State", needed: int, *, check_safety: Callable[[], None] | None = None,
+) -> Iterator[dict]:
+    while state.count("stick") < needed:
+        yield from _prepare_recipe_planks(ex, state, 2, "stick", check_safety=check_safety)
+        before = state.count("stick")
+        yield from _craft_with_space(ex, state, "stick", check_safety=check_safety)
+        state.refresh_inventory(ex.client)
+        if state.count("stick") <= before:
+            raise Replan("合成 stick 后木棍未增加，停止准备工具")
 
 
 @register
@@ -1588,13 +1651,61 @@ class ScoutIsland(Skill):
 class GatherWood(Skill):
     name = "gather_wood"
     description = "寻找附近裸露原木并砍伐收集"
-    params = {"count": Param(int, "要砍几块原木", default=3, min=1, max=16)}
+    params = {
+        "count": Param(int, "要砍几块原木", default=3, min=1, max=16),
+        "night_start": Param(bool, "夜间开局仅短程补木", default=False),
+    }
     goal = "acq:wood"
     cooldown_s = 20.0
 
+    def _gather_nearby_at_night(self, ex: "Executor", state: "State", st: dict, origin: list[float]) -> Iterator[dict]:
+        _check_night_starter(state, st)
+        radius = 8
+        candidates = _nearby_starter_blocks(ex, origin, ALL_LOGS, radius=radius, limit=8)
+        candidates.sort(key=lambda pos: (
+            not can_reach_block(ex, st, pos, reach=DIG_EYE_REACH), eye_to_block_dist(st, pos),
+        ))
+        start_logs, want = total_logs(state), min(self.args["count"], 3)
+        hp = st.get("health", 20)
+        moved = False
+        digs = 0
+        vc = _voxel_cache(state)
+        dim = _dim_of(st)
+        for pos in candidates:
+            st, cur = _refresh_night_starter_stance(ex, state, origin, radius=radius, min_health=hp)
+            if _is_under_feet(cur, pos):
+                continue
+            if not can_reach_block(ex, st, pos, reach=DIG_EYE_REACH):
+                if moved:
+                    continue
+                moved = True
+                result = ex.move_to(pos=pos, rng=2, timeout=4.0, retries=0, stop_on=("hurt", "death"))
+                yield rec("move_to", result, pos=pos)
+                _check_local_action(result)
+                st, cur = _refresh_night_starter_stance(ex, state, origin, radius=radius, min_health=hp)
+                if _is_under_feet(cur, pos) or not can_reach_block(ex, st, pos, reach=DIG_EYE_REACH):
+                    continue
+            if _probe_block_name(ex, pos) not in ALL_LOGS:
+                continue
+            result = ex.dig(pos, collect=True, stop_on=("hurt", "death"))
+            vc and vc.invalidate(pos, dimension=dim)
+            yield rec("dig", result, pos=pos)
+            _check_local_action(result)
+            digs += 1
+            state.refresh_inventory(ex.client)
+            if total_logs(state) - start_logs >= want or digs >= want:
+                break
+        if total_logs(state) == start_logs:
+            raise Replan("短程补木未找到可安全触及的原木")
+
     def run(self, ex: "Executor", state: "State") -> Iterator[dict]:
-        state.refresh_status(ex.client, max_age_s=0)
+        st, cur = _refresh_stance(ex, state)
+        if shelter_at_stance(state, st) is not None:
+            raise Replan("封口避难所中不出洞补木")
         state.refresh_inventory(ex.client)
+        if self.args["night_start"]:
+            yield from self._gather_nearby_at_night(ex, state, st, cur)
+            return
         start_logs, want, memo, vc = total_logs(state), int(self.args["count"]), memo_for(state), _voxel_cache(state)
 
         axe = best_axe(state)
@@ -1812,21 +1923,56 @@ class CraftGear(Skill):
 
     def run(self, ex: "Executor", state: "State") -> Iterator[dict]:
         target = str(self.args["item"])
+        st, origin = _refresh_stance(ex, state)
         if target == "stick":
             state.invalidate_inventory()
-            state.refresh_inventory(ex.client)
+        state.refresh_inventory(ex.client)
+        shelter = shelter_at_stance(state, st)
+        night_starter = (shelter is None and is_night_shelter_window(st)
+                         and best_pickaxe(state) not in STONE_OR_BETTER_PICKS
+                         and target in ("stick", "stone_pickaxe", "wooden_pickaxe", "stone_sword"))
+        hp = st.get("health", 20)
+
+        def check_local() -> None:
+            if shelter is not None:
+                require_shelter_worksite(ex, state)
+            else:
+                _refresh_night_starter_stance(ex, state, origin, radius=1.0, min_health=hp)
+
+        check_safety = check_local if shelter is not None or night_starter else None
+        if target == "stick":
             if total_planks(state) < 2 and state.count("bamboo") < 2:
-                yield from _prepare_recipe_planks(ex, state, 2, "stick")
+                yield from _prepare_recipe_planks(ex, state, 2, "stick", check_safety=check_safety)
+            if check_safety is not None:
+                check_safety()
             yield from craft_recipe(ex, state, "stick", goal_qty=state.count("stick") + 1)
             return
         p_need, s_need, c_need = _GEAR_NEEDS[target]
-        st, _ = _refresh_stance(ex, state)
-        dim, memo = _dim_of(st), memo_for(state)
-        state.refresh_inventory(ex.client)
+        dim = _dim_of(st)
         if total_cobble(state) < c_need:
             raise Replan(f"合成 {target} 圆石不足：需 {c_need}，现 {total_cobble(state)}")
+        if shelter is not None:
+            require_shelter_worksite(ex, state)
+            if not can_afford_gear(state, target, assume_no_table="crafting_table" not in shelter.get("work_stations", {})):
+                raise Replan(f"避难所内合成 {target} 所需材料不足")
+            yield from _prepare_gear_sticks(ex, state, s_need, check_safety=check_local)
+            table = yield from shelter_crafting_table(ex, state)
+            yield from _prepare_recipe_planks(ex, state, p_need, target, check_safety=check_local)
 
-        nearby_resp = ex.client.find_blocks(types=["crafting_table"], radius=16, limit=5)
+            def check_station() -> None:
+                now, _ = require_shelter_worksite(ex, state)
+                if _probe_block_name(ex, table) != "crafting_table" or not can_reach_block(ex, now, table, reach=STATION_EYE_REACH):
+                    raise Replan("室内工作台不再可达")
+
+            yield from _craft_with_space(ex, state, target, table_pos=table, check_safety=check_station)
+            state.refresh_inventory(ex.client)
+            return
+
+        if night_starter:
+            _check_night_starter(state, st)
+        memo = memo_for(state)
+
+        nearby_resp = ex.client.find_blocks(types=["crafting_table"], radius=5 if night_starter else 16, limit=5)
         memo.ingest_find_blocks(nearby_resp, dimension=dim, origin=st, category="station")
         valid_tables: list[dict] = []
         seen_table_cells: set[tuple[int, int, int]] = set()
@@ -1847,21 +1993,22 @@ class CraftGear(Skill):
         for b in (nearby_resp.get("blocks") or []):
             if isinstance(b.get("pos"), list) and len(b["pos"]) == 3 and not memo.is_blocked(b["pos"], dimension=dim, category="station"):
                 _add_table_cand(b["pos"], from_memo=False)
-        for e in memo.query("station", dimension=dim, origin=st):
-            if e.block == "crafting_table" and e.status in ("untested", "reachable"):
-                _add_table_cand(e.pos, from_memo=True)
-        if hasattr(memo, "stations"):
-            for spos in memo.stations("crafting_table", dimension=dim):
-                _add_table_cand(spos, from_memo=True)
-        camp = memo.get_camp(dimension=dim) if hasattr(memo, "get_camp") else None
-        if isinstance(camp, dict) and camp.get("crafting_table") is not None:
-            _add_table_cand(camp["crafting_table"], from_memo=True)
-        for kpos in KNOWN_TABLES:
-            _add_table_cand(kpos, from_memo=True)
+        if not night_starter:
+            for e in memo.query("station", dimension=dim, origin=st):
+                if e.block == "crafting_table" and e.status in ("untested", "reachable"):
+                    _add_table_cand(e.pos, from_memo=True)
+            if hasattr(memo, "stations"):
+                for spos in memo.stations("crafting_table", dimension=dim):
+                    _add_table_cand(spos, from_memo=True)
+            camp = memo.get_camp(dimension=dim) if hasattr(memo, "get_camp") else None
+            if isinstance(camp, dict) and camp.get("crafting_table") is not None:
+                _add_table_cand(camp["crafting_table"], from_memo=True)
+            for kpos in KNOWN_TABLES:
+                _add_table_cand(kpos, from_memo=True)
         valid_tables.sort(key=lambda b: eye_to_block_dist(st, b["pos"]))
 
         cur_pos_now = st.get("pos") or state.pos
-        underground_now = is_underground_in_mine(ex, state)
+        underground_now = not night_starter and is_underground_in_mine(ex, state)
         local_level_tables = [
             tb for tb in valid_tables
             if abs(float(tb["pos"][1]) - float(cur_pos_now[1])) <= 6.0
@@ -1876,7 +2023,8 @@ class CraftGear(Skill):
                 yield from return_to_surface_from_mine(ex, state)
                 st, cur_pos_now = _refresh_stance(ex, state)
         elif (
-            valid_tables
+            not night_starter
+            and valid_tables
             and MINE_TRAILS
             and math.dist(cur_pos_now, MINE_TRAILS[-1][-1]) <= 16.0
             and MINE_TRAILS[-1][0][1] > cur_pos_now[1] + 2.0
@@ -1900,6 +2048,8 @@ class CraftGear(Skill):
                 if probed is None and eye_to_block_dist(st, tpos) <= STATION_EYE_REACH:
                     continue
             if not can_reach_block(ex, st, tpos, reach=STATION_EYE_REACH):
+                if night_starter:
+                    continue
                 try:
                     moved = _bounded_move_to(ex, tpos, rng=2, timeout=30.0)
                 except Replan as e:
@@ -1933,24 +2083,22 @@ class CraftGear(Skill):
         if not can_afford_gear(state, target, assume_no_table=not table_ready and state.count("crafting_table") < 1):
             raise Replan(f"合成 {target} 木板不足：同种材料无法完成木棍、工作台与目标配方，需补充原木")
 
-        while state.count("stick") < s_need:
-            yield from _prepare_recipe_planks(ex, state, 2, "stick")
-            before_sticks = state.count("stick")
-            yield from _craft_with_space(ex, state, "stick")
-            state.refresh_inventory(ex.client)
-            if state.count("stick") <= before_sticks:
-                raise Replan("合成 stick 后木棍未增加，停止准备工具")
+        yield from _prepare_gear_sticks(ex, state, s_need, check_safety=check_safety)
 
         if not table_ready:
             if state.count("crafting_table") < 1:
-                yield from _prepare_recipe_planks(ex, state, 4, "crafting_table")
-                yield from _craft_with_space(ex, state, "crafting_table")
+                yield from _prepare_recipe_planks(ex, state, 4, "crafting_table", check_safety=check_safety)
+                yield from _craft_with_space(ex, state, "crafting_table", check_safety=check_safety)
                 state.refresh_inventory(ex.client)
             try:
                 st, _ = _refresh_stance(ex, state)
+                if night_starter:
+                    _check_night_starter(state, st)
                 placed_pos = yield from prepare_crafting_table_spot(ex, state, st)
                 if placed_pos is None:
                     raise Replan("附近没有可放置工作台的空位")
+                if check_safety is not None:
+                    check_safety()
                 placed = ex.place("crafting_table", pos=placed_pos)
                 _record_known_table(placed_pos)
                 memo.mark_reachable(placed_pos, dimension=dim, category="station", block="crafting_table")
@@ -1958,16 +2106,18 @@ class CraftGear(Skill):
                 active_table_pos = placed_pos
                 newly_placed_table = True
                 yield rec("place", placed, item="crafting_table", pos=placed_pos)
+                if night_starter:
+                    _check_local_action(placed)
             except Replan as e:
                 if failure(e)[0] == "protected_region":
                     _mark_protected(state.pos)
                     memo.mark_protected(state.pos, dimension=dim)
                     raise Replan("当前位置处于出生点保护区，无法放置工作台") from e
                 raise
-        yield from _prepare_recipe_planks(ex, state, p_need, target)
-        yield from _craft_with_space(ex, state, target, table_pos=active_table_pos)
+        yield from _prepare_recipe_planks(ex, state, p_need, target, check_safety=check_safety)
+        yield from _craft_with_space(ex, state, target, table_pos=active_table_pos, check_safety=check_safety)
         state.refresh_inventory(ex.client)
-        if newly_placed_table and active_table_pos is not None:
+        if not night_starter and newly_placed_table and active_table_pos is not None:
             reclaimed = yield from reclaim_field_station(
                 ex, state, "crafting_table", active_table_pos, dimension=dim, newly_placed=True,
             )
@@ -1983,7 +2133,10 @@ class CraftGear(Skill):
 class MineStone(Skill):
     name = "mine_stone"
     description = "装备镐安全挖掘石头收集圆石（自动剥离表土并严禁挖脚下）"
-    params = {"count": Param(int, "期望新增圆石数", default=8, min=1, max=32)}
+    params = {
+        "count": Param(int, "期望新增圆石数", default=8, min=1, max=32),
+        "night_start": Param(bool, "夜间木镐开局仅就地采石", default=False),
+    }
     goal = "acq:cobblestone"
     cooldown_s = 20.0
 
@@ -2100,8 +2253,55 @@ class MineStone(Skill):
                 break
         return face
 
+    def _mine_nearby_at_night(self, ex: "Executor", state: "State", st: dict, origin: list[float]) -> Iterator[dict]:
+        _check_night_starter(state, st)
+        state.refresh_inventory(ex.client)
+        if best_pickaxe(state) != "wooden_pickaxe":
+            raise Replan("夜间短程采石仅用于木镐开局")
+        candidates = _nearby_starter_blocks(ex, origin, STONE_Targets, radius=5, limit=16)
+        candidates.sort(key=lambda pos: eye_to_block_dist(st, pos))
+        start_cobble, want = total_cobble(state), min(self.args["count"], 16)
+        hp = st.get("health", 20)
+        digs = 0
+        vc = _voxel_cache(state)
+        dim = _dim_of(st)
+        if candidates:
+            yield from self._prepare_pickaxe(ex, state)
+
+        while candidates and digs < want:
+            st, cur = _refresh_night_starter_stance(ex, state, origin, radius=1.0, min_health=hp)
+            for i, pos in enumerate(candidates):
+                if (_is_under_feet(cur, pos) or not can_reach_block(ex, st, pos, reach=DIG_EYE_REACH)
+                        or _probe_block_name(ex, pos) not in STONE_Targets
+                        or self._touches_lava(ex, pos)):
+                    continue
+                candidates.pop(i)
+                break
+            else:
+                break
+            result = ex.dig(pos, collect=True, stop_on=("hurt", "death"))
+            vc and vc.invalidate(pos, dimension=dim)
+            yield rec("dig", result, pos=pos)
+            _check_local_action(result)
+            digs += 1
+            state.refresh_inventory(ex.client)
+            if total_cobble(state) - start_cobble >= want:
+                return
+            self._check_dig_tool(state, result)
+        if total_cobble(state) <= start_cobble:
+            raise Replan("夜间开局站位没有可安全触及的石头")
+
     def run(self, ex: "Executor", state: "State") -> Iterator[dict]:
-        state.refresh_status(ex.client, max_age_s=0)
+        st, cur = _refresh_stance(ex, state)
+        self._shelter_mining = shelter_at_stance(state, st) is not None
+        if self._shelter_mining:
+            yield from mine_in_shelter(
+                ex, state, self.args["count"], prepare_pick=self._prepare_pickaxe, check_pick=self._check_dig_tool,
+            )
+            return
+        if self.args["night_start"]:
+            yield from self._mine_nearby_at_night(ex, state, st, cur)
+            return
         yield from self._prepare_pickaxe(ex, state)
 
         start_cobble, want, memo, vc = total_cobble(state), int(self.args["count"]), memo_for(state), _voxel_cache(state)
@@ -2402,5 +2602,9 @@ class MineStone(Skill):
             raise Replan("剥离表土后仍未采集到圆石")
 
     def verify_done(self, state: "State", before_counts: dict[str, int]) -> str:
+        if getattr(self, "_shelter_mining", False) and any(
+            state.count(item) > before_counts.get(item, 0) for item in MINING_DROPS
+        ):
+            return ""
         before = before_counts.get("cobblestone", 0) + before_counts.get("cobbled_deepslate", 0)
         return f"mine_stone 结束但圆石未增加（before={before}, after={total_cobble(state)}）" if total_cobble(state) <= before else ""

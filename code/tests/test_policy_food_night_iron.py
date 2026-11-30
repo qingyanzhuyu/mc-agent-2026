@@ -99,8 +99,7 @@ class FoodAndNightIronTests(unittest.TestCase):
             "stone_pickaxe": 1, "stone_sword": 1, "oak_log": 2, "iron_ingot": 3,
             "furnace": 1, "coal": 4, "cooked_beef": 1,
         })
-        world.st.update(dimension="overworld", is_day=False, time_of_day=16000,
-                        nearest_hostile={"name": "zombie", "dist": 9.5})
+        world.st.update(dimension="overworld", is_day=False, time_of_day=16000)
         ex, state = world.session()
         table = {"blocks": [{"name": "crafting_table", "pos": [1, 40, 0]}]}
         world.queue("find_blocks", table, table, table, table)
@@ -136,11 +135,11 @@ class FoodAndNightIronTests(unittest.TestCase):
 
     def test_dusk_only_crafts_at_safe_surface_distance(self):
         world = GridWorld(items={"stone_pickaxe": 1, "iron_ingot": 3, "stick": 2})
-        world.st.update(is_day=True, time_of_day=11900, nearest_hostile={"name": "zombie", "dist": 9.5})
+        world.st.update(is_day=True, time_of_day=12600, nearest_hostile={"name": "zombie", "dist": 11.5})
         _, state = world.session()
         decision = self.planner.select(state, [])
-        self.assertNotEqual(decision.skill.name, "craft_iron_gear")
-        world.st["nearest_hostile"]["dist"] = 10
+        self.assertEqual(decision.skill.name, "night_shelter")
+        world.st["nearest_hostile"]["dist"] = 12.0
         state.set_status(world.status())
         selected = self.planner.select(state, []).skill
         self.assertEqual(selected.name, "craft_iron_gear")

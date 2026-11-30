@@ -18,7 +18,7 @@ import mcagent.loop  # noqa: F401
 import mcagent.skills  # noqa: F401
 from mcagent.client import ApiError
 from mcagent.loop import RulePlanner, reset_world_memo
-from mcagent.runtime import Executor, Safety, SafetyMonitor, State
+from mcagent.runtime import Executor, Replan, Safety, SafetyMonitor, State
 from mcagent.skills import base as skill_base
 from mcagent.skills.combat_eval import TacticalDecision, counterattack_hostile, decide_combat_or_flee
 from mcagent.skills.escape import _is_ranged_los_blocked, _resolve_flee_vector
@@ -34,6 +34,18 @@ def _reset() -> None:
     reset_world_memo()
     reset_all_world_memos()
     reset_all_voxel_caches()
+
+
+class _NightStarterWorld(GridWorld):
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self.st.update({"dimension": "overworld", "is_day": False, "time_of_day": 18000})
+        self.scans = []
+
+    def find_blocks(self, *, types, radius, limit):
+        self.scans.append((radius, limit))
+        # Deliberately report all matching blocks to exercise the client's own bounds.
+        return {"blocks": [{"name": name, "pos": list(pos)} for pos, name in self.blocks.items() if name in types]}
 
 
 class _FakeMonitorClient:
@@ -305,7 +317,7 @@ class TestSoakDeepSeg01Deaths(unittest.TestCase):
     def test_nighttime_naked_and_low_hp_survival_guard(self) -> None:
         planner = RulePlanner(min_verified="offline")
 
-        # 1) 夜间地表空手裸装重生 -> 优先挖洞封口避险；若避难所冷却中则回退原地驻留待天亮
+        # 1) 夜间健康空手重生：只派一次短程补木，仍无补给则原地封口避险。
         st_naked_night = State()
         st_naked_night.set_status({
             "ready": True,
@@ -323,7 +335,11 @@ class TestSoakDeepSeg01Deaths(unittest.TestCase):
         assert dec_naked is not None
         self.assertIsNotNone(dec_naked.skill)
         assert dec_naked.skill is not None
-        self.assertEqual(dec_naked.skill.name, "night_shelter")
+        self.assertEqual(dec_naked.skill.name, "gather_wood")
+        self.assertEqual(dec_naked.skill.args, {"count": 3, "night_start": True})
+        dec_after_trip = planner.choose_proactive_survival(st_naked_night)
+        assert dec_after_trip is not None and dec_after_trip.skill is not None
+        self.assertEqual(dec_after_trip.skill.name, "night_shelter")
 
         # 2) 夜间地表残血无甲无粮（复现 Death #1 hp=5, food=16）-> 优先挖洞避险，不再强推 smelt_iron
         st_low_night = State()
@@ -375,6 +391,61 @@ class TestSoakDeepSeg01Deaths(unittest.TestCase):
         st_underground.set_inventory({"items": []})
         dec_ug = planner.choose_proactive_survival(st_underground)
         self.assertFalse(dec_ug is not None and dec_ug.source == "idle")
+
+    def test_night_wood_starter_digs_only_nearby_low_logs_without_roaming(self) -> None:
+        from mcagent.loop.starter_skills import GatherWood
+
+        near = {(1, 64, 0), (0, 64, 1)}
+        excluded = {(1, 67, 0), (9, 64, 0), (0, 63, 0)}
+        w = _NightStarterWorld(blocks=dict.fromkeys(near | excluded, "oak_log"))
+        ex, state = w.session()
+        skill = GatherWood(count=3, night_start=True)
+        steps = drive(skill, ex, state)
+
+        self.assertEqual(w.scans, [(8, 8)])
+        self.assertEqual(ex.acts, ["dig", "dig"])
+        self.assertEqual({tuple(step["pos"]) for step in steps}, near)
+        self.assertEqual(set(w.blocks), excluded)
+        self.assertEqual(skill.verify_done(state, {}), "")
+
+    def test_night_wood_starter_aborts_when_hurt_during_short_move(self) -> None:
+        from mcagent.loop.starter_skills import GatherWood
+
+        class HurtOnApproach(_NightStarterWorld):
+            def move_to(self, *args, pos=None, timeout=None, stop_on=None, **kwargs):
+                self.calls.append(("move_to", {"pos": pos, "timeout": timeout, "stop_on": stop_on}))
+                return {"interrupted_by": "hurt"}
+
+        w = HurtOnApproach(blocks={(6, 64, 0): "oak_log"})
+        ex, state = w.session()
+        with self.assertRaisesRegex(Replan, "hurt"):
+            drive(GatherWood(count=3, night_start=True), ex, state)
+        self.assertEqual(ex.acts, ["move_to"])
+        self.assertEqual(w.calls, [("move_to", {"pos": [6, 64, 0], "timeout": 4.0, "stop_on": ("hurt", "death")})])
+
+    def test_night_stone_starter_takes_reachable_stone_without_moving(self) -> None:
+        from mcagent.loop.starter_skills import MineStone
+
+        class CobblestoneWorld(_NightStarterWorld):
+            def dig(self, pos, collect=True, *, stop_on=None):
+                result = super().dig(pos, collect, stop_on=stop_on)
+                if result["dug"] == "stone" and collect:
+                    self.items["stone"] -= 1
+                    self.items["cobblestone"] = self.items.get("cobblestone", 0) + 1
+                return result
+
+        near = {(1, 64, 0), (-1, 64, 0), (0, 64, 1), (0, 64, -1)}
+        excluded = {(0, 63, 0), (6, 64, 0)}
+        w = CobblestoneWorld(blocks=dict.fromkeys(near | excluded, "stone"), items={"wooden_pickaxe": 1})
+        ex, state = w.session()
+        skill = MineStone(count=12, night_start=True)
+        steps = drive(skill, ex, state)
+
+        self.assertEqual(w.scans, [(5, 16)])
+        self.assertNotIn("move_to", ex.acts)
+        self.assertEqual({tuple(step["pos"]) for step in steps if step["op"] == "dig"}, near)
+        self.assertEqual(state.count("cobblestone"), len(near))
+        self.assertEqual(skill.verify_done(state, {}), "")
 
     def test_return_to_surface_places_cobblestone_step_in_open_cave_without_pickaxe(self) -> None:
         # 洞穴空腔内四周齐脚均为 air、脚下为 stone，背包无镐但有圆石 -> 必须放圆石台阶爬出而非秒返 False
@@ -939,7 +1010,7 @@ class TestSoakDeepSeg01Deaths(unittest.TestCase):
         assert dec_fb is not None
         self.assertIsNone(dec_fb.skill)
         self.assertEqual(dec_fb.source, "idle")
-        self.assertIn("夜间残血无甲", dec_fb.reason)
+        self.assertIn("低血量夜间避险", dec_fb.reason)
 
     def test_unshielded_close_creeper_flee_uses_instant_sprint_burst_before_move_to(self) -> None:
         # 复现 seg-07 t=337s：无盾直面 2.8m 贴脸苦力怕时，必须立即原生疾跑跳脱离起爆半径，而非直接慢速 move_to 被炸死
@@ -1171,7 +1242,7 @@ class TestSoakDeepSeg01Deaths(unittest.TestCase):
         assert dec_fb is not None
         self.assertIsNone(dec_fb.skill)
         self.assertEqual(dec_fb.source, "idle")
-        self.assertIn("夜间空手无甲", dec_fb.reason)
+        self.assertIn("近处敌怪", dec_fb.reason)
 
     def test_smelt_iron_filters_deep_cave_ores_when_unarmored_at_10_3_hp_no_food(self) -> None:
         # 复现 seg-10 t=62s：hp=10.3 无甲无盾无粮时，禁止再追 Y=48 远距深洞暴露矿，优先转安全矿井或地表浅矿
