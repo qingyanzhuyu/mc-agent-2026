@@ -34,7 +34,6 @@ if TYPE_CHECKING:
 _CONTAINER_BLOCKS = ("chest", "trapped_chest", "barrel")
 _ADJACENT = ((1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (1, -1), (-1, 1), (-1, -1))
 _RING_SHIFTS = ((8, 0), (-8, 0), (0, 8), (0, -8), (8, 8), (-8, 8), (8, -8), (-8, -8))
-_LOG_PLANK_PAIRS = tuple((log, log.removesuffix("_log") + "_planks") for log in ALL_LOG_BLOCKS)
 
 
 def _bounded_move_to(ex: "Executor", pos: Sequence[float], *, rng: int = 2, timeout: float = 30.0) -> dict:
@@ -94,37 +93,19 @@ def _place_with_protection_retry(
             yield rec("move_to", _bounded_move_to(ex, dest, rng=2, timeout=30.0), pos=dest)
     raise EnvBlocked(f"多次绕开保护区后仍无法放置 {item}", missing_predicate="camp_place_spot", searched_volume="出生点保护区外缘环带", wake_on="chunk_moved")
 
-
-def _has_single_wood_planks(state: "State", target_planks: int) -> bool:
-    return any(state.count(plank) >= target_planks for plank in _PLANK_ITEMS)
-
-
 def _craft_planks_until(ex: "Executor", state: "State", target_planks: int):
-    if _has_single_wood_planks(state, target_planks):
-        return
-
-    # 有的网关不接受混合木板；在可达标的木种中优先选库存最多的一种。
-    candidate, best_stock = None, -1
-    for log, plank in _LOG_PLANK_PAIRS:
-        stock = state.count(plank)
-        if stock > best_stock and stock + 4 * state.count(log) >= target_planks:
-            candidate, best_stock = plank, stock
-    if candidate is not None:
-        yield from craft_recipe(ex, state, candidate, goal_qty=target_planks)
-        return
-
-    # 单种凑不齐时，保留支持混合配方的网关上的合成路径。
     while sum(state.count(p) for p in _PLANK_ITEMS) < target_planks:
-        plank = next((plank for log, plank in _LOG_PLANK_PAIRS if state.count(log) >= 1), None)
-        if plank is None:
+        if (log := next((l for l in ALL_LOG_BLOCKS if state.count(l) >= 1), None)) is None:
             break
+        plank = log.removesuffix("_log") + "_planks"
         yield from craft_recipe(ex, state, plank, goal_qty=state.count(plank) + 4)
 
 def _ensure_chest_item(ex: "Executor", state: "State", dim: str):
     refresh_inventory(ex, state)
     if state.count("chest") >= 1:
         return
-    if not _has_chest_or_materials(state):
+    yield from _craft_planks_until(ex, state, 8)
+    if sum(state.count(p) for p in _PLANK_ITEMS) < 8:
         raise EnvBlocked(
             "制作箱子需要 8 块木板，当前木板与原木不足",
             missing_predicate="camp_chest_materials",
@@ -147,9 +128,6 @@ def _ensure_chest_item(ex: "Executor", state: "State", dim: str):
             yield from craft_recipe(ex, state, "crafting_table", goal_qty=1)
         table_pos = yield from _place_with_protection_retry(ex, state, "crafting_table", dim, require_top_air=False)
         memo_for(state).record_station("crafting_table", table_pos, dimension=dim)
-    # 制台可能消耗原本够做箱子的木板；按制台、放置后的背包重新选。
-    state.refresh_inventory(ex.client)
-    yield from _craft_planks_until(ex, state, 8)
     before = state.count("chest")
     try:
         receipt = ex.craft("chest", 1)
