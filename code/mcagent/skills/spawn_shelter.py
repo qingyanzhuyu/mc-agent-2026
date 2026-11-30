@@ -33,7 +33,8 @@ _PASSABLE = AIR | PASSABLE_COVER
 _BED_SET: frozenset[str] = frozenset(BED_BLOCKS)
 _MIN_SHELTER_COBBLE, _MIN_BUNKER_COBBLE = 36, 20
 _MOVE_TIMEOUT_S = 12.0
-_UNREACHABLE_MOVES = frozenset({"path_not_found", "stalled", "stuck", "timeout", "drive_timeout", "out_of_reach"})
+_UNREACHABLE_MOVES = frozenset({"timeout", "stalled", "path_not_found"})
+_LOCAL_CELL_FAILURES = _UNREACHABLE_MOVES | {"place_failed", "blocked_by_self", "occupied", "no_support"}
 
 
 class _ShelterSiteUnreachable(Replan):
@@ -45,11 +46,20 @@ class _SiteMoves:
     consecutive_failures: int = 0
 
 
+def _cell_failure_code(exc: Replan) -> str:
+    # 安全抢占优先于 Executor 附带的底层动作错误码。
+    if str(exc).startswith("动作被安全层抢占:"):
+        return "safety_preempt"
+    return failure(exc)[0]
+
+
 def _blast_block_count(state: "State") -> int:
     return sum(state.count(b) for b in _BLAST_BLOCKS)
 
 
-def _pick_blast_block(state: "State") -> Optional[str]:
+def _pick_blast_block(ex: "Executor", state: "State") -> Optional[str]:
+    if state.inventory_dirty:
+        state.refresh_inventory(ex.client)
     return next((b for b in _BLAST_BLOCKS if state.count(b) >= 1), None)
 
 
@@ -82,11 +92,10 @@ def _approach_cell(
     try:
         result = ex.move_to(pos=dest, rng=2, timeout=_MOVE_TIMEOUT_S, retries=0)
     except Replan as exc:
-        code, _ = failure(exc)
-        yield rec("move_to", pos=dest, error_code=code)
-        if code not in _UNREACHABLE_MOVES or "抢占" in str(exc):
-            # Executor may attach a simultaneous path error to a safety preemption.
+        code = _cell_failure_code(exc)
+        if code not in _UNREACHABLE_MOVES:
             raise
+        yield rec("move_to", pos=dest, error_code=code)
         if moves is not None:
             moves.consecutive_failures += 1
             if moves.consecutive_failures >= 3:
@@ -113,8 +122,8 @@ def _clear_if_needed(
         yield rec("dig", ex.dig(list(cell), collect=True), pos=list(cell))
         return True
     except Replan as exc:
-        code = failure(exc)[0]
-        if code == "protected_region":
+        code = _cell_failure_code(exc)
+        if code not in _LOCAL_CELL_FAILURES:
             raise
         yield rec("dig", pos=list(cell), error_code=code)
         return False
@@ -145,9 +154,11 @@ def _place_structural(
         yield from place_block(ex, state, item, cell)
         return True
     except Replan as exc:
-        code = failure(exc)[0]
+        code = _cell_failure_code(exc)
         if code == "protected_region":
             record_protected_cell(cell, memo, dim)
+            raise
+        if code not in _LOCAL_CELL_FAILURES:
             raise
         yield rec("place", item=item, pos=list(cell), error_code=code)
         return False
@@ -232,7 +243,7 @@ def _place_shelter_facilities(
         yield from place(ex, state, bp["door_cells"][0], door_item, memo=memo, dim=dim)
     else:
         for dcell in bp["door_cells"]:
-            if (blk := _pick_blast_block(state)) is not None:
+            if (blk := _pick_blast_block(ex, state)) is not None:
                 yield from place(ex, state, dcell, blk, memo=memo, dim=dim)
 
     return placed_chests, placed_stations
@@ -254,7 +265,7 @@ def build_nether_bunker_flow(ex: "Executor", state: "State", memo: Any, *, skill
         if max(abs(dx), abs(dz)) == 2 and (cx + dx, cy + dy, cz + dz) not in door
     ] + [(cx + dx, cy + 2, cz + dz) for dx in range(-1, 2) for dz in range(-1, 2)]
     for cell in cells:
-        if (blk := _pick_blast_block(state)) is None:
+        if (blk := _pick_blast_block(ex, state)) is None:
             break
         if bare(_observed_block(ex, cell).get("name")) in ("nether_portal", "obsidian"):
             continue
@@ -351,7 +362,7 @@ class BuildSpawnShelter(Skill):
             except _ShelterSiteUnreachable:
                 yield rec("unreachable_site_skip", pos=list(center))
             except Replan as exc:
-                if failure(exc)[0] != "protected_region":
+                if _cell_failure_code(exc) != "protected_region":
                     raise
                 record_protected_cell(center, memo, dim)
                 yield rec("protected_region_skip", pos=list(center))
@@ -376,7 +387,7 @@ class BuildSpawnShelter(Skill):
             x, y, z = probe_cell
             if y != center[1] or (x, y - 1, z) in pad_set or probe_cell in trim_set:
                 continue
-            blk = _pick_blast_block(state)
+            blk = _pick_blast_block(ex, state)
             if blk is None:
                 raise Replan("防爆建材已耗尽")
             if (yield from place(ex, state, probe_cell, blk, memo=memo, dim=dim)):
@@ -396,10 +407,13 @@ class BuildSpawnShelter(Skill):
             yield from clear(ex, state, (center[0] + dx, center[1] + dy, center[2] + dz), skip_names=skip_keep)
         remaining_walls = [c for c in bp["wall_cells"] if c != probe_cell]
         for cell in (*remaining_walls, *bp["roof_cells"]):
-            if (blk := _pick_blast_block(state)) is None:
+            if (blk := _pick_blast_block(ex, state)) is None:
                 break
             if (yield from place(ex, state, cell, blk, memo=memo, dim=dim)):
                 placed += 1
+        required = len(bp["wall_cells"]) + len(bp["roof_cells"])
+        if placed < required:
+            raise Replan(f"避难所未完成：仅确认 {placed}/{required} 个墙体与屋顶格")
         placed_chests, placed_stations = yield from _place_shelter_facilities(
             ex, state, bp, dim, memo, clear=clear, place=place,
         )
