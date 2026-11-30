@@ -9,10 +9,11 @@ from unittest.mock import patch
 from mcagent.client import ApiError
 from mcagent.loop import LoopConfig, MainLoop, reset_world_memo
 from mcagent.loop.auditor import SoakObserver
-from mcagent.loop.starter_skills import MINE_TRAILS, RECENT_RECOVERY_LANDINGS
+from mcagent.loop.starter_skills import RECENT_RECOVERY_LANDINGS
 from mcagent.runtime import Replan
 from mcagent.skills import Skill, make
 from mcagent.skills.base import _COOLDOWN
+from mcagent.skills.mine_return import record_mine_trail
 from mcagent.skills.testing import drive
 from mcagent.skills import nav as nav_mod
 from tests.test_loop_soak import RichGridWorld
@@ -85,7 +86,6 @@ class Seg07ScoutPitEscapeTests(unittest.TestCase):
         }
         world = PitBounceWorld(blocks=blocks, failures=failures, items={"stone_pickaxe": 1})
         world.st["pos"] = [-51.6, 69.0, -28.5]
-        MINE_TRAILS.append([[-54.5, 73.0, -29.5], [-51.5, 69.0, -28.5]])
         RECENT_RECOVERY_LANDINGS.extend([(-52.5, 68.9, -28.5), (-52.6, 68.9, -28.5)])
 
         def _fake_recover(ex_in, state_in, dest=None, *, protected_fn=None, min_displacement=0.8, stalled=False):
@@ -93,6 +93,7 @@ class Seg07ScoutPitEscapeTests(unittest.TestCase):
             yield {"op": "move_to_recover", "pos": [-52.5, 68.0, -28.5], "result": {"pos": [-52.6, 68.9, -28.5]}}
 
         ex, state = world.session()
+        record_mine_trail(state, [(-54.5, 73.0, -29.5), (-51.5, 69.0, -28.5)], scope=state.world_scope())
         with patch.object(nav_mod, "recover_move", side_effect=_fake_recover):
             drive(make("scout_island", {"radius": 36}), ex, state)
 

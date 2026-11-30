@@ -6,17 +6,20 @@
 """
 from __future__ import annotations
 
+import logging
 import math
-from collections.abc import Generator, Mapping, Sequence
+from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
+from dataclasses import dataclass, field
 from statistics import median
+from time import monotonic
 from typing import Any, Optional
+from weakref import WeakKeyDictionary
 
 from ..client import ApiError
 from ..runtime import EnvBlocked, Executor, Replan, State
 from .base import failure, rec
 from .items import (
     AIR,
-    MINE_TRAILS,
     NAV_FAIL_CODES,
     PASSABLE_COVER,
     PICKAXE_ORDER,
@@ -29,7 +32,6 @@ from .items import (
     pick_placeable,
     total_placeable,
 )
-from .mine_shaft import unseal_shaft_entrance
 from .mining import SOLID_SUPPORT, MiningToolUnavailable, prepare_mining_pick
 from .nav_control import available as control_available, control_climb_stair
 from .recipes import RECIPES, _ingredient_items, craft_recipe
@@ -62,6 +64,106 @@ _NATURAL_MINE_CEILING = (_SOFT_HAND_DIG | SOLID_SUPPORT | {"bedrock"}) - {
 }
 _MAX_CLIMB_ABOVE_TARGET = 16
 _SURFACE_ANCHOR_RADIUS = 96.0  # 水平距离，井深不影响地表锚点是否在附近。
+_TRAIL_MOVE_TIMEOUT_S = 10.0
+_TRAIL_ENTRY_COOLDOWN_S = 30.0
+_log = logging.getLogger(__name__)
+
+
+@dataclass(eq=False, slots=True)
+class _MineTrail:
+    waypoints: list[tuple[float, float, float]]
+    recorded_at: float
+
+
+@dataclass(slots=True)
+class _TrailLog:
+    scope: tuple[str, int, int]  # dimension, death_epoch, dimension_epoch
+    trails: list[_MineTrail] = field(default_factory=list)
+    cooldowns: dict[Cell, float] = field(default_factory=dict)
+
+
+MINE_TRAILS: WeakKeyDictionary[State, _TrailLog] = WeakKeyDictionary()
+
+
+def invalidate_mine_trails(
+    state: State | None = None, *, reason: str, trail: _MineTrail | None = None,
+) -> None:
+    """清除会话轨迹，或剪掉单条轨迹并保留入口冷却。"""
+    if state is None:
+        MINE_TRAILS.clear()
+    elif trail is None:
+        MINE_TRAILS.pop(state, None)
+    elif (log := MINE_TRAILS.get(state)) is not None and trail in log.trails:
+        log.trails.remove(trail)
+    _log.debug("invalidate mine trails: %s", reason)
+
+
+def _trail_log(state: State) -> _TrailLog | None:
+    log = MINE_TRAILS.get(state)
+    if log is not None and log.scope != state.world_scope():
+        invalidate_mine_trails(state, reason="death_or_dimension_changed")
+        return None
+    return log
+
+
+def record_mine_trail(
+    state: State, waypoints: Sequence[Sequence[float]], *, scope: tuple[str, int, int], extend: bool = False,
+) -> None:
+    """scope 取自下探前，防止中断清理时跨死亡或切维补记旧坐标。"""
+    log = _trail_log(state)
+    if scope != state.world_scope() or state.st.get("alive") is False or len(waypoints) < 2:
+        return
+    if waypoints[0][1] - waypoints[-1][1] <= (0 if extend else 1.5):
+        return
+    if log is None:
+        log = MINE_TRAILS[state] = _TrailLog(scope)
+    now = monotonic()
+    if extend and log.trails and block_cell(log.trails[-1].waypoints[-1]) == block_cell(waypoints[0]):
+        log.trails[-1].waypoints.extend(tuple(waypoints[i]) for i in range(1, len(waypoints)))
+        log.trails[-1].recorded_at = now
+    else:
+        log.trails.append(_MineTrail([tuple(wp) for wp in waypoints], now))
+        if len(log.trails) > 6:
+            del log.trails[0]
+
+
+def recorded_mine_waypoints(state: State) -> Iterator[Sequence[Sequence[float]]]:
+    """下井用的同会话轨迹；不套用从井底返程的距离限制。"""
+    if (log := _trail_log(state)) is not None:
+        for trail in log.trails:
+            yield trail.waypoints
+
+
+def _local_waypoint(cur: Sequence[float], wp: Sequence[float]) -> bool:
+    return cur[1] - wp[1] <= 8.0 and math.hypot(cur[0] - wp[0], cur[2] - wp[2]) <= 24.0
+
+
+def _local_mine_trails(state: State, cur: Sequence[float]) -> Sequence[_MineTrail]:
+    log = _trail_log(state)
+    if log is None:
+        return ()
+    for trail in reversed(log.trails):
+        if not _local_waypoint(cur, trail.waypoints[-1]):
+            invalidate_mine_trails(state, reason="trail_tail_out_of_range", trail=trail)
+    return log.trails
+
+
+def _entry_cooling(state: State, entry: Sequence[float]) -> bool:
+    log = _trail_log(state)
+    until = None if log is None else log.cooldowns.get(block_cell(entry))
+    return until is not None and until > monotonic()
+
+
+def _return_trail(state: State, cur: Sequence[float]) -> _MineTrail | None:
+    for trail in reversed(_local_mine_trails(state, cur)):
+        entry = trail.waypoints[0]
+        if entry[1] > cur[1] + 2.0 and not _entry_cooling(state, entry):
+            return trail
+    return None
+
+
+def has_return_mine_trail(state: State, cur: Sequence[float]) -> bool:
+    return _return_trail(state, cur) is not None
 
 
 def _is_preemption(err: BaseException) -> bool:
@@ -91,7 +193,7 @@ def _probe_name(ex: Executor, pos: Sequence[int], vc=None, dim: str = "overworld
         raise
 
 
-def _reference_surface_y(state: State, dim: str) -> Optional[float]:
+def _reference_surface_y(state: State, dim: str, trail: _MineTrail | None = None) -> Optional[float]:
     memo = memo_for(state)
     anchors: list[Sequence[float]] = []
     shaft = memo.get_mine_shaft(dimension=dim)
@@ -104,8 +206,8 @@ def _reference_surface_y(state: State, dim: str) -> Optional[float]:
     spawn = memo.get_spawn(dimension=dim)
     if isinstance(spawn, (list, tuple)) and len(spawn) >= 3:
         anchors.append(spawn)
-    if MINE_TRAILS and MINE_TRAILS[-1]:
-        anchors.append(MINE_TRAILS[-1][0])
+    if trail is not None:
+        anchors.append(trail.waypoints[0])
     x, _, z = state.pos
     nearby = {block_cell(p): float(p[1]) for p in anchors
               if math.hypot(x - p[0], z - p[2]) <= _SURFACE_ANCHOR_RADIUS}
@@ -151,7 +253,7 @@ def _surface_reached(
 def is_underground_in_mine(ex: Executor, state: State) -> bool:
     """以已知避难所、矿道记录和头顶岩土区分地下矿道与地表。"""
     st = state.st if isinstance(state.st, Mapping) and state.st.get("pos") is not None else state.refresh_status(ex.client, max_age_s=0)
-    if not isinstance(st, Mapping) or (bare(st.get("dimension")).strip().lower() or "overworld") != "overworld":
+    if not isinstance(st, Mapping) or st.get("alive") is False or state.world_scope()[0] != "overworld":
         return False
     pos = st.get("pos") or state.pos
     if not isinstance(pos, (list, tuple)) or len(pos) < 3:
@@ -177,13 +279,13 @@ def is_underground_in_mine(ex: Executor, state: State) -> bool:
             (cx, cz) == (sx + depth * hx, sz + depth * hz) or [cx, cy, cz] == shaft["lowest_pos"]
         ):
             return True
-    for trail in MINE_TRAILS:
-        if trail and pos[1] < trail[0][1] and any(block_cell(pt) == (cx, cy, cz) for pt in trail):
+    for trail in _local_mine_trails(state, pos):
+        if pos[1] < trail.waypoints[0][1] and any(block_cell(pt) == (cx, cy, cz) for pt in trail.waypoints):
             return True
 
     py = float(pos[1])
     if py <= 56.0:
-        ref_y = _reference_surface_y(state, "overworld")
+        ref_y = _reference_surface_y(state, "overworld", _return_trail(state, pos))
         if ref_y is not None and py <= ref_y - 8.0:
             return True
     return _has_solid_mine_ceiling(ex, pos, natural_only=True)
@@ -477,13 +579,26 @@ def _climb_out_stairs(
     return False
 
 
-def _try_move_wp(ex: Executor, state: State, wp: Sequence[float], *, reason: str, rng: float = 2, timeout: float = 30.0) -> Generator[dict, None, tuple[bool, list[float]]]:
+def _try_move_wp(
+    ex: Executor, state: State, wp: Sequence[float], *, reason: str, rng: float = 2, timeout: float = 30.0,
+    trail: _MineTrail | None = None,
+) -> Generator[dict, None, tuple[bool, list[float]]]:
     try:
-        moved = _bounded_move_to(ex, wp, rng=rng, timeout=timeout)
+        if trail is None:
+            moved = _bounded_move_to(ex, wp, rng=rng, timeout=timeout)
+        else:
+            moved = ex.move_to(pos=list(wp), rng=rng, timeout=_TRAIL_MOVE_TIMEOUT_S, retries=0)
     except Replan as err:
-        if _is_preemption(err) or failure(err)[0] not in _ROUTE_ERRS:
+        code, _ = failure(err)
+        if _is_preemption(err) or code not in _ROUTE_ERRS:
             raise
-        yield rec("move_to", pos=list(wp), error_code=failure(err)[0], reason=reason)
+        if trail is not None and (log := _trail_log(state)) is not None and trail in log.trails:
+            now = monotonic()
+            log.cooldowns = {cell: until for cell, until in log.cooldowns.items() if until > now}
+            log.cooldowns[block_cell(trail.waypoints[0])] = now + _TRAIL_ENTRY_COOLDOWN_S
+            # 回执可能触发安全抢占，先剪枝再 yield。
+            invalidate_mine_trails(state, reason=code, trail=trail)
+        yield rec("move_to", pos=list(wp), error_code=code, reason=reason)
         return False, _cur_status(ex, state)[1]
     yield rec("move_to", moved, pos=list(wp), reason=reason)
     return True, _cur_status(ex, state)[1]
@@ -493,6 +608,8 @@ def _unseal_shaft_from_inside(
     ex: Executor, state: State, dim: str, cur: Sequence[float],
 ) -> Generator[dict, None, tuple[bool, list[float]]]:
     """若主矿井井口已被封堵，从矿道内侧靠近封堵下方并拆开封堵后再继续返程。"""
+    from .mine_shaft import unseal_shaft_entrance
+
     memo = memo_for(state)
     shaft = memo.get_mine_shaft(dimension=dim)
     if not isinstance(shaft, Mapping) or not shaft.get("sealed") or not shaft.get("seal_cells"):
@@ -525,22 +642,12 @@ def _unseal_shaft_from_inside(
     return dug > 0, _cur_status(ex, state)[1]
 
 
-def return_to_surface_from_mine(
-    ex: Executor, state: State, *, target_y: Optional[float] = None, max_climb_steps: int = 64,
+def _return_via_anchors(
+    ex: Executor, state: State, cur: list[float], dim: str, at_surface: Callable[[Sequence[float]], bool],
 ) -> Generator[dict, None, bool]:
-    """沿 `MINE_TRAILS` / `primary_mine_shaft` / 营地锚点安全返回地表，失败时尝试有界阶梯抬升。"""
-    st, cur, dim = _cur_status(ex, state)
-    if dim != "overworld":
-        return True
     memo = memo_for(state)
     vc = voxel_cache_for(state)
-    ref_y = _reference_surface_y(state, dim) if target_y is None else None
-    min_target_y = target_y - 3.0 if target_y is not None else None
     shaft_init = memo.get_mine_shaft(dimension=dim)
-    shaft_entry = shaft_init["entry"] if shaft_init is not None else None
-
-    def _at_surface(pt: Sequence[float]) -> bool:
-        return _surface_reached(ex, pt, ref_y, min_target_y=min_target_y, shaft_entry=shaft_entry)
 
     if (
         isinstance(shaft_init, Mapping)
@@ -548,6 +655,7 @@ def return_to_surface_from_mine(
         and shaft_init.get("seal_cells")
         and isinstance(shaft_init.get("entry"), (list, tuple))
         and len(shaft_init["entry"]) >= 3
+        and not _entry_cooling(state, shaft_init["entry"])
         and not vc.is_unreachable("mine_return_anchor", shaft_init["entry"], dimension=dim)
         and float(cur[1]) < float(shaft_init["entry"][1]) - 0.5
         and math.dist(cur, shaft_init["entry"]) <= 96.0
@@ -557,37 +665,10 @@ def return_to_surface_from_mine(
             entry_dest = [float(shaft_init["entry"][0]) + 0.5, float(shaft_init["entry"][1]), float(shaft_init["entry"][2]) + 0.5]
             _, cur = yield from _try_move_wp(ex, state, entry_dest, reason="return_primary_mine_shaft")
 
-    if _at_surface(cur):
+    if at_surface(cur):
         return True
 
-    # 1. 若有当前会话记录的阶梯轨迹且起点在上方，先分段原路退回井口
-    if MINE_TRAILS and MINE_TRAILS[-1] and MINE_TRAILS[-1][0][1] > cur[1] + 2.0:
-        trail = MINE_TRAILS[-1]
-        if math.dist(cur, trail[-1]) <= 24.0 and not vc.is_unreachable("mine_return_trail", trail[0], dimension=dim):
-            wps_t: list[Sequence[float]] = []
-            last_wp = list(cur)
-            for idx in range(len(trail) - 1, -1, -1):
-                pt = trail[idx]
-                if idx == 0 or (idx == len(trail) - 1 and math.dist(cur, pt) > 2.5) or math.dist(last_wp, pt) >= 8.0:
-                    wps_t.append(pt); last_wp = list(pt)
-            for wp in wps_t:
-                ok, cur = yield from _try_move_wp(ex, state, wp, reason="return_mine_trail")
-                if not ok:
-                    shaft_now = memo.get_mine_shaft(dimension=dim)
-                    if isinstance(shaft_now, Mapping) and shaft_now.get("sealed") and shaft_now.get("seal_cells"):
-                        unsealed_t, cur = yield from _unseal_shaft_from_inside(ex, state, dim, cur)
-                        if unsealed_t:
-                            ok, cur = yield from _try_move_wp(ex, state, wp, reason="return_mine_trail")
-                    if not ok:
-                        break
-                if _at_surface(cur):
-                    if MINE_TRAILS and MINE_TRAILS[-1] is trail:
-                        MINE_TRAILS.pop()
-                    return True
-            if math.dist(cur, trail[0]) > 3.0:
-                vc.mark_unreachable("mine_return_trail", trail[0], dimension=dim)
-
-    # 2. 沿持久化 primary_mine_shaft 井口与营地/出生点锚点返回地表
+    # 没有可用轨迹时，仍沿持久化矿井、营地或出生点锚点返表。
     anchors: list[tuple[str, list[float]]] = []
     shaft = memo.get_mine_shaft(dimension=dim)
     if isinstance(shaft, Mapping) and isinstance(shaft.get("entry"), (list, tuple)) and len(shaft["entry"]) >= 3:
@@ -608,6 +689,7 @@ def return_to_surface_from_mine(
         if (
             acell in seen_anchors or float(anchor[1]) <= float(cur[1]) + 2.0
             or math.dist(cur, anchor) > 96.0 or vc.is_unreachable("mine_return_anchor", acell, dimension=dim)
+            or _entry_cooling(state, anchor)
         ):
             continue
         seen_anchors.add(acell)
@@ -615,7 +697,7 @@ def return_to_surface_from_mine(
         for idx, wp in enumerate(wps):
             ok, cur = yield from _try_move_wp(ex, state, wp, reason=f"return_{label}")
             if ok:
-                if _at_surface(cur):
+                if at_surface(cur):
                     return True
                 continue
             if label == "primary_mine_shaft":
@@ -624,19 +706,78 @@ def return_to_surface_from_mine(
                     unsealed_a, cur = yield from _unseal_shaft_from_inside(ex, state, dim, cur)
                     if unsealed_a:
                         ok_retry, cur = yield from _try_move_wp(ex, state, wps[-1], reason=f"return_{label}_direct")
-                        if ok_retry and _at_surface(cur):
+                        if ok_retry and at_surface(cur):
                             return True
             if idx < len(wps) - 1 and math.dist(cur, anchor) <= 64.0:
                 ok2, cur = yield from _try_move_wp(ex, state, wps[-1], reason=f"return_{label}_direct")
-                if ok2 and _at_surface(cur):
+                if ok2 and at_surface(cur):
                     return True
             break
         # 只冷却未到达的锚点；到达较低锚点但未满足返表高度不等于寻路失败。
         if math.dist(cur, anchor) > 3.0:
             vc.mark_unreachable("mine_return_anchor", acell, dimension=dim)
+    return False
+
+
+def return_to_surface_from_mine(
+    ex: Executor, state: State, *, target_y: Optional[float] = None, max_climb_steps: int = 64,
+) -> Generator[dict, None, bool]:
+    """回溯有效矿道，首败后直走局部阶梯。"""
+    st, cur, dim = _cur_status(ex, state)
+    scope = state.world_scope()
+    trail = _return_trail(state, cur)
+    if st.get("alive") is False:
+        return False
+    if dim != "overworld":
+        return True
+    ref_y = _reference_surface_y(state, dim, trail) if target_y is None else None
+    min_target_y = target_y - 3.0 if target_y is not None else None
+    shaft = memo_for(state).get_mine_shaft(dimension=dim)
+    shaft_entry = shaft["entry"] if shaft is not None else None
+
+    def _at_surface(pt: Sequence[float]) -> bool:
+        return _surface_reached(ex, pt, ref_y, min_target_y=min_target_y, shaft_entry=shaft_entry)
+
+    trail_failed = False
+    if trail is not None:
+        if _at_surface(cur):
+            return True
+        wps = trail.waypoints
+        last_idx = len(wps) - 1
+        for idx in range(last_idx, -1, -1):
+            wp = wps[idx]
+            if not _local_waypoint(cur, wp):
+                invalidate_mine_trails(state, reason="trail_hop_out_of_range", trail=trail)
+                trail_failed = True
+                break
+            if idx > 0 and math.dist(cur, wp) <= (2.5 if idx == last_idx else 8.0):
+                # 只有跳过后下一跳仍在就地范围内，才能省掉近邻航点。
+                if _local_waypoint(cur, wps[idx - 1]):
+                    continue
+            ok, cur = yield from _try_move_wp(ex, state, wp, reason="return_mine_trail", trail=trail)
+            if state.world_scope() != scope or state.st.get("alive") is False:
+                _trail_log(state)
+                return False
+            if not ok:
+                trail_failed = True
+                break
+            if _at_surface(cur):
+                invalidate_mine_trails(state, reason="returned_to_surface", trail=trail)
+                return True
+
+    if trail_failed:
+        if target_y is None:
+            ref_y = _reference_surface_y(state, dim)
+        # 失败也可能有位移；已到地面或位于封闭避难所时不再开挖。
+        if _at_surface(cur):
+            return True
+        if state.is_in_sealed_shelter():
+            return False
+    elif (yield from _return_via_anchors(ex, state, cur, dim, _at_surface)):
+        return True
 
     # 3. 若既有矿道不可通行且仍处地下，尝试安全向上开凿有界阶梯。
-    if max_climb_steps > 0 and is_underground_in_mine(ex, state):
+    if max_climb_steps > 0 and (trail_failed or is_underground_in_mine(ex, state)):
         if (yield from _climb_out_stairs(
             ex,
             state,

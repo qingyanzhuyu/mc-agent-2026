@@ -10,13 +10,14 @@ from unittest.mock import patch
 from mcagent.client import ApiError
 from mcagent.loop import CampaignPlanner, RulePlanner
 from mcagent.loop.goals import GOAL_MAP
-from mcagent.loop.starter_skills import MINE_TRAILS, ScoutIsland, reset_world_memo
+from mcagent.loop.starter_skills import ScoutIsland, reset_world_memo
 from mcagent.runtime import EnvBlocked, Replan
 from mcagent.skills import REGISTRY
 from mcagent.skills import base as skill_base
 from mcagent.skills.iron import SmeltIron, reset_iron_memo
 from mcagent.skills.iron_gear import CraftIronGear
 from mcagent.skills.iron_lava import FillLavaBucket
+from mcagent.skills.mine_return import MINE_TRAILS
 from mcagent.skills.mine_shaft import column_has_water, horizontal_step, safe_horizontal_cell
 from mcagent.skills.mining import MineStepUnsafe, mine_step, safe_mine_column
 from mcagent.skills.scripted_world import ScriptedWorld
@@ -758,7 +759,7 @@ class SmeltIronTests(unittest.TestCase):
             drive(SmeltIron(count=1), ex, state)
         self.assertEqual(len(rejected), len(deep_ores))
         self.assertEqual(int(state.pos[1]), 62)
-        self.assertEqual(len(MINE_TRAILS), 1)
+        self.assertEqual(len(MINE_TRAILS[state].trails), 1)
 
         # 同一区块再次进入 SmeltIron：不再对已知死洞的 3 个铁矿重复发 move_to。
         rejected.clear()

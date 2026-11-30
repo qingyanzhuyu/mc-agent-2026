@@ -156,6 +156,9 @@ class State:
         self.last_seq: int = 0
         self.events: deque = deque(maxlen=400)
         self.deaths: deque = deque(maxlen=20)  # 本机 monotonic 秒时间戳，免疫客户端/服务端时钟差
+        self.death_epoch = 0  # 单调计数，不随近期死亡队列滚动。
+        self._dimension_epoch = 0
+        self._world_dimension = ""
         self.inventory: dict = {}
         self.safe_mode_until: float = 0.0
         self._status_booted: bool = False
@@ -202,12 +205,25 @@ class State:
             return False
 
         self.deaths.append(ts)
+        self.death_epoch += 1
         self.sealed_shelter = None
         self._invalidate_support()
         self._wake_safety()
         if self.deaths_in(60) >= 2:
             self.safe_mode_until = max(self.safe_mode_until, now_mono + self.SAFE_COOLDOWN_S)
         return True
+
+    def _observe_dimension(self, value: object) -> None:
+        dim = str(value or "").strip().lower().removeprefix("minecraft:")
+        if dim and dim != self._world_dimension:
+            if self._world_dimension:
+                self._dimension_epoch += 1
+            self._world_dimension = dim
+
+    @_locked
+    def world_scope(self) -> tuple[str, int, int]:
+        """维度、死亡计数、切维计数；切回原维度也改变 scope。"""
+        return self._world_dimension or "overworld", self.death_epoch, self._dimension_epoch
 
     # ---- 更新
     def _update_support_site(self) -> None:
@@ -247,6 +263,7 @@ class State:
         prev_hp = self.st.get("health", 20)
         if _move_coordinate(hp) and _move_coordinate(prev_hp) and hp < prev_hp:
             self._wake_safety()
+        self._observe_dimension(st.get("dimension"))
         self.st = copy.deepcopy(st)
         self._update_support_site()
         self.status_at = time.monotonic()
@@ -295,6 +312,8 @@ class State:
     def patch_action(self, result: dict, *, action: str = "") -> None:
         # 动作返回只更新已知字段，不能把整份旧 status 冒充为新鲜状态。
         self._status_generation += 1
+        if isinstance(transition := result.get("dimension_changed"), dict):
+            self._observe_dimension(transition.get("to"))
         for key in ("pos", "health", "food"):
             # 规范 §4.3：place.pos 是方块坐标；§4.12 的 dismount.pos 才是玩家坐标。
             if key == "pos" and action == "place":

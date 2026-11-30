@@ -5,7 +5,6 @@ from mcagent.client import ApiError
 from mcagent.runtime import EnvBlocked, Replan
 from mcagent.skills import make
 from mcagent.skills.diamond import CraftDiamondGear, MineDiamond
-from mcagent.skills.items import MINE_TRAILS
 from mcagent.skills.scripted_world import ScriptedWorld
 from mcagent.skills.testing import drive
 from mcagent.skills.world_memo import memo_for
@@ -91,11 +90,6 @@ def _take(world, *, target, ops, **kwargs):
 
 
 class DiamondTests(unittest.TestCase):
-    def setUp(self):
-        trails = MINE_TRAILS[:]
-        MINE_TRAILS.clear()
-        self.addCleanup(lambda: MINE_TRAILS.__setitem__(slice(None), trails))
-
     def test_registered_compatible_arguments_and_offline(self):
         self.assertEqual(make("mine_diamond", {"count": 4}).args["count"], 4)
         self.assertEqual(make("craft_diamond_gear", {"item": "diamond_pickaxe"}).verified, "live")

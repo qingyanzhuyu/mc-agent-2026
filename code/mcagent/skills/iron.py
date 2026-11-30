@@ -17,7 +17,8 @@ from .furnace_lease import (
     EXTENDED_FUEL_BURNS, IRON_LEASE_PICKUP_LEAD_S, FurnaceLease, SMELTING_STATIONS,
     checked_smelting_station, collect_leased, lease_book_for, load_and_lease, smelt_seconds_per_item,
 )
-from .items import AIR, NAV_FAIL_CODES, STONE_OR_BETTER_PICKS, bare, best_pickaxe, block_name, record_mine_trail
+from .items import AIR, NAV_FAIL_CODES, STONE_OR_BETTER_PICKS, bare, best_pickaxe, block_name
+from .mine_return import record_mine_trail
 from .mine_shaft import (
     branch_mine_level, column_has_water, navigate_to_shaft, plug_or_detour_water,
 )
@@ -694,6 +695,7 @@ class SmeltIron(Skill):
         else:
             heading = self._initial_heading(start, excluded)
         waypoints: list[list[float]] = [[start[0] + 0.5, float(start_y), start[2] + 0.5]]
+        trail_scope = state.world_scope()
 
         def observe_step(status: dict) -> list | None:
             candidates = self._ore_candidates(
@@ -846,7 +848,7 @@ class SmeltIron(Skill):
                     )
         finally:
             if completed_steps > 0:
-                record_mine_trail(waypoints)
+                record_mine_trail(state, waypoints, scope=trail_scope)
 
         cur_end = tuple(map(math.floor, (state.refresh_status(ex.client, max_age_s=0).get("pos") or state.pos)))
         if not water_blocked and cur_end[1] <= SHALLOW_IRON_Y:

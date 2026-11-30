@@ -21,8 +21,11 @@ from ..skills import nav
 from ..skills.batch_dig import DIG_TARGET_ERRORS, FAST_DIG_REACH, batch_dig_and_collect
 from ..skills.base import Param, Skill, failure, rec
 from ..skills.furnace_lease import has_active_furnace_lease
-from ..skills.items import AIR, MINE_TRAILS, NAV_FAIL_CODES, STONE_OR_BETTER_PICKS, bare, best_axe, best_pickaxe, is_clear_space, pick_placeable, total_placeable
-from ..skills.mine_return import is_underground_in_mine, prepare_crafting_table_spot, return_to_surface_from_mine
+from ..skills.items import AIR, NAV_FAIL_CODES, STONE_OR_BETTER_PICKS, bare, best_axe, best_pickaxe, is_clear_space, pick_placeable, total_placeable
+from ..skills.mine_return import (
+    has_return_mine_trail, invalidate_mine_trails, is_underground_in_mine,
+    prepare_crafting_table_spot, record_mine_trail, return_to_surface_from_mine,
+)
 from ..skills.mining import MiningToolUnavailable, prepare_mining_pick
 from ..skills.night_shelter import is_night_shelter_window, safe_for_night_work, shelter_at_stance
 from ..skills.ore_ledger import mine_reachable_ores_and_record, ore_category
@@ -92,7 +95,7 @@ def reset_world_memo() -> None:
     KNOWN_TABLES.clear()
     RECENT_RECOVERY_LANDINGS.clear()
     reset_all_world_memos()
-    MINE_TRAILS.clear()
+    invalidate_mine_trails(reason="reset_world_memo")
     try:
         from ..skills.voxel_cache import reset_all_voxel_caches
         reset_all_voxel_caches()
@@ -2266,9 +2269,7 @@ class CraftGear(Skill):
         elif (
             not night_starter
             and valid_tables
-            and MINE_TRAILS
-            and math.dist(cur_pos_now, MINE_TRAILS[-1][-1]) <= 16.0
-            and MINE_TRAILS[-1][0][1] > cur_pos_now[1] + 2.0
+            and has_return_mine_trail(state, cur_pos_now)
             and any(tb["pos"][1] > cur_pos_now[1] + 2.0 for tb in valid_tables)
         ):
             yield from return_to_surface_from_mine(ex, state)
@@ -2543,6 +2544,7 @@ class MineStone(Skill):
         if self.args["night_start"]:
             yield from self._mine_nearby_at_night(ex, state, st, cur)
             return
+        trail_scope = state.world_scope()
         yield from self._prepare_pickaxe(ex, state)
 
         start_cobble, want, memo, vc = total_cobble(state), int(self.args["count"]), memo_for(state), _voxel_cache(state)
@@ -2718,13 +2720,17 @@ class MineStone(Skill):
                             raise Replan("阶梯净空发生变化，停止进入并重新观察")
                         try:
                             step_dest = [sx + 0.5, float(sy), sz + 0.5]
-                            yield rec("move_to", _bounded_move_to(ex, step_dest, rng=1, timeout=30.0), pos=step_dest)
-                            entry_pt = (ox + 0.5, float(ofy), oz + 0.5)
-                            step_pt = (sx + 0.5, float(sy), sz + 0.5)
-                            if MINE_TRAILS and math.dist(MINE_TRAILS[-1][-1], entry_pt) <= 6.0:
-                                MINE_TRAILS[-1].append(step_pt)
-                            else:
-                                MINE_TRAILS.append([entry_pt, step_pt])
+                            prev_cell = (sx - dx, sy + 1, sz - dz)
+                            start_cell = tuple(map(math.floor, state.pos))
+                            moved = _bounded_move_to(ex, step_dest, rng=1, timeout=30.0)
+                            landed = moved.get("pos") or state.pos
+                            if start_cell == prev_cell and tuple(map(math.floor, landed)) == (sx, sy, sz):
+                                px, py, pz = prev_cell
+                                record_mine_trail(
+                                    state, ((px + 0.5, float(py), pz + 0.5), step_dest),
+                                    scope=trail_scope, extend=True,
+                                )
+                            yield rec("move_to", moved, pos=step_dest)
                             if memo.get_mine_shaft(dimension=dim) is None:
                                 memo.set_mine_shaft(
                                     (ox, ofy, oz), dimension=dim, lowest_y=sy, lowest_pos=(sx, sy, sz), heading=(dx, dz),

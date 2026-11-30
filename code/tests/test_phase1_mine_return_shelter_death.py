@@ -16,11 +16,12 @@ from mcagent.runtime import EnvBlocked, Executor, Replan, State
 from mcagent.skills.base import Skill
 from mcagent.skills.furnace_lease import lease_book_for
 from mcagent.skills.iron_gear import CraftIronGear
-from mcagent.skills.items import MINE_TRAILS, bare
+from mcagent.skills.items import bare
 from mcagent.skills.mine_return import (
     _climb_out_stairs,
     _has_solid_mine_ceiling,
     is_underground_in_mine,
+    record_mine_trail,
     return_to_surface_from_mine,
 )
 from mcagent.skills.recipes import craft_recipe
@@ -158,13 +159,11 @@ class Phase1MineReturnShelterDeathTests(unittest.TestCase):
         reset_world_memo()
         reset_all_world_memos()
         reset_all_voxel_caches()
-        MINE_TRAILS.clear()
 
     def tearDown(self) -> None:
         reset_world_memo()
         reset_all_world_memos()
         reset_all_voxel_caches()
-        MINE_TRAILS.clear()
 
     def test_craft_iron_gear_underground_crafts_temp_table_in_place_when_wood_available(self) -> None:
         blocks = {(x, 33, z): "stone" for x in range(-2, 3) for z in range(-2, 3)}
@@ -445,7 +444,7 @@ class Phase1MineReturnShelterDeathTests(unittest.TestCase):
                 if record == "shaft":
                     memo_for(state).set_mine_shaft([0, 64, 0], lowest_y=54, lowest_pos=[10, 54, 0])
                 else:
-                    MINE_TRAILS.append([(0.5, 64.0, 0.5), (5.5, 59.0, 0.5)])
+                    record_mine_trail(state, [(0.5, 64.0, 0.5), (5.5, 59.0, 0.5)], scope=state.world_scope())
                 self.assertTrue(is_underground_in_mine(ex, state))
                 for pos in ([10.5, 59.0, 0.5], [0.5, 64.0, 0.5]):
                     world.st["pos"] = pos

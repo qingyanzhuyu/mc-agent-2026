@@ -1,6 +1,5 @@
 """Offline regressions for lost tools and misleading surface heights on mine return."""
 import unittest
-from unittest.mock import patch
 
 from mcagent.runtime import EnvBlocked
 from mcagent.skills import mine_return
@@ -56,9 +55,6 @@ def _run(flow, ex, state):
 
 
 class MineReturnNoHandRockTests(unittest.TestCase):
-    def setUp(self):
-        self.trails = self.enterContext(patch.object(mine_return, "MINE_TRAILS", []))
-
     def test_crafts_and_equips_a_pick_before_excavating_stone(self):
         for pick, items in (
             ("stone_pickaxe", {"oak_log": 2, "cobblestone": 3}),
@@ -137,12 +133,13 @@ class MineReturnNoHandRockTests(unittest.TestCase):
         memo = memo_for(state)
         memo.set_spawn([0, 62, 0])
         memo.set_camp([1, 63, 0], crafting_table=[2, 63, 0])
-        self.trails.append([(5, 105, 0), (0, 59, 0)])
-        self.assertEqual(mine_return._reference_surface_y(state, "overworld"), 63)
+        mine_return.record_mine_trail(state, [(5, 105, 0), (0, 59, 0)], scope=state.world_scope())
+        trail = mine_return._return_trail(state, state.pos)
+        self.assertEqual(mine_return._reference_surface_y(state, "overworld", trail), 63)
         memo.set_spawn([150, 85, 0], overwrite=True)
-        self.assertEqual(mine_return._reference_surface_y(state, "overworld"), 63)
+        self.assertEqual(mine_return._reference_surface_y(state, "overworld", trail), 63)
         memo.set_mine_shaft([0, 58, 0])
-        self.assertEqual(mine_return._reference_surface_y(state, "overworld"), 58)
+        self.assertEqual(mine_return._reference_surface_y(state, "overworld", trail), 58)
 
     def test_open_sky_at_y60_stops_climbing_even_with_high_reference(self):
         world = _ReturnWorld(_step_blocks("dirt"), {})

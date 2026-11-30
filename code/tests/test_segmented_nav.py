@@ -7,6 +7,7 @@ from mcagent.client import ApiError
 from mcagent.runtime import EnvBlocked, Replan
 from mcagent.skills import nav
 from mcagent.skills.iron import SmeltIron
+from mcagent.skills.mine_return import record_mine_trail
 from mcagent.skills.mine_shaft import navigate_to_shaft
 from mcagent.skills.mining import mine_step
 from mcagent.skills.sightline import block_cell
@@ -142,8 +143,9 @@ class SegmentedNavTests(unittest.TestCase):
                 ex, state = world.session()
                 memo_for(state).set_mine_shaft(trail[0], lowest_y=50, lowest_pos=trail[-1], heading=(1, 0))
                 records = [trail[:7], trail[7:]] if gap else [trail[:7], trail[6:]]
-                with patch('mcagent.skills.mine_shaft.MINE_TRAILS', records):
-                    drive(navigate_to_shaft(ex, state, target_y=50), ex)
+                for record in records:
+                    record_mine_trail(state, record, scope=state.world_scope())
+                drive(navigate_to_shaft(ex, state, target_y=50), ex)
                 cells = [block_cell(hop[1]) for hop in world.hops]
                 self.assertLess(cells.index(trail[0]), cells.index(trail[6]))
                 self.assertEqual(block_cell(state.pos), trail[6] if gap else trail[-1])

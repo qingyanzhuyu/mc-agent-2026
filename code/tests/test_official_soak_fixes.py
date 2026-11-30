@@ -29,7 +29,7 @@ from mcagent.planner.llm import LLMClient
 from mcagent.runtime import EnvBlocked, Executor, Replan, State
 from mcagent.skills import base as skill_base
 from mcagent.skills.base import Param, Skill, rec
-from mcagent.skills.items import MINE_TRAILS
+from mcagent.skills.mine_return import MINE_TRAILS, record_mine_trail
 from mcagent.skills.testing import drive
 from mcagent.skills.world_memo import memo_for, reset_all_world_memos as reset_world_memo
 from tests.test_loop_soak import RichGridWorld as GridWorld
@@ -184,7 +184,7 @@ class CraftGearReuseTableTests(unittest.TestCase):
         )
         ex, state = world.session()
         memo_for(state).record_station("crafting_table", [10, 64, 0], dimension="overworld")
-        MINE_TRAILS.append([(0.5, 64.0, 0.5), (0.5, 59.0, 0.5)])
+        record_mine_trail(state, [(0.5, 64.0, 0.5), (0.5, 59.0, 0.5)], scope=state.world_scope())
 
         orig_craft = world.craft
         def craft_furnace(item, count=1, **kw):
@@ -226,7 +226,7 @@ class CraftGearReuseTableTests(unittest.TestCase):
             drive(sk, ex, state, max_steps=6)
         except Replan:
             pass
-        self.assertTrue(len(MINE_TRAILS) >= 1 and len(MINE_TRAILS[-1]) >= 2, f"MineStone 未记录阶梯轨迹: {MINE_TRAILS}")
+        self.assertGreaterEqual(len(MINE_TRAILS[state].trails[-1].waypoints), 2)
 
 
 class ScoutIslandUndergroundEscapeTests(unittest.TestCase):

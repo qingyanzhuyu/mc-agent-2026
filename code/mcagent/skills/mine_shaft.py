@@ -11,7 +11,8 @@ from typing import Any
 
 from ..runtime import EnvBlocked, Executor, Replan, State
 from .base import failure, rec
-from .items import AIR, MINE_TRAILS, STONE_OR_BETTER_PICKS, bare, best_pickaxe, block_name, pick_placeable
+from .items import AIR, STONE_OR_BETTER_PICKS, bare, best_pickaxe, block_name, pick_placeable
+from .mine_return import recorded_mine_waypoints
 from .mining import SOLID_SUPPORT, MineStepUnsafe, prepare_mining_pick, safe_mine_column, under_feet
 from .nav import NavRouteBlocked, move_segmented
 from .ore_ledger import (
@@ -102,10 +103,10 @@ def resolve_shaft_entry(
     return memo.set_mine_shaft(anchor, dimension=dimension, lowest_y=anchor[1], lowest_pos=anchor, heading=default_heading)
 
 
-def _shaft_route(entry: Cell, low: Cell, target_y: int) -> list[Cell]:
+def _shaft_route(state: State, entry: Cell, low: Cell, target_y: int) -> list[Cell]:
     """Join recent trail fragments only at matching observed cells."""
     links: dict[Cell, Cell] = {}
-    for trail in MINE_TRAILS:
+    for trail in recorded_mine_waypoints(state):
         cells = [block_cell(pos) for pos in trail]
         for start, end in zip(cells, cells[1:]):
             if start != end and 0 <= start[1] - end[1] <= 6 and math.dist(start, end) <= 8:
@@ -131,11 +132,11 @@ def navigate_to_shaft(
     shaft = resolve_shaft_entry(ex, state, dimension=dimension, max_camp_dist=max_dist)
     entry = block_cell(shaft["entry"])
     low = block_cell(shaft["lowest_pos"])
-    route = _shaft_route(entry, low, target_y)
+    route = _shaft_route(state, entry, low, target_y)
     if len(route) == 1 and low != entry:
         # A camp marker may describe the floor; trail cells describe feet.
         above = (entry[0], entry[1] + 1, entry[2])
-        foot_route = _shaft_route(above, low, target_y)
+        foot_route = _shaft_route(state, above, low, target_y)
         if len(foot_route) > 1:
             route = foot_route
     anchor = entry

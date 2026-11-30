@@ -41,8 +41,7 @@ class IronStairScanTests(unittest.TestCase):
         def run():
             found.extend((yield from SmeltIron()._prospect(ex, state, set(), in_reach_only=False)))
 
-        with patch("mcagent.skills.items.MINE_TRAILS", []):
-            drive(run(), ex)
+        drive(run(), ex)
         return found
 
     def test_wide_scans_every_four_landings_even_when_entering_iron_band(self):

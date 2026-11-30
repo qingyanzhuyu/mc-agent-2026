@@ -11,7 +11,8 @@ from .diamond_site import (
     _dry_name, _in_reach, _nearby, _safe_excavation, _safe_status, _standing,
 )
 from .field import equip_item, mine_block_batch, place_block, scan_blocks
-from .items import AIR, NAV_FAIL_CODES, PICKAXE_ORDER, PLACEABLE_BLOCKS, bare, record_mine_trail
+from .items import AIR, NAV_FAIL_CODES, PICKAXE_ORDER, PLACEABLE_BLOCKS, bare
+from .mine_return import record_mine_trail
 from .mine_shaft import (
     DIAMOND_LAYER_Y, branch_mine_level, column_has_water,
     navigate_to_shaft, plug_or_detour_water,
@@ -389,6 +390,7 @@ class MineDiamond(Skill):
             raise
         path = [_cell(start["pos"])]
         waypoints = [start["pos"]]
+        trail_scope = state.world_scope()
         tried_ores = set()
         tried_bonus: set = set()
         bonus_mined = 0
@@ -689,7 +691,7 @@ class MineDiamond(Skill):
                 yield self._partial(initial, collected, goal_qty)
             raise
         finally:
-            record_mine_trail(waypoints)
+            record_mine_trail(state, waypoints, scope=trail_scope)
 
         collected = state.count("diamond")
         if collected:

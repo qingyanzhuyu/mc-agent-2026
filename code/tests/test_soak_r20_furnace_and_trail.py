@@ -7,8 +7,7 @@ import unittest
 from mcagent.loop.goals import GOAL_MAP, is_prereq_satisfied
 from mcagent.runtime import EnvBlocked, RuntimeConfig, State
 from mcagent.skills.furnace_lease import lease_book_for, reset_all_furnace_leases
-from mcagent.skills.items import MINE_TRAILS
-from mcagent.skills.mine_return import _climb_out_stairs, return_to_surface_from_mine
+from mcagent.skills.mine_return import _climb_out_stairs, record_mine_trail, return_to_surface_from_mine
 from mcagent.skills.testing import GridWorld, drive
 from mcagent.skills.world_memo import memo_for, reset_all_world_memos
 
@@ -66,12 +65,10 @@ class TestRun20FurnaceAndTrail(unittest.TestCase):
     def setUp(self):
         reset_all_world_memos()
         reset_all_furnace_leases()
-        MINE_TRAILS.clear()
 
     def tearDown(self):
         reset_all_world_memos()
         reset_all_furnace_leases()
-        MINE_TRAILS.clear()
 
     def test_prep_furnace_prereq_satisfied_by_nearby_placed_furnace_or_active_lease(self):
         spec = GOAL_MAP["prep_furnace"]
@@ -106,9 +103,9 @@ class TestRun20FurnaceAndTrail(unittest.TestCase):
     def test_return_mine_trail_visits_trail_end_first_when_offset_in_side_cave(self):
         # Trail goes from surface Y=64 down to Y=4; bot stepped 9m aside to [-44.5, -3, 97.5]
         trail = [[float(-41.5), float(64 - i * 4), float(88.5)] for i in range(16)]  # Y=64 .. Y=4
-        MINE_TRAILS.append(trail)
         w = _TrailWorld(pos=[-44.5, -3.0, 97.5], max_move_dist=13.0)
         ex, st = w.session()
+        record_mine_trail(st, trail, scope=st.world_scope())
         ok, _ = _drive(return_to_surface_from_mine(ex, st, target_y=64.0, max_climb_steps=0))
         self.assertTrue(ok, f"expected return via trail, targets={w.move_targets}")
         self.assertEqual(w.move_targets[0], trail[-1], f"expected first move to trail[-1], got {w.move_targets[0]}")
