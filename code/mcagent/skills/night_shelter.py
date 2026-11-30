@@ -824,13 +824,16 @@ class NightShelter(Skill):
     @staticmethod
     def _dig_at(ex: "Executor", state: "State", cell: tuple[int, int, int], *, collect: bool, dim: str):
         try:
-            res = ex.dig(list(cell), collect=collect, stop_on=("death",))
+            res = ex.dig(list(cell), collect=collect, stop_on=("hurt", "death"))
         except Replan as exc:
             if failure(exc)[0] == "protected_region":
                 record_protected_cell(cell, memo_for(state), dim)
             raise
         voxel_cache_for(state).invalidate(cell, dimension=dim)
         yield rec("dig", res, pos=list(cell), collect=collect)
+        if (cause := res.get("interrupted_by")) in ("hurt", "death"):
+            # §4: partial success still carries a safety interrupt for the main loop.
+            raise Replan(f"避难所挖掘中断：{cause}") from ApiError("interrupted", extra=res)
         if collect:
             state.refresh_inventory(ex.client)
 

@@ -264,6 +264,35 @@ class NightShelterSkillTests(unittest.TestCase):
         self.assertEqual(REGISTRY["night_shelter"].verified, "live")
         self.assertEqual(contract_errors(NightShelter), [])
 
+    def test_hurt_during_first_dig_replans_without_deepening_or_sealing(self) -> None:
+        for partial in (False, True):
+            with self.subTest(partial=partial):
+                w = _ShelterGridWorld(blocks=_flat_terrain(), items={"dirt": 4})
+                w.st.update(health=5.8, nearest_hostile={"name": "spider", "dist": 18.2})
+                ex, state = w.session()
+                original_dig = w.dig
+                after_hit = {"health": 2.8, "nearest_hostile": {"name": "spider", "dist": 1.5}}
+
+                def hit_during_dig(pos, collect=True, *, stop_on=None):
+                    self.assertEqual(stop_on, ("hurt", "death"))
+                    w.st.update(after_hit)
+                    if not partial:
+                        raise ApiError("interrupted", extra={**after_hit, "cause": "hurt"})
+                    result = original_dig(pos, collect=collect, stop_on=stop_on)
+                    return {**result, "interrupted_by": "hurt"}
+
+                with patch.object(w, "dig", side_effect=hit_during_dig), self.assertRaises(Replan) as raised:
+                    drive(NightShelter(max_wait_s=5, poll_interval_s=0.0), ex, state)
+
+                code, extra = skill_base.failure(raised.exception)
+                self.assertEqual(code, "interrupted")
+                self.assertEqual(extra.get("cause", extra.get("interrupted_by")), "hurt")
+                if not partial:
+                    self.assertEqual(extra["nearest_hostile"], after_hit["nearest_hostile"])
+                self.assertEqual(ex.acts, ["dig"])
+                self.assertEqual(w.blocks.get((0, 63, 0)), None if partial else "grass_block")
+                self.assertIsNone(state.get_sealed_shelter())
+
     def test_dig3_fill1_full_cycle_and_lazy_batch_budget(self) -> None:
         # 挖三填一完整闭环：预检 -> 下挖 3 格 -> 封顶 y-1 -> 洞内等待 -> 天亮拆顶并沿阶梯安全出坑
         w = _ShelterGridWorld(
