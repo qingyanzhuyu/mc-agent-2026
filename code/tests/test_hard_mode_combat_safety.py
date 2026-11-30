@@ -590,13 +590,16 @@ class TestHardModeSafetyAndEating(unittest.TestCase):
         state = State(dataclasses.replace(RuntimeConfig(), stop_cooldown_s=10))
         ex = Executor(client, state, log=lambda *_: None)
         mon = SafetyMonitor(client, state, ex)
+        mon.tick(force_status=True)
+        mon.tick(force_status=True)
+        self.assertEqual(mon.next_interval(), state.config.poll_safe_s)
 
         # food=5（<=food_warn=6）：进入高速风险轮询，发布 soft eat
         client.st["food"] = 5
         state.set_inventory({"items": [{"name": "bread", "count": 2, "slot": 0}]})
         state.status_at = float("-inf")
         mon.tick()
-        self.assertEqual(mon.next_interval(), 0.2)
+        self.assertEqual(mon.next_interval(), state.config.poll_risk_s)
         self.assertEqual(client.stops, 0)
         self.assertEqual(state.safety_intent["kind"], "eat")
         self.assertEqual(state.safety_intent["severity"], "soft")

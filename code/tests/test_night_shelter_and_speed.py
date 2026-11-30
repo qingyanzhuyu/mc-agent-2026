@@ -9,7 +9,7 @@ from unittest.mock import patch
 from mcagent.client import ApiError, Client, Config
 from mcagent.loop.engine import _roadside_structure_blocks
 from mcagent.loop.policy import CampaignPlanner, RulePlanner
-from mcagent.runtime import EnvBlocked, Executor, Replan, RuntimeConfig, Safety, SafetyMonitor, State, _EarlyMoveStall
+from mcagent.runtime import EnvBlocked, Executor, Replan, RuntimeConfig, Safety, State, _EarlyMoveStall
 from mcagent.skills import REGISTRY, contract_errors
 from mcagent.skills import base as skill_base
 from mcagent.skills.field import scan_blocks
@@ -821,12 +821,6 @@ class HighRttThroughputTests(unittest.TestCase):
         c._record_rtt("get_block", 0.9)
         self.assertGreaterEqual(c.smoothed_rtt_s, 0.85)
         self.assertGreaterEqual(c._effective_block_cache_ttl(), 5.0)
-
-        # 验证高 RTT 时 SafetyMonitor 自动放宽轮询退避
-        st = State()
-        st.set_status({"ready": True, "alive": True, "health": 20, "food": 20, "is_day": True, "time_of_day": 6000})
-        mon = SafetyMonitor(c, st, Executor(c, st), continuous=True)
-        self.assertGreaterEqual(mon._continuous_wait_s(), 0.8)
 
     def test_roadside_structure_blocks_excludes_invalid_glow_berries(self) -> None:
         blocks = _roadside_structure_blocks("overworld")

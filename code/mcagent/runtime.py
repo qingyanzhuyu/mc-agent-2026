@@ -68,8 +68,8 @@ class Fatal(Exception):
 class RuntimeConfig:
     # 临时工程值，必须用官方 C1/寻路证据标定；不代表已验证的生存阈值。
     poll_safe_s: float = 0.8
-    poll_risk_s: float = 0.2
-    observer_min_interval_s: float = 0.05
+    poll_risk_s: float = 0.25
+    observer_min_interval_s: float = 0.15
     status_ttl_s: float = 0.2
     stop_cooldown_s: float = 10.0
     hp_crit: float = 8.0
@@ -117,6 +117,15 @@ def _locked(method):
     return call
 
 
+_SUPPORT_CACHE_TTL_S = 1.5
+_ACTIVE_RISK_ACTIONS = frozenset({"move_to", "control", "attack", "shoot", "dismount"})
+
+
+def _edit_near_support(target: tuple, under: tuple) -> bool:
+    # Include neighboring collision cells and server-selected targets.
+    return not target or all(abs(a - b) <= 1 for a, b in zip(target, under))
+
+
 # ---------------------------------------------------------------- 状态
 class State:
     #: 触发接近死亡循环（60s 内 ≥2 死）后的强制避险冷却时长（秒，留 5s 缓冲防窗口边界抖动）
@@ -139,6 +148,10 @@ class State:
         self.active_escape_intent: Optional[str] = None
         self.risk_context = {"near_water": False, "near_void": False, "void_guard": False}
         self.support: dict = {}
+        self._support_site: tuple | None = None
+        self._support_revision = 0
+        self._support_edit: tuple | None = None  # () means an unknown target.
+        self._safety_wake = threading.Event()
         self.st: dict = {}
         self.last_seq: int = 0
         self.events: deque = deque(maxlen=400)
@@ -190,16 +203,52 @@ class State:
 
         self.deaths.append(ts)
         self.sealed_shelter = None
+        self._invalidate_support()
+        self._wake_safety()
         if self.deaths_in(60) >= 2:
             self.safe_mode_until = max(self.safe_mode_until, now_mono + self.SAFE_COOLDOWN_S)
         return True
 
     # ---- 更新
+    def _update_support_site(self) -> None:
+        st = self.st
+        pos = st.get("pos")
+        site = None
+        if _move_position(pos) and not (st.get("in_water") or st.get("in_vehicle") or not st.get("alive", True)):
+            x, y, z = pos
+            # A bottom slab shares the feet cell; keep both the feet Y and actual support Y.
+            under = (math.floor(x), math.floor(y - 0.01), math.floor(z))
+            site = (st.get("server"), st.get("dimension"), st.get("ready"),
+                    st.get("on_ground"), st.get("in_lava"), math.floor(y), under)
+        if site != self._support_site:
+            self._support_site = site
+            self._invalidate_support()
+
+    def _invalidate_support(self) -> None:
+        self._support_revision += 1
+        self.support = {}
+
+    @_locked
+    def _wake_safety(self) -> None:
+        self._safety_wake.set()
+
+    @_locked
+    def _take_safety_wake(self) -> bool:
+        if not self._safety_wake.is_set():
+            return False
+        self._safety_wake.clear()
+        return True
+
     @_locked
     def set_status(self, st: dict) -> None:
         was_booted = self._status_booted
         prev_alive = self.st.get("alive", True)
+        hp = st.get("health", 20)
+        prev_hp = self.st.get("health", 20)
+        if _move_coordinate(hp) and _move_coordinate(prev_hp) and hp < prev_hp:
+            self._wake_safety()
         self.st = copy.deepcopy(st)
+        self._update_support_site()
         self.status_at = time.monotonic()
         self._status_booted = True
 
@@ -251,11 +300,17 @@ class State:
             if key == "pos" and action == "place":
                 continue
             if key in result:
+                previous = self.st.get(key)
                 self.st = {**self.st, key: copy.deepcopy(result[key])}
                 if key == "pos":
                     # 速度属于上一次 /status 的物理 tick，与新动作返回的坐标不能混用。
                     self.st.pop("speed", None)
                     self.st.pop("velocity", None)
+                    self._update_support_site()
+                    if _move_position(previous) and _move_position(result[key]) and math.dist(previous, result[key]) > 0.05:
+                        self._wake_safety()
+                elif key == "health" and _move_coordinate(result[key]) and result[key] < (previous if _move_coordinate(previous) else 20):
+                    self._wake_safety()
 
     def refresh_status(self, client: Client, max_age_s: Optional[float] = None) -> dict:
         ttl = self.config.status_ttl_s if max_age_s is None else max_age_s
@@ -289,6 +344,8 @@ class State:
     def set_risk_context(self, **flags: bool) -> None:
         if set(flags) - set(self.risk_context):
             raise ValueError("未知风险上下文")
+        if any(value and not self.risk_context[key] for key, value in flags.items()):
+            self._wake_safety()
         self.risk_context.update(flags)
 
     @_locked
@@ -302,6 +359,12 @@ class State:
     @_locked
     def set_support(self, evidence: dict) -> None:
         self.support = copy.deepcopy(evidence)
+
+    @_locked
+    def _publish_support(self, revision: int, evidence: dict) -> None:
+        # Do not publish a read racing with a block edit or a change of footing.
+        if revision == self._support_revision:
+            self.support = evidence
 
     @_locked
     def snapshot(self) -> dict:
@@ -403,9 +466,13 @@ class State:
                 elif etype == "spawn":
                     self.last_hurt_at = 0.0
                     self.last_hurt_info = {}
+                    if was_booted:
+                        self._invalidate_support()
+                        self._wake_safety()
                     self.safety_intent = None
                 elif etype == "hurt" and was_booted:
                     self.last_hurt_at = now_mono
+                    self._wake_safety()
                     self.last_hurt_info = {
                         "source": ev.get("source"),
                         "source_entity": copy.deepcopy(ev.get("source_entity")),
@@ -1410,6 +1477,15 @@ class Executor:
             wait = min(15.0, wait * 3)
         return wait
 
+    def _invalidate_support_cache(self, target: tuple, *, editing: bool) -> None:
+        state = self.state
+        with state._lock:
+            state._support_edit = target if editing else None
+            site = state._support_site
+            if site is None or _edit_near_support(target, site[-1]):
+                state._invalidate_support()
+                state._wake_safety()
+
     def emergency(self, reason: str, escape_fn: Optional[Callable[["Executor"], Any]] = None) -> Any:
         """安全层最高优先级抢占：挂起后续普通动作 -> 立即 POST /stop -> 独占执行逃生动作序列。"""
         tid = threading.get_ident()
@@ -1419,6 +1495,7 @@ class Executor:
             self._preempt_reason = reason
             prev_em_tid = self._emergency_tid
             self._emergency_tid = tid
+        self.state._wake_safety()
         try:
             self.log(f"  [safety] 紧急抢占 ({reason}) -> /stop")
             self.stop(raise_on_error=True)
@@ -1435,6 +1512,7 @@ class Executor:
         move = _MoveAttempt(started_at)
         with self._cond:
             self._in_flight_move = move
+        self.state._wake_safety()
         try:
             try:
                 result = fn()
@@ -1484,6 +1562,7 @@ class Executor:
         *,
         verify_done: Optional[Callable[[dict[str, int], dict[str, int]], bool]] = None,
         priority: str = "normal",
+        _block_pos=None,
     ) -> dict:
         tid = threading.get_ident()
         with self._cond:
@@ -1507,6 +1586,11 @@ class Executor:
         t0 = time.time()
         attempt = 0
         try:
+            if name in ("dig", "place"):
+                block_target = tuple(map(math.floor, _block_pos)) if _move_position(_block_pos) else ()
+                self._invalidate_support_cache(block_target, editing=True)
+            if name in _ACTIVE_RISK_ACTIONS and (name != "move_to" or eff_priority == "emergency"):
+                self.state._wake_safety()
             before_fp = self._snapshot_before_non_idempotent(name)
             while True:
                 if eff_priority != "emergency" and self._preempt_epoch != start_epoch:
@@ -1518,6 +1602,8 @@ class Executor:
                         result = self._run_move_attempt(fn, attempt_started, start_epoch)
                     else:
                         result = fn()
+                    if isinstance(result, dict) and result.get("interrupted_by") in ("hurt", "death"):
+                        self.state._wake_safety()
                     self.n_actions += 1
                     self._record({
                         "t": round(t0, 3), "name": name, "ms": round((time.time() - t0) * 1000),
@@ -1527,6 +1613,8 @@ class Executor:
                         self.state.patch_action(result, action=name)
                     return result
                 except ApiError as e:
+                    if e.code == "dead" or (e.code == "interrupted" and e.extra.get("cause") in ("hurt", "death")):
+                        self.state._wake_safety()
                     if (
                         name == "craft"
                         and e.code == "bad_args"
@@ -1588,6 +1676,8 @@ class Executor:
                         continue
                     raise Replan(e.message if isinstance(e, _EarlyMoveStall) else str(e)) from e
         finally:
+            if name in ("dig", "place"):
+                self._invalidate_support_cache(block_target, editing=False)
             if name in NON_IDEMPOTENT_ACTIONS or name in ("dig", "attack", "equip"):
                 self.state.invalidate_inventory()
             if name in ("dig", "place", "interact", "use_item"):
@@ -1645,10 +1735,10 @@ class Executor:
         return self.act("move_to", _call, retries=retries)
 
     def dig(self, pos, collect: bool = True, *, stop_on=None) -> dict:
-        return self.act("dig", lambda: self.client.dig(pos, collect=collect, stop_on=stop_on))
+        return self.act("dig", lambda: self.client.dig(pos, collect=collect, stop_on=stop_on), _block_pos=pos)
 
     def place(self, item, pos=None, *, stop_on=None) -> dict:
-        return self.act("place", lambda: self.client.place(item, pos, stop_on=stop_on))
+        return self.act("place", lambda: self.client.place(item, pos, stop_on=stop_on), _block_pos=pos)
 
     def interact(self, pos=None, entity_id=None, item=None, *, stop_on=None) -> dict:
         return self.act("interact", lambda: self.client.interact(pos, entity_id, item, stop_on=stop_on))
@@ -1722,6 +1812,8 @@ class Executor:
     def posture(self, sneak=None, shield=None, *, jump=None) -> dict:
         # 规范 §4.11：/posture 不占动作锁，可在动作阻塞中途调用
         jump_opts = {} if jump is None else {"jump": jump}
+        if jump:
+            self.state._wake_safety()
         return self._act_without_lock(
             "posture", lambda: self.client.posture(sneak=sneak, shield=shield, **jump_opts),
         )
@@ -1822,15 +1914,13 @@ class SafetyMonitor:
         self.session_error: Optional[str] = None
         self._last_err_msg: str = ""
         self._err_repeat: int = 0
-        self._tick_seq: int = 0
+        self._last_frame: tuple | None = None
+        self._quiet_frames = 0
         self._stop_ev = threading.Event()
         self._thread: Optional[threading.Thread] = None
 
-    def _is_risk_state(self) -> bool:
-        """Return whether cached telemetry or risk context indicates elevated hazard."""
-        st, cfg = self.state.snapshot(), self.config
-        rc = self.state.get_risk_context()
-        hostile = st.get("nearest_hostile") or {}
+    def _is_risk_state(self, st: dict) -> bool:
+        cfg = self.config
         tod = float(st.get("time_of_day", 0)) % 24000
         raw_food = st.get("food")
         low_food = (
@@ -1839,43 +1929,52 @@ class SafetyMonitor:
             and float(raw_food) <= cfg.food_warn
         )
         return bool(
-            not st
-            or cfg.night_start <= tod <= cfg.night_end
-            or "nether" in st.get("dimension", "")
-            or float(st.get("health", 20)) < cfg.hp_risk
+            not st.get("ready")
+            or not st.get("alive", True)
+            or not st.get("pos")
+            or (cfg.night_start <= tod <= cfg.night_end and not self.state.is_in_sealed_shelter())
+            or "nether" in (st.get("dimension") or "")
+            or float(st.get("health", 20)) <= cfg.hp_risk
             or low_food
-            or float(hostile.get("dist", 999)) <= cfg.hostile_risk_dist
+            or st.get("nearest_hostile")  # /status reports hostiles within 24 blocks (§3.1).
             or st.get("in_water")
             or st.get("submerged")
             or st.get("in_lava")
             or st.get("on_fire")
-            or st.get("on_ground") is False
-            or any(rc.values())
+            or st.get("on_ground") is not True
+            or st.get("in_vehicle")
+            or st.get("held_controls")
+            or st.get("jumping")
+            or st.get("busy") in _ACTIVE_RISK_ACTIONS
+            or self.executor.active_action in _ACTIVE_RISK_ACTIONS
+            or self.state.get_active_escape()
+            or self.state.in_safe_mode
+            or self.state.support.get("risk")
+            or any(self.state.get_risk_context().values())
         )
 
-    def _client_rtt_s(self) -> float:
-        raw = getattr(self.client, "smoothed_rtt_s", 0.0)
-        return float(raw) if isinstance(raw, (int, float)) and not isinstance(raw, bool) and math.isfinite(raw) else 0.0
-
-    def _continuous_wait_s(self) -> float:
-        """Yield tightly on risk/airborne states and back off safely on dry ground / high RTT."""
-        base = float(self.config.observer_min_interval_s)
-        rtt = self._client_rtt_s()
-        if self._is_risk_state():
-            if rtt > 0.25:
-                return max(base, min(0.45, rtt * 0.35))
-            return base
-        safe_wait = min(float(self.config.poll_risk_s), base * 3.0)
-        if rtt > 0.25:
-            return max(safe_wait, min(1.5, rtt * 1.1))
-        return safe_wait
+    def _update_pacing(self, wake: bool) -> None:
+        st = self.state.st
+        pos = st.get("pos")
+        hp = float(st.get("health", 20))
+        world = st.get("server"), st.get("dimension")
+        prev = self._last_frame
+        self._last_frame = (pos, hp, world)
+        changed = prev is not None and (
+            hp < prev[1] or world != prev[2]
+            or (_move_position(pos) and _move_position(prev[0]) and math.dist(pos, prev[0]) > 0.05)
+        )
+        if wake or changed or self._is_risk_state(st):
+            self._quiet_frames = 0
+        else:
+            self._quiet_frames += 1
 
     def next_interval(self) -> float:
         if self.interval_s is not None:
             return self.interval_s
-        if self.continuous:
-            return self._continuous_wait_s()
-        return self.config.poll_risk_s if self._is_risk_state() else self.config.poll_safe_s
+        risky = self._quiet_frames < 2 or self._is_risk_state(self.state.st)
+        return max(self.config.observer_min_interval_s,
+                   self.config.poll_risk_s if risky else self.config.poll_safe_s)
 
     def _get_block_uncached(self, pos: list[int]) -> dict:
         fn = self.client.get_block
@@ -1890,13 +1989,16 @@ class SafetyMonitor:
         return fn(pos, use_cache=False) if supports_use_cache else fn(pos)
 
     def _check_support(self) -> None:
-        st = self.state.snapshot()
+        s = self.state
+        with s._lock:
+            st, site, revision = s.st, s._support_site, s._support_revision
+            cached, edit = s.support, s._support_edit
+            rc = s.risk_context
+            guard = rc["void_guard"] or rc["near_void"]
         pos = st.get("pos")
-        rc = self.state.get_risk_context()
-        guard = rc["void_guard"] or rc["near_void"]
-        if not pos or st.get("in_water") or st.get("in_vehicle") or not st.get("alive", True):
+        if site is None:
             self._last_y = None
-            self.state.set_support({})
+            s._publish_support(revision, {})
             return
         y = float(pos[1])
         prev_y = self._last_y
@@ -1910,14 +2012,15 @@ class SafetyMonitor:
             falling = on_ground is not True and velocity[1] < 0
             ascending = velocity[1] > 0
         else:
+            velocity = None
             # 旧版本与传送后的空值仍可用相邻位置样本判断。
             falling = prev_y is not None and prev_y - y >= self.config.void_fall_delta
             ascending = prev_y is not None and y - prev_y > 0.05
         self._last_y = y
         # 潜行且仍在地面上（如搭桥探边准备放下一块）受原版潜行防坠保护，不把待放空气格误判为坠落
         if on_ground is True and st.get("sneaking") and not falling:
-            self.state.set_support({
-                "pos": [math.floor(pos[0]), math.floor(y - 0.01), math.floor(pos[2])],
+            s._publish_support(revision, {
+                "pos": list(site[-1]),
                 "status_pos": pos,
                 "at": time.monotonic(),
                 "sneak_edge": True,
@@ -1925,14 +2028,27 @@ class SafetyMonitor:
             return
         # 高风险区正常起跳上升瞬间（刚离地），不把起跳前的空气格误判为失重悬空
         if guard and on_ground is False and ascending:
-            self.state.set_support({})
+            s._publish_support(revision, {})
             return
         if not guard and on_ground is not False:
-            self.state.set_support({})
+            s._publish_support(revision, {})
             return
         # y-epsilon 正确处理整格顶面与半砖；空气只表示这一格无支撑，非“证明无限虚空”。
-        under = [math.floor(pos[0]), math.floor(y - 0.01), math.floor(pos[2])]
+        under = list(site[-1])
         evidence: dict[str, Any] = {"pos": under, "status_pos": pos}
+        # The bridge can report on_ground=False for stationary bots. Do not reuse
+        # under an airborne bot if either position or physical velocity shows motion.
+        still = not any(velocity or ()) and cached.get("status_pos") == pos
+        if ((on_ground is True or still) and cached.get("pos") == under
+                and (edit is None or not _edit_near_support(edit, site[-1]))):
+            block = cached.get("block") or {}
+            name = str(block.get("name", "")).removeprefix("minecraft:")
+            if (name and name not in _VOID_NON_SOLID and name not in ("water", "flowing_water")
+                    and not cached.get("risk") and not cached.get("error")
+                    and time.monotonic() - cached.get("at", float("-inf")) < _SUPPORT_CACHE_TTL_S):
+                evidence.update(block=block, at=cached["at"])
+                s._publish_support(revision, evidence)
+                return
         try:
             block = self._get_block_uncached(under)
             evidence["block"] = block
@@ -1995,11 +2111,11 @@ class SafetyMonitor:
                 evidence["risk"] = "高风险路径支撑查询失败，不能按安全处理"
         # 在 get_block 返回后打时间戳，防官方慢 RTT 下刚返回即超过 support_ttl_s
         evidence["at"] = time.monotonic()
-        self.state.set_support(evidence)
+        s._publish_support(revision, evidence)
 
     def tick(self, *, force_status: Optional[bool] = None) -> Optional[dict]:
-        self._tick_seq += 1
-        force = self.continuous if force_status is None else force_status
+        wake = self.state._take_safety_wake()
+        force = (self.continuous or wake) if force_status is None else force_status
         move = (
             getattr(self.executor, "_in_flight_move", None)
             if self.executor.active_action == "move_to" else None
@@ -2014,17 +2130,14 @@ class SafetyMonitor:
         hazard = self._dispatch(reconcile=False)
         self._check_support()
         hazard = self._dispatch(reconcile=True) or hazard
-        rtt = self._client_rtt_s()
-        # 高 RTT 且安全空闲时每隔一拍拉 /events，减轻后台监控对公网反代的并发争抢；风险或动作进行中保持每拍拉取
-        should_drain = (
-            rtt <= 0.25
-            or self._is_risk_state()
-            or self.executor.active_action is not None
-            or (self._tick_seq % 2 == 1)
-        )
+        self._update_pacing(wake)
         after_events = None
-        if should_drain:
-            self.state.drain(self.client)
+        # /events is pull-only (§3.6); keep the cursor unchanged on skipped frames.
+        if self._quiet_frames < 2 or self._quiet_frames % 2 == 0 or not self.state._events_booted:
+            booted = self.state._events_booted
+            events = self.state.drain(self.client)
+            if booted and any(event.get("type") in ("hurt", "death", "spawn") for event in events):
+                self._quiet_frames = 0
             after_events = self._dispatch(reconcile=False)
         hazard = after_events or hazard
         if move is not None:
@@ -2108,6 +2221,7 @@ class SafetyMonitor:
                 self._last_err_msg = ""
                 self._err_repeat = 0
             except Exception as e:
+                self._quiet_frames = 0
                 code = e.code if isinstance(e, ApiError) else ""
                 if code in ("not_connected", "death_loop_cooldown", "wrong_server"):
                     self.session_error = code
@@ -2121,17 +2235,12 @@ class SafetyMonitor:
                     self._last_err_msg = msg
                     self._err_repeat = 1
                     self.executor.log(f"  [monitor] 轮询异常: {msg}")
-            if self.continuous:
-                if self.interval_s is not None:
-                    wait_s = max(0.0, float(self.interval_s) - (time.monotonic() - started))
-                else:
-                    wait_s = max(0.0, self._continuous_wait_s())
-            else:
-                # 从轮询开始计时，慢 RTT 时不堆积补发。
-                wait_s = max(0.01, self.next_interval() - (time.monotonic() - started))
-            if session_backoff > 0.0:
-                wait_s = max(wait_s, session_backoff)
-            self._stop_ev.wait(wait_s)
+            # Start-to-start pacing, with no catch-up bursts after slow requests.
+            wait_s = max(0.0, self.next_interval() - (time.monotonic() - started))
+            if session_backoff or self.interval_s is not None:
+                self._stop_ev.wait(max(wait_s, session_backoff))
+            elif self.state._safety_wake.wait(wait_s):
+                self._stop_ev.wait(max(0.0, self.config.observer_min_interval_s - (time.monotonic() - started)))
 
     def start(self) -> None:
         if self._thread and self._thread.is_alive():
@@ -2142,6 +2251,7 @@ class SafetyMonitor:
 
     def close(self, timeout: float = 3.0) -> None:
         self._stop_ev.set()
+        self.state._wake_safety()
         if self._thread and self._thread.is_alive():
             self._thread.join(timeout=timeout)
 

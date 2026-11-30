@@ -25,7 +25,7 @@ from mcagent.client import (
 from mcagent.loop.engine import LoopConfig, MainLoop
 from mcagent.loop.goals import GoalSpec
 from mcagent.loop.policy import CampaignPlanner
-from mcagent.runtime import Executor, RuntimeConfig, SafetyMonitor, State
+from mcagent.runtime import Executor, RuntimeConfig, State
 from mcagent.skills.base import Skill
 from mcagent.skills.diamond_site import _safe_excavation
 from mcagent.skills.mining import safe_mine_column
@@ -253,9 +253,6 @@ class HighFreqRuntimeAndRoadsideTests(unittest.TestCase):
 
     def test_runtime_and_executor_high_freq_defaults(self) -> None:
         cfg = RuntimeConfig()
-        self.assertEqual(cfg.observer_min_interval_s, 0.05)
-        self.assertEqual(cfg.poll_risk_s, 0.2)
-        self.assertEqual(cfg.poll_safe_s, 0.8)
         self.assertEqual(cfg.status_ttl_s, 0.2)
 
         sig = inspect.signature(Executor._check_ambiguous_effect)
@@ -268,19 +265,6 @@ class HighFreqRuntimeAndRoadsideTests(unittest.TestCase):
         self.assertEqual(lcfg.roadside_scan_radius, 48)
         self.assertEqual(lcfg.roadside_scan_limit, 64)
         self.assertEqual(lcfg.roadside_scan_move_dist, 8.0)
-
-        st = State(cfg)
-        mon = SafetyMonitor(mock.Mock(), st, mock.Mock(), continuous=True)
-        st.set_status({
-            "ready": True, "alive": True, "health": 20, "pos": [0, 64, 0],
-            "dimension": "overworld", "time_of_day": 6000, "on_ground": True,
-        })
-        self.assertAlmostEqual(mon.next_interval(), 0.15, places=6)
-        st.set_status({
-            "ready": True, "alive": True, "health": 20, "pos": [0, 64, 0],
-            "dimension": "overworld", "time_of_day": 6000, "on_ground": False,
-        })
-        self.assertAlmostEqual(mon.next_interval(), 0.05, places=6)
 
     def test_roadside_scan_defaults_and_displacement_trigger(self) -> None:
         class _Clock:

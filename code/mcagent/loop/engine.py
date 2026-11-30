@@ -623,6 +623,15 @@ class MainLoop:
             hname = bare(hostile.get("name") or "").strip().lower()
         if not math.isfinite(hdist) or hdist > 18.0:
             recent_hurt = self.state.get_recent_hurt(max_age_s=4.0) if hasattr(self.state, "get_recent_hurt") else None
+            if recent_hurt is None:
+                # A hurt receipt can arrive on a skipped /events frame. Get the attacker
+                # evidence before selecting another skill instead of waiting for the monitor.
+                try:
+                    self.state.drain(self.client)
+                except ApiError as e:
+                    if e.kind == FATAL:
+                        raise
+                recent_hurt = self.state.get_recent_hurt(max_age_s=4.0)
             if isinstance(recent_hurt, dict):
                 hurt_src = str(recent_hurt.get("source") or "").strip().lower()
                 src_ent = recent_hurt.get("source_entity") if isinstance(recent_hurt.get("source_entity"), dict) else {}

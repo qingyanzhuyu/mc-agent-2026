@@ -60,7 +60,7 @@ plan/
 code/
   mcagent/
     client.py        HTTP 客户端（401 单点刷新 + .token.json 复用 + 100,000 RPS 无频控零排队快路径/429 retry_after_s 退避//stop 优先 + trust_env=False + 32 路连接池 + 8 线程并发只读 get_blocks_batch + busy:dig 连续 3 次未释放断线重连，冻结面）
-    runtime.py       State / Safety / 连续异步 SafetyMonitor（风险态 20 Hz 0.05s / 安全态 0.15s，地下无盾苦力怕 <7.5m 与残血远程 14m 预警）/ Executor（可抢占锁 + 非幂等判重 + 有界 move_to 超时禁重试 + v1.3.11 精选恢复，冻结面）
+    runtime.py       State / Safety / 异步 SafetyMonitor（风险 0.25s/拍，两拍安全静止后 0.8s/拍并隔拍拉取事件；脚下支撑缓存 1.5s；地下无盾苦力怕 <7.5m 与残血远程 14m 预警）/ Executor（可抢占锁 + 非幂等判重 + 有界 move_to 超时禁重试 + v1.3.11 精选恢复，冻结面）
     preflight.py     赛前切换自检（12 项静态门禁：官方端点 / 凭据 / 2 路并发闸门 / 8787 网关 / 残留 soak_ctl·mcagent 进程 / apiin 误配 7897 代理拦截）
     smoke.py probe.py 冒烟与基线测量（含 --api-capabilities / --pathfinding）
     planner/         决策层：objective.py（目标级战略校验）、skill_choice.py、decision.py、llm.py（2 路 BoundedSemaphore 并发闸门）、scheduler.py
@@ -84,7 +84,7 @@ tools/
 
 - [x] 抓全公告 + 初赛细则 + 计分/判据表整理（`docs/00`、`docs/08`–`docs/13`）
 - [x] 读完接口规范 v1.3.1–v1.3.11，探通官方双端点无鉴权（2026-11-19 实测：校园网 `apiin.nmo.net.cn` 长连接 RTT `4.0–4.3 ms`，公网 `mc-api.windywindie.top` `816–973 ms`，均返 `401 unauthorized`）
-- [x] 底层容错与运行时加固（401 单点重登与 Token 持久化、`100,000 RPS` 无频控零排队快路径 + `/stop` 急停优先 + HTTP 429 `retry_after_s` 退避 + `trust_env=False`、`32` 路连接池、`8` 线程并发只读 `get_blocks_batch`、风险态 `20 Hz (0.05s)` / 安全态 `0.15s` 连续异步 `SafetyMonitor`、双端根治 `busy:dig` 永久动作锁死锁、`bot.consume()` 超时映射为 `timeout`、死亡去重与 65s 避险锁存、非幂等超时判重、有界 `move_to` 超时禁重试、`emergency()` 紧急抢占、移植 `v1.3.11` 精选恢复 4 项）
+- [x] 底层容错与运行时加固（401 单点重登与 Token 持久化、`100,000 RPS` 无频控零排队快路径 + `/stop` 急停优先 + HTTP 429 `retry_after_s` 退避 + `trust_env=False`、`32` 路连接池、`8` 线程并发只读 `get_blocks_batch`、异步 `SafetyMonitor`、双端根治 `busy:dig` 永久动作锁死锁、`bot.consume()` 超时映射为 `timeout`、死亡去重与 65s 避险锁存、非幂等超时判重、有界 `move_to` 超时禁重试、`emergency()` 紧急抢占、移植 `v1.3.11` 精选恢复 4 项）
 - [x] `feat/arch-converge-v2-agy`（268 commits）已合入 `main@d9e3f5c`（**85 个注册 L3 技能**：`4` 项 `verified="live"` + `81` 项 `verified="offline"`，新增 `brush_archaeology`、`hatch_and_raise_sniffer`、`collect_froglights`；**109 项 `GoalSpec` 台账**：覆盖 `94 / 99` 计分项 / **2,925 分**上限 [86.4%]，`6 graduated / 1 candidate (smelt_iron) / 102 draft`，**52 项** `requires_landmarks` 地标先验静默门控，明确放弃 5 项共 460 分；`world_memo.py` 21 类结构指纹 + 4 类群系方块指纹 + 32×32 访问网格 + 虚空岛穷尽停探、5s/位移 ≥8 格沿路扫描 + 零成本群系被动采样、`landmark_nav.py` / `mine_shaft.py` / `spawn_shelter.py` / `camp_base.py` / `camp_plan.py` / `furnace_lease.py` / `sightline.py`）+ **1,789 项 Python `unittest` + 16 项 Node 网关契约测试全绿（0 失败 0 跳过）**
 - [x] 本地靶场 `local-target` 冷启动、阶段二/三冒烟、Sprint 1–4 与 `soak8h_deep` 压测（Sprint 1–4 将 30m 死亡从 `9 → 1` [约降 89%]、未探明地标空唤醒 `28 → 0`、20m LLM 耗 `28,991` tokens [外推 8h 占官方输入额度 8.5%]；随后 `soak8h_deep` 连续 31 段 `seg-01..seg-31` 闭环双端锁自愈、水坑/隐形边界/干地 1×1 石穴三类几何陷阱脱困及 `c68cbc6` 破 30 分五项进度根因修复；阶段三 `T4-P1..P4` 标定及 18 项空包 `blocked` 拦截 + `crafter_chain`/`ride_strider_boost`/`jukebox_meadow` 3/3 解锁真实进度；**均不进入正式比赛时间预算表**）
 - [x] **官方正式皮肤站账号登录 + `ready=True`**（校园网 `apiin.nmo.net.cn` `preflight --apply --live` 15/15 全绿、`smoke` `0.5s` 登录进服就绪，Token TTL 24h）
@@ -92,6 +92,8 @@ tools/
 - [x] **官方真机故障演练 3/3 PASS**（断线重连 `63.11s`、`safe_mode` `65.2s` 冷却自愈、3 线程并发 401 单飞刷新 `login_calls=1`，归档 `results/probe/fault-drills-official-20261119.json`）
 - [x] **官方 2 小时长跑取证 + 根因修复 + 评审五部分材料冻结**（`official-soak-20261119` 有效 `6303.9s` **0 死亡 0 崩溃**、`emergency_escape` 6/6，前 `124.7s` 拿下 5 项起步目标；4 项零缺陷技能升格 `verified="live"`；暴露的 4 环死锁与 Token 烧爆已在 `c03c26e` 闭环修复；`INC-005` 2/2 离线确定性 `--replay`；`report.md`、`report.pdf`、`demo.md`、`results/` 已脱敏汇编就绪）
 - [ ] **阶段二/三及新增技能真机晋级 + 官方复验 + 赛前收尾**（阶段二/三及未实测技能共 **81 项仍保持 `verified="offline"`**、台账 **102 项**仍为 `draft`，`c03c26e` 四环死锁修复与 `100k RPS` 改造待新一轮官方对比复验；另待 11/22 演示备用录屏、跟进官方提交入口 `docs/04` A3 与 `docs/05` 角色表人类签字）
+
+`SafetyMonitor` 的轮询间隔可用 `MC_POLL_RISK_S` / `MC_POLL_SAFE_S` 配置；移动动作、受伤或死亡回执、抢占可提前唤醒，默认最短拍间隔为 `MC_OBSERVER_MIN_INTERVAL_S=0.15`。脚底换格、涉水或落地状态变化、附近挖放会使支撑缓存立即失效。[接口 v1.3.21 §3.6](docs/99-原始记录/api-spec-v1.3.21.md#36-事件流) 只支持拉取：没有本地信号的外部变化仍依赖后续状态或事件轮询。
 
 ## 已知的两个坑
 

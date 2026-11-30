@@ -8,6 +8,7 @@ from dataclasses import replace
 from unittest.mock import Mock, patch
 
 from mcagent.client import ApiError, Client, Config, RequestLimiter
+from mcagent.loop.engine import MainLoop
 from mcagent.runtime import Executor, Replan, RuntimeConfig, SafetyMonitor, State
 from mcagent.planner.scheduler import DecisionScheduler
 from mcagent.probe import path_template, pathfinding_main, validate_fixture
@@ -175,7 +176,7 @@ class MonitorTests(unittest.TestCase):
         with patch("mcagent.runtime.time.monotonic", return_value=100.0):
             self.mon.tick()
             self.ex.place("cobblestone", pos=[1, 63, 0])
-            self.mon.tick()
+            self.mon.tick(force_status=False)
         self.assertEqual(self.c.status_calls, 1)  # 下一次真实 /status 之前的缓存窗口
         self.assertEqual(self.c.stops, 0)
         self.assertIsNone(self.s.safety_intent)
@@ -245,15 +246,16 @@ class MonitorTests(unittest.TestCase):
 
     def test_risk_intervals(self):
         self.tick()
+        self.tick()
         self.assertEqual(self.mon.next_interval(), 0.8)
         for changes in ({"time_of_day": 18000}, {"dimension": "the_nether"},
                         {"nearest_hostile": {"dist": 16}}, {"health": 13}, {"in_water": True}):
             base = dict(self.c.st)
             self.tick(**changes)
-            self.assertEqual(self.mon.next_interval(), 0.2)
+            self.assertEqual(self.mon.next_interval(), 0.25)
             self.c.st = base
         self.s.set_risk_context(near_water=True)
-        self.assertEqual(self.mon.next_interval(), 0.2)
+        self.assertEqual(self.mon.next_interval(), 0.25)
 
     def test_void_guard_negative_coords_half_slab_and_unknown(self):
         self.s.set_risk_context(void_guard=True)
@@ -264,7 +266,7 @@ class MonitorTests(unittest.TestCase):
         self.tick()
         self.assertIsNone(self.s.safety_intent)
         self.c.block = ApiError("not_loaded")
-        self.tick()
+        self.tick(pos=[-1.5, 64.5, -1.5])
         self.assertIn("查询失败", self.s.safety_intent["why"])
 
     def test_void_guard_aabb_overhang_on_bridge_edge(self):
@@ -301,6 +303,90 @@ class MonitorTests(unittest.TestCase):
         self.s.set_risk_context(void_guard=True)
         self.tick(in_lava=True)
         self.assertGreaterEqual(self.c.stops, 1)
+
+    def test_grounded_support_is_reused_for_1_5_seconds_not_refreshed_on_hit(self):
+        self.s.set_risk_context(void_guard=True)
+        self.c.block = {"name": "stone"}
+        with patch("mcagent.runtime.time.monotonic") as clock:
+            for t in (100.0, 100.5, 101.0, 101.49, 101.5, 102.0, 102.99):
+                clock.return_value = t
+                self.assertIsNone(self.tick(pos=[0.5, 64, 0.5]))
+        self.assertEqual(self.c.block_calls, [[0, 63, 0], [0, 63, 0]])
+
+    def test_stationary_airborne_support_is_reused_but_motion_rechecks_it(self):
+        self.c.block = {"name": "stone"}
+        self.tick(pos=[0.5, 64, 0.5], on_ground=False, velocity=[0, 0, 0])
+        self.tick()
+        self.assertEqual(self.c.block_calls, [[0, 63, 0]])
+        self.c.block = {"name": "air"}
+        hazard = self.tick(velocity=[0, -0.5, 0])
+        self.assertEqual(hazard["kind"], "void_risk")
+        self.assertEqual(self.c.stops, 1)
+
+    def test_support_transitions_recheck_without_waiting_for_ttl(self):
+        for first, intervening, last in (
+            ({}, {}, {"pos": [1.5, 64, 0.5]}),
+            ({}, {}, {"on_ground": False}),
+            ({"pos": [0.5, 64.995, 0.5]}, {}, {"pos": [0.5, 65, 0.5]}),
+            ({}, {"in_water": True}, {"in_water": False}),
+            ({"dimension": "overworld"}, {}, {"dimension": "the_nether"}),
+        ):
+            with self.subTest(first=first, intervening=intervening, last=last):
+                self.setUp()
+                self.s.set_risk_context(void_guard=True)
+                self.c.block = {"name": "stone"}
+                self.tick(**{"pos": [0.5, 64, 0.5], **first})
+                if intervening:
+                    self.tick(**intervening)
+                self.c.block = {"name": "air"}
+                self.assertEqual(self.tick(**last)["kind"], "void_risk")
+                self.assertEqual(len(self.c.block_calls), 2)
+                self.assertEqual(self.c.stops, 1)
+
+    def test_dig_invalidates_only_nearby_support_and_detects_void_during_action(self):
+        self.s.set_risk_context(void_guard=True)
+        self.c.block = {"name": "stone"}
+        self.c.dig = Mock(return_value={"dug": "stone"})
+        self.tick(pos=[0.5, 64, 0.5])
+        self.ex.dig([3, 63, 0])
+        self.tick()
+        self.assertEqual(self.c.block_calls, [[0, 63, 0]])
+
+        def dig_support(*args, **kwargs):
+            self.c.block = {"name": "air"}
+            self.assertEqual(self.tick()["kind"], "void_risk")
+            return {"dug": "stone"}
+
+        self.c.dig.side_effect = dig_support
+        self.ex.dig([0, 63, 0], collect=False)
+        self.assertEqual(self.c.stops, 1)
+        self.assertEqual(self.c.block_calls, [[0, 63, 0], [0, 63, 0]])
+
+    def test_support_does_not_publish_read_sampled_before_concurrent_place(self):
+        self.s.set_risk_context(void_guard=True)
+        self.c.st["pos"] = [0.5, 64, 0.5]
+        self.c.place = Mock(return_value={"placed": "stone", "pos": [0, 63, 0]})
+
+        def stale_read(under):
+            self.ex.place("stone", under)
+            return {"name": "air"}
+
+        self.c.get_block = Mock(side_effect=stale_read)
+        self.assertIsNone(self.tick())
+        self.assertEqual(self.c.stops, 0)
+        self.c.get_block.side_effect = None
+        self.c.get_block.return_value = {"name": "stone"}
+        self.assertIsNone(self.tick())
+        self.assertEqual(self.c.get_block.call_count, 2)
+
+    def test_arrow_interrupt_uses_event_even_if_periodic_events_frame_was_skipped(self):
+        self.s.drain(self.c)
+        self.s.set_status({**self.c.st, "health": 16})
+        self.c.evs = [{"seq": 1, "type": "hurt", "source": "arrow", "health": 16}]
+        loop = MainLoop(self.c, self.s, self.ex, Mock(), log=lambda *_: None)
+        loop._maybe_set_hurt_flee_intent("gather_wood", {"cause": "hurt"})
+        self.assertEqual(self.s.safety_intent["kind"], "flee")
+        self.assertEqual(self.s.safety_intent["hostile"], "skeleton")
 
 
 class RequestTests(unittest.TestCase):
@@ -865,7 +951,7 @@ class _ContinuousFakeClient(FakeClient):
 
 class ContinuousMonitorTests(unittest.TestCase):
     def test_runtime_config_observer_min_interval_s(self):
-        self.assertEqual(RuntimeConfig().observer_min_interval_s, 0.05)
+        self.assertEqual(RuntimeConfig().observer_min_interval_s, 0.15)
         with patch.dict("os.environ", {"MC_OBSERVER_MIN_INTERVAL_S": "0.12"}):
             self.assertEqual(RuntimeConfig.load().observer_min_interval_s, 0.12)
         for bad in ("0", "nan"):
@@ -875,6 +961,7 @@ class ContinuousMonitorTests(unittest.TestCase):
 
     def test_continuous_monitor_polls_immediately_uses_bg_context_and_refreshes_dirty_inventory(self):
         c = _ContinuousFakeClient()
+        c.st["in_water"] = True
         c.status_target = 3
         s = State(replace(RuntimeConfig(), observer_min_interval_s=0.005, poll_safe_s=4.0, status_ttl_s=10.0))
         ex = Executor(c, s, log=lambda *_: None)
@@ -969,31 +1056,89 @@ class ContinuousMonitorTests(unittest.TestCase):
         self.assertTrue(reached)
         self.assertEqual(logs, [])
 
-    def test_continuous_monitor_paces_safe_vs_risk_intervals(self):
-        c = _ContinuousFakeClient()
-        s = State(RuntimeConfig())
-        ex = Executor(c, s, log=lambda *_: None)
-        mon = SafetyMonitor(c, s, ex, continuous=True)
+    def test_two_safe_frames_back_off_and_then_drain_events_every_other_frame(self):
+        for action in (None, "dig", "craft", "window/act"):
+            with self.subTest(action=action):
+                c = _ContinuousFakeClient()
+                c.events = Mock(wraps=c.events)
+                s = State(RuntimeConfig())
+                ex = Executor(c, s, log=lambda *_: None)
+                mon = SafetyMonitor(c, s, ex, continuous=True)
+                ex.active_action = action
+                mon.tick()
+                self.assertEqual(mon.next_interval(), 0.25)
+                mon.tick()
+                self.assertEqual(mon.next_interval(), 0.8)
+                c.events.reset_mock()
+                mon.tick()
+                c.events.assert_not_called()
+                mon.tick()
+                c.events.assert_called_once()
 
-        # Safe dry grounded daytime overworld state backs off to 3x min (0.15s < status_ttl_s=0.2).
-        s.set_status({"ready": True, "alive": True, "health": 20, "pos": [0, 64, 0],
-                      "dimension": "overworld", "time_of_day": 6000, "on_ground": True})
-        self.assertAlmostEqual(mon.next_interval(), 0.15, places=6)
-
-        for patch_st, risk_ctx in (
-            ({"in_water": True}, {}),
-            ({"submerged": True}, {}),
-            ({"on_ground": False}, {}),
-            ({"health": 10}, {}),
-            ({"time_of_day": 14000}, {}),
-            ({}, {"void_guard": True}),
+    def test_risk_on_would_be_skipped_frame_drains_events_and_restores_fast_interval(self):
+        for changes in (
+            {"pos": [0.06, 64, 0]}, {"health": 19}, {"health": 13},
+            {"nearest_hostile": {"name": "zombie", "dist": 20}},
+            {"in_water": True}, {"in_lava": True}, {"on_ground": False},
+            {"busy": "move_to"},
         ):
-            s.set_risk_context(void_guard=False)
-            s.set_status({"ready": True, "alive": True, "health": 20, "pos": [0, 64, 0],
-                          "dimension": "overworld", "time_of_day": 6000, "on_ground": True, **patch_st})
-            if risk_ctx:
-                s.set_risk_context(**risk_ctx)
-            self.assertAlmostEqual(mon.next_interval(), 0.05, places=6)
+            with self.subTest(changes=changes):
+                c = _ContinuousFakeClient()
+                c.events = Mock(wraps=c.events)
+                s = State(RuntimeConfig())
+                mon = SafetyMonitor(c, s, Executor(c, s, log=lambda *_: None), continuous=True)
+                mon.tick()
+                mon.tick()
+                self.assertEqual(mon.next_interval(), 0.8)
+                c.events.reset_mock()
+                c.st.update(changes)
+                mon.tick()
+                self.assertEqual(mon.next_interval(), 0.25)
+                c.events.assert_called_once()
+
+    def test_quiet_worker_wakes_for_move_hurt_death_and_preemption(self):
+        for trigger in ("move", "hurt", "death", "preempt"):
+            with self.subTest(trigger=trigger):
+                c = _ContinuousFakeClient()
+                s = State(replace(RuntimeConfig(), poll_safe_s=30.0, poll_risk_s=0.02,
+                                  observer_min_interval_s=0.01))
+                ex = Executor(c, s, log=lambda *_: None)
+                mon = SafetyMonitor(c, s, ex, continuous=True)
+                asleep = threading.Event()
+                polled = threading.Event()
+                drain = c.events
+                wait = s._safety_wake.wait
+
+                def quiet_wait(seconds):
+                    if seconds > 10:
+                        asleep.set()
+                    return wait(seconds)
+
+                def observe_wake(**kwargs):
+                    if asleep.is_set():
+                        polled.set()
+                    return drain(**kwargs)
+
+                c.events = observe_wake
+                with patch.object(s._safety_wake, "wait", side_effect=quiet_wait):
+                    mon.start()
+                    try:
+                        self.assertTrue(asleep.wait(2.0))
+                        if trigger == "move":
+                            def blocking_move(*args, **kwargs):
+                                self.assertTrue(polled.wait(2.0))
+                                return {}
+                            c.move_to = blocking_move
+                            ex.move_to(pos=[1, 64, 0])
+                        elif trigger == "preempt":
+                            ex.emergency("test")
+                        else:
+                            code = "interrupted" if trigger == "hurt" else "dead"
+                            with self.assertRaises(Replan):
+                                ex.act("craft", Mock(side_effect=ApiError(code, extra={"cause": trigger})), retries=0)
+                        self.assertTrue(polled.wait(2.0))
+                    finally:
+                        mon.close()
 
     def test_executor_act_invalidates_block_cache_only_for_world_actions(self):
         c = FakeClient()

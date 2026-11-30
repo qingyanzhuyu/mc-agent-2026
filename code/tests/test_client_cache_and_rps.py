@@ -99,12 +99,11 @@ class ConfigCapAndEnvTests(unittest.TestCase):
         self.assertEqual(cfg.max_rps, 16.0)
         self.assertEqual(cfg.block_cache_ttl_s, 2.25)
 
-    def test_env_example_documents_16_rps_cache_and_observer_interval(self) -> None:
+    def test_env_example_documents_rps_and_block_cache(self) -> None:
         env_example = Path(client_mod.__file__).resolve().with_name(".env.example")
         text = env_example.read_text(encoding="utf-8")
         self.assertIn("MC_MAX_RPS=100000", text)
         self.assertIn("MC_BLOCK_CACHE_TTL_S=0.3", text)
-        self.assertIn("MC_OBSERVER_MIN_INTERVAL_S=0.05", text)
 
 
 class RequestLimiterPriorityTests(unittest.TestCase):
