@@ -36,8 +36,8 @@ from ..skills.night_shelter import is_night_shelter_window, safe_for_night_work,
 from ..skills.ore_ledger import mine_reachable_ores_and_record, ore_category
 from ..skills.reach import settle_dry_landing
 from ..skills.recipes import (
-    CRAFT_EMPTY_RETRIES, RECIPES, craft_bag_counts, craft_recipe, has_craft_materials,
-    is_empty_craft_receipt, recheck_empty_craft,
+    CRAFT_EMPTY_RETRIES, RECIPES, check_craft_window_backoff, craft_bag_counts, craft_once,
+    craft_recipe, craft_window_backoff_reason, has_craft_materials, is_empty_craft_receipt, recheck_empty_craft,
 )
 from ..skills.registry import register
 from ..skills.shelter_work import MINING_DROPS, mine_in_shelter, require_shelter_worksite, shelter_crafting_table
@@ -538,6 +538,16 @@ def can_afford_gear(state: "State", item: str, *, assume_no_table: bool = True) 
     return payable(potential, recipes)
 
 
+def _gear_craft_backoff(state: "State", target: str) -> str:
+    if reason := craft_window_backoff_reason(state, target):
+        return reason
+    if target != "stick" and (reason := craft_window_backoff_reason(state, "stick")):
+        planks, sticks, _ = _GEAR_NEEDS[target]
+        if state.count("stick") < sticks or (planks and all(state.count(p) < planks for p in ALL_PLANKS)):
+            return reason
+    return ""
+
+
 def _is_valid_pos3(pos: object) -> bool:
     return (
         isinstance(pos, (list, tuple))
@@ -587,22 +597,18 @@ def _craft_with_space(
     while True:
         if check_safety is not None:
             check_safety()
+        check_craft_window_backoff(state, item)
         inv = state.refresh_inventory(ex.client)
         before = state.count(item)
         bag_before = craft_bag_counts(state, inv)
         try:
-            result = ex.craft(item, 1)
+            result = craft_once(ex, state, item, before, bag_before)
         except Replan as e:
             code, extra = failure(e)
             if code == "no_window":
                 table = extra.get("table")
                 _forget_stale_table(state, table if _is_valid_pos3(table) else table_pos)
             yield rec("craft", item=item, count=1, retry=retry, error_code=code)
-            if code in ("bad_args", "window_timeout") and ("updateslot" in str(e).lower() or "timeout" in str(e).lower()):
-                if _wait_craft_inventory_sync(ex, state, item, before) > before:
-                    return
-                _forget_stale_table(state, table_pos)
-                raise
             if code != "inventory_full" or retried_for_space or retry:
                 raise
             inv = state.refresh_inventory(ex.client)
@@ -2330,7 +2336,7 @@ class CraftGear(Skill):
         if state.count(target) >= 1 or (target == "wooden_pickaxe" and best_pickaxe(state) is not None):
             return cls._OWNED_REASON
         if can_afford_gear(state, target, assume_no_table=False):
-            return ""
+            return _gear_craft_backoff(state, target)
         if target == "stick":
             return "缺少制棍用的木板、原木或竹子"
         _, sticks, cobble = _GEAR_NEEDS[target]
@@ -2349,6 +2355,8 @@ class CraftGear(Skill):
         if target == "stick":
             state.invalidate_inventory()
         state.refresh_inventory(ex.client)
+        if reason := _gear_craft_backoff(state, target):
+            raise Replan(reason)
         shelter = shelter_at_stance(state, st)
         night_starter = (shelter is None and is_night_shelter_window(st)
                          and best_pickaxe(state) not in STONE_OR_BETTER_PICKS

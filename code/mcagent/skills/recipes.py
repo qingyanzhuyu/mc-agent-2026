@@ -11,6 +11,7 @@ from __future__ import annotations
 from collections.abc import Generator, Sequence
 from dataclasses import dataclass
 import time
+from weakref import WeakKeyDictionary
 
 from ..client import ApiError
 from ..runtime import EnvBlocked, Executor, Replan, State
@@ -101,6 +102,8 @@ _TABLE_REACH = STATION_EYE_REACH
 _MAX_BATCHES = 64
 CRAFT_EMPTY_RETRIES = 2
 _CRAFT_EMPTY_BACKOFF_S = 0.30
+_CRAFT_WINDOW_BACKOFF_S = 30.0
+_CRAFT_WINDOW_DEADLINES: WeakKeyDictionary[State, dict[str, tuple[tuple[str, int, int], float]]] = WeakKeyDictionary()
 
 
 def _ingredient_items(ingredient: str) -> tuple[str, ...]:
@@ -136,6 +139,69 @@ def craft_bag_counts(state: State, inventory: dict) -> dict[str, int]:
 def is_empty_craft_receipt(receipt: dict) -> bool:
     """Executor 已解包 ok=True；缺失 gained 或其它回执不能证明空合成。"""
     return type(receipt.get("gained")) is int and receipt["gained"] == 0
+
+
+def _craft_window(item: str) -> str:
+    # §4.8 /craft 不接收工作台坐标或窗口 ID，按配方使用的窗口类型共享退避。
+    recipe = RECIPES.get(item)
+    return "2×2" if recipe is not None and not recipe.requires_table else "3×3"
+
+
+def craft_window_backoff_reason(state: State, item: str) -> str:
+    deadlines = _CRAFT_WINDOW_DEADLINES.get(state)
+    if not deadlines:
+        return ""
+    window = _craft_window(item)
+    last = deadlines.get(window)
+    if last is not None:
+        scope, deadline = last
+        remaining = deadline - time.monotonic()
+        if remaining > 0 and scope == state.world_scope():
+            return f"合成 {item} 暂缓：{window} 槽位确认故障退避（剩余 {remaining:.1f}s）"
+    return ""
+
+
+def check_craft_window_backoff(state: State, item: str) -> None:
+    if reason := craft_window_backoff_reason(state, item):
+        raise Replan(reason)
+
+
+def _is_craft_window_timeout(exc: Replan) -> bool:
+    code, _ = failure(exc)
+    return code == "window_timeout" or (
+        code == "bad_args"
+        and any(token in str(exc).lower() for token in ("updateslot", "did not fire within timeout"))
+    )
+
+
+def craft_once(
+    ex: Executor, state: State, item: str, before: int, bag_before: dict[str, int],
+) -> dict:
+    """槽位回执超时后只读背包；仅凭库存未变不能证明网关没有提交动作。"""
+    scope = state.world_scope()
+    try:
+        return ex.craft(item, 1)
+    except Replan as exc:
+        if not _is_craft_window_timeout(exc):
+            raise
+        window = _craft_window(item)
+        deadlines = _CRAFT_WINDOW_DEADLINES.setdefault(state, {})
+        deadlines[window] = (scope, time.monotonic() + _CRAFT_WINDOW_BACKOFF_S)
+        for poll in range(7):
+            if poll:
+                time.sleep(0.05)
+            state.invalidate_inventory()
+            state.refresh_inventory(ex.client)
+            if state.world_scope() != scope:
+                raise
+            if (gained := state.count(item) - before) > 0:
+                del deadlines[window]
+                return {"crafted": item, "gained": gained, "recovered": True}
+        if any(state.count(name) < qty for name, qty in bag_before.items()):
+            detail = "背包材料减少但成品未确认"
+        else:
+            detail = "未观测到扣料或产出，但无法确认动作未提交"
+        raise Replan(f"{exc}；{detail}") from exc
 
 
 def _is_table_block(ex: Executor, pos: list[int]) -> bool:
@@ -265,6 +331,8 @@ def craft_recipe(
             )
             raise Replan(f"合成 {item} 缺材料：还需 {goal_qty - current} 件成品，每批需要 {requirements}")
 
+        check_craft_window_backoff(state, item)
+
         if recipe.requires_table or shelter_only or state.get_sealed_shelter() is not None:
             current_status = state.refresh_status(ex.client, max_age_s=0)
             if current_status.get("ready") is False or current_status.get("alive") is False:
@@ -300,7 +368,7 @@ def craft_recipe(
         for retry in range(CRAFT_EMPTY_RETRIES + 1):
             # §4.8 没写 count 的精确单位。统一每次请求 1，再读背包核对一份产出。
             try:
-                receipt = ex.craft(item, 1)
+                receipt = craft_once(ex, state, item, current, bag_before)
             except Replan as exc:
                 code, extra = failure(exc)
                 if code == "inventory_full":

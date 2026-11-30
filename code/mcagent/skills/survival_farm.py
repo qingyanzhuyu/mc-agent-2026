@@ -16,7 +16,7 @@ from .interaction import use_item_on
 from .items import AIR, bare
 from .nav import overlaps_player_aabb
 from .observations import observe_block
-from .recipes import RECIPES, _ingredient_items, craft_recipe
+from .recipes import RECIPES, _ingredient_items, craft_recipe, craft_window_backoff_reason
 from .registry import register
 from .sightline import (
     DIG_EYE_REACH, ENTITY_EYE_REACH, STATION_EYE_REACH, block_center, can_reach_block, eye_to_block_dist,
@@ -78,6 +78,14 @@ def _has_farm_tools(state):
         return True
     planks_needed = 2 + (2 if state.count("stick") < 2 else 0)
     return (_total_planks(state) + _raw_wood_plank_potential(state)) >= planks_needed
+
+
+def _hoe_craft_backoff(state) -> str:
+    if reason := craft_window_backoff_reason(state, "wooden_hoe"):
+        return reason
+    if state.count("stick") < 2 or _total_planks(state) < 2:
+        return craft_window_backoff_reason(state, "stick")
+    return ""
 
 
 def _craft_planks_from_logs(ex, state, needed_planks: int):
@@ -142,6 +150,8 @@ def _place_local_table(ex, state):
 
 
 def _craft_wooden_hoe(ex, state):
+    if reason := _hoe_craft_backoff(state):
+        raise Replan(reason)
     planks_needed = 2 + (2 if state.count("stick") < 2 else 0)
     if _total_planks(state) + _raw_wood_plank_potential(state) >= planks_needed:
         yield from _craft_planks_from_logs(ex, state, planks_needed)
@@ -323,7 +333,13 @@ class PlantSeed(Skill):
     def blocked(cls, state):
         if state.snapshot().get("ready") is False:
             return "世界正在加载区块和实体（ready=false），请稍候"
-        return "" if _find_seed(state) or _has_farm_tools(state) else "先备种子、锄头或木锄原料"
+        seed = _find_seed(state)
+        if not seed and not _has_farm_tools(state):
+            return "先备种子、锄头或木锄原料"
+        if not seed and state.count("pumpkin") and (reason := craft_window_backoff_reason(state, _PUMPKIN_SEEDS)):
+            return reason
+        # 未观察地块前按可能需要耕地处理；现成锄头、下界疣不走工具配方。
+        return _hoe_craft_backoff(state) if seed != "nether_wart" and not _held_hoe(state) else ""
 
     @classmethod
     def material_plan(cls, args: dict, state) -> tuple[tuple[str, int, str], ...]:

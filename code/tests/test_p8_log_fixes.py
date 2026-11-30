@@ -78,7 +78,7 @@ class P8LogRegressionTests(unittest.TestCase):
                     drive(_craft_with_space(ex, state, "wooden_pickaxe", table_pos=list(pos)), ex, state)
                 self.assertEqual(ex.acts, ["craft"])
 
-    def test_craft_with_space_recovers_or_forgets_table_on_updateslot_timeout(self):
+    def test_craft_with_space_recovers_or_backs_off_without_forgetting_table(self):
         """复现 p8_s1_iron seq=1366：mineflayer updateSlot:0 timeout 包成 bad_args。"""
         # 情况 1：实际已产出，刷背包后直接视作成功，不误抛 Replan
         w1 = ScriptedWorld(items={"oak_planks": 3, "stick": 2})
@@ -99,14 +99,17 @@ class P8LogRegressionTests(unittest.TestCase):
         self.assertEqual([s["op"] for s in steps], ["craft"])
         self.assertEqual(st1.count("wooden_pickaxe"), 1)
 
-        # 情况 2：确实未产出，遗忘失效工作台并向外抛出 Replan
-        w2 = ScriptedWorld(items={"oak_planks": 3, "stick": 2})
+        # 情况 2：确认超时不证明工作台失效；保留位置，等合成窗口退避到期。
+        table = [2, 64, 0]
+        w2 = ScriptedWorld(blocks={tuple(table): "crafting_table"}, items={"oak_planks": 3, "stick": 2})
         w2.queue("craft", ApiError("bad_args", "Error: Event updateSlot:0 did not fire within timeout of 20000ms"))
         ex2, st2 = w2.session()
+        memo_for(st2).mark_reachable(table, dimension="overworld", category="station", block="crafting_table")
         with mock.patch("mcagent.loop.starter_skills.time.sleep", return_value=None):
             with self.assertRaises(Replan):
-                drive(_craft_with_space(ex2, st2, "wooden_pickaxe", table_pos=[2, 64, 0]), ex2, st2)
-        self.assertTrue(memo_for(st2).is_blocked([2, 64, 0], dimension="overworld", category="station"))
+                drive(_craft_with_space(ex2, st2, "wooden_pickaxe", table_pos=table), ex2, st2)
+        self.assertFalse(memo_for(st2).is_blocked(table, dimension="overworld", category="station"))
+        self.assertEqual(ex2.acts, ["craft"])
 
     def test_craft_recipe_waits_for_delayed_set_slot_sync(self):
         """recipes.craft_recipe 同样兼容 /craft 返回后延迟 1-2 tick 才同步的新产出。"""

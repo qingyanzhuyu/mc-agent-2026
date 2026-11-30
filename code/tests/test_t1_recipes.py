@@ -9,6 +9,7 @@ from mcagent.client import ApiError
 from mcagent.loop.starter_skills import CraftGear, _craft_with_space, reset_world_memo
 from mcagent.runtime import EnvBlocked, Replan
 from mcagent.skills.recipes import craft_recipe
+from mcagent.skills.survival_farm import PlantSeed
 from mcagent.skills.testing import GridWorld, drive
 from mcagent.skills.world_memo import memo_for
 
@@ -306,6 +307,113 @@ class EmptyCraftRecoveryTests(unittest.TestCase):
                 steps = drive(flow, ex)
                 self.assertEqual([step["op"] for step in steps], ["craft"])
                 self.assertEqual(state.count("oak_planks"), 4)
+
+
+class CraftWindowTimeoutTests(unittest.TestCase):
+    _SLOT_TIMEOUT = "Event updateSlot:0 did not fire within timeout of 20000ms"
+
+    def setUp(self):
+        reset_world_memo()
+        self.addCleanup(reset_world_memo)
+
+    def test_backoff_is_shared_by_window_not_recipe_and_expires(self):
+        world = CraftWorld(
+            items={"oak_log": 2, "oak_planks": 5, "stick": 4},
+            tables=[(2, 64, 0)],
+            crafts=[
+                (ApiError("window_timeout", self._SLOT_TIMEOUT), {}),
+                ({"gained": 1}, {"wooden_pickaxe": 1, "oak_planks": -3, "stick": -2}),
+                ({"gained": 4}, {"oak_planks": 4, "oak_log": -1}),
+            ],
+        )
+        now = 100.0
+        ex, state = world.session()
+        with patch("mcagent.skills.recipes.time.monotonic", side_effect=lambda: now), patch("time.sleep"):
+            with self.assertRaisesRegex(Replan, "updateSlot:0"):
+                drive(craft_recipe(ex, state, "oak_planks", goal_qty=9), ex)
+            self.assertTrue(CraftGear(item="wooden_pickaxe").can_start(state))
+            self.assertTrue(PlantSeed().can_start(state))  # 现有木板木棍够用，无需 2×2
+            for now in (101.0, 120.0):
+                with self.assertRaisesRegex(Replan, "退避"):
+                    drive(_craft_with_space(ex, state, "stick"), ex)
+            drive(_craft_with_space(ex, state, "wooden_pickaxe", table_pos=[2, 64, 0]), ex)
+            with self.assertRaisesRegex(Replan, "退避"):
+                drive(_craft_with_space(ex, state, "oak_planks"), ex)
+            now = 131.0
+            drive(_craft_with_space(ex, state, "oak_planks"), ex)
+
+        self.assertEqual([args["item"] for op, args in world.calls if op == "craft"],
+                         ["oak_planks", "wooden_pickaxe", "oak_planks"])
+        self.assertEqual((state.count("wooden_pickaxe"), state.count("oak_log")), (1, 1))
+
+    def test_both_goals_wait_for_the_failed_window_before_the_next_dispatch(self):
+        for failed_item, items in (
+            ("oak_planks", {"oak_log": 3}),
+            ("wooden_hoe", {"oak_planks": 5, "stick": 4}),
+        ):
+            with self.subTest(failed_item=failed_item):
+                world = CraftWorld(
+                    items={**items, "wheat_seeds": 1},
+                    tables=[(2, 64, 0)],
+                    crafts=[(ApiError("window_timeout", self._SLOT_TIMEOUT), {}),
+                            ({"gained": 1}, {"wooden_pickaxe": 1, "oak_planks": -3, "stick": -2})],
+                )
+                ex, state = world.session()
+                pickaxe = CraftGear(item="wooden_pickaxe")
+                plant = PlantSeed()
+                now = 100.0
+                with patch("mcagent.skills.recipes.time.monotonic", side_effect=lambda: now), patch("time.sleep"):
+                    self.assertTrue(pickaxe.can_start(state))
+                    self.assertTrue(plant.can_start(state))
+                    with self.assertRaisesRegex(Replan, "未观测到扣料或产出"):
+                        flow = (_craft_with_space(ex, state, failed_item, table_pos=[2, 64, 0])
+                                if failed_item == "wooden_hoe" else craft_recipe(ex, state, failed_item))
+                        drive(flow, ex)
+                    self.assertFalse(pickaxe.can_start(state))
+                    self.assertFalse(plant.can_start(state))
+                    state.set_inventory({"items": [{"name": "nether_wart", "count": 1}]})
+                    self.assertTrue(plant.can_start(state))  # 不需要锄头的路线不被暂停
+                    state.set_inventory(world.inventory())
+                    now = 131.0
+                    self.assertTrue(pickaxe.can_start(state))
+                    self.assertTrue(plant.can_start(state))
+                    if failed_item == "wooden_hoe":
+                        drive(pickaxe, ex, state)
+                        self.assertEqual(state.count("wooden_pickaxe"), 1)
+                self.assertEqual(ex.acts, ["craft"] * (2 if failed_item == "wooden_hoe" else 1))
+
+    def test_late_output_recovers_but_spent_material_without_output_never_resends(self):
+        for starter in (False, True):
+            for output_arrives in (False, True):
+                with self.subTest(starter=starter, output_arrives=output_arrives):
+                    world = CraftWorld(
+                        items={"oak_log": 2},
+                        crafts=[(ApiError("bad_args", self._SLOT_TIMEOUT), {"oak_log": -1})],
+                    )
+                    ex, state = world.session()
+                    if starter:
+                        flow = _craft_with_space(ex, state, "oak_planks")
+                        other_flow = craft_recipe(ex, state, "oak_planks")
+                    else:
+                        flow = craft_recipe(ex, state, "oak_planks")
+                        other_flow = _craft_with_space(ex, state, "oak_planks")
+
+                    def sync_slots(_):
+                        if output_arrives:
+                            world.items["oak_planks"] = 4
+
+                    with patch("time.sleep", side_effect=sync_slots):
+                        if output_arrives:
+                            steps = drive(flow, ex)
+                            self.assertEqual([step["op"] for step in steps], ["craft"])
+                            self.assertEqual(state.count("oak_planks"), 4)
+                        else:
+                            with self.assertRaisesRegex(Replan, "材料减少"):
+                                drive(flow, ex)
+                            with self.assertRaisesRegex(Replan, "退避"):
+                                drive(other_flow, ex)
+                    self.assertEqual(state.count("oak_log"), 1)
+                    self.assertEqual(ex.acts, ["craft"])
 
 
 if __name__ == "__main__":
