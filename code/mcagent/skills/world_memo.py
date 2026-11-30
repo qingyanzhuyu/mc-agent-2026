@@ -1473,6 +1473,10 @@ class WorldResourceMemo:
                     continue
                 if not bname:
                     continue
+                if bname == "nether_portal":
+                    self.record_active_portal(cell, dimension=dim)
+                    ingested += 1
+                    continue
                 dist_val = _finite_float(raw_dist)
                 if dist_val is None and origin is not None:
                     dist_val = _origin_dist(origin, cell)

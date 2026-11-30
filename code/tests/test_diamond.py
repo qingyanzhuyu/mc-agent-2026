@@ -8,6 +8,7 @@ from mcagent.skills.diamond import CraftDiamondGear, MineDiamond
 from mcagent.skills.items import MINE_TRAILS
 from mcagent.skills.scripted_world import ScriptedWorld
 from mcagent.skills.testing import drive
+from mcagent.skills.world_memo import memo_for
 
 
 START = (0.5, -53.0, 0.5)
@@ -109,9 +110,18 @@ class DiamondTests(unittest.TestCase):
                 drive(skill, ex, state)
         self.assertEqual(ex.acts, [])
 
+    def test_mine_gate_accepts_iron_or_better_with_durability(self):
+        for pick in (IRON, "diamond_pickaxe", "netherite_pickaxe"):
+            with self.subTest(pick=pick):
+                _, state = DiamondWorld(items={pick: 1}, picks={pick: 1}).session()
+                self.assertEqual(MineDiamond.blocked(state), "")
+                _, state = DiamondWorld(items={pick: 1}, picks={pick: 0}).session()
+                self.assertIn("铁镐", MineDiamond.blocked(state))
+
     def test_mine_already_owned_without_tool_or_scan(self):
         world = DiamondWorld(items={"diamond": 4})
         ex, state = world.session()
+        self.assertEqual(MineDiamond.blocked(state), "")
         self.assertEqual(drive(MineDiamond(), ex, state), [])
         self.assertEqual(world.calls, [])
 
@@ -341,6 +351,7 @@ class DiamondTests(unittest.TestCase):
         world = DiamondWorld(items={"netherite_pickaxe": 1}, picks={"netherite_pickaxe": 40},
                              armor={"chest": {"name": "diamond_chestplate", "count": 1}})
         ex, state = world.session()
+        self.assertEqual(CraftDiamondGear.blocked(state), "")
         for item in ("diamond_boots", "diamond_pickaxe"):
             self.assertEqual(drive(CraftDiamondGear(item=item), ex, state), [])
             self.assertEqual(CraftDiamondGear.material_plan({"item": item}, state), ())
@@ -354,6 +365,24 @@ class DiamondTests(unittest.TestCase):
         steps = drive(CraftDiamondGear(item="diamond_boots"), ex, state)
         self.assertEqual([row["op"] for row in steps], ["window_view", "window_act", "window_view"])
         self.assertEqual(state.count("diamond_helmet"), 1)
+        world.assert_exhausted()
+
+    def test_craft_from_known_chest_diamonds_in_current_dimension(self):
+        world = DiamondWorld(blocks={CHEST: "chest", TABLE: "crafting_table"},
+                             exposed=(CHEST, TABLE))
+        ex, state = world.session()
+        memo = memo_for(state)
+        memo.set_camp(START, chest=CHEST, stored_items={"diamond": 4}, dimension="the_nether")
+        self.assertIn("钻石", CraftDiamondGear.blocked(state))
+        memo.set_camp(START, chest=CHEST, stored_items={"diamond": 4})
+        self.assertEqual(CraftDiamondGear.blocked(state), "")
+
+        world.queue("window_view", _container("diamond", 4), _container("diamond", 0))
+        world.queue("window_act", _take)
+        world.queue("craft", _craft)
+        steps = drive(CraftDiamondGear(item="diamond_boots"), ex, state)
+        self.assertEqual([row["op"] for row in steps], ["window_view", "window_act", "window_view", "craft"])
+        self.assertEqual(state.count("diamond_boots"), 1)
         world.assert_exhausted()
 
     def test_recipe_plans_and_confirmed_crafts(self):

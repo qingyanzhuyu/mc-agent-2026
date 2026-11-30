@@ -19,11 +19,6 @@ from .spawn_shelter import _blast_block_count, build_nether_bunker_flow
 from .world_memo import memo_for
 
 
-def cast_obsidian_cell(ex, state, pos):
-    """Reserved for P8 coverage of observed water and lava casting."""
-    raise Replan("浇铸门框等待靶场验证")
-
-
 def _ignite_with_lava(ex, state, pos):
     """Reserved for P8 coverage of ignition by lava."""
     raise Replan("岩浆引燃门框等待靶场验证")
@@ -43,6 +38,8 @@ class MineObsidian(Skill):
             return ""
         if not state.ready or _dimension(state.st) not in {"overworld", "nether"}:
             return "需先确认当前维度和状态，才能找可及容器或安全矿面"
+        if not _durable_pick(state):
+            return "采黑曜石需要有耐久的钻石镐或下界合金镐"
         return ""
 
     @classmethod
@@ -69,35 +66,60 @@ class MineObsidian(Skill):
 
 
 @register
+class GatherFlint(Skill):
+    name = "gather_flint"
+    description = "从附近容器或可安全挖掘的砂砾获取燧石制作打火石"
+    goal = "acq:flint"
+    verified = "live"
+
+    @classmethod
+    def blocked(cls, state) -> str:
+        if not state.ready or _dimension(state.st) != "overworld":
+            return "需先确认主世界站位，才能采燧石"
+        if not (state.count("flint") or state.count("iron_ingot")):
+            return "先备好制作打火石所需的铁锭"
+        return ""
+
+    def run(self, ex, state):
+        _inventory(ex, state)
+        if state.count("flint"):
+            return
+        status = state.refresh_status(ex.client, max_age_s=0)
+        if _dimension(status) != "overworld" or not _standing(ex, status, through_portal=True):
+            raise Replan("未确认主世界的安全站位，无法采燧石")
+        yield from _gather_flint(ex, state, "overworld")
+
+
+@register
 class BuildAndEnterPortal(Skill):
     name = "build_and_enter_portal"
     description = "复用活动门或补齐最小门框，进入下界后停步核验"
     params = {
-        "prepare_flint": Param(bool, "仅补一份燧石供打火石制作", default=False),
-        "allow_casting": Param(bool, "浇铸备选开关，待实测", default=False),
         "allow_lava_ignition": Param(bool, "岩浆引火备选开关，待实测", default=False),
         "strict_preflight": Param(bool, "跨门进下界前是否强制执行七项行前检查清单", default=False),
         "auto_bunker": Param(bool, "落地后是否立即建 3x3 圆石防恶魂碉堡", default=False),
     }
-    goal = "route:nether:prepare_flint={prepare_flint}"
+    goal = "route:nether"
     verified = "live"
 
     @classmethod
     def blocked(cls, state):
         if not state.ready:
             return "需先等待世界区块和实体就绪（ready=true）"
-        if _dimension(state.st) == "nether":
+        dim = _dimension(state.st)
+        if dim == "nether":
             return ""
-        if _dimension(state.st) != "overworld":
+        if dim != "overworld":
             return "需先确认主世界站位，才能查可用下界门"
-        return ""
+        if state.count(OBSIDIAN) >= 10 or memo_for(state).has_active_portal(dimension="overworld"):
+            return ""
+        return "未发现已点燃的主世界下界门，建门需先备齐 10 块黑曜石"
 
     @classmethod
     def material_plan(cls, args: dict, state) -> tuple[tuple[str, int, str], ...]:
-        if args.get("prepare_flint") or _dimension(state.st) == "nether":
+        if _dimension(state.st) == "nether":
             return ()
-        # Pure State has no frame snapshot. Reserve the stock needed by the default new-frame
-        # route up to its limit, and let the scheduler reconcile the actually observed route.
+        # Reserve a new frame's materials; actual placement is reconciled against the observed site.
         count = min(10, state.count(OBSIDIAN))
         materials = [(OBSIDIAN, count, "consume")] if count else []
         if scaffold := _material_scaffold(state, count):
@@ -108,21 +130,16 @@ class BuildAndEnterPortal(Skill):
 
     def run(self, ex, state):
         _inventory(ex, state)
-        if self.args["prepare_flint"] and state.count("flint"):
-            return
         status = state.refresh_status(ex.client, max_age_s=0)
         if status.get("ready") is not True:
             raise Replan("世界加载尚未就绪（ready=false），请等新世界区块和实体到齐后再重试")
-        if _dimension(status) == "nether" and not self.args["prepare_flint"]:
+        if _dimension(status) == "nether":
             landing = verify_portal_landing(ex, state)
             if isinstance(landing, dict) and landing.get("pos"):
                 memo_for(state).record_active_portal(landing["pos"], dimension="the_nether")
             return
         if _dimension(status) != "overworld" or not _standing(ex, status, through_portal=True):
             raise Replan("未确认主世界的安全站位，请先离开流体或危险边缘")
-        if self.args["prepare_flint"]:
-            yield from _gather_flint(ex, state, "overworld")
-            return
         if self.args.get("strict_preflight"):
             missing = nether_preflight_missing(state)
             if missing:
@@ -131,8 +148,9 @@ class BuildAndEnterPortal(Skill):
         entry = _find_activated_portal(ex, state, start)
         if entry is None:
             entry = yield from self._prepare_portal(ex, state, start)
-        landing = yield from traverse_portal(ex, state, entry)
         memo = memo_for(state)
+        memo.record_active_portal(entry.foot, dimension="overworld")
+        landing = yield from traverse_portal(ex, state, entry)
         if isinstance(landing, dict) and landing.get("pos"):
             memo.record_active_portal(landing["pos"], dimension="the_nether")
         yield rec("portal_landing", landing, source_dimension="overworld", source_portal=list(entry.foot),
@@ -141,8 +159,6 @@ class BuildAndEnterPortal(Skill):
             yield from build_nether_bunker_flow(ex, state, memo, skill_name=self.name)
 
     def _prepare_portal(self, ex, state, start):
-        if self.args["allow_casting"]:
-            cast_obsidian_cell(ex, state, start)
         plan = _choose_build_plan(ex, state, start)
         if not state.count("flint_and_steel"):
             if self.args["allow_lava_ignition"]:

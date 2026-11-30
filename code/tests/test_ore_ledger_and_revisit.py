@@ -16,6 +16,7 @@ from mcagent.skills import base as skill_base
 from mcagent.skills.diamond import MineDiamond
 from mcagent.skills.iron import SmeltIron
 from mcagent.skills.mine_shaft import branch_mine_level
+from mcagent.skills.nether import BuildAndEnterPortal
 from mcagent.skills.ore_ledger import (
     ORE_CATEGORIES,
     can_mine_ore,
@@ -343,6 +344,7 @@ class RoadsideOreLedgerTests(unittest.TestCase):
                         {"name": "hay_block", "pos": [15, 64, 10]},
                         {"name": "iron_ore", "pos": [12, 62, 4]},
                         {"name": "diamond_ore", "pos": [18, -58, 6]},
+                        *([{"name": "nether_portal", "pos": [5, 64, 0]}] if "nether_portal" in types else []),
                     ]
                 }
 
@@ -360,6 +362,7 @@ class RoadsideOreLedgerTests(unittest.TestCase):
         self.assertEqual(found, ["village"])
         self.assertIn((12, 62, 4), [e.pos for e in memo_for(state).query("iron_ore", dimension="overworld")])
         self.assertIn((18, -58, 6), [e.pos for e in memo_for(state).query("diamond_ore", dimension="overworld")])
+        self.assertEqual(BuildAndEnterPortal.blocked(state), "")
 
 
 if __name__ == "__main__":

@@ -131,8 +131,8 @@ def _roadside_structure_blocks(dimension: str) -> list[str]:
         bucket = "the_end"
     else:
         bucket = "overworld"
-    blocks: list[str] = []
-    seen: set[str] = set()
+    blocks = ["nether_portal"] if bucket == "overworld" else []
+    seen = set(blocks)
     for tag in _ROADSIDE_DIM_STRUCTURES.get(bucket, ()):
         for bname in STRUCTURE_FINGERPRINTS.get(tag, ()):
             eff = _NON_BLOCK_ROADSIDE_NAMES.get(bname, bname)

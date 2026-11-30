@@ -119,7 +119,11 @@ def _make_night_state(
         "on_fire": False,
         "nearest_hostile": nearest_hostile,
     }
-    inv_items = [{"name": k, "count": v} for k, v in (items or {}).items() if v > 0]
+    inv_items = [
+        {"name": name, "count": count,
+         **({"durability": [250, 250]} if name == "iron_pickaxe" else {})}
+        for name, count in (items or {}).items() if count > 0
+    ]
     st.inventory = {"items": inv_items, "held": inv_items[0] if inv_items else None, "empty_slots": 20}
     st.inventory_dirty = False
     if safe_mode:

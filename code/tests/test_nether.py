@@ -5,12 +5,16 @@ import unittest
 from unittest.mock import patch
 
 from mcagent.client import ApiError
+from mcagent.loop.policy import RulePlanner
+from mcagent.planner.skill_choice import menu, validate_choice
 from mcagent.runtime import EnvBlocked, Replan, State
 from mcagent.skills import REGISTRY
-from mcagent.skills.nether import BuildAndEnterPortal, MineObsidian
+from mcagent.skills.diamond import CraftDiamondGear, MineDiamond
+from mcagent.skills.nether import BuildAndEnterPortal, GatherFlint, MineObsidian
 from mcagent.skills.nether_portal import Frame
 from mcagent.skills.scripted_world import ScriptedWorld
 from mcagent.skills.testing import GridWorld, drive
+from mcagent.skills.world_memo import memo_for
 
 _PICK = "diamond_pickaxe"
 _FRAME = Frame((-1, 64, 1), "x")
@@ -111,6 +115,47 @@ class NetherContractTests(unittest.TestCase):
         self.assertTrue(MineObsidian.blocked(State()))
         self.assertTrue(BuildAndEnterPortal.blocked(State()))
 
+    def test_early_inventory_blocks_late_skills_in_the_model_fallback(self):
+        choices = {
+            MineDiamond: {},
+            CraftDiamondGear: {"item": "diamond_pickaxe"},
+            MineObsidian: {},
+            BuildAndEnterPortal: {},
+        }
+        for items in ({}, {"stone_pickaxe": 1}):
+            _, state = NetherWorld(items=items).session()
+            ready, _, held = menu(state).partition("暂不可启动（原因）：")
+            for skill, args in choices.items():
+                with self.subTest(items=items, skill=skill.name):
+                    self.assertTrue(skill.blocked(state))
+                    self.assertNotIn(f"- {skill.name}(", ready)
+                    self.assertIn(f"- {skill.name}：", held)
+                    ok, _ = validate_choice({"skill": skill.name, "args": args}, state)
+                    self.assertFalse(ok)
+
+    def test_obsidian_gate_accepts_owned_obsidian_or_diamond_tier_pick(self):
+        for items in ({"obsidian": 1}, {_PICK: 1}, {"netherite_pickaxe": 1}):
+            with self.subTest(items=items):
+                _, state = NetherWorld(items=items).session()
+                self.assertEqual(MineObsidian.blocked(state), "")
+
+    def test_portal_gate_needs_full_stock_or_witnessed_overworld_portal(self):
+        _, state = NetherWorld(items={"obsidian": 9, "flint_and_steel": 1}).session()
+        memo = memo_for(state)
+        memo.record_active_portal(_ACTIVE.inside[0], dimension="the_nether")
+        self.assertIn("黑曜石", BuildAndEnterPortal.blocked(state))
+        memo.record_active_portal(_ACTIVE.inside[0], dimension="overworld")
+        self.assertEqual(BuildAndEnterPortal.blocked(state), "")
+
+        _, stocked = NetherWorld(items={"obsidian": 10}).session()
+        self.assertEqual(BuildAndEnterPortal.blocked(stocked), "")
+        _, buckets_only = NetherWorld(items={"water_bucket": 1, "lava_bucket": 1}).session()
+        self.assertTrue(BuildAndEnterPortal.blocked(buckets_only))
+        world = NetherWorld()
+        world.st["dimension"] = "minecraft:the_nether"
+        _, landed = world.session()
+        self.assertEqual(BuildAndEnterPortal.blocked(landed), "")
+
     def test_materials_are_observed_route_candidates(self):
         world = NetherWorld(items={_PICK: 1, "water_bucket": 1, "obsidian": 4,
                                    "cobblestone": 1, "flint_and_steel": 1})
@@ -121,7 +166,6 @@ class NetherContractTests(unittest.TestCase):
         self.assertEqual(BuildAndEnterPortal.material_plan({}, state),
                          (("obsidian", 4, "consume"), ("cobblestone", 1, "borrow"),
                           ("flint_and_steel", 1, "borrow")))
-        self.assertEqual(BuildAndEnterPortal.material_plan({"prepare_flint": True}, state), ())
 
 
 class ObsidianTests(unittest.TestCase):
@@ -353,12 +397,13 @@ class PortalTests(unittest.TestCase):
         world.queue("move_to", _arrive())
         world.queue("advancements", {"advancements": [
             {"id": "minecraft:story/enter_the_nether", "status": "completed"}]})
-        steps, _, _ = self.run_skill(world)
+        steps, _, state = self.run_skill(world)
         self.assertEqual([step["op"] for step in steps], ["move_to", "stop", "portal_landing"])
         ops = [op for op, _ in world.calls]
         self.assertLess(ops.index("stop"), ops.index("destination_block"))
         self.assertTrue(steps[-1]["advancement_confirmed"])
         self.assertEqual(steps[-1]["result"]["pos"], [80.5, 50, -30.5])
+        self.assertTrue(memo_for(state).has_active_portal(dimension="overworld"))
         self.assertEqual(ops.count("move_to"), 1)
         world.assert_exhausted()
 
@@ -511,7 +556,7 @@ class PortalTests(unittest.TestCase):
 
     def test_flint_preparation_reads_gravel_change_and_pickup(self):
         pos = (2, 64, 1)
-        world = NetherWorld(extra={pos: "gravel"}, observed=(pos,))
+        world = NetherWorld(items={"iron_ingot": 1}, extra={pos: "gravel"}, observed=(pos,))
 
         def digs_flint(world, *, pos, **kwargs):
             del world.blocks[tuple(pos)]
@@ -519,15 +564,20 @@ class PortalTests(unittest.TestCase):
             return {"dug": "gravel"}
 
         world.queue("dig", digs_flint)
-        steps, _, state = self.run_skill(world, prepare_flint=True)
+        ex, state = world.session()
+        self.assertTrue(BuildAndEnterPortal.blocked(state))
+        skill, _, _ = RulePlanner()._apply_nether_preflight(state, "build_and_enter_portal", {})
+        self.assertIsInstance(skill, GatherFlint)
+        steps = drive(skill, ex, state)
         self.assertEqual([step["purpose"] for step in steps], ["gather_flint"])
         self.assertEqual(state.count("flint"), 1)
         world.assert_exhausted()
 
     def test_flint_missing_no_gravel_is_environment_failure(self):
         world = NetherWorld()
+        ex, state = world.session()
         with self.assertRaises(EnvBlocked) as caught:
-            self.run_skill(world, prepare_flint=True)
+            drive(GatherFlint(), ex, state)
         self.assertEqual(caught.exception.missing_predicate, "accessible_flint")
         self.assertEqual(caught.exception.wake_on, "chunk_moved")
         self.assertIn("5 处", caught.exception.searched_volume)

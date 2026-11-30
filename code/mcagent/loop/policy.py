@@ -962,7 +962,7 @@ class RulePlanner:
     ) -> tuple[Optional[Skill], str, dict[str, Any]]:
         """Enforce overworld pre-flight readiness before entering a Nether portal."""
         eff_args = dict(args or {})
-        if skill_name != "build_and_enter_portal" or eff_args.get("prepare_flint"):
+        if skill_name != "build_and_enter_portal":
             return None, "", eff_args
         st = state.snapshot()
         dim = str(st.get("dimension") or "overworld").removeprefix("minecraft:").strip().lower() or "overworld"
@@ -1000,7 +1000,7 @@ class RulePlanner:
                 if cand is not None:
                     return cand, "下界行前检查：先合成打火石", eff_args
             elif state.count("flint") < 1:
-                cand, _, _ = self._diagnose_skill("build_and_enter_portal", {"prepare_flint": True}, state)
+                cand, _, _ = self._diagnose_skill("gather_flint", {}, state)
                 if cand is not None:
                     return cand, "下界行前检查：先采掘砂砾补齐燧石", eff_args
 

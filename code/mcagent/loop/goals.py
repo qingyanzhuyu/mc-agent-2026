@@ -605,7 +605,7 @@ GOALS: tuple[GoalSpec, ...] = (
         gather_when_blocked=True,
         gather_fallbacks=(
             ("obsidian>=10", "mine_obsidian", (("count", 10),)),
-            ("flint|flint_and_steel>=1", "build_and_enter_portal", (("prepare_flint", True),)),
+            ("flint|flint_and_steel>=1", "gather_flint", ()),
             ("iron_ingot|flint_and_steel>=1", "smelt_iron", (("count", 1),)),
             ("flint_and_steel>=1", "craft_iron_gear", (("item", "flint_and_steel"),)),
         ),

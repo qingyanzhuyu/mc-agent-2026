@@ -95,7 +95,15 @@ class FoodAndNightIronTests(unittest.TestCase):
                 self.assertIs(self.planner._apply_pre_mine_food_gate(state, choice), choice)
 
     def test_night_crafts_and_wears_gear_in_order_before_resuming_mining(self):
-        world = ScriptedWorld(pos=(0.5, 40.0, 0.5), blocks={(1, 40, 0): "crafting_table"}, items={
+        class GearWorld(ScriptedWorld):
+            def inventory(self, timeout=10):
+                inv = super().inventory(timeout)
+                for row in inv["items"]:
+                    if row["name"] == "iron_pickaxe":
+                        row["durability"] = [250, 250]
+                return inv
+
+        world = GearWorld(pos=(0.5, 40.0, 0.5), blocks={(1, 40, 0): "crafting_table"}, items={
             "stone_pickaxe": 1, "stone_sword": 1, "oak_log": 2, "iron_ingot": 3,
             "furnace": 1, "coal": 4, "cooked_beef": 1,
         })

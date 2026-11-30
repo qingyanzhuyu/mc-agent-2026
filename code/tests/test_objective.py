@@ -16,7 +16,8 @@ def _state(**items: int) -> State:
     state.set_status({"ready": True, "alive": True, "health": 20, "food": 20,
                       "is_day": True, "dimension": "overworld"})
     state.set_inventory({"items": [
-        {"name": name, "count": count, "slot": slot}
+        {"name": name, "count": count, "slot": slot,
+         **({"durability": [250, 250]} if name == "iron_pickaxe" else {})}
         for slot, (name, count) in enumerate(items.items())
     ]})
     return state

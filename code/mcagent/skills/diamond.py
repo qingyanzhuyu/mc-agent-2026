@@ -122,8 +122,7 @@ def _safe_bonus_excavation(ex, origin, ore, protected) -> bool:
     return _dry_name(block) in BONUS_ORES and block.get("diggable") is not False
 
 
-def _world_block(state) -> str:
-    st = state.snapshot()
+def _world_block(st) -> str:
     if not st.get("ready") or not st.get("alive") or not bare(st.get("dimension")):
         return "尚无当前维度及可行动状态，无法观察钻石线地形或窗口"
     return ""
@@ -171,7 +170,7 @@ def _hand_pick(ex, state, minimum: int):
     return pick
 
 
-def _nearby_loot(ex, state, names, goal_qty: int, status):
+def _nearby_loot(ex, state, goals: dict[str, int], status):
     """Only open exposed containers from the observed stance, and operate a single slot action."""
     for pos in _nearby(ex, state, CONTAINERS, radius=4, limit=3):
         dimension = bare(status.get("dimension"))
@@ -194,7 +193,7 @@ def _nearby_loot(ex, state, names, goal_qty: int, status):
         if (not is_storage_window(view, block) or _cell(current["pos"]) != _cell(status["pos"])
                 or not _in_reach(ex, current, pos, reach=3)):
             continue
-        for item in names:
+        for item, goal_qty in goals.items():
             available = window_amount(view, "container", item)
             take = min(available, goal_qty - state.count(item))
             if take > 0:
@@ -325,15 +324,16 @@ class MineDiamond(Skill):
     def blocked(cls, state) -> str:
         if state.count("diamond"):
             return ""
-        wb = _world_block(state)
-        if wb:
-            return wb
-        st_snap = state.snapshot() or {}
+        st_snap = state.snapshot()
+        if reason := _world_block(st_snap):
+            return reason
         raw_hp = st_snap.get("health", 20.0)
         hp_val = float(raw_hp) if isinstance(raw_hp, (int, float)) and not isinstance(raw_hp, bool) and math.isfinite(raw_hp) else 20.0
         unprotected = not has_equipped_armor(state) and state.count("shield") < 1
         if hp_val <= 8.0 and unprotected:
             return f"低血量无甲无盾(hp={hp_val:.1f}<=8.0)，暂缓下探深层采钻，优先补粮回血"
+        if _pick(state.inventory, _IRON_PICKS, 1) is None:
+            return "采钻需要有耐久的铁镐、钻石镐或下界合金镐"
         return ""
 
     @classmethod
@@ -351,7 +351,7 @@ class MineDiamond(Skill):
             return
         status = _safe_status(ex, state)
         try:
-            yield from _nearby_loot(ex, state, ("diamond",), goal_qty, status)
+            yield from _nearby_loot(ex, state, {"diamond": goal_qty}, status)
         except Replan:
             looted = state.count("diamond")
             if initial < looted < goal_qty:
@@ -814,6 +814,14 @@ def _already_has_gear(item: str, state) -> bool:
     return _pick(state.inventory, _DIAMOND_PICKS, 1) is not None
 
 
+def _known_stored_diamonds(state, dimension: str) -> int:
+    memo = _world_memo(state)
+    camp = memo.get_camp(dimension=dimension) if memo is not None else None
+    if camp and (camp.get("chest") or camp.get("chests")):
+        return camp["stored_items"].get("diamond", 0)
+    return 0
+
+
 @register
 class CraftDiamondGear(Skill):
     name = "craft_diamond_gear"
@@ -824,7 +832,15 @@ class CraftDiamondGear(Skill):
 
     @classmethod
     def blocked(cls, state) -> str:
-        return "" if any(_already_has_gear(item, state) for item in cls.params["item"].choices) else _world_block(state)
+        if any(_already_has_gear(item, state) for item in cls.params["item"].choices):
+            return ""
+        st = state.snapshot()
+        if reason := _world_block(st):
+            return reason
+        dimension = bare(st.get("dimension"))
+        if state.count("diamond") < 1 and not _known_stored_diamonds(state, dimension):
+            return "背包和已知营地箱均无钻石，先获取钻石"
+        return ""
 
     @classmethod
     def material_plan(cls, args: dict, state) -> tuple[tuple[str, int, str], ...]:
@@ -843,11 +859,17 @@ class CraftDiamondGear(Skill):
             return
         status = _safe_status(ex, state)
         names = _ARMOR if item == "diamond_boots" else _DIAMOND_PICKS
-        yield from _nearby_loot(ex, state, names, 1, status)
+        ingredients = RECIPES[item].ingredients
+        loot_goals = dict.fromkeys(names, 1)
+        diamonds_needed = next(count for ingredient, count in ingredients if ingredient == "diamond")
+        if (state.count("diamond") < diamonds_needed
+                and _known_stored_diamonds(state, bare(status.get("dimension")))):
+            loot_goals["diamond"] = diamonds_needed
+        yield from _nearby_loot(ex, state, loot_goals, status)
         if _already_has_gear(item, state):
             return
         _fresh_inventory(ex, state)
-        for ingredient, count in RECIPES[item].ingredients:
+        for ingredient, count in ingredients:
             if state.count(ingredient) < count:
                 raise Replan(f"合成 {item} 缺材料：需要 {count} 个 {ingredient}，请先补足")
         current = _safe_status(ex, state, bare(status.get("dimension")) or None)
