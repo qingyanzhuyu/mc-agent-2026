@@ -22,7 +22,8 @@ from ..skills.batch_dig import DIG_TARGET_ERRORS, FAST_DIG_REACH, batch_dig_and_
 from ..skills.base import Param, Skill, failure, rec
 from ..skills.items import AIR, MINE_TRAILS, NAV_FAIL_CODES, bare, best_pickaxe, is_clear_space, pick_placeable, total_placeable
 from ..skills.mine_return import is_underground_in_mine, prepare_crafting_table_spot, return_to_surface_from_mine
-from ..skills.ore_ledger import mine_reachable_ores_and_record
+from ..skills.mining import MiningToolUnavailable, prepare_mining_pick
+from ..skills.ore_ledger import mine_reachable_ores_and_record, ore_category
 from ..skills.reach import settle_dry_landing
 from ..skills.recipes import craft_recipe
 from ..skills.registry import register
@@ -2009,13 +2010,19 @@ class MineStone(Skill):
             if "held" in inv and bare((inv.get("held") or {}).get("name")) != pick:
                 raise Replan("装备镐后手持未确认，停止采石并重新观察工具")
 
-    def _prepare_stair_pickaxe(self, ex: "Executor", state: "State", name: str) -> Iterator[dict]:
-        if (
+    def _prepare_stair_pickaxe(self, ex: "Executor", state: "State", name: str) -> Generator[dict, None, bool]:
+        if ore_category(name) == "copper_ore":
+            try:
+                yield from prepare_mining_pick(ex, state)
+            except MiningToolUnavailable:
+                return False
+        elif (
             name not in PEEL_SURFACE
             and name not in ("sand", "red_sand", "gravel", "clay", "snow", "snow_layer", "snow_block", "powder_snow", "leaves")
             and not name.endswith("_leaves")
         ):
             yield from self._prepare_pickaxe(ex, state)
+        return True
 
     def _check_dig_tool(self, state: "State", result: dict) -> None:
         if result.get("warning"):
@@ -2197,7 +2204,9 @@ class MineStone(Skill):
                             blk = _get_block(ex, vc, [sx, clear_y, sz], dim)
                             bname = bare(blk.get("name", ""))
                             if bname and bname not in AIR and bname not in ("water", "lava", "crafting_table"):
-                                yield from self._prepare_stair_pickaxe(ex, state, bname)
+                                if not (yield from self._prepare_stair_pickaxe(ex, state, bname)):
+                                    stair_origin, reobserve_stair = None, True
+                                    break
                                 st_now = state.refresh_status(ex.client, max_age_s=0)
                                 for _ in range(4):
                                     if (st_now.get("on_ground") is not False or not st_now.get("alive", True)
@@ -2250,8 +2259,8 @@ class MineStone(Skill):
                                 bname
                                 and bname == dug_stair_cells.get(clear_y)
                                 and bname not in ("sand", "red_sand", "gravel", "water", "lava", "flowing_water", "flowing_lava", "crafting_table", "bedrock")
+                                and (yield from self._prepare_stair_pickaxe(ex, state, bname))
                             ):
-                                yield from self._prepare_stair_pickaxe(ex, state, bname)
                                 cur = state.refresh_status(ex.client, max_age_s=0).get("pos") or state.pos
                                 if not _is_under_feet(cur, clear_pos):
                                     dug_res = yield from nav.dig_with_recovery(

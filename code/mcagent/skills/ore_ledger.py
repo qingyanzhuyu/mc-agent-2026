@@ -30,8 +30,8 @@ WOOD_OR_BETTER_PICKS: tuple[str, ...] = (
     "netherite_pickaxe", "diamond_pickaxe", "iron_pickaxe",
     "copper_pickaxe", "stone_pickaxe", "golden_pickaxe", "wooden_pickaxe",
 )
-STONE_OR_BETTER_PICK_ORDER: tuple[str, ...] = (
-    "netherite_pickaxe", "diamond_pickaxe", "iron_pickaxe", "copper_pickaxe", "stone_pickaxe",
+STONE_OR_BETTER_PICK_ORDER: tuple[str, ...] = tuple(
+    pick for pick in PICKAXE_ORDER if pick in STONE_OR_BETTER_PICKS
 )
 IRON_OR_BETTER_PICK_ORDER: tuple[str, ...] = (
     "netherite_pickaxe", "diamond_pickaxe", "iron_pickaxe",
@@ -62,9 +62,9 @@ NETHER_ALL_ORES: tuple[str, ...] = (
 ORE_MIN_PICKS: dict[str, tuple[str, ...]] = {
     "coal_ore": WOOD_OR_BETTER_PICKS,
     "deepslate_coal_ore": WOOD_OR_BETTER_PICKS,
-    "copper_ore": WOOD_OR_BETTER_PICKS,
-    "deepslate_copper_ore": WOOD_OR_BETTER_PICKS,
-    "raw_copper_block": WOOD_OR_BETTER_PICKS,
+    "copper_ore": STONE_OR_BETTER_PICK_ORDER,
+    "deepslate_copper_ore": STONE_OR_BETTER_PICK_ORDER,
+    "raw_copper_block": STONE_OR_BETTER_PICK_ORDER,
     "nether_quartz_ore": WOOD_OR_BETTER_PICKS,
     "nether_gold_ore": WOOD_OR_BETTER_PICKS,
     "iron_ore": STONE_OR_BETTER_PICK_ORDER,

@@ -117,6 +117,20 @@ class MiningReobserveTests(unittest.TestCase):
                 self.assertEqual(world.blocks[(191, 73, 96)], "stone")
                 self.assertEqual(state.count("cobblestone"), 1)
 
+    def test_mine_stone_takes_alternate_stair_to_avoid_copper_with_wooden_pick(self):
+        copper = (1, 65, 0)
+        world = RichGridWorld(blocks={
+            copper: "copper_ore", (1, 62, 0): "sandstone",
+            (-1, 65, 0): "dirt", (-1, 62, 0): "sandstone", (-2, 62, 0): "stone",
+        }, items={"wooden_pickaxe": 1})
+        world.st["held"] = {"name": "wooden_pickaxe"}
+        ex, state = world.session()
+
+        drive(make("mine_stone", {"count": 1}), ex, state)
+
+        self.assertEqual(world.blocks.get(copper), "copper_ore")
+        self.assertEqual(state.count("cobblestone"), 1)
+
     def test_ep41_shallow_stone_requires_observed_safe_adjacent_stance(self):
         class ObservedWorld(RichGridWorld):
             def get_block(self, pos):
