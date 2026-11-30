@@ -234,7 +234,7 @@ class MainLoop:
             return False
 
     def _relog_chunk(self) -> Optional[tuple[str, int, int]]:
-        pos = self._pos_tuple(self.state)
+        pos = self._pos_tuple(self.state.st)
         if pos is None:
             return None
         return bare(self.state.st.get("dimension") or "overworld"), math.floor(pos[0] / 16), math.floor(pos[2] / 16)

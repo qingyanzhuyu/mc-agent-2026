@@ -755,6 +755,36 @@ class ObjectiveStrategyAsyncAndTriggersTests(unittest.TestCase):
         self.assertIsNotNone(d_second.skill)
         self.assertEqual(d_second.skill.name, "emergency_camp")
 
+    def test_async_skill_fallback_cannot_redispatch_environment_blocked_recipe(self) -> None:
+        state = self._fresh_state(pos=[0.5, 20.0, 0.5])
+        state.set_inventory({"items": [
+            {"name": "oak_planks", "count": 3}, {"name": "stick", "count": 3}, {"name": "cobblestone", "count": 3},
+        ]})
+        craft = REGISTRY["craft_gear"]
+        for item in ("wooden_pickaxe", "stone_pickaxe"):
+            with self.subTest(item=item):
+                llm = LLMClient(
+                    key="k", fast_proxy="", clock=self.clock, log=None,
+                    poster=lambda *a: _ok_json({"skill": craft.name, "args": {"item": item}, "why": "补装备"}),
+                )
+                planner = CampaignPlanner(
+                    strategy="llm", llm=llm, ledger=(), registry={craft.name: craft}, clock=self.clock,
+                )
+                planner.record_environment_block(
+                    craft(item="wooden_pickaxe"),
+                    EnvBlocked("站位无法补镐", missing_predicate="mine_exit_pickaxe",
+                               searched_volume="背包与站位", wake_on="cell_or_inventory_changed"),
+                    state,
+                )
+                self.assertIsNone(planner.select(state, []).skill)
+                self._wait_worker(planner)
+                decision = planner.select(state, [])
+                if item == "wooden_pickaxe":
+                    self.assertIsNotNone(planner.rules.environment_block("craft:wooden_pickaxe"))
+                    self.assertIsNone(decision.skill)
+                else:
+                    self.assertEqual(decision.skill.args, {"item": "stone_pickaxe"})
+
     def test_require_iron_gate_and_dry_cli_strategy_llm(self) -> None:
         calls = {"n": 0}
         llm = LLMClient(

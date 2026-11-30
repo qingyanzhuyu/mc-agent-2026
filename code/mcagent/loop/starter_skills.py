@@ -921,6 +921,7 @@ class ScoutIsland(Skill):
                 climb_cands.append((grid_visited_pen, visited_pen, stand_dy, closer_to_wood, wood_order, -spiral_proj, p))
 
         attempted_recovery, attempted_water_escape = False, False
+        attempted_surface_route = False
         checked_canopy = False
         repeated_landing: Optional[list[float]] = None
         tried_stair_edges: set[tuple[tuple[int, int, int], int, int]] = set()
@@ -936,8 +937,12 @@ class ScoutIsland(Skill):
             ):
                 return
             if repeated_landing is not None and same_scout_recovery_area(end, repeated_landing):
+                if end_st.get("on_ground") is False:
+                    return
                 raise EnvBlocked(
-                    "探索反复落在同一凹坑，其他安全出口和上阶均未能脱困",
+                    "探索反复落在同一凹坑，其他安全出口和上阶均未能脱困 "
+                    f"(pos={[round(float(v), 1) for v in end]}, pick={best_pickaxe(state)}, "
+                    f"placeables={total_placeable(state)}, protected={_is_protected(end)})",
                     missing_predicate="safe_scout_route",
                     searched_volume="可见陆地及近场落脚点、上阶和返程路点",
                     wake_on="pit_exit_or_inventory_changed",
@@ -1601,10 +1606,15 @@ class ScoutIsland(Skill):
                 allow_above_sea=True, min_target_y=scout_start_pos[1],
             ))
 
-        def _try_underground_surface_escape() -> Generator[dict, None, bool]:
-            """身处地下矿坑且近场石壁全无两格净空时，优先回已知地表站点/草地，否则安全向上挖阶梯脱困。"""
-            nonlocal st, cur, stalled_exit
-            # 1) 优先尝试回到已知地表工作站或高处草地
+        def _try_known_surface_route(
+            *, above_y: Optional[float] = None,
+        ) -> Generator[dict, None, tuple[bool, Optional[float]]]:
+            """每轮最多一次：尝试已知高处站点或草地，复测位移与高度。"""
+            nonlocal st, cur, stalled_exit, attempted_surface_route
+            if attempted_surface_route:
+                return False, None
+            attempted_surface_route = True
+            min_y = max(float(cur[1]), above_y) if above_y is not None else float(cur[1])
             surface_targets: list[list[float]] = []
             station_cells: list[tuple[int, int, int]] = []
             if hasattr(memo, "stations"):
@@ -1613,7 +1623,7 @@ class ScoutIsland(Skill):
                 station_cells.append((math.floor(kt[0]), math.floor(kt[1]), math.floor(kt[2])))
             seen_st: set[tuple[int, int, int]] = set()
             for sc in station_cells:
-                if sc in seen_st or sc[1] <= cur[1] + 1.5 or _is_protected(sc):
+                if sc in seen_st or sc[1] <= min_y + 1.5 or _is_protected(sc):
                     continue
                 seen_st.add(sc)
                 if eye_to_block_dist(st, sc) <= 48.0:
@@ -1622,7 +1632,7 @@ class ScoutIsland(Skill):
                 grass = ex.client.find_blocks(types=["grass_block", "sand"], radius=min(max(r, 32), 48), limit=30)
                 for gb in (grass.get("blocks") or []):
                     gp = gb.get("pos")
-                    if isinstance(gp, list) and len(gp) == 3 and gp[1] > cur[1] + 1.5 and not _is_protected(gp, radius=8.0):
+                    if isinstance(gp, list) and len(gp) == 3 and gp[1] > min_y + 1.5 and not _is_protected(gp, radius=8.0):
                         surface_targets.append([gp[0] + 0.5, float(gp[1] + 1), gp[2] + 0.5])
             except ApiError:
                 pass
@@ -1649,18 +1659,24 @@ class ScoutIsland(Skill):
                 st, cur = _refresh_stance(ex, state)
                 # 防止官方服务端因同 X/Z（水平距 <= rng）直接返 ok=true 却原地未攀升（如地下 Y=52 目标正上方 Y=63）
                 climbed = (float(cur[1]) - float(before_s[1])) >= 0.8
+                if above_y is not None and cur[1] <= above_y + 0.5:
+                    continue
                 reached = math.dist(cur, dest) <= 3.0
                 if math.dist(cur, before_s) < 0.8 or (not climbed and not reached):
                     continue
                 VISITED_ANCHORS.append((float(cur[0]), float(cur[2])))
                 if _is_valid_pos3(cur):
                     memo.mark_grid_visited(cur, dimension=dim)
-                return True
+                return True, None
 
-            # 2) 若周边全封死在地下或地表凹坑，优先安全向上开 1x2 阶梯或连续交替垫块脱困
-            surface_goal_y = min((float(t[1]) for t in surface_targets), default=None)
+            return False, min((float(t[1]) for t in surface_targets), default=None)
+
+        def _try_underground_surface_escape() -> Generator[dict, None, bool]:
+            climbed, surface_goal_y = yield from _try_known_surface_route()
+            if climbed:
+                return True
             return (yield from _try_staircase_climb_out(
-                allow_above_sea=bool(surface_targets),
+                allow_above_sea=surface_goal_y is not None,
                 goal_y=surface_goal_y,
             ))
 
@@ -1763,6 +1779,12 @@ class ScoutIsland(Skill):
         if not attempted_recovery:
             fallback_dest = cands[0][-1] if cands else (list(target_wood.pos) if target_wood is not None else None)
             if (yield from _try_final_local_recovery(fallback_dest)):
+                return
+        if underground and repeated_landing is not None:
+            prior_height = max(float(cur[1]), float(scout_start_pos[1]))
+            climbed, _ = yield from _try_known_surface_route(above_y=prior_height)
+            if climbed:
+                RECENT_RECOVERY_LANDINGS.clear()
                 return
         _suspend_unchanged_exit(no_land=attempts == 0)
         if last_nav_err is not None:

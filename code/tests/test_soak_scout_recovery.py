@@ -4,7 +4,7 @@ import unittest
 from mcagent.client import ApiError
 from mcagent.loop import reset_world_memo
 from mcagent.loop.policy import RulePlanner
-from mcagent.loop.starter_skills import RECENT_RECOVERY_LANDINGS, VISITED_ANCHORS
+from mcagent.loop.starter_skills import KNOWN_TABLES, RECENT_RECOVERY_LANDINGS, VISITED_ANCHORS
 from mcagent.runtime import EnvBlocked, Replan
 from mcagent.skills import make
 from mcagent.skills.base import _COOLDOWN
@@ -103,6 +103,68 @@ class ScoutRecoveryTests(unittest.TestCase):
         drive(make("scout_island"), ex, state)
         self.assertEqual(state.pos, [7.5, 50.0, 0.5])
         self.assertEqual(VISITED_ANCHORS, [(7.5, 0.5)])
+
+    def _spent_low_pit(self, *, table_error=None):
+        # Open sky over the upper step keeps this on the ordinary pit path,
+        # not the mine-return path. Adjacent rock still blocks further ascent.
+        blocks = {
+            (x, y, z): "stone"
+            for x in range(-1, 3)
+            for y in range(17, 24)
+            for z in range(-1, 2)
+        }
+        for y in range(20, 24):
+            del blocks[0, y, 0]
+        for y in (19, 20, 21):
+            del blocks[1, y, 0]
+        blocks[18, 18, 0] = "stone"
+        blocks[9, 30, 0] = "crafting_table"
+        table = (9.5, 30.0, 0.5)
+        failures = {(18.5, 19.0, 0.5): "path_not_found"}
+        if table_error:
+            failures[table] = table_error
+        world = ScoutFailureWorld(blocks=blocks, failures=failures)
+        world.st["pos"] = [0.5, 20.0, 0.5]
+        world.items.update(oak_planks=3, stick=3, cobblestone=128)
+        KNOWN_TABLES.append(table)
+        RECENT_RECOVERY_LANDINGS.extend([(1.5, 19.0, 0.5)] * 2)
+        return world
+
+    def test_repeated_low_pit_landing_tries_known_upper_route(self):
+        world = self._spent_low_pit()
+        ex, state = world.session()
+        steps = drive(make("scout_island"), ex, state)
+        self.assertIn("move_to_recover", [step["op"] for step in steps])
+        self.assertEqual(state.pos, [9.5, 30.0, 0.5])
+        self.assertEqual(VISITED_ANCHORS, [(9.5, 0.5)])
+        self.assertFalse(RECENT_RECOVERY_LANDINGS)
+
+    def test_exhausted_upper_route_waits_for_pit_exit_or_inventory_change(self):
+        for change in ("position", "inventory"):
+            with self.subTest(change=change):
+                reset_world_memo()
+                world = self._spent_low_pit(table_error="path_not_found")
+                ex, state = world.session()
+                scout = make("scout_island")
+                planner = RulePlanner({scout.name: type(scout)}, ledger=())
+                self.assertEqual(planner.choose(state).skill.name, scout.name)
+                with self.assertRaises(EnvBlocked) as blocked:
+                    drive(scout, ex, state)
+                self.assertEqual(blocked.exception.missing_predicate, "safe_scout_route")
+                self.assertEqual(state.pos, [0.5, 20.0, 0.5])
+                self.assertEqual(ex.acts, ["move_to"] * 4)
+                self.assertEqual(world.calls.count(("move_to", {"pos": [9.5, 30.0, 0.5]})), 1)
+                planner.record_environment_block(scout, blocked.exception, state)
+                self.assertIsNone(planner.choose(state).skill)
+
+                if change == "position":
+                    world.st["pos"] = [6.5, 20.0, 0.5]
+                    state.set_status(world.status())
+                else:
+                    world.items["oak_planks"] += 1
+                    state.invalidate_inventory()
+                    state.refresh_inventory(world)
+                self.assertEqual(planner.choose(state).skill.name, scout.name)
 
     def test_failed_farthest_candidate_yields_then_moves_to_alternative(self):
         world = ScoutFailureWorld(failures={(18.5, 64, 0.5): "path_not_found"})

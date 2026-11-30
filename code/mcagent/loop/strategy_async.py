@@ -309,6 +309,10 @@ def poll_async_scheduler(orch: "StrategyOrchestrator", state: State, now: float)
                 chosen_skill = skill_choice.from_choice(choice_obj, state, ready_registry, p.min_verified)
             else:
                 errs.extend(v_errs)
+        # 注册表过滤的是类模板（如 craft:{item}）；采纳前还要检查实参绑定后的目标。
+        if chosen_skill is not None and p.rules.environment_block(chosen_skill.goal):
+            errs.append(f"{chosen_skill.goal} 环境条件尚未变化")
+            chosen_skill = None
         if p.on_llm_telemetry is not None:
             cum_p = int(p.llm.stats.get("prompt_tokens", 0)) if p.llm else 0
             cum_c = int(p.llm.stats.get("completion_tokens", 0)) if p.llm else 0
