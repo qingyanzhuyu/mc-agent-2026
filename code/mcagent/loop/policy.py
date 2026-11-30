@@ -21,7 +21,8 @@ from ..skills import base as skill_base
 from ..skills import camp_plan as _camp_plan
 from ..skills.furnace_lease import best_fuel_for
 from ..skills.iron import SmeltIron, has_ready_iron_lease
-from ..skills.items import best_pickaxe
+from ..skills.items import bare, best_axe, best_pickaxe
+from ..skills.mine_return import is_in_known_mine
 from ..skills.nether_portal import nether_preflight_missing
 from ..skills.night_shelter import (
     hostile_clear, is_night_shelter_window, safe_for_night_work, shelter_at_stance, shelter_hazard, should_open_shelter,
@@ -88,6 +89,9 @@ _CORE_HUB_GOALS = frozenset({"prep_wood", "mine_stone", "upgrade_tools", "smelt_
 _CORE_HUB_COOLDOWN_S = 60.0
 DEFAULT_RECON_INTERVAL_S: float = 900.0
 DEFAULT_RECON_INITIAL_DELAY_S: float = 300.0
+_WOOD_STOCK_RETRY_S = 90.0
+_WOOD_STOCK_RETRY_MOVE = 16.0
+_WOOD_STOCK_RETRY_ASCENT = 8.0
 
 
 @dataclass
@@ -416,6 +420,45 @@ class _HubSuspension:
         return None
 
 
+@dataclass(frozen=True)
+class _WoodStockSite:
+    pos: tuple[float, float, float]
+    server: Optional[str]
+    last_death: Optional[float]
+
+    @classmethod
+    def observe(cls, state: State) -> Optional[_WoodStockSite]:
+        st = state.st
+        pos = st.get("pos")
+        if bare(st.get("dimension")).strip().lower() != "overworld" or not (
+            isinstance(pos, (list, tuple)) and len(pos) == 3
+            and all(isinstance(n, (int, float)) and math.isfinite(n) for n in pos)
+        ):
+            return None
+        return cls(tuple(pos), st.get("server"), state.deaths[-1] if state.deaths else None)
+
+    def left_for(self, current: _WoodStockSite, entry: Optional[list[int]]) -> bool:
+        x, y, z = current.pos
+        px, py, pz = self.pos
+        if (
+            current.server != self.server or current.last_death != self.last_death
+            or math.hypot(x - px, z - pz) >= _WOOD_STOCK_RETRY_MOVE
+            or y - py >= _WOOD_STOCK_RETRY_ASCENT
+        ):
+            return True
+        if entry is None:
+            return False
+        sx, sy, sz = entry
+        return py < sy <= y and math.hypot(x - sx - 0.5, z - sz - 0.5) <= 2.0
+
+
+@dataclass(frozen=True)
+class _WoodStockFailures:
+    site: _WoodStockSite
+    count: int
+    retry_at: float
+
+
 def build_state_summary(state: State, *, goal_hint: str = "") -> str:
     """给技能级模型选择（兼容 `--llm`）的一屏状态摘要（遵守 J17）。战略层上下文见 `loop/context.py`。"""
     st = state.snapshot()
@@ -499,6 +542,9 @@ class RulePlanner:
         self._last_observed_pos: tuple[str, float, float] = ("overworld", 0.0, 0.0)
         self._fallback_explore_turn: int = 0
         self._night_wood_attempted = False
+        self._wood_stock_pending: Optional[tuple[Skill, State]] = None
+        self._wood_stock_failures: Optional[_WoodStockFailures] = None
+        self._wood_mine_block: Optional[_WoodStockSite] = None
         self.recon_interval_s: float = max(0.0, float(recon_interval_s))
         self.recon_initial_delay_s: float = max(0.0, float(recon_initial_delay_s))
         self._recon_started_at: float = float(self._clock())
@@ -595,6 +641,10 @@ class RulePlanner:
     def record_environment_block(self, skill: Skill, error: EnvBlocked, state: State) -> None:
         self._extract_pos(state)
         self._environment_blocks[skill.goal] = _EnvironmentBlock(error, _EnvironmentBlock.observe(error, state))
+        if skill.name == "gather_wood" and error.missing_predicate in ("mine_exit_route", "mine_exit_pickaxe"):
+            if (site := _WoodStockSite.observe(state)) is not None:
+                self._wood_mine_block = site
+        self._finish_wood_stock_attempt(skill.name, ok=False, skill=skill)
         self._last_selected_goal_id = None
 
     def refresh_environment_blocks(self, state: State) -> list[str]:
@@ -1645,6 +1695,7 @@ class RulePlanner:
         """同步服务端已达成进度，并将本轮技能耗时与失败次数记入对应目标以支持单轮止损。"""
         if completed_advs:
             self.completed_advancements.update(completed_advs)
+        self._finish_wood_stock_attempt(skill_name, ok=ok)
 
         gid = self._last_selected_goal_id
         matched_goal = self.ledger_map.get(gid) if gid else None
@@ -1824,8 +1875,42 @@ class RulePlanner:
                 shortest_cooldown = min(shortest_cooldown or remaining, remaining)
         return None, "", shortest_cooldown
 
+    def _finish_wood_stock_attempt(self, name: str, *, ok: bool, skill: Optional[Skill] = None) -> None:
+        pending, self._wood_stock_pending = self._wood_stock_pending, None
+        if pending is None or pending[0].name != name or (skill is not None and pending[0] is not skill):
+            return
+        if ok:
+            self._wood_stock_failures = None
+        elif (site := _WoodStockSite.observe(pending[1])) is not None:
+            prev = self._wood_stock_failures
+            count = min(2, prev.count + 1) if prev is not None and not prev.site.left_for(site, None) else 1
+            self._wood_stock_failures = _WoodStockFailures(site, count, self._clock() + _WOOD_STOCK_RETRY_S)
+
+    def _wood_stock_allowed(self, state: State) -> bool:
+        site = _WoodStockSite.observe(state)
+        if site is None or is_in_known_mine(state, site.pos):
+            return False
+        failures, mine_block = self._wood_stock_failures, self._wood_mine_block
+        if failures is None and mine_block is None:
+            return True
+
+        shaft = memo_for(state).get_mine_shaft(dimension="overworld")
+        entry = shaft["entry"] if shaft else None
+        # 通用 EnvBlocked 可因换格/背包变化解开，但低优先级补库存不能据此再尝试返程。
+        if mine_block is not None:
+            if not mine_block.left_for(site, entry):
+                return False
+            self._wood_mine_block = None
+        if failures is not None:
+            if failures.site.left_for(site, entry):
+                self._wood_stock_failures = None
+            elif failures.count >= 2 and self._clock() < failures.retry_at:
+                return not (best_pickaxe(state) or best_axe(state))
+        return True
+
     def choose(self, state: State) -> PlanDecision:
         self._last_selected_goal_id = None
+        self._wood_stock_pending = None
         self.refresh_environment_blocks(state)
         urgent = self.choose_survival_or_safe_mode(state)
         if urgent is not None:
@@ -1922,9 +2007,10 @@ class RulePlanner:
             )
 
         # 常规战役模式：已激活台账目标全部达成后维持基础物资安全库存并持续探索
-        if total_logs(state) * 4 + total_planks(state) < 8:
+        if total_logs(state) * 4 + total_planks(state) < 8 and self._wood_stock_allowed(state):
             gw = self._try_make("gather_wood", {"count": 3}, state)
             if gw is not None:
+                self._wood_stock_pending = (gw, state)
                 return PlanDecision(gw, "rule", "维持木料安全库存", routine_fallback=True)
 
         if total_cobble(state) < 16:
@@ -2280,12 +2366,16 @@ class CampaignPlanner:
 
     def select(self, state: State, recent_failures: list[str]) -> PlanDecision:
         self._pre_mine_wood = None
+        self.rules._wood_stock_pending = None
         bind_reservation_book(state, self.reservations)
         self.release_skill_materials()
         if not self.reservations.observe(state) and not state.inventory_dirty:
             self.reservations.reset(state)
         choice = self._apply_pre_mine_food_gate(state, self._select_skill(state, recent_failures))
         choice = self._apply_pre_mine_wood_gate(state, choice)
+        # 异步技能可替换 routine_fallback；只给实际选中的补库存实例记账。
+        if (pending := self.rules._wood_stock_pending) is not None and choice.skill is not pending[0]:
+            self.rules._wood_stock_pending = None
         if choice.skill is None or not (plan := _material_plan(choice.skill, state)):
             return choice
         consumer = f"{self._last_selected_goal_id or 'skill'}:{choice.skill.goal}"

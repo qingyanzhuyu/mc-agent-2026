@@ -40,6 +40,8 @@ def _step_blocks(material):
         (0, 58, 0): "stone", (1, 59, 0): "stone",
         (0, 61, 0): material, (1, 60, 0): material, (1, 61, 0): material,
         (-1, 58, 0): "stone",  # table support clear of the stairs
+        # Cover the starting tunnel without roofing either stair exit.
+        **{(x, 61, z): "stone" for x, z in ((2, 0), (-2, 0), (0, 2), (0, -2))},
     }
 
 

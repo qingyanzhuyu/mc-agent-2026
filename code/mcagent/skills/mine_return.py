@@ -65,6 +65,7 @@ _NATURAL_MINE_CEILING = (_SOFT_HAND_DIG | SOLID_SUPPORT | {"bedrock"}) - {
 }
 _MAX_CLIMB_ABOVE_TARGET = 16
 _SURFACE_ANCHOR_RADIUS = 96.0  # 水平距离，井深不影响地表锚点是否在附近。
+_CEILING_SIDES = ((2, 0), (-2, 0), (0, 2), (0, -2))
 _TRAIL_MOVE_TIMEOUT_S = 10.0
 _TRAIL_ENTRY_COOLDOWN_S = 30.0
 _log = logging.getLogger(__name__)
@@ -217,10 +218,13 @@ def _reference_surface_y(state: State, dim: str, trail: _MineTrail | None = None
     return median(nearby.values()) if nearby else None
 
 
+def _ceiling_cells(cx: int, cy: int, cz: int) -> list[Cell]:
+    return [(cx, cy + dy, cz) for dy in range(2, 21)]
+
+
 def _ceiling_names(ex: Executor, pos: Sequence[float | int]) -> Generator[str, None, None]:
     """观察正上方 2..20 格；接口 §3.4 不直接返回开放天空标记。"""
-    cx, cy, cz = block_cell(pos)
-    cells = [(cx, cy + dy, cz) for dy in range(2, 21)]
+    cells = _ceiling_cells(*block_cell(pos))
     if has_batch_get_blocks(ex.client):
         snap = get_cached_blocks(ex, cells)
         yield from (bare(snap[c].get("name")) for c in cells)
@@ -233,6 +237,18 @@ def _has_solid_mine_ceiling(ex: Executor, pos: Sequence[float | int], *, natural
     if natural_only:
         return any(n in _NATURAL_MINE_CEILING for n in names)
     return any(n and not is_clear_space(n) and not n.endswith(("_leaves", "_log")) for n in names)
+
+
+def _has_broad_natural_ceiling(ex: Executor, cell: Cell) -> bool:
+    cx, cy, cz = cell
+    if has_batch_get_blocks(ex.client):
+        columns = [_ceiling_cells(cx + dx, cy, cz + dz) for dx, dz in _CEILING_SIDES]
+        snap = get_cached_blocks(ex, [c for column in columns for c in column])
+        return all(any(bare(snap[c].get("name")) in _NATURAL_MINE_CEILING for c in column) for column in columns)
+    return all(
+        _has_solid_mine_ceiling(ex, (cx + dx, cy, cz + dz), natural_only=True)
+        for dx, dz in _CEILING_SIDES
+    )
 
 
 def _surface_reached(
@@ -272,6 +288,19 @@ def is_underground_in_mine(ex: Executor, state: State) -> bool:
         if sy <= cy <= sy + 1 and max(abs(cx - sx), abs(cz - sz)) <= 2:
             return False
 
+    if is_in_known_mine(state, pos):
+        return True
+    if not _has_solid_mine_ceiling(ex, pos, natural_only=True):
+        return False
+    # 高处的单列岩土可能是悬檐；四侧也要有天然顶板的正证据。
+    return pos[1] <= 56.0 or _has_broad_natural_ceiling(ex, (cx, cy, cz))
+
+
+def is_in_known_mine(state: State, pos: Sequence[float]) -> bool:
+    """仅凭主世界矿道/深度记录确认地下，不发观察请求。"""
+    cx, cy, cz = block_cell(pos)
+    memo = memo_for(state)
+
     # 井口和附近露天区域不能仅因存在一条旧矿道记录而被判成地下。
     shaft = memo.get_mine_shaft(dimension="overworld")
     if shaft:
@@ -291,7 +320,7 @@ def is_underground_in_mine(ex: Executor, state: State) -> bool:
         ref_y = _reference_surface_y(state, "overworld", _return_trail(state, pos))
         if ref_y is not None and py <= ref_y - 8.0:
             return True
-    return _has_solid_mine_ceiling(ex, pos, natural_only=True)
+    return False
 
 
 def _shaft_return_waypoints(cur: Sequence[float], entry: Sequence[float]) -> list[list[float]]:

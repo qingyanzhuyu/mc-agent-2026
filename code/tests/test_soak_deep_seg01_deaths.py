@@ -2545,10 +2545,10 @@ class TestSoakDeepSeg01Deaths(unittest.TestCase):
         self.assertTrue(ok_ret)
         self.assertEqual(recs, [], "open-sky riverbank must return immediately without hand-digging stone")
 
-        # 场景 B：同海拔 Y=62.4 但头顶存在实心石顶 -> 确为山洞/矿道，必须判 True
+        # 场景 B：同海拔 Y=62.4，但近场被天然石顶覆盖，仍是矿道。
         blocks_cave = {
             (-91, 61, 15): "stone",
-            (-91, 66, 15): "stone",
+            **{(x, 66, z): "stone" for x, z in ((-91, 15), (-89, 15), (-93, 15), (-91, 17), (-91, 13))},
         }
         w_cave = GridWorld(blocks=blocks_cave, pos=[-90.5, 62.4, 15.3], items={})
         w_cave.st.update(dimension="overworld", ready=True, alive=True, health=20.0, food=20)

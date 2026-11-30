@@ -318,16 +318,21 @@ class Phase1MineReturnShelterDeathTests(unittest.TestCase):
         memo.set_mine_shaft([0, 64, 0], dimension="overworld", lowest_y=34, lowest_pos=[0, 34, 0])
 
         planner = RulePlanner(ledger=(), registry={"gather_wood": GatherWood, "scout_island": ScoutIsland})
-        wood = planner.choose(state).skill
-        self.assertIsInstance(wood, GatherWood)
+        self.assertIsInstance(planner.choose(state).skill, ScoutIsland)
+        # An explicit wood task may still try to return; the stock fallback must not dispatch it.
+        wood = GatherWood(count=3)
         with self.assertRaisesRegex(EnvBlocked, "地下矿道") as blocked:
             drive(wood, ex, state)
         planner.record_environment_block(wood, blocked.exception, state)
         self.assertIsInstance(planner.choose(state).skill, ScoutIsland)
         self.assertIsInstance(planner.choose(state).skill, ScoutIsland)
 
-        # 只抬升一格、仍在同一区块也应重新评估返程。
+        # Moving one cell wakes the generic block, but the stock fallback must wait for the surface.
         world.st["pos"][1] += 1
+        state.set_status(world.status())
+        self.assertIsInstance(planner.choose(state).skill, ScoutIsland)
+        self.assertIsNone(planner.environment_block(wood.goal))
+        world.st["pos"] = [0.5, 64.0, 0.5]
         state.set_status(world.status())
         self.assertIsInstance(planner.choose(state).skill, GatherWood)
         # 地表原木不得因在地下盲搜而被拉黑
@@ -397,7 +402,7 @@ class Phase1MineReturnShelterDeathTests(unittest.TestCase):
             with self.subTest(material=material):
                 world = self._covered_stairs(start_y=62, covered_steps=1, material=material)
                 ex, state = world.session()
-                memo_for(state).set_spawn([0, 64, 0], dimension="overworld")
+                memo_for(state).set_mine_shaft([0, 64, 0], lowest_y=62, lowest_pos=[0, 62, 0])
                 self.assertFalse(self._drive_mine_return(
                     return_to_surface_from_mine(ex, state, max_climb_steps=0), ex, state,
                 ))
@@ -430,8 +435,10 @@ class Phase1MineReturnShelterDeathTests(unittest.TestCase):
         self.assertEqual(world.st["pos"][1], 80.0)
         self.assertTrue(_has_solid_mine_ceiling(ex, world.st["pos"]))
 
-    def test_near_surface_stone_roof_counts_as_mine_without_shaft_record(self) -> None:
-        world = _MineWorld(pos=(0.5, 59.0, 0.5), blocks={(0, 61, 0): "stone"})
+    def test_near_surface_broad_stone_roof_counts_as_mine_without_shaft_record(self) -> None:
+        world = _MineWorld(pos=(0.5, 59.0, 0.5), blocks={
+            (x, 61, z): "stone" for x, z in ((0, 0), (2, 0), (-2, 0), (0, 2), (0, -2))
+        })
         ex, state = world.session()
         memo_for(state).set_spawn([0, 64, 0], dimension="overworld")
         self.assertTrue(is_underground_in_mine(ex, state))
