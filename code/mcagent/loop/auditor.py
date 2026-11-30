@@ -2,7 +2,7 @@
 
 遵循评审修订 #1 / #4 / #5：
 1. 只做观察者（`SoakObserver`），不接管主循环控制流；比赛当天同样可开启实时输出。
-2. 预期核对以技能自带的 `verify_done()` 为主；动作级只利用已有返回值做零额外 RTT 检查；
+2. 记录主循环的技能后置验收结果；动作级只利用已有返回值做零额外 RTT 检查；
    姿态泄漏仅在**非死亡/非断线**结束时检查（规范 §4.11 死亡重生服务端自动复位姿态）。
 3. 严格区分 `bug`（契约/安全缺陷）、`strategy`（策略弱/震荡卡死）与 `env_variance`（正常环境波动），
    普通单次 `Replan` 只进流水账不刷屏异常榜。
@@ -547,14 +547,7 @@ class SoakObserver:
 
         stat = self.skill_stats.setdefault(skill.name, {"started": 0, "ok": 0, "replan": 0, "budget_stopped": 0, "bug": 0})
 
-        post_err = ""
-        if outcome == "completed":
-            verifier = getattr(skill, "verify_done", None)
-            if callable(verifier):
-                post_err = verifier(state, ctx.get("before_counts") or {}) or ""
-            if post_err:
-                outcome = "postcondition_failed"
-                ctx["outcome"] = outcome
+        post_err = error_msg if outcome == "postcondition_failed" else ""
 
         self._decision_history.append({
             "elapsed_s": now_elapsed,
@@ -568,7 +561,7 @@ class SoakObserver:
             "steps": int(ctx.get("steps") or 0),
         })
 
-        if post_err:
+        if outcome == "postcondition_failed":
             stat["bug"] += 1
             self._report_incident(
                 code="SKILL_POSTCONDITION_FAIL",
