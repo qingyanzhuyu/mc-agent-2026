@@ -239,6 +239,7 @@ class RoadsideIncrementalScanTests(unittest.TestCase):
         enable_roadside_scan: bool = True,
         telemetry_sink=None,
         max_steps: int = 3,
+        landmark_goals: bool = False,
     ) -> tuple[MainLoop, State, CampaignPlanner]:
         state = State()
         state.set_status(world.status())
@@ -264,6 +265,14 @@ class RoadsideIncrementalScanTests(unittest.TestCase):
                 stage="graduated",
             ),
         )
+        if landmark_goals:
+            ledger += tuple(
+                GoalSpec(
+                    id=tag, title=f"沿途探查：{tag}", tier="T1", score=score,
+                    skill=_OneTickSkill.name, est_cost_s=20.0, stage="graduated", requires_landmarks=(tag,),
+                )
+                for tag, score in (("village", 20), ("bee_nest", 30))
+            )
         planner = CampaignPlanner(
             mode="campaign",
             strategy="rule",
@@ -345,8 +354,9 @@ class RoadsideIncrementalScanTests(unittest.TestCase):
         )
         telemetry: list[dict] = []
         loop, state, planner = self._make_loop(
-            world, clock=clock, interval_s=30.0, telemetry_sink=telemetry.append, max_steps=2
+            world, clock=clock, interval_s=30.0, telemetry_sink=telemetry.append, max_steps=2, landmark_goals=True,
         )
+        planner._strategy.landmark_cooldown_s = 60.0
 
         # 技能执行时推进时钟 35s，确保第 1 个技能完成边界触发沿途扫描，第 2 拍 select 捕获 landmark_opportunity
         orig_step = _OneTickSkill.step
@@ -370,9 +380,9 @@ class RoadsideIncrementalScanTests(unittest.TestCase):
         self.assertTrue(memo.has_landmark("wandering_trader"))
         self.assertTrue(memo.has_landmark("zombie_villager"))
         self.assertGreaterEqual(memo.landmark_version, 4)
-        self.assertTrue(
-            any(row["trigger"] == "landmark_opportunity" for row in telemetry),
-            f"期望触发 landmark_opportunity 遥测，实际: {telemetry}",
+        self.assertEqual(
+            [(row["replaced_goal_id"], row["goal_id"]) for row in telemetry if row["trigger"] == "landmark_opportunity"],
+            [("probe_goal_a", "village")],
         )
 
         # 验证 StrategyOrchestrator 冷却去重：在冷却窗内再次新增地标不立即刷屏，冷却结束后触发一次
@@ -380,11 +390,13 @@ class RoadsideIncrementalScanTests(unittest.TestCase):
         ver_after_nest = memo.landmark_version
         self.assertEqual(ver_after_nest, 5)
         dec_cool = planner.select(state, [])
-        self.assertNotEqual(dec_cool.objective_trigger, "landmark_opportunity")
+        self.assertEqual(dec_cool.objective.goal_id, "village")
+        self.assertIsNone(dec_cool.objective_trigger)
 
         clock.advance(planner._strategy.landmark_cooldown_s + 1.0)
         dec_after_cool = planner.select(state, [])
         self.assertEqual(dec_after_cool.objective_trigger, "landmark_opportunity")
+        self.assertEqual(dec_after_cool.objective.goal_id, "bee_nest")
 
     def test_roadside_scan_failure_safety_and_fatal_propagation(self) -> None:
         clock = _FakeClock(3000.0)
