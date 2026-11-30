@@ -850,27 +850,6 @@ class WorldResourceMemo:
         with self._lock:
             return set(self.visited_biomes.get(dim, ()))
 
-    def landmark_features(self) -> tuple[
-        frozenset[tuple[str, str, int]], frozenset[tuple[str, str]], frozenset[tuple[str, str]],
-    ]:
-        """Coordinate-free signature of the observations that advance landmark_version."""
-        with self._lock:
-            return (
-                frozenset((dim, kind, len(anchors)) for (dim, kind), anchors in self._landmarks.items()),
-                frozenset((dim, biome) for dim, biomes in self.visited_biomes.items() for biome in biomes),
-                frozenset((dim, biome) for dim, biomes in self._confirmed_biomes.items() for biome in biomes),
-            )
-
-    def copy_landmark_evidence_to(self, snapshot: WorldResourceMemo) -> None:
-        """Copy gate evidence to a new, unpublished worker memo."""
-        with self._lock:
-            snapshot._landmarks = {
-                key: [(cell, dict(meta)) for cell, meta in anchors]
-                for key, anchors in self._landmarks.items()
-            }
-            snapshot.visited_biomes = {dim: biomes.copy() for dim, biomes in self.visited_biomes.items()}
-            snapshot._confirmed_biomes = {dim: biomes.copy() for dim, biomes in self._confirmed_biomes.items()}
-
     def biome_or_landmark_positions(self, req: str, *, dimension: str = "overworld") -> list[tuple[int, int, int]]:
         """按地标或群系表达（支持 `a|b` 与群系子变种前缀/后缀匹配）查询已记录锚点坐标。"""
         alts = [bare(a).strip().lower() for a in str(req).split("|") if bare(a).strip()]

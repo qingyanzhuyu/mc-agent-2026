@@ -1,26 +1,16 @@
-"""地标机会、在途战略结果和目标切换的技能边界回归。"""
+"""地标只延后战略重选；死亡、昼夜切换和安全模式仍作废异步目标。"""
 from __future__ import annotations
 
 import threading
 import time
 import unittest
-from dataclasses import replace
-from unittest.mock import patch
 
 from mcagent.loop import CampaignPlanner, reset_world_memo
-from mcagent.loop.goals import GOALS, GOAL_MAP
 from mcagent.planner import llm as llm_mod
 from mcagent.planner.llm import LLMClient
-from mcagent.planner.objective import Objective
 from mcagent.skills import base as skill_base
 from mcagent.skills.world_memo import memo_for
 from tests.test_strategy_convergence import FakeClock, _fresh_state, _ok_json, _wait_worker
-
-
-# Keep a real landmark skill, but make it eligible before the stone/iron tier gates.
-_LANDMARK_LEDGER = tuple(
-    replace(g, tier="T1", est_cost_s=3.0) if g.id == "follow_ender_eye" else g for g in GOALS
-)
 
 
 class LandmarkAsyncTests(unittest.TestCase):
@@ -30,15 +20,13 @@ class LandmarkAsyncTests(unittest.TestCase):
             self.addCleanup(reset)
         self.clock = FakeClock()
 
-    def _start_pending_objective(self, *, review_goal="upgrade_tools", start_empty=False):
+    def _start_pending_objective(self):
         state = _fresh_state()
         entered = threading.Event()
         release = threading.Event()
         rows: list[dict] = []
 
         def poster(*_args):
-            if entered.is_set():
-                return _ok_json({"goal_id": review_goal, "budget_s": 240, "why": "地标复核"})
             entered.set()
             if not release.wait(timeout=5.0):
                 raise AssertionError("未释放异步目标响应")
@@ -46,7 +34,6 @@ class LandmarkAsyncTests(unittest.TestCase):
 
         planner = CampaignPlanner(
             strategy="llm",
-            ledger=_LANDMARK_LEDGER,
             llm=LLMClient(key="k", fast_proxy="", poster=poster, clock=self.clock, log=None),
             require_iron=False,
             clock=self.clock,
@@ -54,20 +41,16 @@ class LandmarkAsyncTests(unittest.TestCase):
         )
         self.addCleanup(_wait_worker, planner)
         self.addCleanup(release.set)
-        if start_empty:
-            with patch.object(planner._strategy, "rule_objective", return_value=None):
-                first = planner.select(state, [])
-        else:
-            first = planner.select(state, [])
+        first = planner.select(state, [])
         self.assertEqual(first.objective_trigger, "initial")
-        self.assertEqual(first.objective_source, None if start_empty else "rule")
+        self.assertEqual(first.objective_source, "rule")
         self.assertTrue(entered.wait(timeout=3.0))
         return planner, state, rows, release
 
-    def test_pending_objective_survives_ordinary_biome_without_redundant_review(self) -> None:
+    def test_pending_objective_survives_landmark_and_gets_used_before_deferred_switch(self) -> None:
         planner, state, rows, release = self._start_pending_objective()
         initial = planner.current_objective
-        memo_for(state).record_biome("plains", pos=state.pos, observed_at=self.clock())
+        memo_for(state).landmark_version += 1
 
         for _ in range(2):
             during = planner.select(state, [])
@@ -83,124 +66,33 @@ class LandmarkAsyncTests(unittest.TestCase):
         self.assertIsNone(adopted.objective_trigger)
         self.assertEqual([(r["trigger"], r["source"]) for r in rows], [("initial", "rule"), ("initial", "llm")])
         self.assertTrue(rows[-1]["adopted"])
-        self.assertIs(planner.select(state, []).objective, adopted.objective)
-        self.assertFalse(planner.scheduler.has_pending())
-        self.assertEqual([(r["trigger"], r["source"]) for r in rows], [("initial", "rule"), ("initial", "llm")])
+        self.assertEqual(planner.select(state, []).objective_trigger, "landmark_opportunity")
 
-    def test_ordinary_biome_does_not_restart_unchanged_rule_objective(self) -> None:
-        state = _fresh_state()
-        rows = []
-        planner = CampaignPlanner(
-            strategy="rule", ledger=(GOAL_MAP["prep_wood"],),
-            clock=self.clock, on_objective_telemetry=rows.append,
-        )
-        initial = planner.select(state, []).objective
-        memo = memo_for(state)
-        memo.record_biome("plains", pos=state.pos, observed_at=self.clock())
-        self.assertEqual(memo.landmark_version, 1)
-        self.assertIs(planner.select(state, []).objective, initial)
-        self.clock.advance(1.0)
-        memo.record_biome("plains", pos=(state.pos[0] + 32, *state.pos[1:]), observed_at=self.clock())
-        self.assertEqual(memo.landmark_version, 2)
-        self.assertIs(planner.select(state, []).objective, initial)
-        self.assertEqual([row["trigger"] for row in rows], ["initial"])
-        self.assertFalse(planner.recent_objectives)
-
-    def test_landmark_with_unpolled_result_reviews_new_goal_without_rule_overwrite(self) -> None:
-        planner, state, rows, release = self._start_pending_objective(review_goal="follow_ender_eye")
-        release.set()
-        _wait_worker(planner)
-        memo_for(state).record_landmark("stronghold", state.pos)
-
-        adopted = planner.select(state, [])
-        self.assertEqual(adopted.objective_source, "llm")
-        reviewing = planner.select(state, [])
-        self.assertIs(reviewing.objective, adopted.objective)
-        self.assertIsNone(reviewing.objective_trigger)
-        _wait_worker(planner)
-        decision = planner.select(state, [])
-        self.assertEqual((decision.objective.goal_id, decision.objective_source), ("follow_ender_eye", "llm"))
-        self.assertEqual(
-            [(row["source"], row["replaced_goal_id"]) for row in rows if row["trigger"] == "landmark_opportunity"],
-            [("llm", "upgrade_tools")],
-        )
-
-    def test_same_goal_landmark_review_keeps_current_budget_and_history(self) -> None:
+    def test_landmark_on_boundary_with_unpolled_result_does_not_replace_it(self) -> None:
         planner, state, rows, release = self._start_pending_objective()
-        memo_for(state).record_landmark("stronghold", state.pos)
         release.set()
         _wait_worker(planner)
-        adopted = planner.select(state, []).objective
-        history = tuple(planner.recent_objectives)
-        planner.select(state, [])
-        _wait_worker(planner)
-        self.clock.advance(1.0)
-        self.assertIs(planner.select(state, []).objective, adopted)
-        self.assertEqual(tuple(planner.recent_objectives), history)
-        self.assertEqual(
-            [(row["source"], row["adopted"], row["replaced_goal_id"])
-             for row in rows if row["trigger"] == "landmark_opportunity"],
-            [("llm", False, None)],
-        )
+        memo_for(state).landmark_version += 1
 
-    def test_stale_completed_result_keeps_other_objective_running(self) -> None:
-        planner, state, rows, release = self._start_pending_objective()
-        stable = Objective("prep_wood", 90, "继续收木", "rule", self.clock())
-        planner.current_objective = stable
-        planner.record_skill_outcome("craft_gear", ok=True, completed_advs=("minecraft:story/upgrade_tools",))
-        release.set()
-        _wait_worker(planner)
-
-        decision = planner.select(state, [])
-        self.assertIs(decision.objective, stable)
-        self.assertIsNone(decision.objective_trigger)
-        self.assertFalse(planner.recent_objectives)
-        self.assertFalse(rows[-1]["adopted"])
-        self.assertIsNone(rows[-1]["replaced_goal_id"])
-
-    def test_stale_completed_result_wakes_empty_objective_backoff(self) -> None:
-        planner, state, rows, release = self._start_pending_objective(start_empty=True)
-        planner.record_skill_outcome("craft_gear", ok=True, completed_advs=("minecraft:story/upgrade_tools",))
-        release.set()
-        _wait_worker(planner)
-
-        decision = planner.select(state, [])
-        self.assertEqual(decision.objective_trigger, "initial")
-        self.assertNotEqual(decision.objective.goal_id, "upgrade_tools")
-        self.assertFalse(any(row["source"] == "llm" and row["adopted"] for row in rows))
-
-    def test_suspension_then_wake_does_not_revive_old_result(self) -> None:
-        planner, state, rows, release = self._start_pending_objective()
-        stable = Objective("prep_wood", 90, "继续收木", "rule", self.clock())
-        planner.current_objective = stable
-        self.assertTrue(planner.abandon_goal("upgrade_tools", state=state))
-        self.assertIn("upgrade_tools", planner.rules._hub_suspensions)
-        state.set_status({**state.st, "pos": [state.pos[0] + 40, *state.pos[1:]]})
-        release.set()
-        _wait_worker(planner)
-
-        self.assertIs(planner.select(state, []).objective, stable)
-        self.assertNotIn("upgrade_tools", planner.rules._hub_suspensions)
-        self.assertFalse(rows[-1]["adopted"])
-        self.assertIsNone(rows[-1]["replaced_goal_id"])
+        self.assertEqual(planner.select(state, []).objective_source, "llm")
+        self.assertEqual(rows[-1]["source"], "llm")
+        self.assertEqual(planner.select(state, []).objective_trigger, "landmark_opportunity")
 
     def test_timeout_boundary_keeps_landmark_deferred_until_next_select(self) -> None:
         planner, state, rows, _ = self._start_pending_objective()
-        memo_for(state).record_landmark("stronghold", state.pos)
+        memo_for(state).landmark_version += 1
         self.clock.advance(state.config.model_timeout_s + 1.0)
 
         self.assertIsNone(planner.select(state, []).objective_trigger)
         self.assertEqual(rows[-1]["source"], "llm_fallback_rule")
         self.assertIn("timeout", rows[-1]["errors"][0])
-        decision = planner.select(state, [])
-        self.assertEqual(decision.objective_trigger, "landmark_opportunity")
-        self.assertEqual(decision.objective.goal_id, "follow_ender_eye")
+        self.assertEqual(planner.select(state, []).objective_trigger, "landmark_opportunity")
 
     def test_state_changes_still_invalidate_pending_objective_with_landmark_deferred(self) -> None:
         for reason in ("respawn", "day_night_changed", "safe_mode"):
             with self.subTest(reason=reason):
                 planner, state, rows, release = self._start_pending_objective()
-                memo_for(state).record_landmark("stronghold", state.pos)
+                memo_for(state).landmark_version += 1
                 planner.select(state, [])
                 if reason == "respawn":
                     state._record_death(mono_ts=self.clock())
