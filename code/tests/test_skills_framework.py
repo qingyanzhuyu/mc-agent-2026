@@ -15,6 +15,7 @@ from mcagent.planner.llm import LLMClient
 from mcagent.runtime import Replan, State
 from mcagent.skills import REGISTRY, Param, Skill, bind_args, contract_errors, load_all, make, nav, rec, register
 from mcagent.skills import base as skill_base
+from mcagent.skills.combat import _kill_criteria
 from mcagent.skills.items import best_pickaxe
 from mcagent.skills.testing import GridWorld, drive
 
@@ -227,6 +228,54 @@ class NavPrimitiveTests(unittest.TestCase):
         again = drive(nav.step_up_1x2(ex2, state2, [[1, 64, 0], [0, 64, 0], [0, 65, 0]], "dirt"), ex2)
         self.assertEqual([s["op"] for s in again], [])
         self.assertEqual(world.items["dirt"], 2)
+
+
+class HuntMobChoiceTests(unittest.TestCase):
+    def setUp(self):
+        skill_base._COOLDOWN.clear()
+        world = GridWorld(items={"stone_sword": 1})
+        world.st["dimension"] = "overworld"
+        _, self.state = world.session()
+        self.registry = {"hunt_mob": REGISTRY["hunt_mob"]}
+
+    def test_passive_targets_and_meat_are_rejected_before_dispatch(self):
+        for args, param in [
+            *[({"target": target}, "target") for target in ("pig", "sheep", "cow", "minecraft:pig")],
+            ({"drop": "cooked_porkchop"}, "drop"),
+            ({"drop": "raw_porkchop"}, "drop"),
+        ]:
+            with self.subTest(args=args):
+                choice = {"skill": "hunt_mob", "args": args}
+                ok, errors = skill_choice.validate_choice(choice, self.state, self.registry)
+                self.assertFalse(ok)
+                self.assertIn(param, errors[0])
+                self.assertIn(repr(args[param]), errors[0])
+                with self.assertRaisesRegex(ValueError, param):
+                    skill_choice.from_choice(choice, self.state, self.registry)
+
+    def test_menu_lists_vanilla_criteria_and_accepts_the_advertised_targets(self):
+        text = skill_choice.menu(self.state, self.registry)
+        signature = next(line for line in text.splitlines() if line.startswith("- hunt_mob("))
+        targets = signature.removeprefix("- hunt_mob(target: ").split(" = ", 1)[0].split("|")
+        self.assertEqual(set(targets), _kill_criteria() | {"any"})
+        for target in targets:
+            with self.subTest(target=target):
+                choice = {"skill": "hunt_mob", "args": {"target": target}}
+                self.assertEqual(skill_choice.validate_choice(choice, self.state, self.registry), (True, []))
+
+    def test_default_and_namespaced_combat_drop_keep_the_safety_gate(self):
+        default = skill_choice.from_choice({"skill": "hunt_mob"}, self.state, self.registry)
+        self.assertEqual(default.args["target"], "any")
+        for target in ("spider", "minecraft:spider"):
+            with self.subTest(target=target):
+                choice = {"skill": "hunt_mob", "args": {"target": target, "drop": "string"}}
+                self.assertEqual(skill_choice.validate_choice(choice, self.state, self.registry), (True, []))
+                skill = skill_choice.from_choice(choice, self.state, self.registry)
+                self.assertEqual((skill.args["target"], skill.args["drop"]), (target, "string"))
+        self.state.set_status({**self.state.snapshot(), "health": 13})
+        ok, errors = skill_choice.validate_choice(choice, self.state, self.registry)
+        self.assertFalse(ok)
+        self.assertIn("生命", errors[0])
 
 
 class SkillChoiceTests(unittest.TestCase):

@@ -50,6 +50,28 @@ def _allowed_vanilla_hostiles():
         raise Replan("无法加载 1.21.11 击杀判据，需复核仓库中的规则数据") from exc
 
 
+class _HuntTargetParam(Param):
+    """保留 minecraft: 别名，菜单只列一份判据中的名字。"""
+
+    def check(self, name, value):
+        if errors := super().check(name, value):
+            return errors
+        target = bare(value)
+        if target == "any":
+            return []
+        try:
+            if target in _allowed_vanilla_hostiles():
+                return []
+        except Replan as exc:
+            return [f"{name}: {exc}"]
+        return [f"{name} 必须是 any 或菜单列出的 1.21.11 敌怪名；收到 {value!r}"]
+
+    def describe(self, name):
+        # blocked() 已确认判据可读。
+        targets = "|".join(("any", *sorted(_allowed_vanilla_hostiles())))
+        return f"{name}: {targets} = {self.default!r}（可加 minecraft: 前缀）"
+
+
 def _hostile(entity):
     if entity.get("type") != "hostile":
         return False
@@ -132,14 +154,21 @@ class HuntMob(Skill):
     goal = "acq:combat:{target}:{drop}"
     verified = "live"
     params = {
-        "target": Param(str, "原版敌对生物名，any 为任意", default="any"),
+        "target": _HuntTargetParam(str, default="any"),
         "drop": Param(str, "需要的掉落物类型，none 为只击杀", default="none", choices=("none", *_DROPS)),
         "count": Param(int, "掉落物最终持有量下限", default=1, min=1, max=16),
     }
 
     @classmethod
     def blocked(cls, state):
-        return gate_reason(state, state.snapshot()) or ("" if carried_sword(state) else "背包没有近战剑")
+        reason = gate_reason(state, state.snapshot()) or ("" if carried_sword(state) else "背包没有近战剑")
+        if reason:
+            return reason
+        try:
+            _allowed_vanilla_hostiles()
+        except Replan as exc:
+            return str(exc)
+        return ""
 
     @classmethod
     def material_plan(cls, args: dict, state) -> MaterialPlan:

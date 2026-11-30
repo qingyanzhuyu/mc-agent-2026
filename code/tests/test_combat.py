@@ -181,9 +181,14 @@ class HuntMobTests(CombatTestCase):
         attack = next(args for op, args in world.calls if op == "attack")
         self.assertEqual((attack["entity_id"], attack["stop_on"]), (91, ("death",)))
 
-    def test_missing_sword_and_invalid_species(self):
+    def test_missing_sword(self):
         self.assert_replan(CombatWorld(), HuntMob(), "近战剑")
-        self.assert_replan(CombatWorld({"stone_sword": 1}), HuntMob(target="cow"), "不属于")
+
+    def test_any_still_requires_both_hostile_type_and_vanilla_species(self):
+        world = CombatWorld({"stone_sword": 1}, entities=[
+            mob("cow"), mob("spider", identifier=92, category="animal"),
+        ])
+        self.assert_env(world, HuntMob(), "safe_hostile:any")
 
     def test_no_default_creeper_and_daytime_parched_eligible(self):
         world = CombatWorld({"stone_sword": 1}, entities=[mob("creeper")], held="stone_sword")
@@ -204,7 +209,7 @@ class HuntMobTests(CombatTestCase):
         world.seen.add(KILL_MOB)
         self.assertFalse(self.run_skill(world, HuntMob())[0].acts)
         world.attack_result(loot={"string": 2})
-        args = dict(target="spider", drop="string", count=4)
+        args = dict(target="minecraft:spider", drop="string", count=4)
         ex, state, records = self.run_skill(world, HuntMob(**args))
         self.assertEqual(ex.acts, ["attack"])
         self.assertEqual(state.count("string"), 4)
