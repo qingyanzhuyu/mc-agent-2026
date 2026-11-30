@@ -5,6 +5,8 @@
 2. `dig3_fill1`（经典挖三填一）：脚下垂直挖深 3 格、头顶 `y-1` 封 1 块非重力实体方块，并预检可用阶梯出口；
 3. `dig2_anchor_fill1`（浅层锚点封口兜底）：当 `y-3` 为硬石且无镐时，下挖 2 格并在邻格立锚点后于 `y` 封顶。
 
+出生点两格内只挖壁龛，必要时先外迁；依赖掉落封顶时须先核实首格掉落入包。
+
 严格遵守 `AGENTS.md` §9.2：每发一个阻塞动作（`dig` / `place` / `move_to` / `equip` / `use_item`）精确 `yield rec(...)` 一次；
 洞内等待期间每轮轮询让出 `rec("shelter_wait", ...)` 以便主循环检查预算与死亡状态。
 """
@@ -23,6 +25,7 @@ from .combat_eval import evaluate_combat_power
 from .encounter import pillar_up
 from .items import AIR, PASSABLE_COVER, PLACEABLE_BLOCKS, bare, best_pickaxe, is_clear_space, is_safe_solid_floor
 from .nav import PLACE_REACH, block_overlaps_player
+from .observations import refresh_inventory
 from .registry import register
 from .sightline import block_cell, can_reach_block, feet_pos
 from .voxel_cache import voxel_cache_for
@@ -32,6 +35,7 @@ if TYPE_CHECKING:
     from ..runtime import Executor, State
 
 _CARDINAL_DIRS: tuple[tuple[int, int], ...] = ((1, 0), (-1, 0), (0, 1), (0, -1))
+_SPAWN_PIT_RADIUS = 2
 _DAWN_SAFE_HOSTILE_DIST = 12.0
 _DAWN_UNDEAD_TRACK_DIST = 18
 _DAWN_REROUTE_DIST = 16
@@ -393,8 +397,10 @@ def can_dig_night_shelter(state: "State") -> bool:
     return _shelter_precondition_reason(state) == ""
 
 
-def _collect_core_probe_cells(fx: int, fy: int, fz: int) -> list[tuple[int, int, int]]:
-    """阶段 1 核心预检格：正下方柱、起跳净空及 4 邻壁 y-3..0。"""
+def _collect_core_probe_cells(fx: int, fy: int, fz: int, *, allow_vertical: bool) -> list[tuple[int, int, int]]:
+    """仅在允许竖挖时额外预检下方柱、起跳净空及出口邻壁。"""
+    if not allow_vertical:
+        return [(fx, fy - 1, fz), *((fx + dx, fy + dy, fz + dz) for dx, dz in _CARDINAL_DIRS for dy in (-1, 0))]
     cells: set[tuple[int, int, int]] = {(fx, fy + dy, fz) for dy in range(-4, 3)}
     for dx, dz in _CARDINAL_DIRS:
         for dy in (-3, -2, -1, 0):
@@ -676,6 +682,93 @@ def _plan_dig2_anchor_fill1(
                 "exit_y": exit_y,
             }
     return None
+
+
+def _protect_spawn_floor(snap: dict[tuple[int, int, int], dict], spawn: Optional[Sequence[int]]) -> None:
+    if spawn is not None:
+        floor = (spawn[0], spawn[1] - 1, spawn[2])
+        if floor in snap:
+            # 壁龛和出坑阶梯也不能拆掉出生点的落脚面；只标记预检快照。
+            snap[floor]["diggable"] = False
+
+
+def _probe_shelter(
+    ex: "Executor", state: "State", origin: tuple[int, int, int], *,
+    dim: str, has_pick: bool, inv_caps: int, allow_vertical: bool, spawn: Optional[Sequence[int]],
+) -> tuple[Optional[dict[str, Any]], dict[tuple[int, int, int], dict]]:
+    fx, fy, fz = origin
+    vc = voxel_cache_for(state)
+    snap: dict[tuple[int, int, int], dict] = {}
+
+    def _fetch_missing(cells: Sequence[tuple[int, int, int]]) -> None:
+        missing = [c for c in cells if c not in snap]
+        if missing:
+            fetched = vc.get_blocks_batch(ex.client, missing, dimension=dim)
+            _protect_spawn_floor(fetched, spawn)
+            snap.update(fetched)
+
+    _fetch_missing(_collect_core_probe_cells(fx, fy, fz, allow_vertical=allow_vertical))
+    for dx, dz in _CARDINAL_DIRS:
+        adj0 = snap.get((fx + dx, fy, fz + dz))
+        if adj0 and not is_clear_space(adj0) and not _is_hazard_above(adj0):
+            _fetch_missing(_collect_alcove_cells_for_dir(fx, fy, fz, dx, dz))
+            if (plan := _plan_alcove(snap, fx, fy, fz, has_pick=has_pick, inv_caps=inv_caps)) is not None:
+                return plan, snap
+
+    if allow_vertical:
+        # 逐方向补查出口，首个通过即停。
+        for dx, dz in _CARDINAL_DIRS:
+            if not _is_solid_non_fluid(snap.get((fx + dx, fy - 3, fz + dz))):
+                continue
+            _fetch_missing(_collect_exit_cells_for_dir(fx, fy, fz, dx, dz))
+            if (plan := _plan_dig3_fill1(snap, fx, fy, fz, has_pick=has_pick, inv_caps=inv_caps)) is not None:
+                return plan, snap
+        for dx, dz in _CARDINAL_DIRS:
+            _fetch_missing(_collect_exit_cells_for_dir(fx, fy, fz, dx, dz))
+            if (plan := _plan_dig2_anchor_fill1(snap, fx, fy, fz, has_pick=has_pick, inv_caps=inv_caps)) is not None:
+                return plan, snap
+    return None, snap
+
+
+def _spawn_xz_dist(x: int, z: int, spawn: Sequence[int]) -> int:
+    return max(abs(x - spawn[0]), abs(z - spawn[2]))
+
+
+def _safe_surface_target(
+    ex: "Executor", state: "State", origin: tuple[int, int, int], *,
+    dim: str, spawn: Optional[Sequence[int]] = None,
+) -> Optional[tuple[int, int, int]]:
+    """外迁要查 3–4 格同高走廊，浅坑撤离只需一格邻地。"""
+    fx, fy, fz = origin
+    reach = 4 if spawn is not None else 1
+    cells = [
+        (fx + n * dx, fy + dy, fz + n * dz)
+        for dx, dz in _CARDINAL_DIRS for n in range(1, reach + 1) for dy in (-1, 0, 1)
+    ]
+    headroom = (fx, fy + 1, fz)
+    if spawn is None:
+        cells.append(headroom)
+    snap = voxel_cache_for(state).get_blocks_batch(ex.client, cells, dimension=dim, require_snapshot=True)
+    if spawn is None and not is_clear_space(snap.get(headroom)):
+        return None
+    for dx, dz in _CARDINAL_DIRS:
+        for n in range(1, reach + 1):
+            x, z = fx + n * dx, fz + n * dz
+            if not (_is_solid_stable(snap.get((x, fy - 1, z)))
+                    and is_clear_space(snap.get((x, fy, z)))
+                    and is_clear_space(snap.get((x, fy + 1, z)))):
+                break
+            if spawn is None or (
+                n >= 3 and _spawn_xz_dist(x, z, spawn) > _SPAWN_PIT_RADIUS and not is_protected_cell((x, fy, z))
+            ):
+                return x, fy, z
+    return None
+
+
+def _move_to_surface(ex: "Executor", target: tuple[int, int, int]):
+    x, y, z = target
+    pos = [x + 0.5, float(y), z + 0.5]
+    yield rec("move_to", ex.move_to(pos=pos, rng=0.4, timeout=5.0, retries=0, stop_on=("hurt", "death")), pos=pos)
 
 
 @register
@@ -997,6 +1090,7 @@ class NightShelter(Skill):
         state.refresh_inventory(ex.client)
         has_pick = best_pickaxe(state) is not None
         vc = voxel_cache_for(state)
+        spawn = memo_for(state).get_spawn(dimension=info["dim"])
         for dx, dz in sorted(_CARDINAL_DIRS, key=projection):
             if projection((dx, dz)) >= original_projection:
                 break
@@ -1011,6 +1105,7 @@ class NightShelter(Skill):
                 not _block_name(snap.get(cell)) for cell in cells
             ):
                 continue
+            _protect_spawn_floor(snap, spawn)
             exit_y = _stair_exit_y(snap, fx, fy, fz, dx, dz, depth=depth, has_pick=has_pick)
             if exit_y is not None:
                 return _stair_route(fx, fy, fz, dx, dz, depth=depth, exit_y=exit_y)
@@ -1124,6 +1219,21 @@ class NightShelter(Skill):
             "exit_pick_uses": sum(_block_name(snap.get(cell)) in _HARD_DIG_BLOCKS for cell in exit_digs),
         }
 
+    def _leave_shallow_pit(self, ex: "Executor", state: "State", origin: tuple[int, int, int], *, dim: str):
+        fx, fy, fz = origin
+        st = self._settle(ex, state)
+        if _shelter_precondition_reason(state) or self._ground_cell(st) not in (origin, (fx, fy - 1, fz)):
+            return  # 不在预期位置或已遇险，交主循环重新选择避险动作。
+        target = _safe_surface_target(ex, state, origin, dim=dim)
+        if target is None:
+            raise EnvBlocked(
+                "首格下挖后无非重力封顶方块，且无可安全移至的邻格，停止加深",
+                missing_predicate="safe_night_shelter_site",
+                searched_volume="浅坑四向地表邻格",
+                wake_on="cell_or_inventory_changed",
+            )
+        yield from _move_to_surface(ex, target)
+
     def run(self, ex: "Executor", state: "State"):
         self._completed_safely = False
         st = state.refresh_status(ex.client, max_age_s=0)
@@ -1140,47 +1250,36 @@ class NightShelter(Skill):
             raise Replan(reason)
 
         dim = state_dim(state)
-        px, py, pz = st["pos"][:3]
-        fx, fy, fz = block_cell((px, py, pz))
-        has_pick = best_pickaxe(state) is not None
-        inv_caps = _count_cap_blocks(state)
+        spawn = memo_for(state).get_spawn(dimension=dim)
+        while True:
+            px, py, pz = st["pos"][:3]
+            origin = fx, fy, fz = block_cell((px, py, pz))
+            has_pick = best_pickaxe(state) is not None
+            inv_caps = _count_cap_blocks(state)
+            near_spawn = spawn is not None and _spawn_xz_dist(fx, fz, spawn) <= _SPAWN_PIT_RADIUS
+            plan, snap = _probe_shelter(
+                ex, state, origin, dim=dim, has_pick=has_pick, inv_caps=inv_caps,
+                allow_vertical=not near_spawn, spawn=spawn,
+            )
+            if plan is not None or not near_spawn:
+                break
 
-        vc = voxel_cache_for(state)
-        snap: dict[tuple[int, int, int], dict] = dict(
-            vc.get_blocks_batch(ex.client, _collect_core_probe_cells(fx, fy, fz), dimension=dim)
-        )
-
-        def _fetch_missing(cells: Sequence[tuple[int, int, int]]) -> None:
-            missing = [c for c in cells if c not in snap]
-            if missing:
-                snap.update(vc.get_blocks_batch(ex.client, missing, dimension=dim))
-
-        plan: Optional[dict[str, Any]] = None
-        # 仅当邻格确实存在实心侧坡壁面时才补查该方向的壁龛格，平地零额外查块
-        for dx, dz in _CARDINAL_DIRS:
-            adj0 = snap.get((fx + dx, fy, fz + dz))
-            if adj0 and not is_clear_space(adj0) and not _is_hazard_above(adj0):
-                _fetch_missing(_collect_alcove_cells_for_dir(fx, fy, fz, dx, dz))
-                plan = _plan_alcove(snap, fx, fy, fz, has_pick=has_pick, inv_caps=inv_caps)
-                if plan is not None:
-                    break
-
-        if plan is None:
-            # 优先按方向逐个补查出口阶梯（首个方向通过即停止，平地总计仅查 ~30 格而非 100 格）
-            for dx, dz in _CARDINAL_DIRS:
-                if not _is_solid_non_fluid(snap.get((fx + dx, fy - 3, fz + dz))):
-                    continue
-                _fetch_missing(_collect_exit_cells_for_dir(fx, fy, fz, dx, dz))
-                plan = _plan_dig3_fill1(snap, fx, fy, fz, has_pick=has_pick, inv_caps=inv_caps)
-                if plan is not None:
-                    break
-
-        if plan is None:
-            for dx, dz in _CARDINAL_DIRS:
-                _fetch_missing(_collect_exit_cells_for_dir(fx, fy, fz, dx, dz))
-                plan = _plan_dig2_anchor_fill1(snap, fx, fy, fz, has_pick=has_pick, inv_caps=inv_caps)
-                if plan is not None:
-                    break
+            target = _safe_surface_target(ex, state, origin, dim=dim, spawn=spawn)
+            if target is None:
+                raise EnvBlocked(
+                    "出生点附近禁止垂直挖坑，且无壁龛或安全横向撤离路线",
+                    missing_predicate="safe_night_shelter_site",
+                    searched_volume="四向壁龛及 3–4 格同高地表",
+                    wake_on="cell_or_inventory_changed",
+                )
+            yield from _move_to_surface(ex, target)
+            st = state.refresh_status(ex.client, max_age_s=0)
+            reason = _shelter_precondition_reason(state)
+            if reason:
+                raise Replan(reason)
+            # 只在确实到达保护范围外的目标格后重新规划；不以移动回执放行。
+            if self._ground_cell(st) != target:
+                raise Replan("出生点外迁后未站稳于预检的安全格，取消挖坑")
 
         if plan is None:
             if any(not _block_name(blk) for blk in snap.values()):
@@ -1223,9 +1322,16 @@ class NightShelter(Skill):
                 yield rec("move_to", ex.move_to(pos=center_pt, rng=0.2, timeout=4.0, retries=0, stop_on=("death",)), pos=center_pt)
 
             req_caps = 1 if mode == "dig3_fill1" else 2
-            for cell in plan["dig_cells"]:
+            for depth, cell in enumerate(plan["dig_cells"], 1):
                 need_collect = _count_cap_blocks(state) < req_caps
                 yield from self._dig_cell(ex, state, cell, snap[cell], collect=need_collect, dim=dim)
+                # collect=True 时 _dig_cell 已实读背包；挖掘成功本身不代表封顶块入包。
+                if depth == 1 and need_collect and _pick_cap_block(state) is None:
+                    time.sleep(0.35)
+                    refresh_inventory(ex, state)
+                    if _pick_cap_block(state) is None:
+                        yield from self._leave_shallow_pit(ex, state, origin, dim=dim)
+                        raise Replan("首格下挖后背包仍无非重力封顶方块，停止加深")
 
             stand_cell = (fx, int(plan["stand_y"]), fz)
 
@@ -1240,6 +1346,9 @@ class NightShelter(Skill):
                     info["exit_pick_uses"] += int(_can_dig_cell(actual, has_pick=True)[1])
 
             cap_item = _pick_cap_block(state)
+            if cap_item is None:
+                refresh_inventory(ex, state)
+                cap_item = _pick_cap_block(state)
             if cap_item is None:
                 raise Replan("缺少非重力封顶方块")
             yield from self._place_cell(
