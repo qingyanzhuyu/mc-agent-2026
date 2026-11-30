@@ -134,6 +134,7 @@ class EmergencyEscape(Skill):
     verified = "live"
 
     _start_pos: Optional[tuple[float, float, float]] = None
+    _start_hostile_dist: Optional[float] = None
     _sealed_corridor: bool = False
     _cover_taken: bool = False
     _pit_exit_threat: Optional[int] = None
@@ -171,7 +172,11 @@ class EmergencyEscape(Skill):
         return self._has_active_hazard(state)
 
     def run(self, ex, state):
-        self._start_pos = _valid_pos(_state_dict(state).get("pos"))
+        st = _state_dict(state)
+        self._start_pos = _valid_pos(st.get("pos"))
+        hostile = st.get("nearest_hostile")
+        dist = hostile.get("dist") if isinstance(hostile, Mapping) else None
+        self._start_hostile_dist = dist if _is_number(dist) else None
         self._sealed_corridor = False
         self._cover_taken = False
         self._pit_exit_threat = None
@@ -262,6 +267,11 @@ class EmergencyEscape(Skill):
             cur_pos = _valid_pos(st.get("pos"))
             if self._start_pos is not None and cur_pos is not None:
                 if math.dist(self._start_pos, cur_pos) >= 4.0:
+                    return ""
+            if self._start_pos is not None:
+                from .escape import short_range_flee_confirmed
+
+                if short_range_flee_confirmed(self._start_pos, self._start_hostile_dist, st, min_moved=1.5):
                     return ""
             return "脱离未完成：敌对生物仍处于近战威胁距离"
 

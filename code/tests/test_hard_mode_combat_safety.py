@@ -797,20 +797,12 @@ class TestHardModeSafetyAndEating(unittest.TestCase):
             w.st["nearest_hostile"] = {"id": 99, "name": "zombie", "dist": 7.0}
             return {"moved": 6.0}
 
-        def move_farther(w, **req):
-            self.assertEqual(req.get("stop_on"), ("death",))
-            self.assertLess(req["pos"][0], -10.0)
-            w.st["pos"] = [-16.0, 64.0, 0.5]
-            w.st["nearest_hostile"] = None
-            return {"pos": list(w.st["pos"])}
-
         world.queue("control", burst_away)
-        world.queue("move_to", move_farther)
         ex, state = world.session()
 
         ok, _ = _drive_ret(escape_hazard_step(ex, state, "flee"), ex)
         self.assertTrue(ok)
-        self.assertEqual(ex.acts, ["control", "move_to"])
+        self.assertEqual(ex.acts, ["control"])
         world.assert_exhausted()
 
     def test_mine_step_collect_only_ores_and_accepts_natural_landing(self):

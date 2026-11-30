@@ -8,7 +8,7 @@ from __future__ import annotations
 import math
 import time
 from collections import deque
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from contextlib import closing
 from typing import TYPE_CHECKING, Any, Callable, Generator, Optional
 
@@ -2080,12 +2080,34 @@ def _look_at_hostile(
         pass
 
 
+def short_range_flee_confirmed(
+    start_pos: tuple[float, float, float], start_dist: Any, st: Mapping[str, Any], *, min_moved: float,
+) -> bool:
+    """Confirm clearance from the latest nearest hostile, not just movement away from its old position."""
+    if st.get("alive") is False or st.get("submerged"):
+        return False
+    hostile = st.get("nearest_hostile")
+    if not isinstance(hostile, Mapping) or bare(hostile.get("name")).strip().lower() in _RANGED_HOSTILES:
+        return False
+    dist = hostile.get("dist")
+    if not isinstance(dist, (int, float)) or isinstance(dist, bool) or not math.isfinite(dist):
+        return False
+    if dist >= 6.5:
+        return True
+    # Partial retreat only counts outside point-blank range, with a real gain in clearance.
+    if dist <= 3.5 or not isinstance(start_dist, (int, float)) or isinstance(start_dist, bool):
+        return False
+    cur_pos = _valid_vec3(st.get("pos"))
+    return cur_pos is not None and dist > start_dist + 0.5 and math.dist(start_pos, cur_pos) >= min_moved
+
+
 def _flee_hostile(ex: "Executor", state: "State") -> Generator[dict, None, bool]:
     st = _refresh_status(ex, state)
     pos = st.get("pos")
     if not pos or len(pos) < 3:
         return False
     px, py, pz = float(pos[0]), float(pos[1]), float(pos[2])
+    start_pos = (px, py, pz)
     dim = str(st.get("dimension") or "overworld")
     cache = voxel_cache_for(state)
 
@@ -2212,6 +2234,8 @@ def _flee_hostile(ex: "Executor", state: "State") -> Generator[dict, None, bool]
                 st_mid = _refresh_status(ex, state)
                 if st_mid.get("alive") is False:
                     return False
+                if short_range_flee_confirmed(start_pos, h_dist_raw, st_mid, min_moved=2.0):
+                    return True
                 mid_hostile = st_mid.get("nearest_hostile") or {}
                 if not mid_hostile or (
                     isinstance(mid_hostile.get("dist"), (int, float))
@@ -2417,6 +2441,8 @@ def _flee_hostile(ex: "Executor", state: "State") -> Generator[dict, None, bool]
                 st_mid = _refresh_status(ex, state)
                 if st_mid.get("alive") is False:
                     return False
+                if not is_ranged and short_range_flee_confirmed(start_pos, h_dist_raw, st_mid, min_moved=2.0):
+                    return True
                 mid_hostile = st_mid.get("nearest_hostile") or {}
                 base_flee = float(getattr(getattr(state, "config", None), "hostile_flee_dist", 6.0) or 6.0)
                 safe_mid_clear = (
@@ -2493,6 +2519,8 @@ def _flee_hostile(ex: "Executor", state: "State") -> Generator[dict, None, bool]
                     st_mid = _refresh_status(ex, state)
                     if st_mid.get("alive") is False:
                         return False
+                    if not is_ranged and short_range_flee_confirmed(start_pos, h_dist_raw, st_mid, min_moved=2.0):
+                        return True
                     mid_hostile = st_mid.get("nearest_hostile") or {}
                     if not mid_hostile or (
                         isinstance(mid_hostile.get("dist"), (int, float))
@@ -2591,7 +2619,7 @@ def _flee_hostile(ex: "Executor", state: "State") -> Generator[dict, None, bool]
             ad = ah.get("dist")
             if isinstance(ad, (int, float)) and not isinstance(ad, bool) and float(ad) >= effective_hostile_flee_dist(state, h_name):
                 return True
-            return math.dist((px, py, pz), [float(pos[0]), float(pos[1]), float(pos[2])]) >= 3.0
+            return math.dist(start_pos, (px, py, pz)) >= 3.0
 
     # 水中逃敌严禁直接走 5s 阻塞 move_to 跨河寻路（Mineflayer 在水中极易卡死原地上下扑腾 4-5 秒被溺尸三叉戟点杀）：
     # 改用短步疾跑游泳（800ms）优先游向远离敌怪的安全干岸；按水平位移 Δxz 判停滞防上下扑腾假位移，
@@ -2803,7 +2831,7 @@ def _flee_hostile(ex: "Executor", state: "State") -> Generator[dict, None, bool]
             away_yaw = math.atan2(-ux, -uz)
         if water_swim_supported and (st_cur.get("in_water") or st_cur.get("submerged")):
             nh_end = st_cur.get("nearest_hostile") or {}
-            total_sw_xz = math.hypot(px - float(pos[0]), pz - float(pos[2]))
+            total_sw_xz = math.hypot(px - start_pos[0], pz - start_pos[2])
             if not isinstance(nh_end, dict) or not nh_end:
                 return total_sw_xz >= 0.5
             ed = nh_end.get("dist")
@@ -2873,6 +2901,8 @@ def _flee_hostile(ex: "Executor", state: "State") -> Generator[dict, None, bool]
                 st_blk = _refresh_status(ex, state)
                 if st_blk.get("alive") is False:
                     return False
+                if not is_ranged and short_range_flee_confirmed(start_pos, h_dist_raw, st_blk, min_moved=2.0):
+                    return True
                 st_cur = st_blk
                 bpos = st_blk.get("pos")
                 note_ranged_control(ok_blk, before_blk, bpos)
@@ -2933,6 +2963,8 @@ def _flee_hostile(ex: "Executor", state: "State") -> Generator[dict, None, bool]
                 st_pb = _refresh_status(ex, state)
                 if st_pb.get("alive") is False:
                     return False
+                if not is_ranged and short_range_flee_confirmed(start_pos, h_dist_raw, st_pb, min_moved=2.0):
+                    return True
                 nh_pb = st_pb.get("nearest_hostile") or {}
                 if not isinstance(nh_pb, dict) or not nh_pb:
                     return True
@@ -3143,10 +3175,12 @@ def _flee_hostile(ex: "Executor", state: "State") -> Generator[dict, None, bool]
     safe_dist = max(flee_dist, 7.0) if is_creeper else flee_dist
     if (after_dist := after_hostile.get("dist")) is not None and float(after_dist) >= safe_dist:
         return True
+    if not is_ranged and short_range_flee_confirmed(start_pos, h_dist_raw, st_after, min_moved=1.5):
+        return True
     after_pos = st_after.get("pos")
-    if after_pos and len(after_pos) >= 3 and math.dist(after_pos[:3], [px, py, pz]) >= 1.5:
+    if after_pos and len(after_pos) >= 3 and math.dist(start_pos, after_pos[:3]) >= 1.5:
         if isinstance(h_pos, (list, tuple)) and len(h_pos) >= 3:
-            return math.dist(after_pos[:3], h_pos[:3]) > math.dist([px, py, pz], h_pos[:3]) + 0.5
+            return math.dist(after_pos[:3], h_pos[:3]) > math.dist(start_pos, h_pos[:3]) + 0.5
         return True
     if move_error == "path_not_found" and h_name in _RANGED_HOSTILES and h_dist >= 4.5 and ranged_stalls >= 2:
         return (yield from _try_recover_ranged_pit(ex, state, st_after, cache, dim))
