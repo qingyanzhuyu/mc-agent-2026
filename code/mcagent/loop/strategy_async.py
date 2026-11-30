@@ -16,7 +16,6 @@ from ..planner.llm import LLMError
 from ..planner.objective import Objective
 from ..runtime import State
 from ..skills import Skill
-from ..skills.world_memo import memo_for
 from .goals import is_goal_achieved
 
 if TYPE_CHECKING:
@@ -61,7 +60,6 @@ def dispatch_async_objective(
     prev_objective: Optional[Objective],
     prev_elapsed_s: float,
     now: float,
-    landmark_goals: frozenset[str] = frozenset(),
 ) -> bool:
     p = orch.planner
     if orch.scheduler is None or p.llm is None:
@@ -72,14 +70,8 @@ def dispatch_async_objective(
     )
     if len(ctx.eligible_goals) <= 1:
         return False
-    if landmark_goals and not any(
-        g.goal_id in landmark_goals and (prev_objective is None or g.goal_id != prev_objective.goal_id)
-        for g in ctx.eligible_goals
-    ):
-        return False
     rendered_ctx = ctx.render()
     state_snap = clone_state_for_worker(state)
-    memo_for(state).copy_landmark_evidence_to(memo_for(state_snap))
     reservation_snap = copy.deepcopy(p.reservations)
     completed_snap = set(p.rules.completed_advancements)
     fails_snap = dict(p.rules.ep_goal_fails)
@@ -139,9 +131,7 @@ def dispatch_async_objective(
         "objective",
         rendered_ctx,
         iron_complete=orch.is_iron_complete(state),
-        meta={
-            "kind": "objective", "trigger": trigger, "goal_revision": orch.goal_revision,
-        },
+        meta={"kind": "objective", "trigger": trigger},
         ask_override=_worker_ask,
     )
 
@@ -249,23 +239,17 @@ def poll_async_scheduler(orch: "StrategyOrchestrator", state: State, now: float)
             )
             return None
 
-        goal_id = raw_choice["goal_id"]
-        stale_reason = orch.stale_goal_reason(goal_id, meta["goal_revision"], state)
-        if stale_reason:
-            orch.wake_after_stale_goal(goal_id)
-            validated, boundary_errs = None, [f"异步目标 {goal_id} {stale_reason}"]
-        else:
-            validated, boundary_errs = objective.resolve_objective(
-                raw_choice, state, ledger=p.rules.ledger, registry=p.registry,
-                min_verified=p.min_verified, include_stages=p.rules.include_stages,
-                focus_goals=p.target_goal, completed_advs=p.rules.completed_advancements,
-                ep_goal_fails=p.rules.ep_goal_fails, ep_goal_elapsed=p.rules.ep_goal_elapsed,
-                telemetry=p.rules.telemetry, environment_blocks=p.rules._environment_blocks,
-                reservation_book=p.reservations,
-                hub_suspensions=p.rules._hub_suspensions,
-                abandoned_goals=p.rules._abandoned_goals,
-                source="llm", now=now,
-            )
+        validated, boundary_errs = objective.resolve_objective(
+            raw_choice, state, ledger=p.rules.ledger, registry=p.registry,
+            min_verified=p.min_verified, include_stages=p.rules.include_stages,
+            focus_goals=p.target_goal, completed_advs=p.rules.completed_advancements,
+            ep_goal_fails=p.rules.ep_goal_fails, ep_goal_elapsed=p.rules.ep_goal_elapsed,
+            telemetry=p.rules.telemetry, environment_blocks=p.rules._environment_blocks,
+            reservation_book=p.reservations,
+            hub_suspensions=p.rules._hub_suspensions,
+            abandoned_goals=p.rules._abandoned_goals,
+            source="llm", now=now,
+        )
         if validated is None:
             orch.emit_objective_telemetry(
                 trigger=trigger, source="llm_fallback_rule", obj=orch.current_objective,
@@ -274,12 +258,6 @@ def poll_async_scheduler(orch: "StrategyOrchestrator", state: State, now: float)
             return None
 
         old_gid = orch.current_objective.goal_id if orch.current_objective is not None else None
-        if trigger == "landmark_opportunity" and old_gid == validated.goal_id:
-            orch.emit_objective_telemetry(
-                trigger=trigger, source="llm", obj=orch.current_objective, ms=dt_ms,
-                prompt_tokens=p_tok, completion_tokens=c_tok, adopted=False,
-            )
-            return None
         if orch.current_objective is not None and old_gid != validated.goal_id:
             orch.record_objective_history(
                 orch.current_objective, outcome="switched", failure_kind="none", now=now, detail="采纳模型目标"
