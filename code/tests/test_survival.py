@@ -3,6 +3,7 @@ import unittest
 from unittest.mock import patch
 
 from mcagent.client import ApiError
+from mcagent.loop.policy import RulePlanner
 from mcagent.runtime import EnvBlocked, Replan
 from mcagent.skills import make
 from mcagent.skills.scripted_world import ScriptedWorld
@@ -10,6 +11,8 @@ from mcagent.skills.survival_camp import SleepInBed, wake_from_bed
 from mcagent.skills.survival_farm import BreedAnimal, PlantSeed
 from mcagent.skills.survival_fish import CatchFish
 from mcagent.skills.testing import drive
+from mcagent.skills.voxel_cache import voxel_cache_for
+from test_sprint1_survival_food import FoodWorld, _animal
 
 
 PLANT = "minecraft:husbandry/plant_seed"
@@ -663,3 +666,126 @@ class SurvivalTests(unittest.TestCase):
             actions, steps = self.run_skill(world, "plant_seed")
         self.assertEqual(actions, ["move_to", "interact"])
         self.assertEqual(steps[-1]["result"], {"crop": "wheat", "advancement_confirmed": True})
+
+
+class GatherFoodTests(unittest.TestCase):
+    def test_harvests_static_food_before_hunting_nearby_prey(self):
+        cow = _animal("cow", 1, (6.5, 64, 0.5))
+        bush = (2, 64, 0)
+        for world, item in (
+            (FoodWorld(entities=[cow], blocks={bush: "sweet_berry_bush"},
+                       block_props={bush: {"age": 2}}), "sweet_berries"),
+            (FoodWorld(entities=[cow, {"id": 2, "type": "item", "name": "item", "item": "carrotx2",
+                                       "pos": [17.5, 64, 0.5]}],
+                       blocks={(17, 63, 0): "grass_block"}), "carrot"),
+        ):
+            with self.subTest(item=item):
+                ex, state = world.session()
+                drive(make("gather_food", {"target_restore": 4, "cook": False}), ex, state)
+                self.assertGreaterEqual(state.count(item), 2)
+                self.assertNotIn("attack", ex.acts)
+
+    def test_near_prey_beats_far_sheep_even_when_wool_is_needed(self):
+        world = FoodWorld(entities=[_animal("sheep", 1, (31.5, 64, 0.5)), _animal("cow", 2)])
+        ex, state = world.session()
+        drive(make("gather_food", {"target_restore": 4, "cook": False}), ex, state)
+        self.assertEqual(state.count("beef"), 2)
+        self.assertEqual([req["entity_id"] for op, req in world.calls if op == "attack"], [2])
+
+    def test_two_low_displacement_failures_allow_only_one_stride_and_chunk_wakeup(self):
+        class StuckWorld(FoodWorld):
+            def move_to(self, x=None, z=None, **kw):
+                dest = kw["pos"]
+                self.calls.append(("move_to", {"pos": dest}))
+                if dest[0] == 4.5:
+                    self.st["pos"][0] -= 1
+                    return {"pos": dest}  # Receipt is not evidence of actual displacement.
+                self.st["pos"][0] += 0.5
+                raise ApiError("stalled", "no motion")
+
+        world = StuckWorld(
+            pos=(8.5, 64, 0.5),
+            blocks={(-1, 63, 0): "grass_block", (4, 63, 0): "grass_block"},
+            entities=[_animal("cow", i, (x, 64, 0.5)) for i, x in enumerate((15.5, 18.5, 21.5), 1)],
+        )
+        ex, state = world.session()
+        skill = make("gather_food", {"target_restore": 4, "cook": False})
+        with self.assertRaises(EnvBlocked) as blocked:
+            drive(skill, ex, state)
+        self.assertEqual([req["pos"][0] for op, req in world.calls if op == "move_to"], [15.5, 18.5, 4.5])
+        self.assertEqual(blocked.exception.wake_on, "chunk_moved")
+        planner = RulePlanner()
+        planner.record_environment_block(skill, blocked.exception, state)
+        state.set_status({**state.snapshot(), "pos": [6.5, 64, 0.5]})
+        planner.refresh_environment_blocks(state)
+        self.assertIsNotNone(planner.environment_block(skill.goal))
+        state.set_status({**state.snapshot(), "pos": [16.5, 64, 0.5]})
+        planner.refresh_environment_blocks(state)
+        self.assertIsNone(planner.environment_block(skill.goal))
+
+    def test_recovery_with_three_blocks_of_progress_keeps_the_shared_prey_limit(self):
+        class AdvancingWorld(FoodWorld):
+            def move_to(self, x=None, z=None, **kw):
+                dest = kw["pos"][0]
+                self.calls.append(("move_to", {"pos": kw["pos"]}))
+                if dest == -3.5:
+                    self.st["pos"][0] -= 3
+                    raise ApiError("stalled", "recovery moved three blocks before stalling")
+                if dest > 12.5:
+                    self.st["pos"][0] += 2
+                raise ApiError("path_not_found", "blocked")
+
+        world = AdvancingWorld(
+            blocks={(-4, 63, 0): "grass_block"},
+            entities=[_animal("cow", i, (x, 64, 0.5)) for i, x in
+                      enumerate((8.5, 12.5, 16.5, 20.5, 24.5, 28.5), 1)],
+        )
+        ex, state = world.session()
+        with self.assertRaises(EnvBlocked):
+            drive(make("gather_food", {"target_restore": 4, "cook": False}), ex, state)
+        self.assertEqual([req["pos"][0] for op, req in world.calls if op == "move_to"], [8.5, 12.5, -3.5, 16.5, 20.5])
+
+    def test_second_attempt_inherits_first_attempt_and_stride_time(self):
+        elapsed = 0.0
+
+        class SlowWorld(FoodWorld):
+            def move_to(self, x=None, z=None, **kw):
+                nonlocal elapsed
+                dest, timeout = kw["pos"], kw["timeout"]
+                elapsed += timeout
+                self.calls.append(("timed_move", (dest[0], timeout)))
+                if dest[0] == 24.5:
+                    return super().move_to(x, z, **kw)
+                raise ApiError("stalled", "no motion")
+
+        world = SlowWorld(blocks={(24, 63, 0): "grass_block"},
+                          entities=[_animal("cow", 1, (8.5, 64, 0.5)), _animal("cow", 2, (62.5, 64, 0.5))])
+        ex, state = world.session()
+        with (patch("mcagent.skills.survival_food.monotonic", side_effect=lambda: elapsed),
+              patch("mcagent.skills.food_forage.monotonic", side_effect=lambda: elapsed),
+              self.assertRaises(EnvBlocked)):
+            drive(make("gather_food", {"target_restore": 4, "cook": False}), ex, state)
+        self.assertEqual([req for op, req in world.calls if op == "timed_move"], [(8.5, 6), (24.5, 6), (62.5, 8)])
+        self.assertEqual(elapsed, 20)
+
+    def test_unripe_bush_and_unreachable_hay_are_skipped_until_blacklist_expires(self):
+        class BlockedHayWorld(FoodWorld):
+            def move_to(self, x=None, z=None, **kw):
+                self.calls.append(("blocked_move", {"pos": kw["pos"]}))
+                raise ApiError("path_not_found", "blocked")
+
+        bush, hay = (2, 64, 0), (10, 64, 0)
+        world = BlockedHayWorld(blocks={bush: "sweet_berry_bush", hay: "hay_block"},
+                                block_props={bush: {"age": 1}})
+        ex, state = world.session()
+        elapsed = 0.0
+        with patch.object(voxel_cache_for(state), "_clock", side_effect=lambda: elapsed):
+            for _ in range(2):
+                with self.assertRaises(EnvBlocked):
+                    drive(make("gather_food", {"target_restore": 4, "cook": False}), ex, state)
+                world.block_props[bush] = {"age": 3}
+            self.assertNotIn("interact", ex.acts)
+            self.assertEqual([op for op, _ in world.calls].count("blocked_move"), 1)
+            elapsed = 120
+            drive(make("gather_food", {"target_restore": 4, "cook": False}), ex, state)
+        self.assertEqual(state.count("sweet_berries"), 3)

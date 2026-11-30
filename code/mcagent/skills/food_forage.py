@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Generator
+from time import monotonic
 
 from ..client import ApiError
 from ..runtime import Replan
@@ -10,48 +11,72 @@ from .base import failure, rec
 from .field import _drop_name, _standable_cell, scan_blocks, scan_entities
 from .items import AIR, bare
 from .observations import observe_block
-from .sightline import DIG_EYE_REACH, can_reach_block
+from .sightline import DIG_EYE_REACH, block_cell, can_reach_block
 from .world_memo import memo_for
 
 _FORAGE_GROUND: tuple[str, ...] = (
     "grass_block", "dirt", "coarse_dirt", "podzol", "rooted_dirt", "moss_block", "sand",
 )
-_NAV_ERRS: frozenset[str] = frozenset({
-    "path_not_found", "unreachable", "timeout", "move_timeout", "stalled", "out_of_reach",
+FOOD_MOVE_FAILURES = frozenset({
+    "path_not_found", "unreachable", "timeout", "move_timeout", "stalled", "out_of_reach", "read_timeout",
 })
 _KELP_BLOCKS = ("kelp", "kelp_plant")
 _KELP_SIGHTLINE = AIR | {"water", "seagrass", "tall_seagrass", *_KELP_BLOCKS}
 
 
-def collect_fallen_apples(ex, state) -> Generator[dict, None, None]:
-    """只尝试一个有承重和净空的近处苹果掉落点。"""
-    scan = scan_entities(ex, state, "item", radius=8)
+def forage_move(ex, pos, *, rng, timeout: float, reason: str):
+    if timeout <= 0:
+        return False
+    try:
+        res = ex.move_to(pos=pos, rng=rng, timeout=timeout, retries=0)
+    except Replan as exc:
+        code = failure(exc)[0]
+        if code not in FOOD_MOVE_FAILURES or "抢占" in str(exc):
+            raise
+        yield rec("move_to", pos=pos, error_code=code, reason=reason)
+        return False
+    yield rec("move_to", res, pos=pos, reason=reason)
+    if res.get("interrupted_by") or res.get("dimension_changed"):
+        raise Replan("觅食移动被中断或切换维度")
+    return True
+
+
+def collect_visible_drops(ex, state, targets, *, deadline: float, radius: int, max_targets: int):
+    """只尝试可见、落点有承重和净空的掉落物，按背包实收更新状态。"""
+    if monotonic() >= deadline:
+        return
+    scan = scan_entities(ex, state, "item", radius=radius)
     if not scan["ready"]:
-        raise Replan("世界实体加载尚未就绪（not_ready），暂无法扫描苹果")
+        raise Replan("世界实体加载尚未就绪（not_ready），暂无法扫描食物掉落物")
+    attempted = set()
     for entity in scan["entities"]:
+        if len(attempted) >= max_targets or monotonic() >= deadline:
+            break
         pos = entity["pos"]
-        if _drop_name(entity) != "apple" or not _standable_cell(ex, pos):
+        if _drop_name(entity) not in targets:
             continue
-        try:
-            res = ex.move_to(pos=pos, rng=0.5, timeout=6.0, retries=0)
-        except Replan as exc:
-            code, _ = failure(exc)
-            if code not in _NAV_ERRS:
-                raise
-            yield rec("move_to", pos=pos, error_code=code)
-        else:
-            yield rec("move_to", res, pos=pos)
+        cell = block_cell(pos)
+        if cell in attempted or not _standable_cell(ex, pos):
+            continue
+        timeout = min(4.0, deadline - monotonic())
+        if timeout <= 0:
+            break
+        attempted.add(cell)
+        yield from forage_move(ex, pos, rng=0.5, timeout=timeout, reason="food_pickup")
         state.invalidate_inventory()
         state.refresh_inventory(ex.client)
-        return
 
 
-def harvest_shore_kelp(ex, state) -> Generator[dict, None, None]:
+def harvest_shore_kelp(ex, state, *, deadline: float) -> Generator[dict, None, None]:
     """从岸上挖可见的浅水海带，使用挖掘接口自带的近场拾取。"""
+    if monotonic() >= deadline:
+        return
     scan = scan_blocks(ex, state, _KELP_BLOCKS, radius=5, limit=4, skill_name="gather_food", verify=False)
     if not scan["ready"]:
         raise Replan("世界区块加载尚未就绪（not_ready），暂无法扫描海带")
     for block in scan["blocks"]:
+        if monotonic() >= deadline:
+            break
         st = state.refresh_status(ex.client, max_age_s=0)
         if (st.get("on_ground") is not True or not st.get("pos")
                 or st.get("in_water") or st.get("submerged") or st.get("in_lava")):
@@ -63,11 +88,13 @@ def harvest_shore_kelp(ex, state) -> Generator[dict, None, None]:
             continue
         if bare(observe_block(ex, pos).get("name")) not in _KELP_BLOCKS:
             continue
+        if monotonic() >= deadline:
+            break
         try:
             res = ex.dig(pos, collect=True)
         except Replan as exc:
             code, _ = failure(exc)
-            if code not in ("nothing_to_dig", "out_of_reach", "dig_unconfirmed", "protected_region"):
+            if code not in ("nothing_to_dig", "out_of_reach", "dig_unconfirmed", "protected_region") or "抢占" in str(exc):
                 raise
             yield rec("dig", pos=pos, error_code=code)
         else:
@@ -75,14 +102,19 @@ def harvest_shore_kelp(ex, state) -> Generator[dict, None, None]:
     state.refresh_inventory(ex.client)
 
 
-def forage_surface_stride(ex, state, *, min_dist: float = 16.0, radius: int = 32) -> Generator[dict, None, bool]:
-    """白天身处地表且周边无食物源时，主动向未访地表陆地外迁一步（16~32 格）以扩大觅食覆盖。"""
+def forage_surface_stride(ex, state, *, deadline: float, recovery: bool) -> Generator[dict, None, bool]:
+    """尝试一次陆地外迁；卡死恢复只选短距站位，且必须实测水平位移。"""
+    if monotonic() >= deadline:
+        return False
+    min_dist, radius = (4.0, 10) if recovery else (16.0, 32)
     st = state.refresh_status(ex.client, max_age_s=0) or {}
     pos = st.get("pos")
     if not isinstance(pos, (list, tuple)) or len(pos) < 3:
         return False
     px, py, pz = float(pos[0]), float(pos[1]), float(pos[2])
-    if py < 56.0 or st.get("in_water") or st.get("submerged") or st.get("in_lava"):
+    if (st.get("ready") is False or st.get("alive") is False or st.get("on_ground") is not True
+            or (not recovery and py < 56.0)
+            or any(st.get(key) for key in ("in_water", "submerged", "in_lava", "in_vehicle", "on_fire"))):
         return False
     hostile = st.get("nearest_hostile") or {}
     if isinstance(hostile, dict):
@@ -107,36 +139,25 @@ def forage_surface_stride(ex, state, *, min_dist: float = 16.0, radius: int = 32
             continue
         bx, by, bz = int(bp[0]), int(bp[1]), int(bp[2])
         d = math.hypot(bx + 0.5 - px, bz + 0.5 - pz)
-        if d < min_dist or abs((by + 1) - py) > 8.0:
+        dy = abs(by + 1 - py)
+        if not min_dist <= d <= radius or dy > (4.0 if recovery else 8.0):
             continue
-        in_vis = 1 if (bx // 32, bz // 32) in visited else 0
-        cands.append((in_vis, -d, [bx + 0.5, float(by + 1), bz + 0.5]))
-    if not cands:
-        return False
+        rank = (0, math.hypot(d, dy)) if recovery else (int((bx // 32, bz // 32) in visited), -d)
+        cands.append((*rank, [bx + 0.5, float(by + 1), bz + 0.5]))
     cands.sort(key=lambda r: (r[0], r[1]))
-    for _, _, dest in cands[:2]:
-        try:
-            res = ex.move_to(pos=dest, rng=2, timeout=20.0)
-        except TypeError:
-            try:
-                res = ex.move_to(pos=dest, rng=2)
-            except Replan as err:
-                code, _ = failure(err)
-                if code not in _NAV_ERRS:
-                    raise
-                yield rec("move_to", pos=dest, error_code=code, reason="food_forage_stride")
-                continue
-        except Replan as err:
-            code, _ = failure(err)
-            if code not in _NAV_ERRS:
-                raise
-            yield rec("move_to", pos=dest, error_code=code, reason="food_forage_stride")
-            continue
-        yield rec("move_to", res, pos=dest, reason="food_forage_stride")
-        st_after = state.refresh_status(ex.client, max_age_s=0) or {}
-        ap = st_after.get("pos") or dest
-        if isinstance(ap, (list, tuple)) and len(ap) >= 3:
-            memo.mark_grid_visited(ap, dimension=dim)
-            if math.hypot(float(ap[0]) - px, float(ap[2]) - pz) >= 6.0:
-                return True
-    return False
+    dest = next((dest for _, _, dest in cands[:12]
+                 if monotonic() < deadline and _standable_cell(ex, dest)), None)
+    timeout = min(4.0 if recovery else 6.0, deadline - monotonic())
+    if dest is None or timeout <= 0:
+        return False
+    reason = "food_hunt_recovery_stride" if recovery else "food_forage_stride"
+    yield from forage_move(ex, dest, rng=1, timeout=timeout, reason=reason)
+    after = state.refresh_status(ex.client, max_age_s=0)
+    ap = after.get("pos")
+    if (after.get("dimension") != st.get("dimension") or after.get("alive") is False
+            or after.get("ready") is False or not isinstance(ap, (list, tuple)) or len(ap) != 3):
+        return False
+    if math.hypot(ap[0] - px, ap[2] - pz) < (3.0 if recovery else 6.0):
+        return False
+    memo.mark_grid_visited(ap, dimension=dim)
+    return True
