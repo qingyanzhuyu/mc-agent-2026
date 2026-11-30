@@ -98,7 +98,7 @@ class ReservationIntegrationTests(unittest.TestCase):
         pick, boots = (make_goal(gid) for gid in ("iron_tools", "obtain_armor"))
         stock(self.state, iron_ingot=6, stick=2)
         self.assertIs(self.planner.rules.reservations,
-                      self.planner._strategy.make_tactical_planner("iron_tools").reservations)
+                      self.planner.rules.for_objective("iron_tools").reservations)
         self.assertTrue(self.book.reserve_plan(self.state, "pick", plan(pick, self.state)))
         before = self.book.entries
         self.assertFalse(self.book.reserve_plan(self.state, "boots", plan(boots, self.state)))

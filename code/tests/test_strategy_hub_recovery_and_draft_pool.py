@@ -286,16 +286,16 @@ class HubRecoveryAndWakeupTests(unittest.TestCase):
         # 通过 abandon_goal 触发枢纽挂起
         self.assertTrue(rp.abandon_goal("smelt_iron"))
         self.assertIn("smelt_iron", rp._hub_suspensions)
-        self.assertIn("smelt_iron", rp._abandoned_goals)
+        self.assertNotIn("smelt_iron", rp._abandoned_goals)
         self.assertGreaterEqual(rp.ep_goal_fails["smelt_iron"], 4)
 
         # 位移不足 32 格（20 格）且冷却未满 -> 仍挂起
         st_near = _starter_done_state(pos=(20.5, 64.0, 0.5))
-        clock.advance(60.0)
+        clock.advance(30.0)
         self.assertEqual(rp.refresh_environment_blocks(st_near), [])
         self.assertIn("smelt_iron", rp._hub_suspensions)
 
-        # 位移 >= 32 格（33 格） -> 自动唤醒、清零 ep_goal_fails 与 _abandoned_goals、重入规划队列
+        # 位移 >= 32 格（33 格） -> 自动唤醒、清零 ep_goal_fails、重入规划队列
         st_far = _starter_done_state(pos=(33.5, 64.0, 0.5))
         woken = rp.refresh_environment_blocks(st_far)
         self.assertEqual(woken, ["smelt_iron"])
@@ -306,7 +306,8 @@ class HubRecoveryAndWakeupTests(unittest.TestCase):
         ranked_step_ids = [s.step_goal.id for s in rp._rank(st_far)]
         self.assertIn("smelt_iron", ranked_step_ids)
 
-    def test_hub_wakes_on_cooldown_and_escalates_180_to_300_with_restart_cap(self) -> None:
+    def test_non_core_hub_wakes_on_escalating_cooldown_and_respects_restart_cap(self) -> None:
+        gid = "iron_tools"
         clock = _FakeClock(5000.0)
         st = _starter_done_state(pos=(10.0, 64.0, 10.0))
         rp = RulePlanner(
@@ -320,32 +321,32 @@ class HubRecoveryAndWakeupTests(unittest.TestCase):
         rp.refresh_environment_blocks(st)
 
         # 第 1 次挂起：默认 180s
-        rp.abandon_goal("smelt_iron", state=st)
-        self.assertEqual(rp._hub_suspensions["smelt_iron"].cooldown_s, 180.0)
+        rp.abandon_goal(gid, state=st)
+        self.assertEqual(rp._hub_suspensions[gid].cooldown_s, 180.0)
         clock.advance(179.0)
         self.assertEqual(rp.refresh_environment_blocks(st), [])
-        self.assertIn("smelt_iron", rp._hub_suspensions)
+        self.assertIn(gid, rp._hub_suspensions)
 
         clock.advance(1.0)
-        self.assertEqual(rp.refresh_environment_blocks(st), ["smelt_iron"])
-        self.assertEqual(rp.ep_goal_fails["smelt_iron"], 0)
+        self.assertEqual(rp.refresh_environment_blocks(st), [gid])
+        self.assertEqual(rp.ep_goal_fails[gid], 0)
 
         # 第 2 次挂起：递增至 300s
-        rp.abandon_goal("smelt_iron", state=st)
-        self.assertEqual(rp._hub_suspensions["smelt_iron"].cooldown_s, 300.0)
+        rp.abandon_goal(gid, state=st)
+        self.assertEqual(rp._hub_suspensions[gid].cooldown_s, 300.0)
         clock.advance(299.0)
         self.assertEqual(rp.refresh_environment_blocks(st), [])
         clock.advance(1.0)
-        self.assertEqual(rp.refresh_environment_blocks(st), ["smelt_iron"])
-        self.assertEqual(rp._hub_restart_counts["smelt_iron"], 2)
+        self.assertEqual(rp.refresh_environment_blocks(st), [gid])
+        self.assertEqual(rp._hub_restart_counts[gid], 2)
 
         # 第 3 次触达 hub_max_restarts=2 -> 停止继续唤醒，防单点死循环
-        rp.abandon_goal("smelt_iron", state=st)
-        self.assertNotIn("smelt_iron", rp._hub_suspensions)
-        self.assertIn("smelt_iron", rp._abandoned_goals)
+        rp.abandon_goal(gid, state=st)
+        self.assertNotIn(gid, rp._hub_suspensions)
+        self.assertIn(gid, rp._abandoned_goals)
         clock.advance(999.0)
         self.assertEqual(rp.refresh_environment_blocks(_starter_done_state(pos=(500.0, 64.0, 500.0))), [])
-        self.assertIn("smelt_iron", rp._abandoned_goals)
+        self.assertIn(gid, rp._abandoned_goals)
 
     def test_non_hub_leaf_goal_keeps_permanent_stop_loss_behavior(self) -> None:
         clock = _FakeClock(3000.0)

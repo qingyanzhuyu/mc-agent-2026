@@ -130,7 +130,7 @@ class ObjectiveStrategyAsyncAndTriggersTests(unittest.TestCase):
             worker.join(timeout=3.0)
             self.assertFalse(worker.is_alive(), "后台规划线程未在预期事件释放后退出")
 
-    def test_empty_initial_retries_after_backoff_without_repeating_empty_telemetry(self) -> None:
+    def test_empty_initial_retries_only_emit_at_backoff_boundaries(self) -> None:
         state = self._fresh_state()
         rows: list[dict] = []
         planner = CampaignPlanner(
@@ -152,17 +152,18 @@ class ObjectiveStrategyAsyncAndTriggersTests(unittest.TestCase):
             dispatch.assert_called_once()
             self.assertEqual([(row["trigger"], row["goal_id"]) for row in rows], [("initial", None)])
 
-            # 退避到期重新评估；仍然空选时保持遥测静默并重启退避。
+            # 到期重新评估并记录空选，然后进入下一档退避。
             self.assertEqual(planner.select(state, []).objective_trigger, "initial")
             self.assertIsNone(planner.select(state, []).objective_trigger)
             self.assertEqual(rule_objective.call_count, 2)
-            self.assertEqual(len(rows), 1)
+            self.assertEqual([(row["trigger"], row["goal_id"]) for row in rows], [("initial", None)] * 2)
 
-        self.clock.advance(5.0)
+        self.clock.advance(15.0)
         recovered = planner.select(state, [])
         self.assertEqual(recovered.objective.goal_id, "prep_wood")
         self.assertEqual(recovered.objective_trigger, "initial")
-        self.assertEqual([(row["trigger"], row["goal_id"]) for row in rows], [("initial", None), ("initial", "prep_wood")])
+        self.assertEqual([(row["trigger"], row["goal_id"]) for row in rows],
+                         [("initial", None), ("initial", None), ("initial", "prep_wood")])
 
     def test_landmark_wakes_empty_strategy_during_initial_backoff(self) -> None:
         state = self._fresh_state()

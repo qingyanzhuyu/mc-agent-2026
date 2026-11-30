@@ -5,10 +5,11 @@
 from __future__ import annotations
 
 from collections import deque
+from copy import copy
 from dataclasses import dataclass, replace
 import math
 import time
-from typing import TYPE_CHECKING, Any, Callable, Collection, Mapping, Optional
+from typing import TYPE_CHECKING, Any, Callable, Collection, Iterator, Mapping, Optional
 
 from ..planner import skill_choice
 from ..planner.llm import LLMClient
@@ -43,8 +44,8 @@ from . import subgoals as subgoals_mod
 from .context import DecisionContext, ObjectiveRecord, count_pending_landmark_goals, is_daytime
 from .goals import (
     DEFAULT_CAMPAIGN_STAGES, GOALS, GOAL_MAP, HUB_DOWNSTREAM_THRESHOLD, OFFICIAL_CAMPAIGN_STAGES,
-    STONE_OR_BETTER_PICKS, GoalSpec,
-    check_item_expr, compute_hub_goal_ids, diagnose_goal_gap, is_goal_achieved, is_goal_stopped_out,
+    STONE_OR_BETTER_PICKS, GoalPlanStep, GoalSpec,
+    check_item_expr, compute_hub_goal_ids, diagnose_goal_gap, effective_goal_cost, is_goal_achieved, is_goal_stopped_out,
     is_prereq_satisfied, normalize_goal_ids, rank_actionable_goals, resolve_active_goals,
 )
 from .reserve import ReservationBook, bind_reservation_book
@@ -69,6 +70,8 @@ _WOOL_ITEMS: tuple[str, ...] = tuple(f"{c}_wool" for c in _WOOL_COLORS)
 DEFAULT_HUB_COOLDOWN_S: float = 180.0
 DEFAULT_HUB_WAKE_MOVE_DIST: float = 32.0
 DEFAULT_HUB_MAX_RESTARTS: int = 8
+_CORE_HUB_GOALS = frozenset({"prep_wood", "mine_stone", "upgrade_tools", "smelt_iron"})
+_CORE_HUB_COOLDOWN_S = 60.0
 DEFAULT_RECON_INTERVAL_S: float = 900.0
 DEFAULT_RECON_INITIAL_DELAY_S: float = 300.0
 
@@ -439,6 +442,7 @@ class RulePlanner:
         self._last_selected_goal_id: Optional[str] = None
         self._environment_blocks: dict[str, _EnvironmentBlock] = {}
         self._abandoned_goals: set[str] = set()
+        self._recovery_cooldown_keys: Collection[str] = ()
         self._last_expand_cooldown_blocked: bool = False
         self._last_expand_blocked_goal_id: Optional[str] = None
         self._env_recovery_counts: dict[tuple[str, int, int], int] = {}
@@ -447,7 +451,9 @@ class RulePlanner:
         self.hub_cooldown_s: float = max(0.0, float(hub_cooldown_s))
         self.hub_wake_dist: float = max(1.0, float(hub_wake_dist))
         self.hub_max_restarts: int = max(0, int(hub_max_restarts))
-        self.hub_goal_ids: frozenset[str] = compute_hub_goal_ids(self.ledger, min_downstream=hub_min_downstream)
+        self.hub_goal_ids = compute_hub_goal_ids(self.ledger, min_downstream=hub_min_downstream).union(
+            _CORE_HUB_GOALS & self.ledger_map.keys()
+        )
         self._hub_suspensions: dict[str, _HubSuspension] = {}
         self._hub_restart_counts: dict[str, int] = {}
         self._last_observed_pos: tuple[str, float, float] = ("overworld", 0.0, 0.0)
@@ -459,7 +465,7 @@ class RulePlanner:
         self._last_recon_at: Optional[float] = None
 
     def is_hub_goal(self, goal_id: Optional[str]) -> bool:
-        """基于台账 DAG 下游闭包自动判断目标是否为核心枢纽。"""
+        """基础枢纽固定保护；其他枢纽按台账 DAG 下游闭包识别。"""
         return bool(goal_id and goal_id in self.hub_goal_ids)
 
     def _extract_pos(self, state: Optional[State]) -> tuple[str, float, float]:
@@ -482,7 +488,7 @@ class RulePlanner:
         scale = min(3.0, 1.0 + (2.0 / 3.0) * max(0, int(restart_count)))
         return round(self.hub_cooldown_s * scale, 1)
 
-    def _clear_single_goal_cooldown(self, goal_id: str) -> None:
+    def _goal_cooldown_keys(self, goal_id: str) -> Iterator[str]:
         spec = self.ledger_map.get(goal_id)
         if spec is None:
             return
@@ -492,20 +498,24 @@ class RulePlanner:
                 continue
             bound, errs = bind_args(cls, sargs or {})
             if not errs:
-                skill_base._COOLDOWN.pop(cls.goal.format(**bound), None)
+                yield cls.goal.format(**bound)
+
+    def _clear_single_goal_cooldown(self, goal_id: str) -> None:
+        for key in self._goal_cooldown_keys(goal_id):
+            skill_base._COOLDOWN.pop(key, None)
 
     def suspend_hub_goal(self, goal_id: str, *, state: Optional[State] = None, reason: str = "") -> bool:
-        """将核心枢纽目标转为可恢复临时挂起；超出累计重启上限时退回本轮放弃。"""
+        """挂起枢纽；只有非基础枢纽可耗尽累计重启额度并转为本轮放弃。"""
         if not goal_id or goal_id not in self.ledger_map or not self.is_hub_goal(goal_id):
             return False
         spec = self.ledger_map[goal_id]
+        core = goal_id in _CORE_HUB_GOALS
         if goal_id in self._hub_suspensions:
-            self._abandoned_goals.add(goal_id)
             if self._last_selected_goal_id == goal_id:
                 self._last_selected_goal_id = None
             return True
         restarts = self._hub_restart_counts.get(goal_id, 0)
-        if self.hub_max_restarts > 0 and restarts >= self.hub_max_restarts:
+        if not core and self.hub_max_restarts > 0 and restarts >= self.hub_max_restarts:
             self._abandoned_goals.add(goal_id)
             if spec.max_fails_per_ep > 0:
                 self.ep_goal_fails[goal_id] = max(self.ep_goal_fails.get(goal_id, 0), spec.max_fails_per_ep)
@@ -519,16 +529,26 @@ class RulePlanner:
             x=px,
             z=pz,
             suspended_at=self._clock(),
-            cooldown_s=self._next_hub_cooldown(restarts),
+            cooldown_s=min(self.hub_cooldown_s, _CORE_HUB_COOLDOWN_S) if core else self._next_hub_cooldown(restarts),
             restart_count=restarts,
             reason=reason,
         )
-        self._abandoned_goals.add(goal_id)
+        if not core:
+            self._abandoned_goals.add(goal_id)
         if spec.max_fails_per_ep > 0:
             self.ep_goal_fails[goal_id] = max(self.ep_goal_fails.get(goal_id, 0), spec.max_fails_per_ep)
         if self._last_selected_goal_id == goal_id:
             self._last_selected_goal_id = None
         return True
+
+    def _wake_hub(self, goal_id: str, suspension: _HubSuspension, *, reset_elapsed: bool = True) -> None:
+        del self._hub_suspensions[goal_id]
+        self._abandoned_goals.discard(goal_id)
+        self.ep_goal_fails[goal_id] = 0
+        if reset_elapsed and goal_id in self.ep_goal_elapsed:
+            self.ep_goal_elapsed[goal_id] = 0.0
+        self._hub_restart_counts[goal_id] = suspension.restart_count + 1
+        self._clear_single_goal_cooldown(goal_id)
 
     def record_environment_block(self, skill: Skill, error: EnvBlocked, state: State) -> None:
         self._extract_pos(state)
@@ -545,13 +565,7 @@ class RulePlanner:
         woken_hubs: list[str] = []
         for gid, susp in list(self._hub_suspensions.items()):
             if susp.should_wake(state, now=now, move_dist=self.hub_wake_dist) is not None:
-                del self._hub_suspensions[gid]
-                self._abandoned_goals.discard(gid)
-                self.ep_goal_fails[gid] = 0
-                if gid in self.ep_goal_elapsed:
-                    self.ep_goal_elapsed[gid] = 0.0
-                self._hub_restart_counts[gid] = susp.restart_count + 1
-                self._clear_single_goal_cooldown(gid)
+                self._wake_hub(gid, susp)
                 woken_hubs.append(gid)
 
         woken_set = set(woken_hubs)
@@ -592,6 +606,50 @@ class RulePlanner:
         if self._last_selected_goal_id == goal_id:
             self._last_selected_goal_id = None
         return True
+
+    def recover_exhausted_goals(
+        self, state: State, *, now: Optional[float] = None, exclude_goals: Collection[str] = (),
+    ) -> Optional[str]:
+        """常规战略已无可展开目标时，优先解冻一个能恢复推进的基础枢纽。"""
+        t_now = self._clock() if now is None else now
+        candidates: list[tuple[int, float, str]] = []
+        for goal in self.active_goals:
+            gid = goal.id
+            if gid in exclude_goals:
+                continue
+            suspension = self._hub_suspensions.get(gid)
+            if gid in _CORE_HUB_GOALS and suspension is not None:
+                remaining = max(0.0, suspension.suspended_at + suspension.cooldown_s - t_now)
+                candidates.append((0, remaining, gid))
+            elif not self.target_goal and (
+                gid in self._abandoned_goals or is_goal_stopped_out(goal, self.ep_goal_fails)
+            ) and not is_goal_stopped_out(goal, ep_goal_elapsed=self.ep_goal_elapsed):
+                candidates.append((1, effective_goal_cost(goal, self.telemetry), gid))
+
+        # 只在标准排序与战术展开都通过后提交解冻；探测不清除全局技能冷却。
+        for priority, _, gid in sorted(candidates):
+            suspension = self._hub_suspensions.get(gid)
+            reset_elapsed = priority == 0
+            trial = copy(self)
+            trial._abandoned_goals = self._abandoned_goals - {gid}
+            trial._hub_suspensions = dict(self._hub_suspensions)
+            trial._hub_suspensions.pop(gid, None)
+            trial.ep_goal_fails = dict(self.ep_goal_fails)
+            trial.ep_goal_fails.pop(gid, None)
+            if reset_elapsed and gid in self.ep_goal_elapsed:
+                trial.ep_goal_elapsed = dict(self.ep_goal_elapsed)
+                trial.ep_goal_elapsed.pop(gid)
+            trial._recovery_cooldown_keys = frozenset(self._goal_cooldown_keys(gid))
+            if trial.first_expandable_step(state, exclude_goals=exclude_goals, required_goal=gid) is None:
+                continue
+            if suspension is not None:
+                self._wake_hub(gid, suspension, reset_elapsed=reset_elapsed)
+            else:
+                self._abandoned_goals.discard(gid)
+                self.ep_goal_fails.pop(gid, None)
+                self._clear_single_goal_cooldown(gid)
+            return gid
+        return None
 
     def clear_tactical_cooldowns(
         self,
@@ -810,7 +868,7 @@ class RulePlanner:
             return None, f"技能 {name}({bound}) 当前不可启动（can_start=False）", False
         if not self._materials_ready(inst, state):
             return None, f"技能 {name} 的物资被预留、数量不足或库存待刷新", False
-        if inst.is_cooling():
+        if inst.goal not in self._recovery_cooldown_keys and inst.is_cooling():
             return None, f"技能 {name}（{inst.goal}）处于失败冷却期", True
         return inst, "", False
 
@@ -1420,6 +1478,40 @@ class RulePlanner:
             cooldown_blocked=self._last_expand_cooldown_blocked,
             blocked_goal_id=self._last_expand_blocked_goal_id,
         )
+
+    def for_objective(self, goal_id: str) -> RulePlanner:
+        """战术规划器与战略层共享台账和物资预留，但分别记录所选技能。"""
+        tactical = RulePlanner(
+            self.registry, ledger=self.ledger, include_stages=self.include_stages,
+            target_goal=goal_id, telemetry=self.telemetry, min_verified=self.min_verified,
+            reservations=self.reservations, hub_cooldown_s=self.hub_cooldown_s,
+            hub_wake_dist=self.hub_wake_dist, hub_max_restarts=self.hub_max_restarts, clock=self._clock,
+        )
+        tactical.hub_goal_ids = self.hub_goal_ids
+        tactical.completed_advancements = self.completed_advancements
+        tactical.ep_goal_fails, tactical.ep_goal_elapsed = self.ep_goal_fails, self.ep_goal_elapsed
+        tactical._environment_blocks = self._environment_blocks
+        tactical._abandoned_goals = self._abandoned_goals
+        tactical._hub_suspensions = self._hub_suspensions
+        tactical._hub_restart_counts = self._hub_restart_counts
+        tactical._last_observed_pos = self._last_observed_pos
+        tactical._recovery_cooldown_keys = self._recovery_cooldown_keys
+        return tactical
+
+    def first_expandable_step(
+        self, state: State, *, exclude_goals: Collection[str] = (), required_goal: Optional[str] = None,
+    ) -> Optional[GoalPlanStep]:
+        seen_roots = set(exclude_goals)
+        for step in self._rank(state):
+            gid = step.root_goal.id
+            if gid in seen_roots:
+                continue
+            if required_goal is not None and not any(goal.id == required_goal for goal in step.chain):
+                continue
+            seen_roots.add(gid)
+            if self.for_objective(gid).expand_objective_skill(state)[0] is not None:
+                return step
+        return None
 
     def _rank(self, state: State):
         self._extract_pos(state)

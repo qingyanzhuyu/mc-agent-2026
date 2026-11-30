@@ -1,7 +1,7 @@
-"""战略层编排器（纯搬移自 policy.py）：持有当前 `Objective`、触发检测、目标切换、战术展开、历史与遥测。
+"""战略层编排器：持有当前 `Objective`、触发检测、目标切换、战术展开、历史与遥测。
 
-职责：在 `--strategy {rule,llm}` 下管理 `Objective` 生命周期与 `recent_objectives`，仅在 8 类目标级边界事件
-上切换目标并写遥测，再委托战术层展开下一技能（生存补给与 `safe_mode` 始终置顶）。
+在目标级边界事件上切换并写遥测，再委托战术层选技能（生存补给与 `safe_mode` 始终置顶）。
+无可执行的规则目标时，先尝试解冻；仍无法展开才退避重试。
 """
 from __future__ import annotations
 
@@ -22,11 +22,12 @@ from .strategy_async import (
 )
 
 if TYPE_CHECKING:
-    from .policy import CampaignPlanner, PlanDecision, RulePlanner
+    from .policy import CampaignPlanner, PlanDecision
 
 DEFAULT_STRATEGY_REVIEW_S: float = 600.0
 DEFAULT_LANDMARK_COOLDOWN_S: float = 15.0
-_EMPTY_OBJECTIVE_RETRY_S = 5.0
+_EMPTY_OBJECTIVE_RETRY_S = (5.0, 15.0, 30.0)
+_EMPTY_OBJECTIVE_WAKE_DIST = 2.0
 _UTILITY_SURVIVAL_SKILLS: frozenset[str] = frozenset({
     "eat_food", "scout_island", "survey_island", "gather_food", "manage_camp_chest",
 })
@@ -54,7 +55,7 @@ class StrategyOrchestrator:
         self.current_objective: Optional[Objective] = None
         self._tracked_objective: Optional[Objective] = None
         self._objective_skill_elapsed_s, self._last_objective_decision_at = 0.0, float("-inf")
-        self._last_none_objective_at: Optional[float] = None
+        self._reset_empty_retry()
         self.recent_objectives: deque[ObjectiveRecord] = deque(maxlen=10)
         self._consecutive_goal_fails: dict[str, int] = {}
         self._last_failure_kind, self._last_failure_detail = {}, {}
@@ -90,46 +91,26 @@ class StrategyOrchestrator:
     def apply_objective(self, obj: Optional[Objective], *, now: Optional[float] = None) -> None:
         self.current_objective = self._tracked_objective = obj
         self._objective_skill_elapsed_s = 0.0
-        self._last_none_objective_at = None
         if obj is not None:
+            self._reset_empty_retry()
             self._last_objective_decision_at = self.clock() if now is None else float(now)
 
     def set_objective(self, obj: Optional[Objective], *, now: Optional[float] = None) -> None:
         if self.scheduler is not None:
             self.scheduler.invalidate()
         self.apply_objective(obj, now=now)
+        if obj is None:
+            self._reset_empty_retry()
 
     def sync_external_objective(self) -> None:
         if self.current_objective is not self._tracked_objective:
             self._tracked_objective, self._objective_skill_elapsed_s = self.current_objective, 0.0
-            self._last_none_objective_at = None
+            self._reset_empty_retry()
             if self.current_objective is not None and self._last_objective_decision_at == float("-inf"):
                 self._last_objective_decision_at = self.current_objective.started_at
 
     def current_objective_elapsed(self, now: float) -> float:
         return 0.0 if self.current_objective is None else max(max(0.0, now - self.current_objective.started_at), self._objective_skill_elapsed_s)
-
-    def make_tactical_planner(self, goal_id: str) -> "RulePlanner":
-        from .policy import RulePlanner
-
-        p = self.planner
-        tp = RulePlanner(
-            p.registry, ledger=p.rules.ledger, include_stages=p.rules.include_stages,
-            target_goal=goal_id, telemetry=p.rules.telemetry, min_verified=p.min_verified,
-            reservations=p.reservations,
-            hub_cooldown_s=p.rules.hub_cooldown_s,
-            hub_wake_dist=p.rules.hub_wake_dist,
-            hub_max_restarts=p.rules.hub_max_restarts,
-            clock=p.rules._clock,
-        )
-        tp.completed_advancements = p.rules.completed_advancements
-        tp.ep_goal_fails, tp.ep_goal_elapsed = p.rules.ep_goal_fails, p.rules.ep_goal_elapsed
-        tp._environment_blocks = p.rules._environment_blocks
-        tp._abandoned_goals = p.rules._abandoned_goals
-        tp._hub_suspensions = p.rules._hub_suspensions
-        tp._hub_restart_counts = p.rules._hub_restart_counts
-        tp._last_observed_pos = p.rules._last_observed_pos
-        return tp
 
     def is_iron_complete(self, state: State) -> bool:
         iron_goal = self.planner.rules.ledger_map.get("smelt_iron")
@@ -141,22 +122,16 @@ class StrategyOrchestrator:
         """规则战略：取现有 `_rank()` 性价比第一名且战术可展开的 `root_goal` 封装为 `Objective`。"""
         p = self.planner
         t_now = self.clock() if now is None else float(now)
-        excluded, seen_roots = set(exclude_goals), set()
-        woken_hubs = p.rules.refresh_environment_blocks(state)
-        for gid in woken_hubs or ():
+        for gid in p.rules.refresh_environment_blocks(state):
             self._consecutive_goal_fails[gid] = 0
-        for step in p.rules._rank(state):
-            root = step.root_goal
-            if root.id in seen_roots or root.id in excluded:
-                continue
-            seen_roots.add(root.id)
-            candidate_obj = Objective(
-                goal_id=root.id, budget_s=objective.clamp_budget(root.budget_s),
-                why=f"规则性价比第1（{step.path_score}分/{step.path_cost:.0f}s）", source="rule", started_at=t_now,
-            )
-            if self.make_tactical_planner(root.id).expand_objective_skill(state)[0] is not None:
-                return candidate_obj
-        return None
+        step = p.rules.first_expandable_step(state, exclude_goals=exclude_goals)
+        if step is None:
+            return None
+        root = step.root_goal
+        return Objective(
+            goal_id=root.id, budget_s=objective.clamp_budget(root.budget_s),
+            why=f"规则性价比第1（{step.path_score}分/{step.path_cost:.0f}s）", source="rule", started_at=t_now,
+        )
 
     def build_context(
         self, state: State, *, current_objective: Optional[Objective] = None,
@@ -225,6 +200,30 @@ class StrategyOrchestrator:
         elif not is_utility:
             self._consecutive_goal_fails[gid] = 0
 
+    def _reset_empty_retry(self) -> None:
+        self._empty_retry_index = 0
+        self._empty_retry_at = float("-inf")
+        self._empty_retry_origin: Optional[tuple[str, Optional[tuple[float, ...]]]] = None
+
+    @staticmethod
+    def _retry_location(state: State) -> tuple[str, Optional[tuple[float, ...]]]:
+        status = state.st
+        dim = str(status.get("dimension") or "overworld")
+        pos = status.get("pos")
+        if isinstance(pos, (list, tuple)) and len(pos) == 3:
+            if all(isinstance(v, (int, float)) and math.isfinite(v) for v in pos):
+                return dim, tuple(pos)
+        return dim, None
+
+    def _empty_retry_due(self, state: State, now: float) -> bool:
+        if now >= self._empty_retry_at or self._empty_retry_origin is None:
+            return True
+        dim, pos = self._retry_location(state)
+        old_dim, old_pos = self._empty_retry_origin
+        return dim != old_dim or (
+            pos is not None and (old_pos is None or math.dist(pos, old_pos) >= _EMPTY_OBJECTIVE_WAKE_DIST)
+        )
+
     def _detect_trigger(
         self,
         state: State,
@@ -251,18 +250,15 @@ class StrategyOrchestrator:
             self._deferred_trigger = None
             return "landmark_opportunity", "switched", "none"
         if self.current_objective is None:
-            if self._last_none_objective_at is not None:
-                if landmark_discovered:
-                    return "landmark_opportunity", "switched", "none"
-                if now - self._last_none_objective_at < _EMPTY_OBJECTIVE_RETRY_S:
-                    return None
-            return "initial", "none", "none"
+            if landmark_discovered and self._empty_retry_origin is not None:
+                return "landmark_opportunity", "switched", "none"
+            return ("initial", "none", "none") if self._empty_retry_due(state, now) else None
         spec = p.rules.ledger_map.get(self.current_objective.goal_id)
         if spec is None:
             return "no_tactical_skill", "no_skill", "missing_prereq"
         if is_goal_achieved(spec, state, p.rules.completed_advancements):
             return "goal_achieved", "achieved", "none"
-        if spec.id in getattr(p.rules, "_abandoned_goals", ()):
+        if spec.id in p.rules._abandoned_goals or spec.id in p.rules._hub_suspensions:
             return "goal_abandoned", "max_fails", self._last_failure_kind.get(spec.id, "other_replan")
         if p.rules.blocked_targets(state, spec.id, refresh=False):
             return "env_blocked", "env_blocked", "env_blocked"
@@ -299,21 +295,23 @@ class StrategyOrchestrator:
         rule_obj = self.rule_objective(state, exclude_goals=excluded, now=now)
         if rule_obj is None and excluded and trigger == "budget_exceeded":
             rule_obj = self.rule_objective(state, now=now)
-        # 同一段无目标期只记录首次规则空选；到期仍允许重选。
-        repeated_empty_initial = (
-            trigger == "initial" and rule_obj is None and self._last_none_objective_at is not None
-        )
+        if rule_obj is None:
+            reopened = p.rules.recover_exhausted_goals(state, now=now, exclude_goals=excluded)
+            if reopened is not None:
+                self._consecutive_goal_fails.pop(reopened, None)
+                rule_obj = self.rule_objective(state, exclude_goals=excluded, now=now)
         self.apply_objective(rule_obj, now=now)
-        if prev_obj is None and rule_obj is None:
-            self._last_none_objective_at = now
+        if rule_obj is None:
+            self._empty_retry_origin = self._retry_location(state)
+            self._empty_retry_at = now + _EMPTY_OBJECTIVE_RETRY_S[self._empty_retry_index]
+            self._empty_retry_index = min(self._empty_retry_index + 1, len(_EMPTY_OBJECTIVE_RETRY_S) - 1)
         self._last_objective_decision_at = now
         if trigger == "landmark_opportunity":
             self._last_landmark_trigger_at = now
-        if not repeated_empty_initial:
-            self.emit_objective_telemetry(
-                trigger=trigger, source="rule", obj=rule_obj, ms=0.0,
-                adopted=rule_obj is not None, replaced_goal_id=replaced_gid,
-            )
+        self.emit_objective_telemetry(
+            trigger=trigger, source="rule", obj=rule_obj, ms=0.0,
+            adopted=rule_obj is not None, replaced_goal_id=replaced_gid,
+        )
         if p.strategy == "llm":
             dispatch_async_objective(self, state, trigger=trigger, prev_objective=prev_obj, prev_elapsed_s=prev_elapsed, now=now)
 
@@ -322,7 +320,7 @@ class StrategyOrchestrator:
 
         if self.current_objective is None:
             return None
-        tactical = self.make_tactical_planner(self.current_objective.goal_id)
+        tactical = self.planner.rules.for_objective(self.current_objective.goal_id)
         dec = tactical.choose_for_objective(state)
         if dec.skill is None:
             return None
@@ -342,8 +340,10 @@ class StrategyOrchestrator:
         self.sync_external_objective()
         now = self.clock()
         woken_hubs = p.rules.refresh_environment_blocks(state)
-        for gid in woken_hubs or ():
+        for gid in woken_hubs:
             self._consecutive_goal_fails[gid] = 0
+        if woken_hubs and self.current_objective is None:
+            self._empty_retry_at = now
 
         if recent_failures and recent_failures[-1] != self._seen_failure_str:
             self._seen_failure_str = recent_failures[-1]
