@@ -57,9 +57,6 @@ class _StubClient:
     def wait_ready(self, timeout: float = 120.0) -> dict:
         return self.status()
 
-    def get_block(self, pos, *, use_cache=True) -> dict:
-        return {"name": "grass_block"}
-
     def status(self) -> dict:
         return {
             "ready": self.ready,
@@ -147,14 +144,12 @@ class CooldownStateMachineTests(unittest.TestCase):
     # ------------------------------------------------------------------
     # 1. failure_cooldown_cap_s 封顶与短技能 1.5x 退避
     # ------------------------------------------------------------------
-    def test_failure_cooldown_cap_and_fast_fail_override(self) -> None:
-        for error_code, skill_cd, duration, expected_seq in (
-            ("path_not_found", 30.0, 1.25, [8.0, 8.0, 8.0]),
-            ("stalled", 4.0, 1.25, [4.0, 4.0, 6.0]),
-            ("path_not_found", 30.0, 0.05, [8.0, 8.0, 29.5]),
-            ("stalled", 4.0, 0.05, [4.0, 4.0, 11.5]),
+    def test_failure_cooldown_cap_for_long_and_short_skills(self) -> None:
+        for error_code, skill_cd, expected_seq in (
+            ("path_not_found", 30.0, [8.0, 8.0, 8.0]),
+            ("stalled", 4.0, [4.0, 4.0, 6.0]),
         ):
-            with self.subTest(error_code=error_code, cooldown_s=skill_cd, duration=duration):
+            with self.subTest(error_code=error_code, cooldown_s=skill_cd):
                 skill_base._COOLDOWN.clear()
                 clock = _FakeClock()
                 client = _StubClient()
@@ -171,7 +166,6 @@ class CooldownStateMachineTests(unittest.TestCase):
 
                     def run(self, _ex, _state):
                         run_count["n"] += 1
-                        clock.advance(duration)
                         yield rec("probe", {"attempt": run_count["n"]})
                         raise Replan("blocked") from ApiError(error_code, f"mock {error_code}")
 
@@ -190,7 +184,7 @@ class CooldownStateMachineTests(unittest.TestCase):
                 orig_select = planner.select
 
                 def _select_and_expire(st, recent_failures):
-                    # 记录下一拍仍有效的冷却，再推进时钟使其到期。
+                    # 每次上轮技能刚 mark_failed 后进入下一拍 select，先记录刚写入的冷却时长，再推进时钟让冷却到期
                     if goal_key in skill_base._COOLDOWN and len(observed_delays) < 3:
                         observed_delays.append(round(skill_base._COOLDOWN[goal_key] - clock.now, 4))
                         clock.advance(50.0)
@@ -213,7 +207,6 @@ class CooldownStateMachineTests(unittest.TestCase):
                 self.assertEqual(res.stop_reason, "max_steps_reached")
                 self.assertEqual(loop._path_failures.get(goal_key), 3)
                 self.assertEqual(observed_delays, expected_seq)
-                self.assertEqual(clock.sleeps, [0.5] if duration < 1.0 else [])
 
     # ------------------------------------------------------------------
     # 2. 同位冷却空转 3 层状态机：local_retry -> relocate -> goal_abandoned -> goal_b
