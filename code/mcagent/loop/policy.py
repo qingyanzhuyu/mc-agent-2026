@@ -52,6 +52,7 @@ from .reserve import ReservationBook, bind_reservation_book
 from .subgoals import item_available, tool_ready
 from .starter_skills import (
     PROTECTED_ZONES, can_afford_gear, eat_threat_reason, has_known_table, total_cobble, total_logs, total_planks,
+    same_scout_recovery_area,
 )
 
 if TYPE_CHECKING:
@@ -330,10 +331,11 @@ class _EnvironmentBlock:
         pos = status.get("pos")
         if not isinstance(pos, (list, tuple)) or len(pos) != 3:
             return None
-        if error.wake_on == "cell_or_inventory_changed":
+        if error.wake_on in ("cell_or_inventory_changed", "pit_exit_or_inventory_changed"):
             if not all(isinstance(n, (int, float)) and math.isfinite(n) for n in pos):
                 return None
-            return status.get("dimension"), tuple(map(math.floor, pos)), _inv_fingerprint(state.inventory)
+            stance = tuple(pos) if error.wake_on == "pit_exit_or_inventory_changed" else tuple(map(math.floor, pos))
+            return status.get("dimension"), stance, _inv_fingerprint(state.inventory)
         if not all(isinstance(n, (int, float)) and math.isfinite(n) for n in (pos[0], pos[2])):
             return None
         return status.get("dimension"), math.floor(pos[0] / 16), math.floor(pos[2] / 16)
@@ -342,6 +344,11 @@ class _EnvironmentBlock:
         current = self.observe(self.error, state)
         if current is None or current == self.observation:
             return False
+        if self.error.wake_on == "pit_exit_or_inventory_changed" and self.observation is not None:
+            dim, pos, inv = current
+            blocked_dim, blocked_pos, blocked_inv = self.observation
+            if dim == blocked_dim and inv == blocked_inv and same_scout_recovery_area(pos, blocked_pos):
+                return False
         previous, self.observation = self.observation, current
         return (current is (self.error.wake_on == "day")) if self.error.wake_on in ("day", "night") else (previous is not None)
 
@@ -1786,7 +1793,7 @@ class RulePlanner:
             if self._environment_blocks:
                 targets = self.target_goal or tuple(g.id for g in self.active_goals)
                 for gid, block in self.blocked_targets(state, targets, refresh=False).items():
-                    if block.wake_on in ("chunk_moved", "cell_or_inventory_changed"):
+                    if block.wake_on in ("chunk_moved", "cell_or_inventory_changed", "pit_exit_or_inventory_changed"):
                         env_goal_id = gid
                         explore_reason = f"目标 {gid} 因环境挂起（{block.missing_predicate}）"
                         break

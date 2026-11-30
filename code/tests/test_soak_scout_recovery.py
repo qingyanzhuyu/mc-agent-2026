@@ -3,8 +3,9 @@ import unittest
 
 from mcagent.client import ApiError
 from mcagent.loop import reset_world_memo
-from mcagent.loop.starter_skills import VISITED_ANCHORS
-from mcagent.runtime import Replan
+from mcagent.loop.policy import RulePlanner
+from mcagent.loop.starter_skills import RECENT_RECOVERY_LANDINGS, VISITED_ANCHORS
+from mcagent.runtime import EnvBlocked, Replan
 from mcagent.skills import make
 from mcagent.skills.base import _COOLDOWN
 from mcagent.skills.testing import drive
@@ -29,6 +30,23 @@ class ScoutFailureWorld(RichGridWorld):
         return super().move_to(*args, **kwargs)
 
 
+def _roofed_pit(*, far_failure="path_not_found"):
+    # Relative geometry from ep-000138: one step down and back, but andesite
+    # blocks the next step's headroom and the alternate column for a placed step.
+    blocks = {(x, y, z): "andesite"
+              for x in range(-3, 3) for y in range(45, 51) for z in range(-2, 3)}
+    for x, levels in ((-1, (46, 47, 48)), (0, (47, 48, 49)), (1, (48,))):
+        for y in levels:
+            del blocks[x, y, 0]
+    blocks[0, 46, 0] = blocks[1, 47, 0] = "stone"
+    blocks[12, 49, 0] = "stone"
+    world = ScoutFailureWorld(blocks=blocks, failures={(12.5, 50, 0.5): far_failure})
+    world.st["pos"] = [0.5, 47.0, 0.5]
+    world.items.update(cobblestone=64, oak_planks=3, stick=3)
+    RECENT_RECOVERY_LANDINGS.extend([(-0.5, 46.0, 0.5)] * 2)
+    return world
+
+
 class ScoutRecoveryTests(unittest.TestCase):
     def setUp(self):
         reset_world_memo()
@@ -37,6 +55,45 @@ class ScoutRecoveryTests(unittest.TestCase):
     def tearDown(self):
         reset_world_memo()
         _COOLDOWN.clear()
+
+    def test_repeated_roofed_pit_landing_suspends_scout_until_conditions_change(self):
+        world = _roofed_pit()
+        ex, state = world.session()
+        scout = make("scout_island")
+        planner = RulePlanner({"scout_island": type(scout)}, ledger=())
+        self.assertEqual(planner.choose(state).skill.name, "scout_island")
+
+        with self.assertRaises(EnvBlocked) as caught:
+            drive(scout, ex, state)
+        self.assertEqual(caught.exception.missing_predicate, "safe_scout_route")
+        self.assertEqual(state.pos, [0.5, 47.0, 0.5])
+        self.assertNotIn("dig", ex.acts)
+        self.assertNotIn("place", ex.acts)
+        planner.record_environment_block(scout, caught.exception, state)
+
+        # A shuffle to the lower step is still the same pit; Tier 2 cannot
+        # bring back scout merely by clearing tactical cooldowns either.
+        world.st["pos"] = [-0.5, 46.0, 0.5]
+        state.set_status(world.status())
+        self.assertIsNone(planner.choose(state).skill)
+        self.assertIsNone(planner.make_relocate_skill(state))
+
+        # Obtaining a pick changes the available routes even without leaving.
+        world.items["stone_pickaxe"] = 1
+        state.set_inventory(world.inventory())
+        choice = planner.choose(state)
+        self.assertEqual(choice.skill.name, "scout_island")
+        drive(choice.skill, ex, state)
+        self.assertGreater(state.pos[1], 47.0)
+        self.assertIn("dig", ex.acts)
+
+    def test_repeated_local_landing_does_not_skip_a_safe_alternative(self):
+        world = _roofed_pit(far_failure="stalled")
+        world.blocks[7, 49, 0] = "stone"
+        ex, state = world.session()
+        drive(make("scout_island"), ex, state)
+        self.assertEqual(state.pos, [7.5, 50.0, 0.5])
+        self.assertEqual(VISITED_ANCHORS, [(7.5, 0.5)])
 
     def test_failed_farthest_candidate_yields_then_moves_to_alternative(self):
         world = ScoutFailureWorld(failures={(18.5, 64, 0.5): "path_not_found"})
@@ -158,8 +215,6 @@ class ScoutRecoveryTests(unittest.TestCase):
     def test_above_sea_pit_trapped_climbs_staircase_instead_of_looping(self):
         # 复现 local-target T4-P2 实测缺陷：角色在 Y=67 地表凹坑（高于海平面 Y=62）持镐被围困，
         # 所有高位地表候选 path_not_found 且水平脱困在同一凹坑内反复打转时，须触发 1x2 阶梯向上脱困。
-        from mcagent.loop.starter_skills import RECENT_RECOVERY_LANDINGS
-
         blocks = {
             # 高位地表候选（全部不可直达）
             (10, 72, 0): "grass_block",
@@ -188,8 +243,6 @@ class ScoutRecoveryTests(unittest.TestCase):
 
     def test_pit_escape_without_pickaxe_uses_placeable_step_up(self):
         # 复现 local-target 木镐挖断后无镐场景：石壁无法徒手挖，但背包有 dirt/cobblestone 时须自动垫块爬升。
-        from mcagent.loop.starter_skills import RECENT_RECOVERY_LANDINGS
-
         blocks = {
             (10, 72, 0): "grass_block",
             (14, 72, 0): "grass_block",

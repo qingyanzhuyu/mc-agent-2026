@@ -142,12 +142,16 @@ def _record_landmark(memo, kind: str, pos, dim: str) -> None:
     _record_memo_attr(memo, "record_landmark", kind, pos, dim)
 
 
-def _record_recovery_landing(arrived) -> None:
+def same_scout_recovery_area(pos, other) -> bool:
+    return math.hypot(pos[0] - other[0], pos[2] - other[2]) <= 5.0 and abs(pos[1] - other[1]) <= 2.0
+
+
+def _record_recovery_landing(arrived) -> bool:
     pt = (float(arrived[0]), float(arrived[1]), float(arrived[2]))
-    if sum(1 for x, y, z in RECENT_RECOVERY_LANDINGS
-           if math.hypot(pt[0] - x, pt[2] - z) <= 5.0 and abs(pt[1] - y) <= 2.0) >= 2:
-        raise Replan("探索脱困落点在同一凹坑内反复打转，停止局部恢复并重新规划")
+    if sum(same_scout_recovery_area(pt, old) for old in RECENT_RECOVERY_LANDINGS) >= 2:
+        return False
     RECENT_RECOVERY_LANDINGS.append(pt)
+    return True
 
 
 def _get_block(ex: "Executor", vc, pos, dim: str = "overworld", *, force: bool = False) -> dict:
@@ -889,18 +893,28 @@ class ScoutIsland(Skill):
 
         attempted_recovery, attempted_water_escape = False, False
         checked_canopy = False
+        repeated_landing: Optional[list[float]] = None
         tried_stair_edges: set[tuple[tuple[int, int, int], int, int]] = set()
 
         def _suspend_unchanged_exit(*, no_land: bool = False) -> None:
             mine_stalled = underground and stalled_exit
-            if not (mine_stalled or no_land or checked_canopy):
+            if not (mine_stalled or no_land or checked_canopy or repeated_landing is not None):
                 return
             end_st, end = _refresh_stance(ex, state)
             if (
-                _dim_of(end_st) == dim and end_st.get("alive", True)
-                and not end_st.get("in_water") and not end_st.get("in_lava")
-                and not end_st.get("in_vehicle") and not end_st.get("on_fire")
-                and math.dist(end, scout_start_pos) < 0.8
+                _dim_of(end_st) != dim or not end_st.get("alive", True)
+                or any(end_st.get(flag) for flag in ("in_water", "in_lava", "in_vehicle", "on_fire"))
+            ):
+                return
+            if repeated_landing is not None and same_scout_recovery_area(end, repeated_landing):
+                raise EnvBlocked(
+                    "探索反复落在同一凹坑，其他安全出口和上阶均未能脱困",
+                    missing_predicate="safe_scout_route",
+                    searched_volume="可见陆地及近场落脚点、上阶和返程路点",
+                    wake_on="pit_exit_or_inventory_changed",
+                )
+            if (
+                math.dist(end, scout_start_pos) < 0.8
                 and tuple(map(math.floor, end)) == tuple(map(math.floor, scout_start_pos))
             ):
                 raise EnvBlocked(
@@ -1534,29 +1548,26 @@ class ScoutIsland(Skill):
             return escaped_up
 
         def _recover_with_guard(dest_hint) -> Generator[dict, None, bool]:
-            nonlocal st, cur
+            nonlocal st, cur, repeated_landing
             escaped, arrived = yield from _run_nav_recovery(ex, state, cur, dest=dest_hint)
             if not escaped:
                 return False
             st, cur = _refresh_stance(ex, state)
-            try:
-                _record_recovery_landing(arrived)
-            except Replan as rec_loop_err:
-                if (yield from _try_staircase_climb_out(
-                    allow_above_sea=True, min_target_y=max(float(cur[1]), float(scout_start_pos[1])),
-                )):
-                    return True
-                diag = (
-                    f"pos={[round(float(v), 1) for v in cur]}, "
-                    f"pick={best_pickaxe(state)}, "
-                    f"placeables={total_placeable(state)}, "
-                    f"protected={_is_protected(cur)}"
-                )
-                raise Replan(f"{rec_loop_err} ({diag})") from rec_loop_err
+            if not _record_recovery_landing(arrived):
+                repeated_landing = arrived
+                return False
             VISITED_ANCHORS.append((float(arrived[0]), float(arrived[2])))
             if _is_valid_pos3(arrived):
                 memo.mark_grid_visited(arrived, dimension=dim)
             return True
+
+        def _try_final_local_recovery(dest_hint) -> Generator[dict, None, bool]:
+            if (yield from _recover_with_guard(dest_hint)):
+                return True
+            # A short descent and a climb back to the original step is not progress.
+            return repeated_landing is not None and (yield from _try_staircase_climb_out(
+                allow_above_sea=True, min_target_y=scout_start_pos[1],
+            ))
 
         def _try_underground_surface_escape() -> Generator[dict, None, bool]:
             """身处地下矿坑且近场石壁全无两格净空时，优先回已知地表站点/草地，否则安全向上挖阶梯脱困。"""
@@ -1626,7 +1637,7 @@ class ScoutIsland(Skill):
                 return
             if (yield from _try_underground_surface_escape()):
                 return
-            if (yield from _recover_with_guard(list(target_wood.pos) if target_wood is not None else None)):
+            if (yield from _try_final_local_recovery(list(target_wood.pos) if target_wood is not None else None)):
                 return
             _suspend_unchanged_exit(no_land=True)
             raise Replan("周边未找到可安全落脚的新陆地方块（防虚空不盲走）")
@@ -1690,7 +1701,8 @@ class ScoutIsland(Skill):
             st, cur = _refresh_stance(ex, state)
             arrived = list(cur)
             # 防止同 X/Z 假成功：原地未位移且距目标仍 > 3 格时不视为到达，继续尝试或转脱困
-            if math.dist(arrived, before_c) < 0.8 and math.dist(arrived, dest) > 3.0:
+            if ((math.dist(arrived, before_c) < 0.8 and math.dist(arrived, dest) > 3.0)
+                    or (repeated_landing is not None and same_scout_recovery_area(arrived, repeated_landing))):
                 if attempts >= 3:
                     break
                 continue
@@ -1707,17 +1719,17 @@ class ScoutIsland(Skill):
         # 或已在同一局部位置发生过水平恢复弹跳时，优先向上挖阶梯/连续交替垫块爬出，
         # 避免先跑水平脱困把刚垫高的一格又走回坑底形成两格来回打转。
         high_stand_ys = [float(c[-1][1] + 1.0) for c in cands + climb_cands if float(c[-1][1] + 1.0) > cur[1] + 1.5]
-        recent_pit_bounce = any(
-            math.hypot(cur[0] - x, cur[2] - z) <= 5.0 and abs(cur[1] - y) <= 2.0
-            for x, y, z in RECENT_RECOVERY_LANDINGS
-        )
+        recent_pit_bounce = any(same_scout_recovery_area(cur, old) for old in RECENT_RECOVERY_LANDINGS)
         if high_stand_ys or cur[1] < 62.0 or recent_pit_bounce:
             climb_goal = min(high_stand_ys) if high_stand_ys else (64.0 if cur[1] < 62.0 else None)
-            if (yield from _try_staircase_climb_out(allow_above_sea=True, goal_y=climb_goal)):
+            if (yield from _try_staircase_climb_out(
+                allow_above_sea=True, goal_y=climb_goal,
+                min_target_y=scout_start_pos[1] if repeated_landing is not None else None,
+            )):
                 return
         if not attempted_recovery:
             fallback_dest = cands[0][-1] if cands else (list(target_wood.pos) if target_wood is not None else None)
-            if (yield from _recover_with_guard(fallback_dest)):
+            if (yield from _try_final_local_recovery(fallback_dest)):
                 return
         _suspend_unchanged_exit(no_land=attempts == 0)
         if last_nav_err is not None:

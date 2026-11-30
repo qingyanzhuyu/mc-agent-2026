@@ -6,7 +6,7 @@ from unittest.mock import patch
 
 from mcagent.client import ApiError
 from mcagent.loop import reset_world_memo
-from mcagent.loop.starter_skills import RECENT_RECOVERY_LANDINGS, VISITED_ANCHORS
+from mcagent.loop.starter_skills import VISITED_ANCHORS
 from mcagent.runtime import EnvBlocked, Replan
 from mcagent.skills import escape as escape_mod
 from mcagent.skills import make
@@ -158,7 +158,7 @@ class ScoutIslandReachIntegrationTests(unittest.TestCase):
         self.assertTrue(memo.has_landmark("village"))
         self.assertEqual(memo.landmarks("village"), [(4, 64, 2)])
 
-    def test_pocket_loop_guard_replans_after_repeated_nearby_recoveries(self):
+    def test_pocket_loop_guard_suspends_after_repeated_nearby_recoveries(self):
         def make_recover(landing):
             def _rec(ex_in, state_in, dest=None, *, protected_fn=None):
                 yield rec("move_to_recover", ex_in.move_to(pos=landing, rng=1), pos=landing)
@@ -171,9 +171,10 @@ class ScoutIslandReachIntegrationTests(unittest.TestCase):
                 if idx < 2:
                     drive(make("scout_island", {"radius": 16}), ex, state)
                 else:
-                    with self.assertRaisesRegex(Replan, "反复打转"):
+                    with self.assertRaises(EnvBlocked) as caught:
                         drive(make("scout_island", {"radius": 16}), ex, state)
-        self.assertEqual(len(RECENT_RECOVERY_LANDINGS), 2)
+                    self.assertEqual(caught.exception.missing_predicate, "safe_scout_route")
+        self.assertEqual(VISITED_ANCHORS, [(2.5, 0.5), (3.0, 1.0)])
 
 
 class CraftGearAndMineStoneIntegrationTests(unittest.TestCase):
