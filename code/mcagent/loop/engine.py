@@ -15,10 +15,7 @@ from dataclasses import dataclass
 from typing import Callable, Optional
 
 from ..client import FATAL, ApiError, Client
-from ..runtime import (
-    EnvBlocked, Executor, Fatal, Replan, Safety, SafetyMonitor, State,
-    _accepts_keyword, _inv_fingerprint, has_equipped_armor,
-)
+from ..runtime import EnvBlocked, Executor, Fatal, Replan, Safety, SafetyMonitor, State, _inv_fingerprint, has_equipped_armor
 from ..skills.base import Skill, failure
 from ..skills.combat_eval import (
     RELOG_HOSTILE_RADIUS, HostileRelog, observe_active_relog_hostiles, should_relog_clear_hostiles,
@@ -69,15 +66,6 @@ _RELOG_COOLDOWN_S = 60.0
 _RELOG_CHUNK_BACKOFF_S = 180.0
 _SPAWN_STALL_CONNECT_AFTER_S = 20.0
 _SPAWN_STALL_DEADLINE_S = 35.0
-_CHUNK_LOADING_CODES = frozenset({"not_loaded", "not_ready", "not_connected"})
-
-
-@dataclass
-class _PendingChunkRecovery:
-    pre_death_inv: dict[str, int]
-    death_confirmed: bool
-    triggered_death_loop: bool
-
 
 # 沿途低频增量扫描：按维度分组的结构指纹标签与高价值机会实体白名单
 _ROADSIDE_DIM_STRUCTURES: dict[str, tuple[str, ...]] = {
@@ -191,8 +179,6 @@ class MainLoop:
         self._clock = clock
         self._outage_since: Optional[float] = None
         self._refresh_not_ready_streak = 0
-        self._pending_chunk_recovery: Optional[_PendingChunkRecovery] = None
-        self._fast_fail_streak: Optional[tuple[tuple[str, str, str], int]] = None
         self.transient_faults = 0
         # 3 层同位冷却空转脱困状态机（normal -> local_retry -> relocate -> goal_abandoned）
         self._idle_spin_count: int = 0
@@ -204,7 +190,7 @@ class MainLoop:
         self._relocated_cells: set[tuple[str, int, int]] = set()
         self._checkpoint_achieved_goals: set[str] = set()
         self._last_roadside_scan_at: float = float(self._clock())
-        self._last_roadside_scan_pos: Optional[tuple[float, float, float]] = self._pos_tuple(self.state.st)
+        self._last_roadside_scan_pos: Optional[tuple[float, float, float]] = self._pos_tuple(self.state)
         self._last_roadside_scan_dim: Optional[str] = (
             str(self.state.st.get("dimension") or "overworld") if self.state.st else None
         )
@@ -343,8 +329,8 @@ class MainLoop:
             time.sleep(seconds)
 
     @staticmethod
-    def _pos_tuple(st: dict) -> Optional[tuple[float, float, float]]:
-        pos = st.get("pos")
+    def _pos_tuple(state: State) -> Optional[tuple[float, float, float]]:
+        pos = state.st.get("pos")
         if isinstance(pos, (list, tuple)) and len(pos) >= 3:
             try:
                 vals = (float(pos[0]), float(pos[1]), float(pos[2]))
@@ -356,7 +342,7 @@ class MainLoop:
 
     @classmethod
     def _cell_key(cls, state: State) -> tuple[str, int, int]:
-        pos = cls._pos_tuple(state.st)
+        pos = cls._pos_tuple(state)
         dim = str(state.st.get("dimension") or "overworld")
         if pos is None:
             return dim, 0, 0
@@ -369,35 +355,15 @@ class MainLoop:
         self._failure_tier_pos = pos
         self.failure_tier_state = "normal"
 
-    def _finish_skill_attempt(
-        self, skill: Skill, outcome: str, error_code: str, elapsed_s: float, *,
-        path_streak: int = 0, ordinary_cooldown: bool = True, session_interrupted: bool = False,
-    ) -> float:
-        """Preserve ordinary cooldowns and return the delay before the next dispatch."""
-        cooldown_s = None
-        if outcome != "completed" and ordinary_cooldown:
-            cap = self.config.failure_cooldown_cap_s
-            if path_streak >= 3:
-                cooldown_s = 3 * skill.cooldown_s if cap is None else min(cap, 1.5 * skill.cooldown_s)
-            else:
-                cooldown_s = skill.cooldown_s if cap is None else min(cap, skill.cooldown_s)
-
-        delay = 0.0
-        if session_interrupted or outcome == "completed" or elapsed_s >= 1.0:
-            self._fast_fail_streak = None
+    def _mark_skill_failed(self, skill: Skill, *, path_streak: int = 0) -> None:
+        cap = self.config.failure_cooldown_cap_s
+        if path_streak >= 3:
+            delay = 3 * skill.cooldown_s if cap is None else min(cap, 1.5 * skill.cooldown_s)
+            skill.mark_failed(cooldown_s=delay)
+        elif cap is not None:
+            skill.mark_failed(cooldown_s=min(cap, skill.cooldown_s))
         else:
-            key = (skill.name, outcome, error_code)
-            previous = self._fast_fail_streak
-            streak = previous[1] + 1 if previous is not None and previous[0] == key else 1
-            self._fast_fail_streak = (key, streak)
-            if streak >= 3:
-                delay = 0.5 * 2 ** min(streak - 3, 4)
-                cooldown_s = max(cooldown_s or 0.0, skill.cooldown_s, min(30.0, 4.0 * streak))
-                self.log(f"[loop] 快失败退避 {skill.name} ({outcome}/{error_code}) ×{streak}: "
-                         f"等待 {delay:g}s，冷却 {cooldown_s:g}s")
-        if cooldown_s is not None:
-            skill.mark_failed(cooldown_s=cooldown_s)
-        return delay
+            skill.mark_failed()
 
     def _load_checkpoint_if_configured(self) -> None:
         path = self.config.checkpoint_path
@@ -467,7 +433,7 @@ class MainLoop:
             return []
         now = float(self._clock())
         dim = str(self.state.st.get("dimension") or "overworld")
-        cur_pos = self._pos_tuple(self.state.st)
+        cur_pos = self._pos_tuple(self.state)
         if self._last_roadside_scan_pos is None and cur_pos is not None:
             self._last_roadside_scan_pos = cur_pos
             self._last_roadside_scan_dim = dim
@@ -765,40 +731,6 @@ class MainLoop:
         base = max(0.0, self.config.transient_backoff_s)
         return min(max(base, self.config.transient_backoff_max_s), base * (2 ** attempt))
 
-    def _wait_chunk_loaded(self, timeout: float = 8.0, *, st: Optional[dict] = None) -> dict:
-        """Probe the spawn column without cache (API §3.4); air is a valid result."""
-        deadline = self._clock() + timeout
-        delay = 0.25
-        get_block = self.client.get_block
-        uncached = _accepts_keyword(get_block, "use_cache")
-        while True:
-            try:
-                if st is None:
-                    st = self.client.status()
-                if self._clock() >= deadline:
-                    raise ApiError("not_ready", "脚下区块加载探测超时")
-                pos = self._pos_tuple(st)
-                if not st.get("ready") or not st.get("alive", True) or pos is None:
-                    raise ApiError("not_ready", "没有可探测区块的存活角色坐标")
-                x, y, z = pos
-                below = [math.floor(x), math.floor(y) - 1, math.floor(z)]
-                if uncached:
-                    get_block(below, use_cache=False)
-                else:
-                    get_block(below)
-                return st
-            except ApiError as e:
-                if e.code not in _CHUNK_LOADING_CODES:
-                    raise
-                remaining = deadline - self._clock()
-                if remaining <= 0:
-                    raise
-                self._sleep(min(delay, remaining))
-                if self._clock() >= deadline:
-                    raise
-                delay = min(1.0, delay * 2)
-                st = None
-
     def _note_outage(self, e: ApiError) -> None:
         if self._outage_since is None:
             self._outage_since = self._clock()
@@ -855,7 +787,6 @@ class MainLoop:
         death_signaled: bool = False,
     ) -> bool:
         """仅在真实死亡恢复后返回 True；非致命恢复失败留给下一拍。"""
-        self._fast_fail_streak = None
         try:
             recovered_death = self._recover_session_or_respawn(
                 pre_inv_fp, initial_err=initial_err, death_signaled=death_signaled,
@@ -874,11 +805,11 @@ class MainLoop:
         return recovered_death
 
     def _wait_ready_guarded(self) -> Optional[dict]:
-        """启动时等 ready 和脚下区块；超过停机上限返回 None。"""
+        """启动时等 ready；网关不可用时退避重试，超过停机上限返回 None。"""
         attempt = 0
         while True:
             try:
-                st = self._wait_chunk_loaded(st=self.client.wait_ready(timeout=120))
+                st = self.client.wait_ready(timeout=120)
             except ApiError as e:
                 if e.kind == FATAL:
                     raise
@@ -887,7 +818,7 @@ class MainLoop:
                     return None
                 wait_s = self._backoff_s(attempt)
                 attempt += 1
-                self.log(f"[loop] 启动就绪检查失败（{e}），{wait_s:.1f}s 后重试")
+                self.log(f"[loop] 启动等待 ready 失败（{e}），{wait_s:.1f}s 后重试")
                 self._sleep(wait_s)
                 continue
             self._outage_since = None
@@ -918,7 +849,7 @@ class MainLoop:
         initial_err: Optional[ApiError] = None,
         death_signaled: bool = False,
     ) -> bool:
-        """等待会话 ready、背包可读和脚下区块；返回是否恢复了一次真实死亡。"""
+        """等待会话 ready 且背包可读；返回是否恢复了一次真实死亡。"""
         t0 = self._clock()
         deadline = t0 + self.config.respawn_timeout_s
         triggered_death_loop = bool(initial_err and initial_err.code == "death_loop_cooldown")
@@ -926,10 +857,6 @@ class MainLoop:
             death_signaled or self._is_dead_now()
             or bool(initial_err and initial_err.code in _DEATH_CODES)
         )
-        pending = self._pending_chunk_recovery
-        if pending is not None:
-            death_confirmed |= pending.death_confirmed
-            triggered_death_loop |= pending.triggered_death_loop
         last_st = self.state.snapshot()
         waiting_for_spawn = bool(initial_err and initial_err.code == "not_ready")
         spawn_stalled_since: Optional[float] = None
@@ -1015,23 +942,11 @@ class MainLoop:
         else:
             raise ApiError("not_ready", f"重生/会话恢复超时 ({self._clock() - t0:.1f}s)")
 
-        # A failed fence can leave /status reporting ready; retry recovery before planning.
-        self._pending_chunk_recovery = _PendingChunkRecovery(
-            pre_death_inv, death_confirmed, triggered_death_loop,
-        )
-        loaded_st = self._wait_chunk_loaded(st=last_st)
-        if loaded_st is not last_st:
-            last_st = loaded_st
-            self.state.set_status(last_st)
-            self.state.invalidate_inventory()
-            inv = self.state.refresh_inventory(self.client)
-
         recovery_ms = (self._clock() - t0) * 1000.0
         self.state.drain(self.client)
         deaths_len = len(self.state.deaths)
         death_confirmed |= deaths_len > self._seen_deaths_len
         self._seen_deaths_len = deaths_len
-        self._pending_chunk_recovery = None
         if not death_confirmed:
             self.log(f"[loop] 会话恢复就绪 ({recovery_ms:.0f}ms) pos={self.state.pos}")
             return False
@@ -1158,13 +1073,13 @@ class MainLoop:
         try:
             st = self._wait_ready_guarded()
             if st is None:
-                self.log(f"[loop] 启动后连续 {self.config.outage_limit_s:.0f}s 未就绪，停机")
+                self.log(f"[loop] 启动后连续 {self.config.outage_limit_s:.0f}s 等不到 ready，停机")
                 stop_reason = "transient_outage"
                 return RunResult(0, 0, 0, 0, round(time.monotonic() - started_mono, 2),
                                  stop_reason, self.transient_faults)
             self.state.set_status(st)
             if self._last_roadside_scan_pos is None:
-                self._last_roadside_scan_pos = self._pos_tuple(st)
+                self._last_roadside_scan_pos = self._pos_tuple(self.state)
                 self._last_roadside_scan_dim = str(self.state.st.get("dimension") or "overworld")
             try:
                 self.state.refresh_inventory(self.client)
@@ -1176,7 +1091,7 @@ class MainLoop:
                 self._note_outage(e)
             self._seen_deaths_len = len(self.state.deaths)
             self._load_checkpoint_if_configured()
-            if st.get("ready") and self._pos_tuple(st) is not None:
+            if st.get("ready") and self._pos_tuple(self.state) is not None:
                 try:
                     memo_for(self.state).set_spawn(
                         self.state.st["pos"],
@@ -1204,19 +1119,6 @@ class MainLoop:
                 if budget:
                     stop_reason = budget
                     break
-
-                pending = self._pending_chunk_recovery
-                if pending is not None:
-                    if self.config.stop_on_death and (pending.death_confirmed or self._is_dead_now()):
-                        self._record_death_and_stop(pending.pre_death_inv, cause_hint="chunk_recovery")
-                        stop_reason = "death_stopped"
-                        break
-                    if self._recover_guarded(pending.pre_death_inv):
-                        deaths_recovered += 1
-                    elif self._outage_exceeded():
-                        stop_reason = "transient_outage"
-                        break
-                    continue
 
                 pre_inv_fp = _inv_fingerprint(self.state.inventory) or {}
                 try:
@@ -1287,7 +1189,7 @@ class MainLoop:
                         stop_reason = "goal_stopped_out"
                         break
 
-                    cur_pos = self._pos_tuple(self.state.st)
+                    cur_pos = self._pos_tuple(self.state)
                     is_cooldown_idle = (
                         not self.state.in_safe_mode
                         and (
@@ -1390,7 +1292,7 @@ class MainLoop:
                         continue
 
                 active_skill = decision.skill
-                skill_start_pos = self._pos_tuple(self.state.st)
+                skill_start_pos = self._pos_tuple(self.state)
                 self.log(f"[loop] -> {active_skill} ({decision.source}: {decision.reason})")
                 verifier = getattr(active_skill, "verify_done", None)
                 before_counts = None
@@ -1401,8 +1303,7 @@ class MainLoop:
                 steps_at_skill_start = steps
 
                 died_during_skill = False
-                skill_t0 = self._clock()
-                retry_delay = 0.0
+                skill_t0 = time.monotonic()
                 goal_reached_now = False
                 skill_done = False
                 try:
@@ -1452,7 +1353,7 @@ class MainLoop:
                         active_skill = None
                         raise
                     if active_skill is not None:
-                        skill_dt = max(0.0, self._clock() - skill_t0)
+                        skill_dt = max(0.0, time.monotonic() - skill_t0)
                         failed_name = active_skill.name
                         if self.observer is not None and self.observer.tape is not None:
                             self.observer.tape.end_skill_slice()
@@ -1513,8 +1414,6 @@ class MainLoop:
                         if failed_name == "emergency_escape" or getattr(decision, "safety_escape", False):
                             self._acknowledge_safety_intent(completed=False)
                         environment = e if isinstance(e, EnvBlocked) and not needs_session_recovery else None
-                        outcome = "env_blocked" if environment is not None else "replan"
-                        streak = 0
                         if environment is not None:
                             self._path_failures.pop(active_skill.goal, None)
                             self.planner.record_environment_block(active_skill, environment, self.state)
@@ -1524,14 +1423,10 @@ class MainLoop:
                                 streak = self._path_failures.get(active_skill.goal, 0) + 1
                                 self._path_failures[active_skill.goal] = streak
                             else:
+                                streak = 0
                                 self._path_failures.pop(active_skill.goal, None)
-                        retry_delay = self._finish_skill_attempt(
-                            active_skill, outcome, code, skill_dt, path_streak=streak,
-                            ordinary_cooldown=environment is None and not (
-                                failed_name == "emergency_escape" and code == "busy"
-                            ),
-                            session_interrupted=needs_session_recovery or self._is_dead_now(),
-                        )
+                            if not (failed_name == "emergency_escape" and code == "busy"):
+                                self._mark_skill_failed(active_skill, path_streak=streak)
                         if self.observer is not None:
                             if not needs_session_recovery and (self.state.st.get("sneaking") or self.state.st.get("blocking")):
                                 try:
@@ -1541,7 +1436,7 @@ class MainLoop:
                                         raise
                             self.observer.on_skill_end(
                                 active_skill,
-                                outcome,
+                                "env_blocked" if environment is not None else "replan",
                                 self.state,
                                 error_code="env_blocked" if environment is not None else code,
                                 error_msg=str(e),
@@ -1581,7 +1476,7 @@ class MainLoop:
 
                 if skill_done and active_skill is not None:
                     self._unreleased_busy_streak = 0
-                    skill_dt = max(0.0, self._clock() - skill_t0)
+                    skill_dt = max(0.0, time.monotonic() - skill_t0)
                     finished_skill = active_skill
                     active_skill = None
                     finished_name = finished_skill.name
@@ -1604,7 +1499,7 @@ class MainLoop:
                     if finished_name == "emergency_escape" or getattr(decision, "safety_escape", False):
                         self._acknowledge_safety_intent(completed=ok)
                     if ok:
-                        end_pos = self._pos_tuple(self.state.st)
+                        end_pos = self._pos_tuple(self.state)
                         moved_away = bool(
                             skill_start_pos is not None
                             and end_pos is not None
@@ -1615,13 +1510,9 @@ class MainLoop:
                         skills_ok += 1
                     else:
                         skills_replan += 1
+                        self._mark_skill_failed(finished_skill)
                         self.recent_failures.append(f"{finished_name}: {post_err}")
                         self.log(f"[loop] 技能后置验收失败 {finished_skill}: {post_err}")
-                    outcome = "completed" if ok else "postcondition_failed"
-                    code = "" if ok else "postcondition_failed"
-                    retry_delay = self._finish_skill_attempt(
-                        finished_skill, outcome, code, skill_dt, session_interrupted=self._is_dead_now(),
-                    )
                     goal_specs = list(self._resolve_target_goal_specs())
                     active_rules_goals = getattr(getattr(self.planner, "rules", None), "active_goals", ()) or ()
                     force_tick = any(
@@ -1631,9 +1522,9 @@ class MainLoop:
                     if self.observer is not None:
                         self.observer.on_skill_end(
                             finished_skill,
-                            outcome,
+                            "completed" if ok else "postcondition_failed",
                             self.state,
-                            error_code=code,
+                            error_code="" if ok else "postcondition_failed",
                             error_msg=post_err,
                         )
                         self.observer.on_progress_tick(
@@ -1668,12 +1559,6 @@ class MainLoop:
 
                 if goal_reached_now:
                     break
-                if retry_delay and not self._is_dead_now():
-                    # No Executor lock is held: the monitor can still preempt during backoff.
-                    if self.config.max_seconds > 0:
-                        retry_delay = min(retry_delay, self.config.max_seconds - (time.monotonic() - started_mono))
-                    if retry_delay > 0:
-                        self._sleep(retry_delay)
 
         finally:
             if active_skill is not None:

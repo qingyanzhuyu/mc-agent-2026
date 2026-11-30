@@ -1060,9 +1060,6 @@ class TestSoakDeepSeg01Deaths(unittest.TestCase):
                 self.stops = 0
                 self.st = {"ready": True, "alive": True, "health": 20.0, "food": 20, "dimension": "overworld", "pos": [0.5, 64.0, 0.5]}
 
-            def get_block(self, pos, *, use_cache=True):
-                return {"name": "grass_block"}
-
             def status(self):
                 return dict(self.st)
 
