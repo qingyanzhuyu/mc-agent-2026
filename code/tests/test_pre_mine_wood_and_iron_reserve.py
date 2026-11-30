@@ -1,0 +1,180 @@
+"""Dispatch regressions for the first sealed shaft and iron pickaxe."""
+from dataclasses import replace
+import unittest
+from unittest.mock import Mock, patch
+
+from mcagent.loop.goals import GOAL_MAP
+from mcagent.loop.policy import CampaignPlanner, RulePlanner
+from mcagent.runtime import EnvBlocked
+from mcagent.skills import base, make
+from mcagent.skills.furnace_lease import lease_book_for
+from mcagent.skills.testing import GridWorld
+from mcagent.skills.world_memo import memo_for
+
+
+def ledger(goal):
+    return (replace(GOAL_MAP[goal], prereq_goals=()),)
+
+
+class PreMineWoodTests(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(patch.dict(base._COOLDOWN, clear=True))
+
+    def state(self, *, items=None, **status):
+        world = GridWorld(items={"stone_pickaxe": 1, "cooked_beef": 6, **(items or {})})
+        world.st.update({"is_day": True, "dimension": "overworld", "pos": [0.5, 58, 0.5], **status})
+        return world, world.session()[1]
+
+    def test_provisions_before_wooden_pick_opens_first_shaft(self):
+        world, state = self.state(pos=[0.5, 105, 0.5], items={
+            "stone_pickaxe": 0, "wooden_pickaxe": 1, "oak_planks": 3, "stick": 2,
+        })
+        planner = CampaignPlanner(strategy="rule", ledger=ledger("mine_stone"))
+        for count in (4, 4, 2):
+            wood = planner.select(state, []).skill
+            self.assertEqual((wood.name, wood.args["count"]), ("gather_wood", count))
+            world.items["oak_log"] = world.items.get("oak_log", 0) + count
+            state.set_inventory(world.inventory())
+            planner.record_skill_outcome(wood.name, ok=True, elapsed_s=45)
+        self.assertEqual(planner.select(state, []).skill.name, "mine_stone")
+
+    def test_deep_mining_waits_for_ten_equivalent_logs(self):
+        for goal in ("smelt_iron", "mine_diamond"):
+            with self.subTest(goal=goal):
+                world, state = self.state(items={"iron_pickaxe": 1, "oak_log": 4, "birch_planks": 19, "stick": 15})
+                inv = world.inventory()
+                next(row for row in inv["items"] if row["name"] == "iron_pickaxe")["durability"] = [230, 250]
+                state.set_inventory(inv)
+                planner = CampaignPlanner(strategy="legacy", ledger=ledger(goal))
+                wood = planner.select(state, []).skill
+                self.assertEqual((wood.name, wood.args["count"]), ("gather_wood", 1))
+                next(row for row in inv["items"] if row["name"] == "oak_log")["count"] = 5
+                state.set_inventory(inv)
+                planner.record_skill_outcome(wood.name, ok=True)
+                self.assertEqual(planner.select(state, []).skill.name, goal)
+
+    def test_collect_only_retains_ready_furnace_pickup(self):
+        _, state = self.state()
+        lease_book_for(state).register_lease(
+            (2, 58, 0), input_item="raw_iron", count=3, ready_at=0.0, consumer="smelt_iron",
+        )
+        skill = CampaignPlanner(strategy="legacy", ledger=ledger("smelt_iron")).select(state, []).skill
+        self.assertEqual(skill.name, "smelt_iron")
+        self.assertTrue(skill.args["collect_only"])
+
+    def test_environment_block_keeps_mining_dispatch(self):
+        _, state = self.state()
+        planner = CampaignPlanner(strategy="legacy", ledger=ledger("smelt_iron"))
+        wood = planner.select(state, []).skill
+        self.assertEqual(wood.name, "gather_wood")
+        planner.record_environment_block(wood, EnvBlocked(
+            "无附近原木", missing_predicate="wood_source", searched_volume="nearby", wake_on="chunk_moved",
+        ), state)
+        self.assertEqual(planner.select(state, []).skill.name, "smelt_iron")
+
+    def test_high_sealed_shaft_is_not_surface_but_its_entrance_is(self):
+        world, state = self.state(pos=[5.7, 99, 0.5])
+        memo = memo_for(state)
+        memo.set_mine_shaft((0, 105, 0), lowest_y=100, lowest_pos=(5, 100, 0))
+        memo.update_mine_shaft(sealed=True, seal_cells=[(2, 103, 0), (2, 104, 0)])
+        planner = CampaignPlanner(strategy="legacy", ledger=ledger("smelt_iron"))
+        self.assertEqual(planner.select(state, []).skill.name, "smelt_iron")
+        world.st["pos"] = [0.5, 105, 0.5]
+        state.set_status(world.status())
+        self.assertEqual(planner.select(state, []).skill.name, "gather_wood")
+
+    def test_transient_path_failure_retries_wood_without_releasing_mining(self):
+        _, state = self.state(pos=[0.5, 105, 0.5])
+        planner = CampaignPlanner(strategy="rule", ledger=ledger("smelt_iron"))
+        failures = ["gather_wood: path_not_found"]
+        with patch.object(base.time, "time", return_value=1000.0) as clock:
+            for seconds in (20, 20, 60):  # Engine's ordinary cooldown, then its path streak escalation.
+                wood = planner.select(state, failures).skill
+                self.assertEqual(wood.name, "gather_wood")
+                wood.mark_failed(cooldown_s=seconds)
+                planner.record_skill_outcome(wood.name, ok=False, elapsed_s=5)
+                waiting = planner.select(state, failures)
+                self.assertIsNone(waiting.skill)
+                self.assertFalse(waiting.cooldown_blocked, "waiting for wood must not abandon the mining goal")
+                clock.return_value += 30.0
+            self.assertEqual(planner.select(state, failures).skill.name, "gather_wood")
+
+    def test_exempts_non_surface_non_day_unsafe_and_targeted_mining(self):
+        for status, target in (
+            ({"pos": [0.5, 57.9, 0.5]}, None),
+            ({"is_day": False}, None),
+            ({"nearest_hostile": {"name": "zombie", "dist": 11.9}}, None),
+            ({"dimension": "the_nether"}, None),
+            ({}, "smelt_iron"),
+        ):
+            with self.subTest(status=status, target=target):
+                _, state = self.state(**status)
+                planner = CampaignPlanner(strategy="legacy", ledger=ledger("smelt_iron"), target_goal=target)
+                self.assertEqual(planner.select(state, []).skill.name, "smelt_iron")
+
+
+class IronReserveTests(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(patch.dict(base._COOLDOWN, clear=True))
+
+    def state(self, iron, *, hp=20, night=False, y=64, **items):
+        world = GridWorld(pos=(0.5, y, 0.5), items={"iron_ingot": iron, "cooked_beef": 6, **items})
+        world.st.update(health=hp, is_day=not night, dimension="overworld")
+        return world.session()[1]
+
+    def test_missing_sticks_send_safe_surface_to_wood_not_boots(self):
+        planner = RulePlanner()
+        for night in (False, True):
+            with self.subTest(night=night):
+                state = self.state(4, night=night, stone_pickaxe=1)
+                wood = planner.choose_proactive_survival(state).skill
+                self.assertEqual((wood.name, wood.args["night_start"]), ("gather_wood", night))
+        underground = self.state(4, night=True, y=40, stone_pickaxe=1)
+        self.assertEqual(planner.choose_proactive_survival(underground).skill.name, "smelt_iron")
+        with_wood = self.state(4, night=True, y=40, stone_pickaxe=1, oak_log=1)
+        pick = planner.choose_proactive_survival(with_wood).skill
+        self.assertEqual((pick.name, pick.args["item"]), ("craft_iron_gear", "iron_pickaxe"))
+
+    def test_armor_and_bucket_need_surplus_until_iron_pick_or_advancement(self):
+        for item, cost in (("iron_boots", 4), ("iron_helmet", 5), ("iron_leggings", 7),
+                           ("iron_chestplate", 8), ("bucket", 3)):
+            with self.subTest(item=item):
+                planner = CampaignPlanner(strategy="legacy", mode="focus", focus_skill="craft_iron_gear",
+                                          focus_args={"item": item})
+                for ingots in (cost, cost + 2):
+                    self.assertIsNone(planner.select(self.state(ingots), []).skill)
+                for state in (self.state(cost + 3), self.state(cost, iron_pickaxe=1),
+                              self.state(cost, diamond_pickaxe=1), self.state(cost, netherite_pickaxe=1)):
+                    self.assertEqual(planner.select(state, []).skill.args["item"], item)
+                planner.record_skill_outcome("craft_iron_gear", ok=True, completed_advs={"minecraft:story/iron_tools"})
+                self.assertEqual(planner.select(self.state(cost), []).skill.args["item"], item)
+
+    def test_shield_can_spend_reserved_iron_only_at_low_health(self):
+        for iron, hp, expected in ((1, 20, None), (3, 12, None), (3, 11, "shield"), (4, 20, "shield")):
+            with self.subTest(iron=iron, hp=hp):
+                state = self.state(iron, hp=hp, oak_planks=6)
+                decision = RulePlanner().choose_proactive_survival(state)
+                self.assertEqual(decision.skill.args["item"] if decision else None, expected)
+                self.assertIsNone(RulePlanner()._diagnose_skill("craft_iron_gear", {"item": "bucket"}, state)[0])
+
+    def test_sync_skill_llm_falls_back_to_sticks_instead_of_spending_reserved_iron(self):
+        planner = CampaignPlanner(strategy="rule", use_llm=True, llm=Mock(stats={}),
+                                  ledger=ledger("iron_tools"), target_goal="iron_tools")
+        boots = make("craft_iron_gear", {"item": "iron_boots"})
+        with patch("mcagent.planner.skill_choice.choose", return_value=(boots, [], 1)):
+            choice = planner.select(self.state(4, oak_planks=2), [])
+        self.assertEqual((choice.skill.name, choice.skill.args["item"]), ("craft_gear", "stick"))
+
+    def test_async_skill_fallback_rechecks_iron_surplus_at_dispatch(self):
+        boots = make("craft_iron_gear", {"item": "iron_boots"})
+        planner = CampaignPlanner(strategy="llm", llm=Mock(stats={}), ledger=(),
+                                  registry={boots.name: type(boots)})
+        result = {
+            "status": "ready", "meta": {"kind": "skill_fallback"},
+            "value": {"choice": {"skill": boots.name, "args": boots.args}},
+        }
+        with (patch.object(planner.scheduler, "poll_detailed", return_value=result),
+              patch("mcagent.loop.strategy.dispatch_async_skill_fallback")):
+            self.assertIsNone(planner.select(self.state(6), []).skill)
+            choice = planner.select(self.state(7), [])
+        self.assertEqual((choice.skill.name, choice.skill.args["item"]), ("craft_iron_gear", "iron_boots"))

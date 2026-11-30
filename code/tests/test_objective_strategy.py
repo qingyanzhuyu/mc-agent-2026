@@ -831,7 +831,7 @@ class ObjectiveStrategyAsyncAndTriggersTests(unittest.TestCase):
         scenarios: list[tuple[str, dict, list[dict], dict]] = [
             ("cold_start", {}, [], {}),
             ("logs_ready", {}, _inv(("oak_log", 4)), {}),
-            ("wooden_pick_ready", {}, _inv(("oak_log", 4), ("wooden_pickaxe", 1)), {}),
+            ("wooden_pick_and_mine_reserve_ready", {}, _inv(("oak_log", 10), ("wooden_pickaxe", 1)), {}),
             ("cobble_sticks_ready", {}, _inv(("oak_log", 4), ("wooden_pickaxe", 1), ("cobblestone", 4), ("stick", 2), ("oak_planks", 4)), {}),
             ("stone_pick_ready", {}, _inv(("oak_log", 4), ("wooden_pickaxe", 1), ("cobblestone", 6), ("stick", 2), ("stone_pickaxe", 1)), {}),
             ("stone_sword_ready", {}, _inv(("oak_log", 4), ("wooden_pickaxe", 1), ("cobblestone", 12), ("stone_pickaxe", 1), ("stone_sword", 1)), {}),
