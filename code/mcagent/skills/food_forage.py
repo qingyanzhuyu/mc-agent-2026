@@ -1,4 +1,4 @@
-"""地表主动寻粮外迁原语（纯 L2，无 @register，不导入 mcagent.loop）。"""
+"""地表应急采食与寻粮外迁（L2）。"""
 from __future__ import annotations
 
 import math
@@ -7,7 +7,10 @@ from collections.abc import Generator
 from ..client import ApiError
 from ..runtime import Replan
 from .base import failure, rec
-from .items import bare
+from .field import _drop_name, _standable_cell, scan_blocks, scan_entities
+from .items import AIR, bare
+from .observations import observe_block
+from .sightline import DIG_EYE_REACH, can_reach_block
 from .world_memo import memo_for
 
 _FORAGE_GROUND: tuple[str, ...] = (
@@ -16,6 +19,60 @@ _FORAGE_GROUND: tuple[str, ...] = (
 _NAV_ERRS: frozenset[str] = frozenset({
     "path_not_found", "unreachable", "timeout", "move_timeout", "stalled", "out_of_reach",
 })
+_KELP_BLOCKS = ("kelp", "kelp_plant")
+_KELP_SIGHTLINE = AIR | {"water", "seagrass", "tall_seagrass", *_KELP_BLOCKS}
+
+
+def collect_fallen_apples(ex, state) -> Generator[dict, None, None]:
+    """只尝试一个有承重和净空的近处苹果掉落点。"""
+    scan = scan_entities(ex, state, "item", radius=8)
+    if not scan["ready"]:
+        raise Replan("世界实体加载尚未就绪（not_ready），暂无法扫描苹果")
+    for entity in scan["entities"]:
+        pos = entity["pos"]
+        if _drop_name(entity) != "apple" or not _standable_cell(ex, pos):
+            continue
+        try:
+            res = ex.move_to(pos=pos, rng=0.5, timeout=6.0, retries=0)
+        except Replan as exc:
+            code, _ = failure(exc)
+            if code not in _NAV_ERRS:
+                raise
+            yield rec("move_to", pos=pos, error_code=code)
+        else:
+            yield rec("move_to", res, pos=pos)
+        state.invalidate_inventory()
+        state.refresh_inventory(ex.client)
+        return
+
+
+def harvest_shore_kelp(ex, state) -> Generator[dict, None, None]:
+    """从岸上挖可见的浅水海带，使用挖掘接口自带的近场拾取。"""
+    scan = scan_blocks(ex, state, _KELP_BLOCKS, radius=5, limit=4, skill_name="gather_food", verify=False)
+    if not scan["ready"]:
+        raise Replan("世界区块加载尚未就绪（not_ready），暂无法扫描海带")
+    for block in scan["blocks"]:
+        st = state.refresh_status(ex.client, max_age_s=0)
+        if (st.get("on_ground") is not True or not st.get("pos")
+                or st.get("in_water") or st.get("submerged") or st.get("in_lava")):
+            break
+        pos = block["pos"]
+        if pos[1] < math.floor(st["pos"][1]) - 2 or not can_reach_block(
+            ex, st, pos, reach=DIG_EYE_REACH, passable=_KELP_SIGHTLINE,
+        ):
+            continue
+        if bare(observe_block(ex, pos).get("name")) not in _KELP_BLOCKS:
+            continue
+        try:
+            res = ex.dig(pos, collect=True)
+        except Replan as exc:
+            code, _ = failure(exc)
+            if code not in ("nothing_to_dig", "out_of_reach", "dig_unconfirmed", "protected_region"):
+                raise
+            yield rec("dig", pos=pos, error_code=code)
+        else:
+            yield rec("dig", res, pos=pos)
+    state.refresh_inventory(ex.client)
 
 
 def forage_surface_stride(ex, state, *, min_dist: float = 16.0, radius: int = 32) -> Generator[dict, None, bool]:
