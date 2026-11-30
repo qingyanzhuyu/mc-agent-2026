@@ -35,6 +35,8 @@ class ScriptedWorld(GridWorld):
         replies = self._replies.get(method)
         if not replies:
             raise AssertionError(f"夹具未安排 {method} 的回执: {request}")
+        if method in ("dig", "place", "interact", "use_item"):
+            self.invalidate_block_cache(request.get("pos"))
         response = replies.popleft()
         if isinstance(response, Exception):
             raise response

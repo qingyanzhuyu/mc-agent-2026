@@ -369,14 +369,14 @@ def _has_silk_touch(entry) -> bool:
     )
 
 
-def _local_mine_target(ex, state, pos, names):
+def _local_mine_target(ex, state, pos, names, *, force=False):
     status = state.refresh_status(ex.client, max_age_s=0)
     cur = _position(status.get("pos"))
     if _cell(cur)[::2] == pos[::2] and pos[1] < cur[1]:
         return {}
     if not can_reach_block(ex, status, pos, reach=_MINE_EYE_REACH, face_fallback=True):
         return {}
-    block = _observed_block(ex, pos)
+    block = _observed_block(ex, pos, force=force)
     return block if _block_matches(block, names) else {}
 
 
@@ -401,13 +401,14 @@ def mine_block_batch(ex, state, positions, *, block_types, drop, count=1, tool=N
     for pos in candidates:
         if skill_name and cache.is_unreachable(skill_name, pos, dimension=dim):
             continue
-        block = _local_mine_target(ex, state, pos, names)
+        block = _local_mine_target(ex, state, pos, names, force=equipped)
         if not block:
             continue
         if not equipped:
             yield from equip_item(ex, state, tool)
             equipped = True
-            block = _local_mine_target(ex, state, pos, names)
+            # §3.4 harvest_tool_ok describes the currently held item, not the block alone.
+            block = _local_mine_target(ex, state, pos, names, force=True)
             if not block:
                 continue
         if block.get("diggable") is False or block.get("harvest_tool_ok") is False:

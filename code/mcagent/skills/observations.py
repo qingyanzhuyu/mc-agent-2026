@@ -4,7 +4,7 @@ from __future__ import annotations
 from ..client import ApiError
 from ..runtime import Replan, State
 from .items import bare
-from .voxel_cache import voxel_cache_for
+from .voxel_cache import get_block_snapshot, voxel_cache_for
 
 
 def observation_state(ex) -> State | None:
@@ -14,14 +14,14 @@ def observation_state(ex) -> State | None:
 
 
 def observe_block(ex, pos, *, require_snapshot: bool = True, force: bool = False) -> dict:
-    """§3.4 block evidence. Force bypasses the State cache; unloaded or unready is unknown."""
+    """§3.4 block evidence. Force revalidates at the server; unloaded or unready is unknown."""
     try:
         if (state := observation_state(ex)) is not None:
             return voxel_cache_for(state).get_block(
                 ex.client, pos, dimension=state.st.get("dimension") or "overworld",
                 require_snapshot=require_snapshot, force=force,
             )
-        return ex.client.get_block(pos)
+        return get_block_snapshot(ex.client, pos, force=force)
     except ApiError as exc:
         if exc.code in ("not_loaded", "not_ready"):
             return {}

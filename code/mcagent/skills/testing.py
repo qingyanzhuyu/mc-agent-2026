@@ -52,8 +52,8 @@ class GridWorld:
     def get_block(self, pos) -> dict:
         return {"name": self.blocks.get(tuple(pos), "air")}
 
-    def invalidate_block_cache(self) -> None:
-        # Executor calls this after world actions, just as it does with Client.
+    def invalidate_block_cache(self, pos=None, radius=1, full=False) -> None:
+        # No Client cache here; this counter drives the State cache's mutation contract.
         self._block_cache_gen += 1
 
     # ---- 动作
@@ -67,6 +67,7 @@ class GridWorld:
         return {"equipped": item, "slot": slot}
 
     def dig(self, pos, collect=True, *, stop_on=None) -> dict:
+        self.invalidate_block_cache(pos)
         self.calls.append(("dig", {"pos": list(pos)}))
         dug = self.blocks.pop(tuple(pos), "air")
         if dug != "air" and collect:
@@ -74,6 +75,7 @@ class GridWorld:
         return {"dug": dug}
 
     def place(self, item, pos=None, *, stop_on=None) -> dict:
+        self.invalidate_block_cache(pos)
         self.calls.append(("place", {"item": item, "pos": list(pos)}))
         self._need(item)
         x, y, z = self.st["pos"]

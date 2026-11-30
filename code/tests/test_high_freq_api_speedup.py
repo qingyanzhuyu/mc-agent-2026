@@ -103,7 +103,6 @@ class HighFreqLimiterAndPoolTests(unittest.TestCase):
         with mock.patch.dict(os.environ, {}, clear=True):
             cfg = Config("https://mock.local/api/v1", "u", "p", token_file=None)
         self.assertEqual(cfg.max_rps, 100_000.0)
-        self.assertEqual(cfg.block_cache_ttl_s, 0.3)
 
         c = Client(cfg, log=lambda *_: None)
         self.assertFalse(c.session.trust_env)
@@ -352,9 +351,6 @@ class WindowTimeoutRetryTests(unittest.TestCase):
                 if calls["n"] == 1:
                     raise ApiError("window_timeout", "Event windowOpen did not fire within timeout of 20000ms")
                 return {"window": "furnace", "sections": {"output": [{"name": "iron_ingot", "count": 2}]}}
-
-            def invalidate_block_cache(self):
-                pass
 
         state = State(RuntimeConfig())
         ex = Executor(_WindowClient(), state, log=lambda *_: None)

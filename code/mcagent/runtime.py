@@ -1553,6 +1553,11 @@ class Executor:
                 move.stop_pending = False
                 self._cond.notify_all()
 
+    def _invalidate_block_world(self) -> None:
+        invalidate = getattr(self.client, "invalidate_block_cache", None)
+        if callable(invalidate):
+            invalidate(full=True)
+
     def act(
         self,
         name: str,
@@ -1602,6 +1607,11 @@ class Executor:
                         result = self._run_move_attempt(fn, attempt_started, start_epoch)
                     else:
                         result = fn()
+                    # §4/§4.1: lifecycle changes can arrive before the next status poll.
+                    if isinstance(result, dict) and (
+                        result.get("dimension_changed") or result.get("interrupted_by") == "death"
+                    ):
+                        self._invalidate_block_world()
                     if isinstance(result, dict) and result.get("interrupted_by") in ("hurt", "death"):
                         self.state._wake_safety()
                     self.n_actions += 1
@@ -1613,6 +1623,8 @@ class Executor:
                         self.state.patch_action(result, action=name)
                     return result
                 except ApiError as e:
+                    if e.code == "dead" or e.extra.get("cause") == "death" or e.extra.get("dimension_changed"):
+                        self._invalidate_block_world()
                     if e.code == "dead" or (e.code == "interrupted" and e.extra.get("cause") in ("hurt", "death")):
                         self.state._wake_safety()
                     if (
@@ -1680,10 +1692,6 @@ class Executor:
                 self._invalidate_support_cache(block_target, editing=False)
             if name in NON_IDEMPOTENT_ACTIONS or name in ("dig", "attack", "equip"):
                 self.state.invalidate_inventory()
-            if name in ("dig", "place", "interact", "use_item"):
-                inv_cache = getattr(self.client, "invalidate_block_cache", None)
-                if callable(inv_cache):
-                    inv_cache()
             with self._cond:
                 self.active_action = None
                 self._busy = False

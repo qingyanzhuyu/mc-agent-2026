@@ -1141,22 +1141,3 @@ class ContinuousMonitorTests(unittest.TestCase):
                     finally:
                         mon.close()
 
-    def test_executor_act_invalidates_block_cache_only_for_world_actions(self):
-        c = FakeClient()
-        c.invalidate_block_cache = Mock()
-        s = State()
-        ex = Executor(c, s, log=lambda *_: None)
-
-        ex.act("dig", lambda: {"dug": "stone"})
-        ex.act("place", lambda: {"placed": "dirt"})
-        ex.act("interact", lambda: {})
-        ex.act("use_item", lambda: {})
-        self.assertEqual(c.invalidate_block_cache.call_count, 4)
-
-        ex.act("move_to", lambda: {"pos": [1, 64, 0]})
-        self.assertEqual(c.invalidate_block_cache.call_count, 4)
-
-        with self.assertRaises(Replan):
-            ex.act("dig", Mock(side_effect=ApiError("nothing_to_dig")))
-        self.assertEqual(c.invalidate_block_cache.call_count, 5)
-

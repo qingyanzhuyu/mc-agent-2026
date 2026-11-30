@@ -312,6 +312,7 @@ class WaveDWorld(GridWorld):
         return {"pos": list(dest)}
 
     def interact(self, pos=None, entity_id=None, item=None, *, stop_on=None) -> dict:
+        self.invalidate_block_cache(pos)
         self.calls.append(
             ("interact", {"pos": list(pos) if pos is not None else None, "entity_id": entity_id, "item": item})
         )
@@ -324,6 +325,7 @@ class WaveDWorld(GridWorld):
         return {"changed": True}
 
     def use_item(self, item, target=None, ms=None, timeout_ms=None, source=None, *, stop_on=None) -> dict:
+        self.invalidate_block_cache()
         self.calls.append(("use_item", {"item": item, "target": deepcopy(target)}))
         if self.on_use_item is not None:
             res = self.on_use_item(self, item=item, target=target)
@@ -332,6 +334,7 @@ class WaveDWorld(GridWorld):
         return {"used": item, "target": target}
 
     def place(self, item, pos=None, *, stop_on=None) -> dict:
+        self.invalidate_block_cache(pos)
         self.calls.append(("place", {"item": item, "pos": list(pos) if pos is not None else None}))
         if self.on_place is not None:
             res = self.on_place(self, item=item, pos=list(pos) if pos is not None else None)

@@ -156,6 +156,7 @@ class ArchSnifferWorld(GridWorld):
         raise ApiError("missing_recipe", f"无配方: {item}")
 
     def use_item(self, item: str, target=None, ms=None, timeout_ms=None, source=None, *, stop_on=None) -> dict:
+        self.invalidate_block_cache()
         self.calls.append(("use_item", {"item": item, "target": deepcopy(target), "ms": ms}))
         self._need(item)
         if self.on_use_item is not None:
@@ -165,6 +166,7 @@ class ArchSnifferWorld(GridWorld):
         return {"ok": True, "used": item}
 
     def interact(self, pos=None, entity_id=None, item=None, *, stop_on=None) -> dict:
+        self.invalidate_block_cache(pos)
         self.calls.append(("interact", {"pos": list(pos) if pos is not None else None, "entity_id": entity_id, "item": item}))
         if item is not None:
             self._need(item)

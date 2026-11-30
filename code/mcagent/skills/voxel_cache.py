@@ -2,7 +2,7 @@
 
 职责：
 1. 吸收 `find_blocks` 返回的方块快照，供后续 `get_block` / 树干下探 / 视线清理直接命中，减少重复 RPC；
-2. 自动对齐 `client._block_cache_gen`；能归因到单次挖放时局部失效，否则丢弃旧代次；
+2. 自动对齐客户端方块观测版本；能归因到单次挖放时局部失效，否则丢弃旧观测；
 3. 维护带 TTL 的目标级不可达黑名单（支持绑定站位格，玩家移动 >= `min_dist` 后自动清空站位黑名单）。
 """
 from __future__ import annotations
@@ -16,13 +16,11 @@ from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from typing import Any, Optional
 
+from ..client import Client, _block_update_radius, _is_falling_block, _neighbor_cells
 from .items import bare
 
 Cell = tuple[int, int, int]
 _MAX_CACHE_ENTRIES = 2048
-_GRAVITY = frozenset({"sand", "red_sand", "gravel", "anvil", "pointed_dripstone"})
-_FLUIDS = frozenset({"water", "lava", "bubble_column", "waterlogged"})
-_FACES = ((1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0, -1))
 _Entry = tuple[float, Optional[int], dict, bool]  # expiry, generation, block, full /get_block snapshot
 
 
@@ -30,15 +28,9 @@ def _counter(value: Any) -> Optional[int]:
     return value if issubclass(type(value), int) and type(value) is not bool else None
 
 
-def _client_gen(client: Any) -> int:
-    return _counter(getattr(client, "_block_cache_gen", None)) or 0
-
-
-def _is_fluid(block: dict) -> bool:
-    name = bare(block.get("name"))
-    props = block.get("properties")
-    return (name in _FLUIDS or name.startswith("flowing_")
-            or (isinstance(props, Mapping) and props.get("waterlogged") in (True, "true")))
+def _client_revision(client: Any) -> int:
+    revision = _counter(getattr(client, "_block_cache_revision", None))
+    return revision if revision is not None else _counter(getattr(client, "_block_cache_gen", None)) or 0
 
 
 def _norm_dim(dimension: Any) -> str:
@@ -89,7 +81,7 @@ class VoxelCache:
         self._ingested: int = 0
 
     def _sync_client_gen_locked(self, client: Any) -> int:
-        gen = _client_gen(client)
+        gen = _client_revision(client)
         if self._last_client_gen is None:
             self._last_client_gen = gen
             # 将此前尚未绑定 gen 的 ingest 条目标记为当前代次，后续代次变化时可一并失效
@@ -176,7 +168,7 @@ class VoxelCache:
         """Use a cached block or fetch it; require_snapshot excludes partial find_blocks rows."""
         cell = _norm_cell(pos)
         if cell is None:
-            return client.get_block(pos)
+            return get_block_snapshot(client, pos, force=force)
 
         dim = _norm_dim(dimension)
         key = (dim, cell[0], cell[1], cell[2])
@@ -197,11 +189,11 @@ class VoxelCache:
                         self._blocks.pop(key, None)
             self._misses += 1
 
-        res = client.get_block(list(cell))
+        res = get_block_snapshot(client, list(cell), force=force)
         if eff_ttl > 0 and isinstance(res, dict) and bare(res.get("name")):
             stored_at = self._clock()
             with self._lock:
-                cur_gen = _client_gen(client)
+                cur_gen = _client_revision(client)
                 if cur_gen == gen_before:
                     self._blocks[key] = (stored_at + eff_ttl, cur_gen, copy.deepcopy(res), True)
                     self._evict_if_needed_locked(stored_at)
@@ -237,7 +229,7 @@ class VoxelCache:
         fetched = client_get_blocks_batch(client, missing, max_workers=max_workers, use_cache=not force)
         stored_at = self._clock()
         with self._lock:
-            cur_gen = _client_gen(client)
+            cur_gen = _client_revision(client)
             for cell in missing:
                 res = fetched.get(cell, {})
                 out[cell] = copy.deepcopy(res) if isinstance(res, dict) else {}
@@ -251,17 +243,15 @@ class VoxelCache:
         self, client: Any, pos: Any, *, kind: str = "dig", dimension: str = "overworld",
         gen_before: Optional[int] = None, ex: Any = None, actions_before: Optional[int] = None,
     ) -> None:
-        """Attribute one successful world action before the next cache read sees its generation."""
+        """Attribute one successful write before the next cache read sees its revision."""
         cell = _norm_cell(pos)
         dim = _norm_dim(dimension)
         with self._lock:
-            gen = _client_gen(client)
+            gen = _client_revision(client)
             base = self._last_client_gen
             actions = _counter(getattr(ex, "n_actions", None))
             self._last_client_gen = gen
-            # Client and Executor each bump once per successful dig/place. A client retry
-            # adds a bump; a separate successful action also advances the action counter.
-            if (cell is None or base is None or gen - base not in (1, 2)
+            if (cell is None or base is None or gen != base + 1
                     or (gen_before is not None and gen_before != base)
                     or (actions_before is not None and actions is not None and actions - actions_before != 1)):
                 self._blocks.clear()
@@ -270,18 +260,21 @@ class VoxelCache:
             x, y, z = cell
             above = self._blocks.get((dim, x, y + 1, z))
             name = bare(above[2].get("name")) if above is not None and self._clock() < above[0] else ""
-            fluid = kind == "fluid" or any(
-                (entry := self._blocks.get((dim, x + dx, y + dy, z + dz))) is not None and _is_fluid(entry[2])
-                for dx, dy, dz in _FACES
+            radius = 2 if kind == "fluid" else max(
+                (_block_update_radius(entry[2]) for neighbor in _neighbor_cells(cell, 1)
+                 if (entry := self._blocks.get((dim, *neighbor))) is not None),
+                default=0,
             )
-            if fluid:
-                self._invalidate_radius_locked(dim, cell, 2)
-            else:
-                self._blocks.pop((dim, *cell), None)
-            if (not name or name in _GRAVITY or name.startswith("suspicious_")
-                    or name.endswith(("_anvil", "concrete_powder"))):
-                for dy in range(1, 9):
-                    self._blocks.pop((dim, x, y + dy, z), None)
+            height = 8 if not name or _is_falling_block(name) else 0
+            if issubclass(type(client), Client):
+                bounds = client._extend_block_invalidation(cell, gen, radius=radius, above=height)
+                if bounds is None:
+                    self._blocks.clear()
+                    return
+                radius, height = bounds
+            self._invalidate_radius_locked(dim, cell, radius)
+            for dy in range(radius + 1, height + 1):
+                self._blocks.pop((dim, x, y + dy, z), None)
 
             for key, (exp, _, blk, full) in self._blocks.items():
                 self._blocks[key] = (exp, gen, blk, full)
@@ -408,6 +401,12 @@ def has_batch_get_blocks(client: Any) -> bool:
     return callable(getattr(client, "get_blocks_batch", None))
 
 
+def get_block_snapshot(client: Any, pos: Any, *, force: bool = False) -> dict:
+    if force and issubclass(type(client), Client):
+        return client.get_block(pos, max_age_s=0)
+    return client.get_block(pos)
+
+
 def client_get_blocks_batch(client: Any, positions: Sequence[Any], *, max_workers: int = 8, use_cache: bool = True) -> dict[Cell, dict]:
     """统一批量查块入口：有 get_blocks_batch 时并发查块，缺该方法时优雅退化为串行 get_block。"""
     cells = list(dict.fromkeys(c for p in positions if (c := _norm_cell(p)) is not None))
@@ -424,7 +423,7 @@ def client_get_blocks_batch(client: Any, positions: Sequence[Any], *, max_worker
     out: dict[Cell, dict] = {}
     for cell in cells:
         try:
-            res = client.get_block(list(cell))
+            res = get_block_snapshot(client, list(cell), force=not use_cache)
             out[cell] = dict(res) if isinstance(res, Mapping) else {}
         except Exception:
             out[cell] = {}
@@ -479,10 +478,10 @@ def get_cached_blocks(
 def track_local_mutation(
     ex: Any, state: Any, pos: Any, *, kind: str = "dig", dimension: str = "overworld",
 ) -> Iterator[None]:
-    """Bracket one Executor action; failed actions use normal generation invalidation."""
+    """Bracket one Executor action; failed actions resynchronize on the next cache read."""
     client = ex.client
     actions_before = _counter(getattr(ex, "n_actions", None))
-    gen_before = _client_gen(client)
+    gen_before = _client_revision(client)
     yield
     voxel_cache_for(state).note_local_mutation(
         client, pos, kind=kind, dimension=dimension,

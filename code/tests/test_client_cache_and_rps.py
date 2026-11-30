@@ -49,7 +49,6 @@ class ConfigCapAndEnvTests(unittest.TestCase):
         with mock.patch.dict(os.environ, {}, clear=True):
             cfg = Config("https://mock.local/api/v1", "u", "p", token_file=None)
         self.assertEqual(cfg.max_rps, 100_000.0)
-        self.assertEqual(cfg.block_cache_ttl_s, 0.3)
 
     def test_max_rps_bounds_and_error_message(self) -> None:
         for ok_rate in (0.1, 4, 15.5, 16, 10_000, 100_000, 100_000.0):
@@ -99,11 +98,10 @@ class ConfigCapAndEnvTests(unittest.TestCase):
         self.assertEqual(cfg.max_rps, 16.0)
         self.assertEqual(cfg.block_cache_ttl_s, 2.25)
 
-    def test_env_example_documents_rps_and_block_cache(self) -> None:
+    def test_env_example_documents_default_rps(self) -> None:
         env_example = Path(client_mod.__file__).resolve().with_name(".env.example")
         text = env_example.read_text(encoding="utf-8")
         self.assertIn("MC_MAX_RPS=100000", text)
-        self.assertIn("MC_BLOCK_CACHE_TTL_S=0.3", text)
 
 
 class RequestLimiterPriorityTests(unittest.TestCase):
@@ -365,7 +363,7 @@ class GetBlockCacheTests(unittest.TestCase):
         self.assertEqual(r6["name"], "dirt")
         self.assertEqual(len(calls), 4)
 
-    def test_ttl_expiry_zero_ttl_missing_name_and_error_not_cached(self) -> None:
+    def test_zero_ttl_missing_name_and_error_not_cached(self) -> None:
         calls = 0
         mode = "stone"
 
@@ -377,16 +375,6 @@ class GetBlockCacheTests(unittest.TestCase):
             if mode == "err":
                 return FakeResponse(200, {"ok": False, "error": {"code": "not_loaded", "message": "chunk unloaded"}})
             return FakeResponse(200, {"ok": True, "result": {"name": mode}})
-
-        # TTL 到期后重新请求
-        c = _make_client(handler, block_cache_ttl_s=0.04)
-        self.assertEqual(c.get_block([1, 64, 1])["name"], "stone")
-        self.assertEqual(c.get_block([1, 64, 1])["name"], "stone")
-        self.assertEqual(calls, 1)
-        mode = "air"
-        time.sleep(0.06)
-        self.assertEqual(c.get_block([1, 64, 1])["name"], "air")
-        self.assertEqual(calls, 2)
 
         # block_cache_ttl_s=0 完全关闭缓存
         c_off = _make_client(handler, block_cache_ttl_s=0.0)
@@ -410,7 +398,7 @@ class GetBlockCacheTests(unittest.TestCase):
         self.assertEqual(c2.get_block([4, 64, 4])["name"], "oak_log")
         self.assertEqual(calls, 4)
 
-    def test_invalidation_on_world_mutating_and_session_methods(self) -> None:
+    def test_invalidation_on_session_methods_and_no_arg_clear(self) -> None:
         block_calls = 0
         block_name = "stone"
 
@@ -431,10 +419,6 @@ class GetBlockCacheTests(unittest.TestCase):
         c = _make_client(handler, block_cache_ttl_s=5.0)
         triggers = [
             ("invalidate_block_cache", lambda p: c.invalidate_block_cache()),
-            ("dig", lambda p: c.dig(p)),
-            ("place", lambda p: c.place("cobblestone", p)),
-            ("interact", lambda p: c.interact(p)),
-            ("use_item", lambda p: c.use_item("water_bucket")),
             ("connect", lambda p: c.connect()),
             ("disconnect", lambda p: c.disconnect()),
             ("login", lambda p: c.login()),

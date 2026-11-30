@@ -6,7 +6,7 @@ import unittest
 from typing import Any
 from unittest.mock import patch
 
-from mcagent.client import ApiError, Client, Config
+from mcagent.client import ApiError
 from mcagent.loop.engine import _roadside_structure_blocks
 from mcagent.loop.policy import CampaignPlanner, RulePlanner
 from mcagent.runtime import EnvBlocked, Executor, Replan, RuntimeConfig, Safety, State, _EarlyMoveStall
@@ -925,16 +925,6 @@ class HighRttThroughputTests(unittest.TestCase):
         self.assertEqual(res["status"], "found")
         self.assertEqual(len(res["blocks"]), 3)
         self.assertEqual(get_block_calls, 0, "broad census scan_blocks(types=None) must not issue serial get_block")
-
-    def test_client_rtt_adaptive_cache_ttl_and_batch_worker_cap(self) -> None:
-        cfg = Config("https://mock.local/api/v1", "u", "p", token_file=None, block_cache_ttl_s=0.3)
-        c = Client(cfg, log=lambda *_: None)
-        c.token = "tok"
-        self.assertAlmostEqual(c._effective_block_cache_ttl(), 0.3)
-
-        c._record_rtt("get_block", 0.9)
-        self.assertGreaterEqual(c.smoothed_rtt_s, 0.85)
-        self.assertGreaterEqual(c._effective_block_cache_ttl(), 5.0)
 
     def test_roadside_structure_blocks_excludes_invalid_glow_berries(self) -> None:
         blocks = _roadside_structure_blocks("overworld")

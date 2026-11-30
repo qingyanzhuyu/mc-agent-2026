@@ -17,6 +17,7 @@ import os
 import sys
 import threading
 import time
+from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from typing import Any, Optional
@@ -28,6 +29,59 @@ DEFAULT_BASE = "https://mc-api.windywindie.top/api/v1"
 MAX_RPS_CAP: float = 100_000.0
 _FAST_PATH_MIN_RPS: float = 10_000.0
 _FAST_PATH_MAX_SPACING: float = 0.0001
+
+_BLOCK_CACHE_STATIC_TTL = 12.0
+_BLOCK_CACHE_AIR_TTL = 5.0
+_BLOCK_CACHE_VOLATILE_TTL = 1.5
+_BLOCK_CACHE_CAPACITY = 4096
+_AIR_BLOCKS = frozenset({"air", "cave_air", "void_air"})
+_FLUID_BLOCKS = frozenset({"water", "lava", "flowing_water", "flowing_lava", "bubble_column",
+                           "kelp", "kelp_plant", "seagrass", "tall_seagrass"})
+_FLUID_ITEMS = frozenset({"bucket", "water_bucket", "lava_bucket", "powder_snow_bucket",
+                          "cod_bucket", "salmon_bucket", "pufferfish_bucket", "tropical_fish_bucket",
+                          "axolotl_bucket", "tadpole_bucket"})
+_FALLING_BLOCKS = frozenset({"sand", "red_sand", "gravel", "suspicious_sand", "suspicious_gravel",
+                             "anvil", "pointed_dripstone", "dragon_egg"})
+_VOLATILE_BLOCKS = frozenset({
+    "fire", "soul_fire", "scaffolding", "snow", "ice", "frosted_ice", "powder_snow",
+    "short_grass", "tall_grass", "fern", "large_fern", "vine", "sugar_cane", "cactus", "bamboo",
+    "lily_pad", "farmland", "wheat", "carrots", "potatoes", "beetroots", "cocoa", "nether_wart",
+    "sweet_berry_bush", "redstone_wire", "repeater", "comparator", "lever", "moving_piston",
+    "piston_head", "nether_portal", "end_portal", "end_gateway", "tnt", "sponge", "wet_sponge", "cake",
+})
+_VOLATILE_SUFFIXES = (
+    "_leaves", "_door", "_trapdoor", "_fence_gate", "_sapling",
+    "_button", "_pressure_plate", "_coral", "_coral_fan", "_coral_wall_fan", "_cauldron",
+)
+_VOLATILE_PROPERTIES = frozenset({"age", "lit", "moisture", "open", "power", "powered", "distance", "extended"})
+_Cell = tuple[int, int, int]
+
+
+def _is_falling_block(name: str) -> bool:
+    name = name.removeprefix("minecraft:")
+    return name in _FALLING_BLOCKS or name.endswith(("_anvil", "_concrete_powder"))
+
+
+def _block_update_radius(block: dict) -> int:
+    """Radius of possible updates when a nearby block is edited; air alone is not a hazard."""
+    name = block.get("name")
+    name = name.removeprefix("minecraft:") if isinstance(name, str) else ""
+    props = block.get("properties")
+    if name in _FLUID_BLOCKS or (isinstance(props, dict) and props.get("waterlogged") in (True, "true")):
+        return 2
+    if (name in _VOLATILE_BLOCKS or name.endswith(_VOLATILE_SUFFIXES)
+            or "growth" in block or "mature" in block
+            or (isinstance(props, dict) and not _VOLATILE_PROPERTIES.isdisjoint(props))):
+        return 1
+    return 0
+
+
+def _neighbor_cells(cell: _Cell, radius: int):
+    x, y, z = cell
+    for bx in range(x - radius, x + radius + 1):
+        for by in range(y - radius, y + radius + 1):
+            for bz in range(z - radius, z + radius + 1):
+                yield bx, by, bz
 
 # §3.1 / §4.11: 姿态请求与响应使用不同的字段名。
 _POSTURE_FIELDS = {"sneak": "sneaking", "shield": "blocking", "jump": "jumping"}
@@ -187,7 +241,11 @@ class Config:
         if not 0 < self.max_rps <= MAX_RPS_CAP:
             raise ValueError(rps_err)
 
-        raw_ttl = os.environ.get("MC_BLOCK_CACHE_TTL_S", "0.3") if block_cache_ttl_s is None else block_cache_ttl_s
+        # Legacy positive settings (including 0.3) enable the fixed per-block TTLs; zero disables them.
+        raw_ttl = (
+            os.environ.get("MC_BLOCK_CACHE_TTL_S", str(_BLOCK_CACHE_STATIC_TTL))
+            if block_cache_ttl_s is None else block_cache_ttl_s
+        )
         ttl_err = "MC_BLOCK_CACHE_TTL_S 必须为有限非负数"
         self.block_cache_ttl_s = _parse_finite_float(raw_ttl, ttl_err)
         if self.block_cache_ttl_s < 0:
@@ -305,15 +363,22 @@ class Client:
         self.auto_wait_ready_on_relogin: bool = True
         self._bg_tls = threading.local()
         self._block_cache_lock = threading.Lock()
-        self._block_cache: dict[tuple[int, int, int], tuple[float, dict]] = {}
+        self._block_cache: OrderedDict[_Cell, tuple[float, float, dict]] = OrderedDict()
+        self._block_reads: dict[_Cell, object] = {}
         self._block_cache_gen: int = 0
+        # VoxelCache must distinguish a local edit from a world generation change.
+        self._block_cache_revision = 0
+        self._last_block_edit: Optional[tuple[_Cell, int, int]] = None  # center, radius, column height
+        self._block_world: Optional[tuple] = None
+        self._block_player_cell: Optional[_Cell] = None
+        self._block_position_at = float("-inf")
         self._rtt_lock = threading.Lock()
         self._smoothed_rtt_s: float = 0.0
         self._load_cached_token()
 
     @property
     def smoothed_rtt_s(self) -> float:
-        """最近只读观测请求的指数滑动平均 RTT（秒），供批量并发与缓存 TTL 自适应。"""
+        """最近只读观测请求的指数滑动平均 RTT（秒）。"""
         with self._rtt_lock:
             return self._smoothed_rtt_s
 
@@ -328,15 +393,6 @@ class Client:
                 self._smoothed_rtt_s = clamped
             else:
                 self._smoothed_rtt_s = 0.75 * self._smoothed_rtt_s + 0.25 * clamped
-
-    def _effective_block_cache_ttl(self) -> float:
-        ttl = getattr(self.cfg, "block_cache_ttl_s", 0.0)
-        if ttl <= 0:
-            return 0.0
-        rtt = self.smoothed_rtt_s
-        if rtt > 0.20:
-            return max(float(ttl), min(10.0, rtt * 6.0))
-        return float(ttl)
 
     def _is_background_thread(self) -> bool:
         return getattr(self._bg_tls, "depth", 0) > 0
@@ -686,8 +742,21 @@ class Client:
     # ---- 观察 ----------------------------------------------------------
     def status(self, timeout: float = 10) -> dict:
         previous = self._posture
+        started_at = time.monotonic()
+        with self._block_cache_lock:
+            generation = self._block_cache_gen
         res = self.call("status", method="GET", timeout=timeout)
         if isinstance(res, dict):
+            death = res.get("last_death")
+            world = (res.get("server"), res.get("dimension"), res.get("ready"), res.get("alive"),
+                     death.get("t") if isinstance(death, dict) else None)
+            with self._block_cache_lock:
+                if generation == self._block_cache_gen and started_at >= self._block_position_at:
+                    if self._block_world is not None and self._block_world != world:
+                        self._clear_blocks_locked()
+                    self._block_world = world
+                    self._block_player_cell = self._block_cache_key(res.get("pos"))
+                    self._block_position_at = started_at
             if not res.get("alive", True):
                 self._posture = _POSTURE_RESET.copy()
             elif self._posture is previous:
@@ -708,52 +777,133 @@ class Client:
             body["mature"] = mature
         return self.call("find_blocks", body, timeout=20)
 
-    def invalidate_block_cache(self) -> None:
+    def invalidate_block_cache(self, pos=None, radius: int = 1, full: bool = False) -> None:
+        """Evict a Chebyshev neighborhood; no position or full=True invalidates the whole world."""
         with self._block_cache_lock:
-            self._block_cache.clear()
-            self._block_cache_gen += 1
+            if full or pos is None:
+                self._clear_blocks_locked()
+            elif (cell := self._block_cache_key(pos)) is not None:
+                self._evict_blocks_locked(cell, max(0, radius))
+                self._block_cache_revision += 1
+                self._last_block_edit = None
+
+    def _clear_blocks_locked(self) -> None:
+        self._block_cache.clear()
+        self._block_reads.clear()
+        self._block_cache_gen += 1
+        self._block_cache_revision += 1
+        self._last_block_edit = None
+        self._block_player_cell = None
+
+    def _evict_blocks_locked(self, cell: _Cell, radius: int, above: int = 0) -> None:
+        if not (self._block_cache or self._block_reads):
+            return
+        for key in _neighbor_cells(cell, radius) if radius else (cell,):
+            self._block_cache.pop(key, None)
+            self._block_reads.pop(key, None)
+        x, y, z = cell
+        for dy in range(radius + 1, above + 1):
+            key = (x, y + dy, z)
+            self._block_cache.pop(key, None)
+            self._block_reads.pop(key, None)
+
+    def _edit_radius_locked(self, cell: _Cell) -> int:
+        radius = 0
+        if self._block_cache:
+            for key in _neighbor_cells(cell, 1):
+                entry = self._block_cache.get(key)
+                # Observed hazards can still be relevant even after their short read TTL.
+                if entry is not None and entry[1] == _BLOCK_CACHE_VOLATILE_TTL:
+                    risk = _block_update_radius(entry[2])
+                    if risk == 2:
+                        return 2
+                    radius = max(radius, risk)
+        return radius
+
+    def _extend_block_invalidation(
+        self, cell: _Cell, revision: int, *, radius: int, above: int,
+    ) -> Optional[tuple[int, int]]:
+        """Merge extra skill-layer hazard evidence into the same recorded edit."""
+        with self._block_cache_lock:
+            edit = self._last_block_edit
+            if self._block_cache_revision != revision or edit is None or edit[0] != cell:
+                return None
+            _, old_radius, old_above = edit
+            bounds = max(old_radius, radius), max(old_above, above)
+            if bounds != (old_radius, old_above):
+                self._evict_blocks_locked(cell, *bounds)
+                self._last_block_edit = cell, *bounds
+            return bounds
 
     @staticmethod
-    def _block_cache_key(pos: Any) -> Optional[tuple[int, int, int]]:
+    def _block_cache_key(pos: Any) -> Optional[_Cell]:
+        if pos is None:
+            return None
         try:
-            coords = list(pos)
+            coords = pos if isinstance(pos, (list, tuple)) else tuple(pos)
         except TypeError:
             return None
         if len(coords) != 3:
             return None
-        floored: list[int] = []
-        for v in coords:
-            if isinstance(v, bool) or not isinstance(v, numbers.Real):
+        for value in coords:
+            if isinstance(value, bool) or not isinstance(value, numbers.Real) or not math.isfinite(value):
                 return None
-            if not math.isfinite(float(v)):
-                return None
-            floored.append(math.floor(v))
-        return (floored[0], floored[1], floored[2])
+        x, y, z = coords
+        return math.floor(x), math.floor(y), math.floor(z)
 
-    def get_block(self, pos, *, use_cache: bool = True) -> dict:
-        pos_list = list(pos)
-        ttl = self._effective_block_cache_ttl()
-        key = self._block_cache_key(pos_list) if (use_cache and ttl > 0) else None
+    def _cached_block_locked(self, cell: _Cell, now: float, max_age_s: Optional[float] = None) -> Optional[dict]:
+        entry = self._block_cache.get(cell)
+        if entry is None:
+            return None
+        sampled_at, ttl, block = entry
+        age = now - sampled_at
+        if now >= sampled_at + ttl:
+            del self._block_cache[cell]
+            return None
+        if max_age_s is not None and age >= max_age_s:
+            return None
+        self._block_cache.move_to_end(cell)
+        return block
+
+    def get_block(self, pos, *, use_cache: bool = True, max_age_s: Optional[float] = None) -> dict:
+        """max_age_s=0 refreshes the cache from the server; use_cache=False neither reads nor fills it."""
+        pos_list = pos if isinstance(pos, list) else list(pos)
+        body = {"pos": pos_list}
+        cell = self._block_cache_key(pos_list) if use_cache and self.cfg.block_cache_ttl_s > 0 else None
+        if cell is None:
+            return self.call("get_block", body, timeout=10)
+        cached = None
         with self._block_cache_lock:
-            gen_before = self._block_cache_gen
-            if key is not None:
-                entry = self._block_cache.get(key)
-                if entry is not None:
-                    expires_at, cached = entry
-                    if time.monotonic() < expires_at:
-                        return copy.deepcopy(cached)
-                    self._block_cache.pop(key, None)
-        res = self.call("get_block", {"pos": pos_list}, timeout=10)
-        if key is not None and isinstance(res, dict) and res.get("name"):
             now = time.monotonic()
+            if max_age_s is None or max_age_s > 0:
+                cached = self._cached_block_locked(cell, now, max_age_s)
+            if cached is None:
+                ticket = object()
+                self._block_reads[cell] = ticket
+        if cached is not None:
+            return copy.deepcopy(cached)
+
+        result = None
+        try:
+            result = self.call("get_block", body, timeout=10)
+            return result
+        finally:
             with self._block_cache_lock:
-                if self._block_cache_gen == gen_before:
-                    if len(self._block_cache) > 256:
-                        expired = [k for k, (exp, _) in self._block_cache.items() if now >= exp]
-                        for k in expired:
-                            self._block_cache.pop(k, None)
-                    self._block_cache[key] = (now + ttl, copy.deepcopy(res))
-        return copy.deepcopy(res) if isinstance(res, dict) else res
+                # A read that crossed an edit or was superseded cannot restore stale evidence.
+                if self._block_reads.get(cell) is ticket:
+                    del self._block_reads[cell]
+                    name = result.get("name") if isinstance(result, dict) else None
+                    if isinstance(name, str) and name:
+                        if _block_update_radius(result) or _is_falling_block(name):
+                            ttl = _BLOCK_CACHE_VOLATILE_TTL
+                        elif name.removeprefix("minecraft:") in _AIR_BLOCKS:
+                            ttl = _BLOCK_CACHE_AIR_TTL
+                        else:
+                            ttl = _BLOCK_CACHE_STATIC_TTL
+                        self._block_cache[cell] = (now, ttl, copy.deepcopy(result))
+                        self._block_cache.move_to_end(cell)
+                        if len(self._block_cache) > _BLOCK_CACHE_CAPACITY:
+                            self._block_cache.popitem(last=False)
 
     def get_blocks_batch(
         self,
@@ -762,7 +912,7 @@ class Client:
         max_workers: int = 8,
         use_cache: bool = True,
     ) -> dict[tuple[int, int, int], dict]:
-        """并发只读批量查块（有界线程池 + 短时缓存命中 + 单格异常隔离，不触碰 Executor 动作锁）。"""
+        """并发只读批量查块，共用单格的分级 TTL 与 LRU。"""
         keys: list[tuple[int, int, int]] = []
         seen: set[tuple[int, int, int]] = set()
         for pos in positions:
@@ -775,19 +925,16 @@ class Client:
 
         out: dict[tuple[int, int, int], dict] = {}
         missing: list[tuple[int, int, int]] = []
-        ttl = self._effective_block_cache_ttl()
-        if use_cache and ttl > 0:
-            now = time.monotonic()
+        if use_cache and self.cfg.block_cache_ttl_s > 0:
             with self._block_cache_lock:
+                now = time.monotonic()
                 for key in keys:
-                    entry = self._block_cache.get(key)
-                    if entry is not None:
-                        expires_at, cached = entry
-                        if now < expires_at:
-                            out[key] = copy.deepcopy(cached)
-                            continue
-                        self._block_cache.pop(key, None)
-                    missing.append(key)
+                    if (block := self._cached_block_locked(key, now)) is not None:
+                        out[key] = block
+                    else:
+                        missing.append(key)
+            for key, block in out.items():
+                out[key] = copy.deepcopy(block)
         else:
             missing = keys
 
@@ -800,9 +947,9 @@ class Client:
             try:
                 if is_bg:
                     with self.background_observation():
-                        res = self.get_block(list(cell), use_cache=use_cache)
+                        res = self.get_block(cell, use_cache=use_cache)
                 else:
-                    res = self.get_block(list(cell), use_cache=use_cache)
+                    res = self.get_block(cell, use_cache=use_cache)
                 return cell, (res if isinstance(res, dict) else {})
             except Exception:
                 return cell, {}
@@ -864,22 +1011,58 @@ class Client:
             body["x"], body["z"] = x, z
             if y is not None:
                 body["y"] = y
-        return self.action("move_to", body, timeout, stop_on=stop_on)
+        result = self.action("move_to", body, timeout, stop_on=stop_on)
+        if isinstance(result, dict) and (cell := self._block_cache_key(result.get("pos"))) is not None:
+            with self._block_cache_lock:
+                self._block_player_cell = cell
+                self._block_position_at = time.monotonic()
+        return result
+
+    def _block_action(self, name: str, body: dict, pos, *, stop_on) -> dict:
+        cell = self._block_cache_key(pos)
+        column = 4 if name in ("dig", "place") else 0
+        item = body.get("item")
+        fluid = name == "interact" and isinstance(item, str) and item.removeprefix("minecraft:") in _FLUID_ITEMS
+        actual = None
+        try:
+            result = self.action(name, body, stop_on=stop_on)
+            if isinstance(result, dict):
+                if name == "place":
+                    actual = self._block_cache_key(result.get("pos"))
+                elif name == "interact":
+                    actual = self._block_cache_key(result.get("target"))
+            return result
+        finally:
+            if pos is None:
+                with self._block_cache_lock:
+                    need_pos = self._block_player_cell is None and bool(self._block_cache or self._block_reads)
+                if need_pos:
+                    # A standalone Client may not have an existing status poll.
+                    with contextlib.suppress(ApiError):
+                        self.status()
+            with self._block_cache_lock:
+                self._block_cache_revision += 1
+                self._last_block_edit = None
+                if cell is not None:
+                    radius = 2 if fluid else self._edit_radius_locked(cell) if column else 1
+                    self._evict_blocks_locked(cell, radius, column)
+                    if column and actual in (None, cell):
+                        self._last_block_edit = cell, radius, column
+                elif pos is None and self._block_player_cell is not None:
+                    self._evict_blocks_locked(self._block_player_cell, 2, column)
+                if actual is not None and actual != cell:
+                    radius = 2 if fluid else self._edit_radius_locked(actual) if column else 1
+                    self._evict_blocks_locked(actual, radius, column)
 
     def dig(self, pos, collect=True, *, stop_on=None) -> dict:
-        try:
-            return self.action("dig", {"pos": list(pos), "collect": collect}, stop_on=stop_on)
-        finally:
-            self.invalidate_block_cache()
+        pos = list(pos) if pos is not None else None
+        return self._block_action("dig", {"pos": pos, "collect": collect}, pos, stop_on=stop_on)
 
     def place(self, item, pos=None, *, stop_on=None) -> dict:
         body: dict = {"item": item}
         if pos is not None:
             body["pos"] = list(pos)
-        try:
-            return self.action("place", body, stop_on=stop_on)
-        finally:
-            self.invalidate_block_cache()
+        return self._block_action("place", body, body.get("pos"), stop_on=stop_on)
 
     def interact(self, pos=None, entity_id=None, item=None, *, stop_on=None) -> dict:
         body: dict = {}
@@ -889,10 +1072,7 @@ class Client:
             body["entity_id"] = entity_id
         if item:
             body["item"] = item
-        try:
-            return self.action("interact", body, stop_on=stop_on)
-        finally:
-            self.invalidate_block_cache()
+        return self._block_action("interact", body, body.get("pos"), stop_on=stop_on)
 
     def use_item(self, item, target=None, ms=None, timeout_ms=None, source=None, *, stop_on=None) -> dict:
         body: dict = {"item": item}
@@ -904,10 +1084,8 @@ class Client:
             body["timeout"] = timeout_ms
         if source:
             body["source"] = source
-        try:
-            return self.action("use_item", body, stop_on=stop_on)
-        finally:
-            self.invalidate_block_cache()
+        pos = target.get("pos") if isinstance(target, dict) else None
+        return self._block_action("use_item", body, pos, stop_on=stop_on)
 
     def attack(self, entity_id, timeout_ms=20000, *, max_hits=None, interval_ms=None,
                chase=None, feedback=None, stop_on=None) -> dict:

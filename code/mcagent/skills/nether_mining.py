@@ -10,6 +10,7 @@ from .nether_site import (
     FLUID, GRAVITY, OBSIDIAN, PORTAL, _above, _approach, _block, _cell, _center, _dimension,
     _flag, _ground, _name, _near, _neighbors, _pos, _stable, _standing, _walk,
 )
+from .observations import observe_block
 from .sightline import can_see_block
 from .windows import is_storage_window, take_container_item, window_amount, window_view
 
@@ -230,7 +231,8 @@ def _harvest_obsidian(ex, state, goal_qty, dimension):
         if (not _at_work_site(ex, state, dimension, pos, wet=True)
                 or _ore_environment(ex, pos) not in {"dry", "wet"}):
             continue
-        if _block(ex, pos).get("harvest_tool_ok") is False:
+        current = observe_block(ex, list(pos), force=True)
+        if bare(current.get("name")) != OBSIDIAN or current.get("harvest_tool_ok") is False:
             raise Replan("矿面未确认现持钻石级镐可采")
         before = state.count(OBSIDIAN)
         health = state.hp

@@ -238,32 +238,27 @@ class VoxelCacheTests(unittest.TestCase):
                     self.assertEqual(res["name"], "air")
         self.assertEqual(len(client.calls), 1 + 27)
 
-    def test_local_mutation_keeps_neighbors_for_one_or_two_generation_increments(self):
+    def test_local_mutation_keeps_neighbors_then_discards_unattributed_writes(self):
         target, neighbor, above = (0, 64, 0), (1, 64, 0), (0, 65, 0)
-        for delta in (1, 2):
-            with self.subTest(delta=delta):
-                cache, client = VoxelCache(clock=_FakeClock()), _FakeClient()
-                client.blocks[target] = {"name": "stone"}
-                for pos in (target, neighbor, above):
-                    cache.get_block(client, pos, dimension="the_nether")
+        cache, client = VoxelCache(clock=_FakeClock()), _FakeClient()
+        client.blocks[target] = {"name": "stone"}
+        for pos in (target, neighbor, above):
+            cache.get_block(client, pos, dimension="the_nether")
 
-                client._block_cache_gen += delta
-                del client.blocks[target]
-                baseline = {
-                    "ex": SimpleNamespace(n_actions=Mock(spec=int)), "actions_before": 10,
-                } if delta == 1 else {
-                    "gen_before": 0, "ex": SimpleNamespace(n_actions=11), "actions_before": 10,
-                }
-                cache.note_local_mutation(client, target, dimension="the_nether", **baseline)
+        client._block_cache_gen += 1
+        del client.blocks[target]
+        cache.note_local_mutation(
+            client, target, dimension="the_nether", gen_before=0,
+            ex=SimpleNamespace(n_actions=11), actions_before=10,
+        )
+        self.assertEqual(cache.get_block(client, target, dimension="the_nether")["name"], "air")
+        for pos in (neighbor, above):
+            self.assertEqual(cache.get_block(client, pos, dimension="the_nether")["name"], "air")
+        self.assertEqual(client.calls, list(map(list, (target, neighbor, above, target))))
 
-                self.assertEqual(cache.get_block(client, target, dimension="the_nether")["name"], "air")
-                for pos in (neighbor, above):
-                    self.assertEqual(cache.get_block(client, pos, dimension="the_nether")["name"], "air")
-                self.assertEqual(client.calls, list(map(list, (target, neighbor, above, target))))
-
-                client._block_cache_gen += 1  # An action elsewhere wasn't attributed.
-                client.blocks[neighbor] = {"name": "gravel"}
-                self.assertEqual(cache.get_block(client, neighbor, dimension="the_nether")["name"], "gravel")
+        client._block_cache_gen += 1  # A write elsewhere wasn't attributed.
+        client.blocks[neighbor] = {"name": "gravel"}
+        self.assertEqual(cache.get_block(client, neighbor, dimension="the_nether")["name"], "gravel")
 
     def test_local_mutation_invalidates_eight_blocks_above_gravity_or_unknown(self):
         target = (0, 64, 0)
@@ -298,7 +293,7 @@ class VoxelCacheTests(unittest.TestCase):
                     client.blocks[trigger] = fluid
                 for pos in (target, trigger, edge, outside):
                     cache.get_block(client, pos)
-                client._block_cache_gen += 2
+                client._block_cache_gen += 1
                 cache.note_local_mutation(client, target, kind="fluid" if fluid is None else "dig")
 
                 client.calls.clear()
@@ -310,7 +305,7 @@ class VoxelCacheTests(unittest.TestCase):
     def test_unattributed_local_mutation_clears_even_unbound_entries(self):
         neighbor, scan_cell = (1, 64, 0), (7, 64, 0)
         for gen_before, cur_gen, action_delta in (
-            (0, 3, 1), (0, 0, 1), (0, -1, 1), (0, 2, 0), (0, 2, 2), (1, 2, 1),
+            (0, 3, 1), (0, 2, 1), (0, 0, 1), (0, -1, 1), (0, 1, 0), (0, 1, 2), (1, 2, 1),
         ):
             with self.subTest(gen_before=gen_before, cur_gen=cur_gen, action_delta=action_delta):
                 cache, client = VoxelCache(clock=_FakeClock()), _FakeClient()
@@ -387,12 +382,6 @@ class VoxelCacheTests(unittest.TestCase):
             def get_block(self, pos):
                 self.reads.append(tuple(pos))
                 return super().get_block(pos)
-
-            def place(self, *args, **kwargs):
-                try:
-                    return super().place(*args, **kwargs)
-                finally:
-                    self.invalidate_block_cache()  # Client-side bump in addition to Executor.act.
 
         target, flooded, far = (1, 63, 0), (3, 63, 0), (4, 63, 0)
         world = World(blocks={target: "water", (1, 62, 0): "stone", flooded: "water"},
