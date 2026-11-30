@@ -542,7 +542,7 @@ class AuditorNoiseAndTapeReplayTests(unittest.TestCase):
                 obs = SoakObserver(tmp, tape=recorder, world_snapshot_id="snap-replay")
 
                 skill = make("buggy_phantom_wood")
-                obs.on_skill_start(skill, "focus", "repro", state)
+                before_counts = obs.on_skill_start(skill, "focus", "repro", state)
 
                 # 插入后台安全线程并发调用，验证不会弄乱主线程技能回放序列
                 t = threading.Thread(target=lambda: client.status(), name="mcagent-safety-monitor")
@@ -551,7 +551,10 @@ class AuditorNoiseAndTapeReplayTests(unittest.TestCase):
 
                 while not skill.step(ex, state):
                     obs.on_step(skill, skill.last, state)
-                obs.on_skill_end(skill, "completed", state)
+                post_err = skill.verify_done(state, before_counts)
+                self.assertIn("未挖到原木", post_err)
+                obs.on_skill_end(skill, "postcondition_failed", state,
+                                 error_code="postcondition_failed", error_msg=post_err)
 
                 raw_tape = tape_path.read_text(encoding="utf-8")
                 self.assertNotIn("TOP_SECRET_PASSWORD", raw_tape)
