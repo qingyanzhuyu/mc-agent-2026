@@ -19,9 +19,10 @@ from ..client import ApiError
 from ..runtime import EnvBlocked, Replan
 from .base import Param, Skill, failure, rec
 from .camp_plan import COOKED_FOOD_ORDER, EDIBLE_FOODS, is_protected_cell, record_protected_cell, state_dim, state_snap
+from .encounter import pillar_up
 from .items import AIR, PLACEABLE_BLOCKS, bare, best_pickaxe, is_clear_space, is_safe_solid_floor
 from .registry import register
-from .sightline import block_cell
+from .sightline import block_cell, can_reach_block, feet_pos
 from .voxel_cache import voxel_cache_for
 from .world_memo import memo_for
 
@@ -278,8 +279,8 @@ def can_dig_night_shelter(state: "State") -> bool:
 
 
 def _collect_core_probe_cells(fx: int, fy: int, fz: int) -> list[tuple[int, int, int]]:
-    """阶段 1 核心预检格（约 22 格）：正下方柱 + 4 邻壁 y-3..0，避免高 RTT 下盲查 100 格卡顿。"""
-    cells: set[tuple[int, int, int]] = {(fx, fy + dy, fz) for dy in range(-4, 2)}
+    """阶段 1 核心预检格：正下方柱、起跳净空及 4 邻壁 y-3..0。"""
+    cells: set[tuple[int, int, int]] = {(fx, fy + dy, fz) for dy in range(-4, 3)}
     for dx, dz in _CARDINAL_DIRS:
         for dy in (-3, -2, -1, 0):
             cells.add((fx + dx, fy + dy, fz + dz))
@@ -302,7 +303,7 @@ def _collect_alcove_cells_for_dir(fx: int, fy: int, fz: int, dx: int, dz: int) -
 
 def _collect_exit_cells_for_dir(fx: int, fy: int, fz: int, dx: int, dz: int) -> list[tuple[int, int, int]]:
     cells: set[tuple[int, int, int]] = {
-        (fx + dx, fy + 1, fz + dz),
+        (fx + dx, fy + 1, fz + dz), (fx + dx, fy + 2, fz + dz),
     }
     for dy in range(-2, 3):
         cells.add((fx + 2 * dx, fy + dy, fz + 2 * dz))
@@ -377,23 +378,26 @@ def _plan_alcove(
     return None
 
 
-def _can_clear_exit_pair(
+def _can_clear_exit_column(
     snap: Mapping[tuple[int, int, int], dict],
-    c_lo: tuple[int, int, int],
-    c_hi: tuple[int, int, int],
-    above: tuple[int, int, int],
+    x: int,
+    z: int,
+    bottom: int,
+    top: int,
     *,
     has_pick: bool,
 ) -> Optional[bool]:
-    """检查两格高出口空间是否可通/可挖且顶部无流体/落沙，返回 `needs_pick` 或 None。"""
-    if _is_hazard_above(snap.get(above)):
+    """检查出口列净空与顶上流体/落沙，返回 `needs_pick` 或 None。"""
+    above = snap.get((x, top + 1, z))
+    if _is_hazard_above(above):
         return None
     needs_pick = False
-    for c in (c_lo, c_hi):
+    for y in range(bottom, top + 1):
+        c = (x, y, z)
         blk = snap.get(c)
         if is_clear_space(blk):
             continue
-        if is_protected_cell(c):
+        if is_protected_cell(c) or (y == top and not _block_name(above)):
             return None
         ok, np = _can_dig_cell(blk, has_pick=has_pick)
         if not ok:
@@ -445,36 +449,28 @@ def _plan_dig3_fill1(
     if not has_ref_support:
         return None
 
+    np0 = _can_clear_exit_column(snap, fx, fz, fy, fy + 1, has_pick=has_pick)
+    if np0 is None:
+        return None
+
     # 检查至少存在一个可挖出地表阶梯出口方向
     for edx, edz in _CARDINAL_DIRS:
         if not _is_solid_non_fluid(snap.get((fx + edx, fy - 3, fz + edz))):
             continue
-        np1 = _can_clear_exit_pair(
-            snap, (fx + edx, fy - 2, fz + edz), (fx + edx, fy - 1, fz + edz), (fx + edx, fy, fz + edz),
-            has_pick=has_pick,
-        )
+        np1 = _can_clear_exit_column(snap, fx + edx, fz + edz, fy - 2, fy + 1, has_pick=has_pick)
         if np1 is None:
             continue
         if not _is_solid_non_fluid(snap.get((fx + 2 * edx, fy - 2, fz + 2 * edz))):
             continue
-        np2 = _can_clear_exit_pair(
-            snap, (fx + 2 * edx, fy - 1, fz + 2 * edz), (fx + 2 * edx, fy, fz + 2 * edz), (fx + 2 * edx, fy + 1, fz + 2 * edz),
-            has_pick=has_pick,
-        )
+        np2 = _can_clear_exit_column(snap, fx + 2 * edx, fz + 2 * edz, fy - 1, fy, has_pick=has_pick)
         if np2 is None:
             continue
         if _is_solid_non_fluid(snap.get((fx + 3 * edx, fy - 1, fz + 3 * edz))):
             s3_y = fy
-            np3 = _can_clear_exit_pair(
-                snap, (fx + 3 * edx, fy, fz + 3 * edz), (fx + 3 * edx, fy + 1, fz + 3 * edz), (fx + 3 * edx, fy + 2, fz + 3 * edz),
-                has_pick=has_pick,
-            )
+            np3 = _can_clear_exit_column(snap, fx + 3 * edx, fz + 3 * edz, fy, fy + 1, has_pick=has_pick)
         elif _is_solid_non_fluid(snap.get((fx + 3 * edx, fy - 2, fz + 3 * edz))):
             s3_y = fy - 1
-            np3 = _can_clear_exit_pair(
-                snap, (fx + 3 * edx, fy - 1, fz + 3 * edz), (fx + 3 * edx, fy, fz + 3 * edz), (fx + 3 * edx, fy + 1, fz + 3 * edz),
-                has_pick=has_pick,
-            )
+            np3 = _can_clear_exit_column(snap, fx + 3 * edx, fz + 3 * edz, fy - 1, fy, has_pick=has_pick)
         else:
             continue
         if np3 is None:
@@ -486,7 +482,7 @@ def _plan_dig3_fill1(
             "stand_y": fy - 3,
             "exit_dir": (edx, edz),
             "step3_y": s3_y,
-            "exit_needs_pick": bool(np1 or np2 or np3),
+            "exit_needs_pick": bool(np0 or np1 or np2 or np3),
         }
     return None
 
@@ -504,9 +500,12 @@ def _plan_dig2_anchor_fill1(
     cap = (fx, fy, fz)
     if any(is_protected_cell(c) for c in (d1, d2, cap)):
         return None
-    if not is_clear_space(snap.get(cap)) or _is_hazard_above(snap.get((fx, fy + 1, fz))):
+    if not is_clear_space(snap.get(cap)):
         return None
     if not _is_solid_non_fluid(snap.get(floor)):
+        return None
+    np0 = _can_clear_exit_column(snap, fx, fz, fy + 1, fy + 1, has_pick=has_pick)
+    if np0 is None:
         return None
 
     guaranteed_drops = 0
@@ -548,24 +547,15 @@ def _plan_dig2_anchor_fill1(
         for edx, edz in ordered_exits:
             if not _is_solid_non_fluid(snap.get((fx + edx, fy - 2, fz + edz))):
                 continue
-            np1 = _can_clear_exit_pair(
-                snap, (fx + edx, fy - 1, fz + edz), (fx + edx, fy, fz + edz), (fx + edx, fy + 1, fz + edz),
-                has_pick=has_pick,
-            )
+            np1 = _can_clear_exit_column(snap, fx + edx, fz + edz, fy - 1, fy + 1, has_pick=has_pick)
             if np1 is None:
                 continue
             if _is_solid_non_fluid(snap.get((fx + 2 * edx, fy - 1, fz + 2 * edz))):
                 s2_y = fy
-                np2 = _can_clear_exit_pair(
-                    snap, (fx + 2 * edx, fy, fz + 2 * edz), (fx + 2 * edx, fy + 1, fz + 2 * edz), (fx + 2 * edx, fy + 2, fz + 2 * edz),
-                    has_pick=has_pick,
-                )
+                np2 = _can_clear_exit_column(snap, fx + 2 * edx, fz + 2 * edz, fy, fy + 1, has_pick=has_pick)
             elif _is_solid_non_fluid(snap.get((fx + 2 * edx, fy - 2, fz + 2 * edz))):
                 s2_y = fy - 1
-                np2 = _can_clear_exit_pair(
-                    snap, (fx + 2 * edx, fy - 1, fz + 2 * edz), (fx + 2 * edx, fy, fz + 2 * edz), (fx + 2 * edx, fy + 1, fz + 2 * edz),
-                    has_pick=has_pick,
-                )
+                np2 = _can_clear_exit_column(snap, fx + 2 * edx, fz + 2 * edz, fy - 1, fy, has_pick=has_pick)
             else:
                 continue
             if np2 is None:
@@ -578,7 +568,7 @@ def _plan_dig2_anchor_fill1(
                 "stand_y": fy - 2,
                 "exit_dir": (edx, edz),
                 "step2_y": s2_y,
-                "exit_needs_pick": bool(np1 or np2),
+                "exit_needs_pick": bool(np0 or np1 or np2),
             }
     return None
 
@@ -648,14 +638,78 @@ class NightShelter(Skill):
         yield rec("place", res, item=item, pos=list(cell))
         state.refresh_inventory(ex.client)
 
-    def _dig_if_solid(self, ex: "Executor", state: "State", cell: tuple[int, int, int], *, dim: str):
+    def _dig_if_solid(
+        self, ex: "Executor", state: "State", cell: tuple[int, int, int], *, dim: str, first_stair: bool = False,
+    ):
         try:
             blk = ex.client.get_block(list(cell))
         except ApiError as exc:
-            if exc.code in ("not_loaded", "not_ready"):
+            if not first_stair and exc.code in ("not_loaded", "not_ready"):
                 return
             raise
+        if is_clear_space(blk):
+            return
+        collect = (
+            first_stair and _guaranteed_cap_drop(blk, has_pick=True)
+            and _pick_cap_block(state) is None
+        )
+        yield from self._dig_cell(ex, state, cell, blk, collect=collect, dim=dim)
+
+    def _clear_jump_headroom(self, ex: "Executor", state: "State", cell: tuple[int, int, int], *, dim: str):
+        blk = ex.client.get_block(list(cell))
+        if is_clear_space(blk):
+            return
+        x, y, z = cell
+        above = ex.client.get_block([x, y + 1, z])
+        if not _block_name(above) or _is_hazard_above(above) or is_protected_cell(cell):
+            raise Replan(f"阶梯净空格 {list(cell)} 不可安全清理")
+        st = state.refresh_status(ex.client, max_age_s=0)
+        if not can_reach_block(ex, st, cell):
+            raise Replan(f"阶梯净空格 {list(cell)} 不可原地触达")
         yield from self._dig_cell(ex, state, cell, blk, collect=False, dim=dim)
+
+    @staticmethod
+    def _settle(ex: "Executor", state: "State") -> dict:
+        st = state.refresh_status(ex.client, max_age_s=0)
+        for _ in range(5):
+            if st.get("on_ground") is not False or st.get("alive") is False:
+                break
+            time.sleep(0.08)
+            st = state.refresh_status(ex.client, max_age_s=0)
+        return st
+
+    @staticmethod
+    def _ground_cell(st: Mapping[str, Any]) -> Optional[tuple[int, int, int]]:
+        if st.get("on_ground") is not True or st.get("alive") is False or not st.get("pos"):
+            return None
+        return block_cell(feet_pos(st))
+
+    def _recover_first_stair(
+        self, ex: "Executor", state: "State", pit: tuple[int, int, int], p1: list[float],
+    ):
+        # watchdog 可在跳起途中停步；先确认落脚格，不能对空中估出的脚格放块。
+        here = self._ground_cell(self._settle(ex, state))
+        step = block_cell(p1)
+        if here == step:
+            return True
+        if here != pit or is_protected_cell(pit) or _block_name(ex.client.get_block(list(pit))) not in AIR:
+            return False
+        state.refresh_inventory(ex.client)
+        item = _pick_cap_block(state)
+        if item is None:
+            return False
+        yield from pillar_up(ex, state, height=1, item=item)
+        here = self._ground_cell(self._settle(ex, state))
+        if here == step:
+            return True
+        if here != (pit[0], step[1], pit[2]) or not _is_solid_stable(ex.client.get_block(list(pit))):
+            return False
+        yield from self._move_stair(ex, p1)
+        return self._ground_cell(self._settle(ex, state)) == step
+
+    @staticmethod
+    def _move_stair(ex: "Executor", pos: list[float]):
+        yield rec("move_to", ex.move_to(pos=pos, rng=0.6, timeout=8.0, retries=0, stop_on=("death",)), pos=pos)
 
     def _wait_inside(self, ex: "Executor", state: "State", *, mode: str, entered_at: float, entry_hp: float) -> Any:
         max_wait_s = float(self.args["max_wait_s"])
@@ -724,39 +778,53 @@ class NightShelter(Skill):
             yield rec("move_to", ex.move_to(pos=exit_pt, rng=0.5, timeout=8.0, retries=0, stop_on=("death",)), pos=exit_pt)
             return
 
+        edx, edz = plan["exit_dir"]
+        nx, nz = fx + edx, fz + edz
+        stand_y = plan["stand_y"]
+        step_y = stand_y + 1
+        yield from self._dig_if_solid(ex, state, plan["cap_cell"], dim=dim, first_stair=True)
+        yield from self._dig_if_solid(ex, state, (nx, step_y + 1, nz), dim=dim, first_stair=True)
+        yield from self._dig_if_solid(ex, state, (nx, step_y, nz), dim=dim, first_stair=True)
+        # 挖三填一还需打开 y 层，才能够到顶格且给第一跳留足净空。
         if mode == "dig3_fill1":
-            edx, edz = plan["exit_dir"]
-            yield from self._dig_if_solid(ex, state, plan["cap_cell"], dim=dim)
-            yield from self._dig_if_solid(ex, state, (fx + edx, fy - 1, fz + edz), dim=dim)
-            yield from self._dig_if_solid(ex, state, (fx + edx, fy - 2, fz + edz), dim=dim)
-            p1 = [fx + edx + 0.5, float(fy - 2), fz + edz + 0.5]
-            yield rec("move_to", ex.move_to(pos=p1, rng=0.4, timeout=8.0, retries=0, stop_on=("death",)), pos=p1)
+            yield from self._clear_jump_headroom(ex, state, (fx, fy, fz), dim=dim)
+            yield from self._clear_jump_headroom(ex, state, (nx, fy, nz), dim=dim)
+        yield from self._clear_jump_headroom(ex, state, (fx, fy + 1, fz), dim=dim)
+        yield from self._clear_jump_headroom(ex, state, (nx, fy + 1, nz), dim=dim)
+        if not _is_solid_stable(ex.client.get_block([nx, stand_y, nz])):
+            raise Replan("出坑第一阶未确认落脚支撑")
 
+        p1 = [nx + 0.5, float(step_y), nz + 0.5]
+        try:
+            yield from self._move_stair(ex, p1)
+        except Replan as exc:
+            code, _ = failure(exc)
+            reason = str(exc)
+            if "抢占" in reason or not (reason in ("stalled_early", "path_not_found") or code == "path_not_found"):
+                raise
+            yield rec("move_to", pos=p1, error_code=code)
+            if not (yield from self._recover_first_stair(ex, state, (fx, stand_y, fz), p1)):
+                raise
+
+        if mode == "dig3_fill1":
             yield from self._dig_if_solid(ex, state, (fx + 2 * edx, fy, fz + 2 * edz), dim=dim)
             yield from self._dig_if_solid(ex, state, (fx + 2 * edx, fy - 1, fz + 2 * edz), dim=dim)
             p2 = [fx + 2 * edx + 0.5, float(fy - 1), fz + 2 * edz + 0.5]
-            yield rec("move_to", ex.move_to(pos=p2, rng=0.4, timeout=8.0, retries=0, stop_on=("death",)), pos=p2)
+            yield from self._move_stair(ex, p2)
 
             s3_y = int(plan["step3_y"])
             yield from self._dig_if_solid(ex, state, (fx + 3 * edx, s3_y + 1, fz + 3 * edz), dim=dim)
             yield from self._dig_if_solid(ex, state, (fx + 3 * edx, s3_y, fz + 3 * edz), dim=dim)
             p3 = [fx + 3 * edx + 0.5, float(s3_y), fz + 3 * edz + 0.5]
-            yield rec("move_to", ex.move_to(pos=p3, rng=0.5, timeout=8.0, retries=0, stop_on=("death",)), pos=p3)
+            yield from self._move_stair(ex, p3)
             return
 
         # mode == "dig2_anchor_fill1"
-        edx, edz = plan["exit_dir"]
-        yield from self._dig_if_solid(ex, state, plan["cap_cell"], dim=dim)
-        yield from self._dig_if_solid(ex, state, (fx + edx, fy, fz + edz), dim=dim)
-        yield from self._dig_if_solid(ex, state, (fx + edx, fy - 1, fz + edz), dim=dim)
-        p1 = [fx + edx + 0.5, float(fy - 1), fz + edz + 0.5]
-        yield rec("move_to", ex.move_to(pos=p1, rng=0.4, timeout=8.0, retries=0, stop_on=("death",)), pos=p1)
-
         s2_y = int(plan["step2_y"])
         yield from self._dig_if_solid(ex, state, (fx + 2 * edx, s2_y + 1, fz + 2 * edz), dim=dim)
         yield from self._dig_if_solid(ex, state, (fx + 2 * edx, s2_y, fz + 2 * edz), dim=dim)
         p2 = [fx + 2 * edx + 0.5, float(s2_y), fz + 2 * edz + 0.5]
-        yield rec("move_to", ex.move_to(pos=p2, rng=0.5, timeout=8.0, retries=0, stop_on=("death",)), pos=p2)
+        yield from self._move_stair(ex, p2)
 
     def run(self, ex: "Executor", state: "State"):
         self._exited_cleanly = False
@@ -852,12 +920,7 @@ class NightShelter(Skill):
                 yield from self._dig_cell(ex, state, cell, snap[cell], collect=need_collect, dim=dim)
 
             # 实机中等待重力落地稳定再封口（GridWorld 等无重力桩 on_ground=True 不等待）
-            st_pit = state.refresh_status(ex.client, max_age_s=0)
-            for _ in range(5):
-                if st_pit.get("on_ground") is not False:
-                    break
-                time.sleep(0.08)
-                st_pit = state.refresh_status(ex.client, max_age_s=0)
+            self._settle(ex, state)
 
             if mode == "dig2_anchor_fill1":
                 anchor_item = _pick_cap_block(state)

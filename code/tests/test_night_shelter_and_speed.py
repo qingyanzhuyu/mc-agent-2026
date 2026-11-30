@@ -5,10 +5,10 @@ import time
 import unittest
 from typing import Any
 
-from mcagent.client import Client, Config
+from mcagent.client import ApiError, Client, Config
 from mcagent.loop.engine import _roadside_structure_blocks
 from mcagent.loop.policy import CampaignPlanner, RulePlanner
-from mcagent.runtime import EnvBlocked, Executor, Replan, RuntimeConfig, Safety, SafetyMonitor, State
+from mcagent.runtime import EnvBlocked, Executor, Replan, RuntimeConfig, Safety, SafetyMonitor, State, _EarlyMoveStall
 from mcagent.skills import REGISTRY, contract_errors
 from mcagent.skills import base as skill_base
 from mcagent.skills.field import scan_blocks
@@ -63,15 +63,57 @@ class _ShelterGridWorld(GridWorld):
         cell = (int(pos[0]), int(pos[1]), int(pos[2]))
         old_name = self.blocks.get(cell, "air")
         res = super().dig(pos, collect=collect, stop_on=stop_on)
-        if collect and old_name in ("dirt", "grass_block"):
-            self.items["dirt"] = self.items.get("dirt", 0) + 1
-        elif collect and old_name in ("stone", "cobblestone"):
-            self.items["cobblestone"] = self.items.get("cobblestone", 0) + 1
+        if collect and old_name in ("grass_block", "stone"):
+            drop = "dirt" if old_name == "grass_block" else "cobblestone"
+            self.items[old_name] -= 1
+            self.items[drop] = self.items.get(drop, 0) + 1
         # 模拟脚下挖空后自然落入坑内
         px, py, pz = self.st["pos"]
         if cell == (int(px // 1), int(py // 1) - 1, int(pz // 1)):
             self.st["pos"] = [px, py - 1.0, pz]
         return res
+
+
+class _StalledStairShelterWorld(_ShelterGridWorld):
+    """第一阶寻路失败后落回坑底；只有垫高才可在同一高度迈上台阶。"""
+
+    def __init__(self, *, shallow: bool, error: str) -> None:
+        blocks = _flat_terrain(y3_block="stone" if shallow else "dirt")
+        blocks[(0, 65, 0)] = blocks[(1, 65, 0)] = "dirt"
+        for dx, dz in ((-1, 0), (0, 1), (0, -1)):
+            blocks[(dx, 65, dz)] = "bedrock"
+        self.pit_y = 62 if shallow else 61
+        self.error = error
+        self.attempted_step = False
+        super().__init__(blocks=blocks, tod_seq=[18000, 18000, 18000, 18000, 23600])
+
+    def move_to(self, x=None, z=None, y=None, entity_id=None, rng=1, pos=None, timeout=None, *, stop_on=None) -> dict:
+        if pos == [1.5, self.pit_y + 1, 0.5]:
+            if any(c in self.blocks for c in ((0, 65, 0), (1, 65, 0))):
+                raise AssertionError("第一阶起跳前未清顶")
+            if self.st["pos"][1] < self.pit_y + 1:
+                self.attempted_step = True
+                if self.error == "stalled_early":
+                    self.st.update(pos=[0.7, self.pit_y + 0.4, 0.5], on_ground=False)
+                    raise _EarlyMoveStall({"pos": self.st["pos"], "cause": "stop"})
+                raise ApiError(self.error, "step rejected")
+            if (0, self.pit_y, 0) not in self.blocks:
+                raise AssertionError("未垫高到台阶同一高度")
+        return super().move_to(x, z, y, entity_id, rng, pos, timeout, stop_on=stop_on)
+
+    def status(self, timeout: float = 10) -> dict:
+        st = super().status(timeout=timeout)
+        if not st["on_ground"]:
+            self.st.update(pos=[0.7, self.pit_y, 0.5], on_ground=True)
+        return st
+
+    def place(self, item, pos=None, *, stop_on=None) -> dict:
+        if pos == [0, self.pit_y, 0] and self.st.get("jumping"):
+            if self.st["pos"][1] != self.pit_y or not self.st["on_ground"]:
+                raise AssertionError("尚未落回坑底即尝试垫高")
+            self._need(item)
+            self.st["pos"][1] += 1
+        return super().place(item, pos, stop_on=stop_on)
 
 
 def _flat_terrain(*, y3_block: str = "dirt") -> dict[tuple[int, int, int], str]:
@@ -229,6 +271,52 @@ class NightShelterSkillTests(unittest.TestCase):
         steps = drive(sk, ex, state)
         place_steps = [s for s in steps if s["op"] == "place"]
         self.assertEqual(len(place_steps), 2, "dig2_anchor_fill1 should place anchor + cap")
+        self.assertEqual(sk.verify_done(state), "")
+
+    def test_stair_first_move_recovers_with_pillar_after_clearing_both_ceilings(self) -> None:
+        for shallow, error in ((True, "stalled_early"), (False, "path_not_found")):
+            with self.subTest(shallow=shallow, error=error):
+                w = _StalledStairShelterWorld(shallow=shallow, error=error)
+                ex, state = w.session()
+                sk = NightShelter(max_wait_s=10, poll_interval_s=0.0)
+                drive(sk, ex, state)
+                self.assertTrue(w.attempted_step)
+                self.assertNotIn((0, 65, 0), w.blocks)
+                self.assertNotIn((1, 65, 0), w.blocks)
+                self.assertEqual(w.blocks[(0, w.pit_y, 0)], "dirt")
+                self.assertEqual(w.st["pos"], [2.5 if shallow else 3.5, 64.0, 0.5])
+                self.assertFalse(w.st["jumping"])
+                self.assertIsNone(state.get_sealed_shelter())
+                self.assertEqual(sk.verify_done(state), "")
+
+    def test_stair_interruption_does_not_start_pillar(self) -> None:
+        w = _StalledStairShelterWorld(shallow=True, error="interrupted")
+        ex, state = w.session()
+        with self.assertRaisesRegex(Replan, "interrupted"):
+            drive(NightShelter(max_wait_s=10, poll_interval_s=0.0), ex, state)
+        self.assertTrue(w.attempted_step)
+        self.assertNotIn((0, w.pit_y, 0), w.blocks)
+        self.assertIsNone(state.get_sealed_shelter())
+
+    def test_dig2_rejects_unbreakable_shaft_ceiling_before_digging(self) -> None:
+        blocks = _flat_terrain(y3_block="stone")
+        blocks[(0, 65, 0)] = "bedrock"
+        w = _ShelterGridWorld(blocks=blocks)
+        ex, state = w.session()
+        with self.assertRaises(EnvBlocked):
+            drive(NightShelter(max_wait_s=10, poll_interval_s=0.0), ex, state)
+        self.assertEqual(ex.acts, [])
+
+    def test_dig2_chooses_exit_with_clearable_ceiling(self) -> None:
+        blocks = _flat_terrain(y3_block="stone")
+        for dx, dz in ((1, 0), (-1, 0), (0, -1)):
+            blocks[(dx, 65, dz)] = "bedrock"
+        w = _ShelterGridWorld(blocks=blocks)
+        ex, state = w.session()
+        sk = NightShelter(max_wait_s=10, poll_interval_s=0.0)
+        steps = drive(sk, ex, state)
+        first_step = next(s["pos"] for s in steps if s["op"] == "move_to")
+        self.assertEqual(first_step, [0.5, 63.0, 1.5])
         self.assertEqual(sk.verify_done(state), "")
 
     def test_alcove_mode_on_hillside(self) -> None:
