@@ -1427,10 +1427,14 @@ def _yaw_diff(a: float, b: float) -> float:
     return abs(math.atan2(math.sin(a - b), math.cos(a - b)))
 
 
-def _load_blocked_yaws(state: "State", dim: str, px: float, pz: float, *, ttl_s: float = 10.0) -> list[float]:
+def _load_blocked_yaws(
+    state: "State", dim: str, px: float, pz: float, *, ttl_s: float = 10.0, cell: Optional[Cell] = None,
+) -> list[float]:
     """读取同位置 10s 内因实墙或服务端隐形边界回弹导致 Δxz<0.35m 的受阻朝向，避免跨轮反复撞向同一侧。"""
     rec_mem = getattr(state, "_escape_blocked_yaws", None)
     if not isinstance(rec_mem, dict) or rec_mem.get("dim") != dim:
+        return []
+    if cell is not None and rec_mem.get("cell") not in (None, cell):
         return []
     origin = rec_mem.get("pos")
     if not (isinstance(origin, (list, tuple)) and len(origin) >= 2):
@@ -1444,17 +1448,22 @@ def _load_blocked_yaws(state: "State", dim: str, px: float, pz: float, *, ttl_s:
     return [y for y, _ in fresh]
 
 
-def _record_blocked_yaw(state: "State", dim: str, px: float, pz: float, yaw: float) -> None:
+def _record_blocked_yaw(
+    state: "State", dim: str, px: float, pz: float, yaw: float, *, cell: Optional[Cell] = None,
+) -> None:
     now = time.monotonic()
     rec_mem = getattr(state, "_escape_blocked_yaws", None)
     if (
         not isinstance(rec_mem, dict)
         or rec_mem.get("dim") != dim
+        or (cell is not None and rec_mem.get("cell") not in (None, cell))
         or not (isinstance(rec_mem.get("pos"), (list, tuple)) and len(rec_mem["pos"]) >= 2)
         or math.hypot(px - float(rec_mem["pos"][0]), pz - float(rec_mem["pos"][1])) > 1.8
     ):
-        rec_mem = {"dim": dim, "pos": (px, pz), "yaws": []}
+        rec_mem = {"dim": dim, "pos": (px, pz), "cell": cell, "yaws": []}
         setattr(state, "_escape_blocked_yaws", rec_mem)
+    elif cell is not None:
+        rec_mem["cell"] = cell
     fresh = [(float(y), float(ts)) for y, ts in (rec_mem.get("yaws") or ()) if now - float(ts) <= 10.0]
     if not any(_yaw_diff(float(yaw), y) < 0.35 for y, _ in fresh):
         fresh.append((float(yaw), now))
@@ -2121,6 +2130,131 @@ def short_range_flee_confirmed(
     return cur_pos is not None and dist > start_dist + 0.5 and math.dist(start_pos, cur_pos) >= min_moved
 
 
+def _pick_melee_exit(
+    ex: "Executor", pos: tuple[float, float, float], threat: Sequence[float],
+    away_yaw: float, excluded: Sequence[float], cache: Any, dim: str, *, recover: bool,
+) -> Optional[tuple[float, bool]]:
+    """Select one observed dry corridor or a guarded step onto nearby terrain."""
+    px, py, pz = pos
+    hx, _, hz = threat
+    seen: dict[Cell, str] = {}
+
+    def allowed(yaw: float, dx: float, dz: float) -> bool:
+        return (dx * (hx - px) + dz * (hz - pz) <= 1e-6
+                and not any(_yaw_diff(yaw, tried) < 0.65 for tried in excluded))
+
+    if recover:
+        fx, fy, fz = block_cell(pos)
+        landings = []
+        for sx, sz in _CARDINALS:
+            for step_height in (0, 1):
+                landing = (fx + sx, fy + step_height, fz + sz)
+                center = (landing[0] + 0.5, float(landing[1]), landing[2] + 0.5)
+                dx, dz = center[0] - px, center[2] - pz
+                dist = math.hypot(dx, dz)
+                yaw = math.atan2(-dx, -dz)
+                if not allowed(yaw, dx, dz) or not _is_dry_standable(cache, ex.client, landing, dim):
+                    continue
+                # Cover is a route preference, not evidence a melee mob stopped pursuing.
+                covered = _is_ranged_los_blocked(ex, *center, threat, cache, dim)
+                if covered or step_height:
+                    landings.append((not covered, _yaw_diff(yaw, away_yaw), yaw, dx / dist, dz / dist, landing))
+        for _, _, yaw, dx, dz, landing in sorted(landings):
+            jump = landing[1] > fy
+            if nav_control._guard(ex, pos, dx, dz, 2.0 if jump else 1.75,
+                                  landing=landing if jump else None, jump=jump, seen=seen):
+                return yaw, jump
+
+    angles = (90, -90, 45, -45, 0) if recover else (0, 45, -45, 90, -90)
+    for angle in angles:
+        yaw = away_yaw + math.radians(angle)
+        dx, dz = -math.sin(yaw), -math.cos(yaw)
+        if allowed(yaw, dx, dz) and nav_control._guard(
+            ex, pos, dx, dz, 1.75 if recover else 3.25, unstick=recover, seen=seen,
+        ):
+            return yaw, False
+    return None
+
+
+def _flee_close_melee(
+    ex: "Executor", state: "State", st: dict, cache: Any, dim: str,
+) -> Generator[dict, None, bool]:
+    if not nav_control.available(ex):
+        return False
+    stalls = 0
+    recovery_used = False
+    pivot_from: Optional[float] = None
+    recovery_failed = False
+    for remaining in range(5, -1, -1):
+        if (st.get("alive") is False or st.get("in_water") or st.get("submerged") or st.get("in_lava")
+                or str(st.get("dimension") or "overworld") != dim):
+            return False
+        hostile = st.get("nearest_hostile")
+        if not hostile:
+            return True
+        if not isinstance(hostile, dict):
+            return False
+        name = bare(hostile.get("name")).strip().lower()
+        dist = hostile.get("dist")
+        pos = _valid_vec3(st.get("pos"))
+        if pos is None or not isinstance(dist, (int, float)) or isinstance(dist, bool) or not math.isfinite(dist):
+            return False
+        if dist >= effective_hostile_flee_dist(state, name):
+            return True
+        if not remaining or recovery_failed or name == "creeper":
+            return False
+
+        ux, uz, threat = _resolve_flee_vector(ex, *pos, hostile, cache, dim, state=state, avoid_water=True)
+        if threat is None:
+            return False
+        cell = block_cell(pos)
+        excluded = _load_blocked_yaws(state, dim, pos[0], pos[2], cell=cell)
+        recover = stalls >= 2 or len(excluded) >= 2 or pivot_from is not None
+        if pivot_from is not None:
+            excluded.append(pivot_from)
+        if recover and recovery_used:
+            return False
+        away_yaw = math.atan2(-ux, -uz)
+        choice = _pick_melee_exit(ex, pos, threat, away_yaw, excluded, cache, dim, recover=recover)
+        if choice is None and not recover and not recovery_used:
+            recover = True
+            choice = _pick_melee_exit(ex, pos, threat, away_yaw, excluded, cache, dim, recover=True)
+        if choice is None:
+            return False
+        yaw, jump = choice
+        ms = (375 if jump else 300) if recover else 450
+        hurt_at = getattr(state, "last_hurt_at", 0.0)
+        result = ex.control(forward=True, sprint=not recover, jump=jump, yaw=yaw, ms=ms, stop_on=("death",))
+        yield rec("control", result, yaw=yaw, ms=ms, reason="melee_recovery" if recover else "melee_flee")
+        interrupted = result.get("interrupted_by")
+        if interrupted == "death":
+            return False
+        if interrupted == "stop":
+            raise Replan("近战撤离被抢占") from ApiError("interrupted", "stop")
+
+        after = _refresh_status(ex, state)
+        after_pos = _valid_vec3(after.get("pos"))
+        if after_pos is None:
+            return False
+        after_dist = (after.get("nearest_hostile") or {}).get("dist")
+        gained = isinstance(after_dist, (int, float)) and after_dist > dist + 0.35
+        hp, after_hp = st.get("health"), after.get("health")
+        hurt = (interrupted == "hurt" or getattr(state, "last_hurt_at", 0.0) > hurt_at
+                or (isinstance(hp, (int, float)) and isinstance(after_hp, (int, float)) and after_hp < hp))
+        moved = result.get("moved")
+        stalled = (math.hypot(after_pos[0] - pos[0], after_pos[2] - pos[2]) < 0.35
+                   or (isinstance(moved, (int, float)) and moved < 0.35))
+        if stalled or (hurt and not gained):
+            _record_blocked_yaw(state, dim, pos[0], pos[2], yaw, cell=cell)
+        stalls = stalls + 1 if stalled else 0
+        pivot_from = yaw if hurt and not gained else None
+        recovery_used = recovery_used or recover
+        st = after
+        # Check the final observation, but don't start another action after a failed pivot.
+        recovery_failed = recover and (stalled or pivot_from is not None)
+    return False
+
+
 def _flee_hostile(ex: "Executor", state: "State") -> Generator[dict, None, bool]:
     st = _refresh_status(ex, state)
     pos = st.get("pos")
@@ -2149,6 +2283,13 @@ def _flee_hostile(ex: "Executor", state: "State") -> Generator[dict, None, bool]
         if h_name in _RANGED_HOSTILES:
             p = _valid_vec3(after) if ok else None
             ranged_stalls = ranged_stalls + 1 if p and math.hypot(p[0] - before[0], p[2] - before[2]) < 0.35 else 0
+
+    hp = st.get("health")
+    hp_risk = getattr(getattr(state, "config", None), "hp_risk", 14.0)
+    if (h_name and not (is_ranged or is_creeper) and h_dist <= 6.0
+            and isinstance(hp, (int, float)) and hp < hp_risk
+            and not (st.get("in_water") or st.get("submerged") or st.get("in_lava"))):
+        return (yield from _flee_close_melee(ex, state, st, cache, dim))
 
     # 无敌对生物时的 void_risk 脱险：禁止执行盲目 12 格 move_to + 悬崖疾跑跳，仅就近踏上已确认实心干地
     if not hostile and not _collect_nearby_hostiles(ex, px, py, pz, hostile, radius=18):
