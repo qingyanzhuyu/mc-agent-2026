@@ -1,5 +1,6 @@
 """Explicit observations for P3. No simulated advancement is inferred from an action."""
 import unittest
+from unittest.mock import patch
 
 from mcagent.client import ApiError
 from mcagent.runtime import EnvBlocked, Replan
@@ -50,8 +51,12 @@ class SurvivalWorld(ScriptedWorld):
 def plant(world, *, pos, item, **_):
     x, y, z = pos
     world.items[item] -= 1
-    world.blocks[(x, y + 1, z)] = "wheat"
+    world.blocks[(x, y + 1, z)] = "pumpkin_stem" if item == "pumpkin_seeds" else "wheat"
     return {"changed": True, "used": {item: 1}}
+
+
+def cut_grass(world, *, pos, **_):
+    return {"dug": world.blocks.pop(tuple(pos))}
 
 
 def till(world, *, pos, **_):
@@ -144,7 +149,8 @@ class SurvivalTests(unittest.TestCase):
         g1, g2 = (1, 64, 0), (0, 64, 1)
         world = SurvivalWorld({}, extra={g1: "short_grass", g2: "short_grass", FIELD: "farmland"})
         world.queue("advancements", progress(), progress(PLANT))
-        world.queue("find_blocks", blocks((g1, "short_grass"), (g2, "short_grass")), blocks((FIELD, "farmland")))
+        world.queue("find_blocks", blocks(), blocks((g1, "short_grass"), (g2, "short_grass")),
+                    blocks((FIELD, "farmland")))
 
         def dig_grass(w, *, pos, **_):
             w.blocks.pop(tuple(pos))
@@ -163,18 +169,112 @@ class SurvivalTests(unittest.TestCase):
         self.assertTrue(steps[-1]["result"]["advancement_confirmed"])
 
     def test_plant_grass_without_seed_drop_is_not_completion(self):
-        grass = (2, 64, 0)
-        world = SurvivalWorld(extra={grass: "short_grass"})
+        grass, carved = (2, 64, 0), (-1, 64, 0)
+        world = SurvivalWorld(extra={grass: "short_grass", carved: "carved_pumpkin"})
         world.queue("advancements", progress())
-        world.queue("find_blocks", blocks((grass, "short_grass")))
+        world.queue("find_blocks", blocks((carved, "carved_pumpkin")), blocks((grass, "short_grass")))
         world.queue("get_entities", entities())
 
-        def no_seed(world, *, pos, **_):
-            world.blocks.pop(tuple(pos))
-            return {"dug": "short_grass"}
+        world.queue("dig", cut_grass)
+        self.assert_blocked(world, "plant_seed", "reachable_wheat_seeds", "半径 20 格内最多 32 个候选")
+        world.assert_exhausted()
+        self.assertEqual(world.blocks[carved], "carved_pumpkin")
 
-        world.queue("dig", no_seed)
-        self.assert_blocked(world, "plant_seed", "reachable_wheat_seeds", "半径 32 格内最多 48 个候选")
+    def test_plant_sweeps_once_after_six_cuts_and_once_after_partial_batch(self):
+        grass = dict.fromkeys(((0, 64, -1), (1, 64, -1), (2, 64, -1), (0, 64, 1),
+                               (-1, 64, 0), (-1, 64, -1), (-1, 64, 1)), "short_grass")
+        grass[(-1, 64, 1)] = "tall_grass"
+        world = SurvivalWorld(extra={**grass, FIELD: "farmland"})
+        world.queue("advancements", progress(), progress(PLANT))
+        world.queue("find_blocks", blocks(), blocks(*grass.items()), blocks((FIELD, "farmland")))
+        world.queue("dig", *([cut_grass] * len(grass)))
+        drop_pos = (-0.5, 64, 0.5)
+
+        def drop(id_, item):
+            return {"id": id_, "pos": drop_pos, "type": "item", "name": "item", "item": item}
+
+        def pick_up(w, *, entity_id, rng, **_):
+            self.assertEqual((entity_id, rng), (15, 0.5))
+            w.st["pos"] = list(drop_pos)
+            w.items["wheat_seeds"] = 1
+            return {"pos": list(drop_pos)}
+
+        world.queue("get_entities", entities(drop(14, "stickx1")), entities(drop(15, "minecraft:wheat_seedsx1")))
+        world.queue("move_to", pick_up)
+        world.queue("interact", plant)
+        actions, steps = self.run_skill(world, "plant_seed")
+        self.assertEqual(actions, ["dig"] * 7 + ["move_to", "interact"])
+        self.assertEqual([op for op, _ in world.calls if op in {"dig", "get_entities", "move_to"}],
+                         ["dig"] * 6 + ["get_entities", "dig", "get_entities", "move_to"])
+        digs = [req for op, req in world.calls if op == "dig"]
+        self.assertEqual({tuple(req["pos"]) for req in digs}, set(grass))
+        self.assertTrue(all(req["collect"] is False and req["stop_on"] == ("hurt", "death") for req in digs))
+        self.assertTrue(steps[-1]["result"]["advancement_confirmed"])
+
+    def test_plant_recovers_landing_after_patch_timeout_without_retrying_the_stand(self):
+        cluster = {(x, 64, 0): "short_grass" for x in (8, 9, 10)}
+        grass, field = (-8, 64, 0), (-7, 63, 1)
+        floor = {(x, 63, z): "stone" for x in range(-10, 13) for z in range(-2, 3)}
+        world = SurvivalWorld(extra={**floor, **cluster, grass: "short_grass", field: "farmland"})
+        world.queue("advancements", progress(), progress(PLANT))
+        world.queue("find_blocks", blocks(), blocks((grass, "short_grass"), *cluster.items()),
+                    blocks((field, "farmland")))
+        world.queue("interact", plant)
+        ex, state = world.session()
+
+        def move_timeout(w, *, pos, rng, **_):
+            self.assertEqual(rng, 1)
+            self.assertGreater(pos[0], 0)  # Move toward the dense patch first.
+            w.st.update(pos=[-6.5, 64.8, 0.5], on_ground=False)
+            state.set_status(w.status())  # The monitor last saw the bot mid-jump.
+            raise ApiError("timeout", "ReadTimeout")
+
+        def land(_):
+            world.st.update(pos=[-6.5, 64.0, 0.5], on_ground=True)
+
+        def cut_and_get_seed(w, *, pos, **kw):
+            self.assertTrue(w.st["on_ground"])
+            self.assertEqual(tuple(pos), grass)
+            w.items["wheat_seeds"] = 1
+            return cut_grass(w, pos=pos, **kw)
+
+        world.queue("move_to", move_timeout)
+        world.queue("dig", cut_and_get_seed)
+        with patch("mcagent.skills.field.time.sleep", side_effect=land):
+            steps = drive(make("plant_seed", {}), ex, state)
+        world.assert_exhausted()
+        self.assertEqual(ex.acts, ["move_to", "dig", "interact"])
+        self.assertEqual(steps[0]["error_code"], "timeout")
+        self.assertTrue(steps[-1]["result"]["advancement_confirmed"])
+
+    def test_plant_prefers_uncarved_pumpkin_and_crafts_one_batch_before_scanning_grass(self):
+        pumpkin, carved = (1, 64, 0), (0, 64, -1)
+        world = SurvivalWorld(extra={pumpkin: "pumpkin", carved: "carved_pumpkin", FIELD: "farmland"})
+        world.queue("advancements", progress(), progress(PLANT))
+        world.queue("find_blocks", blocks((carved, "carved_pumpkin"), (pumpkin, "pumpkin")),
+                    blocks((FIELD, "farmland")))
+
+        def harvest(w, *, pos, collect, **_):
+            self.assertEqual(tuple(pos), pumpkin)
+            self.assertTrue(collect)
+            w.items["pumpkin"] = 1
+            return {"dug": w.blocks.pop(tuple(pos)), "gained": {"pumpkin": 1}}
+
+        def craft_seeds(w, *, item, count, **_):
+            self.assertEqual((item, count), ("pumpkin_seeds", 1))
+            w.items["pumpkin"] -= 1
+            w.items[item] = 4
+            return {"crafted": item, "gained": 4, "used_table": False}
+
+        world.queue("dig", harvest)
+        world.queue("craft", craft_seeds)
+        world.queue("interact", plant)
+        actions, steps = self.run_skill(world, "plant_seed")
+        self.assertEqual(actions, ["dig", "craft", "interact"])
+        scan = next(req for op, req in world.calls if op == "find_blocks")
+        self.assertEqual((scan["types"], scan["radius"]), (["carved_pumpkin", "pumpkin"], 16))
+        self.assertEqual(steps[-1]["result"], {"crop": "pumpkin_stem", "advancement_confirmed": True})
+        self.assertEqual(world.items["pumpkin_seeds"], 3)
 
     def test_plant_success_receipt_without_crop_fails(self):
         world = self.plant_world()
