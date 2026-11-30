@@ -23,6 +23,53 @@ if TYPE_CHECKING:
     from .policy import CampaignPlanner, PlanDecision
     from .strategy import StrategyOrchestrator
 
+_SHORT_RULE_COOLDOWN_S = 10.0
+
+
+def _unblocked_registry(planner: "CampaignPlanner") -> dict[str, type[Skill]]:
+    return {
+        name: cls for name, cls in planner.registry.items()
+        if planner.rules.environment_block(cls.goal) is None
+    }
+
+
+def _skill_menu_registry(
+    planner: "CampaignPlanner", state: State, *, async_fallback: bool = False,
+) -> dict[str, type[Skill]]:
+    from .goals import check_item_expr, normalize_goal_ids
+    from .starter_skills import total_cobble, total_logs, total_planks
+
+    registry = _unblocked_registry(planner)
+    ranked = planner.rules._rank(state) if planner.target_goal else ()
+    if not async_fallback and not ranked:
+        return registry
+
+    wanted: set[str] = set()
+    if ranked:
+        top = ranked[0].step_goal
+        wanted.add(top.skill)
+        wanted.update(
+            planner.rules.ledger_map[gid].skill
+            for gid in normalize_goal_ids(planner.target_goal)
+            if gid in planner.rules.ledger_map
+        )
+        wanted.update(skill for expr, skill, _ in top.gather_fallbacks if not check_item_expr(state, expr))
+
+    for name, saturated in (
+        ("gather_wood", total_logs(state) * 4 + total_planks(state) >= 64),
+        ("mine_stone", total_cobble(state) >= 48),
+    ):
+        if not saturated or name in wanted or name not in registry:
+            continue
+        if async_fallback:
+            del registry[name]
+        else:
+            # 旧同步模式保留最后一个可选项。
+            candidate = {n: cls for n, cls in registry.items() if n != name}
+            if skill_choice.has_ready_skill(state, candidate, planner.min_verified):
+                registry = candidate
+    return registry
+
 
 def clone_state_for_worker(state: State) -> State:
     """为后台预取线程复制一份只读世界状态快照，避免与主线程技能步并发读写竞争。"""
@@ -145,11 +192,18 @@ def dispatch_async_objective(
     )
 
 
-def dispatch_async_skill_fallback(orch: "StrategyOrchestrator", state: State, recent_failures: list[str]) -> bool:
+def dispatch_async_skill_fallback(
+    orch: "StrategyOrchestrator", state: State, recent_failures: list[str], *, base_dec: "PlanDecision",
+) -> bool:
     from .policy import build_state_summary
 
     p = orch.planner
     if orch.scheduler is None or p.llm is None:
+        return False
+    if base_dec.stop_episode or base_dec.skill is not None or orch.scheduler.has_pending():
+        return False
+    remaining = base_dec.cooldown_remaining_s
+    if base_dec.cooldown_blocked and remaining is not None and remaining <= _SHORT_RULE_COOLDOWN_S:
         return False
     # 防止无目标/战术全阻时高频狂烧 Token：遵守最小间隔并在连续无效选择时指数退避（20s->40s->80s->160s->240s）
     now = orch.clock()
@@ -160,15 +214,12 @@ def dispatch_async_skill_fallback(orch: "StrategyOrchestrator", state: State, re
         cooldown = min(240.0, base_iv * (2 ** min(fb_fails, 4)))
         if (now - float(last_fb)) < cooldown:
             return False
-    ready_registry = {
-        name: cls for name, cls in p.registry.items()
-        if p.rules.environment_block(cls.goal) is None
-    }
+    ready_registry = _skill_menu_registry(p, state, async_fallback=True)
     if not skill_choice.has_ready_skill(state, ready_registry, p.min_verified):
         return False
     orch.scheduler.config = state.config
     state_snap = clone_state_for_worker(state)
-    summary = build_state_summary(state_snap)
+    summary = build_state_summary(state_snap, goal_hint=p.rules.current_goal_hint(state_snap))
     fail_str = "\n".join(f"- {x}" for x in recent_failures[-5:])
     timeout_budget = max(0.05, float(state.config.model_timeout_s))
     llm_client = p.llm
@@ -183,7 +234,7 @@ def dispatch_async_skill_fallback(orch: "StrategyOrchestrator", state: State, re
             chosen, errors, used = skill_choice.choose(
                 llm_client, summary, state_snap, recent_failures=fail_str,
                 registry=ready_registry, min_verified=p.min_verified,
-                attempts=2, thinking=False, total_timeout=timeout_budget, usage_out=usage,
+                attempts=1, thinking=False, total_timeout=timeout_budget, usage_out=usage,
             )
         except LLMError as exc:
             errors = [f"LLMError: {exc}"]
@@ -297,10 +348,7 @@ def poll_async_scheduler(orch: "StrategyOrchestrator", state: State, now: float)
         c_tok = int(usage.get("completion_tokens", 0))
         dt_ms = float(payload.get("ms") or polled.get("elapsed_ms") or 0.0)
         choice_obj = payload.get("choice")
-        ready_registry = {
-            name: cls for name, cls in p.registry.items()
-            if p.rules.environment_block(cls.goal) is None
-        }
+        ready_registry = _unblocked_registry(p)
         chosen_skill: Optional[Skill] = None
         errs: list[str] = list(payload.get("errors") or [])
         if isinstance(choice_obj, dict):
@@ -341,9 +389,7 @@ def poll_async_scheduler(orch: "StrategyOrchestrator", state: State, now: float)
 
 def select_legacy_skill_llm(planner: "CampaignPlanner", state: State, recent_failures: list[str]) -> "PlanDecision":
     """`--strategy rule --llm` 保留原有同步技能菜单路径。"""
-    from .goals import check_item_expr, normalize_goal_ids
     from .policy import PlanDecision, build_state_summary
-    from .starter_skills import total_cobble, total_logs, total_planks
 
     if planner.llm is None or state.in_safe_mode:
         dec = planner.rules.choose(state)
@@ -358,48 +404,7 @@ def select_legacy_skill_llm(planner: "CampaignPlanner", state: State, recent_fai
         return PlanDecision(
             None, "idle", f"聚焦目标 {planner.target_goal} 已触及本轮止损，结束无效循环", stop_episode=True,
         )
-    ready_registry = {
-        name: cls for name, cls in planner.registry.items()
-        if planner.rules.environment_block(cls.goal) is None
-    }
-    if planner.target_goal:
-        ranked = planner.rules._rank(state)
-        if ranked:
-            top_g = ranked[0].step_goal
-            explicit_target_skills = {
-                planner.rules.ledger_map[gid].skill
-                for gid in normalize_goal_ids(planner.target_goal)
-                if gid in planner.rules.ledger_map
-            }
-            wants_wood = (
-                "gather_wood" in explicit_target_skills
-                or top_g.skill == "gather_wood"
-                or any(
-                    fb_s == "gather_wood" and not check_item_expr(state, expr)
-                    for expr, fb_s, _ in top_g.gather_fallbacks
-                )
-            )
-            wants_stone = (
-                "mine_stone" in explicit_target_skills
-                or top_g.skill == "mine_stone"
-                or any(
-                    fb_s == "mine_stone" and not check_item_expr(state, expr)
-                    for expr, fb_s, _ in top_g.gather_fallbacks
-                )
-            )
-            saturated_skills: list[str] = []
-            if not wants_wood and (total_logs(state) * 4 + total_planks(state)) >= 64:
-                saturated_skills.append("gather_wood")
-            if not wants_stone and total_cobble(state) >= 48:
-                saturated_skills.append("mine_stone")
-            for skill_name in saturated_skills:
-                if skill_name in ready_registry:
-                    candidate_registry = {
-                        name: cls for name, cls in ready_registry.items()
-                        if name != skill_name
-                    }
-                    if skill_choice.has_ready_skill(state, candidate_registry, planner.min_verified):
-                        ready_registry = candidate_registry
+    ready_registry = _skill_menu_registry(planner, state)
     if not skill_choice.has_ready_skill(state, ready_registry, planner.min_verified):
         dec = planner.rules.choose(state)
         planner._last_selected_goal_id = planner.rules._last_selected_goal_id

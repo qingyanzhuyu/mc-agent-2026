@@ -96,6 +96,8 @@ class PlanDecision:
     cooldown_blocked: bool = False
     blocked_goal_id: Optional[str] = None
     safety_escape: bool = False
+    cooldown_remaining_s: Optional[float] = None
+    routine_fallback: bool = False
 
 
 def _needs_surface_food(food: float, hp: float) -> bool:
@@ -867,30 +869,32 @@ class RulePlanner:
             state, f"candidate:{inst.goal}", _material_plan(inst, state),
         )
 
-    def _diagnose_skill(self, name: str, args: Optional[dict], state: State) -> tuple[Optional[Skill], str, bool]:
-        """检查单个技能在当拍是否可启动，返回 `(实例或 None, 失败原因, 是否仅因冷却受阻)`。"""
+    def _diagnose_skill(self, name: str, args: Optional[dict], state: State) -> tuple[Optional[Skill], str, Optional[float]]:
+        """检查单个技能，只有失败冷却是唯一阻塞时才返回剩余秒数。"""
         cls = self.registry.get(name)
         if cls is None:
-            return None, f"技能 {name!r} 未在 REGISTRY 注册", False
+            return None, f"技能 {name!r} 未在 REGISTRY 注册", None
         if not skill_choice.meets_verification(cls, self.min_verified):
-            return None, f"技能 {name} 验证等级为 {cls.verified}，低于要求 {self.min_verified}", False
+            return None, f"技能 {name} 验证等级为 {cls.verified}，低于要求 {self.min_verified}", None
         blk = cls.blocked(state)
         if blk:
-            return None, f"技能 {name} 前置受阻（{blk}）", False
+            return None, f"技能 {name} 前置受阻（{blk}）", None
         bound, arg_errs = bind_args(cls, args or {})
         if arg_errs:
-            return None, f"技能 {name} 参数非法（{' | '.join(arg_errs)}）", False
+            return None, f"技能 {name} 参数非法（{' | '.join(arg_errs)}）", None
         inst = cls(**bound)
         env_blk = self.environment_block(inst.goal)
         if env_blk is not None:
-            return None, f"技能目标 {inst.goal} 被环境挂起（{env_blk}）", False
+            return None, f"技能目标 {inst.goal} 被环境挂起（{env_blk}）", None
         if not inst.can_start(state):
-            return None, f"技能 {name}({bound}) 当前不可启动（can_start=False）", False
+            return None, f"技能 {name}({bound}) 当前不可启动（can_start=False）", None
         if not self._materials_ready(inst, state):
-            return None, f"技能 {name} 的物资被预留、数量不足或库存待刷新", False
-        if inst.goal not in self._recovery_cooldown_keys and inst.is_cooling():
-            return None, f"技能 {name}（{inst.goal}）处于失败冷却期", True
-        return inst, "", False
+            return None, f"技能 {name} 的物资被预留、数量不足或库存待刷新", None
+        if inst.goal not in self._recovery_cooldown_keys:
+            remaining = skill_base._COOLDOWN.get(inst._fail_key(), 0.0) - time.time()
+            if remaining > 0.0:
+                return None, f"技能 {name}（{inst.goal}）处于失败冷却期", remaining
+        return inst, "", None
 
     def _recover_blocked_skill_prereq(
         self,
@@ -1057,31 +1061,31 @@ class RulePlanner:
                 if rem_inst is not None:
                     self._last_selected_goal_id = g.id
                     return rem_inst, rem_why
-                inst, why_not, cooling_only = self._diagnose_skill(g.skill, eff_args, state)
+                inst, why_not, remaining = self._diagnose_skill(g.skill, eff_args, state)
                 if inst is not None:
                     self._last_selected_goal_id = g.id
                     return inst, f"推进目标 {g.id}（{g.title}）"
-                if not cooling_only:
+                if remaining is None:
                     rec_inst, rec_why = self._recover_blocked_skill_prereq(g.skill, state)
                     if rec_inst is not None:
                         return rec_inst, rec_why
                 reasons.append(f"{g.id}: {why_not}")
-                if cooling_only and cooling_step_id is None:
+                if remaining is not None and cooling_step_id is None:
                     cooling_step_id = g.id
             if not ready or g.gather_when_blocked:
                 matched_fb = False
                 for req_expr, fb_skill, fb_args in _supplies(g, state):
                     matched_fb = True
-                    inst, why_not, cooling_only = self._diagnose_skill(fb_skill, fb_args, state)
+                    inst, why_not, remaining = self._diagnose_skill(fb_skill, fb_args, state)
                     if inst is not None:
                         self._last_selected_goal_id = g.id
                         return inst, f"为目标 {g.id} 补齐前置材料（{req_expr}）"
-                    if not cooling_only:
+                    if remaining is None:
                         rec_inst, rec_why = self._recover_blocked_skill_prereq(fb_skill, state)
                         if rec_inst is not None:
                             return rec_inst, rec_why
                     reasons.append(f"{g.id}({req_expr}): {why_not}")
-                    if cooling_only and cooling_step_id is None:
+                    if remaining is not None and cooling_step_id is None:
                         cooling_step_id = g.id
                 if not ready and not matched_fb:
                     unmet = [expr for expr in g.prereq_items if not check_item_expr(state, expr)]
@@ -1559,7 +1563,7 @@ class RulePlanner:
         )
 
     def current_goal_hint(self, state: State) -> str:
-        """返回当前最高性价比目标步的一行指引与缺口诊断（仅供旧 `--llm` 技能级模式兼容使用）。"""
+        """返回当前最高性价比目标步的一行指引与缺口诊断，供技能级模型选择使用。"""
         ranked = self._rank(state)
         if not ranked:
             return ""
@@ -1713,7 +1717,7 @@ class RulePlanner:
         scout_radius: int,
         survey_reason: str,
         scout_reason: str,
-    ) -> tuple[Optional[Skill], str, bool]:
+    ) -> tuple[Optional[Skill], str, Optional[float]]:
         """兜底防空转：优先在 scout_island 之前交替派发 survey_island(sectors=2, radius=32)。"""
         raw_dim = str((state.st or {}).get("dimension") or "overworld").removeprefix("minecraft:").strip().lower()
         survey_dim = raw_dim if raw_dim in ("overworld", "the_nether", "the_end") else "overworld"
@@ -1732,7 +1736,7 @@ class RulePlanner:
                 cur_y = None
         if (shelter := shelter_at_stance(state, st_snap)) is not None:
             decision = self._choose_shelter_work(state, st_snap, shelter)
-            return decision.skill, decision.reason, False
+            return decision.skill, decision.reason, None
         # 弱装或危险时禁止定向任务冷却兜底改去夜间探图。
         if survey_dim == "overworld" and (cur_y is None or cur_y >= 50.0) and is_night_shelter_window(st_snap):
             reason = _night_shelter_reason(state)
@@ -1740,12 +1744,12 @@ class RulePlanner:
                 ns, _, cooling = self._diagnose_skill("night_shelter", {}, state)
                 return ns, f"夜间禁止地表盲探图 ({reason})", cooling
             if not safe_for_night_work(state, st_snap, clear_dist=12.0):
-                return None, "", False
+                return None, "", None
         # 主世界地下（Y<58）直接派发 scout_island 挖阶梯出坑，禁止浪费数百秒跑水平 survey_island 扫块
         if survey_dim == "overworld" and cur_y is not None and cur_y < 58.0:
             sc_inst, _, sc_cool = self._diagnose_skill("scout_island", {"radius": scout_radius}, state)
             if sc_inst is not None:
-                return sc_inst, scout_reason, False
+                return sc_inst, scout_reason, None
             return None, "", sc_cool
 
         prefer_survey = (self._fallback_explore_turn % 2) == 0
@@ -1754,14 +1758,15 @@ class RulePlanner:
             if prefer_survey
             else (("scout_island", {"radius": scout_radius}, scout_reason), ("survey_island", survey_args, survey_reason))
         )
-        any_cooling = False
+        shortest_cooldown = None
         for name, args, reason in order:
-            inst, _, cooling = self._diagnose_skill(name, args, state)
-            any_cooling = any_cooling or cooling
+            inst, _, remaining = self._diagnose_skill(name, args, state)
             if inst is not None:
                 self._fallback_explore_turn += 1
-                return inst, reason, False
-        return None, "", any_cooling
+                return inst, reason, None
+            if remaining is not None:
+                shortest_cooldown = min(shortest_cooldown or remaining, remaining)
+        return None, "", shortest_cooldown
 
     def choose(self, state: State) -> PlanDecision:
         self._last_selected_goal_id = None
@@ -1774,6 +1779,7 @@ class RulePlanner:
         ranked = self._rank(state)
         if ranked:
             cooling_goal_id: Optional[str] = None
+            shortest_cooldown = None
             for step in ranked:
                 g = step.step_goal
                 ready = all(check_item_expr(state, expr) for expr in g.prereq_items)
@@ -1782,20 +1788,22 @@ class RulePlanner:
                     if rem_inst is not None:
                         self._last_selected_goal_id = g.id
                         return PlanDecision(rem_inst, "rule", rem_why)
-                    inst, _, cooling_only = self._diagnose_skill(g.skill, eff_args, state)
+                    inst, _, remaining = self._diagnose_skill(g.skill, eff_args, state)
                     if inst is not None:
                         self._last_selected_goal_id = g.id
                         return PlanDecision(inst, "rule", f"推进目标 {g.id}（{g.title}）")
-                    if cooling_only and cooling_goal_id is None:
-                        cooling_goal_id = g.id
+                    if remaining is not None:
+                        cooling_goal_id = cooling_goal_id or g.id
+                        shortest_cooldown = min(shortest_cooldown or remaining, remaining)
                 if not ready or g.gather_when_blocked:
                     for req_expr, fb_skill, fb_args in _supplies(g, state):
-                        inst, _, cooling_only = self._diagnose_skill(fb_skill, fb_args, state)
+                        inst, _, remaining = self._diagnose_skill(fb_skill, fb_args, state)
                         if inst is not None:
                             self._last_selected_goal_id = g.id
                             return PlanDecision(inst, "rule", f"为目标 {g.id} 补齐前置材料（{req_expr}）")
-                        if cooling_only and cooling_goal_id is None:
-                            cooling_goal_id = g.id
+                        if remaining is not None:
+                            cooling_goal_id = cooling_goal_id or g.id
+                            shortest_cooldown = min(shortest_cooldown or remaining, remaining)
 
             # 其他可执行目标已先尝试；冷却时只有确实有环境挂起的目标才值得外迁。
             env_goal_id = None
@@ -1814,6 +1822,7 @@ class RulePlanner:
                     return PlanDecision(
                         None, "idle", f"目标 {cooling_goal_id} 处于失败冷却期",
                         cooldown_blocked=True, blocked_goal_id=cooling_goal_id,
+                        cooldown_remaining_s=shortest_cooldown,
                     )
 
             sc_radius = 32 if best_pickaxe(state) not in STONE_OR_BETTER_PICKS else 36
@@ -1827,13 +1836,17 @@ class RulePlanner:
                 return PlanDecision(
                     fb_skill, "rule", fb_reason,
                     environment_recovery=env_goal_id is not None and fb_skill.name in ("scout_island", "survey_island"),
+                    routine_fallback=env_goal_id is None and fb_skill.name in ("scout_island", "survey_island"),
                 )
+            if fb_cooling is not None:
+                shortest_cooldown = min(shortest_cooldown or fb_cooling, fb_cooling)
             return PlanDecision(
                 None,
                 "idle",
                 f"目标 {ranked[0].step_goal.id} 无符合 verified={self.min_verified} 且可启动的技能",
-                cooldown_blocked=(cooling_goal_id is not None or fb_cooling),
+                cooldown_blocked=shortest_cooldown is not None,
                 blocked_goal_id=cooling_goal_id or env_goal_id or ranked[0].step_goal.id,
+                cooldown_remaining_s=shortest_cooldown,
             )
 
         if self.target_goal:
@@ -1856,12 +1869,12 @@ class RulePlanner:
         if total_logs(state) * 4 + total_planks(state) < 8:
             gw = self._try_make("gather_wood", {"count": 3}, state)
             if gw is not None:
-                return PlanDecision(gw, "rule", "维持木料安全库存")
+                return PlanDecision(gw, "rule", "维持木料安全库存", routine_fallback=True)
 
         if total_cobble(state) < 16:
             ms = self._try_make("mine_stone", {"count": 8}, state)
             if ms is not None:
-                return PlanDecision(ms, "rule", "维持圆石垫块与建造库存")
+                return PlanDecision(ms, "rule", "维持圆石垫块与建造库存", routine_fallback=True)
 
         fb_skill, fb_reason, fb_cooling = self._choose_explore_fallback(
             state,
@@ -1870,12 +1883,15 @@ class RulePlanner:
             scout_reason="基础石器齐备，持续扫描岛屿结构与矿脉",
         )
         if fb_skill is not None:
-            return PlanDecision(fb_skill, "rule", fb_reason)
+            return PlanDecision(
+                fb_skill, "rule", fb_reason, routine_fallback=fb_skill.name in ("scout_island", "survey_island"),
+            )
         return PlanDecision(
             None,
             "idle",
             f"无符合 verified={self.min_verified} 且可启动的兜底技能",
-            cooldown_blocked=fb_cooling,
+            cooldown_blocked=fb_cooling is not None,
+            cooldown_remaining_s=fb_cooling,
         )
 
 
