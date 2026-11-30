@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING, Callable, Generator, Iterator, Optional, Seque
 
 from ..client import ApiError
 from ..runtime import Fatal, Replan
+from . import nav_control
 from .base import failure, rec
 from .furnace_lease import has_active_furnace_lease
 from .items import (
@@ -383,8 +384,19 @@ def _is_preemption(e: BaseException) -> bool:
     return code in ("replan", "interrupted") or "抢占" in str(e)
 
 
-def _step_recover(ex: "Executor", target_pos: list[float]) -> Iterator[dict]:
-    """执行一次脱困移动并按单步单动作契约 yield，仅吞掉已知寻路失败码。"""
+def _step_recover(ex: "Executor", state: "State", target_pos: list[float], *,
+                  protect: nav_control.Protect = None, sneak: bool = False,
+                  unstick_on_stall: bool = True) -> Iterator[dict]:
+    """Try guarded direct movement before the existing one-shot pathfinder."""
+    if state.st.get("in_water") or state.st.get("submerged"):
+        if (yield from nav_control.control_shore_climb(
+            ex, state, tuple(map(math.floor, target_pos)), protected_fn=protect,
+        )):
+            return
+    elif (yield from nav_control.control_step_to(ex, state, target_pos, sneak=sneak, protected_fn=protect)):
+        return
+    if state.st.get("alive") is False:
+        return
     try:
         res = ex.move_to(pos=target_pos, rng=0.5, timeout=20.0, retries=0)
         yield rec("move_to_recover", res, pos=target_pos)
@@ -394,6 +406,8 @@ def _step_recover(ex: "Executor", target_pos: list[float]) -> Iterator[dict]:
         code, _ = failure(e)
         if code in NAV_FAIL_CODES or code == "timeout":
             yield rec("move_to_recover", pos=target_pos, error_code=code)
+            if code == "stalled" and unstick_on_stall:
+                yield from nav_control.control_unstick(ex, state, target_pos, protected_fn=protect)
         else:
             raise
 
@@ -444,7 +458,8 @@ def sneak_bridge(ex: "Executor", state: "State", blocks: Sequence[Pos],
             if idx > 0 and math.dist(cur, center) > PLACE_REACH:
                 prev = blocks[idx - 1]
                 edge = [prev[0] + 0.5, prev[1] + 1, prev[2] + 0.5]
-                yield rec("move_to_bridge", ex.move_to(pos=edge, rng=1, timeout=20.0, retries=0), pos=edge)
+                if not (yield from nav_control.control_step_to(ex, state, edge, sneak=True)):
+                    yield rec("move_to_bridge", ex.move_to(pos=edge, rng=1, timeout=20.0, retries=0), pos=edge)
                 ex.posture(sneak=True)
             state.refresh_inventory(ex.client)
             block = pick_placeable(state, item)
@@ -468,7 +483,8 @@ def step_up_1x2(ex: "Executor", state: "State", blocks: Sequence[Pos],
         cur = _fresh_pos(ex, state)
         if block_overlaps_player(cur, pos) and last is not None:
             top = [last[0] + 0.5, last[1] + 1, last[2] + 0.5]
-            yield rec("step_up_to", ex.move_to(pos=top, rng=0.4, timeout=20.0, retries=0), pos=top)
+            if not (yield from nav_control.control_step_to(ex, state, top)):
+                yield rec("step_up_to", ex.move_to(pos=top, rng=0.4, timeout=20.0, retries=0), pos=top)
         if block_name(ex, pos) in AIR:
             state.refresh_inventory(ex.client)
             block = pick_placeable(state, item)
@@ -485,10 +501,26 @@ def recover_move(
     *,
     protected_fn: Optional[Callable[[Pos], bool]] = None,
     min_displacement: float = 0.8,
+    stalled: bool = False,
 ) -> Iterator[dict]:
     """L2 战术兜底：move_to 被拒或卡死后，就地观察并按四种战术逐级尝试脱困。"""
     start_pos = list(_fresh_pos(ex, state))
-    fx, fy, fz = math.floor(start_pos[0]), math.floor(start_pos[1]), math.floor(start_pos[2])
+    cur = start_pos
+    protect = None if protected_fn is None else lambda cell: _is_protected(protected_fn, cell)
+    unstick_attempted = (
+        nav_control.available(ex)
+        and (stalled or state.st.get("on_ground") in (False, 0))
+        and not (state.st.get("in_water") or state.st.get("submerged") or state.st.get("in_lava"))
+    )
+    if unstick_attempted:
+        freed = yield from nav_control.control_unstick(ex, state, dest, protected_fn=protect)
+        cur = _fresh_pos(ex, state)
+        if state.st.get("alive") is False or (freed and math.dist(cur, start_pos) >= min_displacement):
+            return
+    fx, fy, fz = map(math.floor, cur)
+
+    def _step(target: list[float], *, sneak: bool = False) -> Iterator[dict]:
+        return _step_recover(ex, state, target, protect=protect, sneak=sneak, unstick_on_stall=not unstick_attempted)
 
     def _moved_enough() -> bool:
         cur = _fresh_pos(ex, state)
@@ -520,7 +552,7 @@ def recover_move(
                 return
 
     # Step 2: 按目标方向对水平四方向排序
-    dirs = _order_directions(start_pos, dest)
+    dirs = _order_directions(cur, dest)
 
     # Step 3 (tactic a): 迈向无障碍的相邻格 (水平/上一格/下一格)
     tactic_a_attempted = False
@@ -541,7 +573,7 @@ def recover_move(
                 continue
 
             tactic_a_attempted = True
-            yield from _step_recover(ex, [nx + 0.5, float(ny), nz + 0.5])
+            yield from _step([nx + 0.5, float(ny), nz + 0.5])
             if _moved_enough():
                 return
             break
@@ -593,7 +625,7 @@ def recover_move(
                 and is_clear_space(_read_block(ex, [nx, fy + 1, nz]))
                 and is_safe_solid_floor(_read_block(ex, [nx, fy - 1, nz]))
             ):
-                yield from _step_recover(ex, [nx + 0.5, float(fy), nz + 0.5])
+                yield from _step([nx + 0.5, float(fy), nz + 0.5])
                 if _moved_enough():
                     return
         break
@@ -680,7 +712,7 @@ def recover_move(
                     break
 
                 # step_up_1x2 停在相邻柱顶 [ax+0.5, fy+1, az+0.5]，必须再迈上目标高台顶面再检查位移
-                yield from _step_recover(ex, [nx + 0.5, float(fy + 2), nz + 0.5])
+                yield from _step([nx + 0.5, float(fy + 2), nz + 0.5])
                 if _moved_enough():
                     return
                 break
@@ -731,7 +763,7 @@ def recover_move(
                             break
 
                         # 搭完桥后跨过桥面踏上安全陆地，再判定位移是否脱困
-                        yield from _step_recover(ex, [cx + 0.5, float(fy), cz + 0.5])
+                        yield from _step([cx + 0.5, float(fy), cz + 0.5], sneak=True)
                         if _moved_enough():
                             return
                     break

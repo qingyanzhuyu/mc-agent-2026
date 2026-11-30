@@ -1551,6 +1551,10 @@ class TriggerTotemSafelyTests(_WaveCTestBase):
 
         def _on_control(w: WaveCWorld, **keys):
             nonlocal poll_phase
+            if keys.get("wait") is False:
+                return {"released": True}
+            if keys.get("jump"):  # Stair pulse, not the plunge off the finished pillar.
+                return {"pos": list(w.st["pos"]), "moved": 0}
             armed_snapshots.append(state.is_totem_trigger_armed())
             # Stepping off pillar top (0, 89, -1) into mid-air over (1, *, -1)
             w.st["pos"] = [1.5, 82.0, -0.5]
@@ -1618,6 +1622,10 @@ class TriggerTotemSafelyTests(_WaveCTestBase):
         ex, state = world.session()
 
         def _on_control(w: WaveCWorld, **keys):
+            if keys.get("wait") is False:
+                return {"released": True}
+            if keys.get("jump"):
+                return {"pos": list(w.st["pos"]), "moved": 0}
             w.st["pos"] = [1.5, 64.0, 0.5]
             w.st["on_ground"] = True
             w.offhand = None

@@ -974,8 +974,8 @@ class NavMoveTimeoutRetryTests(unittest.TestCase):
             blocks={(0, 63, 0): "dirt", (1, 63, 0): "dirt"},
         )
         world1.move_to_error = ApiError("timeout", "simulated timeout")
-        ex1, _ = world1.session()
-        steps1 = drive(_step_recover(ex1, [1.5, 64.0, 0.5]), ex1)
+        ex1, state1 = world1.session()
+        steps1 = drive(_step_recover(ex1, state1, [1.5, 64.0, 0.5]), ex1)
         self.assertEqual(len(steps1), 1)
         self.assertEqual(steps1[0]["op"], "move_to_recover")
         self.assertEqual(steps1[0]["error_code"], "timeout")
@@ -1004,9 +1004,9 @@ class NavMoveTimeoutRetryTests(unittest.TestCase):
                     blocks={(0, 63, 0): "dirt", (1, 63, 0): "dirt"},
                 )
                 world1.move_to_error = err1
-                ex1, _ = world1.session()
+                ex1, state1 = world1.session()
                 with self.assertRaisesRegex(Replan, "安全层抢占"):
-                    drive(_step_recover(ex1, [1.5, 64.0, 0.5]), ex1)
+                    drive(_step_recover(ex1, state1, [1.5, 64.0, 0.5]), ex1)
 
                 err2 = Replan("动作被安全层抢占")
                 err2.__cause__ = ApiError(cause_code, f"simulated {cause_code}")
@@ -1025,9 +1025,9 @@ class NavMoveTimeoutRetryTests(unittest.TestCase):
             blocks={(0, 63, 0): "dirt", (1, 63, 0): "dirt"},
         )
         world3.move_to_error = ApiError("interrupted", "动作被安全监控层抢占")
-        ex3, _ = world3.session()
+        ex3, state3 = world3.session()
         with self.assertRaises((ApiError, Replan)) as ctx:
-            drive(_step_recover(ex3, [1.5, 64.0, 0.5]), ex3)
+            drive(_step_recover(ex3, state3, [1.5, 64.0, 0.5]), ex3)
         exc = ctx.exception
         self.assertTrue(
             getattr(exc, "code", None) == "interrupted"

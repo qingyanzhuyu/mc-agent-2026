@@ -13,6 +13,7 @@ from mcagent.runtime import State
 from mcagent.skills import REGISTRY, bind_args, contract_errors, make, rec
 from mcagent.skills.base import _COOLDOWN
 from mcagent.skills.safety_escape import EmergencyEscape
+from mcagent.skills.scripted_world import ScriptedWorld
 from mcagent.skills.testing import GridWorld, drive
 from mcagent.skills.world_memo import WorldResourceMemo, reset_all_world_memos
 
@@ -460,6 +461,7 @@ class EmergencyEscapeSkillTests(unittest.TestCase):
         with patch("mcagent.skills.safety_escape._resolve_escape_hazard_step", return_value=None):
             # 1) surface: 上浮 +2y
             w_surface = GridWorld(pos=(1.5, 60.0, 2.5))
+            w_surface.st.update(in_water=True, submerged=True)
             ex, state = w_surface.session()
             ret, steps = _drive_skill_result(make("emergency_escape", {"intent": "surface"}), ex, state)
             self.assertTrue(ret)
@@ -475,13 +477,15 @@ class EmergencyEscapeSkillTests(unittest.TestCase):
             self.assertEqual(steps[0]["intent"], "douse")
             self.assertIn(("use_item", {"item": "water_bucket", "target": None}), w_douse_bucket.calls)
 
-            # 2b) douse 无水桶: 横向移动 +2x
-            w_douse_move = GridWorld(pos=(1.5, 64.0, 2.5))
+            # 无水桶时，只往观察到的水源撤退。
+            w_douse_move = ScriptedWorld(pos=(1.5, 64.0, 2.5))
+            w_douse_move.st["on_fire"] = True
+            w_douse_move.queue("find_blocks", {"blocks": [{"pos": [1, 64, 5]}]})
             ex, state = w_douse_move.session()
             ret, steps = _drive_skill_result(make("emergency_escape", {"intent": "douse"}), ex, state)
             self.assertTrue(ret)
             self.assertEqual([s["op"] for s in steps], ["move_to"])
-            self.assertEqual(w_douse_move.st["pos"], [3.5, 64.0, 2.5])
+            self.assertEqual(w_douse_move.st["pos"], [1.0, 64.0, 5.0])
 
             # 3) flee: 远离 nearest_hostile 8.0 格
             w_flee = GridWorld(pos=(10.0, 64.0, 10.0))

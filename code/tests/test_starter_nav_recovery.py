@@ -381,7 +381,7 @@ class StalledNavRecoveryIntegrationTests(unittest.TestCase):
 
         recovery_invocations = 0
 
-        def dummy_recover(ex_in, state_in, dest=None, *, protected_fn=None, min_displacement=0.8):
+        def dummy_recover(ex_in, state_in, dest=None, *, protected_fn=None, min_displacement=0.8, stalled=False):
             nonlocal recovery_invocations
             recovery_invocations += 1
             pos = [1.5, 64.0, 0.5]
@@ -407,7 +407,7 @@ class StalledNavRecoveryIntegrationTests(unittest.TestCase):
         )
         ex, state = world.session()
 
-        def dummy_recover_stuck(ex_in, state_in, dest=None, *, protected_fn=None, min_displacement=0.8):
+        def dummy_recover_stuck(ex_in, state_in, dest=None, *, protected_fn=None, min_displacement=0.8, stalled=False):
             pos = [0.6, 64.0, 0.5]
             yield rec("move_to_recover", ex_in.move_to(pos=pos, rng=0.5), pos=pos)
 
@@ -576,7 +576,7 @@ class ScoutIslandL2PrimitivesRecoveryTests(unittest.TestCase):
 
         recovery_calls = 0
 
-        def dummy_recover_stuck(ex_in, state_in, dest=None, *, protected_fn=None, min_displacement=0.8):
+        def dummy_recover_stuck(ex_in, state_in, dest=None, *, protected_fn=None, min_displacement=0.8, stalled=False):
             nonlocal recovery_calls
             recovery_calls += 1
             pos = [0.6, 64.0, 0.5]
@@ -605,7 +605,7 @@ class ScoutIslandL2PrimitivesRecoveryTests(unittest.TestCase):
         )
         ex, state = world.session()
 
-        def recover_with_breach(ex_in, state_in, dest=None, *, protected_fn=None, min_displacement=0.8):
+        def recover_with_breach(ex_in, state_in, dest=None, *, protected_fn=None, min_displacement=0.8, stalled=False):
             self.assertIsNotNone(protected_fn)
             yield from nav.breach_1x2(ex_in, state_in, [(1, 65, 0), (1, 64, 0)])
             pos = [1.5, 64.0, 0.5]
@@ -634,7 +634,7 @@ class ScoutIslandL2PrimitivesRecoveryTests(unittest.TestCase):
         )
         ex, state = world.session()
 
-        def recover_with_step_up(ex_in, state_in, dest=None, *, protected_fn=None, min_displacement=0.8):
+        def recover_with_step_up(ex_in, state_in, dest=None, *, protected_fn=None, min_displacement=0.8, stalled=False):
             self.assertIsNotNone(protected_fn)
             yield from nav.step_up_1x2(ex_in, state_in, [[1, 64, 0], [0, 65, 0]])
 
@@ -661,7 +661,7 @@ class ScoutIslandL2PrimitivesRecoveryTests(unittest.TestCase):
         )
         ex, state = world.session()
 
-        def recover_with_bridge(ex_in, state_in, dest=None, *, protected_fn=None, min_displacement=0.8):
+        def recover_with_bridge(ex_in, state_in, dest=None, *, protected_fn=None, min_displacement=0.8, stalled=False):
             self.assertIsNotNone(protected_fn)
             yield from nav.sneak_bridge(ex_in, state_in, [[1, 63, 0], [2, 63, 0]])
             pos = [2.5, 64.0, 0.5]
@@ -678,7 +678,7 @@ class ScoutIslandL2PrimitivesRecoveryTests(unittest.TestCase):
         world = NavRecoverySkillWorld(pos=(0.5, 64.0, 0.5), blocks={})
         ex, state = world.session()
 
-        def recover_from_empty(ex_in, state_in, dest=None, *, protected_fn=None, min_displacement=0.8):
+        def recover_from_empty(ex_in, state_in, dest=None, *, protected_fn=None, min_displacement=0.8, stalled=False):
             pos = [2.0, 64.0, 0.5]
             yield rec("move_to_recover", ex_in.move_to(pos=pos, rng=0.5), pos=pos)
 
@@ -692,7 +692,7 @@ class ScoutIslandL2PrimitivesRecoveryTests(unittest.TestCase):
         world = NavRecoverySkillWorld(pos=(0.5, 64.0, 0.5), blocks={})
         ex, state = world.session()
 
-        def recover_fail(ex_in, state_in, dest=None, *, protected_fn=None, min_displacement=0.8):
+        def recover_fail(ex_in, state_in, dest=None, *, protected_fn=None, min_displacement=0.8, stalled=False):
             pos = [0.6, 64.0, 0.5]
             yield rec("move_to_recover", ex_in.move_to(pos=pos, rng=0.5), pos=pos)
 

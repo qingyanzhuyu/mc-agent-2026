@@ -31,6 +31,7 @@ from .items import (
 )
 from .mine_shaft import unseal_shaft_entrance
 from .mining import SOLID_SUPPORT, MiningToolUnavailable, prepare_mining_pick
+from .nav_control import available as control_available, control_climb_stair
 from .recipes import RECIPES, _ingredient_items, craft_recipe
 from .sightline import DIG_EYE_REACH, STATION_EYE_REACH, block_cell, can_reach_block, eye_to_block_dist
 from .voxel_cache import get_cached_blocks, has_batch_get_blocks, voxel_cache_for
@@ -308,6 +309,9 @@ def _climb_out_stairs(
                     return True
         can_place = total_placeable(state) >= 1
         stance = ix, fy, iz = block_cell(cur)
+        failed_control = getattr(state, "_mine_control_failed_edge", None)
+        if failed_control is not None and failed_control[:2] != (dim, stance):
+            state._mine_control_failed_edge = failed_control = None
         chosen: Optional[tuple[Cell, bool]] = None  # (台阶承重格, 需垫块)
         blocked_by_rock = False
 
@@ -437,10 +441,24 @@ def _climb_out_stairs(
             yield rec("dig", res, pos=cell, reason="mine_return_climb")
         else:
             up = [nx + 0.5, float(fy + 1), nz + 0.5]
+            direction = (nx - ix, nz - iz)
+            control_edge = (dim, stance, step)
+            if control_available(ex) and failed_control != control_edge:
+                climbed = yield from control_climb_stair(ex, state, direction, start_cell=stance)
+                if state.st.get("alive") is False:
+                    return False
+                if climbed:
+                    last_dir = direction
+                    no_rise_streak = 0
+                    interrupted_by_pick_loss = None
+                    continue
+                if climbed is False:
+                    # A failed press is local to this edge; rejections before pressing aren't stalls.
+                    state._mine_control_failed_edge = control_edge
             _, after = yield from _try_move_wp(ex, state, up, reason="mine_return_climb", rng=0.4, timeout=20.0)
             # 以实测落点判定；失败或假成功时不从同一站位重试同一阶。
             if block_cell(after) == (nx, fy + 1, nz):
-                last_dir = (nx - ix, nz - iz)
+                last_dir = direction
                 no_rise_streak = 0
                 interrupted_by_pick_loss = None
             else:

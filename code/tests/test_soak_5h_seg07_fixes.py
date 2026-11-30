@@ -88,7 +88,7 @@ class Seg07ScoutPitEscapeTests(unittest.TestCase):
         MINE_TRAILS.append([[-54.5, 73.0, -29.5], [-51.5, 69.0, -28.5]])
         RECENT_RECOVERY_LANDINGS.extend([(-52.5, 68.9, -28.5), (-52.6, 68.9, -28.5)])
 
-        def _fake_recover(ex_in, state_in, dest=None, *, protected_fn=None):
+        def _fake_recover(ex_in, state_in, dest=None, *, protected_fn=None, min_displacement=0.8, stalled=False):
             world.st["pos"] = [-52.6, 68.9, -28.5]
             yield {"op": "move_to_recover", "pos": [-52.5, 68.0, -28.5], "result": {"pos": [-52.6, 68.9, -28.5]}}
 
@@ -122,7 +122,7 @@ class Seg07ScoutPitEscapeTests(unittest.TestCase):
         world.st["pos"] = [0.5, 67.0, 0.5]
         RECENT_RECOVERY_LANDINGS.extend([(0.5, 67.0, 0.5), (0.5, 67.0, 1.5)])
 
-        def _fake_recover(ex_in, state_in, dest=None, *, protected_fn=None):
+        def _fake_recover(ex_in, state_in, dest=None, *, protected_fn=None, min_displacement=0.8, stalled=False):
             world.st["pos"] = [0.5, 67.0, 1.5]
             yield {"op": "move_to_recover", "pos": [0.5, 67.0, 1.5], "result": {"pos": [0.5, 67.0, 1.5]}}
 
@@ -157,7 +157,7 @@ class Seg07ScoutPitEscapeTests(unittest.TestCase):
         world.st["pos"] = [-51.6, 69.0, -28.5]
         RECENT_RECOVERY_LANDINGS.extend([(-52.5, 68.9, -28.5), (-52.6, 68.9, -28.5)])
 
-        def _fake_recover(ex_in, state_in, dest=None, *, protected_fn=None):
+        def _fake_recover(ex_in, state_in, dest=None, *, protected_fn=None, min_displacement=0.8, stalled=False):
             world.st["pos"] = [-52.6, 68.9, -28.5]
             yield {"op": "move_to_recover", "pos": [-52.5, 68.0, -28.5], "result": {"pos": [-52.6, 68.9, -28.5]}}
 

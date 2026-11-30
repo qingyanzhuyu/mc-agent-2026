@@ -234,7 +234,7 @@ def reach_and_act(
                 raise
             yield rec("move_to", pos=resolved, error_code=code)
             if code == "stalled":
-                yield from nav.recover_move(ex, state, dest=resolved, protected_fn=protected_fn)
+                yield from nav.recover_move(ex, state, dest=resolved, protected_fn=protected_fn, stalled=True)
             else:
                 st_after = state.refresh_status(ex.client, max_age_s=0)
                 if eye_to_block_dist(st_after, resolved) > reach + 0.5:

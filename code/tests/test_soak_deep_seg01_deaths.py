@@ -249,6 +249,11 @@ class TestSoakDeepSeg01Deaths(unittest.TestCase):
                 raise ApiError("timeout", "Read timed out")
 
             def control(self, **kwargs):
+                if kwargs.get("wait") is False:
+                    return {"released": True}
+                if self.phase == 0:
+                    # Initial guarded burst stalls; the creeper only appears during move_to.
+                    return {"pos": list(self.st["pos"]), "moved": 0.0}
                 if "yaw" in kwargs:
                     self.control_yaws.append(float(kwargs["yaw"]))
                 yaw = float(kwargs.get("yaw", 0.0))
@@ -260,6 +265,7 @@ class TestSoakDeepSeg01Deaths(unittest.TestCase):
         w = _CreeperAheadWorld()
         ex, state = w.session()
         drive(EmergencyEscape(intent="flee"), ex, state)
+        self.assertEqual(w.phase, 1, "the fixture must reach the move_to timeout")
         self.assertTrue(w.control_yaws, "expected fallback control sprint after move_to timeout")
         retry_yaw = w.control_yaws[-1]
         # 苦力怕在 +Z 方向 (dz=+3)；sprint 方向 (-sin(yaw), -cos(yaw)) 的 Z 分量必须为负（背离苦力怕），绝不可继续冲向 +Z

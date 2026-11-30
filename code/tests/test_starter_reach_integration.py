@@ -160,7 +160,7 @@ class ScoutIslandReachIntegrationTests(unittest.TestCase):
 
     def test_pocket_loop_guard_suspends_after_repeated_nearby_recoveries(self):
         def make_recover(landing):
-            def _rec(ex_in, state_in, dest=None, *, protected_fn=None):
+            def _rec(ex_in, state_in, dest=None, *, protected_fn=None, min_displacement=0.8, stalled=False):
                 yield rec("move_to_recover", ex_in.move_to(pos=landing, rng=1), pos=landing)
             return _rec
 

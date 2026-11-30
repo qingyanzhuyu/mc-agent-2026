@@ -1,0 +1,375 @@
+"""Guarded short /control movements (API §4.16); no pathfinder or blind presses."""
+from __future__ import annotations
+
+import math
+import time
+from collections.abc import Callable, Generator, Sequence
+from typing import TYPE_CHECKING
+
+from ..client import ApiError
+from ..runtime import Replan
+from .base import failure, rec
+from .items import AIR, PASSABLE_COVER, PLACEABLE_BLOCKS, bare
+from .mining import SOLID_SUPPORT
+from .sightline import block_cell
+from .voxel_cache import client_get_blocks_batch
+
+if TYPE_CHECKING:
+    from ..runtime import Executor, State
+
+Pos = Sequence[float]
+Cell = tuple[int, int, int]
+Protect = Callable[[list[int]], bool] | None
+Flow = Generator[dict, None, bool]
+_CARDINAL = ((1, 0), (-1, 0), (0, 1), (0, -1))
+_DIAG = math.sqrt(0.5)
+_DIRECTIONS = (*_CARDINAL, (_DIAG, _DIAG), (_DIAG, -_DIAG), (-_DIAG, _DIAG), (-_DIAG, -_DIAG))
+_FULL = SOLID_SUPPORT.union(PLACEABLE_BLOCKS, {
+    "bedrock", "obsidian", "netherrack", "soul_soil", "moss_block", "podzol", "grass_block",
+    "rooted_dirt", "mycelium", "snow_block", "glass", "smooth_stone", "sand", "red_sand", "gravel",
+})
+_OPEN = AIR - {"void_air"}
+_WATER = {"water", "flowing_water", "bubble_column", "seagrass", "tall_seagrass", "kelp", "kelp_plant"}
+_SWIM_CLEAR = _OPEN | _WATER
+_LAVA_CLEAR = _OPEN | {"lava", "flowing_lava"}
+_WALK_CLEAR = _OPEN | PASSABLE_COVER
+_HALF_WIDTH = 0.31
+
+
+def available(ex: Executor) -> bool:
+    client = getattr(ex, "client", None)
+    if not callable(getattr(type(client), "control", None)) or not callable(getattr(ex, "control", None)):
+        return False
+    supports = getattr(client, "supports", None)
+    return not callable(supports) or supports("control") is not False
+
+
+def _observe(ex: Executor, state: State) -> tuple[dict, Pos | None]:
+    st = state.refresh_status(ex.client, max_age_s=0)
+    pos = st.get("pos")
+    if (st.get("alive") is False or st.get("ready") is False or st.get("in_vehicle")
+            or not isinstance(pos, (list, tuple)) or len(pos) != 3
+            or not all(isinstance(v, (float, int)) and math.isfinite(v) for v in pos)):
+        return st, None
+    return st, pos
+
+
+def _wet(st: dict) -> bool:
+    return bool(st.get("in_water") or st.get("submerged"))
+
+
+def _dry(st: dict) -> bool:
+    return not (_wet(st) or st.get("in_lava"))
+
+
+def _unit(pos: Pos, target: Pos) -> tuple[float, float, float]:
+    dx, dz = target[0] - pos[0], target[2] - pos[2]
+    dist = math.hypot(dx, dz)
+    return (dx / dist, dz / dist, dist) if dist else (0.0, 0.0, 0.0)
+
+
+def _sweep(pos: Pos, dx: float = 0, dz: float = 0, reach: float = 0) -> set[tuple[int, int]]:
+    """Conservative swept player footprint, including cells beside diagonal crossings."""
+    x, _, z = pos
+    cols = set()
+    n = max(1, math.ceil(reach * 4))
+    for i in range(n):
+        a, b = reach * i / n, reach * (i + 1) / n
+        x0, x1 = sorted((x + dx * a, x + dx * b))
+        z0, z1 = sorted((z + dz * a, z + dz * b))
+        cols.update((ix, iz) for ix in range(math.floor(x0 - _HALF_WIDTH), math.floor(x1 + _HALF_WIDTH) + 1)
+                    for iz in range(math.floor(z0 - _HALF_WIDTH), math.floor(z1 + _HALF_WIDTH) + 1))
+    return cols
+
+
+def _read_names(ex: Executor, cells: list[Cell], names: dict[Cell, str]) -> None:
+    missing = [c for c in cells if c not in names]
+    for cell, block in client_get_blocks_batch(ex.client, missing, use_cache=False).items():
+        waterlogged = (block.get("properties") or {}).get("waterlogged") in (True, "true")
+        names[cell] = "" if waterlogged else bare(block.get("name"))
+
+
+def _full(name: str) -> bool:
+    # §3.4 offers no collision shape: don't infer a full floor from unknown/slab blocks.
+    return name in _FULL or name.endswith(("_log", "_wood", "_leaves", "_wool", "_planks", "_concrete"))
+
+
+def _guard(ex: Executor, pos: Pos, dx: float, dz: float, reach: float, *,
+           landing: Cell | None = None, swim: bool = False, jump: bool = False,
+           unstick: bool = False, protected_fn: Protect = None, seen: dict[Cell, str] | None = None) -> bool:
+    ix, y, iz = block_cell(pos)
+    tx, ty, tz = landing if landing is not None else (ix, y, iz)
+    sx, sz = tx - ix, tz - iz
+    swept = _sweep(pos, dx, dz, reach)
+    names = {} if seen is None else seen
+    _read_names(ex, [(x, h, z) for x, z in sorted(swept)
+                     for h in range(y - (2 if unstick or ty != y else 1), y + (4 if jump else 2))], names)
+    start_cols = _sweep(pos) if unstick or ty < y else ()
+    for x, z in swept:
+        tread = landing is not None and (x, z) == (tx, tz)
+        past = (x - tx) * sx + (z - tz) * sz > 0
+        lip = tread or past
+        fy = ty if lip else y
+        floor, feet, head = (names[x, h, z] for h in (fy - 1, fy, fy + 1))
+        if protected_fn and (x, z) != (ix, iz) and any(protected_fn([x, h, z]) for h in (fy, fy + 1)):
+            return False
+        if (not lip and (x, z) in start_cols and _full(feet) and head in _OPEN
+                and ((x < ix and dx > 0) or (x > ix and dx < 0)
+                     or (z < iz and dz > 0) or (z > iz and dz < 0))
+                and (not jump or names[x, y + 2, z] in _OPEN)):
+            # Leaving an already-overlapped solid side (e.g. the leaf that held an
+            # off-center stance). The footprint moves monotonically away from it.
+            continue
+        # The next full riser can stop the pulse but cannot replace the intended landing.
+        backstop = past and ty != y and _full(floor) and _full(feet)
+        if jump:
+            upper, roof = names[x, y + 2, z], names[x, y + 3, z]
+            clear = _SWIM_CLEAR if swim and not lip else _OPEN
+            if upper not in clear and not ((backstop or unstick) and _full(upper)):
+                return False
+            if roof not in clear and not _full(roof):
+                return False
+        if swim and not lip:
+            if not ((_full(floor) or floor in _WATER) and feet in _SWIM_CLEAR and head in _SWIM_CLEAR):
+                return False
+        elif backstop:
+            if head not in _OPEN and not _full(head):
+                return False
+        else:
+            # Air above a verified one-block-lower floor is not a pit; never look through fluid.
+            shallow = (unstick or (ty < y and not lip) or (past and ty == y + 1 and not swim)) and (
+                floor in _OPEN and _full(names[x, fy - 2, z])
+            )
+            if not (_full(floor) or shallow) or feet not in (_OPEN if jump else _WALK_CLEAR) or head not in _OPEN:
+                return False
+            if ty < y and lip and names[x, y + 1, z] not in _OPEN:
+                return False
+    return True
+
+
+def _pulse(ex: Executor, reason: str, **keys) -> Generator[dict, None, bool]:
+    try:
+        result = ex.control(**keys)  # Blocking is the default even before v1.3.14.
+    except (ApiError, Replan) as err:
+        code, _ = failure(err)
+        yield rec("control", reason=reason, error_code=code, **keys)
+        if code == "unsupported_api" and "抢占" not in str(err):
+            return False
+        raise
+    yield rec("control", result, reason=reason, **keys)
+    if result.get("interrupted_by"):
+        raise Replan("/control 被中断") from ApiError("interrupted", str(result["interrupted_by"]))
+    return True
+
+
+def _release(ex: Executor) -> Generator[dict, None, None]:
+    # Blocking control releases its keys even on abort. Clear residual holds on v1.3.14+;
+    # never send a cleanup action from a cancelled generator over the safety owner.
+    try:
+        result = ex.control(wait=False)
+    except (ApiError, Replan) as err:
+        code, _ = failure(err)
+        yield rec("control", wait=False, error_code=code)
+        if code not in ("bad_args", "unsupported_api") or "抢占" in str(err):
+            raise
+    else:
+        yield rec("control", result, wait=False)
+        if result.get("interrupted_by"):
+            raise Replan("/control 松键被中断") from ApiError("interrupted", str(result["interrupted_by"]))
+
+
+def _after_jump(ex: Executor, state: State, pos: Pos) -> tuple[dict, Pos | None]:
+    st, after = _observe(ex, state)
+    if after and st.get("on_ground") in (False, 0) and _unit(pos, after)[2] >= 0.25:
+        # A shortened pulse may end midair. Observe once more after falling onto the tread.
+        time.sleep(0.25)
+        return _observe(ex, state)
+    return st, after
+
+
+def _rise(ex: Executor, state: State, pos: Pos, target: Cell, *, reason: str, ms: int,
+          swim: bool = False, sneak: bool = False, protected_fn: Protect = None) -> Generator[dict, None, bool | None]:
+    """None: no safe press. False: attempted, but no verified landing."""
+    ix, _, iz = block_cell(pos)
+    tx, ty, tz = target
+    sx, sz = tx - ix, tz - iz
+    if abs(sx) + abs(sz) != 1:
+        return None
+    dx, dz, dist = _unit(pos, (tx + 0.5, ty, tz + 0.5))
+    face_dist = 0.5 - sx * (pos[0] - ix - 0.5) - sz * (pos[2] - iz - 0.5)
+    if dist > 1.65 or (not swim and face_dist < 0.30 - 1e-6):
+        return None
+    if not _guard(ex, pos, dx, dz, 2.0 if swim or not sneak else 1.6, landing=target,
+                  swim=swim, jump=True, protected_fn=protected_fn):
+        return None
+    stop = {"stop_on": ("death",)} if swim else {}
+    if not (yield from _pulse(ex, reason, forward=True, jump=True, yaw=math.atan2(-dx, -dz), sneak=sneak, ms=ms, **stop)):
+        return False
+    yield from _release(ex)
+    st, after = _after_jump(ex, state, pos)
+    return bool(after and st.get("on_ground") and _dry(st) and block_cell(after) == target)
+
+
+def control_unstick(ex: Executor, state: State, dest: Pos | None = None, *, protected_fn: Protect = None) -> Flow:
+    if not available(ex):
+        return False
+    st, pos = _observe(ex, state)
+    if pos is None or not _dry(st):
+        return False
+    ux, uz, _ = _unit(pos, dest) if dest is not None else (0, 0, 0)
+    seen: dict[Cell, str] = {}
+    for dx, dz in sorted(_DIRECTIONS, key=lambda d: -(d[0] * ux + d[1] * uz)):
+        if not _guard(ex, pos, dx, dz, 2.15, jump=True, unstick=True, protected_fn=protected_fn, seen=seen):
+            continue
+        if not (yield from _pulse(ex, "unstick", forward=True, jump=True, yaw=math.atan2(-dx, -dz), ms=350)):
+            return False
+        yield from _release(ex)
+        st, after = _after_jump(ex, state, pos)
+        return bool(after and st.get("on_ground") and _dry(st) and _unit(pos, after)[2] >= 0.30)
+    return False
+
+
+def control_step_to(ex: Executor, state: State, target_pos: Pos, *, sneak: bool = False,
+                    max_steps: int = 4, protected_fn: Protect = None) -> Flow:
+    if not available(ex):
+        return False
+    st, pos = _observe(ex, state)
+    target = block_cell(target_pos)
+    pressed = False
+    for _ in range(max_steps):
+        if pos is None or not st.get("on_ground") or not _dry(st):
+            break
+        current = block_cell(pos)
+        height = target[1] - current[1]
+        dx, dz, dist = _unit(pos, target_pos)
+        if not height and dist <= 0.4:
+            break
+        if not pressed and height == 1:
+            return bool((yield from _rise(ex, state, pos, target, reason="step_up", ms=375,
+                                          sneak=sneak or bool(st.get("sneaking")), protected_fn=protected_fn)))
+        if height not in (-1, 0) or dist > 3.05 or dist < 0.05:
+            break
+        if height == -1 and abs(target[0] - current[0]) + abs(target[2] - current[2]) != 1:
+            break  # No diagonal drop or descent across multiple columns.
+        slow = sneak or bool(st.get("sneaking"))
+        seen: dict[Cell, str] = {}
+        landing = target if height == -1 else None
+        ms = 300
+        if height and slow:
+            break  # Sneak would stop us at the upper edge.
+        if not slow and not _guard(ex, pos, dx, dz, max(dist, 1.75), landing=landing,
+                                   protected_fn=protected_fn, seen=seen):
+            if height:
+                # Shorter press when the verified lower tread has limited runout.
+                ms = 200
+                if not _guard(ex, pos, dx, dz, max(dist, 1.15), landing=landing,
+                              protected_fn=protected_fn, seen=seen):
+                    break
+            else:
+                slow = True
+        if slow and not _guard(ex, pos, dx, dz, max(dist, 0.9), protected_fn=protected_fn, seen=seen):
+            ms = 200
+            if not _guard(ex, pos, dx, dz, max(dist, 0.65), protected_fn=protected_fn, seen=seen):
+                break
+        before = pos
+        if not (yield from _pulse(ex, "step", forward=True, sneak=slow, yaw=math.atan2(-dx, -dz), ms=ms)):
+            return False
+        pressed = True
+        st, pos = _observe(ex, state)
+        if height or pos is None or _unit(pos, target_pos)[2] >= dist - 0.08:
+            break
+    if pressed:
+        yield from _release(ex)
+        st, pos = _after_jump(ex, state, before)
+    return bool(pos and st.get("on_ground") and _dry(st) and block_cell(pos) == target
+                and _unit(pos, target_pos)[2] <= 0.4)
+
+
+def control_climb_stair(ex: Executor, state: State, step_dir: tuple[int, int], *, steps: int = 1,
+                        start_cell: Cell | None = None) -> Generator[dict, None, bool | None]:
+    """True on verified ascent, None when terrain/stance rejects takeoff, False on failed control."""
+    if not available(ex) or step_dir not in _CARDINAL or steps < 1:
+        return False
+    dx, dz = step_dir
+    for _ in range(steps):
+        st, pos = _observe(ex, state)
+        if pos is None or not st.get("on_ground") or not _dry(st):
+            return None
+        ix, y, iz = block_cell(pos)
+        if start_cell is not None and (ix, y, iz) != start_cell:
+            return None
+        start_cell = None
+        result = yield from _rise(ex, state, pos, (ix + dx, y + 1, iz + dz), reason="climb_stair", ms=375)
+        if result is not True:
+            return result
+    return True
+
+
+def control_shore_climb(ex: Executor, state: State, shore_cell: Cell, *, protected_fn: Protect = None) -> Flow:
+    """Shore cell denotes the observed dry feet cell, not its support."""
+    if not available(ex):
+        return False
+    st, pos = _observe(ex, state)
+    if pos is None or not _wet(st) or st.get("in_lava") or shore_cell[1] - block_cell(pos)[1] not in (0, 1):
+        return False
+    return bool((yield from _rise(ex, state, pos, shore_cell, reason="shore_climb", ms=500,
+                                  swim=True, protected_fn=protected_fn)))
+
+
+def control_flee_burst(ex: Executor, state: State, threat_pos: Pos, *, steps: int = 2,
+                       direction: tuple[float, float] | None = None) -> Flow:
+    if not available(ex):
+        return False
+    st, pos = _observe(ex, state)
+    pressed = progressed = False
+    for _ in range(steps):
+        if pos is None or not st.get("on_ground") or not _dry(st) or st.get("blocking") or st.get("sneaking"):
+            break
+        ux, uz, dist = _unit(pos, threat_pos)
+        seen: dict[Cell, str] = {}
+        candidates = sorted(_DIRECTIONS, key=lambda d: d[0] * ux + d[1] * uz)
+        for dx, dz in candidates:
+            if dx * ux + dz * uz >= -0.01:
+                continue
+            if direction is not None and dx * direction[0] + dz * direction[1] < 0.7:
+                continue
+            # Sprint-jump can coast beyond the first two cells after releasing the keys.
+            if _guard(ex, pos, dx, dz, 4.5, jump=True, seen=seen):
+                break
+        else:
+            break
+        if not (yield from _pulse(ex, "flee", forward=True, sprint=True, jump=True, ms=450,
+                                  yaw=math.atan2(-dx, -dz), stop_on=("death",))):
+            return False
+        pressed = True
+        st, pos = _after_jump(ex, state, pos)
+        if pos is None or not _dry(st):
+            progressed = False
+            break
+        if _unit(pos, threat_pos)[2] < dist + 0.5:
+            break
+        progressed = True
+    if pressed:
+        yield from _release(ex)
+        st, _ = _observe(ex, state)
+    return progressed and st.get("alive") is not False and _dry(st)
+
+
+def control_surface_jump(ex: Executor, state: State) -> Flow:
+    """Emergency vertical pulse in fluid, only under an observed open column."""
+    if not available(ex):
+        return False
+    st, pos = _observe(ex, state)
+    if pos is None or _dry(st):
+        return False
+    y = block_cell(pos)[1]
+    names: dict[Cell, str] = {}
+    _read_names(ex, [(x, h, z) for x, z in sorted(_sweep(pos)) for h in range(y, y + 4)], names)
+    allowed = _LAVA_CLEAR if st.get("in_lava") else _SWIM_CLEAR
+    if any(name not in allowed for name in names.values()):
+        return False
+    if not (yield from _pulse(ex, "surface_jump", jump=True, ms=500, stop_on=("death",))):
+        return False
+    yield from _release(ex)
+    after_st, after = _observe(ex, state)
+    return bool(after and (_dry(after_st) or after[1] >= pos[1] + 0.2))

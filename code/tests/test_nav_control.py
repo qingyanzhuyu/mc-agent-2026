@@ -1,0 +1,217 @@
+"""Scripted GridWorld observations, not a simulation of Minecraft physics."""
+import math
+import unittest
+
+from mcagent.client import ApiError
+from mcagent.probe_fixture import CONTROL_STEP_CASE
+from mcagent.probe_path import _run_manual_case
+from mcagent.runtime import Replan
+from mcagent.skills import nav, nav_control
+from mcagent.skills.mine_return import _climb_out_stairs
+from mcagent.skills.safety_escape import _fallback_escape_step
+from mcagent.skills.scripted_world import ScriptedWorld
+from mcagent.skills.testing import drive
+
+
+def floor():
+    return {(x, 63, z): "stone" for x in range(-9, 10) for z in range(-9, 10)}
+
+
+def stairs():
+    return floor() | {(0, 67, 0): "stone", (1, 64, 0): "stone", (1, 68, 0): "stone",
+                      (2, 64, 0): "stone", (2, 65, 0): "stone", (2, 69, 0): "stone",
+                      (3, 64, 0): "stone", (3, 65, 0): "stone", (3, 66, 0): "stone",
+                      (4, 65, 0): "stone", (4, 66, 0): "stone", (4, 67, 0): "stone"}
+
+
+def at(pos, **status):
+    def reply(world, **_):
+        world.st.update(pos=list(pos), **status)
+        return {"pos": list(pos), **status}
+    return reply
+
+
+def move_reply(world, *, pos, **_):
+    return at(pos, on_ground=True)(world)
+
+
+class NavControlTests(unittest.TestCase):
+    def run_flow(self, world, fn, *args, session=None, **kwargs):
+        ex, state = session or world.session()
+        result = None
+
+        def flow():
+            nonlocal result
+            result = yield from fn(ex, state, *args, **kwargs)
+
+        records = drive(flow(), ex)
+        world.assert_exhausted()
+        return result, records
+
+    def test_three_cell_walk_reobserves_and_releases(self):
+        world = ScriptedWorld(blocks=floor())
+        world.queue("control", at((1.8, 64, 0.5)), at((3.5, 64, 0.5)), {"released": True})
+        ok, records = self.run_flow(world, nav_control.control_step_to, (3.5, 64, 0.5))
+        self.assertTrue(ok)
+        self.assertEqual([r["op"] for r in records], ["control"] * 3)
+        for step in records[:2]:
+            self.assertTrue(step["forward"])
+            self.assertFalse(step.get("jump"))
+            self.assertAlmostEqual(step["yaw"], -math.pi / 2)
+        self.assertEqual(world.calls[-1], ("control", {"wait": False}))
+
+    def test_walk_rechecks_floor_before_second_pulse(self):
+        world = ScriptedWorld(blocks=floor())
+
+        def opens_gap(world, **_):
+            world.blocks.pop((3, 63, 0))
+            return at((1.8, 64, 0.5))(world)
+
+        world.queue("control", opens_gap, {"released": True})
+        self.assertFalse(self.run_flow(world, nav_control.control_step_to, (3.5, 64, 0.5))[0])
+
+    def test_walk_rejects_hazards_including_diagonal_corner(self):
+        for target, bad in (
+            ((2.5, 64, 0.5), {(1, 63, 0): "lava"}),
+            ((2.5, 64, 0.5), {(1, 63, 0): "air"}),
+            ((2.5, 64, 0.5), {(1, 63, 0): "stone_slab"}),
+            ((2.5, 64, 0.5), {(1, 64, 0): "water"}),
+            ((1.5, 64, 1.5), {(1, 63, 0): "lava"}),
+        ):
+            with self.subTest(target=target, bad=bad):
+                world = ScriptedWorld(blocks=floor() | bad)
+                self.assertEqual(self.run_flow(world, nav_control.control_step_to, target), (False, []))
+
+    def test_one_cell_walk_shortens_pulse_envelope_at_edge(self):
+        world = ScriptedWorld(blocks={(0, 63, 0): "stone", (1, 63, 0): "stone"})
+        world.queue("control", at((1.0, 64, 0.5)), at((1.5, 64, 0.5)), {"released": True})
+        ok, records = self.run_flow(world, nav_control.control_step_to, (1.5, 64, 0.5))
+        self.assertTrue(ok)
+        self.assertTrue(all(r["sneak"] for r in records[:-1]))
+
+    def test_one_block_descent_but_not_into_lava_or_deep_drop(self):
+        for below in ("stone", "lava", "air"):
+            with self.subTest(below=below):
+                world = ScriptedWorld(blocks={(0, 63, 0): "stone", (1, 62, 0): below})
+                if below == "stone":
+                    world.queue("control", at((1.5, 63, 0.5)), {"released": True})
+                ok, records = self.run_flow(world, nav_control.control_step_to, (1.5, 63, 0.5))
+                self.assertEqual(ok, below == "stone")
+                self.assertFalse(any(r.get("jump") for r in records))
+
+    def test_g291_short_descent_leaves_canopy_corner_without_pathfinder(self):
+        # G-291 seq 33007–33382, translated to local coordinates. The pose overlaps
+        # the side leaf, and the center column has a one-block-lower canopy.
+        blocks = {(x, 62, z): "oak_leaves" for x in (-1, 0, 1, 2) for z in (-1, 0)}
+        blocks.update({(0, 63, -1): "oak_leaves", (0, 64, -1): "oak_leaves",
+                       (1, 63, -1): "oak_leaves", (2, 63, 0): "oak_leaves"})
+        world = ScriptedWorld(pos=(0.7, 64, 0.1), blocks=blocks)
+        world.queue("control", at((1.45, 63, 0.5)), {"released": True})
+        _, records = self.run_flow(world, nav.recover_move, (1.5, 63, 0.5))
+        self.assertEqual([r.get("reason") for r in records], ["step", None])
+
+    def test_probe_runs_real_short_move_without_pathfinder_fallback(self):
+        world = ScriptedWorld(blocks=stairs())
+        world.queue("control", at((1.5, 65, 0.5)), {"released": True})
+        ex, state = world.session()
+        row = {}
+        result = _run_manual_case(CONTROL_STEP_CASE, {"target": [1.5, 65, 0.5]}, [], 0, world, state, ex, row)
+        self.assertEqual(result["pos"], [1.5, 65.0, 0.5])
+        self.assertEqual([r["op"] for r in row["manual_steps"]], ["control", "control"])
+
+    def test_recovery_uses_control_on_reported_stall_or_airborne(self):
+        for stalled in (True, False):
+            with self.subTest(stalled=stalled):
+                world = ScriptedWorld(blocks=floor(), pos=(0.5, 64 if stalled else 65.1, 0.5))
+                world.st["on_ground"] = int(stalled)
+                world.queue("control", at((1.5, 64, 0.5), on_ground=True), {"released": True})
+                _, records = self.run_flow(world, nav.recover_move, (2.5, 64, 0.5), stalled=stalled)
+                self.assertEqual([r["op"] for r in records], ["control", "control"])
+                self.assertEqual(records[0]["reason"], "unstick")
+
+    def test_unstick_refuses_drop_or_lava_in_all_directions(self):
+        world = ScriptedWorld(blocks={(0, 63, 0): "stone", (1, 63, 0): "lava"})
+        self.assertEqual(self.run_flow(world, nav_control.control_unstick), (False, []))
+
+    def test_nav_steps_up_from_newly_placed_tread_before_next_placement(self):
+        world = ScriptedWorld(blocks=floor(), items={"cobblestone": 2})
+        world.queue("control", at((1.5, 65, 0.5)), {"released": True})
+        _, records = self.run_flow(world, nav.step_up_1x2, [(1, 64, 0), (0, 65, 0)])
+        self.assertEqual([r["op"] for r in records], ["place", "control", "control", "place"])
+        self.assertTrue(records[1]["jump"])
+        self.assertEqual(world.blocks[(0, 65, 0)], "cobblestone")
+
+    def test_g291_off_center_landing_and_close_face_continue_up_staircase(self):
+        world = ScriptedWorld(blocks=stairs() | {(5, y, 0): "stone" for y in (66, 67, 68)})
+        world.queue("control", at((1.6, 65, 0.5)), {"released": True},
+                    at((2.7, 66.8, 0.5), on_ground=False), at((2.7, 66, 0.5), on_ground=True, released=True),
+                    at((3.4, 67, 0.5)), {"released": True})
+        _, records = self.run_flow(world, _climb_out_stairs, target_y=72, max_steps=3)
+        self.assertEqual([r["op"] for r in records], ["control"] * 6)
+        self.assertTrue(all(350 <= r["ms"] <= 380 for r in records if r.get("jump")))
+        self.assertEqual(world.st["pos"], [3.4, 67, 0.5])
+
+    def test_g291_mine_retries_control_at_next_tread_after_local_fallback(self):
+        for rejected in (False, True):
+            with self.subTest(rejected=rejected):
+                world = ScriptedWorld(blocks=stairs(), pos=(0.85 if rejected else 0.5, 64, 0.5))
+                first = () if rejected else (at((0.59, 64, 0.5)), {"released": True})
+                world.queue("control", *first, at((2.4, 66, 0.5)), {"released": True})
+                world.queue("move_to", move_reply)
+                _, records = self.run_flow(world, _climb_out_stairs, target_y=70, max_steps=2)
+                self.assertEqual([r["op"] for r in records], ["control"] * len(first) + ["move_to", "control", "control"])
+                self.assertEqual(world.st["pos"], [2.4, 66, 0.5])
+
+    def test_mine_transient_touchdown_is_not_success(self):
+        world = ScriptedWorld(blocks=stairs())
+        world.queue("control", at((1.5, 65, 0.5)), at((0.7, 64, 0.5), released=True))
+        world.queue("move_to", move_reply)
+        _, records = self.run_flow(world, _climb_out_stairs, target_y=70, max_steps=1)
+        self.assertEqual([r["op"] for r in records], ["control", "control", "move_to"])
+
+    def test_shore_climb_is_preferred_in_recovery(self):
+        world = ScriptedWorld(blocks={(0, 63, 0): "stone", (0, 64, 0): "water",
+                                      (1, 64, 0): "dirt", (2, 64, 0): "dirt"})
+        world.st.update(in_water=True, submerged=True, on_ground=False)
+        world.queue("control", at((1.5, 65, 0.5), in_water=False, submerged=False, on_ground=True), {"released": True})
+        _, records = self.run_flow(world, nav.recover_move, (1.5, 65, 0.5))
+        self.assertEqual([r.get("reason") for r in records], ["shore_climb", None])
+
+    def test_escape_burst_or_bounded_unsupported_fallback(self):
+        for unsupported in (False, True):
+            with self.subTest(unsupported=unsupported):
+                world = ScriptedWorld(blocks=floor())
+                world.st["nearest_hostile"] = {"name": "zombie", "dist": 3.0, "pos": [-2.5, 64, 0.5]}
+                if unsupported:
+                    world.queue("control", ApiError("unsupported_api", "old deployment"))
+                    world.queue("move_to", move_reply)
+                else:
+                    world.queue("control", at((2.5, 64, 0.5)), at((4.5, 64, 0.5)), {"released": True})
+                ok, records = self.run_flow(world, _fallback_escape_step, "flee")
+                self.assertTrue(ok)
+                self.assertEqual([r["op"] for r in records], ["control", "move_to"] if unsupported else ["control"] * 3)
+                self.assertGreater(world.st["pos"][0], 0.5)
+                if unsupported:
+                    self.assertLessEqual(world.calls[-1][1]["timeout"], 2.2)
+                else:
+                    self.assertTrue(records[0]["sprint"] and records[0]["jump"])
+
+    def test_flee_refuses_unsafe_runout(self):
+        world = ScriptedWorld(blocks={(x, 63, z): "stone" for x in range(-1, 2) for z in range(-1, 2)})
+        self.assertEqual(self.run_flow(world, nav_control.control_flee_burst, (-1.5, 64, 0.5)), (False, []))
+
+    def test_surface_fallback_uses_vertical_control(self):
+        world = ScriptedWorld(blocks={(0, 64, 0): "water"})
+        world.st.update(in_water=True, submerged=True, on_ground=False)
+        world.queue("control", at((0.5, 64.5, 0.5), submerged=False), {"released": True})
+        ok, records = self.run_flow(world, _fallback_escape_step, "surface")
+        self.assertTrue(ok)
+        self.assertTrue(records[0]["jump"])
+        self.assertFalse(records[0].get("forward"))
+
+    def test_interrupted_control_does_not_release_over_safety_or_fall_back(self):
+        world = ScriptedWorld(blocks=floor())
+        world.queue("control", {"interrupted_by": "stop", "pos": world.st["pos"]})
+        with self.assertRaises(Replan):
+            self.run_flow(world, nav_control.control_step_to, (1.5, 64, 0.5))
+        self.assertEqual([op for op, _ in world.calls], ["control"])

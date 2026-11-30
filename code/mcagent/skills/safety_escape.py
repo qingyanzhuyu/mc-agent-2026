@@ -6,8 +6,10 @@ import time
 from collections.abc import Mapping
 from typing import Any, Callable, Generator, Optional
 
+from ..client import ApiError
 from ..runtime import Replan
 from .base import Param, Skill, rec
+from .nav_control import control_flee_burst, control_surface_jump
 from .registry import register
 
 
@@ -40,83 +42,90 @@ def _resolve_escape_hazard_step() -> Optional[Callable[..., Generator[dict, None
     return escape_hazard_step
 
 
+def _observed_threat(ex: Any, hostile: Mapping) -> Optional[tuple[float, float, float]]:
+    if (pos := _valid_pos(hostile.get("pos"))) is not None:
+        return pos
+    entity_id = hostile.get("id")
+    observe = getattr(getattr(ex, "client", None), "get_entities", None)
+    if entity_id is None or not callable(observe):
+        return None
+    try:
+        entities = observe(radius=24, types=["hostile"]).get("entities") or ()
+    except ApiError as err:
+        if err.code not in ("not_loaded", "not_ready"):
+            raise
+        return None
+    return next((_valid_pos(ent.get("pos")) for ent in entities if ent.get("id") == entity_id), None)
+
+
 def _fallback_escape_step(ex: Any, state: Any, intent: str) -> Generator[dict, None, bool]:
-    """在 L2 escape 原语不可用时执行的单步安全兜底动作。"""
-    st = _state_dict(state)
-    pos = _valid_pos(st.get("pos"))
+    """Prefer guarded controls, then the bounded legacy pathfinder fallback."""
 
     if intent == "douse":
         if hasattr(state, "count") and state.count("water_bucket") >= 1 and hasattr(ex, "use_item"):
             yield rec("use_item", ex.use_item("water_bucket"), intent="douse")
             return True
-        if pos is not None and hasattr(ex, "move_to"):
-            px, py, pz = pos
-            yield rec("move_to", ex.move_to(pos=[px + 2.0, py, pz], rng=1), intent="douse")
+        yield from control_surface_jump(ex, state)
+        st = _state_dict(state)
+        if not st.get("on_fire") and not st.get("in_lava"):
             return True
-        yield rec("escape_noop", {"intent": "douse", "fallback": True})
+        find = getattr(getattr(ex, "client", None), "find_blocks", None)
+        if st.get("alive") is not False and callable(find):
+            for block in find(types=["water"], radius=8, limit=1).get("blocks") or ():
+                if (water := _valid_pos(block.get("pos"))) is not None:
+                    yield rec("move_to", ex.move_to(pos=list(water), rng=1, timeout=4.0, retries=0,
+                                                  stop_on=("death",)), intent=intent)
+                    return True
         return False
 
     if intent == "surface":
-        if pos is not None and hasattr(ex, "move_to"):
-            px, py, pz = pos
-            yield rec("move_to", ex.move_to(pos=[px, py + 2.0, pz], rng=1), intent="surface")
+        if (yield from control_surface_jump(ex, state)):
             return True
-        yield rec("escape_noop", {"intent": "surface", "fallback": True})
+        st = _state_dict(state)
+        pos = _valid_pos(st.get("pos"))
+        if pos and st.get("alive") is not False and (st.get("in_water") or st.get("submerged")):
+            px, py, pz = pos
+            yield rec("move_to", ex.move_to(pos=[px, py + 2.0, pz], rng=1, timeout=4.0, retries=0,
+                                          stop_on=("death",)), intent=intent)
+            return True
         return False
 
     if intent == "flee":
-        if pos is not None and hasattr(ex, "move_to"):
-            px, py, pz = pos
-            hostile = st.get("nearest_hostile")
-            h_name = (
-                str(hostile.get("name", "")).removeprefix("minecraft:").strip().lower()
-                if isinstance(hostile, Mapping)
-                else ""
-            )
-            h_dist = hostile.get("dist") if isinstance(hostile, Mapping) else None
-            is_creeper = h_name == "creeper"
-            stride = 10.0 if is_creeper else 8.0
-            hpos = _valid_pos(hostile.get("pos")) if isinstance(hostile, Mapping) else None
-            if hpos is not None:
-                dx = px - hpos[0]
-                dz = pz - hpos[2]
-                dist = math.hypot(dx, dz)
-                if dist > 1e-6:
-                    tx = px + (dx / dist) * stride
-                    tz = pz + (dz / dist) * stride
-                else:
-                    tx, tz = px + stride, pz
-            else:
-                tx, tz = px + stride, pz
-            shield_up = False
-            if (
-                is_creeper
-                and _is_number(h_dist)
-                and float(h_dist) <= 3.5
-                and hasattr(state, "count")
-                and state.count("shield") >= 1
-                and hasattr(ex, "posture")
-            ):
-                try:
-                    ex.posture(shield=True)
-                    shield_up = True
-                except Exception:
-                    shield_up = False
-            try:
-                try:
-                    mv = ex.move_to(pos=[tx, py, tz], rng=2, stop_on=("death",))
-                except TypeError:
-                    mv = ex.move_to(pos=[tx, py, tz], rng=2)
-                yield rec("move_to", mv, intent="flee")
-            finally:
-                if shield_up and _state_dict(state).get("alive") is not False:
-                    try:
-                        ex.posture(shield=False)
-                    except Exception:
-                        pass
+        hostile = _state_dict(state).get("nearest_hostile")
+        threat = _observed_threat(ex, hostile) if isinstance(hostile, Mapping) else None
+        if threat is None:
+            return False
+        is_creeper = str(hostile.get("name", "")).removeprefix("minecraft:").strip().lower() == "creeper"
+        h_dist = hostile.get("dist")
+        use_shield = (is_creeper and _is_number(h_dist) and h_dist <= 3.5
+                      and hasattr(state, "count") and state.count("shield") >= 1 and hasattr(ex, "posture"))
+        if not use_shield and (yield from control_flee_burst(ex, state, threat)):
             return True
-        yield rec("escape_noop", {"intent": "flee", "fallback": True})
-        return False
+        st = _state_dict(state)
+        pos = _valid_pos(st.get("pos"))
+        if pos is None or st.get("alive") is False:
+            return False
+        px, py, pz = pos
+        dx, dz = px - threat[0], pz - threat[2]
+        dist = math.hypot(dx, dz)
+        if not dist:
+            return False
+        stride = 10.0 if is_creeper else 8.0
+        shield_up = False
+        try:
+            if use_shield:
+                ex.posture(shield=True)
+                shield_up = True
+            target = [px + dx * stride / dist, py, pz + dz * stride / dist]
+            yield rec("move_to", ex.move_to(pos=target, rng=2, timeout=2.2, retries=0,
+                                          stop_on=("death",)), intent=intent)
+        finally:
+            if shield_up and _state_dict(state).get("alive") is not False:
+                try:
+                    ex.posture(shield=False)
+                except (ApiError, Replan):
+                    pass
+        return True
 
     yield rec("escape_noop", {"intent": intent, "fallback": True})
     return False

@@ -17,8 +17,8 @@ PATH_CASES = (
     "manual_breach", "manual_bridge", "manual_step_up", "pearl",
 )
 MANUAL_CASES = ("climb_xz", "manual_breach", "manual_bridge", "manual_step_up")
-#: 走 skills/nav.py 原语的三项手动兜底序列
-SEQUENCE_CASES = ("manual_breach", "manual_bridge", "manual_step_up")
+CONTROL_STEP_CASE = "manual_control_step"
+SEQUENCE_CASES = ("manual_breach", "manual_bridge", "manual_step_up", CONTROL_STEP_CASE)
 NAV_CASES = ("segmented_move", "dry_shore")
 
 
@@ -39,13 +39,14 @@ def path_template() -> dict:
                 "manual_breach": "手动装备镐 + 按序 dig witness_blocks 开 1x2 通道 + move_to 穿墙兜底",
                 "manual_bridge": "手动 posture(sneak=True) + 按序向悬空侧面 place witness_blocks 搭桥 + move_to 过坑",
                 "manual_step_up": "先测自身脚底碰撞箱 place 是否被拒，再按 witness_blocks 执行 1x2 交替垫块上高处",
+                CONTROL_STEP_CASE: "观察确认的 1–3 格干地直道或相邻一级台阶；只测 control，不走寻路兜底",
                 "segmented_move": "已观察的安全坡道或平地远端，水平距离 >12 或高差 >6",
                 "dry_shore": "浅水池内的起点与 8 格内干岸；witness_blocks 含水格，岸边由原语自主选择",
                 "pearl": "可见的宽大安全落地区，目标为瞄准点；包内有 ender_pearl",
                 "move20": "平坦已观察通路，水平距离严格 20 格",
                 "dig1": "可达的单块 stone，脚下及承重块除外；记录工具",
             }[name],
-        } for name in (*PATH_CASES, *NAV_CASES)},
+        } for name in (*PATH_CASES, *NAV_CASES, CONTROL_STEP_CASE)},
     }
 
 
@@ -65,9 +66,16 @@ def validate_fixture(fixture: dict, selected: list[str]) -> None:
         witnesses = case.get("witness_blocks")
         if not isinstance(witnesses, list) or not all(pos_ok(v) for v in witnesses):
             raise ValueError(f"{name}: witness_blocks 必须为坐标数组")
-        if name in ("wall", "gap", "pillar", "water", "dry_shore", *SEQUENCE_CASES) and not witnesses:
+        if (not witnesses and name != CONTROL_STEP_CASE
+                and name in ("wall", "gap", "pillar", "water", "dry_shore", *SEQUENCE_CASES)):
             raise ValueError(f"{name}: 必须提供要对比的 witness_blocks")
         start, target = case["start"], case["target"]
+        if name == CONTROL_STEP_CASE:
+            distance = math.hypot(target[0] - start[0], target[2] - start[2])
+            rise = target[1] - start[1]
+            steps_xz = sum(abs(math.floor(target[i]) - math.floor(start[i])) for i in (0, 2))
+            if not (0.75 <= distance <= 3.0 and rise in (0, 1) and (rise == 0 or steps_xz == 1)):
+                raise ValueError(f"{name}: 需要短直道或紧邻一级台阶")
         if name == "move20" and not math.isclose(math.hypot(target[0]-start[0], target[2]-start[2]), 20, abs_tol=0.01):
             raise ValueError("move20 起点到目标的水平距离必须为 20 格")
         if name == "segmented_move" and math.hypot(target[0] - start[0], target[2] - start[2]) <= 12 and abs(target[1] - start[1]) <= 6:

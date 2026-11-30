@@ -253,11 +253,13 @@ def _nearby_starter_blocks(ex: "Executor", origin, materials: tuple[str, ...], *
 
 def _run_nav_recovery(
     ex: "Executor", state: "State", cur: list[float], *, dest=None, min_displacement: float = 0.8,
+    stalled: bool = False,
 ) -> Generator[dict, None, tuple[bool, list[float]]]:
     """调用 L2 地形脱困原语并复测位移，返回 `(escaped, after_pos)`。"""
     before_pos = list(cur)
     try:
-        yield from nav.recover_move(ex, state, dest=dest, protected_fn=_is_protected)
+        yield from nav.recover_move(ex, state, dest=dest, protected_fn=_is_protected,
+                                    min_displacement=min_displacement, stalled=stalled)
     except Replan as rec_err:
         if failure(rec_err)[0] not in NAV_FAIL_CODES:
             raise
@@ -1579,7 +1581,7 @@ class ScoutIsland(Skill):
 
         def _recover_with_guard(dest_hint) -> Generator[dict, None, bool]:
             nonlocal st, cur, repeated_landing
-            escaped, arrived = yield from _run_nav_recovery(ex, state, cur, dest=dest_hint)
+            escaped, arrived = yield from _run_nav_recovery(ex, state, cur, dest=dest_hint, stalled=stalled_exit)
             if not escaped:
                 return False
             st, cur = _refresh_stance(ex, state)
@@ -1973,7 +1975,7 @@ class GatherWood(Skill):
                         if code == "stalled" and not used_recovery:
                             used_recovery = True
                             _, cur = _refresh_stance(ex, state)
-                            escaped, _ = yield from _run_nav_recovery(ex, state, cur, dest=target)
+                            escaped, _ = yield from _run_nav_recovery(ex, state, cur, dest=target, stalled=True)
                             if escaped:
                                 # Retry from a genuinely new stance, not the failed route.
                                 consecutive_stalls = 0

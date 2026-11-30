@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING, Any, Callable, Generator, Optional
 
 from ..client import ApiError
 from ..runtime import Replan, effective_hostile_flee_dist, has_equipped_armor
-from . import nav
+from . import nav, nav_control
 from .base import failure, rec
 from .items import (
     AIR, NAV_FAIL_CODES, PICKAXE_ORDER, bare, best_pickaxe, is_clear_space, is_safe_solid_floor,
@@ -644,6 +644,7 @@ def escape_water_to_shore(ex: "Executor", state: "State", *, max_steps: int = 10
     swim_idx, control_unsupported, shore_fails = 0, False, 0
     steps_left = max(0, int(max_steps))
     stone_attempted = False
+    surface_pulsed = False
 
     def under_solid_roof() -> bool:
         pos = _valid_vec3(st.get("pos"))
@@ -733,6 +734,13 @@ def escape_water_to_shore(ex: "Executor", state: "State", *, max_steps: int = 10
             elif shore is not None:
                 tried_shores.add(shore)
                 covered = under_solid_roof()
+                if shore_climbable and not covered and nav_control.available(ex):
+                    yield from nav_control.control_shore_climb(ex, state, shore)
+                    st = state.snapshot()
+                    if st.get("alive") is False:
+                        return False
+                    if not st.get("in_water") and not st.get("submerged"):
+                        return True
 
                 def retry_busy() -> bool:
                     nonlocal st, steps_left
@@ -772,6 +780,17 @@ def escape_water_to_shore(ex: "Executor", state: "State", *, max_steps: int = 10
             elif control_unsupported:
                 break
             else:
+                if not surface_pulsed and st.get("submerged") and nav_control.available(ex):
+                    surface_pulsed = True
+                    surfaced = yield from nav_control.control_surface_jump(ex, state)
+                    st = state.snapshot()
+                    if st.get("alive") is False:
+                        return False
+                    if not (st.get("in_water") or st.get("submerged")):
+                        return True
+                    if surfaced:
+                        continue
+                    p_cur = _valid_vec3(st.get("pos"))
                 hp = _valid_vec3(nh_cur.get("pos")) if nh_cur else None
                 yaw = _SWIM_YAWS[swim_idx % len(_SWIM_YAWS)]
                 if p_cur is not None and hp is not None:
@@ -845,6 +864,11 @@ def _douse_or_escape_lava(ex: "Executor", state: "State") -> Generator[dict, Non
 
     # 岩浆内每秒掉 8 血且 A* 寻路极易卡死不动：优先立即沿干岸方向原生疾跑跳出岩浆，避免 move_to 停滞烧死
     if st.get("in_lava"):
+        if dry is None and nav_control.available(ex):
+            yield from nav_control.control_surface_jump(ex, state)
+            st = state.snapshot()
+            if st.get("alive") is False or not st.get("in_lava"):
+                return st.get("alive") is not False and not st.get("on_fire")
         pos = _valid_vec3(st.get("pos"))
         yaws: list[float] = []
         if pos is not None and dry is not None:
@@ -2975,6 +2999,28 @@ def _flee_hostile(ex: "Executor", state: "State") -> Generator[dict, None, bool]
                     if moved_pb < 0.35:
                         _record_blocked_yaw(state, dim, px, pz, safe_pb)
                 return False
+
+    # Preserve shield, ranged cover and multi-threat routing; on ordinary dry retreats
+    # try the guarded burst in the already selected direction before calling A*.
+    if (h_pos is not None and not (is_ranged or has_shield or zero_stall or burst_blocked)
+            and not (st_cur.get("in_water") or st_cur.get("submerged")) and nav_control.available(ex)):
+        burst = yield from nav_control.control_flee_burst(ex, state, h_pos, direction=(ux, uz))
+        st_cur = state.snapshot()
+        latest = _valid_vec3(st_cur.get("pos"))
+        if st_cur.get("alive") is False or latest is None:
+            return False
+        px, py, pz = latest
+        hostile_now = st_cur.get("nearest_hostile") or {}
+        if burst:
+            dist_now = hostile_now.get("dist")
+            if (not hostile_now or short_range_flee_confirmed(start_pos, h_dist_raw, st_cur, min_moved=1.5)
+                    or (isinstance(dist_now, (int, float)) and not isinstance(dist_now, bool)
+                        and dist_now >= max(7.0 if is_creeper else 6.0, effective_hostile_flee_dist(state, h_name)))):
+                return True
+            ux, uz, h_pos = _resolve_flee_vector(
+                ex, px, py, pz, hostile_now, cache, dim, state=state, avoid_water=True,
+            )
+            away_yaw = math.atan2(-ux, -uz)
 
     flee_stride = 18.0 if (is_ranged and not has_shield) else (16.0 if is_creeper else 12.0)
     if not (st_cur.get("in_water") or st_cur.get("submerged")):

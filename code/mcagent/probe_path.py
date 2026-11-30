@@ -12,9 +12,9 @@ import statistics
 import time
 
 from .client import ApiError, Client, Config
-from .probe_fixture import MANUAL_CASES, NAV_CASES, OUT_DIR, PATH_CASES, SEQUENCE_CASES, path_template, validate_fixture
+from .probe_fixture import CONTROL_STEP_CASE, MANUAL_CASES, NAV_CASES, OUT_DIR, PATH_CASES, SEQUENCE_CASES, path_template, validate_fixture
 from .runtime import Executor, Fatal, Replan, State
-from .skills import nav
+from .skills import nav, nav_control
 from .skills.base import failure as _unwrap_api_error
 from .skills.items import pick_placeable, total_placeable
 
@@ -28,7 +28,7 @@ class _SingleShotExecutor(Executor):
 
 def _run_manual_case(name: str, case: dict, witnesses: list, rng: float,
                      c: Client, state: State, ex: Executor, row: dict) -> dict:
-    """跑一项手动兜底序列：nav 原语逐步执行并留痕，最后 move_to 到目标验证确实走得过去。"""
+    """逐条记录手动原语；仅三项兜底序列在结束时用 move_to 验证通路。"""
     steps: list[dict] = []
     row["manual_steps"] = steps
     item = case.get("item")
@@ -49,6 +49,15 @@ def _run_manual_case(name: str, case: dict, witnesses: list, rng: float,
             sc, sex = _unwrap_api_error(self_err)
             row["self_feet_place"] = {"ok": False, "pos": feet_pos, "code": sc, "extra": sex}
         flow = nav.step_up_1x2(ex, state, witnesses, item)
+    elif name == CONTROL_STEP_CASE:
+        flow = nav_control.control_step_to(ex, state, case["target"])
+        while True:
+            try:
+                steps.append(next(flow))
+            except StopIteration as done:
+                if not done.value or not any(step.get("forward") for step in steps):
+                    raise Replan("control 未到达短步目标")
+                return {"pos": state.pos}
     else:
         raise ValueError(f"未知手动探测类型: {name}")
 
@@ -84,7 +93,7 @@ def pathfinding_main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description="赛前官方寻路 probe；默认离线，不登录。")
     parser.add_argument("--pathfinding", action="store_true")
     parser.add_argument("--fixture", type=Path)
-    parser.add_argument("--case", choices=(*PATH_CASES, *NAV_CASES), action="append", dest="cases")
+    parser.add_argument("--case", choices=(*PATH_CASES, *NAV_CASES, CONTROL_STEP_CASE), action="append", dest="cases")
     parser.add_argument("--manual-only", action="store_true", help="仅运行 climb_xz 与三项手动兜底序列")
     parser.add_argument("--dry", action="store_true")
     parser.add_argument("--snapshot", action="store_true", help="只读采集当前坐标与周边方块并输出夹具草稿（不移动、不挖放）")
@@ -206,6 +215,8 @@ def pathfinding_main(argv: list[str]) -> int:
         for name, trial in runs:
             case = fixture["cases"][name]
             rng = float(case["range"]) if case.get("range") is not None else 1.0
+            if name == CONTROL_STEP_CASE:
+                rng = 0.15
             tol_h = max(1.8, rng + 0.8)
             row: dict = {"case": name, "trial": trial, "status": "inconclusive", "setup": {}, "samples": []}
             report["cases"].append(row)
@@ -227,6 +238,8 @@ def pathfinding_main(argv: list[str]) -> int:
                 before_pos = before["status"].get("pos") or [float("inf")] * 3
                 start_h_err = math.hypot(before_pos[0] - case["start"][0], before_pos[2] - case["start"][2])
                 start_y_err = abs(before_pos[1] - case["start"][1])
+                if name == CONTROL_STEP_CASE and (start_h_err > 0.2 or start_y_err > 0.10):
+                    raise ValueError("短步 probe 未精确到达观察起点")
                 if start_h_err > tol_h or start_y_err > 1.5:
                     raise ValueError(f"未到 fixture 起点 (horiz={start_h_err:.2f}, dy={start_y_err:.2f})")
                 if name == "segmented_move" and abs(before_pos[1] - case["target"][1]) <= 6 and math.hypot(
@@ -344,6 +357,8 @@ def pathfinding_main(argv: list[str]) -> int:
                     row["status"] = "observed" if (
                         arrived_xz or err_code in ("path_not_found", "timeout", "out_of_reach")
                     ) else "inconclusive"
+                elif name == CONTROL_STEP_CASE:
+                    row["status"] = "observed" if row["api_ok"] else "inconclusive"
                 elif is_seq:
                     err_code = (row.get("error") or {}).get("code")
                     arrived_3d = (
