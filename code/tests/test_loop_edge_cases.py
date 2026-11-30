@@ -28,6 +28,7 @@ from mcagent.loop import (
     CampaignPlanner,
     LoopConfig,
     MainLoop,
+    PlanDecision,
     RulePlanner,
     SoakObserver,
     replay_incident,
@@ -35,10 +36,11 @@ from mcagent.loop import (
 )
 from mcagent.loop import __main__ as loop_main
 from mcagent.loop.tape import ReplayClient, ReplayExhausted, ReplayMismatch
-from mcagent.runtime import Executor, State
+from mcagent.runtime import Executor, RuntimeConfig, State
 from mcagent.skills import REGISTRY, Skill, make, rec, register
 from mcagent.skills.base import _COOLDOWN
 from mcagent.skills.testing import CountingExecutor, GridWorld
+from mcagent.skills.world_memo import memo_for
 
 
 # ============================================================================
@@ -243,35 +245,60 @@ class TestMainLoopDisasterRecovery(unittest.TestCase):
         reset_world_memo()
         _COOLDOWN.clear()
 
-    def test_mainloop_recovers_from_status_not_connected(self):
-        """运行中途拉状态抛 not_connected：主循环重连并自愈，不崩溃退出。"""
-        client = EdgeCaseMockClient()
-        state = State()
-        ex = CountingExecutor(client, state)
-        planner = CampaignPlanner(mode="campaign", min_verified="offline")
-        cfg = LoopConfig(max_deaths=1, idle_sleep_s=0.0, respawn_poll_s=0.001, enable_monitor=False)
+    def test_mainloop_counts_only_death_observed_during_reconnect(self):
+        for died in (False, True):
+            with self.subTest(died=died), tempfile.TemporaryDirectory() as tmp:
+                client = EdgeCaseMockClient()
+                if not died:
+                    # A stale death snapshot must not be re-recorded on a network-only spawn.
+                    client.st["last_death"] = {
+                        "t": 1_700_000_000_000,
+                        "pos": [8, 62, -4],
+                        "cause": "Bot was slain by Zombie",
+                    }
+                ready_status = client.status()
+                client.status_errors = [ApiError("not_connected", "socketClosed") for _ in range(2)]
+                events = [{"type": "disconnected", "reason": "socketClosed"}]
+                if died:
+                    events.append({"type": "death", "pos": [8, 62, -4]})
+                events.extend([
+                    {"type": "spawn", "pos": ready_status["pos"]},
+                    {"type": "server_confirmed", "via": "spawn"},
+                ])
+                for seq, event in enumerate(events, 1):
+                    event.update(seq=seq, t=1_700_000_010_000 + seq)
 
-        # 首次 wait_ready 成功，随后技能中抛 not_connected，并在恢复轮询中再抛一次以触发 ensure_connected
-        call_seq = {"n": 0}
-        orig_status = client.status
+                def read_events(since=0, limit=200):
+                    if not client.ensure_connected_count:
+                        return {"events": [], "last_seq": since}
+                    return {"events": events[since:since + limit], "last_seq": len(events)}
 
-        def status_with_transient_dc(*args, **kwargs):
-            call_seq["n"] += 1
-            if call_seq["n"] in (2, 3):
-                raise ApiError("not_connected", "TCP connection reset by peer")
-            return orig_status(*args, **kwargs)
+                state = State(RuntimeConfig(status_ttl_s=0))
+                obs = SoakObserver(tmp)
+                planner = CampaignPlanner(mode="campaign", min_verified="offline")
+                cfg = LoopConfig(max_deaths=1, idle_sleep_s=0.0, enable_monitor=False)
+                loop = MainLoop(
+                    client, state, CountingExecutor(client, state), planner,
+                    config=cfg, observer=obs, log=lambda *_: None,
+                )
+                stop = PlanDecision(skill=None, source="rule", reason="resume", stop_episode=True)
+                with (
+                    patch.object(client, "wait_ready", return_value=ready_status),
+                    patch.object(client, "events", side_effect=read_events),
+                    patch.object(planner, "select", return_value=stop),
+                    patch("time.sleep"),
+                ):
+                    res = loop.run()
 
-        client.status = status_with_transient_dc
-
-        with tempfile.TemporaryDirectory() as tmp:
-            obs = SoakObserver(tmp)
-            loop = MainLoop(client, state, ex, planner, config=cfg, observer=obs, log=lambda *_: None)
-            with patch("time.sleep"):
-                res = loop.run()
-
-            self.assertEqual(res.deaths_recovered, 1)
-            self.assertEqual(res.stop_reason, "max_deaths_reached")
-            self.assertGreaterEqual(client.ensure_connected_count, 1)
+                timeline = [json.loads(line) for line in obs.timeline_path.read_text(encoding="utf-8").splitlines()]
+                self.assertEqual(client.ensure_connected_count, 1)
+                self.assertEqual(len(state.deaths), int(died))
+                self.assertEqual(res.deaths_recovered, int(died))
+                self.assertEqual(obs.deaths_count, int(died))
+                self.assertEqual(sum(event["event"] == "death_recovered" for event in timeline), int(died))
+                self.assertEqual(res.stop_reason, "max_deaths_reached" if died else "goal_stopped_out")
+                if not died:
+                    self.assertIsNone(memo_for(state).get_last_death())
 
     def test_mainloop_recovers_from_death_loop_cooldown_and_observer_records_p0(self):
         """自愈过程中遭遇 death_loop_cooldown：MainLoop 睡眠等待冷却后重连，SoakObserver 准确立档 P0 DEATH_LOOP_TRIGGERED。"""
@@ -358,8 +385,9 @@ class TestMainLoopDisasterRecovery(unittest.TestCase):
             with patch("time.sleep"):
                 res = loop.run()
 
-            self.assertEqual(res.deaths_recovered, 1)
-            self.assertEqual(res.stop_reason, "max_deaths_reached")
+            self.assertEqual(res.deaths_recovered, 0)
+            self.assertEqual(obs.deaths_count, 0)
+            self.assertNotEqual(res.stop_reason, "max_deaths_reached")
             self.assertGreaterEqual(res.skills_replan, 1)
 
     def test_mainloop_recovers_from_death_interruption_before_status_and_events(self):

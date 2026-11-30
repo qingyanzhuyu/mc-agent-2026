@@ -808,6 +808,7 @@ class TestEngineDeathPersistence(unittest.TestCase):
             inventory_items=[],
         )
         state = State()
+        state.set_status({**client.status(), "alive": False, "ready": False})
         executor = Executor(client, state)
         planner = CampaignPlanner(mode="campaign", min_verified="offline")
         cfg = LoopConfig(respawn_poll_s=0.001, enable_monitor=False)

@@ -55,8 +55,9 @@ class LoopConfig:
     roadside_scan_move_dist: float = 8.0
 
 
+_DEATH_CODES = frozenset({"dead", "death_loop_cooldown"})
 # 会话级错误：交给 `_recover_session_or_respawn` 处理，而不是按瞬时故障退避
-SESSION_CODES: frozenset[str] = frozenset({"dead", "not_connected", "wrong_server", "death_loop_cooldown"})
+SESSION_CODES: frozenset[str] = _DEATH_CODES | {"not_connected", "wrong_server"}
 _SPAWN_STALL_CONNECT_AFTER_S = 20.0
 _SPAWN_STALL_DEADLINE_S = 35.0
 
@@ -661,10 +662,18 @@ class MainLoop:
             return True
         return False
 
-    def _recover_guarded(self, pre_inv_fp: dict[str, int], initial_err: Optional[ApiError] = None) -> bool:
-        """会话/重生恢复；恢复本身遇到非致命错误时不让进程退出，下一拍再试。"""
+    def _recover_guarded(
+        self,
+        pre_inv_fp: dict[str, int],
+        initial_err: Optional[ApiError] = None,
+        *,
+        death_signaled: bool = False,
+    ) -> bool:
+        """仅在真实死亡恢复后返回 True；非致命恢复失败留给下一拍。"""
         try:
-            self._recover_session_or_respawn(pre_inv_fp, initial_err=initial_err)
+            recovered_death = self._recover_session_or_respawn(
+                pre_inv_fp, initial_err=initial_err, death_signaled=death_signaled,
+            )
         except ApiError as e:
             if e.kind == FATAL:
                 raise
@@ -676,7 +685,7 @@ class MainLoop:
             return False
         self._refresh_not_ready_streak = 0
         self._outage_since = None
-        return True
+        return recovered_death
 
     def _wait_ready_guarded(self) -> Optional[dict]:
         """启动时等 ready；网关不可用时退避重试，超过停机上限返回 None。"""
@@ -721,11 +730,16 @@ class MainLoop:
         pre_death_inv: dict[str, int],
         *,
         initial_err: Optional[ApiError] = None,
+        death_signaled: bool = False,
     ) -> bool:
-        """等待会话 ready 且背包可读；死亡姿态由服务端复位。"""
+        """等待会话 ready 且背包可读；返回是否恢复了一次真实死亡。"""
         t0 = self._clock()
         deadline = t0 + self.config.respawn_timeout_s
         triggered_death_loop = bool(initial_err and initial_err.code == "death_loop_cooldown")
+        death_confirmed = (
+            death_signaled or self._is_dead_now()
+            or bool(initial_err and initial_err.code in _DEATH_CODES)
+        )
         last_st = self.state.snapshot()
         waiting_for_spawn = bool(initial_err and initial_err.code == "not_ready")
         spawn_stalled_since: Optional[float] = None
@@ -769,6 +783,7 @@ class MainLoop:
                         if e2.kind == FATAL:
                             raise
                         e = e2
+                death_confirmed |= e.code in _DEATH_CODES
                 if e.code == "death_loop_cooldown":
                     triggered_death_loop = True
                     rem = float(e.extra.get("cooldown_remaining_seconds", 60) or 60)
@@ -810,9 +825,14 @@ class MainLoop:
         else:
             raise ApiError("not_ready", f"重生/会话恢复超时 ({self._clock() - t0:.1f}s)")
 
-        respawn_ms = (self._clock() - t0) * 1000.0
+        recovery_ms = (self._clock() - t0) * 1000.0
         self.state.drain(self.client)
-        self._seen_deaths_len = len(self.state.deaths)
+        deaths_len = len(self.state.deaths)
+        death_confirmed |= deaths_len > self._seen_deaths_len
+        self._seen_deaths_len = deaths_len
+        if not death_confirmed:
+            self.log(f"[loop] 会话恢复就绪 ({recovery_ms:.0f}ms) pos={self.state.pos}")
+            return False
 
         ld = (last_st.get("last_death") or {}) if isinstance(last_st, dict) else {}
         cause = str(ld.get("cause") or "")
@@ -833,12 +853,12 @@ class MainLoop:
                 )
             except Exception:
                 pass
-        self.log(f"[loop] 重生就绪 ({respawn_ms:.0f}ms) pos={self.state.pos} cause={cause!r}")
+        self.log(f"[loop] 重生就绪 ({recovery_ms:.0f}ms) pos={self.state.pos} cause={cause!r}")
 
         if self.observer is not None:
             self.observer.on_death_recovered(
                 self.state,
-                respawn_ms=respawn_ms,
+                respawn_ms=recovery_ms,
                 cause=cause,
                 death_pos=death_pos,
                 before_inv_fp=pre_death_inv,
@@ -994,7 +1014,7 @@ class MainLoop:
                 except ApiError as e:
                     if e.code not in SESSION_CODES and e.code != "not_ready":
                         raise  # 只剩致命错误
-                    if self.config.stop_on_death and (e.code in ("dead", "death_loop_cooldown") or self._is_dead_now()):
+                    if self.config.stop_on_death and (e.code in _DEATH_CODES or self._is_dead_now()):
                         self._record_death_and_stop(pre_inv_fp, initial_err=e, cause_hint=str(e))
                         stop_reason = "death_stopped"
                         break
@@ -1200,19 +1220,19 @@ class MainLoop:
                             self.observer.tape.end_skill_slice()
                         active_skill.abort()
                         code, extra = failure(e)
-                        is_death_err = (
+                        is_real_death = (
                             died_during_skill
-                            or code in ("dead", "not_connected", "death_loop_cooldown")
+                            or code in _DEATH_CODES
                             or (
                                 code == "interrupted"
                                 and extra.get("cause", extra.get("interrupted_by")) == "death"
                             )
                             or self._is_dead_now()
                         )
+                        needs_session_recovery = is_real_death or code == "not_connected"
                         self.recent_failures.append(f"{active_skill.name}: {e}")
                         self.log(f"[loop] 技能中断 {active_skill}: {e}")
-                        real_death_from_refresh = False
-                        if not is_death_err:
+                        if not needs_session_recovery:
                             try:
                                 self.state.refresh_status(self.client, max_age_s=0)
                             except ApiError as refresh_err:
@@ -1220,11 +1240,11 @@ class MainLoop:
                                     raise
                                 # 会话类错误按死亡/断线恢复；网关抖动不算死亡，留给下一拍退避刷新
                                 if refresh_err.code in SESSION_CODES:
-                                    is_death_err = True
-                                    real_death_from_refresh = refresh_err.code in ("dead", "death_loop_cooldown")
+                                    needs_session_recovery = True
+                                    is_real_death = refresh_err.code in _DEATH_CODES
                                 else:
                                     self._note_outage(refresh_err)
-                        if not is_death_err and code in ("interrupted", "busy"):
+                        if not needs_session_recovery and code in ("interrupted", "busy"):
                             stop_fn = getattr(self.executor, "stop", None)
                             if code == "busy":
                                 busy_unreleased = False
@@ -1250,17 +1270,17 @@ class MainLoop:
                                     stop_fn(raise_on_error=False)
                                 if code == "interrupted":
                                     self._maybe_set_hurt_flee_intent(failed_name, extra)
-                        elif not is_death_err:
+                        elif not needs_session_recovery:
                             self._unreleased_busy_streak = 0
                         if failed_name == "emergency_escape" or getattr(decision, "safety_escape", False):
                             self._acknowledge_safety_intent(completed=False)
-                        environment = e if isinstance(e, EnvBlocked) and not is_death_err else None
+                        environment = e if isinstance(e, EnvBlocked) and not needs_session_recovery else None
                         if environment is not None:
                             self._path_failures.pop(active_skill.goal, None)
                             self.planner.record_environment_block(active_skill, environment, self.state)
                         else:
                             skills_replan += 1
-                            if code in ("path_not_found", "stalled") and not is_death_err:
+                            if code in ("path_not_found", "stalled") and not needs_session_recovery:
                                 streak = self._path_failures.get(active_skill.goal, 0) + 1
                                 self._path_failures[active_skill.goal] = streak
                             else:
@@ -1279,7 +1299,7 @@ class MainLoop:
                             else:
                                 active_skill.mark_failed()
                         if self.observer is not None:
-                            if not is_death_err and (self.state.st.get("sneaking") or self.state.st.get("blocking")):
+                            if not needs_session_recovery and (self.state.st.get("sneaking") or self.state.st.get("blocking")):
                                 try:
                                     self.state.refresh_status(self.client, max_age_s=0)
                                 except ApiError as refresh_err:
@@ -1291,9 +1311,9 @@ class MainLoop:
                                 self.state,
                                 error_code="env_blocked" if environment is not None else code,
                                 error_msg=str(e),
-                                died_or_disconnected=is_death_err,
+                                died_or_disconnected=needs_session_recovery,
                                 **({"environment": environment} if environment is not None else {}),
-                                **({"environment_recovery": True} if decision.environment_recovery and not is_death_err else {}),
+                                **({"environment_recovery": True} if decision.environment_recovery and not needs_session_recovery else {}),
                             )
                         if environment is None and hasattr(self.planner, "record_skill_outcome"):
                             self.planner.record_skill_outcome(
@@ -1307,23 +1327,15 @@ class MainLoop:
                                 ),
                             )
                         active_skill = None
-                        if is_death_err:
+                        if needs_session_recovery:
                             init_api_err = e if isinstance(e, ApiError) else None
-                            is_real_death = (
-                                died_during_skill
-                                or real_death_from_refresh
-                                or code in ("dead", "death_loop_cooldown")
-                                or (
-                                    code == "interrupted"
-                                    and extra.get("cause", extra.get("interrupted_by")) == "death"
-                                )
-                                or self._is_dead_now()
-                            )
-                            if self.config.stop_on_death and is_real_death:
+                            if self.config.stop_on_death and (is_real_death or self._is_dead_now()):
                                 self._record_death_and_stop(pre_inv_fp, initial_err=init_api_err, cause_hint=str(e))
                                 stop_reason = "death_stopped"
                                 break
-                            if self._recover_guarded(pre_inv_fp, initial_err=init_api_err):
+                            if self._recover_guarded(
+                                pre_inv_fp, initial_err=init_api_err, death_signaled=is_real_death,
+                            ):
                                 deaths_recovered += 1
                 except Fatal as e:
                     self._abort_fatal_skill(active_skill, e)
