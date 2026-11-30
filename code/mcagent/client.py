@@ -122,7 +122,7 @@ ACTION_TIMEOUT = {
     "interact": 30,
     "craft": 30,
     "window/act": 40,
-    "window/view": 20,
+    "window/view": 45,  # 本地桥最多先靠近 20s 再等 windowOpen 20s；给错误回执留余量。
 }
 
 
@@ -602,13 +602,27 @@ class Client:
 
     # ---- 连接 ----------------------------------------------------------
     def ensure_connected(self, min_interval_s: float = 31.0, timeout: float = 20) -> dict:
-        """遵守规范 §2.1 断线重连间隔 ≥30s 的硬限制后发起 /connect。"""
+        """遵守规范 §2.1 的重连间隔；等待期间若会话自行就绪，不再发 /connect。"""
         if self._last_disconnect_mono is not None and min_interval_s > 0:
-            elapsed = time.monotonic() - self._last_disconnect_mono
-            if elapsed < min_interval_s:
-                wait_s = min_interval_s - elapsed
-                self.log(f"[connect] 距断线 {elapsed:.1f}s，等待 {wait_s:.1f}s 满足 ≥30s 重连间隔")
-                time.sleep(wait_s)
+            reconnect_at = self._last_disconnect_mono + min_interval_s
+            if (remaining := reconnect_at - time.monotonic()) > 0:
+                self.log(f"[connect] 重连冷却剩 {remaining:.1f}s，期间观察会话是否自行就绪")
+            while (now := time.monotonic()) < reconnect_at:
+                poll_s = min(1.0, reconnect_at - now)
+                try:
+                    status = self.status(timeout=poll_s)
+                except ApiError as e:
+                    if e.kind == FATAL:
+                        raise
+                else:
+                    if status.get("ready"):
+                        self.invalidate_block_cache()
+                        self._last_disconnect_mono = None
+                        self.log("[connect] 会话已自行就绪，跳过 /connect")
+                        return {"ok": True, "already_connected": True, "ready": True}
+                pause = now + poll_s - time.monotonic()
+                if pause > 0:
+                    time.sleep(pause)
         res = self.connect(timeout=timeout)
         self._last_disconnect_mono = None
         return res

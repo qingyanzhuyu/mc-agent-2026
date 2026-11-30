@@ -1564,8 +1564,12 @@ class Executor:
                         if name in NON_IDEMPOTENT_ACTIONS and (status_tag == "unknown" or before_fp is None):
                             raise Replan(f"{name} 响应丢失且无法可靠判重，停止重试") from e
 
+                    # 窗口查看可能自动靠近目标。响应丢失或确实断线时交主循环重观测，
+                    # 不在锁内盲重开，也不在重连后沿用旧站位的目标。
+                    if name == "window/view" and e.code in ("network", "not_connected"):
+                        raise Replan(str(e)) from e
                     retryable = e.kind == RETRY and not (
-                        e.code == "timeout" and attempt_elapsed >= _NO_RETRY_TIMEOUT_ELAPSED_S
+                        e.code in ("timeout", "window_timeout") and attempt_elapsed >= _NO_RETRY_TIMEOUT_ELAPSED_S
                     ) and not (e.code == "window_timeout" and name in NON_IDEMPOTENT_ACTIONS)
                     if retryable and attempt <= retries:
                         try:

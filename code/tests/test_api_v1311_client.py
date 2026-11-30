@@ -5,14 +5,17 @@
 """
 from __future__ import annotations
 
+import time
 import unittest
 from typing import Any
+from unittest.mock import patch
 
 import requests
 
 from mcagent.client import CODE_CLASS, FATAL, REPLAN, RETRY, ApiError, Client, Config
 from mcagent.planner.decision import validate as validate_decision
 from mcagent.runtime import Executor, Fatal, Replan, State
+from mcagent.skills.base import failure
 from tests.test_d0_core import FakeResponse, FakeSession
 
 
@@ -227,6 +230,97 @@ class ControlRetryTests(unittest.TestCase):
         with self.assertRaises(Replan):
             ex.attack(812, max_hits=1)
         self.assertEqual(hits.count("attack"), 1)
+
+
+class WindowViewRecoveryTests(unittest.TestCase):
+    def test_failed_window_view_does_not_replay_target(self) -> None:
+        underground = [-3.5, 46, 0.5]
+        for code in ("window_timeout", "network", "not_connected"):
+            with self.subTest(code=code):
+                now = 100.0
+                opens = 0
+                stops = 0
+
+                def advance(seconds):
+                    nonlocal now
+                    now += seconds
+
+                def handler(method, url, headers, body):
+                    nonlocal stops
+                    if url.endswith("/status"):
+                        return FakeResponse(payload={"ok": True, "result": {
+                            "ready": True, "pos": underground, "busy": None if stops else "window/view",
+                        }})
+                    if url.endswith("/stop"):
+                        stops += 1
+                        return FakeResponse(payload={"ok": True, "result": {"released": True}})
+                    self.fail(f"unexpected request: {method} {url}")
+
+                client = _client(handler)
+                post = client.session.post
+
+                def post_with_deadline(url, *, headers, data, timeout):
+                    nonlocal opens
+                    if not url.endswith("/window/view"):
+                        return post(url, headers=headers, data=data, timeout=timeout)
+                    opens += 1
+                    if code == "network" or (code == "window_timeout" and timeout <= 20):
+                        advance(timeout)
+                        raise requests.ReadTimeout("no response before HTTP timeout")
+                    if code == "window_timeout":
+                        advance(20)
+                    return FakeResponse(payload={"ok": False, "error": {"code": code}})
+
+                ex = Executor(client, State(), log=lambda *_: None)
+                with (
+                    patch.object(client.session, "post", side_effect=post_with_deadline),
+                    patch("mcagent.client.time", wraps=time) as client_clock,
+                    patch("mcagent.runtime.time", new=client_clock),
+                ):
+                    client_clock.monotonic.side_effect = lambda: now
+                    client_clock.sleep.side_effect = advance
+                    with self.assertRaises(Replan) as error:
+                        ex.window_view({"pos": [-3, 46, 0]})
+                    self.assertEqual(failure(error.exception)[0], code)
+                    if code == "network":
+                        self.assertEqual(ex.state.pos, underground)
+                self.assertEqual(opens, 1)
+                self.assertEqual(stops, int(code == "network"))
+
+    def test_reconnect_cooldown_observes_auto_recovery_without_early_connect(self) -> None:
+        for auto_recovery in (True, False):
+            with self.subTest(auto_recovery=auto_recovery):
+                now = 100.0
+                connect_times = []
+
+                def advance(seconds):
+                    nonlocal now
+                    now += seconds
+
+                def handler(method, url, headers, body):
+                    if url.endswith("/status"):
+                        if auto_recovery and now >= 101:
+                            return FakeResponse(payload={"ok": True, "result": {"ready": now >= 103}})
+                        return FakeResponse(payload={"ok": False, "error": {"code": "not_connected"}})
+                    if url.endswith("/connect"):
+                        connect_times.append(now)
+                        return FakeResponse(payload={"ok": True, "result": {"ok": True}})
+                    self.fail(f"unexpected request: {method} {url}")
+
+                client = _client(handler)
+                with patch("mcagent.client.time", wraps=time) as clock:
+                    clock.monotonic.side_effect = lambda: now
+                    clock.sleep.side_effect = advance
+                    with self.assertRaisesRegex(ApiError, "not_connected"):
+                        client.status()
+                    result = client.ensure_connected()
+                if auto_recovery:
+                    self.assertEqual(result, {"ok": True, "already_connected": True, "ready": True})
+                    self.assertEqual(connect_times, [])
+                    self.assertEqual(now, 103.0)
+                else:
+                    self.assertEqual(result, {"ok": True})
+                    self.assertEqual(connect_times, [131.0])
 
 
 class DecisionAttackCrossRuleTests(unittest.TestCase):

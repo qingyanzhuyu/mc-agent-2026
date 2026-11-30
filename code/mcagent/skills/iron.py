@@ -80,7 +80,7 @@ PROSPECT_STEPS = 6
 SHALLOW_IRON_Y = 16
 MAX_PROSPECT_STEPS = 56
 MAX_ORE_ROUTE_FAILURES = 3
-POLL_SECONDS = 0.5
+POLL_SECONDS = 2.0  # §4.9: 每次查看都会重新打开炉窗，不用高频轮询。
 # 同连接、维度、区块和生存阶段共享不可达矿点记忆，及水矿洞/已耗尽矿井区块黑名单。
 _SESSION_EXCLUDED = WeakKeyDictionary()
 _FLOODED_CHUNKS = WeakKeyDictionary()
@@ -1219,7 +1219,7 @@ class SmeltIron(Skill):
         sec = smelt_seconds_per_item(kind)
         wait_limit = int(sec * batch + 20)
         deadline = time.monotonic() + sec * batch + 20
-        max_polls = int(sec / POLL_SECONDS * batch) + 11
+        max_polls = math.ceil((sec * batch + 20) / POLL_SECONDS) + 1
         view = {}
 
         def ready():
