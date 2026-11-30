@@ -15,6 +15,7 @@ from unittest.mock import patch
 
 from mcagent.client import ApiError
 from mcagent.loop import reset_world_memo
+from mcagent.loop.policy import RulePlanner
 from mcagent.loop.starter_skills import (
     KNOWN_TABLES,
     PROTECTED_ZONES,
@@ -22,7 +23,7 @@ from mcagent.loop.starter_skills import (
     _is_protected,
     has_known_table,
 )
-from mcagent.runtime import Replan
+from mcagent.runtime import EnvBlocked, Replan
 from mcagent.skills import make
 from mcagent.skills import nav
 from mcagent.skills.base import _COOLDOWN, failure, rec
@@ -69,7 +70,7 @@ class NavRecoverySkillWorld(RichGridWorld):
     def _int_coord(pos: Sequence[float]) -> tuple[int, int, int]:
         return (int(pos[0]), int(pos[1]), int(pos[2]))
 
-    def get_block(self, pos) -> dict:
+    def get_block(self, pos, *, use_cache=True) -> dict:
         k = tuple(pos)
         norm_k = self._norm_coord(pos)
         int_k = self._int_coord(pos)
@@ -690,6 +691,116 @@ class ScoutIslandL2PrimitivesRecoveryTests(unittest.TestCase):
                 drive(make("scout_island", {"radius": 32}), ex, state)
 
         self.assertEqual(VISITED_ANCHORS, [])
+
+
+class ScoutMineStallTests(unittest.TestCase):
+    def setUp(self):
+        reset_world_memo()
+        _COOLDOWN.clear()
+        self.addCleanup(reset_world_memo)
+        self.addCleanup(_COOLDOWN.clear)
+
+    def _mine(self, *, distant_land=True):
+        blocks = {
+            (0, 42, 0): "stone",
+            (-1, 43, 0): "stone",
+            (-2, 44, 0): "stone",
+            (0, 43, -1): "stone",
+            (0, 44, -2): "stone",
+        }
+        if distant_land:
+            blocks[(-6, 50, 0)] = "stone"
+        return NavRecoverySkillWorld(pos=(0.3, 43, 0.3), blocks=blocks, move_failures={"*": "stalled"})
+
+    def test_stalled_step_can_climb_with_control(self):
+        world = self._mine()
+        status = world.status
+        airborne_sample = False
+
+        def stall_west(dest, *, rng, move_count):
+            nonlocal airborne_sample
+            if dest == [-0.5, 44.0, 0.5] and rng == 0.4:
+                airborne_sample = True
+            return None
+
+        def status_after_stop(**kwargs):
+            nonlocal airborne_sample
+            st = status(**kwargs)
+            if airborne_sample:
+                airborne_sample = False
+                return {**st, "on_ground": False}  # the watchdog released /move_to mid-hop
+            return st
+
+        world.move_handler = stall_west
+        world.status = status_after_stop
+
+        def jump(*, forward, jump, yaw, ms, stop_on):
+            self.assertTrue(forward and jump)
+            self.assertAlmostEqual(yaw, math.pi / 2)
+            self.assertLessEqual(ms, 400)
+            self.assertEqual(stop_on, ("hurt", "death"))
+            world.st["pos"] = [-0.5, 44.0, 0.3]
+            return {"pos": list(world.st["pos"])}
+
+        world.control = jump
+        ex, state = world.session()
+        drive(make("scout_island", {"radius": 36}), ex, state, max_steps=20)
+        self.assertEqual(state.pos, [-0.5, 44.0, 0.3])
+
+    def test_unsafe_control_lane_leaves_next_stair_available(self):
+        for obstacle, name in (((-2, 44, 0), "air"), ((-1, 44, -1), "lava")):
+            with self.subTest(obstacle=obstacle):
+                reset_world_memo()
+                world = self._mine()
+                world.blocks[obstacle] = name
+                north = (0.5, 44.0, -0.5)
+                world.move_failures[north] = lambda _: ""
+                world.control = lambda **_: self.fail("不应向无挡墙或侧邻岩浆的台阶发按键")
+                ex, state = world.session()
+                drive(make("scout_island", {"radius": 36}), ex, state, max_steps=20)
+                self.assertEqual(state.pos, list(north))
+
+    def test_falling_back_after_ascent_tries_the_other_stair(self):
+        world = self._mine(distant_land=False)
+        west, north = (-0.5, 44.0, 0.5), (0.5, 44.0, -0.5)
+
+        def fall_at_next_step(dest):
+            world.st["pos"] = [0.3, 43, 0.3]
+            return "stalled"
+
+        world.move_failures.update({
+            west: lambda _: "",
+            north: lambda _: "",
+            (-1.5, 45.0, 0.5): fall_at_next_step,
+        })
+        ex, state = world.session()
+        drive(make("scout_island", {"radius": 36}), ex, state, max_steps=20)
+        self.assertEqual(state.pos, list(north))
+
+    def test_unmoved_scout_is_not_redispatched_until_observation_changes(self):
+        for distant_land in (True, False):
+            with self.subTest(distant_land=distant_land):
+                reset_world_memo()
+                world = self._mine(distant_land=distant_land)
+                jumps = []
+
+                def immobile_jump(**keys):
+                    jumps.append(keys["yaw"])
+                    # A positive receipt is not evidence that the bot reached the next step.
+                    return {"moved": 1, "pos": [-0.5, 44.0, 0.3]}
+
+                world.control = immobile_jump
+                ex, state = world.session()
+                planner = RulePlanner(ledger=(), registry={"scout_island": type(make("scout_island"))})
+                scout = planner.choose(state).skill
+                with self.assertRaises(EnvBlocked) as ctx:
+                    drive(scout, ex, state, max_steps=20)
+                self.assertEqual(state.pos, [0.3, 43, 0.3])
+                self.assertEqual(jumps, [math.pi / 2, 0])
+                planner.record_environment_block(scout, ctx.exception, state)
+                self.assertIsNone(planner.choose(state).skill)
+                state.set_status({**state.st, "pos": [0.3, 44.0, -0.5]})
+                self.assertEqual(planner.choose(state).skill.name, "scout_island")
 
 
 class CraftGearAndMineStoneStalledHandlingTests(unittest.TestCase):

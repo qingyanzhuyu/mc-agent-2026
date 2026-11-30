@@ -22,6 +22,7 @@ from ..skills.base import Param, Skill, failure, rec
 from ..skills.items import AIR, MINE_TRAILS, NAV_FAIL_CODES, bare, best_pickaxe, is_clear_space, pick_placeable, total_placeable
 from ..skills.mine_return import is_underground_in_mine, return_to_surface_from_mine
 from ..skills.ore_ledger import mine_reachable_ores_and_record
+from ..skills.reach import settle_dry_landing
 from ..skills.recipes import craft_recipe
 from ..skills.registry import register
 from ..skills.sightline import (
@@ -615,6 +616,71 @@ class EatFood(Skill):
         )
 
 
+def _jump_stalled_scout_step(
+    ex: "Executor", st: dict, origin: tuple[int, int, int], nx: int, nz: int,
+) -> Generator[dict, None, bool]:
+    """Try one short jump onto a backed stair, without relying on the pathfinder."""
+    ix, fy, iz = origin
+    dx, dz = nx - ix, nz - iz
+    x, y, z = st["pos"]
+    if (
+        abs(dx) + abs(dz) != 1 or tuple(map(math.floor, (x, y, z))) != origin
+        or y != fy or not st.get("on_ground") or not st.get("alive", True)
+        or st.get("in_vehicle") or st.get("in_water") or st.get("in_lava")
+        or st.get("on_fire")
+        or (st.get("speed") or 0) > 0.1
+        or not callable(getattr(ex.client, "control", None))
+    ):
+        return False
+    lateral = z - iz if dx else x - ix
+    if abs(lateral - 0.5) > 0.2 + 1e-9:
+        return False
+
+    def read(x: int, y: int, z: int) -> str:
+        return bare(ex.client.get_block([x, y, z], use_cache=False).get("name"))
+
+    def stable(name: str) -> bool:
+        return name in SAFE_GROUND and name not in ("sand", "gravel")
+
+    def benign(name: str) -> bool:
+        return name in AIR or stable(name)
+
+    bx, bz = nx + dx, nz + dz
+    try:
+        if not (stable(read(ix, fy - 1, iz)) and stable(read(nx, fy, nz)) and stable(read(bx, fy + 1, bz))):
+            return False
+        if any(read(x, y, z) not in AIR for x, y, z in (
+            (ix, fy, iz), (ix, fy + 1, iz), (ix, fy + 2, iz), (nx, fy + 1, nz), (nx, fy + 2, nz),
+        )):
+            return False
+        if not all(benign(read(x, y, z)) for x, y, z in (
+            (ix, fy + 3, iz), (nx, fy + 3, nz), (bx, fy + 2, bz), (bx, fy + 3, bz),
+        )):
+            return False
+        # /status rounds to 0.1; at a reported 0.3/0.7 the 0.6-wide body may overlap the flank.
+        if abs(lateral - 0.5) > 0.15:
+            side = -1 if lateral < 0.5 else 1
+            if not all(benign(read(x + side * abs(dz), y, z + side * abs(dx)))
+                       for x, z in ((ix, iz), (nx, nz), (bx, bz)) for y in range(fy, fy + 4)):
+                return False
+    except ApiError as e:
+        if e.code not in ("not_loaded", "not_ready"):
+            raise
+        return False
+
+    yaw = math.atan2(-dx, -dz)
+    try:
+        result = ex.control(forward=True, jump=True, yaw=yaw, ms=400, stop_on=("hurt", "death"))
+    except Replan as e:
+        code, _ = failure(e)
+        if code not in NAV_FAIL_CODES and code != "unsupported_api":
+            raise
+        yield rec("control", yaw=yaw, error_code=code, reason="scout_stalled_step")
+    else:
+        yield rec("control", result, yaw=yaw, reason="scout_stalled_step")
+    return True
+
+
 @register
 class ScoutIsland(Skill):
     name = "scout_island"
@@ -628,6 +694,8 @@ class ScoutIsland(Skill):
         st, cur = _refresh_stance(ex, state)
         scout_start_pos = list(cur)
         dim, memo, r = _dim_of(st), memo_for(state), int(self.args["radius"])
+        underground = dim.removeprefix("minecraft:") == "overworld" and cur[1] < 58.0
+        stalled_exit = False
         if _is_valid_pos3(cur):
             memo.mark_grid_visited(cur, dimension=dim)
         summary = ex.client.find_blocks(radius=r, limit=64)
@@ -652,6 +720,7 @@ class ScoutIsland(Skill):
                     if code not in NAV_FAIL_CODES:
                         raise
                     trail_nav_failed = True
+                    stalled_exit = code == "stalled"
                     yield rec("move_to", pos=wp, fingerprints=hits, error_code=code)
                     break
                 moved_trail = True
@@ -714,6 +783,23 @@ class ScoutIsland(Skill):
                 climb_cands.append((grid_visited_pen, visited_pen, p[1] - cur[1], closer_to_wood, wood_order, -spiral_proj, p))
 
         attempted_recovery, attempted_water_escape = False, False
+        tried_stair_edges: set[tuple[tuple[int, int, int], int, int]] = set()
+
+        def _suspend_stalled_exit() -> None:
+            if not underground or not stalled_exit:
+                return
+            end_st, end = _refresh_stance(ex, state)
+            if (
+                _dim_of(end_st) == dim and end_st.get("alive", True)
+                and not end_st.get("in_water") and not end_st.get("in_lava")
+                and not end_st.get("in_vehicle") and math.dist(end, scout_start_pos) < 0.8
+            ):
+                raise EnvBlocked(
+                    "地下寻路和近场脱困未能离开原处，挂起探图",
+                    missing_predicate="mine_exit_route",
+                    searched_volume="近场落脚点与上阶、可见陆地及已知返程路点",
+                    wake_on="cell_or_inventory_changed",
+                )
 
         def _try_water_escape() -> Generator[dict, None, bool]:
             nonlocal attempted_water_escape, st, cur
@@ -738,7 +824,7 @@ class ScoutIsland(Skill):
             goal_y: Optional[float] = None,
         ) -> Generator[dict, None, bool]:
             """被周围方块围困在矿井/地表凹坑时，优先持镐或徒手挖软壁开 1~4 级 1x2 阶梯，否则用两列交替 step_up_1x2 连续垫块搭路脱困。"""
-            nonlocal st, cur
+            nonlocal st, cur, stalled_exit
             if not allow_above_sea and cur[1] >= 62.0:
                 return False
             vc = _voxel_cache(state)
@@ -814,6 +900,8 @@ class ScoutIsland(Skill):
                 *, allow_falling_solid: bool = False,
             ) -> bool:
                 nx, nz = ix + dx, iz + dz
+                if ((ix, fy, iz), nx, nz) in tried_stair_edges:
+                    return False
                 if _is_protected([nx, fy, nz]) or _is_protected([nx, fy + 1, nz]):
                     return False
                 floor_n = bare(_get_block(ex, vc, [nx, fy, nz], dim).get("name", ""))
@@ -972,16 +1060,38 @@ class ScoutIsland(Skill):
                     break
                 up_dest = [nx + 0.5, float(fy + 1), nz + 0.5]
                 before_step_pos = list(cur)
+                origin = (overhead_cells[0][0], fy, overhead_cells[0][2])
+                if underground:
+                    tried_stair_edges.add((origin, nx, nz))
                 try:
                     moved_u = _bounded_move_to(ex, up_dest, rng=0.4, timeout=20.0)
                 except Replan as e:
-                    if failure(e)[0] not in NAV_FAIL_CODES:
+                    code, _ = failure(e)
+                    if code not in NAV_FAIL_CODES:
                         raise
-                    yield rec("move_to", pos=up_dest, fingerprints=hits, error_code=failure(e)[0])
-                    break
-                yield rec("move_to", moved_u, pos=up_dest, fingerprints=hits)
-                st, cur = _refresh_stance(ex, state)
-                if math.dist(cur, before_step_pos) < 0.35:
+                    yield rec("move_to", pos=up_dest, fingerprints=hits, error_code=code)
+                    if underground and code == "stalled":
+                        stalled_exit = True
+                        # /stop can release a stuck pathfinder mid-hop; reobserve after landing.
+                        st = settle_dry_landing(ex, state)
+                        cur = st.get("pos") or state.pos
+                        if (
+                            _dim_of(st) == dim and st.get("pos")
+                            and (yield from _jump_stalled_scout_step(ex, st, origin, nx, nz))
+                        ):
+                            st = settle_dry_landing(ex, state)
+                            cur = st.get("pos") or state.pos
+                    else:
+                        st, cur = _refresh_stance(ex, state)
+                        if not underground:
+                            break
+                else:
+                    yield rec("move_to", moved_u, pos=up_dest, fingerprints=hits)
+                    st, cur = _refresh_stance(ex, state)
+                if underground:
+                    if tuple(map(math.floor, cur)) != (nx, fy + 1, nz):
+                        continue
+                elif math.dist(cur, before_step_pos) < 0.35:
                     break
                 if pick and bare((st.get("held") or {}).get("name")) != pick:
                     state.refresh_inventory(ex.client)
@@ -1228,6 +1338,8 @@ class ScoutIsland(Skill):
                             break
                     if not climbed_layer:
                         break
+                if underground:
+                    st, cur = _refresh_stance(ex, state)
                 escaped_up = float(cur[1]) > target_y + 0.5
 
             if escaped_up:
@@ -1264,7 +1376,7 @@ class ScoutIsland(Skill):
 
         def _try_underground_surface_escape() -> Generator[dict, None, bool]:
             """身处地下矿坑且近场石壁全无两格净空时，优先回已知地表站点/草地，否则安全向上挖阶梯脱困。"""
-            nonlocal st, cur
+            nonlocal st, cur, stalled_exit
             # 1) 优先尝试回到已知地表工作站或高处草地
             surface_targets: list[list[float]] = []
             station_cells: list[tuple[int, int, int]] = []
@@ -1299,9 +1411,11 @@ class ScoutIsland(Skill):
                 try:
                     moved_s = _bounded_move_to(ex, dest, rng=2, timeout=30.0)
                 except Replan as e:
-                    if failure(e)[0] not in NAV_FAIL_CODES:
+                    code, _ = failure(e)
+                    if code not in NAV_FAIL_CODES:
                         raise
-                    yield rec("move_to", pos=dest, fingerprints=hits, error_code=failure(e)[0])
+                    stalled_exit |= code == "stalled"
+                    yield rec("move_to", pos=dest, fingerprints=hits, error_code=code)
                     st, cur = _refresh_stance(ex, state)
                     continue
                 yield rec("move_to", moved_s, pos=dest, fingerprints=hits)
@@ -1330,6 +1444,7 @@ class ScoutIsland(Skill):
                 return
             if (yield from _recover_with_guard(list(target_wood.pos) if target_wood is not None else None)):
                 return
+            _suspend_stalled_exit()
             raise Replan("周边未找到可安全落脚的新陆地方块（防虚空不盲走）")
 
         # 落水时先找最近的干燥落脚点；在陆地上优先低惩罚组，缺木时同组优先靠近已知远木，否则优先沿螺旋外推方向探索未访问 32x32 网格。
@@ -1375,6 +1490,7 @@ class ScoutIsland(Skill):
                 if code not in NAV_FAIL_CODES:
                     raise
                 last_nav_err = e
+                stalled_exit |= code == "stalled"
                 yield rec("move_to", pos=dest, fingerprints=hits, error_code=code)
                 st, cur = _refresh_stance(ex, state)
                 if code == "stalled" and (yield from _try_water_escape()):
@@ -1419,6 +1535,7 @@ class ScoutIsland(Skill):
             fallback_dest = cands[0][-1] if cands else (list(target_wood.pos) if target_wood is not None else None)
             if (yield from _recover_with_guard(fallback_dest)):
                 return
+        _suspend_stalled_exit()
         if last_nav_err is not None:
             raise last_nav_err
         raise Replan("周边未找到有两格空气的安全新陆地站位（防虚空不盲走）")
