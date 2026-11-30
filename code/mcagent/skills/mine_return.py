@@ -22,7 +22,6 @@ from .items import (
     AIR,
     NAV_FAIL_CODES,
     PASSABLE_COVER,
-    PICKAXE_ORDER,
     PLACEABLE_BLOCKS,
     STONE_OR_BETTER_PICKS,
     bare,
@@ -35,9 +34,11 @@ from .items import (
 from .mining import SOLID_SUPPORT, MiningToolUnavailable, prepare_mining_pick
 from .nav import overlaps_player_aabb
 from .nav_control import available as control_available, control_climb_stair
+from .observations import refresh_inventory as _fresh_inventory
+from .ore_ledger import pickaxe_for_ore, record_ore_observations, required_picks_for_ore
 from .recipes import RECIPES, _ingredient_items, craft_recipe
 from .sightline import DIG_EYE_REACH, STATION_EYE_REACH, block_cell, can_reach_block, eye_to_block_dist
-from .voxel_cache import get_cached_blocks, has_batch_get_blocks, voxel_cache_for
+from .voxel_cache import get_block_snapshot, get_cached_blocks, has_batch_get_blocks, voxel_cache_for
 from .world_memo import ALL_LOG_BLOCKS, memo_for
 
 Cell = tuple[int, int, int]
@@ -45,7 +46,6 @@ _PLANK_INPUTS = {
     item: _ingredient_items(recipe.ingredients[0][0])
     for item, recipe in RECIPES.items() if item.endswith("_planks")
 }
-_ANY_PICKAXE: frozenset[str] = frozenset(PICKAXE_ORDER)
 _SOFT_HAND_DIG: frozenset[str] = frozenset({
     "dirt", "grass_block", "coarse_dirt", "rooted_dirt", "podzol", "mud", "clay", "gravel", "sand", "red_sand", "snow_block", "moss_block",
 })
@@ -184,9 +184,11 @@ def _cur_status(ex: Executor, state: State) -> tuple[dict[str, Any], list[float]
     return st, list(st.get("pos") or state.pos), bare(st.get("dimension")).strip().lower() or "overworld"
 
 
-def _probe_name(ex: Executor, pos: Sequence[int], vc=None, dim: str = "overworld") -> str:
+def _probe_name(ex: Executor, pos: Sequence[int], vc=None, dim: str = "overworld", *, force: bool = False) -> str:
     try:
-        blk = vc.get_block(ex.client, list(pos), dimension=dim) if vc is not None else ex.client.get_block(list(pos))
+        cell = list(pos)
+        blk = (vc.get_block(ex.client, cell, dimension=dim) if vc is not None
+               else get_block_snapshot(ex.client, cell, force=force))
         return bare(blk.get("name"))
     except ApiError as exc:
         if exc.code in ("not_loaded", "not_ready"):
@@ -370,6 +372,10 @@ def _blocked_without_pick(reason: str) -> EnvBlocked:
     )
 
 
+def _record_preserved_ore(state: State, cell: Sequence[int], name: str, dim: str, st: dict) -> None:
+    record_ore_observations(state, ({"name": name, "pos": cell},), dimension=dim, origin=st)
+
+
 def _climb_out_stairs(
     ex: Executor,
     state: State,
@@ -400,6 +406,7 @@ def _climb_out_stairs(
             return True
         if cur[1] >= max_y:
             return False
+        state.refresh_inventory(ex.client)
         pick_blocker = None
         if best_pickaxe(state) is None:
             pick_blocker = yield from _recover_climb_pick(ex, state)
@@ -416,6 +423,7 @@ def _climb_out_stairs(
         if failed_control is not None and failed_control[:2] != (dim, stance):
             state._mine_control_failed_edge = failed_control = None
         chosen: Optional[tuple[Cell, bool]] = None  # (台阶承重格, 需垫块)
+        ore_step: Optional[tuple[Cell, bool]] = None
         blocked_by_rock = False
 
         dir_order: list[tuple[int, int]] = [(1, 0), (-1, 0), (0, 1), (0, -1)]
@@ -440,7 +448,7 @@ def _climb_out_stairs(
                         probe_cells.add((nx + ox, cy + oy, nz + oz))
             vc.get_blocks_batch(ex.client, sorted(probe_cells), dimension=dim)
 
-        # 先找实心台阶，再考虑用垫块造台阶。
+        # 不动矿优先；同类候选仍按实心台阶、垫块、原方向顺序选。
         for need_place in (False, True) if can_place else (False,):
             for dx, dz in dir_order:
                 nx, nz = ix + dx, iz + dz
@@ -470,13 +478,33 @@ def _climb_out_stairs(
                 dig_cells = ((ix, fy + 2, iz), (nx, fy + 1, nz), (nx, fy + 2, nz))
                 if _step_touches_lava(ex, dig_cells, vc=vc, dim=dim):
                     continue
-                if pick_blocker is not None and any(n not in _SOFT_HAND_DIG and not is_clear_space(n) for n in names):
-                    blocked_by_rock = True
+                cuts_ore = blocked_cut = False
+                for cell, name in zip(dig_cells, names):
+                    is_ore = bool(required_picks_for_ore(name))
+                    if is_ore and pickaxe_for_ore(state, name) is None:
+                        fresh = _probe_name(ex, cell, force=True)
+                        is_ore = bool(required_picks_for_ore(fresh))
+                        if is_ore and (fresh == name or pickaxe_for_ore(state, fresh) is None):
+                            _record_preserved_ore(state, cell, fresh, dim, st)
+                            blocked_cut = True
+                        name = fresh
+                    cuts_ore |= is_ore
+                    if not name or name in _UNSAFE_CLIMB:
+                        blocked_cut = True
+                    elif pick_blocker is not None and name not in _SOFT_HAND_DIG and not is_clear_space(name):
+                        blocked_by_rock = blocked_cut = True
+                if blocked_cut:
+                    continue
+                if cuts_ore:
+                    if ore_step is None:
+                        ore_step = (step, need_place)
                     continue
                 chosen = (step, need_place)
                 break
             if chosen is not None:
                 break
+        if chosen is None:
+            chosen = ore_step
         if chosen is None:
             if blocked_by_rock and pick_blocker is not None:
                 raise _blocked_without_pick(pick_blocker)
@@ -501,37 +529,66 @@ def _climb_out_stairs(
             yield rec("place", pres, item=blk, pos=step_cell, reason="mine_return_climb")
         # 只挖非空块，并核对原地视线，避免 dig 自动寻路踏入半成品台阶。
         for cell in ([ix, fy + 2, iz], [nx, fy + 1, nz], [nx, fy + 2, nz]):
-            bn = _probe_name(ex, cell)
-            if is_clear_space(bn):
-                continue
-            if not bn or bn in _UNSAFE_CLIMB or not can_reach_block(ex, st, cell, reach=DIG_EYE_REACH):
-                failed_steps.add(edge)
-                break
-            if bn not in _SOFT_HAND_DIG:
-                try:
-                    yield from prepare_mining_pick(ex, state, allowed=_ANY_PICKAXE)
-                except MiningToolUnavailable:
+            ready = recovered = equip_attempted = False
+            equipped_pick = None
+            while True:
+                bn = _probe_name(ex, cell, force=True)
+                if is_clear_space(bn):
+                    ready = True
+                    break
+                if not bn or bn in _UNSAFE_CLIMB or not can_reach_block(ex, st, cell, reach=DIG_EYE_REACH):
+                    failed_steps.add(edge)
+                    break
+                if bn in _SOFT_HAND_DIG:
+                    ready = True
+                    break
+                inv = _fresh_inventory(ex, state)
+                is_ore = bool(required_picks_for_ore(bn))
+                pick = pickaxe_for_ore(state, bn) if is_ore else best_pickaxe(state)
+                if pick is None:
+                    if is_ore:
+                        _record_preserved_ore(state, cell, bn, dim, st)
+                        failed_steps.add(edge)
+                        break  # 镐级不足不补镐，保留矿块并换边。
+                    if recovered:
+                        interrupted_by_pick_loss = "合成后仍无镐"
+                        break
                     blocker = yield from _recover_climb_pick(ex, state)
                     if blocker is not None:
                         interrupted_by_pick_loss = blocker
-                        break  # 重选台阶，优先尝试仍可通过的软块/空通道。
+                        break  # 重选台阶，允许软块/空通道。
                     st, after_craft, craft_dim = _cur_status(ex, state)
                     if st.get("alive") is False or craft_dim != dim:
                         return False
                     if block_cell(after_craft) != stance:
                         break  # 合成后站位变化，重新选台阶。
-                    bn = _probe_name(ex, cell)
-                    if is_clear_space(bn):
-                        continue
-                    if not bn or bn in _UNSAFE_CLIMB or not can_reach_block(ex, st, cell, reach=DIG_EYE_REACH):
-                        failed_steps.add(edge)
-                        break
-                    if bn not in _SOFT_HAND_DIG:
-                        yield from prepare_mining_pick(ex, state, allowed=_ANY_PICKAXE)
+                    recovered = True
+                    continue
+                held = bare((inv.get("held", st.get("held")) or {}).get("name"))
+                if held == pick or ("held" not in inv and equipped_pick == pick):
+                    ready = True
+                    break
+                if equip_attempted:
+                    failed_steps.add(edge)
+                    break
+                equip_attempted = True
+                try:
+                    equipped = ex.equip(pick, "hand")
                 except Replan as err:
+                    code, _ = failure(err)
                     if _is_preemption(err):
                         raise
-                    return False
+                    if code != "missing_item":
+                        return False
+                    yield rec("equip", item=pick, error_code=code, reason="mine_return_climb")
+                else:
+                    equipped_pick = pick
+                    yield rec("equip", equipped, item=pick)
+                # 装备动作让出了控制权；重新查块和手持，不沿用装备前的矿种。
+            if not ready:
+                break
+            if is_clear_space(bn):
+                continue
             try:
                 res = ex.dig(cell, collect=False)
             except Replan as err:
@@ -540,7 +597,7 @@ def _climb_out_stairs(
                 yield rec("dig", pos=cell, error_code=failure(err)[0], reason="mine_return_climb")
                 failed_steps.add(edge)
                 break
-            vc.invalidate(cell, dimension=dim); state.refresh_inventory(ex.client)
+            vc.invalidate(cell, dimension=dim)
             yield rec("dig", res, pos=cell, reason="mine_return_climb")
         else:
             up = [nx + 0.5, float(fy + 1), nz + 0.5]

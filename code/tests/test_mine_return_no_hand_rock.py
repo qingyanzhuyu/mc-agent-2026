@@ -101,6 +101,61 @@ class MineReturnNoHandRockTests(unittest.TestCase):
         self.assertEqual(world.dug_with, [("stone", "wooden_pickaxe"), ("dirt", None), ("dirt", None)])
         self.assertEqual(state.pos, [-0.5, 60.0, 0.5])
 
+    def test_prefers_the_ore_free_rock_step(self):
+        ores = {(1, 60, 0): "iron_ore", (1, 61, 0): "deepslate_iron_ore"}
+        blocks = {**_step_blocks("stone"), **ores,
+                  (-1, 59, 0): "stone", (-1, 60, 0): "stone", (-1, 61, 0): "stone"}
+        for pick in ("wooden_pickaxe", "stone_pickaxe"):
+            with self.subTest(pick=pick):
+                world = _ReturnWorld(blocks, {pick: 1}, held=pick)
+                ex, state = world.session()
+                self.assertTrue(_run(mine_return.return_to_surface_from_mine(ex, state), ex, state))
+                self.assertEqual(state.pos, [-0.5, 60.0, 0.5])
+                self.assertEqual(world.dug_with, [("stone", pick)] * 3)
+                self.assertEqual({pos: world.blocks[pos] for pos in ores}, ores)
+                if pick == "wooden_pickaxe":
+                    self.assertEqual(
+                        {e.pos: e.block for e in memo_for(state).query("iron_ore")}, ores,
+                    )
+
+    def test_equips_a_harvesting_pick_when_the_ore_step_is_the_only_way_out(self):
+        blocks = {**_step_blocks("stone"), (1, 60, 0): "iron_ore"}
+        world = _ReturnWorld(blocks, {"stone_pickaxe": 1, "wooden_pickaxe": 1}, held="wooden_pickaxe")
+        ex, state = world.session()
+        self.assertTrue(_run(mine_return.return_to_surface_from_mine(ex, state), ex, state))
+        self.assertIn(("iron_ore", "stone_pickaxe"), world.dug_with)
+        self.assertNotIn((1, 60, 0), world.blocks)
+
+    def test_keeps_ore_when_the_stone_pick_breaks_after_the_first_cut(self):
+        ore_pos = (1, 60, 0)
+        blocks = {**_step_blocks("stone"), ore_pos: "iron_ore"}
+        world = _ReturnWorld(blocks, {"stone_pickaxe": 1, "wooden_pickaxe": 1},
+                             held="stone_pickaxe", break_pick=True)
+        ex, state = world.session()
+        self.assertFalse(_run(mine_return.return_to_surface_from_mine(ex, state), ex, state))
+        self.assertEqual(world.dug_with, [("stone", "stone_pickaxe")])
+        self.assertEqual(world.blocks[ore_pos], "iron_ore")
+        self.assertEqual([e.pos for e in memo_for(state).query("iron_ore")], [ore_pos])
+
+    def test_rechecks_the_cut_after_equip_and_switches_to_the_side_step(self):
+        ore_pos = (1, 60, 0)
+        blocks = {**_step_blocks("stone"), (0, 61, 0): "dirt",
+                  (-1, 59, 0): "stone", (-1, 60, 0): "stone", (-1, 61, 0): "stone"}
+
+        class ReplacedBlockWorld(_ReturnWorld):
+            def equip(self, item, slot="hand", *, stop_on=None):
+                result = super().equip(item, slot, stop_on=stop_on)
+                self.blocks[ore_pos] = "iron_ore"
+                return result
+
+        world = ReplacedBlockWorld(blocks, {"wooden_pickaxe": 1})
+        ex, state = world.session()
+        self.assertTrue(_run(mine_return.return_to_surface_from_mine(ex, state), ex, state))
+        self.assertEqual(state.pos, [-0.5, 60.0, 0.5])
+        self.assertEqual(world.dug_with, [("dirt", None), ("stone", "wooden_pickaxe"), ("stone", "wooden_pickaxe")])
+        self.assertEqual(world.blocks[ore_pos], "iron_ore")
+        self.assertEqual([e.pos for e in memo_for(state).query("iron_ore")], [ore_pos])
+
     def test_no_supported_table_site_stops_instead_of_reentering_return(self):
         blocks = _step_blocks("stone")
         del blocks[-1, 58, 0]
