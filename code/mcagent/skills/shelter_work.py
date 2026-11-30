@@ -82,7 +82,9 @@ def shelter_work_candidates(state, info):
             and best_fuel_for(state, 1, allow_lava_bucket=False) is not None
             and can_afford_gear(state, "furnace", assume_no_table=needs_table)):
         yield "craft_gear", {"item": "furnace"}
-    if pick in STONE_OR_BETTER_PICKS or (pick == "wooden_pickaxe" and total_cobble(state) < 16):
+    if not info.get("mining_exhausted") and (
+        pick in STONE_OR_BETTER_PICKS or (pick == "wooden_pickaxe" and total_cobble(state) < 16)
+    ):
         yield "mine_stone", {"count": 12}
 
 
@@ -185,7 +187,22 @@ def _dig_face(ex, state, info, cell, *, collect, needs_pick):
 
 def mine_in_shelter(ex, state, count, *, prepare_pick, check_pick):
     """Expand the side cavity from the original stance; never dig the seal or floor underfoot."""
-    for index in range(count):
+    from ..loop.starter_skills import total_cobble
+
+    state.refresh_inventory(ex.client)
+    before_cobble = total_cobble(state)
+    before_drops = {item: state.count(item) for item in MINING_DROPS}
+    dug_rock = False
+
+    def gained_material():
+        return total_cobble(state) > before_cobble or any(
+            state.count(item) > before for item, before in before_drops.items()
+        )
+
+    # After an unproductive budget, check once more for exhaustion without digging again.
+    for index in range(count + 1):
+        if index == count and gained_material():
+            return
         st, info = require_shelter_worksite(ex, state)
         pick = best_pickaxe(state)
         if not pick:
@@ -201,10 +218,14 @@ def mine_in_shelter(ex, state, count, *, prepare_pick, check_pick):
         if target is None:
             target = _covered_face(ex, state, st, info, faces, materials=_SOFT_DIG_BLOCKS, has_pick=False)
         if target is None:
-            if not index:
-                raise EnvBlocked("洞内没有不破坏封闭结构的矿面", missing_predicate="covered_mining_face",
-                                 searched_volume="避难站位眼距内的实体侧壁", wake_on="cell_or_inventory_changed")
-            return
+            if gained_material():
+                return
+            state.set_sealed_shelter({**info, "mining_exhausted": True})
+            raise EnvBlocked("洞内可安全开挖侧壁已耗尽且未采到石头/矿石",
+                             missing_predicate="covered_mining_face",
+                             searched_volume="避难站位眼距内的实体侧壁", wake_on="cell_or_inventory_changed")
+        if index == count:
+            raise Replan("洞内采矿掉落物未入包" if dug_rock else "洞内剥离表土后仍未触及石面")
         cell, needs_pick = target
         if needs_pick:
             yield from prepare_pick(ex, state)
@@ -214,6 +235,7 @@ def mine_in_shelter(ex, state, count, *, prepare_pick, check_pick):
         result = yield from _dig_face(ex, state, info, cell, collect=needs_pick, needs_pick=needs_pick)
         if needs_pick:
             check_pick(state, result)
+            dug_rock = True
 
 
 def _local_station(ex, state, kinds, *, idle_furnace=False):
