@@ -3,20 +3,18 @@
 职责边界（遵循 AGENTS.md §9 与 J11 / J17）：
 - 战略层（规则或模型）统一输出 `Objective(goal_id, budget_s, why, source, started_at)`，两者可互换、可对照。
 - 模型在这条路径上只选台账内的 `goal_id` 与时间预算，不接触坐标、实体 id 或写死科技顺序。
-- 校验器强制核验：在台账内、stage 与战役科技阶段允许、本局未达成、未被环境挂起、
-  `RulePlanner(target_goal=goal_id)` 可展开出至少一个可启动技能；不合法时回喂重问一次，仍不合法回退规则 `Objective`。
+- 校验器强制核验：在台账内、stage 允许、本局未达成、未被环境挂起、`RulePlanner(target_goal=goal_id)`
+  可展开出至少一个可启动技能；不合法时回喂错误原文重问一次，仍不合法交由调用方回退规则 `Objective`。
 - 本文件只出战略决策，不调 `Executor`、不直接发动作 HTTP。
 """
 from __future__ import annotations
 
-from collections import defaultdict
 from dataclasses import dataclass, field
 import math
 import time
 from typing import TYPE_CHECKING, Any, Callable, Collection, Mapping, Optional, Sequence
 
 from ..runtime import State
-from ..skills.items import STONE_OR_BETTER_PICKS, best_pickaxe
 from ..skills.world_memo import memo_for
 from .llm import LLMClient, LLMError
 
@@ -230,50 +228,6 @@ def _unmet_chain_landmarks(
     return tuple(missing)
 
 
-def campaign_tier_exclusions(
-    state: State, ledger_map: Mapping[str, "GoalSpec"], completed_advs: Collection[str],
-) -> dict[str, str]:
-    """返回本拍战役不可选的战略根及原因；定向测试与战术展开不调用。"""
-    from ..loop.goals import IRON_OR_BETTER_PICKS
-
-    pick = best_pickaxe(state)
-    if (
-        pick in IRON_OR_BETTER_PICKS
-        or "minecraft:story/iron_tools" in completed_advs
-        or state.count("diamond") > 0
-        or state.count("obsidian") > 0
-    ):
-        return {}
-
-    # 用完整台账反向走传递前置；判科技阶段不因中间节点已达成或未入菜单而跳过。
-    dependents: dict[str, list[str]] = defaultdict(list)
-    for goal in ledger_map.values():
-        for pid in goal.prereq_goals:
-            dependents[pid].append(goal.id)
-
-    def downstream(*seeds: str) -> set[str]:
-        seen = set(seeds)
-        pending = list(seeds)
-        while pending:
-            for gid in dependents.get(pending.pop(), ()):
-                if gid not in seen:
-                    seen.add(gid)
-                    pending.append(gid)
-        return seen
-
-    # 附魔台可能由世界提供，台账未硬依赖钻石线；附魔仍是跨代目标。
-    late = downstream("iron_tools", "mine_diamond", "form_obsidian", "enter_the_nether", "enchant_item")
-    late.remove("iron_tools")  # 铁镐是阶段出口，不屏蔽它本身。
-    blocked = dict.fromkeys(late, "铁器阶段未解锁（需铁及以上镐、铁镐进度、钻石或黑曜石）")
-    if pick not in STONE_OR_BETTER_PICKS and "minecraft:story/upgrade_tools" not in completed_advs:
-        after_stone = downstream("upgrade_tools")
-        after_stone.remove("upgrade_tools")
-        for goal in ledger_map.values():
-            if goal.tier != "T0_PREP" and (goal.tier != "T1" or goal.id in after_stone):
-                blocked.setdefault(goal.id, "石器阶段未解锁（需石及以上镐或石镐进度）")
-    return blocked
-
-
 def collect_objective_candidates(
     state: State, *, ledger: Optional[Sequence["GoalSpec"]] = None, registry: Optional[dict] = None,
     min_verified: str = "offline", include_stages: Optional[Collection[str]] = None,
@@ -289,16 +243,15 @@ def collect_objective_candidates(
     all_goals: tuple["GoalSpec", ...] = tuple(goals_mod.GOALS if ledger is None else ledger)
     ledger_map = {g.id: g for g in all_goals}
     eff_stages = effective_include_stages(min_verified, include_stages)
+    allowed_stage_set = set(eff_stages)
     focus_ids = (
         {g.id for g in goals_mod.resolve_active_goals(all_goals, include_stages=eff_stages, target_goal=focus_goals)}
         if focus_goals else None
     )
-    if focus_ids is not None:
-        active_pool = tuple(g for g in all_goals if g.id in focus_ids)
-    else:
-        tier_exclusions = campaign_tier_exclusions(state, ledger_map, completed_advs)
-        allowed_stage_set = set(eff_stages)
-        active_pool = tuple(g for g in all_goals if g.stage in allowed_stage_set and g.id not in tier_exclusions)
+    active_pool = tuple(
+        g for g in all_goals
+        if (g.id in focus_ids if focus_ids is not None else g.stage in allowed_stage_set)
+    )
     memo = memo_for(state)
     susp_hub_map = dict(hub_suspensions or {})
     abandoned_set = set(abandoned_goals or ())
@@ -461,10 +414,6 @@ def resolve_objective(
         return None, [f"目标 {goal_id} 的 stage={goal.stage!r} 不在当前允许阶段 {list(eff_stages)} 内（min_verified={min_verified}）"]
     if goals_mod.is_goal_achieved(goal, state, completed_advs):
         return None, [f"目标 {goal_id}（{goal.title}）在本局已达成，请换未达成的目标"]
-    if not focus_goals:
-        tier_reason = campaign_tier_exclusions(state, ledger_map, completed_advs).get(goal_id)
-        if tier_reason:
-            return None, [f"目标 {goal_id} 当前不可选：{tier_reason}"]
     if hub_suspensions and goal_id in hub_suspensions:
         info = _format_hub_suspension_info(goal, hub_suspensions[goal_id])
         return None, [f"目标 {goal_id} 当前处于枢纽临时挂起（唤醒条件={info.wake_on}），请改选其他平行目标"]

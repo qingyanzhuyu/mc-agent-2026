@@ -387,7 +387,6 @@ class RankingTelemetryStopLossAndLlmHintTests(unittest.TestCase):
         )
         state = self._empty_state()
         planner = CampaignPlanner(mode="campaign", min_verified="offline", ledger=custom_ledger)
-        planner.rules.completed_advancements.add("minecraft:story/upgrade_tools")
 
         # 初始选择高 ROI 支线 opt_high_roi
         d1 = planner.select(state, [])
