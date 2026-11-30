@@ -45,9 +45,7 @@ class CraftingTableCoverTests(unittest.TestCase):
                     expected = [("place", target)] if has_air_spot else [("dig", _COVER), ("place", target)]
                     if use_starter:
                         self.assertEqual(state.count("wooden_pickaxe"), 1)
-                        expected.append(("dig", target))  # reclaim the field table
-                    else:
-                        self.assertEqual(world.blocks.get(target), "crafting_table")
+                    self.assertEqual(world.blocks.get(target), "crafting_table")
                     self.assertEqual(placement, expected)
                     self.assertEqual(world.blocks.get(_COVER) == "leaf_litter", has_air_spot)
 

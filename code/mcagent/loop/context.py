@@ -24,7 +24,7 @@ from ..planner.objective import (
     render_suspended_section,
 )
 from ..runtime import State, _inv_fingerprint, has_equipped_armor
-from ..skills.items import best_pickaxe
+from ..skills.items import best_axe, best_pickaxe
 from ..skills.survival_food import TWO_DAY_FOOD_RESTORE, effective_food_restore, inventory_food_restore
 from ..skills.world_memo import memo_for
 from .goals import (
@@ -35,7 +35,7 @@ from .goals import (
     is_prereq_satisfied,
     resolve_active_goals,
 )
-from .starter_skills import best_axe, best_food, total_cobble, total_logs, total_planks
+from .starter_skills import best_food, total_cobble, total_logs, total_planks
 from .subgoals import evaluate_all_subgoals
 
 if TYPE_CHECKING:

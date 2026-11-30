@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import json
 import unittest
-from unittest.mock import patch
+from unittest.mock import DEFAULT, patch
 
 from mcagent.client import ApiError
 from mcagent.loop.engine import LoopConfig, MainLoop
@@ -64,6 +64,72 @@ class CraftGearReuseTableTests(unittest.TestCase):
         reset_starter_memory()
         reset_world_memo()
         skill_base._COOLDOWN.clear()
+
+    def test_empty_craft_retries_and_next_gear_reuses_new_table_from_memo(self):
+        world = GridWorld(
+            blocks={(1, 63, 0): "grass_block"},
+            items={"crafting_table": 1, "stick": 3, "cobblestone": 5},
+        )
+        ex, state = world.session()
+        with (
+            patch.object(world, "craft", wraps=world.craft, side_effect=[
+                {"crafted": "stone_pickaxe", "gained": 0, "used_table": True},
+                DEFAULT,
+            ]),
+            patch("mcagent.loop.starter_skills.time.sleep"),
+        ):
+            steps = drive(CraftGear(item="stone_pickaxe"), ex, state)
+        self.assertEqual([s["op"] for s in steps], ["place", "craft", "craft"])
+        self.assertEqual(state.count("stone_pickaxe"), 1)
+        pos = tuple(steps[0]["result"]["pos"])
+        self.assertEqual(world.blocks[pos], "crafting_table")
+        self.assertIn(pos, memo_for(state).stations("crafting_table"))
+
+        # 复用只允许走台账，不走扫描或 KNOWN_TABLES。
+        KNOWN_TABLES.clear()
+        with patch.object(world, "find_blocks", return_value={"blocks": []}):
+            steps = drive(CraftGear(item="stone_sword"), ex, state)
+        self.assertEqual([s["op"] for s in steps], ["craft"])
+        self.assertEqual(state.count("stone_sword"), 1)
+
+    def test_two_empty_crafts_replan_instead_of_reclaiming_expedition_table(self):
+        world = GridWorld(
+            pos=(40.5, 64, 0.5), blocks={(41, 63, 0): "grass_block"},
+            items={"stone_axe": 1, "crafting_table": 1, "stick": 2, "cobblestone": 3},
+        )
+        ex, state = world.session()
+        memo = memo_for(state)
+        memo.set_spawn([0, 64, 0])
+        with (
+            patch.object(world, "craft", return_value={"crafted": "stone_pickaxe", "gained": 0}),
+            patch("mcagent.loop.starter_skills.time.sleep"),
+            self.assertRaisesRegex(Replan, "stone_pickaxe.*未增加"),
+        ):
+            drive(CraftGear(item="stone_pickaxe"), ex, state)
+
+        self.assertEqual(ex.acts, ["place", "craft", "craft"])
+        self.assertEqual(memo.stations("crafting_table"), [(41, 64, 0)])
+        self.assertEqual(world.blocks[(41, 64, 0)], "crafting_table")
+
+    def test_night_starter_does_not_retry_after_taking_damage(self):
+        world = GridWorld(
+            blocks={(1, 63, 0): "grass_block"},
+            items={"crafting_table": 1, "stick": 2, "cobblestone": 3},
+        )
+        world.st.update(is_day=False, time_of_day=14000, on_ground=True)
+        ex, state = world.session()
+
+        def empty_craft(item, count, **_):
+            world.st["health"] -= 1
+            return {"crafted": item, "gained": 0}
+
+        with (
+            patch.object(world, "craft", side_effect=empty_craft),
+            patch("mcagent.loop.starter_skills.time.sleep"),
+            self.assertRaisesRegex(Replan, "夜间开局受伤"),
+        ):
+            drive(CraftGear(item="stone_pickaxe"), ex, state)
+        self.assertEqual(ex.acts, ["place", "craft"])
 
     def test_craft_furnace_reuses_memo_station_table_without_extra_planks(self):
         # 复现官方 t=158s：背包有 127 圆石、仅 1 块云杉木板（不够造新工作台），

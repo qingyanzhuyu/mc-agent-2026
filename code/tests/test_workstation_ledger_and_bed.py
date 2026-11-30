@@ -180,16 +180,19 @@ class TieredReclamationTests(unittest.TestCase):
         reset_all_world_memos()
         skill_base._COOLDOWN.clear()
 
-    def test_tier1_field_crafting_table_reclaimed_but_reused_or_camp_kept(self) -> None:
-        w = _StationWorld(blocks={(1, 64, 0): "crafting_table"})
+    def test_field_crafting_table_reclaimed_with_axe_but_reused_or_camp_kept(self) -> None:
+        w = _StationWorld(blocks={(1, 64, 0): "crafting_table"}, items={"stone_axe": 1, "stone_pickaxe": 1})
+        w.st["held"] = {"name": "stone_pickaxe"}
         ex, state = w.session()
-        memo_for(state).record_station("crafting_table", [1, 64, 0], scope="field")
+        memo = memo_for(state)
+        memo.set_spawn([-32, 64, 0])  # 桌子距出生点 33 格
+        memo.record_station("crafting_table", [1, 64, 0], scope="field")
 
         # 复用已有工作台不自动拆
         ok_reuse, _, _ = can_reclaim_station(state, "crafting_table", [1, 64, 0], newly_placed=False)
         self.assertFalse(ok_reuse)
 
-        # 野外新放立即回收并销账
+        # 远征新放，先把手里的镐换成斧再回收。
         gen = reclaim_field_station(ex, state, "crafting_table", [1, 64, 0], newly_placed=True)
         steps = []
         try:
@@ -198,17 +201,37 @@ class TieredReclamationTests(unittest.TestCase):
         except StopIteration as stop:
             reclaimed = stop.value
         self.assertTrue(reclaimed)
-        self.assertEqual(len(steps), 1)
-        self.assertEqual(steps[0]["op"], "dig")
-        self.assertEqual(memo_for(state).stations("crafting_table"), [])
+        self.assertEqual([s["op"] for s in steps], ["equip", "dig"])
+        self.assertEqual(w.equipped, ["stone_axe"])
+        self.assertEqual(memo.stations("crafting_table"), [])
         self.assertEqual(w.items.get("crafting_table", 0), 1)
 
         # 基地 camp 工作站永不自动拆
-        w2 = _StationWorld(blocks={(1, 64, 0): "crafting_table"})
-        ex2, state2 = w2.session()
+        w2 = _StationWorld(blocks={(1, 64, 0): "crafting_table"}, items={"stone_axe": 1})
+        _, state2 = w2.session()
         memo_for(state2).set_camp([0, 64, 0], crafting_table=[1, 64, 0])
         ok_camp, _, _ = can_reclaim_station(state2, "crafting_table", [1, 64, 0], newly_placed=True)
         self.assertFalse(ok_camp)
+
+    def test_crafting_table_keep_radius_applies_to_both_anchors_unless_deep(self) -> None:
+        w = _StationWorld(items={"stone_axe": 1})
+        _, state = w.session()
+        memo = memo_for(state)
+        memo.set_spawn([0, 64, 0])
+        memo.set_camp([100, 64, 0])
+        for pos, allowed in (
+            ([32, 64, 0], False),
+            ([68, 64, 0], False),
+            ([33, 64, 0], True),
+            ([1, 56, 0], True),
+        ):
+            with self.subTest(pos=pos):
+                self.assertEqual(can_reclaim_station(state, "crafting_table", pos, newly_placed=True)[0], allowed)
+
+        # 即便远离两个锚点，只有镐也不得拆台。
+        w.items = {"stone_pickaxe": 1}
+        state.set_inventory(w.inventory())
+        self.assertFalse(can_reclaim_station(state, "crafting_table", [33, 64, 0], newly_placed=True)[0])
 
     def test_tier2_furnace_requires_pickaxe_empty_and_no_active_lease(self) -> None:
         # 无镐禁止徒手挖碎熔炉
