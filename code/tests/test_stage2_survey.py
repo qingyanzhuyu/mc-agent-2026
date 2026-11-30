@@ -8,7 +8,9 @@ import re
 import tempfile
 import unittest
 from typing import Any, Callable, Optional
+from unittest.mock import patch
 
+from mcagent.planner.skill_choice import validate_choice
 from mcagent.runtime import EnvBlocked, Replan, State
 from mcagent.skills import REGISTRY, bind_args, contract_errors, make
 from mcagent.skills.base import FORBIDDEN_PARAMS, PARAM_TYPES, _COOLDOWN
@@ -23,6 +25,7 @@ from mcagent.skills.survey import (
 from mcagent.skills.testing import GridWorld, drive
 from mcagent.skills.voxel_cache import reset_all_voxel_caches, voxel_cache_for
 from mcagent.skills.world_memo import (
+    SPIRAL_RING_RADII,
     STRUCTURE_FINGERPRINTS,
     WorldResourceMemo,
     memo_for,
@@ -509,6 +512,81 @@ class SurveyIslandSkillTests(unittest.TestCase):
         self.assertGreaterEqual(len(world.move_calls), 1)
         self.assertLess(len(world.move_calls), full_move_count)
         self.assertEqual(skill.verify_done(state), "")
+
+    def test_blocked_spiral_preserves_final_ring_and_retries_after_six_blocks(self) -> None:
+        world = _SurveyGridWorld(items={"stone_pickaxe": 1})
+        ex, state = world.session()
+        memo = memo_for(state)
+        for idx in range(2):
+            memo.mark_sector_done(idx)
+        for _ in range(8 * len(SPIRAL_RING_RADII) - 1):
+            memo.advance_spiral_cursor()
+        start = memo.get_spiral_cursor()
+        rings_done = memo.spiral_rings_completed()
+        choice = {"skill": "survey_island", "args": {"sectors": 2}}
+        seen = []
+        escaped = False
+
+        def sample_sector(*_, sector_idx, ring_radius, **__):
+            seen.append((sector_idx, ring_radius))
+            yield from ()
+            return {"moved": False, "landmarks": ["village"] if escaped and sector_idx == 0 else []}
+
+        with (patch.object(memo, "_clock", return_value=100.0),
+              patch("mcagent.skills.survey.survey_sector", new=sample_sector)):
+            skill = SurveyIsland(sectors=2)
+            with self.assertRaisesRegex(Replan, "全部移动受阻"):
+                drive(skill, ex, state)
+            skill.mark_failed(cooldown_s=30)  # 主循环的 Replan 路径
+            self.assertEqual(memo.get_spiral_cursor(), start)
+            self.assertEqual(memo.spiral_rings_completed(), rings_done)
+            self.assertFalse(memo.is_island_survey_exhausted())
+            self.assertFalse(SurveyIsland(sectors=2).can_start(state))
+            self.assertFalse(validate_choice(choice, state)[0])
+
+            world.st["pos"][1] += 5.5
+            state.set_status(world.status())
+            self.assertFalse(SurveyIsland(sectors=2).can_start(state))
+
+            world.st["pos"][1] += 0.5
+            state.set_status(world.status())
+            retry = SurveyIsland(sectors=2)
+            self.assertTrue(retry.can_start(state))
+            ok, errors = validate_choice(choice, state)
+            self.assertTrue(ok, errors)
+
+            escaped = True
+            drive(retry, ex, state)
+            self.assertEqual(seen, [(7, start["radius"]), (0, start["radius"])] * 2)
+            self.assertEqual(memo.get_spiral_cursor()["sector"], 1)
+            self.assertTrue(memo.is_island_survey_exhausted())
+
+    def test_blocked_spiral_backs_off_on_same_site_retry(self) -> None:
+        world = _SurveyGridWorld(items={"stone_pickaxe": 1})
+        ex, state = world.session()
+        memo = memo_for(state)
+        for idx in range(2):
+            memo.mark_sector_done(idx)
+
+        def stalled_sector(*_, **__):
+            yield from ()
+            return {"moved": False, "landmarks": []}
+
+        with (patch.object(memo, "_clock", return_value=100.0) as clock,
+              patch("mcagent.skills.survey.survey_sector", new=stalled_sector)):
+            with self.assertRaisesRegex(Replan, "全部移动受阻"):
+                drive(SurveyIsland(sectors=2), ex, state)
+            clock.return_value = 219.99
+            self.assertFalse(SurveyIsland(sectors=2).can_start(state))
+            clock.return_value = 220.0
+            retry = SurveyIsland(sectors=2)
+            self.assertTrue(retry.can_start(state))
+            with self.assertRaisesRegex(Replan, "全部移动受阻"):
+                drive(retry, ex, state)
+            clock.return_value = 459.99
+            self.assertFalse(SurveyIsland(sectors=2).can_start(state))
+            clock.return_value = 460.0
+            self.assertTrue(SurveyIsland(sectors=2).can_start(state))
 
     def test_dimension_mismatch_blocks_can_start_and_raises_replan(self) -> None:
         nether_world = _SurveyGridWorld(

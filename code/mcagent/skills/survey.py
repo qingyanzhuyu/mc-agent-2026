@@ -398,10 +398,17 @@ class SurveyIsland(Skill):
     def __init__(self, **args: Any) -> None:
         super().__init__(**args)
         self._completed_batch: bool = False
+        self._spiral_blocked = False
 
     @classmethod
     def blocked(cls, state) -> str:
-        return _blocked_check(state, "世界尚未就绪，等待区块加载后体检", "起步空包且尚无地标，先完成基础采集工具后再进行扇区体检")
+        reason = _blocked_check(state, "世界尚未就绪，等待区块加载后体检", "起步空包且尚无地标，先完成基础采集工具后再进行扇区体检")
+        if reason:
+            return reason
+        st = state.st or {}
+        if memo_for(state).is_survey_spiral_blocked(st.get("pos"), dimension=_norm_dim(st.get("dimension"))):
+            return "扇区外扩在此处受阻，脱困或冷却到期后再体检"
+        return ""
 
     def can_start(self, state) -> bool:
         if self._completed_batch or self.blocked(state): return False
@@ -414,7 +421,13 @@ class SurveyIsland(Skill):
         cur = memo.get_spiral_cursor(dimension=dim)
         return cur["ring"] < len(SPIRAL_RING_RADII) - 1 or cur["sector"] < 8
 
+    def mark_failed(self, *, cooldown_s: Optional[float] = None) -> None:
+        # 目标级冷却不会随位移解除；外扩受阻只使用位置冷却。
+        if not self._spiral_blocked:
+            super().mark_failed(cooldown_s=cooldown_s)
+
     def run(self, ex, state):
+        self._spiral_blocked = False
         st, dim = _require_ready_dim(ex, state, self.args["dimension"])
         sectors, radius, memo = self.args["sectors"], self.args["radius"], memo_for(state)
         spawn = memo.get_spawn(dimension=dim)
@@ -428,20 +441,29 @@ class SurveyIsland(Skill):
             if memo.get_spiral_cursor(dimension=dim)["ring"] == 0 and all(i in memo.done_sectors(dimension=dim) for i in range(sectors)):
                 memo.advance_spiral_cursor(dimension=dim, sectors_per_ring=1)
         else:
-            any_moved = False
-            any_landmarks = False
-            for _ in range(sectors):
-                cur = memo.get_spiral_cursor(dimension=dim)
+            cur = memo.get_spiral_cursor(dimension=dim)
+            any_progress = False
+            for offset in range(sectors):
+                # 首次获得移动或地标进展前只预览，失败整批不会空耗扇区或环数。
+                if offset and not any_progress:
+                    cur = memo.get_spiral_cursor(dimension=dim, sectors_ahead=offset)
                 res = yield from survey_sector(ex, state, sector_idx=cur["sector"], total_sectors=8, radius=radius, ring_radius=cur["radius"], anchor=anchor)
                 if isinstance(res, Mapping) and res.get("aborted_threat"):
                     raise Replan("扇区体检期间出现近身威胁或安全意图，立即让位脱险")
-                if isinstance(res, Mapping):
-                    if res.get("moved"):
-                        any_moved = True
-                    if res.get("landmarks"):
-                        any_landmarks = True
-                memo.advance_spiral_cursor(dimension=dim, sectors_per_ring=8)
-            if not any_moved and not any_landmarks:
+                if not any_progress:
+                    if not isinstance(res, Mapping) or not (res.get("moved") or res.get("landmarks")):
+                        continue
+                    memo.clear_survey_spiral_block(dimension=dim)
+                cur = memo.advance_spiral_cursor(dimension=dim, steps=1 if any_progress else offset + 1)
+                any_progress = True
+            if not any_progress:
+                latest = state.st or st
+                try:
+                    blocked_at = feet_pos(latest if _norm_dim(latest.get("dimension")) == dim else st)
+                except Replan:
+                    blocked_at = feet_pos(st)
+                memo.record_survey_spiral_block(blocked_at, dimension=dim)
+                self._spiral_blocked = True
                 raise Replan("扇区外扩全部移动受阻（疑似困在封闭地形），优先脱困后再体检")
         self._completed_batch = True
 

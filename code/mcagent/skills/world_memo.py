@@ -23,7 +23,7 @@ import weakref
 
 from ..runtime import Replan
 from .items import bare
-from .sightline import Cell, block_cell, block_center, eye_to_block_dist, point3
+from .sightline import Cell, Point3, block_cell, block_center, eye_to_block_dist, point3
 
 ALL_LOG_BLOCKS: tuple[str, ...] = (
     "oak_log", "birch_log", "spruce_log", "jungle_log", "acacia_log",
@@ -108,6 +108,9 @@ ENTITY_LANDMARK_TAGS: dict[str, tuple[str, ...]] = {
 }
 VALID_STATUSES: tuple[str, ...] = ("untested", "reachable", "unreachable", "protected", "depleted")
 SPIRAL_RING_RADII: tuple[int, ...] = (48, 96, 160, 240, 320)
+_SURVEY_SPIRAL_ESCAPE_DIST = 6.0
+_SURVEY_SPIRAL_INITIAL_COOLDOWN_S = 120.0
+_SURVEY_SPIRAL_MAX_COOLDOWN_S = 240.0
 _BIOME_DWELL_S = 5.0
 _BIOME_MAX_SAMPLE_GAP_S = 2.0
 _BIOME_ENTITY_RADIUS = 96.0
@@ -384,6 +387,7 @@ class WorldResourceMemo:
         self._visited_grid: dict[str, set[tuple[int, int]]] = {}
         self._spiral_cursor: dict[str, dict[str, int]] = {}
         self._spiral_rings_completed: dict[str, int] = {}
+        self._survey_spiral_blocks: dict[str, tuple[Point3, float, float]] = {}
         self._void_edges: dict[str, list[tuple[int, int]]] = {}
         self.landmark_version: int = 0
 
@@ -411,6 +415,7 @@ class WorldResourceMemo:
             self._visited_grid.clear()
             self._spiral_cursor.clear()
             self._spiral_rings_completed.clear()
+            self._survey_spiral_blocks.clear()
             self._void_edges.clear()
             self.landmark_version = 0
 
@@ -932,36 +937,74 @@ class WorldResourceMemo:
         with self._lock:
             return cell in self._visited_grid.get(dim, ())
 
-    def get_spiral_cursor(self, *, dimension: str = "overworld") -> dict[str, int]:
-        """返回指定维度当前螺旋环探索游标 `{"ring", "sector", "radius"}`。"""
+    @staticmethod
+    def _offset_spiral_cursor(ring: int, sector: int, sectors_per_ring: int, steps: int) -> tuple[int, int, int]:
+        completed, sector = divmod(min(sector, sectors_per_ring - 1) + steps, sectors_per_ring)
+        return min(ring + completed, len(SPIRAL_RING_RADII) - 1), sector, completed
+
+    def get_spiral_cursor(self, *, dimension: str = "overworld", sectors_ahead: int = 0) -> dict[str, int]:
+        """读取指定维度的螺旋游标；可预览后续扇区，不改变探索进度。"""
         dim = _norm_dim(dimension)
         with self._lock:
             cur = self._spiral_cursor.get(dim) or {}
             ring = int(cur.get("ring", 0))
             sector = int(cur.get("sector", 0))
+            if sectors_ahead > 0:
+                ring, sector, _ = self._offset_spiral_cursor(ring, sector, 8, sectors_ahead)
             return {"ring": ring, "sector": sector, "radius": SPIRAL_RING_RADII[ring]}
 
-    def advance_spiral_cursor(self, *, dimension: str = "overworld", sectors_per_ring: int = 8) -> dict[str, int]:
-        """推进指定维度的螺旋环探索游标并在完成整环时递增已完成环数与外扩环索引。"""
+    def advance_spiral_cursor(
+        self, *, dimension: str = "overworld", sectors_per_ring: int = 8, steps: int = 1,
+    ) -> dict[str, int]:
+        """提交指定维度的扇区进度，跨越环末时递增已完成环数。"""
         dim = _norm_dim(dimension)
         n_sec = max(1, int(sectors_per_ring))
         with self._lock:
             cur = self._spiral_cursor.get(dim) or {}
             ring = int(cur.get("ring", 0))
             sector = int(cur.get("sector", 0))
-            sector += 1
-            if sector >= n_sec:
-                sector = 0
-                self._spiral_rings_completed[dim] = max(self._spiral_rings_completed.get(dim, ring), ring) + 1
-                ring = min(ring + 1, len(SPIRAL_RING_RADII) - 1)
-            self._spiral_cursor[dim] = {"ring": ring, "sector": sector}
-            return {"ring": ring, "sector": sector, "radius": SPIRAL_RING_RADII[ring]}
+            next_ring, sector, completed = self._offset_spiral_cursor(ring, sector, n_sec, steps)
+            if completed:
+                self._spiral_rings_completed[dim] = max(self._spiral_rings_completed.get(dim, ring), ring) + completed
+            self._spiral_cursor[dim] = {"ring": next_ring, "sector": sector}
+            return {"ring": next_ring, "sector": sector, "radius": SPIRAL_RING_RADII[next_ring]}
 
     def spiral_rings_completed(self, *, dimension: str = "overworld") -> int:
         """返回指定维度已完成的螺旋环数。"""
         dim = _norm_dim(dimension)
         with self._lock:
             return int(self._spiral_rings_completed.get(dim, (self._spiral_cursor.get(dim) or {}).get("ring", 0)))
+
+    def record_survey_spiral_block(self, pos: Point3, *, dimension: str) -> None:
+        """记录外扩受阻点；同一地点连续受阻时延长冷却。"""
+        dim = _norm_dim(dimension)
+        with self._lock:
+            delay = _SURVEY_SPIRAL_INITIAL_COOLDOWN_S
+            previous = self._survey_spiral_blocks.get(dim)
+            if previous is not None and math.dist(pos, previous[0]) < _SURVEY_SPIRAL_ESCAPE_DIST:
+                delay = min(2 * previous[2], _SURVEY_SPIRAL_MAX_COOLDOWN_S)
+            self._survey_spiral_blocks[dim] = (pos, self._clock() + delay, delay)
+
+    def is_survey_spiral_blocked(self, pos: Any, *, dimension: str) -> bool:
+        """位移满六格立即清除受阻记录；原地到期可重试，但保留退避记录。"""
+        dim = _norm_dim(dimension)
+        with self._lock:
+            blocked = self._survey_spiral_blocks.get(dim)
+            if blocked is None:
+                return False
+            blocked_pos, until, _ = blocked
+            try:
+                current_pos = point3(pos)
+            except Replan:
+                current_pos = None
+            if current_pos is not None and math.dist(current_pos, blocked_pos) >= _SURVEY_SPIRAL_ESCAPE_DIST:
+                del self._survey_spiral_blocks[dim]
+                return False
+            return self._clock() < until
+
+    def clear_survey_spiral_block(self, *, dimension: str) -> None:
+        with self._lock:
+            self._survey_spiral_blocks.pop(_norm_dim(dimension), None)
 
     def record_void_edge(self, pos: Any, *, dimension: str = "overworld") -> bool:
         """记录虚空/悬崖边界点（每维度上限 64 点，12 格内去重）。"""
