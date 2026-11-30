@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, Collection, Iterator, Optional, Sequence
 from weakref import WeakKeyDictionary
 
 from ..runtime import EnvBlocked, Replan, has_equipped_armor
-from .base import Param, Skill, failure, rec
+from .base import Param, Skill, _COOLDOWN, failure, rec
 from .field import collect_drops, move_local
 from .furnace import collect_furnace, inspect_furnace, load_furnace
 from .furnace_lease import (
@@ -22,8 +22,8 @@ from .mine_shaft import (
     branch_mine_level, column_has_water, navigate_to_shaft, plug_or_detour_water,
 )
 from .mining import (
-    SOLID_SUPPORT, MineStepUnsafe, mine_step, prepare_mining_pick, safe_mine_column,
-    under_feet,
+    SOLID_SUPPORT, MineStepUnsafe, MiningToolUnavailable, mine_step, prepare_mining_pick,
+    safe_mine_column, under_feet,
 )
 from .observations import completed_advancements
 from .ore_ledger import (
@@ -85,6 +85,7 @@ POLL_SECONDS = 0.5
 _SESSION_EXCLUDED = WeakKeyDictionary()
 _FLOODED_CHUNKS = WeakKeyDictionary()
 _EXHAUSTED_SHAFTS = WeakKeyDictionary()
+_TOOL_COOLDOWNS: WeakKeyDictionary[State, tuple[float, dict[str, int]]] = WeakKeyDictionary()
 
 
 def reset_iron_memo() -> None:
@@ -318,6 +319,39 @@ class SmeltIron(Skill):
     goal = "acq:iron_ingot"
     verified = "live"
 
+    def step(self, ex: "Executor", state: "State") -> bool:
+        if self._flow is None:
+            self._tool_failure = None
+        try:
+            return super().step(ex, state)
+        except MiningToolUnavailable:
+            self._tool_failure = state, {item: state.count(item) for item in STONE_OR_BETTER_PICKS}
+            raise
+
+    def mark_failed(self, *, cooldown_s: Optional[float] = None) -> None:
+        super().mark_failed(cooldown_s=cooldown_s)
+        # Each mark replaces the shared iron cooldown, including failures unrelated to tools.
+        _TOOL_COOLDOWNS.clear()
+        if (failed := getattr(self, "_tool_failure", None)) is not None:
+            state, counts = failed
+            _TOOL_COOLDOWNS[state] = _COOLDOWN[self._fail_key()], counts
+            self._tool_failure = None
+
+    @classmethod
+    def waiting_for_pick_replacement(cls, state: "State") -> bool:
+        pending = _TOOL_COOLDOWNS.get(state)
+        if pending is None:
+            return False
+        until, counts = pending
+        if _COOLDOWN.get(cls.goal) != until or time.time() >= until:
+            del _TOOL_COOLDOWNS[state]
+        elif not state.inventory_dirty and any(state.count(item) > count for item, count in counts.items()):
+            del _COOLDOWN[cls.goal]
+            del _TOOL_COOLDOWNS[state]
+        else:
+            return True
+        return False
+
     @classmethod
     def material_plan(cls, args: dict, state: "State") -> tuple[tuple[str, int, str], ...]:
         """Declare the current stock the planned batch can use; mined inputs enter later."""
@@ -344,6 +378,8 @@ class SmeltIron(Skill):
 
     @classmethod
     def blocked(cls, state: "State") -> str:
+        if cls.waiting_for_pick_replacement(state):
+            return "等待补齐石镐或更好的镐"
         if has_ready_iron_lease(state):
             return ""
         has_iron_input = state.count("raw_iron") >= 1 or state.count("raw_iron_block") >= 1
@@ -462,7 +498,7 @@ class SmeltIron(Skill):
         )
         state.refresh_inventory(ex.client)
         if result.get("warning"):
-            raise Replan(f"挖掘 {pos} 后背包 {expected_drop} 未确认增加或工具告警：{result.get('warning', '')}")
+            raise MiningToolUnavailable(f"挖掘 {pos} 后背包 {expected_drop} 未确认增加或工具告警：{result.get('warning', '')}")
         if state.count(expected_drop) <= before and callable(getattr(ex.client, "get_entities", None)):
             try:
                 yield from collect_drops(ex, state, expected_drop, count=1, radius=6, max_targets=2)

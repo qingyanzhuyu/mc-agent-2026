@@ -19,7 +19,7 @@ from ..skills import REGISTRY, Skill, bind_args, make
 from ..skills import base as skill_base
 from ..skills import camp_plan as _camp_plan
 from ..skills.furnace_lease import best_fuel_for
-from ..skills.iron import has_ready_iron_lease
+from ..skills.iron import SmeltIron, has_ready_iron_lease
 from ..skills.items import best_pickaxe
 from ..skills.nether_portal import nether_preflight_missing
 from ..skills.sightline import STATION_EYE_REACH, eye_to_block_dist
@@ -808,10 +808,10 @@ class RulePlanner:
             return None, f"技能目标 {inst.goal} 被环境挂起（{env_blk}）", False
         if not inst.can_start(state):
             return None, f"技能 {name}({bound}) 当前不可启动（can_start=False）", False
-        if inst.is_cooling():
-            return None, f"技能 {name}（{inst.goal}）处于失败冷却期", True
         if not self._materials_ready(inst, state):
             return None, f"技能 {name} 的物资被预留、数量不足或库存待刷新", False
+        if inst.is_cooling():
+            return None, f"技能 {name}（{inst.goal}）处于失败冷却期", True
         return inst, "", False
 
     def _recover_blocked_skill_prereq(
@@ -1024,15 +1024,8 @@ class RulePlanner:
                     ns = self._try_make("night_shelter", {}, state)
                     if ns is not None:
                         return ns, f"夜间目标 {cooling_step_id} 冷却，禁止地表外迁改为挖洞避险 ({ns_why})"
-                self._last_expand_cooldown_blocked = True
-                self._last_expand_blocked_goal_id = cooling_step_id
-            else:
-                sc_radius = 32 if best_pickaxe(state) not in STONE_OR_BETTER_PICKS else 36
-                sc = self._try_make("scout_island", {"radius": sc_radius}, state)
-                if sc is not None:
-                    return sc, f"目标 {cooling_step_id} 当前位置受阻或冷却，外迁探索"
-                self._last_expand_cooldown_blocked = True
-                self._last_expand_blocked_goal_id = cooling_step_id
+            self._last_expand_cooldown_blocked = True
+            self._last_expand_blocked_goal_id = cooling_step_id
 
         return None, "；".join(reasons[:3]) or f"目标 {ranked[0].step_goal.id} 无可启动技能"
 
@@ -1686,21 +1679,43 @@ class RulePlanner:
                         if cooling_only and cooling_goal_id is None:
                             cooling_goal_id = g.id
 
+            # 其他可执行目标已先尝试；冷却时只有确实有环境挂起的目标才值得外迁。
+            env_goal_id = None
+            explore_reason = f"目标 {ranked[0].step_goal.id} 未找到可启动技能"
+            if self._environment_blocks:
+                targets = self.target_goal or tuple(g.id for g in self.active_goals)
+                for gid, block in self.blocked_targets(state, targets, refresh=False).items():
+                    if block.wake_on in ("chunk_moved", "cell_or_inventory_changed"):
+                        env_goal_id = gid
+                        explore_reason = f"目标 {gid} 因环境挂起（{block.missing_predicate}）"
+                        break
+            if env_goal_id is None:
+                if SmeltIron.waiting_for_pick_replacement(state):
+                    return PlanDecision(None, "idle", "等待补齐石镐或更好的镐")
+                if cooling_goal_id is not None:
+                    return PlanDecision(
+                        None, "idle", f"目标 {cooling_goal_id} 处于失败冷却期",
+                        cooldown_blocked=True, blocked_goal_id=cooling_goal_id,
+                    )
+
             sc_radius = 32 if best_pickaxe(state) not in STONE_OR_BETTER_PICKS else 36
             fb_skill, fb_reason, fb_cooling = self._choose_explore_fallback(
                 state,
                 scout_radius=sc_radius,
-                survey_reason=f"目标 {ranked[0].step_goal.id} 当前位置受阻或冷却，先扇区外扩体检",
-                scout_reason=f"目标 {ranked[0].step_goal.id} 当前位置受阻或冷却，外迁探索",
+                survey_reason=f"{explore_reason}，先扇区外扩体检",
+                scout_reason=f"{explore_reason}，外迁探索",
             )
             if fb_skill is not None:
-                return PlanDecision(fb_skill, "rule", fb_reason)
+                return PlanDecision(
+                    fb_skill, "rule", fb_reason,
+                    environment_recovery=env_goal_id is not None and fb_skill.name in ("scout_island", "survey_island"),
+                )
             return PlanDecision(
                 None,
                 "idle",
                 f"目标 {ranked[0].step_goal.id} 无符合 verified={self.min_verified} 且可启动的技能",
                 cooldown_blocked=(cooling_goal_id is not None or fb_cooling),
-                blocked_goal_id=cooling_goal_id or ranked[0].step_goal.id,
+                blocked_goal_id=cooling_goal_id or env_goal_id or ranked[0].step_goal.id,
             )
 
         if self.target_goal:

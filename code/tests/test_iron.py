@@ -3,12 +3,16 @@ from __future__ import annotations
 
 import copy
 import unittest
+from dataclasses import replace
 from unittest.mock import patch
 
 from mcagent.client import ApiError
+from mcagent.loop import CampaignPlanner, RulePlanner
+from mcagent.loop.goals import GOAL_MAP
 from mcagent.loop.starter_skills import MINE_TRAILS, ScoutIsland, reset_world_memo
 from mcagent.runtime import EnvBlocked, Replan
 from mcagent.skills import REGISTRY
+from mcagent.skills import base as skill_base
 from mcagent.skills.iron import SmeltIron, reset_iron_memo
 from mcagent.skills.iron_gear import CraftIronGear
 from mcagent.skills.iron_lava import FillLavaBucket
@@ -140,6 +144,99 @@ class SmeltIronTests(unittest.TestCase):
         self.assertEqual([args["radius"] for op, args in world.calls if op == "find_blocks"],
                          [32, 64])
         self.assertFalse(any(op in ("dig", "move_to", "place") for op, _ in world.calls))
+
+    def test_replacement_pick_restarts_prospecting_without_waiting_for_timeout(self):
+        goal = replace(GOAL_MAP["smelt_iron"], prereq_goals=(), skill_args=(("count", 1),))
+        registry = {name: REGISTRY[name] for name in ("smelt_iron", "scout_island", "survey_island")}
+        for broken, replacement in ((True, "stone_pickaxe"), (False, "iron_pickaxe")):
+            with (
+                self.subTest(broken=broken),
+                patch.dict(skill_base._COOLDOWN, clear=True),
+                patch("mcagent.skills.base.time.time", return_value=1000.0),
+            ):
+                world = ProspectingWorld(
+                    blocks={(1, 62, 0): "stone", (1, 64, 0): "dirt", (2, 64, 0): "iron_ore"},
+                    exposed_after={(2, 64, 0): (1, 64, 0)},
+                    views=[view(), view(output=1), view()],
+                )
+                world.st["is_day"] = True
+                dig = world.dig
+
+                def fail_first_cut(*args, **kwargs):
+                    world.dig = dig
+                    result = dig(*args, **kwargs)
+                    if broken:
+                        del world.items["stone_pickaxe"]
+                    else:
+                        result["warning"] = "unsuitable tool"
+                    return result
+
+                world.dig = fail_first_cut
+                ex, state = world.session()
+                planner = CampaignPlanner(registry=registry, ledger=(goal,), target_goal=goal.id)
+                skill = planner.select(state, []).skill
+                self.assertIsInstance(skill, SmeltIron)
+                with self.assertRaisesRegex(Replan, "探矿工具告警或已无所需镐"):
+                    drive(skill, ex, state)
+                skill.mark_failed()
+                planner.record_skill_outcome(skill.name, ok=False)
+
+                world.items.update(wooden_pickaxe=1, golden_pickaxe=1)
+                state.invalidate_inventory()
+                state.refresh_inventory(world)
+                for _ in range(3):
+                    self.assertIsNone(planner.select(state, []).skill)
+                    self.assertTrue(skill.is_cooling())
+
+                world.items[replacement] = 1
+                state.invalidate_inventory()
+                state.refresh_inventory(world)
+                resumed = planner.select(state, []).skill
+                self.assertIsInstance(resumed, SmeltIron)
+                drive(resumed, ex, state)
+                self.assertEqual(state.count("iron_ingot"), 1)
+
+    def test_plain_cooldown_tries_other_goals_but_does_not_dispatch_exploration(self):
+        iron = replace(GOAL_MAP["smelt_iron"], prereq_goals=())
+        stone = replace(GOAL_MAP["mine_stone"], prereq_goals=())
+        registry = {name: REGISTRY[name] for name in ("smelt_iron", "mine_stone", "scout_island", "survey_island")}
+        for strategy in ("legacy", "rule"):
+            with self.subTest(strategy=strategy), patch.dict(skill_base._COOLDOWN, clear=True):
+                world = IronWorld()
+                world.st["is_day"] = True
+                _, state = world.session()
+                planner = CampaignPlanner(strategy=strategy, registry=registry, ledger=(iron, stone))
+                SmeltIron().mark_failed(cooldown_s=120)
+                world.items["iron_pickaxe"] = 1
+                state.invalidate_inventory()
+                state.refresh_inventory(world)
+                alternative = planner.select(state, []).skill
+                self.assertEqual(alternative.name, "mine_stone")
+                alternative.mark_failed(cooldown_s=120)
+                for _ in range(3):
+                    decision = planner.select(state, [])
+                    self.assertIsNone(decision.skill)
+                    self.assertTrue(decision.cooldown_blocked)
+                self.assertTrue(SmeltIron().is_cooling())
+
+    def test_spatial_iron_block_still_allows_exploration_when_other_goal_is_cooling(self):
+        iron = replace(GOAL_MAP["smelt_iron"], prereq_goals=())
+        stone = replace(GOAL_MAP["mine_stone"], prereq_goals=())
+        registry = {name: REGISTRY[name] for name in ("smelt_iron", "mine_stone", "scout_island", "survey_island")}
+        world = IronWorld()
+        world.st["is_day"] = True
+        _, state = world.session()
+        planner = RulePlanner(registry=registry, ledger=(iron, stone))
+        planner.record_environment_block(
+            SmeltIron(),
+            EnvBlocked("附近没有可达铁矿", missing_predicate="exposed_iron", searched_volume="附近", wake_on="chunk_moved"),
+            state,
+        )
+        with patch.dict(skill_base._COOLDOWN, clear=True):
+            REGISTRY["mine_stone"]().mark_failed()
+            recovery = planner.choose(state)
+            self.assertEqual(recovery.skill.name, "survey_island")
+            self.assertTrue(recovery.environment_recovery)
 
     def test_unreachable_deep_ore_does_not_preempt_bounded_prospecting(self):
         deep_ore = [2, 35, 1]

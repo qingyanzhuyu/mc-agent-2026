@@ -34,6 +34,10 @@ class MineStepUnsafe(Replan):
         self.stage = stage
 
 
+class MiningToolUnavailable(Replan):
+    """The required pick is missing or the dig returned a tool warning (API §4.2)."""
+
+
 def under_feet(cur: Sequence[float], pos: Sequence[int]) -> bool:
     return (math.floor(cur[0]) == pos[0] and math.floor(cur[2]) == pos[2]
             and pos[1] < cur[1])
@@ -64,8 +68,8 @@ def prepare_mining_pick(ex: Executor, state: State, *,
     inv = state.refresh_inventory(ex.client)
     pick = _best_allowed_pick(state, allowed)
     if pick is None:
-        raise Replan("挖掘前检查背包缺石镐或更好的镐" if allowed == STONE_OR_BETTER_PICKS
-                     else "挖掘前缺所需等级的镐")
+        raise MiningToolUnavailable("挖掘前检查背包缺石镐或更好的镐" if allowed == STONE_OR_BETTER_PICKS
+                                    else "挖掘前缺所需等级的镐")
     if bare((inv.get("held", state.st.get("held")) or {}).get("name")) != pick:
         yield rec("equip", ex.equip(pick, "hand"), item=pick)
         inv = state.refresh_inventory(ex.client)
@@ -136,7 +140,7 @@ def mine_step(ex: Executor, state: State, pos: Sequence[int], *,
         after_dig_status = state.refresh_status(ex.client, max_age_s=0)
         state.refresh_inventory(ex.client)
         if result.get("warning") or _best_allowed_pick(state, allowed_picks) is None:
-            raise Replan("探矿工具告警或已无所需镐，停止开凿")
+            raise MiningToolUnavailable("探矿工具告警或已无所需镐，停止开凿")
         if block_name(ex, target) not in AIR:
             if (tuple(map(math.floor, after_dig_status.get("pos") or state.pos)) == (cx, cy, cz)
                     and _same_world(start, after_dig_status)):

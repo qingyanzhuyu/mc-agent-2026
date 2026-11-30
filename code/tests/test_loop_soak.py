@@ -79,6 +79,9 @@ class RichGridWorld(GridWorld):
             "advancements": [{"id": aid, "status": "completed"} for aid in self.completed_advancements],
         }
 
+    def get_entities(self, radius=32, types=None) -> dict:
+        return {"entities": []}
+
     def find_blocks(self, types=None, radius=16, limit=20, properties=None, mature=None) -> dict:
         self.calls.append(("find_blocks", {"types": types, "radius": radius}))
         cx, cy, cz = self.st["pos"]
@@ -614,11 +617,12 @@ class AuditorNoiseAndTapeReplayTests(unittest.TestCase):
         # 悬空 (1,69,0) 被跳过，成功砍下 2 块可达白桦原木并正常完成（不抛 Replan）
         self.assertEqual(state.count("birch_log"), 2)
 
-        # 2) 仅有 2 原木（8 木板）且尚未放置过工作台时，gather_wood 若在冷却，RulePlanner 应选 scout_island 而非误调 craft_gear
+        # 2) 仅有 2 原木（8 木板）且尚未放置工作台：采木冷却不应外迁，也不应误调 craft_gear。
         make("gather_wood").mark_failed()
         planner = CampaignPlanner(mode="campaign", min_verified="offline")
         dec = planner.select(state, [])
-        self.assertEqual(dec.skill.name, "scout_island")
+        self.assertIsNone(dec.skill)
+        self.assertTrue(dec.cooldown_blocked)
 
     def test_physical_isolation_between_mcagent_and_tools(self):
         mcagent_root = Path(__file__).resolve().parent.parent / "mcagent"
