@@ -2073,6 +2073,9 @@ class CampaignPlanner:
     def make_relocate_skill(self, state: State) -> Optional[Skill]:
         return self.rules.make_relocate_skill(state)
 
+    def set_cooldown_stalled(self, stalled: bool) -> None:
+        self._strategy.set_cooldown_stalled(stalled)
+
     def plan_relog_escape(self, state: State) -> Optional[PlanDecision]:
         return self.rules._choose_safety_escape(state, relog_reason="重连后原区块仍有主动敌怪")
 

@@ -363,7 +363,13 @@ class MainLoop:
             return dim, 0, 0
         return dim, math.floor(pos[0] / 4.0), math.floor(pos[2] / 4.0)
 
+    def _set_cooldown_stalled(self, stalled: bool) -> None:
+        if callable(notify := getattr(self.planner, "set_cooldown_stalled", None)):
+            notify(stalled)
+
     def _reset_failure_tier(self, pos: Optional[tuple[float, float, float]] = None) -> None:
+        if self._failure_tier == 3:
+            self._set_cooldown_stalled(False)
         self._idle_spin_count = 0
         self._idle_spin_pos = pos
         self._failure_tier = 0
@@ -1270,6 +1276,13 @@ class MainLoop:
                         stop_reason = "goal_reached"
                         break
 
+                cur_pos = self._pos_tuple(self.state.st)
+                if (
+                    self._failure_tier and self._failure_tier_pos is not None
+                    and cur_pos is not None and math.dist(cur_pos, self._failure_tier_pos) >= 2.0
+                ):
+                    self._reset_failure_tier(cur_pos)
+
                 decision = None
                 if self._relog_escape_chunk is not None:
                     chunk, self._relog_escape_chunk = self._relog_escape_chunk, None
@@ -1288,7 +1301,6 @@ class MainLoop:
                         stop_reason = "goal_stopped_out"
                         break
 
-                    cur_pos = self._pos_tuple(self.state.st)
                     is_cooldown_idle = (
                         not self.state.in_safe_mode
                         and (
@@ -1296,7 +1308,7 @@ class MainLoop:
                             or "冷却" in (decision.reason or "")
                         )
                     )
-                    if is_cooldown_idle:
+                    if is_cooldown_idle and self._failure_tier < 3:
                         if (
                             self._idle_spin_pos is not None
                             and cur_pos is not None
@@ -1304,29 +1316,24 @@ class MainLoop:
                         ):
                             self._idle_spin_count += 1
                         else:
-                            if (
-                                self._failure_tier_pos is not None
-                                and cur_pos is not None
-                                and math.dist(cur_pos, self._failure_tier_pos) >= 2.0
-                            ):
-                                self._reset_failure_tier(cur_pos)
                             self._idle_spin_pos = cur_pos
                             self._idle_spin_count = 1
 
                         if self._idle_spin_count >= 2:
-                            # 连续 >=2 拍同位冷却空转：严禁继续长睡，直接按 3 层失败状态机升级
+                            # 连续两拍同位冷却：只为实际清掉的战术冷却立即重试。
                             blocked_gid = getattr(decision, "blocked_goal_id", None)
                             if self._failure_tier == 0:
-                                self._failure_tier = 1
-                                self.failure_tier_state = "local_retry"
-                                self.failure_escalations.append("local_retry")
-                                self._failure_tier_pos = cur_pos
                                 clear_fn = getattr(self.planner, "clear_tactical_cooldowns", None)
                                 cleared = clear_fn(self.state, goal_id=blocked_gid, include_relocate=False) if callable(clear_fn) else []
-                                self.log(f"[loop] 同位冷却空转 -> Tier 1 local_retry: 清除战术冷却 {cleared}")
-                                self._idle_spin_count = 0
-                                continue
-                            if self._failure_tier == 1:
+                                if cleared:
+                                    self._failure_tier = 1
+                                    self.failure_tier_state = "local_retry"
+                                    self.failure_escalations.append("local_retry")
+                                    self._failure_tier_pos = cur_pos
+                                    self.log(f"[loop] 同位冷却空转 -> Tier 1 local_retry: 清除战术冷却 {cleared}")
+                                    self._idle_spin_count = 0
+                                    continue
+                            if self._failure_tier < 2:
                                 self._failure_tier = 2
                                 self.failure_tier_state = "relocate"
                                 self.failure_escalations.append("relocate")
@@ -1345,9 +1352,7 @@ class MainLoop:
                                         "rule",
                                         f"同位冷却空转 Tier 2 外迁脱困: {decision.reason}",
                                     )
-                                else:
-                                    self._failure_tier = 2
-                            if decision.skill is None and self._failure_tier >= 2:
+                            if decision.skill is None:
                                 self._failure_tier = 3
                                 self.failure_tier_state = "goal_abandoned"
                                 self.failure_escalations.append("goal_abandoned")
@@ -1363,19 +1368,17 @@ class MainLoop:
                                         target_gid = ranked[0].step_goal.id
                                 abandon_fn = getattr(self.planner, "abandon_goal", None)
                                 abandoned = abandon_fn(target_gid) if (callable(abandon_fn) and target_gid) else False
-                                clear_fn = getattr(self.planner, "clear_tactical_cooldowns", None)
-                                if callable(clear_fn):
-                                    clear_fn(self.state, include_relocate=False)
+                                # 本次同位停滞已止损；保留其他技能冷却，让规划器正常切换候选。
+                                self._set_cooldown_stalled(True)
                                 self.log(f"[loop] 同位冷却空转 -> Tier 3 goal_abandoned: target={target_gid} abandoned={abandoned}")
                                 self._idle_spin_count = 0
-                                self._failure_tier = 0
                                 if abandoned:
                                     continue
                                 exhausted_fn = getattr(getattr(self.planner, "rules", None), "targets_exhausted", None)
                                 if callable(exhausted_fn) and exhausted_fn(self.state):
                                     stop_reason = "goal_stopped_out"
                                     break
-                                # 无目标可放弃（target=None）：落入下方空闲退避睡眠，禁止 0ms 紧循环空转
+                                # 无目标可切：落入空闲等待，下一拍仍可派发保命或已恢复的技能。
                     else:
                         self._idle_spin_count = 0
 

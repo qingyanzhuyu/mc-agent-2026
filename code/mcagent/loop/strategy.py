@@ -31,6 +31,7 @@ if TYPE_CHECKING:
 DEFAULT_STRATEGY_REVIEW_S: float = 600.0
 DEFAULT_LANDMARK_COOLDOWN_S: float = 15.0
 _EMPTY_OBJECTIVE_RETRY_S = (5.0, 15.0, 30.0)
+_STALLED_OBJECTIVE_RETRY_S = (*_EMPTY_OBJECTIVE_RETRY_S, 60.0, 120.0)
 _EMPTY_OBJECTIVE_WAKE_DIST = 2.0
 _STARTUP_MILESTONES = frozenset({"mine_stone", "upgrade_tools", "smelt_iron"})
 _UTILITY_SURVIVAL_SKILLS: frozenset[str] = frozenset({
@@ -75,6 +76,7 @@ class StrategyOrchestrator:
         self._objective_step: Optional[GoalSpec] = None
         self._objective_skill_name: Optional[str] = None
         self._objective_advancement_count = 0
+        self._cooldown_stalled = False
         self._reset_empty_retry()
         self.recent_objectives: deque[ObjectiveRecord] = deque(maxlen=10)
         self._consecutive_goal_fails: dict[str, int] = {}
@@ -316,6 +318,12 @@ class StrategyOrchestrator:
             self._consecutive_goal_fails[gid] = self._consecutive_goal_fails.get(gid, 0) + 1
             self._last_failure_kind.setdefault(gid, "other_replan")
 
+    def set_cooldown_stalled(self, stalled: bool) -> None:
+        """延长无目标重规划退避，不改变战术选择或事件唤醒。"""
+        self._cooldown_stalled = stalled
+        if not stalled:
+            self._reset_empty_retry()
+
     def _reset_empty_retry(self) -> None:
         self._empty_retry_index = 0
         self._empty_retry_at = float("-inf")
@@ -439,9 +447,10 @@ class StrategyOrchestrator:
                 rule_obj = self.rule_objective(state, exclude_goals=excluded, now=now, prefer_near_term=timed_out)
         self.apply_objective(rule_obj, now=now)
         if rule_obj is None:
+            delays = _STALLED_OBJECTIVE_RETRY_S if self._cooldown_stalled else _EMPTY_OBJECTIVE_RETRY_S
             self._empty_retry_origin = self._retry_location(state)
-            self._empty_retry_at = now + _EMPTY_OBJECTIVE_RETRY_S[self._empty_retry_index]
-            self._empty_retry_index = min(self._empty_retry_index + 1, len(_EMPTY_OBJECTIVE_RETRY_S) - 1)
+            self._empty_retry_at = now + delays[self._empty_retry_index]
+            self._empty_retry_index = min(self._empty_retry_index + 1, len(delays) - 1)
         self._last_objective_decision_at = now
         if trigger == "landmark_opportunity":
             self._last_landmark_trigger_at = now

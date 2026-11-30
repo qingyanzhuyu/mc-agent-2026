@@ -15,6 +15,7 @@ from unittest.mock import patch
 
 from mcagent.client import ApiError
 from mcagent.loop import CampaignPlanner, GoalSpec, LoopConfig, MainLoop, RulePlanner, SoakObserver, reset_world_memo
+from mcagent.loop.policy import PlanDecision
 from mcagent.runtime import EnvBlocked, Replan, RuntimeConfig, State
 from mcagent.skills import Param, Skill
 from mcagent.skills import base as skill_base
@@ -293,6 +294,66 @@ class CooldownStateMachineTests(unittest.TestCase):
         self.assertEqual(counts["win_b"], 1)
         self.assertGreaterEqual(state.count("diamond"), 1)
         self.assertLess(clock.total_slept, 10.0)       # 绝不硬睡 30s / 76.5s
+
+    def test_all_environment_blocked_backs_off_without_abandoning_same_goal_again(self) -> None:
+        clock = _FakeClock()
+        client = _StubClient()
+        state = _make_state()
+        logs, objectives = [], []
+
+        class _Collect(Skill):
+            name = "collect_gem"
+            goal = "acq:{gem}"
+            params = {"gem": Param(str, "宝石", choices=("emerald", "diamond"))}
+
+            def run(self, ex, st):
+                gem = self.args["gem"]
+                ex.client.items[gem] = 1
+                st.invalidate_inventory()
+                yield rec("collect")
+
+        goals = tuple(
+            GoalSpec(id=gem, title=gem, tier="T1", score=5, skill=_Collect.name,
+                     skill_args=(("gem", gem),), done_items=(f"{gem}>=1",), stage="graduated")
+            for gem in ("emerald", "diamond")
+        )
+        planner = CampaignPlanner(
+            mode="campaign", strategy="rule", registry={_Collect.name: _Collect},
+            ledger=goals, clock=clock, on_objective_telemetry=objectives.append,
+        )
+        for goal in goals:
+            no_route = EnvBlocked("当前区块无法抵达", missing_predicate=goal.id,
+                                  searched_volume="当前区块", wake_on="chunk_moved")
+            planner.record_environment_block(_Collect(gem=goal.id), no_route, state)
+
+        choose = planner.rules.choose
+
+        def choose_with_cooling_exploration(st):
+            if planner.blocked_targets(st, ("emerald", "diamond"), refresh=False):
+                # 冷却的是探索兜底，但空决策仍携带环境挂起的目标 id。
+                return PlanDecision(None, "idle", "外迁冷却中", cooldown_blocked=True, blocked_goal_id="emerald")
+            return choose(st)
+
+        def sleep_until_moved(seconds):
+            clock.sleep(seconds)
+            if clock.now >= 1180.0:
+                client.pos[0] = 17.0
+
+        cfg = LoopConfig(idle_sleep_s=1.0, max_seconds=185.0, target_goal="diamond",
+                         stop_on_goal=True, enable_monitor=False, enable_roadside_scan=False)
+        loop = MainLoop(client, state, _StubExecutor(client), planner, config=cfg,
+                        log=logs.append, sleep=sleep_until_moved, clock=clock)
+        with _patch_clock(clock), patch.object(planner.rules, "choose", side_effect=choose_with_cooling_exploration):
+            result = loop.run()
+
+        self.assertEqual(result.stop_reason, "goal_reached")
+        self.assertEqual(state.count("diamond"), 1)
+        self.assertFalse(any("Tier 1 local_retry" in entry for entry in logs), logs[:10])
+        self.assertEqual([entry for entry in logs if "Tier 3 goal_abandoned" in entry],
+                         ["[loop] 同位冷却空转 -> Tier 3 goal_abandoned: target=emerald abandoned=True"])
+        empty_initial = [row for row in objectives if row["trigger"] == "initial" and row["goal_id"] is None]
+        self.assertLessEqual(len(empty_initial), 5)
+        self.assertTrue(any(row["goal_id"] == "diamond" for row in objectives))
 
     def test_postcondition_failure_cools_and_switches_routes_with_or_without_observer(self) -> None:
         for observe in (False, True):
