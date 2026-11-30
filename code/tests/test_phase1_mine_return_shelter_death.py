@@ -653,6 +653,9 @@ class Phase1MineReturnShelterDeathTests(unittest.TestCase):
             def wait_ready(self, timeout=120):
                 return {"ready": True, "alive": True, "health": 20.0, "food": 20.0, "pos": [1.5, 64.0, 2.5], "dimension": "overworld"}
 
+            def get_block(self, pos, *, use_cache=True):
+                return {"name": "grass_block"}
+
             def status(self):
                 if self.dead:
                     return {

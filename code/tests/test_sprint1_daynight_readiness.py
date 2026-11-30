@@ -99,6 +99,9 @@ class _MockRespawnClient:
     def status(self, **_: Any) -> dict[str, Any]:
         return dict(self._status_payload)
 
+    def get_block(self, pos, *, use_cache=True) -> dict[str, Any]:
+        return {"name": "grass_block"}
+
     def wait_ready(self, timeout: float = 45.0) -> dict[str, Any]:
         return dict(self._status_payload)
 
