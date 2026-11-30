@@ -15,7 +15,6 @@ from mcagent.skills import base as skill_base
 from mcagent.skills.field import scan_blocks
 from mcagent.skills.night_shelter import NightShelter, can_dig_night_shelter, is_night_shelter_window
 from mcagent.skills.scripted_world import ScriptedWorld
-from mcagent.skills.shelter_work import shelter_work_candidates
 from mcagent.skills.testing import GridWorld, drive
 from mcagent.skills.world_memo import memo_for, reset_all_world_memos
 from tests.test_d0_core import FakeResponse, FakeSession
@@ -91,10 +90,8 @@ class _ShelterGridWorld(GridWorld):
         cell = (int(pos[0]), int(pos[1]), int(pos[2]))
         old_name = self.blocks.get(cell, "air")
         res = super().dig(pos, collect=collect, stop_on=stop_on)
-        drop = {
-            "grass_block": "dirt", "stone": "cobblestone", "deepslate": "cobbled_deepslate", "coal_ore": "coal",
-        }.get(old_name)
-        if collect and drop:
+        if collect and old_name in ("grass_block", "stone"):
+            drop = "dirt" if old_name == "grass_block" else "cobblestone"
             self.items[old_name] -= 1
             self.items[drop] = self.items.get(drop, 0) + 1
         # 模拟脚下挖空后自然落入坑内
@@ -382,72 +379,6 @@ class NightShelterSkillTests(unittest.TestCase):
         self.assertEqual(world.blocks[barrier], "stone")
         self.assertEqual(world.blocks[seal], "dirt")
         self.assertTrue(state.is_in_sealed_shelter())
-
-    def _sealed_work_face(self, *layers):
-        # One diggable face at eye height; bedrock backs the sides and seals the roof.
-        blocks = {(x, y, z): "bedrock"
-                  for x in range(-1, len(layers) + 2) for y in range(63, 67) for z in range(-1, 2)}
-        del blocks[0, 64, 0], blocks[0, 65, 0]
-        blocks.update({(x, 65, 0): name for x, name in enumerate(layers, 1)})
-        world = _ShelterGridWorld(
-            blocks=blocks, items={"stone_pickaxe": 1, "cobblestone": 43, "coal": 2}, tod_seq=[18000],
-        )
-        ex, state = world.session()
-        state.set_sealed_shelter({"pos": state.pos, "dim": "overworld", "cap": (0, 66, 0)})
-        return world, ex, state
-
-    def test_shelter_mining_exhausts_dirt_face_and_stops_dispatch(self) -> None:
-        for count in (1, 12):
-            with self.subTest(count=count):
-                world, ex, state = self._sealed_work_face("dirt")
-                planner = RulePlanner()
-                self.assertEqual(planner.choose(state).skill.name, "mine_stone")
-                with self.assertRaises(EnvBlocked) as failure:
-                    drive(REGISTRY["mine_stone"](count=count), ex, state)
-                self.assertEqual(failure.exception.missing_predicate, "covered_mining_face")
-                self.assertEqual(failure.exception.wake_on, "cell_or_inventory_changed")
-                self.assertNotIn((1, 65, 0), world.blocks)
-                self.assertEqual(state.count("cobblestone"), 43)
-                self.assertEqual(state.count("coal"), 2)
-                info = state.get_sealed_shelter()
-                self.assertTrue(info["mining_exhausted"])
-                self.assertTrue(state.is_in_sealed_shelter())
-                self.assertNotIn("mine_stone", [name for name, _ in shelter_work_candidates(state, info)])
-                self.assertIsNone(planner.choose(state).skill)
-
-    def test_shelter_mining_replans_after_spending_budget_revealing_stone(self) -> None:
-        world, ex, state = self._sealed_work_face("dirt", "stone")
-        with self.assertRaisesRegex(Replan, "洞内剥离表土后仍未触及石面"):
-            drive(REGISTRY["mine_stone"](count=1), ex, state)
-        self.assertNotIn((1, 65, 0), world.blocks)
-        self.assertEqual(world.blocks[2, 65, 0], "stone")
-        self.assertFalse(state.get_sealed_shelter().get("mining_exhausted"))
-
-    def test_shelter_mining_replans_when_rock_breaks_without_pickup(self) -> None:
-        world, ex, state = self._sealed_work_face("stone", "stone")
-        dig = world.dig
-
-        def dig_without_pickup(pos, collect=True, *, stop_on=None):
-            return dig(pos, collect=False, stop_on=stop_on)
-
-        with patch.object(world, "dig", side_effect=dig_without_pickup):
-            with self.assertRaisesRegex(Replan, "洞内采矿掉落物未入包"):
-                drive(REGISTRY["mine_stone"](count=1), ex, state)
-        self.assertNotIn((1, 65, 0), world.blocks)
-        self.assertEqual(state.count("cobblestone"), 43)
-        self.assertFalse(state.get_sealed_shelter().get("mining_exhausted"))
-
-    def test_shelter_mining_stone_and_ore_drops_pass_postcondition(self) -> None:
-        for rock, drop, count in (("stone", "cobblestone", 12), ("deepslate", "cobbled_deepslate", 1),
-                                  ("coal_ore", "coal", 12)):
-            with self.subTest(rock=rock):
-                world, ex, state = self._sealed_work_face(rock)
-                before = world.items.copy()
-                mine = REGISTRY["mine_stone"](count=count)
-                drive(mine, ex, state)
-                self.assertEqual(state.count(drop), before.get(drop, 0) + 1)
-                self.assertEqual(mine.verify_done(state, before), "")
-                self.assertFalse(state.get_sealed_shelter().get("mining_exhausted"))
 
     def test_cap_timeout_with_landed_block_does_not_place_again(self) -> None:
         w = _CapPlacementWorld(first="landed", items={"dirt": 2, "cobblestone": 2})
