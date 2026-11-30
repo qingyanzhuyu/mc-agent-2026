@@ -49,6 +49,9 @@ class _ShelterGridWorld(GridWorld):
         self.st["is_day"] = not (13000 <= tod % 24000 <= 23000)
         return super().status(timeout=timeout)
 
+    def get_block(self, pos, *, use_cache=True) -> dict:
+        return super().get_block(pos)
+
     def get_blocks_batch(self, positions, *, max_workers: int = 8, use_cache: bool = True) -> dict:
         self.batch_calls += 1
         pos_list = list(positions)
@@ -72,6 +75,42 @@ class _ShelterGridWorld(GridWorld):
         if cell == (int(px // 1), int(py // 1) - 1, int(pz // 1)):
             self.st["pos"] = [px, py - 1.0, pz]
         return res
+
+
+class _CapPlacementWorld(_ShelterGridWorld):
+    def __init__(self, *, first: str, items: dict[str, int]):
+        super().__init__(blocks=_flat_terrain(), items=items, tod_seq=[18000, 18000, 23600])
+        self.first = first
+        self.cap = (0, 63, 0)
+        self.cap_calls = 0
+        self.failed_block_reads = []
+        self.awaiting_read = False
+        self.first_pos = None
+
+    def get_block(self, pos, *, use_cache=True) -> dict:
+        if tuple(pos) == self.cap and self.awaiting_read:
+            self.failed_block_reads.append(use_cache)
+            self.awaiting_read = False
+            if use_cache:
+                return {"name": "air"}  # stale pre-placement observation
+        return super().get_block(pos)
+
+    def place(self, item, pos=None, *, stop_on=None) -> dict:
+        if tuple(pos) != self.cap:
+            return super().place(item, pos, stop_on=stop_on)
+        self.cap_calls += 1
+        if self.cap_calls == 1:
+            self.first_pos = tuple(self.st["pos"])
+            if self.first == "landed":
+                super().place(item, pos, stop_on=stop_on)
+            else:
+                self.calls.append(("place", {"item": item, "pos": list(pos)}))
+            self.awaiting_read = True
+            raise ApiError("place_failed", "blockUpdate did not fire within timeout of 5000ms")
+        if self.first == "blocked" or (self.first == "shift" and tuple(self.st["pos"]) == self.first_pos):
+            self.calls.append(("place", {"item": item, "pos": list(pos)}))
+            raise ApiError("place_failed", "still blocked")
+        return super().place(item, pos, stop_on=stop_on)
 
 
 class _StalledStairShelterWorld(_ShelterGridWorld):
@@ -223,6 +262,77 @@ class NightShelterSkillTests(unittest.TestCase):
         self.assertIsNone(state.get_sealed_shelter())
         self.assertEqual(sk.verify_done(state), "")
         self.assertGreaterEqual(w.st["pos"][1], 63.0)
+
+    def test_cap_timeout_with_landed_block_does_not_place_again(self) -> None:
+        w = _CapPlacementWorld(first="landed", items={"dirt": 2, "cobblestone": 2})
+        ex, state = w.session()
+        sk = NightShelter(max_wait_s=10, poll_interval_s=0.0)
+        drive(sk, ex, state)
+        self.assertEqual(sk.verify_done(state), "")
+        self.assertEqual(w.failed_block_reads, [False])
+        self.assertEqual(w.cap_calls, 1)
+        self.assertEqual(w.items, {"dirt": 1, "cobblestone": 2})
+
+    def test_empty_cap_retries_with_different_material(self) -> None:
+        w = _CapPlacementWorld(first="empty", items={"dirt": 2, "coarse_dirt": 2})
+        ex, state = w.session()
+        sk = NightShelter(max_wait_s=10, poll_interval_s=0.0)
+        drive(sk, ex, state)
+        self.assertEqual(sk.verify_done(state), "")
+        self.assertEqual(w.failed_block_reads, [False])
+        self.assertEqual([args["item"] for op, args in w.calls if op == "place"], ["dirt", "coarse_dirt"])
+
+    def test_empty_cap_retries_after_stance_change_without_diggable_spare(self) -> None:
+        w = _CapPlacementWorld(first="shift", items={"dirt": 2, "cobblestone": 2})
+        ex, state = w.session()
+        sk = NightShelter(max_wait_s=10, poll_interval_s=0.0)
+        drive(sk, ex, state)
+        self.assertEqual(sk.verify_done(state), "")
+        place_indices = [i for i, (op, _) in enumerate(w.calls) if op == "place"]
+        first, second = place_indices
+        [(op, move)] = w.calls[first + 1:second]
+        self.assertEqual(op, "move_to")
+        self.assertEqual(int(move["pos"][1]), 61)
+        self.assertEqual(tuple(int(v // 1) for v in move["pos"]), (0, 61, 0))
+        self.assertEqual(w.calls[second][1]["item"], "dirt")
+
+    def test_second_cap_failure_is_not_retried(self) -> None:
+        w = _CapPlacementWorld(first="blocked", items={"dirt": 2, "coarse_dirt": 2})
+        ex, state = w.session()
+        with self.assertRaisesRegex(Replan, "place_failed"):
+            drive(NightShelter(max_wait_s=10, poll_interval_s=0.0), ex, state)
+        self.assertEqual(w.cap_calls, 2)
+        self.assertIsNone(state.get_sealed_shelter())
+
+    def test_shallow_shelter_clears_ground_cover_before_sealing(self) -> None:
+        for cover in ("short_grass", "leaf_litter"):
+            with self.subTest(cover=cover):
+                blocks = _flat_terrain(y3_block="stone")
+                blocks[(0, 64, 0)] = cover
+                w = _ShelterGridWorld(blocks=blocks, items={"dirt": 2})
+                ex, state = w.session()
+                sk = NightShelter(max_wait_s=10, poll_interval_s=0.0)
+                steps = drive(sk, ex, state)
+                cap_ops = [s for s in steps if s.get("pos") == [0, 64, 0]]
+                self.assertEqual([s["op"] for s in cap_ops[:2]], ["dig", "place"])
+                self.assertEqual(cap_ops[0]["result"]["dug"], cover)
+                self.assertEqual(sk.verify_done(state), "")
+
+    def test_cap_overlapping_player_head_at_adjacent_edge_recenters(self) -> None:
+        w = _ShelterGridWorld(
+            blocks={(1, 63, 0): "stone"}, pos=(1.15, 64, 0.5), items={"dirt": 1},
+        )
+        ex, state = w.session()
+        drive(NightShelter()._place_cell(ex, state, "dirt", (0, 65, 0), stand_cell=(1, 64, 0), dim="overworld"), ex)
+        self.assertEqual([op for op, _ in w.calls], ["move_to", "place"])
+        self.assertEqual(w.blocks[(0, 65, 0)], "dirt")
+
+    def test_occluded_cap_does_not_place_or_dig_through_roof(self) -> None:
+        w = _ShelterGridWorld(blocks={(0, 66, 0): "stone"}, items={"dirt": 1})
+        ex, state = w.session()
+        with self.assertRaises(Replan):
+            drive(NightShelter()._place_cell(ex, state, "dirt", (0, 67, 0), stand_cell=(0, 64, 0), dim="overworld"), ex)
+        self.assertFalse(any(op in ("dig", "place") for op, _ in w.calls))
 
     def test_stops_before_next_stone_when_last_pick_breaks(self) -> None:
         for mode, first, second in (
