@@ -20,7 +20,6 @@ from ..runtime import EnvBlocked, Replan, has_equipped_armor
 from ..skills import nav
 from ..skills.batch_dig import DIG_TARGET_ERRORS, FAST_DIG_REACH, batch_dig_and_collect
 from ..skills.base import Param, Skill, failure, rec
-from ..skills.furnace_lease import has_active_furnace_lease
 from ..skills.items import AIR, MINE_TRAILS, NAV_FAIL_CODES, STONE_OR_BETTER_PICKS, bare, best_pickaxe, is_clear_space, pick_placeable, total_placeable
 from ..skills.mine_return import is_underground_in_mine, prepare_crafting_table_spot, return_to_surface_from_mine
 from ..skills.mining import MiningToolUnavailable, prepare_mining_pick
@@ -194,12 +193,11 @@ def _mark_protected(pos) -> None:
         PROTECTED_ZONES.append((float(pos[0]), float(pos[2])))
 
 
-def _is_protected(pos, radius: float = 6.0, *, state: "State | None" = None) -> bool:
+def _is_protected(pos, radius: float = 6.0) -> bool:
     if not (isinstance(pos, (list, tuple)) and len(pos) >= 3):
         return False
     x, z = float(pos[0]), float(pos[2])
-    return (any(math.hypot(x - px, z - pz) <= radius for px, pz in PROTECTED_ZONES)
-            or (state is not None and has_active_furnace_lease(state, pos)))
+    return any(math.hypot(x - px, z - pz) <= radius for px, pz in PROTECTED_ZONES)
 
 
 def _is_under_feet(player_pos: list[float], block_pos: list) -> bool:
@@ -1124,8 +1122,7 @@ class ScoutIsland(Skill):
                 nx, nz = ix + dx, iz + dz
                 if ((ix, fy, iz), nx, nz) in tried_stair_edges:
                     return False
-                if (_is_protected([nx, fy, nz])
-                        or any(_is_protected([nx, fy + k, nz], state=state) for k in (1, 2))):
+                if _is_protected([nx, fy, nz]) or _is_protected([nx, fy + 1, nz]):
                     return False
                 floor_n = bare(_get_block(ex, vc, [nx, fy, nz], dim).get("name", ""))
                 if not floor_n or floor_n in AIR or floor_n in unsafe:
@@ -1135,8 +1132,6 @@ class ScoutIsland(Skill):
                 s1_n = bare(_get_block(ex, vc, [nx, fy + 1, nz], dim).get("name", ""))
                 s2_n = bare(_get_block(ex, vc, [nx, fy + 2, nz], dim).get("name", ""))
                 if roof_n in liquids or any(bn in unsafe for bn in (head_n, s1_n, s2_n)):
-                    return False
-                if head_n and head_n not in AIR and _is_protected([ix, fy + 2, iz], state=state):
                     return False
                 if not allow_falling_solid and roof_n in falling_solids:
                     return False
@@ -1338,7 +1333,7 @@ class ScoutIsland(Skill):
                             if harvested >= 3:
                                 break
                             hp = [ix + dx, fy + dy_off, iz + dz]
-                            if _is_protected(hp, state=state):
+                            if _is_protected(hp):
                                 continue
                             hname = bare(_get_block(ex, vc, hp, dim).get("name", ""))
                             if hname not in allowed_harvest:
@@ -1431,7 +1426,7 @@ class ScoutIsland(Skill):
                             bool(head_name)
                             and head_name not in unsafe
                             and roof_above not in liquids
-                            and not _is_protected([ix, fy + 2, iz], state=state)
+                            and not _is_protected([ix, fy + 2, iz])
                             and (bool(pick) or _is_soft(head_name))
                         )
                         if not can_clear_head:
