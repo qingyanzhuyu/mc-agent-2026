@@ -57,6 +57,7 @@ RECIPES: dict[str, Recipe] = {
     **{f"{wood}_planks": Recipe(((f"#{wood}_stems", 1),), output=4, requires_table=False) for wood in _STEM_WOODS},
     "bamboo_planks": Recipe((("#bamboo_blocks", 1),), output=2, requires_table=False),
     "crafting_table": Recipe((("#planks", 4),), requires_table=False),
+    "pumpkin_seeds": Recipe((("pumpkin", 1),), output=4, requires_table=False),
     "furnace": Recipe((("#stone_crafting_materials", 8),)),
     "wooden_pickaxe": Recipe((("#planks", 3), ("stick", 2))),
     "stone_pickaxe": Recipe((("#stone_crafting_materials", 3), ("stick", 2))),

@@ -8,8 +8,9 @@ from itertools import islice
 from ..client import ApiError, Client
 from ..runtime import EnvBlocked, Replan
 from .base import failure, rec
-from .items import AIR, PASSABLE_COVER, PLACEABLE_BLOCKS, bare
+from .items import AIR, NAV_FAIL_CODES, PASSABLE_COVER, PLACEABLE_BLOCKS, bare
 from .observations import observe_block as _observed_block
+from .reach import settle_dry_landing
 from .sightline import API_DIG_EYE_REACH, can_reach_block
 from .voxel_cache import has_batch_get_blocks, voxel_cache_for
 from .world_memo import harvest_passive_landmarks
@@ -189,36 +190,57 @@ def _grounded(ex, status):
     return any(_safe_support(ex, (cx, support_y, cz)) for cx, cz in columns)
 
 
-def move_local(ex, state, pos, *, rng=1, max_distance=16, require_move=False):
-    """§3.1、§3.4、§4.1：到已观察的站位，确认同维度、距离与落脚支撑。"""
+class LocalMoveMiss(Replan):
+    """局部目标未到达，调用者可从重读后的位置换目标。"""
+
+
+def settle_local_status(ex, state):
+    return settle_dry_landing(ex, state, delays=(0.05,) * 6, sleep_fn=time.sleep)
+
+
+def move_local(ex, state, pos, *, rng=1, max_distance=16, require_move=False, retries=None, entity_id=None):
+    """§3.1、§3.4、§4.1：验证站位；指定已观测掉落物时走到实体的拾取距离。"""
     _bounded(rng, 1, 4, "局部移动到达范围")
     _bounded(max_distance, 1, 64, "局部移动最远范围")
     pos = _position(pos)
     before = state.refresh_status(ex.client, max_age_s=0)
     distance = math.dist(_position(before.get("pos")), pos)
     if distance > max_distance:
-        raise Replan(f"目标超出局部移动范围 {max_distance} 格")
-    if not require_move and distance <= rng + 0.09 and _grounded(ex, before):
+        raise LocalMoveMiss(f"目标超出局部移动范围 {max_distance} 格")
+    if entity_id is None and not require_move and distance <= rng + 0.09 and _grounded(ex, before):
         return before
     if not _standable_cell(ex, pos):
-        raise Replan(f"位置 {pos} 的承重和两格净空尚未确认")
-    receipt = ex.move_to(pos=list(pos), rng=rng)
-    yield rec("move_to", receipt, pos=list(pos))
-    after = state.refresh_status(ex.client, max_age_s=0)
+        raise LocalMoveMiss(f"位置 {pos} 的承重和两格净空尚未确认")
+    if entity_id is not None and not _grounded(ex, before):
+        raise Replan("尝试拾取前未确认安全落脚")
+    target = {"pos": list(pos)} if entity_id is None else {"entity_id": entity_id}
+    miss = None
+    try:
+        if entity_id is None:
+            receipt = ex.move_to(**target, rng=rng, retries=retries)
+        else:
+            receipt = ex.move_to(**target, rng=0.5, timeout=4, retries=retries)
+    except Replan as exc:
+        code, extra = failure(exc)
+        if code not in (*NAV_FAIL_CODES, "timeout", "no_such_entity") or "抢占" in str(exc):
+            raise
+        miss = exc
+        receipt = {}
+        yield rec("move_to", **target, error_code=code, error=extra)
+    else:
+        yield rec("move_to", receipt, **target)
+    after = settle_local_status(ex, state)
     if receipt.get("dimension_changed") or after.get("dimension") != before.get("dimension"):
         raise Replan("局部移动发生维度变化，需复核落地安全")
-    # 下坡/跳跃瞬态：move_to 返回时可能尚在空中 (on_ground=False)，短暂等待重力落地再复核支撑。
-    for _ in range(6):
-        if (after.get("on_ground") is True or not after.get("alive", True)
-                or after.get("in_lava") or after.get("in_water")
-                or after.get("in_vehicle") or after.get("on_fire")):
-            break
-        time.sleep(0.05)
-        after = state.refresh_status(ex.client, max_age_s=0)
-    # 实机 mineflayer GoalNear 按格心/碰撞箱停步且 /status 保留 1 位小数，rng=1 常停在 1.1–1.4 格；
-    # 给 0.65 格到达容差，由上层调用方（如 _approach）继续按眼距与视线精确复核交互可达性。
-    if math.dist(_position(after.get("pos")), pos) > rng + 0.65 or not _grounded(ex, after):
-        raise Replan(f"移动后未确认安全到达 {pos} 附近")
+    if receipt.get("interrupted_by") or after.get("alive") is False or after.get("ready") is False:
+        raise Replan("局部移动已中断或角色未就绪，需复核落地安全")
+    if miss is not None:
+        raise LocalMoveMiss(str(miss)) from miss
+    # GoalNear 的停步距离与 /status 坐标舍入允许少量误差；
+    # 上层仍以眼距/视线或背包增量验收。
+    arrival_range = rng if entity_id is None else 0.5
+    if math.dist(_position(after.get("pos")), pos) > arrival_range + 0.65 or not _grounded(ex, after):
+        raise LocalMoveMiss(f"移动后未确认安全到达 {pos} 附近")
     return after
 
 
@@ -430,8 +452,8 @@ def _drop_name(entity):
     return bare(name if sep and count.isascii() and count.isdigit() and int(count) > 0 else item)
 
 
-def collect_drops(ex, state, item, count=1, *, radius=8, max_targets=4):
-    """§3.2、§3.5、§4.1：尝试局部拾取，返回实收新增数量。"""
+def collect_drops(ex, state, item, count=1, *, radius=8, max_targets=4, observed=None):
+    """§3.2、§3.5、§4.1：局部拾取。传入本批实体快照时不重扫，返回实际拾取量（可为 0）。"""
     _bounded(count, 1, 64, "本批拾取数量")
     _bounded(radius, 1, 16, "掉落物搜索半径")
     _bounded(max_targets, 1, 8, "掉落物移动预算")
@@ -439,24 +461,38 @@ def collect_drops(ex, state, item, count=1, *, radius=8, max_targets=4):
     state.invalidate_inventory()
     state.refresh_inventory(ex.client)
     initial = state.count(item)
+    gained = 0
     attempted = set()
     for _ in range(max_targets):
-        scan = scan_entities(ex, state, "item", radius=radius)
-        if scan.get("ready") is False:
-            raise Replan(f"世界加载尚未就绪（not_ready），暂无法扫描 {item} 掉落物")
-        target = next((entity for entity in scan["entities"]
+        if observed is None:
+            scan = scan_entities(ex, state, "item", radius=radius)
+            if scan.get("ready") is False:
+                raise Replan(f"世界加载尚未就绪（not_ready），暂无法扫描 {item} 掉落物")
+            candidates = scan["entities"]
+        else:
+            candidates = observed
+        target = next((entity for entity in candidates
                        if entity["id"] not in attempted and _drop_name(entity) == item
                        and _standable_cell(ex, entity["pos"])), None)
         if target is None:
             break
         attempted.add(target["id"])
-        yield from move_local(ex, state, target["pos"], max_distance=radius, require_move=True)
+        if observed is None:
+            yield from move_local(ex, state, target["pos"], max_distance=radius, require_move=True)
+        else:
+            try:
+                yield from move_local(ex, state, target["pos"], max_distance=radius,
+                                      entity_id=target["id"], retries=0)
+            except LocalMoveMiss:
+                pass  # 即使寻路失败或实体消失，也可能在途中已经拾取。
         # move_to 不会使运行时背包缓存失效，必须显式刷新再核对实际拾取。
         state.invalidate_inventory()
         state.refresh_inventory(ex.client)
         gained = state.count(item) - initial
         if gained >= count:
             return gained
+    if observed is not None:
+        return gained
     if attempted:
         raise Replan(f"向 {item} 掉落物移动后未确认拾齐 {count} 个，重新观察后再选点")
     raise EnvBlocked(f"未观察到可局部拾取的 {item} 掉落物",
