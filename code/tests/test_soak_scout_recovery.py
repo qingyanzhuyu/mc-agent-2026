@@ -442,15 +442,16 @@ class ScoutRecoveryTests(unittest.TestCase):
         self.assertFalse(any(op == "find_blocks" for op, _ in world.calls))
         self.assertGreater(state.pos[1], 52.5)
 
-    def test_survey_island_spiral_blocks_after_all_waypoint_moves_fail_without_landmarks(self):
-        # 有经检查的落脚点，但寻路全部失败且没有地标进展。
+    def test_survey_island_spiral_raises_replan_when_all_sectors_blocked_without_progress(self):
+        # 复现地下封死时 survey_island 外扩全扇区 path_not_found 却标 completed 导致乒乓死循环
+        from mcagent.skills.world_memo import memo_for
 
         class BlockedSurveyWorld(ScoutFailureWorld):
-            def move_to(self, *args, pos, **kwargs):
-                self.calls.append(("move_to", {"pos": list(pos)}))
+            def move_to(self, *args, **kwargs):
+                self.calls.append(("move_to", {"pos": list(kwargs.get("pos") or [0, 52, 0])}))
                 raise ApiError("path_not_found", "boxed in underground")
 
-        blocks = {(x, 51, z): "stone" for x in range(-32, 33) for z in range(-32, 33)}
+        blocks = {(x, 51, z): "stone" for x in range(-6, 7) for z in range(-6, 7)}
         world = BlockedSurveyWorld(blocks=blocks)
         world.st["pos"] = [0.5, 52.0, 0.5]
         world.st["dimension"] = "overworld"
@@ -459,9 +460,8 @@ class ScoutRecoveryTests(unittest.TestCase):
         memo = memo_for(state)
         for idx in range(2):
             memo.mark_sector_done(idx, dimension="overworld")
-        with self.assertRaisesRegex(EnvBlocked, "全部移动受阻"):
+        with self.assertRaisesRegex(Replan, "全部移动受阻"):
             drive(make("survey_island", {"dimension": "overworld", "sectors": 2, "radius": 32}), ex, state)
-        self.assertEqual(ex.acts, ["move_to", "move_to"])
 
     def test_deep_pit_without_pickaxe_climbs_multi_layer_alternating_step_up_to_rim(self):
         # 3 格深石坑（坑底站位 Y=60，坑壁 Y=60..62，坑沿站位 Y=63），无镐但有圆石：

@@ -10,8 +10,6 @@ import unittest
 from typing import Any, Callable, Optional
 from unittest.mock import patch
 
-from mcagent.loop.policy import RulePlanner
-from mcagent.loop.starter_skills import ScoutIsland
 from mcagent.planner.skill_choice import validate_choice
 from mcagent.runtime import EnvBlocked, Replan, State
 from mcagent.skills import REGISTRY, bind_args, contract_errors, make
@@ -525,7 +523,6 @@ class SurveyIslandSkillTests(unittest.TestCase):
             memo.advance_spiral_cursor()
         start = memo.get_spiral_cursor()
         rings_done = memo.spiral_rings_completed()
-        planner = RulePlanner(ledger=())
         choice = {"skill": "survey_island", "args": {"sectors": 2}}
         seen = []
         escaped = False
@@ -538,9 +535,9 @@ class SurveyIslandSkillTests(unittest.TestCase):
         with (patch.object(memo, "_clock", return_value=100.0),
               patch("mcagent.skills.survey.survey_sector", new=sample_sector)):
             skill = SurveyIsland(sectors=2)
-            with self.assertRaisesRegex(EnvBlocked, "全部移动受阻") as failure:
+            with self.assertRaisesRegex(Replan, "全部移动受阻"):
                 drive(skill, ex, state)
-            planner.record_environment_block(skill, failure.exception, state)
+            skill.mark_failed(cooldown_s=30)  # 主循环的 Replan 路径
             self.assertEqual(memo.get_spiral_cursor(), start)
             self.assertEqual(memo.spiral_rings_completed(), rings_done)
             self.assertFalse(memo.is_island_survey_exhausted())
@@ -549,14 +546,10 @@ class SurveyIslandSkillTests(unittest.TestCase):
 
             world.st["pos"][1] += 5.5
             state.set_status(world.status())
-            planner.refresh_environment_blocks(state)
-            self.assertIsNotNone(planner.environment_block(skill.goal))
             self.assertFalse(SurveyIsland(sectors=2).can_start(state))
 
             world.st["pos"][1] += 0.5
             state.set_status(world.status())
-            planner.refresh_environment_blocks(state)
-            self.assertIsNone(planner.environment_block(skill.goal))
             retry = SurveyIsland(sectors=2)
             self.assertTrue(retry.can_start(state))
             ok, errors = validate_choice(choice, state)
@@ -570,14 +563,10 @@ class SurveyIslandSkillTests(unittest.TestCase):
 
     def test_blocked_spiral_backs_off_on_same_site_retry(self) -> None:
         world = _SurveyGridWorld(items={"stone_pickaxe": 1})
-        world.st["is_day"] = True
         ex, state = world.session()
         memo = memo_for(state)
         for idx in range(2):
             memo.mark_sector_done(idx)
-        planner = RulePlanner(
-            registry={cls.name: cls for cls in (SurveyIsland, ScoutIsland)}, ledger=(),
-        )
 
         def stalled_sector(*_, **__):
             yield from ()
@@ -585,34 +574,18 @@ class SurveyIslandSkillTests(unittest.TestCase):
 
         with (patch.object(memo, "_clock", return_value=100.0) as clock,
               patch("mcagent.skills.survey.survey_sector", new=stalled_sector)):
-            skill = planner.choose(state).skill
-            self.assertIsInstance(skill, SurveyIsland)
-            with self.assertRaisesRegex(EnvBlocked, "全部移动受阻") as failure:
-                drive(skill, ex, state)
-            planner.record_environment_block(skill, failure.exception, state)
-            for now in (101.0, 130.0, 159.0):
-                with self.subTest(now=now):
-                    clock.return_value = now
-                    self.assertIsInstance(planner.choose(state).skill, ScoutIsland)
+            with self.assertRaisesRegex(Replan, "全部移动受阻"):
+                drive(SurveyIsland(sectors=2), ex, state)
             clock.return_value = 219.99
-            planner.refresh_environment_blocks(state)
-            self.assertIsNotNone(planner.environment_block(skill.goal))
             self.assertFalse(SurveyIsland(sectors=2).can_start(state))
             clock.return_value = 220.0
-            planner.refresh_environment_blocks(state)
-            self.assertIsNone(planner.environment_block(skill.goal))
             retry = SurveyIsland(sectors=2)
             self.assertTrue(retry.can_start(state))
-            with self.assertRaisesRegex(EnvBlocked, "全部移动受阻") as failure:
+            with self.assertRaisesRegex(Replan, "全部移动受阻"):
                 drive(retry, ex, state)
-            planner.record_environment_block(retry, failure.exception, state)
             clock.return_value = 459.99
-            planner.refresh_environment_blocks(state)
-            self.assertIsNotNone(planner.environment_block(retry.goal))
             self.assertFalse(SurveyIsland(sectors=2).can_start(state))
             clock.return_value = 460.0
-            planner.refresh_environment_blocks(state)
-            self.assertIsNone(planner.environment_block(retry.goal))
             self.assertTrue(SurveyIsland(sectors=2).can_start(state))
 
     def test_dimension_mismatch_blocks_can_start_and_raises_replan(self) -> None:
