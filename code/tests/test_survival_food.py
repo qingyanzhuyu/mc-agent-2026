@@ -101,11 +101,6 @@ class TestFirstIronFoodGate(unittest.TestCase):
             with self.subTest(food=food, health=health):
                 _, state = FoodWorld(items=items, food=food, health=health).session()
                 planner = CampaignPlanner(ledger=(GOAL_MAP["smelt_iron"],), strategy="legacy")
-                planner.record_environment_block(
-                    make("gather_wood"),
-                    EnvBlocked("无木料来源", missing_predicate="wood_source", searched_volume="nearby", wake_on="chunk_moved"),
-                    state,
-                )
                 self.assertEqual(planner.select(state, []).skill.name, "smelt_iron")
                 planner.record_environment_block(
                     make("gather_food"),

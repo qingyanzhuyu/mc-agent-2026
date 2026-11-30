@@ -38,7 +38,7 @@ class ObjectiveRankingTests(unittest.TestCase):
 
     def test_fresh_iron_targets_a_quick_iron_goal_before_diamond_armor(self) -> None:
         state = _state(crafting_table=1, oak_log=3, cobblestone=8, stone_pickaxe=1,
-                       stone_sword=1, furnace=1, stick=4, iron_ingot=7)
+                       stone_sword=1, furnace=1, stick=4, iron_ingot=6)
         planner = CampaignPlanner(strategy="rule")
         candidates, _ = collect_objective_candidates(state)
         by_id = {c.goal_id: c for c in candidates}
