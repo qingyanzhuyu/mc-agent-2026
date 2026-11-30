@@ -827,7 +827,8 @@ class ScoutIsland(Skill):
         st, cur = _refresh_stance(ex, state)
         surfaced = False
         dim, memo, r = _dim_of(st), memo_for(state), int(self.args["radius"])
-        if dim.removeprefix("minecraft:") == "overworld" and is_underground_in_mine(ex, state):
+        overworld = dim.removeprefix("minecraft:") == "overworld"
+        if overworld and is_underground_in_mine(ex, state):
             start_y = float(cur[1])
             shaft = memo.get_mine_shaft(dimension=dim)
             exit_y = None
@@ -871,8 +872,9 @@ class ScoutIsland(Skill):
             surfaced = float(cur[1]) >= start_y + 0.5
 
         scout_start_pos = list(cur)
-        underground = not surfaced and dim.removeprefix("minecraft:") == "overworld" and cur[1] < 58.0
+        underground = not surfaced and overworld and cur[1] < 58.0
         stalled_exit = False
+        stalled_step = False
         if _is_valid_pos3(cur):
             memo.mark_grid_visited(cur, dimension=dim)
         summary = ex.client.find_blocks(radius=r, limit=64)
@@ -940,9 +942,13 @@ class ScoutIsland(Skill):
         repeated_landing: Optional[list[float]] = None
         tried_stair_edges: set[tuple[tuple[int, int, int], int, int]] = set()
 
+        def _dry_landed() -> bool:
+            return (_dim_of(st) == dim and st.get("on_ground") and st.get("alive", True)
+                    and not any(st.get(flag) for flag in ("in_water", "in_lava", "in_vehicle", "on_fire")))
+
         def _suspend_unchanged_exit(*, no_land: bool = False) -> None:
             mine_stalled = underground and stalled_exit
-            if not (mine_stalled or no_land or checked_canopy or repeated_landing is not None):
+            if not (mine_stalled or stalled_step or no_land or checked_canopy or repeated_landing is not None):
                 return
             end_st, end = _refresh_stance(ex, state)
             if (
@@ -965,9 +971,14 @@ class ScoutIsland(Skill):
                 math.dist(end, scout_start_pos) < 0.8
                 and tuple(map(math.floor, end)) == tuple(map(math.floor, scout_start_pos))
             ):
+                if mine_stalled:
+                    why = "地下寻路和近场脱困未能离开原处，挂起探图"
+                elif stalled_step:
+                    why = "近场阶梯卡停且其他安全路线未能离开原处，挂起探图"
+                else:
+                    why = "周边未找到可安全落脚的新陆地方块，近场恢复也未离开原处"
                 raise EnvBlocked(
-                    "地下寻路和近场脱困未能离开原处，挂起探图" if mine_stalled
-                    else "周边未找到可安全落脚的新陆地方块，近场恢复也未离开原处",
+                    why,
                     missing_predicate="mine_exit_route" if mine_stalled else "safe_scout_route",
                     searched_volume="可见陆地及近场落脚点、上阶和返程路点",
                     wake_on="cell_or_inventory_changed",
@@ -1002,13 +1013,9 @@ class ScoutIsland(Skill):
                 return False
             checked_canopy = True
 
-            def dry_landed() -> bool:
-                return (_dim_of(st) == dim and st.get("on_ground") and st.get("alive", True)
-                        and not any(st.get(flag) for flag in ("in_water", "in_lava", "in_vehicle", "on_fire")))
-
             st = settle_dry_landing(ex, state)
             cur = st.get("pos") or state.pos
-            if not dry_landed() or tuple(map(math.floor, cur)) != (ix, fy, iz):
+            if not _dry_landed() or tuple(map(math.floor, cur)) != (ix, fy, iz):
                 return False
             # Two cardinal steps at most; an intermediate cell must be level and have its own floor.
             columns = [(ix + dx, iz + dz) for dx in range(-2, 3) for dz in range(-2, 3)
@@ -1053,7 +1060,7 @@ class ScoutIsland(Skill):
                 st = settle_dry_landing(ex, state)
                 cur = st.get("pos") or state.pos
                 cell = tuple(map(math.floor, cur))
-                if not dry_landed():
+                if not _dry_landed():
                     return False
                 if cell == (x, y, z):
                     VISITED_ANCHORS.append((float(cur[0]), float(cur[2])))
@@ -1070,7 +1077,7 @@ class ScoutIsland(Skill):
             goal_y: Optional[float] = None,
         ) -> Generator[dict, None, bool]:
             """被周围方块围困在矿井/地表凹坑时，优先持镐或徒手挖软壁开 1~4 级 1x2 阶梯，否则用两列交替 step_up_1x2 连续垫块搭路脱困。"""
-            nonlocal st, cur, stalled_exit
+            nonlocal st, cur, stalled_exit, stalled_step
             if not allow_above_sea and cur[1] >= 62.0:
                 return False
             vc = _voxel_cache(state)
@@ -1319,8 +1326,9 @@ class ScoutIsland(Skill):
                     if code not in NAV_FAIL_CODES:
                         raise
                     yield rec("move_to", pos=up_dest, fingerprints=hits, error_code=code)
-                    if underground and code == "stalled":
-                        stalled_exit = True
+                    if overworld and code == "stalled":
+                        stalled_exit = stalled_step = True
+                        tried_stair_edges.add((origin, nx, nz))
                         # /stop can release a stuck pathfinder mid-hop; reobserve after landing.
                         st = settle_dry_landing(ex, state)
                         cur = st.get("pos") or state.pos
@@ -1330,6 +1338,10 @@ class ScoutIsland(Skill):
                         ):
                             st = settle_dry_landing(ex, state)
                             cur = st.get("pos") or state.pos
+                        if not _dry_landed():
+                            return False
+                        if tuple(map(math.floor, cur)) != (nx, fy + 1, nz):
+                            continue
                     else:
                         st, cur = _refresh_stance(ex, state)
                         if not underground:

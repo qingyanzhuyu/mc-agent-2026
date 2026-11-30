@@ -781,6 +781,75 @@ class ScoutMineStallTests(unittest.TestCase):
             blocks[(-6, 50, 0)] = "stone"
         return NavRecoverySkillWorld(pos=(0.3, 43, 0.3), blocks=blocks, move_failures={"*": "stalled"})
 
+    def _high_mine(self):
+        # Keep the ep-000140 stair geometry, but use a built roof so the new
+        # natural-mine return path doesn't preempt the scout fallback under test.
+        blocks = {
+            (0, 64, 0): "stone", (0, 68, 0): "cobblestone",
+            (-1, 65, 0): "stone", (-2, 66, 0): "stone",
+            (10, 66, 10): "stone", (7, 63, 10): "stone", (1, 57, 11): "stone",
+        }
+        for x, z in ((1, 0), (0, -1), (0, 1)):
+            blocks.update({(x, y, z): "stone" for y in range(64, 69)})
+        return NavRecoverySkillWorld(pos=(0.3, 65, 0.4), blocks=blocks, move_failures={
+            (10.5, 67, 10.5): "path_not_found",
+            (7.5, 64, 10.5): "path_not_found",
+            (1.5, 58, 11.5): "path_not_found",
+            (-0.5, 66, 0.5): "stalled",
+        })
+
+    def test_stalled_high_mine_step_can_climb_without_a_pickaxe(self):
+        world = self._high_mine()
+        status = world.status
+        airborne_sample = False
+
+        def stall_mid_hop(dest, **_):
+            nonlocal airborne_sample
+            if dest == [-0.5, 66, 0.5]:
+                airborne_sample = True
+
+        def status_after_stop(**kwargs):
+            nonlocal airborne_sample
+            st = status(**kwargs)
+            if airborne_sample:
+                airborne_sample = False
+                return {**st, "on_ground": False}
+            return st
+
+        def jump(*, forward, jump, yaw, ms, stop_on):
+            self.assertTrue(forward and jump)
+            self.assertAlmostEqual(yaw, math.pi / 2)
+            self.assertEqual(stop_on, ("hurt", "death"))
+            world.st["pos"] = [-0.5, 66.0, 0.4]
+            return {"pos": list(world.st["pos"])}
+
+        world.move_handler = stall_mid_hop
+        world.status = status_after_stop
+        world.control = jump
+        ex, state = world.session()
+        steps = drive(make("scout_island"), ex, state)
+        self.assertEqual([s["error_code"] for s in steps[:4]], ["path_not_found"] * 3 + ["stalled"])
+        self.assertEqual(state.pos, [-1.5, 67.0, 0.5])
+        self.assertEqual(ex.acts, ["move_to"] * 4 + ["control", "move_to"])
+
+    def test_high_mine_stays_blocked_after_stair_jump_falls_back(self):
+        world = self._high_mine()
+        # A positive control receipt is not a settled landing.
+        world.control = lambda **_: {"pos": [-0.5, 66.0, 0.4], "moved": 1}
+        ex, state = world.session()
+        planner = RulePlanner(ledger=(), registry={"scout_island": type(make("scout_island"))})
+        scout = planner.choose(state).skill
+        with self.assertRaises(EnvBlocked) as caught:
+            drive(scout, ex, state)
+        self.assertEqual(caught.exception.missing_predicate, "safe_scout_route")
+        self.assertEqual(ex.acts.count("control"), 1)
+        self.assertEqual(state.pos, [0.3, 65, 0.4])
+        planner.record_environment_block(scout, caught.exception, state)
+        self.assertIsNone(planner.choose(state).skill)
+        self.assertIsNone(planner.make_relocate_skill(state))
+        state.set_status({**state.st, "pos": [-0.5, 66.0, 0.4]})
+        self.assertEqual(planner.choose(state).skill.name, "scout_island")
+
     def test_stalled_step_can_climb_with_control(self):
         world = self._mine()
         status = world.status
