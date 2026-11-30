@@ -92,7 +92,7 @@ class CraftGearReuseTableTests(unittest.TestCase):
         self.assertEqual([s["op"] for s in steps], ["craft"])
         self.assertEqual(state.count("stone_sword"), 1)
 
-    def test_two_empty_crafts_replan_instead_of_reclaiming_expedition_table(self):
+    def test_exhausted_empty_crafts_replan_instead_of_reclaiming_expedition_table(self):
         world = GridWorld(
             pos=(40.5, 64, 0.5), blocks={(41, 63, 0): "grass_block"},
             items={"stone_axe": 1, "crafting_table": 1, "stick": 2, "cobblestone": 3},
@@ -107,7 +107,7 @@ class CraftGearReuseTableTests(unittest.TestCase):
         ):
             drive(CraftGear(item="stone_pickaxe"), ex, state)
 
-        self.assertEqual(ex.acts, ["place", "craft", "craft"])
+        self.assertEqual(ex.acts, ["place", "craft", "craft", "craft"])
         self.assertEqual(memo.stations("crafting_table"), [(41, 64, 0)])
         self.assertEqual(world.blocks[(41, 64, 0)], "crafting_table")
 

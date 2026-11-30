@@ -27,7 +27,10 @@ from ..skills.mining import MiningToolUnavailable, prepare_mining_pick
 from ..skills.night_shelter import is_night_shelter_window, safe_for_night_work, shelter_at_stance
 from ..skills.ore_ledger import mine_reachable_ores_and_record, ore_category
 from ..skills.reach import settle_dry_landing
-from ..skills.recipes import craft_recipe
+from ..skills.recipes import (
+    CRAFT_EMPTY_RETRIES, RECIPES, craft_bag_counts, craft_recipe, has_craft_materials,
+    is_empty_craft_receipt, recheck_empty_craft,
+)
 from ..skills.registry import register
 from ..skills.shelter_work import MINING_DROPS, mine_in_shelter, require_shelter_worksite, shelter_crafting_table
 from ..skills.sightline import (
@@ -537,13 +540,16 @@ def _craft_with_space(
     ex: "Executor", state: "State", item: str, *, table_pos: Optional[list] = None,
     check_safety: Callable[[], None] | None = None,
 ) -> Iterator[dict]:
-    """保留腾位恢复；工作台合成零产出时先同步，确认可达才原地重试一次。"""
-    before = state.count(item)
-    dim = _dim_of(state.st)
-    retried_for_space = retried_empty = False
+    """原地恢复静默空合成，保留满包腾位和失效工作台的处理。"""
+    dimension = state.st.get("dimension")
+    retried_for_space = False
+    retry = 0
     while True:
         if check_safety is not None:
             check_safety()
+        inv = state.refresh_inventory(ex.client)
+        before = state.count(item)
+        bag_before = craft_bag_counts(state, inv)
         try:
             result = ex.craft(item, 1)
         except Replan as e:
@@ -551,15 +557,14 @@ def _craft_with_space(
             if code == "no_window":
                 table = extra.get("table")
                 _forget_stale_table(state, table if _is_valid_pos3(table) else table_pos)
+            yield rec("craft", item=item, count=1, retry=retry, error_code=code)
             if code in ("bad_args", "window_timeout") and ("updateslot" in str(e).lower() or "timeout" in str(e).lower()):
-                yield rec("craft", item=item, error_code=code)
                 if _wait_craft_inventory_sync(ex, state, item, before) > before:
                     return
                 _forget_stale_table(state, table_pos)
                 raise
-            if code != "inventory_full" or retried_for_space or retried_empty:
+            if code != "inventory_full" or retried_for_space or retry:
                 raise
-            yield rec("craft", item=item, error_code=code)
             inv = state.refresh_inventory(ex.client)
             if state.count(item) > before:
                 return
@@ -601,25 +606,33 @@ def _craft_with_space(
             retried_for_space = True
             continue
 
-        yield rec("craft", result, item=item)
+        yield rec("craft", result, item=item, count=1, retry=retry)
         if check_safety is not None:
             _check_local_action(result)
-        if state.count(item) > before or _wait_craft_inventory_sync(ex, state, item, before) > before:
+        after = state.count(item)
+        if after <= before:
+            after = _wait_craft_inventory_sync(ex, state, item, before)
+        if after > before:
             return
-        if table_pos is None:
-            return
-        # 不重发已报告产出的非幂等动作。
-        gained = result.get("gained")
-        if retried_empty or type(gained) is not int or gained != 0:
+        if not is_empty_craft_receipt(result):
+            if table_pos is None:
+                return
             raise Replan(f"合成 {item} 后背包数量未增加")
-        st, _ = _refresh_stance(ex, state)
         if (
-            _dim_of(st) != dim
-            or not can_reach_block(ex, st, table_pos, reach=STATION_EYE_REACH)
-            or _probe_block_name(ex, table_pos, force=True) != "crafting_table"
+            retry < CRAFT_EMPTY_RETRIES and after == before and has_craft_materials(item, bag_before)
+            and (not RECIPES[item].requires_table or _is_valid_pos3(table_pos))
         ):
-            raise Replan(f"合成 {item} 后背包数量未增加，且工作台已不可原地触达")
-        retried_empty = True
+            confirmed = recheck_empty_craft(ex, state, item, before, bag_before, dimension=dimension, table=table_pos)
+            if confirmed is not None:
+                _, after, retryable = confirmed
+                if after > before:
+                    return
+                if retryable:
+                    retry += 1
+                    continue
+        # 合成未确认，不进入 CraftGear 的成功后回收。
+        station = "，需核实工作台" if table_pos is not None else ""
+        raise Replan(f"合成 {item} 后背包数量未增加（gained=0，已原地重试 {retry} 次{station}）")
 
 
 def _prepare_recipe_planks(

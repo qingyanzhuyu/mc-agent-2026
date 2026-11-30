@@ -107,7 +107,7 @@ assert [s["op"] for s in steps] == ["equip", "dig"]
 | 模块及签名 | 前置、返回与后验 | 失败 | 端点、规范与待实测 |
 |---|---|---|---|
 | `sightline.eye_pos(source, *, sneaking=None)`、`block_center(pos)`、`eye_to_block_dist(source, block_pos, ...)`、`eye_to_aabb_dist(source, block_pos, ...)`、`eye_to_point_dist(source, target_point, ...)`、`voxel_line_cells(start, end)`、`ray_clear_to_point(...)`、`can_see_block(ex, source, block_pos, ...)`、`can_reach_block(ex, source, block_pos, *, reach=DIG_EYE_REACH, ...)` | 统一将 `/status.pos` 脚底坐标换算为站立/潜行眼睛坐标（`EYE_HEIGHT_STANDING=1.62`、`EYE_HEIGHT_SNEAKING=1.27`），将整数角点换算为方块中心 `(bx+0.5, by+0.5, bz+0.5)`；导出触达常量 `DIG_EYE_REACH=4.5`、`API_DIG_EYE_REACH=5.0`、`STATION_EYE_REACH=3.5`、`ENTITY_EYE_REACH=4.0`，并提供两段式零请求眼距粗筛 + 3D 体素视线遮挡复核（单次调用内缓存 `get_block`，拦截对角双石夹缝） | R 坐标缺失、布尔值或非有限数。`not_loaded` / `not_ready` 视为不可穿透；上送其余 `ApiError` | 纯计算或 `/get_block` §3.1、§3.3–3.4、§4.2、§8 1.3.10 ①。不发阻塞动作 |
-| `recipes.craft_recipe(ex, state, item, *, goal_qty=1)` | `goal_qty` 是最终持有量下限，只能按关键字传入。核对该配方原料和所需工作台，最多调用 64 次合成。持有足额直接返回。每批核对成品增量。返回 `{item,before,after,gained,consumed}`，`consumed` 记录背包实物净减。调用方负责检查与结算预留 | R 缺料、未知配方、预算用尽、`inventory_full`、`no_window` 或后验不足。E 找不到可达工作台（含跳过 `stalled`） | `/inventory /status /find_blocks /get_block /move_to /craft` §3.1–3.4、§4.1、§4.8、§5。待测 `POST /craft` 的 `count=1`、选配方、混用标签原料和工作台实际触达距离 |
+| `recipes.craft_recipe(ex, state, item, *, goal_qty=1, shelter_only=False, table_pos=None)` | `goal_qty` 是最终持有量下限，只能按关键字传入。核对该配方原料和所需工作台，最多合成 64 批（每批最多两次空回重试）。持有足额直接返回。每批核对成品增量。返回 `{item,before,after,gained,consumed}`，`consumed` 记录背包实物净减。调用方负责检查与结算预留 | R 缺料、未知配方、预算用尽、`inventory_full`、`no_window` 或后验不足。E 找不到可达工作台（含跳过 `stalled`） | `/inventory /status /find_blocks /get_block /move_to /craft` §3.1–3.4、§4.1、§4.8、§5。待测 `POST /craft` 的 `count=1`、选配方、混用标签原料和工作台实际触达距离 |
 | `field.scan_blocks(ex, state, types=None, *, radius=16, limit=12, properties=None, mature=None)` | 有界搜索，并逐个复核方块。返回 `{status,blocks,ready,origin,dimension,radius,observed_at}`，`status` 为 `found/unknown`，`ready=False` 表示世界正在加载区块 | R 无效参数。`not_ready`/空回执/过滤后为空或候选未加载时为 `unknown` | `/status /find_blocks /get_block` §3.1、§3.3–3.4、§5。待测性质键值、负搜索覆盖和暴露面范围 |
 | `field.scan_entities(ex, state, types=None, *, radius=32, limit=40)` | 返回 `{status,entities,ready,origin,dimension,radius,observed_at}`；`ready=True` 后区块和实体已到齐，只返回有整型 ID 和坐标的观察记录 | R 无效参数。`not_ready` 或空回执为 `unknown` | `/status /get_entities` §3.1、§3.5、§5。待复核实体筛选边界与年龄/羊毛专项字段 |
 | `field.move_local(ex, state, pos, *, rng=1, max_distance=16, require_move=False)` | 只走近处已观测落脚格。检查整格支撑和两格净空，移动后重读同维度落地状态与距离，返回状态快照。足够近且已稳时可跳过，`require_move=True` 强制发出尝试 | R 无落脚证据、超限、偏离目标、掉线/切维度后无法核对 | `/status /get_block /move_to` §3.1、§3.4、§4.1。待测单格、台阶、贴边与实际到点精度 |
@@ -139,6 +139,8 @@ assert [s["op"] for s in steps] == ["equip", "dig"]
 `smelt_iron` 默认对至少两锭的炉批启用混合租约：背包无铁锭且未确认 `story/smelt_iron` 时，只等首锭；否则装料后立即返回。`async_lease=False` 等待整批。规则调度在同维度、距炉不超过 48 格且 ETA 不超过 2 秒时优先派发仅回收步骤，不采矿或投料。窗口与进度语义见[规范 v1.3.21 §3.7、§4.9](../../../docs/99-原始记录/api-spec-v1.3.21.md)；炉边等待时长待真机对照。
 
 `recipes.RECIPES` 键为真实成品 ID，值为不可变 `Recipe(ingredients, output, requires_table)`。60 条原版直制配方（含竹子木棍替代）已逐条对照 Mojang Java 1.21.11 服务端 JAR 的 `data/minecraft/recipe` 与 `data/minecraft/tags/item`，外层 JAR SHA-1 为 `64bb6d763bed0a9f1d632ec347938594144943ed`。配方表负责原版材料和产量，接口路线选择由靶场探针复核。 [Mojang Java 1.21.11](https://www.minecraft.net/en-us/article/minecraft-java-edition-1-21-11)
+
+`craft_recipe` 和起步装备合成都只在成功回执明确为 `gained=0`、背包短轮询仍无产出且未见扣料时考虑重试。等 0.30 秒后重新核验库存、角色状态及所需工作台；迟到的产出直接确认，不重发。每批首次动作的技能步记录为 `retry=0`，空回重试分别为 `retry=1/2`；期间不回收工作台。
 
 ### 子目标、预留和夹具
 

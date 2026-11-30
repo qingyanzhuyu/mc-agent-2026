@@ -1,5 +1,6 @@
 """ep-0087 local-target rejection of mixed planks; no official recipe claim."""
 import unittest
+from unittest.mock import patch
 
 from mcagent.loop import RulePlanner, reset_world_memo
 from mcagent.loop.starter_skills import KNOWN_TABLES, can_afford_gear
@@ -91,7 +92,7 @@ class MixedPlankRecoveryTests(unittest.TestCase):
             drive(make("craft_gear", {"item": "wooden_pickaxe"}), ex, state)
         self.assertEqual(ex.acts, ["craft"])
 
-    def test_no_progress_conversion_stops_after_one_yield_without_target_craft(self):
+    def test_no_progress_conversion_stops_after_bounded_retries_without_target_craft(self):
         class NoProgressWorld(RichGridWorld):
             def craft(self, item, count=1, *, stop_on=None):
                 if item == "birch_planks":
@@ -105,9 +106,10 @@ class MixedPlankRecoveryTests(unittest.TestCase):
         skill = make("craft_gear", {"item": "wooden_pickaxe"})
         self.assertFalse(skill.step(ex, state))
         self.assertEqual(skill.last["item"], "birch_planks")
-        with self.assertRaisesRegex(Replan, "未增加"):
+        with patch("mcagent.skills.recipes.time.sleep"), self.assertRaisesRegex(Replan, "未增加"):
             drive(skill, ex, state, max_steps=8)
-        self.assertEqual(ex.acts, ["craft"])
+        self.assertEqual(ex.acts, ["craft"] * 3)
+        self.assertEqual([args["item"] for op, args in world.calls if op == "craft"], ["birch_planks"] * 3)
 
     def test_abort_after_preparation_never_starts_the_next_recipe(self):
         world = RichGridWorld(items={"birch_log": 1, "birch_planks": 2, "stick": 2},

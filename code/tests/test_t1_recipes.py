@@ -3,11 +3,14 @@ from __future__ import annotations
 
 import unittest
 from collections import deque
+from unittest.mock import patch
 
 from mcagent.client import ApiError
+from mcagent.loop.starter_skills import CraftGear, _craft_with_space, reset_world_memo
 from mcagent.runtime import EnvBlocked, Replan
 from mcagent.skills.recipes import craft_recipe
 from mcagent.skills.testing import GridWorld, drive
+from mcagent.skills.world_memo import memo_for
 
 
 class CraftWorld(GridWorld):
@@ -19,7 +22,7 @@ class CraftWorld(GridWorld):
     def find_blocks(self, types, radius, limit):
         assert types == ["crafting_table"]
         self.calls.append(("find_blocks", {"radius": radius, "limit": limit}))
-        return {"blocks": [{"name": name, "pos": list(pos)} for pos, name in self.blocks.items()]}
+        return {"blocks": [{"name": name, "pos": list(pos)} for pos, name in self.blocks.items() if name in types]}
 
     def move_to(self, x=None, z=None, y=None, entity_id=None, rng=1, pos=None, *, stop_on=None):
         self.calls.append(("move_to", {"pos": pos, "rng": rng}))
@@ -195,6 +198,114 @@ class CraftRecipeTests(unittest.TestCase):
         )
         with self.assertRaisesRegex(Replan, "no_window"):
             self.run_recipe(world_no_win, "iron_pickaxe")
+
+
+class EmptyCraftRecoveryTests(unittest.TestCase):
+    def setUp(self):
+        reset_world_memo()
+        self.addCleanup(reset_world_memo)
+        self.sleep = self.enterContext(patch("mcagent.skills.recipes.time.sleep"))
+
+    def test_craft_gear_keeps_new_table_until_pickaxe_is_confirmed(self):
+        for item, materials in (
+            ("wooden_pickaxe", {"oak_planks": 3, "stick": 2}),
+            ("stone_pickaxe", {"cobblestone": 3, "stick": 2}),
+        ):
+            with self.subTest(item=item):
+                world = CraftWorld(
+                    items={**materials, "crafting_table": 1, "stone_axe": 1},
+                    crafts=[
+                        ({"gained": 0}, {}),
+                        ({"gained": 0}, {}),
+                        ({"gained": 1}, {item: 1, **{name: -qty for name, qty in materials.items()}}),
+                    ],
+                )
+                world.st["pos"] = [40.5, 64, 0.5]
+                world.blocks[(41, 63, 0)] = "grass_block"
+                ex, state = world.session()
+                memo_for(state).set_spawn([0, 64, 0])
+                steps = drive(CraftGear(item=item), ex, state)
+                self.assertEqual([step["op"] for step in steps], ["place", "craft", "craft", "craft", "equip", "dig"])
+                self.assertEqual([step["retry"] for step in steps[1:4]], [0, 1, 2])
+                self.assertEqual(state.count(item), 1)
+                self.assertEqual(state.count("crafting_table"), 1)
+
+    def test_recipe_retry_counts_reset_after_each_successful_batch(self):
+        batch = {"iron_boots": 1, "iron_ingot": -4}
+        world = CraftWorld(
+            items={"iron_ingot": 8},
+            tables=[(2, 64, 0)],
+            crafts=[({"gained": 0}, {}), ({"gained": 1}, batch), ({"gained": 1}, batch)],
+        )
+        ex, state = world.session()
+        steps = drive(craft_recipe(ex, state, "iron_boots", goal_qty=2), ex)
+        self.assertEqual([step["op"] for step in steps], ["craft", "craft", "craft"])
+        self.assertEqual([step["retry"] for step in steps], [0, 1, 0])
+        self.assertEqual(state.count("iron_boots"), 2)
+        self.assertEqual(state.count("iron_ingot"), 0)
+
+    def test_both_paths_stop_after_two_retries(self):
+        for starter in (True, False):
+            with self.subTest(starter=starter):
+                item = "stone_pickaxe" if starter else "iron_pickaxe"
+                pos = (1, 64, 0)
+                world = CraftWorld(
+                    items={"crafting_table": 1, "cobblestone": 3, "iron_ingot": 3, "stick": 2},
+                    tables=[] if starter else [pos],
+                    crafts=[({"gained": 0}, {})] * 3,
+                )
+                world.blocks[(1, 63, 0)] = "grass_block"
+                ex, state = world.session()
+                flow = CraftGear(item=item) if starter else craft_recipe(ex, state, item)
+                with self.assertRaises(Replan):
+                    drive(flow, ex, state)
+                self.assertEqual(ex.acts, (["place"] if starter else []) + ["craft"] * 3)
+                self.assertEqual(world.blocks[pos], "crafting_table")
+
+    def test_both_paths_stop_if_materials_were_spent_or_table_was_lost(self):
+        for starter in (True, False):
+            for reason in ("spent", "removed", "out_of_reach"):
+                with self.subTest(starter=starter, reason=reason):
+                    table = (2, 64, 0)
+                    item = "stone_pickaxe" if starter else "iron_pickaxe"
+                    material = "cobblestone" if starter else "iron_ingot"
+                    world = CraftWorld(
+                        items={material: 6, "stick": 4},
+                        tables=[table],
+                        crafts=[({"gained": 0}, {material: -3} if reason == "spent" else {})],
+                    )
+                    ex, state = world.session()
+                    flow = (_craft_with_space(ex, state, item, table_pos=list(table)) if starter
+                            else craft_recipe(ex, state, item, table_pos=table))
+
+                    def lose_prerequisite():
+                        yield next(flow)
+                        if reason == "removed":
+                            world.blocks.pop(table)
+                        elif reason == "out_of_reach":
+                            world.st["pos"] = [20.5, 64, 0.5]
+                        yield from flow
+
+                    with self.assertRaises(Replan):
+                        drive(lose_prerequisite(), ex)
+                    self.assertEqual(ex.acts, ["craft"])
+
+    def test_both_paths_accept_product_that_arrives_during_backoff(self):
+        for starter in (True, False):
+            with self.subTest(starter=starter):
+                world = CraftWorld(items={"oak_log": 1}, crafts=[({"gained": 0}, {})])
+                ex, state = world.session()
+
+                def sync_slots(delay):
+                    if delay >= 0.25:
+                        world.items.update(oak_log=0, oak_planks=4)
+
+                self.sleep.side_effect = sync_slots
+                flow = (_craft_with_space(ex, state, "oak_planks") if starter
+                        else craft_recipe(ex, state, "oak_planks"))
+                steps = drive(flow, ex)
+                self.assertEqual([step["op"] for step in steps], ["craft"])
+                self.assertEqual(state.count("oak_planks"), 4)
 
 
 if __name__ == "__main__":

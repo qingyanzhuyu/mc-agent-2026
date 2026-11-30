@@ -61,6 +61,7 @@ RECIPES: dict[str, Recipe] = {
     "furnace": Recipe((("#stone_crafting_materials", 8),)),
     "wooden_pickaxe": Recipe((("#planks", 3), ("stick", 2))),
     "stone_pickaxe": Recipe((("#stone_crafting_materials", 3), ("stick", 2))),
+    "stone_sword": Recipe((("#stone_crafting_materials", 2), ("stick", 1))),
     "iron_pickaxe": Recipe((("iron_ingot", 3), ("stick", 2))),
     "iron_helmet": Recipe((("iron_ingot", 5),)),
     "iron_chestplate": Recipe((("iron_ingot", 8),)),
@@ -98,17 +99,43 @@ _TABLE_RADIUS = 16
 _TABLE_LIMIT = 5
 _TABLE_REACH = STATION_EYE_REACH
 _MAX_BATCHES = 64
+CRAFT_EMPTY_RETRIES = 2
+_CRAFT_EMPTY_BACKOFF_S = 0.30
 
 
 def _ingredient_items(ingredient: str) -> tuple[str, ...]:
     return _INGREDIENT_TAGS.get(ingredient, (ingredient,))
 
 
+def _recipe_variants(item: str, recipe: Recipe) -> tuple[Recipe, ...]:
+    return (recipe, _BAMBOO_STICK) if item == "stick" else (recipe,)
+
+
 def _craft_capacity(recipe: Recipe, counts: dict[str, int]) -> int:
     return min(
-        sum(counts[name] for name in _ingredient_items(ingredient)) // needed
+        sum(counts.get(name, 0) for name in _ingredient_items(ingredient)) // needed
         for ingredient, needed in recipe.ingredients
     )
+
+
+def has_craft_materials(item: str, stock: dict[str, int]) -> bool:
+    recipe = RECIPES.get(item)
+    return recipe is not None and any(_craft_capacity(variant, stock) for variant in _recipe_variants(item, recipe))
+
+
+def craft_bag_counts(state: State, inventory: dict) -> dict[str, int]:
+    names = dict.fromkeys(
+        stack["name"] for stack in inventory.get("items") or () if isinstance(stack, dict) and stack.get("name")
+    )
+    offhand = inventory.get("offhand")
+    if isinstance(offhand, dict) and offhand.get("name"):
+        names[offhand["name"]] = None
+    return {name: state.count(name) for name in names}
+
+
+def is_empty_craft_receipt(receipt: dict) -> bool:
+    """Executor 已解包 ok=True；缺失 gained 或其它回执不能证明空合成。"""
+    return type(receipt.get("gained")) is int and receipt["gained"] == 0
 
 
 def _is_table_block(ex: Executor, pos: list[int]) -> bool:
@@ -126,6 +153,32 @@ def _at_table(ex: Executor, state: State, pos: list[int]) -> bool:
     if not _is_table_block(ex, pos):
         return False
     return can_reach_block(ex, state.st, pos, reach=_TABLE_REACH)
+
+
+def recheck_empty_craft(
+    ex: Executor, state: State, item: str, before: int, bag_before: dict[str, int], *,
+    dimension: str | None, table: list[int] | None,
+) -> tuple[dict, int, bool] | None:
+    """只有退避后仍无产出、无扣料且仍可原地合成，才允许重发。"""
+    if any(state.count(name) < qty for name, qty in bag_before.items()):
+        return None
+    time.sleep(_CRAFT_EMPTY_BACKOFF_S)
+    status = state.refresh_status(ex.client, max_age_s=0)
+    state.invalidate_inventory()
+    inventory = state.refresh_inventory(ex.client)
+    after = state.count(item)
+    retryable = (
+        after == before and status.get("alive") is not False and status.get("ready") is not False
+        and status.get("dimension") == dimension
+        and all(state.count(name) >= qty for name, qty in bag_before.items())
+    )
+    if retryable and table is not None:
+        # 退避期间工作台可能被移除或遮挡；不用上一次到台时的方块缓存。
+        invalidate = getattr(ex.client, "invalidate_block_cache", None)
+        if callable(invalidate):
+            invalidate()
+        retryable = _at_table(ex, state, table)
+    return inventory, after, retryable
 
 
 def _table_position(ex: Executor, state: State) -> Generator[dict, None, list[int]]:
@@ -192,7 +245,7 @@ def craft_recipe(
     before = current = state.count(item)
     gained = 0
     consumed: dict[str, int] = {}
-    variants = (recipe, _BAMBOO_STICK) if item == "stick" else (recipe,)
+    variants = _recipe_variants(item, recipe)
     input_items = tuple(dict.fromkeys(
         name for variant in variants for ingredient, _ in variant.ingredients for name in _ingredient_items(ingredient)
     ))
@@ -241,54 +294,67 @@ def craft_recipe(
                 raise Replan(f"合成 {item} 的工作台已不在当前可达范围，需重新核实")
 
         # 服务端按产物 ID 选配方。即使走未建模的替代路线，也记录背包实际净减少的材料。
-        bag_before = {
-            name: state.count(name)
-            for stack in inventory.get("items") or ()
-            if isinstance(stack, dict) and (name := stack.get("name"))
-        }
-        # §4.8 没写 count 的精确单位。统一每次请求 1，再读背包核对一份产出。
-        try:
-            receipt = ex.craft(item, 1)
-        except Replan as exc:
-            code, extra = failure(exc)
-            if code == "inventory_full":
-                inventory = state.refresh_inventory(ex.client)
-                after = state.count(item)
-                if after > current:
-                    gained += after - current
-                    for name, previous in bag_before.items():
-                        used = previous - state.count(name)
-                        if used > 0:
-                            consumed[name] = consumed.get(name, 0) + used
-                    current = after
-                    if current >= goal_qty:
-                        yield rec("craft", {"crafted": item, "gained": gained, "inventory_full": True}, item=item, count=1)
+        bag_before = craft_bag_counts(state, inventory)
+        dimension = state.st.get("dimension")
+        expected = min(variant.output for variant, available in capacity.items() if available > 0)
+        for retry in range(CRAFT_EMPTY_RETRIES + 1):
+            # §4.8 没写 count 的精确单位。统一每次请求 1，再读背包核对一份产出。
+            try:
+                receipt = ex.craft(item, 1)
+            except Replan as exc:
+                code, extra = failure(exc)
+                if code == "inventory_full":
+                    inventory = state.refresh_inventory(ex.client)
+                    after = state.count(item)
+                    if after > current and after >= goal_qty:
+                        yield rec(
+                            "craft", {"crafted": item, "gained": gained + after - current, "inventory_full": True},
+                            item=item, count=1, retry=retry,
+                        )
                         break
-                raise Replan(
-                    f"合成 {item} 时背包已满（inventory_full，现持 {after}/{goal_qty}），材料仍在包内，请先腾出一格空位"
-                ) from exc
-            if code == "no_window":
-                state.refresh_status(ex.client, max_age_s=0)
-                state.refresh_inventory(ex.client)
-                raise Replan(
-                    f"合成 {item} 时工作台窗口未打开（no_window，eye_dist={extra.get('eye_dist')}），请重新贴近无遮挡工作台"
-                ) from exc
-            raise
-        yield rec("craft", receipt, item=item, count=1)
-        batches += 1
-        inventory = state.refresh_inventory(ex.client)
-        after = state.count(item)
-        expected = min(variant.output for variant, batches in capacity.items() if batches > 0)
-        if after - current < expected:
-            for _ in range(5):
-                time.sleep(0.05)
-                state.invalidate_inventory()
-                inventory = state.refresh_inventory(ex.client)
-                after = state.count(item)
-                if after - current >= expected:
-                    break
-        if after - current < expected:
+                    yield rec("craft", item=item, count=1, retry=retry, error_code=code)
+                    raise Replan(
+                        f"合成 {item} 时背包已满（inventory_full，现持 {after}/{goal_qty}），材料仍在包内，请先腾出一格空位"
+                    ) from exc
+                yield rec("craft", item=item, count=1, retry=retry, error_code=code)
+                if code == "no_window":
+                    state.refresh_status(ex.client, max_age_s=0)
+                    state.refresh_inventory(ex.client)
+                    raise Replan(
+                        f"合成 {item} 时工作台窗口未打开（no_window，eye_dist={extra.get('eye_dist')}），请重新贴近无遮挡工作台"
+                    ) from exc
+                raise
+            yield rec("craft", receipt, item=item, count=1, retry=retry)
+            inventory = state.refresh_inventory(ex.client)
+            after = state.count(item)
+            if after - current < expected:
+                for _ in range(5):
+                    time.sleep(0.05)
+                    state.invalidate_inventory()
+                    inventory = state.refresh_inventory(ex.client)
+                    after = state.count(item)
+                    if after - current >= expected:
+                        break
+            if after - current >= expected:
+                break
+            if retry < CRAFT_EMPTY_RETRIES and after == current and is_empty_craft_receipt(receipt):
+                confirmed = recheck_empty_craft(ex, state, item, current, bag_before, dimension=dimension, table=table)
+                if confirmed is not None:
+                    inventory, after, retryable = confirmed
+                    if after - current >= expected:
+                        break
+                    if retryable:
+                        # 退避期间可能捡到可替代材料，按重发前的实际库存判断产量与实耗。
+                        bag_before = craft_bag_counts(state, inventory)
+                        stock = {name: state.count(name) for name in input_items}
+                        output = min((variant.output for variant in variants if _craft_capacity(variant, stock)), default=0)
+                        if output:
+                            if shelter_only:
+                                require_shelter_worksite(ex, state)
+                            expected = output
+                            continue
             raise Replan(f"合成 {item} 后背包仅增加 {after - current} 件，预期至少 {expected} 件")
+        batches += 1
         gained += after - current
         for name, previous in bag_before.items():
             used = previous - state.count(name)
