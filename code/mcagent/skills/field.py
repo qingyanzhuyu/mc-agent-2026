@@ -9,6 +9,7 @@ from ..client import ApiError, Client
 from ..runtime import EnvBlocked, Replan
 from .base import failure, rec
 from .items import AIR, NAV_FAIL_CODES, PASSABLE_COVER, PLACEABLE_BLOCKS, bare
+from .nav import overlaps_player_aabb
 from .observations import observe_block as _observed_block
 from .sightline import API_DIG_EYE_REACH, can_reach_block
 from .voxel_cache import has_batch_get_blocks, voxel_cache_for
@@ -304,11 +305,13 @@ def place_block(ex, state, item, pos, *, expected_block=None, properties=None):
     if state.count(item) < 1:
         raise Replan(f"缺少要放置的 {item}")
     stance = state.refresh_status(ex.client, max_age_s=0)
-    x, y, z = _cell(stance.get("pos"))
-    if abs(pos[1] - y) <= 1 and pos[0] == x and pos[2] == z:
+    if overlaps_player_aabb(_position(stance.get("pos")), pos):
         raise Replan(f"放置点 {pos} 与自身站位重叠")
     if bare(before.get("name")) not in AIR:
         yield from clear_placement_cover(ex, state, pos, stance)
+        stance = state.refresh_status(ex.client, max_age_s=0)
+        if overlaps_player_aabb(_position(stance.get("pos")), pos):
+            raise Replan(f"放置点 {pos} 与自身站位重叠")
     receipt = ex.place(item, pos=list(pos))
     voxel_cache_for(state).invalidate(pos, dimension=_state_dim(state))
     yield rec("place", receipt, item=item, pos=list(pos))

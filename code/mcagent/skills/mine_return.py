@@ -33,6 +33,7 @@ from .items import (
     total_placeable,
 )
 from .mining import SOLID_SUPPORT, MiningToolUnavailable, prepare_mining_pick
+from .nav import overlaps_player_aabb
 from .nav_control import available as control_available, control_climb_stair
 from .recipes import RECIPES, _ingredient_items, craft_recipe
 from .sightline import DIG_EYE_REACH, STATION_EYE_REACH, block_cell, can_reach_block, eye_to_block_dist
@@ -792,7 +793,8 @@ def return_to_surface_from_mine(
 
 
 def _find_adjacent_table_spot(ex: Executor, state: State, st: dict) -> Optional[tuple[list[int], str]]:
-    x, y, z = block_cell(st.get("pos") or state.pos)
+    cur = st.get("pos") or state.pos
+    x, y, z = block_cell(cur)
     probe = [[x + dx, y + dy, z + dz] for dy in (-1, 0, 1) for dx, dz in ((1, 0), (-1, 0), (0, 1), (0, -1))]
     if has_batch_get_blocks(getattr(ex, "client", None)):
         snap = get_cached_blocks(ex, probe, state=state, dimension=st.get("dimension"))
@@ -807,6 +809,8 @@ def _find_adjacent_table_spot(ex: Executor, state: State, st: dict) -> Optional[
         py = y + dy
         for dx, dz in ((1, 0), (-1, 0), (0, 1), (0, -1)):
             pos = [x + dx, py, z + dz]
+            if overlaps_player_aabb(cur, pos):
+                continue
             spot = observed_name((pos[0], py, pos[2]))
             if spot not in _TABLE_OPEN_CELLS or (cover is not None and spot not in AIR):
                 continue
@@ -839,7 +843,8 @@ def prepare_crafting_table_spot(
         dim = bare(st.get("dimension")).strip().lower() or "overworld"
         voxel_cache_for(state).invalidate(pos, dimension=dim)
         yield rec("dig", dug, pos=pos, reason="clear_crafting_table_spot")
-        if _probe_name(ex, pos) not in AIR:
+        _, cur, _ = _cur_status(ex, state)
+        if overlaps_player_aabb(cur, pos) or _probe_name(ex, pos) not in AIR:
             return None
     return pos
 
@@ -847,7 +852,7 @@ def prepare_crafting_table_spot(
 def _place_local_crafting_table(
     ex: Executor, state: State, *, clear_cover: bool = True,
 ) -> Generator[dict, None, Optional[list[int]]]:
-    st, cur, dim = _cur_status(ex, state)
+    st, _, dim = _cur_status(ex, state)
     memo = memo_for(state)
     vc = voxel_cache_for(state)
     try:
@@ -859,9 +864,12 @@ def _place_local_crafting_table(
         yield rec("dig", error_code=code, reason="clear_crafting_table_spot")
         return None
     if pos is None and best_pickaxe(state) in STONE_OR_BETTER_PICKS:
+        cur = state.pos
         x, y, z = block_cell(cur)
         for dx, dz in ((1, 0), (-1, 0), (0, 1), (0, -1)):
             cand = [x + dx, y, z + dz]
+            if overlaps_player_aabb(cur, cand):
+                continue
             sup = _probe_name(ex, (cand[0], y - 1, cand[2]))
             roof = _probe_name(ex, (cand[0], y + 2, cand[2]))
             b0 = _probe_name(ex, cand)
@@ -873,6 +881,9 @@ def _place_local_crafting_table(
                         dug = ex.dig(cell, collect=True)
                         vc.invalidate(cell, dimension=dim)
                         yield rec("dig", dug, pos=cell, reason="carve_table_niche")
+                _, cur, _ = _cur_status(ex, state)
+                if overlaps_player_aabb(cur, cand):
+                    continue
                 if _probe_name(ex, cand) in AIR:
                     pos = cand
                 break

@@ -24,7 +24,7 @@ from .camp_plan import COOKED_FOOD_ORDER, EDIBLE_FOODS, is_protected_cell, recor
 from .combat_eval import evaluate_combat_power
 from .encounter import pillar_up
 from .items import AIR, PASSABLE_COVER, PLACEABLE_BLOCKS, bare, best_pickaxe, is_clear_space, is_safe_solid_floor
-from .nav import PLACE_REACH, block_overlaps_player
+from .nav import PLACE_REACH, overlaps_player_aabb
 from .observations import refresh_inventory
 from .registry import register
 from .sightline import block_cell, can_reach_block, feet_pos
@@ -845,7 +845,7 @@ class NightShelter(Skill):
 
     @staticmethod
     def _can_place_cap(ex: "Executor", st: dict, cell: tuple[int, int, int]) -> bool:
-        return not block_overlaps_player(feet_pos(st), cell) and can_reach_block(
+        return not overlaps_player_aabb(feet_pos(st), cell) and can_reach_block(
             ex, st, cell, reach=PLACE_REACH, sneaking=True, passable=_CAP_SIGHT_PASSABLE,
         )
 

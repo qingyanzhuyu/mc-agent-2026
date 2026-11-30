@@ -26,7 +26,7 @@ from .mining import (
     SOLID_SUPPORT, MineStepUnsafe, MiningToolUnavailable, mine_step, prepare_mining_pick,
     safe_mine_column, under_feet,
 )
-from .nav import NavRouteBlocked, escape_water_to_dry_shore, move_segmented
+from .nav import NavRouteBlocked, escape_water_to_dry_shore, move_segmented, overlaps_player_aabb
 from .observations import completed_advancements
 from .ore_ledger import (
     mine_reachable_ores_and_record, ore_category, query_harvestable_memo_ores,
@@ -1162,7 +1162,8 @@ class SmeltIron(Skill):
             )
         st = state.refresh_status(ex.client, max_age_s=0)
         dim = str(st.get("dimension") or dim)
-        x, y, z = map(math.floor, state.pos)
+        cur = st.get("pos") or state.pos
+        x, y, z = map(math.floor, cur)
         valid_supports = SOLID_SUPPORT | {f"{w}_planks" for w in WOODS}
         # 先查平层与高一格台阶（可在下行阶梯转身放炉），只清理落点的地表覆盖物。
         if has_batch_get_blocks(ex.client):
@@ -1176,6 +1177,8 @@ class SmeltIron(Skill):
             py = y + dy
             for dx, dz in ((1, 0), (-1, 0), (0, 1), (0, -1)):
                 pos = [x + dx, py, z + dz]
+                if overlaps_player_aabb(cur, pos):
+                    continue
                 support = bare(observed_block([pos[0], py - 1, pos[2]]).get("name"))
                 if support not in valid_supports:
                     continue
@@ -1186,6 +1189,10 @@ class SmeltIron(Skill):
                     continue
                 if bare(block.get("name")) not in AIR:
                     yield from clear_placement_cover(ex, state, pos, st)
+                    st = state.refresh_status(ex.client, max_age_s=0)
+                    cur = st.get("pos") or state.pos
+                    if overlaps_player_aabb(cur, pos):
+                        continue
                 yield rec("place", ex.place(station_item, pos=pos), item=station_item, pos=pos)
                 if bare(ex.client.get_block(pos).get("name")) != station_item:
                     raise Replan(f"放置后 get_block 在 {pos} 未确认熔炉")
@@ -1197,6 +1204,8 @@ class SmeltIron(Skill):
         if best_pickaxe(state) in STONE_OR_BETTER_PICKS:
             for dx, dz in ((1, 0), (-1, 0), (0, 1), (0, -1)):
                 pos = [x + dx, y, z + dz]
+                if overlaps_player_aabb(cur, pos):
+                    continue
                 if bare(observed_block([pos[0], y - 1, pos[2]]).get("name")) not in SOLID_SUPPORT:
                     continue
                 if bare(observed_block([pos[0], y + 2, pos[2]]).get("name")) not in SOLID_SUPPORT:
@@ -1211,6 +1220,9 @@ class SmeltIron(Skill):
                         yield rec("dig", ex.dig(cell, collect=True), pos=cell)
                 if (bare(ex.client.get_block([pos[0], y - 1, pos[2]]).get("name")) in SOLID_SUPPORT
                         and all(bare(ex.client.get_block([pos[0], y + k, pos[2]]).get("name")) in AIR for k in (0, 1))):
+                    cur = state.refresh_status(ex.client, max_age_s=0).get("pos") or state.pos
+                    if overlaps_player_aabb(cur, pos):
+                        continue
                     yield rec("place", ex.place(station_item, pos=pos), item=station_item, pos=pos)
                     if bare(ex.client.get_block(pos).get("name")) != station_item:
                         raise Replan(f"放置后 get_block 在 {pos} 未确认熔炉")

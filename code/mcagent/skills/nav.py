@@ -49,13 +49,15 @@ SELF_OVERLAP = 0.81
 PLAYER_HEIGHT = 1.8
 
 
-def block_overlaps_player(feet: Pos, block: Pos) -> bool:
+def overlaps_player_aabb(player_pos: Pos, block_pos: Pos) -> bool:
     """Test a full block against the standing player's box, with horizontal margin."""
+    px, py, pz = player_pos
+    bx, by, bz = block_pos
     return (
-        abs(feet[0] - (block[0] + 0.5)) < SELF_OVERLAP
-        and abs(feet[2] - (block[2] + 0.5)) < SELF_OVERLAP
-        and feet[1] < block[1] + 1.0
-        and feet[1] + PLAYER_HEIGHT > block[1]
+        abs(px - (bx + 0.5)) < SELF_OVERLAP
+        and abs(pz - (bz + 0.5)) < SELF_OVERLAP
+        and py < by + 1.0
+        and py + PLAYER_HEIGHT > by
     )
 
 
@@ -471,27 +473,48 @@ def sneak_bridge(ex: "Executor", state: "State", blocks: Sequence[Pos],
     yield {"op": "posture", "sneak": False}
 
 
+class _StepUpOverlap(Replan):
+    """垫块站位不合适，调用者可以换点，不是安全抢占。"""
+
+
 def step_up_1x2(ex: "Executor", state: "State", blocks: Sequence[Pos],
                 item: Optional[str] = None) -> Iterator[dict]:
     """按 `blocks` 的顺序在相邻两列交替垫块往上走。
 
     脚下那一格直接放会被服务端拒绝（`blocked_by_self`，真机已证实），所以要两列交替：
-    待放格和自己重叠时，先迈到上一块刚放好的方块顶上，再回头放。已有方块的格跳过。
+    首格重叠时尝试退到安全的当前格中心，否则由调用者换点；后续格重叠时先迈到上一块顶上。
+    移动后复查站位，已有方块的格跳过。
     """
-    last: Optional[list[float]] = None
+    last: Optional[Pos] = None
     for pos in blocks:
-        cur = _fresh_pos(ex, state)
-        if block_overlaps_player(cur, pos) and last is not None:
-            top = [last[0] + 0.5, last[1] + 1, last[2] + 0.5]
-            if not (yield from nav_control.control_step_to(ex, state, top)):
-                yield rec("step_up_to", ex.move_to(pos=top, rng=0.4, timeout=20.0, retries=0), pos=top)
         if block_name(ex, pos) in AIR:
+            cur = _fresh_pos(ex, state)
+            if overlaps_player_aabb(cur, pos):
+                if last is None:
+                    x, y, z = map(math.floor, cur)
+                    top = [x + 0.5, float(y), z + 0.5]
+                    if (cur[1] != y or state.st.get("on_ground") is not True
+                            or overlaps_player_aabb(top, pos)
+                            or not is_safe_solid_floor(_read_block(ex, (x, y - 1, z)))
+                            or not all(is_clear_space(_read_block(ex, (x, y + dy, z))) for dy in (0, 1))):
+                        raise _StepUpOverlap(f"首个垫块 {pos} 与自身站位重叠")
+                    # 同格微调必须到格心，不能在 0.4 格内原地返回。
+                    yield rec("step_up_to", ex.move_to(pos=top, rng=0, timeout=2.0, retries=0), pos=top)
+                else:
+                    top = [last[0] + 0.5, last[1] + 1, last[2] + 0.5]
+                    if not (yield from nav_control.control_step_to(ex, state, top)):
+                        yield rec("step_up_to", ex.move_to(pos=top, rng=0.4, timeout=20.0, retries=0), pos=top)
+                if overlaps_player_aabb(_fresh_pos(ex, state), pos):
+                    raise _StepUpOverlap(f"移动后垫块 {pos} 仍与自身站位重叠")
+                if block_name(ex, pos) not in AIR:
+                    last = pos
+                    continue
             state.refresh_inventory(ex.client)
             block = pick_placeable(state, item)
             res = ex.place(block, pos)
             _invalidate_voxel(state, pos)
             yield rec("place", res, item=block, pos=pos)
-        last = list(pos)
+        last = pos
 
 
 def recover_move(
@@ -642,6 +665,7 @@ def recover_move(
             and is_clear_space(_read_block(ex, [fx, fy + 3, fz]))
         )
         if bot_col_ok:
+            cur = _fresh_pos(ex, state)
             for dx, dz in dirs:
                 nx, nz = fx + dx, fz + dz
                 b_n0 = _read_block(ex, [nx, fy, nz])
@@ -658,6 +682,8 @@ def recover_move(
                     if (adx, adz) == (dx, dz):
                         continue
                     ax, az = fx + adx, fz + adz
+                    if overlaps_player_aabb(cur, (ax, fy, az)):
+                        continue
                     if _is_protected(protected_fn, [ax, fy, az]) or _is_protected(protected_fn, [ax, fy + 1, az]):
                         continue
                     if not is_safe_solid_floor(_read_block(ex, [ax, fy - 1, az])):
