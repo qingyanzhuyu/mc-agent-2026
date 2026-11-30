@@ -479,7 +479,7 @@ class SingleGoalLifecycleAndIncidentTests(unittest.TestCase):
         reset_world_memo()
 
     def _make_island_blocks(self) -> dict:
-        blocks = {}
+        blocks = {(x, 63, 0): "grass_block" for x in range(-1, 10)}
         for i in range(6):
             blocks[(2 + i, 64, 0)] = "oak_log"
         for i in range(12):

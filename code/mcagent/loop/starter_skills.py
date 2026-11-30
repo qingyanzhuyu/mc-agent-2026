@@ -20,7 +20,7 @@ from ..skills import nav
 from ..skills.batch_dig import DIG_TARGET_ERRORS, FAST_DIG_REACH, batch_dig_and_collect
 from ..skills.base import Param, Skill, failure, rec
 from ..skills.items import AIR, MINE_TRAILS, NAV_FAIL_CODES, bare, best_pickaxe, is_clear_space, pick_placeable, total_placeable
-from ..skills.mine_return import is_underground_in_mine, return_to_surface_from_mine
+from ..skills.mine_return import is_underground_in_mine, prepare_crafting_table_spot, return_to_surface_from_mine
 from ..skills.ore_ledger import mine_reachable_ores_and_record
 from ..skills.reach import settle_dry_landing
 from ..skills.recipes import craft_recipe
@@ -1907,14 +1907,17 @@ class CraftGear(Skill):
                 yield from _craft_with_space(ex, state, "crafting_table")
                 state.refresh_inventory(ex.client)
             try:
-                placed = ex.place("crafting_table")
-                placed_pos = placed["pos"] if isinstance(placed, dict) and isinstance(placed.get("pos"), list) else state.pos
+                st, _ = _refresh_stance(ex, state)
+                placed_pos = yield from prepare_crafting_table_spot(ex, state, st)
+                if placed_pos is None:
+                    raise Replan("附近没有可放置工作台的空位")
+                placed = ex.place("crafting_table", pos=placed_pos)
                 _record_known_table(placed_pos)
                 memo.mark_reachable(placed_pos, dimension=dim, category="station", block="crafting_table")
                 _record_station(memo, "crafting_table", placed_pos, dim)
                 active_table_pos = placed_pos
                 newly_placed_table = True
-                yield rec("place", placed, item="crafting_table")
+                yield rec("place", placed, item="crafting_table", pos=placed_pos)
             except Replan as e:
                 if failure(e)[0] == "protected_region":
                     _mark_protected(state.pos)

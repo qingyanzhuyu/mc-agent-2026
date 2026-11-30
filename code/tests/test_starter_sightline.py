@@ -173,6 +173,7 @@ class CraftGearSightlineTests(unittest.TestCase):
                 KNOWN_TABLES.append((2.0, 64.0, 0.0))
                 world = SightlineSkillWorld(
                     blocks={
+                        (-1, 63, 0): "grass_block",
                         (1, 64, 0): "stone",
                         (1, 65, 0): "stone",
                         (2, 64, 0): "crafting_table",

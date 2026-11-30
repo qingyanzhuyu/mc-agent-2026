@@ -17,7 +17,9 @@ from .items import (
     AIR,
     MINE_TRAILS,
     NAV_FAIL_CODES,
+    PASSABLE_COVER,
     PICKAXE_ORDER,
+    PLACEABLE_BLOCKS,
     STONE_OR_BETTER_PICKS,
     bare,
     best_pickaxe,
@@ -39,15 +41,14 @@ _ANY_PICKAXE: frozenset[str] = frozenset(PICKAXE_ORDER)
 _SOFT_HAND_DIG: frozenset[str] = frozenset({
     "dirt", "grass_block", "coarse_dirt", "rooted_dirt", "podzol", "mud", "clay", "gravel", "sand", "red_sand", "snow_block", "moss_block",
 })
-_VALID_TABLE_SUPPORTS: frozenset[str] = SOLID_SUPPORT | frozenset(_PLANK_ITEMS) | frozenset({
-    "grass_block", "dirt", "coarse_dirt", "sandstone", "oak_log", "birch_log", "spruce_log",
-})
+_VALID_TABLE_SUPPORTS = SOLID_SUPPORT | _SOFT_HAND_DIG | frozenset((*_PLANK_ITEMS, *PLACEABLE_BLOCKS, *ALL_LOG_BLOCKS))
+_TABLE_OPEN_CELLS = AIR | PASSABLE_COVER
 _UNSAFE_CLIMB: frozenset[str] = frozenset({
     "water", "lava", "flowing_water", "flowing_lava", "bedrock", "obsidian", "crying_obsidian", "crafting_table", "chest", "furnace",
 })
 _FALLING_ROOF: frozenset[str] = frozenset({"sand", "red_sand", "gravel", "water", "lava", "flowing_water", "flowing_lava"})
 _LAVA_FLUIDS: frozenset[str] = frozenset({"lava", "flowing_lava"})
-_FLUID_FACES: tuple[Cell, ...] = ((1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0, -1))
+_BLOCK_FACES: tuple[Cell, ...] = ((1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0, -1))
 _HAND_ESCAPE_ROCKS: frozenset[str] = frozenset({
     "stone", "cobblestone", "andesite", "diorite", "granite", "tuff", "deepslate",
     "cobbled_deepslate", "sandstone", "red_sandstone", "coal_ore", "copper_ore",
@@ -180,7 +181,7 @@ def _step_touches_lava(ex: Executor, cells: Sequence[Cell], vc=None, dim: str = 
     """检查待挖阶梯方块的六邻面是否紧邻岩浆，避免向上开阶时挖破隐蔽岩浆池。"""
     checked: set[Cell] = set()
     for cx, cy, cz in cells:
-        for ox, oy, oz in _FLUID_FACES:
+        for ox, oy, oz in _BLOCK_FACES:
             nb = (cx + ox, cy + oy, cz + oz)
             if nb in checked:
                 continue
@@ -236,7 +237,7 @@ def _climb_out_stairs(
                 for ky in (-1, 0, 1, 2, 3):
                     probe_cells.add((nx, fy + ky, nz))
                 for cy in (fy + 1, fy + 2):
-                    for ox, oy, oz in _FLUID_FACES:
+                    for ox, oy, oz in _BLOCK_FACES:
                         probe_cells.add((nx + ox, cy + oy, nz + oz))
             vc.get_blocks_batch(ex.client, sorted(probe_cells), dimension=dim)
 
@@ -513,28 +514,61 @@ def return_to_surface_from_mine(
     return st.get("alive") is not False and _at_surface(cur_final)
 
 
-def _find_adjacent_table_spot(ex: Executor, state: State) -> Optional[list[int]]:
-    _, cur, _ = _cur_status(ex, state)
+def _find_adjacent_table_spot(ex: Executor, st: dict, cur: Sequence[float]) -> Optional[tuple[list[int], str]]:
     x, y, z = block_cell(cur)
-    probe = [[x + dx, y + dy + k, z + dz] for dy in (0, 1) for dx, dz in ((1, 0), (-1, 0), (0, 1), (0, -1)) for k in (-1, 0)]
+    probe = [[x + dx, y + dy, z + dz] for dy in (-1, 0, 1) for dx, dz in ((1, 0), (-1, 0), (0, 1), (0, -1))]
     if has_batch_get_blocks(getattr(ex, "client", None)):
         client_get_blocks_batch(ex.client, probe)
+    cover = None
     for dy in (0, 1):
         py = y + dy
         for dx, dz in ((1, 0), (-1, 0), (0, 1), (0, -1)):
             pos = [x + dx, py, z + dz]
-            support = _probe_name(ex, (pos[0], py - 1, pos[2]))
             spot = _probe_name(ex, pos)
-            if support in _VALID_TABLE_SUPPORTS and (not spot or spot in AIR):
-                return pos
-    return None
+            if spot not in _TABLE_OPEN_CELLS or (cover is not None and spot not in AIR):
+                continue
+            support = _probe_name(ex, (pos[0], py - 1, pos[2]))
+            if support not in _VALID_TABLE_SUPPORTS and not any(
+                _probe_name(ex, (pos[0] + ox, py + oy, pos[2] + oz)) in _VALID_TABLE_SUPPORTS
+                for ox, oy, oz in _BLOCK_FACES if oy != -1
+            ):
+                continue
+            if not can_reach_block(ex, st, pos, passable=_TABLE_OPEN_CELLS):
+                continue
+            if spot in AIR:
+                return pos, spot
+            cover = (pos, spot)
+    return cover
+
+
+def prepare_crafting_table_spot(ex: Executor, state: State, st: dict) -> Generator[dict, None, Optional[list[int]]]:
+    """优先选有支撑的空气格；只有地被时清理并复查，再把坐标交给放置方。"""
+    found = _find_adjacent_table_spot(ex, st, st.get("pos") or state.pos)
+    if found is None:
+        return None
+    pos, spot = found
+    if spot in PASSABLE_COVER:
+        dug = ex.dig(pos, collect=False)
+        dim = bare(st.get("dimension")).strip().lower() or "overworld"
+        voxel_cache_for(state).invalidate(pos, dimension=dim)
+        yield rec("dig", dug, pos=pos, reason="clear_crafting_table_spot")
+        if _probe_name(ex, pos) not in AIR:
+            return None
+    return pos
 
 
 def _place_local_crafting_table(ex: Executor, state: State) -> Generator[dict, None, Optional[list[int]]]:
     st, cur, dim = _cur_status(ex, state)
     memo = memo_for(state)
     vc = voxel_cache_for(state)
-    pos = _find_adjacent_table_spot(ex, state)
+    try:
+        pos = yield from prepare_crafting_table_spot(ex, state, st)
+    except Replan as err:
+        code, _ = failure(err)
+        if _is_preemption(err) or code not in _STEP_DIG_ERRORS:
+            raise
+        yield rec("dig", error_code=code, reason="clear_crafting_table_spot")
+        return None
     if pos is None and best_pickaxe(state) in STONE_OR_BETTER_PICKS:
         x, y, z = block_cell(cur)
         for dx, dz in ((1, 0), (-1, 0), (0, 1), (0, -1)):
@@ -550,7 +584,8 @@ def _place_local_crafting_table(ex: Executor, state: State) -> Generator[dict, N
                         dug = ex.dig(cell, collect=True)
                         vc.invalidate(cell, dimension=dim)
                         yield rec("dig", dug, pos=cell, reason="carve_table_niche")
-                pos = cand
+                if _probe_name(ex, cand) in AIR:
+                    pos = cand
                 break
     if pos is None:
         return None

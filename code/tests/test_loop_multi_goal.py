@@ -28,7 +28,7 @@ from tests.test_loop_soak import RichGridWorld
 
 
 def _island_blocks() -> dict:
-    blocks = {}
+    blocks = {(x, 63, 0): "grass_block" for x in range(-1, 10)}
     for i in range(6):
         blocks[(2 + i, 64, 0)] = "oak_log"
     for i in range(12):

@@ -973,7 +973,7 @@ class NormalRunZeroFalsePositiveTests(unittest.TestCase):
         reset_world_memo()
 
     def test_short_normal_upgrade_tools_run_emits_zero_incidents(self):
-        blocks = {}
+        blocks = {(x, 63, 0): "grass_block" for x in range(-1, 10)}
         for i in range(6):
             blocks[(2 + i, 64, 0)] = "oak_log"
         for i in range(12):

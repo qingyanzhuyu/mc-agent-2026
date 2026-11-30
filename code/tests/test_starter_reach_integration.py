@@ -204,7 +204,9 @@ class CraftGearAndMineStoneIntegrationTests(unittest.TestCase):
         # 2) 新放野外工作台先入账、合成完成后自动回收并销账；基地 camp 范围内的工作台则保留在台账中
         reset_world_memo()
         _COOLDOWN.clear()
-        world2 = IntegrationWorld(items={"oak_planks": 4, "stick": 2, "cobblestone": 3})
+        world2 = IntegrationWorld(
+            blocks={(1, 63, 0): "grass_block"}, items={"oak_planks": 4, "stick": 2, "cobblestone": 3},
+        )
         ex2, state2 = world2.session()
         steps2 = drive(make("craft_gear", {"item": "stone_pickaxe"}), ex2, state2)
         self.assertEqual(steps2[-1].get("reason"), "reclaim_station")

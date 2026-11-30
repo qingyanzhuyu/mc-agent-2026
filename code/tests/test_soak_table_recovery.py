@@ -13,7 +13,10 @@ from tests.test_loop_soak import RichGridWorld
 
 class TableFailureWorld(RichGridWorld):
     def __init__(self, *, items, blocks=None, error="path_not_found"):
-        super().__init__(items=items, blocks=blocks or {(6, 66, 0): "crafting_table"})
+        super().__init__(items=items, blocks=blocks or {
+            (6, 66, 0): "crafting_table",
+            (1, 63, 0): "grass_block",
+        })
         self.table_error = error
 
     def move_to(self, *args, **kwargs):

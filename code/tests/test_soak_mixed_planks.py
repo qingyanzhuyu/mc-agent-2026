@@ -42,8 +42,10 @@ class MixedPlankRecoveryTests(unittest.TestCase):
         self.assertEqual(RulePlanner().choose(state).skill.name, "gather_wood")
 
     def test_each_recipe_rechecks_species_after_previous_recipe_consumes_planks(self):
-        world = RichGridWorld(items={"oak_planks": 3, "birch_planks": 3,
-                                     "spruce_planks": 3, "birch_log": 1})
+        world = RichGridWorld(
+            blocks={(1, 63, 0): "grass_block"},
+            items={"oak_planks": 3, "birch_planks": 3, "spruce_planks": 3, "birch_log": 1},
+        )
         ex, state = world.session()
         self.assertTrue(can_afford_gear(state, "wooden_pickaxe"))
         steps = drive(make("craft_gear", {"item": "wooden_pickaxe"}), ex, state)
@@ -55,7 +57,10 @@ class MixedPlankRecoveryTests(unittest.TestCase):
         self.assertEqual(state.count("wooden_pickaxe"), 1)
 
     def test_separate_species_can_pay_separate_recipes_without_extra_logs(self):
-        world = RichGridWorld(items={"birch_planks": 4, "oak_planks": 3, "stick": 2})
+        world = RichGridWorld(
+            blocks={(1, 63, 0): "grass_block"},
+            items={"birch_planks": 4, "oak_planks": 3, "stick": 2},
+        )
         ex, state = world.session()
         self.assertTrue(can_afford_gear(state, "wooden_pickaxe"))
         steps = drive(make("craft_gear", {"item": "wooden_pickaxe"}), ex, state)

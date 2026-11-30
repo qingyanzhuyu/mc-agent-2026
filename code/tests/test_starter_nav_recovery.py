@@ -821,7 +821,7 @@ class CraftGearAndMineStoneStalledHandlingTests(unittest.TestCase):
         """CraftGear 前往已有工作台遭遇 stalled 时，遗忘该台并在原地合成放置新工作台完成合成。"""
         world = NavRecoverySkillWorld(
             items={"oak_planks": 4, "stick": 2, "cobblestone": 3},
-            blocks={(10, 64, 0): "crafting_table"},
+            blocks={(10, 64, 0): "crafting_table", (1, 63, 0): "grass_block"},
             move_failures={(10.0, 64.0, 0.0): "stalled"},
         )
         ex, state = world.session()

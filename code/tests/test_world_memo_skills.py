@@ -293,7 +293,7 @@ class WorldMemoSkillsIntegrationTests(unittest.TestCase):
         reset_world_memo()
         _COOLDOWN.clear()
         world2 = MemoSkillWorld(
-            blocks={},
+            blocks={(1, 63, 0): "grass_block"},
             items={"oak_planks": 4, "stick": 2, "cobblestone": 3},
         )
         ex2, state2 = world2.session()
@@ -311,7 +311,7 @@ class WorldMemoSkillsIntegrationTests(unittest.TestCase):
         reset_world_memo()
         _COOLDOWN.clear()
         world3 = MemoSkillWorld(
-            blocks={(6, 66, 0): "crafting_table"},
+            blocks={(6, 66, 0): "crafting_table", (1, 63, 0): "grass_block"},
             items={"oak_planks": 4, "stick": 2, "cobblestone": 3},
             move_failures={(6, 66, 0): "path_not_found"},
         )

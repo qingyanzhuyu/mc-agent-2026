@@ -310,6 +310,7 @@ class StarterSkillsContractTests(unittest.TestCase):
             self.assertEqual(REGISTRY[name].verified, level, name)
 
         blocks = {
+            (1, 63, 0): "grass_block",
             (2, 64, 0): "oak_log", (2, 65, 0): "oak_log", (2, 66, 0): "oak_log",
             (3, 64, 0): "stone", (3, 65, 0): "stone", (4, 64, 0): "stone",
             (10, 63, 0): "grass_block",
@@ -359,7 +360,7 @@ class MainLoopDeathAndProgressionTests(unittest.TestCase):
         reset_world_memo()
 
     def _make_island_blocks(self) -> dict:
-        blocks = {}
+        blocks = {(x, 63, 0): "grass_block" for x in range(-1, 10)}
         for i in range(6):
             blocks[(2 + i, 64, 0)] = "oak_log"
         for i in range(12):
