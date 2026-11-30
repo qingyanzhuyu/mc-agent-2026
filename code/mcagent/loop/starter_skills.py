@@ -265,10 +265,10 @@ def _run_nav_recovery(
     return math.dist(after, before_pos) >= min_displacement, after
 
 
-def _probe_block_name(ex: "Executor", pos: list, vc=None, dim: str = "overworld", *, force: bool = False) -> Optional[str]:
+def _probe_block_name(ex: "Executor", pos: list, vc=None, dim: str = "overworld") -> Optional[str]:
     """只读查询目标格方块名；未加载或未就绪时返回 None。"""
     try:
-        return bare(_get_block(ex, vc, pos, dim, force=force).get("name"))
+        return bare(_get_block(ex, vc, pos, dim).get("name"))
     except ApiError as e:
         if e.code in ("not_loaded", "not_ready"):
             return None
@@ -395,7 +395,6 @@ def _collect_live_woods(
     ex: "Executor", state: "State", st: dict, cur: list[float], dim: str,
     memo: WorldResourceMemo, vc, cur_cell: tuple[int, int, int],
     bad_positions: set[tuple[int, int, int]], blocks: list,
-    resolved_bases: dict[tuple[int, int, int], tuple[tuple[int, int, int], Optional[str]]],
 ) -> tuple[list[dict], set[tuple[int, int, int]]]:
     cands: list[dict] = []
     live_keys: set[tuple[int, int, int]] = set()
@@ -408,9 +407,7 @@ def _collect_live_woods(
         live_keys.add(raw_pt)
         if raw_pt in bad_positions or (vc and vc.is_unreachable("gather_wood", raw_pt, dimension=dim, stance_cell=cur_cell)):
             continue
-        if raw_pt not in resolved_bases:
-            resolved_bases[raw_pt] = _resolve_log_base(ex, state, vc, raw_pt, cur, dim)
-        pt, base_name = resolved_bases[raw_pt]
+        pt, base_name = _resolve_log_base(ex, state, vc, raw_pt, cur, dim)
         live_keys.add(pt)
         if pt in seen_pts:
             continue
@@ -1859,20 +1856,6 @@ class GatherWood(Skill):
         last_nav_err: Optional[Replan] = None
         used_recovery = False
         attempts = stale_memo_skips = consecutive_stalls = 0
-        scan_pos: Optional[tuple[float, ...]] = None
-        scan_time = 0.0
-        scan_dim = ""
-        cached_r32_blocks: list[dict] = []
-        cached_r64_blocks: Optional[list[dict]] = None
-        resolved_bases = {}
-        dug_since_scan = False
-        log_types = list(ALL_LOGS)
-
-        def scan_logs(radius: int, st: dict, dim: str) -> list[dict]:
-            found = ex.client.find_blocks(types=log_types, radius=radius, limit=radius)
-            memo.ingest_find_blocks(found, dimension=dim, origin=st, category="wood")
-            vc and vc.ingest_find_blocks(found, dimension=dim, client=ex.client)
-            return found.get("blocks") or []
 
         while total_logs(state) - start_logs < want and attempts < want + 6 and stale_memo_skips < 32:
             st, cur = _refresh_stance(ex, state)
@@ -1880,29 +1863,16 @@ class GatherWood(Skill):
             cur_cell = (math.floor(cur[0]), math.floor(cur[1]), math.floor(cur[2]))
             vc and vc.clear_stance_blacklist_if_moved(cur)
 
-            now = time.monotonic()
-            reused_scan = not (
-                scan_pos is None or dim != scan_dim or dug_since_scan
-                or math.dist(cur, scan_pos) >= 6.0 or now - scan_time >= 15.0
-            )
-            if not reused_scan:
-                scan_pos, scan_time, scan_dim = tuple(cur), now, dim
-                cached_r32_blocks = scan_logs(32, st, dim)
-                cached_r64_blocks = None
-                resolved_bases.clear()
-                dug_since_scan = False
-            cands, _ = _collect_live_woods(
-                ex, state, st, cur, dim, memo, vc, cur_cell, bad_positions, cached_r32_blocks, resolved_bases,
-            )
+            found = ex.client.find_blocks(types=list(ALL_LOGS), radius=32, limit=32)
+            memo.ingest_find_blocks(found, dimension=dim, origin=st, category="wood")
+            vc and vc.ingest_find_blocks(found, dimension=dim, client=ex.client)
+            cands, live_keys = _collect_live_woods(ex, state, st, cur, dim, memo, vc, cur_cell, bad_positions, found.get("blocks") or [])
 
             if not cands:
-                # None 表示尚未扩搜；空列表也是有效快照。
-                if cached_r64_blocks is None:
-                    cached_r64_blocks = scan_logs(64, st, dim)
-                    reused_scan = False
-                cands, live_keys = _collect_live_woods(
-                    ex, state, st, cur, dim, memo, vc, cur_cell, bad_positions, cached_r64_blocks, resolved_bases,
-                )
+                found64 = ex.client.find_blocks(types=list(ALL_LOGS), radius=64, limit=64)
+                memo.ingest_find_blocks(found64, dimension=dim, origin=st, category="wood")
+                vc and vc.ingest_find_blocks(found64, dimension=dim, client=ex.client)
+                cands, live_keys = _collect_live_woods(ex, state, st, cur, dim, memo, vc, cur_cell, bad_positions, found64.get("blocks") or [])
                 for entry in memo.query("wood", dimension=dim, origin=st):
                     pt = entry.pos
                     if (pt in live_keys or pt in bad_positions
@@ -1915,7 +1885,11 @@ class GatherWood(Skill):
                     cands.append({"pos": [pt[0], pt[1], pt[2]], "name": entry.block, "from_memo": True, "memo_status": entry.status})
 
             if not cands:
-                break
+                if total_logs(state) > start_logs:
+                    return
+                if last_nav_err is not None:
+                    raise last_nav_err
+                raise _no_wood_blocked()
 
             if preferred_species is None:
                 preferred_species = bare(cands[0].get("name", "")) or None
@@ -2002,12 +1976,9 @@ class GatherWood(Skill):
                     if eye_to_block_dist(st, target) <= DIG_EYE_REACH and not can_reach_block(ex, st, target, reach=DIG_EYE_REACH):
                         yield from _clear_los(ex, state, st, target, max_clear=2, reach=DIG_EYE_REACH, vc=vc, dim=dim)
 
-            cached_target = reused_scan and not from_memo
-            if cached_target or (from_memo and moved_for_target):
-                if from_memo:
-                    st, cur = _refresh_stance(ex, state)
-                # 复用扫描仅用来选目标；真正挖前确认该格仍是原木。
-                probed = _probe_block_name(ex, target, vc=vc, dim=dim, force=cached_target)
+            if from_memo and moved_for_target:
+                st, cur = _refresh_stance(ex, state)
+                probed = _probe_block_name(ex, target, vc=vc, dim=dim)
                 if probed is not None and probed not in ALL_LOGS:
                     memo.mark_depleted(t_key, dimension=dim, category="wood")
                     bad_positions.add(t_key)
@@ -2018,7 +1989,6 @@ class GatherWood(Skill):
 
             try:
                 dug_res = yield from nav.dig_with_recovery(ex, state, target, collect=True)
-                dug_since_scan = bare(dug_res.get("dug")) in ALL_LOGS
                 if vc is not None:
                     vc.invalidate(t_key, dimension=dim)
                 memo.mark_reachable(t_key, dimension=dim, category="wood", block=chosen["name"])
