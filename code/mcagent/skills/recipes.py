@@ -8,7 +8,7 @@ JAR SHA-1 64bb6d763bed0a9f1d632ec347938594144943ed。内嵌
 """
 from __future__ import annotations
 
-from collections.abc import Generator
+from collections.abc import Generator, Sequence
 from dataclasses import dataclass
 import time
 
@@ -58,6 +58,8 @@ RECIPES: dict[str, Recipe] = {
     "bamboo_planks": Recipe((("#bamboo_blocks", 1),), output=2, requires_table=False),
     "crafting_table": Recipe((("#planks", 4),), requires_table=False),
     "furnace": Recipe((("#stone_crafting_materials", 8),)),
+    "wooden_pickaxe": Recipe((("#planks", 3), ("stick", 2))),
+    "stone_pickaxe": Recipe((("#stone_crafting_materials", 3), ("stick", 2))),
     "iron_pickaxe": Recipe((("iron_ingot", 3), ("stick", 2))),
     "iron_helmet": Recipe((("iron_ingot", 5),)),
     "iron_chestplate": Recipe((("iron_ingot", 8),)),
@@ -172,8 +174,9 @@ def shelter_crafting_allowed(state: State, st: dict, shelter: dict) -> bool:
 
 def craft_recipe(
     ex: Executor, state: State, item: str, *, goal_qty: int = 1, shelter_only: bool = False,
+    table_pos: Sequence[int] | None = None,
 ) -> Generator[dict, None, dict]:
-    """逐次合成至目标数量；从避难所开始的合成全程只在原地作业。"""
+    """逐次合成至目标数量；指定工作台只核验不寻路，避难所内仅原地作业。"""
     from .night_shelter import shelter_at_stance
 
     item = bare(item)
@@ -213,6 +216,9 @@ def craft_recipe(
             if current_status.get("ready") is False or current_status.get("alive") is False:
                 raise Replan(f"角色未就绪，暂停合成 {item}")
             shelter_only = shelter_only or shelter_at_stance(state, current_status) is not None
+            if recipe.requires_table and table is None and table_pos is not None and not shelter_only:
+                table = list(table_pos)
+                table_dimension = current_status.get("dimension")
             if recipe.requires_table and table is None:
                 if shelter_only:
                     from .shelter_work import shelter_crafting_table

@@ -5,11 +5,11 @@ import math
 import unittest
 
 from mcagent.loop.goals import GOAL_MAP, is_prereq_satisfied
-from mcagent.runtime import RuntimeConfig, State
+from mcagent.runtime import EnvBlocked, RuntimeConfig, State
 from mcagent.skills.furnace_lease import lease_book_for, reset_all_furnace_leases
 from mcagent.skills.items import MINE_TRAILS
 from mcagent.skills.mine_return import _climb_out_stairs, return_to_surface_from_mine
-from mcagent.skills.testing import GridWorld
+from mcagent.skills.testing import GridWorld, drive
 from mcagent.skills.world_memo import memo_for, reset_all_world_memos
 
 
@@ -116,8 +116,8 @@ class TestRun20FurnaceAndTrail(unittest.TestCase):
     def test_climb_out_stairs_handles_last_pickaxe_breaking_mid_step(self):
         w = _BreakingPickWorld()
         ex, st = w.session()
-        ok, _ = _drive(_climb_out_stairs(ex, st, target_y=64.0, max_steps=2))
-        self.assertFalse(ok)
+        with self.assertRaisesRegex(EnvBlocked, "失镐.*不可.*凿石"):
+            drive(_climb_out_stairs(ex, st, target_y=64.0, max_steps=2), ex, st)
         self.assertEqual(w.digs, 1)
 
 

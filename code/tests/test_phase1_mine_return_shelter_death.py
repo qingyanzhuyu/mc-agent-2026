@@ -337,12 +337,14 @@ class Phase1MineReturnShelterDeathTests(unittest.TestCase):
                     (0, 68, 0): "stone",
                     (0, 72, 0): "stone",
                     (-1, 69, 0): "stone",
-                    (-1, 70, 0): "stone",
-                    (-1, 71, 0): "stone",
+                    (-1, 70, 0): "dirt",
+                    (-1, 71, 0): "dirt",
                     (-12, 69, 0): "grass_block",
                     (-12, 70, 0): "oak_log",
                 }
                 blocks[(1, 69 if failure_code == "stalled" else 68, 0)] = "stone"
+                if failure_code == "place_failed":
+                    blocks[-1, 68, 0] = blocks.pop((-1, 69, 0))
                 world = StuckStepWorld(
                     pos=(0.5, 69.0, 0.5), blocks=blocks, items={"cobblestone": 2}, block_shaft_nav=True,
                 )
