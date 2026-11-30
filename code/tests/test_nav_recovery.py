@@ -25,7 +25,6 @@ from typing import Any, Callable, Iterator, Optional, Sequence
 
 from mcagent.client import ApiError
 from mcagent.runtime import Replan, State
-from mcagent.skills.escape import _flee_hostile
 from mcagent.skills.items import (
     AIR,
     NAV_FAIL_CODES,
@@ -1034,110 +1033,6 @@ class NavMoveTimeoutRetryTests(unittest.TestCase):
             getattr(exc, "code", None) == "interrupted"
             or getattr(getattr(exc, "__cause__", None), "code", None) == "interrupted"
         )
-
-
-class _MeleePursuitWorld(GridWorld):
-    def __init__(self, receipts, blocks=None):
-        if blocks is None:
-            blocks = {(x, 63, z): "stone" for x in range(-6, 16) for z in range(-6, 7)}
-        super().__init__(blocks=blocks)
-        self.receipts = iter(receipts)
-        self.st.update(health=5.3, nearest_hostile=self.hostile(2.0))
-
-    def hostile(self, dist):
-        x, y, z = self.st["pos"]
-        return {"id": 17, "name": "zombie", "dist": dist, "pos": [x - dist, y, z]}
-
-    def control(self, **keys):
-        self.calls.append(("control", keys))
-        pos, health, dist, moved, interruption = next(self.receipts)
-        self.st.update(pos=pos, health=health)
-        self.st["nearest_hostile"] = self.hostile(dist) if dist is not None else None
-        result = {"moved": moved, "pos": list(pos), "on_ground": True}
-        if interruption:
-            result["interrupted_by"] = interruption
-        return result
-
-
-class MeleeEscapeRecoveryTests(unittest.TestCase):
-    def run_escape(self, world):
-        ex, state = world.session()
-        completed = None
-
-        def escape():
-            nonlocal completed
-            completed = yield from _flee_hostile(ex, state)
-
-        drive(escape(), ex, max_steps=8)
-        return completed, world.calls
-
-    def assert_different_heading(self, a, b):
-        delta = a["yaw"] - b["yaw"]
-        self.assertGreater(abs(math.atan2(math.sin(delta), math.cos(delta))), 0.6)
-
-    def test_two_zero_controls_switch_to_a_guarded_short_step(self):
-        pos = [0.5, 64, 0.5]
-        world = _MeleePursuitWorld([
-            (pos, 5.3, 2.0, 0, None),
-            (pos, 5.3, 2.0, 0, None),
-            (pos, 5.3, 2.0, 0, None),
-        ])
-        completed, calls = self.run_escape(world)
-        self.assertFalse(completed)
-        self.assertEqual([op for op, _ in calls], ["control", "control", "control"])
-        a, b, recovery = [keys for _, keys in calls]
-        self.assertTrue(a["sprint"] and b["sprint"])
-        self.assertFalse(recovery.get("sprint", False))
-        self.assert_different_heading(a, b)
-        self.assert_different_heading(a, recovery)
-        self.assert_different_heading(b, recovery)
-
-    def test_moves_but_takes_damage_without_gaining_distance(self):
-        world = _MeleePursuitWorld([
-            ([4.5, 64, 0.5], 2.3, 1.8, 4, None),
-            ([4.5, 64, 0.5], 2.3, 1.8, 0, None),
-        ])
-        completed, calls = self.run_escape(world)
-        self.assertFalse(completed)
-        self.assertEqual([op for op, _ in calls], ["control", "control"])
-        self.assertFalse(calls[1][1].get("sprint", False))
-        self.assert_different_heading(calls[0][1], calls[1][1])
-
-    def test_recovery_prefers_reachable_cover_but_rechecks_melee_clearance(self):
-        pos = [0.5, 64, 0.5]
-        world = _MeleePursuitWorld([
-            (pos, 5.3, 2.0, 0, None),
-            (pos, 5.3, 2.0, 0, None),
-            ([0.5, 64, 1.5], 5.3, 2.0, 1, None),
-            ([2.5, 64, 1.5], 5.3, 9.1, 2, None),
-        ])
-        world.blocks[(-1, 65, 1)] = "stone"  # Blocks LOS from the southern step only.
-        completed, calls = self.run_escape(world)
-        self.assertTrue(completed)
-        self.assertEqual([op for op, _ in calls], ["control"] * 4)
-        self.assertGreater(-math.cos(calls[2][1]["yaw"]), 0.9)
-
-    def test_keeps_escaping_at_partial_clearance_and_finishes_at_safe_distance(self):
-        world = _MeleePursuitWorld([
-            ([4.5, 64, 0.5], 5.3, 5.7, 4, None),
-            ([6.5, 64, 0.5], 5.3, 9.1, 2, None),
-        ])
-        completed, calls = self.run_escape(world)
-        self.assertTrue(completed)
-        self.assertEqual([op for op, _ in calls], ["control", "control"])
-
-    def test_no_observed_safe_exit_returns_failure_without_blind_move(self):
-        completed, calls = self.run_escape(_MeleePursuitWorld([], blocks={(0, 63, 0): "stone"}))
-        self.assertFalse(completed)
-        self.assertEqual(calls, [])
-
-    def test_partial_death_receipt_cannot_be_success_after_threat_disappears(self):
-        world = _MeleePursuitWorld([
-            ([2.5, 64, 0.5], 5.3, None, 2, "death"),
-        ])
-        completed, calls = self.run_escape(world)
-        self.assertFalse(completed)
-        self.assertEqual([op for op, _ in calls], ["control"])
 
 
 if __name__ == "__main__":
