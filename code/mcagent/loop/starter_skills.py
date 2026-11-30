@@ -33,6 +33,7 @@ from ..skills.sightline import (
     API_DIG_EYE_REACH, DIG_EYE_REACH, STATION_EYE_REACH,
     block_center, can_reach_block, eye_pos, eye_to_block_dist, voxel_line_cells,
 )
+from ..skills.voxel_cache import client_get_blocks_batch
 from ..skills.workstations import reclaim_field_station
 from ..skills.world_memo import WorldResourceMemo, memo_for, reset_all_world_memos
 
@@ -880,27 +881,33 @@ class ScoutIsland(Skill):
                 wood_order = cw if closer_to_wood == 0 else -dist
             else:
                 closer_to_wood, wood_order = 1, -dist
-            if dist >= 5.0 and abs(p[1] - cur[1]) <= 10.0:
+            stand_dy = p[1] + 1 - cur[1]
+            if dist >= 5.0 and abs(stand_dy) <= 10.0:
                 cands.append((grid_visited_pen, visited_pen, -dist, closer_to_wood, wood_order, -spiral_proj, p))
-            elif dist >= 3.0 and 10.0 < (p[1] - cur[1]) <= 28.0:
-                climb_cands.append((grid_visited_pen, visited_pen, p[1] - cur[1], closer_to_wood, wood_order, -spiral_proj, p))
+            elif dist >= 3.0 and 10.0 < stand_dy <= 28.0:
+                climb_cands.append((grid_visited_pen, visited_pen, stand_dy, closer_to_wood, wood_order, -spiral_proj, p))
 
         attempted_recovery, attempted_water_escape = False, False
+        checked_canopy = False
         tried_stair_edges: set[tuple[tuple[int, int, int], int, int]] = set()
 
-        def _suspend_stalled_exit() -> None:
-            if not underground or not stalled_exit:
+        def _suspend_unchanged_exit(*, no_land: bool = False) -> None:
+            mine_stalled = underground and stalled_exit
+            if not (mine_stalled or no_land or checked_canopy):
                 return
             end_st, end = _refresh_stance(ex, state)
             if (
                 _dim_of(end_st) == dim and end_st.get("alive", True)
                 and not end_st.get("in_water") and not end_st.get("in_lava")
-                and not end_st.get("in_vehicle") and math.dist(end, scout_start_pos) < 0.8
+                and not end_st.get("in_vehicle") and not end_st.get("on_fire")
+                and math.dist(end, scout_start_pos) < 0.8
+                and tuple(map(math.floor, end)) == tuple(map(math.floor, scout_start_pos))
             ):
                 raise EnvBlocked(
-                    "地下寻路和近场脱困未能离开原处，挂起探图",
-                    missing_predicate="mine_exit_route",
-                    searched_volume="近场落脚点与上阶、可见陆地及已知返程路点",
+                    "地下寻路和近场脱困未能离开原处，挂起探图" if mine_stalled
+                    else "周边未找到可安全落脚的新陆地方块，近场恢复也未离开原处",
+                    missing_predicate="mine_exit_route" if mine_stalled else "safe_scout_route",
+                    searched_volume="可见陆地及近场落脚点、上阶和返程路点",
                     wake_on="cell_or_inventory_changed",
                 )
 
@@ -918,6 +925,80 @@ class ScoutIsland(Skill):
                 if _is_valid_pos3(cur):
                     memo.mark_grid_visited(cur, dimension=dim)
                 return True
+            return False
+
+        def _try_canopy_descent() -> Generator[dict, None, bool]:
+            """Use only observed, supported steps off the canopy, not a direct drop to distant land."""
+            nonlocal st, cur, checked_canopy
+            if dim.removeprefix("minecraft:") != "overworld" or any(
+                st.get(flag) for flag in ("in_water", "in_lava", "in_vehicle", "on_fire")
+            ):
+                return False
+            ix, fy, iz = map(math.floor, cur)
+            support = _probe_block_name(ex, [ix, fy - 1, iz], dim=dim)
+            if not support or not support.endswith("_leaves"):
+                return False
+            checked_canopy = True
+
+            def dry_landed() -> bool:
+                return (_dim_of(st) == dim and st.get("on_ground") and st.get("alive", True)
+                        and not any(st.get(flag) for flag in ("in_water", "in_lava", "in_vehicle", "on_fire")))
+
+            st = settle_dry_landing(ex, state)
+            cur = st.get("pos") or state.pos
+            if not dry_landed() or tuple(map(math.floor, cur)) != (ix, fy, iz):
+                return False
+            # Two cardinal steps at most; an intermediate cell must be level and have its own floor.
+            columns = [(ix + dx, iz + dz) for dx in range(-2, 3) for dz in range(-2, 3)
+                       if 1 <= abs(dx) + abs(dz) <= 2]
+            blocks = client_get_blocks_batch(
+                ex.client, [(x, y, z) for x, z in columns for y in range(fy - 4, fy + 2)], use_cache=False,
+            )
+            levels: dict[tuple[int, int], int] = {}
+            for x, z in columns:
+                if not is_clear_space(blocks.get((x, fy + 1, z))):
+                    continue
+                for y in range(fy, fy - 5, -1):
+                    block = blocks.get((x, y, z))
+                    if is_clear_space(block):
+                        continue
+                    name = bare((block or {}).get("name"))
+                    if y < fy and (name.endswith("_leaves") or name in SAFE_GROUND and name not in ("sand", "gravel")):
+                        if not _is_protected((x, y + 1, z)):
+                            levels[x, z] = y + 1
+                    break
+
+            dirs = ((1, 0), (-1, 0), (0, 1), (0, -1))
+            drops: set[tuple[int, int, int]] = set()
+            for dx, dz in dirs:
+                x, z = ix + dx, iz + dz
+                if (level := levels.get((x, z))) == fy:
+                    drops.update((x + ax, y, z + az) for ax, az in dirs
+                                 if (y := levels.get((x + ax, z + az))) is not None and y < fy)
+                elif level is not None:
+                    drops.add((x, level, z))
+            for x, y, z in sorted(drops, key=lambda p: (p[1], abs(p[0] - ix) + abs(p[2] - iz), p))[:3]:
+                dest = [x + 0.5, float(y), z + 0.5]
+                try:
+                    moved = _bounded_move_to(ex, dest, rng=0.4, timeout=8.0)
+                except Replan as e:
+                    code, _ = failure(e)
+                    if code not in NAV_FAIL_CODES:
+                        raise
+                    yield rec("move_to", pos=dest, error_code=code, reason="scout_canopy_descent")
+                else:
+                    yield rec("move_to", moved, pos=dest, reason="scout_canopy_descent")
+                st = settle_dry_landing(ex, state)
+                cur = st.get("pos") or state.pos
+                cell = tuple(map(math.floor, cur))
+                if not dry_landed():
+                    return False
+                if cell == (x, y, z):
+                    VISITED_ANCHORS.append((float(cur[0]), float(cur[2])))
+                    memo.mark_grid_visited(cur, dimension=dim)
+                    return True
+                if cell != (ix, fy, iz):
+                    return False
             return False
 
         def _try_staircase_climb_out(
@@ -1541,13 +1622,13 @@ class ScoutIsland(Skill):
             ))
 
         if not cands and not climb_cands:
-            if (yield from _try_water_escape()):
+            if (yield from _try_water_escape()) or (yield from _try_canopy_descent()):
                 return
             if (yield from _try_underground_surface_escape()):
                 return
             if (yield from _recover_with_guard(list(target_wood.pos) if target_wood is not None else None)):
                 return
-            _suspend_stalled_exit()
+            _suspend_unchanged_exit(no_land=True)
             raise Replan("周边未找到可安全落脚的新陆地方块（防虚空不盲走）")
 
         # 落水时先找最近的干燥落脚点；在陆地上优先低惩罚组，缺木时同组优先靠近已知远木，否则优先沿螺旋外推方向探索未访问 32x32 网格。
@@ -1618,7 +1699,7 @@ class ScoutIsland(Skill):
                 memo.mark_grid_visited(arrived, dimension=dim)
             return
 
-        if (yield from _try_water_escape()):
+        if (yield from _try_water_escape()) or (yield from _try_canopy_descent()):
             return
         if attempts == 0 and (yield from _try_underground_surface_escape()):
             return
@@ -1638,7 +1719,7 @@ class ScoutIsland(Skill):
             fallback_dest = cands[0][-1] if cands else (list(target_wood.pos) if target_wood is not None else None)
             if (yield from _recover_with_guard(fallback_dest)):
                 return
-        _suspend_stalled_exit()
+        _suspend_unchanged_exit(no_land=attempts == 0)
         if last_nav_err is not None:
             raise last_nav_err
         raise Replan("周边未找到有两格空气的安全新陆地站位（防虚空不盲走）")

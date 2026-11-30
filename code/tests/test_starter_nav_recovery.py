@@ -693,6 +693,65 @@ class ScoutIslandL2PrimitivesRecoveryTests(unittest.TestCase):
         self.assertEqual(VISITED_ANCHORS, [])
 
 
+class ScoutCanopyDescentTests(unittest.TestCase):
+    def setUp(self):
+        reset_world_memo()
+        _COOLDOWN.clear()
+        self.addCleanup(reset_world_memo)
+        self.addCleanup(_COOLDOWN.clear)
+
+    def test_scout_height_window_uses_standing_height(self):
+        world = NavRecoverySkillWorld(
+            pos=(0.7, 115, 0.1),
+            blocks={(0, 114, 0): "oak_leaves", (6, 104, 0): "grass_block"},
+        )
+        ex, state = world.session()
+        drive(make("scout_island", {"radius": 36}), ex, state)
+        self.assertEqual(state.pos, [6.5, 105, 0.5])
+
+    def test_unreachable_ground_falls_back_to_observed_canopy_descent(self):
+        ground = (6.5, 105.0, 0.5)
+        descent = (2.5, 114.0, 0.5)
+        world = NavRecoverySkillWorld(
+            pos=(0.7, 115, 0.1),
+            blocks={
+                (0, 114, 0): "oak_leaves",
+                (1, 114, 0): "oak_leaves",
+                (2, 113, 0): "oak_leaves",
+                (0, 112, 1): "lava",
+                (6, 104, 0): "grass_block",
+            },
+            move_failures={ground: "path_not_found", (1.5, 115.0, 0.5): "stalled"},
+        )
+        ex, state = world.session()
+        drive(make("scout_island", {"radius": 36}), ex, state)
+        self.assertEqual(state.pos, list(descent))
+        self.assertEqual([tuple(args["pos"]) for op, args in world.calls if op == "move_to"],
+                         [ground, descent])
+
+    def test_no_safe_descent_blocks_redispatch_until_stance_changes(self):
+        world = NavRecoverySkillWorld(
+            pos=(0.7, 115, 0.1),
+            blocks={
+                (0, 114, 0): "oak_leaves", (1, 114, 0): "oak_leaves",
+                (2, 109, 0): "oak_leaves",  # verified floor, but a five-block drop
+                (0, 113, 1): "lava",
+            },
+            move_failures={"*": "stalled"},
+        )
+        ex, state = world.session()
+        planner = RulePlanner(ledger=(), registry={"scout_island": type(make("scout_island"))})
+        scout = planner.choose(state).skill
+        with self.assertRaises(EnvBlocked) as err:
+            drive(scout, ex, state)
+        self.assertEqual([args["pos"] for op, args in world.calls if op == "move_to"],
+                         [[1.5, 115.0, 0.5]])  # existing supported lateral fallback only
+        planner.record_environment_block(scout, err.exception, state)
+        self.assertIsNone(planner.choose(state).skill)
+        state.set_status({**state.st, "pos": [1.5, 115, 0.5]})
+        self.assertEqual(planner.choose(state).skill.name, "scout_island")
+
+
 class ScoutMineStallTests(unittest.TestCase):
     def setUp(self):
         reset_world_memo()
