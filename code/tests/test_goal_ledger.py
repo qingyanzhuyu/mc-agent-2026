@@ -655,8 +655,6 @@ class SingleGoalLifecycleAndIncidentTests(unittest.TestCase):
 
                 def fake_send(method, path, body=None, timeout=30, auth=True, token=None):
                     clean = path.lstrip("/")
-                    if clean == "get_block":
-                        return {"ok": True, "ms": 1, "result": {"name": "grass_block", "pos": body["pos"]}}
                     if clean == "status":
                         return {"ok": True, "ms": 1, "result": {"ready": True, "alive": True, "health": 20, "food": 20, "pos": [0.5, 64.0, 0.5]}}
                     if clean == "inventory":

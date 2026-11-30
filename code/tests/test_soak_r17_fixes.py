@@ -52,9 +52,6 @@ class _CampaignAdvClient:
     def wait_ready(self, timeout=120):
         return self.status()
 
-    def get_block(self, pos, *, use_cache=True):
-        return {"name": "grass_block"}
-
     def status(self):
         return {
             "pos": [0.5, 64.0, 0.5],
