@@ -45,7 +45,9 @@ from .goals import (
 )
 from .reserve import ReservationBook, bind_reservation_book
 from .subgoals import item_available, tool_ready
-from .starter_skills import PROTECTED_ZONES, can_afford_gear, has_known_table, total_cobble, total_logs, total_planks
+from .starter_skills import (
+    PROTECTED_ZONES, can_afford_gear, eat_threat_reason, has_known_table, total_cobble, total_logs, total_planks,
+)
 
 if TYPE_CHECKING:
     from .strategy import StrategyOrchestrator
@@ -1062,8 +1064,9 @@ class RulePlanner:
             if urgent_escape is not None:
                 return urgent_escape
 
-        hp = float(state.st.get("health", 20))
-        food = float(state.st.get("food", 20))
+        st = state.st
+        hp = float(st.get("health", 20))
+        food = float(st.get("food", 20))
         raw_intent = getattr(state, "safety_intent", None)
         intent_kind = (
             str(raw_intent.get("kind") or raw_intent.get("intent") or "").strip().lower()
@@ -1071,7 +1074,10 @@ class RulePlanner:
             else (raw_intent.strip().lower() if isinstance(raw_intent, str) else "")
         )
 
-        if food <= 14 or (hp < 18 and food < 20) or (intent_kind in ("heal", "eat") and food < 20):
+        # 没有可派发的逃生技能时，也不能在残血近敌期退回进食。
+        if (
+            food <= 14 or (hp < 18 and food < 20) or (intent_kind in ("heal", "eat") and food < 20)
+        ) and not eat_threat_reason(st):
             eat = self._try_make("eat_food", {}, state)
             if eat is not None:
                 return PlanDecision(eat, "rule", f"生存补给 hp={hp} food={food}")

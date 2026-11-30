@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 from collections import deque
+from collections.abc import Mapping
 import math
 import time
 from typing import TYPE_CHECKING, Generator, Iterator, Optional
@@ -392,8 +393,20 @@ def best_axe(state: "State") -> Optional[str]:
     return next((a for a in AXE_ORDER if state.count(a) >= 1), None)
 
 
-def best_food(state: "State") -> Optional[str]:
-    return next((f for f in EDIBLE_FOODS if state.count(f) >= 1), None)
+def best_food(state: "State", *, exclude: Optional[str] = None) -> Optional[str]:
+    return next((f for f in EDIBLE_FOODS if f != exclude and state.count(f) >= 1), None)
+
+
+def eat_threat_reason(st: Mapping) -> str:
+    """残血近敌时，逃生技能冷却也不能站桩进食。"""
+    hp = st.get("health")
+    if not isinstance(hp, (int, float)) or isinstance(hp, bool) or not 0 <= hp <= 4:
+        return ""
+    hostile = st.get("nearest_hostile")
+    dist = hostile.get("dist") if isinstance(hostile, Mapping) else None
+    if isinstance(dist, (int, float)) and not isinstance(dist, bool) and 0 <= dist <= 6:
+        return "残血且敌怪在近处，先脱险再进食"
+    return ""
 
 
 def _planks_for_log(log_name: str) -> str:
@@ -559,21 +572,44 @@ class EatFood(Skill):
 
     @classmethod
     def blocked(cls, state: "State") -> str:
+        if reason := eat_threat_reason(state.st):
+            return reason
         return "饱食度已满" if float(state.st.get("food", 20)) >= 20 else ("" if best_food(state) else "背包没有可食用食物")
 
     def run(self, ex: "Executor", state: "State") -> Iterator[dict]:
         self._food_before: Optional[float] = None
         self._ate_confirmed: bool = False
+        self._food_count_before: Optional[int] = None
+        state.invalidate_inventory()
         state.refresh_inventory(ex.client)
         item = best_food(state)
         if not item:
             raise Replan("背包没有可食用食物")
-        before_cnt = sum(state.count(f) for f in EDIBLE_FOODS)
-        raw_food_before = (state.st or {}).get("food")
-        if isinstance(raw_food_before, (int, float)) and not isinstance(raw_food_before, bool):
-            self._food_before = float(raw_food_before)
         for attempt in range(2):
-            res = ex.use_item(item)
+            st = state.st
+            if reason := eat_threat_reason(st):
+                raise Replan(reason)
+            raw_food = st.get("food")
+            if isinstance(raw_food, (int, float)) and not isinstance(raw_food, bool):
+                self._food_before = float(raw_food)
+            before_cnt = self._food_count_before = sum(state.count(f) for f in EDIBLE_FOODS)
+            try:
+                res = ex.use_item(item)
+            except Replan as err:
+                cause = err.__cause__
+                # 安全抢占可能也带原始缺物品错误；只处理 Executor 原样透传的拒绝。
+                if not isinstance(cause, ApiError) or cause.code != "missing_item" or str(err) != str(cause):
+                    raise
+                state.invalidate_inventory()
+                if attempt > 0:
+                    raise
+                yield rec("use_item", item=item, error_code=cause.code)
+                state.refresh_inventory(ex.client)
+                replacement = best_food(state, exclude=item)
+                if replacement is None:
+                    raise
+                item = replacement
+                continue
             if isinstance(res, dict):
                 fb, fa = res.get("food_before"), res.get("food")
                 if (
@@ -585,15 +621,16 @@ class EatFood(Skill):
             yield rec("use_item", res, item=item)
             state.invalidate_inventory()
             state.refresh_inventory(ex.client)
+            after_cnt = sum(state.count(f) for f in EDIBLE_FOODS)
             # 若服务端回执已确认进食且饱食上升，但 Mineflayer 槽位扣减包延迟 50~150ms 未同步，
             # 标脏背包避免下一拍用旧槽位重发 use_item 撞上 missing_item。
-            if self._ate_confirmed and sum(state.count(f) for f in EDIBLE_FOODS) >= before_cnt:
+            if self._ate_confirmed and after_cnt >= before_cnt:
                 state.invalidate_inventory()
             st_after = state.refresh_status(ex.client, max_age_s=0) or {}
             cur_food_after = float(st_after.get("food", 20))
             if (
                 self._ate_confirmed
-                or sum(state.count(f) for f in EDIBLE_FOODS) < before_cnt
+                or after_cnt < before_cnt
                 or cur_food_after >= 20
                 or (self._food_before is not None and cur_food_after > self._food_before)
                 or attempt > 0
@@ -602,7 +639,9 @@ class EatFood(Skill):
                 break
 
     def verify_done(self, state: "State", before_counts: dict[str, int]) -> str:
-        before_food = sum(before_counts.get(f, 0) for f in EDIBLE_FOODS)
+        before_food = getattr(self, "_food_count_before", None)
+        if before_food is None:
+            before_food = sum(before_counts.get(f, 0) for f in EDIBLE_FOODS)
         after_food = sum(state.count(f) for f in EDIBLE_FOODS)
         cur_food = float((state.st or {}).get("food", 0))
         ate_by_food_delta = (
