@@ -77,6 +77,9 @@ class SoakR01FixesTests(unittest.TestCase):
             def wait_ready(self, timeout=120):
                 return {"ready": True, "alive": True, "health": 20.0, "food": 20.0, "pos": [0.5, 64.0, 0.5], "dimension": "overworld"}
 
+            def get_block(self, pos, *, use_cache=True):
+                return {"name": "grass_block"}
+
             def status(self):
                 return {"ready": True, "alive": True, "health": 20.0, "food": 20.0, "pos": [0.5, 64.0, 0.5], "dimension": "overworld"}
 
@@ -159,6 +162,9 @@ class SoakR01FixesTests(unittest.TestCase):
         class _Client:
             def wait_ready(self, timeout=120):
                 return {"ready": True, "alive": True, "health": 20.0, "food": 20.0, "pos": [0.5, 64.0, 0.5], "dimension": "overworld"}
+
+            def get_block(self, pos, *, use_cache=True):
+                return {"name": "grass_block"}
 
             def status(self):
                 return {"ready": True, "alive": True, "health": 16.0, "food": 20.0, "pos": [0.5, 64.0, 0.5], "dimension": "overworld"}
