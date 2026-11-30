@@ -454,7 +454,6 @@ class RulePlanner:
         self.hub_max_restarts: int = max(0, int(hub_max_restarts))
         self.hub_goal_ids: frozenset[str] = compute_hub_goal_ids(self.ledger, min_downstream=hub_min_downstream)
         self._hub_suspensions: dict[str, _HubSuspension] = {}
-        self._on_goal_unavailable: Optional[Callable[[str], None]] = None
         self._hub_restart_counts: dict[str, int] = {}
         self._last_observed_pos: tuple[str, float, float] = ("overworld", 0.0, 0.0)
         self._fallback_explore_turn: int = 0
@@ -503,8 +502,6 @@ class RulePlanner:
         """将核心枢纽目标转为可恢复临时挂起；超出累计重启上限时退回本轮放弃。"""
         if not goal_id or goal_id not in self.ledger_map or not self.is_hub_goal(goal_id):
             return False
-        if self._on_goal_unavailable is not None:
-            self._on_goal_unavailable(goal_id)
         spec = self.ledger_map[goal_id]
         if goal_id in self._hub_suspensions:
             self._abandoned_goals.add(goal_id)
@@ -592,8 +589,6 @@ class RulePlanner:
         if self.is_hub_goal(goal_id):
             self.suspend_hub_goal(goal_id, state=state, reason="abandoned")
             return True
-        if self._on_goal_unavailable is not None:
-            self._on_goal_unavailable(goal_id)
         self._abandoned_goals.add(goal_id)
         spec = self.ledger_map[goal_id]
         if spec.max_fails_per_ep > 0:
@@ -1941,7 +1936,11 @@ class CampaignPlanner:
             self._active_material_consumer = None
 
     def abandon_goal(self, goal_id: Optional[str], *, state: Optional[State] = None) -> bool:
-        return self.rules.abandon_goal(goal_id, state=state)
+        abandoned = self.rules.abandon_goal(goal_id, state=state)
+        if abandoned and self.strategy != "legacy" and self.current_objective is not None:
+            if self.current_objective.goal_id == goal_id and self.scheduler is not None:
+                self.scheduler.invalidate()
+        return abandoned
 
     def clear_tactical_cooldowns(
         self, state: State, goal_id: Optional[str] = None, *, include_relocate: bool = False

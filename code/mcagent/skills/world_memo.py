@@ -358,11 +358,6 @@ class ResourceEntry:
     tag: Optional[str] = None
 
 
-LandmarkFeatures = tuple[
-    frozenset[tuple[str, str, int]], frozenset[tuple[str, str]], frozenset[tuple[str, str]],
-]
-
-
 class WorldResourceMemo:
     """单会话世界资源台账：按 `(dimension, category, pos)` 存储并执行状态粘性与容量裁剪。"""
 
@@ -831,25 +826,6 @@ class WorldResourceMemo:
         dim = _norm_dim(dimension)
         with self._lock:
             return set(self.visited_biomes.get(dim, ()))
-
-    def landmark_features(self) -> LandmarkFeatures:
-        """不含坐标的地标证据摘要；同类新锚点及群系确认也属于新观测。"""
-        with self._lock:
-            return (
-                frozenset((dim, kind, len(anchors)) for (dim, kind), anchors in self._landmarks.items()),
-                frozenset((dim, biome) for dim, biomes in self.visited_biomes.items() for biome in biomes),
-                frozenset((dim, biome) for dim, biomes in self._confirmed_biomes.items() for biome in biomes),
-            )
-
-    def copy_landmark_evidence_to(self, snapshot: WorldResourceMemo) -> None:
-        """为尚未交给战略工作线程的台账复制地标前提证据。"""
-        with self._lock:
-            snapshot._landmarks = {
-                key: [(cell, dict(meta)) for cell, meta in anchors]
-                for key, anchors in self._landmarks.items()
-            }
-            snapshot.visited_biomes = {dim: biomes.copy() for dim, biomes in self.visited_biomes.items()}
-            snapshot._confirmed_biomes = {dim: biomes.copy() for dim, biomes in self._confirmed_biomes.items()}
 
     def biome_or_landmark_positions(self, req: str, *, dimension: str = "overworld") -> list[tuple[int, int, int]]:
         """按地标或群系表达（支持 `a|b` 与群系子变种前缀/后缀匹配）查询已记录锚点坐标。"""

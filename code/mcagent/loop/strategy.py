@@ -6,7 +6,6 @@
 from __future__ import annotations
 
 from collections import deque
-from dataclasses import dataclass
 import math
 import os
 from typing import TYPE_CHECKING, Callable, Collection, Optional, Sequence
@@ -15,9 +14,9 @@ from ..planner import objective
 from ..planner.objective import Objective
 from ..planner.scheduler import DecisionScheduler
 from ..runtime import State
-from ..skills.world_memo import LandmarkFeatures, memo_for
+from ..skills.world_memo import memo_for
 from .context import DecisionContext, ObjectiveRecord, build_decision_context, classify_failure_kind, is_daytime
-from .goals import goal_landmarks_satisfied, is_goal_achieved
+from .goals import is_goal_achieved
 from .strategy_async import (
     dispatch_async_objective, dispatch_async_skill_fallback, invalidate_pending_async, poll_async_scheduler,
 )
@@ -47,15 +46,6 @@ def env_bool(name: str, default: bool) -> bool:
     return default if (raw is None or not raw.strip()) else raw.strip().lower() in ("1", "true", "yes", "on")
 
 
-@dataclass(frozen=True)
-class _LandmarkChange:
-    observed: bool
-    unlocked: frozenset[str]
-
-    def merge(self, other: _LandmarkChange) -> _LandmarkChange:
-        return _LandmarkChange(self.observed or other.observed, self.unlocked | other.unlocked)
-
-
 class StrategyOrchestrator:
     """`CampaignPlanner` 在 `rule` / `llm` 战略模式下的有状态编排内核。"""
 
@@ -70,67 +60,32 @@ class StrategyOrchestrator:
         self._last_failure_kind, self._last_failure_detail = {}, {}
         self._deaths_initialized, self._last_deaths_marker = False, (0, None)
         self._last_is_day, self._deferred_trigger, self._seen_failure_str = None, None, ""
-        self._last_landmark_version: Optional[int] = None
-        self._landmark_features: Optional[LandmarkFeatures] = None
-        self._landmark_goals: frozenset[str] = frozenset()
-        self._deferred_landmark: Optional[_LandmarkChange] = None
+        self._landmark_initialized: bool = False
+        self._last_landmark_version: int = 0
         self._last_landmark_trigger_at: float = float("-inf")
         self.landmark_cooldown_s: float = env_float("MC_LANDMARK_COOLDOWN_S", DEFAULT_LANDMARK_COOLDOWN_S)
         self.scheduler: Optional[DecisionScheduler] = (
             DecisionScheduler(lambda _s: None, require_iron=planner.require_iron, clock=self.clock) if planner.strategy == "llm" else None
         )
-        self.goal_revision = 0
-        self._goal_changes: dict[str, tuple[int, str]] = {}
-        if self.scheduler is not None:
-            planner.rules._on_goal_unavailable = self._on_goal_unavailable
 
-    def _poll_landmark_version(self, state: State, now: float) -> Optional[_LandmarkChange]:
-        """版本变化时比较真实观测与台账地标前提；冷却期内的发现累积到下次比较。"""
+    def _poll_landmark_version(self, state: State, now: Optional[float] = None) -> bool:
+        """检测 `WorldResourceMemo.landmark_version` 是否递增（发现新村庄/遗迹传送门/要塞/机会实体等地标）。"""
         memo = memo_for(state)
-        version = memo.landmark_version
-        last_version = self._last_landmark_version
-        if last_version is not None:
-            if version == last_version:
-                return None
-            if version > last_version and now - self._last_landmark_trigger_at < self.landmark_cooldown_s:
-                return None
-            if version < last_version:
-                self._deferred_landmark = None
-
-        features = memo.landmark_features()
-        rules = self.planner.rules
-        satisfied = frozenset(
-            g.id for g in rules.active_goals
-            if g.requires_landmarks and goal_landmarks_satisfied(g, memo, state=state)
-        )
-        change = None
-        if last_version is not None and version > last_version:
-            change = _LandmarkChange(features != self._landmark_features, satisfied - self._landmark_goals)
-        self._last_landmark_version = version
-        self._landmark_features, self._landmark_goals = features, satisfied
-        return change
-
-    def _note_goal_change(self, goal_id: str, reason: str) -> None:
-        self.goal_revision += 1
-        self._goal_changes[goal_id] = (self.goal_revision, reason)
-
-    def _on_goal_unavailable(self, goal_id: str) -> None:
-        self._note_goal_change(goal_id, "已被挂起或放弃")
-
-    def stale_goal_reason(self, goal_id: str, revision: int, state: State) -> str:
-        if (change := self._goal_changes.get(goal_id)) is not None and change[0] > revision:
-            return change[1]
-        rules = self.planner.rules
-        spec = rules.ledger_map.get(goal_id)
-        if spec is not None and is_goal_achieved(spec, state, rules.completed_advancements):
-            return "已达成"
-        if goal_id in rules._hub_suspensions or goal_id in rules._abandoned_goals:
-            return "已被挂起或放弃"
-        return ""
-
-    def wake_after_stale_goal(self, goal_id: str) -> None:
-        if self.current_objective is None or self.current_objective.goal_id == goal_id:
-            self._last_none_objective_at = None
+        cur_ver = int(getattr(memo, "landmark_version", 0) or 0)
+        if not self._landmark_initialized:
+            self._landmark_initialized = True
+            self._last_landmark_version = cur_ver
+            return False
+        if cur_ver < self._last_landmark_version:
+            self._last_landmark_version = cur_ver
+            return False
+        if cur_ver > self._last_landmark_version:
+            t_now = self.clock() if now is None else float(now)
+            if self.landmark_cooldown_s > 0.0 and (t_now - self._last_landmark_trigger_at) < self.landmark_cooldown_s:
+                return False
+            self._last_landmark_version = cur_ver
+            return True
+        return False
 
     def apply_objective(self, obj: Optional[Objective], *, now: Optional[float] = None) -> None:
         self.current_objective = self._tracked_objective = obj
@@ -277,20 +232,28 @@ class StrategyOrchestrator:
         *,
         died_since_last: bool,
         day_night_flipped: bool,
-        landmark_ready: bool,
+        landmark_discovered: bool = False,
+        async_was_pending: bool,
     ) -> Optional[tuple[str, str, str]]:
         p = self.planner
-        if self._deferred_trigger:
+        if self._deferred_trigger and self._deferred_trigger != "landmark_opportunity":
             trig, self._deferred_trigger = self._deferred_trigger, None
             return trig, ("respawn" if trig == "respawn" else "switched"), ("combat_or_death" if trig == "respawn" else "none")
         if died_since_last:
             return "respawn", "respawn", "combat_or_death"
         if day_night_flipped:
             return "day_night_changed", "switched", "none"
+        if async_was_pending:
+            if landmark_discovered:
+                self._deferred_trigger = "landmark_opportunity"
+            landmark_discovered = False
+        elif self._deferred_trigger == "landmark_opportunity":
+            self._deferred_trigger = None
+            return "landmark_opportunity", "switched", "none"
         if self.current_objective is None:
-            if landmark_ready:
-                return "landmark_opportunity", "switched", "none"
             if self._last_none_objective_at is not None:
+                if landmark_discovered:
+                    return "landmark_opportunity", "switched", "none"
                 if now - self._last_none_objective_at < _EMPTY_OBJECTIVE_RETRY_S:
                     return None
             return "initial", "none", "none"
@@ -307,38 +270,18 @@ class StrategyOrchestrator:
             return "budget_exceeded", "budget_exceeded", "timeout"
         if spec.max_fails_per_ep > 0 and self._consecutive_goal_fails.get(spec.id, 0) >= spec.max_fails_per_ep:
             return "max_fails_reached", "max_fails", self._last_failure_kind.get(spec.id, "other_replan")
-        if landmark_ready:
+        if landmark_discovered:
             return "landmark_opportunity", "switched", "none"
         if p.review_interval_s > 0.0 and (now - self._last_objective_decision_at) >= p.review_interval_s:
             return "periodic_review", "switched", "none"
         return None
 
-    def _switch_objective(
-        self, state: State, *, trigger: str, old_outcome: str, failure_kind: str, now: float,
-        exclude_goals: Collection[str] = (), landmark: Optional[_LandmarkChange] = None, deferred: bool = False,
-    ) -> bool:
+    def _switch_objective(self, state: State, *, trigger: str, old_outcome: str, failure_kind: str, now: float, exclude_goals: Collection[str] = ()) -> None:
         p = self.planner
         prev_obj, prev_elapsed = self.current_objective, self.current_objective_elapsed(now)
         replaced_gid = prev_obj.goal_id if prev_obj is not None else None
         excluded = set(exclude_goals)
-        if landmark is not None:
-            fresh_llm = (
-                deferred and prev_obj is not None and prev_obj.source == "llm"
-                and now - prev_obj.started_at < max(5.0, self.landmark_cooldown_s)
-            )
-            rule_obj = None if fresh_llm else self.rule_objective(state, exclude_goals=excluded, now=now)
-            unchanged = rule_obj is None or rule_obj.goal_id == replaced_gid
-            if fresh_llm or (landmark.observed and unchanged):
-                if landmark.unlocked and dispatch_async_objective(
-                    self, state, trigger=trigger, prev_objective=prev_obj, prev_elapsed_s=prev_elapsed,
-                    now=now, landmark_goals=landmark.unlocked,
-                ):
-                    self._last_landmark_trigger_at = now
-                return False
-
         if prev_obj is not None:
-            if trigger == "goal_achieved" and self.scheduler is not None:
-                self._note_goal_change(prev_obj.goal_id, "已达成")
             detail = self._last_failure_detail.get(prev_obj.goal_id, "") if failure_kind != "none" else ""
             self.record_objective_history(prev_obj, outcome=old_outcome, failure_kind=failure_kind, now=now, detail=detail)
             spec = p.rules.ledger_map.get(prev_obj.goal_id)
@@ -353,10 +296,9 @@ class StrategyOrchestrator:
                 p.rules.ep_goal_elapsed[spec.id] = max(p.rules.ep_goal_elapsed.get(spec.id, 0.0), prev_obj.budget_s)
                 excluded.add(spec.id)
 
-        if landmark is None:
-            rule_obj = self.rule_objective(state, exclude_goals=excluded, now=now)
-            if rule_obj is None and excluded and trigger == "budget_exceeded":
-                rule_obj = self.rule_objective(state, now=now)
+        rule_obj = self.rule_objective(state, exclude_goals=excluded, now=now)
+        if rule_obj is None and excluded and trigger == "budget_exceeded":
+            rule_obj = self.rule_objective(state, now=now)
         # 同一段无目标期只记录首次规则空选；到期仍允许重选。
         repeated_empty_initial = (
             trigger == "initial" and rule_obj is None and self._last_none_objective_at is not None
@@ -374,7 +316,6 @@ class StrategyOrchestrator:
             )
         if p.strategy == "llm":
             dispatch_async_objective(self, state, trigger=trigger, prev_objective=prev_obj, prev_elapsed_s=prev_elapsed, now=now)
-        return True
 
     def _try_expand_current(self, state: State, fired_trigger: Optional[str]) -> Optional["PlanDecision"]:
         from .policy import PlanDecision
@@ -423,10 +364,7 @@ class StrategyOrchestrator:
         if cur_day is not None:
             self._last_is_day = cur_day
 
-        landmark = self._poll_landmark_version(state, now)
-        was_deferred = self._deferred_landmark is not None
-        if self._deferred_landmark is not None:
-            landmark = self._deferred_landmark if landmark is None else self._deferred_landmark.merge(landmark)
+        landmark_discovered = self._poll_landmark_version(state, now=now)
 
         if died_since_last:
             invalidate_pending_async(self, "respawn")
@@ -440,8 +378,8 @@ class StrategyOrchestrator:
                 self._deferred_trigger = "respawn"
             elif day_night_flipped and self._deferred_trigger != "respawn":
                 self._deferred_trigger = "day_night_changed"
-            if landmark is not None:
-                self._deferred_landmark = landmark
+            elif landmark_discovered and not self._deferred_trigger:
+                self._deferred_trigger = "landmark_opportunity"
             p._last_selected_goal_id = None
             return PlanDecision(
                 urgent.skill, urgent.source, urgent.reason, objective=self.current_objective,
@@ -450,25 +388,22 @@ class StrategyOrchestrator:
             )
 
         # 轮询前记录 pending（含已完成但未取走的结果），让模型目标先用于本拍。
-        if landmark is not None and self.scheduler is not None and self.scheduler.has_pending():
-            self._deferred_landmark = landmark
-            landmark = None
+        async_was_pending = (
+            (landmark_discovered or self._deferred_trigger == "landmark_opportunity")
+            and self.scheduler is not None
+            and self.scheduler.has_pending()
+        )
         fallback_skill_decision = poll_async_scheduler(self, state, now)
         fired_trigger: Optional[str] = None
         if (trig_info := self._detect_trigger(
             state, now,
             died_since_last=died_since_last,
             day_night_flipped=day_night_flipped,
-            landmark_ready=landmark is not None,
+            landmark_discovered=landmark_discovered,
+            async_was_pending=async_was_pending,
         )) is not None:
-            trigger, old_outcome, f_kind = trig_info
-            if landmark is not None:
-                self._deferred_landmark = None
-            if self._switch_objective(
-                state, trigger=trigger, old_outcome=old_outcome, failure_kind=f_kind, now=now,
-                landmark=landmark if trigger == "landmark_opportunity" else None, deferred=was_deferred,
-            ):
-                fired_trigger = trigger
+            fired_trigger, old_outcome, f_kind = trig_info
+            self._switch_objective(state, trigger=fired_trigger, old_outcome=old_outcome, failure_kind=f_kind, now=now)
 
         if (proactive := p.rules.choose_proactive_survival(state)) is not None:
             p._last_selected_goal_id = None
