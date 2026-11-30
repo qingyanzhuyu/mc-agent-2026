@@ -257,16 +257,6 @@ class MainLoop:
         self._failure_tier_pos = pos
         self.failure_tier_state = "normal"
 
-    def _mark_skill_failed(self, skill: Skill, *, path_streak: int = 0) -> None:
-        cap = self.config.failure_cooldown_cap_s
-        if path_streak >= 3:
-            delay = 3 * skill.cooldown_s if cap is None else min(cap, 1.5 * skill.cooldown_s)
-            skill.mark_failed(cooldown_s=delay)
-        elif cap is not None:
-            skill.mark_failed(cooldown_s=min(cap, skill.cooldown_s))
-        else:
-            skill.mark_failed()
-
     def _load_checkpoint_if_configured(self) -> None:
         path = self.config.checkpoint_path
         if not path:
@@ -1175,12 +1165,8 @@ class MainLoop:
                 active_skill = decision.skill
                 skill_start_pos = self._pos_tuple(self.state)
                 self.log(f"[loop] -> {active_skill} ({decision.source}: {decision.reason})")
-                verifier = getattr(active_skill, "verify_done", None)
-                before_counts = None
                 if self.observer is not None:
-                    before_counts = self.observer.on_skill_start(active_skill, decision.source, decision.reason, self.state)
-                if callable(verifier) and before_counts is None:
-                    before_counts = _inv_fingerprint(self.state.inventory) or {}
+                    self.observer.on_skill_start(active_skill, decision.source, decision.reason, self.state)
 
                 died_during_skill = False
                 skill_t0 = time.monotonic()
@@ -1300,8 +1286,18 @@ class MainLoop:
                             else:
                                 streak = 0
                                 self._path_failures.pop(active_skill.goal, None)
-                            if not (failed_name == "emergency_escape" and code == "busy"):
-                                self._mark_skill_failed(active_skill, path_streak=streak)
+                            cap = self.config.failure_cooldown_cap_s
+                            if failed_name == "emergency_escape" and code == "busy":
+                                pass
+                            elif streak >= 3:
+                                if cap is not None:
+                                    active_skill.mark_failed(cooldown_s=min(cap, active_skill.cooldown_s * 1.5))
+                                else:
+                                    active_skill.mark_failed(cooldown_s=3 * active_skill.cooldown_s)
+                            elif cap is not None:
+                                active_skill.mark_failed(cooldown_s=min(cap, active_skill.cooldown_s))
+                            else:
+                                active_skill.mark_failed()
                         if self.observer is not None:
                             if not needs_session_recovery and (self.state.st.get("sneaking") or self.state.st.get("blocking")):
                                 try:
@@ -1365,29 +1361,22 @@ class MainLoop:
                             if self.state.st.get("sneaking") or self.state.st.get("blocking"):
                                 self.state.refresh_status(self.client, max_age_s=0)
                         else:
+                            # 技能已完成；这里读不到状态不应把它记成失败，留给下一拍刷新与恢复
                             self._refresh_with_backoff()
                     except ApiError as refresh_err:
                         if refresh_err.kind == FATAL:
                             raise
-                    post_err = (verifier(self.state, before_counts) or "") if callable(verifier) else ""
-                    ok = not post_err
                     if finished_name == "emergency_escape" or getattr(decision, "safety_escape", False):
-                        self._acknowledge_safety_intent(completed=ok)
-                    if ok:
-                        end_pos = self._pos_tuple(self.state)
-                        moved_away = bool(
-                            skill_start_pos is not None
-                            and end_pos is not None
-                            and math.dist(skill_start_pos, end_pos) >= 2.0
-                        )
-                        if moved_away or finished_name not in ("scout_island", "emergency_escape"):
-                            self._reset_failure_tier(end_pos)
-                        skills_ok += 1
-                    else:
-                        skills_replan += 1
-                        self._mark_skill_failed(finished_skill)
-                        self.recent_failures.append(f"{finished_name}: {post_err}")
-                        self.log(f"[loop] 技能后置验收失败 {finished_skill}: {post_err}")
+                        self._acknowledge_safety_intent(completed=True)
+                    end_pos = self._pos_tuple(self.state)
+                    moved_away = bool(
+                        skill_start_pos is not None
+                        and end_pos is not None
+                        and math.dist(skill_start_pos, end_pos) >= 2.0
+                    )
+                    if moved_away or finished_name not in ("scout_island", "emergency_escape"):
+                        self._reset_failure_tier(end_pos)
+                    skills_ok += 1
                     goal_specs = list(self._resolve_target_goal_specs())
                     active_rules_goals = getattr(getattr(self.planner, "rules", None), "active_goals", ()) or ()
                     force_tick = any(
@@ -1396,11 +1385,7 @@ class MainLoop:
                     )
                     if self.observer is not None:
                         self.observer.on_skill_end(
-                            finished_skill,
-                            "completed" if ok else "postcondition_failed",
-                            self.state,
-                            error_code="" if ok else "postcondition_failed",
-                            error_msg=post_err,
+                            finished_skill, "completed", self.state, died_or_disconnected=False
                         )
                         self.observer.on_progress_tick(
                             self.state, client=self.client, force=force_tick
@@ -1420,7 +1405,7 @@ class MainLoop:
                     if hasattr(self.planner, "record_skill_outcome"):
                         self.planner.record_skill_outcome(
                             finished_name,
-                            ok=ok,
+                            ok=True,
                             elapsed_s=skill_dt,
                             completed_advs=completed_advs,
                         )
@@ -1429,7 +1414,7 @@ class MainLoop:
                     if target_reached and self.config.stop_on_goal:
                         stop_reason = "goal_reached"
                         goal_reached_now = True
-                    if ok and not goal_reached_now:
+                    if not goal_reached_now:
                         self._maybe_roadside_scan()
 
                 if goal_reached_now:
