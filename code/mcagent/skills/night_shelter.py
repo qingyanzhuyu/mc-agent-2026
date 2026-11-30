@@ -36,6 +36,8 @@ if TYPE_CHECKING:
 
 _CARDINAL_DIRS: tuple[tuple[int, int], ...] = ((1, 0), (-1, 0), (0, 1), (0, -1))
 _SPAWN_PIT_RADIUS = 2
+_ENTRY_MOVE_FAILURE_LIMIT = 2
+_SHELTER_PATH_FAILURES = frozenset({"path_not_found", "stalled"})
 _DAWN_SAFE_HOSTILE_DIST = 12.0
 _DAWN_UNDEAD_TRACK_DIST = 18
 _DAWN_REROUTE_DIST = 16
@@ -438,6 +440,7 @@ def _plan_alcove(
     *,
     has_pick: bool,
     inv_caps: int,
+    failed_entries: Sequence[tuple[int, int, int]],
 ) -> Optional[dict[str, Any]]:
     if not _is_solid_non_fluid(snap.get((fx, fy - 1, fz))):
         return None
@@ -446,6 +449,8 @@ def _plan_alcove(
         c1_1 = (fx + dx, fy + 1, fz + dz)
         c2_0 = (fx + 2 * dx, fy, fz + 2 * dz)
         c2_1 = (fx + 2 * dx, fy + 1, fz + 2 * dz)
+        if c2_0 in failed_entries:
+            continue
         dig_cells = (c1_0, c1_1, c2_0, c2_1)
         if any(is_protected_cell(c) for c in dig_cells):
             continue
@@ -695,6 +700,7 @@ def _protect_spawn_floor(snap: dict[tuple[int, int, int], dict], spawn: Optional
 def _probe_shelter(
     ex: "Executor", state: "State", origin: tuple[int, int, int], *,
     dim: str, has_pick: bool, inv_caps: int, allow_vertical: bool, spawn: Optional[Sequence[int]],
+    failed_entries: Sequence[tuple[int, int, int]],
 ) -> tuple[Optional[dict[str, Any]], dict[tuple[int, int, int], dict]]:
     fx, fy, fz = origin
     vc = voxel_cache_for(state)
@@ -708,12 +714,15 @@ def _probe_shelter(
             snap.update(fetched)
 
     _fetch_missing(_collect_core_probe_cells(fx, fy, fz, allow_vertical=allow_vertical))
-    for dx, dz in _CARDINAL_DIRS:
-        adj0 = snap.get((fx + dx, fy, fz + dz))
-        if adj0 and not is_clear_space(adj0) and not _is_hazard_above(adj0):
-            _fetch_missing(_collect_alcove_cells_for_dir(fx, fy, fz, dx, dz))
-            if (plan := _plan_alcove(snap, fx, fy, fz, has_pick=has_pick, inv_caps=inv_caps)) is not None:
-                return plan, snap
+    if len(failed_entries) < _ENTRY_MOVE_FAILURE_LIMIT:
+        for dx, dz in _CARDINAL_DIRS:
+            adj0 = snap.get((fx + dx, fy, fz + dz))
+            if adj0 and not is_clear_space(adj0) and not _is_hazard_above(adj0):
+                _fetch_missing(_collect_alcove_cells_for_dir(fx, fy, fz, dx, dz))
+                if (plan := _plan_alcove(
+                    snap, fx, fy, fz, has_pick=has_pick, inv_caps=inv_caps, failed_entries=failed_entries,
+                )) is not None:
+                    return plan, snap
 
     if allow_vertical:
         # 逐方向补查出口，首个通过即停。
@@ -763,12 +772,6 @@ def _safe_surface_target(
             ):
                 return x, fy, z
     return None
-
-
-def _move_to_surface(ex: "Executor", target: tuple[int, int, int]):
-    x, y, z = target
-    pos = [x + 0.5, float(y), z + 0.5]
-    yield rec("move_to", ex.move_to(pos=pos, rng=0.4, timeout=5.0, retries=0, stop_on=("hurt", "death")), pos=pos)
 
 
 @register
@@ -843,8 +846,7 @@ class NightShelter(Skill):
             ex, st, cell, reach=PLACE_REACH, sneaking=True, passable=_CAP_SIGHT_PASSABLE,
         )
 
-    @staticmethod
-    def _adjust_cap_stance(ex: "Executor", st: dict, stand_cell: tuple[int, int, int], *, retry: bool = False):
+    def _adjust_cap_stance(self, ex: "Executor", st: dict, stand_cell: tuple[int, int, int], *, retry: bool = False):
         x, y, z = stand_cell
         px, _, pz = feet_pos(st)
         cx, cz = x + 0.5, z + 0.5
@@ -860,8 +862,8 @@ class NightShelter(Skill):
             or not all(is_clear_space(ex.client.get_block([x, y + dy, z])) for dy in (0, 1))
         ):
             raise Replan("封口格不可原地触达，且无安全微调站位")
-        pos = [cx, float(y), cz]
-        yield rec("move_to", ex.move_to(pos=pos, rng=0, timeout=2.0, retries=0, stop_on=("death",)), pos=pos)
+        if not (yield from self._try_shelter_move(ex, [cx, float(y), cz], rng=0, timeout=2.0)):
+            raise self._route_blocked("封口站位", (stand_cell,))
 
     def _place_cell(
         self, ex: "Executor", state: "State", item: str, cell: tuple[int, int, int], *,
@@ -965,18 +967,38 @@ class NightShelter(Skill):
         )
         yield from self._dig_cell(ex, state, cell, blk, collect=collect, dim=dim)
 
-    def _clear_jump_headroom(self, ex: "Executor", state: "State", cell: tuple[int, int, int], *, dim: str):
+    def _clear_jump_headroom(
+        self, ex: "Executor", state: "State", cell: tuple[int, int, int], *, dim: str, optional: bool = False,
+    ):
         blk = ex.client.get_block(list(cell))
         if is_clear_space(blk):
-            return
+            return False
         x, y, z = cell
+        if optional:
+            spawn = memo_for(state).get_spawn(dimension=dim)
+            if spawn is not None and cell == (spawn[0], spawn[1] - 1, spawn[2]):
+                return False
         above = ex.client.get_block([x, y + 1, z])
-        if not _block_name(above) or _is_hazard_above(above) or is_protected_cell(cell):
+        if (not _block_name(above) or _is_hazard_above(above) or is_protected_cell(cell)
+                or (optional and not _can_dig_cell(blk, has_pick=best_pickaxe(state) is not None)[0])):
+            if optional:
+                return False
             raise Replan(f"阶梯净空格 {list(cell)} 不可安全清理")
         st = state.refresh_status(ex.client, max_age_s=0)
         if not can_reach_block(ex, st, cell):
+            if optional:
+                return False
             raise Replan(f"阶梯净空格 {list(cell)} 不可原地触达")
-        yield from self._dig_cell(ex, state, cell, blk, collect=False, dim=dim)
+        try:
+            yield from self._dig_cell(ex, state, cell, blk, collect=False, dim=dim)
+        except Replan as exc:
+            code, _ = failure(exc)
+            if (not optional or "抢占" in str(exc) or code not in
+                    ("dig_unconfirmed", "protected_region", "out_of_reach", "nothing_to_dig", "undiggable")):
+                raise
+            yield rec("dig", pos=list(cell), error_code=code)
+            return False
+        return True
 
     @staticmethod
     def _settle(ex: "Executor", state: "State") -> dict:
@@ -1014,12 +1036,96 @@ class NightShelter(Skill):
             return True
         if here != (pit[0], step[1], pit[2]) or not _is_solid_stable(ex.client.get_block(list(pit))):
             return False
-        yield from self._move_stair(ex, p1)
+        yield from self._try_shelter_move(ex, p1)
         return self._ground_cell(self._settle(ex, state)) == step
 
     @staticmethod
-    def _move_stair(ex: "Executor", pos: list[float]):
-        yield rec("move_to", ex.move_to(pos=pos, rng=0.6, timeout=8.0, retries=0, stop_on=("death",)), pos=pos)
+    def _route_blocked(stage: str, targets: Sequence[tuple[int, int, int]]) -> EnvBlocked:
+        return EnvBlocked(
+            f"{stage}寻路受阻，已排除落脚格 {list(targets)}",
+            missing_predicate="reachable_night_shelter_route",
+            searched_volume="当前站位及避难所近场路线",
+            wake_on="chunk_moved",
+        )
+
+    @staticmethod
+    def _try_shelter_move(
+        ex: "Executor", pos: list[float], *, rng: float = 0.6, timeout: float = 8.0,
+        stop_on: tuple[str, ...] = ("death",),
+    ):
+        try:
+            result = ex.move_to(pos=pos, rng=rng, timeout=timeout, retries=0, stop_on=stop_on)
+        except Replan as exc:
+            code, _ = failure(exc)
+            if code not in _SHELTER_PATH_FAILURES or "抢占" in str(exc):
+                raise
+            yield rec("move_to", pos=pos, error_code=code)
+            return False
+        yield rec("move_to", result, pos=pos)
+        return True
+
+    def _move_to_surface(self, ex: "Executor", target: tuple[int, int, int], *, failed_entries=()):
+        x, y, z = target
+        pos = [x + 0.5, float(y), z + 0.5]
+        if not (yield from self._try_shelter_move(ex, pos, rng=0.4, timeout=5.0, stop_on=("hurt", "death"))):
+            raise self._route_blocked("避难所选址移位", (*failed_entries, target))
+
+    @staticmethod
+    def _side_exit(ex, state, origin, target, *, dim):
+        """只选与原出口等高、已净空且有承重的侧面落脚格。"""
+        x, y, z = origin
+        tx, ty, tz = target
+        if ty not in (y, y + 1):
+            return None
+        roof = (x, y + 2, z)
+        sides = [(x + dx, ty, z + dz) for dx, dz in _CARDINAL_DIRS if dx * (tx - x) + dz * (tz - z) == 0]
+        cells = [(sx, ty + dy, sz) for sx, _, sz in sides for dy in (-1, 0, 1)]
+        if ty > y:
+            cells.append(roof)
+        snap = voxel_cache_for(state).get_blocks_batch(ex.client, cells, dimension=dim, force=True)
+        if ty > y and not is_clear_space(snap.get(roof)):
+            return None
+        for sx, _, sz in sides:
+            body = ((sx, ty, sz), (sx, ty + 1, sz))
+            if _is_solid_stable(snap.get((sx, ty - 1, sz))) and all(
+                not is_protected_cell(cell) and not _is_waterlogged(snap.get(cell)) and is_clear_space(snap.get(cell))
+                for cell in body
+            ):
+                return sx, ty, sz
+        return None
+
+    def _move_exit(self, ex, state, origin, target, *, dim, surface, armed=False, rng=0.6):
+        x, y, z = target
+        pos = [x + 0.5, float(y), z + 0.5]
+        if (yield from self._try_shelter_move(ex, pos, rng=rng)):
+            return
+        st = self._settle(ex, state)
+        here = self._ground_cell(st)
+        if st.get("ready") is False or st.get("alive") is False or state_dim(state) != dim:
+            raise Replan("出洞寻路失败后会话状态已变")
+        if here == target:
+            return
+        failed = [target]
+        if here == origin:
+            launch_roof = (here[0], here[1] + 2, here[2])
+            state.refresh_inventory(ex.client)
+            if y == here[1] + 1 and (yield from self._clear_jump_headroom(
+                ex, state, launch_roof, dim=dim, optional=True,
+            )):
+                # 只有实际清出起跳空间才允许再试同一个落脚格。
+                if armed:
+                    yield from self._arm_dawn_exit(ex, state, state.refresh_status(ex.client, max_age_s=0))
+                if (yield from self._try_shelter_move(ex, pos, rng=rng)):
+                    return
+                if self._ground_cell(self._settle(ex, state)) == target and state_dim(state) == dim:
+                    return
+            elif surface and (side := self._side_exit(ex, state, here, target, dim=dim)) is not None:
+                sx, sy, sz = side
+                yield from self._try_shelter_move(ex, [sx + 0.5, float(sy), sz + 0.5])
+                if self._ground_cell(self._settle(ex, state)) == side and state_dim(state) == dim:
+                    return
+                failed.append(side)
+        raise self._route_blocked("避难所出口", failed)
 
     def _wait_inside(self, ex: "Executor", state: "State"):
         from .shelter_work import shelter_work_candidates
@@ -1153,8 +1259,7 @@ class NightShelter(Skill):
             yield from self._dig_if_solid(ex, state, c1_0, dim=dim)
             if prepare:
                 yield from self._guard_surface_exit(ex, state, armed)
-            exit_pt = [fx + 0.5, float(fy), fz + 0.5]
-            yield rec("move_to", ex.move_to(pos=exit_pt, rng=0.5, timeout=8.0, retries=0, stop_on=("death",)), pos=exit_pt)
+            yield from self._move_exit(ex, state, here, route[-1], dim=dim, surface=True, rng=0.5)
             return
 
         if here not in route:
@@ -1169,8 +1274,11 @@ class NightShelter(Skill):
             yield from self._dig_if_solid(ex, state, (x, y, z), dim=dim)
             if guard_surface:
                 # If a hard block needed the pickaxe, restore the weapon before surfacing.
-                yield from self._guard_surface_exit(ex, state, armed)
-            yield from self._move_stair(ex, [x + 0.5, float(y), z + 0.5])
+                armed = yield from self._guard_surface_exit(ex, state, armed)
+            yield from self._move_exit(
+                ex, state, route[i - 1], route[i], dim=dim, surface=i == len(route) - 1,
+                armed=guard_surface and armed,
+            )
 
     def _exit_first_stair(self, ex, state, plan, fx, fy, fz, first, *, dim):
         nx, step_y, nz = first
@@ -1187,16 +1295,10 @@ class NightShelter(Skill):
         if not _is_solid_stable(ex.client.get_block([nx, stand_y, nz])):
             raise Replan("出坑第一阶未确认落脚支撑")
         p1 = [nx + 0.5, float(step_y), nz + 0.5]
-        try:
-            yield from self._move_stair(ex, p1)
-        except Replan as exc:
-            code, _ = failure(exc)
-            reason = str(exc)
-            if "抢占" in reason or not (reason in ("stalled_early", "path_not_found") or code == "path_not_found"):
-                raise
-            yield rec("move_to", pos=p1, error_code=code)
-            if not (yield from self._recover_first_stair(ex, state, (fx, stand_y, fz), p1)):
-                raise
+        if not (yield from self._try_shelter_move(ex, p1)) and not (
+            yield from self._recover_first_stair(ex, state, (fx, stand_y, fz), p1)
+        ):
+            raise self._route_blocked("避难所第一阶", (first,))
 
     @staticmethod
     def _shelter_info(plan, snap, fx, fy, fz, dim):
@@ -1232,7 +1334,7 @@ class NightShelter(Skill):
                 searched_volume="浅坑四向地表邻格",
                 wake_on="cell_or_inventory_changed",
             )
-        yield from _move_to_surface(ex, target)
+        yield from self._move_to_surface(ex, target)
 
     def run(self, ex: "Executor", state: "State"):
         self._completed_safely = False
@@ -1251,6 +1353,7 @@ class NightShelter(Skill):
 
         dim = state_dim(state)
         spawn = memo_for(state).get_spawn(dimension=dim)
+        failed_entries: list[tuple[int, int, int]] = []
         while True:
             px, py, pz = st["pos"][:3]
             origin = fx, fy, fz = block_cell((px, py, pz))
@@ -1259,20 +1362,45 @@ class NightShelter(Skill):
             near_spawn = spawn is not None and _spawn_xz_dist(fx, fz, spawn) <= _SPAWN_PIT_RADIUS
             plan, snap = _probe_shelter(
                 ex, state, origin, dim=dim, has_pick=has_pick, inv_caps=inv_caps,
-                allow_vertical=not near_spawn, spawn=spawn,
+                allow_vertical=not near_spawn, spawn=spawn, failed_entries=failed_entries,
             )
+            if plan is not None and plan["mode"] == "alcove":
+                for cell in plan["dig_cells"]:
+                    yield from self._dig_cell(ex, state, cell, snap[cell], collect=_count_cap_blocks(state) < 2, dim=dim)
+                inner = plan["inner_cell"]
+                ix, iy, iz = inner
+                if (yield from self._try_shelter_move(ex, [ix + 0.5, float(iy), iz + 0.5], rng=0.4)):
+                    break
+                failed_entries.append(inner)
+                st = self._settle(ex, state)
+                here = self._ground_cell(st)
+                if st.get("ready") is False or st.get("alive") is False or state_dim(state) != dim:
+                    raise Replan("进洞寻路失败后会话状态已变")
+                if here == inner:
+                    break
+                if here != origin:
+                    raise self._route_blocked("避难所入口", failed_entries)
+                reason = _shelter_precondition_reason(state)
+                if reason or not is_night_shelter_window(st):
+                    raise Replan(reason or "挖洞避险窗口已结束")
+                state.refresh_inventory(ex.client)
+                continue
             if plan is not None or not near_spawn:
                 break
+            if len(failed_entries) >= _ENTRY_MOVE_FAILURE_LIMIT:
+                raise self._route_blocked("避难所入口", failed_entries)
 
             target = _safe_surface_target(ex, state, origin, dim=dim, spawn=spawn)
             if target is None:
+                if failed_entries:
+                    raise self._route_blocked("避难所入口", failed_entries)
                 raise EnvBlocked(
                     "出生点附近禁止垂直挖坑，且无壁龛或安全横向撤离路线",
                     missing_predicate="safe_night_shelter_site",
                     searched_volume="四向壁龛及 3–4 格同高地表",
                     wake_on="cell_or_inventory_changed",
                 )
-            yield from _move_to_surface(ex, target)
+            yield from self._move_to_surface(ex, target, failed_entries=failed_entries)
             st = state.refresh_status(ex.client, max_age_s=0)
             reason = _shelter_precondition_reason(state)
             if reason:
@@ -1280,8 +1408,11 @@ class NightShelter(Skill):
             # 只在确实到达保护范围外的目标格后重新规划；不以移动回执放行。
             if self._ground_cell(st) != target:
                 raise Replan("出生点外迁后未站稳于预检的安全格，取消挖坑")
+            failed_entries.clear()
 
         if plan is None:
+            if failed_entries:
+                raise self._route_blocked("避难所入口", failed_entries)
             if any(not _block_name(blk) for blk in snap.values()):
                 raise Replan("挖洞避险预检未完成：缺少部分方块观测")
             column = ",".join(_block_name(snap[(fx, fy - depth, fz)]) for depth in range(1, 5))
@@ -1296,13 +1427,7 @@ class NightShelter(Skill):
         info = self._shelter_info(plan, snap, fx, fy, fz, dim)
 
         if mode == "alcove":
-            for cell in plan["dig_cells"]:
-                need_collect = _count_cap_blocks(state) < 2
-                yield from self._dig_cell(ex, state, cell, snap[cell], collect=need_collect, dim=dim)
-            icx, icy, icz = plan["inner_cell"]
-            inner_pt = [icx + 0.5, float(icy), icz + 0.5]
-            yield rec("move_to", ex.move_to(pos=inner_pt, rng=0.4, timeout=8.0, retries=0, stop_on=("death",)), pos=inner_pt)
-            stand_cell = (icx, icy, icz)
+            stand_cell = plan["inner_cell"]
             c1_0, c1_1 = plan["seal_cells"]
             for sc in (c1_0, c1_1):
                 cap_item = _pick_cap_block(state)
@@ -1318,8 +1443,10 @@ class NightShelter(Skill):
         else:
             # 垂直下挖前若脚底偏移格心过多，先居中防卡边导致 blocked_by_self
             if abs(float(px) - (fx + 0.5)) > 0.2 or abs(float(pz) - (fz + 0.5)) > 0.2:
-                center_pt = [fx + 0.5, float(fy), fz + 0.5]
-                yield rec("move_to", ex.move_to(pos=center_pt, rng=0.2, timeout=4.0, retries=0, stop_on=("death",)), pos=center_pt)
+                if len(failed_entries) >= _ENTRY_MOVE_FAILURE_LIMIT or not (
+                    yield from self._try_shelter_move(ex, [fx + 0.5, float(fy), fz + 0.5], rng=0.2, timeout=4.0)
+                ):
+                    raise self._route_blocked("避难所入口", (*failed_entries, origin))
 
             req_caps = 1 if mode == "dig3_fill1" else 2
             for depth, cell in enumerate(plan["dig_cells"], 1):
@@ -1365,7 +1492,12 @@ class NightShelter(Skill):
             return
         if outcome in ("exit", "emergency"):
             prepare = info["dawn_exit"] if info.get("opening") else outcome == "exit"
-            yield from self._exit_shelter(ex, state, info, prepare=prepare)
+            try:
+                yield from self._exit_shelter(ex, state, info, prepare=prepare)
+            except EnvBlocked:
+                # 出口已打开，解除避难优先派发，交还常规安全/脱困策略。
+                state.set_sealed_shelter(None)
+                raise
             state.set_sealed_shelter(None)
         self._completed_safely = True
 

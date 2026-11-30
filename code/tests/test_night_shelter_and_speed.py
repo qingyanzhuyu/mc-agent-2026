@@ -641,6 +641,120 @@ class NightShelterSkillTests(unittest.TestCase):
         self.assertEqual(len(place_steps), 2, "alcove should seal 2 entrance blocks")
         self.assertEqual(sk.verify_done(state), "")
 
+    def test_alcove_changes_direction_after_unreachable_entrance(self) -> None:
+        w = self._two_alcoves()
+        ex, state = w.session()
+        move_to = w.move_to
+
+        def reject_east(*args, pos=None, **kwargs):
+            if pos == [2.5, 64.0, 0.5]:
+                raise ApiError("stalled", "east entrance rejected")
+            return move_to(*args, pos=pos, **kwargs)
+
+        with patch.object(w, "move_to", side_effect=reject_east) as move:
+            drive(NightShelter(poll_interval_s=0), ex, state)
+
+        self.assertEqual([call.kwargs["pos"] for call in move.call_args_list],
+                         [[2.5, 64.0, 0.5], [-1.5, 64.0, 0.5]])
+        self.assertEqual(state.get_sealed_shelter()["pos"], [-2, 64, 0])
+        self.assertTrue(state.is_in_sealed_shelter())
+
+    def test_unreachable_alcoves_fall_back_to_pit_or_block_after_two_moves(self) -> None:
+        for terrain in ("safe", "bedrock", "spawn"):
+            with self.subTest(terrain=terrain):
+                w = self._two_alcoves()
+                if terrain == "bedrock":
+                    w.blocks[(0, 63, 0)] = "bedrock"
+                ex, state = w.session()
+                if terrain == "spawn":
+                    memo_for(state).set_spawn([0, 64, 0])
+                planner = CampaignPlanner(mode="focus", focus_skill="night_shelter",
+                                          focus_args={"poll_interval_s": 0})
+                shelter = planner.select(state, []).skill
+                with patch.object(w, "move_to", side_effect=ApiError("path_not_found", "no entry")) as move:
+                    if terrain == "safe":
+                        drive(shelter, ex, state)
+                        self.assertEqual(state.get_sealed_shelter()["kind"], "dig3_fill1")
+                        self.assertTrue(state.is_in_sealed_shelter())
+                    else:
+                        with self.assertRaises(EnvBlocked) as failed:
+                            drive(shelter, ex, state)
+                        self.assertEqual(failed.exception.wake_on, "chunk_moved")
+                        planner.record_environment_block(shelter, failed.exception, state)
+                        self.assertIsNone(planner.select(state, []).skill)
+                        self.assertIsNone(state.get_sealed_shelter())
+                        if terrain == "spawn":
+                            self.assertEqual(w.blocks[(0, 63, 0)], "grass_block")
+                self.assertEqual([call.kwargs["pos"] for call in move.call_args_list],
+                                 [[2.5, 64.0, 0.5], [-1.5, 64.0, 0.5]])
+
+    @staticmethod
+    def _two_alcoves():
+        blocks = _flat_terrain()
+        for x in (-3, -2, -1, 1, 2, 3):
+            for y in (64, 65, 66):
+                for z in (-1, 0, 1):
+                    blocks[(x, y, z)] = "dirt"
+        return _ShelterGridWorld(blocks=blocks, items={"dirt": 4, "stone_pickaxe": 1}, tod_seq=[18000])
+
+    def test_last_stair_clears_low_launch_roof_after_path_failure(self) -> None:
+        w, ex, state, sk = self._seal_flat_shelter()
+        roof = (2, 65, 0)
+        w.blocks[roof] = "dirt"
+        w.set_dawn(23920)
+        move_to = w.move_to
+
+        def reject_under_roof(*args, pos=None, **kwargs):
+            if pos == [3.5, 64.0, 0.5] and roof in w.blocks:
+                raise ApiError("path_not_found", "low launch roof")
+            return move_to(*args, pos=pos, **kwargs)
+
+        with patch.object(w, "move_to", side_effect=reject_under_roof) as move:
+            drive(sk, ex, state)
+        self.assertEqual([call.kwargs["pos"] for call in move.call_args_list[-2:]],
+                         [[3.5, 64.0, 0.5], [3.5, 64.0, 0.5]])
+        self.assertNotIn(roof, w.blocks)
+        self.assertEqual(w.st["pos"], [3.5, 64.0, 0.5])
+        self.assertIsNone(state.get_sealed_shelter())
+
+    def test_last_stair_uses_supported_dry_side_exit(self) -> None:
+        w, ex, state, sk = self._seal_flat_shelter()
+        w.set_dawn(23920)
+        w.blocks[(2, 64, 1)] = "lava"
+        move_to = w.move_to
+
+        def reject_main_exit(*args, pos=None, **kwargs):
+            if pos == [3.5, 64.0, 0.5]:
+                raise ApiError("path_not_found", "main exit rejected")
+            return move_to(*args, pos=pos, **kwargs)
+
+        with patch.object(w, "move_to", side_effect=reject_main_exit):
+            drive(sk, ex, state)
+        self.assertEqual(w.st["pos"], [2.5, 64.0, -0.5])
+        self.assertIsNone(state.get_sealed_shelter())
+
+    def test_last_stair_persistent_failures_stop_dispatching_exit(self) -> None:
+        w, ex, state, sk = self._seal_flat_shelter()
+        w.set_dawn(23920)
+        move_to = w.move_to
+
+        def reject_surface(*args, pos=None, **kwargs):
+            if pos[1] == 64:
+                raise ApiError("path_not_found", "no surface route")
+            return move_to(*args, pos=pos, **kwargs)
+
+        with patch.object(w, "move_to", side_effect=reject_surface) as move:
+            with self.assertRaises(EnvBlocked) as failed:
+                drive(sk, ex, state)
+        surface = [call.kwargs["pos"] for call in move.call_args_list if call.kwargs["pos"][1] == 64]
+        self.assertEqual(len(surface), 2)
+        self.assertNotEqual(surface[0], surface[1])
+        self.assertEqual(w.st["pos"], [2.5, 63.0, 0.5])
+        self.assertIsNone(state.get_sealed_shelter())
+        planner = RulePlanner()
+        planner.record_environment_block(sk, failed.exception, state)
+        self.assertNotIsInstance(planner.choose(state).skill, NightShelter)
+
     def test_rejects_cave_void_below(self) -> None:
         blocks = _flat_terrain(y3_block="dirt")
         del blocks[(0, 60, 0)]  # y-4 悬空洞穴
