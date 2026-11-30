@@ -2094,21 +2094,48 @@ class GatherWood(Skill):
 @register
 class CraftGear(Skill):
     name = "craft_gear"
-    description = "自动补齐木板木棍、放置或复用工作台并合成基础工具与熔炉"
-    params = {"item": Param(str, "要合成的物品", choices=("wooden_pickaxe", "stone_pickaxe", "stone_sword", "furnace", "stick"), default="wooden_pickaxe")}
+    params = {
+        "item": Param(
+            str,
+            "stick 限无棍且有2木板/2竹子（原木可拆）；石镐缺棍缺木先 gather_wood",
+            choices=("wooden_pickaxe", "stone_pickaxe", "stone_sword", "furnace", "stick"),
+            default="wooden_pickaxe",
+        ),
+    }
+    description = f"合成基础工具与熔炉；{params['item'].doc}"
     goal = "craft:{item}"
     cooldown_s = 20.0
     verified = "live"
+    _OWNED_REASON = "已持有成品或可替代的镐"
 
     @classmethod
     def blocked(cls, state: "State") -> str:
-        return "缺少原木、木板或圆石原料" if (total_logs(state) + total_planks(state) + total_cobble(state) < 2 and not can_afford_gear(state, "stick")) else ""
+        missing = []
+        for target in cls.params["item"].choices:
+            reason = cls._item_blocker(state, target)
+            if not reason:
+                return ""
+            if reason != cls._OWNED_REASON:
+                missing.append(f"{target}：{reason}")
+        return "；".join(missing) or cls._OWNED_REASON
+
+    @classmethod
+    def _item_blocker(cls, state: "State", target: str) -> str:
+        if state.count(target) >= 1 or (target == "wooden_pickaxe" and best_pickaxe(state) is not None):
+            return cls._OWNED_REASON
+        if can_afford_gear(state, target, assume_no_table=False):
+            return ""
+        if target == "stick":
+            return "缺少制棍用的木板、原木或竹子"
+        _, sticks, cobble = _GEAR_NEEDS[target]
+        if total_cobble(state) < cobble:
+            return f"圆石不足（需 {cobble} 块）"
+        if target == "stone_pickaxe":
+            return f"需 {sticks} 根木棍，缺少制棍的木板或原木，先用 gather_wood 补木"
+        return "缺少木板或原木"
 
     def can_start(self, state: "State") -> bool:
-        target = str(self.args["item"])
-        if state.count(target) >= 1 or (target == "wooden_pickaxe" and best_pickaxe(state) is not None):
-            return False
-        return can_afford_gear(state, target, assume_no_table=False)
+        return not self._item_blocker(state, str(self.args["item"]))
 
     def run(self, ex: "Executor", state: "State") -> Iterator[dict]:
         target = str(self.args["item"])
