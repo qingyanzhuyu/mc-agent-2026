@@ -174,11 +174,13 @@ class MiningToolsTests(unittest.TestCase):
                 self.st["pos"][0] -= 1.0
                 return {**result, "pos": list(self.st["pos"])}
 
-        world = FailedMoveWorld(blocks={(5, 64, 0): "stone", (6, 64, 0): "stone"})
+        world = FailedMoveWorld(blocks={(5, 64, 0): "stone", (6, 64, 0): "stone", (9, 64, 0): "stone"})
         ex, state = world.session()
         steps = drive(make("mine_stone", {"count": 1}), ex, state)
         self.assertEqual(ex.acts, ["move_to", "move_to", "dig"])
         self.assertEqual(steps[0]["error_code"], "path_not_found")
+        self.assertEqual(steps[1]["pos"], [9, 64, 0])
+        self.assertEqual(world.blocks[(6, 64, 0)], "stone")
 
     def test_failed_surface_dig_yields_before_another_candidate(self):
         class FailedDigWorld(ToolChangeWorld):
@@ -194,20 +196,26 @@ class MiningToolsTests(unittest.TestCase):
         self.assertEqual(ex.acts, ["dig", "dig"])
         self.assertEqual(steps[0]["error_code"], "unreachable")
 
-    def test_failed_stair_move_yields_before_next_stair_dig(self):
+    def test_failed_stair_move_yields_before_digging_alternate_stair(self):
         class FailedStairWorld(ToolChangeWorld):
             def move_to(self, *args, **kwargs):
-                self.calls.append(("move_to", kwargs))
-                raise ApiError("path_not_found", "injected stair navigation failure")
+                if kwargs["pos"] == [1.5, 63.0, 0.5]:
+                    self.calls.append(("move_to", kwargs))
+                    raise ApiError("path_not_found", "injected stair navigation failure")
+                return super().move_to(*args, **kwargs)
 
         world = FailedStairWorld(blocks={
             (1, 63, 0): "dirt", (1, 62, 0): "dirt",
             (2, 62, 0): "stone", (2, 61, 0): "stone",
+            (0, 63, 1): "dirt", (0, 62, 1): "dirt",
+            (0, 62, 2): "stone", (0, 61, 2): "stone",
         })
         ex, state = world.session()
         steps = drive(make("mine_stone", {"count": 1}), ex, state)
-        self.assertEqual(ex.acts, ["dig", "move_to", "dig"])
+        self.assertEqual(ex.acts, ["dig", "move_to", "dig", "move_to", "dig"])
         self.assertEqual(steps[1]["error_code"], "path_not_found")
+        self.assertEqual(steps[2]["pos"], [0, 63, 1])
+        self.assertEqual(world.blocks[(2, 62, 0)], "stone")
 
 
 if __name__ == "__main__":

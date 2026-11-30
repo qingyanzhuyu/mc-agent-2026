@@ -73,7 +73,7 @@ class MiningReobserveTests(unittest.TestCase):
         self.assertEqual(world.blocks[(-6, 65, 50)], "sand")
         self.assertEqual(state.pos, [-5.5, 66, 50.5])
 
-    def test_repeated_collection_rebases_share_the_six_column_limit(self):
+    def test_repeated_collection_rebases_share_the_ten_column_limit(self):
         class MovingCollectionWorld(RichGridWorld):
             def dig(self, pos, **kwargs):
                 result = super().dig(pos, **kwargs)
@@ -81,7 +81,7 @@ class MiningReobserveTests(unittest.TestCase):
                 return result
 
         blocks = {}
-        for x in range(1, 9):
+        for x in range(1, 13):
             top = 63 + 2 * x
             blocks[(x, top, 0)] = "dirt"
             blocks[(x, top - 1, 0)] = "dirt"
@@ -91,9 +91,9 @@ class MiningReobserveTests(unittest.TestCase):
         ex, state = world.session()
         with self.assertRaisesRegex(Replan, "附近未找到可安全挖掘"):
             drive(make("mine_stone", {"count": 1}), ex, state, max_steps=12)
-        self.assertEqual(ex.acts, ["dig"] * 6)
-        self.assertEqual(world.blocks[(7, 77, 0)], "dirt")
-        self.assertEqual(world.blocks[(6, 74, 0)], "dirt")
+        self.assertEqual(ex.acts, ["dig"] * 10)
+        self.assertEqual(world.blocks[(11, 85, 0)], "dirt")
+        self.assertEqual(world.blocks[(10, 82, 0)], "dirt")
 
     def test_ep0002_stair_peels_surface_without_collecting_before_mining_stone(self):
         # Replay the grass, dirt and support in seq 202–210, with a second

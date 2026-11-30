@@ -128,8 +128,9 @@ class MiningStairRecoveryTests(unittest.TestCase):
         self.assertEqual(world.blocks[(1, 62, 0)], "dirt")
         self.assertEqual(world.blocks[(0, 62, 0)], "dirt")
 
-    def test_turns_do_not_reset_six_step_descent_limit(self):
-        columns = [(1, 0), (1, 1), (2, 1), (2, 2), (3, 2), (3, 3), (4, 3)]
+    def test_turns_do_not_reset_ten_step_descent_limit(self):
+        columns = [(1, 0), (1, 1), (2, 1), (2, 2), (3, 2), (3, 3),
+                   (4, 3), (4, 4), (5, 4), (5, 5), (6, 5)]
         blocks = {}
         for step, (x, z) in enumerate(columns, start=1):
             blocks[(x, 64 - step, z)] = "dirt"
@@ -139,9 +140,9 @@ class MiningStairRecoveryTests(unittest.TestCase):
         with self.assertRaisesRegex(Replan, "附近未找到可安全挖掘"):
             drive(make("mine_stone", {"count": 1}), ex, state)
         moves = [c[1]["pos"] for c in world.calls if c[0] == "move_to"]
-        self.assertEqual(len(moves), 6)
-        self.assertEqual(moves[-1], [3.5, 58, 3.5])
-        self.assertEqual(world.blocks[(4, 57, 3)], "dirt")
+        self.assertEqual(len(moves), 10)
+        self.assertEqual(moves[-1], [5.5, 54, 5.5])
+        self.assertEqual(world.blocks[(6, 53, 5)], "dirt")
 
 
 if __name__ == "__main__":
