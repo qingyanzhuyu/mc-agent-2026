@@ -51,13 +51,13 @@ class ObjectiveContextTests(unittest.TestCase):
         })
 
         planner = CampaignPlanner(mode="campaign", strategy="llm", min_verified="offline", max_seconds=28800.0)
-        # 标记 smelt_iron 被环境挂起
+        # 用石器前仍可选的目标验证环境挂起及唤醒的渲染。
         planner.record_environment_block(
-            make("smelt_iron", {"count": 3}),
+            make("sleep_in_bed"),
             EnvBlocked(
-                "半径 64 内无裸露铁矿 pos=[148, 63, -292]",
-                missing_predicate="exposed_iron",
-                searched_volume="半径 64",
+                "附近无可用床 pos=[148, 63, -292]",
+                missing_predicate="bed",
+                searched_volume="半径 32",
                 wake_on="chunk_moved",
             ),
             state,
@@ -68,7 +68,7 @@ class ObjectiveContextTests(unittest.TestCase):
             ("prep_wood", "achieved", "none", 19.0, "完成起步砍树"),
             ("prep_wooden_pickaxe", "achieved", "none", 14.0, ""),
             ("mine_stone", "achieved", "none", 28.0, ""),
-            ("smelt_iron", "env_blocked", "env_blocked", 95.0, "死洞不可达 [140, 52, -280] entity_id=91"),
+            ("sleep_in_bed", "env_blocked", "env_blocked", 95.0, "附近无床 [140, 63, -280] entity_id=91"),
             ("upgrade_tools", "budget_exceeded", "timeout", 150.0, "工作台被保护区阻挡 pos=[148,63,-292]"),
         ]):
             planner.recent_objectives.append(
@@ -104,7 +104,7 @@ class ObjectiveContextTests(unittest.TestCase):
         self.assertNotIn("- mine_stone:", menu_part)
         # 2) 被挂起目标及唤醒条件
         self.assertIn("被挂起目标", rendered)
-        self.assertIn("smelt_iron", rendered)
+        self.assertIn("- sleep_in_bed:", menu_part)
         self.assertIn("唤醒=chunk_moved", rendered)
         # 3) 背包摘要
         self.assertIn("背包明细：", rendered)
