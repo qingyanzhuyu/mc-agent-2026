@@ -6,7 +6,6 @@
 
 1. **一套主循环同时跑比赛与压测**（`engine.py`）：
    - `wait_ready -> 刷新状态 -> 规划选技能 -> 单步执行 -> 死亡/断线/冷却自愈 -> 继续`。
-   - 技能正常返回后，主循环用启动时的背包计数和结束时的状态调用可选的 `verify_done(state, before_counts)`。返回失败原因就记入技能冷却和目标失败计数，并回喂规划器；同位冷却空转沿用现有三级升级。
    - 死亡重生后不冗余发送 `POST /posture`（规范 §4.11 服务端自动复位姿态）。
 2. **战略/战术两段式规划与实时状态派生**（`policy.py`、`strategy.py`、`strategy_async.py`、`context.py`）：
    - 重生后处于哪一阶段完全由规划层按刷新后的真实背包与环境实时推导，天然兼容 `keepInventory=true` 与 `keepInventory=false`。
@@ -15,7 +14,7 @@
    - 既有 `--llm`（技能级同步菜单选择）通过 `--strategy rule --llm` 兼容挂机控制台，`legacy` 直接走规则；`--strategy llm` 下技能级模型选择仅在战术层给不出技能时异步兜底。
    - 仅保留两种模式：`campaign`（比赛跑法）与 `focus`（单技能定向验收）。
 3. **低噪声预期核对与进度曲线**（`auditor.py`）：
-   - 记录主循环给出的后置验收结果（失败记 `postcondition_failed`），不重复验收。动作级仅用已有返回值做零额外 RTT 检查；姿态泄漏仅在**非死亡/非断线**结束时核对。
+   - 优先核对每个技能自己声明的 `verify_done(state, before_counts)`，动作级仅用已有返回值做零额外 RTT 检查；姿态泄漏仅在**非死亡/非断线**结束时核对。
    - 异常严格分流为 `bug`（代码/契约/安全缺陷）、`strategy`（卡死/连续震荡/战斗折损）与已知环境波动（单次 `Replan` 只计数不入榜）。
    - 记录 `progress_curve.jsonl`（服务端进度分 + 背包里程碑代理分随时间曲线），支持 `--baseline` 跨版本回归对比。
 4. **HTTP 层脱敏录制与确定性回放**（`tape.py`）：
