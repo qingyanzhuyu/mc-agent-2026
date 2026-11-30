@@ -146,9 +146,13 @@ def same_scout_recovery_area(pos, other) -> bool:
     return math.hypot(pos[0] - other[0], pos[2] - other[2]) <= 5.0 and abs(pos[1] - other[1]) <= 2.0
 
 
+def _is_repeated_scout_landing(pos) -> bool:
+    return sum(same_scout_recovery_area(pos, old) for old in RECENT_RECOVERY_LANDINGS) >= 2
+
+
 def _record_recovery_landing(arrived) -> bool:
     pt = (float(arrived[0]), float(arrived[1]), float(arrived[2]))
-    if sum(same_scout_recovery_area(pt, old) for old in RECENT_RECOVERY_LANDINGS) >= 2:
+    if _is_repeated_scout_landing(pt):
         return False
     RECENT_RECOVERY_LANDINGS.append(pt)
     return True
@@ -800,9 +804,53 @@ class ScoutIsland(Skill):
 
     def run(self, ex: "Executor", state: "State") -> Iterator[dict]:
         st, cur = _refresh_stance(ex, state)
-        scout_start_pos = list(cur)
+        surfaced = False
         dim, memo, r = _dim_of(st), memo_for(state), int(self.args["radius"])
-        underground = dim.removeprefix("minecraft:") == "overworld" and cur[1] < 58.0
+        if dim.removeprefix("minecraft:") == "overworld" and is_underground_in_mine(ex, state):
+            start_y = float(cur[1])
+            shaft = memo.get_mine_shaft(dimension=dim)
+            exit_y = None
+            if shaft and (math.dist(cur, shaft["entry"]) <= 96.0 or math.dist(cur, shaft["lowest_pos"]) <= 24.0):
+                exit_y = float(shaft["entry"][1])
+            try:
+                surfaced = yield from return_to_surface_from_mine(ex, state, target_y=exit_y)
+                st, cur = _refresh_stance(ex, state)
+                if not surfaced and st.get("alive", True):
+                    vc = _voxel_cache(state)
+                    if not vc.is_unreachable("scout_mine_recovery", cur, dimension=dim):
+                        blocked_at = list(cur)
+                        moved, cur = yield from _run_nav_recovery(ex, state, cur)
+                        st = state.st
+                        if moved and st.get("alive", True):
+                            surfaced = yield from return_to_surface_from_mine(ex, state, target_y=exit_y)
+                            st, cur = _refresh_stance(ex, state)
+                        elif not moved:
+                            vc.mark_unreachable("scout_mine_recovery", blocked_at, dimension=dim)
+            except EnvBlocked as err:
+                # 无已知井口的反复落坑，仍按离坑或背包变化唤醒，不因坑内挪步重派。
+                if (
+                    exit_y is None and err.missing_predicate == "mine_exit_pickaxe"
+                    and _is_repeated_scout_landing(state.pos)
+                ):
+                    err.wake_on = "pit_exit_or_inventory_changed"
+                raise
+            if not st.get("alive", True):
+                raise Replan("矿井返表途中角色死亡")
+            if not surfaced:
+                if float(cur[1]) - start_y >= 0.8:
+                    raise Replan("地下矿道已抬升但尚未返表，从新站位重新规划")
+                repeated_pit = exit_y is None and _is_repeated_scout_landing(cur)
+                raise EnvBlocked(
+                    "身处地下矿道，已知返程和近场脱困均未能返表，停止扫描安全陆地",
+                    missing_predicate="mine_exit_route",
+                    searched_volume="已知返程路点、有界向上阶梯与近场脱困",
+                    wake_on="pit_exit_or_inventory_changed" if repeated_pit else "cell_or_inventory_changed",
+                )
+            # 旧轨迹也可能误中露天凹坑；原地确认露天时仍允许普通凹坑脱困。
+            surfaced = float(cur[1]) >= start_y + 0.5
+
+        scout_start_pos = list(cur)
+        underground = not surfaced and dim.removeprefix("minecraft:") == "overworld" and cur[1] < 58.0
         stalled_exit = False
         if _is_valid_pos3(cur):
             memo.mark_grid_visited(cur, dimension=dim)
@@ -810,34 +858,6 @@ class ScoutIsland(Skill):
         memo.ingest_find_blocks(summary, dimension=dim, origin=st)
         hits = _scout_hits(summary)
         _record_scout_landmarks(memo, summary, hits, cur, dim)
-
-        # 若角色刚在探矿阶梯井底受阻，先分段沿阶梯退回井口地表再外迁。
-        if MINE_TRAILS and math.dist(cur, MINE_TRAILS[-1][-1]) <= 16.0 and MINE_TRAILS[-1][0][1] > cur[1] + 2.0:
-            trail = MINE_TRAILS[-1]
-            indices = list(range(len(trail) - 1, -1, -10)) + ([0] if (len(trail) - 1) % 10 != 0 else [])
-            trail_nav_failed = False
-            moved_trail = False
-            for idx in indices:
-                if idx == len(trail) - 1:
-                    continue
-                wp = list(trail[idx])
-                try:
-                    moved_up = _bounded_move_to(ex, wp, rng=2, timeout=30.0)
-                except Replan as e:
-                    code, _ = failure(e)
-                    if code not in NAV_FAIL_CODES:
-                        raise
-                    trail_nav_failed = True
-                    stalled_exit = code == "stalled"
-                    yield rec("move_to", pos=wp, fingerprints=hits, error_code=code)
-                    break
-                moved_trail = True
-                yield rec("move_to", moved_up, pos=wp, fingerprints=hits)
-            st, cur = _refresh_stance(ex, state)
-            if moved_trail and _is_valid_pos3(cur):
-                memo.mark_grid_visited(cur, dimension=dim)
-            if MINE_TRAILS and MINE_TRAILS[-1] is trail and (cur[1] >= trail[0][1] - 1.5 or (trail_nav_failed and cur[1] >= 62.0)):
-                MINE_TRAILS.pop()
 
         target_wood, cur_wood_dist = None, 0.0
         if total_logs(state) == 0:
@@ -870,6 +890,8 @@ class ScoutIsland(Skill):
                 continue
             if naked_on_surface and float(p[1]) < 54.0:
                 continue
+            if surfaced and float(p[1]) + 1.0 < scout_start_pos[1] - 2.0:
+                continue  # 刚返表，不选井口以下的矿道站位。
             if memo.is_near_void_edge(p, dimension=dim, margin=8.0):
                 continue
             dist = math.hypot(p[0] - cur[0], p[2] - cur[2])
@@ -1633,7 +1655,7 @@ class ScoutIsland(Skill):
             ))
 
         if not cands and not climb_cands:
-            if (yield from _try_water_escape()) or (yield from _try_canopy_descent()):
+            if (yield from _try_water_escape()) or surfaced or (yield from _try_canopy_descent()):
                 return
             if (yield from _try_underground_surface_escape()):
                 return
@@ -1690,7 +1712,7 @@ class ScoutIsland(Skill):
                 st, cur = _refresh_stance(ex, state)
                 if code == "stalled" and (yield from _try_water_escape()):
                     return
-                if code == "stalled" and not attempted_recovery:
+                if code == "stalled" and not attempted_recovery and not surfaced:
                     attempted_recovery = True
                     if (yield from _recover_with_guard(dest)):
                         return
@@ -1711,7 +1733,8 @@ class ScoutIsland(Skill):
                 memo.mark_grid_visited(arrived, dimension=dim)
             return
 
-        if (yield from _try_water_escape()) or (yield from _try_canopy_descent()):
+        # 外迁失败时保留已确认的地表站位，不再走凹坑脱困。
+        if (yield from _try_water_escape()) or surfaced or (yield from _try_canopy_descent()):
             return
         if attempts == 0 and (yield from _try_underground_surface_escape()):
             return
