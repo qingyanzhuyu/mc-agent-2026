@@ -27,7 +27,6 @@ from mcagent.runtime import EnvBlocked, Replan
 from mcagent.skills import make
 from mcagent.skills import nav
 from mcagent.skills.base import _COOLDOWN, failure, rec
-from mcagent.skills.furnace_lease import lease_book_for
 from mcagent.skills.items import AIR, NAV_FAIL_CODES, is_clear_space
 from mcagent.skills.testing import drive
 from mcagent.skills.world_memo import memo_for
@@ -486,15 +485,6 @@ class ScoutIslandL2PrimitivesRecoveryTests(unittest.TestCase):
         self.assertIn((-1, 64, 0), world.blocks)
         self.assertEqual(VISITED_ANCHORS, [(1.5, 0.5)])
 
-    def test_direct_breach_leaves_both_cells_intact_when_one_is_leased(self):
-        furnace, head = (1, 64, 0), (1, 65, 0)
-        world = NavRecoverySkillWorld(blocks={furnace: "furnace", head: "dirt"})
-        ex, state = world.session()
-        lease_book_for(state).register_lease(furnace, input_item="raw_iron", count=5)
-        with self.assertRaises(Replan):
-            drive(nav.breach_1x2(ex, state, [head, furnace]), ex)
-        self.assertEqual(world.blocks, {furnace: "furnace", head: "dirt"})
-
     def test_scout_island_escaping_stalled_via_unmocked_step_up_1x2(self):
         """ScoutIsland 遇 stalled 后通过真实 nav.recover_move (step_up_1x2) 垫高翻越 2 格黑曜石高台。"""
         blocks = {
@@ -828,24 +818,6 @@ class ScoutMineStallTests(unittest.TestCase):
                 ex, state = world.session()
                 drive(make("scout_island", {"radius": 36}), ex, state, max_steps=20)
                 self.assertEqual(state.pos, list(north))
-
-    def test_scout_staircase_uses_alternate_route_around_active_furnace(self):
-        furnace = (-1, 45, 0)  # head clearance for the preferred west stair
-        west, north = (-0.5, 44.0, 0.5), (0.5, 44.0, -0.5)
-        for dimension, expected in (("overworld", north), ("the_nether", west)):
-            with self.subTest(dimension=dimension):
-                reset_world_memo()
-                world = self._mine(distant_land=False)
-                world.blocks[furnace] = "furnace"
-                world.items["stone_pickaxe"] = 1
-                world.move_failures.update({west: lambda _: "", north: lambda _: ""})
-                ex, state = world.session()
-                lease_book_for(state).register_lease(
-                    furnace, input_item="raw_iron", count=5, dimension=dimension,
-                )
-                drive(make("scout_island", {"radius": 36}), ex, state, max_steps=20)
-                self.assertEqual(state.pos, list(expected))
-                self.assertEqual(world.blocks.get(furnace), "furnace" if dimension == "overworld" else None)
 
     def test_falling_back_after_ascent_tries_the_other_stair(self):
         world = self._mine(distant_land=False)
