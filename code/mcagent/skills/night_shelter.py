@@ -19,6 +19,7 @@ from ..client import ApiError
 from ..runtime import EnvBlocked, Replan
 from .base import Param, Skill, failure, rec
 from .camp_plan import COOKED_FOOD_ORDER, EDIBLE_FOODS, is_protected_cell, record_protected_cell, state_dim, state_snap
+from .combat_eval import evaluate_combat_power
 from .encounter import pillar_up
 from .items import AIR, PASSABLE_COVER, PLACEABLE_BLOCKS, bare, best_pickaxe, is_clear_space, is_safe_solid_floor
 from .nav import PLACE_REACH, block_overlaps_player
@@ -31,6 +32,12 @@ if TYPE_CHECKING:
     from ..runtime import Executor, State
 
 _CARDINAL_DIRS: tuple[tuple[int, int], ...] = ((1, 0), (-1, 0), (0, 1), (0, -1))
+_DAWN_SAFE_HOSTILE_DIST = 12.0
+_DAWN_UNDEAD_TRACK_DIST = 18
+_DAWN_REROUTE_DIST = 16
+_DAWN_WAIT_LIMIT_S = 25.0
+_DAWN_UNDEAD = ("zombie", "skeleton", "drowned", "stray")
+_DAWN_APPROACH_THREATS = frozenset((*_DAWN_UNDEAD, "spider", "cave_spider"))
 
 _FLUIDS: frozenset[str] = frozenset({
     "water", "lava", "flowing_water", "flowing_lava", "bubble_column",
@@ -229,6 +236,54 @@ def _hostile_dist(hostile: Mapping[str, Any], player_pos: Any) -> Optional[float
     return None
 
 
+def _dawn_hostiles(ex: "Executor", radius: int, types: Sequence[str]) -> Sequence[Mapping[str, Any]]:
+    try:
+        return ex.client.get_entities(radius=radius, types=types).get("entities") or ()
+    except ApiError:
+        return ()
+
+
+def _dawn_should_wait(ex: "Executor", st: Mapping[str, Any]) -> bool:
+    hostile = st.get("nearest_hostile")
+    dist = _hostile_dist(hostile, st.get("pos")) if isinstance(hostile, Mapping) else None
+    if dist is None:
+        return False
+    if dist < _DAWN_SAFE_HOSTILE_DIST:
+        return True
+    tod = st.get("time_of_day")
+    return (
+        dist < _DAWN_UNDEAD_TRACK_DIST and _is_finite_num(tod) and 23500.0 <= tod % 24000.0 < 23900.0
+        and (bare(hostile.get("name")) in _DAWN_UNDEAD or any(
+            (mob_dist := _hostile_dist(mob, st.get("pos"))) is not None and mob_dist < _DAWN_UNDEAD_TRACK_DIST
+            for mob in _dawn_hostiles(ex, _DAWN_UNDEAD_TRACK_DIST, _DAWN_UNDEAD)
+        ))
+    )
+
+
+def _dawn_exit_threat(
+    ex: "Executor", st: Mapping[str, Any], *, locate: bool = False,
+) -> tuple[Mapping[str, Any], bool]:
+    hostile = st.get("nearest_hostile")
+    if not isinstance(hostile, Mapping):
+        return {}, False
+    dist = _hostile_dist(hostile, st.get("pos"))
+    if dist is None or dist > _DAWN_REROUTE_DIST:
+        return {}, False
+    # A surviving undead may be shaded or out of the sun; don't assume it will burn.
+    arm = dist < _DAWN_SAFE_HOSTILE_DIST or bare(hostile.get("name")) in _DAWN_APPROACH_THREATS
+    need_pos = locate and hostile.get("pos") is None
+    if need_pos or not arm:
+        # /status §3.1 reports id/name/dist; /get_entities §3.5 adds coordinates and other mobs.
+        for entity in _dawn_hostiles(ex, _DAWN_REROUTE_DIST, ("hostile",)):
+            if need_pos and entity.get("id") == hostile.get("id"):
+                hostile = entity
+                need_pos = False
+            arm = arm or bare(entity.get("name")) in _DAWN_APPROACH_THREATS
+            if arm and not need_pos:
+                break
+    return hostile, arm
+
+
 def is_night_shelter_window(st: Mapping[str, Any]) -> bool:
     """主世界避险窗口 12600–23500；缺时间戳时回退到 is_day。"""
     if not isinstance(st, Mapping):
@@ -286,16 +341,17 @@ def shelter_hazard(state: "State", st: Mapping[str, Any]) -> bool:
     return source in ("inwall", "suffocation", "fallingblock", "fallinganvil")
 
 
-def should_open_shelter(state: "State", st: Mapping[str, Any]) -> bool:
-    if shelter_hazard(state, st):
-        return True
-    if state.in_safe_mode or is_night_shelter_window(st):
-        return False
+def _dawn_reached(st: Mapping[str, Any]) -> bool:
     tod = st.get("time_of_day")
     if not _is_finite_num(tod):
         return st.get("is_day") is True
-    # 破晓时近怪尚未散去，保持现有至多十秒的缓冲。
-    return not (23500.0 < float(tod) % 24000.0 < 23700.0) or hostile_clear(st, 4.0)
+    tod_mod = tod % 24000.0
+    return tod_mod >= 23500.0 or not is_night_shelter_window(st)
+
+
+def should_open_shelter(state: "State", st: Mapping[str, Any]) -> bool:
+    """派发出窖技能；黎明敌怪净空由技能在封口内轮询。"""
+    return shelter_hazard(state, st) or (not state.in_safe_mode and _dawn_reached(st))
 
 
 def _shelter_precondition_reason(state: "State") -> str:
@@ -445,24 +501,47 @@ def _can_clear_exit_column(
     top: int,
     *,
     has_pick: bool,
-) -> Optional[bool]:
-    """检查出口列净空与顶上流体/落沙，返回 `needs_pick` 或 None。"""
+) -> bool:
+    """检查出口列净空与顶上流体/落沙。"""
     above = snap.get((x, top + 1, z))
     if _is_hazard_above(above):
-        return None
-    needs_pick = False
+        return False
     for y in range(bottom, top + 1):
-        c = (x, y, z)
-        blk = snap.get(c)
+        cell = (x, y, z)
+        blk = snap.get(cell)
         if is_clear_space(blk):
             continue
-        if is_protected_cell(c) or (y == top and not _block_name(above)):
+        if (is_protected_cell(cell) or (y == top and not _block_name(above))
+                or not _can_dig_cell(blk, has_pick=has_pick)[0]):
+            return False
+    return True
+
+
+def _stair_exit_y(
+    snap: Mapping[tuple[int, int, int], dict],
+    fx: int, fy: int, fz: int, dx: int, dz: int,
+    *, depth: int, has_pick: bool,
+) -> Optional[int]:
+    for step in range(1, depth + 1):
+        x, z = fx + step * dx, fz + step * dz
+        y = fy - depth + step
+        if step == depth and not _is_solid_non_fluid(snap.get((x, y - 1, z))):
+            y -= 1  # 地表比入口低一格
+        if not _is_solid_non_fluid(snap.get((x, y - 1, z))):
             return None
-        ok, np = _can_dig_cell(blk, has_pick=has_pick)
-        if not ok:
+        top = fy + 1 if step == 1 else y + 1  # 第一跳需要额外净空。
+        if not _can_clear_exit_column(snap, x, z, y, top, has_pick=has_pick):
             return None
-        needs_pick = needs_pick or np
-    return needs_pick
+    return y
+
+
+def _stair_route(
+    fx: int, fy: int, fz: int, dx: int, dz: int, *, depth: int, exit_y: int,
+) -> tuple[tuple[int, int, int], ...]:
+    return tuple(
+        (fx + step * dx, exit_y if step == depth else fy - depth + step, fz + step * dz)
+        for step in range(1, depth + 1)
+    )
 
 
 def _plan_dig3_fill1(
@@ -508,31 +587,13 @@ def _plan_dig3_fill1(
     if not has_ref_support:
         return None
 
-    np0 = _can_clear_exit_column(snap, fx, fz, fy, fy + 1, has_pick=has_pick)
-    if np0 is None:
+    if not _can_clear_exit_column(snap, fx, fz, fy, fy + 1, has_pick=has_pick):
         return None
 
     # 检查至少存在一个可挖出地表阶梯出口方向
     for edx, edz in _CARDINAL_DIRS:
-        if not _is_solid_non_fluid(snap.get((fx + edx, fy - 3, fz + edz))):
-            continue
-        np1 = _can_clear_exit_column(snap, fx + edx, fz + edz, fy - 2, fy + 1, has_pick=has_pick)
-        if np1 is None:
-            continue
-        if not _is_solid_non_fluid(snap.get((fx + 2 * edx, fy - 2, fz + 2 * edz))):
-            continue
-        np2 = _can_clear_exit_column(snap, fx + 2 * edx, fz + 2 * edz, fy - 1, fy, has_pick=has_pick)
-        if np2 is None:
-            continue
-        if _is_solid_non_fluid(snap.get((fx + 3 * edx, fy - 1, fz + 3 * edz))):
-            s3_y = fy
-            np3 = _can_clear_exit_column(snap, fx + 3 * edx, fz + 3 * edz, fy, fy + 1, has_pick=has_pick)
-        elif _is_solid_non_fluid(snap.get((fx + 3 * edx, fy - 2, fz + 3 * edz))):
-            s3_y = fy - 1
-            np3 = _can_clear_exit_column(snap, fx + 3 * edx, fz + 3 * edz, fy - 1, fy, has_pick=has_pick)
-        else:
-            continue
-        if np3 is None:
+        exit_y = _stair_exit_y(snap, fx, fy, fz, edx, edz, depth=3, has_pick=has_pick)
+        if exit_y is None:
             continue
         return {
             "mode": "dig3_fill1",
@@ -540,8 +601,7 @@ def _plan_dig3_fill1(
             "cap_cell": d1,
             "stand_y": fy - 3,
             "exit_dir": (edx, edz),
-            "step3_y": s3_y,
-            "exit_needs_pick": bool(np0 or np1 or np2 or np3),
+            "exit_y": exit_y,
         }
     return None
 
@@ -563,8 +623,7 @@ def _plan_dig2_anchor_fill1(
         return None
     if not _is_solid_non_fluid(snap.get(floor)):
         return None
-    np0 = _can_clear_exit_column(snap, fx, fz, fy + 1, fy + 1, has_pick=has_pick)
-    if np0 is None:
+    if not _can_clear_exit_column(snap, fx, fz, fy + 1, fy + 1, has_pick=has_pick):
         return None
 
     guaranteed_drops = 0
@@ -604,20 +663,8 @@ def _plan_dig2_anchor_fill1(
         # 优先选择与锚点不同的方向作为天亮出坑阶梯
         ordered_exits = [d for d in _CARDINAL_DIRS if d != (adx, adz)] + [(adx, adz)]
         for edx, edz in ordered_exits:
-            if not _is_solid_non_fluid(snap.get((fx + edx, fy - 2, fz + edz))):
-                continue
-            np1 = _can_clear_exit_column(snap, fx + edx, fz + edz, fy - 1, fy + 1, has_pick=has_pick)
-            if np1 is None:
-                continue
-            if _is_solid_non_fluid(snap.get((fx + 2 * edx, fy - 1, fz + 2 * edz))):
-                s2_y = fy
-                np2 = _can_clear_exit_column(snap, fx + 2 * edx, fz + 2 * edz, fy, fy + 1, has_pick=has_pick)
-            elif _is_solid_non_fluid(snap.get((fx + 2 * edx, fy - 2, fz + 2 * edz))):
-                s2_y = fy - 1
-                np2 = _can_clear_exit_column(snap, fx + 2 * edx, fz + 2 * edz, fy - 1, fy, has_pick=has_pick)
-            else:
-                continue
-            if np2 is None:
+            exit_y = _stair_exit_y(snap, fx, fy, fz, edx, edz, depth=2, has_pick=has_pick)
+            if exit_y is None:
                 continue
             return {
                 "mode": "dig2_anchor_fill1",
@@ -626,8 +673,7 @@ def _plan_dig2_anchor_fill1(
                 "cap_cell": cap,
                 "stand_y": fy - 2,
                 "exit_dir": (edx, edz),
-                "step2_y": s2_y,
-                "exit_needs_pick": bool(np0 or np1 or np2),
+                "exit_y": exit_y,
             }
     return None
 
@@ -882,12 +928,13 @@ class NightShelter(Skill):
     def _move_stair(ex: "Executor", pos: list[float]):
         yield rec("move_to", ex.move_to(pos=pos, rng=0.6, timeout=8.0, retries=0, stop_on=("death",)), pos=pos)
 
-    def _wait_inside(self, ex: "Executor", state: "State") -> str:
+    def _wait_inside(self, ex: "Executor", state: "State"):
         from .shelter_work import shelter_work_candidates
         from .registry import make
 
         deadline = time.monotonic() + self.args["max_wait_s"]
         interval = self.args["poll_interval_s"]
+        dawn_deadline: Optional[float] = None
         while True:
             st = state.refresh_status(ex.client, max_age_s=min(1.0, interval * 0.5))
             if st.get("alive") is False:
@@ -895,38 +942,122 @@ class NightShelter(Skill):
             info = shelter_at_stance(state, st)
             if info is None:
                 raise Replan("未确认角色仍在避难站位")
-            if should_open_shelter(state, st):
-                return "exit"
+            if shelter_hazard(state, st):
+                return "emergency"
+            dawn = not state.in_safe_mode and _dawn_reached(st)
+            wake_deadline = deadline
+            if dawn:
+                if not _dawn_should_wait(ex, st):
+                    return "exit"
+                now = time.monotonic()
+                if dawn_deadline is None:
+                    dawn_deadline = now + _DAWN_WAIT_LIMIT_S
+                wake_deadline = min(deadline, dawn_deadline)
+                if now >= wake_deadline:
+                    return "exit"
             hp, food = float(st.get("health", 20.0)), float(st.get("food", 20.0))
             if (food < 18.0 or (hp < 18.0 and food < 20.0)) and (item := _pick_edible_food(state)):
                 yield rec("use_item", ex.use_item(item, stop_on=("death",)), item=item)
                 state.refresh_inventory(ex.client)
                 continue
 
-            if (is_night_shelter_window(st) and state.is_in_sealed_shelter()
+            if (not dawn and is_night_shelter_window(st) and state.is_in_sealed_shelter()
                     and safe_for_night_work(state, st, clear_dist=5.0)):
                 for name, args in shelter_work_candidates(state, info):
                     skill = make(name, args)
                     if not skill.is_cooling() and not skill.blocked(state) and skill.can_start(state):
                         return "stay"
-            remaining = deadline - time.monotonic()
+            remaining = wake_deadline - time.monotonic()
             if remaining <= 0:
-                return "stay"
+                return "exit" if dawn else "stay"
             if interval > 0:
                 time.sleep(min(interval, remaining))
             yield rec("shelter_wait", {"mode": info["kind"], "tod": st.get("time_of_day"), "hp": hp})
 
-    def _exit_shelter(self, ex: "Executor", state: "State", info: Mapping[str, Any]):
+    def _safer_stair_exit(
+        self, ex: "Executor", state: "State", info: Mapping[str, Any], st: Mapping[str, Any],
+        hostile: Mapping[str, Any],
+    ) -> tuple[tuple[int, int, int], ...]:
+        route, plan = info["exit_cells"], info["exit_plan"]
+        pos = hostile.get("pos")
+        if not (isinstance(pos, (list, tuple)) and len(pos) == 3 and all(_is_finite_num(v) for v in pos)):
+            return route
+        px, _, pz = feet_pos(st)
+        hx, hz = pos[0] - px, pos[2] - pz
+
+        def projection(direction: tuple[int, int]) -> float:
+            return direction[0] * hx + direction[1] * hz
+
+        original_projection = projection(plan["exit_dir"])
+        if original_projection <= 0:
+            return route
+        fx, fy, fz = info["entrance"]
+        stand_y = plan["stand_y"]
+        depth = fy - stand_y
+        state.refresh_inventory(ex.client)
+        has_pick = best_pickaxe(state) is not None
+        vc = voxel_cache_for(state)
+        for dx, dz in sorted(_CARDINAL_DIRS, key=projection):
+            if projection((dx, dz)) >= original_projection:
+                break
+            cells = [
+                (fx + step * dx, y, fz + step * dz)
+                for step in range(1, depth + 1)
+                for y in range(stand_y + step - (2 if step == depth else 1),
+                               fy + 3 if step == 1 else stand_y + step + 3)
+            ]
+            snap = vc.get_blocks_batch(ex.client, cells, dimension=info["dim"], force=True)
+            if not _is_solid_stable(snap.get((fx + dx, stand_y, fz + dz))) or any(
+                not _block_name(snap.get(cell)) for cell in cells
+            ):
+                continue
+            exit_y = _stair_exit_y(snap, fx, fy, fz, dx, dz, depth=depth, has_pick=has_pick)
+            if exit_y is not None:
+                return _stair_route(fx, fy, fz, dx, dz, depth=depth, exit_y=exit_y)
+        return route
+
+    def _arm_dawn_exit(self, ex: "Executor", state: "State", st: Mapping[str, Any]):
+        state.refresh_inventory(ex.client)
+        power = evaluate_combat_power(state, ())
+        weapon = power.best_weapon or power.fallback_weapon
+        if power.has_shield and bare((st.get("offhand") or {}).get("name")) != "shield":
+            yield rec("equip", ex.equip("shield", slot="off-hand", stop_on=("death",)), item="shield", slot="off-hand")
+        if weapon and bare((st.get("held") or {}).get("name")) != weapon:
+            yield rec("equip", ex.equip(weapon, slot="hand", stop_on=("death",)), item=weapon, slot="hand")
+
+    def _guard_surface_exit(self, ex: "Executor", state: "State", armed: bool):
+        st = state.refresh_status(ex.client, max_age_s=0)
+        armed = armed or _dawn_exit_threat(ex, st)[1]
+        if armed:
+            yield from self._arm_dawn_exit(ex, state, st)
+        return armed
+
+    def _exit_shelter(self, ex: "Executor", state: "State", info: Mapping[str, Any], *, prepare: bool):
         dim, plan = info["dim"], info["exit_plan"]
         fx, fy, fz = info["entrance"]
         here, route = block_cell(state.pos), info["exit_cells"]
         if here == route[-1]:
             return
         mode = plan["mode"]
+        opening = info.get("opening")
+        armed = False
+        if prepare:
+            st = state.refresh_status(ex.client, max_age_s=0)
+            locate = not opening and mode != "alcove"
+            hostile, armed = _dawn_exit_threat(ex, st, locate=locate)
+            if locate and hostile:
+                route = self._safer_stair_exit(ex, state, info, st, hostile)
+            if armed:
+                yield from self._arm_dawn_exit(ex, state, st)
+        if not opening:
+            # Commit the actual route before digging so a new skill can resume it after interruption.
+            state.set_sealed_shelter({**info, "exit_cells": route, "opening": True, "dawn_exit": prepare})
         if mode == "alcove":
             c1_0, c1_1 = plan["seal_cells"]
             yield from self._dig_if_solid(ex, state, c1_1, dim=dim)
             yield from self._dig_if_solid(ex, state, c1_0, dim=dim)
+            if prepare:
+                yield from self._guard_surface_exit(ex, state, armed)
             exit_pt = [fx + 0.5, float(fy), fz + 0.5]
             yield rec("move_to", ex.move_to(pos=exit_pt, rng=0.5, timeout=8.0, retries=0, stop_on=("death",)), pos=exit_pt)
             return
@@ -934,9 +1065,16 @@ class NightShelter(Skill):
         if here not in route:
             yield from self._exit_first_stair(ex, state, plan, fx, fy, fz, route[0], dim=dim)
         start = route.index(here) + 1 if here in route else 1
-        for x, y, z in route[start:]:
+        for i in range(start, len(route)):
+            x, y, z = route[i]
+            guard_surface = prepare and i == len(route) - 1
+            if guard_surface:
+                armed = yield from self._guard_surface_exit(ex, state, armed)
             yield from self._dig_if_solid(ex, state, (x, y + 1, z), dim=dim)
             yield from self._dig_if_solid(ex, state, (x, y, z), dim=dim)
+            if guard_surface:
+                # If a hard block needed the pickaxe, restore the weapon before surfacing.
+                yield from self._guard_surface_exit(ex, state, armed)
             yield from self._move_stair(ex, [x + 0.5, float(y), z + 0.5])
 
     def _exit_first_stair(self, ex, state, plan, fx, fy, fz, first, *, dim):
@@ -973,8 +1111,7 @@ class NightShelter(Skill):
             exit_digs = ()
         else:
             dx, dz = plan["exit_dir"]
-            heights = (fy - 2, fy - 1, plan["step3_y"]) if mode == "dig3_fill1" else (fy - 1, plan["step2_y"])
-            route = tuple((fx + i * dx, y, fz + i * dz) for i, y in enumerate(heights, 1))
+            route = _stair_route(fx, fy, fz, dx, dz, depth=fy - plan["stand_y"], exit_y=plan["exit_y"])
             nx, step_y, nz = route[0]
             exit_digs = (
                 *((x, y + dy, z) for x, y, z in route for dy in (0, 1)),
@@ -1117,9 +1254,9 @@ class NightShelter(Skill):
         if outcome == "dead":
             state.set_sealed_shelter(None)
             return
-        if outcome == "exit":
-            state.set_sealed_shelter({**info, "opening": True})
-            yield from self._exit_shelter(ex, state, info)
+        if outcome in ("exit", "emergency"):
+            prepare = info["dawn_exit"] if info.get("opening") else outcome == "exit"
+            yield from self._exit_shelter(ex, state, info, prepare=prepare)
             state.set_sealed_shelter(None)
         self._completed_safely = True
 

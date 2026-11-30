@@ -4,6 +4,7 @@ from __future__ import annotations
 import time
 import unittest
 from typing import Any
+from unittest.mock import patch
 
 from mcagent.client import ApiError, Client, Config
 from mcagent.loop.engine import _roadside_structure_blocks
@@ -38,6 +39,7 @@ class _ShelterGridWorld(GridWorld):
         self._tod_idx = 0
         self.batch_calls: int = 0
         self.batch_total_cells: int = 0
+        self.hostiles: list[dict[str, Any]] = []
 
     def status(self, timeout: float = 10) -> dict:
         if self._tod_idx < len(self._tod_seq):
@@ -46,8 +48,30 @@ class _ShelterGridWorld(GridWorld):
         else:
             tod = self._tod_seq[-1]
         self.st["time_of_day"] = tod
-        self.st["is_day"] = not (13000 <= tod % 24000 <= 23000)
+        self.st["is_day"] = tod % 24000 < 12000
         return super().status(timeout=timeout)
+
+    def set_dawn(self, tod: int, *mobs: tuple[str, float]) -> None:
+        self._tod_seq = [tod]
+        self._tod_idx = 0
+        self.hostiles = [
+            {"id": i, "name": name, "dist": abs(dx), "pos": [self.st["pos"][0] + dx, 64.0, 0.5]}
+            for i, (name, dx) in enumerate(mobs, 1)
+        ]
+        self.st["nearest_hostile"] = (
+            {k: self.hostiles[0][k] for k in ("id", "name", "dist")} if self.hostiles else None
+        )
+
+    def get_entities(self, radius=32, types=None) -> dict:
+        return {"entities": [
+            mob for mob in self.hostiles
+            if mob["dist"] <= radius and (not types or "hostile" in types or mob["name"] in types)
+        ]}
+
+    def equip(self, item, slot="hand", *, stop_on=None) -> dict:
+        res = super().equip(item, slot, stop_on=stop_on)
+        self.st["offhand" if slot == "off-hand" else "held"] = {"name": item}
+        return res
 
     def get_block(self, pos, *, use_cache=True) -> dict:
         return super().get_block(pos)
@@ -279,10 +303,15 @@ class NightShelterSkillTests(unittest.TestCase):
 
         planner = RulePlanner(min_verified="offline")
         self.assertEqual(planner.choose(state).skill.name, "mine_stone")
-        w._tod_seq = [23600]
+        w.set_dawn(23550, ("zombie", 6.0))
         state.refresh_status(w, max_age_s=0)
         leave = planner.choose(state).skill
         self.assertIsInstance(leave, NightShelter)
+        with patch("mcagent.skills.night_shelter.time.sleep"):
+            self._assert_waits_sealed(w, ex, state, leave)
+        w.set_dawn(23920)
+        # The default wait interval caches status briefly; publish the new dawn sample.
+        state.refresh_status(w, max_age_s=0)
         steps = drive(leave, ex, state)
         self.assertNotIn("place", [step["op"] for step in steps])
         self.assertNotIn(seal, w.blocks)
@@ -441,6 +470,103 @@ class NightShelterSkillTests(unittest.TestCase):
         place_steps = [s for s in steps if s["op"] == "place"]
         self.assertEqual(len(place_steps), 2, "dig2_anchor_fill1 should place anchor + cap")
         self.assertEqual(sk.verify_done(state), "")
+
+    def _seal_flat_shelter(self, *, ground="dirt", items=None):
+        w = _ShelterGridWorld(blocks=_flat_terrain(y3_block=ground), items=items, tod_seq=[18000])
+        ex, state = w.session()
+        sk = NightShelter(max_wait_s=60, poll_interval_s=0.0)
+        for _ in range(10):
+            self.assertFalse(sk.step(ex, state))
+            if state.get_sealed_shelter():
+                return w, ex, state, sk
+        self.fail("night_shelter did not seal the pit")
+
+    def _assert_waits_sealed(self, w, ex, state, sk) -> None:
+        self.assertFalse(sk.step(ex, state))
+        self.assertEqual(sk.last["op"], "shelter_wait")
+        self.assertTrue(state.is_in_sealed_shelter())
+        self.assertNotEqual(w.get_block(state.get_sealed_shelter()["cap"])["name"], "air")
+
+    def test_dawn_waits_for_close_zombie_even_after_burn_window(self) -> None:
+        w, ex, state, sk = self._seal_flat_shelter()
+        for tod in (23550, 23900):
+            w.set_dawn(tod, ("zombie", 6.0))
+            self._assert_waits_sealed(w, ex, state, sk)
+
+        w.set_dawn(23920)
+        drive(sk, ex, state)
+        self.assertEqual(w.st["pos"], [3.5, 64.0, 0.5])
+        self.assertIsNone(state.get_sealed_shelter())
+
+    def test_dawn_tracks_zombie_at_g142_distance_even_behind_closer_creeper(self) -> None:
+        w, ex, state, sk = self._seal_flat_shelter(items={"shield": 1, "iron_sword": 1})
+        w.set_dawn(23501, ("zombie", 14.5))
+        self._assert_waits_sealed(w, ex, state, sk)
+        w.set_dawn(23890, ("creeper", 13.0), ("zombie", 14.5))
+        self._assert_waits_sealed(w, ex, state, sk)
+
+        w.set_dawn(23920, ("zombie", 14.5))
+        steps = drive(sk, ex, state)
+        self.assertEqual([s["op"] for s in steps[:3]], ["equip", "equip", "dig"])
+        self.assertEqual(w.st["offhand"]["name"], "shield")
+        self.assertEqual(w.st["held"]["name"], "iron_sword")
+        self.assertEqual(w.st["pos"], [-2.5, 64.0, 0.5])
+
+    def test_dawn_timeout_arms_before_cap_and_reroutes_both_depths(self) -> None:
+        for ground, dx, expected_x in (("dirt", 6.0, -2.5), ("stone", -6.0, 2.5)):
+            with self.subTest(ground=ground), patch("mcagent.skills.night_shelter.time") as clock:
+                clock.monotonic.return_value = 100.0
+                gear = {"shield": 1, "wooden_sword": 1, "iron_sword": 1}
+                w, ex, state, sk = self._seal_flat_shelter(ground=ground, items=gear)
+                cap = state.get_sealed_shelter()["cap"]
+                w.set_dawn(23550, ("creeper", dx))
+                self._assert_waits_sealed(w, ex, state, sk)
+                clock.monotonic.return_value = 124.9
+                self._assert_waits_sealed(w, ex, state, sk)
+                clock.monotonic.return_value = 125.0
+                steps = drive(sk, ex, state)
+
+                self.assertEqual([(s["item"], s["slot"]) for s in steps[:2]],
+                                 [("shield", "off-hand"), ("iron_sword", "hand")])
+                self.assertEqual((steps[2]["op"], steps[2]["pos"]), ("dig", cap))
+                self.assertEqual(w.st["pos"], [expected_x, 64.0, 0.5])
+
+    def test_dawn_reroute_rejects_lava_at_opposite_exit(self) -> None:
+        w, ex, state, sk = self._seal_flat_shelter()
+        w.blocks[(-3, 65, 0)] = "lava"
+        w.set_dawn(23920, ("creeper", 13.0))
+        drive(sk, ex, state)
+        x, y, z = w.st["pos"]
+        self.assertEqual((x, y, abs(z - 0.5)), (0.5, 64.0, 3.0))
+        self.assertEqual(w.blocks[(-3, 65, 0)], "lava")
+
+    def test_dawn_reroute_resumes_from_the_alternate_stair(self) -> None:
+        w, ex, state, sk = self._seal_flat_shelter()
+        w.set_dawn(23920, ("creeper", 13.0))
+        for _ in range(10):
+            self.assertFalse(sk.step(ex, state))
+            if sk.last["op"] == "move_to":
+                break
+        self.assertEqual(w.st["pos"], [-0.5, 62.0, 0.5])
+        sk.abort()
+        w.set_dawn(23940)
+        drive(NightShelter(poll_interval_s=0), ex, state)
+        self.assertEqual(w.st["pos"], [-2.5, 64.0, 0.5])
+        self.assertIsNone(state.get_sealed_shelter())
+
+    def test_spider_approaching_during_exit_triggers_gear_before_surface_dig(self) -> None:
+        w, ex, state, sk = self._seal_flat_shelter(items={"shield": 1, "stone_sword": 1})
+        w.blocks[(3, 64, 0)] = "dirt"
+        w.set_dawn(23920)
+        self.assertFalse(sk.step(ex, state))
+        self.assertEqual(sk.last["op"], "dig")  # Already committed to this stair.
+        w.set_dawn(23940, ("spider", 13.6))
+
+        steps = drive(sk, ex, state)
+        breakout = next(i for i, s in enumerate(steps) if s["op"] == "dig" and s["pos"] == [3, 64, 0])
+        self.assertEqual([(s["item"], s["slot"]) for s in steps[:breakout] if s["op"] == "equip"],
+                         [("shield", "off-hand"), ("stone_sword", "hand")])
+        self.assertEqual(w.st["pos"], [3.5, 64.0, 0.5])
 
     def test_stair_first_move_recovers_with_pillar_after_clearing_both_ceilings(self) -> None:
         for shallow, error in ((True, "stalled_early"), (False, "path_not_found")):
