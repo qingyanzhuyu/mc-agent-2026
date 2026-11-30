@@ -384,10 +384,6 @@ class VoxelCacheTests(unittest.TestCase):
 
     def test_water_plug_invalidates_fluid_radius_before_yielding(self):
         class World(GridWorld):
-            def get_block(self, pos):
-                self.reads.append(tuple(pos))
-                return super().get_block(pos)
-
             def place(self, *args, **kwargs):
                 try:
                     return super().place(*args, **kwargs)
@@ -397,7 +393,6 @@ class VoxelCacheTests(unittest.TestCase):
         target, flooded, far = (1, 63, 0), (3, 63, 0), (4, 63, 0)
         world = World(blocks={target: "water", (1, 62, 0): "stone", flooded: "water"},
                       items={"cobblestone": 1})
-        world.reads = []
         ex, state = world.session()
         for pos in (target, flooded, far):
             observe_block(ex, pos)
@@ -405,12 +400,12 @@ class VoxelCacheTests(unittest.TestCase):
         def flow():
             for step in plug_or_detour_water(ex, state, (0, 64, 0), (1, 0)):
                 # Model a fluid update at radius two. The watchpoint outside that radius stays cached.
-                world.reads.clear()
                 world.blocks.pop(flooded)
                 self.assertEqual(observe_block(ex, target)["name"], "cobblestone")
                 self.assertEqual(observe_block(ex, flooded)["name"], "air")
+                self.assertEqual(voxel_cache_for(state).stats()["hits"], 0)
                 self.assertEqual(observe_block(ex, far)["name"], "air")
-                self.assertEqual(world.reads, [target, flooded])
+                self.assertEqual(voxel_cache_for(state).stats()["hits"], 1)
                 yield step
 
         self.assertEqual(len(drive(flow(), ex)), 1)

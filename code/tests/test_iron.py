@@ -17,8 +17,6 @@ from mcagent.skills import base as skill_base
 from mcagent.skills.iron import SmeltIron, reset_iron_memo
 from mcagent.skills.iron_gear import CraftIronGear
 from mcagent.skills.iron_lava import FillLavaBucket
-from mcagent.skills.mine_shaft import column_has_water, horizontal_step, safe_horizontal_cell
-from mcagent.skills.mining import MineStepUnsafe, mine_step, safe_mine_column
 from mcagent.skills.scripted_world import ScriptedWorld
 from mcagent.skills.testing import GridWorld, drive
 
@@ -105,89 +103,6 @@ class ProspectingWorld(IronWorld):
         result["blocks"] = [b for b in result["blocks"]
                             if self.exposed_after.get(tuple(b["pos"])) not in self.blocks]
         return result
-
-
-class MineObservationTests(unittest.TestCase):
-    class CountingWorld(IronWorld):
-        def __init__(self, **kwargs):
-            super().__init__(**kwargs)
-            self.reads = []
-
-        def get_block(self, pos):
-            self.reads.append(tuple(pos))
-            return super().get_block(pos)
-
-        def get_blocks_batch(self, positions, **kwargs):
-            return {tuple(pos): self.get_block(pos) for pos in positions}
-
-    def test_stair_and_water_probes_share_observations_only_within_one_dimension(self):
-        column = (1, 63, 0)
-        world = self.CountingWorld(blocks={column: "air", (1, 62, 0): "stone"})
-        ex, state = world.session()
-        self.assertTrue(safe_mine_column(ex, column))
-        world.reads.clear()
-        self.assertFalse(column_has_water(ex, column))
-        self.assertEqual(world.reads, [])
-
-        world.st["dimension"] = "the_nether"
-        world.blocks[column] = "water"
-        state.refresh_status(ex.client, max_age_s=0)
-        self.assertTrue(column_has_water(ex, column))
-        self.assertIn(column, world.reads)
-        self.assertFalse(safe_mine_column(ex, column))
-
-    def test_adjacent_shaft_steps_reuse_unchanged_cells_after_local_dig(self):
-        world = self.CountingWorld(blocks={(1, 64, 0): "stone"})
-        ex, state = world.session()
-        self.assertTrue(safe_horizontal_cell(ex, (1, 64, 0)))
-        self.assertIn((2, 65, 0), world.reads)
-        steps = drive(horizontal_step(ex, state, (1, 64, 0), avoid_caves=False, plug_caves=False), ex)
-        self.assertEqual([s["op"] for s in steps if s["op"] != "equip"], ["dig", "move_to"])
-        world.reads.clear()
-        self.assertTrue(safe_horizontal_cell(ex, (2, 64, 0)))
-        self.assertNotIn((2, 65, 0), world.reads)
-        self.assertIn((3, 65, 0), world.reads)
-
-    def test_batched_stair_rechecks_support_after_a_cut(self):
-        world = self.CountingWorld(blocks={(1, y, 0): "stone" for y in range(62, 66)})
-        ex, state = world.session()
-
-        def flow():
-            for step in mine_step(ex, state, (1, 63, 0), plug_caves=False):
-                if step["op"] == "dig":
-                    world.blocks.pop((1, 62, 0), None)
-                yield step
-
-        with self.assertRaisesRegex(MineStepUnsafe, "保留支撑"):
-            drive(flow(), ex)
-        self.assertEqual(ex.acts.count("dig"), 1)
-        self.assertNotIn("move_to", ex.acts)
-
-    def test_horizontal_step_rechecks_support_after_a_cut(self):
-        world = self.CountingWorld(blocks={(1, 64, 0): "stone", (1, 65, 0): "stone"})
-        ex, state = world.session()
-
-        def flow():
-            for step in horizontal_step(ex, state, (1, 64, 0), avoid_caves=False, plug_caves=False):
-                if step["op"] == "dig":
-                    world.blocks.pop((1, 63, 0), None)
-                yield step
-
-        with self.assertRaisesRegex(MineStepUnsafe, "承重"):
-            drive(flow(), ex)
-        self.assertEqual(ex.acts.count("dig"), 1)
-        self.assertNotIn("move_to", ex.acts)
-
-    def test_furnace_placement_reuses_shaft_observations(self):
-        world = self.CountingWorld()
-        ex, state = world.session()
-        for x, z in ((1, 0), (-1, 0), (0, 1), (0, -1)):
-            self.assertTrue(safe_horizontal_cell(ex, (x, 64, z)))
-        world.reads.clear()
-        steps = drive(SmeltIron()._furnace(ex, state), ex)
-        self.assertEqual(steps[0]["pos"], [1, 64, 0])
-        self.assertEqual(world.blocks[(1, 64, 0)], "furnace")
-        self.assertEqual(world.reads, [(1, 64, 0)])  # Only the post-place confirmation.
 
 
 class SmeltIronTests(unittest.TestCase):

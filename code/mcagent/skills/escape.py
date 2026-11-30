@@ -8,9 +8,8 @@ from __future__ import annotations
 import math
 import time
 from collections import deque
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from contextlib import closing
-from itertools import groupby, islice
 from typing import TYPE_CHECKING, Any, Callable, Generator, Optional
 
 from ..client import ApiError
@@ -48,10 +47,6 @@ _SHORE_OFFSETS: tuple[tuple[int, int], ...] = tuple(
         key=lambda d: (max(abs(d[0]), abs(d[1])), d[0] * d[0] + d[1] * d[1]),
     )
 )
-_FLEE_DIRECTIONS = tuple(
-    (math.cos(i * math.pi / 6.0), math.sin(i * math.pi / 6.0)) for i in range(12)
-)
-_WATER_DIRECTION_PENALTY = 22.0
 
 
 def _is_preemption(err: BaseException) -> bool:
@@ -251,54 +246,6 @@ def _find_soft_overhang(ex: "Executor", st: dict, cache: Any, dim: str, tried_di
     return None
 
 
-def _shore_columns(max_radius: int) -> Iterator[tuple[int, int, int]]:
-    for dx, dz in _SHORE_OFFSETS:
-        ring = max(abs(dx), abs(dz))
-        if ring > max_radius:
-            break
-        yield ring, dx, dz
-
-
-def _standable_shores(ex: "Executor", cache: Any, dim: str, cells: list[Cell]) -> Iterator[Cell]:
-    # Each uncached cell is an RPC. Only clear, dry bodies warrant floor/head reads.
-    blocks = cache.get_blocks_batch(ex.client, cells, dimension=dim, require_snapshot=True)
-    candidates = []
-    missing: dict[Cell, None] = {}
-    for cell in cells:
-        body = blocks.get(cell)
-        if _is_water_cell(body) or not is_clear_space(body):
-            continue
-        x, y, z = cell
-        floor, head = (x, y - 1, z), (x, y + 1, z)
-        if floor in blocks and not is_safe_solid_floor(blocks[floor]):
-            continue
-        if head in blocks and (not is_clear_space(blocks[head]) or _is_water_cell(blocks[head])):
-            continue
-        candidates.append((cell, floor, head))
-        if floor not in blocks:
-            missing[floor] = None
-        if head not in blocks:
-            missing[head] = None
-    if missing:
-        blocks.update(cache.get_blocks_batch(ex.client, list(missing), dimension=dim, require_snapshot=True))
-    for cell, floor, head in candidates:
-        above = blocks.get(head)
-        if is_safe_solid_floor(blocks.get(floor)) and is_clear_space(above) and not _is_water_cell(above):
-            yield cell
-
-
-def _find_shore_in_ring(
-    ex: "Executor", cache: Any, dim: str, fy: int,
-    columns: Sequence[tuple[int, int]], tried_shores: set[Cell],
-) -> Optional[Cell]:
-    # Check directly climbable heights first; only then look for a two-block ledge.
-    for heights in ((0, 1, -1), (2,)):
-        cells = [(x, fy + dy, z) for x, z in columns for dy in heights if (x, fy + dy, z) not in tried_shores]
-        if cells and (shore := next(_standable_shores(ex, cache, dim, cells), None)) is not None:
-            return shore
-    return None
-
-
 def _find_dry_shore(
     ex: "Executor",
     st: dict,
@@ -313,11 +260,30 @@ def _find_dry_shore(
     if not pos or len(pos) < 3:
         return None
     fx, fy, fz = block_cell(pos)
-    cols = islice(_shore_columns(max_radius), max(0, max_cols))
-    for _, ring_cols in groupby(cols, key=lambda col: col[0]):
-        columns = [(fx + dx, fz + dz) for _, dx, dz in ring_cols]
-        if (shore := _find_shore_in_ring(ex, cache, dim, fy, columns, tried_shores)) is not None:
-            return shore
+    cols: list[tuple[int, int, int]] = []
+    for dx, dz in _SHORE_OFFSETS:
+        ring = max(abs(dx), abs(dz))
+        if ring > max_radius or len(cols) >= max_cols:
+            break
+        cols.append((ring, fx + dx, fz + dz))
+    _prefetch_cells(
+        ex, cache,
+        [(sx, fy + ky, sz) for ring, sx, sz in cols if ring <= 3 for ky in (-2, -1, 0, 1, 2, 3)],
+        dim,
+    )
+    outer_prefetched = False
+    for ring, sx, sz in cols:
+        if ring > 3 and not outer_prefetched:
+            _prefetch_cells(
+                ex, cache,
+                [(sx2, fy + ky, sz2) for r2, sx2, sz2 in cols if r2 > 3 for ky in (-2, -1, 0, 1, 2, 3)],
+                dim,
+            )
+            outer_prefetched = True
+        for dy in (0, 1, 2, -1):
+            cand = (sx, fy + dy, sz)
+            if cand not in tried_shores and _is_dry_standable(cache, ex.client, cand, dim):
+                return cand
     return None
 
 
@@ -1047,34 +1013,67 @@ def _find_safe_dry_shore_away(
     max_radius: int = 4,
     max_cols: int = 48,
 ) -> Optional[Cell]:
-    """Find the best dry shore in the first viable ring after filtering threat exposure."""
+    """水中脱险时优先寻找近处远离敌怪（不贴近苦力怕/近怪）的实心干岸格；几何先筛 + 环层早停 + 列预算上限防止 900+ 次 get_block 阻塞。"""
     pos = _valid_vec3(st.get("pos"))
     if pos is None:
         return None
-    px, _, pz = pos
-    fx, fy, fz = block_cell(pos)
+    px, py, pz = pos
+    fx, fy, fz = block_cell([px, py, pz])
+    safe_cols: list[tuple[int, int, int, float, float]] = []
+    for dx, dz in _SHORE_OFFSETS:
+        ring = max(abs(dx), abs(dz))
+        if ring > max_radius:
+            break
+        sx, sz = fx + dx, fz + dz
+        cx, cz = sx + 0.5, sz + 0.5
+        # 先纯算几何威胁净空（0 HTTP 开销），直接淘汰朝向苦力怕/近怪方向的所有列
+        safe = True
+        min_clearance = 18.0
+        for hx, hz, name, d0, _ in threats:
+            d_cand = math.hypot(cx - hx, cz - hz)
+            if name == "creeper" and d_cand < max(6.5, min(d0, 8.0)):
+                safe = False
+                break
+            if d0 < 9.0 and d_cand < max(4.5, d0 - 0.5):
+                safe = False
+                break
+            min_clearance = min(min_clearance, d_cand)
+        if not safe:
+            continue
+        if len(safe_cols) >= max_cols:
+            break
+        safe_cols.append((ring, sx, sz, min_clearance, math.hypot(cx - px, cz - pz)))
 
-    def safe_columns() -> Iterator[tuple[int, int, int, float]]:
-        for ring, dx, dz in _shore_columns(max_radius):
-            sx, sz = fx + dx, fz + dz
-            cx, cz = sx + 0.5, sz + 0.5
-            min_clearance = 18.0
-            for hx, hz, name, d0, _ in threats:
-                d_cand = math.hypot(cx - hx, cz - hz)
-                if name == "creeper" and d_cand < max(6.5, min(d0, 8.0)):
-                    break
-                if d0 < 9.0 and d_cand < max(4.5, d0 - 0.5):
-                    break
-                min_clearance = min(min_clearance, d_cand)
-            else:
-                yield ring, sx, sz, min_clearance - 0.85 * math.hypot(cx - px, cz - pz)
-
-    cols = islice(safe_columns(), max(0, max_cols))
-    for _, ring_cols in groupby(cols, key=lambda col: col[0]):
-        columns = [(x, z) for _, x, z, _ in sorted(ring_cols, key=lambda col: -col[3])]
-        if (shore := _find_shore_in_ring(ex, cache, dim, fy, columns, tried_shores)) is not None:
-            return shore
-    return None
+    _prefetch_cells(
+        ex, cache,
+        [(sx, fy + ky, sz) for ring, sx, sz, _, _ in safe_cols if ring <= 3 for ky in (-2, -1, 0, 1, 2, 3)],
+        dim,
+    )
+    best: Optional[tuple[float, Cell]] = None
+    best_climbable_ring: Optional[int] = None
+    outer_prefetched = False
+    for ring, sx, sz, min_clearance, d_self in safe_cols:
+        # 一旦当前内环已经找到可直接一步登岸（dy <= 1）的安全干岸，完成该环即提前退出，绝不继续外扩扫图
+        if best_climbable_ring is not None and ring > best_climbable_ring:
+            break
+        if ring > 3 and not outer_prefetched:
+            _prefetch_cells(
+                ex, cache,
+                [(sx2, fy + ky, sz2) for r2, sx2, sz2, _, _ in safe_cols if r2 > 3 for ky in (-2, -1, 0, 1, 2, 3)],
+                dim,
+            )
+            outer_prefetched = True
+        for dy in (0, 1, 2, -1):
+            cand = (sx, fy + dy, sz)
+            if cand in tried_shores or not _is_dry_standable(cache, ex.client, cand, dim):
+                continue
+            score = min_clearance - 0.85 * d_self - (6.0 if dy >= 2 else 0.0)
+            if best is None or score > best[0]:
+                best = (score, cand)
+            if dy <= 1 and best_climbable_ring is None:
+                best_climbable_ring = ring
+            break
+    return best[1] if best is not None else None
 
 
 def _resolve_flee_vector(
@@ -1129,25 +1128,28 @@ def _resolve_flee_vector(
     def _eval_dir(c: tuple[float, float]) -> float:
         sc = _score_escape_dir(px, pz, c[0], c[1], threats, attacker_id, in_water=in_water)
         if avoid_water and _path_enters_water(ex, px, py, pz, c[0], c[1], cache, dim, probes=water_probes):
-            sc -= _WATER_DIRECTION_PENALTY
+            sc -= 22.0
         return sc
 
     if len(threats) == 1:
         hx, hz, _, d, _ = threats[0]
         if d >= 1e-6:
             ux0, uz0 = (px - hx) / d, (pz - hz) / d
-            if not avoid_water or not _path_enters_water(ex, px, py, pz, ux0, uz0, cache, dim, probes=water_probes):
+            if avoid_water:
+                _prefetch_cells(
+                    ex, cache, _water_probe_cells(px, py, pz, [(ux0, uz0)], probes=water_probes), dim,
+                )
+            if not (avoid_water and _path_enters_water(ex, px, py, pz, ux0, uz0, cache, dim, probes=water_probes)):
                 return ux0, uz0, nearest_pos
-            wet_score = _score_escape_dir(px, pz, ux0, uz0, threats, attacker_id, in_water=in_water) - _WATER_DIRECTION_PENALTY
-            # Against one threat, the geometric score decreases with deviation from directly away.
-            for cx, cz in sorted(_FLEE_DIRECTIONS, key=lambda c: -(ux0 * c[0] + uz0 * c[1])):
-                if (cx - ux0) ** 2 + (cz - uz0) ** 2 < 1e-12:
-                    continue
-                if _score_escape_dir(px, pz, cx, cz, threats, attacker_id, in_water=in_water) <= wet_score:
-                    break
-                if not _path_enters_water(ex, px, py, pz, cx, cz, cache, dim, probes=water_probes):
-                    return cx, cz, nearest_pos
-            return ux0, uz0, nearest_pos
+            candidates: list[tuple[float, float]] = [(ux0, uz0)] + [
+                (math.cos(i * math.pi / 6.0), math.sin(i * math.pi / 6.0)) for i in range(12)
+            ]
+            if avoid_water:
+                _prefetch_cells(
+                    ex, cache, _water_probe_cells(px, py, pz, candidates, probes=water_probes), dim,
+                )
+            best_dir = max(candidates, key=_eval_dir)
+            return best_dir[0], best_dir[1], nearest_pos
     elif len(threats) >= 2:
         rx, rz = 0.0, 0.0
         for hx, hz, name, d, eid in threats:
@@ -1160,7 +1162,9 @@ def _resolve_flee_vector(
             w = mult / max(0.5, d * d)
             rx += ((px - hx) / d) * w
             rz += ((pz - hz) / d) * w
-        candidates = list(_FLEE_DIRECTIONS)
+        candidates = [
+            (math.cos(i * math.pi / 6.0), math.sin(i * math.pi / 6.0)) for i in range(12)
+        ]
         if (rnorm := math.hypot(rx, rz)) >= 1e-6:
             candidates.insert(0, (rx / rnorm, rz / rnorm))
         if not avoid_water:

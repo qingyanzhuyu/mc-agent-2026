@@ -37,7 +37,7 @@ from .sightline import (
     API_DIG_EYE_REACH, DIG_EYE_REACH, STATION_EYE_REACH, block_cell, can_reach_block, eye_to_block_dist,
 )
 from .survival_food import inventory_food_restore
-from .voxel_cache import has_batch_get_blocks, voxel_cache_for
+from .voxel_cache import client_get_blocks_batch, has_batch_get_blocks, voxel_cache_for
 from .windows import window_amount, window_section, window_view
 from .workstations import find_known_station, reclaim_field_station
 from .world_memo import memo_for
@@ -1126,11 +1126,6 @@ class SmeltIron(Skill):
         valid_stations = stations_for_item(item)
         dim = str((state.st or {}).get("dimension") or "overworld")
         book = lease_book_for(state)
-        vc = voxel_cache_for(state)
-        blocks = {}
-
-        def observed_block(pos):
-            return blocks.get(tuple(pos)) or vc.get_block(ex.client, pos, dimension=dim, require_snapshot=True)
 
         def leased_for_iron(pos):
             lease = book.get_lease(pos, dimension=dim)
@@ -1140,10 +1135,10 @@ class SmeltIron(Skill):
         found = ex.client.find_blocks(types=list(valid_stations), radius=16, limit=8).get("blocks") or []
         valid_pos_list = [b.get("pos") for b in found if isinstance(b.get("pos"), list) and len(b.get("pos")) == 3]
         if len(valid_pos_list) > 1 and has_batch_get_blocks(ex.client):
-            blocks = vc.get_blocks_batch(ex.client, valid_pos_list, dimension=dim, require_snapshot=True)
+            client_get_blocks_batch(ex.client, valid_pos_list)
         observed: list[tuple[str, list]] = []
         for pos in valid_pos_list:
-            block_name = bare(observed_block(pos).get("name"))
+            block_name = bare(ex.client.get_block(pos).get("name"))
             if block_name in valid_stations and not leased_for_iron(pos):
                 observed.append((block_name, pos))
         if observed:
@@ -1178,23 +1173,24 @@ class SmeltIron(Skill):
         valid_supports = SOLID_SUPPORT | {f"{w}_planks" for w in WOODS}
         # 先查平层与高一格台阶（可在下行阶梯转身放炉），只清理落点的地表覆盖物。
         if has_batch_get_blocks(ex.client):
-            blocks = vc.get_blocks_batch(
+            client_get_blocks_batch(
                 ex.client,
-                [(x + dx, y + k, z + dz)
-                 for dx, dz in ((1, 0), (-1, 0), (0, 1), (0, -1)) for k in (-1, 0, 1, 2)],
-                dimension=dim, require_snapshot=True,
+                [
+                    [x + dx, y + dy + k, z + dz]
+                    for dy in (0, 1) for dx, dz in ((1, 0), (-1, 0), (0, 1), (0, -1)) for k in (-1, 0, 1)
+                ],
             )
         for dy in (0, 1):
             py = y + dy
             for dx, dz in ((1, 0), (-1, 0), (0, 1), (0, -1)):
                 pos = [x + dx, py, z + dz]
-                support = bare(observed_block([pos[0], py - 1, pos[2]]).get("name"))
+                support = bare(ex.client.get_block([pos[0], py - 1, pos[2]]).get("name"))
                 if support not in valid_supports:
                     continue
-                block = observed_block(pos)
+                block = ex.client.get_block(pos)
                 if not is_placement_space(block):
                     continue
-                if bare(observed_block([pos[0], py + 1, pos[2]]).get("name")) not in AIR:
+                if bare(ex.client.get_block([pos[0], py + 1, pos[2]]).get("name")) not in AIR:
                     continue
                 if bare(block.get("name")) not in AIR:
                     yield from clear_placement_cover(ex, state, pos, st)
@@ -1207,13 +1203,21 @@ class SmeltIron(Skill):
                 return pos
         # 地下狭窄矿井兜底：若四向皆为安全实心岩壁且有石级镐，侧向凿出 1x2 壁龛放炉。
         if best_pickaxe(state) in STONE_OR_BETTER_PICKS:
+            if has_batch_get_blocks(ex.client):
+                client_get_blocks_batch(
+                    ex.client,
+                    [
+                        [x + dx, y + k, z + dz]
+                        for dx, dz in ((1, 0), (-1, 0), (0, 1), (0, -1)) for k in (-1, 0, 1, 2)
+                    ],
+                )
             for dx, dz in ((1, 0), (-1, 0), (0, 1), (0, -1)):
                 pos = [x + dx, y, z + dz]
-                if bare(observed_block([pos[0], y - 1, pos[2]]).get("name")) not in SOLID_SUPPORT:
+                if bare(ex.client.get_block([pos[0], y - 1, pos[2]]).get("name")) not in SOLID_SUPPORT:
                     continue
-                if bare(observed_block([pos[0], y + 2, pos[2]]).get("name")) not in SOLID_SUPPORT:
+                if bare(ex.client.get_block([pos[0], y + 2, pos[2]]).get("name")) not in SOLID_SUPPORT:
                     continue
-                if not all(bare(observed_block([pos[0], y + k, pos[2]]).get("name")) in AIR | SOLID_SUPPORT
+                if not all(bare(ex.client.get_block([pos[0], y + k, pos[2]]).get("name")) in AIR | SOLID_SUPPORT
                            for k in (0, 1)):
                     continue
                 for k in (1, 0):

@@ -102,8 +102,6 @@ assert [s["op"] for s in steps] == ["equip", "dig"]
 
 方块观察与视线共用按 `State` 和维度隔离的 `VoxelCache`，不以 RTT 为启用条件。矿井挖放只有在 `Client` 世代和动作计数能归因到单次动作时才做局部失效：目标格、疑似坠落纵列及已知流体邻域。无法归因时丢弃旧缓存。`find_blocks` 结果不是完整的 `/get_block` 快照；需要完整属性或复核新涌入的流体时，分别要求完整快照或强制复读。
 
-矿道、回程及熔炉选址的批读复用会话体素缓存；无显式 `State` 的原语从 `Executor.state` 取会话与维度。下行和水平掘进在开凿、入步前仍强制复核。逃生逐环先探身体格，再补查可站候选的承重与头部净空；单威胁只有在主方向遇水时才探测替代方向。客户端批读仍是并发单格 `/get_block`，不是服务端批量接口（[v1.3.21 §3.4](../../../docs/99-原始记录/api-spec-v1.3.21.md#34-查询单个方块)）。
-
 | 模块及签名 | 前置、返回与后验 | 失败 | 端点、规范与待实测 |
 |---|---|---|---|
 | `sightline.eye_pos(source, *, sneaking=None)`、`block_center(pos)`、`eye_to_block_dist(source, block_pos, ...)`、`eye_to_aabb_dist(source, block_pos, ...)`、`eye_to_point_dist(source, target_point, ...)`、`voxel_line_cells(start, end)`、`ray_clear_to_point(...)`、`can_see_block(ex, source, block_pos, ...)`、`can_reach_block(ex, source, block_pos, *, reach=DIG_EYE_REACH, ...)` | 统一将 `/status.pos` 脚底坐标换算为站立/潜行眼睛坐标（`EYE_HEIGHT_STANDING=1.62`、`EYE_HEIGHT_SNEAKING=1.27`），将整数角点换算为方块中心 `(bx+0.5, by+0.5, bz+0.5)`；导出触达常量 `DIG_EYE_REACH=4.5`、`API_DIG_EYE_REACH=5.0`、`STATION_EYE_REACH=3.5`、`ENTITY_EYE_REACH=4.0`，并提供两段式零请求眼距粗筛 + 3D 体素视线遮挡复核（单次调用内缓存 `get_block`，拦截对角双石夹缝） | R 坐标缺失、布尔值或非有限数。`not_loaded` / `not_ready` 视为不可穿透；上送其余 `ApiError` | 纯计算或 `/get_block` §3.1、§3.3–3.4、§4.2、§8 1.3.10 ①。不发阻塞动作 |
