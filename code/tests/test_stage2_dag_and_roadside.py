@@ -63,6 +63,9 @@ class _MockRoadsideWorld:
     def wait_ready(self, timeout=120):
         return self.status()
 
+    def get_block(self, pos, *, use_cache=True):
+        return {"name": "grass_block"}
+
     def status(self):
         return {
             "ready": True,
@@ -98,6 +101,9 @@ class _NoScanClient:
 
     def wait_ready(self, timeout=120):
         return self.status()
+
+    def get_block(self, pos, *, use_cache=True):
+        return {"name": "grass_block"}
 
     def status(self):
         return {

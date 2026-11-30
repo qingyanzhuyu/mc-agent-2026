@@ -14,7 +14,6 @@ from typing import Any, Optional
 from ..client import ApiError
 from ..runtime import Executor, Replan, State
 from .base import failure
-from .field import _fresh_block
 from .furnace import load_furnace
 from .items import bare
 from .recipes import craft_recipe
@@ -325,6 +324,9 @@ def checked_smelting_station(
     ex: Executor, state: State, pos: Sequence[float], *, dimension: str | None = None,
 ) -> Generator[None, None, None]:
     """Verify the block before opening, and prune it if it disappears before the open."""
+    # field imports reach -> nav, which queries this module's lease book.
+    from .field import _fresh_block
+
     dim = _norm_dim(state.st.get("dimension"))
     if dimension is not None and dim != _norm_dim(dimension):
         raise Replan(f"熔炼工作站 {pos} 不在当前维度")
