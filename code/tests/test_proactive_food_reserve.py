@@ -102,7 +102,6 @@ class TestProactiveFoodReserve(unittest.TestCase):
 
     def test_policy_proactive_food_floor_14_and_single_raw_meat_cooking(self):
         rp = RulePlanner(min_verified="offline")
-        rp.completed_advancements.add("minecraft:story/smelt_iron")
         # 1) restore=12 (cooked_mutton x2 = 12 < 14) with stone_sword -> triggers daytime gather_food
         st_12 = State(RuntimeConfig())
         st_12.set_status({"pos": [0.5, 64.0, 0.5], "dimension": "overworld", "ready": True, "alive": True, "health": 20.0, "food": 20.0, "is_day": True, "nearest_hostile": None})

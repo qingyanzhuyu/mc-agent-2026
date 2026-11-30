@@ -1,4 +1,4 @@
-"""地表补粮：白天狩猎、烹煮与就地采食。"""
+"""地表食物补给技能：白天狩猎、烤肉熟化与干草块/甜浆果兜底。"""
 from __future__ import annotations
 
 import math
@@ -9,7 +9,7 @@ from ..client import ApiError
 from ..runtime import EnvBlocked, Replan
 from .base import Param, Skill, failure, rec
 from .field import _drop_name, _standable_cell, collect_drops, place_block, scan_blocks, scan_entities
-from .food_forage import collect_fallen_apples, forage_surface_stride, harvest_shore_kelp
+from .food_forage import forage_surface_stride
 from .furnace import collect_furnace, load_furnace
 from .furnace_lease import (
     LOG_TO_PLANK_FUEL, SMELTING_STATIONS, FurnaceLease, best_fuel_for, collect_leased, ensure_plank_fuel,
@@ -20,7 +20,7 @@ from .recipes import RECIPES, craft_recipe
 from .registry import register
 from .sightline import (
     DIG_EYE_REACH, ENTITY_EYE_REACH, STATION_EYE_REACH,
-    block_cell, can_reach_block, eye_to_block_dist, eye_to_point_dist, feet_pos, point3,
+    block_cell, can_reach_block, eye_to_block_dist, eye_to_point_dist, point3,
 )
 from .survival import _approach, _cell, _neighbors, _on_ground, _stand_for
 from .voxel_cache import voxel_cache_for
@@ -41,7 +41,6 @@ COOKED_FOODS: frozenset[str] = frozenset({
     "cooked_beef", "cooked_porkchop", "cooked_mutton", "cooked_chicken", "cooked_salmon",
     "cooked_cod", "cooked_rabbit", "bread", "baked_potato", "golden_carrot", "pumpkin_pie",
     "golden_apple", "enchanted_golden_apple", "mushroom_stew", "beetroot_soup", "rabbit_stew", "apple",
-    "dried_kelp",
 })
 RAW_MEAT_TO_COOKED: dict[str, str] = {
     "beef": "cooked_beef", "porkchop": "cooked_porkchop", "mutton": "cooked_mutton",
@@ -60,11 +59,8 @@ COOK_POLL_SLEEP_S: float = 1.5
 _MAX_MEMO_STATION_DIST: float = 32.0
 _MAX_FOOD_LEASE_DIST = 48.0
 _MAX_FOOD_LEASE_ELEVATION_DELTA = 18.0
-_HUNT_ATTACK_TIMEOUT_MS = 2500
+_HUNT_ATTACK_TIMEOUT_MS: int = 20000
 _HUNT_MAX_ROUNDS: int = 4
-_HUNT_MAX_HOPS = 2
-_HUNT_REACQUIRE_DIST = 3.5
-_HUNT_MELEE_RANGE = 3.2  # /attack 的站桩近战距离。
 TWO_DAY_FOOD_RESTORE: int = 32
 FOOD_RESERVE_LOW_WATER: int = 14
 MAX_HUNT_ANIMALS_PER_RUN: int = 3
@@ -128,18 +124,13 @@ def has_ready_food_lease(state) -> bool:
     """当前维度是否有到时、在回收范围内且未证实不可达的熟食租约。"""
     return next(_food_leases(state, ready_only=True), None) is not None
 
-def _has_cooking_fuel(state) -> bool:
-    return (
+def has_cookable_food(state) -> bool:
+    """检查当前是否持有生肉且有可用燃料（含可拆板的原木），或已有待取回熟食租约。"""
+    has_fuel = (
         best_fuel_for(state, 1, allow_lava_bucket=False) is not None
         or any(state.count(lg) >= 1 for lg in LOG_TO_PLANK_FUEL)
     )
-
-
-def has_cookable_food(state) -> bool:
-    """有可取回的熟食，或持有可烹煮的原料和燃料。"""
-    return has_ready_food_lease(state) or (
-        (raw_meat_count(state) > 0 or state.count("kelp") > 0) and _has_cooking_fuel(state)
-    )
+    return (raw_meat_count(state) > 0 and has_fuel) or has_ready_food_lease(state)
 
 def _is_night(st: dict) -> bool:
     tod = st.get("time_of_day")
@@ -256,14 +247,14 @@ def _take_output(ex, state, target: dict, win: str, item: str, count: int, view:
 @register
 class GatherFood(Skill):
     name = "gather_food"
-    description = "白天补粮至两天量(32点)或烹煮食物，足量后勿重复调用"
+    description = "白天补粮至两天量(32点)或烤熟生肉，足量后勿重复调用"
     params = {
         "target_restore": Param(int, "目标食物总回复量（32点≈两天）", default=TWO_DAY_FOOD_RESTORE, min=4, max=64),
-        "cook": Param(bool, "是否尽量烹煮原料", default=True),
-        "hunt": Param(bool, "不足时是否外出狩猎或采食（仅烹煮/取炉时设为False）", default=True),
+        "cook": Param(bool, "是否尽量烤熟生肉", default=True),
+        "hunt": Param(bool, "不足时是否外出狩猎或采食（仅烤肉/取炉时设为False）", default=True),
     }
     goal = "survival:gather_food"
-    verified = "offline"
+    verified = "live"
     cooldown_s = 15.0
 
     def __init__(self, **args):
@@ -333,17 +324,19 @@ class GatherFood(Skill):
             if got <= 0:
                 self._lease_pickup_failure = f"熟食熔炉 {lease.pos} 尚无可取成品"
 
-    def _cook_food(self, ex, state):
+    def _cook_raw_meat(self, ex, state):
         if not self.args["cook"]:
             return
         yield from self._collect_food_leases(ex, state)
-        raw_item = max(RAW_MEAT_TO_COOKED, key=state.count)
-        if not state.count(raw_item):
-            raw_item = "kelp"
-        raw_qty = state.count(raw_item)
-        if not raw_qty or not _has_cooking_fuel(state):
+        if raw_meat_count(state) <= 0:
             return
-        cooked_item = smelt_output_for(raw_item, RAW_MEAT_TO_COOKED.get(raw_item))
+        raw_item = max(RAW_MEAT_TO_COOKED, key=state.count)
+        raw_qty, cooked_item = state.count(raw_item), smelt_output_for(raw_item, RAW_MEAT_TO_COOKED[raw_item])
+        if (
+            best_fuel_for(state, 1, allow_lava_bucket=False) is None
+            and not any(state.count(lg) >= 1 for lg in LOG_TO_PLANK_FUEL)
+        ):
+            return
         dim, book = _state_dim(state.snapshot()), lease_book_for(state)
         newly_placed_furnaces: set[tuple[int, int, int]] = set()
         for _, pos in (yield from _find_or_place_stations(ex, state, "furnace", ("smoker", "furnace"), self.name, newly_placed=newly_placed_furnaces)):
@@ -420,7 +413,7 @@ class GatherFood(Skill):
                 )
             return
         if _is_night(state.refresh_status(ex.client, max_age_s=0)) and not self._made_progress(state):
-            raise EnvBlocked("附近未找到可用熔炉或烟熏炉以烹煮食物", missing_predicate="station_ready:furnace",
+            raise EnvBlocked("附近未找到可用熔炉或烟熏炉以烤熟生肉", missing_predicate="station_ready:furnace",
                              searched_volume="半径 16 格熔炉或烟熏炉", wake_on="chunk_moved")
 
     @staticmethod
@@ -430,7 +423,7 @@ class GatherFood(Skill):
             entities = ex.client.get_entities(radius=radius).get("entities") or []
         except ApiError as exc:
             if exc.code == "not_ready":
-                raise Replan("世界实体加载尚未就绪（not_ready），暂无法复查猎物") from exc
+                return (None, False)
             raise
         target = next((e for e in entities if e.get("id") == eid), None)
         if target is None or target.get("alive") is False:
@@ -447,42 +440,47 @@ class GatherFood(Skill):
             near_hostile = False
         return (target, near_hostile)
 
-    def _hunt_single_animal(self, ex, state, eid: int):
-        """追击只走观察到的静态坐标，单只动物共享两跳预算。"""
+    def _hunt_single_animal(self, ex, state, ent: dict):
+        """Chase and attack one passive animal until confirmed dead, lost, or hostile-blocked."""
         inv = _refresh_inv(ex, state)
         if (w := next((x for x in _WEAPONS if state.count(x) > 0), None)) and bare((inv.get("held") or {}).get("name")) != w:
             yield rec("equip", ex.equip(w, "hand"), item=w, slot="hand")
             _refresh_inv(ex, state)
-        hops = 0
-        ever_hit = False
-        for _ in range(_HUNT_MAX_ROUNDS):
-            previous_pos = None
-            while True:
-                fresh, near_hostile = self._observe_prey(ex, eid)
+        eid, cur_pos = ent["id"], list(ent["pos"])
+        killed, ever_hit = False, False
+        for round_idx in range(_HUNT_MAX_ROUNDS):
+            if round_idx > 0:
+                fresh, near_hostile = self._observe_prey(ex, eid, radius=48)
                 if fresh is None:
-                    return ever_hit
-                if near_hostile:
-                    return False
-                cur_pos = fresh["pos"]
-                st = state.refresh_status(ex.client, max_age_s=0)
-                if (eye_to_point_dist(st, cur_pos) <= ENTITY_EYE_REACH
-                        and math.dist(feet_pos(st), cur_pos) < _HUNT_MELEE_RANGE):
+                    killed = True
                     break
-                if hops >= _HUNT_MAX_HOPS or (
-                    previous_pos is not None and math.dist(previous_pos, cur_pos) <= _HUNT_REACQUIRE_DIST
-                ):
-                    return False
-                hops += 1
-                previous_pos = cur_pos
+                if near_hostile:
+                    break
+                cur_pos = list(fresh["pos"])
+            st = state.refresh_status(ex.client, max_age_s=0)
+            if eye_to_point_dist(st, cur_pos) > ENTITY_EYE_REACH:
                 if not (yield from _try_act(
-                    "move_to", lambda: ex.move_to(pos=cur_pos, rng=2, timeout=6.0, retries=0), pos=cur_pos,
+                    "move_to",
+                    lambda p=cur_pos: _move_bounded(ex, entity_id=eid, pos=p, rng=2, timeout=18.0),
+                    entity_id=eid, pos=cur_pos,
                 )):
-                    return False
+                    break
+                st = state.refresh_status(ex.client, max_age_s=0)
+                if eye_to_point_dist(st, cur_pos) > 16.0:
+                    fresh_after, near_hostile_after = self._observe_prey(ex, eid, radius=48)
+                    if fresh_after is None:
+                        killed = ever_hit
+                        break
+                    if near_hostile_after:
+                        break
+                    cur_pos = list(fresh_after["pos"])
+                    if eye_to_point_dist(st, cur_pos) > 16.0:
+                        break
             state.foraging_passive = True
             atk_res, atk_err = None, None
             try:
-                # §4.6：禁用服务端 GoalFollow，避免绕开两跳预算。
-                atk_res = ex.attack(eid, timeout_ms=_HUNT_ATTACK_TIMEOUT_MS, chase=False)
+                # 不设 max_hits 上限，遵循 §4.6 持续追击直至目标死亡或超时，并在未击杀时补追
+                atk_res = ex.attack(eid, timeout_ms=_HUNT_ATTACK_TIMEOUT_MS)
             except Replan as exc:
                 code = failure(exc)[0]
                 if code not in _SKIP_ERRS and code != "no_such_entity":
@@ -492,18 +490,25 @@ class GatherFood(Skill):
                 state.foraging_passive = False
             if atk_err is not None:
                 yield rec("attack", entity_id=eid, error_code=atk_err)
-                return atk_err == "no_such_entity" and ever_hit
+                if atk_err == "no_such_entity" and ever_hit:
+                    killed = True
+                break
             yield rec("attack", atk_res, entity_id=eid)
             hits = int(atk_res.get("hits") or 0) if isinstance(atk_res, dict) else 0
+            if hits > 0:
+                ever_hit = True
             if isinstance(atk_res, dict) and atk_res.get("killed") is True:
-                return True
+                killed = True
+                break
             if hits <= 0:
-                return False
-            ever_hit = True
-        fresh, _ = self._observe_prey(ex, eid)
-        return fresh is None
+                break
+            if round_idx == _HUNT_MAX_ROUNDS - 1:
+                fresh_end, _ = self._observe_prey(ex, eid, radius=48)
+                if fresh_end is None:
+                    killed = True
+        return killed
 
-    def _hunt_animals(self, ex, state, target_restore: int, attempted: set[int]):
+    def _hunt_animals(self, ex, state, target_restore: int):
         try:
             entities = ex.client.get_entities(radius=48).get("entities") or []
         except ApiError as exc:
@@ -528,11 +533,7 @@ class GatherFood(Skill):
         for ent in prey:
             if hunted >= MAX_HUNT_ANIMALS_PER_RUN or self._current_restore(state) >= target_restore:
                 break
-            eid = ent["id"]
-            if eid in attempted:
-                continue
-            attempted.add(eid)
-            killed = yield from self._hunt_single_animal(ex, state, eid)
+            killed = yield from self._hunt_single_animal(ex, state, ent)
             if not killed:
                 continue
             yield from _collect_visible_drops(ex, state, _HUNT_DROPS)
@@ -591,35 +592,25 @@ class GatherFood(Skill):
         self._before_effective = effective_food_restore(state)
         self._before_cooked, self._loaded_furnace = cooked_food_count(state), False
         self._lease_pickup_failure = ""
-        yield from self._cook_food(ex, state)
+        yield from self._cook_raw_meat(ex, state)
         if not self.args["hunt"]:
             if self._lease_pickup_failure and not self._made_progress(state):
                 raise Replan(self._lease_pickup_failure)
             return
         st, target_restore = state.refresh_status(ex.client, max_age_s=0), self.args["target_restore"]
         if not _is_night(st) and self._current_restore(state) < target_restore:
-            attempted: set[int] = set()
             for attempt in range(2):
-                hunted = yield from self._hunt_animals(ex, state, target_restore, attempted)
-                if hunted and raw_meat_count(state) > 0:
-                    yield from self._cook_food(ex, state)
+                hunted = yield from self._hunt_animals(ex, state, target_restore)
+                if self.args["cook"] and raw_meat_count(state) > 0:
+                    yield from self._cook_raw_meat(ex, state)
                 if self._current_restore(state) < target_restore and hunted == 0:
                     yield from self._gather_hay_and_berries(ex, state, target_restore)
-                    if not self._made_progress(state):
-                        yield from collect_fallen_apples(ex, state)
-                    if (not self._made_progress(state) and self.args["cook"]
-                            and not state.count("kelp") and _has_cooking_fuel(state)):
-                        yield from harvest_shore_kelp(ex, state)
-                        if state.count("kelp") > 0:
-                            yield from self._cook_food(ex, state)
                 if self._made_progress(state) or self._current_restore(state) >= target_restore:
                     break
                 if attempt == 0 and (yield from forage_surface_stride(ex, state)):
                     continue
-                raise EnvBlocked("附近未找到可获取的被动动物、干草块、甜浆果、落地苹果或可烹煮海带",
-                                 missing_predicate="food_source",
-                                 searched_volume="半径 48 格动物、32 格干草/浆果、8 格苹果、5 格海带",
-                                 wake_on="chunk_moved")
+                raise EnvBlocked("半径 48 内未找到被动动物、干草块或甜浆果丛", missing_predicate="food_source",
+                                 searched_volume="半径 48 格实体与半径 32 格方块", wake_on="chunk_moved")
 
     def verify_done(self, state, before_counts=None) -> str:
-        return "" if (self._current_restore(state) >= self.args["target_restore"] or self._made_progress(state)) else "补粮结束后食物回复量与熟食均未增加且未装炉"
+        return "" if (self._current_restore(state) >= self.args["target_restore"] or self._made_progress(state)) else "补粮结束后食物回复量与熟食均未增加且未装炉烤肉"

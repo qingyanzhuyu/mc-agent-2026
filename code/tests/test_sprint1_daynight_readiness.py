@@ -548,8 +548,8 @@ class TestSurvivalPolicyLayer(unittest.TestCase):
         _reset_globals()
 
     def test_food_reserve_gate_conditions(self) -> None:
-        # After first iron, restock a low reserve even at full hunger.
-        st_sword = _make_state(items={"stone_sword": 1, "iron_ingot": 1}, is_day=True)
+        # 1) Daytime + effective_food_restore < 14 + stone_sword=1 -> gather_food(target_restore=32, cook=True, hunt=True)
+        st_sword = _make_state(items={"stone_sword": 1}, is_day=True)
         dec = self.planner.choose_survival_or_safe_mode(st_sword)
         self.assertIsNotNone(dec)
         self.assertIsNotNone(dec.skill)
@@ -558,10 +558,10 @@ class TestSurvivalPolicyLayer(unittest.TestCase):
         self.assertEqual(dec.skill.args.get("cook"), True)
         self.assertEqual(dec.skill.args.get("hunt"), True)
 
-        # Before first iron, hunger or injury can still trigger gathering without a sword.
+        # 2) Daytime + food_restore < 10 + empty bag + food=16 (and also hp=16) -> gather_food
         for st_low in (
-            _make_state(items={}, food=14, health=20.0, is_day=True),
-            _make_state(items={}, food=20, health=15.5, is_day=True),
+            _make_state(items={}, food=16, health=20.0, is_day=True),
+            _make_state(items={}, food=20, health=16.0, is_day=True),
         ):
             dec_low = self.planner.choose_survival_or_safe_mode(st_low)
             self.assertIsNotNone(dec_low)

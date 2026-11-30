@@ -64,7 +64,6 @@ class TestRun23UndergroundFoodAndWallFlee(unittest.TestCase):
 
     def test_policy_skips_proactive_gather_food_deep_underground(self):
         rp = RulePlanner(min_verified="offline")
-        rp.completed_advancements.add("minecraft:story/smelt_iron")
         # Deep underground at Y=34.5 -> must NOT dispatch surface gather_food
         st_cave = State(RuntimeConfig())
         st_cave.set_status({
