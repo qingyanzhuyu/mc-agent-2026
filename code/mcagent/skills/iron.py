@@ -1149,11 +1149,17 @@ class SmeltIron(Skill):
                     self._station_kind = k_name
                     return k_pos
                 memo_for(state).remove_station("furnace", k_pos, dimension=dim)
-            except Replan:
-                pass
+            except Replan as err:
+                if failure(err)[0] not in NAV_FAIL_CODES:
+                    raise
         station_item = next((kind for kind in valid_stations if state.count(kind) >= 1), None)
         if station_item is None:
-            raise Replan("背包缺熔炉，find_blocks 半径 16 内也未观察到已有熔炉")
+            raise EnvBlocked(
+                "背包缺熔炉，附近及台账没有可用的熔炉",
+                missing_predicate="station_ready:furnace",
+                searched_volume="半径 16 格内最多 8 个暴露炉位、半径 32 格内的工作站台账及背包",
+                wake_on="cell_or_inventory_changed",
+            )
         st = state.refresh_status(ex.client, max_age_s=0)
         dim = str(st.get("dimension") or dim)
         x, y, z = map(math.floor, state.pos)

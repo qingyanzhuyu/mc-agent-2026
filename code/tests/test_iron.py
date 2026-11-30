@@ -21,6 +21,7 @@ from mcagent.skills.mine_shaft import column_has_water, horizontal_step, safe_ho
 from mcagent.skills.mining import MineStepUnsafe, mine_step, safe_mine_column
 from mcagent.skills.scripted_world import ScriptedWorld
 from mcagent.skills.testing import GridWorld, drive
+from mcagent.skills.world_memo import memo_for
 
 
 def view(input_count=0, output=0, fuel=None):
@@ -615,11 +616,43 @@ class SmeltIronTests(unittest.TestCase):
         self.assertEqual(state.count("iron_ingot"), 5)
         self.assertFalse(any(c[0] == "place" for c in world.calls))
 
-    def test_no_furnace_or_safe_ground(self):
-        world = IronWorld(items={"raw_iron": 3, "coal": 1})
-        with self.assertRaisesRegex(Replan, "背包缺熔炉"):
-            self.run_skill(world)
-        world.items["furnace"] = 1
+    def test_wax_on_missing_furnace_tries_relocation_and_waits_for_new_evidence(self):
+        world = IronWorld(items={"raw_iron": 7, "coal": 8, "cobblestone": 64, "birch_planks": 3, "stick": 3})
+        world.st.update(dimension="overworld", is_day=True, pos=[0.5, 35.0, 0.5])
+        ex, state = world.session()
+        memo_for(state).record_landmark("bee_nest", [16, 63, 0], dimension="overworld")
+        registry = {name: REGISTRY[name] for name in ("smelt_iron", "craft_iron_gear", "scout_island")}
+        wax = GOAL_MAP["wax_on"]
+        planner = CampaignPlanner(strategy="rule", registry=registry, ledger=(wax,))
+        planner.rules.completed_advancements.add("minecraft:story/upgrade_tools")
+
+        with patch.dict(skill_base._COOLDOWN, clear=True):
+            decision = planner.select(state, [])
+            self.assertIsInstance(decision.skill, SmeltIron)
+            self.assertEqual(decision.skill.args["count"], 2)
+            with self.assertRaises(EnvBlocked) as caught:
+                drive(decision.skill, ex, state)
+            self.assertEqual(caught.exception.missing_predicate, "station_ready:furnace")
+            self.assertEqual(world.items["raw_iron"], 7)
+            self.assertFalse(ex.acts)
+            planner.record_environment_block(decision.skill, caught.exception, state)
+
+            recovery = planner.select(state, []).skill
+            self.assertIsInstance(recovery, ScoutIsland)
+            planner.record_environment_block(
+                recovery, EnvBlocked("原处无法脱困", missing_predicate="mine_exit_route",
+                                     searched_volume="近场落脚点", wake_on="cell_or_inventory_changed"),
+                state,
+            )
+            planner.clear_tactical_cooldowns(state, goal_id=wax.id)
+            self.assertIsNone(planner.select(state, []).skill)
+
+            world.items["furnace"] = 1
+            state.set_inventory(world.inventory())
+            self.assertIsInstance(planner.select(state, []).skill, SmeltIron)
+
+    def test_no_safe_furnace_placement(self):
+        world = IronWorld(items={"raw_iron": 3, "coal": 1, "furnace": 1})
         world.blocks.clear()
         with self.assertRaisesRegex(Replan, "环境缺安全承重落点"):
             self.run_skill(world)
