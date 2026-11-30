@@ -10,6 +10,7 @@ from mcagent.runtime import EnvBlocked, Replan, _EarlyMoveStall
 from mcagent.skills import make
 from mcagent.skills.base import _COOLDOWN
 from mcagent.skills.testing import drive
+from mcagent.skills.voxel_cache import voxel_cache_for
 from mcagent.skills.world_memo import memo_for
 from tests.test_loop_soak import RichGridWorld
 
@@ -179,6 +180,30 @@ class ScoutRecoveryTests(unittest.TestCase):
         self.assertEqual([s["pos"] for s in steps], [[18.5, 64, 0.5], [10.5, 64, 0.5]])
         self.assertEqual(VISITED_ANCHORS, [(10.5, 0.5)])
 
+    def test_timeout_cools_anchor_cluster_and_next_hop_prefers_nearer_ground(self):
+        world = ScoutFailureWorld(
+            blocks={(x, 63, 0): "grass_block" for x in (10, 15, 18, 20)},
+            failures={(20.5, 64, 0.5): "timeout"},
+        )
+        ex, state = world.session()
+        with (patch.object(voxel_cache_for(state), "_clock", return_value=0.0) as clock,
+              patch.object(world, "move_to", wraps=world.move_to) as move):
+            steps = drive(make("scout_island"), ex, state)
+            self.assertEqual([s["pos"] for s in steps], [[20.5, 64, 0.5], [10.5, 64, 0.5]])
+            self.assertEqual(steps[0]["error_code"], "timeout")
+            self.assertEqual([c.kwargs["timeout"] for c in move.call_args_list], [12.0, 12.0])
+
+            world.st["pos"] = [0.5, 64.0, 0.5]
+            clock.return_value = 119.9
+            steps = drive(make("scout_island"), ex, state)
+            self.assertEqual([s["pos"] for s in steps], [[15.5, 64, 0.5]])
+
+            world.st["pos"] = [0.5, 64.0, 0.5]
+            clock.return_value = 120.0
+            world.failures.clear()
+            steps = drive(make("scout_island"), ex, state)
+            self.assertEqual([s["pos"] for s in steps], [[20.5, 64, 0.5]])
+
     def test_early_stall_skips_same_heading_even_if_it_fills_the_prefetch_batch(self):
         north = {(x, 63, z): "grass_block" for x in range(-8, 9, 4) for z in range(-22, -9, 4)}
         world = ScoutFailureWorld(
@@ -287,16 +312,16 @@ class ScoutRecoveryTests(unittest.TestCase):
         real_visits = [(0.5, 0.5)]
         VISITED_ANCHORS.extend(real_visits)
         destinations = []
-        for _ in range(3):
+        for count in (3, 2, 0):
             before = len(world.calls)
-            with self.assertRaisesRegex(Replan, "path_not_found"):
+            with self.assertRaisesRegex(Replan, "path_not_found" if count else "未找到"):
                 drive(make("scout_island"), ex, state)
-            destinations.append([args["pos"] for op, args in world.calls[before:] if op == "move_to"])
+            attempted = [tuple(args["pos"]) for op, args in world.calls[before:] if op == "move_to"]
+            self.assertEqual(len(attempted), count)
+            destinations.extend(attempted)
             self.assertEqual(VISITED_ANCHORS, real_visits)
-        self.assertEqual([len(attempts) for attempts in destinations], [3, 3, 3])
-        self.assertEqual(destinations[0], destinations[1])
-        self.assertEqual(destinations[1], destinations[2])
-        self.assertEqual(ex.acts, ["move_to"] * 9)
+        self.assertCountEqual(destinations, failures)
+        self.assertEqual(ex.acts, ["move_to"] * 5)
 
     def test_fallback_success_records_observed_arrival_instead_of_requested_target(self):
         class NearArrivalWorld(ScoutFailureWorld):

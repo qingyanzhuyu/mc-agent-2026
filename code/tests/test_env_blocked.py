@@ -218,8 +218,11 @@ class EnvironmentBlockTests(unittest.TestCase):
             self.assertEqual(tickets, [])
 
     def test_recovery_scout_path_failures_are_counted_without_a_strategy_ticket(self):
+        world = IronScoutWorld("path_not_found")
+        # Distinct failed anchors keep the test focused on recovery accounting.
+        world.blocks.update({(x, 63, z): "grass_block" for x in (8, 12, 16, 20) for z in (-12, -6, 6, 12)})
         with tempfile.TemporaryDirectory() as run_dir, patch.object(Skill, "is_cooling", return_value=False):
-            result, rows, tickets = self.run_iron_scout(IronScoutWorld("path_not_found"), 10, run_dir)
+            result, rows, tickets = self.run_iron_scout(world, 10, run_dir)
             self.assertEqual(result.skills_replan, 3)
             failures = [row for row in rows if row.get("event") == "skill_end"
                         and row["error_code"] == "path_not_found"]

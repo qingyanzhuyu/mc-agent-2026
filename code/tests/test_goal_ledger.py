@@ -56,6 +56,7 @@ from mcagent.loop.goals import (
     resolve_active_goals,
 )
 from mcagent.planner.llm import LLMClient
+from mcagent.planner.objective import collect_objective_candidates
 from mcagent.runtime import Executor, State
 from mcagent.skills import REGISTRY, Skill, rec, register
 from mcagent.skills import base as skill_base
@@ -292,6 +293,27 @@ class RankingTelemetryStopLossAndLlmHintTests(unittest.TestCase):
             with self.subTest(item=item):
                 state.set_inventory({"items": [{"name": item, "count": 1}]})
                 self.assertEqual(rank_actionable_goals(state, ledger)[0].root_goal.id, expected)
+
+    def test_held_seed_outranks_iron_without_charging_for_seed_search(self):
+        state = self._empty_state()
+        state.set_status({**state.st, "is_day": True})
+        ledger = tuple(GOAL_MAP[gid] for gid in ("prep_wood", "smelt_iron", "plant_seed"))
+        logs = {"name": "oak_log", "count": 4}
+        telemetry = {"plant_seed": {"episodes": 6, "hits": 1, "hit_rate": 0.25, "p50_elapsed_s": 100.0}}
+
+        def ranked():
+            return rank_actionable_goals(state, ledger, telemetry=telemetry)
+
+        state.set_inventory({"items": [logs]})
+        self.assertEqual(ranked()[0].root_goal.id, "smelt_iron")
+        state.set_inventory({"items": [logs, {"name": "wheat_seeds", "count": 1}]})
+        plant, iron = ranked()
+        self.assertEqual((plant.root_goal.id, plant.path_cost, plant.marginal_roi), ("plant_seed", 25.0, 0.2))
+        self.assertEqual((iron.root_goal.id, iron.path_cost), ("smelt_iron", 180.0))
+        menu, _ = collect_objective_candidates(state, ledger=ledger, focus_goals=("plant_seed",), telemetry=telemetry)
+        self.assertEqual([(c.goal_id, c.est_remaining_cost_s) for c in menu], [("plant_seed", 25.0)])
+        state.invalidate_inventory()
+        self.assertEqual(ranked()[0].root_goal.id, "smelt_iron")
 
     def test_must_hold_for_children_rebuilds_tools_when_keep_inventory_false(self):
         state = self._empty_state()

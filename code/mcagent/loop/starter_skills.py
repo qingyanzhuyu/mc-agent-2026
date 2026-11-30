@@ -62,8 +62,11 @@ ALL_PLANKS: tuple[str, ...] = (
 )
 STONE_Targets: tuple[str, ...] = ("stone", "cobblestone", "deepslate", "cobbled_deepslate")
 _STONE_BATCH_SIZE = 4
-_WOOD_STALL_CODES = frozenset({"stalled", "move_timeout", "timeout"})
+_STARTER_HOP_S = 12.0
+_WOOD_STALL_CODES = frozenset({"stalled", "move_timeout", "timeout", "read_timeout"})
 _WOOD_CLUSTER_FAIL_CODES = _WOOD_STALL_CODES | {"path_not_found"}
+_STARTER_MOVE_FAILURES = _WOOD_STALL_CODES.union(NAV_FAIL_CODES)
+_STONE_STAND_CACHE = "mine_stone:stand"
 PEEL_SURFACE: tuple[str, ...] = ("grass_block", "dirt", "coarse_dirt", "podzol", "leaf_litter")
 SAFE_GROUND: tuple[str, ...] = (
     "grass_block", "dirt", "coarse_dirt", "stone", "cobblestone",
@@ -128,11 +131,30 @@ def _escape_mod():
     return _lazy_skill_mod("escape")
 
 
-def _bounded_move_to(ex: "Executor", pos, *, rng=2, timeout: float = 30.0):
+def _bounded_move_to(ex: "Executor", pos, *, rng=2, timeout: float = _STARTER_HOP_S):
     try:
         return ex.move_to(pos=pos, rng=rng, timeout=timeout, retries=0)
     except TypeError:
         return ex.move_to(pos=pos, rng=rng)
+
+
+def _starter_move_failure(ex: "Executor", err: Replan) -> str:
+    if isinstance(err, EnvBlocked) or "抢占" in str(err):
+        raise err
+    code, _ = failure(err)
+    # Executor 已止住真正的 HTTP ReadTimeout；显式 read_timeout 回执也要止动。
+    if code == "network" and "ReadTimeout:" in str(err):
+        return "read_timeout"
+    if code not in _STARTER_MOVE_FAILURES:
+        raise err
+    if code == "read_timeout":
+        ex.stop()
+    return code
+
+
+def _scout_anchor_cluster(pos) -> tuple[int, int, int]:
+    x, y, z = pos
+    return math.floor(x / 3), math.floor(y / 3), math.floor(z / 3)
 
 
 def _record_memo_attr(memo, attr: str, kind: str, pos, dim: str) -> None:
@@ -934,6 +956,20 @@ class ScoutIsland(Skill):
         hits = _scout_hits(summary)
         _record_scout_landmarks(memo, summary, hits, cur, dim)
 
+        anchor_cache = _voxel_cache(state)
+        skipped_cooled_anchor = False
+
+        def anchor_cooling(dest) -> bool:
+            nonlocal skipped_cooled_anchor
+            if anchor_cache and anchor_cache.is_unreachable(self.name, _scout_anchor_cluster(dest), dimension=dim):
+                skipped_cooled_anchor = True
+                return True
+            return False
+
+        def cool_anchor(dest) -> None:
+            if anchor_cache is not None:
+                anchor_cache.mark_unreachable(self.name, _scout_anchor_cluster(dest), dimension=dim)
+
         target_wood, cur_wood_dist = None, 0.0
         if total_logs(state) == 0:
             woods = [e for e in memo.query("wood", dimension=dim, origin=st) if e.status in ("untested", "reachable") and not _is_protected(e.pos)]
@@ -1103,12 +1139,11 @@ class ScoutIsland(Skill):
                 try:
                     moved = _bounded_move_to(ex, dest, rng=0.4, timeout=8.0)
                 except Replan as e:
-                    code, _ = failure(e)
-                    if code not in NAV_FAIL_CODES:
-                        raise
+                    code = _starter_move_failure(ex, e)
                     yield rec("move_to", pos=dest, error_code=code, reason="scout_canopy_descent")
                 else:
                     yield rec("move_to", moved, pos=dest, reason="scout_canopy_descent")
+                    _check_local_action(moved)
                 st = settle_dry_landing(ex, state)
                 cur = st.get("pos") or state.pos
                 cell = tuple(map(math.floor, cur))
@@ -1186,13 +1221,13 @@ class ScoutIsland(Skill):
                     if best_k >= 1:
                         exit_dest = [ix0 + dx * best_k + 0.5, float(fy0), iz0 + dz * best_k + 0.5]
                         try:
-                            moved_p = _bounded_move_to(ex, exit_dest, rng=0.4, timeout=15.0)
+                            moved_p = _bounded_move_to(ex, exit_dest, rng=0.4)
                         except Replan as e:
-                            if failure(e)[0] not in NAV_FAIL_CODES:
-                                raise
-                            yield rec("move_to", pos=exit_dest, fingerprints=hits, error_code=failure(e)[0])
+                            code = _starter_move_failure(ex, e)
+                            yield rec("move_to", pos=exit_dest, fingerprints=hits, error_code=code)
                             continue
                         yield rec("move_to", moved_p, pos=exit_dest, fingerprints=hits)
+                        _check_local_action(moved_p)
                         st, cur = _refresh_stance(ex, state)
                         if not _is_protected(cur, radius=6.0):
                             break
@@ -1292,13 +1327,13 @@ class ScoutIsland(Skill):
                                     continue
                                 step_dest = [mx + 0.5, float(fy), mz + 0.5]
                                 try:
-                                    moved_m = _bounded_move_to(ex, step_dest, rng=0.4, timeout=15.0)
+                                    moved_m = _bounded_move_to(ex, step_dest, rng=0.4)
                                 except Replan as e:
-                                    if failure(e)[0] not in NAV_FAIL_CODES:
-                                        raise
-                                    yield rec("move_to", pos=step_dest, fingerprints=hits, error_code=failure(e)[0])
+                                    code = _starter_move_failure(ex, e)
+                                    yield rec("move_to", pos=step_dest, fingerprints=hits, error_code=code)
                                     continue
                                 yield rec("move_to", moved_m, pos=step_dest, fingerprints=hits)
+                                _check_local_action(moved_m)
                                 st, cur = _refresh_stance(ex, state)
                                 ix, fy, iz = math.floor(cur[0]), math.floor(cur[1]), math.floor(cur[2])
                                 if _valid_step_dir(ix, fy, iz, dx, dz, bool(pick), allow_falling_solid=allow_fs):
@@ -1372,11 +1407,9 @@ class ScoutIsland(Skill):
                 if underground:
                     tried_stair_edges.add((origin, nx, nz))
                 try:
-                    moved_u = _bounded_move_to(ex, up_dest, rng=0.4, timeout=20.0)
+                    moved_u = _bounded_move_to(ex, up_dest, rng=0.4)
                 except Replan as e:
-                    code, _ = failure(e)
-                    if code not in NAV_FAIL_CODES:
-                        raise
+                    code = _starter_move_failure(ex, e)
                     yield rec("move_to", pos=up_dest, fingerprints=hits, error_code=code)
                     if overworld and code == "stalled":
                         stalled_exit = stalled_step = True
@@ -1400,6 +1433,7 @@ class ScoutIsland(Skill):
                             break
                 else:
                     yield rec("move_to", moved_u, pos=up_dest, fingerprints=hits)
+                    _check_local_action(moved_u)
                     st, cur = _refresh_stance(ex, state)
                 if underground:
                     if tuple(map(math.floor, cur)) != (nx, fy + 1, nz):
@@ -1491,13 +1525,13 @@ class ScoutIsland(Skill):
                                     continue
                                 wall_dest = [ix + dx * step_dist + 0.5, float(fy), iz + dz * step_dist + 0.5]
                                 try:
-                                    moved_w = _bounded_move_to(ex, wall_dest, rng=0.4, timeout=15.0)
+                                    moved_w = _bounded_move_to(ex, wall_dest, rng=0.4)
                                 except Replan as e:
-                                    if failure(e)[0] not in NAV_FAIL_CODES:
-                                        raise
-                                    yield rec("move_to", pos=wall_dest, fingerprints=hits, error_code=failure(e)[0])
+                                    code = _starter_move_failure(ex, e)
+                                    yield rec("move_to", pos=wall_dest, fingerprints=hits, error_code=code)
                                     continue
                                 yield rec("move_to", moved_w, pos=wall_dest, fingerprints=hits)
+                                _check_local_action(moved_w)
                                 st, cur = _refresh_stance(ex, state)
                                 approached = True
                                 break
@@ -1567,13 +1601,13 @@ class ScoutIsland(Skill):
                             rim_dest = [rx + 0.5, float(fy + 1), rz + 0.5]
                             before_rim_y = float(cur[1])
                             try:
-                                moved_r = _bounded_move_to(ex, rim_dest, rng=0.4, timeout=20.0)
+                                moved_r = _bounded_move_to(ex, rim_dest, rng=0.4)
                             except Replan as e:
-                                if failure(e)[0] not in NAV_FAIL_CODES:
-                                    raise
-                                yield rec("move_to", pos=rim_dest, fingerprints=hits, error_code=failure(e)[0])
+                                code = _starter_move_failure(ex, e)
+                                yield rec("move_to", pos=rim_dest, fingerprints=hits, error_code=code)
                                 continue
                             yield rec("move_to", moved_r, pos=rim_dest, fingerprints=hits)
+                            _check_local_action(moved_r)
                             st, cur = _refresh_stance(ex, state)
                             if float(cur[1]) >= before_rim_y + 0.5:
                                 stepped_rim = True
@@ -1632,8 +1666,9 @@ class ScoutIsland(Skill):
                             yield from nav.step_up_1x2(ex, state, place_seq, item=use_item)
                             for placed_p in place_seq:
                                 vc and vc.invalidate(placed_p, dimension=dim)
-                            moved_u = _bounded_move_to(ex, up_dest, rng=0.4, timeout=20.0)
+                            moved_u = _bounded_move_to(ex, up_dest, rng=0.4)
                             yield rec("move_to", moved_u, pos=up_dest, fingerprints=hits)
+                            _check_local_action(moved_u)
                             st, cur = _refresh_stance(ex, state)
                         except Replan as e:
                             code_s, _ = failure(e)
@@ -1641,7 +1676,8 @@ class ScoutIsland(Skill):
                                 raise
                             if code_s == "protected_region":
                                 _mark_protected(place_seq[0])
-                            if code_s in NAV_FAIL_CODES:
+                            if code_s in _STARTER_MOVE_FAILURES:
+                                code_s = _starter_move_failure(ex, e)
                                 yield rec("move_to", pos=up_dest, fingerprints=hits, error_code=code_s)
                             continue
                         if float(cur[1]) >= before_y + 0.5:
@@ -1756,16 +1792,15 @@ class ScoutIsland(Skill):
             for dest in surface_targets:
                 if attempts >= 4:
                     break
-                if cooled and _scout_heading(cur, dest) in cooled:
+                if (cooled and _scout_heading(cur, dest) in cooled) or anchor_cooling(dest):
                     continue
                 attempts += 1
                 before_s = list(cur)
                 try:
-                    moved_s = _bounded_move_to(ex, dest, rng=2, timeout=30.0)
+                    moved_s = _bounded_move_to(ex, dest)
                 except Replan as e:
-                    code, _ = failure(e)
-                    if code not in NAV_FAIL_CODES:
-                        raise
+                    code = _starter_move_failure(ex, e)
+                    cool_anchor(dest)
                     stalled_exit |= code == "stalled"
                     message = str(e)
                     _remember_early_stall(before_s, dest, code, message)
@@ -1774,6 +1809,7 @@ class ScoutIsland(Skill):
                     cooled = memo.scout_stalled_headings(cur, dimension=dim)
                     continue
                 yield rec("move_to", moved_s, pos=dest, fingerprints=hits)
+                _check_local_action(moved_s)
                 st, cur = _refresh_stance(ex, state)
                 # 防止官方服务端因同 X/Z（水平距 <= rng）直接返 ok=true 却原地未攀升（如地下 Y=52 目标正上方 Y=63）
                 climbed = (float(cur[1]) - float(before_s[1])) >= 0.8
@@ -1782,6 +1818,7 @@ class ScoutIsland(Skill):
                     (above_y is not None and cur[1] <= above_y + 0.5)
                     or math.dist(cur, before_s) < 0.8 or (not climbed and not reached)
                 ):
+                    cool_anchor(dest)
                     cooled = memo.scout_stalled_headings(cur, dimension=dim)
                     continue
                 VISITED_ANCHORS.append((float(cur[0]), float(cur[2])))
@@ -1807,7 +1844,7 @@ class ScoutIsland(Skill):
                 return
             if (yield from _try_final_local_recovery(list(target_wood.pos) if target_wood is not None else None)):
                 return
-            _suspend_unchanged_exit(no_land=True)
+            _suspend_unchanged_exit(no_land=not skipped_cooled_anchor)
             raise Replan("周边未找到可安全落脚的新陆地方块（防虚空不盲走）")
 
         # 落水时先找最近的干燥落脚点；在陆地上优先低惩罚组，缺木时同组优先靠近已知远木，否则优先沿螺旋外推方向探索未访问 32x32 网格。
@@ -1822,25 +1859,38 @@ class ScoutIsland(Skill):
         def _is_cooled(dest) -> bool:
             return bool(cooled) and _scout_heading(cur, dest) in cooled
 
+        attempts = 0
+
         def _waypoints():
             checked = []
-            for *_, chosen in chain(cands, climb_cands):
+            ordered = chain(cands, climb_cands)
+            near_order = False
+            while (candidate := next(ordered, None)) is not None:
+                chosen = candidate[-1]
                 dest = [chosen[0] + 0.5, chosen[1] + 1, chosen[2] + 0.5]
-                if _is_cooled(dest) or any(math.dist(dest, old) < 3.0 and not _is_cooled(old) for old in checked):
+                if (_is_cooled(dest) or anchor_cooling(dest)
+                        or any(math.dist(dest, old) < 3.0 and not _is_cooled(old) for old in checked)):
                     continue
                 checked.append(dest)
                 yield chosen, dest
+                if attempts and not near_order:
+                    # 首跳保持探索优先级；失败或未到达后按当前站位先试近处。
+                    ordered = iter(sorted(
+                        chain(cands, climb_cands),
+                        key=lambda c: math.dist(cur, (c[-1][0] + 0.5, c[-1][1] + 1, c[-1][2] + 0.5)),
+                    ))
+                    near_order = True
 
         # 预取头 16 个站位；早停后重用排序，但不把冷却扇区算入余下的验点预算。
         shortlist = list(islice(_waypoints(), 16))
-        vc_head = _voxel_cache(state)
+        vc_head = anchor_cache
         if shortlist:
             _prefetch_blocks(
                 ex, vc_head,
                 [[ch[0], ch[1] + dy, ch[2]] for ch, _ in shortlist for dy in (1, 2)],
                 dim,
             )
-        attempts, last_nav_err = 0, None
+        last_nav_err = None
         for chosen, dest in islice(_waypoints(), 16):
             try:
                 if any(not is_clear_space(_get_block(ex, vc_head, [chosen[0], chosen[1] + dy, chosen[2]], dim)) for dy in (1, 2)):
@@ -1852,11 +1902,10 @@ class ScoutIsland(Skill):
             attempts += 1
             before_c = list(cur)
             try:
-                moved = _bounded_move_to(ex, dest, rng=2, timeout=30.0)
+                moved = _bounded_move_to(ex, dest)
             except Replan as e:
-                code, _ = failure(e)
-                if code not in NAV_FAIL_CODES:
-                    raise
+                code = _starter_move_failure(ex, e)
+                cool_anchor(dest)
                 last_nav_err = e
                 stalled_exit |= code == "stalled"
                 message = str(e)
@@ -1874,11 +1923,13 @@ class ScoutIsland(Skill):
                 cooled = memo.scout_stalled_headings(cur, dimension=dim)
                 continue
             yield rec("move_to", moved, pos=dest, fingerprints=hits)
+            _check_local_action(moved)
             st, cur = _refresh_stance(ex, state)
             arrived = list(cur)
             # 防止同 X/Z 假成功：原地未位移且距目标仍 > 3 格时不视为到达，继续尝试或转脱困
             if ((math.dist(arrived, before_c) < 0.8 and math.dist(arrived, dest) > 3.0)
                     or (repeated_landing is not None and same_scout_recovery_area(arrived, repeated_landing))):
+                cool_anchor(dest)
                 if attempts >= 3:
                     break
                 cooled = memo.scout_stalled_headings(cur, dimension=dim)
@@ -1915,7 +1966,7 @@ class ScoutIsland(Skill):
             if climbed:
                 RECENT_RECOVERY_LANDINGS.clear()
                 return
-        _suspend_unchanged_exit(no_land=attempts == 0)
+        _suspend_unchanged_exit(no_land=attempts == 0 and not skipped_cooled_anchor)
         if last_nav_err is not None:
             raise last_nav_err
         raise Replan("周边未找到有两格空气的安全新陆地站位（防虚空不盲走）")
@@ -1935,6 +1986,22 @@ class GatherWood(Skill):
     goal = "acq:wood"
     cooldown_s = 20.0
 
+    def _cool_move_target(self, memo, vc, bad_positions, target, dim, code, block, *, high_target):
+        memo.mark_unreachable(target, dimension=dim, category="wood", error_code=code, block=block)
+        width = below = above = 0
+        if code in _WOOD_CLUSTER_FAIL_CODES:
+            # 高位失败不封掉下方可能可达的同一树干。
+            above = 4
+            if not high_target:
+                width, below = 2, 4
+        tx, ty, tz = target
+        for x in range(tx - width, tx + width + 1):
+            for y in range(ty - below, ty + above + 1):
+                for z in range(tz - width, tz + width + 1):
+                    cell = (x, y, z)
+                    bad_positions.add(cell)
+                    vc and vc.mark_unreachable(self.name, cell, dimension=dim)
+
     def _gather_nearby_at_night(self, ex: "Executor", state: "State", st: dict, origin: list[float]) -> Iterator[dict]:
         _check_night_starter(state, st)
         radius = 8
@@ -1953,10 +2020,16 @@ class GatherWood(Skill):
             if _is_under_feet(cur, pos):
                 continue
             if not can_reach_block(ex, st, pos, reach=DIG_EYE_REACH):
-                if moved:
+                if moved or (vc and vc.is_unreachable(self.name, pos, dimension=dim)):
                     continue
                 moved = True
-                result = ex.move_to(pos=pos, rng=2, timeout=4.0, retries=0, stop_on=("hurt", "death"))
+                try:
+                    result = ex.move_to(pos=pos, rng=2, timeout=4.0, retries=0, stop_on=("hurt", "death"))
+                except Replan as e:
+                    code = _starter_move_failure(ex, e)
+                    vc and vc.mark_unreachable(self.name, pos, dimension=dim)
+                    yield rec("move_to", pos=pos, error_code=code)
+                    continue
                 yield rec("move_to", result, pos=pos)
                 _check_local_action(result)
                 st, cur = _refresh_night_starter_stance(ex, state, origin, radius=radius, min_health=hp)
@@ -2012,6 +2085,7 @@ class GatherWood(Skill):
         last_nav_err: Optional[Replan] = None
         used_recovery = False
         attempts = stale_memo_skips = consecutive_stalls = 0
+        retry_nearest = False
         scan_pos: Optional[tuple[float, ...]] = None
         scan_time = 0.0
         scan_dim = ""
@@ -2056,34 +2130,49 @@ class GatherWood(Skill):
                 cands, live_keys = _collect_live_woods(
                     ex, state, st, cur, dim, memo, vc, cur_cell, bad_positions, cached_r64_blocks, resolved_bases,
                 )
-                for entry in memo.query("wood", dimension=dim, origin=st):
+                cooled_wood = vc is not None and any(
+                    vc.is_unreachable(self.name, pt, dimension=dim, stance_cell=cur_cell) for pt in live_keys
+                )
+                for entry in memo.query("wood", dimension=dim, origin=st, include_unreachable=True):
                     pt = entry.pos
-                    if (pt in live_keys or pt in bad_positions
-                            or (vc and vc.is_unreachable("gather_wood", pt, dimension=dim, stance_cell=cur_cell))
-                            or _is_under_feet(cur, pt) or _is_protected(pt)):
+                    if pt in live_keys or pt in bad_positions or _is_under_feet(cur, pt) or _is_protected(pt):
+                        continue
+                    if vc and vc.is_unreachable(self.name, pt, dimension=dim, stance_cell=cur_cell):
+                        cooled_wood = True
+                        continue
+                    if memo.is_blocked(pt, dimension=dim, category="wood"):
                         continue
                     if _is_high_canopy(ex, st, cur, pt):
                         bad_positions.add(pt)
                         continue
                     cands.append({"pos": [pt[0], pt[1], pt[2]], "name": entry.block, "from_memo": True, "memo_status": entry.status})
+                if not cands and cooled_wood and last_nav_err is None and total_logs(state) == start_logs:
+                    raise Replan("原木候选仍在寻路冷却，稍后重试或改换站位")
 
             if not cands:
                 break
 
             if preferred_species is None:
                 preferred_species = bare(cands[0].get("name", "")) or None
-            cands.sort(key=lambda b: (
-                abs(float(b["pos"][1]) - cur[1]) > 6.0,
-                0 if not b["from_memo"] else 1,
-                0 if b["memo_status"] in ("live", "reachable", "untested") else 1,
-                float(b["pos"][1]) > cur[1] + 4.0 and eye_to_block_dist(st, b["pos"]) > DIG_EYE_REACH,
-                0 if (preferred_species and bare(b.get("name", "")) == preferred_species and eye_to_block_dist(st, b["pos"]) <= 18.0) else 1,
-                0 if eye_to_block_dist(st, b["pos"]) <= DIG_EYE_REACH else 1,
-                round(math.hypot(block_center(b["pos"])[0] - cur[0], block_center(b["pos"])[2] - cur[2]), 3),
-                0 if b["memo_status"] == "reachable" else 1,
-                float(b["pos"][1]),
-            ))
-            chosen = cands[0]
+
+            def wood_order(b):
+                pos = b["pos"]
+                dist = eye_to_block_dist(st, pos)
+                x, _, z = block_center(pos)
+                return (
+                    abs(float(pos[1]) - cur[1]) > 6.0,
+                    b["from_memo"],
+                    b["memo_status"] not in ("live", "reachable", "untested"),
+                    float(pos[1]) > cur[1] + 4.0 and dist > DIG_EYE_REACH,
+                    dist if retry_nearest else 0.0,
+                    not (preferred_species and bare(b.get("name", "")) == preferred_species and dist <= 18.0),
+                    dist > DIG_EYE_REACH,
+                    round(math.hypot(x - cur[0], z - cur[2]), 3),
+                    b["memo_status"] != "reachable",
+                    float(pos[1]),
+                )
+
+            chosen = min(cands, key=wood_order)
             target, from_memo = chosen["pos"], bool(chosen["from_memo"])
             t_key = (int(target[0]), int(target[1]), int(target[2]))
 
@@ -2116,39 +2205,40 @@ class GatherWood(Skill):
                     yield from _clear_los(ex, state, st, target, max_clear=2, reach=DIG_EYE_REACH, vc=vc, dim=dim)
                     st, cur = _refresh_stance(ex, state)
                 if (from_memo and eye_to_block_dist(st, target) > 36.0) or not can_reach_block(ex, st, target, reach=DIG_EYE_REACH):
+                    high_target = t_key[1] > cur[1] + 3
                     try:
-                        yield rec("move_to", _bounded_move_to(ex, target, rng=3, timeout=14.0), pos=target)
+                        result = _bounded_move_to(ex, target, rng=3)
                     except Replan as e:
-                        code, _ = failure(e)
-                        if "抢占" in str(e) or (code not in NAV_FAIL_CODES and code != "timeout"):
-                            raise
-                        yield rec("move_to", pos=target, error_code=code)
-                        if code == "stalled" and not used_recovery:
-                            used_recovery = True
-                            _, cur = _refresh_stance(ex, state)
-                            escaped, _ = yield from _run_nav_recovery(ex, state, cur, dest=target, stalled=True)
-                            if escaped:
-                                # Retry from a genuinely new stance, not the failed route.
-                                consecutive_stalls = 0
-                                continue
+                        code = _starter_move_failure(ex, e)
+                        retry_nearest = True
+                        failed_move = rec("move_to", pos=target, error_code=code)
+                        recover_stance = code == "stalled" and not used_recovery and not high_target
+                        escaped = False
+                        try:
+                            if recover_stance:
+                                used_recovery = True
+                                yield failed_move
+                                _, cur = _refresh_stance(ex, state)
+                                escaped, _ = yield from _run_nav_recovery(ex, state, cur, dest=target, stalled=True)
+                        finally:
+                            if not escaped:
+                                self._cool_move_target(
+                                    memo, vc, bad_positions, t_key, dim, code, chosen["name"], high_target=high_target,
+                                )
+                        if escaped:
+                            # 卡的是旧站位而非目标；已确认移位，可从新站位重新选目标。
+                            consecutive_stalls = 0
+                            continue
                         last_nav_err = e
-                        memo.mark_unreachable(t_key, dimension=dim, category="wood", error_code=code, block=chosen["name"])
-                        if code in _WOOD_CLUSTER_FAIL_CODES:
-                            tx, ty, tz = t_key
-                            for x in range(tx - 2, tx + 3):
-                                for y in range(ty - 4, ty + 5):
-                                    for z in range(tz - 2, tz + 3):
-                                        cell = (x, y, z)
-                                        bad_positions.add(cell)
-                                        vc and vc.mark_unreachable("gather_wood", cell, dimension=dim, ttl_s=180.0)
-                        else:
-                            bad_positions.add(t_key)
-                            vc and vc.mark_unreachable("gather_wood", t_key, dimension=dim, stance_cell=cur_cell)
+                        if not recover_stance:
+                            yield failed_move
                         consecutive_stalls = consecutive_stalls + 1 if code in _WOOD_STALL_CODES else 0
                         if consecutive_stalls >= 2:
                             memo.advance_spiral_cursor(dimension=dim)
                             raise Replan("连续两个树簇寻路卡停或超时，交给 scout_island 换方向") from e
                         continue
+                    yield rec("move_to", result, pos=target)
+                    _check_local_action(result)
                     moved_for_target = True
                     consecutive_stalls = 0
                     st, cur = _refresh_stance(ex, state)
@@ -2179,6 +2269,7 @@ class GatherWood(Skill):
                 if after_name is not None and after_name not in ALL_LOGS:
                     memo.mark_depleted(t_key, dimension=dim, category="wood")
                 consecutive_stalls = 0
+                retry_nearest = False
             except Replan as e:
                 code, _ = failure(e)
                 if code == "protected_region":
@@ -2469,8 +2560,7 @@ class MineStone(Skill):
     goal = "acq:cobblestone"
     cooldown_s = 20.0
 
-    _MOVE_FAIL_CODES = (*NAV_FAIL_CODES, "timeout", "read_timeout")
-    _APPROACH_TIMEOUT_S = 12.0
+    _APPROACH_TIMEOUT_S = _STARTER_HOP_S
     _STAIR_TIMEOUT_S = 8.0
     _SURFACE_FAIL_LIMIT = 2
     _STONE_COOLDOWN_S = 180.0
@@ -2549,17 +2639,7 @@ class MineStone(Skill):
         try:
             moved = _bounded_move_to(ex, pos, rng=rng, timeout=timeout)
         except Replan as err:
-            if isinstance(err, EnvBlocked) or "抢占" in str(err):
-                raise
-            code, _ = failure(err)
-            # Executor 将真实 ReadTimeout 化为 timeout；磁带只保留 HTTP 异常文本。
-            if code == "network" and "ReadTimeout:" in str(err):
-                code = "read_timeout"  # Executor 的 network 分支已经止动。
-            elif code == "read_timeout":
-                ex.stop()
-            elif code not in cls._MOVE_FAIL_CODES:
-                raise
-            return rec("move_to", pos=pos, error_code=code)
+            return rec("move_to", pos=pos, error_code=_starter_move_failure(ex, err))
         if moved.get("interrupted_by"):
             raise Replan(f"采石移动中断：{moved['interrupted_by']}")
         return rec("move_to", moved, pos=pos)
@@ -2613,7 +2693,7 @@ class MineStone(Skill):
                            key=lambda q: math.hypot(q[0] + 0.5 - cur[0], q[1] + 0.5 - cur[2]))
             for sx, sz in sides:
                 key = (sx, y + 1, sz)
-                if key in tried or _is_protected(key):
+                if key in tried or _is_protected(key) or (vc and vc.is_unreachable(_STONE_STAND_CACHE, key, dimension=dim)):
                     continue
                 tried.add(key)
                 if (self._safe_stair_column(ex, sx, y + 1, sz, vc=vc, dim=dim)
@@ -2722,7 +2802,11 @@ class MineStone(Skill):
             code = move.get("error_code")
             if code is None:
                 surface_move_fails = 0
-            elif eye_to_block_dist(st, stone) > DIG_EYE_REACH:
+            else:
+                if vc is not None:
+                    key = self.name if dest is stone else _STONE_STAND_CACHE
+                    vc.mark_unreachable(key, dest, dimension=dim)
+            if code is not None and eye_to_block_dist(st, stone) > DIG_EYE_REACH:
                 self._block_stone_cluster(memo, bad_positions, tuple(map(int, stone)), dim, code)
                 surface_move_fails += 1
                 start_local_stair = surface_move_fails == self._SURFACE_FAIL_LIMIT
@@ -2799,6 +2883,7 @@ class MineStone(Skill):
                         sx1, sz1 = ix + dx, iz + dz
                         cell = (sx1, fy - 1, sz1)
                         if ((sx1, sz1) in stair_columns or _is_protected(cell)
+                                or (vc and vc.is_unreachable(_STONE_STAND_CACHE, cell, dimension=dim))
                                 or memo.is_blocked(cell, dimension=dim, unreachable_cooldown_s=0)):
                             continue
                         if bare(_get_block(ex, vc, [sx1, fy, sz1], dim).get("name", "")) == "crafting_table":
@@ -2826,6 +2911,7 @@ class MineStone(Skill):
                     cell = (sx, sy, sz)
                     # 临时远距冷却不阻止就地开挖；永久的保护和耗尽记录仍有效。
                     if ((sx, sz) not in stair_columns and not _is_protected(cell)
+                            and not (vc and vc.is_unreachable(_STONE_STAND_CACHE, cell, dimension=dim))
                             and not memo.is_blocked(cell, dimension=dim, unreachable_cooldown_s=0)
                             and self._safe_stair_column(ex, sx, sy, sz, vc, dim)):
                         stair_columns.add((sx, sz))
@@ -2924,6 +3010,7 @@ class MineStone(Skill):
                         move = self._move(ex, step_dest, rng=1, timeout=self._STAIR_TIMEOUT_S)
                         if "error_code" in move:
                             stair_origin = None
+                            vc and vc.mark_unreachable(_STONE_STAND_CACHE, cell, dimension=dim)
                             yield move
                             continue
                         landed = move["result"].get("pos") or state.pos
@@ -2992,7 +3079,6 @@ class MineStone(Skill):
                     failed = "error_code" in move
                     if failed and t_key not in bad_positions:
                         bad_positions.add(t_key)
-                        vc and vc.mark_unreachable("mine_stone", t_key, dimension=dim, stance_cell=cur_cell)
                     yield move
                     if failed:
                         continue

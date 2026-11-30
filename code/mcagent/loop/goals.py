@@ -289,9 +289,9 @@ GOALS: tuple[GoalSpec, ...] = (
         done_advancements=("minecraft:story/smelt_iron",),
         done_items=("iron_ingot>=1",),
         must_hold_for_children=False,
-        budget_s=210.0,
+        budget_s=270.0,
         max_fails_per_ep=4,
-        est_cost_s=60.0,
+        est_cost_s=180.0,
         stage="graduated",
         editable_files=("code/mcagent/skills/iron.py", "code/tests/test_iron.py"),
     ),
@@ -2560,8 +2560,14 @@ def resolve_active_goals(
 def effective_goal_cost(
     goal: GoalSpec,
     telemetry: Optional[Mapping[str, Mapping[str, Any]]] = None,
+    *,
+    state: Optional[State] = None,
 ) -> float:
     """结合挂机实测成本（成功率与 P50 用时）或静态初值计算目标期望耗时成本。"""
+    # 持种时只计播种；历史遥测混入了找种子的用时。
+    if (goal.id == "plant_seed" and state is not None and not state.inventory_dirty
+            and any(state.count(seed) for seed in _EARLY_PLANT_SEEDS)):
+        return 25.0
     base = max(1.0, float(goal.est_cost_s))
     if not telemetry:
         return base
@@ -2703,7 +2709,7 @@ def compute_goal_marginal_rois(
         p_score = sum(x.score for x in chain if not is_goal_achieved(x, state, completed_advs, memo=resolved_memo))
         amortized_cost = 0.0
         for x in chain:
-            raw_x_cost = effective_goal_cost(x, telemetry)
+            raw_x_cost = effective_goal_cost(x, telemetry, state=state)
             share_count = len(node_dependents.get(x.id, ()))
             extra_shares = min(_SHARED_SUBGRAPH_CAP, max(0, share_count - 1))
             amortized_cost += raw_x_cost / (1.0 + _SHARED_SUBGRAPH_WEIGHT * extra_shares)
@@ -2922,9 +2928,6 @@ def survival_readiness_multiplier(
         if not (has_camp_kit or has_shelter):
             mult *= 0.35
 
-    if root_goal.id == "plant_seed" and any(state.count(seed) >= 1 for seed in _EARLY_PLANT_SEEDS):
-        mult *= 2.5
-
     sleep_goal = step_goal.id == "sleep_in_bed" or root_goal.id == "sleep_in_bed"
     bed_ready = False
     if dim == "overworld" and sleep_goal:
@@ -3062,15 +3065,14 @@ def rank_actionable_goals(
     raw_candidates: list[tuple[tuple[bool, int, int, int, float, float, int], GoalPlanStep]] = []
     for g, chain in actionable_chains:
         p_score = sum(x.score for x in chain if not is_goal_achieved(x, state, completed_advs, memo=resolved_memo))
-        p_cost = sum(effective_goal_cost(x, telemetry) for x in chain)
-        roi = p_score / max(1.0, p_cost)
-
-        amortized_cost = 0.0
+        p_cost = amortized_cost = 0.0
         for x in chain:
-            raw_x_cost = effective_goal_cost(x, telemetry)
+            raw_x_cost = effective_goal_cost(x, telemetry, state=state)
+            p_cost += raw_x_cost
             share_count = len(node_dependents.get(x.id, ()))
             extra_shares = min(_SHARED_SUBGRAPH_CAP, max(0, share_count - 1))
             amortized_cost += raw_x_cost / (1.0 + _SHARED_SUBGRAPH_WEIGHT * extra_shares)
+        roi = p_score / max(1.0, p_cost)
 
         m_roi = p_score / max(1.0, amortized_cost) if p_score > 0 else 0.0
         step_shared = max(1, len(node_dependents.get(chain[0].id, ())))

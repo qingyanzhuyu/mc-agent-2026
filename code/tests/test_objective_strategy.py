@@ -524,12 +524,13 @@ class ObjectiveStrategyAsyncAndTriggersTests(unittest.TestCase):
         state = self._fresh_state()
         shiny = GOAL_MAP["shiny_gear"]
         diamond = replace(GOAL_MAP["mine_diamond"], est_cost_s=150.0)
+        ledger = tuple(replace(g, est_cost_s=60.0) if g.id == "smelt_iron" else g for g in self._FIXTURE_LEDGER)
         # 木石与铁器前置合计 223s，加上 150s 钻石和 25s 钻甲后是 398s。
         for shiny_cost, root_budget, expected in ((25, 120, 557.2), (300, 120, 600), (300, 750, 750)):
             with self.subTest(shiny_cost=shiny_cost, root_budget=root_budget):
                 planner = CampaignPlanner(
                     strategy="rule", min_verified="offline", target_goal=shiny.id, clock=self.clock,
-                    ledger=(*self._FIXTURE_LEDGER, diamond, replace(shiny, est_cost_s=shiny_cost, budget_s=root_budget)),
+                    ledger=(*ledger, diamond, replace(shiny, est_cost_s=shiny_cost, budget_s=root_budget)),
                 )
                 decision = planner.select(state, [])
                 self.assertEqual(decision.skill.name, "gather_wood")

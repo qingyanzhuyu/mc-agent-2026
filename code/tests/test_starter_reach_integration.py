@@ -114,7 +114,7 @@ class GatherWoodReachIntegrationTests(unittest.TestCase):
         # 清空 world_memo 但保留 voxel_cache 验证 vc 黑名单独立生效
         memo_for(state2).clear()
         ex2.acts.clear()
-        with self.assertRaises(EnvBlocked):
+        with self.assertRaisesRegex(Replan, "冷却"):
             drive(make("gather_wood", {"count": 1}), ex2, state2)
         self.assertEqual(ex2.acts, [])
 

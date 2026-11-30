@@ -175,15 +175,14 @@ class WorldMemoSkillsIntegrationTests(unittest.TestCase):
         self.assertEqual(steps2[0]["pos"], [18, 64, 0])
         self.assertEqual(state.count("oak_log"), 2)
 
-        # 若此时只剩被拉黑的 [6, 64, 0]：再次重入零动作直接抛出 EnvBlocked
+        # 只剩冷却中的树时不发动作，也不把临时失败挂起到跨区块。
         world.st["pos"] = [0.5, 64.0, 0.5]
         state.set_status(world.status())
         ex.acts.clear()
-        with self.assertRaises(EnvBlocked) as caught:
+        with self.assertRaisesRegex(Replan, "冷却") as caught:
             drive(make("gather_wood", {"count": 1}), ex, state)
         self.assertEqual(ex.acts, [])
-        self.assertEqual(caught.exception.missing_predicate, "exposed_log")
-        self.assertEqual(caught.exception.wake_on, "chunk_moved")
+        self.assertNotIsInstance(caught.exception, EnvBlocked)
 
     def test_gather_wood_raises_env_blocked_when_radius_64_and_memo_empty(self):
         world = MemoSkillWorld(blocks={(10, 63, 0): "grass_block"})

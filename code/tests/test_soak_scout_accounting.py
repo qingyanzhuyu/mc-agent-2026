@@ -15,7 +15,11 @@ from tests.test_loop_soak import RichGridWorld
 
 class ScoutAccountingWorld(RichGridWorld):
     def __init__(self):
-        super().__init__(blocks={(x, 63, 0): "grass_block" for x in (6, 10, 14, 18, 22)})
+        # Accounting tests need independent routes, not repeated use of cooled anchors.
+        super().__init__(blocks={
+            (x, 63, z): "grass_block"
+            for x in range(-24, 25, 4) for z in range(-24, 25, 4)
+        })
         self.nav_error = ""
 
     def move_to(self, *args, **kwargs):

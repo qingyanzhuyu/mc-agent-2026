@@ -145,6 +145,23 @@ class BatchDigAndWoodTests(unittest.TestCase):
         self.assertEqual(world.digs, [(first, True)])
         skill.abort()
 
+    def test_failed_high_log_does_not_cool_a_lower_log(self):
+        high, low = (7, 68, 0), (7, 64, 0)
+        world = BatchWorld({high: "oak_log", (7, 67, 0): "dirt"})
+        world.move_failures[high] = "read_timeout"
+        ex, state = world.session()
+        first = GatherWood(count=1)
+        self.assertFalse(first.step(ex, state))
+        self.assertEqual(first.last["error_code"], "read_timeout")
+        first.abort()
+        with self.assertRaisesRegex(Replan, "冷却"):
+            drive(GatherWood(count=1), ex, state)
+        world.blocks[low] = "oak_log"
+        world.st["pos"] = [5.5, 64.0, 0.5]
+        drive(GatherWood(count=1), ex, state)
+        self.assertEqual(world.moves, [(high, 12.0)])
+        self.assertEqual(world.digs, [(low, True)])
+
     def test_wood_keeps_per_log_collection_without_an_axe(self):
         trunk = [(2, y, 0) for y in range(64, 67)]
         world = BatchWorld(dict.fromkeys(trunk, "oak_log"))
@@ -154,7 +171,7 @@ class BatchDigAndWoodTests(unittest.TestCase):
         self.assertEqual(state.count("oak_log"), 3)
         self.assertEqual(world.drop_observations, 0)
 
-    def test_two_distinct_stalled_clusters_replan_and_cache_full_volume_for_180s(self):
+    def test_two_distinct_stalled_clusters_replan_and_cache_full_volume_for_120s(self):
         first, same_cluster, second, third = (7, 64, 1), (8, 66, 0), (15, 66, 0), (22, 66, 0)
         world = BatchWorld(dict.fromkeys((first, same_cluster, second, third), "oak_log"))
         world.move_failures.update({first: "stalled", second: "stalled"})
@@ -165,13 +182,13 @@ class BatchDigAndWoodTests(unittest.TestCase):
             with self.assertRaisesRegex(Replan, "scout_island"):
                 drive(GatherWood(count=1), ex, state)
             recovery.assert_called_once()
-            self.assertEqual(world.moves, [(first, 14.0), (second, 14.0)])
+            self.assertEqual(world.moves, [(first, 12.0), (second, 12.0)])
             self.assertEqual(memo_for(state).get_spiral_cursor()["sector"], 1)
             cache.clear_stance_blacklist_if_moved([100, 64, 100])
-            clock.return_value = 179.9
+            clock.return_value = 119.9
             for x, y, z in (first, second):
                 self.assertTrue(all(cache.is_unreachable("gather_wood", (x + dx, y + dy, z + dz))
                                     for dx in range(-2, 3) for dy in range(-4, 5) for dz in range(-2, 3)))
             self.assertFalse(cache.is_unreachable("gather_wood", third))
-            clock.return_value = 180.0
+            clock.return_value = 120.0
             self.assertFalse(cache.is_unreachable("gather_wood", same_cluster))

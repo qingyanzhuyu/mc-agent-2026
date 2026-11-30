@@ -668,7 +668,7 @@ class RulePlanner:
             elif not self.target_goal and (
                 gid in self._abandoned_goals or is_goal_stopped_out(goal, self.ep_goal_fails)
             ) and not is_goal_stopped_out(goal, ep_goal_elapsed=self.ep_goal_elapsed):
-                candidates.append((1, effective_goal_cost(goal, self.telemetry), gid))
+                candidates.append((1, effective_goal_cost(goal, self.telemetry, state=state), gid))
 
         # 只在标准排序与战术展开都通过后提交解冻；探测不清除全局技能冷却。
         for priority, _, gid in sorted(candidates):

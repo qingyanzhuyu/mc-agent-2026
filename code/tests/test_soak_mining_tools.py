@@ -217,6 +217,16 @@ class MiningToolsTests(unittest.TestCase):
         self.assertEqual(steps[2]["pos"], [0, 63, 1])
         self.assertEqual(world.blocks[(2, 62, 0)], "stone")
 
+        # A fresh dispatch from the same approach must not try the failed east landing again.
+        world.st["pos"] = [0.5, 64, 0.5]
+        world.blocks[(0, 62, 2)] = "stone"
+        before = len(world.calls)
+        drive(make("mine_stone", {"count": 1}), ex, state)
+        self.assertEqual(
+            [args["pos"] for op, args in world.calls[before:] if op == "move_to"],
+            [[0.5, 63, 1.5]],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
