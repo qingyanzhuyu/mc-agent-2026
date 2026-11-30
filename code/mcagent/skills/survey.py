@@ -398,7 +398,6 @@ class SurveyIsland(Skill):
     def __init__(self, **args: Any) -> None:
         super().__init__(**args)
         self._completed_batch: bool = False
-        self._spiral_blocked = False
 
     @classmethod
     def blocked(cls, state) -> str:
@@ -421,13 +420,7 @@ class SurveyIsland(Skill):
         cur = memo.get_spiral_cursor(dimension=dim)
         return cur["ring"] < len(SPIRAL_RING_RADII) - 1 or cur["sector"] < 8
 
-    def mark_failed(self, *, cooldown_s: Optional[float] = None) -> None:
-        # 目标级冷却不会随位移解除；外扩受阻只使用位置冷却。
-        if not self._spiral_blocked:
-            super().mark_failed(cooldown_s=cooldown_s)
-
     def run(self, ex, state):
-        self._spiral_blocked = False
         st, dim = _require_ready_dim(ex, state, self.args["dimension"])
         sectors, radius, memo = self.args["sectors"], self.args["radius"], memo_for(state)
         spawn = memo.get_spawn(dimension=dim)
@@ -463,8 +456,12 @@ class SurveyIsland(Skill):
                 except Replan:
                     blocked_at = feet_pos(st)
                 memo.record_survey_spiral_block(blocked_at, dimension=dim)
-                self._spiral_blocked = True
-                raise Replan("扇区外扩全部移动受阻（疑似困在封闭地形），优先脱困后再体检")
+                raise EnvBlocked(
+                    "扇区外扩全部移动受阻（疑似困在封闭地形），优先脱困后再体检",
+                    missing_predicate="reachable_survey_waypoint",
+                    searched_volume=f"{dim} 外扩 {sectors} 个扇区（配置半径 {radius} 格）",
+                    wake_on="survey_spiral_ready",
+                )
         self._completed_batch = True
 
     def verify_done(self, state, before_counts=None) -> str:
