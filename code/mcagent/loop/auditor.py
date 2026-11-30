@@ -834,6 +834,13 @@ class SoakObserver:
         )
         self.write_summary()
 
+    def on_relog_mob_clear(self, telemetry: dict) -> None:
+        self._append_jsonl(self.timeline_path, {
+            "event": "relog_mob_clear",
+            "elapsed_s": self._elapsed_s(),
+            **telemetry,
+        })
+
     def on_llm_call(self, telemetry: dict) -> None:
         ms = float(telemetry.get("ms", 0.0))
         p_tok = _nonneg_int(telemetry.get("prompt_tokens"))

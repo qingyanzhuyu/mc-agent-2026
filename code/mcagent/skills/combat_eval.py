@@ -1,4 +1,4 @@
-"""双方战力评估与躲避可行性判断（纯只读决策 + 有界自卫反杀，严守单步单动作与 <400 行约束）。"""
+"""双方战力评估、躲避可行性与有界自卫反击。"""
 from __future__ import annotations
 
 import math
@@ -46,6 +46,43 @@ _HAZARD_BLOCKS: frozenset[str] = frozenset({
     "lava", "flowing_lava", "fire", "soul_fire", "magma_block",
     "water", "flowing_water", "sweet_berry_bush", "cactus",
 })
+
+RELOG_HOSTILE_RADIUS = 14
+_RELOG_NEUTRAL_MOBS = frozenset({"enderman", "zombified_piglin"})
+_RELOG_ORDINARY_MOBS = frozenset({"zombie", "skeleton", "drowned"})
+_RAID_MOBS = frozenset({"pillager", "vindicator", "ravager", "evoker", "vex", "witch"})
+_RELOG_GOAL_TARGETS = {
+    "kill_a_mob": frozenset({"zombie", "husk", "drowned", "spider", "slime", "silverfish", "endermite"}),
+    "deflect_arrow": RANGED_MOBS,
+    "sniper_duel": frozenset({"skeleton"}),
+    "cure_zombie_villager": frozenset({"zombie_villager"}),
+    "obtain_blaze_rod": frozenset({"blaze"}),
+    "get_wither_skull": frozenset({"wither_skeleton"}),
+    "prep_wither_3_skulls": frozenset({"wither_skeleton"}),
+    "summon_wither": frozenset({"wither"}),
+    "prep_nether_star": frozenset({"wither"}),
+    "kill_dragon": frozenset({"ender_dragon"}),
+    "free_the_end": frozenset({"ender_dragon"}),
+    "levitate": frozenset({"shulker"}),
+    "obtain_crying_obsidian": frozenset({"piglin"}),
+    "distract_piglin": frozenset({"piglin"}),
+    "whos_the_pillager_now": frozenset({"pillager"}),
+    "who_needs_rockets": frozenset({"breeze"}),
+    "voluntary_exile": frozenset({"pillager", "vindicator"}),
+    "prep_ominous_bottle": frozenset({"pillager", "vindicator"}),
+    "hero_of_the_village": _RAID_MOBS,
+    "totem_of_undying": _RAID_MOBS,
+    "return_to_sender": frozenset({"ghast"}),
+    "uneasy_alliance": frozenset({"ghast"}),
+    "spyglass_at_ghast": frozenset({"ghast"}),
+}
+
+
+@dataclass(frozen=True)
+class HostileRelog:
+    reason: str
+    hostiles: list[dict[str, Any]]
+    threat: str = ""
 
 
 @dataclass(frozen=True)
@@ -196,7 +233,9 @@ def evaluate_evasion_feasibility(ex: "Executor", state: "State", hostiles: Seque
     return EvasionAssessment(True, score, open_dirs, can_sprint, f"存在 {open_dirs} 条干地退路且可脱离（评分 {score:.2f}）")
 
 
-def observe_nearby_hostiles(ex: "Executor", state: "State", *, radius: float = 10.0) -> list[dict[str, Any]]:
+def observe_nearby_hostiles(
+    ex: "Executor", state: "State", *, radius: float = 10.0, require_entities: bool = False,
+) -> list[dict[str, Any]]:
     """只读采集半径内敌对生物，缺失实体接口时退化使用 `/status.nearest_hostile`。"""
     st = _state_snapshot(state)
     pos = st.get("pos")
@@ -205,11 +244,17 @@ def observe_nearby_hostiles(ex: "Executor", state: "State", *, radius: float = 1
     client = getattr(ex, "client", None)
     if client is not None and hasattr(client, "get_entities"):
         try:
-            resp = client.get_entities(radius=int(math.ceil(radius)))
+            resp = (client.get_entities(radius=math.ceil(radius), types=["hostile"]) if require_entities
+                    else client.get_entities(radius=math.ceil(radius)))
         except Exception:
+            if require_entities:
+                raise
             resp = None
-        if isinstance(resp, Mapping):
-            for ent in resp.get("entities") or ():
+        entities = resp.get("entities") if isinstance(resp, Mapping) else None
+        if require_entities and not isinstance(entities, list):
+            raise ApiError("internal", "缺少实体扫描结果")
+        if entities:
+            for ent in entities:
                 if not isinstance(ent, Mapping) or ent.get("type") != "hostile":
                     continue
                 health = ent.get("health")
@@ -219,13 +264,71 @@ def observe_nearby_hostiles(ex: "Executor", state: "State", *, radius: float = 1
                 dist = (math.dist(origin, (float(epos[0]), float(epos[1]), float(epos[2])))
                         if isinstance(epos, (list, tuple)) and len(epos) >= 3 else _num(ent.get("dist"), 99.0))
                 if dist <= radius:
-                    out.append({**dict(ent), "dist": round(dist, 2)})
-    if not out:
+                    out.append({**ent, "dist": dist if require_entities else round(dist, 2)})
+    elif require_entities:
+        raise ApiError("internal", "实体接口不可用")
+    if not out and not require_entities:
         nh = st.get("nearest_hostile")
         if isinstance(nh, Mapping) and nh.get("name") and _num(nh.get("dist"), 99.0) <= radius:
             out.append(dict(nh))
     out.sort(key=lambda e: _num(e.get("dist"), 99.0))
     return out
+
+
+def observe_active_relog_hostiles(ex: "Executor", state: "State") -> list[dict[str, Any]]:
+    """清场前后都要求实体查询成功；nearest_hostile 和 likely_attacker 均不能证明中立怪已激怒。"""
+    hostiles = observe_nearby_hostiles(ex, state, radius=RELOG_HOSTILE_RADIUS, require_entities=True)
+    for mob in hostiles:
+        mob["name"] = bare(mob.get("name")).strip().lower()
+    st = state.st
+    is_day = st.get("is_day")
+    if not isinstance(is_day, bool) and (tod := _num(st.get("time_of_day"), -1)) >= 0:
+        is_day = not (state.config.night_start <= tod % 24000 < state.config.night_end)
+    hurt = state.get_recent_hurt(max_age_s=30.0) or {}
+    attacker = hurt.get("source_entity") or {}
+    attacker_id, attacker_name = attacker.get("id"), bare(attacker.get("name"))
+    return [
+        mob for mob in hostiles
+        if (mob["name"] not in _RELOG_NEUTRAL_MOBS and (mob["name"] != "spider" or is_day is False))
+        or (attacker_id is not None and mob.get("id") == attacker_id and mob["name"] == attacker_name)
+    ]
+
+
+def should_relog_clear_hostiles(
+    ex: "Executor", state: "State", target_goal_id: Optional[str], *, target_mob: str = "",
+) -> Optional[HostileRelog]:
+    """目标怪只豁免个体战力触发，仍计入合围与数量。"""
+    if state.is_in_sealed_shelter():
+        return None
+    hostiles = observe_active_relog_hostiles(ex, state)
+    if len(hostiles) >= 3:
+        px, _, pz = state.pos
+        quadrants = set()
+        for mob in hostiles:
+            pos = mob.get("pos")
+            if pos:
+                dx, dz = pos[0] - px, pos[2] - pz
+                if dx or dz:
+                    quadrants.add((dx >= 0, dz >= 0))
+        return HostileRelog("surrounded" if len(quadrants) >= 3 else "hostile_count", hostiles)
+
+    goals = (target_goal_id or "").split(",")
+    close_threat = ""
+    for mob in hostiles:
+        name, dist = mob["name"], mob["dist"]
+        if name == target_mob or any(name in _RELOG_GOAL_TARGETS.get(gid.strip(), ()) for gid in goals):
+            continue
+        if len(hostiles) == 1 and name in _RELOG_ORDINARY_MOBS and dist > 8.0 and state.hp >= 10.0:
+            continue
+        if name in NEVER_MELEE_MOBS and (name != "creeper" or dist <= 7.0):
+            return HostileRelog("unwinnable_hostile", hostiles, name)
+        if dist <= 8.0:
+            power = evaluate_combat_power(state, (mob,))
+            if power.force_flee or power.win_ratio < 0.75:
+                close_threat = name
+    if close_threat and not evaluate_evasion_feasibility(ex, state, hostiles).can_evade:
+        return HostileRelog("unwinnable_hostile", hostiles, close_threat)
+    return None
 
 
 def _offhand_name(state: "State", st: Mapping[str, Any]) -> str:

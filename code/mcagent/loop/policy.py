@@ -726,7 +726,7 @@ class RulePlanner:
                 cleared.append(k)
         return cleared
 
-    def _build_emergency_escape(self, intent: str, state: State) -> Optional[Skill]:
+    def _build_emergency_escape(self, intent: str, state: State, *, confirmed: bool = False) -> Optional[Skill]:
         cls = self.registry.get("emergency_escape")
         if cls is None and self.registry is REGISTRY:
             try:
@@ -734,7 +734,7 @@ class RulePlanner:
                 cls = self.registry.get("emergency_escape")
             except Exception:
                 cls = None
-        if cls is None or not skill_choice.meets_verification(cls, self.min_verified) or cls.blocked(state):
+        if cls is None or not skill_choice.meets_verification(cls, self.min_verified) or (not confirmed and cls.blocked(state)):
             return None
         args: dict[str, Any] = {}
         intent_param = cls.params.get("intent")
@@ -749,6 +749,9 @@ class RulePlanner:
                     args["intent"] = "flee"
             else:
                 args["intent"] = "douse" if intent == "escape_lava" else intent
+        if confirmed:
+            # A fresh scan after reconnect establishes the hazard even beyond the normal 12-block start gate.
+            return cls(**args)
         return self._try_make("emergency_escape", args, state)
 
     def make_relocate_skill(self, state: State) -> Optional[Skill]:
@@ -760,13 +763,15 @@ class RulePlanner:
             return sc
         return self._build_emergency_escape("flee", state)
 
-    def _choose_safety_escape(self, state: State) -> Optional[PlanDecision]:
+    def _choose_safety_escape(self, state: State, *, relog_reason: Optional[str] = None) -> Optional[PlanDecision]:
         """消费 `SafetyMonitor` 软/硬安全意图与直读物理险情，优先派发 `EmergencyEscape`，否则平稳回退 `scout_island`。"""
         extracted = _extract_escape_intent(state)
+        if extracted is None and relog_reason is not None:
+            extracted = "flee", relog_reason
         if extracted is None:
             return None
         intent, why = extracted
-        esc = self._build_emergency_escape(intent, state)
+        esc = self._build_emergency_escape(intent, state, confirmed=relog_reason is not None)
         if esc is not None:
             return PlanDecision(esc, "rule", f"安全意图应急脱险 ({intent}: {why})", safety_escape=True)
         # 应急技能不可用或本轮失败尚在冷却：换 scout 的地形脱困路线，不立即重跑同一技能。
@@ -1940,6 +1945,12 @@ class CampaignPlanner:
     def current_objective(self) -> Optional[Objective]: return self._strategy.current_objective
     @current_objective.setter
     def current_objective(self, obj: Optional[Objective]) -> None: self._strategy.current_objective = obj
+
+    @property
+    def relog_target_goal(self) -> Optional[str]:
+        obj = self.current_objective
+        return self._last_selected_goal_id or (obj.goal_id if obj else self.target_goal)
+
     @property
     def recent_objectives(self) -> deque[ObjectiveRecord]: return self._strategy.recent_objectives
 
@@ -2032,6 +2043,9 @@ class CampaignPlanner:
 
     def make_relocate_skill(self, state: State) -> Optional[Skill]:
         return self.rules.make_relocate_skill(state)
+
+    def plan_relog_escape(self, state: State) -> Optional[PlanDecision]:
+        return self.rules._choose_safety_escape(state, relog_reason="重连后原区块仍有主动敌怪")
 
     def record_environment_block(self, skill: Skill, error: EnvBlocked, state: State) -> None:
         self.release_skill_materials()

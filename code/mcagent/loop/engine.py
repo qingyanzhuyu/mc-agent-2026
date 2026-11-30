@@ -17,6 +17,9 @@ from typing import Callable, Optional
 from ..client import FATAL, ApiError, Client
 from ..runtime import EnvBlocked, Executor, Fatal, Replan, Safety, SafetyMonitor, State, _inv_fingerprint, has_equipped_armor
 from ..skills.base import Skill, failure
+from ..skills.combat_eval import (
+    RELOG_HOSTILE_RADIUS, HostileRelog, observe_active_relog_hostiles, should_relog_clear_hostiles,
+)
 from ..skills.items import bare
 from ..skills.ore_ledger import ores_for_dimension, record_ore_observations
 from ..skills.world_memo import STRUCTURE_FINGERPRINTS, entity_landmark_tags, memo_for, structure_tags_for
@@ -53,11 +56,14 @@ class LoopConfig:
     roadside_scan_radius: int = 48
     roadside_scan_limit: int = 64
     roadside_scan_move_dist: float = 8.0
+    enable_mob_relog: bool = True
 
 
 _DEATH_CODES = frozenset({"dead", "death_loop_cooldown"})
 # 会话级错误：交给 `_recover_session_or_respawn` 处理，而不是按瞬时故障退避
 SESSION_CODES: frozenset[str] = _DEATH_CODES | {"not_connected", "wrong_server"}
+_RELOG_COOLDOWN_S = 60.0
+_RELOG_CHUNK_BACKOFF_S = 180.0
 _SPAWN_STALL_CONNECT_AFTER_S = 20.0
 _SPAWN_STALL_DEADLINE_S = 35.0
 
@@ -189,6 +195,9 @@ class MainLoop:
             str(self.state.st.get("dimension") or "overworld") if self.state.st else None
         )
         self._unreleased_busy_streak: int = 0
+        self._relog_after = -math.inf
+        self._relog_chunk_after: dict[tuple[str, int, int], float] = {}
+        self._relog_escape_chunk: Optional[tuple[str, int, int]] = None
 
     def _recover_stuck_busy_session(self) -> bool:
         """连续多次 /stop 仍未释放服务端 busy 锁时，执行 /disconnect + 重连自愈，防整场僵死。"""
@@ -223,6 +232,95 @@ class MainLoop:
         except Exception as e:
             self.log(f"[loop] busy 死锁重连异常，交由下一拍继续恢复: {e}")
             return False
+
+    def _relog_chunk(self) -> Optional[tuple[str, int, int]]:
+        pos = self._pos_tuple(self.state)
+        if pos is None:
+            return None
+        return bare(self.state.st.get("dimension") or "overworld"), math.floor(pos[0] / 16), math.floor(pos[2] / 16)
+
+    def _maybe_relog_clear_hostiles(self, active_skill: Optional[Skill] = None) -> bool:
+        now = self._clock()
+        if not self.config.enable_mob_relog or now < self._relog_after:
+            return False
+        st = self.state.st
+        nearest = st.get("nearest_hostile") or {}
+        if not st.get("ready") or nearest.get("dist", math.inf) > RELOG_HOSTILE_RADIUS:
+            return False
+        if st.get("on_ground") is False or any(st.get(flag) for flag in ("in_lava", "submerged", "on_fire")):
+            return False  # Physical hazards need in-world escape.
+        chunk = self._relog_chunk()
+        if chunk is None or now < self._relog_chunk_after.get(chunk, -math.inf):
+            return False
+        goal = getattr(self.planner, "relog_target_goal", None) or self.config.target_goal
+        target_mob = bare(active_skill.args.get("target")) if active_skill else ""
+        if not target_mob and self.planner.mode == "focus":
+            target_mob = bare(getattr(self.planner, "focus_args", {}).get("target"))
+        try:
+            trigger = should_relog_clear_hostiles(self.executor, self.state, goal, target_mob=target_mob)
+            if trigger is None:
+                return False
+            # Only called between synchronous Executor actions. /stop also releases held controls.
+            self.executor.stop(raise_on_error=True)
+        except ApiError as e:
+            if e.kind == FATAL:
+                raise
+            return False  # No confirmed threat/lock release; leave existing safety policy in charge.
+
+        if active_skill is not None:
+            active_skill.abort()
+            self.planner.release_skill_materials()
+            if self.observer is not None:
+                if self.state.st.get("sneaking") or self.state.st.get("blocking"):
+                    try:
+                        self.state.refresh_status(self.client, max_age_s=0)
+                    except ApiError as e:
+                        if e.kind == FATAL:
+                            raise
+                self.observer.on_skill_end(active_skill, "safety_preempted", self.state)
+        self._relog_clear_hostiles(trigger, chunk)
+        return True
+
+    def _relog_clear_hostiles(self, trigger: HostileRelog, chunk: tuple[str, int, int]) -> None:
+        self._relog_after = self._clock() + _RELOG_COOLDOWN_S
+        self.log(f"[loop] relog_mob_clear: {trigger.reason} ({len(trigger.hostiles)} hostiles, threat={trigger.threat})")
+        remaining = None
+        backoff_s = 0.0
+        error_code = ""
+        try:
+            # API v1.3.21 §§2,7: the client enforces 31s from the acknowledged disconnect.
+            self.client.disconnect()
+            self.client.ensure_connected(min_interval_s=31.0)
+            self.state.set_status(self.client.wait_ready(timeout=60))
+            self.state.invalidate_inventory()
+            self.state.refresh_inventory(self.client)
+            self.state.drain(self.client)
+            self._unreleased_busy_streak = 0
+            if not self._is_dead_now():
+                remaining = len(observe_active_relog_hostiles(self.executor, self.state))
+                now = self._clock()
+                self._relog_chunk_after = {key: until for key, until in self._relog_chunk_after.items() if now < until}
+                if remaining and self._relog_chunk() == chunk:
+                    backoff_s = _RELOG_CHUNK_BACKOFF_S
+                    self._relog_chunk_after[chunk] = now + backoff_s
+                    self._relog_escape_chunk = chunk
+        except ApiError as e:
+            error_code = e.code
+            if e.kind == FATAL:
+                raise
+            self._note_outage(e)
+            self.log(f"[loop] relog_mob_clear 未完成，交回常规状态与会话恢复: {e}")
+        finally:
+            if self.observer is not None:
+                self.observer.on_relog_mob_clear({
+                    "reason": trigger.reason,
+                    "threat": trigger.threat,
+                    "before_hostiles": trigger.hostiles,
+                    "remaining_hostiles": remaining,
+                    "chunk": chunk,
+                    "chunk_backoff_s": backoff_s,
+                    "error_code": error_code,
+                })
 
     def _do_sleep(self, seconds: float) -> None:
         if self._custom_sleep is not None:
@@ -603,9 +701,9 @@ class MainLoop:
             return "max_deaths_reached"
         return None
 
-    def _refresh_world_state(self, *, inventory_only: bool = False) -> None:
+    def _refresh_world_state(self, *, inventory_only: bool = False, force_status: bool = False) -> None:
         if not inventory_only:
-            self.state.refresh_status(self.client)
+            self.state.refresh_status(self.client, max_age_s=0 if force_status else None)
             self.state.drain(self.client)
         if self.state.inventory_dirty or not self.state.inventory:
             self.state.refresh_inventory(self.client)
@@ -634,7 +732,7 @@ class MainLoop:
         return bool(limit > 0 and self._outage_since is not None
                     and self._clock() - self._outage_since >= limit)
 
-    def _refresh_with_backoff(self, *, inventory_only: bool = False) -> bool:
+    def _refresh_with_backoff(self, *, inventory_only: bool = False, force_status: bool = False) -> bool:
         """刷新状态；非致命、非会话类错误按指数退避重试。
 
         返回 True 表示刷新成功；False 表示重试用尽、本拍应跳过。
@@ -642,7 +740,7 @@ class MainLoop:
         """
         for attempt in range(max(0, self.config.transient_retries) + 1):
             try:
-                self._refresh_world_state(inventory_only=inventory_only)
+                self._refresh_world_state(inventory_only=inventory_only, force_status=force_status)
             except ApiError as e:
                 if e.code == "not_ready":
                     self._refresh_not_ready_streak += 1
@@ -949,6 +1047,7 @@ class MainLoop:
         deaths_recovered = 0
         stop_reason = "stopped"
         active_skill: Optional[Skill] = None
+        refresh_after_relog = False
 
         monitor = (
             SafetyMonitor(
@@ -1014,13 +1113,15 @@ class MainLoop:
 
                 pre_inv_fp = _inv_fingerprint(self.state.inventory) or {}
                 try:
-                    if self._use_async_observation(monitor):
+                    if not refresh_after_relog and self._use_async_observation(monitor):
                         if self.state.inventory_dirty or not self.state.inventory:
                             refreshed = self._refresh_with_backoff(inventory_only=True)
                         else:
                             refreshed = True
                     else:
-                        refreshed = self._refresh_with_backoff()
+                        refreshed = self._refresh_with_backoff(force_status=refresh_after_relog)
+                        if refreshed:
+                            refresh_after_relog = False
                 except ApiError as e:
                     if e.code not in SESSION_CODES and e.code != "not_ready":
                         raise  # 只剩致命错误
@@ -1061,7 +1162,16 @@ class MainLoop:
                         stop_reason = "goal_reached"
                         break
 
-                decision = self.planner.select(self.state, list(self.recent_failures))
+                decision = None
+                if self._relog_escape_chunk is not None:
+                    chunk, self._relog_escape_chunk = self._relog_escape_chunk, None
+                    if chunk == self._relog_chunk():
+                        decision = self.planner.plan_relog_escape(self.state)
+                elif self._maybe_relog_clear_hostiles():
+                    refresh_after_relog = True
+                    continue
+                if decision is None:
+                    decision = self.planner.select(self.state, list(self.recent_failures))
                 if decision.skill is None:
                     if getattr(decision, "stop_episode", False):
                         if self.observer is not None:
@@ -1181,6 +1291,7 @@ class MainLoop:
                     before_counts = self.observer.on_skill_start(active_skill, decision.source, decision.reason, self.state)
                 if callable(verifier) and before_counts is None:
                     before_counts = _inv_fingerprint(self.state.inventory) or {}
+                steps_at_skill_start = steps
 
                 died_during_skill = False
                 skill_t0 = time.monotonic()
@@ -1214,6 +1325,11 @@ class MainLoop:
                         if self._is_dead_now():
                             died_during_skill = True
                             raise Replan("角色已死亡，中断当前技能等待重生")
+
+                        if steps > steps_at_skill_start and self._maybe_relog_clear_hostiles(active_skill):
+                            active_skill = None
+                            refresh_after_relog = True
+                            break
 
                         done = active_skill.step(self.executor, self.state)
                         if done:

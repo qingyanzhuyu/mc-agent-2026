@@ -349,6 +349,7 @@ def main(argv: list[str] | None = None) -> int:
         stop_on_goal=stop_on_goal,
         checkpoint_path=args.checkpoint,
         failure_cooldown_cap_s=cooldown_cap,
+        enable_mob_relog=not official,  # Official use pending organizer confirmation.
     )
     loop = MainLoop(client, state, executor, planner, config=loop_cfg, observer=observer)
     try:
