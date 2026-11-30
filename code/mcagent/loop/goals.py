@@ -18,8 +18,9 @@ from typing import Any, Collection, Mapping, Optional, Sequence
 
 from ..runtime import State, has_equipped_armor
 from ..skills import REGISTRY, bind_args
+from ..skills.combat_scene import SKELETONS
 from ..skills.furnace_lease import lease_book_for
-from ..skills.items import STONE_OR_BETTER_PICKS, best_pickaxe
+from ..skills.items import STONE_OR_BETTER_PICKS, bare, best_pickaxe
 from ..skills.survival_camp import plan_wool_dyeing
 from ..skills.survival_food import cooked_food_count, inventory_food_restore
 from ..skills.world_memo import memo_for
@@ -436,7 +437,12 @@ GOALS: tuple[GoalSpec, ...] = (
         score=15,
         skill="deflect_skeleton_arrow",
         prereq_goals=("smelt_iron",),
+        prereq_items=("shield>=1",),
         done_advancements=("minecraft:story/deflect_arrow",),
+        gather_fallbacks=(
+            ("shield|iron_ingot>=1", "smelt_iron", (("count", 1),)),
+            ("shield>=1", "craft_iron_gear", (("item", "shield"),)),
+        ),
         budget_s=180.0,
         max_fails_per_ep=3,
         stop_loss=True,
@@ -1007,11 +1013,16 @@ GOALS: tuple[GoalSpec, ...] = (
         skill="catch_aquatic_mob",
         skill_args=(("target", "fish"),),
         prereq_goals=("smelt_iron",),
+        prereq_items=("bucket|water_bucket>=1",),
         done_advancements=("minecraft:husbandry/tactical_fishing",),
+        gather_fallbacks=(
+            ("bucket|water_bucket|iron_ingot>=3", "smelt_iron", (("count", 3),)),
+            ("bucket|water_bucket>=1", "craft_iron_gear", (("item", "bucket"),)),
+        ),
         budget_s=240.0,
         max_fails_per_ep=3,
         stop_loss=True,
-        est_cost_s=120.0,
+        est_cost_s=50.0,
         stage="graduated",
         editable_files=_T2_OVERWORLD_EDITABLE,
     ),
@@ -2848,7 +2859,6 @@ def survival_readiness_multiplier(
 
     has_sword = any(state.count(s) >= 1 for s in _SWORD_ITEMS)
     has_food_reserve = cooked_food_count(state) >= 6 or inventory_food_restore(state) >= 18
-    has_iron_pick = any(state.count(p) >= 1 for p in IRON_OR_BETTER_PICKS)
     has_shield = state.count("shield") >= 1
     has_iron_armor = has_equipped_armor(state) or any(state.count(a) >= 1 for a in _IRON_PLUS_ARMOR_ITEMS)
 
@@ -2861,7 +2871,6 @@ def survival_readiness_multiplier(
     # (b) Post-Iron Survival Foundation Gate
     lookup = active_goals_by_id if active_goals_by_id is not None else GOAL_MAP
     smelt_iron_spec = lookup.get("smelt_iron") or GOAL_MAP.get("smelt_iron")
-    iron_tools_spec = lookup.get("iron_tools") or GOAL_MAP.get("iron_tools")
     iron_ingots = state.count("iron_ingot")
     if (
         root_goal.id in _EARLY_IRON_SCORE_GOALS
@@ -2877,12 +2886,7 @@ def survival_readiness_multiplier(
         or iron_ingots >= 1
         or state.count("iron_pickaxe") >= 1
     )
-    iron_tools_done = has_iron_pick or (
-        iron_tools_spec is not None and is_goal_achieved(iron_tools_spec, state, completed_advs, memo=resolved_memo)
-    )
     if iron_stage_started:
-        if root_goal.id == "deflect_arrow" and iron_tools_done and not has_shield and hp >= 14.0:
-            mult *= 2.8
         if not has_iron_armor and not has_shield:
             if root_goal.id in _NAKED_POST_IRON_RISKY_ROOTS or (
                 dim == "overworld" and root_goal.id in NETHER_END_HIGH_RISK_GOALS
@@ -2890,6 +2894,19 @@ def survival_readiness_multiplier(
                 mult *= 0.2
             elif root_goal.id == "allay_deliver_item_to_player":
                 mult *= 0.25
+
+    deflect_ready = (
+        root_goal.id == "deflect_arrow"
+        and hp >= 12.0
+        and (has_shield or (iron_ingots >= 1 and total_planks(state) >= 6))
+    )
+    if deflect_ready:
+        hostile = st.get("nearest_hostile")
+        skeleton_observed = isinstance(hostile, Mapping) and bare(hostile.get("name")) in SKELETONS
+        overworld_night = dim == "overworld" and resolved_day is False
+        mult *= 3.5 if has_shield and (overworld_night or skeleton_observed) else 2.8
+    elif root_goal.id == "tactical_fishing" and (state.count("bucket") or state.count("water_bucket")):
+        mult *= 2.5
 
     # (d) KeepInventory=False Nether/End Camp-Protection Gate (docs/11 §八 + docs/15)
     # 仅在铁器已具基础护甲/盾牌准备跨维时介入，避免与早期/裸装基础门叠加破坏既有分段斜率。
@@ -2930,7 +2947,8 @@ def survival_readiness_multiplier(
             elif step_goal.id in _NIGHT_SURFACE_GOALS:
                 mult *= 0.15 if (not has_iron_armor and not has_shield) else 0.5
             elif step_goal.id in _NIGHT_COMBAT_GOALS or root_goal.id in _NIGHT_COMBAT_GOALS:
-                if not (has_iron_armor and has_shield and hp >= 16.0):
+                # Ready deflection has its own ranking; the skill still checks combat safety.
+                if not deflect_ready and not (has_iron_armor and has_shield and hp >= 16.0):
                     mult *= 0.15
             elif step_goal.id in _NIGHT_UNDERGROUND_GOALS:
                 mult *= 1.6
@@ -3034,7 +3052,14 @@ def rank_actionable_goals(
                     node_downstream_score[x.id] = node_downstream_score.get(x.id, 0) + g.score
 
     # 第 2 遍：保留原始 path_score / path_cost / roi，同时按共享子图分摊成本计算 marginal_roi 排序
-    raw_candidates: list[tuple[tuple[int, int, int, float, float, int], GoalPlanStep]] = []
+    # A new fishing bucket costs three ingots; leave three for the first iron pickaxe.
+    defer_fishing_bucket = (
+        3 <= state.count("iron_ingot") < 6
+        and "minecraft:story/iron_tools" not in completed_advs
+        and not state.count("iron_pickaxe")
+        and not (state.count("bucket") or state.count("water_bucket"))
+    )
+    raw_candidates: list[tuple[tuple[bool, int, int, int, float, float, int], GoalPlanStep]] = []
     for g, chain in actionable_chains:
         p_score = sum(x.score for x in chain if not is_goal_achieved(x, state, completed_advs, memo=resolved_memo))
         p_cost = sum(effective_goal_cost(x, telemetry) for x in chain)
@@ -3073,6 +3098,7 @@ def rank_actionable_goals(
             else 0
         )
         prio = (
+            not (defer_fishing_bucket and chain[0].id == "tactical_fishing"),
             1 if g.id in target_ids else 0,
             sleep_prio,
             1 if p_score > 0 else 0,

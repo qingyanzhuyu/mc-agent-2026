@@ -270,7 +270,7 @@ class TestSurvivalReadinessGates(unittest.TestCase):
         idx_no_pick = {s.root_goal.id: i for i, s in enumerate(ranked_no_pick)}
         self.assertLess(idx_no_pick["iron_tools"], idx_no_pick["lava_bucket"])
 
-        # 2) 铁靴保留铁期加权；盾牌进度仍取决于铁镐、盾牌与血量。
+        # 2) 铁靴保留铁期加权；盾牌材料齐备时独立加权。
         post_pick = _make_state(
             items={
                 "iron_pickaxe": 1,
@@ -279,6 +279,7 @@ class TestSurvivalReadinessGates(unittest.TestCase):
                 "cooked_beef": 6,
                 "furnace": 1,
                 "stick": 4,
+                "oak_planks": 6,
             },
             health=20.0,
             is_day=True,
@@ -315,7 +316,7 @@ class TestSurvivalReadinessGates(unittest.TestCase):
         for priority_gid in ("obtain_armor", "deflect_arrow", "lava_bucket"):
             self.assertLess(idx_naked[priority_gid], idx_naked[diamond_slot_root])
 
-        # Verify deflect_arrow loses 2.8x boost when hp < 14
+        # 即使盾牌材料齐备，生命低于 12 也不给格挡目标加权。
         low_hp = _make_state(
             items={
                 "iron_pickaxe": 1,
@@ -323,8 +324,9 @@ class TestSurvivalReadinessGates(unittest.TestCase):
                 "stone_sword": 1,
                 "cooked_beef": 6,
                 "furnace": 1,
+                "oak_planks": 6,
             },
-            health=13.0,
+            health=11.9,
             is_day=True,
         )
         self.assertAlmostEqual(
@@ -332,7 +334,7 @@ class TestSurvivalReadinessGates(unittest.TestCase):
             1.0,
         )
 
-        # 3) 铁期三项达成且已有护甲与盾牌后，恢复钻石链优先。
+        # 3) 盾牌到手先推进格挡；格挡达成后恢复钻石链优先。
         for armor_kwargs in (
             {"armor_points": 2},
             {"items_extra": {"iron_boots": 1}},
@@ -354,6 +356,10 @@ class TestSurvivalReadinessGates(unittest.TestCase):
             )
             completed_iron = completed_pick | {"minecraft:story/obtain_armor", "minecraft:story/lava_bucket"}
             ranked_geared = rank_actionable_goals(geared, GOALS, completed_advs=completed_iron, is_day=True)
+            self.assertEqual(ranked_geared[0].root_goal.id, "deflect_arrow")
+            ranked_geared = rank_actionable_goals(
+                geared, GOALS, completed_advs=completed_iron | {"minecraft:story/deflect_arrow"}, is_day=True,
+            )
             self.assertIn(ranked_geared[0].root_goal.id, ("shiny_gear", "mine_diamond"))
 
     def test_raw_step_roi_fields_unmodified_by_multiplier(self) -> None:
@@ -508,10 +514,10 @@ class TestDayNightDualTrackRanking(unittest.TestCase):
                 survival_readiness_multiplier(GOAL_MAP[surf], GOAL_MAP[surf], armored_hp16, (), is_day=False),
                 0.5,
             )
-        for combat in ("kill_a_mob", "deflect_arrow"):
+        for combat, expected in (("kill_a_mob", 1.0), ("deflect_arrow", 3.5)):
             self.assertAlmostEqual(
                 survival_readiness_multiplier(GOAL_MAP[combat], GOAL_MAP[combat], armored_hp16, (), is_day=False),
-                1.0,
+                expected,
             )
 
         armored_hp14 = _make_state(
@@ -519,10 +525,10 @@ class TestDayNightDualTrackRanking(unittest.TestCase):
             health=14.0,
             is_day=False,
         )
-        for combat in ("kill_a_mob", "deflect_arrow"):
+        for combat, expected in (("kill_a_mob", 0.15), ("deflect_arrow", 3.5)):
             self.assertAlmostEqual(
                 survival_readiness_multiplier(GOAL_MAP[combat], GOAL_MAP[combat], armored_hp14, (), is_day=False),
-                0.15,
+                expected,
             )
 
     def test_daytime_discounts_sleep_and_keeps_surface_normal(self) -> None:
