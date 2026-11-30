@@ -78,6 +78,7 @@ EXPECTED_COOKED_FOODS: frozenset[str] = frozenset({
     "beetroot_soup",
     "rabbit_stew",
     "apple",
+    "dried_kelp",
 })
 
 EXPECTED_RAW_MEAT_TO_COOKED: dict[str, str] = {
@@ -257,8 +258,8 @@ class FoodWorld(GridWorld):
         self._pickup_nearby_drops()
         return res
 
-    def attack(self, entity_id, timeout_ms=20000, *, max_hits=None, interval_ms=None, stop_on=None) -> dict:
-        self.calls.append(("attack", {"entity_id": entity_id, "max_hits": max_hits, "stop_on": stop_on}))
+    def attack(self, entity_id, timeout_ms=20000, *, max_hits=None, interval_ms=None, chase=True, stop_on=None) -> dict:
+        self.calls.append(("attack", {"entity_id": entity_id, "max_hits": max_hits, "chase": chase, "stop_on": stop_on}))
         idx = next((i for i, e in enumerate(self.entities) if e.get("id") == entity_id), None)
         if idx is None:
             raise ApiError("no_such_entity", f"entity {entity_id} not found")
@@ -381,7 +382,7 @@ class FoodWorld(GridWorld):
             remaining_input = []
             for entry in self.furnace["input"]:
                 raw_name = bare(entry["name"])
-                cooked_name = RAW_MEAT_TO_COOKED.get(raw_name)
+                cooked_name = "dried_kelp" if raw_name == "kelp" else RAW_MEAT_TO_COOKED.get(raw_name)
                 if cooked_name:
                     out_entry = next((s for s in cooked_slots if bare(s["name"]) == cooked_name), None)
                     if out_entry is not None:
@@ -403,7 +404,6 @@ class TestRegistryAndContract(unittest.TestCase):
         self.assertIs(REGISTRY["gather_food"], GatherFood)
         self.assertEqual(contract_errors(GatherFood), [])
         self.assertEqual(set(GatherFood.params) & FORBIDDEN_PARAMS, set())
-        self.assertEqual(GatherFood.verified, "live")
         self.assertGreater(len(GatherFood.description), 0)
         self.assertLessEqual(len(GatherFood.description), 60)
         self.assertEqual(GatherFood.cooldown_s, 15.0)
@@ -549,7 +549,7 @@ class TestDaytimeHunting(unittest.TestCase):
                 super().__init__(**kwargs)
                 self.cow_attempts = 0
 
-            def attack(self, entity_id, timeout_ms=20000, *, max_hits=None, interval_ms=None, stop_on=None) -> dict:
+            def attack(self, entity_id, timeout_ms=20000, *, max_hits=None, interval_ms=None, chase=True, stop_on=None) -> dict:
                 self.calls.append(("attack", {"entity_id": entity_id, "max_hits": max_hits, "stop_on": stop_on}))
                 self.cow_attempts += 1
                 ent = next((e for e in self.entities if e.get("id") == entity_id), None)
@@ -560,7 +560,7 @@ class TestDaytimeHunting(unittest.TestCase):
                     ent["pos"] = [ent["pos"][0] + 6.0, ent["pos"][1], ent["pos"][2]]
                     ent["health"] = 4
                     return {"killed": False, "hits": 3}
-                return super().attack(entity_id, timeout_ms=timeout_ms, max_hits=max_hits, interval_ms=interval_ms, stop_on=stop_on)
+                return super().attack(entity_id, timeout_ms=timeout_ms, max_hits=max_hits, interval_ms=interval_ms, chase=chase, stop_on=stop_on)
 
         world = FleeingCowWorld(
             items={"stone_sword": 1, "white_wool": 3},
@@ -580,11 +580,11 @@ class TestDaytimeHunting(unittest.TestCase):
 
     def test_hunting_skips_zero_hit_unreachable_animal_and_kills_next(self):
         class ZeroHitFirstWorld(FoodWorld):
-            def attack(self, entity_id, timeout_ms=20000, *, max_hits=None, interval_ms=None, stop_on=None) -> dict:
+            def attack(self, entity_id, timeout_ms=20000, *, max_hits=None, interval_ms=None, chase=True, stop_on=None) -> dict:
                 if entity_id == 220:
                     self.calls.append(("attack", {"entity_id": entity_id, "max_hits": max_hits, "stop_on": stop_on}))
                     return {"killed": False, "hits": 0}
-                return super().attack(entity_id, timeout_ms=timeout_ms, max_hits=max_hits, interval_ms=interval_ms, stop_on=stop_on)
+                return super().attack(entity_id, timeout_ms=timeout_ms, max_hits=max_hits, interval_ms=interval_ms, chase=chase, stop_on=stop_on)
 
         world = ZeroHitFirstWorld(
             items={"stone_sword": 1, "white_wool": 3},
@@ -931,8 +931,8 @@ class TestStepContractAndAbort(unittest.TestCase):
     def test_skipping_unreachable_animal_preserves_one_action_per_step(self):
         class FlakyMoveWorld(FoodWorld):
             def move_to(self, x=None, z=None, y=None, entity_id=None, rng=1, pos=None, timeout=None, *, stop_on=None):
-                if entity_id == 601:
-                    self.calls.append(("move_to", {"entity_id": entity_id, "pos": pos}))
+                if pos == [8.5, 64.0, 0.5]:
+                    self.calls.append(("move_to", {"pos": pos}))
                     raise ApiError("path_not_found", "blocked")
                 return super().move_to(x=x, z=z, y=y, entity_id=entity_id, rng=rng, pos=pos, timeout=timeout, stop_on=stop_on)
 

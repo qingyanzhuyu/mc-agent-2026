@@ -38,7 +38,7 @@ from ..skills.world_memo import format_memo_summary, memo_for
 from . import subgoals as subgoals_mod
 from .context import DecisionContext, ObjectiveRecord, count_pending_landmark_goals, is_daytime
 from .goals import (
-    DEFAULT_CAMPAIGN_STAGES, GOALS, HUB_DOWNSTREAM_THRESHOLD, OFFICIAL_CAMPAIGN_STAGES,
+    DEFAULT_CAMPAIGN_STAGES, GOALS, GOAL_MAP, HUB_DOWNSTREAM_THRESHOLD, OFFICIAL_CAMPAIGN_STAGES,
     STONE_OR_BETTER_PICKS, GoalSpec,
     check_item_expr, compute_hub_goal_ids, diagnose_goal_gap, is_goal_achieved, is_goal_stopped_out,
     is_prereq_satisfied, normalize_goal_ids, rank_actionable_goals, resolve_active_goals,
@@ -87,6 +87,10 @@ class PlanDecision:
     cooldown_blocked: bool = False
     blocked_goal_id: Optional[str] = None
     safety_escape: bool = False
+
+
+def _needs_surface_food(food: float, hp: float) -> bool:
+    return food <= 14.0 or hp < 16.0
 
 
 def _clear_state_safety_intent(state: State) -> None:
@@ -1138,6 +1142,9 @@ class RulePlanner:
                 return PlanDecision(None, "idle", f"低血量自然回血驻留 (hp={hp:.1f}, food={food:.0f})")
         return None
 
+    def _has_first_iron(self, state: State) -> bool:
+        return is_goal_achieved(GOAL_MAP["smelt_iron"], state, self.completed_advancements)
+
     def choose_proactive_survival(self, state: State) -> Optional[PlanDecision]:
         """Sprint 1.4 主动生存策略层（营地存取、受控捡尸、食物底仓、夜宿跳过、铁盾补齐）。"""
         if not self.target_goal and (bunker := self._choose_nether_landing_bunker(state)) is not None:
@@ -1271,15 +1278,19 @@ class RulePlanner:
             gf_lease = self._try_make("gather_food", {"target_restore": TWO_DAY_FOOD_RESTORE, "cook": True, "hunt": False}, state)
             if gf_lease is not None:
                 return PlanDecision(gf_lease, "rule", "熟食熔炉租约已就绪，回炉取回熟肉防遗弃")
-        eff_restore = effective_food_restore(state)
-        needs_food_now = food <= 17.0 or hp < 18.0
-        proactive_food_ok = has_sword and not (self._hub_suspensions and not self._rank(state))
-        if near_surface_for_camp and eff_restore < FOOD_RESERVE_LOW_WATER and day is True and not _is_dusk_or_night(state) and safe_12 and (needs_food_now or proactive_food_ok):
+        if (
+            near_surface_for_camp and day is True and not _is_dusk_or_night(state) and safe_12
+            and (_needs_surface_food(food, hp) or (
+                self._has_first_iron(state)
+                and (food <= 17.0 or hp < 18.0 or (has_sword and not (self._hub_suspensions and not self._rank(state))))
+            ))
+            and (eff_restore := effective_food_restore(state)) < FOOD_RESERVE_LOW_WATER
+        ):
             gf = self._try_make("gather_food", {"target_restore": TWO_DAY_FOOD_RESTORE, "cook": True, "hunt": True}, state)
             if gf is not None:
                 return PlanDecision(gf, "rule", f"食物底仓不足(有效={eff_restore}<{FOOD_RESERVE_LOW_WATER})，白天补粮至两天量({TWO_DAY_FOOD_RESTORE})")
         if (
-            raw_meat_count(state) >= 1
+            (raw_meat_count(state) > 0 or state.count("kelp") > 0)
             and cooked_food_restore(state) < TWO_DAY_FOOD_RESTORE
             and best_fuel_for(state, 1, allow_lava_bucket=False) is not None
             and has_furnace_ready
@@ -1287,7 +1298,7 @@ class RulePlanner:
         ):
             gf_cook = self._try_make("gather_food", {"target_restore": TWO_DAY_FOOD_RESTORE, "cook": True, "hunt": False}, state)
             if gf_cook is not None:
-                return PlanDecision(gf_cook, "rule", f"营地有熔炉且持有生肉({raw_meat_count(state)})与燃料，仅烤肉熟化(不狩猎)")
+                return PlanDecision(gf_cook, "rule", "营地有熔炉、食材与燃料，仅烹煮食物(不狩猎)")
 
         # 8. Night Bed Sleep Fast-Path（提前到原版早夜 12542 / 雷暴抢睡，抢在 13000 刷怪前 23s 过夜）
         has_wool_for_bed = any(state.count(w) >= 3 for w in _WOOL_ITEMS)
@@ -2022,6 +2033,8 @@ class CampaignPlanner:
                 pass
         food = float(st.get("food", 20))
         hp = float(st.get("health", 20))
+        if choice.skill.name == "smelt_iron" and not _needs_surface_food(food, hp) and not self.rules._has_first_iron(state):
+            return choice
         restore = effective_food_restore(state)
         if restore >= 8:
             return choice
