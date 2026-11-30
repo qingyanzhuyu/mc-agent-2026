@@ -24,7 +24,7 @@ from mcagent.loop.goals import (
 from mcagent.loop.policy import CampaignPlanner, RulePlanner
 from mcagent.loop.reserve import ReservationBook, bind_reservation_book
 from mcagent.loop.starter_skills import PROTECTED_ZONES
-from mcagent.runtime import Executor, RuntimeConfig, State
+from mcagent.runtime import Executor, Replan, RuntimeConfig, State
 from mcagent.skills import REGISTRY, make
 from mcagent.skills.base import Skill
 from mcagent.skills.camp_base import (
@@ -40,6 +40,7 @@ from mcagent.skills.spawn_shelter import BuildSpawnShelter, shelter_blueprint
 from mcagent.skills.survival_food import (
     GatherFood,
     cooked_food_count,
+    effective_food_restore,
     has_ready_food_lease,
     raw_meat_count,
 )
@@ -350,6 +351,60 @@ class Sprint15CoreFixesAndShelterTests(unittest.TestCase):
         st_nofuel = _make_state(items={"beef": 3, "stone_sword": 1, "bread": 3})
         memo_for(st_nofuel).record_station("furnace", fpos, dimension="overworld")
         self.assertIsNone(planner.choose_survival_or_safe_mode(st_nofuel))
+
+    def test_stalled_food_lease_yields_to_sleep_then_recovers_from_new_stance(self) -> None:
+        fpos = (15, 80, 0)
+        world = _Sprint15World(
+            blocks={fpos: "furnace", (14, 79, 0): "stone"},
+            items={"cooked_mutton": 1, "white_bed": 1},
+            is_day=False,
+        )
+        world.furnace_out[fpos] = {"cooked_mutton": 2}
+        ex, state = world.session()
+        book = lease_book_for(state)
+        book.register_lease(fpos, input_item="mutton", count=2, ready_at=0.0, consumer="gather_food")
+        planner = RulePlanner(min_verified="offline")
+        first = planner.choose_proactive_survival(state)
+        self.assertEqual(first.skill.name, "gather_food")
+
+        error = None
+        with patch.object(world, "move_to", side_effect=ApiError("stalled", "stalled_early")) as move:
+            try:
+                drive(first.skill, ex, state)
+            except Replan as exc:
+                error = exc
+            self.assertEqual(move.call_count, 1)
+        self.assertEqual(book.get_lease(fpos).count, 2)
+        self.assertEqual(planner.choose_proactive_survival(state).skill.name, "sleep_in_bed")
+        self.assertEqual(effective_food_restore(state), 6)
+        self.assertRegex(str(error), "无法到达交互距离")
+
+        # 只换站位（甚至没换 X/Z 区块），炉内物资和背包保持不变。
+        world.st["pos"] = [14.5, 80.0, 0.5]
+        state.set_status(world.status())
+        pickup = planner.choose_proactive_survival(state)
+        self.assertEqual(pickup.skill.name, "gather_food")
+        drive(pickup.skill, ex, state)
+        self.assertEqual(state.count("cooked_mutton"), 3)
+        self.assertIsNone(book.get_lease(fpos))
+
+    def test_food_lease_does_not_count_servings_already_picked_up_during_poll(self) -> None:
+        fpos = (2, 64, 0)
+        world = _Sprint15World(
+            blocks={**_flat_ground(0, 64, 0), fpos: "furnace"},
+            items={"mutton": 3, "coal": 1},
+        )
+        ex, state = world.session()
+
+        def finish_first_serving(_delay):
+            if world.furnace_in[fpos]["mutton"] == 3:
+                world.furnace_in[fpos]["mutton"] = 2
+                world.furnace_out[fpos] = {"cooked_mutton": 1}
+
+        with patch("mcagent.skills.survival_food.time.sleep", side_effect=finish_first_serving):
+            drive(make("gather_food", {"hunt": False}), ex, state)
+        self.assertEqual(state.count("cooked_mutton"), 1)
+        self.assertEqual(effective_food_restore(state), 18)
 
     def test_p1_reservation_protection_deposit_and_three_zone_sorting(self) -> None:
         st = _make_state(

@@ -18,14 +18,13 @@ from ..runtime import OXYGEN_FULL, EnvBlocked, Replan, State, _inv_fingerprint, 
 from ..skills import REGISTRY, Skill, bind_args, make
 from ..skills import base as skill_base
 from ..skills import camp_plan as _camp_plan
-from ..skills.furnace_lease import best_fuel_for, lease_book_for
+from ..skills.furnace_lease import best_fuel_for
 from ..skills.iron import has_ready_iron_lease
 from ..skills.items import best_pickaxe
 from ..skills.nether_portal import nether_preflight_missing
 from ..skills.sightline import STATION_EYE_REACH, eye_to_block_dist
 from ..skills.survival_camp import _can_sleep_now
 from ..skills.survival_food import (
-    COOKED_FOODS,
     FOOD_RESERVE_LOW_WATER,
     TWO_DAY_FOOD_RESTORE,
     cooked_food_count,
@@ -1267,27 +1266,7 @@ class RulePlanner:
                 return PlanDecision(sh_sk, "rule", "圆石充足，建造出生点 5x5 圆石防爆避难所(Tier 1)")
 
         # 7. Food Reserve Gate & Ready Food Lease Retrieval
-        cur_pos3 = st.get("pos") if (isinstance(st.get("pos"), (list, tuple)) and len(st["pos"]) >= 3) else None
-
-        def _lease_nearby(lease) -> bool:
-            lpos = getattr(lease, "pos", None)
-            if cur_pos3 is None or not isinstance(lpos, (list, tuple)) or len(lpos) < 3:
-                return True
-            try:
-                return (
-                    math.dist((float(cur_pos3[0]), float(cur_pos3[1]), float(cur_pos3[2])),
-                              (float(lpos[0]), float(lpos[1]), float(lpos[2]))) <= 48.0
-                    and abs(float(cur_pos3[1]) - float(lpos[1])) <= 18.0
-                )
-            except (TypeError, ValueError):
-                return True
-
-        ready_leases = lease_book_for(state).ready_leases(dimension=dim)
-        has_near_food_lease = any(
-            (l.expected_output in COOKED_FOODS or l.consumer == "gather_food") and _lease_nearby(l)
-            for l in ready_leases
-        )
-        if has_near_food_lease and safe_12 and lease_hp_ok:
+        if safe_12 and lease_hp_ok and has_ready_food_lease(state):
             gf_lease = self._try_make("gather_food", {"target_restore": TWO_DAY_FOOD_RESTORE, "cook": True, "hunt": False}, state)
             if gf_lease is not None:
                 return PlanDecision(gf_lease, "rule", "熟食熔炉租约已就绪，回炉取回熟肉防遗弃")
