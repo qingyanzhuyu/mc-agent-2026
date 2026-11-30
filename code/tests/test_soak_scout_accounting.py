@@ -45,8 +45,6 @@ class ScoutAccountingTests(unittest.TestCase):
     def scout(self, error_code="", *, postcondition_error=""):
         self.world.nav_error = error_code
         skill = make("scout_island")
-        if postcondition_error:
-            skill.verify_done = lambda *_: postcondition_error
         self.obs.on_skill_start(skill, "rule", "regression", self.state)
         if error_code:
             with self.assertRaises(Replan) as caught:
@@ -58,7 +56,11 @@ class ScoutAccountingTests(unittest.TestCase):
         else:
             steps = drive(skill, self.ex, self.state)
             self.assertTrue(steps)
-            self.obs.on_skill_end(skill, "completed", self.state)
+            if postcondition_error:
+                self.obs.on_skill_end(skill, "postcondition_failed", self.state,
+                                      error_code="postcondition_failed", error_msg=postcondition_error)
+            else:
+                self.obs.on_skill_end(skill, "completed", self.state)
 
     def budget_stop(self, *, leak_posture=False):
         self.world.nav_error = "path_not_found"
