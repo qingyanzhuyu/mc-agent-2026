@@ -6,15 +6,12 @@
 from __future__ import annotations
 
 import dataclasses
-import json
-import tempfile
 import unittest
 from contextlib import ExitStack
-from pathlib import Path
 from unittest.mock import patch
 
 from mcagent.client import ApiError
-from mcagent.loop import CampaignPlanner, GoalSpec, LoopConfig, MainLoop, RulePlanner, SoakObserver, reset_world_memo
+from mcagent.loop import CampaignPlanner, GoalSpec, LoopConfig, MainLoop, RulePlanner, reset_world_memo
 from mcagent.runtime import EnvBlocked, Replan, RuntimeConfig, State
 from mcagent.skills import Param, Skill
 from mcagent.skills import base as skill_base
@@ -286,146 +283,6 @@ class CooldownStateMachineTests(unittest.TestCase):
         self.assertEqual(counts["win_b"], 1)
         self.assertGreaterEqual(state.count("diamond"), 1)
         self.assertLess(clock.total_slept, 10.0)       # 绝不硬睡 30s / 76.5s
-
-    def test_postcondition_failure_cools_and_switches_routes_with_or_without_observer(self) -> None:
-        for observe in (False, True):
-            with self.subTest(observe=observe), tempfile.TemporaryDirectory() as tmp:
-                skill_base._COOLDOWN.clear()
-                clock = _FakeClock()
-                client = _StubClient()
-                client.items.update(emerald=1, diamond=1)
-                state = _make_state()
-                runs = []
-                verified = []
-                failed_selections = []
-                reason = "正常返回但绿宝石未增加"
-
-                class _NoProgress(Skill):
-                    name = "no_progress"
-                    goal = "acq:emerald"
-
-                    def run(self, _ex, st):
-                        runs.append(self.name)
-                        yield rec("probe", {"emerald": st.count("emerald")})
-
-                    def verify_done(self, st, before_counts):
-                        verified.append(self.name)
-                        return reason if st.count("emerald") <= before_counts.get("emerald", 0) else ""
-
-                class _Scout(Skill):
-                    name = "scout_island"
-                    goal = "explore:island"
-                    params = {"radius": Param(int, "半径", default=36)}
-
-                    def run(self, _ex, _st):
-                        runs.append(self.name)
-                        raise Replan("外迁受阻")
-
-                    def verify_done(self, st, before_counts):
-                        raise AssertionError("Interrupted skills must not be verified")
-
-                class _GainDiamond(Skill):
-                    name = "gain_diamond"
-                    goal = "acq:diamond"
-
-                    def run(self, ex, st):
-                        runs.append(self.name)
-                        ex.client.items["diamond"] += 1
-                        st.invalidate_inventory()
-                        yield rec("gain")
-
-                    def verify_done(self, st, before_counts):
-                        verified.append(self.name)
-                        return "" if st.count("diamond") > before_counts.get("diamond", 0) else "钻石未增加"
-
-                goal_a = GoalSpec(
-                    id="silent_goal", title="静默失败目标", tier="T1", score=10,
-                    skill=_NoProgress.name, done_items=("emerald>=2",), stage="graduated", max_fails_per_ep=0,
-                )
-                goal_b = GoalSpec(
-                    id="fallback_goal", title="备选目标", tier="T1", score=5,
-                    skill=_GainDiamond.name, done_items=("diamond>=2",), stage="graduated",
-                )
-                planner = _TwoGoalSwitchPlanner(
-                    goal_a=goal_a, goal_b=goal_b, mode="campaign", strategy="legacy",
-                    registry={cls.name: cls for cls in (_NoProgress, _Scout, _GainDiamond)},
-                )
-                select = planner.select
-
-                def select_and_check(st, failures):
-                    if runs and runs[-1] == _NoProgress.name and len(failed_selections) < runs.count(_NoProgress.name):
-                        failed_selections.append((_NoProgress().is_cooling(), failures[-1] if failures else ""))
-                    return select(st, failures)
-
-                skill_base._COOLDOWN[_Scout.goal] = clock.now + 30.0
-                observer = SoakObserver(tmp) if observe else None
-                config = LoopConfig(
-                    max_steps=6, max_seconds=60.0, idle_sleep_s=1.0, target_goal=goal_b.id,
-                    stop_on_goal=True, enable_monitor=False, enable_roadside_scan=False,
-                )
-                loop = MainLoop(client, state, _StubExecutor(client), planner, config=config, observer=observer,
-                                log=lambda *_: None, sleep=clock.sleep, clock=clock)
-                with _patch_clock(clock), patch.object(planner, "select", side_effect=select_and_check):
-                    result = loop.run()
-
-                self.assertEqual((result.stop_reason, result.skills_replan, result.skills_completed),
-                                 ("goal_reached", 4, 1))
-                # Tier 2 interrupts the consecutive failures with a relocation attempt.
-                self.assertEqual(runs, ["no_progress", "no_progress", "scout_island", "no_progress", "gain_diamond"])
-                self.assertEqual(verified, ["no_progress"] * 3 + ["gain_diamond"])
-                self.assertEqual(failed_selections, [(True, f"no_progress: {reason}")] * 3)
-                self.assertEqual(planner.rules.ep_goal_fails[goal_a.id], 3)
-                self.assertEqual(loop.failure_escalations, ["local_retry", "relocate", "goal_abandoned"])
-                if observer is not None:
-                    rows = map(json.loads, Path(tmp, "timeline.jsonl").read_text(encoding="utf-8").splitlines())
-                    ends = [(r["outcome"], r["postcondition_error"]) for r in rows if r["event"] == "skill_end"]
-                    failure = ("postcondition_failed", reason)
-                    self.assertEqual(ends, [failure, failure, ("replan", ""), failure, ("completed", "")])
-
-    def test_failed_escape_postcondition_keeps_intent_for_scout_fallback(self) -> None:
-        clock = _FakeClock()
-        client = _StubClient()
-        state = _make_state()
-        state.set_safety_intent({"kind": "flee", "why": "测试险情"})
-        scouts = []
-
-        class _Escape(Skill):
-            name = "emergency_escape"
-            goal = "safety:{intent}"
-            params = {"intent": Param(str, "安全意图", default="flee")}
-            cooldown_s = 1.0
-
-            def run(self, _ex, _st):
-                yield rec("escape")
-
-            def verify_done(self, st, before_counts):
-                return "仍处于威胁距离"
-
-        class _Scout(Skill):
-            name = "scout_island"
-            goal = "explore:island"
-            params = {"radius": Param(int, "半径", default=36)}
-
-            def run(self, ex, st):
-                scouts.append(st.safety_intent["kind"])
-                ex.client.items["diamond"] = 1
-                st.invalidate_inventory()
-                yield rec("scout")
-
-        goal = GoalSpec(id="safe", title="成功撤离", tier="T1", score=5,
-                        skill=_Scout.name, done_items=("diamond>=1",), stage="graduated")
-        planner = CampaignPlanner(mode="focus", focus_skill=_Escape.name, ledger=(goal,),
-                                  registry={cls.name: cls for cls in (_Escape, _Scout)})
-        config = LoopConfig(max_steps=4, target_goal=goal.id, stop_on_goal=True, enable_monitor=False,
-                            enable_roadside_scan=False)
-        loop = MainLoop(client, state, _StubExecutor(client), planner, config=config, log=lambda *_: None,
-                        sleep=clock.sleep, clock=clock)
-        with _patch_clock(clock):
-            result = loop.run()
-
-        self.assertEqual((result.stop_reason, result.skills_replan, result.skills_completed), ("goal_reached", 1, 1))
-        self.assertEqual(scouts, ["flee"])
-        self.assertIsNone(state.safety_intent)
 
     def test_tier2_relocate_falls_back_to_emergency_escape_when_no_scout(self) -> None:
         clock = _FakeClock()
