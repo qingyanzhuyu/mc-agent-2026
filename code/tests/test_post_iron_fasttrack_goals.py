@@ -51,11 +51,12 @@ class PostIronFastTrackTests(unittest.TestCase):
         world.assert_exhausted()
         return state
 
-    def test_one_ingot_crafts_shield_before_smelting_for_pickaxe(self):
+    def test_surplus_ingot_crafts_shield_before_pickaxe_without_spending_its_reserve(self):
         planner = self.planner("iron_tools", "deflect_arrow")
         ingredients = {"iron_ingot": 1, "oak_planks": 6}
-        world = self.world({**ingredients, "raw_iron": 3, "coal": 1, "stick": 2})
+        world = self.world({**ingredients, "iron_ingot": 4, "raw_iron": 3, "coal": 1, "stick": 2})
         state = self.craft(planner, world, "shield", ingredients)
+        self.assertEqual(state.count("iron_ingot"), 3)
         self.assert_next_skill(planner, state, "deflect_skeleton_arrow")
 
     def test_resmelts_for_missing_gear_after_iron_advancement(self):

@@ -293,33 +293,31 @@ class CombatShieldAndCooldownTests(unittest.TestCase):
         self.assertTrue(all(s.get("skeleton_cover") for s in steps_bar if s.get("op") == "place"))
         self.assertEqual(esc.verify_done(st_bar), "")
 
-    def test_policy_crafts_shield_early_with_1_iron_when_underground_or_night(self):
+    def test_policy_reserves_first_iron_underground_unless_low_health_requires_shield(self):
         reg = {"craft_iron_gear": CraftIronGear}
         planner = RulePlanner(registry=reg, min_verified="offline")
 
-        def make_st(*, iron: int, raw_iron: int = 0, is_day: bool = True, y: float = 64.0, hp: float = 20.0):
+        def make_st(*, iron: int, hp: float = 20.0):
             s = State(dataclasses.replace(RuntimeConfig(), status_ttl_s=0.0))
             s.set_status({
                 "ready": True, "alive": True, "health": hp, "food": 20, "oxygen": 20,
-                "pos": [0.5, y, 0.5], "on_ground": True, "dimension": "overworld", "is_day": is_day,
+                "pos": [0.5, 40.0, 0.5], "on_ground": True, "dimension": "overworld", "is_day": True,
             })
             items = [
                 {"name": "iron_ingot", "count": iron, "slot": 0},
                 {"name": "oak_planks", "count": 8, "slot": 1},
             ]
-            if raw_iron > 0:
-                items.append({"name": "raw_iron", "count": raw_iron, "slot": 2})
             s.set_inventory({"items": items})
             return s
 
-        # 地下仅 1 块铁锭（不够做铁镐）+ 8 木板 -> 立即补盾防身
-        dec_ug = planner.choose_proactive_survival(make_st(iron=1, y=40.0))
+        self.assertIsNone(planner.choose_proactive_survival(make_st(iron=1)))
+        dec_ug = planner.choose_proactive_survival(make_st(iron=1, hp=11.0))
         self.assertIsNotNone(dec_ug)
         self.assertEqual(dec_ug.skill.name, "craft_iron_gear")
         self.assertEqual(dec_ug.skill.args["item"], "shield")
 
         # 若已有 3 块铁锭且无铁镐 -> 不抢铁镐配额
-        dec_pick = planner.choose_proactive_survival(make_st(iron=3, y=40.0))
+        dec_pick = planner.choose_proactive_survival(make_st(iron=3))
         self.assertIsNone(dec_pick)
 
     def test_pillar_up_retries_once_on_transient_blocked_by_self(self):
