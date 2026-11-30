@@ -10,6 +10,7 @@
 """
 from __future__ import annotations
 
+from collections import deque
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 import json
@@ -391,6 +392,7 @@ class WorldResourceMemo:
         self._landmarks: dict[tuple[str, str], list[tuple[Cell, dict[str, Any]]]] = {}
         self._portals: dict[str, list[Cell]] = {}
         self._blocked_regions: dict[tuple[str, tuple[int, ...]], float] = {}
+        self._scout_stalls: deque[tuple[float, str, Point3, int]] = deque(maxlen=32)
         self.visited_biomes: dict[str, set[str]] = {}
         self._confirmed_biomes: dict[str, set[str]] = {}
         self._biome_progress: dict[tuple[str, str], tuple[float, tuple[int, int]]] = {}
@@ -419,6 +421,7 @@ class WorldResourceMemo:
             self._landmarks.clear()
             self._portals.clear()
             self._blocked_regions.clear()
+            self._scout_stalls.clear()
             self.visited_biomes.clear()
             self._confirmed_biomes.clear()
             self._biome_progress.clear()
@@ -1091,6 +1094,25 @@ class WorldResourceMemo:
                 self._blocked_regions.pop(key, None)
                 return False
             return True
+
+    def record_scout_stall(self, origin: Sequence[float], heading: int, *, dimension: str) -> None:
+        """只在本次会话中冷却早停航向，不写检查点。"""
+        dim, pos = _norm_dim(dimension), point3(origin)
+        with self._lock:
+            self._scout_stalls.append((self._clock() + 60.0, dim, pos, heading))
+
+    def scout_stalled_headings(self, origin: Sequence[float], *, dimension: str) -> set[int]:
+        x, y, z = point3(origin)
+        dim = _norm_dim(dimension)
+        with self._lock:
+            now = self._clock()
+            while self._scout_stalls and self._scout_stalls[0][0] <= now:
+                self._scout_stalls.popleft()
+            # 下滑几格仍可能在同一崖坡；不把局部失败扩散到远处或另一维度。
+            return {
+                heading for _, d, (sx, sy, sz), heading in self._scout_stalls
+                if d == dim and abs(y - sy) <= 5.0 and math.hypot(x - sx, z - sz) <= 6.0
+            }
 
     def _camp_has_recovery_kit_locked(self, dim: str) -> bool:
         camp = self._camps.get(dim)

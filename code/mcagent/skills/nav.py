@@ -405,7 +405,7 @@ def _step_recover(ex: "Executor", state: "State", target_pos: list[float], *,
             raise
         code, _ = failure(e)
         if code in NAV_FAIL_CODES or code == "timeout":
-            yield rec("move_to_recover", pos=target_pos, error_code=code)
+            yield rec("move_to_recover", pos=target_pos, error_code=code, error_msg=str(e))
             if code == "stalled" and unstick_on_stall:
                 yield from nav_control.control_unstick(ex, state, target_pos, protected_fn=protect)
         else:

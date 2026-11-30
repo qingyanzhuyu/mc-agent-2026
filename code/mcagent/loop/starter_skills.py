@@ -11,6 +11,8 @@ from __future__ import annotations
 
 from collections import deque
 from collections.abc import Callable, Mapping
+from contextlib import closing
+from itertools import chain, islice
 import math
 import time
 from typing import TYPE_CHECKING, Generator, Iterator, Optional
@@ -260,12 +262,22 @@ def _nearby_starter_blocks(ex: "Executor", origin, materials: tuple[str, ...], *
 def _run_nav_recovery(
     ex: "Executor", state: "State", cur: list[float], *, dest=None, min_displacement: float = 0.8,
     stalled: bool = False,
+    protected_fn=_is_protected, observe_step=None,
 ) -> Generator[dict, None, tuple[bool, list[float]]]:
     """调用 L2 地形脱困原语并复测位移，返回 `(escaped, after_pos)`。"""
     before_pos = list(cur)
     try:
-        yield from nav.recover_move(ex, state, dest=dest, protected_fn=_is_protected,
-                                    min_displacement=min_displacement, stalled=stalled)
+        moves = nav.recover_move(
+            ex, state, dest=dest, protected_fn=protected_fn,
+            min_displacement=min_displacement, stalled=stalled,
+        )
+        if observe_step is None:
+            yield from moves
+        else:
+            with closing(moves):
+                for step in moves:
+                    observe_step(step)
+                    yield step
     except Replan as rec_err:
         if failure(rec_err)[0] not in NAV_FAIL_CODES:
             raise
@@ -768,6 +780,17 @@ class EatFood(Skill):
         )
 
 
+def _scout_heading(origin, dest) -> Optional[int]:
+    """四分扇区，按格而不是瞬时小数坐标判断相邻落点的方向。"""
+    dx = math.floor(dest[0]) - math.floor(origin[0])
+    dz = math.floor(dest[2]) - math.floor(origin[2])
+    if not (dx or dz):
+        return None
+    if abs(dx) >= abs(dz):
+        return 0 if dx > 0 else 1
+    return 2 if dz > 0 else 3
+
+
 def _jump_stalled_scout_step(
     ex: "Executor", st: dict, origin: tuple[int, int, int], nx: int, nz: int,
 ) -> Generator[dict, None, bool]:
@@ -894,6 +917,16 @@ class ScoutIsland(Skill):
         underground = not surfaced and overworld and cur[1] < 58.0
         stalled_exit = False
         stalled_step = False
+
+        def _remember_early_stall(origin, dest, code, message) -> bool:
+            if code != "stalled" or message != "stalled_early":
+                return False
+            heading = _scout_heading(origin, dest)
+            if heading is None:
+                return False
+            memo.record_scout_stall(origin, heading, dimension=dim)
+            return True
+
         if _is_valid_pos3(cur):
             memo.mark_grid_visited(cur, dimension=dim)
         summary = ex.client.find_blocks(radius=r, limit=64)
@@ -1631,7 +1664,37 @@ class ScoutIsland(Skill):
 
         def _recover_with_guard(dest_hint) -> Generator[dict, None, bool]:
             nonlocal st, cur, repeated_landing
-            escaped, arrived = yield from _run_nav_recovery(ex, state, cur, dest=dest_hint, stalled=stalled_exit)
+
+            def excluded(pos) -> bool:
+                return _is_protected(pos) or (bool(cooled) and _scout_heading(origin, pos) in cooled)
+
+            def observe(step: dict) -> None:
+                nonlocal saw_early_stall, cooled
+                if step["op"] == "move_to_recover" and _remember_early_stall(
+                    origin, step["pos"], step.get("error_code"), step.get("error_msg"),
+                ):
+                    saw_early_stall = True
+                    cooled = memo.scout_stalled_headings(origin, dimension=dim)
+
+            # recover_move 每轮只选一个有净空的相邻落点；仍在同一干燥格才重观察一次。
+            for _ in range(2):
+                origin = cur
+                cooled = memo.scout_stalled_headings(origin, dimension=dim)
+                saw_early_stall = False
+                hint = dest_hint
+                if hint is not None and cooled and _scout_heading(origin, hint) in cooled:
+                    hint = None
+                escaped, arrived = yield from _run_nav_recovery(
+                    ex, state, origin, dest=hint, stalled=stalled_exit, protected_fn=excluded, observe_step=observe,
+                )
+                st, cur = state.st, arrived
+                if (
+                    escaped or not saw_early_stall or _dim_of(st) != dim
+                    or not st.get("on_ground") or not st.get("alive", True)
+                    or any(st.get(flag) for flag in ("in_water", "submerged", "in_lava", "in_vehicle", "on_fire"))
+                    or tuple(map(math.floor, cur)) != tuple(map(math.floor, origin))
+                ):
+                    break
             if not escaped:
                 return False
             st, cur = _refresh_stance(ex, state)
@@ -1688,7 +1751,14 @@ class ScoutIsland(Skill):
                     math.hypot(t[0] - cur[0], t[2] - cur[2]),
                 )
             )
-            for dest in surface_targets[:4]:
+            cooled = memo.scout_stalled_headings(cur, dimension=dim)
+            attempts = 0
+            for dest in surface_targets:
+                if attempts >= 4:
+                    break
+                if cooled and _scout_heading(cur, dest) in cooled:
+                    continue
+                attempts += 1
                 before_s = list(cur)
                 try:
                     moved_s = _bounded_move_to(ex, dest, rng=2, timeout=30.0)
@@ -1697,17 +1767,22 @@ class ScoutIsland(Skill):
                     if code not in NAV_FAIL_CODES:
                         raise
                     stalled_exit |= code == "stalled"
-                    yield rec("move_to", pos=dest, fingerprints=hits, error_code=code)
+                    message = str(e)
+                    _remember_early_stall(before_s, dest, code, message)
+                    yield rec("move_to", pos=dest, fingerprints=hits, error_code=code, error_msg=message)
                     st, cur = _refresh_stance(ex, state)
+                    cooled = memo.scout_stalled_headings(cur, dimension=dim)
                     continue
                 yield rec("move_to", moved_s, pos=dest, fingerprints=hits)
                 st, cur = _refresh_stance(ex, state)
                 # 防止官方服务端因同 X/Z（水平距 <= rng）直接返 ok=true 却原地未攀升（如地下 Y=52 目标正上方 Y=63）
                 climbed = (float(cur[1]) - float(before_s[1])) >= 0.8
-                if above_y is not None and cur[1] <= above_y + 0.5:
-                    continue
                 reached = math.dist(cur, dest) <= 3.0
-                if math.dist(cur, before_s) < 0.8 or (not climbed and not reached):
+                if (
+                    (above_y is not None and cur[1] <= above_y + 0.5)
+                    or math.dist(cur, before_s) < 0.8 or (not climbed and not reached)
+                ):
+                    cooled = memo.scout_stalled_headings(cur, dimension=dim)
                     continue
                 VISITED_ANCHORS.append((float(cur[0]), float(cur[2])))
                 if _is_valid_pos3(cur):
@@ -1742,17 +1817,22 @@ class ScoutIsland(Skill):
             else (lambda x: (x[3], x[0], x[1], x[4] if target_wood is not None else x[5], x[2]))
         )
         climb_cands.sort(key=lambda x: (x[0], x[1], x[2]))
-        # 先去重挑出最多 16 个候选并一次性并发预取头顶两格体素，避免串行 32 次 get_block 拖慢脱困入口
-        shortlist: list[tuple[list[int], list[float]]] = []
-        checked: list[list[float]] = []
-        for *_, chosen in cands + climb_cands:
-            dest = [chosen[0] + 0.5, chosen[1] + 1, chosen[2] + 0.5]
-            if any(math.dist(dest, old) < 3.0 for old in checked):
-                continue
-            if len(checked) >= 16:
-                break
-            checked.append(dest)
-            shortlist.append((chosen, dest))
+        cooled = memo.scout_stalled_headings(cur, dimension=dim)
+
+        def _is_cooled(dest) -> bool:
+            return bool(cooled) and _scout_heading(cur, dest) in cooled
+
+        def _waypoints():
+            checked = []
+            for *_, chosen in chain(cands, climb_cands):
+                dest = [chosen[0] + 0.5, chosen[1] + 1, chosen[2] + 0.5]
+                if _is_cooled(dest) or any(math.dist(dest, old) < 3.0 and not _is_cooled(old) for old in checked):
+                    continue
+                checked.append(dest)
+                yield chosen, dest
+
+        # 预取头 16 个站位；早停后重用排序，但不把冷却扇区算入余下的验点预算。
+        shortlist = list(islice(_waypoints(), 16))
         vc_head = _voxel_cache(state)
         if shortlist:
             _prefetch_blocks(
@@ -1761,7 +1841,7 @@ class ScoutIsland(Skill):
                 dim,
             )
         attempts, last_nav_err = 0, None
-        for chosen, dest in shortlist:
+        for chosen, dest in islice(_waypoints(), 16):
             try:
                 if any(not is_clear_space(_get_block(ex, vc_head, [chosen[0], chosen[1] + dy, chosen[2]], dim)) for dy in (1, 2)):
                     continue
@@ -1779,16 +1859,19 @@ class ScoutIsland(Skill):
                     raise
                 last_nav_err = e
                 stalled_exit |= code == "stalled"
-                yield rec("move_to", pos=dest, fingerprints=hits, error_code=code)
+                message = str(e)
+                early_stall = _remember_early_stall(before_c, dest, code, message)
+                yield rec("move_to", pos=dest, fingerprints=hits, error_code=code, error_msg=message)
                 st, cur = _refresh_stance(ex, state)
                 if code == "stalled" and (yield from _try_water_escape()):
                     return
-                if code == "stalled" and not attempted_recovery and not surfaced:
+                if code == "stalled" and not early_stall and not attempted_recovery and not surfaced:
                     attempted_recovery = True
                     if (yield from _recover_with_guard(dest)):
                         return
                 if attempts >= 3:
                     break
+                cooled = memo.scout_stalled_headings(cur, dimension=dim)
                 continue
             yield rec("move_to", moved, pos=dest, fingerprints=hits)
             st, cur = _refresh_stance(ex, state)
@@ -1798,6 +1881,7 @@ class ScoutIsland(Skill):
                     or (repeated_landing is not None and same_scout_recovery_area(arrived, repeated_landing))):
                 if attempts >= 3:
                     break
+                cooled = memo.scout_stalled_headings(cur, dimension=dim)
                 continue
             VISITED_ANCHORS.append((float(arrived[0]), float(arrived[2])))
             if _is_valid_pos3(arrived):

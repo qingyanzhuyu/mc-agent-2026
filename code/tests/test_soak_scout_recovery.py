@@ -1,14 +1,16 @@
 """local-target INC-002: scout changes candidates after an observed navigation failure."""
 import unittest
+from unittest.mock import patch
 
 from mcagent.client import ApiError
 from mcagent.loop import reset_world_memo
 from mcagent.loop.policy import RulePlanner
 from mcagent.loop.starter_skills import KNOWN_TABLES, RECENT_RECOVERY_LANDINGS, VISITED_ANCHORS
-from mcagent.runtime import EnvBlocked, Replan
+from mcagent.runtime import EnvBlocked, Replan, _EarlyMoveStall
 from mcagent.skills import make
 from mcagent.skills.base import _COOLDOWN
 from mcagent.skills.testing import drive
+from mcagent.skills.world_memo import memo_for
 from tests.test_loop_soak import RichGridWorld
 
 
@@ -26,6 +28,8 @@ class ScoutFailureWorld(RichGridWorld):
         dest = tuple(kwargs["pos"])
         if dest in self.failures:
             self.calls.append(("move_to", {"pos": list(dest)}))
+            if self.failures[dest] == "stalled_early":
+                raise _EarlyMoveStall({"pos": list(self.st["pos"]), "cause": "stop"})
             raise ApiError(self.failures[dest], "injected scout navigation failure")
         return super().move_to(*args, **kwargs)
 
@@ -174,6 +178,73 @@ class ScoutRecoveryTests(unittest.TestCase):
         self.assertEqual(steps[0]["error_code"], "path_not_found")
         self.assertEqual([s["pos"] for s in steps], [[18.5, 64, 0.5], [10.5, 64, 0.5]])
         self.assertEqual(VISITED_ANCHORS, [(10.5, 0.5)])
+
+    def test_early_stall_skips_same_heading_even_if_it_fills_the_prefetch_batch(self):
+        north = {(x, 63, z): "grass_block" for x in range(-8, 9, 4) for z in range(-22, -9, 4)}
+        world = ScoutFailureWorld(
+            blocks={**north, (8, 63, 1): "grass_block"},
+            failures={(x + 0.5, y + 1, z + 0.5): "stalled_early" for x, y, z in north},
+        )
+        ex, state = world.session()
+
+        steps = drive(make("scout_island"), ex, state)
+
+        self.assertEqual(len(steps), 2)
+        self.assertLess(steps[0]["pos"][2], 0)
+        self.assertEqual(steps[0]["error_msg"], "stalled_early")
+        self.assertEqual(state.pos, [8.5, 64, 1.5])
+
+    def test_adjacent_drop_stall_turns_to_a_different_safe_landing(self):
+        east, west = (1.5, 63, 0.5), (-0.5, 63, 0.5)
+        world = ScoutFailureWorld(
+            blocks={(0, 63, 0): "stone", (1, 62, 0): "stone", (-1, 62, 0): "stone"},
+            failures={east: "stalled_early"},
+        )
+        world.st["on_ground"] = True
+        ex, state = world.session()
+
+        steps = drive(make("scout_island"), ex, state)
+
+        self.assertEqual([s["pos"] for s in steps], [list(east), list(west)])
+        self.assertEqual(steps[0]["error_msg"], "stalled_early")
+        self.assertEqual(state.pos, list(west))
+
+    def test_recovery_heading_cooldown_outlasts_replan_and_slope_drift_then_expires(self):
+        drop, next_drop = (0.5, 63, -0.5), (0.5, 62, -1.5)
+        world = ScoutFailureWorld(
+            blocks={(0, 63, 0): "stone", (0, 62, -1): "stone", (0, 61, -2): "stone",
+                    (2, 63, 0): "grass_block"},
+            failures={drop: "stalled_early", next_drop: "stalled_early"},
+        )
+        ex, state = world.session()
+        now = 100.0
+        with patch.object(memo_for(state), "_clock", lambda: now):
+            first = make("scout_island")
+            with self.assertRaises(Replan):
+                drive(first, ex, state)
+            self.assertEqual(first.last["pos"], list(drop))
+            self.assertEqual(first.last["error_msg"], "stalled_early")
+
+            now += 40.0
+            world.st["pos"] = list(drop)
+            del world.blocks[(0, 63, 0)]
+            before = list(ex.acts)
+            with self.assertRaises(Replan):
+                drive(make("scout_island"), ex, state)
+            self.assertEqual(ex.acts, before)
+
+            world.blocks[(-1, 62, -1)] = "stone"
+            steps = drive(make("scout_island"), ex, state)
+            self.assertEqual([s["pos"] for s in steps], [[-0.5, 63, -0.5]])
+            self.assertEqual(state.pos, [-0.5, 63, -0.5])
+
+            now += 21.0
+            world.st["pos"] = [0.5, 64, 0.5]
+            world.blocks[(0, 63, 0)] = "stone"
+            del world.failures[drop]
+            steps = drive(make("scout_island"), ex, state)
+            self.assertEqual([s["pos"] for s in steps], [list(drop)])
+            self.assertEqual(state.pos, list(drop))
 
     def test_side_exposed_and_submerged_blocks_are_not_standing_positions(self):
         world = ScoutFailureWorld(blocks={
