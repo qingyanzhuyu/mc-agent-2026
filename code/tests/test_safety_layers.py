@@ -394,6 +394,7 @@ class ProbeTests(unittest.TestCase):
         for name, case in fixture["cases"].items():
             case.update(start=[0, 64, 0], target=[0, 68, 0], witness_blocks=[[0, 65, 0]])
         fixture["cases"]["move20"]["target"] = [20, 64, 0]
+        fixture["cases"]["segmented_move"]["target"] = [24, 61, 0]
         validate_fixture(fixture, list(fixture["cases"]))
         fixture["cases"]["pillar"]["target"] = [3, 68, 0]
         with self.assertRaises(ValueError):

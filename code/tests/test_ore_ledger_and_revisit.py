@@ -1,6 +1,7 @@
 """离线单测：全矿种台账入账、镐级门禁（够镐先挖 / 挖不动留账）、升级镐后回访复采与沿途记矿。"""
 from __future__ import annotations
 
+import math
 import os
 import re
 import tempfile
@@ -98,8 +99,8 @@ class _OreWorld(GridWorld):
             target = [float(x), float(y if y is not None else self.st["pos"][1]), float(z)]
         else:
             target = list(self.st["pos"])
-        # 落点站在目标矿旁 1 格处，保证站在实地上且不压脚下
-        dest = [target[0] - 1.0 + 0.5, target[1], target[2] + 0.5]
+        # 精确跳到路点；有范围的移动落在目标矿旁一格。
+        dest = target if rng < 1 else [math.floor(target[0]) - 0.5, target[1], math.floor(target[2]) + 0.5]
         self.st["pos"] = dest
         self.moved.append(dest)
         return {"pos": list(dest)}

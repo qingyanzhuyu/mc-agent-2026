@@ -80,7 +80,7 @@ class Sprint4LiveSoakRegressionTests(unittest.TestCase):
                 raise Replan("动作被安全层抢占: void_risk: 脚下连续空气且正在下落：疑似坠落/深坑")
 
         w = _CliffIronWorld(
-            blocks={(0, 63, 0): "stone", tuple(ore_pos): "iron_ore"},
+            blocks={(0, 63, 0): "stone", (6, 59, 0): "stone", tuple(ore_pos): "iron_ore"},
             pos=[0.5, 64.0, 0.5],
             items={"stone_pickaxe": 1, "coal": 4, "furnace": 1},
         )

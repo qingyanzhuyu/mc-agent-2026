@@ -682,7 +682,7 @@ class TestSoakDeepSeg01Deaths(unittest.TestCase):
                 raise Replan("动作被安全层抢占: void_risk: 脚下连续空气且正在下落：疑似坠落/深坑")
 
         w = _CrossChunkCliffWorld(
-            blocks={(-17, 63, 51): "stone", tuple(cliff_ore): "iron_ore"},
+            blocks={(-17, 63, 51): "stone", (-21, 63, 60): "stone", tuple(cliff_ore): "iron_ore"},
             pos=[-16.5, 64.0, 51.5],
             items={"stone_pickaxe": 1, "coal": 4, "furnace": 1},
         )
@@ -2306,6 +2306,7 @@ class TestSoakDeepSeg01Deaths(unittest.TestCase):
                         (-7, 5, 49): "iron_ore",
                         (-7, 5, 48): "iron_ore",
                         (3, 15, 50): "stone",
+                        (-2, 9, 49): "stone",  # 下坡短跳的已观察落点
                         (3, 16, 50): "air",
                         (3, 17, 50): "air",
                     },
@@ -2331,14 +2332,14 @@ class TestSoakDeepSeg01Deaths(unittest.TestCase):
         w = _UnreachableVeinWorld()
         ex, state = w.session()
         skill = SmeltIron(count=3)
-        gen = skill._collect(ex, state)
+        flow = skill._collect(ex, state)
         try:
-            for _ in range(3):
-                next(gen)
-        except Exception:
-            pass
-        # 1) 远距/深层跨洞矿 move_to 超时必须压紧至 <=12.0s
-        self.assertTrue(w.move_targets)
+            self.assertEqual(next(flow)["op"], "move_to")
+            self.assertEqual(next(flow)["op"], "ore_route_skip")
+        finally:
+            flow.close()
+        # 1) 远距/深层跨洞矿的短跳不能等满 30 秒，也不能重试。
+        self.assertEqual(len(w.move_targets), 1)
         self.assertLessEqual(w.move_targets[0][1], 12.0, f"expected distant/deep ore timeout <=12s, got {w.move_targets}")
         # 2) [-7, 5, 49] 超时后同矿脉 [-7, 5, 48] 必须联动拉黑，不再二次发起 move_to
         excl = _session_excluded_for(ex.client, state, {"dimension": "overworld", "pos": [3.5, 16.0, 50.5]})

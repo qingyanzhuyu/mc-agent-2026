@@ -12,6 +12,7 @@ from .base import Param, Skill, failure, rec
 from .camp_plan import record_protected_cell, state_dim, state_snap
 from .field import _observed_block, place_block, scan_blocks
 from .items import AIR, PASSABLE_COVER, bare
+from .nav import NavRouteBlocked, escape_water_to_dry_shore, move_segmented
 from .observations import refresh_inventory
 from .registry import register
 from .shelter_site import (
@@ -32,7 +33,6 @@ _DOORS: tuple[str, ...] = ("oak_door", "spruce_door", "birch_door", "jungle_door
 _PASSABLE = AIR | PASSABLE_COVER
 _BED_SET: frozenset[str] = frozenset(BED_BLOCKS)
 _MIN_SHELTER_COBBLE, _MIN_BUNKER_COBBLE = 36, 20
-_MOVE_TIMEOUT_S = 12.0
 _UNREACHABLE_MOVES = frozenset({"timeout", "stalled", "path_not_found"})
 _LOCAL_CELL_FAILURES = _UNREACHABLE_MOVES | {"place_failed", "blocked_by_self", "occupied", "no_support"}
 
@@ -77,6 +77,10 @@ def _approach_cell(
     moves: Optional[_SiteMoves] = None,
 ):
     st = state.refresh_status(ex.client, max_age_s=0)
+    if st.get("in_water") or st.get("submerged"):
+        if not (yield from escape_water_to_dry_shore(ex, state)):
+            return False
+        st = state.refresh_status(ex.client, max_age_s=0)
     if can_reach_block(ex, st, cell, reach=reach) or eye_to_block_dist(st, cell) <= reach:
         return True
     dest: list[float] = [float(cell[0]), float(cell[1]), float(cell[2])]
@@ -90,12 +94,9 @@ def _approach_cell(
         else:
             dest = [cell[0] + 1.5, float(cell[1] + 1), cell[2] + 0.5]
     try:
-        result = ex.move_to(pos=dest, rng=2, timeout=_MOVE_TIMEOUT_S, retries=0)
-    except Replan as exc:
-        code = _cell_failure_code(exc)
-        if code not in _UNREACHABLE_MOVES:
-            raise
-        yield rec("move_to", pos=dest, error_code=code)
+        yield from move_segmented(ex, state, dest, rng=2)
+    except NavRouteBlocked as exc:
+        yield rec("shelter_approach_blocked", pos=dest, error_code=failure(exc)[0])
         if moves is not None:
             moves.consecutive_failures += 1
             if moves.consecutive_failures >= 3:
@@ -103,7 +104,6 @@ def _approach_cell(
         return False
     if moves is not None:
         moves.consecutive_failures = 0
-    yield rec("move_to", result, pos=dest)
     return True
 
 

@@ -25,6 +25,7 @@ from .mining import (
     SOLID_SUPPORT, MineStepUnsafe, MiningToolUnavailable, mine_step, prepare_mining_pick,
     safe_mine_column, under_feet,
 )
+from .nav import NavRouteBlocked, escape_water_to_dry_shore, move_segmented
 from .observations import completed_advancements
 from .ore_ledger import (
     mine_reachable_ores_and_record, ore_category, query_harvestable_memo_ores,
@@ -33,7 +34,7 @@ from .ore_ledger import (
 from .recipes import craft_recipe
 from .registry import register
 from .sightline import (
-    API_DIG_EYE_REACH, DIG_EYE_REACH, STATION_EYE_REACH, can_reach_block, eye_to_block_dist,
+    API_DIG_EYE_REACH, DIG_EYE_REACH, STATION_EYE_REACH, block_cell, can_reach_block, eye_to_block_dist,
 )
 from .survival_food import inventory_food_restore
 from .voxel_cache import client_get_blocks_batch, has_batch_get_blocks, voxel_cache_for
@@ -438,10 +439,9 @@ class SmeltIron(Skill):
                 cur = status.get("pos") or state.pos
                 stance = status if status.get("pos") is not None else cur
             if not can_reach_block(ex, stance, pos, reach=MINING_REACH):
-                distant_or_deep = eye_to_block_dist(stance, pos) > 14.0 or abs(pos[1] - cur[1]) > 5.0
-                move_timeout = 12.0 if distant_or_deep else 30.0
-                yield rec("move_to", _bounded_move_to(ex, pos, rng=2, timeout=move_timeout), pos=pos)
-                status = state.refresh_status(ex.client, max_age_s=0)
+                # GoalNear uses block cells. If already in range, tighten the goal to actually move.
+                rng = 1 if math.dist(block_cell(cur), block_cell(pos)) <= 2 else 2
+                status = yield from move_segmented(ex, state, pos, rng=rng)
                 if (reach_mod is not None and hasattr(reach_mod, "settle_dry_landing")
                         and not status.get("on_ground")
                         and not status.get("in_water")
@@ -618,6 +618,11 @@ class SmeltIron(Skill):
                 return shallow_wide
 
         st0 = _halt_residual_motion(ex, state)
+        if st0.get("in_water") or st0.get("submerged"):
+            if not (yield from escape_water_to_dry_shore(ex, state)):
+                raise EnvBlocked("身处水域，8 格内未能登上干岸", missing_predicate="dry_ground",
+                                 searched_volume="local", wake_on="chunk_moved")
+            st0 = state.refresh_status(ex.client, max_age_s=0)
         cur0 = st0.get("pos") or state.pos
         dim = str(st0.get("dimension") or "overworld")
         start = tuple(map(math.floor, cur0))
@@ -706,6 +711,10 @@ class SmeltIron(Skill):
         try:
             while completed_steps < max_steps:
                 status = _halt_residual_motion(ex, state)
+                if (status.get("in_water") or status.get("submerged")) and (
+                    yield from escape_water_to_dry_shore(ex, state)
+                ):
+                    raise Replan("矿道进水，已上岸；重新观察干燥地形后再探矿")
                 if status.get("in_water") or status.get("submerged") or status.get("in_lava"):
                     raise EnvBlocked(
                         "身处水域或岩浆中无法向下开挖探矿阶梯，请先上岸换干燥地形",
@@ -954,8 +963,10 @@ class SmeltIron(Skill):
                 continue
             except Replan as err:
                 code, _ = failure(err)
-                if isinstance(err, _OreRouteUnconfirmed):
+                if isinstance(err, _OreRouteUnconfirmed) or (isinstance(err, NavRouteBlocked) and err.__cause__ is None):
                     code = "arrival_unconfirmed"
+                elif code == "read_timeout":
+                    code = "move_timeout"
                 elif code == "network" and ("timed out" in str(err).lower() or "timeout" in str(err).lower()):
                     code = "move_timeout"
                 dig_skip = code in ("dig_unconfirmed", "out_of_reach", "protected_region")

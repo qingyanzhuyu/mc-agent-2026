@@ -31,7 +31,8 @@ from .items import (
     pick_placeable,
     total_placeable,
 )
-from .sightline import eye_to_block_dist
+from .mining import SOLID_SUPPORT
+from .sightline import block_cell, eye_to_block_dist
 from .voxel_cache import voxel_cache_for
 
 if TYPE_CHECKING:
@@ -87,6 +88,221 @@ _SOFT_BREACH_BLOCKS: frozenset[str] = frozenset({
 })
 
 _BRIDGE_GAP_BLOCKS: frozenset[str] = AIR | {"water", "flowing_water"}
+
+_HOP_TIMEOUT_CODES = frozenset({"timeout", "read_timeout", "move_timeout", "stalled"})
+_HOP_FAILURES = _HOP_TIMEOUT_CODES | frozenset(NAV_FAIL_CODES)
+_HOP_BLACKLIST = "segmented_move"
+_DRY_AIR = AIR - {"void_air"}
+_WET_BLOCKS = frozenset({"water", "flowing_water", "bubble_column", "kelp", "kelp_plant", "seagrass", "tall_seagrass"})
+_HOP_SUPPORT = SOLID_SUPPORT | frozenset(PLACEABLE_BLOCKS) | {
+    "sand", "red_sand", "gravel", "podzol", "mycelium", "mud", "packed_mud",
+    "bedrock", "obsidian", "blackstone", "basalt", "nether_bricks", "end_stone",
+}
+_SHORE_SUPPORT_TYPES = tuple(sorted(_HOP_SUPPORT))
+
+
+class NavRouteBlocked(Replan):
+    """Route cannot proceed. Safety preemption and session errors are not route failures."""
+
+
+def _nav_status(ex: "Executor", state: "State", previous: Optional[dict] = None) -> dict:
+    st = state.refresh_status(ex.client, max_age_s=0)
+    if (not st.get("pos") or st.get("ready") is False or st.get("alive") is False
+            or (previous is not None and (previous.get("dimension"), previous.get("last_death")) !=
+                (st.get("dimension"), st.get("last_death")))):
+        raise Replan("导航期间角色状态或世界已变化")
+    return st
+
+
+def _wet(st: dict) -> bool:
+    return bool(st.get("in_water") or st.get("submerged"))
+
+
+def _wet_block(block: dict) -> bool:
+    return (bare(block.get("name")) in _WET_BLOCKS
+            or (block.get("properties") or {}).get("waterlogged") in (True, "true"))
+
+
+def _hop_center(cell: tuple[int, int, int]) -> tuple[float, float, float]:
+    x, y, z = cell
+    return x + 0.5, y, z + 0.5
+
+
+def _hop_cluster(pos: Pos) -> tuple[int, int, int]:
+    x, y, z = block_cell(pos)
+    return x // 4, y // 4, z // 4
+
+
+def _hop_stance(cell: tuple[int, int, int]) -> tuple[tuple[int, int, int], ...]:
+    x, y, z = cell
+    return cell, (x, y + 1, z), (x, y - 1, z)
+
+
+def _dry_stance(blocks: dict, cell: tuple[int, int, int], *, shore: bool = False) -> bool:
+    feet, head, floor = (blocks.get(p, {}) for p in _hop_stance(cell))
+    return (bare(floor.get("name")) in _HOP_SUPPORT
+            and not any(_wet_block(b) for b in (floor, feet, head))
+            and all(bare(b.get("name")) in _DRY_AIR if shore else is_clear_space(b) for b in (feet, head)))
+
+
+def _stand_waypoint(
+    ex: "Executor", state: "State", dim: str, candidates: list[tuple[int, int, int]], *, shore: bool = False,
+) -> Optional[Pos]:
+    cache = voxel_cache_for(state)
+    pending = [cell for cell in candidates
+               if not cache.is_unreachable(_HOP_BLACKLIST, _hop_cluster(cell), dimension=dim)]
+    for start in range(0, len(pending), 8):
+        group = pending[start:start + 8]
+        blocks = cache.get_blocks_batch(ex.client, [p for cell in group for p in _hop_stance(cell)], dimension=dim)
+        for cell in group:
+            if _dry_stance(blocks, cell, shore=shore):
+                return _hop_center(cell)
+    return None
+
+
+def _blacklist_hop(state: "State", dim: str, target: Pos, dest: Pos) -> None:
+    cache = voxel_cache_for(state)
+    for cluster in {_hop_cluster(target), _hop_cluster(dest)}:
+        cache.mark_unreachable(_HOP_BLACKLIST, cluster, dimension=dim, ttl_s=180.0)
+
+
+def _move_hop(ex: "Executor", state: "State", st: dict, target: Pos, *, dest: Pos,
+              rng: float, timeout: float, reason: str) -> Generator[dict, None, dict]:
+    dim = str(st.get("dimension") or "overworld")
+    try:
+        result = ex.move_to(pos=list(target), rng=rng, timeout=timeout, retries=0)
+    except Replan as err:
+        code, _ = failure(err)
+        if code not in _HOP_FAILURES or _is_preemption(err):
+            raise
+        if code in _HOP_TIMEOUT_CODES:
+            _blacklist_hop(state, dim, target, dest)
+        yield rec("move_to", pos=list(target), route_target=list(dest), reason=reason, timeout=timeout, error_code=code)
+        raise NavRouteBlocked(str(err)) from err
+    yield rec("move_to", result, pos=list(target), route_target=list(dest), reason=reason, timeout=timeout)
+    if result.get("interrupted_by") or result.get("dimension_changed"):
+        raise Replan("分段移动被打断或切换维度")
+    after = _nav_status(ex, state, st)
+    if math.dist(st["pos"], after["pos"]) < 0.1 and not result.get("partial"):
+        _blacklist_hop(state, dim, target, dest)
+        raise NavRouteBlocked(f"分段移动卡停: {target}")
+    if result.get("partial"):
+        raise NavRouteBlocked(f"分段移动只到达了部分路程: {target}")
+    return after
+
+
+def escape_water_to_dry_shore(ex: "Executor", state: "State") -> Generator[dict, None, bool]:
+    """Try one observed, dry landing within 8 blocks; leave harder rescues to Safety."""
+    st = _nav_status(ex, state)
+    if st.get("in_lava"):
+        return False
+    if not _wet(st):
+        return True
+    cur = st["pos"]
+    dim = str(st.get("dimension") or "overworld")
+    # §3.3: query exposed ground rather than enumerate the water volume.
+    found = ex.client.find_blocks(types=list(_SHORE_SUPPORT_TYPES), radius=8, limit=500)
+    candidates = []
+    for block in found.get("blocks") or ():
+        if _wet_block(block):
+            continue
+        x, y, z = block_cell(block["pos"])
+        cell = (x, y + 1, z)
+        if 0 <= cell[1] - cur[1] <= 6 and math.dist(cur, _hop_center(cell)) <= 8:
+            candidates.append(cell)
+    candidates.sort(key=lambda cell: math.dist(cur, _hop_center(cell)))
+    target = _stand_waypoint(ex, state, dim, candidates, shore=True)
+    if target is None:
+        return False
+    st = _nav_status(ex, state, st)
+    if st.get("in_lava"):
+        return False
+    if not _wet(st):
+        return True
+    cur = st["pos"]
+    if not 0 <= target[1] - cur[1] <= 6 or math.dist(cur, target) > 8:
+        return False
+    try:
+        after = yield from _move_hop(ex, state, st, target, dest=target, rng=0, timeout=6.0, reason="dry_shore")
+    except NavRouteBlocked:
+        after = _nav_status(ex, state, st)
+    return not _wet(after) and not after.get("in_lava") and block_cell(after["pos"]) == block_cell(target)
+
+
+def _corridor_waypoints(cur: Pos, dest: Pos, limit: float) -> list[tuple[int, int, int]]:
+    dx, dy, dz = (b - a for a, b in zip(cur, dest))
+    dist = math.dist(cur, dest)
+    scale = min(1.0, limit / dist, 6 / abs(dy) if dy else 1.0)
+    ox, oz = (0, 1) if abs(dx) >= abs(dz) else (1, 0)
+    candidates: dict[tuple[int, int, int], None] = {}
+    for fraction in (1.0, 0.75, 0.5):
+        x, y, z = block_cell((cur[0] + dx * scale * fraction, cur[1] + dy * scale * fraction,
+                              cur[2] + dz * scale * fraction))
+        for dy_off in (0, 1, -1, 2, -2, 3, -3, 4, -4, 5, -5, 6, -6):
+            for off in (0, -1, 1):
+                cell = (x + off * ox, y + dy_off, z + off * oz)
+                point = _hop_center(cell)
+                if (abs(point[1] - cur[1]) <= 6 and math.dist(point, cur) <= limit
+                        and math.dist(point, dest) < dist - 0.5):
+                    candidates[cell] = None
+    return list(candidates)
+
+
+def move_segmented(
+    ex: "Executor", state: "State", dest: Pos, *, max_hop: float = 10.0, hop_timeout: float = 12.0,
+    avoid_water: bool = True, rng: float = 1.0,
+) -> Generator[dict, None, dict]:
+    """Bound each request, pick observed intermediate stances and recheck arrival (§4.1)."""
+    if max_hop <= 0 or hop_timeout <= 0:
+        raise ValueError("max_hop and hop_timeout must be positive")
+    cell = block_cell(dest)
+    # §4.1: integer X/Z refer to the center, including for precise movement.
+    point = tuple(v + 0.5 if i != 1 and v == cell[i] else v for i, v in enumerate(dest))
+    st = _nav_status(ex, state)
+    if st.get("in_lava"):
+        raise Replan("分段移动停止：身处岩浆，交由避险")
+    if avoid_water and _wet(st):
+        if not (yield from escape_water_to_dry_shore(ex, state)):
+            raise NavRouteBlocked("分段移动停止：未能登上 8 格内干岸")
+        st = _nav_status(ex, state, st)
+    dim = str(st.get("dimension") or "overworld")
+    cache = voxel_cache_for(state)
+
+    def arrived(pos: Pos) -> bool:
+        if rng < 1:
+            return math.dist(pos, point) <= 0.16
+        return math.dist(pos, point) <= rng or math.dist(block_cell(pos), cell) <= rng
+
+    while not arrived(st["pos"]):
+        cur = st["pos"]
+        if cache.is_unreachable(_HOP_BLACKLIST, _hop_cluster(cell), dimension=dim):
+            raise NavRouteBlocked(f"分段目标格簇暂不可达: {cell}")
+        limit = min(max_hop, 8.0 if _wet(st) else 10.0)
+        distance = math.dist(cur, point)
+        final = distance <= limit and abs(point[1] - cur[1]) <= 6
+        if final:
+            if avoid_water:
+                blocks = cache.get_blocks_batch(ex.client, _hop_stance(cell), dimension=dim)
+                if any(_wet_block(b) or bare(b.get("name")) in ("lava", "flowing_lava") for b in blocks.values()
+                       ) or (rng < 1 and not _dry_stance(blocks, cell)):
+                    raise NavRouteBlocked(f"分段目标不是干燥落点: {cell}")
+            target = point
+        else:
+            target = _stand_waypoint(ex, state, dim, _corridor_waypoints(cur, point, limit))
+            if target is None:
+                raise NavRouteBlocked(f"向 {cell} 无已观察到的安全短跳落点")
+        st = yield from _move_hop(ex, state, st, target, dest=point, rng=rng if final else 0,
+                                  timeout=min(12.0, hop_timeout), reason="segmented_move")
+        if st.get("in_lava"):
+            raise Replan("分段移动结束于岩浆，交由避险")
+        if avoid_water and _wet(st):
+            yield from escape_water_to_dry_shore(ex, state)
+            raise NavRouteBlocked("分段移动经过水域，停止原路线")
+        if final and not arrived(st["pos"]):
+            raise NavRouteBlocked(f"分段移动未到达目标: {cell}")
+        if not final and (block_cell(st["pos"]) != block_cell(target) or math.dist(st["pos"], point) >= distance):
+            raise NavRouteBlocked(f"分段移动没有到达下一路点: {target}")
+    return st
 
 
 def _is_protected(protected_fn: Optional[Callable[[Pos], bool]], pos: Pos) -> bool:

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import copy
+import math
 import unittest
 from dataclasses import replace
 from unittest.mock import patch
@@ -247,18 +248,15 @@ class SmeltIronTests(unittest.TestCase):
             views=[view(), view(output=1), view()],
         )
         move = world.move_to
-        moves = []
 
-        def reject_deep_path(*args, **kwargs):
-            moves.append(kwargs["pos"])
-            if kwargs["pos"] == deep_ore:
-                raise ApiError("path_not_found", "Stuck")
-            return move(*args, **kwargs)
+        def reject_direct_deep_goal(*args, pos, **kwargs):
+            if list(map(math.floor, pos)) == deep_ore:
+                self.fail("must not send a direct move to a deep ore")
+            return move(*args, pos=pos, **kwargs)
 
-        world.move_to = reject_deep_path
+        world.move_to = reject_direct_deep_goal
         steps, _, state = self.run_skill(world, count=1)
-        self.assertEqual(moves.count(deep_ore), 1)
-        self.assertEqual(steps[0]["op"], "ore_route_skip")
+        self.assertEqual((steps[0]["op"], steps[0]["pos"]), ("ore_route_skip", deep_ore))
         self.assertEqual(world.blocks[tuple(deep_ore)], "iron_ore")
         self.assertEqual(state.count("iron_ingot"), 1)
 
@@ -270,26 +268,32 @@ class SmeltIronTests(unittest.TestCase):
             exposed_after={(2, 64, 0): (1, 64, 0)},
             views=[view(), view(output=1), view()],
         )
-        move = world.move_to
-        rejected = []
-
-        def reject_deep_paths(*args, **kwargs):
-            target = tuple(kwargs["pos"])
-            if target in deep_ores:
-                rejected.append(target)
-                raise ApiError("path_not_found", "No path")
-            return move(*args, **kwargs)
-
-        world.move_to = reject_deep_paths
-        _, _, state = self.run_skill(world, count=1)
-        self.assertEqual(rejected, deep_ores[:3])
+        steps, _, state = self.run_skill(world, count=1)
+        skipped = [tuple(step["pos"]) for step in steps if step["op"] == "ore_route_skip"]
+        self.assertEqual(skipped, deep_ores[:3])
         self.assertEqual(state.count("iron_ingot"), 1)
 
     def test_expands_exposed_ore_search_before_digging_stairs(self):
-        world = IronWorld(blocks={(40, 64, 0): "iron_ore", (41, 64, 0): "furnace",
-                                  (40, 63, 0): "stone", (41, 63, 0): "stone"},
+        world = IronWorld(blocks={**dict.fromkeys(((x, 63, 0) for x in range(42)), "stone"),
+                                  (40, 64, 0): "iron_ore", (41, 64, 0): "furnace"},
                           views=[view(), view(output=1), view()])
-        _, _, state = self.run_skill(world)
+        hops = []
+        move = world.move_to
+
+        def record_move(*args, pos, rng, timeout, **kwargs):
+            if (40, 64, 0) in world.blocks:
+                hops.append((tuple(world.st["pos"]), tuple(pos), timeout))
+                if rng >= 1:
+                    # Range 2 stops on the near side of the solid ore.
+                    pos = [pos[0] - 2, pos[1], pos[2]]
+            return move(*args, pos=pos, rng=rng, timeout=timeout, **kwargs)
+
+        world.move_to = record_move
+        _, _, state = self.run_skill(world, count=1)
+        self.assertGreater(len(hops), 1)
+        for start, end, timeout in hops:
+            self.assertLessEqual(math.dist(start, end), 10)
+            self.assertLessEqual(timeout, 12)
         scans = [args["radius"] for op, args in world.calls if op == "find_blocks"]
         self.assertEqual(scans[:2], [32, 64])
         self.assertEqual([args["pos"] for op, args in world.calls if op == "dig"], [[40, 64, 0]])
@@ -603,22 +607,24 @@ class SmeltIronTests(unittest.TestCase):
         deep_ores = [(x, 35, 1) for x in range(2, 5)]
         stair_blocks = {(x, y, 0): "stone" for x in range(1, 5) for y in range(63 - x, 64)}
         surface_far = {(20, 63, 0): "grass_block"}
-        world = IronWorld(blocks={**dict.fromkeys(deep_ores, "iron_ore"), **stair_blocks, **surface_far})
+        lower_ledge = {(x, 57, 1): "stone" for x in (0, 1)}
+        world = IronWorld(blocks={**dict.fromkeys(deep_ores, "iron_ore"), **stair_blocks,
+                                  **surface_far, **lower_ledge})
         move = world.move_to
         rejected = []
 
-        def reject_deep(*args, **kwargs):
-            target = tuple(kwargs["pos"])
-            if target in deep_ores:
+        def reject_ledge_path(*args, **kwargs):
+            target = tuple(map(math.floor, kwargs["pos"]))
+            if target in ((0, 58, 1), (1, 58, 1)) and kwargs["rng"] == 0:
                 rejected.append(target)
-                raise ApiError("path_not_found", "No path")
+                raise ApiError("path_not_found", "No path to the ledge")
             return move(*args, **kwargs)
 
-        world.move_to = reject_deep
+        world.move_to = reject_ledge_path
         ex, state = world.session()
         with self.assertRaises(EnvBlocked):
             drive(SmeltIron(count=1), ex, state)
-        self.assertEqual(rejected, deep_ores)
+        self.assertEqual(len(rejected), len(deep_ores))
         self.assertEqual(int(state.pos[1]), 62)
         self.assertEqual(len(MINE_TRAILS), 1)
 
@@ -627,6 +633,8 @@ class SmeltIronTests(unittest.TestCase):
         with self.assertRaises(EnvBlocked):
             drive(SmeltIron(count=1), ex, state)
         self.assertEqual(rejected, [])
+
+        world.move_to = move
 
         # ScoutIsland 在井底 Y=60 沿记录阶梯先退回井口 Y=64，再外迁至新区块 x=20.5。
         drive(ScoutIsland(radius=36), ex, state)
@@ -714,7 +722,7 @@ class SmeltIronTests(unittest.TestCase):
 
         def stays_put(*args, **kwargs):
             pos = kwargs["pos"]
-            attempts.append(pos)
+            attempts.append(list(map(math.floor, pos)))
             return {"pos": pos}
 
         world.move_to = stays_put

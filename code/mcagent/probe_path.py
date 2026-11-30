@@ -12,7 +12,7 @@ import statistics
 import time
 
 from .client import ApiError, Client, Config
-from .probe_fixture import MANUAL_CASES, OUT_DIR, PATH_CASES, SEQUENCE_CASES, path_template, validate_fixture
+from .probe_fixture import MANUAL_CASES, NAV_CASES, OUT_DIR, PATH_CASES, SEQUENCE_CASES, path_template, validate_fixture
 from .runtime import Executor, Fatal, Replan, State
 from .skills import nav
 from .skills.base import failure as _unwrap_api_error
@@ -59,6 +59,20 @@ def _run_manual_case(name: str, case: dict, witnesses: list, rng: float,
     return res
 
 
+def _run_nav_case(name: str, case: dict, rng: float, state: State, ex: Executor, row: dict) -> dict:
+    steps: list[dict] = []
+    row["nav_steps"] = steps
+    flow = (nav.move_segmented(ex, state, case["target"], rng=rng) if name == "segmented_move"
+            else nav.escape_water_to_dry_shore(ex, state))
+    while True:
+        try:
+            steps.append(next(flow))
+        except StopIteration as done:
+            if done.value is False:
+                raise nav.NavRouteBlocked("未能登上干岸")
+            return state.st
+
+
 def pathfinding_main(argv: list[str]) -> int:
     import argparse
     from datetime import datetime, timezone
@@ -70,7 +84,7 @@ def pathfinding_main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description="赛前官方寻路 probe；默认离线，不登录。")
     parser.add_argument("--pathfinding", action="store_true")
     parser.add_argument("--fixture", type=Path)
-    parser.add_argument("--case", choices=PATH_CASES, action="append", dest="cases")
+    parser.add_argument("--case", choices=(*PATH_CASES, *NAV_CASES), action="append", dest="cases")
     parser.add_argument("--manual-only", action="store_true", help="仅运行 climb_xz 与三项手动兜底序列")
     parser.add_argument("--dry", action="store_true")
     parser.add_argument("--snapshot", action="store_true", help="只读采集当前坐标与周边方块并输出夹具草稿（不移动、不挖放）")
@@ -197,7 +211,8 @@ def pathfinding_main(argv: list[str]) -> int:
             report["cases"].append(row)
             save()
             # 准备阶段也经 Executor；不把去起点的时间混入 case/C1。
-            state.set_risk_context(near_water=name == "water", near_void=False, void_guard=False)
+            near_water = name in ("water", "dry_shore")
+            state.set_risk_context(near_water=near_water, near_void=False, void_guard=False)
             timeline = []
             started = time.monotonic()
             monitor = RecordingMonitor(c, state, ex, safety=safety)
@@ -214,6 +229,12 @@ def pathfinding_main(argv: list[str]) -> int:
                 start_y_err = abs(before_pos[1] - case["start"][1])
                 if start_h_err > tol_h or start_y_err > 1.5:
                     raise ValueError(f"未到 fixture 起点 (horiz={start_h_err:.2f}, dy={start_y_err:.2f})")
+                if name == "segmented_move" and abs(before_pos[1] - case["target"][1]) <= 6 and math.hypot(
+                    before_pos[0] - case["target"][0], before_pos[2] - case["target"][2],
+                ) <= 12:
+                    raise ValueError("实际起点距分段目标过近")
+                if name == "dry_shore" and not (before["status"].get("in_water") or before["status"].get("submerged")):
+                    raise ValueError("dry_shore 起点必须在水中")
                 urgent_start = [h for h in safety.hazards(state) if h["severity"] == "urgent"]
                 if urgent_start:
                     raise ValueError(f"起点存在紧急安全风险 ({urgent_start[0]['kind']})，不能执行本 case")
@@ -230,7 +251,7 @@ def pathfinding_main(argv: list[str]) -> int:
                     raise ValueError("待填格不是空气，夹具需重置")
                 if name in ("manual_bridge", "manual_step_up") and total_placeable(state, case.get("item")) < len(witnesses):
                     raise ValueError(f"{name} 需要至少 {len(witnesses)} 块可放置方块")
-                if name == "water" and not any(n in ("water", "bubble_column") for n in names):
+                if near_water and not any(n in ("water", "bubble_column") for n in names):
                     raise ValueError("水池夹具没有观察到水")
                 if name == "dig1":
                     row["dig_target_before"] = c.get_block(case["target"])
@@ -248,12 +269,12 @@ def pathfinding_main(argv: list[str]) -> int:
 
                 # 坑/柱已有安全底板，默认不开 void_guard 以免起跳/跨坑瞬间被护栏自掐；仅 --void-guard 显式标定时开启。
                 state.set_risk_context(
-                    near_water=name == "water",
+                    near_water=near_water,
                     near_void=False,
                     void_guard=bool(args.void_guard and name in ("gap", "pillar", "manual_bridge", "manual_step_up")),
                 )
                 is_seq = name in SEQUENCE_CASES
-                if is_seq:
+                if is_seq or name in NAV_CASES:
                     action = name
                     action_args = {"target": case["target"], "witness_blocks": witnesses, "rng": rng}
                 elif name == "climb_xz":
@@ -275,6 +296,8 @@ def pathfinding_main(argv: list[str]) -> int:
                 try:
                     if is_seq:
                         result = _run_manual_case(name, case, witnesses, rng, c, state, ex, row)
+                    elif name in NAV_CASES:
+                        result = _run_nav_case(name, case, rng, state, ex, row)
                     else:
                         result = ex.act(action, lambda: getattr(c, action)(**action_args), retries=0)
                     row["result"] = result
@@ -306,6 +329,15 @@ def pathfinding_main(argv: list[str]) -> int:
                     row["status"] = "observed" if (row["api_ok"] and row["teleported"] is True) else "inconclusive"
                 elif name in ("move20", "dig1"):
                     row["status"] = "observed" if row["api_ok"] else "inconclusive"
+                elif name in NAV_CASES:
+                    after_st = row["after"]["status"]
+                    dry = not (after_st.get("in_water") or after_st.get("submerged") or after_st.get("in_lava"))
+                    hops = sum(s["op"] == "move_to" for s in row.get("nav_steps", ()))
+                    if name == "dry_shore":
+                        reached = hops >= 1
+                    else:
+                        reached = hops >= 2 and row.get("target_error_3d", math.inf) <= rng + 0.9
+                    row["status"] = "observed" if row["api_ok"] and reached and dry else "inconclusive"
                 elif name == "climb_xz":
                     err_code = (row.get("error") or {}).get("code")
                     arrived_xz = row["api_ok"] and row.get("target_error_horizontal", 99) <= tol_h

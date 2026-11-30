@@ -132,16 +132,18 @@ class ShelterFastScanTests(unittest.TestCase):
         self.assertEqual(now, 15)
         self.assertNotIn((-10, 63, 0), world.reads)
 
-    def test_three_unreachable_moves_switch_to_a_different_site(self):
+    def test_three_blocked_approaches_switch_sites_without_retrying_the_timed_out_cluster(self):
         world = _UnreachableEast(blocks=_floor(10) | _floor(-10), items={"cobblestone": 64})
         ex, state = world.session()
         skill = BuildSpawnShelter(mode="tier1_shelter")
 
-        drive(skill, ex, state)
+        steps = drive(skill, ex, state)
 
+        skipped = next(i for i, step in enumerate(steps) if step.get("op") == "unreachable_site_skip")
+        east_failures = [step for step in steps[:skipped] if step.get("op") == "shelter_approach_blocked"]
+        self.assertEqual(len(east_failures), 3)
         east = [pos for pos, _ in world.moves if pos[0] > 0]
-        self.assertEqual(len(east), 3)
-        self.assertEqual(len(set(east)), 3)
+        self.assertEqual(len(east), 2)  # One of the three approaches was blocked before sending a request.
         self.assertTrue(all(timeout == 12 for _, timeout in world.moves))
         self.assertEqual(memo_for(state).get_camp(dimension="overworld")["pos"], [-10, 64, 0])
         self.assertEqual(skill.verify_done(state), "")

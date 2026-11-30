@@ -208,7 +208,7 @@ class IronReachIntegrationTests(unittest.TestCase):
         self.assertEqual(slept, [0.12])
         self.assertEqual(state.count("iron_ingot"), 1)
 
-    def test_bounded_move_to_passes_timeout_retries_and_falls_back_on_strict_mock(self) -> None:
+    def test_ore_approach_uses_bounded_move(self) -> None:
         world = _ReachIronWorld(
             blocks={(8, 64, 0): "iron_ore"},
             views=[_furnace_view(), _furnace_view(output=1), _furnace_view()],
@@ -224,27 +224,9 @@ class IronReachIntegrationTests(unittest.TestCase):
         ex.move_to = spy_move_to
         drive(SmeltIron(count=1), ex, state)
         self.assertTrue(seen_kwargs)
-        self.assertEqual(seen_kwargs[0].get("timeout"), 30.0)
+        self.assertEqual(seen_kwargs[0].get("timeout"), 12.0)
         self.assertEqual(seen_kwargs[0].get("retries"), 0)
         self.assertEqual(seen_kwargs[0].get("rng"), 2)
-
-        # Strict mock that rejects timeout/retries falls back cleanly.
-        world2 = _ReachIronWorld(
-            blocks={(8, 64, 0): "iron_ore"},
-            views=[_furnace_view(), _furnace_view(output=1), _furnace_view()],
-        )
-        ex2, state2 = world2.session()
-        orig_move2 = ex2.move_to
-        fallback_calls: list[tuple[list, int]] = []
-
-        def strict_move_to(*, pos=None, rng=1):
-            fallback_calls.append((list(pos), rng))
-            return orig_move2(pos=pos, rng=rng)
-
-        ex2.move_to = strict_move_to
-        drive(SmeltIron(count=1), ex2, state2)
-        self.assertEqual(fallback_calls, [([8, 64, 0], 2)])
-        self.assertEqual(state2.count("iron_ingot"), 1)
 
     def test_record_station_called_when_reusing_placing_or_recovering_furnace(self) -> None:
         with self.subTest("reuse_furnace"):

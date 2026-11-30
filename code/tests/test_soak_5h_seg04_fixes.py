@@ -44,7 +44,7 @@ class _TimeoutOreWorld(_ReachIronWorld):
     def move_to(self, *args, pos=None, rng=1, timeout=None, **kwargs):
         if timeout is not None:
             self.move_timeouts.append(float(timeout))
-        if pos is not None and list(pos) == [8, 64, 0]:
+        if pos is not None and tuple(map(math.floor, pos)) == (8, 64, 0):
             self.calls.append(("move_to", {"pos": list(pos), "rng": rng}))
             raise self._err
         return super().move_to(*args, pos=pos, rng=rng, **kwargs)
@@ -94,6 +94,7 @@ class Soak5hSeg04FixesTests(unittest.TestCase):
                     steps = drive(SmeltIron(count=1), ex, state)
 
                 self.assertTrue(any(s.get("op") == "ore_route_skip" for s in steps))
+                self.assertEqual(world.move_timeouts, [12.0])
                 self.assertEqual(state.count("iron_ingot"), 1)
                 self.assertTrue(
                     voxel_cache_for(state).is_unreachable(

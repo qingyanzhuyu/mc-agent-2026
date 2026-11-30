@@ -19,6 +19,7 @@ PATH_CASES = (
 MANUAL_CASES = ("climb_xz", "manual_breach", "manual_bridge", "manual_step_up")
 #: 走 skills/nav.py 原语的三项手动兜底序列
 SEQUENCE_CASES = ("manual_breach", "manual_bridge", "manual_step_up")
+NAV_CASES = ("segmented_move", "dry_shore")
 
 
 def path_template() -> dict:
@@ -38,11 +39,13 @@ def path_template() -> dict:
                 "manual_breach": "手动装备镐 + 按序 dig witness_blocks 开 1x2 通道 + move_to 穿墙兜底",
                 "manual_bridge": "手动 posture(sneak=True) + 按序向悬空侧面 place witness_blocks 搭桥 + move_to 过坑",
                 "manual_step_up": "先测自身脚底碰撞箱 place 是否被拒，再按 witness_blocks 执行 1x2 交替垫块上高处",
+                "segmented_move": "已观察的安全坡道或平地远端，水平距离 >12 或高差 >6",
+                "dry_shore": "浅水池内的起点与 8 格内干岸；witness_blocks 含水格，岸边由原语自主选择",
                 "pearl": "可见的宽大安全落地区，目标为瞄准点；包内有 ender_pearl",
                 "move20": "平坦已观察通路，水平距离严格 20 格",
                 "dig1": "可达的单块 stone，脚下及承重块除外；记录工具",
             }[name],
-        } for name in PATH_CASES},
+        } for name in (*PATH_CASES, *NAV_CASES)},
     }
 
 
@@ -62,11 +65,13 @@ def validate_fixture(fixture: dict, selected: list[str]) -> None:
         witnesses = case.get("witness_blocks")
         if not isinstance(witnesses, list) or not all(pos_ok(v) for v in witnesses):
             raise ValueError(f"{name}: witness_blocks 必须为坐标数组")
-        if name in ("wall", "gap", "pillar", "water", "manual_breach", "manual_bridge", "manual_step_up") and not witnesses:
+        if name in ("wall", "gap", "pillar", "water", "dry_shore", *SEQUENCE_CASES) and not witnesses:
             raise ValueError(f"{name}: 必须提供要对比的 witness_blocks")
         start, target = case["start"], case["target"]
         if name == "move20" and not math.isclose(math.hypot(target[0]-start[0], target[2]-start[2]), 20, abs_tol=0.01):
             raise ValueError("move20 起点到目标的水平距离必须为 20 格")
+        if name == "segmented_move" and math.hypot(target[0] - start[0], target[2] - start[2]) <= 12 and abs(target[1] - start[1]) <= 6:
+            raise ValueError("segmented_move 要求水平距离 >12 或高差 >6")
         if name in ("pillar", "climb_y", "manual_step_up") and target[1] <= start[1]:
             raise ValueError(f"{name}: 目标必须高于起点")
         if name == "pillar" and start[::2] != target[::2]:

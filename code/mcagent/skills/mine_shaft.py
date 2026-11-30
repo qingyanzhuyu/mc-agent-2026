@@ -11,8 +11,9 @@ from typing import Any
 
 from ..runtime import EnvBlocked, Executor, Replan, State
 from .base import failure, rec
-from .items import AIR, NAV_FAIL_CODES, STONE_OR_BETTER_PICKS, bare, best_pickaxe, block_name, pick_placeable
+from .items import AIR, MINE_TRAILS, STONE_OR_BETTER_PICKS, bare, best_pickaxe, block_name, pick_placeable
 from .mining import SOLID_SUPPORT, MineStepUnsafe, prepare_mining_pick, safe_mine_column, under_feet
+from .nav import NavRouteBlocked, move_segmented
 from .ore_ledger import (
     mine_reachable_ores_and_record,
     ore_category,
@@ -44,7 +45,6 @@ _GRAVITY_OR_UTILITY_BLOCKS: frozenset[str] = frozenset({
 })
 _FACES: tuple[Cell, ...] = ((1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0, -1))
 _HORIZ_FACES: tuple[Cell, ...] = ((1, 0, 0), (-1, 0, 0), (0, 0, 1), (0, 0, -1))
-_ROUTE_FAIL_CODES = frozenset((*NAV_FAIL_CODES, "timeout"))
 _DIG_FAIL_CODES = frozenset({"dig_unconfirmed", "out_of_reach", "protected_region"})
 
 
@@ -108,57 +108,79 @@ def resolve_shaft_entry(
     return memo.set_mine_shaft(anchor, dimension=dimension, lowest_y=anchor[1], lowest_pos=anchor, heading=default_heading)
 
 
+def _shaft_route(entry: Cell, low: Cell, target_y: int) -> list[Cell]:
+    """Join recent trail fragments only at matching observed cells."""
+    links: dict[Cell, Cell] = {}
+    for trail in MINE_TRAILS:
+        cells = [block_cell(pos) for pos in trail]
+        for start, end in zip(cells, cells[1:]):
+            if start != end and 0 <= start[1] - end[1] <= 6 and math.dist(start, end) <= 8:
+                links[start] = end
+    route = [entry]
+    seen = {entry}
+    while route[-1] != low and route[-1][1] > target_y:
+        nxt = links.get(route[-1])
+        if nxt is None or nxt in seen or nxt[1] < low[1]:
+            break
+        route.append(nxt)
+        seen.add(nxt)
+    return route
+
+
 def navigate_to_shaft(
     ex: Executor, state: State, *, target_y: int, dimension: str = "overworld", max_dist: float = 96.0,
 ) -> Generator[dict, None, dict[str, Any]]:
-    """返井导航：优先前往矿井最低点，路由失败时降级返回井口并安全退出。"""
+    """Reach the entrance, then follow recorded staircase cells, not a direct line to the bottom."""
+    st, cur = _cur_cell(ex, state)
+    if str(st.get("dimension") or "overworld") != dimension:
+        raise Replan("矿井不在当前维度")
     shaft = resolve_shaft_entry(ex, state, dimension=dimension, max_camp_dist=max_dist)
-    _, cur = _cur_cell(ex, state)
-    entry_raw = shaft.get("entry") if shaft.get("entry") is not None else shaft.get("pos")
-    entry = block_cell(entry_raw) if entry_raw is not None else cur
-    if shaft.get("sealed") and shaft.get("seal_cells") and cur[1] >= entry[1] - 1:
-        if math.dist(cur, entry) > float(max_dist):
+    entry = block_cell(shaft["entry"])
+    low = block_cell(shaft["lowest_pos"])
+    route = _shaft_route(entry, low, target_y)
+    if len(route) == 1 and low != entry:
+        # A camp marker may describe the floor; trail cells describe feet.
+        above = (entry[0], entry[1] + 1, entry[2])
+        foot_route = _shaft_route(above, low, target_y)
+        if len(foot_route) > 1:
+            route = foot_route
+    anchor = entry
+    try:
+        if cur in route[1:] and cur[1] < entry[1]:
+            idx = route.index(cur)
+        elif cur == low and cur[1] < entry[1]:
             return shaft
-        if math.dist(cur, entry) > 2.5:
-            try:
-                res = _bounded_move_to(ex, list(entry), rng=2, timeout=30.0)
-                yield rec("move_to", res, pos=list(entry), reason="navigate_to_shaft_unseal")
-            except Replan as err:
-                if _is_preemption(err):
-                    raise
-                code, _ = failure(err)
-                if code not in _ROUTE_FAIL_CODES and "timeout" not in str(err).lower():
-                    raise
-                yield rec("shaft_nav_fallback", pos=list(entry), error_code=code)
+        else:
+            if math.dist(cur, entry) > max_dist:
                 return shaft
-        yield from unseal_shaft_entrance(ex, state, dimension=dimension, shaft=shaft)
-        shaft = memo_for(state).get_mine_shaft(dimension=dimension) or shaft
-        _, cur = _cur_cell(ex, state)
-    low = block_cell(shaft["lowest_pos"]) if shaft.get("lowest_pos") is not None else entry
-    low_y = int(shaft["lowest_y"]) if shaft.get("lowest_y") is not None else low[1]
-    if math.dist(cur, low) <= 4.0 or (
-        cur[1] <= int(target_y) + 2 and min(math.hypot(cur[0] - low[0], cur[2] - low[2]), math.hypot(cur[0] - entry[0], cur[2] - entry[2])) <= 24.0
-    ):
-        return shaft
-    anchors: list[Cell] = []
-    if math.dist(cur, low) <= float(max_dist) and low_y >= int(target_y) - 4:
-        anchors = [low] + ([entry] if entry != low and math.dist(cur, entry) <= float(max_dist) else [])
-    elif math.dist(cur, entry) <= float(max_dist):
-        anchors = [entry]
-    for anchor in anchors:
-        if math.dist(cur, anchor) <= 3.0:
-            return shaft
-        try:
-            res = _bounded_move_to(ex, list(anchor), rng=2, timeout=30.0)
-            yield rec("move_to", res, pos=list(anchor), reason="navigate_to_shaft")
-            return shaft
-        except Replan as err:
-            if _is_preemption(err):
-                raise
-            code, _ = failure(err)
-            if code not in _ROUTE_FAIL_CODES and "timeout" not in str(err).lower():
-                raise
-            yield rec("shaft_nav_fallback", pos=list(anchor), error_code=code)
+            if shaft.get("sealed") and shaft.get("seal_cells"):
+                st = yield from move_segmented(ex, state, entry, rng=2)
+                yield from unseal_shaft_entrance(ex, state, dimension=dimension, shaft=shaft)
+                shaft = memo_for(state).get_mine_shaft(dimension=dimension) or shaft
+                if shaft.get("sealed"):
+                    return shaft
+            anchor = route[0]
+            st = yield from move_segmented(ex, state, anchor, rng=0 if len(route) > 1 else 2)
+            idx = 0
+        while idx + 1 < len(route):
+            start = route[idx]
+            direction = tuple(b - a for a, b in zip(start, route[idx + 1]))
+            pos = st["pos"]
+            end = idx + 1
+            while end < len(route):
+                wp = route[end]
+                point = (wp[0] + 0.5, wp[1], wp[2] + 0.5)
+                if (math.dist(pos, point) > 8 or abs(pos[1] - point[1]) > 6
+                        or tuple(b - a for a, b in zip(route[end - 1], wp)) != direction):
+                    break
+                end += 1
+            if end == idx + 1:
+                break
+            idx = end - 1
+            anchor = route[idx]
+            st = yield from move_segmented(ex, state, anchor, max_hop=8.0, rng=0)
+    except NavRouteBlocked as err:
+        yield rec("shaft_nav_fallback", pos=list(anchor), error_code=failure(err)[0])
     return shaft
 
 

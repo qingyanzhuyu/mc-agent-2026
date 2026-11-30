@@ -167,12 +167,13 @@ def mine_step(ex: Executor, state: State, pos: Sequence[int], *,
         return dest, None
     if tuple(map(math.floor, cur)) != (cx, cy, cz) or not _same_world(start, current):
         raise Replan("探矿阶梯站位变化，停止下行")
-    result = ex.move_to(pos=dest, rng=1)
-    yield rec("move_to", result, pos=dest)
-    current = state.refresh_status(ex.client, max_age_s=0)
+    from .nav import NavRouteBlocked, move_segmented
+    try:
+        current = yield from move_segmented(ex, state, dest, rng=1)
+    except NavRouteBlocked as err:
+        raise Replan(f"探矿阶梯未确认到达落脚点，停止下行: {err}") from err
     cur = current.get("pos") or state.pos
-    if (tuple(map(math.floor, cur)) != tuple(pos) or not _same_world(start, current)
-            or result.get("dimension_changed")):
+    if tuple(map(math.floor, cur)) != tuple(pos) or not _same_world(start, current):
         raise Replan("探矿阶梯未确认到达落脚点，停止下行")
     return dest, None
 

@@ -25,6 +25,7 @@ from mcagent.skills.mine_return import (
 )
 from mcagent.skills.recipes import craft_recipe
 from mcagent.skills.shelter_site import evaluate_shelter_site, select_shelter_center
+from mcagent.skills.sightline import block_cell
 from mcagent.skills.spawn_shelter import BuildSpawnShelter, _site_is_valid
 from mcagent.skills.survival_food import GatherFood, has_ready_food_lease
 from mcagent.skills.testing import GridWorld, drive
@@ -551,7 +552,19 @@ class Phase1MineReturnShelterDeathTests(unittest.TestCase):
         for dx in range(-3, 4):
             for dz in range(-3, 4):
                 blocks[(10 + dx, 66, dz)] = "grass_block"
+        del blocks[(7, 66, -2)]
+        blocks[(7, 65, -2)] = "grass_block"
         world = _HillyShelterWorld(pos=(0.5, 64.0, 0.5), blocks=blocks, items={"cobblestone": 64})
+        move = world.move_to
+
+        def reach_hill_step(*args, pos, rng, **kwargs):
+            # GoalNear can stop on the supported step rather than the air cell it targets.
+            landing = [7.5, 66.0, -1.5]
+            self.assertLessEqual(math.dist(block_cell(pos), block_cell(landing)), rng)
+            world.move_to = move
+            return move(*args, pos=landing, rng=rng, **kwargs)
+
+        world.move_to = reach_hill_step
         ex, state = world.session()
         memo_for(state).set_spawn([0, 64, 0], dimension="overworld")
 
