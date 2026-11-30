@@ -5,7 +5,7 @@ from unittest.mock import patch
 
 from mcagent.client import ApiError
 from mcagent.loop.policy import RulePlanner
-from mcagent.planner.skill_choice import menu
+from mcagent.planner.skill_choice import has_ready_skill, menu
 from mcagent.skills.shelter_site import evaluate_shelter_site, select_shelter_center
 from mcagent.skills.spawn_shelter import BuildSpawnShelter
 from mcagent.skills.testing import GridWorld, drive
@@ -37,6 +37,44 @@ class _UnreachableEast(_CountedWorld):
             code = "timeout" if len(self.moves) == 1 else "path_not_found"
             raise ApiError(code, "east site is unreachable")
         return super().move_to(pos=pos, rng=rng, timeout=timeout, stop_on=stop_on)
+
+
+class ShelterMenuTests(unittest.TestCase):
+    registry = {BuildSpawnShelter.name: BuildSpawnShelter}
+
+    def assert_shelter_choices(self, state, available_mode=None):
+        rendered = menu(state, registry=self.registry)
+        self.assertEqual("- build_spawn_shelter(" in rendered, available_mode is not None, rendered)
+        self.assertEqual(has_ready_skill(state, registry=self.registry), available_mode is not None)
+        for mode in ("tier1_shelter", "nether_bunker"):
+            with self.subTest(mode=mode):
+                self.assertEqual(BuildSpawnShelter(mode=mode).can_start(state), mode == available_mode)
+
+    def test_overworld_shelter_only_offered_at_build_height_until_built(self):
+        world = GridWorld(pos=(0.5, 39, 0.5), items={"cobblestone": 48})
+        world.st["dimension"] = "overworld"
+        _, state = world.session()
+        self.assert_shelter_choices(state)
+
+        world.st["pos"][1] = 55
+        state.set_status(world.status())
+        self.assert_shelter_choices(state, "tier1_shelter")
+
+        for tier in (1, 2):
+            with self.subTest(tier=tier):
+                memo_for(state).set_camp(state.pos, shelter_tier=tier)
+                self.assert_shelter_choices(state)
+
+    def test_nether_bunker_keeps_its_own_material_gate_without_overworld_restrictions(self):
+        world = GridWorld(pos=(0.5, 39, 0.5), items={"cobblestone": 19})
+        world.st["dimension"] = "the_nether"
+        _, state = world.session()
+        memo_for(state).set_camp((0, 64, 0), dimension="overworld", shelter_tier=1)
+        self.assert_shelter_choices(state)
+
+        world.items["cobblestone"] = 20
+        state.set_inventory(world.inventory())
+        self.assert_shelter_choices(state, "nether_bunker")
 
 
 class ShelterFastScanTests(unittest.TestCase):

@@ -33,6 +33,7 @@ _DOORS: tuple[str, ...] = ("oak_door", "spruce_door", "birch_door", "jungle_door
 _PASSABLE = AIR | PASSABLE_COVER
 _BED_SET: frozenset[str] = frozenset(BED_BLOCKS)
 _MIN_SHELTER_COBBLE, _MIN_BUNKER_COBBLE = 36, 20
+_MIN_SHELTER_Y = 55
 _UNREACHABLE_MOVES = frozenset({"timeout", "stalled", "path_not_found"})
 _LOCAL_CELL_FAILURES = _UNREACHABLE_MOVES | {"place_failed", "blocked_by_self", "occupied", "no_support"}
 
@@ -313,12 +314,23 @@ class BuildSpawnShelter(Skill):
             return "世界加载尚未就绪"
         if st.get("alive") is False:
             return "角色未存活，无法建造避难所"
-        dim = state_dim(state)
+        dim = bare(st.get("dimension") or "overworld").strip() or "overworld"
         if dim not in ("overworld", "the_nether"):
             return f"维度 {dim} 不支持避难所建造"
         min_req = _MIN_BUNKER_COBBLE if dim == "the_nether" else _MIN_SHELTER_COBBLE
         if _blast_block_count(state) < min_req:
             return f"防爆建材不足（需至少 {min_req} 块圆石/深板岩/黑石）"
+        if dim == "overworld":
+            pos = st.get("pos")
+            if isinstance(pos, Sequence) and len(pos) >= 2:
+                try:
+                    if float(pos[1]) < _MIN_SHELTER_Y:
+                        return f"主世界建造避难所需 Y >= {_MIN_SHELTER_Y}"
+                except (TypeError, ValueError):
+                    pass
+            camp = memo_for(state).get_camp(dimension=dim)
+            if isinstance(camp, Mapping) and int(camp.get("shelter_tier", 0)) >= 1:
+                return "主世界已建成 Tier 1 或更高等级的避难所"
         return ""
 
     def can_start(self, state: "State") -> bool:
@@ -326,18 +338,8 @@ class BuildSpawnShelter(Skill):
             return False
         mode, dim = self.args["mode"], state_dim(state)
         if mode == "nether_bunker":
-            return dim == "the_nether" and _blast_block_count(state) >= _MIN_BUNKER_COBBLE
-        if dim != "overworld":
-            return False
-        pos = state_snap(state).get("pos")
-        if isinstance(pos, Sequence) and len(pos) >= 2:
-            try:
-                if float(pos[1]) < 55.0:
-                    return False
-            except (TypeError, ValueError):
-                pass
-        camp = memo_for(state).get_camp(dimension="overworld")
-        return not (isinstance(camp, Mapping) and int(camp.get("shelter_tier", 0)) >= 1)
+            return dim == "the_nether"
+        return mode == "tier1_shelter" and dim == "overworld"
 
     def run(self, ex: "Executor", state: "State"):
         self._build_result: Optional[dict[str, Any]] = None
