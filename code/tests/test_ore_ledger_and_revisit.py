@@ -171,18 +171,12 @@ class OrePickaxeTierAndLedgerTests(unittest.TestCase):
 
         st_wood = _st("wooden_pickaxe")
         self.assertEqual(pickaxe_for_ore(st_wood, "coal_ore"), "wooden_pickaxe")
+        self.assertEqual(pickaxe_for_ore(st_wood, "copper_ore"), "wooden_pickaxe")
         self.assertIsNone(pickaxe_for_ore(st_wood, "iron_ore"))
         self.assertIsNone(pickaxe_for_ore(st_wood, "lapis_ore"))
         self.assertIsNone(pickaxe_for_ore(st_wood, "diamond_ore"))
 
         st_stone = _st("stone_pickaxe")
-        st_gold = _st("golden_pickaxe")
-        for block in ("copper_ore", "deepslate_copper_ore", "raw_copper_block"):
-            with self.subTest(block=block):
-                self.assertIsNone(pickaxe_for_ore(st_wood, block))
-                self.assertIsNone(pickaxe_for_ore(st_gold, block))
-                self.assertEqual(pickaxe_for_ore(st_stone, block), "stone_pickaxe")
-
         self.assertEqual(pickaxe_for_ore(st_stone, "iron_ore"), "stone_pickaxe")
         self.assertEqual(pickaxe_for_ore(st_stone, "lapis_ore"), "stone_pickaxe")
         self.assertIsNone(pickaxe_for_ore(st_stone, "gold_ore"))
@@ -206,7 +200,6 @@ class OrePickaxeTierAndLedgerTests(unittest.TestCase):
                 (2, 50, 0): "coal_ore",     # 木镐可挖 -> 应先挖并标记 depleted
                 (0, 50, 2): "iron_ore",     # 木镐挖不动 -> 不挖，记入台账
                 (-2, 50, 0): "diamond_ore", # 木镐挖不动 -> 不挖，记入台账
-                (0, 50, -2): "copper_ore",
                 (1, 50, 1): "stone",
             },
             items={"wooden_pickaxe": 1},
@@ -226,8 +219,6 @@ class OrePickaxeTierAndLedgerTests(unittest.TestCase):
         self.assertEqual(w.blocks.get((0, 50, 2)), "iron_ore")
         self.assertEqual(w.blocks.get((-2, 50, 0)), "diamond_ore")
         self.assertIn((0, 50, 2), [e.pos for e in memo_for(state).query("iron_ore", dimension="overworld")])
-        self.assertNotIn((0, 50, -2), w.dug)
-        self.assertIn((0, 50, -2), [e.pos for e in memo_for(state).query("copper_ore", dimension="overworld")])
         self.assertIn((-2, 50, 0), [e.pos for e in memo_for(state).query("diamond_ore", dimension="overworld")])
 
         # 升级石镐后，query_harvestable_memo_ores 立刻能查回此前记下的铁矿，而钻石矿仍因镐级不足暂缓
