@@ -345,7 +345,6 @@ class LandmarkOpportunityTriggerTests(unittest.TestCase):
         _wait_worker(planner)
         planner.select(state, [])
         calls_before = call_idx["n"]
-        self.clock.advance(max(5.0, planner._strategy.landmark_cooldown_s))
 
         # 进入 safe_mode 期间发现地标：必须延后到 safe_mode 结束后再切目标并调用 LLM
         state.safe_mode_until = time.monotonic() + 60.0
@@ -355,6 +354,7 @@ class LandmarkOpportunityTriggerTests(unittest.TestCase):
         d_safe = planner.select(state, [])
         self.assertIsNone(d_safe.skill)
         self.assertEqual(call_idx["n"], calls_before)
+        self.assertEqual(planner._strategy._deferred_trigger, "landmark_opportunity")
         self.assertFalse(any(r["trigger"] == "landmark_opportunity" for r in rows))
 
         # safe_mode 结束 -> 立即补触发 deferred landmark_opportunity
