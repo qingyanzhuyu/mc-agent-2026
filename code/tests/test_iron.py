@@ -657,7 +657,7 @@ class SmeltIronTests(unittest.TestCase):
 
     def test_prospect_turns_around_mid_stair_water_and_places_furnace_on_upper_step(self):
         # 复现 ep-0003：向 +x 下探一级到 (1, 63, 0) 后，继续挖 (2, 64, 0) 时暴露上方地下水 (2, 65, 0)；
-        # 技能应停止进入 (2, 62, 0)，改为向 +z 侧向转向 (1, 62, 1) 挖出铁矿，并转身把炉放在上一级台阶 (0, 63, 0)。
+        # 避开 (2, 62, 0)，落到干燥侧向阶梯 (1, 62, 1) 后查铁，并在上一级台阶放炉。
         blocks = {
             (0, 62, 0): "stone",
             (1, 62, 0): "stone", (1, 63, 0): "stone", (1, 64, 0): "stone",
@@ -683,10 +683,13 @@ class SmeltIronTests(unittest.TestCase):
         world.dig = flood_on_granite
         _, _, state = self.run_skill(world, count=1)
         self.assertEqual(state.count("iron_ingot"), 1)
-        # 未挖穿渗水列下层 (2, 63, 0)，也未踩进 (2, 62, 0)；站在 y=63 转身把熔炉放在上一级台阶 [0, 64, 0]
+        # 渗水列下层未挖、未踏入；新发现的矿脉来自侧向阶梯的落脚后扫描。
         self.assertEqual(world.blocks[(2, 63, 0)], "stone")
+        moves = [args["pos"] for op, args in world.calls if op == "move_to"]
+        self.assertNotIn([2.5, 62.0, 0.5], moves)
+        self.assertIn([1.5, 62.0, 1.5], moves)
         placed = [args["pos"] for op, args in world.calls if op == "place"]
-        self.assertEqual(placed, [[0, 64, 0]])
+        self.assertEqual(placed, [[1, 63, 0]])
 
     def test_converts_log_to_planks_and_uses_retired_wooden_pickaxe_fuel(self):
         with self.subTest("log_to_4_planks"):

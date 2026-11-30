@@ -78,6 +78,8 @@ BASE_FUELS = tuple((name, _fuel_units(name)) for name in _BASE_FUEL_NAMES)
 RADIUS = 32
 MINING_REACH = DIG_EYE_REACH
 PROSPECT_STEPS = 6
+PROSPECT_RADIUS = 8
+PROSPECT_WIDE_STRIDE = 4
 SHALLOW_IRON_Y = 16
 MAX_PROSPECT_STEPS = 56
 MAX_ORE_ROUTE_FAILURES = 3
@@ -511,16 +513,19 @@ class SmeltIron(Skill):
             yield from self._unpack_raw_iron_blocks(ex, state)
 
     def _ore_candidates(
-        self, ex: "Executor", state: "State", radius=RADIUS, *,
+        self, ex: "Executor", state: "State", radius: int | None = None, *,
         excluded: Collection[tuple[int, int, int]] = (),
         in_reach_only: bool = False,
         max_dy: Optional[float] = None,
+        status: dict | None = None,
     ) -> list:
-        search_radius = math.ceil(API_DIG_EYE_REACH) if in_reach_only else radius
+        if radius is None:
+            radius = math.ceil(API_DIG_EYE_REACH) if in_reach_only else RADIUS
         limit = 16 if in_reach_only else 64
-        found = ex.client.find_blocks(types=list(IRON_ORES), radius=search_radius, limit=limit)
+        found = ex.client.find_blocks(types=list(IRON_ORES), radius=radius, limit=limit)
         blocks = (found.get("blocks") if isinstance(found, dict) else None) or []
-        status = state.refresh_status(ex.client, max_age_s=0)
+        if status is None:
+            status = state.refresh_status(ex.client, max_age_s=0)
         cur = status.get("pos") or state.pos
         stance = status if status.get("pos") is not None else cur
         dim = str(status.get("dimension") or "overworld")
@@ -693,11 +698,17 @@ class SmeltIron(Skill):
             heading = self._initial_heading(start, excluded)
         waypoints: list[list[float]] = [[start[0] + 0.5, float(start_y), start[2] + 0.5]]
 
-        def observe_cut():
-            if state.count("raw_iron_block") >= 1:
-                yield from self._unpack_raw_iron_blocks(ex, state)
-            candidates = self._ore_candidates(ex, state, excluded=excluded, in_reach_only=in_reach_only)
-            return candidates if candidates or state.count("raw_iron") else None
+        def observe_step(status: dict) -> list | None:
+            candidates = self._ore_candidates(
+                ex, state, radius=PROSPECT_RADIUS, excluded=excluded,
+                in_reach_only=in_reach_only, status=status,
+            )
+            if candidates or state.count("raw_iron") or state.count("raw_iron_block"):
+                return candidates
+            # Count landings, not cuts or retries; entering the iron band never adds an extra scan.
+            if not in_reach_only and (completed_steps + 1) % PROSPECT_WIDE_STRIDE == 0:
+                return self._ore_candidates(ex, state, excluded=excluded, status=status) or None
+            return None
 
         reach_mod = _reach_mod()
         stance_retries = 0
@@ -786,7 +797,7 @@ class SmeltIron(Skill):
                     break
                 visited.add((pos[0], pos[2]))
                 try:
-                    dest, observation = yield from mine_step(ex, state, pos, after_dig=observe_cut)
+                    dest, observation = yield from mine_step(ex, state, pos, after_step=observe_step)
                 except MineStepUnsafe as err:
                     if err.stage == "stance" and stance_retries < 4:
                         visited.discard((pos[0], pos[2]))
@@ -801,8 +812,6 @@ class SmeltIron(Skill):
                         continue
                     raise
                 stance_retries = 0
-                if dest is None:
-                    return observation
                 heading = (pos[0] - x, pos[2] - z)
                 waypoints.append(dest)
                 completed_steps += 1
@@ -814,6 +823,10 @@ class SmeltIron(Skill):
                     memo.update_mine_shaft(
                         dimension=dim, lowest_y=int(pos[1]), lowest_pos=pos, heading=heading,
                     )
+                if observation is not None:
+                    if state.count("raw_iron_block"):
+                        yield from self._unpack_raw_iron_blocks(ex, state)
+                    return observation
                 if (
                     not shaft_sealed
                     and callable(seal_shaft_entrance)
@@ -834,9 +847,6 @@ class SmeltIron(Skill):
                         skip_target_ores=True,
                         allow_scan=True,
                     )
-                candidates = self._ore_candidates(ex, state, excluded=excluded, in_reach_only=in_reach_only)
-                if candidates:
-                    return candidates
         finally:
             if completed_steps > 0:
                 record_mine_trail(waypoints)
