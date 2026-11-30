@@ -18,7 +18,6 @@ from typing import TYPE_CHECKING, Callable, Generator, Iterator, Optional, Seque
 from ..client import ApiError
 from ..runtime import Fatal, Replan
 from .base import failure, rec
-from .furnace_lease import has_active_furnace_lease
 from .items import (
     AIR,
     NAV_FAIL_CODES,
@@ -418,8 +417,6 @@ def _invalidate_voxel(state: "State", pos: Pos) -> None:
 
 def breach_1x2(ex: "Executor", state: "State", blocks: Sequence[Pos]) -> Iterator[dict]:
     """换上最好的镐，按顺序挖开 `blocks`（通常是挡路的上、下两格）。已是空气的格跳过。"""
-    if any(has_active_furnace_lease(state, pos) for pos in blocks):
-        raise Replan("破障路径包含活跃熔炉租约")
     state.refresh_inventory(ex.client)
     pick = best_pickaxe(state)
     if pick:
@@ -568,15 +565,14 @@ def recover_move(
         roof_name = bare(b_roof.get("name", "")).strip()
         if not roof_name or roof_name in _UNSAFE_ROOF_BLOCKS:
             continue
-        blocks = [[nx, fy + 1, nz], [nx, fy, nz]]
-        if any(_is_protected(protected_fn, pos) or has_active_furnace_lease(state, pos) for pos in blocks):
+        if _is_protected(protected_fn, [nx, fy + 1, nz]) or _is_protected(protected_fn, [nx, fy, nz]):
             continue
         if not (_can_breach_block(b_top, has_pick) and _can_breach_block(b_bot, has_pick)):
             continue
 
         breach_failed = False
         try:
-            yield from breach_1x2(ex, state, blocks)
+            yield from breach_1x2(ex, state, [[nx, fy + 1, nz], [nx, fy, nz]])
         except Replan as e:
             if _is_preemption(e):
                 raise
@@ -807,8 +803,6 @@ def dig_with_recovery(
     collect: bool = True,
 ) -> Generator[dict, None, dict]:
     """上游 §4.2：未确认挖掉时，只在实际换到安全站位、目标仍在的情况下重挖一次。"""
-    if has_active_furnace_lease(state, pos):
-        raise Replan(f"禁止挖掘活跃熔炉租约 {pos}")
     try:
         result = ex.dig(pos, collect=collect)
     except Replan as e:

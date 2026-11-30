@@ -7,18 +7,14 @@ import threading
 import time
 import weakref
 from collections.abc import Callable, Generator, Sequence
-from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any, Optional
 
-from ..client import ApiError
 from ..runtime import Executor, Replan, State
 from .base import failure
-from .field import _fresh_block
 from .furnace import load_furnace
 from .items import bare
 from .recipes import craft_recipe
-from .sightline import block_cell
 from .windows import _positive_count, _take, window_amount, window_section, window_view
 from .world_memo import memo_for
 
@@ -308,44 +304,6 @@ def lease_book_for(state: Any) -> FurnaceLeaseBook:
         return _FALLBACK_BOOK
 
 
-def has_active_furnace_lease(state: State, pos: Sequence[float]) -> bool:
-    """Protect only the exact leased cell in the player's current dimension."""
-    return lease_book_for(state).get_lease(
-        block_cell(pos), dimension=state.st.get("dimension"),
-    ) is not None
-
-
-def _forget_smelting_station(state: State, pos: Sequence[float], dimension: str) -> None:
-    lease_book_for(state).complete_lease(pos, dimension=dimension)
-    memo_for(state).remove_station("furnace", pos, dimension=dimension)
-
-
-@contextmanager
-def checked_smelting_station(
-    ex: Executor, state: State, pos: Sequence[float], *, dimension: str | None = None,
-) -> Generator[None, None, None]:
-    """Verify the block before opening, and prune it if it disappears before the open."""
-    dim = _norm_dim(state.st.get("dimension"))
-    if dimension is not None and dim != _norm_dim(dimension):
-        raise Replan(f"熔炼工作站 {pos} 不在当前维度")
-    name = bare(_fresh_block(ex, pos).get("name")).strip()
-    if not name:
-        raise Replan(f"暂无法确认熔炼工作站 {pos} 的方块")
-    if name not in SMELTING_STATIONS:
-        _forget_smelting_station(state, pos, dim)
-        raise Replan(f"熔炼工作站 {pos} 已不存在：{name}")
-    try:
-        yield
-    except Replan as exc:
-        cause = exc.__cause__
-        if (
-            isinstance(cause, ApiError) and str(exc) == str(cause)
-            and cause.code == "bad_args" and "containerToOpen is neither a block nor an entity" in cause.message
-        ):
-            _forget_smelting_station(state, pos, dim)
-        raise
-
-
 def reset_all_furnace_leases() -> None:
     """Clear all per-state furnace lease books (primarily for test isolation)."""
     global _FALLBACK_BOOK
@@ -398,27 +356,26 @@ def collect_leased(
 ) -> Generator[dict, None, int]:
     """Collect the witnessed output, including an early partial batch."""
     target = {"pos": list(lease.pos)}
-    with checked_smelting_station(ex, state, lease.pos, dimension=lease.dimension):
-        if view is None:
-            view = yield from window_view(ex, target)
-        if bare(view.get("window")).strip() not in SMELTING_STATIONS:
-            raise Replan(f"目标窗口 {view.get('window')!r} 不是有效熔炼工作站")
-        out_item = bare(lease.expected_output).strip()
-        available = window_amount(view, "output", out_item)
-        collected = 0
-        if available > 0:
-            _, collected, _ = yield from _take(ex, state, target, "output", out_item, available)
-        remaining = max(0, lease.count - collected)
-        batch_done = remaining == 0 or not window_section(view, "input")
-        book = lease_book_for(state)
-        wait_for_bucket = lease.returns_empty_bucket
-        bucket_avail = window_amount(view, "fuel", "bucket") if batch_done and wait_for_bucket else 0
-        if bucket_avail > 0:
-            # Commit confirmed output before another interruptible window action.
-            book.update_after_pickup(lease, count=remaining, wait_for_bucket=True, batch_done=batch_done)
-            _, bucket_gained, _ = yield from _take(
-                ex, state, target, "fuel", "bucket", bucket_avail, allow_partial_on_full=True,
-            )
-            wait_for_bucket = bucket_gained < bucket_avail
-        book.update_after_pickup(lease, count=remaining, wait_for_bucket=wait_for_bucket, batch_done=batch_done)
+    if view is None:
+        view = yield from window_view(ex, target)
+    if bare(view.get("window")).strip() not in SMELTING_STATIONS:
+        raise Replan(f"目标窗口 {view.get('window')!r} 不是有效熔炼工作站")
+    out_item = bare(lease.expected_output).strip()
+    available = window_amount(view, "output", out_item)
+    collected = 0
+    if available > 0:
+        _, collected, _ = yield from _take(ex, state, target, "output", out_item, available)
+    remaining = max(0, lease.count - collected)
+    batch_done = remaining == 0 or not window_section(view, "input")
+    book = lease_book_for(state)
+    wait_for_bucket = lease.returns_empty_bucket
+    bucket_avail = window_amount(view, "fuel", "bucket") if batch_done and wait_for_bucket else 0
+    if bucket_avail > 0:
+        # Commit confirmed output before another interruptible window action.
+        book.update_after_pickup(lease, count=remaining, wait_for_bucket=True, batch_done=batch_done)
+        _, bucket_gained, _ = yield from _take(
+            ex, state, target, "fuel", "bucket", bucket_avail, allow_partial_on_full=True,
+        )
+        wait_for_bucket = bucket_gained < bucket_avail
+    book.update_after_pickup(lease, count=remaining, wait_for_bucket=wait_for_bucket, batch_done=batch_done)
     return collected

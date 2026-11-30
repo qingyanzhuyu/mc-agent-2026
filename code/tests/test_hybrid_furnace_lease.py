@@ -9,11 +9,10 @@ from mcagent.loop.goals import GOAL_MAP
 from mcagent.loop.policy import CampaignPlanner, RulePlanner
 from mcagent.runtime import Replan
 from mcagent.skills.furnace import load_furnace
-from mcagent.skills.furnace_lease import collect_leased, lease_book_for
-from mcagent.skills.iron import SmeltIron, _collect_station
+from mcagent.skills.furnace_lease import lease_book_for
+from mcagent.skills.iron import SmeltIron
 from mcagent.skills.t2_overworld import _smelt_copper_ingots
 from mcagent.skills.testing import drive
-from mcagent.skills.world_memo import memo_for
 from test_stage2_alt_routes import _AltIronWorld, _station_view
 
 FURNACE = (2, 64, 0)
@@ -122,63 +121,6 @@ class HybridFurnaceTests(unittest.TestCase):
         self.assertEqual(world.ops(), [{"op": "take", "from": "output", "item": "iron_ingot", "count": 4}])
         self.assertEqual(state.count("iron_ingot"), 4)
         self.assertEqual([lease.pos for lease in book.active_leases()], [(90, 64, 0)])
-
-    def test_destroyed_station_stops_priority_pickup_on_first_attempt(self):
-        missing_target = "containerToOpen is neither a block nor an entity"
-        for error in (None, ApiError("bad_args", missing_target)):
-            with self.subTest(error=error):
-                world = FurnaceWorld([])
-                ex, state = world.session()
-                book = lease_book_for(state)
-                book.register_lease(FURNACE, input_item="raw_iron", count=5, ready_at=0)
-                other = book.register_lease(FURNACE, dimension="the_nether", input_item="raw_iron", count=1)
-                memo = memo_for(state)
-                memo.record_station("furnace", FURNACE)
-                memo.record_station("furnace", FURNACE, dimension="the_nether")
-                if error is None:
-                    del world.blocks[FURNACE]
-                planner = RulePlanner(target_goal="iron_tools")
-                with patch.object(world, "window_view", side_effect=error) as open_window:
-                    with self.assertRaises(Replan):
-                        drive(planner.choose_proactive_survival(state).skill, ex, state)
-                    self.assertEqual(open_window.call_count, int(error is not None))
-                self.assertIsNone(planner.choose_proactive_survival(state))
-                self.assertEqual(book.active_leases(), [other])
-                self.assertEqual(memo.stations("furnace"), [])
-                self.assertEqual(memo.stations("furnace", dimension="the_nether"), [FURNACE])
-
-    def test_unknown_block_or_other_bad_args_does_not_discard_batch(self):
-        for source, error in (("get_block", ApiError("not_loaded")),
-                              ("window_view", ApiError("bad_args", "invalid stop_on"))):
-            with self.subTest(source=source):
-                world = FurnaceWorld([])
-                ex, state = world.session()
-                book = lease_book_for(state)
-                lease = book.register_lease(FURNACE, input_item="raw_iron", count=5)
-                memo_for(state).record_station("furnace", FURNACE)
-                with patch.object(world, source, side_effect=error):
-                    with self.assertRaises(Replan):
-                        drive(collect_leased(ex, state, lease), ex)
-                self.assertIs(book.get_lease(FURNACE), lease)
-                self.assertEqual(memo_for(state).stations("furnace"), [FURNACE])
-
-    def test_iron_collection_rechecks_station_before_post_take_view(self):
-        world = FurnaceWorld([])
-        ex, state = world.session()
-        memo_for(state).record_station("furnace", FURNACE)
-        take = world.window_act
-
-        def take_then_break(*args, **kwargs):
-            receipt = take(*args, **kwargs)
-            del world.blocks[FURNACE]
-            return receipt
-
-        with patch.object(world, "window_act", side_effect=take_then_break), self.assertRaises(Replan):
-            drive(_collect_station(ex, state, {"pos": list(FURNACE)}, item="iron_ingot",
-                                   view=_station_view(output=1)), ex)
-        self.assertEqual(world.items.get("iron_ingot"), 1)
-        self.assertNotIn("window/view", ex.acts)
-        self.assertEqual(memo_for(state).stations("furnace"), [])
 
     def test_early_arrival_takes_available_iron_then_yields_until_final_ingot(self):
         world = FurnaceWorld([_station_view(input_count=1, output=3), _station_view(output=1)])

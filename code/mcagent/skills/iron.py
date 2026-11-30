@@ -15,7 +15,7 @@ from .field import clear_placement_cover, collect_drops, is_placement_space, mov
 from .furnace import collect_furnace, inspect_furnace, load_furnace
 from .furnace_lease import (
     EXTENDED_FUEL_BURNS, IRON_LEASE_PICKUP_LEAD_S, FurnaceLease, SMELTING_STATIONS,
-    checked_smelting_station, collect_leased, lease_book_for, load_and_lease, smelt_seconds_per_item,
+    collect_leased, lease_book_for, load_and_lease, smelt_seconds_per_item,
 )
 from .items import AIR, NAV_FAIL_CODES, STONE_OR_BETTER_PICKS, bare, best_pickaxe, block_name, record_mine_trail
 from .mine_shaft import (
@@ -193,13 +193,12 @@ def collect_smelt_lease(ex: "Executor", state: "State", lease: FurnaceLease) -> 
     return (yield from collect_leased(ex, state, lease))
 
 
-def _inspect_station(ex: "Executor", state: "State", target: dict, station_kind: str = "furnace") -> Iterator[dict]:
+def _inspect_station(ex: "Executor", target: dict, station_kind: str = "furnace") -> Iterator[dict]:
     """Inspect a smelting station window, preserving `furnace` error messages."""
     kind = bare(station_kind).strip() or "furnace"
-    with checked_smelting_station(ex, state, target["pos"]):
-        if kind == "furnace":
-            return (yield from inspect_furnace(ex, target))
-        view = yield from window_view(ex, target)
+    if kind == "furnace":
+        return (yield from inspect_furnace(ex, target))
+    view = yield from window_view(ex, target)
     win = bare(view.get("window")).strip()
     if win != kind and win not in SMELTING_STATIONS:
         raise Replan(f"目标窗口未确认是 {kind}")
@@ -220,15 +219,34 @@ def _collect_station(
 ) -> Iterator[dict]:
     """Collect from any smelting station window (`furnace`, `blast_furnace`, `smoker`)."""
     kind = bare(station_kind).strip() or "furnace"
-    if view is None:
-        view = yield from _inspect_station(ex, state, target, station_kind=kind)
-    with checked_smelting_station(ex, state, target["pos"]):
-        result = yield from collect_furnace(
-            ex, state, target, item=item, section=section, view=view, inspect_after=False,
+    if kind == "furnace":
+        return (
+            yield from collect_furnace(
+                ex,
+                state,
+                target,
+                item=item,
+                section=section,
+                view=view,
+                inspect_after=inspect_after,
+                require_empty=require_empty,
+            )
         )
+    if view is None:
+        view = yield from _inspect_station(ex, target, station_kind=kind)
+    result = yield from collect_furnace(
+        ex,
+        state,
+        target,
+        item=item,
+        section=section,
+        view=view,
+        inspect_after=False,
+        require_empty=False,
+    )
     after = None
     if inspect_after or require_empty:
-        after = yield from _inspect_station(ex, state, target, station_kind=kind)
+        after = yield from _inspect_station(ex, target, station_kind=kind)
         if require_empty and window_section(after, section):
             raise Replan(f"熔炉 {target.get('pos')} 取出后 {section} 仍有剩余产物：{after}")
     result["view"] = after
@@ -1239,7 +1257,7 @@ class SmeltIron(Skill):
         for poll in range(max_polls):
             if poll:
                 time.sleep(POLL_SECONDS)
-            view = yield from _inspect_station(ex, state, target, station_kind=kind)
+            view = yield from _inspect_station(ex, target, station_kind=kind)
             if ready():
                 break
             if time.monotonic() >= deadline:
@@ -1280,7 +1298,7 @@ class SmeltIron(Skill):
             _record_station(state, block_name, pos, dimension=dim)
             self._station_kind = block_name
             target = {"pos": pos}
-            view = yield from _inspect_station(ex, state, target, station_kind=block_name)
+            view = yield from _inspect_station(ex, target, station_kind=block_name)
             in_raw = window_amount(view, "input", "raw_iron")
             out_ingot = window_amount(view, "output", "iron_ingot")
             if in_raw > 0:
@@ -1362,7 +1380,7 @@ class SmeltIron(Skill):
         pos = yield from self._furnace(ex, state)
         target = {"pos": pos}
         station_kind = getattr(self, "_station_kind", "furnace")
-        view = yield from _inspect_station(ex, state, target, station_kind=station_kind)
+        view = yield from _inspect_station(ex, target, station_kind=station_kind)
         dim = str((state.st or {}).get("dimension") or "overworld")
         book = lease_book_for(state)
         if (existing := book.get_lease(pos, dimension=dim)) is not None:
@@ -1372,7 +1390,7 @@ class SmeltIron(Skill):
             yield from collect_leased(ex, state, existing, view=view)
             if book.get_lease(pos, dimension=dim) is not None:
                 raise Replan(f"熔炉 {pos} 已有活跃租约，停止装料")
-            view = yield from _inspect_station(ex, state, target, station_kind=station_kind)
+            view = yield from _inspect_station(ex, target, station_kind=station_kind)
         # 每次只放当前批次原料，避免剩余燃烧时间提前吃掉下一批材料。
         for fuel, fuel_count, batch in plan:
             if self.args["async_lease"] and batch >= 2:
