@@ -91,7 +91,7 @@ class ObjectiveRankingTests(unittest.TestCase):
         self.assertEqual(planner.rule_objective(state).goal_id, wax.id)
 
     def test_timeout_prefers_ready_known_score_to_deep_chain_or_unscouted_wax(self) -> None:
-        state = _state(oak_log=3, iron_pickaxe=1, iron_ingot=6, crafting_table=1, stick=2, shears=1)
+        state = _state(oak_log=3, iron_pickaxe=1, iron_ingot=6, crafting_table=1, stick=2, shears=1, shield=1)
         stalled = replace(GOAL_MAP["shiny_gear"], prereq_goals=())
         quick = replace(GOAL_MAP["obtain_armor"], prereq_goals=())
         wax = replace(GOAL_MAP["wax_on"], prereq_goals=(), est_cost_s=10)
@@ -102,7 +102,10 @@ class ObjectiveRankingTests(unittest.TestCase):
                                   clock=lambda: 130.0)
         self.assertEqual(planner.rule_objective(state, exclude_goals={stalled.id}).goal_id, deep.id)
 
-        planner.set_objective(Objective(stalled.id, 120.0, started_at=0.0))
+        planner.set_objective(Objective(stalled.id, 120.0, started_at=130.0))
+        attempt = planner.select(state, [])
+        self.assertEqual(attempt.objective.goal_id, stalled.id)
+        planner.record_skill_outcome(attempt.skill.name, ok=False, elapsed_s=125.0)
         decision = planner.select(state, [])
         self.assertEqual(decision.objective_trigger, "budget_exceeded")
         self.assertEqual(decision.objective.goal_id, quick.id)

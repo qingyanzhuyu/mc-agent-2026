@@ -16,7 +16,10 @@ from ..planner.scheduler import DecisionScheduler
 from ..runtime import State
 from ..skills.world_memo import memo_for
 from .context import DecisionContext, ObjectiveRecord, build_decision_context, classify_failure_kind, is_daytime
-from .goals import _locality_bonus_multiplier, is_goal_achieved, normalize_goal_ids, survival_readiness_multiplier
+from .goals import (
+    GoalSpec, _locality_bonus_multiplier, is_goal_achieved, is_prereq_satisfied,
+    normalize_goal_ids, survival_readiness_multiplier,
+)
 from .strategy_async import (
     dispatch_async_objective, dispatch_async_skill_fallback, invalidate_pending_async, poll_async_scheduler,
 )
@@ -32,6 +35,9 @@ _STARTUP_MILESTONES = frozenset({"mine_stone", "upgrade_tools", "smelt_iron"})
 _UTILITY_SURVIVAL_SKILLS: frozenset[str] = frozenset({
     "eat_food", "scout_island", "survey_island", "gather_food", "manage_camp_chest",
 })
+_NON_OBJECTIVE_BUDGET_SKILLS = _UTILITY_SURVIVAL_SKILLS | {
+    "night_shelter", "emergency_escape", "build_spawn_shelter", "heal_up", "sleep_in_bed",
+}
 
 
 def env_float(name: str, default: float) -> float:
@@ -56,6 +62,9 @@ class StrategyOrchestrator:
         self.current_objective: Optional[Objective] = None
         self._tracked_objective: Optional[Objective] = None
         self._objective_skill_elapsed_s, self._last_objective_decision_at = 0.0, float("-inf")
+        self._objective_step: Optional[GoalSpec] = None
+        self._objective_skill_name: Optional[str] = None
+        self._objective_advancement_count = 0
         self._reset_empty_retry()
         self.recent_objectives: deque[ObjectiveRecord] = deque(maxlen=10)
         self._consecutive_goal_fails: dict[str, int] = {}
@@ -90,11 +99,18 @@ class StrategyOrchestrator:
         return False
 
     def apply_objective(self, obj: Optional[Objective], *, now: Optional[float] = None) -> None:
-        self.current_objective = self._tracked_objective = obj
-        self._objective_skill_elapsed_s = 0.0
+        self.current_objective = obj
+        self._reset_objective_tracking()
         if obj is not None:
             self._reset_empty_retry()
             self._last_objective_decision_at = self.clock() if now is None else float(now)
+
+    def _reset_objective_tracking(self) -> None:
+        self._tracked_objective = self.current_objective
+        self._objective_skill_elapsed_s = 0.0
+        self._objective_step = None
+        self._objective_skill_name = None
+        self._objective_advancement_count = len(self.planner.rules.completed_advancements)
 
     def set_objective(self, obj: Optional[Objective], *, now: Optional[float] = None) -> None:
         if self.scheduler is not None:
@@ -105,13 +121,23 @@ class StrategyOrchestrator:
 
     def sync_external_objective(self) -> None:
         if self.current_objective is not self._tracked_objective:
-            self._tracked_objective, self._objective_skill_elapsed_s = self.current_objective, 0.0
+            self._reset_objective_tracking()
             self._reset_empty_retry()
             if self.current_objective is not None and self._last_objective_decision_at == float("-inf"):
                 self._last_objective_decision_at = self.current_objective.started_at
 
-    def current_objective_elapsed(self, now: float) -> float:
-        return 0.0 if self.current_objective is None else max(max(0.0, now - self.current_objective.started_at), self._objective_skill_elapsed_s)
+    def current_objective_elapsed(self, _now: float) -> float:
+        """无进展窗口内的目标技能耗时，不含避险、空闲与规划墙钟。"""
+        if self.current_objective is None or self.current_objective is not self._tracked_objective:
+            return 0.0
+        return self._objective_skill_elapsed_s
+
+    def _observe_advancement_progress(self) -> None:
+        # RulePlanner 累积服务端进度；重复同步同一集合不会续期。
+        count = len(self.planner.rules.completed_advancements)
+        if count > self._objective_advancement_count:
+            self._objective_advancement_count = count
+            self._objective_skill_elapsed_s = 0.0
 
     def is_iron_complete(self, state: State) -> bool:
         iron_goal = self.planner.rules.ledger_map.get("smelt_iron")
@@ -164,8 +190,9 @@ class StrategyOrchestrator:
             )
 
         best = max(candidates, key=rank_key)
+        budget_s = max(best.default_budget_s, min(600.0, best.est_remaining_cost_s * 1.4))
         return Objective(
-            goal_id=best.goal_id, budget_s=best.default_budget_s, source="rule", started_at=t_now,
+            goal_id=best.goal_id, budget_s=budget_s, source="rule", started_at=t_now,
             why=f"规则贴现 ROI={(best.marginal_roi or 0.0):.4f}（预计剩余{best.est_remaining_cost_s:.0f}s）",
         )
 
@@ -225,16 +252,22 @@ class StrategyOrchestrator:
         if self.current_objective is None:
             return
         gid = self.current_objective.goal_id
-        if elapsed_s > 0.0:
-            self._objective_skill_elapsed_s += float(elapsed_s)
-        spec = self.planner.rules.ledger_map.get(gid)
-        is_utility = skill_name in _UTILITY_SURVIVAL_SKILLS and (spec is None or spec.skill != skill_name)
-        if not ok:
-            if not is_utility:
-                self._consecutive_goal_fails[gid] = self._consecutive_goal_fails.get(gid, 0) + 1
-                self._last_failure_kind.setdefault(gid, "other_replan")
-        elif not is_utility:
+        for_objective = skill_name == self._objective_skill_name
+        self._objective_skill_name = None
+        if for_objective:
+            if ok:
+                self._objective_skill_elapsed_s = 0.0
+            elif elapsed_s > 0.0:
+                self._objective_skill_elapsed_s += float(elapsed_s)
+        self._observe_advancement_progress()
+
+        if skill_name in _NON_OBJECTIVE_BUDGET_SKILLS and not for_objective:
+            return
+        if ok:
             self._consecutive_goal_fails[gid] = 0
+        else:
+            self._consecutive_goal_fails[gid] = self._consecutive_goal_fails.get(gid, 0) + 1
+            self._last_failure_kind.setdefault(gid, "other_replan")
 
     def _reset_empty_retry(self) -> None:
         self._empty_retry_index = 0
@@ -298,6 +331,12 @@ class StrategyOrchestrator:
             return "goal_abandoned", "max_fails", self._last_failure_kind.get(spec.id, "other_replan")
         if p.rules.blocked_targets(state, spec.id, refresh=False):
             return "env_blocked", "env_blocked", "env_blocked"
+        self._observe_advancement_progress()
+        # 只认可先前未满足的前置现在已满足；单纯切换到旁支或回退不续期。
+        step = self._objective_step
+        if step is not None and is_prereq_satisfied(step, state, p.rules.completed_advancements):
+            self._objective_skill_elapsed_s = 0.0
+            self._objective_step = None
         if self.current_objective_elapsed(now) >= self.current_objective.budget_s:
             return "budget_exceeded", "budget_exceeded", "timeout"
         if spec.max_fails_per_ep > 0 and self._consecutive_goal_fails.get(spec.id, 0) >= spec.max_fails_per_ep:
@@ -361,6 +400,14 @@ class StrategyOrchestrator:
         dec = tactical.choose_for_objective(state)
         if dec.skill is None:
             return None
+        if (step := tactical.ledger_map.get(tactical._last_selected_goal_id)) is not None:
+            # 生存技能只有明确作为台账步骤本身派发时才记账（如睡觉进度）。
+            if dec.skill.name not in _NON_OBJECTIVE_BUDGET_SKILLS or dec.skill.name == step.skill:
+                self._objective_skill_name = dec.skill.name
+            self._objective_step = (
+                step if step.id != self.current_objective.goal_id
+                and not is_prereq_satisfied(step, state, tactical.completed_advancements) else None
+            )
         self.planner._last_selected_goal_id = tactical._last_selected_goal_id or self.current_objective.goal_id
         self.planner.rules._last_selected_goal_id = self.planner._last_selected_goal_id
         return PlanDecision(
@@ -375,6 +422,7 @@ class StrategyOrchestrator:
 
         p = self.planner
         self.sync_external_objective()
+        self._objective_skill_name = None
         now = self.clock()
         woken_hubs = p.rules.refresh_environment_blocks(state)
         for gid in woken_hubs:

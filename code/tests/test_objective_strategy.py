@@ -421,9 +421,10 @@ class ObjectiveStrategyAsyncAndTriggersTests(unittest.TestCase):
         p3, rows3 = make_planner(review_s=3600.0)
         p3.select(st3, [])
         self._wait_worker(p3)
-        p3.select(st3, [])  # mine_stone budget_s=120
+        attempt = p3.select(st3, [])  # 采纳 mine_stone，推进其前置步骤
         self.assertEqual(len(calls), 1)
         self.clock.advance(125.0)
+        p3.record_skill_outcome(attempt.skill.name, ok=False, elapsed_s=125.0)
         p3.select(st3, [])
         self._wait_worker(p3)
         self.assertEqual(len(calls), 2)
@@ -440,6 +441,7 @@ class ObjectiveStrategyAsyncAndTriggersTests(unittest.TestCase):
         self._wait_worker(p4)
         p4.set_objective(p4.rule_objective(st4))
         self.assertEqual(p4.current_objective.goal_id, "fragile_goal")
+        self.assertEqual(p4.select(st4, []).skill.name, "gather_wood")
         p4.record_skill_outcome("gather_wood", ok=False, elapsed_s=5.0)
         p4.record_skill_outcome("scout_island", ok=True, elapsed_s=3.0)  # 外迁成功不应重置目标连败
         p4.select(st4, [])
@@ -511,6 +513,110 @@ class ObjectiveStrategyAsyncAndTriggersTests(unittest.TestCase):
         self._wait_worker(p8)
         self.assertIn("no_tactical_skill", [r["trigger"] for r in rows8])
         self.assertEqual(d8_next.skill.name, "gather_wood")
+
+    def _upgrade_planner(self, *, focused: bool = True) -> CampaignPlanner:
+        return CampaignPlanner(
+            strategy="rule", min_verified="offline", ledger=self._FIXTURE_LEDGER[:4],
+            target_goal="upgrade_tools" if focused else None, clock=self.clock, review_interval_s=0.0,
+        )
+
+    def test_rule_budget_covers_diamond_chain_with_uplift_cap_and_root_floor(self) -> None:
+        state = self._fresh_state()
+        shiny = GOAL_MAP["shiny_gear"]
+        diamond = replace(GOAL_MAP["mine_diamond"], est_cost_s=150.0)
+        # 木石与铁器前置合计 223s，加上 150s 钻石和 25s 钻甲后是 398s。
+        for shiny_cost, root_budget, expected in ((25, 120, 557.2), (300, 120, 600), (300, 750, 750)):
+            with self.subTest(shiny_cost=shiny_cost, root_budget=root_budget):
+                planner = CampaignPlanner(
+                    strategy="rule", min_verified="offline", target_goal=shiny.id, clock=self.clock,
+                    ledger=(*self._FIXTURE_LEDGER, diamond, replace(shiny, est_cost_s=shiny_cost, budget_s=root_budget)),
+                )
+                decision = planner.select(state, [])
+                self.assertEqual(decision.skill.name, "gather_wood")
+                self.assertEqual(decision.objective.goal_id, shiny.id)
+                self.assertEqual(decision.objective.budget_s, expected)
+
+    def test_night_shelter_pauses_budget_without_erasing_spent_time(self) -> None:
+        planner = self._upgrade_planner(focused=False)
+        state = self._fresh_state(is_day=False, time_of_day=15000, pos=[0.5, 40.0, 0.5])
+        first = planner.select(state, [])
+        self.assertEqual(first.skill.name, "gather_wood")
+        self.clock.advance(30.0)
+        planner.record_skill_outcome(first.skill.name, ok=False, elapsed_s=30.0)
+
+        state.set_status({**state.st, "health": 13, "pos": [0.5, 64.0, 0.5]})
+        shelter = planner.select(state, [])
+        self.assertEqual(shelter.skill.name, "night_shelter")
+        self.clock.advance(350.0)
+        planner.record_skill_outcome(shelter.skill.name, ok=True, elapsed_s=350.0)
+        state.set_status({**state.st, "health": 20, "pos": [0.5, 40.0, 0.5]})
+
+        resumed = planner.select(state, [])
+        self.assertIs(resumed.objective, first.objective)
+        self.assertEqual(resumed.skill.name, "gather_wood")
+        self.assertIsNone(resumed.objective_trigger)
+        self.assertEqual(planner.build_context(state).current_objective_elapsed_s, 30.0)
+
+    def test_successful_prerequisite_skill_renews_before_its_step_changes(self) -> None:
+        planner, state = self._upgrade_planner(), self._fresh_state()
+        first = planner.select(state, [])
+        spent = first.objective.budget_s - 1.0
+        self.clock.advance(spent)
+        planner.record_skill_outcome(first.skill.name, ok=False, elapsed_s=spent)
+        retry = planner.select(state, [])
+        self.assertEqual(retry.skill.name, "gather_wood")
+        self.clock.advance(10.0)
+        planner.record_skill_outcome(retry.skill.name, ok=True, elapsed_s=10.0)
+
+        self.assertEqual(planner.build_context(state).current_objective_elapsed_s, 0.0)
+        self.assertIs(planner.select(state, []).objective, first.objective)
+
+    def test_satisfied_prerequisite_renews_even_if_attempt_reported_failure(self) -> None:
+        planner, state = self._upgrade_planner(), self._fresh_state()
+        first = planner.select(state, [])
+        self.clock.advance(152.0)
+        planner.record_skill_outcome(first.skill.name, ok=False, elapsed_s=152.0)
+        state.set_inventory({"items": [{"name": "oak_log", "count": 3, "slot": 0}]})
+
+        next_step = planner.select(state, [])
+        self.assertEqual(next_step.skill.name, "craft_gear")
+        self.assertIs(next_step.objective, first.objective)
+        self.assertIsNone(next_step.objective_trigger)
+        self.assertEqual(planner.build_context(state).current_objective_elapsed_s, 0.0)
+
+    def test_stalled_chain_exhausts_renewed_budget_without_new_advancements(self) -> None:
+        alternate = GoalSpec(
+            id="toggle_goal", title="独立备选目标", tier="T1", score=1,
+            skill="toggle_gate_skill", est_cost_s=75.0, stage="graduated",
+        )
+        planner = CampaignPlanner(
+            strategy="rule", min_verified="offline", clock=self.clock, review_interval_s=0.0,
+            target_goal=("upgrade_tools", alternate.id),
+            ledger=(*self._FIXTURE_LEDGER[:4], alternate), registry={**REGISTRY, "toggle_gate_skill": RuntimeToggleSkill},
+        )
+        state = self._fresh_state()
+        first = planner.select(state, [])
+        self.assertEqual(first.objective.goal_id, "upgrade_tools")
+        budget = first.objective.budget_s
+        advancements = {"minecraft:story/root"}
+        self.clock.advance(budget)
+        planner.record_skill_outcome(first.skill.name, ok=False, elapsed_s=budget, completed_advs=advancements)
+        resumed = planner.select(state, [])
+        self.assertIs(resumed.objective, first.objective)
+        self.assertEqual(planner.build_context(state).current_objective_elapsed_s, 0.0)
+
+        self.clock.advance(budget - 1.0)
+        planner.record_skill_outcome(resumed.skill.name, ok=False, elapsed_s=budget - 1.0, completed_advs=advancements)
+        retry = planner.select(state, [])
+        self.assertIs(retry.objective, first.objective)
+        self.assertIsNone(retry.objective_trigger)
+        self.clock.advance(1.0)
+        planner.record_skill_outcome(retry.skill.name, ok=False, elapsed_s=1.0, completed_advs=advancements)
+
+        switched = planner.select(state, [])
+        self.assertEqual(switched.objective_trigger, "budget_exceeded")
+        self.assertEqual(switched.objective.goal_id, alternate.id)
+        self.assertEqual(planner.recent_objectives[-1].elapsed_s, budget)
 
     def test_consecutive_multi_skill_progression_calls_llm_only_once(self) -> None:
         blocks = {(x, 63, 0): "grass_block" for x in range(-1, 10)}
