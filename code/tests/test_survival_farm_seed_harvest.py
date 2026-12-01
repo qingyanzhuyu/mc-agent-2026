@@ -1,0 +1,255 @@
+import unittest
+from unittest.mock import patch
+
+from mcagent.client import ApiError
+from mcagent.loop.policy import RulePlanner
+from mcagent.runtime import EnvBlocked, Replan
+from mcagent.skills.scripted_world import ScriptedWorld
+from mcagent.skills.survival_farm import PlantSeed, _gather_wheat
+from mcagent.skills.testing import drive
+
+
+_PATCHES = ((6, 64, 0), (7, 64, 0), (-7, 64, 0), (0, 64, 10), (0, 64, -12))
+_STANDS = [[5.5, 64, 0.5], [-5.5, 64, 0.5], [0.5, 64, 9.5]]
+
+
+class Meadow(ScriptedWorld):
+    def __init__(self, grass, *, floor=None):
+        if floor is None:
+            floor = ((x, 63, z) for x in range(-16, 29) for z in range(-16, 17))
+        super().__init__(blocks={**dict.fromkeys(floor, "stone"), **grass}, items={"stone_hoe": 1})
+        self.st.update(dimension="overworld", server="world-a")
+        self.sources = grass.copy()
+        self.drops = []
+
+    def find_blocks(self, types=None, radius=16, limit=20, **_):
+        return {"blocks": [{"pos": pos, "name": name} for pos, name in self.sources.items()
+                           if name in types and self.blocks.get(pos) == name][:limit]}
+
+    def get_entities(self, **_):
+        return {"entities": self.drops}
+
+    def move_targets(self):
+        return [req["pos"] for op, req in self.calls if op == "move_to"]
+
+
+def arrive(world, *, pos, **_):
+    world.st["pos"] = list(pos)
+    return {"pos": list(pos)}
+
+
+def cut(world, *, pos, collect, **_):
+    if collect:
+        raise AssertionError("grass must be cut without starting automatic pickup")
+    return {"dug": world.blocks.pop(tuple(pos))}
+
+
+def cut_and_pick_up(world, **request):
+    receipt = cut(world, **request)
+    world.items["wheat_seeds"] = 1
+    return receipt
+
+
+def no_path():
+    return ApiError("path_not_found", "no path")
+
+
+class SeedHarvestTests(unittest.TestCase):
+    def setUp(self):
+        self.clock = self.enterContext(patch("mcagent.skills.survival_farm.monotonic", return_value=100))
+
+    def stall_meadow(self):
+        world = Meadow(dict.fromkeys(_PATCHES, "short_grass"))
+        world.queue("advancements", {"ready": True, "advancements": []})
+        world.queue("move_to", ApiError("stalled", "stalled_early"), no_path(), no_path())
+        ex, state = world.session()
+        skill = PlantSeed()
+        with self.assertRaisesRegex(EnvBlocked, "连续 3 次") as raised:
+            drive(skill, ex, state)
+        self.assertEqual(raised.exception.missing_predicate, "reachable_wheat_seeds")
+        # The x=6 and x=7 plants have distinct stands, but share a grass cluster.
+        self.assertEqual(world.move_targets(), _STANDS)
+        planner = RulePlanner()
+        planner.record_environment_block(skill, raised.exception, state)
+        return world, ex, state, planner
+
+    def test_chunk_oscillation_does_not_wake_routes_but_local_ferns_are_cut(self):
+        world, ex, state, planner = self.stall_meadow()
+        for x in (-0.5, 0.5, -0.5):
+            world.st["pos"][0] = x
+            state.set_status(world.status())
+            planner.refresh_environment_blocks(state)
+            self.assertIsNotNone(planner.environment_block(PlantSeed.goal))
+            with self.assertRaises(EnvBlocked):
+                drive(_gather_wheat(ex, state, 1), ex)
+        for pos, name in (((-2, 64, 0), "fern"), ((-3, 64, 0), "large_fern")):
+            world.sources[pos] = world.blocks[pos] = name
+        world.queue("dig", cut, cut_and_pick_up)
+        drive(_gather_wheat(ex, state, 1), ex)
+        self.assertEqual(world.move_targets(), _STANDS)
+        self.assertEqual([req["pos"] for op, req in world.calls if op == "dig"], [(-2, 64, 0), (-3, 64, 0)])
+        self.assertEqual(state.count("wheat_seeds"), 1)
+        planner.refresh_environment_blocks(state)
+        self.assertIsNone(planner.environment_block(PlantSeed.goal))
+
+    def test_twelve_horizontal_blocks_wake_within_same_chunk(self):
+        world, ex, state, planner = self.stall_meadow()
+        for x, blocked in ((12.4, True), (12.5, False)):
+            world.st["pos"][0] = x
+            state.set_status(world.status())
+            planner.refresh_environment_blocks(state)
+            self.assertEqual(planner.environment_block(PlantSeed.goal) is not None, blocked)
+        world.queue("move_to", arrive)
+        world.queue("dig", cut, cut_and_pick_up)
+        drive(_gather_wheat(ex, state, 1), ex)
+        self.assertEqual(len(world.move_targets()), 4)
+        self.assertNotIn(world.move_targets()[-1], _STANDS)
+        self.assertEqual(state.count("wheat_seeds"), 1)
+
+    def test_new_anchor_cannot_reuse_failed_stand_even_outside_pause_before_expiry(self):
+        old, new = (6, 64, 0), (5, 64, 1)
+        world = Meadow({old: "short_grass"}, floor={(0, 63, 0), (5, 63, 0), (12, 63, 0)})
+        world.queue("move_to", no_path(), arrive)
+        ex, state = world.session()
+        with self.assertRaises(EnvBlocked):
+            drive(_gather_wheat(ex, state, 1), ex)
+        del world.blocks[old]
+        world.sources[new] = world.blocks[new] = "fern"
+        world.st["pos"][0] = 12.5
+        self.clock.return_value = 219.9
+        with self.assertRaises(EnvBlocked) as raised:
+            drive(_gather_wheat(ex, state, 1, planting=True), ex)
+        planner = RulePlanner()
+        planner.record_environment_block(PlantSeed(), raised.exception, state)
+        planner.refresh_environment_blocks(state)
+        self.assertIsNotNone(planner.environment_block(PlantSeed.goal))
+        self.assertEqual(world.move_targets(), [[5.5, 64, 0.5]])
+        self.clock.return_value = 220
+        planner.refresh_environment_blocks(state)
+        self.assertIsNone(planner.environment_block(PlantSeed.goal))
+        world.queue("dig", cut_and_pick_up)
+        drive(_gather_wheat(ex, state, 1), ex)
+        self.assertEqual(world.move_targets(), [[5.5, 64, 0.5]] * 2)
+
+    def test_existing_drop_is_pickable_while_grass_routes_are_paused(self):
+        world, ex, state, planner = self.stall_meadow()
+        world.drops = [{"id": 123, "name": "item", "item": "wheat_seedsx1", "pos": [1.5, 64, 0.5]}]
+
+        def pick_up(world, *, entity_id, rng, **_):
+            self.assertEqual((entity_id, rng), (123, 0.5))
+            world.items["wheat_seeds"] = 1
+            return arrive(world, pos=[1.5, 64, 0.5])
+
+        world.queue("move_to", pick_up)
+        drive(_gather_wheat(ex, state, 1), ex)
+        self.assertEqual(state.count("wheat_seeds"), 1)
+        self.assertEqual(world.move_targets(), _STANDS + [None])
+        planner.refresh_environment_blocks(state)
+        self.assertIsNone(planner.environment_block(PlantSeed.goal))
+
+    def test_failed_drop_cell_is_not_retried_as_grass_stand(self):
+        world = Meadow({(6, 64, 0): "short_grass"}, floor={(0, 63, 0), (5, 63, 0)})
+        world.drops = [{"id": 123, "name": "item", "item": "wheat_seedsx1", "pos": [5.4, 64, 0.5]}]
+        world.queue("move_to", no_path())
+        ex, state = world.session()
+        with self.assertRaises(EnvBlocked):
+            drive(_gather_wheat(ex, state, 1), ex)
+        self.assertEqual(world.move_targets(), [None])
+
+    def test_inventory_seed_wakes_without_movement(self):
+        _, _, state, planner = self.stall_meadow()
+        state.set_inventory({"items": [{"name": "beetroot_seeds", "count": 1, "slot": 0}]})
+        planner.refresh_environment_blocks(state)
+        self.assertIsNone(planner.environment_block(PlantSeed.goal))
+
+    def test_world_and_dimension_do_not_inherit_failed_stands(self):
+        for change in ({"server": "world-b"}, {"dimension": "the_nether"}):
+            with self.subTest(change=change):
+                world = Meadow({(6, 64, 0): "short_grass"})
+                world.queue("move_to", no_path(), arrive)
+                world.queue("dig", cut_and_pick_up)
+                ex, state = world.session()
+                with self.assertRaises(EnvBlocked):
+                    drive(_gather_wheat(ex, state, 1), ex)
+                world.st.update(change)
+                drive(_gather_wheat(ex, state, 1), ex)
+                self.assertEqual(world.move_targets(), [[5.5, 64, 0.5]] * 2)
+
+    def test_unloaded_candidate_is_skipped_without_poisoning_later_navigation(self):
+        for error in (ApiError("not_loaded", "Target block chunk not loaded"),
+                      ApiError("stalled", "chunk missing", {"target_unloaded": True})):
+            with self.subTest(code=error.code):
+                world = Meadow({(6, 64, 0): "short_grass", (0, 64, 10): "fern"})
+                world.queue("move_to", error, arrive)
+                world.queue("dig", cut)
+                ex, state = world.session()
+                with self.assertRaises(EnvBlocked):
+                    drive(_gather_wheat(ex, state, 1), ex)
+                self.assertEqual(world.move_targets(), [[5.5, 64, 0.5], [0.5, 64, 9.5]])
+                world.st["pos"] = [0.5, 64, 0.5]
+                world.queue("move_to", arrive)
+                world.queue("dig", cut_and_pick_up)
+                drive(_gather_wheat(ex, state, 1), ex)
+                self.assertEqual(world.move_targets()[-1], [5.5, 64, 0.5])
+
+    def test_successful_approach_resets_consecutive_failures(self):
+        patches = ((6, 64, 0), (-7, 64, 0), (0, 64, 8), (8, 64, 8), (-10, 64, 8))
+        world = Meadow(dict.fromkeys(patches, "short_grass"))
+        world.queue("move_to", no_path(), no_path(), arrive, no_path(), arrive)
+        world.queue("dig", cut, cut_and_pick_up)
+        ex, state = world.session()
+        drive(_gather_wheat(ex, state, 1), ex)
+        self.assertEqual(ex.acts, ["move_to"] * 3 + ["dig", "move_to", "move_to", "dig"])
+        self.assertEqual(state.count("wheat_seeds"), 1)
+
+    def test_unsafe_move_outcome_stops_before_next_candidate(self):
+        for changed in ({"health": 19}, {"dimension": "the_nether"}, {"in_water": True}, {}):
+            with self.subTest(changed=changed):
+                world = Meadow({(6, 64, 0): "short_grass", (-7, 64, 0): "fern"})
+
+                def miss(world, *, stop_on, **_):
+                    self.assertEqual(stop_on, ("hurt", "death"))
+                    world.st.update(changed)
+                    if not changed:
+                        del world.blocks[(0, 63, 0)]
+                    raise no_path()
+
+                world.queue("move_to", miss)
+                ex, state = world.session()
+                with self.assertRaises(Replan) as raised:
+                    drive(_gather_wheat(ex, state, 1), ex)
+                self.assertNotIsInstance(raised.exception, EnvBlocked)
+                self.assertEqual(ex.acts, ["move_to"])
+
+    def test_hurt_during_batch_stops_before_next_cut(self):
+        world = Meadow({(1, 64, 0): "fern", (2, 64, 0): "large_fern"})
+
+        def hurt(world, **request):
+            world.st["health"] = 19
+            return cut(world, **request)
+
+        world.queue("dig", hurt)
+        ex, state = world.session()
+        with self.assertRaisesRegex(Replan, "受伤"):
+            drive(_gather_wheat(ex, state, 1), ex)
+        self.assertEqual(ex.acts, ["dig"])
+
+    def test_approach_accepts_six_blocks_of_elevation_not_seven(self):
+        world = Meadow({(6, 71, 0): "short_grass", (12, 70, 0): "short_grass"})
+        world.blocks.update({(5, 70, 0): "stone", (11, 69, 0): "stone"})
+        world.queue("move_to", no_path())
+        ex, state = world.session()
+        with self.assertRaises(EnvBlocked):
+            drive(_gather_wheat(ex, state, 1), ex)
+        self.assertEqual(world.move_targets(), [[11.5, 70, 0.5]])
+
+    def test_does_not_plant_from_mine_even_with_seed_and_hoe(self):
+        world = ScriptedWorld(pos=(0.5, 54, 0.5), blocks={(0, 53, 0): "stone", (0, 56, 0): "deepslate"},
+                              items={"wheat_seeds": 1, "stone_hoe": 1})
+        world.st["dimension"] = "overworld"
+        world.queue("advancements", {"ready": True, "advancements": []})
+        ex, state = world.session()
+        with self.assertRaises(EnvBlocked) as raised:
+            drive(PlantSeed(), ex, state)
+        self.assertEqual(raised.exception.missing_predicate, "surface_planting_site")
+        self.assertEqual(ex.acts, [])

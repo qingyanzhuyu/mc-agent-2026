@@ -32,6 +32,7 @@ from ..skills.recipes import RECIPES
 from ..skills.shelter_work import night_pickaxe_target, shelter_work_candidates
 from ..skills.sightline import STATION_EYE_REACH, eye_to_block_dist
 from ..skills.survival_camp import _can_sleep_now
+from ..skills.survival_farm import wheat_seed_search_ready
 from ..skills.survival_food import (
     COOK_ONLY_COOLDOWN_KEY,
     FOOD_RESERVE_LOW_WATER,
@@ -355,6 +356,8 @@ class _EnvironmentBlock:
     def observe(error: EnvBlocked, state: State) -> Any:
         if error.wake_on == "inventory_changed":
             return _inv_fingerprint(state.inventory) if not state.inventory_dirty else None
+        if error.wake_on == "wheat_seed_search_ready":
+            return None  # The seed search owns its regional pause and deadline.
         status = state.snapshot()
         if error.wake_on == "survey_spiral_ready":
             return status.get("dimension") or "overworld"
@@ -378,6 +381,8 @@ class _EnvironmentBlock:
         return status.get("dimension"), math.floor(pos[0] / 16), math.floor(pos[2] / 16)
 
     def wake_if_changed(self, state: State) -> bool:
+        if self.error.wake_on == "wheat_seed_search_ready":
+            return wheat_seed_search_ready(state)
         if self.error.wake_on == "survey_spiral_ready":
             # 与体检前置共用站位冷却：同区块脱困或原地到期都能唤醒。
             status = state.snapshot()
@@ -2045,7 +2050,8 @@ class RulePlanner:
             if self._environment_blocks:
                 targets = self.target_goal or tuple(g.id for g in self.active_goals)
                 for gid, block in self.blocked_targets(state, targets, refresh=False).items():
-                    if block.wake_on in ("chunk_moved", "cell_or_inventory_changed", "pit_exit_or_inventory_changed"):
+                    if block.wake_on in ("chunk_moved", "cell_or_inventory_changed", "pit_exit_or_inventory_changed",
+                                         "wheat_seed_search_ready"):
                         env_goal_id = gid
                         explore_reason = f"目标 {gid} 因环境挂起（{block.missing_predicate}）"
                         break

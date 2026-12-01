@@ -160,8 +160,8 @@ def scan_entities(ex, state, types=None, *, radius=32, limit=40):
     return _finish_scan(state, snapshot, observed_at, radius, "entities", hits)
 
 
-def _safe_support(ex, pos):
-    name = bare(_observed_block(ex, pos).get("name"))
+def _safe_support(ex, pos, *, force=False):
+    name = bare(_observed_block(ex, pos, force=force).get("name"))
     return name in _KNOWN_SUPPORT or name.endswith("_ore")
 
 
@@ -175,7 +175,7 @@ def _standable_cell(ex, pos):
             and all(bare(_observed_block(ex, (x, y + dy, z)).get("name")) in _PASSABLE for dy in (0, 1)))
 
 
-def _grounded(ex, status):
+def _grounded(ex, status, *, force=False):
     if (status.get("on_ground") is not True or not status.get("alive", True)
             or status.get("in_lava") or status.get("in_water")
             or status.get("in_vehicle") or status.get("on_fire")):
@@ -187,7 +187,7 @@ def _grounded(ex, status):
         (math.floor(x + dx), math.floor(z + dz))
         for dx in (-0.35, 0.35) for dz in (-0.35, 0.35)
     )))
-    return any(_safe_support(ex, (cx, support_y, cz)) for cx, cz in columns)
+    return any(_safe_support(ex, (cx, support_y, cz), force=force) for cx, cz in columns)
 
 
 class LocalMoveMiss(Replan):
@@ -201,13 +201,16 @@ def settle_local_status(ex, state):
     return settle_dry_landing(ex, state, delays=(0.05,) * 6, sleep_fn=time.sleep)
 
 
-def move_local(ex, state, pos, *, rng=1, max_distance=16, require_move=False, retries=None, entity_id=None):
+def move_local(ex, state, pos, *, rng=1, max_distance=16, require_move=False, retries=None, entity_id=None,
+               stop_on=None, check_start=None):
     """§3.1、§3.4、§4.1：验证站位；指定已观测掉落物时走到实体的拾取距离。"""
     if type(rng) not in (int, float) or not 0 <= rng <= 4:
         raise Replan("局部移动到达范围必须在 0–4 格之间")
     _bounded(max_distance, 1, 64, "局部移动最远范围")
     pos = _position(pos)
     before = state.refresh_status(ex.client, max_age_s=0)
+    if check_start is not None:
+        check_start(before)
     distance = math.dist(_position(before.get("pos")), pos)
     if distance > max_distance:
         raise LocalMoveMiss(f"目标超出局部移动范围 {max_distance} 格")
@@ -219,6 +222,8 @@ def move_local(ex, state, pos, *, rng=1, max_distance=16, require_move=False, re
         raise Replan("尝试拾取前未确认安全落脚")
     target = {"pos": list(pos)} if entity_id is None else {"entity_id": entity_id}
     options = {} if retries is None else {"retries": retries}
+    if stop_on is not None:
+        options["stop_on"] = stop_on
     miss = None
     try:
         if entity_id is None:

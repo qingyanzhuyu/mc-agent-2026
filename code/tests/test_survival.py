@@ -337,6 +337,7 @@ class SurvivalTests(unittest.TestCase):
             return cut_grass(w, pos=pos, **kw)
 
         world.queue("move_to", move_timeout)
+        world.queue("get_entities", entities())  # No seeds at the starting stance before approaching.
         world.queue("dig", cut_and_get_seed)
         with patch("mcagent.skills.field.time.sleep", side_effect=land):
             steps = drive(make("plant_seed", {}), ex, state)

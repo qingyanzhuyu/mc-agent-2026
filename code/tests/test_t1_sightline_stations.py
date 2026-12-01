@@ -147,6 +147,7 @@ class T1SightlineStationsTests(unittest.TestCase):
         grass_world = ScriptedWorld(pos=(0.5, 64.0, 0.5), blocks={**floor, **sealed_grass})
         grass_world.st.update(dimension="overworld")
         grass_world.queue("find_blocks", {"blocks": [{"name": "short_grass", "pos": [2, 64, 0]}]})
+        grass_world.queue("get_entities", {"entities": []})
         grass_ex, grass_state = grass_world.session()
         with self.assertRaises(EnvBlocked):
             drive(_gather_wheat(grass_ex, grass_state, 1), grass_ex)

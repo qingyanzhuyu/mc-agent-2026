@@ -2,18 +2,21 @@
 from __future__ import annotations
 
 import math
+from dataclasses import dataclass, field
 from itertools import combinations
+from time import monotonic
 
 from ..runtime import EnvBlocked, Replan
 from .base import Param, Skill, failure, rec
 from .batch_dig import FAST_DIG_REACH
 from .camp_plan import state_dim
 from .field import (
-    LocalMoveMiss, _drop_name, clear_placement_cover, collect_drops, is_placement_space, move_local,
+    LocalMoveMiss, _drop_name, _grounded, _standable_cell, clear_placement_cover, is_placement_space, move_local,
     place_block, scan_blocks, scan_entities, settle_local_status,
 )
 from .interaction import use_item_on
 from .items import AIR, bare
+from .mine_return import is_underground_in_mine
 from .nav import overlaps_player_aabb
 from .observations import observe_block
 from .recipes import RECIPES, _ingredient_items, craft_recipe, craft_window_backoff_reason
@@ -40,10 +43,15 @@ _WHEAT = "wheat_seeds"
 _PUMPKIN_SEEDS = "pumpkin_seeds"
 _HOES = ("netherite_hoe", "diamond_hoe", "iron_hoe", "copper_hoe", "stone_hoe", "wooden_hoe", "golden_hoe")
 _TILLABLE = ("dirt", "grass_block")
-_GRASS = ("short_grass", "tall_grass")
+_GRASS = ("short_grass", "tall_grass", "fern", "large_fern")
 _BLOCK_RADIUS, _BLOCK_LIMIT = 12, 10
 _ANIMAL_RADIUS = 32
 _GRASS_RADIUS, _GRASS_LIMIT, _GRASS_BATCH = 20, 32, 6
+MAX_APPROACH_FAILS = 3
+_SEED_MISS_TTL_S = 120
+_SEED_WAKE_DISTANCE = 12
+_SEED_STOP_ON = ("hurt", "death")
+_SEED_WAKE = "wheat_seed_search_ready"
 _PUMPKIN_RADIUS = 16
 _FEEDS = {
     "chicken": (_WHEAT,), "cow": ("wheat",), "sheep": ("wheat",),
@@ -173,19 +181,68 @@ def _craft_wooden_hoe(ex, state):
     yield from reclaim_field_station(ex, state, "crafting_table", tpos, newly_placed=newly_placed)
 
 
-def _seed_stance(ex, state, dimension):
-    status = settle_local_status(ex, state)
-    if not _on_ground(status) or status.get("dimension") != dimension:
-        raise Replan("采种前未确认在原维度安全落地，请重新观察")
+def _seed_scope(state, status):
+    return status.get("server"), state.world_scope()
+
+
+@dataclass
+class _SeedRoutes:
+    scope: tuple
+    misses: dict[tuple[int, int, int], float] = field(default_factory=dict)
+    pause: tuple[tuple[float, float, float], float] | None = None
+
+    def paused_at(self, pos, now):
+        if self.pause is None:
+            return False
+        origin, deadline = self.pause
+        return now < deadline and math.hypot(pos[0] - origin[0], pos[2] - origin[2]) < _SEED_WAKE_DISTANCE
+
+
+def _seed_routes(state, status):
+    scope = _seed_scope(state, status)
+    routes = getattr(state, "_seed_routes", None)
+    if routes is None or routes.scope != scope:
+        routes = state._seed_routes = _SeedRoutes(scope)
+    now = monotonic()
+    for cell, deadline in tuple(routes.misses.items()):
+        if deadline <= now:
+            del routes.misses[cell]
+    return routes
+
+
+def wheat_seed_search_ready(state):
+    """Read-only planner wake check; crossing a chunk boundary is not an escape."""
+    status = state.snapshot()
+    if not _on_ground(status) or not status.get("pos"):
+        return False
+    if not state.inventory_dirty and (_find_seed(state) or state.count("pumpkin")):
+        return True
+    routes = getattr(state, "_seed_routes", None)
+    return (routes is None or routes.scope != _seed_scope(state, status)
+            or not routes.paused_at(status["pos"], monotonic()))
+
+
+def _seed_baseline(state, status):
+    return _seed_scope(state, status), state.last_hurt_at, status.get("health", 20)
+
+
+def _require_seed_stance(ex, state, status, before=None, *, force=False):
+    if before is not None:
+        scope, hurt_at, hp = _seed_baseline(state, status)
+        if scope != before[0] or hurt_at > before[1] or hp < before[2]:
+            raise Replan("采种期间世界已变化或角色受伤，停止采种")
+    if not _on_ground(status) or not _grounded(ex, status, force=force):
+        raise Replan("采种前未确认安全落地和脚下支撑，停止采种")
     return status
 
 
 def _dig_seed_source(ex, state, pos, *, collect):
     try:
-        dug = ex.dig(pos, collect=collect, stop_on=("hurt", "death"))
+        dug = ex.dig(pos, collect=collect, stop_on=_SEED_STOP_ON)
     except Replan as exc:
         code, extra = failure(exc)
-        if code not in {"dig_unconfirmed", "out_of_reach", "protected_region", "nothing_to_dig"} or "抢占" in str(exc):
+        if (code not in {"dig_unconfirmed", "out_of_reach", "protected_region", "nothing_to_dig", "not_loaded"}
+                or "抢占" in str(exc)):
             raise
         yield rec("dig", pos=pos, error_code=code, error=extra)
         return False
@@ -193,53 +250,118 @@ def _dig_seed_source(ex, state, pos, *, collect):
     yield rec("dig", dug, pos=pos)
     if dug.get("interrupted_by"):
         raise Replan(f"采种中断：{dug['interrupted_by']}")
+    if dug.get("dimension_changed"):
+        raise Replan("挖掘种源时发生维度变化，停止采种")
     return True
 
 
-def _move_to_seed_patch(ex, state, stand, max_distance):
+def _move_to_seed_patch(ex, state, status, stand, max_distance, routes, *, entity_id=None) -> bool:
+    before = _seed_baseline(state, status)
+
+    def check_start(current):
+        _require_seed_stance(ex, state, current, before)
+
+    attempted = False
     try:
-        yield from move_local(ex, state, stand, rng=1, retries=0, max_distance=max_distance, require_move=True)
-    except LocalMoveMiss:
-        pass  # 可能已经走到别处；调用者应从重新观察到的站位继续。
+        for step in move_local(ex, state, stand, rng=1, retries=0, max_distance=max_distance,
+                               require_move=True, entity_id=entity_id, stop_on=_SEED_STOP_ON, check_start=check_start):
+            attempted = True
+            yield step
+    except Replan as exc:
+        code, extra = failure(exc)
+        local_miss = isinstance(exc, LocalMoveMiss)
+        unloaded = code == "not_loaded" or (local_miss and extra.get("target_unloaded") is True)
+        if "抢占" in str(exc) or (not local_miss and not unloaded):
+            raise
+        if not local_miss:
+            yield rec("move_to", pos=stand, entity_id=entity_id, error_code=code, error=extra)
+            current = settle_local_status(ex, state)
+        else:
+            current = state.snapshot()  # move_local already settled after a sent move.
+        _require_seed_stance(ex, state, current, before, force=True)
+        # Rejecting a target before the request, an unloaded chunk, or a despawn is not a failed route.
+        if attempted and not unloaded and code != "no_such_entity":
+            routes.misses[_cell(stand)] = monotonic() + _SEED_MISS_TTL_S
+        return False
+    _require_seed_stance(ex, state, state.snapshot(), before, force=True)
+    return True
 
 
 def _harvest_pumpkin(ex, state):
+    before = _seed_baseline(state, state.snapshot())
     scan = scan_blocks(ex, state, ("pumpkin", "carved_pumpkin"), radius=_PUMPKIN_RADIUS,
                        limit=_BLOCK_LIMIT, verify=False)
     if not scan["ready"]:
         raise Replan("世界区块加载尚未就绪（not_ready），暂无法扫描南瓜")
-    dimension = scan["dimension"]
+    if not scan["blocks"]:
+        _require_seed_stance(ex, state, state.snapshot(), before)
+        return False
+    status = _require_seed_stance(ex, state, settle_local_status(ex, state), before, force=True)
+    routes = _seed_routes(state, status)
+    tried_stands = set()
     for row in scan["blocks"]:
         # Java 1.21.11 recipe/pumpkin_seeds.json only accepts an uncarved pumpkin.
         if row["name"] != "pumpkin":
             continue
         pos = tuple(row["pos"])
-        status = _seed_stance(ex, state, dimension)
-        stand = _stand_for(ex, status, reach=DIG_EYE_REACH, block_pos=pos)
+        here = tuple(status["pos"])
+        now = monotonic()
+
+        def clear(spot):
+            cell = _cell(spot)
+            return tuple(spot) == here or (not routes.paused_at(here, now) and cell not in tried_stands
+                                           and routes.misses.get(cell, 0) <= now)
+
+        stand = _stand_for(ex, status, reach=DIG_EYE_REACH, block_pos=pos, clear=clear)
         if stand is None:
             continue
-        if stand != tuple(status["pos"]):
-            yield from _move_to_seed_patch(ex, state, stand, _PUMPKIN_RADIUS)
-            status = _seed_stance(ex, state, dimension)
+        if stand != here:
+            tried_stands.add(_cell(stand))
+            yield from _move_to_seed_patch(ex, state, status, stand, _PUMPKIN_RADIUS, routes)
+            status = state.snapshot()
         if _block(ex, pos) != "pumpkin" or not can_reach_block(ex, status, pos, passable=_PASSABLE):
             continue
-        if (yield from _dig_seed_source(ex, state, pos, collect=True)):
+        before = _seed_baseline(state, status)
+        dug = yield from _dig_seed_source(ex, state, pos, collect=True)
+        status = _require_seed_stance(ex, state, state.refresh_status(ex.client, max_age_s=0), before, force=True)
+        if dug:
             _fresh_inventory(ex, state)
             return state.count("pumpkin") >= 1
     return False
 
 
-def _sweep_wheat_seeds(ex, state, goal_qty, dimension):
+def _sweep_wheat_seeds(ex, state, goal_qty, status, routes, tried_stands):
     _fresh_inventory(ex, state)
-    if (missing := goal_qty - state.count(_WHEAT)) <= 0:
-        return
+    budget = goal_qty - state.count(_WHEAT)
+    if budget <= 0:
+        return math.inf
+    before = _seed_baseline(state, status)
     scan = scan_entities(ex, state, "item", radius=8)
-    if not scan["ready"] or scan["dimension"] != dimension:
-        raise Replan("世界未就绪或维度已变化，暂无法扫种子掉落物")
-    drops = [drop for drop in scan["entities"] if _drop_name(drop) == _WHEAT]
-    if drops:
-        _seed_stance(ex, state, dimension)
-        yield from collect_drops(ex, state, _WHEAT, count=missing, max_targets=missing, observed=drops)
+    if not scan["ready"]:
+        raise Replan("世界未就绪，暂无法扫种子掉落物")
+    status = _require_seed_stance(ex, state, state.snapshot(), before)
+    blocked_until = math.inf
+    for drop in scan["entities"]:
+        if _drop_name(drop) != _WHEAT:
+            continue
+        pos = drop["pos"]
+        cell = _cell(pos)
+        now = monotonic()
+        if (until := routes.misses.get(cell, 0)) > now:
+            blocked_until = min(blocked_until, until)
+            continue
+        if cell in tried_stands or not _standable_cell(ex, pos):
+            continue
+        tried_stands.add(cell)
+        yield from _move_to_seed_patch(ex, state, status, pos, 8, routes, entity_id=drop["id"])
+        if (until := routes.misses.get(cell, 0)) > now:
+            blocked_until = min(blocked_until, until)
+        status = state.snapshot()
+        _fresh_inventory(ex, state)  # A failed approach may have picked up the drop en route.
+        budget -= 1
+        if state.count(_WHEAT) >= goal_qty or budget == 0:
+            break
+    return blocked_until
 
 
 def _can_cut_grass(ex, status, pos):
@@ -249,57 +371,106 @@ def _can_cut_grass(ex, status, pos):
     return can_reach_block(ex, status, pos, reach=FAST_DIG_REACH, passable=_PASSABLE)
 
 
-def _gather_wheat(ex, state, goal_qty, *, radius=_GRASS_RADIUS, limit=_GRASS_LIMIT):
+def _gather_wheat(ex, state, goal_qty, *, radius=_GRASS_RADIUS, limit=_GRASS_LIMIT, planting=False):
+    status = _require_seed_stance(ex, state, settle_local_status(ex, state), force=True)
+    before = _seed_baseline(state, status)
     grass = scan_blocks(ex, state, _GRASS, radius=radius, limit=limit, verify=False)
     if not grass["ready"]:
         raise Replan("世界区块加载尚未就绪（not_ready），暂无法扫描草丛")
-    dimension = grass["dimension"]
+    status = _require_seed_stance(ex, state, state.snapshot(), before)
     pending = dict.fromkeys(tuple(row["pos"]) for row in grass["blocks"] if row["name"] in _GRASS)
-    tried_anchors, tried_stands = set(), set()
+    routes = _seed_routes(state, status)
+    tried_anchors, tried_stands, failed_clusters = set(), set(), set()
+    approach_fails = 0
+    failure_origin = None
+    failure_until = 0
+    blocked_until = math.inf
+    needs_sweep = True
+    wake = _SEED_WAKE if planting else "chunk_moved"
     max_distance = min(radius, _GRASS_RADIUS)
-    while pending:
-        status = _seed_stance(ex, state, dimension)
+    while True:
+        batch_pos, sneaking = status["pos"], status.get("sneaking")
         cut = 0
-        attempted = False
         for pos in tuple(pending):
-            if not _can_cut_grass(ex, status, pos):
+            if abs(pos[1] - status["pos"][1]) > 6 or not _can_cut_grass(ex, status, pos):
                 continue
             del pending[pos]
             if _block(ex, pos) not in _GRASS:
                 continue
-            attempted = True
+            before = _seed_baseline(state, status)
             cut += (yield from _dig_seed_source(ex, state, pos, collect=False))
-            current = state.snapshot()
-            if (cut == _GRASS_BATCH or not _on_ground(current) or current.get("dimension") != dimension
-                    or current["pos"] != status["pos"] or current.get("sneaking") != status.get("sneaking")):
+            status = _require_seed_stance(ex, state, state.refresh_status(ex.client, max_age_s=0), before, force=True)
+            if cut == _GRASS_BATCH or (status["pos"], status.get("sneaking")) != (batch_pos, sneaking):
                 break
-        if attempted:
-            if cut:
-                yield from _sweep_wheat_seeds(ex, state, goal_qty, dimension)
-                if state.count(_WHEAT) >= goal_qty:
-                    return
+        if cut or needs_sweep:
+            needs_sweep = False
+            blocked_until = min(blocked_until, (yield from _sweep_wheat_seeds(
+                ex, state, goal_qty, status, routes, tried_stands,
+            )))
+            if state.count(_WHEAT) >= goal_qty:
+                routes.pause = None
+                return
+            status = state.snapshot()
+        if cut == _GRASS_BATCH or (status["pos"], status.get("sneaking")) != (batch_pos, sneaking):
             continue
+        now = monotonic()
+        if routes.paused_at(status["pos"], now):
+            raise _site_missing("附近草丛的寻路仍在冷却，请离开受阻区域或补种子",
+                                "reachable_wheat_seeds", radius, limit, wake=wake)
 
         def cluster_rank(anchor):
             feet = _center(anchor)
             density = sum(eye_to_block_dist(feet, pos) <= FAST_DIG_REACH for pos in pending)
             return -density, eye_to_block_dist(status, anchor)
 
+        here = _cell(status["pos"])
+
         def new_stand(spot):
-            return spot != tuple(status["pos"]) and spot not in tried_stands
+            nonlocal blocked_until
+            cell = _cell(spot)
+            if cell == here or cell in tried_stands:
+                return False
+            if (until := routes.misses.get(cell, 0)) > now:
+                blocked_until = min(blocked_until, until)
+                return False
+            return True
 
         for anchor in sorted(pending.keys() - tried_anchors, key=cluster_rank):
+            x, y, z = anchor
+            cluster = (x // 3, y // 2, z // 3)
+            if abs(y - status["pos"][1]) > 6 or cluster in failed_clusters:
+                continue
             stand = _stand_for(ex, status, reach=FAST_DIG_REACH, clear=new_stand,
                                block_pos=anchor, max_distance=max_distance)
-            if stand is not None:
-                tried_anchors.add(anchor)
-                tried_stands.add(stand)
-                yield from _move_to_seed_patch(ex, state, stand, max_distance)
-                break
+            if stand is None:
+                continue
+            tried_anchors.add(anchor)
+            cell = _cell(stand)
+            tried_stands.add(cell)
+            if (yield from _move_to_seed_patch(ex, state, status, stand, max_distance, routes)):
+                approach_fails = 0
+            elif (until := routes.misses.get(cell, 0)) > now:
+                failed_clusters.add(cluster)
+                if approach_fails == 0:
+                    failure_origin = tuple(status["pos"])
+                approach_fails += 1
+                failure_until = until
+                if approach_fails >= MAX_APPROACH_FAILS:
+                    routes.pause = (failure_origin, failure_until)
+                    raise _site_missing(f"连续 {approach_fails} 次未能接近草丛，请换观测区",
+                                        "reachable_wheat_seeds", radius, limit, wake=wake)
+            status = state.snapshot()
+            break
         else:
             break
+    if approach_fails:
+        routes.pause = (failure_origin, failure_until)
+    elif now < blocked_until < math.inf:
+        routes.pause = (tuple(status["pos"]), blocked_until)
+    else:
+        wake = "chunk_moved"
     raise _site_missing(f"可达草丛未凑齐 {goal_qty} 粒小麦种子，请换观测区或补种子",
-                        "reachable_wheat_seeds", radius, limit)
+                        "reachable_wheat_seeds", radius, limit, wake=wake)
 
 
 def _planting_site(ex, state, seed):
@@ -358,6 +529,11 @@ class PlantSeed(Skill):
     def run(self, ex, state):
         if _has_progress(ex, _PLANT_PROGRESS):
             return
+        state.refresh_status(ex.client, max_age_s=0)
+        if is_underground_in_mine(ex, state):
+            raise EnvBlocked("身处地下矿道，请返回地表后播种", missing_predicate="surface_planting_site",
+                             searched_volume="当前站位的矿道记录和地表证据",
+                             wake_on="pit_exit_or_inventory_changed")
         _fresh_inventory(ex, state)
         seed = _find_seed(state)
         if seed is None:
@@ -367,7 +543,7 @@ class PlantSeed(Skill):
                 if crafted["consumed"].get("pumpkin") != 1:
                     raise Replan("合成南瓜种子后未确认只消耗了一个南瓜")
             else:
-                yield from _gather_wheat(ex, state, 1)
+                yield from _gather_wheat(ex, state, 1, planting=True)
                 seed = _WHEAT
         base, pos, stand, status = _planting_site(ex, state, seed)
         if base == "farmland" and _block(ex, pos) in _TILLABLE:
