@@ -95,7 +95,7 @@ class MineStepRecoveryTests(unittest.TestCase):
                 ex, state = world.session()
                 drive(self.step_with_drift(ex, state, world, dig_y=dig_y, drift=drift), ex)
                 moves = self.move_requests(world)
-                self.assertEqual(moves[0], ([0.5, 64.0, 0.5], 0, 4.0))
+                self.assertEqual(moves[0], ([0.5, 64.0, 0.5], 0, 6.0))
                 self.assertEqual([pos for pos, _, _ in moves], [[0.5, 64.0, 0.5], [1.5, 63.0, 0.5]])
                 self.assertEqual([args["pos"][1] for op, args in world.calls if op == "dig"], [65, 64, 63])
 
@@ -157,6 +157,8 @@ class MineStepRecoveryTests(unittest.TestCase):
                         with self.assertRaisesRegex(Replan, "未确认到达落脚点"):
                             drive(flow, ex)
 
-                self.assertEqual(clock.sleep.call_count, 5 if aligned else 10)
+                total_wait = sum(call.args[0] for call in clock.sleep.call_args_list)
+                self.assertGreater(total_wait, 0)
+                self.assertLessEqual(total_wait, 0.3 if aligned else 0.6)
                 self.assertEqual(self.move_requests(world)[1:], [([1.5, 63.0, 0.5], 0.35, 4.0)])
                 self.assertEqual([st["pos"] for st in observed], [[1.5, 63.0, 0.5]] if aligned else [])

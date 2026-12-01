@@ -6,9 +6,10 @@ from __future__ import annotations
 
 import math
 import time
-from typing import TYPE_CHECKING, Collection, Iterator, Optional, Sequence
+from typing import TYPE_CHECKING, Collection, Generator, Iterator, Optional, Sequence
 from weakref import WeakKeyDictionary
 
+from ..client import ApiError
 from ..runtime import EnvBlocked, Replan, has_equipped_armor
 from .base import Param, Skill, _COOLDOWN, failure, rec
 from .field import (
@@ -20,16 +21,17 @@ from .furnace_lease import (
     EXTENDED_FUEL_BURNS, IRON_LEASE_PICKUP_LEAD_S, FurnaceLease, IronWindowDeferred, SMELTING_STATIONS,
     checked_smelting_station, collect_leased, lease_book_for, load_and_lease, smelt_seconds_per_item,
 )
-from .items import AIR, NAV_FAIL_CODES, STONE_OR_BETTER_PICKS, bare, best_pickaxe, block_name
+from .items import AIR, NAV_FAIL_CODES, PLACEABLE_BLOCKS, STONE_OR_BETTER_PICKS, bare, best_pickaxe, block_name
 from .mine_return import record_mine_trail
 from .mine_shaft import (
     branch_mine_level, column_has_water, column_touches_natural_cave, navigate_to_shaft, plug_or_detour_water,
 )
 from .mining import (
-    SOLID_SUPPORT, MineStepUnsafe, MiningToolUnavailable, mine_step, prepare_mining_pick,
+    CARDINALS, SOLID_SUPPORT, WATER_BLOCKS, MineStepUnsafe, MiningToolUnavailable, dry_footing,
+    matches_fluid, mine_step, prepare_mining_pick,
     safe_mine_column, try_craft_spare_stone_pick, under_feet,
 )
-from .nav import NavRouteBlocked, escape_water_to_dry_shore, move_segmented, overlaps_player_aabb
+from .nav import NavRouteBlocked, move_segmented, overlaps_player_aabb
 from .observations import completed_advancements
 from .ore_ledger import (
     mine_reachable_ores_and_record, ore_category, query_harvestable_memo_ores,
@@ -90,6 +92,13 @@ MAX_PROSPECT_STEPS = 56
 MAX_ORE_ROUTE_FAILURES = 3
 ORE_VEIN_RADIUS = 3.5  # 与慢路由失败的矿簇判据一致。
 POLL_SECONDS = 2.0  # §4.9: 每次查看都会重新打开炉窗，不用高频轮询。
+_SHORE_RADIUS = 12
+_SHORE_FLOORS = SOLID_SUPPORT | frozenset(PLACEABLE_BLOCKS) | {
+    "bedrock", "rooted_dirt", "podzol", "mycelium", "moss_block", "sand", "red_sand", "gravel",
+    "snow_block", "mud", "packed_mud", "obsidian", "blackstone", "basalt", "nether_bricks", "end_stone",
+}
+_SHORE_FLOOR_TYPES = tuple(sorted(_SHORE_FLOORS))
+_SHORE_WATER = WATER_BLOCKS | {"seagrass", "tall_seagrass", "kelp", "kelp_plant"}
 # 同连接、维度、区块和生存阶段共享不可达矿点记忆，及水矿洞/已耗尽矿井区块黑名单。
 _SESSION_EXCLUDED = WeakKeyDictionary()
 _FLOODED_CHUNKS = WeakKeyDictionary()
@@ -170,13 +179,97 @@ def _halt_residual_motion(ex: "Executor", state: "State") -> dict:
     """残留水平速度过高时主动刹停，防止 path_not_found 后惯性/按键粘连导致阶梯站位偏移。"""
     status = state.refresh_status(ex.client, max_age_s=0)
     vel = status.get("velocity")
-    if (isinstance(vel, (list, tuple)) and len(vel) >= 3
+    if (not status.get("in_lava") and isinstance(vel, (list, tuple)) and len(vel) >= 3
             and math.hypot(float(vel[0]), float(vel[2])) > 0.25):
         stop_fn = getattr(ex, "stop", None)
         if callable(stop_fn):
             stop_fn(raise_on_error=False)
             status = state.refresh_status(ex.client, max_age_s=0)
     return status
+
+
+def _dry_bank(ex: "Executor", cell: tuple[int, int, int], *, force: bool = True) -> bool:
+    x, y, z = cell
+    # An isolated perch with no neighboring dry step is not a bank.
+    return dry_footing(ex, cell, _SHORE_FLOORS, force=force) and any(
+        dry_footing(ex, (x + dx, y, z + dz), _SHORE_FLOORS, force=force) for dx, dz in CARDINALS
+    )
+
+
+def _nearest_prospect_bank(ex: "Executor", cur: Sequence[float]) -> list[float] | None:
+    # Use the water surface, not the submerged feet, to reject cliff-height banks.
+    x, y, z = block_cell(cur)
+    for surface in range(y, y + _SHORE_RADIUS + 1):
+        try:
+            block = ex.client.get_block([x, surface, z])
+        except ApiError as err:
+            if err.code != "not_loaded":
+                raise
+            return None
+        if not matches_fluid(block, _SHORE_WATER):
+            break
+    else:
+        return None
+
+    found = ex.client.find_blocks(types=list(_SHORE_FLOOR_TYPES), radius=_SHORE_RADIUS, limit=500)
+    candidates = []
+    for block in found.get("blocks") or ():
+        bx, by, bz = block_cell(block["pos"])
+        dest = [bx + 0.5, by + 1, bz + 0.5]
+        if abs(by + 1 - surface) <= 1 and (distance := math.dist(cur, dest)) <= _SHORE_RADIUS:
+            candidates.append((distance, dest))
+    return next((dest for _, dest in sorted(candidates) if _dry_bank(ex, block_cell(dest), force=False)), None)
+
+
+def _dry_prospect_blocked(reason: str, *, searched: bool = False) -> EnvBlocked:
+    return EnvBlocked(reason, missing_predicate="dry_ground", wake_on="chunk_moved",
+                      searched_volume=f"半径 {_SHORE_RADIUS} 格陆地扫描" if searched else "local")
+
+
+def _land_for_prospect(ex: "Executor", state: "State", start: dict) -> Generator[dict, None, dict]:
+    scope = state.world_scope()
+
+    def check_session(status: dict) -> None:
+        if (not status.get("pos") or status.get("alive") is False or status.get("ready") is False
+                or status.get("in_vehicle") or status.get("server") != start.get("server")
+                or status.get("last_death") != start.get("last_death") or state.world_scope() != scope):
+            raise Replan("探矿上岸期间角色状态或维度变化，停止下挖")
+
+    check_session(start)
+    dest = _nearest_prospect_bank(ex, start["pos"])
+    after = state.refresh_status(ex.client, max_age_s=0)
+    check_session(after)
+    if after.get("in_lava"):
+        raise _dry_prospect_blocked("上岸前进入岩浆，停止探矿", searched=True)
+    if after.get("in_water") or after.get("submerged"):
+        if (dest is None or math.dist(after["pos"], dest) > _SHORE_RADIUS
+                or not _dry_bank(ex, block_cell(dest))):
+            raise _dry_prospect_blocked("水域起挖：附近没有确认可站立的干燥岸边", searched=True)
+        try:
+            result = ex.move_to(pos=dest, rng=1, timeout=10, retries=0)
+        except Replan as err:
+            code, _ = failure(err)
+            if (isinstance(err, EnvBlocked) or _is_ore_preemption(err, code)
+                    or code not in (*NAV_FAIL_CODES, "timeout", "read_timeout")):
+                raise
+            yield rec("move_to", pos=dest, reason="prospect_dry_bank", timeout=10, error_code=code)
+        else:
+            yield rec("move_to", result, pos=dest, reason="prospect_dry_bank", timeout=10)
+            if result.get("dimension_changed") or result.get("interrupted_by"):
+                raise Replan("探矿上岸被打断或切换维度")
+        after = state.refresh_status(ex.client, max_age_s=0)
+        check_session(after)
+
+    if (after.get("on_ground") is False
+            and not (after.get("in_water") or after.get("submerged") or after.get("in_lava"))):
+        from .reach import settle_dry_landing
+
+        after = settle_dry_landing(ex, state, delays=(0.08, 0.08, 0.08))
+        check_session(after)
+    if (after.get("in_water") or after.get("submerged") or after.get("in_lava")
+            or after.get("on_ground") is not True or not _dry_bank(ex, block_cell(after["pos"]))):
+        raise _dry_prospect_blocked("水域起挖：未确认踏上干燥陆地", searched=True)
+    return after
 
 
 def stations_for_item(item: str) -> tuple[str, ...]:
@@ -702,14 +795,23 @@ class SmeltIron(Skill):
             if shallow_wide:
                 return shallow_wide
 
-        st0 = _halt_residual_motion(ex, state)
-        if st0.get("in_water") or st0.get("submerged"):
-            if not (yield from escape_water_to_dry_shore(ex, state)):
-                raise EnvBlocked("身处水域，8 格内未能登上干岸", missing_predicate="dry_ground",
-                                 searched_volume="local", wake_on="chunk_moved")
-            st0 = state.refresh_status(ex.client, max_age_s=0)
+        shore_attempted = False
+
+        def ensure_dry(status: dict) -> Generator[dict, None, tuple[dict, bool]]:
+            nonlocal shore_attempted
+            if status.get("in_lava"):
+                raise _dry_prospect_blocked("身处岩浆中无法向下开挖探矿阶梯，请先换干燥地形")
+            if not (status.get("in_water") or status.get("submerged")):
+                return status, False
+            if shore_attempted:
+                raise _dry_prospect_blocked("本次探矿已尝试上岸，再次进入水域，停止下挖", searched=True)
+            shore_attempted = True
+            return (yield from _land_for_prospect(ex, state, status)), True
+
+        st0, new_shaft = yield from ensure_dry(_halt_residual_motion(ex, state))
         cur0 = st0.get("pos") or state.pos
         dim = str(st0.get("dimension") or "overworld")
+        trail_scope = state.world_scope()
         start = tuple(map(math.floor, cur0))
         start_y = start[1]
         start_chunk = (start[0] // 16, start[2] // 16)
@@ -737,8 +839,8 @@ class SmeltIron(Skill):
             yield from try_craft_spare_stone_pick(ex, state, surface_spare=True)
 
         memo = memo_for(state)
-        existing_shaft = memo.get_mine_shaft(dimension=dim)
-        camp = memo.get_camp(dimension=dim) if existing_shaft is None else None
+        existing_shaft = None if new_shaft else memo.get_mine_shaft(dimension=dim)
+        camp = memo.get_camp(dimension=dim) if existing_shaft is None and not new_shaft else None
         navigated = False
         if existing_shaft is not None:
             low_pos = existing_shaft["lowest_pos"]
@@ -761,6 +863,11 @@ class SmeltIron(Skill):
 
         if navigated:
             st0 = _halt_residual_motion(ex, state)
+            if state.world_scope() != trail_scope:
+                raise Replan("探矿期间角色状态或维度变化，停止下挖")
+            st0, new_shaft = yield from ensure_dry(st0)
+            if new_shaft:
+                existing_shaft = None
             cur0 = st0.get("pos") or state.pos
             start = tuple(map(math.floor, cur0))
             start_y = start[1]
@@ -770,6 +877,7 @@ class SmeltIron(Skill):
         max_steps = min(MAX_PROSPECT_STEPS, max(PROSPECT_STEPS, start_y - SHALLOW_IRON_Y))
         visited: set[tuple[int, int]] = set()
         completed_steps = 0
+        shaft_start_step = 0
         backtracks = 0
         water_plug_failures = 0
         water_blocked = False
@@ -779,7 +887,6 @@ class SmeltIron(Skill):
         else:
             heading = self._initial_heading(start, excluded)
         waypoints: list[list[float]] = [[start[0] + 0.5, float(start_y), start[2] + 0.5]]
-        trail_scope = state.world_scope()
 
         def observe_step(status: dict) -> list | None:
             candidates = self._ore_candidates(
@@ -798,24 +905,31 @@ class SmeltIron(Skill):
         try:
             while completed_steps < max_steps:
                 status = _halt_residual_motion(ex, state)
-                if (status.get("in_water") or status.get("submerged")) and (
-                    yield from escape_water_to_dry_shore(ex, state)
-                ):
-                    raise Replan("矿道进水，已上岸；重新观察干燥地形后再探矿")
-                if status.get("in_water") or status.get("submerged") or status.get("in_lava"):
-                    raise EnvBlocked(
-                        "身处水域或岩浆中无法向下开挖探矿阶梯，请先上岸换干燥地形",
-                        missing_predicate="dry_ground",
-                        searched_volume="local",
-                        wake_on="chunk_moved",
-                    )
+                if state.world_scope() != trail_scope:
+                    raise Replan("探矿期间角色状态或维度变化，停止下挖")
                 if (reach_mod is not None and hasattr(reach_mod, "settle_dry_landing")
                         and status.get("on_ground") is False
-                        and not status.get("in_water")
+                        and not (status.get("in_water") or status.get("submerged"))
                         and not status.get("in_lava")):
                     status = reach_mod.settle_dry_landing(ex, state)
+                if state.world_scope() != trail_scope:
+                    raise Replan("探矿期间角色状态或维度变化，停止下挖")
+                status, landed = yield from ensure_dry(status)
                 cur = status.get("pos") or state.pos
                 x, y, z = map(math.floor, cur)
+                if landed:
+                    # The swim is not part of the previous shaft's return trail.
+                    next_chunk = (x // 16, z // 16)
+                    _check_blocked_chunk(next_chunk)
+                    if completed_steps > shaft_start_step:
+                        record_mine_trail(state, waypoints, scope=trail_scope)
+                    start, start_y, start_chunk = (x, y, z), y, next_chunk
+                    waypoints = [[x + 0.5, float(y), z + 0.5]]
+                    visited.clear()
+                    heading = self._initial_heading(start, excluded)
+                    backtracks = stance_retries = water_plug_failures = 0
+                    shaft_start_step = completed_steps
+                    existing_shaft, new_shaft = None, True
                 visited.add((x, z))
                 dirs = (heading,) + tuple(d for d in ((1, 0), (-1, 0), (0, 1), (0, -1)) if d != heading)
                 safe_candidates = [
@@ -835,7 +949,7 @@ class SmeltIron(Skill):
                     )
                     if has_water:
                         can_recover_water = (
-                            completed_steps > 0
+                            completed_steps > shaft_start_step
                             or existing_shaft is not None
                             or block_name(ex, [x, y + 2, z]) in SOLID_SUPPORT
                         )
@@ -875,10 +989,16 @@ class SmeltIron(Skill):
                     )
                 except MineStepUnsafe as err:
                     if err.stage == "stance" and stance_retries < 4:
+                        if err.raised_stance is not None and block_cell(waypoints[-1]) == (x, y, z):
+                            _, raised_y, _ = err.raised_stance
+                            waypoints[-1][1] = float(raised_y)
+                            if start == (x, y, z):
+                                start, start_y = err.raised_stance, raised_y
+                            yield rec("stair_reanchor", pos=err.raised_stance, reason=str(err))
                         visited.discard((pos[0], pos[2]))
                         stance_retries += 1
                         continue
-                    if completed_steps > 0:
+                    if completed_steps > shaft_start_step:
                         continue
                     if err.stage == "cut" and any(
                         (x + dx, z + dz) not in visited and safe_mine_column(ex, [x + dx, y - 1, z + dz])
@@ -890,10 +1010,11 @@ class SmeltIron(Skill):
                 heading = (pos[0] - x, pos[2] - z)
                 waypoints.append(dest)
                 completed_steps += 1
-                if memo.get_mine_shaft(dimension=dim) is None:
+                if new_shaft or memo.get_mine_shaft(dimension=dim) is None:
                     memo.set_mine_shaft(
                         start, dimension=dim, lowest_y=int(pos[1]), lowest_pos=pos, heading=heading,
                     )
+                    new_shaft = False
                 else:
                     memo.update_mine_shaft(
                         dimension=dim, lowest_y=int(pos[1]), lowest_pos=pos, heading=heading,
@@ -915,7 +1036,7 @@ class SmeltIron(Skill):
                         allow_scan=True,
                     )
         finally:
-            if completed_steps > 0:
+            if completed_steps > shaft_start_step:
                 record_mine_trail(state, waypoints, scope=trail_scope)
 
         cur_end = tuple(map(math.floor, (state.refresh_status(ex.client, max_age_s=0).get("pos") or state.pos)))
@@ -943,7 +1064,7 @@ class SmeltIron(Skill):
                 searched_volume=f"起点 {start} 遇水矿洞，已标记积水区块 {start_chunk} 与 {(end[0] // 16, end[2] // 16)}",
                 wake_on="chunk_moved",
             )
-        if completed_steps > 0:
+        if completed_steps > shaft_start_step:
             exhausted_shafts.add(start_chunk)
             exhausted_shafts.add((end[0] // 16, end[2] // 16))
         scan_scope = f"仅查近场 {MINING_REACH} 格" if in_reach_only else "半径 32/64"

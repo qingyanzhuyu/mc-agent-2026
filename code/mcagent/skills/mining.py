@@ -5,15 +5,16 @@ from __future__ import annotations
 import math
 import time
 from collections.abc import Callable, Collection, Generator, Iterator, Mapping, Sequence
+from time import monotonic
 from typing import Any
 
 from ..client import ApiError
 from ..runtime import Executor, Replan, State
 from .base import failure, rec
-from .items import AIR, PICKAXE_ORDER, STONE_OR_BETTER_PICKS, bare, block_name
+from .items import AIR, NAV_FAIL_CODES, PICKAXE_ORDER, STONE_OR_BETTER_PICKS, bare, block_name
 from .recipes import RECIPES, _ingredient_items, craft_recipe, craft_window_backoff_reason
 from .sightline import DIG_EYE_REACH, EYE_HEIGHT_STANDING, STATION_EYE_REACH, block_cell, can_reach_block, eye_to_block_dist
-from .voxel_cache import client_get_blocks_batch, get_cached_blocks, has_batch_get_blocks, track_local_mutation
+from .voxel_cache import Cell, client_get_blocks_batch, get_cached_blocks, has_batch_get_blocks, track_local_mutation
 
 WATER_BLOCKS = frozenset({"water", "flowing_water", "bubble_column"})
 MINE_FLUIDS = WATER_BLOCKS | {"lava", "flowing_lava"}
@@ -30,6 +31,8 @@ SOLID_SUPPORT = frozenset((
     "diamond_ore", "deepslate_diamond_ore", "emerald_ore", "deepslate_emerald_ore",
     "iron_ore", "deepslate_iron_ore", "raw_iron_block", "raw_copper_block",
 ))
+_CLEAR_AIR = AIR - {"void_air"}
+_ColumnSnapshot = tuple[tuple[str, ...], bool]  # Support, roof and cuts; fluid-free including the sides.
 _STONE_PICK_ONLY = frozenset({"stone_pickaxe"})
 _STONE_RECIPE_MATERIALS = _ingredient_items(RECIPES["stone_pickaxe"].ingredients[0][0])
 _TABLE = "crafting_table"
@@ -42,9 +45,10 @@ _WORKSITE_FAILURES = frozenset({
 class MineStepUnsafe(Replan):
     """The inspected column changed. The caller may observe an alternate route."""
 
-    def __init__(self, stage: str, message: str):
+    def __init__(self, stage: str, message: str, *, raised_stance: Cell | None = None):
         super().__init__(message)
         self.stage = stage
+        self.raised_stance = raised_stance
 
 
 class MiningToolUnavailable(Replan):
@@ -65,10 +69,12 @@ def matches_fluid(block: Mapping[str, Any] | None, names: frozenset[str] = MINE_
     )
 
 
-def _mine_column(
-    ex: Executor, pos: Sequence[int], solid: frozenset[str], *, force: bool = False,
-) -> tuple[str, str, str] | None:
-    """Return cut names from the snapshot that passed the support and fluid checks."""
+def _dry_name(block: dict) -> str:
+    name = bare(block.get("name"))
+    return f"waterlogged:{name}" if (block.get("properties") or {}).get("waterlogged") in (True, "true") else name
+
+
+def _mine_column(ex: Executor, pos: Sequence[int], *, force: bool = False) -> _ColumnSnapshot:
     x, y, z = pos
     cells = [(x, y + dy, z) for dy in (-1, 3, 2, 1, 0)]
     cells.extend((x + dx, y + dy, z + dz) for dy in (0, 1, 2) for dx, dz in CARDINALS)
@@ -76,18 +82,21 @@ def _mine_column(
         blocks = get_cached_blocks(ex, cells, force=force)
     else:
         blocks = client_get_blocks_batch(ex.client, cells, use_cache=not force)
-    support, roof, head, body, feet = (bare(blocks[cells[i]].get("name")) for i in range(5))
-    if support not in solid or any(name not in AIR and name not in solid for name in (roof, head, body, feet)):
-        return None
-    if any(not block.get("name") or matches_fluid(block) for block in blocks.values()):
-        return None
-    return head, body, feet
+    names = tuple(_dry_name(blocks[cell]) for cell in cells[:5])
+    dry = all(block.get("name") and not matches_fluid(block) for block in blocks.values())
+    return names, dry
+
+
+def _safe_column(column: _ColumnSnapshot, solid: frozenset[str], *, cleared: bool = False) -> bool:
+    (support, roof, head, body, feet), dry = column
+    return (dry and support in solid and (roof in solid or roof in _CLEAR_AIR)
+            and all(name in _CLEAR_AIR or (not cleared and name in solid) for name in (head, body, feet)))
 
 
 def safe_mine_column(ex: Executor, pos: Sequence[int], *,
                      solid: frozenset[str] = SOLID_SUPPORT) -> bool:
     """Check the support, roof, three cuts and their four horizontal faces."""
-    return _mine_column(ex, pos, solid) is not None
+    return _safe_column(_mine_column(ex, pos), solid)
 
 
 def _best_allowed_pick(state: State, allowed: frozenset[str]) -> str | None:
@@ -110,14 +119,21 @@ def prepare_mining_pick(ex: Executor, state: State, *,
             raise Replan(f"挖掘前装备 {pick} 后手持未确认")
 
 
-def _dry_footing(ex: Executor, cell: tuple[int, int, int], solid: frozenset[str]) -> bool:
+def _footing(ex: Executor, cell: Cell, *, force: bool) -> tuple[str, str, str]:
     x, y, z = cell
     floor, head = (x, y - 1, z), (x, y + 1, z)
-    blocks = get_cached_blocks(ex, [floor, cell, head], force=True)
-    support = blocks.get(floor) or {}
-    return (bare(support.get("name")) in solid
-            and (support.get("properties") or {}).get("waterlogged") not in (True, "true")
-            and all(bare((blocks.get(c) or {}).get("name")) in AIR for c in (cell, head)))
+    blocks = get_cached_blocks(ex, (floor, cell, head), force=force)
+    return (_dry_name(blocks.get(floor) or {}), _dry_name(blocks.get(cell) or {}),
+            _dry_name(blocks.get(head) or {}))
+
+
+def _safe_footing(footing: tuple[str, str, str], solid: frozenset[str]) -> bool:
+    support, feet, head = footing
+    return support in solid and feet in _CLEAR_AIR and head in _CLEAR_AIR
+
+
+def dry_footing(ex: Executor, cell: Cell, solid: frozenset[str], *, force: bool = True) -> bool:
+    return _safe_footing(_footing(ex, cell, force=force), solid)
 
 
 def _spare_pick_planks(state: State, *, make_table: bool) -> dict[str, int] | None:
@@ -200,7 +216,7 @@ def try_craft_spare_stone_pick(
                 or st.get("on_ground") is not True or state.in_safe_mode or state.is_in_sealed_shelter()
                 or any(st.get(key) for key in ("in_water", "submerged", "in_lava", "in_vehicle", "on_fire"))
                 or not hostile_clear(st, 8.0)
-                or block_cell(st["pos"]) != origin or not _dry_footing(ex, origin, SOLID_SUPPORT)):
+                or block_cell(st["pos"]) != origin or not dry_footing(ex, origin, SOLID_SUPPORT)):
             return None
         return st
 
@@ -300,6 +316,25 @@ def try_craft_spare_stone_pick(
     return crafted and work_stance() is not None
 
 
+def _recenter_stance(ex: Executor, state: State, dest: list[float], *, landing: bool = False
+                     ) -> Generator[dict, None, dict]:
+    # §4.1: a precise receipt is not a grounded status.
+    reason = "stair_land_realign" if landing else "stair_realign"
+    rng, timeout = (0.35, 4.0) if landing else (0, 6.0)
+    try:
+        result = ex.move_to(pos=dest, rng=rng, timeout=timeout, retries=0)
+    except Replan as err:
+        code, _ = failure(err)
+        if code not in (*NAV_FAIL_CODES, "timeout", "read_timeout") or "抢占" in str(err):
+            raise
+        yield rec("move_to", pos=dest, reason=reason, timeout=timeout, error_code=code)
+    else:
+        yield rec("move_to", result, pos=dest, reason=reason, timeout=timeout)
+        if result.get("interrupted_by") or result.get("dimension_changed"):
+            raise Replan("探矿阶梯回正被打断或切换维度")
+    return state.refresh_status(ex.client, max_age_s=0)
+
+
 def mine_step(ex: Executor, state: State, pos: Sequence[int], *,
               allowed_picks: frozenset[str] = STONE_OR_BETTER_PICKS,
               solid: frozenset[str] = SOLID_SUPPORT,
@@ -319,85 +354,125 @@ def mine_step(ex: Executor, state: State, pos: Sequence[int], *,
         raise Replan("阶梯落点需要三个整数坐标")
     x, y, z = pos
     start = state.refresh_status(ex.client, max_age_s=0)
-    cur = start.get("pos") or state.pos
-    cx, cy, cz = map(math.floor, cur)
-    origin = (cx, cy, cz)
+    origin = (cx, cy, cz) = block_cell(start.get("pos") or state.pos)
     landing = (x, y, z)
-    if start.get("alive") is False:
-        raise Replan("探矿阶梯开工前角色未存活")
-    if y != cy - 1 or abs(x - cx) + abs(z - cz) != 1:
-        raise MineStepUnsafe("stance", "阶梯落点须位于现场站位相邻方向且低一格")
-    if not safe_mine_column(ex, pos, solid=solid):
-        raise MineStepUnsafe("cut", "探矿阶梯站位或承重/净空变化，停止挖掘以保留支撑")
+    dest = [x + 0.5, float(y), z + 0.5]
+    above_landing = (x, y + 1, z)
+    scope = state.world_scope()
 
     corrected = False
 
-    def cell_at(status: dict) -> tuple[int, int, int]:
-        px, py, pz = status.get("pos") or state.pos
-        return math.floor(px), math.floor(py), math.floor(pz)
+    def cell_at(status: dict) -> Cell | None:
+        return block_cell(status["pos"]) if status.get("pos") else None
 
     def dry_same_world(status: dict) -> bool:
-        return _same_world(start, status) and not (
-            status.get("in_water") or status.get("submerged")
-            or status.get("in_lava") or status.get("in_vehicle")
-        )
+        return (_same_world(start, status) and state.world_scope() == scope
+                and bool(status.get("pos")) and not (
+                    status.get("in_water") or status.get("submerged")
+                    or status.get("in_lava") or status.get("in_vehicle")
+                ))
 
     def await_ground(status: dict) -> dict:
         # A range=1 move can return during the last block of the fall (API §4.1).
-        for _ in range(5):
-            if status.get("on_ground") is not False or not dry_same_world(status):
+        deadline = monotonic() + 0.3
+        for _ in range(3):
+            if (status.get("on_ground") is not False or not dry_same_world(status)
+                    or monotonic() + 0.08 >= deadline):
                 break
             time.sleep(0.08)
             status = state.refresh_status(ex.client, max_age_s=0)
         return status
 
-    def grounded_at(status: dict, cell: tuple[int, int, int]) -> bool:
-        return dry_same_world(status) and status.get("on_ground") is not False and cell_at(status) == cell
+    def grounded_at(status: dict, cell: Cell) -> bool:
+        return status.get("on_ground") is True and cell_at(status) == cell and dry_same_world(status)
 
-    def restore_stance(status: dict, message: str) -> Iterator[dict]:
+    def diagnostic(phase: str, expected: Cell, status: dict, blocks: tuple[str, ...] = ()) -> str:
+        support, clearance = (blocks[0], blocks[1:]) if blocks else (None, ())
+        return (f"{phase} expected={expected} actual={cell_at(status)} on_ground={status.get('on_ground')} "
+                f"support={support!r} clearance={clearance} "
+                f"world={status.get('dimension')} dry_same_world={dry_same_world(status)}")
+
+    def check_column(status: dict, column: _ColumnSnapshot, phase: str, *, cleared: bool = False,
+                     stage: str = "cut", expected: Cell = origin) -> None:
+        if not _safe_column(column, solid, cleared=cleared):
+            detail = diagnostic(phase, expected, status, column[0])
+            message = f"探矿阶梯承重/净空变化，停止挖掘以保留支撑: {detail} fluid_free={column[1]}"
+            if stage == "landed":
+                raise Replan(message)
+            raise MineStepUnsafe(stage, message)
+
+    def restore_stance(status: dict, column: _ColumnSnapshot, phase: str, message: str,
+                       *, cleared: bool = False) -> Generator[dict, None, tuple[dict, _ColumnSnapshot]]:
         nonlocal corrected
-        if not dry_same_world(status) or status.get("on_ground") is False:
-            raise Replan(message)
+        settled = await_ground(status)
+        if dry_same_world(settled) and settled is not status:
+            column = _mine_column(ex, pos, force=True)
+        status = settled
+        if grounded_at(status, origin) or grounded_at(status, landing):
+            return status, column
         cell = cell_at(status)
-        if cell == origin:
-            return
+        if not dry_same_world(status) or cell is None or status.get("on_ground") is not True:
+            raise Replan(f"{message}: {diagnostic(phase, origin, status, column[0])}")
         nx, ny, nz = cell
-        px, _, pz = status.get("pos") or state.pos
-        previous = (2 * cx - x, cy + 1, 2 * cz - z)
-        adjacent = (abs(ny - cy) <= 1 and abs(nx - cx) <= 1 and abs(nz - cz) <= 1
-                    and math.hypot(px - (cx + 0.5), pz - (cz + 0.5)) <= 1.5)
         # Never recover from the column being cut: the remaining floor may be a dig target.
-        if (corrected or (nx, nz) == (x, z) or not (cell == previous or adjacent)
-                or not _dry_footing(ex, cell, solid) or not _dry_footing(ex, origin, solid)):
-            raise Replan(message)
+        if (nx, nz) == (x, z) or abs(nx - cx) + abs(nz - cz) > 1 or abs(ny - cy) > 1:
+            raise Replan(f"{message}: {diagnostic(phase, origin, status, column[0])}")
+        current_footing = _footing(ex, cell, force=True)
+        if not _safe_footing(current_footing, solid):
+            raise Replan(f"{message}: {diagnostic(phase, origin, status, current_footing)}")
+        if cell == (cx, cy + 1, cz):
+            # G-819: the old feet block was restored and is now the confirmed floor.
+            detail = diagnostic(phase, origin, status, current_footing)
+            raise MineStepUnsafe("stance", f"{message}：旧站位成为承重: {detail}", raised_stance=cell)
+        home_footing = _footing(ex, origin, force=True)
+        if corrected or not _safe_footing(home_footing, solid):
+            detail = diagnostic(phase, origin, status, home_footing)
+            raise Replan(f"{message}: {detail} corrected={corrected}")
+        check_column(status, column, phase, cleared=cleared)
 
         corrected = True
         home = [cx + 0.5, float(cy), cz + 0.5]
-        result = ex.move_to(pos=home, rng=0, timeout=4.0, retries=0)
-        yield rec("move_to", result, pos=home, reason="stair_realign")
-        after = await_ground(state.refresh_status(ex.client, max_age_s=0))
-        if (result.get("dimension_changed") or not grounded_at(after, origin)
-                or not _dry_footing(ex, origin, solid)):
-            raise Replan(message)
+        after = await_ground((yield from _recenter_stance(ex, state, home)))
+        if grounded_at(after, landing):
+            return after, _mine_column(ex, pos, force=True)
+        if grounded_at(after, origin):
+            home_footing = _footing(ex, origin, force=True)
+            if _safe_footing(home_footing, solid):
+                return after, _mine_column(ex, pos, force=True)
+        raise Replan(f"{message}: {diagnostic(phase + '/回正后', origin, after, home_footing)}")
+
+    if not dry_same_world(start):
+        raise Replan(f"探矿阶梯开工状态不安全: {diagnostic('前置', origin, start)}")
+    column = _mine_column(ex, pos)
+    if y != cy - 1 or abs(x - cx) + abs(z - cz) != 1:
+        detail = diagnostic("前置", landing, start, column[0])
+        raise MineStepUnsafe("stance", f"阶梯落点须位于现场站位相邻方向且低一格: {detail}")
+    check_column(start, column, "前置")
 
     known_air_set: set[tuple[int, int, int]] = {
         (int(c[0]), int(c[1]), int(c[2])) for c in known_air
     } | {(cx, cy, cz), (cx, cy + 1, cz), (cx, cy + 2, cz)}
+    dug = False
 
     for dy in (2, 1, 0):
         target = [x, y + dy, z]
-        if block_name(ex, target) in AIR:
+        if block_name(ex, target) in _CLEAR_AIR:
             known_air_set.add((x, y + dy, z))
             continue
         yield from prepare_mining_pick(ex, state, allowed=allowed_picks)
         current = state.refresh_status(ex.client, max_age_s=0)
-        yield from restore_stance(current, "探矿阶梯站位或承重/净空变化，停止挖掘以保留支撑")
+        phase = "挖后" if dug else "前置"
+        if not dry_same_world(current):
+            raise Replan(f"探矿阶梯站位不安全: {diagnostic(phase, origin, current)}")
         # Recheck after action yields without trusting a prior route-selection snapshot.
-        cut = _mine_column(ex, pos, solid, force=True)
-        if cut is None:
-            raise MineStepUnsafe("cut", "探矿阶梯站位或承重/净空变化，停止挖掘以保留支撑")
-        name = cut[2 - dy]
-        if name in AIR:
+        column = _mine_column(ex, pos, force=True)
+        current, column = yield from restore_stance(current, column, phase, "探矿阶梯站位变化，停止挖掘")
+        if cell_at(current) == landing:
+            check_column(current, column, phase, cleared=True, stage="landed", expected=landing)
+            return dest, after_step(current) if after_step is not None else None
+        check_column(current, column, phase)
+        name = column[0][4 - dy]
+        if name in _CLEAR_AIR:
             known_air_set.add((x, y + dy, z))
             continue
         try:
@@ -408,22 +483,23 @@ def mine_step(ex: Executor, state: State, pos: Sequence[int], *,
             code, _ = failure(exc)
             after_err = state.refresh_status(ex.client, max_age_s=0)
             state.refresh_inventory(ex.client)
-            cur_err = after_err.get("pos") or state.pos
             if (code in {"dig_unconfirmed", "out_of_reach", "protected_region"}
-                    and tuple(map(math.floor, cur_err)) == (cx, cy, cz)
-                    and _same_world(start, after_err)):
+                    and grounded_at(after_err, origin)):
                 raise MineStepUnsafe("cut", f"探矿阶梯开凿 {target} 返回 {code}，改试其他方向") from exc
             raise
         yield rec("dig", result, pos=target)
+        dug = True
         state.refresh_inventory(ex.client)
         if result.get("warning"):
             raise MiningToolUnavailable("探矿工具告警或已无所需镐，停止开凿")
-        if block_name(ex, target) not in AIR:
+        if block_name(ex, target) not in _CLEAR_AIR:
             after_dig_status = state.refresh_status(ex.client, max_age_s=0)
-            if (tuple(map(math.floor, after_dig_status.get("pos") or state.pos)) == (cx, cy, cz)
-                    and _same_world(start, after_dig_status)):
-                raise MineStepUnsafe("cut", f"探矿阶梯开凿 {target} 后方块未清除，改试其他方向")
-            raise Replan("探矿阶梯开凿后站位或方块状态异常，停止下行")
+            names = _mine_column(ex, pos, force=True)[0] if dry_same_world(after_dig_status) else ()
+            detail = diagnostic("挖后", origin, after_dig_status, names)
+            message = f"探矿阶梯开凿 {target} 后方块未清除，停止下行: {detail}"
+            if grounded_at(after_dig_status, origin):
+                raise MineStepUnsafe("cut", message)
+            raise Replan(message)
         if _best_allowed_pick(state, allowed_picks) is None:
             if (bare(result.get("tool")) != "stone_pickaxe" or "stone_pickaxe" not in allowed_picks
                     or spare_pick_reserved is None
@@ -445,44 +521,48 @@ def mine_step(ex: Executor, state: State, pos: Sequence[int], *,
             if observation is not None:
                 return None, observation
 
-    above_landing = (x, y + 1, z)
     current = state.refresh_status(ex.client, max_age_s=0)
-    if cell_at(current) in (landing, above_landing):
-        current = await_ground(current)
-    already_landed = grounded_at(current, landing)
-    if not already_landed:
-        yield from restore_stance(current, "探矿阶梯站位变化，停止下行")
+    if not dry_same_world(current):
+        raise Replan(f"探矿阶梯站位变化，停止下行: {diagnostic('下阶前', origin, current)}")
+    column = _mine_column(ex, pos, force=True)
+    current, column = yield from restore_stance(
+        current, column, "下阶前", "探矿阶梯站位变化，停止下行", cleared=True,
+    )
+    if cell_at(current) == landing:
+        check_column(current, column, "下阶前", cleared=True, stage="landed", expected=landing)
+        return dest, after_step(current) if after_step is not None else None
+    check_column(current, column, "下阶前", cleared=True, stage="move")
 
-    cut = _mine_column(ex, pos, solid, force=True)
-    if cut is None or any(name not in AIR for name in cut):
-        raise MineStepUnsafe("move", "探矿阶梯承重/净空变化，停止下行")
-    dest = [x + 0.5, float(y), z + 0.5]
-    if not already_landed:
-        from .nav import NavRouteBlocked, move_segmented
+    from .nav import NavRouteBlocked, move_segmented
 
-        message = "探矿阶梯未确认到达落脚点，停止下行"
-        try:
-            current = yield from move_segmented(ex, state, dest, rng=1)
-        except NavRouteBlocked as err:
-            raise Replan(f"{message}: {err}") from err
-        current = await_ground(current)
-        if not grounded_at(current, landing):
-            # Retry only over the landing, not on a success receipt with no movement.
-            if (not dry_same_world(current) or cell_at(current) != above_landing
-                    or not _dry_footing(ex, landing, solid)):
-                raise Replan(message)
-            result = ex.move_to(pos=dest, rng=0.35, timeout=4.0, retries=0)
-            yield rec("move_to", result, pos=dest, reason="stair_land_realign")
-            if result.get("dimension_changed"):
-                raise Replan(message)
-            current = await_ground(state.refresh_status(ex.client, max_age_s=0))
-            if not grounded_at(current, landing):
-                raise Replan(message)
+    move_error = None
+    try:
+        # The column and its faces are checked. A wet landing must stop, not auto-route to shore.
+        current = yield from move_segmented(ex, state, dest, rng=1, avoid_water=False)
+    except NavRouteBlocked as err:
+        move_error = err
+        current = state.refresh_status(ex.client, max_age_s=0)
+    current = await_ground(current)
+    message = "探矿阶梯未确认到达落脚点，停止下行"
+    if dry_same_world(current):
+        column = _mine_column(ex, pos, force=True)
+        check_column(current, column, "下阶后", cleared=True, stage="landed", expected=landing)
+        if not corrected and cell_at(current) == above_landing:
+            current = await_ground((yield from _recenter_stance(ex, state, dest, landing=True)))
+            if dry_same_world(current):
+                column = _mine_column(ex, pos, force=True)
+                check_column(current, column, "下阶回正后", cleared=True, stage="landed", expected=landing)
+    if not grounded_at(current, landing):
+        detail = diagnostic("下阶后", landing, current, column[0])
+        raise Replan(f"{message}: {detail}" + (f"; {move_error}" if move_error else "")) from move_error
     return dest, after_step(current) if after_step is not None else None
 
 
 def _same_world(start: dict, current: dict) -> bool:
-    return current.get("alive") is not False and start.get("dimension") == current.get("dimension")
+    return (current.get("alive") is not False and current.get("ready") is not False
+            and start.get("dimension") == current.get("dimension")
+            and start.get("server") == current.get("server")
+            and start.get("last_death") == current.get("last_death"))
 
 
 def _candidate_pos3(entry: Any) -> tuple[float, float, float]:

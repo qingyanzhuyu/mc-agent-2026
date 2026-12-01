@@ -108,7 +108,7 @@ class SegmentedNavTests(unittest.TestCase):
         self.assertEqual(block_cell(state.pos), (21, 64, 0))
 
     def test_wet_iron_prospect_gets_to_shore_before_evaluating_dry_mining(self):
-        world = RouteWorld(blocks={(3, 63, 0): 'stone'}, items={'stone_pickaxe': 1})
+        world = RouteWorld(blocks={(3, 63, 0): 'stone', (3, 63, 1): 'stone'}, items={'stone_pickaxe': 1})
         world.st.update(in_water=True)
         ex, state = world.session()
         with self.assertRaises(EnvBlocked) as blocked:

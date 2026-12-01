@@ -1,0 +1,232 @@
+import unittest
+from unittest.mock import patch
+
+from mcagent.client import ApiError
+from mcagent.runtime import EnvBlocked, Replan
+from mcagent.skills.iron import IRON_ORES, SmeltIron
+from mcagent.skills.mine_return import recorded_mine_waypoints
+from mcagent.skills.mining import mine_step
+from mcagent.skills.testing import GridWorld, drive
+from mcagent.skills.world_memo import memo_for
+from tests.test_iron import ProspectingWorld, view
+
+
+class DriftWorld(GridWorld):
+    def __init__(self, *, drift=None):
+        super().__init__(blocks={
+            (0, 63, 0): "stone", (-1, 64, 0): "stone",
+            **{(1, y, 0): "stone" for y in range(62, 66)},
+        }, items={"stone_pickaxe": 1})
+        self.st.update(dimension="overworld", held={"name": "stone_pickaxe"})
+        self.drift = drift or {}
+        self.moves = []
+
+    def dig(self, pos, **kwargs):
+        result = super().dig(pos, **kwargs)
+        self.st.update(self.drift.get(pos[1], {}))
+        return result
+
+    def move_to(self, *args, pos=None, rng=1, timeout=None, **kwargs):
+        self.moves.append((pos, rng, timeout))
+        return super().move_to(*args, pos=pos, rng=rng, timeout=timeout, **kwargs)
+
+
+class ReseatedWorld(ProspectingWorld):
+    """G-819 seq 40438–40491: successful realign, then the old foot block reappears."""
+
+    def __init__(self):
+        super().__init__(exposed_after={(4, 62, 0): (3, 62, 0)})
+        self.blocks = {
+            (0, 63, 0): "stone",
+            **{(1, y, 0): "stone" for y in range(62, 66)},
+            **{(2, y, 0): "stone" for y in range(61, 65)},
+            **{(3, y, 0): "stone" for y in range(61, 65)},
+            (4, 62, 0): "iron_ore",
+        }
+        self.moves = []
+        self.st.update(dimension="overworld", held={"name": "stone_pickaxe"})
+
+    def move_to(self, *args, pos=None, rng=1, timeout=None, **kwargs):
+        self.moves.append((pos, rng))
+        if len(self.moves) == 1:
+            self.st.update(pos=[1.4, 64.0, 0.5], on_ground=False)
+            return {"pos": self.st["pos"], "dist": 1.0}
+        if len(self.moves) == 2:
+            self.st.update(pos=[1.59, 63, 0.5], on_ground=True)
+            return {"pos": self.st["pos"], "dist": 0.09}
+        return super().move_to(*args, pos=pos, rng=rng, timeout=timeout, **kwargs)
+
+    def dig(self, pos, **kwargs):
+        result = super().dig(pos, **kwargs)
+        if pos == [2, 64, 0]:
+            self.blocks[(1, 63, 0)] = "stone"
+            self.st.update(pos=[1.59, 64, 0.5], on_ground=True)
+        return result
+
+
+class WetStartWorld(ProspectingWorld):
+    def __init__(self, bank=5, outcome="dry", **status):
+        super().__init__(exposed_after={(bank + 2, 63, 0): (bank + 1, 63, 0)},
+                         views=[view(), view(output=1), view()])
+        self.blocks = {
+            (0, 62, 0): "water", (0, 63, 0): "water",
+            (2, 63, 0): "grass_block", (2, 65, 0): "stone",  # Blocked headroom.
+            (3, 63, 0): "grass_block",  # Isolated ledge.
+            (bank, 63, 0): "grass_block", (bank, 63, -1): "grass_block",
+            (bank + 1, 63, 0): "grass_block", (bank + 1, 62, 0): "stone",
+            (bank + 2, 63, 0): "iron_ore", (bank + 2, 64, 0): "stone", (bank + 2, 62, 0): "stone",
+        }
+        self.st.update(pos=[0.5, 62.5, 0.5], dimension="overworld", in_water=True,
+                       submerged=True, on_ground=False)
+        self.st.update(status)
+        self.outcome = outcome
+        self.shore_moves = []
+
+    def move_to(self, *args, pos=None, rng=1, timeout=None, **kwargs):
+        if self.st["in_water"] or self.st["submerged"]:
+            self.shore_moves.append((pos, rng, timeout))
+            if self.outcome in ("path_not_found", "interrupted"):
+                raise ApiError(self.outcome, "injected shore move failure")
+            if self.outcome == "still_wet":
+                return {"pos": list(pos)}
+            self.st.update(in_water=False, submerged=False, on_ground=True)
+            if self.outcome == "unsupported_stop":
+                pos = [pos[0] - 1, pos[1], pos[2]]
+        return super().move_to(*args, pos=pos, rng=rng, timeout=timeout, **kwargs)
+
+
+class MineStepAndDryStartTests(unittest.TestCase):
+    def test_uphill_neighbor_drift_mid_cut_and_before_descent(self):
+        for cut_y, n in ((65, 1), (63, 3)):
+            with self.subTest(cut_y=cut_y):
+                world = DriftWorld(drift={cut_y: {"pos": [-0.01, 65, 0.5]}})
+                ex, state = world.session()
+                steps = drive(mine_step(ex, state, (1, 63, 0), plug_caves=False), ex)
+                self.assertEqual([s["op"] for s in steps],
+                                 ["dig"] * n + ["move_to"] + ["dig"] * (3 - n) + ["move_to"])
+                self.assertEqual(world.moves[0], ([0.5, 64.0, 0.5], 0, 6))
+                self.assertEqual(state.pos, [1.5, 63, 0.5])
+
+    def test_restored_foot_block_reanchors_next_cut_without_digging_support(self):
+        world = ReseatedWorld()
+        ex, state = world.session()
+        with patch("mcagent.skills.mining.time"):
+            steps = drive(SmeltIron(count=1)._prospect(ex, state, set(), in_reach_only=True), ex)
+        self.assertIn("stair_land_realign", [step.get("reason") for step in steps])
+        self.assertIn([2, 63, 0], [step["pos"] for step in steps if step["op"] == "dig"])
+        self.assertEqual(state.pos, [3.5, 62, 0.5])
+        self.assertEqual(world.blocks[(1, 63, 0)], "stone")
+        self.assertEqual(world.blocks[(2, 62, 0)], "stone")
+        self.assertEqual(list(recorded_mine_waypoints(state))[-1],
+                         [(0.5, 64.0, 0.5), (1.5, 64.0, 0.5), (2.5, 63.0, 0.5), (3.5, 62.0, 0.5)])
+
+    def test_early_dry_landing_finishes_without_recenter(self):
+        world = DriftWorld(drift={63: {"pos": [1.49, 63.8, 0.5], "on_ground": False}})
+        ex, state = world.session()
+        landings = []
+        with patch("mcagent.skills.mining.time") as clock:
+            clock.sleep.side_effect = lambda _: world.st.update(pos=[1.49, 63, 0.5], on_ground=True)
+            steps = drive(mine_step(ex, state, (1, 63, 0), plug_caves=False, after_step=landings.append), ex)
+        self.assertEqual([s["op"] for s in steps], ["dig"] * 3)
+        self.assertEqual(landings[0]["pos"], [1.49, 63, 0.5])
+
+    def test_landing_requires_fresh_floor_and_clearance(self):
+        for changed, block in (((1, 62, 0), "air"), ((1, 65, 0), "gravel")):
+            with self.subTest(changed=changed):
+                world = DriftWorld()
+                ex, state = world.session()
+                landings = []
+
+                def flow():
+                    for step in mine_step(ex, state, (1, 63, 0), plug_caves=False, after_step=landings.append):
+                        if step["op"] == "move_to":
+                            world.blocks[changed] = block
+                        yield step
+
+                with self.assertRaisesRegex(Replan, r"下阶后.*expected=.*actual=.*on_ground=True.*support=.*clearance="):
+                    drive(flow(), ex)
+                self.assertFalse(landings)
+                self.assertEqual(len(world.moves), 1)
+
+    def test_one_recenter_budget_includes_the_landing_correction(self):
+        world = DriftWorld(drift={65: {"pos": [-0.01, 65, 0.5]}})
+        move = world.move_to
+
+        def still_above(*args, pos, **kwargs):
+            result = move(*args, pos=pos, **kwargs)
+            if pos[0] == 1.5:
+                world.st.update(pos=[1.5, 64, 0.5], on_ground=False)
+            return result
+
+        world.move_to = still_above
+        ex, state = world.session()
+        with patch("mcagent.skills.mining.time"), self.assertRaisesRegex(Replan, "未确认到达落脚点"):
+            drive(mine_step(ex, state, (1, 63, 0), plug_caves=False), ex)
+        self.assertEqual(len(world.moves), 2)
+
+    def test_smelt_iron_starts_at_the_nearest_safe_bank_then_smelts(self):
+        for bank, status in ((5, {}), (10, {"in_water": False})):
+            with self.subTest(bank=bank):
+                world = WetStartWorld(bank=bank, **status)
+                ex, state = world.session()
+                memo = memo_for(state)
+                memo.set_mine_shaft((1, 64, 8), dimension="overworld", lowest_y=63,
+                                    lowest_pos=(1, 63, 9), heading=(0, 1))
+                with patch("mcagent.skills.iron.time.sleep"):
+                    steps = drive(SmeltIron(count=1), ex, state)
+                self.assertEqual(world.shore_moves, [([bank + 0.5, 64, 0.5], 1, 10)])
+                self.assertEqual(steps[0]["op"], "move_to")
+                self.assertEqual(next(s["pos"] for s in steps if s["op"] == "dig"), [bank + 1, 63, 0])
+                self.assertEqual(tuple(memo.get_mine_shaft(dimension="overworld")["entry"]), (bank, 64, 0))
+                self.assertEqual(state.count("iron_ingot"), 1)
+
+    def test_failed_shore_move_does_not_retry_or_dig(self):
+        for outcome in ("path_not_found", "still_wet", "unsupported_stop"):
+            with self.subTest(outcome=outcome):
+                world = WetStartWorld(outcome=outcome)
+                ex, state = world.session()
+                with self.assertRaises(EnvBlocked) as caught:
+                    drive(SmeltIron(count=1), ex, state)
+                self.assertEqual((caught.exception.missing_predicate, caught.exception.wake_on),
+                                 ("dry_ground", "chunk_moved"))
+                self.assertEqual(len(world.shore_moves), 1)
+                self.assertEqual(ex.acts, ["move_to"])
+
+    def test_reflood_does_not_send_a_second_shore_move(self):
+        world = WetStartWorld()
+        world.blocks[(7, 63, 0)] = "stone"
+        find = world.find_blocks
+
+        def reflood_at_first_landing(types=None, radius=16, limit=20):
+            if tuple(types or ()) == IRON_ORES and radius == 8:
+                world.st.update(in_water=True)
+            return find(types=types, radius=radius, limit=limit)
+
+        world.find_blocks = reflood_at_first_landing
+        ex, state = world.session()
+        with self.assertRaises(EnvBlocked) as caught:
+            drive(SmeltIron(count=1), ex, state)
+        self.assertEqual(caught.exception.missing_predicate, "dry_ground")
+        self.assertEqual(len(world.shore_moves), 1)
+        self.assertEqual(state.pos, [6.5, 63.0, 0.5])
+
+    def test_no_safe_bank_or_lava_blocks_without_moving(self):
+        for status in ({"bank": 13}, {"in_lava": True, "velocity": [0.5, 0, 0]}):
+            with self.subTest(status=status):
+                world = WetStartWorld(**status)
+                ex, state = world.session()
+                with self.assertRaises(EnvBlocked) as caught:
+                    drive(SmeltIron(count=1), ex, state)
+                self.assertEqual(caught.exception.missing_predicate, "dry_ground")
+                self.assertFalse(ex.acts)
+                if status.get("in_lava"):
+                    self.assertNotIn("stop", [op for op, _ in world.calls])
+                    self.assertNotIn(12, [args["radius"] for op, args in world.calls if op == "find_blocks"])
+
+    def test_interrupted_shore_move_stays_a_safety_replan(self):
+        world = WetStartWorld(outcome="interrupted")
+        ex, state = world.session()
+        with self.assertRaisesRegex(Replan, "interrupted") as caught:
+            drive(SmeltIron(count=1), ex, state)
+        self.assertNotIsInstance(caught.exception, EnvBlocked)
+        self.assertEqual(ex.acts, ["move_to"])

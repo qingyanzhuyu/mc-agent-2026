@@ -613,7 +613,8 @@ class SmeltIronTests(unittest.TestCase):
                     world.st["pos"] = [1.5, 65, 0.5]
                 else:
                     world.items.pop("stone_pickaxe")
-                with self.assertRaisesRegex(Replan, "保留支撑|探矿工具"):
+                reason = {"support": "保留支撑", "position": "站位变化", "tool": "探矿工具"}[change]
+                with self.assertRaisesRegex(Replan, reason):
                     drive(skill, ex, state)
                 self.assertEqual(world.blocks[(1, 64, 0)], "stone")
                 self.assertEqual(sum(op == "dig" for op, _ in world.calls), 1)
