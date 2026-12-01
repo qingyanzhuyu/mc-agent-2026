@@ -17,9 +17,9 @@ from mcagent.skills import base as skill_base
 from mcagent.skills.iron import SmeltIron, reset_iron_memo
 from mcagent.skills.iron_gear import CraftIronGear
 from mcagent.skills.iron_lava import FillLavaBucket
-from mcagent.skills.mine_return import MINE_TRAILS
+from mcagent.skills.mine_return import MINE_TRAILS, record_mine_trail
 from mcagent.skills.mine_shaft import column_has_water, horizontal_step, safe_horizontal_cell
-from mcagent.skills.mining import MineStepUnsafe, mine_step, safe_mine_column
+from mcagent.skills.mining import MineStepUnsafe, MiningToolUnavailable, mine_step, safe_mine_column
 from mcagent.skills.scripted_world import ScriptedWorld
 from mcagent.skills.testing import GridWorld, drive
 from mcagent.skills.world_memo import memo_for
@@ -107,6 +107,72 @@ class ProspectingWorld(IronWorld):
         result["blocks"] = [b for b in result["blocks"]
                             if self.exposed_after.get(tuple(b["pos"])) not in self.blocks]
         return result
+
+
+class ProspectPickWorld(ProspectingWorld):
+    def __init__(self, supplies, *, y=40, table=False, break_fault=None):
+        side = (0, y, 1)
+        blocks = {(1, by, 0): "stone" for by in range(y - 2, y + 2)}
+        blocks.update({(0, y - 1, 0): "stone", (0, y - 1, 1): "stone",
+                       (-1, y, 0): "stone", (2, y - 2, 0): "stone",
+                       (2, y - 1, 0): "iron_ore", (2, y, 0): "stone"})
+        if y < 56:
+            blocks[(0, y + 3, 0)] = "stone"
+        if table:
+            blocks[side] = "crafting_table"
+        super().__init__(items={"stone_pickaxe": 1, "furnace": 1, "coal": 1, "blackstone": 3,
+                               **supplies},
+                         blocks=blocks, exposed_after={(2, y - 1, 0): (1, y - 1, 0)},
+                         views=[view(), view(output=1), view()])
+        self.st["pos"][1] = float(y)
+        self.first_cut = (1, y + 1, 0)
+        self.side = side
+        self.break_fault = break_fault
+        self.held = "stone_pickaxe"
+        self.dug_with = {}
+
+    def inventory(self, timeout=10):
+        return {**super().inventory(timeout), "held": {"name": self.held} if self.held else None}
+
+    def equip(self, item, slot="hand", *, stop_on=None):
+        result = super().equip(item, slot, stop_on=stop_on)
+        self.held = item
+        return result
+
+    def dig(self, pos, collect=True, *, stop_on=None):
+        cell = tuple(pos)
+        self.dug_with[cell] = self.held
+        result = super().dig(pos, collect=collect, stop_on=stop_on)
+        result["tool"] = self.held
+        if cell == self.first_cut:
+            self.items["stone_pickaxe"] -= 1
+            if not self.items["stone_pickaxe"]:
+                self.held = None
+            if self.break_fault == "warning":
+                result["warning"] = "injected wrong-tier warning"
+            if self.break_fault == "wet":
+                self.st["in_water"] = True
+            if self.break_fault == "lava":
+                self.st["in_lava"] = True
+        return result
+
+    def craft(self, item, count=1, *, stop_on=None):
+        if item not in ("stick", "crafting_table", "stone_pickaxe"):
+            return super().craft(item, count, stop_on=stop_on)
+        materials, gained = {
+            "stick": ({"oak_planks": 2}, 4),
+            "crafting_table": ({"oak_planks": 4}, 1),
+            "stone_pickaxe": ({"blackstone": 3, "stick": 2}, 1),
+        }[item]
+        self.calls.append(("craft", {"item": item, "count": count}))
+        if item == "stone_pickaxe" and self.blocks.get(self.side) != "crafting_table":
+            raise ApiError("need_crafting_table", "no table at the scripted worksite")
+        if any(self.items.get(name, 0) < n * count for name, n in materials.items()):
+            raise ApiError("missing_ingredients", item)
+        for name, n in materials.items():
+            self.items[name] -= n * count
+        self.items[item] = self.items.get(item, 0) + gained * count
+        return {"crafted": item, "gained": gained * count}
 
 
 class MineObservationTests(unittest.TestCase):
@@ -401,6 +467,95 @@ class SmeltIronTests(unittest.TestCase):
         self.assertEqual(state.count("iron_ingot"), 1)
         self.assertEqual(SmeltIron().verify_done(state, {}), "")
         self.assertTrue(any(step["op"] == "window_act" for step in steps))
+
+    def test_prospect_replaces_broken_pick_on_site_and_reclaims_its_table(self):
+        for supplies, recipes in (
+            ({"stick": 2, "crafting_table": 1}, ["stone_pickaxe"]),
+            ({"oak_log": 2}, ["oak_planks", "oak_planks", "crafting_table", "stick", "stone_pickaxe"]),
+        ):
+            with self.subTest(supplies=supplies):
+                world = ProspectPickWorld({**supplies, "stone_axe": 1})
+                ex, state = world.session()
+                memo_for(state).set_spawn((0, 64, 0))
+                steps = drive(SmeltIron(count=1, async_lease=False), ex, state)
+
+                craft = [s for s in steps if s["op"] == "craft"]
+                self.assertEqual([s["item"] for s in craft], recipes)
+                first_cut = next(i for i, s in enumerate(steps) if s.get("pos") == list(world.first_cut))
+                rebuilt = steps.index(craft[-1])
+                next_cut = next(i for i, s in enumerate(steps) if s["op"] == "dig" and s.get("pos") == [1, 40, 0])
+                self.assertLess(first_cut, rebuilt)
+                self.assertLess(rebuilt, next_cut)
+                self.assertNotIn("move_to", [s["op"] for s in steps[first_cut:next_cut]])
+                self.assertEqual(world.dug_with[(1, 40, 0)], "stone_pickaxe")
+                self.assertEqual(world.dug_with[world.side], "stone_axe")
+                self.assertNotIn(world.side, world.blocks)
+                self.assertEqual(state.count("crafting_table"), 1)
+                self.assertEqual(state.count("iron_ingot"), 1)
+
+    def test_reuses_existing_table_without_dismantling_it(self):
+        world = ProspectPickWorld({"oak_planks": 2, "stone_axe": 1}, table=True)
+        steps, _, state = self.run_skill(world, count=1)
+        self.assertEqual([s["item"] for s in steps if s["op"] == "craft"], ["stick", "stone_pickaxe"])
+        self.assertEqual(world.blocks[world.side], "crafting_table")
+        self.assertEqual(world.dug_with[(1, 40, 0)], "stone_pickaxe")
+        self.assertEqual(state.count("iron_ingot"), 1)
+
+    def test_prospect_does_not_craft_when_wood_is_missing_or_stance_unsafe_or_dig_warned(self):
+        for fault in ("no_wood", "wet", "lava", "no_spot", "warning"):
+            with self.subTest(fault=fault):
+                supplies = {"crafting_table": 1}
+                if fault != "no_wood":
+                    supplies["stick"] = 2
+                world = ProspectPickWorld(supplies, break_fault=fault)
+                if fault == "no_spot":
+                    # Only the miner's return stair has an exposed head cell with support.
+                    world.blocks[world.side] = "stone"
+                    world.blocks[(0, 41, 1)] = "stone"
+                with self.assertRaisesRegex(MiningToolUnavailable, "探矿工具告警或已无所需镐"):
+                    self.run_skill(world, count=1)
+                self.assertEqual(world.dug_with, {world.first_cut: "stone_pickaxe"})
+                self.assertFalse(any(op in ("craft", "place", "move_to") for op, _ in world.calls))
+
+    def test_prospect_does_not_put_a_table_on_a_recorded_return_turn(self):
+        world = ProspectPickWorld({"crafting_table": 1, "stick": 2})
+        ex, state = world.session()
+        record_mine_trail(state, [(-1.5, 42, 1.5), (-0.5, 41, 1.5), (0.5, 40, 1.5), state.pos],
+                          scope=state.world_scope())
+        with self.assertRaises(MiningToolUnavailable):
+            drive(SmeltIron(count=1, async_lease=False), ex, state)
+        self.assertEqual(world.dug_with, {world.first_cut: "stone_pickaxe"})
+        self.assertNotIn(world.side, world.blocks)
+        self.assertFalse(any(op in ("craft", "place") for op, _ in world.calls))
+
+    def test_prospect_does_not_dig_replaced_table_block_after_axe_equip(self):
+        world = ProspectPickWorld({"crafting_table": 1, "stick": 2, "stone_axe": 1})
+        equip = world.equip
+
+        def replace_table(item, *args, **kwargs):
+            result = equip(item, *args, **kwargs)
+            if item == "stone_axe":
+                world.blocks[world.side] = "stone"
+            return result
+
+        world.equip = replace_table
+        ex, state = world.session()
+        memo_for(state).set_spawn((0, 64, 0))
+        drive(SmeltIron(count=1, async_lease=False), ex, state)
+        self.assertEqual(world.blocks[world.side], "stone")
+        self.assertNotIn(world.side, world.dug_with)
+        self.assertEqual(state.count("iron_ingot"), 1)
+
+    def test_prospect_prepares_at_most_one_spare_at_a_surface_table(self):
+        for initial_picks in (1, 2):
+            with self.subTest(initial_picks=initial_picks):
+                world = ProspectPickWorld({"stick": 2, "stone_pickaxe": initial_picks}, y=105, table=True)
+                steps, _, state = self.run_skill(world, count=1)
+                first_cut = next(i for i, s in enumerate(steps) if s.get("pos") == list(world.first_cut))
+                self.assertEqual([s["item"] for s in steps[:first_cut] if s["op"] == "craft"],
+                                 ["stone_pickaxe"] if initial_picks == 1 else [])
+                self.assertFalse(any(s["op"] == "craft" for s in steps[first_cut:]))
+                self.assertEqual(state.count("stone_pickaxe"), 1)
 
     def test_prospecting_has_total_descent_budget_and_keeps_support(self):
         start_y = 16

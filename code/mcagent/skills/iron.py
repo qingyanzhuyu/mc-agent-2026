@@ -27,7 +27,7 @@ from .mine_shaft import (
 )
 from .mining import (
     SOLID_SUPPORT, MineStepUnsafe, MiningToolUnavailable, mine_step, prepare_mining_pick,
-    safe_mine_column, under_feet,
+    safe_mine_column, try_craft_spare_stone_pick, under_feet,
 )
 from .nav import NavRouteBlocked, escape_water_to_dry_shore, move_segmented, overlaps_player_aabb
 from .observations import completed_advancements
@@ -733,6 +733,8 @@ class SmeltIron(Skill):
                 )
 
         _check_blocked_chunk(start_chunk)
+        if state.count("stone_pickaxe") == 1 and best_pickaxe(state) == "stone_pickaxe":
+            yield from try_craft_spare_stone_pick(ex, state, surface_spare=True)
 
         memo = memo_for(state)
         existing_shaft = memo.get_mine_shaft(dimension=dim)
@@ -868,7 +870,9 @@ class SmeltIron(Skill):
                     break
                 visited.add((pos[0], pos[2]))
                 try:
-                    dest, observation = yield from mine_step(ex, state, pos, after_step=observe_step)
+                    dest, observation = yield from mine_step(
+                        ex, state, pos, after_step=observe_step, spare_pick_reserved=visited,
+                    )
                 except MineStepUnsafe as err:
                     if err.stage == "stance" and stance_retries < 4:
                         visited.discard((pos[0], pos[2]))

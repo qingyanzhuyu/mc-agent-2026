@@ -10,6 +10,7 @@ from mcagent.loop import reset_world_memo
 from mcagent.runtime import Replan
 from mcagent.skills import make
 from mcagent.skills.base import _COOLDOWN
+from mcagent.skills.mining import MiningToolUnavailable, mine_step
 from mcagent.skills.testing import drive
 from tests.test_loop_soak import RichGridWorld
 
@@ -59,6 +60,24 @@ class MiningToolsTests(unittest.TestCase):
     def tearDown(self):
         reset_world_memo()
         _COOLDOWN.clear()
+
+    def test_stair_iron_pick_break_does_not_trigger_stone_replacement(self):
+        def break_iron(world, _receipt):
+            world.items.pop("iron_pickaxe")
+            world.held = None
+
+        world = ToolChangeWorld(
+            blocks={(1, 65, 0): "stone", (1, 64, 0): "stone", (1, 62, 0): "stone",
+                    (0, 63, 0): "stone", (0, 64, 1): "crafting_table"},
+            items={"iron_pickaxe": 1, "cobblestone": 3, "stick": 2},
+            after_dig=break_iron,
+        )
+        ex, state = world.session()
+        with self.assertRaises(MiningToolUnavailable):
+            drive(mine_step(ex, state, (1, 63, 0), plug_caves=False, spare_pick_reserved=()), ex)
+        self.assertEqual(world.dig_tools, ["iron_pickaxe"])
+        self.assertEqual(world.blocks[(1, 64, 0)], "stone")
+        self.assertFalse(any(op == "craft" for op, _ in world.calls))
 
     def test_tool_lost_after_soil_dig_stops_before_next_stair_action(self):
         world = ToolChangeWorld(
