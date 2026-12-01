@@ -18,6 +18,7 @@ from weakref import WeakKeyDictionary
 from ..client import ApiError
 from ..runtime import EnvBlocked, Executor, Replan, State
 from .base import failure, rec
+from .camp_plan import is_protected_cell
 from .items import (
     AIR,
     NAV_FAIL_CODES,
@@ -51,6 +52,10 @@ _SOFT_HAND_DIG: frozenset[str] = frozenset({
 })
 _VALID_TABLE_SUPPORTS = SOLID_SUPPORT | _SOFT_HAND_DIG | frozenset((*_PLANK_INPUTS, *PLACEABLE_BLOCKS, *ALL_LOG_BLOCKS))
 _TABLE_OPEN_CELLS = AIR | PASSABLE_COVER
+# No-drop blocks cheap enough to break without a pick. Exclude cobble and other
+# typical seals, ores and deep rock; this is one recess, not a mining route.
+_TABLE_RECESS_ROCK = frozenset({"stone", "andesite", "diorite", "granite", "tuff"})
+_TABLE_RECESS_BACKING = SOLID_SUPPORT | {"bedrock"}
 _UNSAFE_CLIMB: frozenset[str] = frozenset({
     "bedrock", "obsidian", "crying_obsidian", "crafting_table", "chest", "furnace",
 })
@@ -902,6 +907,63 @@ def prepare_crafting_table_spot(
         if overlaps_player_aabb(cur, pos) or _probe_name(ex, pos) not in AIR:
             return None
     return pos
+
+
+def carve_crafting_table_recess(
+    ex: Executor, state: State, st: dict, *, check_safety: Callable[[], None],
+) -> Generator[dict, None, Optional[list[int]]]:
+    """Open one backed side cell, leaving the standing floor and staircase intact."""
+    origin = st.get("pos") or state.pos
+    stance = block_cell(origin)
+    x, y, z = stance
+    dim, *_ = scope = state.world_scope()
+    memo = memo_for(state)
+
+    def backing_is_solid(blocks: dict, cells: tuple[Cell, ...]) -> bool:
+        for cell in cells:
+            block = blocks.get(cell, {})
+            if (bare(block.get("name")) not in _TABLE_RECESS_BACKING
+                    or str((block.get("properties") or {}).get("waterlogged")).lower() == "true"):
+                return False
+        return True
+
+    def checked_stance() -> dict:
+        check_safety()
+        now = state.snapshot()
+        if state.world_scope() != scope or block_cell(now.get("pos")) != stance:
+            raise Replan("工作台凹位开挖期间站位变化")
+        return now
+
+    for dx, dz in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+        cell = (x + dx, y, z + dz)
+        if overlaps_player_aabb(origin, cell) or is_protected_cell(cell) or memo.is_blocked(cell, dimension=dim):
+            continue
+        # All faces except the player's dry cell must stay closed and provide a solid floor.
+        sides = tuple((cell[0] + ox, y + oy, cell[2] + oz)
+                      for ox, oy, oz in _BLOCK_FACES if (ox, oy, oz) != (-dx, 0, -dz))
+        probe = (cell, *sides)
+        blocks = get_cached_blocks(ex, probe, state=state, dimension=dim, force=True)
+        block = blocks.get(cell, {})
+        if (bare(block.get("name")) not in _TABLE_RECESS_ROCK or block.get("diggable") is False
+                or not backing_is_solid(blocks, sides)):
+            continue
+        now = checked_stance()
+        if (overlaps_player_aabb(now["pos"], cell)
+                or not can_reach_block(ex, now, cell, reach=DIG_EYE_REACH, cache=blocks)):
+            continue
+        pos = list(cell)
+        dug = ex.dig(pos, collect=False, stop_on=("hurt", "death"))
+        yield rec("dig", dug, pos=pos, reason="carve_crafting_table_recess")
+        if cause := dug.get("interrupted_by"):
+            raise Replan(f"工作台凹位开挖中断：{cause}")
+        now = checked_stance()
+        blocks = get_cached_blocks(ex, probe, state=state, dimension=dim, force=True)
+        if (bare(blocks.get(cell, {}).get("name")) in AIR and backing_is_solid(blocks, sides)
+                and not overlaps_player_aabb(now["pos"], cell)
+                and can_reach_block(ex, now, cell, reach=STATION_EYE_REACH, cache=blocks)):
+            return pos
+        return None
+    return None
 
 
 def _place_local_crafting_table(

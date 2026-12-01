@@ -55,6 +55,7 @@ from .goals import (
 from .reserve import ReservationBook, bind_reservation_book
 from .subgoals import item_available, tool_ready
 from .starter_skills import (
+    CRAFT_TABLE_WORKSITE,
     PROTECTED_ZONES, can_afford_gear, eat_threat_reason, has_known_table, total_cobble, total_logs, total_planks,
     same_scout_recovery_area,
 )
@@ -360,6 +361,11 @@ class _EnvironmentBlock:
         pos = status.get("pos")
         if not isinstance(pos, (list, tuple)) or len(pos) != 3:
             return None
+        if error.wake_on == "cell_inventory_or_night_changed":
+            if not all(isinstance(n, (int, float)) and math.isfinite(n) for n in pos):
+                return None
+            return (state.world_scope(), tuple(map(math.floor, pos)), _inv_fingerprint(state.inventory),
+                    is_night_shelter_window(status))
         if error.wake_on in ("cell_or_inventory_changed", "pit_exit_or_inventory_changed"):
             if not all(isinstance(n, (int, float)) and math.isfinite(n) for n in pos):
                 return None
@@ -640,7 +646,15 @@ class RulePlanner:
 
     def record_environment_block(self, skill: Skill, error: EnvBlocked, state: State) -> None:
         self._extract_pos(state)
-        self._environment_blocks[skill.goal] = _EnvironmentBlock(error, _EnvironmentBlock.observe(error, state))
+        observed = _EnvironmentBlock.observe(error, state)
+        if skill.name == "craft_gear" and error.missing_predicate == CRAFT_TABLE_WORKSITE:
+            # Different recipes cannot change the same missing 3×3 worksite.
+            cls = type(skill)
+            for item in cls.params["item"].choices:
+                if item != "stick":
+                    self._environment_blocks[cls.goal.format(item=item)] = _EnvironmentBlock(error, observed)
+        else:
+            self._environment_blocks[skill.goal] = _EnvironmentBlock(error, observed)
         if skill.name == "gather_wood" and error.missing_predicate in ("mine_exit_route", "mine_exit_pickaxe"):
             if (site := _WoodStockSite.observe(state)) is not None:
                 self._wood_mine_block = site

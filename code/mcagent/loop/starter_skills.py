@@ -28,7 +28,7 @@ from ..skills.items import (
     is_safe_solid_floor, pick_placeable, total_placeable,
 )
 from ..skills.mine_return import (
-    has_return_mine_trail, invalidate_mine_trails, is_underground_in_mine,
+    carve_crafting_table_recess, has_return_mine_trail, invalidate_mine_trails, is_underground_in_mine,
     prepare_crafting_table_spot, record_mine_trail, return_to_surface_from_mine,
 )
 from ..skills.mining import MiningToolUnavailable, prepare_mining_pick
@@ -509,6 +509,7 @@ def _planks_for_log(log_name: str) -> str:
 _GEAR_NEEDS: dict[str, tuple[int, int, int]] = {
     "wooden_pickaxe": (3, 2, 0), "stone_pickaxe": (0, 2, 3), "stone_sword": (0, 1, 2), "furnace": (0, 0, 8),
 }
+CRAFT_TABLE_WORKSITE = "crafting_table_worksite"
 
 
 def can_afford_gear(state: "State", item: str, *, assume_no_table: bool = True) -> bool:
@@ -2569,8 +2570,15 @@ class CraftGear(Skill):
                 if night_starter:
                     _check_night_starter(state, st)
                 placed_pos = yield from prepare_crafting_table_spot(ex, state, st)
+                if placed_pos is None and night_starter:
+                    placed_pos = yield from carve_crafting_table_recess(ex, state, st, check_safety=check_local)
                 if placed_pos is None:
-                    raise Replan("附近没有可放置工作台的空位")
+                    raise EnvBlocked(
+                        "当前站位没有可达工作台或可安全放台的空位",
+                        missing_predicate=CRAFT_TABLE_WORKSITE,
+                        searched_volume="眼前工作台、相邻脚格与头格、夜间可封闭侧壁",
+                        wake_on="cell_inventory_or_night_changed",
+                    )
                 if check_safety is not None:
                     check_safety()
                 placed = ex.place("crafting_table", pos=placed_pos)
