@@ -27,6 +27,7 @@ from ..skills.combat_eval import (
 from ..skills.items import bare, is_safe_solid_floor
 from ..skills.mine_return import observe_mine_exit_recovery
 from ..skills.ore_ledger import ores_for_dimension, record_ore_observations
+from ..skills.shelter_work import clear_shelter_mining_safety_pause
 from ..skills.world_memo import SIGN_BLOCKS, STRUCTURE_FINGERPRINTS, entity_landmark_tags, memo_for, structure_tags_for
 from .auditor import SoakObserver
 from .goals import GOAL_MAP, GoalSpec, is_goal_achieved, normalize_goal_ids
@@ -345,6 +346,7 @@ class MainLoop:
         try:
             # API v1.3.21 §§2,7: the client enforces 31s from the acknowledged disconnect.
             self.client.disconnect()
+            clear_shelter_mining_safety_pause(self.state)
             self.client.ensure_connected(min_interval_s=31.0)
             self.state.set_status(self.client.wait_ready(timeout=60))
             self._relog_escape_failure = None
@@ -1095,6 +1097,7 @@ class MainLoop:
         self._seen_deaths_len = deaths_len
         self._pending_session_recovery = None
         if not pending.death_confirmed:
+            clear_shelter_mining_safety_pause(self.state)
             self.log(f"[loop] 会话恢复就绪 ({recovery_ms:.0f}ms) pos={self.state.pos}")
             return False
 

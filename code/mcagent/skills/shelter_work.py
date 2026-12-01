@@ -3,7 +3,8 @@ from __future__ import annotations
 
 from time import monotonic
 
-from ..runtime import EnvBlocked, Replan
+from ..cardhit import card_hit
+from ..runtime import EnvBlocked, Replan, Safety
 from .base import Skill, failure, rec
 from .camp_plan import is_protected_cell, record_protected_cell
 from .field import place_block
@@ -11,7 +12,8 @@ from .furnace_lease import best_fuel_for, collect_leased, lease_book_for, load_a
 from .items import AIR, STONE_OR_BETTER_PICKS, bare, best_pickaxe
 from .night_shelter import (
     _HARD_DIG_BLOCKS, _SOFT_DIG_BLOCKS, _can_dig_cell, _is_solid_stable,
-    safe_for_shelter_work, shelter_at_stance,
+    is_night_shelter_window, safe_for_shelter_work, shelter_at_stance, shelter_hazard,
+    shelter_work_blocker, should_open_shelter,
 )
 from .registry import register
 from .sightline import DIG_EYE_REACH, STATION_EYE_REACH, block_cell, can_reach_block, eye_to_block_dist
@@ -69,6 +71,24 @@ def shelter_mining_suspended(info):
     return bool(info and not info.get("opening") and "soft_budget_probe_at" in info)
 
 
+def _mining_site(state, info):
+    return state.world_scope(), block_cell(info["pos"]), tuple(map(tuple, _seal_cells(info))), info.get("entered_at")
+
+
+def shelter_mining_safety_pause(state, info):
+    pause = info.get("mining_safety_pause")
+    if pause and not info.get("opening") and info.get("cap") and pause[0] == _mining_site(state, info):
+        return pause
+    return None
+
+
+def clear_shelter_mining_safety_pause(state, info=None):
+    if info is None:
+        info = state.get_sealed_shelter()
+    if info and info.pop("mining_safety_pause", None) is not None:
+        state.set_sealed_shelter(info)
+
+
 def shelter_work_candidates(state, info, *, now=None):
     """Inventory prerequisite and priority shared by the waiting skill and the planner."""
     from ..loop.starter_skills import can_afford_gear, total_cobble
@@ -103,9 +123,9 @@ def shelter_work_candidates(state, info, *, now=None):
     entered_at = info.get("entered_at")
     if entered_at is not None and (monotonic() if now is None else now) - entered_at < 25.0:
         return
-    if not info.get("mining_exhausted") and not shelter_mining_suspended(info) and (
-        pick in STONE_OR_BETTER_PICKS or (pick == "wooden_pickaxe" and total_cobble(state) < 16)
-    ):
+    if (not info.get("mining_exhausted") and not shelter_mining_suspended(info)
+            and not shelter_mining_safety_pause(state, info)
+            and (pick in STONE_OR_BETTER_PICKS or (pick == "wooden_pickaxe" and total_cobble(state) < 16))):
         yield "mine_stone", {"count": 12}
 
 
@@ -124,14 +144,36 @@ def shelter_seals_intact(ex, state, info):
     return all(_is_solid_stable(blocks.get(p)) for p in seals)
 
 
-def require_shelter_worksite(ex, state):
+def require_shelter_worksite(ex, state, *, mining_site=None):
     st = state.refresh_status(ex.client, max_age_s=0)
     info = shelter_at_stance(state, st)
-    if (not info or not info.get("cap") or info.get("kind") == "surface_box"
-            or not safe_for_shelter_work(state, st)):
-        raise Replan("避难所不适合继续就地作业")
+    if not info or not info.get("cap") or info.get("kind") == "surface_box":
+        raise Replan("未确认仍位于封口作业站位")
+    if info.get("opening"):
+        raise Replan("避难所已开始打开出口，停止室内作业")
+    if mining_site is not None and _mining_site(state, info) != mining_site:
+        raise Replan("已离开原封口采石站位")
+    if should_open_shelter(state, st) or not is_night_shelter_window(st):
+        if shelter_hazard(state, st):
+            raise Replan("避难所出现需立即撤离的险情")
+        raise Replan("避难所已到黎明出洞时段")
+    blocker = shelter_work_blocker(state, st)
+    if blocker and mining_site is None:
+        raise Replan(f"避难所不适合继续就地作业：{blocker}")
     if not shelter_seals_intact(ex, state, info):
         raise Replan("未能确认避难所封口完好，暂停室内作业")
+    if blocker:
+        site = f"{info['dim']}:{mining_site[1]} seal={mining_site[2]}"
+        # Don't turn an urgent Safety evacuation into an in-place mining wait.
+        if any(h["severity"] == "urgent" and h["kind"] in ("flee", "void_risk")
+               for h in Safety(state.config).hazards(state)):
+            raise Replan(f"洞内采石需立即撤离：{blocker} {site}")
+        info["mining_safety_pause"] = (mining_site, blocker)
+        state.set_sealed_shelter(info)
+        card_hit("C-249", f"暂停洞内采石 {blocker} {site}")
+        raise Replan(f"洞内采石安全复查失败，暂挂：{blocker} {site}")
+    if mining_site is not None and shelter_mining_safety_pause(state, info):
+        raise Replan("洞内采石仍在等待安全状态稳定")
     return st, info
 
 
@@ -279,6 +321,11 @@ def mine_in_shelter(ex, state, count, *, prepare_pick, check_pick):
     """Expand the side cavity from the original stance; never dig the seal or floor underfoot."""
     from ..loop.starter_skills import total_cobble
 
+    info = state.get_sealed_shelter()
+    if not info or not info.get("cap") or not info.get("pos"):
+        raise Replan("未确认原封口采石站位")
+    mining_site = _mining_site(state, info)
+
     state.refresh_inventory(ex.client)
     before_cobble = total_cobble(state)
     before_drops = {item: state.count(item) for item in MINING_DROPS}
@@ -293,7 +340,7 @@ def mine_in_shelter(ex, state, count, *, prepare_pick, check_pick):
     for index in range(count + 1):
         if index == count and gained_material():
             return
-        st, info = require_shelter_worksite(ex, state)
+        st, info = require_shelter_worksite(ex, state, mining_site=mining_site)
         if shelter_mining_suspended(info):
             raise _soft_budget_blocked()
         pick = best_pickaxe(state)
@@ -319,7 +366,7 @@ def mine_in_shelter(ex, state, count, *, prepare_pick, check_pick):
         cell, needs_pick = target
         if needs_pick:
             yield from prepare_pick(ex, state)
-            st, info = require_shelter_worksite(ex, state)
+            st, info = require_shelter_worksite(ex, state, mining_site=mining_site)
             if not can_reach_block(ex, st, cell, reach=DIG_EYE_REACH):
                 raise Replan("洞内采矿站位已经变化")
         result = yield from _dig_face(ex, state, info, cell, collect=needs_pick, needs_pick=needs_pick)

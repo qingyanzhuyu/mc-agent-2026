@@ -8,7 +8,7 @@ from typing import Any
 from unittest.mock import Mock, patch
 
 from mcagent.client import ApiError
-from mcagent.loop.engine import _roadside_structure_blocks
+from mcagent.loop.engine import MainLoop, _roadside_structure_blocks
 from mcagent.loop.policy import CampaignPlanner, RulePlanner
 from mcagent.runtime import EnvBlocked, Executor, Replan, RuntimeConfig, Safety, State, _EarlyMoveStall
 from mcagent.skills import REGISTRY, contract_errors
@@ -510,6 +510,139 @@ class NightShelterSkillTests(unittest.TestCase):
         state.set_inventory({"items": [{"name": "stone_pickaxe", "count": 1}]})
         state.set_status({**state.snapshot(), "pos": new_pos})
         state.set_sealed_shelter({"pos": new_pos, "dim": "overworld", "cap": (0, 66, 4)})
+        self.assertEqual(planner.choose(state).skill.name, "mine_stone")
+
+    def _pause_mining_after_first_cut(self, world, ex, state):
+        mine = RulePlanner().choose(state).skill
+        self.assertEqual(mine.name, "mine_stone")
+        dig = world.dig
+
+        def dig_then_lose_health(pos, collect=True, *, stop_on=None):
+            result = dig(pos, collect=collect, stop_on=stop_on)
+            world.st["health"] = 13
+            return result
+
+        start = len(ex.acts)
+        with patch.object(world, "dig", side_effect=dig_then_lose_health):
+            with self.assertRaisesRegex(Replan, "health"):
+                drive(mine, ex, state)
+        self.assertEqual(ex.acts[start:].count("dig"), 1)
+        return mine
+
+    def test_shelter_mining_waits_for_consecutive_fresh_safe_samples(self) -> None:
+        world, ex, state = self._sealed_work_face("stone", "coal_ore")
+        planner = RulePlanner()
+        mine = self._pause_mining_after_first_cut(world, ex, state)
+        with patch("mcagent.skills.base.time.time", return_value=100.0):
+            mine.mark_failed(cooldown_s=10)
+        with patch("mcagent.skills.base.time.time", return_value=120.0):
+            self.assertFalse(mine.is_cooling())
+            wait = planner.choose(state).skill
+        self.assertIsInstance(wait, NightShelter)
+        cap = (0, 66, 0)
+        with patch("mcagent.skills.night_shelter.time") as clock:
+            clock.monotonic.return_value = 100.0
+            self._assert_waits_sealed(world, ex, state, wait)
+
+            world.st["health"] = 20  # Only a fresh read of the world will find this.
+            for now in (115.0, 118.0):
+                clock.monotonic.return_value = now
+                self._assert_waits_sealed(world, ex, state, wait)
+                self.assertIsInstance(planner.choose(state).skill, NightShelter)
+
+            # A short unsafe state observed between the work checks invalidates the first sample.
+            world.st["health"] = 13
+            state.refresh_status(world, max_age_s=0)
+            clock.monotonic.return_value = 119.0
+            self._assert_waits_sealed(world, ex, state, wait)
+            world.st["health"] = 20
+            clock.monotonic.return_value = 130.0
+            self._assert_waits_sealed(world, ex, state, wait)
+            self.assertIsInstance(planner.choose(state).skill, NightShelter)
+
+            del world.blocks[cap]
+            clock.monotonic.return_value = 145.0
+            self.assertFalse(wait.step(ex, state))
+            self.assertEqual(wait.last["op"], "shelter_wait")
+            world.blocks[cap] = "bedrock"
+            clock.monotonic.return_value = 160.0
+            self._assert_waits_sealed(world, ex, state, wait)
+            self.assertIsInstance(planner.choose(state).skill, NightShelter)
+            self.assertEqual(world.blocks[2, 65, 0], "coal_ore")
+
+            clock.monotonic.return_value = 175.0
+            self.assertEqual(drive(wait, ex, state), [])
+        mine = planner.choose(state).skill
+        self.assertEqual(mine.name, "mine_stone")
+        drive(mine, ex, state)
+        self.assertEqual(state.count("coal"), 3)
+        self.assertEqual(world.blocks[cap], "bedrock")
+
+    def test_shelter_mining_pause_does_not_block_static_work_or_new_shelter(self) -> None:
+        world, ex, state = self._sealed_work_face("stone", "stone")
+        self._pause_mining_after_first_cut(world, ex, state)
+        world.st["health"] = 20
+        state.refresh_status(world, max_age_s=0)
+        world.items.update(stick=2, crafting_table=1, raw_iron=1, furnace=1)
+        state.set_inventory(world.inventory())
+        info = state.get_sealed_shelter()
+        work = list(shelter_work_candidates(state, info))
+        self.assertIn(("craft_gear", {"item": "stone_sword"}), work)
+        self.assertIn(("smelt_shelter_iron", {}), work)
+        self.assertNotIn(("mine_stone", {"count": 12}), work)
+        planner = RulePlanner(min_verified="offline")
+        self.assertEqual(planner.choose(state).skill.name, "craft_gear")
+        del world.items["stick"]
+        state.set_inventory(world.inventory())
+        self.assertEqual(planner.choose(state).skill.name, "smelt_shelter_iron")
+
+        new_pos = [0.5, 64.0, 4.5]
+        state.set_inventory({"items": [{"name": "stone_pickaxe", "count": 1}]})
+        state.set_status({**state.snapshot(), "pos": new_pos})
+        state.set_sealed_shelter({**info, "pos": new_pos, "cap": (0, 66, 4),
+                                  "exit_plan": {"seal_cells": ((0, 66, 4),)}})
+        self.assertEqual(RulePlanner().choose(state).skill.name, "mine_stone")
+
+    def test_shelter_mining_pause_does_not_delay_dawn_or_physical_escape(self) -> None:
+        for emergency in (False, True):
+            with self.subTest(emergency=emergency):
+                world = _ShelterGridWorld(
+                    blocks=_flat_terrain(y3_block="stone"),
+                    items={"stone_pickaxe": 1, "dirt": 4}, tod_seq=[18000],
+                )
+                world.blocks[0, 61, 0] = "dirt"
+                ex, state = world.session()
+                self._drive_to_night_work(NightShelter(), ex, state)
+                self._pause_mining_after_first_cut(world, ex, state)
+                cap = tuple(state.get_sealed_shelter()["cap"])
+                if emergency:
+                    world.st["in_water"] = True
+                else:
+                    world.set_dawn(23600)
+                state.refresh_status(world, max_age_s=0)
+                leave = RulePlanner().choose(state).skill
+                self.assertIsInstance(leave, NightShelter)
+                steps = drive(leave, ex, state)
+                self.assertNotIn("shelter_wait", [step["op"] for step in steps])
+                self.assertNotIn(cap, world.blocks)
+                self.assertIsNone(state.get_sealed_shelter())
+
+    def test_shelter_mining_pause_is_not_inherited_after_reconnect(self) -> None:
+        world, ex, state = self._sealed_work_face("stone", "stone")
+        self._pause_mining_after_first_cut(world, ex, state)
+        world.st["health"] = 20
+        ready = world.status()
+        state.set_status(ready)
+        planner = RulePlanner()
+        self.assertIsInstance(planner.choose(state).skill, NightShelter)
+
+        loop = MainLoop(world, state, ex, CampaignPlanner(), log=lambda *_: None, sleep=lambda _: None)
+        disconnected = ApiError("not_connected", "connection lost")
+        with (
+            patch.object(world, "status", side_effect=[disconnected, ready]),
+            patch.object(world, "ensure_connected", create=True),
+        ):
+            loop._recover_guarded({}, disconnected)
         self.assertEqual(planner.choose(state).skill.name, "mine_stone")
 
     def test_shelter_mining_can_continue_after_budget_reveals_stone(self) -> None:

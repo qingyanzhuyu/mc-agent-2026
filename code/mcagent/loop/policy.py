@@ -34,7 +34,9 @@ from ..skills.night_shelter import (
     _CAP_BLOCK_ORDER,
 )
 from ..skills.recipes import RECIPES
-from ..skills.shelter_work import night_pickaxe_target, shelter_mining_suspended, shelter_work_candidates
+from ..skills.shelter_work import (
+    night_pickaxe_target, shelter_mining_safety_pause, shelter_mining_suspended, shelter_work_candidates,
+)
 from ..skills.sightline import STATION_EYE_REACH, eye_to_block_dist
 from ..skills.survival_camp import _can_sleep_now
 from ..skills.survival_farm import wheat_seed_search_ready
@@ -2039,12 +2041,19 @@ class RulePlanner:
                 return PlanDecision(leave, "rule", "从已记录的避难所出口出坑")
             if shelter_hazard(state, st) and (escape := self._choose_safety_escape(state)) is not None:
                 return escape
-        elif safe_for_shelter_work(state, st):
-            for name, args in shelter_work_candidates(state, info):
-                if (skill := self._try_make(name, args, state)) is not None:
-                    return PlanDecision(skill, "rule", "夜间留在封口避难所就地作业")
-            if shelter_mining_suspended(info) and (wait := self._try_make("night_shelter", {}, state)) is not None:
-                return PlanDecision(wait, "rule", "剥土预算已用尽，封口等待新石面或天亮")
+        else:
+            safe = safe_for_shelter_work(state, st)
+            if safe:
+                for name, args in shelter_work_candidates(state, info):
+                    if (skill := self._try_make(name, args, state)) is not None:
+                        return PlanDecision(skill, "rule", "夜间留在封口避难所就地作业")
+            pause = shelter_mining_safety_pause(state, info)
+            if pause or (safe and shelter_mining_suspended(info)):
+                if (wait := self._try_make("night_shelter", {}, state)) is not None:
+                    if pause:
+                        card_hit("C-249", "派发封口等待，采石须重新确认安全")
+                        return PlanDecision(wait, "rule", f"洞内采石暂挂，等待安全稳定 ({pause[1]})")
+                    return PlanDecision(wait, "rule", "剥土预算已用尽，封口等待新石面或天亮")
         return PlanDecision(None, "idle", "封口避难所内驻留，等待安全作业或天亮")
 
     def _night_surface_guard(self, state: State, st: Mapping[str, Any], reason: str) -> Optional[PlanDecision]:

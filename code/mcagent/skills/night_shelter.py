@@ -19,6 +19,7 @@ import time
 from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Callable, Optional
 
+from ..cardhit import card_hit
 from ..client import ApiError
 from ..runtime import EnvBlocked, Replan
 from . import nav_control
@@ -42,6 +43,7 @@ if TYPE_CHECKING:
 _CARDINAL_DIRS: tuple[tuple[int, int], ...] = ((1, 0), (-1, 0), (0, 1), (0, -1))
 _BOX_FACES = tuple((dx, 0, dz) for dx, dz in _CARDINAL_DIRS) + ((0, -1, 0), (0, 1, 0))
 _WORK_POLL_S = 15.0
+_MINING_SAFE_SAMPLE_GAP_S = 4.0
 _SPAWN_PIT_RADIUS = 2
 _LANDING_RADIUS = 6
 _LANDING_MAX_DESCENT = 8
@@ -342,23 +344,48 @@ def hostile_clear(st: Mapping[str, Any], distance: float) -> bool:
     return dist is not None and dist >= distance
 
 
+def _night_work_blocker(state: "State", st: Mapping[str, Any], *, clear_dist: float, min_hp: float) -> str:
+    if st.get("ready") is False:
+        return "not_ready"
+    if st.get("alive") is False:
+        return "not_alive"
+    if state.in_safe_mode:
+        return "safe_mode"
+    hp = st.get("health", 20.0)
+    if not _is_finite_num(hp) or hp < min_hp:
+        return "health"
+    if not hostile_clear(st, clear_dist):
+        return "hostile_clearance"
+    for field in ("in_water", "submerged", "on_fire", "in_lava", "in_vehicle"):
+        if st.get(field):
+            return field
+    if state.get_recent_hurt(max_age_s=3.0):
+        return "recent_hurt"
+    return ""
+
+
 def safe_for_night_work(
     state: "State", st: Mapping[str, Any], *, clear_dist: float, min_hp: float = 14.0,
 ) -> bool:
-    hp = st.get("health", 20.0)
-    return (
-        st.get("ready") is not False and st.get("alive") is not False and not state.in_safe_mode
-        and _is_finite_num(hp) and hp >= min_hp and hostile_clear(st, clear_dist)
-        and not any(st.get(k) for k in ("in_water", "submerged", "on_fire", "in_lava", "in_vehicle"))
-        and not state.get_recent_hurt(max_age_s=3.0)
-    )
+    return not _night_work_blocker(state, st, clear_dist=clear_dist, min_hp=min_hp)
+
+
+def shelter_work_blocker(state: "State", st: Mapping[str, Any]) -> str:
+    if not is_night_shelter_window(st):
+        return "daylight"
+    hostile = st.get("nearest_hostile")
+    clear_dist = 8.0 if isinstance(hostile, Mapping) and bare(hostile.get("name")) == "creeper" else 5.0
+    reason = _night_work_blocker(state, st, clear_dist=clear_dist, min_hp=14.0)
+    if reason:
+        return reason
+    if not state.is_in_sealed_shelter():
+        # State keeps a separate four-second hurt guard for a sealed shelter.
+        return "recent_hurt" if state.get_recent_hurt(max_age_s=4.0) else "sealed_state"
+    return ""
 
 
 def safe_for_shelter_work(state: "State", st: Mapping[str, Any]) -> bool:
-    hostile = st.get("nearest_hostile")
-    clear_dist = 8.0 if isinstance(hostile, Mapping) and bare(hostile.get("name")) == "creeper" else 5.0
-    return (is_night_shelter_window(st) and state.is_in_sealed_shelter()
-            and safe_for_night_work(state, st, clear_dist=clear_dist))
+    return not shelter_work_blocker(state, st)
 
 
 def shelter_at_stance(state: "State", st: Mapping[str, Any]) -> Optional[dict]:
@@ -1475,29 +1502,11 @@ class NightShelter(Skill):
                 failed.append(side)
         raise self._route_blocked("避难所出口", failed)
 
-    def _wake_for_work(self, ex: "Executor", state: "State", st, info, now: float) -> bool:
-        from .registry import make
-        from .shelter_work import (
-            night_pickaxe_target, observe_shelter_table, refresh_shelter_mining_evidence,
-            shelter_seals_intact, shelter_work_candidates,
-        )
+    @staticmethod
+    def _work_enclosed(ex, state, info) -> bool:
+        from .shelter_work import shelter_seals_intact
 
-        if info["kind"] == "surface_box" or not safe_for_shelter_work(state, st):
-            return False
-        refresh_inventory(ex, state)
-        if (best_pickaxe(state) is None and night_pickaxe_target(state) is None
-                and night_pickaxe_target(state, assume_no_table=False) is not None):
-            info = observe_shelter_table(ex, state, st, info)
-        refresh_shelter_mining_evidence(ex, state, st, info, now=now)
-        if self.work_ready is not None:
-            ready = self.work_ready(state, info, now)
-        else:
-            ready = any(
-                not skill.is_cooling() and not skill.blocked(state) and skill.can_start(state)
-                for name, args in shelter_work_candidates(state, info, now=now)
-                if (skill := make(name, args)) is not None
-            )
-        if not ready or not shelter_seals_intact(ex, state, info):
+        if not shelter_seals_intact(ex, state, info):
             return False
         # /status 的最近敌怪可能是另一个生物。
         try:
@@ -1507,14 +1516,55 @@ class NightShelter(Skill):
                 return False
             raise
 
+    def _wake_for_work(self, ex: "Executor", state: "State", st, info, now: float) -> bool:
+        from .registry import make
+        from .shelter_work import (
+            clear_shelter_mining_safety_pause, night_pickaxe_target, observe_shelter_table,
+            refresh_shelter_mining_evidence, shelter_mining_safety_pause, shelter_work_candidates,
+        )
+
+        if info["kind"] == "surface_box" or not safe_for_shelter_work(state, st):
+            self._mining_safe_sample = None
+            return False
+        refresh_inventory(ex, state)
+        if (best_pickaxe(state) is None and night_pickaxe_target(state) is None
+                and night_pickaxe_target(state, assume_no_table=False) is not None):
+            info = observe_shelter_table(ex, state, st, info)
+        refresh_shelter_mining_evidence(ex, state, st, info, now=now)
+        pause = shelter_mining_safety_pause(state, info)
+        if pause:
+            if not self._work_enclosed(ex, state, info):
+                self._mining_safe_sample = None
+                return False
+            sample = self._mining_safe_sample
+            if sample is None or sample[0] != pause or state.last_hurt_at > sample[1]:
+                self._mining_safe_sample = (pause, now)
+            elif now - sample[1] >= _MINING_SAFE_SAMPLE_GAP_S:
+                clear_shelter_mining_safety_pause(state, info)
+                self._mining_safe_sample = None
+                card_hit("C-249", f"安全稳定后恢复洞内采石 {info['dim']}:{block_cell(info['pos'])}")
+        if self.work_ready is not None:
+            ready = self.work_ready(state, info, now)
+        else:
+            ready = any(
+                not skill.is_cooling() and not skill.blocked(state) and skill.can_start(state)
+                for name, args in shelter_work_candidates(state, info, now=now)
+                if (skill := make(name, args)) is not None
+            )
+        return ready and (bool(pause) or self._work_enclosed(ex, state, info))
+
     def _wait_inside(self, ex: "Executor", state: "State"):
         now = time.monotonic()
         deadline = now + self.args["max_wait_s"]
         next_work_check = now + _WORK_POLL_S
         interval = self.args["poll_interval_s"]
         dawn_deadline: Optional[float] = None
+        self._mining_safe_sample = None
         while True:
-            st = state.refresh_status(ex.client, max_age_s=min(1.0, interval * 0.5))
+            work_due = time.monotonic() >= next_work_check
+            status_at = state.status_at
+            st = state.refresh_status(ex.client, max_age_s=0 if work_due else min(1.0, interval * 0.5))
+            fresh_work_status = work_due and state.status_at > status_at
             if st.get("alive") is False:
                 return "dead"
             info = shelter_at_stance(state, st)
@@ -1523,6 +1573,10 @@ class NightShelter(Skill):
             if shelter_hazard(state, st):
                 return "emergency"
             dawn = not state.in_safe_mode and _dawn_reached(st)
+            if self._mining_safe_sample and (
+                dawn or not safe_for_shelter_work(state, st) or state.last_hurt_at > self._mining_safe_sample[1]
+            ):
+                self._mining_safe_sample = None
             wake_deadline = deadline
             if dawn:
                 if not _dawn_should_wait(ex, st):
@@ -1540,9 +1594,10 @@ class NightShelter(Skill):
                 continue
 
             now = time.monotonic()
-            if not dawn and info["kind"] != "surface_box" and now >= next_work_check:
+            if work_due:
                 next_work_check = now + _WORK_POLL_S
-                if self._wake_for_work(ex, state, st, info, now):
+                if (not dawn and info["kind"] != "surface_box" and fresh_work_status
+                        and self._wake_for_work(ex, state, st, info, now)):
                     return "stay"
             remaining = wake_deadline - now
             if remaining <= 0:
@@ -1550,7 +1605,8 @@ class NightShelter(Skill):
             if interval > 0:
                 if not dawn and info["kind"] != "surface_box":
                     remaining = min(remaining, next_work_check - now)
-                time.sleep(min(interval, remaining))
+                if remaining > 0:
+                    time.sleep(min(interval, remaining))
             yield rec("shelter_wait", {"mode": info["kind"], "tod": st.get("time_of_day"), "hp": hp})
 
     def _safer_stair_exit(
