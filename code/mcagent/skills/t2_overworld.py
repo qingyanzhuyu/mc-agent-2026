@@ -26,7 +26,7 @@ from .sightline import (
 )
 from .voxel_cache import voxel_cache_for
 from .windows import window_amount, window_section, window_view
-from .world_memo import memo_for
+from .world_memo import SIGN_BLOCKS, memo_for
 from .workstations import find_known_station, reclaim_field_station
 
 _CARDINAL = ((1, 0), (-1, 0), (0, 1), (0, -1))
@@ -44,7 +44,7 @@ _LOG_TO_PLANK = {
 }
 _LOG_ITEMS = tuple(_LOG_TO_PLANK.keys())
 _PLANK_ITEMS = tuple(dict.fromkeys((*_LOG_TO_PLANK.values(), "bamboo_planks")))
-_SIGN_BLOCKS = tuple(f"{w}_{k}" for w in (*_OVERWORLD_WOODS, "bamboo", *_STEM_WOODS) for k in ("sign", "wall_sign"))
+_SIGN_RADIUS = 8
 _UNWAXED_COPPER = ("copper_block", "exposed_copper", "weathered_copper", "oxidized_copper", "cut_copper",
                    "exposed_cut_copper", "weathered_cut_copper", "oxidized_cut_copper", "chiseled_copper", "copper_grate", "copper_bulb")
 _WAXED_COPPER = tuple(f"waxed_{c}" for c in _UNWAXED_COPPER)
@@ -619,30 +619,40 @@ class SniperDuel(_OverworldSkill):
 
 @register
 class MakeSignGlow(_OverworldSkill):
-    name, description, goal = "make_sign_glow", "放置或复用告示牌并用荧光墨囊使其发光", "t2:glow_sign"
+    name, description, goal = "make_sign_glow", "对附近已发现的告示牌使用荧光墨囊", "t2:glow_sign"
     verified = "live"
     _done_msg = "未确认对告示牌使用荧光墨囊"
 
+    @staticmethod
+    def _nearby_sign(state):
+        st = state.st
+        if st.get("pos"):
+            signs = memo_for(state).query("sign", dimension=_dim(state), origin=st)
+            if signs and eye_to_block_dist(st, signs[0].pos) <= _SIGN_RADIUS:
+                return signs[0].pos
+        return None
+
     @classmethod
     def blocked(cls, state) -> str:
-        if state.count("glow_ink_sac") < 1: return "背包缺少荧光墨囊"
-        ok = _inv_item(state, lambda n: n.endswith("_sign")) is not None or (state.count("oak_planks") >= 6 and state.count("stick") >= 1)
-        return "" if ok else "缺少告示牌或制作材料（6橡木板+1木棍）"
+        if state.count("glow_ink_sac") < 1:
+            return "背包缺少荧光墨囊"
+        return "" if cls._nearby_sign(state) is not None else "附近未扫描到现有告示牌"
 
     def _delta_done(self, state, before: dict) -> bool: return state.count("glow_ink_sac") < before.get("glow_ink_sac", 0)
 
     def run(self, ex, state):
         self._begin(ex, state)
-        scan = scan_blocks(ex, state, _SIGN_BLOCKS, radius=8, limit=5)
-        if scan["blocks"]:
-            sign_pos = tuple(scan["blocks"][0]["pos"])
-            yield from _approach(ex, state, sign_pos, reach=STATION_EYE_REACH, max_distance=16, is_block=True)
-        else:
-            if (sign_item := _inv_item(state, lambda n: n.endswith("_sign"))) is None:
-                yield from _craft_with_table(ex, state, "oak_sign", "合成橡木告示牌未增加数量"); sign_item = "oak_sign"
-            if (sign_pos := _clear_floor_site(ex, state, 3)) is None:
-                raise _blocked("附近缺少放置告示牌的空地", "clear_site:sign", "半径 3 格平面")
-            yield from place_block(ex, state, sign_item, sign_pos)
+        dim = _dim(state)
+        if (sign_pos := self._nearby_sign(state)) is None:
+            raise Replan("附近未扫描到现有告示牌")
+        yield from _approach(ex, state, sign_pos, reach=STATION_EYE_REACH, max_distance=16, is_block=True)
+        if _dim(state) != dim:
+            raise Replan("靠近告示牌时维度已变化")
+        block = bare(observe_block(ex, sign_pos, force=True).get("name"))
+        if block not in SIGN_BLOCKS:
+            if block:
+                memo_for(state).forget_seen("sign", sign_pos, dimension=dim)
+            raise Replan("未能复核已扫描到的告示牌")
         before_ink = state.count("glow_ink_sac")
         yield from _use_check(ex, state, sign_pos, "glow_ink_sac", lambda ev: state.count("glow_ink_sac") < before_ink or ev["receipt"].get("changed") is True, "未确认荧光墨囊生效")
         self._done = True

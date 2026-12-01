@@ -25,7 +25,7 @@ from ..skills.combat_eval import (
 )
 from ..skills.items import bare
 from ..skills.ore_ledger import ores_for_dimension, record_ore_observations
-from ..skills.world_memo import STRUCTURE_FINGERPRINTS, entity_landmark_tags, memo_for, structure_tags_for
+from ..skills.world_memo import SIGN_BLOCKS, STRUCTURE_FINGERPRINTS, entity_landmark_tags, memo_for, structure_tags_for
 from .auditor import SoakObserver
 from .goals import GOAL_MAP, GoalSpec, is_goal_achieved, normalize_goal_ids
 from .policy import CampaignPlanner, PlanDecision
@@ -509,6 +509,8 @@ class MainLoop:
         find_blocks = getattr(self.client, "find_blocks", None)
         if callable(find_blocks):
             block_types = _roadside_structure_blocks(dim)
+            if self.state.count("glow_ink_sac") >= 1:
+                block_types.extend(SIGN_BLOCKS)
             if block_types:
                 resp = None
                 try:
@@ -1205,6 +1207,8 @@ class MainLoop:
                 self._maybe_save_checkpoint_on_goal_progress(force=True)
                 if self.config.stop_on_goal:
                     stop_reason = "goal_reached"
+            if stop_reason != "goal_reached" and self.state.count("glow_ink_sac") >= 1:
+                self._maybe_roadside_scan(force=True)
 
             while stop_reason != "goal_reached":
                 budget = self._budget_exceeded(started_mono, steps, deaths_recovered)

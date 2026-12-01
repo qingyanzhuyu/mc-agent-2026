@@ -18,8 +18,8 @@ from ..runtime import State
 from ..skills.world_memo import memo_for
 from .context import DecisionContext, ObjectiveRecord, build_decision_context, classify_failure_kind, is_daytime
 from .goals import (
-    GoalSpec, _locality_bonus_multiplier, goal_landmarks_satisfied, is_goal_achieved, is_prereq_satisfied,
-    normalize_goal_ids, survival_readiness_multiplier,
+    GoalSpec, _locality_bonus_multiplier, goal_landmarks_satisfied, has_taming_items, is_goal_achieved,
+    is_prereq_satisfied, normalize_goal_ids, survival_readiness_multiplier,
 )
 from .strategy_async import (
     SkillFallbackRetry,
@@ -84,6 +84,7 @@ class StrategyOrchestrator:
         self._last_failure_kind, self._last_failure_detail = {}, {}
         self._deaths_initialized, self._last_deaths_marker = False, (0, None)
         self._last_is_day, self._deferred_trigger, self._seen_failure_str = None, None, ""
+        self._had_taming_items = False
         self._last_landmark_version: Optional[int] = None
         self._landmark_features = None
         self._landmark_goals: frozenset[str] = frozenset()
@@ -198,7 +199,7 @@ class StrategyOrchestrator:
 
     def rule_objective(
         self, state: State, *, exclude_goals: Collection[str] = (), now: Optional[float] = None,
-        prefer_near_term: bool = False,
+        prefer_near_term: bool = False, direct_goal: Optional[str] = None,
     ) -> Optional[Objective]:
         """独立比较可展开的根目标，避免共用首个战术步的短链被长链挤掉。"""
         p = self.planner
@@ -241,11 +242,40 @@ class StrategyOrchestrator:
             )
 
         best = max(candidates, key=rank_key)
+        if direct_goal is not None:
+            if best.goal_id != direct_goal or not best.prereqs_met:
+                return None  # 不抢占排序更高的目标，也不抢占去补前置。
+            skill, _ = rules.for_objective(direct_goal).expand_objective_skill(state)
+            if skill is None or skill.name != rules.ledger_map[direct_goal].skill:
+                return None
         budget_s = max(best.default_budget_s, min(600.0, best.est_remaining_cost_s * 1.4))
         return Objective(
             goal_id=best.goal_id, budget_s=budget_s, source="rule", started_at=t_now,
             why=f"规则贴现 ROI={(best.marginal_roi or 0.0):.4f}（预计剩余{best.est_remaining_cost_s:.0f}s）",
         )
+
+    def _take_taming_opportunity(self, state: State, now: float) -> bool:
+        if self.planner.target_goal or state.inventory_dirty:
+            return False
+        held = has_taming_items(state)
+        gained = held and not self._had_taming_items
+        self._had_taming_items = held
+        previous = self.current_objective
+        if not gained or (previous is not None and previous.goal_id == "tame_an_animal"):
+            return False
+        candidate = self.rule_objective(state, now=now, direct_goal="tame_an_animal")
+        if candidate is None:
+            return False
+        if previous is not None:
+            self.record_objective_history(previous, outcome="switched", failure_kind="none", now=now)
+        trigger = "t2_inventory_opportunity"
+        invalidate_pending_async(self, trigger)
+        self.apply_objective(candidate, now=now)
+        self.emit_objective_telemetry(
+            trigger=trigger, source="rule", obj=candidate, ms=0.0, adopted=True,
+            replaced_goal_id=previous.goal_id if previous is not None else None,
+        )
+        return True
 
     def build_context(
         self, state: State, *, current_objective: Optional[Objective] = None,
@@ -566,6 +596,8 @@ class StrategyOrchestrator:
                 landmark=landmark if trigger == "landmark_opportunity" else None, deferred=was_deferred,
             ):
                 fired_trigger = trigger
+        if fired_trigger is None and self._take_taming_opportunity(state, now):
+            fired_trigger = "t2_inventory_opportunity"
 
         if (proactive := p.rules.choose_proactive_survival(state)) is not None:
             p._last_selected_goal_id = p.rules._last_selected_goal_id

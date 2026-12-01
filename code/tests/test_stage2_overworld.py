@@ -6,8 +6,9 @@ import math
 import unittest
 
 from mcagent.client import ApiError
+from mcagent.loop.engine import LoopConfig, MainLoop
 from mcagent.loop.goals import GOAL_MAP, rank_actionable_goals
-from mcagent.loop.policy import RulePlanner
+from mcagent.loop.policy import CampaignPlanner, RulePlanner
 from mcagent.runtime import EnvBlocked, Replan, State
 from mcagent.skills import REGISTRY, contract_errors
 import mcagent.skills.t2_overworld as t2
@@ -35,7 +36,11 @@ class OverworldTestWorld(GridWorld):
         self.instant_golem: bool = False
         self.tame_after_feeds: int = 1
         self._feeds: dict[int, int] = {}
+        self.written_signs: set[tuple[int, int, int]] = set()
         self._furnaces: dict[tuple[int, int, int], dict[str, list[dict]]] = {}
+
+    def wait_ready(self, timeout=120):
+        return self.status()
 
     def inventory(self, timeout=10):
         inv = super().inventory(timeout)
@@ -234,7 +239,10 @@ class OverworldTestWorld(GridWorld):
         if item:
             self._need(item)
         if item == "glow_ink_sac":
+            if pos is None or tuple(pos) not in self.written_signs:
+                return {"changed": False}
             self.items["glow_ink_sac"] -= 1
+            self.adv_completed.add("minecraft:husbandry/make_a_sign_glow")
             return {"changed": True}
         if item == "water_bucket" and entity_id is not None:
             ent = next((e for e in self.entities if e["id"] == entity_id), None)
@@ -479,35 +487,63 @@ class SniperDuelTests(unittest.TestCase):
 
 
 class MakeSignGlowTests(unittest.TestCase):
-    def test_places_sign_and_applies_glow_ink(self):
-        world = OverworldTestWorld(blocks=_flat_floor(), items={"oak_sign": 1, "glow_ink_sac": 1})
-        ex, state = world.session()
-        skill = MakeSignGlow()
-        drive(skill, ex, state)
-        self.assertIn("place", [c[0] for c in world.calls])
-        self.assertTrue(any(c[0] == "interact" and c[1]["item"] == "glow_ink_sac" for c in world.calls))
-        self.assertEqual(skill.verify_done(state, {"glow_ink_sac": 1}), "")
-
-    def test_reuses_existing_nearby_sign(self):
-        blocks = _flat_floor()
-        blocks[(2, 64, 0)] = "oak_sign"
-        world = OverworldTestWorld(blocks=blocks, items={"oak_sign": 1, "glow_ink_sac": 1})
-        ex, state = world.session()
-        skill = MakeSignGlow()
-        drive(skill, ex, state)
-        self.assertFalse(any(c[0] == "place" for c in world.calls))
-        self.assertTrue(any(c[0] == "interact" and c[1]["pos"] == [2, 64, 0] for c in world.calls))
-        self.assertEqual(skill.verify_done(state, {"glow_ink_sac": 1}), "")
-
-    def test_crafts_oak_sign_from_planks_and_stick(self):
+    def test_refuses_to_craft_or_place_a_blank_sign(self):
         blocks = _flat_floor()
         blocks[(1, 64, 0)] = "crafting_table"
-        world = OverworldTestWorld(blocks=blocks, items={"oak_planks": 6, "stick": 1, "glow_ink_sac": 1})
+        for signs in ({}, {"oak_sign": 1}):
+            with self.subTest(signs=signs):
+                items = {"oak_planks": 6, "stick": 1, "glow_ink_sac": 1, **signs}
+                world = OverworldTestWorld(blocks=blocks, items=items)
+                ex, state = world.session()
+                self.assertTrue(MakeSignGlow.blocked(state))
+                with self.assertRaises(Replan):
+                    drive(MakeSignGlow(), ex, state)
+                self.assertEqual(ex.acts, [])
+                self.assertEqual(world.items, items)
+
+    def test_startup_scan_unlocks_a_written_sign_without_wood(self):
+        pos = (2, 64, 0)
+        blocks = _flat_floor()
+        blocks[pos] = "spruce_wall_sign"
+        world = OverworldTestWorld(blocks=blocks, items={"glow_ink_sac": 1})
+        world.written_signs.add(pos)
         ex, state = world.session()
+        goal = "make_sign_glow"
+        planner = CampaignPlanner(target_goal=goal, strategy="rule",
+                                  ledger=(GOAL_MAP["prep_wood"], GOAL_MAP[goal]))
+        config = LoopConfig(target_goal=goal, stop_on_goal=True,
+                            max_steps=4, enable_monitor=False, idle_sleep_s=0)
+        loop = MainLoop(world, state, ex, planner, config=config, log=lambda _: None)
+
+        self.assertTrue(MakeSignGlow.blocked(state))
+        self.assertEqual(loop.run().stop_reason, "goal_reached")
+        self.assertEqual(ex.acts, ["interact"])
+        self.assertEqual([args["pos"] for action, args in world.calls if action == "interact"], [list(pos)])
+        self.assertEqual(state.count("glow_ink_sac"), 0)
+
+    def test_removed_scanned_sign_is_not_interacted_with(self):
+        pos = (2, 64, 0)
+        world = OverworldTestWorld(blocks={pos: "oak_sign"}, items={"glow_ink_sac": 1})
+        ex, state = world.session()
+        memo_for(state).ingest_find_blocks(world.find_blocks(types=["oak_sign"]))
+        self.assertEqual(MakeSignGlow.blocked(state), "")
+        del world.blocks[pos]
+        with self.assertRaises(Replan):
+            drive(MakeSignGlow(), ex, state)
+        self.assertEqual(ex.acts, [])
+        self.assertTrue(MakeSignGlow.blocked(state))
+
+    def test_existing_blank_sign_does_not_count_as_success(self):
+        pos = (2, 64, 0)
+        world = OverworldTestWorld(blocks={pos: "oak_sign"}, items={"glow_ink_sac": 1})
+        ex, state = world.session()
+        memo_for(state).ingest_find_blocks(world.find_blocks(types=["oak_sign"]))
         skill = MakeSignGlow()
-        drive(skill, ex, state)
-        self.assertTrue(any(c[0] == "craft" and c[1]["item"] == "oak_sign" for c in world.calls))
-        self.assertEqual(skill.verify_done(state, {"glow_ink_sac": 1}), "")
+        with self.assertRaises(Replan):
+            drive(skill, ex, state)
+        self.assertEqual(ex.acts, ["interact"])
+        self.assertEqual(state.count("glow_ink_sac"), 1)
+        self.assertTrue(skill.verify_done(state, {"glow_ink_sac": 1}))
 
 
 class AquaticAndTameTests(unittest.TestCase):

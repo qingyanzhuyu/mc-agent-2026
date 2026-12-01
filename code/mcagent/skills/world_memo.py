@@ -35,10 +35,16 @@ BED_BLOCKS: tuple[str, ...] = tuple(
     f"{c}_bed" for c in ("white", "orange", "magenta", "light_blue", "yellow", "lime", "pink", "gray",
                          "light_gray", "cyan", "purple", "blue", "brown", "green", "red", "black")
 )
+SIGN_BLOCKS: tuple[str, ...] = tuple(
+    f"{wood}_{kind}"
+    for wood in (*(log.removesuffix("_log") for log in ALL_LOG_BLOCKS), "bamboo", "crimson", "warped")
+    for kind in ("sign", "wall_sign", "hanging_sign", "wall_hanging_sign")
+)
 CATEGORY_BLOCKS: dict[str, tuple[str, ...]] = {
     "wood": ALL_LOG_BLOCKS,
     "water": ("water",),
     "lava": ("lava", "lava_cauldron"),
+    "sign": SIGN_BLOCKS,
     "iron_ore": ("iron_ore", "deepslate_iron_ore", "raw_iron_block"),
     "coal_ore": ("coal_ore", "deepslate_coal_ore"),
     "copper_ore": ("copper_ore", "deepslate_copper_ore", "raw_copper_block"),
@@ -498,6 +504,11 @@ class WorldResourceMemo:
             raise ValueError(f"非法状态 {status!r}，必须属于 {VALID_STATUSES}")
         with self._lock:
             return self._upsert_seen(category, bare(block).strip(), block_cell(pos), _norm_dim(dimension), _finite_float(dist), tag, status, True)
+
+    def forget_seen(self, category: str, pos: Any, *, dimension: str = "overworld") -> None:
+        """Remove an observation disproved by a fresh block read."""
+        with self._lock:
+            self._entries.pop((_norm_dim(dimension), category, block_cell(pos)), None)
 
     def _update_status(self, pos: Any, status: str, *, dimension: str, category: Optional[str], block: Optional[str] = None, error_code: Optional[str] = None, count_attempt: bool = True) -> ResourceEntry:
         dim, cell, bname = _norm_dim(dimension), block_cell(pos), bare(block).strip() if block else ""
@@ -2190,7 +2201,7 @@ def format_memo_summary(state: Any, **kwargs: Any) -> str:
 
 __all__ = [
     "ALL_LOG_BLOCKS", "BED_BLOCKS", "BIOME_BLOCK_FINGERPRINTS", "CATEGORY_BLOCKS", "ENTITY_LANDMARK_TAGS",
-    "SPIRAL_RING_RADII", "STRUCTURE_FINGERPRINTS", "VALID_STATUSES",
+    "SIGN_BLOCKS", "SPIRAL_RING_RADII", "STRUCTURE_FINGERPRINTS", "VALID_STATUSES",
     "ResourceEntry", "WorldResourceMemo", "classify_block", "entity_landmark_tags", "structure_tags_for",
     "harvest_passive_landmarks",
     "memo_for", "reset_all_world_memos", "format_memo_summary",

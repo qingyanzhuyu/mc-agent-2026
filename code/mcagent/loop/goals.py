@@ -983,7 +983,7 @@ GOALS: tuple[GoalSpec, ...] = (
         tier="T2",
         score=30,
         skill="make_sign_glow",
-        prereq_goals=("prep_wood",),
+        prereq_items=("glow_ink_sac>=1",),
         done_advancements=("minecraft:husbandry/make_a_sign_glow",),
         budget_s=300.0,
         max_fails_per_ep=3,
@@ -2839,6 +2839,10 @@ _NIGHT_COMBAT_GOALS: frozenset[str] = frozenset({
 })
 
 
+def has_taming_items(state: State) -> bool:
+    return any(state.count(item) >= 1 for item in ("bone", "cod", "salmon"))
+
+
 def _resolve_is_day(state: State, explicit: Optional[bool] = None) -> Optional[bool]:
     """解析昼夜布尔态（优先使用显式参数，其次 state.st.is_day 或 time_of_day）。"""
     if explicit is not None:
@@ -2994,6 +2998,10 @@ def survival_readiness_multiplier(
                 and state.count("string") < 2
             ):
                 mult *= 0.15
+
+    # 提权只给能直接执行的驯服步骤，不给其前置目标。
+    if step_goal.id == root_goal.id == "tame_an_animal" and has_taming_items(state):
+        mult *= 3.5
 
     return mult
 
