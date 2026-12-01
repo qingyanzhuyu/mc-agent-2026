@@ -287,21 +287,13 @@ def _parse_heading(value: Any) -> Optional[list[int]]:
 def _copy_shaft(shaft: Mapping[str, Any]) -> dict[str, Any]:
     raw_bi = shaft.get("branch_index")
     branch_index = {str(k): int(v) for k, v in raw_bi.items()} if isinstance(raw_bi, Mapping) else {}
-    out: dict[str, Any] = {
+    return {
         "entry": [int(v) for v in shaft["entry"]],
         "lowest_y": int(shaft["lowest_y"]),
         "lowest_pos": [int(v) for v in shaft["lowest_pos"]],
         "heading": [int(v) for v in shaft["heading"]],
         "branch_index": branch_index,
     }
-    raw_seals = shaft.get("seal_cells")
-    if isinstance(raw_seals, Sequence) and not isinstance(raw_seals, (str, bytes)):
-        parsed_seals = [[int(v) for v in c[:3]] for c in raw_seals if isinstance(c, (list, tuple)) and len(c) >= 3]
-        if parsed_seals:
-            out["seal_cells"] = parsed_seals
-    if shaft.get("sealed") is True:
-        out["sealed"] = True
-    return out
 
 
 def _is_recovery_kit_item(name: str) -> bool:
@@ -1323,10 +1315,8 @@ class WorldResourceMemo:
         heading: Optional[Sequence[int]] = None,
         branch_level: Optional[int] = None,
         branch_idx: Optional[int] = None,
-        seal_cells: Optional[Sequence[Any]] = None,
-        sealed: Optional[bool] = None,
     ) -> Optional[dict[str, Any]]:
-        """增量更新已存在的指定维度主矿井档案（仅深化最低深度，并支持井口封堵坐标登记），不存在时返回 `None`。"""
+        """增量更新主矿井的最低点、朝向或支道进度，不存在时返回 `None`。"""
         dim = _norm_dim(dimension)
         new_low_y = _require_int(lowest_y, "最低Y坐标") if lowest_y is not None else None
         lp = block_cell(lowest_pos) if lowest_pos is not None else None
@@ -1342,9 +1332,6 @@ class WorldResourceMemo:
             parsed_branch_idx = _require_int(branch_idx, "支道索引")
             if parsed_branch_idx < 0:
                 raise ValueError(f"非法支道索引: {branch_idx!r}")
-        parsed_seals: Optional[list[list[int]]] = None
-        if seal_cells is not None:
-            parsed_seals = [list(block_cell(c)) for c in seal_cells]
         with self._lock:
             existing = self._mine_shafts.get(dim)
             if existing is None:
@@ -1362,16 +1349,6 @@ class WorldResourceMemo:
                 existing["heading"] = parsed_heading
             if parsed_branch_level is not None and parsed_branch_idx is not None:
                 existing["branch_index"][str(parsed_branch_level)] = parsed_branch_idx
-            if parsed_seals is not None:
-                if parsed_seals:
-                    existing["seal_cells"] = parsed_seals
-                else:
-                    existing.pop("seal_cells", None)
-            if sealed is not None:
-                if sealed:
-                    existing["sealed"] = True
-                else:
-                    existing.pop("sealed", None)
             return _copy_shaft(existing)
 
     def next_mine_branch(self, level_y: int, *, dimension: str = "overworld") -> int:
@@ -2011,28 +1988,13 @@ class WorldResourceMemo:
                         if isinstance(raw_v, bool) or not isinstance(raw_v, int) or raw_v < 0:
                             return False
                         branch_index_out[str(lvl)] = int(raw_v)
-                    shaft_entry: dict[str, Any] = {
+                    new_mine_shafts[dim] = {
                         "entry": list(entry_cell),
                         "lowest_y": int(lowest_y_raw),
                         "lowest_pos": list(lowest_pos_cell),
                         "heading": head,
                         "branch_index": branch_index_out,
                     }
-                    raw_seals = shaft_raw.get("seal_cells")
-                    if raw_seals is not None:
-                        if not isinstance(raw_seals, list):
-                            return False
-                        parsed_seals: list[list[int]] = []
-                        for sc in raw_seals:
-                            sc_cell = _parse_cell(sc)
-                            if sc_cell is None:
-                                return False
-                            parsed_seals.append(list(sc_cell))
-                        if parsed_seals:
-                            shaft_entry["seal_cells"] = parsed_seals
-                    if shaft_raw.get("sealed") is True:
-                        shaft_entry["sealed"] = True
-                    new_mine_shafts[dim] = shaft_entry
 
             new_station_meta: dict[tuple[str, str, Cell], dict[str, Any]] = {}
             if "station_meta" in data:

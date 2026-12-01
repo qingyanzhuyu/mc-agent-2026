@@ -31,14 +31,14 @@ from .items import (
     pick_placeable,
     total_placeable,
 )
-from .mining import SOLID_SUPPORT, MiningToolUnavailable, prepare_mining_pick
+from .mining import CARDINALS, SOLID_SUPPORT, matches_fluid, prepare_mining_pick
 from .nav import overlaps_player_aabb
 from .nav_control import available as control_available, control_climb_stair
 from .observations import refresh_inventory as _fresh_inventory
 from .ore_ledger import pickaxe_for_ore, record_ore_observations, required_picks_for_ore
 from .recipes import RECIPES, _ingredient_items, craft_recipe
 from .sightline import DIG_EYE_REACH, STATION_EYE_REACH, block_cell, can_reach_block, eye_to_block_dist
-from .voxel_cache import get_block_snapshot, get_cached_blocks, has_batch_get_blocks, voxel_cache_for
+from .voxel_cache import client_get_blocks_batch, get_block_snapshot, get_cached_blocks, has_batch_get_blocks, voxel_cache_for
 from .world_memo import ALL_LOG_BLOCKS, memo_for
 
 Cell = tuple[int, int, int]
@@ -52,14 +52,15 @@ _SOFT_HAND_DIG: frozenset[str] = frozenset({
 _VALID_TABLE_SUPPORTS = SOLID_SUPPORT | _SOFT_HAND_DIG | frozenset((*_PLANK_INPUTS, *PLACEABLE_BLOCKS, *ALL_LOG_BLOCKS))
 _TABLE_OPEN_CELLS = AIR | PASSABLE_COVER
 _UNSAFE_CLIMB: frozenset[str] = frozenset({
-    "water", "lava", "flowing_water", "flowing_lava", "bedrock", "obsidian", "crying_obsidian", "crafting_table", "chest", "furnace",
+    "bedrock", "obsidian", "crying_obsidian", "crafting_table", "chest", "furnace",
 })
-_FALLING_ROOF: frozenset[str] = frozenset({"sand", "red_sand", "gravel", "water", "lava", "flowing_water", "flowing_lava"})
-_LAVA_FLUIDS: frozenset[str] = frozenset({"lava", "flowing_lava"})
+_FALLING_ROOF = frozenset({"sand", "red_sand", "gravel"})
 _BLOCK_FACES: tuple[Cell, ...] = ((1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0, -1))
 _ROUTE_ERRS: frozenset[str] = frozenset((*NAV_FAIL_CODES, "timeout"))
 _STEP_PLACE_ERRORS = frozenset({"place_failed", "no_support", "occupied", "blocked_by_self", "out_of_reach", "protected_region"})
-_STEP_DIG_ERRORS = frozenset({"dig_unconfirmed", "undiggable", "out_of_reach", "protected_region"})
+_STEP_DIG_ERRORS = frozenset({
+    "dig_unconfirmed", "nothing_to_dig", "undiggable", "out_of_reach", "out_of_range", "protected_region",
+})
 _NATURAL_MINE_CEILING = (_SOFT_HAND_DIG | SOLID_SUPPORT | {"bedrock"}) - {
     "cobblestone", "cobbled_deepslate", "mossy_cobblestone", "stone_bricks",
 }
@@ -185,11 +186,9 @@ def _cur_status(ex: Executor, state: State) -> tuple[dict[str, Any], list[float]
     return st, list(st.get("pos") or state.pos), bare(st.get("dimension")).strip().lower() or "overworld"
 
 
-def _probe_name(ex: Executor, pos: Sequence[int], vc=None, dim: str = "overworld", *, force: bool = False) -> str:
+def _probe_name(ex: Executor, pos: Sequence[int]) -> str:
     try:
-        cell = list(pos)
-        blk = (vc.get_block(ex.client, cell, dimension=dim) if vc is not None
-               else get_block_snapshot(ex.client, cell, force=force))
+        blk = get_block_snapshot(ex.client, list(pos))
         return bare(blk.get("name"))
     except ApiError as exc:
         if exc.code in ("not_loaded", "not_ready"):
@@ -336,18 +335,24 @@ def _shaft_return_waypoints(cur: Sequence[float], entry: Sequence[float]) -> lis
             for k in range(1, segs + 1)]
 
 
-def _step_touches_lava(ex: Executor, cells: Sequence[Cell], vc=None, dim: str = "overworld") -> bool:
-    """检查待挖阶梯方块的六邻面是否紧邻岩浆，避免向上开阶时挖破隐蔽岩浆池。"""
-    checked: set[Cell] = set()
-    for cx, cy, cz in cells:
-        for ox, oy, oz in _BLOCK_FACES:
-            nb = (cx + ox, cy + oy, cz + oz)
-            if nb in checked:
-                continue
-            checked.add(nb)
-            if _probe_name(ex, nb, vc=vc, dim=dim) in _LAVA_FLUIDS:
-                return True
-    return False
+def _dry_block(block: Mapping[str, Any]) -> bool:
+    return bool(block.get("name")) and not matches_fluid(block)
+
+
+def _dry_stance(st: Mapping[str, Any]) -> bool:
+    return st.get("alive") is not False and not any(st.get(f) for f in ("in_water", "submerged", "in_lava"))
+
+
+def _climb_envelope(origin: Cell, floor: Cell) -> tuple[Cell, Cell, Cell]:
+    x, y, z = floor
+    # Keep feet before landing headroom so an unharvestable ore can veto the cut early.
+    return (origin[0], y + 2, origin[2]), (x, y + 1, z), (x, y + 2, z)
+
+
+def _climb_faces(cell: Cell) -> Generator[Cell, None, None]:
+    x, y, z = cell
+    for dx, dy, dz in _BLOCK_FACES:
+        yield x + dx, y + dy, z + dz
 
 
 def _plank_stock(state: State, *, include_inputs: bool = False) -> int:
@@ -413,9 +418,12 @@ def _climb_out_stairs(
     reference_y: float | None = None,
     shaft_entry: Sequence[int] | None = None,
     max_steps: int = 64,
+    trail: Sequence[Sequence[float]] = (),
 ) -> Generator[dict, None, bool]:
     """在既有矿道不通时开凿有界 1×2 阶梯；失镐则先尝试就地补镐。"""
     vc = voxel_cache_for(state)
+    cells = [block_cell(wp) for wp in trail]
+    uphill = dict(zip(cells[1:], cells))
     failed_steps: set[tuple[Cell, Cell]] = set()
     no_rise_streak = 0
     last_dir: Optional[tuple[int, int]] = None
@@ -429,7 +437,7 @@ def _climb_out_stairs(
 
     for _ in range(max(1, int(max_steps))):
         st, cur, dim = _cur_status(ex, state)
-        if st.get("alive") is False:
+        if not _dry_stance(st):
             return False
         if at_surface(cur):
             return True
@@ -441,7 +449,7 @@ def _climb_out_stairs(
             pick_blocker = yield from _recover_climb_pick(ex, state)
             if pick_blocker is None:
                 st, cur, craft_dim = _cur_status(ex, state)
-                if st.get("alive") is False or craft_dim != dim:
+                if not _dry_stance(st) or craft_dim != dim:
                     return False
                 interrupted_by_pick_loss = None
                 if at_surface(cur):
@@ -451,96 +459,83 @@ def _climb_out_stairs(
         failed_control = getattr(state, "_mine_control_failed_edge", None)
         if failed_control is not None and failed_control[:2] != (dim, stance):
             state._mine_control_failed_edge = failed_control = None
-        chosen: Optional[tuple[Cell, bool]] = None  # (台阶承重格, 需垫块)
-        ore_step: Optional[tuple[Cell, bool]] = None
         blocked_by_rock = False
 
-        dir_order: list[tuple[int, int]] = [(1, 0), (-1, 0), (0, 1), (0, -1)]
-        if last_dir in dir_order:
-            dir_order.remove(last_dir)
-            dir_order.insert(0, last_dir)
+        scope = state.world_scope()
+        dirs = CARDINALS if last_dir is None else (last_dir, *(d for d in CARDINALS if d != last_dir))
+        envelopes = {}
+        for dx, dz in dirs:
+            step = (ix + dx, fy, iz + dz)
+            if (stance, step) not in failed_steps and not vc.is_unreachable(
+                "mine_return_step", step, dimension=dim, stance_cell=stance,
+            ):
+                envelopes[step] = _climb_envelope(stance, step)
+        if not envelopes:
+            break
 
-        # 一次性并发预取当前阶梯四向探测与防岩浆邻面体素，把 35~45 次串行 get_block 压成 1 次批查
-        if has_batch_get_blocks(getattr(ex, "client", None)):
-            probe_cells: set[Cell] = {
-                (ix, fy + 2, iz),
-                (ix, fy + 3, iz),
-                (ix + 1, fy + 2, iz), (ix - 1, fy + 2, iz),
-                (ix, fy + 2, iz + 1), (ix, fy + 2, iz - 1),
-            }
-            for dx, dz in dir_order:
-                nx, nz = ix + dx, iz + dz
-                for ky in (-1, 0, 1, 2, 3):
-                    probe_cells.add((nx, fy + ky, nz))
-                for cy in (fy + 1, fy + 2):
-                    for ox, oy, oz in _BLOCK_FACES:
-                        probe_cells.add((nx + ox, cy + oy, nz + oz))
-            vc.get_blocks_batch(ex.client, sorted(probe_cells), dimension=dim)
+        # Batch full snapshots: names alone cannot distinguish waterlogged blocks.
+        origin_roof = (ix, fy + 3, iz)
+        probe = {origin_roof}
+        for (x, y, z), clearance in envelopes.items():
+            probe.update((x, y + dy, z) for dy in (-1, 0, 3))
+            for cell in clearance:
+                probe.add(cell)
+                probe.update(_climb_faces(cell))
+        blocks = vc.get_blocks_batch(ex.client, sorted(probe), dimension=dim, require_snapshot=True)
 
-        # 不动矿优先；同类候选仍按实心台阶、垫块、原方向顺序选。
-        for need_place in (False, True) if can_place else (False,):
-            for dx, dz in dir_order:
-                nx, nz = ix + dx, iz + dz
-                step = (nx, fy, nz)
-                if (stance, step) in failed_steps or vc.is_unreachable(
-                    "mine_return_step", step, dimension=dim, stance_cell=stance,
-                ):
+        choices = []
+        for step, clearance in envelopes.items():
+            nx, _, nz = step
+            floor = blocks[step]
+            if not _dry_block(floor) or bare(floor.get("name")) in _UNSAFE_CLIMB:
+                continue
+            need_place = is_clear_space(floor)
+            if need_place:
+                support = blocks[(nx, fy - 1, nz)]
+                if (not can_place or not _dry_block(support) or not is_safe_solid_floor(support)
+                        or bare(support.get("name")) in _UNSAFE_CLIMB):
                     continue
-                floor_n = _probe_name(ex, (nx, fy, nz), vc=vc, dim=dim)
-                if need_place:
-                    if not floor_n or not is_clear_space(floor_n):
+            elif not is_safe_solid_floor(floor):
+                continue
+            if any(not _dry_block(blocks[c]) for c in clearance):
+                continue
+            roofs = (origin_roof, (nx, fy + 3, nz))
+            if any(not _dry_block(blocks[c]) or bare(blocks[c].get("name")) in _FALLING_ROOF for c in roofs):
+                continue
+            cuts = [c for c in clearance if not is_clear_space(blocks[c])]
+            if any(not _dry_block(blocks[n]) for c in cuts for n in _climb_faces(c)):
+                continue
+            cuts_ore = blocked_cut = False
+            for cell in cuts:
+                name = bare(blocks[cell].get("name"))
+                is_ore = bool(required_picks_for_ore(name))
+                if is_ore and pickaxe_for_ore(state, name) is None:
+                    fresh = client_get_blocks_batch(ex.client, [cell], use_cache=False)[cell]
+                    if not _dry_block(fresh):
+                        blocked_cut = True
                         continue
-                    sub_n = _probe_name(ex, (nx, fy - 1, nz), vc=vc, dim=dim)
-                    if not is_safe_solid_floor(sub_n) or sub_n in _UNSAFE_CLIMB:
+                    if is_clear_space(fresh):
                         continue
-                else:
-                    # 必须校验实心立足地面（过滤 leaf_litter/short_grass/花草等地被覆盖物），避免误当台阶原地反复横跳
-                    if not is_safe_solid_floor(floor_n) or floor_n in _UNSAFE_CLIMB:
-                        continue
-                head_n = _probe_name(ex, (ix, fy + 2, iz), vc=vc, dim=dim)
-                s1_n = _probe_name(ex, (nx, fy + 1, nz), vc=vc, dim=dim)
-                s2_n = _probe_name(ex, (nx, fy + 2, nz), vc=vc, dim=dim)
-                roof_n = _probe_name(ex, (nx, fy + 3, nz), vc=vc, dim=dim)
-                names = (head_n, s1_n, s2_n)
-                if roof_n in _FALLING_ROOF or any(not n or n in _UNSAFE_CLIMB for n in names):
-                    continue
-                dig_cells = ((ix, fy + 2, iz), (nx, fy + 1, nz), (nx, fy + 2, nz))
-                if _step_touches_lava(ex, dig_cells, vc=vc, dim=dim):
-                    continue
-                cuts_ore = blocked_cut = False
-                for cell, name in zip(dig_cells, names):
+                    name = bare(fresh.get("name"))
                     is_ore = bool(required_picks_for_ore(name))
                     if is_ore and pickaxe_for_ore(state, name) is None:
-                        fresh = _probe_name(ex, cell, force=True)
-                        is_ore = bool(required_picks_for_ore(fresh))
-                        if is_ore and (fresh == name or pickaxe_for_ore(state, fresh) is None):
-                            _record_preserved_ore(state, cell, fresh, dim, st)
-                            blocked_cut = True
-                        name = fresh
-                    cuts_ore |= is_ore
-                    if not name or name in _UNSAFE_CLIMB:
+                        _record_preserved_ore(state, cell, name, dim, st)
                         blocked_cut = True
-                    elif pick_blocker is not None and name not in _SOFT_HAND_DIG and not is_clear_space(name):
-                        blocked_by_rock = blocked_cut = True
-                if blocked_cut:
-                    continue
-                if cuts_ore:
-                    if ore_step is None:
-                        ore_step = (step, need_place)
-                    continue
-                chosen = (step, need_place)
-                break
-            if chosen is not None:
-                break
-        if chosen is None:
-            chosen = ore_step
-        if chosen is None:
+                cuts_ore |= is_ore
+                if name in _UNSAFE_CLIMB:
+                    blocked_cut = True
+                elif pick_blocker is not None and name not in _SOFT_HAND_DIG:
+                    blocked_by_rock = blocked_cut = True
+            if not blocked_cut:
+                on_trail = uphill.get(stance) == (nx, fy + 1, nz)
+                choices.append(((cuts_ore, not on_trail, need_place, len(cuts)), step, need_place, cuts))
+        if not choices:
             if blocked_by_rock and pick_blocker is not None:
                 raise _blocked_without_pick(pick_blocker)
-            return False
-        step, need_place = chosen
+            break
+        _, step, need_place, cuts = min(choices, key=lambda choice: choice[0])
         nx, _, nz = step
-        edge = (stance, step)
+        failed_steps.add((stance, step))
         if need_place:
             step_cell = list(step)
             blk = pick_placeable(state)
@@ -552,21 +547,31 @@ def _climb_out_stairs(
                 if _is_preemption(err) or failure(err)[0] not in _STEP_PLACE_ERRORS:
                     raise
                 yield rec("place", item=blk, pos=step_cell, error_code=failure(err)[0], reason="mine_return_climb")
-                failed_steps.add(edge)
                 continue
             vc.invalidate(step_cell, dimension=dim); state.refresh_inventory(ex.client)
             yield rec("place", pres, item=blk, pos=step_cell, reason="mine_return_climb")
-        # 只挖非空块，并核对原地视线，避免 dig 自动寻路踏入半成品台阶。
-        for cell in ([ix, fy + 2, iz], [nx, fy + 1, nz], [nx, fy + 2, nz]):
+        # Recheck each cut after the preceding action: a new face can become wet.
+        for cell in cuts:
             ready = recovered = equip_attempted = False
             equipped_pick = None
             while True:
-                bn = _probe_name(ex, cell, force=True)
-                if is_clear_space(bn):
+                st, cut_pos, _ = _cur_status(ex, state)
+                if state.world_scope() != scope or not _dry_stance(st):
+                    return False
+                if block_cell(cut_pos) != stance:
+                    break
+                seen = client_get_blocks_batch(ex.client, [cell, *_climb_faces(cell)], use_cache=False)
+                if not all(_dry_block(b) for b in seen.values()):
+                    break
+                bn = bare(seen[cell].get("name"))
+                clear = is_clear_space(seen[cell])
+                if clear:
                     ready = True
                     break
-                if not bn or bn in _UNSAFE_CLIMB or not can_reach_block(ex, st, cell, reach=DIG_EYE_REACH):
-                    failed_steps.add(edge)
+                if bn in _UNSAFE_CLIMB or not can_reach_block(
+                    ex, st, cell, reach=DIG_EYE_REACH, passable=_TABLE_OPEN_CELLS,
+                    reject_waterlogged=True, cache=seen,
+                ):
                     break
                 if bn in _SOFT_HAND_DIG:
                     ready = True
@@ -577,7 +582,6 @@ def _climb_out_stairs(
                 if pick is None:
                     if is_ore:
                         _record_preserved_ore(state, cell, bn, dim, st)
-                        failed_steps.add(edge)
                         break  # 镐级不足不补镐，保留矿块并换边。
                     if recovered:
                         interrupted_by_pick_loss = "合成后仍无镐"
@@ -586,8 +590,8 @@ def _climb_out_stairs(
                     if blocker is not None:
                         interrupted_by_pick_loss = blocker
                         break  # 重选台阶，允许软块/空通道。
-                    st, after_craft, craft_dim = _cur_status(ex, state)
-                    if st.get("alive") is False or craft_dim != dim:
+                    st, after_craft, _ = _cur_status(ex, state)
+                    if state.world_scope() != scope or not _dry_stance(st):
                         return False
                     if block_cell(after_craft) != stance:
                         break  # 合成后站位变化，重新选台阶。
@@ -598,7 +602,6 @@ def _climb_out_stairs(
                     ready = True
                     break
                 if equip_attempted:
-                    failed_steps.add(edge)
                     break
                 equip_attempted = True
                 try:
@@ -616,25 +619,35 @@ def _climb_out_stairs(
                 # 装备动作让出了控制权；重新查块和手持，不沿用装备前的矿种。
             if not ready:
                 break
-            if is_clear_space(bn):
+            if clear:
                 continue
             try:
-                res = ex.dig(cell, collect=False)
+                res = ex.dig(list(cell), collect=False)
             except Replan as err:
                 if _is_preemption(err) or failure(err)[0] not in _STEP_DIG_ERRORS:
                     raise
-                yield rec("dig", pos=cell, error_code=failure(err)[0], reason="mine_return_climb")
-                failed_steps.add(edge)
+                yield rec("dig", pos=list(cell), error_code=failure(err)[0], reason="mine_return_climb")
                 break
             vc.invalidate(cell, dimension=dim)
-            yield rec("dig", res, pos=cell, reason="mine_return_climb")
+            yield rec("dig", res, pos=list(cell), reason="mine_return_climb")
         else:
+            if need_place or cuts:
+                st, step_pos, _ = _cur_status(ex, state)
+                if state.world_scope() != scope or not _dry_stance(st):
+                    return False
+                if block_cell(step_pos) != stance:
+                    continue
+                clearance = envelopes[step]
+                landing = client_get_blocks_batch(ex.client, [step, *clearance], use_cache=False)
+                if not (_dry_block(landing[step]) and is_safe_solid_floor(landing[step])
+                        and all(_dry_block(landing[c]) and is_clear_space(landing[c]) for c in clearance)):
+                    continue
             up = [nx + 0.5, float(fy + 1), nz + 0.5]
             direction = (nx - ix, nz - iz)
             control_edge = (dim, stance, step)
             if control_available(ex) and failed_control != control_edge:
                 climbed = yield from control_climb_stair(ex, state, direction, start_cell=stance)
-                if state.st.get("alive") is False:
+                if state.world_scope() != scope or not _dry_stance(state.st):
                     return False
                 if climbed:
                     last_dir = direction
@@ -644,20 +657,21 @@ def _climb_out_stairs(
                 if climbed is False:
                     # A failed press is local to this edge; rejections before pressing aren't stalls.
                     state._mine_control_failed_edge = control_edge
-            _, after = yield from _try_move_wp(ex, state, up, reason="mine_return_climb", rng=0.4, timeout=20.0)
+            _, after = yield from _try_move_wp(ex, state, up, reason="mine_return_climb", rng=0.4, timeout=5.0)
+            if state.world_scope() != scope or not _dry_stance(state.st):
+                return False
             # 以实测落点判定；失败或假成功时不从同一站位重试同一阶。
-            if block_cell(after) == (nx, fy + 1, nz):
+            if block_cell(after) == (nx, fy + 1, nz) and after[1] >= cur[1] + 0.5:
                 last_dir = direction
                 no_rise_streak = 0
                 interrupted_by_pick_loss = None
             else:
-                failed_steps.add(edge)
                 vc.mark_unreachable("mine_return_step", step, dimension=dim, stance_cell=stance)
                 no_rise_streak += 1
                 if no_rise_streak >= 3:
                     return False
     st, cur_end, _ = _cur_status(ex, state)
-    if st.get("alive") is False:
+    if not _dry_stance(st):
         return False
     if at_surface(cur_end):
         return True
@@ -691,67 +705,12 @@ def _try_move_wp(
     return True, _cur_status(ex, state)[1]
 
 
-def _unseal_shaft_from_inside(
-    ex: Executor, state: State, dim: str, cur: Sequence[float],
-) -> Generator[dict, None, tuple[bool, list[float]]]:
-    """若主矿井井口已被封堵，从矿道内侧靠近封堵下方并拆开封堵后再继续返程。"""
-    from .mine_shaft import unseal_shaft_entrance
-
-    memo = memo_for(state)
-    shaft = memo.get_mine_shaft(dimension=dim)
-    if not isinstance(shaft, Mapping) or not shaft.get("sealed") or not shaft.get("seal_cells"):
-        return False, list(cur)
-    seal_cells = [block_cell(c) for c in shaft["seal_cells"]]
-    lowest_seal = min(seal_cells, key=lambda c: c[1])
-    if math.dist(cur, lowest_seal) > 96.0:
-        return False, list(cur)
-    raw_h = shaft.get("heading") or (1, 0)
-    hx, hz = int(raw_h[0]), int(raw_h[1])
-    candidates = (
-        (lowest_seal[0], lowest_seal[1] - 1, lowest_seal[2]),
-        (lowest_seal[0] + hx, lowest_seal[1] - 1, lowest_seal[2] + hz),
-        (lowest_seal[0] + hx, lowest_seal[1] - 2, lowest_seal[2] + hz),
-    )
-    vc = voxel_cache_for(state)
-    approach_cell = next(
-        (c for c in candidates if _probe_name(ex, c, vc=vc, dim=dim) in AIR),
-        candidates[0],
-    )
-    underside = [approach_cell[0] + 0.5, float(approach_cell[1]), approach_cell[2] + 0.5]
-    st_now, cur_now, _ = _cur_status(ex, state)
-    stance_now = st_now if st_now.get("pos") is not None else cur_now
-    if eye_to_block_dist(stance_now, lowest_seal) > DIG_EYE_REACH:
-        for wp in _shaft_return_waypoints(cur_now, underside):
-            ok, cur_now = yield from _try_move_wp(ex, state, wp, reason="approach_shaft_seal")
-            if not ok:
-                break
-    dug = yield from unseal_shaft_entrance(ex, state, dimension=dim, shaft=shaft)
-    return dug > 0, _cur_status(ex, state)[1]
-
-
 def _return_via_anchors(
     ex: Executor, state: State, cur: list[float], dim: str, at_surface: Callable[[Sequence[float]], bool],
 ) -> Generator[dict, None, bool]:
     memo = memo_for(state)
     vc = voxel_cache_for(state)
-    shaft_init = memo.get_mine_shaft(dimension=dim)
-
-    if (
-        isinstance(shaft_init, Mapping)
-        and shaft_init.get("sealed")
-        and shaft_init.get("seal_cells")
-        and isinstance(shaft_init.get("entry"), (list, tuple))
-        and len(shaft_init["entry"]) >= 3
-        and not _entry_cooling(state, shaft_init["entry"])
-        and not vc.is_unreachable("mine_return_anchor", shaft_init["entry"], dimension=dim)
-        and float(cur[1]) < float(shaft_init["entry"][1]) - 0.5
-        and math.dist(cur, shaft_init["entry"]) <= 96.0
-    ):
-        unsealed, cur = yield from _unseal_shaft_from_inside(ex, state, dim, cur)
-        if unsealed:
-            entry_dest = [float(shaft_init["entry"][0]) + 0.5, float(shaft_init["entry"][1]), float(shaft_init["entry"][2]) + 0.5]
-            _, cur = yield from _try_move_wp(ex, state, entry_dest, reason="return_primary_mine_shaft")
-
+    scope = state.world_scope()
     if at_surface(cur):
         return True
 
@@ -782,21 +741,19 @@ def _return_via_anchors(
         seen_anchors.add(acell)
         wps = _shaft_return_waypoints(cur, anchor)
         for idx, wp in enumerate(wps):
+            prev_cell = block_cell(cur)
             ok, cur = yield from _try_move_wp(ex, state, wp, reason=f"return_{label}")
+            if state.world_scope() != scope or not _dry_stance(state.st):
+                return False
             if ok:
                 if at_surface(cur):
                     return True
-                continue
-            if label == "primary_mine_shaft":
-                shaft_now = memo.get_mine_shaft(dimension=dim)
-                if isinstance(shaft_now, Mapping) and shaft_now.get("sealed") and shaft_now.get("seal_cells"):
-                    unsealed_a, cur = yield from _unseal_shaft_from_inside(ex, state, dim, cur)
-                    if unsealed_a:
-                        ok_retry, cur = yield from _try_move_wp(ex, state, wps[-1], reason=f"return_{label}_direct")
-                        if ok_retry and at_surface(cur):
-                            return True
+                if block_cell(cur) != prev_cell or block_cell(wp) == prev_cell:
+                    continue
             if idx < len(wps) - 1 and math.dist(cur, anchor) <= 64.0:
                 ok2, cur = yield from _try_move_wp(ex, state, wps[-1], reason=f"return_{label}_direct")
+                if state.world_scope() != scope or not _dry_stance(state.st):
+                    return False
                 if ok2 and at_surface(cur):
                     return True
             break
@@ -817,6 +774,8 @@ def return_to_surface_from_mine(
         return False
     if dim != "overworld":
         return True
+    if not _dry_stance(st):
+        return False
     ref_y = _reference_surface_y(state, dim, trail) if target_y is None else None
     min_target_y = target_y - 3.0 if target_y is not None else None
     shaft = memo_for(state).get_mine_shaft(dimension=dim)
@@ -841,11 +800,16 @@ def return_to_surface_from_mine(
                 # 只有跳过后下一跳仍在就地范围内，才能省掉近邻航点。
                 if _local_waypoint(cur, wps[idx - 1]):
                     continue
+            prev_cell = block_cell(cur)
             ok, cur = yield from _try_move_wp(ex, state, wp, reason="return_mine_trail", trail=trail)
             if state.world_scope() != scope or state.st.get("alive") is False:
                 _trail_log(state)
                 return False
-            if not ok:
+            if not _dry_stance(state.st):
+                return False
+            if not ok or (block_cell(cur) == prev_cell and block_cell(wp) != prev_cell):
+                if ok:
+                    invalidate_mine_trails(state, reason="no_displacement", trail=trail)
                 trail_failed = True
                 break
             if _at_surface(cur):
@@ -862,6 +826,8 @@ def return_to_surface_from_mine(
             return False
     elif (yield from _return_via_anchors(ex, state, cur, dim, _at_surface)):
         return True
+    if state.world_scope() != scope or not _dry_stance(state.st):
+        return False
 
     # 3. 若既有矿道不可通行且仍处地下，尝试安全向上开凿有界阶梯。
     if max_climb_steps > 0 and (trail_failed or is_underground_in_mine(ex, state)):
@@ -872,10 +838,13 @@ def return_to_surface_from_mine(
             reference_y=ref_y,
             shaft_entry=shaft_entry,
             max_steps=max_climb_steps,
+            trail=trail.waypoints if trail is not None else (),
         )):
+            if trail is not None:
+                invalidate_mine_trails(state, reason="returned_to_surface", trail=trail)
             return True
     st, cur_final, _ = _cur_status(ex, state)
-    return st.get("alive") is not False and _at_surface(cur_final)
+    return _dry_stance(st) and _at_surface(cur_final)
 
 
 def _find_adjacent_table_spot(ex: Executor, state: State, st: dict) -> Optional[tuple[list[int], str]]:

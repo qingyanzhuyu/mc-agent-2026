@@ -1,6 +1,7 @@
 """Regression tests for Run-04 soak fixes (diamond_site on_ground settle wait, deep mine climb-out steps)."""
 from __future__ import annotations
 
+import math
 import unittest
 from unittest.mock import patch
 
@@ -70,8 +71,11 @@ class _DeepClimbClient:
         return {"dug": "stone"}
 
     def move_to(self, pos, rng=1, timeout=30.0, **kwargs):
-        # Block anchor jumps (> 3 blocks away), allow 1-block stair climb steps
-        if abs(float(pos[1]) - self.pos[1]) > 2.0:
+        x, y, z = map(math.floor, pos)
+        cx, cy, cz = map(math.floor, self.pos)
+        if y != cy + 1 or abs(x - cx) + abs(z - cz) != 1 or any(
+            self.get_block(c)["name"] != "air" for c in ((cx, cy + 2, cz), (x, y, z), (x, y + 1, z))
+        ):
             raise _path_not_found()
         self.pos = [float(pos[0]), float(pos[1]), float(pos[2])]
         return {"pos": list(self.pos)}
@@ -143,7 +147,7 @@ class TestSoakR04Fixes(unittest.TestCase):
             ok = stop.value
 
         self.assertTrue(ok)
-        self.assertGreaterEqual(client.pos[1], 34.0)
+        self.assertEqual(client.pos[1], 34.0)
 
 
 if __name__ == "__main__":

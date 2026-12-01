@@ -1,6 +1,7 @@
 """Regression tests for Run-03 soak fixes (wooden pickaxe climb-out, anchor fallback, underground shelter guard)."""
 from __future__ import annotations
 
+import math
 import unittest
 
 from mcagent.client import ApiError
@@ -107,13 +108,18 @@ class TestSoakR03Fixes(unittest.TestCase):
         memo_for(state).set_mine_shaft(entry=[0, 62, 0], dimension="overworld")
 
         # Anchor route blocked -> must use _climb_out_stairs with wooden_pickaxe
-        def _fail_anchor_only(cli, dest):
-            if abs(dest[1] - 62.0) < 0.1 and abs(dest[0] - 0.5) < 0.6:
+        def _only_clear_step_succeeds(cli, dest):
+            x, y, z = map(math.floor, dest)
+            cx, cy, cz = map(math.floor, cli.pos)
+            clearance = ((cx, cy + 2, cz), (x, y, z), (x, y + 1, z))
+            if y != cy + 1 or abs(x - cx) + abs(z - cz) != 1 or any(
+                cli.get_block(c)["name"] != "air" for c in clearance
+            ):
                 raise _path_not_found()
-            cli.pos = [float(dest[0]), float(dest[1]), float(dest[2])]
+            cli.pos = list(dest)
             return {"pos": list(cli.pos)}
 
-        client.move_cb = _fail_anchor_only
+        client.move_cb = _only_clear_step_succeeds
         gen = return_to_surface_from_mine(ex, state, target_y=55.0, max_climb_steps=3)
         records = []
         try:
@@ -123,8 +129,9 @@ class TestSoakR03Fixes(unittest.TestCase):
             returned = stop.value
 
         self.assertTrue(returned)
-        self.assertGreaterEqual(client.pos[1], 53.0)
-        self.assertTrue(any(r.get("op") == "dig" for r in records))
+        self.assertEqual(client.pos, [3.5, 53.0, 0.5])
+        self.assertIn([0, 52, 0], client.dug)
+        self.assertIn("path_not_found", [r.get("error_code") for r in records])
         self.assertEqual((client.held or {}).get("name"), "wooden_pickaxe")
 
     def test_return_to_surface_tries_direct_anchor_when_interpolated_midpoint_blocked(self):

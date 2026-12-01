@@ -11,9 +11,12 @@ from typing import Any
 
 from ..runtime import EnvBlocked, Executor, Replan, State
 from .base import failure, rec
-from .items import AIR, STONE_OR_BETTER_PICKS, bare, best_pickaxe, block_name, pick_placeable
+from .items import AIR, STONE_OR_BETTER_PICKS, bare, block_name, pick_placeable
 from .mine_return import recorded_mine_waypoints
-from .mining import SOLID_SUPPORT, MineStepUnsafe, prepare_mining_pick, safe_mine_column, under_feet
+from .mining import (
+    CARDINALS, SOLID_SUPPORT, WATER_BLOCKS, MineStepUnsafe, matches_fluid, prepare_mining_pick,
+    safe_mine_column, under_feet,
+)
 from .nav import NavRouteBlocked, move_segmented
 from .ore_ledger import (
     mine_reachable_ores_and_record,
@@ -30,14 +33,10 @@ Cell = tuple[int, int, int]
 IRON_LAYER_Y, DIAMOND_LAYER_Y = 16, -58
 HERRINGBONE_RIB_LENGTH = 16
 HERRINGBONE_RIB_SPACING = 3
-CARDINALS: tuple[tuple[int, int], ...] = ((1, 0), (-1, 0), (0, 1), (0, -1))
-WATER_BLOCKS: frozenset[str] = frozenset({"water", "flowing_water", "bubble_column"})
-LAVA_BLOCKS: frozenset[str] = frozenset({"lava", "flowing_lava"})
 BONUS_BRANCH_ORES: tuple[str, ...] = (
     "coal_ore", "deepslate_coal_ore", "lapis_ore", "deepslate_lapis_ore", "redstone_ore", "deepslate_redstone_ore",
 )
 PLACE_EYE_REACH: float = DIG_EYE_REACH
-_FLUID_BLOCKS = WATER_BLOCKS | LAVA_BLOCKS
 _NATURAL_CAVE_AIR: frozenset[str] = frozenset({"cave_air"})
 _SOLID_ENCLOSURE: frozenset[str] = SOLID_SUPPORT | frozenset({"bedrock", "obsidian", "netherrack", "basalt", "blackstone"})
 _GRAVITY_OR_UTILITY_BLOCKS: frozenset[str] = frozenset({
@@ -45,7 +44,6 @@ _GRAVITY_OR_UTILITY_BLOCKS: frozenset[str] = frozenset({
     "crafting_table", "chest", "anvil", "chipped_anvil", "damaged_anvil",
 })
 _FACES: tuple[Cell, ...] = ((1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0, -1))
-_HORIZ_FACES: tuple[Cell, ...] = ((1, 0, 0), (-1, 0, 0), (0, 0, 1), (0, 0, -1))
 _DIG_FAIL_CODES = frozenset({"dig_unconfirmed", "out_of_reach", "protected_region"})
 
 
@@ -54,12 +52,6 @@ def _is_preemption(err: BaseException) -> bool:
 
 def _same_world(start: Mapping[str, Any], current: Mapping[str, Any]) -> bool:
     return current.get("alive") is not False and start.get("dimension") == current.get("dimension")
-
-def _matches_fluid(blk: Any, names: frozenset[str]) -> bool:
-    if not isinstance(blk, Mapping):
-        return False
-    props = blk.get("properties")
-    return bare(blk.get("name")) in names or (isinstance(props, Mapping) and props.get("waterlogged") in (True, "true"))
 
 def _bounded_move_to(ex: Executor, pos: Sequence[float | int], *, rng: int = 2, timeout: float = 30.0) -> dict:
     try:
@@ -148,12 +140,6 @@ def navigate_to_shaft(
         else:
             if math.dist(cur, entry) > max_dist:
                 return shaft
-            if shaft.get("sealed") and shaft.get("seal_cells"):
-                st = yield from move_segmented(ex, state, entry, rng=2)
-                yield from unseal_shaft_entrance(ex, state, dimension=dimension, shaft=shaft)
-                shaft = memo_for(state).get_mine_shaft(dimension=dimension) or shaft
-                if shaft.get("sealed"):
-                    return shaft
             anchor = route[0]
             st = yield from move_segmented(ex, state, anchor, rng=0 if len(route) > 1 else 2)
             idx = 0
@@ -184,7 +170,7 @@ def find_water_cells(ex: Executor, pos: Sequence[int]) -> list[list[int]]:
     x, y, z = int(pos[0]), int(pos[1]), int(pos[2])
     cells = [(x, y + dy, z) for dy in (-1, 0, 1, 2, 3)]
     blocks = get_cached_blocks(ex, cells)
-    return [list(c) for c in cells if _matches_fluid(blocks.get(c), WATER_BLOCKS)]
+    return [list(c) for c in cells if matches_fluid(blocks.get(c), WATER_BLOCKS)]
 
 
 def column_has_water(ex: Executor, pos: Sequence[int]) -> bool:
@@ -394,7 +380,7 @@ def safe_horizontal_cell(
     ok = (
         bare((blocks.get(floor_c) or {}).get("name")) in solid
         and all(bare((blocks.get(c) or {}).get("name")) in allow for c in (body0, body1, roof_c))
-        and not any(_matches_fluid(blocks.get(c), _FLUID_BLOCKS) for c in neighbors)
+        and not any(matches_fluid(blocks.get(c)) for c in neighbors)
     )
     if ok and avoid_caves:
         if column_touches_natural_cave(ex, [body0, body1], known_air=known_air, player_cell=player_cell):
@@ -493,7 +479,7 @@ def plug_or_detour_water(
     st = state.refresh_status(ex.client, max_age_s=0) or {}
     dim, stance = str(st.get("dimension") or "overworld"), (st if st.get("pos") is not None else state.pos)
     blocks = get_cached_blocks(ex, probe, state=state, dimension=dim)
-    water_cells = [list(c) for c in probe if _matches_fluid(blocks.get(c), WATER_BLOCKS)]
+    water_cells = [list(c) for c in probe if matches_fluid(blocks.get(c), WATER_BLOCKS)]
     if water_cells and (blk := _choose_plug_block(ex, state)) is not None:
         for wpos in water_cells:
             if eye_to_block_dist(stance, wpos) > PLACE_EYE_REACH:
@@ -534,7 +520,7 @@ def _no_adjacent_fluids(ex: Executor, pos: Sequence[int], *, force: bool = False
     bx, by, bz = int(pos[0]), int(pos[1]), int(pos[2])
     cells = [(bx, by, bz), *((bx + dx, by + dy, bz + dz) for dx, dy, dz in _FACES)]
     blocks = get_cached_blocks(ex, cells, force=force)
-    return not any(_matches_fluid(blocks.get(c), _FLUID_BLOCKS) for c in cells)
+    return not any(matches_fluid(block) for block in blocks.values())
 
 _ORE_VALUE_RANK: dict[str, int] = {
     "diamond_ore": 0,
@@ -786,174 +772,3 @@ def branch_mine_level(
     if end_cell != spine_node:
         memo.update_mine_shaft(dimension=dimension, lowest_y=end_cell[1], lowest_pos=end_cell)
     return []
-
-
-def seal_shaft_entrance(
-    ex: Executor,
-    state: State,
-    *,
-    dimension: str = "overworld",
-    shaft: Mapping[str, Any] | None = None,
-) -> Generator[dict, None, list[list[int]]]:
-    """进入地下矿井后在井口喉道放置 1x2 非重力实心方块隔断地面怪物入侵。"""
-    memo = memo_for(state)
-    shaft_rec = shaft or memo.get_mine_shaft(dimension=dimension)
-    if not isinstance(shaft_rec, Mapping) or shaft_rec.get("sealed") is True:
-        return []
-    entry_raw, heading_raw = shaft_rec.get("entry"), shaft_rec.get("heading")
-    if not entry_raw or not heading_raw:
-        return []
-    entry = block_cell(entry_raw)
-    if entry[1] < 48:
-        return []
-    hx, hz = int(heading_raw[0]), int(heading_raw[1])
-    if (hx, hz) not in CARDINALS:
-        return []
-
-    st, cur = _cur_cell(ex, state)
-    if st.get("alive") is False:
-        return []
-    if cur[1] > entry[1] - 2 or cur[1] < entry[1] - 5:
-        return []
-    if _choose_plug_block(ex, state) is None:
-        return []
-
-    dim = str(st.get("dimension") or dimension)
-    stance = st if st.get("pos") is not None else state.pos
-    body = {cur, (cur[0], cur[1] + 1, cur[2])}
-    # 按真实 1x3 下行阶梯几何从深到浅尝试井口喉道：
-    # 平地 entry.y=64 时，第 2/3 级喉道位于地下实心壁内且与地表 y-1 齐平，既可稳固依附岩壁又能彻底挡住地面怪物。
-    candidates: tuple[tuple[tuple[Cell, Cell], bool], ...] = (
-        (((entry[0] + 3 * hx, entry[1] - 2, entry[2] + 3 * hz), (entry[0] + 3 * hx, entry[1] - 1, entry[2] + 3 * hz)), False),
-        (((entry[0] + 2 * hx, entry[1] - 2, entry[2] + 2 * hz), (entry[0] + 2 * hx, entry[1] - 1, entry[2] + 2 * hz)), False),
-        (((entry[0] + hx, entry[1] - 1, entry[2] + hz), (entry[0] + hx, entry[1], entry[2] + hz)), False),
-        (((entry[0] + hx, entry[1], entry[2] + hz), (entry[0] + hx, entry[1] + 1, entry[2] + hz)), False),
-        (((entry[0], entry[1], entry[2]), (entry[0], entry[1] + 1, entry[2])), True),
-    )
-    probe_cells: list[Cell] = []
-    for (c_lo, c_hi), horiz_only in candidates:
-        probe_cells.extend((c_lo, c_hi))
-        faces = _HORIZ_FACES if horiz_only else _FACES
-        for dx, dy, dz in faces:
-            nb = (c_lo[0] + dx, c_lo[1] + dy, c_lo[2] + dz)
-            if nb != c_hi:
-                probe_cells.append(nb)
-    blocks = get_cached_blocks(ex, probe_cells, state=state, dimension=dim)
-
-    chosen_pair: tuple[Cell, Cell] | None = None
-    for (c_lo, c_hi), horiz_only in candidates:
-        if bare((blocks.get(c_lo) or {}).get("name")) not in AIR:
-            continue
-        if c_lo in body or eye_to_block_dist(stance, c_lo) > DIG_EYE_REACH:
-            continue
-        hi_name = bare((blocks.get(c_hi) or {}).get("name"))
-        if hi_name in AIR and (c_hi in body or eye_to_block_dist(stance, c_hi) > DIG_EYE_REACH):
-            continue
-        faces = _HORIZ_FACES if horiz_only else _FACES
-        has_solid_ref = any(
-            nb != c_hi and bare((blocks.get(nb) or {}).get("name")) in _SOLID_ENCLOSURE
-            for dx, dy, dz in faces
-            for nb in ((c_lo[0] + dx, c_lo[1] + dy, c_lo[2] + dz),)
-        )
-        if has_solid_ref:
-            chosen_pair = (c_lo, c_hi)
-            break
-    if chosen_pair is None:
-        return []
-
-    placed_cells: list[list[int]] = []
-    for cell in chosen_pair:
-        if bare((blocks.get(cell) or {}).get("name")) not in AIR:
-            continue
-        plug_blk = _choose_plug_block(ex, state)
-        if plug_blk is None:
-            break
-        st_now, cur_now = _cur_cell(ex, state)
-        stance_now = st_now if st_now.get("pos") is not None else state.pos
-        if cell in (cur_now, (cur_now[0], cur_now[1] + 1, cur_now[2])) or eye_to_block_dist(stance_now, cell) > DIG_EYE_REACH:
-            break
-        try:
-            with track_local_mutation(ex, state, cell, kind="place", dimension=str(st_now.get("dimension") or dim)):
-                res = ex.place(plug_blk, pos=list(cell), stop_on=("death",))
-        except Replan as err:
-            if _is_preemption(err):
-                raise
-            break
-        yield rec("place", res, item=plug_blk, pos=list(cell), reason="seal_shaft_entrance")
-        state.refresh_inventory(ex.client)
-        placed_cells.append(list(cell))
-
-    if placed_cells:
-        memo.update_mine_shaft(dimension=dimension, seal_cells=placed_cells, sealed=True)
-    return placed_cells
-
-
-def unseal_shaft_entrance(
-    ex: Executor,
-    state: State,
-    *,
-    dimension: str = "overworld",
-    shaft: Mapping[str, Any] | None = None,
-) -> Generator[dict, None, int]:
-    """拆开矿井井口封堵方块并刷新台账状态，返回实际清除的封堵方块数量。"""
-    memo = memo_for(state)
-    shaft_rec = shaft or memo.get_mine_shaft(dimension=dimension)
-    if not isinstance(shaft_rec, Mapping) or not shaft_rec.get("seal_cells"):
-        return 0
-    entry_raw = shaft_rec.get("entry")
-    entry = block_cell(entry_raw) if entry_raw is not None else None
-    dug_count = 0
-    remaining: list[list[int]] = []
-
-    for raw_cell in shaft_rec["seal_cells"]:
-        cell = block_cell(raw_cell)
-        bname = block_name(ex, list(cell))
-        if bname in AIR:
-            continue
-        st, cur = _cur_cell(ex, state)
-        stance = st if st.get("pos") is not None else state.pos
-        if eye_to_block_dist(stance, cell) > DIG_EYE_REACH:
-            move_pos = (
-                [entry[0] + 0.5, float(entry[1]), entry[2] + 0.5]
-                if entry is not None and cur[1] >= cell[1]
-                else [cell[0] + 0.5, float(cell[1] - 1), cell[2] + 0.5]
-            )
-            try:
-                moved = _bounded_move_to(ex, move_pos, rng=2, timeout=10.0)
-                yield rec("move_to", moved, pos=move_pos, reason="unseal_shaft_entrance")
-            except Replan as err:
-                if _is_preemption(err):
-                    raise
-                yield rec("move_to", pos=move_pos, error_code=failure(err)[0], reason="unseal_shaft_entrance")
-            st, cur = _cur_cell(ex, state)
-            stance = st if st.get("pos") is not None else state.pos
-            bname = block_name(ex, list(cell))
-            if bname in AIR:
-                continue
-            if eye_to_block_dist(stance, cell) > DIG_EYE_REACH:
-                remaining.append(list(cell))
-                continue
-
-        if bname not in ("dirt", "grass_block", "coarse_dirt") and (pick := best_pickaxe(state)) is not None:
-            yield from prepare_mining_pick(ex, state, allowed=frozenset({pick}))
-        try:
-            with track_local_mutation(ex, state, cell, dimension=str(st.get("dimension") or dimension)):
-                res = ex.dig(list(cell), collect=False)
-        except Replan as err:
-            if _is_preemption(err):
-                raise
-            yield rec("dig", pos=list(cell), error_code=failure(err)[0], reason="unseal_shaft_entrance")
-            remaining.append(list(cell))
-            continue
-        yield rec("dig", res, pos=list(cell), reason="unseal_shaft_entrance")
-        state.refresh_inventory(ex.client)
-        if block_name(ex, list(cell)) in AIR:
-            dug_count += 1
-        else:
-            remaining.append(list(cell))
-
-    if remaining:
-        memo.update_mine_shaft(dimension=dimension, seal_cells=remaining, sealed=True)
-    else:
-        memo.update_mine_shaft(dimension=dimension, seal_cells=[], sealed=False)
-    return dug_count

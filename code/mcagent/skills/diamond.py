@@ -402,11 +402,6 @@ class MineDiamond(Skill):
             else CARDINALS[0]
         )
         stairs = 0
-        shaft_sealed = False
-        try:
-            from .mine_shaft import seal_shaft_entrance
-        except ImportError:
-            seal_shaft_entrance = None
         vc = _voxel_cache(state)
         reach_mod = _reach_mod()
         try:
@@ -637,15 +632,6 @@ class MineDiamond(Skill):
                                 lowest_pos=path[-1],
                                 heading=heading,
                             )
-                    if (
-                        not shaft_sealed
-                        and callable(seal_shaft_entrance)
-                        and stairs >= 3
-                        and path[0][1] >= 48
-                        and path[-1][1] <= path[0][1] - 2
-                    ):
-                        if (yield from seal_shaft_entrance(ex, state, dimension="overworld")):
-                            shaft_sealed = True
                     if stairs % 4 == 0:
                         minerals = list(OVERWORLD_ALL_ORES)
                         observed = scan_blocks(ex, state, minerals, radius=8, limit=12)

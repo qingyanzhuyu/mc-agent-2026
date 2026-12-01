@@ -1,6 +1,7 @@
 """离线单测：统一工作站台账（记账/销账/作用域/持久化）、四级安全回收与床位 30 格无怪带走策略。"""
 from __future__ import annotations
 
+import json
 import os
 import re
 import tempfile
@@ -129,14 +130,21 @@ class WorkstationLedgerTests(unittest.TestCase):
         assert meta is not None
         self.assertEqual(meta["scope"], "field")
 
-        # 登记矿道封口元数据一起持久化
+        # 保留矿道坐标与支道进度；旧检查点里的封口字段不再恢复。
         memo.set_mine_shaft([10, 64, 10], dimension="overworld", lowest_y=58, lowest_pos=[16, 58, 10], heading=(1, 0))
-        memo.update_mine_shaft(dimension="overworld", seal_cells=[[11, 63, 10], [11, 64, 10]], sealed=True)
+        memo.update_mine_shaft(dimension="overworld", branch_level=58, branch_idx=2)
 
         with tempfile.TemporaryDirectory() as tmp:
             ckpt = os.path.join(tmp, "memo.json")
             memo.save_checkpoint(ckpt)
             self.assertTrue(os.path.exists(ckpt))
+            with open(ckpt, encoding="utf-8") as f:
+                saved = json.load(f)
+            saved["primary_mine_shafts"]["overworld"].update(
+                sealed=True, seal_cells=[[11, 63, 10], [11, 64, 10]],
+            )
+            with open(ckpt, "w", encoding="utf-8") as f:
+                json.dump(saved, f)
 
             st2 = State()
             memo2 = memo_for(st2)
@@ -144,11 +152,10 @@ class WorkstationLedgerTests(unittest.TestCase):
             self.assertTrue(memo2.is_camp_station("crafting_table", [1, 64, 0], dimension="overworld"))
             self.assertIn((50, 64, 0), memo2.stations("smithing_table", dimension="overworld"))
             self.assertIn((52, 64, 0), memo2.stations("brewing_stand", dimension="overworld"))
-            shaft2 = memo2.get_mine_shaft(dimension="overworld")
-            self.assertIsNotNone(shaft2)
-            assert shaft2 is not None
-            self.assertTrue(shaft2["sealed"])
-            self.assertEqual(shaft2["seal_cells"], [[11, 63, 10], [11, 64, 10]])
+            self.assertEqual(memo2.get_mine_shaft(dimension="overworld"), {
+                "entry": [10, 64, 10], "lowest_y": 58, "lowest_pos": [16, 58, 10],
+                "heading": [1, 0], "branch_index": {"58": 2},
+            })
 
             # J17 合规：面向 LLM 摘要不得泄露任何坐标数字三元组
             summary = format_memo_summary(st2)

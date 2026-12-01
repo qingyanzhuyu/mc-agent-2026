@@ -11,8 +11,11 @@ from ..runtime import Executor, Replan, State
 from .base import failure, rec
 from .items import AIR, PICKAXE_ORDER, STONE_OR_BETTER_PICKS, bare, block_name
 from .sightline import DIG_EYE_REACH
-from .voxel_cache import get_cached_blocks, has_batch_get_blocks, track_local_mutation
+from .voxel_cache import client_get_blocks_batch, get_cached_blocks, has_batch_get_blocks, track_local_mutation
 
+WATER_BLOCKS = frozenset({"water", "flowing_water", "bubble_column"})
+MINE_FLUIDS = WATER_BLOCKS | {"lava", "flowing_lava"}
+CARDINALS = ((1, 0), (-1, 0), (0, 1), (0, -1))
 PEEL_SURFACE = frozenset(("grass_block", "dirt", "coarse_dirt", "podzol", "leaf_litter"))
 SOLID_SUPPORT = frozenset((
     "stone", "cobblestone", "deepslate", "cobbled_deepslate",
@@ -44,29 +47,37 @@ def under_feet(cur: Sequence[float], pos: Sequence[int]) -> bool:
             and pos[1] < cur[1])
 
 
+def matches_fluid(block: Mapping[str, Any] | None, names: frozenset[str] = MINE_FLUIDS) -> bool:
+    if not block:
+        return False
+    props = block.get("properties")
+    return bare(block.get("name")) in names or (
+        isinstance(props, Mapping) and props.get("waterlogged") in (True, "true")
+    )
+
+
 def _mine_column(
     ex: Executor, pos: Sequence[int], solid: frozenset[str], *, force: bool = False,
 ) -> tuple[str, str, str] | None:
-    """Return the cut names from the same snapshot that passed the support/roof checks."""
+    """Return cut names from the snapshot that passed the support and fluid checks."""
     x, y, z = pos
     cells = [(x, y + dy, z) for dy in (-1, 3, 2, 1, 0)]
+    cells.extend((x + dx, y + dy, z + dz) for dy in (0, 1, 2) for dx, dz in CARDINALS)
     if has_batch_get_blocks(getattr(ex, "client", None)):
         blocks = get_cached_blocks(ex, cells, force=force)
-        names = (bare(blocks[c].get("name")) for c in cells)
     else:
-        names = (block_name(ex, list(c)) for c in cells)
-    allowed = AIR | solid
-    if next(names) not in solid or next(names) not in allowed:
+        blocks = client_get_blocks_batch(ex.client, cells, use_cache=not force)
+    support, roof, head, body, feet = (bare(blocks[cells[i]].get("name")) for i in range(5))
+    if support not in solid or any(name not in AIR and name not in solid for name in (roof, head, body, feet)):
         return None
-    head, body, feet = names
-    if head not in allowed or body not in allowed or feet not in allowed:
+    if any(not block.get("name") or matches_fluid(block) for block in blocks.values()):
         return None
     return head, body, feet
 
 
 def safe_mine_column(ex: Executor, pos: Sequence[int], *,
                      solid: frozenset[str] = SOLID_SUPPORT) -> bool:
-    """Check support, roof and the three cells that would be cut."""
+    """Check the support, roof, three cuts and their four horizontal faces."""
     return _mine_column(ex, pos, solid) is not None
 
 

@@ -142,10 +142,10 @@ def _at_overworld_mine_surface(state: State, st: Mapping[str, Any]) -> bool:
     if dim != "overworld" or not isinstance(pos, (list, tuple)) or len(pos) < 3:
         return False
     y = pos[1]
-    if not isinstance(y, (int, float)) or not (58.0 <= y < math.inf) or state.is_in_sealed_shelter():
-        return False
-    shaft = memo_for(state).get_mine_shaft()
-    return not (shaft and shaft.get("sealed") and y < shaft["entry"][1] - 1)
+    return (
+        isinstance(y, (int, float)) and 58.0 <= y < math.inf
+        and not state.is_in_sealed_shelter() and not is_in_known_mine(state, pos)
+    )
 
 
 def _night_shelter_reason(state: State) -> Optional[str]:
@@ -1793,7 +1793,7 @@ class RulePlanner:
                     continue
                 gear = self._try_make("craft_iron_gear", {"item": item}, state)
                 if gear is not None:
-                    return gear, f"夜间封口挖矿前先用现有铁锭合成 {item}"
+                    return gear, f"夜间下矿前先用现有铁锭合成 {item}"
 
         pick = best_pickaxe(state)
         if pick is None:
@@ -1801,15 +1801,15 @@ class RulePlanner:
 
         candidates: list[tuple[str, dict[str, Any], str]] = []
         if pick in ("iron_pickaxe", "diamond_pickaxe", "netherite_pickaxe") and state.count("diamond") < 5:
-            candidates.append(("mine_diamond", {"count": 3}, "夜间无睡眠，转入封口矿道深层采钻"))
+            candidates.append(("mine_diamond", {"count": 3}, "夜间无睡眠，转入矿道深层采钻"))
         if pick in STONE_OR_BETTER_PICKS and (
             iron_ingots < 12
             or not has_equipped_armor(state)
             or state.count("shield") < 1
             or state.count("iron_pickaxe") < 1
         ):
-            candidates.append(("smelt_iron", {"count": 6}, "夜间无睡眠，转入封口矿道采铁冶炼"))
-        candidates.append(("mine_stone", {"count": 12}, "夜间无睡眠，转入封口矿道安全采石"))
+            candidates.append(("smelt_iron", {"count": 6}, "夜间无睡眠，转入矿道采铁冶炼"))
+        candidates.append(("mine_stone", {"count": 12}, "夜间无睡眠，转入矿道采石"))
 
         for sname, sargs, reason in candidates:
             sk = self._try_make(sname, sargs, state)

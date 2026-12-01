@@ -1,4 +1,4 @@
-"""Dispatch regressions for the first sealed shaft and iron pickaxe."""
+"""Dispatch regressions for the first shaft and iron pickaxe."""
 from dataclasses import replace
 import unittest
 from unittest.mock import Mock, patch
@@ -72,11 +72,10 @@ class PreMineWoodTests(unittest.TestCase):
         ), state)
         self.assertEqual(planner.select(state, []).skill.name, "smelt_iron")
 
-    def test_high_sealed_shaft_is_not_surface_but_its_entrance_is(self):
-        world, state = self.state(pos=[5.7, 99, 0.5])
+    def test_high_shaft_is_not_surface_but_its_entrance_is(self):
+        world, state = self.state(pos=[5.7, 100, 0.5])
         memo = memo_for(state)
         memo.set_mine_shaft((0, 105, 0), lowest_y=100, lowest_pos=(5, 100, 0))
-        memo.update_mine_shaft(sealed=True, seal_cells=[(2, 103, 0), (2, 104, 0)])
         planner = CampaignPlanner(strategy="legacy", ledger=ledger("smelt_iron"))
         self.assertEqual(planner.select(state, []).skill.name, "smelt_iron")
         world.st["pos"] = [0.5, 105, 0.5]

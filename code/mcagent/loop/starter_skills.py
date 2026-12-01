@@ -2844,7 +2844,6 @@ class MineStone(Skill):
         scan_origin: tuple[str, float, float] | None = None
         stair_columns: set[tuple[int, int]] = set()
         tried_approaches: set[tuple[int, int, int]] = set()
-        shaft_sealed = False
         scanned_ores_once = False
 
         def approach_stone(stone, dest, *, rng):
@@ -2865,11 +2864,10 @@ class MineStone(Skill):
             return move
 
         try:
-            from ..skills.mine_shaft import column_touches_natural_cave, plug_cave_breach, seal_shaft_entrance
+            from ..skills.mine_shaft import column_touches_natural_cave, plug_cave_breach
         except ImportError:
             column_touches_natural_cave = None
             plug_cave_breach = None
-            seal_shaft_entrance = None
 
         # 阶梯换向可能单独占一轮，不能截断十级下探。
         for _ in range(want + 2 * self._STAIR_STEP_LIMIT + 6):
@@ -3081,15 +3079,6 @@ class MineStone(Skill):
                             memo.update_mine_shaft(
                                 dimension=dim, lowest_y=sy, lowest_pos=(sx, sy, sz), heading=(dx, dz),
                             )
-                        if (
-                            not shaft_sealed
-                            and callable(seal_shaft_entrance)
-                            and stair_steps_taken >= 3
-                            and ofy >= 48
-                            and sy <= ofy - 2
-                        ):
-                            if (yield from seal_shaft_entrance(ex, state, dimension=dim)):
-                                shaft_sealed = True
                         scanned_ores_once = False
                         scan_origin = None
                         stair_step += 1

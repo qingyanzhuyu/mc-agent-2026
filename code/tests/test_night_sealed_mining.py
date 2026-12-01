@@ -1,4 +1,4 @@
-"""离线单测：夜间未睡眠转封口挖矿策略、自然矿洞避让与挖穿即堵、矿道井口封堵与回程自动拆封。"""
+"""离线单测：夜间挖矿策略、自然矿洞避让与挖穿即堵、矿井往返保持井口开放。"""
 from __future__ import annotations
 
 import time
@@ -8,6 +8,7 @@ import mcagent.loop  # noqa: F401
 from mcagent.loop.policy import RulePlanner
 from mcagent.runtime import State
 from mcagent.skills import base as skill_base
+from mcagent.skills.iron import SmeltIron
 from mcagent.skills.mine_return import return_to_surface_from_mine
 from mcagent.skills.mine_shaft import (
     branch_mine_level,
@@ -15,11 +16,9 @@ from mcagent.skills.mine_shaft import (
     horizontal_step,
     navigate_to_shaft,
     plug_cave_breach,
-    seal_shaft_entrance,
-    unseal_shaft_entrance,
 )
 from mcagent.skills.mining import MineStepUnsafe, mine_step
-from mcagent.skills.testing import GridWorld
+from mcagent.skills.testing import GridWorld, drive
 from mcagent.skills.world_memo import memo_for, reset_all_world_memos
 
 
@@ -261,54 +260,48 @@ class CaveAvoidanceAndPluggingTests(unittest.TestCase):
         self.assertEqual(w.st["pos"], [3.5, 16.0, 0.5])
 
 
-class ShaftEntranceSealAndUnsealTests(unittest.TestCase):
+class OpenShaftEntranceTests(unittest.TestCase):
     def setUp(self) -> None:
         reset_all_world_memos()
         skill_base._COOLDOWN.clear()
 
-    def test_seal_entrance_blocks_surface_and_auto_unseals_on_return_and_reentry(self) -> None:
-        # 构造从地表 (0, 64, 0) 沿 +X 向下 3 级的阶梯矿道，玩家已下至 (3, 61, 0)
-        overrides: dict[tuple[int, int, int], str] = {}
-        for step in range(4):
-            for dy in (0, 1, 2):
-                overrides[(step, 64 - step + dy, 0)] = "air"
-        w = _TunnelWorld(pos=(3.5, 61.0, 0.5), overrides=overrides, surface_y=64)
-        ex, state = w.session()
+    def test_prospect_and_round_trip_leave_the_shaft_entrance_open(self) -> None:
+        world = _TunnelWorld(pos=(0.5, 64.0, 0.5))
+        world.st["is_day"] = False
+        ex, state = world.session()
         memo = memo_for(state)
-        memo.set_mine_shaft([0, 64, 0], dimension="overworld", lowest_y=61, lowest_pos=[3, 61, 0], heading=(1, 0))
+        prospect = SmeltIron(count=1)._prospect(ex, state, set(), in_reach_only=False)
+        self.addCleanup(prospect.close)
 
-        # 1) 进入矿道后封堵地下与地面井口喉道
-        seal_steps, sealed = _run_gen(seal_shaft_entrance(ex, state, dimension="overworld"))
-        self.assertTrue(sealed)
-        self.assertTrue(any(s.get("op") == "place" and s.get("reason") == "seal_shaft_entrance" for s in seal_steps))
-        shaft = memo.get_mine_shaft(dimension="overworld")
-        assert shaft is not None
-        self.assertTrue(shaft["sealed"])
-        self.assertTrue(len(shaft["seal_cells"]) >= 1)
-        for cell in shaft["seal_cells"]:
-            self.assertEqual(w.get_block(cell)["name"], "cobblestone")
+        def descend():
+            for step in prospect:
+                yield step
+                shaft = memo.get_mine_shaft(dimension="overworld")
+                if shaft is not None and shaft["lowest_y"] == 59:
+                    prospect.close()
+                    return
+            self.fail("iron prospect did not descend five steps")
 
-        # 2) 从矿井内部返回地表：自动先拆封井口，再上到地表入口
-        ret_steps, _ = _run_gen(return_to_surface_from_mine(ex, state))
-        self.assertTrue(any(s.get("op") == "dig" and s.get("reason") == "unseal_shaft_entrance" for s in ret_steps))
-        shaft_after_ret = memo.get_mine_shaft(dimension="overworld")
-        assert shaft_after_ret is not None
-        self.assertFalse(shaft_after_ret.get("sealed"))
-        for cell in shaft["seal_cells"]:
-            self.assertEqual(w.get_block(cell)["name"], "air")
+        drive(descend(), ex)
+        self.assertEqual(world.placed, [])
+        self.assertEqual(world.st["pos"], [5.5, 59.0, 0.5])
+        for x in range(1, 6):
+            for dy in (0, 1, 2):
+                self.assertEqual(world.get_block([x, 64 - x + dy, 0])["name"], "air")
 
-        # 3) 再次封堵井口后，从地表侧调用 navigate_to_shaft 下井也会自动先拆封再下探
-        w.st["pos"] = [3.5, 61.0, 0.5]
-        _, sealed2 = _run_gen(seal_shaft_entrance(ex, state, dimension="overworld"))
-        self.assertTrue(sealed2)
-        w.st["pos"] = [0.5, 64.0, 0.5]
-        nav_steps, _ = _run_gen(navigate_to_shaft(ex, state, target_y=61, dimension="overworld"))
-        self.assertTrue(any(s.get("op") == "dig" and s.get("reason") == "unseal_shaft_entrance" for s in nav_steps))
-        self.assertFalse((memo.get_mine_shaft(dimension="overworld") or {}).get("sealed", False))
+        # Re-enter on the real prospect trail before a successful return consumes it.
+        world.st["pos"] = [0.5, 64.0, 0.5]
+        ex.acts.clear()
+        drive(navigate_to_shaft(ex, state, target_y=59, dimension="overworld"), ex)
+        self.assertEqual(world.st["pos"], [5.5, 59.0, 0.5])
 
-        # 直接调用 unseal_shaft_entrance 对未封堵矿井幂等返回 False
-        _, noop = _run_gen(unseal_shaft_entrance(ex, state, dimension="overworld"))
-        self.assertFalse(noop)
+        def return_trip():
+            self.assertTrue((yield from return_to_surface_from_mine(ex, state)))
+
+        drive(return_trip(), ex)
+        self.assertEqual(world.st["pos"], [0.5, 64.0, 0.5])
+        self.assertNotIn("dig", ex.acts)
+        self.assertNotIn("place", ex.acts)
 
 
 class NightCheckMiningPolicyTests(unittest.TestCase):
@@ -325,13 +318,13 @@ class NightCheckMiningPolicyTests(unittest.TestCase):
         assert dec_bed is not None and dec_bed.skill is not None
         self.assertEqual(dec_bed.skill.name, "sleep_in_bed")
 
-        # 2) 夜间无床 + 铁镐 + 健康 -> 转入封口矿道采钻
+        # 2) 夜间无床 + 铁镐 + 健康 -> 转入矿道采钻
         st_dia = _make_night_state(items={"iron_pickaxe": 1, "stone_sword": 1}, time_of_day=15000)
         dec_dia = planner.choose_survival_or_safe_mode(st_dia)
         assert dec_dia is not None and dec_dia.skill is not None
         self.assertEqual(dec_dia.skill.name, "mine_diamond")
 
-        # 3) 夜间无床 + 石镐 + 熔炉 -> 转入封口矿道采铁冶炼
+        # 3) 夜间无床 + 石镐 + 熔炉 -> 转入矿道采铁冶炼
         st_iron = _make_night_state(items={"stone_pickaxe": 1, "furnace": 1, "coal": 4}, time_of_day=15000)
         dec_iron = planner.choose_survival_or_safe_mode(st_iron)
         assert dec_iron is not None and dec_iron.skill is not None

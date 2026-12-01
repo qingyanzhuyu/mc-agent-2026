@@ -20,7 +20,7 @@ from .furnace_lease import (
 from .items import AIR, NAV_FAIL_CODES, STONE_OR_BETTER_PICKS, bare, best_pickaxe, block_name
 from .mine_return import record_mine_trail
 from .mine_shaft import (
-    branch_mine_level, column_has_water, navigate_to_shaft, plug_or_detour_water,
+    branch_mine_level, column_has_water, column_touches_natural_cave, navigate_to_shaft, plug_or_detour_water,
 )
 from .mining import (
     SOLID_SUPPORT, MineStepUnsafe, MiningToolUnavailable, mine_step, prepare_mining_pick,
@@ -783,13 +783,6 @@ class SmeltIron(Skill):
 
         reach_mod = _reach_mod()
         stance_retries = 0
-        shaft_sealed = False
-        try:
-            from .mine_shaft import column_touches_natural_cave, seal_shaft_entrance
-        except ImportError:
-            column_touches_natural_cave = None
-            seal_shaft_entrance = None
-
         try:
             while completed_steps < max_steps:
                 status = _halt_residual_motion(ex, state)
@@ -818,14 +811,11 @@ class SmeltIron(Skill):
                     if (x + dx, z + dz) not in visited
                     and safe_mine_column(ex, [x + dx, y - 1, z + dz])
                 ]
-                if callable(column_touches_natural_cave) and safe_candidates:
-                    non_cave = [
-                        cand for cand in safe_candidates
-                        if not column_touches_natural_cave(ex, cand, prev_cell=(x, y, z))
-                    ]
-                    pos = non_cave[0] if non_cave else safe_candidates[0]
-                else:
-                    pos = safe_candidates[0] if safe_candidates else None
+                non_cave = [
+                    cand for cand in safe_candidates
+                    if not column_touches_natural_cave(ex, cand, prev_cell=(x, y, z))
+                ]
+                pos = (non_cave or safe_candidates)[0] if safe_candidates else None
                 if pos is None:
                     has_water = any(
                         (x + dx, z + dz) not in visited and column_has_water(ex, [x + dx, y - 1, z + dz])
@@ -898,14 +888,6 @@ class SmeltIron(Skill):
                     if state.count("raw_iron_block"):
                         yield from self._unpack_raw_iron_blocks(ex, state)
                     return observation
-                if (
-                    not shaft_sealed
-                    and callable(seal_shaft_entrance)
-                    and completed_steps >= 3
-                    and int(pos[1]) <= start_y - 2
-                ):
-                    if (yield from seal_shaft_entrance(ex, state, dimension=dim)):
-                        shaft_sealed = True
                 if completed_steps > 0 and completed_steps % 4 == 0:
                     yield from mine_reachable_ores_and_record(
                         ex,
