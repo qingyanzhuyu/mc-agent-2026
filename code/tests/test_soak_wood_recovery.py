@@ -8,7 +8,7 @@ import unittest
 
 from mcagent.client import ApiError
 from mcagent.loop import reset_world_memo
-from mcagent.runtime import Replan
+from mcagent.runtime import EnvBlocked, Replan
 from mcagent.skills import make
 from mcagent.skills.base import _COOLDOWN
 from mcagent.skills.testing import drive
@@ -94,13 +94,13 @@ class WoodRecoveryTests(unittest.TestCase):
         self.assertEqual(steps[0]["error_code"], "unreachable")
         self.assertEqual(state.count("oak_log"), 1)
 
-    def test_all_failed_candidates_keep_error_without_retrying_the_same_cluster(self):
+    def test_all_failed_clusters_suspend_wood_and_keep_last_move_diagnostic(self):
         blocks = {(x, 64, 0): "oak_log" for x in range(6, 16)}
         world = WoodFailureWorld(blocks=blocks,
                                  failures={p: "path_not_found" for p in blocks})
         ex, state = world.session()
         skill = make("gather_wood", {"count": 1})
-        with self.assertRaisesRegex(Replan, "path_not_found"):
+        with self.assertRaises(EnvBlocked):
             drive(skill, ex, state)
         self.assertEqual([args["pos"] for name, args in world.calls if name == "move_to"],
                          [[6, 64, 0], [9, 64, 0], [12, 64, 0], [15, 64, 0]])

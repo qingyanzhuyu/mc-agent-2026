@@ -19,7 +19,7 @@ from typing import TYPE_CHECKING, Generator, Iterator, Optional
 
 from ..client import ApiError, Client
 from ..runtime import EnvBlocked, Replan, has_equipped_armor
-from ..skills import nav
+from ..skills import nav, nav_control
 from ..skills.batch_dig import DIG_TARGET_ERRORS, FAST_DIG_REACH, batch_dig_and_collect
 from ..skills.base import Param, Skill, failure, rec
 from ..skills.furnace_lease import has_active_furnace_lease
@@ -43,7 +43,7 @@ from ..skills.registry import register
 from ..skills.shelter_work import MINING_DROPS, mine_in_shelter, require_shelter_worksite, shelter_crafting_table
 from ..skills.sightline import (
     API_DIG_EYE_REACH, DIG_EYE_REACH, STATION_EYE_REACH,
-    block_center, can_reach_block, eye_pos, eye_to_block_dist, voxel_line_cells,
+    block_cell, block_center, can_reach_block, eye_pos, eye_to_block_dist, voxel_line_cells,
 )
 from ..skills.voxel_cache import client_get_blocks_batch
 from ..skills.workstations import reclaim_field_station
@@ -2009,6 +2009,17 @@ class GatherWood(Skill):
                     bad_positions.add(cell)
                     vc and vc.mark_unreachable(self.name, cell, dimension=dim)
 
+    def _climb_path_failure_step(self, ex: "Executor", state: "State", cell: tuple[int, int, int]) -> Generator[dict, None, bool]:
+        # 已开的干燥上阶优先；不为补木向井底退步、拆墙或盲跳。
+        x, y, z = cell
+        for dx, dz in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+            if _is_protected((x + dx, y + 1, z + dz), state=state):
+                continue
+            landed = yield from nav_control.control_climb_stair(ex, state, (dx, dz), start_cell=cell)
+            if landed is not None:
+                return landed  # 最多一次实际起跳，且只认可踩稳在目标上阶。
+        return False
+
     def _gather_nearby_at_night(self, ex: "Executor", state: "State", st: dict, origin: list[float]) -> Iterator[dict]:
         _check_night_starter(state, st)
         radius = 8
@@ -2092,6 +2103,8 @@ class GatherWood(Skill):
         last_nav_err: Optional[Replan] = None
         used_recovery = False
         attempts = stale_memo_skips = consecutive_stalls = 0
+        no_path_cell: Optional[tuple[int, int, int]] = None
+        no_path_count = 0
         retry_nearest = False
         scan_pos: Optional[tuple[float, ...]] = None
         scan_time = 0.0
@@ -2219,14 +2232,24 @@ class GatherWood(Skill):
                         code = _starter_move_failure(ex, e)
                         retry_nearest = True
                         failed_move = rec("move_to", pos=target, error_code=code)
+                        if code == "path_not_found":
+                            move_cell = block_cell(cur)
+                            no_path_count = no_path_count + 1 if no_path_cell == move_cell else 1
+                            no_path_cell = move_cell
+                        else:
+                            no_path_cell, no_path_count = None, 0
+                        recover_step = no_path_count == 2 and not used_recovery
                         recover_stance = code == "stalled" and not used_recovery and not high_target
                         escaped = False
                         try:
-                            if recover_stance:
+                            if recover_stance or recover_step:
                                 used_recovery = True
                                 yield failed_move
-                                _, cur = _refresh_stance(ex, state)
-                                escaped, _ = yield from _run_nav_recovery(ex, state, cur, dest=target, stalled=True)
+                                if recover_step:
+                                    escaped = yield from self._climb_path_failure_step(ex, state, move_cell)
+                                else:
+                                    _, cur = _refresh_stance(ex, state)
+                                    escaped, _ = yield from _run_nav_recovery(ex, state, cur, dest=target, stalled=True)
                         finally:
                             if not escaped:
                                 self._cool_move_target(
@@ -2235,9 +2258,11 @@ class GatherWood(Skill):
                         if escaped:
                             # 卡的是旧站位而非目标；已确认移位，可从新站位重新选目标。
                             consecutive_stalls = 0
+                            no_path_cell, no_path_count = None, 0
+                            scan_pos = None
                             continue
                         last_nav_err = e
-                        if not recover_stance:
+                        if not (recover_stance or recover_step):
                             yield failed_move
                         consecutive_stalls = consecutive_stalls + 1 if code in _WOOD_STALL_CODES else 0
                         if consecutive_stalls >= 2:
@@ -2248,6 +2273,7 @@ class GatherWood(Skill):
                     _check_local_action(result)
                     moved_for_target = True
                     consecutive_stalls = 0
+                    no_path_cell, no_path_count = None, 0
                     st, cur = _refresh_stance(ex, state)
                     if eye_to_block_dist(st, target) <= DIG_EYE_REACH and not can_reach_block(ex, st, target, reach=DIG_EYE_REACH):
                         yield from _clear_los(ex, state, st, target, max_clear=2, reach=DIG_EYE_REACH, vc=vc, dim=dim)
@@ -2266,6 +2292,7 @@ class GatherWood(Skill):
                     bad_positions.add(t_key)
                     continue
 
+            no_path_cell, no_path_count = None, 0
             try:
                 dug_res = yield from nav.dig_with_recovery(ex, state, target, collect=True)
                 dug_since_scan = bare(dug_res.get("dug")) in ALL_LOGS
@@ -2295,6 +2322,15 @@ class GatherWood(Skill):
             state.refresh_inventory(ex.client)
 
         if total_logs(state) <= start_logs:
+            if no_path_count >= 2:
+                end_st, end = _refresh_stance(ex, state)
+                if _dim_of(end_st) == dim and end_st.get("on_ground") and block_cell(end) == no_path_cell:
+                    raise EnvBlocked(
+                        "同站位多处原木无可达路径，近场上阶未能打开路线，挂起补木",
+                        missing_predicate="reachable_log_route",
+                        searched_volume="已尝试的原木目标与相邻有承重的上阶",
+                        wake_on="cell_or_inventory_changed",
+                    ) from last_nav_err
             if last_nav_err is not None:
                 raise last_nav_err
             raise _no_wood_blocked()

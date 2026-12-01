@@ -8,8 +8,9 @@ from mcagent.loop.policy import CampaignPlanner, RulePlanner
 from mcagent.runtime import EnvBlocked
 from mcagent.skills import base, make
 from mcagent.skills.furnace_lease import lease_book_for
-from mcagent.skills.testing import GridWorld
+from mcagent.skills.testing import GridWorld, drive
 from mcagent.skills.world_memo import memo_for
+from tests.test_gather_wood_scan_cache import StairWoodWorld
 
 
 def ledger(goal):
@@ -97,6 +98,31 @@ class PreMineWoodTests(unittest.TestCase):
                 self.assertFalse(waiting.cooldown_blocked, "waiting for wood must not abandon the mining goal")
                 clock.return_value += 30.0
             self.assertEqual(planner.select(state, failures).skill.name, "gather_wood")
+
+    def test_exhausted_wood_routes_release_mining_at_same_stance(self):
+        trees = [(8, 109, 0), (12, 110, 0)]
+        world = StairWoodWorld(trees)
+        world.blocks[(1, 107, 0)] = "lava"  # The sole supported upper exit isn't safe.
+        world.items.update(stone_pickaxe=1, cooked_beef=6, oak_log=9)
+        world.st["is_day"] = True
+        ex, state = world.session()
+        planner = CampaignPlanner(strategy="rule", ledger=ledger("mine_stone"))
+
+        wood = planner.select(state, []).skill
+        self.assertEqual((wood.name, wood.args["count"]), ("gather_wood", 1))
+        with self.assertRaises(EnvBlocked) as caught:
+            drive(wood, ex, state)
+        planner.record_environment_block(wood, caught.exception, state)
+        self.assertEqual(planner.select(state, []).skill.name, "mine_stone")
+        self.assertEqual(state.count("oak_log"), 9)
+        self.assertNotIn("control", ex.acts)
+
+        # An unchanged stance stays blocked past all ordinary failure cooldowns.
+        with patch.object(base.time, "time", return_value=base.time.time() + 180.0):
+            self.assertEqual(planner.select(state, []).skill.name, "mine_stone")
+        world.st["pos"] = [0.5, 107.0, 1.5]
+        state.set_status(world.status())
+        self.assertEqual(planner.select(state, []).skill.name, "gather_wood")
 
     def test_exempts_non_surface_non_day_unsafe_and_targeted_mining(self):
         for status, target in (

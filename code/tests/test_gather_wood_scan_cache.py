@@ -6,7 +6,7 @@ from unittest.mock import patch
 from mcagent.client import ApiError
 from mcagent.loop import starter_skills
 from mcagent.loop.starter_skills import GatherWood, reset_world_memo
-from mcagent.runtime import Replan
+from mcagent.runtime import EnvBlocked, Replan
 from mcagent.skills.base import failure
 from mcagent.skills.testing import drive
 from tests.test_loop_soak import RichGridWorld
@@ -35,6 +35,23 @@ class WoodWorld(RichGridWorld):
         ]
 
 
+class StairWoodWorld(WoodWorld):
+    def __init__(self, logs):
+        super().__init__(logs, failed_moves=logs)
+        self.st.update(pos=[0.5, 106.0, 0.5], dimension="overworld")
+        self.blocks.update({
+            (0, 105, 0): "dirt", (-1, 104, 0): "dirt",
+            (1, 106, 0): "dirt", (2, 106, 0): "dirt", (2, 107, 0): "dirt",
+        })
+
+    def control(self, **keys):
+        self.calls.append(("control", keys))
+        if keys.get("forward") and keys.get("jump") and keys["yaw"] < 0:
+            self.st["pos"] = [1.5, 107.0, 0.5]
+            self.failed_moves.clear()
+        return {"pos": list(self.st["pos"]), "on_ground": True}
+
+
 class GatherWoodScanCacheTests(unittest.TestCase):
     def setUp(self):
         reset_world_memo()
@@ -47,14 +64,27 @@ class GatherWoodScanCacheTests(unittest.TestCase):
         world = WoodWorld([a, b, c, d, e], failed_moves=[a, b, c, d, e])
         ex, state = world.session()
 
-        with self.assertRaises(Replan) as caught:
+        with self.assertRaises(EnvBlocked) as caught:
             drive(GatherWood(count=1), ex, state)
 
-        self.assertEqual(failure(caught.exception)[0], "path_not_found")
+        self.assertEqual(caught.exception.missing_predicate, "reachable_log_route")
         self.assertEqual(world.wood_trace(), [
             ("find_blocks", 32), ("move_to", a), ("move_to", b),
             ("find_blocks", 64), ("move_to", c), ("move_to", d), ("move_to", e),
         ])
+
+    def test_stationary_path_misses_climb_supported_step_before_retrying_tree(self):
+        first, second = (-5, 108, 0), (-9, 108, 0)
+        world = StairWoodWorld([first, second])
+        ex, state = world.session()
+
+        steps = drive(GatherWood(count=1), ex, state)
+
+        self.assertEqual([s["error_code"] for s in steps[:2]], ["path_not_found"] * 2)
+        jumps = [keys for op, keys in world.calls if op == "control" and keys.get("jump")]
+        self.assertEqual(len(jumps), 1)
+        self.assertEqual(state.count("oak_log"), 1)
+        self.assertIn(("dig", second), world.wood_trace())
 
     def test_refreshes_both_radii_at_distance_or_age_limit(self):
         first, second, new_log = (36, 64, 0), (44, 64, 0), (54, 64, 0)
