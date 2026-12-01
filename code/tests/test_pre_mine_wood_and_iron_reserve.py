@@ -1,14 +1,17 @@
 """Dispatch regressions for the first shaft and iron pickaxe."""
 from dataclasses import replace
+from functools import partial
 import unittest
 from unittest.mock import Mock, patch
 
 from mcagent.client import ApiError
+from mcagent.loop import starter_skills
 from mcagent.loop.goals import GOAL_MAP
 from mcagent.loop.policy import CampaignPlanner, RulePlanner
-from mcagent.runtime import EnvBlocked
+from mcagent.runtime import EnvBlocked, Replan
 from mcagent.skills import base, make
 from mcagent.skills.furnace_lease import lease_book_for
+from mcagent.skills.reach import settle_dry_landing
 from mcagent.skills.testing import GridWorld, drive
 from mcagent.skills.world_memo import memo_for
 from tests.test_gather_wood_scan_cache import StairWoodWorld
@@ -190,6 +193,51 @@ class PreMineWoodTests(unittest.TestCase):
                 world.st["pos"] = [0.1, 104.0, 1.7]  # Same chunk, different stance.
                 state.set_status(world.status())
                 self.assertEqual(planner.select(state, []).skill.name, "gather_wood")
+
+    def test_wood_watchdog_stop_uses_landed_stance_to_release_mining(self):
+        origin = (0.3, 100.0, 0.8)
+        trees = ((7, 104, 0), (13, 104, 0))
+        blocks = {(0, 99, 0): "grass_block", (0, 99, 1): "grass_block"}
+        for x, y, z in trees:
+            blocks[x, y, z] = "oak_log"
+            blocks[x, y - 1, z] = "dirt"
+        for landing in (origin, (0.3, 100.0, 1.8), None):
+            with self.subTest(landing=landing):
+                world = SightlineSkillWorld(
+                    pos=origin, blocks=blocks, items={"oak_log": 8, "stone_pickaxe": 1, "cooked_beef": 6},
+                )
+                world.st.update(is_day=True, dimension="overworld")
+                ex, state = world.session()
+                planner = CampaignPlanner(strategy="rule", ledger=ledger("mine_stone"))
+                wood = planner.select(state, []).skill
+                self.assertEqual((wood.name, wood.args["count"]), ("gather_wood", 2))
+
+                def watchdog_stop(*args, **kwargs):
+                    # The stop response and immediate status still show the last hop.
+                    world.st.update(pos=[origin[0], origin[1] + 0.4, origin[2]], on_ground=False)
+                    raise ApiError("stalled", "stalled_early", {"pos": world.st["pos"]})
+
+                def tick(_):
+                    if landing is not None:
+                        world.st.update(pos=list(landing), on_ground=True)
+
+                with (
+                    patch.object(world, "move_to", side_effect=watchdog_stop),
+                    patch.object(starter_skills, "settle_dry_landing", partial(settle_dry_landing, sleep_fn=tick)),
+                ):
+                    if landing != origin:
+                        with self.assertRaisesRegex(Replan, "stalled_early"):
+                            drive(wood, ex, state)
+                    else:
+                        with self.assertRaises(EnvBlocked) as caught:
+                            drive(wood, ex, state)
+                        self.assertEqual(caught.exception.missing_predicate, "reachable_log_route")
+                        planner.record_environment_block(wood, caught.exception, state)
+                        self.assertEqual(planner.select(state, []).skill.name, "mine_stone")
+                        world.st.update(pos=[0.3, 100.0, 1.8])
+                        state.set_status(world.status())
+                        self.assertEqual(planner.select(state, []).skill.name, "gather_wood")
+                self.assertEqual(ex.acts, ["move_to", "move_to"])
 
     def test_exempts_non_surface_non_day_unsafe_and_targeted_mining(self):
         for status, target in (

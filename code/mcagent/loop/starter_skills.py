@@ -2451,10 +2451,17 @@ class GatherWood(Skill):
         if total_logs(state) <= start_logs:
             if stalled_site is not None or no_path_count >= 2:
                 end_st, end = _refresh_stance(ex, state)
+                was_airborne = end_st.get("on_ground") is False
+                if was_airborne:
+                    # /stop can release the pathfinder mid-hop. Compare the landed cell.
+                    end_st = settle_dry_landing(ex, state)
+                    end = end_st.get("pos") or state.pos
                 end_site = (_dim_of(end_st), block_cell(end))
-                if end_st.get("on_ground") and (
+                if end_st.get("on_ground") is True and (
                     end_site == stalled_site or (no_path_count >= 2 and end_site == (dim, no_path_cell))
                 ):
+                    if was_airborne:
+                        card_hit("C-268", "补木寻路结束后复查落地，同格无产出，挂起补木")
                     raise EnvBlocked(
                         "同站位找不到可砍原木，接近或挖掘受阻，挂起补木",
                         missing_predicate="reachable_log_route",
