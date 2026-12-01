@@ -2356,13 +2356,10 @@ class TestSoakDeepSeg01Deaths(unittest.TestCase):
         self.assertEqual(len(w.move_targets), 1)
         self.assertLessEqual(w.move_targets[0][1], 12.0, f"expected distant/deep ore timeout <=12s, got {w.move_targets}")
         # 2) [-7, 5, 49] 超时后同矿脉 [-7, 5, 48] 必须联动拉黑，不再二次发起 move_to
-        excl = _session_excluded_for(ex.client, state, {"dimension": "overworld", "pos": [3.5, 16.0, 50.5]})
-        self.assertIn((-7, 5, 49), excl)
-        self.assertIn((-7, 5, 48), excl)
+        self.assertEqual(_session_excluded_for(ex.client, state).points, {(-7, 5, 49), (-7, 5, 48)})
         # 3) 跨区块后（[-34, 61, 52]）仍保留不可达矿点黑名单
-        excl_other_chunk = _session_excluded_for(ex.client, state, {"dimension": "overworld", "pos": [-34.5, 61.0, 52.3]})
-        self.assertIn((-7, 5, 49), excl_other_chunk)
-        self.assertIn((-7, 5, 48), excl_other_chunk)
+        state.set_status({**state.st, "pos": [-34.5, 61.0, 52.3]})
+        self.assertEqual(_session_excluded_for(ex.client, state).points, {(-7, 5, 49), (-7, 5, 48)})
 
     def test_seg25_safe_dry_shore_away_caps_get_block_probes_and_early_exits(self) -> None:
         # 复现 seg-25 INC-004 死前 2.37s 卡顿（440.15s..442.52s）：地下洞穴水池 [57, 40, -158] 遇 7.7m 苦力怕时，

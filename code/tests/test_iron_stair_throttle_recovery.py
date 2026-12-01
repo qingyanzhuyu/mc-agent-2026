@@ -6,7 +6,7 @@ import unittest
 from unittest.mock import patch
 
 from mcagent.runtime import Replan
-from mcagent.skills.iron import IRON_ORES, SmeltIron
+from mcagent.skills.iron import IRON_ORES, SmeltIron, _OreExclusions
 from mcagent.skills.mining import mine_step
 from mcagent.skills.scripted_world import ScriptedWorld
 from mcagent.skills.testing import GridWorld, drive
@@ -39,7 +39,7 @@ class IronStairScanTests(unittest.TestCase):
         found = []
 
         def run():
-            found.extend((yield from SmeltIron()._prospect(ex, state, set(), in_reach_only=False)))
+            found.extend((yield from SmeltIron()._prospect(ex, state, _OreExclusions(), in_reach_only=False)))
 
         drive(run(), ex)
         return found

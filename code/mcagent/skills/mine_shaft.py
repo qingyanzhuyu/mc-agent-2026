@@ -6,7 +6,7 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Collection, Generator, Mapping, Sequence
+from collections.abc import Callable, Collection, Generator, Mapping, Sequence
 from typing import Any
 
 from ..runtime import EnvBlocked, Executor, Replan, State
@@ -114,6 +114,19 @@ def _shaft_route(state: State, entry: Cell, low: Cell, target_y: int) -> list[Ce
     return route
 
 
+def shaft_waypoints(state: State, shaft: Mapping[str, Any], *, target_y: int) -> list[Cell]:
+    """Return the observed route connected to the recorded entrance."""
+    entry, low = block_cell(shaft["entry"]), block_cell(shaft["lowest_pos"])
+    route = _shaft_route(state, entry, low, target_y)
+    if len(route) == 1 and low != entry:
+        # A camp marker may describe the floor; trail cells describe feet.
+        above = (entry[0], entry[1] + 1, entry[2])
+        foot_route = _shaft_route(state, above, low, target_y)
+        if len(foot_route) > 1:
+            return foot_route
+    return route
+
+
 def navigate_to_shaft(
     ex: Executor, state: State, *, target_y: int, dimension: str = "overworld", max_dist: float = 96.0,
 ) -> Generator[dict, None, dict[str, Any]]:
@@ -124,13 +137,7 @@ def navigate_to_shaft(
     shaft = resolve_shaft_entry(ex, state, dimension=dimension, max_camp_dist=max_dist)
     entry = block_cell(shaft["entry"])
     low = block_cell(shaft["lowest_pos"])
-    route = _shaft_route(state, entry, low, target_y)
-    if len(route) == 1 and low != entry:
-        # A camp marker may describe the floor; trail cells describe feet.
-        above = (entry[0], entry[1] + 1, entry[2])
-        foot_route = _shaft_route(state, above, low, target_y)
-        if len(foot_route) > 1:
-            route = foot_route
+    route = shaft_waypoints(state, shaft, target_y=target_y)
     anchor = entry
     try:
         if cur in route[1:] and cur[1] < entry[1]:
@@ -540,6 +547,7 @@ def _scan_and_collect_bonus(
     ex: Executor, state: State, *, target_ores: Collection[str], bonus_ores: Collection[str],
     allowed_picks: frozenset[str], scan_radius: int, dimension: str,
     excluded_set: set[Cell], tried_bonus: set[Cell], collect_bonus: bool,
+    skip_target: Callable[[Cell], bool] | None,
 ) -> Generator[dict, None, list[list[int]]]:
     types = list(dict.fromkeys([*target_ores, *bonus_ores, *ores_for_dimension(dimension)]))
     if not types:
@@ -572,7 +580,8 @@ def _scan_and_collect_bonus(
             continue
         bname = bare(entry.get("name")).strip().lower()
         if bname in target_set or (not bname and not bonus_set):
-            target_hits.append(list(cell))
+            if skip_target is None or not skip_target(cell):
+                target_hits.append(list(cell))
         elif collect_bonus and (bname in bonus_set or ore_category(bname) is not None) and cell not in tried_bonus:
             bonus_hits.append((bname, list(cell)))
     if target_hits:
@@ -615,6 +624,7 @@ def branch_mine_level(
     solid: frozenset[str] = SOLID_SUPPORT,
     rib_spacing: int = HERRINGBONE_RIB_SPACING,
     collect_bonus: bool = True,
+    skip_target: Callable[[Cell], bool] | None = None,
 ) -> Generator[dict, None, list[list[int]]]:
     """在固定 Y 矿层执行鱼骨挖矿法：左右支道各挖 `max_length`（默认 16）格，回主干道后沿脊柱推进 `rib_spacing`（默认 3）格。
 
@@ -657,7 +667,7 @@ def branch_mine_level(
         return (yield from _scan_and_collect_bonus(
             ex, state, target_ores=target_ores, bonus_ores=bonus_ores, allowed_picks=allowed_picks,
             scan_radius=scan_radius, dimension=dimension, excluded_set=excluded_set, tried_bonus=tried_bonus,
-            collect_bonus=collect_bonus,
+            collect_bonus=collect_bonus, skip_target=skip_target,
         ))
 
     def _dig_straight_corridor(direction: tuple[int, int], steps_budget: int) -> Generator[dict, None, list[list[int]]]:
@@ -699,9 +709,10 @@ def branch_mine_level(
                 if not recovered_straight:
                     break
             ahead_hits = [
-                [next_cell[0], next_cell[1] + dy, next_cell[2]] for dy in (0, 1)
-                if (next_cell[0], next_cell[1] + dy, next_cell[2]) not in excluded_set
-                and block_name(ex, [next_cell[0], next_cell[1] + dy, next_cell[2]]) in target_set
+                list(cell) for dy in (0, 1)
+                if (cell := (next_cell[0], next_cell[1] + dy, next_cell[2])) not in excluded_set
+                and block_name(ex, cell) in target_set
+                and (skip_target is None or not skip_target(cell))
             ]
             if ahead_hits:
                 return ahead_hits

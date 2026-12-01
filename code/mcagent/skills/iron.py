@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import math
 import time
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Collection, Generator, Iterator, Optional, Sequence
 from weakref import WeakKeyDictionary
 
@@ -25,6 +26,7 @@ from .items import AIR, NAV_FAIL_CODES, PLACEABLE_BLOCKS, STONE_OR_BETTER_PICKS,
 from .mine_return import record_mine_trail
 from .mine_shaft import (
     branch_mine_level, column_has_water, column_touches_natural_cave, navigate_to_shaft, plug_or_detour_water,
+    shaft_waypoints,
 )
 from .mining import (
     CARDINALS, SOLID_SUPPORT, WATER_BLOCKS, MineStepUnsafe, MiningToolUnavailable, dry_footing,
@@ -91,6 +93,11 @@ SHALLOW_IRON_Y = 16
 MAX_PROSPECT_STEPS = 56
 MAX_ORE_ROUTE_FAILURES = 3
 ORE_VEIN_RADIUS = 3.5  # 与慢路由失败的矿簇判据一致。
+_SURFACE_Y = 58
+_SURFACE_ORE_DY = 14
+_UNDERGROUND_ORE_DY = 20
+_SHAFT_WAYPOINT_RADIUS = 16
+_ORE_FACES = ((0, 1, 0), (0, -1, 0), (1, 0, 0), (-1, 0, 0), (0, 0, 1), (0, 0, -1))
 POLL_SECONDS = 2.0  # §4.9: 每次查看都会重新打开炉窗，不用高频轮询。
 _SHORE_RADIUS = 12
 _SHORE_FLOORS = SOLID_SUPPORT | frozenset(PLACEABLE_BLOCKS) | {
@@ -99,7 +106,7 @@ _SHORE_FLOORS = SOLID_SUPPORT | frozenset(PLACEABLE_BLOCKS) | {
 }
 _SHORE_FLOOR_TYPES = tuple(sorted(_SHORE_FLOORS))
 _SHORE_WATER = WATER_BLOCKS | {"seagrass", "tall_seagrass", "kelp", "kelp_plant"}
-# 同连接、维度、区块和生存阶段共享不可达矿点记忆，及水矿洞/已耗尽矿井区块黑名单。
+# 矿点与洞簇黑名单跨区块共享，积水与耗尽矿井另记。
 _SESSION_EXCLUDED = WeakKeyDictionary()
 _FLOODED_CHUNKS = WeakKeyDictionary()
 _EXHAUSTED_SHAFTS = WeakKeyDictionary()
@@ -418,16 +425,28 @@ def _record_station(state: "State", kind: str, pos, dimension: str = "overworld"
         rec_fn(kind, pos, dimension=dimension)
 
 
-def _session_excluded_for(client: object, state: "State", status: dict) -> set[tuple[int, int, int]]:
-    # 按 (维度, 生命期) 共享不可达矿点黑名单，不随跨区块清空：
-    # 防止 scout_island 挪出 1 区块后 navigate_to_shaft 回到同一矿井反复重试同一批死矿浪费 10 分钟。
-    deaths = tuple(state.deaths)
-    scope = (status.get("dimension"), deaths[-1:])
+def _cave_band(pos: Sequence[int]) -> tuple[int, int, int]:
+    x, y, z = pos
+    return x // 16, z // 16, y // 8
+
+
+@dataclass(slots=True)
+class _OreExclusions:
+    points: set[tuple[int, int, int]] = field(default_factory=set)
+    caves: set[tuple[int, int, int]] = field(default_factory=set)
+
+    def blocks_walk(self, ex: "Executor", stance, pos: Sequence[int]) -> bool:
+        # New cuts may expose a block we can dig without retrying the failed route.
+        return (bool(self.caves) and _cave_band(pos) in self.caves
+                and not can_reach_block(ex, stance, pos, reach=MINING_REACH))
+
+
+def _session_excluded_for(client: object, state: "State") -> _OreExclusions:
+    scope = state.world_scope()
     entry = _SESSION_EXCLUDED.get(client)
     if entry is None or entry[0] != scope:
-        fresh: set[tuple[int, int, int]] = set()
-        _SESSION_EXCLUDED[client] = (scope, fresh)
-        return fresh
+        entry = (scope, _OreExclusions())
+        _SESSION_EXCLUDED[client] = entry
     return entry[1]
 
 
@@ -445,6 +464,32 @@ def _fuels_for(state: "State") -> tuple[tuple[str, int], ...]:
 
 class _OreRouteUnconfirmed(Replan):
     pass
+
+
+class _OreApproachFailed(NavRouteBlocked):
+    def __init__(self, err: NavRouteBlocked, start_y: float):
+        super().__init__(str(err))
+        self.start_y = start_y
+
+
+def _ore_walk_tier(pos: Sequence[int], cur: Sequence[float]) -> int:
+    dy = abs(pos[1] - cur[1])
+    horizontal_sq = (pos[0] + 0.5 - cur[0]) ** 2 + (pos[2] + 0.5 - cur[2]) ** 2
+    if dy <= 6 and horizontal_sq <= 32**2:
+        return 0
+    if dy <= 12 and horizontal_sq <= 48**2:
+        return 1
+    return 2
+
+
+def _nearby_shaft_waypoints(state: "State", shaft: dict | None, cur: Sequence[float]) -> list:
+    if shaft is None:
+        return []
+    route = shaft_waypoints(state, shaft, target_y=shaft["lowest_y"])
+    if len(route) < 2:
+        return []  # A recorded entrance/bottom pair alone does not prove a connected route.
+    waypoints = [(x + 0.5, y, z + 0.5) for x, y, z in route]
+    return waypoints if any(math.dist(cur, wp) <= _SHAFT_WAYPOINT_RADIUS for wp in waypoints) else []
 
 
 def _log_for_fuel(stock, fuels, count: int) -> Optional[str]:
@@ -615,7 +660,13 @@ class SmeltIron(Skill):
             if not can_reach_block(ex, stance, pos, reach=MINING_REACH):
                 # GoalNear uses block cells. If already in range, tighten the goal to actually move.
                 rng = 1 if math.dist(block_cell(cur), block_cell(pos)) <= 2 else 2
-                status = yield from move_segmented(ex, state, pos, rng=rng)
+                try:
+                    status = yield from move_segmented(ex, state, pos, rng=rng)
+                except NavRouteBlocked as err:
+                    # A preflight rejection has no failed action receipt.
+                    if drop == "raw_iron" and err.__cause__ is not None:
+                        raise _OreApproachFailed(err, cur[1]) from err
+                    raise
                 if (reach_mod is not None and hasattr(reach_mod, "settle_dry_landing")
                         and not status.get("on_ground")
                         and not status.get("in_water")
@@ -687,11 +738,11 @@ class SmeltIron(Skill):
 
     def _ore_candidates(
         self, ex: "Executor", state: "State", radius: int | None = None, *,
-        excluded: Collection[tuple[int, int, int]] = (),
+        excluded: _OreExclusions | None = None,
         in_reach_only: bool = False,
         max_dy: Optional[float] = None,
         status: dict | None = None,
-    ) -> list:
+    ) -> list[list[int]]:
         if radius is None:
             radius = math.ceil(API_DIG_EYE_REACH) if in_reach_only else RADIUS
         limit = 16 if in_reach_only else 64
@@ -702,11 +753,14 @@ class SmeltIron(Skill):
         cur = status.get("pos") or state.pos
         stance = status if status.get("pos") is not None else cur
         dim = str(status.get("dimension") or "overworld")
+        if excluded is None:
+            excluded = _session_excluded_for(ex.client, state)
         cur_cell = tuple(map(math.floor, cur))
         vc = voxel_cache_for(state)
         vc.ingest_find_blocks(found, dimension=dim, client=ex.client)
         vc.clear_stance_blacklist_if_moved(cur)
-        memo_for(state).ingest_find_blocks(found, dimension=dim, origin=stance)
+        memo = memo_for(state)
+        memo.ingest_find_blocks(found, dimension=dim, origin=stance)
         raw_hp = status.get("health", 20.0)
         hp_val = float(raw_hp) if isinstance(raw_hp, (int, float)) and not isinstance(raw_hp, bool) and math.isfinite(raw_hp) else 20.0
         low_hp_fragile = (
@@ -716,58 +770,60 @@ class SmeltIron(Skill):
             and state.count("shield") < 1
             and (hp_val <= 12.0 or (hp_val < 16.0 and inventory_food_restore(state) < 4))
         )
+        nearby_shaft = None
+
+        def eligible(pos: Sequence[int]) -> bool:
+            nonlocal nearby_shaft
+            dy = abs(pos[1] - cur[1])
+            if dy > _UNDERGROUND_ORE_DY or (max_dy is not None and dy > max_dy):
+                return False
+            if tuple(pos) in excluded.points or under_feet(cur, pos):
+                return False
+            if cur[1] >= _SURFACE_Y and dy > _SURFACE_ORE_DY:
+                if nearby_shaft is None:
+                    nearby_shaft = _nearby_shaft_waypoints(state, memo.get_mine_shaft(dimension=dim), cur)
+                center = (pos[0] + 0.5, pos[1], pos[2] + 0.5)
+                if not any(math.dist(center, wp) <= _SHAFT_WAYPOINT_RADIUS for wp in nearby_shaft):
+                    return False
+            if vc.is_unreachable("smelt_iron", pos, dimension=dim, stance_cell=cur_cell):
+                return False
+            if low_hp_fragile and pos[1] < _SURFACE_Y:
+                eye_dist = eye_to_block_dist(stance, pos)
+                if eye_dist > MINING_REACH and (pos[1] < cur[1] - 3 or eye_dist > 10.0):
+                    return False
+            if in_reach_only:
+                return can_reach_block(ex, stance, pos, reach=MINING_REACH)
+            return not excluded.blocks_walk(ex, stance, pos)
+
         cands = [
-            b["pos"] for b in blocks
-            if isinstance(b.get("pos"), list) and len(b["pos"]) == 3
-            and tuple(b["pos"]) not in excluded
-            and not vc.is_unreachable("smelt_iron", b["pos"], dimension=dim, stance_cell=cur_cell)
-            and (max_dy is None or abs(b["pos"][1] - cur[1]) <= max_dy)
-            and not under_feet(cur, b["pos"])
-            and not (
-                low_hp_fragile
-                and b["pos"][1] < 58
-                and eye_to_block_dist(stance, b["pos"]) > MINING_REACH
-                and (b["pos"][1] < cur[1] - 3 or eye_to_block_dist(stance, b["pos"]) > 10.0)
-            )
-            and (not in_reach_only or can_reach_block(ex, stance, b["pos"], reach=MINING_REACH))
+            pos for b in blocks if isinstance(pos := b.get("pos"), list) and len(pos) == 3 and eligible(pos)
         ]
-        if not in_reach_only and len(cands) > 1:
-            cands.sort(
-                key=lambda p: (
-                    0 if abs(p[1] - cur[1]) <= 8.0 else (1 if abs(p[1] - cur[1]) <= 12.0 else 2),
-                    eye_to_block_dist(stance, p),
-                )
-            )
-        if not in_reach_only and not cands:
-            memo_max_dist = float(radius) if radius <= 8 else float(max(radius, 48))
+        if in_reach_only:
+            return cands
+        if not cands:
             memo_hits = query_harvestable_memo_ores(
                 state,
                 ("iron_ore",),
                 dimension=dim,
-                max_dist=memo_max_dist,
-                excluded=excluded,
+                max_dist=float(radius if radius <= 8 else max(radius, 48)),
+                excluded=excluded.points,
                 origin=stance,
             )
-            memo_filtered = [
-                list(cell) for _, cell in memo_hits
-                if not vc.is_unreachable("smelt_iron", cell, dimension=dim, stance_cell=cur_cell)
-                and (max_dy is None or abs(cell[1] - cur[1]) <= max_dy)
-                and not under_feet(cur, cell)
-                and not (
-                    low_hp_fragile
-                    and cell[1] < 58
-                    and eye_to_block_dist(stance, cell) > MINING_REACH
-                    and (cell[1] < cur[1] - 3 or eye_to_block_dist(stance, cell) > 10.0)
-                )
-            ]
-            if len(memo_filtered) > 1:
-                memo_filtered.sort(
-                    key=lambda p: (
-                        0 if abs(p[1] - cur[1]) <= 8.0 else (1 if abs(p[1] - cur[1]) <= 12.0 else 2),
-                        eye_to_block_dist(stance, p),
-                    )
-                )
-            return memo_filtered
+            cands = [list(cell) for _, cell in memo_hits if eligible(cell)]
+        if len(cands) > 1:
+            cands.sort(key=lambda pos: (_ore_walk_tier(pos, cur), eye_to_block_dist(stance, pos)))
+            if _ore_walk_tier(cands[1], cur) == 0:
+                # §3.3 also counts transparent faces. Only probe until we can choose
+                # the next target; _collect observes the rest again after each attempt.
+                for i, (x, y, z) in enumerate(cands):
+                    if _ore_walk_tier(cands[i], cur) != 0:
+                        break
+                    faces = [(x + dx, y + dy, z + dz) for dx, dy, dz in _ORE_FACES]
+                    neighbors = vc.get_blocks_batch(ex.client, faces, dimension=dim)
+                    if any(bare(b.get("name")) in AIR for b in neighbors.values()):
+                        if i:
+                            cands.insert(0, cands.pop(i))
+                        break
         return cands
 
     @staticmethod
@@ -782,10 +838,10 @@ class SmeltIron(Skill):
         return (0, 1) if dz >= 0 else (0, -1)
 
     def _prospect(
-        self, ex: "Executor", state: "State", excluded: set[tuple[int, int, int]], *,
+        self, ex: "Executor", state: "State", excluded: _OreExclusions, *,
         in_reach_only: bool, checked_wide_shallow: bool = False,
     ) -> Iterator[dict]:
-        # API §3.3 允许 radius <= 64，但仍只返回暴露矿，不能据空扫描断言环境无矿。
+        # API §3.3 只返回暴露矿，不能据空扫描断言环境无矿。
         if not in_reach_only:
             candidates = self._ore_candidates(ex, state, radius=64, excluded=excluded)
             if candidates:
@@ -881,11 +937,11 @@ class SmeltIron(Skill):
         backtracks = 0
         water_plug_failures = 0
         water_blocked = False
-        has_deep_excluded = any(p[1] <= start[1] - 4 for p in excluded)
+        has_deep_excluded = any(p[1] <= start[1] - 4 for p in excluded.points)
         if existing_shaft is not None and not has_deep_excluded:
             heading = (int(existing_shaft["heading"][0]), int(existing_shaft["heading"][1]))
         else:
-            heading = self._initial_heading(start, excluded)
+            heading = self._initial_heading(start, excluded.points)
         waypoints: list[list[float]] = [[start[0] + 0.5, float(start_y), start[2] + 0.5]]
 
         def observe_step(status: dict) -> list | None:
@@ -926,7 +982,7 @@ class SmeltIron(Skill):
                     start, start_y, start_chunk = (x, y, z), y, next_chunk
                     waypoints = [[x + 0.5, float(y), z + 0.5]]
                     visited.clear()
-                    heading = self._initial_heading(start, excluded)
+                    heading = self._initial_heading(start, excluded.points)
                     backtracks = stance_retries = water_plug_failures = 0
                     shaft_start_step = completed_steps
                     existing_shaft, new_shaft = None, True
@@ -1030,7 +1086,7 @@ class SmeltIron(Skill):
                         scan_radius=8,
                         max_mine=2,
                         dimension=dim,
-                        excluded=excluded,
+                        excluded=excluded.points,
                         target_ores=IRON_ORES,
                         skip_target_ores=True,
                         allow_scan=True,
@@ -1041,6 +1097,10 @@ class SmeltIron(Skill):
 
         cur_end = tuple(map(math.floor, (state.refresh_status(ex.client, max_age_s=0).get("pos") or state.pos)))
         if not water_blocked and cur_end[1] <= SHALLOW_IRON_Y:
+            def skip_target(cell) -> bool:
+                stance = state.st if state.st.get("pos") is not None else state.pos
+                return excluded.blocks_walk(ex, stance, cell)
+
             branch_ores = yield from branch_mine_level(
                 ex,
                 state,
@@ -1051,7 +1111,8 @@ class SmeltIron(Skill):
                 max_length=16,
                 scan_stride=3,
                 dimension=dim,
-                excluded=excluded,
+                excluded=excluded.points,
+                skip_target=skip_target if excluded.caves else None,
             )
             if branch_ores or state.count("raw_iron") >= 1 or state.count("raw_iron_block") >= 1:
                 return branch_ores
@@ -1074,19 +1135,20 @@ class SmeltIron(Skill):
             f"浅矿目标 Y≈{SHALLOW_IRON_Y}）；需换区域探索",
             missing_predicate="exposed_iron",
             searched_volume=(f"起点 {start} 暴露矿扫描{scan_scope}；"
-                             f"跳过 {len(excluded)} 个已试不可达矿点；至 {end} 阶梯 {completed_steps}/{max_steps} 级"),
+                             f"跳过 {len(excluded.points)} 个已试矿点与 {len(excluded.caves)} 个洞簇；"
+                             f"至 {end} 阶梯 {completed_steps}/{max_steps} 级"),
             wake_on="chunk_moved",
         )
 
-    def _skip_uncollected_ore(self, ex, state, pos, previous_loss, candidates, excluded):
+    def _skip_uncollected_ore(self, ex, state, pos, previous_loss, candidates, excluded: _OreExclusions):
         cell = tuple(pos)
-        excluded.add(cell)
+        excluded.points.add(cell)
         nearby = self._ore_candidates(ex, state, radius=8, excluded=excluded, max_dy=4.0)
         same_vein = previous_loss is not None and math.dist(previous_loss, cell) <= ORE_VEIN_RADIUS
         blocked = set()
         if same_vein:
             # 挖掉第二块可能露出之前未见的矿；以两次失收为种子，纳入相连的已观测矿格。
-            observed = {tuple(p) for p in (*candidates, *nearby)} - excluded
+            observed = {tuple(p) for p in (*candidates, *nearby)} - excluded.points
             blocked = {p for p in observed if min(math.dist(p, cell), math.dist(p, previous_loss)) <= ORE_VEIN_RADIUS}
             frontier = list(blocked)
             observed.difference_update(blocked)
@@ -1096,12 +1158,12 @@ class SmeltIron(Skill):
                 frontier.extend(neighbors)
                 blocked.update(neighbors)
                 observed.difference_update(neighbors)
-            excluded.update(blocked)
+            excluded.points.update(blocked)
         yield rec("ore_route_skip", pos=pos, error_code="drop_uncollected", vein_blacklisted=len(blocked))
-        return same_vein, any(tuple(p) not in excluded for p in nearby)
+        return same_vein, any(tuple(p) not in excluded.points for p in nearby)
 
     def _sweep_adjacent_vein(
-        self, ex: "Executor", state: "State", excluded: set[tuple[int, int, int]],
+        self, ex: "Executor", state: "State", excluded: _OreExclusions,
     ) -> Iterator[dict]:
         """采满当次目标粗铁后，检查紧邻 5 格内同矿脉暴露铁矿并顺手挖完，避免重复下矿。"""
         if self.args["count"] < 2 or best_pickaxe(state) not in STONE_OR_BETTER_PICKS:
@@ -1128,7 +1190,7 @@ class SmeltIron(Skill):
                 code, _ = failure(err)
                 if code in ("dead", "not_ready") or _is_ore_preemption(err, code):
                     raise
-                excluded.add(tuple(vpos))
+                excluded.points.add(tuple(vpos))
                 state.refresh_inventory(ex.client)
                 if best_pickaxe(state) not in STONE_OR_BETTER_PICKS:
                     return
@@ -1139,7 +1201,7 @@ class SmeltIron(Skill):
         if state.count("raw_iron_block") >= 1:
             yield from self._unpack_raw_iron_blocks(ex, state)
         status = state.refresh_status(ex.client, max_age_s=0)
-        excluded = _session_excluded_for(ex.client, state, status)
+        excluded = _session_excluded_for(ex.client, state)
         if state.count("raw_iron") >= self.args["count"]:
             return
         dim_col = bare((status or {}).get("dimension") or "overworld").strip().lower() or "overworld"
@@ -1156,9 +1218,9 @@ class SmeltIron(Skill):
                 return
         cur_col = (status.get("pos") or state.pos) if isinstance(status, dict) else state.pos
         route_failures = (
-            sum(1 for p in excluded if math.hypot(p[0] - cur_col[0], p[2] - cur_col[2]) <= 32.0)
+            sum(1 for p in excluded.points if math.hypot(p[0] - cur_col[0], p[2] - cur_col[2]) <= 32.0)
             if isinstance(cur_col, (list, tuple)) and len(cur_col) >= 3
-            else len(excluded)
+            else len(excluded.points)
         )
         checked_wide_shallow = False
         previous_loss = None
@@ -1191,7 +1253,7 @@ class SmeltIron(Skill):
                 same_vein, has_more = yield from self._skip_uncollected_ore(
                     ex, state, pos, previous_loss, candidates, excluded,
                 )
-                if not has_more and not (same_vein and any(tuple(p) not in excluded for p in candidates)):
+                if not has_more and not (same_vein and any(tuple(p) not in excluded.points for p in candidates)):
                     if state.count("raw_iron"):
                         return
                     raise
@@ -1223,20 +1285,26 @@ class SmeltIron(Skill):
                     or not route_skip
                 ):
                     raise
-                excluded.add(tuple(pos))
+                excluded.points.add(tuple(pos))
                 err_st = state.refresh_status(ex.client, max_age_s=0)
                 err_cur = err_st.get("pos") or state.pos
                 err_dim = str(err_st.get("dimension") or "overworld")
                 vc_err = voxel_cache_for(state)
+                cave_fields = {}
+                if isinstance(err, _OreApproachFailed) and _session_excluded_for(ex.client, state) is excluded:
+                    descent = err.start_y - pos[1]
+                    if descent > _SURFACE_ORE_DY or (pos[1] < _SURFACE_Y and descent > 6):
+                        band = _cave_band(pos)
+                        excluded.caves.add(band)
+                        cave_fields["cave_band"] = band
                 if code in ("timeout", "move_timeout", "stalled"):
-                    # 慢速路由超时/卡停（如跨洞深矿 [-7, 5, 49]）：联动拉黑同矿脉簇（<=3.5 格）并以非站位绑定 TTL=180s 记忆，
-                    # 防止逐块重试紧邻同矿脉 [-7, 5, 48] 浪费数分钟；快失败 path_not_found / dig_skip 仍仅拉黑单块。
+                    # 慢速失败仍覆盖跨区块或跨高度带的紧邻矿脉。
                     vein_cluster = [pos] + [
                         c for c in candidates
                         if tuple(c) != tuple(pos) and math.dist(c, pos) <= ORE_VEIN_RADIUS
                     ]
                     for vp in vein_cluster:
-                        excluded.add(tuple(vp))
+                        excluded.points.add(tuple(vp))
                         vc_err.mark_unreachable(
                             "smelt_iron",
                             vp,
@@ -1252,7 +1320,7 @@ class SmeltIron(Skill):
                         stance_cell=tuple(map(math.floor, err_cur)),
                     )
                 route_failures += 1
-                yield rec("ore_route_skip", pos=pos, error_code=code)
+                yield rec("ore_route_skip", pos=pos, error_code=code, **cave_fields)
                 state.refresh_inventory(ex.client)
                 continue
             previous_loss = None

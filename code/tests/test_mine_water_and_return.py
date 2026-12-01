@@ -5,7 +5,7 @@ import unittest
 from contextlib import closing
 
 from mcagent.client import ApiError
-from mcagent.skills.iron import SmeltIron
+from mcagent.skills.iron import SmeltIron, _OreExclusions
 from mcagent.skills.mine_return import record_mine_trail, return_to_surface_from_mine
 from mcagent.skills.mining import MineStepUnsafe, mine_step, safe_mine_column
 from mcagent.skills.sightline import block_cell
@@ -65,7 +65,7 @@ class MineWaterAndReturnTests(unittest.TestCase):
         world = _PlateauWorld(pos=(0.5, 105, 0.5), items={"stone_pickaxe": 1},
                               blocks={(1, y, 0): "stone" for y in range(103, 106)})
         ex, state = world.session()
-        with closing(SmeltIron(count=1)._prospect(ex, state, set(), in_reach_only=False)) as prospect:
+        with closing(SmeltIron(count=1)._prospect(ex, state, _OreExclusions(), in_reach_only=False)) as prospect:
             def first_cut():
                 for step in prospect:
                     yield step

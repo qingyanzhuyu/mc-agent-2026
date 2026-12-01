@@ -4,7 +4,7 @@ from unittest.mock import patch
 
 from mcagent.client import ApiError
 from mcagent.runtime import Replan, SafetyMonitor
-from mcagent.skills.iron import SmeltIron
+from mcagent.skills.iron import SmeltIron, _OreExclusions
 from mcagent.skills.testing import GridWorld, drive
 
 
@@ -144,7 +144,7 @@ class IronFallPreemptionTests(unittest.TestCase):
         world.st["pos"] = [8.5, 64.0, 0.5]
         world.items["raw_iron"] = 2
         ex, state = world.session()
-        excluded = set()
+        excluded = _OreExclusions()
         skill = SmeltIron(count=2)
         with patch.object(world, "dig", side_effect=ApiError("interrupted", "stopped")):
             with self.assertRaisesRegex(Replan, "interrupted"):

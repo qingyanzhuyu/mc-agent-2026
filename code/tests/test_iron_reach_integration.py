@@ -95,10 +95,11 @@ class IronReachIntegrationTests(unittest.TestCase):
 
     def test_elevation_preference_sorting_and_3d_distance_tiebreak(self) -> None:
         blocks = {
-            (1, 45, 0): "iron_ore",   # deep: abs(dy)=19 > 12 (tier 2)
+            (1, 45, 0): "iron_ore",   # outside the surface cap
+            (1, 50, 0): "iron_ore",   # abs(dy)=14 (tier 2)
             (1, 54, 0): "iron_ore",   # mid:  abs(dy)=10 <= 12 (tier 1)
-            (10, 64, 0): "iron_ore",  # shallow far: abs(dy)=0 <= 8 (tier 0)
-            (2, 64, 0): "iron_ore",   # shallow near: abs(dy)=0 <= 8 (tier 0)
+            (10, 64, 0): "iron_ore",  # tier 0, farther
+            (2, 64, 0): "iron_ore",   # tier 0, nearer
             (5, 53, 0): "iron_ore",   # mid far: abs(dy)=11 <= 12 (tier 1)
         }
         world = _ReachIronWorld(blocks=blocks)
@@ -106,7 +107,7 @@ class IronReachIntegrationTests(unittest.TestCase):
         cands = SmeltIron()._ore_candidates(ex, state, radius=32)
         self.assertEqual(
             cands,
-            [[2, 64, 0], [10, 64, 0], [1, 54, 0], [5, 53, 0], [1, 45, 0]],
+            [[2, 64, 0], [10, 64, 0], [1, 54, 0], [5, 53, 0], [1, 50, 0]],
         )
 
     def test_voxel_cache_blacklist_skipping_and_dig_invalidation(self) -> None:

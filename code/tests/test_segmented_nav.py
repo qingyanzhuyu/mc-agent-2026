@@ -6,7 +6,7 @@ from unittest.mock import patch
 from mcagent.client import ApiError
 from mcagent.runtime import EnvBlocked, Replan
 from mcagent.skills import nav
-from mcagent.skills.iron import SmeltIron
+from mcagent.skills.iron import SmeltIron, _OreExclusions
 from mcagent.skills.mine_return import record_mine_trail
 from mcagent.skills.mine_shaft import navigate_to_shaft
 from mcagent.skills.mining import mine_step
@@ -112,7 +112,7 @@ class SegmentedNavTests(unittest.TestCase):
         world.st.update(in_water=True)
         ex, state = world.session()
         with self.assertRaises(EnvBlocked) as blocked:
-            drive(SmeltIron(count=1)._prospect(ex, state, set(), in_reach_only=False), ex)
+            drive(SmeltIron(count=1)._prospect(ex, state, _OreExclusions(), in_reach_only=False), ex)
         self.assertEqual(blocked.exception.missing_predicate, 'exposed_iron')
         self.assertEqual(block_cell(state.pos), (3, 64, 0))
         self.assertFalse(state.st['in_water'])

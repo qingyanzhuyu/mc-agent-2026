@@ -8,7 +8,7 @@ import mcagent.loop  # noqa: F401
 from mcagent.loop.policy import RulePlanner
 from mcagent.runtime import State
 from mcagent.skills import base as skill_base
-from mcagent.skills.iron import SmeltIron
+from mcagent.skills.iron import SmeltIron, _OreExclusions
 from mcagent.skills.mine_return import return_to_surface_from_mine
 from mcagent.skills.mine_shaft import (
     branch_mine_level,
@@ -270,7 +270,7 @@ class OpenShaftEntranceTests(unittest.TestCase):
         world.st["is_day"] = False
         ex, state = world.session()
         memo = memo_for(state)
-        prospect = SmeltIron(count=1)._prospect(ex, state, set(), in_reach_only=False)
+        prospect = SmeltIron(count=1)._prospect(ex, state, _OreExclusions(), in_reach_only=False)
         self.addCleanup(prospect.close)
 
         def descend():

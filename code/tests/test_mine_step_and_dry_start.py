@@ -3,7 +3,7 @@ from unittest.mock import patch
 
 from mcagent.client import ApiError
 from mcagent.runtime import EnvBlocked, Replan
-from mcagent.skills.iron import IRON_ORES, SmeltIron
+from mcagent.skills.iron import IRON_ORES, SmeltIron, _OreExclusions
 from mcagent.skills.mine_return import recorded_mine_waypoints
 from mcagent.skills.mining import mine_step
 from mcagent.skills.testing import GridWorld, drive
@@ -111,7 +111,7 @@ class MineStepAndDryStartTests(unittest.TestCase):
         world = ReseatedWorld()
         ex, state = world.session()
         with patch("mcagent.skills.mining.time"):
-            steps = drive(SmeltIron(count=1)._prospect(ex, state, set(), in_reach_only=True), ex)
+            steps = drive(SmeltIron(count=1)._prospect(ex, state, _OreExclusions(), in_reach_only=True), ex)
         self.assertIn("stair_land_realign", [step.get("reason") for step in steps])
         self.assertIn([2, 63, 0], [step["pos"] for step in steps if step["op"] == "dig"])
         self.assertEqual(state.pos, [3.5, 62, 0.5])

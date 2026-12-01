@@ -409,18 +409,28 @@ class SmeltIronTests(unittest.TestCase):
 
         world.move_to = reject_direct_deep_goal
         steps, _, state = self.run_skill(world, count=1)
-        self.assertEqual((steps[0]["op"], steps[0]["pos"]), ("ore_route_skip", deep_ore))
+        self.assertNotIn("ore_route_skip", [step["op"] for step in steps])
+        self.assertEqual(next(step["pos"] for step in steps if step["op"] == "dig"), [1, 64, 0])
         self.assertEqual(world.blocks[tuple(deep_ore)], "iron_ore")
         self.assertEqual(state.count("iron_ingot"), 1)
 
     def test_exhausted_direct_routes_switch_to_local_stair_scan(self):
-        deep_ores = [(x, 35, 1) for x in range(2, 6)]
+        # Distinct cave bands within the surface cap can still exhaust the direct route budget.
+        deep_ores = [(2, 51, 1), (2, 51, -3), (-4, 51, 2), (-5, 51, -3)]
         world = ProspectingWorld(
             blocks={**dict.fromkeys(deep_ores, "iron_ore"), (1, 62, 0): "stone",
                     (1, 64, 0): "dirt", (2, 64, 0): "iron_ore"},
             exposed_after={(2, 64, 0): (1, 64, 0)},
             views=[view(), view(output=1), view()],
         )
+        move = world.move_to
+
+        def reject_approach_before_cut(*args, **kwargs):
+            if (1, 64, 0) in world.blocks:
+                raise ApiError("path_not_found", "No path to the cave")
+            return move(*args, **kwargs)
+
+        world.move_to = reject_approach_before_cut
         steps, _, state = self.run_skill(world, count=1)
         skipped = [tuple(step["pos"]) for step in steps if step["op"] == "ore_route_skip"]
         self.assertEqual(skipped, deep_ores[:3])
@@ -967,7 +977,7 @@ class SmeltIronTests(unittest.TestCase):
         reset_world_memo()
         self.addCleanup(reset_iron_memo)
         self.addCleanup(reset_world_memo)
-        deep_ores = [(x, 35, 1) for x in range(2, 5)]
+        deep_ores = [(x, 54, 1) for x in range(2, 5)]
         stair_blocks = {(x, y, 0): "stone" for x in range(1, 5) for y in range(63 - x, 64)}
         surface_far = {(20, 63, 0): "grass_block"}
         lower_ledge = {(x, 57, 1): "stone" for x in (0, 1)}
@@ -987,11 +997,11 @@ class SmeltIronTests(unittest.TestCase):
         ex, state = world.session()
         with self.assertRaises(EnvBlocked):
             drive(SmeltIron(count=1), ex, state)
-        self.assertEqual(len(rejected), len(deep_ores))
+        self.assertEqual(len(rejected), 1)
         self.assertEqual(int(state.pos[1]), 62)
         self.assertEqual(len(MINE_TRAILS[state].trails), 1)
 
-        # 同一区块再次进入 SmeltIron：不再对已知死洞的 3 个铁矿重复发 move_to。
+        # 同一洞簇再次进入 SmeltIron 时不再触发移动。
         rejected.clear()
         with self.assertRaises(EnvBlocked):
             drive(SmeltIron(count=1), ex, state)
