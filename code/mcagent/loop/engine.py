@@ -75,10 +75,11 @@ _CHUNK_LOADING_CODES = frozenset({"not_loaded", "not_ready", "not_connected"})
 
 
 @dataclass
-class _PendingChunkRecovery:
+class _PendingSessionRecovery:
     pre_death_inv: dict[str, int]
-    death_confirmed: bool
-    triggered_death_loop: bool
+    death_confirmed: bool = False
+    triggered_death_loop: bool = False
+    waiting_for_spawn: bool = False
 
 
 # 沿途低频增量扫描：按维度分组的结构指纹标签与高价值机会实体白名单
@@ -193,7 +194,7 @@ class MainLoop:
         self._clock = clock
         self._outage_since: Optional[float] = None
         self._refresh_not_ready_streak = 0
-        self._pending_chunk_recovery: Optional[_PendingChunkRecovery] = None
+        self._pending_session_recovery: Optional[_PendingSessionRecovery] = None
         self._fast_fail_streak: Optional[tuple[tuple[str, str, str], int]] = None
         self.transient_faults = 0
         # 3 层同位冷却空转脱困状态机（normal -> local_retry -> relocate -> goal_abandoned）
@@ -911,6 +912,9 @@ class MainLoop:
         except ApiError as e:
             if e.kind == FATAL:
                 raise
+            if (pending := self._pending_session_recovery) is not None:
+                pending.death_confirmed |= e.code in _DEATH_CODES
+                pending.triggered_death_loop |= e.code == "death_loop_cooldown"
             self._note_outage(e)
             self.transient_faults += 1
             wait_s = self._backoff_s(self.config.transient_retries)
@@ -920,6 +924,18 @@ class MainLoop:
         self._refresh_not_ready_streak = 0
         self._outage_since = None
         return recovered_death
+
+    @staticmethod
+    def _status_unready(st: dict) -> bool:
+        # Without a ready flag, the login placeholder is not a usable position.
+        ready = st.get("ready")
+        return ready is False or (ready is None and st.get("pos") == [0, 0, 0])
+
+    def _defer_unready_dispatch(self, pre_inv_fp: dict[str, int]) -> bool:
+        if not self._status_unready(self.state.st):
+            return False
+        self._pending_session_recovery = _PendingSessionRecovery(pre_inv_fp, waiting_for_spawn=True)
+        return True
 
     def _wait_ready_guarded(self) -> Optional[dict]:
         """启动时等 ready 和脚下区块；超过停机上限返回 None。"""
@@ -969,17 +985,17 @@ class MainLoop:
         """等待会话 ready、背包可读和脚下区块；返回是否恢复了一次真实死亡。"""
         t0 = self._clock()
         deadline = t0 + self.config.respawn_timeout_s
-        triggered_death_loop = bool(initial_err and initial_err.code == "death_loop_cooldown")
-        death_confirmed = (
+        pending = self._pending_session_recovery
+        if pending is None:
+            pending = self._pending_session_recovery = _PendingSessionRecovery(pre_death_inv)
+        # Hold dispatch even if ready or inventory times out before the chunk fence.
+        pending.triggered_death_loop |= bool(initial_err and initial_err.code == "death_loop_cooldown")
+        pending.death_confirmed |= (
             death_signaled or self._is_dead_now()
             or bool(initial_err and initial_err.code in _DEATH_CODES)
         )
-        pending = self._pending_chunk_recovery
-        if pending is not None:
-            death_confirmed |= pending.death_confirmed
-            triggered_death_loop |= pending.triggered_death_loop
         last_st = self.state.snapshot()
-        waiting_for_spawn = bool(initial_err and initial_err.code == "not_ready")
+        pending.waiting_for_spawn |= bool(initial_err and initial_err.code == "not_ready")
         spawn_stalled_since: Optional[float] = None
         spawn_connect_attempted = False
 
@@ -998,12 +1014,13 @@ class MainLoop:
                 st = self.client.status()
                 self.state.set_status(st)
                 last_st = st
+                pending.death_confirmed |= self._is_dead_now()
                 alive = st.get("alive", True)
                 ready = alive and st.get("ready", False)
                 if not ready:
-                    if st.get("pos") == [0, 0, 0] and (alive or waiting_for_spawn):
+                    if st.get("pos") == [0, 0, 0] and (alive or pending.waiting_for_spawn):
                         not_ready = True
-                    elif alive and not waiting_for_spawn:
+                    elif alive and not pending.waiting_for_spawn:
                         self.client.wait_ready(timeout=min(45.0, max(5.0, deadline - self._clock())))
             except ApiError as e:
                 if e.kind == FATAL:
@@ -1021,9 +1038,9 @@ class MainLoop:
                         if e2.kind == FATAL:
                             raise
                         e = e2
-                death_confirmed |= e.code in _DEATH_CODES
+                pending.death_confirmed |= e.code in _DEATH_CODES
                 if e.code == "death_loop_cooldown":
-                    triggered_death_loop = True
+                    pending.triggered_death_loop = True
                     rem = float(e.extra.get("cooldown_remaining_seconds", 60) or 60)
                     wait_s = min(310.0, max(1.0, rem + 2.0))
                     self.log(f"[loop] 触发 death_loop_cooldown，冷却 {wait_s:.1f}s 后重连...")
@@ -1045,7 +1062,7 @@ class MainLoop:
                     else:
                         break
 
-            waiting_for_spawn |= not_ready
+            pending.waiting_for_spawn |= not_ready
             if not_ready and last_st.get("pos") == [0, 0, 0]:
                 now = self._clock()
                 if spawn_stalled_since is None:
@@ -1063,10 +1080,6 @@ class MainLoop:
         else:
             raise ApiError("not_ready", f"重生/会话恢复超时 ({self._clock() - t0:.1f}s)")
 
-        # A failed fence can leave /status reporting ready; retry recovery before planning.
-        self._pending_chunk_recovery = _PendingChunkRecovery(
-            pre_death_inv, death_confirmed, triggered_death_loop,
-        )
         loaded_st = self._wait_chunk_loaded(st=last_st)
         if loaded_st is not last_st:
             last_st = loaded_st
@@ -1077,10 +1090,10 @@ class MainLoop:
         recovery_ms = (self._clock() - t0) * 1000.0
         self.state.drain(self.client)
         deaths_len = len(self.state.deaths)
-        death_confirmed |= deaths_len > self._seen_deaths_len
+        pending.death_confirmed |= deaths_len > self._seen_deaths_len
         self._seen_deaths_len = deaths_len
-        self._pending_chunk_recovery = None
-        if not death_confirmed:
+        self._pending_session_recovery = None
+        if not pending.death_confirmed:
             self.log(f"[loop] 会话恢复就绪 ({recovery_ms:.0f}ms) pos={self.state.pos}")
             return False
 
@@ -1090,7 +1103,7 @@ class MainLoop:
         after_fp = _inv_fingerprint(inv) or {}
         lost_items = {
             k: int(v) - int(after_fp.get(k, 0))
-            for k, v in (pre_death_inv or {}).items()
+            for k, v in pending.pre_death_inv.items()
             if int(v) > int(after_fp.get(k, 0))
         }
         if isinstance(death_pos, (list, tuple)) and len(death_pos) >= 3:
@@ -1111,9 +1124,9 @@ class MainLoop:
                 respawn_ms=recovery_ms,
                 cause=cause,
                 death_pos=death_pos,
-                before_inv_fp=pre_death_inv,
+                before_inv_fp=pending.pre_death_inv,
                 after_inv_fp=after_fp,
-                triggered_death_loop=triggered_death_loop,
+                triggered_death_loop=pending.triggered_death_loop,
             )
         return True
 
@@ -1255,10 +1268,10 @@ class MainLoop:
                     stop_reason = budget
                     break
 
-                pending = self._pending_chunk_recovery
+                pending = self._pending_session_recovery
                 if pending is not None:
                     if self.config.stop_on_death and (pending.death_confirmed or self._is_dead_now()):
-                        self._record_death_and_stop(pending.pre_death_inv, cause_hint="chunk_recovery")
+                        self._record_death_and_stop(pending.pre_death_inv, cause_hint="session_recovery")
                         stop_reason = "death_stopped"
                         break
                     if self._recover_guarded(pending.pre_death_inv):
@@ -1309,6 +1322,8 @@ class MainLoop:
                     elif self._outage_exceeded():
                         stop_reason = "transient_outage"
                         break
+                    continue
+                if self._defer_unready_dispatch(pre_inv_fp):
                     continue
 
                 self._record_current_biome()
@@ -1435,6 +1450,11 @@ class MainLoop:
                             stop_reason = f"idle:{decision.reason}"
                             break
                         continue
+                # Selection can run while the monitor publishes a new status.
+                if self._defer_unready_dispatch(pre_inv_fp):
+                    if callable(release := getattr(self.planner, "release_skill_materials", None)):
+                        release()
+                    continue
 
                 active_skill = decision.skill
                 skill_start_pos = self._pos_tuple(self.state.st)
@@ -1532,20 +1552,39 @@ class MainLoop:
                             or self._is_dead_now()
                         )
                         needs_session_recovery = is_real_death or code == "not_connected"
+                        recovery_err = e if isinstance(e, ApiError) else None
                         self.recent_failures.append(f"{active_skill.name}: {e}")
                         self.log(f"[loop] 技能中断 {active_skill}: {e}")
                         if not needs_session_recovery:
+                            st = self.state.st
+                            # API §5: a lone not_ready can be endpoint-specific. Check the
+                            # session, not just the inventory cache left by the monitor.
                             try:
-                                self.state.refresh_status(self.client, max_age_s=0)
+                                if not (code == "not_ready" and self._status_unready(st)
+                                        and time.monotonic() - self.state.status_at <= self.state.config.status_ttl_s):
+                                    st = self.state.refresh_status(self.client, max_age_s=0)
+                                if self._status_unready(st):
+                                    needs_session_recovery = True
+                                    recovery_err = ApiError("not_ready", "状态确认会话尚未就绪")
+                                elif code == "not_ready" and not self._is_dead_now():
+                                    self.state.invalidate_inventory()
+                                    self.state.refresh_inventory(self.client)
                             except ApiError as refresh_err:
                                 if refresh_err.kind == FATAL:
                                     raise
                                 # 会话类错误按死亡/断线恢复；网关抖动不算死亡，留给下一拍退避刷新
-                                if refresh_err.code in SESSION_CODES:
+                                if refresh_err.code in SESSION_CODES or (code == refresh_err.code == "not_ready"):
                                     needs_session_recovery = True
                                     is_real_death = refresh_err.code in _DEATH_CODES
+                                    recovery_err = refresh_err
                                 else:
                                     self._note_outage(refresh_err)
+                            is_real_death |= self._is_dead_now()
+                            needs_session_recovery |= is_real_death
+                        spawn_unready = (
+                            needs_session_recovery and not is_real_death
+                            and recovery_err is not None and recovery_err.code == "not_ready"
+                        )
                         if not needs_session_recovery and code in ("interrupted", "busy"):
                             stop_fn = getattr(self.executor, "stop", None)
                             if code == "busy":
@@ -1582,7 +1621,9 @@ class MainLoop:
                         ):
                             self._mark_relog_escape_failure()
                         environment = e if isinstance(e, EnvBlocked) and not needs_session_recovery else None
-                        outcome = "env_blocked" if environment is not None else "replan"
+                        outcome = "env_blocked" if environment is not None else (
+                            "session_interrupted" if spawn_unready else "replan"
+                        )
                         streak = 0
                         if environment is not None:
                             self._path_failures.pop(active_skill.goal, None)
@@ -1592,11 +1633,11 @@ class MainLoop:
                             if code in ("path_not_found", "stalled") and not needs_session_recovery:
                                 streak = self._path_failures.get(active_skill.goal, 0) + 1
                                 self._path_failures[active_skill.goal] = streak
-                            else:
+                            elif not spawn_unready:
                                 self._path_failures.pop(active_skill.goal, None)
                         retry_delay = self._finish_skill_attempt(
                             active_skill, outcome, code, skill_dt, path_streak=streak,
-                            ordinary_cooldown=environment is None and not (
+                            ordinary_cooldown=environment is None and not spawn_unready and not (
                                 failed_name == "emergency_escape" and code == "busy"
                             ),
                             session_interrupted=needs_session_recovery or self._is_dead_now(),
@@ -1618,7 +1659,10 @@ class MainLoop:
                                 **({"environment": environment} if environment is not None else {}),
                                 **({"environment_recovery": True} if decision.environment_recovery and not needs_session_recovery else {}),
                             )
-                        if environment is None and hasattr(self.planner, "record_skill_outcome"):
+                        if spawn_unready:
+                            if callable(release := getattr(self.planner, "release_skill_materials", None)):
+                                release()
+                        elif environment is None and hasattr(self.planner, "record_skill_outcome"):
                             self.planner.record_skill_outcome(
                                 failed_name,
                                 ok=False,
@@ -1631,15 +1675,18 @@ class MainLoop:
                             )
                         active_skill = None
                         if needs_session_recovery:
-                            init_api_err = e if isinstance(e, ApiError) else None
                             if self.config.stop_on_death and (is_real_death or self._is_dead_now()):
-                                self._record_death_and_stop(pre_inv_fp, initial_err=init_api_err, cause_hint=str(e))
+                                self._record_death_and_stop(pre_inv_fp, initial_err=recovery_err, cause_hint=str(e))
                                 stop_reason = "death_stopped"
                                 break
                             if self._recover_guarded(
-                                pre_inv_fp, initial_err=init_api_err, death_signaled=is_real_death,
+                                pre_inv_fp, initial_err=recovery_err, death_signaled=is_real_death,
                             ):
                                 deaths_recovered += 1
+                            elif self._outage_exceeded():
+                                stop_reason = "transient_outage"
+                                break
+                            continue
                 except Fatal as e:
                     self._abort_fatal_skill(active_skill, e)
                     active_skill = None

@@ -1,12 +1,16 @@
 """Offline regressions for spawn stalls in the main loop."""
 from __future__ import annotations
 
+import json
+import tempfile
 import unittest
 from unittest.mock import patch
 
 from mcagent.client import ApiError
 from mcagent.loop import PlanDecision
+from mcagent.loop.auditor import SoakObserver
 from mcagent.runtime import SafetyMonitor
+from mcagent.skills.base import Skill, _COOLDOWN, rec
 from tests.test_loop_edge_cases import EdgeCaseMockClient
 from tests.test_loop_resilience import LoopHarness
 
@@ -134,3 +138,169 @@ class TestSpawnRecovery(unittest.TestCase):
         self.assertEqual(raised.exception.code, "not_ready")
         self.assertEqual(client.connect_count, 1)
         self.assertLessEqual(h.clock() - start, 35)
+
+
+class _RecoverySkill(Skill):
+    def __init__(self, name):
+        super().__init__()
+        self.name = name
+        self.goal = f"test:session_recovery:{name}"
+
+    def run(self, ex, state):
+        yield rec("move_to", ex.move_to(pos=state.pos, retries=0))
+
+
+class TestDispatchRecovery(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(patch.dict(_COOLDOWN, clear=True))
+
+    def test_not_ready_keeps_async_dispatch_gated_after_recovery_timeout(self):
+        for evidence, died in (("status", False), ("status_error", True), ("inventory_error", False)):
+            with self.subTest(evidence=evidence, died=died), tempfile.TemporaryDirectory() as tmp:
+                client = EdgeCaseMockClient(items={"oak_log": 3})
+                h = LoopHarness(client, enable_monitor=True, respawn_poll_s=1, respawn_timeout_s=3,
+                                enable_roadside_scan=False, enable_mob_relog=False)
+                ready = client.status()
+                old_inv = client.inventory()
+                move = client.move_to
+                get_block = client.get_block
+                start = h.clock()
+                stalled = False
+                corroborated = False
+                planned = []
+
+                def read_status():
+                    nonlocal corroborated
+                    if stalled and not corroborated:
+                        corroborated = True
+                        if evidence == "status_error":
+                            raise _not_ready()
+                        if evidence == "inventory_error":
+                            return ready
+                    elapsed = h.clock() - start
+                    st = ready if not stalled or elapsed >= 8 else {**ready, "ready": False, "pos": [0, 0, 0]}
+                    if died and stalled and elapsed >= 1:
+                        return {**st, "last_death": {"t": 1_700_000_000_000, "pos": ready["pos"], "cause": "fall"}}
+                    return st
+
+                def read_inventory():
+                    if not stalled:
+                        return old_inv
+                    if h.clock() - start < 9:
+                        raise _not_ready()
+                    return {"items": []}
+
+                def read_block(pos, *, use_cache=True):
+                    if stalled and h.clock() - start < 10 and not use_cache:
+                        raise ApiError("not_loaded", "spawn chunk not yet loaded")
+                    return get_block(pos)
+
+                def move_to(*args, **kwargs):
+                    nonlocal stalled
+                    if not stalled:
+                        stalled = True
+                        raise _not_ready()
+                    return move(*args, **kwargs)
+
+                def backoff(seconds):
+                    if seconds == 4:
+                        # Background observation leaves a clean inventory cache and an apparent
+                        # ready status; neither proves that this recovery has passed its fences.
+                        h.state.set_status(ready)
+                        h.state.set_inventory(old_inv)
+                    h.clock.sleep(seconds)
+
+                def select(state, _failures):
+                    planned.append((h.clock() - start, state.count("oak_log")))
+                    if len(planned) > 3:
+                        return PlanDecision(None, "rule", "end test", stop_episode=True)
+                    name = "gather_wood" if len(planned) <= 2 else "scout_island"
+                    return PlanDecision(_RecoverySkill(name), "rule", "test")
+
+                with (
+                    patch.object(SafetyMonitor, "start"),
+                    patch.object(client, "status", side_effect=read_status),
+                    patch.object(client, "inventory", side_effect=read_inventory),
+                    patch.object(client, "get_block", side_effect=read_block),
+                    patch.object(client, "move_to", side_effect=move_to),
+                    patch.object(h.planner, "select", side_effect=select),
+                    patch.object(h.planner, "record_skill_outcome", wraps=h.planner.record_skill_outcome) as outcome,
+                    patch("mcagent.loop.engine.memo_for"),
+                    patch("mcagent.loop.engine.time.monotonic", h.clock),
+                ):
+                    observer = SoakObserver(tmp)
+                    loop = h.loop(observer=observer)
+                    loop._custom_sleep = backoff
+                    result = loop.run()
+
+                events = [json.loads(line) for line in observer.timeline_path.read_text(encoding="utf-8").splitlines()]
+                self.assertEqual([(e["skill"], e["elapsed_s"], e["pos"]) for e in events if e["event"] == "skill_start"],
+                                 [("gather_wood", 0, ready["pos"]), ("gather_wood", 10.8, ready["pos"]),
+                                  ("scout_island", 10.8, ready["pos"])])
+                self.assertEqual(planned, [(0, 3), (10.75, 0), (10.75, 0), (10.75, 0)])
+                self.assertEqual([(e["skill"], e["error_code"]) for e in events if e["event"] == "skill_end"],
+                                 [("gather_wood", "not_ready"), ("gather_wood", ""), ("scout_island", "")])
+                self.assertEqual(result.transient_faults, 1)
+                self.assertEqual(result.deaths_recovered, int(died))
+                self.assertEqual(observer.deaths_count, int(died))
+                self.assertEqual(client.connect_count, 0)
+                self.assertEqual([(call.args[0], call.kwargs["ok"]) for call in outcome.call_args_list],
+                                 [("gather_wood", True), ("scout_island", True)])
+
+    def test_action_not_ready_with_healthy_session_remains_an_ordinary_skill_failure(self):
+        client = EdgeCaseMockClient()
+        h = LoopHarness(client, enable_monitor=True, enable_roadside_scan=False, enable_mob_relog=False)
+        skill = _RecoverySkill("gather_wood")
+        get_block = client.get_block
+        with (
+            patch.object(SafetyMonitor, "start"),
+            patch.object(client, "move_to", side_effect=_not_ready()),
+            patch.object(client, "inventory", wraps=client.inventory) as inventory,
+            patch.object(client, "get_block", side_effect=lambda pos, *, use_cache: get_block(pos)) as block,
+            patch.object(h.planner, "select", side_effect=[
+                PlanDecision(skill, "rule", "test"), PlanDecision(None, "rule", "end test", stop_episode=True),
+            ]),
+            patch("mcagent.loop.engine.memo_for"),
+        ):
+            result = h.loop().run()
+
+        self.assertEqual(result.skills_replan, 1)
+        self.assertEqual(result.deaths_recovered, 0)
+        self.assertTrue(skill.is_cooling())
+        self.assertEqual(inventory.call_count, 2)  # startup and a real read despite a clean cache
+        self.assertEqual(block.call_count, 1)  # startup only; no session recovery fence
+        self.assertEqual(client.connect_count, 0)
+
+    def test_unready_status_arriving_during_selection_prevents_dispatch(self):
+        client = EdgeCaseMockClient()
+        h = LoopHarness(client, enable_monitor=True, respawn_poll_s=1, respawn_timeout_s=5,
+                        enable_roadside_scan=False, enable_mob_relog=False)
+        ready = client.status()
+        unready = {**ready, "ready": False, "pos": [0, 0, 0]}
+        start = h.clock()
+        selecting = False
+
+        def read_status():
+            return unready if selecting and h.clock() < start + 2 else ready
+
+        def select(_state, _failures):
+            nonlocal selecting
+            if selecting:
+                return PlanDecision(None, "rule", "end test", stop_episode=True)
+            selecting = True
+            h.state.set_status(unready)
+            return PlanDecision(_RecoverySkill("gather_wood"), "rule", "selected before status changed")
+
+        with (
+            patch.object(SafetyMonitor, "start"),
+            patch.object(client, "status", side_effect=read_status),
+            patch.object(h.planner, "select", side_effect=select),
+            patch("mcagent.loop.engine.memo_for"),
+            patch("mcagent.loop.engine.time.monotonic", h.clock),
+        ):
+            result = h.loop().run()
+
+        self.assertEqual(h.ex.acts, [])
+        self.assertEqual(h.clock() - start, 2)
+        self.assertEqual(result.deaths_recovered, 0)
+        self.assertEqual(client.connect_count, 0)
