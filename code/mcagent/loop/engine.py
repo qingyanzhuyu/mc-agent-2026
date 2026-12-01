@@ -21,9 +21,10 @@ from ..runtime import (
 )
 from ..skills.base import Skill, failure
 from ..skills.combat_eval import (
-    RELOG_HOSTILE_RADIUS, HostileRelog, observe_active_relog_hostiles, should_relog_clear_hostiles,
+    RELOG_ESCAPE_RADIUS, RELOG_HOSTILE_RADIUS, HostileRelog, observe_active_relog_hostiles,
+    should_relog_clear_hostiles,
 )
-from ..skills.items import bare
+from ..skills.items import bare, is_safe_solid_floor
 from ..skills.ore_ledger import ores_for_dimension, record_ore_observations
 from ..skills.world_memo import SIGN_BLOCKS, STRUCTURE_FINGERPRINTS, entity_landmark_tags, memo_for, structure_tags_for
 from .auditor import SoakObserver
@@ -65,7 +66,8 @@ class LoopConfig:
 _DEATH_CODES = frozenset({"dead", "death_loop_cooldown"})
 # 会话级错误：交给 `_recover_session_or_respawn` 处理，而不是按瞬时故障退避
 SESSION_CODES: frozenset[str] = _DEATH_CODES | {"not_connected", "wrong_server"}
-_RELOG_COOLDOWN_S = 60.0
+_RELOG_COOLDOWN_S = 35.0
+_RELOG_ESCAPE_FAILURE_S = 15.0
 _RELOG_CHUNK_BACKOFF_S = 180.0
 _SPAWN_STALL_CONNECT_AFTER_S = 20.0
 _SPAWN_STALL_DEADLINE_S = 35.0
@@ -212,6 +214,7 @@ class MainLoop:
         self._relog_after = -math.inf
         self._relog_chunk_after: dict[tuple[str, int, int], float] = {}
         self._relog_escape_chunk: Optional[tuple[str, int, int]] = None
+        self._relog_escape_failure: Optional[tuple[float, tuple[str, int, int]]] = None
 
     def _recover_stuck_busy_session(self) -> bool:
         """连续多次 /stop 仍未释放服务端 busy 锁时，执行 /disconnect + 重连自愈，防整场僵死。"""
@@ -253,15 +256,44 @@ class MainLoop:
             return None
         return bare(self.state.st.get("dimension") or "overworld"), math.floor(pos[0] / 16), math.floor(pos[2] / 16)
 
+    def _mark_relog_escape_failure(self) -> None:
+        self._relog_escape_failure = (self._clock() + _RELOG_ESCAPE_FAILURE_S, self.state.world_scope())
+
+    def _has_relog_footing(self, st: dict) -> bool:
+        """Airborne near solid ground can be knockback; unknown support is not safe."""
+        if st.get("on_ground") is not False:
+            return True
+        pos = self._pos_tuple(st)
+        get_block = getattr(self.client, "get_block", None)
+        if pos is None or not callable(get_block):
+            return False
+        x, y, z = map(math.floor, pos)
+        uncached = _accepts_keyword(get_block, "use_cache")
+        for depth in (1, 2):
+            cell = [x, y - depth, z]
+            block = get_block(cell, use_cache=False) if uncached else get_block(cell)
+            if is_safe_solid_floor(block):
+                return True
+        return False
+
     def _maybe_relog_clear_hostiles(self, active_skill: Optional[Skill] = None) -> bool:
         now = self._clock()
-        if not self.config.enable_mob_relog or now < self._relog_after:
+        if not self.config.enable_mob_relog:
             return False
         st = self.state.st
-        nearest = st.get("nearest_hostile") or {}
-        if not st.get("ready") or nearest.get("dist", math.inf) > RELOG_HOSTILE_RADIUS:
+        nearest_dist = (st.get("nearest_hostile") or {}).get("dist", math.inf)
+        escape_failed = False
+        if self._relog_escape_failure is not None:
+            until, scope = self._relog_escape_failure
+            escape_failed = (
+                now < until and st.get("ready") and nearest_dist <= RELOG_ESCAPE_RADIUS
+                and scope == self.state.world_scope() and not self.state.is_in_sealed_shelter()
+            )
+            if not escape_failed:
+                self._relog_escape_failure = None
+        if now < self._relog_after or not st.get("ready") or nearest_dist > RELOG_HOSTILE_RADIUS:
             return False
-        if st.get("on_ground") is False or any(st.get(flag) for flag in ("in_lava", "submerged", "on_fire")):
+        if any(st.get(flag) for flag in ("in_lava", "submerged", "on_fire")):
             return False  # Physical hazards need in-world escape.
         chunk = self._relog_chunk()
         if chunk is None or now < self._relog_chunk_after.get(chunk, -math.inf):
@@ -271,8 +303,14 @@ class MainLoop:
         if not target_mob and self.planner.mode == "focus":
             target_mob = bare(getattr(self.planner, "focus_args", {}).get("target"))
         try:
-            trigger = should_relog_clear_hostiles(self.executor, self.state, goal, target_mob=target_mob)
+            trigger = should_relog_clear_hostiles(
+                self.executor, self.state, goal, target_mob=target_mob, escape_failed=escape_failed,
+            )
             if trigger is None:
+                if escape_failed:
+                    self._relog_escape_failure = None
+                return False
+            if not self._has_relog_footing(st):
                 return False
             # Only called between synchronous Executor actions. /stop also releases held controls.
             self.executor.stop(raise_on_error=True)
@@ -307,6 +345,7 @@ class MainLoop:
             self.client.disconnect()
             self.client.ensure_connected(min_interval_s=31.0)
             self.state.set_status(self.client.wait_ready(timeout=60))
+            self._relog_escape_failure = None
             self.state.invalidate_inventory()
             self.state.refresh_inventory(self.client)
             self.state.drain(self.client)
@@ -1407,6 +1446,9 @@ class MainLoop:
                 if callable(verifier) and before_counts is None:
                     before_counts = _inv_fingerprint(self.state.inventory) or {}
                 steps_at_skill_start = steps
+                relog_flee = (self.config.enable_mob_relog and active_skill.name == "emergency_escape"
+                              and active_skill.args.get("intent") == "flee")
+                escape_step_hp = None
 
                 died_during_skill = False
                 skill_t0 = self._clock()
@@ -1447,6 +1489,8 @@ class MainLoop:
                             refresh_after_relog = True
                             break
 
+                        if relog_flee:
+                            escape_step_hp = self.state.hp
                         done = active_skill.step(self.executor, self.state)
                         if done:
                             skill_done = True
@@ -1454,6 +1498,18 @@ class MainLoop:
                         steps += 1
                         if self.observer is not None:
                             self.observer.on_step(active_skill, active_skill.last, self.state, client=self.client)
+                        if relog_flee:
+                            # The generator may not refresh health until its next step, after this gate.
+                            try:
+                                st = self.state.refresh_status(self.client, max_age_s=0)
+                            except ApiError as refresh_err:
+                                if refresh_err.kind == FATAL:
+                                    raise
+                                st = self.state.st
+                            if (self.state.hp < escape_step_hp
+                                    and (st.get("nearest_hostile") or {}).get("dist", math.inf)
+                                    <= RELOG_ESCAPE_RADIUS):
+                                self._mark_relog_escape_failure()
                 except (Replan, ApiError) as e:
                     if isinstance(e, ApiError) and e.kind == FATAL:
                         self._abort_fatal_skill(active_skill, e)
@@ -1520,6 +1576,11 @@ class MainLoop:
                             self._unreleased_busy_streak = 0
                         if failed_name == "emergency_escape" or getattr(decision, "safety_escape", False):
                             self._acknowledge_safety_intent(completed=False)
+                        if relog_flee and not needs_session_recovery and not self._is_dead_now() and (
+                            "脱离未完成" in str(e) or "未找到可确认的安全退路" in str(e)
+                            or (escape_step_hp is not None and self.state.hp < escape_step_hp)
+                        ):
+                            self._mark_relog_escape_failure()
                         environment = e if isinstance(e, EnvBlocked) and not needs_session_recovery else None
                         outcome = "env_blocked" if environment is not None else "replan"
                         streak = 0
@@ -1611,6 +1672,11 @@ class MainLoop:
                     ok = not post_err
                     if finished_name == "emergency_escape" or getattr(decision, "safety_escape", False):
                         self._acknowledge_safety_intent(completed=ok)
+                    if relog_flee:
+                        if ok:
+                            self._relog_escape_failure = None
+                        elif not self._is_dead_now():
+                            self._mark_relog_escape_failure()
                     if ok:
                         end_pos = self._pos_tuple(self.state.st)
                         moved_away = bool(

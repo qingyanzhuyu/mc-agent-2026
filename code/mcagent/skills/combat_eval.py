@@ -48,6 +48,8 @@ _HAZARD_BLOCKS: frozenset[str] = frozenset({
 })
 
 RELOG_HOSTILE_RADIUS = 14
+RELOG_ESCAPE_RADIUS = 10.0
+_RELOG_MIN_WIN_RATIO = 0.90
 _RELOG_NEUTRAL_MOBS = frozenset({"enderman", "zombified_piglin"})
 _RELOG_ORDINARY_MOBS = frozenset({"zombie", "skeleton", "drowned"})
 _RAID_MOBS = frozenset({"pillager", "vindicator", "ravager", "evoker", "vex", "witch"})
@@ -275,15 +277,22 @@ def observe_nearby_hostiles(
     return out
 
 
+def _relog_is_day(state: "State") -> Optional[bool]:
+    st = state.st
+    is_day = st.get("is_day")
+    if isinstance(is_day, bool):
+        return is_day
+    if (tod := _num(st.get("time_of_day"), -1)) >= 0:
+        return not (state.config.night_start <= tod % 24000 < state.config.night_end)
+    return None
+
+
 def observe_active_relog_hostiles(ex: "Executor", state: "State") -> list[dict[str, Any]]:
     """清场前后都要求实体查询成功；nearest_hostile 和 likely_attacker 均不能证明中立怪已激怒。"""
     hostiles = observe_nearby_hostiles(ex, state, radius=RELOG_HOSTILE_RADIUS, require_entities=True)
     for mob in hostiles:
         mob["name"] = bare(mob.get("name")).strip().lower()
-    st = state.st
-    is_day = st.get("is_day")
-    if not isinstance(is_day, bool) and (tod := _num(st.get("time_of_day"), -1)) >= 0:
-        is_day = not (state.config.night_start <= tod % 24000 < state.config.night_end)
+    is_day = _relog_is_day(state)
     hurt = state.get_recent_hurt(max_age_s=30.0) or {}
     attacker = hurt.get("source_entity") or {}
     attacker_id, attacker_name = attacker.get("id"), bare(attacker.get("name"))
@@ -296,8 +305,9 @@ def observe_active_relog_hostiles(ex: "Executor", state: "State") -> list[dict[s
 
 def should_relog_clear_hostiles(
     ex: "Executor", state: "State", target_goal_id: Optional[str], *, target_mob: str = "",
+    escape_failed: bool = False,
 ) -> Optional[HostileRelog]:
-    """目标怪只豁免个体战力触发，仍计入合围与数量。"""
+    """目标怪仍计入原有宽域合围，个体与近距双怪触发只看非目标怪。"""
     if state.is_in_sealed_shelter():
         return None
     hostiles = observe_active_relog_hostiles(ex, state)
@@ -312,19 +322,49 @@ def should_relog_clear_hostiles(
                     quadrants.add((dx >= 0, dz >= 0))
         return HostileRelog("surrounded" if len(quadrants) >= 3 else "hostile_count", hostiles)
 
+    if len(hostiles) == 1:
+        only = hostiles[0]
+        if (only["name"] in _RELOG_ORDINARY_MOBS and only["dist"] > 8.0
+                and state.hp >= 12.0 and _relog_is_day(state) is True):
+            return None
+
     goals = (target_goal_id or "").split(",")
+    threats = [
+        mob for mob in hostiles
+        if mob["name"] != target_mob
+        and not any(mob["name"] in _RELOG_GOAL_TARGETS.get(gid.strip(), ()) for gid in goals)
+    ]
+    if escape_failed:
+        for mob in threats:
+            if mob["dist"] <= RELOG_ESCAPE_RADIUS:
+                return HostileRelog("escape_failed", hostiles, mob["name"])
+
+    if threats and state.hp <= 10.0:
+        recently_hurt = state.get_recent_hurt(max_age_s=15.0)
+        for mob in threats:
+            name = mob["name"]
+            if mob["dist"] <= (10.0 if name in RANGED_MOBS else 6.0):
+                if recently_hurt:
+                    return HostileRelog("low_hp_hostile", hostiles, name)
+                power = evaluate_combat_power(state, (mob,))
+                if power.force_flee or power.win_ratio < _RELOG_MIN_WIN_RATIO:
+                    return HostileRelog("low_hp_hostile", hostiles, name)
+
+    if len(threats) >= 2:
+        close_mobs = [mob for mob in threats if mob["dist"] <= 8.0]
+        if len(close_mobs) >= 2:
+            power = evaluate_combat_power(state, close_mobs)
+            if power.force_flee or power.win_ratio < _RELOG_MIN_WIN_RATIO:
+                return HostileRelog("hostile_count", hostiles)
+
     close_threat = ""
-    for mob in hostiles:
+    for mob in threats:
         name, dist = mob["name"], mob["dist"]
-        if name == target_mob or any(name in _RELOG_GOAL_TARGETS.get(gid.strip(), ()) for gid in goals):
-            continue
-        if len(hostiles) == 1 and name in _RELOG_ORDINARY_MOBS and dist > 8.0 and state.hp >= 10.0:
-            continue
         if name in NEVER_MELEE_MOBS and (name != "creeper" or dist <= 7.0):
             return HostileRelog("unwinnable_hostile", hostiles, name)
         if dist <= 8.0:
             power = evaluate_combat_power(state, (mob,))
-            if power.force_flee or power.win_ratio < 0.75:
+            if power.force_flee or power.win_ratio < _RELOG_MIN_WIN_RATIO:
                 close_threat = name
     if close_threat and not evaluate_evasion_feasibility(ex, state, hostiles).can_evade:
         return HostileRelog("unwinnable_hostile", hostiles, close_threat)

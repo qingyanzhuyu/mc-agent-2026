@@ -6,15 +6,23 @@ import math
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from mcagent.loop.auditor import SoakObserver
 from mcagent.loop.engine import LoopConfig, MainLoop
 from mcagent.loop.policy import CampaignPlanner
-from mcagent.skills.base import Param, Skill, rec
-from mcagent.skills.combat_eval import should_relog_clear_hostiles
+from mcagent.runtime import Replan
+from mcagent.skills.base import _COOLDOWN, Param, Skill, rec
+from mcagent.skills.combat_eval import evaluate_evasion_feasibility, should_relog_clear_hostiles
 from mcagent.skills.testing import GridWorld
 
 ORIGIN = (-8.5, 64.0, -8.5)
+
+
+def open_ground(world):
+    x, y, z = map(math.floor, ORIGIN)
+    world.blocks.update({(x + dx, y - 1, z + dz): "stone"
+                         for dx in range(-1, 2) for dz in range(-1, 2)})
 
 
 def mob(name, eid, dx, dz=0):
@@ -33,6 +41,8 @@ class RelogWorld(GridWorld):
         self.after_relog = []
         self.hurt_by = None
         self.moves_on_ready = None
+        self.escape_error = ""
+        self.escape_damage = 0.0
 
     def set_mobs(self, mobs):
         self.mobs = mobs
@@ -74,10 +84,10 @@ class RelogTriggerTests(unittest.TestCase):
         self.world = RelogWorld()
         self.ex, self.state = self.world.session()
 
-    def decide(self, mobs, goal=None):
+    def decide(self, mobs, goal=None, **kwargs):
         self.world.set_mobs(mobs)
         self.state.set_status(self.world.status())
-        return should_relog_clear_hostiles(self.ex, self.state, goal)
+        return should_relog_clear_hostiles(self.ex, self.state, goal, **kwargs)
 
     def test_surrounded_and_same_quadrant_pack_are_distinct_reasons(self):
         one = mob("zombie", 1, 9, 8)
@@ -127,7 +137,7 @@ class RelogTriggerTests(unittest.TestCase):
         self.assertIsNotNone(self.decide([blaze, mob("blaze", 2, 5), mob("blaze", 3, 6)], "obtain_blaze_rod"))
 
     def test_ordinary_mob_requires_closeness_weakness_and_blocked_escape(self):
-        self.world.st["health"] = 10
+        self.world.st["health"] = 12
         for name in ("zombie", "skeleton", "drowned"):
             with self.subTest(name=name):
                 self.assertIsNone(self.decide([mob(name, 1, 12)]))
@@ -143,9 +153,59 @@ class RelogTriggerTests(unittest.TestCase):
         self.state.set_inventory({"items": [{"name": "diamond_sword", "count": 1}]})
         self.assertIsNone(self.decide([zombie]))
 
+    def test_blocked_escape_triggers_at_new_single_mob_power_threshold(self):
+        self.world.st["health"] = 11  # 11 * 5 / (20 * 3.2) ≈ 0.86
+        self.state.set_inventory({"items": [{"name": "stone_sword", "count": 1}]})
+        self.assertEqual(self.decide([mob("zombie", 1, 8)]).reason, "unwinnable_hostile")
+
+    def test_low_hp_close_threats_override_open_terrain(self):
+        open_ground(self.world)
+        self.world.st["health"] = 10
+        zombie, skeleton = mob("zombie", 1, 6), mob("skeleton", 2, 10)
+        self.assertTrue(evaluate_evasion_feasibility(self.ex, self.state, [zombie]).can_evade)
+        for enemy in (zombie, skeleton):
+            with self.subTest(enemy=enemy["name"]):
+                trigger = self.decide([enemy])
+                self.assertEqual((trigger.reason, trigger.threat), ("low_hp_hostile", enemy["name"]))
+        self.assertIsNone(self.decide([mob("zombie", 1, 6.01)]))
+        self.assertIsNone(self.decide([mob("skeleton", 2, 10.01)]))
+        self.state.set_inventory({"items": [{"name": "diamond_sword", "count": 1}]})
+        self.assertIsNone(self.decide([zombie]))  # Advantage, no recent hurt.
+        self.state.drain(self.world)
+        self.world.hurt_by = {"source": "mob_attack", "source_entity": zombie}
+        self.state.drain(self.world)
+        self.assertEqual(self.decide([zombie]).reason, "low_hp_hostile")
+
+    def test_two_close_non_target_enemies_override_open_terrain_only_if_outmatched(self):
+        open_ground(self.world)
+        pack = [mob("zombie", 1, -8), mob("husk", 2, 8)]
+        self.assertEqual(self.decide(pack).reason, "hostile_count")
+        self.assertIsNone(self.decide(pack, target_mob="husk"))
+        self.assertIsNone(self.decide([pack[0], mob("husk", 2, 8.01)]))
+        self.state.set_inventory({"items": [{"name": "netherite_sword", "count": 1},
+                                            {"name": "shield", "count": 1}]})
+        self.world.st["armor"] = {"torso": {"name": "diamond_chestplate"}}
+        self.assertIsNone(self.decide(pack))
+
+    def test_escape_failure_range_and_target_or_daylight_exemptions(self):
+        open_ground(self.world)
+        for enemy, goal in ((mob("zombie", 1, 3), "kill_a_mob"),
+                            (mob("skeleton", 2, 3), "deflect_arrow")):
+            with self.subTest(goal=goal):
+                self.world.st["health"] = 10
+                self.assertIsNone(self.decide([enemy], goal, escape_failed=True))
+                self.assertIsNone(self.decide([enemy], goal))
+                self.assertIsNone(self.decide([enemy], target_mob=enemy["name"], escape_failed=True))
+        self.world.st["health"] = 20
+        self.assertIsNone(self.decide([mob("zombie", 1, 10)], escape_failed=True))
+        self.world.st["is_day"] = False
+        self.assertEqual(self.decide([mob("zombie", 1, 10)], escape_failed=True).reason, "escape_failed")
+        self.assertIsNone(self.decide([mob("zombie", 1, 10.01)], escape_failed=True))
+
     def test_sealed_shelter_never_scans_or_relogs(self):
         self.state.set_sealed_shelter({"dim": "overworld", "pos": ORIGIN})
-        self.assertIsNone(self.decide([mob("creeper", 1, 3), mob("zombie", 2, 4), mob("zombie", 3, 5)]))
+        self.assertIsNone(self.decide([mob("creeper", 1, 3), mob("zombie", 2, 4), mob("zombie", 3, 5)],
+                                      escape_failed=True))
         self.assertFalse(self.world.calls)
 
 
@@ -172,9 +232,16 @@ class TestEscapeSkill(Skill):
 
     @classmethod
     def blocked(cls, state):
-        return "no close threat" if state.st["nearest_hostile"]["dist"] > 12 else ""
+        return "no close threat" if (state.st.get("nearest_hostile") or {}).get("dist", math.inf) > 12 else ""
 
     def run(self, ex, state):
+        if ex.client.escape_error:
+            raise Replan(ex.client.escape_error)
+        if ex.client.escape_damage:
+            result = ex.move_to(pos=state.pos)
+            ex.client.st.update(health=state.hp - ex.client.escape_damage, on_ground=False)
+            ex.client.st["pos"][1] += 0.5
+            yield rec("move_to", result)
         yield rec("move_to", ex.move_to(pos=[ORIGIN[0] - 25, ORIGIN[1], ORIGIN[2]]))
 
 
@@ -191,6 +258,59 @@ class RelogLoopTests(unittest.TestCase):
         self.loop = MainLoop(self.world, self.state, self.ex, self.planner, observer=self.observer,
                              config=LoopConfig(enable_monitor=False, max_steps=3, enable_roadside_scan=False),
                              clock=lambda: self.world.now, log=lambda *_: None)
+        self.enterContext(patch.dict(_COOLDOWN, clear=True))
+
+    def dispatch_escape(self):
+        open_ground(self.world)
+        self.world.set_mobs([mob("zombie", 1, 3)])
+        self.planner.focus_skill = TestEscapeSkill.name
+        self.loop.config.idle_sleep_s = 0
+
+    def test_escape_replan_relogs_before_next_dispatch(self):
+        self.dispatch_escape()
+        self.world.escape_error = "脱离未完成：敌对生物仍处于近战威胁距离"
+        self.loop.run()
+        end, = self.event_rows("skill_end")
+        self.assertEqual(end["outcome"], "replan")
+        self.assertEqual(end["error_msg"], self.world.escape_error)
+        clear, = self.event_rows("relog_mob_clear")
+        self.assertEqual((clear["reason"], clear["threat"], clear["remaining_hostiles"]),
+                         ("escape_failed", "zombie", 0))
+
+    def test_damage_mid_escape_relogs_on_knockback_before_another_action(self):
+        self.dispatch_escape()
+        self.world.escape_damage = 3.0  # Still above the low-HP trigger.
+        self.loop.run()
+        end, = self.event_rows("skill_end")
+        self.assertEqual(end["outcome"], "safety_preempted")
+        clear, = self.event_rows("relog_mob_clear")
+        self.assertEqual(clear["reason"], "escape_failed")
+        self.assertEqual([name for name, _ in self.world.calls].count("move_to"), 1)
+
+    def test_escape_failure_expires_even_if_threat_remains(self):
+        self.dispatch_escape()
+        self.world.escape_error = "未找到可确认的安全退路"
+        self.world.stop_released = False
+        self.loop.run()
+        self.assertNotIn("disconnect", [name for name, _ in self.world.calls])
+        self.world.stop_released = True
+        self.world.now += 15.0
+        self.assertFalse(self.loop._maybe_relog_clear_hostiles())
+
+    def test_relog_needs_nearby_footing_when_airborne_and_no_physical_hazard(self):
+        open_ground(self.world)
+        self.world.st.update(on_ground=False, pos=[ORIGIN[0], ORIGIN[1] + 3, ORIGIN[2]])
+        self.threat()
+        self.assertFalse(self.loop._maybe_relog_clear_hostiles())
+        self.world.st["pos"][1] = ORIGIN[1] + 1.5
+        for flag in ("in_lava", "submerged", "on_fire"):
+            with self.subTest(flag=flag):
+                self.world.st[flag] = True
+                self.threat()
+                self.assertFalse(self.loop._maybe_relog_clear_hostiles())
+                self.world.st[flag] = False
+        self.threat()
+        self.assertTrue(self.loop._maybe_relog_clear_hostiles())
 
     def event_rows(self, event):
         rows = (json.loads(line) for line in self.observer.timeline_path.read_text(encoding="utf-8").splitlines())
@@ -212,11 +332,11 @@ class RelogLoopTests(unittest.TestCase):
         ])
         self.assertEqual(self.event_rows("relog_mob_clear")[0]["remaining_hostiles"], 0)
         self.threat()
-        self.world.now += 28.99
+        self.world.now += 3.99
         before = len(self.world.calls)
         self.assertFalse(self.loop._maybe_relog_clear_hostiles())
         self.assertEqual(len(self.world.calls), before)
-        self.world.now = 160.0
+        self.world.now = 135.0
         self.assertTrue(self.loop._maybe_relog_clear_hostiles())
 
     def test_unreleased_action_lock_keeps_the_session_connected(self):
