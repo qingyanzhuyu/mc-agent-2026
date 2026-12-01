@@ -12,12 +12,14 @@ from functools import partial
 from time import monotonic
 from typing import Any, Optional
 
-from ..runtime import EnvBlocked, Executor, State
+from ..client import ApiError
+from ..runtime import EnvBlocked, Executor, Replan, State
 from .camp_plan import is_protected_cell
 from .items import AIR, PASSABLE_COVER, PLACEABLE_BLOCKS, bare, is_clear_space, is_safe_solid_floor
 from .mining import SOLID_SUPPORT, matches_fluid
 from .observations import observe_block
 from .sightline import block_cell
+from .voxel_cache import voxel_cache_for
 from .world_memo import BED_BLOCKS, memo_for
 
 Cell = tuple[int, int, int]
@@ -272,6 +274,8 @@ def select_shelter_site(
     """有界搜索干燥 5×5 地基，并返回已验证的整平方案。"""
     deadline = monotonic() + _SCAN_SECONDS
     st = state.refresh_status(ex.client, max_age_s=0)
+    if st.get("ready") is False or st.get("alive") is False:
+        raise Replan("世界未就绪或角色未存活，停止扫描避难所地基")
     cur = block_cell(st.get("pos"))
     memo = memo_for(state)
     camp = memo.get_camp(dimension=dim)
@@ -284,6 +288,7 @@ def select_shelter_site(
         priority_pts.append(cur)
 
     anchor = block_cell(spawn) if spawn is not None else cur
+    voxels = voxel_cache_for(state)
     remaining_reads = _MAX_SELECTION_READS
     seen: set[Cell] = set()
     best = None
@@ -299,7 +304,13 @@ def select_shelter_site(
         if remaining_reads == 0:
             raise _SiteScanLimit
         remaining_reads -= 1
-        return observe_block(ex, cell)
+        try:
+            return voxels.get_block(ex.client, cell, dimension=dim, require_snapshot=True)
+        except ApiError as exc:
+            if exc.code == "not_loaded":
+                return {}
+            # Session readiness errors must not masquerade as exhausted terrain.
+            raise
 
     def scan_column(x: int, y: int, z: int, *, max_delta: int, priority: bool = False) -> bool:
         nonlocal best, best_score

@@ -178,7 +178,7 @@ class ShelterFastScanTests(unittest.TestCase):
         self.assertNotIn((-10, 63, 0), world.reads)
 
     def test_three_failed_sites_are_not_retried_until_the_approach_changes(self):
-        for wake in ("vertical_move", "expiry", "world_scope"):
+        for wake in ("vertical_move", "horizontal_move", "expiry", "world_scope"):
             with self.subTest(wake=wake):
                 blocks = _floor(10) | _floor(-10) | _floor(0, 10) | {(0, 69, 0): "stone"}
                 world = _ShelterRouteWorld(blocks=blocks, items={"cobblestone": 64})
@@ -201,22 +201,27 @@ class ShelterFastScanTests(unittest.TestCase):
                     self.assertIsNone(memo.get_camp(dimension="overworld"))
 
                     world.reachable.add(10.5)
-                    now += 119.0
+                    now += 59.99
                     if wake == "vertical_move":
-                        world.st["pos"][1] += 5.99
-                    with self.assertRaises(Replan) as redispatch:
-                        drive(BuildSpawnShelter(), ex, state)
-                    self.assertNotIsInstance(redispatch.exception, EnvBlocked)
+                        world.st["pos"][1] += 6.0
+                    elif wake == "horizontal_move":
+                        world.st["pos"][0] -= 11.99
+                    state.set_status(world.status())
+                    self.assertFalse(BuildSpawnShelter().can_start(state))
                     self.assertEqual(len(world.moves), 3)
 
                     if wake == "vertical_move":
-                        world.st["pos"][1] = 70.0
+                        now = 1060.0
+                    elif wake == "horizontal_move":
+                        world.st["pos"][0] = -11.5
+                        state.set_status(world.status())
                     elif wake == "expiry":
-                        now += 1.0
+                        now = 1120.0
                     else:
                         state.set_status({**world.status(), "dimension": "the_nether"})
                         state.set_status(world.status())
 
+                    self.assertTrue(BuildSpawnShelter().can_start(state))
                     skill = BuildSpawnShelter()
                     self.assertFalse(skill.step(ex, state))
                     self.assertEqual(skill.last["op"], "move_to")

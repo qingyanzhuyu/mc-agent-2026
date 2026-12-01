@@ -8,6 +8,7 @@ import math
 from time import monotonic
 from typing import TYPE_CHECKING, Any, Optional
 
+from ..cardhit import card_hit
 from ..client import ApiError
 from ..runtime import EnvBlocked, Replan
 from .base import Param, Skill, failure, rec
@@ -31,7 +32,7 @@ from .shelter_site import (
     shelter_exit_cell_is_dry,
     shelter_passage,
 )
-from .sightline import DIG_EYE_REACH, STATION_EYE_REACH, block_cell, can_reach_block, eye_to_block_dist, feet_pos
+from .sightline import DIG_EYE_REACH, STATION_EYE_REACH, Point3, block_cell, can_reach_block, eye_to_block_dist, feet_pos
 from .world_memo import BED_BLOCKS, memo_for
 
 if TYPE_CHECKING:
@@ -49,11 +50,28 @@ _SITE_MOVE_FAILURES = _UNREACHABLE_MOVES.union(NAV_FAIL_CODES)
 _SITE_MOVE_TIMEOUT_S = 12.0
 _SITE_RETRY_S = 120.0
 _SITE_RETRY_DIST = 6.0
+_SITE_SEARCH_ATTEMPTS = 3
+_SITE_SEARCH_PAUSE_S = 60.0
+_SITE_SEARCH_PAUSE_DIST = 12.0
+_SITE_SEARCH_PAUSE_REASON = "此接近区域的避难所地基选址暂挂"
+_SITE_SEARCH_FAILED = "多个避难所地基不可达或无法试放"
 _PROBE_PASSABLE = AIR | PASSABLE_COVER
+_SiteFailure = tuple[float, Cell, Point3]
 
 
 class _ShelterSiteUnreachable(Replan):
     """Failed to approach the site or repeatedly failed to reach its construction cells."""
+
+
+class _ShelterSiteApproachBlocked(_ShelterSiteUnreachable):
+    """The site could not be reached for its first trial placement."""
+
+
+@dataclass(frozen=True)
+class _SiteSearchPause:
+    scope: tuple
+    departure: Point3
+    retry_at: float
 
 
 @dataclass
@@ -72,11 +90,33 @@ def _shelter_scope(state: "State", st: Mapping[str, Any]) -> tuple:
     return state.world_scope(), st.get("server")
 
 
-def _site_failure_log(state: "State", scope: tuple):
+def _site_failure_log(state: "State", scope: tuple) -> list[_SiteFailure]:
     entry = getattr(state, "_shelter_site_failures", None)
     if entry is None or entry[0] != scope:
         entry = state._shelter_site_failures = (scope, [])
     return entry[1]
+
+
+def _site_search_pause(state: "State", st: Mapping[str, Any]) -> _SiteSearchPause | None:
+    pause = getattr(state, "_shelter_site_search_pause", None)
+    if pause is None or pause.scope != _shelter_scope(state, st):
+        return None
+    try:
+        x, _, z = feet_pos(st)
+    except Replan:
+        return pause  # No observed position change.
+    sx, _, sz = pause.departure
+    return pause if math.hypot(x - sx, z - sz) < _SITE_SEARCH_PAUSE_DIST else None
+
+
+def _pause_site_search(state: "State", scope: tuple, departure: Point3, failed_sites: list[_SiteFailure]) -> None:
+    now = monotonic()
+    # An expiring center provides new evidence; wake once rather than waiting out a longer pause.
+    expires_at = min(
+        (until for until, _, start in failed_sites if until > now and math.dist(start, departure) < _SITE_RETRY_DIST),
+        default=math.inf,
+    )
+    state._shelter_site_search_pause = _SiteSearchPause(scope, departure, min(now + _SITE_SEARCH_PAUSE_S, expires_at))
 
 
 def _dry_grounded(st: Mapping[str, Any]) -> bool:
@@ -125,7 +165,7 @@ def _approach_site(ex: "Executor", state: "State", st: dict, scope: tuple, cente
         code = "no_safe_landing"
     _site_failure_log(state, scope).append((monotonic() + _SITE_RETRY_S, center, origin))
     yield rec("shelter_approach_blocked", pos=dest, center=list(center), error_code=code)
-    raise _ShelterSiteUnreachable("未能到达已观察到的避难所施工站位")
+    raise _ShelterSiteApproachBlocked("未能到达已观察到的避难所施工站位")
 
 
 def _blast_block_count(state: "State") -> int:
@@ -477,6 +517,8 @@ class BuildSpawnShelter(Skill):
             camp = memo_for(state).get_camp(dimension=dim)
             if isinstance(camp, Mapping) and int(camp.get("shelter_tier", 0)) >= 1:
                 return "主世界已建成 Tier 1 或更高等级的避难所"
+            if (pause := _site_search_pause(state, st)) is not None and monotonic() < pause.retry_at:
+                return _SITE_SEARCH_PAUSE_REASON
         return ""
 
     def can_start(self, state: "State") -> bool:
@@ -502,9 +544,19 @@ class BuildSpawnShelter(Skill):
             raise Replan("tier1_shelter 模式仅在主世界执行")
 
         scope = _shelter_scope(state, st)
+        pause = _site_search_pause(state, st)
+        if pause is not None:
+            if monotonic() < pause.retry_at:
+                raise Replan(_SITE_SEARCH_PAUSE_REASON)
+            # Consume the same-area retry before any scan. Only fresh failure evidence rearms it.
+            state._shelter_site_search_pause = None
+            card_hit("C-264", "同接近区域解挂，本轮仅重新选址一次")
+        departure = feet_pos(st)
+        attempts = 1 if pause is not None else _SITE_SEARCH_ATTEMPTS
+        approach_failures = 0
         excluded: set[Cell] = set()
         failed_sites = _site_failure_log(state, scope)
-        for _ in range(3):
+        for _ in range(attempts):
             st = state.snapshot()
             _check_site_world(state, st, scope)
             now, origin = monotonic(), feet_pos(st)
@@ -513,14 +565,18 @@ class BuildSpawnShelter(Skill):
             try:
                 site = select_shelter_site(ex, state, dim, excluded=excluded | blocked)
             except EnvBlocked as exc:
-                # A chunk-moved suspension would outlive this local, timed exclusion.
-                if blocked:
+                if blocked or pause is not None:
+                    _check_site_world(state, state.refresh_status(ex.client, max_age_s=0), scope)
+                    _pause_site_search(state, scope, departure, failed_sites)
+                    card_hit("C-264", "地基扫描耗尽，同接近区域暂挂")
                     raise Replan(str(exc)) from exc
                 raise
             center = site["center"]
             try:
                 self._build_result = yield from self._build_tier1_site(ex, state, memo, dim, site, scope)
-            except _ShelterSiteUnreachable:
+            except _ShelterSiteUnreachable as exc:
+                if isinstance(exc, _ShelterSiteApproachBlocked):
+                    approach_failures += 1
                 yield rec("unreachable_site_skip", pos=list(center))
             except Replan as exc:
                 if _cell_failure_code(exc) != "protected_region":
@@ -530,10 +586,14 @@ class BuildSpawnShelter(Skill):
             if self._build_result is not None:
                 return
             excluded.add(center)
-        if failed_sites:
-            raise Replan("多个避难所地基不可达或无法试放")
+        if approach_failures == attempts:
+            _check_site_world(state, state.snapshot(), scope)
+            _pause_site_search(state, scope, departure, failed_sites)
+            card_hit("C-264", "本轮地基均无法接近试放，同接近区域暂挂")
+        if pause is not None or failed_sites:
+            raise Replan(_SITE_SEARCH_FAILED)
         raise EnvBlocked(
-            "多个避难所地基不可达或无法试放", missing_predicate="shelter_flat_site",
+            _SITE_SEARCH_FAILED, missing_predicate="shelter_flat_site",
             searched_volume="出生点外缘环带", wake_on="chunk_moved",
         )
 
