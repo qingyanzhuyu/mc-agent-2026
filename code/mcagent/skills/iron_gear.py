@@ -1,12 +1,21 @@
 """Craft exact iron equipment using the shared vanilla recipe table."""
 from __future__ import annotations
 
-from ..runtime import EnvBlocked, Replan
+from ..runtime import Replan
 from .base import Param, Skill, rec
 from .camp_plan import armor_equip_slot_for
 from .mine_return import ensure_crafting_table_ready
 from .night_shelter import shelter_at_stance
-from .recipes import RECIPES, _ingredient_items, craft_recipe, shelter_crafting_allowed
+from .recipes import (
+    RECIPES,
+    _ingredient_items,
+    check_craft_window_backoff,
+    craft_bag_counts,
+    craft_recipe,
+    crafting_table_unavailable,
+    has_craft_materials,
+    shelter_crafting_allowed,
+)
 from .registry import register
 from .world_memo import ALL_LOG_BLOCKS
 
@@ -119,20 +128,18 @@ class CraftIronGear(Skill):
                 yield from craft_recipe(ex, state, plank, goal_qty=state.count(plank) + 4, shelter_only=indoor)
             if item == "iron_pickaxe" and state.count("stick") < 2:
                 yield from craft_recipe(ex, state, "stick", goal_qty=2, shelter_only=indoor)
-        try:
-            crafted = yield from craft_recipe(ex, state, item, goal_qty=1, shelter_only=indoor)
-        except EnvBlocked as err:
-            if indoor or err.missing_predicate != "station_ready:crafting_table":
-                raise
-            ready_pos = yield from ensure_crafting_table_ready(
-                ex,
-                state,
-                reserve_planks=(6 if item == "shield" else 0),
-                skip_nearby_scan=True,
-            )
-            if ready_pos is None:
-                raise
-            crafted = yield from craft_recipe(ex, state, item, goal_qty=1)
+        ready_pos = None
+        if not indoor and RECIPES[item].requires_table:
+            state.invalidate_inventory()
+            inventory = state.refresh_inventory(ex.client)
+            if not state.count(item) and has_craft_materials(item, craft_bag_counts(state, inventory)):
+                check_craft_window_backoff(state, item)
+                ready_pos = yield from ensure_crafting_table_ready(
+                    ex, state, reserve_planks=(6 if item == "shield" else 0),
+                )
+                if ready_pos is None:
+                    raise crafting_table_unavailable()
+        crafted = yield from craft_recipe(ex, state, item, goal_qty=1, shelter_only=indoor, table_pos=ready_pos)
         if isinstance(crafted, dict) and int(crafted.get("gained", 0) or 0) > 0:
             slot = armor_equip_slot_for(item)
             if slot is not None and state.count(item) >= 1:

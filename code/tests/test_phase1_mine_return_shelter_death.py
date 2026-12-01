@@ -6,6 +6,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 from mcagent.client import ApiError
 from mcagent.loop.__main__ import build_parser
@@ -129,6 +130,98 @@ class _MineWorld(GridWorld):
             pos = [px + 1, py, pz]
         res = super().place(item, pos, stop_on=stop_on)
         return {**res, "pos": list(pos)}
+
+
+class _TableRouteWorld(_MineWorld):
+    def __init__(self, tables, approach, *, blocks=None):
+        super().__init__(pos=(0.5, 64, 0.5), blocks={**(blocks or {}), **dict.fromkeys(tables, "crafting_table")},
+                         items={"iron_ingot": 4, "stick": 2})
+        self.approach = approach
+
+    def find_blocks(self, types=None, radius=32, limit=32, **kwargs):
+        self.calls.append(("find_blocks", {"types": types, "radius": radius}))
+        return super().find_blocks(types, radius, limit, **kwargs)
+
+    def move_to(self, x=None, z=None, y=None, entity_id=None, rng=1, pos=None, timeout=None, *, stop_on=None):
+        self.move_targets.append(list(pos))
+        self.st["pos"] = list(self.approach(tuple(pos), self.st["pos"]))
+        return {"pos": self.st["pos"]}
+
+
+class IronTableRouteTests(unittest.TestCase):
+    def test_observed_and_recorded_table_share_cooldown_across_targets(self):
+        table = (6, 64, 0)
+        for code in ("path_not_found", "stalled"):
+            with self.subTest(code=code):
+                def approach(_, start):
+                    if start[0] < 6:
+                        raise ApiError(code, "blocked approach")
+                    return (7.5, 64, 0.5)
+
+                world = _TableRouteWorld([table], approach)
+                ex, state = world.session()
+                memo = memo_for(state)
+                memo.record_station("crafting_table", table)
+                with self.assertRaises(EnvBlocked):
+                    drive(CraftIronGear(item="iron_pickaxe"), ex, state)
+
+                world.st["pos"] = [-0.5, 64, 0.5]  # nearby, but not the same foot cell
+                with self.assertRaises(EnvBlocked):
+                    drive(CraftIronGear(item="iron_boots"), ex, state)
+                self.assertEqual(world.move_targets, [list(table)])
+                self.assertIn(table, memo.stations("crafting_table"))
+
+                world.st["pos"] = [12.5, 64, 0.5]  # approach from the other side
+                drive(CraftIronGear(item="iron_pickaxe"), ex, state)
+                self.assertEqual(world.move_targets, [list(table)] * 2)
+                self.assertEqual(state.count("iron_pickaxe"), 1)
+
+    def test_station_cooldown_expires_and_is_scoped_to_the_world(self):
+        table = (20, 64, 0)
+
+        def blocked(*_):
+            raise ApiError("path_not_found", "blocked approach")
+
+        world = _TableRouteWorld([table], blocked)
+        ex, state = world.session()
+        memo_for(state).record_station("crafting_table", table)
+        with patch("mcagent.skills.mine_return.monotonic", return_value=1000.0) as clock:
+            for now in (1000.0, 1119.0, 1120.0):
+                clock.return_value = now
+                with self.assertRaises(EnvBlocked):
+                    drive(CraftIronGear(item="iron_pickaxe"), ex, state)
+            self.assertEqual(world.move_targets, [list(table)] * 2)
+
+            world.st["dimension"] = "the_nether"
+            memo_for(state).record_station("crafting_table", table, dimension="the_nether")
+            with self.assertRaises(EnvBlocked):
+                drive(CraftIronGear(item="iron_pickaxe"), ex, state)
+            self.assertEqual(world.move_targets, [list(table)] * 3)
+
+    def test_arrival_behind_wall_does_not_confirm_station_or_repeat_route(self):
+        table = (20, 64, 0)
+        wall = {(19, y, z): "stone" for y in (64, 65) for z in (-1, 0, 1)}
+        world = _TableRouteWorld([table], lambda *_: (17.5, 64, 0.5), blocks=wall)
+        ex, state = world.session()
+        memo = memo_for(state)
+        memo.record_station("crafting_table", table)
+        for item in ("iron_pickaxe", "iron_boots"):
+            with self.assertRaises(EnvBlocked):
+                drive(CraftIronGear(item=item), ex, state)
+        self.assertEqual(world.move_targets, [list(table)])
+        self.assertNotIn("craft", ex.acts)
+        self.assertIn(table, memo.stations("crafting_table"))
+
+    def test_recorded_table_handoff_crafts_without_another_search(self):
+        table = (20, 64, 0)
+        world = _TableRouteWorld([table], lambda *_: (18.5, 64, 0.5))
+        ex, state = world.session()
+        memo_for(state).set_camp([20, 64, 1], crafting_table=table)
+        steps = drive(CraftIronGear(item="iron_pickaxe"), ex, state)
+        self.assertEqual([s["op"] for s in steps], ["move_to", "craft"])
+        self.assertEqual(world.move_targets, [list(table)])
+        self.assertEqual([op for op, _ in world.calls if op == "find_blocks"], ["find_blocks"])
+        self.assertEqual(state.count("iron_pickaxe"), 1)
 
 
 class _HillyShelterWorld(GridWorld):

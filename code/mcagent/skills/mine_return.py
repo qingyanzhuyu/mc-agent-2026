@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import logging
 import math
-from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Generator, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from statistics import median
 from time import monotonic
@@ -74,6 +74,8 @@ _SURFACE_ANCHOR_RADIUS = 96.0  # 水平距离，井深不影响地表锚点是�
 _CEILING_SIDES = ((2, 0), (-2, 0), (0, 2), (0, -2))
 _TRAIL_MOVE_TIMEOUT_S = 10.0
 _TRAIL_ENTRY_COOLDOWN_S = 30.0
+_TABLE_ROUTE_COOLDOWN_S = 120.0
+_TABLE_ROUTE_STANCE_RADIUS = 4.0
 _log = logging.getLogger(__name__)
 
 
@@ -91,6 +93,15 @@ class _TrailLog:
 
 
 MINE_TRAILS: WeakKeyDictionary[State, _TrailLog] = WeakKeyDictionary()
+
+
+@dataclass(slots=True)
+class _TableRouteFailures:
+    scope: tuple[str, int, int]
+    until: dict[tuple[Cell, tuple[float, ...]], float] = field(default_factory=dict)
+
+
+_TABLE_ROUTE_FAILURES: WeakKeyDictionary[State, _TableRouteFailures] = WeakKeyDictionary()
 
 
 def invalidate_mine_trails(
@@ -191,9 +202,9 @@ def _cur_status(ex: Executor, state: State) -> tuple[dict[str, Any], list[float]
     return st, list(st.get("pos") or state.pos), bare(st.get("dimension")).strip().lower() or "overworld"
 
 
-def _probe_name(ex: Executor, pos: Sequence[int]) -> str:
+def _probe_name(ex: Executor, pos: Sequence[int], *, force: bool = False) -> str:
     try:
-        blk = get_block_snapshot(ex.client, list(pos))
+        blk = get_block_snapshot(ex.client, list(pos), force=force)
         return bare(blk.get("name"))
     except ApiError as exc:
         if exc.code in ("not_loaded", "not_ready"):
@@ -1023,6 +1034,69 @@ def _place_local_crafting_table(
     return None
 
 
+def _table_route_failures(state: State) -> _TableRouteFailures:
+    scope = state.world_scope()
+    routes = _TABLE_ROUTE_FAILURES.get(state)
+    if routes is None or routes.scope != scope:
+        routes = _TABLE_ROUTE_FAILURES[state] = _TableRouteFailures(scope)
+    now = monotonic()
+    for key, until in tuple(routes.until.items()):
+        if now >= until:
+            del routes.until[key]
+    return routes
+
+
+def _require_table_route_scope(state: State, st: dict, routes: _TableRouteFailures) -> None:
+    if state.world_scope() != routes.scope or st.get("alive") is False or st.get("ready") is False:
+        raise Replan("找工作台时角色未就绪、死亡或切换维度，需重新核实")
+
+
+def _approach_crafting_tables(
+    ex: Executor, state: State, st: dict, candidates: Collection[Cell], routes: _TableRouteFailures,
+) -> Generator[dict, None, list[int] | None]:
+    from .workstations import verify_or_prune_station
+
+    dim = routes.scope[0]
+    memo = memo_for(state)
+    for table in sorted(candidates, key=lambda p: eye_to_block_dist(st, p)):
+        if eye_to_block_dist(st, table) > 96.0:
+            continue
+        pos = list(table)
+        if can_reach_block(ex, st, pos, reach=STATION_EYE_REACH):
+            if _probe_name(ex, pos, force=True) == "crafting_table":
+                return pos
+            verify_or_prune_station(ex, state, "crafting_table", pos, dimension=dim)
+            continue
+
+        origin = tuple(st.get("pos") or state.pos)
+        now = monotonic()
+        if any(t == table and until > now and math.dist(origin, stance) <= _TABLE_ROUTE_STANCE_RADIUS
+               for (t, stance), until in routes.until.items()):
+            continue
+        if (not verify_or_prune_station(ex, state, "crafting_table", pos, dimension=dim)
+                and table not in memo.stations("crafting_table", dimension=dim)):
+            continue
+        try:
+            moved = _bounded_move_to(ex, pos, rng=2, timeout=30.0)
+        except Replan as err:
+            code = failure(err)[0]
+            if _is_preemption(err) or code not in _ROUTE_ERRS:
+                raise
+            yield rec("move_to", pos=pos, error_code=code, reason="return_camp_table")
+        else:
+            yield rec("move_to", moved, pos=pos, reason="return_camp_table")
+        st, cur, _ = _cur_status(ex, state)
+        _require_table_route_scope(state, st, routes)
+        if (can_reach_block(ex, st, pos, reach=STATION_EYE_REACH)
+                and _probe_name(ex, pos, force=True) == "crafting_table"):
+            return pos
+        # 失败中也可能走了一段；下一个铁器目标常从这个落点起步。
+        until = monotonic() + _TABLE_ROUTE_COOLDOWN_S
+        routes.until[table, origin] = until
+        routes.until[table, tuple(cur)] = until
+    return None
+
+
 def ensure_crafting_table_ready(
     ex: Executor,
     state: State,
@@ -1032,32 +1106,31 @@ def ensure_crafting_table_ready(
     local_only: bool = False,
 ) -> Generator[dict, None, Optional[list[int]]]:
     """确保工作台可用；local_only 只允许使用眼距内的台或就地放台，不调用返表。"""
-    st, cur, dim = _cur_status(ex, state)
+    st, _, dim = _cur_status(ex, state)
+    observed = {}
     if not skip_nearby_scan:
         observed = ex.client.find_blocks(types=["crafting_table"], radius=16, limit=5) or {}
-        if local_only:
-            for block in observed.get("blocks") or ():
-                if (pos := block.get("pos")) and can_reach_block(ex, st, pos, reach=STATION_EYE_REACH):
-                    return pos
-        elif observed.get("blocks"):
-            return None
-
-    from .workstations import verify_or_prune_station
+    routes = None
+    if local_only:
+        for block in observed.get("blocks") or ():
+            if (pos := block.get("pos")) and can_reach_block(ex, st, pos, reach=STATION_EYE_REACH):
+                return pos
+    else:
+        routes = _table_route_failures(state)
+        _require_table_route_scope(state, st, routes)
+        nearby = [block_cell(pos) for block in observed.get("blocks") or ()
+                  if isinstance(pos := block.get("pos"), list) and len(pos) == 3]
+        if nearby:
+            pos = yield from _approach_crafting_tables(ex, state, st, nearby, routes)
+            if pos is not None:
+                return pos
 
     underground = not local_only and is_underground_in_mine(ex, state)
     memo = memo_for(state)
     camp = None if local_only else memo.get_camp(dimension=dim)
-    known_tables: list[list[int]] = []
+    known_tables = set() if local_only else set(memo.stations("crafting_table", dimension=dim))
     if isinstance(camp, Mapping) and isinstance(camp.get("crafting_table"), (list, tuple)) and len(camp["crafting_table"]) >= 3:
-        c_camp = [int(v) for v in camp["crafting_table"][:3]]
-        if verify_or_prune_station(ex, state, "crafting_table", c_camp, dimension=dim) or tuple(c_camp) in memo.stations("crafting_table", dimension=dim):
-            known_tables.append(c_camp)
-    for spos in () if local_only else memo.stations("crafting_table", dimension=dim):
-        c = [int(v) for v in spos[:3]]
-        if c in known_tables:
-            continue
-        if verify_or_prune_station(ex, state, "crafting_table", spos, dimension=dim) or tuple(c) in memo.stations("crafting_table", dimension=dim):
-            known_tables.append(c)
+        known_tables.add(block_cell(camp["crafting_table"]))
 
     # 1. 若背包已有工作台，或扣除目标配方所需木板后仍有 >=4 木板等价木材，优先就地合成并放置登记
     state.refresh_inventory(ex.client)
@@ -1072,31 +1145,19 @@ def ensure_crafting_table_ready(
         if state.count("crafting_table") >= 1:
             placed_pos = yield from _place_local_crafting_table(ex, state, clear_cover=not local_only)
             if placed_pos is not None:
-                return placed_pos
-    if local_only:
+                if routes is None:
+                    return placed_pos
+                st, _, _ = _cur_status(ex, state)
+                _require_table_route_scope(state, st, routes)
+                if (can_reach_block(ex, st, placed_pos, reach=STATION_EYE_REACH)
+                        and _probe_name(ex, placed_pos, force=True) == "crafting_table"):
+                    return placed_pos
+    if routes is None:
         return None
 
     # 2. 无法就地放台时：先沿共享主矿井/阶梯返回地表，再走向营地/已知工作台
     if underground:
         yield from return_to_surface_from_mine(ex, state)
-        st, cur, dim = _cur_status(ex, state)
-
-    for tpos in sorted(known_tables, key=lambda p: eye_to_block_dist(st, p)):
-        if math.dist(cur, tpos) > 96.0:
-            continue
-        if not verify_or_prune_station(ex, state, "crafting_table", tpos, dimension=dim) and tuple(tpos) not in memo.stations("crafting_table", dimension=dim):
-            continue
-        if can_reach_block(ex, st, tpos, reach=STATION_EYE_REACH):
-            return tpos
-        try:
-            moved = _bounded_move_to(ex, tpos, rng=2, timeout=30.0)
-        except Replan as err:
-            if _is_preemption(err) or failure(err)[0] not in _ROUTE_ERRS:
-                raise
-            yield rec("move_to", pos=tpos, error_code=failure(err)[0], reason="return_camp_table")
-            continue
-        yield rec("move_to", moved, pos=tpos, reason="return_camp_table")
-        st, cur, dim = _cur_status(ex, state)
-        if can_reach_block(ex, st, tpos, reach=STATION_EYE_REACH) or eye_to_block_dist(st, tpos) <= 16.0:
-            return tpos
-    return None
+    st, _, _ = _cur_status(ex, state)
+    _require_table_route_scope(state, st, routes)
+    return (yield from _approach_crafting_tables(ex, state, st, known_tables, routes))

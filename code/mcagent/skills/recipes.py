@@ -247,6 +247,15 @@ def recheck_empty_craft(
     return inventory, after, retryable
 
 
+def crafting_table_unavailable() -> EnvBlocked:
+    return EnvBlocked(
+        "没有找到已核实可达的工作台，请先在安全位置放工作台或换区块找台",
+        missing_predicate="station_ready:crafting_table",
+        searched_volume=f"半径 {_TABLE_RADIUS} 格内最多 {_TABLE_LIMIT} 个暴露工作台",
+        wake_on="chunk_moved",
+    )
+
+
 def _table_position(ex: Executor, state: State) -> Generator[dict, None, list[int]]:
     observed = ex.client.find_blocks(types=["crafting_table"], radius=_TABLE_RADIUS, limit=_TABLE_LIMIT)
     candidates = [
@@ -274,12 +283,7 @@ def _table_position(ex: Executor, state: State) -> Generator[dict, None, list[in
         if _at_table(ex, state, pos):
             return pos
 
-    raise EnvBlocked(
-        "没有找到已核实可达的工作台，请先在安全位置放工作台或换区块找台",
-        missing_predicate="station_ready:crafting_table",
-        searched_volume=f"半径 {_TABLE_RADIUS} 格内最多 {_TABLE_LIMIT} 个暴露工作台",
-        wake_on="chunk_moved",
-    )
+    raise crafting_table_unavailable()
 
 
 def shelter_crafting_allowed(state: State, st: dict, shelter: dict) -> bool:
