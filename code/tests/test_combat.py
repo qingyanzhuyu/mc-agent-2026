@@ -8,6 +8,7 @@ from mcagent.runtime import EnvBlocked, Replan, State
 from mcagent.skills import make
 from mcagent.skills.combat import DeflectSkeletonArrow, FireCrossbow, HuntMob, ShootMob, _kill_criteria
 from mcagent.skills.combat_scene import DEFLECT, KILL_MOB, OL_BETSY, SHOOT_ARROW
+from mcagent.skills.safety_escape import EmergencyEscape
 from mcagent.skills.scripted_world import ScriptedWorld
 from mcagent.skills.testing import drive
 
@@ -161,6 +162,106 @@ class CombatTestCase(unittest.TestCase):
 
 def progress_records(records):
     return [row["result"] for row in records if row["op"] == "combat_progress"]
+
+
+class CounterattackTests(CombatTestCase):
+    def encounter(self, self_hp, target_hp, *, offhand=None):
+        target = mob("zombie", pos=(2.5, 64, 0.5))
+        if target_hp is None:
+            del target["health"]
+        else:
+            target["health"] = target_hp
+        items = {"stone_sword": 1}
+        if offhand == "totem_of_undying":
+            items.update(shield=1, totem_of_undying=1)
+        world = CombatWorld(items, entities=(target,), held="stone_sword", offhand=offhand)
+        world.blocks.update({(x, 63, z): "stone" for x in range(-12, 0) for z in range(-8, 9)})
+        world.st.update(health=self_hp, held={"name": "stone_sword"},
+                        offhand={"name": offhand} if offhand else None,
+                        nearest_hostile={"id": target["id"], "name": target["name"], "dist": 2})
+        return world
+
+    def exchange(self, world, self_hp, target_hp=None, *, killed=False):
+        def attack(w, entity_id, max_hits, **_):
+            target, = w.entities
+            self.assertEqual(entity_id, target["id"])
+            w.st["health"] = self_hp
+            if target_hp is not None:
+                target["health"] = target_hp
+            if killed:
+                w.entities.clear()
+                w.st["nearest_hostile"] = None
+            return {"killed": killed, "hits": 1 if killed else max_hits}
+        world.queue("attack", attack)
+
+    def retreat(self, world, self_hp):
+        def sprint(w, **_):
+            self.assertEqual(w.st["health"], self_hp)
+            x, y, z = w.st["pos"]
+            w.st["pos"] = [x - 2.5, y, z]
+            w.st["nearest_hostile"]["dist"] += 2.5
+            return {"pos": w.st["pos"], "moved": 2.5}
+        world.queue("control", sprint, sprint, sprint)
+
+    def test_unshielded_retreats_before_cooldown_at_three_hp_lost_without_progress(self):
+        for target_hp, offhand in ((None, None), (20, None), (None, "totem_of_undying")):
+            with self.subTest(target_hp=target_hp, offhand=offhand):
+                world = self.encounter(16.4, target_hp, offhand=offhand)
+                self.exchange(world, 13.4)
+                self.retreat(world, 13.4)
+
+                with patch("mcagent.skills.combat_eval.wait_attack_cooldown") as cooldown:
+                    ex, _, _ = self.run_skill(world, EmergencyEscape(intent="flee"))
+
+                self.assertEqual(ex.acts[:2], ["attack", "control"])
+                self.assertEqual(ex.acts.count("attack"), 1)
+                cooldown.assert_not_called()
+
+    def test_unshielded_retreats_at_four_hp_lost_over_two_rounds_without_a_finisher(self):
+        world = self.encounter(16.4, 20)
+        self.exchange(world, 14.4, 15)
+        self.exchange(world, 12.4, 12)
+        self.retreat(world, 12.4)
+
+        with patch("mcagent.skills.combat_eval.wait_attack_cooldown") as cooldown:
+            ex, _, _ = self.run_skill(world, EmergencyEscape(intent="flee"))
+
+        self.assertEqual(ex.acts[:3], ["attack", "attack", "control"])
+        self.assertEqual(ex.acts.count("attack"), 2)
+        cooldown.assert_called_once()
+
+    def test_unshielded_counts_cooldown_damage_with_unknown_target_hp(self):
+        # G-837: 17 HP before the first exchange; 12.5 HP when the next swing was ready.
+        world = self.encounter(17, None)
+        self.exchange(world, 15.2)
+        self.retreat(world, 12.5)
+
+        def take_damage(*_):
+            world.st["health"] = 12.5
+
+        with patch("mcagent.skills.combat_eval.wait_attack_cooldown", side_effect=take_damage):
+            ex, _, _ = self.run_skill(world, EmergencyEscape(intent="flee"))
+
+        self.assertEqual(ex.acts[:2], ["attack", "control"])
+        self.assertEqual(ex.acts.count("attack"), 1)
+
+    def test_unshielded_allows_one_observed_finishing_swing_after_losing_four_hp(self):
+        world = self.encounter(18, 20)
+        self.exchange(world, 16, 10)
+        self.exchange(world, 14, 3)
+        self.exchange(world, 11, killed=True)
+
+        with patch("mcagent.skills.combat_eval.wait_attack_cooldown"):
+            ex, _, _ = self.run_skill(world, EmergencyEscape(intent="flee"))
+
+        self.assertEqual(ex.acts, ["attack", "attack", "attack"])
+        self.assertEqual([req["max_hits"] for op, req in world.calls if op == "attack"], [2, 2, 1])
+
+    def test_kill_receipt_clears_the_threat_even_without_target_hp(self):
+        world = self.encounter(17, None)
+        self.exchange(world, 12.5, killed=True)
+        ex, _, _ = self.run_skill(world, EmergencyEscape(intent="flee"))
+        self.assertEqual(ex.acts, ["attack"])
 
 
 class HuntMobTests(CombatTestCase):

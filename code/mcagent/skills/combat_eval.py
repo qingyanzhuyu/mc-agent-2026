@@ -332,10 +332,8 @@ def should_relog_clear_hostiles(
 
 
 def _offhand_name(state: "State", st: Mapping[str, Any]) -> str:
-    for src in (st.get("offhand"), (getattr(state, "inventory", None) or {}).get("offhand")):
-        if isinstance(src, Mapping) and src.get("name"):
-            return bare(src.get("name"))
-    return ""
+    offhand = st["offhand"] if "offhand" in st else (state.inventory or {}).get("offhand")
+    return bare(offhand.get("name")) if isinstance(offhand, Mapping) else ""
 
 
 def _set_shield_posture(ex: "Executor", state: "State", active: bool) -> bool:
@@ -515,7 +513,7 @@ def decide_combat_or_flee(ex: "Executor", state: "State", *, radius: float = 10.
 def counterattack_hostile(
     ex: "Executor", state: "State", decision: TacticalDecision, *, max_rounds: int = 5,
 ) -> Generator[dict, None, bool]:
-    """按战力决策执行有界反杀：自动副手装盾+冷却期举盾格挡+满蓄攻速间隔，异常必收盾。"""
+    """有界反击：持盾则在冷却期格挡，无盾则按实测失血与战果止损。"""
     if decision.action != "fight" or not decision.weapon or not decision.target or not hasattr(ex, "attack"):
         return False
     target_id = decision.target.get("id")
@@ -530,10 +528,15 @@ def counterattack_hostile(
         except (ApiError, Replan):
             return False
 
-    has_shield = decision.power.has_shield or _has_shield(state, st)
-    if has_shield and _offhand_name(state, st) not in ("shield", "totem_of_undying") and hasattr(ex, "equip"):
+    offhand = _offhand_name(state, st)
+    has_shield = offhand == "shield"
+    if not has_shield and offhand != "totem_of_undying" and hasattr(ex, "equip") and (
+        decision.power.has_shield or _has_shield(state, st)
+    ):
         try:
-            yield rec("equip", ex.equip("shield", "off-hand"), item="shield", slot="off-hand", tactical="counterattack")
+            equipped = ex.equip("shield", "off-hand")
+            has_shield = True
+            yield rec("equip", equipped, item="shield", slot="off-hand", tactical="counterattack")
         except (ApiError, Replan):
             pass
 
@@ -541,33 +544,54 @@ def counterattack_hostile(
     target_is_ranged = target_name in RANGED_MOBS
     target_is_fast_melee = target_name in ("spider", "cave_spider")
     cooldown_s = weapon_cooldown_s(decision.weapon)
-    hits_per_round = 1 if (has_shield and (target_is_ranged or bare(decision.weapon).endswith("_axe"))) else 2
     shield_raised, last_hit_at = False, 0.0
+    older_hp = last_hp = last_target_hp = math.nan
+    last_swings = 0.0
 
     try:
         for round_idx in range(max_rounds):
-            if round_idx > 0:
-                wait_attack_cooldown(last_hit_at, max(cooldown_s, 0.85) if (shield_raised and target_is_ranged) else cooldown_s)
-            st = _refresh_st(ex, state)
-            hp_now = _num(st.get("health"), 20.0)
-            hard_hp_floor = 6.0 if (round_idx >= 1 and target_is_fast_melee) else 10.0
-            if st.get("alive") is False or hp_now < hard_hp_floor or st.get("in_lava") or st.get("submerged"):
-                return False
+            can_finish = False
+            # 无盾时先查已发生的失血，未触发撤离再等冷却并复查。
+            checks = (False, True) if round_idx and not shield_raised else (True,)
+            for ready_to_swing in checks:
+                if ready_to_swing and round_idx:
+                    wait_attack_cooldown(last_hit_at, max(cooldown_s, 0.85) if (shield_raised and target_is_ranged) else cooldown_s)
+                st = _refresh_st(ex, state)
+                if "offhand" in st:
+                    has_shield = _offhand_name(state, st) == "shield"
+                hp_now = _num(st.get("health"), math.nan)
+                hard_hp_floor = 6.0 if (round_idx >= 1 and target_is_fast_melee) else 10.0
+                if st.get("alive") is False or hp_now < hard_hp_floor or st.get("in_lava") or st.get("submerged"):
+                    return False
+                # 十进制 HP 阈值可能因浮点减法略低于 3 / 4。
+                heavy_loss = not has_shield and last_hp - hp_now >= 3.0 - 1e-9
+                two_round_loss = not has_shield and older_hp - hp_now >= 4.0 - 1e-9
+                if not (ready_to_swing or heavy_loss or two_round_loss):
+                    continue
 
-            all_hostiles = observe_nearby_hostiles(ex, state, radius=16.0)
-            hostiles, outer_ranged = _split_hostile_rings(all_hostiles, melee_radius=10.0)
-            if not hostiles:
-                return True
-            if (len(hostiles) >= 3 or (outer_ranged and not has_shield)
-                    or any(bare(h.get("name")).strip().lower() == "creeper" and _num(h.get("dist"), 99.0) <= 6.5 for h in hostiles)):
-                return False
-            # 仅当面对单只已被打残的高速蜘蛛且无远程支援时允许 6..10 HP 补刀击杀，避免转身慢跑被咬死
-            if hp_now < 10.0 and not (round_idx >= 1 and target_is_fast_melee and len(hostiles) == 1 and not outer_ranged):
-                return False
+                all_hostiles = observe_nearby_hostiles(ex, state, radius=16.0)
+                hostiles, outer_ranged = _split_hostile_rings(all_hostiles, melee_radius=10.0)
+                if not hostiles:
+                    return True
+                if (len(hostiles) >= 3 or (outer_ranged and not has_shield)
+                        or any(bare(h.get("name")).strip().lower() == "creeper" and _num(h.get("dist"), 99.0) <= 6.5 for h in hostiles)):
+                    return False
+                # 落单高速蜘蛛且无远程支援时，保留 6..10 HP 的补刀窗口。
+                if hp_now < 10.0 and not (round_idx >= 1 and target_is_fast_melee and len(hostiles) == 1 and not outer_ranged):
+                    return False
 
-            cur_target = next((h for h in hostiles if h.get("id") == target_id), None)
-            if cur_target is None:
-                return _num(hostiles[0].get("dist"), 99.0) >= 6.0
+                cur_target = next((h for h in hostiles if h.get("id") == target_id), None)
+                if cur_target is None:
+                    return _num(hostiles[0].get("dist"), 99.0) >= 6.0
+                target_hp = _num(cur_target.get("health"), math.nan)
+                if not has_shield:
+                    damage = last_target_hp - target_hp
+                    progress = target_hp > 0 and damage > 0
+                    # §4.6 的 hits 是挥击次数；用同一目标实测掉血估算每次挥击伤害。
+                    can_finish = (progress and last_swings > 0 and target_hp * last_swings <= damage
+                                  and len(hostiles) == 1 and _num(cur_target.get("dist"), 99.0) <= 3.2)
+                    if (heavy_loss and not progress) or (two_round_loss and not can_finish):
+                        return False
 
             dist = _num(cur_target.get("dist"), 3.0)
             if dist > 3.2:
@@ -592,11 +616,13 @@ def counterattack_hostile(
             if shield_raised:
                 shield_raised = _set_shield_posture(ex, state, False)
 
+            single_swing = has_shield and (target_is_ranged or bare(decision.weapon).endswith("_axe"))
+            hit_limit = 1 if can_finish or single_swing else 2
             try:
                 try:
-                    res = ex.attack(entity_id=target_id, max_hits=hits_per_round, stop_on=("death",))
+                    res = ex.attack(entity_id=target_id, max_hits=hit_limit, stop_on=("death",))
                 except TypeError:
-                    res = ex.attack(entity_id=target_id, max_hits=hits_per_round)
+                    res = ex.attack(entity_id=target_id, max_hits=hit_limit)
             except (ApiError, Replan) as exc:
                 msg = str(exc).lower()
                 return "not_found" in msg or "gone" in msg or "invalid" in msg
@@ -605,6 +631,8 @@ def counterattack_hostile(
             if isinstance(res, Mapping) and res.get("killed"):
                 nh = _refresh_st(ex, state).get("nearest_hostile")
                 return not isinstance(nh, Mapping) or _num(nh.get("dist"), 99.0) >= 6.0
+            older_hp, last_hp, last_target_hp = last_hp, hp_now, target_hp
+            last_swings = _num(res.get("hits"), 0.0) if isinstance(res, Mapping) else 0.0
 
             if has_shield:
                 _look_for_shield(ex, st.get("pos"), all_hostiles, cur_target,

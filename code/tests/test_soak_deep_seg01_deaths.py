@@ -536,6 +536,7 @@ class TestSoakDeepSeg01Deaths(unittest.TestCase):
                                  pos=[0.5, 64.0, 0.5], items={"stone_sword": 1})
                 self.attack_rounds = 0
                 self.spider_alive = True
+                self.spider_hp = 14.0
                 self.st.update(
                     dimension="overworld",
                     ready=True,
@@ -548,16 +549,18 @@ class TestSoakDeepSeg01Deaths(unittest.TestCase):
             def get_entities(self, radius=32, types=None):
                 if not self.spider_alive:
                     return {"entities": []}
-                return {"entities": [{"id": 119482, "type": "hostile", "name": "spider", "pos": [2.5, 64.0, 0.5], "dist": 2.0}]}
+                return {"entities": [{"id": 119482, "type": "hostile", "name": "spider",
+                                      "pos": [2.5, 64.0, 0.5], "dist": 2.0, "health": self.spider_hp}]}
 
             def attack(self, entity_id, timeout_ms=20000, **kwargs):
                 self.attack_rounds += 1
                 if self.attack_rounds == 1:
                     self.st["health"] = 7.5
+                    self.spider_hp = 4.0
                     return {"killed": False, "hits": 2}
                 self.spider_alive = False
                 self.st["nearest_hostile"] = None
-                return {"killed": True, "hits": 2}
+                return {"killed": True, "hits": kwargs["max_hits"]}
 
         w = _FinishSpiderWorld()
         ex, state = w.session()
