@@ -884,6 +884,7 @@ class NightShelterSkillTests(unittest.TestCase):
                 w = _ShelterGridWorld(blocks=terrain, tod_seq=[18000])
                 ex, state = w.session()
                 planner = CampaignPlanner(strategy=strategy, min_verified="live")
+                planner.rules._night_wood_attempted = True  # 开局夜间短程补木（gather_wood 已是 live）已用过，下面只测避险
                 shelter = planner.select(state, []).skill
                 self.assertIsInstance(shelter, NightShelter)
                 with self.assertRaises(EnvBlocked) as failed:
@@ -953,12 +954,14 @@ class RelaxedNightPolicyTests(unittest.TestCase):
         state = _make_state(is_day=True, time_of_day=12200)
         self.assertFalse(is_night_shelter_window(state.snapshot()))
         self.assertIsNone(planner.choose_survival_or_safe_mode(state))
+        planner._night_wood_attempted = True  # 白天会清零；开局夜间短程补木（gather_wood 已是 live）已用过，下面只测避险
         state.set_status({**state.snapshot(), "time_of_day": 12600})
         self.assertTrue(is_night_shelter_window(state.snapshot()))
         self.assertEqual(planner.choose_survival_or_safe_mode(state).skill.name, "night_shelter")
 
     def test_light_defense_allows_work_only_while_healthy_and_clear(self) -> None:
         planner = RulePlanner(min_verified="live")
+        planner._night_wood_attempted = True  # 开局夜间短程补木（gather_wood 已是 live）已用过，下面只测避险
         for items, armor in (({"stone_sword": 1, "shield": 1}, 0), ({"stone_sword": 1}, 6)):
             with self.subTest(items=items, armor=armor):
                 st = _make_state(items=items, armor_points=armor, health=14.0)

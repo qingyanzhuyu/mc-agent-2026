@@ -280,7 +280,7 @@ class GatherFood(Skill):
         "hunt": Param(bool, "不足时是否外出狩猎或采食（仅烹煮/取炉时设为False）", default=True),
     }
     goal = "survival:gather_food"
-    verified = "offline"
+    verified = "live"
     cooldown_s = 15.0
 
     def __init__(self, **args):

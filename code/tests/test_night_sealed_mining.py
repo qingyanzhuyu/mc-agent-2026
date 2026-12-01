@@ -330,16 +330,17 @@ class NightCheckMiningPolicyTests(unittest.TestCase):
         assert dec_iron is not None and dec_iron.skill is not None
         self.assertEqual(dec_iron.skill.name, "smelt_iron")
 
-        # 4) 夜间无床 + 木镐 -> 只在离线技能菜单开放时采石，否则避险。
+        # 4) 夜间无床 + 木镐 -> 采开局圆石；mine_stone 已是 live，比赛服与本地菜单一致（12-01）
         st_wood = _make_night_state(items={"wooden_pickaxe": 1}, time_of_day=15000)
         dec_wood = RulePlanner(min_verified="offline").choose_survival_or_safe_mode(st_wood)
         assert dec_wood is not None and dec_wood.skill is not None
         self.assertEqual(dec_wood.skill.name, "mine_stone")
         dec_live = planner.choose_survival_or_safe_mode(st_wood)
         assert dec_live is not None and dec_live.skill is not None
-        self.assertEqual(dec_live.skill.name, "night_shelter")
+        self.assertEqual(dec_live.skill.name, "mine_stone")
 
-        # 5) 夜间无床 + 无镐 -> 退回应急挖洞避险
+        # 5) 夜间无床 + 无镐 -> 退回应急挖洞避险（开局夜间短程补木已用过；gather_wood 12-01 起是 live）
+        planner._night_wood_attempted = True
         st_empty = _make_night_state(items={"stone_sword": 1}, time_of_day=15000)
         dec_empty = planner.choose_survival_or_safe_mode(st_empty)
         assert dec_empty is not None and dec_empty.skill is not None

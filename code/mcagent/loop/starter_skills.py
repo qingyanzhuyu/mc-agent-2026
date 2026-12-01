@@ -1993,6 +1993,7 @@ class ScoutIsland(Skill):
 @register
 class GatherWood(Skill):
     name = "gather_wood"
+    verified = "live"
     description = "寻找附近裸露原木并砍伐收集"
     params = {
         "count": Param(int, "要砍几块原木", default=3, min=1, max=16),
@@ -2689,6 +2690,7 @@ class CraftGear(Skill):
 @register
 class MineStone(Skill):
     name = "mine_stone"
+    verified = "live"
     description = "装备镐安全挖掘石头收集圆石（自动剥离表土并严禁挖脚下）"
     params = {
         "count": Param(int, "期望新增圆石数", default=8, min=1, max=32),

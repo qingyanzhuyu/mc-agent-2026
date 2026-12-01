@@ -121,6 +121,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--user", default=None, help="联调网关覆盖 MC_USER（自动隔离内存 token，不覆盖 .token.json）")
     p.add_argument("--local-target", action="store_true", help="确认连接的是队内本地/局域网联调网关")
     p.add_argument("--live", action="store_true", help="确认已在 docs/05 账号表占位并授权登录官方端点")
+    p.add_argument("--no-mob-relog", action="store_true", help="关闭按敌情断线重连清怪（默认官方与本地都开启，见 docs/04 A17）")
     p.add_argument("--disconnect-on-exit", action="store_true", help="退出时主动调 POST /disconnect 下线释放测试世界")
     p.add_argument("--dry", action="store_true", help="离线契约与端点连通性干跑（不登录、不占号）")
     p.add_argument("--replay", type=Path, default=None, help="离线确定性重放指定 INC-*.json 异常包")
@@ -349,7 +350,7 @@ def main(argv: list[str] | None = None) -> int:
         stop_on_goal=stop_on_goal,
         checkpoint_path=args.checkpoint,
         failure_cooldown_cap_s=cooldown_cap,
-        enable_mob_relog=not official,  # Official use pending organizer confirmation.
+        enable_mob_relog=not args.no_mob_relog,  # 赛中按敌情断线重连清怪已获允许（docs/04 A17，2026-12-01 用户确认）
     )
     loop = MainLoop(client, state, executor, planner, config=loop_cfg, observer=observer)
     try:

@@ -360,6 +360,7 @@ def load_in_shelter(ex, state, *, input_item, output_item, kinds, consumer):
 @register
 class SmeltShelterIron(Skill):
     name = "smelt_shelter_iron"
+    verified = "live"
     description = "在封闭避难所原地冶炼粗铁，不出洞找炉"
     goal = "acq:iron_ingot"
 

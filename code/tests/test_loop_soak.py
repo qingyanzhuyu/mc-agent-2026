@@ -304,9 +304,9 @@ class StarterSkillsContractTests(unittest.TestCase):
         expected = {
             "eat_food": "live",
             "scout_island": "live",
-            "gather_wood": "offline",
+            "gather_wood": "live",
             "craft_gear": "live",
-            "mine_stone": "offline",
+            "mine_stone": "live",
         }
         self.assertTrue(set(expected).issubset(set(REGISTRY)))
         for name, level in expected.items():
@@ -667,6 +667,7 @@ class PassiveLandmarkAndEnvironmentTests(unittest.TestCase):
                     world.st.update(dimension="overworld", is_day=False, time_of_day=15000)
                     _, state = world.session()
                     planner = CampaignPlanner(strategy="rule", use_llm=True, llm=llm, min_verified="live")
+                    planner.rules._night_wood_attempted = True  # 开局夜间短程补木（gather_wood 已是 live）已用过，下面只测避险
 
                     def select():
                         if entry == "objective":

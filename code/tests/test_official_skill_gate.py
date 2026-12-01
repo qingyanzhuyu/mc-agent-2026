@@ -1,0 +1,27 @@
+"""比赛服默认 --min-verified live：注册技能掉了 live 标记，官方服上就选不到（12-01 发现砍树/挖石头被拦）。"""
+import unittest
+
+from mcagent.planner.skill_choice import meets_verification
+from mcagent.skills import REGISTRY
+
+# 确实还没准备好上比赛服的技能写在这里，并注明原因；其余一律必须是 live
+NOT_READY_FOR_OFFICIAL: dict[str, str] = {}
+
+
+class OfficialSkillGateTest(unittest.TestCase):
+    def test_registered_skills_are_live(self):
+        blocked = sorted(
+            n for n, cls in REGISTRY.items()
+            if n not in NOT_READY_FOR_OFFICIAL and not meets_verification(cls, "live")
+        )
+        self.assertEqual(blocked, [], "这些技能在比赛服默认被禁用，重写类时别丢 verified = \"live\"")
+
+    def test_core_skills_live(self):
+        for name in ("gather_wood", "mine_stone", "craft_gear", "smelt_iron", "gather_food", "emergency_escape"):
+            with self.subTest(skill=name):
+                self.assertIn(name, REGISTRY)
+                self.assertTrue(meets_verification(REGISTRY[name], "live"))
+
+
+if __name__ == "__main__":
+    unittest.main()
