@@ -8,7 +8,7 @@ from mcagent.loop.policy import RulePlanner
 from mcagent.runtime import EnvBlocked, Replan
 from mcagent.skills.night_shelter import NightShelter
 from mcagent.skills.shelter_site import select_shelter_site
-from mcagent.skills.spawn_shelter import BuildSpawnShelter
+from mcagent.skills.spawn_shelter import BuildSpawnShelter, _place_structural, shelter_blueprint
 from mcagent.skills.testing import GridWorld, drive
 from mcagent.skills.world_memo import memo_for
 from tests.test_shelter_site_fast_scan import _floor, _ShelterRouteWorld
@@ -220,3 +220,102 @@ class Tier1SiteSearchPauseTests(unittest.TestCase):
                     drive(BuildSpawnShelter(), ex, state)
                 self.assertEqual(ex.acts.count("place"), 2 if code == "interrupted" else 1)
                 self.assertTrue(BuildSpawnShelter().can_start(state))
+
+
+class Tier1ClearanceTests(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(patch("mcagent.loop.starter_skills.PROTECTED_ZONES", new=[]))
+
+    def test_build_clears_disposable_vegetation_and_collects_trimmed_dirt(self):
+        center = (10, 64, 0)
+        cover = {
+            (8, 64, -2): "leaf_litter",  # first trial wall placement
+            (9, 65, -1): "oak_leaves",
+            (12, 64, 0): "tall_grass",
+            (11, 63, 1): "short_dry_grass",  # clear before filling the low spot
+            (8, 66, -2): "birch_leaves",  # exposed roof cell, outside the earthwork plan
+        }
+        pad, trim = (11, 63, 1), (11, 64, -1)
+
+        class OccupancyWorld(GridWorld):
+            def place(self, item, pos=None, *, stop_on=None):
+                if tuple(pos) in cover and tuple(pos) in self.blocks:
+                    raise AssertionError(f"placed over vegetation at {pos}")
+                return super().place(item, pos, stop_on=stop_on)
+
+        world = OccupancyWorld(
+            pos=(10.5, 64, 0.5), items={"cobblestone": 64},
+            blocks=_floor(10) | {(11, 62, 1): "stone", trim: "dirt"} | cover,
+        )
+        ex, state = world.session()
+        memo_for(state).set_spawn([0, 64, 0], dimension="overworld")
+        skill = BuildSpawnShelter()
+        steps = drive(skill, ex, state)
+        dug = {tuple(call["pos"]) for op, call in world.calls if op == "dig"}
+        self.assertEqual(dug, set(cover) | {trim})
+        self.assertFalse(set(cover.values()) & world.items.keys())
+        self.assertEqual(world.items.get("dirt"), 1)
+        self.assertEqual(world.blocks[pad], "cobblestone")
+        bp = shelter_blueprint(*center)
+        for cell in (*bp["wall_cells"], *bp["roof_cells"]):
+            self.assertEqual(world.blocks.get(cell), "cobblestone", cell)
+        self.assertIn("shelter_exit_verified", [step["op"] for step in steps])
+        self.assertEqual(state.pos, [10.5, 64.0, 3.5])
+        self.assertEqual(skill.verify_done(state), "")
+
+    def test_dig_receipt_without_empty_cell_does_not_authorize_placement(self):
+        cell = (2, 64, 0)
+        world = GridWorld(blocks={cell: "leaf_litter"}, items={"cobblestone": 1})
+        ex, state = world.session()
+        with patch.object(world, "dig", return_value={"dug": "leaf_litter"}):
+            drive(_place_structural(ex, state, cell, "cobblestone", memo=memo_for(state), dim="overworld"), ex)
+        self.assertEqual(ex.acts, ["dig"])
+        self.assertEqual(world.blocks[cell], "leaf_litter")
+
+    def test_successful_clear_does_not_authorize_placement_after_losing_sight(self):
+        cell = (2, 64, 0)
+
+        class OccludedWorld(GridWorld):
+            def dig(self, pos, collect=True, *, stop_on=None):
+                result = super().dig(pos, collect, stop_on=stop_on)
+                self.blocks.update({(1, 64, 0): "dirt", (1, 65, 0): "dirt"})
+                return result
+
+        world = OccludedWorld(blocks={cell: "leaf_litter"}, items={"cobblestone": 1})
+        ex, state = world.session()
+        drive(_place_structural(ex, state, cell, "cobblestone", memo=memo_for(state), dim="overworld"), ex)
+        self.assertEqual(ex.acts, ["dig"])
+        self.assertNotIn(cell, world.blocks)
+
+    def test_clearance_skips_an_observed_undiggable_block(self):
+        cell = (2, 64, 0)
+
+        class UndiggableWorld(GridWorld):
+            def get_block(self, pos):
+                block = super().get_block(pos)
+                if tuple(pos) == cell:
+                    block["diggable"] = False
+                return block
+
+        world = UndiggableWorld(blocks={cell: "oak_leaves"}, items={"cobblestone": 1})
+        ex, state = world.session()
+        drive(_place_structural(ex, state, cell, "cobblestone", memo=memo_for(state), dim="overworld"), ex)
+        self.assertEqual(ex.acts, [])
+        self.assertEqual(world.blocks[cell], "oak_leaves")
+
+    def test_clearance_interruption_does_not_continue_construction(self):
+        for cause in ("hurt", "death"):
+            with self.subTest(cause=cause):
+                class InterruptedWorld(GridWorld):
+                    def dig(self, pos, collect=True, *, stop_on=None):
+                        return {**super().dig(pos, collect, stop_on=stop_on), "interrupted_by": cause}
+
+                world = InterruptedWorld(
+                    pos=(10.5, 64, 0.5), items={"cobblestone": 64},
+                    blocks=_floor(10) | {(8, 64, -2): "leaf_litter"},
+                )
+                ex, state = world.session()
+                with self.assertRaises(Replan):
+                    drive(BuildSpawnShelter(), ex, state)
+                self.assertEqual(ex.acts, ["dig"])
+                self.assertIsNone(memo_for(state).get_camp(dimension="overworld"))
