@@ -5,21 +5,23 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from functools import partial
 import math
+from time import monotonic
 from typing import TYPE_CHECKING, Any, Optional
 
 from ..client import ApiError
 from ..runtime import EnvBlocked, Replan
 from .base import Param, Skill, failure, rec
 from .camp_plan import record_protected_cell, state_dim, state_snap
-from .field import _observed_block, place_block, scan_blocks
-from .items import AIR, bare
-from .nav import NavRouteBlocked, escape_water_to_dry_shore, move_segmented
+from .field import _observed_block, place_block, scan_blocks, settle_local_status
+from .items import AIR, NAV_FAIL_CODES, PASSABLE_COVER, bare
+from .nav import NavRouteBlocked, escape_water_to_dry_shore, move_segmented, overlaps_player_aabb
 from .nav_control import available as control_available
 from .observations import observe_block, refresh_inventory
 from .registry import register
 from .shelter_site import (
     Cell,
     DoorDirection,
+    confirm_shelter_stance,
     evaluate_shelter_site,
     is_clearable_cover,
     level_shelter_footprint,
@@ -29,7 +31,7 @@ from .shelter_site import (
     shelter_exit_cell_is_dry,
     shelter_passage,
 )
-from .sightline import DIG_EYE_REACH, STATION_EYE_REACH, block_cell, can_reach_block, eye_to_block_dist
+from .sightline import DIG_EYE_REACH, STATION_EYE_REACH, block_cell, can_reach_block, eye_to_block_dist, feet_pos
 from .world_memo import BED_BLOCKS, memo_for
 
 if TYPE_CHECKING:
@@ -43,10 +45,15 @@ _MIN_SHELTER_COBBLE, _MIN_BUNKER_COBBLE = 36, 20
 _MIN_SHELTER_Y = 55
 _UNREACHABLE_MOVES = frozenset({"timeout", "stalled", "path_not_found"})
 _LOCAL_CELL_FAILURES = _UNREACHABLE_MOVES | {"place_failed", "blocked_by_self", "occupied", "no_support"}
+_SITE_MOVE_FAILURES = _UNREACHABLE_MOVES.union(NAV_FAIL_CODES)
+_SITE_MOVE_TIMEOUT_S = 12.0
+_SITE_RETRY_S = 120.0
+_SITE_RETRY_DIST = 6.0
+_PROBE_PASSABLE = AIR | PASSABLE_COVER
 
 
 class _ShelterSiteUnreachable(Replan):
-    """Three consecutive approach failures at this site."""
+    """Failed to approach the site or repeatedly failed to reach its construction cells."""
 
 
 @dataclass
@@ -59,6 +66,66 @@ def _cell_failure_code(exc: Replan) -> str:
     if str(exc).startswith("动作被安全层抢占:"):
         return "safety_preempt"
     return failure(exc)[0]
+
+
+def _shelter_scope(state: "State", st: Mapping[str, Any]) -> tuple:
+    return state.world_scope(), st.get("server")
+
+
+def _site_failure_log(state: "State", scope: tuple):
+    entry = getattr(state, "_shelter_site_failures", None)
+    if entry is None or entry[0] != scope:
+        entry = state._shelter_site_failures = (scope, [])
+    return entry[1]
+
+
+def _dry_grounded(st: Mapping[str, Any]) -> bool:
+    return (
+        st.get("ready") is not False and st.get("alive") is not False
+        and st.get("on_ground") is True
+        and not any(st.get(flag) for flag in ("in_water", "submerged", "in_lava", "in_vehicle"))
+    )
+
+
+def _probe_reachable(ex: "Executor", st: Mapping[str, Any], cell: Cell) -> bool:
+    return (
+        _dry_grounded(st)
+        and not overlaps_player_aabb(feet_pos(st), cell)
+        and can_reach_block(ex, st, cell, reach=STATION_EYE_REACH, passable=_PROBE_PASSABLE, reject_waterlogged=True)
+    )
+
+
+def _check_site_world(state: "State", st: Mapping[str, Any], scope: tuple) -> None:
+    if st.get("ready") is False or st.get("alive") is False or _shelter_scope(state, st) != scope:
+        raise Replan("接近避难所期间世界或角色状态已变化")
+
+
+def _approach_site(ex: "Executor", state: "State", st: dict, scope: tuple, center: Cell, stand: Cell):
+    origin = feet_pos(st)
+    x, y, z = stand
+    dest = [x + 0.5, y, z + 0.5]
+    if st.get("in_lava") or st.get("in_vehicle"):
+        raise Replan("当前状态无法安全接近避难所地基")
+    try:
+        receipt = ex.move_to(pos=dest, rng=0, timeout=_SITE_MOVE_TIMEOUT_S, retries=0, stop_on=("hurt", "death"))
+    except Replan as exc:
+        code = _cell_failure_code(exc)
+        if code not in _SITE_MOVE_FAILURES or failure(exc)[1].get("dimension_changed"):
+            raise
+        after = state.refresh_status(ex.client, max_age_s=0)
+        _check_site_world(state, after, scope)
+    else:
+        yield rec("move_to", receipt, pos=dest, reason="shelter_site_approach")
+        if receipt.get("interrupted_by") or receipt.get("dimension_changed"):
+            raise Replan("接近避难所地基时移动被打断或切换维度")
+        after = settle_local_status(ex, state)
+        _check_site_world(state, after, scope)
+        if _dry_grounded(after) and block_cell(after.get("pos")) == stand and confirm_shelter_stance(ex, stand):
+            return after
+        code = "no_safe_landing"
+    _site_failure_log(state, scope).append((monotonic() + _SITE_RETRY_S, center, origin))
+    yield rec("shelter_approach_blocked", pos=dest, center=list(center), error_code=code)
+    raise _ShelterSiteUnreachable("未能到达已观察到的避难所施工站位")
 
 
 def _blast_block_count(state: "State") -> int:
@@ -118,13 +185,14 @@ def _approach_cell(
 def _clear_if_needed(
     ex: "Executor", state: "State", cell: tuple[int, int, int], *,
     skip_names: frozenset[str] = frozenset(), moves: Optional[_SiteMoves] = None,
+    in_place: bool = False,
 ):
     bname = bare(_observed_block(ex, cell).get("name"))
     if not bname or bname in AIR or bname in skip_names:
         return True
     if bname in ("bedrock", "obsidian", "nether_portal", "water", "lava", "flowing_water", "flowing_lava"):
         return False
-    if not (yield from _approach_cell(ex, state, cell, reach=DIG_EYE_REACH, moves=moves)):
+    if not in_place and not (yield from _approach_cell(ex, state, cell, reach=DIG_EYE_REACH, moves=moves)):
         return False
     try:
         yield rec("dig", ex.dig(list(cell), collect=True), pos=list(cell))
@@ -140,23 +208,29 @@ def _clear_if_needed(
 def _place_structural(
     ex: "Executor", state: "State", cell: tuple[int, int, int], item: str, *,
     memo: Any, dim: str, moves: Optional[_SiteMoves] = None,
+    probe: bool = False,
 ):
     st = state.refresh_status(ex.client, max_age_s=0)
     px, py, pz = block_cell(st.get("pos"))
     if cell[0] == px and cell[2] == pz and abs(cell[1] - py) <= 1:
         return False
+    if probe and not _probe_reachable(ex, st, cell):
+        return False
     cur_name = bare(_observed_block(ex, cell).get("name"))
     if cur_name == bare(item) or cur_name in _BLAST_BLOCKS:
-        return True
+        return not probe
     if cur_name and cur_name not in AIR:
         if is_clearable_cover(cur_name):
-            if not (yield from _clear_if_needed(ex, state, cell, moves=moves)):
+            if not (yield from _clear_if_needed(ex, state, cell, moves=moves, in_place=probe)):
                 return False
         else:
             return False
     if state.count(item) < 1:
         return False
-    if not (yield from _approach_cell(ex, state, cell, avoid_overlap=True, moves=moves)):
+    if probe:
+        if cur_name not in AIR and not _probe_reachable(ex, state.refresh_status(ex.client, max_age_s=0), cell):
+            return False
+    elif not (yield from _approach_cell(ex, state, cell, avoid_overlap=True, moves=moves)):
         return False
     try:
         yield from place_block(ex, state, item, cell)
@@ -427,12 +501,25 @@ class BuildSpawnShelter(Skill):
         if dim != "overworld":
             raise Replan("tier1_shelter 模式仅在主世界执行")
 
-        excluded: set[tuple[int, int]] = set()
+        scope = _shelter_scope(state, st)
+        excluded: set[Cell] = set()
+        failed_sites = _site_failure_log(state, scope)
         for _ in range(3):
-            site = select_shelter_site(ex, state, dim, excluded=excluded)
+            st = state.snapshot()
+            _check_site_world(state, st, scope)
+            now, origin = monotonic(), feet_pos(st)
+            failed_sites[:] = [row for row in failed_sites if row[0] > now]
+            blocked = {center for _, center, start in failed_sites if math.dist(start, origin) < _SITE_RETRY_DIST}
+            try:
+                site = select_shelter_site(ex, state, dim, excluded=excluded | blocked)
+            except EnvBlocked as exc:
+                # A chunk-moved suspension would outlive this local, timed exclusion.
+                if blocked:
+                    raise Replan(str(exc)) from exc
+                raise
             center = site["center"]
             try:
-                self._build_result = yield from self._build_tier1_site(ex, state, memo, dim, site)
+                self._build_result = yield from self._build_tier1_site(ex, state, memo, dim, site, scope)
             except _ShelterSiteUnreachable:
                 yield rec("unreachable_site_skip", pos=list(center))
             except Replan as exc:
@@ -442,13 +529,15 @@ class BuildSpawnShelter(Skill):
                 yield rec("protected_region_skip", pos=list(center))
             if self._build_result is not None:
                 return
-            excluded.add((center[0], center[2]))
+            excluded.add(center)
+        if failed_sites:
+            raise Replan("多个避难所地基不可达或无法试放")
         raise EnvBlocked(
             "多个避难所地基不可达或无法试放", missing_predicate="shelter_flat_site",
             searched_volume="出生点外缘环带", wake_on="chunk_moved",
         )
 
-    def _build_tier1_site(self, ex: "Executor", state: "State", memo: Any, dim: str, site: dict[str, Any]):
+    def _build_tier1_site(self, ex: "Executor", state: "State", memo: Any, dim: str, site: dict[str, Any], scope: tuple):
         center = site["center"]
         read = partial(observe_block, ex, force=True)
         directions = shelter_door_directions(read, center)
@@ -467,16 +556,34 @@ class BuildSpawnShelter(Skill):
         place = partial(_place_structural, moves=moves)
         pad_set = set(site["pad_cells"])
         trim_set = set(site["trim_cells"])
-        # 先试无需整平的底层墙格；试放未成功时不能把地基登记为营地。
-        for probe_cell in bp["wall_cells"]:
-            x, y, z = probe_cell
-            if (y != center[1] or (x, y - 1, z) in pad_set or probe_cell in trim_set
-                    or (bypass_passage and probe_cell == bypass_passage[1])):
+        probe_cells = [
+            c for c in bp["wall_cells"]
+            if c[1] == center[1] and (c[0], c[1] - 1, c[2]) not in pad_set and c not in trim_set
+            and (not bypass_passage or c != bypass_passage[1])
+        ]
+        st = state.refresh_status(ex.client, max_age_s=0)
+        _check_site_world(state, st, scope)
+        if not any(_probe_reachable(ex, st, cell) for cell in probe_cells):
+            stand = min(
+                (c for c in site["stand_cells"] if any(
+                    probe != c and eye_to_block_dist((c[0] + 0.5, c[1], c[2] + 0.5), probe) <= STATION_EYE_REACH
+                    for probe in probe_cells
+                )),
+                key=lambda c: (math.dist(c, center), eye_to_block_dist(st, c)),
+                default=None,
+            )
+            if stand is None:
+                return None
+            st = yield from _approach_site(ex, state, st, scope, center, stand)
+
+        # Only probe in place. Confirm placement before earthwork or camp registration.
+        for probe_cell in probe_cells:
+            if not _probe_reachable(ex, st, probe_cell):
                 continue
             blk = _pick_blast_block(ex, state)
             if blk is None:
                 raise Replan("防爆建材已耗尽")
-            if (yield from place(ex, state, probe_cell, blk, memo=memo, dim=dim)):
+            if (yield from place(ex, state, probe_cell, blk, memo=memo, dim=dim, probe=True)):
                 break
         else:
             return None

@@ -6,6 +6,7 @@ from unittest.mock import patch
 from mcagent.client import ApiError
 from mcagent.loop.policy import RulePlanner
 from mcagent.planner.skill_choice import has_ready_skill, menu
+from mcagent.runtime import EnvBlocked, Replan
 from mcagent.skills.shelter_site import evaluate_shelter_site, select_shelter_center
 from mcagent.skills.spawn_shelter import BuildSpawnShelter
 from mcagent.skills.testing import GridWorld, drive
@@ -28,16 +29,20 @@ class _CountedWorld(GridWorld):
         return super().get_block(pos)
 
 
-class _UnreachableEast(_CountedWorld):
+class _ShelterRouteWorld(_CountedWorld):
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
         self.moves = []
+        self.reachable = set()
 
     def move_to(self, x=None, z=None, y=None, entity_id=None, rng=1, pos=None, timeout=None, *, stop_on=None):
-        self.moves.append((tuple(pos), timeout))
-        if pos[0] > 0:
-            code = "timeout" if len(self.moves) == 1 else "path_not_found"
-            raise ApiError(code, "east site is unreachable")
+        self.moves.append((tuple(pos), rng, timeout))
+        if pos[0] not in self.reachable:
+            if pos[0] == 0.5:
+                # A successful receipt is not proof: /status still has the departure position.
+                return {"pos": list(pos)}
+            code = "timeout" if pos[0] > 0 else "path_not_found"
+            raise ApiError(code, "site is unreachable")
         return super().move_to(pos=pos, rng=rng, timeout=timeout, stop_on=stop_on)
 
 
@@ -172,18 +177,73 @@ class ShelterFastScanTests(unittest.TestCase):
         self.assertEqual(now, 15)
         self.assertNotIn((-10, 63, 0), world.reads)
 
-    def test_three_blocked_approaches_switch_sites_without_retrying_the_timed_out_cluster(self):
-        world = _UnreachableEast(blocks=_floor(10) | _floor(-10), items={"cobblestone": 64})
+    def test_three_failed_sites_are_not_retried_until_the_approach_changes(self):
+        for wake in ("vertical_move", "expiry", "world_scope"):
+            with self.subTest(wake=wake):
+                blocks = _floor(10) | _floor(-10) | _floor(0, 10) | {(0, 69, 0): "stone"}
+                world = _ShelterRouteWorld(blocks=blocks, items={"cobblestone": 64})
+                world.st["dimension"] = "overworld"
+                ex, state = world.session()
+                memo = memo_for(state)
+                memo.set_spawn([0, 64, 0], dimension="overworld")
+                now = 1000.0
+
+                with patch("mcagent.skills.spawn_shelter.monotonic", new=lambda: now):
+                    with self.assertRaises(Replan) as first:
+                        drive(BuildSpawnShelter(), ex, state)
+                    self.assertNotIsInstance(first.exception, EnvBlocked)
+                    self.assertEqual(world.moves, [
+                        ((10.5, 64, 0.5), 0, 12.0),
+                        ((-9.5, 64, 0.5), 0, 12.0),
+                        ((0.5, 64, 10.5), 0, 12.0),
+                    ])
+                    self.assertNotIn("place", ex.acts)
+                    self.assertIsNone(memo.get_camp(dimension="overworld"))
+
+                    world.reachable.add(10.5)
+                    now += 119.0
+                    if wake == "vertical_move":
+                        world.st["pos"][1] += 5.99
+                    with self.assertRaises(Replan) as redispatch:
+                        drive(BuildSpawnShelter(), ex, state)
+                    self.assertNotIsInstance(redispatch.exception, EnvBlocked)
+                    self.assertEqual(len(world.moves), 3)
+
+                    if wake == "vertical_move":
+                        world.st["pos"][1] = 70.0
+                    elif wake == "expiry":
+                        now += 1.0
+                    else:
+                        state.set_status({**world.status(), "dimension": "the_nether"})
+                        state.set_status(world.status())
+
+                    skill = BuildSpawnShelter()
+                    self.assertFalse(skill.step(ex, state))
+                    self.assertEqual(skill.last["op"], "move_to")
+                    self.assertFalse(skill.step(ex, state))
+                    self.assertEqual(skill.last["op"], "place")
+                    self.assertIsNone(memo.get_camp(dimension="overworld"))
+                    self.assertEqual(ex.acts, ["move_to"] * 4 + ["place"])
+                    drive(skill, ex, state)
+                    self.assertEqual(memo.get_camp(dimension="overworld")["pos"], [10, 64, 0])
+                    self.assertEqual(skill.verify_done(state), "")
+
+    def test_protected_probe_skips_site_without_construction(self):
+        class ProtectedEast(_ShelterRouteWorld):
+            def place(self, item, pos=None, *, stop_on=None):
+                if pos[0] > 0:
+                    raise ApiError("protected_region", "trial placement was rolled back")
+                return super().place(item, pos, stop_on=stop_on)
+
+        world = ProtectedEast(blocks=_floor(10) | _floor(-10), items={"cobblestone": 64})
+        world.reachable.update((10.5, -9.5))
         ex, state = world.session()
-        skill = BuildSpawnShelter(mode="tier1_shelter")
+        memo_for(state).set_spawn([0, 64, 0], dimension="overworld")
+        with patch("mcagent.loop.starter_skills.PROTECTED_ZONES", new=[]):
+            steps = drive(BuildSpawnShelter(), ex, state)
 
-        steps = drive(skill, ex, state)
-
-        skipped = next(i for i, step in enumerate(steps) if step.get("op") == "unreachable_site_skip")
-        east_failures = [step for step in steps[:skipped] if step.get("op") == "shelter_approach_blocked"]
-        self.assertEqual(len(east_failures), 3)
-        east = [(pos, timeout) for pos, timeout in world.moves if pos[0] > 0]
-        self.assertEqual(len(east), 2)  # One of the three approaches was blocked before sending a request.
-        self.assertTrue(all(timeout == 12 for _, timeout in east))
+        skipped = next(step for step in steps if step["op"] == "protected_region_skip")
+        self.assertEqual(skipped["pos"], [10, 64, 0])
+        self.assertEqual(ex.acts[:4], ["move_to", "place", "move_to", "place"])
+        self.assertFalse(any(x > 0 and block == "cobblestone" for (x, _, _), block in world.blocks.items()))
         self.assertEqual(memo_for(state).get_camp(dimension="overworld")["pos"], [-10, 64, 0])
-        self.assertEqual(skill.verify_done(state), "")

@@ -89,6 +89,21 @@ def _footprint_columns(radius: int) -> Iterator[tuple[int, int]]:
                     yield dx, dz
 
 
+def _dry_stance(floor: dict, feet: dict, head: dict) -> bool:
+    return (
+        bare(floor.get("name")) not in _FLUID_OR_BEDROCK
+        and is_safe_solid_floor(floor)
+        and is_clear_space(feet)
+        and is_clear_space(head)
+        and not any(matches_fluid(block) for block in (floor, feet, head))
+    )
+
+
+def confirm_shelter_stance(ex: Executor, cell: Cell) -> bool:
+    x, y, z = cell
+    return _dry_stance(*(observe_block(ex, p, force=True) for p in ((x, y - 1, z), cell, (x, y + 1, z))))
+
+
 def shelter_passage(center: Cell, direction: DoorDirection) -> tuple[Cell, Cell, Cell]:
     """Interior stance, threshold, and exterior stance of a straight Tier 1 exit."""
     x, y, z = center
@@ -146,6 +161,7 @@ def evaluate_shelter_site(
     pad_cells: list[Cell] = []
     trim_cells: list[Cell] = []
     foliage_cells: list[Cell] = []
+    stand_cells: list[Cell] = []
 
     for dx, dz in _footprint_columns(radius):
         x, z = cx + dx, cz + dz
@@ -171,7 +187,8 @@ def evaluate_shelter_site(
             if floor_name not in AIR:
                 foliage_cells.append(floor)
 
-        feet_name = bare(read(feet).get("name"))
+        feet_block = read(feet)
+        feet_name = bare(feet_block.get("name"))
         if not feet_name or feet_name in _FLUID_OR_BEDROCK:
             return None
         trim = not pad and feet_name in _TRIM_TERRAIN
@@ -187,7 +204,8 @@ def evaluate_shelter_site(
         elif feet_name not in AIR:
             foliage_cells.append(feet)
 
-        head_name = bare(read(head).get("name"))
+        head_block = read(head)
+        head_name = bare(head_block.get("name"))
         if not head_name or head_name in _FLUID_OR_BEDROCK:
             return None
         if head_name in _PROTECTED_CAMP_BLOCKS:
@@ -197,6 +215,8 @@ def evaluate_shelter_site(
             return None
         elif head_name not in AIR:
             foliage_cells.append(head)
+        if not pad and not trim and _dry_stance(below, feet_block, head_block):
+            stand_cells.append(feet)
 
     if radius == _SITE_RADIUS and next(shelter_door_directions(read, (cx, cy, cz)), None) is None:
         return None
@@ -213,6 +233,7 @@ def evaluate_shelter_site(
         "pad_cells": pad_cells,
         "trim_cells": trim_cells,
         "foliage_cells": foliage_cells,
+        "stand_cells": stand_cells,
         "edit_cost": len(pad_cells) + len(trim_cells),
     }
 
@@ -246,7 +267,7 @@ def select_shelter_center(ex: Executor, state: State, dim: str) -> Cell:
 
 
 def select_shelter_site(
-    ex: Executor, state: State, dim: str, *, excluded: Collection[tuple[int, int]] = (),
+    ex: Executor, state: State, dim: str, *, excluded: Collection[Cell] = (),
 ) -> dict[str, Any]:
     """有界搜索干燥 5×5 地基，并返回已验证的整平方案。"""
     deadline = monotonic() + _SCAN_SECONDS
@@ -282,11 +303,11 @@ def select_shelter_site(
 
     def scan_column(x: int, y: int, z: int, *, max_delta: int, priority: bool = False) -> bool:
         nonlocal best, best_score
-        if (x, z) in excluded or is_protected_cell((x, y, z)):
+        if is_protected_cell((x, y, z)):
             return False
         for sy in _probe_surface_ys(read, x, y, z, max_delta=max_delta):
             center = (x, sy, z)
-            if center in seen:
+            if center in seen or center in excluded:
                 continue
             seen.add(center)
             site = evaluate_shelter_site(ex, *center, _read=read)
