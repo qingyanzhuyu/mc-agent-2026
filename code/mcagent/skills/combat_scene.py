@@ -11,7 +11,10 @@ from ..runtime import EnvBlocked, Replan, has_equipped_armor
 from .base import failure, rec
 from .combat_materials import carried_sword
 from .encounter import _line_cells, _retreat_clear, verify_shot_lane
-from .field import _cell, _grounded, _position, _safe_support, _standable_cell, move_local, scan_entities
+from .field import (
+    _cell, _ground_support, _grounded, _is_safe_support, _position, _safe_support, _standable_cell,
+    _support_cells, move_local, scan_entities,
+)
 from .items import bare
 from .observations import completed_advancements as completed
 from .sightline import eye_pos
@@ -29,6 +32,16 @@ _IRON_PLUS_ARMOR = frozenset(
 )
 _CARDINAL = ((1, 0), (-1, 0), (0, 1), (0, -1))
 _SCAN_RADIUS = 20
+
+
+class UnsupportedCombatStart(Replan):
+    """The initial, unchanged stance was fully observed and failed the support whitelist."""
+
+    def __init__(self, status: dict, observed_at: float) -> None:
+        super().__init__("无法复核当前脚下支撑")
+        self.dimension = status["dimension"]
+        self.cell = _cell(status["pos"])
+        self.observed_at = observed_at
 
 
 class CrowdAmbush(Replan):
@@ -66,11 +79,23 @@ def gate_reason(state, status, *, min_health: float = 14):
     return ""
 
 
-def _safe_status(ex, state, previous=None, *, stay=False, allow_minor_hurt=False):
+def _safe_status(ex, state, previous=None, *, stay=False, allow_minor_hurt=False, check_start_support=False):
     status = state.refresh_status(ex.client, max_age_s=0)
     reason = gate_reason(state, status, min_health=10 if allow_minor_hurt else 14)
-    if reason or not _grounded(ex, status):
-        raise Replan(reason or "无法复核当前脚下支撑")
+    if reason:
+        raise Replan(reason)
+    if check_start_support:
+        support = _ground_support(ex, status, force=True)
+        if support is False:
+            observed_at = time.monotonic()
+            echoed = state.refresh_status(ex.client, max_age_s=0)
+            if (not gate_reason(state, echoed) and echoed["dimension"] == status["dimension"]
+                    and echoed["health"] >= status["health"] and echoed.get("pos") == status["pos"]):
+                raise UnsupportedCombatStart(status, observed_at)
+        if support is not True:
+            raise Replan("无法复核当前脚下支撑")
+    elif not _grounded(ex, status):
+        raise Replan("无法复核当前脚下支撑")
     hurt_blocked = (
         (not allow_minor_hurt and status["health"] < previous["health"])
         if previous is not None
@@ -82,6 +107,22 @@ def _safe_status(ex, state, previous=None, *, stay=False, allow_minor_hurt=False
     ):
         raise Replan("交战期间受伤、换维度或离开已核对的站位，撤离重规划")
     return status
+
+
+def has_new_ground_support(state, status, *, after: float) -> bool:
+    """Reuse a newer SafetyMonitor block read, never on_ground or a void-risk verdict alone."""
+    support = state.get_support()
+    at = support.get("at", float("-inf"))
+    if (at <= after or time.monotonic() - at > state.config.support_ttl_s
+            or support.get("status_pos") != status.get("pos") or support.get("risk") or support.get("error")):
+        return False
+    cells = set(_support_cells(status["pos"]))
+    under = support.get("block") or {}
+    corner = support.get("aabb_support") or {}
+    return any(
+        pos and tuple(pos) in cells and _is_safe_support(bare(block.get("name")))
+        for pos, block in ((support.get("pos"), under), (corner.get("pos"), corner))
+    )
 
 
 def _cover(ex, destination, danger):
@@ -200,8 +241,8 @@ def _clear_shot(ex, state, scene, entities):
         entities, target_id, scene.origin, scene.aim, scene.splash_radius)
 
 
-def _observe(ex, state, previous=None):
-    origin = _safe_status(ex, state, previous, stay=True)
+def _observe(ex, state, previous=None, *, check_start_support=False):
+    origin = _safe_status(ex, state, previous, stay=True, check_start_support=check_start_support)
     observed = scan_entities(ex, state, radius=_SCAN_RADIUS)
     if observed.get("ready") is False:
         raise Replan("世界区块或实体加载尚未就绪（not_ready），暂缓战斗选怪")
@@ -222,8 +263,8 @@ def _no_entity(description, missing, wake_on="chunk_moved"):
 def select_encounter(ex, state, predicate, *, description, missing, max_distance, aimed=False,
                      night_source=False, backstops=(), min_distance=2, splash_radius=0,
                      rank_key=None, target_isolation_radius=0.0, max_pack_size=0,
-                     allow_open_field_mobs: Collection[str] = ()):
-    origin, entities = _observe(ex, state)
+                     allow_open_field_mobs: Collection[str] = (), check_start_support=False):
+    origin, entities = _observe(ex, state, check_start_support=check_start_support)
     candidates = [entity for entity in entities if predicate(entity)]
     if rank_key is not None:
         candidates.sort(key=lambda entity: rank_key(entity, origin["pos"]))

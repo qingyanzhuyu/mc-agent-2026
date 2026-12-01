@@ -6,6 +6,7 @@ import math
 from functools import lru_cache
 from pathlib import Path
 
+from ..cardhit import card_hit
 from ..client import ApiError
 from ..runtime import EnvBlocked, Replan
 from .base import Param, Skill, rec
@@ -15,7 +16,7 @@ from .combat_materials import (
 from .combat_scene import (
     DEFLECT, KILL_MOB, OL_BETSY, SHOOT_ARROW, SKELETONS, CrowdAmbush, check_after_action, completed,
     confirm_progress, gate_reason, has_open_field_kit, interrupted, prepared_scene, refresh_encounter,
-    select_encounter, stop_activity,
+    select_encounter, stop_activity, UnsupportedCombatStart,
 )
 from .encounter import combat_melee, dump_water_crowd_control, pillar_up, shoot_projectile
 from .field import _cell, _position, collect_drops, equip_item, scan_blocks
@@ -147,6 +148,20 @@ def _melee_with_stop(ex, state, scene, *, tactic: str):
     return evidence
 
 
+class HuntStanceBlocked(EnvBlocked):
+    """All hunt targets depend on the same supported starting stance."""
+
+    def __init__(self, error: UnsupportedCombatStart) -> None:
+        self.dimension = error.dimension
+        self.cell = error.cell
+        self.observed_at = error.observed_at
+        super().__init__(
+            str(error), missing_predicate="safe_hunt_stance",
+            searched_volume=f"{self.dimension} 脚格 {self.cell} 的碰撞箱承重面",
+            wake_on="combat_stance_changed",
+        )
+
+
 @register
 class HuntMob(Skill):
     name = "hunt_mob"
@@ -199,11 +214,16 @@ class HuntMob(Skill):
             return _hostile(entity) and bare(entity.get("name")) in candidates
 
         open_mobs = _PREFERRED_HUNT_MOBS if has_open_field_kit(state) else ()
-        scene = select_encounter(
-            ex, state, eligible, description="有掩体退路的落单目标敌对生物",
-            missing=f"safe_hostile:{requested}", max_distance=10,
-            night_source=requested != "parched", rank_key=_hunt_rank,
-            target_isolation_radius=6.0, max_pack_size=3, allow_open_field_mobs=open_mobs)
+        try:
+            scene = select_encounter(
+                ex, state, eligible, description="有掩体退路的落单目标敌对生物",
+                missing=f"safe_hostile:{requested}", max_distance=10,
+                night_source=requested != "parched", rank_key=_hunt_rank,
+                target_isolation_radius=6.0, max_pack_size=3, allow_open_field_mobs=open_mobs,
+                check_start_support=True)
+        except UnsupportedCombatStart as exc:
+            card_hit("C-206", "猎怪开战前确认站位无安全承重，挂起")
+            raise HuntStanceBlocked(exc) from exc
         try:
             yield from equip_item(ex, state, sword)
             offhand_name = bare(((state.inventory or {}).get("offhand") or {}).get("name"))

@@ -20,6 +20,8 @@ from ..runtime import OXYGEN_FULL, EnvBlocked, Replan, State, _inv_fingerprint, 
 from ..skills import REGISTRY, Skill, bind_args, make
 from ..skills import base as skill_base
 from ..skills import camp_plan as _camp_plan
+from ..skills.combat import HuntMob, HuntStanceBlocked
+from ..skills.combat_scene import gate_reason as combat_gate_reason, has_new_ground_support
 from ..skills.furnace_lease import best_fuel_for
 from ..skills.iron import SmeltIron, has_active_iron_lease, has_ready_iron_lease
 from ..skills.items import AIR, PICKAXE_ORDER, PLACEABLE_BLOCKS, bare, best_axe, best_pickaxe
@@ -107,6 +109,7 @@ _WOOD_STOCK_RETRY_ASCENT = 8.0
 _ENV_BLOCK_WAKE_DIST = 24.0
 _ENV_BLOCK_TTL_S = 120.0
 _ENV_BLOCK_MAX_CELLS = 16
+_HUNT_GOAL_PREFIX = HuntMob.goal.partition("{")[0]
 
 # These failures rule out the current stance, not the entire chunk.
 _LOCAL_ENV_PREDICATES = frozenset({"mine_exit_route", "safe_night_shelter_site"})
@@ -392,7 +395,7 @@ def _local_environment_observation(error: EnvBlocked, state: State, status: dict
     wake_on = error.wake_on
     if wake_on == "inventory_changed":
         return None if state.inventory_dirty else _inv_fingerprint(state.inventory)
-    if wake_on in ("wheat_seed_search_ready", "shelter_hard_face"):
+    if wake_on in ("wheat_seed_search_ready", "shelter_hard_face", "combat_stance_changed"):
         return None  # Each of these owns its own wake evidence.
     if wake_on == "survey_spiral_ready":
         return status.get("dimension") or "overworld"
@@ -462,10 +465,11 @@ class _EnvironmentBlock:
     blocked_cells: dict[_Chunk, float] = field(default_factory=dict)
     blocked_sites: dict[_Chunk, _EnvironmentFailure] = field(default_factory=dict)
     returned_cell: Optional[_Chunk] = None
+    pending_in_scope: bool = True
 
     @property
     def error(self) -> Optional[EnvBlocked]:
-        failure = self.pending
+        failure = self.pending if self.pending_in_scope else None
         if failure is None and self.returned_cell is not None:
             failure = self.blocked_sites[self.returned_cell]
         return failure.error if failure is not None else None
@@ -490,6 +494,7 @@ class _EnvironmentBlock:
 
     def record(self, failure: _EnvironmentFailure) -> None:
         self.pending = failure
+        self.pending_in_scope = True
         self.returned_cell = None
         if failure.position is not None:
             now = self.clock()
@@ -535,6 +540,23 @@ class _EnvironmentBlock:
             dim = status.get("dimension") or "overworld"
             ready = dim != previous or not memo_for(state).is_survey_spiral_blocked(status.get("pos"), dimension=dim)
             return None if ready else failure
+        if isinstance(error, HuntStanceBlocked):
+            # A different dimension neither inherits nor clears this observation.
+            dim = status.get("dimension")
+            self.pending_in_scope = not dim or dim == error.dimension
+            if dim != error.dimension or combat_gate_reason(state, status):
+                return failure
+            pos = status.get("pos")
+            if (not isinstance(pos, (list, tuple)) or len(pos) != 3
+                    or not all(type(n) in (int, float) and math.isfinite(n) for n in pos)):
+                return failure
+            if tuple(map(math.floor, pos)) != error.cell:
+                card_hit("C-206", "同维度落地换格，恢复猎怪候选")
+                return None
+            if has_new_ground_support(state, status, after=error.observed_at):
+                card_hit("C-206", "同格取得新的安全承重证据，恢复猎怪候选")
+                return None
+            return failure
 
         obs = _local_environment_observation(error, state, status)
         if obs is None or obs == previous:
@@ -835,7 +857,9 @@ class RulePlanner:
                 block = self._environment_blocks[goal] = _EnvironmentBlock(self._clock)
             block.record(failure)
 
-        if skill.name == "craft_gear" and error.missing_predicate == CRAFT_TABLE_WORKSITE:
+        if isinstance(error, HuntStanceBlocked):
+            record(HuntMob.goal)
+        elif skill.name == "craft_gear" and error.missing_predicate == CRAFT_TABLE_WORKSITE:
             # Different recipes cannot change the same missing 3×3 worksite.
             cls = type(skill)
             for item in cls.params["item"].choices:
@@ -878,6 +902,11 @@ class RulePlanner:
         return woken_hubs
 
     def environment_block(self, goal_key: str) -> Optional[EnvBlocked]:
+        if goal_key.startswith(_HUNT_GOAL_PREFIX):
+            stance = self._environment_blocks.get(HuntMob.goal)
+            if stance is not None and (error := stance.error) is not None:
+                card_hit("C-206", "未离开坏站位也无新承重证据，跳过猎怪")
+                return error
         block = self._environment_blocks.get(goal_key)
         return block.error if block else None
 
@@ -2285,7 +2314,7 @@ class RulePlanner:
                 targets = self.target_goal or tuple(g.id for g in self.active_goals)
                 for gid, block in self.blocked_targets(state, targets, refresh=False).items():
                     if block.wake_on in ("chunk_moved", "cell_or_inventory_changed", "pit_exit_or_inventory_changed",
-                                         "wheat_seed_search_ready"):
+                                         "wheat_seed_search_ready", "combat_stance_changed"):
                         env_goal_id = gid
                         explore_reason = f"目标 {gid} 因环境挂起（{block.missing_predicate}）"
                         break

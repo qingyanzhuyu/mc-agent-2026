@@ -4,7 +4,11 @@ from copy import deepcopy
 from unittest.mock import patch
 
 from mcagent.client import ApiError
-from mcagent.runtime import EnvBlocked, Replan, State
+from mcagent.loop.goals import GoalSpec
+from mcagent.loop.policy import CampaignPlanner
+from mcagent.loop.starter_skills import CraftGear
+from mcagent.runtime import EnvBlocked, Replan, SafetyMonitor, State
+from mcagent.skills import base as skill_base
 from mcagent.skills import make
 from mcagent.skills.combat import DeflectSkeletonArrow, FireCrossbow, HuntMob, ShootMob, _kill_criteria
 from mcagent.skills.combat_scene import DEFLECT, KILL_MOB, OL_BETSY, SHOOT_ARROW
@@ -281,6 +285,136 @@ class HuntMobTests(CombatTestCase):
         self.assertEqual(progress_records(records), [{KILL_MOB: True}])
         attack = next(args for op, args in world.calls if op == "attack")
         self.assertEqual((attack["entity_id"], attack["stop_on"]), (91, ("death",)))
+
+    def hunt_planner(self, *, other_goals=(), clock=None):
+        self.enterContext(patch.dict(skill_base._COOLDOWN, clear=True))
+        kill = GoalSpec("hunt", "猎怪", "T1", 100, HuntMob.name,
+                        done_advancements=(KILL_MOB,), stage="graduated")
+        goals = (kill, *other_goals)
+        options = {"clock": clock} if clock is not None else {}
+        return CampaignPlanner(
+            ledger=goals, target_goal=",".join(goal.id for goal in goals),
+            registry={HuntMob.name: HuntMob, CraftGear.name: CraftGear},
+            strategy="rule", **options,
+        )
+
+    def run_blocked_hunt(self, planner, ex, state):
+        skill = planner.select(state, []).skill
+        self.assertIsInstance(skill, HuntMob)
+        with self.assertRaisesRegex(EnvBlocked, "无法复核当前脚下支撑") as caught:
+            drive(skill, ex, state)
+        self.assertEqual(ex.acts, [])
+        planner.record_environment_block(skill, caught.exception, state)
+        return caught.exception
+
+    def test_rule_hunts_once_on_canopy_then_yields_and_rediscovers_from_dry_ground(self):
+        world = CombatWorld({"stone_sword": 1, "oak_planks": 2}, entities=[mob("spider")], held="stone_sword")
+        world.st["pos"] = [0.1, 64, 0.5]
+        world.blocks.update({(0, 63, 0): "air", (-1, 63, 0): "birch_leaves"})
+        ex, state = world.session()
+        loot = GoalSpec("loot", "掉落物", "T1", 30, HuntMob.name,
+                        skill_args=(("target", "spider"), ("drop", "string")),
+                        done_items=("string>=1",), stage="graduated")
+        sticks = GoalSpec("sticks", "木棍", "T1", 5, CraftGear.name,
+                          skill_args=(("item", "stick"),), done_items=("stick>=1",), stage="graduated")
+        now = [0.0]
+        planner = self.hunt_planner(other_goals=(loot, sticks), clock=lambda: now[0])
+
+        blocked = self.run_blocked_hunt(planner, ex, state)
+        self.assertIn("(0, 64, 0)", blocked.searched_volume)
+        for elapsed in (0.5, 8.1, 150.0):
+            now[0] = elapsed
+            world.st["pos"] = [0.2, 64, 0.5]  # 中心点仍在失败的脚格。
+            state.set_status(world.status())
+            self.assertEqual(set(planner.blocked_targets(state, "hunt,loot,sticks")), {"hunt", "loot"})
+            decision = planner.select(state, [])
+            self.assertIsInstance(decision.skill, CraftGear)
+            self.assertFalse(decision.cooldown_blocked)
+        self.assertEqual(ex.acts, [])
+        world.st.update(dimension="the_nether")
+        state.set_status(world.status())
+        self.assertEqual(planner.blocked_targets(state, "hunt,loot"), {})
+        world.st.update(dimension="overworld")
+        state.set_status(world.status())
+        self.assertEqual(set(planner.blocked_targets(state, "hunt,loot")), {"hunt", "loot"})
+
+        world.craft_batch("stick", {"oak_planks": 2}, output=4)
+        drive(decision.skill, ex, state)
+        planner.record_skill_outcome(CraftGear.name, ok=True)
+
+        world.st["pos"] = [0.5, 64, 1.5]  # 同区块的实底。
+        state.set_status(world.status())
+        self.assertEqual(planner.blocked_targets(state, "hunt,loot"), {})
+        decision = planner.select(state, [])
+        self.assertIsInstance(decision.skill, HuntMob)
+        world.attack_result(progress=(KILL_MOB,), loot={"string": 1})
+        drive(decision.skill, ex, state)
+        self.assertEqual(ex.acts, ["craft", "attack"])
+        world.assert_exhausted()
+
+    def test_new_solid_support_at_same_stance_wakes_without_treating_leaves_as_ground(self):
+        world = CombatWorld({"stone_sword": 1}, entities=[mob("spider")], held="stone_sword")
+        world.blocks[(0, 63, 0)] = "birch_leaves"
+        ex, state = world.session()
+        planner = self.hunt_planner()
+        self.run_blocked_hunt(planner, ex, state)
+        state.set_risk_context(void_guard=True)
+        monitor = SafetyMonitor(world, state, ex)
+        monitor.tick(force_status=True)
+        self.assertIsNone(planner.select(state, []).skill)
+
+        world.blocks[(0, 63, 0)] = "stone"
+        state.set_support({})  # 模拟周边方块变化时既有的支撑缓存失效。
+        monitor.tick(force_status=True)
+        decision = planner.select(state, [])
+        self.assertIsInstance(decision.skill, HuntMob)
+        world.attack_result(progress=(KILL_MOB,))
+        drive(decision.skill, ex, state)
+        self.assertEqual(ex.acts, ["attack"])
+
+    def test_unknown_support_does_not_suspend_hunt(self):
+        world = CombatWorld({"stone_sword": 1}, held="stone_sword")
+        world.st["pos"] = [0.1, 64, 0.5]
+        world.queue("get_block", {"name": "air"}, ApiError("not_loaded", "corner unavailable"))
+        ex, state = world.session()
+        with self.assertRaisesRegex(Replan, "无法复核当前脚下支撑") as caught:
+            drive(HuntMob(), ex, state)
+        self.assertNotIsInstance(caught.exception, EnvBlocked)
+        self.assertEqual(ex.acts, [])
+        world.assert_exhausted()
+
+    def test_damage_or_dimension_change_during_support_read_does_not_suspend(self):
+        for changed in ({"health": 19}, {"dimension": "the_nether"}):
+            with self.subTest(changed=changed):
+                world = CombatWorld({"stone_sword": 1}, held="stone_sword")
+
+                def displaced(world, **_):
+                    world.st.update(changed)
+                    return {"name": "birch_leaves"}
+
+                world.queue("get_block", displaced)
+                ex, state = world.session()
+                with self.assertRaises(Replan) as caught:
+                    drive(HuntMob(), ex, state)
+                self.assertNotIsInstance(caught.exception, EnvBlocked)
+                self.assertEqual(ex.acts, [])
+
+    def test_support_lost_after_attack_stops_without_suspending_the_stance(self):
+        world = CombatWorld({"stone_sword": 1}, entities=[mob("spider")], held="stone_sword")
+
+        def lose_footing(world, **_):
+            world.blocks[(0, 63, 0)] = "air"
+            world.invalidate_block_cache()
+            world.entities.clear()
+            return {"killed": True, "hits": 1}
+
+        world.queue("attack", lose_footing)
+        ex, state = world.session()
+        with self.assertRaisesRegex(Replan, "无法复核当前脚下支撑") as caught:
+            drive(HuntMob(), ex, state)
+        self.assertNotIsInstance(caught.exception, EnvBlocked)
+        self.assertEqual(ex.acts, ["attack"])
+        world.assert_exhausted()
 
     def test_missing_sword(self):
         self.assert_replan(CombatWorld(), HuntMob(), "近战剑")

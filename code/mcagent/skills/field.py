@@ -160,9 +160,12 @@ def scan_entities(ex, state, types=None, *, radius=32, limit=40):
     return _finish_scan(state, snapshot, observed_at, radius, "entities", hits)
 
 
-def _safe_support(ex, pos, *, force=False):
-    name = bare(_observed_block(ex, pos, force=force).get("name"))
+def _is_safe_support(name: str) -> bool:
     return name in _KNOWN_SUPPORT or name.endswith("_ore")
+
+
+def _safe_support(ex, pos, *, force=False):
+    return _is_safe_support(bare(_observed_block(ex, pos, force=force).get("name")))
 
 
 _PASSABLE = AIR | PASSABLE_COVER
@@ -175,19 +178,35 @@ def _standable_cell(ex, pos):
             and all(bare(_observed_block(ex, (x, y + dy, z)).get("name")) in _PASSABLE for dy in (0, 1)))
 
 
-def _grounded(ex, status, *, force=False):
+def _ground_support(ex, status, *, force=False) -> bool | None:
+    """Return None if no solid support was found but at least one column is unknown."""
     if (status.get("on_ground") is not True or not status.get("alive", True)
             or status.get("in_lava") or status.get("in_water")
             or status.get("in_vehicle") or status.get("on_fire")):
         return False
-    x, y, z = _position(status.get("pos"))
+    unknown = False
+    for cell in _support_cells(status.get("pos")):
+        name = bare(_observed_block(ex, cell, force=force).get("name"))
+        if _is_safe_support(name):
+            return True
+        unknown |= not name
+    return None if unknown else False
+
+
+def _grounded(ex, status, *, force=False):
+    return _ground_support(ex, status, force=force) is True
+
+
+def _support_cells(pos):
+    x, y, z = _position(pos)
     support_y = math.floor(y - 0.01)
     # 与 SafetyMonitor 一致，在一位小数的 /status 坐标下复核碰撞箱覆盖范围。
     columns = dict.fromkeys(((math.floor(x), math.floor(z)), *(
         (math.floor(x + dx), math.floor(z + dz))
         for dx in (-0.35, 0.35) for dz in (-0.35, 0.35)
     )))
-    return any(_safe_support(ex, (cx, support_y, cz), force=force) for cx, cz in columns)
+    for cx, cz in columns:
+        yield cx, support_y, cz
 
 
 class LocalMoveMiss(Replan):
