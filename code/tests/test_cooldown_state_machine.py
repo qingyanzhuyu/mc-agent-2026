@@ -865,6 +865,12 @@ class CooldownStateMachineTests(unittest.TestCase):
             self.assertEqual(capped_dec.source, "idle")
             self.assertFalse(capped_dec.environment_recovery)
 
+        # 同区块重生仍然挂起找铁，但新生命应有独立的外迁预算。
+        state.set_status({**state.snapshot(), "last_death": {"t": 1}})
+        respawn_dec = planner.choose(state)
+        self.assertEqual(getattr(respawn_dec.skill, "name", None), "scout_island")
+        self.assertTrue(respawn_dec.environment_recovery)
+
         # 换到新区块后：chunk_moved 挂起被唤醒，若再次挂起则新区块拥有独立恢复预算
         state.set_status({"dimension": "overworld", "pos": [17.0, 64.0, 1.0]})
         self.assertEqual(planner.blocked_targets(state, "iron"), {})

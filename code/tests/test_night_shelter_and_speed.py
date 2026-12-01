@@ -5,7 +5,7 @@ import math
 import time
 import unittest
 from typing import Any
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from mcagent.client import ApiError
 from mcagent.loop.engine import _roadside_structure_blocks
@@ -1077,16 +1077,18 @@ class NightShelterSkillTests(unittest.TestCase):
                         self.assertEqual(ex.acts, ["move_to", "move_to"])
                 w.assert_exhausted()
 
-    def test_canopy_without_dry_landing_blocks_until_new_cell(self) -> None:
+    def test_canopy_relocation_retries_after_cooldown_then_wakes_shelter_on_new_cell(self) -> None:
         # ep-000062: two leaf layers over air, and a neighboring leaf wall with no roof.
         terrain = {(0, 63, 0): "oak_leaves", (0, 62, 0): "oak_leaves"}
         for c in ((0, 63, 1), (0, 64, 1), (0, 63, 2), (0, 64, 2), (0, 65, 2)):
             terrain[c] = "oak_leaves"
-        for strategy in ("rule", "legacy"):
-            with self.subTest(strategy=strategy):
+        for strategy, use_llm in (("rule", False), ("legacy", False), ("rule", True)):
+            with self.subTest(strategy=strategy, use_llm=use_llm):
                 w = _ShelterGridWorld(blocks=terrain, tod_seq=[18000])
                 ex, state = w.session()
-                planner = CampaignPlanner(strategy=strategy, min_verified="live")
+                planner = CampaignPlanner(
+                    strategy=strategy, use_llm=use_llm, llm=Mock() if use_llm else None, min_verified="live",
+                )
                 planner.rules._night_wood_attempted = True  # 开局夜间短程补木（gather_wood 已是 live）已用过，下面只测避险
                 shelter = planner.select(state, []).skill
                 self.assertIsInstance(shelter, NightShelter)
@@ -1096,12 +1098,77 @@ class NightShelterSkillTests(unittest.TestCase):
                 self.assertIn("oak_leaves,oak_leaves,air,air", str(failed.exception))
                 planner.record_environment_block(shelter, failed.exception, state)
 
-                # Neither digging nor another shelter scan should be reissued in the same cell.
                 state.set_status({**state.snapshot(), "pos": [0.55, 64.0, 0.55]})
-                self.assertEqual(planner.select(state, []).skill.name, "scout_island")
-                self.assertIsNone(planner.select(state, []).skill)
+                scout = planner.select(state, []).skill
+                self.assertEqual(getattr(scout, "name", None), "scout_island")
+                with patch.dict(skill_base._COOLDOWN), patch("mcagent.skills.base.time.time", return_value=1000.0) as now:
+                    scout.mark_failed()
+                    self.assertIsNone(planner.rules.choose_proactive_survival(state))
+                    now.return_value += scout.cooldown_s
+                    self.assertEqual(getattr(planner.select(state, []).skill, "name", None), "scout_island")
                 state.set_status({**state.snapshot(), "pos": [1.5, 64.0, 0.5]})
                 self.assertIsInstance(planner.select(state, []).skill, NightShelter)
+
+    def test_same_canopy_respawn_relocates_with_shelter_blocked_and_cooling(self) -> None:
+        for known_spawn in (False, True):
+            with self.subTest(known_spawn=known_spawn):
+                world = _ShelterGridWorld(
+                    blocks={(0, 63, 0): "oak_leaves", (0, 62, 0): "oak_leaves", (0, 60, 0): "leaf_litter"},
+                    tod_seq=[18000],
+                )
+                ex, state = world.session()
+                if known_spawn:
+                    memo_for(state).set_spawn(state.pos)
+                planner = RulePlanner(min_verified="live")
+                planner._night_wood_attempted = True
+                shelter = planner.choose(state).skill
+                self.assertIsInstance(shelter, NightShelter)
+                with self.assertRaises(EnvBlocked) as blocked:
+                    drive(shelter, ex, state)
+                planner.record_environment_block(shelter, blocked.exception, state)
+                self.assertEqual(getattr(planner.choose(state).skill, "name", None), "scout_island")
+
+                state.set_status({**state.snapshot(), "last_death": {"t": 1}})
+                with patch.dict(skill_base._COOLDOWN), patch("mcagent.skills.base.time.time", return_value=1000.0):
+                    shelter.mark_failed()
+                    self.assertEqual(getattr(planner.choose(state).skill, "name", None), "scout_island")
+
+    def test_air_floor_allows_repeat_relocation_but_stone_keeps_same_life_limit(self) -> None:
+        for floor in ("cave_air", "stone"):
+            with self.subTest(floor=floor):
+                world = _ShelterGridWorld(blocks={(0, 63, 0): floor}, tod_seq=[18000])
+                ex, state = world.session()
+                planner = RulePlanner(min_verified="live")
+                planner._night_wood_attempted = True
+                shelter = planner.choose(state).skill
+                self.assertIsInstance(shelter, NightShelter)
+                with self.assertRaises(EnvBlocked) as blocked:
+                    drive(shelter, ex, state)
+                planner.record_environment_block(shelter, blocked.exception, state)
+                if floor == "cave_air":
+                    state.set_status({**state.snapshot(), "health": 13.0})
+                self.assertEqual(getattr(planner.choose(state).skill, "name", None), "scout_island")
+                retry = planner.choose(state)
+                if floor == "stone":
+                    self.assertEqual(retry.source, "idle")
+                else:
+                    self.assertEqual(getattr(retry.skill, "name", None), "scout_island")
+
+    def test_canopy_shelter_preflight_reopens_after_daybreak(self) -> None:
+        world = _ShelterGridWorld(blocks={(0, 63, 0): "oak_leaves"}, tod_seq=[18000])
+        ex, state = world.session()
+        planner = RulePlanner(min_verified="live")
+        planner._night_wood_attempted = True
+        shelter = planner.choose(state).skill
+        self.assertIsInstance(shelter, NightShelter)
+        with self.assertRaises(EnvBlocked) as blocked:
+            drive(shelter, ex, state)
+        planner.record_environment_block(shelter, blocked.exception, state)
+        state.set_status({**state.snapshot(), "is_day": True, "time_of_day": 6000})
+        planner.choose(state)
+        state.set_status({**state.snapshot(), "is_day": False, "time_of_day": 18000})
+        planner._night_wood_attempted = True
+        self.assertIsInstance(planner.choose(state).skill, NightShelter)
 
     def test_shelter_site_is_reconsidered_when_seal_material_arrives(self) -> None:
         blocks = _flat_terrain()

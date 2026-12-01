@@ -342,11 +342,13 @@ def hostile_clear(st: Mapping[str, Any], distance: float) -> bool:
     return dist is not None and dist >= distance
 
 
-def safe_for_night_work(state: "State", st: Mapping[str, Any], *, clear_dist: float) -> bool:
+def safe_for_night_work(
+    state: "State", st: Mapping[str, Any], *, clear_dist: float, min_hp: float = 14.0,
+) -> bool:
     hp = st.get("health", 20.0)
     return (
         st.get("ready") is not False and st.get("alive") is not False and not state.in_safe_mode
-        and _is_finite_num(hp) and hp >= 14.0 and hostile_clear(st, clear_dist)
+        and _is_finite_num(hp) and hp >= min_hp and hostile_clear(st, clear_dist)
         and not any(st.get(k) for k in ("in_water", "submerged", "on_fire", "in_lava", "in_vehicle"))
         and not state.get_recent_hurt(max_age_s=3.0)
     )
@@ -1013,6 +1015,17 @@ def _safe_surface_target(
             ):
                 return x, fy, z
     return None
+
+
+class NightShelterSiteBlocked(EnvBlocked):
+    """预检挂起时保留脚下方块，供夜间策略判断能否原地驻留。"""
+
+    def __init__(self, message: str, *, floor: str, searched_volume: str) -> None:
+        self.floor = floor
+        super().__init__(
+            message, missing_predicate="safe_night_shelter_site",
+            searched_volume=searched_volume, wake_on="cell_or_inventory_changed",
+        )
 
 
 @register
@@ -1879,11 +1892,10 @@ class NightShelter(Skill):
             if target is None:
                 if failed_entries:
                     raise self._route_blocked("避难所入口", failed_entries)
-                raise EnvBlocked(
+                raise NightShelterSiteBlocked(
                     "出生点附近禁止垂直挖坑，且无壁龛或安全横向撤离路线",
-                    missing_predicate="safe_night_shelter_site",
+                    floor=_block_name(snap.get((fx, fy - 1, fz))),
                     searched_volume="四向壁龛及 " + ("水平 6 格内干地" if searched_landing else "3–4 格同高地表"),
-                    wake_on="cell_or_inventory_changed",
                 )
             yield from self._move_to_surface(ex, target, failed_entries=failed_entries)
             st = state.refresh_status(ex.client, max_age_s=0)
@@ -1900,12 +1912,11 @@ class NightShelter(Skill):
                 raise self._route_blocked("避难所入口", failed_entries)
             if any(not _block_name(blk) for blk in snap.values()):
                 raise Replan("挖洞避险预检未完成：缺少部分方块观测")
-            column = ",".join(_block_name(snap[(fx, fy - depth, fz)]) for depth in range(1, 5))
-            raise EnvBlocked(
-                f"当前站位没有通过预检的避难所（脚下 y-1..y-4={column}，有镐={has_pick}，封口块={inv_caps}）",
-                missing_predicate="safe_night_shelter_site",
+            column = [_block_name(snap[(fx, fy - depth, fz)]) for depth in range(1, 5)]
+            raise NightShelterSiteBlocked(
+                f"当前站位没有通过预检的避难所（脚下 y-1..y-4={','.join(column)}，有镐={has_pick}，封口块={inv_caps}）",
+                floor=column[0],
                 searched_volume="脚下四格及四向壁龛/阶梯/围盒出口" + ("、水平 6 格内干地" if searched_landing else ""),
-                wake_on="cell_or_inventory_changed",
             )
 
         mode = plan["mode"]

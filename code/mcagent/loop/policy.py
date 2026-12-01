@@ -21,11 +21,12 @@ from ..skills import base as skill_base
 from ..skills import camp_plan as _camp_plan
 from ..skills.furnace_lease import best_fuel_for
 from ..skills.iron import SmeltIron, has_active_iron_lease, has_ready_iron_lease
-from ..skills.items import bare, best_axe, best_pickaxe
+from ..skills.items import AIR, bare, best_axe, best_pickaxe
 from ..skills.mine_return import is_in_known_mine
 from ..skills.nether_portal import nether_preflight_missing
 from ..skills.night_shelter import (
-    NightShelter, hostile_clear, is_night_pickaxe_window, is_night_shelter_window, safe_for_night_work,
+    NightShelter, NightShelterSiteBlocked, hostile_clear, is_night_pickaxe_window, is_night_shelter_window,
+    safe_for_night_work,
     safe_for_shelter_work, shelter_at_stance, shelter_hazard, should_open_shelter,
 )
 from ..skills.recipes import RECIPES
@@ -545,6 +546,7 @@ class RulePlanner:
         self._last_expand_cooldown_blocked: bool = False
         self._last_expand_blocked_goal_id: Optional[str] = None
         self._env_recovery_counts: dict[tuple[str, int, int], int] = {}
+        self._env_recovery_death_epoch = 0
         self._max_env_recovery_per_cell: int = 4
         self._clock: Callable[[], float] = clock
         self.hub_cooldown_s: float = max(0.0, float(hub_cooldown_s))
@@ -675,7 +677,9 @@ class RulePlanner:
     def refresh_environment_blocks(self, state: State) -> list[str]:
         self._extract_pos(state)
         for key, block in list(self._environment_blocks.items()):
-            if block.wake_if_changed(state):
+            if block.wake_if_changed(state) or (
+                isinstance(block.error, NightShelterSiteBlocked) and not is_night_shelter_window(state.snapshot())
+            ):
                 del self._environment_blocks[key]
 
         now = self._clock()
@@ -700,7 +704,11 @@ class RulePlanner:
         block = self._environment_blocks.get(goal_key)
         return block.error if block else None
 
-    def _cell_key(self, state: State) -> tuple[str, int, int]:
+    def _env_recovery_cell(self, state: State) -> tuple[str, int, int]:
+        death_epoch = state.death_epoch
+        if death_epoch != self._env_recovery_death_epoch:
+            self._env_recovery_counts.clear()
+            self._env_recovery_death_epoch = death_epoch
         st = state.snapshot()
         pos = st.get("pos") or [0.0, 64.0, 0.0]
         try:
@@ -1305,7 +1313,8 @@ class RulePlanner:
         if state.in_safe_mode:
             if not self.target_goal and is_night_shelter_window(st):
                 if (reason := _night_shelter_reason(state)) is not None:
-                    return self._night_surface_guard(state, st, reason)
+                    if (decision := self._night_surface_guard(state, st, reason)) is not None:
+                        return decision
                 return self._choose_safety_escape(state) or PlanDecision(None, "idle", "safe_mode 夜间避险驻留")
             for item in ("stone_sword", "stone_pickaxe", "wooden_pickaxe"):
                 if state.count(item) < 1 and can_afford_gear(state, item, assume_no_table=True):
@@ -1336,7 +1345,8 @@ class RulePlanner:
             if (craft := self._choose_night_pickaxe(state, st)) is not None:
                 return craft
             if (reason := _night_shelter_reason(state)) is not None:
-                return self._night_surface_guard(state, st, reason)
+                if (decision := self._night_surface_guard(state, st, reason)) is not None:
+                    return decision
             return PlanDecision(None, "idle", "夜间险情，停止推进")
         bunker = self._choose_nether_landing_bunker(state)
         if bunker is not None:
@@ -1412,7 +1422,8 @@ class RulePlanner:
             if (craft := self._choose_night_pickaxe(state, st)) is not None:
                 return craft
             if (reason := _night_shelter_reason(state)) is not None:
-                return self._night_surface_guard(state, st, reason)
+                if (decision := self._night_surface_guard(state, st, reason)) is not None:
+                    return decision
             return self._choose_safety_escape(state) or PlanDecision(None, "idle", "夜间险情，停止推进")
         hp = float(st.get("health", 20))
 
@@ -1838,17 +1849,27 @@ class RulePlanner:
                 return PlanDecision(wait, "rule", "剥土预算已用尽，封口等待新石面或天亮")
         return PlanDecision(None, "idle", "封口避难所内驻留，等待安全作业或天亮")
 
-    def _night_surface_guard(self, state: State, st: Mapping[str, Any], reason: str) -> PlanDecision:
+    def _night_surface_guard(self, state: State, st: Mapping[str, Any], reason: str) -> Optional[PlanDecision]:
         if (shelter := self._try_make("night_shelter", {}, state)) is not None:
             return PlanDecision(shelter, "rule", f"夜间/黄昏主动挖洞封口避险 ({reason})")
-        # 已确认无法就地封洞时，才允许现有的一次短程陆地恢复。
-        if (safe_for_night_work(state, st, clear_dist=12.0) and state.hp >= 16.0
-                and st.get("on_ground") is not False and self.environment_block("safety:night_shelter")):
-            cell = self._cell_key(state)
-            if not self._env_recovery_counts.get(cell):
+        blocked_site = self.environment_block(NightShelter.goal)
+        exposed_site = (
+            isinstance(blocked_site, NightShelterSiteBlocked)
+            and (blocked_site.floor in AIR or blocked_site.floor.endswith("_leaves"))
+            and not state.is_in_sealed_shelter()
+        )
+        if (
+            blocked_site and st.get("on_ground") is not False
+            and safe_for_night_work(state, st, clear_dist=12.0, min_hp=0.0 if exposed_site else 16.0)
+        ):
+            # 普通站位每生命每区块限一次；露天站位仍遵守技能冷却，但不能驻留到天亮。
+            cell = self._env_recovery_cell(state)
+            if exposed_site or not self._env_recovery_counts.get(cell):
                 if (scout := self._try_make("scout_island", {"radius": 12}, state)) is not None:
-                    self._env_recovery_counts[cell] = 1
+                    self._env_recovery_counts.setdefault(cell, 1)
                     return PlanDecision(scout, "rule", "当前站位无法安全封洞，尝试外迁到附近陆地")
+        if exposed_site:
+            return None
         return PlanDecision(None, "idle", f"夜间避险驻留 ({reason})")
 
     def _choose_night_pickaxe(self, state: State, st: Mapping[str, Any]) -> Optional[PlanDecision]:
@@ -2097,7 +2118,7 @@ class RulePlanner:
 
         if self.target_goal:
             if self.blocked_targets(state, self.target_goal, refresh=False):
-                cell = self._cell_key(state)
+                cell = self._env_recovery_cell(state)
                 if self._env_recovery_counts.get(cell, 0) < self._max_env_recovery_per_cell:
                     scout = self._try_make("scout_island", {"radius": 36}, state)
                     if scout is not None:
