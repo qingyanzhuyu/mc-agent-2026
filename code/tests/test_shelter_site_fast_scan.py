@@ -13,7 +13,9 @@ from mcagent.skills.world_memo import memo_for
 
 
 def _floor(cx, cz=0):
-    return {(cx + x, 63, cz + z): "grass_block" for x in range(-2, 3) for z in range(-2, 3)}
+    blocks = {(cx + x, 63, cz + z): "grass_block" for x in range(-2, 3) for z in range(-2, 3)}
+    blocks[cx, 63, cz + 3] = blocks[cx + 3, 63, cz] = "grass_block"
+    return blocks
 
 
 class _CountedWorld(GridWorld):
@@ -180,8 +182,8 @@ class ShelterFastScanTests(unittest.TestCase):
         skipped = next(i for i, step in enumerate(steps) if step.get("op") == "unreachable_site_skip")
         east_failures = [step for step in steps[:skipped] if step.get("op") == "shelter_approach_blocked"]
         self.assertEqual(len(east_failures), 3)
-        east = [pos for pos, _ in world.moves if pos[0] > 0]
+        east = [(pos, timeout) for pos, timeout in world.moves if pos[0] > 0]
         self.assertEqual(len(east), 2)  # One of the three approaches was blocked before sending a request.
-        self.assertTrue(all(timeout == 12 for _, timeout in world.moves))
+        self.assertTrue(all(timeout == 12 for _, timeout in east))
         self.assertEqual(memo_for(state).get_camp(dimension="overworld")["pos"], [-10, 64, 0])
         self.assertEqual(skill.verify_done(state), "")

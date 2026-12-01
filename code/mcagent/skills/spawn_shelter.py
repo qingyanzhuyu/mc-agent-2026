@@ -7,19 +7,27 @@ from functools import partial
 import math
 from typing import TYPE_CHECKING, Any, Optional
 
+from ..client import ApiError
 from ..runtime import EnvBlocked, Replan
 from .base import Param, Skill, failure, rec
 from .camp_plan import record_protected_cell, state_dim, state_snap
 from .field import _observed_block, place_block, scan_blocks
-from .items import AIR, PASSABLE_COVER, bare
+from .items import AIR, bare
 from .nav import NavRouteBlocked, escape_water_to_dry_shore, move_segmented
-from .observations import refresh_inventory
+from .nav_control import available as control_available
+from .observations import observe_block, refresh_inventory
 from .registry import register
 from .shelter_site import (
+    Cell,
+    DoorDirection,
     evaluate_shelter_site,
     is_clearable_cover,
     level_shelter_footprint,
     select_shelter_site,
+    shelter_door_directions,
+    shelter_door_open,
+    shelter_exit_cell_is_dry,
+    shelter_passage,
 )
 from .sightline import DIG_EYE_REACH, STATION_EYE_REACH, block_cell, can_reach_block, eye_to_block_dist
 from .world_memo import BED_BLOCKS, memo_for
@@ -30,7 +38,6 @@ if TYPE_CHECKING:
 _BLAST_BLOCKS: tuple[str, ...] = ("cobblestone", "cobbled_deepslate", "stone_bricks", "blackstone")
 _DOORS: tuple[str, ...] = ("oak_door", "spruce_door", "birch_door", "jungle_door", "acacia_door",
                            "dark_oak_door", "mangrove_door", "cherry_door", "bamboo_door", "pale_oak_door")
-_PASSABLE = AIR | PASSABLE_COVER
 _BED_SET: frozenset[str] = frozenset(BED_BLOCKS)
 _MIN_SHELTER_COBBLE, _MIN_BUNKER_COBBLE = 36, 20
 _MIN_SHELTER_Y = 55
@@ -165,19 +172,24 @@ def _place_structural(
         return False
 
 
-def shelter_blueprint(cx: int, cy: int, cz: int) -> dict[str, Any]:
-    """生成 docs/15 §三 的 5×5×4 圆石防爆避难所几何坐标蓝图（保证箱顶 y+1 为 AIR）。"""
-    door_cells = ((cx, cy, cz + 2), (cx, cy + 1, cz + 2))
+def shelter_blueprint(cx: int, cy: int, cz: int, *, direction: DoorDirection = (0, 1)) -> dict[str, Any]:
+    """5×5 shelter with the entrance and facilities rotated together."""
+    fx, fz = direction
+
+    def rotate(dx: int, dy: int, dz: int) -> Cell:
+        return cx + dx * fz + dz * fx, cy + dy, cz - dx * fx + dz * fz
+
+    door_cells = (rotate(0, 0, 2), rotate(0, 1, 2))
     wall_cells = [(cx + dx, cy + dy, cz + dz) for dy in (0, 1) for dx in range(-2, 3) for dz in range(-2, 3)
                   if max(abs(dx), abs(dz)) == 2 and (cx + dx, cy + dy, cz + dz) not in door_cells]
     roof_cells = [(cx + dx, cy + 2, cz + dz) for dx in range(-2, 3) for dz in range(-2, 3)]
     # 箱子坐标独立非相邻（kit 与 vault 隔 1 格防合大箱，bulk 在对角），上方 cy+1 严格保持 AIR
-    chests = {"kit": (cx - 1, cy, cz - 1), "vault": (cx + 1, cy, cz - 1), "bulk": (cx + 1, cy, cz + 1)}
+    chests = {"kit": rotate(-1, 0, -1), "vault": rotate(1, 0, -1), "bulk": rotate(1, 0, 1)}
     return {
         "center": (cx, cy, cz), "wall_cells": wall_cells, "roof_cells": roof_cells, "door_cells": door_cells,
         "chests": chests, "chest_headroom": [(x, y + 1, z) for x, y, z in chests.values()],
-        "furnace": (cx - 1, cy, cz), "crafting_table": (cx - 1, cy, cz + 1),
-        "torch": (cx, cy + 1, cz - 1), "bed": (cx + 1, cy, cz), "mine_entry": (cx, cy - 1, cz + 1),
+        "furnace": rotate(-1, 0, 0), "crafting_table": rotate(-1, 0, 1),
+        "torch": rotate(0, 1, -1), "bed": rotate(1, 0, 0), "mine_entry": rotate(0, -1, -1),
     }
 
 
@@ -237,17 +249,77 @@ def _place_shelter_facilities(
                 placed_stations["bed"] = list(bpos)
                 memo.record_station("bed", bpos, dimension=dim)
 
-    # 4. 门口装门或 2 格圆石临时封口
-    refresh_inventory(ex, state)
-    door_item = next((d for d in _DOORS if state.count(d) >= 1), None)
-    if door_item is not None:
-        yield from place(ex, state, bp["door_cells"][0], door_item, memo=memo, dim=dim)
-    else:
-        for dcell in bp["door_cells"]:
-            if (blk := _pick_blast_block(ex, state)) is not None:
-                yield from place(ex, state, dcell, blk, memo=memo, dim=dim)
-
     return placed_chests, placed_stations
+
+
+def _exit_position(ex: "Executor", state: "State") -> Sequence[float]:
+    st = state.refresh_status(ex.client, max_age_s=0)
+    if (not st.get("pos") or not st.get("on_ground") or st.get("ready") is False
+            or st.get("alive") is False or st.get("in_water") or st.get("submerged") or st.get("in_lava")
+            or state_dim(state) != "overworld"):
+        raise Replan("避难所出口验证时没有干燥的主世界落脚站位")
+    return st["pos"]
+
+
+def _walk_exit_cell(ex: "Executor", state: "State", cell: Cell, *, read):
+    if not shelter_exit_cell_is_dry(read, cell):
+        raise Replan(f"避难所通道格 {cell} 没有干燥净空或实底")
+    x, y, z = cell
+    target = [x + 0.5, y, z + 0.5]
+    before = _exit_position(ex, state)
+    if math.dist(before, target) > 0.15:
+        result = ex.move_to(pos=target, rng=0, timeout=6, retries=0)
+        yield rec("move_to", result, pos=target, reason="shelter_exit_walk")
+        if math.dist(_exit_position(ex, state), target) > 0.18:
+            raise Replan(f"避难所通道未实际走到 {cell}")
+
+
+def _switch_shelter_door(ex: "Executor", state: "State", read, threshold: Cell, stance: Cell, door: str, *, opened: bool):
+    pos = _exit_position(ex, state)
+    x, y, z = threshold
+    upper = (x, y + 1, z)
+    if block_cell(pos) != stance or not can_reach_block(ex, state_snap(state), upper, reach=STATION_EYE_REACH):
+        raise Replan(f"无法从站位 {stance} 操作避难所门 {threshold}")
+
+    current = shelter_door_open(read, threshold, door)
+    if current is opened:
+        return
+    if current is None:
+        raise Replan(f"避难所门 {threshold} 两半状态未确认")
+    result = ex.interact(pos=list(upper))
+    yield rec("interact", result, pos=list(threshold), stance=list(stance), reason="shelter_door", opened=opened)
+    if shelter_door_open(read, threshold, door) is not opened:
+        raise Replan(f"避难所门 {threshold} 未{'打开' if opened else '关上'}")
+
+
+def _cross_open_door(ex: "Executor", state: "State", read, passage: tuple[Cell, Cell, Cell], door: str):
+    start, threshold, end = passage
+    pos = _exit_position(ex, state)
+    if block_cell(pos) != start:
+        raise Replan(f"避难所门 {threshold} 缺少起始站位 {start}")
+    if not all(shelter_exit_cell_is_dry(read, cell, open_door=door if cell == threshold else "")
+               for cell in passage):
+        raise Replan(f"避难所门 {threshold} 通道状态变化")
+    target = [end[0] + 0.5, end[1], end[2] + 0.5]
+    before = list(pos)
+    # An open door still has a full-height collision shape. Use bounded, sneaking
+    # control across the inspected straight passage rather than targeting it with A*.
+    for _ in range(8):
+        dx, dz = target[0] - pos[0], target[2] - pos[2]
+        distance = math.hypot(dx, dz)
+        result = ex.control(forward=True, sneak=True, yaw=math.atan2(-dx, -dz),
+                            ms=min(350, max(80, int(distance * 700))))
+        yield rec("control", result, pos=target, door=list(threshold), reason="shelter_exit_walk")
+        if result.get("interrupted_by"):
+            raise Replan("穿越避难所门时移动被中断") from ApiError("interrupted", str(result["interrupted_by"]))
+        after = _exit_position(ex, state)
+        if math.dist(after, target) <= 0.18:
+            yield rec("shelter_exit_verified", door=list(threshold), start=before, end=list(after))
+            return
+        if block_cell(after) not in passage or math.dist(after, target) >= math.dist(pos, target) - 0.03:
+            break
+        pos = after
+    raise Replan(f"未实际通过避难所门 {threshold} 到达 {end}")
 
 
 def build_nether_bunker_flow(ex: "Executor", state: "State", memo: Any, *, skill_name: str = "build_spawn_shelter"):
@@ -378,7 +450,18 @@ class BuildSpawnShelter(Skill):
 
     def _build_tier1_site(self, ex: "Executor", state: "State", memo: Any, dim: str, site: dict[str, Any]):
         center = site["center"]
-        bp = shelter_blueprint(*center)
+        read = partial(observe_block, ex, force=True)
+        directions = shelter_door_directions(read, center)
+        direction = next(directions, None)
+        if direction is None:
+            yield rec("shelter_exit_blocked", pos=list(center))
+            return None
+        bp = shelter_blueprint(*center, direction=direction)
+        inner, threshold, outer = passage = shelter_passage(center, direction)
+        refresh_inventory(ex, state)
+        door = next((item for item in _DOORS if state.count(item)), "") if control_available(ex) else ""
+        bypass = next(directions, None) if door else None
+        bypass_passage = shelter_passage(center, bypass) if bypass is not None else ()
         moves = _SiteMoves()
         clear = partial(_clear_if_needed, moves=moves)
         place = partial(_place_structural, moves=moves)
@@ -387,7 +470,8 @@ class BuildSpawnShelter(Skill):
         # 先试无需整平的底层墙格；试放未成功时不能把地基登记为营地。
         for probe_cell in bp["wall_cells"]:
             x, y, z = probe_cell
-            if y != center[1] or (x, y - 1, z) in pad_set or probe_cell in trim_set:
+            if (y != center[1] or (x, y - 1, z) in pad_set or probe_cell in trim_set
+                    or (bypass_passage and probe_cell == bypass_passage[1])):
                 continue
             blk = _pick_blast_block(ex, state)
             if blk is None:
@@ -407,6 +491,26 @@ class BuildSpawnShelter(Skill):
         skip_keep = frozenset({"chest", "furnace", "crafting_table", "torch"}) | _BED_SET
         for dx, dz, dy in ((dx, dz, dy) for dx in (-1, 0, 1) for dz in (-1, 0, 1) for dy in (0, 1)):
             yield from clear(ex, state, (center[0] + dx, center[1] + dy, center[2] + dz), skip_names=skip_keep)
+
+        installed_door = ""
+        if bypass_passage:
+            # Test the first opening before closing any of the bypass wall. If
+            # placement or interaction leaves an unusable door, the bypass remains.
+            for cell in (*bypass_passage, *reversed(bypass_passage[:2]), inner):
+                yield from _walk_exit_cell(ex, state, cell, read=read)
+            if not shelter_exit_cell_is_dry(read, threshold):
+                raise Replan(f"避难所门洞 {threshold} 已被占用")
+            if (yield from place(ex, state, threshold, door, memo=memo, dim=dim)):
+                yield from _switch_shelter_door(ex, state, read, threshold, inner, door, opened=True)
+                installed_door = door
+            elif not shelter_exit_cell_is_dry(read, threshold):
+                raise Replan(f"避难所门安装失败且门洞 {threshold} 不再畅通")
+
+        # Keep the bypass unbuilt until the installed door is known to pass.
+        if installed_door:
+            yield from _cross_open_door(ex, state, read, passage, installed_door)
+            yield from _cross_open_door(ex, state, read, passage[::-1], installed_door)
+
         remaining_walls = [c for c in bp["wall_cells"] if c != probe_cell]
         for cell in (*remaining_walls, *bp["roof_cells"]):
             if (blk := _pick_blast_block(ex, state)) is None:
@@ -419,6 +523,20 @@ class BuildSpawnShelter(Skill):
         placed_chests, placed_stations = yield from _place_shelter_facilities(
             ex, state, bp, dim, memo, clear=clear, place=place,
         )
+        yield from _walk_exit_cell(ex, state, inner, read=read)
+        if installed_door:
+            yield from _cross_open_door(ex, state, read, passage, installed_door)
+            yield from _switch_shelter_door(ex, state, read, threshold, outer, installed_door, opened=False)
+            yield from _switch_shelter_door(ex, state, read, threshold, outer, installed_door, opened=True)
+            yield from _cross_open_door(ex, state, read, passage[::-1], installed_door)
+            yield from _cross_open_door(ex, state, read, passage, installed_door)
+            yield from _switch_shelter_door(ex, state, read, threshold, outer, installed_door, opened=False)
+        else:
+            start = list(state.pos)
+            yield from _walk_exit_cell(ex, state, threshold, read=read)
+            yield from _walk_exit_cell(ex, state, outer, read=read)
+            yield rec("shelter_exit_verified", door=list(threshold), start=start, end=list(state.pos))
+
         tier = 2 if len(placed_chests) >= 3 else 1
         memo.set_camp(list(center), dimension=dim, chests=placed_chests or None,
                       shelter_tier=tier, mine_entry=list(bp["mine_entry"]), **placed_stations)

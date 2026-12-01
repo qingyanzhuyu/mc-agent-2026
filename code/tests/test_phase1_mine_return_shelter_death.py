@@ -603,6 +603,7 @@ class Phase1MineReturnShelterDeathTests(unittest.TestCase):
         del blocks[(-2, 63, -2)]  # pad at a sampled corner
         blocks[(0, 64, 1)] = "dirt"  # trim outside the coarse sample
         blocks.update({(x, 63, z): "grass_block" for x in range(8, 13) for z in range(-2, 3)})
+        blocks[10, 63, 3] = "grass_block"  # supported exit beyond the new shelter wall
         world = _HillyShelterWorld(blocks=blocks)
         ex, state = world.session()
 

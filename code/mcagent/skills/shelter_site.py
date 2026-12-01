@@ -14,12 +14,18 @@ from typing import Any, Optional
 
 from ..runtime import EnvBlocked, Executor, State
 from .camp_plan import is_protected_cell
-from .items import AIR, PASSABLE_COVER, bare, is_safe_solid_floor
+from .items import AIR, PASSABLE_COVER, PLACEABLE_BLOCKS, bare, is_clear_space, is_safe_solid_floor
+from .mining import SOLID_SUPPORT, matches_fluid
 from .observations import observe_block
 from .sightline import block_cell
 from .world_memo import BED_BLOCKS, memo_for
 
 Cell = tuple[int, int, int]
+DoorDirection = tuple[int, int]
+_DOOR_DIRECTIONS = ((0, 1), (1, 0), (0, -1), (-1, 0))
+_EXIT_SUPPORT = SOLID_SUPPORT | frozenset(PLACEABLE_BLOCKS) | {
+    "podzol", "rooted_dirt", "sand", "red_sand", "gravel", "snow_block", "moss_block", "blackstone",
+}
 _FLUID_OR_BEDROCK: frozenset[str] = frozenset({
     "water", "lava", "flowing_water", "flowing_lava", "bubble_column", "bedrock", "obsidian", "nether_portal",
 })
@@ -81,6 +87,52 @@ def _footprint_columns(radius: int) -> Iterator[tuple[int, int]]:
             for dz in range(-ring, ring + 1):
                 if max(abs(dx), abs(dz)) == ring and not (abs(dx) == abs(dz) == radius):
                     yield dx, dz
+
+
+def shelter_passage(center: Cell, direction: DoorDirection) -> tuple[Cell, Cell, Cell]:
+    """Interior stance, threshold, and exterior stance of a straight Tier 1 exit."""
+    x, y, z = center
+    dx, dz = direction
+    return (x + dx, y, z + dz), (x + 2 * dx, y, z + 2 * dz), (x + 3 * dx, y, z + 3 * dz)
+
+
+def shelter_exit_cell_is_dry(read: Callable[[Cell], dict], cell: Cell, *, open_door: str = "") -> bool:
+    x, y, z = cell
+    floor = read((x, y - 1, z))
+    if bare(floor.get("name")) not in _EXIT_SUPPORT or matches_fluid(floor):
+        return False
+    if open_door:
+        return shelter_door_open(read, cell, open_door) is True
+    for dy in (0, 1):
+        block = read((x, y + dy, z))
+        if matches_fluid(block) or not is_clear_space(block):
+            return False
+    return True
+
+
+def shelter_door_open(read: Callable[[Cell], dict], threshold: Cell, door: str) -> bool | None:
+    """None means neither open nor closed has been confirmed for both halves."""
+    x, y, z = threshold
+    opened = None
+    for dy, half in enumerate(("lower", "upper")):
+        block = read((x, y + dy, z))
+        props = block.get("properties") or {}
+        raw = props.get("open")
+        if (bare(block.get("name")) != door or props.get("half") != half or matches_fluid(block)
+                or raw not in (True, False, "true", "false")):
+            return None
+        current = raw in (True, "true")
+        if opened is not None and opened != current:
+            return None
+        opened = current
+    return opened
+
+
+def shelter_door_directions(read: Callable[[Cell], dict], center: Cell) -> Iterator[DoorDirection]:
+    for direction in _DOOR_DIRECTIONS:
+        # During selection the two columns inside the footprint are already observed.
+        if all(shelter_exit_cell_is_dry(read, cell) for cell in shelter_passage(center, direction)):
+            yield direction
 
 
 def evaluate_shelter_site(
@@ -145,6 +197,9 @@ def evaluate_shelter_site(
             return None
         elif head_name not in AIR:
             foliage_cells.append(head)
+
+    if radius == _SITE_RADIUS and next(shelter_door_directions(read, (cx, cy, cz)), None) is None:
+        return None
 
     # Check the roof only after the ground-level columns pass, retaining its safety vetoes.
     for dx, dz in _footprint_columns(radius):
