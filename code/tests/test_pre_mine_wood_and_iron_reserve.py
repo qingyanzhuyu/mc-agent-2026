@@ -3,6 +3,7 @@ from dataclasses import replace
 import unittest
 from unittest.mock import Mock, patch
 
+from mcagent.client import ApiError
 from mcagent.loop.goals import GOAL_MAP
 from mcagent.loop.policy import CampaignPlanner, RulePlanner
 from mcagent.runtime import EnvBlocked
@@ -11,6 +12,7 @@ from mcagent.skills.furnace_lease import lease_book_for
 from mcagent.skills.testing import GridWorld, drive
 from mcagent.skills.world_memo import memo_for
 from tests.test_gather_wood_scan_cache import StairWoodWorld
+from tests.test_starter_sightline import SightlineSkillWorld
 
 
 def ledger(goal):
@@ -123,6 +125,71 @@ class PreMineWoodTests(unittest.TestCase):
         world.st["pos"] = [0.5, 107.0, 1.5]
         state.set_status(world.status())
         self.assertEqual(planner.select(state, []).skill.name, "gather_wood")
+
+    def test_wood_approaches_log_outside_bridge_dig_reach(self):
+        origin, log = (0.1, 104.0, 0.7), (-1, 107, 4)  # 4.28 blocks from standing eyes.
+        world = SightlineSkillWorld(
+            pos=origin, blocks={log: "oak_log", (0, 103, 1): "dirt"},
+            stuck_moves={log: (0.1, 104.0, 1.7)},
+        )
+        ex, state = world.session()
+
+        steps = drive(make("gather_wood", {"count": 1}), ex, state)
+
+        self.assertEqual([s["op"] for s in steps], ["move_to", "dig"])
+        self.assertEqual(state.count("oak_log"), 1)
+
+    def test_wood_dig_stall_does_not_prevent_trying_another_trunk(self):
+        stalled, reachable = (2, 104, 0), (0, 104, 3)
+        world = SightlineSkillWorld(
+            pos=(0.1, 104.0, 0.7), blocks={stalled: "oak_log", reachable: "oak_log"},
+        )
+        dig = world.dig
+
+        def dig_at_wood(pos, **kwargs):
+            if tuple(pos) == stalled:
+                raise ApiError("stalled", "Stuck for 8s without movement progress", {"pos": world.st["pos"]})
+            return dig(pos, **kwargs)
+
+        ex, state = world.session()
+        with patch.object(world, "dig", side_effect=dig_at_wood):
+            steps = drive(make("gather_wood", {"count": 1}), ex, state)
+
+        self.assertEqual([(tuple(s["pos"]), s.get("error_code")) for s in steps],
+                         [(stalled, "stalled"), (reachable, None)])
+        self.assertEqual(state.count("oak_log"), 1)
+
+    def test_stationary_wood_stall_or_short_approach_releases_mining(self):
+        origin = (0.1, 104.0, 0.7)
+        cases = (
+            ((-1, 107, 4), {}, "move_to"),
+            ((2, 104, 0), {(1, 104, 0): "stone", (1, 105, 0): "stone"}, "move_to"),
+            ((2, 104, 0), {}, "dig"),
+        )
+        for log, wall, expected_action in cases:
+            with self.subTest(log=log, wall=bool(wall), action=expected_action):
+                world = SightlineSkillWorld(
+                    pos=origin, blocks={log: "oak_log", **wall}, stuck_moves={log: origin},
+                    items={"stone_pickaxe": 1, "cooked_beef": 6, "oak_log": 1},
+                )
+                world.st.update(is_day=True, dimension="overworld")
+                ex, state = world.session()
+                planner = CampaignPlanner(strategy="rule", ledger=ledger("mine_stone"))
+                wood = planner.select(state, []).skill
+                self.assertEqual(wood.name, "gather_wood")
+
+                with patch.object(world, "dig", side_effect=ApiError("stalled", "no progress")):
+                    with self.assertRaises(EnvBlocked) as caught:
+                        drive(wood, ex, state)
+                self.assertEqual(ex.acts, [expected_action])
+                self.assertEqual(caught.exception.missing_predicate, "reachable_log_route")
+                planner.record_environment_block(wood, caught.exception, state)
+
+                with patch.object(base.time, "time", return_value=base.time.time() + 180.0):
+                    self.assertEqual(planner.select(state, []).skill.name, "mine_stone")
+                world.st["pos"] = [0.1, 104.0, 1.7]  # Same chunk, different stance.
+                state.set_status(world.status())
+                self.assertEqual(planner.select(state, []).skill.name, "gather_wood")
 
     def test_exempts_non_surface_non_day_unsafe_and_targeted_mining(self):
         for status, target in (

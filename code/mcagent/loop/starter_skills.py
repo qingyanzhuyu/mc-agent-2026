@@ -385,13 +385,20 @@ def _record_scout_landmarks(memo, summary: object, hits: dict[str, list[str]], c
         _record_landmark(memo, tag, min(positions, key=lambda p: math.dist(cur, p)) if positions else list(cur), dim)
 
 
+def _can_dig_wood(ex: "Executor", st: dict, pos) -> bool:
+    # The local bridge auto-paths before digging beyond 4.2, using standing eye height.
+    if st.get("sneaking") and eye_to_block_dist(st, pos, sneaking=False) > FAST_DIG_REACH:
+        return False
+    return can_reach_block(ex, st, pos, reach=FAST_DIG_REACH)
+
+
 def _is_high_canopy(ex: "Executor", st: dict, cur: list[float], pt: tuple[int, int, int]) -> bool:
     """判断是否为头顶悬空或被遮挡且高差>4格的不可达树冠原木。"""
     same_col = pt[0] == math.floor(cur[0]) and pt[2] == math.floor(cur[2])
     cx, _, cz = block_center(pt)
     return (
         math.hypot(cx - cur[0], cz - cur[2]) < 3.0 and (pt[1] - cur[1]) > 4.0
-        and not (same_col and can_reach_block(ex, st, pt, reach=DIG_EYE_REACH))
+        and not (same_col and _can_dig_wood(ex, st, pt))
     )
 
 
@@ -2104,6 +2111,7 @@ class GatherWood(Skill):
         last_nav_err: Optional[Replan] = None
         used_recovery = False
         attempts = stale_memo_skips = consecutive_stalls = 0
+        stalled_site: Optional[tuple[str, tuple[int, int, int]]] = None
         no_path_cell: Optional[tuple[int, int, int]] = None
         no_path_count = 0
         retry_nearest = False
@@ -2167,7 +2175,7 @@ class GatherWood(Skill):
                         bad_positions.add(pt)
                         continue
                     cands.append({"pos": [pt[0], pt[1], pt[2]], "name": entry.block, "from_memo": True, "memo_status": entry.status})
-                if not cands and cooled_wood and last_nav_err is None and total_logs(state) == start_logs:
+                if not cands and cooled_wood and last_nav_err is None and stalled_site is None and total_logs(state) == start_logs:
                     raise Replan("原木候选仍在寻路冷却，稍后重试或改换站位")
 
             if not cands:
@@ -2184,10 +2192,10 @@ class GatherWood(Skill):
                     abs(float(pos[1]) - cur[1]) > 6.0,
                     b["from_memo"],
                     b["memo_status"] not in ("live", "reachable", "untested"),
-                    float(pos[1]) > cur[1] + 4.0 and dist > DIG_EYE_REACH,
+                    float(pos[1]) > cur[1] + 4.0 and dist > FAST_DIG_REACH,
                     dist if retry_nearest else 0.0,
                     not (preferred_species and bare(b.get("name", "")) == preferred_species and dist <= 18.0),
-                    dist > DIG_EYE_REACH,
+                    dist > FAST_DIG_REACH,
                     round(math.hypot(x - cur[0], z - cur[2]), 3),
                     b["memo_status"] != "reachable",
                     float(pos[1]),
@@ -2209,7 +2217,7 @@ class GatherWood(Skill):
                     stale_memo_skips += 1
                     continue
 
-            if (eye_to_block_dist(st, target) > DIG_EYE_REACH
+            if (eye_to_block_dist(st, target) > FAST_DIG_REACH
                     and _is_floating_canopy_log(ex, vc, t_key, dim)):
                 bad_positions.update((t_key[0], t_key[1] + dy, t_key[2]) for dy in range(5))
                 memo.mark_unreachable(
@@ -2221,17 +2229,21 @@ class GatherWood(Skill):
 
             attempts += 1
             moved_for_target = False
-            if (from_memo and eye_to_block_dist(st, target) > 36.0) or not can_reach_block(ex, st, target, reach=DIG_EYE_REACH):
-                if not (from_memo and eye_to_block_dist(st, target) > 36.0) and eye_to_block_dist(st, target) <= DIG_EYE_REACH:
-                    yield from _clear_los(ex, state, st, target, max_clear=2, reach=DIG_EYE_REACH, vc=vc, dim=dim)
+            remote_memo = from_memo and eye_to_block_dist(st, target) > 36.0
+            if remote_memo or not _can_dig_wood(ex, st, target):
+                if not remote_memo and eye_to_block_dist(st, target) <= FAST_DIG_REACH:
+                    yield from _clear_los(ex, state, st, target, max_clear=2, reach=FAST_DIG_REACH, vc=vc, dim=dim)
                     st, cur = _refresh_stance(ex, state)
-                if (from_memo and eye_to_block_dist(st, target) > 36.0) or not can_reach_block(ex, st, target, reach=DIG_EYE_REACH):
+                if remote_memo or not _can_dig_wood(ex, st, target):
+                    move_site = (dim, block_cell(cur))
                     high_target = t_key[1] > cur[1] + 3
                     try:
                         result = _bounded_move_to(ex, target, rng=3)
                     except Replan as e:
                         code = _starter_move_failure(ex, e)
                         retry_nearest = True
+                        if code == "stalled":
+                            stalled_site = move_site
                         failed_move = rec("move_to", pos=target, error_code=code)
                         if code == "path_not_found":
                             move_cell = block_cell(cur)
@@ -2259,6 +2271,7 @@ class GatherWood(Skill):
                         if escaped:
                             # 卡的是旧站位而非目标；已确认移位，可从新站位重新选目标。
                             consecutive_stalls = 0
+                            stalled_site = None
                             no_path_cell, no_path_count = None, 0
                             scan_pos = None
                             continue
@@ -2268,6 +2281,8 @@ class GatherWood(Skill):
                         consecutive_stalls = consecutive_stalls + 1 if code in _WOOD_STALL_CODES else 0
                         if consecutive_stalls >= 2:
                             memo.advance_spiral_cursor(dimension=dim)
+                            if stalled_site is not None and total_logs(state) == start_logs:
+                                break
                             raise Replan("连续两个树簇寻路卡停或超时，交给 scout_island 换方向") from e
                         continue
                     yield rec("move_to", result, pos=target)
@@ -2276,8 +2291,20 @@ class GatherWood(Skill):
                     consecutive_stalls = 0
                     no_path_cell, no_path_count = None, 0
                     st, cur = _refresh_stance(ex, state)
-                    if eye_to_block_dist(st, target) <= DIG_EYE_REACH and not can_reach_block(ex, st, target, reach=DIG_EYE_REACH):
-                        yield from _clear_los(ex, state, st, target, max_clear=2, reach=DIG_EYE_REACH, vc=vc, dim=dim)
+                    reachable = _can_dig_wood(ex, st, target)
+                    if not reachable and eye_to_block_dist(st, target) <= FAST_DIG_REACH:
+                        yield from _clear_los(ex, state, st, target, max_clear=2, reach=FAST_DIG_REACH, vc=vc, dim=dim)
+                        st, cur = _refresh_stance(ex, state)
+                        reachable = _can_dig_wood(ex, st, target)
+                    if not reachable:
+                        # A range-based move can return before the log is actually within dig reach.
+                        self._cool_move_target(
+                            memo, vc, bad_positions, t_key, dim, "unreachable", chosen["name"], high_target=high_target,
+                        )
+                        if move_site == (_dim_of(st), block_cell(cur)):
+                            stalled_site = move_site
+                        retry_nearest = True
+                        continue
 
             cached_target = reused_scan and not from_memo
             if cached_target or (from_memo and moved_for_target):
@@ -2311,25 +2338,34 @@ class GatherWood(Skill):
                     _mark_protected(target)
                     memo.mark_protected(t_key, dimension=dim, category="wood", block=chosen["name"])
                     raise Replan(f"原木 {target} 位于出生点保护区，已标记外迁") from e
-                if code in ("unreachable", "dig_timeout", "path_not_found"):
+                if code in ("unreachable", "dig_timeout", "path_not_found", "stalled"):
                     bad_positions.add(t_key)
                     memo.mark_unreachable(t_key, dimension=dim, category="wood", error_code=code, block=chosen["name"])
                     if vc is not None:
-                        vc.mark_unreachable("gather_wood", t_key, dimension=dim, stance_cell=cur_cell)
+                        vc.mark_unreachable("gather_wood", t_key, dimension=dim, stance_cell=block_cell(cur))
                     last_nav_err = e
                     yield rec("dig", pos=target, error_code=code)
+                    if code == "stalled":
+                        stalled_site = (dim, block_cell(cur))
+                        retry_nearest = True
+                        consecutive_stalls += 1
+                        if consecutive_stalls >= 2:
+                            break
                     continue
                 raise
             state.refresh_inventory(ex.client)
 
         if total_logs(state) <= start_logs:
-            if no_path_count >= 2:
+            if stalled_site is not None or no_path_count >= 2:
                 end_st, end = _refresh_stance(ex, state)
-                if _dim_of(end_st) == dim and end_st.get("on_ground") and block_cell(end) == no_path_cell:
+                end_site = (_dim_of(end_st), block_cell(end))
+                if end_st.get("on_ground") and (
+                    end_site == stalled_site or (no_path_count >= 2 and end_site == (dim, no_path_cell))
+                ):
                     raise EnvBlocked(
-                        "同站位多处原木无可达路径，近场上阶未能打开路线，挂起补木",
+                        "同站位找不到可砍原木，接近或挖掘受阻，挂起补木",
                         missing_predicate="reachable_log_route",
-                        searched_volume="已尝试的原木目标与相邻有承重的上阶",
+                        searched_volume="已尝试的原木目标与可用的近场恢复路线",
                         wake_on="cell_or_inventory_changed",
                     ) from last_nav_err
             if last_nav_err is not None:

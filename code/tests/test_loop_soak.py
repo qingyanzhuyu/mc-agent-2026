@@ -619,8 +619,18 @@ class AuditorNoiseAndTapeReplayTests(unittest.TestCase):
 
         # 重置回原点验证悬空树冠跳过与 2 原木不误触木镐合成
         world.st["pos"] = [0.5, 64.0, 0.5]
+        world.blocks[(5, 63, 0)] = "grass_block"
         state.set_status(world.status())
-        drive(make("gather_wood", {"count": 3}), ex, state)
+        move_to = world.move_to
+
+        def approach_tree(*args, **kwargs):
+            if kwargs.get("pos") == [6, 64, 0]:
+                kwargs["pos"] = [5.5, 64.0, 0.5]  # Reach the trunk without standing inside it.
+            return move_to(*args, **kwargs)
+
+        with patch.object(world, "move_to", side_effect=approach_tree) as move:
+            drive(make("gather_wood", {"count": 3}), ex, state)
+        self.assertEqual([call.kwargs["pos"] for call in move.call_args_list], [[6, 64, 0]])
         state.refresh_inventory(world)
         # 悬空 (1,69,0) 被跳过，成功砍下 2 块可达白桦原木并正常完成（不抛 Replan）
         self.assertEqual(state.count("birch_log"), 2)

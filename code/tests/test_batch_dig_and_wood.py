@@ -4,7 +4,7 @@ from unittest.mock import patch
 
 from mcagent.client import ApiError
 from mcagent.loop.starter_skills import GatherWood, MineStone, reset_world_memo
-from mcagent.runtime import Replan
+from mcagent.runtime import EnvBlocked, Replan
 from mcagent.skills import nav
 from mcagent.skills.batch_dig import batch_dig_and_collect
 from mcagent.skills.testing import drive
@@ -171,7 +171,7 @@ class BatchDigAndWoodTests(unittest.TestCase):
         self.assertEqual(state.count("oak_log"), 3)
         self.assertEqual(world.drop_observations, 0)
 
-    def test_two_distinct_stalled_clusters_replan_and_cache_full_volume_for_120s(self):
+    def test_two_stationary_stalled_clusters_block_wood_routes_and_cache_full_volume_for_120s(self):
         first, same_cluster, second, third = (7, 64, 1), (8, 66, 0), (15, 66, 0), (22, 66, 0)
         world = BatchWorld(dict.fromkeys((first, same_cluster, second, third), "oak_log"))
         world.move_failures.update({first: "stalled", second: "stalled"})
@@ -179,8 +179,10 @@ class BatchDigAndWoodTests(unittest.TestCase):
         cache = voxel_cache_for(state)
         with (patch.object(nav, "recover_move", return_value=iter(())) as recovery,
               patch.object(cache, "_clock", return_value=0.0) as clock):
-            with self.assertRaisesRegex(Replan, "scout_island"):
+            with self.assertRaises(EnvBlocked) as caught:
                 drive(GatherWood(count=1), ex, state)
+            self.assertEqual(caught.exception.missing_predicate, "reachable_log_route")
+            self.assertEqual(caught.exception.wake_on, "cell_or_inventory_changed")
             recovery.assert_called_once()
             self.assertEqual(world.moves, [(first, 12.0), (second, 12.0)])
             self.assertEqual(memo_for(state).get_spiral_cursor()["sector"], 1)

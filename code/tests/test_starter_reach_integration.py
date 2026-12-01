@@ -21,11 +21,13 @@ from tests.test_loop_soak import RichGridWorld
 class IntegrationWorld(RichGridWorld):
     """支持追踪 get_block/move_to kwargs 与注入导航故障的离线夹具。"""
 
-    def __init__(self, *, pos=(0.5, 64.0, 0.5), blocks=None, items=None, move_failures=None):
+    def __init__(self, *, pos=(0.5, 64.0, 0.5), blocks=None, items=None,
+                 move_failures=None, move_landings=None):
         super().__init__(pos=pos, blocks=blocks, items=items)
         self.move_failures = {tuple(k): v for k, v in (move_failures or {}).items()}
         self.get_block_calls: list[tuple[int, int, int]] = []
         self.move_kwargs: list[dict] = []
+        self.move_landings = move_landings or {}
 
     def get_block(self, pos):
         self.get_block_calls.append((int(pos[0]), int(pos[1]), int(pos[2])))
@@ -38,6 +40,10 @@ class IntegrationWorld(RichGridWorld):
         if key in self.move_failures:
             self.calls.append(("move_to", {"pos": list(pos)}))
             raise ApiError(self.move_failures[key], "injected navigation failure")
+        if key in self.move_landings:
+            self.calls.append(("move_to", {"pos": list(pos)}))
+            self.st["pos"] = list(self.move_landings[key])
+            return {"pos": list(self.st["pos"])}
         return super().move_to(*args, **kwargs)
 
 
@@ -54,6 +60,7 @@ class GatherWoodReachIntegrationTests(unittest.TestCase):
         # 仅高处树冠 (6, 68, 0) 被 find_blocks 返回时（或整柱都在时），应下探并走向树基 [6, 64, 0]；
         # 悬空树冠 (0, 71, 0) 下方无原木，仍被跳过。
         blocks = {
+            (5, 63, 0): "grass_block",
             (0, 71, 0): "oak_log",
             (6, 64, 0): "oak_log",
             (6, 65, 0): "oak_log",
@@ -61,7 +68,10 @@ class GatherWoodReachIntegrationTests(unittest.TestCase):
             (6, 67, 0): "oak_log",
             (6, 68, 0): "oak_log",
         }
-        world = IntegrationWorld(blocks=blocks, move_failures={(6, 68, 0): "path_not_found"})
+        world = IntegrationWorld(
+            blocks=blocks, move_failures={(6, 68, 0): "path_not_found"},
+            move_landings={(6, 64, 0): (5.5, 64.0, 0.5)},
+        )
 
         orig_find = world.find_blocks
 
@@ -254,9 +264,11 @@ class CraftGearAndMineStoneIntegrationTests(unittest.TestCase):
             blocks={
                 (12, 64, 0): "grass_block",
                 (12, 70, 0): "birch_log",
+                (15, 64, 0): "grass_block",
                 (16, 64, 0): "grass_block",
                 (16, 65, 0): "oak_log",
             },
+            move_landings={(16, 65, 0): (15.5, 65.0, 0.5)},
         )
         ex, state = world.session()
         steps = drive(make("gather_wood", {"count": 1}), ex, state)
