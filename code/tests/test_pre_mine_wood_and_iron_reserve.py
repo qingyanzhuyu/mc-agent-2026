@@ -169,8 +169,8 @@ class IronReserveTests(unittest.TestCase):
         planner = CampaignPlanner(strategy="llm", llm=Mock(stats={}), ledger=(),
                                   registry={boots.name: type(boots)})
         result = {
-            "status": "ready", "meta": {"kind": "skill_fallback"},
-            "value": {"choice": {"skill": boots.name, "args": boots.args}},
+            "status": "ready", "meta": {"kind": "skill_fallback", "recovery_context": None},
+            "value": {"choice": {"skill": boots.name, "args": boots.args}, "rejected_cooldowns": []},
         }
         with (patch.object(planner.scheduler, "poll_detailed", return_value=result),
               patch("mcagent.loop.strategy.dispatch_async_skill_fallback")):

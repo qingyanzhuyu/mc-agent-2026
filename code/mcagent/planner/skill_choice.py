@@ -49,7 +49,7 @@ def _usable(registry: dict, min_verified: str) -> dict[str, type[Skill]]:
 
 
 def _fixed_goal_cooling(cls: type[Skill]) -> str:
-    """固定 goal（不含 `{参数}` 模板）若在失败冷却期，任何参数都无法通过 `_resolve`，须直接在菜单标明。"""
+    """固定 goal（不含 `{参数}` 模板）若在失败冷却期，任何参数都无法通过 `resolve_choice`，须直接在菜单标明。"""
     goal_tpl = getattr(cls, "goal", "")
     if not goal_tpl or "{" in goal_tpl:
         return ""
@@ -65,6 +65,16 @@ def has_ready_skill(state: "State", registry: Optional[dict] = None, min_verifie
         if not cls.blocked(state) and not _fixed_goal_cooling(cls):
             return True
     return False
+
+
+def cooling_menu_goals(state: "State", registry: dict[str, type[Skill]], min_verified: str) -> frozenset[str]:
+    """可用菜单中仅因整类冷却而暂不可选的目标键。"""
+    now = time.time()
+    return frozenset(
+        cls.goal for cls in registry.values()
+        if _COOLDOWN.get(cls.goal, 0.0) > now
+        and meets_verification(cls, min_verified) and not cls.blocked(state)
+    )
 
 
 def menu(state: "State", registry: Optional[dict] = None, min_verified: str = "live") -> str:
@@ -83,10 +93,11 @@ def menu(state: "State", registry: Optional[dict] = None, min_verified: str = "l
     return "\n".join(lines)
 
 
-def _resolve(obj: Any, state: Optional["State"], registry: Optional[dict],
-             min_verified: str) -> tuple[Optional[Skill], list[str]]:
+def resolve_choice(obj: Any, state: Optional["State"], registry: Optional[dict],
+                   min_verified: str) -> tuple[Optional[Skill], list[str], Optional[str]]:
+    """解析候选；若拒绝发生在冷却检查，另返回实际冷却键（可能由参数决定）。"""
     if not isinstance(obj, dict):
-        return None, ["输出必须是 JSON object"]
+        return None, ["输出必须是 JSON object"], None
     errs: list[str] = []
     if "why" in obj and not isinstance(obj["why"], str):
         errs.append("why 必须是字符串")
@@ -94,34 +105,34 @@ def _resolve(obj: Any, state: Optional["State"], registry: Optional[dict],
     name = obj.get("skill")
     cls = usable.get(name) if isinstance(name, str) else None
     if cls is None:
-        return None, errs + [f"skill 必须是以下之一: {', '.join(usable) or '（无）'}；收到 {name!r}"]
+        return None, errs + [f"skill 必须是以下之一: {', '.join(usable) or '（无）'}；收到 {name!r}"], None
     bound, arg_errs = bind_args(cls, obj.get("args"))
     errs.extend(arg_errs)
     if errs:
-        return None, errs
+        return None, errs, None
     if state is not None:
         reason = cls.blocked(state)
         if reason:
-            return None, [f"{name} 现在不可启动：{reason}"]
+            return None, [f"{name} 现在不可启动：{reason}"], None
     skill = cls(**bound)
     if skill.is_cooling():
-        return None, [f"{skill.goal} 刚失败过，还在冷却，换一个目标"]
+        return None, [f"{skill.goal} 刚失败过，还在冷却，换一个目标"], skill._fail_key()
     if state is not None and not skill.can_start(state):
-        return None, [f"{name} 在参数 {bound} 下不可启动，换参数或换技能"]
-    return skill, []
+        return None, [f"{name} 在参数 {bound} 下不可启动，换参数或换技能"], None
+    return skill, [], None
 
 
 def validate_choice(obj: Any, state: Optional["State"] = None, registry: Optional[dict] = None,
                     min_verified: str = "live") -> tuple[bool, list[str]]:
     """校验模型的技能选择。返回 (是否合法, 错误列表)；错误信息可直接回喂给模型。"""
-    skill, errs = _resolve(obj, state, registry, min_verified)
+    skill, errs, _ = resolve_choice(obj, state, registry, min_verified)
     return skill is not None, errs
 
 
 def from_choice(obj: Any, state: Optional["State"] = None, registry: Optional[dict] = None,
                 min_verified: str = "live") -> Skill:
     """校验通过后返回绑定好参数的技能实例；不通过抛 ValueError。"""
-    skill, errs = _resolve(obj, state, registry, min_verified)
+    skill, errs, _ = resolve_choice(obj, state, registry, min_verified)
     if skill is None:
         raise ValueError("技能选择不合法: " + " | ".join(errs))
     return skill
@@ -131,19 +142,27 @@ def choose(llm: "LLMClient", state_summary: str, state: "State", *, recent_failu
            registry: Optional[dict] = None, min_verified: str = "live", attempts: int = 2,
            thinking: bool = False, total_timeout: Optional[float] = None,
            usage_out: Optional[dict[str, int]] = None,
+           rejected_cooldowns: Optional[list[Optional[str]]] = None,
            ) -> tuple[Optional[Skill], list[str], int]:
     """让模型从菜单里选一个技能。返回 (技能实例或 None, 最后一次的错误列表, 实际调用次数)。
 
     `state_summary` 与 `recent_failures` 由主循环准备（一屏以内）；菜单在这里现算。
     返回 None 时由调用方走规则兜底，不重试、不等待。
     若传入 `usage_out`，会把本次决策（含多次重问）消耗的 token 累加写入其中。
+    `rejected_cooldowns` 只记录经技能校验器拒绝的回复，每次拒绝写入实际冷却键或 None。
     """
     user = f"当前状态：\n{state_summary}\n\n{menu(state, registry, min_verified)}\n"
     if recent_failures:
         user += f"\n最近失败：\n{recent_failures}\n"
+
+    def check(obj: Any) -> tuple[bool, list[str]]:
+        skill, errors, key = resolve_choice(obj, state, registry, min_verified)
+        if skill is None and rejected_cooldowns is not None:
+            rejected_cooldowns.append(key)
+        return skill is not None, errors
+
     obj, errors, used = llm.ask_json(
-        SKILL_SYSTEM_PROMPT, user,
-        lambda o: validate_choice(o, state, registry, min_verified),
+        SKILL_SYSTEM_PROMPT, user, check,
         attempts=attempts, thinking=thinking, total_timeout=total_timeout,
         usage_out=usage_out)
     if obj is None:

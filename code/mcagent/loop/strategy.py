@@ -22,6 +22,7 @@ from .goals import (
     normalize_goal_ids, survival_readiness_multiplier,
 )
 from .strategy_async import (
+    SkillFallbackRetry,
     dispatch_async_objective, dispatch_async_skill_fallback, invalidate_pending_async, poll_async_scheduler,
 )
 
@@ -92,6 +93,7 @@ class StrategyOrchestrator:
         self.scheduler: Optional[DecisionScheduler] = (
             DecisionScheduler(lambda _s: None, require_iron=planner.require_iron, clock=self.clock) if planner.strategy == "llm" else None
         )
+        self._skill_fallback_retry = SkillFallbackRetry()
         self.goal_revision = 0
         self._goal_changes: dict[str, tuple[int, str]] = {}
         if self.scheduler is not None:

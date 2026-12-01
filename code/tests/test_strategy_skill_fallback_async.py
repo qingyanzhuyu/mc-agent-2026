@@ -7,10 +7,12 @@ from unittest.mock import patch
 
 from mcagent.loop import CampaignPlanner, reset_world_memo
 from mcagent.loop.goals import GoalSpec
-from mcagent.loop.starter_skills import GatherWood, MineStone, ScoutIsland
+from mcagent.loop.starter_skills import CraftGear, GatherWood, MineStone, ScoutIsland
 from mcagent.planner import llm as llm_mod
-from mcagent.planner.llm import LLMClient
+from mcagent.planner.llm import LLMClient, LLMError
+from mcagent.runtime import EnvBlocked
 from mcagent.skills import Skill, base as skill_base
+from mcagent.skills.world_memo import memo_for
 from tests.test_strategy_convergence import FakeClock, _fresh_state, _ok_json, _wait_worker
 
 
@@ -18,6 +20,11 @@ class SideRoute(Skill):
     name = "side_route"
     goal = "test:side_route"
     description = "尝试台账外的路线"
+
+
+class OtherRoute(SideRoute):
+    name = "other_route"
+    goal = "test:other_route"
 
 
 class AsyncSkillFallbackTests(unittest.TestCase):
@@ -30,6 +37,7 @@ class AsyncSkillFallbackTests(unittest.TestCase):
         self.state = _fresh_state()
         self.prompts: list[str] = []
         self.calls: list[dict] = []
+        self.reply = {}
 
     def _inventory(self, **items: int) -> None:
         self.state.set_inventory({"items": [
@@ -38,9 +46,13 @@ class AsyncSkillFallbackTests(unittest.TestCase):
         ]})
 
     def _planner(self, *classes, ledger=(), target_goal=None, reply="side_route") -> CampaignPlanner:
+        self.reply = {"skill": reply, "args": {}}
+
         def poster(_url, _headers, data, _timeout, _proxy):
             self.prompts.append(json.loads(data)["messages"][-1]["content"])
-            return _ok_json({"skill": reply, "args": {}})
+            if isinstance(self.reply, LLMError):
+                raise self.reply
+            return _ok_json(self.reply)
 
         planner = CampaignPlanner(
             strategy="llm", require_iron=False, clock=self.clock,
@@ -51,6 +63,25 @@ class AsyncSkillFallbackTests(unittest.TestCase):
         )
         self.addCleanup(_wait_worker, planner)
         return planner
+
+    def _select(self, planner, advance=0):
+        self.clock.advance(advance)
+        decision = planner.select(self.state, [])
+        _wait_worker(planner)
+        return decision
+
+    def _two_rejections(self, planner):
+        self.assertIsNone(self._select(planner).skill)
+        self.assertIsNone(self._select(planner, 40).skill)
+        self.assertIsNone(self._select(planner).skill)
+        self.assertEqual([row["ok"] for row in self.calls[-2:]], [False, False])
+
+    def _expect_immediate_choice(self, planner):
+        self.reply = {"skill": "side_route", "args": {}}
+        prior = len(self.prompts)
+        self.assertIsNone(self._select(planner).skill)
+        self.assertEqual(len(self.prompts), prior + 1)
+        self.assertEqual(self._select(planner).skill.name, "side_route")
 
     def test_ready_choice_beats_routine_roaming_after_cooldown(self) -> None:
         self._inventory(oak_log=2, cobblestone=16)
@@ -125,3 +156,107 @@ class AsyncSkillFallbackTests(unittest.TestCase):
         self.assertNotIn("- gather_wood(", prompt)
         self.assertNotIn("- mine_stone(", prompt)
         self.assertEqual([(row["ok"], row["attempts"]) for row in self.calls], [(False, 1)])
+
+    def test_two_capability_rejections_pause_without_periodic_retry_and_pickup_wakes(self):
+        self._inventory(stick=2, cobblestone=16, crafting_table=1)
+        planner = self._planner(CraftGear, reply="crafting_table")
+        self.assertIsNone(self._select(planner).skill)
+        self.reply = {"skill": "craft_gear", "args": {"item": "stick"}}
+        self.assertIsNone(self._select(planner, 40).skill)
+        self.assertIsNone(self._select(planner).skill)
+        self.assertIn("收到 'crafting_table'", self.calls[0]["errors"][0])
+        self.assertIn("在参数", self.calls[1]["errors"][0])
+
+        # Same recovery cell and contents: neither sub-block motion nor missing data is a wakeup.
+        self.state.set_status({**self.state.snapshot(), "pos": [123.75, 64, -456.25]})
+        self._inventory(crafting_table=1, cobblestone=16, stick=2)
+        self.assertIsNone(self._select(planner, 240).skill)
+        self.state.invalidate_inventory()
+        self.assertIsNone(self._select(planner, 240).skill)
+        self._inventory(stick=2, cobblestone=16, crafting_table=1)
+        self.assertIsNone(self._select(planner, 240).skill)
+        self.assertEqual(len(self.prompts), 2)
+
+        self._inventory(stick=2, cobblestone=16, crafting_table=1, oak_log=1)
+        self._expect_immediate_choice(planner)
+
+    def test_confirmed_recovery_context_changes_wake_immediately(self):
+        for update in (
+            {"pos": [123.5, 40.0, -457.25]},  # Same chunk, adjacent cell (negative z).
+            {"dimension": "the_nether"},
+            {"last_death": {"t": 10_000}},
+            {"is_day": False},
+            {"time_of_day": 12600},  # Shelter window opens before is_day flips.
+        ):
+            with self.subTest(update=update):
+                self.state = _fresh_state(time_of_day=12599, pos=[123.5, 40.0, -456.5])
+                planner = self._planner(reply="crafting_table")
+                self._two_rejections(planner)
+                self.state.set_status({**self.state.snapshot(), **update})
+                self._expect_immediate_choice(planner)
+
+    def test_environment_unblock_wakes_without_movement_or_inventory_change(self):
+        planner = self._planner(reply="crafting_table")
+        memo = memo_for(self.state)
+        memo.record_survey_spiral_block(tuple(self.state.pos), dimension="overworld")
+        planner.record_environment_block(GatherWood(), EnvBlocked(
+            "外扩受阻", missing_predicate="survey_spiral_ready",
+            searched_volume="最近扇区", wake_on="survey_spiral_ready",
+        ), self.state)
+        self._two_rejections(planner)
+
+        memo.clear_survey_spiral_block(dimension="overworld")
+        self._expect_immediate_choice(planner)
+
+    def test_existing_menu_candidate_cooldown_wakes_without_other_change(self):
+        OtherRoute().mark_failed(cooldown_s=45)
+        planner = self._planner(OtherRoute, reply="crafting_table")
+        self._two_rejections(planner)
+        self.assertIsNone(self._select(planner, 4).skill)
+        self.reply = {"skill": "other_route", "args": {}}
+        self.assertIsNone(self._select(planner, 1).skill)
+        self.assertEqual(len(self.prompts), 3)
+        self.assertEqual(self._select(planner).skill.name, "other_route")
+
+    def test_rejected_parameterized_candidate_can_wake_when_its_cooldown_ends(self):
+        self._inventory(oak_planks=2)
+        CraftGear(item="stick").mark_failed(cooldown_s=45)
+        planner = self._planner(CraftGear)
+        self.reply = {"skill": "craft_gear", "args": {"item": "stick"}}
+        self._two_rejections(planner)
+        self.assertIsNone(self._select(planner, 4).skill)
+        self.assertIsNone(self._select(planner, 1).skill)
+        self.assertEqual(len(self.prompts), 3)
+        self.assertEqual(self._select(planner).skill.args, {"item": "stick"})
+
+    def test_incomplete_observation_does_not_contribute_to_pause(self):
+        planner = self._planner(reply="crafting_table")
+        self.assertIsNone(self._select(planner).skill)
+        self.state.invalidate_inventory()
+        self.assertIsNone(self._select(planner, 40).skill)
+        self._inventory()
+        self.assertIsNone(self._select(planner, 80).skill)
+        self.assertIsNone(self._select(planner, 160).skill)
+        self.assertIsNone(self._select(planner, 240).skill)
+        self.assertEqual(len(self.prompts), 4)
+
+    def test_in_flight_rejection_does_not_delay_recovery_in_new_cell(self):
+        planner = self._planner(reply="crafting_table")
+        self.assertIsNone(self._select(planner).skill)
+        self.state.set_status({**self.state.snapshot(), "pos": [123.5, 65.0, -456.5]})
+        self._expect_immediate_choice(planner)
+
+    def test_model_timeout_breaks_rejection_streak_but_keeps_time_backoff(self):
+        planner = self._planner(reply="crafting_table")
+        self.assertIsNone(self._select(planner).skill)
+        self.reply = LLMError("simulated timeout", kind="timeout")
+        self.assertIsNone(self._select(planner, 40).skill)
+        self.assertIsNone(self._select(planner, 79).skill)
+        self.assertEqual(len(self.prompts), 2)
+        self.assertIn("simulated timeout", self.calls[1]["errors"][0])
+
+        self.reply = {"skill": "workbench", "args": {}}
+        self.assertIsNone(self._select(planner, 1).skill)
+        self.assertIsNone(self._select(planner, 160).skill)
+        self.assertIsNone(self._select(planner, 240).skill)
+        self.assertEqual(len(self.prompts), 4)

@@ -8,15 +8,20 @@
 from __future__ import annotations
 
 import copy
+import math
 import time
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Optional
 
 from ..planner import objective, skill_choice
 from ..planner.llm import LLMError
 from ..planner.objective import Objective
-from ..runtime import State
+from ..runtime import State, _inv_fingerprint, _move_position
 from ..skills import Skill
+from ..skills.base import _COOLDOWN
+from ..skills.night_shelter import is_night_shelter_window
 from ..skills.world_memo import memo_for
+from .context import is_daytime
 from .goals import is_goal_achieved
 
 if TYPE_CHECKING:
@@ -24,6 +29,90 @@ if TYPE_CHECKING:
     from .strategy import StrategyOrchestrator
 
 _SHORT_RULE_COOLDOWN_S = 10.0
+_SKILL_REJECTION_LIMIT = 2
+
+
+@dataclass(frozen=True)
+class _SkillRecoveryContext:
+    world_scope: tuple[str, int, int]
+    cell: tuple[int, ...]
+    daytime: bool
+    shelter_window: bool
+    inventory: dict[str, int]
+    environment_keys: frozenset[str]
+
+
+class SkillFallbackRetry:
+    """仅战术模型兜底：传输退避按时间，连续校验拒绝按恢复条件唤醒。"""
+
+    def __init__(self) -> None:
+        self._inventory: Optional[dict] = None
+        self._counts: dict[str, int] = {}
+        self.reset()
+
+    def reset(self) -> None:
+        self.last_at: Optional[float] = None
+        self.fails = 0
+        self.clear_rejections()
+
+    def clear_rejections(self) -> None:
+        self.context: Optional[_SkillRecoveryContext] = None
+        self.rejections = 0
+        self.cooling_goals: frozenset[str] = frozenset()
+        self.rule_ready_at = math.inf
+
+    def observe(self, planner: "CampaignPlanner", state: State) -> Optional[_SkillRecoveryContext]:
+        with state._lock:
+            st, inv = state.st, state.inventory
+            if state.inventory_dirty or not isinstance(inv.get("items"), list):
+                return None
+            scope, day = state.world_scope(), is_daytime(state)
+        pos = st.get("pos")
+        if not (st.get("ready") and st.get("alive") is not False and st.get("dimension")
+                and _move_position(pos) and day is not None):
+            return None
+        if inv is not self._inventory:
+            self._counts = _inv_fingerprint(inv) or {}
+            self._inventory = inv
+        return _SkillRecoveryContext(
+            scope, tuple(map(math.floor, pos)), day, is_night_shelter_window(st),
+            self._counts, frozenset(planner.rules._environment_blocks),
+        )
+
+    def waiting(self, planner: "CampaignPlanner", state: State, now: float) -> bool:
+        if self.rejections:
+            current = self.observe(planner, state)
+            if current is not None:
+                wall_time = time.time()
+                if (current != self.context or now >= self.rule_ready_at
+                        or any(_COOLDOWN.get(key, 0.0) <= wall_time for key in self.cooling_goals)):
+                    self.reset()
+            if self.rejections >= _SKILL_REJECTION_LIMIT:
+                return True
+        if self.last_at is None:
+            return False
+        base_iv = max(20.0, float(state.config.model_min_interval_s))
+        return now - self.last_at < min(240.0, base_iv * (2 ** min(self.fails, 4)))
+
+    def fail(self, planner: "CampaignPlanner", state: State, meta: dict, *, rejected: bool = False,
+             cooldown_key: Optional[str] = None) -> None:
+        self.fails += 1
+        dispatched = meta["recovery_context"]
+        current = self.observe(planner, state) if rejected and dispatched is not None else None
+        if current is None:
+            self.clear_rejections()
+        elif current != dispatched:
+            # 迟到的校验拒绝不阻拦新条件下的恢复。
+            self.reset()
+        else:
+            if self.context != dispatched:
+                self.clear_rejections()
+            self.context = dispatched
+            self.rejections += 1
+            self.cooling_goals |= meta["cooling_goals"]
+            if cooldown_key is not None:
+                self.cooling_goals |= {cooldown_key}
+            self.rule_ready_at = min(self.rule_ready_at, meta["rule_ready_at"])
 
 
 def _unblocked_registry(planner: "CampaignPlanner") -> dict[str, type[Skill]]:
@@ -205,20 +294,18 @@ def dispatch_async_skill_fallback(
     remaining = base_dec.cooldown_remaining_s
     if base_dec.cooldown_blocked and remaining is not None and remaining <= _SHORT_RULE_COOLDOWN_S:
         return False
-    # 防止无目标/战术全阻时高频狂烧 Token：遵守最小间隔并在连续无效选择时指数退避（20s->40s->80s->160s->240s）
+    retry = orch._skill_fallback_retry
     now = orch.clock()
-    last_fb = getattr(orch, "_last_skill_fallback_at", None)
-    fb_fails = int(getattr(orch, "_skill_fallback_fails", 0))
-    if last_fb is not None:
-        base_iv = max(20.0, float(state.config.model_min_interval_s))
-        cooldown = min(240.0, base_iv * (2 ** min(fb_fails, 4)))
-        if (now - float(last_fb)) < cooldown:
-            return False
+    if retry.waiting(p, state, now):
+        return False
     ready_registry = _skill_menu_registry(p, state, async_fallback=True)
     if not skill_choice.has_ready_skill(state, ready_registry, p.min_verified):
         return False
     orch.scheduler.config = state.config
-    state_snap = clone_state_for_worker(state)
+    with state._lock:
+        state_snap = clone_state_for_worker(state)
+        recovery_context = retry.observe(p, state)
+    cooling_goals = skill_choice.cooling_menu_goals(state_snap, ready_registry, p.min_verified)
     summary = build_state_summary(state_snap, goal_hint=p.rules.current_goal_hint(state_snap))
     fail_str = "\n".join(f"- {x}" for x in recent_failures[-5:])
     timeout_budget = max(0.05, float(state.config.model_timeout_s))
@@ -228,6 +315,7 @@ def dispatch_async_skill_fallback(
         t0 = orch.clock()
         usage: dict[str, int] = {}
         errors: list[str] = []
+        rejected_cooldowns: list[Optional[str]] = []
         used = 0
         chosen: Optional[Skill] = None
         try:
@@ -235,6 +323,7 @@ def dispatch_async_skill_fallback(
                 llm_client, summary, state_snap, recent_failures=fail_str,
                 registry=ready_registry, min_verified=p.min_verified,
                 attempts=1, thinking=False, total_timeout=timeout_budget, usage_out=usage,
+                rejected_cooldowns=rejected_cooldowns,
             )
         except LLMError as exc:
             errors = [f"LLMError: {exc}"]
@@ -243,6 +332,7 @@ def dispatch_async_skill_fallback(
         return {
             "choice": {"skill": chosen.name, "args": dict(chosen.args), "why": "战术兜底"} if chosen else None,
             "errors": list(errors),
+            "rejected_cooldowns": rejected_cooldowns,
             "attempts": used,
             "ms": dt_ms,
             "usage": usage,
@@ -252,11 +342,15 @@ def dispatch_async_skill_fallback(
         "uncovered",
         summary,
         iron_complete=orch.is_iron_complete(state),
-        meta={"kind": "skill_fallback", "trigger": "no_tactical_skill"},
+        meta={
+            "kind": "skill_fallback", "trigger": "no_tactical_skill", "recovery_context": recovery_context,
+            "cooling_goals": cooling_goals,
+            "rule_ready_at": now + remaining if base_dec.cooldown_blocked and remaining is not None else math.inf,
+        },
         ask_override=_worker_skill,
     )
     if dispatched:
-        setattr(orch, "_last_skill_fallback_at", now)
+        retry.last_at = now
     return dispatched
 
 
@@ -348,22 +442,27 @@ def poll_async_scheduler(orch: "StrategyOrchestrator", state: State, now: float)
         c_tok = int(usage.get("completion_tokens", 0))
         dt_ms = float(payload.get("ms") or polled.get("elapsed_ms") or 0.0)
         choice_obj = payload.get("choice")
-        ready_registry = _unblocked_registry(p)
         chosen_skill: Optional[Skill] = None
+        rejected_cooldowns = payload["rejected_cooldowns"]
+        cooldown_key = rejected_cooldowns[-1] if rejected_cooldowns else None
+        rejected = bool(rejected_cooldowns)
         errs: list[str] = list(payload.get("errors") or [])
         if isinstance(choice_obj, dict):
-            ok_choice, v_errs = skill_choice.validate_choice(choice_obj, state, ready_registry, p.min_verified)
-            if ok_choice:
-                chosen_skill = skill_choice.from_choice(choice_obj, state, ready_registry, p.min_verified)
-            else:
-                errs.extend(v_errs)
+            chosen_skill, v_errs, cooldown_key = skill_choice.resolve_choice(
+                choice_obj, state, _unblocked_registry(p), p.min_verified,
+            )
+            errs.extend(v_errs)
+            rejected = chosen_skill is None
         # 注册表过滤的是类模板（如 craft:{item}）；采纳前还要检查实参绑定后的目标。
         if chosen_skill is not None and p.rules.environment_block(chosen_skill.goal):
             errs.append(f"{chosen_skill.goal} 环境条件尚未变化")
             chosen_skill = None
+            rejected = True
         if chosen_skill is not None and p.rules.blocks_iron_spend(chosen_skill, state):
             errs.append(IRON_RESERVE_REASON)
             chosen_skill = None
+            # 留铁限制还受进度与血量影响，不按恢复条件暂停。
+            rejected = False
         if p.on_llm_telemetry is not None:
             cum_p = int(p.llm.stats.get("prompt_tokens", 0)) if p.llm else 0
             cum_c = int(p.llm.stats.get("completion_tokens", 0)) if p.llm else 0
@@ -377,16 +476,18 @@ def poll_async_scheduler(orch: "StrategyOrchestrator", state: State, now: float)
                 "cumulative_total_tokens": cum_p + cum_c,
             })
         if chosen_skill is not None:
-            setattr(orch, "_skill_fallback_fails", 0)
+            retry = orch._skill_fallback_retry
+            retry.fails = 0
+            retry.clear_rejections()
             return PlanDecision(
                 chosen_skill, "llm", f"战术层无技能，LLM 兜底选择 {chosen_skill}",
                 dt_ms, int(payload.get("attempts") or 1), tuple(errs), p_tok, c_tok,
                 objective=orch.current_objective,
                 objective_source=orch.current_objective.source if orch.current_objective else None,
             )
-        setattr(orch, "_skill_fallback_fails", int(getattr(orch, "_skill_fallback_fails", 0)) + 1)
+        orch._skill_fallback_retry.fail(p, state, meta, rejected=rejected, cooldown_key=cooldown_key)
     elif kind == "skill_fallback":
-        setattr(orch, "_skill_fallback_fails", int(getattr(orch, "_skill_fallback_fails", 0)) + 1)
+        orch._skill_fallback_retry.fail(p, state, meta)
     return None
 
 
