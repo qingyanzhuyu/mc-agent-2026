@@ -8,16 +8,16 @@ import time
 import weakref
 from collections.abc import Callable, Generator, Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass
-from typing import Any, Optional
+from dataclasses import dataclass, field
+from typing import Any, Literal, Optional
 
 from ..client import ApiError
 from ..runtime import Executor, Replan, State
-from .base import failure
+from .base import failure, rec
 from .furnace import load_furnace
 from .items import bare
 from .recipes import craft_recipe
-from .sightline import block_cell
+from .sightline import Cell, block_cell
 from .windows import _positive_count, _take, window_amount, window_section, window_view
 from .world_memo import memo_for
 
@@ -26,6 +26,8 @@ STATION_SECONDS_PER_ITEM: dict[str, float] = {"furnace": 10.0, "blast_furnace": 
 IRON_LEASE_PICKUP_LEAD_S = 2.0
 _IRON_LEASE_PICKUP_RETRY_S = 15.0
 _IRON_LEASE_MAX_PICKUP_FAILURES = 3
+_IRON_WINDOW_RETRY_S = 30.0
+_IRON_WINDOW_REPEAT_RETRY_S = 120.0
 _IRON_APPROACH_RETRY_S = 120.0
 _IRON_APPROACH_ORIGIN_RADIUS = 6.0
 _WOODS = ("oak", "spruce", "birch", "jungle", "acacia", "dark_oak", "cherry", "mangrove", "pale_oak")
@@ -162,6 +164,16 @@ def ensure_plank_fuel(
     return converted
 
 
+class IronWindowDeferred(Replan):
+    """Window pickup is already throttled by the lease book, not by skill goal."""
+
+
+@dataclass
+class _IronWindowBackoff:
+    until: float
+    stances: dict[Cell, float]
+
+
 @dataclass
 class FurnaceLease:
     """Active lease representing an unattended smelting batch in a station."""
@@ -177,6 +189,7 @@ class FurnaceLease:
     consumer: str
     returns_empty_bucket: bool = False
     pickup_failures: int = 0
+    _window_backoff: _IronWindowBackoff | None = field(default=None, repr=False, compare=False)
 
 
 class FurnaceLeaseBook:
@@ -287,6 +300,37 @@ class FurnaceLeaseBook:
                 lease.ready_at = max(
                     lease.ready_at, self._clock() + IRON_LEASE_PICKUP_LEAD_S + _IRON_LEASE_PICKUP_RETRY_S,
                 )
+
+    def iron_window_retry_mode(self, lease: FurnaceLease, origin: Cell) -> Literal["normal", "in_place", "deferred"]:
+        """During backoff, only untried stances may attempt an in-place open."""
+        with self._lock:
+            retry = lease._window_backoff
+            now = self._clock()
+            if retry is None or retry.until <= now:
+                return "normal"
+            return "deferred" if retry.stances.get(origin, now) > now else "in_place"
+
+    def record_iron_window_timeout(self, lease: FurnaceLease, origins: tuple[Cell, Cell]) -> bool:
+        with self._lock:
+            if self._leases.get((lease.dimension, lease.pos)) is not lease:
+                return False
+            now = self._clock()
+            prior = lease._window_backoff
+            until = now + (_IRON_WINDOW_RETRY_S if prior is None else _IRON_WINDOW_REPEAT_RETRY_S)
+            stances = {cell: end for cell, end in prior.stances.items() if end > now} if prior else {}
+            stances.update((cell, until) for cell in origins)
+            lease._window_backoff = _IronWindowBackoff(until, stances)
+            return True
+
+    def defer_iron_window_stance(self, lease: FurnaceLease, origin: Cell) -> None:
+        """Do not redispatch an occluded/unsafe stance; this is not a window failure."""
+        with self._lock:
+            if (retry := lease._window_backoff) is not None:
+                retry.stances[origin] = retry.until
+
+    def clear_iron_window_backoff(self, lease: FurnaceLease) -> None:
+        with self._lock:
+            lease._window_backoff = None
 
     def update_after_pickup(
         self, lease: FurnaceLease, *, count: int, wait_for_bucket: bool, batch_done: bool,
@@ -422,14 +466,49 @@ def load_and_lease(
     )
 
 
+def _window_open_timeout(exc: Replan) -> ApiError | None:
+    cause = exc.__cause__
+    if not isinstance(cause, ApiError) or str(exc) != str(cause):
+        return None  # e.g. Executor preemption wrapping a late window_timeout.
+    extra = cause.extra
+    if (extra.get("interrupted_by") or extra.get("dimension_changed")
+            or extra.get("cause") in ("hurt", "death", "server_changed")):
+        return None
+    if cause.code == "window_timeout" or (
+        cause.code in ("timeout", "bad_args") and "windowopen" in cause.message.lower()
+        and "did not fire within timeout" in cause.message.lower()
+    ):
+        return cause
+    return None
+
+
 def collect_leased(
     ex: Executor, state: State, lease: FurnaceLease, *, view: dict | None = None,
+    window_origins: tuple[Cell, Cell] | None = None,
 ) -> Generator[dict, None, int]:
     """Collect the witnessed output, including an early partial batch."""
     target = {"pos": list(lease.pos)}
+    book = lease_book_for(state)
     with checked_smelting_station(ex, state, lease.pos, dimension=lease.dimension):
         if view is None:
-            view = yield from window_view(ex, target)
+            if window_origins is None:
+                view = yield from window_view(ex, target)
+            else:
+                # Only this observation is one-shot; a short error receipt must not
+                # trigger another open inside Executor before the book can defer it.
+                try:
+                    view = ex.window_view(target, retries=0)
+                except Replan as exc:
+                    cause = _window_open_timeout(exc)
+                    if cause is not None and book.record_iron_window_timeout(lease, window_origins):
+                        raise IronWindowDeferred(str(exc)) from cause
+                    raise
+                observed = isinstance(view.get("sections"), dict)
+                if observed and bare(view.get("window")).strip() in SMELTING_STATIONS:
+                    book.clear_iron_window_backoff(lease)
+                yield rec("window_view", view, target=target)
+                if not observed:
+                    raise Replan("窗口观察未提供 sections，无法确认槽位")
         if bare(view.get("window")).strip() not in SMELTING_STATIONS:
             raise Replan(f"目标窗口 {view.get('window')!r} 不是有效熔炼工作站")
         out_item = bare(lease.expected_output).strip()
@@ -439,7 +518,6 @@ def collect_leased(
             _, collected, _ = yield from _take(ex, state, target, "output", out_item, available)
         remaining = max(0, lease.count - collected)
         batch_done = remaining == 0 or not window_section(view, "input")
-        book = lease_book_for(state)
         wait_for_bucket = lease.returns_empty_bucket
         bucket_avail = window_amount(view, "fuel", "bucket") if batch_done and wait_for_bucket else 0
         if bucket_avail > 0:

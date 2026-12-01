@@ -11,10 +11,10 @@ from weakref import WeakKeyDictionary
 
 from ..runtime import EnvBlocked, Replan, has_equipped_armor
 from .base import Param, Skill, _COOLDOWN, failure, rec
-from .field import _fresh_block, clear_placement_cover, collect_drops, is_placement_space, move_local
+from .field import _fresh_block, _grounded, clear_placement_cover, collect_drops, is_placement_space, move_local
 from .furnace import collect_furnace, inspect_furnace, load_furnace
 from .furnace_lease import (
-    EXTENDED_FUEL_BURNS, IRON_LEASE_PICKUP_LEAD_S, FurnaceLease, SMELTING_STATIONS,
+    EXTENDED_FUEL_BURNS, IRON_LEASE_PICKUP_LEAD_S, FurnaceLease, IronWindowDeferred, SMELTING_STATIONS,
     checked_smelting_station, collect_leased, lease_book_for, load_and_lease, smelt_seconds_per_item,
 )
 from .items import AIR, NAV_FAIL_CODES, STONE_OR_BETTER_PICKS, bare, best_pickaxe, block_name
@@ -99,6 +99,12 @@ def reset_iron_memo() -> None:
     _EXHAUSTED_SHAFTS.clear()
 
 
+def _candidate_iron_window_stance(st: dict, lease: FurnaceLease) -> bool:
+    return (st.get("on_ground") is True
+            and not any(st.get(flag) for flag in ("in_water", "in_lava", "in_vehicle", "on_fire"))
+            and eye_to_block_dist(st, lease.pos) <= STATION_EYE_REACH)
+
+
 def _nearby_iron_lease(state: "State", *, due_only: bool) -> FurnaceLease | None:
     st = state.snapshot()
     pos = st.get("pos")
@@ -108,12 +114,19 @@ def _nearby_iron_lease(state: "State", *, due_only: bool) -> FurnaceLease | None
     book = lease_book_for(state)
     leases = (book.ready_leases(dimension=dim, lead_s=IRON_LEASE_PICKUP_LEAD_S)
               if due_only else book.active_leases(dimension=dim))
-    return next((lease for lease in leases
-                 if lease.expected_output == "iron_ingot" and math.dist(pos, lease.pos) <= 48.0), None)
+    for lease in leases:
+        if lease.expected_output != "iron_ingot" or math.dist(pos, lease.pos) > 48.0:
+            continue
+        if not due_only:
+            return lease
+        mode = book.iron_window_retry_mode(lease, block_cell(pos))
+        if mode == "normal" or (mode == "in_place" and _candidate_iron_window_stance(st, lease)):
+            return lease
+    return None
 
 
 def has_ready_iron_lease(state: "State") -> bool:
-    """Whether a nearby iron lease is dispatchable, respecting pickup backoff and abandonment."""
+    """Whether a nearby iron lease is dispatchable, respecting pickup and open backoffs."""
     return _nearby_iron_lease(state, due_only=True) is not None
 
 
@@ -197,15 +210,17 @@ def _furnace_stance(ex: "Executor", state: "State", dimension: str) -> dict:
 
 def _approach_furnace(
     ex: "Executor", state: "State", pos: list, dimension: str, *, lease: FurnaceLease | None = None,
+    stance: dict | None = None,
 ) -> Iterator[dict]:
-    """Use direct reach first; only proven route misses permit trying another furnace."""
-    stance = _furnace_stance(ex, state, dimension)
+    """Return a reachable stance; only proven route misses permit trying another furnace."""
+    if stance is None:
+        stance = _furnace_stance(ex, state, dimension)
     if can_reach_block(ex, stance, pos, reach=STATION_EYE_REACH):
-        return True
+        return stance
     origin = block_cell(stance["pos"])
     book = lease_book_for(state)
     if lease is None and book.iron_approach_deferred(pos, dimension=dimension, origin=origin):
-        return False
+        return None
     try:
         receipt = _bounded_move_to(ex, pos, rng=2, timeout=30.0)
     except Replan as exc:
@@ -218,24 +233,38 @@ def _approach_furnace(
             raise
         book.record_iron_approach_failure(pos, dimension=dimension, origin=origin)
         yield rec("move_to", pos=pos, error_code=code, error_msg=str(exc))
-        return False
+        return None
     yield rec("move_to", receipt, pos=pos)
     if receipt.get("interrupted_by") or receipt.get("dimension_changed"):
         raise Replan("接近熔炉的移动被打断或切换维度")
     after = _furnace_stance(ex, state, dimension)
     if can_reach_block(ex, after, pos, reach=STATION_EYE_REACH):
-        return True
+        return after
     if lease is not None:
         book.record_iron_pickup_failure(lease, origin=origin)
         raise Replan(f"熔炉 {pos} 未到达交互距离")
     book.record_iron_approach_failure(pos, dimension=dimension, origin=origin)
-    return False
+    return None
 
 
 def collect_smelt_lease(ex: "Executor", state: "State", lease: FurnaceLease) -> Iterator[dict]:
     """Move into station reach if needed and collect output/bucket for `lease`."""
-    yield from _approach_furnace(ex, state, list(lease.pos), lease.dimension, lease=lease)
-    return (yield from collect_leased(ex, state, lease))
+    stance = _furnace_stance(ex, state, lease.dimension)
+    origin = block_cell(stance["pos"])
+    book = lease_book_for(state)
+    mode = book.iron_window_retry_mode(lease, origin)
+    if mode == "deferred":
+        raise IronWindowDeferred(f"熔炉 {lease.pos} 从当前站位开窗暂缓")
+    if mode == "in_place":
+        # Before expiry, a different cell only permits a stationary, verified open.
+        if (state.in_safe_mode or not _candidate_iron_window_stance(stance, lease)
+                or not _grounded(ex, stance)
+                or not can_reach_block(ex, stance, lease.pos, reach=STATION_EYE_REACH, reject_waterlogged=True)):
+            book.defer_iron_window_stance(lease, origin)
+            raise IronWindowDeferred(f"熔炉 {lease.pos} 的新站位尚未确认可安全开窗")
+    else:
+        stance = yield from _approach_furnace(ex, state, list(lease.pos), lease.dimension, lease=lease, stance=stance)
+    return (yield from collect_leased(ex, state, lease, window_origins=(origin, block_cell(stance["pos"]))))
 
 
 def _inspect_station(ex: "Executor", state: "State", target: dict, station_kind: str = "furnace") -> Iterator[dict]:
@@ -360,13 +389,19 @@ class SmeltIron(Skill):
     def step(self, ex: "Executor", state: "State") -> bool:
         if self._flow is None:
             self._tool_failure = None
+            self._window_deferred = False
         try:
             return super().step(ex, state)
+        except IronWindowDeferred:
+            self._window_deferred = True
+            raise
         except MiningToolUnavailable:
             self._tool_failure = state, {item: state.count(item) for item in STONE_OR_BETTER_PICKS}
             raise
 
     def mark_failed(self, *, cooldown_s: Optional[float] = None) -> None:
+        if getattr(self, "_window_deferred", False):
+            return  # A per-furnace defer must not cool down other iron pickups.
         super().mark_failed(cooldown_s=cooldown_s)
         # Each mark replaces the shared iron cooldown, including failures unrelated to tools.
         _TOOL_COOLDOWNS.clear()
@@ -423,7 +458,7 @@ class SmeltIron(Skill):
         has_iron_input = state.count("raw_iron") >= 1 or state.count("raw_iron_block") >= 1
         dim = bare((state.st or {}).get("dimension") or "overworld").strip().lower() or "overworld"
         if _nearby_iron_lease(state, due_only=False) is not None:
-            return "铁锭异步熔炉租约冶炼中，尚未就绪"
+            return "铁锭异步熔炉租约尚未就绪或暂缓回收"
         if not has_iron_input and best_pickaxe(state) not in STONE_OR_BETTER_PICKS:
             return "背包无粗铁且缺石镐或更好的镐（木镐、金镐不能采铁）"
         if dim == "overworld":

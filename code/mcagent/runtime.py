@@ -1828,8 +1828,8 @@ class Executor:
             ),
         )
 
-    def window_view(self, target, *, stop_on=None) -> dict:
-        return self.act("window/view", lambda: self.client.window_view(target, stop_on=stop_on))
+    def window_view(self, target, *, stop_on=None, retries: int = 2) -> dict:
+        return self.act("window/view", lambda: self.client.window_view(target, stop_on=stop_on), retries=retries)
 
     def window_act(self, target, ops, *, stop_on=None) -> dict:
         return self.act("window/act", lambda: self.client.window_act(target, ops, stop_on=stop_on))
