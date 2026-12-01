@@ -7,6 +7,7 @@
 4. `surface_box`（无镐岩地围盒）：原地封闭脚格与头格，破晓只拆自放方块出盒。
 
 出生点两格内只挖壁龛，必要时先外迁；依赖掉落封顶时须先核实首格掉落入包。
+树冠/悬空站位无可用方案时，限时换向寻路或经已核验的一格短降，站稳并重新预检后才开挖。
 
 严格遵守 `AGENTS.md` §9.2：每发一个阻塞动作（`dig` / `place` / `move_to` / `equip` / `use_item`）精确 `yield rec(...)` 一次；
 洞内等待期间每轮轮询让出 `rec("shelter_wait", ...)` 以便主循环检查预算与死亡状态。
@@ -20,6 +21,7 @@ from typing import TYPE_CHECKING, Any, Callable, Optional
 
 from ..client import ApiError
 from ..runtime import EnvBlocked, Replan
+from . import nav_control
 from .base import Param, Skill, failure, rec
 from .camp_plan import COOKED_FOOD_ORDER, EDIBLE_FOODS, is_protected_cell, record_protected_cell, state_dim, state_snap
 from .combat_eval import evaluate_combat_power
@@ -30,7 +32,7 @@ from .items import (
 from .nav import PLACE_REACH, overlaps_player_aabb
 from .observations import refresh_inventory
 from .registry import register
-from .sightline import block_cell, can_reach_block, feet_pos
+from .sightline import Cell, Point3, block_cell, can_reach_block, feet_pos
 from .voxel_cache import voxel_cache_for
 from .world_memo import memo_for
 
@@ -41,6 +43,12 @@ _CARDINAL_DIRS: tuple[tuple[int, int], ...] = ((1, 0), (-1, 0), (0, 1), (0, -1))
 _BOX_FACES = tuple((dx, 0, dz) for dx, dz in _CARDINAL_DIRS) + ((0, -1, 0), (0, 1, 0))
 _WORK_POLL_S = 15.0
 _SPAWN_PIT_RADIUS = 2
+_LANDING_RADIUS = 6
+_LANDING_MAX_DESCENT = 8
+_LANDING_SCAN_RADIUS = math.ceil(math.hypot(_LANDING_RADIUS, _LANDING_MAX_DESCENT + 1))
+_LANDING_BUDGET_S = 12.0
+_LANDING_MOVE_TIMEOUT_S = 5.0
+_SHORT_DROP_RESERVE_S = 1.0
 _ENTRY_MOVE_FAILURE_LIMIT = 2
 _SHELTER_PATH_FAILURES = frozenset({"path_not_found", "stalled"})
 _DAWN_SAFE_HOSTILE_DIST = 12.0
@@ -101,6 +109,11 @@ _PREFERRED_CAP_BLOCKS: tuple[str, ...] = (
 _CAP_BLOCK_ORDER: tuple[str, ...] = tuple(dict.fromkeys(_PREFERRED_CAP_BLOCKS))
 _CAP_BLOCK_SET: frozenset[str] = frozenset(_CAP_BLOCK_ORDER)
 _CAP_SIGHT_PASSABLE = AIR | PASSABLE_COVER | {"grass"}
+# §3.4 不返回碰撞形状；只把已知完整承重块当作树冠外的干地。
+_LANDING_FLOORS = (_SOFT_DIG_BLOCKS | _HARD_DIG_BLOCKS | _CAP_BLOCK_SET) - {
+    "mud", "farmland", "dirt_path", "soul_sand",
+}
+_LANDING_FLOOR_TYPES = tuple(sorted(_LANDING_FLOORS))
 
 #: 挖掘后必然直接掉落可放置非重力方块（无需精准采集）的方块名
 _GUARANTEED_CAP_DROPS: frozenset[str] = frozenset({
@@ -424,9 +437,12 @@ def can_dig_night_shelter(state: "State") -> bool:
 
 
 def _collect_core_probe_cells(fx: int, fy: int, fz: int, *, allow_vertical: bool) -> list[tuple[int, int, int]]:
-    """仅在允许竖挖时额外预检下方柱、起跳净空及出口邻壁。"""
+    """总是查脚下四格；只有允许竖挖时才查起跳净空与出口邻壁。"""
     if not allow_vertical:
-        return [(fx, fy - 1, fz), *((fx + dx, fy + dy, fz + dz) for dx, dz in _CARDINAL_DIRS for dy in (-1, 0))]
+        return [
+            *((fx, fy - depth, fz) for depth in range(1, 5)),
+            *((fx + dx, fy + dy, fz + dz) for dx, dz in _CARDINAL_DIRS for dy in (-1, 0)),
+        ]
     cells: set[tuple[int, int, int]] = {(fx, fy + dy, fz) for dy in range(-4, 3)}
     for dx, dz in _CARDINAL_DIRS:
         for dy in (-3, -2, -1, 0):
@@ -839,7 +855,7 @@ def _protect_spawn_floor(snap: dict[tuple[int, int, int], dict], spawn: Optional
 def _probe_shelter(
     ex: "Executor", state: "State", origin: tuple[int, int, int], *,
     dim: str, has_pick: bool, inv_caps: int, allow_vertical: bool, spawn: Optional[Sequence[int]],
-    failed_entries: Sequence[tuple[int, int, int]],
+    failed_entries: Sequence[Cell], fresh_landing: bool = False,
 ) -> tuple[Optional[dict[str, Any]], dict[tuple[int, int, int], dict]]:
     fx, fy, fz = origin
     vc = voxel_cache_for(state)
@@ -848,11 +864,15 @@ def _probe_shelter(
     def _fetch_missing(cells: Sequence[tuple[int, int, int]]) -> None:
         missing = [c for c in cells if c not in snap]
         if missing:
-            fetched = vc.get_blocks_batch(ex.client, missing, dimension=dim)
+            fetched = vc.get_blocks_batch(ex.client, missing, dimension=dim, force=fresh_landing)
             _protect_spawn_floor(fetched, spawn)
             snap.update(fetched)
 
     _fetch_missing(_collect_core_probe_cells(fx, fy, fz, allow_vertical=allow_vertical))
+    if fresh_landing:
+        _fetch_missing(_landing_cells(origin))
+        if not _is_dry_landing(snap, origin):
+            raise Replan("避难所换位后未确认干地承重和净空")
     if len(failed_entries) < _ENTRY_MOVE_FAILURE_LIMIT:
         for dx, dz in _CARDINAL_DIRS:
             adj0 = snap.get((fx + dx, fy, fz + dz))
@@ -891,6 +911,77 @@ def _probe_shelter(
 
 def _spawn_xz_dist(x: int, z: int, spawn: Sequence[int]) -> int:
     return max(abs(x - spawn[0]), abs(z - spawn[2]))
+
+
+def _landing_cells(cell: Cell) -> tuple[Cell, Cell, Cell]:
+    x, y, z = cell
+    return (x, y - 1, z), cell, (x, y + 1, z)
+
+
+def _is_dry_landing(snap: Mapping[Cell, dict], cell: Cell) -> bool:
+    below, feet, head = _landing_cells(cell)
+    floor = snap.get(below)
+    return (
+        _block_name(floor) in _LANDING_FLOORS and _is_solid_stable(floor)
+        and all(is_clear_space(blk) and not _is_waterlogged(blk) for blk in (snap.get(feet), snap.get(head)))
+    )
+
+
+def _landing_distance_sq(cell: Cell, pos: Point3) -> float:
+    return (cell[0] + 0.5 - pos[0]) ** 2 + (cell[2] + 0.5 - pos[2]) ** 2
+
+
+def _landing_in_range(cell: Cell, here: Cell, pos: Point3) -> bool:
+    x, y, z = cell
+    return (
+        (x, z) != (here[0], here[2])
+        and max(50, here[1] - _LANDING_MAX_DESCENT) <= y <= here[1]
+        and _landing_distance_sq(cell, pos) <= _LANDING_RADIUS ** 2
+    )
+
+
+def _landing_heading(here: Cell, target: Cell) -> tuple[int, int]:
+    dx, dz = target[0] - here[0], target[2] - here[2]
+    return (1 if dx > 0 else -1, 0) if abs(dx) >= abs(dz) else (0, 1 if dz > 0 else -1)
+
+
+def _landing_outside_protection(cell: Cell, spawn: Optional[Sequence[int]]) -> bool:
+    return not is_protected_cell(cell) and (
+        spawn is None or _spawn_xz_dist(cell[0], cell[2], spawn) > _SPAWN_PIT_RADIUS
+    )
+
+
+def _landing_proposals(ex: "Executor", here: Cell, pos: Point3, spawn: Optional[Sequence[int]]) -> set[Cell]:
+    hits = ex.client.find_blocks(types=_LANDING_FLOOR_TYPES, radius=_LANDING_SCAN_RADIUS, limit=128)
+    proposals: set[Cell] = set()
+    for hit in hits.get("blocks") or ():
+        if not isinstance(hit, Mapping):
+            continue
+        try:
+            x, y, z = block_cell(hit.get("pos"))
+        except Replan:
+            continue
+        cell = (x, y + 1, z)
+        if _landing_in_range(cell, here, pos) and _landing_outside_protection(cell, spawn):
+            proposals.add(cell)
+    return proposals
+
+
+def _first_dry_landing(
+    ex: "Executor", state: "State", candidates: Sequence[Cell], *, dim: str, deadline: float,
+) -> Cell | None:
+    vc = voxel_cache_for(state)
+    # 一次只核验小批终点；干地不等于有路。
+    for i in range(0, min(len(candidates), 24), 8):
+        if time.monotonic() >= deadline:
+            break
+        batch = candidates[i:i + 8]
+        snap = vc.get_blocks_batch(
+            ex.client, [c for cell in batch for c in _landing_cells(cell)], dimension=dim, force=True,
+        )
+        if (target := next((cell for cell in batch if _is_dry_landing(snap, cell)), None)) is not None:
+            return target
+    return None
 
 
 def _safe_surface_target(
@@ -1214,17 +1305,23 @@ class NightShelter(Skill):
     @staticmethod
     def _try_shelter_move(
         ex: "Executor", pos: list[float], *, rng: float = 0.6, timeout: float = 8.0,
-        stop_on: tuple[str, ...] = ("death",),
+        stop_on: tuple[str, ...] = ("death",), phase: str | None = None,
     ):
+        fields = {"pos": pos}
+        if phase is not None:
+            fields["phase"] = phase
         try:
             result = ex.move_to(pos=pos, rng=rng, timeout=timeout, retries=0, stop_on=stop_on)
         except Replan as exc:
-            code, _ = failure(exc)
-            if code not in _SHELTER_PATH_FAILURES or "抢占" in str(exc):
+            code, extra = failure(exc)
+            if (code not in _SHELTER_PATH_FAILURES or "抢占" in str(exc)
+                    or extra.get("cause") not in (None, "stop") or extra.get("dimension_changed")):
                 raise
-            yield rec("move_to", pos=pos, error_code=code)
+            yield rec("move_to", error_code=code, **fields)
             return False
-        yield rec("move_to", result, pos=pos)
+        yield rec("move_to", result, **fields)
+        if result.get("interrupted_by") or result.get("dimension_changed"):
+            raise Replan("避难所移动被中断，交回主循环") from ApiError("interrupted", extra=result)
         return True
 
     def _move_to_surface(self, ex: "Executor", target: tuple[int, int, int], *, failed_entries=()):
@@ -1232,6 +1329,81 @@ class NightShelter(Skill):
         pos = [x + 0.5, float(y), z + 0.5]
         if not (yield from self._try_shelter_move(ex, pos, rng=0.4, timeout=5.0, stop_on=("hurt", "death"))):
             raise self._route_blocked("避难所选址移位", (*failed_entries, target))
+
+    def _relocate_from_canopy(self, ex: "Executor", state: "State", st: dict, *,
+                              dim: str, spawn: Optional[Sequence[int]]) -> dict | None:
+        deadline = time.monotonic() + _LANDING_BUDGET_S
+        scope, hp, hurt_at = state.world_scope(), state.hp, state.last_hurt_at
+
+        def observe_stance() -> tuple[dict, Cell]:
+            fresh = self._settle(ex, state)
+            if state.world_scope() != scope:
+                raise Replan("避难所移位期间会话状态已变")
+            if state.hp < hp or state.last_hurt_at > hurt_at:
+                raise Replan("避难所移位期间受伤，交回安全层")
+            reason = _shelter_precondition_reason(state)
+            if reason or not is_night_shelter_window(fresh):
+                raise Replan(reason or "挖洞避险窗口已结束")
+            here = self._ground_cell(fresh)
+            if here is None:
+                raise Replan("避难所移位未确认站稳")
+            return fresh, here
+
+        here = self._ground_cell(st)
+        if here is None:
+            st, here = observe_stance()
+        start, start_pos = here, feet_pos(st)
+        pos = start_pos
+        proposals = _landing_proposals(ex, start, start_pos, spawn)
+        short_drop = nav_control.available(ex)
+        move_deadline = deadline - (_SHORT_DROP_RESERVE_S if short_drop else 0)
+        failed: list[Cell] = []
+        failed_heading = None
+        for _ in range(2):
+            candidates = sorted(
+                (cell for cell in proposals if cell not in failed and _landing_in_range(cell, here, pos)
+                 and _landing_heading(here, cell) != failed_heading),
+                key=lambda cell: (here[1] - cell[1], _landing_distance_sq(cell, pos), cell),
+            )
+            target = _first_dry_landing(ex, state, candidates, dim=dim, deadline=move_deadline)
+            remaining = move_deadline - time.monotonic()
+            if target is None or remaining <= 0:
+                break
+            heading = _landing_heading(here, target)
+            x, y, z = target
+            moved = yield from self._try_shelter_move(
+                ex, [x + 0.5, float(y), z + 0.5], rng=0.4, timeout=min(_LANDING_MOVE_TIMEOUT_S, remaining),
+                stop_on=("hurt", "death"), phase="shelter_relocate",
+            )
+            st, here = observe_stance()
+            if here == target:
+                return st
+            if moved:
+                raise Replan("避难所换位后未站稳于预检落脚格")
+            failed.append(target)
+            failed_heading = heading
+            pos = feet_pos(st)
+
+        if short_drop and deadline - time.monotonic() >= _SHORT_DROP_RESERVE_S:
+            x, y, z = here
+            steps = ((x + dx, y - 1, z + dz) for dx, dz in _CARDINAL_DIRS)
+            candidates = [
+                cell for cell in steps if cell not in failed and _landing_in_range(cell, start, start_pos)
+                and _landing_in_range(cell, here, pos) and _landing_outside_protection(cell, spawn)
+            ]
+            target = _first_dry_landing(ex, state, candidates, dim=dim, deadline=deadline)
+            if target is not None and deadline - time.monotonic() >= _SHORT_DROP_RESERVE_S:
+                x, y, z = target
+                # 既有原语复查整个扫掠路径的承重、净空与保护区；不盲跳。
+                yield from nav_control.control_step_to(
+                    ex, state, (x + 0.5, y, z + 0.5), max_steps=1, protected_fn=is_protected_cell,
+                )
+                st, here = observe_stance()
+                if here == target:
+                    return st
+        if failed:
+            raise self._route_blocked("树冠/悬空避难所移位", failed)
+        return None
 
     @staticmethod
     def _side_exit(ex, state, origin, target, *, dim):
@@ -1646,6 +1818,7 @@ class NightShelter(Skill):
         dim = state_dim(state)
         spawn = memo_for(state).get_spawn(dimension=dim)
         failed_entries: list[tuple[int, int, int]] = []
+        searched_landing = fresh_landing = False
         while True:
             px, py, pz = st["pos"][:3]
             origin = fx, fy, fz = block_cell((px, py, pz))
@@ -1655,7 +1828,11 @@ class NightShelter(Skill):
             plan, snap = _probe_shelter(
                 ex, state, origin, dim=dim, has_pick=has_pick, inv_caps=inv_caps,
                 allow_vertical=not near_spawn, spawn=spawn, failed_entries=failed_entries,
+                fresh_landing=fresh_landing,
             )
+            if fresh_landing:
+                fresh_landing = False
+                yield rec("shelter_landing", pos=list(origin), plan=None if plan is None else plan["mode"])
             if plan is not None and plan["mode"] == "alcove":
                 for cell in plan["dig_cells"]:
                     yield from self._dig_cell(ex, state, cell, snap[cell], collect=_count_cap_blocks(state) < 2, dim=dim)
@@ -1677,19 +1854,33 @@ class NightShelter(Skill):
                     raise Replan(reason or "挖洞避险窗口已结束")
                 state.refresh_inventory(ex.client)
                 continue
-            if plan is not None or not near_spawn:
+            if plan is not None:
+                break
+            if not searched_landing and any(
+                (name := _block_name(snap.get((fx, fy - depth, fz)))) in AIR or name.endswith("_leaves")
+                for depth in range(1, 5)
+            ):
+                searched_landing = True
+                landed = yield from self._relocate_from_canopy(ex, state, st, dim=dim, spawn=spawn)
+                if landed is not None:
+                    st = landed
+                    state.refresh_inventory(ex.client)
+                    failed_entries.clear()
+                    fresh_landing = True
+                    continue
+            if not near_spawn:
                 break
             if len(failed_entries) >= _ENTRY_MOVE_FAILURE_LIMIT:
                 raise self._route_blocked("避难所入口", failed_entries)
 
-            target = _safe_surface_target(ex, state, origin, dim=dim, spawn=spawn)
+            target = None if searched_landing else _safe_surface_target(ex, state, origin, dim=dim, spawn=spawn)
             if target is None:
                 if failed_entries:
                     raise self._route_blocked("避难所入口", failed_entries)
                 raise EnvBlocked(
                     "出生点附近禁止垂直挖坑，且无壁龛或安全横向撤离路线",
                     missing_predicate="safe_night_shelter_site",
-                    searched_volume="四向壁龛及 3–4 格同高地表",
+                    searched_volume="四向壁龛及 " + ("水平 6 格内干地" if searched_landing else "3–4 格同高地表"),
                     wake_on="cell_or_inventory_changed",
                 )
             yield from self._move_to_surface(ex, target, failed_entries=failed_entries)
@@ -1711,7 +1902,7 @@ class NightShelter(Skill):
             raise EnvBlocked(
                 f"当前站位没有通过预检的避难所（脚下 y-1..y-4={column}，有镐={has_pick}，封口块={inv_caps}）",
                 missing_predicate="safe_night_shelter_site",
-                searched_volume="脚下四格及四向壁龛/阶梯/围盒出口",
+                searched_volume="脚下四格及四向壁龛/阶梯/围盒出口" + ("、水平 6 格内干地" if searched_landing else ""),
                 wake_on="cell_or_inventory_changed",
             )
 
