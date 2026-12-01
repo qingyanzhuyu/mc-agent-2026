@@ -1,14 +1,17 @@
 """营地基础存储、三区分级仓库、自动穿甲补给与受控捡尸技能（Sprint 1.3 + Sprint 1.5）。"""
 from __future__ import annotations
 
+import math
 from collections.abc import Mapping, Sequence
+from itertools import islice
 from typing import TYPE_CHECKING, Any, Optional
 
+from ..cardhit import card_hit
 from ..runtime import EnvBlocked, Replan
 from .base import Param, Skill, failure, rec
 from .camp_plan import (
     ARMOR_BY_SLOT as _ARMOR_BY_SLOT, ARMOR_SLOTS, COOKED_FOOD_ORDER, EDIBLE_FOODS as _EDIBLE_FOODS,
-    INTERACT_EYE_REACH, PLANK_ITEMS as _PLANK_ITEMS, STONE_OR_BETTER_SWORDS, SWORD_ORDER,
+    CAMP_CHEST_ACCESS, INTERACT_EYE_REACH, PLANK_ITEMS as _PLANK_ITEMS, STONE_OR_BETTER_SWORDS, SWORD_ORDER,
     adjacent_to_any_chest as _adjacent_to_any_chest, aggregate_container as _aggregate_container,
     armor_equip_slot_for, bag_count as _bag_count, classify_chest_role, compute_deposit_plan,
     compute_withdraw_plan, has_chest_or_materials as _has_chest_or_materials, has_surplus_for_deposit,
@@ -17,9 +20,10 @@ from .camp_plan import (
     sync_camp_memo as _sync_camp_memo,
 )
 from .field import (
-    _drop_name, _observed_block, collect_drops, is_placement_space, place_block, scan_blocks, scan_entities,
+    _drop_name, _grounded, _observed_block, _standable_cell, collect_drops, is_placement_space,
+    place_block, scan_blocks, scan_entities, settle_local_status,
 )
-from .items import AIR, PICKAXE_ORDER, STONE_OR_BETTER_PICKS, bare, is_safe_solid_floor
+from .items import AIR, NAV_FAIL_CODES, PICKAXE_ORDER, PLACEABLE_BLOCKS, STONE_OR_BETTER_PICKS, bare, is_safe_solid_floor
 from .mine_return import is_underground_in_mine, return_to_surface_from_mine
 from .observations import refresh_inventory
 from .recipes import _table_position, craft_recipe
@@ -32,6 +36,8 @@ if TYPE_CHECKING:
     from ..runtime import Executor, State
 
 _CONTAINER_BLOCKS = ("chest", "trapped_chest", "barrel")
+# 已知会卡住箱盖的实心整块；不能把台阶、玻璃等也按不透明整块处理。
+_CHEST_LID_BLOCKERS = frozenset(PLACEABLE_BLOCKS) | {"grass_block", "stone_bricks", "deepslate", "bedrock", "obsidian"}
 _ADJACENT = ((1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (1, -1), (-1, 1), (-1, -1))
 _RING_SHIFTS = ((8, 0), (-8, 0), (0, 8), (0, -8), (8, 8), (-8, 8), (8, -8), (-8, -8))
 _LOG_PLANK_PAIRS = tuple((log, log.removesuffix("_log") + "_planks") for log in ALL_LOG_BLOCKS)
@@ -169,18 +175,78 @@ def _ensure_chest_item(ex: "Executor", state: "State", dim: str):
     if state.count("chest") <= before:
         raise Replan("合成 chest 后背包未确认产出")
 
+def _camp_access_blocked(message: str) -> EnvBlocked:
+    return EnvBlocked(
+        message, missing_predicate=CAMP_CHEST_ACCESS,
+        searched_volume="营地容器、箱盖及周围两格站位", wake_on="cell_or_inventory_changed",
+    )
+
+
+def _check_chest_access(ex: "Executor", chest_pos: tuple[int, int, int]) -> None:
+    name = bare(_observed_block(ex, chest_pos).get("name"))
+    if name and name not in _CONTAINER_BLOCKS:
+        raise _camp_access_blocked(f"营地旧容器 {chest_pos} 已不存在（{name}）")
+    if name in ("chest", "trapped_chest"):
+        x, y, z = chest_pos
+        cover = bare(_observed_block(ex, (x, y + 1, z), force=True).get("name"))
+        if cover in _CHEST_LID_BLOCKERS:
+            card_hit("C-280", "确认营地箱盖被实心整块封住，不寻路或拆封")
+            raise _camp_access_blocked(f"营地箱 {chest_pos} 上方的 {cover} 挡住箱盖")
+
+
+def _chest_approach_cells(ex: "Executor", status: dict, chest_pos: tuple[int, int, int]):
+    x, y, z = chest_pos
+    origin = point3(status.get("pos"))
+    stands = sorted(
+        ((x + dx + 0.5, y + dy, z + dz + 0.5)
+         for dx in range(-2, 3) for dy in range(-2, 3) for dz in range(-2, 3)),
+        key=lambda pos: math.dist(origin, pos),
+    )
+    cache = {}
+    for pos in stands:
+        if (eye_to_block_dist(pos, chest_pos) <= INTERACT_EYE_REACH
+                and _standable_cell(ex, pos)
+                and can_reach_block(ex, pos, chest_pos, reach=INTERACT_EYE_REACH, cache=cache)):
+            yield pos
+
+
 def _open_specific_chest(ex: "Executor", state: "State", chest_pos: tuple[int, int, int]):
     status = state.refresh_status(ex.client, max_age_s=0)
+    _check_chest_access(ex, chest_pos)
     if chest_pos[1] > float((status.get("pos") or state.pos)[1]) + 6.0 and is_underground_in_mine(ex, state):
         yield from return_to_surface_from_mine(ex, state)
         status = state.refresh_status(ex.client, max_age_s=0)
+        _check_chest_access(ex, chest_pos)
     if not can_reach_block(ex, status, chest_pos, reach=INTERACT_EYE_REACH):
-        yield rec("move_to", _bounded_move_to(ex, chest_pos, rng=2, timeout=30.0), pos=list(chest_pos))
-        status = state.refresh_status(ex.client, max_age_s=0)
-        if status.get("ready") is False or status.get("alive") is False:
-            raise Replan("接近营地箱子后状态异常或未就绪")
-    if bare(_observed_block(ex, chest_pos).get("name")) not in _CONTAINER_BLOCKS or not can_reach_block(ex, status, chest_pos, reach=INTERACT_EYE_REACH):
-        raise Replan(f"营地容器 {chest_pos} 不可达或未观测到有效箱子")
+        scope = state.world_scope()
+        for stand in islice(_chest_approach_cells(ex, status, chest_pos), 2):
+            dest = list(stand)
+            card_hit("C-280", "改走有承重、净空与箱体视线的开箱站位")
+            try:
+                receipt = ex.move_to(pos=dest, rng=0.4, retries=0)
+            except Replan as exc:
+                # A movement miss may leave a different usable stance. Safety interruptions must propagate.
+                code, extra = failure(exc)
+                if code not in NAV_FAIL_CODES:
+                    raise
+                yield rec("move_to", pos=dest, error_code=code, error=extra)
+            else:
+                yield rec("move_to", receipt, pos=dest)
+                if receipt.get("interrupted_by") or receipt.get("dimension_changed"):
+                    raise Replan("接近营地箱的移动已中断或切维")
+            status = settle_local_status(ex, state)
+            if state.world_scope() != scope or status.get("ready") is False or status.get("alive") is False:
+                raise Replan("接近营地箱后会话变化或角色未就绪")
+            if not _grounded(ex, status):
+                raise Replan("接近营地箱后未确认安全落地")
+            if can_reach_block(ex, status, chest_pos, reach=INTERACT_EYE_REACH):
+                _check_chest_access(ex, chest_pos)
+                break
+        else:
+            card_hit("C-280", "用尽可开箱站位预算，从当前站位挂起营地操作")
+            raise _camp_access_blocked(f"营地容器 {chest_pos} 没有可达开箱站位")
+    if bare(_observed_block(ex, chest_pos).get("name")) not in _CONTAINER_BLOCKS:
+        raise Replan(f"营地容器 {chest_pos} 所在区块尚未确认加载")
     target = {"pos": list(chest_pos)}
     view = yield from window_view(ex, target)
     if not is_storage_window(view):
@@ -401,13 +467,24 @@ class ManageCampChest(Skill):
         else:
             role_order = [r for r in ("kit", "vault", "bulk") if r in chests_map]
             if len(role_order) >= 2:
+                access_block = None
                 for role in role_order:
-                    cpos, target, view = yield from _open_specific_chest(ex, state, chests_map[role])
+                    try:
+                        cpos, target, view = yield from _open_specific_chest(ex, state, chests_map[role])
+                    except EnvBlocked as exc:
+                        if exc.missing_predicate != CAMP_CHEST_ACCESS:
+                            raise
+                        access_block = exc
+                        continue
+                    if access_block is not None:
+                        card_hit("C-280", "首选营地箱不可用，改从另一个可达仓位取补给")
                     primary_pos = primary_pos or cpos
                     view = yield from _withdraw_from_view(ex, state, target, view, moved)
                     _sync_camp_memo(memo, dim, cpos, stored_items=_aggregate_container(view), role=role)
                     if not needs_camp_withdraw(state):
                         break
+                if access_block is not None and not moved:
+                    raise access_block
             else:
                 chest_pos, target, view = yield from _open_camp_chest(ex, state, dim, allow_create=False, skill_name=self.name)
                 primary_pos = chest_pos

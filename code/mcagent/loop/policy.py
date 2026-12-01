@@ -125,6 +125,7 @@ _STANCE_ENV_PREDICATES = frozenset({
     "safe_scout_route", "reachable_log_route", "safe_placement_site:crafting_table",
     "shelter_pick_durability", "covered_mining_face", "covered_station:crafting_table",
     "covered_station:furnace", "station_ready:furnace",
+    _camp_plan.CAMP_CHEST_ACCESS,
 })
 _ENV_WAKE_ITEMS = {
     "exposed_iron": ("raw_iron", "raw_iron_block", "iron_ingot"),

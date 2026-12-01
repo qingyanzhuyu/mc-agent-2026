@@ -21,6 +21,7 @@ def _reserved_item_counts(state: "State", reservations: Optional["ReservationBoo
     return reserved_item_counts(state, reservations)
 
 INTERACT_EYE_REACH: float = STATION_EYE_REACH
+CAMP_CHEST_ACCESS = "camp_chest_access"
 SWORD_ORDER = ("netherite_sword", "diamond_sword", "iron_sword", "copper_sword", "stone_sword", "golden_sword", "wooden_sword")
 STONE_OR_BETTER_SWORDS = frozenset({"stone_sword", "copper_sword", "iron_sword", "diamond_sword", "netherite_sword"})
 ARMOR_SLOTS = ("helmet", "chestplate", "leggings", "boots")
