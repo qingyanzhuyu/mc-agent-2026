@@ -648,10 +648,25 @@ class BuildSpawnShelter(Skill):
         else:
             return None
 
+        # Only re-read planned cuts that intersect the rotated shell. A wall
+        # finished during an earlier attempt can look like a terrain bump.
+        structural_cells = set(bp["wall_cells"]).union(bp["roof_cells"])
+        skip_cells = [probe_cell]
+        for cell in (*site["foliage_cells"], *site["trim_cells"]):
+            if cell not in structural_cells:
+                continue
+            name = bare(read(cell).get("name"))
+            if not name:
+                raise Replan(f"整地前未能确认避难所结构格 {cell}")
+            if name in _BLAST_BLOCKS:
+                skip_cells.append(cell)
+        if len(skip_cells) > 1:
+            card_hit("C-271", "新建整地保留本蓝图已核验的防爆结构格")
+
         # 用已验证的方案整平；实际挖/放动作仍逐格复核。
         yield from level_shelter_footprint(
             ex, state, center, memo=memo, dim=dim, clear_fn=clear, place_fn=place,
-            site_eval=site, skip_cells=(probe_cell,),
+            site_eval=site, skip_cells=skip_cells,
         )
         placed = 1
         # 再清室内净空（保证中心与箱顶均为 AIR），随后砌墙封顶

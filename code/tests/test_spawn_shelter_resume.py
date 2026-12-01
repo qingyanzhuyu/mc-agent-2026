@@ -9,9 +9,81 @@ from mcagent.runtime import EnvBlocked, Replan
 from mcagent.skills.night_shelter import NightShelter
 from mcagent.skills.shelter_site import select_shelter_site
 from mcagent.skills.spawn_shelter import BuildSpawnShelter
-from mcagent.skills.testing import drive
+from mcagent.skills.testing import GridWorld, drive
 from mcagent.skills.world_memo import memo_for
 from tests.test_shelter_site_fast_scan import _floor, _ShelterRouteWorld
+from tests.test_spawn_shelter_exit import _ExitWorld
+
+
+class Tier1StructuralRetryTests(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(patch("mcagent.loop.starter_skills.PROTECTED_ZONES", new=[]))
+
+    def test_new_build_keeps_partial_wall_and_trims_actual_terrain(self):
+        wall = {(0, 64, 2): "cobblestone", (1, 64, 2): "cobbled_deepslate"}
+        interior_bump = (0, 64, -1)
+        wall_bump = (-2, 64, 1)
+        world = GridWorld(
+            blocks=_floor(0) | wall | {interior_bump: "cobblestone", wall_bump: "stone"},
+            items={"cobblestone": 64},
+        )
+        ex, state = world.session()
+        skill = BuildSpawnShelter()
+        steps = drive(skill, ex, state)
+
+        edits = {(action, tuple(args["pos"])) for action, args in world.calls if action in ("dig", "place")}
+        for cell, material in wall.items():
+            self.assertNotIn(("dig", cell), edits)
+            self.assertNotIn(("place", cell), edits)
+            self.assertEqual(world.blocks[cell], material)
+        self.assertIn(("dig", interior_bump), edits)
+        self.assertNotIn(interior_bump, world.blocks)
+        self.assertIn(("dig", wall_bump), edits)
+        self.assertEqual(world.blocks[wall_bump], "cobblestone")
+
+        # The old south threshold is a wall in the east-facing blueprint.
+        exit_check = next(step for step in steps if step["op"] == "shelter_exit_verified")
+        self.assertEqual(exit_check["door"], [2, 64, 0])
+        self.assertEqual(exit_check["end"], [3.5, 64, 0.5])
+        self.assertEqual(skill.verify_done(state), "")
+
+    def test_earthwork_checks_wall_edits_again_after_the_trial(self):
+        changed_trim = (2, 64, 1)
+        changed_foliage = (2, 64, 2)
+        world = GridWorld(
+            blocks=_floor(0) | {changed_trim: "cobblestone", changed_foliage: "short_grass"},
+            items={"cobblestone": 64},
+        )
+        ex, state = world.session()
+        skill = BuildSpawnShelter()
+        self.assertFalse(skill.step(ex, state))
+        self.assertEqual(skill.last["op"], "place")
+        world.blocks.update({changed_trim: "stone", changed_foliage: "blackstone"})
+        drive(skill, ex, state)
+
+        edits = {(action, tuple(args["pos"])) for action, args in world.calls if action in ("dig", "place")}
+        self.assertIn(("dig", changed_trim), edits)
+        self.assertEqual(world.blocks[changed_trim], "cobblestone")
+        self.assertNotIn(("dig", changed_foliage), edits)
+        self.assertNotIn(("place", changed_foliage), edits)
+        self.assertEqual(world.blocks[changed_foliage], "blackstone")
+        self.assertEqual(skill.verify_done(state), "")
+
+    def test_new_wall_across_temporary_bypass_is_not_dug_to_install_door(self):
+        bypass_threshold = (2, 64, 0)
+        world = _ExitWorld(door=True, obstacles={bypass_threshold: "short_grass"})
+        ex, state = world.session()
+        skill = BuildSpawnShelter()
+        self.assertFalse(skill.step(ex, state))
+        self.assertEqual(skill.last["op"], "place")
+        world.blocks[bypass_threshold] = "cobblestone"
+
+        with self.assertRaises(Replan):
+            drive(skill, ex, state)
+        self.assertNotIn(("dig", {"pos": list(bypass_threshold)}), world.calls)
+        self.assertEqual(world.blocks[bypass_threshold], "cobblestone")
+        self.assertIsNone(world.door)
+        self.assertIsNone(memo_for(state).get_camp(dimension="overworld"))
 
 
 class Tier1SiteSearchPauseTests(unittest.TestCase):

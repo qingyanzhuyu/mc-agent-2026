@@ -375,7 +375,7 @@ def level_shelter_footprint(
     site_eval: Optional[Mapping[str, Any]] = None,
     skip_cells: Sequence[Cell] = (),
 ) -> Generator[dict, None, dict[str, int]]:
-    """对已选定的 5×5 避难所地基执行轻量整平：清草/花/低叶、削平 1 格凸起、垫平 1 格低洼。"""
+    """清除覆盖物、削平凸起并垫平低洼；不触碰上层通过 skip_cells 指定的格子。"""
     ev = site_eval if isinstance(site_eval, Mapping) else evaluate_shelter_site(ex, center[0], center[1], center[2], radius=2)
     if ev is None:
         return {"trimmed": 0, "padded": 0, "cleared": 0}
