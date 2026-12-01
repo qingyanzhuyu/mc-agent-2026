@@ -172,13 +172,13 @@ class RichGridWorld(GridWorld):
             self.items["stick"] -= 2
             self.items["wooden_pickaxe"] = self.items.get("wooden_pickaxe", 0) + 1
             return {"crafted": item, "gained": 1, "used_table": True}
-        if item == "stone_pickaxe":
+        if item in ("stone_pickaxe", "stone_axe"):
             if self.items.get("cobblestone", 0) < 3 or self.items.get("stick", 0) < 2:
                 raise ApiError("missing_ingredients", "need 3 cobble + 2 sticks")
             self.items["cobblestone"] -= 3
             self.items["stick"] -= 2
-            self.items["stone_pickaxe"] = self.items.get("stone_pickaxe", 0) + 1
-            if "minecraft:story/upgrade_tools" not in self.completed_advancements:
+            self.items[item] = self.items.get(item, 0) + 1
+            if item == "stone_pickaxe" and "minecraft:story/upgrade_tools" not in self.completed_advancements:
                 self.completed_advancements.append("minecraft:story/upgrade_tools")
             return {"crafted": item, "gained": 1, "used_table": True}
         if item == "stone_sword":

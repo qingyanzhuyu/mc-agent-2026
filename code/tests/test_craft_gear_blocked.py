@@ -18,7 +18,7 @@ class CraftGearBlockedTests(unittest.TestCase):
     def test_menu_gate_matches_startable_items(self):
         cases = (
             ({"cobblestone": 83, "stick": 1}, {"stone_sword", "furnace"}),
-            ({"cobblestone": 3, "stick": 2}, {"stone_pickaxe", "stone_sword"}),
+            ({"cobblestone": 3, "stick": 2}, {"stone_pickaxe", "stone_axe", "stone_sword"}),
             ({"oak_planks": 2}, {"stick"}),
             ({"cobblestone": 8, "furnace": 0}, {"furnace"}),
             ({"bamboo": 2}, {"stick"}),

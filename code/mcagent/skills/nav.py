@@ -13,6 +13,7 @@ probe 用 `for rec in ...` 收集证据。它们不进注册表，模型选不�
 from __future__ import annotations
 
 import math
+from collections.abc import Mapping
 from typing import TYPE_CHECKING, Callable, Generator, Iterator, Optional, Sequence
 
 from ..client import ApiError
@@ -22,20 +23,22 @@ from .base import failure, rec
 from .furnace_lease import has_active_furnace_lease
 from .items import (
     AIR,
+    AXE_ORDER,
     NAV_FAIL_CODES,
     PASSABLE_COVER,
+    PICKAXE_ORDER,
     PLACEABLE_BLOCKS,
     bare,
-    best_pickaxe,
     block_name,
     is_clear_space,
     is_safe_solid_floor,
     pick_placeable,
     total_placeable,
 )
-from .mining import SOLID_SUPPORT
+from .mining import SOLID_SUPPORT, MiningToolUnavailable
+from .ore_ledger import DIAMOND_OR_BETTER_PICK_ORDER, required_picks_for_ore
 from .sightline import block_cell, eye_to_block_dist
-from .voxel_cache import voxel_cache_for
+from .voxel_cache import get_block_snapshot, voxel_cache_for
 
 if TYPE_CHECKING:
     from ..runtime import Executor, State
@@ -318,11 +321,11 @@ def _is_protected(protected_fn: Optional[Callable[[Pos], bool]], pos: Pos) -> bo
         return False
 
 
-def _read_block(ex: "Executor", pos: Pos) -> Optional[dict]:
+def _read_block(ex: "Executor", pos: Pos, *, force: bool = False) -> Optional[dict]:
     """读取指定位置方块属性；若区块未加载则安全返回 None，遇到参数等错误照常抛出。"""
     p = list(pos) if isinstance(pos, (list, tuple)) else pos
     try:
-        res = ex.client.get_block(p)
+        res = get_block_snapshot(ex.client, p, force=force)
     except ApiError as e:
         if e.code in ("not_loaded", "not_ready"):
             return None
@@ -343,12 +346,20 @@ def _order_directions(start_pos: Sequence[float], dest: Optional[Pos]) -> list[t
     return list(_CARDINAL_DIRS)
 
 
+def is_resource_wood(name: str) -> bool:
+    return name.endswith(("_log", "_wood", "crimson_stem", "warped_stem", "crimson_hyphae", "warped_hyphae"))
+
+
+def _is_axe_block(name: str) -> bool:
+    return is_resource_wood(name) or name == "crafting_table" or name.endswith("_planks")
+
+
 def _is_forbidden_breach_name(name: str) -> bool:
     if not name:
         return True
     if name in _FORBIDDEN_BREACH_BLOCKS:
         return True
-    if name.endswith("_ore") or name == "ore":
+    if name.endswith("_ore") or name == "ore" or required_picks_for_ore(name):
         return True
     if name.endswith("_shulker_box") or name == "shulker_box":
         return True
@@ -370,7 +381,7 @@ def _is_soft_breach_name(name: str) -> bool:
     return name in AIR or name in _SOFT_BREACH_BLOCKS or _is_soft_cover(name)
 
 
-def _can_breach_block(blk: Optional[dict], has_pick: bool) -> bool:
+def _can_breach_block(blk: Optional[dict], has_pick: bool, has_axe: bool) -> bool:
     if blk is None or blk.get("diggable") is False:
         return False
     name = bare(blk.get("name", "")).strip()
@@ -378,7 +389,7 @@ def _can_breach_block(blk: Optional[dict], has_pick: bool) -> bool:
         return False
     if _is_soft_breach_name(name):
         return True
-    return has_pick
+    return has_pick or (has_axe and _is_axe_block(name))
 
 
 def _is_preemption(e: BaseException) -> bool:
@@ -432,20 +443,110 @@ def _invalidate_voxel(state: "State", pos: Pos) -> None:
     voxel_cache_for(state).invalidate(pos, dimension=str((state.st or {}).get("dimension") or "overworld"))
 
 
-def breach_1x2(ex: "Executor", state: "State", blocks: Sequence[Pos]) -> Iterator[dict]:
-    """换上最好的镐，按顺序挖开 `blocks`（通常是挡路的上、下两格）。已是空气的格跳过。"""
-    if any(has_active_furnace_lease(state, pos) for pos in blocks):
-        raise Replan("破障路径包含活跃熔炉租约")
-    state.refresh_inventory(ex.client)
-    pick = best_pickaxe(state)
-    if pick:
-        yield rec("equip", ex.equip(pick, "hand"), item=pick)
+def _usable_stack(stack: Mapping) -> bool:
+    durability = stack.get("durability")
+    return (stack.get("count", 1) > 0 and
+            (durability is None or (
+                isinstance(durability, (list, tuple)) and len(durability) == 2
+                and type(durability[0]) is int and durability[0] > 0)))
+
+
+def _best_dig_tool(inv: dict, order: tuple[str, ...]) -> str:
+    usable = {bare(stack.get("name")) for stack in inv.get("items") or ()
+              if isinstance(stack, Mapping) and _usable_stack(stack)}
+    return next((item for item in order if item in usable), "")
+
+
+def _held_tool_name(held: object) -> str:
+    if isinstance(held, Mapping):
+        return bare(held.get("name")) if _usable_stack(held) else ""
+    return bare(held) if isinstance(held, str) else ""
+
+
+def _prepare_dig_tool(
+    ex: "Executor", state: "State", order: tuple[str, ...], *,
+    last_equipped: str = "", required: bool = False,
+) -> Generator[dict, None, tuple[str, bool]]:
+    inv = state.refresh_inventory(ex.client)
+    tool = _best_dig_tool(inv, order)
+    if not tool:
+        if required:
+            raise MiningToolUnavailable("挖掘前缺所需等级的可用镐")
+        return last_equipped, False
+    held = (_held_tool_name(inv["held"]) if "held" in inv
+            else last_equipped or _held_tool_name(state.st.get("held")))
+    if held == tool:
+        return last_equipped, False
+    try:
+        result = ex.equip(tool, "hand")
+    except Replan as exc:
+        code, _ = failure(exc)
+        if not required or code != "missing_item":
+            raise
+        yield rec("equip", item=tool, error_code=code)
+        raise MiningToolUnavailable(f"装备前失去可用的 {tool}") from exc
+    yield rec("equip", result, item=tool)
+    inv = state.refresh_inventory(ex.client)
+    held = _held_tool_name(inv.get("held", result.get("held", result.get("equipped"))))
+    if held != tool or not _best_dig_tool(inv, (tool,)):
+        if required:
+            raise MiningToolUnavailable(f"挖掘前未能确认手持可用的 {tool}")
+        raise Replan(f"挖掘前未能确认手持可用的 {tool}")
+    return tool, True
+
+
+def prepare_wood_axe(ex: "Executor", state: "State") -> Iterator[dict]:
+    """Equip the best usable axe if one is available; wood is hand-diggable."""
+    yield from _prepare_dig_tool(ex, state, AXE_ORDER)
+
+
+def _breach_blocks(
+    ex: "Executor", state: "State", blocks: Sequence[Pos], *,
+    automatic: bool = False, protected_fn: Optional[Callable[[Pos], bool]] = None,
+) -> Iterator[dict]:
+    def protected(pos: Pos) -> bool:
+        return has_active_furnace_lease(state, pos) or (automatic and _is_protected(protected_fn, pos))
+
+    if any(protected(pos) for pos in blocks):
+        raise NavRouteBlocked("破障路径包含保护格或活跃熔炉租约")
+    last_equipped = ""
     for pos in blocks:
-        name = block_name(ex, pos)
-        if name and name not in AIR:
-            res = ex.dig(pos)
-            _invalidate_voxel(state, pos)
-            yield rec("dig", res, pos=pos)
+        blk = _read_block(ex, pos, force=True) or {}
+        name = bare(blk.get("name")).strip()
+        if name in AIR:
+            continue
+        if not name or blk.get("diggable") is False or (automatic and _is_forbidden_breach_name(name)):
+            raise NavRouteBlocked(f"破障格 {pos} 未确认可挖")
+        wood = _is_axe_block(name)
+        needs_pick = not (wood or _is_soft_breach_name(name))
+        equipped = False
+        if needs_pick:
+            picks = (DIAMOND_OR_BETTER_PICK_ORDER if name in ("obsidian", "crying_obsidian")
+                     else required_picks_for_ore(name) or PICKAXE_ORDER)
+            last_equipped, equipped = yield from _prepare_dig_tool(
+                ex, state, picks, last_equipped=last_equipped, required=True,
+            )
+        elif wood:
+            last_equipped, equipped = yield from _prepare_dig_tool(ex, state, AXE_ORDER, last_equipped=last_equipped)
+        if equipped:
+            blk = _read_block(ex, pos, force=True) or {}
+            current = bare(blk.get("name")).strip()
+            if current in AIR:
+                continue
+            if current != name or blk.get("diggable") is False:
+                raise NavRouteBlocked(f"装备工具后破障格 {pos} 已变化")
+        if protected(pos):
+            raise NavRouteBlocked(f"破障格 {pos} 已受保护")
+        if needs_pick and blk.get("harvest_tool_ok") is False:
+            raise MiningToolUnavailable(f"手持镐无法采掘 {name}")
+        res = ex.dig(pos)
+        _invalidate_voxel(state, pos)
+        yield rec("dig", res, pos=pos)
+
+
+def breach_1x2(ex: "Executor", state: "State", blocks: Sequence[Pos]) -> Iterator[dict]:
+    """Dig explicit cells in order; recheck the best usable tool before every hard cut."""
+    yield from _breach_blocks(ex, state, blocks)
 
 
 def sneak_bridge(ex: "Executor", state: "State", blocks: Sequence[Pos],
@@ -602,8 +703,9 @@ def recover_move(
             break
 
     # Step 4 (tactic b): breach_1x2 破拆挡路障碍
-    state.refresh_inventory(ex.client)
-    has_pick = best_pickaxe(state) is not None
+    inv = state.refresh_inventory(ex.client)
+    has_pick = bool(_best_dig_tool(inv, PICKAXE_ORDER))
+    has_axe = bool(_best_dig_tool(inv, AXE_ORDER))
 
     for dx, dz in dirs:
         nx, nz = fx + dx, fz + dz
@@ -626,12 +728,12 @@ def recover_move(
         blocks = [[nx, fy + 1, nz], [nx, fy, nz]]
         if any(_is_protected(protected_fn, pos) or has_active_furnace_lease(state, pos) for pos in blocks):
             continue
-        if not (_can_breach_block(b_top, has_pick) and _can_breach_block(b_bot, has_pick)):
+        if not (_can_breach_block(b_top, has_pick, has_axe) and _can_breach_block(b_bot, has_pick, has_axe)):
             continue
 
         breach_failed = False
         try:
-            yield from breach_1x2(ex, state, blocks)
+            yield from _breach_blocks(ex, state, blocks, automatic=True, protected_fn=protected_fn)
         except Replan as e:
             if _is_preemption(e):
                 raise

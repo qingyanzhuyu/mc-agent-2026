@@ -33,6 +33,8 @@ from mcagent.skills.items import (
     is_clear_space,
     is_safe_solid_floor,
 )
+from mcagent.skills.mining import MiningToolUnavailable
+from mcagent.skills.nav import breach_1x2
 from mcagent.skills.testing import CountingExecutor, GridWorld, drive
 
 try:
@@ -541,6 +543,106 @@ class NavRecoveryAdjacentStepTests(unittest.TestCase):
 
 @unittest.skipIf(recover_move is None, "mcagent.skills.nav.recover_move 尚未实现")
 class NavRecoveryBreachTests(unittest.TestCase):
+    def test_explicit_breach_equips_best_usable_tools_for_mixed_blocks(self):
+        class ToolWorld(RecoveryGridWorld):
+            def inventory(self, timeout=10):
+                inv = super().inventory(timeout)
+                for stack in inv["items"]:
+                    if stack["name"] in ("netherite_pickaxe", "diamond_axe"):
+                        stack["durability"] = [0, 100]
+                return {**inv, "held": self.st.get("held")}
+
+            def equip(self, item, slot="hand", *, stop_on=None):
+                result = super().equip(item, slot, stop_on=stop_on)
+                self.st["held"] = {"name": item}
+                return result
+
+        names = ("stone", "oak_log", "deepslate_diamond_ore", "birch_planks", "crafting_table")
+        cells = [(1, y, 0) for y in range(65, 60, -1)]
+        world = ToolWorld(
+            blocks=dict(zip(cells, names)),
+            items={"netherite_pickaxe": 1, "diamond_pickaxe": 1, "wooden_pickaxe": 1,
+                   "diamond_axe": 1, "iron_axe": 1, "wooden_axe": 1},
+        )
+        ex, state = world.session()
+        steps = drive(breach_1x2(ex, state, cells), ex)
+        self.assertEqual(ex.acts, ["equip", "dig", "equip", "dig", "equip", "dig", "equip", "dig", "dig"])
+        self.assertEqual([step["item"] for step in steps if step["op"] == "equip"],
+                         ["diamond_pickaxe", "iron_axe", "diamond_pickaxe", "iron_axe"])
+        self.assertEqual([step["pos"] for step in steps if step["op"] == "dig"], cells)
+        self.assertEqual(world.blocks, {})
+
+    def test_explicit_breach_refuses_rock_without_usable_pick_or_ore_with_wrong_tier(self):
+        for rock, items in (
+            ("stone", {"iron_axe": 1}),
+            ("iron_ore", {}),
+            ("iron_ore", {"wooden_pickaxe": 1, "golden_pickaxe": 1}),
+            ("deepslate_diamond_ore", {"stone_pickaxe": 1}),
+        ):
+            with self.subTest(rock=rock, items=items):
+                cell = (1, 65, 0)
+                world = RecoveryGridWorld(blocks={cell: rock}, items=items)
+                ex, state = world.session()
+                with self.assertRaises(MiningToolUnavailable):
+                    drive(breach_1x2(ex, state, [cell]), ex)
+                self.assertEqual(ex.acts, [])
+                self.assertEqual(world.blocks, {cell: rock})
+
+    def test_explicit_breach_refreshes_inventory_after_a_pick_breaks(self):
+        class BreaksPickWorld(RecoveryGridWorld):
+            def dig(self, pos, collect=True, *, stop_on=None):
+                result = super().dig(pos, collect=collect, stop_on=stop_on)
+                self.items.pop("iron_pickaxe", None)
+                return result
+
+        top, bottom = (1, 65, 0), (1, 64, 0)
+        for spare in ({}, {"stone_pickaxe": 1}):
+            with self.subTest(spare=spare):
+                world = BreaksPickWorld(
+                    blocks={top: "stone", bottom: "iron_ore"},
+                    items={"iron_pickaxe": 1, **spare},
+                )
+                world.st["held"] = {"name": "iron_pickaxe"}  # May still report the broken pick.
+                ex, state = world.session()
+                if spare:
+                    steps = drive(breach_1x2(ex, state, [top, bottom]), ex)
+                    self.assertEqual(ex.acts, ["dig", "equip", "dig"])
+                    self.assertEqual(steps[1]["item"], "stone_pickaxe")
+                    self.assertEqual(world.blocks, {})
+                else:
+                    with self.assertRaises(MiningToolUnavailable):
+                        drive(breach_1x2(ex, state, [top, bottom]), ex)
+                    self.assertEqual(ex.acts, ["dig"])
+                    self.assertEqual(world.blocks, {bottom: "iron_ore"})
+
+    def test_recover_move_can_use_an_axe_without_a_pick(self):
+        world = RecoveryGridWorld(
+            blocks={(0, 63, 0): "dirt", (1, 63, 0): "dirt", (1, 64, 0): "oak_planks", (1, 65, 0): "dirt"},
+            items={"wooden_axe": 1, "iron_axe": 1},
+        )
+        ex, state = world.session()
+        steps = drive(recover_move(ex, state, dest=(5, 64, 0)), ex)
+        self.assertEqual([step["op"] for step in steps], ["dig", "equip", "dig", "move_to_recover"])
+        self.assertEqual(steps[1]["item"], "iron_axe")
+        self.assertEqual(world.st["pos"], [1.5, 64.0, 0.5])
+
+    def test_recover_move_does_not_dig_workstation_that_replaces_stone_during_equip(self):
+        class ReplacedBlockWorld(RecoveryGridWorld):
+            def equip(self, item, slot="hand", *, stop_on=None):
+                result = super().equip(item, slot, stop_on=stop_on)
+                self.blocks[(1, 65, 0)] = "crafting_table"
+                return result
+
+        world = ReplacedBlockWorld(
+            blocks={(0, 63, 0): "stone", (1, 63, 0): "stone", (1, 64, 0): "stone", (1, 65, 0): "stone"},
+            items={"iron_pickaxe": 1, "iron_axe": 1},
+        )
+        ex, state = world.session()
+        steps = drive(recover_move(ex, state, dest=(5, 64, 0)), ex)
+        self.assertIn("breach_recover", [step["op"] for step in steps])
+        self.assertEqual(ex.acts, ["equip"])
+        self.assertEqual(world.blocks[(1, 65, 0)], "crafting_table")
+
     def test_breach_soft_wall_without_pickaxe(self):
         # 无镐挖开泥土挡路墙
         world = RecoveryGridWorld(
@@ -629,7 +731,7 @@ class NavRecoveryBreachTests(unittest.TestCase):
                         (1, 64, 0): forbidden,
                         (1, 65, 0): forbidden,
                     },
-                    items={"diamond_pickaxe": 1},
+                    items={"diamond_pickaxe": 1, "iron_axe": 1},
                 )
                 ex, state = world.session()
                 steps = drive(recover_move(ex, state, dest=(5, 64, 0)), ex)

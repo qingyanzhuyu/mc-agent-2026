@@ -65,6 +65,8 @@ class ScoutRecoveryTests(unittest.TestCase):
 
     def test_repeated_roofed_pit_landing_suspends_scout_until_conditions_change(self):
         world = _pit_world()
+        # 建材顶板不在应急徒手开阶白名单；获取镐才能恢复这条路线。
+        world.blocks[0, 49, 0] = "stone_bricks"
         ex, state = world.session()
         scout = make("scout_island")
         planner = RulePlanner({"scout_island": type(scout)}, ledger=())

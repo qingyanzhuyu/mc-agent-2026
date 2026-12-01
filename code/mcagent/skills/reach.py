@@ -14,7 +14,8 @@ from ..client import ApiError
 from ..runtime import Replan
 from . import nav
 from .base import failure, rec
-from .items import AIR, NAV_FAIL_CODES, PASSABLE_COVER, PICKAXE_ORDER, bare
+from .items import AIR, AXE_ORDER, NAV_FAIL_CODES, PASSABLE_COVER, PICKAXE_ORDER, bare
+from .mining import MiningToolUnavailable
 from .sightline import (
     DIG_EYE_REACH, block_cell, block_center, can_reach_block, can_see_block,
     eye_pos, eye_to_block_dist, feet_pos, voxel_line_cells,
@@ -66,9 +67,11 @@ def _is_protected(protected_fn: Optional[Callable[[list[int]], bool]], cell: Seq
         return False
 
 
-def _read_cached_block(client: Any, cache: Any, pos: Sequence[int], *, dimension: str) -> Optional[dict]:
+def _read_cached_block(
+    client: Any, cache: Any, pos: Sequence[int], *, dimension: str, force: bool = False,
+) -> Optional[dict]:
     try:
-        blk = cache.get_block(client, list(pos), dimension=dimension)
+        blk = cache.get_block(client, list(pos), dimension=dimension, force=force)
     except ApiError as exc:
         if exc.code in ("not_loaded", "not_ready"):
             return None
@@ -83,18 +86,10 @@ def _is_dry(st: Mapping[str, Any]) -> bool:
     )
 
 
-def _holding_pickaxe(ex: "Executor", state: "State", st: Mapping[str, Any]) -> bool:
-    def _held_name(src: Any) -> str:
-        held = src.get("held") if isinstance(src, Mapping) else None
-        if isinstance(held, Mapping):
-            return bare(held.get("name")).strip()
-        return bare(held).strip() if isinstance(held, str) else ""
-    return _held_name(st) in PICKAXE_ORDER or _held_name(state.refresh_inventory(ex.client)) in PICKAXE_ORDER
-
-
 def _can_clear_block(
-    ex: "Executor", state: "State", st: Mapping[str, Any], cache: Any, cell: tuple[int, int, int],
-    blk: dict, *, reach: float, dimension: str, protected_fn: Optional[Callable[[list[int]], bool]],
+    ex: "Executor", st: Mapping[str, Any], cache: Any, cell: tuple[int, int, int],
+    blk: dict, name: str, *, reach: float, dimension: str, protected_fn: Optional[Callable[[list[int]], bool]],
+    soft_only: bool,
 ) -> bool:
     if eye_to_block_dist(st, cell) > reach or _is_protected(protected_fn, cell):
         return False
@@ -102,7 +97,6 @@ def _can_clear_block(
     cx, cy, cz = cell
     if (cx == math.floor(fx) and cz == math.floor(fz) and cy < fy) or blk.get("diggable") is False:
         return False
-    name = bare(blk.get("name")).strip()
     if not name or name in _FORBIDDEN_LOS_BLOCKS or name in ("bed", "shulker_box") or name.endswith(("_bed", "_shulker_box")):
         return False
     above = _read_cached_block(ex.client, cache, (cx, cy + 1, cz), dimension=dimension)
@@ -110,7 +104,7 @@ def _can_clear_block(
         return False
     if name in _SOFT_CLEAR_BLOCKS or (name.endswith("_leaves") and len(name) > len("_leaves")):
         return True
-    return name in _STONE_CLEAR_BLOCKS and _holding_pickaxe(ex, state, st)
+    return not soft_only and (name in _STONE_CLEAR_BLOCKS or nav._is_axe_block(name))
 
 
 def select_column_base(
@@ -160,16 +154,18 @@ def settle_dry_landing(
 def clear_line_of_sight(
     ex: "Executor", state: "State", target_pos: Pos,
     *, max_clear: int = 2, reach: float = DIG_EYE_REACH, protected_fn: Optional[Callable[[list[int]], bool]] = None,
+    soft_only: bool = False,
 ) -> Generator[dict, None, bool]:
-    """清理眼睛到 `target_pos` 中心连线上最多 `max_clear` 个安全遮挡格，返回最终是否可见。"""
+    """Clear safe blockers along the target ray; soft-only callers leave all hard blockers intact."""
     target = block_cell(target_pos)
     st = state.refresh_status(ex.client, max_age_s=0)
     if can_see_block(ex, st, target, face_fallback=True):
         return True
     cache = voxel_cache_for(state)
+    last_equipped = ""
     for _ in range(max(0, int(max_clear))):
         dim = _dim_of(st)
-        blocker: Optional[tuple[tuple[int, int, int], dict]] = None
+        blocker: Optional[tuple[int, int, int]] = None
         for cell in voxel_line_cells(eye_pos(st), block_center(target)):
             if cell == target:
                 break
@@ -178,12 +174,41 @@ def clear_line_of_sight(
             if not name:
                 return False
             if name not in AIR:
-                blocker = (cell, blk)
+                blocker = cell
                 break
         if blocker is None:
             break
-        cell, blk = blocker
-        if not _can_clear_block(ex, state, st, cache, cell, blk, reach=reach, dimension=dim, protected_fn=protected_fn):
+        cell = blocker
+        blk = _read_cached_block(ex.client, cache, cell, dimension=dim, force=True) or {}
+        name = bare(blk.get("name")).strip()
+        if not _can_clear_block(
+            ex, st, cache, cell, blk, name, reach=reach, dimension=dim, protected_fn=protected_fn, soft_only=soft_only,
+        ):
+            return False
+        # A nearer log is a resource, not cover to discard while trying to reach another log.
+        if nav.is_resource_wood(name):
+            target_block = _read_cached_block(ex.client, cache, target, dimension=dim, force=True) or {}
+            target_name = bare(target_block.get("name")).strip()
+            if not target_name or nav.is_resource_wood(target_name):
+                return False
+        needs_pick = name in _STONE_CLEAR_BLOCKS
+        equipped = False
+        if needs_pick:
+            try:
+                last_equipped, equipped = yield from nav._prepare_dig_tool(
+                    ex, state, PICKAXE_ORDER, last_equipped=last_equipped, required=True,
+                )
+            except MiningToolUnavailable:
+                return False
+        elif nav._is_axe_block(name):
+            last_equipped, equipped = yield from nav._prepare_dig_tool(ex, state, AXE_ORDER, last_equipped=last_equipped)
+        if equipped:
+            blk = _read_cached_block(ex.client, cache, cell, dimension=dim, force=True) or {}
+            if bare(blk.get("name")).strip() != name or not _can_clear_block(
+                ex, st, cache, cell, blk, name, reach=reach, dimension=dim, protected_fn=protected_fn, soft_only=soft_only,
+            ):
+                return False
+        if needs_pick and blk.get("harvest_tool_ok") is False:
             return False
         try:
             res = ex.dig(list(cell))

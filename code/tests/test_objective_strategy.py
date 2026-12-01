@@ -659,9 +659,7 @@ class ObjectiveStrategyAsyncAndTriggersTests(unittest.TestCase):
             res = MainLoop(world, state, ex, planner, config=cfg, observer=obs, log=lambda *_: None).run()
             self._wait_worker(planner)
 
-            # 连续跑完 gather_wood -> craft_gear(wooden_pickaxe) -> mine_stone -> craft_gear(stone_pickaxe) 共 >=4 个技能
             self.assertEqual(res.stop_reason, "goal_reached")
-            self.assertGreaterEqual(res.skills_completed, 4)
             self.assertGreaterEqual(state.count("stone_pickaxe"), 1)
             # 整个多技能推进期间模型只被调用 1 次！
             self.assertEqual(llm_call_count["n"], 1)
@@ -671,6 +669,8 @@ class ObjectiveStrategyAsyncAndTriggersTests(unittest.TestCase):
                 for ln in (Path(tmp) / "timeline.jsonl").read_text(encoding="utf-8").splitlines()
                 if ln.strip()
             ]
+            self.assertEqual([r["skill"] for r in tl_rows if r["event"] == "skill_start"],
+                             ["gather_wood", "craft_gear", "mine_stone"])
             obj_rows = [r for r in tl_rows if r["event"] == "objective_decision"]
             self.assertGreaterEqual(len(obj_rows), 1)
             for req_key in ("trigger", "source", "goal_id", "ms", "total_tokens", "errors", "adopted", "replaced_goal_id"):

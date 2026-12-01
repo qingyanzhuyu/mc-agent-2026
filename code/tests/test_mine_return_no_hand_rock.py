@@ -1,7 +1,9 @@
 """Offline regressions for lost tools and misleading surface heights on mine return."""
 import unittest
+from unittest.mock import patch
 
-from mcagent.runtime import EnvBlocked
+from mcagent.client import ApiError
+from mcagent.runtime import EnvBlocked, Replan
 from mcagent.skills import mine_return
 from mcagent.skills.testing import drive
 from mcagent.skills.world_memo import memo_for
@@ -14,6 +16,7 @@ class _ReturnWorld(RichGridWorld):
         self.held = held
         self.break_pick = break_pick
         self.dug_with = []
+        self.hand_rock = []
 
     def inventory(self, timeout=10):
         inv = super().inventory(timeout)
@@ -26,6 +29,8 @@ class _ReturnWorld(RichGridWorld):
         return result
 
     def dig(self, pos, collect=True, *, stop_on=None):
+        if self.blocks.get(tuple(pos)) == "stone" and self.held not in ("wooden_pickaxe", "stone_pickaxe"):
+            self.hand_rock.append(tuple(pos))
         self.dug_with.append((self.blocks.get(tuple(pos)), self.held))
         result = super().dig(pos, collect, stop_on=stop_on)
         if self.break_pick:
@@ -61,6 +66,7 @@ class MineReturnNoHandRockTests(unittest.TestCase):
         for pick, items in (
             ("stone_pickaxe", {"oak_log": 2, "cobblestone": 3}),
             ("wooden_pickaxe", {"oak_log": 3}),
+            ("stone_pickaxe", {"crafting_table": 1, "stick": 2, "cobblestone": 3}),
         ):
             with self.subTest(pick=pick):
                 world = _ReturnWorld(_step_blocks("stone"), items)
@@ -77,15 +83,73 @@ class MineReturnNoHandRockTests(unittest.TestCase):
         self.assertEqual(world.dug_with, [("stone", "stone_pickaxe")] * 3)
         self.assertNotIn("place", ex.acts)
 
-    def test_no_pick_or_wood_blocks_hard_steps_without_a_dig(self):
-        for material in ("stone", "cobblestone", "deepslate", "andesite", "diorite", "granite", "copper_ore", "oak_leaves"):
-            with self.subTest(material=material):
-                blocks = {**_step_blocks(material), (0, 62, 0): "stone"}
-                world = _ReturnWorld(blocks, {"cobblestone": 3}, held="cobblestone")
-                ex, state = world.session()
-                with self.assertRaisesRegex(EnvBlocked, "失镐.*无.*木料.*不可.*凿石"):
-                    drive(mine_return.return_to_surface_from_mine(ex, state), ex, state)
-                self.assertNotIn("dig", ex.acts)
+    def test_new_table_retries_one_empty_pick_receipt_before_cutting(self):
+        class EmptyCraftOnce(_ReturnWorld):
+            def craft(self, item, count=1, *, stop_on=None):
+                if not any(action == "craft" for action, _ in self.calls):
+                    self.calls.append(("craft", {"item": item}))
+                    return {"crafted": item, "gained": 0, "used_table": True}
+                return super().craft(item, count, stop_on=stop_on)
+
+        world = EmptyCraftOnce(_step_blocks("stone"), {"crafting_table": 1, "stick": 2, "cobblestone": 3})
+        ex, state = world.session()
+        with patch("mcagent.skills.recipes.time.sleep"):
+            self.assertTrue(_run(mine_return.return_to_surface_from_mine(ex, state), ex, state))
+        self.assertEqual(world.dug_with, [("stone", "stone_pickaxe")] * 3)
+        self.assertEqual(ex.acts.count("craft"), 2)
+        self.assertEqual(state.count("stone_pickaxe"), 1)
+
+    def test_no_pick_climbs_one_full_rock_step_then_replans_from_the_higher_cell(self):
+        blocks = {
+            **_step_blocks("stone"),
+            (2, 60, 0): "stone",
+            (1, 62, 0): "stone", (2, 61, 0): "stone", (2, 62, 0): "stone",
+            # 最新井口判定要求第一阶仍处在有四侧天然顶板的矿道。
+            **{(x, 62, z): "stone" for x, z in ((3, 0), (-1, 0), (1, 2), (1, -2))},
+        }
+        world = _ReturnWorld(blocks, {})
+        ex, state = world.session()
+        with self.assertRaisesRegex(Replan, "无镐无法继续破岩出坑") as caught:
+            drive(mine_return.return_to_surface_from_mine(ex, state), ex, state)
+        self.assertNotIsInstance(caught.exception, EnvBlocked)
+        self.assertEqual(world.hand_rock, [(0, 61, 0), (1, 60, 0), (1, 61, 0)])
+        self.assertEqual(state.pos, [1.5, 60.0, 0.5])
+        self.assertTrue(_run(mine_return.return_to_surface_from_mine(ex, state), ex, state))
+        self.assertEqual(world.hand_rock[3:], [(1, 62, 0), (2, 61, 0), (2, 62, 0)])
+        self.assertEqual(state.pos, [2.5, 61.0, 0.5])
+
+    def test_failed_hand_step_does_not_spend_more_rock_on_another_route(self):
+        class UnwalkableStairs(_ReturnWorld):
+            def move_to(self, *args, **kwargs):
+                raise ApiError("path_not_found", "injected blocked landing")
+
+        blocks = {
+            **_step_blocks("stone"),
+            (-1, 59, 0): "stone", (-1, 60, 0): "stone", (-1, 61, 0): "stone",
+        }
+        world = UnwalkableStairs(blocks, {})
+        ex, state = world.session()
+        with self.assertRaisesRegex(Replan, "无镐无法继续破岩出坑"):
+            drive(mine_return.return_to_surface_from_mine(ex, state), ex, state)
+        self.assertEqual(world.hand_rock, [(0, 61, 0), (1, 60, 0), (1, 61, 0)])
+        self.assertEqual(state.pos, [0.5, 59.0, 0.5])
+        self.assertEqual(world.blocks[(-1, 60, 0)], "stone")
+
+    def test_places_supported_step_before_hand_cutting_rock(self):
+        blocks = {**_step_blocks("stone"), (0, 61, 0): "air", (0, 62, 0): "stone"}
+        world = _ReturnWorld(blocks, {"cobblestone": 3})
+        ex, state = world.session()
+        self.assertTrue(_run(mine_return.return_to_surface_from_mine(ex, state), ex, state))
+        self.assertEqual(state.pos, [-0.5, 60.0, 0.5])
+        self.assertEqual(world.blocks[(-1, 59, 0)], "cobblestone")
+        self.assertEqual(world.dug_with, [])
+
+    def test_ore_is_not_a_hand_escape_block(self):
+        world = _ReturnWorld(_step_blocks("copper_ore"), {})
+        ex, state = world.session()
+        with self.assertRaises(EnvBlocked):
+            drive(mine_return.return_to_surface_from_mine(ex, state), ex, state)
+        self.assertNotIn("dig", ex.acts)
 
     def test_replaces_the_last_pick_when_it_breaks_mid_step(self):
         items = {"wooden_pickaxe": 1, "oak_log": 2, "cobblestone": 3}
@@ -158,15 +222,14 @@ class MineReturnNoHandRockTests(unittest.TestCase):
         self.assertEqual(world.blocks[ore_pos], "iron_ore")
         self.assertEqual([e.pos for e in memo_for(state).query("iron_ore")], [ore_pos])
 
-    def test_no_supported_table_site_stops_instead_of_reentering_return(self):
+    def test_no_supported_table_site_takes_a_rock_step_instead_of_reentering_return(self):
         blocks = _step_blocks("stone")
         del blocks[-1, 58, 0]
         world = _ReturnWorld(blocks, {"oak_log": 2, "cobblestone": 3})
         ex, state = world.session()
-        with self.assertRaisesRegex(EnvBlocked, "失镐.*无可用工作台.*不可.*凿石"):
-            drive(mine_return.return_to_surface_from_mine(ex, state), ex, state)
-        self.assertNotIn("move_to", ex.acts)
-        self.assertNotIn("dig", ex.acts)
+        self.assertTrue(_run(mine_return.return_to_surface_from_mine(ex, state), ex, state))
+        self.assertNotIn("place", ex.acts)
+        self.assertEqual(len(world.hand_rock), 3)
 
     def test_takes_the_dirt_step_instead_of_digging_the_first_rock_step(self):
         blocks = {**_step_blocks("dirt"), (1, 61, 0): "deepslate",

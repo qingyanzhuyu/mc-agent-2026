@@ -62,6 +62,7 @@ RECIPES: dict[str, Recipe] = {
     "furnace": Recipe((("#stone_crafting_materials", 8),)),
     "wooden_pickaxe": Recipe((("#planks", 3), ("stick", 2))),
     "stone_pickaxe": Recipe((("#stone_crafting_materials", 3), ("stick", 2))),
+    "stone_axe": Recipe((("#stone_crafting_materials", 3), ("stick", 2))),
     "stone_sword": Recipe((("#stone_crafting_materials", 2), ("stick", 1))),
     "iron_pickaxe": Recipe((("iron_ingot", 3), ("stick", 2))),
     "iron_helmet": Recipe((("iron_ingot", 5),)),
@@ -299,6 +300,7 @@ def shelter_crafting_allowed(state: State, st: dict, shelter: dict) -> bool:
 def craft_recipe(
     ex: Executor, state: State, item: str, *, goal_qty: int = 1, shelter_only: bool = False,
     table_pos: Sequence[int] | None = None,
+    empty_retries: int = CRAFT_EMPTY_RETRIES,
 ) -> Generator[dict, None, dict]:
     """逐次合成至目标数量；指定工作台只核验不寻路，避难所内仅原地作业。"""
     from .night_shelter import shelter_at_stance
@@ -369,7 +371,7 @@ def craft_recipe(
         bag_before = craft_bag_counts(state, inventory)
         dimension = state.st.get("dimension")
         expected = min(variant.output for variant, available in capacity.items() if available > 0)
-        for retry in range(CRAFT_EMPTY_RETRIES + 1):
+        for retry in range(empty_retries + 1):
             # §4.8 没写 count 的精确单位。统一每次请求 1，再读背包核对一份产出。
             try:
                 receipt = craft_once(ex, state, item, current, bag_before)
@@ -409,7 +411,7 @@ def craft_recipe(
                         break
             if after - current >= expected:
                 break
-            if retry < CRAFT_EMPTY_RETRIES and after == current and is_empty_craft_receipt(receipt):
+            if retry < empty_retries and after == current and is_empty_craft_receipt(receipt):
                 confirmed = recheck_empty_craft(ex, state, item, current, bag_before, dimension=dimension, table=table)
                 if confirmed is not None:
                     inventory, after, retryable = confirmed

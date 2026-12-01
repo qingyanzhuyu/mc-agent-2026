@@ -4,7 +4,8 @@
 1. is_clear_space 与 ScoutIsland 头顶净空检查（包含薄雪 layers=1/2 与短草短干草等无害植被）；
 2. ScoutIsland 与 GatherWood 遭遇 stalled 时的 nav.recover_move 现场脱困与单次上限防死循环；
 3. ScoutIsland 结合 nav.breach_1x2、nav.step_up_1x2、nav.sneak_bridge 与 not cands 的 L2 逃逸（含 unmocked 与 mock-wrapped 确定性测试）；
-4. CraftGear 与 MineStone 捕获 stalled 并正确回退（换工作台/换石头）。
+4. CraftGear 与 MineStone 捕获 stalled 并正确回退（换工作台/换石头）；
+5. 木镐达到升级门槛时原地换镐、空合成回执重试，以及石斧的回收和补木用途。
 """
 from __future__ import annotations
 
@@ -1019,6 +1020,222 @@ class CraftGearAndMineStoneStalledHandlingTests(unittest.TestCase):
         self.assertEqual(steps[1]["pos"], [0, 64, 7])
         self.assertEqual(steps[2]["pos"], [0, 64, 7])
         self.assertGreaterEqual(state.count("cobblestone"), 1)
+
+
+_STARTER_STONE_FACE = {(62, y, z): "stone" for y in range(64, 67) for z in range(9, 13)}
+
+
+class _StarterFieldWorld(NavRecoverySkillWorld):
+    """记录实际手持、合成站位，并在批尾收取石块掉落。"""
+
+    def __init__(self, *, items, blocks=None, empty_pick_receipt=False):
+        floor = {(x, 63, z): "grass_block" for x in range(62, 66) for z in range(9, 13)}
+        super().__init__(pos=(64.5, 64, 10.5), blocks={**floor, **(blocks or {})}, items=items)
+        held = {"name": "wooden_pickaxe", "durability": [59, 59]} if items.get("wooden_pickaxe") else None
+        self.st.update(dimension="overworld", is_day=True, held=held)
+        self.pending_cobble = 0
+        self.empty_pick_receipt = empty_pick_receipt
+        self.tool_crafts = []
+
+    def session(self):
+        ex, state = super().session()
+        memo_for(state).set_spawn([0, 64, 0])
+        return ex, state
+
+    def inventory(self, timeout=10):
+        return {**super().inventory(timeout), "held": self.st["held"]}
+
+    def equip(self, item, slot="hand", *, stop_on=None):
+        result = super().equip(item, slot, stop_on=stop_on)
+        if slot == "hand":
+            self.st["held"] = {"name": item}
+        return result
+
+    def place(self, item, pos=None, *, stop_on=None):
+        result = super().place(item, pos, stop_on=stop_on)
+        self.st["held"] = {"name": item} if self.items[item] else None
+        return result
+
+    def dig(self, pos, collect=True, *, stop_on=None):
+        result = super().dig(pos, collect=collect, stop_on=stop_on)
+        if result["dug"] == "stone":
+            if collect:
+                self.items["cobblestone"] += self.pending_cobble
+                result["gained"] = {"cobblestone": 1 + self.pending_cobble}
+                self.pending_cobble = 0
+            else:
+                self.pending_cobble += 1
+                result["gained"] = {}
+        return {**result, "tool": (self.st["held"] or {}).get("name")}
+
+    def craft(self, item, count=1, *, stop_on=None):
+        if item not in ("stone_pickaxe", "stone_axe"):
+            return super().craft(item, count, stop_on=stop_on)
+        table = next((cell for cell, block in self.blocks.items() if block == "crafting_table"), None)
+        if table is None:
+            raise ApiError("need_crafting_table", "need nearby crafting_table")
+        self.tool_crafts.append((item, table, tuple(self.st["pos"])))
+        if item == "stone_pickaxe" and self.empty_pick_receipt:
+            self.calls.append(("craft", {"item": item, "count": count}))
+            self.empty_pick_receipt = False
+            return {"crafted": item, "gained": 0, "used_table": True}
+        return super().craft(item, count, stop_on=stop_on)
+
+
+class StarterFieldToolUpgradeTests(unittest.TestCase):
+    def setUp(self):
+        reset_world_memo()
+        _COOLDOWN.clear()
+        self.addCleanup(reset_world_memo)
+        self.addCleanup(_COOLDOWN.clear)
+
+    def test_mine_stone_upgrades_after_three_wooden_digs_and_retries_empty_craft_here(self):
+        # 满耐久木镐和连通石面本可一批挖 4 块；必须提前收取前 3 块来升镐。
+        world = _StarterFieldWorld(
+            blocks=_STARTER_STONE_FACE,
+            items={"wooden_pickaxe": 1, "crafting_table": 1, "stick": 2},
+            empty_pick_receipt=True,
+        )
+        ex, state = world.session()
+        origin = tuple(state.pos)
+
+        with patch("mcagent.loop.starter_skills.time.sleep"):
+            steps = drive(make("mine_stone", {"count": 8}), ex, state)
+
+        work = [
+            (s["op"], s["result"]["dug"] if s["op"] == "dig" else s["item"])
+            for s in steps if s["op"] in ("dig", "place", "craft")
+        ]
+        self.assertEqual(
+            work,
+            [("dig", "stone")] * 3
+            + [("place", "crafting_table"), ("craft", "stone_pickaxe"), ("craft", "stone_pickaxe")]
+            + [("dig", "crafting_table")] + [("dig", "stone")] * 5,
+        )
+        stone_digs = [s for s in steps if s["op"] == "dig" and s["result"]["dug"] == "stone"]
+        self.assertEqual(
+            [s["result"]["tool"] for s in stone_digs], ["wooden_pickaxe"] * 3 + ["stone_pickaxe"] * 5,
+        )
+        self.assertEqual([s["result"]["gained"] for s in steps if s["op"] == "craft"], [0, 1])
+        self.assertIn("stone_pickaxe", [s["item"] for s in steps if s["op"] == "equip"])
+        self.assertNotIn("move_to", ex.acts)
+        placed = next(s for s in steps if s["op"] == "place")
+        reclaimed = next(s for s in steps if s["op"] == "dig" and s["result"]["dug"] == "crafting_table")
+        table = tuple(placed["result"]["pos"])
+        self.assertEqual(world.tool_crafts, [("stone_pickaxe", table, origin)] * 2)
+        self.assertEqual(tuple(reclaimed["pos"]), table)
+        self.assertNotIn(table, world.blocks)
+        self.assertNotIn(table, memo_for(state).stations("crafting_table"))
+        self.assertEqual(state.count("crafting_table"), 1)
+        self.assertEqual(state.count("stone_axe"), 0)
+        self.assertEqual(state.count("stone_pickaxe"), 1)
+        self.assertEqual(state.count("stick"), 0)
+        self.assertEqual(state.count("cobblestone"), 5)
+
+    def test_mine_stone_counts_three_collected_even_when_inventory_returns_to_start(self):
+        table = (65, 64, 10)
+        world = _StarterFieldWorld(
+            blocks={**_STARTER_STONE_FACE, table: "crafting_table"},
+            items={"wooden_pickaxe": 1, "stick": 2, "cobblestone": 3},
+        )
+        ex, state = world.session()
+        before = {"cobblestone": state.count("cobblestone")}
+        skill = make("mine_stone", {"count": 3})
+
+        steps = drive(skill, ex, state)
+
+        self.assertEqual([s["item"] for s in steps if s["op"] == "craft"], ["stone_pickaxe"])
+        self.assertEqual(
+            [(s["result"]["dug"], s["result"]["tool"]) for s in steps if s["op"] == "dig"],
+            [("stone", "stone_pickaxe")] * 3,
+        )
+        self.assertEqual(world.blocks[table], "crafting_table")
+        self.assertNotIn("place", ex.acts)
+        self.assertEqual(state.count("cobblestone"), before["cobblestone"])
+        self.assertEqual(skill.verify_done(state, before), "")
+
+    def test_craft_stone_axe_reclaims_placed_table_using_the_axe(self):
+        world = _StarterFieldWorld(items={"crafting_table": 1, "stick": 2, "cobblestone": 3})
+        ex, state = world.session()
+
+        steps = drive(make("craft_gear", {"item": "stone_axe"}), ex, state)
+
+        self.assertEqual([s["op"] for s in steps], ["place", "craft", "equip", "dig"])
+        placed, crafted, equipped, reclaimed = steps
+        self.assertEqual(placed["item"], "crafting_table")
+        self.assertEqual(crafted["item"], "stone_axe")
+        self.assertEqual(equipped["item"], "stone_axe")
+        self.assertEqual(reclaimed["pos"], placed["result"]["pos"])
+        self.assertEqual((reclaimed["result"]["dug"], reclaimed["result"]["tool"]), ("crafting_table", "stone_axe"))
+        table = tuple(reclaimed["pos"])
+        self.assertNotIn(table, world.blocks)
+        self.assertNotIn(table, memo_for(state).stations("crafting_table"))
+        self.assertEqual(state.count("crafting_table"), 1)
+        self.assertEqual(state.count("stone_axe"), 1)
+
+    def test_gather_wood_crafts_stone_axe_and_uses_it_on_first_log(self):
+        log = (62, 64, 10)
+        world = _StarterFieldWorld(
+            blocks={log: "oak_log"}, items={"crafting_table": 1, "oak_log": 1, "cobblestone": 3},
+        )
+        ex, state = world.session()
+
+        skill = make("gather_wood", {"count": 1})
+        steps = drive(skill, ex, state)
+
+        work = [
+            (s["op"], s["result"]["tool"] if s["op"] == "dig" else s["item"])
+            for s in steps if s["op"] == "craft" or (s["op"] == "dig" and tuple(s["pos"]) == log)
+        ]
+        self.assertEqual(work, [
+            ("craft", "oak_planks"), ("craft", "stick"), ("craft", "stone_axe"), ("dig", "stone_axe"),
+        ])
+        self.assertNotIn(log, world.blocks)
+        self.assertEqual(state.count("oak_log"), 1)
+        self.assertEqual(state.count("stone_axe"), 1)
+        self.assertEqual(skill.verify_done(state, {"oak_log": 1}), "")
+
+    def test_mine_stone_leaves_temporary_table_when_hostile_appears(self):
+        world = _StarterFieldWorld(
+            blocks=_STARTER_STONE_FACE,
+            items={"wooden_pickaxe": 1, "crafting_table": 1, "stick": 2, "cobblestone": 3},
+        )
+        ex, state = world.session()
+        craft = world.craft
+
+        def craft_with_hostile(item, count, *, stop_on=None):
+            result = craft(item, count, stop_on=stop_on)
+            # 模拟合成后安全监视器观察到新的近身目标。
+            world.st["nearest_hostile"] = {"name": "zombie", "dist": 7}
+            state.refresh_status(world, max_age_s=0)
+            return result
+
+        with patch.object(world, "craft", side_effect=craft_with_hostile):
+            steps = drive(make("mine_stone", {"count": 3}), ex, state)
+
+        table, = [tuple(s["result"]["pos"]) for s in steps if s["op"] == "place"]
+        self.assertFalse(any(s["op"] == "dig" and tuple(s["pos"]) == table for s in steps))
+        self.assertEqual(world.blocks[table], "crafting_table")
+        self.assertIn(table, memo_for(state).stations("crafting_table"))
+        self.assertEqual(state.count("stone_pickaxe"), 1)
+        self.assertEqual(state.count("crafting_table"), 0)
+
+    def test_craft_stone_pickaxe_adds_axe_at_same_table_when_six_cobble_remain(self):
+        world = _StarterFieldWorld(
+            items={"crafting_table": 1, "stick": 2, "oak_planks": 2, "cobblestone": 9},
+        )
+        ex, state = world.session()
+        origin = tuple(state.pos)
+
+        steps = drive(make("craft_gear", {"item": "stone_pickaxe"}), ex, state)
+
+        self.assertEqual([s["item"] for s in steps if s["op"] == "craft"], ["stone_pickaxe", "stick", "stone_axe"])
+        table, = [tuple(s["result"]["pos"]) for s in steps if s["op"] == "place"]
+        self.assertEqual(world.tool_crafts, [("stone_pickaxe", table, origin), ("stone_axe", table, origin)])
+        self.assertNotIn("move_to", ex.acts)
+        self.assertEqual(state.count("stone_pickaxe"), 1)
+        self.assertEqual(state.count("stone_axe"), 1)
+        self.assertEqual(state.count("cobblestone"), 3)
 
 
 if __name__ == "__main__":

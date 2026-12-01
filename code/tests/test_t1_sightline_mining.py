@@ -45,7 +45,7 @@ class SmeltIronSightlineTests(unittest.TestCase):
         self.assertEqual(steps[-1].get("reason"), "reclaim_station")
         self.assertEqual(state.count("iron_ingot"), 1)
 
-    def test_wall_occluded_iron_ore_moves_first_and_is_excluded_from_in_reach_scan(self):
+    def test_wall_occluded_iron_ore_is_excluded_from_scan_and_requires_clearance(self):
         # (1, 64, 0) + (1, 65, 0) 两格实心石墙封死视线，不能在原地隔墙盲挖 (2, 64, 0)
         world = IronWorld(
             blocks={
@@ -62,7 +62,7 @@ class SmeltIronSightlineTests(unittest.TestCase):
         in_reach = skill._ore_candidates(ex, state, in_reach_only=True)
         self.assertEqual(in_reach, [[0, 64, 2]])
 
-        # 仅剩被石墙遮挡的 (2, 64, 0) 时，_mine 必须先发 move_to 绕墙而非原地盲发 dig
+        # 仅剩遮挡矿点时，先持镐清除挡视线的一格，再采目标矿。
         world2 = IronWorld(
             blocks={
                 (1, 64, 0): "stone",
@@ -71,18 +71,11 @@ class SmeltIronSightlineTests(unittest.TestCase):
             },
             views=[_furnace_view(), _furnace_view(output=1), _furnace_view()],
         )
-        orig_move = world2.move_to
-
-        def move_around_wall(*args, **kwargs):
-            orig_move(*args, **kwargs)
-            world2.st["pos"] = [2.5, 64.0, 1.5]
-            return {"pos": [2.5, 64.0, 1.5]}
-
-        world2.move_to = move_around_wall
         ex2, state2 = world2.session()
         steps2 = drive(SmeltIron(count=1), ex2, state2)
-        action_order = [s["op"] for s in steps2 if s.get("op") in ("move_to", "dig") and s.get("reason") != "reclaim_station"]
-        self.assertEqual(action_order, ["move_to", "dig"])
+        mine_digs = [s["pos"] for s in steps2 if s["op"] == "dig" and s.get("reason") != "reclaim_station"]
+        self.assertEqual(mine_digs, [[1, 65, 0], [2, 64, 0]])
+        self.assertFalse(any(s["op"] == "move_to" for s in steps2))
         self.assertEqual(steps2[-1].get("reason"), "reclaim_station")
         self.assertEqual(state2.count("iron_ingot"), 1)
 

@@ -33,7 +33,7 @@ from .items import (
     total_placeable,
 )
 from .mining import CARDINALS, SOLID_SUPPORT, matches_fluid, prepare_mining_pick
-from .nav import overlaps_player_aabb
+from .nav import overlaps_player_aabb, step_up_1x2
 from .nav_control import available as control_available, control_climb_stair
 from .observations import refresh_inventory as _fresh_inventory
 from .ore_ledger import pickaxe_for_ore, record_ore_observations, required_picks_for_ore
@@ -69,6 +69,13 @@ _STEP_DIG_ERRORS = frozenset({
 _NATURAL_MINE_CEILING = (_SOFT_HAND_DIG | SOLID_SUPPORT | {"bedrock"}) - {
     "cobblestone", "cobbled_deepslate", "mossy_cobblestone", "stone_bricks",
 }
+# One emergency riser needs takeoff headroom plus the next stance's feet and head.
+_HAND_ROCK_PER_RISER = 3
+_HAND_ESCAPE_ROCK = frozenset({
+    "stone", "cobblestone", "deepslate", "cobbled_deepslate", "andesite", "diorite", "granite",
+    "tuff", "calcite", "sandstone", "red_sandstone", "netherrack", "blackstone",
+    "basalt", "smooth_basalt", "dripstone_block", "terracotta",
+})
 _MAX_CLIMB_ABOVE_TARGET = 16
 _SURFACE_ANCHOR_RADIUS = 96.0  # 水平距离，井深不影响地表锚点是否在附近。
 _CEILING_SIDES = ((2, 0), (-2, 0), (0, 2), (0, -2))
@@ -409,7 +416,7 @@ def _recover_climb_pick(ex: Executor, state: State) -> Generator[dict, None, str
     yield from _make_local_planks(ex, state, needed)
     if make_sticks:
         yield from craft_recipe(ex, state, "stick", goal_qty=2)
-    yield from craft_recipe(ex, state, pick, table_pos=table)
+    yield from craft_recipe(ex, state, pick, table_pos=table, empty_retries=1)
     return None
 
 
@@ -444,6 +451,8 @@ def _climb_out_stairs(
     no_rise_streak = 0
     last_dir: Optional[tuple[int, int]] = None
     interrupted_by_pick_loss: str | None = None
+    hand_left = _HAND_ROCK_PER_RISER
+    hand_edge: Optional[tuple[Cell, Cell]] = None
     min_target_y = target_y - 2.0 if target_y is not None else None
     limit_ref = target_y if target_y is not None else reference_y
     max_y = math.floor((limit_ref if limit_ref is not None else 62.0) + _MAX_CLIMB_ABOVE_TARGET)
@@ -458,6 +467,8 @@ def _climb_out_stairs(
         if at_surface(cur):
             return True
         if cur[1] >= max_y:
+            if hand_edge is not None:
+                raise Replan("无镐无法继续破岩出坑；已达返表高度上限")
             return False
         state.refresh_inventory(ex.client)
         pick_blocker = None
@@ -508,7 +519,8 @@ def _climb_out_stairs(
             need_place = is_clear_space(floor)
             if need_place:
                 support = blocks[(nx, fy - 1, nz)]
-                if (not can_place or not _dry_block(support) or not is_safe_solid_floor(support)
+                if (bare(floor.get("name")) not in AIR or not can_place
+                        or not _dry_block(support) or not is_safe_solid_floor(support)
                         or bare(support.get("name")) in _UNSAFE_CLIMB):
                     continue
             elif not is_safe_solid_floor(floor):
@@ -522,6 +534,7 @@ def _climb_out_stairs(
             if any(not _dry_block(blocks[n]) for c in cuts for n in _climb_faces(c)):
                 continue
             cuts_ore = blocked_cut = False
+            hand_cuts = 0
             for cell in cuts:
                 name = bare(blocks[cell].get("name"))
                 is_ore = bool(required_picks_for_ore(name))
@@ -536,39 +549,50 @@ def _climb_out_stairs(
                     is_ore = bool(required_picks_for_ore(name))
                     if is_ore and pickaxe_for_ore(state, name) is None:
                         _record_preserved_ore(state, cell, name, dim, st)
+                        blocked_by_rock |= pick_blocker is not None
                         blocked_cut = True
                 cuts_ore |= is_ore
                 if name in _UNSAFE_CLIMB:
                     blocked_cut = True
                 elif pick_blocker is not None and name not in _SOFT_HAND_DIG:
-                    blocked_by_rock = blocked_cut = True
-            if not blocked_cut:
+                    blocked_by_rock = True
+                    hand_cuts += 1
+                    blocked_cut |= is_ore or name not in _HAND_ESCAPE_ROCK
+            if not blocked_cut and (not hand_cuts or (
+                hand_cuts <= hand_left and hand_edge in (None, (stance, step))
+            )):
                 on_trail = uphill.get(stance) == (nx, fy + 1, nz)
-                choices.append(((cuts_ore, not on_trail, need_place, len(cuts)), step, need_place, cuts))
+                # 空路、软土和垫块优先；只在没有普通台阶时启用徒手预算。
+                choices.append(((hand_cuts, cuts_ore, not on_trail, need_place, len(cuts)), step, need_place, cuts))
         if not choices:
+            if hand_edge is not None:
+                raise Replan("无镐无法继续破岩出坑；按当前站位重新规划")
             if blocked_by_rock and pick_blocker is not None:
                 raise _blocked_without_pick(pick_blocker)
             break
-        _, step, need_place, cuts = min(choices, key=lambda choice: choice[0])
+        (hand_cuts, *_), step, need_place, cuts = min(choices, key=lambda choice: choice[0])
         nx, _, nz = step
-        failed_steps.add((stance, step))
+        edge = (stance, step)
+        failed_steps.add(edge)
         if need_place:
             step_cell = list(step)
             blk = pick_placeable(state)
             if not blk:
                 return False
             try:
-                pres = ex.place(blk, pos=step_cell)
+                yield from step_up_1x2(ex, state, [step_cell], item=blk)
             except Replan as err:
                 if _is_preemption(err) or failure(err)[0] not in _STEP_PLACE_ERRORS:
                     raise
                 yield rec("place", item=blk, pos=step_cell, error_code=failure(err)[0], reason="mine_return_climb")
                 continue
-            vc.invalidate(step_cell, dimension=dim); state.refresh_inventory(ex.client)
-            yield rec("place", pres, item=blk, pos=step_cell, reason="mine_return_climb")
+            placed_floor = client_get_blocks_batch(ex.client, [step], use_cache=False)[step]
+            if not _dry_block(placed_floor) or not is_safe_solid_floor(placed_floor):
+                continue
         # Recheck each cut after the preceding action: a new face can become wet.
         for cell in cuts:
             ready = recovered = equip_attempted = False
+            hand = False
             equipped_pick = None
             while True:
                 st, cut_pos, _ = _cur_status(ex, state)
@@ -599,12 +623,17 @@ def _climb_out_stairs(
                     if is_ore:
                         _record_preserved_ore(state, cell, bn, dim, st)
                         break  # 镐级不足不补镐，保留矿块并换边。
+                    if hand_cuts and bn in _HAND_ESCAPE_ROCK and hand_left and hand_edge in (None, edge):
+                        hand = ready = True
+                        break
                     if recovered:
                         interrupted_by_pick_loss = "合成后仍无镐"
                         break
                     blocker = yield from _recover_climb_pick(ex, state)
                     if blocker is not None:
                         interrupted_by_pick_loss = blocker
+                        # Reconsider the remaining cuts alongside any easier route next round.
+                        failed_steps.discard(edge)
                         break  # 重选台阶，允许软块/空通道。
                     st, after_craft, _ = _cur_status(ex, state)
                     if state.world_scope() != scope or not _dry_stance(st):
@@ -637,15 +666,22 @@ def _climb_out_stairs(
                 break
             if clear:
                 continue
+            if hand:
+                hand_left -= 1
+                hand_edge = edge
             try:
                 res = ex.dig(list(cell), collect=False)
             except Replan as err:
                 if _is_preemption(err) or failure(err)[0] not in _STEP_DIG_ERRORS:
                     raise
                 yield rec("dig", pos=list(cell), error_code=failure(err)[0], reason="mine_return_climb")
+                if hand:
+                    vc.mark_unreachable("mine_return_step", step, dimension=dim, stance_cell=stance)
                 break
             vc.invalidate(cell, dimension=dim)
-            yield rec("dig", res, pos=list(cell), reason="mine_return_climb")
+            yield rec("dig", res, pos=list(cell), reason="mine_return_hand_step" if hand else "mine_return_climb")
+            if cause := res.get("interrupted_by"):
+                raise Replan(f"矿井返表开阶被中断：{cause}")
         else:
             if need_place or cuts:
                 st, step_pos, _ = _cur_status(ex, state)
@@ -684,13 +720,15 @@ def _climb_out_stairs(
             else:
                 vc.mark_unreachable("mine_return_step", step, dimension=dim, stance_cell=stance)
                 no_rise_streak += 1
-                if no_rise_streak >= 3:
+                if no_rise_streak >= 3 and hand_edge is None:
                     return False
     st, cur_end, _ = _cur_status(ex, state)
     if not _dry_stance(st):
         return False
     if at_surface(cur_end):
         return True
+    if hand_edge is not None:
+        raise Replan("无镐无法继续破岩出坑；按当前站位重新规划")
     if interrupted_by_pick_loss is not None:
         raise _blocked_without_pick(interrupted_by_pick_loss)
     return False
@@ -782,7 +820,7 @@ def _return_via_anchors(
 def return_to_surface_from_mine(
     ex: Executor, state: State, *, target_y: Optional[float] = None, max_climb_steps: int = 64,
 ) -> Generator[dict, None, bool]:
-    """回溯有效矿道，首败后直走局部阶梯。"""
+    """回溯有效矿道，首败后走局部阶梯；无镐应急开阶预算用完后从新站位重规划。"""
     st, cur, dim = _cur_status(ex, state)
     scope = state.world_scope()
     trail = _return_trail(state, cur)

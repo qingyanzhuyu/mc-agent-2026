@@ -173,37 +173,138 @@ class ClearLineOfSightTests(unittest.TestCase):
         self.assertTrue(all(s["reason"] == "clear_los" for s in steps))
         self.assertEqual(cache.get_block(world, [1, 65, 0])["name"], "air")
 
-    def test_stone_requires_held_pickaxe(self):
-        # 背包里有镐但未手持 -> 拒绝挖石头
-        world = GridWorld(
-            pos=(0.5, 64.0, 0.5),
-            blocks={(1, 65, 0): "stone", (2, 65, 0): "iron_ore"},
-            items={"iron_pickaxe": 1},
-        )
+    def test_stone_equips_best_available_pickaxe(self):
+        for held in (None, {"name": "wooden_pickaxe"}):
+            with self.subTest(held=held):
+                world = GridWorld(
+                    blocks={(1, 65, 0): "stone", (2, 65, 0): "iron_ore"},
+                    items={"wooden_pickaxe": 1, "iron_pickaxe": 1},
+                )
+                world.st["held"] = held
+                ex, state = world.session()
+                steps, ok = _drive_ret(clear_line_of_sight(ex, state, [2, 65, 0]), ex)
+                self.assertTrue(ok)
+                self.assertEqual(ex.acts, ["equip", "dig"])
+                self.assertEqual(steps[0]["item"], "iron_pickaxe")
+                self.assertEqual(steps[1]["pos"], [1, 65, 0])
+                self.assertEqual(world.blocks, {(2, 65, 0): "iron_ore"})
+
+    def test_stone_uses_best_held_tool_from_status_or_inventory(self):
+        for from_inventory in (False, True):
+            with self.subTest(from_inventory=from_inventory):
+                world = GridWorld(
+                    blocks={(1, 65, 0): "deepslate", (2, 65, 0): "diamond_ore"},
+                    items={"diamond_pickaxe": 1},
+                )
+                held = {"name": "minecraft:diamond_pickaxe"}
+                if from_inventory:
+                    inventory = world.inventory
+                    world.inventory = lambda timeout=10: {**inventory(timeout), "held": held}
+                else:
+                    world.st["held"] = held
+                ex, state = world.session()
+                steps, ok = _drive_ret(clear_line_of_sight(ex, state, [2, 65, 0]), ex)
+                self.assertTrue(ok)
+                self.assertEqual(ex.acts, ["dig"])
+                self.assertEqual(steps[0]["pos"], [1, 65, 0])
+
+    def test_no_pick_refuses_stone_even_with_stale_held_pick(self):
+        blocks = {(1, 65, 0): "stone", (2, 65, 0): "iron_ore"}
+        world = GridWorld(blocks=blocks, items={"iron_axe": 1})
+        world.st["held"] = {"name": "iron_pickaxe"}
         ex, state = world.session()
         steps, ok = _drive_ret(clear_line_of_sight(ex, state, [2, 65, 0]), ex)
         self.assertFalse(ok)
         self.assertEqual(steps, [])
-        self.assertIn((1, 65, 0), world.blocks)
+        self.assertEqual(ex.acts, [])
+        self.assertEqual(world.blocks, blocks)
 
-        # 手持镐 (status.held) -> 允许挖石头
-        world.st["held"] = {"name": "minecraft:iron_pickaxe"}
-        steps2, ok2 = _drive_ret(clear_line_of_sight(ex, state, [2, 65, 0]), ex)
-        self.assertTrue(ok2)
-        self.assertEqual(len(steps2), 1)
-        self.assertEqual(steps2[0]["pos"], [1, 65, 0])
+    def test_checks_harvestability_with_the_newly_equipped_pick(self):
+        class HarvestWorld(GridWorld):
+            def __init__(self, required: str):
+                super().__init__(
+                    blocks={(1, 65, 0): "stone", (2, 65, 0): "iron_ore"},
+                    items={"iron_pickaxe": 1},
+                )
+                self.required_tool = required
 
-        # 通过 refreshed inv["held"] 也应识别
-        world3 = GridWorld(
-            pos=(0.5, 64.0, 0.5),
-            blocks={(1, 65, 0): "deepslate", (2, 65, 0): "diamond_ore"},
+            def equip(self, item, slot="hand", *, stop_on=None):
+                result = super().equip(item, slot, stop_on=stop_on)
+                self.st["held"] = {"name": item}
+                return result
+
+            def get_block(self, pos):
+                block = super().get_block(pos)
+                if block["name"] == "stone":
+                    block["harvest_tool_ok"] = (self.st.get("held") or {}).get("name") == self.required_tool
+                return block
+
+        for can_harvest in (True, False):
+            with self.subTest(can_harvest=can_harvest):
+                world = HarvestWorld("iron_pickaxe" if can_harvest else "diamond_pickaxe")
+                ex, state = world.session()
+                _, ok = _drive_ret(clear_line_of_sight(ex, state, [2, 65, 0]), ex)
+                self.assertEqual(ok, can_harvest)
+                self.assertEqual(ex.acts, ["equip", "dig"] if can_harvest else ["equip"])
+                self.assertEqual((1, 65, 0) in world.blocks, not can_harvest)
+
+    def test_stops_before_second_stone_when_pick_breaks(self):
+        class BreaksPickWorld(GridWorld):
+            def dig(self, pos, collect=True, *, stop_on=None):
+                result = super().dig(pos, collect=collect, stop_on=stop_on)
+                self.items.pop("iron_pickaxe", None)
+                return result
+
+        world = BreaksPickWorld(
+            blocks={(1, 65, 0): "stone", (2, 65, 0): "deepslate", (3, 65, 0): "iron_ore"},
+            items={"iron_pickaxe": 1},
         )
-        world3.inventory = lambda timeout=10: {"items": [], "held": {"name": "diamond_pickaxe"}}
-        ex3, state3 = world3.session()
-        state3.invalidate_inventory()
-        steps3, ok3 = _drive_ret(clear_line_of_sight(ex3, state3, [2, 65, 0]), ex3)
-        self.assertTrue(ok3)
-        self.assertEqual(len(steps3), 1)
+        world.st["held"] = {"name": "iron_pickaxe"}
+        ex, state = world.session()
+        steps, ok = _drive_ret(clear_line_of_sight(ex, state, [3, 65, 0]), ex)
+        self.assertFalse(ok)
+        self.assertEqual(ex.acts, ["dig"])
+        self.assertEqual(steps[0]["pos"], [1, 65, 0])
+        self.assertEqual(world.blocks[(2, 65, 0)], "deepslate")
+
+    def test_mixed_wood_and_stone_switch_tools(self):
+        for wood in ("birch_planks", "stripped_spruce_log"):
+            with self.subTest(wood=wood):
+                world = GridWorld(
+                    blocks={(1, 65, 0): wood, (2, 65, 0): "stone", (3, 65, 0): "iron_ore"},
+                    items={"wooden_axe": 1, "iron_axe": 1, "stone_pickaxe": 1, "diamond_pickaxe": 1},
+                )
+                ex, state = world.session()
+                steps, ok = _drive_ret(clear_line_of_sight(ex, state, [3, 65, 0]), ex)
+                self.assertTrue(ok)
+                self.assertEqual(ex.acts, ["equip", "dig", "equip", "dig"])
+                self.assertEqual([step["item"] for step in steps if step["op"] == "equip"],
+                                 ["iron_axe", "diamond_pickaxe"])
+                self.assertEqual(world.blocks, {(3, 65, 0): "iron_ore"})
+
+    def test_log_target_preserves_resource_logs_on_its_ray(self):
+        blocks = {(1, 65, 0): "spruce_log", (2, 65, 0): "oak_log"}
+        world = GridWorld(blocks=blocks, items={"iron_axe": 1})
+        ex, state = world.session()
+        steps, ok = _drive_ret(clear_line_of_sight(ex, state, [2, 65, 0]), ex)
+        self.assertFalse(ok)
+        self.assertEqual(steps, [])
+        self.assertEqual(ex.acts, [])
+        self.assertEqual(world.blocks, blocks)
+
+    def test_soft_only_can_clear_leaves_but_not_hard_blockers(self):
+        for hard in ("stone", "spruce_planks"):
+            with self.subTest(hard=hard):
+                world = GridWorld(
+                    blocks={(1, 65, 0): "oak_leaves", (2, 65, 0): hard, (3, 65, 0): "oak_log"},
+                    items={"iron_axe": 1, "iron_pickaxe": 1},
+                )
+                ex, state = world.session()
+                steps, ok = _drive_ret(clear_line_of_sight(ex, state, [3, 65, 0], soft_only=True), ex)
+                self.assertFalse(ok)
+                self.assertEqual(ex.acts, ["dig"])
+                self.assertEqual(steps[0]["pos"], [1, 65, 0])
+                self.assertEqual(world.blocks, {(2, 65, 0): hard, (3, 65, 0): "oak_log"})
 
     def test_refuses_unsafe_protected_and_underfoot_blocks(self):
         # 1) 脚下正下方格（如向下看脚底方块的视线阻挡）禁止清除
@@ -224,28 +325,37 @@ class ClearLineOfSightTests(unittest.TestCase):
             ("crafting_table", {}),
             ("furnace", {}),
             ("chest", {}),
+            ("deepslate_diamond_ore", {}),
             ("red_bed", {}),
             ("cyan_shulker_box", {}),
             ("dirt", {(1, 66, 0): "lava"}),
         ):
             with self.subTest(bad_block=bad_block, extra=extra):
                 blocks = {(1, 65, 0): bad_block, (2, 65, 0): "iron_ore", **extra}
-                w = GridWorld(pos=(0.5, 64.0, 0.5), blocks=blocks)
+                w = GridWorld(pos=(0.5, 64.0, 0.5), blocks=blocks,
+                              items={"diamond_pickaxe": 1, "iron_axe": 1})
                 w.st["held"] = {"name": "diamond_pickaxe"}
                 ex, state = w.session()
                 steps, ok = _drive_ret(clear_line_of_sight(ex, state, [2, 65, 0]), ex)
                 self.assertFalse(ok)
                 self.assertEqual(steps, [])
+                self.assertEqual(ex.acts, [])
+                self.assertEqual(w.blocks, blocks)
 
         # 3) protected_fn 拒绝
-        w_prot = GridWorld(pos=(0.5, 64.0, 0.5), blocks={(1, 65, 0): "dirt", (2, 65, 0): "iron_ore"})
-        ex_p, st_p = w_prot.session()
-        steps_p, ok_p = _drive_ret(
-            clear_line_of_sight(ex_p, st_p, [2, 65, 0], protected_fn=lambda pos: list(pos) == [1, 65, 0]),
-            ex_p,
-        )
-        self.assertFalse(ok_p)
-        self.assertEqual(steps_p, [])
+        for material in ("dirt", "oak_planks"):
+            with self.subTest(protected_material=material):
+                w_prot = GridWorld(
+                    blocks={(1, 65, 0): material, (2, 65, 0): "iron_ore"}, items={"iron_axe": 1},
+                )
+                ex_p, st_p = w_prot.session()
+                steps_p, ok_p = _drive_ret(
+                    clear_line_of_sight(ex_p, st_p, [2, 65, 0], protected_fn=lambda pos: pos == [1, 65, 0]),
+                    ex_p,
+                )
+                self.assertFalse(ok_p)
+                self.assertEqual(steps_p, [])
+                self.assertEqual(ex_p.acts, [])
 
         # 4) 超出 reach 的遮挡格与 max_clear=1 截断
         w_far = GridWorld(pos=(0.5, 64.0, 0.5), blocks={(4, 65, 0): "dirt", (5, 65, 0): "iron_ore"})

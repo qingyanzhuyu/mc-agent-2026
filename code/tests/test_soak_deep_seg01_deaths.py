@@ -18,7 +18,7 @@ import mcagent.loop  # noqa: F401
 import mcagent.skills  # noqa: F401
 from mcagent.client import ApiError
 from mcagent.loop import RulePlanner, reset_world_memo
-from mcagent.runtime import EnvBlocked, Executor, Replan, Safety, SafetyMonitor, State
+from mcagent.runtime import Executor, Replan, Safety, SafetyMonitor, State
 from mcagent.skills import base as skill_base
 from mcagent.skills.combat_eval import TacticalDecision, counterattack_hostile, decide_combat_or_flee
 from mcagent.skills.escape import _is_ranged_los_blocked, _resolve_flee_vector
@@ -464,8 +464,8 @@ class TestSoakDeepSeg01Deaths(unittest.TestCase):
         self.assertEqual([args["pos"] for op, args in w.calls if op == "dig"], [[0, 46, 0]])
         self.assertGreaterEqual(w.st["pos"][1], 45.0)
 
-    def test_return_to_surface_stops_at_deep_stone_trap_without_pickaxe(self) -> None:
-        # seg-01 末尾断镐且无木：返表不能再尝试徒手破岩。
+    def test_return_to_surface_climbs_one_riser_at_deep_stone_trap_without_pickaxe(self) -> None:
+        # 断镐且无木：清出三格净空抬升一级，不能在同一调用继续手挖。
         blocks = {
             (0, 43, 0): "stone",
             (1, 44, 0): "stone",
@@ -477,9 +477,11 @@ class TestSoakDeepSeg01Deaths(unittest.TestCase):
 
         w = GridWorld(blocks=blocks, pos=[0.5, 44.0, 0.5], items={"raw_iron": 8})
         ex, state = w.session()
-        with self.assertRaisesRegex(EnvBlocked, "失镐.*不可.*凿石"):
+        with self.assertRaisesRegex(Replan, "无镐无法继续破岩出坑"):
             drive(return_to_surface_from_mine(ex, state, target_y=48.0, max_climb_steps=1), ex, state)
-        self.assertNotIn("dig", ex.acts)
+        digs = [args["pos"] for op, args in w.calls if op == "dig"]
+        self.assertEqual(digs, [[0, 46, 0], [1, 45, 0], [1, 46, 0]])
+        self.assertEqual(state.pos, [1.5, 45.0, 0.5])
 
     def test_flee_fast_pursuer_spider_uses_sprint_bursts_not_slow_move_to(self) -> None:
         # 复现 seg-02 t=817s 蜘蛛追杀：蜘蛛移速 6m/s 高于 move_to 4.3m/s，近距逃跑必须用连续疾跑跳而非慢速 move_to

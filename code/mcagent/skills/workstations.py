@@ -2,7 +2,7 @@
 
 分级回收规则：
 1. 野外新放（`newly_placed=True` 且非 `camp` 基地设施）且不在保护区：
-   `smithing_table`、`jukebox` 用完即收；`crafting_table` 仅远离营地/出生点或在深地下时用斧回收。
+   `smithing_table`、`jukebox` 用完即收；`crafting_table` 通常仅在远处/深地下用斧回收，现场升工具的便携台除外。
 2. 有镐且清空才收（`TIER2_PICKAXE_RECLAIM`）：`furnace`、`blast_furnace`、`smoker`、`anvil`、`chipped_anvil`、`damaged_anvil`、`stonecutter`、`brewing_stand`、`crafter`、`grindstone`
    —— 须持有木镐及以上（防徒手挖碎销毁）；若为熔炼站还必须无活跃 `FurnaceLease` 且确认炉内已取空；
 3. 高价值严苛工具回收（`TIER3_DIAMOND_PICK_RECLAIM`）：`enchanting_table`
@@ -199,6 +199,7 @@ def can_reclaim_station(
     dimension: Optional[str] = None,
     newly_placed: bool = False,
     furnace_emptied: bool = True,
+    portable_table: bool = False,
 ) -> tuple[bool, str, Optional[str]]:
     """按分级回收规则返回 `(可回收, 原因, 需装备的工具名或None)`。"""
     if not newly_placed:
@@ -219,6 +220,8 @@ def can_reclaim_station(
 
     if k == "crafting_table":
         axe = best_axe(state)
+        if portable_table:
+            return True, "portable_crafting_table", axe
         if not axe:
             return False, "无斧时保留工作台供复用", None
         camp = memo.get_camp(dimension=dim)
@@ -264,6 +267,7 @@ def reclaim_field_station(
     dimension: Optional[str] = None,
     newly_placed: bool = False,
     furnace_emptied: bool = True,
+    portable_table: bool = False,
 ) -> Generator[dict, None, bool]:
     """L2 原语：满足分级门禁时原地（或近距）回收野外临时工作站并从 `WorldResourceMemo` 销账。
 
@@ -271,6 +275,7 @@ def reclaim_field_station(
     """
     allowed, _why, req_tool = can_reclaim_station(
         state, kind, pos, dimension=dimension, newly_placed=newly_placed, furnace_emptied=furnace_emptied,
+        portable_table=portable_table,
     )
     if not allowed:
         return False
@@ -292,6 +297,8 @@ def reclaim_field_station(
     try:
         if k == "crafting_table":
             if not can_reach_block(ex, st, cell, reach=DIG_EYE_REACH):
+                return False
+            if portable_table and bare(ex.client.get_block(list(cell)).get("name")) != k:
                 return False
         elif eye_to_block_dist(st, cell) > DIG_EYE_REACH:
             return False

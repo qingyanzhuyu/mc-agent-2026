@@ -36,11 +36,12 @@ class CraftGearWorksiteTests(unittest.TestCase):
         with patch.object(world, "dig", wraps=world.dig) as dig:
             drive(plan.skill, ex, state)
         dig.assert_called_once_with([1, 64, 0], collect=False, stop_on=("hurt", "death"))
-        self.assertEqual(ex.acts, ["dig", "place", "craft"])
+        self.assertEqual(ex.acts, ["dig", "place", "craft", "craft"])
         self.assertEqual(world.blocks[1, 64, 0], "crafting_table")
         self.assertEqual(world.blocks[0, 64, -1], "cobblestone")
         self.assertEqual(world.blocks[0, 65, -1], "cobblestone")
         self.assertEqual(state.count("stone_pickaxe"), 1)
+        self.assertEqual(state.count("stone_axe"), 1)
 
     def test_unbacked_wall_leaves_night_dispatch_to_shelter_until_conditions_change(self):
         for backing in ("air", "water", "gravel"):
