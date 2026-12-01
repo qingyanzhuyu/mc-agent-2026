@@ -8,7 +8,7 @@
 3. `CampaignPlanner(..., use_llm=True)` 传入 mock LLM 时，发给模型的提示词包含 `已知环境资源` 且无资源坐标；
    当 `acq:wood` 被 `EnvBlocked(..., missing_predicate="exposed_log", wake_on="chunk_moved")` 挂起后，
    `ready_registry` 与 `RulePlanner` 正确将 `gather_wood` 挂起并调度 `scout_island` 探索，
-   同区块内保持挂起、跨区块后自动唤醒 `gather_wood`（含 `MainLoop` 端到端闭环验证）。
+   跨区块但距失败点不足 24 格时保持挂起，外迁足够远后自动唤醒 `gather_wood`（含 `MainLoop` 端到端闭环验证）。
 """
 from __future__ import annotations
 
@@ -244,8 +244,8 @@ class WorldMemoPolicyTests(unittest.TestCase):
             self.assertEqual(dec_fb.source, "llm_fallback_rule")
             self.assertEqual(dec_fb.skill.name, "scout_island")
 
-            # 3) 跨入新区块 (16.5, 64, 0.5 -> chunk (1, 0))：自动唤醒 gather_wood
-            self.state.set_status({"pos": [16.5, 64.0, 0.5], "dimension": "overworld", "is_day": True})
+            # 3) 跨入新区块并离开失败点 24 格：自动唤醒 gather_wood
+            self.state.set_status({"pos": [24.5, 64.0, 0.5], "dimension": "overworld", "is_day": True})
             r_wake = rule_only.choose(self.state)
             self.assertIsNone(rule_only.environment_block("acq:wood"))
             self.assertEqual(r_wake.skill.name, "gather_wood")
@@ -265,7 +265,7 @@ class WorldMemoPolicyTests(unittest.TestCase):
             pos=(0.5, 64.0, 0.5),
             blocks={
                 (10, 63, 0): "grass_block",
-                (21, 63, 0): "grass_block",
+                (26, 63, 0): "grass_block",
                 (23, 64, 0): "oak_log",
                 (23, 65, 0): "oak_log",
                 (23, 66, 0): "oak_log",
@@ -277,7 +277,7 @@ class WorldMemoPolicyTests(unittest.TestCase):
         captured_prompts: list[str] = []
         replies = [
             _make_llm_reply("gather_wood", {"count": 3}, "先尝试砍树"),
-            _make_llm_reply("scout_island", {"radius": 32}, "跨区块找树"),
+            _make_llm_reply("scout_island", {"radius": 32}, "外迁至少 24 格找树"),
             _make_llm_reply("gather_wood", {"count": 3}, "唤醒后砍树"),
         ]
 

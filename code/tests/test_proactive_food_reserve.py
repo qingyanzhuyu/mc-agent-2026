@@ -181,7 +181,7 @@ class TestProactiveFoodReserve(unittest.TestCase):
         self.assertTrue(errs)
         self.assertTrue(make("gather_food", {"target_restore": 64, "cook": True}).can_start(st_fed))
 
-    def test_cook_only_no_progress_blocks_redispatch_until_chunk_changes_without_hunting(self):
+    def test_cook_only_no_progress_blocks_redispatch_until_leaving_failure_area_without_hunting(self):
         planner = RulePlanner(min_verified="offline")
         world = _ForageFoodWorld(
             items={"stone_sword": 1, "cooked_beef": 2, "beef": 4, "coal": 1, "furnace": 1},
@@ -209,6 +209,10 @@ class TestProactiveFoodReserve(unittest.TestCase):
         self.assertIsNone(planner.choose_proactive_survival(state))
 
         state.set_status({**state.snapshot(), "pos": [16.5, 64.0, 0.5]})
+        planner.refresh_environment_blocks(state)
+        self.assertIsNone(planner.choose_proactive_survival(state))
+
+        state.set_status({**state.snapshot(), "pos": [24.5, 64.0, 0.5]})
         planner.refresh_environment_blocks(state)
         resumed = planner.choose_proactive_survival(state)
         self.assertEqual(resumed.skill.name, "gather_food")

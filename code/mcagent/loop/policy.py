@@ -6,7 +6,7 @@ from __future__ import annotations
 
 from collections import deque
 from copy import copy
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 import math
 import time
 from typing import TYPE_CHECKING, Any, Callable, Collection, Iterator, Mapping, Optional
@@ -21,13 +21,14 @@ from ..skills import base as skill_base
 from ..skills import camp_plan as _camp_plan
 from ..skills.furnace_lease import best_fuel_for
 from ..skills.iron import SmeltIron, has_active_iron_lease, has_ready_iron_lease
-from ..skills.items import AIR, bare, best_axe, best_pickaxe
+from ..skills.items import AIR, PICKAXE_ORDER, PLACEABLE_BLOCKS, bare, best_axe, best_pickaxe
 from ..skills.mine_return import is_in_known_mine
 from ..skills.nether_portal import nether_preflight_missing
 from ..skills.night_shelter import (
     NightShelter, NightShelterSiteBlocked, hostile_clear, is_night_pickaxe_window, is_night_shelter_window,
     safe_for_night_work,
     safe_for_shelter_work, shelter_at_stance, shelter_hazard, should_open_shelter,
+    _CAP_BLOCK_ORDER,
 )
 from ..skills.recipes import RECIPES
 from ..skills.shelter_work import night_pickaxe_target, shelter_mining_suspended, shelter_work_candidates
@@ -45,7 +46,7 @@ from ..skills.survival_food import (
     inventory_food_restore,
     raw_meat_count,
 )
-from ..skills.world_memo import format_memo_summary, memo_for
+from ..skills.world_memo import ALL_LOG_BLOCKS, format_memo_summary, memo_for
 from . import subgoals as subgoals_mod
 from .context import DecisionContext, ObjectiveRecord, count_pending_landmark_goals, is_daytime
 from .goals import (
@@ -97,6 +98,24 @@ DEFAULT_RECON_INITIAL_DELAY_S: float = 300.0
 _WOOD_STOCK_RETRY_S = 90.0
 _WOOD_STOCK_RETRY_MOVE = 16.0
 _WOOD_STOCK_RETRY_ASCENT = 8.0
+_ENV_BLOCK_WAKE_DIST = 24.0
+_ENV_BLOCK_TTL_S = 120.0
+_ENV_BLOCK_MAX_CELLS = 16
+
+# These failures rule out the current stance, not the entire chunk.
+_LOCAL_ENV_PREDICATES = frozenset({"mine_exit_route", "safe_night_shelter_site"})
+# Newer stance/worksite recovery paths keep their existing cell and inventory wake.
+_STANCE_ENV_PREDICATES = frozenset({
+    "safe_scout_route", "reachable_log_route", "safe_placement_site:crafting_table",
+    "shelter_pick_durability", "covered_mining_face", "covered_station:crafting_table",
+    "covered_station:furnace", "station_ready:furnace",
+})
+_ENV_WAKE_ITEMS = {
+    "exposed_iron": ("raw_iron", "raw_iron_block", "iron_ingot"),
+    "mine_exit_route": (*PICKAXE_ORDER, *PLACEABLE_BLOCKS),
+    "safe_night_shelter_site": (*PICKAXE_ORDER, *_CAP_BLOCK_ORDER, *_camp_plan.PLANK_ITEMS),
+    "station_ready:crafting_table": ("chest", "crafting_table", *ALL_LOG_BLOCKS, *_camp_plan.PLANK_ITEMS),
+}
 
 
 @dataclass
@@ -348,63 +367,198 @@ def _nether_blast_blocks(state: State) -> int:
     return total_cobble(state) + state.count("stone_bricks") + state.count("blackstone")
 
 
-@dataclass
-class _EnvironmentBlock:
+_Chunk = tuple[str, int, int]
+_ChunkPosition = tuple[_Chunk, float, float]
+
+
+def _environment_position(status: dict) -> Optional[_ChunkPosition]:
+    pos = status.get("pos")
+    if not isinstance(pos, (list, tuple)) or len(pos) != 3:
+        return None
+    x, _, z = pos
+    if not all(isinstance(n, (int, float)) and math.isfinite(n) for n in (x, z)):
+        return None
+    dim = str(status.get("dimension") or "overworld")
+    return (dim, math.floor(x / 16), math.floor(z / 16)), x, z
+
+
+def _local_environment_observation(error: EnvBlocked, state: State, status: dict) -> Any:
+    wake_on = error.wake_on
+    if wake_on == "inventory_changed":
+        return None if state.inventory_dirty else _inv_fingerprint(state.inventory)
+    if wake_on in ("wheat_seed_search_ready", "shelter_hard_face"):
+        return None  # Each of these owns its own wake evidence.
+    if wake_on == "survey_spiral_ready":
+        return status.get("dimension") or "overworld"
+    if wake_on in ("day", "night"):
+        is_day = status.get("is_day")
+        return is_day if isinstance(is_day, bool) else None
+    pos = status.get("pos")
+    if (not isinstance(pos, (list, tuple)) or len(pos) != 3
+            or not all(isinstance(n, (int, float)) and math.isfinite(n) for n in pos)):
+        return None
+    dim = status.get("dimension")
+    if wake_on == "pit_exit_or_inventory_changed":
+        return dim, tuple(pos), _inv_fingerprint(state.inventory)
+    cell = tuple(map(math.floor, pos))
+    if wake_on == "cell_inventory_or_night_changed":
+        return state.world_scope(), cell, _inv_fingerprint(state.inventory), is_night_shelter_window(status)
+    if error.missing_predicate in _STANCE_ENV_PREDICATES:
+        return dim, cell, _inv_fingerprint(state.inventory)
+    return str(dim or "overworld"), cell
+
+
+@dataclass(frozen=True)
+class _EnvironmentFailure:
     error: EnvBlocked
+    regional: bool
+    position: Optional[_ChunkPosition]
     observation: Any
+    inventory_baseline: tuple[tuple[str, int], ...] = ()
+
+    @classmethod
+    def observe(cls, error: EnvBlocked, state: State, status: dict) -> _EnvironmentFailure:
+        predicate = error.missing_predicate
+        combined = error.wake_on == "cell_or_inventory_changed" and predicate not in _STANCE_ENV_PREDICATES
+        regional = error.wake_on == "chunk_moved" or (combined and predicate not in _LOCAL_ENV_PREDICATES)
+        pos = _environment_position(status) if regional else None
+        observation = None if regional else _local_environment_observation(error, state, status)
+        baseline = cls.observe_inventory(error, state) if combined else ()
+        return cls(error, regional, pos, observation, baseline)
 
     @staticmethod
-    def observe(error: EnvBlocked, state: State) -> Any:
-        if error.wake_on == "inventory_changed":
-            return _inv_fingerprint(state.inventory) if not state.inventory_dirty else None
-        if error.wake_on == "wheat_seed_search_ready":
-            return None  # The seed search owns its regional pause and deadline.
-        if error.wake_on == "shelter_hard_face":
-            return None  # The shelter latch, not position or inventory fingerprints, is the evidence.
-        status = state.snapshot()
-        if error.wake_on == "survey_spiral_ready":
-            return status.get("dimension") or "overworld"
-        if error.wake_on in ("day", "night"):
-            return status.get("is_day") if isinstance(status.get("is_day"), bool) else None
-        pos = status.get("pos")
-        if not isinstance(pos, (list, tuple)) or len(pos) != 3:
-            return None
-        if error.wake_on == "cell_inventory_or_night_changed":
-            if not all(isinstance(n, (int, float)) and math.isfinite(n) for n in pos):
-                return None
-            return (state.world_scope(), tuple(map(math.floor, pos)), _inv_fingerprint(state.inventory),
-                    is_night_shelter_window(status))
-        if error.wake_on in ("cell_or_inventory_changed", "pit_exit_or_inventory_changed"):
-            if not all(isinstance(n, (int, float)) and math.isfinite(n) for n in pos):
-                return None
-            stance = tuple(pos) if error.wake_on == "pit_exit_or_inventory_changed" else tuple(map(math.floor, pos))
-            return status.get("dimension"), stance, _inv_fingerprint(state.inventory)
-        if not all(isinstance(n, (int, float)) and math.isfinite(n) for n in (pos[0], pos[2])):
-            return None
-        return status.get("dimension"), math.floor(pos[0] / 16), math.floor(pos[2] / 16)
+    def observe_inventory(error: EnvBlocked, state: State) -> tuple[tuple[str, int], ...]:
+        if state.inventory is None:
+            return ()
+        predicate = error.missing_predicate
+        items = _ENV_WAKE_ITEMS.get(predicate, (predicate.removeprefix("minecraft:"),))
+        return tuple((item, state.count(item)) for item in items)
 
-    def wake_if_changed(self, state: State) -> bool:
-        if self.error.wake_on == "wheat_seed_search_ready":
-            return wheat_seed_search_ready(state)
-        if self.error.wake_on == "shelter_hard_face":
-            return not shelter_mining_suspended(shelter_at_stance(state, state.snapshot()))
-        if self.error.wake_on == "survey_spiral_ready":
-            # 与体检前置共用站位冷却：同区块脱困或原地到期都能唤醒。
-            status = state.snapshot()
-            dim = status.get("dimension") or "overworld"
-            return dim != self.observation or not memo_for(state).is_survey_spiral_blocked(
-                status.get("pos"), dimension=dim,
-            )
-        current = self.observe(self.error, state)
-        if current is None or current == self.observation:
+    def update_inventory(self, state: State) -> Optional[_EnvironmentFailure]:
+        if (self.error.wake_on != "cell_or_inventory_changed"
+                or self.error.missing_predicate in _STANCE_ENV_PREDICATES
+                or state.inventory_dirty or state.inventory is None):
+            return self
+        if not self.inventory_baseline:
+            return replace(self, inventory_baseline=self.observe_inventory(self.error, state))
+        if any(state.count(item) > count for item, count in self.inventory_baseline):
+            return None
+        return self
+
+
+@dataclass
+class _EnvironmentBlock:
+    clock: Callable[[], float]
+    pending: Optional[_EnvironmentFailure] = None
+    blocked_cells: dict[_Chunk, float] = field(default_factory=dict)
+    blocked_sites: dict[_Chunk, _EnvironmentFailure] = field(default_factory=dict)
+    returned_cell: Optional[_Chunk] = None
+
+    @property
+    def error(self) -> Optional[EnvBlocked]:
+        failure = self.pending
+        if failure is None and self.returned_cell is not None:
+            failure = self.blocked_sites[self.returned_cell]
+        return failure.error if failure is not None else None
+
+    def copy(self) -> _EnvironmentBlock:
+        # The evidence records are immutable; only the maps and active state are owned by the planner.
+        return replace(self, blocked_cells=self.blocked_cells.copy(), blocked_sites=self.blocked_sites.copy())
+
+    def _forget(self, cell: _Chunk) -> None:
+        del self.blocked_cells[cell]
+        del self.blocked_sites[cell]
+        if self.returned_cell == cell:
+            self.returned_cell = None
+
+    def _expire(self, now: float) -> None:
+        # Insertion order is the order of observed failures, not visits.
+        while self.blocked_cells:
+            oldest = next(iter(self.blocked_cells))
+            if now - self.blocked_cells[oldest] < _ENV_BLOCK_TTL_S:
+                break
+            self._forget(oldest)
+
+    def record(self, failure: _EnvironmentFailure) -> None:
+        self.pending = failure
+        self.returned_cell = None
+        if failure.position is not None:
+            now = self.clock()
+            self._expire(now)
+            cell = failure.position[0]
+            if cell in self.blocked_cells:
+                self._forget(cell)
+            elif len(self.blocked_cells) >= _ENV_BLOCK_MAX_CELLS:
+                self._forget(next(iter(self.blocked_cells)))
+            self.blocked_cells[cell] = now
+            self.blocked_sites[cell] = failure
+
+    def _left_region(self, origin: _ChunkPosition, current: _ChunkPosition) -> bool:
+        cell, x, z = current
+        if cell == origin[0] or cell in self.blocked_cells:
             return False
-        if self.error.wake_on == "pit_exit_or_inventory_changed" and self.observation is not None:
-            dim, pos, inv = current
-            blocked_dim, blocked_pos, blocked_inv = self.observation
+
+        def far_enough(pos: _ChunkPosition) -> bool:
+            other, px, pz = pos
+            return other[0] != cell[0] or math.hypot(x - px, z - pz) >= _ENV_BLOCK_WAKE_DIST
+
+        return far_enough(origin) and all(
+            far_enough(site.position) for site in self.blocked_sites.values() if site.position is not None
+        )
+
+    def _refresh_pending(self, failure: _EnvironmentFailure, state: State, status: dict,
+                         current: Optional[_ChunkPosition]) -> Optional[_EnvironmentFailure]:
+        if failure.regional:
+            if current is None:
+                return failure
+            if failure.position is None:
+                return replace(failure, position=current)
+            return None if self._left_region(failure.position, current) else failure
+        error, previous = failure.error, failure.observation
+        wake_on = error.wake_on
+        if isinstance(error, NightShelterSiteBlocked) and not is_night_shelter_window(status):
+            return None
+        if wake_on == "wheat_seed_search_ready":
+            return None if wheat_seed_search_ready(state) else failure
+        if wake_on == "shelter_hard_face":
+            return None if not shelter_mining_suspended(shelter_at_stance(state, status)) else failure
+        if wake_on == "survey_spiral_ready":
+            dim = status.get("dimension") or "overworld"
+            ready = dim != previous or not memo_for(state).is_survey_spiral_blocked(status.get("pos"), dimension=dim)
+            return None if ready else failure
+
+        obs = _local_environment_observation(error, state, status)
+        if obs is None or obs == previous:
+            return failure
+        if wake_on == "pit_exit_or_inventory_changed" and previous is not None:
+            dim, pos, inv = obs
+            blocked_dim, blocked_pos, blocked_inv = previous
             if dim == blocked_dim and inv == blocked_inv and same_scout_recovery_area(pos, blocked_pos):
-                return False
-        previous, self.observation = self.observation, current
-        return (current is (self.error.wake_on == "day")) if self.error.wake_on in ("day", "night") else (previous is not None)
+                return failure
+        ready = obs is (wake_on == "day") if wake_on in ("day", "night") else previous is not None
+        return None if ready else replace(failure, observation=obs)
+
+    def refresh(self, state: State, status: dict, current: Optional[_ChunkPosition]) -> None:
+        self._expire(self.clock())
+        for cell, site in tuple(self.blocked_sites.items()):
+            updated = site.update_inventory(state)
+            if updated is None:
+                self._forget(cell)
+            elif updated is not site:
+                self.blocked_sites[cell] = updated
+        if self.pending is not None:
+            pending = self.pending.update_inventory(state)
+            self.pending = None if pending is None else self._refresh_pending(pending, state, status, current)
+
+        if current is None:
+            return
+        cell = current[0]
+        if cell in self.blocked_cells:
+            self.returned_cell = cell
+        elif self.returned_cell is not None:
+            origin = self.blocked_sites[self.returned_cell].position
+            if origin is not None and self._left_region(origin, current):
+                self.returned_cell = None
 
 
 @dataclass
@@ -659,15 +813,22 @@ class RulePlanner:
 
     def record_environment_block(self, skill: Skill, error: EnvBlocked, state: State) -> None:
         self._extract_pos(state)
-        observed = _EnvironmentBlock.observe(error, state)
+        failure = _EnvironmentFailure.observe(error, state, state.snapshot())
+
+        def record(goal: str) -> None:
+            block = self._environment_blocks.get(goal)
+            if block is None:
+                block = self._environment_blocks[goal] = _EnvironmentBlock(self._clock)
+            block.record(failure)
+
         if skill.name == "craft_gear" and error.missing_predicate == CRAFT_TABLE_WORKSITE:
             # Different recipes cannot change the same missing 3×3 worksite.
             cls = type(skill)
             for item in cls.params["item"].choices:
                 if item != "stick":
-                    self._environment_blocks[cls.goal.format(item=item)] = _EnvironmentBlock(error, observed)
+                    record(cls.goal.format(item=item))
         else:
-            self._environment_blocks[skill.goal] = _EnvironmentBlock(error, observed)
+            record(skill.goal)
         if skill.name == "gather_wood" and error.missing_predicate in ("mine_exit_route", "mine_exit_pickaxe"):
             if (site := _WoodStockSite.observe(state)) is not None:
                 self._wood_mine_block = site
@@ -676,11 +837,13 @@ class RulePlanner:
 
     def refresh_environment_blocks(self, state: State) -> list[str]:
         self._extract_pos(state)
-        for key, block in list(self._environment_blocks.items()):
-            if block.wake_if_changed(state) or (
-                isinstance(block.error, NightShelterSiteBlocked) and not is_night_shelter_window(state.snapshot())
-            ):
-                del self._environment_blocks[key]
+        if self._environment_blocks:
+            status = state.snapshot()
+            current = _environment_position(status)
+            for key, block in list(self._environment_blocks.items()):
+                block.refresh(state, status, current)
+                if block.pending is None and not block.blocked_cells:
+                    del self._environment_blocks[key]
 
         now = self._clock()
         woken_hubs: list[str] = []

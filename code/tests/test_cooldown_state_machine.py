@@ -337,7 +337,7 @@ class CooldownStateMachineTests(unittest.TestCase):
         def sleep_until_moved(seconds):
             clock.sleep(seconds)
             if clock.now >= 1180.0:
-                client.pos[0] = 17.0
+                client.pos[0] = 24.0
 
         cfg = LoopConfig(idle_sleep_s=1.0, max_seconds=185.0, target_goal="diamond",
                          stop_on_goal=True, enable_monitor=False, enable_roadside_scan=False)
@@ -871,8 +871,8 @@ class CooldownStateMachineTests(unittest.TestCase):
         self.assertEqual(getattr(respawn_dec.skill, "name", None), "scout_island")
         self.assertTrue(respawn_dec.environment_recovery)
 
-        # 换到新区块后：chunk_moved 挂起被唤醒，若再次挂起则新区块拥有独立恢复预算
-        state.set_status({"dimension": "overworld", "pos": [17.0, 64.0, 1.0]})
+        # 离开受阻点 24 格后唤醒；再次挂起时新区块拥有独立恢复预算。
+        state.set_status({"dimension": "overworld", "pos": [25.0, 64.0, 1.0]})
         self.assertEqual(planner.blocked_targets(state, "iron"), {})
         planner.record_environment_block(_FindOre(), err, state)
         fresh_dec = planner.choose(state)

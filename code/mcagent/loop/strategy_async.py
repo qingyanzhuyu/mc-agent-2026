@@ -76,7 +76,8 @@ class SkillFallbackRetry:
             self._inventory = inv
         return _SkillRecoveryContext(
             scope, tuple(map(math.floor, pos)), day, is_night_shelter_window(st),
-            self._counts, frozenset(planner.rules._environment_blocks),
+            self._counts, frozenset(key for key, block in planner.rules._environment_blocks.items()
+                                    if block.error is not None),
         )
 
     def waiting(self, planner: "CampaignPlanner", state: State, now: float) -> bool:
@@ -221,9 +222,7 @@ def dispatch_async_objective(
     completed_snap = set(p.rules.completed_advancements)
     fails_snap = dict(p.rules.ep_goal_fails)
     elapsed_snap = dict(p.rules.ep_goal_elapsed)
-    blocks_snap = {
-        k: type(v)(v.error, v.observation) for k, v in p.rules._environment_blocks.items()
-    }
+    blocks_snap = {key: block.copy() for key, block in p.rules._environment_blocks.items()}
     hub_susp_snap = dict(p.rules._hub_suspensions)
     abandoned_snap = set(p.rules._abandoned_goals)
     timeout_budget = max(0.05, float(state.config.model_timeout_s))
@@ -531,6 +530,8 @@ def select_legacy_skill_llm(planner: "CampaignPlanner", state: State, recent_fai
     except LLMError as e:
         errors = [f"LLMError: {e}"]
         used = max(1, used)
+    if chosen is not None:
+        planner.rules.refresh_environment_blocks(state)
     if chosen is not None and planner.rules.environment_block(chosen.goal):
         errors.append(f"{chosen.goal} 环境条件尚未变化")
         chosen = None

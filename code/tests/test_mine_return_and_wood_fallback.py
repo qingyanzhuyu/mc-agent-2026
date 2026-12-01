@@ -100,12 +100,21 @@ class WoodStockFallbackTests(unittest.TestCase):
 
         self.now += 89
         self.assertNotEqual(self._choose(pos=(16.5, 68, 0.5), cobblestone=1).reason, _WOOD_STOCK)
+        self.assertIsNotNone(self.planner.rules.environment_block("acq:wood"))
+        self.assertEqual(self._choose(pos=(39.5, 68, 0.5)).reason, _WOOD_STOCK)
         self.assertIsNone(self.planner.rules.environment_block("acq:wood"))
+
+        # Once the regional block wakes, test the independent same-site retry timer.
+        self.planner.record_skill_outcome("gather_wood", ok=False)
+        self._stock_skill()
+        self.planner.record_skill_outcome("gather_wood", ok=False)
+        self.now += 89
+        self.assertNotEqual(self._choose(cobblestone=2).reason, _WOOD_STOCK)
         self.now += 1
         self._stock_skill()
         self.planner.record_skill_outcome("gather_wood", ok=False)
-        self.assertNotEqual(self._choose(cobblestone=2).reason, _WOOD_STOCK)
-        self.assertEqual(self._choose(pos=(33.5, 68, 0.5)).reason, _WOOD_STOCK)
+        self.assertNotEqual(self._choose(cobblestone=3).reason, _WOOD_STOCK)
+        self.assertEqual(self._choose(pos=(56.5, 68, 0.5)).reason, _WOOD_STOCK)
         self.planner.record_skill_outcome("gather_wood", ok=False)
         self._stock_skill()  # Moving far enough resets the failure budget.
         self.planner.record_skill_outcome("gather_wood", ok=True)

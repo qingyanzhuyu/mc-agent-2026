@@ -193,9 +193,7 @@ def _make_probe_planner(
     if abandoned_goals or hub_suspensions:
         probe._abandoned_goals = set(abandoned_goals) | set(hub_suspensions or ())
     if environment_blocks:
-        probe._environment_blocks = {
-            k: type(v)(v.error, v.observation) for k, v in dict(environment_blocks).items()
-        }
+        probe._environment_blocks = {key: block.copy() for key, block in environment_blocks.items()}
     return probe
 
 

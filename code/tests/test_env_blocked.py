@@ -97,6 +97,8 @@ class EnvironmentBlockTests(unittest.TestCase):
         self.state.set_status({"dimension": "overworld", "pos": [-16, 62, 0]})
         self.assertIn("tools", planner.blocked_targets(self.state, "tools"))
         self.state.set_status({"dimension": "overworld", "pos": [-17, 62, 0]})
+        self.assertIn("tools", planner.blocked_targets(self.state, "tools"))
+        self.state.set_status({"dimension": "overworld", "pos": [-25, 62, 0]})
         self.assertEqual(planner.blocked_targets(self.state, "tools"), {})
         self.assertIn("iron", [step.step_goal.id for step in planner._rank(self.state)])
 

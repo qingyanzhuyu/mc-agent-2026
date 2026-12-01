@@ -808,6 +808,9 @@ class GatherFoodTests(unittest.TestCase):
         self.assertIsNotNone(planner.environment_block(skill.goal))
         state.set_status({**state.snapshot(), "pos": [16.5, 64, 0.5]})
         planner.refresh_environment_blocks(state)
+        self.assertIsNotNone(planner.environment_block(skill.goal))
+        state.set_status({**state.snapshot(), "pos": [32.5, 64, 0.5]})
+        planner.refresh_environment_blocks(state)
         self.assertIsNone(planner.environment_block(skill.goal))
 
     def test_recovery_with_three_blocks_of_progress_keeps_the_shared_prey_limit(self):
