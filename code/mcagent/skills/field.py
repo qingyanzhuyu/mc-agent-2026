@@ -203,7 +203,8 @@ def settle_local_status(ex, state):
 
 def move_local(ex, state, pos, *, rng=1, max_distance=16, require_move=False, retries=None, entity_id=None):
     """§3.1、§3.4、§4.1：验证站位；指定已观测掉落物时走到实体的拾取距离。"""
-    _bounded(rng, 1, 4, "局部移动到达范围")
+    if type(rng) not in (int, float) or not 0 <= rng <= 4:
+        raise Replan("局部移动到达范围必须在 0–4 格之间")
     _bounded(max_distance, 1, 64, "局部移动最远范围")
     pos = _position(pos)
     before = state.refresh_status(ex.client, max_age_s=0)
@@ -461,6 +462,10 @@ def _drop_name(entity):
     return bare(name if sep and count.isascii() and count.isdigit() and int(count) > 0 else item)
 
 
+class DropPickupUnconfirmed(Replan):
+    """尝试靠近现场掉落物后，背包未确认收齐。"""
+
+
 def collect_drops(ex, state, item, count=1, *, radius=8, max_targets=4, observed=None):
     """§3.2、§3.5、§4.1：局部拾取。传入本批实体快照时不重扫，返回实际拾取量（可为 0）。"""
     _bounded(count, 1, 64, "本批拾取数量")
@@ -487,7 +492,14 @@ def collect_drops(ex, state, item, count=1, *, radius=8, max_targets=4, observed
             break
         attempted.add(target["id"])
         if observed is None:
-            yield from move_local(ex, state, target["pos"], max_distance=radius, require_move=True)
+            try:
+                # §4.1: range < 1 微调到目标；普通 GoalNear 可能停在拾取范围外。
+                yield from move_local(ex, state, target["pos"], rng=0.5, max_distance=radius, require_move=True)
+            except Replan as exc:
+                code, extra = failure(exc)
+                if code not in ("path_not_found", "unreachable") or "抢占" in str(exc):
+                    raise
+                yield rec("move_to", pos=target["pos"], error_code=code, error=extra)
         else:
             try:
                 yield from move_local(ex, state, target["pos"], max_distance=radius,
@@ -503,7 +515,7 @@ def collect_drops(ex, state, item, count=1, *, radius=8, max_targets=4, observed
     if observed is not None:
         return gained
     if attempted:
-        raise Replan(f"向 {item} 掉落物移动后未确认拾齐 {count} 个，重新观察后再选点")
+        raise DropPickupUnconfirmed(f"向 {item} 掉落物移动后未确认拾齐 {count} 个，重新观察后再选点")
     raise EnvBlocked(f"未观察到可局部拾取的 {item} 掉落物",
                      missing_predicate=f"visible_drop:{item}",
                      searched_volume=f"半径 {radius} 格、最多 40 个实体",

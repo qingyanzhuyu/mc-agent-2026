@@ -11,7 +11,10 @@ from weakref import WeakKeyDictionary
 
 from ..runtime import EnvBlocked, Replan, has_equipped_armor
 from .base import Param, Skill, _COOLDOWN, failure, rec
-from .field import _fresh_block, _grounded, clear_placement_cover, collect_drops, is_placement_space, move_local
+from .field import (
+    DropPickupUnconfirmed, _fresh_block, _grounded, clear_placement_cover, collect_drops,
+    is_placement_space, move_local,
+)
 from .furnace import collect_furnace, inspect_furnace, load_furnace
 from .furnace_lease import (
     EXTENDED_FUEL_BURNS, IRON_LEASE_PICKUP_LEAD_S, FurnaceLease, IronWindowDeferred, SMELTING_STATIONS,
@@ -85,6 +88,7 @@ PROSPECT_WIDE_STRIDE = 4
 SHALLOW_IRON_Y = 16
 MAX_PROSPECT_STEPS = 56
 MAX_ORE_ROUTE_FAILURES = 3
+ORE_VEIN_RADIUS = 3.5  # 与慢路由失败的矿簇判据一致。
 POLL_SECONDS = 2.0  # §4.9: 每次查看都会重新打开炉窗，不用高频轮询。
 # 同连接、维度、区块和生存阶段共享不可达矿点记忆，及水矿洞/已耗尽矿井区块黑名单。
 _SESSION_EXCLUDED = WeakKeyDictionary()
@@ -152,7 +156,7 @@ def _exhausted_shafts_for(client: object, dim: str) -> set[tuple[int, int]]:
 
 
 class _OreDropUncollected(Replan):
-    """合规工具挖掘且无告警，但掉落物未立即入包；矿脉尚有邻矿时可继续采完。"""
+    """合规挖掘和局部拾取后，仍未确认预期掉落物入包。"""
 
 
 def _is_ore_preemption(err: Replan, code: str) -> bool:
@@ -579,11 +583,12 @@ class SmeltIron(Skill):
         if state.count(expected_drop) <= before and callable(getattr(ex.client, "get_entities", None)):
             try:
                 yield from collect_drops(ex, state, expected_drop, count=1, radius=6, max_targets=2)
-            except Replan:
-                pass
-            state.refresh_inventory(ex.client)
+            except (EnvBlocked, DropPickupUnconfirmed):
+                # 掉落可能在扫描期间被吸入；空扫描不代表背包没变。
+                state.invalidate_inventory()
+                state.refresh_inventory(ex.client)
         if state.count(expected_drop) <= before:
-            raise _OreDropUncollected(f"挖掘 {pos} 后背包 {expected_drop} 未确认增加或工具告警：")
+            raise _OreDropUncollected(f"挖掘 {pos} 后背包 {expected_drop} 未确认增加")
         if expected_drop == "raw_iron_block":
             yield from self._unpack_raw_iron_blocks(ex, state)
 
@@ -948,6 +953,28 @@ class SmeltIron(Skill):
             wake_on="chunk_moved",
         )
 
+    def _skip_uncollected_ore(self, ex, state, pos, previous_loss, candidates, excluded):
+        cell = tuple(pos)
+        excluded.add(cell)
+        nearby = self._ore_candidates(ex, state, radius=8, excluded=excluded, max_dy=4.0)
+        same_vein = previous_loss is not None and math.dist(previous_loss, cell) <= ORE_VEIN_RADIUS
+        blocked = set()
+        if same_vein:
+            # 挖掉第二块可能露出之前未见的矿；以两次失收为种子，纳入相连的已观测矿格。
+            observed = {tuple(p) for p in (*candidates, *nearby)} - excluded
+            blocked = {p for p in observed if min(math.dist(p, cell), math.dist(p, previous_loss)) <= ORE_VEIN_RADIUS}
+            frontier = list(blocked)
+            observed.difference_update(blocked)
+            while frontier and observed:
+                anchor = frontier.pop()
+                neighbors = {p for p in observed if math.dist(p, anchor) < 2}
+                frontier.extend(neighbors)
+                blocked.update(neighbors)
+                observed.difference_update(neighbors)
+            excluded.update(blocked)
+        yield rec("ore_route_skip", pos=pos, error_code="drop_uncollected", vein_blacklisted=len(blocked))
+        return same_vein, any(tuple(p) not in excluded for p in nearby)
+
     def _sweep_adjacent_vein(
         self, ex: "Executor", state: "State", excluded: set[tuple[int, int, int]],
     ) -> Iterator[dict]:
@@ -955,6 +982,7 @@ class SmeltIron(Skill):
         if self.args["count"] < 2 or best_pickaxe(state) not in STONE_OR_BETTER_PICKS:
             return
         vein_cap = min(16, max(12, self.args["count"] + 6)) if self.args["count"] >= 3 else min(12, self.args["count"] + 6)
+        previous_loss = None
         for _ in range(vein_cap):
             if state.count("raw_iron") >= vein_cap or best_pickaxe(state) not in STONE_OR_BETTER_PICKS:
                 return
@@ -964,14 +992,23 @@ class SmeltIron(Skill):
             vpos = nearby[0]
             try:
                 yield from self._mine(ex, state, vpos, IRON_ORES, "raw_iron")
+            except _OreDropUncollected:
+                same_vein, _ = yield from self._skip_uncollected_ore(
+                    ex, state, vpos, previous_loss, nearby, excluded,
+                )
+                if same_vein:
+                    return
+                previous_loss = tuple(vpos)
             except Replan as err:
-                if _is_ore_preemption(err, failure(err)[0]):
+                code, _ = failure(err)
+                if code in ("dead", "not_ready") or _is_ore_preemption(err, code):
                     raise
                 excluded.add(tuple(vpos))
                 state.refresh_inventory(ex.client)
                 if best_pickaxe(state) not in STONE_OR_BETTER_PICKS:
                     return
-                continue
+            else:
+                previous_loss = None
 
     def _collect(self, ex: "Executor", state: "State") -> Iterator[dict]:
         if state.count("raw_iron_block") >= 1:
@@ -999,6 +1036,7 @@ class SmeltIron(Skill):
             else len(excluded)
         )
         checked_wide_shallow = False
+        previous_loss = None
         for _ in range(self.args["count"] + MAX_ORE_ROUTE_FAILURES + 4):
             # 同一深洞常返回多块矿。直达预算用完后，只试一次 64 格浅表露矿便切入近场阶梯探矿。
             in_reach_only = route_failures >= MAX_ORE_ROUTE_FAILURES
@@ -1006,11 +1044,14 @@ class SmeltIron(Skill):
             if not candidates:
                 if state.count("raw_iron"):
                     return
+                before_prospect = state.count("raw_iron")
                 candidates = yield from self._prospect(
                     ex, state, excluded,
                     in_reach_only=in_reach_only,
                     checked_wide_shallow=checked_wide_shallow,
                 )
+                if state.count("raw_iron") > before_prospect:
+                    previous_loss = None
                 if in_reach_only:
                     checked_wide_shallow = True
                 if state.count("raw_iron") >= self.args["count"]:
@@ -1022,14 +1063,14 @@ class SmeltIron(Skill):
             try:
                 yield from self._mine(ex, state, pos, IRON_ORES, "raw_iron")
             except _OreDropUncollected:
-                excluded.add(tuple(pos))
-                state.refresh_inventory(ex.client)
-                has_more = bool(self._ore_candidates(ex, state, radius=8, excluded=excluded, max_dy=4.0))
-                if not has_more and state.count("raw_iron") < 1:
+                same_vein, has_more = yield from self._skip_uncollected_ore(
+                    ex, state, pos, previous_loss, candidates, excluded,
+                )
+                if not has_more and not (same_vein and any(tuple(p) not in excluded for p in candidates)):
+                    if state.count("raw_iron"):
+                        return
                     raise
-                yield rec("ore_route_skip", pos=pos, error_code="drop_uncollected")
-                if not has_more and state.count("raw_iron") >= 1:
-                    return
+                previous_loss = None if same_vein else tuple(pos)
                 continue
             except Replan as err:
                 code, _ = failure(err)
@@ -1067,7 +1108,7 @@ class SmeltIron(Skill):
                     # 防止逐块重试紧邻同矿脉 [-7, 5, 48] 浪费数分钟；快失败 path_not_found / dig_skip 仍仅拉黑单块。
                     vein_cluster = [pos] + [
                         c for c in candidates
-                        if tuple(c) != tuple(pos) and math.dist(c, pos) <= 3.5
+                        if tuple(c) != tuple(pos) and math.dist(c, pos) <= ORE_VEIN_RADIUS
                     ]
                     for vp in vein_cluster:
                         excluded.add(tuple(vp))
@@ -1089,6 +1130,7 @@ class SmeltIron(Skill):
                 yield rec("ore_route_skip", pos=pos, error_code=code)
                 state.refresh_inventory(ex.client)
                 continue
+            previous_loss = None
             if state.count("raw_iron") >= self.args["count"]:
                 yield from self._sweep_adjacent_vein(ex, state, excluded)
                 return

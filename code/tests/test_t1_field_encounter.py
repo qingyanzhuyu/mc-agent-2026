@@ -43,6 +43,29 @@ class FieldTests(unittest.TestCase):
         self.assertEqual([step["op"] for step in drive(collect_drops(ex, state, "arrow"), ex)], ["move_to"])
         self.assertEqual(state.count("arrow"), 1)
 
+    def test_drop_pickup_tries_another_entity_after_unreachable_path(self):
+        world = ScriptedWorld(blocks={(x, 63, 0): "stone" for x in range(4)})
+        drops = [
+            {"id": i, "type": "item", "name": "item", "item": "arrowx1", "pos": [x, 64, 0.5]}
+            for i, x in ((4, 2.4), (5, 3.45))
+        ]
+        for _ in range(2):
+            world.queue("get_entities", {"entities": drops})
+        world.queue("move_to", ApiError("path_not_found", "no path to first arrow"))
+
+        def move_into_pickup_range(w, *, pos, rng, **_):
+            # §4.1: range < 1 微调到目标；普通 GoalNear 可停在拾取范围之外。
+            landed = [pos[0] - 1, *pos[1:]] if rng >= 1 else list(pos)
+            w.st["pos"] = landed
+            if landed == drops[1]["pos"]:
+                w.items["arrow"] = 1
+            return {"pos": landed}
+
+        world.queue("move_to", move_into_pickup_range)
+        ex, state = world.session()
+        drive(collect_drops(ex, state, "arrow", radius=6, max_targets=2), ex)
+        self.assertEqual(state.count("arrow"), 1)
+
     def test_move_local_accepts_goal_near_arrival_jitter_and_rejects_far_miss(self):
         from mcagent.skills.field import move_local
 

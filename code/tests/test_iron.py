@@ -665,6 +665,80 @@ class SmeltIronTests(unittest.TestCase):
         with self.assertRaisesRegex(Replan, "raw_iron 未确认增加"):
             self.run_skill(world)
 
+    def test_pickup_during_empty_drop_scan_does_not_dig_the_next_ore(self):
+        first, second = (1, 65, 0), (2, 65, 0)
+        world = IronWorld(
+            blocks=dict.fromkeys((first, second), "iron_ore"),
+            views=[view(), view(output=1), view()],
+        )
+        world.no_drop = True
+
+        def scan_after_pickup(*, radius, types):
+            world.items["raw_iron"] = 1
+            return {"entities": []}
+
+        world.get_entities = scan_after_pickup
+        _, _, state = self.run_skill(world, count=1)
+        self.assertEqual(state.count("iron_ingot"), 1)
+        self.assertNotIn(first, world.blocks)
+        self.assertEqual(world.blocks.get(second), "iron_ore")
+
+    def test_two_missing_drops_blacklist_the_vein_across_dispatches(self):
+        first, second = (1, 65, 0), (2, 65, 0)
+        remaining = [(x, 65, 0) for x in range(3, 7)]
+        world = ProspectingWorld(
+            blocks=dict.fromkeys([first, second, *remaining], "iron_ore"),
+            exposed_after=dict.fromkeys(remaining, second),
+            views=[view(), view(output=1), view()],
+        )
+        world.no_drop = True
+
+        def scan_drops(*, radius, types):
+            world.calls.append(("get_entities", {"radius": radius, "types": types}))
+            return {"entities": []}
+
+        world.get_entities = scan_drops
+        ex, state = world.session()
+        with self.assertRaisesRegex(Replan, "raw_iron 未确认增加"):
+            drive(SmeltIron(count=2, async_lease=False), ex, state)
+        mining = [(op, args.get("pos", args.get("radius"))) for op, args in world.calls
+                  if op in ("dig", "get_entities")]
+        self.assertEqual(mining, [
+            ("dig", list(first)), ("get_entities", 6),
+            ("dig", list(second)), ("get_entities", 6),
+        ])
+
+        # 同一连接再派发时，已拉黑的矿仍在且更近，但应采另一处矿。
+        other = (0, 65, -4)
+        world.blocks[other] = "iron_ore"
+        world.no_drop = False
+        drive(SmeltIron(count=1, async_lease=False), ex, state)
+        self.assertEqual(state.count("iron_ingot"), 1)
+        self.assertNotIn(other, world.blocks)
+        self.assertTrue(all(world.blocks.get(pos) == "iron_ore" for pos in remaining))
+
+    def test_bonus_vein_sweep_stops_after_two_missing_drops(self):
+        productive = [(1, 65, 0), (1, 65, -1)]
+        missed = [(2, 65, 0), (2, 65, -1)]
+        untouched = (3, 65, 0)
+        world = IronWorld(
+            blocks=dict.fromkeys([*productive, *missed, untouched], "iron_ore"),
+            views=[view(), view(output=2), view()],
+        )
+        dig = world.dig
+
+        def dig_with_missing_drops(pos, **kwargs):
+            world.no_drop = tuple(pos) in missed
+            return dig(pos, **kwargs)
+
+        world.dig = dig_with_missing_drops
+        steps, _, state = self.run_skill(world, count=2)
+        skipped = {tuple(step["pos"]) for step in steps
+                   if step.get("error_code") == "drop_uncollected"}
+        self.assertEqual(skipped, set(missed))
+        self.assertEqual(world.blocks.get(untouched), "iron_ore")
+        self.assertEqual(state.count("iron_ingot"), 2)
+
     def test_does_not_dig_support_after_move(self):
         world = IronWorld(blocks={(8, 63, 0): "iron_ore"})
         move = world.move_to
