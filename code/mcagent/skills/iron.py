@@ -7,30 +7,35 @@ from __future__ import annotations
 import math
 import time
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Collection, Generator, Iterator, Optional, Sequence
+from typing import TYPE_CHECKING, Callable, Collection, Generator, Iterator, Optional, Sequence
 from weakref import WeakKeyDictionary
+
+from mcagent.cardhit import card_hit
 
 from ..client import ApiError
 from ..runtime import EnvBlocked, Replan, has_equipped_armor
 from .base import Param, Skill, _COOLDOWN, failure, rec
 from .field import (
-    DropPickupUnconfirmed, _fresh_block, _grounded, clear_placement_cover, collect_drops,
-    is_placement_space, move_local,
+    DropPickupUnconfirmed, LocalMoveMiss, _fresh_block, _grounded, clear_placement_cover,
+    collect_drops, is_placement_space, move_local, settle_local_status,
 )
 from .furnace import collect_furnace, inspect_furnace, load_furnace
 from .furnace_lease import (
     EXTENDED_FUEL_BURNS, IRON_LEASE_PICKUP_LEAD_S, FurnaceLease, IronWindowDeferred, SMELTING_STATIONS,
     checked_smelting_station, collect_leased, lease_book_for, load_and_lease, smelt_seconds_per_item,
 )
-from .items import AIR, NAV_FAIL_CODES, PLACEABLE_BLOCKS, STONE_OR_BETTER_PICKS, bare, best_pickaxe, block_name
+from .items import (
+    AIR, NAV_FAIL_CODES, PASSABLE_COVER, PLACEABLE_BLOCKS, STONE_OR_BETTER_PICKS,
+    bare, best_pickaxe, block_name,
+)
 from .mine_return import record_mine_trail
 from .mine_shaft import (
     branch_mine_level, column_has_water, column_touches_natural_cave, navigate_to_shaft, plug_or_detour_water,
     shaft_waypoints,
 )
 from .mining import (
-    CARDINALS, SOLID_SUPPORT, WATER_BLOCKS, MineStepUnsafe, MiningToolUnavailable, dry_footing,
-    matches_fluid, mine_step, prepare_mining_pick,
+    CARDINALS, MINE_FLUIDS, SOLID_SUPPORT, WATER_BLOCKS, MineStepUnsafe, MiningToolUnavailable,
+    dry_footing, matches_fluid, mine_step, prepare_mining_pick,
     safe_mine_column, try_craft_spare_stone_pick, under_feet,
 )
 from .nav import NavRouteBlocked, move_segmented, overlaps_player_aabb
@@ -46,7 +51,7 @@ from .sightline import (
     eye_to_block_dist,
 )
 from .survival_food import inventory_food_restore
-from .voxel_cache import has_batch_get_blocks, voxel_cache_for
+from .voxel_cache import Cell, get_cached_blocks, has_batch_get_blocks, voxel_cache_for
 from .windows import window_amount, window_section, window_view
 from .workstations import reclaim_field_station
 from .world_memo import memo_for
@@ -91,6 +96,12 @@ PROSPECT_RADIUS = 8
 PROSPECT_WIDE_STRIDE = 4
 SHALLOW_IRON_Y = 16
 MAX_PROSPECT_STEPS = 56
+SURFACE_RETRY_Y = 56
+SURFACE_START_TTL_S = 120.0
+_SURFACE_FLOORS = tuple(sorted(SOLID_SUPPORT))
+_SURFACE_CLEAR = AIR | PASSABLE_COVER
+_LAVA_BLOCKS = MINE_FLUIDS - WATER_BLOCKS
+_NOT_SURFACE_OBSTACLES = AIR | SOLID_SUPPORT | MINE_FLUIDS | {"", "unknown"}
 MAX_ORE_ROUTE_FAILURES = 3
 ORE_VEIN_RADIUS = 3.5  # 与慢路由失败的矿簇判据一致。
 _SURFACE_Y = 58
@@ -110,6 +121,7 @@ _SHORE_WATER = WATER_BLOCKS | {"seagrass", "tall_seagrass", "kelp", "kelp_plant"
 _SESSION_EXCLUDED = WeakKeyDictionary()
 _FLOODED_CHUNKS = WeakKeyDictionary()
 _EXHAUSTED_SHAFTS = WeakKeyDictionary()
+_SHALLOW_STARTS: WeakKeyDictionary[object, dict[str, dict[tuple[int, int], float]]] = WeakKeyDictionary()
 _TOOL_COOLDOWNS: WeakKeyDictionary[State, tuple[float, dict[str, int]]] = WeakKeyDictionary()
 
 
@@ -117,6 +129,7 @@ def reset_iron_memo() -> None:
     _SESSION_EXCLUDED.clear()
     _FLOODED_CHUNKS.clear()
     _EXHAUSTED_SHAFTS.clear()
+    _SHALLOW_STARTS.clear()
 
 
 def _candidate_iron_window_stance(st: dict, lease: FurnaceLease) -> bool:
@@ -169,6 +182,115 @@ def _exhausted_shafts_for(client: object, dim: str) -> set[tuple[int, int]]:
         by_dim = {}
         _EXHAUSTED_SHAFTS[client] = by_dim
     return by_dim.setdefault(dim, set())
+
+
+def _shallow_starts_for(client: object, dim: str) -> dict[tuple[int, int], float]:
+    starts = _SHALLOW_STARTS.setdefault(client, {}).setdefault(dim, {})
+    now = time.monotonic()
+    for column in [column for column, expiry in starts.items() if expiry <= now]:
+        del starts[column]
+    return starts
+
+
+def _has_surface_obstacle(ex: "Executor", cuts: Sequence[Cell]) -> bool:
+    # Inspect the support/roof/cut cells. A plain drop is not an obstacle.
+    blocks = get_cached_blocks(ex, [(x, y + dy, z) for x, y, z in cuts for dy in range(-1, 4)])
+    names = {bare(b.get("name")) for b in blocks.values()}
+    return not (names & _LAVA_BLOCKS) and bool(names - _NOT_SURFACE_OBSTACLES)
+
+
+def _dry_prospect_start(ex: "Executor", cell: Cell, *, force: bool = False) -> bool:
+    x, y, z = cell
+    floor, head = (x, y - 1, z), (x, y + 1, z)
+    blocks = get_cached_blocks(ex, (floor, cell, head), force=force)
+    return (
+        bare((blocks.get(floor) or {}).get("name")) in SOLID_SUPPORT
+        and all(bare((blocks.get(c) or {}).get("name")) in _SURFACE_CLEAR for c in (cell, head))
+        and not any((b.get("properties") or {}).get("waterlogged") in (True, "true") for b in blocks.values())
+        and any(safe_mine_column(ex, cut) and not column_has_water(ex, cut)
+                for cut in ((x + dx, y - 1, z + dz) for dx, dz in CARDINALS))
+    )
+
+
+def _retry_surface_start(
+    ex: "Executor", state: "State", status: dict,
+    eligible: Callable[[Cell], bool], attempted: set[tuple[int, int]],
+) -> Generator[dict, None, Cell | None]:
+    if len(attempted) >= 2:
+        return None
+    scope = state.world_scope()
+    dimension = status.get("dimension")
+
+    def dry_status(st: dict) -> bool:
+        return (state.world_scope() == scope and st.get("dimension") == dimension
+                and st.get("pos") is not None and st.get("on_ground") is True
+                and st.get("alive") is not False and st.get("ready") is not False
+                and not any(st.get(key) for key in ("in_water", "submerged", "in_lava", "in_vehicle", "on_fire")))
+
+    if not dry_status(status):
+        raise Replan("未确认地表站位安全，停止移动重开探矿")
+    origin = current = status["pos"]
+    found = ex.client.find_blocks(types=list(_SURFACE_FLOORS), radius=PROSPECT_RADIUS, limit=96)
+    sites = []
+    for block in found.get("blocks") or ():
+        pos = block.get("pos")
+        if (not isinstance(pos, (list, tuple)) or len(pos) != 3
+                or any(type(v) is not int for v in pos) or bare(block.get("name")) not in SOLID_SUPPORT):
+            continue
+        x, floor_y, z = pos
+        cell = (x, floor_y + 1, z)
+        dest = (x + 0.5, float(cell[1]), z + 0.5)
+        distance = math.dist(origin, dest)
+        if distance <= PROSPECT_RADIUS and eligible(cell):
+            sites.append((distance, cell, dest))
+    for _, cell, dest in sorted(sites):
+        column = (cell[0], cell[2])
+        current_column = (math.floor(current[0]), math.floor(current[2]))
+        if (column == current_column or column in attempted
+                or math.dist(current, dest) > PROSPECT_RADIUS or not _dry_prospect_start(ex, cell)):
+            continue
+        attempted.add(column)
+        card_hit("C-113", "浅阶受阻后尝试移位重开")
+        try:
+            after = yield from move_local(ex, state, dest, max_distance=PROSPECT_RADIUS, require_move=True)
+            if not dry_status(after):
+                raise Replan("探矿移位后未确认在同一维度干地落脚")
+            landing = after["pos"]
+            actual = block_cell(landing)
+            landed_column = (actual[0], actual[2])
+            if (landed_column != current_column and (landed_column == column or landed_column not in attempted)
+                    and eligible(actual) and math.dist(origin, landing) <= PROSPECT_RADIUS
+                    and _dry_prospect_start(ex, actual, force=True)):
+                return actual
+            # §4.1 / G-751: a successful range=1 move may stop in an unsuitable neighbor.
+            # move_local already checked arrival distance; finish this same route once, precisely.
+            if actual != cell and _dry_prospect_start(ex, cell, force=True):
+                target = list(dest)
+                card_hit("C-113", "粗移停在不合格邻格，精确补位一次")
+                receipt = ex.move_to(pos=target, rng=0.4, timeout=15.0, retries=0)
+                yield rec("move_to", receipt, pos=target, reason="iron_prospect_surface_align")
+                after = settle_local_status(ex, state)
+                if (receipt.get("dimension_changed") or receipt.get("interrupted_by") or not dry_status(after)):
+                    raise Replan("探矿移位精确落脚中断或未确认安全")
+                landing = after["pos"]
+                if (block_cell(landing) == cell and math.dist(origin, landing) <= PROSPECT_RADIUS
+                        and _dry_prospect_start(ex, cell, force=True)):
+                    return cell
+        except Replan as err:
+            code, _ = failure(err)
+            # Only route and arrival misses allow another destination; leave interruptions to Safety.
+            if _is_ore_preemption(err, code) or (
+                not isinstance(err, LocalMoveMiss) and code not in (*NAV_FAIL_CODES, "timeout")
+            ):
+                raise
+            after = state.refresh_status(ex.client, max_age_s=0)
+            if not dry_status(after):
+                raise
+            yield rec("iron_prospect_route_blocked", pos=list(cell), error_code=code)
+        if len(attempted) >= 2:
+            break
+        current = after["pos"]
+    return None
 
 
 class _OreDropUncollected(Replan):
@@ -873,6 +995,7 @@ class SmeltIron(Skill):
         start_chunk = (start[0] // 16, start[2] // 16)
         flooded_chunks = _flooded_chunks_for(ex.client, dim)
         exhausted_shafts = _exhausted_shafts_for(ex.client, dim)
+        excluded_starts = _shallow_starts_for(ex.client, dim)
 
         def _check_blocked_chunk(chunk: tuple[int, int]) -> None:
             if chunk in flooded_chunks:
@@ -896,7 +1019,18 @@ class SmeltIron(Skill):
 
         memo = memo_for(state)
         existing_shaft = None if new_shaft else memo.get_mine_shaft(dimension=dim)
+
+        def is_excluded_shallow_shaft(shaft: dict | None) -> bool:
+            if shaft is None:
+                return False
+            x, y, z = shaft["entry"]
+            return (x, z) in excluded_starts and y - shaft["lowest_y"] < 6
+
         camp = memo.get_camp(dimension=dim) if existing_shaft is None and not new_shaft else None
+        if is_excluded_shallow_shaft(existing_shaft):
+            # navigate_to_shaft prefers the primary even when a camp entry is present.
+            existing_shaft, new_shaft = None, True
+        track_primary = True
         navigated = False
         if existing_shaft is not None:
             low_pos = existing_shaft["lowest_pos"]
@@ -913,6 +1047,7 @@ class SmeltIron(Skill):
             me = tuple(camp["mine_entry"])
             me_chunk = (int(me[0]) // 16, int(me[2]) // 16)
             if (me_chunk not in flooded_chunks and me_chunk not in exhausted_shafts
+                    and (me[0], me[2]) not in excluded_starts
                     and 3.0 < math.dist(start, me) <= 64.0):
                 yield from navigate_to_shaft(ex, state, target_y=SHALLOW_IRON_Y, dimension=dim, max_dist=64.0)
                 navigated = True
@@ -929,6 +1064,24 @@ class SmeltIron(Skill):
             start_y = start[1]
             start_chunk = (start[0] // 16, start[2] // 16)
             _check_blocked_chunk(start_chunk)
+
+        surface_origin = start
+        attempted_starts: set[tuple[int, int]] = set()
+        local_blocked = False
+
+        def eligible_surface_start(cell: Cell) -> bool:
+            x, y, z = cell
+            chunk = (x // 16, z // 16)
+            return (y >= SURFACE_RETRY_Y and (x, z) not in excluded_starts
+                    and math.hypot(x - surface_origin[0], z - surface_origin[2]) >= 3
+                    and chunk not in flooded_chunks and chunk not in exhausted_shafts)
+
+        def remember_shallow_start(end_y: int) -> bool:
+            if 1 <= completed_steps - shaft_start_step < 8 and start_y - end_y < 6:
+                excluded_starts[(start[0], start[2])] = time.monotonic() + SURFACE_START_TTL_S
+                card_hit("C-113", "浅探仅暂避起挖柱位，不标记区块耗尽")
+                return True
+            return False
 
         max_steps = min(MAX_PROSPECT_STEPS, max(PROSPECT_STEPS, start_y - SHALLOW_IRON_Y))
         visited: set[tuple[int, int]] = set()
@@ -985,24 +1138,20 @@ class SmeltIron(Skill):
                     heading = self._initial_heading(start, excluded.points)
                     backtracks = stance_retries = water_plug_failures = 0
                     shaft_start_step = completed_steps
-                    existing_shaft, new_shaft = None, True
+                    existing_shaft, new_shaft, track_primary = None, True, True
                 visited.add((x, z))
-                dirs = (heading,) + tuple(d for d in ((1, 0), (-1, 0), (0, 1), (0, -1)) if d != heading)
-                safe_candidates = [
-                    [x + dx, y - 1, z + dz] for dx, dz in dirs
-                    if (x + dx, z + dz) not in visited
-                    and safe_mine_column(ex, [x + dx, y - 1, z + dz])
-                ]
+                dirs = (heading,) + tuple(d for d in CARDINALS if d != heading)
+                cuts = [(x + dx, y - 1, z + dz) for dx, dz in dirs if (x + dx, z + dz) not in visited]
+                shaft_steps = completed_steps - shaft_start_step
+                start_excluded = shaft_steps == 0 and (start[0], start[2]) in excluded_starts
+                safe_candidates = [] if start_excluded else [list(cut) for cut in cuts if safe_mine_column(ex, cut)]
                 non_cave = [
                     cand for cand in safe_candidates
                     if not column_touches_natural_cave(ex, cand, prev_cell=(x, y, z))
                 ]
                 pos = (non_cave or safe_candidates)[0] if safe_candidates else None
                 if pos is None:
-                    has_water = any(
-                        (x + dx, z + dz) not in visited and column_has_water(ex, [x + dx, y - 1, z + dz])
-                        for dx, dz in dirs
-                    )
+                    has_water = not start_excluded and any(column_has_water(ex, cut) for cut in cuts)
                     if has_water:
                         can_recover_water = (
                             completed_steps > shaft_start_step
@@ -1028,6 +1177,38 @@ class SmeltIron(Skill):
                             flooded_chunks.add((x // 16, z // 16))
                             flooded_chunks.add(start_chunk)
                             break
+                    elif y >= SURFACE_RETRY_Y and shaft_steps < 4 and (
+                        start_excluded or _has_surface_obstacle(ex, cuts)
+                    ):
+                        remember_shallow_start(y)
+                        new_start = yield from _retry_surface_start(
+                            ex, state, status, eligible_surface_start, attempted_starts,
+                        )
+                        if new_start is None:
+                            local_blocked = True
+                            break
+                        if shaft_steps:
+                            record_mine_trail(state, waypoints, scope=trail_scope)
+                        previous_start = start
+                        start = new_start
+                        start_y = start[1]
+                        start_chunk = (start[0] // 16, start[2] // 16)
+                        max_steps = min(MAX_PROSPECT_STEPS, max(PROSPECT_STEPS, start_y - SHALLOW_IRON_Y))
+                        waypoints = [[start[0] + 0.5, float(start_y), start[2] + 0.5]]
+                        visited.clear()
+                        completed_steps = shaft_start_step = backtracks = water_plug_failures = stance_retries = 0
+                        heading = self._initial_heading(start, excluded.points)
+                        existing_shaft = None
+                        primary = memo.get_mine_shaft(dimension=dim)
+                        new_shaft = is_excluded_shallow_shaft(primary)
+                        # Do not attach a disconnected staircase to another primary shaft.
+                        track_primary = primary is None or new_shaft
+                        yield rec("iron_prospect_restart", pos=list(start), previous_start=list(previous_start),
+                                  completed_steps=shaft_steps)
+                        continue
+                    elif start_excluded:
+                        local_blocked = True
+                        break
                     # 井底正前与两侧均遇水/砾石受阻时，沿已挖阶梯后退一级尝试侧向分支。
                     if len(waypoints) >= 2 and backtracks < 2:
                         prev = waypoints[-2]
@@ -1066,15 +1247,16 @@ class SmeltIron(Skill):
                 heading = (pos[0] - x, pos[2] - z)
                 waypoints.append(dest)
                 completed_steps += 1
-                if new_shaft or memo.get_mine_shaft(dimension=dim) is None:
-                    memo.set_mine_shaft(
-                        start, dimension=dim, lowest_y=int(pos[1]), lowest_pos=pos, heading=heading,
-                    )
-                    new_shaft = False
-                else:
-                    memo.update_mine_shaft(
-                        dimension=dim, lowest_y=int(pos[1]), lowest_pos=pos, heading=heading,
-                    )
+                if track_primary:
+                    if new_shaft or memo.get_mine_shaft(dimension=dim) is None:
+                        memo.set_mine_shaft(
+                            start, dimension=dim, lowest_y=int(pos[1]), lowest_pos=pos, heading=heading,
+                        )
+                        new_shaft = False
+                    else:
+                        memo.update_mine_shaft(
+                            dimension=dim, lowest_y=int(pos[1]), lowest_pos=pos, heading=heading,
+                        )
                 if observation is not None:
                     if state.count("raw_iron_block"):
                         yield from self._unpack_raw_iron_blocks(ex, state)
@@ -1096,7 +1278,7 @@ class SmeltIron(Skill):
                 record_mine_trail(state, waypoints, scope=trail_scope)
 
         cur_end = tuple(map(math.floor, (state.refresh_status(ex.client, max_age_s=0).get("pos") or state.pos)))
-        if not water_blocked and cur_end[1] <= SHALLOW_IRON_Y:
+        if not water_blocked and not local_blocked and cur_end[1] <= SHALLOW_IRON_Y:
             def skip_target(cell) -> bool:
                 stance = state.st if state.st.get("pos") is not None else state.pos
                 return excluded.blocks_walk(ex, stance, cell)
@@ -1125,19 +1307,26 @@ class SmeltIron(Skill):
                 searched_volume=f"起点 {start} 遇水矿洞，已标记积水区块 {start_chunk} 与 {(end[0] // 16, end[2] // 16)}",
                 wake_on="chunk_moved",
             )
-        if completed_steps > shaft_start_step:
+        shaft_steps = completed_steps - shaft_start_step
+        if ((shaft_steps >= 8 or (shaft_steps >= max_steps and end[1] <= SHALLOW_IRON_Y))
+                and (start_y - end[1] >= 6 or end[1] <= SHALLOW_IRON_Y + 16)):
             exhausted_shafts.add(start_chunk)
             exhausted_shafts.add((end[0] // 16, end[2] // 16))
+        elif not local_blocked:
+            local_blocked = remember_shallow_start(end[1])
+            if not local_blocked and shaft_steps:
+                card_hit("C-113", "未达有效下探门槛，不标记区块耗尽")
         scan_scope = f"仅查近场 {MINING_REACH} 格" if in_reach_only else "半径 32/64"
         raise EnvBlocked(
             f"{scan_scope} 内未找到可采的暴露铁矿，"
             f"安全阶梯探矿仍未发现（Y={start_y} 到 {end[1]}，走完 {completed_steps}/{max_steps} 级，"
-            f"浅矿目标 Y≈{SHALLOW_IRON_Y}）；需换区域探索",
+            f"浅矿目标 Y≈{SHALLOW_IRON_Y}）；"
+            + ("可换附近起挖柱位" if local_blocked else "需换区域探索"),
             missing_predicate="exposed_iron",
             searched_volume=(f"起点 {start} 暴露矿扫描{scan_scope}；"
                              f"跳过 {len(excluded.points)} 个已试矿点与 {len(excluded.caves)} 个洞簇；"
                              f"至 {end} 阶梯 {completed_steps}/{max_steps} 级"),
-            wake_on="chunk_moved",
+            wake_on="cell_or_inventory_changed" if local_blocked else "chunk_moved",
         )
 
     def _skip_uncollected_ore(self, ex, state, pos, previous_loss, candidates, excluded: _OreExclusions):

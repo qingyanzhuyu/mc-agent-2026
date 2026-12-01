@@ -22,16 +22,13 @@ from tests.test_iron_reach_integration import _ReachIronWorld
 
 
 class _DryExhaustedShaftWorld(_ReachIronWorld):
-    """复现 seg-06 t=642..1066s：从 (-86, 68, 11) 挖下 2 级到达空矿底后 EnvBlocked，再退回矿口。"""
+    """已深入岩层的干矿井耗尽后，退回原矿口。"""
 
     def __init__(self) -> None:
-        blocks = {
-            (-86, 67, 11): "stone",
-            (-85, 66, 11): "stone", (-85, 67, 11): "stone", (-85, 68, 11): "stone",
-            (-85, 69, 11): "stone", (-85, 70, 11): "stone",
-        }
+        blocks = {(x, y, 11): "stone" for x in range(-85, -73) for y in range(-49 - x, 38)}
+        blocks[(-86, 37, 11)] = "stone"
         super().__init__(
-            pos=(-85.5, 68.0, 11.5),
+            pos=(-85.5, 38.0, 11.5),
             items={"stone_pickaxe": 1, "furnace": 1, "coal": 2},
             blocks=blocks,
             track_held=True,
@@ -69,17 +66,17 @@ class Soak5hSeg06MiningTests(unittest.TestCase):
         world = _DryExhaustedShaftWorld()
         ex, state = world.session()
 
-        # 第 1 次下矿：挖 1 级后在无支撑处触发 EnvBlocked
+        # 第 1 次下矿：深入岩层后在无支撑处触发 EnvBlocked。
         with self.assertRaises(EnvBlocked):
             drive(SmeltIron(count=3), ex, state)
-        self.assertTrue(any(op == "move_to" for op, _ in world.calls))
+        self.assertLessEqual(world.st["pos"][1], 28)
 
-        # 模拟 scout_island 沿 mine_trail 爬回原矿口 (-85.5, 68.0, 11.5)
-        world.st["pos"] = [-85.5, 68.0, 11.5]
+        # 模拟 scout_island 沿 mine_trail 爬回原矿口。
+        world.st["pos"] = [-85.5, 38.0, 11.5]
         calls_before = len(world.calls)
 
         # 第 2 次在同一矿口区块调用：必须直接跳过，不得再次走下同一条空阶梯
-        with self.assertRaises(EnvBlocked):
+        with self.assertRaisesRegex(EnvBlocked, "探矿阶梯已耗尽"):
             drive(SmeltIron(count=3), ex, state)
         new_ops = [op for op, _ in world.calls[calls_before:]]
         self.assertNotIn("dig", new_ops)
