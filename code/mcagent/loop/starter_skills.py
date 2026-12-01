@@ -32,7 +32,9 @@ from ..skills.mine_return import (
     prepare_crafting_table_spot, record_mine_trail, return_to_surface_from_mine,
 )
 from ..skills.mining import MiningToolUnavailable, prepare_mining_pick
-from ..skills.night_shelter import is_night_pickaxe_window, is_night_shelter_window, safe_for_night_work, shelter_at_stance
+from ..skills.night_shelter import (
+    hostile_clear, is_night_pickaxe_window, is_night_shelter_window, safe_for_night_work, shelter_at_stance,
+)
 from ..skills.ore_ledger import mine_reachable_ores_and_record, ore_category
 from ..skills.reach import settle_dry_landing
 from ..skills.recipes import (
@@ -2617,6 +2619,56 @@ class CraftGear(Skill):
             if not can_afford_gear(state, target, assume_no_table=assume_no_table):
                 raise Replan(f"合成 {target} 木板不足：同种材料无法完成木棍、工作台与目标配方，需补充原木")
 
+        def prepare_table() -> Iterator[dict]:
+            if state.count("crafting_table") < 1:
+                yield from _prepare_recipe_planks(ex, state, 4, "crafting_table", check_safety=check_safety)
+                yield from _craft_with_space(ex, state, "crafting_table", check_safety=check_safety)
+                state.refresh_inventory(ex.client)
+
+        def place_table(spot: Optional[list] = None) -> Generator[dict, None, list]:
+            local = spot is not None
+            try:
+                if spot is None:
+                    now, _ = _refresh_stance(ex, state)
+                    if night_starter:
+                        _check_night_starter(state, now, clear_dist=clear_dist)
+                    spot = yield from prepare_crafting_table_spot(ex, state, now)
+                    if spot is None and night_starter:
+                        spot = yield from carve_crafting_table_recess(ex, state, now, check_safety=check_local)
+                    if spot is None:
+                        raise EnvBlocked(
+                            "当前站位没有可达工作台或可安全放台的空位",
+                            missing_predicate=CRAFT_TABLE_WORKSITE,
+                            searched_volume="眼前工作台、相邻脚格与头格、夜间可封闭侧壁",
+                            wake_on="cell_inventory_or_night_changed",
+                        )
+                    if check_safety is not None:
+                        check_safety()
+                placed = ex.place("crafting_table", pos=spot)
+            except Replan as e:
+                if failure(e)[0] == "protected_region":
+                    _mark_protected(state.pos)
+                    memo.mark_protected(state.pos, dimension=dim)
+                    raise Replan("当前位置处于出生点保护区，无法放置工作台") from e
+                raise
+            record_table(spot)
+            step = rec("place", placed, item="crafting_table", pos=spot)
+            if local:
+                step["reason"] = "craft_gear_local_table"
+            yield step
+            if night_starter:
+                _check_local_action(placed)
+            return spot
+
+        def craft_at_table(table: list, *, newly_placed: bool) -> Iterator[dict]:
+            yield from _craft_with_space(ex, state, target, table_pos=table, check_safety=check_safety)
+            yield from maybe_craft_axe(table, check_safety)
+            # 合成未确认会 Replan；成功后由统一门禁决定是否回收，否则保留台账。
+            if not night_starter and newly_placed and (yield from reclaim_field_station(
+                ex, state, "crafting_table", table, dimension=dim, newly_placed=True,
+            )):
+                _forget_known_table(table)
+
         unconfirmed_tables: set[tuple[int, int, int]] = set()
 
         def local_table_ready(pos: list) -> bool:
@@ -2655,6 +2707,41 @@ class CraftGear(Skill):
         if unconfirmed_tables:
             valid_tables = [tb for tb in valid_tables if tuple(tb["pos"]) not in unconfirmed_tables]
 
+        def local_placement_allowed(now: dict) -> bool:
+            return (now.get("ready") is not False and now.get("alive") is not False
+                    and now.get("on_ground") is True and not state.in_safe_mode
+                    and not any(now.get(k) for k in ("in_water", "submerged", "in_lava", "in_vehicle", "on_fire"))
+                    and hostile_clear(now, 8.0))
+
+        # A verified spot is cheaper than returning to the mine entrance or pathing to remote tables.
+        if local_placement_allowed(st) and can_afford_gear(state, target, assume_no_table=True):
+            site = block_cell(st["pos"])
+            scope, server = state.world_scope(), st.get("server")
+            spot = yield from prepare_crafting_table_spot(ex, state, st, clear_cover=False, preserve_route=True)
+            if spot is not None:
+                yield from _prepare_gear_sticks(ex, state, s_need, check_safety=check_safety)
+                yield from prepare_table()
+                yield from _prepare_recipe_planks(ex, state, p_need, target, check_safety=check_safety)
+                if night_starter:
+                    st, cur = _refresh_night_starter_stance(
+                        ex, state, origin, radius=1.0, min_health=hp, clear_dist=clear_dist,
+                    )
+                else:
+                    st, cur = _refresh_stance(ex, state)
+                if (state.world_scope() != scope or _dim_of(st) != dim or st.get("server") != server
+                        or st.get("alive") is False or st.get("ready") is False):
+                    raise Replan("备料期间已离开原放台会话")
+                if shelter_at_stance(state, st) is not None:
+                    raise Replan("备料期间已进入避难所，重新核实室内工作台")
+                if (block_cell(cur) == site and local_placement_allowed(st) and state.count("crafting_table")
+                        and can_afford_gear(state, target, assume_no_table=False)
+                        and (yield from prepare_crafting_table_spot(
+                            ex, state, st, clear_cover=False, preserve_route=True, expected_pos=spot,
+                        )) is not None):
+                    table = yield from place_table(spot)
+                    yield from craft_at_table(table, newly_placed=True)
+                    return
+
         cur_pos_now = st.get("pos") or state.pos
         underground_now = not night_starter and is_underground_in_mine(ex, state)
         local_level_tables = [
@@ -2663,25 +2750,15 @@ class CraftGear(Skill):
             and eye_to_block_dist(st, tb["pos"]) <= 16.0
             and (not tb.get("from_memo") or _probe_block_name(ex, tb["pos"]) == "crafting_table")
         ]
-        if underground_now and not local_level_tables:
-            if can_afford_gear(state, target, assume_no_table=True):
-                # 地下有富余木材或随身工作台时优先就地放台登记，避免长途折返地表
-                valid_tables = []
-            elif valid_tables and any(float(tb["pos"][1]) > float(cur_pos_now[1]) + 2.0 for tb in valid_tables):
-                yield from return_to_surface_from_mine(ex, state)
-                st, cur_pos_now = _refresh_stance(ex, state)
-        elif (
+        if (
             not night_starter
-            and valid_tables
-            and has_return_mine_trail(state, cur_pos_now)
             and any(tb["pos"][1] > cur_pos_now[1] + 2.0 for tb in valid_tables)
+            and ((underground_now and not local_level_tables) or has_return_mine_trail(state, cur_pos_now))
         ):
             yield from return_to_surface_from_mine(ex, state)
             st, cur_pos_now = _refresh_stance(ex, state)
 
-        table_ready = False
-        newly_placed_table = False
-        active_table_pos: Optional[list] = None
+        active_table_pos = None
         for tb in valid_tables:
             tpos, from_memo = tb["pos"], bool(tb.get("from_memo"))
             if from_memo and eye_to_block_dist(st, tpos) <= 36.0:
@@ -2715,57 +2792,18 @@ class CraftGear(Skill):
                     continue
             record_table(tpos)
             active_table_pos = tpos
-            table_ready = True
             break
 
-        require_materials(assume_no_table=not table_ready)
+        require_materials(assume_no_table=active_table_pos is None)
 
         yield from _prepare_gear_sticks(ex, state, s_need, check_safety=check_safety)
 
-        if not table_ready:
-            if state.count("crafting_table") < 1:
-                yield from _prepare_recipe_planks(ex, state, 4, "crafting_table", check_safety=check_safety)
-                yield from _craft_with_space(ex, state, "crafting_table", check_safety=check_safety)
-                state.refresh_inventory(ex.client)
-            try:
-                st, _ = _refresh_stance(ex, state)
-                if night_starter:
-                    _check_night_starter(state, st, clear_dist=clear_dist)
-                placed_pos = yield from prepare_crafting_table_spot(ex, state, st)
-                if placed_pos is None and night_starter:
-                    placed_pos = yield from carve_crafting_table_recess(ex, state, st, check_safety=check_local)
-                if placed_pos is None:
-                    raise EnvBlocked(
-                        "当前站位没有可达工作台或可安全放台的空位",
-                        missing_predicate=CRAFT_TABLE_WORKSITE,
-                        searched_volume="眼前工作台、相邻脚格与头格、夜间可封闭侧壁",
-                        wake_on="cell_inventory_or_night_changed",
-                    )
-                if check_safety is not None:
-                    check_safety()
-                placed = ex.place("crafting_table", pos=placed_pos)
-                record_table(placed_pos)
-                active_table_pos = placed_pos
-                newly_placed_table = True
-                yield rec("place", placed, item="crafting_table", pos=placed_pos)
-                if night_starter:
-                    _check_local_action(placed)
-            except Replan as e:
-                if failure(e)[0] == "protected_region":
-                    _mark_protected(state.pos)
-                    memo.mark_protected(state.pos, dimension=dim)
-                    raise Replan("当前位置处于出生点保护区，无法放置工作台") from e
-                raise
+        newly_placed_table = active_table_pos is None
+        if newly_placed_table:
+            yield from prepare_table()
+            active_table_pos = yield from place_table()
         yield from _prepare_recipe_planks(ex, state, p_need, target, check_safety=check_safety)
-        yield from _craft_with_space(ex, state, target, table_pos=active_table_pos, check_safety=check_safety)
-        yield from maybe_craft_axe(active_table_pos, check_safety)
-        # 合成未确认会 Replan；成功后由统一门禁决定是否回收，否则保留台账。
-        if not night_starter and newly_placed_table and active_table_pos is not None:
-            reclaimed = yield from reclaim_field_station(
-                ex, state, "crafting_table", active_table_pos, dimension=dim, newly_placed=True,
-            )
-            if reclaimed:
-                _forget_known_table(active_table_pos)
+        yield from craft_at_table(active_table_pos, newly_placed=newly_placed_table)
 
     def verify_done(self, state: "State", before_counts: dict[str, int]) -> str:
         target = str(self.args["item"])

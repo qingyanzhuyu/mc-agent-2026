@@ -961,53 +961,98 @@ def return_to_surface_from_mine(
     return _dry_stance(st) and _at_surface(cur_final)
 
 
-def _find_adjacent_table_spot(ex: Executor, state: State, st: dict) -> Optional[tuple[list[int], str]]:
+def _table_route_columns(state: State) -> set[tuple[int, int]]:
+    # Reserve headroom as well as feet, including room to jump on a stair.
+    columns = {(x, z) for trail in recorded_mine_waypoints(state) for x, _, z in map(block_cell, trail)}
+    dim = state.world_scope()[0]
+    memo = memo_for(state)
+    if shaft := memo.get_mine_shaft(dimension=dim):
+        columns.update((shaft[key][0], shaft[key][2]) for key in ("entry", "lowest_pos"))
+    if (camp := memo.get_camp(dimension=dim)) and (entry := camp.get("mine_entry")):
+        columns.add((entry[0], entry[2]))
+    if (shelter := state.get_sealed_shelter()) and shelter.get("dim", "overworld") == dim:
+        columns.update((x, z) for x, _, z in shelter.get("exit_cells", ()))
+    return columns
+
+
+def _find_adjacent_table_spot(
+    ex: Executor, state: State, st: dict, *,
+    clear_cover: bool = True, preserve_route: bool = False, expected_pos: Sequence[int] | None = None,
+) -> Optional[tuple[list[int], str]]:
     cur = st.get("pos") or state.pos
     x, y, z = block_cell(cur)
-    probe = [[x + dx, y + dy, z + dz] for dy in (-1, 0, 1) for dx, dz in ((1, 0), (-1, 0), (0, 1), (0, -1))]
-    if has_batch_get_blocks(getattr(ex, "client", None)):
-        snap = get_cached_blocks(ex, probe, state=state, dimension=st.get("dimension"))
-    else:
-        snap = {}
+    candidates = [(x + dx, y + dy, z + dz) for dy in (0, 1) for dx, dz in CARDINALS]
+    if expected_pos is not None:
+        expected = tuple(expected_pos)
+        candidates = [expected] if expected in candidates else []
+    if preserve_route:
+        reserved = _table_route_columns(state)
+        candidates = [p for p in candidates if (p[0], p[2]) not in reserved and not is_protected_cell(p)]
+    if not candidates:
+        return None
 
-    def observed_name(cell: Cell) -> str:
-        return bare(snap[cell].get("name")) if snap.get(cell) else _probe_name(ex, cell)
+    snap = {}
+    if preserve_route or has_batch_get_blocks(ex.client):
+        probe = [cell for cx, cy, cz in candidates for cell in ((cx, cy, cz), (cx, cy - 1, cz))]
+        if preserve_route:
+            footing = (x, math.floor(cur[1] - 0.01), z)
+            probe.extend((footing, (x, y, z), (x, y + 1, z)))
+            # A ray to a foot-level spot can pass through the cell just above it.
+            probe.extend((cx, cy + 1, cz) for cx, cy, cz in candidates)
+        snap = get_cached_blocks(ex, probe, state=state, dimension=st.get("dimension"), force=preserve_route)
+        if preserve_route:
+            ground = snap.get(footing, {})
+            if not is_safe_solid_floor(ground) or not _dry_block(ground):
+                return None
 
+    def observed(cell: Cell) -> dict:
+        if cell in snap:
+            return snap[cell]
+        try:
+            block = get_block_snapshot(ex.client, list(cell), force=preserve_route)
+        except ApiError as exc:
+            if exc.code not in ("not_loaded", "not_ready"):
+                raise
+            block = {}
+        snap[cell] = block
+        return block
+
+    def supported(cell: Cell) -> bool:
+        block = observed(cell)
+        return bare(block.get("name")) in _VALID_TABLE_SUPPORTS and (not preserve_route or _dry_block(block))
     cover = None
-    for dy in (0, 1):
-        py = y + dy
-        for dx, dz in ((1, 0), (-1, 0), (0, 1), (0, -1)):
-            pos = [x + dx, py, z + dz]
-            if overlaps_player_aabb(cur, pos):
-                continue
-            spot = observed_name((pos[0], py, pos[2]))
-            if spot not in _TABLE_OPEN_CELLS or (cover is not None and spot not in AIR):
-                continue
-            support = observed_name((pos[0], py - 1, pos[2]))
-            if support not in _VALID_TABLE_SUPPORTS and not any(
-                observed_name((pos[0] + ox, py + oy, pos[2] + oz)) in _VALID_TABLE_SUPPORTS
-                for ox, oy, oz in _BLOCK_FACES if oy != -1
-            ):
-                continue
-            if not can_reach_block(ex, st, pos, passable=_TABLE_OPEN_CELLS):
-                continue
-            if spot in AIR:
-                return pos, spot
-            cover = (pos, spot)
+    for cell in candidates:
+        if overlaps_player_aabb(cur, cell):
+            continue
+        spot = bare(observed(cell).get("name"))
+        if spot not in AIR and (not clear_cover or cover is not None or spot not in PASSABLE_COVER):
+            continue
+        cx, cy, cz = cell
+        if not supported((cx, cy - 1, cz)) and not any(
+            supported((cx + ox, cy + oy, cz + oz)) for ox, oy, oz in _BLOCK_FACES if oy != -1
+        ):
+            continue
+        if not can_reach_block(ex, st, cell, passable=_TABLE_OPEN_CELLS,
+                               reject_waterlogged=preserve_route, cache=snap):
+            continue
+        if spot in AIR:
+            return list(cell), spot
+        cover = (list(cell), spot)
     return cover
 
 
 def prepare_crafting_table_spot(
     ex: Executor, state: State, st: dict, *, clear_cover: bool = True,
+    preserve_route: bool = False, expected_pos: Sequence[int] | None = None,
 ) -> Generator[dict, None, Optional[list[int]]]:
-    """优先选有支撑的空气格；只有地被时清理并复查，再把坐标交给放置方。"""
-    found = _find_adjacent_table_spot(ex, state, st)
+    """Choose an adjacent supported spot, optionally reserving known routes with fresh reads."""
+    found = _find_adjacent_table_spot(
+        ex, state, st, clear_cover=clear_cover, preserve_route=preserve_route, expected_pos=expected_pos,
+    )
     if found is None:
         return None
     pos, spot = found
     if spot in PASSABLE_COVER:
-        if not clear_cover:
-            return None
         dug = ex.dig(pos, collect=False)
         dim = bare(st.get("dimension")).strip().lower() or "overworld"
         voxel_cache_for(state).invalidate(pos, dimension=dim)
