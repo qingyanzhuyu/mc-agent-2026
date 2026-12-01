@@ -106,6 +106,8 @@ _SURFACE_CLEAR = AIR | PASSABLE_COVER
 _LAVA_BLOCKS = MINE_FLUIDS - WATER_BLOCKS
 _NOT_SURFACE_OBSTACLES = AIR | SOLID_SUPPORT | MINE_FLUIDS | {"", "unknown"}
 MAX_ORE_ROUTE_FAILURES = 3
+_CAVE_BREACH_TTL_S = 120.0
+_UNSEALED_BLOCKS = AIR | MINE_FLUIDS
 ORE_VEIN_RADIUS = 3.5  # 与慢路由失败的矿簇判据一致。
 _SURFACE_Y = 58
 _SURFACE_ORE_DY = 14
@@ -126,6 +128,8 @@ _FLOODED_CHUNKS = WeakKeyDictionary()
 _EXHAUSTED_SHAFTS = WeakKeyDictionary()
 _SHALLOW_STARTS: WeakKeyDictionary[object, dict[str, dict[tuple[int, int], float]]] = WeakKeyDictionary()
 _TOOL_COOLDOWNS: WeakKeyDictionary[State, tuple[float, dict[str, int]]] = WeakKeyDictionary()
+_CaveEdges = dict[tuple[Cell, Cell], tuple[Cell, float]]  # (origin, landing) -> (plug cell, expiry)
+_CAVE_EDGES: WeakKeyDictionary[State, tuple[tuple[str, int, int], _CaveEdges]] = WeakKeyDictionary()
 
 
 def reset_iron_memo() -> None:
@@ -133,6 +137,7 @@ def reset_iron_memo() -> None:
     _FLOODED_CHUNKS.clear()
     _EXHAUSTED_SHAFTS.clear()
     _SHALLOW_STARTS.clear()
+    _CAVE_EDGES.clear()
 
 
 def _candidate_iron_window_stance(st: dict, lease: FurnaceLease) -> bool:
@@ -193,6 +198,46 @@ def _shallow_starts_for(client: object, dim: str) -> dict[tuple[int, int], float
     for column in [column for column, expiry in starts.items() if expiry <= now]:
         del starts[column]
     return starts
+
+
+def _cave_edges_for(state: State, scope: tuple[str, int, int]) -> _CaveEdges:
+    entry = _CAVE_EDGES.get(state)
+    if entry is None or entry[0] != scope:
+        edges: _CaveEdges = {}
+        _CAVE_EDGES[state] = (scope, edges)
+        return edges
+    edges = entry[1]
+    now = time.monotonic()
+    for edge in [edge for edge, (_, expires) in edges.items() if expires <= now]:
+        del edges[edge]
+    return edges
+
+
+def _sealed_cave_columns(ex: Executor, state: State, edges: _CaveEdges,
+                         origin: Cell, columns: Sequence[Cell]) -> set[Cell]:
+    if not edges:
+        return set()
+    now = time.monotonic()
+    plugs = {}
+    for column in columns:
+        edge = (origin, column)
+        if (entry := edges.get(edge)) is not None:
+            plug, expires = entry
+            if expires <= now:
+                del edges[edge]
+            else:
+                plugs[column] = plug
+    if not plugs:
+        return set()
+    blocks = get_cached_blocks(ex, list(plugs.values()), state=state, force=True)
+    sealed = set()
+    for column, plug in plugs.items():
+        # Missing observations are not evidence that a known plug was removed.
+        if bare(blocks.get(plug, {}).get("name")) in _UNSEALED_BLOCKS:
+            del edges[(origin, column)]
+        else:
+            sealed.add(column)
+    return sealed
 
 
 def _has_surface_obstacle(ex: "Executor", cuts: Sequence[Cell]) -> bool:
@@ -1305,12 +1350,14 @@ class SmeltIron(Skill):
         backtracks = 0
         water_plug_failures = 0
         water_blocked = False
+        cave_limited = False
         has_deep_excluded = any(p[1] <= start[1] - 4 for p in excluded.points)
         if existing_shaft is not None and not has_deep_excluded:
             heading = (int(existing_shaft["heading"][0]), int(existing_shaft["heading"][1]))
         else:
             heading = self._initial_heading(start, excluded.points)
         waypoints: list[list[float]] = [[start[0] + 0.5, float(start_y), start[2] + 0.5]]
+        cave_edges = _cave_edges_for(state, trail_scope)
 
         def observe_step(status: dict) -> list | None:
             candidates = self._ore_candidates(
@@ -1339,8 +1386,10 @@ class SmeltIron(Skill):
                 if state.world_scope() != trail_scope:
                     raise Replan("探矿期间角色状态或维度变化，停止下挖")
                 status, landed = yield from ensure_dry(status)
-                cur = status.get("pos") or state.pos
-                x, y, z = map(math.floor, cur)
+                if state.world_scope() != trail_scope or status.get("alive") is False:
+                    raise Replan("探矿期间角色状态或维度变化，停止下挖")
+                origin = block_cell(status.get("pos") or state.pos)
+                x, y, z = origin
                 if landed:
                     # The swim is not part of the previous shaft's return trail.
                     next_chunk = (x // 16, z // 16)
@@ -1356,17 +1405,24 @@ class SmeltIron(Skill):
                     existing_shaft, new_shaft, track_primary = None, True, True
                 visited.add((x, z))
                 dirs = (heading,) + tuple(d for d in CARDINALS if d != heading)
-                cuts = [(x + dx, y - 1, z + dz) for dx, dz in dirs if (x + dx, z + dz) not in visited]
+                columns = [(x + dx, y - 1, z + dz) for dx, dz in dirs]
+                sealed = _sealed_cave_columns(ex, state, cave_edges, origin, columns)
+                cuts = [cut for cut in columns if (cut[0], cut[2]) not in visited]
+                if any(cut in sealed for cut in cuts):
+                    card_hit("C-173", "跳过仍封住的自然洞口边")
+                    cuts = [cut for cut in cuts if cut not in sealed]
                 shaft_steps = completed_steps - shaft_start_step
                 start_excluded = shaft_steps == 0 and (start[0], start[2]) in excluded_starts
                 safe_candidates = [] if start_excluded else [list(cut) for cut in cuts if safe_mine_column(ex, cut)]
                 non_cave = [
                     cand for cand in safe_candidates
-                    if not column_touches_natural_cave(ex, cand, prev_cell=(x, y, z))
+                    if not column_touches_natural_cave(ex, cand, prev_cell=origin)
                 ]
                 pos = (non_cave or safe_candidates)[0] if safe_candidates else None
                 if pos is None:
-                    has_water = not start_excluded and any(column_has_water(ex, cut) for cut in cuts)
+                    cave_limited |= bool(sealed)
+                    # 水路绕行可能在身体高度拆掉同一封堵格。
+                    has_water = not sealed and not start_excluded and any(column_has_water(ex, cut) for cut in cuts)
                     if has_water:
                         can_recover_water = (
                             completed_steps > shaft_start_step
@@ -1392,7 +1448,7 @@ class SmeltIron(Skill):
                             flooded_chunks.add((x // 16, z // 16))
                             flooded_chunks.add(start_chunk)
                             break
-                    elif y >= SURFACE_RETRY_Y and shaft_steps < 4 and (
+                    elif not sealed and y >= SURFACE_RETRY_Y and shaft_steps < 4 and (
                         start_excluded or _has_surface_obstacle(ex, cuts)
                     ):
                         remember_shallow_start(y)
@@ -1424,8 +1480,10 @@ class SmeltIron(Skill):
                     elif start_excluded:
                         local_blocked = True
                         break
-                    # 井底正前与两侧均遇水/砾石受阻时，沿已挖阶梯后退一级尝试侧向分支。
+                    # 沿已验证的阶梯后退一级尝试侧向分支。
                     if len(waypoints) >= 2 and backtracks < 2:
+                        if sealed and origin != block_cell(waypoints[-1]):
+                            break
                         prev = waypoints[-2]
                         status = yield from move_local(ex, state, prev, require_move=True)
                         if tuple(map(math.floor, status.get("pos") or state.pos)) != tuple(map(math.floor, prev)):
@@ -1440,6 +1498,16 @@ class SmeltIron(Skill):
                         ex, state, pos, after_step=observe_step, spare_pick_reserved=visited,
                     )
                 except MineStepUnsafe as err:
+                    if err.reason == "cave_breach" and err.origin is not None and err.plugged_cell is not None:
+                        if state.world_scope() != trail_scope:
+                            raise
+                        cave_edges[(err.origin, block_cell(pos))] = (
+                            err.plugged_cell, time.monotonic() + _CAVE_BREACH_TTL_S,
+                        )
+                        card_hit("C-173", "记录成功封堵的探铁阶梯边")
+                        if state.count("raw_iron"):
+                            return []
+                        continue
                     if err.stage == "stance" and stance_retries < 4:
                         if err.raised_stance is not None and block_cell(waypoints[-1]) == (x, y, z):
                             _, raised_y, _ = err.raised_stance
@@ -1452,10 +1520,9 @@ class SmeltIron(Skill):
                         continue
                     if completed_steps > shaft_start_step:
                         continue
-                    if err.stage == "cut" and any(
-                        (x + dx, z + dz) not in visited and safe_mine_column(ex, [x + dx, y - 1, z + dz])
-                        for dx, dz in dirs
-                    ):
+                    if err.stage == "cut" and (sealed or any(
+                        (cut[0], cut[2]) not in visited and safe_mine_column(ex, cut) for cut in cuts
+                    )):
                         continue
                     raise
                 stance_retries = 0
@@ -1493,7 +1560,7 @@ class SmeltIron(Skill):
                 record_mine_trail(state, waypoints, scope=trail_scope)
 
         cur_end = tuple(map(math.floor, (state.refresh_status(ex.client, max_age_s=0).get("pos") or state.pos)))
-        if not water_blocked and not local_blocked and cur_end[1] <= SHALLOW_IRON_Y:
+        if not water_blocked and not local_blocked and not cave_limited and cur_end[1] <= SHALLOW_IRON_Y:
             def skip_target(cell) -> bool:
                 stance = state.st if state.st.get("pos") is not None else state.pos
                 return excluded.blocks_walk(ex, stance, cell)
@@ -1520,6 +1587,14 @@ class SmeltIron(Skill):
                 f"探矿遇水矿洞（Y={start_y} 到 {end[1]}，走完 {completed_steps}/{max_steps} 级），直接绕开换区探索",
                 missing_predicate="dry_iron_shaft",
                 searched_volume=f"起点 {start} 遇水矿洞，已标记积水区块 {start_chunk} 与 {(end[0] // 16, end[2] // 16)}",
+                wake_on="chunk_moved",
+            )
+        if cave_limited:
+            card_hit("C-173", "无安全方向，只挂起探铁而不标记区块耗尽")
+            raise EnvBlocked(
+                "局部探矿阶梯遇到已封自然洞口，未找到其他安全方向；需换起点",
+                missing_predicate="exposed_iron",
+                searched_volume=f"起点 {start} 至 {end}，已探 {completed_steps}/{max_steps} 级阶梯",
                 wake_on="chunk_moved",
             )
         shaft_steps = completed_steps - shaft_start_step

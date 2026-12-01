@@ -45,10 +45,16 @@ _WORKSITE_FAILURES = frozenset({
 class MineStepUnsafe(Replan):
     """The inspected column changed. The caller may observe an alternate route."""
 
-    def __init__(self, stage: str, message: str, *, raised_stance: Cell | None = None):
+    def __init__(
+        self, stage: str, message: str, *, raised_stance: Cell | None = None,
+        reason: str | None = None, origin: Cell | None = None, plugged_cell: Cell | None = None,
+    ):
         super().__init__(message)
         self.stage = stage
         self.raised_stance = raised_stance
+        self.reason = reason
+        self.origin = origin
+        self.plugged_cell = plugged_cell
 
 
 class MiningToolUnavailable(Replan):
@@ -514,7 +520,10 @@ def mine_step(ex: Executor, state: State, pos: Sequence[int], *,
         if plug_caves:
             from .mine_shaft import plug_cave_breach
             if (yield from plug_cave_breach(ex, state, target, known_air=known_air_set, player_cell=(cx, cy, cz))):
-                raise MineStepUnsafe("cut", "下挖打穿自然矿道已立即封堵，换向避开")
+                raise MineStepUnsafe(
+                    "cut", "下挖打穿自然矿道已立即封堵，换向避开",
+                    reason="cave_breach", origin=origin, plugged_cell=(x, y + dy, z),
+                )
         known_air_set.add((x, y + dy, z))
         if after_dig is not None:
             observation = yield from after_dig()
