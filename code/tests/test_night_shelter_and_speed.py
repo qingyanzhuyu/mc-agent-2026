@@ -103,6 +103,7 @@ class _ShelterGridWorld(GridWorld):
         res = super().dig(pos, collect=collect, stop_on=stop_on)
         drop = {
             "grass_block": "dirt", "stone": "cobblestone", "deepslate": "cobbled_deepslate", "coal_ore": "coal",
+            "iron_ore": "raw_iron",
         }.get(old_name)
         if collect and drop:
             self.items[old_name] -= 1
@@ -416,7 +417,10 @@ class NightShelterSkillTests(unittest.TestCase):
             blocks=blocks, items={"stone_pickaxe": 1, "cobblestone": 43, "coal": 2}, tod_seq=[18000],
         )
         ex, state = world.session()
-        state.set_sealed_shelter({"pos": state.pos, "dim": "overworld", "cap": (0, 66, 0)})
+        state.set_sealed_shelter({
+            "pos": state.pos, "dim": "overworld", "kind": "dig3_fill1", "cap": (0, 66, 0),
+            "exit_cells": ((-1, 65, 0),), "exit_plan": {"seal_cells": ((0, 66, 0),)},
+        })
         return world, ex, state
 
     def test_shelter_mining_exhausts_dirt_face_and_stops_dispatch(self) -> None:
@@ -438,13 +442,88 @@ class NightShelterSkillTests(unittest.TestCase):
                 self.assertNotIn("mine_stone", [name for name, _ in shelter_work_candidates(state, info)])
                 self.assertIsNone(planner.choose(state).skill)
 
-    def test_shelter_mining_replans_after_spending_budget_revealing_stone(self) -> None:
+    def test_shelter_soft_budget_waits_for_safe_rock_despite_inventory_and_cooldown(self) -> None:
+        world, ex, state = self._sealed_work_face("dirt", "dirt")
+        planner = RulePlanner()
+        mine = REGISTRY["mine_stone"](count=1)
+        with (
+            patch("mcagent.skills.shelter_work.monotonic", return_value=100.0),
+            patch("mcagent.skills.night_shelter.time") as clock,
+        ):
+            with self.assertRaises(EnvBlocked) as blocked:
+                drive(mine, ex, state)
+            planner.record_environment_block(mine, blocked.exception, state)
+            with patch("mcagent.skills.base.time.time", return_value=100.0):
+                mine.mark_failed(cooldown_s=20)
+
+            world.items["paper"] = 1
+            state.set_inventory(world.inventory())
+            with patch("mcagent.skills.base.time.time", return_value=150.0):
+                self.assertFalse(mine.is_cooling())
+                wait = planner.choose(state).skill
+            self.assertIsInstance(wait, NightShelter)
+            self.assertIsNotNone(planner.environment_block(mine.goal))
+
+            clock.monotonic.return_value = 150.0
+            self._assert_waits_sealed(world, ex, state, wait)
+            clock.monotonic.return_value = 170.0
+            self._assert_waits_sealed(world, ex, state, wait)
+            self.assertEqual(ex.acts, ["dig"])
+            self.assertEqual(world.blocks[2, 65, 0], "dirt")
+
+            # A rock next to a fluid is not evidence that indoor mining can resume.
+            world.blocks[2, 65, 0] = "stone"
+            world.blocks[2, 64, 0] = "lava"
+            clock.monotonic.return_value = 200.0
+            self._assert_waits_sealed(world, ex, state, wait)
+            self.assertIsInstance(planner.choose(state).skill, NightShelter)
+
+            world.blocks[2, 64, 0] = "bedrock"
+            clock.monotonic.return_value = 250.0
+            self.assertEqual(drive(wait, ex, state), [])
+            self.assertEqual(ex.acts, ["dig"])
+            mine = planner.choose(state).skill
+            self.assertEqual(mine.name, "mine_stone")
+            before = world.items.copy()
+            drive(mine, ex, state)
+            self.assertEqual(mine.verify_done(state, before), "")
+            self.assertEqual(state.count("cobblestone"), 44)
+            self.assertEqual(world.blocks[0, 66, 0], "bedrock")
+
+    def test_shelter_soft_budget_does_not_block_other_work_or_new_shelter(self) -> None:
+        world, ex, state = self._sealed_work_face("dirt", "dirt")
+        planner = RulePlanner()
+        mine = REGISTRY["mine_stone"](count=1)
+        with self.assertRaises(EnvBlocked) as blocked:
+            drive(mine, ex, state)
+        planner.record_environment_block(mine, blocked.exception, state)
+
+        world.items.update(stick=2, crafting_table=1, raw_iron=1, furnace=1)
+        state.set_inventory(world.inventory())
+        work = list(shelter_work_candidates(state, state.get_sealed_shelter()))
+        self.assertIn(("craft_gear", {"item": "stone_sword"}), work)
+        self.assertIn(("smelt_shelter_iron", {}), work)
+        self.assertNotIn(("mine_stone", {"count": 12}), work)
+
+        # A newly sealed position in the same chunk must not inherit the old goal block.
+        new_pos = [0.5, 64.0, 4.5]
+        state.set_inventory({"items": [{"name": "stone_pickaxe", "count": 1}]})
+        state.set_status({**state.snapshot(), "pos": new_pos})
+        state.set_sealed_shelter({"pos": new_pos, "dim": "overworld", "cap": (0, 66, 4)})
+        self.assertEqual(planner.choose(state).skill.name, "mine_stone")
+
+    def test_shelter_mining_can_continue_after_budget_reveals_stone(self) -> None:
         world, ex, state = self._sealed_work_face("dirt", "stone")
-        with self.assertRaisesRegex(Replan, "洞内剥离表土后仍未触及石面"):
+        with self.assertRaisesRegex(Replan, "已露出可采石面") as failure:
             drive(REGISTRY["mine_stone"](count=1), ex, state)
+        self.assertNotIsInstance(failure.exception, EnvBlocked)
         self.assertNotIn((1, 65, 0), world.blocks)
         self.assertEqual(world.blocks[2, 65, 0], "stone")
-        self.assertFalse(state.get_sealed_shelter().get("mining_exhausted"))
+        mine = RulePlanner().choose(state).skill
+        self.assertEqual(mine.name, "mine_stone")
+        before = world.items.copy()
+        drive(mine, ex, state)
+        self.assertEqual(mine.verify_done(state, before), "")
 
     def test_shelter_mining_replans_when_rock_breaks_without_pickup(self) -> None:
         world, ex, state = self._sealed_work_face("stone", "stone")
@@ -462,7 +541,7 @@ class NightShelterSkillTests(unittest.TestCase):
 
     def test_shelter_mining_stone_and_ore_drops_pass_postcondition(self) -> None:
         for rock, drop, count in (("stone", "cobblestone", 12), ("deepslate", "cobbled_deepslate", 1),
-                                  ("coal_ore", "coal", 12)):
+                                  ("coal_ore", "coal", 12), ("iron_ore", "raw_iron", 12)):
             with self.subTest(rock=rock):
                 world, ex, state = self._sealed_work_face(rock)
                 before = world.items.copy()

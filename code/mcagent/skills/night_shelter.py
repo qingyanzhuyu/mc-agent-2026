@@ -1465,7 +1465,8 @@ class NightShelter(Skill):
     def _wake_for_work(self, ex: "Executor", state: "State", st, info, now: float) -> bool:
         from .registry import make
         from .shelter_work import (
-            night_pickaxe_target, observe_shelter_table, shelter_seals_intact, shelter_work_candidates,
+            night_pickaxe_target, observe_shelter_table, refresh_shelter_mining_evidence,
+            shelter_seals_intact, shelter_work_candidates,
         )
 
         if info["kind"] == "surface_box" or not safe_for_shelter_work(state, st):
@@ -1474,6 +1475,7 @@ class NightShelter(Skill):
         if (best_pickaxe(state) is None and night_pickaxe_target(state) is None
                 and night_pickaxe_target(state, assume_no_table=False) is not None):
             info = observe_shelter_table(ex, state, st, info)
+        refresh_shelter_mining_evidence(ex, state, st, info, now=now)
         if self.work_ready is not None:
             ready = self.work_ready(state, info, now)
         else:

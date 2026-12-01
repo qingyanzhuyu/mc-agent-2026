@@ -27,6 +27,7 @@ _COAL_ORES = frozenset({"coal_ore", "deepslate_coal_ore"})
 _IRON_ORES = frozenset({"iron_ore", "deepslate_iron_ore"})
 _DIAMOND_ORES = frozenset({"diamond_ore", "deepslate_diamond_ore"})
 MINING_DROPS = ("coal", "raw_iron", "diamond")
+_SOFT_BUDGET_PROBE_INTERVAL_S = 30.0
 _COVER = _SOFT_DIG_BLOCKS | _HARD_DIG_BLOCKS | _DIAMOND_ORES | {
     "bedrock", "crafting_table", *_FOOD_STATIONS, *_IRON_STATIONS,
 }
@@ -63,6 +64,11 @@ def night_pickaxe_target(state, *, assume_no_table=True):
     return None
 
 
+def shelter_mining_suspended(info):
+    # This deadline schedules an observation, not a retry of the digging skill.
+    return bool(info and not info.get("opening") and "soft_budget_probe_at" in info)
+
+
 def shelter_work_candidates(state, info, *, now=None):
     """Inventory prerequisite and priority shared by the waiting skill and the planner."""
     from ..loop.starter_skills import can_afford_gear, total_cobble
@@ -97,7 +103,7 @@ def shelter_work_candidates(state, info, *, now=None):
     entered_at = info.get("entered_at")
     if entered_at is not None and (monotonic() if now is None else now) - entered_at < 25.0:
         return
-    if not info.get("mining_exhausted") and (
+    if not info.get("mining_exhausted") and not shelter_mining_suspended(info) and (
         pick in STONE_OR_BETTER_PICKS or (pick == "wooden_pickaxe" and total_cobble(state) < 16)
     ):
         yield "mine_stone", {"count": 12}
@@ -161,17 +167,30 @@ def observe_shelter_table(ex, state, st, info):
     return info
 
 
-def _covered_face(ex, state, st, info, cells, *, materials, has_pick):
+def _covered_face(ex, state, st, info, *, materials, has_pick, cells=None, probe=False):
     air, reserved = _room(info)
+    if cells is None:
+        cells = {p for cell in air for p in _neighbors(cell)}
     x, y, z = block_cell(info["pos"])
     dim = info["dim"]
     memo, vc = memo_for(state), voxel_cache_for(state)
-    for cell in sorted(cells - air - reserved, key=lambda p: (eye_to_block_dist(st, p), p)):
-        if eye_to_block_dist(st, cell) > DIG_EYE_REACH:
-            break
-        if (not y - 1 <= cell[1] <= y + 1 or (cell[0], cell[2]) == (x, z)
-                or is_protected_cell(cell) or memo.is_blocked(cell, dimension=dim)):
-            continue
+
+    def eligible_cells():
+        for dist, cell in sorted((eye_to_block_dist(st, p), p) for p in cells - air - reserved):
+            if dist > DIG_EYE_REACH:
+                break
+            if (y - 1 <= cell[1] <= y + 1 and (cell[0], cell[2]) != (x, z)
+                    and not is_protected_cell(cell) and not memo.is_blocked(cell, dimension=dim)):
+                yield cell
+
+    if probe:
+        # Only matching blocks need fresh neighbor and sightline checks.
+        frontier = tuple(eligible_cells())
+        observed = vc.get_blocks_batch(ex.client, frontier, dimension=dim, force=True)
+        candidates = (cell for cell in frontier if bare(observed.get(cell, {}).get("name")) in materials)
+    else:
+        candidates = eligible_cells()
+    for cell in candidates:
         neighbors = _neighbors(cell)
         blocks = vc.get_blocks_batch(ex.client, (cell, *neighbors), dimension=dim, force=True)
         block = blocks.get(cell, {})
@@ -223,6 +242,39 @@ def _dig_face(ex, state, info, cell, *, collect, needs_pick):
     return result
 
 
+def _mining_materials(pick):
+    materials = _STONE | _COAL_ORES
+    if pick in STONE_OR_BETTER_PICKS:
+        materials |= _IRON_ORES
+    if pick in _IRON_PICKS:
+        materials |= _DIAMOND_ORES
+    return materials
+
+
+def refresh_shelter_mining_evidence(ex, state, st, info, *, now):
+    """Recheck a suspended face from the waiting skill, without digging or unsealing."""
+    if not shelter_mining_suspended(info) or now < info["soft_budget_probe_at"]:
+        return
+    pick = best_pickaxe(state)
+    if not pick:
+        return
+    target = _covered_face(ex, state, st, info, materials=_mining_materials(pick), has_pick=True, probe=True)
+    if target is not None and shelter_seals_intact(ex, state, info):
+        del info["soft_budget_probe_at"]
+    else:
+        info["soft_budget_probe_at"] = now + _SOFT_BUDGET_PROBE_INTERVAL_S
+    state.set_sealed_shelter(info)
+
+
+def _soft_budget_blocked():
+    return EnvBlocked(
+        "洞内剥离表土后仍未触及石面，本洞采石暂挂",
+        missing_predicate="covered_hard_mining_face",
+        searched_volume="避难站位眼距内的实体侧壁",
+        wake_on="shelter_hard_face",
+    )
+
+
 def mine_in_shelter(ex, state, count, *, prepare_pick, check_pick):
     """Expand the side cavity from the original stance; never dig the seal or floor underfoot."""
     from ..loop.starter_skills import total_cobble
@@ -242,19 +294,14 @@ def mine_in_shelter(ex, state, count, *, prepare_pick, check_pick):
         if index == count and gained_material():
             return
         st, info = require_shelter_worksite(ex, state)
+        if shelter_mining_suspended(info):
+            raise _soft_budget_blocked()
         pick = best_pickaxe(state)
         if not pick:
             raise Replan("洞内采矿没有可用的镐")
-        materials = _STONE | _COAL_ORES
-        if pick in STONE_OR_BETTER_PICKS:
-            materials |= _IRON_ORES
-        if pick in _IRON_PICKS:
-            materials |= _DIAMOND_ORES
-        air, _ = _room(info)
-        faces = {p for cell in air for p in _neighbors(cell)}
-        target = _covered_face(ex, state, st, info, faces, materials=materials, has_pick=True)
+        target = hard_face = _covered_face(ex, state, st, info, materials=_mining_materials(pick), has_pick=True)
         if target is None:
-            target = _covered_face(ex, state, st, info, faces, materials=_SOFT_DIG_BLOCKS, has_pick=False)
+            target = _covered_face(ex, state, st, info, materials=_SOFT_DIG_BLOCKS, has_pick=False)
         if target is None:
             if gained_material():
                 return
@@ -263,7 +310,12 @@ def mine_in_shelter(ex, state, count, *, prepare_pick, check_pick):
                              missing_predicate="covered_mining_face",
                              searched_volume="避难站位眼距内的实体侧壁", wake_on="cell_or_inventory_changed")
         if index == count:
-            raise Replan("洞内采矿掉落物未入包" if dug_rock else "洞内剥离表土后仍未触及石面")
+            if dug_rock:
+                raise Replan("洞内采矿掉落物未入包")
+            if hard_face is not None:
+                raise Replan("洞内已露出可采石面，本趟开挖预算已用尽")
+            state.set_sealed_shelter({**info, "soft_budget_probe_at": monotonic() + _SOFT_BUDGET_PROBE_INTERVAL_S})
+            raise _soft_budget_blocked()
         cell, needs_pick = target
         if needs_pick:
             yield from prepare_pick(ex, state)
@@ -296,7 +348,7 @@ def _local_station(ex, state, kinds, *, idle_furnace=False):
                  and can_reach_block(ex, st, p, reach=STATION_EYE_REACH)), None)
     if cell is None:
         pick = best_pickaxe(state)
-        target = _covered_face(ex, state, st, info, slots, materials=_SOFT_DIG_BLOCKS | _STONE, has_pick=bool(pick))
+        target = _covered_face(ex, state, st, info, materials=_SOFT_DIG_BLOCKS | _STONE, has_pick=bool(pick), cells=slots)
         if target is None:
             return None
         cell, needs_pick = target
