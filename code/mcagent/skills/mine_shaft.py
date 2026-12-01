@@ -539,7 +539,7 @@ _ORE_VALUE_RANK: dict[str, int] = {
 def _scan_and_collect_bonus(
     ex: Executor, state: State, *, target_ores: Collection[str], bonus_ores: Collection[str],
     allowed_picks: frozenset[str], scan_radius: int, dimension: str,
-    excluded_set: set[Cell], tried_bonus: set[Cell],
+    excluded_set: set[Cell], tried_bonus: set[Cell], collect_bonus: bool,
 ) -> Generator[dict, None, list[list[int]]]:
     types = list(dict.fromkeys([*target_ores, *bonus_ores, *ores_for_dimension(dimension)]))
     if not types:
@@ -573,7 +573,7 @@ def _scan_and_collect_bonus(
         bname = bare(entry.get("name")).strip().lower()
         if bname in target_set or (not bname and not bonus_set):
             target_hits.append(list(cell))
-        elif (bname in bonus_set or ore_category(bname) is not None) and cell not in tried_bonus:
+        elif collect_bonus and (bname in bonus_set or ore_category(bname) is not None) and cell not in tried_bonus:
             bonus_hits.append((bname, list(cell)))
     if target_hits:
         return sorted(target_hits, key=lambda p: eye_to_block_dist(stance, p))
@@ -614,10 +614,11 @@ def branch_mine_level(
     dimension: str = "overworld", excluded: Collection[tuple[int, int, int]] = (),
     solid: frozenset[str] = SOLID_SUPPORT,
     rib_spacing: int = HERRINGBONE_RIB_SPACING,
+    collect_bonus: bool = True,
 ) -> Generator[dict, None, list[list[int]]]:
     """在固定 Y 矿层执行鱼骨挖矿法：左右支道各挖 `max_length`（默认 16）格，回主干道后沿脊柱推进 `rib_spacing`（默认 3）格。
 
-    全程保持自然矿洞避让与挖穿即堵、水体封堵与周期扫矿/顺采伴生矿逻辑不变；一旦发现目标矿立即返回坐标。
+    周期扫矿始终记账；允许顺采时才收伴生矿。一旦发现目标矿立即返回坐标。
     """
     shaft = resolve_shaft_entry(ex, state, dimension=dimension)
     memo = memo_for(state)
@@ -656,6 +657,7 @@ def branch_mine_level(
         return (yield from _scan_and_collect_bonus(
             ex, state, target_ores=target_ores, bonus_ores=bonus_ores, allowed_picks=allowed_picks,
             scan_radius=scan_radius, dimension=dimension, excluded_set=excluded_set, tried_bonus=tried_bonus,
+            collect_bonus=collect_bonus,
         ))
 
     def _dig_straight_corridor(direction: tuple[int, int], steps_budget: int) -> Generator[dict, None, list[list[int]]]:

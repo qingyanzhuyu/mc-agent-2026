@@ -10,7 +10,7 @@ from .diamond_site import (
     CARDINALS, CONTAINERS, DIAMOND_ORES, _above, _approach, _block, _cell,
     _dry_name, _in_reach, _nearby, _safe_excavation, _safe_status, _standing,
 )
-from .field import equip_item, mine_block_batch, place_block, scan_blocks
+from .field import DropNotCollected, equip_item, mine_block_batch, place_block, scan_blocks
 from .items import AIR, NAV_FAIL_CODES, PICKAXE_ORDER, PLACEABLE_BLOCKS, bare
 from .mine_return import record_mine_trail
 from .mine_shaft import (
@@ -20,7 +20,7 @@ from .mine_shaft import (
 from .mining import SOLID_SUPPORT, MineStepUnsafe, mine_step
 from .observations import refresh_inventory as _fresh_inventory
 from .ore_ledger import (
-    OVERWORLD_ALL_ORES, mine_reachable_ores_and_record, ore_category,
+    OVERWORLD_ALL_ORES, ore_category,
     query_harvestable_memo_ores, record_ore_observations,
 )
 from .recipes import RECIPES, craft_recipe
@@ -54,7 +54,6 @@ _BONUS_ORE_INFO = {
 }
 _BONUS_STABLE = SOLID_SUPPORT | frozenset(PLACEABLE_BLOCKS) | DIAMOND_ORES | BONUS_ORES | {"bedrock", "obsidian"}
 _FACES = ((1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0, -1))
-_MAX_BONUS_ORES = 4
 
 
 def _voxel_cache(state):
@@ -219,7 +218,7 @@ def collect_bonus_ores(
     radius: int = 6,
     observed=None,
 ) -> Generator[dict, None, int]:
-    """Opportunistically record and safely mine reachable lapis/redstone ores at Y <= 0."""
+    """Record reachable bonus ores and spend one budget slot per confirmed break."""
     status = _safe_status(ex, state, "overworld")
     origin = _cell(status["pos"])
     if origin[1] > 0 or max_blocks <= 0:
@@ -281,6 +280,7 @@ def collect_bonus_ores(
             origin = stand_cell
             continue
         category, family, drop_item = _BONUS_ORE_INFO[bname]
+        scope, hp, last_hurt = state.world_scope(), state.hp, state.last_hurt_at
         try:
             yield from mine_block_batch(
                 ex,
@@ -291,22 +291,20 @@ def collect_bonus_ores(
                 count=1,
                 max_blocks=1,
             )
-        except Replan as exc:
-            code, _ = failure(exc)
-            if code in {"dig_unconfirmed", "out_of_reach", "protected_region"}:
-                if vc is not None:
-                    vc.mark_unreachable("mine_diamond", pos, dimension="overworld", stance_cell=stand_cell)
-                if memo is not None:
-                    memo.mark_unreachable(pos, dimension="overworld", category=category, error_code=code, block=bname)
-                status = _safe_status(ex, state, "overworld")
-                origin = _cell(status["pos"])
-                yield rec("bonus_ore_skip", pos=list(pos), error_code=code)
-                continue
-            raise
-        if vc is not None:
-            vc.invalidate(pos, dimension="overworld")
-        if memo is not None:
-            memo.mark_depleted(pos, dimension="overworld", category=category)
+        except DropNotCollected:
+            status = _safe_status(ex, state, "overworld")
+            if (_cell(status["pos"]) != stand_cell or state.world_scope() != scope
+                    or state.hp < hp or state.last_hurt_at > last_hurt
+                    or not all(_standing(ex, cell) for cell in protected[-2:])):
+                raise Replan("副矿掉落未入包，挖掘后安全站位或健康状态已变化")
+            if memo is not None:
+                # The source block is gone; this is a pickup clue, not an observed item entity.
+                memo.record_seen(category, bname, pos, dimension="overworld",
+                                 status="depleted", tag=f"drop_pending:{drop_item}")
+            yield rec("bonus_ore_drop_pending", pos=list(pos), item=drop_item, dimension="overworld")
+        else:
+            if memo is not None:
+                memo.mark_depleted(pos, dimension="overworld", category=category)
         mined += 1
         status = _safe_status(ex, state, "overworld")
         origin = _cell(status["pos"])
@@ -392,8 +390,8 @@ class MineDiamond(Skill):
         waypoints = [start["pos"]]
         trail_scope = state.world_scope()
         tried_ores = set()
-        tried_bonus: set = set()
-        bonus_mined = 0
+        surveyed_bonus = False
+        descent_stopped = False
         branches_done = 0
         visited_columns = {(path[0][0], path[0][2])}
         heading = (
@@ -442,6 +440,9 @@ class MineDiamond(Skill):
                             continue
                         memo_ore_cells.add(cell)
                         ores.append(cell)
+                # A directly harvestable face takes priority over a detour or a line-of-sight cut.
+                if len(ores) > 1:
+                    ores.sort(key=lambda ore: not _in_reach(ex, status, ore, reach=DIG_EYE_REACH))
                 for ore in ores:
                     if ore in tried_ores or len(tried_ores) >= _MAX_ORES:
                         continue
@@ -486,7 +487,9 @@ class MineDiamond(Skill):
                         if ore in memo_ore_cells:
                             tried_ores.add(ore)
                         continue
-                    stand = yield from _approach(ex, state, ore, status, dimension="overworld", protected=path)
+                    stand = status if _in_reach(ex, status, ore, reach=DIG_EYE_REACH) else (
+                        yield from _approach(ex, state, ore, status, dimension="overworld", protected=path)
+                    )
                     if stand is None:
                         if reach_mod is not None and eye_to_block_dist(status, ore) <= DIG_EYE_REACH:
                             cleared = False
@@ -544,27 +547,21 @@ class MineDiamond(Skill):
                         )
                     after_mine = _safe_status(ex, state, "overworld")
                     if state.count("diamond") >= goal_qty:
-                        if _cell(after_mine["pos"])[1] <= 0 and bonus_mined < _MAX_BONUS_ORES:
-                            bonus_mined += yield from collect_bonus_ores(
-                                ex,
-                                state,
-                                protected=path,
-                                tried=tried_bonus,
-                                max_blocks=min(2, _MAX_BONUS_ORES - bonus_mined),
-                            )
+                        if _cell(after_mine["pos"])[1] <= 0:
+                            yield from collect_bonus_ores(ex, state, protected=path)
                         return
                     break
                 else:
-                    if origin[1] <= 0 and bonus_mined < _MAX_BONUS_ORES:
-                        bonus_mined += yield from collect_bonus_ores(
-                            ex,
-                            state,
-                            protected=path,
-                            tried=tried_bonus,
-                            max_blocks=min(2, _MAX_BONUS_ORES - bonus_mined),
-                        )
-                        status = _safe_status(ex, state, "overworld")
-                        origin = _cell(status["pos"])
+                    if descent_stopped:
+                        if origin == path[-1] and origin[1] <= 0:
+                            yield from collect_bonus_ores(ex, state, protected=path)
+                        break
+                    if origin[1] <= 0 and not surveyed_bonus:
+                        observed = scan_blocks(ex, state, BONUS_ORES, radius=6, limit=4, verify=False)
+                        if bare(observed["dimension"]) == "overworld":
+                            record_ore_observations(state, observed["blocks"], dimension="overworld",
+                                                    origin={"pos": observed["origin"]})
+                        surveyed_bonus = True
                     stop_descent = (
                         _cell(status["pos"]) != path[-1]
                         or stairs >= _MAX_DESCENT
@@ -585,6 +582,7 @@ class MineDiamond(Skill):
                                 level_y=DIAMOND_LAYER_Y,
                                 target_ores=DIAMOND_ORES,
                                 bonus_ores=tuple(BONUS_ORES),
+                                collect_bonus=False,
                                 allowed_picks=frozenset(_IRON_PICKS),
                                 max_length=16,
                                 scan_stride=3,
@@ -608,7 +606,9 @@ class MineDiamond(Skill):
                                 continue
                             if after_cell != origin and branches_done < 2:
                                 continue
-                        break
+                        # Cuts or branch traversal may have exposed a new diamond at this stance.
+                        descent_stopped = True
+                        continue
                     if step is False:
                         continue  # A fresh scan found a new reachable diamond face during the cut.
                     path.append(_cell(step))
@@ -633,9 +633,8 @@ class MineDiamond(Skill):
                                 heading=heading,
                             )
                     if stairs % 4 == 0:
-                        minerals = list(OVERWORLD_ALL_ORES)
-                        observed = scan_blocks(ex, state, minerals, radius=8, limit=12)
-                        if observed["blocks"]:
+                        observed = scan_blocks(ex, state, OVERWORLD_ALL_ORES, radius=8, limit=12, verify=False)
+                        if bare(observed["dimension"]) == "overworld" and observed["blocks"]:
                             record_ore_observations(
                                 state,
                                 observed["blocks"],
@@ -643,34 +642,6 @@ class MineDiamond(Skill):
                                 origin={"pos": list(waypoints[-1])},
                             )
                             yield rec("diamond_prospect", observed)
-                            if (path[-1][1] <= 0 and bonus_mined < _MAX_BONUS_ORES
-                                    and any(bare(b.get("name")) in BONUS_ORES for b in observed["blocks"])):
-                                bonus_mined += yield from collect_bonus_ores(
-                                    ex,
-                                    state,
-                                    protected=path,
-                                    tried=tried_bonus,
-                                    max_blocks=min(2, _MAX_BONUS_ORES - bonus_mined),
-                                    observed=observed,
-                                )
-                            if (bonus_mined < _MAX_BONUS_ORES
-                                    and any(
-                                        bare(b.get("name")) not in BONUS_ORES
-                                        and bare(b.get("name")) not in DIAMOND_ORES
-                                        for b in observed["blocks"]
-                                    )):
-                                preserved_cells = {_above(cell, dy) for cell in path for dy in (-1, 0, 1)}
-                                bonus_mined += yield from mine_reachable_ores_and_record(
-                                    ex,
-                                    state,
-                                    blocks=observed["blocks"],
-                                    max_mine=min(2, _MAX_BONUS_ORES - bonus_mined),
-                                    dimension="overworld",
-                                    excluded=tried_bonus | preserved_cells,
-                                    target_ores=DIAMOND_ORES | BONUS_ORES,
-                                    skip_target_ores=True,
-                                    allow_scan=False,
-                                )
         except Replan:
             collected = state.count("diamond")
             if initial < collected < goal_qty:

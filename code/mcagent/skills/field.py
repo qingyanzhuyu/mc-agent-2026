@@ -389,6 +389,10 @@ def _local_mine_target(ex, state, pos, names, *, force=False):
     return block if _block_matches(block, names) else {}
 
 
+class DropNotCollected(Replan):
+    """挖掘及目标格变化均已确认，唯一未确认的是掉落入包。"""
+
+
 def mine_block_batch(ex, state, positions, *, block_types, drop, count=1, tool=None, max_blocks=16, skill_name: str = ""):
     """§3.2、§3.4、§4.2：眼睛 5 格内逐格复核，兼容斜下方自动贴近与 dig_unconfirmed，返回实收新增数量。"""
     _bounded(count, 1, 64, "本批采集数量")
@@ -398,7 +402,7 @@ def mine_block_batch(ex, state, positions, *, block_types, drop, count=1, tool=N
     if not names:
         raise Replan("缺少可采集的安全方块类型")
     drop = bare(drop)
-    state.refresh_inventory(ex.client)
+    inv = state.refresh_inventory(ex.client)
     initial = state.count(drop)
     if tool is not None and state.count(bare(tool)) < 1:
         raise Replan(f"缺少采收工具 {tool}")
@@ -415,6 +419,7 @@ def mine_block_batch(ex, state, positions, *, block_types, drop, count=1, tool=N
             continue
         if not equipped:
             yield from equip_item(ex, state, tool)
+            inv = state.inventory
             equipped = True
             # §3.4 harvest_tool_ok describes the currently held item, not the block alone.
             block = _local_mine_target(ex, state, pos, names, force=True)
@@ -423,12 +428,15 @@ def mine_block_batch(ex, state, positions, *, block_types, drop, count=1, tool=N
         if block.get("diggable") is False or block.get("harvest_tool_ok") is False:
             raise Replan(f"无法安全采收 {pos} 的 {block['name']}，请换工具或矿点")
         before = state.count(drop)
+        held_before = bare(_slot_item(inv, "hand").get("name"))
+        scope = state.world_scope()
+        hp, last_hurt = state.hp, state.last_hurt_at
         try:
-            receipt = ex.dig(list(pos), collect=True)
+            receipt = ex.dig(list(pos), collect=True, stop_on=("hurt", "death"))
         except Replan as exc:
             # §4.2 / §8 1.3.10 ①：斜下方挖掘可能先走近，失败后也须刷新站位与背包。
             state.refresh_status(ex.client, max_age_s=0)
-            state.refresh_inventory(ex.client)
+            inv = state.refresh_inventory(ex.client)
             code, extra = failure(exc)
             if code in {"dig_unconfirmed", "out_of_reach", "protected_region"}:
                 last_dig_error = exc
@@ -437,17 +445,29 @@ def mine_block_batch(ex, state, positions, *, block_types, drop, count=1, tool=N
             raise
         cache.invalidate(pos, dimension=_state_dim(state))
         yield rec("dig", receipt, pos=list(pos))
-        state.refresh_status(ex.client, max_age_s=0)
+        if cause := receipt.get("interrupted_by"):
+            raise Replan(f"挖掘中断：{cause}") from ApiError("interrupted", extra=receipt)
+        status = state.refresh_status(ex.client, max_age_s=0)
+        if state.world_scope() != scope or status.get("alive") is False or status.get("ready") is False:
+            raise Replan("挖掘后维度或生存状态变化，请重新观察")
+        if state.hp < hp or state.last_hurt_at > last_hurt:
+            raise Replan("挖掘后检测到受击，停止采收")
         inv = state.refresh_inventory(ex.client)
-        if receipt.get("warning") or state.count(drop) <= before:
+        after, warning = state.count(drop), receipt.get("warning")
+        if warning or after <= before:
             if drop not in names and _has_silk_touch(_slot_item(inv, "hand")):
                 raise Replan(f"挖掘后未收到 {drop}：手持工具带有 silk_touch（精准采集），请换无精准采集的工具")
-            raise Replan(f"挖掘后背包未确认增加 {drop}，检查工具和掉落位置")
-        remaining = bare(_observed_block(ex, pos).get("name"))
+            if held_before and not _equip_matches(_slot_item(inv, "hand"), held_before, None):
+                raise Replan("挖掘后手持工具已变化或损坏，请重新装备")
+        remaining = bare(_observed_block(ex, pos, force=True).get("name"))
         if not remaining or remaining == bare(block.get("name")):
             raise Replan(f"挖掘后未确认目标格 {pos} 已发生改变")
-        if state.count(drop) >= initial + count:
-            return state.count(drop) - initial
+        if warning:
+            raise Replan(f"挖掘后背包未确认安全采收 {drop}，检查工具：{warning}")
+        if after <= before:
+            raise DropNotCollected(f"挖掘后背包未确认增加 {drop}，检查掉落位置")
+        if after >= initial + count:
+            return after - initial
     if last_dig_error is not None:
         code, extra = failure(last_dig_error)
         raise Replan(

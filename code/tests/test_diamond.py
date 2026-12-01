@@ -17,6 +17,8 @@ CUTS = ((1, -52, 0), (1, -53, 0), STAIR)
 TABLE = (1, -53, 0)
 CHEST = (0, -53, -1)
 IRON = "iron_pickaxe"
+LAPIS = (0, -52, 2)
+REDSTONE = (2, -52, 0)
 
 
 class DiamondWorld(ScriptedWorld):
@@ -230,6 +232,139 @@ class DiamondTests(unittest.TestCase):
         self.assertEqual(world.blocks[(0, -54, 0)], "stone")
         world.assert_exhausted()
 
+    def test_descent_records_lapis_without_mining_before_new_diamond(self):
+        deep_ore = (4, -56, -2)
+        deep_redstone = (4, -56, 2)
+        landings = [(x, -53 - x, 0) for x in range(1, 5)]
+        cuts = [(x, y + dy, z) for x, y, z in landings for dy in (2, 1, 0)]
+        world = DiamondWorld(
+            items={IRON: 1}, held=IRON, picks={IRON: 20},
+            blocks={**dict.fromkeys(cuts, "deepslate"),
+                    **{(x, y - 1, z): "deepslate" for x, y, z in landings},
+                    LAPIS: "lapis_ore", deep_ore: "deepslate_diamond_ore", deep_redstone: "redstone_ore"},
+            exposed=(LAPIS,),
+        )
+        ex, state = world.session()
+
+        def descend(world, *, pos, **kwargs):
+            self.assertEqual([entry.pos for entry in memo_for(state).query("lapis_ore")], [LAPIS])
+            self.assertEqual(state.count("lapis_lazuli"), 0)
+            world.st["pos"] = pos
+            if pos[0] == 4.5:
+                world.exposed.extend((deep_ore, deep_redstone))
+            return {"pos": pos}
+
+        def mine_diamond(world, *, pos, **kwargs):
+            self.assertEqual([entry.pos for entry in memo_for(state).query("redstone_ore")],
+                             [deep_redstone])
+            self.assertEqual(state.count("redstone"), 0)
+            return _dig("diamond")(world, pos=pos)
+
+        world.queue("dig", *[_dig() for _ in cuts], mine_diamond, _dig("redstone"))
+        world.queue("move_to", *[descend for _ in landings])
+        steps = drive(MineDiamond(count=1), ex, state)
+        self.assertEqual([tuple(row["pos"]) for row in steps if row["op"] == "dig"],
+                         [*cuts, deep_ore, deep_redstone])
+        self.assertEqual((state.count("diamond"), state.count("redstone")), (1, 1))
+        self.assertIn(LAPIS, world.blocks)
+        world.assert_exhausted()
+
+    def test_branch_scan_leaves_bonus_unmined_until_diamond_is_exposed(self):
+        side_lapis = (0, -53, -2)
+        branch_ore = (0, -53, 2)
+        branch_cut = ((0, -53, 1), (0, -54, 1))
+        walls = {(x, y, z): "deepslate" for x in (-1, 0, 1)
+                 for y in range(-55, -51) for z in (1, 2)}
+        world = DiamondWorld(
+            items={IRON: 1}, held=IRON, picks={IRON: 20},
+            blocks={**walls, (0, -54, 0): "air", (0, -55, 0): "deepslate",
+                    side_lapis: "lapis_ore", branch_ore: "deepslate_diamond_ore"},
+            exposed=(side_lapis,),
+        )
+        world.st["pos"] = [0.5, -54.0, 0.5]
+
+        def advance(world, *, pos, **kwargs):
+            world.st["pos"] = pos
+            world.exposed.append(branch_ore)
+            return {"pos": pos}
+
+        world.queue("move_to", advance)
+        world.queue("dig", _dig(), _dig(), _dig("diamond"), _dig("lapis_lazuli"))
+        ex, state = world.session()
+        steps = drive(MineDiamond(count=1), ex, state)
+        self.assertEqual([tuple(row["pos"]) for row in steps if row["op"] == "dig"],
+                         [*branch_cut, branch_ore, side_lapis])
+        self.assertEqual((state.count("diamond"), state.count("lapis_lazuli")), (1, 1))
+        world.assert_exhausted()
+
+    def test_bonus_at_stable_stop_does_not_complete_short_diamond_batch(self):
+        world = DiamondWorld(items={IRON: 1}, held=IRON, picks={IRON: 20},
+                             blocks={LAPIS: "lapis_ore"}, exposed=(LAPIS,))
+        world.queue("dig", _dig("lapis_lazuli"))
+        ex, state = world.session()
+        with self.assertRaises(EnvBlocked) as blocked:
+            drive(MineDiamond(count=1), ex, state)
+        self.assertEqual(blocked.exception.missing_predicate, "reachable_diamond")
+        self.assertEqual(state.count("lapis_lazuli"), 1)
+        world.assert_exhausted()
+
+    def _world_with_bonus_after_diamond(self):
+        world = DiamondWorld(items={IRON: 1}, held=IRON, picks={IRON: 20},
+                             blocks={ORE: "diamond_ore", LAPIS: "lapis_ore", REDSTONE: "redstone_ore"},
+                             exposed=(ORE, LAPIS, REDSTONE))
+        world.queue("dig", _dig("diamond"))
+        return world
+
+    def test_missing_bonus_drop_preserves_diamond_and_spends_one_attempt(self):
+        world = self._world_with_bonus_after_diamond()
+        further = (0, -52, -3)
+        world.blocks[further] = "deepslate_lapis_ore"
+        world.exposed.append(further)
+        world.queue("dig", _dig(), _dig("redstone"))
+        ex, state = world.session()
+        steps = drive(MineDiamond(count=1), ex, state)
+        self.assertEqual([tuple(row["pos"]) for row in steps if row["op"] == "dig"],
+                         [ORE, LAPIS, REDSTONE])
+        self.assertEqual((state.count("diamond"), state.count("lapis_lazuli"), state.count("redstone")),
+                         (1, 0, 1))
+        pending = next(row for row in steps if row["op"] == "bonus_ore_drop_pending")
+        self.assertEqual((pending["pos"], pending["item"]), (list(LAPIS), "lapis_lazuli"))
+        self.assertTrue(memo_for(state).is_blocked(LAPIS, category="lapis_ore"))
+        self.assertIn(further, world.blocks)
+        world.assert_exhausted()
+
+    def test_bonus_errors_other_than_uncollected_drop_still_interrupt(self):
+        def interrupted(world, *, pos, **kwargs):
+            return {**_dig()(world, pos=pos), "interrupted_by": "hurt"}
+
+        def changed_status(**changes):
+            def dig(world, *, pos, **kwargs):
+                result = _dig()(world, pos=pos)
+                world.st.update(changes)
+                return result
+            return dig
+
+        for outcome, error in (
+            (ApiError("interrupted", "受击", {"cause": "hurt"}), "interrupted"),
+            (interrupted, "挖掘中断：hurt"),
+            (changed_status(health=17), "受击"),
+            (changed_status(alive=False), "维度或生存状态"),
+            (changed_status(dimension="the_nether"), "维度或生存状态"),
+            (changed_status(pos=[0.5, -53.0, 1.5]), "安全站位"),
+            (_dig(break_pick=True), "工具已变化或损坏"),
+            (ApiError("dig_unconfirmed", "没有确认破坏"), "dig_unconfirmed"),
+            ({"dug": "lapis_ore", "gained": {}}, "未确认目标格"),
+        ):
+            with self.subTest(error=error):
+                world = self._world_with_bonus_after_diamond()
+                world.queue("dig", outcome)
+                ex, state = world.session()
+                with self.assertRaisesRegex(Replan, error):
+                    drive(MineDiamond(count=1), ex, state)
+                self.assertEqual(state.count("diamond"), 1)
+                self.assertIn(REDSTONE, world.blocks)
+                world.assert_exhausted()
+
     def test_lava_water_and_missing_support_stop_excavation(self):
         for support, hazard in (("deepslate", "lava"), ("deepslate", "water"), ("air", "air")):
             with self.subTest(support=support, hazard=hazard):
@@ -296,7 +431,7 @@ class DiamondTests(unittest.TestCase):
                              blocks={ORE: "diamond_ore"}, exposed=(ORE,))
         world.queue("dig", {"dug": "diamond_ore", "gained": {"diamond": 1}})
         ex, state = world.session()
-        with self.assertRaisesRegex(Replan, "背包未确认"):
+        with self.assertRaisesRegex(Replan, "未确认目标格"):
             drive(MineDiamond(count=1), ex, state)
         self.assertEqual(state.count("diamond"), 0)
         world.assert_exhausted()
