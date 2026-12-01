@@ -1,6 +1,8 @@
 """Work against observed interior faces without walking or opening the shelter."""
 from __future__ import annotations
 
+from time import monotonic
+
 from ..runtime import EnvBlocked, Replan
 from .base import Skill, failure, rec
 from .camp_plan import is_protected_cell, record_protected_cell
@@ -9,7 +11,7 @@ from .furnace_lease import best_fuel_for, collect_leased, lease_book_for, load_a
 from .items import AIR, STONE_OR_BETTER_PICKS, bare, best_pickaxe
 from .night_shelter import (
     _HARD_DIG_BLOCKS, _SOFT_DIG_BLOCKS, _can_dig_cell, _is_solid_stable,
-    is_night_shelter_window, safe_for_night_work, shelter_at_stance,
+    safe_for_shelter_work, shelter_at_stance,
 )
 from .registry import register
 from .sightline import DIG_EYE_REACH, STATION_EYE_REACH, block_cell, can_reach_block, eye_to_block_dist
@@ -49,12 +51,24 @@ def _can_load(state, info, kinds):
     )
 
 
-def shelter_work_candidates(state, info):
+def night_pickaxe_target(state, *, assume_no_table=True):
+    from ..loop.starter_skills import can_afford_gear
+
+    pick = best_pickaxe(state)
+    if pick not in STONE_OR_BETTER_PICKS:
+        if can_afford_gear(state, "stone_pickaxe", assume_no_table=assume_no_table):
+            return "stone_pickaxe"
+        if pick is None and can_afford_gear(state, "wooden_pickaxe", assume_no_table=assume_no_table):
+            return "wooden_pickaxe"
+    return None
+
+
+def shelter_work_candidates(state, info, *, now=None):
     """Inventory prerequisite and priority shared by the waiting skill and the planner."""
     from ..loop.starter_skills import can_afford_gear, total_cobble
     from .survival_food import has_ready_food_lease, raw_meat_count
 
-    if not info.get("cap"):
+    if not info.get("cap") or info.get("kind") == "surface_box":
         return
     pick = best_pickaxe(state)
     if state.count("iron_ingot"):
@@ -65,13 +79,11 @@ def shelter_work_candidates(state, info):
                 continue
             yield "craft_iron_gear", {"item": item}
     needs_table = "crafting_table" not in info.get("work_stations", {})
-    for item in ("stone_pickaxe", "stone_sword"):
-        if item == "stone_pickaxe" and pick in STONE_OR_BETTER_PICKS:
-            continue
-        if item == "stone_sword" and any(state.count(s) for s in ("iron_sword", "diamond_sword", "netherite_sword")):
-            continue
-        if not state.count(item) and can_afford_gear(state, item, assume_no_table=needs_table):
-            yield "craft_gear", {"item": item}
+    if (item := night_pickaxe_target(state, assume_no_table=needs_table)) is not None:
+        yield "craft_gear", {"item": item}
+    if (not any(state.count(s) for s in ("stone_sword", "iron_sword", "diamond_sword", "netherite_sword"))
+            and can_afford_gear(state, "stone_sword", assume_no_table=needs_table)):
+        yield "craft_gear", {"item": "stone_sword"}
 
     raw_food, raw_iron = raw_meat_count(state) or state.count("kelp"), state.count("raw_iron")
     if (raw_food and _can_load(state, info, _FOOD_STATIONS)) or has_ready_food_lease(state):
@@ -82,6 +94,9 @@ def shelter_work_candidates(state, info):
             and best_fuel_for(state, 1, allow_lava_bucket=False) is not None
             and can_afford_gear(state, "furnace", assume_no_table=needs_table)):
         yield "craft_gear", {"item": "furnace"}
+    entered_at = info.get("entered_at")
+    if entered_at is not None and (monotonic() if now is None else now) - entered_at < 25.0:
+        return
     if not info.get("mining_exhausted") and (
         pick in STONE_OR_BETTER_PICKS or (pick == "wooden_pickaxe" and total_cobble(state) < 16)
     ):
@@ -97,15 +112,19 @@ def _seal_cells(info):
     return info.get("exit_plan", {}).get("seal_cells") or (tuple(info["cap"]),)
 
 
+def shelter_seals_intact(ex, state, info):
+    seals = _seal_cells(info)
+    blocks = voxel_cache_for(state).get_blocks_batch(ex.client, seals, dimension=info["dim"], force=True)
+    return all(_is_solid_stable(blocks.get(p)) for p in seals)
+
+
 def require_shelter_worksite(ex, state):
     st = state.refresh_status(ex.client, max_age_s=0)
     info = shelter_at_stance(state, st)
-    if (not info or not info.get("cap") or not state.is_in_sealed_shelter()
-            or not is_night_shelter_window(st) or not safe_for_night_work(state, st, clear_dist=5.0)):
+    if (not info or not info.get("cap") or info.get("kind") == "surface_box"
+            or not safe_for_shelter_work(state, st)):
         raise Replan("避难所不适合继续就地作业")
-    seals = _seal_cells(info)
-    blocks = voxel_cache_for(state).get_blocks_batch(ex.client, seals, dimension=info["dim"], force=True)
-    if not all(_is_solid_stable(blocks.get(p)) for p in seals):
+    if not shelter_seals_intact(ex, state, info):
         raise Replan("未能确认避难所封口完好，暂停室内作业")
     return st, info
 
@@ -121,6 +140,25 @@ def _room(info):
     reserved.update((x, y + dy, z) for x, y, z in info.get("exit_cells", ()) for dy in (-1, 0, 1, 2))
     reserved.update(info.get("work_stations", {}).values())
     return air, reserved
+
+
+def observe_shelter_table(ex, state, st, info):
+    """Record only an existing table reachable from observed interior air."""
+    air, _ = _room(info)
+    stations = dict(info.get("work_stations", {}))
+    recorded = stations.pop("crafting_table", None)
+    faces = {cell for interior in air for cell in _neighbors(interior)} - air
+    faces.difference_update(_seal_cells(info))
+    blocks = voxel_cache_for(state).get_blocks_batch(ex.client, sorted(faces), dimension=info["dim"], force=True)
+    for cell, block in blocks.items():
+        if (bare(block.get("name")) == "crafting_table"
+                and can_reach_block(ex, st, cell, reach=STATION_EYE_REACH, cache=blocks)):
+            stations["crafting_table"] = cell
+            break
+    if stations.get("crafting_table") != recorded:
+        info = {**info, "work_stations": stations}
+        state.set_sealed_shelter(info)
+    return info
 
 
 def _covered_face(ex, state, st, info, cells, *, materials, has_pick):
@@ -329,8 +367,8 @@ class SmeltShelterIron(Skill):
     def blocked(cls, state):
         st = state.snapshot()
         info = shelter_at_stance(state, st)
-        if (not info or not info.get("cap") or not state.is_in_sealed_shelter()
-                or not is_night_shelter_window(st) or not safe_for_night_work(state, st, clear_dist=5.0)):
+        if (not info or not info.get("cap") or info.get("kind") == "surface_box"
+                or not safe_for_shelter_work(state, st)):
             return "仅在安全的封闭避难所内冶炼"
         if next(_ready_leases(state, info, cls.name), None) or (state.count("raw_iron") and _can_load(state, info, _IRON_STATIONS)):
             return ""

@@ -32,7 +32,7 @@ from ..skills.mine_return import (
     prepare_crafting_table_spot, record_mine_trail, return_to_surface_from_mine,
 )
 from ..skills.mining import MiningToolUnavailable, prepare_mining_pick
-from ..skills.night_shelter import is_night_shelter_window, safe_for_night_work, shelter_at_stance
+from ..skills.night_shelter import is_night_pickaxe_window, is_night_shelter_window, safe_for_night_work, shelter_at_stance
 from ..skills.ore_ledger import mine_reachable_ores_and_record, ore_category
 from ..skills.reach import settle_dry_landing
 from ..skills.recipes import (
@@ -247,17 +247,18 @@ def _dim_of(st: dict) -> str:
     return str(st.get("dimension") or "overworld")
 
 
-def _check_night_starter(state: "State", st: dict) -> None:
+def _check_night_starter(state: "State", st: dict, *, clear_dist: float = 12.0) -> None:
     if (bare(st.get("dimension") or "overworld") != "overworld" or st.get("on_ground") is False
-            or not safe_for_night_work(state, st, clear_dist=12.0) or shelter_at_stance(state, st) is not None):
+            or not safe_for_night_work(state, st, clear_dist=clear_dist) or shelter_at_stance(state, st) is not None):
         raise Replan("夜间险情或已在避难所内，停止露天开局作业")
 
 
 def _refresh_night_starter_stance(
     ex: "Executor", state: "State", origin: list[float], *, radius: float, min_health: float,
+    clear_dist: float = 12.0,
 ) -> tuple[dict, list[float]]:
     st, cur = _refresh_stance(ex, state)
-    _check_night_starter(state, st)
+    _check_night_starter(state, st, clear_dist=clear_dist)
     if st.get("health", 20) < min_health or math.dist(cur, origin) > radius:
         raise Replan("夜间开局受伤或偏离允许作业范围")
     return st, cur
@@ -2395,16 +2396,20 @@ class CraftGear(Skill):
         if reason := _gear_craft_backoff(state, target):
             raise Replan(reason)
         shelter = shelter_at_stance(state, st)
-        night_starter = (shelter is None and is_night_shelter_window(st)
-                         and best_pickaxe(state) not in STONE_OR_BETTER_PICKS
-                         and target in ("stick", "stone_pickaxe", "wooden_pickaxe", "stone_sword"))
+        craft_pick = target in ("stone_pickaxe", "wooden_pickaxe")
+        night_starter = (
+            shelter is None and best_pickaxe(state) not in STONE_OR_BETTER_PICKS
+            and (is_night_pickaxe_window(st) if craft_pick else
+                 target in ("stick", "stone_sword") and is_night_shelter_window(st))
+        )
+        clear_dist = 10.0 if craft_pick else 12.0
         hp = st.get("health", 20)
 
         def check_local() -> None:
             if shelter is not None:
                 require_shelter_worksite(ex, state)
             else:
-                _refresh_night_starter_stance(ex, state, origin, radius=1.0, min_health=hp)
+                _refresh_night_starter_stance(ex, state, origin, radius=1.0, min_health=hp, clear_dist=clear_dist)
 
         check_safety = check_local if shelter is not None or night_starter else None
         if target == "stick":
@@ -2436,7 +2441,7 @@ class CraftGear(Skill):
             return
 
         if night_starter:
-            _check_night_starter(state, st)
+            _check_night_starter(state, st, clear_dist=clear_dist)
         memo = memo_for(state)
 
         nearby_resp = ex.client.find_blocks(types=["crafting_table"], radius=5 if night_starter else 16, limit=5)
@@ -2604,7 +2609,7 @@ class CraftGear(Skill):
             try:
                 st, _ = _refresh_stance(ex, state)
                 if night_starter:
-                    _check_night_starter(state, st)
+                    _check_night_starter(state, st, clear_dist=clear_dist)
                 placed_pos = yield from prepare_crafting_table_spot(ex, state, st)
                 if placed_pos is None and night_starter:
                     placed_pos = yield from carve_crafting_table_recess(ex, state, st, check_safety=check_local)

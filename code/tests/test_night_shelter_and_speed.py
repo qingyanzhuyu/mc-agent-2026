@@ -319,19 +319,32 @@ class NightShelterSkillTests(unittest.TestCase):
         self.assertEqual(sk.verify_done(state), "")
         self.assertGreaterEqual(w.st["pos"][1], 63.0)
 
+    @staticmethod
+    def _drive_to_night_work(skill, ex, state):
+        now = 100.0
+
+        def sleep(seconds):
+            nonlocal now
+            now += seconds
+
+        with patch("mcagent.skills.night_shelter.time") as clock:
+            clock.monotonic.side_effect = lambda: now
+            clock.sleep.side_effect = sleep
+            return drive(skill, ex, state)
+
     def test_productive_shelter_handoff_keeps_seal_then_resumes_exit_at_dawn(self) -> None:
         w = _ShelterGridWorld(
             blocks=_flat_terrain(), items={"dirt": 4, "stone_pickaxe": 1}, tod_seq=[18000],
         )
         ex, state = w.session()
-        first = NightShelter(poll_interval_s=0.0)
-        steps = drive(first, ex, state)
+        first = NightShelter()
+        steps = self._drive_to_night_work(first, ex, state)
         self.assertEqual(first.verify_done(state), "")
         self.assertTrue(state.is_in_sealed_shelter())
         seal = tuple(state.get_sealed_shelter()["cap"])
         self.assertEqual(w.blocks[seal], "dirt")
         self.assertNotIn("move_to", [step["op"] for step in steps])
-        self.assertNotIn("shelter_wait", [step["op"] for step in steps])
+        self.assertIn("shelter_wait", [step["op"] for step in steps])
 
         planner = RulePlanner(min_verified="offline")
         self.assertEqual(planner.choose(state).skill.name, "mine_stone")
@@ -370,7 +383,7 @@ class NightShelterSkillTests(unittest.TestCase):
         blocks[0, 60, -1] = "lava"
         world = _ShelterGridWorld(blocks=blocks, items={"dirt": 4, "stone_pickaxe": 1}, tod_seq=[18000])
         ex, state = world.session()
-        drive(NightShelter(poll_interval_s=0), ex, state)
+        self._drive_to_night_work(NightShelter(), ex, state)
         seal = tuple(state.get_sealed_shelter()["cap"])
         memo_for(state).mark_protected(protected, dimension="overworld")
 
@@ -750,7 +763,7 @@ class NightShelterSkillTests(unittest.TestCase):
             return move_to(*args, pos=pos, **kwargs)
 
         with patch.object(w, "move_to", side_effect=reject_east) as move:
-            drive(NightShelter(poll_interval_s=0), ex, state)
+            self._drive_to_night_work(NightShelter(), ex, state)
 
         self.assertEqual([call.kwargs["pos"] for call in move.call_args_list],
                          [[2.5, 64.0, 0.5], [-1.5, 64.0, 0.5]])
@@ -766,12 +779,11 @@ class NightShelterSkillTests(unittest.TestCase):
                 ex, state = w.session()
                 if terrain == "spawn":
                     memo_for(state).set_spawn([0, 64, 0])
-                planner = CampaignPlanner(mode="focus", focus_skill="night_shelter",
-                                          focus_args={"poll_interval_s": 0})
+                planner = CampaignPlanner(mode="focus", focus_skill="night_shelter")
                 shelter = planner.select(state, []).skill
                 with patch.object(w, "move_to", side_effect=ApiError("path_not_found", "no entry")) as move:
                     if terrain == "safe":
-                        drive(shelter, ex, state)
+                        self._drive_to_night_work(shelter, ex, state)
                         self.assertEqual(state.get_sealed_shelter()["kind"], "dig3_fill1")
                         self.assertTrue(state.is_in_sealed_shelter())
                     else:

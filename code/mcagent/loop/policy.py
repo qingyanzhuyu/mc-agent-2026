@@ -25,10 +25,11 @@ from ..skills.items import bare, best_axe, best_pickaxe
 from ..skills.mine_return import is_in_known_mine
 from ..skills.nether_portal import nether_preflight_missing
 from ..skills.night_shelter import (
-    hostile_clear, is_night_shelter_window, safe_for_night_work, shelter_at_stance, shelter_hazard, should_open_shelter,
+    NightShelter, hostile_clear, is_night_pickaxe_window, is_night_shelter_window, safe_for_night_work,
+    safe_for_shelter_work, shelter_at_stance, shelter_hazard, should_open_shelter,
 )
 from ..skills.recipes import RECIPES
-from ..skills.shelter_work import shelter_work_candidates
+from ..skills.shelter_work import night_pickaxe_target, shelter_work_candidates
 from ..skills.sightline import STATION_EYE_REACH, eye_to_block_dist
 from ..skills.survival_camp import _can_sleep_now
 from ..skills.survival_food import (
@@ -988,6 +989,8 @@ class RulePlanner:
         if (self.environment_block(inst.goal) or inst.is_cooling() or not inst.can_start(state)
                 or self.blocks_iron_spend(inst, state) or not self._materials_ready(inst, state)):
             return None
+        if isinstance(inst, NightShelter):
+            inst.work_ready = self._shelter_work_ready
         return inst
 
     def _materials_ready(self, inst: Skill, state: State) -> bool:
@@ -1022,6 +1025,8 @@ class RulePlanner:
             remaining = skill_base._COOLDOWN.get(inst._fail_key(), 0.0) - time.time()
             if remaining > 0.0:
                 return None, f"技能 {name}（{inst.goal}）处于失败冷却期", remaining
+        if isinstance(inst, NightShelter):
+            inst.work_ready = self._shelter_work_ready
         return inst, "", None
 
     def _recover_blocked_skill_prereq(
@@ -1319,6 +1324,8 @@ class RulePlanner:
         if escape is not None:
             return escape
         if not self.target_goal and is_night_shelter_window(st) and not safe_for_night_work(state, st, clear_dist=12.0):
+            if (craft := self._choose_night_pickaxe(state, st)) is not None:
+                return craft
             if (reason := _night_shelter_reason(state)) is not None:
                 return self._night_surface_guard(state, st, reason)
             return PlanDecision(None, "idle", "夜间险情，停止推进")
@@ -1393,6 +1400,8 @@ class RulePlanner:
             self._night_wood_attempted = False
         night_safe = night and safe_for_night_work(state, st, clear_dist=12.0)
         if night and not night_safe and not self.target_goal:
+            if (craft := self._choose_night_pickaxe(state, st)) is not None:
+                return craft
             if (reason := _night_shelter_reason(state)) is not None:
                 return self._night_surface_guard(state, st, reason)
             return self._choose_safety_escape(state) or PlanDecision(None, "idle", "夜间险情，停止推进")
@@ -1576,13 +1585,16 @@ class RulePlanner:
                 if sleep_sk is not None:
                     return PlanDecision(sleep_sk, "rule", "夜晚安全入睡跳过黑夜并绑定重生点")
 
+        if (craft := self._choose_night_pickaxe(state, st)) is not None:
+            return craft
+
         # 8.2 无床夜间：先补开局工具，已有石镐再走地下采矿线。
-        if night_safe:
-            if best_pickaxe(state) not in STONE_OR_BETTER_PICKS:
-                if (starter := self._choose_night_starter(state, allow_wood=near_surface_for_camp)) is not None:
-                    return starter
-            elif (nm := self._choose_night_mining_skill(state)) is not None:
-                return PlanDecision(nm[0], "rule", nm[1])
+        if best_pickaxe(state) not in STONE_OR_BETTER_PICKS:
+            if night_safe and (starter := self._choose_night_starter(state, allow_wood=near_surface_for_camp)) is not None:
+                return starter
+        elif (is_night_pickaxe_window(st) and (night_safe or safe_for_night_work(state, st, clear_dist=12.0))
+              and (nm := self._choose_night_mining_skill(state)) is not None):
+            return PlanDecision(nm[0], "rule", nm[1])
 
         # 8.5 缺乏夜间防卫能力且没有可做事项时就地封洞；不再露天罚站过夜。
         if night and (reason := _night_shelter_reason(state)) is not None:
@@ -1797,14 +1809,19 @@ class RulePlanner:
         self._last_selected_goal_id = None
         return gid
 
+    def _shelter_work_ready(self, state: State, info: dict, now: float) -> bool:
+        if self._environment_blocks:
+            self.refresh_environment_blocks(state)
+        return any(self._try_make(name, args, state) is not None
+                   for name, args in shelter_work_candidates(state, info, now=now))
+
     def _choose_shelter_work(self, state: State, st: Mapping[str, Any], info: dict) -> PlanDecision:
         if info.get("opening") or should_open_shelter(state, st):
             if (leave := self._try_make("night_shelter", {}, state)) is not None:
                 return PlanDecision(leave, "rule", "从已记录的避难所出口出坑")
             if shelter_hazard(state, st) and (escape := self._choose_safety_escape(state)) is not None:
                 return escape
-        elif (is_night_shelter_window(st) and state.is_in_sealed_shelter()
-              and safe_for_night_work(state, st, clear_dist=5.0)):
+        elif safe_for_shelter_work(state, st):
             for name, args in shelter_work_candidates(state, info):
                 if (skill := self._try_make(name, args, state)) is not None:
                     return PlanDecision(skill, "rule", "夜间留在封口避难所就地作业")
@@ -1823,14 +1840,20 @@ class RulePlanner:
                     return PlanDecision(scout, "rule", "当前站位无法安全封洞，尝试外迁到附近陆地")
         return PlanDecision(None, "idle", f"夜间避险驻留 ({reason})")
 
+    def _choose_night_pickaxe(self, state: State, st: Mapping[str, Any]) -> Optional[PlanDecision]:
+        if (not is_night_pickaxe_window(st) or st.get("on_ground") is False
+                or not safe_for_night_work(state, st, clear_dist=10.0)):
+            return None
+        if (item := night_pickaxe_target(state)) is not None:
+            if (craft := self._try_make("craft_gear", {"item": item}, state)) is not None:
+                return PlanDecision(craft, "rule", f"黄昏/夜间先就地合成 {item}，再转地下作业")
+        return None
+
     def _choose_night_starter(self, state: State, *, allow_wood: bool) -> Optional[PlanDecision]:
         wooden_pick_ready = can_afford_gear(state, "wooden_pickaxe")
-        for item in ("stone_pickaxe", "wooden_pickaxe", "stone_sword"):
-            if item == "stone_sword" and any(state.count(sword) for sword in _SURVIVAL_SWORDS):
-                continue
-            if can_afford_gear(state, item):
-                if (craft := self._try_make("craft_gear", {"item": item}, state)) is not None:
-                    return PlanDecision(craft, "rule", f"夜间安全就地合成 {item}")
+        if not any(state.count(sword) for sword in _SURVIVAL_SWORDS) and can_afford_gear(state, "stone_sword"):
+            if (craft := self._try_make("craft_gear", {"item": "stone_sword"}, state)) is not None:
+                return PlanDecision(craft, "rule", "夜间安全就地合成 stone_sword")
         pick = best_pickaxe(state)
         if pick == "wooden_pickaxe" and total_cobble(state) < 16:
             if (mine := self._try_make("mine_stone", {"count": 12, "night_start": True}, state)) is not None:
