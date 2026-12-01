@@ -15,6 +15,7 @@ from time import monotonic
 from typing import Any, Optional
 from weakref import WeakKeyDictionary
 
+from ..cardhit import card_hit
 from ..client import ApiError
 from ..runtime import EnvBlocked, Executor, Replan, State
 from .base import failure, rec
@@ -990,6 +991,7 @@ def _table_route_columns(state: State) -> set[tuple[int, int]]:
 def _find_adjacent_table_spot(
     ex: Executor, state: State, st: dict, *,
     clear_cover: bool = True, preserve_route: bool = False, expected_pos: Sequence[int] | None = None,
+    excluded: Collection[Cell] = (),
 ) -> Optional[tuple[list[int], str]]:
     cur = st.get("pos") or state.pos
     x, y, z = block_cell(cur)
@@ -1000,6 +1002,11 @@ def _find_adjacent_table_spot(
     if preserve_route:
         reserved = _table_route_columns(state)
         candidates = [p for p in candidates if (p[0], p[2]) not in reserved and not is_protected_cell(p)]
+    if excluded:
+        remaining = [p for p in candidates if p not in excluded]
+        if len(remaining) < len(candidates):
+            card_hit("C-261", "放台选址跳过当前脚格仍在冷却的失败落点")
+        candidates = remaining
     if not candidates:
         return None
 
@@ -1011,6 +1018,9 @@ def _find_adjacent_table_spot(
             probe.extend((footing, (x, y, z), (x, y + 1, z)))
             # A ray to a foot-level spot can pass through the cell just above it.
             probe.extend((cx, cy + 1, cz) for cx, cy, cz in candidates)
+            if excluded:
+                probe.append((x, y + 2, z))
+                probe.extend((x + dx, y + dy, z + dz) for dx, dz in CARDINALS for dy in range(-2, 3))
         snap = get_cached_blocks(ex, probe, state=state, dimension=st.get("dimension"), force=preserve_route)
         if preserve_route:
             ground = snap.get(footing, {})
@@ -1032,6 +1042,26 @@ def _find_adjacent_table_spot(
     def supported(cell: Cell) -> bool:
         block = observed(cell)
         return bare(block.get("name")) in _VALID_TABLE_SUPPORTS and (not preserve_route or _dry_block(block))
+
+    def clear(cell: Cell) -> bool:
+        block = observed(cell)
+        return is_clear_space(block) and _dry_block(block)
+
+    retreat_columns: set[tuple[int, int]] = set()
+    if excluded and preserve_route:
+        # Trails reserve known exits; also leave the only dry flat step, rise or drop
+        # open when the approach wasn't recorded. A refused air cell can still be walked through.
+        for dx, dz in CARDINALS:
+            cx, cz = x + dx, z + dz
+            for ry in (y, y + 1, y - 1):
+                floor = observed((cx, ry - 1, cz))
+                if (not is_safe_solid_floor(floor) or not _dry_block(floor)
+                        or not all(clear((cx, yy, cz)) for yy in range(ry, max(y, ry) + 2))
+                        or (ry > y and not clear((x, y + 2, z)))):
+                    continue
+                retreat_columns.add((cx, cz))
+                break
+
     cover = None
     for cell in candidates:
         if overlaps_player_aabb(cur, cell):
@@ -1040,6 +1070,8 @@ def _find_adjacent_table_spot(
         if spot not in AIR and (not clear_cover or cover is not None or spot not in PASSABLE_COVER):
             continue
         cx, cy, cz = cell
+        if len(retreat_columns) == 1 and (cx, cz) in retreat_columns:
+            continue
         if not supported((cx, cy - 1, cz)) and not any(
             supported((cx + ox, cy + oy, cz + oz)) for ox, oy, oz in _BLOCK_FACES if oy != -1
         ):
@@ -1056,10 +1088,12 @@ def _find_adjacent_table_spot(
 def prepare_crafting_table_spot(
     ex: Executor, state: State, st: dict, *, clear_cover: bool = True,
     preserve_route: bool = False, expected_pos: Sequence[int] | None = None,
+    excluded: Collection[Cell] = (),
 ) -> Generator[dict, None, Optional[list[int]]]:
-    """Choose an adjacent supported spot, optionally reserving known routes with fresh reads."""
+    """Choose an adjacent supported spot, optionally reserving routes and excluding prior refusals."""
     found = _find_adjacent_table_spot(
         ex, state, st, clear_cover=clear_cover, preserve_route=preserve_route, expected_pos=expected_pos,
+        excluded=excluded,
     )
     if found is None:
         return None

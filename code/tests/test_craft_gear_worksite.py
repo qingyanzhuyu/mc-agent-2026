@@ -2,6 +2,7 @@
 import unittest
 from unittest.mock import patch
 
+from mcagent.client import ApiError
 from mcagent.loop import RulePlanner, reset_world_memo
 from mcagent.runtime import EnvBlocked, Replan
 from mcagent.skills import make
@@ -175,3 +176,114 @@ class CraftGearWorksiteTests(unittest.TestCase):
             drive(make("craft_gear", {"item": "furnace"}), ex, state)
         self.assertEqual(ex.acts, ["craft", "craft"])
         self.assertEqual(state.count("furnace"), 0)
+
+    def sword_worksite(self, *other_floors):
+        world = RichGridWorld(
+            blocks={p: "stone" for p in ((0, 63, 0), (1, 63, 0), *other_floors)},
+            items={"crafting_table": 1, "cobblestone": 8, "stick": 2},
+        )
+        return world, *world.session()
+
+    def test_place_failed_on_air_uses_one_other_spot_and_crafts_sword(self):
+        world, ex, state = self.sword_worksite((-1, 63, 0))
+        place = world.place
+
+        def refuse_east(item, pos, **kwargs):
+            if pos == [1, 64, 0]:
+                raise ApiError("place_failed", "block is still air")
+            return place(item, pos, **kwargs)
+
+        with patch.object(world, "place", side_effect=refuse_east) as attempts:
+            drive(make("craft_gear", {"item": "stone_sword"}), ex, state)
+        self.assertEqual([c.args[1] for c in attempts.call_args_list], [[1, 64, 0], [-1, 64, 0]])
+        self.assertEqual(ex.acts, ["place", "place", "craft"])
+        self.assertEqual(state.count("stone_sword"), 1)
+        self.assertEqual(state.count("crafting_table"), 0)
+        self.assertNotIn((1, 64, 0), world.blocks)
+
+    def test_no_alternate_suspends_and_excludes_same_site_across_recipes(self):
+        world, ex, state = self.sword_worksite()
+        with patch.object(world, "place", side_effect=ApiError("place_failed", "block is still air")) as attempts:
+            for item in ("stone_sword", "furnace"):
+                with self.assertRaises(EnvBlocked) as blocked:
+                    drive(make("craft_gear", {"item": item}), ex, state)
+                self.assertEqual(blocked.exception.missing_predicate, "crafting_table_worksite")
+                world.st["pos"] = [0.55, 64, 0.55]  # No stance-cell change.
+            self.assertEqual([c.args[1] for c in attempts.call_args_list], [[1, 64, 0]])
+        self.assertEqual(ex.acts, ["place"])
+        self.assertEqual(state.count("crafting_table"), 1)
+        self.assertEqual(state.count("cobblestone"), 8)
+
+        world.blocks[1, 63, 1] = "stone"
+        world.st["pos"] = [1.5, 64, 1.5]
+        drive(make("craft_gear", {"item": "stone_sword"}), ex, state)
+        self.assertEqual([req["pos"] for op, req in world.calls if op == "place"], [[1, 64, 0]])
+        self.assertEqual(state.count("stone_sword"), 1)
+
+    def test_same_site_can_reconsider_failed_cell_after_exclusion_expires(self):
+        world, ex, state = self.sword_worksite()
+        with patch("mcagent.loop.starter_skills.time") as clock:
+            clock.monotonic.return_value = 100.0
+            with patch.object(world, "place", side_effect=ApiError("place_failed", "block is still air")):
+                with self.assertRaises(EnvBlocked):
+                    drive(make("craft_gear", {"item": "stone_sword"}), ex, state)
+            clock.monotonic.return_value = 160.0
+            drive(make("craft_gear", {"item": "stone_sword"}), ex, state)
+        self.assertEqual([req["pos"] for op, req in world.calls if op == "place"], [[1, 64, 0]])
+        self.assertEqual(state.count("stone_sword"), 1)
+
+    def test_second_refusal_suspends_even_with_a_third_spot(self):
+        world, ex, state = self.sword_worksite((-1, 63, 0), (0, 63, 1))
+        with patch.object(world, "place", side_effect=ApiError("place_failed", "block is still air")) as attempts:
+            with self.assertRaises(EnvBlocked) as blocked:
+                drive(make("craft_gear", {"item": "stone_sword"}), ex, state)
+        self.assertEqual(blocked.exception.missing_predicate, "crafting_table_worksite")
+        self.assertEqual([c.args[1] for c in attempts.call_args_list], [[1, 64, 0], [-1, 64, 0]])
+        self.assertEqual(ex.acts, ["place", "place"])
+        self.assertEqual(state.count("crafting_table"), 1)
+
+    def test_place_failed_after_server_placed_table_crafts_without_second_place(self):
+        world, ex, state = self.sword_worksite((-1, 63, 0))
+
+        def placed_despite_receipt(item, pos, **kwargs):
+            # Change server state without updating the earlier candidate snapshot.
+            world.blocks[tuple(pos)] = item
+            world.items[item] -= 1
+            raise ApiError("place_failed", "block is still air")
+
+        with patch.object(world, "place", side_effect=placed_despite_receipt):
+            drive(make("craft_gear", {"item": "stone_sword"}), ex, state)
+        self.assertEqual(ex.acts, ["place", "craft"])
+        self.assertEqual(world.blocks[1, 64, 0], "crafting_table")
+        self.assertEqual(state.count("stone_sword"), 1)
+        self.assertEqual(state.count("crafting_table"), 0)
+
+    def test_alternate_must_not_plug_the_only_dry_exit(self):
+        world, ex, state = self.sword_worksite((-1, 63, 0))
+        world.blocks[1, 65, 0] = "stone"  # East is a one-block alcove; west is the only dry exit.
+        with patch.object(world, "place", side_effect=ApiError("place_failed", "block is still air")) as attempts:
+            with self.assertRaises(EnvBlocked):
+                drive(make("craft_gear", {"item": "stone_sword"}), ex, state)
+        self.assertEqual([c.args[1] for c in attempts.call_args_list], [[1, 64, 0]])
+        self.assertEqual(ex.acts, ["place"])
+
+    def test_hurt_or_missing_table_after_place_never_tries_an_alternate(self):
+        for reason in ("interrupted", "lost_health", "consumed"):
+            with self.subTest(reason=reason):
+                world, ex, state = self.sword_worksite((-1, 63, 0))
+
+                def refuse(item, pos, **kwargs):
+                    if reason == "interrupted":
+                        raise ApiError("interrupted", "hurt", {"cause": "hurt", "inner_code": "place_failed"})
+                    if reason == "lost_health":
+                        world.st["health"] -= 1
+                    else:
+                        world.items[item] -= 1
+                    raise ApiError("place_failed", "block is still air")
+
+                with patch.object(world, "place", side_effect=refuse):
+                    with self.assertRaises(Replan) as stopped:
+                        drive(make("craft_gear", {"item": "stone_sword"}), ex, state)
+                self.assertNotIsInstance(stopped.exception, EnvBlocked)
+                self.assertEqual(ex.acts, ["place"])
+                self.assertEqual(state.count("stone_sword"), 0)
