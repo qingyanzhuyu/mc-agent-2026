@@ -773,7 +773,7 @@ class ObjectiveStrategyAsyncAndTriggersTests(unittest.TestCase):
                 )
                 planner.record_environment_block(
                     craft(item="wooden_pickaxe"),
-                    EnvBlocked("站位无法补镐", missing_predicate="mine_exit_pickaxe",
+                    EnvBlocked("站位无法补镐", missing_predicate="station_ready:crafting_table",
                                searched_volume="背包与站位", wake_on="cell_or_inventory_changed"),
                     state,
                 )

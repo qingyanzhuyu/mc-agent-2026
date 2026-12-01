@@ -30,7 +30,7 @@ from ..skills.items import (
     is_safe_solid_floor, pick_placeable, total_placeable,
 )
 from ..skills.mine_return import (
-    carve_crafting_table_recess, has_return_mine_trail, invalidate_mine_trails, is_underground_in_mine,
+    carve_crafting_table_recess, craft_mine_exit_pick, has_return_mine_trail, invalidate_mine_trails, is_underground_in_mine,
     prepare_crafting_table_spot, record_mine_trail, return_to_surface_from_mine,
 )
 from ..skills.mining import MiningToolUnavailable, prepare_mining_pick
@@ -2486,6 +2486,14 @@ class CraftGear(Skill):
     cooldown_s = 20.0
     verified = "live"
     _OWNED_REASON = "已持有成品或可替代的镐"
+    _mine_exit_recovery = False
+
+    @classmethod
+    def for_mine_exit(cls, item: str | None) -> "CraftGear":
+        skill = cls(item=item or "stone_pickaxe")
+        skill.goal = "mine_exit:pickaxe"
+        skill._mine_exit_recovery = True
+        return skill
 
     @classmethod
     def blocked(cls, state: "State") -> str:
@@ -2517,6 +2525,9 @@ class CraftGear(Skill):
         return not self._item_blocker(state, str(self.args["item"]))
 
     def run(self, ex: "Executor", state: "State") -> Iterator[dict]:
+        if self._mine_exit_recovery:
+            yield from craft_mine_exit_pick(ex, state)
+            return
         target = str(self.args["item"])
         st, origin = _refresh_stance(ex, state)
         if target == "stick":
@@ -2889,6 +2900,8 @@ class CraftGear(Skill):
         yield from craft_at_table(active_table_pos, newly_placed=newly_placed_table)
 
     def verify_done(self, state: "State", before_counts: dict[str, int]) -> str:
+        if self._mine_exit_recovery:
+            return ""  # Recovery can finish via a verified exit or directed progress, not just crafting.
         target = str(self.args["item"])
         return f"craft_gear({target}) 结束但背包数量未增加" if state.count(target) <= before_counts.get(target, 0) else ""
 

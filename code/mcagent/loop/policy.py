@@ -11,6 +11,7 @@ import math
 import time
 from typing import TYPE_CHECKING, Any, Callable, Collection, Iterator, Mapping, Optional
 
+from ..cardhit import card_hit
 from ..planner import skill_choice
 from ..planner.llm import LLMClient
 from ..planner.objective import Objective, campaign_tier_exclusions
@@ -22,7 +23,9 @@ from ..skills import camp_plan as _camp_plan
 from ..skills.furnace_lease import best_fuel_for
 from ..skills.iron import SmeltIron, has_active_iron_lease, has_ready_iron_lease
 from ..skills.items import AIR, PICKAXE_ORDER, PLACEABLE_BLOCKS, bare, best_axe, best_pickaxe
-from ..skills.mine_return import is_in_known_mine
+from ..skills.mine_return import (
+    is_in_known_mine, mine_exit_pick_request, mine_exit_recovery_active, remember_mine_exit_block,
+)
 from ..skills.nether_portal import nether_preflight_missing
 from ..skills.night_shelter import (
     NightShelter, NightShelterSiteBlocked, hostile_clear, is_night_pickaxe_window, is_night_shelter_window,
@@ -61,6 +64,7 @@ from .reserve import ReservationBook, bind_reservation_book
 from .subgoals import item_available, tool_ready
 from .starter_skills import (
     CRAFT_TABLE_WORKSITE,
+    CraftGear,
     PROTECTED_ZONES, can_afford_gear, eat_threat_reason, has_known_table, total_cobble, total_logs, total_planks,
     same_scout_recovery_area,
 )
@@ -215,10 +219,10 @@ def _night_shelter_reason(state: State) -> Optional[str]:
     return f"缺少夜间防卫装备(armor={armor:.0f})"
 
 
-def _extract_escape_intent(state: State) -> Optional[tuple[str, str]]:
+def _extract_escape_intent(state: State, *, physical_only: bool = False) -> Optional[tuple[str, str]]:
     """提取需要立即脱险的安全意图（兼容 dict/str 格式的 `state.safety_intent` 及直读物理险情）。"""
     st = state.snapshot()
-    raw = getattr(state, "safety_intent", None)
+    raw = None if physical_only else getattr(state, "safety_intent", None)
     kind = ""
     why = ""
     if isinstance(raw, Mapping):
@@ -419,6 +423,9 @@ class _EnvironmentFailure:
     @classmethod
     def observe(cls, error: EnvBlocked, state: State, status: dict) -> _EnvironmentFailure:
         predicate = error.missing_predicate
+        if predicate == "mine_exit_pickaxe":
+            # The recovery wait owns its wake evidence, not a stance or a chunk.
+            return cls(error, False, None, None)
         combined = error.wake_on == "cell_or_inventory_changed" and predicate not in _STANCE_ENV_PREDICATES
         regional = error.wake_on == "chunk_moved" or (combined and predicate not in _LOCAL_ENV_PREDICATES)
         pos = _environment_position(status) if regional else None
@@ -546,7 +553,10 @@ class _EnvironmentBlock:
                 self._forget(cell)
             elif updated is not site:
                 self.blocked_sites[cell] = updated
-        if self.pending is not None:
+        if self.pending is not None and self.pending.error.missing_predicate == "mine_exit_pickaxe":
+            if not mine_exit_recovery_active(state):
+                self.pending = None
+        elif self.pending is not None:
             pending = self.pending.update_inventory(state)
             self.pending = None if pending is None else self._refresh_pending(pending, state, status, current)
 
@@ -813,6 +823,8 @@ class RulePlanner:
 
     def record_environment_block(self, skill: Skill, error: EnvBlocked, state: State) -> None:
         self._extract_pos(state)
+        if error.missing_predicate == "mine_exit_pickaxe":
+            remember_mine_exit_block(state)
         failure = _EnvironmentFailure.observe(error, state, state.snapshot())
 
         def record(goal: str) -> None:
@@ -829,7 +841,7 @@ class RulePlanner:
                     record(cls.goal.format(item=item))
         else:
             record(skill.goal)
-        if skill.name == "gather_wood" and error.missing_predicate in ("mine_exit_route", "mine_exit_pickaxe"):
+        if skill.name == "gather_wood" and error.missing_predicate == "mine_exit_route":
             if (site := _WoodStockSite.observe(state)) is not None:
                 self._wood_mine_block = site
         self._finish_wood_stock_attempt(skill.name, ok=False, skill=skill)
@@ -866,6 +878,17 @@ class RulePlanner:
     def environment_block(self, goal_key: str) -> Optional[EnvBlocked]:
         block = self._environment_blocks.get(goal_key)
         return block.error if block else None
+
+    def _choose_mine_exit_pick_recovery(self, state: State) -> PlanDecision:
+        if not state.in_safe_mode:
+            due, item = mine_exit_pick_request(state)
+            cls = self.registry.get("craft_gear")
+            if due and cls is not None and issubclass(cls, CraftGear) and skill_choice.meets_verification(cls, self.min_verified):
+                skill = cls.for_mine_exit(item)
+                if not skill.is_cooling():
+                    card_hit("C-165", "返表失镐，派发就地补镐或沿已知退路换位")
+                    return PlanDecision(skill, "rule", "返表失镐，核实就地补镐或沿已知退路换位")
+        return PlanDecision(None, "idle", "返表失镐，避险等待配方、工作台或退路变化")
 
     def _env_recovery_cell(self, state: State) -> tuple[str, int, int]:
         death_epoch = state.death_epoch
@@ -1048,6 +1071,9 @@ class RulePlanner:
 
     def make_relocate_skill(self, state: State) -> Optional[Skill]:
         """构造单次外迁/脱困技能（优先 `scout_island`，缺失时退回 `emergency_escape`）。"""
+        if mine_exit_recovery_active(state):
+            card_hit("C-165", "返表失镐，禁止通用外迁兜底")
+            return None
         self.clear_tactical_cooldowns(state, include_relocate=True)
         sc_radius = 32 if best_pickaxe(state) not in STONE_OR_BETTER_PICKS else 36
         sc = self._try_make("scout_island", {"radius": sc_radius}, state)
@@ -1057,15 +1083,20 @@ class RulePlanner:
 
     def _choose_safety_escape(self, state: State, *, relog_reason: Optional[str] = None) -> Optional[PlanDecision]:
         """消费 `SafetyMonitor` 软/硬安全意图与直读物理险情，优先派发 `EmergencyEscape`，否则平稳回退 `scout_island`。"""
-        extracted = _extract_escape_intent(state)
+        mine_wait = mine_exit_recovery_active(state)
+        urgent = mine_wait and _is_urgent_escape_hazard(state)
+        physical = _extract_escape_intent(state, physical_only=True) if urgent else None
+        extracted = physical or _extract_escape_intent(state)
         if extracted is None and relog_reason is not None:
             extracted = "flee", relog_reason
         if extracted is None:
             return None
         intent, why = extracted
-        esc = self._build_emergency_escape(intent, state, confirmed=relog_reason is not None)
+        esc = self._build_emergency_escape(intent, state, confirmed=relog_reason is not None or urgent)
         if esc is not None:
             return PlanDecision(esc, "rule", f"安全意图应急脱险 ({intent}: {why})", safety_escape=True)
+        if mine_wait:
+            return None  # Generic scout would recurse into the same mine exit.
         # 应急技能不可用或本轮失败尚在冷却：换 scout 的地形脱困路线，不立即重跑同一技能。
         radius = 16 if intent in ("surface", "douse", "escape_lava") else 24
         sc = self._try_make("scout_island", {"radius": radius}, state)
@@ -1453,6 +1484,8 @@ class RulePlanner:
             urgent_escape = self._choose_safety_escape(state)
             if urgent_escape is not None:
                 return urgent_escape
+            if mine_exit_recovery_active(state):
+                return PlanDecision(None, "idle", "紧急险情未解除，暂停井下补镐")
 
         hp = float(st.get("health", 20))
         food = float(st.get("food", 20))
@@ -1472,6 +1505,8 @@ class RulePlanner:
                 return PlanDecision(eat, "rule", f"生存补给 hp={hp} food={food}")
         if shelter is not None:
             return self._choose_shelter_work(state, st, shelter)
+        if mine_exit_recovery_active(state):
+            return self._choose_safety_escape(state) or self._choose_mine_exit_pick_recovery(state)
 
         if state.in_safe_mode:
             if not self.target_goal and is_night_shelter_window(st):
@@ -2674,6 +2709,11 @@ class CampaignPlanner:
         return choice
 
     def _select_skill(self, state: State, recent_failures: list[str]) -> PlanDecision:
+        if mine_exit_recovery_active(state):
+            self._last_selected_goal_id = self.rules._last_selected_goal_id = None
+            recovery = self.rules.choose_urgent_survival_or_safe_mode(state)
+            if recovery is not None:
+                return recovery
         if self.mode == "focus":
             return self._select_focus(state)
         if self.strategy == "legacy":

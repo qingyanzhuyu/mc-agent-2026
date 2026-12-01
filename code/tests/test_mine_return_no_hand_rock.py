@@ -3,7 +3,10 @@ import unittest
 from unittest.mock import patch
 
 from mcagent.client import ApiError
-from mcagent.runtime import EnvBlocked, Replan
+from mcagent.loop.engine import LoopConfig, MainLoop
+from mcagent.loop.policy import CampaignPlanner, RulePlanner
+from mcagent.loop.starter_skills import GatherWood
+from mcagent.runtime import EnvBlocked
 from mcagent.skills import mine_return
 from mcagent.skills.testing import drive
 from mcagent.skills.world_memo import memo_for
@@ -17,10 +20,28 @@ class _ReturnWorld(RichGridWorld):
         self.break_pick = break_pick
         self.dug_with = []
         self.hand_rock = []
+        self.remaining = None
+        self.moves = []
+        self.blocked_destinations = set()
+
+    def move_to(self, x=None, z=None, y=None, entity_id=None, rng=1, pos=None, timeout=None, *, stop_on=None):
+        dest = tuple(pos) if pos is not None else (x, self.st["pos"][1] if y is None else y, z)
+        self.moves.append((dest, rng, timeout))
+        if dest in self.blocked_destinations:
+            raise ApiError("path_not_found", "blocked mine route")
+        if self.blocks.get(dest) == "crafting_table":
+            pos = [dest[0] - 1.5, dest[1], dest[2] + 0.5]
+        return super().move_to(x, z, y=y, entity_id=entity_id, rng=rng, pos=pos, timeout=timeout, stop_on=stop_on)
 
     def inventory(self, timeout=10):
         inv = super().inventory(timeout)
         inv["held"] = {"name": self.held} if self.held else None
+        if self.remaining is not None:
+            for stack in inv["items"]:
+                if stack["name"] == "wooden_pickaxe":
+                    stack["durability"] = [self.remaining, 59]
+                    if self.held == "wooden_pickaxe":
+                        inv["held"] = stack
         return inv
 
     def equip(self, item, slot="hand", *, stop_on=None):
@@ -32,6 +53,9 @@ class _ReturnWorld(RichGridWorld):
         if self.blocks.get(tuple(pos)) == "stone" and self.held not in ("wooden_pickaxe", "stone_pickaxe"):
             self.hand_rock.append(tuple(pos))
         self.dug_with.append((self.blocks.get(tuple(pos)), self.held))
+        if self.held == "wooden_pickaxe" and self.remaining is not None:
+            self.remaining -= 1
+            self.break_pick = self.remaining == 0
         result = super().dig(pos, collect, stop_on=stop_on)
         if self.break_pick:
             del self.items[self.held]
@@ -65,6 +89,150 @@ def _run(flow, ex, state):
 
     drive(capture(), ex, state)
     return result
+
+
+class MineExitRecoveryTests(unittest.TestCase):
+    def test_trail_failure_still_walks_to_the_same_shaft_entry(self):
+        world = _ReturnWorld({(0, 61, 0): "stone"}, {})
+        ex, state = world.session()
+        entry, hop = (6.5, 64, 0.5), (2.5, 61, 3.5)
+        memo_for(state).set_mine_shaft([6, 64, 0], lowest_y=59, lowest_pos=[0, 59, 0])
+        mine_return.record_mine_trail(state, [entry, hop], scope=state.world_scope())
+        world.blocked_destinations.add(hop)
+        self.assertTrue(_run(mine_return.return_to_surface_from_mine(ex, state), ex, state))
+        self.assertEqual([p for p, _, _ in world.moves], [hop, entry])
+        self.assertNotIn("dig", ex.acts)
+
+    def test_local_recovery_walks_to_a_distant_table_before_crafting(self):
+        table = (8, 59, 0)
+        world = _ReturnWorld({table: "crafting_table"}, {"stick": 2, "cobblestone": 3})
+        ex, state = world.session()
+        self.assertIsNone(_run(mine_return._recover_climb_pick(ex, state), ex, state))
+        self.assertEqual(world.moves, [(table, 2, 12.0)])
+        self.assertEqual(world.items["stone_pickaxe"], 1)
+        self.assertEqual(ex.acts, ["move_to", "craft"])
+
+    def test_failed_table_approach_cools_for_120_seconds(self):
+        table = (8, 59, 0)
+        world = _ReturnWorld({table: "crafting_table"}, {"stick": 2, "cobblestone": 3})
+        world.blocked_destinations.add(table)
+        ex, state = world.session()
+        with patch.object(mine_return.voxel_cache_for(state), "_clock", return_value=100.0) as clock:
+            reason = _run(mine_return._recover_climb_pick(ex, state), ex, state)
+            self.assertIn("候选工作台不可达", reason)
+            world.blocked_destinations.clear()
+            clock.return_value = 219
+            self.assertIn("候选工作台不可达", _run(mine_return._recover_climb_pick(ex, state), ex, state))
+            self.assertEqual(len(world.moves), 1)
+            clock.return_value = 220
+            self.assertIsNone(_run(mine_return._recover_climb_pick(ex, state), ex, state))
+        self.assertEqual(world.items["stone_pickaxe"], 1)
+
+    def test_narrow_tunnel_uses_lower_space_or_clears_only_one_soft_block(self):
+        for material, target in (("air", (-1, 58, 0)), ("dirt", (-1, 59, 0)), ("stone", None)):
+            with self.subTest(material=material):
+                blocks = {(x, y, z): "stone" for x in range(-3, 4) for y in range(56, 63) for z in range(-3, 4)}
+                del blocks[0, 59, 0], blocks[0, 60, 0]
+                blocks[-1, 59, 0] = material
+                if material == "air":
+                    del blocks[-1, 58, 0]
+                world = _ReturnWorld(blocks, {"crafting_table": 1, "stick": 2, "cobblestone": 3})
+                ex, state = world.session()
+                reason = _run(mine_return._recover_climb_pick(ex, state), ex, state)
+                if target is None:
+                    self.assertIn("放台空间不足", reason)
+                    self.assertEqual(world.items["crafting_table"], 1)
+                else:
+                    self.assertIsNone(reason)
+                    self.assertEqual(world.blocks.get(target), "crafting_table")
+                    self.assertEqual(world.items["stone_pickaxe"], 1)
+                self.assertEqual(world.dug_with, [("dirt", None)] if material == "dirt" else [])
+
+    def test_last_durability_is_not_spent_before_local_replacement(self):
+        world = _ReturnWorld({**_step_blocks("stone"), (-1, 59, 0): "crafting_table"},
+                             {"wooden_pickaxe": 1, "stick": 2, "cobblestone": 3}, held="wooden_pickaxe")
+        world.remaining = 1
+        ex, state = world.session()
+        self.assertTrue(_run(mine_return.return_to_surface_from_mine(ex, state), ex, state))
+        self.assertEqual(world.dug_with, [("stone", "stone_pickaxe")] * 3)
+        self.assertEqual(world.remaining, 1)
+
+    def test_low_pick_without_table_takes_soft_exit(self):
+        blocks = {**_step_blocks("stone"), (0, 61, 0): "dirt",
+                  (-1, 59, 0): "stone", (-1, 60, 0): "dirt", (-1, 61, 0): "dirt"}
+        world = _ReturnWorld(blocks, {"wooden_pickaxe": 1, "stick": 2, "cobblestone": 3}, held="wooden_pickaxe")
+        world.remaining = 1
+        ex, state = world.session()
+        self.assertTrue(_run(mine_return.return_to_surface_from_mine(ex, state), ex, state))
+        self.assertEqual(state.pos, [-0.5, 60.0, 0.5])
+        self.assertEqual(world.dug_with, [("dirt", "stick")] * 3)
+        self.assertEqual(world.remaining, 1)
+
+    def test_retreat_walks_a_verified_step_even_without_recipe(self):
+        world = _ReturnWorld({(0, 58, 0): "stone", (0, 62, 0): "stone", (1, 59, 0): "stone"}, {})
+        ex, state = world.session()
+        planner = CampaignPlanner(strategy="rule")
+        planner.record_environment_block(GatherWood(count=1), mine_return._blocked_without_pick("无木料"), state)
+        decision = planner.select(state, [])
+        drive(decision.skill, ex, state)
+        self.assertEqual(state.pos, [1.5, 60, 0.5])
+        self.assertEqual(len(world.moves), 1)
+        self.assertLessEqual(world.moves[0][2], 12)
+        self.assertEqual(ex.acts, ["move_to"])
+
+    def test_no_route_keeps_last_pick_and_reopens_only_after_observed_change(self):
+        blocks = _step_blocks("stone")
+        del blocks[-1, 58, 0]
+        world = _ReturnWorld(blocks, {"wooden_pickaxe": 1, "stick": 2, "cobblestone": 3}, held="wooden_pickaxe")
+        world.remaining = 1
+        ex, state = world.session()
+        planner = CampaignPlanner(strategy="rule")
+        with self.assertRaises(EnvBlocked) as blocked:
+            drive(mine_return.return_to_surface_from_mine(ex, state), ex, state)
+        planner.record_environment_block(GatherWood(count=1), blocked.exception, state)
+        decision = planner.select(state, [])
+        with self.assertRaises(EnvBlocked):
+            drive(decision.skill, ex, state)
+        with patch("mcagent.skills.mine_return.monotonic", return_value=1e12) as clock:
+            mine_return.observe_mine_exit_recovery(ex, state)
+            self.assertIsNone(planner.select(state, []).skill)
+            self.assertIsNone(planner.make_relocate_skill(state))
+            self.assertEqual(world.remaining, 1)
+            self.assertFalse(world.moves)
+            self.assertFalse(world.dug_with)
+
+            ticks = 0
+
+            def sleep(_):
+                nonlocal ticks
+                ticks += 1
+                self.assertLessEqual(ticks, 3, "changed terrain did not wake pick recovery")
+                world.blocks[-1, 59, 0] = "crafting_table"
+                clock.return_value += 31
+
+            cfg = LoopConfig(enable_monitor=False, enable_roadside_scan=False, max_steps=1)
+            MainLoop(world, state, ex, planner, config=cfg, log=lambda _: None, sleep=sleep).run()
+        self.assertEqual(world.items["stone_pickaxe"], 1)
+
+    def test_real_lava_hazard_preempts_recovery(self):
+        world = _ReturnWorld(_step_blocks("stone"), {})
+        _, state = world.session()
+        planner = RulePlanner()
+        planner.record_environment_block(GatherWood(count=1), mine_return._blocked_without_pick("无木料"), state)
+        state.set_status({**world.status(), "in_lava": True})
+        self.assertTrue(planner.choose(state).safety_escape)
+
+    def test_retreat_follows_two_verified_landings_inside_one_budget(self):
+        world = _ReturnWorld({(0, 58, 0): "stone", (0, 62, 0): "stone",
+                              (1, 58, 0): "stone", (2, 59, 0): "stone"}, {})
+        ex, state = world.session()
+        planner = RulePlanner()
+        planner.record_environment_block(GatherWood(count=1), mine_return._blocked_without_pick("无木料"), state)
+        drive(planner.choose(state).skill, ex, state)
+        self.assertEqual([p for p, _, _ in world.moves], [(1.5, 59, 0.5), (2.5, 60, 0.5)])
+        self.assertLessEqual(sum(s for _, _, s in world.moves), 12)
+        self.assertNotIn("dig", ex.acts)
+        self.assertFalse(mine_return.mine_exit_recovery_active(state))
 
 
 class MineReturnNoHandRockTests(unittest.TestCase):
@@ -105,43 +273,42 @@ class MineReturnNoHandRockTests(unittest.TestCase):
         self.assertEqual(ex.acts.count("craft"), 2)
         self.assertEqual(state.count("stone_pickaxe"), 1)
 
-    def test_no_pick_climbs_one_full_rock_step_then_replans_from_the_higher_cell(self):
+    def test_no_pick_blocks_at_the_rock_riser_without_changing_stance(self):
         blocks = {
             **_step_blocks("stone"),
             (2, 60, 0): "stone",
             (1, 62, 0): "stone", (2, 61, 0): "stone", (2, 62, 0): "stone",
-            # 最新井口判定要求第一阶仍处在有四侧天然顶板的矿道。
             **{(x, 62, z): "stone" for x, z in ((3, 0), (-1, 0), (1, 2), (1, -2))},
         }
         world = _ReturnWorld(blocks, {})
         ex, state = world.session()
-        with self.assertRaisesRegex(Replan, "无镐无法继续破岩出坑") as caught:
+        with self.assertRaises(EnvBlocked) as caught:
             drive(mine_return.return_to_surface_from_mine(ex, state), ex, state)
-        self.assertNotIsInstance(caught.exception, EnvBlocked)
-        self.assertEqual(world.hand_rock, [(0, 61, 0), (1, 60, 0), (1, 61, 0)])
-        self.assertEqual(state.pos, [1.5, 60.0, 0.5])
-        self.assertTrue(_run(mine_return.return_to_surface_from_mine(ex, state), ex, state))
-        self.assertEqual(world.hand_rock[3:], [(1, 62, 0), (2, 61, 0), (2, 62, 0)])
-        self.assertEqual(state.pos, [2.5, 61.0, 0.5])
-
-    def test_failed_hand_step_does_not_spend_more_rock_on_another_route(self):
-        class UnwalkableStairs(_ReturnWorld):
-            def move_to(self, *args, **kwargs):
-                raise ApiError("path_not_found", "injected blocked landing")
-
-        blocks = {
-            **_step_blocks("stone"),
-            (-1, 59, 0): "stone", (-1, 60, 0): "stone", (-1, 61, 0): "stone",
-        }
-        world = UnwalkableStairs(blocks, {})
-        ex, state = world.session()
-        with self.assertRaisesRegex(Replan, "无镐无法继续破岩出坑"):
-            drive(mine_return.return_to_surface_from_mine(ex, state), ex, state)
-        self.assertEqual(world.hand_rock, [(0, 61, 0), (1, 60, 0), (1, 61, 0)])
+        self.assertEqual(caught.exception.missing_predicate, "mine_exit_pickaxe")
+        self.assertFalse(world.hand_rock)
+        self.assertEqual(ex.acts, [])
         self.assertEqual(state.pos, [0.5, 59.0, 0.5])
-        self.assertEqual(world.blocks[(-1, 60, 0)], "stone")
+        self.assertEqual(world.blocks, blocks)
 
-    def test_places_supported_step_before_hand_cutting_rock(self):
+    def test_failed_open_step_does_not_fall_back_to_hand_cutting_rock(self):
+        blocks = {
+            **_step_blocks("stone"), (0, 61, 0): "air", (0, 62, 0): "stone",
+            (-1, 59, 0): "stone", (-1, 60, 0): "stone", (-1, 61, 0): "stone",
+            (1, 60, 0): "air", (1, 61, 0): "air",
+        }
+        world = _ReturnWorld(blocks, {})
+        landing = (1.5, 60.0, 0.5)
+        world.blocked_destinations.add(landing)
+        ex, state = world.session()
+        with self.assertRaises(EnvBlocked) as caught:
+            drive(mine_return.return_to_surface_from_mine(ex, state), ex, state)
+        self.assertEqual(caught.exception.missing_predicate, "mine_exit_pickaxe")
+        self.assertEqual([p for p, _, _ in world.moves], [landing])
+        self.assertEqual(ex.acts, ["move_to"])
+        self.assertEqual(state.pos, [0.5, 59.0, 0.5])
+        self.assertEqual(world.blocks, blocks)
+
+    def test_places_supported_step_to_avoid_cutting_rock(self):
         blocks = {**_step_blocks("stone"), (0, 61, 0): "air", (0, 62, 0): "stone"}
         world = _ReturnWorld(blocks, {"cobblestone": 3})
         ex, state = world.session()
@@ -230,14 +397,16 @@ class MineReturnNoHandRockTests(unittest.TestCase):
         self.assertEqual(world.blocks[ore_pos], "iron_ore")
         self.assertEqual([e.pos for e in memo_for(state).query("iron_ore")], [ore_pos])
 
-    def test_no_supported_table_site_takes_a_rock_step_instead_of_reentering_return(self):
+    def test_no_supported_table_site_blocks_without_cutting_rock_or_reentering_return(self):
         blocks = _step_blocks("stone")
         del blocks[-1, 58, 0]
         world = _ReturnWorld(blocks, {"oak_log": 2, "cobblestone": 3})
         ex, state = world.session()
-        self.assertTrue(_run(mine_return.return_to_surface_from_mine(ex, state), ex, state))
-        self.assertNotIn("place", ex.acts)
-        self.assertEqual(len(world.hand_rock), 3)
+        with self.assertRaises(EnvBlocked) as caught:
+            drive(mine_return.return_to_surface_from_mine(ex, state), ex, state)
+        self.assertEqual(caught.exception.missing_predicate, "mine_exit_pickaxe")
+        self.assertEqual(ex.acts, [])
+        self.assertEqual(world.blocks, blocks)
 
     def test_takes_the_dirt_step_instead_of_digging_the_first_rock_step(self):
         blocks = {**_step_blocks("dirt"), (1, 61, 0): "deepslate",

@@ -25,6 +25,7 @@ from ..skills.combat_eval import (
     should_relog_clear_hostiles,
 )
 from ..skills.items import bare, is_safe_solid_floor
+from ..skills.mine_return import observe_mine_exit_recovery
 from ..skills.ore_ledger import ores_for_dimension, record_ore_observations
 from ..skills.world_memo import SIGN_BLOCKS, STRUCTURE_FINGERPRINTS, entity_landmark_tags, memo_for, structure_tags_for
 from .auditor import SoakObserver
@@ -1441,6 +1442,7 @@ class MainLoop:
                         self._idle_spin_count = 0
 
                     if decision.skill is None:
+                        observe_mine_exit_recovery(self.executor, self.state)
                         if self.config.idle_sleep_s > 0:
                             self._do_sleep(self.config.idle_sleep_s)
                         if self.observer is not None:

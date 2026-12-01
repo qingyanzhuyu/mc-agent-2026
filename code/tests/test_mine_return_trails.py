@@ -92,7 +92,7 @@ class MineReturnTrailsTests(unittest.TestCase):
         self.assertEqual(drive(flow, ex), [])
         self.assertEqual(world.moves, [(TRAIL[-1], 10.0)])
 
-    def test_first_failure_switches_to_stairs_before_any_other_route(self):
+    def test_first_failure_walks_to_spawn_before_cutting_a_new_stair(self):
         for code in ("stalled", "path_not_found", "timeout"):
             with self.subTest(code=code):
                 world = _ReturnWorld(blocked_code=code, blocks={(4, 49, 0): "stone", (5, 47, 0): "stone"})
@@ -101,12 +101,12 @@ class MineReturnTrailsTests(unittest.TestCase):
                 record_mine_trail(state, ((1.5, 64, 0.5), TRAIL[-1]), scope=scope)
                 record_mine_trail(state, TRAIL, scope=scope)
                 memo_for(state).set_spawn([18, 64, 0], dimension="overworld")
-                steps = drive(return_to_surface_from_mine(ex, state, target_y=50, max_climb_steps=1), ex)
+                steps = drive(return_to_surface_from_mine(ex, state, target_y=64, max_climb_steps=1), ex)
                 self.assertEqual(steps[0]["error_code"], code)
                 self.assertEqual(world.moves[0], (TRAIL[-1], 10.0))
-                self.assertEqual([target for target, _ in world.moves], [TRAIL[-1], (5.5, 48.0, 0.5)])
-                self.assertEqual(world.get_block([4, 49, 0])["name"], "air")
-                self.assertEqual(state.pos[1], 48.0)
+                self.assertEqual([s["reason"] for s in steps[1:]], ["return_spawn", "return_spawn"])
+                self.assertEqual(world.get_block([4, 49, 0])["name"], "stone")
+                self.assertEqual(state.pos, [18.5, 64.0, 0.5])
 
     def test_failed_entrance_cools_even_if_skill_aborts_after_failure(self):
         world = _ReturnWorld(blocked_code="stalled")
