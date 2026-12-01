@@ -33,6 +33,7 @@ class _ClimbClient:
             "pos": list(self.pos),
             "dimension": "overworld",
             "alive": True,
+            "on_ground": True,
             "health": 20.0,
             "food": 20.0,
             "held": self.held,

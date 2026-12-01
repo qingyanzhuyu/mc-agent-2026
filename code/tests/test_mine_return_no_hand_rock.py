@@ -1,4 +1,4 @@
-"""Offline regressions for lost tools and misleading surface heights on mine return."""
+"""Offline regressions for mine-return tools, cutting stance, and surface detection."""
 import unittest
 from unittest.mock import patch
 
@@ -48,6 +48,12 @@ def _step_blocks(material):
         # Cover the starting tunnel without roofing either stair exit.
         **{(x, 61, z): "stone" for x, z in ((2, 0), (-2, 0), (0, 2), (0, -2))},
     }
+
+
+def _after_first_action(flow, change):
+    yield next(flow)
+    change()
+    return (yield from flow)
 
 
 def _run(flow, ex, state):
@@ -342,3 +348,79 @@ class MineReturnNoHandRockTests(unittest.TestCase):
         memo.set_mine_shaft([0, 60, 0])
         self.assertTrue(_run(mine_return.return_to_surface_from_mine(ex, state), ex, state))
         self.assertFalse(ex.acts)
+
+
+class MineReturnStanceTests(unittest.TestCase):
+    def test_reselects_from_the_landing_cell_after_the_first_cut(self):
+        old_head = (0, 86, 0)
+        old_cuts = ((1, 85, 0), (1, 86, 0))
+        new_head = (-5, 82, 0)
+        new_cut = (-4, 81, 0)
+        blocks = {
+            (0, 83, 0): "stone", (1, 84, 0): "stone", old_head: "stone",
+            **dict.fromkeys(old_cuts, "stone"),
+            (-5, 79, 0): "stone", (-4, 80, 0): "stone", new_head: "stone", new_cut: "stone",
+        }
+
+        class SlipWorld(_ReturnWorld):
+            slip_on_inventory = False
+
+            def slip(self):
+                self.st["pos"] = [-4.5, 80.0, 0.5]
+
+            def inventory(self, timeout=10):
+                if self.slip_on_inventory:
+                    self.slip_on_inventory = False
+                    self.slip()
+                return super().inventory(timeout)
+
+        for timing in (None, "after_yield", "during_inventory"):
+            with self.subTest(timing=timing):
+                world = SlipWorld(blocks, {"stone_pickaxe": 1}, pos=(0.5, 84, 0.5),
+                                  held="stone_pickaxe")
+                ex, state = world.session()
+                climb = mine_return._climb_out_stairs(ex, state, reference_y=90, max_steps=2)
+                if timing == "after_yield":
+                    climb = _after_first_action(climb, world.slip)
+                elif timing == "during_inventory":
+                    climb = _after_first_action(climb, lambda: setattr(world, "slip_on_inventory", True))
+                self.assertTrue(_run(climb, ex, state))
+                cuts = [tuple(args["pos"]) for op, args in world.calls if op == "dig"]
+                if timing is not None:
+                    self.assertEqual(cuts, [old_head, new_head, new_cut])
+                    self.assertEqual(world.st["pos"], [-3.5, 81.0, 0.5])
+                    self.assertTrue(all(world.blocks[pos] == "stone" for pos in old_cuts))
+                else:
+                    self.assertEqual(cuts, [old_head, *old_cuts])
+                    self.assertEqual(world.st["pos"], [1.5, 85.0, 0.5])
+
+    def test_same_cell_with_new_eye_position_switches_to_visible_edge(self):
+        east_cut = (1, 60, 0)
+        west_cut = (-1, 60, 0)
+        blocks = {**_step_blocks("stone"), (0, 64, 0): "stone", (-1, 59, 0): "stone", west_cut: "stone"}
+        world = _ReturnWorld(blocks, {"stone_pickaxe": 1}, held="stone_pickaxe")
+        ex, state = world.session()
+        # Prefer the east trail before its lower cut is occluded by the upper block.
+        climb = mine_return._climb_out_stairs(
+            ex, state, max_steps=2, trail=[(1.5, 60, 0.5), (0.5, 59, 0.5)],
+        )
+        self.assertTrue(_run(_after_first_action(
+            climb, lambda: world.st.update(pos=[0.99, 59.5, 0.5]),
+        ), ex, state))
+        self.assertEqual([tuple(a["pos"]) for op, a in world.calls if op == "dig"], [(0, 61, 0), west_cut])
+        self.assertEqual(world.blocks[east_cut], "stone")
+        self.assertEqual(world.st["pos"], [-0.5, 60.0, 0.5])
+
+    def test_does_not_cut_after_equip_while_airborne_or_after_a_world_scope_change(self):
+        for change in (
+            {"on_ground": False},
+            {"dimension": "the_nether"},
+            {"last_death": {"t": 1791881333488}},
+        ):
+            with self.subTest(change=change):
+                world = _ReturnWorld(_step_blocks("stone"), {"stone_pickaxe": 1})
+                world.st["dimension"] = "overworld"
+                ex, state = world.session()
+                climb = mine_return._climb_out_stairs(ex, state, max_steps=2)
+                self.assertFalse(_run(_after_first_action(climb, lambda: world.st.update(change)), ex, state))
+                self.assertEqual(ex.acts, ["equip"])

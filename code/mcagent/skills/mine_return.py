@@ -555,6 +555,7 @@ def _climb_out_stairs(
 ) -> Generator[dict, None, bool]:
     """在既有矿道不通时开凿有界 1×2 阶梯，优先走不需补镐的路线。"""
     vc = voxel_cache_for(state)
+    scope = state.world_scope()
     cells = [block_cell(wp) for wp in trail]
     uphill = dict(zip(cells[1:], cells))
     failed_steps: set[tuple[Cell, Cell]] = set()
@@ -572,7 +573,7 @@ def _climb_out_stairs(
 
     for _ in range(max(1, int(max_steps))):
         st, cur, dim = _cur_status(ex, state)
-        if not _dry_stance(st):
+        if state.world_scope() != scope or not _dry_stance(st):
             return False
         if at_surface(cur):
             return True
@@ -586,7 +587,6 @@ def _climb_out_stairs(
         if failed_control is not None and failed_control[:2] != (dim, stance):
             state._mine_control_failed_edge = failed_control = None
 
-        scope = state.world_scope()
         dirs = CARDINALS if last_dir is None else (last_dir, *(d for d in CARDINALS if d != last_dir))
         envelopes = {}
         for dx, dz in dirs:
@@ -655,6 +655,7 @@ def _climb_out_stairs(
                 if state.world_scope() != scope or not _dry_stance(st):
                     return False
                 if block_cell(cut_pos) != stance:
+                    failed_steps.discard(edge)
                     break
                 seen = client_get_blocks_batch(ex.client, [cell, *_climb_faces(cell)], use_cache=False)
                 if not all(_dry_block(b) for b in seen.values()):
@@ -664,10 +665,7 @@ def _climb_out_stairs(
                 if clear:
                     ready = True
                     break
-                if bn in _UNSAFE_CLIMB or not can_reach_block(
-                    ex, st, cell, reach=DIG_EYE_REACH, passable=_TABLE_OPEN_CELLS,
-                    reject_waterlogged=True, cache=seen,
-                ):
+                if bn in _UNSAFE_CLIMB:
                     break
                 if bn in _SOFT_HAND_DIG:
                     ready = True
@@ -699,6 +697,7 @@ def _climb_out_stairs(
                     if state.world_scope() != scope or not _dry_stance(st):
                         return False
                     if block_cell(after_craft) != stance:
+                        failed_steps.discard(edge)
                         break  # 合成后站位变化，重新选台阶。
                     recovered = True
                     continue
@@ -726,6 +725,19 @@ def _climb_out_stairs(
                 break
             if clear:
                 continue
+            # 换镐或上一刀 yield 后可能已经滑落，查块和背包期间也可能发生位移。
+            shot = state.refresh_status(ex.client, max_age_s=0)
+            if state.world_scope() != scope or not _dry_stance(shot):
+                return False
+            pos = shot.get("pos")
+            if shot.get("on_ground") is not True or not pos or block_cell(pos) != stance:
+                failed_steps.discard(edge)
+                break  # 站位丢失不代表此边不可达，从新站位重选。
+            if not can_reach_block(
+                ex, shot, cell, reach=DIG_EYE_REACH, passable=_TABLE_OPEN_CELLS,
+                reject_waterlogged=True, cache=seen,
+            ):
+                break  # 同格已不可达，保留该边的失败标记。
             if hand:
                 hand_left -= 1
                 hand_edge = edge
@@ -783,7 +795,7 @@ def _climb_out_stairs(
                 if no_rise_streak >= 3 and hand_edge is None:
                     return False
     st, cur_end, _ = _cur_status(ex, state)
-    if not _dry_stance(st):
+    if state.world_scope() != scope or not _dry_stance(st):
         return False
     if at_surface(cur_end):
         return True
