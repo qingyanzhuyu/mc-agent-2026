@@ -198,7 +198,9 @@ class MineReturnNoHandRockTests(unittest.TestCase):
         world = _ReturnWorld(blocks, {"stone_pickaxe": 1, "wooden_pickaxe": 1},
                              held="stone_pickaxe", break_pick=True)
         ex, state = world.session()
-        self.assertFalse(_run(mine_return.return_to_surface_from_mine(ex, state), ex, state))
+        with self.assertRaises(EnvBlocked) as caught:
+            drive(mine_return.return_to_surface_from_mine(ex, state), ex, state)
+        self.assertEqual(caught.exception.missing_predicate, "mine_exit_pickaxe")
         self.assertEqual(world.dug_with, [("stone", "stone_pickaxe")])
         self.assertEqual(world.blocks[ore_pos], "iron_ore")
         self.assertEqual([e.pos for e in memo_for(state).query("iron_ore")], [ore_pos])
@@ -239,6 +241,65 @@ class MineReturnNoHandRockTests(unittest.TestCase):
         self.assertTrue(_run(mine_return.return_to_surface_from_mine(ex, state), ex, state))
         self.assertEqual(world.dug_with, [("dirt", None)] * 3)
         self.assertEqual(state.pos, [-0.5, 60.0, 0.5])
+
+    def test_wooden_pick_avoids_copper_column_and_climbs_the_stone_step(self):
+        blocks = {
+            **_step_blocks("stone"),
+            (1, 60, 0): "copper_ore", (1, 61, 0): "deepslate_copper_ore",
+            (1, 62, 0): "stone",  # going east would still leave a roof overhead
+            (-1, 59, 0): "stone", (-1, 60, 0): "stone", (-1, 61, 0): "stone",
+        }
+        items = {"wooden_pickaxe": 1, "stick": 2, "cobblestone": 3}
+        world = _ReturnWorld(blocks, items, held="wooden_pickaxe")
+        ex, state = world.session()
+        self.assertTrue(_run(mine_return.return_to_surface_from_mine(ex, state, max_climb_steps=1), ex, state))
+        self.assertEqual(world.dug_with, [("stone", "wooden_pickaxe")] * 3)
+        self.assertNotIn("craft", ex.acts)
+        self.assertEqual(state.pos, [-0.5, 60.0, 0.5])
+
+    def test_open_step_beats_excavation_even_with_a_suitable_pick(self):
+        blocks = {**_step_blocks("copper_ore"), (-1, 59, 0): "stone"}
+        del blocks[0, 61, 0]
+        blocks[0, 62, 0] = "stone"  # underground, but takeoff already has clearance
+        world = _ReturnWorld(blocks, {"stone_pickaxe": 1}, held="stone_pickaxe")
+        ex, state = world.session()
+        self.assertTrue(_run(mine_return.return_to_surface_from_mine(ex, state, max_climb_steps=1), ex, state))
+        self.assertNotIn("dig", ex.acts)
+        self.assertEqual(state.pos, [-0.5, 60.0, 0.5])
+
+    def test_copper_column_can_be_opened_with_a_stone_pick(self):
+        world = _ReturnWorld(_step_blocks("copper_ore"), {"stone_pickaxe": 1})
+        ex, state = world.session()
+        self.assertTrue(_run(mine_return.return_to_surface_from_mine(ex, state, max_climb_steps=1), ex, state))
+        self.assertEqual(world.dug_with, [("copper_ore", "stone_pickaxe")] * 3)
+        self.assertEqual(state.pos, [1.5, 60.0, 0.5])
+
+    def test_wooden_pick_upgrades_locally_when_only_copper_is_in_the_way(self):
+        blocks = {**_step_blocks("copper_ore"), (-1, 59, 0): "crafting_table"}
+        world = _ReturnWorld(blocks, {"wooden_pickaxe": 1, "stick": 2, "cobblestone": 3}, held="wooden_pickaxe")
+        ex, state = world.session()
+        self.assertTrue(_run(mine_return.return_to_surface_from_mine(ex, state, max_climb_steps=1), ex, state))
+        self.assertEqual(world.dug_with, [("copper_ore", "stone_pickaxe")] * 3)
+        self.assertEqual(state.pos, [1.5, 60.0, 0.5])
+
+    def test_no_upgrade_blocks_copper_without_crafting_another_wooden_pick(self):
+        blocks = {**_step_blocks("copper_ore"), (-1, 59, 0): "crafting_table"}
+        world = _ReturnWorld(blocks, {"wooden_pickaxe": 1, "stick": 2, "oak_planks": 3}, held="wooden_pickaxe")
+        ex, state = world.session()
+        with self.assertRaises(EnvBlocked) as caught:
+            drive(mine_return.return_to_surface_from_mine(ex, state), ex, state)
+        self.assertEqual(caught.exception.wake_on, "cell_or_inventory_changed")
+        self.assertNotIn("craft", ex.acts)
+        self.assertNotIn("dig", ex.acts)
+
+    def test_broken_stone_pick_does_not_downgrade_to_wood_in_a_copper_column(self):
+        blocks = {**_step_blocks("copper_ore"), (0, 61, 0): "stone"}
+        world = _ReturnWorld(blocks, {"stone_pickaxe": 1, "wooden_pickaxe": 1}, held="stone_pickaxe", break_pick=True)
+        ex, state = world.session()
+        with self.assertRaises(EnvBlocked):
+            drive(mine_return.return_to_surface_from_mine(ex, state), ex, state)
+        self.assertEqual(world.dug_with, [("stone", "stone_pickaxe")])
+
 
     def test_follows_the_existing_shaft_route_without_tools(self):
         world = _ReturnWorld({(0, 61, 0): "stone", (3, 63, 0): "dirt"}, {})

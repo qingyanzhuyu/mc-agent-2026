@@ -22,6 +22,7 @@ from .camp_plan import is_protected_cell
 from .items import (
     AIR,
     NAV_FAIL_CODES,
+    PICKAXE_ORDER,
     PASSABLE_COVER,
     PLACEABLE_BLOCKS,
     STONE_OR_BETTER_PICKS,
@@ -398,13 +399,18 @@ def _make_local_planks(ex: Executor, state: State, needed: int) -> Generator[dic
             shortfall -= batches * output
 
 
-def _recover_climb_pick(ex: Executor, state: State) -> Generator[dict, None, str | None]:
-    """就地补镐；不能合成时返回原因，绝不为找工作台再次尝试返表。"""
+def _recover_climb_pick(ex: Executor, state: State, *, ore: str = "") -> Generator[dict, None, str | None]:
+    """就地补能开路的镐；不为找工作台再次尝试返表。"""
     state.refresh_inventory(ex.client)
-    if best_pickaxe(state) is not None:
+    if pickaxe_for_ore(state, ore) if ore else best_pickaxe(state):
         return None
+    allowed = required_picks_for_ore(ore) if ore else PICKAXE_ORDER
+    if "stone_pickaxe" not in allowed:
+        return "阶梯所需镐等级高于可就地补造的石镐"
     stone_tag, stone_needed = RECIPES["stone_pickaxe"].ingredients[0]
     stone_pick = sum(state.count(n) for n in _ingredient_items(stone_tag)) >= stone_needed
+    if not stone_pick and "wooden_pickaxe" not in allowed:
+        return "无足够石料造所需石镐（也缺更高等级的镐）"
     pick = "stone_pickaxe" if stone_pick else "wooden_pickaxe"
     make_sticks = state.count("stick") < 2
     needed = (0 if stone_pick else 3) + (2 if make_sticks else 0)
@@ -420,9 +426,13 @@ def _recover_climb_pick(ex: Executor, state: State) -> Generator[dict, None, str
     return None
 
 
-def _blocked_without_pick(reason: str) -> EnvBlocked:
+def _blocked_climb_pick(state: State, reason: str) -> EnvBlocked:
+    if best_pickaxe(state) is None:
+        message = f"返表失镐：{reason}，不可徒手或持杂物凿石"
+    else:
+        message = f"返表受阻：{reason}，不可用低级镐慢挖开路"
     return EnvBlocked(
-        f"返表失镐：{reason}，不可徒手或持杂物凿石",
+        message,
         missing_predicate="mine_exit_pickaxe",
         searched_volume="当前背包和站位、四向阶梯",
         wake_on="cell_or_inventory_changed",
@@ -431,6 +441,106 @@ def _blocked_without_pick(reason: str) -> EnvBlocked:
 
 def _record_preserved_ore(state: State, cell: Sequence[int], name: str, dim: str, st: dict) -> None:
     record_ore_observations(state, ({"name": name, "pos": cell},), dimension=dim, origin=st)
+
+
+@dataclass(slots=True)
+class _ClimbStep:
+    floor: Cell
+    needs_placement: bool
+    cuts: list[Cell]
+    pick_ore: str  # strictest ore in the column, or "" for no ore requirement
+    hand_cuts: int
+
+
+def _choose_climb_step(
+    ex: Executor, state: State, st: dict, dim: str, stance: Cell,
+    envelopes: Mapping[Cell, Sequence[Cell]], *,
+    uphill: Cell | None, hand_left: int, hand_edge: tuple[Cell, Cell] | None,
+) -> tuple[_ClimbStep | None, str | None]:
+    """先排已验干燥、承重的台阶；仍由执行阶段逐格验证视线和实际落点。"""
+    vc = voxel_cache_for(state)
+    ix, fy, iz = stance
+    can_place = total_placeable(state) >= 1
+    pick = best_pickaxe(state)
+    # Batch full snapshots: names alone cannot distinguish waterlogged blocks.
+    origin_roof = (ix, fy + 3, iz)
+    probe = {origin_roof}
+    for (x, y, z), clearance in envelopes.items():
+        probe.update((x, y + dy, z) for dy in (-1, 0, 3))
+        for cell in clearance:
+            probe.add(cell)
+            probe.update(_climb_faces(cell))
+    blocks = vc.get_blocks_batch(ex.client, sorted(probe), dimension=dim, require_snapshot=True)
+
+    chosen = best_rank = None
+    blocked_ore = None
+    blocked_pick_count = 0
+    for step, clearance in envelopes.items():
+        nx, _, nz = step
+        floor = blocks[step]
+        if not _dry_block(floor) or bare(floor.get("name")) in _UNSAFE_CLIMB:
+            continue
+        need_place = is_clear_space(floor)
+        if need_place:
+            support = blocks[(nx, fy - 1, nz)]
+            if (bare(floor.get("name")) not in AIR or not can_place
+                    or not _dry_block(support) or not is_safe_solid_floor(support)
+                    or bare(support.get("name")) in _UNSAFE_CLIMB):
+                continue
+        elif not is_safe_solid_floor(floor):
+            continue
+        if any(not _dry_block(blocks[c]) for c in clearance):
+            continue
+        roofs = (origin_roof, (nx, fy + 3, nz))
+        if any(not _dry_block(blocks[c]) or bare(blocks[c].get("name")) in _FALLING_ROOF for c in roofs):
+            continue
+        cuts = [c for c in clearance if not is_clear_space(blocks[c])]
+        if any(not _dry_block(blocks[n]) for c in cuts for n in _climb_faces(c)):
+            continue
+        cut_rank = hand_cuts = 0
+        hand_safe = True
+        pick_ore = ""
+        pick_count = len(PICKAXE_ORDER)
+        for cell in cuts:
+            name = bare(blocks[cell].get("name"))
+            required = required_picks_for_ore(name)
+            if required and pickaxe_for_ore(state, name) is None:
+                fresh = client_get_blocks_batch(ex.client, [cell], use_cache=False)[cell]
+                if not _dry_block(fresh):
+                    break
+                if is_clear_space(fresh):
+                    continue
+                name = bare(fresh.get("name"))
+                required = required_picks_for_ore(name)
+                if required and pickaxe_for_ore(state, name) is None:
+                    _record_preserved_ore(state, cell, name, dim, st)
+            if name in _UNSAFE_CLIMB:
+                break
+            if name in _SOFT_HAND_DIG:
+                cut_rank = max(cut_rank, 1)
+                continue
+            cut_rank = 2
+            hand_cuts += 1
+            hand_safe &= not required and name in _HAND_ESCAPE_ROCK
+            # 台账的等级集合逐层嵌套，整列按最严格的矿块要求。
+            if required and len(required) <= pick_count:
+                pick_ore, pick_count = name, len(required)
+        else:
+            usable_pick = pickaxe_for_ore(state, pick_ore) if pick_ore else pick
+            if hand_cuts and usable_pick is None:
+                if pick_count > blocked_pick_count:
+                    blocked_ore, blocked_pick_count = pick_ore, pick_count
+                if not (hand_safe and hand_cuts <= hand_left and hand_edge in (None, (stance, step))):
+                    continue
+            else:
+                hand_cuts = 0
+            on_trail = uphill == (nx, fy + 1, nz)
+            # 净空、软块、用镐开凿；同级保留绕矿、沿矿道和少垫少挖的排序。
+            rank = (hand_cuts, cut_rank, bool(pick_ore), not on_trail, need_place, len(cuts))
+            if best_rank is None or rank < best_rank:
+                chosen = _ClimbStep(step, need_place, cuts, pick_ore, hand_cuts)
+                best_rank = rank
+    return chosen, blocked_ore
 
 
 def _climb_out_stairs(
@@ -443,7 +553,7 @@ def _climb_out_stairs(
     max_steps: int = 64,
     trail: Sequence[Sequence[float]] = (),
 ) -> Generator[dict, None, bool]:
-    """在既有矿道不通时开凿有界 1×2 阶梯；失镐则先尝试就地补镐。"""
+    """在既有矿道不通时开凿有界 1×2 阶梯，优先走不需补镐的路线。"""
     vc = voxel_cache_for(state)
     cells = [block_cell(wp) for wp in trail]
     uphill = dict(zip(cells[1:], cells))
@@ -471,22 +581,10 @@ def _climb_out_stairs(
                 raise Replan("无镐无法继续破岩出坑；已达返表高度上限")
             return False
         state.refresh_inventory(ex.client)
-        pick_blocker = None
-        if best_pickaxe(state) is None:
-            pick_blocker = yield from _recover_climb_pick(ex, state)
-            if pick_blocker is None:
-                st, cur, craft_dim = _cur_status(ex, state)
-                if not _dry_stance(st) or craft_dim != dim:
-                    return False
-                interrupted_by_pick_loss = None
-                if at_surface(cur):
-                    return True
-        can_place = total_placeable(state) >= 1
         stance = ix, fy, iz = block_cell(cur)
         failed_control = getattr(state, "_mine_control_failed_edge", None)
         if failed_control is not None and failed_control[:2] != (dim, stance):
             state._mine_control_failed_edge = failed_control = None
-        blocked_by_rock = False
 
         scope = state.world_scope()
         dirs = CARDINALS if last_dir is None else (last_dir, *(d for d in CARDINALS if d != last_dir))
@@ -500,77 +598,35 @@ def _climb_out_stairs(
         if not envelopes:
             break
 
-        # Batch full snapshots: names alone cannot distinguish waterlogged blocks.
-        origin_roof = (ix, fy + 3, iz)
-        probe = {origin_roof}
-        for (x, y, z), clearance in envelopes.items():
-            probe.update((x, y + dy, z) for dy in (-1, 0, 3))
-            for cell in clearance:
-                probe.add(cell)
-                probe.update(_climb_faces(cell))
-        blocks = vc.get_blocks_batch(ex.client, sorted(probe), dimension=dim, require_snapshot=True)
-
-        choices = []
-        for step, clearance in envelopes.items():
-            nx, _, nz = step
-            floor = blocks[step]
-            if not _dry_block(floor) or bare(floor.get("name")) in _UNSAFE_CLIMB:
+        chosen, blocked_ore = _choose_climb_step(
+            ex, state, st, dim, stance, envelopes,
+            uphill=uphill.get(stance), hand_left=hand_left, hand_edge=hand_edge,
+        )
+        blocker = None
+        if (chosen is None or chosen.hand_cuts) and blocked_ore is not None:
+            blocker = yield from _recover_climb_pick(ex, state, ore=blocked_ore)
+            st, cur, _ = _cur_status(ex, state)
+            if state.world_scope() != scope or not _dry_stance(st):
+                return False
+            if at_surface(cur):
+                return True
+            if block_cell(cur) != stance:
                 continue
-            need_place = is_clear_space(floor)
-            if need_place:
-                support = blocks[(nx, fy - 1, nz)]
-                if (bare(floor.get("name")) not in AIR or not can_place
-                        or not _dry_block(support) or not is_safe_solid_floor(support)
-                        or bare(support.get("name")) in _UNSAFE_CLIMB):
-                    continue
-            elif not is_safe_solid_floor(floor):
-                continue
-            if any(not _dry_block(blocks[c]) for c in clearance):
-                continue
-            roofs = (origin_roof, (nx, fy + 3, nz))
-            if any(not _dry_block(blocks[c]) or bare(blocks[c].get("name")) in _FALLING_ROOF for c in roofs):
-                continue
-            cuts = [c for c in clearance if not is_clear_space(blocks[c])]
-            if any(not _dry_block(blocks[n]) for c in cuts for n in _climb_faces(c)):
-                continue
-            cuts_ore = blocked_cut = False
-            hand_cuts = 0
-            for cell in cuts:
-                name = bare(blocks[cell].get("name"))
-                is_ore = bool(required_picks_for_ore(name))
-                if is_ore and pickaxe_for_ore(state, name) is None:
-                    fresh = client_get_blocks_batch(ex.client, [cell], use_cache=False)[cell]
-                    if not _dry_block(fresh):
-                        blocked_cut = True
-                        continue
-                    if is_clear_space(fresh):
-                        continue
-                    name = bare(fresh.get("name"))
-                    is_ore = bool(required_picks_for_ore(name))
-                    if is_ore and pickaxe_for_ore(state, name) is None:
-                        _record_preserved_ore(state, cell, name, dim, st)
-                        blocked_by_rock |= pick_blocker is not None
-                        blocked_cut = True
-                cuts_ore |= is_ore
-                if name in _UNSAFE_CLIMB:
-                    blocked_cut = True
-                elif pick_blocker is not None and name not in _SOFT_HAND_DIG:
-                    blocked_by_rock = True
-                    hand_cuts += 1
-                    blocked_cut |= is_ore or name not in _HAND_ESCAPE_ROCK
-            if not blocked_cut and (not hand_cuts or (
-                hand_cuts <= hand_left and hand_edge in (None, (stance, step))
-            )):
-                on_trail = uphill.get(stance) == (nx, fy + 1, nz)
-                # 空路、软土和垫块优先；只在没有普通台阶时启用徒手预算。
-                choices.append(((hand_cuts, cuts_ore, not on_trail, need_place, len(cuts)), step, need_place, cuts))
-        if not choices:
+            if blocker is None:
+                interrupted_by_pick_loss = None
+                chosen, _ = _choose_climb_step(
+                    ex, state, st, dim, stance, envelopes,
+                    uphill=uphill.get(stance), hand_left=hand_left, hand_edge=hand_edge,
+                )
+        if chosen is None:
             if hand_edge is not None:
                 raise Replan("无镐无法继续破岩出坑；按当前站位重新规划")
-            if blocked_by_rock and pick_blocker is not None:
-                raise _blocked_without_pick(pick_blocker)
+            if blocker is not None:
+                raise _blocked_climb_pick(state, blocker)
             break
-        (hand_cuts, *_), step, need_place, cuts = min(choices, key=lambda choice: choice[0])
+        step, need_place, cuts = chosen.floor, chosen.needs_placement, chosen.cuts
+        column_ore = chosen.pick_ore
+        column_picks = required_picks_for_ore(column_ore)
         nx, _, nz = step
         edge = (stance, step)
         failed_steps.add(edge)
@@ -617,13 +673,17 @@ def _climb_out_stairs(
                     ready = True
                     break
                 inv = _fresh_inventory(ex, state)
-                is_ore = bool(required_picks_for_ore(bn))
-                pick = pickaxe_for_ore(state, bn) if is_ore else best_pickaxe(state)
+                required = required_picks_for_ore(bn)
+                ore = bn if required and (not column_picks or len(required) <= len(column_picks)) else column_ore
+                pick = pickaxe_for_ore(state, ore) if ore else best_pickaxe(state)
                 if pick is None:
-                    if is_ore:
-                        _record_preserved_ore(state, cell, bn, dim, st)
-                        break  # 镐级不足不补镐，保留矿块并换边。
-                    if hand_cuts and bn in _HAND_ESCAPE_ROCK and hand_left and hand_edge in (None, edge):
+                    if ore:
+                        if required and (ore == bn or pickaxe_for_ore(state, bn) is None):
+                            _record_preserved_ore(state, cell, bn, dim, st)
+                        interrupted_by_pick_loss = "缺少可开凿阶梯所需的镐"
+                        failed_steps.discard(edge)
+                        break  # 先重选安全路线，无路时才补足整列所需等级。
+                    if chosen.hand_cuts and bn in _HAND_ESCAPE_ROCK and hand_left and hand_edge in (None, edge):
                         hand = ready = True
                         break
                     if recovered:
@@ -730,7 +790,7 @@ def _climb_out_stairs(
     if hand_edge is not None:
         raise Replan("无镐无法继续破岩出坑；按当前站位重新规划")
     if interrupted_by_pick_loss is not None:
-        raise _blocked_without_pick(interrupted_by_pick_loss)
+        raise _blocked_climb_pick(state, interrupted_by_pick_loss)
     return False
 
 
