@@ -88,7 +88,8 @@ class OverworldTestWorld(GridWorld):
         return {"ready": True, "advancements": [{"id": a, "status": "completed"} for a in sorted(self.adv_completed)]}
 
     def dig(self, pos, collect=True, *, stop_on=None):
-        self.calls.append(("dig", {"pos": list(pos)}))
+        self.invalidate_block_cache(pos)
+        self.calls.append(("dig", {"pos": list(pos), "collect": collect}))
         dug = self.blocks.pop(tuple(pos), "air")
         if dug in ("copper_ore", "deepslate_copper_ore") and collect:
             self.items["raw_copper"] = self.items.get("raw_copper", 0) + 3
@@ -116,6 +117,9 @@ class OverworldTestWorld(GridWorld):
         if item == "iron_block":
             _take_any(("iron_ingot",), 9 * count)
             self.items["iron_block"] = self.items.get("iron_block", 0) + count
+        elif item == "shears":
+            _take_any(("iron_ingot",), 2 * count)
+            self.items["shears"] = self.items.get("shears", 0) + count
         elif item == "copper_block":
             _take_any(("copper_ingot",), 9 * count)
             self.items["copper_block"] = self.items.get("copper_block", 0) + count
@@ -262,6 +266,10 @@ class OverworldTestWorld(GridWorld):
             if self.blocks.get(tuple(pos)) in ("bee_nest", "beehive"):
                 self.items["honeycomb"] = self.items.get("honeycomb", 0) + 3
                 return {"changed": True}
+            if self.blocks.get(tuple(pos)) == "pumpkin":
+                self.blocks[tuple(pos)] = "carved_pumpkin"
+                self.invalidate_block_cache(pos)
+                return {"changed": True, "after": {"name": "carved_pumpkin"}}
         if item == "glass_bottle" and pos is not None:
             self.items["glass_bottle"] -= 1
             self.items["honey_bottle"] = self.items.get("honey_bottle", 0) + 1
@@ -345,6 +353,78 @@ class SummonIronGolemTests(unittest.TestCase):
         self.assertEqual(sum(1 for c in world.calls if c[0] == "craft" and c[1]["item"] == "iron_block"), 4)
         self.assertEqual(state.count("carved_pumpkin"), 0)
         self.assertEqual(skill.verify_done(state, {"carved_pumpkin": 1}), "")
+
+    def test_carves_collects_and_uses_plain_pumpkin(self):
+        for craft_shears in (False, True):
+            with self.subTest(craft_shears=craft_shears):
+                blocks = _flat_floor()
+                if craft_shears:
+                    blocks[(2, 64, 0)] = "crafting_table"
+                    items = {"iron_block": 3, "iron_ingot": 11, "pumpkin": 1}
+                else:
+                    items = {"iron_block": 4, "shears": 1, "pumpkin": 1}
+                world = OverworldTestWorld(blocks=blocks, items=items)
+                world.instant_golem = True
+                ex, state = world.session()
+                skill = SummonIronGolem()
+                drive(skill, ex, state)
+                actions = [(op, args) for op, args in world.calls if op in {"craft", "place", "interact", "dig"}]
+                crafts = ["shears", "iron_block"] if craft_shears else []
+                self.assertEqual([args["item"] for op, args in actions if op == "craft"], crafts)
+                self.assertEqual([op for op, _ in actions], ["craft"] * len(crafts) + [
+                    "place", "interact", "dig", "place", "place", "place", "place", "place",
+                ])
+                placed = [(args["item"], tuple(args["pos"])) for op, args in actions if op == "place"]
+                self.assertEqual([item for item, _ in placed], ["pumpkin"] + ["iron_block"] * 4 + ["carved_pumpkin"])
+                carve_pos = list(placed[0][1])
+                self.assertEqual(next(args for op, args in actions if op == "interact"),
+                                 {"pos": carve_pos, "entity_id": None, "item": "shears"})
+                self.assertEqual(next(args for op, args in actions if op == "dig"),
+                                 {"pos": carve_pos, "collect": True})
+                self._assert_t_shape([pos for _, pos in placed[1:5]], placed[-1][1])
+                for item in ("iron_ingot", "iron_block", "pumpkin", "carved_pumpkin"):
+                    self.assertEqual(state.count(item), 0)
+                self.assertEqual(skill.verify_done(state, {}), "")
+
+    def test_plain_pumpkin_cannot_spend_iron_reserved_for_blocks(self):
+        world = OverworldTestWorld(items={"iron_block": 3, "iron_ingot": 10, "pumpkin": 1})
+        ex, state = world.session()
+        with self.assertRaises(Replan):
+            drive(SummonIronGolem(), ex, state)
+        self.assertEqual(ex.acts, [])
+
+    def test_plain_pumpkin_requires_an_unobstructed_carving_site(self):
+        blocks = {(0, 63, 0): "stone", (3, 63, 0): "stone"}
+        blocks.update({(1, y, z): "stone" for y in (64, 65) for z in range(-1, 2)})
+        world = OverworldTestWorld(blocks=blocks, items={"iron_block": 4, "shears": 1, "pumpkin": 1})
+        ex, state = world.session()
+        with self.assertRaises(EnvBlocked):
+            drive(SummonIronGolem(), ex, state)
+        self.assertEqual(ex.acts, [])
+
+    def test_plain_pumpkin_requires_observed_carving_before_dig(self):
+        class UnconfirmedCarveWorld(OverworldTestWorld):
+            def interact(self, pos=None, entity_id=None, item=None, *, stop_on=None):
+                receipt = super().interact(pos, entity_id, item, stop_on=stop_on)
+                self.blocks[tuple(pos)] = "pumpkin"
+                return receipt
+
+        world = UnconfirmedCarveWorld(blocks=_flat_floor(), items={"iron_block": 4, "shears": 1, "pumpkin": 1})
+        ex, state = world.session()
+        with self.assertRaises(Replan):
+            drive(SummonIronGolem(), ex, state)
+        self.assertEqual(ex.acts, ["place", "interact"])
+
+    def test_plain_pumpkin_requires_collection_before_building(self):
+        class LostDropWorld(OverworldTestWorld):
+            def dig(self, pos, collect=True, *, stop_on=None):
+                return super().dig(pos, collect=False, stop_on=stop_on)
+
+        world = LostDropWorld(blocks=_flat_floor(), items={"iron_block": 4, "shears": 1, "pumpkin": 1})
+        ex, state = world.session()
+        with self.assertRaisesRegex(Replan, "挖掘后未收回雕刻南瓜"):
+            drive(SummonIronGolem(), ex, state)
+        self.assertEqual(ex.acts, ["place", "interact", "dig"])
 
     def test_env_blocked_when_no_clear_t_shape(self):
         blocks = _flat_floor(-1, 1, -1, 1)

@@ -501,7 +501,7 @@ def select_legacy_skill_llm(planner: "CampaignPlanner", state: State, recent_fai
         return dec
     planner.rules.refresh_environment_blocks(state)
     if (urgent := planner.rules.choose_survival_or_safe_mode(state)) is not None:
-        planner._last_selected_goal_id = None
+        planner._last_selected_goal_id = planner.rules._last_selected_goal_id
         return urgent
     if planner.rules.targets_exhausted(state):
         planner._last_selected_goal_id = None

@@ -5,7 +5,7 @@ import unittest
 from unittest.mock import patch
 
 from mcagent.loop import GOAL_MAP, CampaignPlanner
-from mcagent.planner.objective import Objective, collect_objective_candidates
+from mcagent.planner.objective import Objective, _remaining_chain, collect_objective_candidates, validate_objective
 from mcagent.runtime import State
 from mcagent.skills import base
 from mcagent.skills.world_memo import memo_for
@@ -27,6 +27,56 @@ class ObjectiveRankingTests(unittest.TestCase):
     def setUp(self) -> None:
         self.enterContext(patch.dict(base._COOLDOWN, clear=True))
 
+    def test_diamond_boots_use_local_craft_cost_only_when_funded(self):
+        goal = GOAL_MAP["shiny_gear"]
+        ledger = (GOAL_MAP["mine_diamond"], goal)
+        completed = {"minecraft:story/mine_diamond"}
+        for row, costs in (
+            ({"episodes": 4, "hits": 3, "hit_rate": 0.75, "p50_elapsed_s": 45}, (60, 15)),
+            ({"episodes": 3, "hits": 0}, (380, 15)),
+            ({"episodes": 3, "hits": 3, "hit_rate": 1, "p50_elapsed_s": 8}, (8, 8)),
+        ):
+            for diamonds, cost in zip((3, 4), costs):
+                with self.subTest(telemetry=row, diamonds=diamonds):
+                    state = _state(diamond=diamonds, iron_pickaxe=1, crafting_table=1)
+                    state.set_status({**state.st, "pos": [0.5, -53.0, 0.5]})
+                    candidates, _ = collect_objective_candidates(
+                        state, ledger=ledger, completed_advs=completed, telemetry={goal.id: row},
+                    )
+                    candidate = next(c for c in candidates if c.goal_id == goal.id)
+                    self.assertEqual(candidate.prereqs_met, diamonds == 4)
+                    self.assertEqual(candidate.est_remaining_cost_s, cost)
+                    self.assertAlmostEqual(candidate.marginal_roi, goal.score * exp(-cost / 600) / cost)
+
+    def test_enchant_and_bookshelf_report_missing_tech_steps(self):
+        state = _state(lapis_lazuli=1)
+        for goal_id, parents in (
+            ("enchant_item", ("mine_diamond", "form_obsidian")),
+            ("read_power_of_chiseled_bookshelf", ("enter_the_nether",)),
+        ):
+            goal = GOAL_MAP[goal_id]
+            ledger = {gid: GOAL_MAP[gid] for gid in (goal_id, *parents)}
+            completed = {adv for gid in parents for adv in ledger[gid].done_advancements}
+            for parent in parents:
+                with self.subTest(goal=goal_id, parent=parent):
+                    chain = _remaining_chain(
+                        goal, state, ledger, completed.difference(ledger[parent].done_advancements), memo_for(state),
+                    )
+                    self.assertEqual([g.id for g in chain], [parent, goal_id])
+            chain = _remaining_chain(goal, state, ledger, completed, memo_for(state))
+            self.assertEqual([g.id for g in chain], [goal_id])
+
+    def test_no_pumpkin_excludes_golem_even_if_smelting_could_start(self):
+        golem = GOAL_MAP["summon_iron_golem"]
+        ledger = (GOAL_MAP["smelt_iron"], golem)
+        for head in (None, "pumpkin", "carved_pumpkin"):
+            with self.subTest(head=head):
+                state = _state(stone_pickaxe=1, furnace=1, coal=1, **({head: 1} if head else {}))
+                candidates, _ = collect_objective_candidates(state, ledger=ledger)
+                self.assertEqual(golem.id in {c.goal_id for c in candidates}, head is not None)
+                ok, _ = validate_objective({"goal_id": golem.id}, state, ledger=ledger)
+                self.assertEqual(ok, head is not None)
+
     def test_empty_inventory_starts_wood_and_stone_instead_of_diamond_armor(self) -> None:
         state = _state()
         planner = CampaignPlanner(strategy="rule")
@@ -42,7 +92,8 @@ class ObjectiveRankingTests(unittest.TestCase):
         planner = CampaignPlanner(strategy="rule")
         candidates, _ = collect_objective_candidates(state)
         by_id = {c.goal_id: c for c in candidates}
-        self.assertGreater(by_id["iron_tools"].marginal_roi, by_id["obtain_armor"].marginal_roi)
+        self.assertEqual(by_id["iron_tools"].est_remaining_cost_s, 15)
+        self.assertEqual(by_id["obtain_armor"].est_remaining_cost_s, 15)
         self.assertEqual(planner.rule_objective(state).goal_id, "iron_tools")
 
         after_pickaxe = _state(crafting_table=1, oak_log=3, cobblestone=8, iron_pickaxe=1,
@@ -53,8 +104,11 @@ class ObjectiveRankingTests(unittest.TestCase):
         self.assertGreater(by_id["obtain_armor"].marginal_roi, by_id["shiny_gear"].marginal_roi)
         self.assertEqual(planner.rule_objective(after_pickaxe).goal_id, "obtain_armor")
 
-        memo_for(state).record_seen("lava", "lava", [8, 64, 4])
-        self.assertEqual(planner.rule_objective(state).goal_id, "lava_bucket")
+        # 已有空桶，装岩浆不触碰首把铁镐的 3 锭预留。
+        no_sticks = _state(crafting_table=1, oak_log=3, cobblestone=8, stone_pickaxe=1,
+                           stone_sword=1, furnace=1, iron_ingot=3, bucket=1)
+        memo_for(no_sticks).record_seen("lava", "lava", [8, 64, 4])
+        self.assertEqual(planner.rule_objective(no_sticks).goal_id, "lava_bucket")
 
     def test_discount_counts_shared_prerequisite_once_and_does_not_pay_for_earned_score(self) -> None:
         wood, wooden_pickaxe, stone, upgrade = (GOAL_MAP[gid] for gid in (
@@ -92,13 +146,14 @@ class ObjectiveRankingTests(unittest.TestCase):
         self.assertEqual(planner.rule_objective(state).goal_id, wax.id)
 
     def test_timeout_prefers_ready_known_score_to_deep_chain_or_unscouted_wax(self) -> None:
-        state = _state(oak_log=3, iron_pickaxe=1, iron_ingot=6, crafting_table=1, stick=2, shears=1, shield=1)
+        # No local table: exercise objective timeout, not the proactive crafting path.
+        state = _state(oak_log=3, iron_pickaxe=1, iron_ingot=6, stick=2, shears=1, shield=1)
         stalled = replace(GOAL_MAP["shiny_gear"], prereq_goals=())
         quick = replace(GOAL_MAP["obtain_armor"], prereq_goals=())
         wax = replace(GOAL_MAP["wax_on"], prereq_goals=(), est_cost_s=10)
         prep_a = replace(GOAL_MAP["prep_wood"], id="prep_a", done_items=(), est_cost_s=15)
         prep_b = replace(prep_a, id="prep_b", prereq_goals=(prep_a.id,))
-        deep = replace(GOAL_MAP["enchant_item"], prereq_goals=(prep_b.id,), est_cost_s=20)
+        deep = replace(GOAL_MAP["enchant_item"], prereq_goals=(prep_b.id,), score=75, est_cost_s=20)
         planner = CampaignPlanner(strategy="rule", ledger=(stalled, quick, wax, prep_a, prep_b, deep),
                                   clock=lambda: 130.0)
         self.assertEqual(planner.rule_objective(state, exclude_goals={stalled.id}).goal_id, deep.id)
@@ -106,6 +161,7 @@ class ObjectiveRankingTests(unittest.TestCase):
         planner.set_objective(Objective(stalled.id, 120.0, started_at=130.0))
         attempt = planner.select(state, [])
         self.assertEqual(attempt.objective.goal_id, stalled.id)
+        self.assertEqual(attempt.skill.name, "mine_diamond")
         planner.record_skill_outcome(attempt.skill.name, ok=False, elapsed_s=125.0)
         decision = planner.select(state, [])
         self.assertEqual(decision.objective_trigger, "budget_exceeded")

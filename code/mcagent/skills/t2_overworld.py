@@ -489,19 +489,28 @@ class _OverworldSkill(Skill):
 
 @register
 class SummonIronGolem(_OverworldSkill):
-    name, description, goal = "summon_iron_golem", "放置 4 个铁块与雕刻南瓜召唤铁傀儡", "t2:iron_golem"
+    name, description, goal = "summon_iron_golem", "用 4 个铁块与南瓜召唤铁傀儡，普通南瓜先雕刻", "t2:iron_golem"
     verified = "live"
     _done_msg = "未确认铁傀儡建造或雕刻南瓜消耗"
 
     @classmethod
     def blocked(cls, state) -> str:
-        if state.count("carved_pumpkin") < 1: return "背包缺少雕刻南瓜"
-        return "" if (state.count("iron_block") >= 4 or state.count("iron_block") * 9 + state.count("iron_ingot") >= 36) else "缺少 4 个铁块或 36 个铁锭"
+        carve = state.count("carved_pumpkin") < 1
+        if carve and state.count("pumpkin") < 1:
+            return "背包缺少南瓜或雕刻南瓜"
+        missing_blocks = max(0, 4 - state.count("iron_block"))
+        surplus_ingots = state.count("iron_ingot") - 9 * missing_blocks
+        if surplus_ingots < 0:
+            return "缺少 4 个铁块或 36 个铁锭"
+        if carve and state.count("shears") < 1 and surplus_ingots < 2:
+            return "雕刻南瓜需要剪刀或合成铁块后富余的 2 个铁锭"
+        return ""
 
     def _delta_done(self, state, before: dict) -> bool: return state.count("carved_pumpkin") < before.get("carved_pumpkin", 0)
 
-    def _find_t_shape(self, ex, state):
-        ox, oy, oz = _cell(state.refresh_status(ex.client, max_age_s=0)["pos"])
+    def _find_t_shape(self, ex, state, *, carve: bool):
+        st = state.refresh_status(ex.client, max_age_s=0)
+        ox, oy, oz = _cell(st["pos"])
         offsets = sorted(((dx, dz) for dx in range(-3, 4) for dz in range(-3, 4) if dx or dz), key=lambda d: d[0] * d[0] + d[1] * d[1])
         for by in (oy, oy - 1, oy + 1):
             for dx, dz in offsets:
@@ -509,17 +518,41 @@ class SummonIronGolem(_OverworldSkill):
                 if _safe_support(ex, (bx, by - 1, bz)):
                     for ax, az in ((1, 0), (0, 1)):
                         if (ox, oz) not in {(bx, bz), (bx + ax, bz + az), (bx - ax, bz - az)}:
-                            pts = ((bx, by, bz), (bx, by + 1, bz), (bx + ax, by + 1, bz + az), (bx - ax, by + 1, bz - az), (bx, by + 2, bz))
+                            base = (bx, by, bz)
+                            pts = (base, (bx, by + 1, bz), (bx + ax, by + 1, bz + az), (bx - ax, by + 1, bz - az), (bx, by + 2, bz))
                             if all(_is_air(ex, p) for p in (*pts, (bx + ax, by, bz + az), (bx - ax, by, bz - az))):
-                                return pts
+                                if not carve or can_reach_block(ex, st, base, reach=STATION_EYE_REACH):
+                                    return pts
+                                break
         return None
 
     def run(self, ex, state):
         self._begin(ex, state)
+        carve = state.count("carved_pumpkin") < 1
+        if carve and state.count("shears") < 1:
+            yield from _craft_with_table(ex, state, "shears", "合成剪刀未增加数量", require_table=False)
         while state.count("iron_block") < 4:
             yield from _craft_with_table(ex, state, "iron_block", "合成铁块未增加数量")
-        if (shape := self._find_t_shape(ex, state)) is None:
-            raise _blocked("附近缺少 T 字形铁傀儡空地", "clear_t_shape:iron_golem", "半径 3 格")
+        if (shape := self._find_t_shape(ex, state, carve=carve)) is None:
+            raise _blocked("附近缺少可用的 T 字形铁傀儡空地", "clear_t_shape:iron_golem", "半径 3 格")
+        if carve:
+            base = shape[0]
+            yield from place_block(ex, state, "pumpkin", base)
+            st = state.refresh_status(ex.client, max_age_s=0)
+            if not can_reach_block(ex, st, base, reach=STATION_EYE_REACH):
+                raise Replan("南瓜放置后不在可见、可雕刻的范围内")
+            yield from use_item_on(ex, state, base, "shears", verify=lambda ev: (
+                bare(ev["before"]["block"].get("name")) == "pumpkin"
+                and bare(ev["after"]["block"].get("name")) == "carved_pumpkin"
+            ))
+            st = state.refresh_status(ex.client, max_age_s=0)
+            if not can_reach_block(ex, st, base, reach=DIG_EYE_REACH):
+                raise Replan("雕刻南瓜不在可见、可挖掘的范围内")
+            before = state.count("carved_pumpkin")
+            yield rec("dig", ex.dig(list(base), collect=True), pos=base)
+            refresh_inventory(ex, state)
+            if state.count("carved_pumpkin") <= before or not _is_air(ex, base):
+                raise Replan("挖掘后未收回雕刻南瓜或底座未清空")
         for pos in shape[:-1]:
             yield from place_block(ex, state, "iron_block", pos)
         before_p, head = state.count("carved_pumpkin"), shape[-1]

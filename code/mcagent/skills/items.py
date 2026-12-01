@@ -62,6 +62,16 @@ def bare(name: object) -> str:
     return str(name or "").removeprefix("minecraft:")
 
 
+def first_armor_trim_template(state: "State") -> Optional[str]:
+    """按背包顺序选第一张盔甲纹饰模板（不含下界合金升级模板）。"""
+    for row in (state.inventory or {}).get("items") or ():
+        if isinstance(row, Mapping) and int(row.get("count", 0)) >= 1:
+            name = bare(row.get("name"))
+            if name.endswith("_armor_trim_smithing_template"):
+                return name
+    return None
+
+
 def block_name(ex: "Executor", pos) -> str:
     """观察一格方块的名字（不占动作锁）。"""
     return bare(ex.client.get_block(pos).get("name", ""))

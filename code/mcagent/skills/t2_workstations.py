@@ -9,7 +9,7 @@ from ..runtime import EnvBlocked, Replan
 from .base import Param, Skill, rec
 from .field import _cell, _observed_block, _standable_cell, move_local, place_block, scan_blocks, scan_entities
 from .interaction import use_item, use_item_on
-from .items import bare
+from .items import bare, first_armor_trim_template
 from .landmark_nav import goto_known_landmark_or_biome
 from .observations import refresh_inventory
 from .recipes import RECIPES, craft_recipe
@@ -154,9 +154,12 @@ def _got_items(got) -> dict[str, int]:
 
 
 def _trim_inputs(state) -> tuple[Optional[str], Optional[str], Optional[str]]:
-    items = [r for r in ((state.inventory or {}).get("items") or ()) if isinstance(r, dict) and int(r.get("count", 0)) >= 1]
-    template = next((bare(r.get("name")) for r in items if bare(r.get("name")).endswith("_armor_trim_smithing_template")), None)
-    armor = next((bare(r.get("name")) for r in items if bare(r.get("name")).endswith(_ARMOR_SUFFIXES)), None)
+    template = first_armor_trim_template(state)
+    armor = next((
+        name for row in (state.inventory or {}).get("items") or ()
+        if isinstance(row, dict) and int(row.get("count", 0)) >= 1
+        and (name := bare(row.get("name"))).endswith(_ARMOR_SUFFIXES)
+    ), None)
     return template, armor, next((m for m in _TRIM_MATERIALS if state.count(m) >= 1), None)
 
 

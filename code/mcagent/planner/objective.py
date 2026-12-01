@@ -269,7 +269,6 @@ def campaign_tier_exclusions(
                     pending.append(gid)
         return seen
 
-    # 附魔台可能由世界提供，台账未硬依赖钻石线；附魔仍是跨代目标。
     late = downstream("iron_tools", "mine_diamond", "form_obsidian", "enter_the_nether", "enchant_item")
     late.remove("iron_tools")  # 铁镐是阶段出口，不屏蔽它本身。
     blocked = dict.fromkeys(late, "铁器阶段未解锁（需铁及以上镐、铁镐进度、钻石或黑曜石）")
@@ -317,6 +316,8 @@ def collect_objective_candidates(
     suspended: list[SuspendedGoalInfo] = []
     for g in active_pool:
         if g.id in exclude_goals or goals_mod.is_goal_achieved(g, state, completed_advs, memo=memo):
+            continue
+        if not goals_mod.goal_opportunity_available(g, state):
             continue
         if g.id not in focused and goals_mod.goal_defers_to_smelting(g, state, completed_advs):
             continue
@@ -469,6 +470,8 @@ def resolve_objective(
         return None, [f"目标 {goal_id} 的 stage={goal.stage!r} 不在当前允许阶段 {list(eff_stages)} 内（min_verified={min_verified}）"]
     if goals_mod.is_goal_achieved(goal, state, completed_advs):
         return None, [f"目标 {goal_id}（{goal.title}）在本局已达成，请换未达成的目标"]
+    if not goals_mod.goal_opportunity_available(goal, state):
+        return None, [f"目标 {goal_id} 尚缺触发物资 {list(goal.prereq_items)}，请改选其他目标"]
     if not focus_goals:
         tier_reason = campaign_tier_exclusions(state, ledger_map, completed_advs).get(goal_id)
         if tier_reason:

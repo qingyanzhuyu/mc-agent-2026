@@ -10,7 +10,7 @@ from mcagent.loop.policy import CampaignPlanner, RulePlanner
 from mcagent.runtime import EnvBlocked, Replan
 from mcagent.skills.furnace import load_furnace
 from mcagent.skills.furnace_lease import collect_leased, lease_book_for
-from mcagent.skills.iron import SmeltIron, _collect_station
+from mcagent.skills.iron import SmeltIron, _collect_station, has_active_iron_lease, has_ready_iron_lease
 from mcagent.skills.t2_overworld import _smelt_copper_ingots
 from mcagent.skills.testing import drive
 from mcagent.skills.world_memo import memo_for
@@ -70,6 +70,40 @@ class HybridFurnaceTests(unittest.TestCase):
         self.assertEqual(lease.count, 4)
         self.assertEqual(lease.ready_at - lease.started_at, 50)
         self.assertEqual(skill.verify_done(state, {}), "")
+
+    def test_mixed_fuels_load_all_ten_before_returning_for_async_pickup(self):
+        world = FurnaceWorld(
+            [_station_view(), _station_view(input_count=8), _station_view(output=8), _station_view()],
+            items={"raw_iron": 10, "coal": 1, "oak_planks": 2},
+        )
+        ex, state = world.session()
+        book = lease_book_for(state)
+        with patch.object(book, "_clock", return_value=100.0) as clock:
+            drive(SmeltIron(count=10), ex, state)
+            self.assertEqual(state.count("raw_iron"), 0)
+            self.assertEqual(state.count("iron_ingot"), 8)
+            lease, = book.active_leases()
+            self.assertEqual((lease.pos, lease.count), (FURNACE, 2))
+            self.assertTrue(has_active_iron_lease(state))
+            self.assertFalse(has_ready_iron_lease(state))
+
+            world.views = [_station_view(output=2)]
+            clock.return_value = lease.ready_at
+            self.assertTrue(has_ready_iron_lease(state))
+            drive(SmeltIron(collect_only=True), ex, state)
+
+        self.assertEqual(state.count("iron_ingot"), 10)
+        self.assertFalse(has_active_iron_lease(state))
+        self.assertEqual(world.ops(), [
+            {"op": "put", "to": "input", "item": "raw_iron", "count": 8},
+            {"op": "put", "to": "fuel", "item": "coal", "count": 1},
+            {"op": "take", "from": "output", "item": "iron_ingot", "count": 8},
+            {"op": "put", "to": "input", "item": "raw_iron", "count": 2},
+            {"op": "put", "to": "fuel", "item": "oak_planks", "count": 2},
+            {"op": "take", "from": "output", "item": "iron_ingot", "count": 2},
+        ])
+        self.assertEqual([req["target"]["pos"] for op, req in world.calls if op == "window_act"],
+                         [list(FURNACE)] * len(world.ops()))
 
     def test_later_batch_needs_no_output_poll_or_sleep(self):
         for ingots, completed in ((1, False), (0, True)):

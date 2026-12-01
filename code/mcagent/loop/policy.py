@@ -20,7 +20,7 @@ from ..skills import REGISTRY, Skill, bind_args, make
 from ..skills import base as skill_base
 from ..skills import camp_plan as _camp_plan
 from ..skills.furnace_lease import best_fuel_for
-from ..skills.iron import SmeltIron, has_ready_iron_lease
+from ..skills.iron import SmeltIron, has_active_iron_lease, has_ready_iron_lease
 from ..skills.items import bare, best_axe, best_pickaxe
 from ..skills.mine_return import is_in_known_mine
 from ..skills.nether_portal import nether_preflight_missing
@@ -49,8 +49,9 @@ from .goals import (
     DEFAULT_CAMPAIGN_STAGES, GOALS, GOAL_MAP, HUB_DOWNSTREAM_THRESHOLD, OFFICIAL_CAMPAIGN_STAGES,
     IRON_OR_BETTER_PICKS,
     STONE_OR_BETTER_PICKS, GoalPlanStep, GoalSpec,
-    check_item_expr, compute_hub_goal_ids, diagnose_goal_gap, effective_goal_cost, is_goal_achieved, is_goal_stopped_out,
-    is_prereq_satisfied, normalize_goal_ids, rank_actionable_goals, resolve_active_goals,
+    check_item_expr, compute_hub_goal_ids, craft_inputs_ready, diagnose_goal_gap, effective_goal_cost,
+    is_goal_achieved, is_goal_stopped_out, is_prereq_satisfied, normalize_goal_ids, rank_actionable_goals,
+    resolve_active_goals,
 )
 from .reserve import ReservationBook, bind_reservation_book
 from .subgoals import item_available, tool_ready
@@ -1257,6 +1258,7 @@ class RulePlanner:
 
     def choose_urgent_survival_or_safe_mode(self, state: State) -> Optional[PlanDecision]:
         """在一切目标之上的致命抢占脱险、生存补给、`safe_mode` 避险与软安全意图处理。"""
+        self._last_selected_goal_id = None
         st = state.snapshot()
         shelter = shelter_at_stance(state, st)
         if shelter is not None and (shelter.get("opening") or should_open_shelter(state, st)):
@@ -1347,6 +1349,37 @@ class RulePlanner:
     def _has_first_iron(self, state: State) -> bool:
         return is_goal_achieved(GOAL_MAP["smelt_iron"], state, self.completed_advancements)
 
+    def _choose_ready_score_craft(self, state: State) -> Optional[PlanDecision]:
+        """在安全工作台按铁镐、铁靴、空桶、钻石靴的顺序兑现现有材料。"""
+        for gid in ("iron_tools", "obtain_armor", "lava_bucket", "shiny_gear"):
+            goal = self.ledger_map.get(gid)
+            if (goal is None or goal.stage not in self.include_stages
+                    or gid in self._abandoned_goals or gid in self._hub_suspensions
+                    or is_goal_stopped_out(goal, self.ep_goal_fails, self.ep_goal_elapsed)
+                    or is_prereq_satisfied(goal, state, self.completed_advancements)):
+                continue
+            if any(
+                (parent := self.ledger_map.get(pid)) is not None
+                and not is_prereq_satisfied(parent, state, self.completed_advancements)
+                for pid in goal.prereq_goals
+            ):
+                continue
+            if gid == "lava_bucket":
+                # 只原地做空桶，不让找岩浆抢占后续目标。
+                supply = next(_supplies(goal, state), None)
+                if supply is None or supply[1] != "craft_iron_gear":
+                    continue
+                _, name, args = supply
+            else:
+                # 铁镐技能可直接用背包木料补齐木棍。
+                if gid != "iron_tools" and not craft_inputs_ready(goal, state):
+                    continue
+                name, args = goal.skill, goal.args_dict
+            if (skill := self._try_make(name, args, state)) is not None:
+                self._last_selected_goal_id = gid
+                return PlanDecision(skill, "rule", f"就地合成，推进目标 {gid}（{goal.title}）")
+        return None
+
     def choose_proactive_survival(self, state: State) -> Optional[PlanDecision]:
         """Sprint 1.4 主动生存策略层（营地存取、受控捡尸、食物底仓、夜宿跳过、铁盾补齐）。"""
         if not self.target_goal and (bunker := self._choose_nether_landing_bunker(state)) is not None:
@@ -1411,6 +1444,23 @@ class RulePlanner:
                 rec_sk = self._try_make("manage_camp_chest", {"mode": "recover_corpse"}, state)
                 if rec_sk is not None:
                     return PlanDecision(rec_sk, "rule", "已武装受控捡尸回收铁器以上物资")
+
+        if (safe_12 and hp >= 12.0 and not state.in_safe_mode and not state.inventory_dirty
+                and (state.count("iron_ingot") >= 3 or state.count("diamond") >= 4)
+                and not state.get_recent_hurt(max_age_s=2.0)
+                and not any(st.get(flag) for flag in ("in_water", "submerged", "in_lava", "on_fire"))):
+            local_table = state.count("crafting_table") >= 1
+            if not local_table:
+                try:
+                    local_table = any(
+                        eye_to_block_dist(st, pos) <= STATION_EYE_REACH
+                        and not memo.is_blocked(pos, dimension=dim, category="station")
+                        for pos in memo.stations("crafting_table", dimension=dim)
+                    )
+                except Replan:
+                    pass  # 无有效玩家坐标时，不能确认是近场工作台。
+            if local_table and (choice := self._choose_ready_score_craft(state)) is not None:
+                return choice
 
         # 6.5 Tier 0 Cold-Start Auto Camp Setup (石镐 + 熔炉 + 造箱木料且营地尚无箱时自动建营)
         camp = memo.get_camp(dimension=dim)
@@ -1553,6 +1603,7 @@ class RulePlanner:
             and state.count("iron_ingot") >= _IRON_RESERVE_COSTS["shield"]
             and total_planks(state) + total_logs(state) * 4 >= 6
             and safe_12
+            and (hp < _LOW_HP_SHIELD_THRESHOLD or not has_active_iron_lease(state))
         ):
             sh = self._try_make("craft_iron_gear", {"item": "shield"}, state)
             if sh is not None:
@@ -1801,6 +1852,8 @@ class RulePlanner:
                 cost = _FIRST_IRON_PICK_COST if item == "iron_pickaxe" else _IRON_RESERVE_COSTS[item]
                 if iron_ingots < cost or state.count(item):
                     continue
+                if item == "shield" and state.hp >= _LOW_HP_SHIELD_THRESHOLD and has_active_iron_lease(state):
+                    continue
                 if item == "iron_boots" and any(
                     state.count(piece) for piece in ("iron_chestplate", "iron_leggings", "iron_helmet")
                 ):
@@ -1814,15 +1867,18 @@ class RulePlanner:
             return None
 
         candidates: list[tuple[str, dict[str, Any], str]] = []
-        if pick in ("iron_pickaxe", "diamond_pickaxe", "netherite_pickaxe") and state.count("diamond") < 5:
-            candidates.append(("mine_diamond", {"count": 3}, "夜间无睡眠，转入矿道深层采钻"))
+        if pick in IRON_OR_BETTER_PICKS:
+            diamond_args = (self.ledger_map.get("mine_diamond") or GOAL_MAP["mine_diamond"]).args_dict
+            if state.count("diamond") < diamond_args["count"]:
+                candidates.append(("mine_diamond", diamond_args, "夜间无睡眠，转入矿道深层采钻"))
         if pick in STONE_OR_BETTER_PICKS and (
             iron_ingots < 12
             or not has_equipped_armor(state)
             or state.count("shield") < 1
             or state.count("iron_pickaxe") < 1
         ):
-            candidates.append(("smelt_iron", {"count": 6}, "夜间无睡眠，转入矿道采铁冶炼"))
+            iron_goal = self.ledger_map.get("smelt_iron") or GOAL_MAP["smelt_iron"]
+            candidates.append(("smelt_iron", iron_goal.args_dict, "夜间无睡眠，转入矿道采铁冶炼"))
         candidates.append(("mine_stone", {"count": 12}, "夜间无睡眠，转入矿道采石"))
 
         for sname, sargs, reason in candidates:

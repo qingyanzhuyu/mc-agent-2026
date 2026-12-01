@@ -20,7 +20,7 @@ from ..runtime import State, has_equipped_armor
 from ..skills import REGISTRY, bind_args
 from ..skills.combat_scene import SKELETONS
 from ..skills.furnace_lease import lease_book_for
-from ..skills.items import STONE_OR_BETTER_PICKS, bare, best_pickaxe
+from ..skills.items import STONE_OR_BETTER_PICKS, bare, best_pickaxe, first_armor_trim_template
 from ..skills.survival_camp import plan_wool_dyeing
 from ..skills.survival_food import cooked_food_count, inventory_food_restore
 from ..skills.world_memo import memo_for
@@ -73,6 +73,8 @@ class GoalSpec:
     done_predicates: tuple[str, ...] = ()      # 子目标/世界记忆复合达成谓词表达式
     requires_landmarks: tuple[str, ...] = ()   # 静默地标/群系先验门控（支持 "a|b" OR 表达式）
     biome_evidence_entities: tuple[str, ...] = ()  # 非空时，群系门控要求确认到访或邻近实体佐证
+    est_cost_without_items_s: Optional[float] = None  # 缺料时保留补料成本
+    requires_prereq_items_to_plan: bool = False       # 缺触发物资时不展开整条机会链
 
     @property
     def args_dict(self) -> dict[str, Any]:
@@ -284,7 +286,7 @@ GOALS: tuple[GoalSpec, ...] = (
         tier="T1",
         score=5,
         skill="smelt_iron",
-        skill_args=(("count", 6),),
+        skill_args=(("count", 10),),
         prereq_goals=("upgrade_tools", "prep_furnace"),
         done_advancements=("minecraft:story/smelt_iron",),
         done_items=("iron_ingot>=1",),
@@ -314,7 +316,8 @@ GOALS: tuple[GoalSpec, ...] = (
         ),
         budget_s=150.0,
         max_fails_per_ep=3,
-        est_cost_s=30.0,
+        est_cost_s=15.0,
+        est_cost_without_items_s=30.0,
         stage="graduated",
         editable_files=("code/mcagent/skills/iron_gear.py", "code/tests/test_iron.py"),
     ),
@@ -334,7 +337,8 @@ GOALS: tuple[GoalSpec, ...] = (
         ),
         budget_s=150.0,
         max_fails_per_ep=3,
-        est_cost_s=35.0,
+        est_cost_s=15.0,
+        est_cost_without_items_s=35.0,
         stage="graduated",
         editable_files=("code/mcagent/skills/iron_gear.py", "code/tests/test_iron.py"),
     ),
@@ -542,6 +546,7 @@ GOALS: tuple[GoalSpec, ...] = (
         skill="craft_diamond_gear",
         skill_args=(("item", "diamond_boots"),),
         prereq_goals=("mine_diamond",),
+        prereq_items=("diamond>=4",),
         done_advancements=("minecraft:story/shiny_gear",),
         done_items=("diamond_helmet|diamond_chestplate|diamond_leggings|diamond_boots>=1",),
         gather_when_blocked=True,
@@ -630,7 +635,7 @@ GOALS: tuple[GoalSpec, ...] = (
         tier="T1",
         score=30,
         skill="enchant_item",
-        prereq_goals=("prep_wood",),
+        prereq_goals=("prep_wood", "mine_diamond", "form_obsidian"),
         prereq_items=("lapis_lazuli>=1",),
         done_advancements=("minecraft:story/enchant_item",),
         budget_s=360.0,
@@ -773,6 +778,8 @@ GOALS: tuple[GoalSpec, ...] = (
         tier="T2",
         score=30,
         skill="trim_armor",
+        prereq_items=("@armor_trim_template>=1",),
+        requires_prereq_items_to_plan=True,
         done_advancements=("minecraft:adventure/trim_with_any_armor_pattern",),
         budget_s=360.0,
         max_fails_per_ep=2,
@@ -945,11 +952,13 @@ GOALS: tuple[GoalSpec, ...] = (
         score=30,
         skill="summon_iron_golem",
         prereq_goals=("smelt_iron",),
+        prereq_items=("carved_pumpkin|pumpkin>=1",),
+        requires_prereq_items_to_plan=True,
         done_advancements=("minecraft:adventure/summon_iron_golem",),
         budget_s=300.0,
         max_fails_per_ep=3,
         stop_loss=True,
-        est_cost_s=180.0,
+        est_cost_s=110.0,
         stage="graduated",
         editable_files=_T2_OVERWORLD_EDITABLE,
     ),
@@ -1323,7 +1332,7 @@ GOALS: tuple[GoalSpec, ...] = (
         tier="T2",
         score=15,
         skill="read_chiseled_bookshelf",
-        prereq_goals=("prep_wood",),
+        prereq_goals=("prep_wood", "enter_the_nether"),
         done_advancements=("minecraft:adventure/read_power_of_chiseled_bookshelf",),
         budget_s=240.0,
         max_fails_per_ep=3,
@@ -2218,6 +2227,9 @@ def eval_item_expr(state: State, expr: str) -> tuple[bool, int, int, str]:
         gear_item = lhs.split(":", 1)[1].strip()
         cur = 1 if can_afford_gear(state, gear_item, assume_no_table=assume_no_tbl) else 0
         label = f"合成 {gear_item} 所需材料与工作台条件"
+    elif lhs == "@armor_trim_template":
+        cur = int(first_armor_trim_template(state) is not None)
+        label = "任意盔甲纹饰锻造模板"
     elif lhs == "@music_disc":
         inv = state.inventory or {}
         disc_names = {
@@ -2244,6 +2256,12 @@ def eval_item_expr(state: State, expr: str) -> tuple[bool, int, int, str]:
 
 def check_item_expr(state: State, expr: str) -> bool:
     return eval_item_expr(state, expr)[0]
+
+
+def goal_opportunity_available(goal: GoalSpec, state: State) -> bool:
+    return not goal.requires_prereq_items_to_plan or (
+        not state.inventory_dirty and all(check_item_expr(state, expr) for expr in goal.prereq_items)
+    )
 
 
 def is_goal_held_in_state(goal: GoalSpec, state: State) -> bool:
@@ -2557,34 +2575,43 @@ def resolve_active_goals(
     return tuple(g for g in ledger if g.stage in allowed)
 
 
+_QUICK_CRAFT_SKILLS = frozenset({"craft_gear", "craft_iron_gear", "craft_diamond_gear"})
+
+
+def craft_inputs_ready(goal: GoalSpec, state: State) -> bool:
+    return (goal.skill in _QUICK_CRAFT_SKILLS and bool(goal.prereq_items)
+            and not state.inventory_dirty
+            and all(check_item_expr(state, expr) for expr in goal.prereq_items))
+
+
 def effective_goal_cost(
     goal: GoalSpec,
     telemetry: Optional[Mapping[str, Mapping[str, Any]]] = None,
     *,
     state: Optional[State] = None,
 ) -> float:
-    """结合挂机实测成本（成功率与 P50 用时）或静态初值计算目标期望耗时成本。"""
+    """估算实测或静态成本；原料齐备时最多计 15 秒制作，不重算备料成本。"""
     # 持种时只计播种；历史遥测混入了找种子的用时。
     if (goal.id == "plant_seed" and state is not None and not state.inventory_dirty
             and any(state.count(seed) for seed in _EARLY_PLANT_SEEDS)):
         return 25.0
-    base = max(1.0, float(goal.est_cost_s))
-    if not telemetry:
-        return base
-    row = telemetry.get(goal.id)
-    if not isinstance(row, Mapping):
-        return base
-    episodes = int(row.get("episodes", 0) or 0)
-    hits = int(row.get("hits", 0) or 0)
-    hit_rate = float(row.get("hit_rate", 0.0) or 0.0)
-    p50_s = float(row.get("p50_elapsed_s", 0.0) or 0.0)
-    if episodes <= 0:
-        return base
-    if hits > 0 and p50_s > 0.0:
-        return max(1.0, p50_s / max(0.15, hit_rate))
-    if episodes >= 3 and hits == 0:
-        return base * 4.0
-    return base
+    funded = state is not None and craft_inputs_ready(goal, state)
+    estimate = goal.est_cost_s
+    if not funded and goal.est_cost_without_items_s is not None:
+        estimate = goal.est_cost_without_items_s
+    cost = max(1.0, estimate)
+    row = telemetry.get(goal.id) if telemetry else None
+    if isinstance(row, Mapping):
+        episodes = int(row.get("episodes", 0) or 0)
+        if episodes > 0:
+            hits = int(row.get("hits", 0) or 0)
+            p50_s = float(row.get("p50_elapsed_s", 0.0) or 0.0)
+            if hits > 0 and p50_s > 0.0:
+                hit_rate = float(row.get("hit_rate", 0.0) or 0.0)
+                cost = max(1.0, p50_s / max(0.15, hit_rate))
+            elif episodes >= 3 and hits == 0:
+                cost *= 4.0
+    return min(cost, 15.0) if funded else cost
 
 
 def is_goal_stopped_out(
@@ -2667,6 +2694,8 @@ def compute_goal_marginal_rois(
             if not is_root and is_prereq_satisfied(node, state, completed_advs, memo=resolved_memo):
                 return True
             if node.id in suspended_goals or is_goal_stopped_out(node, ep_goal_fails, ep_goal_elapsed):
+                return False
+            if not goal_opportunity_available(node, state):
                 return False
             for pid in node.prereq_goals:
                 parent = by_id.get(pid)
@@ -3000,6 +3029,8 @@ def rank_actionable_goals(
             if node.id in suspended_goals:
                 return False
             if is_goal_stopped_out(node, ep_goal_fails, ep_goal_elapsed):
+                return False
+            if not goal_opportunity_available(node, state):
                 return False
             for pid in node.prereq_goals:
                 parent = by_id.get(pid)

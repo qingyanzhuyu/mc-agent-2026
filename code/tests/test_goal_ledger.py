@@ -60,6 +60,7 @@ from mcagent.planner.objective import collect_objective_candidates
 from mcagent.runtime import Executor, State
 from mcagent.skills import REGISTRY, Skill, rec, register
 from mcagent.skills import base as skill_base
+from mcagent.skills.furnace_lease import lease_book_for
 from mcagent.skills.testing import CountingExecutor
 from mcagent.skills.world_memo import memo_for
 from tests.test_loop_soak import RichGridWorld
@@ -207,6 +208,82 @@ class RankingTelemetryStopLossAndLlmHintTests(unittest.TestCase):
                 else:
                     first_deep = ids.index("mine_diamond")
                     self.assertTrue(expected_iron_steps <= set(ids[:first_deep]), ids)
+
+    def test_campaign_crafts_the_full_loadout_before_optional_work(self):
+        for strategy, day in (("legacy", True), ("rule", True), ("rule", False)):
+            with self.subTest(strategy=strategy, day=day):
+                state = self._empty_state()
+                state.set_status({**state.st, "dimension": "overworld", "is_day": day,
+                                  "time_of_day": 6000 if day else 15000})
+                base_items = {"stone_pickaxe": 1, "stone_sword": 1, "crafting_table": 1,
+                              "furnace": 1, "oak_planks": 6, "coal": 2, "wheat_seeds": 1,
+                              "cooked_beef": 4}
+                planner = CampaignPlanner(strategy=strategy, min_verified="live")
+
+                def choose(p, **items):
+                    state.set_inventory({"items": [
+                        {"name": name, "count": count} for name, count in {**base_items, **items}.items()
+                    ]})
+                    skill = p.select(state, []).skill
+                    self.assertIsNotNone(skill)
+                    return skill
+
+                starter = CampaignPlanner(target_goal="smelt_iron", min_verified="live") if day else planner
+                skill = choose(starter)
+                self.assertEqual((skill.name, skill.args["count"]), ("smelt_iron", 10))
+                planner.record_skill_outcome(skill.name, ok=True, completed_advs=("minecraft:story/smelt_iron",))
+
+                for stock, expected in (
+                    ({"iron_ingot": 10}, ("craft_iron_gear", "iron_pickaxe")),
+                    ({"iron_ingot": 7, "iron_pickaxe": 1}, ("craft_iron_gear", "iron_boots")),
+                    ({"iron_ingot": 3, "iron_pickaxe": 1, "iron_boots": 1}, ("craft_iron_gear", "bucket")),
+                    ({"diamond": 4, "iron_pickaxe": 1, "iron_boots": 1, "bucket": 1},
+                     ("craft_diamond_gear", "diamond_boots")),
+                ):
+                    skill = choose(planner, **stock)
+                    self.assertEqual((skill.name, skill.args.get("item")), expected)
+                    planner.record_skill_outcome(skill.name, ok=True)
+
+    def test_healthy_night_planner_does_not_spend_the_first_ingot_on_a_shield(self):
+        state = self._empty_state()
+        state.set_status({**state.st, "dimension": "overworld", "is_day": False, "time_of_day": 15000})
+        state.set_inventory({"items": [
+            {"name": name, "count": count} for name, count in
+            {"iron_ingot": 1, "stone_pickaxe": 1, "oak_planks": 6, "crafting_table": 1}.items()
+        ]})
+        planner = CampaignPlanner(strategy="rule", min_verified="live")
+        # Isolate lease priority from the separate first-pickaxe spending reserve.
+        planner.rules.completed_advancements.add("minecraft:story/iron_tools")
+        book = lease_book_for(state)
+        with patch.object(book, "_clock", return_value=100.0) as clock:
+            book.register_lease((1, 64, 0), input_item="raw_iron", count=9, ready_at=190.0)
+            waiting = planner.select(state, []).skill
+            self.assertNotEqual(waiting.args.get("item") if waiting else None, "shield")
+            clock.return_value = 190.0
+            pickup = planner.select(state, []).skill
+            self.assertIsNotNone(pickup)
+            self.assertEqual(pickup.name, "smelt_iron")
+            self.assertTrue(pickup.args["collect_only"])
+
+    def test_opportunity_roots_require_a_trim_template_or_pumpkin(self):
+        state = self._empty_state()
+        trim, golem = "trim_with_any_armor_pattern", "summon_iron_golem"
+        ledger = tuple(GOAL_MAP[gid] for gid in ("smelt_iron", trim, golem))
+        smelted = ("minecraft:story/smelt_iron",)
+
+        def rank(completed=(), **items):
+            state.set_inventory({"items": [{"name": name, "count": count} for name, count in items.items()]})
+            return {step.root_goal.id: step.path_cost for step in rank_actionable_goals(
+                state, ledger, completed_advs=completed,
+            )}
+
+        for completed in ((), smelted):
+            ranked = rank(completed, netherite_upgrade_smithing_template=1, iron_boots=1, iron_block=4)
+            self.assertNotIn(trim, ranked)
+            self.assertNotIn(golem, ranked)
+        self.assertIn(trim, rank(**{"minecraft:coast_armor_trim_smithing_template": 1}, iron_boots=1))
+        for head in ("pumpkin", "carved_pumpkin"):
+            self.assertEqual(rank(smelted, **{head: 1}, iron_block=4, shears=1)[golem], 110)
 
     def test_diamond_chain_cost_includes_both_mining_and_armor(self):
         state = self._empty_state()

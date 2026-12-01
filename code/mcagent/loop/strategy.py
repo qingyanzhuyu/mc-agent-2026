@@ -568,7 +568,7 @@ class StrategyOrchestrator:
                 fired_trigger = trigger
 
         if (proactive := p.rules.choose_proactive_survival(state)) is not None:
-            p._last_selected_goal_id = None
+            p._last_selected_goal_id = p.rules._last_selected_goal_id
             return PlanDecision(
                 proactive.skill, proactive.source, proactive.reason, objective=self.current_objective,
                 objective_source=self.current_objective.source if self.current_objective else None,

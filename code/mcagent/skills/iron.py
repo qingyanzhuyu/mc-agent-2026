@@ -130,6 +130,11 @@ def has_ready_iron_lease(state: "State") -> bool:
     return _nearby_iron_lease(state, due_only=True) is not None
 
 
+def has_active_iron_lease(state: "State") -> bool:
+    """Whether a nearby iron lease is active, regardless of pickup readiness."""
+    return _nearby_iron_lease(state, due_only=False) is not None
+
+
 def _flooded_chunks_for(client: object, dim: str) -> set[tuple[int, int]]:
     by_dim = _FLOODED_CHUNKS.get(client)
     if by_dim is None:
@@ -457,7 +462,7 @@ class SmeltIron(Skill):
             return ""
         has_iron_input = state.count("raw_iron") >= 1 or state.count("raw_iron_block") >= 1
         dim = bare((state.st or {}).get("dimension") or "overworld").strip().lower() or "overworld"
-        if _nearby_iron_lease(state, due_only=False) is not None:
+        if has_active_iron_lease(state):
             return "铁锭异步熔炉租约尚未就绪或暂缓回收"
         if not has_iron_input and best_pickaxe(state) not in STONE_OR_BETTER_PICKS:
             return "背包无粗铁且缺石镐或更好的镐（木镐、金镐不能采铁）"
@@ -1464,8 +1469,9 @@ class SmeltIron(Skill):
                 raise Replan(f"熔炉 {pos} 已有活跃租约，停止装料")
             view = yield from _inspect_station(ex, state, target, station_kind=station_kind)
         # 每次只放当前批次原料，避免剩余燃烧时间提前吃掉下一批材料。
-        for fuel, fuel_count, batch in plan:
-            if self.args["async_lease"] and batch >= 2:
+        # 只给最后一批开异步租约，免得提前返回时后续粗铁仍留在背包。
+        for batch_index, (fuel, fuel_count, batch) in enumerate(plan, 1):
+            if self.args["async_lease"] and batch_index == len(plan) and batch >= 2:
                 if not window_section(view, "input") and window_amount(view, "output", "iron_ingot"):
                     # Do not charge older ingots against the new lease.
                     result = yield from _collect_station(

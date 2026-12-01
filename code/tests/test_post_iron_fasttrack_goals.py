@@ -51,12 +51,14 @@ class PostIronFastTrackTests(unittest.TestCase):
         world.assert_exhausted()
         return state
 
-    def test_surplus_ingot_crafts_shield_before_pickaxe_without_spending_its_reserve(self):
+    def test_funded_pickaxe_crafts_before_shield_and_leaves_the_surplus_ingot(self):
         planner = self.planner("iron_tools", "deflect_arrow")
         ingredients = {"iron_ingot": 1, "oak_planks": 6}
         world = self.world({**ingredients, "iron_ingot": 4, "raw_iron": 3, "coal": 1, "stick": 2})
+        state = self.craft(planner, world, "iron_pickaxe", {"iron_ingot": 3, "stick": 2})
+        self.assertEqual(state.count("iron_ingot"), 1)
         state = self.craft(planner, world, "shield", ingredients)
-        self.assertEqual(state.count("iron_ingot"), 3)
+        self.assertEqual(state.count("iron_ingot"), 0)
         self.assert_next_skill(planner, state, "deflect_skeleton_arrow")
 
     def test_resmelts_for_missing_gear_after_iron_advancement(self):
@@ -89,18 +91,21 @@ class PostIronFastTrackTests(unittest.TestCase):
         skill = self.assert_next_skill(planner, surplus, "craft_iron_gear")
         self.assertEqual(skill.args["item"], "bucket")
 
-    def test_either_bucket_makes_fishing_outrank_an_affordable_pickaxe(self):
+    def test_either_bucket_enables_fishing_after_the_funded_pickaxe(self):
         goal = GOAL_MAP["tactical_fishing"]
-        supplies = {"iron_ingot": 3, "stick": 2}
         for item in ("bucket", "water_bucket"):
             with self.subTest(item=item):
                 planner = self.planner("iron_tools", goal.id)
-                _, state = self.world({**supplies, item: 1}).session()
-                self.assert_next_skill(planner, state, "catch_aquatic_mob")
-                self.assertAlmostEqual(survival_readiness_multiplier(goal, goal, state, ()), 2.5)
-                step, = rank_actionable_goals(state, (goal,))
-                self.assertEqual(step.path_cost, 50.0)
-        _, state = self.world(supplies).session()
+                _, state = self.world({"iron_ingot": 3, "stick": 2, item: 1}).session()
+                craft = self.assert_next_skill(planner, state, "craft_iron_gear")
+                self.assertEqual(craft.args["item"], "iron_pickaxe")
+                for tools in ({}, {"iron_pickaxe": 1}):
+                    _, state = self.world({item: 1, **tools}).session()
+                    self.assert_next_skill(planner, state, "catch_aquatic_mob")
+                    self.assertAlmostEqual(survival_readiness_multiplier(goal, goal, state, ()), 2.5)
+                    step, = rank_actionable_goals(state, (goal,))
+                    self.assertEqual(step.path_cost, 50.0)
+        _, state = self.world({"iron_ingot": 3, "stick": 2}).session()
         self.assertAlmostEqual(survival_readiness_multiplier(goal, goal, state, ()), 1.0)
 
     def test_affordable_shield_readiness_without_iron_pickaxe(self):
