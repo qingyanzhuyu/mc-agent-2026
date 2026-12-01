@@ -745,6 +745,29 @@ class SmeltIron(Skill):
     }
     goal = "acq:iron_ingot"
     verified = "live"
+    furnace_scope = f"{goal}:furnace"
+    _furnace_phase = False
+
+    @staticmethod
+    def has_iron_input(state: "State") -> bool:
+        return state.count("raw_iron") >= 1 or state.count("raw_iron_block") >= 1
+
+    @classmethod
+    def has_furnace_work(cls, state: "State") -> bool:
+        return cls.has_iron_input(state) or has_active_iron_lease(state)
+
+    @classmethod
+    def failure_scope(cls, goal: str, state: "State") -> str:
+        return cls.furnace_scope if cls.has_furnace_work(state) else cls.goal
+
+    @property
+    def attempted_scope(self) -> str:
+        return self.furnace_scope if self._furnace_phase or self.args["collect_only"] else self.goal
+
+    @classmethod
+    def prospecting_cooling(cls) -> bool:
+        until = _COOLDOWN.get(cls.goal)
+        return until is not None and time.time() < until
 
     def step(self, ex: "Executor", state: "State") -> bool:
         if self._flow is None:
@@ -756,14 +779,16 @@ class SmeltIron(Skill):
             self._window_deferred = True
             raise
         except MiningToolUnavailable:
-            self._tool_failure = state, {item: state.count(item) for item in STONE_OR_BETTER_PICKS}
+            if self.attempted_scope == self.goal:
+                self._tool_failure = state, {item: state.count(item) for item in STONE_OR_BETTER_PICKS}
             raise
 
     def mark_failed(self, *, cooldown_s: Optional[float] = None) -> None:
         if getattr(self, "_window_deferred", False):
             return  # A per-furnace defer must not cool down other iron pickups.
         super().mark_failed(cooldown_s=cooldown_s)
-        # Each mark replaces the shared iron cooldown, including failures unrelated to tools.
+        if self.attempted_scope != self.goal:
+            return  # Furnace failures do not replace a pending pick-replacement wake.
         _TOOL_COOLDOWNS.clear()
         if (failed := getattr(self, "_tool_failure", None)) is not None:
             state, counts = failed
@@ -811,14 +836,15 @@ class SmeltIron(Skill):
 
     @classmethod
     def blocked(cls, state: "State") -> str:
-        if cls.waiting_for_pick_replacement(state):
-            return "等待补齐石镐或更好的镐"
+        waiting_for_pick = cls.waiting_for_pick_replacement(state)
         if has_ready_iron_lease(state):
             return ""
-        has_iron_input = state.count("raw_iron") >= 1 or state.count("raw_iron_block") >= 1
+        has_iron_input = cls.has_iron_input(state)
         dim = bare((state.st or {}).get("dimension") or "overworld").strip().lower() or "overworld"
         if has_active_iron_lease(state):
             return "铁锭异步熔炉租约尚未就绪或暂缓回收"
+        if not has_iron_input and waiting_for_pick:
+            return "等待补齐石镐或更好的镐"
         if not has_iron_input and best_pickaxe(state) not in STONE_OR_BETTER_PICKS:
             return "背包无粗铁且缺石镐或更好的镐（木镐、金镐不能采铁）"
         if dim == "overworld":
@@ -1685,24 +1711,13 @@ class SmeltIron(Skill):
                 previous_loss = None
 
     def _collect(self, ex: "Executor", state: "State") -> Iterator[dict]:
-        if state.count("raw_iron_block") >= 1:
-            yield from self._unpack_raw_iron_blocks(ex, state)
         status = state.refresh_status(ex.client, max_age_s=0)
         excluded = _session_excluded_for(ex.client, state)
-        if state.count("raw_iron") >= self.args["count"]:
-            return
         dim_col = bare((status or {}).get("dimension") or "overworld").strip().lower() or "overworld"
         raw_hp_col = (status or {}).get("health", 20.0)
         hp_col = float(raw_hp_col) if isinstance(raw_hp_col, (int, float)) and not isinstance(raw_hp_col, bool) and math.isfinite(raw_hp_col) else 20.0
         if dim_col == "overworld" and hp_col <= 8.0 and not has_equipped_armor(state) and state.count("shield") < 1:
-            if state.count("raw_iron") >= 1:
-                return
             raise Replan(f"低血量无甲无盾(hp={hp_col:.1f}<=8.0)，停止下洞继续采铁")
-        if state.count("raw_iron"):
-            # 已有部分粗铁：无石镐或紧邻 8 格内没有现成矿脉则立刻熔炼，有矿脉则先采完
-            if (best_pickaxe(state) not in STONE_OR_BETTER_PICKS
-                    or not self._ore_candidates(ex, state, radius=8, excluded=excluded, max_dy=4.0)):
-                return
         cur_col = (status.get("pos") or state.pos) if isinstance(status, dict) else state.pos
         route_failures = (
             sum(1 for p in excluded.points if math.hypot(p[0] - cur_col[0], p[2] - cur_col[2]) <= 32.0)
@@ -2108,6 +2123,7 @@ class SmeltIron(Skill):
             in_raw = window_amount(view, "input", "raw_iron")
             out_ingot = window_amount(view, "output", "iron_ingot")
             if in_raw > 0:
+                self._furnace_phase = True
                 if not (view.get("info") or {}).get("burning") and not window_section(view, "fuel"):
                     yield from self._prepare_fuel(ex, state, in_raw)
                     fuel, fuel_count, _ = self._fuel_plan(state, in_raw)[0]
@@ -2125,6 +2141,7 @@ class SmeltIron(Skill):
                     )
                 return
             if out_ingot > 0 and not window_section(view, "input"):
+                self._furnace_phase = True
                 yield from _collect_station(
                     ex, state, target, item="iron_ingot", view=view,
                     station_kind=block_name, inspect_after=False,
@@ -2139,10 +2156,15 @@ class SmeltIron(Skill):
     def run(self, ex: "Executor", state: "State") -> Iterator[dict]:
         self._phase_lease: FurnaceLease | None = None
         self._picked_up_bucket = False
+        self._furnace_phase = self.has_furnace_work(state)
         state.invalidate_inventory()
         state.refresh_inventory(ex.client)
+        self._furnace_phase = self.has_furnace_work(state)
         start_ingots = state.count("iron_ingot")
         if (ready := _nearby_iron_lease(state, due_only=True)) is not None:
+            self._furnace_phase = True
+            if self.prospecting_cooling():
+                card_hit("C-148", "探矿冷却中，领取到期铁锭租约")
             had_bucket = ready.returns_empty_bucket
             yield from collect_smelt_lease(ex, state, ready)
             self._phase_lease = ready
@@ -2150,7 +2172,7 @@ class SmeltIron(Skill):
             return
         if self.args["collect_only"]:
             raise Replan("附近没有到期的铁锭熔炉租约")
-        if (state.count("raw_iron") < 1 and state.count("raw_iron_block") < 1
+        if (not self.has_iron_input(state)
                 and not any(state.count(s) >= 1 for s in stations_for_item("raw_iron"))):
             yield from self._recover_placed_furnace(ex, state)
             if state.count("iron_ingot") - start_ingots >= self.args["count"]:
@@ -2161,7 +2183,14 @@ class SmeltIron(Skill):
                 return
             raise Replan(f"检查背包后：{reason}")
         remaining_goal = max(1, self.args["count"] - (state.count("iron_ingot") - start_ingots))
-        yield from self._collect(ex, state)
+        if self.has_iron_input(state):
+            if self.prospecting_cooling():
+                card_hit("C-148", "探矿冷却中，直接冶炼已有粗铁")
+            yield from self._unpack_raw_iron_blocks(ex, state)
+        else:
+            self._furnace_phase = False
+            yield from self._collect(ex, state)
+        self._furnace_phase = True
         count = min(remaining_goal, state.count("raw_iron"))
         # 有镐才顺路采煤，最多两块；没有则转用背包木材，不等待环境刷新。
         if (state.count("coal") + state.count("charcoal")) * 8 < count and best_pickaxe(state) in STONE_OR_BETTER_PICKS:

@@ -52,17 +52,21 @@ from mcagent.loop.goals import (
     DEFAULT_CAMPAIGN_STAGES,
     OFFICIAL_CAMPAIGN_STAGES,
     effective_goal_cost,
+    is_goal_stopped_out,
     rank_actionable_goals,
     resolve_active_goals,
 )
+from mcagent.planner import skill_choice
 from mcagent.planner.llm import LLMClient
 from mcagent.planner.objective import collect_objective_candidates
-from mcagent.runtime import Executor, State
+from mcagent.runtime import EnvBlocked, Executor, Replan, State
 from mcagent.skills import REGISTRY, Skill, rec, register
 from mcagent.skills import base as skill_base
 from mcagent.skills.furnace_lease import lease_book_for
+from mcagent.skills.iron import IRON_ORES, SmeltIron
 from mcagent.skills.testing import CountingExecutor
 from mcagent.skills.world_memo import memo_for
+from tests.test_iron import IronWorld, view
 from tests.test_loop_soak import RichGridWorld
 
 
@@ -517,6 +521,71 @@ class RankingTelemetryStopLossAndLlmHintTests(unittest.TestCase):
         )
         self.assertEqual(ranked_after, [])
 
+    def test_mainline_retries_after_backoff_and_repeated_hub_suspensions(self):
+        for gid in (
+            "prep_wood", "mine_stone", "upgrade_tools", "prep_furnace", "smelt_iron",
+            "iron_tools", "mine_diamond", "prep_diamond_pickaxe", "form_obsidian", "enter_the_nether",
+        ):
+            with self.subTest(goal=gid):
+                self.assertFalse(is_goal_stopped_out(GOAL_MAP[gid], {gid: 6}, {gid: 3600}))
+        side = GOAL_MAP["find_fortress"]
+        self.assertTrue(is_goal_stopped_out(side, {side.id: 2}))
+        self.assertTrue(is_goal_stopped_out(side, ep_goal_elapsed={side.id: side.budget_s}))
+
+        state = self._empty_state()
+        state.set_status({**state.st, "dimension": "overworld", "is_day": True})
+        state.set_inventory({"items": [{"name": "iron_pickaxe", "count": 1, "durability": [250, 250]}]})
+        goal = replace(GOAL_MAP["mine_diamond"], prereq_goals=())
+        with patch.dict(skill_base._COOLDOWN, clear=True), patch("time.time", return_value=1000.0) as now:
+            planner = RulePlanner(
+                ledger=(goal,), target_goal=goal.id, clock=lambda: now.return_value, hub_max_restarts=1,
+            )
+            for _ in range(6):
+                skill = planner.choose(state).skill
+                self.assertIsNotNone(skill)
+                self.assertEqual(skill.name, goal.skill)
+                skill.mark_failed()
+                planner.record_skill_outcome(skill.name, ok=False, elapsed_s=100.0)
+                self.assertTrue(planner.choose(state).cooldown_blocked)
+                now.return_value += skill.cooldown_s + 1
+            for _ in range(2):
+                planner.abandon_goal(goal.id, state=state)
+                pending = planner.choose(state)
+                self.assertIsNone(pending.skill)
+                self.assertFalse(pending.stop_episode)
+                now.return_value += 600
+                self.assertEqual(planner.choose(state).skill.name, goal.skill)
+
+    def test_prospecting_hub_suspension_wakes_for_ready_lease_without_clearing_prospecting_backoff(self):
+        state = self._empty_state()
+        state.set_inventory({"items": [{"name": "stone_pickaxe", "count": 1}]})
+        goal = replace(GOAL_MAP["smelt_iron"], prereq_goals=())
+        planner = RulePlanner(ledger=(goal,), target_goal=goal.id, clock=lambda: 0.0)
+        book = lease_book_for(state)
+        with patch.dict(skill_base._COOLDOWN, clear=True), patch("time.time", return_value=1000.0), \
+                patch.object(book, "_clock", return_value=0.0) as lease_clock:
+            SmeltIron().mark_failed()
+            planner.abandon_goal(goal.id, state=state)
+            book.register_lease((1, 64, 0), input_item="raw_iron", count=1, ready_at=60.0)
+            self.assertIsNone(planner.choose(state).skill)
+            lease_clock.return_value = 60.0
+            self.assertTrue(planner.choose(state).skill.args["collect_only"])
+            self.assertTrue(SmeltIron().is_cooling())
+
+    def test_skill_menu_and_selection_follow_iron_phase(self):
+        state = self._empty_state()
+        pick = {"name": "stone_pickaxe", "count": 1}
+        state.set_inventory({"items": [pick]})
+        registry = {"smelt_iron": SmeltIron}
+        choice = {"skill": "smelt_iron"}
+        with patch.dict(skill_base._COOLDOWN, clear=True), patch("time.time", return_value=1000.0):
+            SmeltIron().mark_failed()
+            self.assertFalse(skill_choice.has_ready_skill(state, registry))
+            self.assertFalse(skill_choice.validate_choice(choice, state, registry)[0])
+            state.set_inventory({"items": [pick, {"name": "raw_iron", "count": 1}, {"name": "coal", "count": 1}]})
+            self.assertTrue(skill_choice.has_ready_skill(state, registry))
+            self.assertTrue(skill_choice.validate_choice(choice, state, registry)[0])
+
     def test_campaign_planner_llm_injects_goal_hint_and_filters_stages_by_verified(self):
         cand_ledger = (
             replace(GOAL_MAP["prep_wood"], stage="graduated"),
@@ -575,10 +644,86 @@ class RankingTelemetryStopLossAndLlmHintTests(unittest.TestCase):
         self.assertIn("upgrade_tools", captured_prompts[0])
 
 
+class _IronLoopWorld(IronWorld):
+    def wait_ready(self, timeout=120):
+        return self.status()
+
+
 class SingleGoalLifecycleAndIncidentTests(unittest.TestCase):
     def setUp(self):
         skill_base._COOLDOWN.clear()
         reset_world_memo()
+
+    def test_prospect_failure_does_not_block_smelting_or_lease_pickup(self):
+        goal = replace(GOAL_MAP["smelt_iron"], prereq_goals=())
+        for from_lease, env_blocked in ((False, False), (True, False), (False, True)):
+            with self.subTest(from_lease=from_lease, env_blocked=env_blocked), \
+                    patch.dict(skill_base._COOLDOWN, clear=True):
+                world = _IronLoopWorld(views=[view(output=1), view()] if from_lease else
+                                       [view(), view(output=1), view()])
+                world.st["is_day"] = True
+                ex, state = world.session()
+                find = world.find_blocks
+
+                def fail_first_ore_scan(types=None, **kwargs):
+                    if not set(types or ()).intersection(IRON_ORES):
+                        return find(types=types, **kwargs)
+                    world.find_blocks = find
+                    world.blocks[(2, 64, 0)] = "iron_ore"
+                    if from_lease:
+                        pos = (1, 64, 0)
+                        world.blocks[pos] = "furnace"
+                        lease_book_for(state).register_lease(pos, input_item="raw_iron", count=1, ready_at=0.0)
+                    else:
+                        world.items["raw_iron"] = 1
+                        state.invalidate_inventory()
+                    if env_blocked:
+                        raise EnvBlocked(
+                            "矿点受阻", missing_predicate="test_ore_site",
+                            searched_volume="近场矿点", wake_on="chunk_moved",
+                        )
+                    raise Replan("断续探矿")
+
+                world.find_blocks = fail_first_ore_scan
+                planner = CampaignPlanner(ledger=(goal,), target_goal=goal.id)
+                loop = MainLoop(
+                    world, state, ex, planner, config=LoopConfig(
+                        max_steps=20, idle_sleep_s=0.0, enable_monitor=False, enable_roadside_scan=False,
+                        target_goal=goal.id, stop_on_goal=True,
+                    ), log=lambda *_: None,
+                )
+                with patch("time.time", return_value=1000.0):
+                    result = loop.run()
+                    if not env_blocked:
+                        self.assertTrue(SmeltIron().is_cooling())
+                        self.assertEqual(result.skills_replan, 1)
+                self.assertEqual(result.stop_reason, "goal_reached")
+                self.assertEqual(state.count("iron_ingot"), 1)
+                self.assertEqual(planner.rules.ep_goal_fails.get(goal.id, 0), 0)
+                self.assertFalse(any(
+                    op == "find_blocks" and set(args.get("types") or ()).intersection(IRON_ORES)
+                    for op, args in world.calls
+                ))
+
+    def test_furnace_failure_keeps_its_own_backoff(self):
+        goal = replace(GOAL_MAP["smelt_iron"], prereq_goals=())
+        world = _IronLoopWorld(items={"raw_iron": 1, "furnace": 1, "coal": 1})
+        world.st["is_day"] = True
+        ex, state = world.session()
+        planner = CampaignPlanner(ledger=(goal,), target_goal=goal.id)
+        loop = MainLoop(
+            world, state, ex, planner, config=LoopConfig(
+                max_steps=4, idle_sleep_s=0.0, enable_monitor=False, enable_roadside_scan=False,
+                target_goal=goal.id,
+            ), log=lambda *_: None,
+        )
+        with patch.object(world, "window_view", side_effect=Replan("熔炉无法打开")) as open_window, \
+                patch("time.time", return_value=1000.0):
+            result = loop.run()
+            self.assertFalse(SmeltIron().is_cooling())
+            self.assertTrue(planner.select(state, []).cooldown_blocked)
+        self.assertEqual(result.skills_replan, 1)
+        self.assertEqual(open_window.call_count, 1)
 
     def _make_island_blocks(self) -> dict:
         blocks = {(x, 63, 0): "grass_block" for x in range(-1, 10)}
