@@ -566,7 +566,7 @@ class StrategyTokenBlackHoleAndSpinTests(unittest.TestCase):
                 return []
             def make_relocate_skill(self, st):
                 return None
-            def abandon_goal(self, gid):
+            def abandon_goal(self, gid, *, state=None):
                 return False
 
         cfg = LoopConfig(max_seconds=0.0, idle_sleep_s=1.0, max_steps=0)

@@ -38,6 +38,12 @@ DEFAULT_CAMPAIGN_STAGES: tuple[str, ...] = ("candidate", "graduated", "live")
 OFFICIAL_CAMPAIGN_STAGES: tuple[str, ...] = ("graduated", "live")
 GOAL_TIERS: tuple[str, ...] = ("T0_PREP", "T1", "T2", "T3", "T4_PREP", "T4")
 
+# These dependencies may back off or relocate but must not be retired for the episode.
+CORE_MAINLINE_GOALS = frozenset({
+    "prep_wood", "mine_stone", "upgrade_tools", "prep_furnace", "smelt_iron",
+    "iron_tools", "mine_diamond", "prep_diamond_pickaxe", "form_obsidian", "enter_the_nether",
+})
+
 IRON_OR_BETTER_PICKS: frozenset[str] = frozenset({
     "iron_pickaxe", "diamond_pickaxe", "netherite_pickaxe",
 })
@@ -292,7 +298,6 @@ GOALS: tuple[GoalSpec, ...] = (
         done_items=("iron_ingot>=1",),
         must_hold_for_children=False,
         budget_s=270.0,
-        max_fails_per_ep=4,
         est_cost_s=180.0,
         stage="graduated",
         editable_files=("code/mcagent/skills/iron.py", "code/tests/test_iron.py"),
@@ -315,7 +320,6 @@ GOALS: tuple[GoalSpec, ...] = (
             *_stick_fallbacks(2),
         ),
         budget_s=150.0,
-        max_fails_per_ep=3,
         est_cost_s=15.0,
         est_cost_without_items_s=30.0,
         stage="graduated",
@@ -531,8 +535,6 @@ GOALS: tuple[GoalSpec, ...] = (
         done_items=("diamond>=1",),
         must_hold_for_children=False,
         budget_s=420.0,
-        max_fails_per_ep=4,
-        stop_loss=True,
         est_cost_s=260.0,
         stage="graduated",
         editable_files=("code/mcagent/skills/diamond.py", "code/mcagent/skills/diamond_site.py",
@@ -576,7 +578,6 @@ GOALS: tuple[GoalSpec, ...] = (
             *_stick_fallbacks(2),
         ),
         budget_s=120.0,
-        max_fails_per_ep=3,
         est_cost_s=25.0,
         stage="graduated",
         editable_files=("code/mcagent/skills/diamond.py", "code/mcagent/skills/diamond_site.py",
@@ -598,8 +599,6 @@ GOALS: tuple[GoalSpec, ...] = (
             ("bucket|water_bucket>=1", "craft_iron_gear", (("item", "bucket"),)),
         ),
         budget_s=240.0,
-        max_fails_per_ep=3,
-        stop_loss=True,
         est_cost_s=85.0,
         stage="graduated",
         editable_files=("code/mcagent/skills/nether.py", "code/mcagent/skills/nether_mining.py",
@@ -621,8 +620,6 @@ GOALS: tuple[GoalSpec, ...] = (
             ("flint_and_steel>=1", "craft_iron_gear", (("item", "flint_and_steel"),)),
         ),
         budget_s=240.0,
-        max_fails_per_ep=2,
-        stop_loss=True,
         est_cost_s=95.0,
         stage="graduated",
         editable_files=("code/mcagent/skills/nether.py", "code/mcagent/skills/nether_portal.py",
@@ -2123,10 +2120,10 @@ def _is_nether_or_end_goal(goal: GoalSpec) -> bool:
 
 
 def _tighten_nether_end_stop_loss(goals: tuple[GoalSpec, ...]) -> tuple[GoalSpec, ...]:
-    """兑现 docs/11 §八（A13 已确认 keepInventory=false）：下界与末地高风险目标止损预算收紧一半。"""
+    """兑现 docs/11 §八：下界与末地高风险支线收紧止损，核心通道豁免。"""
     out: list[GoalSpec] = []
     for g in goals:
-        if not _is_nether_or_end_goal(g):
+        if g.id in CORE_MAINLINE_GOALS or not _is_nether_or_end_goal(g):
             out.append(g)
             continue
         floor_s = 180.0 if g.tier in {"T2", "T3"} else 120.0
