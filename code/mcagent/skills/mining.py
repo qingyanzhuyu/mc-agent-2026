@@ -8,6 +8,8 @@ from collections.abc import Callable, Collection, Generator, Iterator, Mapping, 
 from time import monotonic
 from typing import Any
 
+from mcagent.cardhit import card_hit
+
 from ..client import ApiError
 from ..runtime import Executor, Replan, State
 from .base import failure, rec
@@ -378,11 +380,13 @@ def mine_step(ex: Executor, state: State, pos: Sequence[int], *,
                     or status.get("in_lava") or status.get("in_vehicle")
                 ))
 
-    def await_ground(status: dict) -> dict:
+    def await_ground(status: dict, *, started_at: float | None = None,
+                     stop: Callable[[dict], bool] | None = None) -> dict:
         # A range=1 move can return during the last block of the fall (API §4.1).
-        deadline = monotonic() + 0.3
+        deadline = (monotonic() if started_at is None else started_at) + 0.3
         for _ in range(3):
             if (status.get("on_ground") is not False or not dry_same_world(status)
+                    or (stop is not None and stop(status))
                     or monotonic() + 0.08 >= deadline):
                 break
             time.sleep(0.08)
@@ -544,6 +548,18 @@ def mine_step(ex: Executor, state: State, pos: Sequence[int], *,
 
     from .nav import NavRouteBlocked, move_segmented
 
+    epoch, hp, hurt_at = ex._preempt_epoch, current.get("health", 20), state.last_hurt_at
+
+    def landing_hazard(status: dict) -> str | None:
+        if ex._preempt_epoch != epoch or (state.safety_intent or {}).get("severity") == "urgent":
+            return "preempted"
+        if (not dry_same_world(status) or status.get("on_fire")
+                or status.get("ready") is not True or status.get("alive") is not True):
+            return "unsafe_status"
+        if state.last_hurt_at > hurt_at or status.get("health", 20) < hp:
+            return "hurt"
+        return None
+
     move_error = None
     try:
         # The column and its faces are checked. A wet landing must stop, not auto-route to shore.
@@ -551,19 +567,77 @@ def mine_step(ex: Executor, state: State, pos: Sequence[int], *,
     except NavRouteBlocked as err:
         move_error = err
         current = state.refresh_status(ex.client, max_age_s=0)
-    current = await_ground(current)
+    began = monotonic()
+    deadline = began + 0.8
+    airborne = current.get("on_ground") is False
+    # Only the feet band [y, y+1) of the verified column gets the longer wait.
+    # At y+1 the old one-shot recenter is still the recovery path.
+    in_band_on_receipt = cell_at(current) == landing
+
+    def stop_fast(status: dict) -> bool:
+        return (landing_hazard(status) is not None
+                or (in_band_on_receipt and cell_at(status) != landing))
+
+    current = await_ground(current, started_at=began, stop=stop_fast)
+    wait_reason = landing_hazard(current)
+    if wait_reason is None and airborne and in_band_on_receipt and monotonic() > deadline:
+        wait_reason = "deadline"
+    tail_polled = False
+    while (wait_reason is None and in_band_on_receipt and cell_at(current) == landing
+           and current.get("on_ground") is False):
+        remaining = deadline - monotonic()
+        if remaining < 0.08:
+            wait_reason = "deadline"
+            break
+        time.sleep(min(0.1, remaining))
+        if (wait_reason := landing_hazard(state.st)) is not None:
+            break
+        if monotonic() > deadline:
+            wait_reason = "deadline"
+            break
+        if not tail_polled:
+            card_hit("C-275", "短窗后在已核验目标脚格内继续确认落地")
+            tail_polled = True
+        current = state.refresh_status(ex.client, max_age_s=0)
+        wait_reason = landing_hazard(current)
+        if wait_reason is None and monotonic() > deadline:
+            wait_reason = "deadline"
+
+    wait_ms = round((monotonic() - began) * 1000)
+    landing_delay_ms = wait_ms
     message = "探矿阶梯未确认到达落脚点，停止下行"
-    if dry_same_world(current):
+    if wait_reason is None:
         column = _mine_column(ex, pos, force=True)
         check_column(current, column, "下阶后", cleared=True, stage="landed", expected=landing)
-        if not corrected and cell_at(current) == above_landing:
-            current = await_ground((yield from _recenter_stance(ex, state, dest, landing=True)))
-            if dry_same_world(current):
+        wait_reason = landing_hazard(state.st)
+        if (wait_reason is None and not corrected
+                and cell_at(current) == cell_at(state.st) == above_landing):
+            current = await_ground((yield from _recenter_stance(ex, state, dest, landing=True)),
+                                   stop=lambda status: landing_hazard(status) is not None)
+            wait_reason = landing_hazard(current)
+            landing_delay_ms = round((monotonic() - began) * 1000)
+            if wait_reason is None:
                 column = _mine_column(ex, pos, force=True)
                 check_column(current, column, "下阶回正后", cleared=True, stage="landed", expected=landing)
-    if not grounded_at(current, landing):
+                wait_reason = landing_hazard(state.st)
+    if wait_reason is None and grounded_at(current, landing) and not grounded_at(state.st, landing):
+        wait_reason = "landing_changed"
+    if wait_reason is not None or not grounded_at(current, landing):
+        cell = cell_at(current)
+        if wait_reason is None:
+            if cell is None or (cell[0], cell[2]) != (x, z):
+                wait_reason = "left_column"
+            elif cell[1] < y:
+                wait_reason = "below_target"
+            elif cell[1] > y:
+                wait_reason = "above_target"
+            else:
+                wait_reason = "not_grounded"
         detail = diagnostic("下阶后", landing, current, column[0])
-        raise Replan(f"{message}: {detail}" + (f"; {move_error}" if move_error else "")) from move_error
+        suffix = f"; {move_error}" if move_error else ""
+        raise Replan(f"{message}: {detail} wait_reason={wait_reason} wait_ms={wait_ms}{suffix}") from move_error
+    if airborne:
+        ex.log(f"[stair_landing_wait] expected={landing} wait_reason=landed landing_delay_ms={landing_delay_ms}")
     return dest, after_step(current) if after_step is not None else None
 
 

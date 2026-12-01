@@ -31,6 +31,31 @@ class DriftWorld(GridWorld):
         return super().move_to(*args, pos=pos, rng=rng, timeout=timeout, **kwargs)
 
 
+class LandingReplayWorld(DriftWorld):
+    """Replay post-receipt status changes without sleeping or simulating physics."""
+
+    def __init__(self, *frames):
+        super().__init__()
+        self.elapsed = 0.0
+        self.frames = iter(frames)
+        self.next_frame = next(self.frames, None)
+
+    def move_to(self, *args, pos, **kwargs):
+        super().move_to(*args, pos=pos, **kwargs)
+        self.st.update(pos=[1.49, 63.9, 0.5], on_ground=False)
+        return {"pos": self.st["pos"]}
+
+    def advance(self, seconds):
+        self.elapsed += seconds
+        while self.next_frame is not None and self.next_frame[0] <= self.elapsed:
+            _, update = self.next_frame
+            update(self)
+            self.next_frame = next(self.frames, None)
+
+    def land(self):
+        self.st.update(pos=[1.49, 63, 0.5], on_ground=True)
+
+
 class ReseatedWorld(ProspectingWorld):
     """G-819 seq 40438–40491: successful realign, then the old foot block reappears."""
 
@@ -163,6 +188,111 @@ class MineStepAndDryStartTests(unittest.TestCase):
         with patch("mcagent.skills.mining.time"), self.assertRaisesRegex(Replan, "未确认到达落脚点"):
             drive(mine_step(ex, state, (1, 63, 0), plug_caves=False), ex)
         self.assertEqual(len(world.moves), 2)
+
+    def replay_landing(self, world, landings, *, ex=None, state=None):
+        if ex is None:
+            ex, state = world.session()
+        with (patch("mcagent.skills.mining.monotonic", side_effect=lambda: world.elapsed),
+              patch("mcagent.skills.mining.time") as clock):
+            clock.sleep.side_effect = world.advance
+            return drive(mine_step(ex, state, (1, 63, 0), plug_caves=False, after_step=landings.append), ex)
+
+    def test_post_move_landing_after_old_window_completes_once(self):
+        # G-1042 seq 44829–44872, translated up to the fixture's Y=63.
+        world = LandingReplayWorld((0.22, lambda w: w.st.update(pos=[1.49, 63.5, 0.5])),
+                                   (0.66, LandingReplayWorld.land))
+        landings = []
+        self.replay_landing(world, landings)
+        self.assertEqual([(s["pos"], s["on_ground"]) for s in landings], [([1.49, 63, 0.5], True)])
+        self.assertEqual(len(world.moves), 1)
+        self.assertLessEqual(world.elapsed, 0.8)
+
+    def test_landing_deadline_includes_fast_wait_and_does_not_realign_target_cell(self):
+        for frames in ((), ((0.81, LandingReplayWorld.land),)):
+            with self.subTest(frames=frames):
+                world = LandingReplayWorld(*frames)
+                landings = []
+                ex, state = world.session()
+                with self.assertRaisesRegex(Replan, r"未确认到达落脚点.*wait_reason=deadline"):
+                    self.replay_landing(world, landings, ex=ex, state=state)
+                self.assertFalse(landings)
+                self.assertEqual(ex.acts, ["dig"] * 3 + ["move_to"])
+                self.assertLessEqual(world.elapsed, 0.8)
+
+    def test_status_completed_after_deadline_cannot_commit(self):
+        for start_wait, request_time in ((0.07, 0.80), (0.60, 0.25)):
+            with self.subTest(start_wait=start_wait):
+                world = LandingReplayWorld((0.81, LandingReplayWorld.land))
+                status = world.status
+
+                def slow_status():
+                    if start_wait <= world.elapsed <= 0.8:
+                        world.advance(request_time)
+                    return status()
+
+                world.status = slow_status
+                landings = []
+                with self.assertRaisesRegex(Replan, r"on_ground=True.*wait_reason=deadline"):
+                    self.replay_landing(world, landings)
+                self.assertFalse(landings)
+                self.assertEqual(len(world.moves), 1)
+
+    def test_landing_wait_stops_when_observed_column_or_safety_changes(self):
+        for reason, changes in (
+            ("left_column", {"pos": [2.01, 63.5, 0.5]}),
+            ("below_target", {"pos": [1.49, 62.9, 0.5]}),
+            ("unsafe_status", {"in_water": True, "on_ground": True}),
+            ("unsafe_status", {"ready": False}),
+            ("unsafe_status", {"alive": False}),
+            ("unsafe_status", {"server": "different"}),
+            ("hurt", {"health": 19, "on_ground": True}),
+        ):
+            with self.subTest(changes=changes):
+                landings = []
+                world = LandingReplayWorld((0.32, lambda w: w.st.update(changes)),
+                                           (0.66, LandingReplayWorld.land))
+                ex, state = world.session()
+                with self.assertRaisesRegex(Replan, rf"未确认到达落脚点.*wait_reason={reason}"):
+                    self.replay_landing(world, landings, ex=ex, state=state)
+                self.assertFalse(landings)
+                self.assertEqual(ex.acts, ["dig"] * 3 + ["move_to"])
+                self.assertLess(world.elapsed, 0.66)
+
+    def test_preemption_before_landing_does_not_commit_even_with_grounded_status(self):
+        def preempt_and_land(world):
+            ex.emergency("test preemption")
+            world.land()
+
+        world = LandingReplayWorld((0.32, preempt_and_land))
+        ex, state = world.session()
+        landings = []
+        with self.assertRaisesRegex(Replan, r"未确认到达落脚点.*wait_reason=preempted"):
+            self.replay_landing(world, landings, ex=ex, state=state)
+        self.assertFalse(landings)
+        self.assertEqual(ex.acts, ["dig"] * 3 + ["move_to"])
+
+    def test_late_landing_rechecks_side_fluid_before_callback(self):
+        def flood_and_land(world):
+            world.blocks[(1, 63, 1)] = "water"
+            world.land()
+
+        world = LandingReplayWorld((0.66, flood_and_land))
+        landings = []
+        with self.assertRaisesRegex(Replan, r"承重/净空变化.*fluid_free=False"):
+            self.replay_landing(world, landings)
+        self.assertFalse(landings)
+        self.assertEqual(len(world.moves), 1)
+
+    def test_cut_stance_keeps_short_wait_and_does_not_dig_while_airborne(self):
+        world = LandingReplayWorld()
+        world.drift[65] = {"pos": [1.49, 63.9, 0.5], "on_ground": False}
+        landings = []
+        ex, state = world.session()
+        with self.assertRaisesRegex(Replan, r"站位变化，停止挖掘"):
+            self.replay_landing(world, landings, ex=ex, state=state)
+        self.assertLessEqual(world.elapsed, 0.3)
+        self.assertEqual(ex.acts, ["dig"])
+        self.assertFalse(landings)
 
     def test_smelt_iron_starts_at_the_nearest_safe_bank_then_smelts(self):
         for bank, status in ((5, {}), (10, {"in_water": False})):
