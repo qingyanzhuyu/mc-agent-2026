@@ -72,7 +72,7 @@ class _DropRollbackIronWorld(GridWorld):
         if self.blocks.get(key) == "iron_ore":
             self.blocks.pop(key, None)
             self.drop_spawned = True
-            return {"ok": True, "dug": list(key)}
+            return {"dug": "iron_ore", "tool": "stone_pickaxe", "gained": {}}
         return {"ok": True}
 
     def get_entities(self, radius=16, types=None, **kwargs):

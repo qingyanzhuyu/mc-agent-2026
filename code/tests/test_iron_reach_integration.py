@@ -59,7 +59,8 @@ class _ReachIronWorld(GridWorld):
         result = super().dig(pos, collect=collect, stop_on=stop_on)
         name = result["dug"]
         if name in ("iron_ore", "deepslate_iron_ore", "coal_ore", "deepslate_coal_ore"):
-            self.items[name] -= 1
+            if collect:
+                self.items[name] -= 1
             drop = "raw_iron" if "iron" in name else "coal"
             self.items[drop] = self.items.get(drop, 0) + 1
         return result

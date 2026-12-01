@@ -15,6 +15,7 @@ from mcagent.cardhit import card_hit
 from ..client import ApiError
 from ..runtime import EnvBlocked, Replan, has_equipped_armor
 from .base import Param, Skill, _COOLDOWN, failure, rec
+from .batch_dig import FAST_DIG_REACH
 from .field import (
     DropPickupUnconfirmed, LocalMoveMiss, _fresh_block, _grounded, clear_placement_cover,
     collect_drops, is_placement_space, move_local, settle_local_status,
@@ -25,7 +26,7 @@ from .furnace_lease import (
     checked_smelting_station, collect_leased, lease_book_for, load_and_lease, smelt_seconds_per_item,
 )
 from .items import (
-    AIR, NAV_FAIL_CODES, PASSABLE_COVER, PLACEABLE_BLOCKS, STONE_OR_BETTER_PICKS,
+    AIR, NAV_FAIL_CODES, PASSABLE_COVER, PICKAXE_ORDER, PLACEABLE_BLOCKS, STONE_OR_BETTER_PICKS,
     bare, best_pickaxe, block_name,
 )
 from .mine_return import record_mine_trail
@@ -51,7 +52,7 @@ from .sightline import (
     eye_to_block_dist,
 )
 from .survival_food import inventory_food_restore
-from .voxel_cache import Cell, get_cached_blocks, has_batch_get_blocks, voxel_cache_for
+from .voxel_cache import Cell, get_cached_blocks, has_batch_get_blocks, track_local_mutation, voxel_cache_for
 from .windows import window_amount, window_section, window_view
 from .workstations import reclaim_field_station
 from .world_memo import memo_for
@@ -59,7 +60,8 @@ from .world_memo import memo_for
 if TYPE_CHECKING:
     from ..runtime import Executor, State
 
-IRON_ORES = ("iron_ore", "deepslate_iron_ore", "raw_iron_block")
+_IRON_VEIN_ORES = ("iron_ore", "deepslate_iron_ore")
+IRON_ORES = (*_IRON_VEIN_ORES, "raw_iron_block")
 WOODS = ("oak", "birch", "spruce", "jungle", "acacia", "dark_oak", "cherry", "mangrove", "pale_oak")
 _BLAST_INPUTS = frozenset({
     "raw_iron", "iron_ore", "deepslate_iron_ore",
@@ -91,6 +93,7 @@ _BASE_FUEL_NAMES = _PREFERRED_FUEL_NAMES + _RAW_LOG_FUEL_NAMES
 BASE_FUELS = tuple((name, _fuel_units(name)) for name in _BASE_FUEL_NAMES)
 RADIUS = 32
 MINING_REACH = DIG_EYE_REACH
+_ORE_BATCH_REACH = min(MINING_REACH, FAST_DIG_REACH)
 PROSPECT_STEPS = 6
 PROSPECT_RADIUS = 8
 PROSPECT_WIDE_STRIDE = 4
@@ -295,6 +298,49 @@ def _retry_surface_start(
 
 class _OreDropUncollected(Replan):
     """合规挖掘和局部拾取后，仍未确认预期掉落物入包。"""
+
+    def __init__(self, vein: Sequence[Cell], drop: str):
+        super().__init__(f"挖掘 {vein[0]} 后背包 {drop} 未确认增加")
+        self.vein = vein
+
+
+class _UnsafeOreBatch(Replan):
+    """A safety or world change invalidates the observed mining stance."""
+
+
+class _OreDigFailed(Replan):
+    def __init__(self, pos: list[int], err: Replan):
+        super().__init__(str(err))
+        self.pos = pos
+
+
+def _check_ore_context(ex: "Executor", state: "State", epoch: int, scope: tuple[str, int, int]) -> None:
+    if ex._preempt_epoch != epoch or (state.safety_intent or {}).get("severity") == "urgent":
+        raise _UnsafeOreBatch("采矿被安全层抢占")
+    if state.world_scope() != scope:
+        raise _UnsafeOreBatch("采矿期间死亡或维度变化")
+
+
+def _check_ore_receipt(result: dict) -> None:
+    if result.get("interrupted_by") or result.get("dimension_changed"):
+        raise _UnsafeOreBatch("采矿动作中断或切换维度")
+
+
+def _usable_ore_pick(item: dict | None) -> bool:
+    return (bool(item) and bare(item.get("name")) in STONE_OR_BETTER_PICKS
+            and (not (durability := item.get("durability")) or durability[0] > 0))
+
+
+def _batch_footing(status: dict) -> bool:
+    return status.get("on_ground") is True and not any(
+        status.get(flag) for flag in ("in_water", "submerged", "in_lava", "in_vehicle", "on_fire")
+    )
+
+
+def _ore_batch_reach(ex: "Executor", status: dict, cell: Cell, *, cache=None) -> bool:
+    # The local bridge uses standing eye height for its automatic approach even when sneaking.
+    return (eye_to_block_dist(status, cell, sneaking=False) <= _ORE_BATCH_REACH
+            and can_reach_block(ex, status, cell, reach=_ORE_BATCH_REACH, cache=cache))
 
 
 def _is_ore_preemption(err: Replan, code: str) -> bool:
@@ -760,23 +806,41 @@ class SmeltIron(Skill):
             if state.count("raw_iron") <= before:
                 raise Replan("拆解 raw_iron_block 后背包 raw_iron 未增加")
 
-    def _mine(self, ex: "Executor", state: "State", pos, ores, drop: str) -> Iterator[dict]:
+    def _mine(
+        self, ex: "Executor", state: "State", pos, ores, drop: str, *,
+        candidates: Sequence[Sequence[int]] = (), excluded: _OreExclusions | None = None,
+        max_blocks: int = 1,
+    ) -> Iterator[dict]:
+        epoch = ex._preempt_epoch
         status = state.refresh_status(ex.client, max_age_s=0)
+        scope = state.world_scope()
+        _check_ore_context(ex, state, epoch, scope)
         dimension = status.get("dimension")
         dim_name = str(dimension or "overworld")
         cur = status.get("pos") or state.pos
         stance = status if status.get("pos") is not None else cur
+        approach_start = cur
+        landed = cleared = False
         reach_mod = _reach_mod()
+
+        def clear_cover() -> Iterator[dict]:
+            nonlocal cleared
+            yield from prepare_mining_pick(ex, state)
+            _check_ore_context(ex, state, epoch, scope)
+            for step in reach_mod.clear_line_of_sight(ex, state, pos, max_clear=2, reach=API_DIG_EYE_REACH):
+                yield step
+                _check_ore_context(ex, state, epoch, scope)
+                result = step.get("result") or {}
+                _check_ore_receipt(result)
+                cleared |= bool(result.get("dug"))
+
         if not can_reach_block(ex, stance, pos, reach=MINING_REACH):
             if (reach_mod is not None
-                    and status.get("dimension") == dimension
                     and not under_feet(cur, pos)
                     and eye_to_block_dist(stance, pos) <= MINING_REACH):
-                yield from prepare_mining_pick(ex, state)
-                yield from reach_mod.clear_line_of_sight(
-                    ex, state, pos, max_clear=2, reach=API_DIG_EYE_REACH,
-                )
+                yield from clear_cover()
                 status = state.refresh_status(ex.client, max_age_s=0)
+                _check_ore_context(ex, state, epoch, scope)
                 cur = status.get("pos") or state.pos
                 stance = status if status.get("pos") is not None else cur
             if not can_reach_block(ex, stance, pos, reach=MINING_REACH):
@@ -785,31 +849,33 @@ class SmeltIron(Skill):
                 try:
                     status = yield from move_segmented(ex, state, pos, rng=rng)
                 except NavRouteBlocked as err:
+                    _check_ore_context(ex, state, epoch, scope)
                     # A preflight rejection has no failed action receipt.
                     if drop == "raw_iron" and err.__cause__ is not None:
                         raise _OreApproachFailed(err, cur[1]) from err
                     raise
+                _check_ore_context(ex, state, epoch, scope)
                 if (reach_mod is not None and hasattr(reach_mod, "settle_dry_landing")
                         and not status.get("on_ground")
                         and not status.get("in_water")
                         and not status.get("in_lava")):
                     status = reach_mod.settle_dry_landing(ex, state)
+                    landed = status.get("on_ground") is True
                 cur = status.get("pos") or state.pos
+                _check_ore_context(ex, state, epoch, scope)
                 stance = status if status.get("pos") is not None else cur
                 if (reach_mod is not None
                         and status.get("dimension") == dimension
                         and not under_feet(cur, pos)
                         and not can_reach_block(ex, stance, pos, reach=MINING_REACH)
                         and eye_to_block_dist(stance, pos) <= API_DIG_EYE_REACH):
-                    yield from prepare_mining_pick(ex, state)
-                    yield from reach_mod.clear_line_of_sight(
-                        ex, state, pos, max_clear=2, reach=API_DIG_EYE_REACH,
-                    )
+                    yield from clear_cover()
         status = state.refresh_status(ex.client, max_age_s=0)
+        _check_ore_context(ex, state, epoch, scope)
         cur = status.get("pos") or state.pos
         stance = status if status.get("pos") is not None else cur
         if status.get("dimension") != dimension:
-            raise Replan("移动到矿点期间维度变化，重新观察后再挖")
+            raise _UnsafeOreBatch("移动到矿点期间维度变化，重新观察后再挖")
         if under_feet(cur, pos):
             raise Replan(f"观察到 {drop} 矿 {pos} 已在脚下，停止挖掘以保留支撑")
         if not can_reach_block(ex, stance, pos, reach=API_DIG_EYE_REACH):
@@ -822,40 +888,189 @@ class SmeltIron(Skill):
                 category="coal_ore" if drop == "coal" else "iron_ore",
             )
             raise Replan(f"到达 {pos} 后 get_block 未确认目标矿 {ores}")
-        # move_to / clear_line_of_sight 可能触发服务端自动切换手持物品，开挖前无条件复核持镐
-        yield from prepare_mining_pick(ex, state)
-        status = state.refresh_status(ex.client, max_age_s=0)
-        cur = status.get("pos") or state.pos
-        stance = status if status.get("pos") is not None else cur
-        if under_feet(cur, pos):
-            raise Replan(f"装备后重新观察 {pos} 已在脚下，停止挖掘以保留支撑")
-        if (status.get("dimension") != dimension
-                or not can_reach_block(ex, stance, pos, reach=API_DIG_EYE_REACH)
-                or bare(ex.client.get_block(pos).get("name")) != block_type):
-            raise Replan(f"装备后矿点 {pos} 或站位已变化，重新观察后再挖")
+
+        seed = block_cell(pos)
+        vein = self._reachable_vein(ex, state, seed, block_type, status, candidates, max_blocks)
+        # Old observations may miss an exposed face after landing or cutting the cover.
+        if (len(vein) == 1 and max_blocks > 1 and (cleared or landed or cur != approach_start)
+                and block_type in _IRON_VEIN_ORES and _batch_footing(status)
+                and _ore_batch_reach(ex, status, seed)):
+            nearby = self._ore_candidates(ex, state, radius=5, in_reach_only=True, excluded=excluded, status=status)
+            vein = self._reachable_vein(ex, state, seed, block_type, status, nearby, max_blocks)
+        yield from self._dig_ore_batch(ex, state, vein, block_type, drop, status, epoch=epoch, scope=scope)
+
+    def _reachable_vein(
+        self, ex: "Executor", state: "State", seed: Cell, block_type: str, status: dict,
+        candidates: Sequence[Sequence[int]], max_blocks: int,
+    ) -> list[Cell]:
+        vein = [seed]
+        cur = status.get("pos")
+        if (max_blocks <= 1 or not cur or not _batch_footing(status) or block_type not in _IRON_VEIN_ORES
+                or under_feet(cur, seed) or not _ore_batch_reach(ex, status, seed)):
+            return vein
+        dim = str(status.get("dimension") or "overworld")
+        stance_cell = block_cell(cur)
+        vc = voxel_cache_for(state)
+        if vc.is_unreachable(self.name, seed, dimension=dim, stance_cell=stance_cell):
+            return vein
+
+        cells = tuple(map(block_cell, candidates))
+        seen = {seed}
+        los_cache = {}
+        # Breadth-first: rejected cells cannot connect a farther ore to the seed.
+        for x, y, z in vein:
+            for cell in cells:
+                if cell in seen or max(abs(cell[0] - x), abs(cell[1] - y), abs(cell[2] - z)) > 1:
+                    continue
+                seen.add(cell)
+                if (under_feet(cur, cell)
+                        or vc.is_unreachable(self.name, cell, dimension=dim, stance_cell=stance_cell)
+                        or not _ore_batch_reach(ex, status, cell, cache=los_cache)
+                        or block_name(ex, list(cell)) != block_type):
+                    continue
+                vein.append(cell)
+                if len(vein) == max_blocks:
+                    return vein
+        return vein
+
+    def _dig_ore_batch(
+        self, ex: "Executor", state: "State", vein: Sequence[Cell],
+        block_type: str, drop: str, status: dict, *, epoch: int, scope: tuple[str, int, int],
+    ) -> Iterator[dict]:
+        origin = status.get("pos")
+        dimension = status.get("dimension")
+        dim = str(dimension or "overworld")
         expected_drop = "raw_iron_block" if block_type == "raw_iron_block" else drop
-        before = state.count(expected_drop)
-        result = ex.dig(pos, collect=True)
-        yield rec("dig", result, pos=pos)
-        voxel_cache_for(state).invalidate(pos, dimension=dim_name)
-        memo_for(state).mark_depleted(
-            pos,
-            dimension=dim_name,
-            category=ore_category(block_type) or ("coal_ore" if drop == "coal" else "iron_ore"),
-        )
-        state.refresh_inventory(ex.client)
-        if result.get("warning"):
-            raise MiningToolUnavailable(f"挖掘 {pos} 后背包 {expected_drop} 未确认增加或工具告警：{result.get('warning', '')}")
-        if state.count(expected_drop) <= before and callable(getattr(ex.client, "get_entities", None)):
+        category = ore_category(block_type) or ("coal_ore" if drop == "coal" else "iron_ore")
+        memo = memo_for(state)
+        multi = len(vein) > 1
+        equipped = None
+
+        def check_context() -> None:
+            _check_ore_context(ex, state, epoch, scope)
+
+        def current_status(cell: Cell | None = None) -> dict:
+            check_context()
+            now = state.refresh_status(ex.client, max_age_s=0)
+            check_context()
+            cur = now.get("pos")
+            if (not origin or not cur or now.get("alive") is False or now.get("ready") is False
+                    or now.get("health", 20) <= 0 or now.get("dimension") != dimension):
+                raise _UnsafeOreBatch("批量挖矿期间角色未就绪、死亡或维度变化")
+            if cell is not None and (
+                block_cell(origin) != block_cell(cur) or math.dist(origin, cur) > 0.5
+                or under_feet(cur, cell) or (multi and not _batch_footing(now))
+            ):
+                raise _UnsafeOreBatch(f"批量挖矿期间站位变化或矿 {cell} 已在脚下")
+            return now
+
+        def held_pick(now: dict) -> dict | None:
+            if "held" in now:
+                return now["held"]  # Explicitly empty live hand overrides cached inventory.
+            inv = state.refresh_inventory(ex.client)
+            # Adapters missing both hand fields can only confirm from this batch's equip receipt.
+            fallback = equipped if equipped and state.count(bare(equipped.get("name"))) else None
+            return inv.get("held", fallback)
+
+        for index, cell in enumerate(vein):
+            now = current_status(cell)
+            if not _usable_ore_pick(held_pick(now)):
+                state.invalidate_inventory()
+                inv = state.refresh_inventory(ex.client)
+                if index:
+                    raise MiningToolUnavailable("批量挖矿期间未持有可用的石镐或更好的镐")
+                available = {bare(item.get("name")) for item in inv.get("items", ()) if _usable_ore_pick(item)}
+                pick = next((name for name in PICKAXE_ORDER if name in available), None)
+                if pick is None:
+                    raise MiningToolUnavailable("挖掘前检查背包缺可用的石镐或更好的镐")
+                current_status(cell)
+                try:
+                    result = ex.equip(pick, "hand")
+                except Replan as err:
+                    check_context()
+                    code, _ = failure(err)
+                    if _is_ore_preemption(err, code) or code == "dead":
+                        raise _UnsafeOreBatch(f"挖矿装备被中断：{err}") from err
+                    state.refresh_inventory(ex.client)
+                    raise MiningToolUnavailable(f"挖掘前装备 {pick} 未成功：{err}") from err
+                yield rec("equip", result, item=pick)
+                _check_ore_receipt(result)
+                equipped = result.get("held", {"name": result.get("equipped")})
+                now = current_status(cell)
+                if not _usable_ore_pick(held_pick(now)):
+                    state.refresh_inventory(ex.client)
+                    raise MiningToolUnavailable(f"挖掘前装备 {pick} 后未确认持有可用镐")
+            if index == 0:
+                state.refresh_inventory(ex.client)
+                before = state.count(expected_drop)
+
+            pos = list(cell)
+            reachable = (_ore_batch_reach(ex, now, cell) if multi
+                         else can_reach_block(ex, now, cell, reach=API_DIG_EYE_REACH))
+            if not reachable or bare(_fresh_block(ex, pos).get("name")) != block_type:
+                raise _UnsafeOreBatch(f"挖掘前矿点 {cell} 或视线已变化")
+            check_context()
+            collect = index == len(vein) - 1
             try:
-                yield from collect_drops(ex, state, expected_drop, count=1, radius=6, max_targets=2)
+                with track_local_mutation(ex, state, cell, dimension=dim):
+                    result = ex.dig(pos, collect=collect)
+            except Replan as err:
+                check_context()
+                code, _ = failure(err)
+                if _is_ore_preemption(err, code) or code == "dead":
+                    raise _UnsafeOreBatch(f"批量挖矿被中断：{err}") from err
+                if index:
+                    raise _OreDigFailed(pos, err) from err
+                raise
+            dug = bare(result.get("dug")) == block_type
+            if dug:
+                memo.mark_depleted(cell, dimension=dim, category=category)
+                if multi and index == 0:
+                    card_hit("C-163", "同站位铁矿批次首刀跳过服务端拾取")
+            yield rec("dig", result, pos=pos, collect=collect, vein_size=len(vein))
+            check_context()
+            _check_ore_receipt(result)
+            if result.get("warning"):
+                state.refresh_inventory(ex.client)
+                raise MiningToolUnavailable(f"挖掘 {pos} 后工具告警：{result['warning']}")
+            if not dug:
+                raise _UnsafeOreBatch(f"挖掘 {pos} 的回执未确认目标矿种")
+
+        # The final dig may move while collecting; only the world/safety context must still match.
+        current_status()
+        state.refresh_inventory(ex.client)
+        missing = len(vein) - (state.count(expected_drop) - before)
+        supplement = missing > 0 and callable(getattr(ex.client, "get_entities", None))
+        if supplement:
+            check_context()
+            if multi:
+                card_hit("C-163", "整批铁矿未收齐，限制补捡为一个掉落实体")
+            try:
+                for step in collect_drops(
+                    ex, state, expected_drop, count=min(missing, len(vein)), radius=6,
+                    max_targets=1 if multi else 2,
+                ):
+                    yield step
+                    _check_ore_receipt(step.get("result") or {})
+                    current_status()
             except (EnvBlocked, DropPickupUnconfirmed):
+                current_status()
                 # 掉落可能在扫描期间被吸入；空扫描不代表背包没变。
                 state.invalidate_inventory()
-                state.refresh_inventory(ex.client)
-        if state.count(expected_drop) <= before:
-            raise _OreDropUncollected(f"挖掘 {pos} 后背包 {expected_drop} 未确认增加")
+            except Replan as err:
+                code, _ = failure(err)
+                if _is_ore_preemption(err, code) or code == "dead":
+                    raise _UnsafeOreBatch(f"批量拾取被中断：{err}") from err
+                raise
+            state.refresh_inventory(ex.client)
+        gained = state.count(expected_drop) - before
+        if multi:
+            yield rec("ore_batch_summary", vein_size=len(vein), pickup_calls=int(supplement), raw_iron_gained=gained)
+            check_context()
+        if gained <= 0:
+            raise _OreDropUncollected(vein, expected_drop)
         if expected_drop == "raw_iron_block":
+            check_context()
             yield from self._unpack_raw_iron_blocks(ex, state)
 
     def _ore_candidates(
@@ -1329,9 +1544,12 @@ class SmeltIron(Skill):
             wake_on="cell_or_inventory_changed" if local_blocked else "chunk_moved",
         )
 
-    def _skip_uncollected_ore(self, ex, state, pos, previous_loss, candidates, excluded: _OreExclusions):
+    def _skip_uncollected_ore(self, ex, state, pos, vein, previous_loss, candidates, excluded: _OreExclusions):
         cell = tuple(pos)
-        excluded.points.add(cell)
+        excluded.points.update(vein)
+        if len(vein) > 1:
+            # The batch confirmed at least two adjacent digs, but none of their drops entered inventory.
+            previous_loss = vein[1]
         nearby = self._ore_candidates(ex, state, radius=8, excluded=excluded, max_dy=4.0)
         same_vein = previous_loss is not None and math.dist(previous_loss, cell) <= ORE_VEIN_RADIUS
         blocked = set()
@@ -1367,19 +1585,24 @@ class SmeltIron(Skill):
                 return
             vpos = nearby[0]
             try:
-                yield from self._mine(ex, state, vpos, IRON_ORES, "raw_iron")
-            except _OreDropUncollected:
+                yield from self._mine(
+                    ex, state, vpos, IRON_ORES, "raw_iron", candidates=nearby, excluded=excluded,
+                    max_blocks=vein_cap - state.count("raw_iron"),
+                )
+            except _OreDropUncollected as err:
                 same_vein, _ = yield from self._skip_uncollected_ore(
-                    ex, state, vpos, previous_loss, nearby, excluded,
+                    ex, state, vpos, err.vein, previous_loss, nearby, excluded,
                 )
                 if same_vein:
                     return
                 previous_loss = tuple(vpos)
+            except (_UnsafeOreBatch, MiningToolUnavailable):
+                raise
             except Replan as err:
                 code, _ = failure(err)
                 if code in ("dead", "not_ready") or _is_ore_preemption(err, code):
                     raise
-                excluded.points.add(tuple(vpos))
+                excluded.points.add(tuple(err.pos if isinstance(err, _OreDigFailed) else vpos))
                 state.refresh_inventory(ex.client)
                 if best_pickaxe(state) not in STONE_OR_BETTER_PICKS:
                     return
@@ -1437,10 +1660,13 @@ class SmeltIron(Skill):
                     return
             pos = candidates[0]
             try:
-                yield from self._mine(ex, state, pos, IRON_ORES, "raw_iron")
-            except _OreDropUncollected:
+                yield from self._mine(
+                    ex, state, pos, IRON_ORES, "raw_iron", candidates=candidates, excluded=excluded,
+                    max_blocks=self.args["count"] - state.count("raw_iron"),
+                )
+            except _OreDropUncollected as err:
                 same_vein, has_more = yield from self._skip_uncollected_ore(
-                    ex, state, pos, previous_loss, candidates, excluded,
+                    ex, state, pos, err.vein, previous_loss, candidates, excluded,
                 )
                 if not has_more and not (same_vein and any(tuple(p) not in excluded.points for p in candidates)):
                     if state.count("raw_iron"):
@@ -1448,11 +1674,15 @@ class SmeltIron(Skill):
                     raise
                 previous_loss = None if same_vein else tuple(pos)
                 continue
+            except (_UnsafeOreBatch, MiningToolUnavailable):
+                raise
             except Replan as err:
                 code, _ = failure(err)
                 # 安全层抢占不是不可达证据，也不能用 /stop 打断安全层的逃生动作。
                 if _is_ore_preemption(err, code):
                     raise
+                if isinstance(err, _OreDigFailed):
+                    pos = err.pos
                 if isinstance(err, _OreRouteUnconfirmed) or (isinstance(err, NavRouteBlocked) and err.__cause__ is None):
                     code = "arrival_unconfirmed"
                 elif code == "read_timeout":
