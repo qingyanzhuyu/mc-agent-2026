@@ -32,5 +32,14 @@ class CardHitTest(unittest.TestCase):
             cardhit.card_hit("C-1", "x")
 
 
+class MatchClockArgsTest(unittest.TestCase):
+    def test_segment_args_default_off(self):
+        from mcagent.loop.__main__ import build_parser
+        a = build_parser().parse_args([])
+        self.assertEqual((a.match_seconds, a.match_elapsed), (0.0, 0.0))
+        a = build_parser().parse_args(["--max-seconds", "1800", "--match-seconds", "28800", "--match-elapsed", "5400"])
+        self.assertEqual((a.max_seconds, a.match_seconds, a.match_elapsed), (1800.0, 28800.0, 5400.0))
+
+
 if __name__ == "__main__":
     unittest.main()

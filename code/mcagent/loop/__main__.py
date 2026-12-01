@@ -115,6 +115,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--min-verified", choices=("offline", "live"), default=None, help="允许选用的最低技能验证等级")
     p.add_argument("--max-steps", type=int, default=0, help="最大动作步数（0=不限）")
     p.add_argument("--max-seconds", type=float, default=0.0, help="最大运行秒数（0=不限，正式赛可设 28800）")
+    p.add_argument("--match-seconds", type=float, default=0.0, help="告诉战略层整局多长（默认同 --max-seconds）；挂机分段续跑时设 28800")
+    p.add_argument("--match-elapsed", type=float, default=0.0, help="本次启动前这个号已经打了多少秒（挂机分段续跑用，战略层据此算剩余时间）")
     p.add_argument("--max-deaths", type=int, default=0, help="最大自愈重生次数（0=不限）")
     p.add_argument("--stop-on-death", action="store_true",
                    help="检测到真实死亡时记录死亡上下文并立即干净退出（配合 --disconnect-on-exit 立即释放连接）")
@@ -336,8 +338,10 @@ def main(argv: list[str] | None = None) -> int:
         telemetry=telemetry,
         review_interval_s=args.strategy_review_s,
         require_iron=True if args.require_iron else None,
-        max_seconds=args.max_seconds,
+        max_seconds=args.match_seconds or args.max_seconds,
     )
+    if args.match_elapsed > 0:  # 分段续跑：战略层的"已进行时间"接着上一段算
+        planner._started_mono -= float(args.match_elapsed)
     cooldown_cap = float(args.failure_cooldown_cap) if (args.failure_cooldown_cap and args.failure_cooldown_cap > 0) else None
     loop_cfg = LoopConfig(
         mode=args.mode,
