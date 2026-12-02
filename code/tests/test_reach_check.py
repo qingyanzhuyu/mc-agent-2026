@@ -9,6 +9,7 @@ from mcagent.skills import nav
 from mcagent.skills.base import failure, rec
 from mcagent.skills.mine_return import record_mine_trail
 from mcagent.skills.reach_check import known_stair_route, move_or_fallback, reach_hint
+from mcagent.skills.scripted_world import ScriptedWorld
 from mcagent.skills.testing import GridWorld, drive
 from mcagent.skills.world_memo import memo_for
 
@@ -310,6 +311,77 @@ class ReachCheckTests(unittest.TestCase):
         self.assertEqual([m["pos"] for name, m in world.calls if name == "move_to"],
                          [[2.5, 64, 0.5], [3.5, 65, 0.5]])
 
+    def _control_to(self, *pos):
+        def reply(world, **_):
+            world.st["pos"] = list(pos)
+            return {"pos": list(pos)}
+        return reply
+
+    def test_ascent_clears_soft_obstacles_and_finishes_at_target_height(self):
+        world = ScriptedWorld(blocks={
+            (0, 63, 0): "stone", (1, 64, 0): "stone", (2, 64, 0): "stone",
+            (2, 65, 0): "stone", (3, 65, 0): "stone", (4, 65, 0): "stone",
+            (0, 66, 0): "mangrove_leaves", (1, 65, 0): "mangrove_leaves", (1, 66, 0): "vine",
+        })
+        world.queue("move_to", ApiError("path_not_found", "无法寻路到高处"))
+        world.queue("control", self._control_to(1.5, 65, 0.5), {"released": True},
+                    self._control_to(2.5, 66, 0.5), {"released": True},
+                    self._control_to(3.5, 66, 0.5), {"released": True})
+        ex, state = world.session()
+
+        result, events = self._approach(ex, state, (3.5, 66, 0.5), allow_edits=True)
+
+        world.assert_exhausted()
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["pos"], [3.5, 66, 0.5])
+        self.assertEqual(events[-1], ("ascend", True, "arrived"))
+        self.assertEqual([p["pos"] for name, p in world.calls if name == "dig"],
+                         [[0, 66, 0], [1, 65, 0], [1, 66, 0]])
+        self.assertEqual([name for name, _ in world.calls if name in ("dig", "control")][:4],
+                         ["dig", "dig", "dig", "control"])
+        self.assertEqual([c.get("jump", False) for name, c in world.calls if name == "control" and c.get("forward")],
+                         [True, True, False])
+
+    def test_ascent_does_not_cut_without_permission_or_under_unsafe_roof(self):
+        for guard in ("edits_disabled", "spawn", "gravel"):
+            with self.subTest(guard=guard):
+                world = ScriptedWorld(blocks={
+                    (0, 63, 0): "stone", (1, 64, 0): "stone",
+                    (1, 65, 0): "mangrove_leaves", (1, 66, 0): "vine",
+                })
+                world.queue("move_to", ApiError("path_not_found", "无法寻路到高处"))
+                if guard == "gravel":
+                    world.blocks[1, 67, 0] = "gravel"
+                ex, state = world.session()
+                if guard == "spawn":
+                    memo_for(state).set_spawn(state.pos)
+
+                result, _ = self._approach(ex, state, (2.5, 66, 0.5), allow_edits=guard != "edits_disabled")
+
+                self.assertFalse(result["ok"], result)
+                self.assertNotIn("dig", ex.acts)
+                self.assertNotIn("control", ex.acts)
+
+    def test_ascent_tries_another_natural_stair_after_a_failed_jump(self):
+        world = ScriptedWorld(blocks={
+            (0, 63, 0): "stone", (0, 64, 1): "stone", (0, 64, 2): "stone",
+            (1, 64, 0): "stone", (2, 64, 0): "stone",
+            (1, 65, 1): "stone", (1, 65, 2): "stone",
+        })
+        world.queue("move_to", ApiError("path_not_found", "无法寻路到高处"))
+        world.queue("control", {"pos": [0.5, 64, 0.5]}, {"released": True},
+                    self._control_to(1.5, 65, 0.5), {"released": True},
+                    self._control_to(1.5, 66, 1.5), {"released": True})
+        ex, state = world.session()
+
+        result, events = self._approach(ex, state, (1.5, 66, 1.5), allow_edits=False)
+
+        world.assert_exhausted()
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(events[-1], ("ascend", True, "arrived"))
+        turns = [abs(c["yaw"]) for name, c in world.calls if name == "control" and c.get("jump")]
+        self.assertEqual(turns, [math.pi, math.pi / 2, math.pi])
+
     def test_shallow_descent_after_failed_move_walks_supported_detour_before_mining(self):
         for drop in (2, 3):
             with self.subTest(drop=drop):
@@ -350,10 +422,51 @@ class ReachCheckTests(unittest.TestCase):
         self.assertLess(first[1], target[1])
         self.assertEqual(state.pos, list(target))
 
+    def test_climb_approach_without_segment_waypoint_uses_short_step_before_ascending(self):
+        blocks = {(x, y, 0): "stone" for x in range(1, 9) for y in range(63, 63 + x)}
+        blocks[0, 63, 0] = "stone"
+        world = ScriptedWorld(blocks=blocks)
+        world.queue("control", self._control_to(1.5, 64, 0.5), {"released": True})
+        for x in range(2, 8):
+            world.queue("control", self._control_to(x + 0.5, 63 + x, 0.5), {"released": True})
+        ex, state = world.session()
+
+        def no_waypoint(*args, grade, **kwargs):
+            self.assertEqual(grade, (-3, 2))
+            yield from ()
+            raise nav.NoObservedWaypoint("分段无路点")
+
+        with patch.object(nav, "move_segmented", side_effect=no_waypoint):
+            result, events = self._approach(ex, state, (7.5, 70, 0.5), allow_edits=False)
+
+        world.assert_exhausted()
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(events[-2:], [("climb_approach", True, "climb_range"), ("ascend", True, "arrived")])
+        self.assertEqual(result["pos"], [7.5, 70, 0.5])
+        self.assertEqual([c.get("jump", False) for name, c in world.calls if name == "control" and c.get("forward")],
+                         [False, True, True, True, True, True, True])
+
+    def test_climb_approach_can_ascend_inside_wider_range_without_a_short_waypoint(self):
+        blocks = {(x, y, 0): "stone" for x in range(7) for y in range(63, 64 + x)}
+        blocks[7, 69, 0] = "stone"
+        world = ScriptedWorld(blocks=blocks)
+        for x in range(1, 7):
+            world.queue("control", self._control_to(x + 0.5, 64 + x, 0.5), {"released": True})
+        world.queue("control", self._control_to(7.5, 70, 0.5), {"released": True})
+        ex, state = world.session()
+        with (patch.object(nav, "move_segmented", side_effect=nav.NoObservedWaypoint("分段无路点")),
+              patch.object(nav, "_stand_waypoint", return_value=None)):
+            result, events = self._approach(ex, state, (7.5, 70, 0.5), allow_edits=False)
+
+        world.assert_exhausted()
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(events[-2:], [("climb_approach", False, "分段无路点"), ("ascend", True, "arrived")])
+        self.assertEqual(result["pos"], [7.5, 70, 0.5])
+
     def test_far_climb_does_not_move_without_an_observed_approach_stance(self):
         ex, state = GridWorld(blocks={(0, 63, 0): "stone"}).session()
         with patch("mcagent.skills.reach_check.nav_control.available", return_value=True):
-            result, events = self._approach(ex, state, (7.5, 67, 0.5))
+            result, events = self._approach(ex, state, (8.5, 67, 0.5))
 
         self.assertFalse(result["ok"], result)
         self.assertEqual(ex.acts, [])
