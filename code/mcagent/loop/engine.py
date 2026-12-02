@@ -39,7 +39,8 @@ from ..skills.ore_ledger import ores_for_dimension, record_ore_observations
 from ..skills.shelter_work import clear_shelter_mining_safety_pause
 from ..skills.sightline import block_cell
 from ..skills.world_memo import (
-    BIOME_BLOCK_FINGERPRINTS, SIGN_BLOCKS, entity_landmark_tags, memo_for, structure_fingerprints_for,
+    BIOME_BLOCK_FINGERPRINTS, PALE_GARDEN_DENSE_FINGERPRINTS, SIGN_BLOCKS,
+    entity_landmark_tags, memo_for, structure_fingerprints_for,
 )
 from .auditor import SoakObserver
 from .goals import GOAL_MAP, GoalSpec, is_goal_achieved, normalize_goal_ids
@@ -89,6 +90,7 @@ _SPAWN_STALL_CONNECT_AFTER_S = 20.0
 _SPAWN_STALL_DEADLINE_S = 35.0
 _CHUNK_LOADING_CODES = frozenset({"not_loaded", "not_ready", "not_connected"})
 _RADAR_CELL_SIZE = 32
+_RadarCell = tuple[str, int, int, int]  # Dimension, X/Y/Z grids; the exploration map stays 2D.
 
 
 @dataclass
@@ -103,7 +105,7 @@ class _PendingSessionRecovery:
 _RADAR_SECONDARY_STRUCTURES = frozenset({
     "powder_snow", "lush_caves", "swamp", "mangrove_swamp", "cold_biome", "amethyst_geode",
 })
-_RADAR_BIOME_TAGS = _RADAR_SECONDARY_STRUCTURES | frozenset(BIOME_BLOCK_FINGERPRINTS)
+_RADAR_BIOME_TAGS = _RADAR_SECONDARY_STRUCTURES | frozenset(BIOME_BLOCK_FINGERPRINTS) | {"pale_garden"}
 
 # 沿途低频增量扫描：高价值机会实体白名单
 _ROADSIDE_OPPORTUNITY_ENTITIES: tuple[str, ...] = (
@@ -144,10 +146,10 @@ def _roadside_structure_blocks(dimension: str) -> tuple[dict[str, tuple[str, ...
     secondary: dict[str, tuple[str, ...]] = {}
     ores = set(ores_for_dimension(dimension))
     for tag, names in structure_fingerprints_for(dimension).items():
-        lane = secondary if tag in _RADAR_SECONDARY_STRUCTURES else rare
         for name in names:
             if name not in ores:
                 block = _NON_BLOCK_ROADSIDE_NAMES.get(name, name)
+                lane = secondary if tag in _RADAR_SECONDARY_STRUCTURES or block in PALE_GARDEN_DENSE_FINGERPRINTS else rare
                 lane[block] = (*lane.get(block, ()), tag)
     if overworld:
         for tag, names in BIOME_BLOCK_FINGERPRINTS.items():
@@ -224,12 +226,13 @@ class MainLoop:
             str(self.state.st.get("dimension") or "overworld") if self.state.st else None
         )
         self._radar_pending: Future | None = None
-        self._radar_scanned: tuple[set[tuple[str, int, int]], set[tuple[str, int, int]]] = (set(), set())
+        self._radar_scanned: tuple[set[_RadarCell], set[_RadarCell]] = (set(), set())
         self._radar_scope: tuple[str, int, int] | None = None
         self._radar_pos: tuple[float, float, float] | None = None
         self._radar_dist = 0.0
+        self._radar_layer = 0
         self._radar_needs_panorama = True
-        self._radar_retry: tuple[tuple[str, int, int], float] | None = None
+        self._radar_retry: tuple[_RadarCell, float] | None = None
         self._unreleased_busy_streak: int = 0
         self._relog_after = -math.inf
         self._relog_chunk_after: dict[tuple[str, int, int], float] = {}
@@ -542,7 +545,7 @@ class MainLoop:
         return None
 
     def _maybe_radar_scan(self, *, idle: bool = False) -> None:
-        """Asynchronous, single-flight panorama; never wait for it on the action/safety path."""
+        """Single-flight §3.3 panorama per 32-block XYZ cell; never wait on the action/safety path."""
         if not self.config.enable_roadside_scan:
             return
         find_blocks = getattr(self.client, "find_blocks", None)
@@ -557,15 +560,18 @@ class MainLoop:
         if pos is None:
             return
 
+        gy = math.floor(pos[1] / _RADAR_CELL_SIZE)
         if scope != self._radar_scope:
             self._radar_scope = scope
             self._radar_pos = None
             self._radar_dist = 0.0
+            self._radar_layer = gy
             self._radar_needs_panorama = True
         prev, self._radar_pos = self._radar_pos, pos
         displacement = math.hypot(pos[0] - prev[0], pos[2] - prev[2]) if prev is not None else 0.0
         self._radar_dist += displacement
         moved = self._radar_dist >= _RADAR_CELL_SIZE
+        changed_layer = gy != self._radar_layer
         memo = memo_for(self.state)
 
         if (pending := self._radar_pending) is not None and pending.done():
@@ -586,16 +592,16 @@ class MainLoop:
 
         if self.state.safety_intent or self.state.active_escape_intent:
             return
-        if st.get("on_ground") is False and not (moved and st.get("in_water")):
+        if st.get("on_ground") is False and not ((moved or changed_layer) and st.get("in_water")):
             return
         gx, gz = memo.mark_grid_visited(pos, dimension=dim)
-        cell = (dim, gx, gz)
+        cell = (dim, gx, gy, gz)
         panorama = self._radar_needs_panorama
         lanes = _roadside_structure_blocks(dim)
         if all(not tags or cell in scanned for tags, scanned in zip(lanes, self._radar_scanned)):
             self._radar_needs_panorama = False
             return
-        if self._radar_pending is not None or not (panorama or moved or (idle and displacement == 0)):
+        if self._radar_pending is not None or not (panorama or moved or changed_layer or (idle and displacement == 0)):
             return
         now = self._clock()
         if self._radar_retry is not None and self._radar_retry[0] == cell and now < self._radar_retry[1]:
@@ -622,6 +628,10 @@ class MainLoop:
             routes.append((lane, tags))
         if not routes:
             return
+        # Anchor to the last dispatch, not the last observation: landing or a pending scan can defer this one.
+        self._radar_layer = gy
+        if changed_layer:
+            card_hit("C-332", "切换 Y 层后启动未扫网格的 128 格雷达")
         future = self._radar_pending = Future()
 
         def scan() -> None:

@@ -128,6 +128,14 @@ class WorldMemoModuleContractTests(unittest.TestCase):
         workstations = ["blast_furnace", "smoker", "smithing_table", "grindstone"]
         self.assertEqual(structure_tags_for(workstations), {"village": workstations})
 
+    def test_waxed_oxidized_copper_bulb_is_trial_chamber_evidence(self):
+        bulb = "waxed_oxidized_copper_bulb"
+        self.assertEqual(structure_tags_for([f"minecraft:{bulb}"], dimension="overworld"), {"trial_chambers": [bulb]})
+        self.assertEqual(structure_tags_for([bulb], dimension="the_nether"), {})
+        memo = WorldResourceMemo()
+        memo.ingest_find_blocks({"blocks": [{"name": f"minecraft:{bulb}", "pos": [20, -30, 20]}]})
+        self.assertEqual(memo.landmarks("trial_chambers"), [(20, -30, 20)])
+
     def test_dimensions_filter_both_matching_and_ingestion(self):
         blocks = ["bell", "dried_ghast", "nether_bricks", "purpur_block", "gold_block"]
         for dimension, expected in (

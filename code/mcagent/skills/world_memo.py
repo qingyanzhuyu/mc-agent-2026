@@ -68,12 +68,14 @@ CATEGORY_BLOCKS: dict[str, tuple[str, ...]] = {
         *BED_BLOCKS,
     ),
 }
+PALE_GARDEN_DENSE_FINGERPRINTS = ("pale_oak_log", "pale_moss_block")
+_TRIAL_CHAMBER_COPPER_BULB = "waxed_oxidized_copper_bulb"
 STRUCTURE_FINGERPRINTS: dict[str, tuple[str, ...]] = {
     "village": ("hay_block", "bell", "composter", "lectern", "blast_furnace", "smoker", "smithing_table", "grindstone"),
     "stronghold": ("end_portal_frame", "infested_stone_bricks"),
     "ruined_portal": ("crying_obsidian", "gold_block"),
     "bee_nest": ("bee_nest",),
-    "trial_chambers": ("trial_spawner", "vault"),
+    "trial_chambers": ("trial_spawner", "vault", _TRIAL_CHAMBER_COPPER_BULB),
     "deep_dark": ("sculk_catalyst", "sculk_shrieker"),
     "archaeology": ("suspicious_sand", "suspicious_gravel"),
     "powder_snow": ("powder_snow",),
@@ -82,7 +84,7 @@ STRUCTURE_FINGERPRINTS: dict[str, tuple[str, ...]] = {
     "end_city": ("purpur_block", "purpur_pillar", "end_stone_bricks"),
     "lush_caves": ("moss_block", "azalea", "flowering_azalea", "glow_berries", "cave_vines", "spore_blossom"),
     "amethyst_geode": ("amethyst_block", "budding_amethyst", "calcite"),
-    "pale_garden": ("pale_oak_log", "pale_moss_block", "creaking_heart"),
+    "pale_garden": (*PALE_GARDEN_DENSE_FINGERPRINTS, "creaking_heart"),
     "pillager_outpost": ("white_banner", "white_wall_banner"),
     "dried_ghast": ("dried_ghast",),
     "swamp": ("lily_pad", "blue_orchid"),
@@ -1643,6 +1645,11 @@ class WorldResourceMemo:
                                 meta["radar"] = True
                             if self._record_landmark_locked(tag, cell, dim, meta) and discoveries is not None:
                                 discoveries.add(tag)
+                                if radar_tags is not None:
+                                    if bname == _TRIAL_CHAMBER_COPPER_BULB:
+                                        card_hit("C-332", "稀有雷达由涂蜡氧化铜灯登记试炼密室")
+                                    elif bname in PALE_GARDEN_DENSE_FINGERPRINTS:
+                                        card_hit("C-332", "次级雷达由苍白橡木或苔藓登记苍白之园")
                 if targets:
                     self._entries.pop((dim, _FALLBACK_CAT, cell), None)
                     ingested += 1

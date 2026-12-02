@@ -451,7 +451,7 @@ class RoadsideIncrementalScanTests(unittest.TestCase):
         with self.assertRaises(ApiError):
             loop3._maybe_roadside_scan()
 
-    def test_panorama_reserves_rare_slots_despite_dense_ores_birch_and_geodes(self):
+    def test_panorama_reserves_rare_slots_despite_dense_blocks(self):
         clock = _FakeClock()
         world = _MockRoadsideWorld(clock=clock, blocks_resp={"blocks": [
             *({"name": ("coal_ore", "iron_ore")[i % 2], "pos": [12 + i % 8, 64, 11 + i // 8]}
@@ -463,6 +463,10 @@ class RoadsideIncrementalScanTests(unittest.TestCase):
         world.blocks_resp["blocks"].extend([
             *({"name": ("birch_log", "amethyst_block")[i % 2], "pos": [24 + i % 8, 64, 11 + i // 8]}
               for i in range(80)),
+            *({"name": ("pale_oak_log", "pale_moss_block")[i % 2], "pos": [40 + i % 8, 64, 16 + i // 8]}
+              for i in range(80)),
+            {"name": "pale_oak_log", "pos": [14, 64, 16]},
+            {"name": "creaking_heart", "pos": [94, 64, 18]},
             {"name": "crying_obsidian", "pos": [100, 64, 15]},
             {"name": "bee_nest", "pos": [-96, 64, 10]},
             {"name": "trial_spawner", "pos": [12, 48, 90]},
@@ -485,8 +489,9 @@ class RoadsideIncrementalScanTests(unittest.TestCase):
         self.assertEqual([(call["radius"], call["limit"]) for call in (rare, secondary, nearby)],
                          [(128, 64), (128, 64), (48, 64)])
         self.assertFalse(set(rare["types"]) & set(secondary["types"]))
+        self.assertIn("creaking_heart", rare["types"])
         self.assertFalse((set(rare["types"]) | set(secondary["types"])) & set(nearby["types"]))
-        self.assertTrue({"birch_log", "amethyst_block"}.issubset(secondary["types"]))
+        self.assertTrue({"birch_log", "amethyst_block", "pale_oak_log", "pale_moss_block"}.issubset(secondary["types"]))
         self.assertTrue({"clay", "end_stone", "bone_block", "magma_block", "stone_bricks", "emerald_ore", "obsidian"}
                         .isdisjoint(set(rare["types"]) | set(secondary["types"])))
         memo = memo_for(state)
@@ -496,6 +501,7 @@ class RoadsideIncrementalScanTests(unittest.TestCase):
         self.assertEqual(memo.landmarks("trial_chambers"), [(12, 48, 90)])
         self.assertEqual(memo.landmarks("archaeology"), [(100, 60, 20)])
         self.assertEqual(memo.landmarks("warm_ocean_ruins"), [(100, 60, 20)])
+        self.assertIn((14, 64, 16), memo.landmarks("pale_garden"))
         self.assertTrue(memo.has_landmark("birch_forest"))
         self.assertTrue(memo.has_landmark("amethyst_geode"))
         self.assertFalse(memo.has_landmark("pillager_outpost"))
@@ -518,6 +524,78 @@ class RoadsideIncrementalScanTests(unittest.TestCase):
         self.assertIn("dried_ghast", nether["types"])
         self.assertNotIn("terracotta", nether["types"])
 
+    def test_radar_rescans_the_same_column_at_mining_depths(self):
+        clock = _FakeClock()
+        world = _MockRoadsideWorld(clock=clock, blocks_resp={"blocks": [
+            {"name": "waxed_oxidized_copper_bulb", "pos": [11, -30, 12]},
+            {"name": "sculk_shrieker", "pos": [124, -54, 10]},
+        ]})
+        world.pos = (10.5, 105.0, 10.5)
+        loop, state, _ = self._make_loop(world, clock=clock)
+        memo = memo_for(state)
+
+        with patch.object(world, "get_block", side_effect=AssertionError("radar must not read individual blocks")):
+            for y, expected_trial, expected_dark in (
+                (105.0, [], []),
+                (16.0, [(11, -30, 12)], []),
+                (-54.0, [(11, -30, 12)], [(124, -54, 10)]),
+            ):
+                with self.subTest(y=y):
+                    world.pos = (10.5, y, 10.5)
+                    state.set_status(world.status())
+                    loop._maybe_radar_scan()
+                    self.assertIsNotNone(loop._radar_pending)
+                    loop._radar_pending.result(timeout=2)
+                    loop._maybe_radar_scan()
+                    self.assertEqual(memo.landmarks("trial_chambers"), expected_trial)
+                    self.assertEqual(memo.landmarks("deep_dark"), expected_dark)
+
+            for y in (16.0, 105.0, -54.0):
+                world.pos = (10.5, y, 10.5)
+                state.set_status(world.status())
+                loop._maybe_radar_scan(idle=True)
+                self.assertIsNone(loop._radar_pending)
+
+        self.assertEqual([(call["radius"], call["limit"]) for call in world.find_blocks_calls],
+                         [(128, 64)] * 6)
+
+    def test_layer_crossed_in_flight_rescans_after_landing(self):
+        clock = _FakeClock()
+        started, release = Event(), Event()
+
+        class World(_MockRoadsideWorld):
+            def find_blocks(self, **kwargs):
+                payload = super().find_blocks(**kwargs)
+                if len(self.find_blocks_calls) == 1:
+                    started.set()
+                    release.wait(timeout=2)
+                return payload
+
+        world = World(clock=clock)
+        world.pos = (10.5, 0.25, 10.5)
+        loop, state, _ = self._make_loop(world, clock=clock)
+        loop._maybe_radar_scan()
+        pending = loop._radar_pending
+        try:
+            self.assertTrue(started.wait(timeout=2))
+            world.pos = (10.5, -0.25, 10.5)
+            state.set_status({**world.status(), "on_ground": True})
+            loop._maybe_radar_scan()
+            self.assertIs(loop._radar_pending, pending)
+        finally:
+            release.set()
+        pending.result(timeout=2)
+
+        state.set_status({**world.status(), "on_ground": False})
+        loop._maybe_radar_scan()
+        self.assertIsNone(loop._radar_pending)
+        state.set_status({**world.status(), "on_ground": True})
+        loop._maybe_radar_scan()
+        self.assertIsNotNone(loop._radar_pending)
+        loop._radar_pending.result(timeout=2)
+        loop._maybe_radar_scan()
+        self.assertEqual([call["radius"] for call in world.find_blocks_calls], [128] * 4)
+
     def test_secondary_radar_prunes_only_confirmed_biome_blocks(self):
         clock = _FakeClock()
         world = _MockRoadsideWorld(clock=clock, blocks_resp={"blocks": [
@@ -532,17 +610,19 @@ class RoadsideIncrementalScanTests(unittest.TestCase):
             ("overworld", "old_growth_birch_forest"),
             ("overworld", "taiga"),
             ("the_nether", "dark_forest"),
+            ("overworld", "pale_garden"),
         )):
             memo.record_biome(biome, dimension=dimension, pos=(1, 64, 1), observed_at=2 * i + 1)
             memo.record_biome(biome, dimension=dimension, pos=(17, 64, 1), observed_at=2 * i + 2)
-        memo.record_biome("cherry_grove", pos=(1, 64, 1), observed_at=7)
+        memo.record_biome("cherry_grove", pos=(1, 64, 1), observed_at=9)
 
         loop._maybe_radar_scan(idle=True)
         loop._radar_pending.result(timeout=2)
         loop._maybe_radar_scan(idle=True)
 
-        _, secondary = world.find_blocks_calls
-        self.assertTrue({"birch_log", "spruce_log"}.isdisjoint(secondary["types"]))
+        rare, secondary = world.find_blocks_calls
+        self.assertTrue({"birch_log", "spruce_log", "pale_oak_log", "pale_moss_block"}.isdisjoint(secondary["types"]))
+        self.assertIn("creaking_heart", rare["types"])
         self.assertEqual(memo.landmarks("cherry_grove"), [(1, 64, 1), (80, 64, 10)])
         self.assertEqual(memo.landmarks("dark_forest"), [(100, 64, 10)])
 
