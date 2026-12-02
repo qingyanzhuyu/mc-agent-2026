@@ -54,7 +54,7 @@ class _NightWorld(_ShelterGridWorld):
     def place(self, item, pos=None, *, stop_on=None):
         target = tuple(pos)
         self.placement_requests.append((target, item))
-        supports = {"stone", "dirt", "cobblestone", "grass_block", "crafting_table", "furnace"}
+        supports = {"stone", "dirt", "coarse_dirt", "grass_block", "crafting_table", "furnace"}
         if not any(self.blocks.get(tuple(a + b for a, b in zip(target, delta))) in supports
                    for delta in ((1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0, -1))):
             raise ApiError("no_support", f"no face-adjacent support at {target}")
@@ -301,7 +301,7 @@ class NightProductiveAndBoxTests(unittest.TestCase):
         self.assertIsNone(state.get_sealed_shelter())
 
     def test_box_on_rock_uses_supported_roof_and_dismantles_one_wall(self):
-        for items in ({"cobblestone": 10}, {"dirt": 1, "cobblestone": 8}):
+        for items in ({"dirt": 10}, {"dirt": 1, "coarse_dirt": 8}):
             with self.subTest(items=items):
                 world = _NightWorld(blocks=_rock_floor(), items=items, dawn_at=25)
                 ex, state = world.session()
@@ -323,11 +323,11 @@ class NightProductiveAndBoxTests(unittest.TestCase):
         for x, z in ((-1, 0), (0, -1), (0, 1)):
             blocks[x, 64, z] = blocks[x, 65, z] = "stone"
         blocks[1, 66, 0] = "stone"
-        world = _NightWorld(blocks=blocks, items={"dirt": 10, "cobblestone": 11}, dawn_at=25)
+        world = _NightWorld(blocks=blocks, items={"dirt": 10, "coarse_dirt": 11}, dawn_at=25)
         world.failures = {(1, 64, 0): "empty", (1, 65, 0): "landed"}
         ex, state = world.session()
         self._run(world, NightShelter(), ex, state)
-        self.assertEqual([item for pos, item in world.placement_requests if pos == (1, 64, 0)], ["dirt", "cobblestone"])
+        self.assertEqual([item for pos, item in world.placement_requests if pos == (1, 64, 0)], ["dirt", "coarse_dirt"])
         self.assertEqual([pos for pos, _ in world.placement_requests].count((1, 65, 0)), 1)
         self.assertIn((1, 65, 0), world.uncached)
         self.assertEqual(tuple(map(math.floor, world.st["pos"])), (1, 63, 0))
@@ -417,7 +417,7 @@ class NightProductiveAndBoxTests(unittest.TestCase):
         for reuse_table in (False, True):
             with self.subTest(reuse_table=reuse_table):
                 blocks = _rock_floor()
-                items = {"cobblestone": 10, "furnace": 1, "iron_ingot": 7, "beef": 1, "raw_iron": 1, "coal": 2}
+                items = {"dirt": 10, "furnace": 1, "iron_ingot": 7, "beef": 1, "raw_iron": 1, "coal": 2}
                 if reuse_table:
                     blocks[(-1, 65, 0)] = "crafting_table"
                 else:
@@ -491,7 +491,7 @@ class NightProductiveAndBoxTests(unittest.TestCase):
 
     def test_optional_furnace_placement_failure_still_completes_the_box(self):
         world = _ProductiveWorld(
-            blocks=_rock_floor(), items={"cobblestone": 10, "furnace": 1, "raw_iron": 1, "coal": 1},
+            blocks=_rock_floor(), items={"dirt": 10, "furnace": 1, "raw_iron": 1, "coal": 1},
             zombie_dist=6.5, dawn_at=25,
         )
         ex, state = world.session()
@@ -511,7 +511,7 @@ class NightProductiveAndBoxTests(unittest.TestCase):
         with patch.object(world, "place", side_effect=reject_furnace):
             steps = self._run(world, self._choose_wait(state), ex, state)
         self.assertTrue(refused)
-        self.assertTrue(all(world.blocks.get(cell) == "cobblestone" for cell in refused))
+        self.assertTrue(all(world.blocks.get(cell) == "dirt" for cell in refused))
         self.assertIn("shelter_wait", [step["op"] for step in steps])
         self.assertGreaterEqual(world.now, world.dawn_at)
         self.assertNotIn("window/view", ex.acts)

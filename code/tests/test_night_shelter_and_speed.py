@@ -14,7 +14,7 @@ from mcagent.runtime import EnvBlocked, Executor, Replan, RuntimeConfig, Safety,
 from mcagent.skills import REGISTRY, contract_errors
 from mcagent.skills import base as skill_base
 from mcagent.skills.field import scan_blocks
-from mcagent.skills.night_shelter import NightShelter, can_dig_night_shelter, is_night_shelter_window
+from mcagent.skills.night_shelter import NightShelter, NightShelterSiteBlocked, can_dig_night_shelter, is_night_shelter_window
 from mcagent.skills.scripted_world import ScriptedWorld
 from mcagent.skills.shelter_work import shelter_work_candidates
 from mcagent.skills.testing import GridWorld, drive
@@ -113,6 +113,41 @@ class _ShelterGridWorld(GridWorld):
         if cell == (int(px // 1), int(py // 1) - 1, int(pz // 1)):
             self.st["pos"] = [px, py - 1.0, pz]
         return res
+
+
+class _FirstShelterDropWorld(_ShelterGridWorld):
+    """The first grass block drops dirt at the rim, not into inventory."""
+
+    def __init__(self, *, offset=1.5, hurt_on_pickup=False):
+        super().__init__(blocks=_flat_terrain(), tod_seq=[18000] * 20 + [23600])
+        self.drop = {"id": 17, "type": "item", "name": "item", "item": "dirtx1",
+                     "pos": [0.5 + offset, 64.0, 0.5]}
+        self.drop_visible = False
+        self.hurt_on_pickup = hurt_on_pickup
+        self.pickup_moves = []
+
+    def dig(self, pos, collect=True, *, stop_on=None):
+        if not self.calls and pos == [0, 63, 0]:
+            self.drop_visible = True
+            collect = False
+        return super().dig(pos, collect=collect, stop_on=stop_on)
+
+    def get_entities(self, radius=32, types=None):
+        if types and "item" in types and self.drop_visible:
+            return {"entities": [self.drop] if math.dist(self.drop["pos"], self.st["pos"]) <= radius else []}
+        return super().get_entities(radius, types)
+
+    def move_to(self, x=None, z=None, y=None, entity_id=None, rng=1, pos=None, timeout=None, *, stop_on=None):
+        if self.drop_visible and entity_id == self.drop["id"]:
+            self.pickup_moves.append(entity_id)
+            result = super().move_to(pos=self.drop["pos"], rng=rng, timeout=timeout, stop_on=stop_on)
+            if self.hurt_on_pickup:
+                self.st["health"] -= 3
+                return {**result, "interrupted_by": "hurt"}
+            self.drop_visible = False
+            self.items["dirt"] = 1
+            return result
+        return super().move_to(x, z, y, entity_id, rng, pos, timeout, stop_on=stop_on)
 
 
 class _CapPlacementWorld(_ShelterGridWorld):
@@ -329,6 +364,100 @@ class NightShelterSkillTests(unittest.TestCase):
         self.assertIsNone(state.get_sealed_shelter())
         self.assertEqual(sk.verify_done(state), "")
         self.assertGreaterEqual(w.st["pos"][1], 63.0)
+
+    def test_first_dig_picks_up_cap_at_rim_and_returns_before_deepening(self):
+        w = _FirstShelterDropWorld()
+        ex, state = w.session()
+        skill = NightShelter(poll_interval_s=0.0)
+        steps = drive(skill, ex, state)
+        self.assertEqual([(s["op"], s.get("pos")) for s in steps[:4]], [
+            ("dig", [0, 63, 0]), ("move_to", None), ("move_to", [0.5, 63.0, 0.5]), ("dig", [0, 62, 0]),
+        ])
+        self.assertEqual(steps[1]["entity_id"], w.drop["id"])
+        self.assertEqual(w.pickup_moves, [w.drop["id"]])
+        self.assertIn(("place", {"item": "dirt", "pos": [0, 63, 0]}), w.calls)
+        self.assertEqual(skill.verify_done(state), "")
+
+    def test_first_cap_does_not_chase_out_of_range_or_continue_after_hurt(self):
+        for offset, hurt in ((2.5, False), (1.5, True)):
+            with self.subTest(offset=offset, hurt=hurt):
+                w = _FirstShelterDropWorld(offset=offset, hurt_on_pickup=hurt)
+                ex, state = w.session()
+                with self.assertRaisesRegex(Replan, "局部移动已中断" if hurt else "停止加深"):
+                    drive(NightShelter(poll_interval_s=0.0), ex, state)
+                self.assertEqual(len(w.pickup_moves), int(hurt))
+                self.assertEqual(ex.acts, ["dig", "move_to"])
+                self.assertEqual(w.blocks[(0, 62, 0)], "dirt")
+                self.assertIsNone(state.get_sealed_shelter())
+
+    def test_pit_uses_planks_at_dawn_even_if_last_pick_broke_during_entry(self):
+        for pickaxes in (0, 1):
+            with self.subTest(pickaxes=pickaxes):
+                blocks = _flat_terrain()
+                if pickaxes:
+                    blocks[(0, 63, 0)] = "stone"
+                w = _FragilePickShelterWorld(blocks, pickaxes=pickaxes)
+                w.items.update(dirt=0, oak_planks=1, cobblestone=16)
+                ex, state = w.session()
+                skill = NightShelter(poll_interval_s=0.0)
+                drive(skill, ex, state)
+                self.assertEqual(w.items["wooden_pickaxe"], 0)
+                self.assertEqual([args["item"] for op, args in w.calls if op == "place"], ["oak_planks"])
+                self.assertNotIn((0, 63, 0), w.blocks)
+                self.assertEqual(skill.verify_done(state), "")
+
+    def test_pickless_rock_skips_unsafe_sites_then_digs_soft_ground_ten_blocks_away(self):
+        blocks = {(x, y, z): "stone" for x in range(-12, 14) for y in range(60, 64) for z in range(-2, 3)}
+        for x in (-8, 6, 10, 11, 12, 13):
+            for y in (61, 62, 63):
+                blocks[(x, y, 0)] = "dirt"
+        blocks[(6, 65, 0)] = "stone"
+        w = _ShelterGridWorld(blocks=blocks, items={"cobblestone": 16})
+        w.set_dawn(18000, ("zombie", -9))
+        w._tod_seq = [18000] * 20 + [23600]
+        ex, state = w.session()
+        original_move = w.move_to
+
+        def move(*args, **kwargs):
+            result = original_move(*args, **kwargs)
+            if w.st["pos"][0] > 9:
+                w.st["nearest_hostile"] = None
+            return result
+
+        with patch.object(w, "move_to", side_effect=move):
+            steps = drive(NightShelter(poll_interval_s=0.0), ex, state)
+        self.assertEqual((steps[0]["op"], steps[0]["pos"]), ("move_to", [10.5, 64.0, 0.5]))
+        self.assertEqual(next(s["pos"] for s in steps if s["op"] == "dig"), [10, 63, 0])
+        self.assertIn(("place", {"item": "dirt", "pos": [10, 63, 0]}), w.calls)
+
+    def test_pickless_rock_boxes_in_place_or_next_door_with_four_removable_blocks(self):
+        for x in (0, 1):
+            with self.subTest(box_x=x):
+                blocks = {(a, 63, z): "stone" for a in range(-2, 4) for z in range(-2, 3)}
+                natural = {(x, 66, 0), (x + 1, 64, 0), (x + 1, 65, 0), (x, 64, -1), (x, 65, -1)}
+                blocks.update(dict.fromkeys(natural, "stone"))
+                w = _ShelterGridWorld(blocks=blocks, items={"oak_planks": 4, "cobblestone": 16},
+                                      tod_seq=[18000] * 20 + [23600])
+                ex, state = w.session()
+                skill = NightShelter(poll_interval_s=0.0)
+                steps = drive(skill, ex, state)
+                if x:
+                    self.assertEqual((steps[0]["op"], steps[0]["pos"]), ("move_to", [1.5, 64.0, 0.5]))
+                else:
+                    self.assertEqual(steps[0]["op"], "place")
+                self.assertEqual([args["item"] for op, args in w.calls if op == "place"], ["oak_planks"] * 4)
+                self.assertEqual(sum(op == "dig" for op, _ in w.calls), 2)
+                self.assertTrue(all(w.blocks[cell] == "stone" for cell in natural))
+                self.assertIsNone(state.get_sealed_shelter())
+                self.assertEqual(skill.verify_done(state), "")
+
+    def test_pickless_rock_cannot_box_with_only_cobblestone(self):
+        blocks = {(x, y, z): "stone" for x in range(-2, 3) for y in range(60, 64) for z in range(-2, 3)}
+        w = _ShelterGridWorld(blocks=blocks, items={"cobblestone": 16})
+        ex, state = w.session()
+        with self.assertRaises(NightShelterSiteBlocked):
+            drive(NightShelter(poll_interval_s=0.0), ex, state)
+        self.assertEqual(w.calls, [])
 
     @staticmethod
     def _drive_to_night_work(skill, ex, state):
