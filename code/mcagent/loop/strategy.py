@@ -9,12 +9,17 @@ from collections import deque
 from dataclasses import dataclass, replace
 import math
 import os
+import time
 from typing import TYPE_CHECKING, Callable, Collection, Optional, Sequence
+
+from mcagent.cardhit import card_hit
 
 from ..planner import objective
 from ..planner.objective import Objective
 from ..planner.scheduler import DecisionScheduler
-from ..runtime import State
+from ..runtime import State, _inv_fingerprint
+from ..skills.base import _COOLDOWN
+from ..skills.night_shelter import is_night_shelter_window
 from ..skills.world_memo import memo_for
 from .context import DecisionContext, ObjectiveRecord, build_decision_context, classify_failure_kind, is_daytime
 from .goals import (
@@ -27,13 +32,16 @@ from .strategy_async import (
 )
 
 if TYPE_CHECKING:
-    from .policy import CampaignPlanner, PlanDecision
+    from .policy import CampaignPlanner, PlanDecision, RulePlanner
 
 DEFAULT_STRATEGY_REVIEW_S: float = 600.0
 DEFAULT_LANDMARK_COOLDOWN_S: float = 15.0
 _EMPTY_OBJECTIVE_RETRY_S = (5.0, 15.0, 30.0)
 _STALLED_OBJECTIVE_RETRY_S = (*_EMPTY_OBJECTIVE_RETRY_S, 60.0, 120.0)
 _EMPTY_OBJECTIVE_WAKE_DIST = 2.0
+_EXPANSION_RETRY_S = 30.0
+_EXPANSION_STATUS_KEYS = ("ready", "alive", "on_ground", "in_water", "submerged", "in_lava",
+                          "on_fire", "is_sleeping", "health", "food")
 _STARTUP_MILESTONES = frozenset({"mine_stone", "upgrade_tools", "smelt_iron"})
 _UTILITY_SURVIVAL_SKILLS: frozenset[str] = frozenset({
     "eat_food", "scout_island", "survey_island", "gather_food", "manage_camp_chest",
@@ -66,6 +74,15 @@ class _LandmarkChange:
         return _LandmarkChange(self.observed or newer.observed, self.unlocked | newer.unlocked)
 
 
+@dataclass(frozen=True)
+class _ExpansionHold:
+    retry_at: float
+    site: tuple[object, ...]
+    goal_ids: tuple[str, ...]
+    skill_keys: frozenset[str]
+    gates: tuple
+
+
 class StrategyOrchestrator:
     """`CampaignPlanner` 在 `rule` / `llm` 战略模式下的有状态编排内核。"""
 
@@ -79,6 +96,9 @@ class StrategyOrchestrator:
         self._objective_advancement_count = 0
         self._cooldown_stalled = False
         self._reset_empty_retry()
+        self._expansion_holds: dict[str, _ExpansionHold] = {}
+        self._expansion_inventory: Optional[dict] = None
+        self._expansion_counts: Optional[dict[str, int]] = None
         self.recent_objectives: deque[ObjectiveRecord] = deque(maxlen=10)
         self._consecutive_goal_fails: dict[str, int] = {}
         self._last_failure_kind, self._last_failure_detail = {}, {}
@@ -197,6 +217,56 @@ class StrategyOrchestrator:
             return True
         return state.count("iron_ingot") >= 1 or state.count("iron_pickaxe") >= 1
 
+    def _expansion_site(self, state: State) -> tuple[object, ...]:
+        with state._lock:
+            st, inv = state.st, state.inventory
+            scope, (_, pos), day = state.world_scope(), self._retry_location(state), is_daytime(state)
+            dirty = state.inventory_dirty
+        if inv is not self._expansion_inventory:
+            self._expansion_inventory, self._expansion_counts = inv, _inv_fingerprint(inv)
+        return (
+            scope, tuple(map(math.floor, pos)) if pos is not None else None,
+            day, is_night_shelter_window(st), memo_for(state).landmark_version,
+            tuple(st.get(key) for key in _EXPANSION_STATUS_KEYS),
+            dirty, self._expansion_counts, self.planner.reservations.entries,
+            len(self.planner.rules.completed_advancements),
+        )
+
+    def _expansion_gates(self, goal_ids: tuple[str, ...], skill_keys: frozenset[str], wall_now: float) -> tuple:
+        rules = self.planner.rules
+        return (
+            tuple((rules._hub_suspensions.get(gid), gid in rules._abandoned_goals) for gid in goal_ids),
+            tuple((rules.environment_block(key), _COOLDOWN.get(key, 0.0) > wall_now) for key in skill_keys),
+        )
+
+    def _hold_expansion(self, goal_id: str, tactical: RulePlanner, state: State, now: float) -> None:
+        goal_ids = tuple(goal.id for goal in tactical.active_goals)
+        skill_keys = frozenset(key for gid in goal_ids for key in tactical._goal_cooldown_keys(gid, state))
+        self._expansion_holds[goal_id] = _ExpansionHold(
+            now + _EXPANSION_RETRY_S, self._expansion_site(state), goal_ids, skill_keys,
+            self._expansion_gates(goal_ids, skill_keys, time.time()),
+        )
+        if self.scheduler is not None:
+            self._note_goal_change(goal_id, "在该请求发出后确认战术不可展开")
+        card_hit("C-193", "记录战术不可展开根目标，暂避战略重选")
+
+    def active_expansion_holds(self, state: State, now: float) -> Collection[str]:
+        """Root-only exclusions. Never enter the shared tactical failure/stop-loss ledger."""
+        holds = self._expansion_holds
+        if holds:
+            site, wall_now = self._expansion_site(state), time.time()
+            released = [
+                gid for gid, hold in holds.items()
+                if now >= hold.retry_at or site != hold.site
+                or self._expansion_gates(hold.goal_ids, hold.skill_keys, wall_now) != hold.gates
+            ]
+            for gid in released:
+                del holds[gid]
+            if released:
+                self._empty_retry_at = now
+                card_hit("C-193", "暂避条件变化或到期，立即复核战略目标")
+        return holds.keys()
+
     def rule_objective(
         self, state: State, *, exclude_goals: Collection[str] = (), now: Optional[float] = None,
         prefer_near_term: bool = False, direct_goal: Optional[str] = None,
@@ -213,7 +283,7 @@ class StrategyOrchestrator:
             ep_goal_fails=rules.ep_goal_fails, ep_goal_elapsed=rules.ep_goal_elapsed, telemetry=rules.telemetry,
             environment_blocks=rules._environment_blocks, reservation_book=p.reservations,
             hub_suspensions=rules._hub_suspensions, abandoned_goals=rules._abandoned_goals,
-            exclude_goals=exclude_goals,
+            exclude_goals=set(exclude_goals) | self.active_expansion_holds(state, t_now),
         )
         if not candidates:
             return None
@@ -298,6 +368,7 @@ class StrategyOrchestrator:
             reservation_book=p.reservations,
             hub_suspensions=p.rules._hub_suspensions,
             abandoned_goals=p.rules._abandoned_goals,
+            exclude_goals=self.active_expansion_holds(state, t_now),
         )
 
     def emit_objective_telemetry(
@@ -432,12 +503,14 @@ class StrategyOrchestrator:
 
     def _switch_objective(
         self, state: State, *, trigger: str, old_outcome: str, failure_kind: str, now: float,
+        failure_detail: Optional[str] = None,
         exclude_goals: Collection[str] = (), landmark: Optional[_LandmarkChange] = None, deferred: bool = False,
     ) -> bool:
         p = self.planner
         prev_obj, prev_elapsed = self.current_objective, self.current_objective_elapsed(now)
         replaced_gid = prev_obj.goal_id if prev_obj is not None else None
-        excluded = set(exclude_goals)
+        held = self.active_expansion_holds(state, now)
+        excluded = set(exclude_goals) | held
         if landmark is not None:
             fresh_llm = (
                 deferred and prev_obj is not None and prev_obj.source == "llm"
@@ -458,6 +531,8 @@ class StrategyOrchestrator:
             if trigger == "goal_achieved" and self.scheduler is not None:
                 self._note_goal_change(prev_obj.goal_id, "已达成")
             detail = self._last_failure_detail.get(prev_obj.goal_id, "") if failure_kind != "none" else ""
+            if failure_detail is not None:
+                detail = failure_detail
             self.record_objective_history(prev_obj, outcome=old_outcome, failure_kind=failure_kind, now=now, detail=detail)
             spec = p.rules.ledger_map.get(prev_obj.goal_id)
             if trigger in ("max_fails_reached", "goal_abandoned") and spec is not None:
@@ -498,15 +573,21 @@ class StrategyOrchestrator:
             dispatch_async_objective(self, state, trigger=trigger, prev_objective=prev_obj, prev_elapsed_s=prev_elapsed, now=now)
         return True
 
-    def _try_expand_current(self, state: State, fired_trigger: Optional[str]) -> Optional["PlanDecision"]:
+    def _try_expand_current(self, state: State, fired_trigger: Optional[str], now: float) -> "PlanDecision":
         from .policy import PlanDecision
 
-        if self.current_objective is None:
-            return None
+        assert self.current_objective is not None
         tactical = self.planner.rules.for_objective(self.current_objective.goal_id)
         dec = tactical.choose_for_objective(state)
         if dec.skill is None:
-            return None
+            if dec.objective_deferred:
+                card_hit("C-193", "避险或返表暂扣战术，保留原目标与预算")
+                return replace(
+                    dec, objective=self.current_objective, objective_source=self.current_objective.source,
+                    objective_trigger=fired_trigger,
+                )
+            self._hold_expansion(self.current_objective.goal_id, tactical, state, now)
+            return dec
         if (step := tactical.ledger_map.get(tactical._last_selected_goal_id)) is not None:
             # 生存技能只有明确作为台账步骤本身派发时才记账（如睡觉进度）。
             if dec.skill.name not in _NON_OBJECTIVE_BUDGET_SKILLS or dec.skill.name == step.skill:
@@ -581,6 +662,8 @@ class StrategyOrchestrator:
                 safety_escape=urgent.safety_escape,
             )
 
+        self.active_expansion_holds(state, now)
+
         # 轮询前记录 pending（含已完成但未取走的结果），让模型目标先用于本拍。
         if landmark is not None and self.scheduler is not None and self.scheduler.has_pending():
             self._deferred_landmark, landmark = landmark, None
@@ -612,16 +695,19 @@ class StrategyOrchestrator:
                 safety_escape=proactive.safety_escape,
             )
 
-        if self.current_objective is not None:
-            if (expanded := self._try_expand_current(state, fired_trigger)) is not None:
+        # Like the regular dispatch path, probe at most two objectives in one tick.
+        for _ in range(2):
+            if self.current_objective is None:
+                break
+            expanded = self._try_expand_current(state, fired_trigger, now)
+            if expanded.skill is not None or expanded.objective_deferred:
                 return expanded
             failed_gid, fired_trigger = self.current_objective.goal_id, "no_tactical_skill"
             self._switch_objective(
-                state, trigger="no_tactical_skill", old_outcome="no_skill",
-                failure_kind="missing_prereq", now=now, exclude_goals={failed_gid},
+                state, trigger=fired_trigger, old_outcome="no_skill", now=now, exclude_goals={failed_gid},
+                failure_kind="none" if expanded.cooldown_blocked else classify_failure_kind("", expanded.reason),
+                failure_detail=expanded.reason,
             )
-            if (expanded2 := self._try_expand_current(state, fired_trigger)) is not None:
-                return expanded2
 
         base_dec = p.rules.choose(state)
         p._last_selected_goal_id = p.rules._last_selected_goal_id

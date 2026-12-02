@@ -156,6 +156,7 @@ class PlanDecision:
     safety_escape: bool = False
     cooldown_remaining_s: Optional[float] = None
     routine_fallback: bool = False
+    objective_deferred: bool = False  # Safety/返表暂扣战术，未尝试展开目标。
 
 
 def _needs_surface_food(food: float, hp: float) -> bool:
@@ -1961,7 +1962,7 @@ class RulePlanner:
         self.refresh_environment_blocks(state)
         urgent = self.choose_survival_or_safe_mode(state)
         if urgent is not None:
-            return urgent
+            return replace(urgent, objective_deferred=True) if urgent.skill is None else urgent
         inst, reason = self.expand_objective_skill(state)
         if inst is not None:
             return PlanDecision(inst, "rule", reason)

@@ -418,6 +418,7 @@ def resolve_objective(
     reservation_book: Optional[ReservationBook] = None,
     hub_suspensions: Optional[Mapping[str, Any]] = None,
     abandoned_goals: Collection[str] = (),
+    exclude_goals: Collection[str] = (),
     source: str = "llm", now: Optional[float] = None,
 ) -> tuple[Optional[Objective], list[str]]:
     """校验候选字典并构造 `Objective`；不合法返回 `(None, 错误原文列表)`。"""
@@ -457,9 +458,11 @@ def resolve_objective(
 
     goal = ledger_map.get(goal_id)
     if goal is None:
-        eligible, _ = collect_objective_candidates(state, focus_goals=focus_goals, **common_kw)
+        eligible, _ = collect_objective_candidates(state, focus_goals=focus_goals, exclude_goals=exclude_goals, **common_kw)
         valid_ids = ", ".join(c.goal_id for c in eligible[:15]) or "（无）"
         return None, [f"目标 {goal_id!r} 不在目标台账内；当前可选目标: {valid_ids}"]
+    if goal_id in exclude_goals:
+        return None, [f"目标 {goal_id} 战术暂不可展开，请从可选目标内改选"]
     if focus_goals:
         focus_closure = goals_mod.resolve_active_goals(all_goals, include_stages=eff_stages, target_goal=focus_goals)
         if goal_id not in {g.id for g in focus_closure}:

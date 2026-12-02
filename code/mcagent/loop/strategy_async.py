@@ -13,6 +13,8 @@ import time
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Optional
 
+from mcagent.cardhit import card_hit
+
 from ..planner import objective, skill_choice
 from ..planner.llm import LLMError
 from ..planner.objective import Objective
@@ -225,6 +227,7 @@ def dispatch_async_objective(
     blocks_snap = {key: block.copy() for key, block in p.rules._environment_blocks.items()}
     hub_susp_snap = dict(p.rules._hub_suspensions)
     abandoned_snap = set(p.rules._abandoned_goals)
+    expansion_holds_snap = frozenset(orch.active_expansion_holds(state, now))
     timeout_budget = max(0.05, float(state.config.model_timeout_s))
     llm_client = p.llm
 
@@ -248,6 +251,7 @@ def dispatch_async_objective(
             reservation_book=reservation_snap,
             hub_suspensions=hub_susp_snap,
             abandoned_goals=abandoned_snap,
+            exclude_goals=expansion_holds_snap,
             attempts=2,
             thinking=False,
             total_timeout=timeout_budget,
@@ -394,7 +398,11 @@ def poll_async_scheduler(orch: "StrategyOrchestrator", state: State, now: float)
 
         goal_id = raw_choice["goal_id"]
         stale_reason = orch.stale_goal_reason(goal_id, meta["goal_revision"], state)
-        if stale_reason:
+        if goal_id in orch.active_expansion_holds(state, now):
+            # Rejection is not evidence of recovery; keep the current empty-objective backoff.
+            card_hit("C-193", "拒绝模型重选仍处于战术暂避的目标")
+            validated, boundary_errs = None, [f"异步目标 {goal_id} 战术暂不可展开"]
+        elif stale_reason:
             orch.wake_after_stale_goal(goal_id)
             validated, boundary_errs = None, [f"异步目标 {goal_id} {stale_reason}"]
         else:
