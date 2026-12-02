@@ -89,7 +89,7 @@ from .subgoals import item_available, tool_ready
 from .starter_skills import (
     CRAFT_TABLE_WORKSITE,
     CraftGear, CraftTableStanceBlocked,
-    MineStone, NightStarterStoneBlocked, ScoutIsland,
+    MineStone, NightStarterStoneBlocked, ScoutIsland, StoneSiteBlocked,
     PROTECTED_ZONES, can_afford_gear, eat_threat_reason, has_known_table, total_cobble, total_logs, total_planks,
     same_scout_recovery_area,
 )
@@ -511,6 +511,7 @@ class _EnvironmentFailure:
     position: Optional[_ChunkPosition]
     observation: Any
     inventory_baseline: tuple[tuple[str, int], ...] = ()
+    relocation_attempted: bool = False
 
     @classmethod
     def observe(
@@ -591,6 +592,13 @@ class _EnvironmentBlock:
             cell = failure.position[0]
             if cell in self.blocked_cells:
                 self._forget(cell)
+
+    def mark_relocation_attempted(self, site: _EnvironmentFailure, cell: _Chunk) -> None:
+        updated = replace(site, relocation_attempted=True)
+        if self.pending is site:
+            self.pending = updated
+        if self.blocked_sites.get(cell) is site:
+            self.blocked_sites[cell] = updated
 
     def copy(self) -> _EnvironmentBlock:
         # The evidence records are immutable; only the maps and active state are owned by the planner.
@@ -2199,8 +2207,8 @@ class RulePlanner:
             if night_safe and (starter := self._choose_night_starter(state, allow_wood=near_surface_for_camp)) is not None:
                 return starter
         elif (is_night_pickaxe_window(st) and (night_safe or safe_for_night_work(state, st, clear_dist=12.0))
-              and (nm := self._choose_night_mining_skill(state)) is not None):
-            return PlanDecision(nm[0], "rule", nm[1])
+              and (mining := self._choose_night_mining_skill(state)) is not None):
+            return mining
 
         # 8.5 缺乏夜间防卫能力且没有可做事项时就地封洞；不再露天罚站过夜。
         if night and (reason := _night_shelter_reason(state)) is not None:
@@ -2547,10 +2555,11 @@ class RulePlanner:
                 return PlanDecision(wood, "rule", "夜间安全短程补木")
         return None
 
-    def _choose_night_mining_skill(self, state: State) -> Optional[tuple[Skill, str]]:
+    def _choose_night_mining_skill(self, state: State) -> Optional[PlanDecision]:
         """已通过夜间安全检查，先兑现铁器，再转入现有地下采矿线。"""
-        if (wood := self._choose_iron_pick_wood(state, state.snapshot())) is not None:
-            return wood, "夜间挖矿前先短程补木制作铁镐"
+        st = state.snapshot()
+        if (wood := self._choose_iron_pick_wood(state, st)) is not None:
+            return PlanDecision(wood, "rule", "夜间挖矿前先短程补木制作铁镐")
 
         iron_ingots = state.count("iron_ingot")
         if iron_ingots >= 1:
@@ -2571,7 +2580,7 @@ class RulePlanner:
                 if gear is not None:
                     if restock:
                         card_hit("C-328", "夜间派发铁镐补货，补回第一把或制作备用第二把")
-                    return gear, f"夜间下矿前先用现有铁锭合成 {item}"
+                    return PlanDecision(gear, "rule", f"夜间下矿前先用现有铁锭合成 {item}")
 
         pick = best_pickaxe(state)
         if pick is None:
@@ -2594,14 +2603,38 @@ class RulePlanner:
         for sname, sargs, reason in candidates:
             sk = self._try_make(sname, sargs, state)
             if sk is not None:
-                return sk, reason
+                return PlanDecision(sk, "rule", reason)
         remaining = NIGHT_FALLBACK_COBBLE_CAP - total_cobble(state)
         if remaining <= 0:
             card_hit("C-242", "夜间圆石已足，跳过兜底采石")
-        elif (mine := self._try_make("mine_stone", {"count": min(12, remaining), "night_fallback": True}, state)) is not None:
+            return None
+
+        mine, _, _ = self._diagnose_skill(
+            "mine_stone", {"count": min(12, remaining), "night_fallback": True}, state,
+        )
+        if mine is not None:
+            if mine.is_cooling(state):  # Keep the ordinary cooldown even during a recovery probe.
+                return None
             if remaining < 12:
                 card_hit("C-242", "夜间兜底采石仅补到圆石库存上限")
-            return mine, "夜间无睡眠，转入矿道采石"
+            return PlanDecision(mine, "rule", "夜间无睡眠，转入矿道采石")
+
+        block = self._environment_blocks.get(MineStone.goal)
+        site = block.active_failure if block is not None else None
+        if (site is not None and not site.relocation_attempted and site.position is not None
+                and isinstance(site.error, StoneSiteBlocked)
+                and site.error.is_canopy_at(st.get("pos"))):
+            cell = self._env_recovery_cell(state)
+            if cell == site.position[0]:
+                scout, reason, _ = self._choose_explore_fallback(
+                    state, scout_radius=12, scout_reason="当前树冠无法安全采石，尝试外迁到附近陆地",
+                    nearby_land_only=True,
+                )
+                if scout is not None:
+                    block.mark_relocation_attempted(site, cell)
+                    self._env_recovery_counts.setdefault(cell, 1)
+                    card_hit("C-125", "夜间采石因树冠挂起，派发一次短程陆地探图")
+                    return PlanDecision(scout, "rule", reason, environment_recovery=True)
         return None
 
     def _choose_explore_fallback(
@@ -2609,10 +2642,20 @@ class RulePlanner:
         state: State,
         *,
         scout_radius: int,
-        survey_reason: str,
         scout_reason: str,
+        survey_reason: str = "",
+        nearby_land_only: bool = False,
     ) -> tuple[Optional[Skill], str, Optional[float]]:
-        """兜底防空转：优先在 scout_island 之前交替派发 survey_island(sectors=2, radius=32)。"""
+        """常规交替探图；夜间树冠受困时只允许安全的短程陆地恢复。"""
+        st_snap = state.snapshot()
+        if nearby_land_only:
+            if st_snap.get("on_ground") is False or not safe_for_night_work(
+                state, st_snap, clear_dist=12.0, min_hp=16.0,
+            ):
+                return None, "", None
+            scout, _, cooling = self._diagnose_skill("scout_island", {"radius": scout_radius}, state)
+            return scout, scout_reason if scout is not None else "", cooling
+
         raw_dim = str((state.st or {}).get("dimension") or "overworld").removeprefix("minecraft:").strip().lower()
         survey_dim = raw_dim if raw_dim in ("overworld", "the_nether", "the_end") else "overworld"
         survey_cls = self.registry.get("survey_island")
@@ -2620,7 +2663,6 @@ class RulePlanner:
         if survey_cls is not None and "dimension" in getattr(survey_cls, "params", {}):
             survey_args["dimension"] = survey_dim
 
-        st_snap = state.snapshot()
         pos_snap = st_snap.get("pos")
         cur_y = None
         if isinstance(pos_snap, (list, tuple)) and len(pos_snap) >= 2:

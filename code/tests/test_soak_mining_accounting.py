@@ -1,12 +1,8 @@
-"""ep39: preserve real mining failures without counting its truncated fourth attempt.
+"""ep39: distinguish exhausted mining terrain from cancellation at the step limit.
 
-The episode had three position-change Replans, successful scouts between them
-(3/3/4), then a successful sand dig at the run's 40-step limit. That cancellation
-created fingerprint 8a936dfcdc; the real three failures belong to 5c7e937cc1.
-The third attempt's recorded collection movement is explicitly injected below,
-not simulated physics. With safe re-observation it still has no supported route;
-that genuine failure must still count. Earlier attempts share the original
-diagnostic, not this fixture.
+The recorded collection movement is injected, not simulated physics. Finding no
+supported route after re-observation should record an environment block. The
+truncated attempt should still record only budget_stopped.
 """
 import json
 import tempfile
@@ -14,9 +10,8 @@ import unittest
 from pathlib import Path
 
 from mcagent.loop import CampaignPlanner, LoopConfig, MainLoop, SoakObserver, reset_world_memo
-from mcagent.runtime import Replan
 from mcagent.skills import make
-from mcagent.skills.base import _COOLDOWN, failure
+from mcagent.skills.base import _COOLDOWN
 from mcagent.skills.testing import drive
 from tests.test_loop_soak import RichGridWorld
 
@@ -47,19 +42,19 @@ class MiningAccountingTests(unittest.TestCase):
         reset_world_memo()
         _COOLDOWN.clear()
 
-    def test_ep39_real_replans_survive_scout_successes_without_budget_fingerprint(self):
+    def test_exhausted_sites_and_budget_stop_have_distinct_outcomes(self):
         with tempfile.TemporaryDirectory() as tmp:
             obs = SoakObserver(tmp)
             for scout_count in (3, 3, 4):
                 world = CollectionMovementWorld()
                 ex, state = world.session()
-                skill = make("mine_stone", {"count": 8})
-                obs.on_skill_start(skill, "rule", "ep39 position-change failure", state)
-                with self.assertRaisesRegex(Replan, "附近未找到可安全挖掘") as caught:
-                    drive(skill, ex, state)
-                code, _ = failure(caught.exception)
-                skill.abort()
-                obs.on_skill_end(skill, "replan", state, error_code=code, error_msg=str(caught.exception))
+                loop = MainLoop(
+                    world, state, ex, CampaignPlanner(mode="focus", focus_skill="mine_stone", focus_args={"count": 8}),
+                    observer=obs, config=LoopConfig(mode="focus", enable_monitor=False, idle_sleep_s=0),
+                    log=lambda *_: None,
+                )
+                result = loop.run()
+                self.assertEqual((result.steps, result.skills_replan), (3, 0))
                 self.assertEqual(ex.acts, ["dig", "move_to", "dig"])
                 self.assertEqual(world.blocks[(-6, 65, 50)], "sand")
                 for _ in range(scout_count):
@@ -87,19 +82,15 @@ class MiningAccountingTests(unittest.TestCase):
                              (1, 0, "max_steps_reached"))
             self.assertEqual(ex.acts, ["dig"])
             self.assertEqual(world.items["sand"], 1)
-            incidents = [json.loads(p.read_text(encoding="utf-8")) for p in Path(tmp, "incidents").glob("*.json")]
-            self.assertEqual(len(incidents), 1)
-            self.assertEqual((incidents[0]["fingerprint"], incidents[0]["detail"]["recent_failures"],
-                              incidents[0]["count"], incidents[0]["skill_context"]["outcome"]),
-                             ("5c7e937cc1", 3, 1, "replan"))
+            self.assertEqual(list(Path(tmp, "incidents").glob("*.json")), [])
             self.assertEqual(obs.skill_stats["mine_stone"],
-                             {"started": 4, "ok": 0, "replan": 3, "budget_stopped": 1, "bug": 0})
+                             {"started": 4, "ok": 0, "replan": 0, "budget_stopped": 1, "bug": 0})
             self.assertEqual(obs.skill_stats["scout_island"]["ok"], 10)
-            self.assertEqual(obs.env_variance_counts, {"mine_stone:replan": 3})
+            self.assertEqual(obs.env_variance_counts, {"mine_stone:env_blocked": 3})
             timeline = [json.loads(line) for line in Path(tmp, "timeline.jsonl").read_text(encoding="utf-8").splitlines()]
             mining_ends = [r["outcome"] for r in timeline
                            if r["event"] == "skill_end" and r["skill"] == "mine_stone"]
-            self.assertEqual(mining_ends, ["replan", "replan", "replan", "budget_stopped"])
+            self.assertEqual(mining_ends, ["env_blocked", "env_blocked", "env_blocked", "budget_stopped"])
 
 
 if __name__ == "__main__":

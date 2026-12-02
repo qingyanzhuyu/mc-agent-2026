@@ -3534,6 +3534,38 @@ class NightStarterStoneBlocked(EnvBlocked):
         )
 
 
+class StoneSiteBlocked(EnvBlocked):
+    """采石路线耗尽；仅在现场确认悬空时记录可尝试脱困的站位。"""
+
+    def __init__(self, *, stair_steps: int, approach_moves: int, canopy_cell: tuple[int, int, int] | None):
+        super().__init__(
+            "附近未找到可安全挖掘的石头或非悬空表土",
+            missing_predicate="safe_stone_or_supported_surface",
+            searched_volume=f"半径 24 内裸露石头；尝试安全阶梯 {stair_steps} 级、浅层接近 {approach_moves} 次",
+            wake_on="chunk_moved",
+        )
+        self.canopy_cell = canopy_cell
+
+    def is_canopy_at(self, pos: object) -> bool:
+        return self.canopy_cell is not None and _is_valid_pos3(pos) and block_cell(pos) == self.canopy_cell
+
+
+def _is_unsupported_stone_stance(ex: "Executor", cur: list[float], vc, dim: str) -> bool:
+    if bare(dim) != "overworld":
+        return False
+    x, z = math.floor(cur[0]), math.floor(cur[2])
+    under_y = math.floor(cur[1] - 0.01)
+    for depth in range(4):
+        name = _probe_block_name(ex, [x, under_y - depth, z], vc=vc, dim=dim, force=True)
+        # 高度本身不算证据；高处直接踩在叶子上，或脚下四格都已确认无实底。
+        if name and name.endswith("_leaves"):
+            if depth == 0 and cur[1] >= 95.0:
+                return True
+        elif not is_clear_space(name):
+            return False
+    return True
+
+
 @register
 class MineStone(Skill):
     name = "mine_stone"
@@ -4159,7 +4191,13 @@ class MineStone(Skill):
                         approach_moves += 1
                         yield approach_stone(stone, dest, rng=1)
                         continue
-                raise Replan("附近未找到可安全挖掘的石头或非悬空表土")
+                canopy_cell = cur_cell if _is_unsupported_stone_stance(ex, cur, vc, dim) else None
+                card_hit("C-125", "采石与浅层接近无安全路线，按区块挂起采石")
+                raise StoneSiteBlocked(
+                    stair_steps=stair_steps_taken,
+                    approach_moves=approach_moves,
+                    canopy_cell=canopy_cell,
+                )
 
             t_key = (int(target[0]), int(target[1]), int(target[2]))
             if _probe_block_name(ex, target, vc=vc, dim=dim) not in STONE_Targets:

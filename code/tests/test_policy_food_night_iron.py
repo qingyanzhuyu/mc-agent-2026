@@ -160,11 +160,11 @@ class FoodAndNightIronTests(unittest.TestCase):
                         if want is None or pick == "stone_pickaxe":
                             self.assertIsNone(selected)
                         else:
-                            self.assertEqual((selected[0].name, selected[0].args["count"]), ("mine_stone", want))
+                            self.assertEqual((selected.skill.name, selected.skill.args["count"]), ("mine_stone", want))
                 world.items["cobblestone"] = 20
                 state.set_inventory(world.inventory())
                 selected = self.planner.rules._choose_night_mining_skill(state)
-                self.assertEqual((selected[0].name, selected[0].args["count"]), ("mine_stone", 12))
+                self.assertEqual((selected.skill.name, selected.skill.args["count"]), ("mine_stone", 12))
 
     def test_explicit_nether_supply_can_mine_above_night_stock_cap(self):
         world = GridWorld(items={"diamond_pickaxe": 1, "cobblestone": 80, "obsidian": 10,
