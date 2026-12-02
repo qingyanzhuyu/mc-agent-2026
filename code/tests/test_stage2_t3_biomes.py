@@ -4,10 +4,11 @@ from __future__ import annotations
 import math
 import unittest
 from copy import deepcopy
+from unittest.mock import patch
 
 from mcagent.client import ApiError
 from mcagent.loop.goals import GOAL_MAP, check_item_expr
-from mcagent.runtime import EnvBlocked, Replan, State
+from mcagent.runtime import EnvBlocked, Replan, State, _EarlyMoveStall
 from mcagent.skills.registry import REGISTRY, contract_errors
 from mcagent.skills.scripted_world import ScriptedWorld
 from mcagent.skills.t3_biomes import (
@@ -600,6 +601,149 @@ class ManageWolfArmorTests(unittest.TestCase):
 class AllayDeliverItemTests(unittest.TestCase):
     def setUp(self):
         reset_all_voxel_caches()
+        reset_all_world_memos()
+
+    def _outpost(self, *args, **kwargs):
+        world = BiomeWorld(*args, items={"cookie": 3}, **kwargs)
+        ex, state = world.session()
+        memo_for(state).record_landmark("pillager_outpost", (40, 68, 0))
+        return world, ex, state
+
+    def _fail_outpost(self, world, error):
+        move = world.move_to
+
+        def fail(*args, pos=None, **kwargs):
+            if pos == [40.5, 68.0, 0.5]:
+                world.calls.append(("move_to", {"pos": pos}))
+                raise error
+            return move(*args, pos=pos, **kwargs)
+
+        return patch.object(world, "move_to", side_effect=fail)
+
+    def test_outpost_stall_blocks_same_approach_across_chunk_boundary(self):
+        world, ex, state = self._outpost(pos=(15.5, 67, 0.5))
+        with patch("mcagent.skills.allay_approach.monotonic", return_value=200) as clock:
+            with self._fail_outpost(world, _EarlyMoveStall({"cause": "stop"})):
+                with self.assertRaisesRegex(Replan, "stalled_early"):
+                    drive(AllayDeliverItem(), ex, state)
+            world.st["pos"][0] = 16.5
+            state.set_status(world.status())
+            clock.return_value = 319
+            self.assertTrue(AllayDeliverItem.blocked(state))
+            with self.assertRaises(Replan):
+                drive(AllayDeliverItem(), ex, state)
+            self.assertEqual(ex.acts, ["move_to"])
+            clock.return_value = 320
+            self.assertFalse(AllayDeliverItem.blocked(state))
+            with self.assertRaises(EnvBlocked):
+                drive(AllayDeliverItem(), ex, state)
+            self.assertEqual(ex.acts, ["move_to", "move_to"])
+
+    def test_path_not_found_does_not_block_another_approach(self):
+        world, ex, state = self._outpost(pos=(23.5, 67, 0.5))
+        with self._fail_outpost(world, ApiError("path_not_found", "No path to the goal!")):
+            with self.assertRaises(Replan):
+                drive(AllayDeliverItem(), ex, state)
+        world.st["pos"] = [40.5, 68, 16.5]
+        state.set_status(world.status())
+        self.assertFalse(AllayDeliverItem.blocked(state))
+        with self.assertRaises(EnvBlocked):
+            drive(AllayDeliverItem(), ex, state)
+        self.assertEqual(ex.acts, ["move_to", "move_to"])
+
+    def test_newly_observed_allay_bypasses_outpost_pause(self):
+        from mcagent.skills.allay_approach import observe_allay_approach
+
+        world, ex, state = self._outpost()
+        with patch("mcagent.skills.allay_approach.monotonic", return_value=200) as clock:
+            with self._fail_outpost(world, ApiError("path_not_found", "No path")):
+                with self.assertRaises(Replan):
+                    drive(AllayDeliverItem(), ex, state)
+            self.assertTrue(AllayDeliverItem.blocked(state))
+            observe_allay_approach(ex, state)
+            self.assertTrue(AllayDeliverItem.blocked(state))
+            world.entities.append({"id": 53, "name": "allay", "type": "other", "pos": [2.5, 64.5, 0.5]})
+            clock.return_value += 6
+            observe_allay_approach(ex, state)
+            self.assertFalse(AllayDeliverItem.blocked(state))
+            skill = AllayDeliverItem()
+            drive(skill, ex, state)
+        self.assertEqual(skill.verify_done(state), "")
+        self.assertEqual(ex.acts.count("move_to"), 1)
+        self.assertIn("drop", ex.acts)
+        self.assertEqual(state.count("cookie"), 2)
+
+    def test_loop_keeps_allay_available_after_two_distinct_route_failures(self):
+        from mcagent.loop import CampaignPlanner, LoopConfig, MainLoop
+        from mcagent.skills.base import _COOLDOWN
+
+        class LoopWorld(BiomeWorld):
+            def wait_ready(self, timeout=120):
+                return self.status()
+
+        world = LoopWorld(items={"cookie": 3, "oak_log": 8})
+        ex, state = world.session()
+        memo_for(state).record_landmark("pillager_outpost", (40, 68, 0))
+        goal = "allay_deliver_item_to_player"
+        planner = CampaignPlanner(target_goal=goal)
+
+        def run(max_steps):
+            config = LoopConfig(target_goal=goal, max_steps=max_steps, idle_sleep_s=0, enable_monitor=False,
+                                enable_roadside_scan=False, enable_mob_relog=False)
+            return MainLoop(world, state, ex, planner, config=config, log=lambda *_: None).run()
+
+        with patch.dict(_COOLDOWN, clear=True):
+            with self._fail_outpost(world, ApiError("path_not_found", "No path")):
+                run(1)
+                world.st["pos"] = [16.5, 64.0, 0.5]
+                run(1)
+            world.entities.append({"id": 54, "name": "allay", "type": "other", "pos": [17.5, 64.5, 0.5]})
+            run(3)
+        outpost_moves = [args for name, args in world.calls
+                         if name == "move_to" and args.get("pos") == [40.5, 68.0, 0.5]]
+        self.assertEqual(len(outpost_moves), 2)
+        self.assertIn("drop", ex.acts)
+
+    def test_interrupted_outpost_move_does_not_block_fresh_attempt(self):
+        for code, extra in (
+            ("interrupted", {"cause": "hurt", "inner_code": "path_not_found"}),
+            ("interrupted", {"cause": "stop", "inner_code": "path_not_found"}),
+            ("not_connected", {}),
+        ):
+            with self.subTest(code=code, extra=extra):
+                world, ex, state = self._outpost()
+                with self._fail_outpost(world, ApiError(code, "move interrupted", extra)):
+                    with self.assertRaises(Replan):
+                        drive(AllayDeliverItem(), ex, state)
+                self.assertFalse(AllayDeliverItem.blocked(state))
+                with self.assertRaises(EnvBlocked):
+                    drive(AllayDeliverItem(), ex, state)
+                self.assertEqual(ex.acts, ["move_to", "move_to"])
+
+    def test_confirmed_mine_failure_yields_before_recovery_and_surface_wakes(self):
+        from mcagent.skills.allay_approach import observe_allay_approach
+
+        roof = {(x, 70, z): "stone" for x in range(-2, 4) for z in range(-2, 3)}
+        world, ex, state = self._outpost(pos=(0.5, 67, 0.5), blocks=roof)
+
+        def exit_mine(executor, state, **kwargs):
+            yield {"op": "move_to", "result": executor.move_to(pos=[1.5, 67, 0.5])}
+            return False  # Merely moving within the mine does not count as reaching the surface.
+
+        with self._fail_outpost(world, ApiError("path_not_found", "No path")):
+            with patch("mcagent.skills.allay_approach.return_to_surface_from_mine", side_effect=exit_mine):
+                with self.assertRaises(Replan):
+                    drive(AllayDeliverItem(), ex, state)
+        self.assertEqual([params["pos"] for name, params in world.calls if name == "move_to"],
+                         [[40.5, 68, 0.5], [1.5, 67, 0.5]])
+        self.assertTrue(AllayDeliverItem.blocked(state))
+        world.st["pos"] = [1.5, 71, 0.5]
+        state.set_status(world.status())
+        observe_allay_approach(ex, state)
+        self.assertFalse(AllayDeliverItem.blocked(state))
+        with self.assertRaises(EnvBlocked):
+            drive(AllayDeliverItem(), ex, state)
+        self.assertEqual(ex.acts.count("move_to"), 3)
 
     def test_hand_drop_and_deliver_happy_path(self):
         world = BiomeWorld(

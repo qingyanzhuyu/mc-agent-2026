@@ -6,6 +6,7 @@ from collections.abc import Generator, Mapping, Sequence
 
 from ..client import ApiError
 from ..runtime import EnvBlocked, Executor, Replan, State, has_equipped_armor
+from .allay_approach import ALLAY_RADIUS, allay_approach_blocked, approach_allay_outpost
 from .base import Param, Skill, rec
 from .encounter import _ARROWS, _retreat_clear, combat_melee, shoot_projectile
 from .field import _grounded, equip_item, place_block, scan_blocks, scan_entities
@@ -360,10 +361,14 @@ class ManageWolfArmor(_BiomeSkill):
 class AllayDeliverItem(_BiomeSkill):
     name, goal, description = "allay_deliver_item", "t3:allay_deliver", "给悦灵物品并丢出同类物品等待其捡回交付"
     verified = "live"
-    params = {"radius": Param(int, "搜索悦灵半径", default=24, min=8, max=64)}
+    params = {"radius": Param(int, "搜索悦灵半径", default=ALLAY_RADIUS, min=8, max=64)}
     _done_msg = "未确认悦灵交付同类物品"
     @classmethod
     def blocked(cls, state: State) -> str:
+        return cls._requirements(state) or allay_approach_blocked(state)
+
+    @classmethod
+    def _requirements(cls, state: State) -> str:
         base = _gate(state, _pick_allay_item(state) is not None, "背包缺少数量 >= 2 的可丢弃同类物品")
         if base:
             return base
@@ -372,8 +377,19 @@ class AllayDeliverItem(_BiomeSkill):
             return f"无甲低血(hp={hp:g}<=10)，禁止前往掠夺者前哨站寻找悦灵"
         return ""
     def _run(self, ex: Executor, state: State):
-        st, radius = self._begin(ex, state), self.args["radius"]
-        allays = yield from _req_ents_or_landmark(ex, state, "allay", radius, f"半径 {radius} 格内未发现悦灵", "visible_entity:allay", "pillager_outpost")
+        self._done = False
+        refresh_inventory(ex, state)
+        state.refresh_status(ex.client, max_age_s=0)
+        if reason := self._requirements(state):
+            raise Replan(reason)
+        radius = self.args["radius"]
+        msg = f"半径 {radius} 格内未发现悦灵"
+        try:
+            allays = _req_ents(ex, state, "allay", radius, msg, "visible_entity:allay")
+        except EnvBlocked:
+            if not (yield from approach_allay_outpost(ex, state)):
+                raise
+            allays = _req_ents(ex, state, "allay", radius, msg, "visible_entity:allay")
         st = state.refresh_status(ex.client, max_age_s=0)
         allay = min(allays, key=lambda e: eye_to_point_dist(st, e["pos"]))
         if (item := _pick_allay_item(state)) is None: raise Replan("背包缺少数量 >= 2 的可交付物品")

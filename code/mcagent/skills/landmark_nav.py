@@ -46,6 +46,36 @@ def _collect_anchor_cells(state: State, kinds: str | Sequence[str], *, dimension
     return cells
 
 
+def select_landmark_anchor(
+    state: State, st: dict, kinds: str | Sequence[str], *, min_dist: float = 8.0,
+) -> tuple[str, tuple[int, int, int]] | None:
+    """Select the nearest anchor outside min_dist without moving or refreshing status."""
+    dim = _norm_dim(state)
+    best_dist = float("inf")
+    best_cell = None
+    for cell in _collect_anchor_cells(state, kinds, dimension=dim):
+        try:
+            distance = eye_to_block_dist(st, cell)
+        except Replan:
+            continue
+        if min_dist < distance < best_dist:
+            best_dist, best_cell = distance, cell
+    return (dim, best_cell) if best_cell is not None else None
+
+
+def walk_to_landmark_anchor(
+    ex: Executor, cell: tuple[int, int, int], *, label: str, rng: int = 4,
+) -> Generator[dict, None, dict]:
+    cx, _, cz = block_center(cell)
+    dest = [cx, float(cell[1]), cz]
+    try:
+        receipt = ex.move_to(pos=dest, rng=max(1, int(rng)), timeout=30.0, retries=0)
+    except TypeError:
+        receipt = ex.move_to(pos=dest, rng=max(1, int(rng)))
+    yield rec("move_to", receipt, pos=dest, landmark=label)
+    return receipt
+
+
 def goto_known_landmark_or_biome(
     ex: Executor,
     state: State,
@@ -72,31 +102,10 @@ def goto_known_landmark_or_biome(
     ):
         # 残血危急（<=6.0，如刚逃离蜘蛛/苦力怕仅剩 0.9~2.0 血）严禁立即折返奔赴野外结构地标撞回怪堆（避难所/碉堡回撤除外）
         return False
-    dim = _norm_dim(state)
-    cells = _collect_anchor_cells(state, kinds, dimension=dim)
-    if not cells:
+    anchor = select_landmark_anchor(state, st, kinds, min_dist=min_dist)
+    if anchor is None:
         return False
-
-    ranked: list[tuple[float, tuple[int, int, int]]] = []
-    for cell in cells:
-        try:
-            d = eye_to_block_dist(st, cell)
-        except Replan:
-            continue
-        if d > float(min_dist):
-            ranked.append((d, cell))
-    if not ranked:
-        return False
-
-    _, best_cell = min(ranked, key=lambda item: item[0])
-    cx, cy, cz = block_center(best_cell)
-    dest = [cx, float(best_cell[1]), cz]
-    label = kinds if isinstance(kinds, str) else ",".join(str(k) for k in kinds)
-    try:
-        receipt = ex.move_to(pos=dest, rng=max(1, int(rng)), timeout=30.0, retries=0)
-    except TypeError:
-        receipt = ex.move_to(pos=dest, rng=max(1, int(rng)))
-    yield rec("move_to", receipt, pos=dest, landmark=label)
+    yield from walk_to_landmark_anchor(ex, anchor[1], label=label_check, rng=rng)
     state.refresh_status(ex.client, max_age_s=0)
     return True
 

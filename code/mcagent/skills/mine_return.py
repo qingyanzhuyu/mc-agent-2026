@@ -317,6 +317,10 @@ def _has_broad_natural_ceiling(ex: Executor, cell: Cell) -> bool:
         for dx, dz in _CEILING_SIDES
     )
 
+def has_open_mine_ceiling(ex: Executor, pos: Sequence[float]) -> bool:
+    """Require known clear skyward blocks; unloaded columns are not exit evidence."""
+    return all(is_clear_space(n) or n.endswith(("_leaves", "_log")) for n in _ceiling_names(ex, pos))
+
 
 def _surface_reached(
     ex: Executor, pos: Sequence[float], reference_y: float | None, *,
@@ -333,7 +337,7 @@ def _surface_reached(
         sx, sy, sz = shaft_entry
         if pos[1] < sy - 1.0 or math.hypot(pos[0] - sx - 0.5, pos[2] - sz - 0.5) > 2.0:
             return False
-    return all(is_clear_space(n) or n.endswith(("_leaves", "_log")) for n in _ceiling_names(ex, pos))
+    return has_open_mine_ceiling(ex, pos)
 
 
 def is_underground_in_mine(ex: Executor, state: State) -> bool:

@@ -2115,7 +2115,8 @@ class RulePlanner:
             self.completed_advancements.update(completed_advs)
         self._finish_wood_stock_attempt(skill_name, ok=ok)
         if not count_for_stop_loss:
-            card_hit("C-148", "探矿中断不计入目标整局停损")
+            if skill_name == SmeltIron.name:
+                card_hit("C-148", "探矿中断不计入目标整局停损")
             self._last_selected_goal_id = None
             return None
 

@@ -23,6 +23,7 @@ from ..runtime import (
     EnvBlocked, Executor, Fatal, Replan, Safety, SafetyMonitor, State,
     _accepts_keyword, _inv_fingerprint, has_equipped_armor,
 )
+from ..skills.allay_approach import AllayApproachDeferred, observe_allay_approach
 from ..skills.base import Skill, failure
 from ..skills.camp_access import observe_camp_withdraw_access
 from ..skills.combat_eval import (
@@ -1448,6 +1449,7 @@ class MainLoop:
                 self._maybe_radar_scan()
                 if decision is None:
                     observe_camp_withdraw_access(self.executor, self.state)
+                    observe_allay_approach(self.executor, self.state)
                     decision = self.planner.select(self.state, list(self.recent_failures))
                 if decision.skill is None:
                     if getattr(decision, "stop_episode", False):
@@ -1741,6 +1743,7 @@ class MainLoop:
                         ):
                             self._mark_relog_escape_failure()
                         environment = e if isinstance(e, EnvBlocked) and not needs_session_recovery else None
+                        route_deferred = isinstance(e, AllayApproachDeferred)
                         outcome = "env_blocked" if environment is not None else (
                             "session_interrupted" if spawn_unready else "replan"
                         )
@@ -1751,18 +1754,21 @@ class MainLoop:
                             self.planner.record_environment_block(active_skill, environment, self.state)
                         else:
                             skills_replan += 1
-                            if code in ("path_not_found", "stalled") and not needs_session_recovery:
+                            if code in ("path_not_found", "stalled") and not needs_session_recovery and not route_deferred:
                                 streak = self._path_failures.get(scope, 0) + 1
                                 self._path_failures[scope] = streak
                             elif not spawn_unready:
                                 self._path_failures.pop(scope, None)
-                        retry_delay = self._finish_skill_attempt(
-                            active_skill, outcome, code, skill_dt, path_streak=streak,
-                            ordinary_cooldown=environment is None and not spawn_unready and not (
-                                failed_name == "emergency_escape" and code == "busy"
-                            ),
-                            session_interrupted=needs_session_recovery or self._is_dead_now(),
-                        )
+                        if route_deferred:
+                            self._fast_fail_streak = None
+                        else:
+                            retry_delay = self._finish_skill_attempt(
+                                active_skill, outcome, code, skill_dt, path_streak=streak,
+                                ordinary_cooldown=environment is None and not spawn_unready and not (
+                                    failed_name == "emergency_escape" and code == "busy"
+                                ),
+                                session_interrupted=needs_session_recovery or self._is_dead_now(),
+                            )
                         if self.observer is not None:
                             if not needs_session_recovery and (self.state.st.get("sneaking") or self.state.st.get("blocking")):
                                 try:
@@ -1788,7 +1794,7 @@ class MainLoop:
                                 failed_name,
                                 ok=False,
                                 elapsed_s=skill_dt,
-                                count_for_stop_loss=self._count_for_stop_loss(active_skill),
+                                count_for_stop_loss=not route_deferred and self._count_for_stop_loss(active_skill),
                                 completed_advs=(
                                     set(self.observer.server_advancements)
                                     if self.observer is not None
