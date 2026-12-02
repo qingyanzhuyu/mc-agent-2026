@@ -24,6 +24,7 @@ from ..runtime import (
 from ..skills import REGISTRY, Skill, bind_args, make
 from ..skills import base as skill_base
 from ..skills import camp_plan as _camp_plan
+from ..skills.camp_access import withdraw_targets
 from ..skills.combat import HuntMob, HuntStanceBlocked
 from ..skills.combat_scene import gate_reason as combat_gate_reason, has_new_ground_support
 from ..skills.declutter import PRESSURE_SLOTS
@@ -2177,6 +2178,21 @@ class RulePlanner:
             pickup = self._try_make("smelt_iron", {"collect_only": True}, state)
             if pickup is not None:
                 return PlanDecision(pickup, "rule", "附近铁锭熔炉租约即将到期，优先回炉取铁")
+        # Fixed objectives can defer their prerequisites for a nearby respawn resupply.
+        if not self.target_goal or (
+            state.death_epoch > 0
+            and (
+                not best_pickaxe(state)
+                or (not has_equipped_armor(state) and not any(state.count(s) for s in _camp_plan.SWORD_ORDER))
+            )
+            and withdraw_targets(state, max_eye_dist=24.0)
+        ):
+            wd = self._try_make("manage_camp_chest", {"mode": "withdraw"}, state)
+            if wd is not None:
+                self._last_selected_goal_id = None
+                if self.target_goal:
+                    card_hit("C-432", "重生缺装且近处有可取补给，保留目标并优先取箱")
+                return PlanDecision(wd, "rule", "重生/缺装回营地箱取装备")
         if self.target_goal:
             return None
 
@@ -2184,11 +2200,6 @@ class RulePlanner:
         dim = str(st.get("dimension") or "overworld").removeprefix("minecraft:").strip().lower() or "overworld"
         day = is_daytime(state)
         memo = memo_for(state)
-
-        # Withdraw dispatch uses the same parameter gate as model selection.
-        wd = self._try_make("manage_camp_chest", {"mode": "withdraw"}, state)
-        if wd is not None:
-            return PlanDecision(wd, "rule", "重生/缺装回营地箱取装备")
 
         # 6. Respawn Step 2: Armed Controlled Corpse Recovery (严禁空手无食裸装捡尸)
         restore = inventory_food_restore(state)

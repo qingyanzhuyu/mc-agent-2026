@@ -67,9 +67,10 @@ def withdraw_safe(state: State, status: Mapping) -> bool:
             and safe_for_night_work(state, status, clear_dist=10.0))
 
 
-def withdraw_route_allowed(state: State, status: Mapping, dim: str, cell: Cell, origin: Point3) -> bool:
+def withdraw_route_allowed(state: State, status: Mapping, dim: str, cell: Cell, origin: Point3, *,
+                           max_eye_dist: float = _MAX_TRIP) -> bool:
     distance = eye_to_block_dist(status, cell)
-    if distance > _MAX_TRIP:
+    if distance > max_eye_dist:
         return False
     # Leave a working miner underground; walking to a box already in eye range is not a return trip.
     if (distance > INTERACT_EYE_REACH and dim == "overworld" and best_pickaxe(state)
@@ -95,7 +96,7 @@ def withdraw_on_backoff(state: State, dim: str, cell: Cell, origin: Point3) -> b
     return False
 
 
-def withdraw_targets(state: State) -> list[tuple[str, Cell]]:
+def withdraw_targets(state: State, *, max_eye_dist: float = _MAX_TRIP) -> list[tuple[str, Cell]]:
     status = state_snap(state)
     if not withdraw_safe(state, status):
         return []
@@ -126,7 +127,7 @@ def withdraw_targets(state: State) -> list[tuple[str, Cell]]:
             # Do not interrupt routine work to inspect an unverified stock ledger.
             wanted = needed or (bare_respawn and role not in by_role
                                 and eye_to_block_dist(status, cell) <= INTERACT_EYE_REACH)
-        if (wanted and withdraw_route_allowed(state, status, dim, cell, origin)
+        if (wanted and withdraw_route_allowed(state, status, dim, cell, origin, max_eye_dist=max_eye_dist)
                 and not withdraw_on_backoff(state, dim, cell, origin)):
             targets.setdefault(cell, role or "kit")
     return [(role, cell) for cell, role in targets.items()]

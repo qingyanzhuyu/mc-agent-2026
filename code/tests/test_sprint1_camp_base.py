@@ -13,6 +13,7 @@ from mcagent.client import ApiError
 from mcagent.loop.engine import LoopConfig, MainLoop
 from mcagent.loop.policy import CampaignPlanner, RulePlanner
 from mcagent.planner.llm import LLMClient
+from mcagent.planner.objective import Objective
 from mcagent.runtime import EnvBlocked, Replan, State
 from mcagent.skills import REGISTRY, contract_errors, load_all, make
 from mcagent.skills.base import FORBIDDEN_PARAMS, PARAM_TYPES, _COOLDOWN, failure
@@ -1379,6 +1380,52 @@ class ManageCampChestSkillTests(unittest.TestCase):
         expected_left = {"iron_pickaxe": 1, "cooked_beef": 4}
         self.assertEqual(world.containers[(6, 64, 0)], expected_left)
         self.assertEqual(memo.get_camp()["stored_items"], expected_left)
+
+    def test_campaign_withdraws_near_spawn_before_armor_prerequisites(self):
+        chest = (9, 64, 0)
+        for items, stock in (
+            ({}, {"wooden_pickaxe": 1}),
+            ({}, {"iron_sword": 1, "iron_helmet": 1}),
+            ({"stone_pickaxe": 1}, {"iron_sword": 1, "iron_helmet": 1}),
+        ):
+            with self.subTest(items=items, stock=stock):
+                world = CampGridWorld(
+                    blocks={**self._flat_floor(), chest: "chest"},
+                    items=items, containers={chest: stock},
+                )
+                world.st["is_day"] = True
+                ex, state = world.session()
+                state._record_death()
+                memo_for(state).set_camp(chest, chest=chest, stored_items=stock)
+                planner = CampaignPlanner(target_goal="obtain_armor")
+                objective = Objective(goal_id="obtain_armor", budget_s=150, source="rule", started_at=0, why="")
+                planner.set_objective(objective)
+
+                decision = planner.select(state, [])
+
+                self.assertEqual(decision.skill.name, "manage_camp_chest")
+                self.assertEqual(decision.skill.args["mode"], "withdraw")
+                self.assertIs(decision.objective, objective)
+                drive(decision.skill, ex, state)
+                for item in stock:
+                    self.assertEqual(state.count(item), 1, item)
+
+    def test_campaign_keeps_armor_prerequisites_without_nearby_respawn_stock(self):
+        for after_death, chest_x, stock in (
+            (False, 9, {"wooden_pickaxe": 1}),
+            (True, 30, {"wooden_pickaxe": 1}),
+            (True, 9, {}),
+        ):
+            with self.subTest(after_death=after_death, chest_x=chest_x, stock=stock):
+                state = _make_state()
+                state.set_status({**state.snapshot(), "is_day": True})
+                if after_death:
+                    state._record_death()
+                chest = (chest_x, 64, 0)
+                memo_for(state).set_camp(chest, chest=chest, stored_items=stock)
+                planner = CampaignPlanner(target_goal="obtain_armor")
+
+                self.assertEqual(planner.select(state, []).skill.name, "gather_wood")
 
     def test_withdraw_same_blocked_start_only_paths_once_per_stance_budget(self):
         chest = (6, 64, 0)
