@@ -33,11 +33,12 @@ from ..skills.mine_return import (
     carve_crafting_table_recess, craft_mine_exit_pick, has_return_mine_trail, invalidate_mine_trails, is_underground_in_mine,
     prepare_crafting_table_spot, record_mine_trail, return_to_surface_from_mine,
 )
-from ..skills.mining import MiningToolUnavailable, prepare_mining_pick
 from ..skills.night_shelter import (
     hostile_clear, is_night_pickaxe_window, is_night_shelter_window, safe_for_night_work, shelter_at_stance,
 )
-from ..skills.ore_ledger import mine_reachable_ores_and_record, ore_category
+from ..skills.ore_ledger import (
+    mine_reachable_ores_and_record, pickaxe_for_ore, record_ore_observations, required_picks_for_ore,
+)
 from ..skills.reach import settle_dry_landing
 from ..skills.recipes import (
     CRAFT_EMPTY_RETRIES, RECIPES, CraftWindowFault, check_craft_window_backoff, craft_bag_counts, craft_once,
@@ -2987,6 +2988,8 @@ class MineStone(Skill):
     _STAIR_STEP_LIMIT = 10
     _STAIR_FLUIDS = frozenset({"water", "flowing_water", "bubble_column", "lava", "flowing_lava"})
     _FALLING_BLOCKS = frozenset({"sand", "red_sand", "gravel"})
+    _ORDINARY_ROCK = frozenset((*STONE_Targets, "andesite", "diorite", "granite", "tuff"))
+    _CHEAP_PICKS = ("copper_pickaxe", "stone_pickaxe")
 
     def _collected(self, state: "State", start: int) -> int:
         return total_cobble(state) - start + self._upgrade_spent
@@ -3021,30 +3024,63 @@ class MineStone(Skill):
             raise Replan("背包已无镐，停止采石并重新准备工具")
         return pick
 
-    def _prepare_pickaxe(self, ex: "Executor", state: "State") -> Iterator[dict]:
+    def _prepare_pickaxe(
+        self, ex: "Executor", state: "State", *, ordinary: bool = False, reserve: int = 0, keep_held: bool = False,
+    ) -> Iterator[dict]:
         # equip/dig 会使背包失效；不能凭旧 status.held 或技能启动时的工具继续挖石。
         inv = state.refresh_inventory(ex.client)
+        held = inv.get("held", state.st.get("held")) or {}
+        held_name = bare(held.get("name"))
+        if keep_held and held_name in self._CHEAP_PICKS and state.count(held_name):
+            return
         pick = self._require_pickaxe(state)
+        best = pick
+        if ordinary:
+            cheap = None
+            for entry in chain((held,), inv.get("items") or ()):
+                if not isinstance(entry, Mapping):
+                    continue
+                name = bare(entry.get("name"))
+                if name not in self._CHEAP_PICKS:
+                    continue
+                dur = entry.get("durability")
+                if not (isinstance(dur, (list, tuple)) and dur and type(dur[0]) is int and dur[0] > reserve):
+                    continue
+                cheap = name
+                if name == held_name or name == self._CHEAP_PICKS[0]:
+                    break
+            if cheap is not None:
+                pick = cheap
+        yield from self._equip_mining_pick(ex, state, inv, pick)
+        if pick != best:
+            card_hit("C-204", "普通岩石选用有余量的石镐或铜镐而非默认镐")
+
+    def _equip_mining_pick(self, ex: "Executor", state: "State", inv: dict, pick: str) -> Iterator[dict]:
         held = inv.get("held", state.st.get("held")) or {}
         if bare(held.get("name")) != pick:
             yield rec("equip", ex.equip(pick, "hand"), item=pick)
             inv = state.refresh_inventory(ex.client)
             self._require_pickaxe(state)
-            if "held" in inv and bare((inv.get("held") or {}).get("name")) != pick:
+            if not state.count(pick) or ("held" in inv and bare((inv.get("held") or {}).get("name")) != pick):
                 raise Replan("装备镐后手持未确认，停止采石并重新观察工具")
 
-    def _prepare_stair_pickaxe(self, ex: "Executor", state: "State", name: str) -> Generator[dict, None, bool]:
-        if ore_category(name) == "copper_ore":
-            try:
-                yield from prepare_mining_pick(ex, state)
-            except MiningToolUnavailable:
+    def _prepare_stair_pickaxe(
+        self, ex: "Executor", state: "State", name: str, pos, *, reserve: int = 0,
+    ) -> Generator[dict, None, bool]:
+        if required_picks_for_ore(name):
+            inv = state.refresh_inventory(ex.client)
+            pick = pickaxe_for_ore(state, name)
+            if pick is None:
+                record_ore_observations(state, ({"name": name, "pos": pos},))
+                card_hit("C-204", "缺少合规镐，保留实测矿块并跳过开挖")
                 return False
+            yield from self._equip_mining_pick(ex, state, inv, pick)
         elif (
             name not in PEEL_SURFACE
             and name not in ("sand", "red_sand", "gravel", "clay", "snow", "snow_layer", "snow_block", "powder_snow", "leaves")
             and not name.endswith("_leaves")
         ):
-            yield from self._prepare_pickaxe(ex, state)
+            yield from self._prepare_pickaxe(ex, state, ordinary=name in self._ORDINARY_ROCK, reserve=reserve)
         return True
 
     def _check_dig_tool(self, state: "State", result: dict) -> None:
@@ -3190,9 +3226,9 @@ class MineStone(Skill):
         dim = _dim_of(st)
         if candidates:
             yield from self._maybe_upgrade_pick(ex, state, want, check_safety=check_safety)
-            yield from self._prepare_pickaxe(ex, state)
 
         while candidates and digs < want:
+            yield from self._prepare_pickaxe(ex, state, ordinary=True)
             st, cur = _refresh_night_starter_stance(ex, state, origin, radius=1.0, min_health=hp)
             for i, pos in enumerate(candidates):
                 if (_is_under_feet(cur, pos) or not can_reach_block(ex, st, pos, reach=DIG_EYE_REACH)
@@ -3225,7 +3261,7 @@ class MineStone(Skill):
         self._shelter_mining = shelter_at_stance(state, st) is not None
         if self._shelter_mining:
             yield from mine_in_shelter(
-                ex, state, self.args["count"], prepare_pick=self._prepare_pickaxe, check_pick=self._check_dig_tool,
+                ex, state, self.args["count"], prepare_pick=self._prepare_stair_pickaxe, check_pick=self._check_dig_tool,
             )
             return
         if self.args["night_start"]:
@@ -3236,7 +3272,7 @@ class MineStone(Skill):
         state.refresh_inventory(ex.client)
         start_cobble, want, memo, vc = total_cobble(state), int(self.args["count"]), memo_for(state), _voxel_cache(state)
         yield from self._maybe_upgrade_pick(ex, state, want)
-        yield from self._prepare_pickaxe(ex, state)
+        yield from self._prepare_pickaxe(ex, state, keep_held=True)
         bad_positions: set[tuple[int, int, int]] = set()
         stair_origin: Optional[tuple[int, int, int, int, int]] = None
         stair_step, stair_steps_taken, approach_moves = 0, 0, 0
@@ -3379,7 +3415,7 @@ class MineStone(Skill):
                                 stair_origin, reobserve_stair = None, True
                                 break
                             if bname and bname not in AIR and bname != "crafting_table":
-                                if not (yield from self._prepare_stair_pickaxe(ex, state, bname)):
+                                if not (yield from self._prepare_stair_pickaxe(ex, state, bname, [sx, clear_y, sz])):
                                     stair_origin, reobserve_stair = None, True
                                     break
                                 st_now = state.refresh_status(ex.client, max_age_s=0)
@@ -3442,7 +3478,7 @@ class MineStone(Skill):
                                 and bname == dug_stair_cells.get(clear_y)
                                 and bname not in self._STAIR_FLUIDS and bname not in self._FALLING_BLOCKS
                                 and bname not in ("crafting_table", "bedrock")
-                                and (yield from self._prepare_stair_pickaxe(ex, state, bname))
+                                and (yield from self._prepare_stair_pickaxe(ex, state, bname, clear_pos))
                             ):
                                 cur = state.refresh_status(ex.client, max_age_s=0).get("pos") or state.pos
                                 if not _is_under_feet(cur, clear_pos):
@@ -3535,7 +3571,7 @@ class MineStone(Skill):
                         continue
             dig_pos, dug_res = target, None
             try:
-                yield from self._prepare_pickaxe(ex, state)
+                yield from self._prepare_pickaxe(ex, state, ordinary=True)
                 st, cur = _refresh_stance(ex, state)
                 if _is_under_feet(cur, target) or not can_reach_block(ex, st, target, reach=API_DIG_EYE_REACH):
                     bad_positions.add(t_key)

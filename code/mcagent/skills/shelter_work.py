@@ -265,7 +265,7 @@ def _covered_face(ex, state, st, info, *, materials, has_pick, cells=None, probe
             break
         else:
             if can_reach_block(ex, st, cell, reach=DIG_EYE_REACH, cache=blocks):
-                return cell, needs_pick
+                return cell, needs_pick, name
     return None
 
 
@@ -399,9 +399,10 @@ def mine_in_shelter(ex, state, count, *, prepare_pick, check_pick):
                 raise Replan("洞内已露出可采石面，本趟开挖预算已用尽")
             state.set_sealed_shelter({**info, "soft_budget_probe_at": monotonic() + _SOFT_BUDGET_PROBE_INTERVAL_S})
             raise _soft_budget_blocked()
-        cell, needs_pick = target
+        cell, needs_pick, name = target
         if needs_pick:
-            yield from prepare_pick(ex, state)
+            if not (yield from prepare_pick(ex, state, name, cell, reserve=info.get("exit_pick_uses") or 0)):
+                raise Replan("洞内矿石缺少合规镐，保留矿块")
             st, info = require_shelter_worksite(ex, state, mining_site=mining_site)
             if not can_reach_block(ex, st, cell, reach=DIG_EYE_REACH):
                 raise Replan("洞内采矿站位已经变化")
@@ -436,7 +437,7 @@ def _local_station(ex, state, kinds, *, idle_furnace=False):
         target = _covered_face(ex, state, st, info, materials=_SOFT_DIG_BLOCKS | _STONE, has_pick=bool(pick), cells=slots)
         if target is None:
             return None
-        cell, needs_pick = target
+        cell, needs_pick, _ = target
         if needs_pick:
             yield rec("equip", ex.equip(pick, "hand", stop_on=("hurt", "death")), item=pick)
             st, info = require_shelter_worksite(ex, state)

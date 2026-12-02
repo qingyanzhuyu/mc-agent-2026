@@ -205,14 +205,21 @@ class RichGridWorld(GridWorld):
 
 
 class MineStoneGridWorld(RichGridWorld):
-    def __init__(self, blocks, *, rollback_cell=None, reject_plug=False):
-        super().__init__(blocks=blocks, items={"stone_pickaxe": 1, "dirt": 2})
-        self.st["held"] = {"name": "stone_pickaxe"}
+    def __init__(self, blocks, *, rollback_cell=None, reject_plug=False, pick_uses=None):
+        self.pick_uses = pick_uses or {}
+        picks = {pick: 1 for pick in pick_uses} if pick_uses else {"stone_pickaxe": 1}
+        super().__init__(blocks=blocks, items={**picks, "dirt": 2})
+        self.st["held"] = {"name": next(iter(picks))}
         self.rollback_cell = rollback_cell
         self.reject_plug = reject_plug
 
     def inventory(self, timeout=10):
-        return {**super().inventory(timeout), "held": self.st["held"]}
+        inv = super().inventory(timeout)
+        held = self.st["held"].copy()
+        for entry in [held, *inv["items"]]:
+            if (pick := entry.get("name")) in self.pick_uses:
+                entry["durability"] = [self.pick_uses[pick], 250]
+        return {**inv, "held": held}
 
     def equip(self, item, slot="hand", *, stop_on=None):
         result = super().equip(item, slot, stop_on=stop_on)
@@ -227,10 +234,16 @@ class MineStoneGridWorld(RichGridWorld):
 
     def dig(self, pos, collect=True, *, stop_on=None):
         cell = tuple(pos)
-        tool = self.st["held"]["name"]
+        tool = self.st["held"].get("name", "hand")
         name = self.blocks.get(cell)
         warning = name in ("coal_ore", "terracotta") and tool == "dirt"
+        warning |= name == "redstone_ore" and tool != "iron_pickaxe"
         result = super().dig(pos, collect=collect and not warning, stop_on=stop_on)
+        if tool in self.pick_uses:
+            self.pick_uses[tool] -= 1
+            if self.pick_uses[tool] == 0:
+                del self.items[tool]
+                self.st["held"] = {}
         if cell == self.rollback_cell:
             # 故障注入：服务端回滚方块，同时主手已被切走。
             self.blocks[cell] = name
@@ -244,6 +257,87 @@ class MineStoneGridWorld(RichGridWorld):
 class MineStoneStairToolTests(unittest.TestCase):
     def setUp(self):
         reset_world_memo()
+
+    def test_surface_stone_prefers_either_durable_cheap_pick_to_held_iron(self):
+        for cheap in ("stone_pickaxe", "copper_pickaxe"):
+            with self.subTest(cheap=cheap):
+                world = MineStoneGridWorld({(1, 65, 0): "stone"}, pick_uses={"iron_pickaxe": 16, cheap: 8})
+                ex, state = world.session()
+
+                steps = drive(make("mine_stone", {"count": 1}), ex, state)
+
+                cut = next(s["result"] for s in steps if s["op"] == "dig")
+                self.assertEqual((cut["dug"], cut["tool"]), ("stone", cheap))
+                self.assertEqual(state.count("cobblestone"), 1)
+                self.assertEqual(world.pick_uses["iron_pickaxe"], 16)
+
+    def test_surface_stone_uses_iron_only_when_the_stone_pick_breaks(self):
+        world = MineStoneGridWorld(
+            {(1, 65, 0): "stone", (2, 65, 0): "stone"},
+            pick_uses={"iron_pickaxe": 16, "stone_pickaxe": 1},
+        )
+        ex, state = world.session()
+
+        steps = drive(make("mine_stone", {"count": 2}), ex, state)
+
+        self.assertEqual([s["result"]["tool"] for s in steps if s["op"] == "dig"], ["stone_pickaxe", "iron_pickaxe"])
+        self.assertEqual(state.count("cobblestone"), 2)
+        self.assertEqual(state.count("stone_pickaxe"), 0)
+        self.assertEqual(world.pick_uses["iron_pickaxe"], 15)
+
+    def test_stair_uses_stone_for_andesite_but_switches_to_iron_for_redstone(self):
+        world = MineStoneGridWorld(
+            {(0, 63, 0): "bedrock", (1, 65, 0): "andesite", (1, 64, 0): "andesite",
+             (1, 63, 0): "redstone_ore", (1, 62, 0): "bedrock", (2, 62, 0): "stone"},
+            pick_uses={"iron_pickaxe": 16, "stone_pickaxe": 8},
+        )
+        ex, state = world.session()
+
+        steps = drive(make("mine_stone", {"count": 1}), ex, state)
+
+        self.assertEqual(
+            [(s["result"]["dug"], s["result"]["tool"]) for s in steps if s["op"] == "dig"],
+            [("andesite", "stone_pickaxe"), ("andesite", "stone_pickaxe"),
+             ("redstone_ore", "iron_pickaxe"), ("stone", "stone_pickaxe")],
+        )
+        self.assertEqual(state.count("cobblestone"), 1)
+        self.assertEqual(world.pick_uses["iron_pickaxe"], 15)
+        self.assertEqual(state.pos, [1.5, 63.0, 0.5])
+
+    def test_stair_skips_iron_tier_ore_without_a_legal_pick_and_takes_the_side_column(self):
+        ore = (1, 64, 0)
+        world = MineStoneGridWorld({
+            (1, 65, 0): "andesite", ore: "redstone_ore", (1, 62, 0): "bedrock",
+            (-1, 62, 0): "bedrock", (-2, 62, 0): "stone",
+        }, pick_uses={"stone_pickaxe": 8})
+        ex, state = world.session()
+
+        drive(make("mine_stone", {"count": 1}), ex, state)
+
+        self.assertEqual(world.blocks[ore], "redstone_ore")
+        self.assertEqual(state.count("cobblestone"), 1)
+        self.assertEqual(state.pos, [-0.5, 63.0, 0.5])
+
+    def test_shelter_mining_prefers_cheap_pick_only_above_the_exit_reserve(self):
+        for uses, expected in ((8, "stone_pickaxe"), (2, "iron_pickaxe")):
+            with self.subTest(uses=uses):
+                blocks = {(x, y, z): "bedrock" for x in range(-1, 3) for y in range(63, 67) for z in range(-1, 2)}
+                del blocks[0, 64, 0], blocks[0, 65, 0]
+                blocks[1, 65, 0] = "stone"
+                world = MineStoneGridWorld(blocks, pick_uses={"iron_pickaxe": 16, "stone_pickaxe": uses})
+                world.st.update(dimension="overworld", is_day=False, time_of_day=18000)
+                ex, state = world.session()
+                state.set_sealed_shelter({
+                    "pos": state.pos, "dim": "overworld", "kind": "dig3_fill1", "cap": (0, 66, 0),
+                    "exit_cells": ((-1, 65, 0),), "exit_plan": {"seal_cells": ((0, 66, 0),)}, "exit_pick_uses": 2,
+                })
+
+                steps = drive(make("mine_stone", {"count": 1}), ex, state)
+
+                cut = next(s["result"] for s in steps if s["op"] == "dig")
+                self.assertEqual((cut["dug"], cut["tool"]), ("stone", expected))
+                self.assertEqual(state.count("cobblestone"), 1)
+                self.assertTrue(state.is_in_sealed_shelter())
 
     def test_mine_stone_restores_pick_after_dirt_plug_before_cutting_ore_or_terracotta(self):
         for block in ("coal_ore", "terracotta"):
