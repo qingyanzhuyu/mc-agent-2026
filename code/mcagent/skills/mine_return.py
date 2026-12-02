@@ -9,15 +9,16 @@ from __future__ import annotations
 import logging
 import math
 from collections.abc import Callable, Collection, Generator, Iterator, Mapping, Sequence
+from contextlib import closing
 from dataclasses import dataclass, field
 from statistics import median
-from time import monotonic
+from time import monotonic, sleep
 from typing import Any, NamedTuple, Optional
 from weakref import WeakKeyDictionary
 
 from ..cardhit import card_hit
 from ..client import FATAL, ApiError
-from ..runtime import EnvBlocked, Executor, Replan, State
+from ..runtime import EnvBlocked, Executor, Replan, Safety, State
 from .base import failure, rec
 from .camp_plan import is_protected_cell
 from .items import (
@@ -36,7 +37,7 @@ from .items import (
 )
 from .mining import CARDINALS, SOLID_SUPPORT, matches_fluid, prepare_mining_pick
 from .nav import overlaps_player_aabb, step_up_1x2
-from .nav_control import available as control_available, control_climb_stair
+from .nav_control import available as control_available, control_climb_stair, stair_face_distance, stair_recenter_target
 from .observations import refresh_inventory as _fresh_inventory
 from .ore_ledger import pickaxe_for_ore, record_ore_observations, required_picks_for_ore
 from .recipes import (
@@ -77,6 +78,12 @@ _SURFACE_ANCHOR_RADIUS = 96.0  # 水平距离，井深不影响地表锚点是�
 _CEILING_SIDES = ((2, 0), (-2, 0), (0, 2), (0, -2))
 _TRAIL_MOVE_TIMEOUT_S = 10.0
 _TRAIL_ENTRY_COOLDOWN_S = 30.0
+_TRAIL_STAIR_FRESH_S = 30.0
+_TRAIL_STAIR_TAIL_RADIUS = 8.0
+_TRAIL_TAIL_SKIP_RADIUS = 2.5
+_TRAIL_STAIR_EDGE_MARGIN = 0.35
+_TRAIL_LANDING_S = 0.5
+_TRAIL_LANDING_POLL_S = 0.05
 _TABLE_ROUTE_COOLDOWN_S = 120.0
 _TABLE_ROUTE_STANCE_RADIUS = 4.0
 _LOW_EXIT_PICK = 6
@@ -1166,10 +1173,195 @@ def _climb_out_stairs(
     return False
 
 
+def _fail_trail(state: State, trail: _MineTrail, code: str) -> None:
+    if (log := _trail_log(state)) is not None and trail in log.trails:
+        now = monotonic()
+        log.cooldowns = {cell: until for cell, until in log.cooldowns.items() if until > now}
+        log.cooldowns[block_cell(trail.waypoints[0])] = now + _TRAIL_ENTRY_COOLDOWN_S
+        invalidate_mine_trails(state, reason=code, trail=trail)
+
+
+def _trail_is_fresh(trail: _MineTrail) -> bool:
+    return monotonic() - trail.recorded_at <= _TRAIL_STAIR_FRESH_S
+
+
+def _check_trail_preemption(ex: Executor, epoch: int) -> None:
+    if ex._preempt_epoch != epoch:
+        raise Replan("矿道短阶恢复被安全层抢占")
+
+
+def _await_trail_tread(
+    ex: Executor, state: State, start: Cell, target: Cell, safe: Callable[[dict], bool],
+) -> bool:
+    """After a guarded pulse and release, observe only within the two stair columns."""
+    deadline = monotonic() + _TRAIL_LANDING_S
+    polling = False
+    sx, sy, sz = start
+    tx, _, tz = target
+    while safe(state.st) and (remaining := deadline - monotonic()) > 0:
+        try:
+            st = state.refresh_status(ex.client, max_age_s=0, timeout_s=remaining)
+        except TimeoutError:
+            return False
+        except ApiError as err:
+            if err.code in ("network", "rate_limited", "not_ready"):
+                return False
+            raise
+        if not safe(st) or monotonic() >= deadline:
+            return False
+        cell = block_cell(st["pos"])
+        if st.get("on_ground") is True:
+            return cell == target
+        if (st.get("on_ground") is not False or (cell[0], cell[2]) not in ((sx, sz), (tx, tz))
+                or not sy <= st["pos"][1] <= sy + 1.5):
+            return False
+        if not polling:
+            card_hit("C-185", "原路短阶松键后仍在安全窗内，限时复读落点")
+            polling = True
+        remaining = deadline - monotonic()
+        if remaining <= 0:
+            return False
+        sleep(min(_TRAIL_LANDING_POLL_S, remaining))
+    return False
+
+
+def _recover_trail_stall(
+    ex: Executor, state: State, trail: _MineTrail, scope: tuple[str, int, int],
+    start: Sequence[float], segment_tail: int, failed_idx: int, epoch: int,
+) -> Generator[dict, None, int | None]:
+    """Rebase the return cursor on a grounded, observed tread, not the failed move's goal."""
+    wps = trail.waypoints
+    before = block_cell(start)
+    _check_trail_preemption(ex, epoch)
+    health, hurt_at = state.st.get("health", 20), state.last_hurt_at
+    safety = Safety(state.config)
+
+    def safe(st: dict) -> bool:
+        _check_trail_preemption(ex, epoch)
+        pos = st.get("pos")
+        return (state.world_scope() == scope and _trail_is_fresh(trail) and _dry_stance(st)
+                and st.get("ready") is True and not (st.get("on_fire") or st.get("in_vehicle"))
+                and state.last_hurt_at <= hurt_at and st.get("health", 20) >= health
+                and isinstance(pos, (list, tuple)) and len(pos) == 3
+                and all(isinstance(v, (int, float)) and math.isfinite(v) for v in pos)
+                and not any(h["severity"] == "urgent" or h["kind"] == "flee" for h in safety.hazards(state)))
+
+    st, pos, _ = _cur_status(ex, state)
+    if (not safe(st) or st.get("on_ground") is not True
+            or math.dist(pos, wps[-1]) > _TRAIL_STAIR_TAIL_RADIUS or not _local_waypoint(pos, wps[failed_idx])):
+        return None
+    stance = block_cell(pos)
+    if (stance == before or stance[1] < before[1]
+            or (stance[1] == before[1] and math.dist(pos, wps[failed_idx]) >= math.dist(start, wps[failed_idx]))):
+        return None
+    cursor = None
+    for idx in range(segment_tail, failed_idx - 1, -1):
+        recorded = block_cell(wps[idx])
+        if recorded == before:
+            cursor = None  # Forget treads behind the pre-stall position, even on a loop.
+        elif recorded == stance and cursor is None:
+            cursor = idx
+    if cursor is None:
+        return None
+    card_hit("C-185", "大跳停滞后在鲜活尾段的记录格重新定位")
+
+    recentered = False
+    for _ in range(2):
+        if cursor == failed_idx:
+            break
+        wp = wps[cursor - 1]
+        target = block_cell(wp)
+        x, y, z = stance
+        tx, ty, tz = target
+        direction = (tx - x, tz - z)
+        if (ty != y + 1 or abs(direction[0]) + abs(direction[1]) != 1
+                or math.dist(wp, wps[-1]) > _TRAIL_STAIR_TAIL_RADIUS):
+            return None
+
+        def at_cell(st: dict, cell: Cell) -> bool:
+            return safe(st) and st.get("on_ground") is True and block_cell(st["pos"]) == cell
+
+        def climb() -> Generator[dict, None, bool | None]:
+            def can_press(pos: Sequence[float]) -> bool:
+                latest = state.st
+                return (at_cell(latest, stance) and latest["pos"] == pos
+                        and stair_face_distance(pos, stance, direction) > _TRAIL_STAIR_EDGE_MARGIN + 1e-6)
+
+            def confirm() -> bool:
+                return _await_trail_tread(ex, state, stance, target, safe)
+
+            try:
+                with closing(control_climb_stair(ex, state, direction, start_cell=stance,
+                                                 can_press=can_press, confirm_landing=confirm)) as motion:
+                    while safe(state.st):
+                        try:
+                            step = next(motion)
+                        except StopIteration as done:
+                            return done.value
+                        if step.get("jump") and step["result"] is not None:
+                            card_hit("C-185", "核验通过的原路短阶发出单次跳跃")
+                        yield step
+            except (ApiError, Replan) as err:
+                if _is_preemption(err) or failure(err)[0] not in _ROUTE_ERRS | {"network"}:
+                    raise
+            return False
+
+        if not at_cell(state.st, stance):
+            return None
+        # Keep the previous same-cell recenter, at most once and only before any press on this edge.
+        pos = state.st["pos"]
+        near_face = stair_face_distance(pos, stance, direction) <= _TRAIL_STAIR_EDGE_MARGIN + 1e-6
+        climbed = None if near_face else (yield from climb())
+        if climbed is None and not recentered and at_cell(state.st, stance):
+            center = stair_recenter_target(ex, state.st["pos"], target)
+            if center is not None and at_cell(state.st, stance):
+                recentered = True
+                fields = dict(reason="mine_trail_recenter", from_cell=stance, target_cell=target, pos=list(center))
+                try:
+                    moved = ex.move_to(pos=list(center), rng=0, timeout=1.0, retries=0, stop_on=("hurt", "death"))
+                except Replan as err:
+                    code, _ = failure(err)
+                    if _is_preemption(err) or code not in _ROUTE_ERRS:
+                        raise
+                    yield rec("move_to", error_code=code, **fields)
+                    _check_trail_preemption(ex, epoch)
+                    _cur_status(ex, state)
+                    return None
+                card_hit("C-185", "原路短阶起跳前在同格回中")
+                yield rec("move_to", moved, **fields)
+                _check_trail_preemption(ex, epoch)
+                if moved.get("interrupted_by"):
+                    raise Replan("矿道回中被中断") from ApiError("interrupted", str(moved["interrupted_by"]))
+                st, pos, _ = _cur_status(ex, state)
+                if (moved.get("dimension_changed") or not at_cell(st, stance)
+                        or math.hypot(pos[0] - center[0], pos[2] - center[2]) > 0.15 + 1e-6):
+                    return None
+                climbed = yield from climb()
+
+        if climbed is not True or not at_cell(state.st, target):
+            if climbed is False and safe(state.st):
+                state._mine_control_failed_edge = (scope[0], stance, (tx, y, tz))
+            yield rec("mine_trail_recovery_failed", reason="return_mine_trail", from_cell=stance,
+                      target_cell=target, observed_pos=state.st.get("pos"),
+                      stage="takeoff_rejected" if climbed is None else "landing_unconfirmed")
+            _check_trail_preemption(ex, epoch)
+            return None
+        card_hit("C-185", "原路短阶已踩稳记录格且承重干燥")
+        yield rec("mine_trail_step_confirmed", reason="return_mine_trail",
+                  pos=list(target), from_cell=list(stance), observed_pos=state.st["pos"])
+        if not at_cell(state.st, target):
+            return None
+        cursor -= 1
+        stance = target
+    return cursor
+
+
 def _try_move_wp(
     ex: Executor, state: State, wp: Sequence[float], *, reason: str, rng: float = 2, timeout: float = 30.0,
     trail: _MineTrail | None = None,
+    recover_stall: Callable[[int], Generator[dict, None, bool]] | None = None,
 ) -> Generator[dict, None, tuple[bool, list[float]]]:
+    epoch = ex._preempt_epoch if recover_stall is not None else 0
     try:
         if trail is None:
             moved = _bounded_move_to(ex, wp, rng=rng, timeout=timeout)
@@ -1179,12 +1371,20 @@ def _try_move_wp(
         code, _ = failure(err)
         if _is_preemption(err) or code not in _ROUTE_ERRS:
             raise
-        if trail is not None and (log := _trail_log(state)) is not None and trail in log.trails:
-            now = monotonic()
-            log.cooldowns = {cell: until for cell, until in log.cooldowns.items() if until > now}
-            log.cooldowns[block_cell(trail.waypoints[0])] = now + _TRAIL_ENTRY_COOLDOWN_S
-            # 回执可能触发安全抢占，先剪枝再 yield。
-            invalidate_mine_trails(state, reason=code, trail=trail)
+        if trail is not None and code == "stalled" and recover_stall is not None and _trail_is_fresh(trail):
+            recovered = False
+            try:
+                yield rec("move_to", pos=list(wp), error_code=code, reason=reason)
+                outcome = yield from recover_stall(epoch)
+                _check_trail_preemption(ex, epoch)
+                recovered = outcome
+                return recovered, list(state.pos)
+            finally:
+                # Also prune if the generator is closed while yielding the failed move or recovery.
+                if not recovered:
+                    _fail_trail(state, trail, code)
+        if trail is not None:
+            _fail_trail(state, trail, code)
         yield rec("move_to", pos=list(wp), error_code=code, reason=reason)
         return False, _cur_status(ex, state)[1]
     yield rec("move_to", moved, pos=list(wp), reason=reason)
@@ -1195,7 +1395,7 @@ def _try_move_wp(
 
 def _return_via_anchors(
     ex: Executor, state: State, cur: list[float], dim: str, at_surface: Callable[[Sequence[float]], bool],
-    *, retry_entry: Cell | None = None, failed_hop: Cell | None = None, trail_failed: bool = False,
+    *, retry_entry: Cell | None = None, failed_hops: Collection[Cell] = (), trail_failed: bool = False,
 ) -> Generator[dict, None, bool]:
     memo = memo_for(state)
     vc = voxel_cache_for(state)
@@ -1230,7 +1430,7 @@ def _return_via_anchors(
         seen_anchors.add(acell)
         wps = _shaft_return_waypoints(cur, anchor)
         for idx, wp in enumerate(wps):
-            if block_cell(wp) == failed_hop:
+            if block_cell(wp) in failed_hops:
                 continue
             if trail_failed:
                 card_hit("C-165", "矿道航点失败后先走已知锚点返表")
@@ -1243,7 +1443,7 @@ def _return_via_anchors(
                 return True
             if ok and (block_cell(cur) != prev_cell or block_cell(wp) == prev_cell):
                 continue
-            if idx < len(wps) - 1 and acell != failed_hop and math.dist(cur, anchor) <= 64.0:
+            if idx < len(wps) - 1 and acell not in failed_hops and math.dist(cur, anchor) <= 64.0:
                 _, cur = yield from _try_move_wp(ex, state, wps[-1], reason=f"return_{label}_direct")
                 if state.world_scope() != scope or not _dry_stance(state.st):
                     return False
@@ -1279,24 +1479,47 @@ def return_to_surface_from_mine(
         return _surface_reached(ex, pt, ref_y, min_target_y=min_target_y, shaft_entry=shaft_entry)
 
     trail_failed = False
-    failed_hop = None
+    failed_hops: set[Cell] = set()
     if trail is not None:
         if _at_surface(cur):
             return True
         wps = trail.waypoints
-        last_idx = len(wps) - 1
-        for idx in range(last_idx, -1, -1):
+        last_idx = idx = segment_tail = len(wps) - 1
+
+        def recover_stall(epoch: int) -> Generator[dict, None, bool]:
+            nonlocal idx
+            failed_hops.add(block_cell(wps[idx]))
+            reached = yield from _recover_trail_stall(ex, state, trail, scope, cur, segment_tail, idx, epoch)
+            if reached is None:
+                return False
+            idx = reached
+            return True
+
+        while idx >= 0:
             wp = wps[idx]
             if not _local_waypoint(cur, wp):
                 invalidate_mine_trails(state, reason="trail_hop_out_of_range", trail=trail)
                 trail_failed = True
                 break
-            if idx > 0 and math.dist(cur, wp) <= (2.5 if idx == last_idx else 8.0):
+            distance = math.dist(cur, wp)
+            if idx > 0 and distance <= (_TRAIL_TAIL_SKIP_RADIUS if idx == last_idx else 8.0):
                 # 只有跳过后下一跳仍在就地范围内，才能省掉近邻航点。
                 if _local_waypoint(cur, wps[idx - 1]):
+                    idx -= 1
                     continue
+            if block_cell(wp) in failed_hops:
+                _fail_trail(state, trail, "stalled")
+                trail_failed = True
+                break  # Never resend the failed long hop.
+            may_recover = (
+                not failed_hops and _trail_is_fresh(trail) and distance > _TRAIL_TAIL_SKIP_RADIUS
+                and math.dist(cur, wps[-1]) <= _TRAIL_STAIR_TAIL_RADIUS and control_available(ex)
+            )
             prev_cell = block_cell(cur)
-            ok, cur = yield from _try_move_wp(ex, state, wp, reason="return_mine_trail", trail=trail)
+            ok, cur = yield from _try_move_wp(
+                ex, state, wp, reason="return_mine_trail", trail=trail,
+                recover_stall=recover_stall if may_recover else None,
+            )
             if state.world_scope() != scope or state.st.get("alive") is False:
                 _trail_log(state)
                 return False
@@ -1305,12 +1528,14 @@ def return_to_surface_from_mine(
             if not ok or (block_cell(cur) == prev_cell and block_cell(wp) != prev_cell):
                 if ok:
                     invalidate_mine_trails(state, reason="no_displacement", trail=trail)
-                failed_hop = block_cell(wp)
+                failed_hops.add(block_cell(wp))
                 trail_failed = True
                 break
             if _at_surface(cur):
                 invalidate_mine_trails(state, reason="returned_to_surface", trail=trail)
                 return True
+            segment_tail = idx
+            idx -= 1
 
     if trail_failed:
         if target_y is None:
@@ -1322,7 +1547,7 @@ def return_to_surface_from_mine(
         return False
     if (yield from _return_via_anchors(
         ex, state, cur, dim, _at_surface,
-        retry_entry=block_cell(trail.waypoints[0]) if trail_failed else None, failed_hop=failed_hop,
+        retry_entry=block_cell(trail.waypoints[0]) if trail_failed else None, failed_hops=failed_hops,
         trail_failed=trail_failed,
     )):
         return True

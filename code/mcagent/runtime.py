@@ -439,21 +439,34 @@ class State:
                 elif key == "health" and _move_coordinate(result[key]) and result[key] < (previous if _move_coordinate(previous) else 20):
                     self._wake_safety()
 
-    def refresh_status(self, client: Client, max_age_s: Optional[float] = None) -> dict:
+    def refresh_status(
+        self, client: Client, max_age_s: Optional[float] = None, *, timeout_s: float | None = None,
+    ) -> dict:
         ttl = self.config.status_ttl_s if max_age_s is None else max_age_s
+        deadline = None if timeout_s is None else time.monotonic() + timeout_s
         # 锁内再次判断，合并主循环与 monitor 的并发补读。
-        with self._status_fetch:
+        if not self._status_fetch.acquire(timeout=-1 if timeout_s is None else timeout_s):
+            raise TimeoutError("status fetch is already in flight")
+        try:
             with self._lock:
                 # 非正 TTL 显式强制补读，即使粗时钟下两次读数完全相同。
                 if ttl > 0 and self.st and time.monotonic() - self.status_at <= ttl:
                     return copy.deepcopy(self.st)
                 generation = self._status_generation
-            result = client.status()
+            if deadline is None:
+                result = client.status()
+            else:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("no budget left for a fresh status read")
+                result = client.status(timeout=remaining)
             with self._lock:
                 if generation == self._status_generation:
                     self.set_status(result)
                 # 读取途中有动作完成：丢弃可能过时的快照，下一次补读。
                 return copy.deepcopy(self.st)
+        finally:
+            self._status_fetch.release()
 
     def refresh_inventory(self, client: Client) -> dict:
         with self._inventory_fetch:

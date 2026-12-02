@@ -69,7 +69,8 @@ def _unit(pos: Pos, target: Pos) -> tuple[float, float, float]:
     return (dx / dist, dz / dist, dist) if dist else (0.0, 0.0, 0.0)
 
 
-def _sweep(pos: Pos, dx: float = 0, dz: float = 0, reach: float = 0) -> set[tuple[int, int]]:
+def _sweep(pos: Pos, dx: float = 0, dz: float = 0, reach: float = 0, *,
+           half_width: float = _HALF_WIDTH) -> set[tuple[int, int]]:
     """Conservative swept player footprint, including cells beside diagonal crossings."""
     x, _, z = pos
     cols = set()
@@ -78,8 +79,8 @@ def _sweep(pos: Pos, dx: float = 0, dz: float = 0, reach: float = 0) -> set[tupl
         a, b = reach * i / n, reach * (i + 1) / n
         x0, x1 = sorted((x + dx * a, x + dx * b))
         z0, z1 = sorted((z + dz * a, z + dz * b))
-        cols.update((ix, iz) for ix in range(math.floor(x0 - _HALF_WIDTH), math.floor(x1 + _HALF_WIDTH) + 1)
-                    for iz in range(math.floor(z0 - _HALF_WIDTH), math.floor(z1 + _HALF_WIDTH) + 1))
+        cols.update((ix, iz) for ix in range(math.floor(x0 - half_width), math.floor(x1 + half_width) + 1)
+                    for iz in range(math.floor(z0 - half_width), math.floor(z1 + half_width) + 1))
     return cols
 
 
@@ -193,25 +194,65 @@ def _after_jump(ex: Executor, state: State, pos: Pos) -> tuple[dict, Pos | None]
     return st, after
 
 
-def _rise(ex: Executor, state: State, pos: Pos, target: Cell, *, reason: str, ms: int,
-          swim: bool = False, sneak: bool = False, protected_fn: Protect = None) -> Generator[dict, None, bool | None]:
-    """None: no safe press. False: attempted, but no verified landing."""
-    ix, _, iz = block_cell(pos)
+def stair_face_distance(pos: Pos, start: Cell, direction: tuple[int, int]) -> float:
+    dx, dz = direction
+    return 0.5 - dx * (pos[0] - start[0] - 0.5) - dz * (pos[2] - start[2] - 0.5)
+
+
+def _rise_direction(ex: Executor, pos: Pos, target: Cell, *, swim: bool = False, sneak: bool = False,
+                    protected_fn: Protect = None, seen: dict[Cell, str] | None = None) -> tuple[float, float] | None:
+    start = block_cell(pos)
     tx, ty, tz = target
-    sx, sz = tx - ix, tz - iz
+    sx, sz = tx - start[0], tz - start[2]
     if abs(sx) + abs(sz) != 1:
         return None
     dx, dz, dist = _unit(pos, (tx + 0.5, ty, tz + 0.5))
-    face_dist = 0.5 - sx * (pos[0] - ix - 0.5) - sz * (pos[2] - iz - 0.5)
-    if dist > 1.65 or (not swim and face_dist < 0.30 - 1e-6):
+    if dist > 1.65 or (not swim and stair_face_distance(pos, start, (sx, sz)) < 0.30 - 1e-6):
         return None
     if not _guard(ex, pos, dx, dz, 2.0 if swim or not sneak else 1.6, landing=target,
-                  swim=swim, jump=True, protected_fn=protected_fn):
+                  swim=swim, jump=True, protected_fn=protected_fn, seen=seen):
         return None
+    return dx, dz
+
+
+def stair_recenter_target(ex: Executor, pos: Pos, target: Cell) -> tuple[float, float, float] | None:
+    """Try the same-cell walk only if both it and the centered takeoff are safe."""
+    x, y, z = block_cell(pos)
+    center = (x + 0.5, float(y), z + 0.5)
+    dx, dz, dist = _unit(pos, center)
+    names: dict[Cell, str] = {}
+    if target[1] != y + 1 or dist <= 0.15 or _rise_direction(ex, center, target, seen=names) is None:
+        return None
+    # Moving inward may start touching, but must not overlap, a side wall.
+    cols = _sweep(pos, dx, dz, dist, half_width=0.30 - 1e-9)
+    _read_names(ex, [(sx, h, sz) for sx, sz in sorted(cols) for h in (y - 1, y, y + 1)], names)
+    if all(_full(names[sx, y - 1, sz]) and names[sx, y, sz] in _OPEN and names[sx, y + 1, sz] in _OPEN
+           for sx, sz in cols):
+        return center
+    return None
+
+
+def _rise(ex: Executor, state: State, pos: Pos, target: Cell, *, reason: str, ms: int,
+          swim: bool = False, sneak: bool = False, protected_fn: Protect = None,
+          can_press: Callable[[Pos], bool] | None = None,
+          confirm_landing: Callable[[], bool] | None = None) -> Generator[dict, None, bool | None]:
+    """None: no safe press. False: attempted, but no verified landing."""
+    heading = _rise_direction(ex, pos, target, swim=swim, sneak=sneak, protected_fn=protected_fn)
+    if heading is None or (can_press is not None and not can_press(pos)):
+        return None
+    dx, dz = heading
     stop = {"stop_on": ("death",)} if swim else {}
     if not (yield from _pulse(ex, reason, forward=True, jump=True, yaw=math.atan2(-dx, -dz), sneak=sneak, ms=ms, **stop)):
         return False
     yield from _release(ex)
+    if confirm_landing is not None:
+        if not confirm_landing():
+            return False
+        x, y, z = target
+        floor, head = (x, y - 1, z), (x, y + 1, z)
+        names: dict[Cell, str] = {}
+        _read_names(ex, [floor, target, head], names)
+        return _full(names[floor]) and names[target] in _OPEN and names[head] in _OPEN
     st, after = _after_jump(ex, state, pos)
     return bool(after and st.get("on_ground") and _dry(st) and block_cell(after) == target)
 
@@ -321,8 +362,12 @@ def control_leave_fire(ex: Executor, state: State, st: dict, scope: tuple,
 
 
 def control_climb_stair(ex: Executor, state: State, step_dir: tuple[int, int], *, steps: int = 1,
-                        start_cell: Cell | None = None) -> Generator[dict, None, bool | None]:
-    """True on verified ascent, None when terrain/stance rejects takeoff, False on failed control."""
+                        start_cell: Cell | None = None, can_press: Callable[[Pos], bool] | None = None,
+                        confirm_landing: Callable[[], bool] | None = None) -> Generator[dict, None, bool | None]:
+    """True on verified ascent, None on rejected takeoff, False on failed control.
+
+    Known stairs may supply a scoped post-release observation and a pre-press gate.
+    """
     if not available(ex) or step_dir not in _CARDINAL or steps < 1:
         return False
     dx, dz = step_dir
@@ -334,7 +379,8 @@ def control_climb_stair(ex: Executor, state: State, step_dir: tuple[int, int], *
         if start_cell is not None and (ix, y, iz) != start_cell:
             return None
         start_cell = None
-        result = yield from _rise(ex, state, pos, (ix + dx, y + 1, iz + dz), reason="climb_stair", ms=375)
+        result = yield from _rise(ex, state, pos, (ix + dx, y + 1, iz + dz), reason="climb_stair", ms=375,
+                                  can_press=can_press, confirm_landing=confirm_landing)
         if result is not True:
             return result
     return True
