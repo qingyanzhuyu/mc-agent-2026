@@ -125,6 +125,77 @@ class CraftGearWorksiteTests(unittest.TestCase):
         self.assertEqual(steps[0]["pos"], [-1, 64, 0])
         self.assertEqual(state.count("furnace"), 1)
 
+    def test_leaf_litter_is_cleared_before_trying_old_tables(self):
+        spot = [-1, 64, 0]
+        blocks = {(x, 63, 0): "dirt" for x in (-1, 0, 1)}
+        blocks.update({tuple(spot): "leaf_litter", (1, 64, 0): "leaf_litter"})
+        old_tables = [(20, 56, 0), (24, 54, 0), (28, 49, 0)]
+        blocks.update(dict.fromkeys(old_tables, "crafting_table"))
+        world = RichGridWorld(blocks=blocks, items={"birch_log": 3})
+        ex, state = world.session()
+        record_mine_trail(state, [(2.5, 66, 0.5), (1.5, 64, 0.5)], scope=state.world_scope())
+        for pos in old_tables:
+            memo_for(state).record_station("crafting_table", pos)
+
+        with patch.object(world, "move_to", side_effect=ApiError("stalled", "old table unreachable")) as move:
+            drive(make("craft_gear", {"item": "wooden_pickaxe"}), ex, state)
+        move.assert_not_called()
+        edits = [(op, args["pos"]) for op, args in world.calls if op in ("dig", "place")]
+        self.assertEqual(edits, [("dig", spot), ("place", spot)])
+        self.assertEqual(world.blocks[1, 64, 0], "leaf_litter")
+        self.assertEqual(state.count("wooden_pickaxe"), 1)
+
+    def test_old_table_search_ends_on_steep_target_or_second_consecutive_failure(self):
+        cases = (
+            (54, ("stalled",)),
+            (64, ("stalled", "path_not_found")),
+            (64, ("timeout", "stalled")),
+        )
+        for second_y, codes in cases:
+            with self.subTest(second_y=second_y, codes=codes):
+                old_tables = [(20, 64, 0), (24, second_y, 0), (28, 64, 0)]
+                # No placement at the original stance. A failed approach can
+                # still leave the bot on a dry landing with a usable side cell.
+                blocks = {(x, 63, 0): "dirt" for x in (0, 4, 5)}
+                blocks.update(dict.fromkeys(old_tables, "crafting_table"))
+                world = RichGridWorld(blocks=blocks, items={"birch_log": 3})
+                ex, state = world.session()
+                for pos in old_tables:
+                    memo_for(state).record_station("crafting_table", pos)
+                failures = iter(codes)
+
+                def fail_move(*args, **kwargs):
+                    world.st["pos"] = [4.5, 64, 0.5]
+                    raise ApiError(next(failures, "stalled"), "old table unreachable")
+
+                with patch.object(world, "move_to", side_effect=fail_move) as move:
+                    drive(make("craft_gear", {"item": "wooden_pickaxe"}), ex, state)
+                self.assertEqual([tuple(call.kwargs["pos"]) for call in move.call_args_list],
+                                 old_tables[:len(codes)])
+                self.assertEqual(world.blocks[5, 64, 0], "crafting_table")
+                self.assertEqual(state.count("wooden_pickaxe"), 1)
+
+    def test_old_table_search_continues_when_local_table_is_unaffordable(self):
+        old_tables = [(20, 64, 0), (24, 64, 0), (28, 64, 0)]
+        blocks = dict.fromkeys(old_tables, "crafting_table")
+        blocks.update(dict.fromkeys(((0, 63, 0), (27, 63, 0)), "dirt"))
+        world = RichGridWorld(blocks=blocks, items={"birch_planks": 3, "stick": 2})
+        ex, state = world.session()
+        for pos in old_tables:
+            memo_for(state).record_station("crafting_table", pos)
+        move_to = world.move_to
+
+        def try_table(*args, pos, **kwargs):
+            if tuple(pos) in old_tables[:2]:
+                raise ApiError("stalled", "old table unreachable")
+            return move_to(*args, pos=(27.5, 64, 0.5), **kwargs)
+
+        with patch.object(world, "move_to", side_effect=try_table) as move:
+            drive(make("craft_gear", {"item": "wooden_pickaxe"}), ex, state)
+        self.assertEqual([tuple(call.kwargs["pos"]) for call in move.call_args_list], old_tables)
+        self.assertNotIn("place", ex.acts)
+        self.assertEqual(state.count("wooden_pickaxe"), 1)
+
     def test_near_table_still_beats_placing_a_table(self):
         world, ex, state = self.furnace_worksite({"oak_log": 1})
         world.blocks[0, 64, -1] = "crafting_table"

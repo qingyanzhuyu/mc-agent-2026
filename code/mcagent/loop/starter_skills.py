@@ -530,6 +530,8 @@ _GEAR_NEEDS: dict[str, tuple[int, int, int]] = {
 CRAFT_TABLE_WORKSITE = "crafting_table_worksite"
 _TABLE_PLACE_FAILURE_TTL_S = 60.0
 _TABLE_CRAFT_FAILURE_TTL_S = 60.0
+_TABLE_APPROACH_MAX_HEIGHT = 6.0
+_TABLE_APPROACH_STALL_CODES = frozenset({"stalled", "path_not_found", "timeout", "move_timeout"})
 _TableCell = tuple[int, int, int]
 _TableWorld = tuple[tuple[str, int, int], str | None]
 _TablePlaceSite = tuple[tuple[str, int, int], str | None, _TableCell]
@@ -2923,6 +2925,9 @@ class CraftGear(Skill):
                     and not any(now.get(k) for k in ("in_water", "submerged", "in_lava", "in_vehicle", "on_fire"))
                     and hostile_clear(now, clear_dist if night_starter else 8.0))
 
+        def can_place_local_table(now: dict) -> bool:
+            return local_placement_allowed(now) and can_afford_gear(state, target, assume_no_table=True)
+
         def placement_site(now: dict) -> _TablePlaceSite:
             return state.world_scope(), now.get("server"), block_cell(now.get("pos") or state.pos)
 
@@ -2996,18 +3001,23 @@ class CraftGear(Skill):
                     raise Replan("放工作台期间切换了维度")
                 return spot, True
 
-        def place_table(spot: Optional[list] = None) -> Generator[dict, None, tuple[list, bool]]:
+        def place_table(
+            spot: Optional[list] = None, *, preserve_route: bool = False,
+        ) -> Generator[dict, None, tuple[list, bool]]:
             local = spot is not None
             try:
                 if spot is None:
                     now, _ = _refresh_stance(ex, state)
+                    if preserve_route and (_table_world(state, now) != table_world or not local_placement_allowed(now)):
+                        raise Replan("就地放台前站位已不安全或会话已切换")
                     if night_starter:
                         _check_night_starter(state, now, clear_dist=clear_dist)
                     excluded = _excluded_table_spots(state, placement_site(now))
                     cooled = cooled_tables(now)
                     excluded.update(cooled)
                     spot = yield from prepare_crafting_table_spot(
-                        ex, state, now, clear_cover=not excluded, preserve_route=bool(excluded), excluded=excluded,
+                        ex, state, now, clear_cover=not excluded,
+                        preserve_route=preserve_route or bool(excluded), excluded=excluded,
                     )
                     if spot is None and night_starter and not excluded:
                         spot = yield from carve_crafting_table_recess(ex, state, now, check_safety=check_local)
@@ -3077,7 +3087,7 @@ class CraftGear(Skill):
             valid_tables = [tb for tb in valid_tables if tuple(tb["pos"]) not in unconfirmed_tables]
 
         # A verified spot is cheaper than returning to the mine entrance or pathing to remote tables.
-        if local_placement_allowed(st) and can_afford_gear(state, target, assume_no_table=True):
+        if can_place_local_table(st):
             site = block_cell(st["pos"])
             scope, server = state.world_scope(), st.get("server")
             excluded = _excluded_table_spots(state, placement_site(st))
@@ -3085,6 +3095,17 @@ class CraftGear(Skill):
             spot = yield from prepare_crafting_table_spot(
                 ex, state, st, clear_cover=False, preserve_route=True, excluded=excluded,
             )
+            if spot is None:
+                health, hurt_at = state.hp, state.last_hurt_at
+                spot = yield from prepare_crafting_table_spot(
+                    ex, state, st, clear_cover=True, preserve_route=True, excluded=excluded,
+                )
+                st = state.snapshot()
+                if (_table_world(state, st) != (scope, server) or not local_placement_allowed(st)
+                        or block_cell(st["pos"]) != site or state.hp < health or state.last_hurt_at > hurt_at):
+                    raise Replan("清理放台落点时站位、会话或安全状态变化")
+                if spot is not None:
+                    card_hit("C-313", "没有安全空气格时清理地被，就地放工作台")
             if spot is not None:
                 yield from _prepare_gear_sticks(ex, state, s_need, check_safety=check_safety)
                 yield from prepare_table()
@@ -3113,7 +3134,7 @@ class CraftGear(Skill):
         underground_now = not night_starter and is_underground_in_mine(ex, state)
         local_level_tables = [
             tb for tb in valid_tables
-            if abs(float(tb["pos"][1]) - float(cur_pos_now[1])) <= 6.0
+            if abs(float(tb["pos"][1]) - float(cur_pos_now[1])) <= _TABLE_APPROACH_MAX_HEIGHT
             and eye_to_block_dist(st, tb["pos"]) <= 16.0
             and (not tb.get("from_memo") or _probe_block_name(ex, tb["pos"]) == "crafting_table")
         ]
@@ -3135,10 +3156,17 @@ class CraftGear(Skill):
             st, cur_pos_now = _refresh_stance(ex, state)
 
         active_table_pos = None
+        stalled_approaches = 0
+        place_after_cutoff = False
         for tb in valid_tables:
             tpos, from_memo = tb["pos"], bool(tb.get("from_memo"))
             if skip_cooled_table(tpos):
                 continue
+            if (from_memo and abs(tpos[1] - st["pos"][1]) > _TABLE_APPROACH_MAX_HEIGHT
+                    and can_place_local_table(st)):
+                place_after_cutoff = True
+                card_hit("C-313", "旧工作台高差过大，停止寻台并改为就地放台")
+                break
             if from_memo and eye_to_block_dist(st, tpos) <= 36.0:
                 probed = probe_table(tpos)
                 if probed is not None and probed != "crafting_table":
@@ -3152,15 +3180,26 @@ class CraftGear(Skill):
                     moved = _bounded_move_to(ex, tpos, rng=2, timeout=30.0)
                 except Replan as e:
                     code, extra = failure(e)
-                    if (code not in NAV_FAIL_CODES or "抢占" in str(e)
+                    if ((code not in NAV_FAIL_CODES and not (from_memo and code == "timeout")) or "抢占" in str(e)
                             or any(extra.get(k) for k in ("cause", "interrupted_by", "dimension_changed"))):
                         raise
                     _forget_known_table(tpos)
                     memo.mark_unreachable(tpos, dimension=dim, category="station", error_code=code, block="crafting_table")
                     yield rec("move_to", pos=tpos, error_code=code)
                     st, _ = _refresh_stance(ex, state)
+                    if _table_world(state, st) != table_world:
+                        raise Replan("接近工作台期间离开了原会话") from e
+                    if from_memo and code in _TABLE_APPROACH_STALL_CODES:
+                        stalled_approaches += 1
+                        if stalled_approaches >= 2 and can_place_local_table(st):
+                            place_after_cutoff = True
+                            card_hit("C-313", "旧工作台连续两次寻路失败，停止寻台并改为就地放台")
+                            break
+                    else:
+                        stalled_approaches = 0
                     continue
                 yield rec("move_to", moved, pos=tpos)
+                stalled_approaches = 0
                 _check_local_action(moved)
                 if moved.get("dimension_changed"):
                     raise Replan("接近工作台期间切换了维度")
@@ -3180,8 +3219,8 @@ class CraftGear(Skill):
             active_table_pos = tpos
             break
 
-        if active_table_pos is None and (cooled := cooled_tables(st)):
-            # Safe early placement and all other observed tables have already been considered.
+        if active_table_pos is None and not place_after_cutoff and (cooled := cooled_tables(st)):
+            # No alternative table was found; respect the worksite backoff.
             card_hit("C-189", "失败站位无其它工位可用，等待站位变化或退避到期")
             raise CraftTableStanceBlocked(min(cooled.values()))
         require_materials(assume_no_table=active_table_pos is None)
@@ -3191,7 +3230,7 @@ class CraftGear(Skill):
         newly_placed_table = active_table_pos is None
         if newly_placed_table:
             yield from prepare_table()
-            active_table_pos, newly_placed_table = yield from place_table()
+            active_table_pos, newly_placed_table = yield from place_table(preserve_route=place_after_cutoff)
         yield from _prepare_recipe_planks(ex, state, p_need, target, check_safety=check_safety)
         yield from craft_at_table(active_table_pos, newly_placed=newly_placed_table)
 
