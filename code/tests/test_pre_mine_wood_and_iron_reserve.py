@@ -275,9 +275,9 @@ class IronReserveTests(unittest.TestCase):
         pick = planner.choose_proactive_survival(with_wood).skill
         self.assertEqual((pick.name, pick.args["item"]), ("craft_iron_gear", "iron_pickaxe"))
 
-    def test_armor_and_bucket_need_surplus_until_two_picks(self):
+    def test_armor_needs_surplus_until_two_picks(self):
         for item, cost in (("iron_boots", 4), ("iron_helmet", 5), ("iron_leggings", 7),
-                           ("iron_chestplate", 8), ("bucket", 3)):
+                           ("iron_chestplate", 8)):
             with self.subTest(item=item):
                 planner = CampaignPlanner(strategy="legacy", mode="focus", focus_skill="craft_iron_gear",
                                           focus_args={"item": item})

@@ -171,7 +171,7 @@ class RankingTelemetryStopLossAndLlmHintTests(unittest.TestCase):
         self.assertEqual(stone_path.step_goal.id, "prep_wood")
         self.assertEqual(stone_path.path_score, GOAL_MAP["mine_stone"].score + GOAL_MAP["upgrade_tools"].score)
 
-        # 当已持有石镐与石剑时：通往 shiny_gear(60分) 的 0 分前置 prep_furnace 排在低分旁支 breed_an_animal(5分) 之前
+        # 定向验收钻石链时，缺铁镐仍可构造完整前置；战役选目标不会由此回派炼铁。
         mid_state = self._empty_state()
         mid_state.set_inventory({
             "items": [
@@ -185,16 +185,18 @@ class RankingTelemetryStopLossAndLlmHintTests(unittest.TestCase):
             mid_state,
             all_active,
             completed_advs={"minecraft:story/mine_stone", "minecraft:story/upgrade_tools"},
+            target_goal="shiny_gear", allow_diamond_prereqs=True,
         )
         step_ids = [s.step_goal.id for s in ranked_mid]
         self.assertEqual(ranked_mid[0].step_goal.id, "prep_furnace")
         self.assertEqual(ranked_mid[0].root_goal.id, "shiny_gear")
         self.assertLess(step_ids.index("prep_furnace"), step_ids.index("breed_an_animal"))
 
-    def test_iron_stage_scores_pickaxe_boots_and_lava_before_deep_diamonds(self):
+    def test_iron_stage_prioritizes_pickaxe_boots_and_lava_when_pick_is_worn(self):
         completed = {"minecraft:story/smelt_iron"}
         state = self._empty_state()
         state.set_status({**state.st, "is_day": True})
+        memo_for(state).record_seen("lava_source", "lava", [5, 64, 0])
         for stock, expected_iron_steps in (
             ({"iron_ingot": 10}, {"iron_tools", "obtain_armor", "lava_bucket"}),
             ({"iron_pickaxe": 1, "iron_ingot": 7}, {"obtain_armor", "lava_bucket"}),
@@ -202,8 +204,11 @@ class RankingTelemetryStopLossAndLlmHintTests(unittest.TestCase):
         ):
             with self.subTest(stock=stock):
                 items = {"stone_pickaxe": 1, "stone_sword": 1, "oak_log": 4, "stick": 2,
-                         "furnace": 1, "cooked_beef": 6, **stock}
-                state.set_inventory({"items": [{"name": k, "count": v} for k, v in items.items()]})
+                         "furnace": 1, "cooked_beef": 6, "bucket": 1, **stock}
+                state.set_inventory({"items": [
+                    {"name": k, "count": v, **({"durability": [79, 250]} if k == "iron_pickaxe" else {})}
+                    for k, v in items.items()
+                ]})
                 ranked = rank_actionable_goals(state, GOALS, completed_advs=completed)
                 ids = [s.step_goal.id for s in ranked]
                 if "iron_pickaxe" not in stock:
@@ -241,8 +246,8 @@ class RankingTelemetryStopLossAndLlmHintTests(unittest.TestCase):
                     ({"iron_ingot": 10}, ("craft_iron_gear", "iron_pickaxe")),
                     ({"iron_ingot": 7, "iron_pickaxe": 1}, ("craft_gear", "iron_pickaxe")),
                     ({"iron_ingot": 7, "iron_pickaxe": 2}, ("craft_iron_gear", "iron_boots")),
-                    ({"iron_ingot": 3, "iron_pickaxe": 2, "iron_boots": 1}, ("craft_iron_gear", "bucket")),
-                    ({"diamond": 4, "iron_pickaxe": 2, "iron_boots": 1, "bucket": 1},
+                    ({"iron_ingot": 3, "iron_pickaxe": 2, "iron_boots": 1}, ("craft_iron_gear", "shield")),
+                    ({"diamond": 4, "iron_pickaxe": 2, "iron_boots": 1, "shield": 1},
                      ("craft_diamond_gear", "diamond_boots")),
                 ):
                     skill = choose(planner, **stock)

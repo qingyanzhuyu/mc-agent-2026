@@ -12,6 +12,7 @@ from .items import AIR, PLACEABLE_BLOCKS, bare
 from .mining import SOLID_SUPPORT
 from .observations import completed_advancements, observe_block
 from .registry import register
+from .world_memo import is_lava_bucket_source
 
 
 _RADIUS = 16
@@ -26,12 +27,7 @@ def _observe(ex, pos, *, force=False):
 
 
 def _lava_source(block):
-    """§3.4、§4.4：空桶装岩浆支持 level=0 岩浆源本身，或直接右键 lava_cauldron 本身。"""
-    name = bare(block.get("name"))
-    if name == "lava_cauldron":
-        return True
-    level = (block.get("properties") or {}).get("level")
-    return name == "lava" and str(level) == "0"
+    return is_lava_bucket_source(bare(block.get("name")), block.get("properties"))
 
 
 def _dry_stance(ex, cell, *, force=False):

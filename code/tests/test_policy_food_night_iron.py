@@ -110,7 +110,7 @@ class FoodAndNightIronTests(unittest.TestCase):
         world.st.update(dimension="overworld", is_day=False, time_of_day=16000)
         ex, state = world.session()
         table = {"blocks": [{"name": "crafting_table", "pos": [1, 40, 0]}]}
-        world.queue("find_blocks", *[table] * 5)
+        world.queue("find_blocks", *[table] * 4)
 
         def craft(item, consumes, output=1):
             def apply(fixture, **request):
@@ -126,9 +126,9 @@ class FoodAndNightIronTests(unittest.TestCase):
         world.queue("craft", planks, craft("stick", {"oak_planks": 2}, 4),
                     craft("iron_pickaxe", {"iron_ingot": 3, "stick": 2}),
                     craft("iron_pickaxe", {"iron_ingot": 3, "stick": 2}),
-                    craft("iron_boots", {"iron_ingot": 4}), craft("bucket", {"iron_ingot": 3}),
+                    craft("iron_boots", {"iron_ingot": 4}),
                     planks, craft("shield", {"iron_ingot": 1, "oak_planks": 6}))
-        for index, item in enumerate(("iron_pickaxe", "iron_pickaxe", "iron_boots", "bucket", "shield")):
+        for index, item in enumerate(("iron_pickaxe", "iron_pickaxe", "iron_boots", "shield")):
             if index == 1:
                 world.items["iron_ingot"] += 11  # next furnace output
                 state.set_inventory(world.inventory())
@@ -141,6 +141,8 @@ class FoodAndNightIronTests(unittest.TestCase):
         equips = [(args["item"], args["slot"]) for op, args in world.calls if op == "equip"]
         self.assertEqual(equips, [("iron_boots", "feet"), ("shield", "off-hand")])
         self.assertEqual(self.planner.select(state, []).skill.name, "mine_diamond")
+        self.assertEqual(state.count("iron_ingot"), 3)
+        self.assertEqual(state.count("bucket"), 0)
 
     def test_night_stone_fallback_uses_remaining_stock_after_ore_cooldown(self):
         for pick in ("stone_pickaxe", "iron_pickaxe"):

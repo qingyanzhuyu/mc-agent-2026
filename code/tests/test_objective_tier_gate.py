@@ -28,6 +28,7 @@ class ObjectiveTierGateTests(unittest.TestCase):
             {"id": 1, "name": "cod", "type": "other", "pos": [4, 64, 0]},
             {"id": 2, "name": "zombie", "type": "hostile", "pos": [5, 64, 0], "health": 20},
         ])
+        memo_for(self.state).record_seen("lava_source", "lava", [4, 64, 0])
 
     def set_items(self, *names: str) -> None:
         self.state.set_inventory({"items": [
@@ -52,21 +53,18 @@ class ObjectiveTierGateTests(unittest.TestCase):
             ((), ("minecraft:story/upgrade_tools",)),
         ):
             with self.subTest(items=items, completed_advs=completed_advs):
-                self.set_items(*items)
+                self.set_items("bucket", *items)
                 goals = self.candidates(completed_advs=completed_advs)
                 expected = _IRON_ERA_GOALS - {"smelt_iron"} if "iron_ingot" in items else _IRON_ERA_GOALS
                 self.assertTrue(expected <= goals, goals)
                 self.assertFalse((_LATE_GOALS | {"mine_diamond", "prep_diamond_pickaxe",
                                                  "form_obsidian"}) & goals, goals)
 
-    def test_campaign_unlocks_immediately_on_iron_evidence_or_advanced_loot(self) -> None:
+    def test_live_iron_or_better_pick_unlocks_the_full_diamond_chain(self) -> None:
         for items, completed_advs in (
             (("iron_pickaxe",), ()),
             (("diamond_pickaxe",), ()),
             (("netherite_pickaxe",), ()),
-            ((), ("minecraft:story/iron_tools",)),
-            (("diamond",), ()),
-            (("obsidian",), ()),
         ):
             with self.subTest(items=items, completed_advs=completed_advs):
                 self.set_items("lapis_lazuli")
@@ -74,6 +72,17 @@ class ObjectiveTierGateTests(unittest.TestCase):
                 self.set_items("lapis_lazuli", *items)
                 goals = self.candidates(completed_advs=completed_advs)
                 self.assertTrue(_LATE_GOALS <= goals, goals)
+
+    def test_recorded_iron_tools_or_advanced_loot_do_not_replace_a_lost_pick(self):
+        for items, completed in (
+            ((), ("minecraft:story/iron_tools",)), (("diamond",), ()), (("obsidian",), ()),
+        ):
+            with self.subTest(items=items, completed=completed):
+                self.set_items("lapis_lazuli", *items)
+                goals = self.candidates(completed_advs=completed)
+                self.assertFalse({"mine_diamond", "shiny_gear", "prep_diamond_pickaxe"} & goals, goals)
+                if "obsidian" in items:
+                    self.assertIn("enter_the_nether", goals)
 
     def test_gate_follows_dependencies_through_goals_outside_active_stages(self) -> None:
         self.set_items("stone_pickaxe", "stick")

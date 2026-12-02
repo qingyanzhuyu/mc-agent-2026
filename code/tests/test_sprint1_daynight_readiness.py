@@ -232,8 +232,7 @@ class TestSurvivalReadinessGates(unittest.TestCase):
             1.0,
         )
         ranked_stone = rank_actionable_goals(stone_state, GOALS, is_day=True)
-        self.assertEqual(ranked_stone[0].root_goal.id, "shiny_gear")
-        self.assertIn(ranked_stone[0].step_goal.id, ("prep_stone_sword", "prep_furnace"))
+        self.assertNotIn("shiny_gear", {step.root_goal.id for step in ranked_stone})
 
     def test_early_iron_score_boost_requires_three_ingots_or_smelt_completion(self) -> None:
         smelted = {"minecraft:story/smelt_iron"}
@@ -250,7 +249,7 @@ class TestSurvivalReadinessGates(unittest.TestCase):
                     self.assertAlmostEqual(survival_readiness_multiplier(spec, spec, state, completed), expected)
 
     def test_post_iron_foundation_gate_progression_and_armor_shield_unlock(self) -> None:
-        # 1) 铁期三项得分权重为 2.5x，裸装深挖/跨维仍为 0.2x。
+        # 1) 铁期加权；满足血食的挖钻不再降权，但裸装钻甲和跨维仍为 0.2x。
         post_smelt = _make_state(
             items={"stone_pickaxe": 1, "stone_sword": 1, "cooked_beef": 6, "furnace": 1, "stick": 4, "iron_ingot": 4},
             is_day=True,
@@ -260,11 +259,13 @@ class TestSurvivalReadinessGates(unittest.TestCase):
             survival_readiness_multiplier(GOAL_MAP["iron_tools"], GOAL_MAP["iron_tools"], post_smelt, completed),
             2.5,
         )
-        for naked_gid in ("shiny_gear", "mine_diamond", "enter_the_nether"):
+        for naked_gid, expected in (("shiny_gear", 0.2), ("mine_diamond", 1.0), ("enter_the_nether", 0.2)):
             self.assertAlmostEqual(
                 survival_readiness_multiplier(GOAL_MAP[naked_gid], GOAL_MAP[naked_gid], post_smelt, completed),
-                0.2,
+                expected,
             )
+        post_smelt.set_inventory({"items": [*post_smelt.inventory["items"], {"name": "bucket", "count": 1}]})
+        memo_for(post_smelt).record_seen("lava_source", "lava", [3, 64, 0])
         ranked_no_pick = rank_actionable_goals(post_smelt, GOALS, completed_advs=completed, is_day=True)
         self.assertEqual(ranked_no_pick[0].root_goal.id, "iron_tools")
         idx_no_pick = {s.root_goal.id: i for i, s in enumerate(ranked_no_pick)}
@@ -274,6 +275,7 @@ class TestSurvivalReadinessGates(unittest.TestCase):
         post_pick = _make_state(
             items={
                 "iron_pickaxe": 1,
+                "bucket": 1,
                 "iron_ingot": 4,
                 "stone_sword": 1,
                 "cooked_beef": 6,
@@ -284,6 +286,7 @@ class TestSurvivalReadinessGates(unittest.TestCase):
             health=20.0,
             is_day=True,
         )
+        memo_for(post_pick).record_seen("lava_source", "lava", [3, 64, 0])
         completed_pick = completed | {"minecraft:story/iron_tools"}
         self.assertAlmostEqual(
             survival_readiness_multiplier(GOAL_MAP["obtain_armor"], GOAL_MAP["obtain_armor"], post_pick, completed_pick),
@@ -313,8 +316,9 @@ class TestSurvivalReadinessGates(unittest.TestCase):
         diamond_slot_root = next(
             s.root_goal.id for s in ranked_naked if s.step_goal.id == "mine_diamond"
         )
-        for priority_gid in ("obtain_armor", "deflect_arrow", "lava_bucket"):
+        for priority_gid in ("obtain_armor", "deflect_arrow"):
             self.assertLess(idx_naked[priority_gid], idx_naked[diamond_slot_root])
+        self.assertLess(idx_naked[diamond_slot_root], idx_naked["lava_bucket"])
 
         # 即使盾牌材料齐备，生命低于 12 也不给格挡目标加权。
         low_hp = _make_state(

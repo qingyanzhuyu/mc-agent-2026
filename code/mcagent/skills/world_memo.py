@@ -1603,8 +1603,10 @@ class WorldResourceMemo:
             return 0
         payload = response.get("result") if "blocks" not in response and isinstance(response.get("result"), Mapping) else response
         blocks = payload.get("blocks")
-        rows = ([(r.get("name"), r.get("pos"), r.get("dist")) for r in blocks if isinstance(r, Mapping)] if isinstance(blocks, list) else
-                [(n, i.get("nearest") if i.get("nearest") is not None else i.get("pos"), i.get("dist")) for n, i in blocks.items() if isinstance(i, Mapping)] if isinstance(blocks, Mapping) else None)
+        rows = ([(r.get("name"), r.get("pos"), r.get("dist"), r.get("properties"))
+                 for r in blocks if isinstance(r, Mapping)] if isinstance(blocks, list) else
+                [(n, i.get("nearest") if i.get("nearest") is not None else i.get("pos"), i.get("dist"), None)
+                 for n, i in blocks.items() if isinstance(i, Mapping)] if isinstance(blocks, Mapping) else None)
         if rows is None:
             return 0
         dim, ingested = _norm_dim(dimension), 0
@@ -1613,7 +1615,7 @@ class WorldResourceMemo:
                 ec for (ed, _, ec), e in self._entries.items()
                 if ed == dim and e.status in ("protected", "depleted")
             }
-            for raw_name, raw_pos, raw_dist in rows:
+            for raw_name, raw_pos, raw_dist, properties in rows:
                 bname = bare(raw_name).strip()
                 try:
                     cell = block_cell(raw_pos)
@@ -1634,6 +1636,10 @@ class WorldResourceMemo:
                 ptag = tags[0] if tags else None
                 targets = ([(category, ptag if category == "structure" else None)] if category is not None
                            else ([(c, ptag)] if (c := classify_block(bname)) is not None else []) + [("structure", t) for t in tags])
+                if is_lava_bucket_source(bname, properties):
+                    targets.append(("lava_source", None))
+                elif bname == "lava" and isinstance(properties, Mapping) and "level" in properties:
+                    self._entries.pop((dim, "lava_source", cell), None)
                 for cat, tag in targets:
                     saved = self._upsert_seen(cat, bname, cell, dim, dist_val, tag, "untested", False)
                     if saved.status not in ("protected", "depleted") and cell not in prot_depl_cells:
@@ -2297,6 +2303,13 @@ def memo_for(state: Any) -> WorldResourceMemo:
             return memo
         except TypeError:
             return _DEFAULT_MEMO
+
+
+def is_lava_bucket_source(name: str, properties: Any) -> bool:
+    """Only lava level 0 or a full lava cauldron supports empty-bucket interaction."""
+    return name == "lava_cauldron" or (
+        name == "lava" and isinstance(properties, Mapping) and str(properties.get("level")) == "0"
+    )
 
 
 def harvest_passive_landmarks(

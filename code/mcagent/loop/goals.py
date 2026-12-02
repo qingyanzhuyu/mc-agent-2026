@@ -27,6 +27,10 @@ from ..skills.survival_camp import plan_wool_dyeing
 from ..skills.survival_food import cooked_food_count, inventory_food_restore
 from ..skills.world_memo import memo_for
 from . import subgoals
+from .diamond_push import (
+    DIAMOND_READINESS_GOALS, SMALL_GOALS, diamond_goal_needs_pick, diamond_priority_roi, diamond_push_ready,
+    diamond_survival_ready, has_spare_pick,
+)
 from .starter_skills import (
     can_afford_gear,
     has_known_table,
@@ -2258,7 +2262,22 @@ def check_item_expr(state: State, expr: str) -> bool:
     return eval_item_expr(state, expr)[0]
 
 
-def goal_opportunity_available(goal: GoalSpec, state: State) -> bool:
+def goal_opportunity_available(
+    goal: GoalSpec, state: State, *, memo: Any = None, allow_diamond_prereqs: bool = False,
+) -> bool:
+    if goal.id == "lava_bucket":
+        dim = (state.st or {}).get("dimension") or "overworld"
+        m = memo_for(state) if memo is None else memo
+        if not m.query("lava_source", dimension=dim):
+            card_hit("C-330", "未见岩浆源，不给岩浆桶分配目标成本")
+            return False
+    if goal.id in ("lava_bucket", "tactical_fishing"):
+        bucket_ready = state.count("bucket") or (goal.id == "tactical_fishing" and state.count("water_bucket"))
+        if not bucket_ready and not has_spare_pick(state):
+            card_hit("C-330", "无备用铁级镐，延后需要新桶的目标")
+            return False
+    if not allow_diamond_prereqs and diamond_goal_needs_pick(goal.id, state):
+        return False
     return not goal.requires_prereq_items_to_plan or (
         not state.inventory_dirty and all(check_item_expr(state, expr) for expr in goal.prereq_items)
     )
@@ -2699,7 +2718,7 @@ def compute_goal_marginal_rois(
                 return True
             if node.id in suspended_goals or is_goal_stopped_out(node, ep_goal_fails, ep_goal_elapsed):
                 return False
-            if not goal_opportunity_available(node, state):
+            if not goal_opportunity_available(node, state, memo=resolved_memo):
                 return False
             for pid in node.prereq_goals:
                 parent = by_id.get(pid)
@@ -2971,7 +2990,10 @@ def survival_readiness_multiplier(
             if root_goal.id in _NAKED_POST_IRON_RISKY_ROOTS or (
                 dim == "overworld" and root_goal.id in NETHER_END_HIGH_RISK_GOALS
             ):
-                mult *= 0.2
+                if root_goal.id in DIAMOND_READINESS_GOALS and diamond_survival_ready(state, hp):
+                    card_hit("C-330", f"{root_goal.id} 血食达标，无甲无盾也不乘 0.2")
+                else:
+                    mult *= 0.2
             elif root_goal.id == "allay_deliver_item_to_player":
                 mult *= 0.25
 
@@ -3049,6 +3071,7 @@ def rank_actionable_goals(
     suspended_goals: Collection[str] = (),
     memo: Any = None,
     is_day: Optional[bool] = None,
+    allow_diamond_prereqs: bool = False,
 ) -> list[GoalPlanStep]:
     """对所有尚未达成且未触发止损的目标计算未满足前置链，按共享子图边际性价比降序返回可执行步列表。"""
     resolved_memo = memo if memo is not None else memo_for(state)
@@ -3069,7 +3092,8 @@ def rank_actionable_goals(
                 return False
             if is_goal_stopped_out(node, ep_goal_fails, ep_goal_elapsed):
                 return False
-            if not goal_opportunity_available(node, state):
+            if not goal_opportunity_available(node, state, memo=resolved_memo,
+                                              allow_diamond_prereqs=allow_diamond_prereqs):
                 return False
             for pid in node.prereq_goals:
                 parent = by_id.get(pid)
@@ -3191,6 +3215,15 @@ def rank_actionable_goals(
         if g.id == step.step_goal.id == "leash_all_frog_variants" and "minecraft:story/enter_the_end" not in completed_advs:
             card_hit("C-337", "未进末地也可直接推进青蛙变体")
         raw_candidates.append((prio, step))
+
+    if not target_ids and diamond_push_ready(state, _resolve_is_day(state, is_day)):
+        for i, (prio, step) in enumerate(raw_candidates):
+            if step.root_goal.id == step.step_goal.id == "mine_diamond":
+                side_roi = max((key[4] for key, side in raw_candidates
+                                if key[:4] == prio[:4] and side.step_goal.id in SMALL_GOALS), default=0.0)
+                priority_roi = diamond_priority_roi(prio[4], side_roi)
+                raw_candidates[i] = (prio[:4] + (priority_roi,) + prio[5:], step)
+                break
 
     raw_candidates.sort(key=lambda item: item[0], reverse=True)
 

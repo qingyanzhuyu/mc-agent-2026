@@ -43,6 +43,7 @@ from ..skills.world_memo import (
     entity_landmark_tags, memo_for, structure_fingerprints_for,
 )
 from .auditor import SoakObserver
+from .diamond_push import has_spare_pick
 from .goals import GOAL_MAP, GoalSpec, is_goal_achieved, normalize_goal_ids
 from .objective_opportunities import OBJECTIVE_ENTITY_TYPES
 from .policy import CampaignPlanner, PlanDecision
@@ -722,6 +723,14 @@ class MainLoop:
                         rows = [{"name": name, "pos": info.get("nearest", info.get("pos")), "dist": info.get("dist")}
                                 for name, info in rows.items() if isinstance(info, dict)]
                     record_ore_observations(self.state, rows, dimension=dim, origin=cur_pos)
+            if (
+                dim == "overworld" and (self.state.count("bucket") or has_spare_pick(self.state))
+                and not is_goal_achieved(GOAL_MAP["lava_bucket"], self.state, self._server_advancements)
+                and not memo.query("lava_source", dimension=dim)
+            ):
+                payload = self._read_roadside_blocks(find_blocks, ["lava", "lava_cauldron"], min(radius, 16), 8)
+                if payload is not None:
+                    memo.ingest_find_blocks(payload, dimension=dim, origin=cur_pos)
             if self.state.count("glow_ink_sac") >= 1:
                 payload = self._read_roadside_blocks(find_blocks, list(SIGN_BLOCKS), radius, limit)
                 if payload is not None:
@@ -1867,7 +1876,10 @@ class MainLoop:
                         streak = 0
                         if environment is not None:
                             self._path_failures.pop(scope, None)
-                            self.planner.record_environment_block(active_skill, environment, self.state)
+                            if isinstance(self.planner, CampaignPlanner):
+                                self.planner.record_environment_block(active_skill, environment, self.state, elapsed_s=skill_dt)
+                            else:
+                                self.planner.record_environment_block(active_skill, environment, self.state)
                             last_env_scope = scope
                         else:
                             skills_replan += 1

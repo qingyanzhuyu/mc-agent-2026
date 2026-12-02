@@ -22,6 +22,7 @@ from ..skills.base import _COOLDOWN
 from ..skills.night_shelter import is_night_shelter_window
 from ..skills.world_memo import memo_for
 from .context import DecisionContext, ObjectiveRecord, build_decision_context, classify_failure_kind, is_daytime
+from .diamond_push import SMALL_GOALS, diamond_priority_roi, diamond_push_ready
 from .goals import (
     GoalSpec, _locality_bonus_multiplier, goal_landmarks_satisfied, has_taming_items, is_goal_achieved,
     is_prereq_satisfied, normalize_goal_ids, survival_readiness_multiplier,
@@ -311,7 +312,16 @@ class StrategyOrchestrator:
                 (c.marginal_roi or 0.0) * mult,
             )
 
-        best = max(candidates, key=rank_key)
+        diamond = next((c for c in candidates if c.goal_id == "mine_diamond" and c.prereqs_met), None)
+        if diamond is not None and not p.target_goal and diamond_push_ready(state, is_daytime(state)):
+            keys = {c.goal_id: rank_key(c) for c in candidates}
+            key = keys[diamond.goal_id]
+            side_roi = max((v[-1] for gid, v in keys.items()
+                            if gid in SMALL_GOALS and v[:-1] == key[:-1]), default=0.0)
+            keys[diamond.goal_id] = (*key[:-1], diamond_priority_roi(key[-1], side_roi))
+            best = max(candidates, key=lambda c: keys[c.goal_id])
+        else:
+            best = max(candidates, key=rank_key)
         if direct_goal is not None:
             if best.goal_id != direct_goal or not best.prereqs_met:
                 return None  # 不抢占排序更高的目标，也不抢占去补前置。

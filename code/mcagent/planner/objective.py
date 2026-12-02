@@ -271,10 +271,6 @@ def _chain_resource_priors(
                 required[req] = None
         if node.id == "shiny_gear" and state.count("diamond") < 4:
             unscouted = unscouted or not memo.query("diamond_ore", include_unreachable=True)
-        if node.id == "lava_bucket" and not unscouted:
-            # 没看到岩浆时，做出空桶还不能落袋，先把铁锭留给确定的铁器分。
-            dimension = (state.st or {}).get("dimension") or "overworld"
-            unscouted = not memo.query("lava", dimension=dimension)
     return required, unscouted
 
 
@@ -362,17 +358,22 @@ def collect_objective_candidates(
         ep_goal_elapsed=ep_goal_elapsed, telemetry=telemetry, environment_blocks=environment_blocks,
         reservation_book=reservation_book, hub_suspensions=susp_hub_map, abandoned_goals=abandoned_set,
     )
+    probe._allow_diamond_prereqs = bool(focus_goals)
 
     eligible: list[ObjectiveCandidate] = []
     suspended: list[SuspendedGoalInfo] = []
     for g in active_pool:
         if g.id in exclude_goals or goals_mod.is_goal_achieved(g, state, completed_advs, memo=memo):
             continue
-        if not goals_mod.goal_opportunity_available(g, state):
+        if not goals_mod.goal_opportunity_available(g, state, memo=memo, allow_diamond_prereqs=bool(focus_goals)):
             continue
         if g.id not in focused and goals_mod.goal_defers_to_smelting(g, state, completed_advs):
             continue
         chain = _remaining_chain(g, state, ledger_map, completed_advs, memo)
+        if any(not goals_mod.goal_opportunity_available(
+            node, state, memo=memo, allow_diamond_prereqs=bool(focus_goals),
+        ) for node in chain[:-1]):
+            continue
         required, unscouted = _chain_resource_priors(chain, state, memo)
         if focus_ids is None and required:
             continue
@@ -494,19 +495,25 @@ def resolve_objective(
         return None, [f"目标 {goal_id} 的 stage={goal.stage!r} 不在当前允许阶段 {list(eff_stages)} 内（min_verified={min_verified}）"]
     if goals_mod.is_goal_achieved(goal, state, completed_advs):
         return None, [f"目标 {goal_id}（{goal.title}）在本局已达成，请换未达成的目标"]
-    if not goals_mod.goal_opportunity_available(goal, state):
-        return None, [f"目标 {goal_id} 尚缺触发物资 {list(goal.prereq_items)}，请改选其他目标"]
     if not focus_goals:
         tier_reason = campaign_tier_exclusions(state, ledger_map, completed_advs).get(goal_id)
         if tier_reason:
             return None, [f"目标 {goal_id} 当前不可选：{tier_reason}"]
     memo = memo_for(state)
+    if not goals_mod.goal_opportunity_available(goal, state, memo=memo, allow_diamond_prereqs=bool(focus_goals)):
+        missing = f"触发物资 {list(goal.prereq_items)}" if goal.requires_prereq_items_to_plan else "启动机会或物资"
+        return None, [f"目标 {goal_id} 尚缺{missing}，请改选其他目标"]
     chain = _remaining_chain(goal, state, ledger_map, completed_advs, memo)
+    if any(not goals_mod.goal_opportunity_available(
+        node, state, memo=memo, allow_diamond_prereqs=bool(focus_goals),
+    ) for node in chain[:-1]):
+        return None, [f"目标 {goal_id} 的未完成前置尚缺启动机会或物资，请改选其他目标"]
     if not focus_goals:
         unmet, _ = _chain_resource_priors(chain, state, memo)
         if unmet:
             return None, [f"目标 {goal_id} 依赖尚未探明的地标 {list(unmet)}，请先通过岛体检或探索发现后再选"]
     probe = _make_probe_planner(state, **common_kw)
+    probe._allow_diamond_prereqs = bool(focus_goals)
     status = state.snapshot()
     if info := _objective_suspension(probe, state, goal, chain, memo, status, hub_suspensions or {}):
         from ..loop.context import scrub_sensitive_text

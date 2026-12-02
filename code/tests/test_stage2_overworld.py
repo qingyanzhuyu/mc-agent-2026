@@ -1078,7 +1078,7 @@ class BiomePrepAndLandmarkTests(unittest.TestCase):
             self.assertEqual(GOAL_MAP[gid].stage, "graduated", gid)
             self.assertTrue(GOAL_MAP[gid].requires_landmarks, gid)
 
-        # The axolotl bucket fallback may not spend the three ingots reserved for a first iron pickaxe.
+        # The axolotl bucket fallback waits for a spare pick even with surplus ingots.
         st_axo = State()
         st_axo.set_status({"ready": True, "alive": True, "health": 20, "food": 20, "dimension": "overworld", "pos": [0.5, 64.0, 0.5]})
         st_axo.set_inventory({"items": [{"name": "iron_ingot", "count": 3, "slot": 0}]})
@@ -1089,6 +1089,12 @@ class BiomePrepAndLandmarkTests(unittest.TestCase):
         rp_axo.completed_advancements.add("minecraft:story/iron_tools")
         self.assertIsNone(rp_axo.expand_objective_skill(st_axo)[0])
         st_axo.set_inventory({"items": [{"name": "iron_ingot", "count": 6, "slot": 0}]})
+        self.assertIsNone(rp_axo.expand_objective_skill(st_axo)[0])
+        st_axo.set_inventory({"items": [
+            {"name": "iron_ingot", "count": 3, "slot": 0},
+            {"name": "iron_pickaxe", "count": 1, "slot": 1, "durability": [210, 250]},
+            {"name": "iron_pickaxe", "count": 1, "slot": 2, "durability": [250, 250]},
+        ]})
         sk_axo, _ = rp_axo.expand_objective_skill(st_axo)
         self.assertIsNotNone(sk_axo)
         self.assertEqual(sk_axo.name, "craft_iron_gear")

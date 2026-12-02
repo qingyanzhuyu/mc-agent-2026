@@ -107,7 +107,7 @@ class ObjectiveRankingTests(unittest.TestCase):
         # 已有空桶，装岩浆不触碰首把铁镐的 3 锭预留。
         no_sticks = _state(crafting_table=1, oak_log=3, cobblestone=8, stone_pickaxe=1,
                            stone_sword=1, furnace=1, iron_ingot=3, bucket=1)
-        memo_for(no_sticks).record_seen("lava", "lava", [8, 64, 4])
+        memo_for(no_sticks).record_seen("lava_source", "lava", [8, 64, 4])
         self.assertEqual(planner.rule_objective(no_sticks).goal_id, "lava_bucket")
 
     def test_discount_counts_shared_prerequisite_once_and_does_not_pay_for_earned_score(self) -> None:

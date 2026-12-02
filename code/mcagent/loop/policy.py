@@ -61,12 +61,14 @@ from ..skills.survival_food import (
 from ..skills.world_memo import ALL_LOG_BLOCKS, format_memo_summary, memo_for
 from . import subgoals as subgoals_mod
 from .context import DecisionContext, ObjectiveRecord, count_pending_landmark_goals, is_daytime
+from .diamond_push import SMALL_GOALS, has_spare_pick
 from .goals import (
     CORE_MAINLINE_GOALS,
     DEFAULT_CAMPAIGN_STAGES, GOALS, GOAL_MAP, HUB_DOWNSTREAM_THRESHOLD, OFFICIAL_CAMPAIGN_STAGES,
     IRON_OR_BETTER_PICKS,
     STONE_OR_BETTER_PICKS, GoalPlanStep, GoalSpec,
     check_item_expr, compute_hub_goal_ids, craft_inputs_ready, diagnose_goal_gap, effective_goal_cost,
+    goal_opportunity_available,
     is_goal_achieved, is_goal_stopped_out, is_prereq_satisfied, normalize_goal_ids, rank_actionable_goals,
     resolve_active_goals,
 )
@@ -93,7 +95,7 @@ _PRE_MINE_WOOD_MAX_BACKOFF_S = 30.0
 _LOW_HP_SHIELD_THRESHOLD = 12.0
 _IRON_ARMOR = ("iron_chestplate", "iron_leggings", "iron_helmet", "iron_boots")
 _IRON_RESERVE_COSTS = {
-    item: dict(RECIPES[item].ingredients)["iron_ingot"] for item in (*_IRON_ARMOR, "bucket", "shield")
+    item: dict(RECIPES[item].ingredients)["iron_ingot"] for item in (*_IRON_ARMOR, "shield")
 }
 _WOOL_COLORS: tuple[str, ...] = (
     "white", "orange", "magenta", "light_blue", "yellow", "lime", "pink", "gray",
@@ -121,6 +123,8 @@ _ENV_BLOCK_WAKE_DIST = 24.0
 _ENV_BLOCK_TTL_S = 120.0
 _ENV_BLOCK_MAX_CELLS = 16
 _OBSERVATION_COOLDOWN_S = 600.0
+_SMALL_GOAL_ENV_FAIL_LIMIT = 2
+_SMALL_GOAL_ENV_COOLDOWN_S = 300.0
 _HUNT_GOAL_PREFIX = HuntMob.goal.partition("{")[0]
 
 # These failures rule out the current stance, not the entire chunk.
@@ -407,6 +411,12 @@ def _supplies(goal: GoalSpec, state: State):
             yield requirement, name, dict(args)
             if not goal.gather_when_blocked:
                 return
+
+
+def _goal_uses_skill(goal: GoalSpec, skill_name: str) -> bool:
+    return goal.skill == skill_name or any(
+        fallback == skill_name for _, fallback, _ in goal.gather_fallbacks
+    )
 
 
 def _nether_blast_blocks(state: State) -> int:
@@ -790,6 +800,7 @@ class RulePlanner:
         self.include_stages: tuple[str, ...] = tuple(default_stages if include_stages is None else include_stages)
         self.target_goal: Optional[str] = target_goal
         self._gate_campaign_tiers = gate_campaign_tiers
+        self._allow_diamond_prereqs = bool(target_goal)
         self.telemetry: dict[str, Any] = dict(telemetry) if telemetry else {}
         self.active_goals: tuple[GoalSpec, ...] = resolve_active_goals(
             self.ledger,
@@ -802,6 +813,7 @@ class RulePlanner:
         self._last_selected_goal_id: Optional[str] = None
         self._environment_blocks: dict[str, _EnvironmentBlock] = {}
         self._observation_misses: dict[str, int] = {}
+        self._quick_env_fails: dict[str, int] = {}
         self._abandoned_goals: set[str] = set()
         self._recovery_cooldown_keys: Collection[str] = ()
         self._last_expand_cooldown_blocked: bool = False
@@ -928,11 +940,30 @@ class RulePlanner:
         if not phase_changed:
             self._clear_single_goal_cooldown(goal_id, state)
 
-    def record_environment_block(self, skill: Skill, error: EnvBlocked, state: State) -> None:
+    def record_environment_block(
+        self, skill: Skill, error: EnvBlocked, state: State, *, elapsed_s: Optional[float] = None,
+    ) -> None:
         self._extract_pos(state)
         if error.missing_predicate == "mine_exit_pickaxe":
             remember_mine_exit_block(state)
         key = skill.attempted_scope
+        gid = self._last_selected_goal_id
+        if gid in SMALL_GOALS and elapsed_s is not None and _goal_uses_skill(self.ledger_map[gid], skill.name):
+            if elapsed_s < 1.0:
+                misses = self._quick_env_fails.get(gid, 0) + 1
+                if misses >= _SMALL_GOAL_ENV_FAIL_LIMIT:
+                    self._quick_env_fails.pop(gid, None)
+                    cooldown = EnvBlocked(
+                        "连续两次快速环境失败，暂停目标 300 秒",
+                        missing_predicate="small_goal_stop_loss", searched_volume=error.searched_volume,
+                        wake_on="cooldown", retry_after_s=_SMALL_GOAL_ENV_COOLDOWN_S,
+                    )
+                    block = self._environment_blocks[f"goal:{gid}:fast_env"] = _EnvironmentBlock(self._clock)
+                    block.record(_EnvironmentFailure.observe(cooldown, state, state.snapshot(), now=self._clock()))
+                else:
+                    self._quick_env_fails[gid] = misses
+            else:
+                self._quick_env_fails.pop(gid, None)
         if error.wake_on in OBSERVATION_WAKES:
             misses = min(2, self._observation_misses.get(key, 0) + 1)
             self._observation_misses[key] = misses
@@ -1271,6 +1302,10 @@ class RulePlanner:
         return None
 
     def _block_for_goal(self, goal: GoalSpec, state: State) -> Optional[EnvBlocked]:
+        hold = self._environment_blocks.get(f"goal:{goal.id}:fast_env") if goal.id in SMALL_GOALS else None
+        if hold is not None and (error := hold.error) is not None:
+            card_hit("C-330", f"{goal.id} 被连续秒退的 300 秒目标冷却挡住")
+            return error
         name, args = goal.skill, goal.args_dict
         if not all(check_item_expr(state, expr) for expr in goal.prereq_items):
             for expression, fallback, fallback_args in goal.gather_fallbacks:
@@ -1355,6 +1390,10 @@ class RulePlanner:
         return inst
 
     def _materials_ready(self, inst: Skill, state: State) -> bool:
+        if (inst.name == "craft_iron_gear" and inst.args.get("item") == "bucket"
+                and not state.count("bucket") and not has_spare_pick(state)):
+            card_hit("C-330", "拦下会占用补镐资源的空桶合成")
+            return False
         plan = _material_plan(inst, state)
         return not plan or (self.reservations or ReservationBook()).can_reserve_plan(
             state, f"candidate:{inst.goal}", plan, for_pick=_uses_pick_reserve(inst),
@@ -1418,11 +1457,15 @@ class RulePlanner:
         seen: set[str],
     ) -> tuple[Optional[Skill], str]:
         """深度优先展开 `goal` 未满足的 `prereq_goals`（工具/工作站耗尽或死后丢失时自动补造）。"""
+        if not goal_opportunity_available(goal, state, allow_diamond_prereqs=self._allow_diamond_prereqs):
+            return None, ""
         for pid in goal.prereq_goals:
             parent = self.ledger_map.get(pid)
             if parent is None or parent.id in seen:
                 continue
             if is_prereq_satisfied(parent, state, self.completed_advancements):
+                continue
+            if not goal_opportunity_available(parent, state, allow_diamond_prereqs=self._allow_diamond_prereqs):
                 continue
             seen.add(parent.id)
             inst, why = self._expand_unmet_prereq_chain(parent, state, seen)
@@ -1532,6 +1575,10 @@ class RulePlanner:
         self._last_selected_goal_id = None
         self._last_expand_cooldown_blocked = False
         self._last_expand_blocked_goal_id = None
+        target_ids = normalize_goal_ids(self.target_goal)
+        if len(target_ids) == 1 and (goal := self.ledger_map.get(target_ids[0])) is not None:
+            if not goal_opportunity_available(goal, state, allow_diamond_prereqs=self._allow_diamond_prereqs):
+                return None, f"目标 {goal.id} 尚缺现场机会或物资"
         ranked = self._rank(state)
         if not ranked:
             if self.target_goal:
@@ -1730,8 +1777,8 @@ class RulePlanner:
         return is_goal_achieved(GOAL_MAP["smelt_iron"], state, self.completed_advancements)
 
     def _choose_ready_score_craft(self, state: State, *, local_table: bool) -> Optional[PlanDecision]:
-        """在安全工作台按铁镐、铁靴、空桶、钻石靴的顺序兑现现有材料。"""
-        for gid in ("iron_tools", "obtain_armor", "lava_bucket", "shiny_gear"):
+        """在安全工作台兑现铁镐、铁靴、钻石靴；空桶仅跟随目标排序。"""
+        for gid in ("iron_tools", "obtain_armor", "shiny_gear"):
             restock = gid == "iron_tools" and iron_pick_restock(state, self.completed_advancements)
             goal = self.ledger_map.get(gid)
             if goal is None or goal.stage not in self.include_stages:
@@ -1748,12 +1795,6 @@ class RulePlanner:
                 continue
             if restock:
                 name, args = "craft_gear", {"item": "iron_pickaxe"}
-            elif gid == "lava_bucket":
-                # 只原地做空桶，不让找岩浆抢占后续目标。
-                supply = next(_supplies(goal, state), None)
-                if supply is None or supply[1] != "craft_iron_gear":
-                    continue
-                _, name, args = supply
             else:
                 # 铁镐技能可直接用背包木料补齐木棍。
                 if gid != "iron_tools" and not craft_inputs_ready(goal, state):
@@ -2083,6 +2124,7 @@ class RulePlanner:
             reservations=self.reservations, hub_cooldown_s=self.hub_cooldown_s,
             hub_wake_dist=self.hub_wake_dist, hub_max_restarts=self.hub_max_restarts, clock=self._clock,
         )
+        tactical._allow_diamond_prereqs = self._allow_diamond_prereqs
         tactical.hub_goal_ids = self.hub_goal_ids
         tactical.completed_advancements = self.completed_advancements
         tactical.ep_goal_fails, tactical.ep_goal_elapsed = self.ep_goal_fails, self.ep_goal_elapsed
@@ -2134,6 +2176,7 @@ class RulePlanner:
             ep_goal_elapsed=self.ep_goal_elapsed,
             telemetry=self.telemetry,
             suspended_goals=suspended,
+            allow_diamond_prereqs=self._allow_diamond_prereqs,
         )
 
     def current_goal_hint(self, state: State) -> str:
@@ -2168,6 +2211,9 @@ class RulePlanner:
         if completed_advs:
             self.completed_advancements.update(completed_advs)
         self._finish_wood_stock_attempt(skill_name, ok=ok)
+        if (selected := self._last_selected_goal_id) in SMALL_GOALS:
+            if _goal_uses_skill(self.ledger_map[selected], skill_name):
+                self._quick_env_fails.pop(selected, None)
         if not count_for_stop_loss:
             if skill_name == SmeltIron.name:
                 card_hit("C-148", "探矿中断不计入目标整局停损")
@@ -2176,13 +2222,8 @@ class RulePlanner:
 
         gid = self._last_selected_goal_id
         matched_goal = self.ledger_map.get(gid) if gid else None
-        if matched_goal is not None:
-            valid_for_goal = (
-                matched_goal.skill == skill_name
-                or any(fb_skill == skill_name for _, fb_skill, _ in matched_goal.gather_fallbacks)
-            )
-            if not valid_for_goal:
-                gid = None
+        if matched_goal is not None and not _goal_uses_skill(matched_goal, skill_name):
+            gid = None
 
         if gid is None:
             for g in self.active_goals:
@@ -2304,7 +2345,7 @@ class RulePlanner:
 
         iron_ingots = state.count("iron_ingot")
         if iron_ingots >= 1:
-            for item in ("iron_pickaxe", "shield", "iron_boots", "bucket"):
+            for item in ("iron_pickaxe", "shield", "iron_boots"):
                 restock = item == "iron_pickaxe" and iron_pick_restock(state, self.completed_advancements)
                 cost = IRON_PICK_INGOTS if item == "iron_pickaxe" else _IRON_RESERVE_COSTS[item]
                 if iron_ingots < cost or (not restock and state.count(item)):
@@ -2780,9 +2821,11 @@ class CampaignPlanner:
     def plan_relog_escape(self, state: State) -> Optional[PlanDecision]:
         return self.rules._choose_safety_escape(state, relog_reason="重连后原区块仍有主动敌怪")
 
-    def record_environment_block(self, skill: Skill, error: EnvBlocked, state: State) -> None:
+    def record_environment_block(
+        self, skill: Skill, error: EnvBlocked, state: State, *, elapsed_s: Optional[float] = None,
+    ) -> None:
         self.release_skill_materials()
-        self.rules.record_environment_block(skill, error, state)
+        self.rules.record_environment_block(skill, error, state, elapsed_s=elapsed_s)
         self._last_selected_goal_id = None
         if skill is self._pre_mine_wood:
             self._pre_mine_wood = None

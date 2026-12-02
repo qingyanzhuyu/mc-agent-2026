@@ -1,0 +1,193 @@
+import unittest
+from dataclasses import replace
+from unittest.mock import patch
+
+from mcagent.loop import GOAL_MAP, CampaignPlanner, LoopConfig, MainLoop, PlanDecision
+from mcagent.loop.goals import rank_actionable_goals, survival_readiness_multiplier
+from mcagent.planner.objective import collect_objective_candidates, validate_objective
+from mcagent.runtime import EnvBlocked, State
+from mcagent.skills import base, make
+from mcagent.skills.testing import CountingExecutor, GridWorld
+from mcagent.skills.world_memo import memo_for
+
+
+SMELTED = "minecraft:story/smelt_iron"
+IRON_TOOLS = "minecraft:story/iron_tools"
+
+
+def state_with(*picks, hp=20, cooked=4, day=True, **items):
+    state = State()
+    state.set_status({"pos": [0.5, 64, 0.5], "ready": True, "alive": True, "health": hp,
+                      "food": 20, "is_day": day, "dimension": "overworld"})
+    stacks = [{"name": item, "count": count} for item, count in items.items()]
+    if cooked:
+        stacks.append({"name": "cooked_beef", "count": cooked})
+    stacks.extend({"name": name, "count": 1, "durability": [uses, 250]} for name, uses in picks)
+    state.set_inventory({"items": [dict(stack, slot=slot) for slot, stack in enumerate(stacks)]})
+    return state
+
+
+def see_lava(state, level=0, dimension="overworld"):
+    memo_for(state).ingest_find_blocks({"blocks": [
+        {"name": "lava", "pos": [3, 64, 1], "properties": {"level": level}},
+    ]}, dimension=dimension)
+
+
+class DiamondPushTests(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(patch.dict(base._COOLDOWN, clear=True))
+
+    def test_unarmored_mining_and_pick_prep_require_both_health_and_cooked_food(self):
+        for hp, cooked, expected in ((14, 4, 1), (13.9, 4, 0.2), (14, 3, 0.2)):
+            with self.subTest(hp=hp, cooked=cooked):
+                state = state_with(hp=hp, cooked=cooked)
+                for gid in ("mine_diamond", "prep_diamond_pickaxe", "shiny_gear", "enter_the_nether"):
+                    goal = GOAL_MAP[gid]
+                    mult = survival_readiness_multiplier(goal, goal, state, {SMELTED})
+                    self.assertEqual(mult, expected if gid in ("mine_diamond", "prep_diamond_pickaxe") else 0.2)
+
+    def test_rule_dispatch_and_tactical_order_use_pick_window_even_after_bad_mining_telemetry(self):
+        ids = ("iron_tools", "smelt_iron", "mine_diamond", "lava_bucket", "wax_on")
+        ledger = tuple(GOAL_MAP[gid] for gid in ids)
+        completed = {SMELTED, IRON_TOOLS}
+        telemetry = {"mine_diamond": {"episodes": 3, "hits": 0}}
+        for material, uses, day, in_shaft, winner in (
+            ("iron_pickaxe", 80, True, False, "mine_diamond"),
+            ("diamond_pickaxe", 80, False, True, "mine_diamond"),
+            ("iron_pickaxe", 79, True, False, "lava_bucket"),
+            ("iron_pickaxe", 80, False, False, "lava_bucket"),
+        ):
+            with self.subTest(material=material, uses=uses, day=day, in_shaft=in_shaft):
+                state = state_with((material, uses), day=day, bucket=1, honeycomb=1, oak_log=10)
+                memo = memo_for(state)
+                memo.record_landmark("bee_nest", [8, 64, 4])
+                see_lava(state)
+                if in_shaft:
+                    memo.set_spawn([0, 76, 0])
+                    state.set_status({**state.st, "pos": [0.5, 55, 0.5]})
+                ranked = rank_actionable_goals(state, ledger, completed_advs=completed, telemetry=telemetry)
+                self.assertEqual(ranked[0].step_goal.id, winner)
+                planner = CampaignPlanner(strategy="rule", ledger=ledger, telemetry=telemetry)
+                planner.rules.completed_advancements.update(completed)
+                self.assertEqual(planner.rule_objective(state).goal_id, winner)
+                if day and winner == "mine_diamond":
+                    decision = planner.select(state, [])
+                    self.assertEqual(decision.objective.goal_id, winner)
+                    self.assertEqual(decision.skill.name, "mine_diamond")
+
+    def test_crafting_table_does_not_let_a_new_bucket_bypass_diamond_ranking(self):
+        state = state_with(("iron_pickaxe", 100), ("iron_pickaxe", 200),
+                           crafting_table=1, iron_ingot=3, oak_log=10, shield=1)
+        see_lava(state)
+        ledger = tuple(GOAL_MAP[gid] for gid in ("iron_tools", "smelt_iron", "lava_bucket", "mine_diamond"))
+        for strategy in ("legacy", "rule"):
+            with self.subTest(strategy=strategy):
+                planner = CampaignPlanner(strategy=strategy, ledger=ledger)
+                planner.rules.completed_advancements.update({SMELTED, IRON_TOOLS})
+                decision = planner.select(state, [])
+                self.assertEqual(decision.skill.name, "mine_diamond")
+
+    def test_lost_pick_hides_unfunded_diamond_routes_not_funded_boots(self):
+        state = state_with(("stone_pickaxe", 120), raw_iron=6, furnace=1, coal=2, stick=4)
+        ledger = tuple(GOAL_MAP[gid] for gid in ("smelt_iron", "iron_tools", "mine_diamond", "shiny_gear"))
+        for diamonds in (0, 2, 4):
+            with self.subTest(diamonds=diamonds):
+                state.set_inventory({"items": [i for i in state.inventory["items"] if i["name"] != "diamond"]
+                                     + [{"name": "diamond", "count": diamonds}]})
+                completed = {SMELTED, IRON_TOOLS}
+                candidates, _ = collect_objective_candidates(state, ledger=ledger, completed_advs=completed)
+                self.assertNotIn("mine_diamond", {c.goal_id for c in candidates})
+                valid, _ = validate_objective({"goal_id": "shiny_gear"}, state, ledger=ledger, completed_advs=completed)
+                self.assertEqual(valid, diamonds == 4)
+                planner = CampaignPlanner(strategy="rule", ledger=ledger)
+                planner.rules.completed_advancements.update(completed)
+                skill, _ = planner.rules.for_objective("shiny_gear").expand_objective_skill(state)
+                self.assertEqual(skill.name if skill else None, "craft_diamond_gear" if diamonds == 4 else None)
+
+    def test_lava_requires_a_local_dimension_source_and_spare_before_crafting_bucket(self):
+        ledger = (GOAL_MAP["lava_bucket"],)
+        for evidence, has_bucket, spare, allowed in (
+            ("none", True, False, False), ("flow", True, False, False), ("other_dimension", True, False, False),
+            ("source", True, False, True), ("source", False, False, False), ("source", False, True, True),
+        ):
+            with self.subTest(evidence=evidence, has_bucket=has_bucket, spare=spare):
+                picks = [("iron_pickaxe", 110)] + ([("iron_pickaxe", 100)] if spare else [])
+                state = state_with(*picks, bucket=int(has_bucket), iron_ingot=3, crafting_table=1)
+                if evidence != "none":
+                    see_lava(state, level=3 if evidence == "flow" else 0,
+                             dimension="the_nether" if evidence == "other_dimension" else "overworld")
+                candidates, _ = collect_objective_candidates(state, ledger=ledger, completed_advs={SMELTED})
+                self.assertEqual("lava_bucket" in {c.goal_id for c in candidates}, allowed)
+                self.assertEqual(validate_objective({"goal_id": "lava_bucket"}, state, ledger=ledger)[0], allowed)
+
+    def test_roadside_scan_unlocks_lava_when_it_observes_a_source(self):
+        class World(GridWorld):
+            level = 4
+
+            def find_blocks(self, *, types, **kwargs):
+                return {"blocks": [
+                    {"name": "lava", "pos": [3, 64, 1], "properties": {"level": self.level}},
+                ] if "lava" in types else []}
+
+        world = World(items={"bucket": 1})
+        world.st.update(dimension="overworld", is_day=True)
+        ex, state = world.session()
+        planner = CampaignPlanner(ledger=(GOAL_MAP["lava_bucket"],))
+        loop = MainLoop(world, state, ex, planner, config=LoopConfig(enable_monitor=False), log=lambda *_: None)
+        loop._maybe_roadside_scan(force=True)
+        self.assertIsNone(planner.rule_objective(state))
+        world.level = 0
+        loop._maybe_roadside_scan(force=True)
+        self.assertEqual(planner.rule_objective(state).goal_id, "lava_bucket")
+
+    def test_goal_stop_loss_uses_actual_attempt_duration_and_expires_at_300s(self):
+        # Use the engine's EnvBlocked path, with a short ordinary cooldown between attempts.
+        lava = GOAL_MAP["lava_bucket"]
+        other = replace(lava, id="another_lava_goal")
+        now = 0.0
+
+        class World(GridWorld):
+            def wait_ready(self, timeout=120):
+                return self.status()
+
+        world = World(items={"bucket": 1, "iron_pickaxe": 1}, pos=(0.5, 64, 0.5),
+                      blocks={(0, 63, 0): "stone"})
+        world.st["dimension"] = "overworld"
+        state = State()
+        durations = iter((0.05, 2.0, 0.05, 0.05))
+        selected = []
+
+        class Planner(CampaignPlanner):
+            def select(self, state, recent_failures):
+                nonlocal now
+                now += 0.02
+                see_lava(state)
+                if len(selected) == 4:
+                    return PlanDecision(None, "idle", "done", stop_episode=True)
+                obj = self.rule_objective(state)
+                selected.append(obj.goal_id)
+                skill, _ = self.rules.for_objective(obj.goal_id).expand_objective_skill(state)
+                self.rules._last_selected_goal_id = obj.goal_id
+                return PlanDecision(skill, "rule", "try", objective=obj)
+
+        def fail_fast(skill, ex, state):
+            nonlocal now
+            now += next(durations)
+            raise EnvBlocked("unavailable here", missing_predicate="lava_source", searched_volume="local",
+                             wake_on="cooldown", retry_after_s=0.01)
+            yield  # pragma: no cover
+
+        planner = Planner(strategy="rule", ledger=(lava, other), clock=lambda: now)
+        planner.rules.completed_advancements.add(SMELTED)
+        with patch.object(type(make("fill_lava_bucket")), "run", fail_fast):
+            MainLoop(world, state, CountingExecutor(world, state), planner,
+                     config=LoopConfig(enable_monitor=False, enable_roadside_scan=False),
+                     clock=lambda: now, log=lambda *_: None, sleep=lambda _: None).run()
+        self.assertEqual(selected, [lava.id] * 4)
+        deadline = now - 0.02 + 300
+        for ts, expected in ((deadline - 0.01, other.id), (deadline, lava.id)):
+            now = ts
+            self.assertEqual(planner.rule_objective(state).goal_id, expected)
+            self.assertEqual(validate_objective({"goal_id": lava.id}, state, ledger=(lava, other),
+                                                environment_blocks=planner.rules._environment_blocks)[0],
+                             expected == lava.id)

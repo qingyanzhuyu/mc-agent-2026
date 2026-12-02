@@ -145,8 +145,8 @@ class ExpandableObjectiveMenuTests(unittest.TestCase):
         self.assertEqual(ctx.eligible_goals, ())
         self.assertIn("枢纽目标临时挂起", ctx.render())
 
-    def test_no_opportunity_even_when_wood_sword_or_bucket_chain_is_expandable(self):
-        self.inventory(stone_pickaxe=1, iron_ingot=7)
+    def test_no_local_opportunity_even_with_iron_and_a_bucket(self):
+        self.inventory(stone_pickaxe=1, iron_ingot=7, bucket=1)
         eligible, suspended = collect_objective_candidates(self.state)
         reasons = {row.goal_id: row.message for row in suspended}
         for gid, expected in {
