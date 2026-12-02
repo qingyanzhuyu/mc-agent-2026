@@ -10,10 +10,12 @@ import unittest
 from unittest.mock import patch
 
 from mcagent.client import ApiError
-from mcagent.loop.policy import RulePlanner
+from mcagent.loop.engine import LoopConfig, MainLoop
+from mcagent.loop.policy import CampaignPlanner, RulePlanner
 from mcagent.runtime import EnvBlocked, Replan, State
 from mcagent.skills import REGISTRY, contract_errors, load_all, make
 from mcagent.skills.base import FORBIDDEN_PARAMS, PARAM_TYPES, _COOLDOWN, failure
+from mcagent.skills.camp_access import observe_camp_withdraw_access
 from mcagent.skills.camp_base import (
     ManageCampChest,
     compute_deposit_plan,
@@ -23,6 +25,7 @@ from mcagent.skills.camp_base import (
     needs_camp_withdraw,
 )
 from mcagent.skills.items import bare
+from mcagent.skills.observations import observe_block
 from mcagent.skills.testing import GridWorld, drive
 from mcagent.skills.voxel_cache import reset_all_voxel_caches
 from mcagent.skills.world_memo import (
@@ -966,6 +969,166 @@ class ManageCampChestSkillTests(unittest.TestCase):
         expected_left = {"iron_pickaxe": 1, "cooked_beef": 4}
         self.assertEqual(world.containers[(6, 64, 0)], expected_left)
         self.assertEqual(memo.get_camp()["stored_items"], expected_left)
+
+    def test_withdraw_same_blocked_start_only_paths_once_per_120_seconds(self):
+        chest = (6, 64, 0)
+        stock = {"iron_pickaxe": 1}
+        world = CampGridWorld(blocks={**self._flat_floor(), chest: "chest"}, containers={chest: stock})
+        ex, state = world.session()
+        memo_for(state).set_camp(chest, chest=chest, stored_items=stock)
+        planner = RulePlanner(min_verified="offline")
+        skill = make("manage_camp_chest", {"mode": "withdraw"})
+        with patch("mcagent.skills.camp_access.monotonic", return_value=1000) as clock, patch.object(
+            world, "move_to", side_effect=ApiError("path_not_found", "No path to the goal!")
+        ) as move:
+            with self.assertRaisesRegex(Replan, "path_not_found"):
+                drive(skill, ex, state)
+            self.assertEqual(move.call_count, 1)
+            self.assertEqual(move.call_args.kwargs["timeout"], 12.0)
+            self.assertEqual(move.call_args.kwargs["stop_on"], ["hurt", "death"])
+            self.assertEqual(ex.acts, ["move_to"])
+            world.st["pos"] = [1.5, 64.0, 0.5]
+            state.set_status(world.status())
+            clock.return_value = 1119
+            self.assertFalse(skill.can_start(state))
+            choice = planner.choose_proactive_survival(state)
+            self.assertNotEqual(getattr(getattr(choice, "skill", None), "args", {}).get("mode"), "withdraw")
+            with self.assertRaises(Replan):
+                drive(skill, ex, state)
+            self.assertEqual(ex.acts, ["move_to"])
+            world.st["pos"] = [-11.5, 64.0, 0.5]
+            state.set_status(world.status())
+            self.assertTrue(skill.can_start(state))
+            world.st["pos"] = [0.5, 64.0, 0.5]
+            state.set_status(world.status())
+            clock.return_value = 1120
+            self.assertTrue(skill.can_start(state))
+
+    def test_withdraw_window_timeout_reopens_only_after_fresh_geometry_change(self):
+        chest = (2, 64, 0)
+        lid = (2, 65, 0)
+        stock = {"iron_pickaxe": 1}
+        world = CampGridWorld(blocks={**self._flat_floor(), chest: "chest"}, containers={chest: stock})
+        ex, state = world.session()
+        memo_for(state).set_camp(chest, chest=chest, stored_items=stock)
+        skill = make("manage_camp_chest", {"mode": "withdraw"})
+        with patch("mcagent.skills.camp_access.monotonic", return_value=1000) as clock:
+            with patch.object(world, "window_view", side_effect=ApiError(
+                "window_timeout", "Event windowOpen did not fire within timeout of 20000ms",
+            )) as window:
+                with self.assertRaisesRegex(Replan, "window_timeout"):
+                    drive(skill, ex, state)
+                self.assertFalse(skill.can_start(state))
+                with self.assertRaises(Replan):
+                    drive(skill, ex, state)
+                self.assertEqual(window.call_count, 1)
+            self.assertEqual(ex.acts, ["window/view"])
+            self.assertEqual(memo_for(state).get_camp()["stored_items"], stock)
+
+            clock.return_value = 1006
+            observe_camp_withdraw_access(ex, state)
+            self.assertFalse(skill.can_start(state))
+            world.blocks[lid] = "stone"
+            clock.return_value = 1012
+            observe_camp_withdraw_access(ex, state)
+            self.assertFalse(skill.can_start(state))
+            self.assertEqual(ex.acts, ["window/view"])
+            del world.blocks[lid]
+            clock.return_value = 1018
+            observe_camp_withdraw_access(ex, state)
+            self.assertTrue(skill.can_start(state))
+            drive(skill, ex, state)
+            self.assertEqual(state.count("iron_pickaxe"), 1)
+
+    def test_withdraw_does_not_send_equipped_miner_back_to_the_surface(self):
+        state = _make_state(pos=(0.5, 69, 0.5), items={"stone_pickaxe": 1})
+        memo = memo_for(state)
+        memo.set_mine_shaft((0, 103, 0), heading=(1, 0), lowest_y=69, lowest_pos=(0, 69, 0))
+        memo.set_camp((1, 103, 0), chest=(1, 103, 0), stored_items={"shield": 1})
+        skill = make("manage_camp_chest", {"mode": "withdraw"})
+        self.assertFalse(skill.can_start(state))
+        choice = RulePlanner(min_verified="offline").choose_proactive_survival(state)
+        self.assertNotEqual(getattr(getattr(choice, "skill", None), "args", {}).get("mode"), "withdraw")
+
+    def test_withdraw_rejects_newly_occluded_chest_after_approach(self):
+        chest = (6, 64, 0)
+        stock = {"iron_pickaxe": 1}
+        world = CampGridWorld(blocks={**self._flat_floor(), chest: "chest"}, containers={chest: stock})
+        ex, state = world.session()
+        memo_for(state).set_camp(chest, chest=chest, stored_items=stock)
+        wall = ((4, 64, 0), (4, 65, 0))
+        for cell in wall:
+            observe_block(ex, cell)  # Cache the earlier open corridor.
+
+        def arrive(*args, **kwargs):
+            world.blocks.update(dict.fromkeys(wall, "stone"))
+            world.st["pos"] = [3.5, 64.0, 0.5]
+            return {"pos": list(world.st["pos"])}
+
+        skill = make("manage_camp_chest", {"mode": "withdraw"})
+        with patch.object(world, "move_to", side_effect=arrive):
+            with self.assertRaisesRegex(Replan, "未确认.*可原地开窗"):
+                drive(skill, ex, state)
+        self.assertEqual(ex.acts, ["move_to"])
+        self.assertFalse(skill.can_start(state))
+
+    def test_withdraw_timeout_after_take_does_not_reopen_or_clear_stock(self):
+        chest = (2, 64, 0)
+        stock = {"iron_pickaxe": 1, "shield": 1}
+        world = CampGridWorld(blocks={**self._flat_floor(), chest: "chest"}, containers={chest: stock})
+        ex, state = world.session()
+        memo_for(state).set_camp(chest, chest=chest, stored_items=stock)
+        skill = make("manage_camp_chest", {"mode": "withdraw"})
+        initial = world.window_view({"pos": list(chest)})
+        with patch.object(world, "window_view", side_effect=[initial, ApiError("window_timeout", "windowOpen")]):
+            with self.assertRaisesRegex(Replan, "window_timeout"):
+                drive(skill, ex, state)
+        self.assertEqual(ex.acts, ["window/view", "window/act", "window/view"])
+        self.assertEqual(state.count("iron_pickaxe"), 1)
+        self.assertEqual(memo_for(state).get_camp()["stored_items"], stock)
+        self.assertFalse(skill.can_start(state))
+
+    def test_withdraw_rechecks_arrival_before_opening_and_stops_on_interruption(self):
+        chest = (6, 64, 0)
+        stock = {"iron_pickaxe": 1}
+        for interrupted in (True, False):
+            with self.subTest(interrupted=interrupted):
+                world = CampGridWorld(blocks={**self._flat_floor(), chest: "chest"}, containers={chest: stock})
+                ex, state = world.session()
+                memo_for(state).set_camp(chest, chest=chest, stored_items=stock)
+                skill = make("manage_camp_chest", {"mode": "withdraw"})
+                result = {"pos": world.st["pos"]}
+                if interrupted:
+                    result["interrupted_by"] = "hurt"
+                with patch.object(world, "move_to", return_value=result):
+                    with self.assertRaises(Replan):
+                        drive(skill, ex, state)
+                self.assertEqual(ex.acts, ["move_to"])
+                self.assertEqual(skill.can_start(state), interrupted)
+                self.assertEqual(memo_for(state).get_camp()["stored_items"], stock)
+
+    def test_withdraw_respawn_at_box_wakes_route_backoff_without_approaching_again(self):
+        chest = (6, 64, 0)
+        stock = {"iron_pickaxe": 1}
+        world = CampGridWorld(blocks={**self._flat_floor(), chest: "chest"}, containers={chest: stock})
+        ex, state = world.session()
+        memo_for(state).set_camp(chest, chest=chest, stored_items=stock)
+        skill = make("manage_camp_chest", {"mode": "withdraw"})
+        with patch.object(world, "move_to", side_effect=ApiError("stalled", "stalled_early")):
+            with self.assertRaises(Replan):
+                drive(skill, ex, state)
+        world.st.update(pos=[4.5, 64.0, 0.5], last_death={"t": 1000})
+        state.set_status(world.status())
+        self.assertEqual(state.death_epoch, 1)
+        # The live loop rechecks access before dispatch, without a special retry skill.
+        planner = CampaignPlanner(mode="campaign", min_verified="offline")
+        config = LoopConfig(max_steps=3, idle_sleep_s=0, enable_monitor=False, enable_mob_relog=False)
+        with patch.object(world, "wait_ready", create=True, side_effect=world.status):
+            loop = MainLoop(world, state, ex, planner, config=config, log=lambda *_: None)
+            loop.run()
+        self.assertEqual(ex.acts[1], "window/view")
+        self.assertEqual(ex.acts.count("move_to"), 1)
+        self.assertEqual(state.count("iron_pickaxe"), 1)
 
     def test_recover_corpse_collects_drops_clears_death_and_rejects_lava(self):
         drops = [

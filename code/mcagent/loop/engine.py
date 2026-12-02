@@ -24,6 +24,7 @@ from ..runtime import (
     _accepts_keyword, _inv_fingerprint, has_equipped_armor,
 )
 from ..skills.base import Skill, failure
+from ..skills.camp_access import observe_camp_withdraw_access
 from ..skills.combat_eval import (
     RELOG_ESCAPE_RADIUS, RELOG_HOSTILE_RADIUS, HostileRelog, observe_active_relog_hostiles,
     should_relog_clear_hostiles,
@@ -1434,6 +1435,7 @@ class MainLoop:
                 # Startup, a new dimension and movement can all make a panorama due before planning.
                 self._maybe_radar_scan()
                 if decision is None:
+                    observe_camp_withdraw_access(self.executor, self.state)
                     decision = self.planner.select(self.state, list(self.recent_failures))
                 if decision.skill is None:
                     if getattr(decision, "stop_episode", False):

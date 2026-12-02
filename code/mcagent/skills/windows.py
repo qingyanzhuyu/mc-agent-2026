@@ -81,8 +81,8 @@ def window_amount(view: dict, section: str, item: str, *, slot: int | None = Non
                and (slot is None or type(entry.get("slot")) is int and entry["slot"] == slot))
 
 
-def window_view(ex: Executor, target: dict) -> Generator[dict, None, dict]:
-    view = ex.window_view(target)
+def window_view(ex: Executor, target: dict, *, retries: int | None = None) -> Generator[dict, None, dict]:
+    view = ex.window_view(target) if retries is None else ex.window_view(target, retries=retries)
     yield rec("window_view", view, target=target)
     if not isinstance(view.get("sections"), dict):
         raise Replan("窗口观察未提供 sections，无法确认槽位")
@@ -222,19 +222,19 @@ def _take(
 
 def take_container_item(
     ex: Executor, state: State, target: dict, section: str, item: str, count: int, *,
-    view: dict | None = None,
+    view: dict | None = None, view_retries: int | None = None,
 ) -> Generator[dict, None, dict]:
     _positive_count(count)
     item = bare(item)
     if view is None:
-        view = yield from window_view(ex, target)
+        view = yield from window_view(ex, target, retries=view_retries)
     if window_amount(view, section, item) < count:
         raise Replan(f"窗口 {section} 未观察到足够的 {item}，需 {count} 个")
     # §4.9：output 成品区只能整组取，放不下整组报 inventory_full；普通槽位可部分取出并带 inventory_full: true。
     receipt, gained, inv_full = yield from _take(
         ex, state, target, section, item, count, allow_partial_on_full=(section != "output"),
     )
-    after = yield from window_view(ex, target)
+    after = yield from window_view(ex, target, retries=view_retries)
     return {
         "receipt": receipt,
         "view": after,

@@ -1708,11 +1708,10 @@ class RulePlanner:
         day = is_daytime(state)
         memo = memo_for(state)
 
-        # 5. Respawn Step 1: Camp Chest Withdraw (kit_chest 热备自动穿甲举盾 / vault_chest 取基础料)
-        if _camp_plan.needs_camp_withdraw(state) and _camp_plan.is_near_camp(state, max_dist=64.0):
-            wd = self._try_make("manage_camp_chest", {"mode": "withdraw"}, state)
-            if wd is not None:
-                return PlanDecision(wd, "rule", "重生/缺装回营地箱取装备")
+        # Withdraw dispatch uses the same parameter gate as model selection.
+        wd = self._try_make("manage_camp_chest", {"mode": "withdraw"}, state)
+        if wd is not None:
+            return PlanDecision(wd, "rule", "重生/缺装回营地箱取装备")
 
         # 6. Respawn Step 2: Armed Controlled Corpse Recovery (严禁空手无食裸装捡尸)
         restore = inventory_food_restore(state)

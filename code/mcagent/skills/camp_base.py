@@ -4,8 +4,13 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Optional
 
+from ..cardhit import card_hit
 from ..runtime import EnvBlocked, Replan
 from .base import Param, Skill, failure, rec
+from .camp_access import (
+    CONTAINERS as _CONTAINER_BLOCKS, ChestGeometry, fresh_chest_sightline, observe_chest_geometry,
+    record_withdraw_backoff, withdraw_on_backoff, withdraw_route_allowed, withdraw_safe, withdraw_targets,
+)
 from .camp_plan import (
     ARMOR_BY_SLOT as _ARMOR_BY_SLOT, ARMOR_SLOTS, COOKED_FOOD_ORDER, EDIBLE_FOODS as _EDIBLE_FOODS,
     INTERACT_EYE_REACH, PLANK_ITEMS as _PLANK_ITEMS, STONE_OR_BETTER_SWORDS, SWORD_ORDER,
@@ -19,7 +24,7 @@ from .camp_plan import (
 from .field import (
     _drop_name, _observed_block, collect_drops, is_placement_space, place_block, scan_blocks, scan_entities,
 )
-from .items import AIR, PICKAXE_ORDER, STONE_OR_BETTER_PICKS, bare, is_safe_solid_floor
+from .items import AIR, NAV_FAIL_CODES, PICKAXE_ORDER, STONE_OR_BETTER_PICKS, bare, is_safe_solid_floor
 from .mine_return import is_underground_in_mine, return_to_surface_from_mine
 from .observations import refresh_inventory
 from .recipes import _table_position, craft_recipe
@@ -31,7 +36,6 @@ from .world_memo import ALL_LOG_BLOCKS, memo_for
 if TYPE_CHECKING:
     from ..runtime import Executor, State
 
-_CONTAINER_BLOCKS = ("chest", "trapped_chest", "barrel")
 _ADJACENT = ((1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (1, -1), (-1, 1), (-1, -1))
 _RING_SHIFTS = ((8, 0), (-8, 0), (0, 8), (0, -8), (8, 8), (-8, 8), (8, -8), (-8, -8))
 _LOG_PLANK_PAIRS = tuple((log, log.removesuffix("_log") + "_planks") for log in ALL_LOG_BLOCKS)
@@ -169,23 +173,107 @@ def _ensure_chest_item(ex: "Executor", state: "State", dim: str):
     if state.count("chest") <= before:
         raise Replan("合成 chest 后背包未确认产出")
 
-def _open_specific_chest(ex: "Executor", state: "State", chest_pos: tuple[int, int, int]):
+def _same_withdraw_context(ex: "Executor", state: "State", scope: tuple[str, int, int], epoch: int) -> bool:
+    return state.world_scope() == scope and ex._preempt_epoch == epoch and withdraw_safe(state, _state_snap(state))
+
+
+def _withdraw_failure_code(exc: Replan) -> str:
+    code, extra = failure(exc)
+    if code == "stalled" and str(exc) == "stalled_early":
+        return code  # Executor already distinguished its watchdog /stop from safety preemption.
+    return "" if "抢占" in str(exc) or extra.get("cause") in ("hurt", "death", "stop") else code
+
+
+def _reach_withdraw_chest(ex: "Executor", state: "State", status: dict, chest_pos: tuple[int, int, int]):
+    scope, epoch = state.world_scope(), ex._preempt_epoch
+    dim, origin = scope[0], point3(status.get("pos"), label="当前坐标")
+    if not (withdraw_safe(state, status) and withdraw_route_allowed(state, status, dim, chest_pos, origin)):
+        raise Replan("当前站位不宜专程接近营地箱")
+    if withdraw_on_backoff(state, dim, chest_pos, origin):
+        raise Replan(f"营地容器 {chest_pos} 正在退避")
+
+    def local_geometry(st):
+        if eye_to_block_dist(st, chest_pos) > INTERACT_EYE_REACH:
+            return None
+        geometry = observe_chest_geometry(ex, chest_pos)
+        if not _same_withdraw_context(ex, state, scope, epoch):
+            raise Replan("营地取箱观察被安全状态或世界变更中断")
+        if geometry is not None and not geometry.openable:
+            record_withdraw_backoff(state, dim, chest_pos, geometry=geometry)
+            raise Replan(f"营地容器 {chest_pos} 箱体或净空不合格")
+        return geometry
+
+    # Never start the walking budget if the box can already be opened in place.
+    geometry = local_geometry(status)
+    if geometry is not None and fresh_chest_sightline(ex, status, chest_pos):
+        if not _same_withdraw_context(ex, state, scope, epoch):
+            raise Replan("营地取箱观察被安全状态或世界变更中断")
+        return geometry
+
+    dest = list(chest_pos)
+    if not _same_withdraw_context(ex, state, scope, epoch):
+        raise Replan("营地取箱接近前安全状态或世界已变化")
+    card_hit("C-228", "取箱只发一次有界寻路，不调用返表")
+    try:
+        receipt = ex.move_to(pos=dest, rng=2, timeout=12.0, retries=0, stop_on=["hurt", "death"])
+    except Replan as exc:
+        if (_withdraw_failure_code(exc) in (*NAV_FAIL_CODES, "timeout", "stalled_early")
+                and _same_withdraw_context(ex, state, scope, epoch)):
+            record_withdraw_backoff(state, dim, chest_pos, origin=origin)
+        raise
+    yield rec("move_to", receipt, pos=dest, reason="camp_withdraw_approach")
     status = state.refresh_status(ex.client, max_age_s=0)
-    if chest_pos[1] > float((status.get("pos") or state.pos)[1]) + 6.0 and is_underground_in_mine(ex, state):
-        yield from return_to_surface_from_mine(ex, state)
-        status = state.refresh_status(ex.client, max_age_s=0)
-    if not can_reach_block(ex, status, chest_pos, reach=INTERACT_EYE_REACH):
-        yield rec("move_to", _bounded_move_to(ex, chest_pos, rng=2, timeout=30.0), pos=list(chest_pos))
-        status = state.refresh_status(ex.client, max_age_s=0)
-        if status.get("ready") is False or status.get("alive") is False:
-            raise Replan("接近营地箱子后状态异常或未就绪")
-    if bare(_observed_block(ex, chest_pos).get("name")) not in _CONTAINER_BLOCKS or not can_reach_block(ex, status, chest_pos, reach=INTERACT_EYE_REACH):
-        raise Replan(f"营地容器 {chest_pos} 不可达或未观测到有效箱子")
+    if (receipt.get("interrupted_by") or receipt.get("dimension_changed")
+            or not _same_withdraw_context(ex, state, scope, epoch)):
+        raise Replan("营地取箱接近被安全状态或世界变更中断")
+    geometry = local_geometry(status)
+    if geometry is not None and fresh_chest_sightline(ex, status, chest_pos):
+        if not _same_withdraw_context(ex, state, scope, epoch):
+            raise Replan("营地取箱观察被安全状态或世界变更中断")
+        return geometry
+    if ((geometry is not None or eye_to_block_dist(status, chest_pos) > INTERACT_EYE_REACH)
+            and _same_withdraw_context(ex, state, scope, epoch)):
+        record_withdraw_backoff(state, dim, chest_pos, origin=origin)
+    raise Replan(f"接近后未确认营地容器 {chest_pos} 可原地开窗")
+
+
+def _backoff_window_timeout(
+    ex: "Executor", state: "State", chest_pos: tuple[int, int, int], geometry: ChestGeometry | None,
+    scope: tuple[str, int, int], epoch: int, exc: Replan,
+) -> None:
+    if _withdraw_failure_code(exc) == "window_timeout" and _same_withdraw_context(ex, state, scope, epoch):
+        record_withdraw_backoff(state, scope[0], chest_pos, geometry=geometry)
+
+
+def _open_specific_chest(ex: "Executor", state: "State", chest_pos: tuple[int, int, int], *, withdraw: bool = False):
+    status = state.refresh_status(ex.client, max_age_s=0)
+    scope, epoch = state.world_scope(), ex._preempt_epoch
+    geometry = None
+    if withdraw:
+        geometry = yield from _reach_withdraw_chest(ex, state, status, chest_pos)
+    else:
+        if chest_pos[1] > float((status.get("pos") or state.pos)[1]) + 6.0 and is_underground_in_mine(ex, state):
+            yield from return_to_surface_from_mine(ex, state)
+            status = state.refresh_status(ex.client, max_age_s=0)
+        if not can_reach_block(ex, status, chest_pos, reach=INTERACT_EYE_REACH):
+            yield rec("move_to", _bounded_move_to(ex, chest_pos, rng=2, timeout=30.0), pos=list(chest_pos))
+            status = state.refresh_status(ex.client, max_age_s=0)
+            if status.get("ready") is False or status.get("alive") is False:
+                raise Replan("接近营地箱子后状态异常或未就绪")
+        if bare(_observed_block(ex, chest_pos).get("name")) not in _CONTAINER_BLOCKS or not can_reach_block(ex, status, chest_pos, reach=INTERACT_EYE_REACH):
+            raise Replan(f"营地容器 {chest_pos} 不可达或未观测到有效箱子")
     target = {"pos": list(chest_pos)}
-    view = yield from window_view(ex, target)
+    try:
+        view = yield from window_view(ex, target, retries=0 if withdraw else None)
+    except Replan as exc:
+        if withdraw:
+            _backoff_window_timeout(ex, state, chest_pos, geometry, scope, epoch, exc)
+        raise
+    if withdraw and (view.get("interrupted_by") or not _same_withdraw_context(ex, state, scope, epoch)):
+        raise Replan("营地取箱开窗被中断")
     if not is_storage_window(view):
         raise Replan(f"打开的窗口 {view.get('window')!r} 不是存储容器")
-    return chest_pos, target, view
+    return chest_pos, target, view, geometry
 
 
 def _open_camp_chest(
@@ -212,7 +300,10 @@ def _open_camp_chest(
             existing = [block_cell(p) for p in ((camp.get("chests") or {}).values() if isinstance(camp, Mapping) else ())]
             chest_pos = yield from _place_with_protection_retry(ex, state, "chest", dim, require_top_air=True, avoid_chests=existing)
             memo.record_station("chest", chest_pos, dimension=dim)
-    return (chest_pos, None, None) if not open_window else (yield from _open_specific_chest(ex, state, chest_pos))
+    if not open_window:
+        return chest_pos, None, None
+    cpos, target, view, _ = yield from _open_specific_chest(ex, state, chest_pos)
+    return cpos, target, view
 
 
 def _deposit_rows(ex: "Executor", state: "State", target: dict, view: dict, rows: Sequence[tuple[str, int]], moved: dict[str, int]):
@@ -233,7 +324,7 @@ def _deposit_rows(ex: "Executor", state: "State", target: dict, view: dict, rows
 def _withdraw_from_view(ex: "Executor", state: "State", target: dict, view: dict, moved: dict[str, int]):
     for item, qty in compute_withdraw_plan(state, _aggregate_container(view)):
         try:
-            res = yield from take_container_item(ex, state, target, "container", item, qty, view=view)
+            res = yield from take_container_item(ex, state, target, "container", item, qty, view=view, view_retries=0)
         except Replan as exc:
             if failure(exc)[0] == "inventory_full" or "inventory_full" in str(exc):
                 break
@@ -290,6 +381,8 @@ class ManageCampChest(Skill):
         return "当前既无营地箱与造箱木材，也无可执行的受控捡尸记录"
 
     def can_start(self, state: "State") -> bool:
+        if self.args["mode"] == "withdraw":
+            return bool(withdraw_targets(state))
         if self.blocked(state):
             return False
         mode, dim, memo = self.args["mode"], _state_dim(state), memo_for(state)
@@ -299,14 +392,6 @@ class ManageCampChest(Skill):
         has_chest = (isinstance(camp, Mapping) and bool(camp.get("chest") or camp.get("chests"))) or memo.has_station("chest", dimension=dim)
         if mode == "deposit":
             return bool(compute_deposit_plan(state)) and (has_chest or _has_chest_or_materials(state))
-        if mode == "withdraw":
-            if not has_chest:
-                return False
-            if needs_camp_withdraw(state):
-                return True
-            stored = camp.get("stored_items") if isinstance(camp, Mapping) else None
-            return (not isinstance(stored, Mapping) or not stored) and (
-                not any(state.count(p) >= 1 for p in STONE_OR_BETTER_PICKS) or not any(state.count(s) >= 1 for s in SWORD_ORDER))
         try:
             pos = point3(_state_snap(state).get("pos"), label="当前坐标")
         except Replan:
@@ -385,7 +470,7 @@ class ManageCampChest(Skill):
                     role = classify_chest_role(item)
                     grouped.setdefault(role if role in chests_map else ("kit" if "kit" in chests_map else next(iter(chests_map))), []).append((item, qty))
                 for role, rows in grouped.items():
-                    cpos, target, view = yield from _open_specific_chest(ex, state, chests_map[role])
+                    cpos, target, view, _ = yield from _open_specific_chest(ex, state, chests_map[role])
                     primary_pos = primary_pos or cpos
                     view = yield from _deposit_rows(ex, state, target, view, rows, moved)
                     _sync_camp_memo(memo, dim, cpos, stored_items=_aggregate_container(view), role=role)
@@ -399,20 +484,21 @@ class ManageCampChest(Skill):
             if memo.camp_has_recovery_kit(dimension=dim):
                 memo.set_camp_kit_depleted(False, dimension=dim)
         else:
-            role_order = [r for r in ("kit", "vault", "bulk") if r in chests_map]
-            if len(role_order) >= 2:
-                for role in role_order:
-                    cpos, target, view = yield from _open_specific_chest(ex, state, chests_map[role])
-                    primary_pos = primary_pos or cpos
+            targets = withdraw_targets(state)
+            if not targets:
+                raise Replan("当前没有可派发的营地取箱目标")
+            for role, cell in targets:
+                cpos, target, view, geometry = yield from _open_specific_chest(ex, state, cell, withdraw=True)
+                primary_pos = primary_pos or cpos
+                scope, epoch = state.world_scope(), ex._preempt_epoch
+                try:
                     view = yield from _withdraw_from_view(ex, state, target, view, moved)
-                    _sync_camp_memo(memo, dim, cpos, stored_items=_aggregate_container(view), role=role)
-                    if not needs_camp_withdraw(state):
-                        break
-            else:
-                chest_pos, target, view = yield from _open_camp_chest(ex, state, dim, allow_create=False, skill_name=self.name)
-                primary_pos = chest_pos
-                view = yield from _withdraw_from_view(ex, state, target, view, moved)
-                _sync_camp_memo(memo, dim, chest_pos, stored_items=_aggregate_container(view))
+                except Replan as exc:
+                    _backoff_window_timeout(ex, state, cpos, geometry, scope, epoch, exc)
+                    raise
+                _sync_camp_memo(memo, dim, cpos, stored_items=_aggregate_container(view), role=role)
+                if not needs_camp_withdraw(state):
+                    break
             if moved:
                 yield from _auto_equip_withdrawn(ex, state, moved)
             if not memo.camp_has_recovery_kit(dimension=dim):
