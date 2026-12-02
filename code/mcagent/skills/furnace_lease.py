@@ -11,6 +11,8 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Any, Literal, Optional
 
+from mcagent.cardhit import card_hit
+
 from ..client import ApiError
 from ..runtime import Executor, Replan, State
 from .base import failure, rec
@@ -27,7 +29,7 @@ IRON_LEASE_PICKUP_LEAD_S = 2.0
 _CHECKPOINT_MAX_AGE_S = 2 * 60 * 60
 _IRON_LEASE_PICKUP_RETRY_S = 15.0
 _IRON_LEASE_MAX_PICKUP_FAILURES = 3
-_IRON_WINDOW_RETRY_S = 30.0
+_IRON_WINDOW_RETRY_S = 60.0
 _IRON_WINDOW_REPEAT_RETRY_S = 120.0
 _IRON_APPROACH_RETRY_S = 120.0
 _IRON_APPROACH_ORIGIN_RADIUS = 6.0
@@ -390,7 +392,7 @@ class FurnaceLeaseBook:
                 return "normal"
             return "deferred" if retry.stances.get(origin, now) > now else "in_place"
 
-    def record_iron_window_timeout(self, lease: FurnaceLease, origins: tuple[Cell, Cell]) -> bool:
+    def record_iron_window_timeout(self, lease: FurnaceLease, origins: tuple[Cell, ...]) -> bool:
         with self._lock:
             if self._leases.get((lease.dimension, lease.pos)) is not lease:
                 return False
@@ -400,7 +402,8 @@ class FurnaceLeaseBook:
             stances = {cell: end for cell, end in prior.stances.items() if end > now} if prior else {}
             stances.update((cell, until) for cell in origins)
             lease._window_backoff = _IronWindowBackoff(until, stances)
-            return True
+        card_hit("C-190", "铁炉首次开窗超时，暂缓 60 秒" if prior is None else "铁炉再次开窗超时，暂缓 120 秒")
+        return True
 
     def defer_iron_window_stance(self, lease: FurnaceLease, origin: Cell) -> None:
         """Do not redispatch an occluded/unsafe stance; this is not a window failure."""
@@ -565,6 +568,29 @@ def _window_open_timeout(exc: Replan) -> ApiError | None:
     return None
 
 
+def view_iron_lease(
+    ex: Executor, target: dict, book: FurnaceLeaseBook, lease: FurnaceLease, *, origins: tuple[Cell, ...],
+) -> Generator[dict, None, dict]:
+    """Open an already checked iron station once; only a confirmed GUI timeout defers it."""
+    try:
+        view = ex.window_view(target, retries=0)
+    except Replan as exc:
+        cause = _window_open_timeout(exc)
+        if cause is not None and book.record_iron_window_timeout(lease, origins):
+            raise IronWindowDeferred(str(exc)) from cause
+        raise
+    observed = isinstance(view.get("sections"), dict)
+    station_window = bare(view.get("window")).strip() in SMELTING_STATIONS
+    if observed and station_window:
+        book.clear_iron_window_backoff(lease)
+    yield rec("window_view", view, target=target)
+    if not observed:
+        raise Replan("窗口观察未提供 sections，无法确认槽位")
+    if not station_window:
+        raise Replan(f"目标窗口 {view.get('window')!r} 不是有效熔炼工作站")
+    return view
+
+
 def collect_leased(
     ex: Executor, state: State, lease: FurnaceLease, *, view: dict | None = None,
     window_origins: tuple[Cell, Cell] | None = None,
@@ -580,21 +606,7 @@ def collect_leased(
             if window_origins is None:
                 view = yield from window_view(ex, target)
             else:
-                # Only this observation is one-shot; a short error receipt must not
-                # trigger another open inside Executor before the book can defer it.
-                try:
-                    view = ex.window_view(target, retries=0)
-                except Replan as exc:
-                    cause = _window_open_timeout(exc)
-                    if cause is not None and book.record_iron_window_timeout(lease, window_origins):
-                        raise IronWindowDeferred(str(exc)) from cause
-                    raise
-                observed = isinstance(view.get("sections"), dict)
-                if observed and bare(view.get("window")).strip() in SMELTING_STATIONS:
-                    book.clear_iron_window_backoff(lease)
-                yield rec("window_view", view, target=target)
-                if not observed:
-                    raise Replan("窗口观察未提供 sections，无法确认槽位")
+                view = yield from view_iron_lease(ex, target, book, lease, origins=window_origins)
         if bare(view.get("window")).strip() not in SMELTING_STATIONS:
             raise Replan(f"目标窗口 {view.get('window')!r} 不是有效熔炼工作站")
         out_item = bare(lease.expected_output).strip()

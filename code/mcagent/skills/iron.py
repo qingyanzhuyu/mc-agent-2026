@@ -24,6 +24,7 @@ from .furnace import collect_furnace, inspect_furnace, load_furnace
 from .furnace_lease import (
     EXTENDED_FUEL_BURNS, IRON_LEASE_PICKUP_LEAD_S, FurnaceLease, IronWindowDeferred, SMELTING_STATIONS,
     checked_smelting_station, collect_leased, lease_book_for, load_and_lease, smelt_seconds_per_item,
+    view_iron_lease,
 )
 from .items import (
     AIR, NAV_FAIL_CODES, PASSABLE_COVER, PICKAXE_ORDER, PLACEABLE_BLOCKS, STONE_OR_BETTER_PICKS,
@@ -170,6 +171,7 @@ def _nearby_iron_lease(state: "State", *, due_only: bool) -> FurnaceLease | None
             continue
         if not due_only:
             return lease
+        # The lead applies to smelting readiness, never to the deadline after a failed open.
         mode = book.iron_window_retry_mode(lease, block_cell(pos))
         if mode == "normal" or (mode == "in_place" and _candidate_iron_window_stance(st, lease)):
             return lease
@@ -2390,7 +2392,15 @@ class SmeltIron(Skill):
                         time.sleep(max(0.0, next_poll - time.monotonic()))
                         break
                 check_safety()
-            view = yield from _inspect_station(ex, state, target, station_kind=kind)
+            if first_lease is None:
+                view = yield from _inspect_station(ex, state, target, station_kind=kind)
+            else:
+                with checked_smelting_station(ex, state, pos, dimension=first_lease.dimension):
+                    view = yield from view_iron_lease(
+                        ex, target, lease_book_for(state), first_lease, origins=(block_cell(state.pos),),
+                    )
+                    if kind == "furnace" and bare(view.get("window")) != kind:
+                        raise Replan("目标窗口未确认是普通熔炉")
             check_safety()
             if ready():
                 break

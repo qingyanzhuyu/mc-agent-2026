@@ -85,7 +85,7 @@ class IronWindowBackoffTests(unittest.TestCase):
             lease = book.register_lease(FURNACE, input_item="raw_iron", count=3, ready_at=90,
                                         consumer="smelt_iron", state=state, reservation_book=reservations)
             transit = reservations.entries
-            for started, retry_after in ((100.0, 30), (150.0, 120)):
+            for started, retry_after in ((100.0, 60), (180.0, 120)):
                 clock.return_value = started
 
                 def time_out(*args, **kwargs):
@@ -110,11 +110,42 @@ class IronWindowBackoffTests(unittest.TestCase):
                 self.assertEqual(world.ops(), [])
                 clock.return_value = started + 20 + retry_after - 0.1
                 self.assertIsNone(planner.choose_proactive_survival(state))
-            clock.return_value = 290.0
+            clock.return_value = 320.0
             drive(planner.choose_proactive_survival(state).skill, ex, state)
         self.assertEqual(state.count("iron_ingot"), 4)
         self.assertEqual(world.ops(), [{"op": "take", "from": "output", "item": "iron_ingot", "count": 3}])
         self.assertIsNone(book.get_lease(FURNACE))
+
+    def test_first_ingot_poll_defers_both_priority_and_ordinary_smelt(self):
+        world = FurnaceWorld([_station_view(), _station_view(output=3)], items={"raw_iron": 3, "coal": 1})
+        ex, state = world.session()
+        book = lease_book_for(state)
+        planner = RulePlanner(target_goal="iron_tools")
+        observe = world.window_view
+        with patch.object(book, "_clock", return_value=100.0) as clock:
+            def initial_view_then_timeout(*args, **kwargs):
+                if world.items.get("raw_iron"):
+                    return observe(*args, **kwargs)
+                clock.return_value = 120.0
+                raise open_timeout()
+
+            with patch.object(world, "window_view", side_effect=initial_view_then_timeout) as opens:
+                with self.assertRaisesRegex(Replan, "window_timeout"):
+                    drive(SmeltIron(count=3), ex, state)
+                lease, = book.active_leases()
+                self.assertEqual((lease.pos, lease.count, lease.pickup_failures), (FURNACE, 3, 0))
+                clock.return_value = 179.9  # Later than batch readiness, but not the GUI deadline.
+                self.assertIsNone(planner.choose_proactive_survival(state))
+                self.assertFalse(SmeltIron(count=3).can_start(state))
+                with self.assertRaises(Replan):
+                    drive(SmeltIron(count=3), ex, state)
+                self.assertEqual(opens.call_count, 2)  # Before loading, then once after loading.
+
+            clock.return_value = 180.0
+            drive(planner.choose_proactive_survival(state).skill, ex, state)
+        self.assertIsNone(book.get_lease(FURNACE))
+        self.assertEqual(state.count("iron_ingot"), 3)
+        self.assertEqual([op["op"] for op in world.ops()], ["put", "put", "take"])
 
     def test_new_stance_must_have_supported_feet_and_clear_sightline(self):
         start, arrived, occluded, clear = (7.5, 64, 0.5), (4.5, 64, 0.5), (0.5, 64, 0.5), (2.5, 64, 2.5)
@@ -185,7 +216,8 @@ class IronWindowBackoffTests(unittest.TestCase):
         def transport_timeout(*args, **kwargs):
             raise ApiError("network", "ReadTimeout: no HTTP response") from ReadTimeout()
 
-        for error in (transport_timeout, ApiError("interrupted", "hurt", {"cause": "hurt"})):
+        for error in (transport_timeout, ApiError("not_connected"), ApiError("bad_args", "invalid stop_on"),
+                      ApiError("interrupted", "hurt", {"cause": "hurt"})):
             with self.subTest(error=error):
                 world = FurnaceWorld([_station_view(output=3)])
                 ex, state = world.session()
