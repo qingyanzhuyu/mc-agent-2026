@@ -9,6 +9,7 @@ import math
 from collections.abc import Callable, Collection, Generator, Mapping, Sequence
 from typing import Any
 
+from ..cardhit import card_hit
 from ..runtime import EnvBlocked, Executor, Replan, State
 from .base import failure, rec
 from .items import AIR, STONE_OR_BETTER_PICKS, bare, block_name, pick_placeable
@@ -455,7 +456,9 @@ def horizontal_step(
     cur_st, cur_c = _cur_cell(ex, state)
     if cur_c == (x, y, z) and _same_world(start, cur_st) and cur_st.get("on_ground") is True:
         return dest
-    res = _bounded_move_to(ex, dest, rng=1, timeout=15.0)
+    # API §4.1: range=1 can succeed from the adjacent cell without entering the tunnel.
+    card_hit("C-336", "水平掘进以 range=0 步入目标格")
+    res = _bounded_move_to(ex, dest, rng=0, timeout=15.0)
     yield rec("move_to", res, pos=dest)
     after, after_c = _cur_cell(ex, state)
     if after_c != (x, y, z) or not _same_world(start, after) or res.get("dimension_changed"):
