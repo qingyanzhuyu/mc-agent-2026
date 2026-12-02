@@ -189,6 +189,7 @@ class PlanDecision:
     routine_fallback: bool = False
     objective_deferred: bool = False  # Safety/返表暂扣战术，未尝试展开目标。
     idle_wake_on: Optional[str] = None
+    env_stalled: bool = False
 
 
 @dataclass
@@ -2906,6 +2907,41 @@ class RulePlanner:
         card_hit("C-376", reason)
         return PlanDecision(scout, "rule", reason, environment_recovery=True)
 
+    def _blocked_recovery_target(self, state: State) -> Optional[tuple[str, EnvBlocked]]:
+        if not self._environment_blocks:
+            return None
+        targets = self.target_goal or tuple(g.id for g in self.active_goals)
+        hub = None
+        for gid, block in self.blocked_targets(state, targets, refresh=False).items():
+            if block.wake_on not in _IDLE_UNSTICK_WAKES and block.wake_on not in (
+                "wheat_seed_search_ready", "food_source_moved",
+            ):
+                continue
+            if (gid in self._abandoned_goals or gid in self._hub_suspensions
+                    or is_goal_stopped_out(self.ledger_map[gid], self.ep_goal_fails, self.ep_goal_elapsed)):
+                continue
+            if not self.is_hub_goal(gid):
+                return gid, block
+            if hub is None:
+                hub = gid, block
+        return hub
+
+    def _environment_stall(
+        self, state: State, target: Optional[tuple[str, EnvBlocked]],
+    ) -> Optional[PlanDecision]:
+        if target is None:
+            return None
+        st = state.snapshot()
+        if (is_night_shelter_window(st) or st.get("is_sleeping")
+                or shelter_at_stance(state, st) is not None):
+            return None
+        gid, block = target
+        card_hit("C-340", "目标环境挂起且无可用外迁或冷却期限")
+        return PlanDecision(
+            None, "idle", f"目标 {gid} 因环境挂起（{block.missing_predicate}），无可用外迁",
+            blocked_goal_id=gid, env_stalled=True,
+        )
+
     def choose(self, state: State) -> PlanDecision:
         idle_since, self._idle_unstick_since = self._idle_unstick_since, None
         self._last_selected_goal_id = None
@@ -2950,19 +2986,15 @@ class RulePlanner:
                 return wait
 
             # 其他可执行目标已先尝试；冷却时只有确实有环境挂起的目标才值得外迁。
-            env_goal_id = None
             top_goal_id = ranked[0].step_goal.id if ranked else None
             explore_reason = (
                 f"目标 {top_goal_id} 未找到可启动技能" if top_goal_id else opportunity_reasons[0]
             )
-            if self._environment_blocks:
-                targets = self.target_goal or tuple(g.id for g in self.active_goals)
-                for gid, block in self.blocked_targets(state, targets, refresh=False).items():
-                    if block.wake_on in ("chunk_moved", "cell_or_inventory_changed", "pit_exit_or_inventory_changed",
-                                         "wheat_seed_search_ready", "food_source_moved"):
-                        env_goal_id = gid
-                        explore_reason = f"目标 {gid} 因环境挂起（{block.missing_predicate}）"
-                        break
+            env_target = self._blocked_recovery_target(state)
+            env_goal_id = None
+            if env_target is not None:
+                env_goal_id, block = env_target
+                explore_reason = f"目标 {env_goal_id} 因环境挂起（{block.missing_predicate}）"
             if env_goal_id is None:
                 if SmeltIron.waiting_for_pick_replacement(state):
                     return PlanDecision(None, "idle", "等待补齐石镐或更好的镐")
@@ -2992,6 +3024,8 @@ class RulePlanner:
                 shortest_cooldown = min(shortest_cooldown or fb_cooling, fb_cooling)
             if (recovery := self._choose_idle_unstick(state, idle_since)) is not None:
                 return recovery
+            if shortest_cooldown is None and (stall := self._environment_stall(state, env_target)) is not None:
+                return stall
             return PlanDecision(
                 None,
                 "idle",
@@ -3048,6 +3082,11 @@ class RulePlanner:
             )
         if (recovery := self._choose_idle_unstick(state, idle_since)) is not None:
             return recovery
+        # _rank() filters out env-blocked chains; a fully blocked campaign reaches this exit.
+        if fb_cooling is None and (
+            stall := self._environment_stall(state, self._blocked_recovery_target(state))
+        ) is not None:
+            return stall
         return PlanDecision(
             None,
             "idle",

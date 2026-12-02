@@ -1642,10 +1642,12 @@ class MainLoop:
                         stop_reason = "goal_stopped_out"
                         break
 
+                    env_stalled = getattr(decision, "env_stalled", False)
                     is_cooldown_idle = (
                         not self.state.in_safe_mode
                         and (
                             getattr(decision, "cooldown_blocked", False)
+                            or env_stalled
                             or "冷却" in (decision.reason or "")
                         )
                     )
@@ -1661,7 +1663,7 @@ class MainLoop:
                             self._idle_spin_count = 1
 
                         if self._idle_spin_count >= 2:
-                            # 连续两拍同位冷却：只为实际清掉的战术冷却立即重试。
+                            idle_kind = "同位环境挂起空转" if env_stalled else "同位冷却空转"
                             blocked_gid = getattr(decision, "blocked_goal_id", None)
                             if self._failure_tier == 0:
                                 clear_fn = getattr(self.planner, "clear_tactical_cooldowns", None)
@@ -1671,7 +1673,7 @@ class MainLoop:
                                     self.failure_tier_state = "local_retry"
                                     self.failure_escalations.append("local_retry")
                                     self._failure_tier_pos = cur_pos
-                                    self.log(f"[loop] 同位冷却空转 -> Tier 1 local_retry: 清除战术冷却 {cleared}")
+                                    self.log(f"[loop] {idle_kind} -> Tier 1 local_retry: 清除战术冷却 {cleared}")
                                     self._idle_spin_count = 0
                                     continue
                             if self._failure_tier < 2:
@@ -1686,12 +1688,12 @@ class MainLoop:
                                     make_reloc = getattr(self.planner, "make_relocate_skill", None)
                                     reloc_skill = make_reloc(self.state) if callable(make_reloc) else None
                                 if reloc_skill is not None:
-                                    self.log(f"[loop] 同位冷却空转 -> Tier 2 relocate: 派发单次脱困/外迁 {reloc_skill}")
+                                    self.log(f"[loop] {idle_kind} -> Tier 2 relocate: 派发单次脱困/外迁 {reloc_skill}")
                                     self._idle_spin_count = 0
                                     decision = PlanDecision(
                                         reloc_skill,
                                         "rule",
-                                        f"同位冷却空转 Tier 2 外迁脱困: {decision.reason}",
+                                        f"{idle_kind} Tier 2 外迁脱困: {decision.reason}",
                                     )
                             if decision.skill is None:
                                 self._failure_tier = 3
@@ -1711,9 +1713,11 @@ class MainLoop:
                                 abandoned = abandon_fn(target_gid, state=self.state) if (callable(abandon_fn) and target_gid) else False
                                 # 本次同位停滞已止损；保留其他技能冷却，让规划器正常切换候选。
                                 self._set_cooldown_stalled(True)
-                                self.log(f"[loop] 同位冷却空转 -> Tier 3 goal_abandoned: target={target_gid} abandoned={abandoned}")
+                                self.log(f"[loop] {idle_kind} -> Tier 3 goal_abandoned: target={target_gid} abandoned={abandoned}")
                                 self._idle_spin_count = 0
                                 if abandoned:
+                                    if env_stalled:
+                                        card_hit("C-340", f"Tier 3 止损环境挂起目标 {target_gid}")
                                     continue
                                 exhausted_fn = getattr(getattr(self.planner, "rules", None), "targets_exhausted", None)
                                 if callable(exhausted_fn) and exhausted_fn(self.state):

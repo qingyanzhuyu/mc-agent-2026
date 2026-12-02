@@ -16,6 +16,7 @@ from unittest.mock import patch
 from mcagent.client import ApiError
 from mcagent.loop import CampaignPlanner, GoalSpec, LoopConfig, MainLoop, RulePlanner, SoakObserver, reset_world_memo
 from mcagent.loop.policy import PlanDecision
+from mcagent.loop.starter_skills import ScoutIsland
 from mcagent.runtime import EnvBlocked, Replan, RuntimeConfig, State
 from mcagent.skills import Param, Skill
 from mcagent.skills import base as skill_base
@@ -382,6 +383,111 @@ class CooldownStateMachineTests(unittest.TestCase):
         empty_initial = [row for row in objectives if row["trigger"] == "initial" and row["goal_id"] is None]
         self.assertLessEqual(len(empty_initial), 5)
         self.assertTrue(any(row["goal_id"] == "diamond" for row in objectives))
+
+    def test_environment_stall_without_cooldowns_reaches_tier3_then_switches_goals(self) -> None:
+        class _GroundedClient(_StubClient):
+            def status(self):
+                return {**super().status(), "on_ground": True}
+
+        class _Collect(Skill):
+            name = "collect_gem"
+            goal = "acq:{gem}"
+            params = {"gem": Param(str, "宝石", choices=("emerald", "diamond"))}
+
+            def run(self, ex, st):
+                ex.client.items[self.args["gem"]] = 1
+                st.invalidate_inventory()
+                yield rec("collect")
+
+        class _Scout(Skill):
+            name = "scout_island"
+            goal = "explore:island"
+            params = {"radius": Param(int, "半径", default=36)}
+
+        class _Survey(Skill):
+            name = "survey_island"
+            goal = "survey:island"
+            params = {"radius": Param(int, "半径", default=32), "sectors": Param(int, "扇区", default=2)}
+
+        goals = tuple(
+            GoalSpec(id=gem, title=gem, tier="T1", score=5, skill=_Collect.name,
+                     skill_args=(("gem", gem),), done_items=(f"{gem}>=1",), stage="graduated")
+            for gem in ("emerald", "diamond")
+        )
+        unavailable = GoalSpec(id="unavailable", title="缺技能", tier="T1", score=5,
+                               skill="unregistered_skill", done_items=("gold_ingot>=1",), stage="graduated")
+        for extra_goals in ((), (unavailable,)):
+            with self.subTest(ranked_candidate=bool(extra_goals)):
+                clock = _FakeClock()
+                started = clock.now
+                client = _GroundedClient()
+                state = _make_state()
+                planner = CampaignPlanner(
+                    registry={cls.name: cls for cls in (_Collect, _Scout, _Survey)},
+                    ledger=goals + extra_goals, clock=clock,
+                )
+                for skill in (_Collect(gem="emerald"), _Collect(gem="diamond"), _Scout(), _Survey()):
+                    planner.record_environment_block(
+                        skill, EnvBlocked("当前区块无法抵达", missing_predicate=skill.goal,
+                                          searched_volume="当前区块", wake_on="chunk_moved"), state,
+                    )
+                stop_loss_at = []
+
+                def sleep(seconds):
+                    clock.sleep(seconds)
+                    if planner.rules._abandoned_goals and not stop_loss_at:
+                        stop_loss_at.append(clock.now - started)
+                    # Later position observation unlocks the surviving candidate.
+                    if clock.now - started >= 5.0:
+                        client.pos[0] = 24.0
+
+                cfg = LoopConfig(idle_sleep_s=1.0, max_seconds=10.0, target_goal="diamond",
+                                 stop_on_goal=True, enable_monitor=False, enable_roadside_scan=False)
+                loop = MainLoop(client, state, _StubExecutor(client), planner, config=cfg,
+                                log=lambda *_: None, sleep=sleep, clock=clock)
+                with _patch_clock(clock):
+                    result = loop.run()
+
+                self.assertEqual(result.stop_reason, "goal_reached")
+                self.assertEqual(loop.failure_escalations, ["relocate", "goal_abandoned"])
+                self.assertEqual(planner.rules._abandoned_goals, {"emerald"})
+                self.assertEqual(state.count("diamond"), 1)
+                self.assertEqual(state.count("emerald"), 0)
+                self.assertTrue(stop_loss_at)
+                self.assertLessEqual(stop_loss_at[0], 3.0)
+
+    def test_environment_stall_preserves_shelter_wait_and_ready_local_unstick(self) -> None:
+        clock = _FakeClock()
+        state = _make_state()
+        day = {**state.snapshot(), "is_day": True, "on_ground": True, "time_of_day": 1000}
+        goal = GoalSpec(id="explore", title="勘探", tier="T1", score=5, skill=ScoutIsland.name,
+                        done_items=("emerald>=1",), stage="graduated")
+        planner = RulePlanner({ScoutIsland.name: ScoutIsland}, ledger=(goal,), clock=clock)
+        state.set_status(day)
+        planner.record_environment_block(
+            ScoutIsland(), EnvBlocked("出口受阻", missing_predicate="dry_exit",
+                                      searched_volume="近场", wake_on="chunk_moved"), state,
+        )
+
+        state.set_status({**day, "is_day": False, "time_of_day": 14000})
+        decision = planner.choose(state)
+        self.assertIsNone(decision.skill)
+        self.assertFalse(decision.env_stalled)
+
+        state.set_sealed_shelter({"pos": state.pos, "cap": [0, 66, 0], "dim": "overworld"})
+        decision = planner.choose(state)
+        self.assertIsNone(decision.skill)
+        self.assertEqual(decision.idle_wake_on, "day")
+        self.assertFalse(decision.env_stalled)
+
+        state.set_status(day)
+        state.set_sealed_shelter(None)
+        self.assertTrue(planner.choose(state).env_stalled)
+        clock.advance(46.0)
+        decision = planner.choose(state)
+        self.assertIsInstance(decision.skill, ScoutIsland)
+        self.assertTrue(decision.environment_recovery)
+        self.assertFalse(decision.env_stalled)
 
     def test_postcondition_failure_cools_and_switches_routes_with_or_without_observer(self) -> None:
         for observe in (False, True):
