@@ -1,13 +1,15 @@
 """夜间/黄昏快速挖洞封口避险与天亮安全出坑 L3 技能（`NightShelter`）。
 
-支持四种地形模式（使用 `voxel_cache.get_blocks_batch` 分阶段预检，按优先级择优；
+优先预检封闭避难所（使用 `voxel_cache.get_blocks_batch` 分阶段验证；
 铁镐预算紧张时优先选不需开凿岩层的方案）：
 1. `alcove`（1×2×2 侧坡壁龛）：向山坡/岩壁水平挖入两格并封堵入口 2 格；
 2. `dig3_fill1`（经典挖三填一）：脚下垂直挖深 3 格、头顶 `y-1` 封 1 块非重力实体方块，并预检可用阶梯出口；
 3. `dig2_anchor_fill1`（浅层锚点封口兜底）：当 `y-3` 为硬石且无镐时，下挖 2 格并在邻格立锚点后于 `y` 封顶。
 4. `surface_box`（地表围盒）：复用本格或邻格已有的墙壁和顶盖，补齐开口，破晓只拆自放方块出盒。
 
-出生点两格内只挖壁龛，必要时先外迁；依赖掉落封顶时须先核实首格掉落入包。
+出生点两格内不下挖；外迁无解时可在距出生格至少两格处用侧龛或围盒。
+沙柱与天然岩壁是露天临时避险，不视为封口避难所；沙子只作有支撑的脚下垫块。
+依赖掉落封顶时须先核实首格掉落入包。
 树冠/悬空站位无可用方案时，有界预检干地的避难方案后才尝试换向寻路或一格短降；站稳并重新预检后才开挖。
 
 严格遵守 `AGENTS.md` §9.2：每发一个阻塞动作（`dig` / `place` / `move_to` / `equip` / `use_item`）精确 `yield rec(...)` 一次；
@@ -27,6 +29,7 @@ from . import nav_control
 from .base import Param, Skill, failure, rec
 from .camp_plan import COOKED_FOOD_ORDER, EDIBLE_FOODS, is_protected_cell, record_protected_cell, state_dim, state_snap
 from .combat_eval import evaluate_combat_power
+from .escape import _RANGED_HOSTILES
 from .encounter import pillar_up
 from .field import _drop_name, collect_drops
 from .items import (
@@ -50,8 +53,19 @@ _WORK_CREEPER_RADIUS = 8
 _MINING_SAFE_SAMPLE_GAP_S = 4.0
 _SPAWN_PIT_RADIUS = 2
 _LANDING_RADIUS = 6
-_ROCK_SOFT_RADIUS = 12
+_ROCK_SOFT_RADIUS = 16
 _ROCK_HOSTILE_CLEARANCE = 8
+_SPAWN_SURFACE_RADIUS = 12
+_ROCK_SITE_RADIUS = 4
+_ROCK_SITE_RETRY_S = 15.0
+_ROCK_SITE_COOLDOWN_S = 75.0
+_SAND_TYPES = frozenset({"sand", "red_sand"})
+_SAND_SUPPORT_DEPTH = 4
+_SAND_PILLAR_HEIGHT = 3
+_PILLAR_THREATS = tuple(sorted(_RANGED_HOSTILES | {
+    "drowned", "witch", "blaze", "ghast", "phantom", "creeper",
+    "spider", "cave_spider", "vex", "shulker", "breeze", "evoker",
+}))
 _FIRST_CAP_PICKUP_RADIUS = 2.5
 _LANDING_MAX_DESCENT = 8
 _LANDING_SCAN_RADIUS = math.ceil(math.hypot(_LANDING_RADIUS, _LANDING_MAX_DESCENT + 1))
@@ -103,6 +117,10 @@ _HARD_DIG_BLOCKS: frozenset[str] = frozenset({
     "stone", "cobblestone", "deepslate", "cobbled_deepslate",
     "andesite", "diorite", "granite", "tuff",
     "sandstone", "red_sandstone", "terracotta", "calcite", "dripstone_block",
+    *(f"{color}_terracotta" for color in (
+        "white", "orange", "magenta", "light_blue", "yellow", "lime", "pink", "gray",
+        "light_gray", "cyan", "purple", "blue", "brown", "green", "red", "black",
+    )),
     "coal_ore", "copper_ore", "iron_ore",
     "deepslate_coal_ore", "deepslate_copper_ore", "deepslate_iron_ore",
     "netherrack", "blackstone", "basalt",
@@ -546,6 +564,7 @@ def _plan_alcove(
     has_pick: bool,
     inv_caps: int,
     failed_entries: Sequence[tuple[int, int, int]],
+    spawn: Sequence[int] | None,
 ) -> Optional[dict[str, Any]]:
     if not _is_solid_non_fluid(snap.get((fx, fy - 1, fz))):
         return None
@@ -557,7 +576,7 @@ def _plan_alcove(
         if c2_0 in failed_entries:
             continue
         dig_cells = (c1_0, c1_1, c2_0, c2_1)
-        if any(is_protected_cell(c) for c in dig_cells):
+        if any(is_protected_cell(c) or _in_spawn_column(c, spawn) for c in dig_cells):
             continue
         if not (_is_solid_non_fluid(snap.get((fx + dx, fy - 1, fz + dz)))
                 and _is_solid_non_fluid(snap.get((fx + 2 * dx, fy - 1, fz + 2 * dz)))):
@@ -813,12 +832,15 @@ def _box_shell(base):
     return ((x, y + 2, z), *((x + dx, y + dy, z + dz) for dx, dz in _CARDINAL_DIRS for dy in (0, 1)))
 
 
-def _box_probe_cells(base):
+def _box_probe_cells(base, *, shore=False):
     x, y, z = base
     targets = (*_box_shell(base), *((x + dx, y + 2, z + dz) for dx, dz in _CARDINAL_DIRS))
     cells = {(x, y + dy, z) for dy in range(-1, 4)}
     cells.update(c for target in targets for c in (target, *_box_neighbors(target)))
     cells.update((x + dx, y - 2, z + dz) for dx, dz in _CARDINAL_DIRS)
+    if shore:
+        for dx, dz in ((0, 0), *_CARDINAL_DIRS):
+            cells.update((x + dx, y - d, z + dz) for d in range(2, _SAND_SUPPORT_DEPTH + 3))
     return sorted(cells)
 
 
@@ -831,7 +853,7 @@ def _box_exits(snap, base, removable):
             sx, sz = x + dx, z + dz
             floor = (sx, y + rise - 1, sz)
             above = snap.get((sx, y + max(2, rise + 2), sz))
-            if not _box_solid(snap.get(floor)) or not _block_name(above) or _is_hazard_above(above):
+            if not _surface_footing(snap, floor) or not _block_name(above) or _is_hazard_above(above):
                 continue
             path = [(sx, y + dy, sz) for dy in range(1 + max(0, rise), min(0, rise) - 1, -1)]
             if rise > 0:
@@ -846,10 +868,15 @@ def _box_exits(snap, base, removable):
 def _plan_surface_box(snap, base, materials, reusable):
     x, y, z = base
     roof, *walls = _box_shell(base)
-    if not (_box_solid(snap.get((x, y - 1, z))) and
+    if not (_surface_footing(snap, (x, y - 1, z)) and
             all(_box_replaceable(snap.get((x, y + dy, z))) for dy in (0, 1))):
         return None
     solid = {cell for cell, block in snap.items() if _box_solid(block)}
+    # Supported sand can anchor a wall from below, but is never part of the shell.
+    for dx, dz in _CARDINAL_DIRS:
+        floor = (x + dx, y - 1, z + dz)
+        if _block_name(snap.get(floor)) in _SAND_TYPES and _surface_footing(snap, floor):
+            solid.add(floor)
     pending = [cell for cell in (roof, *walls) if cell not in solid]
     if len(pending) > materials or any(
         not _box_replaceable(snap.get(cell)) or is_protected_cell(cell) for cell in pending
@@ -930,21 +957,22 @@ def _pickless_box_stock(state):
     return items, sum(state.count(item) for item in items)
 
 
-def _plan_pickless_box(snap, base, state, items, count):
+def _plan_pickless_box(snap, base, state, items, count, *, spawn):
     reusable = next((i for i in items if i in ("dirt", "coarse_dirt") or i.endswith("_planks")), None)
     plan = _plan_surface_box(snap, base, count, reusable)
     if plan is not None:
+        if any(_in_spawn_column(cell, spawn) for cell in (*plan["order"], *plan.get("before_prop", ()))):
+            return None
         plan["items"] = items
         plan["wall_stations"] = _plan_box_stations(snap, base, plan, state)
     return plan
 
 
-def _protect_spawn_floor(snap: dict[tuple[int, int, int], dict], spawn: Optional[Sequence[int]]) -> None:
+def _protect_spawn_column(snap: dict[Cell, dict], spawn: Sequence[int] | None) -> None:
     if spawn is not None:
-        floor = (spawn[0], spawn[1] - 1, spawn[2])
-        if floor in snap:
-            # 壁龛和出坑阶梯也不能拆掉出生点的落脚面；只标记预检快照。
-            snap[floor]["diggable"] = False
+        for cell, blk in snap.items():
+            if _in_spawn_column(cell, spawn) and not is_clear_space(blk):
+                snap[cell] = {**blk, "diggable": False}
 
 
 def _probe_shelter(
@@ -965,7 +993,7 @@ def _probe_shelter(
         missing = [c for c in cells if c not in snap]
         if missing:
             fetched = vc.get_blocks_batch(ex.client, missing, dimension=dim, force=force)
-            _protect_spawn_floor(fetched, spawn)
+            _protect_spawn_column(fetched, spawn)
             snap.update(fetched)
         return deadline is None or time.monotonic() < deadline
 
@@ -983,7 +1011,8 @@ def _probe_shelter(
                     if not _fetch_missing(_collect_alcove_cells_for_dir(fx, fy, fz, dx, dz)):
                         return None
                     if (plan := _plan_alcove(
-                        snap, fx, fy, fz, has_pick=has_pick, inv_caps=inv_caps, failed_entries=failed_entries,
+                        snap, fx, fy, fz, has_pick=has_pick, inv_caps=inv_caps,
+                        failed_entries=failed_entries, spawn=spawn,
                     )) is not None:
                         return plan
 
@@ -1033,7 +1062,7 @@ def _probe_shelter(
         box_items, count = _pickless_box_stock(state)
         # C-286 保留原无镐起建门槛；已有镐时，借用天然墙顶可以只补少量开口。
         if count >= (4 if pickless_rock else 1) and _fetch_missing(_box_probe_cells(origin)):
-            if (plan := _plan_pickless_box(snap, origin, state, box_items, count)) is not None:
+            if (plan := _plan_pickless_box(snap, origin, state, box_items, count, spawn=spawn)) is not None:
                 if conserve_pick:
                     plan["pick_budget_saved"] = True
                 elif count < 9 or sum(state.count(i) for i in box_items if i in PLACEABLE_BLOCKS) < 9:
@@ -1044,6 +1073,86 @@ def _probe_shelter(
 
 def _spawn_xz_dist(x: int, z: int, spawn: Sequence[int]) -> int:
     return max(abs(x - spawn[0]), abs(z - spawn[2]))
+
+
+def _in_spawn_column(cell: Cell, spawn: Sequence[int] | None) -> bool:
+    return spawn is not None and cell[::2] == (spawn[0], spawn[2])
+
+
+def _surface_footing(snap: Mapping[Cell, dict], floor: Cell) -> bool:
+    x, y, z = floor
+    for depth in range(_SAND_SUPPORT_DEPTH + 1):
+        blk = snap.get((x, y - depth, z))
+        if _box_solid(blk):
+            return True
+        if _block_name(blk) not in _SAND_TYPES or _is_waterlogged(blk):
+            return False
+    return False
+
+
+def _surface_cells(cell: Cell) -> tuple[Cell, ...]:
+    x, y, z = cell
+    return (*_landing_cells(cell), *((x, y - d, z) for d in range(2, _SAND_SUPPORT_DEPTH + 2)))
+
+
+def _dry_surface(snap: Mapping[Cell, dict], cell: Cell) -> bool:
+    floor, feet, head = _landing_cells(cell)
+    return (not is_protected_cell(feet) and not is_protected_cell(head) and _surface_footing(snap, floor)
+            and _box_replaceable(snap.get(feet)) and _box_replaceable(snap.get(head)))
+
+
+def _dry_shore_route(ex, state, origin: Cell, target: Cell, dim: str) -> bool:
+    """Witness a continuous dry corridor with at most a one-block rise/drop per step."""
+    x, y, z = origin
+    tx, ty, tz = target
+    length = max(abs(tx - x), abs(tz - z))
+    columns = [(x, z)]
+    for i in range(1, length + 1):
+        nx, nz = round(x + (tx - x) * i / length), round(z + (tz - z) * i / length)
+        px, pz = columns[-1]
+        if nx != px and nz != pz:
+            columns.append((nx, pz))
+        columns.append((nx, nz))
+    low, high = min(y, ty), max(y, ty)
+    snap = voxel_cache_for(state).get_blocks_batch(
+        ex.client, [(cx, cy, cz) for cx, cz in columns for cy in range(low - _SAND_SUPPORT_DEPTH - 1, high + 3)],
+        dimension=dim, force=True,
+    )
+    heights = {y} if _dry_surface(snap, origin) else set()
+    for (px, pz), (nx, nz) in zip(columns, columns[1:]):
+        heights = {
+            ny for py in heights for ny in range(max(low, py - 1), min(high, py + 1) + 1)
+            if _dry_surface(snap, (nx, ny, nz))
+            and (ny == py or _box_replaceable(snap.get(
+                (px, ny + 1, pz) if ny > py else (nx, py + 1, nz)
+            )))
+        }
+        if not heights:
+            return False
+    return ty in heights
+
+
+def _flat_surface_sites(ex, state, origin: Cell, dim: str, radius: int):
+    """Yield landings along four uninterrupted, observed dry arms, nearest first."""
+    x, y, z = origin
+    headings = _CARDINAL_DIRS
+    for start, stop in ((1, min(4, radius)), (5, radius)):
+        if start > stop or not headings:
+            break
+        arms = [[(x + n * dx, y, z + n * dz) for n in range(start, stop + 1)] for dx, dz in headings]
+        snap = voxel_cache_for(state).get_blocks_batch(
+            ex.client, [p for arm in arms for c in arm for p in _surface_cells(c)], dimension=dim, force=True,
+        )
+        sites, open_headings = [], []
+        for heading, arm in zip(headings, arms):
+            for cell in arm:
+                if not _dry_surface(snap, cell):
+                    break
+                sites.append(cell)
+            else:
+                open_headings.append(heading)
+        yield from sorted(sites, key=lambda c: (abs(c[0] - x) + abs(c[2] - z), c))
+        headings = open_headings
 
 
 def _landing_cells(cell: Cell) -> tuple[Cell, Cell, Cell]:
@@ -1092,72 +1201,209 @@ def _entity_position(row: Any) -> Point3 | None:
     return None
 
 
-def _rock_fallback_site(ex, state, origin, pos, *, dim, spawn, deadline):
-    """Try a supported adjacent box, then preflight a whole vertical shelter before walking to soft soil."""
+def _natural_cover(ex, state, cell: Cell, wall: tuple[int, int], dim: str) -> bool:
+    x, y, z = cell
+    dx, dz = wall
+    retreat = (x - dx, y, z - dz)
+    back = [(x + dx, y + dy, z + dz) for dy in (0, 1)]
+    shoulders = [(x + dx - offset * dz, y + dy, z + dz + offset * dx)
+                 for offset in (-1, 1) for dy in (0, 1)]
+    roof, wall_top = (x, y + 2, z), (x + dx, y + 2, z + dz)
+    snap = voxel_cache_for(state).get_blocks_batch(
+        ex.client, [*_landing_cells(cell), *_landing_cells(retreat), *back, *shoulders, roof, wall_top],
+        dimension=dim, force=True,
+    )
+    return (_dry_surface(snap, cell) and _dry_surface(snap, retreat)
+            and all(_box_solid(snap.get(c)) for c in back)
+            and (_box_solid(snap.get(roof)) or all(_box_solid(snap.get(c)) for c in (wall_top, *shoulders))))
+
+
+def _find_natural_cover(ex, state, origin, pos, dim, safe, deadline):
+    # A radius-16 plateau can contribute hundreds of closer exposed floor blocks.
+    hits = ex.client.find_blocks(types=tuple(sorted(_HARD_DIG_BLOCKS)), radius=_ROCK_SOFT_RADIUS, limit=2048)
+    candidates = set()
+    for hit in hits.get("blocks") or ():
+        if (p := _entity_position(hit)) is None:
+            continue
+        x, y, z = block_cell(p)
+        if not origin[1] + 1 <= y <= origin[1] + 5:
+            continue
+        for dx, dz in _CARDINAL_DIRS:
+            for cell in ((x - dx, y - 2, z - dz), (x, y - 2, z)):
+                if _landing_distance_sq(cell, pos) <= _ROCK_SOFT_RADIUS ** 2 and safe(cell, excavation=False):
+                    candidates.add((cell, (dx, dz)))
+    vc = voxel_cache_for(state)
+    ranked = sorted(candidates, key=lambda c: (_landing_distance_sq(c[0], pos), abs(c[0][1] - origin[1]), c))
+    for start in range(0, min(len(ranked), 96), 16):
+        if time.monotonic() >= deadline:
+            break
+        batch = ranked[start:start + 16]
+        snap = vc.get_blocks_batch(ex.client, [p for cell, _ in batch for p in _landing_cells(cell)],
+                                   dimension=dim, force=True)
+        for cell, wall in batch:
+            if time.monotonic() >= deadline:
+                break
+            if _dry_surface(snap, cell) and _natural_cover(ex, state, cell, wall, dim):
+                return cell, {"mode": "natural_cover", "wall": wall}
+    return None
+
+
+def _spawn_surface_plan(ex, state, target, *, dim, spawn, deadline):
+    snap = voxel_cache_for(state).get_blocks_batch(ex.client, _surface_cells(target), dimension=dim, force=True)
+    if not _dry_surface(snap, target):
+        return None, snap
+    plan, snap = _probe_shelter(
+        ex, state, target, dim=dim, has_pick=best_pickaxe(state) is not None,
+        inv_caps=_count_cap_blocks(state), allow_vertical=_landing_outside_protection(target, spawn),
+        spawn=spawn, failed_entries=(), landing_snapshot=snap, deadline=deadline,
+    )
+    if plan is None and time.monotonic() < deadline:
+        items, count = _pickless_box_stock(state)
+        if count:
+            snap = voxel_cache_for(state).get_blocks_batch(
+                ex.client, _box_probe_cells(target, shore=True), dimension=dim, force=True,
+            )
+            if (plan := _plan_pickless_box(snap, target, state, items, count, spawn=spawn)) is not None:
+                plan["shore_box"] = True
+    return plan, snap
+
+
+def _pillar_threat_clear(ex, st) -> bool:
+    nearest = st.get("nearest_hostile") or {}
+    if isinstance(nearest, Mapping) and bare(nearest.get("name")) in _PILLAR_THREATS:
+        if not hostile_clear(st, 16.0):
+            return False
+    mobs = ex.client.get_entities(radius=16, types=_PILLAR_THREATS).get("entities")
+    return isinstance(mobs, list) and not mobs
+
+
+def _sand_source_sides(source: Cell):
+    x, y, z = source
+    return tuple((x + dx, y, z + dz) for dx, dz in _CARDINAL_DIRS)
+
+
+def _sand_source_ok(snap, source: Cell, item: str, spawn) -> bool:
+    x, y, z = source
+    blk = snap.get(source)
+    # If collecting walks into this cell, there must be a one-block step back out.
+    return (_block_name(blk) == item and not _is_waterlogged(blk) and blk.get("diggable") is not False
+            and not _in_spawn_column(source, spawn) and not is_protected_cell(source)
+            and _surface_footing(snap, (x, y - 1, z))
+            and _box_replaceable(snap.get((x, y + 1, z))) and _box_replaceable(snap.get((x, y + 2, z)))
+            and all((name := _block_name(side := snap.get(c))) and name not in _FLUIDS
+                    and not _is_waterlogged(side) for c in _sand_source_sides(source)))
+
+
+def _pillar_exit_cells(exit_cell: Cell):
+    x, y, z = exit_cell
+    return tuple((x, y + dy, z) for dy in range(2, _SAND_PILLAR_HEIGHT + 2))
+
+
+def _sand_pillar_plan(ex, state, base: Cell, dim, spawn):
+    x, y, z = base
+    neighbors = [(x + dx, y, z + dz) for dx, dz in _CARDINAL_DIRS]
+    column = [(x, y + dy, z) for dy in range(_SAND_PILLAR_HEIGHT + 3)]
+    cells = {p for c in (base, *neighbors) for p in _surface_cells(c)}
+    cells.update(column)
+    cells.update(p for exit_cell in neighbors for p in _pillar_exit_cells(exit_cell))
+    cells.update(p for sx, sy, sz in neighbors for p in _surface_cells((sx, sy - 1, sz)))
+    cells.update(p for sx, sy, sz in neighbors for p in _sand_source_sides((sx, sy - 1, sz)))
+    snap = voxel_cache_for(state).get_blocks_batch(ex.client, sorted(cells), dimension=dim, force=True)
+    item = _block_name(snap.get((x, y - 1, z)))
+    if (item not in _SAND_TYPES or not _dry_surface(snap, base) or _in_spawn_column(base, spawn)
+            or any(_block_name(snap.get(c)) not in AIR or is_protected_cell(c) for c in column)):
+        return None
+    for exit_cell in neighbors:
+        if not _dry_surface(snap, exit_cell) or not all(
+            _box_replaceable(snap.get(c)) for c in _pillar_exit_cells(exit_cell)
+        ):
+            continue
+        sources = [(sx, sy - 1, sz) for sx, sy, sz in neighbors if (sx, sy, sz) != exit_cell
+                   and _sand_source_ok(snap, (sx, sy - 1, sz), item, spawn)]
+        if len(sources) + state.count(item) >= _SAND_PILLAR_HEIGHT:
+            return {"mode": "sand_pillar", "item": item, "sources": sources, "exit": exit_cell}
+    return None
+
+
+def _near_rock_miss(state: "State", cell: Cell, caps: int) -> int:
+    miss = getattr(state, "_night_shelter_rock_miss", None)
+    if miss is None or best_pickaxe(state) is not None:
+        return 0
+    scope, origin, old_caps, until, misses = miss
+    if (scope == state.world_scope() and time.monotonic() < until and caps <= old_caps
+            and max(abs(cell[0] - origin[0]), abs(cell[2] - origin[2])) <= _ROCK_SITE_RADIUS
+            and abs(cell[1] - origin[1]) <= 2):
+        return misses
+    return 0
+
+
+def _rock_fallback_site(ex, state, origin, pos, *, dim, spawn, deadline, shore=False):
+    """Preflight a neighbor box, soft soil or natural cover before moving."""
     vc = voxel_cache_for(state)
     # /status only describes the closest hostile, not necessarily the closest to the destination.
     scan = ex.client.get_entities(radius=_ROCK_SOFT_RADIUS + _ROCK_HOSTILE_CLEARANCE, types=("hostile",))
     hostiles = tuple(_entity_position(mob) for mob in scan.get("entities") or ())
 
-    def in_budget():
-        if time.monotonic() >= deadline:
-            raise Replan("岩面避险选址未在时限内完成")
-
-    def safe(cell):
+    def safe(cell, *, excavation=True):
         x, y, z = cell
-        return (y >= 50 and _landing_outside_protection(cell, spawn)
-                and not is_protected_cell((x, y + 1, z))
+        return (y >= 50 and not is_protected_cell(cell) and not is_protected_cell((x, y + 1, z))
+                and (not excavation or _landing_outside_protection(cell, spawn))
                 and all(p is not None and math.dist(p, (x + 0.5, y, z + 0.5)) >= _ROCK_HOSTILE_CLEARANCE
                         for p in hostiles))
 
     box_items, count = _pickless_box_stock(state)
     fx, fy, fz = origin
-    if count >= 4:
+    if not shore and count >= 4:
         for dx, dz in _CARDINAL_DIRS:
             cell = (fx + dx, fy, fz + dz)
-            if safe(cell):
-                in_budget()
+            if safe(cell) and time.monotonic() < deadline:
                 snap = vc.get_blocks_batch(ex.client, _box_probe_cells(cell), dimension=dim, force=True)
-                if (plan := _plan_pickless_box(snap, cell, state, box_items, count)) is not None:
+                if (plan := _plan_pickless_box(snap, cell, state, box_items, count, spawn=spawn)) is not None:
                     return cell, plan
 
-    in_budget()
     hits = ex.client.find_blocks(types=_SOFT_GROUND_TYPES, radius=_ROCK_SOFT_RADIUS, limit=128)
     candidates: set[Cell] = set()
     for hit in hits.get("blocks") or ():
-        try:
-            bx, by, bz = block_cell(hit.get("pos") if isinstance(hit, Mapping) else None)
-        except Replan:
+        if (p := _entity_position(hit)) is None:
             continue
+        bx, by, bz = block_cell(p)
         cell = (bx, by + 1, bz)
-        if ((bx, bz) != (fx, fz) and abs(cell[1] - fy) <= 1
+        if ((bx, bz) != (fx, fz) and abs(cell[1] - fy) <= 4
                 and _landing_distance_sq(cell, pos) <= _ROCK_SOFT_RADIUS ** 2 and safe(cell)):
             candidates.add(cell)
 
     nearby = sorted(candidates, key=lambda c: (_landing_distance_sq(c, pos), c))[:24]
     inv_caps = _count_cap_blocks(state)
     incomplete = False
+    soft_deadline = deadline if shore else deadline - 2.0
     for i in range(0, len(nearby), 8):
-        in_budget()
+        if time.monotonic() >= soft_deadline:
+            incomplete = True
+            break
         batch = nearby[i:i + 8]
         observed = vc.get_blocks_batch(ex.client, [p for c in batch for p in _landing_cells(c)],
                                        dimension=dim, force=True)
         for cell in batch:
-            in_budget()
+            if time.monotonic() >= soft_deadline:
+                incomplete = True
+                break
             if not _is_dry_landing(observed, cell, soft=True):
                 incomplete |= any(not _block_name(observed.get(p)) for p in _landing_cells(cell))
                 continue
             plan, snap = _probe_shelter(
                 ex, state, cell, dim=dim, has_pick=False, inv_caps=inv_caps, allow_vertical=True,
-                spawn=spawn, failed_entries=(), landing_snapshot=observed, soft_landing=True, deadline=deadline,
+                spawn=spawn, failed_entries=(), landing_snapshot=observed, soft_landing=True, deadline=soft_deadline,
             )
-            unknown = any(not _block_name(blk) for blk in snap.values())
-            if plan is not None and not unknown:
+            if any(not _block_name(blk) for blk in snap.values()):
+                incomplete = True
+                continue
+            if plan is not None and (not shore or _dry_shore_route(ex, state, origin, cell, dim)):
                 return cell, plan
-            incomplete |= unknown
-    in_budget()
-    if incomplete:
-        raise Replan("岩面避险选址缺少部分方块观测")
+    if not shore and time.monotonic() < deadline:
+        if (cover := _find_natural_cover(ex, state, origin, pos, dim, safe, deadline)) is not None:
+            return cover
+    if shore and (incomplete or time.monotonic() >= deadline):
+        raise Replan("扩距避险选址未取得完整观测")
     return None
 
 
@@ -1211,11 +1457,12 @@ def _safe_surface_target(
 class NightShelterSiteBlocked(EnvBlocked):
     """预检挂起时保留脚下方块，供夜间策略判断能否原地驻留。"""
 
-    def __init__(self, message: str, *, floor: str, searched_volume: str) -> None:
+    def __init__(self, message: str, *, floor: str, searched_volume: str, retry_after_s: float = 0.0) -> None:
         self.floor = floor
         super().__init__(
             message, missing_predicate="safe_night_shelter_site",
-            searched_volume=searched_volume, wake_on="cell_or_inventory_changed",
+            searched_volume=searched_volume, wake_on="cooldown" if retry_after_s else "cell_or_inventory_changed",
+            retry_after_s=retry_after_s,
         )
 
 
@@ -1241,6 +1488,8 @@ class NightShelter(Skill):
             return reason
         if not is_night_shelter_window(state_snap(state)):
             return "当前非黄昏/夜间窗口，暂无需挖洞避险"
+        if _near_rock_miss(state, block_cell(state.pos), _count_cap_blocks(state)) >= 2:
+            return "无镐岩面邻近站点正在冷却"
         return ""
 
     def _ensure_pickaxe(self, ex: "Executor", state: "State"):
@@ -1272,6 +1521,8 @@ class NightShelter(Skill):
 
     @staticmethod
     def _dig_at(ex: "Executor", state: "State", cell: tuple[int, int, int], *, collect: bool, dim: str):
+        if _in_spawn_column(cell, memo_for(state).get_spawn(dimension=dim)):
+            raise Replan("禁止挖掘精确出生柱")
         try:
             res = ex.dig(list(cell), collect=collect, stop_on=("hurt", "death"))
         except Replan as exc:
@@ -1935,7 +2186,7 @@ class NightShelter(Skill):
                 not _block_name(snap.get(cell)) for cell in cells
             ):
                 continue
-            _protect_spawn_floor(snap, spawn)
+            _protect_spawn_column(snap, spawn)
             exit_y = _stair_exit_y(snap, fx, fy, fz, dx, dz, depth=depth, has_pick=has_pick)
             if exit_y is not None:
                 return _stair_route(fx, fy, fz, dx, dz, depth=depth, exit_y=exit_y)
@@ -1970,7 +2221,9 @@ class NightShelter(Skill):
         dim, base = info["dim"], info["entrance"]
         plan = info["exit_plan"]
         placed = plan["placed"]
-        snap = voxel_cache_for(state).get_blocks_batch(ex.client, _box_probe_cells(base), dimension=dim, force=True)
+        snap = voxel_cache_for(state).get_blocks_batch(
+            ex.client, _box_probe_cells(base, shore=bool(plan.get("shore_box"))), dimension=dim, force=True,
+        )
         # 只拆本技能确认放下的块；若原出口塌落、进水或变高，重新从预检的邻格选路。
         removable = {cell for cell, item in placed.items()
                      if _block_name(snap.get(cell)) == item and not is_protected_cell(cell)}
@@ -2170,25 +2423,36 @@ class NightShelter(Skill):
             raise Replan(reason or "当前状态不宜继续挖洞避险")
         return st
 
-    def _relocate_from_rock(self, ex, state, st, origin, *, dim, spawn):
-        guard = state.world_scope(), state.hp, state.last_hurt_at
-        deadline = time.monotonic() + _LANDING_BUDGET_S
-        site = _rock_fallback_site(ex, state, origin, feet_pos(st), dim=dim, spawn=spawn, deadline=deadline)
-        if site is None:
-            return None
+    def _enter_fallback_site(self, ex, state, origin, site, *, dim, spawn, guard, shore=False):
         target, proposed = site
         fresh = self._entry_status(ex, state, guard)
         if self._ground_cell(fresh) != origin or not is_night_shelter_window(fresh):
-            raise Replan("岩面避险预检后站位或避险时段已变")
-        yield from self._move_to_surface(ex, target)
+            raise Replan("避险预检后站位或时段已变")
+        if target != origin:
+            x, y, z = target
+            yield from self._try_shelter_move(
+                ex, [x + 0.5, float(y), z + 0.5], rng=0.15, timeout=_LANDING_MOVE_TIMEOUT_S,
+                stop_on=("hurt", "death"), phase="shelter_relocate", allow_timeout_fallback=True,
+            )
+            if self._ground_cell(self._entry_status(ex, state, guard)) == origin:
+                return None
         state.refresh_inventory(ex.client)
-        box = proposed["mode"] == "surface_box"
-        if box:
+        mode = proposed["mode"]
+        snap = {}
+        if mode == "natural_cover":
+            plan = proposed if _natural_cover(ex, state, target, proposed["wall"], dim) else None
+        elif mode == "sand_pillar":
+            plan = _sand_pillar_plan(ex, state, target, dim, spawn)
+        elif shore:
+            plan, snap = _spawn_surface_plan(
+                ex, state, target, dim=dim, spawn=spawn, deadline=time.monotonic() + _LANDING_BUDGET_S,
+            )
+        elif mode == "surface_box":
             snap = voxel_cache_for(state).get_blocks_batch(
                 ex.client, _box_probe_cells(target), dimension=dim, force=True,
             )
             items, count = _pickless_box_stock(state)
-            plan = _plan_pickless_box(snap, target, state, items, count) if count >= 4 else None
+            plan = _plan_pickless_box(snap, target, state, items, count, spawn=spawn) if count >= 4 else None
         else:
             plan, snap = _probe_shelter(
                 ex, state, target, dim=dim, has_pick=False, inv_caps=_count_cap_blocks(state),
@@ -2201,14 +2465,94 @@ class NightShelter(Skill):
         # 泥巴等软地的碰撞面略低于格顶，允许该地板的正常脚底高度。
         short_floor = _block_name(snap.get((x, y - 1, z))) in _SHORT_SOFT_FLOORS
         arrived = here == target or (short_floor and here == (x, y - 1, z) and feet_pos(fresh)[1] >= y - 0.15)
-        if (plan is None or not arrived or not _landing_outside_protection(target, spawn)
-                or not hostile_clear(fresh, _ROCK_HOSTILE_CLEARANCE) or not is_night_shelter_window(fresh)):
-            raise Replan("岩面避险移位后未确认站稳于安全且可建造的目标格")
-        if box:
-            card_hit("C-286", "无镐岩面移至邻格建立可徒手拆离的围盒")
-        else:
-            card_hit("C-286", "无镐岩面移至十二格内可下挖的干燥软地")
+        if (plan is None or not arrived or not hostile_clear(fresh, _ROCK_HOSTILE_CLEARANCE)
+                or not is_night_shelter_window(fresh)):
+            raise Replan("移位后未确认站稳于安全且可用的避险格")
+        if mode == "sand_pillar" and not _pillar_threat_clear(ex, fresh):
+            raise Replan("沙柱站点 16 格内出现远程或可越柱敌怪")
         return fresh, target, plan, snap
+
+    def _relocate_from_rock(self, ex, state, st, origin, *, dim, spawn):
+        guard = state.world_scope(), state.hp, state.last_hurt_at
+        pos = feet_pos(st)
+        site = _rock_fallback_site(ex, state, origin, pos, dim=dim, spawn=spawn,
+                                   deadline=time.monotonic() + _LANDING_BUDGET_S)
+        if site is None:
+            return None
+        result = yield from self._enter_fallback_site(ex, state, origin, site, dim=dim, spawn=spawn, guard=guard)
+        if result is not None:
+            state._night_shelter_rock_miss = None
+            target, plan = site
+            if plan["mode"] == "natural_cover":
+                card_hit("C-355", "无镐岩面采用经落地复检的天然岩壁遮挡")
+            elif plan["mode"] == "surface_box":
+                card_hit("C-286", "无镐岩面移至邻格建立可徒手拆离的围盒")
+            elif _landing_distance_sq(target, pos) > 12 ** 2 or abs(origin[1] - target[1]) > 1:
+                card_hit("C-355", "无镐岩面采用经落地复检的扩距软土避难方案")
+            else:
+                card_hit("C-286", "无镐岩面移至十二格内可下挖的干燥软地")
+        return result
+
+    def _relocate_from_spawn(self, ex, state, st, origin, *, dim, spawn, bare_sand):
+        guard = state.world_scope(), state.hp, state.last_hurt_at
+        deadline = time.monotonic() + _LANDING_BUDGET_S
+        sites = (origin, *_flat_surface_sites(ex, state, origin, dim, _SPAWN_SURFACE_RADIUS))
+        eligible = [cell for cell in sites if _spawn_xz_dist(cell[0], cell[2], spawn) >= _SPAWN_PIT_RADIUS]
+        rejected = 0
+        for outside in (True, False):
+            group = [cell for cell in eligible if _landing_outside_protection(cell, spawn) == outside]
+            for cell in group[:8]:
+                if rejected >= _ENTRY_MOVE_FAILURE_LIMIT or time.monotonic() >= deadline:
+                    break
+                plan, _ = _spawn_surface_plan(ex, state, cell, dim=dim, spawn=spawn, deadline=deadline)
+                if plan is None:
+                    continue
+                result = yield from self._enter_fallback_site(
+                    ex, state, origin, (cell, plan), dim=dim, spawn=spawn, guard=guard, shore=True,
+                )
+                if result is not None:
+                    card_hit("C-355", "出生圈横撤无解，采用已复检的岛内干地避险方案")
+                    return result
+                rejected += 1
+        if not bare_sand:
+            return None
+        soft = _rock_fallback_site(ex, state, origin, feet_pos(st), dim=dim, spawn=spawn, shore=True,
+                                   deadline=time.monotonic() + _LANDING_BUDGET_S)
+        if soft is not None:
+            result = yield from self._enter_fallback_site(ex, state, origin, soft, dim=dim, spawn=spawn, guard=guard)
+            if result is not None:
+                card_hit("C-355", "沙洲经连续干路抵达软土高地并复检封口方案")
+                return result
+        if not _pillar_threat_clear(ex, self._entry_status(ex, state, guard)):
+            return None
+        for cell in eligible:
+            if _landing_distance_sq(cell, feet_pos(st)) <= 4 ** 2:
+                if (plan := _sand_pillar_plan(ex, state, cell, dim, spawn)) is not None:
+                    return (yield from self._enter_fallback_site(
+                        ex, state, origin, (cell, plan), dim=dim, spawn=spawn, guard=guard,
+                    ))
+        return None
+
+    def _record_rock_miss(self, ex, state, origin, dim, caps):
+        misses = _near_rock_miss(state, origin, caps) + 1
+        state._night_shelter_rock_miss = (state.world_scope(), origin, caps,
+                                         time.monotonic() + _ROCK_SITE_COOLDOWN_S, misses)
+        if misses < 2:
+            return
+        card_hit("C-355", "同一无镐岩面区域两次避险无解，暂停重派 75 秒")
+        guard = state.world_scope(), state.hp, state.last_hurt_at
+        st = self._entry_status(ex, state, guard)
+        if self._ground_cell(st) == origin and hostile_clear(st, 12.0):
+            sites = tuple(_flat_surface_sites(ex, state, origin, dim, 2))
+            if sites:
+                x, y, z = sites[-1]
+                yield from self._try_shelter_move(
+                    ex, [x + 0.5, float(y), z + 0.5], rng=0.15, timeout=3.0,
+                    stop_on=("hurt", "death"), phase="shelter_rock_backoff", allow_timeout_fallback=True,
+                )
+                if self._ground_cell(self._entry_status(ex, state, guard)) == (x, y, z):
+                    card_hit("C-355", "岩面避险冷却开始，短移至已确认实底的干地")
+        raise Replan("同一无镐岩面区域两次避险预检无解，暂缓重复选址")
 
     def _recover_first_cap(self, ex, state, origin, dug_name, *, dim, guard):
         st = self._entry_status(ex, state, guard)
@@ -2273,6 +2617,118 @@ class NightShelter(Skill):
             )
         yield from self._move_to_surface(ex, target)
 
+    def _build_sand_pillar(self, ex, state, base, plan, *, dim, guard):
+        x, y, z = base
+        item = plan["item"]
+        vc = voxel_cache_for(state)
+        spawn = memo_for(state).get_spawn(dimension=dim)
+        for source in plan["sources"]:
+            if state.count(item) >= _SAND_PILLAR_HEIGHT:
+                break
+            st = self._entry_status(ex, state, guard)
+            sx, sy, sz = source
+            cells = (*_surface_cells(base), *_surface_cells(source), (sx, sy + 2, sz), *_sand_source_sides(source))
+            snap = vc.get_blocks_batch(ex.client, cells, dimension=dim, force=True)
+            if (self._ground_cell(st) != base or not _pillar_threat_clear(ex, st)
+                    or not _dry_surface(snap, base) or not _sand_source_ok(snap, source, item, spawn)
+                    or not can_reach_block(ex, st, source, cache=snap, reject_waterlogged=True)):
+                raise Replan("沙洲取料条件已变，停止开挖")
+            yield from self._dig_at(ex, state, source, collect=True, dim=dim)
+            here = self._ground_cell(self._entry_status(ex, state, guard))
+            if here != base:
+                if here != source or not _dry_shore_route(ex, state, here, base, dim):
+                    raise Replan("捡沙后没有已确认的近场原路退回")
+                yield from self._box_move(ex, state, base, dim)
+
+        st = self._entry_status(ex, state, guard)
+        replanned = _sand_pillar_plan(ex, state, base, dim, spawn)
+        if (self._ground_cell(st) != base or state.count(item) < _SAND_PILLAR_HEIGHT
+                or replanned is None or not _pillar_threat_clear(ex, st)):
+            raise Replan("未确认沙柱材料、站位或退路")
+        plan["exit"] = replanned["exit"]
+        px, _, pz = feet_pos(st)
+        if max(abs(px - x - 0.5), abs(pz - z - 0.5)) > 0.18:
+            yield from self._box_move(ex, state, base, dim)
+            st = self._entry_status(ex, state, guard)
+        old_jump, old_sneak = bool(st.get("jumping")), bool(st.get("sneaking"))
+        try:
+            ex.posture(jump=True)
+            for dy in range(_SAND_PILLAR_HEIGHT):
+                target, support = (x, y + dy, z), (x, y + dy - 1, z)
+                for attempt in range(2):
+                    st = state.refresh_status(ex.client, max_age_s=0)
+                    if (state.world_scope() != guard[0] or state.hp < guard[1] or state.last_hurt_at > guard[2]
+                            or st.get("ready") is False or st.get("alive") is False or shelter_hazard(state, st)
+                            or block_cell(feet_pos(st))[::2] != base[::2]
+                            or feet_pos(st)[1] < target[1] - 0.1 or not _pillar_threat_clear(ex, st)):
+                        raise Replan("沙柱搭建时站位、敌情或会话变化")
+                    snap = vc.get_blocks_batch(
+                        ex.client, (*_surface_cells(base), support, *((x, target[1] + n, z) for n in range(4))),
+                        dimension=dim, force=True,
+                    )
+                    if (is_protected_cell(target) or not _surface_footing(snap, (x, y - 1, z))
+                            or any(_block_name(snap.get((x, target[1] + n, z))) not in AIR for n in range(4))
+                            or _block_name(snap.get(support)) != item
+                            or not can_reach_block(ex, st, support, reach=PLACE_REACH, cache=snap)):
+                        raise Replan("沙柱只能在有支撑的脚下净空搭建")
+                    try:
+                        receipt = ex.place(item, pos=list(target), stop_on=("hurt", "death"))
+                    except Replan as exc:
+                        if attempt or failure(exc)[0] != "blocked_by_self":
+                            raise
+                        yield rec("place", error_code="blocked_by_self", item=item, pos=list(target), phase="sand_pillar")
+                        time.sleep(0.15)
+                        continue
+                    yield rec("place", receipt, item=item, pos=list(target), phase="sand_pillar")
+                    if receipt.get("interrupted_by") or receipt.get("dimension_changed"):
+                        raise Replan("沙柱搭建被中断") from ApiError("interrupted", extra=receipt)
+                    break
+        finally:
+            try:
+                latest = state.refresh_status(ex.client, max_age_s=0)
+                if latest.get("ready") and latest.get("alive") and state.world_scope() == guard[0]:
+                    ex.posture(jump=old_jump, sneak=old_sneak)
+            except (ApiError, Replan):
+                pass  # Safety/session recovery owns posture after losing control.
+        top = x, y + _SAND_PILLAR_HEIGHT, z
+        if (self._ground_cell(self._entry_status(ex, state, guard)) != top
+                or _block_name(ex.client.get_block([x, top[1] - 1, z], use_cache=False)) != item):
+            raise Replan("未确认沙柱顶站稳")
+        card_hit("C-355", "三块沙仅在脚下搭成避险柱，站稳且保留干燥退路")
+        return top
+
+    def _wait_exposed(self, ex, state, base, plan, *, dim):
+        scope, hp, hurt_at = guard = state.world_scope(), state.hp, state.last_hurt_at
+        pillar = plan["mode"] == "sand_pillar"
+        stand = (yield from self._build_sand_pillar(ex, state, base, plan, dim=dim, guard=guard)) if pillar else base
+        deadline = time.monotonic() + self.args["max_wait_s"]
+        while True:
+            st = state.refresh_status(ex.client, max_age_s=0)
+            if (self._ground_cell(st) != stand or not st.get("ready") or state.world_scope() != scope
+                    or state.hp < hp or state.last_hurt_at > hurt_at or shelter_hazard(state, st)
+                    or (not pillar and not hostile_clear(st, _ROCK_HOSTILE_CLEARANCE))
+                    or (pillar and not _pillar_threat_clear(ex, st))):
+                raise Replan("露天避险条件已变化，交回安全层")
+            if _dawn_reached(st) and (not pillar or hostile_clear(st, _ROCK_HOSTILE_CLEARANCE)):
+                break
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise Replan("露天避险已到等待上限")
+            time.sleep(min(self.args["poll_interval_s"], remaining))
+            yield rec("shelter_wait", {"mode": plan["mode"], "tod": st.get("time_of_day"), "hp": state.hp})
+        if pillar:
+            target = plan["exit"]
+            above = _pillar_exit_cells(target)
+            snap = voxel_cache_for(state).get_blocks_batch(
+                ex.client, [*_surface_cells(target), *above], dimension=dim, force=True,
+            )
+            if not _dry_surface(snap, target) or not all(_box_replaceable(snap.get(c)) for c in above):
+                raise Replan("破晓时沙柱退路已失效，不盲跳")
+            yield from self._move_to_surface(ex, target)
+            if self._ground_cell(self._entry_status(ex, state, guard)) != target:
+                raise Replan("未确认从沙柱降至干地")
+        self._completed_safely = True
+
     def run(self, ex: "Executor", state: "State"):
         self._completed_safely = False
         st = state.refresh_status(ex.client, max_age_s=0)
@@ -2291,6 +2747,8 @@ class NightShelter(Skill):
         reason = _shelter_precondition_reason(state)
         if reason:
             raise Replan(reason)
+        if _near_rock_miss(state, block_cell(state.pos), _count_cap_blocks(state)) >= 2:
+            raise Replan("无镐岩面邻近站点正在冷却")
 
         dim = state_dim(state)
         spawn = memo_for(state).get_spawn(dimension=dim)
@@ -2345,7 +2803,9 @@ class NightShelter(Skill):
                 continue
             if plan is not None:
                 break
-            rock_floor = not has_pick and _block_name(snap.get((fx, fy - 1, fz))) in _HARD_DIG_BLOCKS
+            floor = _block_name(snap.get((fx, fy - 1, fz)))
+            rock_floor = not has_pick and floor in _HARD_DIG_BLOCKS
+            sand = spawn is not None and floor in _SAND_TYPES and _spawn_xz_dist(fx, fz, spawn) <= _LANDING_RADIUS
             if rock_floor and not searched_rock:
                 searched_rock = True
                 rock_site = yield from self._relocate_from_rock(ex, state, st, origin, dim=dim, spawn=spawn)
@@ -2355,7 +2815,7 @@ class NightShelter(Skill):
                     px, _, pz = feet_pos(st)
                     failed_entries.clear()
                     break
-            if not searched_landing and any(
+            if not (sand or rock_floor or searched_landing) and any(
                 (name := _block_name(snap.get((fx, fy - depth, fz)))) in AIR or name.endswith("_leaves")
                 for depth in range(1, 5)
             ):
@@ -2366,30 +2826,34 @@ class NightShelter(Skill):
                 failed_entries.clear()
                 landing = plan, snap
                 continue
-            if not near_spawn:
-                break
-            if len(failed_entries) >= _ENTRY_MOVE_FAILURE_LIMIT:
-                raise self._route_blocked("避难所入口", failed_entries)
-
-            target = None if searched_landing else _safe_surface_target(ex, state, origin, dim=dim, spawn=spawn)
-            if target is None:
-                if failed_entries:
-                    raise self._route_blocked("避难所入口", failed_entries)
-                raise NightShelterSiteBlocked(
-                    "出生点附近禁止垂直挖坑，且无壁龛或安全横向撤离路线",
-                    floor=_block_name(snap.get((fx, fy - 1, fz))),
-                    searched_volume=("四向壁龛及 " + ("水平 6 格内干地" if searched_landing else "3–4 格同高地表")
-                                     + ("、12 格内可下挖软地" if searched_rock else "")),
+            target = (_safe_surface_target(ex, state, origin, dim=dim, spawn=spawn)
+                      if near_spawn and not sand and not searched_landing and len(failed_entries) < _ENTRY_MOVE_FAILURE_LIMIT
+                      else None)
+            if target is not None:
+                yield from self._move_to_surface(ex, target, failed_entries=failed_entries)
+                st = state.refresh_status(ex.client, max_age_s=0)
+                reason = _shelter_precondition_reason(state)
+                if reason:
+                    raise Replan(reason)
+                if self._ground_cell(st) != target:
+                    raise Replan("出生点外迁后未站稳于预检的安全格，取消挖坑")
+                failed_entries.clear()
+                continue
+            if not failed_entries and (near_spawn or sand):
+                site = yield from self._relocate_from_spawn(
+                    ex, state, st, origin, dim=dim, spawn=spawn, bare_sand=sand and not has_pick and not inv_caps,
                 )
-            yield from self._move_to_surface(ex, target, failed_entries=failed_entries)
-            st = state.refresh_status(ex.client, max_age_s=0)
-            reason = _shelter_precondition_reason(state)
-            if reason:
-                raise Replan(reason)
-            # 只在确实到达保护范围外的目标格后重新规划；不以移动回执放行。
-            if self._ground_cell(st) != target:
-                raise Replan("出生点外迁后未站稳于预检的安全格，取消挖坑")
-            failed_entries.clear()
+                if site is not None:
+                    st, origin, plan, snap = site
+                    if plan["mode"] == "alcove":
+                        landing = plan, snap
+                        continue
+                    fx, fy, fz = origin
+                    px, _, pz = feet_pos(st)
+                    break
+            if rock_floor and searched_rock and not failed_entries:
+                yield from self._record_rock_miss(ex, state, origin, dim, inv_caps)
+            break
 
         if plan is None:
             if failed_entries:
@@ -2397,15 +2861,23 @@ class NightShelter(Skill):
             if any(not _block_name(blk) for blk in snap.values()):
                 raise Replan("挖洞避险预检未完成：缺少部分方块观测")
             column = [_block_name(snap[(fx, fy - depth, fz)]) for depth in range(1, 5)]
+            retry_after_s = _ROCK_SITE_RETRY_S if rock_floor and searched_rock else 0.0
+            if retry_after_s:
+                card_hit("C-355", "无镐岩面首次未确认避险方案，允许同格短暂退避后复检")
             raise NightShelterSiteBlocked(
                 f"当前站位没有通过预检的避难所（脚下 y-1..y-4={','.join(column)}，有镐={has_pick}，封口块={inv_caps}）",
                 floor=column[0],
                 searched_volume=("脚下四格及四向壁龛/阶梯/围盒出口"
                                  + ("、水平 6 格内干地" if searched_landing else "")
-                                 + ("、12 格内可下挖软地" if searched_rock else "")),
+                                 + ("、12 格内岛内干地" if near_spawn or sand else "")
+                                 + ("、16 格内软土/天然岩壁" if searched_rock or sand else "")),
+                retry_after_s=retry_after_s,
             )
 
         mode = plan["mode"]
+        if mode in ("natural_cover", "sand_pillar"):
+            yield from self._wait_exposed(ex, state, origin, plan, dim=dim)
+            return
         info = self._shelter_info(plan, snap, fx, fy, fz, dim)
 
         if mode == "alcove":

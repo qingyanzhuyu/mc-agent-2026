@@ -431,6 +431,146 @@ class NightShelterSkillTests(unittest.TestCase):
                 self.assertNotIn((0, 63, 0), w.blocks)
                 self.assertEqual(skill.verify_done(state), "")
 
+    def test_small_spawn_sandbar_uses_only_supported_sand_below_feet(self):
+        for terrain_case in ("shallow", "layered", "skeleton", "hollow"):
+            with self.subTest(terrain=terrain_case):
+                beach = {(x, z) for x in range(-4, 5) for z in range(-4, 5) if x*x + z*z <= 16}
+                terrain = {(x, 63, z): "sand" if (x, z) in beach else "water"
+                           for x in range(-5, 6) for z in range(-5, 6)}
+                if terrain_case == "layered":
+                    terrain.update({(x, 62, z): "sand" for x, z in beach})
+                    terrain.update({(x, 61, z): "sandstone" for x, z in beach})
+                elif terrain_case != "hollow":
+                    terrain.update({(x, 62, z): "sandstone" for x, z in beach})
+                w = _ShelterGridWorld(blocks=terrain)
+                mobs = (("zombie", 12), ("skeleton", 15)) if terrain_case == "skeleton" else (("zombie", 12),)
+                w.set_dawn(18000, *mobs)
+                w._tod_seq = [18000] * 36 + [23600]
+                ex, state = w.session()
+                memo_for(state).set_spawn(state.pos)
+                skill = NightShelter(poll_interval_s=0.0)
+                if terrain_case in ("skeleton", "hollow"):
+                    with self.assertRaises(NightShelterSiteBlocked):
+                        drive(skill, ex, state)
+                    self.assertFalse(any(op in ("dig", "place") for op, _ in w.calls))
+                    continue
+
+                place = w.place
+
+                def land_on_placed_sand(item, pos, *, stop_on=None):
+                    self.assertTrue(w.st["jumping"])
+                    self.assertEqual(w.st["pos"][1], pos[1])
+                    self.assertEqual(w.blocks[(pos[0], pos[1] - 1, pos[2])], "sand")
+                    w.st["pos"][1] = pos[1] + 1.0
+                    return place(item, pos, stop_on=stop_on)
+
+                with patch.object(w, "place", side_effect=land_on_placed_sand):
+                    steps = drive(skill, ex, state)
+                sources = [tuple(args["pos"]) for op, args in w.calls if op == "dig"]
+                placed = [tuple(args["pos"]) for op, args in w.calls if op == "place"]
+                self.assertEqual(len(sources), 3)
+                self.assertTrue(all((x, z) in beach and (x, z) != (0, 0) and y == 63 for x, y, z in sources))
+                self.assertEqual([cell[1] for cell in placed], [64, 65, 66])
+                self.assertTrue(all(cell[::2] == placed[0][::2] for cell in placed))
+                self.assertGreaterEqual(max(map(abs, placed[0][::2])), 2)
+                self.assertEqual(w.blocks[(0, 63, 0)], "sand")
+                self.assertEqual(w.st["pos"][1], 64.0)
+                self.assertEqual(w.blocks[(math.floor(w.st["pos"][0]), 63, math.floor(w.st["pos"][2]))], "sand")
+                self.assertIn("shelter_wait", [step["op"] for step in steps])
+                self.assertFalse(w.st["jumping"])
+                self.assertIsNone(state.get_sealed_shelter())
+                self.assertEqual(skill.verify_done(state), "")
+
+    def test_spawn_sandbar_uses_connected_soft_high_ground_beyond_twelve(self):
+        terrain = {(x, 63, z): "sand" for x in range(-2, 14) for z in range(-2, 3)}
+        terrain.update({(x, 62, z): "sandstone" for x, _, z in tuple(terrain)})
+        terrain.update({(x, y, z): "dirt" for x in range(14, 17) for y in range(61, 65) for z in range(-2, 3)})
+        terrain.update({(x, 60, z): "stone" for x in range(14, 17) for z in range(-2, 3)})
+        w = _ShelterGridWorld(blocks=terrain, tod_seq=[18000] * 30 + [23600])
+        ex, state = w.session()
+        memo_for(state).set_spawn(state.pos)
+        steps = drive(NightShelter(poll_interval_s=0.0), ex, state)
+        x, y, z = steps[0]["pos"]
+        self.assertGreater(x, 12.5)
+        self.assertEqual(y, 65.0)
+        self.assertEqual(next(step["pos"] for step in steps if step["op"] == "dig"),
+                         [math.floor(x), 64, math.floor(z)])
+        self.assertEqual(w.blocks[(0, 63, 0)], "sand")
+        self.assertEqual({args["item"] for op, args in w.calls if op == "place"}, {"dirt"})
+
+    def test_spawn_ring_can_build_removable_surface_cover_without_digging_spawn_column(self):
+        terrain = {(x, y, z): "sand" if y == 63 else "sandstone"
+                   for x in range(-2, 3) for z in range(-2, 3) for y in (62, 63)}
+        terrain.update({(3, y, z): "stone" for y in range(64, 67) for z in range(-2, 3)})
+        terrain[(2, 66, 0)] = "stone"
+        w = _ShelterGridWorld(blocks=terrain, items={"dirt": 8}, tod_seq=[18000] * 30 + [23600])
+        ex, state = w.session()
+        memo_for(state).set_spawn(state.pos)
+        skill = NightShelter(poll_interval_s=0.0)
+        steps = drive(skill, ex, state)
+        self.assertEqual(steps[0]["pos"], [2.5, 64.0, 0.5])
+        self.assertTrue(all(y >= 64 and (x, z) != (0, 0) for op, args in w.calls
+                            if op in ("dig", "place") for x, y, z in [args["pos"]]))
+        self.assertEqual({args["item"] for op, args in w.calls if op == "place"}, {"dirt"})
+        self.assertIsNone(state.get_sealed_shelter())
+        self.assertEqual(skill.verify_done(state), "")
+
+    def test_pickless_colored_terracotta_shelters_beyond_twelve(self):
+        for natural in (False, True):
+            with self.subTest(natural=natural):
+                blocks = {(x, y, z): "orange_terracotta"
+                          for x in range(-2, 17) for y in range(60, 64) for z in range(-2, 3)}
+                if natural:
+                    blocks.update({(15, y, z): "orange_terracotta" for y in (64, 65, 66) for z in (-1, 0, 1)})
+                else:
+                    blocks.update({(x, y, z): "dirt" for x in (14, 15, 16) for y in (61, 62, 63) for z in (-1, 0, 1)})
+                w = _ShelterGridWorld(blocks=blocks, tod_seq=[18000] * 20 + [23600])
+                ex, state = w.session()
+                skill = NightShelter(poll_interval_s=0.0)
+                steps = drive(skill, ex, state)
+                self.assertEqual(steps[0]["op"], "move_to")
+                self.assertGreater(steps[0]["pos"][0], 13.0)
+                self.assertIn("shelter_wait", [step["op"] for step in steps])
+                if natural:
+                    self.assertFalse(any(op in ("dig", "place") for op, _ in w.calls))
+                    self.assertIsNone(state.get_sealed_shelter())
+                else:
+                    self.assertEqual({args["item"] for op, args in w.calls if op == "place"}, {"dirt"})
+                self.assertEqual(skill.verify_done(state), "")
+
+    def test_pickless_badlands_retries_at_same_stance_then_repositions_and_backs_off(self):
+        terrain = {(x, y, z): "terracotta"
+                   for x in range(-4, 5) for z in range(-4, 5) for y in range(60, 64)}
+        w = _ShelterGridWorld(blocks=terrain, tod_seq=[18000])
+        w.st["health"] = 13
+        ex, state = w.session()
+        now = time.monotonic()
+        with patch("mcagent.skills.night_shelter.time") as clock:
+            clock.monotonic.return_value = now
+            self._assert_badlands_site_backoff(w, ex, state, clock)
+
+    def _assert_badlands_site_backoff(self, w, ex, state, clock):
+        planner = RulePlanner(min_verified="offline", clock=clock.monotonic)
+        first = planner.choose(state).skill
+        self.assertIsInstance(first, NightShelter)
+        with self.assertRaises(NightShelterSiteBlocked) as failed:
+            drive(first, ex, state)
+        planner.record_environment_block(first, failed.exception, state)
+        self.assertEqual(w.calls, [])
+
+        self.assertNotIsInstance(planner.choose(state).skill, NightShelter)
+        clock.monotonic.return_value += 20
+        second = planner.choose(state).skill
+        self.assertIsInstance(second, NightShelter)
+        with self.assertRaisesRegex(Replan, "两次避险预检无解"):
+            drive(second, ex, state)
+        self.assertEqual([op for op, _ in w.calls], ["move_to"])
+        self.assertNotEqual(w.st["pos"], [0.5, 64.0, 0.5])
+        for _ in range(25):
+            self.assertNotIsInstance(planner.choose(state).skill, NightShelter)
+        clock.monotonic.return_value += 76
+        self.assertIsInstance(planner.choose(state).skill, NightShelter)
+
     def test_pickless_rock_skips_unsafe_sites_then_digs_soft_ground_ten_blocks_away(self):
         blocks = {(x, y, z): "stone" for x in range(-12, 14) for y in range(60, 64) for z in range(-2, 3)}
         for x in (-8, 6, 10, 11, 12, 13):
