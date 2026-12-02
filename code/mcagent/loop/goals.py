@@ -1153,6 +1153,7 @@ GOALS: tuple[GoalSpec, ...] = (
         stage="graduated",
         editable_files=_T2_OVERWORLD_EDITABLE,
         requires_landmarks=("savanna|badlands",),
+        biome_evidence_entities=("armadillo",),
     ),
     GoalSpec(
         id="walk_on_powder_snow_with_leather_boots",
@@ -2355,6 +2356,7 @@ def _landmark_req_satisfied(
     req: str, memo: Any, *, state: State | None = None,
     biome_evidence_entities: tuple[str, ...] = (), requires_biome_visit: bool = False,
 ) -> bool:
+    """For evidence-gated goals, do not fall back to navigation-only biome sightings."""
     alts = [a.strip().lower() for a in str(req).split("|") if a.strip()]
     if not alts:
         return True
@@ -2394,10 +2396,13 @@ def unmet_required_landmarks(goal: GoalSpec, memo: Any, *, state: State | None =
         return ()
     if memo is None:
         return tuple(goal.requires_landmarks)
-    return tuple(req for req in goal.requires_landmarks if not _landmark_req_satisfied(
+    unmet = tuple(req for req in goal.requires_landmarks if not _landmark_req_satisfied(
         req, memo, state=state, biome_evidence_entities=goal.biome_evidence_entities,
         requires_biome_visit=goal.requires_biome_visit,
     ))
+    if unmet and goal.id == "brush_armadillo" and any(_landmark_req_satisfied(req, memo) for req in unmet):
+        card_hit("C-341", "仅有群系到访或地标线索，拦下刷犰狳目标")
+    return unmet
 
 
 def chain_landmarks_satisfied(chain: Sequence[GoalSpec], memo: Any, *, state: State | None = None) -> bool:

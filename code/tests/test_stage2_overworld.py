@@ -1107,7 +1107,7 @@ class BiomePrepAndLandmarkTests(unittest.TestCase):
         st_empty = State()
         st_empty.set_status({"ready": True, "alive": True, "health": 20, "food": 20, "dimension": "overworld", "pos": [0.5, 64.0, 0.5]})
         st_empty.set_inventory({"items": []})
-        memo_for(st_empty).record_biome("savanna", pos=[20, 64, 0], dimension="overworld")
+        memo_for(st_empty).record_landmark("savanna", [20, 64, 0], meta={"entity": "armadillo"})
         memo_for(st_empty).record_landmark("powder_snow", [20, 64, 0], dimension="overworld")
         g_pair = (
             replace(GOAL_MAP["brush_armadillo"], stage="graduated"),

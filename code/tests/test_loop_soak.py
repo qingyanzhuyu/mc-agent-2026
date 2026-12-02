@@ -939,7 +939,7 @@ class PassiveLandmarkAndEnvironmentTests(unittest.TestCase):
         self.assertEqual(memo.landmarks("savanna"), [(4, 64, 0)])
         self.assertEqual([step.step_goal.id for step in rank_actionable_goals(state, goals)], ["brush_armadillo"])
 
-    def test_biome_observed_during_empty_scan_unlocks_armadillo_goal(self):
+    def test_biome_observed_during_empty_scan_needs_confirmed_visit_to_unlock_armadillo_goal(self):
         for biome in ("badlands", "wooded_badlands", "eroded_badlands",
                       "savanna", "savanna_plateau", "windswept_savanna"):
             with self.subTest(biome=biome):
@@ -949,7 +949,13 @@ class PassiveLandmarkAndEnvironmentTests(unittest.TestCase):
                 goals = (GOAL_MAP["brush_armadillo"],)
                 self.assertEqual(rank_actionable_goals(state, goals), [])
                 scan_blocks(ex, state)
-                self.assertEqual(memo_for(state).landmarks(biome), [(0, 64, 0)])
+                memo = memo_for(state)
+                self.assertEqual(memo.landmarks(biome), [(0, 64, 0)])
+                self.assertEqual(rank_actionable_goals(state, goals), [])
+
+                # The scan supplies a route hint only; two fresh observations confirm a visit.
+                memo.record_biome(biome, pos=[0, 64, 0], observed_at=1)
+                memo.record_biome(biome, pos=[16, 64, 0], observed_at=2)
                 self.assertEqual([step.step_goal.id for step in rank_actionable_goals(state, goals)],
                                  ["brush_armadillo"])
 

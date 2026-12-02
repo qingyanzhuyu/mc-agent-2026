@@ -253,7 +253,7 @@ class BiomeReconInfraTests(unittest.TestCase):
         self.assertIn("meadow", memo.biomes())
         self.assertTrue(memo.has_landmark("meadow"))
         self.assertTrue(goal_landmarks_satisfied(GOAL_MAP["play_jukebox_in_meadows"], memo))
-        self.assertTrue(goal_landmarks_satisfied(GOAL_MAP["brush_armadillo"], memo))
+        self.assertTrue(goal_landmarks_satisfied(GOAL_MAP["brush_armadillo"], memo, state=state))
         self.assertTrue(goal_landmarks_satisfied(GOAL_MAP["spyglass_at_parrot"], memo))
         self.assertTrue(goal_landmarks_satisfied(GOAL_MAP["trade"], memo))
 

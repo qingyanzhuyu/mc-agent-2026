@@ -39,6 +39,25 @@ class GoalLandmarkGatingTests(unittest.TestCase):
             with self.subTest(goal=goal.id):
                 self.assertEqual(goal_landmarks_satisfied(goal, self.memo, state=self.state), eligible)
 
+    def test_brush_armadillo_stays_out_of_planners_with_only_a_visited_badlands_record(self):
+        goal = GOAL_MAP["brush_armadillo"]
+        self.state.set_inventory({"items": [
+            {"name": "stone_pickaxe", "count": 1, "slot": 0},
+            {"name": "brush", "count": 1, "slot": 1},
+        ]})
+        self.memo.record_biome("badlands")
+        self.memo.record_biome("forest", pos=[0, 64, 0], observed_at=1)
+        self.memo.record_biome("forest", pos=[16, 64, 0], observed_at=2)
+
+        self.assertFalse(goal_landmarks_satisfied(goal, self.memo))
+        self.assertEqual(rank_actionable_goals(self.state, (goal,)), [])
+        self.assertEqual(collect_objective_candidates(self.state, ledger=(goal,)), ([], []))
+
+        # A single biome anchor plus an unrelated nearby animal is still insufficient.
+        self.memo.record_biome("badlands", pos=[1, 64, 0], observed_at=3)
+        self.memo.record_landmark("wolf", [2, 64, 0], meta={"entity": "wolf"})
+        self.assertFalse(goal_landmarks_satisfied(goal, self.memo, state=self.state))
+
     def test_single_chunk_15_tick_visit_does_not_enter_either_planner(self):
         for tick in range(15):
             self.memo.record_biome("badlands", pos=[1, 64, 0], observed_at=tick / 20)
