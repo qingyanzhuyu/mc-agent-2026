@@ -782,7 +782,7 @@ class GatherFoodTests(unittest.TestCase):
         self.assertEqual(state.count("beef"), 2)
         self.assertEqual([req["entity_id"] for op, req in world.calls if op == "attack"], [2])
 
-    def test_two_low_displacement_failures_allow_only_one_stride_and_chunk_wakeup(self):
+    def test_two_low_displacement_failures_allow_only_one_short_recovery_stride(self):
         class StuckWorld(FoodWorld):
             def move_to(self, x=None, z=None, **kw):
                 dest = kw["pos"]
@@ -803,7 +803,7 @@ class GatherFoodTests(unittest.TestCase):
         with self.assertRaises(EnvBlocked) as blocked:
             drive(skill, ex, state)
         self.assertEqual([req["pos"][0] for op, req in world.calls if op == "move_to"], [15.5, 18.5, 4.5])
-        self.assertEqual(blocked.exception.wake_on, "chunk_moved")
+        self.assertEqual(blocked.exception.wake_on, "food_source_moved")
         planner = RulePlanner()
         planner.record_environment_block(skill, blocked.exception, state)
         state.set_status({**state.snapshot(), "pos": [6.5, 64, 0.5]})
@@ -813,6 +813,9 @@ class GatherFoodTests(unittest.TestCase):
         planner.refresh_environment_blocks(state)
         self.assertIsNotNone(planner.environment_block(skill.goal))
         state.set_status({**state.snapshot(), "pos": [32.5, 64, 0.5]})
+        planner.refresh_environment_blocks(state)
+        self.assertIsNotNone(planner.environment_block(skill.goal))
+        state.set_status({**state.snapshot(), "pos": [56.5, 64, 0.5]})
         planner.refresh_environment_blocks(state)
         self.assertIsNone(planner.environment_block(skill.goal))
 
@@ -853,6 +856,7 @@ class GatherFoodTests(unittest.TestCase):
 
         world = SlowWorld(blocks={(24, 63, 0): "grass_block"},
                           entities=[_animal("cow", 1, (8.5, 64, 0.5)), _animal("cow", 2, (62.5, 64, 0.5))])
+        world.st["food"] = 17
         ex, state = world.session()
         with (patch("mcagent.skills.survival_food.monotonic", side_effect=lambda: elapsed),
               patch("mcagent.skills.food_forage.monotonic", side_effect=lambda: elapsed),

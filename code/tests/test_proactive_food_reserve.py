@@ -96,11 +96,97 @@ class TestProactiveFoodReserve(unittest.TestCase):
             blocks={(24, 63, 0): "grass_block", (24, 64, 0): "air", (24, 65, 0): "air"},
             entities=[{"id": 202, "type": "animal", "name": "cow", "pos": [58.5, 64.0, 0.5], "health": 10, "alive": True}],
         )
+        w.st["food"] = 17
         ex, st = w.session()
         skill = make("gather_food", {"target_restore": 8, "cook": False})
         drive(skill, ex, st)
         self.assertGreaterEqual(inventory_food_restore(st), 8)
         self.assertTrue(any(m[0] >= 20.0 for m in w.moves), f"expected outward forage stride, got {w.moves}")
+
+    def test_preventive_gather_scans_locally_without_walking_to_new_clearing(self):
+        world = _ForageFoodWorld(items={"stone_sword": 1}, blocks={(24, 63, 0): "grass_block"})
+        world.st.update(food=18, health=18)
+        ex, state = world.session()
+
+        with self.assertRaises(EnvBlocked) as blocked:
+            drive(make("gather_food", {"cook": False}), ex, state)
+
+        self.assertEqual(blocked.exception.missing_predicate, "food_source")
+        self.assertIn(48, world.entity_radii)
+        self.assertFalse(world.moves)
+
+    def test_recent_food_source_failure_skips_stride_even_when_hurt_after_relocation(self):
+        world = _ForageFoodWorld(
+            items={"stone_sword": 1},
+            blocks={(72, 63, 0): "grass_block"},
+            entities=[{"id": 203, "type": "animal", "name": "cow", "pos": [106.5, 64.0, 0.5], "alive": True}],
+        )
+        ex, state = world.session()
+        args = {"target_restore": 8, "cook": False}
+        now = 100.0
+        with (
+            patch("mcagent.skills.survival_food.monotonic", lambda: now),
+            patch("mcagent.skills.food_forage.monotonic", lambda: now),
+        ):
+            with self.assertRaises(EnvBlocked):
+                drive(make("gather_food", args), ex, state)
+
+            world.st.update(pos=[48.5, 64.0, 0.5], health=17)
+            world.entity_radii.clear()
+            now = 219.0
+            with self.assertRaises(EnvBlocked) as blocked:
+                drive(make("gather_food", args), ex, state)
+            self.assertEqual(blocked.exception.missing_predicate, "food_source")
+            self.assertIn(48, world.entity_radii)
+            self.assertFalse(world.moves)
+
+            now = 339.0
+            drive(make("gather_food", args), ex, state)
+            self.assertGreaterEqual(inventory_food_restore(state), 8)
+
+    def test_food_source_block_wakes_at_48_blocks_not_at_chunk_boundaries(self):
+        world = _ForageFoodWorld(pos=(15.5, 64.0, 15.5), items={"stone_sword": 1})
+        ex, state = world.session()
+        planner = CampaignPlanner(mode="focus", focus_skill="gather_food")
+        planner.rules.completed_advancements.add("minecraft:story/smelt_iron")
+        skill = planner.select(state, []).skill
+        with self.assertRaises(EnvBlocked) as blocked:
+            drive(skill, ex, state)
+        planner.record_environment_block(skill, blocked.exception, state)
+
+        for x, z in ((16.5, 15.5), (32.5, 15.5), (48.5, 48.5), (63.499, 15.5)):
+            with self.subTest(x=x, z=z):
+                state.set_status({**state.snapshot(), "pos": [x, 64.0, z]})
+                self.assertIsNone(planner.select(state, []).skill)
+                self.assertIsNone(planner.rules.choose_proactive_survival(state))
+
+        state.set_status({**state.snapshot(), "pos": [63.5, 64.0, 15.5]})
+        self.assertEqual(planner.select(state, []).skill.name, "gather_food")
+        self.assertEqual(planner.rules.choose_proactive_survival(state).skill.name, "gather_food")
+
+    def test_food_source_block_allows_cooking_without_losing_hunt_block(self):
+        world = _ForageFoodWorld(items={"stone_sword": 1}, blocks={(0, 63, 0): "stone"})
+        ex, state = world.session()
+        planner = RulePlanner(min_verified="offline")
+        planner.completed_advancements.add("minecraft:story/smelt_iron")
+        hunt = planner.choose_proactive_survival(state).skill
+        with self.assertRaises(EnvBlocked) as no_food:
+            drive(hunt, ex, state)
+        planner.record_environment_block(hunt, no_food.exception, state)
+
+        world.items.update(beef=4, coal=1, furnace=1)
+        state.set_inventory(world.inventory())
+        cook = planner.choose_proactive_survival(state).skill
+        self.assertFalse(cook.args["hunt"])
+        with self.assertRaises(EnvBlocked) as no_furnace:
+            drive(cook, ex, state)
+        planner.record_environment_block(cook, no_furnace.exception, state)
+        self.assertIsNone(planner.choose_proactive_survival(state))
+
+        state.set_status({**state.snapshot(), "pos": [24.5, 64.0, 0.5]})
+        planner.refresh_environment_blocks(state)
+        self.assertFalse(planner.choose_proactive_survival(state).skill.args["hunt"])
+        self.assertEqual(planner.environment_block(hunt.goal).missing_predicate, "food_source")
 
     def test_policy_proactive_food_floor_14_and_single_raw_meat_cooking(self):
         rp = RulePlanner(min_verified="offline")

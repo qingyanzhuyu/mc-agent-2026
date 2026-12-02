@@ -48,6 +48,7 @@ class TestStaticHunting(unittest.TestCase):
 
     def test_does_not_chase_again_after_scanning_from_new_clearing(self):
         world = MovingCowWorld([10.5, 64, 0.5], [15.5, 64, 0.5])
+        world.st["food"] = 17
         ex, state = world.session()
         with self.assertRaises(EnvBlocked):
             drive(make("gather_food", {"target_restore": 4, "cook": False}), ex, state)

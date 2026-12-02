@@ -51,6 +51,7 @@ from ..skills.survival_farm import wheat_seed_search_ready
 from ..skills.survival_food import (
     COOK_ONLY_COOLDOWN_KEY,
     FOOD_RESERVE_LOW_WATER,
+    FOOD_SOURCE_SCAN_RADIUS,
     TWO_DAY_FOOD_RESTORE,
     cooked_food_count,
     cooked_food_restore,
@@ -479,6 +480,9 @@ class _EnvironmentFailure:
     def observe(cls, error: EnvBlocked, state: State, status: dict, *, now: float) -> _EnvironmentFailure:
         if error.wake_on == "cooldown":
             return cls(error, False, None, now + error.retry_after_s)
+        if error.wake_on == "food_source_moved":
+            # 只记最后一次补粮失败的位置，不继承通用区块黑名单。
+            return cls(error, False, _environment_position(status), state.world_scope())
         predicate = error.missing_predicate
         if predicate == "mine_exit_pickaxe":
             # The recovery wait owns its wake evidence, not a stance or a chunk.
@@ -588,6 +592,20 @@ class _EnvironmentBlock:
         wake_on = error.wake_on
         if wake_on == "cooldown":
             return None if self.clock() >= previous else failure
+        if wake_on == "food_source_moved":
+            if current is None:
+                return failure
+            if failure.position is None:
+                return replace(failure, position=current, observation=state.world_scope())
+            if state.world_scope() != previous:
+                return None
+            cell, x, z = current
+            origin_cell, origin_x, origin_z = failure.position
+            if math.hypot(x - origin_x, z - origin_z) >= FOOD_SOURCE_SCAN_RADIUS:
+                return None
+            if cell != origin_cell and not read_only:
+                card_hit("C-115", "已跨区块但距补粮失败点不足 48 格，保持挂起")
+            return failure
         if wake_on in OBSERVATION_WAKES:
             if previous.is_ready(state, status):
                 if not read_only:
@@ -1322,7 +1340,7 @@ class RulePlanner:
         if cls is None:
             return None
         bound, errors = bind_args(cls, args)
-        return None if errors else self.environment_block(cls.failure_scope(cls.goal.format(**bound), state))
+        return None if errors else self.environment_block(cls(**bound).cooldown_key(state))
 
     def blocked_targets(self, state: State, target_goals: Any, *, refresh: bool = True) -> dict[str, EnvBlocked]:
         if refresh:
@@ -1386,7 +1404,7 @@ class RulePlanner:
         if cls is None or not skill_choice.meets_verification(cls, self.min_verified) or cls.blocked(state):
             return None
         inst = cls(**(args or {}))
-        if (self.environment_block(cls.failure_scope(inst.goal, state)) or inst.is_cooling(state) or not inst.can_start(state)
+        if (self.environment_block(inst.cooldown_key(state)) or inst.is_cooling(state) or not inst.can_start(state)
                 or not self._materials_ready(inst, state)):
             return None
         if isinstance(inst, NightShelter):
@@ -1417,7 +1435,7 @@ class RulePlanner:
         if arg_errs:
             return None, f"技能 {name} 参数非法（{' | '.join(arg_errs)}）", None
         inst = cls(**bound)
-        env_blk = self.environment_block(cls.failure_scope(inst.goal, state))
+        env_blk = self.environment_block(inst.cooldown_key(state))
         if env_blk is not None:
             return None, f"技能目标 {inst.goal} 被环境挂起（{env_blk}）", None
         if not inst.can_start(state):
@@ -2561,7 +2579,7 @@ class RulePlanner:
                 targets = self.target_goal or tuple(g.id for g in self.active_goals)
                 for gid, block in self.blocked_targets(state, targets, refresh=False).items():
                     if block.wake_on in ("chunk_moved", "cell_or_inventory_changed", "pit_exit_or_inventory_changed",
-                                         "wheat_seed_search_ready"):
+                                         "wheat_seed_search_ready", "food_source_moved"):
                         env_goal_id = gid
                         explore_reason = f"目标 {gid} 因环境挂起（{block.missing_predicate}）"
                         break
@@ -2891,7 +2909,7 @@ class CampaignPlanner:
         if cls is not None and not skill_choice.meets_verification(cls, self.min_verified):
             return PlanDecision(None, "idle", f"focus 技能 {self.focus_skill} 需要 verified={self.min_verified}，当前为 {cls.verified}")
         skill = make(self.focus_skill, self.focus_args, registry=self.registry)
-        if (environment := self.rules.environment_block(type(skill).failure_scope(skill.goal, state))) is not None:
+        if (environment := self.rules.environment_block(skill.cooldown_key(state))) is not None:
             return PlanDecision(None, "idle", f"focus 技能环境挂起: {environment}")
         if reason := type(skill).blocked(state):
             return PlanDecision(None, "idle", f"focus 技能前置未满足: {reason}")

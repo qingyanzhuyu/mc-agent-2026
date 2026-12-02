@@ -457,7 +457,7 @@ def poll_async_scheduler(orch: "StrategyOrchestrator", state: State, now: float)
             rejected = chosen_skill is None
         # 注册表过滤的是类模板（如 craft:{item}）；采纳前还要检查实参绑定后的目标。
         if chosen_skill is not None and p.rules.environment_block(
-            type(chosen_skill).failure_scope(chosen_skill.goal, state)
+            chosen_skill.cooldown_key(state)
         ):
             errs.append(f"{chosen_skill.goal} 环境条件尚未变化")
             chosen_skill = None
@@ -537,7 +537,7 @@ def select_legacy_skill_llm(planner: "CampaignPlanner", state: State, recent_fai
         used = max(1, used)
     if chosen is not None:
         planner.rules.refresh_environment_blocks(state)
-    if chosen is not None and planner.rules.environment_block(type(chosen).failure_scope(chosen.goal, state)):
+    if chosen is not None and planner.rules.environment_block(chosen.cooldown_key(state)):
         errors.append(f"{chosen.goal} 环境条件尚未变化")
         chosen = None
     if chosen is not None and not planner.rules._materials_ready(chosen, state):

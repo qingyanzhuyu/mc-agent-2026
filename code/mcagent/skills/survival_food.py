@@ -5,10 +5,11 @@ import math
 import time
 from time import monotonic
 from typing import Iterator, Optional
+from weakref import WeakKeyDictionary
 
 from ..cardhit import card_hit
 from ..client import ApiError
-from ..runtime import EnvBlocked, Replan
+from ..runtime import EnvBlocked, Replan, State
 from .base import Param, Skill, failure, rec
 from .combat_control import (
     check_interrupted, check_preempted, control_available, control_chase_and_strike,
@@ -84,7 +85,9 @@ _HUNT_MAX_HOPS = 2
 _HUNT_REACQUIRE_DIST = 3.5
 _HUNT_MELEE_RANGE = 3.2  # /attack 的站桩近战距离。
 _HUNT_CONTROL_RANGE = 10.0
-_HUNT_SCAN_RADIUS = 48
+FOOD_SOURCE_SCAN_RADIUS = 48
+_FOOD_SOURCE_STRIDE_BACKOFF_S = 120.0
+_FOOD_SOURCE_FAILURES: WeakKeyDictionary[State, tuple[tuple[str, int, int], float]] = WeakKeyDictionary()
 _HUNT_NEAR_RADIUS = 28
 _HUNT_FAR_MOVE_DISTANCE = 24
 _HUNT_STALL_DRIFT = 1.5
@@ -324,7 +327,8 @@ class GatherFood(Skill):
         self._lease_pickup_failure = ""
         self._lease_unreachable = False
 
-    def _fail_key(self) -> str:
+    @property
+    def attempted_scope(self) -> str:
         return self.goal if self.args["hunt"] else COOK_ONLY_COOLDOWN_KEY
 
     def _current_restore(self, state) -> int:
@@ -535,7 +539,7 @@ class GatherFood(Skill):
     def _observe_prey(ex, st, eid: int) -> tuple[Optional[dict], bool]:
         """Re-observe the same animal and check threats near either end of the chase."""
         try:
-            entities = ex.client.get_entities(radius=_HUNT_SCAN_RADIUS).get("entities") or []
+            entities = ex.client.get_entities(radius=FOOD_SOURCE_SCAN_RADIUS).get("entities") or []
         except ApiError as exc:
             if exc.code == "not_ready":
                 raise Replan("世界实体加载尚未就绪（not_ready），暂无法复查猎物") from exc
@@ -628,7 +632,7 @@ class GatherFood(Skill):
                               remaining_s=max(0, deadline - monotonic()))
                     validate(state.snapshot())
                     chase = yield from control_chase_and_strike(
-                        ex, state, eid, target_name=bare(fresh["name"]), radius=_HUNT_SCAN_RADIUS,
+                        ex, state, eid, target_name=bare(fresh["name"]), radius=FOOD_SOURCE_SCAN_RADIUS,
                         abort_on_hostile=True, max_chase_dist=_HUNT_CONTROL_RANGE, deadline=deadline,
                         fallback=False, allow_snapshot=False, allow_sidestep=not sidestep_used,
                     )
@@ -726,7 +730,7 @@ class GatherFood(Skill):
         if len(attempted) - hunted >= MAX_HUNT_ATTEMPTS or monotonic() >= deadline:
             return hunted, False
         try:
-            entities = ex.client.get_entities(radius=_HUNT_SCAN_RADIUS).get("entities") or []
+            entities = ex.client.get_entities(radius=FOOD_SOURCE_SCAN_RADIUS).get("entities") or []
         except ApiError as exc:
             if exc.code == "not_ready":
                 raise Replan("世界实体加载尚未就绪（not_ready），请稍后再试") from exc
@@ -899,13 +903,28 @@ class GatherFood(Skill):
                         yield from self._cook_food(ex, state, deadline)
                 if self._made_progress(state) or self._current_restore(state) >= target_restore:
                     return
-                if attempt == 1 or not (yield from forage_surface_stride(ex, state, deadline=deadline, recovery=stuck)):
+                if attempt == 1:
+                    break
+                if not stuck:
+                    st = state.snapshot()
+                    if float(st.get("food", 20)) >= 18 and float(st.get("health", 20)) >= 18:
+                        card_hit("C-115", "饱食和健康均至少 18，仅就地补粮，不远走")
+                        break
+                    last_failure = _FOOD_SOURCE_FAILURES.get(state)
+                    if (last_failure is not None and last_failure[0] == state.world_scope()
+                            and monotonic() - last_failure[1] < _FOOD_SOURCE_STRIDE_BACKOFF_S):
+                        card_hit("C-115", "近 120 秒已报食物源缺失，仅就地搜索")
+                        break
+                # 卡住时只尝试短距脱困，不属于长距离外迁。
+                if not (yield from forage_surface_stride(ex, state, deadline=deadline, recovery=stuck)):
                     break
             reason = ("连续两次追击失败且水平位移不足 1.5 格，未能继续补粮" if stuck else
                       "补粮已到 20 秒上限" if monotonic() >= deadline else
                       "附近未找到可获取的被动动物、干草块、甜浆果、掉落食物或可烹煮海带")
+            _FOOD_SOURCE_FAILURES[state] = state.world_scope(), monotonic()
             raise EnvBlocked(reason, missing_predicate="food_source",
-                             searched_volume="半径 48 格动物、24 格静态食物、5 格海带", wake_on="chunk_moved")
+                             searched_volume=f"半径 {FOOD_SOURCE_SCAN_RADIUS} 格动物、24 格静态食物、5 格海带",
+                             wake_on="food_source_moved")
 
     def verify_done(self, state, before_counts=None) -> str:
         if (self.args["hunt"] or not self.args["cook"]) and self._current_restore(state) >= self.args["target_restore"]:

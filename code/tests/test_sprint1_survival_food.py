@@ -645,7 +645,7 @@ class TestHostileAvoidance(unittest.TestCase):
             drive(skill, ex, state)
 
         self.assertEqual(ctx.exception.missing_predicate, "food_source")
-        self.assertEqual(ctx.exception.wake_on, "chunk_moved")
+        self.assertEqual(ctx.exception.wake_on, "food_source_moved")
         self.assertEqual([op for op, _ in world.calls if op == "attack"], [])
 
 
@@ -1012,7 +1012,7 @@ class TestBarrenWorld(unittest.TestCase):
             drive(skill, ex, state)
 
         self.assertEqual(ctx.exception.missing_predicate, "food_source")
-        self.assertEqual(ctx.exception.wake_on, "chunk_moved")
+        self.assertEqual(ctx.exception.wake_on, "food_source_moved")
 
 
 class TestStepContractAndAbort(unittest.TestCase):
