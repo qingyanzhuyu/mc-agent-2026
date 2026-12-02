@@ -12,7 +12,7 @@ from weakref import WeakKeyDictionary
 
 from mcagent.cardhit import card_hit
 
-from ..client import ApiError, _is_falling_block
+from ..client import ApiError
 from ..runtime import EnvBlocked, Replan, has_equipped_armor
 from .base import Param, Skill, _COOLDOWN, failure, rec
 from .batch_dig import FAST_DIG_REACH
@@ -29,7 +29,7 @@ from .items import (
     AIR, NAV_FAIL_CODES, PASSABLE_COVER, PICKAXE_ORDER, PLACEABLE_BLOCKS, STONE_OR_BETTER_PICKS,
     bare, best_pickaxe, block_name,
 )
-from .mine_return import record_mine_trail, recorded_mine_waypoints
+from .mine_return import record_mine_trail
 from .mine_shaft import (
     branch_mine_level, column_has_water, column_touches_natural_cave, navigate_to_shaft, plug_or_detour_water,
     shaft_waypoints,
@@ -63,13 +63,6 @@ if TYPE_CHECKING:
 _IRON_VEIN_ORES = ("iron_ore", "deepslate_iron_ore")
 IRON_ORES = (*_IRON_VEIN_ORES, "raw_iron_block")
 WOODS = ("oak", "birch", "spruce", "jungle", "acacia", "dark_oak", "cherry", "mangrove", "pale_oak")
-_FURNACE_SUPPORTS = SOLID_SUPPORT | frozenset(f"{wood}_planks" for wood in WOODS)
-_FURNACE_AIR = AIR - {"void_air"}
-_FURNACE_COVER = _FURNACE_AIR | PASSABLE_COVER
-_FURNACE_DIAGONALS = ((1, 1), (1, -1), (-1, 1), (-1, -1))
-_FURNACE_OPEN_CELLS = ((0, CARDINALS), (1, CARDINALS), (-1, CARDINALS), (0, _FURNACE_DIAGONALS))
-_FURNACE_SITE_PASSES = 3  # Initial stance plus at most two retreat/reselection passes.
-_RECESS_CUTS = _FURNACE_AIR | SOLID_SUPPORT
 _BLAST_INPUTS = frozenset({
     "raw_iron", "iron_ore", "deepslate_iron_ore",
     "raw_gold", "gold_ore", "deepslate_gold_ore", "nether_gold_ore",
@@ -535,200 +528,6 @@ def _furnace_stance(ex: "Executor", state: "State", dimension: str) -> dict:
             or status.get("ready") is False or status.get("alive") is False):
         raise Replan("接近熔炉期间世界状态已变化，需重新观察")
     return status
-
-
-def _dry_furnace_air(block: dict) -> bool:
-    return bare(block.get("name")) in _FURNACE_AIR and not matches_fluid(block)
-
-
-def _dry_furnace_support(block: dict, supports: Collection[str] = _FURNACE_SUPPORTS) -> bool:
-    return bare(block.get("name")) in supports and not matches_fluid(block)
-
-
-def _dry_furnace_stance(st: dict) -> bool:
-    return st.get("on_ground") is True and not any(
-        st.get(key) for key in ("in_water", "submerged", "in_lava", "in_vehicle", "on_fire")
-    )
-
-
-def _safe_furnace_relocation(st: dict) -> bool:
-    hostile = st.get("nearest_hostile") or {}
-    distance = hostile.get("dist")
-    return _dry_furnace_stance(st) and (not hostile or (isinstance(distance, (int, float)) and distance > 6))
-
-
-def _prepare_furnace_spot(
-    ex: "Executor", state: "State", st: dict, keep_clear: set[tuple[int, int]], *, force: bool,
-) -> Generator[dict, None, tuple[Cell | None, dict | None]]:
-    """Return a prepared cell, or a fresh dry stance from which to restart selection."""
-    x, y, z = origin = block_cell(st["pos"])
-    dim = _station_dimension(st)
-    scope = state.world_scope()
-    vc = voxel_cache_for(state)
-    blocks: dict[Cell, dict] = {}
-
-    def checked_stance() -> dict:
-        fresh = _furnace_stance(ex, state, dim)
-        if state.world_scope() != scope:
-            raise Replan("准备熔炉落点期间世界状态已变化，需重新选址")
-        return fresh
-
-    for dy, directions in _FURNACE_OPEN_CELLS:
-        py = y + dy
-        supports = SOLID_SUPPORT if dy == -1 else _FURNACE_SUPPORTS
-        targets = [(x + dx, py, z + dz) for dx, dz in directions if (x + dx, z + dz) not in keep_clear]
-        blocks.update(vc.get_blocks_batch(
-            ex.client, [(bx, py + k, bz) for bx, _, bz in targets for k in (-1, 0, 1)
-                        if (bx, py + k, bz) not in blocks],
-            dimension=dim, require_snapshot=True, force=force,
-        ))
-        for pos in targets:
-            bx, _, bz = pos
-            floor, head = (bx, py - 1, bz), (bx, py + 1, bz)
-            if (overlaps_player_aabb(st["pos"], pos) or not _dry_furnace_support(blocks[floor], supports)
-                    or not _dry_furnace_air(blocks[head])):
-                continue
-            block = blocks[pos]
-            air = _dry_furnace_air(block)
-            if not air and (dy == -1 or matches_fluid(block) or not is_placement_space(block)):
-                continue
-            if not can_reach_block(ex, st, pos, reach=STATION_EYE_REACH,
-                                   passable=_FURNACE_AIR if air else _FURNACE_COVER,
-                                   reject_waterlogged=True, cache=blocks):
-                continue
-            if not air:
-                yield from clear_placement_cover(ex, state, pos, st)
-                st = checked_stance()
-                if block_cell(st["pos"]) != origin:
-                    raise Replan("清理熔炉落点期间站位已变化，需重新选址")
-                blocks = vc.get_blocks_batch(ex.client, (floor, pos, head), dimension=dim, force=True)
-                if (overlaps_player_aabb(st["pos"], pos) or not _dry_furnace_support(blocks[floor], supports)
-                        or not all(_dry_furnace_air(blocks[c]) for c in (pos, head))
-                        or not can_reach_block(ex, st, pos, reach=STATION_EYE_REACH,
-                                               reject_waterlogged=True, cache=blocks)):
-                    return None, None
-            if dy == -1:
-                card_hit("C-246", "选中原地可达下阶熔炉位")
-            elif directions is _FURNACE_DIAGONALS:
-                card_hit("C-246", "选中原地可达斜邻熔炉位")
-            return pos, None
-
-    if not _dry_furnace_stance(st) or best_pickaxe(state) not in STONE_OR_BETTER_PICKS:
-        return None, None
-    for dx, dz in CARDINALS:
-        bx, bz = x + dx, z + dz
-        pos, head = (bx, y, bz), (bx, y + 1, bz)
-        floor, roof = (bx, y - 1, bz), (bx, y + 2, bz)
-        if ((bx, bz) in keep_clear or overlaps_player_aabb(st["pos"], pos)
-                or overlaps_player_aabb(st["pos"], head) or not _dry_furnace_support(blocks[floor], SOLID_SUPPORT)
-                or any(bare(blocks[c].get("name")) not in _RECESS_CUTS for c in (pos, head))
-                or all(_dry_furnace_air(blocks[c]) for c in (pos, head))):
-            continue
-        envelope = (floor, pos, head, roof,
-                    *((bx + ox, by, bz + oz) for by in (y, y + 1) for ox, oz in CARDINALS))
-
-        def safe_recess(snapshot: dict[Cell, dict]) -> bool:
-            # The uncut roof need not bear weight, but must not release liquid or falling blocks.
-            return (_dry_furnace_support(snapshot[floor], SOLID_SUPPORT)
-                    and all(bare(b.get("name")) not in ("", "unknown", "void_air")
-                            and not matches_fluid(b) and not _is_falling_block(bare(b.get("name")))
-                            for b in snapshot.values())
-                    and all(_dry_furnace_air(snapshot[c])
-                            or (bare(snapshot[c].get("name")) in SOLID_SUPPORT
-                                and snapshot[c].get("diggable") is not False) for c in (pos, head)))
-
-        snapshots = vc.get_blocks_batch(ex.client, envelope, dimension=dim, force=True)
-        if not safe_recess(snapshots):
-            continue
-        for cut in (head, pos):
-            if _dry_furnace_air(snapshots[cut]):
-                continue
-            equipped = False
-            for step in prepare_mining_pick(ex, state):
-                yield step
-                equipped = True
-            if equipped:
-                st = checked_stance()
-                snapshots = vc.get_blocks_batch(ex.client, envelope, dimension=dim, force=True)
-                if (block_cell(st["pos"]) != origin or not _dry_furnace_stance(st) or not safe_recess(snapshots)
-                        or any(overlaps_player_aabb(st["pos"], c) for c in (pos, head))
-                        or (cut == pos and not _dry_furnace_air(snapshots[head]))):
-                    raise Replan("准备熔炉壁龛时站位或净空已变化")
-                if _dry_furnace_air(snapshots[cut]):
-                    continue
-            if not can_reach_block(ex, st, cut, reach=DIG_EYE_REACH,
-                                   reject_waterlogged=True, cache=snapshots):
-                break
-            target = list(cut)
-            card_hit("C-246", "原地清理熔炉壁龛，不追拾掉落物")
-            dug = ex.dig(target, collect=False, stop_on=("hurt", "death"))
-            yield rec("dig", dug, pos=target)
-            if dug.get("interrupted_by") or dug.get("dimension_changed"):
-                raise Replan("熔炉壁龛开挖被打断")
-            st = checked_stance()
-            if block_cell(st["pos"]) != origin:
-                if not _safe_furnace_relocation(st) or not dry_footing(ex, block_cell(st["pos"]), _FURNACE_SUPPORTS):
-                    raise Replan("熔炉壁龛开挖后站位变化，未确认安全落地")
-                keep_clear.add((bx, bz))  # Never finish or place in the abandoned recess.
-                return None, st
-            snapshots = vc.get_blocks_batch(ex.client, envelope, dimension=dim, force=True)
-            if (not _dry_furnace_stance(st) or not safe_recess(snapshots)
-                    or not _dry_furnace_air(snapshots[cut]) or not _dry_furnace_air(snapshots[head])
-                    or any(overlaps_player_aabb(st["pos"], c) for c in (pos, head))):
-                raise Replan("熔炉壁龛开挖后未确认净空和干燥承重")
-        else:
-            if can_reach_block(ex, st, pos, reach=STATION_EYE_REACH, reject_waterlogged=True, cache=snapshots):
-                return pos, None
-    return None, None
-
-
-def _furnace_retreat_step(
-    ex: "Executor", state: "State", origin: Cell, dim: str, previous: Cell | None,
-    visited: set[tuple[int, int]],
-) -> Generator[dict, None, dict | None]:
-    scope = state.world_scope()
-    st = _furnace_stance(ex, state, dim)
-    if state.world_scope() != scope or block_cell(st["pos"]) != origin or not _safe_furnace_relocation(st):
-        return None
-    x, y, z = origin
-    options = [previous] if previous is not None else []
-    options.extend((x + dx, y, z + dz) for dx, dz in CARDINALS)
-    cells = [c for c in dict.fromkeys(options) if (c[0], c[2]) not in visited]
-    if not cells:
-        return None
-    floor, takeoff = (x, y - 1, z), (x, y + 2, z)
-    blocks = voxel_cache_for(state).get_blocks_batch(
-        ex.client, (floor, takeoff, *((bx, by + k, bz) for bx, by, bz in cells for k in (-1, 0, 1))),
-        dimension=dim, force=True,
-    )
-    if not _dry_furnace_support(blocks[floor]):
-        return None
-    dest = next(((bx, by, bz) for bx, by, bz in cells
-                 if (by == y or _dry_furnace_air(blocks[takeoff]))
-                 and _dry_furnace_support(blocks[(bx, by - 1, bz)])
-                 and all(_dry_furnace_air(blocks[(bx, by + k, bz)]) for k in (0, 1))), None)
-    if dest is None:
-        return None
-    bx, by, bz = dest
-    pos = [bx + 0.5, by, bz + 0.5]
-    try:
-        moved = ex.move_to(pos=pos, rng=0, timeout=4.0, retries=0)
-    except Replan as exc:
-        code, extra = failure(exc)
-        if (code not in (*NAV_FAIL_CODES, "timeout", "read_timeout") or _is_ore_preemption(exc, code)
-                or extra.get("dimension_changed") or extra.get("cause") in ("hurt", "death", "server_changed")):
-            raise
-        yield rec("move_to", pos=pos, reason="furnace_retreat", error_code=code)
-        return None
-    yield rec("move_to", moved, pos=pos, reason="furnace_retreat")
-    after = _furnace_stance(ex, state, dim)
-    if moved.get("interrupted_by") or moved.get("dimension_changed") or state.world_scope() != scope:
-        raise Replan("熔炉选址回退被打断或世界状态已变化")
-    if (not _safe_furnace_relocation(after) or block_cell(after["pos"]) != dest
-            or not dry_footing(ex, dest, _FURNACE_SUPPORTS)):
-        return None
-    card_hit("C-246", "安全回退一步后重选熔炉位")
-    return after
 
 
 def _approach_furnace(
@@ -2176,57 +1975,80 @@ class SmeltIron(Skill):
                 searched_volume="半径 16 格内最多 8 个暴露炉位、半径 32 格内的工作站台账及背包",
                 wake_on="cell_or_inventory_changed",
             )
-        st = _furnace_stance(ex, state, dim)
-        shaft = memo.get_mine_shaft(dimension=dim) or {}
-        camp = memo.get_camp(dimension=dim) or {}
-        keep_clear: set[tuple[int, int]] = {
-            (x, z) for entry in (shaft.get("entry"), shaft.get("lowest_pos"), camp.get("mine_entry"))
-            if entry is not None for x, _, z in (block_cell(entry),)
-        }
-        previous_on_trail: dict[Cell, Cell] = {}
-        for trail in recorded_mine_waypoints(state):
-            previous = None
-            for waypoint in trail:
-                x, y, z = cell = block_cell(waypoint)
-                keep_clear.add((x, z))
-                if previous is not None:
-                    px, py, pz = previous
-                    if abs(px - x) + abs(pz - z) == 1 and py - y in (0, 1):
-                        previous_on_trail[cell] = previous
-                previous = cell
-
-        visited: set[tuple[int, int]] = set()
-        reselected = False
-        for attempt in range(_FURNACE_SITE_PASSES):
-            x, _, z = origin = block_cell(st["pos"])
-            visited.add((x, z))
-            keep_clear.add((x, z))
-            cell, displaced = yield from _prepare_furnace_spot(ex, state, st, keep_clear, force=attempt > 0)
-            if cell is not None:
-                pos = list(cell)
+        st = state.refresh_status(ex.client, max_age_s=0)
+        dim = str(st.get("dimension") or dim)
+        cur = st.get("pos") or state.pos
+        x, y, z = map(math.floor, cur)
+        valid_supports = SOLID_SUPPORT | {f"{w}_planks" for w in WOODS}
+        # 先查平层与高一格台阶（可在下行阶梯转身放炉），只清理落点的地表覆盖物。
+        if has_batch_get_blocks(ex.client):
+            blocks = vc.get_blocks_batch(
+                ex.client,
+                [(x + dx, y + k, z + dz)
+                 for dx, dz in ((1, 0), (-1, 0), (0, 1), (0, -1)) for k in (-1, 0, 1, 2)],
+                dimension=dim, require_snapshot=True,
+            )
+        for dy in (0, 1):
+            py = y + dy
+            for dx, dz in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+                pos = [x + dx, py, z + dz]
+                if overlaps_player_aabb(cur, pos):
+                    continue
+                support = bare(observed_block([pos[0], py - 1, pos[2]]).get("name"))
+                if support not in valid_supports:
+                    continue
+                block = observed_block(pos)
+                if not is_placement_space(block):
+                    continue
+                if bare(observed_block([pos[0], py + 1, pos[2]]).get("name")) not in AIR:
+                    continue
+                if bare(block.get("name")) not in AIR:
+                    yield from clear_placement_cover(ex, state, pos, st)
+                    st = state.refresh_status(ex.client, max_age_s=0)
+                    cur = st.get("pos") or state.pos
+                    if overlaps_player_aabb(cur, pos):
+                        continue
                 yield rec("place", ex.place(station_item, pos=pos), item=station_item, pos=pos)
-                if bare(_fresh_block(ex, pos).get("name")) != station_item:
+                if bare(ex.client.get_block(pos).get("name")) != station_item:
                     raise Replan(f"放置后 get_block 在 {pos} 未确认熔炉")
                 _record_station(state, station_item, pos, dimension=dim)
                 self._station_kind = station_item
                 self._furnace_newly_placed = True
                 return pos
-            if displaced is not None:
-                if reselected or attempt == _FURNACE_SITE_PASSES - 1:
-                    raise Replan("准备熔炉落点期间站位变化，重选预算已用尽")
-                reselected = True
-                st = displaced
-                card_hit("C-246", "壁龛开挖后从已核验的新干地站位重选一次")
-                continue
-            if attempt == _FURNACE_SITE_PASSES - 1:
-                break
-            st = yield from _furnace_retreat_step(ex, state, origin, dim, previous_on_trail.get(origin), visited)
-            if st is None:
-                break
+        # 地下狭窄矿井兜底：若四向皆为安全实心岩壁且有石级镐，侧向凿出 1x2 壁龛放炉。
+        if best_pickaxe(state) in STONE_OR_BETTER_PICKS:
+            for dx, dz in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+                pos = [x + dx, y, z + dz]
+                if overlaps_player_aabb(cur, pos):
+                    continue
+                if bare(observed_block([pos[0], y - 1, pos[2]]).get("name")) not in SOLID_SUPPORT:
+                    continue
+                if bare(observed_block([pos[0], y + 2, pos[2]]).get("name")) not in SOLID_SUPPORT:
+                    continue
+                if not all(bare(observed_block([pos[0], y + k, pos[2]]).get("name")) in AIR | SOLID_SUPPORT
+                           for k in (0, 1)):
+                    continue
+                for k in (1, 0):
+                    cell = [pos[0], y + k, pos[2]]
+                    if bare(ex.client.get_block(cell).get("name")) not in AIR:
+                        yield from prepare_mining_pick(ex, state)
+                        yield rec("dig", ex.dig(cell, collect=True), pos=cell)
+                if (bare(ex.client.get_block([pos[0], y - 1, pos[2]]).get("name")) in SOLID_SUPPORT
+                        and all(bare(ex.client.get_block([pos[0], y + k, pos[2]]).get("name")) in AIR for k in (0, 1))):
+                    cur = state.refresh_status(ex.client, max_age_s=0).get("pos") or state.pos
+                    if overlaps_player_aabb(cur, pos):
+                        continue
+                    yield rec("place", ex.place(station_item, pos=pos), item=station_item, pos=pos)
+                    if bare(ex.client.get_block(pos).get("name")) != station_item:
+                        raise Replan(f"放置后 get_block 在 {pos} 未确认熔炉")
+                    _record_station(state, station_item, pos, dimension=dim)
+                    self._station_kind = station_item
+                    self._furnace_newly_placed = True
+                    return pos
         raise EnvBlocked(
-            "观察近邻落点和短距回退后无安全熔炉位置，环境缺安全承重落点",
+            "观察脚边四个方向的落点/净空/底板后无安全熔炉位置，环境缺安全承重落点",
             missing_predicate="station_ready:furnace",
-            searched_volume="脚边四向平层、上下台阶、平层斜邻、安全壁龛及最多两步干地回退",
+            searched_volume="脚边四向平层、上一级台阶及安全壁龛",
             wake_on="cell_or_inventory_changed",
         )
 
