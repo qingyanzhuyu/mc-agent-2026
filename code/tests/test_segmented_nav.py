@@ -4,7 +4,7 @@ import unittest
 from unittest.mock import patch
 
 from mcagent.client import ApiError
-from mcagent.runtime import EnvBlocked, Replan
+from mcagent.runtime import EnvBlocked, Replan, _EarlyMoveStall
 from mcagent.skills import nav
 from mcagent.skills.iron import SmeltIron, _OreExclusions
 from mcagent.skills.mine_return import record_mine_trail
@@ -152,6 +152,45 @@ class SegmentedNavTests(unittest.TestCase):
                 self.assertTrue(all(math.dist(a, b) <= 8 and abs(a[1] - b[1]) <= 6
                                     for a, b, _, _ in world.hops[cells.index(trail[0]) + 1:]))
                 self.assertTrue(all(c in trail for c in cells[cells.index(trail[0]) + 1:]))
+
+    def test_shaft_reports_blocked_entrance_but_hands_off_an_in_shaft_failure(self):
+        entry, inside, turn = (0, 64, 0), (1, 63, 0), (1, 62, 1)
+        for start, target in (((-4.5, 64, 0.5), entry), ((1.5, 63, 0.5), turn)):
+            with self.subTest(start=start):
+                world = RouteWorld(pos=start, blocks={(x, y - 1, z): 'stone' for x, y, z in (entry, inside, turn)})
+                ex, state = world.session()
+                memo_for(state).set_mine_shaft(entry, lowest_y=turn[1], lowest_pos=turn, heading=(1, 0))
+                record_mine_trail(state, (entry, inside, turn), scope=state.world_scope())
+                world.error = 'path_not_found'
+                flow = navigate_to_shaft(ex, state, target_y=50)
+                if target == entry:
+                    with self.assertRaises(nav.NavRouteBlocked):
+                        drive(flow, ex)
+                else:
+                    records = drive(flow, ex)
+                    self.assertEqual(records[-1]['op'], 'shaft_nav_fallback')
+                    self.assertEqual(records[-1]['pos'], list(turn))
+                self.assertEqual([block_cell(hop[1]) for hop in world.hops], [target])
+
+    def test_iron_ore_approach_early_stall_skips_the_target_cluster_on_redispatch(self):
+        ore = {(x, 64, 0): 'iron_ore' for x in (6, 7, 9)}
+        for y in (64, 63):
+            with self.subTest(y=y):
+                world = RouteWorld(blocks=ore, items={'stone_pickaxe': 1})
+                ex, state = world.session()
+                with patch.object(world, 'move_to', side_effect=_EarlyMoveStall({})) as move:
+                    with self.assertRaisesRegex(Replan, '^stalled_early$'):
+                        drive(SmeltIron(count=1)._collect(ex, state), ex)
+                    world.st['pos'][1] = y
+                    if y == 64:
+                        with self.assertRaises(EnvBlocked) as blocked:
+                            drive(SmeltIron(count=1)._collect(ex, state), ex)
+                        self.assertEqual(blocked.exception.wake_on, 'chunk_moved')
+                    else:
+                        with self.assertRaisesRegex(Replan, '^stalled_early$'):
+                            drive(SmeltIron(count=1)._collect(ex, state), ex)
+                self.assertEqual([block_cell(call.kwargs['pos']) for call in move.call_args_list],
+                                 [(6, 64, 0), (9, 64, 0)])
 
     def test_shelter_approach_segments_far_site(self):
         world = RouteWorld(blocks={(x, 63, 0): 'stone' for x in range(25)})

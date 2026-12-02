@@ -44,7 +44,7 @@ from .mining import (
     dry_footing, matches_fluid, mine_step, prepare_mining_pick,
     safe_mine_column, try_craft_spare_stone_pick, under_feet,
 )
-from .nav import NavRouteBlocked, move_segmented, overlaps_player_aabb
+from .nav import NavRouteBlocked, _hop_cluster, move_segmented, overlaps_player_aabb
 from .observations import completed_advancements
 from .ore_ledger import (
     mine_reachable_ores_and_record, ore_category, query_harvestable_memo_ores,
@@ -116,6 +116,8 @@ SHALLOW_IRON_Y = 16
 MAX_PROSPECT_STEPS = 56
 SURFACE_RETRY_Y = 56
 SURFACE_START_TTL_S = 120.0
+_IRON_ROUTE_TTL_S = 60.0
+_IRON_ROUTE = "smelt_iron_route"
 _SURFACE_FLOORS = tuple(sorted(SOLID_SUPPORT))
 _SURFACE_CLEAR = AIR | PASSABLE_COVER
 _LAVA_BLOCKS = MINE_FLUIDS - WATER_BLOCKS
@@ -143,6 +145,7 @@ _FLOODED_CHUNKS = WeakKeyDictionary()
 _EXHAUSTED_SHAFTS = WeakKeyDictionary()
 _SHALLOW_STARTS: WeakKeyDictionary[object, dict[str, dict[tuple[int, int], float]]] = WeakKeyDictionary()
 _TOOL_COOLDOWNS: WeakKeyDictionary[State, tuple[float, dict[str, int]]] = WeakKeyDictionary()
+_IRON_EARLY_STALLS: WeakKeyDictionary[State, tuple[tuple[str, int, int], Cell, float]] = WeakKeyDictionary()
 _CaveEdges = dict[tuple[Cell, Cell], tuple[Cell, float]]  # (origin, landing) -> (plug cell, expiry)
 _CAVE_EDGES: WeakKeyDictionary[State, tuple[tuple[str, int, int], _CaveEdges]] = WeakKeyDictionary()
 
@@ -153,6 +156,7 @@ def reset_iron_memo() -> None:
     _EXHAUSTED_SHAFTS.clear()
     _SHALLOW_STARTS.clear()
     _CAVE_EDGES.clear()
+    _IRON_EARLY_STALLS.clear()
 
 
 def _candidate_iron_window_stance(st: dict, pos: Sequence[float]) -> bool:
@@ -277,6 +281,7 @@ def _retry_surface_start(
     if len(attempted) >= 2:
         return None
     scope = state.world_scope()
+    epoch = ex._preempt_epoch
     dimension = status.get("dimension")
 
     def dry_status(st: dict) -> bool:
@@ -304,7 +309,7 @@ def _retry_surface_start(
     for _, cell, dest in sorted(sites):
         column = (cell[0], cell[2])
         current_column = (math.floor(current[0]), math.floor(current[2]))
-        if (column == current_column or column in attempted
+        if (column == current_column or column in attempted or not eligible(cell)
                 or math.dist(current, dest) > PROSPECT_RADIUS or not _dry_prospect_start(ex, cell)):
             continue
         attempted.add(column)
@@ -342,6 +347,8 @@ def _retry_surface_start(
             ):
                 raise
             after = state.refresh_status(ex.client, max_age_s=0)
+            if _iron_move_stalled_early(err):
+                _record_iron_early_stall(ex, state, block_cell(current), cell, after, epoch=epoch, scope=scope)
             if not dry_status(after):
                 raise
             yield rec("iron_prospect_route_blocked", pos=list(cell), error_code=code)
@@ -403,6 +410,50 @@ def _is_ore_preemption(err: Replan, code: str) -> bool:
     return code in ("interrupted", "void_risk") or any(
         marker in message for marker in ("抢占", "void_risk", "interrupted")
     )
+
+
+def _iron_move_stalled_early(err: BaseException) -> bool:
+    cause = err
+    while not isinstance(cause, ApiError) and cause.__cause__ is not None:
+        cause = cause.__cause__
+    return isinstance(cause, ApiError) and cause.code == "stalled" and cause.message == "stalled_early"
+
+
+def _iron_route_cooling(state: State, target: Sequence[int], dim: str) -> bool:
+    return voxel_cache_for(state).is_unreachable(_IRON_ROUTE, _hop_cluster(target), dimension=dim)
+
+
+def _cool_iron_route(state: State, target: Sequence[int], dim: str) -> None:
+    voxel_cache_for(state).mark_unreachable(_IRON_ROUTE, _hop_cluster(target), dimension=dim, ttl_s=_IRON_ROUTE_TTL_S)
+
+
+def _iron_route_blocked(origin: Cell, target: Sequence[int], message: str) -> EnvBlocked:
+    return EnvBlocked(message, missing_predicate="reachable_iron_route", wake_on="chunk_moved",
+                      searched_volume=f"起点 {origin} 至目标 {tuple(target)}")
+
+
+def _record_iron_early_stall(
+    ex: Executor, state: State, origin: Cell, target: Sequence[int], after: dict, *,
+    epoch: int, scope: tuple[str, int, int],
+) -> None:
+    _check_ore_context(ex, state, epoch, scope)
+    if not after.get("pos") or after.get("ready") is False or after.get("alive") is False:
+        return
+    now = time.monotonic()
+    end = block_cell(after["pos"])
+    if _batch_footing(after) and end[1] < origin[1]:
+        _IRON_EARLY_STALLS.pop(state, None)
+        return
+    _cool_iron_route(state, target, scope[0])
+    card_hit("C-339", "早停且未确认下降，冷却本次铁矿路线目标格簇")
+    previous = _IRON_EARLY_STALLS.get(state)
+    _IRON_EARLY_STALLS[state] = (scope, origin, now + _IRON_ROUTE_TTL_S)
+    if previous is not None:
+        old_scope, (x, y, z), expiry = previous
+        if (old_scope == scope and now < expiry and origin[1] >= y
+                and (x // 16, z // 16) == (origin[0] // 16, origin[2] // 16)):
+            card_hit("C-339", "同区块两次早停且无下降进尺，挂起探铁直至换区块")
+            raise _iron_route_blocked(origin, target, "探铁同区块连续两次早停且未下降，需换区块")
 
 
 def _halt_residual_motion(ex: "Executor", state: "State") -> dict:
@@ -1496,6 +1547,9 @@ class SmeltIron(Skill):
                     return False
             if vc.is_unreachable("smelt_iron", pos, dimension=dim, stance_cell=cur_cell):
                 return False
+            if (not in_reach_only and _iron_route_cooling(state, pos, dim)
+                    and not can_reach_block(ex, stance, pos, reach=MINING_REACH)):
+                return False
             if low_hp_fragile and pos[1] < _SURFACE_Y:
                 eye_dist = eye_to_block_dist(stance, pos)
                 if eye_dist > MINING_REACH and (pos[1] < cur[1] - 3 or eye_dist > 10.0):
@@ -1629,7 +1683,12 @@ class SmeltIron(Skill):
                 bool(resumed.route) and resumed.route[0] == block_cell(existing_shaft["entry"])
             )
         )
-        navigated = False
+        entry = existing_shaft["entry"] if existing_shaft is not None else (camp or {}).get("mine_entry")
+        if resumed is None and entry is not None and _iron_route_cooling(state, entry, dim):
+            card_hit("C-339", "绕过仍在冷却的井口，另选探矿起点")
+            track_primary = existing_shaft is None
+            existing_shaft = camp = None
+        approach_entry = None
         if resumed is None and existing_shaft is not None:
             low_pos = existing_shaft["lowest_pos"]
             entry_pos = existing_shaft["entry"]
@@ -1639,18 +1698,27 @@ class SmeltIron(Skill):
                     and entry_chunk not in flooded_chunks and entry_chunk not in exhausted_shafts):
                 anchor = low_pos if int(existing_shaft["lowest_y"]) >= SHALLOW_IRON_Y - 4 else entry_pos
                 if 3.0 < math.dist(start, anchor) <= 64.0:
-                    yield from navigate_to_shaft(ex, state, target_y=SHALLOW_IRON_Y, dimension=dim, max_dist=64.0)
-                    navigated = True
+                    approach_entry = entry_pos
         elif resumed is None and camp is not None and camp.get("mine_entry") is not None:
             me = tuple(camp["mine_entry"])
             me_chunk = (int(me[0]) // 16, int(me[2]) // 16)
             if (me_chunk not in flooded_chunks and me_chunk not in exhausted_shafts
                     and (me[0], me[2]) not in excluded_starts
                     and 3.0 < math.dist(start, me) <= 64.0):
-                yield from navigate_to_shaft(ex, state, target_y=SHALLOW_IRON_Y, dimension=dim, max_dist=64.0)
-                navigated = True
+                approach_entry = me
 
-        if navigated:
+        if approach_entry is not None:
+            epoch = ex._preempt_epoch
+            try:
+                yield from navigate_to_shaft(ex, state, target_y=SHALLOW_IRON_Y, dimension=dim, max_dist=64.0)
+            except NavRouteBlocked:
+                after = state.refresh_status(ex.client, max_age_s=0)
+                _check_ore_context(ex, state, epoch, trail_scope)
+                if after.get("ready") is False or after.get("alive") is False:
+                    raise
+                _cool_iron_route(state, approach_entry, dim)
+                card_hit("C-339", "井口路线失败，冷却入口格簇并要求换区块")
+                raise _iron_route_blocked(start, approach_entry, "矿井入口不可达，需换区块") from None
             st0 = _halt_residual_motion(ex, state)
             if state.world_scope() != trail_scope:
                 raise Replan("探矿期间角色状态或维度变化，停止下挖")
@@ -1659,6 +1727,8 @@ class SmeltIron(Skill):
                 existing_shaft = None
             cur0 = st0.get("pos") or state.pos
             start = tuple(map(math.floor, cur0))
+            if _batch_footing(st0) and start[1] < start_y:
+                _IRON_EARLY_STALLS.pop(state, None)
             start_y = start[1]
             start_chunk = (start[0] // 16, start[2] // 16)
             _check_blocked_chunk(start_chunk)
@@ -1671,6 +1741,7 @@ class SmeltIron(Skill):
             x, y, z = cell
             chunk = (x // 16, z // 16)
             return (y >= SURFACE_RETRY_Y and (x, z) not in excluded_starts
+                    and not _iron_route_cooling(state, cell, dim)
                     and math.hypot(x - surface_origin[0], z - surface_origin[2]) >= 3
                     and chunk not in flooded_chunks and chunk not in exhausted_shafts)
 
@@ -1775,7 +1846,9 @@ class SmeltIron(Skill):
                     cuts = [cut for cut in cuts if cut not in sealed]
                 shaft_steps = completed_steps - shaft_start_step
                 start_excluded = shaft_steps == 0 and (start[0], start[2]) in excluded_starts
-                safe_candidates = [] if start_excluded else [list(cut) for cut in cuts if safe_mine_column(ex, cut)]
+                available = [cut for cut in cuts if not _iron_route_cooling(state, cut, dim)]
+                cooled_cuts = len(available) < len(cuts)
+                safe_candidates = [] if start_excluded else [list(cut) for cut in available if safe_mine_column(ex, cut)]
                 non_cave = [
                     cand for cand in safe_candidates
                     if not column_touches_natural_cave(ex, cand, prev_cell=origin)
@@ -1784,7 +1857,8 @@ class SmeltIron(Skill):
                 if pos is None:
                     cave_limited |= bool(sealed)
                     # 水路绕行可能在身体高度拆掉同一封堵格。
-                    has_water = not sealed and not start_excluded and any(column_has_water(ex, cut) for cut in cuts)
+                    has_water = (not sealed and not start_excluded and not cooled_cuts
+                                 and any(column_has_water(ex, cut) for cut in available))
                     if has_water:
                         can_recover_water = (
                             completed_steps > shaft_start_step
@@ -1811,7 +1885,7 @@ class SmeltIron(Skill):
                             flooded_chunks.add(start_chunk)
                             break
                     elif not sealed and y >= SURFACE_RETRY_Y and shaft_steps < 4 and (
-                        start_excluded or _has_surface_obstacle(ex, cuts)
+                        start_excluded or cooled_cuts or _has_surface_obstacle(ex, available)
                     ):
                         remember_shallow_start(y)
                         new_start = yield from _retry_surface_start(
@@ -1895,14 +1969,20 @@ class SmeltIron(Skill):
                     if completed_steps > shaft_start_step:
                         continue
                     if err.stage == "cut" and (sealed or any(
-                        (cut[0], cut[2]) not in visited and safe_mine_column(ex, cut) for cut in cuts
+                        (cut[0], cut[2]) not in visited and safe_mine_column(ex, cut) for cut in available
                     )):
                         continue
+                    raise
+                except Replan as err:
+                    if _iron_move_stalled_early(err):
+                        after = state.refresh_status(ex.client, max_age_s=0)
+                        _record_iron_early_stall(ex, state, origin, pos, after, epoch=prospect_epoch, scope=trail_scope)
                     raise
                 stance_retries = 0
                 heading = (pos[0] - x, pos[2] - z)
                 waypoints.append(dest)
                 completed_steps += 1
+                _IRON_EARLY_STALLS.pop(state, None)
                 if track_primary:
                     if new_shaft or memo.get_mine_shaft(dimension=dim) is None:
                         memo.set_mine_shaft(
@@ -2113,6 +2193,7 @@ class SmeltIron(Skill):
                 if state.count("raw_iron") and not candidates:
                     return
             pos = candidates[0]
+            origin, epoch, scope = block_cell(state.pos), ex._preempt_epoch, state.world_scope()
             try:
                 yield from self._mine(
                     ex, state, pos, IRON_ORES, "raw_iron", candidates=candidates, excluded=excluded,
@@ -2134,6 +2215,10 @@ class SmeltIron(Skill):
                 code, _ = failure(err)
                 # 安全层抢占不是不可达证据，也不能用 /stop 打断安全层的逃生动作。
                 if _is_ore_preemption(err, code):
+                    raise
+                if isinstance(err, _OreApproachFailed) and _iron_move_stalled_early(err):
+                    after = state.refresh_status(ex.client, max_age_s=0)
+                    _record_iron_early_stall(ex, state, origin, pos, after, epoch=epoch, scope=scope)
                     raise
                 if isinstance(err, _OreDigFailed):
                     pos = err.pos
@@ -2203,6 +2288,7 @@ class SmeltIron(Skill):
                 yield rec("ore_route_skip", pos=pos, error_code=code, **cave_fields)
                 state.refresh_inventory(ex.client)
                 continue
+            _IRON_EARLY_STALLS.pop(state, None)
             previous_loss = None
             if state.count("raw_iron") >= self.args["count"]:
                 yield from self._sweep_adjacent_vein(ex, state, excluded)

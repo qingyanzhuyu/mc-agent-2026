@@ -6,7 +6,7 @@ import unittest
 from unittest.mock import patch
 
 from mcagent.client import ApiError
-from mcagent.runtime import EnvBlocked, Replan
+from mcagent.runtime import EnvBlocked, Replan, _EarlyMoveStall
 from mcagent.skills.base import failure
 from mcagent.skills.iron import SmeltIron, _OreExclusions, _exhausted_shafts_for, reset_iron_memo
 from mcagent.skills.testing import GridWorld, drive
@@ -74,6 +74,53 @@ class IronProspectSurfaceRetryTests(unittest.TestCase):
 
         records = drive(flow(), ex)
         return ores, records
+
+    def test_airborne_early_stall_cools_surface_landings_and_second_failure_wakes_on_chunk(self):
+        floors = ((4, 101, 0), (5, 101, 0), (0, 101, 6))
+        world = _ProspectWorld(
+            (0.5, 102, 0.5), {(0, 101, 0): "grass_block", (1, 101, 0): "oak_log",
+                              **dict.fromkeys(floors, "grass_block"),
+                              (4, 100, 1): "stone", (5, 100, 1): "stone", (1, 100, 6): "stone"},
+            surface_floors=floors,
+        )
+        ex, state = world.session()
+        targets = []
+
+        def stall(*args, pos, **kwargs):
+            targets.append(tuple(pos))
+            world.st["on_ground"] = False
+            raise _EarlyMoveStall({})
+
+        with patch.object(world, "move_to", side_effect=stall):
+            with self.assertRaisesRegex(Replan, "^stalled_early$"):
+                self.prospect(ex, state)
+            world.st["on_ground"] = True
+            with self.assertRaises(EnvBlocked) as blocked:
+                self.prospect(ex, state)
+        self.assertEqual(blocked.exception.wake_on, "chunk_moved")
+        self.assertEqual(targets, [(4.5, 102, 0.5), (0.5, 102, 6.5)])
+        self.assertFalse(_exhausted_shafts_for(world, "overworld"))
+
+    def test_blocked_primary_entry_is_skipped_after_chunk_move_without_replacing_the_shaft(self):
+        world = _dry_shaft(16, 64, 2)
+        world.st["pos"] = [12.5, 64, 0.5]
+        world.blocks[12, 63, 0] = world.blocks[6, 63, 0] = "stone"
+        world.exposed_ore = (19, 62, 0)
+        world.blocks[world.exposed_ore] = "iron_ore"
+        world.move_errors[((6.5, 64, 0.5), 2)] = "path_not_found"
+        ex, state = world.session()
+        memo = memo_for(state)
+        memo.set_mine_shaft((6, 64, 0), lowest_y=45, lowest_pos=(11, 45, 0), heading=(1, 0))
+        with self.assertRaises(EnvBlocked) as blocked:
+            self.prospect(ex, state)
+        self.assertEqual(blocked.exception.wake_on, "chunk_moved")
+        self.assertEqual(world.move_requests, [((6.5, 64, 0.5), 2)])
+
+        world.st["pos"] = [16.5, 64, 0.5]
+        ores, _ = self.prospect(ex, state)
+        self.assertEqual(ores, [list(world.exposed_ore)])
+        self.assertEqual(world.move_requests[1:], [((17.5, 63, 0.5), 1), ((18.5, 62, 0.5), 1)])
+        self.assertEqual(memo.get_mine_shaft()["entry"], [6, 64, 0])
 
     def test_two_dirt_steps_restart_on_dry_ground_in_the_same_chunk(self):
         for z, short_stop in ((4, False), (3, True), (4, True)):

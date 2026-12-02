@@ -139,18 +139,20 @@ def navigate_to_shaft(
     entry = block_cell(shaft["entry"])
     low = block_cell(shaft["lowest_pos"])
     route = shaft_waypoints(state, shaft, target_y=target_y)
-    anchor = entry
-    try:
-        if cur in route[1:] and cur[1] < entry[1]:
-            idx = route.index(cur)
-        elif cur == low and cur[1] < entry[1]:
+    if cur in route[1:]:
+        idx = route.index(cur)
+    elif cur == low and cur[1] < entry[1]:
+        return shaft
+    else:
+        if math.dist(cur, entry) > max_dist:
             return shaft
-        else:
-            if math.dist(cur, entry) > max_dist:
-                return shaft
-            anchor = route[0]
-            st = yield from move_segmented(ex, state, anchor, rng=0 if len(route) > 1 else 2)
-            idx = 0
+        try:
+            st = yield from move_segmented(ex, state, route[0], rng=0 if len(route) > 1 else 2)
+        except NavRouteBlocked:
+            card_hit("C-339", "井口未到达，向调用方报告入口路线失败而非井内交接")
+            raise
+        idx = 0
+    try:
         while idx + 1 < len(route):
             start = route[idx]
             direction = tuple(b - a for a, b in zip(start, route[idx + 1]))
