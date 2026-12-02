@@ -5,14 +5,15 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 import math
 
+from ..cardhit import card_hit
 from ..client import ApiError
 from ..runtime import EnvBlocked, Replan
-from .base import Skill, failure, rec
+from .base import Param, Skill, failure, rec
 from .camp_plan import is_protected_cell, record_protected_cell, state_snap
 from .field import collect_drops, move_local, place_block, scan_blocks, scan_entities
 from .interaction import use_item_on
 from .items import AIR, bare
-from .recipes import RECIPES, _ingredient_items, craft_recipe
+from .recipes import RECIPES, _ingredient_items, craft_recipe, crafting_table_unavailable
 from .registry import register
 from .sightline import DIG_EYE_REACH, ENTITY_EYE_REACH, block_center, eye_to_block_dist
 from .survival import (
@@ -172,6 +173,39 @@ def _known_bed_in_memo(state) -> bool:
         return True
     camp = memo.get_camp(dimension="overworld")
     return isinstance(camp, dict) and camp.get("bed") is not None
+
+
+def has_existing_bed(state):
+    return _held_bed(state) is not None or _known_bed_in_memo(state)
+
+
+def same_color_wool_count(state):
+    return max((state.count(item) for item in _WOOLS), default=0)
+
+
+def needs_wool_for_bed(state):
+    return not (has_existing_bed(state) or same_color_wool_count(state) >= 3
+                or state.count("shears") or plan_wool_dyeing(state))
+
+
+def bed_planks_available(state):
+    """Count craftable planks after reserving wood for a table if none is known nearby."""
+    from .mine_return import _plank_types
+
+    stock = _plank_types(state)
+    total = sum(stock)
+    if total < 3 or state.count("crafting_table"):
+        return total
+    status = state.snapshot()
+    memo = memo_for(state)
+    try:
+        if any(eye_to_block_dist(status, pos) <= 16
+               and not memo.is_blocked(pos, dimension="overworld", category="station")
+               for pos in memo.stations("crafting_table", dimension="overworld")):
+            return total
+    except Replan:
+        pass  # No valid player position for a remembered table.
+    return total - 4 if max(stock, default=0) >= 4 else 0
 
 
 def _record_bed_memo(state, pos, bed) -> None:
@@ -356,7 +390,7 @@ def _since_seq(ex, state):
     return None if snap.get("has_more") else snap.get("last_seq", state.last_seq)
 
 
-def _sleep_confirmed(ex, evidence, since):
+def _sleep_confirmed(ex, evidence, since, *, already_achieved):
     receipt, after = evidence["receipt"], evidence["after"]["status"]
     if bare(after.get("dimension")) != "overworld" or after.get("alive") is not True:
         raise Replan("点床后未确认角色仍活着且处于主世界")
@@ -365,7 +399,7 @@ def _sleep_confirmed(ex, evidence, since):
             raise EnvBlocked("现在是白天（daytime=true），点床仅绑定重生点未入睡",
                              missing_predicate="sleep_at_night", searched_volume="当前主世界 /status 昼夜快照", wake_on="night")
         raise Replan("点床返回 slept=false，服务端拒绝入睡，请检查昼夜时间或床边环境")
-    if _has_progress(ex, _SLEEP_PROGRESS):
+    if not already_achieved and _has_progress(ex, _SLEEP_PROGRESS):
         return {"advancement_confirmed": True}
     if after.get("is_sleeping") is True:
         return {"observed_sleeping": True, "advancement_confirmed": False}
@@ -382,6 +416,7 @@ class SleepInBed(Skill):
     goal = "goal:sleep_in_bed"
     description = "夜间优先复用安全的床并确认实际睡眠"
     verified = "live"
+    params = {"repeat": Param(bool, "已有进度时仍入睡跳过黑夜", default=False)}
 
     @classmethod
     def blocked(cls, state):
@@ -390,9 +425,13 @@ class SleepInBed(Skill):
             return "缺少已就绪的主世界状态"
         if status.get("is_sleeping") is True:
             return ""
-        if _held_bed(state) or _wool_bed(state) or plan_wool_dyeing(state) or state.count("shears") >= 1 or _known_bed_in_memo(state):
+        if not needs_wool_for_bed(state):
             return ""
         return "既无床、又无 3 块同色/可染羊毛、又无剪刀，且记忆中无已知床位"
+
+    def can_start(self, state):
+        st = state.snapshot()
+        return st.get("is_sleeping") is True or _can_sleep_now(st) is True
 
     @classmethod
     def material_plan(cls, args: dict, state) -> tuple[tuple[str, int, str], ...]:
@@ -412,7 +451,8 @@ class SleepInBed(Skill):
         return ()
 
     def run(self, ex, state):
-        if _has_progress(ex, _SLEEP_PROGRESS):
+        already_achieved = _has_progress(ex, _SLEEP_PROGRESS)
+        if already_achieved and not self.args["repeat"]:
             return
         status = state.refresh_status(ex.client, max_age_s=0)
         if bare(status.get("dimension")) == "overworld" and status.get("is_sleeping") is True:
@@ -446,7 +486,15 @@ class SleepInBed(Skill):
                 if bed is None:
                     raise Replan("自制床需要 3 块同色羊毛，请剪同色羊或补齐同色羊毛")
                 _bed_placement(ex, _fresh_sleep_status(ex, state))
-                yield from craft_recipe(ex, state, bed, goal_qty=1)
+                from .mine_return import ensure_crafting_table_ready
+
+                table = yield from ensure_crafting_table_ready(ex, state, reserve_planks=3, local_only=True)
+                if table is None:
+                    raise crafting_table_unavailable()
+                _fresh_sleep_status(ex, state)
+                crafted = yield from craft_recipe(ex, state, bed, goal_qty=1, table_pos=table)
+                if crafted["gained"] > 0:
+                    card_hit("C-023", "背包已核实合成床")
             pos = _bed_placement(ex, _fresh_sleep_status(ex, state))
             before = state.count(bed)
             yield from place_block(ex, state, bed, pos)
@@ -471,7 +519,8 @@ class SleepInBed(Skill):
             after_wake = evidence["after"]["status"]
             if after_wake.get("is_sleeping") is True:
                 raise Replan("点床返回 woke=true，但角色状态仍为睡眠中")
-            if _has_progress(ex, _SLEEP_PROGRESS):
+            if not already_achieved and _has_progress(ex, _SLEEP_PROGRESS):
+                card_hit("C-023", "已唤醒且核实甜蜜的梦进度")
                 yield rec("verify_sleep", {"advancement_confirmed": True, "woke": True})
                 yield from _reclaim_bed_if_safe(ex, state, pos, bed, after_wake)
                 return
@@ -480,5 +529,7 @@ class SleepInBed(Skill):
                 raise Replan("下床后复读未确认两格床体、承重与上方净空")
             since = _since_seq(ex, state)
             evidence = yield from _click_bed(ex, state, pos)
-        yield rec("verify_sleep", _sleep_confirmed(ex, evidence, since))
+        verified = _sleep_confirmed(ex, evidence, since, already_achieved=already_achieved)
+        card_hit("C-023", "已核实甜蜜的梦进度" if verified["advancement_confirmed"] else "已核实入睡")
+        yield rec("verify_sleep", verified)
         yield from _reclaim_bed_if_safe(ex, state, pos, bed, evidence["after"]["status"])

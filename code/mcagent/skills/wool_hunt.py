@@ -1,0 +1,274 @@
+"""Bounded sheep approach and inventory-verified wool pickup (L2)."""
+from math import dist, floor
+from time import monotonic
+
+from ..cardhit import card_hit
+from ..client import ApiError
+from ..runtime import EnvBlocked, Replan
+from .base import failure, rec
+from .combat_control import check_interrupted, check_preempted
+from .field import _drop_name
+from .food_forage import FOOD_MOVE_FAILURES, forage_move
+from .items import AIR, PASSABLE_COVER, bare
+from .sightline import ENTITY_EYE_REACH, block_cell, eye_pos, eye_to_point_dist, feet_pos, point3, ray_clear_to_point
+from .survival_camp import _WOOLS, needs_wool_for_bed, same_color_wool_count
+from .wool_surface import (
+    WOOL_CLEARANCE, WOOL_RADIUS, WOOL_SIGHTING_S, hostile_near_segment, surface_cell,
+    wool_hunt_blocker, wool_opportunity, wool_sheep,
+)
+
+_STOP_ON = ("hurt", "death")
+_ATTACK_FAILURES = FOOD_MOVE_FAILURES | {"not_found", "no_such_entity", "blocked_by_wall"}
+_SWING_CLEAR = AIR | PASSABLE_COVER
+
+
+def sheep_priority(state, sheep):
+    wool = bare(sheep.get("color")).removesuffix("_wool") + "_wool"
+    # Known matching wool first, then unknown color before a known mismatch.
+    return (-state.count(wool), 1) if wool in _WOOLS else (0, 0)
+
+
+def wool_total(state):
+    return sum(map(state.count, _WOOLS))
+
+
+def wool_pickup(state, gained, eid, mode):
+    same_color = same_color_wool_count(state)
+    card_hit("C-023", f"{mode}: wool_pickup, same_color={same_color}")
+    return rec("wool_pickup", gained=gained, same_color=same_color, entity_id=eid, mode=mode)
+
+
+def _scene(ex, state, status, *, kind="sheep", radius=WOOL_RADIUS + WOOL_CLEARANCE):
+    scope, observed_at = state.world_scope(), monotonic()
+    try:
+        result = ex.client.get_entities(radius=radius, types=[kind, "hostile"])
+    except ApiError as exc:
+        if exc.code == "not_ready":
+            raise Replan("世界实体未就绪，停止捕羊") from exc
+        raise
+    rows = result.get("entities")
+    if not isinstance(rows, list) or len(rows) >= 40 or result.get("ready") is False:
+        return (), observed_at
+    relevant = []
+    for row in rows:
+        if not isinstance(row, dict):
+            return (), observed_at
+        if bare(row.get("dimension")) not in ("", "overworld"):
+            continue
+        try:
+            point3(row.get("pos"))
+        except Replan:
+            if row.get("type") == "hostile" and row.get("alive") is not False:
+                return (), observed_at
+            continue
+        relevant.append(row)
+    if kind == "sheep":
+        state.record_entity_observation(scope, observed_at, feet_pos(status), radius,
+                                        ("sheep", "hostile"), relevant)
+    return relevant, observed_at
+
+
+def _blocked():
+    # IDs may stay identical; after the backoff, dispatch still needs a fresh sighting.
+    card_hit("C-023", "未拾到羊毛，冷却 50 秒后按新观测重试，不永久封锁羊 ID")
+    return EnvBlocked("附近未找到可安全猎取并拾获羊毛的羊", missing_predicate="wool_source",
+                      searched_volume="地表或已知矿口附近 24 格", wake_on="cooldown", retry_after_s=50.0)
+
+
+def _attack(ex, state, eid, pos, deadline, observed_at, *, mode, validate, refresh):
+    remaining = deadline - monotonic()
+    if remaining < 0.05 or monotonic() - observed_at >= WOOL_SIGHTING_S:
+        return False
+    validate(state.snapshot())
+    result, code = None, None
+    try:
+        state.foraging_passive = True
+        result = ex.attack(eid, timeout_ms=min(2500, int(remaining * 1000)), chase=False, stop_on=_STOP_ON)
+    except Replan as exc:
+        code, extra = failure(exc)
+        if code not in _ATTACK_FAILURES or extra.get("cause") in _STOP_ON or "抢占" in str(exc):
+            raise
+    finally:
+        state.foraging_passive = False
+    yield rec("attack", result, entity_id=eid, pos=pos, error_code=code, mode=mode)
+    check_interrupted(result or {})
+    refresh()
+    return bool(result and result.get("killed") is True)
+
+
+def _kill_sheep(ex, state, eid, anchor, deadline, *, mode, dedicated, validate, refresh, move):
+    hops, swings = 2, 3
+    reason = "time_budget"
+    while monotonic() < deadline:
+        st = refresh()
+        if reason := wool_hunt_blocker(state, st, dedicated=dedicated):
+            break
+        here = feet_pos(st)
+        rows, observed_at = _scene(ex, state, st)
+        sheep = next((e for e in rows if e.get("id") == eid and wool_sheep(e)), None)
+        if sheep is None:
+            reason = "sheep_gone_or_scan_full"
+            break
+        pos = point3(sheep["pos"])
+        distance = dist(here, pos)
+        if distance > WOOL_RADIUS or (anchor is not None and dist(anchor, pos) > WOOL_RADIUS):
+            reason = "sheep_outside_radius"
+            break
+        if hostile_near_segment(rows, here, pos):
+            reason = "hostile_clearance"
+            break
+        if not surface_cell(state, ex.client, here) or not surface_cell(state, ex.client, pos):
+            reason = "no_surface_stance"
+            break
+        if monotonic() - observed_at >= WOOL_SIGHTING_S:
+            reason = "stale_sheep_sighting"
+            break
+        if distance >= 3.2 or eye_to_point_dist(st, pos) > ENTITY_EYE_REACH:
+            if not hops:
+                reason = "approach_budget"
+                break
+            hops -= 1
+            ok, after = yield from move(pos, 2, 12.0 if dedicated else 6.0, mode)
+            if reason := wool_hunt_blocker(state, after, dedicated=dedicated):
+                break
+            if not ok:
+                end = feet_pos(after)
+                if not dedicated or dist(here, end) < 2 or dist(end, pos) >= distance:
+                    reason = "approach_failed"
+                    break
+                if monotonic() < deadline:
+                    card_hit("C-023", "接近超时后有至少两格有效位移，按新站位复扫羊")
+            continue
+        aim = (pos[0], pos[1] + 0.6, pos[2])
+        if not ray_clear_to_point(ex, eye_pos(st), aim, passable=_SWING_CLEAR, reject_waterlogged=True):
+            reason = "blocked_by_wall"
+            break
+        if (yield from _attack(ex, state, eid, pos, deadline, observed_at, mode=mode, validate=validate, refresh=refresh)):
+            return pos
+        swings -= 1
+        if not swings:
+            reason = "not_killed"
+            break
+    yield rec("wool_hunt_blocked", entity_id=eid, reason=reason or "time_budget", mode=mode)
+    return None
+
+
+def gather_bed_wool(ex, state, st, deadline, *, dedicated, weapon, settle_hop, attempted=None,
+                    max_failures=4, max_kills=None):
+    opportunity = wool_opportunity(state, st, dedicated=dedicated)
+    if opportunity is None:
+        if dedicated:
+            raise _blocked()
+        return
+    scope, hp, hurt_at, epoch = state.world_scope(), state.hp, state.last_hurt_at, ex._preempt_epoch
+    mode = "wool_dedicated" if dedicated else "wool_opportunistic"
+    if not dedicated:
+        card_hit("C-023", "补粮已足，仍可顺手追本轮看到的近场羊")
+
+    def validate(_):
+        check_preempted(ex, state, epoch)
+        if state.world_scope() != scope or state.hp < hp or state.last_hurt_at > hurt_at:
+            raise Replan("捕羊期间受击或世界变化，交回安全层")
+
+    def refresh():
+        status = state.refresh_status(ex.client, max_age_s=0)
+        validate(status)
+        return status
+
+    def move(pos, rng, cap, reason):
+        timeout = min(cap, deadline - monotonic())
+        if timeout <= 0:
+            return False, refresh()
+        validate(state.snapshot())
+        if reason == "wool_dedicated" and timeout > 6:
+            card_hit("C-023", "专程接近羊的单步预算放宽至最多 12 秒")
+        ok = yield from forage_move(ex, pos, rng=rng, timeout=timeout, reason=reason, stop_on=_STOP_ON)
+        after = refresh()
+        if not wool_hunt_blocker(state, after, dedicated=dedicated, require_ground=False):
+            after = yield from settle_hop(ex, state, after, deadline, validate)
+        return ok, after
+
+    here = feet_pos(st)
+    if (entry := opportunity.exit_pos) is not None:
+        rows, seen_at = _scene(ex, state, st, radius=2 * WOOL_RADIUS + WOOL_CLEARANCE)
+        if (not surface_cell(state, ex.client, entry, mine_mouth=True)
+                or hostile_near_segment(rows, here, entry)
+                or not any(wool_sheep(e) and dist(entry, e["pos"]) <= WOOL_RADIUS
+                           and not hostile_near_segment(rows, entry, e["pos"])
+                           and surface_cell(state, ex.client, e["pos"]) for e in rows)
+                or monotonic() - seen_at >= WOOL_SIGHTING_S or monotonic() >= deadline):
+            yield rec("wool_hunt_blocked", reason="mine_exit_not_dry_or_clear", mode=mode)
+            raise _blocked()
+        card_hit("C-023", "矿口仅需干实承重和两格净空，允许悬檐下返表捕羊")
+        _, st = yield from move(entry, 0, 12.0, "wool_mine_return")
+        if wool_hunt_blocker(state, st, dedicated=True) or block_cell(feet_pos(st)) != block_cell(entry):
+            raise _blocked()
+
+    anchor = None if dedicated else here
+    attempted = set() if attempted is None else attempted
+    failed = kills = gained = 0
+    while (monotonic() < deadline and failed < max_failures
+           and (max_kills is None or kills < max_kills) and needs_wool_for_bed(state)):
+        st = refresh()
+        if wool_hunt_blocker(state, st, dedicated=dedicated):
+            break
+        here = feet_pos(st)
+        rows, _ = _scene(ex, state, st)
+        choice = min(((*sheep_priority(state, e), dist(here, e["pos"]), e["id"]) for e in rows
+                      if wool_sheep(e) and e["id"] not in attempted
+                      and (anchor is None or dist(anchor, e["pos"]) <= WOOL_RADIUS)
+                      and dist(here, e["pos"]) <= WOOL_RADIUS and not hostile_near_segment(rows, here, e["pos"])),
+                     default=None)
+        if choice is None:
+            break
+        eid = choice[-1]
+        attempted.add(eid)
+        if failed:
+            card_hit("C-023", "前一只羊失败，改试另一只观测到的羊")
+        inv = state.refresh_inventory(ex.client)
+        if weapon and bare((inv.get("held") or {}).get("name")) != weapon:
+            if monotonic() >= deadline:
+                break
+            validate(st)
+            result = ex.equip(weapon, "hand", stop_on=_STOP_ON)
+            yield rec("equip", result, item=weapon, mode=mode)
+            check_interrupted(result)
+        before = wool_total(state)
+        killed_at = yield from _kill_sheep(ex, state, eid, anchor, deadline, mode=mode, dedicated=dedicated,
+                                           validate=validate, refresh=refresh, move=move)
+        if killed_at is None:
+            failed += 1
+            continue
+        kills += 1
+        # Standing attacks do not auto-collect (§4.6); only inventory deltas count as wool progress.
+        state.invalidate_inventory()
+        state.refresh_inventory(ex.client)
+        got = wool_total(state) - before
+        if got <= 0 and monotonic() < deadline:
+            st = refresh()
+            if wool_hunt_blocker(state, st, dedicated=dedicated):
+                break
+            rows, seen_at = _scene(ex, state, st, kind="item", radius=WOOL_CLEARANCE + 8)
+            here = feet_pos(st)
+            for drop in rows:
+                if drop.get("type") != "item" or _drop_name(drop) not in _WOOLS or dist(drop["pos"], killed_at) > 3:
+                    continue
+                x, y, z = point3(drop["pos"])
+                pos = (x, floor(y), z)
+                if hostile_near_segment(rows, here, pos) or not surface_cell(state, ex.client, pos):
+                    continue
+                if monotonic() - seen_at >= WOOL_SIGHTING_S:
+                    break
+                yield from move(pos, 0.5, 4.0, "wool_pickup_move")
+                state.invalidate_inventory()
+                state.refresh_inventory(ex.client)
+                got = wool_total(state) - before
+                break
+        if got > 0:
+            gained += got
+            yield wool_pickup(state, got, eid, mode)
+        else:
+            failed += 1
+            yield rec("wool_hunt_blocked", entity_id=eid, reason="wool_not_collected", mode=mode)
+    if dedicated and not gained and needs_wool_for_bed(state):
+        raise _blocked()

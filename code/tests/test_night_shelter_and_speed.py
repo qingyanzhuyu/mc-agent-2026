@@ -1939,6 +1939,7 @@ class RelaxedNightPolicyTests(unittest.TestCase):
     def test_early_sleep_window_12600_triggers_bed_before_13000(self) -> None:
         planner = RulePlanner(min_verified="live")
         st = _make_state(items={"white_bed": 1}, is_day=True, time_of_day=12600, armor_points=0.0)
+        st.set_status({**st.snapshot(), "on_ground": True})
         dec = planner.choose_survival_or_safe_mode(st)
         self.assertIsNotNone(dec)
         assert dec is not None and dec.skill is not None

@@ -7,7 +7,6 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from mcagent.loop.goals import GOAL_MAP
 from mcagent.loop.policy import RulePlanner
 from mcagent.runtime import EnvBlocked, Executor, State
 from mcagent.skills import REGISTRY, make
@@ -424,11 +423,6 @@ class Sprint2BreedAndSleepTests(unittest.TestCase):
         w2 = GridWorld(pos=[0.5, 64.0, 0.5], items={"white_wool": 3})
         _, st2 = _session(w2)
         self.assertEqual(SleepInBed.blocked(st2), "")
-
-        # 确认 goals.py sleep_in_bed 已配置木料补料回退
-        sleep_spec = GOAL_MAP["sleep_in_bed"]
-        self.assertTrue(sleep_spec.gather_fallbacks)
-        self.assertTrue(sleep_spec.gather_when_blocked)
 
     def test_sleep_in_bed_auto_crafts_planks_from_log_and_links_camp_bed(self) -> None:
         floor = {(x, 63, z): "stone" for x in range(-3, 5) for z in range(-3, 4)}

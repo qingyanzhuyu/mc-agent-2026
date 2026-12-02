@@ -92,7 +92,7 @@ def _has_skeleton_opportunity(state: State, status: Mapping[str, Any], memo: Wor
 
 
 def local_entity_or_sleep_reason(
-    goal: GoalSpec, state: State, status: Mapping[str, Any], memo: WorldResourceMemo,
+    goal: GoalSpec, state: State, status: Mapping[str, Any], memo: WorldResourceMemo, *, completed_advs=(),
 ) -> str:
     if goal.id in ("wax_on", "safely_harvest_honey") and goal.skill == HarvestHoneyAndWax.name:
         if not _has_hive_opportunity(goal, state, status, memo):
@@ -119,6 +119,10 @@ def local_entity_or_sleep_reason(
         return ""
 
     if goal.id == "sleep_in_bed" and goal.skill == SleepInBed.name:
+        from .goals import day_bed_prep_ready
+
+        if day_bed_prep_ready(state, status, completed_advs):
+            return ""
         if reason := SleepInBed.blocked(state):
             return reason
         if status.get("is_sleeping") is not True:
@@ -194,11 +198,13 @@ def local_entity_or_sleep_reason(
 
 
 def chain_opportunity_reason(
-    chain: Sequence[GoalSpec], state: State, status: Mapping[str, Any], memo: WorldResourceMemo,
+    chain: Sequence[GoalSpec], state: State, status: Mapping[str, Any], memo: WorldResourceMemo, *, completed_advs=(),
 ) -> str:
     """检查尚未满足的前置和根目标，不将瞬时机会缺失写入失败台账。"""
     for node in reversed(chain):
-        reason = objective_opportunity_reason(node, status) or local_entity_or_sleep_reason(node, state, status, memo)
+        reason = objective_opportunity_reason(node, status) or local_entity_or_sleep_reason(
+            node, state, status, memo, completed_advs=completed_advs,
+        )
         if reason:
             root = chain[-1]
             if node is root:

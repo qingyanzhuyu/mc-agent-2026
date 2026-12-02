@@ -22,10 +22,14 @@ from ..skills import REGISTRY, bind_args
 from ..skills.combat_scene import SKELETONS
 from ..skills.furnace_lease import lease_book_for
 from ..skills.items import STONE_OR_BETTER_PICKS, bare, best_pickaxe, first_armor_trim_template
+from ..skills.mine_return import is_in_known_mine
 from ..skills.night_shelter import is_night_shelter_window, safe_for_night_work
 from ..skills.sightline import block_center, feet_pos
-from ..skills.survival_camp import plan_wool_dyeing
-from ..skills.survival_food import cooked_food_count, inventory_food_restore
+from ..skills.survival_camp import (
+    _can_sleep_now, bed_planks_available, has_existing_bed, needs_wool_for_bed, plan_wool_dyeing, same_color_wool_count,
+)
+from ..skills.survival_food import cooked_food_count, inventory_food_restore, wool_weapon
+from ..skills.wool_surface import WOOL_RADIUS, wool_hunt_blocker, wool_opportunity
 from ..skills.world_memo import memo_for
 from . import subgoals
 from .diamond_push import (
@@ -176,6 +180,21 @@ def _stick_fallbacks(count: int):
         (f"@stick_stock:{count}>=1", "gather_wood", (("count", 2),)),
         (f"stick>={count}", "craft_gear", (("item", "stick"),)),
     )
+
+
+def day_bed_prep_ready(state: State, status: Mapping[str, Any], completed_advs: Collection[str]) -> bool:
+    if state.inventory_dirty or wool_hunt_blocker(state, status, dedicated=True) or has_existing_bed(state):
+        return False
+    if not needs_wool_for_bed(state):
+        return not check_item_expr(state, "@bed_wood>=3") and not is_in_known_mine(state, feet_pos(status))
+    if not wool_weapon(state) or (
+        best_pickaxe(state) not in STONE_OR_BETTER_PICKS and "minecraft:story/upgrade_tools" not in completed_advs
+    ):
+        return False
+    tod = status.get("time_of_day")
+    after_midday = type(tod) in (int, float) and math.isfinite(tod) and tod % 24000 >= 6000
+    radius = WOOL_RADIUS if after_midday or same_color_wool_count(state) else 16
+    return wool_opportunity(state, status, radius=radius) is not None
 
 
 GOALS: tuple[GoalSpec, ...] = (
@@ -383,19 +402,20 @@ GOALS: tuple[GoalSpec, ...] = (
         tier="T1",
         score=5,
         skill="sleep_in_bed",
-        prereq_goals=("prep_wood",),
+        prereq_items=("@bed_wool_source", "@bed_wood>=3"),
         done_advancements=("minecraft:adventure/sleep_in_bed",),
-        gather_when_blocked=True,
         gather_fallbacks=(
-            ("@wood_equiv>=3", "gather_wood", (("count", 2),)),
+            ("@bed_wool_source", "gather_food", (("for_wool", True), ("cook", False))),
+            ("@bed_wood>=3", "gather_wood", (("count", 2),)),
         ),
         budget_s=150.0,
         max_fails_per_ep=3,
         stop_loss=True,
-        est_cost_s=45.0,
+        est_cost_s=12.0,
+        est_cost_without_items_s=45.0,
         stage="graduated",
-        editable_files=("code/mcagent/skills/survival.py", "code/mcagent/skills/survival_camp.py",
-                        "code/tests/test_survival.py"),
+        editable_files=("code/mcagent/skills/survival_camp.py", "code/mcagent/skills/survival_food.py",
+                        "code/tests/test_day1_wool_bed.py"),
     ),
     GoalSpec(
         id="plant_seed",
@@ -2161,6 +2181,13 @@ def eval_item_expr(state: State, expr: str) -> tuple[bool, int, int, str]:
         lhs = raw
         need = 1
 
+    if lhs == "@bed_wool_source":
+        cur = int(not needs_wool_for_bed(state))
+        return cur >= need, cur, need, f"床或羊毛来源 ({cur}/{need})"
+    if lhs == "@bed_wood":
+        cur = need if has_existing_bed(state) else bed_planks_available(state)
+        return cur >= need, cur, need, f"造床木板当量 ({cur}/{need})"
+
     assume_no_tbl = not has_known_table(state.pos)
     if assume_no_tbl:
         st_pos_tbl = state.st.get("pos") if isinstance(state.st, Mapping) else None
@@ -2635,6 +2662,11 @@ def effective_goal_cost(
     if (goal.id == "plant_seed" and state is not None and not state.inventory_dirty
             and any(state.count(seed) for seed in _EARLY_PLANT_SEEDS)):
         return 25.0
+    if goal.id == "sleep_in_bed" and state is not None and not state.inventory_dirty:
+        if not needs_wool_for_bed(state):
+            return goal.est_cost_s if check_item_expr(state, "@bed_wood>=3") else 24.0
+        if same_color_wool_count(state) and wool_opportunity(state, state.snapshot()):
+            return 28.0
     funded = state is not None and craft_inputs_ready(goal, state)
     estimate = goal.est_cost_s
     if not funded and goal.est_cost_without_items_s is not None:
@@ -3040,16 +3072,19 @@ def survival_readiness_multiplier(
     sleep_goal = step_goal.id == "sleep_in_bed" or root_goal.id == "sleep_in_bed"
     bed_ready = False
     if dim == "overworld" and sleep_goal:
+        if resolved_day is True and day_bed_prep_ready(state, st, completed_advs):
+            return mult * 2.8
         bed_ready = _has_sleep_bed_ready(state, resolved_memo, dim)
         if not bed_ready:
-            if sum(state.count(wool) for wool in _WOOL_ITEMS) >= 3:
-                bed_ready = resolved_day is False and plan_wool_dyeing(state) is not None
-            elif not (
+            bed_ready = resolved_day is False and plan_wool_dyeing(state) is not None
+            if not bed_ready and not (
                 hasattr(resolved_memo, "has_landmark")
                 and (resolved_memo.has_landmark("sheep_flock", dimension=dim)
                      or resolved_memo.has_landmark("sheep", dimension=dim))
             ):
                 mult *= 0.15
+        if _can_sleep_now(st) is True and bed_ready and resolved_day is not False:
+            return mult * 6.0
 
     # (c) Day/Night Dual-Track Weighting (Overworld only)
     if resolved_day is not None and dim == "overworld":

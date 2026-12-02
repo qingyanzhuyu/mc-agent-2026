@@ -24,14 +24,16 @@ _KELP_BLOCKS = ("kelp", "kelp_plant")
 _KELP_SIGHTLINE = AIR | {"water", "seagrass", "tall_seagrass", *_KELP_BLOCKS}
 
 
-def forage_move(ex, pos, *, rng, timeout: float, reason: str):
+def forage_move(ex, pos, *, rng, timeout: float, reason: str, stop_on=None):
     if timeout <= 0:
         return False
     try:
-        res = ex.move_to(pos=pos, rng=rng, timeout=timeout, retries=0)
+        res = ex.move_to(pos=pos, rng=rng, timeout=timeout, retries=0, stop_on=stop_on) if stop_on else (
+            ex.move_to(pos=pos, rng=rng, timeout=timeout, retries=0)
+        )
     except Replan as exc:
-        code = failure(exc)[0]
-        if code not in FOOD_MOVE_FAILURES or "抢占" in str(exc):
+        code, extra = failure(exc)
+        if code not in FOOD_MOVE_FAILURES or extra.get("cause") in ("hurt", "death") or "抢占" in str(exc):
             raise
         yield rec("move_to", pos=pos, error_code=code, reason=reason)
         return False

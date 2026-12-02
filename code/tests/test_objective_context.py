@@ -47,6 +47,7 @@ class ObjectiveContextTests(unittest.TestCase):
                 {"name": "cobblestone", "count": 5, "slot": 4},
                 {"name": "bread", "count": 3, "slot": 5},
                 {"name": "coal", "count": 2, "slot": 6},
+                {"name": "white_bed", "count": 1, "slot": 7},
             ]
         })
 
@@ -55,7 +56,7 @@ class ObjectiveContextTests(unittest.TestCase):
         planner.record_environment_block(
             make("sleep_in_bed"),
             EnvBlocked(
-                "附近无可用床 pos=[148, 63, -292]",
+                "附近无可安全放床的落脚点 pos=[148, 63, -292]",
                 missing_predicate="bed",
                 searched_volume="半径 32",
                 wake_on="chunk_moved",

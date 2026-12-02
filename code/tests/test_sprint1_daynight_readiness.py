@@ -649,10 +649,11 @@ class TestSurvivalPolicyLayer(unittest.TestCase):
         self.assertTrue(state.is_in_sealed_shelter())
 
     def test_night_bed_sleep_fast_path_and_guards(self) -> None:
-        # Triggers with white_bed, 3 white_wool + planks, or memo bed when night & hdist > 12
+        # Held bed, stocked bed recipe (including table), or remembered bed.
         for variant in (
             {"items": {"white_bed": 1, "cooked_beef": 4}},
-            {"items": {"white_wool": 3, "oak_planks": 4, "cooked_beef": 4}},
+            {"items": {"white_wool": 3, "oak_planks": 3, "crafting_table": 1, "cooked_beef": 4}},
+            {"items": {"white_wool": 3, "oak_planks": 7, "cooked_beef": 4}},
             {"items": {"cooked_beef": 4}, "memo_bed": True},
         ):
             _reset_globals()

@@ -51,7 +51,7 @@ from ..skills.shelter_work import (
     shelter_work_candidates,
 )
 from ..skills.sightline import STATION_EYE_REACH, block_cell, eye_to_block_dist
-from ..skills.survival_camp import _can_sleep_now
+from ..skills.survival_camp import has_existing_bed
 from ..skills.survey import SurveyIsland
 from ..skills.survival import _on_ground
 from ..skills.survival_farm import wheat_seed_search_ready
@@ -73,6 +73,7 @@ from ..skills.survival_food import (
 )
 from ..skills.world_memo import ALL_LOG_BLOCKS, format_memo_summary, memo_for
 from . import subgoals as subgoals_mod
+from .bed_dispatch import choose_bed_priority
 from .context import DecisionContext, ObjectiveRecord, count_pending_landmark_goals, is_daytime
 from .diamond_push import SMALL_GOALS, has_spare_pick
 from .goals import (
@@ -80,7 +81,7 @@ from .goals import (
     DEFAULT_CAMPAIGN_STAGES, GOALS, GOAL_MAP, HUB_DOWNSTREAM_THRESHOLD, OFFICIAL_CAMPAIGN_STAGES,
     IRON_OR_BETTER_PICKS,
     STONE_OR_BETTER_PICKS, GoalPlanStep, GoalSpec,
-    check_item_expr, compute_hub_goal_ids, craft_inputs_ready, diagnose_goal_gap, effective_goal_cost,
+    check_item_expr, compute_hub_goal_ids, craft_inputs_ready, day_bed_prep_ready, diagnose_goal_gap, effective_goal_cost,
     goal_opportunity_available,
     is_goal_achieved, is_goal_stopped_out, is_prereq_satisfied, normalize_goal_ids, rank_actionable_goals,
     resolve_active_goals,
@@ -115,12 +116,6 @@ _IRON_ARMOR = ("iron_chestplate", "iron_leggings", "iron_helmet", "iron_boots")
 _IRON_RESERVE_COSTS = {
     item: dict(RECIPES[item].ingredients)["iron_ingot"] for item in (*_IRON_ARMOR, "shield")
 }
-_WOOL_COLORS: tuple[str, ...] = (
-    "white", "orange", "magenta", "light_blue", "yellow", "lime", "pink", "gray",
-    "light_gray", "cyan", "purple", "blue", "brown", "green", "red", "black",
-)
-_BED_ITEMS: tuple[str, ...] = tuple(f"{c}_bed" for c in _WOOL_COLORS)
-_WOOL_ITEMS: tuple[str, ...] = tuple(f"{c}_wool" for c in _WOOL_COLORS)
 DEFAULT_HUB_COOLDOWN_S: float = 180.0
 DEFAULT_HUB_WAKE_MOVE_DIST: float = 32.0
 DEFAULT_HUB_MAX_RESTARTS: int = 8
@@ -464,7 +459,9 @@ def _uses_pick_reserve(skill: Skill) -> bool:
     )
 
 
-def _supplies(goal: GoalSpec, state: State):
+def _supplies(goal: GoalSpec, state: State, *, completed_advs=()):
+    if goal.id == "sleep_in_bed" and not day_bed_prep_ready(state, state.snapshot(), completed_advs):
+        return
     for requirement, name, args in goal.gather_fallbacks:
         if not check_item_expr(state, requirement):
             yield requirement, name, dict(args)
@@ -1013,7 +1010,7 @@ class RulePlanner:
                 continue
             bound, errs = bind_args(cls, sargs or {})
             if not errs:
-                yield cls.failure_scope(cls.goal.format(**bound), state)
+                yield cls(**bound).cooldown_key(state)
 
     def _clear_single_goal_cooldown(self, goal_id: str, state: State) -> None:
         for key in self._goal_cooldown_keys(goal_id, state):
@@ -1358,7 +1355,7 @@ class RulePlanner:
                 return
             bound, errs = bind_args(cls, args or {})
             if not errs:
-                keys.add(cls.failure_scope(cls.goal.format(**bound), state))
+                keys.add(cls(**bound).cooldown_key(state))
 
         if goal_id and goal_id in self.ledger_map:
             g = self.ledger_map[goal_id]
@@ -1750,7 +1747,7 @@ class RulePlanner:
                 if rec_inst is not None:
                     return rec_inst, rec_why
             if not ready or parent.gather_when_blocked:
-                for req_expr, fb_skill, fb_args in _supplies(parent, state):
+                for req_expr, fb_skill, fb_args in _supplies(parent, state, completed_advs=self.completed_advancements):
                     cand, _, _ = self._diagnose_skill(fb_skill, fb_args, state)
                     if cand is not None:
                         self._last_selected_goal_id = parent.id
@@ -1889,7 +1886,7 @@ class RulePlanner:
                     cooling_step_id = g.id
             if not ready or g.gather_when_blocked:
                 matched_fb = False
-                for req_expr, fb_skill, fb_args in _supplies(g, state):
+                for req_expr, fb_skill, fb_args in _supplies(g, state, completed_advs=self.completed_advancements):
                     matched_fb = True
                     inst, why_not, remaining = self._diagnose_skill(fb_skill, fb_args, state)
                     if inst is not None:
@@ -1986,6 +1983,9 @@ class RulePlanner:
             recovery = self._choose_safety_escape(state) or self._choose_mine_exit_pick_recovery(state)
             if recovery is not None:
                 return recovery
+
+        if st.get("is_sleeping") is True:
+            return PlanDecision(None, "idle", "已入睡，等服务端唤醒")
 
         if state.in_safe_mode:
             if not self.target_goal and is_night_shelter_window(st):
@@ -2160,6 +2160,9 @@ class RulePlanner:
                 if rec_sk is not None:
                     return PlanDecision(rec_sk, "rule", "已武装受控捡尸回收铁器以上物资")
 
+        if (bed_work := choose_bed_priority(self, state, st, collect_food_first=lease_hp_ok)) is not None:
+            return bed_work
+
         if (safe_12 and hp >= 12.0 and not state.in_safe_mode and not state.inventory_dirty
                 and (state.count("iron_ingot") >= 3 or state.count("diamond") >= 4)
                 and not state.get_recent_hurt(max_age_s=2.0)
@@ -2225,11 +2228,7 @@ class RulePlanner:
             if setup_sk is not None:
                 return PlanDecision(setup_sk, "rule", "冷启动石镐与熔炉就绪，自动建出生点营地箱(Tier 0)")
 
-        has_existing_or_held_bed = (
-            any(state.count(b) >= 1 for b in _BED_ITEMS)
-            or memo.has_station("bed", dimension=dim)
-            or (isinstance(camp, Mapping) and camp.get("bed") is not None)
-        )
+        has_existing_or_held_bed = dim == "overworld" and has_existing_bed(state)
 
         # 6.6 白天优先炼铁；黄昏无床时允许提前建避难所，已入夜维持原策略。
         shelter_tier = int(camp.get("shelter_tier", 0)) if isinstance(camp, Mapping) else 0
@@ -2279,20 +2278,6 @@ class RulePlanner:
             gf_cook = self._try_make("gather_food", {"target_restore": TWO_DAY_FOOD_RESTORE, "cook": True, "hunt": False}, state)
             if gf_cook is not None:
                 return PlanDecision(gf_cook, "rule", "营地有熔炉、食材与燃料，仅烹煮食物(不狩猎)")
-
-        # 8. Night Bed Sleep Fast-Path（提前到原版早夜 12542 / 雷暴抢睡，抢在 13000 刷怪前 23s 过夜）
-        has_wool_for_bed = any(state.count(w) >= 3 for w in _WOOL_ITEMS)
-        has_bed_ready = has_existing_or_held_bed or has_wool_for_bed
-        can_sleep_window = _can_sleep_now(st) is True
-        if can_sleep_window and dim == "overworld" and safe_gt_12 and has_bed_ready:
-            if not has_existing_or_held_bed and total_planks(state) < 3 and total_logs(state) < 1:
-                gw = self._try_make("gather_wood", {"count": 2}, state)
-                if gw is not None:
-                    return PlanDecision(gw, "rule", "夜晚持羊毛造床缺木料，先采原木")
-            else:
-                sleep_sk = self._try_make("sleep_in_bed", {}, state)
-                if sleep_sk is not None:
-                    return PlanDecision(sleep_sk, "rule", "夜晚安全入睡跳过黑夜并绑定重生点")
 
         if (craft := self._choose_night_pickaxe(state, st)) is not None:
             return craft
@@ -2466,7 +2451,7 @@ class RulePlanner:
             status, memo = state.snapshot(), memo_for(state)
 
             def chain_available(chain):
-                if reason := chain_opportunity_reason(chain, state, status, memo):
+                if reason := chain_opportunity_reason(chain, state, status, memo, completed_advs=self.completed_advancements):
                     card_hit("C-314", f"规则战术跳过 {reason}")
                     opportunity_reasons.append(reason)
                     return False
@@ -2984,7 +2969,7 @@ class RulePlanner:
                         cooling_goal_id = cooling_goal_id or g.id
                         shortest_cooldown = min(shortest_cooldown or remaining, remaining)
                 if not ready or g.gather_when_blocked:
-                    for req_expr, fb_skill, fb_args in _supplies(g, state):
+                    for req_expr, fb_skill, fb_args in _supplies(g, state, completed_advs=self.completed_advancements):
                         inst, _, remaining = self._diagnose_skill(fb_skill, fb_args, state)
                         if inst is not None:
                             self._last_selected_goal_id = g.id

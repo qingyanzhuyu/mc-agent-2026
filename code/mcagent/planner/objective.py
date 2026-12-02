@@ -226,11 +226,12 @@ def _format_hub_suspension_info(goal: "GoalSpec", susp: Any) -> SuspendedGoalInf
 
 
 def _local_opportunity_suspension(
-    goal: "GoalSpec", node: "GoalSpec", state: State, status: Mapping[str, Any], memo: WorldResourceMemo,
+    goal: "GoalSpec", node: "GoalSpec", state: State, status: Mapping[str, Any], memo: WorldResourceMemo, *,
+    completed_advs=(),
 ) -> Optional[SuspendedGoalInfo]:
     from ..loop.objective_opportunities import local_entity_or_sleep_reason
 
-    if not (reason := local_entity_or_sleep_reason(node, state, status, memo)):
+    if not (reason := local_entity_or_sleep_reason(node, state, status, memo, completed_advs=completed_advs)):
         return None
     if node is not goal:
         reason = f"前置「{node.title}」：{reason}"
@@ -272,7 +273,9 @@ def _objective_suspension(
         return SuspendedGoalInfo(goal.id, goal.title, goal.score, "", "no_tactical_skill", reason)
 
     for node in reversed(chain):
-        if info := _local_opportunity_suspension(goal, node, state, status, memo):
+        if info := _local_opportunity_suspension(
+            goal, node, state, status, memo, completed_advs=probe.completed_advancements,
+        ):
             return info
 
     goals_mod, _ = _loop_modules()

@@ -784,7 +784,7 @@ class MainLoop:
             base_types = _ROADSIDE_OVERWORLD_ENTITIES if overworld else _ROADSIDE_OPPORTUNITY_ENTITIES
             extra_types = self.planner.rules.roadside_opportunity_types() if isinstance(self.planner, CampaignPlanner) else ()
             types = tuple(dict.fromkeys((*base_types, *extra_types))) if extra_types else base_types
-            record_entities = bool(extra_types) or "hostile" in types
+            record_entities = overworld or bool(extra_types) or "hostile" in types
             if record_entities:
                 observed_at = time.monotonic()
             try:
@@ -1621,6 +1621,7 @@ class MainLoop:
                 # Startup, a new dimension and movement can all make a panorama due before planning.
                 self._maybe_radar_scan()
                 if decision is None:
+                    self._maybe_roadside_scan()
                     observe_camp_withdraw_access(self.executor, self.state)
                     observe_camp_deposit_access(self.executor, self.state)
                     observe_allay_approach(self.executor, self.state)
@@ -2134,8 +2135,6 @@ class MainLoop:
                     if target_reached and self.config.stop_on_goal:
                         stop_reason = "goal_reached"
                         goal_reached_now = True
-                    if ok and not goal_reached_now:
-                        self._maybe_roadside_scan()
 
                 if goal_reached_now:
                     break
