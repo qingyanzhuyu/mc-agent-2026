@@ -5,8 +5,8 @@ from unittest.mock import patch
 from mcagent.client import ApiError
 from mcagent.loop.starter_skills import CraftGear, _craft_with_space
 from mcagent.runtime import Replan
-from mcagent.skills.recipes import craft_bag_counts, craft_once, craft_recipe, craft_window_backoff_reason
-from mcagent.skills.survival_farm import PlantSeed, _craft_wooden_hoe
+from mcagent.skills.recipes import craft_recipe, craft_window_backoff_reason
+from mcagent.skills.survival_farm import _craft_wooden_hoe
 from mcagent.skills.testing import drive
 from test_t1_recipes import CraftWorld
 
@@ -20,54 +20,75 @@ class CraftWindowBackoffTests(TestCase):
         self.enterContext(patch("mcagent.skills.recipes.time.monotonic", side_effect=lambda: self.now))
         self.enterContext(patch("mcagent.skills.recipes.time.sleep"))
 
-    def test_spent_update_slot_escalates_across_recipes_but_requires_a_new_chunk(self):
+    def test_spent_update_slot_latches_the_inventory_window_after_two_chunks(self):
+        fail = (ApiError("window_timeout", _SLOT_TIMEOUT), {"jungle_log": -1})
         world = CraftWorld(
-            items={"acacia_log": 9, "acacia_planks": 3},
-            crafts=[(ApiError("window_timeout", _SLOT_TIMEOUT), {"acacia_log": -1})] * 3,
+            items={"jungle_log": 4, "stick": 2, "crafting_table": 1},
+            crafts=[fail, fail, fail],
         )
         ex, state = world.session()
+        pick = CraftGear(item="wooden_pickaxe")
 
-        def attempt(item):
-            bag = state.refresh_inventory(ex.client)
-            return craft_once(ex, state, item, state.count(item), craft_bag_counts(state, bag))
+        self.assertTrue(pick.can_start(state))
+        with self.assertRaisesRegex(Replan, "updateSlot:0.*材料减少"):
+            drive(craft_recipe(ex, state, "jungle_planks"), ex)
+        self.assertIn("剩余 30.0s", craft_window_backoff_reason(state, "stick"))
+        self.now += 30
+        self.assertIn("换区块", craft_window_backoff_reason(state, "jungle_planks"))
 
-        for index, delay in enumerate((30, 120, 300), start=1):
-            with self.subTest(delay=delay):
-                with self.assertRaisesRegex(Replan, "updateSlot:0.*材料减少"):
-                    attempt("acacia_planks")
-                self.assertIn(f"剩余 {delay:.1f}s", craft_window_backoff_reason(state, "stick"))
-                with self.assertRaisesRegex(Replan, "退避"):
-                    attempt("stick")
-                self.now += delay
-                self.assertFalse(PlantSeed().can_start(state))
-                self.assertFalse(CraftGear(item="wooden_pickaxe").can_start(state))
-                with self.assertRaisesRegex(Replan, "换区块"):
-                    attempt("acacia_planks")
-                self.assertEqual(world.items["acacia_log"], 9 - index)
-                world.st["pos"] = [index * 16 + 0.5, 64.0, 0.5]
-                state.set_status(world.status())
-                self.assertEqual(craft_window_backoff_reason(state, "stick"), "")
-        self.assertEqual(ex.acts, ["craft"] * 3)
+        world.st["pos"] = [16.5, 64.0, 0.5]
+        state.set_status(world.status())
+        self.assertTrue(pick.can_start(state))
+        with self.assertRaisesRegex(Replan, "updateSlot:0.*重连"):
+            drive(craft_recipe(ex, state, "jungle_planks"), ex)
 
-    def test_three_by_three_progress_does_not_unlock_the_failed_inventory_window(self):
+        self.now += 301
+        world.st["pos"] = [32.5, 64.0, 0.5]
+        state.set_status(world.status())
+        self.assertIn("重连", craft_window_backoff_reason(state, "jungle_planks"))
+        self.assertIn("重连", craft_window_backoff_reason(state, "stick"))
+        self.assertFalse(pick.can_start(state))
+        self.assertIn("重连", CraftGear.blocked(state))
+        with self.assertRaisesRegex(Replan, "重连"):
+            drive(pick.run(ex, state), ex)
+        with self.assertRaisesRegex(Replan, "重连"):
+            drive(craft_recipe(ex, state, "jungle_planks"), ex)
+        self.assertEqual([args["item"] for op, args in world.calls if op == "craft"],
+                         ["jungle_planks", "jungle_planks"])
+        self.assertEqual(world.items["jungle_log"], 2)
+
+    def test_inventory_latch_survives_three_by_three_progress_but_not_disconnect(self):
+        fail = (ApiError("window_timeout", _SLOT_TIMEOUT), {"acacia_log": -1})
         world = CraftWorld(
             items={"acacia_log": 9, "acacia_planks": 3, "stick": 2, "crafting_table": 1},
-            tables=[(2, 64, 0)],
+            tables=[(18, 64, 0)],
             crafts=[
-                (ApiError("window_timeout", _SLOT_TIMEOUT), {"acacia_log": -1}),
+                fail, fail,
                 ({"gained": 1, "used_table": True}, {"wooden_hoe": 1, "acacia_planks": -2, "stick": -2}),
+                ({"gained": 4}, {"acacia_planks": 4, "acacia_log": -1}),
             ],
         )
         ex, state = world.session()
         with self.assertRaisesRegex(Replan, "updateSlot:0"):
             drive(craft_recipe(ex, state, "acacia_planks", goal_qty=7), ex)
-        drive(_craft_wooden_hoe(ex, state), ex)
         self.now += 30
-        with self.assertRaisesRegex(Replan, "换区块"):
-            drive(craft_recipe(ex, state, "acacia_planks", goal_qty=5), ex)
+        world.st["pos"] = [16.5, 64.0, 0.5]
+        state.set_status(world.status())
+        with self.assertRaisesRegex(Replan, "updateSlot:0"):
+            drive(craft_recipe(ex, state, "acacia_planks", goal_qty=7), ex)
+        self.assertTrue(CraftGear(item="wooden_pickaxe").can_start(state))
+        drive(_craft_wooden_hoe(ex, state), ex)
+        world.st["dimension"] = "the_nether"
+        state.set_status(world.status())
+        self.assertIn("重连", craft_window_backoff_reason(state, "acacia_planks"))
+
+        with patch.object(world, "events", return_value={"events": [{"seq": 1, "type": "disconnected"}],
+                                                         "last_seq": 1}):
+            state.drain(world)
+        drive(craft_recipe(ex, state, "acacia_planks", goal_qty=5), ex)
         self.assertEqual([args["item"] for op, args in world.calls if op == "craft"],
-                         ["acacia_planks", "wooden_hoe"])
-        self.assertEqual(state.count("wooden_hoe"), 1)
+                         ["acacia_planks", "acacia_planks", "wooden_hoe", "acacia_planks"])
+        self.assertEqual((state.count("wooden_hoe"), state.count("acacia_planks")), (1, 5))
 
     def test_spent_empty_receipt_blocks_both_callers_even_with_no_retry_budget(self):
         for runner in (_craft_with_space, craft_recipe):

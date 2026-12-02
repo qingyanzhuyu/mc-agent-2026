@@ -223,7 +223,7 @@ def _output_take_scope(ex: Executor, state: State) -> tuple | None:
     if status.get("alive") is False or status.get("ready") is False:
         return None
     # The existing runtime session counter also observes disconnects with an unchanged token.
-    return (state.world_scope(), state._in_wall_session, getattr(ex.client, "token", None), ex._preempt_epoch)
+    return (state.world_scope(), state.connection_epoch, getattr(ex.client, "token", None), ex._preempt_epoch)
 
 
 def _take(

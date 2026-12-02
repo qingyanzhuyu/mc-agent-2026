@@ -211,6 +211,7 @@ class State:
         self.events: deque = deque(maxlen=400)
         self.deaths: deque = deque(maxlen=20)  # 本机 monotonic 秒时间戳，免疫客户端/服务端时钟差
         self.death_epoch = 0  # 单调计数，不随近期死亡队列滚动。
+        self.connection_epoch = 0  # Observed disconnects and backend/character changes, not respawns.
         self._dimension_epoch = 0
         self._world_dimension = ""
         self.inventory: dict = {}
@@ -231,7 +232,6 @@ class State:
         self._fire_cells: dict[tuple[str, tuple[int, int, int]], float] = {}
         self._fire_exits_tried: set[tuple[int, int, int]] = set()
         self._in_wall: InWallHurt | None = None
-        self._in_wall_session = 0
         self._in_wall_episode = 0
         self._in_wall_cut_used = False
         self._events_have_more = False
@@ -372,7 +372,7 @@ class State:
         if _move_coordinate(hp) and _move_coordinate(prev_hp) and hp < prev_hp:
             self._wake_safety()
         if was_booted and (st.get("server"), st.get("username")) != (self.st.get("server"), self.st.get("username")):
-            self._in_wall_session += 1
+            self.connection_epoch += 1
             self._entity_evidence_since = time.monotonic()
             self._reset_in_wall()
         self._observe_dimension(st.get("dimension"))
@@ -685,7 +685,7 @@ class State:
         with self._lock:
             booting = not self._events_booted
             last_seq = self.last_seq
-            scope = (self.world_scope(), self._in_wall_session)
+            scope = (self.world_scope(), self.connection_epoch)
         if not booting:
             result = client.events(since=last_seq, limit=limit)
             return self._consume_events(result, observed_scope=scope)
@@ -763,7 +763,7 @@ class State:
                         self._wake_safety()
                     self.safety_intent = None
                 elif etype in ("kicked", "disconnected"):
-                    self._in_wall_session += 1
+                    self.connection_epoch += 1
                     self._entity_evidence_since = now_mono
                     self._reset_in_wall()
                 elif etype == "hurt" and was_booted:
@@ -779,7 +779,7 @@ class State:
                     self._hurt_entity_at = -math.inf
                     if (
                         isinstance(ev.get("source_entity"), dict)
-                        and observed_scope == (self.world_scope(), self._in_wall_session)
+                        and observed_scope == (self.world_scope(), self.connection_epoch)
                         and seq is not None and seq > previous_seq
                     ):
                         age = 0.0 if ev_t_ms is None else max(
@@ -797,7 +797,7 @@ class State:
                             self._fire_hurt_at = max(self._fire_hurt_at, now_mono - age)
                     if (
                         _is_in_wall(ev.get("source")) and self.st.get("ready") and self.st.get("alive", True)
-                        and observed_scope == (self.world_scope(), self._in_wall_session)
+                        and observed_scope == (self.world_scope(), self.connection_epoch)
                         and seq is not None and seq > previous_seq
                         and (ev_t_ms is None or ref_t_ms - ev_t_ms <= 4000)
                     ):
