@@ -37,6 +37,7 @@ from ..skills.night_shelter import (
 )
 from ..skills.recipes import RECIPES
 from ..skills.shelter_work import (
+    NIGHT_FALLBACK_COBBLE_CAP,
     night_pickaxe_target, shelter_mining_safety_pause, shelter_mining_suspended, shelter_work_candidates,
 )
 from ..skills.sightline import STATION_EYE_REACH, eye_to_block_dist
@@ -2122,6 +2123,12 @@ class RulePlanner:
                         card_hit("C-249", "派发封口等待，采石须重新确认安全")
                         return PlanDecision(wait, "rule", f"洞内采石暂挂，等待安全稳定 ({pause[1]})")
                     return PlanDecision(wait, "rule", "剥土预算已用尽，封口等待新石面或天亮")
+            if (safe and info.get("kind") != "surface_box"
+                    and best_pickaxe(state) in STONE_OR_BETTER_PICKS
+                    and total_cobble(state) >= NIGHT_FALLBACK_COBBLE_CAP
+                    and (wait := self._try_make("night_shelter", {}, state)) is not None):
+                card_hit("C-242", "封口洞内圆石已足，派发等待")
+                return PlanDecision(wait, "rule", "洞内圆石库存已足，封口等待可采矿石、室内作业或天亮")
         return PlanDecision(None, "idle", "封口避难所内驻留，等待安全作业或天亮")
 
     def _night_surface_guard(self, state: State, st: Mapping[str, Any], reason: str) -> Optional[PlanDecision]:
@@ -2209,12 +2216,18 @@ class RulePlanner:
         ):
             iron_goal = self.ledger_map.get("smelt_iron") or GOAL_MAP["smelt_iron"]
             candidates.append(("smelt_iron", iron_goal.args_dict, "夜间无睡眠，转入矿道采铁冶炼"))
-        candidates.append(("mine_stone", {"count": 12}, "夜间无睡眠，转入矿道采石"))
 
         for sname, sargs, reason in candidates:
             sk = self._try_make(sname, sargs, state)
             if sk is not None:
                 return sk, reason
+        remaining = NIGHT_FALLBACK_COBBLE_CAP - total_cobble(state)
+        if remaining <= 0:
+            card_hit("C-242", "夜间圆石已足，跳过兜底采石")
+        elif (mine := self._try_make("mine_stone", {"count": min(12, remaining)}, state)) is not None:
+            if remaining < 12:
+                card_hit("C-242", "夜间兜底采石仅补到圆石库存上限")
+            return mine, "夜间无睡眠，转入矿道采石"
         return None
 
     def _choose_explore_fallback(
@@ -2308,6 +2321,19 @@ class RulePlanner:
                 return not (best_pickaxe(state) or best_axe(state))
         return True
 
+    def _choose_night_mine_wait(self, state: State) -> Optional[PlanDecision]:
+        if self.target_goal:
+            return None
+        st = state.snapshot()
+        if (is_night_pickaxe_window(st) and total_cobble(state) >= NIGHT_FALLBACK_COBBLE_CAP
+                and best_pickaxe(state) in STONE_OR_BETTER_PICKS
+                and (pos := st.get("pos")) and is_in_known_mine(state, pos)
+                and safe_for_night_work(state, st, clear_dist=12.0)):
+            # Local cooking, lease pickup and iron gear have already had priority.
+            card_hit("C-242", "安全矿道圆石已足，原地等待而非外迁")
+            return PlanDecision(None, "idle", "夜间圆石库存已足，留在矿道等待就地作业")
+        return None
+
     def choose(self, state: State) -> PlanDecision:
         self._last_selected_goal_id = None
         self._wood_stock_pending = None
@@ -2345,6 +2371,9 @@ class RulePlanner:
                         if remaining is not None:
                             cooling_goal_id = cooling_goal_id or g.id
                             shortest_cooldown = min(shortest_cooldown or remaining, remaining)
+
+            if (wait := self._choose_night_mine_wait(state)) is not None:
+                return wait
 
             # 其他可执行目标已先尝试；冷却时只有确实有环境挂起的目标才值得外迁。
             env_goal_id = None
@@ -2407,6 +2436,9 @@ class RulePlanner:
                 f"目标 {self.target_goal} 已达成或本轮已止损" if exhausted else f"等待聚焦目标 {self.target_goal} 恢复",
                 stop_episode=exhausted,
             )
+
+        if (wait := self._choose_night_mine_wait(state)) is not None:
+            return wait
 
         # 常规战役模式：已激活台账目标全部达成后维持基础物资安全库存并持续探索
         if total_logs(state) * 4 + total_planks(state) < 8 and self._wood_stock_allowed(state):

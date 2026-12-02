@@ -18,6 +18,9 @@ from mcagent.skills.mine_shaft import (
     plug_cave_breach,
 )
 from mcagent.skills.mining import MineStepUnsafe, mine_step
+from mcagent.skills.night_shelter import NightShelter
+from mcagent.skills.scripted_world import ScriptedWorld
+from mcagent.skills.shelter_work import shelter_work_candidates
 from mcagent.skills.testing import GridWorld, drive
 from mcagent.skills.world_memo import memo_for, reset_all_world_memos
 
@@ -378,12 +381,102 @@ class NightCheckMiningPolicyTests(unittest.TestCase):
         state.set_inventory({"items": [{"name": "oak_log", "count": 3, "slot": 0}]})
         craft = planner.choose(state).skill
         self.assertEqual((craft.name, craft.args["item"]), ("craft_gear", "wooden_pickaxe"))
-        state.set_inventory({"items": [{"name": "wooden_pickaxe", "count": 1, "slot": 0}]})
+        state.set_inventory({"items": [{"name": "wooden_pickaxe", "count": 1, "slot": 0},
+                                       {"name": "cobblestone", "count": 15, "slot": 1}]})
         mine = planner.choose(state).skill
         self.assertEqual((mine.name, mine.args["count"]), ("mine_stone", 12))
         self.assertTrue(mine.args["night_start"])
         state.set_status({**state.snapshot(), "nearest_hostile": {"name": "zombie", "dist": 11.0}})
         self.assertEqual(planner.choose(state).skill.name, "night_shelter")
+
+    def test_safe_mine_at_cap_waits_then_resumes_iron_after_cooldown(self):
+        state = _make_night_state(pos=(0.5, 42.0, 0.5), items={
+            "stone_pickaxe": 1, "stone_sword": 1, "cobblestone": 80, "furnace": 1, "coal": 4,
+        })
+        memo = memo_for(state)
+        memo.set_mine_shaft((0, 64, 22), dimension="overworld", heading=(0, -1))
+        memo.update_mine_shaft(dimension="overworld", lowest_y=42, lowest_pos=(0, 42, 0))
+        planner = RulePlanner(ledger=())
+        SmeltIron().mark_failed()
+        wait = planner.choose(state)
+        self.assertIsNone(wait.skill)
+        self.assertFalse(wait.cooldown_blocked)
+        skill_base._COOLDOWN.clear()
+        self.assertEqual(planner.choose(state).skill.name, "smelt_iron")
+
+    @staticmethod
+    def _sealed_worksite(*, face="cobbled_deepslate", pick="stone_pickaxe", cobble=64, **items):
+        blocks = {(x, y, z): "bedrock" for x in range(-1, 4) for y in range(63, 67) for z in range(-1, 2)}
+        del blocks[0, 64, 0], blocks[0, 65, 0]
+        blocks[1, 65, 0] = face
+        blocks[2, 65, 0] = "cobbled_deepslate"
+        world = ScriptedWorld(blocks=blocks, items={pick: 1, "cobblestone": cobble, **items})
+        world.st.update(dimension="overworld", is_day=False, time_of_day=18000)
+        ex, state = world.session()
+        state.set_sealed_shelter({
+            "pos": state.pos, "dim": "overworld", "kind": "dig3_fill1", "cap": (0, 66, 0),
+            "exit_cells": ((-1, 65, 0),), "exit_plan": {"seal_cells": ((0, 66, 0),)},
+        })
+        return world, ex, state
+
+    def test_shelter_stock_cap_leaves_food_iron_and_gear_work_available(self):
+        for items, expected in (
+            ({}, set()),
+            ({"raw_iron": 2, "furnace": 1, "coal": 2}, {"smelt_shelter_iron"}),
+            ({"beef": 2, "furnace": 1, "coal": 2}, {"gather_food"}),
+            ({"iron_ingot": 3, "crafting_table": 1, "stick": 2}, {"craft_iron_gear", "craft_gear"}),
+        ):
+            with self.subTest(items=items):
+                _, _, state = self._sealed_worksite(**items)
+                info = state.get_sealed_shelter()
+                self.assertEqual({name for name, _ in shelter_work_candidates(state, info)}, expected)
+
+    def test_sealed_stone_fallback_stops_after_reaching_stock_cap(self):
+        world, ex, state = self._sealed_worksite(cobble=63)
+        planner = RulePlanner()
+        mine = planner.choose(state).skill
+        self.assertEqual(mine.name, "mine_stone")
+        drive(mine, ex, state)
+        self.assertEqual(state.count("cobbled_deepslate"), 1)
+        self.assertIn((2, 65, 0), world.blocks)
+        self.assertNotIn("mine_stone", [name for name, _ in shelter_work_candidates(state, state.get_sealed_shelter())])
+
+    def test_at_cap_shelter_wait_hands_off_only_safe_harvestable_ore(self):
+        for face, pick, under, ready in (
+            ("cobbled_deepslate", "stone_pickaxe", "bedrock", False),
+            ("diamond_ore", "stone_pickaxe", "bedrock", False),
+            ("coal_ore", "stone_pickaxe", "lava", False),
+            ("coal_ore", "iron_pickaxe", "bedrock", True),
+        ):
+            with self.subTest(face=face, pick=pick, under=under):
+                world, ex, state = self._sealed_worksite(face=face, pick=pick, cobble=80)
+                world.blocks[1, 64, 0] = under
+                planner = RulePlanner()
+                wait = planner.choose(state).skill
+                self.assertIsInstance(wait, NightShelter)
+                if ready:
+                    world.queue("get_entities", {"entities": []})
+                self.assertEqual(wait._wake_for_work(ex, state, state.snapshot(), state.get_sealed_shelter(),
+                                                    time.monotonic()), ready)
+                if not ready:
+                    self.assertIsInstance(planner.choose(state).skill, NightShelter)
+                    self.assertEqual(ex.acts, [])
+                    continue
+
+                def mine_coal(w, *, pos, collect, **_):
+                    self.assertTrue(collect)
+                    self.assertEqual(w.blocks.pop(tuple(pos)), "coal_ore")
+                    w.items["coal"] = 1
+                    return {"dug": "coal_ore"}
+
+                world.queue("dig", mine_coal)
+                mine = planner.choose(state).skill
+                self.assertEqual(mine.name, "mine_stone")
+                drive(mine, ex, state)
+                self.assertEqual(state.count("coal"), 1)
+                self.assertIn((2, 65, 0), world.blocks)
+                self.assertEqual(world.blocks[0, 66, 0], "bedrock")
+                self.assertIsInstance(planner.choose(state).skill, NightShelter)
 
 
 if __name__ == "__main__":

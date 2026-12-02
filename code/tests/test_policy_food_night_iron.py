@@ -141,6 +141,42 @@ class FoodAndNightIronTests(unittest.TestCase):
         self.assertEqual(equips, [("shield", "off-hand"), ("iron_boots", "feet")])
         self.assertEqual(self.planner.select(state, []).skill.name, "mine_diamond")
 
+    def test_night_stone_fallback_uses_remaining_stock_after_ore_cooldown(self):
+        for pick in ("stone_pickaxe", "iron_pickaxe"):
+            with self.subTest(pick=pick):
+                make("smelt_iron", {}).mark_failed(cooldown_s=60)
+                make("mine_diamond", {}).mark_failed(cooldown_s=60)
+                world = GridWorld(items={pick: 1, "furnace": 1, "coal": 4, "cobblestone": 57})
+                world.st.update(dimension="overworld", is_day=False, time_of_day=16000)
+                _, state = world.session()
+                for deepslate, want in ((23, None), (7, None), (6, 1), (0, 7)):
+                    with self.subTest(deepslate=deepslate):
+                        world.items["cobbled_deepslate"] = deepslate
+                        state.set_inventory(world.inventory())
+                        selected = self.planner.rules._choose_night_mining_skill(state)
+                        if want is None:
+                            self.assertIsNone(selected)
+                        else:
+                            self.assertEqual((selected[0].name, selected[0].args["count"]), ("mine_stone", want))
+                world.items["cobblestone"] = 20
+                state.set_inventory(world.inventory())
+                selected = self.planner.rules._choose_night_mining_skill(state)
+                self.assertEqual((selected[0].name, selected[0].args["count"]), ("mine_stone", 12))
+
+    def test_explicit_nether_supply_can_mine_above_night_stock_cap(self):
+        world = GridWorld(items={"diamond_pickaxe": 1, "cobblestone": 80, "obsidian": 10,
+                                 "flint_and_steel": 1, "shield": 1, "cooked_beef": 24})
+        world.st.update(dimension="overworld", is_day=False, time_of_day=16000)
+        _, state = world.session()
+        state.set_inventory({**world.inventory(), "armor": {
+            slot: {"name": item, "count": 1} for slot, item in (
+                ("head", "iron_helmet"), ("chest", "iron_chestplate"),
+                ("legs", "iron_leggings"), ("feet", "golden_boots"),
+            )
+        }})
+        skill, reason, _ = self.planner.rules._apply_nether_preflight(state, "build_and_enter_portal", {})
+        self.assertEqual(skill.name, "mine_stone", reason)
+
     def test_dusk_only_crafts_at_safe_surface_distance(self):
         world = GridWorld(items={"stone_pickaxe": 1, "iron_ingot": 3, "stick": 2})
         world.st.update(is_day=True, time_of_day=12600, nearest_hostile={"name": "zombie", "dist": 11.5})

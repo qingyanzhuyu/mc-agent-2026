@@ -29,6 +29,7 @@ _COAL_ORES = frozenset({"coal_ore", "deepslate_coal_ore"})
 _IRON_ORES = frozenset({"iron_ore", "deepslate_iron_ore"})
 _DIAMOND_ORES = frozenset({"diamond_ore", "deepslate_diamond_ore"})
 MINING_DROPS = ("coal", "raw_iron", "diamond")
+NIGHT_FALLBACK_COBBLE_CAP = 64
 _SOFT_BUDGET_PROBE_INTERVAL_S = 30.0
 _COVER = _SOFT_DIG_BLOCKS | _HARD_DIG_BLOCKS | _DIAMOND_ORES | {
     "bedrock", "crafting_table", *_FOOD_STATIONS, *_IRON_STATIONS,
@@ -123,10 +124,21 @@ def shelter_work_candidates(state, info, *, now=None):
     entered_at = info.get("entered_at")
     if entered_at is not None and (monotonic() if now is None else now) - entered_at < 25.0:
         return
-    if (not info.get("mining_exhausted") and not shelter_mining_suspended(info)
-            and not shelter_mining_safety_pause(state, info)
-            and (pick in STONE_OR_BETTER_PICKS or (pick == "wooden_pickaxe" and total_cobble(state) < 16))):
+    if info.get("mining_exhausted") or shelter_mining_suspended(info) or shelter_mining_safety_pause(state, info):
+        return
+    cobble = total_cobble(state)
+    if pick == "wooden_pickaxe" and cobble < 16:
         yield "mine_stone", {"count": 12}
+    elif pick in STONE_OR_BETTER_PICKS:
+        remaining = NIGHT_FALLBACK_COBBLE_CAP - cobble
+        if remaining > 0:
+            if remaining < 12:
+                card_hit("C-242", "封口兜底采石仅补到圆石库存上限")
+            yield "mine_stone", {"count": min(12, remaining)}
+        elif info.get("covered_ore_pick") == pick:
+            yield "mine_stone", {"count": 12}
+        else:
+            card_hit("C-242", "封口圆石已足且无可采矿石，跳过兜底采石")
 
 
 def _neighbors(cell):
@@ -284,27 +296,44 @@ def _dig_face(ex, state, info, cell, *, collect, needs_pick):
     return result
 
 
-def _mining_materials(pick):
-    materials = _STONE | _COAL_ORES
+def _mining_ores(pick):
+    ores = _COAL_ORES
     if pick in STONE_OR_BETTER_PICKS:
-        materials |= _IRON_ORES
+        ores |= _IRON_ORES
     if pick in _IRON_PICKS:
-        materials |= _DIAMOND_ORES
-    return materials
+        ores |= _DIAMOND_ORES
+    return ores
 
 
 def refresh_shelter_mining_evidence(ex, state, st, info, *, now):
-    """Recheck a suspended face from the waiting skill, without digging or unsealing."""
-    if not shelter_mining_suspended(info) or now < info["soft_budget_probe_at"]:
+    """Check covered faces during the existing wait poll, without digging or unsealing."""
+    from ..loop.starter_skills import total_cobble
+
+    suspended = shelter_mining_suspended(info)
+    if info.get("mining_exhausted") or (suspended and now < info["soft_budget_probe_at"]):
+        return
+    ore_only = total_cobble(state) >= NIGHT_FALLBACK_COBBLE_CAP
+    if not suspended and not ore_only:
         return
     pick = best_pickaxe(state)
-    if not pick:
+    if not pick or (ore_only and pick not in STONE_OR_BETTER_PICKS):
         return
-    target = _covered_face(ex, state, st, info, materials=_mining_materials(pick), has_pick=True, probe=True)
-    if target is not None and shelter_seals_intact(ex, state, info):
-        del info["soft_budget_probe_at"]
-    else:
-        info["soft_budget_probe_at"] = now + _SOFT_BUDGET_PROBE_INTERVAL_S
+    ores = _mining_ores(pick)
+    target = _covered_face(ex, state, st, info, materials=ores if ore_only else ores | _STONE,
+                           has_pick=True, probe=True)
+    if suspended:
+        if target is not None and shelter_seals_intact(ex, state, info):
+            del info["soft_budget_probe_at"]
+        else:
+            info["soft_budget_probe_at"] = now + _SOFT_BUDGET_PROBE_INTERVAL_S
+            target = None
+    if ore_only:
+        observed_pick = pick if target is not None else None
+        previous = info.pop("covered_ore_pick", None)
+        if observed_pick is not None:
+            info["covered_ore_pick"] = observed_pick
+        if not suspended and previous == observed_pick:
+            return
     state.set_sealed_shelter(info)
 
 
@@ -343,15 +372,22 @@ def mine_in_shelter(ex, state, count, *, prepare_pick, check_pick):
         st, info = require_shelter_worksite(ex, state, mining_site=mining_site)
         if shelter_mining_suspended(info):
             raise _soft_budget_blocked()
+        if info.pop("covered_ore_pick", None) is not None:
+            state.set_sealed_shelter(info)
         pick = best_pickaxe(state)
         if not pick:
             raise Replan("洞内采矿没有可用的镐")
-        target = hard_face = _covered_face(ex, state, st, info, materials=_mining_materials(pick), has_pick=True)
-        if target is None:
+        ore_only = total_cobble(state) >= NIGHT_FALLBACK_COBBLE_CAP
+        ores = _mining_ores(pick)
+        materials = ores if ore_only else ores | _STONE
+        target = hard_face = _covered_face(ex, state, st, info, materials=materials, has_pick=True, probe=ore_only)
+        if target is None and not ore_only:
             target = _covered_face(ex, state, st, info, materials=_SOFT_DIG_BLOCKS, has_pick=False)
         if target is None:
             if gained_material():
                 return
+            if ore_only:
+                raise Replan("洞内圆石库存已足，未确认可安全采挖的暴露矿石")
             state.set_sealed_shelter({**info, "mining_exhausted": True})
             raise EnvBlocked("洞内可安全开挖侧壁已耗尽且未采到石头/矿石",
                              missing_predicate="covered_mining_face",
@@ -369,6 +405,8 @@ def mine_in_shelter(ex, state, count, *, prepare_pick, check_pick):
             st, info = require_shelter_worksite(ex, state, mining_site=mining_site)
             if not can_reach_block(ex, st, cell, reach=DIG_EYE_REACH):
                 raise Replan("洞内采矿站位已经变化")
+        if ore_only:
+            card_hit("C-242", "封口库存达上限，仅挖已核验可采矿石")
         result = yield from _dig_face(ex, state, info, cell, collect=needs_pick, needs_pick=needs_pick)
         if needs_pick:
             check_pick(state, result)
