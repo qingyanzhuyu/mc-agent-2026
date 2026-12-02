@@ -271,6 +271,13 @@ def _extract_escape_intent(state: State, *, physical_only: bool = False) -> Opti
         kind = raw.strip().lower()
         why = kind
 
+    if state.has_contact_fire(st):
+        if st.get("in_lava"):
+            return "escape_lava", "in_lava"
+        return "douse", "in_fire：接触火焰"
+    if isinstance(raw, Mapping) and raw.get("source") == "contact_fire":
+        kind = ""  # A monitor message can lag behind the verified retreat.
+
     if kind in _ESCAPE_INTENT_KINDS:
         norm = "escape_lava" if kind in ("escape_lava", "lava") else ("flee" if kind == "void_risk" else kind)
         return norm, why or norm
@@ -329,7 +336,7 @@ def _extract_escape_intent(state: State, *, physical_only: bool = False) -> Opti
 def _is_urgent_escape_hazard(state: State) -> bool:
     """判断当前是否存在应优先于进食与 safe_mode 的致命/贴脸敌怪抢占险情。"""
     st = state.snapshot()
-    if st.get("in_lava"):
+    if st.get("in_lava") or state.has_contact_fire(st):
         return True
     oxygen = st.get("oxygen")
     if st.get("submerged") and oxygen is not None:
@@ -366,6 +373,8 @@ def _is_urgent_escape_hazard(state: State) -> bool:
             return True
     raw = getattr(state, "safety_intent", None)
     if isinstance(raw, Mapping):
+        if raw.get("source") == "contact_fire":
+            return False
         now = time.monotonic()
         expires_at = raw.get("expires_at")
         if isinstance(expires_at, (int, float)) and not isinstance(expires_at, bool) and now >= float(expires_at):
@@ -1220,6 +1229,8 @@ class RulePlanner:
         esc = self._build_emergency_escape(intent, state, confirmed=relog_reason is not None or urgent)
         if esc is not None:
             return PlanDecision(esc, "rule", f"安全意图应急脱险 ({intent}: {why})", safety_escape=True)
+        if state.has_contact_fire():
+            return PlanDecision(None, "idle", "接触火焰未解除，等待安全短控")
         if mine_wait:
             return None  # Generic scout would recurse into the same mine exit.
         # 应急技能不可用或本轮失败尚在冷却：换 scout 的地形脱困路线，不立即重跑同一技能。
@@ -1606,6 +1617,9 @@ class RulePlanner:
         st = state.snapshot()
         if state.get_in_wall() is not None:
             return self._choose_safety_escape(state)
+        if state.has_contact_fire(st):
+            card_hit("C-227", "接触火焰期间拦截补粮补木等常规派发")
+            return self._choose_safety_escape(state) or PlanDecision(None, "idle", "等待确认已脱离火格")
         shelter = shelter_at_stance(state, st)
         if shelter is not None and (shelter.get("opening") or should_open_shelter(state, st)):
             return self._choose_shelter_work(state, st, shelter)
@@ -2906,7 +2920,7 @@ class CampaignPlanner:
     def _select_skill(self, state: State, recent_failures: list[str]) -> PlanDecision:
         if state.get_in_wall() is not None:
             return self.rules.choose_urgent_survival_or_safe_mode(state) or PlanDecision(None, "idle", "复核窒息状态")
-        if mine_exit_recovery_active(state):
+        if state.has_contact_fire() or mine_exit_recovery_active(state):
             self._last_selected_goal_id = self.rules._last_selected_goal_id = None
             recovery = self.rules.choose_urgent_survival_or_safe_mode(state)
             if recovery is not None:

@@ -10,6 +10,7 @@ from ..runtime import EnvBlocked, Replan
 from .base import failure, rec
 from .items import AIR, NAV_FAIL_CODES, PASSABLE_COVER, PLACEABLE_BLOCKS, bare
 from .nav import overlaps_player_aabb
+from .observations import fire_landing_blocked, observation_state
 from .observations import observe_block as _observed_block
 from .sightline import API_DIG_EYE_REACH, can_reach_block
 from .voxel_cache import has_batch_get_blocks, voxel_cache_for
@@ -177,6 +178,8 @@ _PASSABLE = AIR | PASSABLE_COVER
 def _standable_cell(ex, pos):
     """当前可见整格站位；局部移动和撤离的前置证据。"""
     x, y, z = _cell(pos)
+    if (state := observation_state(ex)) is not None and fire_landing_blocked(ex, state, (x, y, z), _state_dim(state)):
+        return False
     return (_safe_support(ex, (x, y - 1, z))
             and all(bare(_observed_block(ex, (x, y + dy, z)).get("name")) in _PASSABLE for dy in (0, 1)))
 

@@ -36,6 +36,7 @@ from .items import (
     total_placeable,
 )
 from .mining import SOLID_SUPPORT, MiningToolUnavailable
+from .observations import fire_landing_blocked
 from .ore_ledger import DIAMOND_OR_BETTER_PICK_ORDER, required_picks_for_ore
 from .sightline import block_cell, eye_to_block_dist
 from .voxel_cache import get_block_snapshot, voxel_cache_for
@@ -157,7 +158,8 @@ def _stand_waypoint(
 ) -> Optional[Pos]:
     cache = voxel_cache_for(state)
     pending = [cell for cell in candidates
-               if not cache.is_unreachable(_HOP_BLACKLIST, _hop_cluster(cell), dimension=dim)]
+               if not cache.is_unreachable(_HOP_BLACKLIST, _hop_cluster(cell), dimension=dim)
+               and not fire_landing_blocked(ex, state, cell, dim)]
     for start in range(0, len(pending), 8):
         group = pending[start:start + 8]
         blocks = cache.get_blocks_batch(ex.client, [p for cell in group for p in _hop_stance(cell)], dimension=dim)
@@ -288,6 +290,8 @@ def move_segmented(
         distance = math.dist(cur, point)
         final = distance <= limit and abs(point[1] - cur[1]) <= 6
         if final:
+            if fire_landing_blocked(ex, state, cell, dim):
+                raise NavRouteBlocked(f"分段目标为近期火格: {cell}")
             if avoid_water:
                 blocks = cache.get_blocks_batch(ex.client, _hop_stance(cell), dimension=dim)
                 if any(_wet_block(b) or bare(b.get("name")) in ("lava", "flowing_lava") for b in blocks.values()
@@ -401,6 +405,8 @@ def _step_recover(ex: "Executor", state: "State", target_pos: list[float], *,
                   protect: nav_control.Protect = None, sneak: bool = False,
                   unstick_on_stall: bool = True) -> Iterator[dict]:
     """Try guarded direct movement before the existing one-shot pathfinder."""
+    if fire_landing_blocked(ex, state, block_cell(target_pos), str(state.st.get("dimension") or "overworld")):
+        raise NavRouteBlocked(f"局部移动目标为近期火格: {target_pos}")
     if state.st.get("in_water") or state.st.get("submerged"):
         if (yield from nav_control.control_shore_climb(
             ex, state, tuple(map(math.floor, target_pos)), protected_fn=protect,

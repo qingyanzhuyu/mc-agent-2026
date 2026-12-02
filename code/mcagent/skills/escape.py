@@ -15,7 +15,9 @@ from typing import TYPE_CHECKING, Any, Callable, Generator, Optional
 
 from ..cardhit import card_hit
 from ..client import ApiError
-from ..runtime import Replan, effective_hostile_flee_dist, has_equipped_armor
+from ..runtime import (
+    CONTACT_FIRE_BLOCKS, Replan, effective_hostile_flee_dist, fire_contact_cells, has_equipped_armor,
+)
 from . import nav, nav_control
 from .base import failure, rec
 from .camp_plan import is_protected_cell
@@ -833,8 +835,40 @@ def _extract_water_pos(found: Any) -> Optional[list[float]]:
     return None
 
 
+def _observe_contact_fire(ex: "Executor", state: "State", st: dict, scope: tuple,
+                          observed_at: float) -> tuple[bool | None, frozenset[Cell]]:
+    pos = st.get("pos")
+    cells = list(fire_contact_cells(pos))
+    if not cells or st.get("ready") is False or st.get("alive") is False:
+        return None, frozenset()
+    blocks = client_get_blocks_batch(ex.client, cells, use_cache=False)
+    names = {cell: bare(blocks.get(cell, {}).get("name")) for cell in cells}
+    contact = state.note_fire_contact(scope, pos, names, observed_at)
+    return contact, frozenset(cell for cell, name in names.items() if name in CONTACT_FIRE_BLOCKS)
+
+
+def _leave_contact_fire(ex: "Executor", state: "State", st: dict, scope: tuple,
+                        observed_at: float) -> Generator[dict, None, bool]:
+    contact, burning = _observe_contact_fire(ex, state, st, scope, observed_at)
+    if contact is not True:
+        return contact is False and not state.has_contact_fire()
+    if not (yield from nav_control.control_leave_fire(ex, state, st, scope, burning)):
+        return False  # Unknown/unsafe exits must not fall through to a blind jump or A*.
+    observed_at = time.monotonic()
+    after = _refresh_status(ex, state)
+    contact, _ = _observe_contact_fire(ex, state, after, scope, observed_at)
+    if contact is False and not after.get("in_lava") and not state.has_contact_fire():
+        card_hit("C-227", "短控后无缓存复核已离开火焰接触范围")
+        return True
+    return False
+
+
 def _douse_or_escape_lava(ex: "Executor", state: "State") -> Generator[dict, None, bool]:
+    observed_at = time.monotonic()
+    scope = state.world_scope()
     st = _refresh_status(ex, state)
+    if not st.get("in_lava") and state.has_contact_fire(st):
+        return (yield from _leave_contact_fire(ex, state, st, scope, observed_at))
     if not st.get("on_fire") and not st.get("in_lava"):
         return True
 

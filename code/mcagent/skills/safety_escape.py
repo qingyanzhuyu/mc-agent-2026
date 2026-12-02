@@ -8,7 +8,7 @@ from typing import Any, Callable, Generator, Optional
 
 from ..cardhit import card_hit
 from ..client import ApiError
-from ..runtime import Replan, effective_hostile_flee_dist
+from ..runtime import Replan, State, effective_hostile_flee_dist
 from .base import Param, Skill, rec
 from .nav_control import control_flee_burst, control_surface_jump
 from .registry import register
@@ -149,10 +149,13 @@ class EmergencyEscape(Skill):
     _cover_taken: bool = False
     _pit_exit_threat: Optional[int] = None
     _wall_cleared: bool = False
+    _contact_fire: bool = False
 
     @staticmethod
     def _has_active_hazard(state: Any) -> bool:
         if callable(get_in_wall := getattr(state, "get_in_wall", None)) and get_in_wall() is not None:
+            return True
+        if isinstance(state, State) and state.has_contact_fire():
             return True
         intent_raw = getattr(state, "safety_intent", None)
         if isinstance(intent_raw, str) and intent_raw.strip():
@@ -207,6 +210,9 @@ class EmergencyEscape(Skill):
             self._sealed_corridor = False
             self._cover_taken = False
             self._pit_exit_threat = None
+            self._contact_fire = (
+                intent == "douse" and isinstance(state, State) and state.has_contact_fire(st) and not st.get("in_lava")
+            )
             if escape_step is not None:
                 gen = escape_step(ex, state, intent)
                 sealed_places = 0
@@ -235,7 +241,13 @@ class EmergencyEscape(Skill):
                 self._sealed_corridor = bool(ok and sealed_places >= 2)
                 self._pit_exit_threat = pit_exit if ok else None
                 self._cover_taken = bool(ok and cover_ok and pit_exit is None)
+                if intent == "douse" and not ok and (
+                    self._contact_fire or (isinstance(state, State) and state.has_contact_fire())
+                ):
+                    raise Replan("接触火焰脱险未完成：尚未确认离开火格")
             else:
+                if self._contact_fire:
+                    raise Replan("接触火焰脱险未完成：安全短控不可用")
                 ok = yield from _fallback_escape_step(ex, state, intent)
             if intent == "flee":
                 # Skill.step() treats any generator return as success. Fail here so
@@ -268,6 +280,10 @@ class EmergencyEscape(Skill):
             return "上浮未完成：仍处于水下或氧气未恢复"
 
         if intent == "douse":
+            if isinstance(state, State) and state.has_contact_fire(st):
+                return "接触火焰脱险未完成：仍处于火格或有未核对的火伤"
+            if self._contact_fire and not st.get("in_lava"):
+                return ""
             if not st.get("on_fire") and not st.get("in_lava"):
                 return ""
             return "灭火/脱岩浆未完成：仍处于着火或岩浆中"

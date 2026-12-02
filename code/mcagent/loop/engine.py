@@ -311,7 +311,7 @@ class MainLoop:
                 self._relog_escape_failure = None
         if now < self._relog_after or not st.get("ready") or nearest_dist > RELOG_HOSTILE_RADIUS:
             return False
-        if any(st.get(flag) for flag in ("in_lava", "submerged", "on_fire")):
+        if self.state.has_contact_fire(st) or any(st.get(flag) for flag in ("in_lava", "submerged", "on_fire")):
             return False  # Physical hazards need in-world escape.
         chunk = self._relog_chunk()
         if chunk is None or now < self._relog_chunk_after.get(chunk, -math.inf):
@@ -792,7 +792,8 @@ class MainLoop:
             )
             if kind in ("escape_lava", "lava") and not st.get("in_lava"):
                 should_clear = True
-            elif kind == "douse" and not st.get("on_fire") and not st.get("in_lava"):
+            elif (kind == "douse" and not st.get("on_fire") and not st.get("in_lava")
+                  and not self.state.has_contact_fire(st)):
                 should_clear = True
             elif kind == "surface" and not st.get("in_water") and not st.get("submerged"):
                 should_clear = True
@@ -808,12 +809,12 @@ class MainLoop:
                     clear_hurt()
 
     def _maybe_set_hurt_flee_intent(self, failed_name: str, extra: dict) -> None:
-        """先拉取受击来源；只有非窒息受击才能借敌情生成 flee 意图。"""
+        """先拉取受击来源；排除窒息或接触火焰后才借敌情生成 flee 意图。"""
         if failed_name == "emergency_escape":
             return
         if extra.get("cause", extra.get("interrupted_by")) != "hurt":
             return
-        if self.state.get_in_wall() is not None:
+        if self.state.get_in_wall() is not None or self.state.has_contact_fire():
             return
         # A hurt receipt can arrive on a skipped /events frame. The closest
         # hostile or an earlier hurt event cannot establish this hit's source.
@@ -822,7 +823,7 @@ class MainLoop:
         except ApiError as e:
             if e.kind == FATAL:
                 raise
-        if self.state.get_in_wall() is not None:
+        if self.state.get_in_wall() is not None or self.state.has_contact_fire():
             return
         st = self.state.snapshot()
         hostile = extra.get("nearest_hostile") or st.get("nearest_hostile")
@@ -1637,6 +1638,19 @@ class MainLoop:
                         release()
                     continue
 
+                escape_intent = (
+                    decision.skill.args.get("intent") if decision.skill.name == "emergency_escape" else None
+                )
+                in_wall_escape = escape_intent == "in_wall"
+                fire_escape = escape_intent == "douse" or (
+                    escape_intent in ("in_wall", "surface") and self.state.get_in_wall() is not None
+                )
+                if not fire_escape and self.state.has_contact_fire():
+                    card_hit("C-227", "派发前发现接触火焰，撤销已选常规技能")
+                    if callable(release := getattr(self.planner, "release_skill_materials", None)):
+                        release()
+                    continue
+
                 active_skill = decision.skill
                 last_env_scope = None
                 skill_start_pos = self._pos_tuple(self.state.st)
@@ -1648,7 +1662,6 @@ class MainLoop:
                 if callable(verifier) and before_counts is None:
                     before_counts = _inv_fingerprint(self.state.inventory) or {}
                 steps_at_skill_start = steps
-                in_wall_escape = active_skill.name == "emergency_escape" and active_skill.args.get("intent") == "in_wall"
                 relog_flee = (self.config.enable_mob_relog and active_skill.name == "emergency_escape"
                               and active_skill.args.get("intent") == "flee")
                 escape_step_hp = None
@@ -1686,6 +1699,9 @@ class MainLoop:
                         if self._is_dead_now():
                             died_during_skill = True
                             raise Replan("角色已死亡，中断当前技能等待重生")
+                        if not fire_escape and self.state.has_contact_fire():
+                            card_hit("C-227", "动作边界终止仍在执行的常规技能")
+                            raise Replan("接触火焰，交由安全脱险")
                         if self.state.get_in_wall() is not None and not in_wall_escape and not (
                             decision.safety_escape and active_skill.name == "emergency_escape"
                             and active_skill.args.get("intent") in ("surface", "douse")

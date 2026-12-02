@@ -3,8 +3,9 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+from ..cardhit import card_hit
 from ..client import ApiError
-from ..runtime import Replan, State
+from ..runtime import CONTACT_FIRE_BLOCKS, Replan, State
 from .items import bare
 from .voxel_cache import VoxelCache, get_block_snapshot, voxel_cache_for
 
@@ -38,6 +39,20 @@ def observe_block(ex, pos, *, require_snapshot: bool = True, force: bool = False
         if exc.code in ("not_loaded", "not_ready"):
             return {}
         raise
+
+
+def fire_landing_blocked(ex, state: State, cell: tuple[int, int, int], dimension: str) -> bool:
+    """Only veto remembered landing cells, not the server's unobserved A* path."""
+    x, y, z = cell
+    for at in (cell, (x, y + 1, z)):
+        if not state.is_known_fire_cell(at, dimension):
+            continue
+        name = bare(observe_block(ex, at, force=True).get("name"))
+        state.note_fire_cell(at, dimension, name)
+        if not name or name in CONTACT_FIRE_BLOCKS:
+            card_hit("C-227", "导航落点排除同维度近期火格")
+            return True
+    return False
 
 
 def refresh_inventory(ex, state) -> dict:

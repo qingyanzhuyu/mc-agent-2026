@@ -6,8 +6,9 @@ import time
 from collections.abc import Callable, Generator, Sequence
 from typing import TYPE_CHECKING
 
+from ..cardhit import card_hit
 from ..client import ApiError
-from ..runtime import Replan
+from ..runtime import CONTACT_FIRE_BLOCKS, Replan
 from .base import failure, rec
 from .items import AIR, PASSABLE_COVER, PLACEABLE_BLOCKS, bare
 from .mining import SOLID_SUPPORT
@@ -96,7 +97,8 @@ def _full(name: str) -> bool:
 
 def _guard(ex: Executor, pos: Pos, dx: float, dz: float, reach: float, *,
            landing: Cell | None = None, swim: bool = False, jump: bool = False,
-           unstick: bool = False, protected_fn: Protect = None, seen: dict[Cell, str] | None = None) -> bool:
+           unstick: bool = False, protected_fn: Protect = None, seen: dict[Cell, str] | None = None,
+           leaving_fire: frozenset[Cell] = frozenset()) -> bool:
     ix, y, iz = block_cell(pos)
     tx, ty, tz = landing if landing is not None else (ix, y, iz)
     sx, sz = tx - ix, tz - iz
@@ -140,7 +142,11 @@ def _guard(ex: Executor, pos: Pos, dx: float, dz: float, reach: float, *,
             shallow = (unstick or (ty < y and not lip) or (past and ty == y + 1 and not swim)) and (
                 floor in _OPEN and _full(names[x, fy - 2, z])
             )
-            if not (_full(floor) or shallow) or feet not in (_OPEN if jump else _WALK_CLEAR) or head not in _OPEN:
+            feet_clear = feet in (_OPEN if jump else _WALK_CLEAR) or (
+                feet in CONTACT_FIRE_BLOCKS and (x, fy, z) in leaving_fire
+            )
+            head_clear = head in _OPEN or (head in CONTACT_FIRE_BLOCKS and (x, fy + 1, z) in leaving_fire)
+            if not (_full(floor) or shallow) or not feet_clear or not head_clear:
                 return False
             if ty < y and lip and names[x, y + 1, z] not in _OPEN:
                 return False
@@ -283,6 +289,35 @@ def control_step_to(ex: Executor, state: State, target_pos: Pos, *, sneak: bool 
         st, pos = _after_jump(ex, state, before)
     return bool(pos and st.get("on_ground") and _dry(st) and block_cell(pos) == target
                 and _unit(pos, target_pos)[2] <= 0.4)
+
+
+def control_leave_fire(ex: Executor, state: State, st: dict, scope: tuple,
+                       burning: frozenset[Cell]) -> Flow:
+    """At most one press; only the already-overlapped fire is traversable."""
+    if not available(ex) or not _dry(st) or st.get("in_vehicle"):
+        return False
+    pos = st["pos"]
+    x, y, z = block_cell(pos)
+    sides = sorted(((x + dx, y, z + dz) for dx, dz in _CARDINAL),
+                   key=lambda c: math.hypot(c[0] + 0.5 - pos[0], c[2] + 0.5 - pos[2]))
+    seen: dict[Cell, str] = {}
+    # Prefer normal walking with verified runout; sneak can stop at the edge of a narrow ledge.
+    for sneak, ms, reach in ((False, 300, 1.75), (True, 450, 1.1)):
+        if not sneak and st.get("sneaking"):
+            continue
+        for cell in sides:
+            tx, _, tz = cell
+            dx, dz, dist = _unit(pos, (tx + 0.5, y, tz + 0.5))
+            if not _guard(ex, pos, dx, dz, max(dist, reach), seen=seen, leaving_fire=burning):
+                continue
+            if seen[cell] in CONTACT_FIRE_BLOCKS or seen[tx, y + 1, tz] in CONTACT_FIRE_BLOCKS:
+                continue
+            if not state.claim_fire_exit(scope, pos, cell):
+                continue
+            card_hit("C-227", "已核验干燥实底侧格后发送一次防坠短控")
+            return (yield from _pulse(ex, "contact_fire", forward=True, sneak=sneak,
+                                      yaw=math.atan2(-dx, -dz), ms=ms, stop_on=("death",)))
+    return False
 
 
 def control_climb_stair(ex: Executor, state: State, step_dir: tuple[int, int], *, steps: int = 1,

@@ -124,6 +124,9 @@ def _locked(method):
 
 _SUPPORT_CACHE_TTL_S = 1.5
 _ACTIVE_RISK_ACTIONS = frozenset({"move_to", "control", "attack", "shoot", "dismount"})
+CONTACT_FIRE_BLOCKS = frozenset({"fire", "soul_fire"})
+_CONTACT_FIRE_HURT_S = 4.0
+_FIRE_CELL_TTL_S = 120.0
 _IN_WALL_QUIET_S = 0.75
 _ENTITY_OBSERVATION_TTL_S = 15.0
 _FOOTING_HISTORY_S = 20.0
@@ -149,6 +152,17 @@ class EntityObservation:
     radius: float
     types: frozenset[str]
     rows: tuple[dict, ...]
+
+
+def fire_contact_cells(pos):
+    """Feet/body footprint including /status horizontal rounding (API §3.1)."""
+    if not _move_position(pos):
+        return
+    x, y, z = pos
+    for bx in range(math.floor(x - 0.35), math.floor(x + 0.35) + 1):
+        for bz in range(math.floor(z - 0.35), math.floor(z + 0.35) + 1):
+            for by in range(math.floor(y), math.ceil(y + 1.8)):
+                yield bx, by, bz
 
 
 def _edit_near_support(target: tuple, under: tuple) -> bool:
@@ -200,6 +214,10 @@ class State:
         self.sealed_shelter: Optional[dict[str, Any]] = None
         self.last_hurt_at: float = 0.0
         self.last_hurt_info: dict[str, Any] = {}
+        self._fire_hurt_at = -math.inf
+        self._fire_contact_unverified = False
+        self._fire_cells: dict[tuple[str, tuple[int, int, int]], float] = {}
+        self._fire_exits_tried: set[tuple[int, int, int]] = set()
         self._in_wall: InWallHurt | None = None
         self._in_wall_session = 0
         self._in_wall_episode = 0
@@ -244,6 +262,7 @@ class State:
         self.deaths.append(ts)
         self.death_epoch += 1
         self.sealed_shelter = None
+        self._clear_fire_contact()
         self._invalidate_support()
         self._reset_in_wall()
         self._wake_safety()
@@ -256,6 +275,7 @@ class State:
         if dim and dim != self._world_dimension:
             if self._world_dimension:
                 self._dimension_epoch += 1
+                self._clear_fire_contact()
             self._world_dimension = dim
             self._reset_in_wall()
 
@@ -553,6 +573,73 @@ class State:
             return None
         return copy.deepcopy(self.last_hurt_info)
 
+    def _clear_fire_contact(self) -> None:
+        self._fire_hurt_at = -math.inf
+        self._fire_contact_unverified = False
+        self._fire_exits_tried.clear()
+        if isinstance(self.safety_intent, dict) and self.safety_intent.get("source") == "contact_fire":
+            self.safety_intent = None
+
+    @_locked
+    def has_contact_fire(self, st: Optional[dict] = None) -> bool:
+        st = self.st if st is None else st
+        if st.get("alive") is False or st.get("ready") is False:
+            return False
+        now = time.monotonic()
+        if self._fire_contact_unverified or now - self._fire_hurt_at <= _CONTACT_FIRE_HURT_S:
+            return True
+        dim = self._world_dimension or "overworld"
+        return bool(self._fire_cells) and any(
+            now < self._fire_cells.get((dim, cell), -math.inf) for cell in fire_contact_cells(st.get("pos"))
+        )
+
+    @_locked
+    def is_known_fire_cell(self, cell: tuple[int, int, int], dimension: str) -> bool:
+        key = (dimension.strip().lower().removeprefix("minecraft:"), cell)
+        if time.monotonic() < self._fire_cells.get(key, -math.inf):
+            return True
+        self._fire_cells.pop(key, None)
+        return False
+
+    @_locked
+    def note_fire_cell(self, cell: tuple[int, int, int], dimension: str, name: str) -> None:
+        if not name:
+            return
+        key = (dimension.strip().lower().removeprefix("minecraft:"), cell)
+        if name not in CONTACT_FIRE_BLOCKS:
+            self._fire_cells.pop(key, None)
+            return
+        now = time.monotonic()
+        for old, expiry in tuple(self._fire_cells.items()):
+            if now >= expiry:
+                del self._fire_cells[old]
+        self._fire_cells[key] = now + _FIRE_CELL_TTL_S
+
+    @_locked
+    def note_fire_contact(self, scope, pos, names: dict, observed_at: float) -> bool | None:
+        """Publish a fresh footprint scan only for the same player position and life."""
+        if (scope != self.world_scope() or tuple(self.st.get("pos") or ()) != tuple(pos)
+                or self.st.get("ready") is False or self.st.get("alive") is False):
+            return None
+        for cell, name in names.items():
+            self.note_fire_cell(cell, scope[0], name)
+        if any(name in CONTACT_FIRE_BLOCKS for name in names.values()):
+            self._fire_contact_unverified = True
+            return True
+        if not names or not all(names.values()):
+            return None
+        if self._fire_hurt_at <= observed_at:
+            self._clear_fire_contact()
+        return False
+
+    @_locked
+    def claim_fire_exit(self, scope, pos, cell: tuple[int, int, int]) -> bool:
+        if (scope != self.world_scope() or tuple(self.st.get("pos") or ()) != tuple(pos)
+                or not self.has_contact_fire() or cell in self._fire_exits_tried):
+            return False
+        self._fire_exits_tried.add(cell)
+        return True
+
     def drain(self, client: Client, limit: int = 200) -> list[dict]:
         """首次启动先追平历史积压（防数小时前旧 death 误计为实时死亡），运行期每拍读一页防挤占急停额度。"""
         with self._event_fetch:
@@ -597,6 +684,7 @@ class State:
 
         if out:
             now_mono = time.monotonic()
+            now_wall = time.time()
             # 首批事件用同批最大服务端时间戳做相对年龄参照，彻底消除客户端时钟偏差
             ref_t_ms = max(
                 (int(e["t"]) for e in out if isinstance(e.get("t"), (int, float))),
@@ -613,6 +701,7 @@ class State:
                     self.invalidate_inventory()
                     self.last_hurt_at = 0.0
                     self.last_hurt_info = {}
+                    self._clear_fire_contact()
                     self._reset_in_wall()
                     self.safety_intent = None
                     if was_booted:
@@ -630,6 +719,7 @@ class State:
                 elif etype == "spawn":
                     self.last_hurt_at = 0.0
                     self.last_hurt_info = {}
+                    self._clear_fire_contact()
                     self._reset_in_wall()
                     if was_booted:
                         self._invalidate_support()
@@ -648,6 +738,15 @@ class State:
                         "damage": ev.get("damage"),
                         "health": ev.get("health"),
                     }
+                    if str(ev.get("source") or "").removeprefix("minecraft:").lower() == "in_fire":
+                        death_t = (self.st.get("last_death") or {}).get("t")
+                        age = 0.0 if ev_t_ms is None else max(
+                            0.0, now_wall - ev_t_ms / 1000.0, ((ref_t_ms or ev_t_ms) - ev_t_ms) / 1000.0,
+                        )
+                        if age <= _CONTACT_FIRE_HURT_S and not (
+                            isinstance(death_t, (int, float)) and ev_t_ms is not None and ev_t_ms <= death_t
+                        ):
+                            self._fire_hurt_at = max(self._fire_hurt_at, now_mono - age)
                     if (
                         _is_in_wall(ev.get("source")) and self.st.get("ready") and self.st.get("alive", True)
                         and observed_scope == (self.world_scope(), self._in_wall_session)
@@ -1315,6 +1414,11 @@ class Safety:
             and support.get("status_pos") == st.get("pos")
         ):
             add("void_risk", support["risk"])
+        # Do not let a second urgent stop interrupt an active in_wall retreat.
+        if hit is None and s.has_contact_fire(st):
+            card_hit("C-227", "接触火焰或同生命新鲜 in_fire 优先 urgent douse")
+            add("douse", "in_fire：接触火焰", source="contact_fire")
+            return out  # Nearby mobs and hunger must not preempt the guarded fire retreat.
         raw_hostile = st.get("nearest_hostile")
         hostile = raw_hostile if isinstance(raw_hostile, dict) else {}
         hostile_name = (
@@ -2142,6 +2246,7 @@ class SafetyMonitor:
             or st.get("submerged")
             or st.get("in_lava")
             or st.get("on_fire")
+            or self.state.has_contact_fire(st)
             or st.get("on_ground") is not True
             or st.get("in_vehicle")
             or st.get("held_controls")
