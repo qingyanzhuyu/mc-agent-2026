@@ -446,6 +446,7 @@ class WorldResourceMemo:
         self._spiral_rings_completed: dict[str, int] = {}
         self._survey_spiral_blocks: dict[str, tuple[Point3, float, float]] = {}
         self._void_edges: dict[str, list[tuple[int, int]]] = {}
+        self._objective_entities: tuple[tuple[str, int, int], float, tuple[dict, ...]] | None = None
         self.landmark_version: int = 0
 
     def __len__(self) -> int:
@@ -475,6 +476,7 @@ class WorldResourceMemo:
             self._spiral_rings_completed.clear()
             self._survey_spiral_blocks.clear()
             self._void_edges.clear()
+            self._objective_entities = None
             self.landmark_version = 0
 
     def set_spawn(self, pos: Any, *, dimension: str = "overworld", overwrite: bool = False) -> list[int]:
@@ -948,15 +950,30 @@ class WorldResourceMemo:
                 frozenset((dim, biome) for dim, biomes in self._confirmed_biomes.items() for biome in biomes),
             )
 
-    def copy_landmark_evidence_to(self, snapshot: WorldResourceMemo) -> None:
-        """Copy gate evidence to a new, unpublished worker memo."""
+    def record_objective_entities(self, scope: tuple[str, int, int], entities: Iterable[Mapping[str, Any]]) -> None:
+        """Keep one bounded §3.5 roadside observation, never persisted in a checkpoint."""
+        observed_at = self._clock()
+        rows = []
+        for entity in entities:
+            if not isinstance(entity, Mapping) or type(entity.get("id")) is not int:
+                continue
+            try:
+                pos = point3(entity.get("pos"))
+            except Replan:
+                continue
+            rows.append({**entity, "pos": pos})
+            if len(rows) == 40:  # §3.5 response cap
+                break
         with self._lock:
-            snapshot._landmarks = {
-                key: [(cell, dict(meta)) for cell, meta in anchors]
-                for key, anchors in self._landmarks.items()
-            }
-            snapshot.visited_biomes = {dim: biomes.copy() for dim, biomes in self.visited_biomes.items()}
-            snapshot._confirmed_biomes = {dim: biomes.copy() for dim, biomes in self._confirmed_biomes.items()}
+            self._objective_entities = scope, observed_at, tuple(rows)
+
+    def recent_objective_entities(self, scope: tuple[str, int, int], *, max_age_s: float) -> tuple[dict, ...]:
+        """Read-only view for goal screening, not evidence to target an entity."""
+        with self._lock:
+            sample = self._objective_entities
+        if sample is not None and sample[0] == scope and self._clock() - sample[1] <= max_age_s:
+            return sample[2]
+        return ()
 
     def biome_or_landmark_positions(self, req: str, *, dimension: str = "overworld") -> list[tuple[int, int, int]]:
         """按地标或群系表达（支持 `a|b` 与群系子变种前缀/后缀匹配）查询已记录锚点坐标。"""
@@ -1111,8 +1128,8 @@ class WorldResourceMemo:
                 delay = min(2 * previous[2], _SURVEY_SPIRAL_MAX_COOLDOWN_S)
             self._survey_spiral_blocks[dim] = (pos, self._clock() + delay, delay)
 
-    def is_survey_spiral_blocked(self, pos: Any, *, dimension: str) -> bool:
-        """位移满六格立即清除受阻记录；原地到期可重试，但保留退避记录。"""
+    def is_survey_spiral_blocked(self, pos: Any, *, dimension: str, prune: bool = True) -> bool:
+        """离开六格后视为不受阻；真实唤醒时才清除记录，原地到期保留退避。"""
         dim = _norm_dim(dimension)
         with self._lock:
             blocked = self._survey_spiral_blocks.get(dim)
@@ -1124,7 +1141,8 @@ class WorldResourceMemo:
             except Replan:
                 current_pos = None
             if current_pos is not None and math.dist(current_pos, blocked_pos) >= _SURVEY_SPIRAL_ESCAPE_DIST:
-                del self._survey_spiral_blocks[dim]
+                if prune:
+                    del self._survey_spiral_blocks[dim]
                 return False
             return self._clock() < until
 

@@ -1,10 +1,18 @@
-"""战斗叶目标的生命门槛优先于可展开的补料步骤。"""
+"""战略目标菜单区分可展开的前置、附近机会与生命门槛。"""
+import json
+import time
 import unittest
 
 from mcagent.loop import CampaignPlanner, reset_world_memo
-from mcagent.planner.objective import collect_objective_candidates, resolve_objective
-from mcagent.runtime import State
+from mcagent.loop.engine import LoopConfig, MainLoop
+from mcagent.loop.goals import GOAL_MAP, GoalSpec
+from mcagent.loop.strategy_async import dispatch_async_objective, poll_async_scheduler
+from mcagent.planner.llm import LLMClient
+from mcagent.planner.objective import collect_objective_candidates, render_objective_menu, resolve_objective
+from mcagent.runtime import EnvBlocked, State
+from mcagent.skills import Skill
 from mcagent.skills import base as skill_base
+from mcagent.skills.world_memo import memo_for
 
 
 class ObjectiveMenuExpandableTests(unittest.TestCase):
@@ -17,15 +25,22 @@ class ObjectiveMenuExpandableTests(unittest.TestCase):
         self.state.set_inventory({"items": []})
         self.completed_advs = {"minecraft:story/upgrade_tools"}
 
-    def set_health(self, health):
-        self.state.set_status({
+    def set_health(self, health, *, hostile=None):
+        status = {
             "ready": True, "alive": True, "health": health, "food": 20, "is_day": True,
             "dimension": "overworld", "on_ground": True, "pos": [0.5, 64, 0.5],
-        })
+        }
+        if hostile is not None:
+            status["nearest_hostile"] = {**hostile, "dist": 5}
+        self.state.set_status(status)
+        if hostile is not None:
+            memo_for(self.state).record_objective_entities(self.state.world_scope(), [hostile])
 
     def test_missing_wood_does_not_bypass_combat_health_gate(self):
         combat_goals = {"deflect_arrow", "kill_a_mob", "shoot_arrow", "ol_betsy"}
-        self.set_health(7.2)
+        # Satisfy the hunt opportunity gate even while its gear chain is incomplete.
+        hostile = dict(id=1, name="zombie", type="hostile", pos=[5.5, 64, 0.5], health=20)
+        self.set_health(7.2, hostile=hostile)
         eligible, suspended = collect_objective_candidates(self.state, completed_advs=self.completed_advs)
         eligible_ids = {g.goal_id for g in eligible}
         suspended_by_id = {g.goal_id: g for g in suspended}
@@ -35,7 +50,7 @@ class ObjectiveMenuExpandableTests(unittest.TestCase):
         self.assertEqual(suspended_by_id["deflect_arrow"].message, "当前生命不足 14 点，暂不切入挡箭")
         self.assertEqual(suspended_by_id["deflect_arrow"].wake_on, "health>=14")
 
-        self.set_health(14)
+        self.set_health(14, hostile=hostile)
         eligible, suspended = collect_objective_candidates(self.state, completed_advs=self.completed_advs)
         self.assertTrue(combat_goals <= {g.goal_id for g in eligible})
         self.assertFalse(combat_goals & {g.goal_id for g in suspended})
@@ -56,3 +71,187 @@ class ObjectiveMenuExpandableTests(unittest.TestCase):
         model, errors = resolve_objective(choice, self.state, focus_goals="deflect_arrow")
         self.assertEqual(errors, [])
         self.assertEqual(model.goal_id, "deflect_arrow")
+
+
+class _Ready(Skill):
+    name = "menu_ready"
+    goal = "test:menu_ready"
+
+
+class _CannotStart(Skill):
+    name = "menu_cannot_start"
+    goal = "test:menu_cannot_start"
+
+    def can_start(self, state):
+        return state.count("stick") >= 1
+
+
+def _goal(gid, skill, score):
+    return GoalSpec(id=gid, title=gid, tier="T1", score=score, skill=skill.name, stage="graduated")
+
+
+class _Roadside:
+    def __init__(self):
+        self.entities = []
+        self.calls = 0
+
+    def get_entities(self, *, radius, types):
+        self.calls += 1
+        return {"entities": [row for row in self.entities if row["name"] in types or row["type"] in types]}
+
+
+class ExpandableObjectiveMenuTests(unittest.TestCase):
+    def setUp(self):
+        reset_world_memo()
+        self.addCleanup(reset_world_memo)
+        skill_base._COOLDOWN.clear()
+        self.addCleanup(skill_base._COOLDOWN.clear)
+        self.state = State()
+        self.status = dict(pos=[0.5, 64, 0.5], dimension="overworld", ready=True, alive=True,
+                           on_ground=True, health=20, food=20, is_day=False, time_of_day=15000)
+        self.state.set_status(self.status)
+        self.inventory()
+
+    def inventory(self, **items):
+        self.state.set_inventory({"items": [{"name": name, "count": count} for name, count in items.items()]})
+
+    def test_suspended_reason_is_visible_and_rule_ranks_only_startable_targets(self):
+        blocked = _goal("cannot_start", _CannotStart, 100)
+        ready = _goal("parallel", _Ready, 5)
+        planner = CampaignPlanner(ledger=(blocked, ready), registry={s.name: s for s in (_CannotStart, _Ready)})
+        ctx = planner.build_context(self.state)
+        self.assertEqual([row.goal_id for row in ctx.eligible_goals], [ready.id])
+        self.assertIn(blocked.id, {row.goal_id for row in ctx.suspended_goals})
+        self.assertIn("当前不可启动", ctx.render())
+        self.assertEqual(planner.rule_objective(self.state).goal_id, ready.id)
+        self.inventory(stick=1)
+        self.assertEqual(planner.rule_objective(self.state).goal_id, blocked.id)
+
+    def test_env_and_hub_suspensions_keep_reason_without_leaking_position(self):
+        ready = _goal("mine_stone", _Ready, 5)
+        planner = CampaignPlanner(ledger=(ready,), registry={_Ready.name: _Ready})
+        kws = dict(ledger=(ready,), registry=planner.registry)
+        planner.rules.record_environment_block(_Ready(), EnvBlocked(
+            "附近没有裸石 pos=[12, 67, -33]", missing_predicate="rock", searched_volume="近处", wake_on="chunk_moved",
+        ), self.state)
+        eligible, suspended = collect_objective_candidates(self.state, environment_blocks=planner.rules._environment_blocks, **kws)
+        self.assertEqual(eligible, [])
+        self.assertEqual(suspended[0].wake_on, "chunk_moved")
+        rendered = render_objective_menu(eligible, suspended)
+        self.assertIn("附近没有裸石", rendered)
+        self.assertNotIn("[12, 67, -33]", rendered)
+        planner.rules.suspend_hub_goal(ready.id, state=self.state, reason="max_fails")
+        ctx = planner.build_context(self.state)
+        self.assertEqual(ctx.eligible_goals, ())
+        self.assertIn("枢纽目标临时挂起", ctx.render())
+
+    def test_no_opportunity_even_when_wood_sword_or_bucket_chain_is_expandable(self):
+        self.inventory(stone_pickaxe=1, iron_ingot=7)
+        eligible, suspended = collect_objective_candidates(self.state)
+        reasons = {row.goal_id: row.message for row in suspended}
+        for gid, expected in {
+            "breed_an_animal": "成对动物", "kill_a_mob": "落单", "tactical_fishing": "鱼", "sleep_in_bed": "无床",
+        }.items():
+            with self.subTest(gid=gid):
+                self.assertNotIn(gid, {row.goal_id for row in eligible})
+                self.assertIn(expected, reasons[gid])
+                obj, errs = resolve_objective({"goal_id": gid}, self.state)
+                self.assertIsNone(obj)
+                self.assertIn(expected, errs[0])
+        self.assertIn("iron_tools", {row.goal_id for row in eligible})
+
+    def test_existing_roadside_scan_reopens_opportunities_without_planning_io(self):
+        target_ids = ("breed_an_animal", "kill_a_mob", "tactical_fishing", "sleep_in_bed")
+        ledger = tuple(GOAL_MAP[gid] for gid in target_ids)
+        planner = CampaignPlanner(ledger=ledger, target_goal=target_ids)
+        world = _Roadside()
+        loop = MainLoop(world, self.state, None, planner, config=LoopConfig(enable_monitor=False), log=lambda *_: None)
+        self.inventory(stone_sword=1, wheat_seeds=2, water_bucket=1, white_bed=1)
+        hostile = dict(id=4, name="zombie", type="hostile", pos=[5.5, 64, 0.5], health=20)
+        self.state.set_status({**self.status, "nearest_hostile": {**hostile, "dist": 5}})
+        world.entities = [
+            dict(id=1, name="chicken", type="animal", pos=[3.5, 64, 0.5], health=4),
+            dict(id=2, name="chicken", type="animal", pos=[5.5, 64, 0.5], health=4),
+            dict(id=3, name="cod", type="other", pos=[9.5, 64, 0.5], health=3), hostile,
+        ]
+        loop._maybe_roadside_scan(force=True)
+        self.assertEqual({row.goal_id for row in planner.build_context(self.state).eligible_goals},
+                         set(target_ids) - {"sleep_in_bed"})
+        self.assertEqual(world.calls, 1)
+
+        world.entities[1]["baby"] = True
+        world.entities.append(dict(id=5, name="zombie", type="hostile", pos=[6.5, 64, 0.5], health=20))
+        loop._maybe_roadside_scan(force=True)
+        ctx = planner.build_context(self.state)
+        self.assertEqual({row.goal_id for row in ctx.eligible_goals}, {"tactical_fishing"})
+        self.assertEqual(world.calls, 2)
+        self.state.set_status(self.status)  # No nearby threat, so sleeping is now allowed.
+        self.assertIn("sleep_in_bed", {row.goal_id for row in planner.build_context(self.state).eligible_goals})
+
+        for dim in ("the_nether", "overworld"):
+            self.state.set_status({**self.status, "dimension": dim, "is_day": True, "time_of_day": 5000})
+        ctx = planner.build_context(self.state)
+        self.assertEqual(ctx.eligible_goals, ())
+        self.assertIn("白天", {row.goal_id: row.message for row in ctx.suspended_goals}["sleep_in_bed"])
+
+    def test_breeding_requires_the_observed_pair_to_match_available_feed(self):
+        goal = GOAL_MAP["breed_an_animal"]
+        self.inventory(wheat_seeds=2)
+        memo_for(self.state).record_objective_entities(self.state.world_scope(), [
+            dict(id=i, name="cow", type="animal", pos=[i + 2, 64, 1], health=10) for i in (1, 2)
+        ])
+        eligible, suspended = collect_objective_candidates(self.state, ledger=(goal,))
+        self.assertEqual(eligible, [])
+        self.assertIn("缺少对应饲料", suspended[0].message)
+        self.inventory(wheat=2)
+        eligible, _ = collect_objective_candidates(self.state, ledger=(goal,))
+        self.assertEqual([row.goal_id for row in eligible], [goal.id])
+
+    def test_menu_probe_can_see_a_wake_without_committing_it(self):
+        goal = _goal("parallel", _Ready, 5)
+        planner = CampaignPlanner(ledger=(goal,), registry={_Ready.name: _Ready})
+        memo = memo_for(self.state)
+        original = tuple(self.state.pos)
+        memo.record_survey_spiral_block(original, dimension="overworld")
+        error = EnvBlocked("外扩受阻", missing_predicate="exposed_route", searched_volume="近处",
+                           wake_on="survey_spiral_ready")
+        planner.rules.record_environment_block(_Ready(), error, self.state)
+        self.state.set_status({**self.status, "pos": [12.5, 64, 0.5]})
+        self.assertEqual([item.goal_id for item in planner.build_context(self.state).eligible_goals], [goal.id])
+        self.assertTrue(memo.is_survey_spiral_blocked(original, dimension="overworld"))
+        self.assertEqual(planner.rules.blocked_targets(self.state, goal.id, refresh=False), {goal.id: error})
+
+    def test_async_model_must_choose_an_offered_goal(self):
+        dormant = _goal("dormant", _CannotStart, 100)
+        just_failed = _goal("just_failed", _Ready, 200)
+        ready = _goal("parallel", _Ready, 5)
+        other = _goal("alternative", _Ready, 3)
+        prompts = []
+        replies = iter((just_failed.id, other.id))
+
+        def poster(url, headers, data, timeout, proxy):
+            prompts.append(json.loads(data)["messages"][-1]["content"])
+            answer = json.dumps({"goal_id": next(replies)})
+            return 200, json.dumps({"choices": [{"message": {"content": answer}, "finish_reason": "stop"}]})
+
+        rows = []
+        planner = CampaignPlanner(ledger=(dormant, just_failed, ready, other),
+                                  registry={s.name: s for s in (_CannotStart, _Ready)},
+                                  strategy="llm", llm=LLMClient(key="fake", fast_proxy="", poster=poster, log=None),
+                                  on_objective_telemetry=rows.append)
+        orch = planner._strategy
+        excluded = {just_failed.id}
+        self.assertEqual(planner.rule_objective(self.state, exclude_goals=excluded).goal_id, ready.id)
+        self.assertTrue(dispatch_async_objective(
+            orch, self.state, trigger="initial", prev_objective=None, prev_elapsed_s=0, now=time.monotonic(),
+            exclude_goals=excluded,
+        ))
+        planner.scheduler._worker.join(timeout=3)
+        self.assertFalse(planner.scheduler._worker.is_alive())
+        poll_async_scheduler(orch, self.state, time.monotonic())
+        self.assertEqual([row["goal_id"] for row in rows if row["adopted"]], [other.id])
+        self.assertIn("不在本次可选列表", prompts[1])
+        choices, suspended = prompts[0].split("被挂起目标（", 1)
+        self.assertNotIn("- dormant:", choices)
+        self.assertNotIn("- just_failed:", choices)
+        self.assertIn("- dormant:", suspended)

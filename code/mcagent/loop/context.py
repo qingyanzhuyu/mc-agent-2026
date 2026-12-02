@@ -13,6 +13,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Collection, Mapping, Optional, Sequence
 
 from ..planner.objective import (
+    OBJECTIVE_MENU_HEADER,
     Objective,
     ObjectiveCandidate,
     SuspendedGoalInfo,
@@ -427,7 +428,10 @@ class DecisionContext:
     def render_menu(self) -> str:
         return render_objective_menu(self.eligible_goals, self.suspended_goals)
 
-    def render(self, *, max_chars: int = MAX_CONTEXT_CHARS) -> str:
+    def render(
+        self, *, max_chars: int = MAX_CONTEXT_CHARS, offered_budgets: Optional[dict[str, float]] = None,
+    ) -> str:
+        """Render the prompt and, if requested, the budgets for exactly its visible choices."""
         if self.current_objective is None:
             cur_line = "当前Objective：无（首次决策）"
         else:
@@ -477,6 +481,8 @@ class DecisionContext:
         prefix = "\n\n".join(sections)
         full_text = f"{prefix}\n\n{menu_str}"
         if len(full_text) <= max_chars:
+            if offered_budgets is not None:
+                offered_budgets.update((c.goal_id, c.default_budget_s) for c in self.eligible_goals)
             return full_text
 
         # 超长台账保护：按边际 ROI 截取可选目标 Top-K，同时保留被挂起目标与唤醒条件，严格保证 <= max_chars
@@ -508,7 +514,7 @@ class DecisionContext:
             )
 
         ordered = [c for _, c in sorted(enumerate(self.eligible_goals), key=_roi_key, reverse=True)]
-        header = "可选目标（只能从这里选 goal_id）："
+        header = OBJECTIVE_MENU_HEADER
         total_elig = len(ordered)
         selected_lines: list[str] = []
         # 预留 footer 与 suspended_block 字符预算
@@ -522,6 +528,8 @@ class DecisionContext:
             if used + add_len > avail:
                 break
             selected_lines.append(line)
+            if offered_budgets is not None:
+                offered_budgets[item.goal_id] = item.default_budget_s
             used += add_len
 
         menu_lines = [header]

@@ -11,7 +11,7 @@ import copy
 import math
 import time
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Optional
+from typing import TYPE_CHECKING, Any, Collection, Optional
 
 from mcagent.cardhit import card_hit
 
@@ -22,7 +22,6 @@ from ..runtime import State, _inv_fingerprint, _move_position
 from ..skills import Skill
 from ..skills.base import _COOLDOWN
 from ..skills.night_shelter import is_night_shelter_window
-from ..skills.world_memo import memo_for
 from .context import is_daytime
 from .goals import is_goal_achieved
 
@@ -201,33 +200,25 @@ def dispatch_async_objective(
     prev_elapsed_s: float,
     now: float,
     landmark_goals: frozenset[str] = frozenset(),
+    exclude_goals: Collection[str] = (),
 ) -> bool:
     p = orch.planner
     if orch.scheduler is None or p.llm is None:
         return False
     orch.scheduler.config = state.config
     ctx = orch.build_context(
-        state, current_objective=prev_objective, current_objective_elapsed_s=prev_elapsed_s, now=now
+        state, current_objective=prev_objective, current_objective_elapsed_s=prev_elapsed_s,
+        now=now, exclude_goals=exclude_goals,
     )
     if len(ctx.eligible_goals) <= 1:
         return False
-    if landmark_goals and not any(
-        g.goal_id in landmark_goals and (prev_objective is None or g.goal_id != prev_objective.goal_id)
-        for g in ctx.eligible_goals
-    ):
+    offered_budgets: dict[str, float] = {}
+    rendered_ctx = ctx.render(offered_budgets=offered_budgets)
+    if len(offered_budgets) <= 1 or (landmark_goals and not any(
+        gid in landmark_goals and (prev_objective is None or gid != prev_objective.goal_id)
+        for gid in offered_budgets
+    )):
         return False
-    rendered_ctx = ctx.render()
-    state_snap = clone_state_for_worker(state)
-    # Worker validation needs the same discovery evidence as the rendered menu.
-    memo_for(state).copy_landmark_evidence_to(memo_for(state_snap))
-    reservation_snap = copy.deepcopy(p.reservations)
-    completed_snap = set(p.rules.completed_advancements)
-    fails_snap = dict(p.rules.ep_goal_fails)
-    elapsed_snap = dict(p.rules.ep_goal_elapsed)
-    blocks_snap = {key: block.copy() for key, block in p.rules._environment_blocks.items()}
-    hub_susp_snap = dict(p.rules._hub_suspensions)
-    abandoned_snap = set(p.rules._abandoned_goals)
-    expansion_holds_snap = frozenset(orch.active_expansion_holds(state, now))
     timeout_budget = max(0.05, float(state.config.model_timeout_s))
     llm_client = p.llm
 
@@ -237,21 +228,7 @@ def dispatch_async_objective(
         chosen_obj, errs, used = objective.choose_objective(
             llm_client,
             prompt_text,
-            state_snap,
-            ledger=p.rules.ledger,
-            registry=p.registry,
-            min_verified=p.min_verified,
-            include_stages=p.rules.include_stages,
-            focus_goals=p.target_goal,
-            completed_advs=completed_snap,
-            ep_goal_fails=fails_snap,
-            ep_goal_elapsed=elapsed_snap,
-            telemetry=p.rules.telemetry,
-            environment_blocks=blocks_snap,
-            reservation_book=reservation_snap,
-            hub_suspensions=hub_susp_snap,
-            abandoned_goals=abandoned_snap,
-            exclude_goals=expansion_holds_snap,
+            offered_budgets=offered_budgets,
             attempts=2,
             thinking=False,
             total_timeout=timeout_budget,
@@ -436,6 +413,7 @@ def poll_async_scheduler(orch: "StrategyOrchestrator", state: State, now: float)
                 orch.current_objective, outcome="switched", failure_kind="none", now=now, detail="采纳模型目标"
             )
         orch.apply_objective(validated, now=now)
+        card_hit("C-291", f"采纳模型目标 {validated.goal_id}")
         orch.emit_objective_telemetry(
             trigger=trigger, source="llm", obj=validated, ms=dt_ms,
             prompt_tokens=p_tok, completion_tokens=c_tok, adopted=True, replaced_goal_id=old_gid,

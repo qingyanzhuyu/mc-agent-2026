@@ -553,8 +553,10 @@ class _EnvironmentBlock:
             far_enough(site.position) for site in self.blocked_sites.values() if site.position is not None
         )
 
-    def _refresh_pending(self, failure: _EnvironmentFailure, state: State, status: dict,
-                         current: Optional[_ChunkPosition]) -> Optional[_EnvironmentFailure]:
+    def _refresh_pending(
+        self, failure: _EnvironmentFailure, state: State, status: dict,
+        current: Optional[_ChunkPosition], *, read_only: bool,
+    ) -> Optional[_EnvironmentFailure]:
         if failure.regional:
             if current is None:
                 return failure
@@ -565,11 +567,13 @@ class _EnvironmentBlock:
         wake_on = error.wake_on
         if wake_on in OBSERVATION_WAKES:
             if previous.is_ready(state, status):
-                card_hit("C-292", f"{self.observation_goal_id}: 看到符合条件的新观测，解封")
+                if not read_only:
+                    card_hit("C-292", f"{self.observation_goal_id}: 看到符合条件的新观测，解封")
                 return None
             if current is not None and failure.position is not None and current[0] != failure.position[0]:
-                reason = "冷却中且无新证据" if self.clock() < self.observation_cooldown_until else "换区块但无新证据"
-                card_hit("C-292", f"{self.observation_goal_id}: {reason}，保持挂起")
+                if not read_only:
+                    reason = "冷却中且无新证据" if self.clock() < self.observation_cooldown_until else "换区块但无新证据"
+                    card_hit("C-292", f"{self.observation_goal_id}: {reason}，保持挂起")
                 return replace(failure, position=None)
             # A deadline is not proof of a target. Even after the backoff,
             # only a qualifying observation can release this suspension.
@@ -584,7 +588,9 @@ class _EnvironmentBlock:
             return None if not shelter_mining_suspended(shelter_at_stance(state, status)) else failure
         if wake_on == "survey_spiral_ready":
             dim = status.get("dimension") or "overworld"
-            ready = dim != previous or not memo_for(state).is_survey_spiral_blocked(status.get("pos"), dimension=dim)
+            ready = dim != previous or not memo_for(state).is_survey_spiral_blocked(
+                status.get("pos"), dimension=dim, prune=not read_only,
+            )
             return None if ready else failure
         if isinstance(error, HuntStanceBlocked):
             # A different dimension neither inherits nor clears this observation.
@@ -597,13 +603,16 @@ class _EnvironmentBlock:
                     or not all(type(n) in (int, float) and math.isfinite(n) for n in pos)):
                 return failure
             if tuple(map(math.floor, pos)) != error.cell:
-                card_hit("C-206", "同维度落地换格，恢复猎怪候选")
+                if not read_only:
+                    card_hit("C-206", "同维度落地换格，恢复猎怪候选")
                 return None
             if not state.inventory_dirty and previous is not None and _inv_fingerprint(state.inventory) != previous[2]:
-                card_hit("C-289", "背包变化后恢复猎怪候选，重新复核站位")
+                if not read_only:
+                    card_hit("C-289", "背包变化后恢复猎怪候选，重新复核站位")
                 return None
             if has_new_ground_support(state, status, after=error.observed_at):
-                card_hit("C-206", "同格取得新的安全承重证据，恢复猎怪候选")
+                if not read_only:
+                    card_hit("C-206", "同格取得新的安全承重证据，恢复猎怪候选")
                 return None
             return failure
 
@@ -618,7 +627,7 @@ class _EnvironmentBlock:
         ready = obs is (wake_on == "day") if wake_on in ("day", "night") else previous is not None
         return None if ready else replace(failure, observation=obs)
 
-    def refresh(self, state: State, status: dict, current: Optional[_ChunkPosition]) -> None:
+    def refresh(self, state: State, status: dict, current: Optional[_ChunkPosition], *, read_only: bool = False) -> None:
         self._expire(self.clock())
         for cell, site in tuple(self.blocked_sites.items()):
             updated = site.update_inventory(state)
@@ -627,11 +636,13 @@ class _EnvironmentBlock:
             elif updated is not site:
                 self.blocked_sites[cell] = updated
         if self.pending is not None and self.pending.error.missing_predicate == "mine_exit_pickaxe":
-            if not mine_exit_recovery_active(state):
+            if not mine_exit_recovery_active(state, prune=not read_only):
                 self.pending = None
         elif self.pending is not None:
             pending = self.pending.update_inventory(state)
-            self.pending = None if pending is None else self._refresh_pending(pending, state, status, current)
+            self.pending = None if pending is None else self._refresh_pending(
+                pending, state, status, current, read_only=read_only,
+            )
 
         if current is None:
             return
@@ -970,15 +981,18 @@ class RulePlanner:
             for name in block.pending.observation.entity_types()
         ))
 
-    def refresh_environment_blocks(self, state: State) -> list[str]:
+    def refresh_environment_blocks(self, state: State, *, probe: bool = False) -> list[str]:
+        """Refresh owned block records; a probe never prunes world evidence or changes hub state."""
         self._extract_pos(state)
         if self._environment_blocks:
             status = state.snapshot()
             current = _environment_position(status)
             for key, block in list(self._environment_blocks.items()):
-                block.refresh(state, status, current)
+                block.refresh(state, status, current, read_only=probe)
                 if block.pending is None and not block.blocked_cells:
                     del self._environment_blocks[key]
+        if probe:
+            return []
 
         now = self._clock()
         woken_hubs: list[str] = []

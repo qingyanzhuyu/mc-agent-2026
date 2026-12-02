@@ -583,17 +583,19 @@ def remember_mine_exit_block(state: State) -> _PickWait:
     return wait
 
 
-def mine_exit_recovery_active(state: State) -> bool:
+def mine_exit_recovery_active(state: State, *, prune: bool = True) -> bool:
     wait = _PICK_WAITS.get(state)
     if wait is None:
         return False
     if wait.scope != state.world_scope() or state.is_in_sealed_shelter():
-        _PICK_WAITS.pop(state, None)
+        if prune:
+            _PICK_WAITS.pop(state, None)
         return False
     if not state.inventory_dirty:
         pick = pickaxe_for_ore(state, wait.ore) if wait.ore else best_pickaxe(state)
         if pick is not None and not _worn_pick(state):
-            _PICK_WAITS.pop(state, None)
+            if prune:
+                _PICK_WAITS.pop(state, None)
             return False
     return True
 

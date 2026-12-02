@@ -6,6 +6,7 @@ from mcagent.loop import GOAL_MAP, CampaignPlanner, reset_world_memo
 from mcagent.planner.objective import collect_objective_candidates, resolve_objective
 from mcagent.runtime import State
 from mcagent.skills import base as skill_base
+from mcagent.skills.world_memo import memo_for
 
 
 _LATE_GOALS = {"shiny_gear", "enchant_item", "enter_the_nether", "obtain_ancient_debris"}
@@ -18,8 +19,15 @@ class ObjectiveTierGateTests(unittest.TestCase):
         reset_world_memo()
         self.state = State()
         self.state.set_status({"ready": True, "alive": True, "health": 20, "food": 20,
-                               "is_day": True, "xp_level": 3})
+                               "is_day": True, "xp_level": 3, "on_ground": True,
+                               "dimension": "overworld", "pos": [0, 64, 0],
+                               "nearest_hostile": {"name": "zombie", "dist": 5}})
         self.set_items()
+        # Isolate the phase gates from the independent local opportunity gates.
+        memo_for(self.state).record_objective_entities(self.state.world_scope(), [
+            {"id": 1, "name": "cod", "type": "other", "pos": [4, 64, 0]},
+            {"id": 2, "name": "zombie", "type": "hostile", "pos": [5, 64, 0], "health": 20},
+        ])
 
     def set_items(self, *names: str) -> None:
         self.state.set_inventory({"items": [

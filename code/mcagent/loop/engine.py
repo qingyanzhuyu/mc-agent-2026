@@ -43,6 +43,7 @@ from ..skills.world_memo import (
 )
 from .auditor import SoakObserver
 from .goals import GOAL_MAP, GoalSpec, is_goal_achieved, normalize_goal_ids
+from .objective_opportunities import OBJECTIVE_ENTITY_TYPES
 from .policy import CampaignPlanner, PlanDecision
 
 
@@ -127,6 +128,7 @@ _ROADSIDE_OPPORTUNITY_ENTITIES: tuple[str, ...] = (
     "piglin_brute",
 )
 _ROADSIDE_OPPORTUNITY_ENTITY_SET: frozenset[str] = frozenset(_ROADSIDE_OPPORTUNITY_ENTITIES)
+_ROADSIDE_OVERWORLD_ENTITIES = tuple(dict.fromkeys((*_ROADSIDE_OPPORTUNITY_ENTITIES, *OBJECTIVE_ENTITY_TYPES)))
 
 
 _NON_BLOCK_ROADSIDE_NAMES: dict[str, str] = {
@@ -718,10 +720,12 @@ class MainLoop:
         get_entities = getattr(self.client, "get_entities", None)
         if callable(get_entities):
             resp = None
+            scope = self.state.world_scope()
+            overworld = scope[0] == "overworld"
+            base_types = _ROADSIDE_OVERWORLD_ENTITIES if overworld else _ROADSIDE_OPPORTUNITY_ENTITIES
             extra_types = self.planner.rules.roadside_opportunity_types() if isinstance(self.planner, CampaignPlanner) else ()
-            types = tuple(dict.fromkeys((*_ROADSIDE_OPPORTUNITY_ENTITIES, *extra_types))) if extra_types else _ROADSIDE_OPPORTUNITY_ENTITIES
+            types = tuple(dict.fromkeys((*base_types, *extra_types))) if extra_types else base_types
             if extra_types:
-                scope = self.state.world_scope()
                 observed_at = time.monotonic()
             try:
                 resp = get_entities(radius=radius, types=list(types))
@@ -740,6 +744,8 @@ class MainLoop:
                 if isinstance(entities, list):
                     if extra_types and payload.get("ready") is not False:
                         self.state.record_entity_observation(scope, observed_at, cur_pos, radius, types, entities)
+                    if overworld and self.state.world_scope() == scope:
+                        memo.record_objective_entities(scope, entities)
                     for ent in entities:
                         if not isinstance(ent, dict):
                             continue

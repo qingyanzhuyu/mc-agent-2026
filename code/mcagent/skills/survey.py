@@ -423,7 +423,7 @@ class SurveyIsland(Skill):
         if reason:
             return reason
         st = state.st or {}
-        if memo_for(state).is_survey_spiral_blocked(st.get("pos"), dimension=_norm_dim(st.get("dimension"))):
+        if memo_for(state).is_survey_spiral_blocked(st.get("pos"), dimension=_norm_dim(st.get("dimension")), prune=False):
             return "扇区外扩在此处受阻，脱困或冷却到期后再体检"
         return ""
 

@@ -350,6 +350,7 @@ class StrategyOrchestrator:
     def build_context(
         self, state: State, *, current_objective: Optional[Objective] = None,
         current_objective_elapsed_s: Optional[float] = None, now: Optional[float] = None,
+        exclude_goals: Collection[str] = (),
     ) -> DecisionContext:
         p = self.planner
         t_now = self.clock() if now is None else float(now)
@@ -368,7 +369,7 @@ class StrategyOrchestrator:
             reservation_book=p.reservations,
             hub_suspensions=p.rules._hub_suspensions,
             abandoned_goals=p.rules._abandoned_goals,
-            exclude_goals=self.active_expansion_holds(state, t_now),
+            exclude_goals=set(exclude_goals) | self.active_expansion_holds(state, t_now),
         )
 
     def emit_objective_telemetry(
@@ -522,7 +523,7 @@ class StrategyOrchestrator:
                 # Do not restart the budget or the tactical plan to review a new alternative.
                 if landmark.unlocked and dispatch_async_objective(
                     self, state, trigger=trigger, prev_objective=prev_obj, prev_elapsed_s=prev_elapsed,
-                    now=now, landmark_goals=landmark.unlocked,
+                    now=now, landmark_goals=landmark.unlocked, exclude_goals=excluded,
                 ):
                     self._last_landmark_trigger_at = now
                 return False
@@ -551,6 +552,8 @@ class StrategyOrchestrator:
             rule_obj = self.rule_objective(state, exclude_goals=excluded, now=now, prefer_near_term=timed_out)
             if rule_obj is None and excluded and timed_out:
                 rule_obj = self.rule_objective(state, now=now, prefer_near_term=True)
+                if rule_obj is not None:
+                    excluded.clear()
         if rule_obj is None:
             reopened = p.rules.recover_exhausted_goals(state, now=now, exclude_goals=excluded)
             if reopened is not None:
@@ -570,7 +573,10 @@ class StrategyOrchestrator:
             adopted=rule_obj is not None, replaced_goal_id=replaced_gid,
         )
         if p.strategy == "llm":
-            dispatch_async_objective(self, state, trigger=trigger, prev_objective=prev_obj, prev_elapsed_s=prev_elapsed, now=now)
+            dispatch_async_objective(
+                self, state, trigger=trigger, prev_objective=prev_obj, prev_elapsed_s=prev_elapsed,
+                now=now, exclude_goals=excluded,
+            )
         return True
 
     def _try_expand_current(self, state: State, fired_trigger: Optional[str], now: float) -> "PlanDecision":

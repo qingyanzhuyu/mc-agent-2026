@@ -10,11 +10,13 @@
 from __future__ import annotations
 
 from collections import defaultdict
+from copy import copy
 from dataclasses import dataclass, field
 import math
 import time
 from typing import TYPE_CHECKING, Any, Callable, Collection, Mapping, Optional, Sequence
 
+from ..cardhit import card_hit
 from ..runtime import State
 from ..skills.combat_scene import MIN_COMBAT_HEALTH
 from ..skills.items import STONE_OR_BETTER_PICKS, best_pickaxe
@@ -36,6 +38,10 @@ _QUICK_IRON_GOALS = frozenset({
     "smelt_iron", "iron_tools", "obtain_armor", "lava_bucket", "deflect_arrow",
     "tactical_fishing", "use_lodestone",
 })
+OBJECTIVE_MENU_HEADER = (
+    "只选「可选目标」列表中的目标；「被挂起目标」说明它们现在为什么做不了。\n"
+    "可选目标（只能从这里选 goal_id）："
+)
 
 OBJECTIVE_SYSTEM_PROMPT = """你是 Minecraft 8 小时生存赛的战略目标规划器。每次只输出一个单行 JSON 对象，不要输出任何额外文字，不要使用 Markdown 代码块。
 
@@ -110,7 +116,7 @@ class ObjectiveCandidate:
 
 @dataclass(frozen=True)
 class SuspendedGoalInfo:
-    """被环境阻塞挂起的目标及其唤醒条件。"""
+    """当前不可选的目标及其原因；不写回战术台账。"""
 
     goal_id: str
     title: str
@@ -174,7 +180,7 @@ def _discounted_chain_roi(
 
 
 def _make_probe_planner(
-    target_goal: str, *, ledger: tuple["GoalSpec", ...], registry: Optional[dict],
+    state: State, *, ledger: tuple["GoalSpec", ...], registry: Optional[dict],
     min_verified: str, include_stages: tuple[str, ...], completed_advs: Collection[str],
     ep_goal_fails: Optional[Mapping[str, int]], ep_goal_elapsed: Optional[Mapping[str, float]],
     telemetry: Optional[Mapping[str, Mapping[str, Any]]], environment_blocks: Optional[Mapping[str, Any]],
@@ -185,8 +191,9 @@ def _make_probe_planner(
     _, RulePlanner = _loop_modules()
     probe = RulePlanner(
         registry=registry, ledger=ledger, include_stages=include_stages,
-        target_goal=target_goal, telemetry=telemetry, min_verified=min_verified,
-        reservations=reservation_book,
+        telemetry=telemetry, min_verified=min_verified,
+        # Reservation checks update freshness, but do not change reservation entries.
+        reservations=copy(reservation_book) if reservation_book is not None else None,
     )
     probe.completed_advancements = set(completed_advs)
     probe.ep_goal_fails = dict(ep_goal_fails or {})
@@ -195,6 +202,7 @@ def _make_probe_planner(
         probe._abandoned_goals = set(abandoned_goals) | set(hub_suspensions or ())
     if environment_blocks:
         probe._environment_blocks = {key: block.copy() for key, block in environment_blocks.items()}
+        probe.refresh_environment_blocks(state, probe=True)
     return probe
 
 
@@ -211,15 +219,41 @@ def _format_hub_suspension_info(goal: "GoalSpec", susp: Any) -> SuspendedGoalInf
     )
 
 
-def _objective_suspension(goal: "GoalSpec", state: State) -> Optional[SuspendedGoalInfo]:
-    from ..loop.objective_opportunities import objective_opportunity_reason
+def _objective_suspension(
+    probe, state: State, goal: "GoalSpec", chain: Sequence["GoalSpec"], memo: WorldResourceMemo,
+    status: dict, hub_suspensions: Mapping[str, Any],
+) -> Optional[SuspendedGoalInfo]:
+    from ..loop.objective_opportunities import local_entity_or_sleep_reason, objective_opportunity_reason
 
-    reason = objective_opportunity_reason(goal, state.st)
-    if not reason:
-        return None
-    return SuspendedGoalInfo(
-        goal.id, goal.title, goal.score, f"health>={MIN_COMBAT_HEALTH:g}", "生命不足", reason,
-    )
+    for node in reversed(chain):
+        if node.id in hub_suspensions:
+            info = _format_hub_suspension_info(goal, hub_suspensions[node.id])
+            if node is not goal:
+                return SuspendedGoalInfo(goal.id, goal.title, goal.score, info.wake_on,
+                                         info.missing_predicate, f"前置「{node.title}」：{info.message}")
+            return info
+    if reason := objective_opportunity_reason(goal, status):
+        return SuspendedGoalInfo(
+            goal.id, goal.title, goal.score, f"health>={MIN_COMBAT_HEALTH:g}", "生命不足", reason,
+        )
+    if (err := probe.blocked_targets(state, goal.id, refresh=False).get(goal.id)) is not None:
+        return SuspendedGoalInfo(goal.id, goal.title, goal.score, err.wake_on, err.missing_predicate, str(err))
+
+    def cannot_expand(reason: str) -> SuspendedGoalInfo:
+        return SuspendedGoalInfo(goal.id, goal.title, goal.score, "", "no_tactical_skill", reason)
+
+    for node in reversed(chain):
+        if reason := local_entity_or_sleep_reason(node, state, status, memo):
+            return cannot_expand(reason if node is goal else f"前置「{node.title}」：{reason}")
+
+    goals_mod, _ = _loop_modules()
+    probe.target_goal = goal.id
+    probe.active_goals = goals_mod.resolve_active_goals(probe.ledger, include_stages=probe.include_stages, target_goal=goal.id)
+    skill, reason = probe.expand_objective_skill(state)
+    # A survival-only fallback is not a step that advances this objective.
+    if skill is None or probe._last_selected_goal_id is None:
+        return cannot_expand(reason)
+    return None
 
 
 def _chain_resource_priors(
@@ -318,9 +352,16 @@ def collect_objective_candidates(
         allowed_stage_set = set(eff_stages)
         active_pool = tuple(g for g in all_goals if g.stage in allowed_stage_set and g.id not in tier_exclusions)
     memo = memo_for(state)
-    susp_hub_map = dict(hub_suspensions or {})
+    susp_hub_map = hub_suspensions or {}
     abandoned_set = set(abandoned_goals or ())
     focused = set(goals_mod.normalize_goal_ids(focus_goals))
+    status = state.snapshot()
+    probe = _make_probe_planner(
+        state, ledger=all_goals, registry=registry, min_verified=min_verified,
+        include_stages=eff_stages, completed_advs=completed_advs, ep_goal_fails=ep_goal_fails,
+        ep_goal_elapsed=ep_goal_elapsed, telemetry=telemetry, environment_blocks=environment_blocks,
+        reservation_book=reservation_book, hub_suspensions=susp_hub_map, abandoned_goals=abandoned_set,
+    )
 
     eligible: list[ObjectiveCandidate] = []
     suspended: list[SuspendedGoalInfo] = []
@@ -335,36 +376,16 @@ def collect_objective_candidates(
         required, unscouted = _chain_resource_priors(chain, state, memo)
         if focus_ids is None and required:
             continue
-        if g.id in susp_hub_map:
-            suspended.append(_format_hub_suspension_info(g, susp_hub_map[g.id]))
-            continue
-        if g.id in abandoned_set:
-            continue
         if any(
-            node.id in abandoned_set or node.id in susp_hub_map
-            or goals_mod.is_goal_stopped_out(node, ep_goal_fails, ep_goal_elapsed)
-            for node in chain[:-1]
+            node.id not in susp_hub_map and (
+                node.id in abandoned_set or goals_mod.is_goal_stopped_out(node, ep_goal_fails, ep_goal_elapsed)
+            )
+            for node in chain
         ):
             continue
-        if (info := _objective_suspension(g, state)) is not None:
+        if (info := _objective_suspension(probe, state, g, chain, memo, status, susp_hub_map)) is not None:
+            card_hit("C-291", g.id)
             suspended.append(info)
-            continue
-
-        probe = _make_probe_planner(
-            g.id, ledger=all_goals, registry=registry, min_verified=min_verified,
-            include_stages=eff_stages, completed_advs=completed_advs, ep_goal_fails=ep_goal_fails,
-            ep_goal_elapsed=ep_goal_elapsed, telemetry=telemetry, environment_blocks=environment_blocks,
-            reservation_book=reservation_book, hub_suspensions=susp_hub_map, abandoned_goals=abandoned_set,
-        )
-        probe.refresh_environment_blocks(state)
-        blocked_map = probe.blocked_targets(state, g.id, refresh=False)
-        if g.id in blocked_map:
-            err = blocked_map[g.id]
-            suspended.append(SuspendedGoalInfo(g.id, g.title, g.score, err.wake_on, err.missing_predicate, str(err)))
-            continue
-        if goals_mod.is_goal_stopped_out(g, ep_goal_fails, ep_goal_elapsed):
-            continue
-        if probe.expand_objective_skill(state)[0] is None:
             continue
 
         rem_cost, roi = _discounted_chain_roi(chain, state, completed_advs, memo, telemetry)
@@ -376,6 +397,8 @@ def collect_objective_candidates(
         ))
     if has_quick_iron_candidate(eligible):
         eligible.sort(key=lambda c: c.unscouted_resource and c.goal_id not in focused)
+    # Keep recorded wake conditions ahead of transient checks in compact prompts.
+    suspended.sort(key=lambda item: not item.wake_on)
     return eligible, suspended
 
 
@@ -397,12 +420,16 @@ def format_objective_candidate_line(item: ObjectiveCandidate) -> str:
 
 def render_suspended_section(suspended: Sequence[SuspendedGoalInfo] = (), *, max_items: Optional[int] = None) -> str:
     """渲染被挂起目标段落（不含坐标或实体 id）。"""
+    from ..loop.context import scrub_sensitive_text
+
     if not suspended:
         return "被挂起目标：无"
     shown = suspended if max_items is None else suspended[:max(1, int(max_items))]
     lines = ["被挂起目标（等待唤醒条件，当前不可选）："]
     for s in shown:
-        lines.append(f"- {s.goal_id}: {s.title} | {s.score}分 | 缺失={s.missing_predicate} | 唤醒={s.wake_on}")
+        reason = scrub_sensitive_text(s.message)
+        wake = f" | 唤醒={scrub_sensitive_text(s.wake_on)}" if s.wake_on else ""
+        lines.append(f"- {s.goal_id}: {s.title} | 原因={reason}{wake}")
     if max_items is not None and len(suspended) > len(shown):
         lines.append(f"- ...(其余 {len(suspended) - len(shown)} 项挂起略)")
     return "\n".join(lines)
@@ -412,7 +439,7 @@ def render_objective_menu(
     eligible: Sequence[ObjectiveCandidate], suspended: Sequence[SuspendedGoalInfo] = ()
 ) -> str:
     """渲染紧凑目标菜单（不含规则排名提示、不含坐标或实体 id）。"""
-    lines = ["可选目标（只能从这里选 goal_id）："]
+    lines = [OBJECTIVE_MENU_HEADER]
     if not eligible:
         lines.append("- （无可选目标）")
     else:
@@ -437,29 +464,9 @@ def resolve_objective(
     source: str = "llm", now: Optional[float] = None,
 ) -> tuple[Optional[Objective], list[str]]:
     """校验候选字典并构造 `Objective`；不合法返回 `(None, 错误原文列表)`。"""
-    if not isinstance(obj, dict):
-        return None, ["输出必须是 JSON object"]
-
-    errs: list[str] = []
-    forbidden = sorted(set(obj) & _FORBIDDEN_KEYS)
-    if forbidden:
-        errs.append(f"战略目标不允许包含坐标或实体字段: {forbidden}")
-    goal_id = obj.get("goal_id")
-    if not isinstance(goal_id, str) or not goal_id.strip():
-        errs.append("goal_id 必须是非空字符串")
-    if "why" in obj and obj["why"] is not None and not isinstance(obj["why"], str):
-        errs.append("why 必须是字符串")
-    raw_route_branch = obj.get("route_branch")
-    if raw_route_branch is not None and not isinstance(raw_route_branch, str):
-        errs.append("route_branch 必须是字符串")
-    raw_budget = obj.get("budget_s")
-    if raw_budget is not None and not _is_finite_number(raw_budget):
-        errs.append("budget_s 必须是有限数字")
-    if errs:
+    if errs := _choice_shape_errors(obj):
         return None, errs
-
-    assert isinstance(goal_id, str)
-    goal_id = goal_id.strip()
+    goal_id = obj["goal_id"].strip()
     goals_mod, _ = _loop_modules()
     all_goals: tuple["GoalSpec", ...] = tuple(goals_mod.GOALS if ledger is None else ledger)
     ledger_map = {g.id: g for g in all_goals}
@@ -492,39 +499,55 @@ def resolve_objective(
         tier_reason = campaign_tier_exclusions(state, ledger_map, completed_advs).get(goal_id)
         if tier_reason:
             return None, [f"目标 {goal_id} 当前不可选：{tier_reason}"]
-    if hub_suspensions and goal_id in hub_suspensions:
-        info = _format_hub_suspension_info(goal, hub_suspensions[goal_id])
-        return None, [f"目标 {goal_id} 当前处于枢纽临时挂起（唤醒条件={info.wake_on}），请改选其他平行目标"]
+    memo = memo_for(state)
+    chain = _remaining_chain(goal, state, ledger_map, completed_advs, memo)
     if not focus_goals:
-        memo = memo_for(state)
-        chain = _remaining_chain(goal, state, ledger_map, completed_advs, memo)
         unmet, _ = _chain_resource_priors(chain, state, memo)
         if unmet:
             return None, [f"目标 {goal_id} 依赖尚未探明的地标 {list(unmet)}，请先通过岛体检或探索发现后再选"]
-    if (info := _objective_suspension(goal, state)) is not None:
-        return None, [f"目标 {goal_id} 当前被挂起：{info.message}（唤醒条件={info.wake_on}）"]
+    probe = _make_probe_planner(state, **common_kw)
+    if info := _objective_suspension(probe, state, goal, chain, memo, state.snapshot(), hub_suspensions or {}):
+        from ..loop.context import scrub_sensitive_text
 
-    probe = _make_probe_planner(goal_id, **common_kw)
-    probe.refresh_environment_blocks(state)
-    blocked_map = probe.blocked_targets(state, goal_id, refresh=False)
-    if goal_id in blocked_map:
-        err = blocked_map[goal_id]
-        return None, [f"目标 {goal_id} 当前被环境挂起：{err}（唤醒条件={err.wake_on}）"]
+        reason = scrub_sensitive_text(info.message)
+        if info.missing_predicate == "hub_retry_cooldown":
+            return None, [f"目标 {goal_id} 当前处于枢纽临时挂起：{reason}"]
+        if info.missing_predicate == "生命不足":
+            return None, [f"目标 {goal_id} 当前被挂起：{reason}（唤醒条件={info.wake_on}）"]
+        if info.missing_predicate == "no_tactical_skill":
+            return None, [f"目标 {goal_id} 无法展开出可启动技能：{reason}"]
+        return None, [f"目标 {goal_id} 当前被环境挂起：{reason}（唤醒条件={info.wake_on}）"]
 
-    skill, expand_reason = probe.expand_objective_skill(state)
-    if skill is None:
-        return None, [f"目标 {goal_id} 无法展开出可启动技能：{expand_reason}"]
+    return _build_objective(obj, goal_id, goal.budget_s, source=source, now=now), []
 
-    budget = clamp_budget(raw_budget, default_budget_s=goal.budget_s)
-    started = time.monotonic() if now is None else float(now)
+
+def _choice_shape_errors(obj: Any) -> list[str]:
+    if not isinstance(obj, dict):
+        return ["输出必须是 JSON object"]
+    errs: list[str] = []
+    forbidden = sorted(set(obj) & _FORBIDDEN_KEYS)
+    if forbidden:
+        errs.append(f"战略目标不允许包含坐标或实体字段: {forbidden}")
+    if not isinstance(obj.get("goal_id"), str) or not obj["goal_id"].strip():
+        errs.append("goal_id 必须是非空字符串")
+    if obj.get("why") is not None and not isinstance(obj["why"], str):
+        errs.append("why 必须是字符串")
+    if obj.get("route_branch") is not None and not isinstance(obj["route_branch"], str):
+        errs.append("route_branch 必须是字符串")
+    if obj.get("budget_s") is not None and not _is_finite_number(obj["budget_s"]):
+        errs.append("budget_s 必须是有限数字")
+    return errs
+
+
+def _build_objective(obj: dict, goal_id: str, default_budget_s: float, *, source: str, now: Optional[float]) -> Objective:
     return Objective(
         goal_id=goal_id,
-        budget_s=budget,
-        why=str(obj.get("why") or "").strip(),
+        budget_s=clamp_budget(obj.get("budget_s"), default_budget_s=default_budget_s),
+        why=(obj.get("why") or "").strip(),
         source=source,
-        started_at=started,
-        route_branch=str(raw_route_branch or "").strip(),
-    ), []
+        started_at=time.monotonic() if now is None else float(now),
+        route_branch=(obj.get("route_branch") or "").strip(),
+    )
 
 
 def validate_objective(obj: Any, state: State, **kwargs: Any) -> tuple[bool, list[str]]:
@@ -542,33 +565,52 @@ def from_objective_choice(obj: Any, state: State, *, source: str = "llm", now: O
 
 
 def choose_objective(
-    llm: LLMClient, decision_context: str, state: State, *,
+    llm: LLMClient, decision_context: str, state: Optional[State] = None, *,
     menu_text: Optional[str] = None, attempts: int = 2, thinking: bool = False,
     total_timeout: Optional[float] = None, usage_out: Optional[dict[str, int]] = None,
     fallback: Optional[Callable[[], Optional[Objective]]] = None, now: Optional[float] = None,
+    offered_budgets: Optional[Mapping[str, float]] = None,
     **check_kwargs: Any,
 ) -> tuple[Optional[Objective], list[str], int]:
     """让模型根据决策上下文选一个战略 `Objective`（非法时回喂错误重问一次，仍非法回退 `fallback`）。"""
+    if state is None and offered_budgets is None:
+        raise ValueError("目标选择需要 State 或已渲染的可选目标")
     user = decision_context.strip()
     if menu_text is not None and menu_text.strip() and "可选目标" not in user:
         user = f"{user}\n\n{menu_text.strip()}"
-    elif "可选目标" not in user:
+    elif "可选目标" not in user and offered_budgets is None:
+        assert state is not None
         elig, susp = collect_objective_candidates(state, **check_kwargs)
         user = f"{user}\n\n{render_objective_menu(elig, susp)}"
+
+    def resolve(raw: Any) -> tuple[Optional[Objective], list[str]]:
+        if offered_budgets is None:
+            assert state is not None
+            return resolve_objective(raw, state, source="llm", now=now, **check_kwargs)
+        if errs := _choice_shape_errors(raw):
+            return None, errs
+        gid = raw["goal_id"].strip()
+        if gid not in offered_budgets:
+            return None, [f"目标 {gid} 不在本次可选列表，请只选「可选目标」中的 goal_id"]
+        return _build_objective(raw, gid, offered_budgets[gid], source="llm", now=now), []
+
+    def validate(raw: Any) -> tuple[bool, list[str]]:
+        resolved, errs = resolve(raw)
+        return resolved is not None, errs
 
     errors: list[str] = []
     used = 0
     raw_obj: Optional[dict] = None
     try:
         raw_obj, errors, used = llm.ask_json(
-            OBJECTIVE_SYSTEM_PROMPT, user, lambda o: validate_objective(o, state, **check_kwargs),
+            OBJECTIVE_SYSTEM_PROMPT, user, validate,
             attempts=attempts, thinking=thinking, total_timeout=total_timeout, usage_out=usage_out,
         )
     except LLMError as exc:
         errors, used = [f"LLMError: {exc}"], max(1, used)
 
     if raw_obj is not None:
-        resolved, final_errs = resolve_objective(raw_obj, state, source="llm", now=now, **check_kwargs)
+        resolved, final_errs = resolve(raw_obj)
         if resolved is not None:
             return resolved, [], used
         errors = final_errs
