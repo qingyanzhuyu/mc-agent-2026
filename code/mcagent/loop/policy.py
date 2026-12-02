@@ -22,6 +22,7 @@ from ..skills import base as skill_base
 from ..skills import camp_plan as _camp_plan
 from ..skills.combat import HuntMob, HuntStanceBlocked
 from ..skills.combat_scene import gate_reason as combat_gate_reason, has_new_ground_support
+from ..skills.declutter import PRESSURE_SLOTS
 from ..skills.field import SOLID_SURFACE_STANCE
 from ..skills.furnace_lease import best_fuel_for
 from ..skills.iron import SmeltIron, has_active_iron_lease, has_ready_iron_lease
@@ -1980,11 +1981,21 @@ class RulePlanner:
         if night and (reason := _night_shelter_reason(state)) is not None:
             return self._night_surface_guard(state, st, reason)
 
-        # 9. Camp Surplus Deposit (尊重 ReservationBook 预留物资；距营地 <=96 格高价/满包回存)
-        if _camp_plan.has_surplus_for_deposit(state, reservations=self.reservations) and _camp_plan.is_near_camp(state, max_dist=96.0) and safe_12:
-            dep = self._try_make("manage_camp_chest", {"mode": "deposit"}, state)
-            if dep is not None:
-                return PlanDecision(dep, "rule", "携带高价值或满包富余物资，回营地箱存仓")
+        # 9. 有可用营地箱时优先存富余；包将满且无可派发存仓时就地清包。
+        if safe_12:
+            slots = _camp_plan.empty_slot_count(state)
+            junk = self._try_make("drop_junk", {}, state) if slots is not None and slots <= PRESSURE_SLOTS else None
+            if (
+                (junk is None or has_camp_chest)
+                and _camp_plan.is_near_camp(state, max_dist=96.0)
+                and _camp_plan.has_surplus_for_deposit(state, reservations=self.reservations)
+            ):
+                dep = self._try_make("manage_camp_chest", {"mode": "deposit"}, state)
+                if dep is not None:
+                    return PlanDecision(dep, "rule", "携带高价值或满包富余物资，回营地箱存仓")
+            if junk is not None:
+                card_hit("C-329", "背包将满且无可派发的营地存仓，改为就地清包")
+                return PlanDecision(junk, "rule", "背包将满且无可用营地箱，就地丢白名单杂物")
 
         if (wood := self._choose_iron_pick_wood(state, st)) is not None:
             return PlanDecision(wood, "rule", "铁锭已够铁镐，先补木料制作木棍")

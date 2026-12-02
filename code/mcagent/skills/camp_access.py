@@ -12,7 +12,10 @@ from weakref import WeakKeyDictionary
 from ..cardhit import card_hit
 from ..client import ApiError
 from ..runtime import Executor, Replan, State
-from .camp_plan import INTERACT_EYE_REACH, SWORD_ORDER, compute_withdraw_plan, state_snap
+from .camp_plan import (
+    INTERACT_EYE_REACH, SWORD_ORDER, compute_withdraw_plan, fused_deposit_chests,
+    observe_fused_deposit_geometry, state_snap,
+)
 from .field import _standable_cell
 from .items import PLACEABLE_BLOCKS, bare, best_pickaxe
 from .mine_return import is_in_known_mine
@@ -185,6 +188,27 @@ def record_withdraw_backoff(state: State, dim: str, cell: Cell, *, origin: Point
         record.window_until = now + _BACKOFF_S
         card_hit("C-228", "箱窗超时或箱体净空受阻，按箱退避")
     record.check_after = now if origin is not None else now + _RECHECK_S
+
+
+def observe_camp_deposit_access(ex: Executor, state: State) -> None:
+    """Recheck a fused box only while naturally in reach, without walking or opening it."""
+    records = tuple(fused_deposit_chests(state))
+    if not records:
+        return
+    status = state_snap(state)
+    if not status.get("pos") or status.get("ready") is False or status.get("alive") is False:
+        return
+    scope, now = state.world_scope(), monotonic()
+    for cell, record in records:
+        if now < record.check_after or eye_to_block_dist(status, cell) > INTERACT_EYE_REACH:
+            continue
+        record.check_after = now + _RECHECK_S
+        try:
+            geometry = observe_chest_geometry(ex, cell)
+        except ApiError:
+            continue
+        if geometry is not None and state.world_scope() == scope:
+            observe_fused_deposit_geometry(state, cell, geometry)
 
 
 def observe_camp_withdraw_access(ex: Executor, state: State) -> None:

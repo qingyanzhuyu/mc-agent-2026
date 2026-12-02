@@ -5,7 +5,9 @@ from mcagent.planner.skill_choice import meets_verification
 from mcagent.skills import REGISTRY
 
 # 确实还没准备好上比赛服的技能写在这里，并注明原因；其余一律必须是 live
-NOT_READY_FOR_OFFICIAL: dict[str, str] = {}
+NOT_READY_FOR_OFFICIAL: dict[str, str] = {
+    "drop_junk": "C-329 仅离线验证；需确认真机丢弃后持久腾格且不损失受保护物品。",
+}
 
 
 class OfficialSkillGateTest(unittest.TestCase):

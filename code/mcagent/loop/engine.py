@@ -25,7 +25,7 @@ from ..runtime import (
 )
 from ..skills.allay_approach import AllayApproachDeferred, observe_allay_approach
 from ..skills.base import Skill, failure
-from ..skills.camp_access import observe_camp_withdraw_access
+from ..skills.camp_access import observe_camp_deposit_access, observe_camp_withdraw_access
 from ..skills.combat_eval import (
     RELOG_ESCAPE_RADIUS, RELOG_HOSTILE_RADIUS, HostileRelog, observe_active_relog_hostiles,
     should_relog_clear_hostiles,
@@ -1544,6 +1544,7 @@ class MainLoop:
                 self._maybe_radar_scan()
                 if decision is None:
                     observe_camp_withdraw_access(self.executor, self.state)
+                    observe_camp_deposit_access(self.executor, self.state)
                     observe_allay_approach(self.executor, self.state)
                     decision = self.planner.select(self.state, list(self.recent_failures))
                 if decision.skill is None:

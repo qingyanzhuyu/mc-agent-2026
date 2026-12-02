@@ -1,19 +1,22 @@
-"""营地三区仓库配额、分类、存/取计划与预留保护纯逻辑（与世界 I/O 解耦）。"""
+"""营地三区仓库配额、存/取计划、预留与存仓熔断状态（无世界 I/O）。"""
 from __future__ import annotations
 
 from collections.abc import Collection, Mapping, Sequence
+from dataclasses import dataclass
 import math
 from typing import TYPE_CHECKING, Any, Optional
+from weakref import WeakKeyDictionary
 
 from ..runtime import Replan
 from .items import PICKAXE_ORDER, STONE_OR_BETTER_PICKS, bare
 from .recipes import RECIPES
-from .sightline import STATION_EYE_REACH, point3
+from .sightline import Cell, STATION_EYE_REACH, point3
 from .world_memo import ALL_LOG_BLOCKS, memo_for
 
 if TYPE_CHECKING:
     from ..loop.reserve import ReservationBook
     from ..runtime import State
+    from .camp_access import ChestGeometry
 
 
 def _reserved_item_counts(state: "State", reservations: Optional["ReservationBook"]) -> Mapping[str, int]:
@@ -22,6 +25,63 @@ def _reserved_item_counts(state: "State", reservations: Optional["ReservationBoo
 
 INTERACT_EYE_REACH: float = STATION_EYE_REACH
 CAMP_CHEST_ACCESS = "camp_chest_access"
+_DEPOSIT_FAILURE_LIMIT = 2
+
+
+@dataclass(slots=True)
+class _DepositFailure:
+    count: int
+    geometry: ChestGeometry | None
+    check_after: float = 0.0
+
+
+_DEPOSIT_FAILURES: WeakKeyDictionary[State, tuple[tuple[str, int, int], dict[Cell, _DepositFailure]]] = WeakKeyDictionary()
+
+
+def _deposit_failures(state: State) -> dict[Cell, _DepositFailure] | None:
+    entry = _DEPOSIT_FAILURES.get(state)
+    return entry[1] if entry is not None and entry[0] == state.world_scope() else None
+
+
+def deposit_chest_fused(state: State, cell: Cell) -> bool:
+    records = _deposit_failures(state)
+    return records is not None and cell in records and records[cell].count >= _DEPOSIT_FAILURE_LIMIT
+
+
+def fused_deposit_chests(state: State):
+    if records := _deposit_failures(state):
+        yield from ((cell, row) for cell, row in records.items() if row.count >= _DEPOSIT_FAILURE_LIMIT)
+
+
+def clear_deposit_failure(state: State, cell: Cell) -> None:
+    if (records := _deposit_failures(state)) is not None:
+        records.pop(cell, None)
+
+
+def record_deposit_failure(state: State, cell: Cell, geometry: ChestGeometry | None) -> None:
+    records = _deposit_failures(state)
+    if records is None:
+        records = {}
+        _DEPOSIT_FAILURES[state] = state.world_scope(), records
+    prev = records.get(cell)
+    if prev is None or (geometry is not None and prev.geometry is not None and geometry != prev.geometry):
+        records[cell] = _DepositFailure(1, geometry)
+    else:
+        prev.count += 1
+        if geometry is not None:
+            prev.geometry = geometry
+
+
+def observe_fused_deposit_geometry(state: State, cell: Cell, geometry: ChestGeometry) -> None:
+    if (records := _deposit_failures(state)) is None or (row := records.get(cell)) is None:
+        return
+    if row.geometry is not None and geometry != row.geometry and geometry.openable:
+        clear_deposit_failure(state, cell)
+    else:
+        # Unknown geometry is not evidence of replacement; a broken box must be restored first.
+        row.geometry = geometry
+
+
 SWORD_ORDER = ("netherite_sword", "diamond_sword", "iron_sword", "copper_sword", "stone_sword", "golden_sword", "wooden_sword")
 STONE_OR_BETTER_SWORDS = frozenset({"stone_sword", "copper_sword", "iron_sword", "diamond_sword", "netherite_sword"})
 ARMOR_SLOTS = ("helmet", "chestplate", "leggings", "boots")
