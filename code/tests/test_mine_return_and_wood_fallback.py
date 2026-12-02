@@ -1,15 +1,17 @@
-"""High overhangs and repeated wood stock dispatch after failed mine exits."""
+"""Mine exits and repeated wood stock dispatch after failed mine exits."""
 from __future__ import annotations
 
 import unittest
 from unittest.mock import patch
 
+from mcagent.client import ApiError
 from mcagent.loop.policy import CampaignPlanner, PlanDecision, RulePlanner
 from mcagent.loop.starter_skills import GatherWood
 from mcagent.runtime import EnvBlocked
+from mcagent.skills import nav
 from mcagent.skills.base import _COOLDOWN
-from mcagent.skills.mine_return import is_underground_in_mine
-from mcagent.skills.testing import GridWorld
+from mcagent.skills.mine_return import _climb_out_stairs, is_underground_in_mine
+from mcagent.skills.testing import GridWorld, drive
 from mcagent.skills.world_memo import memo_for
 
 _WOOD_STOCK = "维持木料安全库存"
@@ -39,6 +41,73 @@ class MineCeilingTests(unittest.TestCase):
                     blocks[-1, 125, -3] = side
                     ex, state = world_cls(pos=(-0.5, 105, -0.5), blocks=blocks).session()
                     self.assertEqual(is_underground_in_mine(ex, state), side == "stone")
+
+
+class MineExitLedgeTests(unittest.TestCase):
+    @staticmethod
+    def _climb(world, target_y, *, max_steps=8):
+        ex, state = world.session()
+        result = []
+
+        def climb():
+            result.append((yield from _climb_out_stairs(ex, state, target_y=target_y, max_steps=max_steps)))
+
+        return drive(climb(), ex), result[0]
+
+    @staticmethod
+    def _ledge_world():
+        x, y, z = 25615, 80, 12789
+        return GridWorld(pos=(x + 0.3, y, z + 0.8), items={"cobblestone": 4}, blocks={
+            (x - 1, y - 1, z): "coal_ore",  # First placement overlaps the player.
+            (x, y - 1, z + 1): "dirt",      # The nearest same-height landing.
+            (x + 1, y, z + 1): "stone",     # Existing tread reachable from that landing.
+        })
+
+    def test_ledge_moves_to_solid_ground_before_climbing(self):
+        world = self._ledge_world()
+
+        _, escaped = self._climb(world, 83, max_steps=1)
+
+        self.assertTrue(escaped)
+        self.assertEqual([(op, args["pos"]) for op, args in world.calls], [
+            ("move_to", [25615.5, 80.0, 12790.5]),
+            ("move_to", [25616.5, 81.0, 12790.5]),
+        ])
+
+    def test_stalled_ledge_move_tries_other_directions(self):
+        world = self._ledge_world()
+        world.blocks[(25615, 79, 12788)] = "dirt"
+        move_to = world.move_to
+        short_moves = []
+
+        def stall_level_move(*args, pos, **kwargs):
+            if pos[1] == 80:
+                short_moves.append(pos)
+                raise ApiError("stalled", "ledge move did not change position")
+            return move_to(*args, pos=pos, **kwargs)
+
+        with patch.object(world, "move_to", side_effect=stall_level_move):
+            steps, escaped = self._climb(world, 83)
+
+        self.assertTrue(escaped)
+        self.assertEqual(short_moves, [[25615.5, 80.0, 12790.5]])
+        self.assertIn([25614, 80, 12789],
+                      [s["pos"] for s in steps if s.get("error_code") == "step_up_overlap"])
+        self.assertEqual(world.st["pos"], [25615.5, 81.0, 12788.5])
+
+    def test_all_four_overlaps_exhaust_the_local_climb(self):
+        floors = ((1, 79, 0), (-1, 79, 0), (0, 79, 1), (0, 79, -1))
+        world = GridWorld(pos=(0.5, 80, 0.5), items={"cobblestone": 4},
+                          blocks=dict.fromkeys((*floors, (0, 79, 0)), "stone"))
+
+        # A single fixed AABB cannot overlap all four neighbors; inject each local rejection.
+        with patch("mcagent.skills.mine_return.step_up_1x2", side_effect=nav.StepUpOverlap("blocked")):
+            steps, escaped = self._climb(world, 83)
+
+        self.assertIs(escaped, False)
+        self.assertCountEqual([s["pos"] for s in steps
+                               if s["op"] == "place" and s.get("error_code") == "step_up_overlap"],
+                              [[x, y + 1, z] for x, y, z in floors])
 
 
 class WoodStockFallbackTests(unittest.TestCase):

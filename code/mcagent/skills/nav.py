@@ -580,8 +580,10 @@ def sneak_bridge(ex: "Executor", state: "State", blocks: Sequence[Pos],
     yield {"op": "posture", "sneak": False}
 
 
-class _StepUpOverlap(Replan):
+class StepUpOverlap(Replan):
     """垫块站位不合适，调用者可以换点，不是安全抢占。"""
+
+_StepUpOverlap = StepUpOverlap
 
 
 def step_up_1x2(ex: "Executor", state: "State", blocks: Sequence[Pos],
@@ -604,7 +606,7 @@ def step_up_1x2(ex: "Executor", state: "State", blocks: Sequence[Pos],
                             or overlaps_player_aabb(top, pos)
                             or not is_safe_solid_floor(_read_block(ex, (x, y - 1, z)))
                             or not all(is_clear_space(_read_block(ex, (x, y + dy, z))) for dy in (0, 1))):
-                        raise _StepUpOverlap(f"首个垫块 {pos} 与自身站位重叠")
+                        raise StepUpOverlap(f"首个垫块 {pos} 与自身站位重叠")
                     # 同格微调必须到格心，不能在 0.4 格内原地返回。
                     yield rec("step_up_to", ex.move_to(pos=top, rng=0, timeout=2.0, retries=0), pos=top)
                 else:
@@ -612,7 +614,7 @@ def step_up_1x2(ex: "Executor", state: "State", blocks: Sequence[Pos],
                     if not (yield from nav_control.control_step_to(ex, state, top)):
                         yield rec("step_up_to", ex.move_to(pos=top, rng=0.4, timeout=20.0, retries=0), pos=top)
                 if overlaps_player_aabb(_fresh_pos(ex, state), pos):
-                    raise _StepUpOverlap(f"移动后垫块 {pos} 仍与自身站位重叠")
+                    raise StepUpOverlap(f"移动后垫块 {pos} 仍与自身站位重叠")
                 if block_name(ex, pos) not in AIR:
                     last = pos
                     continue

@@ -36,7 +36,7 @@ from .items import (
     total_placeable,
 )
 from .mining import CARDINALS, SOLID_SUPPORT, matches_fluid, prepare_mining_pick
-from .nav import overlaps_player_aabb, step_up_1x2
+from .nav import StepUpOverlap, overlaps_player_aabb, step_up_1x2
 from .nav_control import available as control_available, control_climb_stair, stair_face_distance, stair_recenter_target
 from .observations import refresh_inventory as _fresh_inventory
 from .ore_ledger import pickaxe_for_ore, record_ore_observations, required_picks_for_ore
@@ -873,6 +873,20 @@ def _choose_climb_step(
     return chosen, blocked_ore
 
 
+def _climb_ledge_landing(ex: Executor, stance: Cell, cur: Sequence[float]) -> Cell | None:
+    x, y, z = stance
+    under = (x, y - 1, z)
+    if is_safe_solid_floor(client_get_blocks_batch(ex.client, [under], use_cache=False)[under]):
+        return None
+
+    columns = [tuple((x + dx, y + dy, z + dz) for dy in (-1, 0, 1)) for dx, dz in CARDINALS]
+    blocks = client_get_blocks_batch(ex.client, [p for column in columns for p in column], use_cache=False)
+    landings = (feet for floor, feet, head in columns
+                if _dry_block(blocks[floor]) and is_safe_solid_floor(blocks[floor])
+                and all(_dry_block(blocks[p]) and is_clear_space(blocks[p]) for p in (feet, head)))
+    return min(landings, key=lambda p: math.hypot(p[0] + 0.5 - cur[0], p[2] + 0.5 - cur[2]), default=None)
+
+
 def _climb_out_stairs(
     ex: Executor,
     state: State,
@@ -890,6 +904,7 @@ def _climb_out_stairs(
     cells = [block_cell(wp) for wp in trail]
     uphill = dict(zip(cells[1:], cells))
     failed_steps: set[tuple[Cell, Cell]] = set()
+    ledge_moves: set[Cell] = set()
     no_rise_streak = 0
     last_dir: Optional[tuple[int, int]] = None
     interrupted_by_pick_loss: tuple[str, str] | None = None  # blocker, required ore
@@ -981,6 +996,22 @@ def _climb_out_stairs(
         column_ore = chosen.pick_ore
         column_picks = required_picks_for_ore(column_ore)
         nx, _, nz = step
+        if need_place and stance not in ledge_moves and st.get("on_ground") is True and not st.get("in_vehicle"):
+            landing = _climb_ledge_landing(ex, stance, cur)
+            if landing is not None:
+                ledge_moves.add(stance)
+                lx, ly, lz = landing
+                card_hit("C-334", "悬边垫块前短移到已核验的邻格实底")
+                _, after = yield from _try_move_wp(
+                    ex, state, (lx + 0.5, float(ly), lz + 0.5), reason="mine_return_ledge_step", rng=0.25, timeout=2.0,
+                )
+                if state.world_scope() != scope or not _dry_stance(state.st) or state.st.get("on_ground") is not True:
+                    return False
+                landed = block_cell(after)
+                if landed != stance:
+                    if landed == landing:
+                        steps_left += 1  # 已站稳，未耗掉一次上阶机会。
+                    continue  # 按实测站位重新选向，不沿用旧位置的台阶。
         edge = (stance, step)
         failed_steps.add(edge)
         if need_place:
@@ -991,9 +1022,14 @@ def _climb_out_stairs(
             try:
                 yield from step_up_1x2(ex, state, [step_cell], item=blk)
             except Replan as err:
-                if _is_preemption(err) or failure(err)[0] not in _STEP_PLACE_ERRORS:
-                    raise
-                yield rec("place", item=blk, pos=step_cell, error_code=failure(err)[0], reason="mine_return_climb")
+                if isinstance(err, StepUpOverlap):
+                    code = "step_up_overlap"
+                    card_hit("C-334", "垫块与自身站位重叠，跳过该方向")
+                else:
+                    code, _ = failure(err)
+                    if _is_preemption(err) or code not in _STEP_PLACE_ERRORS:
+                        raise
+                yield rec("place", item=blk, pos=step_cell, error_code=code, reason="mine_return_climb")
                 continue
             placed_floor = client_get_blocks_batch(ex.client, [step], use_cache=False)[step]
             if not _dry_block(placed_floor) or not is_safe_solid_floor(placed_floor):
