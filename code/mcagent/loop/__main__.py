@@ -13,6 +13,7 @@ import json
 import os
 import sys
 import time
+from functools import partial
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -22,6 +23,7 @@ from ..planner.skill_choice import meets_verification
 from ..preflight import OFFICIAL_HOSTS
 from ..runtime import Executor, Fatal, State
 from ..skills import REGISTRY, contract_errors
+from ..skills.mine_return import observe_pre_mine_surface
 from .goals import GOAL_STAGES, normalize_goal_ids
 from . import (
     GOAL_MAP,
@@ -339,6 +341,7 @@ def main(argv: list[str] | None = None) -> int:
         review_interval_s=args.strategy_review_s,
         require_iron=True if args.require_iron else None,
         max_seconds=args.match_seconds or args.max_seconds,
+        mine_surface_observer=partial(observe_pre_mine_surface, executor),
     )
     if args.match_elapsed > 0:  # 分段续跑：战略层的"已进行时间"接着上一段算
         planner._started_mono -= float(args.match_elapsed)

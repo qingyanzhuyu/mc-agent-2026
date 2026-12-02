@@ -10,7 +10,9 @@ from mcagent.loop.goals import GOAL_MAP
 from mcagent.loop.policy import CampaignPlanner, RulePlanner
 from mcagent.runtime import EnvBlocked, Replan
 from mcagent.skills import base, make
+from mcagent.skills.base import rec
 from mcagent.skills.furnace_lease import lease_book_for
+from mcagent.skills.mine_return import observe_pre_mine_surface
 from mcagent.skills.reach import settle_dry_landing
 from mcagent.skills.testing import GridWorld, drive
 from mcagent.skills.world_memo import memo_for
@@ -26,16 +28,22 @@ class PreMineWoodTests(unittest.TestCase):
     def setUp(self):
         self.enterContext(patch.dict(base._COOLDOWN, clear=True))
 
-    def state(self, *, items=None, **status):
-        world = GridWorld(items={"stone_pickaxe": 1, "cooked_beef": 6, **(items or {})})
+    def state(self, *, items=None, blocks=None, **status):
+        world = GridWorld(blocks=blocks, items={"stone_pickaxe": 1, "cooked_beef": 6, **(items or {})})
         world.st.update({"is_day": True, "dimension": "overworld", "pos": [0.5, 58, 0.5], **status})
-        return world, world.session()[1]
+        return world.session()
+
+    def planner(self, ex, goal="smelt_iron", *, strategy="legacy", **kwargs):
+        return CampaignPlanner(
+            strategy=strategy, ledger=ledger(goal), mine_surface_observer=partial(observe_pre_mine_surface, ex), **kwargs,
+        )
 
     def test_provisions_before_wooden_pick_opens_first_shaft(self):
-        world, state = self.state(pos=[0.5, 105, 0.5], items={
+        ex, state = self.state(pos=[0.5, 105, 0.5], items={
             "stone_pickaxe": 0, "wooden_pickaxe": 1, "oak_planks": 3, "stick": 2,
         })
-        planner = CampaignPlanner(strategy="rule", ledger=ledger("mine_stone"))
+        world = ex.client
+        planner = self.planner(ex, "mine_stone", strategy="rule")
         for count in (4, 4, 2):
             wood = planner.select(state, []).skill
             self.assertEqual((wood.name, wood.args["count"]), ("gather_wood", count))
@@ -47,11 +55,12 @@ class PreMineWoodTests(unittest.TestCase):
     def test_deep_mining_waits_for_ten_equivalent_logs(self):
         for goal in ("smelt_iron", "mine_diamond"):
             with self.subTest(goal=goal):
-                world, state = self.state(items={"iron_pickaxe": 1, "oak_log": 4, "birch_planks": 19, "stick": 15})
+                ex, state = self.state(items={"iron_pickaxe": 1, "oak_log": 4, "birch_planks": 19, "stick": 15})
+                world = ex.client
                 inv = world.inventory()
                 next(row for row in inv["items"] if row["name"] == "iron_pickaxe")["durability"] = [230, 250]
                 state.set_inventory(inv)
-                planner = CampaignPlanner(strategy="legacy", ledger=ledger(goal))
+                planner = self.planner(ex, goal)
                 wood = planner.select(state, []).skill
                 self.assertEqual((wood.name, wood.args["count"]), ("gather_wood", 1))
                 next(row for row in inv["items"] if row["name"] == "oak_log")["count"] = 5
@@ -60,17 +69,17 @@ class PreMineWoodTests(unittest.TestCase):
                 self.assertEqual(planner.select(state, []).skill.name, goal)
 
     def test_collect_only_retains_ready_furnace_pickup(self):
-        _, state = self.state()
+        ex, state = self.state()
         lease_book_for(state).register_lease(
             (2, 58, 0), input_item="raw_iron", count=3, ready_at=0.0, consumer="smelt_iron",
         )
-        skill = CampaignPlanner(strategy="legacy", ledger=ledger("smelt_iron")).select(state, []).skill
+        skill = self.planner(ex).select(state, []).skill
         self.assertEqual(skill.name, "smelt_iron")
         self.assertTrue(skill.args["collect_only"])
 
     def test_environment_block_keeps_mining_dispatch(self):
-        _, state = self.state()
-        planner = CampaignPlanner(strategy="legacy", ledger=ledger("smelt_iron"))
+        ex, state = self.state()
+        planner = self.planner(ex)
         wood = planner.select(state, []).skill
         self.assertEqual(wood.name, "gather_wood")
         planner.record_environment_block(wood, EnvBlocked(
@@ -79,18 +88,76 @@ class PreMineWoodTests(unittest.TestCase):
         self.assertEqual(planner.select(state, []).skill.name, "smelt_iron")
 
     def test_high_shaft_is_not_surface_but_its_entrance_is(self):
-        world, state = self.state(pos=[5.7, 100, 0.5])
+        ex, state = self.state(pos=[5.7, 100, 0.5])
+        world = ex.client
         memo = memo_for(state)
         memo.set_mine_shaft((0, 105, 0), lowest_y=100, lowest_pos=(5, 100, 0))
-        planner = CampaignPlanner(strategy="legacy", ledger=ledger("smelt_iron"))
-        self.assertEqual(planner.select(state, []).skill.name, "smelt_iron")
+        planner = self.planner(ex)
+        with patch.object(world, "get_block", wraps=world.get_block) as observe:
+            self.assertEqual(planner.select(state, []).skill.name, "smelt_iron")
+            observe.assert_not_called()
         world.st["pos"] = [0.5, 105, 0.5]
         state.set_status(world.status())
         self.assertEqual(planner.select(state, []).skill.name, "gather_wood")
 
+    def test_unrecorded_high_mine_keeps_iron_plan_but_overhang_still_provisions(self):
+        for y, logs in ((69, 4), (68, 8)):
+            for broad_roof in (False, True):
+                with self.subTest(y=y, logs=logs, broad_roof=broad_roof):
+                    roof = {(0, y + 3, 0): "stone", (2, y + 3, 0): "stone"}
+                    if broad_roof:
+                        roof.update({(-2, y + 3, 0): "andesite", (0, y + 3, 2): "stone", (0, y + 3, -2): "stone"})
+                    ex, state = self.state(pos=[0.5, y, 0.5], items={"oak_log": logs}, blocks=roof)
+                    choice = self.planner(ex).select(state, [])
+                    if broad_roof:
+                        self.assertEqual(choice.skill.name, "smelt_iron", choice.reason)
+                    else:
+                        self.assertEqual((choice.skill.name, choice.skill.args["count"]),
+                                         ("gather_wood", min(4, 10 - logs)))
+
+    def test_unloaded_roof_is_not_surface_confirmation(self):
+        ex, state = self.state(pos=[0.5, 69, 0.5], items={"oak_log": 8})
+        planner = self.planner(ex)
+        with patch.object(ex.client, "get_block", side_effect=ApiError("not_loaded", "区块未加载")):
+            self.assertEqual(planner.select(state, []).skill.name, "smelt_iron")
+        self.assertEqual(planner.select(state, []).skill.name, "gather_wood")
+
+    def test_incomplete_scout_ascent_applies_only_at_its_landing_and_world_scope(self):
+        for leave in ("stance", "dimension"):
+            with self.subTest(leave=leave):
+                roof = {(dx, 70, dz): "stone" for dx, dz in ((0, 0), (2, 0), (-2, 0), (0, 2), (0, -2))}
+                ex, state = self.state(pos=[0.5, 68, 0.5], items={"oak_log": 8}, blocks=roof)
+                landing = [0.5, 69, 0.5]
+
+                def partial_ascent(ex, state, **kwargs):
+                    yield rec("move_to", ex.move_to(pos=landing), pos=landing)
+                    return False
+
+                def no_further_ascent(ex, state, cur):
+                    yield from ()
+                    return False, cur
+
+                with (
+                    patch.object(starter_skills, "return_to_surface_from_mine", partial_ascent),
+                    patch.object(starter_skills, "_run_nav_recovery", no_further_ascent),
+                    self.assertRaisesRegex(Replan, "地下矿道已抬升但尚未返表"),
+                ):
+                    drive(make("scout_island", {}), ex, state)
+
+                planner = self.planner(ex)
+                with patch.object(ex.client, "get_block", wraps=ex.client.get_block) as observe:
+                    self.assertEqual(planner.select(state, []).skill.name, "smelt_iron")
+                    observe.assert_not_called()
+                if leave == "stance":
+                    ex.client.st["pos"] = [1.5, 69, 0.5]
+                else:
+                    state.set_status({**ex.client.status(), "dimension": "the_nether"})
+                state.set_status(ex.client.status())
+                self.assertEqual(planner.select(state, []).skill.name, "gather_wood")
+
     def test_transient_path_failure_retries_wood_without_releasing_mining(self):
-        _, state = self.state(pos=[0.5, 105, 0.5])
-        planner = CampaignPlanner(strategy="rule", ledger=ledger("smelt_iron"))
+        ex, state = self.state(pos=[0.5, 105, 0.5])
+        planner = self.planner(ex, strategy="rule")
         failures = ["gather_wood: path_not_found"]
         with patch.object(base.time, "time", return_value=1000.0) as clock:
             for seconds in (20, 20, 60):  # Engine's ordinary cooldown, then its path streak escalation.
@@ -111,7 +178,7 @@ class PreMineWoodTests(unittest.TestCase):
         world.items.update(stone_pickaxe=1, cooked_beef=6, oak_log=9)
         world.st["is_day"] = True
         ex, state = world.session()
-        planner = CampaignPlanner(strategy="rule", ledger=ledger("mine_stone"))
+        planner = self.planner(ex, "mine_stone", strategy="rule")
 
         wood = planner.select(state, []).skill
         self.assertEqual((wood.name, wood.args["count"]), ("gather_wood", 1))
@@ -177,7 +244,7 @@ class PreMineWoodTests(unittest.TestCase):
                 )
                 world.st.update(is_day=True, dimension="overworld")
                 ex, state = world.session()
-                planner = CampaignPlanner(strategy="rule", ledger=ledger("mine_stone"))
+                planner = self.planner(ex, "mine_stone", strategy="rule")
                 wood = planner.select(state, []).skill
                 self.assertEqual(wood.name, "gather_wood")
 
@@ -208,7 +275,7 @@ class PreMineWoodTests(unittest.TestCase):
                 )
                 world.st.update(is_day=True, dimension="overworld")
                 ex, state = world.session()
-                planner = CampaignPlanner(strategy="rule", ledger=ledger("mine_stone"))
+                planner = self.planner(ex, "mine_stone", strategy="rule")
                 wood = planner.select(state, []).skill
                 self.assertEqual((wood.name, wood.args["count"]), ("gather_wood", 2))
 
@@ -248,8 +315,8 @@ class PreMineWoodTests(unittest.TestCase):
             ({}, "smelt_iron"),
         ):
             with self.subTest(status=status, target=target):
-                _, state = self.state(**status)
-                planner = CampaignPlanner(strategy="legacy", ledger=ledger("smelt_iron"), target_goal=target)
+                ex, state = self.state(**status)
+                planner = self.planner(ex, target_goal=target)
                 self.assertEqual(planner.select(state, []).skill.name, "smelt_iron")
 
 

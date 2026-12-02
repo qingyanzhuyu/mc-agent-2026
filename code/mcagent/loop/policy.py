@@ -2888,6 +2888,7 @@ class CampaignPlanner:
         clock: Callable[[], float] = time.monotonic,
         subgoal_provider: Optional[Callable[[State], Optional[Mapping[str, Any]]]] = None,
         reserve_provider: Optional[Callable[[State], Any]] = None,
+        mine_surface_observer: Callable[[State], bool | None] | None = None,
         hub_cooldown_s: float = DEFAULT_HUB_COOLDOWN_S,
         hub_wake_dist: float = DEFAULT_HUB_WAKE_MOVE_DIST,
         hub_max_restarts: int = DEFAULT_HUB_MAX_RESTARTS,
@@ -2946,6 +2947,7 @@ class CampaignPlanner:
         self._started_mono = self._clock()
         self._last_pre_mine_food_scout_at: Optional[float] = None
         self._pre_mine_wood: Optional[Skill] = None
+        self._mine_surface_observer = mine_surface_observer
         self.subgoal_provider = self._subgoal_snapshot if subgoal_provider is None else subgoal_provider
         self.reserve_provider = self._reservation_snapshot if reserve_provider is None else reserve_provider
         self._last_selected_goal_id: Optional[str] = None
@@ -3212,6 +3214,11 @@ class CampaignPlanner:
         )
         if wood is None and cooldown is None:
             return choice  # 环境挂起等无法补木的情况仍可推进采矿。
+        surface = self._mine_surface_observer(state) if self._mine_surface_observer is not None else None
+        if surface is not True:
+            if surface is False:
+                card_hit("C-267", "站位仍在矿道，跳过预防性补木并保留原采矿决策")
+            return choice
         self._last_selected_goal_id = self.rules._last_selected_goal_id = None
         if cooldown is not None:
             # 不标为采矿目标冷却，避免引擎放弃目标或提前解除补木退避。

@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import logging
 import math
-from collections.abc import Callable, Collection, Generator, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Generator, Iterable, Iterator, Mapping, Sequence
 from contextlib import closing
 from dataclasses import dataclass, field
 from statistics import median
@@ -121,6 +121,9 @@ class _TrailLog:
 
 
 MINE_TRAILS: WeakKeyDictionary[State, _TrailLog] = WeakKeyDictionary()
+
+# A scout's incomplete ascent is evidence for the landing, not for nearby columns or another life.
+_SCOUT_MINE_ASCENTS: WeakKeyDictionary[State, tuple[tuple[str, int, int], Cell, int]] = WeakKeyDictionary()
 
 
 @dataclass(slots=True)
@@ -356,23 +359,86 @@ def _ceiling_names(ex: Executor, pos: Sequence[float | int]) -> Generator[str, N
         yield from (_probe_name(ex, c) for c in cells)
 
 
-def _has_solid_mine_ceiling(ex: Executor, pos: Sequence[float | int], *, natural_only: bool = False) -> bool:
-    names = _ceiling_names(ex, pos)
-    if natural_only:
-        return any(n in _NATURAL_MINE_CEILING for n in names)
-    return any(n and not is_clear_space(n) and not n.endswith(("_leaves", "_log")) for n in names)
+def _has_solid_mine_ceiling(ex: Executor, pos: Sequence[float | int]) -> bool:
+    return any(n and not is_clear_space(n) and not n.endswith(("_leaves", "_log")) for n in _ceiling_names(ex, pos))
 
 
-def _has_broad_natural_ceiling(ex: Executor, cell: Cell) -> bool:
+def _natural_ceiling(names: Iterable[str]) -> bool | None:
+    """A missing block observation is not evidence of an open column."""
+    complete = True
+    for name in names:
+        if name in _NATURAL_MINE_CEILING:
+            return True
+        if not name:
+            complete = False
+    return False if complete else None
+
+
+def _has_broad_natural_ceiling(ex: Executor, cell: Cell) -> bool | None:
     cx, cy, cz = cell
     if has_batch_get_blocks(ex.client):
         columns = [_ceiling_cells(cx + dx, cy, cz + dz) for dx, dz in _CEILING_SIDES]
         snap = get_cached_blocks(ex, [c for column in columns for c in column])
-        return all(any(bare(snap[c].get("name")) in _NATURAL_MINE_CEILING for c in column) for column in columns)
-    return all(
-        _has_solid_mine_ceiling(ex, (cx + dx, cy, cz + dz), natural_only=True)
-        for dx, dz in _CEILING_SIDES
-    )
+        results = (_natural_ceiling(bare(snap[c].get("name")) for c in column) for column in columns)
+    else:
+        results = (_natural_ceiling(_ceiling_names(ex, (cx + dx, cy, cz + dz))) for dx, dz in _CEILING_SIDES)
+    complete = True
+    for result in results:
+        if result is False:
+            return False
+        if result is None:
+            complete = False
+    return True if complete else None
+
+
+def _natural_mine_roof(ex: Executor, pos: Sequence[float]) -> bool | None:
+    center = _natural_ceiling(_ceiling_names(ex, pos))
+    if center is not True or pos[1] <= 56.0:
+        return center
+    # 高处的单列岩土可能是悬檐；四侧也要有天然顶板的正证据。
+    return _has_broad_natural_ceiling(ex, block_cell(pos))
+
+
+def record_scout_mine_return(
+    ex: Executor, state: State, pos: Sequence[float], *, scope: tuple[str, int, int], surfaced: bool,
+) -> None:
+    if scope != state.world_scope():
+        return
+    if surfaced:
+        _SCOUT_MINE_ASCENTS.pop(state, None)
+    else:
+        _SCOUT_MINE_ASCENTS[state] = scope, block_cell(pos), ex.n_actions
+
+
+def _mine_surface_site(state: State) -> tuple[tuple[str, int, int], Cell] | None:
+    scope, st = state.world_scope(), state.st
+    if scope[0] != "overworld" or not st.get("ready") or st.get("on_ground") is False or not _dry_stance(st):
+        return None
+    try:
+        return scope, block_cell(st.get("pos"))
+    except Replan:
+        return None
+
+
+def observe_pre_mine_surface(ex: Executor, state: State) -> bool | None:
+    """Confirm surface for an otherwise dispatchable precautionary wood trip."""
+    site = _mine_surface_site(state)
+    if site is None:
+        return None
+    scope, cell = site
+    if _SCOUT_MINE_ASCENTS.get(state) == (scope, cell, ex.n_actions):
+        return False
+    _SCOUT_MINE_ASCENTS.pop(state, None)
+    try:
+        roof = _natural_mine_roof(ex, cell)
+    except ApiError as exc:
+        if exc.kind == FATAL:
+            raise
+        return None
+    if roof is None or _mine_surface_site(state) != site:
+        return None
+    return not roof
+
 
 def has_open_mine_ceiling(ex: Executor, pos: Sequence[float]) -> bool:
     """Require known clear skyward blocks; unloaded columns are not exit evidence."""
@@ -418,10 +484,7 @@ def is_underground_in_mine(ex: Executor, state: State) -> bool:
 
     if is_in_known_mine(state, pos):
         return True
-    if not _has_solid_mine_ceiling(ex, pos, natural_only=True):
-        return False
-    # 高处的单列岩土可能是悬檐；四侧也要有天然顶板的正证据。
-    return pos[1] <= 56.0 or _has_broad_natural_ceiling(ex, (cx, cy, cz))
+    return _natural_mine_roof(ex, pos) is True
 
 
 def is_in_known_mine(state: State, pos: Sequence[float]) -> bool:

@@ -32,7 +32,7 @@ from ..skills.items import (
 )
 from ..skills.mine_return import (
     carve_crafting_table_recess, craft_mine_exit_pick, has_return_mine_trail, invalidate_mine_trails, is_underground_in_mine,
-    prepare_crafting_table_spot, record_mine_trail, return_to_surface_from_mine,
+    prepare_crafting_table_spot, record_mine_trail, record_scout_mine_return, return_to_surface_from_mine,
 )
 from ..skills.mining import (
     CARDINALS, SOLID_SUPPORT, WATER_BLOCKS, MineStepUnsafe, MiningToolUnavailable, matches_fluid, prepare_mining_pick,
@@ -1302,6 +1302,7 @@ class ScoutIsland(Skill):
         dim, memo, r = _dim_of(st), memo_for(state), int(self.args["radius"])
         overworld = dim.removeprefix("minecraft:") == "overworld"
         if overworld and is_underground_in_mine(ex, state):
+            scope = state.world_scope()
             start_y = float(cur[1])
             shaft = memo.get_mine_shaft(dimension=dim)
             exit_y = None
@@ -1336,6 +1337,7 @@ class ScoutIsland(Skill):
                 raise Replan("矿井返表途中角色死亡")
             if not surfaced:
                 if float(cur[1]) - start_y >= 0.8:
+                    record_scout_mine_return(ex, state, cur, scope=scope, surfaced=False)
                     raise Replan("地下矿道已抬升但尚未返表，从新站位重新规划")
                 if exit_y is None and (yield from self._local_exit(ex, state, st, cur)):
                     return
@@ -1346,6 +1348,7 @@ class ScoutIsland(Skill):
                     searched_volume="已知返程路点、有界向上阶梯与近场脱困",
                     wake_on="pit_exit_or_inventory_changed" if repeated_pit else "cell_or_inventory_changed",
                 )
+            record_scout_mine_return(ex, state, cur, scope=scope, surfaced=True)
             # 旧轨迹也可能误中露天凹坑；原地确认露天时仍允许普通凹坑脱困。
             surfaced = float(cur[1]) >= start_y + 0.5
 
