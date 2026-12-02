@@ -25,7 +25,8 @@ class MaterialVariantTests(unittest.TestCase):
 
     def test_pale_oak_only_starts_a_wooden_pickaxe(self):
         world = RichGridWorld(
-            blocks={(1, 63, 0): "grass_block", **{(x, 64, 0): "pale_oak_log" for x in (1, 2, 3)}},
+            blocks={(0, 63, 0): "grass_block", (1, 63, 0): "grass_block",
+                    **{(x, 64, 0): "pale_oak_log" for x in (1, 2, 3)}},
             items={"stone_axe": 1, "copper_axe": 1},
         )
         ex, state = world.session()

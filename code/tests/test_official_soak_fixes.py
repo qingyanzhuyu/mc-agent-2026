@@ -67,7 +67,7 @@ class CraftGearReuseTableTests(unittest.TestCase):
 
     def test_empty_craft_retries_and_next_gear_reuses_new_table_from_memo(self):
         world = GridWorld(
-            blocks={(1, 63, 0): "grass_block"},
+            blocks={(0, 63, 0): "grass_block", (1, 63, 0): "grass_block"},
             items={"crafting_table": 1, "stick": 3, "cobblestone": 5},
         )
         ex, state = world.session()
@@ -136,6 +136,7 @@ class CraftGearReuseTableTests(unittest.TestCase):
                     {"stone_pickaxe": 1, "stick": 1, "cobblestone": 2}, blocks=blocks,
                 )
                 find_blocks = world.find_blocks
+                move_to = world.move_to
 
                 def scan(**kwargs):
                     result = find_blocks(**kwargs)
@@ -143,7 +144,15 @@ class CraftGearReuseTableTests(unittest.TestCase):
                         world.blocks.pop(near, None)
                     return result
 
-                with patch.object(world, "find_blocks", side_effect=scan):
+                def approach(*args, pos, **kwargs):
+                    if occluded and tuple(pos) == near:
+                        raise ApiError("path_not_found", "near table blocked by the mine wall")
+                    return move_to(*args, pos=pos, **kwargs)
+
+                with (
+                    patch.object(world, "find_blocks", side_effect=scan),
+                    patch.object(world, "move_to", side_effect=approach),
+                ):
                     steps = drive(CraftGear(item="stone_sword"), ex, state)
                 self.assertEqual(steps[0]["reason"], "return_mine_trail")
                 if not occluded:
@@ -173,7 +182,8 @@ class CraftGearReuseTableTests(unittest.TestCase):
 
     def test_exhausted_empty_crafts_replan_instead_of_reclaiming_expedition_table(self):
         world = GridWorld(
-            pos=(40.5, 64, 0.5), blocks={(41, 63, 0): "grass_block"},
+            pos=(40.5, 64, 0.5),
+            blocks={(40, 63, 0): "grass_block", (41, 63, 0): "grass_block"},
             items={"stone_axe": 1, "crafting_table": 1, "stick": 2, "cobblestone": 3},
         )
         ex, state = world.session()
@@ -192,7 +202,7 @@ class CraftGearReuseTableTests(unittest.TestCase):
 
     def test_night_starter_does_not_retry_after_taking_damage(self):
         world = GridWorld(
-            blocks={(1, 63, 0): "grass_block"},
+            blocks={(0, 63, 0): "grass_block", (1, 63, 0): "grass_block"},
             items={"crafting_table": 1, "stick": 2, "cobblestone": 3},
         )
         world.st.update(is_day=False, time_of_day=14000, on_ground=True)

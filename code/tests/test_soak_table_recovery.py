@@ -8,21 +8,30 @@ from mcagent.runtime import Replan
 from mcagent.skills import make
 from mcagent.skills.base import _COOLDOWN
 from mcagent.skills.testing import drive
+from mcagent.skills.world_memo import memo_for
 from tests.test_loop_soak import RichGridWorld
 
 
 class TableFailureWorld(RichGridWorld):
-    def __init__(self, *, items, blocks=None, error="path_not_found"):
+    def __init__(self, *, items, blocks=None, error="path_not_found", move_landings=None):
         super().__init__(items=items, blocks=blocks or {
             (6, 66, 0): "crafting_table",
             (1, 63, 0): "grass_block",
         })
         self.table_error = error
+        self.move_landings = move_landings or {}
 
     def move_to(self, *args, **kwargs):
         if kwargs.get("pos") == [6, 66, 0]:
             self.calls.append(("move_to", {"pos": kwargs["pos"]}))
             raise ApiError(self.table_error, "injected table navigation failure")
+        pos = kwargs.get("pos")
+        if pos is not None and kwargs.get("rng") == 2:
+            landing = self.move_landings.get(tuple(pos))
+            if landing is not None:
+                self.calls.append(("move_to", {"pos": list(pos)}))
+                self.st["pos"] = list(landing)
+                return {"pos": list(landing)}
         return super().move_to(*args, **kwargs)
 
 
@@ -37,8 +46,11 @@ class TableRecoveryTests(unittest.TestCase):
 
     def test_unreachable_table_falls_back_to_new_table_one_action_per_step(self):
         world = TableFailureWorld(items={"oak_planks": 4, "stick": 2, "cobblestone": 3})
+        world.blocks[(0, 63, 0)] = "grass_block"
         ex, state = world.session()
         KNOWN_TABLES.append((6, 66, 0))
+        # The mine route reserves the adjacent spot until reuse has failed.
+        memo_for(state).set_camp(state.pos, mine_entry=(1, 64, 0))
         steps = drive(make("craft_gear", {"item": "stone_pickaxe"}), ex, state)
         self.assertEqual([s["op"] for s in steps], ["move_to", "craft", "place", "craft"])
         self.assertEqual(steps[0]["error_code"], "path_not_found")
@@ -59,8 +71,15 @@ class TableRecoveryTests(unittest.TestCase):
         self.assertEqual(RulePlanner().choose(state).skill.name, "gather_wood")
 
     def test_tries_next_table_without_spending_replacement_materials(self):
-        world = TableFailureWorld(items={"stick": 2, "cobblestone": 3},
-                                  blocks={(6, 66, 0): "crafting_table", (9, 64, 0): "crafting_table"})
+        world = TableFailureWorld(
+            items={"stick": 2, "cobblestone": 3},
+            blocks={
+                **{(x, 63, 0): "grass_block" for x in range(10)},
+                (6, 66, 0): "crafting_table",
+                (9, 64, 0): "crafting_table",
+            },
+            move_landings={(9, 64, 0): (8.5, 64.0, 0.5)},
+        )
         ex, state = world.session()
         steps = drive(make("craft_gear", {"item": "stone_pickaxe"}), ex, state)
         self.assertEqual([s["op"] for s in steps], ["move_to", "move_to", "craft"])
@@ -82,8 +101,14 @@ class TableRecoveryTests(unittest.TestCase):
                     self.st["pos"] = [8.5, 64.0, 0.5]
                 return super().move_to(*args, **kwargs)
 
-        world = PartwayWorld(items={"stick": 2, "cobblestone": 3},
-                             blocks={(6, 66, 0): "crafting_table", (9, 64, 0): "crafting_table"})
+        world = PartwayWorld(
+            items={"stick": 2, "cobblestone": 3},
+            blocks={
+                **{(x, 63, 0): "grass_block" for x in range(10)},
+                (6, 66, 0): "crafting_table",
+                (9, 64, 0): "crafting_table",
+            },
+        )
         ex, state = world.session()
         steps = drive(make("craft_gear", {"item": "stone_pickaxe"}), ex, state)
         self.assertEqual([s["op"] for s in steps], ["move_to", "craft"])
@@ -98,8 +123,10 @@ class TableRecoveryTests(unittest.TestCase):
                 return {"pos": list(self.st["pos"])}
 
         world = ShortMoveWorld(items={"oak_planks": 4, "stick": 2, "cobblestone": 3})
+        world.blocks[(0, 63, 0)] = "grass_block"
         ex, state = world.session()
         KNOWN_TABLES.append((6, 66, 0))
+        memo_for(state).set_camp(state.pos, mine_entry=(1, 64, 0))
         steps = drive(make("craft_gear", {"item": "stone_pickaxe"}), ex, state)
         self.assertEqual([s["op"] for s in steps], ["move_to", "craft", "place", "craft"])
         self.assertNotIn((6, 66, 0), KNOWN_TABLES)

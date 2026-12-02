@@ -30,10 +30,12 @@ class MemoSkillWorld(RichGridWorld):
         blocks=None,
         items=None,
         move_failures=None,
+        move_landings=None,
         hide_typed_find_blocks: bool = False,
     ):
         super().__init__(pos=pos, blocks=blocks, items=items)
         self.move_failures = {tuple(k): v for k, v in (move_failures or {}).items()}
+        self.move_landings = move_landings or {}
         self.hide_typed_find_blocks = hide_typed_find_blocks
         self.find_calls: list[dict] = []
         self.block_reads: list[tuple[int, int, int]] = []
@@ -55,6 +57,10 @@ class MemoSkillWorld(RichGridWorld):
         if key in self.move_failures:
             self.calls.append(("move_to", {"pos": list(pos)}))
             raise ApiError(self.move_failures[key], "injected memo skill navigation failure")
+        if kwargs.get("rng") == 2 and key in self.move_landings:
+            self.calls.append(("move_to", {"pos": list(pos)}))
+            self.st["pos"] = list(self.move_landings[key])
+            return {"pos": list(self.st["pos"])}
         return super().move_to(*args, **kwargs)
 
 
@@ -275,8 +281,12 @@ class WorldMemoSkillsIntegrationTests(unittest.TestCase):
     def test_craft_gear_reuses_memo_table_within_48_and_handles_depleted_or_unreachable(self):
         # 1) radius=16 外但 <=48 格的已知工作台：直接走过去复用，无需消耗木板重造工作台
         world = MemoSkillWorld(
-            blocks={(30, 64, 0): "crafting_table"},
+            blocks={
+                **{(x, 63, 0): "grass_block" for x in range(31)},
+                (30, 64, 0): "crafting_table",
+            },
             items={"stick": 2, "cobblestone": 3},
+            move_landings={(30, 64, 0): (29.5, 64.0, 0.5)},
         )
         ex, state = world.session()
         memo_for(state).record_seen("station", "crafting_table", [30, 64, 0], dist=30.0)
@@ -292,11 +302,13 @@ class WorldMemoSkillsIntegrationTests(unittest.TestCase):
         reset_world_memo()
         _COOLDOWN.clear()
         world2 = MemoSkillWorld(
-            blocks={(1, 63, 0): "grass_block"},
+            blocks={(0, 63, 0): "grass_block", (1, 63, 0): "grass_block"},
             items={"oak_planks": 4, "stick": 2, "cobblestone": 3},
         )
         ex2, state2 = world2.session()
         memo2 = memo_for(state2)
+        # 保留矿道入口，使技能先检查旧台，再启用备用放台位。
+        memo2.set_camp(state2.pos, mine_entry=(1, 64, 0))
         memo2.record_seen("station", "crafting_table", [30, 64, 0], dist=30.0)
 
         steps2 = drive(make("craft_gear", {"item": "stone_pickaxe"}), ex2, state2)
@@ -309,11 +321,16 @@ class WorldMemoSkillsIntegrationTests(unittest.TestCase):
         reset_world_memo()
         _COOLDOWN.clear()
         world3 = MemoSkillWorld(
-            blocks={(6, 66, 0): "crafting_table", (1, 63, 0): "grass_block"},
+            blocks={
+                (0, 63, 0): "grass_block",
+                (1, 63, 0): "grass_block",
+                (6, 66, 0): "crafting_table",
+            },
             items={"oak_planks": 4, "stick": 2, "cobblestone": 3},
             move_failures={(6, 66, 0): "path_not_found"},
         )
         ex3, state3 = world3.session()
+        memo_for(state3).set_camp(state3.pos, mine_entry=(1, 64, 0))
         steps3 = drive(make("craft_gear", {"item": "stone_pickaxe"}), ex3, state3)
         self.assertEqual([s["op"] for s in steps3], ["move_to", "craft", "place", "craft"])
         self.assertTrue(memo_for(state3).is_blocked((6, 66, 0), category="station"))

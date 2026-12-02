@@ -12,6 +12,7 @@ from mcagent.skills import make
 from mcagent.skills import sightline as sightline_mod
 from mcagent.skills.base import _COOLDOWN
 from mcagent.skills.testing import drive
+from mcagent.skills.world_memo import memo_for
 from tests.test_loop_soak import RichGridWorld
 
 
@@ -174,6 +175,7 @@ class CraftGearSightlineTests(unittest.TestCase):
                 world = SightlineSkillWorld(
                     blocks={
                         (-1, 63, 0): "grass_block",
+                        (0, 63, 0): "grass_block",
                         (1, 64, 0): "stone",
                         (1, 65, 0): "stone",
                         (2, 64, 0): "crafting_table",
@@ -183,6 +185,8 @@ class CraftGearSightlineTests(unittest.TestCase):
                     stuck_moves={(2, 64, 0): [0.5, 64.0, 0.5]} if mode == "stuck_before_wall" else None,
                 )
                 ex, state = world.session()
+                # 先保留身后出路，确认墙后的旧台无法复用才在背后放台。
+                memo_for(state).set_camp(state.pos, mine_entry=(-1, 64, 0))
                 steps = drive(make("craft_gear", {"item": "stone_pickaxe"}), ex, state)
                 self.assertEqual([s["op"] for s in steps], ["move_to", "craft", "place", "craft"])
                 self.assertEqual(world.blocks[tuple(steps[2]["result"]["pos"])], "crafting_table")

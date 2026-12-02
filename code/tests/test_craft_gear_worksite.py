@@ -94,6 +94,17 @@ class CraftGearWorksiteTests(unittest.TestCase):
             blocks[(-1, 63, 0)] = "stone"
         world = RichGridWorld(blocks=blocks, items={"cobblestone": 8, **stock})
         world.st["dimension"] = "overworld"
+        move_to = world.move_to
+
+        def move_to_table(*args, pos, **kwargs):
+            if tuple(pos) != (5, 69, 0):
+                return move_to(*args, pos=pos, **kwargs)
+            # A range-2 approach ends on the dry landing, not inside the table.
+            result = move_to(*args, pos=(4.5, 69, 0.5), **kwargs)
+            world.st["in_water"] = False
+            return result
+
+        world.move_to = move_to_table
         ex, state = world.session()
         record_mine_trail(state, [(4.5, 69, 0.5), (1.5, 64, 0.5)], scope=state.world_scope())
         return world, ex, state
@@ -133,6 +144,8 @@ class CraftGearWorksiteTests(unittest.TestCase):
             with self.subTest(stock=stock, side_spot=side_spot, status=status):
                 world, ex, state = self.furnace_worksite(stock, side_spot=side_spot)
                 world.st.update(status)
+                if status.get("in_water"):
+                    world.blocks[0, 64, 0] = "water"
                 drive(make("craft_gear", {"item": "furnace"}), ex, state)
                 self.assertEqual(ex.acts, ["move_to", "craft"])
                 self.assertEqual(world.st["pos"][1], 69)
@@ -152,7 +165,7 @@ class CraftGearWorksiteTests(unittest.TestCase):
                         elif change == "clearance":
                             world.blocks[-1, 64, 0] = "stone"
                         else:
-                            world.st["pos"] = [0.5, 64, 1.5]
+                            world.st["pos"] = [1.5, 64, 0.5]
                     return result
 
                 with patch.object(world, "craft", side_effect=craft_then_change):

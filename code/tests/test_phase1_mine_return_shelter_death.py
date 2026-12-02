@@ -595,6 +595,7 @@ class Phase1MineReturnShelterDeathTests(unittest.TestCase):
     def test_craft_gear_underground_local_table_and_shaft_return(self) -> None:
         blocks = {(x, 33, z): "stone" for x in range(-2, 3) for z in range(-2, 3)}
         blocks[(0, 36, 0)] = "stone"
+        blocks.update({(x, 63, 0): "stone" for x in range(3)})
         blocks[(2, 64, 0)] = "crafting_table"
         # 1) 有富余原木 -> 就地建台并合石镐
         w1 = _MineWorld(pos=(0.5, 34.0, 0.5), blocks=dict(blocks), items={"cobblestone": 3, "stick": 2, "oak_log": 1})

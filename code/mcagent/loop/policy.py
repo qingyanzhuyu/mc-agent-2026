@@ -72,7 +72,7 @@ from .reserve import ReservationBook, bind_reservation_book
 from .subgoals import item_available, tool_ready
 from .starter_skills import (
     CRAFT_TABLE_WORKSITE,
-    CraftGear,
+    CraftGear, CraftTableStanceBlocked,
     PROTECTED_ZONES, can_afford_gear, eat_threat_reason, has_known_table, total_cobble, total_logs, total_planks,
     same_scout_recovery_area,
 )
@@ -563,6 +563,8 @@ class _EnvironmentBlock:
             # A deadline is not proof of a target. Even after the backoff,
             # only a qualifying observation can release this suspension.
             return failure
+        if isinstance(error, CraftTableStanceBlocked) and self.clock() >= error.retry_at:
+            return None
         if isinstance(error, NightShelterSiteBlocked) and not is_night_shelter_window(status):
             return None
         if wake_on == "wheat_seed_search_ready":

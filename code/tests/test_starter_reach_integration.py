@@ -199,8 +199,13 @@ class CraftGearAndMineStoneIntegrationTests(unittest.TestCase):
     def test_craft_gear_records_reused_and_placed_table_and_handles_strict_mock_move(self):
         # 1) 复用远处工作台 + strict mock move_to（不接受 timeout/retries 时回退）
         world = IntegrationWorld(
-            blocks={(8, 64, 0): "crafting_table"},
+            blocks={
+                **{(x, 63, 0): "grass_block" for x in range(9)},
+                (8, 64, 0): "crafting_table",
+            },
             items={"stick": 2, "cobblestone": 3},
+            # move_to(pos=table, rng=2) 落在台旁，不占据工作台格。
+            move_landings={(8, 64, 0): (7.5, 64.0, 0.5)},
         )
         ex, state = world.session()
         orig_move = ex.move_to
@@ -216,7 +221,8 @@ class CraftGearAndMineStoneIntegrationTests(unittest.TestCase):
         reset_world_memo()
         _COOLDOWN.clear()
         world2 = IntegrationWorld(
-            blocks={(1, 63, 0): "grass_block"}, items={"oak_planks": 4, "stick": 2, "cobblestone": 3},
+            blocks={(0, 63, 0): "grass_block", (1, 63, 0): "grass_block"},
+            items={"oak_planks": 4, "stick": 2, "cobblestone": 3},
         )
         ex2, state2 = world2.session()
         steps2 = drive(make("craft_gear", {"item": "stone_pickaxe"}), ex2, state2)

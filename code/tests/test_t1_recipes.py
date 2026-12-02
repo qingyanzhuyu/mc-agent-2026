@@ -222,6 +222,7 @@ class EmptyCraftRecoveryTests(unittest.TestCase):
                     ],
                 )
                 world.st["pos"] = [40.5, 64, 0.5]
+                world.blocks[(40, 63, 0)] = "grass_block"
                 world.blocks[(41, 63, 0)] = "grass_block"
                 ex, state = world.session()
                 memo_for(state).set_spawn([0, 64, 0])
@@ -255,6 +256,7 @@ class EmptyCraftRecoveryTests(unittest.TestCase):
                     tables=[] if starter else [pos],
                     crafts=[({"gained": 0}, {})] * 3,
                 )
+                world.blocks[(0, 63, 0)] = "grass_block"
                 world.blocks[(1, 63, 0)] = "grass_block"
                 ex, state = world.session()
                 flow = CraftGear(item=item) if starter else craft_recipe(ex, state, item)

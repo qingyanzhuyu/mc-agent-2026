@@ -508,6 +508,7 @@ class StarterSkillsContractTests(unittest.TestCase):
             self.assertEqual(REGISTRY[name].verified, level, name)
 
         blocks = {
+            (0, 63, 0): "grass_block",
             (1, 63, 0): "grass_block",
             (2, 64, 0): "oak_log", (2, 65, 0): "oak_log", (2, 66, 0): "oak_log",
             (3, 64, 0): "stone", (3, 65, 0): "stone", (4, 64, 0): "stone",

@@ -34,10 +34,11 @@ from ..skills.mine_return import (
     carve_crafting_table_recess, craft_mine_exit_pick, has_return_mine_trail, invalidate_mine_trails, is_underground_in_mine,
     prepare_crafting_table_spot, record_mine_trail, return_to_surface_from_mine,
 )
-from ..skills.mining import MineStepUnsafe, MiningToolUnavailable, prepare_mining_pick
+from ..skills.mining import CARDINALS, SOLID_SUPPORT, MineStepUnsafe, MiningToolUnavailable, matches_fluid, prepare_mining_pick
 from ..skills.night_shelter import (
     hostile_clear, is_night_pickaxe_window, is_night_shelter_window, safe_for_night_work, shelter_at_stance,
 )
+from ..skills.observations import observe_block
 from ..skills.ore_ledger import (
     mine_reachable_ores_and_record, ore_category, pickaxe_for_ore, record_ore_observations, required_picks_for_ore,
 )
@@ -105,6 +106,7 @@ def reset_world_memo() -> None:
     KNOWN_TABLES.clear()
     RECENT_RECOVERY_LANDINGS.clear()
     _TABLE_PLACE_FAILURES.clear()
+    _TABLE_CRAFT_FAILURES.clear()
     reset_all_world_memos()
     invalidate_mine_trails(reason="reset_world_memo")
     try:
@@ -527,9 +529,12 @@ _GEAR_NEEDS: dict[str, tuple[int, int, int]] = {
 }
 CRAFT_TABLE_WORKSITE = "crafting_table_worksite"
 _TABLE_PLACE_FAILURE_TTL_S = 60.0
+_TABLE_CRAFT_FAILURE_TTL_S = 60.0
 _TableCell = tuple[int, int, int]
+_TableWorld = tuple[tuple[str, int, int], str | None]
 _TablePlaceSite = tuple[tuple[str, int, int], str | None, _TableCell]
 _TABLE_PLACE_FAILURES: WeakKeyDictionary[State, dict[tuple[_TablePlaceSite, _TableCell], float]] = WeakKeyDictionary()
+_TABLE_CRAFT_FAILURES: WeakKeyDictionary[State, dict[tuple[_TableWorld, _TableCell, _TableCell], float]] = WeakKeyDictionary()
 
 
 def _excluded_table_spots(state: "State", site: _TablePlaceSite) -> set[_TableCell]:
@@ -604,6 +609,122 @@ def _forget_stale_table(state: "State", table: object) -> None:
         vc.invalidate(table, dimension=dim)
 
 
+class CraftTableStanceBlocked(EnvBlocked):
+    """A timed worksite suspension, not evidence that the table is missing."""
+
+    def __init__(self, retry_at: float) -> None:
+        super().__init__(
+            "当前站位在工作台合成卡停区内，等待安全换位或退避到期",
+            missing_predicate=CRAFT_TABLE_WORKSITE,
+            searched_volume="当前工作台及可见的近场干燥落脚位",
+            wake_on="cell_inventory_or_night_changed",
+        )
+        self.retry_at = retry_at
+
+
+def _table_world(state: "State", st: dict) -> _TableWorld:
+    return state.world_scope(), st.get("server")
+
+
+def _craft_tables_at(state: "State", world: _TableWorld, feet: _TableCell) -> dict[_TableCell, float]:
+    failed = _TABLE_CRAFT_FAILURES.get(state)
+    if not failed:
+        return {}
+    now = time.monotonic()
+    for key in [key for key, until in failed.items() if until <= now]:
+        del failed[key]
+    blocked: dict[_TableCell, float] = {}
+    for (scope, table, start), until in failed.items():
+        if (world == scope and feet[1] == start[1]
+                and (feet[0] - start[0]) ** 2 + (feet[2] - start[2]) ** 2 <= 4):
+            blocked[table] = max(blocked.get(table, 0.0), until)
+    return blocked
+
+
+def _dry_craft_stance(state: "State", st: dict) -> bool:
+    return (
+        _is_valid_pos3(st.get("pos")) and st.get("on_ground") is True
+        and st.get("alive") is not False and st.get("ready") is not False
+        and not state.in_safe_mode
+        and not any(st.get(k) for k in ("in_water", "submerged", "in_lava", "in_vehicle", "on_fire"))
+    )
+
+
+def _craft_floor(ex: "Executor", pos) -> bool:
+    x, _, z = block_cell(pos)
+    floor = observe_block(ex, (x, math.floor(pos[1] - 0.01), z), force=True)
+    return is_safe_solid_floor(floor) and not matches_fluid(floor)
+
+
+def _craft_reposition(ex: "Executor", state: "State", st: dict, world: _TableWorld,
+                      table: _TableCell) -> list[float] | None:
+    """Find a dry, continuous short walk or a single backed rise, with a visible table at the end."""
+    x, y, z = block_cell(st["pos"])
+    blocks: dict[_TableCell, dict] = {}
+
+    def read(cell: _TableCell) -> dict:
+        if cell not in blocks:
+            blocks[cell] = observe_block(ex, cell, force=True)
+        return blocks[cell]
+
+    def clear(cell: _TableCell) -> bool:
+        block = read(cell)
+        return is_clear_space(block) and not matches_fluid(block)
+
+    for dy, steps in ((1, 1), (0, 1), (0, 2), (0, 3)):
+        if dy and not clear((x, y + 2, z)):
+            continue
+        for dx, dz in CARDINALS:
+            dest = (x + steps * dx, y + dy, z + steps * dz)
+            if table in _craft_tables_at(state, world, dest):
+                continue
+            pos = [dest[0] + 0.5, float(dest[1]), dest[2] + 0.5]
+            stance = {**st, "pos": pos}
+            if eye_to_block_dist(stance, table) > STATION_EYE_REACH:
+                continue
+            for n in range(1, steps + 1):
+                cx, cy, cz = x + n * dx, y + dy, z + n * dz
+                floor = read((cx, cy - 1, cz))
+                if (bare(floor.get("name")) not in SOLID_SUPPORT or matches_fluid(floor)
+                        or not clear((cx, cy, cz)) or not clear((cx, cy + 1, cz))):
+                    break
+            else:
+                if can_reach_block(ex, stance, table, reach=STATION_EYE_REACH, reject_waterlogged=True, cache=blocks):
+                    return pos
+    return None
+
+
+def _try_craft_reposition(ex: "Executor", state: "State", world: _TableWorld, table: _TableCell,
+                          *, health: float, hurt_at: float) -> Generator[dict, None, _TableCell | None]:
+    st = state.refresh_status(ex.client, max_age_s=0)
+    if (_table_world(state, st) != world or st.get("alive") is False or st.get("ready") is False
+            or state.hp < health or state.last_hurt_at > hurt_at):
+        raise Replan("合成卡停后受伤或世界状态已变化") from None
+    if (is_night_pickaxe_window(st) or is_night_shelter_window(st)
+            or shelter_at_stance(state, st) is not None or not hostile_clear(st, 8.0)
+            or not _dry_craft_stance(state, st) or not _craft_floor(ex, st["pos"])
+            or _probe_block_name(ex, table, force=True) != "crafting_table"):
+        return None
+    dest = _craft_reposition(ex, state, st, world, table)
+    if dest is None:
+        return None
+    card_hit("C-189", "合成卡停后只尝试一次已核验的不同落脚位")
+    try:
+        moved = ex.move_to(pos=dest, rng=0, timeout=6.0, retries=0, stop_on=("hurt", "death"))
+    except Replan as err:
+        code, extra = failure(err)
+        if (code not in _STARTER_MOVE_FAILURES or "抢占" in str(err)
+                or any(extra.get(k) for k in ("cause", "interrupted_by", "dimension_changed"))):
+            raise
+        yield rec("move_to", pos=dest, error_code=code, reason="craft_stance_reposition")
+        return None
+    yield rec("move_to", moved, pos=dest, reason="craft_stance_reposition")
+    _check_local_action(moved)
+    if moved.get("dimension_changed"):
+        raise Replan("合成换位期间切换了维度") from None
+    return block_cell(dest)
+
+
 def _wait_craft_inventory_sync(
     ex: "Executor", state: "State", item: str, before: int, *, max_polls: int = 6, sleep_s: float = 0.05,
 ) -> int:
@@ -625,11 +746,15 @@ def _craft_with_space(
     ex: "Executor", state: "State", item: str, *, table_pos: Optional[list] = None,
     check_safety: Callable[[], None] | None = None,
     empty_retries: int = CRAFT_EMPTY_RETRIES,
+    table_world: _TableWorld | None = None, verify_landing: bool = False,
 ) -> Iterator[dict]:
     """原地恢复静默空合成，保留满包腾位和失效工作台的处理。"""
     dimension = state.st.get("dimension")
     retried_for_space = False
     retry = 0
+    table_cell = block_cell(table_pos) if table_world is not None else None
+    repositioned_to = None
+    failed_until = 0.0
     while True:
         if check_safety is not None:
             check_safety()
@@ -637,14 +762,75 @@ def _craft_with_space(
         inv = state.refresh_inventory(ex.client)
         before = state.count(item)
         bag_before = craft_bag_counts(state, inv)
+        st = None
+        fields = {}
+        if table_cell is not None:
+            st = state.refresh_status(ex.client, max_age_s=0)
+            if _table_world(state, st) != table_world:
+                raise Replan("合成前已离开原工作台会话")
+            if repositioned_to is not None and (
+                state.hp < reposition_health or state.last_hurt_at > reposition_hurt_at
+            ):
+                raise Replan("合成换位期间受伤")
+            if not _dry_craft_stance(state, st):
+                card_hit("C-189", "合成前未证实干燥落地，拒绝合成")
+                if failed_until:
+                    raise CraftTableStanceBlocked(failed_until)
+                raise Replan("合成前未确认已落地且干燥")
+            feet = block_cell(st["pos"])
+            if until := _craft_tables_at(state, table_world, feet).get(table_cell):
+                card_hit("C-189", "同工作台同高失败脚格邻域仍在退避，跳过合成")
+                raise CraftTableStanceBlocked(until)
+            if ((repositioned_to is not None and feet != repositioned_to)
+                    or ((verify_landing or repositioned_to is not None) and not _craft_floor(ex, st["pos"]))
+                    or _probe_block_name(ex, table_pos, force=True) != "crafting_table"
+                    or not can_reach_block(ex, st, table_pos, reach=STATION_EYE_REACH, reject_waterlogged=True)):
+                if failed_until:
+                    raise CraftTableStanceBlocked(failed_until)
+                card_hit("C-189", "放台或走近后未证实实底或工作台原地可交互，拒绝合成")
+                raise Replan("合成前未确认实底或工作台原地可交互")
+            # §4.8 takes no table coordinate. This is the client's checked candidate only.
+            fields = {"candidate_table": table_pos, "request_feet": feet}
+            hurt_at = state.last_hurt_at
         try:
             result = craft_once(ex, state, item, before, bag_before)
         except Replan as e:
             code, extra = failure(e)
+            if (st is not None and code in ("stalled", "path_not_found") and "抢占" not in str(e)
+                    and not any(extra.get(k) for k in ("cause", "interrupted_by", "dimension_changed"))):
+                now = state.refresh_status(ex.client, max_age_s=0)
+                failed_feet = block_cell(now["pos"]) if _is_valid_pos3(now.get("pos")) else None
+                same_world = (_table_world(state, now) == table_world
+                              and now.get("alive") is not False and now.get("ready") is not False)
+                if same_world:
+                    state.invalidate_inventory()
+                    inv = state.refresh_inventory(ex.client)
+                gained = state.count(item) - before if same_world else 0
+                safe = same_world and state.hp >= st.get("health", 20) and state.last_hurt_at <= hurt_at
+                if gained <= 0 and safe:
+                    failed_until = time.monotonic() + _TABLE_CRAFT_FAILURE_TTL_S
+                    _TABLE_CRAFT_FAILURES.setdefault(state, {})[table_world, table_cell, feet] = failed_until
+                    card_hit("C-189", "合成回执卡停且背包无成品，记录工作台及请求前脚格")
+                yield rec("craft", item=item, count=1, retry=retry, error_code=code, **fields,
+                          failure_feet=failed_feet, confirmed_gain=max(0, gained))
+                if not safe:
+                    raise Replan("合成卡停后受伤或世界状态已变化") from None
+                if gained > 0:
+                    return
+                if (repositioned_to is None and check_safety is None
+                        and has_craft_materials(item, craft_bag_counts(state, inv))):
+                    reposition_health, reposition_hurt_at = st.get("health", 20), hurt_at
+                    repositioned_to = yield from _try_craft_reposition(
+                        ex, state, table_world, table_cell, health=reposition_health, hurt_at=hurt_at,
+                    )
+                    if repositioned_to is not None:
+                        continue
+                card_hit("C-189", "合成卡停无法安全换位或补试已失败，挂起三阶合成工位")
+                raise CraftTableStanceBlocked(failed_until) from None
             if code == "no_window":
                 table = extra.get("table")
                 _forget_stale_table(state, table if _is_valid_pos3(table) else table_pos)
-            yield rec("craft", item=item, count=1, retry=retry, error_code=code)
+            yield rec("craft", item=item, count=1, retry=retry, error_code=code, **fields)
             if code != "inventory_full" or retried_for_space or retry:
                 raise
             inv = state.refresh_inventory(ex.client)
@@ -688,8 +874,8 @@ def _craft_with_space(
             retried_for_space = True
             continue
 
-        yield rec("craft", result, item=item, count=1, retry=retry)
-        if check_safety is not None:
+        yield rec("craft", result, item=item, count=1, retry=retry, **fields)
+        if check_safety is not None or table_cell is not None:
             _check_local_action(result)
         after = state.count(item)
         if after <= before:
@@ -2631,6 +2817,7 @@ class CraftGear(Skill):
             return
         p_need, s_need, c_need = _GEAR_NEEDS[target]
         dim = _dim_of(st)
+        table_world = _table_world(state, st)
         if total_cobble(state) < c_need:
             raise Replan(f"合成 {target} 圆石不足：需 {c_need}，现 {total_cobble(state)}")
 
@@ -2641,7 +2828,8 @@ class CraftGear(Skill):
             if (total_cobble(state) >= 6 and not best_axe(state)
                     and can_afford_gear(state, "stone_axe", assume_no_table=False)):
                 yield from _prepare_gear_sticks(ex, state, 2, check_safety=check)
-                yield from _craft_with_space(ex, state, "stone_axe", table_pos=table, check_safety=check)
+                yield from _craft_with_space(ex, state, "stone_axe", table_pos=table, check_safety=check,
+                                             table_world=table_world)
 
         if shelter is not None:
             require_shelter_worksite(ex, state)
@@ -2650,14 +2838,9 @@ class CraftGear(Skill):
             yield from _prepare_gear_sticks(ex, state, s_need, check_safety=check_local)
             table = yield from shelter_crafting_table(ex, state)
             yield from _prepare_recipe_planks(ex, state, p_need, target, check_safety=check_local)
-
-            def check_station() -> None:
-                now, _ = require_shelter_worksite(ex, state)
-                if _probe_block_name(ex, table) != "crafting_table" or not can_reach_block(ex, now, table, reach=STATION_EYE_REACH):
-                    raise Replan("室内工作台不再可达")
-
-            yield from _craft_with_space(ex, state, target, table_pos=table, check_safety=check_station)
-            yield from maybe_craft_axe(table, check_station)
+            yield from _craft_with_space(ex, state, target, table_pos=table, check_safety=check_local,
+                                         table_world=table_world, verify_landing=True)
+            yield from maybe_craft_axe(table, check_local)
             state.refresh_inventory(ex.client)
             return
 
@@ -2716,6 +2899,17 @@ class CraftGear(Skill):
         def require_materials(*, assume_no_table: bool) -> None:
             if not can_afford_gear(state, target, assume_no_table=assume_no_table):
                 raise Replan(f"合成 {target} 木板不足：同种材料无法完成木棍、工作台与目标配方，需补充原木")
+
+        def cooled_tables(now: dict) -> dict[_TableCell, float]:
+            if not _is_valid_pos3(now.get("pos")):
+                return {}
+            return _craft_tables_at(state, table_world, block_cell(now["pos"]))
+
+        def skip_cooled_table(pos: list) -> bool:
+            if tuple(pos) in cooled_tables(st):
+                card_hit("C-189", "选台跳过当前站位尚未解禁的工作台")
+                return True
+            return False
 
         def prepare_table() -> Iterator[dict]:
             if state.count("crafting_table") < 1:
@@ -2780,7 +2974,7 @@ class CraftGear(Skill):
                     if not retry:
                         alternate = yield from prepare_crafting_table_spot(
                             ex, state, now, clear_cover=False, preserve_route=True,
-                            excluded=_excluded_table_spots(state, site),
+                            excluded=_excluded_table_spots(state, site).union(cooled_tables(now)),
                         )
                         latest = state.snapshot()
                         if not still_safe(latest) or placement_site(latest) != site:
@@ -2791,13 +2985,15 @@ class CraftGear(Skill):
                             continue
                     card_hit("C-261", "无可补试落点或补试也被拒，挂起三阶合成工位")
                     raise table_worksite_blocked(f"当前站位放台被拒，暂无可补试落点：{e}") from e
-                if not placed.get("interrupted_by"):
+                if not (placed.get("interrupted_by") or placed.get("dimension_changed")):
                     record_table(spot)
                 step = rec("place", placed, item="crafting_table", pos=spot)
                 if local:
                     step["reason"] = "craft_gear_local_table"
                 yield step
                 _check_local_action(placed)
+                if placed.get("dimension_changed"):
+                    raise Replan("放工作台期间切换了维度")
                 return spot, True
 
         def place_table(spot: Optional[list] = None) -> Generator[dict, None, tuple[list, bool]]:
@@ -2808,12 +3004,16 @@ class CraftGear(Skill):
                     if night_starter:
                         _check_night_starter(state, now, clear_dist=clear_dist)
                     excluded = _excluded_table_spots(state, placement_site(now))
+                    cooled = cooled_tables(now)
+                    excluded.update(cooled)
                     spot = yield from prepare_crafting_table_spot(
                         ex, state, now, clear_cover=not excluded, preserve_route=bool(excluded), excluded=excluded,
                     )
                     if spot is None and night_starter and not excluded:
                         spot = yield from carve_crafting_table_recess(ex, state, now, check_safety=check_local)
                     if spot is None:
+                        if cooled:
+                            raise CraftTableStanceBlocked(min(cooled.values()))
                         reason = ("当前站位的失败落点仍在冷却，未找到其它安全空位" if excluded
                                   else "当前站位没有可达工作台或可安全放台的空位")
                         raise table_worksite_blocked(reason)
@@ -2828,7 +3028,8 @@ class CraftGear(Skill):
                 raise
 
         def craft_at_table(table: list, *, newly_placed: bool) -> Iterator[dict]:
-            yield from _craft_with_space(ex, state, target, table_pos=table, check_safety=check_safety)
+            yield from _craft_with_space(ex, state, target, table_pos=table, check_safety=check_safety,
+                                         table_world=table_world, verify_landing=True)
             yield from maybe_craft_axe(table, check_safety)
             # 合成未确认会 Replan；成功后由统一门禁决定是否回收，否则保留台账。
             if not night_starter and newly_placed and (yield from reclaim_field_station(
@@ -2850,7 +3051,7 @@ class CraftGear(Skill):
             tpos = tb["pos"]
             if eye_to_block_dist(st, tpos) > STATION_EYE_REACH:
                 break
-            if not local_table_ready(tpos):
+            if skip_cooled_table(tpos) or not local_table_ready(tpos):
                 continue
             require_materials(assume_no_table=False)
             scope = state.world_scope()
@@ -2868,7 +3069,8 @@ class CraftGear(Skill):
                 if not local_table_ready(tpos):
                     break
             record_table(tpos)
-            yield from _craft_with_space(ex, state, target, table_pos=tpos, check_safety=check_safety)
+            yield from _craft_with_space(ex, state, target, table_pos=tpos, check_safety=check_safety,
+                                         table_world=table_world)
             return
 
         if unconfirmed_tables:
@@ -2879,6 +3081,7 @@ class CraftGear(Skill):
             site = block_cell(st["pos"])
             scope, server = state.world_scope(), st.get("server")
             excluded = _excluded_table_spots(state, placement_site(st))
+            excluded.update(cooled_tables(st))
             spot = yield from prepare_crafting_table_spot(
                 ex, state, st, clear_cover=False, preserve_route=True, excluded=excluded,
             )
@@ -2934,6 +3137,8 @@ class CraftGear(Skill):
         active_table_pos = None
         for tb in valid_tables:
             tpos, from_memo = tb["pos"], bool(tb.get("from_memo"))
+            if skip_cooled_table(tpos):
+                continue
             if from_memo and eye_to_block_dist(st, tpos) <= 36.0:
                 probed = probe_table(tpos)
                 if probed is not None and probed != "crafting_table":
@@ -2946,8 +3151,9 @@ class CraftGear(Skill):
                 try:
                     moved = _bounded_move_to(ex, tpos, rng=2, timeout=30.0)
                 except Replan as e:
-                    code, _ = failure(e)
-                    if code not in NAV_FAIL_CODES:
+                    code, extra = failure(e)
+                    if (code not in NAV_FAIL_CODES or "抢占" in str(e)
+                            or any(extra.get(k) for k in ("cause", "interrupted_by", "dimension_changed"))):
                         raise
                     _forget_known_table(tpos)
                     memo.mark_unreachable(tpos, dimension=dim, category="station", error_code=code, block="crafting_table")
@@ -2955,7 +3161,14 @@ class CraftGear(Skill):
                     st, _ = _refresh_stance(ex, state)
                     continue
                 yield rec("move_to", moved, pos=tpos)
+                _check_local_action(moved)
+                if moved.get("dimension_changed"):
+                    raise Replan("接近工作台期间切换了维度")
                 st, _ = _refresh_stance(ex, state)
+                if _table_world(state, st) != table_world:
+                    raise Replan("接近工作台期间离开了原会话")
+                if skip_cooled_table(tpos):
+                    continue
                 if from_memo and probe_table(tpos) != "crafting_table":
                     _forget_known_table(tpos)
                     continue
@@ -2967,6 +3180,10 @@ class CraftGear(Skill):
             active_table_pos = tpos
             break
 
+        if active_table_pos is None and (cooled := cooled_tables(st)):
+            # Safe early placement and all other observed tables have already been considered.
+            card_hit("C-189", "失败站位无其它工位可用，等待站位变化或退避到期")
+            raise CraftTableStanceBlocked(min(cooled.values()))
         require_materials(assume_no_table=active_table_pos is None)
 
         yield from _prepare_gear_sticks(ex, state, s_need, check_safety=check_safety)
