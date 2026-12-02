@@ -80,3 +80,27 @@ class CraftGearBlockedTests(unittest.TestCase):
                           skill_choice.menu(state, registry))
             choice = skill_choice.from_choice({"skill": "craft_gear"}, state, registry)
             self.assertEqual(choice.args["item"], "wooden_pickaxe")
+
+    def test_only_affordable_recipe_cooling_blocks_skill_until_expiry(self):
+        state = _state(crafting_table=1, oak_planks=3, stick=2)
+        registry = {CraftGear.name: CraftGear}
+        with patch.dict(_COOLDOWN, {"craft:wooden_pickaxe": 1020.0}, clear=True), \
+                patch("time.time", return_value=1000.0) as now:
+            ready, _, held = skill_choice.menu(state, registry).partition("\n暂不可启动")
+            self.assertNotIn("- craft_gear(", ready)
+            self.assertRegex(held, r"- craft_gear：.*冷却.*20s")
+            self.assertFalse(skill_choice.has_ready_skill(state, registry))
+
+            now.return_value = 1020.0
+            self.assertTrue(skill_choice.has_ready_skill(state, registry))
+            self.assertIn("- craft_gear(item: wooden_pickaxe", skill_choice.menu(state, registry))
+
+    def test_cooling_recipe_is_not_advertised_as_a_choice_or_default(self):
+        state = _state(crafting_table=1, oak_planks=3, stick=2, cobblestone=8,
+                       stone_axe=1, stone_sword=1)
+        registry = {CraftGear.name: CraftGear}
+        with patch.dict(_COOLDOWN, {"craft:wooden_pickaxe": 1020.0}, clear=True), \
+                patch("time.time", return_value=1000.0):
+            ready = skill_choice.menu(state, registry).partition("\n暂不可启动")[0]
+            self.assertIn("- craft_gear(item: stone_pickaxe|furnace) — ", ready)
+            self.assertTrue(skill_choice.has_ready_skill(state, registry))

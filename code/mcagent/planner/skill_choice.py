@@ -11,11 +11,16 @@
 """
 from __future__ import annotations
 
+import math
 import time
+from dataclasses import replace
+from itertools import product
+from string import Formatter
 from typing import TYPE_CHECKING, Any, Optional
 
+from ..cardhit import card_hit
 from ..skills import REGISTRY, Skill, bind_args
-from ..skills.base import VERIFIED_LEVELS, _COOLDOWN
+from ..skills.base import REQUIRED, VERIFIED_LEVELS, Param, _COOLDOWN
 
 if TYPE_CHECKING:
     from ..runtime import State
@@ -48,21 +53,55 @@ def _usable(registry: dict, min_verified: str) -> dict[str, type[Skill]]:
     return {n: c for n, c in sorted(registry.items()) if meets_verification(c, min_verified)}
 
 
-def _fixed_goal_cooling(cls: type[Skill], state: "State") -> str:
-    """固定 goal（不含 `{参数}` 模板）若在失败冷却期，任何参数都无法通过 `resolve_choice`，须直接在菜单标明。"""
-    goal_tpl = getattr(cls, "goal", "")
-    if not goal_tpl or "{" in goal_tpl:
-        return ""
-    rem = _COOLDOWN.get(cls.failure_scope(goal_tpl, state), 0.0) - time.time()
-    if rem > 0:
-        return f"目标 {goal_tpl} 刚失败冷却中（剩 {rem:.0f}s）"
-    return ""
+def _menu_entry(cls: type[Skill], state: "State", now: float) -> tuple[str, dict[str, Param]]:
+    reason, params = cls.menu_entry(state)
+    goal = cls.goal
+    if reason or not goal or not _COOLDOWN:
+        return reason, params
+    if "{" not in goal:
+        rem = _COOLDOWN.get(cls.failure_scope(goal, state), 0.0) - now
+        return (f"目标 {goal} 刚失败冷却中（剩 {rem:.0f}s）" if rem > 0 else ""), params
+
+    # An open-ended template field leaves unknown goals; don't hide its other choices.
+    fields = dict.fromkeys(field for _, field, _, _ in Formatter().parse(goal) if field is not None)
+    if not fields or any(name not in params or not params[name].choices for name in fields):
+        return "", params
+
+    ready: dict[str, set] = {name: set() for name in fields}
+    next_ready = None
+    for values in product(*(params[name].choices for name in fields)):
+        args = dict(zip(fields, values))
+        until = _COOLDOWN.get(cls.failure_scope(goal.format(**args), state), 0.0)
+        if until > now:
+            next_ready = until if next_ready is None else min(next_ready, until)
+        else:
+            for name, value in args.items():
+                ready[name].add(value)
+    if next_ready is None:
+        return "", params
+    if not any(ready.values()):
+        card_hit("C-377", "模板技能的全部可选目标均在冷却，暂不可启动")
+        return f"所有可选目标冷却中（最早剩 {math.ceil(next_ready - now)}s）", params
+
+    # A choice stays visible if any combination containing it is ready.
+    filtered = params
+    for name, values in ready.items():
+        param = params[name]
+        choices = tuple(choice for choice in param.choices if choice in values)
+        if choices != param.choices:
+            if filtered is params:
+                filtered = params.copy()
+                card_hit("C-377", "从技能菜单剔除冷却中的模板选项及其默认值")
+            filtered[name] = replace(param, choices=choices,
+                                     default=param.default if param.default in choices else REQUIRED)
+    return "", filtered
 
 
 def has_ready_skill(state: "State", registry: Optional[dict] = None, min_verified: str = "live") -> bool:
-    """当前是否存在至少一个未受阻且未整类冷却的可选技能（避免空菜单白烧 LLM token）。"""
+    """当前是否存在至少一个菜单可选技能（避免空菜单白烧 LLM token）。"""
+    now = time.time()
     for cls in _usable(REGISTRY if registry is None else registry, min_verified).values():
-        if not cls.blocked(state) and not _fixed_goal_cooling(cls, state):
+        if not _menu_entry(cls, state, now)[0]:
             return True
     return False
 
@@ -80,9 +119,9 @@ def cooling_menu_goals(state: "State", registry: dict[str, type[Skill]], min_ver
 def menu(state: "State", registry: Optional[dict] = None, min_verified: str = "live") -> str:
     """渲染技能菜单。默认只收真机验证过的技能；联调时可传 `min_verified="offline"`。"""
     ready, held = [], []
+    now = time.time()
     for name, cls in _usable(REGISTRY if registry is None else registry, min_verified).items():
-        reason, params = cls.menu_entry(state)
-        reason = reason or _fixed_goal_cooling(cls, state)
+        reason, params = _menu_entry(cls, state, now)
         if reason:
             held.append(f"- {name}：{reason}")
         else:
