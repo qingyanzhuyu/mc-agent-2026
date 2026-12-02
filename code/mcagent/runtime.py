@@ -1953,6 +1953,13 @@ class Executor:
                     if e.kind == FATAL:
                         raise Fatal(str(e)) from e
 
+                    # 规范 §5：动作途中断开也返回 not_connected，副作用和旧站位都不能假定。
+                    # 把原错误交给主循环，退出单飞锁后再恢复会话和重新选目标。
+                    if e.code == "not_connected" and name in ("dig", "place", "move_to"):
+                        self._invalidate_block_world()
+                        card_hit("C-255", f"{name} 断线，丢弃旧空间动作并交回主循环")
+                        raise Replan(str(e)) from e
+
                     # 超时 / 网络断流：先止动 /stop，再核对非幂等动作是否已在服务端生效。
                     # 规范 §5：`timeout` =「寻路失败 / 超时」，服务端可能已执行完副作用，
                     # 故非幂等动作的 timeout 与 network 走同一判重路径（只有确认背包未变才重发）；

@@ -36,7 +36,7 @@ from mcagent.loop import (
 )
 from mcagent.loop import __main__ as loop_main
 from mcagent.loop.tape import ReplayClient, ReplayExhausted, ReplayMismatch
-from mcagent.runtime import Executor, RuntimeConfig, State
+from mcagent.runtime import Executor, Replan, RuntimeConfig, State
 from mcagent.skills import REGISTRY, Skill, make, rec, register
 from mcagent.skills.base import _COOLDOWN
 from mcagent.skills.testing import CountingExecutor, GridWorld
@@ -359,36 +359,96 @@ class TestMainLoopDisasterRecovery(unittest.TestCase):
             self.assertEqual(data["category"], "bug")
             self.assertEqual(data["code"], "DEATH_LOOP_TRIGGERED")
 
-    def test_mainloop_action_level_network_recovery(self):
-        """动作级执行期间遭遇 not_connected：技能中止、主循环自愈重连恢复并推进。"""
-        client = EdgeCaseMockClient(blocks={(1, 64, 0): "oak_log"})
-        state = State()
-        ex = CountingExecutor(client, state)
-        planner = CampaignPlanner(
-            mode="focus",
-            focus_skill="gather_wood",
-            focus_args={"count": 1},
-            min_verified="offline",
-        )
-        cfg = LoopConfig(max_deaths=1, idle_sleep_s=0.0, respawn_poll_s=0.001, enable_monitor=False)
+    def test_disconnected_spatial_actions_return_original_error_without_replay(self):
+        for name, kwargs in (
+            ("dig", {"pos": [1, 64, 0]}),
+            ("place", {"item": "cobblestone", "pos": [1, 64, 0]}),
+            ("move_to", {"pos": [1, 64, 0]}),
+        ):
+            with self.subTest(action=name):
+                client = EdgeCaseMockClient()
+                ex = CountingExecutor(client, State())
+                error = ApiError("not_connected", "Bot disconnected during action")
+                with (
+                    patch.object(client, name, side_effect=[error, {}]) as action,
+                    self.assertRaises(Replan) as raised,
+                ):
+                    getattr(ex, name)(**kwargs)
+                self.assertIs(raised.exception.__cause__, error)
+                action.assert_called_once()
+                self.assertEqual(client.ensure_connected_count, 0)
 
-        # 连续抛 3 次 not_connected，耗尽 Executor 重试，触发技能 Replan(not_connected)
-        client.action_errors = [
-            ApiError("not_connected", "Network drop 1"),
-            ApiError("not_connected", "Network drop 2"),
-            ApiError("not_connected", "Network drop 3"),
-        ]
+    def test_mainloop_rediscovers_wood_after_action_disconnect(self):
+        start, rejoined = [128.5, 64, 0.5], [272.5, 64, 0.5]
+        old_target, new_target = (129, 64, 0), (273, 64, 0)
+        trace = []
+
+        class DisconnectingClient(EdgeCaseMockClient):
+            disconnected = False
+
+            def status(self, timeout=10):
+                if self.disconnected:
+                    raise ApiError("not_connected", "Bot is not connected")
+                return super().status(timeout)
+
+            def connect(self, timeout=20):
+                self.st["pos"] = rejoined
+                self.disconnected = False
+                trace.append(("ready", rejoined))
+                return super().connect(timeout=timeout)
+
+            def find_blocks(self, types=None, radius=32, limit=20, properties=None, mature=None):
+                blocks = [
+                    {"name": name, "pos": list(pos), "dist": math.dist(self.st["pos"], pos)}
+                    for pos, name in self.blocks.items()
+                    if (types is None or name in types) and math.dist(self.st["pos"], pos) <= radius
+                ][:limit]
+                return {"blocks": blocks, "total": len(blocks)}
+
+            def dig(self, pos, collect=True, *, stop_on=None):
+                trace.append(("dig", tuple(pos)))
+                if len(trace) == 1:
+                    self.blocks.pop(old_target)
+                    self.disconnected = True
+                    raise ApiError("not_connected", "Bot disconnected during action")
+                return super().dig(pos, collect=collect, stop_on=stop_on)
+
+        client = DisconnectingClient(pos=start, blocks={
+            old_target: "oak_log", new_target: "oak_log",
+            (128, 63, 0): "grass_block", (272, 63, 0): "grass_block",
+        })
+        state = State()
+        planner = CampaignPlanner(mode="focus", focus_skill="gather_wood", focus_args={"count": 1},
+                                  min_verified="offline")
+        cfg = LoopConfig(enable_monitor=False, enable_roadside_scan=False, respawn_poll_s=0.01)
+        select = planner.select
+        dispatches = []
+
+        def select_twice(state, recent_failures):
+            if len(dispatches) == 2:
+                return PlanDecision(None, "rule", "test complete", stop_episode=True)
+            decision = select(state, recent_failures)
+            dispatches.append(decision.skill)
+            return decision
 
         with tempfile.TemporaryDirectory() as tmp:
             obs = SoakObserver(tmp)
-            loop = MainLoop(client, state, ex, planner, config=cfg, observer=obs, log=lambda *_: None)
-            with patch("time.sleep"):
-                res = loop.run()
+            loop = MainLoop(client, state, CountingExecutor(client, state), planner,
+                            config=cfg, observer=obs, log=lambda *_: None)
+            with patch.object(planner, "select", side_effect=select_twice), patch("time.sleep"):
+                result = loop.run()
+            timeline = [json.loads(line) for line in obs.timeline_path.read_text(encoding="utf-8").splitlines()]
 
-            self.assertEqual(res.deaths_recovered, 0)
-            self.assertEqual(obs.deaths_count, 0)
-            self.assertNotEqual(res.stop_reason, "max_deaths_reached")
-            self.assertGreaterEqual(res.skills_replan, 1)
+        self.assertEqual(trace, [("dig", old_target), ("ready", rejoined), ("dig", new_target)])
+        self.assertIsNot(dispatches[0], dispatches[1])
+        self.assertEqual([row["pos"] for row in timeline if row["event"] == "skill_start"], [start, rejoined])
+        self.assertEqual(
+            [(row["outcome"], row["error_code"]) for row in timeline if row["event"] == "skill_end"],
+            [("session_interrupted", "not_connected"), ("completed", "")],
+        )
+        self.assertEqual(state.count("oak_log"), 1)
+        self.assertEqual(result.deaths_recovered, 0)
+        self.assertFalse(any(row["event"] == "death_recovered" for row in timeline))
 
     def test_mainloop_recovers_from_death_interruption_before_status_and_events(self):
         for extra, expected_deaths in (

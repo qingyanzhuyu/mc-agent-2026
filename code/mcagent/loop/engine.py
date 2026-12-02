@@ -1806,10 +1806,12 @@ class MainLoop:
                             continue
                         self.recent_failures.append(f"{active_skill.name}: {e}")
                         self.log(f"[loop] 技能中断 {active_skill}: {e}")
-                        spawn_unready = (
-                            needs_session_recovery and not is_real_death
-                            and recovery_err is not None and recovery_err.code == "not_ready"
+                        session_interrupted = needs_session_recovery and not is_real_death and (
+                            code == "not_connected"
+                            or (recovery_err is not None and recovery_err.code == "not_ready")
                         )
+                        if session_interrupted and code == "not_connected":
+                            card_hit("C-255", "丢弃断线技能，会话恢复后重新派发，不计目标失败")
                         if not needs_session_recovery and code in ("interrupted", "busy"):
                             stop_fn = getattr(self.executor, "stop", None)
                             if code == "busy":
@@ -1848,7 +1850,7 @@ class MainLoop:
                         environment = e if isinstance(e, EnvBlocked) and not needs_session_recovery else None
                         route_deferred = isinstance(e, AllayApproachDeferred)
                         outcome = "env_blocked" if environment is not None else (
-                            "session_interrupted" if spawn_unready else "replan"
+                            "session_interrupted" if session_interrupted else "replan"
                         )
                         scope = active_skill.attempted_scope
                         streak = 0
@@ -1861,14 +1863,14 @@ class MainLoop:
                             if code in ("path_not_found", "stalled") and not needs_session_recovery and not route_deferred:
                                 streak = self._path_failures.get(scope, 0) + 1
                                 self._path_failures[scope] = streak
-                            elif not spawn_unready:
+                            elif not session_interrupted:
                                 self._path_failures.pop(scope, None)
                         if route_deferred:
                             self._fast_fail_streak = None
                         else:
                             retry_delay = self._finish_skill_attempt(
                                 active_skill, outcome, code, skill_dt, path_streak=streak,
-                                ordinary_cooldown=environment is None and not spawn_unready and not (
+                                ordinary_cooldown=environment is None and not session_interrupted and not (
                                     failed_name == "emergency_escape" and code == "busy"
                                 ),
                                 session_interrupted=needs_session_recovery or self._is_dead_now(),
@@ -1890,7 +1892,7 @@ class MainLoop:
                                 **({"environment": environment} if environment is not None else {}),
                                 **({"environment_recovery": True} if decision.environment_recovery and not needs_session_recovery else {}),
                             )
-                        if spawn_unready:
+                        if session_interrupted:
                             if callable(release := getattr(self.planner, "release_skill_materials", None)):
                                 release()
                         elif environment is None and hasattr(self.planner, "record_skill_outcome"):
