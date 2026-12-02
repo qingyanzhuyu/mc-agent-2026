@@ -37,7 +37,7 @@ from .items import (
     total_placeable,
 )
 from .mining import CARDINALS, SOLID_SUPPORT, matches_fluid, prepare_mining_pick
-from .nav import NavRouteBlocked, StepUpOverlap, move_segmented, overlaps_player_aabb, step_up_1x2
+from .nav import NavRouteBlocked, StepUpOverlap, _held_tool_name, move_segmented, overlaps_player_aabb, step_up_1x2
 from .nav_control import available as control_available, control_climb_stair, stair_face_distance, stair_recenter_target
 from .observations import refresh_inventory as _fresh_inventory
 from .ore_ledger import pickaxe_for_ore, record_ore_observations, required_picks_for_ore
@@ -2012,6 +2012,17 @@ def carve_crafting_table_recess(
             raise Replan("工作台凹位开挖期间站位变化")
         return now
 
+    def carve_stance(blocks: dict, cell: Cell, sides: tuple[Cell, ...]) -> dict | None:
+        block = blocks.get(cell, {})
+        if (bare(block.get("name")) not in _TABLE_RECESS_ROCK or block.get("diggable") is False
+                or not backing_is_solid(blocks, sides)):
+            return None
+        now = checked_stance()
+        if (overlaps_player_aabb(now["pos"], cell)
+                or not can_reach_block(ex, now, cell, reach=DIG_EYE_REACH, cache=blocks)):
+            return None
+        return now
+
     for dx, dz in ((1, 0), (-1, 0), (0, 1), (0, -1)):
         cell = (x + dx, y, z + dz)
         if (cell in excluded or (cell[0], cell[2]) in reserved or overlaps_player_aabb(origin, cell)
@@ -2022,14 +2033,22 @@ def carve_crafting_table_recess(
                       for ox, oy, oz in _BLOCK_FACES if (ox, oy, oz) != (-dx, 0, -dz))
         probe = (cell, *sides, footing) if preserve_route else (cell, *sides)
         blocks = get_cached_blocks(ex, probe, state=state, dimension=dim, force=True)
-        block = blocks.get(cell, {})
-        if (bare(block.get("name")) not in _TABLE_RECESS_ROCK or block.get("diggable") is False
-                or not backing_is_solid(blocks, sides)):
+        now = carve_stance(blocks, cell, sides)
+        if now is None:
             continue
-        now = checked_stance()
-        if (overlaps_player_aabb(now["pos"], cell)
-                or not can_reach_block(ex, now, cell, reach=DIG_EYE_REACH, cache=blocks)):
-            continue
+        inv = state.refresh_inventory(ex.client)
+        if (_held_tool_name(inv.get("held", now.get("held"))) not in PICKAXE_ORDER
+                and (pick := best_pickaxe(state))):
+            card_hit("C-350", "工作台硬岩凹位开挖前显式切镐")
+            equipped = ex.equip(pick, slot="hand")
+            yield rec("equip", equipped, item=pick)
+            if cause := equipped.get("interrupted_by"):
+                raise Replan(f"工作台凹位切镐中断：{cause}")
+            if _held_tool_name(equipped.get("held", equipped.get("equipped"))) != pick:
+                raise Replan(f"工作台凹位开挖前未确认手持 {pick}")
+            blocks = get_cached_blocks(ex, probe, state=state, dimension=dim, force=True)
+            if carve_stance(blocks, cell, sides) is None:
+                return None
         pos = list(cell)
         dug = ex.dig(pos, collect=False, stop_on=("hurt", "death"))
         yield rec("dig", dug, pos=pos, reason="carve_crafting_table_recess")

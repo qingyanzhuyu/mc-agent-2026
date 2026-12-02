@@ -8,7 +8,7 @@ from mcagent.loop import RulePlanner, reset_world_memo
 from mcagent.runtime import EnvBlocked, Replan
 from mcagent.skills import make
 from mcagent.skills.base import _COOLDOWN
-from mcagent.skills.mine_return import record_mine_trail
+from mcagent.skills.mine_return import carve_crafting_table_recess, record_mine_trail
 from mcagent.skills.testing import drive
 from mcagent.skills.world_memo import memo_for
 from tests.test_loop_soak import RichGridWorld
@@ -46,6 +46,51 @@ class CraftGearWorksiteTests(unittest.TestCase):
         self.assertEqual(world.blocks[0, 65, -1], "cobblestone")
         self.assertEqual(state.count("stone_pickaxe"), 1)
         self.assertEqual(state.count("stone_axe"), 1)
+
+    def test_recess_equips_best_pick_before_dig_only_without_a_usable_held_pick(self):
+        for held, expected in (
+            ({"name": "crafting_table"}, ["equip", "dig"]),
+            ({"name": "wooden_pickaxe", "durability": [0, 59]}, ["equip", "dig"]),
+            ({"name": "wooden_pickaxe", "durability": [8, 59]}, ["dig"]),
+        ):
+            with self.subTest(held=held):
+                world = self.worksite()
+                world.items.update(wooden_pickaxe=1, stone_pickaxe=1)
+                with patch.object(world, "inventory", return_value={**world.inventory(), "held": held}):
+                    ex, state = world.session()
+                    drive(carve_crafting_table_recess(ex, state, state.st, check_safety=lambda: None), ex)
+                self.assertEqual(ex.acts, expected)
+                self.assertEqual(
+                    [request for op, request in world.calls if op == "equip"],
+                    [{"item": "stone_pickaxe", "slot": "hand"}] if "equip" in expected else [],
+                )
+                self.assertNotIn((1, 64, 0), world.blocks)
+
+    def test_recess_does_not_dig_if_equip_left_the_table_in_hand(self):
+        world = self.worksite()
+        world.items["stone_pickaxe"] = 1
+        world.st["held"] = {"name": "crafting_table"}
+        ex, state = world.session()
+        with patch.object(world, "equip", return_value={"held": world.st["held"]}):
+            with self.assertRaisesRegex(Replan, "未确认手持 stone_pickaxe"):
+                drive(carve_crafting_table_recess(ex, state, state.st, check_safety=lambda: None), ex)
+        self.assertEqual(ex.acts, ["equip"])
+        self.assertEqual(world.blocks[1, 64, 0], "andesite")
+
+    def test_recess_rechecks_backing_after_equipping(self):
+        world = self.worksite()
+        world.items["stone_pickaxe"] = 1
+        ex, state = world.session()
+        equip = world.equip
+
+        def expose_water(*args, **kwargs):
+            world.blocks[2, 64, 0] = "water"
+            return equip(*args, **kwargs)
+
+        with patch.object(world, "equip", side_effect=expose_water):
+            drive(carve_crafting_table_recess(ex, state, state.st, check_safety=lambda: None), ex)
+        self.assertEqual(ex.acts, ["equip"])
+        self.assertEqual(world.blocks[1, 64, 0], "andesite")
 
     def test_unbacked_wall_leaves_night_dispatch_to_shelter_until_conditions_change(self):
         for backing in ("air", "water", "gravel"):
@@ -135,7 +180,7 @@ class CraftGearWorksiteTests(unittest.TestCase):
 
     def test_underground_furnace_carves_one_recess_without_returning_or_blocking_stair(self):
         for trail, pick, held in (
-            (True, "stone_pickaxe", None),
+            (True, "stone_pickaxe", {"name": "crafting_table"}),
             (False, None, {"name": "iron_pickaxe", "count": 1, "slot": 36}),
         ):
             with self.subTest(trail=trail, pick=pick):
@@ -145,7 +190,7 @@ class CraftGearWorksiteTests(unittest.TestCase):
                 with patch.object(world, "dig", wraps=world.dig) as dig:
                     drive(make("craft_gear", {"item": "furnace"}), ex, state)
                 dig.assert_called_once_with([-1, 28, 0], collect=False, stop_on=("hurt", "death"))
-                self.assertEqual(ex.acts, ["craft", "craft", "dig", "place", "craft"])
+                self.assertEqual(ex.acts, ["craft", "craft", *(["equip"] if pick else []), "dig", "place", "craft"])
                 self.assertEqual(world.blocks, {**original, (-1, 28, 0): "crafting_table"})
                 self.assertEqual(state.count("furnace"), 1)
 
@@ -176,7 +221,7 @@ class CraftGearWorksiteTests(unittest.TestCase):
 
                 with patch.object(world, "dig", side_effect=dig_then_change), self.assertRaises(Replan):
                     drive(make("craft_gear", {"item": "furnace"}), ex, state)
-                self.assertEqual(ex.acts, ["craft", "craft", "dig"])
+                self.assertEqual(ex.acts, ["craft", "craft", "equip", "dig"])
                 self.assertEqual(state.count("crafting_table"), 1)
                 self.assertEqual(state.count("furnace"), 0)
 
@@ -230,8 +275,8 @@ class CraftGearWorksiteTests(unittest.TestCase):
 
         with self.landing_clock(land):
             steps = drive(make("craft_gear", {"item": "stone_sword"}), ex, state)
-        self.assertEqual(ex.acts, ["dig", "place", "craft"])
-        self.assertEqual(steps[0]["pos"], [1, 64, 0])
+        self.assertEqual(ex.acts, ["equip", "dig", "place", "craft"])
+        self.assertEqual(steps[1]["pos"], [1, 64, 0])
         self.assertEqual(world.blocks[1, 64, 0], "crafting_table")
         self.assertEqual(state.count("stone_sword"), 1)
 
