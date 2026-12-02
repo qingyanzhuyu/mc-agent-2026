@@ -7,6 +7,7 @@ from mcagent.client import ApiError
 from mcagent.runtime import EnvBlocked, Replan
 from mcagent.skills import make
 from mcagent.skills.diamond import CraftDiamondGear, MineDiamond
+from mcagent.skills.diamond_site import _standing
 from mcagent.skills.scripted_world import ScriptedWorld
 from mcagent.skills.testing import drive
 from mcagent.skills.world_memo import memo_for
@@ -152,6 +153,39 @@ class DiamondTests(unittest.TestCase):
                 _, state = DiamondWorld(items={pick: 1}, picks={pick: 0}).session()
                 self.assertIn("铁镐", MineDiamond.blocked(state))
 
+    def test_mine_gate_requires_landed_dry_status_even_with_partial_stock(self):
+        for status in (
+            {"on_ground": False}, {"on_ground": None},
+            {"in_water": True}, {"submerged": True}, {"in_lava": True},
+            {"on_fire": True}, {"in_vehicle": {"id": 1, "name": "boat"}},
+        ):
+            for diamonds in (0, 1):
+                with self.subTest(status=status, diamonds=diamonds):
+                    world = DiamondWorld(items={IRON: 1, "diamond": diamonds}, picks={IRON: 20})
+                    world.st.update(status)
+                    _, state = world.session()
+                    self.assertTrue(MineDiamond.blocked(state))
+
+    def test_passable_cover_requires_stable_floor_and_air_at_head(self):
+        feet = tuple(map(floor, START))
+        for floor_name, feet_name, head_name, allowed in (
+            ("grass_block", "leaf_litter", "air", True),
+            ("stone", "leaf_litter", "cave_air", True),
+            ("grass_block", "short_grass", "air", True),
+            ("air", "leaf_litter", "air", False),
+            ("water", "leaf_litter", "air", False),
+            ("stone", "leaf_litter", "short_grass", False),
+            ("stone", "water", "air", False),
+        ):
+            with self.subTest(floor=floor_name, feet=feet_name, head=head_name):
+                world = DiamondWorld(blocks={
+                    (feet[0], feet[1] - 1, feet[2]): floor_name,
+                    feet: feet_name,
+                    (feet[0], feet[1] + 1, feet[2]): head_name,
+                })
+                ex, _ = world.session()
+                self.assertEqual(_standing(ex, feet), allowed)
+
     def test_mine_already_owned_without_tool_or_scan(self):
         world = DiamondWorld(items={"diamond": 4})
         ex, state = world.session()
@@ -269,6 +303,24 @@ class DiamondTests(unittest.TestCase):
         self.assertEqual(world.blocks[(1, -55, 0)], "deepslate")
         self.assertEqual(world.blocks[(0, -54, 0)], "stone")
         world.assert_exhausted()
+
+    def test_mine_descends_from_leaf_litter_without_clearing_it(self):
+        feet, landing, ore = (0, 64, 0), (1, 63, 0), (2, 63, 0)
+        world = ProspectWorld(
+            start=(0.5, 64.0, 0.5),
+            blocks={
+                (0, 63, 0): "grass_block", feet: "leaf_litter", ore: "deepslate_diamond_ore",
+                **{(1, y, 0): "stone" for y in range(62, 66)},
+            },
+            exposures={landing: (ore,)},
+        )
+        ex, state = world.session()
+        self.assertEqual(MineDiamond.blocked(state), "")
+        steps = drive(MineDiamond(count=1), ex, state)
+        self.assertEqual([tuple(map(floor, row["pos"])) for row in steps if row["op"] == "move_to"],
+                         [landing])
+        self.assertEqual(state.count("diamond"), 1)
+        self.assertEqual(world.blocks[feet], "leaf_litter")
 
     def test_surface_descent_reaches_deep_diamond_and_records_only_safe_lava(self):
         for start_y in (40, 64):

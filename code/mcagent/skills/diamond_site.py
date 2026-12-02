@@ -4,10 +4,11 @@ from __future__ import annotations
 import math
 import time
 
+from ..cardhit import card_hit
 from ..client import ApiError
 from ..runtime import Replan
 from .field import move_local, scan_blocks
-from .items import AIR, PLACEABLE_BLOCKS, bare
+from .items import AIR, PASSABLE_COVER, PLACEABLE_BLOCKS, bare
 from .mining import SOLID_SUPPORT, safe_mine_column
 from .observations import observe_block as _block
 from .sightline import can_reach_block
@@ -43,12 +44,28 @@ def _dry_name(block: dict) -> str:
 
 
 def _standing(ex, cell: Cell) -> bool:
-    return (_dry_name(_block(ex, _above(cell, -1))) in _STABLE
-            and all(_dry_name(_block(ex, _above(cell, dy))) in AIR for dy in (0, 1)))
+    return _standing_with(lambda pos: _block(ex, pos), cell)
+
+
+def _standing_with(read_block, cell: Cell) -> bool:
+    if _dry_name(read_block(_above(cell, -1))) not in _STABLE:
+        return False
+    feet = _dry_name(read_block(cell))
+    if feet not in AIR and feet not in PASSABLE_COVER:
+        return False
+    if _dry_name(read_block(_above(cell, 1))) not in AIR:
+        return False
+    if feet in PASSABLE_COVER:
+        card_hit("C-383", "脚格为可通行地被，确认承重和头部净空后允许采钻站位")
+    return True
 
 
 _SETTLE_POLLS = 5
 _SETTLE_DELAY_S = 0.12
+
+
+def _stance_hazard(status: dict) -> bool:
+    return any(status.get(flag) for flag in ("in_water", "submerged", "in_lava", "on_fire", "in_vehicle"))
 
 
 def _safe_status(ex, state, dimension: str | None = None) -> dict:
@@ -56,7 +73,7 @@ def _safe_status(ex, state, dimension: str | None = None) -> dict:
     for _ in range(_SETTLE_POLLS):
         if (status.get("on_ground") is True or status.get("ready") is not True
                 or status.get("alive") is not True
-                or any(status.get(flag) for flag in ("in_water", "submerged", "in_lava", "on_fire", "in_vehicle"))):
+                or _stance_hazard(status)):
             break
         time.sleep(_SETTLE_DELAY_S)
         status = state.refresh_status(ex.client, max_age_s=0)
@@ -64,7 +81,7 @@ def _safe_status(ex, state, dimension: str | None = None) -> dict:
     current_dimension = bare(status.get("dimension"))
     if (not pos or len(pos) != 3 or not current_dimension or status.get("ready") is not True
             or status.get("alive") is not True or status.get("on_ground") is not True
-            or any(status.get(flag) for flag in ("in_water", "submerged", "in_lava", "on_fire", "in_vehicle"))
+            or _stance_hazard(status)
             or (dimension is not None and current_dimension != dimension)
             or not _standing(ex, _cell(pos))):
         raise Replan("钻石线未确认当前维度、站立承重或干燥地面，请先回到安全站位")
@@ -110,8 +127,7 @@ def _safe_excavation(ex, origin: Cell, cuts, protected, *, landing: Cell | None 
         return batch[cell] if cell in batch else _block(ex, cell, force=True)
 
     for cell in {origin, *protected[-2:]}:
-        if not (_dry_name(read_blk(_above(cell, -1))) in _STABLE
-                and all(_dry_name(read_blk(_above(cell, dy))) in AIR for dy in (0, 1))):
+        if not _standing_with(read_blk, cell):
             return False
     if landing is not None:
         try:

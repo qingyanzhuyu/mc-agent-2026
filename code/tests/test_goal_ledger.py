@@ -539,7 +539,7 @@ class RankingTelemetryStopLossAndLlmHintTests(unittest.TestCase):
         self.assertTrue(is_goal_stopped_out(side, ep_goal_elapsed={side.id: side.budget_s}))
 
         state = self._empty_state()
-        state.set_status({**state.st, "dimension": "overworld", "is_day": True})
+        state.set_status({**state.st, "dimension": "overworld", "is_day": True, "on_ground": True})
         state.set_inventory({"items": [{"name": "iron_pickaxe", "count": 1, "durability": [250, 250]}]})
         goal = replace(GOAL_MAP["mine_diamond"], prereq_goals=())
         with patch.dict(skill_base._COOLDOWN, clear=True), patch("time.time", return_value=1000.0) as now:

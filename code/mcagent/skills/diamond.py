@@ -11,7 +11,8 @@ from ..runtime import EnvBlocked, Replan, has_equipped_armor
 from .base import Param, Skill, failure, rec
 from .diamond_site import (
     CARDINALS, CONTAINERS, DIAMOND_ORES, _above, _approach, _block, _cell,
-    _dry_name, _in_reach, _nearby, _safe_excavation, _safe_status, _standing,
+    _dry_name, _in_reach, _nearby, _safe_excavation, _safe_status, _stance_hazard,
+    _standing,
 )
 from .field import DropNotCollected, equip_item, mine_block_batch, place_block, scan_blocks
 from .iron_lava import _approach_safe as _safe_lava_stance, _lava_source
@@ -367,21 +368,24 @@ class MineDiamond(Skill):
     params = {"count": Param(int, "本批目标库存，已有钻石抵扣", default=4, min=1, max=16)}
     goal = "acq:diamond"
     verified = "live"
+    cooldown_s = 30.0  # Keep the ordinary failure backoff for footing changes after dispatch.
 
     @classmethod
     def blocked(cls, state) -> str:
-        if state.count("diamond"):
-            return ""
         st_snap = state.snapshot()
         if reason := _world_block(st_snap):
             return reason
-        raw_hp = st_snap.get("health", 20.0)
-        hp_val = float(raw_hp) if isinstance(raw_hp, (int, float)) and not isinstance(raw_hp, bool) and math.isfinite(raw_hp) else 20.0
-        unprotected = not has_equipped_armor(state) and state.count("shield") < 1
-        if hp_val <= 8.0 and unprotected:
-            return f"低血量无甲无盾(hp={hp_val:.1f}<=8.0)，暂缓下探深层采钻，优先补粮回血"
-        if _pick(state.inventory, _IRON_PICKS, 1) is None:
-            return "采钻需要有耐久的铁镐、钻石镐或下界合金镐"
+        if not state.count("diamond"):
+            raw_hp = st_snap.get("health", 20.0)
+            hp_val = float(raw_hp) if isinstance(raw_hp, (int, float)) and not isinstance(raw_hp, bool) and math.isfinite(raw_hp) else 20.0
+            unprotected = not has_equipped_armor(state) and state.count("shield") < 1
+            if hp_val <= 8.0 and unprotected:
+                return f"低血量无甲无盾(hp={hp_val:.1f}<=8.0)，暂缓下探深层采钻，优先补粮回血"
+            if _pick(state.inventory, _IRON_PICKS, 1) is None:
+                return "采钻需要有耐久的铁镐、钻石镐或下界合金镐"
+        if st_snap.get("on_ground") is not True or _stance_hazard(st_snap):
+            card_hit("C-383", "采钻派发前拦截未落地、涉水、岩浆、着火或骑乘状态")
+            return "采钻前须在安全干地落地，不能涉水、触岩浆、着火或骑乘"
         return ""
 
     @classmethod

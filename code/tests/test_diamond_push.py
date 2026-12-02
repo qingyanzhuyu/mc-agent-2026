@@ -18,7 +18,7 @@ IRON_TOOLS = "minecraft:story/iron_tools"
 def state_with(*picks, hp=20, cooked=4, day=True, **items):
     state = State()
     state.set_status({"pos": [0.5, 64, 0.5], "ready": True, "alive": True, "health": hp,
-                      "food": 20, "is_day": day, "dimension": "overworld"})
+                      "food": 20, "is_day": day, "dimension": "overworld", "on_ground": True})
     stacks = [{"name": item, "count": count} for item, count in items.items()]
     if cooked:
         stacks.append({"name": "cooked_beef", "count": cooked})

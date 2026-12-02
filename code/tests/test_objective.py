@@ -14,7 +14,7 @@ from mcagent.skills.world_memo import memo_for
 def _state(**items: int) -> State:
     state = State()
     state.set_status({"ready": True, "alive": True, "health": 20, "food": 20,
-                      "is_day": True, "dimension": "overworld"})
+                      "is_day": True, "dimension": "overworld", "on_ground": True})
     state.set_inventory({"items": [
         {"name": name, "count": count, "slot": slot,
          **({"durability": [250, 250]} if name == "iron_pickaxe" else {})}
