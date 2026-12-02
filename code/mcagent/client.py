@@ -25,6 +25,8 @@ from typing import Any, Optional
 import requests
 from requests.adapters import HTTPAdapter
 
+from .cardhit import card_hit
+
 DEFAULT_BASE = "https://mc-api.windywindie.top/api/v1"
 MAX_RPS_CAP: float = 100_000.0
 _FAST_PATH_MIN_RPS: float = 10_000.0
@@ -203,6 +205,11 @@ class ApiError(Exception):
         if self.extra:
             e += f" {self.extra}"
         return e
+
+
+def _is_local_block_error(err: ApiError) -> bool:
+    """Only errors specific to one cell may become an empty batch entry (API §3.4)."""
+    return err.kind != FATAL and err.code in ("not_loaded", "bad_args")
 
 
 # ---------------------------------------------------------------- 配置
@@ -912,7 +919,7 @@ class Client:
         max_workers: int = 8,
         use_cache: bool = True,
     ) -> dict[tuple[int, int, int], dict]:
-        """并发只读批量查块，共用单格的分级 TTL 与 LRU。"""
+        """并发只读批量查块；单格错误返回空条目，会话等批次错误原样上抛。"""
         keys: list[tuple[int, int, int]] = []
         seen: set[tuple[int, int, int]] = set()
         for pos in positions:
@@ -951,7 +958,10 @@ class Client:
                 else:
                     res = self.get_block(cell, use_cache=use_cache)
                 return cell, (res if isinstance(res, dict) else {})
-            except Exception:
+            except ApiError as err:
+                if not _is_local_block_error(err):
+                    card_hit("C-288", "并发查块上抛批次错误，不返回空方块")
+                    raise
                 return cell, {}
 
         req_workers = int(max_workers or 1)

@@ -5,7 +5,7 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock
 
-from mcagent.client import ApiError
+from mcagent.client import ApiError, Client, Config
 from mcagent.runtime import State
 from mcagent.skills.mine_shaft import plug_or_detour_water
 from mcagent.skills.observations import observe_block
@@ -13,6 +13,8 @@ from mcagent.skills.sightline import ray_clear_to_point
 from mcagent.skills.testing import GridWorld, drive
 from mcagent.skills.voxel_cache import (
     VoxelCache,
+    client_get_blocks_batch,
+    get_cached_blocks,
     reset_all_voxel_caches,
     voxel_cache_for,
 )
@@ -330,6 +332,55 @@ class VoxelCacheTests(unittest.TestCase):
         self.assertEqual(observe_block(ex, (2, 64, 0))["name"], "air")
         self.assertEqual(client.batches, [((1, 64, 0), (2, 64, 0))])
         self.assertEqual(client.calls, [[0, 64, 0], [1, 64, 0], [2, 64, 0]])
+
+    def test_batch_block_reads_propagate_non_local_api_errors(self):
+        loaded, unread = (0, 64, 0), (1, 64, 0)
+        for client in (_FakeClient(), Client(Config("http://example.invalid", "", ""))):
+            ex = SimpleNamespace(client=client, state=State())
+            for code in ("not_connected", "wrong_server", "not_ready", "invalid_token", "network"):
+                with self.subTest(client=type(client).__name__, code=code):
+                    error = ApiError(code, "observation failed")
+
+                    def get_block(pos, **kwargs):
+                        if tuple(pos) == unread:
+                            raise error
+                        return {"name": "stone"}
+
+                    client.get_block = get_block
+                    with self.assertRaises(ApiError) as caught:
+                        client_get_blocks_batch(client, [loaded, unread])
+                    self.assertIs(caught.exception, error)
+                    with self.assertRaises(ApiError) as caught:
+                        get_cached_blocks(ex, [loaded, unread])
+                    self.assertIs(caught.exception, error)
+
+    def test_batch_block_reads_keep_other_cells_and_retry_uncached_local_errors(self):
+        loaded, unloaded, invalid = (0, 64, 0), (1, 64, 0), (2, 64, 0)
+        cells = [loaded, unloaded, invalid]
+        for client in (_FakeClient(), Client(Config("http://example.invalid", "", ""))):
+            with self.subTest(client=type(client).__name__):
+                ex = SimpleNamespace(client=client, state=State())
+                reads = {
+                    loaded: {"name": "stone"},
+                    unloaded: ApiError("not_loaded"),
+                    invalid: ApiError("bad_args"),
+                }
+
+                def get_block(pos, **kwargs):
+                    result = reads[tuple(pos)]
+                    if isinstance(result, ApiError):
+                        raise result
+                    return result
+
+                client.get_block = get_block
+                expected = {loaded: {"name": "stone"}, unloaded: {}, invalid: {}}
+                self.assertEqual(client_get_blocks_batch(client, cells), expected)
+                self.assertEqual(get_cached_blocks(ex, cells), expected)
+
+                reads.update({loaded: {"name": "air"}, unloaded: {"name": "dirt"}, invalid: {"name": "gravel"}})
+                self.assertEqual(get_cached_blocks(ex, cells), {
+                    loaded: {"name": "stone"}, unloaded: {"name": "dirt"}, invalid: {"name": "gravel"},
+                })
 
     def test_low_rtt_single_ray_reads_are_shared_with_observe_block(self):
         client = _FakeClient()

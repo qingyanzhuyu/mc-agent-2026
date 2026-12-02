@@ -16,7 +16,8 @@ from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from typing import Any, Optional
 
-from ..client import Client, _block_update_radius, _is_falling_block, _neighbor_cells
+from ..cardhit import card_hit
+from ..client import ApiError, Client, _block_update_radius, _is_falling_block, _is_local_block_error, _neighbor_cells
 from .items import bare
 
 Cell = tuple[int, int, int]
@@ -224,7 +225,7 @@ class VoxelCache:
         ttl_s: float = 15.0, force: bool = False, max_workers: int = 8,
         require_snapshot: bool = False,
     ) -> dict[Cell, dict]:
-        """批量查块：先命中本地缓存，未命中走 client.get_blocks_batch（缺该方法自动优雅退化为循环 get_block）。"""
+        """批量查块并缓存有效快照；整批读取失败时不返回部分结果。"""
         cells = list(dict.fromkeys(c for p in positions if (c := _norm_cell(p)) is not None))
         if not cells:
             return {}
@@ -428,7 +429,7 @@ def get_block_snapshot(client: Any, pos: Any, *, force: bool = False) -> dict:
 
 
 def client_get_blocks_batch(client: Any, positions: Sequence[Any], *, max_workers: int = 8, use_cache: bool = True) -> dict[Cell, dict]:
-    """统一批量查块入口：有 get_blocks_batch 时并发查块，缺该方法时优雅退化为串行 get_block。"""
+    """统一批量查块入口；无批量接口时串行读取，单格错误才返回空条目。"""
     cells = list(dict.fromkeys(c for p in positions if (c := _norm_cell(p)) is not None))
     if not cells:
         return {}
@@ -445,7 +446,10 @@ def client_get_blocks_batch(client: Any, positions: Sequence[Any], *, max_worker
         try:
             res = get_block_snapshot(client, list(cell), force=not use_cache)
             out[cell] = dict(res) if isinstance(res, Mapping) else {}
-        except Exception:
+        except ApiError as err:
+            if not _is_local_block_error(err):
+                card_hit("C-288", "串行查块上抛批次错误，不返回空方块")
+                raise
             out[cell] = {}
     return out
 
