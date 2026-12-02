@@ -19,7 +19,7 @@ from .base import failure, rec
 from .furnace import load_furnace
 from .items import bare
 from .recipes import craft_recipe
-from .sightline import Cell, block_cell
+from .sightline import Cell, Point3, block_cell
 from .windows import _positive_count, _take, window_amount, window_section, window_view
 from .world_memo import _parse_cell, memo_for
 
@@ -193,6 +193,7 @@ class FurnaceLease:
     returns_empty_bucket: bool = False
     pickup_failures: int = 0
     _window_backoff: _IronWindowBackoff | None = field(default=None, repr=False, compare=False)
+    food_approach_backoff: tuple[float, Point3] | None = field(default=None, repr=False, compare=False)
 
 
 class FurnaceLeaseBook:

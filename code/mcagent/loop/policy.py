@@ -931,6 +931,11 @@ class RulePlanner:
             self._last_selected_goal_id = None
             return
         self.clear_observation_streak(key)
+        if error.wake_on == "food_lease_ready":
+            # The lease already gates this approach. Do not suspend foraging
+            # or the use of another furnace.
+            self._last_selected_goal_id = None
+            return
         failure = _EnvironmentFailure.observe(error, state, state.snapshot())
 
         def record(goal: str) -> None:

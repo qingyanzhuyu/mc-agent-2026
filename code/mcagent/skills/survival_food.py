@@ -18,7 +18,7 @@ from .field import _fresh_block, _standable_cell, place_block, scan_blocks
 from .food_forage import FOOD_MOVE_FAILURES, collect_visible_drops, forage_move, forage_surface_stride, harvest_shore_kelp
 from .furnace import collect_furnace, load_furnace
 from .furnace_lease import (
-    LOG_TO_PLANK_FUEL, FurnaceLease, best_fuel_for, collect_leased, ensure_plank_fuel,
+    LOG_TO_PLANK_FUEL, FurnaceLease, FurnaceLeaseBook, best_fuel_for, collect_leased, ensure_plank_fuel,
     lease_book_for, smelt_output_for, smelt_seconds_per_item,
 )
 from .items import bare
@@ -27,7 +27,7 @@ from .observations import observe_block
 from .registry import register
 from .sightline import (
     DIG_EYE_REACH, ENTITY_EYE_REACH, STATION_EYE_REACH,
-    block_cell, can_reach_block, eye_to_block_dist, eye_to_point_dist, feet_pos, point3,
+    Point3, block_cell, can_reach_block, eye_to_block_dist, eye_to_point_dist, feet_pos, point3,
 )
 from .survival import _cell, _neighbors, _on_ground, _stand_for
 from .voxel_cache import voxel_cache_for
@@ -75,6 +75,9 @@ COOK_POLL_SLEEP_S: float = 1.5
 _MAX_MEMO_STATION_DIST: float = 32.0
 _MAX_FOOD_LEASE_DIST = 48.0
 _MAX_FOOD_LEASE_ELEVATION_DELTA = 18.0
+_FOOD_LEASE_RETRY_S = 120.0
+_FOOD_LEASE_HEIGHT_GAIN = 4.0
+_CHUNK_WIDTH = 16
 _HUNT_ATTACK_TIMEOUT_MS = 2500
 _HUNT_MAX_ROUNDS: int = 4
 _HUNT_MAX_HOPS = 2
@@ -106,6 +109,24 @@ def _state_dim(st: dict) -> str:
     return bare(st.get("dimension") or "overworld") or "overworld"
 
 
+def _food_approach_deferred(lease: FurnaceLease, feet: Point3 | None, now: float) -> bool:
+    backoff = lease.food_approach_backoff
+    if backoff is None or now >= backoff[0]:
+        return False
+    if feet is None:
+        return True
+    _, (x, y, z) = backoff
+    fx, fy, fz = feet
+    if abs(y - lease.pos[1]) - abs(fy - lease.pos[1]) >= _FOOD_LEASE_HEIGHT_GAIN:
+        return False
+    # Crossing a chunk boundary with a single step is not a new approach.
+    moved_chunk = (
+        (fx // _CHUNK_WIDTH != x // _CHUNK_WIDTH or fz // _CHUNK_WIDTH != z // _CHUNK_WIDTH)
+        and math.hypot(fx - x, fz - z) >= _CHUNK_WIDTH
+    )
+    return not moved_chunk
+
+
 def _food_leases(state, *, ready_only: bool) -> Iterator[FurnaceLease]:
     st = state.snapshot()
     dim = _state_dim(st)
@@ -119,8 +140,7 @@ def _food_leases(state, *, ready_only: bool) -> Iterator[FurnaceLease]:
         feet = point3(st.get("pos"))
     except Replan:
         feet = None
-    stance = _cell(feet) if feet is not None else None
-    cache = voxel_cache_for(state)
+    now = monotonic()
     for lease in leases:
         if shelter is not None:
             if (lease.consumer != "gather_food" or lease.station_kind not in _FOOD_STATIONS
@@ -132,12 +152,15 @@ def _food_leases(state, *, ready_only: bool) -> Iterator[FurnaceLease]:
             if ready_only and (feet is None or abs(feet[1] - lease.pos[1]) > _MAX_FOOD_LEASE_ELEVATION_DELTA
                                or eye_to_block_dist(st, lease.pos) > _MAX_FOOD_LEASE_DIST):
                 continue
-        if not cache.is_unreachable("gather_food", lease.pos, dimension=dim, stance_cell=stance):
-            yield lease
+        if _food_approach_deferred(lease, feet, now):
+            if ready_only:
+                card_hit("C-300", "冷却中的熟食炉跳过优先派发和回炉尝试")
+            continue
+        yield lease
 
 
 def leased_food_restore(state) -> int:
-    """当前维度活动熔炉租约中的熟食回复量，不计当前站位已知不可达的炉子。"""
+    """当前维度活动熔炉租约中的熟食回复量，不计当前仍在可达性退避中的炉子。"""
     return sum(lease.count * FOOD_RESTORE.get(lease.expected_output, 6)
                for lease in _food_leases(state, ready_only=False))
 
@@ -213,6 +236,7 @@ def _reach_block(ex, state, pos, reach: float, *, deadline: float = math.inf):
 def _find_or_place_stations(
     ex, state, memo_kind: str, allowed: tuple[str, ...], skill_name: str, *,
     newly_placed: Optional[set[tuple[int, int, int]]] = None, deadline: float = math.inf,
+    unleased: FurnaceLeaseBook | None = None,
 ):
     st = state.refresh_status(ex.client, max_age_s=0)
     dim, memo = _state_dim(st), memo_for(state)
@@ -223,6 +247,8 @@ def _find_or_place_stations(
         if monotonic() >= deadline:
             return []
         if st.get("pos") and eye_to_block_dist(st, cell) > _MAX_MEMO_STATION_DIST:
+            continue
+        if unleased is not None and unleased.get_lease(cell, dimension=dim) is not None:
             continue
         if cache.is_unreachable(skill_name, cell, dimension=dim, stance_cell=stance):
             continue
@@ -244,6 +270,8 @@ def _find_or_place_stations(
             if (kind := bare(blk.get("name"))) in allowed and blk.get("pos"):
                 cell = _cell(blk["pos"])
                 memo.record_station(kind, cell, dimension=dim)
+                if unleased is not None and unleased.get_lease(cell, dimension=dim) is not None:
+                    continue
                 found[cell] = kind
     if not found and st.get("pos") and (item := next((n for n in allowed if state.count(n) > 0), None)):
         for cand in _neighbors(_cell(st["pos"])):
@@ -362,14 +390,12 @@ class GatherFood(Skill):
                 self._lease_pickup_failure = f"熟食熔炉 {lease.pos} 已不存在"
                 continue
             reached = yield from _reach_block(ex, state, pos, STATION_EYE_REACH, deadline=deadline)
-            if monotonic() >= deadline:
-                return
             st = state.snapshot() if reached else state.refresh_status(ex.client, max_age_s=0)
             if _state_dim(st) != dim:
                 raise Replan("回炉期间维度已变化")
-            if monotonic() >= deadline:
-                return
             if reached:
+                if monotonic() >= deadline:
+                    return
                 target = {"pos": pos}
                 try:
                     view = yield from window_view(ex, target)
@@ -389,11 +415,14 @@ class GatherFood(Skill):
                     else:
                         self._lease_pickup_failure = f"熟食熔炉 {lease.pos} 尚无可取成品"
                     continue
-            if st.get("pos"):
-                voxel_cache_for(state).mark_unreachable(
-                    self.name, pos, dimension=dim, stance_cell=block_cell(st["pos"]),
-                )
-            self._lease_unreachable = True
+            try:
+                feet = feet_pos(st)
+            except Replan:
+                feet = None
+            if feet is not None:
+                lease.food_approach_backoff = (monotonic() + _FOOD_LEASE_RETRY_S, feet)
+                self._lease_unreachable = True
+                card_hit("C-300", "确认熟食炉不可达，按炉记录可达性退避")
             self._lease_pickup_failure = f"熟食熔炉 {lease.pos} 无法到达交互距离"
 
     def _cook_food(self, ex, state, deadline: float):
@@ -410,6 +439,7 @@ class GatherFood(Skill):
         stations = yield from _find_or_place_stations(
             ex, state, "furnace", _FOOD_STATIONS, self.name,
             newly_placed=newly_placed_furnaces, deadline=deadline,
+            unleased=book,
         )
         for _, pos in stations:
             if book.get_lease(pos, dimension=dim) is not None:
@@ -836,7 +866,7 @@ class GatherFood(Skill):
                     self._lease_pickup_failure or "未能装炉烹煮食物或取回熟食",
                     missing_predicate="station_ready:furnace",
                     searched_volume="半径 16 格熔炉或烟熏炉、已知工作站与就绪租约",
-                    wake_on="cell_or_inventory_changed" if self._lease_unreachable else "chunk_moved",
+                    wake_on="food_lease_ready" if self._lease_unreachable else "chunk_moved",
                 )
             return
         st, target_restore = state.refresh_status(ex.client, max_age_s=0), self.args["target_restore"]

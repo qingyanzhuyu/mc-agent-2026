@@ -7,6 +7,7 @@ import unittest
 from unittest.mock import patch
 
 from mcagent.client import ApiError
+from mcagent.loop.policy import RulePlanner
 from mcagent.runtime import EnvBlocked
 from mcagent.skills import REGISTRY, contract_errors, make
 from mcagent.skills.base import FORBIDDEN_PARAMS
@@ -19,6 +20,7 @@ from mcagent.skills.survival_food import (
     RAW_MEAT_TO_COOKED,
     GatherFood,
     cooked_food_count,
+    effective_food_restore,
     inventory_food_restore,
     raw_meat_count,
 )
@@ -779,6 +781,80 @@ class TestFurnaceCooking(unittest.TestCase):
                 self.assertEqual(blocked.exception.missing_predicate, "station_ready:furnace")
                 self.assertEqual(blocked.exception.wake_on, "chunk_moved")
                 self.assertIn("尚无可取成品", str(blocked.exception))
+
+    def test_unreachable_leased_furnace_does_not_hide_an_unleased_cooking_station(self):
+        high, low = (7, 76, 0), (2, 64, 0)
+        world = FoodWorld(blocks={high: "furnace", low: "furnace"}, items={"beef": 1, "coal": 1})
+        ex, state = world.session()
+        memo_for(state).record_station("furnace", high, dimension="overworld")
+        book = lease_book_for(state)
+        stuck = book.register_lease(high, input_item="mutton", count=2, ready_at=0, consumer="gather_food")
+        with patch.object(world, "move_to", side_effect=ApiError("stalled", "stalled_early")) as move, \
+             patch("mcagent.skills.survival_food.time.sleep"):
+            drive(GatherFood(cook=True, hunt=False), ex, state)
+        move.assert_called_once()
+        self.assertEqual(state.count("cooked_beef"), 1)
+        self.assertIs(book.get_lease(high), stuck)
+        self.assertEqual({tuple(req["target"]["pos"]) for op, req in world.calls if op == "window_act"}, {low})
+
+    def test_unreachable_food_lease_stays_deferred_after_small_moves(self):
+        high = (21, 76, 0)
+        args = {"cook": True, "hunt": False}
+        wake_cases = {
+            "new_lease": (105.0, (17.5, 64.0, 0.5)),
+            "chunk_move": (105.0, (35.5, 64.0, 0.5)),
+            "closer_height": (105.0, (17.5, 68.0, 0.5)),
+            "expiry": (121.0, (17.5, 64.0, 0.5)),
+        }
+        for wake, (elapsed, new_pos) in wake_cases.items():
+            with self.subTest(wake=wake):
+                world = FoodWorld(pos=(15.5, 64.0, 0.5), blocks={high: "furnace"})
+                ex, state = world.session()
+                planner = RulePlanner()
+                book = lease_book_for(state)
+                stuck = book.register_lease(high, input_item="beef", count=2, ready_at=0, consumer="gather_food")
+                now = 1000.0
+                with patch("mcagent.skills.survival_food.monotonic", side_effect=lambda: now), \
+                     patch.object(world, "move_to", side_effect=ApiError("stalled", "stalled_early")) as move:
+                    first = planner.choose_proactive_survival(state)
+                    self.assertEqual((first.skill.name, first.skill.args["hunt"]), ("gather_food", False))
+                    with self.assertRaisesRegex(EnvBlocked, "无法到达交互距离") as blocked:
+                        drive(first.skill, ex, state)
+                    planner.record_environment_block(first.skill, blocked.exception, state)
+                    move.assert_called_once()
+                    self.assertIs(book.get_lease(high), stuck)
+
+                    for drift, seconds in (((17.5, 64.0, 0.5), 25.0), ((18.5, 65.0, 0.5), 103.0)):
+                        now = 1000.0 + seconds
+                        world.st["pos"] = list(drift)
+                        state.set_status(world.status())
+                        state.set_inventory({"items": [{"name": "oak_log", "count": 1}]})
+                        planner.refresh_environment_blocks(state)
+                        self.assertIsNone(planner.choose_proactive_survival(state))
+                        self.assertFalse(GatherFood(**args).can_start(state))
+                        self.assertEqual(effective_food_restore(state), 0)
+
+                    now = 1000.0 + elapsed
+                    world.st["pos"] = list(new_pos)
+                    state.set_status(world.status())
+                    if wake == "new_lease":
+                        near = (19, 64, 0)
+                        world.blocks[near] = "furnace"
+                        world.furnace["output"] = [{"name": "cooked_mutton", "count": 1}]
+                        book.register_lease(near, input_item="mutton", count=1, ready_at=1, consumer="gather_food")
+                    planner.refresh_environment_blocks(state)
+                    pickup = planner.choose_proactive_survival(state).skill
+                    self.assertEqual((pickup.name, pickup.args["hunt"]), ("gather_food", False))
+                    if wake == "new_lease":
+                        drive(pickup, ex, state)
+                        self.assertEqual(state.count("cooked_mutton"), 1)
+                        self.assertIsNone(book.get_lease(near))
+                        self.assertIs(book.get_lease(high), stuck)
+                        move.assert_called_once()
+                    else:
+                        with self.assertRaisesRegex(EnvBlocked, "无法到达交互距离"):
+                            drive(pickup, ex, state)
+                        self.assertEqual(move.call_count, 2)
 
     def test_cooks_raw_meat_in_smoker(self):
         class SmokerWorld(FoodWorld):
