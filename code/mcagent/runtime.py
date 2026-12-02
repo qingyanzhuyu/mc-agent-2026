@@ -36,7 +36,7 @@ class Replan(Exception):
 EnvironmentWake = Literal[
     "chunk_moved", "day", "night", "inventory_changed", "cell_or_inventory_changed", "pit_exit_or_inventory_changed",
     "survey_spiral_ready", "cell_inventory_or_night_changed", "wheat_seed_search_ready", "shelter_hard_face",
-    "entity_seen", "site_seen", "food_lease_ready",
+    "entity_seen", "site_seen", "food_lease_ready", "cooldown",
 ]
 
 
@@ -45,24 +45,32 @@ class EnvBlocked(Replan):
 
     def __init__(
         self, message: str, *, missing_predicate: str, searched_volume: str, wake_on: EnvironmentWake,
+        retry_after_s: float = 0.0,
     ) -> None:
         super().__init__(message)
         if wake_on not in ("chunk_moved", "day", "night", "inventory_changed",
                            "cell_or_inventory_changed", "pit_exit_or_inventory_changed", "survey_spiral_ready",
                            "cell_inventory_or_night_changed", "wheat_seed_search_ready", "shelter_hard_face",
-                           "entity_seen", "site_seen", "food_lease_ready"):
+                           "entity_seen", "site_seen", "food_lease_ready", "cooldown"):
             raise ValueError(f"未知环境唤醒条件: {wake_on}")
+        if (wake_on == "cooldown" and not (math.isfinite(retry_after_s) and retry_after_s > 0)
+                or wake_on != "cooldown" and retry_after_s != 0):
+            raise ValueError("retry_after_s 只能用于 cooldown 唤醒，且必须是有限正数")
         self.missing_predicate = missing_predicate
         self.searched_volume = searched_volume
         self.wake_on = wake_on
+        self.retry_after_s = retry_after_s
 
     def evidence(self) -> dict[str, str]:
-        return {
+        evidence = {
             "message": str(self),
             "missing_predicate": self.missing_predicate,
             "searched_volume": self.searched_volume,
             "wake_on": self.wake_on,
         }
+        if self.wake_on == "cooldown":
+            evidence["retry_after_s"] = str(self.retry_after_s)
+        return evidence
 
 
 class Fatal(Exception):

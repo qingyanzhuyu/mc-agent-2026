@@ -780,14 +780,37 @@ class HarvestHoneyAndWax(_OverworldSkill):
             return self._can_wax_on(state)
         return self._can_wax_off(state)
 
+    def _find_full_nest(self, ex, state, radius: int):
+        hits = yield from _scan_req_or_landmark(
+            ex, state, ("bee_nest", "beehive"), radius, "未找到蜂巢或蜂箱",
+            "visible_block:bee_nest", landmark="bee_nest",
+        )
+        memo, dimension = memo_for(state), _dim(state)
+        unknown_level = False
+        for hit in hits:
+            level = str((hit.get("properties") or {}).get("honey_level"))
+            if level == "5":
+                npos = tuple(hit["pos"])
+                memo.record_landmark("bee_nest", npos, dimension=dimension)
+                if hit is not hits[0]:
+                    card_hit("C-308", "跳过较近的未确认满巢，改为接近满巢")
+                return npos
+            if level not in ("0", "1", "2", "3", "4"):
+                unknown_level = True
+
+        memo.record_landmark("bee_nest", hits[0]["pos"], dimension=dimension)
+        reason = ("附近蜂巢蜜量未知，未确认满巢(honey_level=5)" if unknown_level
+                  else "附近蜂巢尚未蓄满(honey_level<5)")
+        card_hit("C-308", f"{reason}，不寻路，冷却 60 秒")
+        raise EnvBlocked(reason, missing_predicate="full_honey_nest", searched_volume=f"半径 {radius} 格",
+                         wake_on="cooldown", retry_after_s=60.0)
+
     def _shear_honeycomb_from_nest(self, ex, state, radius: int):
         if state.count("honeycomb") >= 1:
             return
         if state.count("shears") < 1:
             raise Replan("背包缺少蜜脾与剪刀，无法采集蜜脾")
-        hits = yield from _scan_req_or_landmark(ex, state, ("bee_nest", "beehive"), radius, "未找到蜂巢或蜂箱", "visible_block:bee_nest", landmark="bee_nest")
-        npos = tuple(hits[0]["pos"])
-        memo_for(state).record_landmark("bee_nest", npos, dimension=_dim(state))
+        npos = yield from self._find_full_nest(ex, state, radius)
         yield from _approach(ex, state, npos, reach=STATION_EYE_REACH, max_distance=radius, is_block=True)
         yield from _ensure_campfire_under_nest(ex, state, npos)
         yield from _approach(ex, state, npos, reach=STATION_EYE_REACH, max_distance=radius, is_block=True)
@@ -838,9 +861,7 @@ class HarvestHoneyAndWax(_OverworldSkill):
                 if state.count("glass") < 3:
                     raise Replan("背包缺少玻璃瓶或 3 块玻璃")
                 yield from _craft_with_table(ex, state, "glass_bottle", "合成玻璃瓶未增加数量")
-            hits = yield from _scan_req_or_landmark(ex, state, ("bee_nest", "beehive"), radius, "未找到蜂巢或蜂箱", "visible_block:bee_nest", landmark="bee_nest")
-            npos = tuple(hits[0]["pos"])
-            memo_for(state).record_landmark("bee_nest", npos, dimension=_dim(state))
+            npos = yield from self._find_full_nest(ex, state, radius)
             yield from _approach(ex, state, npos, reach=STATION_EYE_REACH, max_distance=radius, is_block=True)
             yield from _ensure_campfire_under_nest(ex, state, npos)
             yield from _approach(ex, state, npos, reach=STATION_EYE_REACH, max_distance=radius, is_block=True)

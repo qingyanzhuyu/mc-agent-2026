@@ -457,7 +457,9 @@ class _EnvironmentFailure:
     inventory_baseline: tuple[tuple[str, int], ...] = ()
 
     @classmethod
-    def observe(cls, error: EnvBlocked, state: State, status: dict) -> _EnvironmentFailure:
+    def observe(cls, error: EnvBlocked, state: State, status: dict, *, now: float) -> _EnvironmentFailure:
+        if error.wake_on == "cooldown":
+            return cls(error, False, None, now + error.retry_after_s)
         predicate = error.missing_predicate
         if predicate == "mine_exit_pickaxe":
             # The recovery wait owns its wake evidence, not a stance or a chunk.
@@ -565,6 +567,8 @@ class _EnvironmentBlock:
             return None if self._left_region(failure.position, current) else failure
         error, previous = failure.error, failure.observation
         wake_on = error.wake_on
+        if wake_on == "cooldown":
+            return None if self.clock() >= previous else failure
         if wake_on in OBSERVATION_WAKES:
             if previous.is_ready(state, status):
                 if not read_only:
@@ -947,7 +951,7 @@ class RulePlanner:
             # or the use of another furnace.
             self._last_selected_goal_id = None
             return
-        failure = _EnvironmentFailure.observe(error, state, state.snapshot())
+        failure = _EnvironmentFailure.observe(error, state, state.snapshot(), now=self._clock())
 
         def record(goal: str) -> None:
             block = self._environment_blocks.get(goal)

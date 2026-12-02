@@ -26,7 +26,8 @@ def _flat_floor(x0=-5, x1=5, z0=-5, z1=5, y=63, block="stone"):
 
 
 class OverworldTestWorld(GridWorld):
-    def __init__(self, pos=(0.5, 64.0, 0.5), blocks=None, items=None, entities=None, dimension="overworld"):
+    def __init__(self, pos=(0.5, 64.0, 0.5), blocks=None, items=None, entities=None, dimension="overworld",
+                 *, honey_levels=None, scan_honey_levels=None):
         super().__init__(pos=pos, blocks=blocks, items=items)
         self.st["dimension"] = dimension
         self.entities: list[dict] = list(entities or [])
@@ -39,6 +40,8 @@ class OverworldTestWorld(GridWorld):
         self._feeds: dict[int, int] = {}
         self.written_signs: set[tuple[int, int, int]] = set()
         self._furnaces: dict[tuple[int, int, int], dict[str, list[dict]]] = {}
+        self.honey_levels = {} if honey_levels is None else honey_levels
+        self.scan_honey_levels = self.honey_levels if scan_honey_levels is None else scan_honey_levels
 
     def wait_ready(self, timeout=120):
         return self.status()
@@ -64,6 +67,12 @@ class OverworldTestWorld(GridWorld):
             raise self.fail_move_to
         return super().move_to(x=x, z=z, y=y, entity_id=entity_id, rng=rng, pos=pos, timeout=timeout, stop_on=stop_on)
 
+    def get_block(self, pos):
+        block = super().get_block(pos)
+        if tuple(pos) in self.honey_levels:
+            block["properties"] = {"honey_level": self.honey_levels[tuple(pos)]}
+        return block
+
     def find_blocks(self, types=None, radius=16, limit=20, properties=None, mature=None):
         self.calls.append(("find_blocks", {"types": types, "radius": radius, "limit": limit}))
         wanted = {t.removeprefix("minecraft:") for t in (types or ())}
@@ -74,7 +83,10 @@ class OverworldTestWorld(GridWorld):
                 continue
             d = math.dist((px, py, pz), (pos[0] + 0.5, pos[1] + 0.5, pos[2] + 0.5))
             if d <= radius:
-                hits.append({"name": name, "pos": list(pos), "dist": d})
+                hit = {"name": name, "pos": list(pos), "dist": d}
+                if pos in self.scan_honey_levels:
+                    hit["properties"] = {"honey_level": self.scan_honey_levels[pos]}
+                hits.append(hit)
         hits.sort(key=lambda h: h["dist"])
         return {"blocks": hits[:limit]}
 
@@ -594,10 +606,62 @@ class AquaticAndTameTests(unittest.TestCase):
 
 
 class HarvestHoneyAndWaxTests(unittest.TestCase):
+    def test_unripe_nest_blocks_both_modes_without_moving_and_retries_after_cooldown(self):
+        nest = (10, 65, 0)
+        for mode in ("honey", "wax_on"):
+            with self.subTest(mode=mode):
+                blocks = _flat_floor(x1=16)
+                blocks[nest] = "bee_nest"
+                world = OverworldTestWorld(
+                    blocks=blocks, items={"campfire": 1, "glass_bottle": 1, "shears": 1},
+                    scan_honey_levels={nest: "0"},
+                )
+                ex, state = world.session()
+                skill = HarvestHoneyAndWax(mode=mode)
+                with self.assertRaisesRegex(EnvBlocked, "蜂巢尚未蓄满") as blocked:
+                    drive(skill, ex, state)
+                self.assertFalse(any(op in ("move_to", "place", "interact") for op, _ in world.calls))
+                self.assertIn(nest, memo_for(state).landmarks("bee_nest", dimension="overworld"))
+
+                now = 100.0
+                planner = RulePlanner(clock=lambda: now)
+                planner.record_environment_block(skill, blocked.exception, state)
+                now += 59.0
+                planner.refresh_environment_blocks(state)
+                self.assertIsNotNone(planner.environment_block(skill.goal))
+                now += 1.0
+                planner.refresh_environment_blocks(state)
+                self.assertIsNone(planner.environment_block(skill.goal))
+
+    def test_harvest_skips_nearer_unripe_nest_and_uses_full_hive(self):
+        near, full, copper = (8, 65, 0), (17, 65, 0), (17, 64, 2)
+        for mode, tool, levels, scan_levels in (
+            ("honey", "glass_bottle", {}, {near: "0", full: "5"}),
+            ("wax_on", "shears", {near: 0, full: 5}, {near: "5"}),
+        ):
+            with self.subTest(mode=mode):
+                blocks = _flat_floor(x1=22)
+                blocks.update({near: "bee_nest", full: "beehive", copper: "copper_block"})
+                world = OverworldTestWorld(
+                    blocks=blocks, items={"campfire": 1, tool: 1},
+                    honey_levels=levels, scan_honey_levels=scan_levels,
+                )
+                ex, state = world.session()
+                drive(HarvestHoneyAndWax(mode=mode), ex, state)
+                first_move = next(args["pos"] for op, args in world.calls if op == "move_to")
+                self.assertLess(abs(first_move[0] - (full[0] + 0.5)), 4)
+                targets = [args["pos"] for op, args in world.calls if op == "interact" and args["item"] == tool]
+                self.assertEqual(targets, [list(full)])
+                if mode == "honey":
+                    self.assertEqual(state.count("honey_bottle"), 1)
+                else:
+                    self.assertEqual(world.blocks[copper], "waxed_copper_block")
+
     def test_honey_places_campfire_beneath_nest_before_interacting(self):
         blocks = _flat_floor()
         blocks[(2, 66, 0)] = "bee_nest"
-        world = OverworldTestWorld(blocks=blocks, items={"campfire": 1, "glass_bottle": 1})
+        world = OverworldTestWorld(blocks=blocks, items={"campfire": 1, "glass_bottle": 1},
+                                   honey_levels={(2, 66, 0): 5})
         ex, state = world.session()
         skill = HarvestHoneyAndWax(mode="honey")
         drive(skill, ex, state)
@@ -612,7 +676,8 @@ class HarvestHoneyAndWaxTests(unittest.TestCase):
         blocks[(2, 67, 0)] = "bee_nest"
         for y in (64, 65, 66):
             blocks[(2, y, 0)] = "oak_log"  # no AIR cell beneath nest
-        world = OverworldTestWorld(blocks=blocks, items={"campfire": 1, "glass_bottle": 1})
+        world = OverworldTestWorld(blocks=blocks, items={"campfire": 1, "glass_bottle": 1},
+                                   honey_levels={(2, 67, 0): 5})
         ex, state = world.session()
         with self.assertRaisesRegex(Replan, "营火"):
             drive(HarvestHoneyAndWax(mode="honey"), ex, state)
@@ -833,7 +898,8 @@ class BiomePrepAndLandmarkTests(unittest.TestCase):
         blocks[(2, 64, 0)] = "crafting_table"
         blocks[(41, 64, 1)] = "crafting_table"
         blocks[(42, 66, 0)] = "bee_nest"
-        w = OverworldTestWorld(blocks=blocks, items={"oak_log": 4, "coal": 1, "glass": 3})
+        w = OverworldTestWorld(blocks=blocks, items={"oak_log": 4, "coal": 1, "glass": 3},
+                               honey_levels={(42, 66, 0): 5})
         ex, st = w.session()
         memo_for(st).record_landmark("bee_nest", [40, 64, 0], dimension="overworld")
         skill = HarvestHoneyAndWax(mode="honey", radius=24)
@@ -850,7 +916,8 @@ class BiomePrepAndLandmarkTests(unittest.TestCase):
     def test_wax_on_shears_honeycomb_with_campfire_via_landmark_and_records_waxed_copper(self):
         blocks = _flat_floor(-4, 46, -4, 4)
         blocks[(42, 66, 0)] = "bee_nest"
-        w = OverworldTestWorld(blocks=blocks, items={"shears": 1, "campfire": 1, "copper_block": 1})
+        w = OverworldTestWorld(blocks=blocks, items={"shears": 1, "campfire": 1, "copper_block": 1},
+                               honey_levels={(42, 66, 0): 5})
         ex, st = w.session()
         memo_for(st).record_landmark("bee_nest", [40, 64, 0], dimension="overworld")
         skill = HarvestHoneyAndWax(mode="wax_on", radius=24)
