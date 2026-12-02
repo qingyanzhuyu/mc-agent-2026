@@ -3,9 +3,12 @@ from __future__ import annotations
 
 import time
 import unittest
+from unittest.mock import patch
 
 import mcagent.loop  # noqa: F401
+from mcagent.client import ApiError
 from mcagent.loop.policy import RulePlanner
+from mcagent.loop.starter_skills import CraftGear, CraftTableStanceBlocked
 from mcagent.runtime import State
 from mcagent.skills import base as skill_base
 from mcagent.skills.furnace_lease import lease_book_for
@@ -435,6 +438,76 @@ class NightCheckMiningPolicyTests(unittest.TestCase):
                 _, _, state = self._sealed_worksite(**items)
                 info = state.get_sealed_shelter()
                 self.assertEqual({name for name, _ in shelter_work_candidates(state, info)}, expected)
+
+    def test_shelter_craft_stance_failure_does_not_wake_after_worksite_backoff(self):
+        for code in ("path_not_found", "stalled"):
+            with self.subTest(code=code):
+                world, ex, state = self._sealed_worksite(
+                    stone_sword=1, crafting_table=1, raw_iron=2, coal=2,
+                )
+                table = (0, 64, 1)
+                del world.blocks[table]
+                initial_room = {**state.get_sealed_shelter(), "work_air": (table,), "entered_at": 70.0}
+                state.set_sealed_shelter(initial_room)
+                world.queue("craft", ApiError(code, "工作台寻路卡停"))
+                with (patch.object(world, "get_entities", return_value={"entities": []}),
+                      patch("mcagent.loop.starter_skills.time") as clock):
+                    clock.monotonic.return_value = 100.0
+                    planner = RulePlanner(clock=clock.monotonic)
+                    craft = planner.choose(state).skill
+                    self.assertEqual((craft.name, craft.args), ("craft_gear", {"item": "furnace"}))
+                    with self.assertRaises(CraftTableStanceBlocked) as blocked:
+                        drive(craft, ex, state)
+                    planner.record_environment_block(craft, blocked.exception, state)
+                    self.assertEqual(ex.acts, ["place", "craft"])
+                    info = state.get_sealed_shelter()
+                    self.assertTrue(info["craft_worksite_blocked"])
+                    self.assertEqual(info["work_stations"]["crafting_table"], table)
+
+                    wait = planner.choose(state).skill
+                    self.assertIsInstance(wait, NightShelter)
+                    for now in (blocked.exception.retry_at + 1, blocked.exception.retry_at + 61):
+                        clock.monotonic.return_value = now
+                        self.assertEqual(list(shelter_work_candidates(state, info, now=now)), [])
+                        self.assertFalse(wait._wake_for_work(ex, state, state.snapshot(), info, now))
+                        self.assertIsInstance(planner.choose(state).skill, NightShelter)
+                    self.assertIsNone(planner.environment_block(craft.attempted_scope))
+                    self.assertEqual(ex.acts, ["place", "craft"])
+
+                    # Finish the old shelter lifecycle and register a fresh seal.
+                    state.set_sealed_shelter(None)
+                    state.set_sealed_shelter({
+                        **initial_room, "entered_at": now, "work_air": (),
+                        "work_stations": {"crafting_table": table},
+                    })
+                    fresh = state.get_sealed_shelter()
+                    self.assertTrue(wait._wake_for_work(ex, state, state.snapshot(), fresh, now))
+                    craft = planner.choose(state).skill
+                    self.assertEqual((craft.name, craft.args), ("craft_gear", {"item": "furnace"}))
+                world.assert_exhausted()
+
+    def test_shelter_craft_stance_block_preserves_non_table_work(self):
+        world, ex, state = self._sealed_worksite(
+            cobble=12, oak_planks=2, furnace=1, raw_iron=2, beef=2, coal=2,
+        )
+        info = {**state.get_sealed_shelter(), "craft_worksite_blocked": True}
+        state.set_sealed_shelter(info)
+        self.assertEqual(
+            {name for name, _ in shelter_work_candidates(state, info)},
+            {"gather_food", "smelt_shelter_iron", "mine_stone"},
+        )
+
+        def craft_sticks(w, *, item, count, **_):
+            self.assertEqual((item, count), ("stick", 1))
+            w.items["oak_planks"] -= 2
+            w.items["stick"] = 4
+            return {"crafted": "stick", "gained": 4, "used_table": False}
+
+        world.queue("get_entities", {"entities": []}, {"entities": []})
+        world.queue("craft", craft_sticks)
+        drive(CraftGear(item="stick"), ex, state)
+        self.assertEqual(ex.acts, ["craft"])
+        self.assertEqual(state.count("stick"), 4)
 
     def test_sealed_stone_fallback_stops_after_reaching_stock_cap(self):
         for pick, cobble in (("stone_pickaxe", 31), ("iron_pickaxe", 63)):

@@ -3029,9 +3029,21 @@ class CraftGear(Skill):
             yield from _prepare_gear_sticks(ex, state, s_need, check_safety=check_local)
             table = yield from shelter_crafting_table(ex, state)
             yield from _prepare_recipe_planks(ex, state, p_need, target, check_safety=check_local)
-            yield from _craft_with_space(ex, state, target, table_pos=table, check_safety=check_local,
-                                         table_world=table_world, verify_landing=True)
-            yield from maybe_craft_axe(table)
+            try:
+                yield from _craft_with_space(ex, state, target, table_pos=table, check_safety=check_local,
+                                             table_world=table_world, verify_landing=True)
+                yield from maybe_craft_axe(table)
+            except CraftTableStanceBlocked:
+                # Sealed work only uses the original stance; C-189 cannot reposition here.
+                current = shelter_at_stance(state, state.snapshot())
+                if (current is not None and not current.get("craft_worksite_blocked")
+                        and current["pos"] == shelter["pos"] and current.get("dim") == shelter.get("dim")
+                        and current.get("entered_at") == shelter.get("entered_at")
+                        and state.is_in_sealed_shelter()):
+                    current["craft_worksite_blocked"] = True
+                    state.set_sealed_shelter(current)
+                    card_hit("C-361", "封口内工作台合成卡停且不能安全换位，本次封口停止派发三阶合成")
+                raise
             state.refresh_inventory(ex.client)
             return
 

@@ -165,8 +165,10 @@ def shelter_station_needs(state, info, *, now):
     if iron:
         kinds.update(_IRON_STATIONS)
     # Reuse a table even when the inventory cannot afford to make one.
-    if (next(_gear_candidates(state, has_table=True), None)
-            or _could_craft_furnace(state, info, food, iron, has_table=True)):
+    if not info.get("craft_worksite_blocked") and (
+        next(_gear_candidates(state, has_table=True), None)
+        or _could_craft_furnace(state, info, food, iron, has_table=True)
+    ):
         kinds.add("crafting_table")
     return kinds
 
@@ -190,14 +192,15 @@ def shelter_work_candidates(state, info, *, now=None):
     can_mine = shelter_mining_allowed(state, st, info)
     can_place = _can_place_station(info, can_excavate=can_mine)
     has_table = "crafting_table" in info.get("work_stations", {})
-    if has_table or can_place:
+    table_work_possible = (has_table or can_place) and not info.get("craft_worksite_blocked")
+    if table_work_possible:
         yield from _gear_candidates(state, has_table=has_table)
     food, iron = _fueled_inputs(state)
     if food and not food_due and _can_load(state, info, _FOOD_STATIONS, can_place=can_place):
         yield "gather_food", cook
     if iron and not iron_due and _can_load(state, info, _IRON_STATIONS, can_place=can_place):
         yield SmeltShelterIron.name, {}
-    if (has_table or can_place) and _could_craft_furnace(state, info, food, iron, has_table=has_table):
+    if table_work_possible and _could_craft_furnace(state, info, food, iron, has_table=has_table):
         yield "craft_gear", {"item": "furnace"}
     # A mining batch must not keep the bot away from the first local output check.
     if not can_mine or local_leases:
