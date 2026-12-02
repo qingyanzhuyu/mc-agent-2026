@@ -8,7 +8,7 @@ JAR SHA-1 64bb6d763bed0a9f1d632ec347938594144943ed。内嵌
 """
 from __future__ import annotations
 
-from collections.abc import Generator, Sequence
+from collections.abc import Callable, Generator, Sequence
 from dataclasses import dataclass
 import time
 from typing import Literal
@@ -110,6 +110,28 @@ _CRAFT_EMPTY_BACKOFF_S = 0.30
 _CRAFT_WINDOW_BACKOFF_S = 30.0
 _CRAFT_WINDOW_DEADLINES: WeakKeyDictionary[State, dict[str, tuple[tuple[str, int, int], float]]] = WeakKeyDictionary()
 KNOWN_TABLES: list[tuple[float, float, float]] = []
+EDIBLE_FOODS: tuple[str, ...] = (
+    "cooked_beef", "cooked_porkchop", "cooked_mutton", "cooked_chicken", "cooked_cod", "cooked_salmon",
+    "bread", "baked_potato", "golden_carrot", "apple", "carrot", "melon_slice", "sweet_berries",
+    "glow_berries", "beef", "porkchop", "mutton", "chicken",
+)
+
+_CRAFT_EXTRA_DROP_RESERVES = {
+    "birch_leaves": 0, "spruce_leaves": 0, "jungle_leaves": 0, "acacia_leaves": 0,
+    "dark_oak_leaves": 0, "mangrove_leaves": 0, "pale_oak_leaves": 0, "mangrove_roots": 0,
+    "mud": 64, "sand": 64,
+}
+_CRAFT_DROP_RESERVES = {
+    "leaf_litter": 0, "oak_leaves": 0, "wheat_seeds": 0,
+    "diorite": 0, "granite": 0, "andesite": 0, "dirt": 64, "cobblestone": 4 * 64,
+    **_CRAFT_EXTRA_DROP_RESERVES,
+}
+# §3.2 不返回堆叠上限；这里只确认已登记的 1.21.11 产物，余者按需空槽处理。
+_STACKABLE_CRAFT_OUTPUTS = frozenset({
+    "stick", "crafting_table", "pumpkin_seeds", "furnace", "compass", "arrow",
+    "tripwire_hook", "book", "paper", "enchanting_table", "stone_bricks",
+    "stone_brick_slab", "chiseled_stone_bricks", "lodestone", "hay_block", "target",
+})
 
 
 def _ingredient_items(ingredient: str) -> tuple[str, ...]:
@@ -130,6 +152,116 @@ def _craft_capacity(recipe: Recipe, counts: dict[str, int]) -> int:
 def has_craft_materials(item: str, stock: dict[str, int]) -> bool:
     recipe = RECIPES.get(item)
     return recipe is not None and any(_craft_capacity(variant, stock) for variant in _recipe_variants(item, recipe))
+
+
+def _craft_needs_empty_slot(item: str, inv: dict) -> bool:
+    if type(inv.get("empty_slots")) is not int or inv["empty_slots"] != 0:
+        return False
+    item = bare(item)
+    recipe = RECIPES.get(item)
+    if recipe is None:
+        return True
+    variants = _recipe_variants(item, recipe)
+    stackable = item in _STACKABLE_CRAFT_OUTPUTS or item.endswith("_planks")
+    max_output = max(variant.output for variant in variants)
+    stock: dict[str, int] = {}
+    for row in inv.get("items") or ():
+        if not isinstance(row, dict) or type(count := row.get("count")) is not int or count <= 0:
+            continue
+        name = bare(row.get("name"))
+        if (stackable and name == item and count + max_output <= 64
+                and not any(row.get(key) for key in ("custom_name", "enchantments", "durability"))):
+            return False
+        stock[name] = stock.get(name, 0) + count
+
+    # 网关选择配方与供料槽；某个小栈碰巧等于用量并不能证明服务器会从该栈扣料。
+    affordable = False
+    for variant in variants:
+        if _craft_capacity(variant, stock):
+            affordable = True
+            if not any(sum(stock.get(name, 0) for name in _ingredient_items(ingredient)) == qty
+                       for ingredient, qty in variant.ingredients):
+                return True
+    return not affordable
+
+
+def _craft_drop_stack(rows: list[dict]) -> tuple[str, int] | None:
+    for name, reserve in _CRAFT_DROP_RESERVES.items():
+        stacks = [row for row in rows if bare(row.get("name")) == name]
+        if not stacks or any(
+            row.get("custom_name") or row.get("enchantments")
+            or type(row.get("count")) is not int or row["count"] <= 0
+            for row in stacks
+        ):
+            continue
+        sizes = sorted(row["count"] for row in stacks)
+        count = sizes[-1]
+        # /drop 按名称而非槽位选物品（§4.13）。最大栈数量足够清一格，
+        # 但若它也能清掉两组最小的栈，则不能保证只腾一格。
+        if sum(sizes) - count >= reserve and (len(sizes) == 1 or count < sizes[0] + sizes[1]):
+            return name, count
+    return None
+
+
+def ensure_craft_slot(
+    ex: Executor, state: State, inv: dict, check_safety: Callable[[], None] | None,
+) -> Generator[dict, None, dict | None]:
+    slots = inv.get("empty_slots")
+    if type(slots) is not int or slots != 0:
+        return inv if type(slots) is int and slots > 0 else None
+
+    rows = [row for row in inv.get("items") or () if isinstance(row, dict)]
+    food = next(
+        (
+            name for row in rows
+            if (name := bare(row.get("name"))) in EDIBLE_FOODS and name != "chicken"
+            and row.get("count") == 1 and state.count(row["name"]) == 1
+            and not row.get("custom_name") and not row.get("enchantments")
+        ),
+        None,
+    )
+    if food is not None:
+        hunger = state.refresh_status(ex.client, max_age_s=0).get("food")
+        if type(hunger) not in (int, float) or not 0 <= hunger < 20:
+            food = None
+
+    if food is not None:
+        if check_safety is not None:
+            check_safety()
+        result = ex.use_item(food)
+        yield rec("use_item", result, item=food)
+    elif (stack := _craft_drop_stack(rows)) is not None:
+        name, count = stack
+        if check_safety is not None:
+            check_safety()
+        result = ex.drop(name, count)
+        card_hit("C-309", "满包合成时丢弃一格低价值物品")
+        if name in _CRAFT_EXTRA_DROP_RESERVES:
+            card_hit("C-360", f"腾格丢弃新增允许项 {name}")
+        yield rec("drop", result, item=name, count=count)
+    else:
+        return None
+
+    if cause := result.get("interrupted_by"):
+        raise Replan(f"就地作业中断：{cause}")
+    inventory = state.refresh_inventory(ex.client)
+    slots = inventory.get("empty_slots")
+    return inventory if type(slots) is int and slots > 0 else None
+
+
+def clear_craft_slot_before_request(
+    ex: Executor, state: State, item: str, inv: dict, *, can_clear: bool,
+    check_safety: Callable[[], None] | None = None,
+) -> Generator[dict, None, dict]:
+    scope = state.world_scope()
+    if can_clear and (inventory := (yield from ensure_craft_slot(ex, state, inv, check_safety))) is not None:
+        if state.world_scope() != scope:
+            raise Replan("合成腾格期间切换了世界或会话")
+        card_hit("C-360", f"合成 {item} 前确认已腾出空槽")
+        return inventory
+    # 实测网关可能返回 gained=0 并扣光整批材料，不能以 /craft 试探满包。
+    card_hit("C-360", f"合成 {item} 前无法安全腾格，保留材料")
+    raise Replan(f"合成 {item} 前背包已满（inventory_full），未能安全腾出空槽")
 
 
 def craft_bag_counts(state: State, inventory: dict) -> dict[str, int]:
@@ -385,6 +517,7 @@ def craft_recipe(
     table = None
     table_dimension = None
     batches = 0
+    cleared_before_craft = False
     while current < goal_qty:
         if batches >= _MAX_BATCHES:
             raise Replan(f"合成 {item} 已用完 {_MAX_BATCHES} 批的本轮预算，请按已实收数量重新规划")
@@ -427,6 +560,14 @@ def craft_recipe(
             if recipe.requires_table and (current_status.get("dimension") != table_dimension
                                           or not _at_table(ex, state, table)):
                 raise Replan(f"合成 {item} 的工作台已不在当前可达范围，需重新核实")
+
+        if _craft_needs_empty_slot(item, inventory):
+            inventory = yield from clear_craft_slot_before_request(
+                ex, state, item, inventory, can_clear=not cleared_before_craft,
+            )
+            cleared_before_craft = True
+            current = state.count(item)
+            continue  # 腾格后重新验证工作台和避难所站位。
 
         # 服务端按产物 ID 选配方。即使走未建模的替代路线，也记录背包实际净减少的材料。
         bag_before = craft_bag_counts(state, inventory)
@@ -496,5 +637,6 @@ def craft_recipe(
         gained += after - current
         _record_craft_consumption(consumed, bag_before, state)
         current = after
+        cleared_before_craft = False
 
     return {"item": item, "before": before, "after": current, "gained": gained, "consumed": consumed}

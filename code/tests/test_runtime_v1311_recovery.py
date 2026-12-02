@@ -21,6 +21,7 @@ from mcagent.loop.starter_skills import KNOWN_TABLES, _craft_with_space, has_kno
 from mcagent.runtime import Executor, Replan, RuntimeConfig, SafetyMonitor, State
 from mcagent.skills import make, nav
 from mcagent.skills.base import _COOLDOWN, failure
+from mcagent.skills.recipes import craft_recipe
 from mcagent.skills.testing import GridWorld, drive
 from mcagent.skills.voxel_cache import voxel_cache_for
 from mcagent.skills.world_memo import memo_for
@@ -150,13 +151,14 @@ class _CraftRecoveryWorld(RichGridWorld):
 
 
 class _SlottedCraftWorld(RichGridWorld):
-    """满格时模拟网关静默返回 gained=0，材料与背包槽位不变。"""
+    """模拟满包静默空合成，可注入全额扣料故障。"""
 
-    def __init__(self, items: dict[str, int], *, food: int = 20) -> None:
+    def __init__(self, items: dict[str, int], *, food: int = 20, debit_when_full: bool = False) -> None:
         slots = sum((count + 63) // 64 for count in items.values())
         super().__init__(blocks={(2, 64, 0): "crafting_table"},
                          items={**items, "coal": (36 - slots) * 64})
         self.st.update(dimension="overworld", food=food)
+        self.debit_when_full = debit_when_full
 
     def inventory(self, timeout: float = 10) -> dict:
         stacks = [
@@ -170,9 +172,24 @@ class _SlottedCraftWorld(RichGridWorld):
         }
 
     def craft(self, item, count=1, *, stop_on=None) -> dict:
-        if self.inventory()["empty_slots"] == 0:
+        if not self.debit_when_full and self.inventory()["empty_slots"] == 0:
             return {"crafted": item, "gained": 0}
-        return super().craft(item, count=count, stop_on=stop_on)
+        before = self.items.get(item, 0)
+        if item in ("iron_pickaxe", "diamond_pickaxe"):
+            material = "iron_ingot" if item == "iron_pickaxe" else "diamond"
+            self.calls.append(("craft", {"item": item, "count": count}))
+            if self.items.get(material, 0) < 3 or self.items.get("stick", 0) < 2:
+                raise ApiError("missing_ingredients", f"need 3 {material} + 2 sticks")
+            self.items[material] -= 3
+            self.items["stick"] -= 2
+            self.items[item] = before + 1
+            result = {"crafted": item, "gained": 1, "used_table": True}
+        else:
+            result = super().craft(item, count=count, stop_on=stop_on)
+        if self.inventory()["empty_slots"] < 0:
+            self.items[item] = before
+            return {**result, "gained": 0}
+        return result
 
     def drop(self, item, count=1, *, stop_on=None) -> dict:
         self.calls.append(("drop", {"item": item, "count": count}))
@@ -731,6 +748,53 @@ class CraftSpaceAndNoWindowTests(unittest.TestCase):
         state.refresh_inventory(world)
         self.assertEqual(state.count("bread"), 1)
 
+    def test_full_pack_clears_slot_before_first_pickaxe_request(self) -> None:
+        for item, material, discard, generic in (
+            ("stone_pickaxe", "cobblestone", "birch_leaves", False),
+            ("iron_pickaxe", "iron_ingot", "mangrove_leaves", False),
+            ("diamond_pickaxe", "diamond", "pale_oak_leaves", True),
+        ):
+            with self.subTest(item=item):
+                world = _SlottedCraftWorld({material: 12, "stick": 8, discard: 17}, debit_when_full=True)
+                ex, state = world.session()
+                if generic:
+                    flow = craft_recipe(ex, state, item, table_pos=[2, 64, 0])
+                else:
+                    flow = _craft_with_space(ex, state, item, table_pos=[2, 64, 0])
+                steps = drive(flow, ex)
+
+                self.assertEqual([step["op"] for step in steps], ["drop", "craft"])
+                self.assertEqual(world.calls, [("drop", {"item": discard, "count": 17}),
+                                               ("craft", {"item": item, "count": 1})])
+                self.assertEqual((state.count(item), state.count(material), state.count("stick")), (1, 9, 6))
+
+    def test_full_pack_only_clears_when_the_whole_stick_batch_needs_it(self) -> None:
+        for planks, sticks, actions in (
+            (4, 0, ["drop", "craft"]),
+            (4, 63, ["drop", "craft"]),
+            (4, 60, ["craft"]),
+            (2, 0, ["craft"]),
+        ):
+            with self.subTest(planks=planks, sticks=sticks):
+                items = {"oak_planks": planks, "birch_leaves": 16}
+                if sticks:
+                    items["stick"] = sticks
+                world = _SlottedCraftWorld(items, debit_when_full=True)
+                ex, state = world.session()
+                drive(make("craft_gear", {"item": "stick"}), ex, state)
+                self.assertEqual(ex.acts, actions)
+                self.assertEqual(state.count("stick"), sticks + 4)
+                self.assertEqual(state.count("oak_planks"), planks - 2)
+                self.assertEqual(state.count("birch_leaves"), 0 if "drop" in actions else 16)
+
+    def test_full_pack_without_safe_discard_never_spends_diamonds(self) -> None:
+        world = _SlottedCraftWorld({"diamond": 12, "stick": 8}, debit_when_full=True)
+        ex, state = world.session()
+        with self.assertRaisesRegex(Replan, "背包已满"):
+            drive(craft_recipe(ex, state, "diamond_pickaxe", table_pos=[2, 64, 0]), ex)
+        self.assertEqual(ex.acts, [])
+        self.assertEqual((state.count("diamond"), state.count("stick")), (12, 8))
+
     @patch("mcagent.loop.starter_skills.time.sleep")
     def test_silent_full_craft_drops_one_low_value_stack_before_retry(self, _sleep) -> None:
         for item, table, gained in (
@@ -740,7 +804,7 @@ class CraftSpaceAndNoWindowTests(unittest.TestCase):
         ):
             with self.subTest(item=item):
                 world = _SlottedCraftWorld({
-                    "cobblestone": 10 * 64, "stick": 8, "oak_log": 3,
+                    "cobblestone": 10 * 64, "stick": 2, "oak_log": 3, "crafting_table": 1,
                     "oak_planks": 12, "leaf_litter": 37, "dirt": 134,
                 })
                 ex, state = world.session()
@@ -754,30 +818,30 @@ class CraftSpaceAndNoWindowTests(unittest.TestCase):
                 self.assertEqual(state.count("dirt"), 134)
                 self.assertEqual(state.count("cobblestone"), 10 * 64 - (3 if table else 0))
 
-    @patch("mcagent.loop.starter_skills.time.sleep")
-    def test_silent_full_craft_prefers_single_food(self, _sleep) -> None:
+    def test_full_craft_prefers_single_food_before_first_request(self) -> None:
         world = _SlottedCraftWorld({"oak_planks": 8, "leaf_litter": 14, "bread": 1}, food=16)
         ex, state = world.session()
         drive(_craft_with_space(ex, state, "crafting_table"), ex)
-        self.assertEqual(ex.acts, ["craft", "use_item", "craft"])
+        self.assertEqual(ex.acts, ["use_item", "craft"])
         self.assertEqual(state.count("crafting_table"), 1)
         self.assertEqual(state.count("leaf_litter"), 14)
 
-    @patch("mcagent.loop.starter_skills.time.sleep")
-    def test_silent_full_craft_does_not_retry_without_confirmed_slot(self, _sleep) -> None:
+    def test_full_craft_does_not_submit_without_confirmed_slot(self) -> None:
         world = _SlottedCraftWorld({"oak_planks": 8, "leaf_litter": 14, "diorite": 64})
         ex, state = world.session()
         with patch.object(world, "drop", return_value={"inventory": {}}):
-            with self.assertRaisesRegex(Replan, "gained=0"):
+            with self.assertRaisesRegex(Replan, "背包已满"):
                 drive(_craft_with_space(ex, state, "crafting_table"), ex)
-        self.assertEqual(ex.acts, ["craft", "drop"])
+        self.assertEqual(ex.acts, ["drop"])
         self.assertEqual(state.count("crafting_table"), 0)
+        self.assertEqual(state.count("oak_planks"), 8)
 
-    @patch("mcagent.loop.starter_skills.time.sleep")
-    def test_silent_full_craft_drops_only_surplus_dirt_and_cobblestone(self, _sleep) -> None:
+    def test_full_craft_drops_only_surplus_building_materials(self) -> None:
         for name, stock, dropped in (
             ("dirt", 134, 64), ("dirt", 64, 0),
             ("cobblestone", 5 * 64, 64), ("cobblestone", 4 * 64, 0),
+            ("mud", 128, 64), ("mud", 64, 0),
+            ("sand", 128, 64), ("sand", 64, 0),
         ):
             with self.subTest(name=name, stock=stock):
                 world = _SlottedCraftWorld({"oak_planks": 8, name: stock})
@@ -785,15 +849,16 @@ class CraftSpaceAndNoWindowTests(unittest.TestCase):
                 if dropped:
                     drive(_craft_with_space(ex, state, "crafting_table"), ex)
                     self.assertEqual(state.count("crafting_table"), 1)
+                    self.assertEqual(ex.acts, ["drop", "craft"])
                 else:
-                    with self.assertRaisesRegex(Replan, "gained=0"):
+                    with self.assertRaisesRegex(Replan, "背包已满"):
                         drive(_craft_with_space(ex, state, "crafting_table"), ex)
-                    self.assertEqual(ex.acts, ["craft"])
+                    self.assertEqual(ex.acts, [])
                 self.assertEqual(state.count(name), stock - dropped)
 
     @patch("mcagent.loop.starter_skills.time.sleep")
     def test_silent_full_craft_retries_only_once_after_clearing_slot(self, _sleep) -> None:
-        world = _SlottedCraftWorld({"oak_planks": 8, "leaf_litter": 14, "diorite": 64})
+        world = _SlottedCraftWorld({"oak_planks": 8, "crafting_table": 1, "leaf_litter": 14, "diorite": 64})
         ex, state = world.session()
         with patch.object(world, "craft", return_value={"crafted": "crafting_table", "gained": 0}):
             with self.assertRaisesRegex(Replan, "gained=0"):
@@ -803,7 +868,7 @@ class CraftSpaceAndNoWindowTests(unittest.TestCase):
 
     @patch("mcagent.loop.starter_skills.time.sleep")
     def test_silent_full_craft_does_not_retry_after_full_recipe_debit(self, _sleep) -> None:
-        world = _SlottedCraftWorld({"oak_planks": 8, "leaf_litter": 14})
+        world = _SlottedCraftWorld({"oak_planks": 8, "crafting_table": 1, "leaf_litter": 14})
         ex, state = world.session()
 
         def debit_without_output(item, count=1, *, stop_on=None):

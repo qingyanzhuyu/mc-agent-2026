@@ -47,8 +47,9 @@ from ..skills.ore_ledger import (
 from ..skills.pick_budget import IRON_PICK_INGOTS, IRON_PICK_STICKS, iron_pick_count, iron_pick_status, stone_budget_limited
 from ..skills.reach import settle_dry_landing
 from ..skills.recipes import (
-    CRAFT_EMPTY_RETRIES, KNOWN_TABLES, RECIPES, CraftWindowFault, check_craft_window_backoff, craft_bag_counts,
-    craft_once, craft_recipe, craft_table_cooling, craft_window_backoff_reason, has_craft_materials,
+    CRAFT_EMPTY_RETRIES, EDIBLE_FOODS, KNOWN_TABLES, RECIPES, CraftWindowFault, _craft_needs_empty_slot,
+    check_craft_window_backoff, clear_craft_slot_before_request, craft_bag_counts, craft_once,
+    craft_recipe, craft_table_cooling, craft_window_backoff_reason, ensure_craft_slot, has_craft_materials,
     is_empty_craft_receipt, recheck_empty_craft,
 )
 from ..skills.registry import register
@@ -86,15 +87,6 @@ SAFE_GROUND: tuple[str, ...] = (
     "grass_block", "dirt", "coarse_dirt", "stone", "cobblestone",
     "sand", "sandstone", "gravel", "andesite", "diorite", "granite", "tuff", "oak_planks", "pale_oak_planks",
 )
-EDIBLE_FOODS: tuple[str, ...] = (
-    "cooked_beef", "cooked_porkchop", "cooked_mutton", "cooked_chicken", "cooked_cod", "cooked_salmon",
-    "bread", "baked_potato", "golden_carrot", "apple", "carrot", "melon_slice", "sweet_berries",
-    "glow_berries", "beef", "porkchop", "mutton", "chicken",
-)
-_CRAFT_DROP_RESERVES = {
-    "leaf_litter": 0, "oak_leaves": 0, "wheat_seeds": 0,
-    "diorite": 0, "granite": 0, "andesite": 0, "dirt": 64, "cobblestone": 4 * 64,
-}
 _SCOUT_STRUCTURE_TAGS = frozenset({"village", "stronghold", "ruined_portal", "bee_nest"})
 _SOFT_LOS_BLOCKS: frozenset[str] = frozenset({
     "oak_leaves", "birch_leaves", "spruce_leaves", "jungle_leaves", "acacia_leaves", "dark_oak_leaves",
@@ -779,74 +771,15 @@ def _wait_craft_inventory_sync(
     return state.count(item)
 
 
-def _craft_drop_stack(rows: list[dict]) -> tuple[str, int] | None:
-    for name, reserve in _CRAFT_DROP_RESERVES.items():
-        stacks = [row for row in rows if bare(row.get("name")) == name]
-        if not stacks or any(
-            row.get("custom_name") or row.get("enchantments")
-            or type(row.get("count")) is not int or row["count"] <= 0
-            for row in stacks
-        ):
-            continue
-        sizes = sorted(row["count"] for row in stacks)
-        count = sizes[-1]
-        # /drop 按名称而非槽位选物品（§4.13）。最大栈数量足够清一格，
-        # 但若它也能清掉两组最小的栈，则不能保证只腾一格。
-        if sum(sizes) - count >= reserve and (len(sizes) == 1 or count < sizes[0] + sizes[1]):
-            return name, count
-    return None
-
-
-def _ensure_craft_slot(
-    ex: "Executor", state: "State", inv: dict, check_safety: Callable[[], None] | None,
-) -> Generator[dict, None, bool]:
-    slots = inv.get("empty_slots")
-    if type(slots) is not int or slots != 0:
-        return type(slots) is int and slots > 0
-
-    rows = [row for row in inv.get("items") or () if isinstance(row, dict)]
-    food = next(
-        (
-            name for row in rows
-            if (name := bare(row.get("name"))) in EDIBLE_FOODS and name != "chicken"
-            and row.get("count") == 1 and state.count(row["name"]) == 1
-            and not row.get("custom_name") and not row.get("enchantments")
-        ),
-        None,
-    )
-    if food is not None:
-        hunger = state.refresh_status(ex.client, max_age_s=0).get("food")
-        if type(hunger) not in (int, float) or not 0 <= hunger < 20:
-            food = None
-
-    if food is not None:
-        if check_safety is not None:
-            check_safety()
-        result = ex.use_item(food)
-        yield rec("use_item", result, item=food)
-    elif (stack := _craft_drop_stack(rows)) is not None:
-        name, count = stack
-        if check_safety is not None:
-            check_safety()
-        result = ex.drop(name, count)
-        card_hit("C-309", "满包合成时丢弃一格低价值物品")
-        yield rec("drop", result, item=name, count=count)
-    else:
-        return False
-
-    _check_local_action(result)
-    slots = state.refresh_inventory(ex.client).get("empty_slots")
-    return type(slots) is int and slots > 0
-
-
 def _craft_with_space(
     ex: "Executor", state: "State", item: str, *, table_pos: Optional[list] = None,
     check_safety: Callable[[], None] | None = None,
     empty_retries: int = CRAFT_EMPTY_RETRIES,
     table_world: _TableWorld | None = None, verify_landing: bool = False,
 ) -> Iterator[dict]:
-    """原地恢复静默空合成；满包时最多腾一格，保留失效工作台处理。"""
+    """事前保护满包合成，保留静默空合成及失效工作台恢复。"""
     retried_for_space = False
+    cleared_before_craft = False
     retry = 0
     partial_retry = False
     table_cell = block_cell(table_pos) if table_world is not None else None
@@ -895,6 +828,13 @@ def _craft_with_space(
             fields = {"candidate_table": table_pos, "request_feet": feet}
             hurt_at = state.last_hurt_at
         scope = state.world_scope()
+        if _craft_needs_empty_slot(item, inv):
+            yield from clear_craft_slot_before_request(
+                ex, state, item, inv, can_clear=not (cleared_before_craft or retried_for_space),
+                check_safety=check_safety,
+            )
+            cleared_before_craft = True
+            continue  # 腾格后重验安全、工位和铁镐预算，并更新合成基线。
         if partial_retry:
             card_hit("C-317", f"craft_with_space: {item} 空合成部分扣料后原地补发")
         try:
@@ -946,7 +886,9 @@ def _craft_with_space(
                 if table_pos is None or _wait_craft_inventory_sync(ex, state, item, before) > before:
                     return
                 raise Replan(f"合成 {item} 后背包数量未增加") from e
-            has_space = yield from _ensure_craft_slot(ex, state, inv, check_safety)
+            if cleared_before_craft:
+                raise
+            has_space = yield from ensure_craft_slot(ex, state, inv, check_safety)
             if state.count(item) > before:
                 return
             if not has_space:
@@ -981,7 +923,9 @@ def _craft_with_space(
                 return
             slots = inventory.get("empty_slots")
             if retry_kind is not None and type(slots) is int and slots == 0:
-                has_space = yield from _ensure_craft_slot(ex, state, inventory, check_safety)
+                if cleared_before_craft:
+                    raise Replan(f"合成 {item} 后背包仍满，未确认产出（gained=0）")
+                has_space = yield from ensure_craft_slot(ex, state, inventory, check_safety)
                 if state.count(item) > before:
                     return
                 if has_space:
