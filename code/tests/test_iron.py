@@ -23,6 +23,7 @@ from mcagent.skills.iron_lava import FillLavaBucket
 from mcagent.skills.mine_return import MINE_TRAILS, record_mine_trail
 from mcagent.skills.mine_shaft import column_has_water, horizontal_step, safe_horizontal_cell
 from mcagent.skills.mining import MineStepUnsafe, MiningToolUnavailable, mine_step, safe_mine_column
+from mcagent.skills.recipes import CraftWindowFault, craft_recipe
 from mcagent.skills.scripted_world import ScriptedWorld
 from mcagent.skills.testing import GridWorld, drive
 from mcagent.skills.voxel_cache import voxel_cache_for
@@ -1734,6 +1735,81 @@ class CraftIronGearTests(unittest.TestCase):
         self.assertEqual(state.count("iron_pickaxe"), 1)
         self.assertEqual(skill.verify_done(state, {}), "")
         world.assert_exhausted()
+
+    def test_shield_waits_for_plank_window_or_ready_planks(self):
+        world = ScriptedWorld(items={"iron_ingot": 1, "dark_oak_log": 2, "crafting_table": 1})
+        world.queue("craft", ApiError("window_timeout", "dark_oak_planks updateSlot timeout"))
+        ex, state = world.session()
+        shield = CraftIronGear(item="shield")
+        self.assertTrue(shield.can_start(state))
+        with patch("mcagent.skills.recipes.time") as clock:
+            clock.monotonic.return_value = 100.0
+            with self.assertRaisesRegex(CraftWindowFault, "dark_oak_planks"):
+                drive(shield, ex, state)
+
+            clock.monotonic.return_value = 129.0
+            self.assertFalse(shield.can_start(state))
+            self.assertRegex(CraftIronGear.blocked(state), r"oak_planks.*2×2 槽位确认故障退避")
+
+            world.items.update(oak_planks=4, birch_planks=2)
+            state.set_inventory(world.inventory())
+            self.assertTrue(shield.can_start(state))
+            self.assertEqual(CraftIronGear.blocked(state), "")
+
+            world.items.update(oak_planks=0, birch_planks=0)
+            state.set_inventory(world.inventory())
+            clock.monotonic.return_value = 130.0
+            self.assertTrue(shield.can_start(state))
+            self.assertEqual(CraftIronGear.blocked(state), "")
+        self.assertEqual(ex.acts, ["craft"])
+
+    def test_2x2_backoff_blocks_missing_sticks_and_new_table_not_existing_tables(self):
+        world = ScriptedWorld(items={"iron_ingot": 3, "oak_planks": 4, "stick": 1, "oak_log": 1})
+        world.queue("craft", ApiError("window_timeout", "oak_planks updateSlot timeout"))
+        ex, state = world.session()
+        pick = CraftIronGear(item="iron_pickaxe")
+        bucket = CraftIronGear(item="bucket")
+        with patch("mcagent.skills.recipes.time") as clock:
+            clock.monotonic.return_value = 100.0
+            with self.assertRaises(CraftWindowFault):
+                drive(craft_recipe(ex, state, "oak_planks", goal_qty=8), ex)
+            self.assertFalse(pick.can_start(state))
+            self.assertFalse(bucket.can_start(state))
+
+            memo = memo_for(state)
+            memo.record_station("crafting_table", (30, 64, 0))
+            memo.record_station("crafting_table", (1, 64, 0), dimension="the_nether")
+            self.assertFalse(bucket.can_start(state))
+            memo.record_station("crafting_table", (2, 64, 0))
+            self.assertTrue(bucket.can_start(state))
+            self.assertEqual(CraftIronGear.blocked(state), "")
+            self.assertFalse(pick.can_start(state))
+
+            memo.mark_unreachable((2, 64, 0), category="station", error_code="window_timeout")
+            self.assertFalse(bucket.can_start(state))
+            world.items.update(crafting_table=1, stick=2)
+            state.set_inventory(world.inventory())
+            self.assertTrue(bucket.can_start(state))
+            self.assertTrue(pick.can_start(state))
+            self.assertFalse(CraftIronGear(item="shears").can_start(state))
+
+    def test_3x3_backoff_leaves_ready_2x2_gear_selectable(self):
+        table = (1, 64, 0)
+        world = ScriptedWorld(items={"iron_ingot": 4}, blocks={table: "crafting_table"})
+
+        def timeout_after_debit(fixture, **_):
+            fixture.items["iron_ingot"] -= 1
+            raise ApiError("window_timeout", "bucket updateSlot timeout")
+
+        world.queue("craft", timeout_after_debit)
+        ex, state = world.session()
+        with patch("mcagent.skills.recipes.time") as clock:
+            clock.monotonic.return_value = 100.0
+            with self.assertRaisesRegex(CraftWindowFault, "材料减少"):
+                drive(craft_recipe(ex, state, "bucket", table_pos=table), ex)
+            self.assertFalse(CraftIronGear(item="bucket").can_start(state))
+            self.assertTrue(CraftIronGear(item="shears").can_start(state))
+            self.assertEqual(CraftIronGear.blocked(state), "")
 
     def test_missing_ingredients_replan_without_action(self):
         world = ScriptedWorld(items={"iron_ingot": 2, "stick": 2})

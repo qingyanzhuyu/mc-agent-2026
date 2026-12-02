@@ -1,6 +1,7 @@
 """Craft exact iron equipment using the shared vanilla recipe table."""
 from __future__ import annotations
 
+from ..cardhit import card_hit
 from ..runtime import Replan
 from .base import Param, Skill, rec
 from .camp_plan import armor_equip_slot_for
@@ -12,11 +13,14 @@ from .recipes import (
     check_craft_window_backoff,
     craft_bag_counts,
     craft_recipe,
+    craft_table_cooling,
+    craft_window_backoff_reason,
     crafting_table_unavailable,
     has_craft_materials,
 )
 from .registry import register
-from .world_memo import ALL_LOG_BLOCKS
+from .sightline import eye_to_block_dist
+from .world_memo import ALL_LOG_BLOCKS, memo_for
 
 
 _GEAR = (
@@ -55,12 +59,47 @@ def _can_craft(item, state, shelter):
     return wood >= plank_cost + 4
 
 
+def _known_nearby_table(state, st, shelter) -> bool:
+    if shelter is not None:
+        table = shelter.get("work_stations", {}).get("crafting_table")
+        return table is not None and not craft_table_cooling(state, table)
+    dim = state.world_scope()[0]
+    memo = memo_for(state)
+    try:
+        return any(
+            eye_to_block_dist(st, pos) <= 16.0
+            and not memo.is_blocked(pos, dimension=dim, category="station")
+            for pos in memo.stations("crafting_table", dimension=dim)
+        )
+    except Replan:  # No valid player position to establish proximity.
+        return False
+
+
+def _iron_gear_backoff(state, item, st, shelter) -> str:
+    """Only gate recipes the requested gear still needs."""
+    if reason := craft_window_backoff_reason(state, item):
+        return reason
+    recipe = RECIPES[item]
+    if reason := craft_window_backoff_reason(state, "oak_planks"):
+        for ingredient, qty in recipe.ingredients:
+            if ingredient == "#planks" and sum(state.count(p) for p in _PLANK_ITEMS) < qty:
+                return reason
+    if item == "iron_pickaxe" and state.count("stick") < 2:
+        if reason := craft_window_backoff_reason(state, "stick"):
+            return reason
+    if (recipe.requires_table and (reason := craft_window_backoff_reason(state, "crafting_table"))
+            and not state.count("crafting_table") and not _known_nearby_table(state, st, shelter)):
+        return reason
+    return ""
+
+
 @register
 class CraftIronGear(Skill):
     name = "craft_iron_gear"
     description = "按配方核对铁料并制造指定装备、桶、盾或工具"
     params = {"item": Param(str, "指定成品", choices=_GEAR)}
     goal = "acq:{item}"
+    cooldown_s = 30.0  # Preserve the ordinary failure cooldown alongside the window gate.
     verified = "live"
 
     @classmethod
@@ -69,8 +108,18 @@ class CraftIronGear(Skill):
         shelter = shelter_at_stance(state, st)
         if shelter is not None and not shelter_static_allowed(state, st, shelter):
             return "避难所当前不适合继续制作铁器"
-        if any(state.count(item) or _can_craft(item, state, shelter) for item in _GEAR):
-            return ""
+        backoff = ""
+        for item in _GEAR:
+            if state.count(item):
+                return ""
+            if _can_craft(item, state, shelter):
+                reason = _iron_gear_backoff(state, item, st, shelter)
+                if not reason:
+                    return ""
+                backoff = backoff or reason
+        if backoff:
+            card_hit("C-382", "可制作的铁器均在合成窗口退避，不进入可启动菜单")
+            return backoff
         return "缺少铁锭或配套材料，当前无法制作铁器"
 
     def can_start(self, state):
@@ -79,7 +128,14 @@ class CraftIronGear(Skill):
         shelter = shelter_at_stance(state, st)
         if shelter is not None and not shelter_static_allowed(state, st, shelter):
             return False
-        return bool(state.count(item) or _can_craft(item, state, shelter))
+        if state.count(item):
+            return True
+        if not _can_craft(item, state, shelter):
+            return False
+        if _iron_gear_backoff(state, item, st, shelter):
+            card_hit("C-382", f"铁器 {item} 所需合成窗口正在退避，阻止派发")
+            return False
+        return True
 
     @classmethod
     def material_plan(cls, args: dict, state) -> tuple[tuple[str, int, str], ...]:
