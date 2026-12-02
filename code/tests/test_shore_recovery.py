@@ -225,6 +225,6 @@ class TestShoreRecovery(unittest.TestCase):
                 blocks[(1, height, 0)] = neighbor
                 world = EscapeWorld(pos=(0.5, height, 0.5), blocks=blocks)
                 ex, state = world.session()
-                plan, _ = _probe_shelter(ex, state, (0, height, 0), dim="overworld", has_pick=False,
-                                         inv_caps=0, allow_vertical=True, spawn=None, failed_entries=())
+                plan, _, _ = _probe_shelter(ex, state, (0, height, 0), dim="overworld", has_pick=False,
+                                            inv_caps=0, allow_vertical=True, spawn=None, failed_entries=())
                 self.assertEqual(bool(plan and plan["mode"].startswith("dig")), vertical)

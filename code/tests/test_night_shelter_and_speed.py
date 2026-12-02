@@ -246,6 +246,17 @@ def _flat_terrain(*, y3_block: str = "dirt") -> dict[tuple[int, int, int], str]:
     return blocks
 
 
+def _coastal_tip_terrain(shelter_y: int) -> dict[tuple[int, int, int], str]:
+    blocks = {(x + 9, y + shelter_y - 64, z): name for (x, y, z), name in _flat_terrain().items()}
+    blocks.update({
+        (0, 62, 0): "grass_block", (0, 61, 0): "dirt",
+        (0, 60, 0): "dirt", (0, 59, 0): "stone",
+        (-1, 62, 0): "water", (0, 62, -1): "water", (0, 62, 1): "seagrass",
+        (1, 62, 0): "bedrock", (2, 62, 0): "bedrock", (3, min(63, shelter_y - 1), 0): "bedrock",
+    })
+    return blocks
+
+
 class _FragilePickShelterWorld(_ShelterGridWorld):
     """第一块石头挖完后所持镐损坏；dig 仍回报本次使用的镐。"""
 
@@ -377,6 +388,8 @@ class NightShelterSkillTests(unittest.TestCase):
             with self.subTest(water_y=water_y):
                 blocks = {(x, y - 2, z): name for (x, y, z), name in _flat_terrain().items()}
                 if water_y is not None:
+                    # No other standable ground in reach: the coastal veto must still hold.
+                    blocks = {cell: name for cell, name in blocks.items() if cell[::2] == (0, 0)}
                     blocks[1, water_y, 0] = "water"
                 world = _ShelterGridWorld(
                     blocks=blocks, pos=(0.5, 62, 0.5), items={"dirt": 4},
@@ -393,6 +406,45 @@ class NightShelterSkillTests(unittest.TestCase):
                         drive(shelter, ex, state)
                     self.assertNotIn("dig", ex.acts)
                     self.assertEqual(world.blocks[0, 61, 0], "grass_block")
+
+    def test_coastal_tip_relocates_to_dry_shelter_before_digging(self) -> None:
+        for shelter_y, known_spawn in ((65, False), (65, True), (63, False)):
+            with self.subTest(shelter_y=shelter_y, known_spawn=known_spawn):
+                world = _ShelterGridWorld(
+                    blocks=_coastal_tip_terrain(shelter_y), pos=(0.5, 63.0, 0.5), items={"dirt": 4},
+                    tod_seq=[18000] * 20 + [23600],
+                )
+                ex, state = world.session()
+                if known_spawn:
+                    memo_for(state).set_spawn(world.st["pos"])
+                shelter = NightShelter(poll_interval_s=0.0)
+                steps = drive(shelter, ex, state)
+
+                self.assertEqual((steps[0]["op"], steps[0]["pos"]), ("move_to", [4.5, float(shelter_y), 0.5]))
+                first_dig = [4, shelter_y - 1, 0]
+                self.assertEqual(next(s["pos"] for s in steps if s["op"] == "dig"), first_dig)
+                self.assertIn(("place", {"item": "dirt", "pos": first_dig}), world.calls)
+                self.assertIn("shelter_wait", [s["op"] for s in steps])
+                self.assertEqual(world.blocks[0, 62, 0], "grass_block")
+                self.assertEqual(shelter.verify_done(state), "")
+
+    def test_coastal_relocation_does_not_dig_if_target_floods_after_move(self) -> None:
+        world = _ShelterGridWorld(
+            blocks=_coastal_tip_terrain(65), pos=(0.5, 63.0, 0.5), items={"dirt": 4}, tod_seq=[18000],
+        )
+        ex, state = world.session()
+        move = world.move_to
+
+        def flood_on_arrival(*args, **kwargs):
+            result = move(*args, **kwargs)
+            world.blocks[4, 65, 0] = "water"
+            return result
+
+        with patch.object(world, "move_to", side_effect=flood_on_arrival), self.assertRaises(Replan):
+            drive(NightShelter(poll_interval_s=0.0), ex, state)
+        self.assertEqual(world.st["pos"], [4.5, 65.0, 0.5])
+        self.assertNotIn("dig", ex.acts)
+        self.assertIsNone(state.get_sealed_shelter())
 
     def test_first_dig_picks_up_cap_at_rim_and_returns_before_deepening(self):
         w = _FirstShelterDropWorld()

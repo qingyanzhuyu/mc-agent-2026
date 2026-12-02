@@ -11,6 +11,7 @@
 沙柱与天然岩壁是露天临时避险，不视为封口避难所；沙子只作有支撑的脚下垫块。
 依赖掉落封顶时须先核实首格掉落入包。
 Y≤63 时，只有水线附近的四向邻格均已核验无水才允许垂直下挖。
+低位临水站位不能竖挖时，优先退向预检通过的高处干地；到位后复检再建造。
 树冠/悬空站位无可用方案时，有界预检干地的避难方案后才尝试换向寻路或一格短降；站稳并重新预检后才开挖。
 
 严格遵守 `AGENTS.md` §9.2：每发一个阻塞动作（`dig` / `place` / `move_to` / `equip` / `use_item`）精确 `yield rec(...)` 一次；
@@ -56,6 +57,7 @@ _SPAWN_PIT_RADIUS = 2
 _LANDING_RADIUS = 6
 _ROCK_SOFT_RADIUS = 16
 _ROCK_HOSTILE_CLEARANCE = 8
+_COASTAL_RADIUS = 16
 _SPAWN_SURFACE_RADIUS = 12
 _ROCK_SITE_RADIUS = 4
 _ROCK_SITE_RETRY_S = 15.0
@@ -84,9 +86,10 @@ _DAWN_WAIT_LIMIT_S = 25.0
 _DAWN_UNDEAD = ("zombie", "skeleton", "drowned", "stray")
 _DAWN_APPROACH_THREATS = frozenset((*_DAWN_UNDEAD, "spider", "cave_spider"))
 
-_FLUIDS: frozenset[str] = frozenset({
-    "water", "lava", "flowing_water", "flowing_lava", "bubble_column",
+_COASTAL_WATER = frozenset({
+    "water", "flowing_water", "bubble_column", "kelp", "kelp_plant", "seagrass", "tall_seagrass",
 })
+_FLUIDS: frozenset[str] = _COASTAL_WATER | {"lava", "flowing_lava"}
 
 _GRAVITY_BLOCKS: frozenset[str] = frozenset({
     "sand", "red_sand", "gravel", "suspicious_sand", "suspicious_gravel",
@@ -190,6 +193,18 @@ def _block_name(blk: Any) -> str:
     if isinstance(blk, str):
         return bare(blk).strip().lower()
     return ""
+
+
+def _is_coastal_water(blk: Any) -> bool:
+    return _block_name(blk) in _COASTAL_WATER or _is_waterlogged(blk)
+
+
+def _low_coastal_site(snap: Mapping[Cell, dict], origin: Cell) -> bool:
+    x, y, z = origin
+    return y <= 63 and any(
+        _is_coastal_water(snap.get((x + dx, y + dy, z + dz)))
+        for dx, dz in _CARDINAL_DIRS for dy in (0, -1)
+    )
 
 
 def _is_solid_non_fluid(blk: Any) -> bool:
@@ -982,7 +997,8 @@ def _probe_shelter(
     failed_entries: Sequence[Cell], fresh_landing: bool = False,
     landing_snapshot: Mapping[Cell, dict] | None = None, deadline: float | None = None,
     soft_landing: bool = False,
-) -> tuple[Optional[dict[str, Any]], dict[tuple[int, int, int], dict]]:
+) -> tuple[Optional[dict[str, Any]], dict[Cell, dict], bool]:
+    """Return the plan, its observations, and whether a failed plan needs coastal relocation."""
     fx, fy, fz = origin
     vc = voxel_cache_for(state)
     snap = {} if landing_snapshot is None else {c: landing_snapshot[c] for c in _landing_cells(origin)}
@@ -1000,11 +1016,14 @@ def _probe_shelter(
 
     if fresh_landing or soft_landing:
         if not _fetch_missing(_landing_cells(origin)) or not _is_dry_landing(snap, origin, soft=soft_landing):
-            return None, snap
+            return None, snap, False
     if not _fetch_missing(_collect_core_probe_cells(fx, fy, fz, allow_vertical=allow_vertical)):
-        return None, snap
+        return None, snap, False
+    # Spawn protection already disables vertical digging, but can require the same retreat.
+    coastal_blocked = not allow_vertical and _low_coastal_site(snap, origin)
 
     def _probe_excavation(*, has_pick: bool):
+        nonlocal coastal_blocked
         if not soft_landing and len(failed_entries) < _ENTRY_MOVE_FAILURE_LIMIT:
             for dx, dz in _CARDINAL_DIRS:
                 adj0 = snap.get((fx + dx, fy, fz + dz))
@@ -1029,9 +1048,11 @@ def _probe_shelter(
                         name = _block_name(blk)
                         if name in ("water", "flowing_water", "bubble_column") or _is_waterlogged(blk):
                             card_hit("C-379", "低位站点侧邻有水，禁用竖挖避难方案")
+                            coastal_blocked = True
                             return None
-                        if not name or name == "void_air" or name in _FLUIDS or nav_control.is_water_block(name):
+                        if not name or name == "void_air" or name in _FLUIDS:
                             card_hit("C-367", "低处四邻未核验或有流体，禁用竖挖避难")
+                            coastal_blocked = _low_coastal_site(snap, origin)
                             return None
             # 逐方向补查出口，首个通过即停。
             for dx, dz in _CARDINAL_DIRS:
@@ -1053,14 +1074,14 @@ def _probe_shelter(
     excavation_snap = snap
     if excavation is not None:
         if not conserve_pick:
-            return excavation, snap
+            return excavation, snap, False
         # Keep the already-verified fallback independent of incomplete optional probes.
         snap = snap.copy()
         if (soft_plan := _probe_excavation(has_pick=False)) is not None:
             if soft_plan == excavation:
-                return excavation, excavation_snap
+                return excavation, excavation_snap, False
             soft_plan["pick_budget_saved"] = True
-            return soft_plan, snap
+            return soft_plan, snap, False
 
     pickless_rock = not has_pick and _block_name(snap.get((fx, fy - 1, fz))) in _HARD_DIG_BLOCKS
     if allow_vertical and (pickless_rock or (conserve_pick and excavation is not None)):
@@ -1072,8 +1093,8 @@ def _probe_shelter(
                     plan["pick_budget_saved"] = True
                 elif count < 9 or sum(state.count(i) for i in box_items if i in PLACEABLE_BLOCKS) < 9:
                     card_hit("C-286", "可徒手拆离的四块起建材通过原地围盒预检")
-                return plan, snap
-    return excavation, excavation_snap
+                return plan, snap, False
+    return excavation, excavation_snap, excavation is None and coastal_blocked
 
 
 def _spawn_xz_dist(x: int, z: int, spawn: Sequence[int]) -> int:
@@ -1171,7 +1192,7 @@ def _is_dry_landing(snap: Mapping[Cell, dict], cell: Cell, *, soft: bool = False
     return (
         (_block_name(floor) in _SOFT_DIG_BLOCKS and _can_dig_cell(floor, has_pick=False)[0]
          if soft else _block_name(floor) in _LANDING_FLOORS and _is_solid_stable(floor))
-        and all(is_clear_space(blk) and not _is_waterlogged(blk) for blk in (snap.get(feet), snap.get(head)))
+        and all(is_clear_space(blk) and not _is_coastal_water(blk) for blk in (snap.get(feet), snap.get(head)))
     )
 
 
@@ -1285,7 +1306,7 @@ def _spawn_surface_plan(ex, state, target, *, dim, spawn, deadline):
     snap = voxel_cache_for(state).get_blocks_batch(ex.client, _surface_cells(target), dimension=dim, force=True)
     if not _dry_surface(snap, target):
         return None, snap
-    plan, snap = _probe_shelter(
+    plan, snap, _ = _probe_shelter(
         ex, state, target, dim=dim, has_pick=best_pickaxe(state) is not None,
         inv_caps=_count_cap_blocks(state), allow_vertical=_landing_outside_protection(target, spawn),
         spawn=spawn, failed_entries=(), landing_snapshot=snap, deadline=deadline,
@@ -1423,7 +1444,7 @@ def _rock_fallback_site(ex, state, origin, pos, *, dim, spawn, deadline, shore=F
             if not _is_dry_landing(observed, cell, soft=True):
                 incomplete |= any(not _block_name(observed.get(p)) for p in _landing_cells(cell))
                 continue
-            plan, snap = _probe_shelter(
+            plan, snap, _ = _probe_shelter(
                 ex, state, cell, dim=dim, has_pick=False, inv_caps=inv_caps, allow_vertical=True,
                 spawn=spawn, failed_entries=(), landing_snapshot=observed, soft_landing=True, deadline=soft_deadline,
             )
@@ -1440,9 +1461,8 @@ def _rock_fallback_site(ex, state, origin, pos, *, dim, spawn, deadline, shore=F
     return None
 
 
-def _landing_proposals(ex: "Executor", here: Cell, pos: Point3, spawn: Optional[Sequence[int]]) -> set[Cell]:
-    hits = ex.client.find_blocks(types=_LANDING_FLOOR_TYPES, radius=_LANDING_SCAN_RADIUS, limit=128)
-    proposals: set[Cell] = set()
+def _observed_landing_cells(ex: "Executor", radius: int, *, limit: int):
+    hits = ex.client.find_blocks(types=_LANDING_FLOOR_TYPES, radius=radius, limit=limit)
     for hit in hits.get("blocks") or ():
         if not isinstance(hit, Mapping):
             continue
@@ -1450,10 +1470,14 @@ def _landing_proposals(ex: "Executor", here: Cell, pos: Point3, spawn: Optional[
             x, y, z = block_cell(hit.get("pos"))
         except Replan:
             continue
-        cell = (x, y + 1, z)
-        if _landing_in_range(cell, here, pos) and _landing_outside_protection(cell, spawn):
-            proposals.add(cell)
-    return proposals
+        yield x, y + 1, z
+
+
+def _landing_proposals(ex: "Executor", here: Cell, pos: Point3, spawn: Optional[Sequence[int]]) -> set[Cell]:
+    return {
+        cell for cell in _observed_landing_cells(ex, _LANDING_SCAN_RADIUS, limit=128)
+        if _landing_in_range(cell, here, pos) and _landing_outside_protection(cell, spawn)
+    }
 
 
 def _safe_surface_target(
@@ -1886,7 +1910,7 @@ class NightShelter(Skill):
                         continue
                     check_safety()
                     probed.add(cell)
-                    plan, snap = _probe_shelter(
+                    plan, snap, _ = _probe_shelter(
                         ex, state, cell, dim=dim, has_pick=best_pickaxe(state) is not None,
                         inv_caps=_count_cap_blocks(state), allow_vertical=True, spawn=spawn, failed_entries=(),
                         landing_snapshot=dry_snap, deadline=until,
@@ -2487,7 +2511,7 @@ class NightShelter(Skill):
             items, count = _pickless_box_stock(state)
             plan = _plan_pickless_box(snap, target, state, items, count, spawn=spawn) if count >= 4 else None
         else:
-            plan, snap = _probe_shelter(
+            plan, snap, _ = _probe_shelter(
                 ex, state, target, dim=dim, has_pick=False, inv_caps=_count_cap_blocks(state),
                 allow_vertical=True, spawn=spawn, failed_entries=(), fresh_landing=True, soft_landing=True,
                 deadline=time.monotonic() + _LANDING_BUDGET_S,
@@ -2586,6 +2610,92 @@ class NightShelter(Skill):
                 if self._ground_cell(self._entry_status(ex, state, guard)) == (x, y, z):
                     card_hit("C-355", "岩面避险冷却开始，短移至已确认实底的干地")
         raise Replan("同一无镐岩面区域两次避险预检无解，暂缓重复选址")
+
+    def _relocate_from_coast(self, ex, state, st, origin, *, dim, spawn):
+        guard = state.world_scope(), state.hp, state.last_hurt_at
+        deadline = time.monotonic() + _LANDING_BUDGET_S
+        pos = feet_pos(st)
+        cells = set(_observed_landing_cells(ex, _COASTAL_RADIUS, limit=500))
+        if not cells:
+            return None
+        scan = ex.client.get_entities(radius=_COASTAL_RADIUS + _ROCK_HOSTILE_CLEARANCE, types=("hostile",))
+        hostiles = tuple(_entity_position(mob) for mob in scan.get("entities") or ())
+
+        def eligible(cell):
+            x, y, z = cell
+            return (
+                (x, z) != (origin[0], origin[2]) and y >= 50 and _landing_outside_protection(cell, spawn)
+                and not is_protected_cell((x, y + 1, z))
+                and all(p is not None and math.dist(p, (x + 0.5, y, z + 0.5)) >= _ROCK_HOSTILE_CLEARANCE
+                        for p in hostiles)
+            )
+
+        def check_stance():
+            fresh = self._entry_status(ex, state, guard)
+            if not is_night_shelter_window(fresh):
+                raise Replan("临水避险移位期间避险窗口已结束")
+            return fresh
+
+        incomplete = False
+
+        def probe(cell, observed=None):
+            nonlocal incomplete
+            plan, snap, _ = _probe_shelter(
+                ex, state, cell, dim=dim, has_pick=best_pickaxe(state) is not None,
+                inv_caps=_count_cap_blocks(state), allow_vertical=True, spawn=spawn,
+                failed_entries=(), fresh_landing=True, landing_snapshot=observed, deadline=deadline,
+            )
+            unknown = any(not _block_name(blk) for blk in snap.values())
+            incomplete |= unknown
+            if plan is None or unknown or _low_coastal_site(snap, cell) or time.monotonic() >= deadline:
+                return None, snap
+            return plan, snap
+
+        nearby = sorted(
+            (cell for cell in cells if eligible(cell)),
+            key=lambda cell: (cell[1] <= 63, _landing_distance_sq(cell, pos) + (cell[1] - pos[1]) ** 2, cell),
+        )[:24]
+        vc = voxel_cache_for(state)
+        failed: list[Cell] = []
+        for i in range(0, len(nearby), 8):
+            if time.monotonic() >= deadline:
+                break
+            batch = nearby[i:i + 8]
+            observed = vc.get_blocks_batch(ex.client, [p for c in batch for p in _landing_cells(c)],
+                                           dimension=dim, force=True)
+            for target in batch:
+                if probe(target, observed)[0] is None:
+                    continue
+                if self._ground_cell(check_stance()) != origin:
+                    raise Replan("临水避险预检后已离开原站位")
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                x, y, z = target
+                card_hit("C-389", "临水禁挖后改向已通过避难预检的干地")
+                yield from self._try_shelter_move(
+                    ex, [x + 0.5, float(y), z + 0.5], rng=0.4, timeout=min(_LANDING_MOVE_TIMEOUT_S, remaining),
+                    stop_on=("hurt", "death"), phase="shelter_coast_relocate", allow_timeout_fallback=True,
+                )
+                here = self._ground_cell(check_stance())
+                if here == target:
+                    state.refresh_inventory(ex.client)
+                    plan, snap = probe(target)
+                    fresh = check_stance()
+                    if (plan is None or self._ground_cell(fresh) != target
+                            or not hostile_clear(fresh, _ROCK_HOSTILE_CLEARANCE)):
+                        raise Replan("临水避险移位后未确认站稳于安全且可建造的目标格")
+                    return fresh, plan, snap
+                if here != origin:
+                    raise Replan("临水避险移位未站稳于目标格")
+                failed.append(target)
+                if len(failed) >= _ENTRY_MOVE_FAILURE_LIMIT:
+                    raise self._route_blocked("临水避难所移位", failed)
+        if failed:
+            raise self._route_blocked("临水避难所移位", failed)
+        if incomplete or time.monotonic() >= deadline:
+            raise Replan("临水避险选址未完成干地及避难方案预检")
+        return None
 
     def _recover_first_cap(self, ex, state, origin, dug_name, *, dim, guard):
         st = self._entry_status(ex, state, guard)
@@ -2786,15 +2896,16 @@ class NightShelter(Skill):
         dim = state_dim(state)
         spawn = memo_for(state).get_spawn(dimension=dim)
         failed_entries: list[tuple[int, int, int]] = []
-        searched_landing = searched_rock = False
+        searched_landing = searched_rock = searched_coast = False
 
         def recheck_landing(target: Cell, deadline: float):
             state.refresh_inventory(ex.client)
-            return _probe_shelter(
+            plan, snap, _ = _probe_shelter(
                 ex, state, target, dim=dim, has_pick=best_pickaxe(state) is not None,
                 inv_caps=_count_cap_blocks(state), allow_vertical=_landing_outside_protection(target, spawn),
                 spawn=spawn, failed_entries=(), fresh_landing=True, deadline=deadline,
             )
+            return plan, snap
 
         landing = None
         while True:
@@ -2804,13 +2915,14 @@ class NightShelter(Skill):
             inv_caps = _count_cap_blocks(state)
             near_spawn = spawn is not None and _spawn_xz_dist(fx, fz, spawn) <= _SPAWN_PIT_RADIUS
             if landing is None:
-                plan, snap = _probe_shelter(
+                plan, snap, coastal_blocked = _probe_shelter(
                     ex, state, origin, dim=dim, has_pick=has_pick, inv_caps=inv_caps,
                     allow_vertical=not near_spawn, spawn=spawn, failed_entries=failed_entries,
                 )
             else:
                 plan, snap = landing
                 landing = None
+                coastal_blocked = False
             if plan is not None and plan.pop("pick_budget_saved", False):
                 card_hit("C-328", f"耐久预算紧张，采用免开凿岩层的夜间避难方案 {plan['mode']}")
             if plan is not None and plan["mode"] == "alcove":
@@ -2836,6 +2948,14 @@ class NightShelter(Skill):
                 continue
             if plan is not None:
                 break
+            if coastal_blocked and not searched_coast:
+                searched_coast = True
+                coast_site = yield from self._relocate_from_coast(ex, state, st, origin, dim=dim, spawn=spawn)
+                if coast_site is not None:
+                    st, plan, snap = coast_site
+                    failed_entries.clear()
+                    landing = plan, snap
+                    continue
             floor = _block_name(snap.get((fx, fy - 1, fz)))
             rock_floor = not has_pick and floor in _HARD_DIG_BLOCKS
             sand = spawn is not None and floor in _SAND_TYPES and _spawn_xz_dist(fx, fz, spawn) <= _LANDING_RADIUS
@@ -2903,7 +3023,8 @@ class NightShelter(Skill):
                 searched_volume=("脚下四格及四向壁龛/阶梯/围盒出口"
                                  + ("、水平 6 格内干地" if searched_landing else "")
                                  + ("、12 格内岛内干地" if near_spawn or sand else "")
-                                 + ("、16 格内软土/天然岩壁" if searched_rock or sand else "")),
+                                 + ("、16 格内软土/天然岩壁" if searched_rock or sand else "")
+                                 + ("、16 格内干地" if searched_coast else "")),
                 retry_after_s=retry_after_s,
             )
 
