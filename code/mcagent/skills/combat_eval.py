@@ -5,12 +5,14 @@ import math
 import time
 from collections.abc import Generator, Mapping, Sequence
 from dataclasses import dataclass
+from itertools import chain
 from typing import TYPE_CHECKING, Any, Optional
 
 from ..cardhit import card_hit
 from ..client import ApiError
-from ..runtime import Replan
+from ..runtime import Replan, _EDIBLE_FOODS
 from .base import rec
+from .camp_plan import EDIBLE_FOODS, GEAR_SUFFIX, HIGH_VALUE_ITEMS
 from .encounter import wait_attack_cooldown, weapon_cooldown_s
 from .items import AIR, bare
 from .voxel_cache import voxel_cache_for
@@ -51,6 +53,16 @@ _HAZARD_BLOCKS: frozenset[str] = frozenset({
 RELOG_HOSTILE_RADIUS = 14
 RELOG_ESCAPE_RADIUS = 10.0
 _RELOG_MIN_WIN_RATIO = 0.90
+_RELOG_CREEPER_RANGE = 7.0
+_RELOG_STOCK_SUFFIX = (*GEAR_SUFFIX, "_axe", "_shovel", "_hoe", "_bucket",
+                       "_log", "_wood", "_stem", "_hyphae", "_planks", "_ore", "_ingot")
+_RELOG_STOCK_ITEMS = EDIBLE_FOODS | _EDIBLE_FOODS | HIGH_VALUE_ITEMS | {
+    "bow", "crossbow", "trident", "mace", "shears", "fishing_rod", "flint_and_steel",
+    "brush", "spyglass", "bucket", "bamboo_block", "stripped_bamboo_block",
+    "raw_copper", "raw_copper_block", "raw_iron_block", "raw_gold_block", "coal", "quartz",
+    "cod", "salmon", "tropical_fish", "pufferfish", "chorus_fruit", "suspicious_stew",
+    "rotten_flesh", "spider_eye", "poisonous_potato",
+}
 _RELOG_NEUTRAL_MOBS = frozenset({"enderman", "zombified_piglin"})
 _RELOG_ORDINARY_MOBS = frozenset({"zombie", "skeleton", "drowned"})
 _RAID_MOBS = frozenset({"pillager", "vindicator", "ravager", "evoker", "vex", "witch"})
@@ -304,11 +316,23 @@ def observe_active_relog_hostiles(ex: "Executor", state: "State") -> list[dict[s
     ]
 
 
+def _has_relog_stock(ex: "Executor", state: "State") -> bool:
+    inv = state.refresh_inventory(ex.client) if state.inventory_dirty else state.inventory
+    for item in chain(inv.get("items") or (), (inv.get("armor") or {}).values(),
+                      (inv.get("held"), inv.get("offhand"))):
+        if not isinstance(item, Mapping) or _num(item.get("count"), 1.0) <= 0:
+            continue
+        name = bare(item.get("name"))
+        if name in _RELOG_STOCK_ITEMS or name.endswith(_RELOG_STOCK_SUFFIX):
+            return True
+    return False
+
+
 def should_relog_clear_hostiles(
     ex: "Executor", state: "State", target_goal_id: Optional[str], *, target_mob: str = "",
     escape_failed: bool = False,
 ) -> Optional[HostileRelog]:
-    """目标怪仍计入原有宽域合围，个体与近距双怪触发只看非目标怪。"""
+    """Only spend a reconnect to protect useful stock or avoid a close creeper."""
     if state.is_in_sealed_shelter():
         return None
     hostiles = observe_active_relog_hostiles(ex, state)
@@ -328,6 +352,20 @@ def should_relog_clear_hostiles(
             active.append(mob)
         hostiles = active
 
+    trigger = _choose_hostile_relog(ex, state, hostiles, target_goal_id, target_mob, escape_failed)
+    if trigger is not None and not any(
+        mob["name"] == "creeper" and mob["dist"] <= _RELOG_CREEPER_RANGE for mob in hostiles
+    ) and not _has_relog_stock(ex, state):
+        card_hit("C-391", f"无值得保全的物资且无近身苦力怕，跳过重连清怪 ({trigger.reason})")
+        return None
+    return trigger
+
+
+def _choose_hostile_relog(
+    ex: "Executor", state: "State", hostiles: list[dict[str, Any]], target_goal_id: Optional[str],
+    target_mob: str, escape_failed: bool,
+) -> Optional[HostileRelog]:
+    """目标怪仍计入原有宽域合围，个体与近距双怪触发只看非目标怪。"""
     if len(hostiles) >= 3:
         px, _, pz = state.pos
         quadrants = set()
@@ -377,7 +415,7 @@ def should_relog_clear_hostiles(
     close_threat = ""
     for mob in threats:
         name, dist = mob["name"], mob["dist"]
-        if name in NEVER_MELEE_MOBS and (name != "creeper" or dist <= 7.0):
+        if name in NEVER_MELEE_MOBS and (name != "creeper" or dist <= _RELOG_CREEPER_RANGE):
             return HostileRelog("unwinnable_hostile", hostiles, name)
         if dist <= 8.0:
             power = evaluate_combat_power(state, (mob,))

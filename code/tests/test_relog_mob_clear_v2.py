@@ -15,6 +15,7 @@ from mcagent.runtime import Replan
 from mcagent.skills.base import _COOLDOWN, Param, Skill, rec
 from mcagent.skills.combat_eval import evaluate_evasion_feasibility, should_relog_clear_hostiles
 from mcagent.skills.testing import GridWorld
+from mcagent.skills.world_memo import memo_for
 
 ORIGIN = (-8.5, 64.0, -8.5)
 
@@ -33,7 +34,7 @@ def mob(name, eid, dx, dz=0, *, dy=0):
 
 class RelogWorld(GridWorld):
     def __init__(self):
-        super().__init__(pos=ORIGIN)
+        super().__init__(pos=ORIGIN, items={"oak_log": 1})
         self.st.update(dimension="overworld", is_day=True)
         self.now = 100.0
         self.stop_released = True
@@ -230,6 +231,30 @@ class RelogTriggerTests(unittest.TestCase):
         self.assertEqual(self.decide([mob("zombie", 1, 10)], escape_failed=True).reason, "escape_failed")
         self.assertIsNone(self.decide([mob("zombie", 1, 10.01)], escape_failed=True))
 
+    def test_empty_pack_keeps_ordinary_hostiles_in_world_even_after_failed_escape(self):
+        self.world.items.clear()
+        self.state.set_inventory(self.world.inventory())
+        self.world.st.update(health=8, is_day=False)
+        for name in ("zombie", "husk"):
+            with self.subTest(name=name):
+                enemy = mob(name, 1, 3)
+                self.assertIsNone(self.decide([enemy]))
+                self.assertIsNone(self.decide([enemy], escape_failed=True))
+        self.assertIsNone(self.decide([mob("zombie", 1, 3), mob("husk", 2, -3), mob("skeleton", 3, 0, -4)]))
+        self.assertIsNone(self.decide([mob("zombie", 1, 3), mob("creeper", 2, 7.01)]))
+        self.assertEqual(self.decide([mob("creeper", 2, 7)]).threat, "creeper")
+
+    def test_only_useful_stock_restores_ordinary_relog(self):
+        self.world.st.update(health=8, is_day=False)
+        enemy = mob("husk", 1, 3)
+        self.state.set_inventory({"items": [{"name": "dirt", "count": 8}]})
+        self.assertIsNone(self.decide([enemy]))
+        for item in ("wooden_pickaxe", "minecraft:oak_log", "raw_iron", "cod"):
+            with self.subTest(item=item):
+                self.world.items = {item: 1}
+                self.state.invalidate_inventory()
+                self.assertEqual(self.decide([enemy]).reason, "low_hp_hostile")
+
     def test_sealed_shelter_never_scans_or_relogs(self):
         self.state.set_sealed_shelter({"dim": "overworld", "pos": ORIGIN})
         self.assertIsNone(self.decide([mob("creeper", 1, 3), mob("zombie", 2, 4), mob("zombie", 3, 5)],
@@ -325,6 +350,17 @@ class RelogLoopTests(unittest.TestCase):
         self.world.now += 15.0
         self.assertFalse(self.loop._maybe_relog_clear_hostiles())
 
+    def test_empty_pack_reaches_emergency_escape_without_disconnecting(self):
+        self.world.items.clear()
+        self.state.invalidate_inventory()
+        self.world.st.update(health=8, is_day=False)
+        self.world.set_mobs([mob("husk", 1, 3)])
+        self.loop.config.max_steps = 1
+        self.loop.run()
+        self.assertIn("move_to", [name for name, _ in self.world.calls])
+        self.assertNotIn("disconnect", [name for name, _ in self.world.calls])
+        self.assertFalse(self.event_rows("relog_mob_clear"))
+
     def test_relog_needs_nearby_footing_when_airborne_and_no_physical_hazard(self):
         open_ground(self.world)
         self.world.st.update(on_ground=False, pos=[ORIGIN[0], ORIGIN[1] + 3, ORIGIN[2]])
@@ -364,6 +400,36 @@ class RelogLoopTests(unittest.TestCase):
         before = len(self.world.calls)
         self.assertFalse(self.loop._maybe_relog_clear_hostiles())
         self.assertEqual(len(self.world.calls), before)
+        self.world.now = 135.0
+        self.assertTrue(self.loop._maybe_relog_clear_hostiles())
+
+    def test_teleport_to_spawn_backs_off_globally_for_600_seconds_after_ready(self):
+        spawn = [17920, 102, 25600]
+        memo_for(self.state).set_spawn(spawn)
+        self.world.st["pos"] = [17980, 93, 25560]
+        self.world.moves_on_ready = spawn
+        self.threat()
+        self.assertTrue(self.loop._maybe_relog_clear_hostiles())
+        self.assertEqual(self.state.pos, spawn)
+        self.assertTrue(self.loop._relog_teleports_to_spawn)
+        self.assertTrue(self.event_rows("relog_mob_clear")[0]["teleported_to_spawn"])
+
+        self.world.st["pos"] = [17940, 101, 25592]
+        self.threat()
+        for now in (220.0, 730.99):
+            with self.subTest(now=now):
+                self.world.now = now
+                self.assertFalse(self.loop._maybe_relog_clear_hostiles())
+        self.assertEqual([name for name, _ in self.world.calls].count("disconnect"), 1)
+        self.world.now = 731.0  # Ready at 131.0, not the 100.0 disconnect.
+        self.assertTrue(self.loop._maybe_relog_clear_hostiles())
+
+    def test_large_displacement_that_does_not_end_near_spawn_keeps_normal_cooldown(self):
+        memo_for(self.state).set_spawn(ORIGIN)
+        self.world.moves_on_ready = [ORIGIN[0] + 16, *ORIGIN[1:]]
+        self.threat()
+        self.assertTrue(self.loop._maybe_relog_clear_hostiles())
+        self.threat()
         self.world.now = 135.0
         self.assertTrue(self.loop._maybe_relog_clear_hostiles())
 

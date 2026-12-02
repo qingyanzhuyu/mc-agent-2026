@@ -87,6 +87,7 @@ SESSION_CODES: frozenset[str] = _DEATH_CODES | {"not_connected", "wrong_server"}
 _RELOG_COOLDOWN_S = 35.0
 _RELOG_ESCAPE_FAILURE_S = 15.0
 _RELOG_CHUNK_BACKOFF_S = 180.0
+_RELOG_SPAWN_BACKOFF_S = 600.0
 _SPAWN_STALL_CONNECT_AFTER_S = 20.0
 _SPAWN_STALL_DEADLINE_S = 35.0
 _CHUNK_LOADING_CODES = frozenset({"not_loaded", "not_ready", "not_connected"})
@@ -254,6 +255,7 @@ class MainLoop:
         self._radar_retry: tuple[_RadarCell, float] | None = None
         self._unreleased_busy_streak: int = 0
         self._relog_after = -math.inf
+        self._relog_teleports_to_spawn = False
         self._relog_chunk_after: dict[tuple[str, int, int], float] = {}
         self._relog_escape_chunk: Optional[tuple[str, int, int]] = None
         self._relog_escape_failure: Optional[tuple[float, tuple[str, int, int]]] = None
@@ -379,23 +381,37 @@ class MainLoop:
     def _relog_clear_hostiles(self, trigger: HostileRelog, chunk: tuple[str, int, int]) -> None:
         self._end_dispatch_idle("reconnect")
         self._fast_fail_streak = None
-        self._relog_after = self._clock() + _RELOG_COOLDOWN_S
+        cooldown_s = _RELOG_SPAWN_BACKOFF_S if self._relog_teleports_to_spawn else _RELOG_COOLDOWN_S
+        self._relog_after = self._clock() + cooldown_s
         self.log(f"[loop] relog_mob_clear: {trigger.reason} ({len(trigger.hostiles)} hostiles, threat={trigger.threat})")
         remaining = None
         backoff_s = 0.0
+        teleported_to_spawn = False
         error_code = ""
         try:
+            before = self._pos_tuple(self.state.st)
             # API v1.3.21 §§2,7: the client enforces 31s from the acknowledged disconnect.
             self.client.disconnect()
             clear_shelter_mining_safety_pause(self.state)
             self.client.ensure_connected(min_interval_s=31.0)
-            self.state.set_status(self.client.wait_ready(timeout=60))
+            ready = self.client.wait_ready(timeout=60)
+            ready_at = self._clock()
+            self.state.set_status(ready)
             self._relog_escape_failure = None
             self.state.invalidate_inventory()
             self.state.refresh_inventory(self.client)
             self.state.drain(self.client)
             self._unreleased_busy_streak = 0
             if not self._is_dead_now():
+                after = self._pos_tuple(ready)
+                if (before is not None and after is not None
+                        and bare(ready.get("dimension") or "overworld") == chunk[0]
+                        and math.hypot(after[0] - before[0], after[2] - before[2]) >= 12.0
+                        and (spawn := memo_for(self.state).get_spawn(dimension=chunk[0])) is not None
+                        and math.hypot(after[0] - spawn[0], after[2] - spawn[2]) <= 8.0):
+                    teleported_to_spawn = self._relog_teleports_to_spawn = True
+                    self._relog_after = ready_at + _RELOG_SPAWN_BACKOFF_S
+                    card_hit("C-391", "重连返回出生点，清怪重连全局退避 600 秒")
                 remaining = len(observe_active_relog_hostiles(self.executor, self.state))
                 now = self._clock()
                 self._relog_chunk_after = {key: until for key, until in self._relog_chunk_after.items() if now < until}
@@ -418,6 +434,7 @@ class MainLoop:
                     "remaining_hostiles": remaining,
                     "chunk": chunk,
                     "chunk_backoff_s": backoff_s,
+                    "teleported_to_spawn": teleported_to_spawn,
                     "error_code": error_code,
                 })
 
