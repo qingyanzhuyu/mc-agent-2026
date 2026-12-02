@@ -84,10 +84,18 @@ _WOOD_WATER_BLOCKS = WATER_BLOCKS | {"kelp", "kelp_plant", "seagrass", "tall_sea
 _STARTER_MOVE_FAILURES = _WOOD_STALL_CODES.union(NAV_FAIL_CODES)
 _STONE_STAND_CACHE = "mine_stone:stand"
 PEEL_SURFACE: tuple[str, ...] = ("grass_block", "dirt", "coarse_dirt", "podzol", "leaf_litter")
+_SCOUT_BIOME_GROUND = (
+    "terracotta", "red_terracotta", "orange_terracotta", "yellow_terracotta",
+    "white_terracotta", "light_gray_terracotta", "brown_terracotta",
+    "red_sand", "red_sandstone", "mud", "muddy_mangrove_roots", "podzol", "mycelium",
+    "snow_block", "calcite", "deepslate", "moss_block", "pale_moss_block", "clay", "dirt_path",
+)
 SAFE_GROUND: tuple[str, ...] = (
     "grass_block", "dirt", "coarse_dirt", "stone", "cobblestone",
     "sand", "sandstone", "gravel", "andesite", "diorite", "granite", "tuff", "oak_planks", "pale_oak_planks",
+    *_SCOUT_BIOME_GROUND,
 )
+_SCOUT_UNSTABLE_STEP_FLOORS = frozenset({"sand", "red_sand", "gravel", "mud", "dirt_path"})
 _SCOUT_STRUCTURE_TAGS = frozenset({"village", "stronghold", "ruined_portal", "bee_nest"})
 _SOFT_LOS_BLOCKS: frozenset[str] = frozenset({
     "oak_leaves", "birch_leaves", "spruce_leaves", "jungle_leaves", "acacia_leaves", "dark_oak_leaves",
@@ -1147,7 +1155,7 @@ def _jump_stalled_scout_step(
         return bare(ex.client.get_block([x, y, z], use_cache=False).get("name"))
 
     def stable(name: str) -> bool:
-        return name in SAFE_GROUND and name not in ("sand", "gravel")
+        return name in SAFE_GROUND and name not in _SCOUT_UNSTABLE_STEP_FLOORS
 
     def benign(name: str) -> bool:
         return name in AIR or stable(name)
@@ -1332,6 +1340,16 @@ class ScoutIsland(Skill):
 
         # limit 适度放大至 250~350 以覆盖近处地表之外的远端陆地（bot_session.js 上限 500）
         land = ex.client.find_blocks(types=list(SAFE_GROUND), radius=min(r, 28), limit=min(350, max(250, r * 7)))
+        land_blocks = land.get("blocks") or []
+        if overworld and (edges := memo.void_edges(dimension=dim)):
+            if st.get("on_ground") and any(math.hypot(cur[0] - x, cur[2] - z) <= 10.0 for x, z in edges):
+                x, y, z = map(math.floor, cur)
+                if is_safe_solid_floor(_probe_block_name(ex, [x, y - 1, z], anchor_cache, dim)):
+                    memo.prune_void_edges_near(cur, dimension=dim)
+            for block in land_blocks:
+                p = block.get("pos")
+                if isinstance(p, list) and len(p) == 3 and bare(block.get("name")) in SAFE_GROUND:
+                    memo.prune_void_edges_near(p, dimension=dim)
         visited_grid = memo.visited_grid_cells(dimension=dim)
         cursor = memo.get_spiral_cursor(dimension=dim)
         theta = 2.0 * math.pi * (int(cursor["sector"]) % 8) / 8.0
@@ -1348,8 +1366,9 @@ class ScoutIsland(Skill):
             and not has_equipped_armor(state)
             and not any(state.count(w) > 0 for w in ("wooden_sword", "stone_sword", "iron_sword", "diamond_sword", "netherite_sword"))
         )
-        cands, climb_cands = [], []
-        for b in (land.get("blocks") or []):
+        cands, climb_cands, downhill_cands = [], [], []
+        highland = overworld and cur[1] >= 75.0 and not st.get("in_water")
+        for b in land_blocks:
             p = b.get("pos")
             if not (isinstance(p, list) and len(p) == 3) or _is_protected(p, radius=8.0):
                 continue
@@ -1373,10 +1392,16 @@ class ScoutIsland(Skill):
             else:
                 closer_to_wood, wood_order = 1, -dist
             stand_dy = p[1] + 1 - cur[1]
+            ground = bare(b.get("name"))
             if dist >= 5.0 and abs(stand_dy) <= 10.0:
-                cands.append((grid_visited_pen, visited_pen, -dist, closer_to_wood, wood_order, -spiral_proj, p))
+                cands.append((grid_visited_pen, visited_pen, -dist, closer_to_wood, wood_order, -spiral_proj, ground, p))
             elif dist >= 3.0 and 10.0 < stand_dy <= 28.0:
-                climb_cands.append((grid_visited_pen, visited_pen, stand_dy, closer_to_wood, wood_order, -spiral_proj, p))
+                climb_cands.append((grid_visited_pen, visited_pen, stand_dy, closer_to_wood, wood_order, -spiral_proj, ground, p))
+            elif highland and dist >= 5.0 and p[1] >= 54.0 and -18.0 <= stand_dy < -10.0:
+                downhill_cands.append((grid_visited_pen, visited_pen, -dist, closer_to_wood, wood_order, -spiral_proj, ground, p))
+        using_downhill = not cands and bool(downhill_cands)
+        if using_downhill:
+            cands = downhill_cands
 
         attempted_recovery, attempted_water_escape = False, False
         attempted_surface_route = False
@@ -1479,7 +1504,7 @@ class ScoutIsland(Skill):
                     if is_clear_space(block):
                         continue
                     name = bare((block or {}).get("name"))
-                    if y < fy and (name.endswith("_leaves") or name in SAFE_GROUND and name not in ("sand", "gravel")):
+                    if y < fy and (name.endswith("_leaves") or name in SAFE_GROUND and name not in _SCOUT_UNSTABLE_STEP_FLOORS):
                         if not _is_protected((x, y + 1, z)):
                             levels[x, z] = y + 1
                     break
@@ -2258,13 +2283,13 @@ class ScoutIsland(Skill):
             ordered = chain(cands, climb_cands)
             near_order = False
             while (candidate := next(ordered, None)) is not None:
-                chosen = candidate[-1]
+                ground, chosen = candidate[-2], candidate[-1]
                 dest = [chosen[0] + 0.5, chosen[1] + 1, chosen[2] + 0.5]
                 if (_is_cooled(dest) or anchor_cooling(dest)
                         or any(math.dist(dest, old) < 3.0 and not _is_cooled(old) for old in checked)):
                     continue
                 checked.append(dest)
-                yield chosen, dest
+                yield ground, chosen, dest
                 if attempts and not near_order:
                     # 首跳保持探索优先级；失败或未到达后按当前站位先试近处。
                     ordered = iter(sorted(
@@ -2279,11 +2304,11 @@ class ScoutIsland(Skill):
         if shortlist:
             _prefetch_blocks(
                 ex, vc_head,
-                [[ch[0], ch[1] + dy, ch[2]] for ch, _ in shortlist for dy in (1, 2)],
+                [[ch[0], ch[1] + dy, ch[2]] for _, ch, _ in shortlist for dy in (1, 2)],
                 dim,
             )
         last_nav_err = None
-        for chosen, dest in islice(_waypoints(), 16):
+        for ground, chosen, dest in islice(_waypoints(), 16):
             try:
                 if any(not is_clear_space(_get_block(ex, vc_head, [chosen[0], chosen[1] + dy, chosen[2]], dim)) for dy in (1, 2)):
                     continue
@@ -2295,6 +2320,10 @@ class ScoutIsland(Skill):
             before_c = list(cur)
             if radar is not None and attempts == 1 and radar_progress(chosen) > 0:
                 card_hit("C-259", "ScoutIsland 选中雷达方向的安全落点")
+            if using_downhill and chosen[1] + 1 - scout_start_pos[1] < -10.0:
+                card_hit("C-366", "ScoutIsland 扩大高地下坡窗口并通过净空校验")
+            if ground in _SCOUT_BIOME_GROUND:
+                card_hit("C-366", "ScoutIsland 采用新增群系地表落脚点")
             try:
                 moved = yield from move_or_fallback(
                     ex, state, dest, purpose=self.name, rng=2, timeout=_STARTER_HOP_S,

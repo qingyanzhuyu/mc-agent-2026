@@ -10,7 +10,7 @@ from ..client import ApiError
 from ..runtime import EnvBlocked, Replan
 from .base import Param, Skill, rec
 from .field import scan_blocks
-from .items import AIR, PASSABLE_COVER, bare
+from .items import AIR, PASSABLE_COVER, bare, is_clear_space, is_safe_solid_floor
 from .landmark_nav import walk_to_landmark_anchor
 from .observations import observe_block
 from .registry import register
@@ -261,6 +261,70 @@ def _spiral_anchor(memo: Any, st: Mapping[str, Any], dim: str) -> tuple[float, f
         spawn = memo.set_spawn(feet_pos(st), dimension=dim)
     return (float(spawn[0]), float(spawn[1]), float(spawn[2]))
 
+def _pick_overworld_waypoint(
+    ex: Any, state: Any, origin: tuple[float, float, float],
+    columns: Sequence[tuple[int, int]], dy_list: tuple[int, ...], *, check_void: bool,
+) -> Optional[list[float]]:
+    """Prefer ordinary landings; probe larger height changes only if none are usable."""
+    ox, oy, oz = map(math.floor, origin)
+    memo, cache = memo_for(state), voxel_cache_for(state)
+    floors = [(ox, oy - k, oz) for k in (1, 2)]
+    shallow = set(range(oy - 4, oy + 3))
+    max_descent = 18 if oy >= 80 else 10
+    expanded = tuple(
+        dy for h in range(2, max_descent + 1) for dy in (h, -h)
+        if dy not in dy_list and (h <= 2 or 0 < dy <= 6 or dy < 0 and oy + dy - 1 >= 54)
+    )
+    sampled_y: set[int] = set()
+    blocks = {}
+    for extended, offsets in enumerate((dy_list, expanded)):
+        ys = {oy + dy + k for dy in offsets for k in (-1, 0, 1)}
+        if extended and check_void:
+            ys.update(shallow)
+            # For surface searches, sample down to Y=48, not below the survey depth.
+            bottom = min(48, oy - 8)
+            ys.update(y for y in (oy - 8, oy - 16, oy - 24, 62, bottom) if bottom <= y < oy)
+        probe = [(x, y, z) for x, z in columns for y in sorted(ys - sampled_y)]
+        if not extended:
+            probe.extend(floors)
+        blocks.update(cache.get_blocks_batch(ex.client, probe))
+        sampled_y.update(ys)
+        if not extended and is_safe_solid_floor(blocks.get(floors[0])):
+            memo.prune_void_edges_near(origin)
+
+        candidates = []
+        for x, z in columns:
+            # Take positive evidence before applying the blacklist, even in a preloaded checkpoint.
+            if any(is_safe_solid_floor(blocks.get((x, y, z))) for y in ys):
+                memo.prune_void_edges_near((x, z))
+            for dy in offsets:
+                y = oy + dy
+                if (is_safe_solid_floor(blocks.get((x, y - 1, z)))
+                        and is_clear_space(blocks.get((x, y, z)))
+                        and is_clear_space(blocks.get((x, y + 1, z)))):
+                    if scout_trapped(state, (x, y, z)):
+                        card_hit("C-378", "扇区体检避开已确认困点")
+                        continue
+                    candidates.append((x, y, z))
+                    break
+        for x, y, z in candidates:
+            if not memo.is_near_void_edge((x, z)):
+                if extended:
+                    card_hit("C-366", "SurveyIsland 扩大高度探测后找到安全站位")
+                return [x + 0.5, float(y), z + 0.5]
+
+    if check_void and any(is_safe_solid_floor(blocks.get(cell)) for cell in floors):
+        for x, z in columns:
+            if not all(bare(blocks.get((x, y, z), {}).get("name")) in AIR for y in shallow):
+                continue
+            deeper = [bare(blocks.get((x, y, z), {}).get("name")) for y in sampled_y if y < oy - 4]
+            if any(name and name not in AIR for name in deeper):
+                card_hit("C-366", "SurveyIsland 浅层全空但深层非空气，不记虚空")
+            elif deeper and all(name in ("air", "void_air") for name in deeper) and memo.record_void_edge((x, z)):
+                card_hit("C-366", "SurveyIsland 深层采样全空后标记虚空")
+    return None
+
+
 def _pick_sector_waypoint(
     ex: Any, state: Any, origin: tuple[float, float, float], dim: str,
     sector_idx: int, total_sectors: int, radius: int,
@@ -289,6 +353,9 @@ def _pick_sector_waypoint(
         raw_dists = (min(radius, 48), min(radius, 40), 32, 24, 16, 8, 4)
         dy_list = (0, 1, -1, 2, -2)
     eff_dists = list(dict.fromkeys(d for d in raw_dists if 1 <= d <= radius)) or [max(1, min(radius, 4))]
+    if dim == "overworld":
+        columns = [(math.floor(ox + d * ux), math.floor(oz + d * uz)) for d in eff_dists]
+        return _pick_overworld_waypoint(ex, state, origin, columns, dy_list, check_void=not high_rtt or base_y >= 58)
     batched = False
     if has_batch_get_blocks(getattr(ex, "client", None)):
         probe_cells = [
@@ -316,7 +383,7 @@ def _pick_sector_waypoint(
                 continue
             if _is_nether_safe_waypoint(ex, cache, wx, base_y + dy, wz, dim, allow_fallback=allow_fb):
                 return [wx + 0.5, float(base_y + dy), wz + 0.5]
-        if has_origin_floor and not (high_rtt and dim == "overworld" and base_y < 58):
+        if has_origin_floor:
             if dim == "the_nether":
                 down_col = [_block_name_at(ex, cache, (wx, base_y - k, wz), dim, allow_fallback=allow_fb) for k in range(1, 5)]
                 if all(down_col) and (all(b in AIR for b in down_col) or any(b in ("lava", "flowing_lava") for b in down_col)):

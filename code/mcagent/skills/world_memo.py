@@ -464,7 +464,7 @@ class WorldResourceMemo:
         self._survey_spiral_blocks: dict[str, tuple[Point3, float, float]] = {}
         # A retry of the same cursor can fail again after its spatial block is pruned.
         self._survey_spiral_failed_cursors: dict[str, tuple[int, int]] = {}
-        self._void_edges: dict[str, list[tuple[int, int]]] = {}
+        self._void_edges: dict[str, dict[tuple[int, int], bool]] = {}  # XZ -> verified by the current survey rules
         self._objective_entities: tuple[tuple[str, int, int], float, tuple[dict, ...]] | None = None
         self.landmark_version: int = 0
 
@@ -1277,11 +1277,32 @@ class WorldResourceMemo:
         x, z = _extract_xz(pos)
         pt = (math.floor(x), math.floor(z))
         with self._lock:
-            edges = self._void_edges.get(dim, ())
+            edges = self._void_edges.setdefault(dim, {})
+            if pt in edges:
+                # An exact observation upgrades a legacy hint without inserting a duplicate.
+                edges[pt] = True
+                return False
             if len(edges) >= 64 or any(math.hypot(pt[0] - ex, pt[1] - ez) <= 12.0 for ex, ez in edges):
                 return False
-            self._void_edges.setdefault(dim, []).append(pt)
+            edges[pt] = True
             return True
+
+    def prune_void_edges_near(self, pos: Any, *, dimension: str = "overworld", radius: float = 10.0) -> None:
+        """Prune nearby legacy hints; verified void needs solid evidence in the same column."""
+        dim = _norm_dim(dimension)
+        x, z = _extract_xz(pos)
+        column = (math.floor(x), math.floor(z))
+        with self._lock:
+            if not (edges := self._void_edges.get(dim)):
+                return
+            kept = {
+                pt: verified for pt, verified in edges.items()
+                if (verified and pt != column) or math.hypot(x - pt[0], z - pt[1]) > radius
+            }
+            if len(kept) == len(edges):
+                return
+            self._void_edges[dim] = kept
+        card_hit("C-366", "实地观测清除附近虚空误标")
 
     def void_edges(self, *, dimension: str = "overworld") -> list[tuple[int, int]]:
         """返回指定维度已记录虚空边界点列表的防御性副本。"""
@@ -1906,6 +1927,9 @@ class WorldResourceMemo:
                     for dim, cur in self._spiral_cursor.items()
                 },
                 "void_edges": {dim: [list(pt) for pt in edges] for dim, edges in self._void_edges.items() if edges},
+                "verified_overworld_void_edges": [
+                    list(pt) for pt, verified in self._void_edges.get("overworld", {}).items() if verified
+                ],
             }
         if furnace_leases is not None:
             payload["furnace_leases"] = furnace_leases
@@ -2331,7 +2355,14 @@ class WorldResourceMemo:
                     new_spiral_cursor[dim] = {"ring": int(ring), "sector": int(sector)}
                     new_rings_completed[dim] = int(ring)
 
-            new_void_edges: dict[str, list[tuple[int, int]]] = {}
+            # Older checkpoints have only shallow overworld evidence.
+            verified_raw = data.get("verified_overworld_void_edges", [])
+            if not isinstance(verified_raw, list):
+                return False
+            verified_overworld = {_parse_pair2(item) for item in verified_raw}
+            if None in verified_overworld:
+                return False
+            new_void_edges: dict[str, dict[tuple[int, int], bool]] = {}
             if "void_edges" in data:
                 edges_raw = data["void_edges"]
                 if not isinstance(edges_raw, Mapping):
@@ -2347,7 +2378,9 @@ class WorldResourceMemo:
                             return False
                         parsed_pts.append(pair)
                     if parsed_pts:
-                        new_void_edges[dim] = parsed_pts[:64]
+                        new_void_edges[dim] = {
+                            pt: dim != "overworld" or pt in verified_overworld for pt in parsed_pts[:64]
+                        }
 
             with self._lock:
                 self._entries = new_entries

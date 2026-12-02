@@ -1,0 +1,121 @@
+"""Regression coverage for badlands exploration and stale void-edge checkpoints."""
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+
+from mcagent.loop.starter_skills import ScoutIsland, reset_world_memo
+from mcagent.runtime import EnvBlocked
+from mcagent.skills.survey import _pick_sector_waypoint
+from mcagent.skills.testing import drive
+from mcagent.skills.world_memo import WorldResourceMemo, memo_for
+from tests.test_stage2_survey import _SurveyGridWorld
+
+
+class _BatchSurveyWorld(_SurveyGridWorld):
+    def get_blocks_batch(self, positions, **kwargs):
+        return {p: self.get_block(p) for p in positions if p not in self.unloaded}
+
+    unloaded = frozenset()
+
+
+class SurveyAndScoutBiomeTests(unittest.TestCase):
+    def setUp(self):
+        reset_world_memo()
+        self.addCleanup(reset_world_memo)
+
+    def test_scout_uses_badlands_ground(self):
+        for ground in ("terracotta", "orange_terracotta", "red_sand"):
+            with self.subTest(ground=ground):
+                world = _SurveyGridWorld(pos=(0.5, 102, 0.5), blocks={(0, 101, 0): ground, (12, 101, 0): ground})
+                ex, state = world.session()
+                drive(ScoutIsland(), ex, state)
+                self.assertEqual(world.move_calls, [[12.5, 102, 0.5]])
+
+    def test_scout_checks_headroom_before_using_highland_descent(self):
+        world = _SurveyGridWorld(pos=(0.5, 102, 0.5), blocks={
+            (0, 101, 0): "terracotta",
+            (3, 98, 0): "obsidian",
+            (18, 83, 0): "orange_terracotta", (18, 85, 0): "polished_andesite",
+            (10, 83, 0): "red_sand",
+        })
+        ex, state = world.session()
+        events = []
+        ex.on_reach_fallback = events.append
+        # The current navigator can step onto the observed terrace, but must not jump the rest of the cliff.
+        with self.assertRaises(EnvBlocked):
+            drive(ScoutIsland(), ex, state)
+        self.assertEqual(world.move_calls, [[3.5, 99, 0.5]])
+        self.assertEqual({tuple(event["target"]) for event in events}, {(10.5, 84, 0.5)})
+
+    def test_scout_prefers_regular_height_window_over_descent(self):
+        world = _SurveyGridWorld(pos=(0.5, 102, 0.5), blocks={
+            (0, 101, 0): "terracotta", (8, 98, 0): "terracotta", (18, 83, 0): "red_sand",
+        })
+        ex, state = world.session()
+        drive(ScoutIsland(), ex, state)
+        self.assertEqual(world.move_calls, [[8.5, 99, 0.5]])
+
+    def test_survey_finds_canyon_landing_and_removes_stale_edge(self):
+        world = _BatchSurveyWorld(pos=(0.5, 102, 0.5), blocks={
+            (0, 101, 0): "terracotta", (8, 84, 0): "red_sand",
+        })
+        ex, state = world.session()
+        memo = memo_for(state)
+        memo.record_void_edge((8, 0))
+        self.assertEqual(_pick_sector_waypoint(ex, state, (0.5, 102, 0.5), "overworld", 0, 4, 8), [8.5, 85, 0.5])
+        self.assertEqual(memo.void_edges(), [])
+
+    def test_survey_does_not_record_void_above_deep_terrain_or_unknown(self):
+        for bottom in ("terracotta", "water", None):
+            with self.subTest(bottom=bottom):
+                blocks = {(0, 101, 0): "terracotta"}
+                if bottom is not None:
+                    blocks[4, 78, 0] = bottom
+                world = _BatchSurveyWorld(pos=(0.5, 102, 0.5), blocks=blocks)
+                if bottom is None:
+                    world.unloaded = {(4, 78, 0)}
+                ex, state = world.session()
+                self.assertIsNone(_pick_sector_waypoint(ex, state, (0.5, 102, 0.5), "overworld", 0, 4, 4))
+                self.assertEqual(memo_for(state).void_edges(), [])
+
+    def test_survey_records_void_only_when_depth_samples_are_known_air(self):
+        world = _BatchSurveyWorld(blocks={(0, 63, 0): "terracotta", (4, 48, 0): "void_air"})
+        world.unloaded = {(4, 40, 0)}
+        ex, state = world.session()
+        self.assertIsNone(_pick_sector_waypoint(ex, state, (0.5, 64, 0.5), "overworld", 0, 4, 4))
+        memo = memo_for(state)
+        self.assertEqual(memo.void_edges(), [(4, 0)])
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "memo.json"
+            memo.save_checkpoint(path)
+            restored = WorldResourceMemo()
+            self.assertTrue(restored.load_checkpoint(path))
+        restored.prune_void_edges_near((0, 0))
+        self.assertTrue(restored.is_near_void_edge((0, 0), margin=8.0))
+
+    def test_scout_clears_loaded_edges_from_confirmed_ground_and_keeps_other_edges(self):
+        old = WorldResourceMemo()
+        world = _SurveyGridWorld(pos=(0.5, 102, 0.5), blocks={
+            (0, 101, 0): "polished_andesite", (14, 101, 0): "orange_terracotta",
+        })
+        ex, state = world.session()
+        memo = memo_for(state)
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "memo.json"
+            path.write_text(json.dumps({
+                "schema_version": 1, "landmark_version": 0,
+                "stations": {}, "landmarks": {}, "portals": {}, "resources": [],
+                "void_edges": {"overworld": [[0, 1], [12, 0], [32, 0]], "the_nether": [[12, 0]]},
+            }), encoding="utf-8")
+            self.assertTrue(memo.load_checkpoint(path))
+            self.assertTrue(memo.is_near_void_edge((14, 0), margin=8.0))
+            drive(ScoutIsland(), ex, state)
+            self.assertEqual(world.move_calls, [[14.5, 102, 0.5]])
+            self.assertFalse(memo.is_near_void_edge((14, 0), margin=8.0))
+            memo.save_checkpoint(path)
+            self.assertTrue(old.load_checkpoint(path))
+        self.assertEqual(old.void_edges(), [(32, 0)])
+        self.assertEqual(old.void_edges(dimension="the_nether"), [(12, 0)])
+        old.prune_void_edges_near((34, 0))
+        self.assertEqual(old.void_edges(), [])
