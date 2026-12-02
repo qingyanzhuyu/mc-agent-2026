@@ -81,6 +81,70 @@ class DeclutterTests(unittest.TestCase):
         self.assertFalse(DropJunk().can_start(state))
 
 
+class PickupBackoffTests(unittest.TestCase):
+    def setUp(self):
+        self.world = BagWorld([("diorite", 64), *(("stone", 64),) * 35])
+        self.ex, self.state = self.world.session()
+        self.full_bag = deepcopy(self.world.stacks)
+        self.now = 100.0
+        clock = patch("mcagent.skills.declutter.monotonic", side_effect=lambda: self.now)
+        clock.start()
+        self.addCleanup(clock.stop)
+        drive(DropJunk(), self.ex, self.state)
+        self.assertEqual(self.state.inventory["empty_slots"], 1)
+        self.now += 2
+
+    def refill(self, *junk):
+        self.world.stacks = deepcopy(self.full_bag)
+        for stack, item in zip(self.world.stacks, junk):
+            stack["name"] = item
+        self.state.set_inventory(self.world.inventory())
+
+    def test_pickup_blocks_rule_dispatch_until_moved_three_blocks(self):
+        self.refill()
+        planner = RulePlanner(min_verified="offline")
+        self.assertTrue(DropJunk.blocked(self.state))
+        decision = planner.choose_proactive_survival(self.state)
+        self.assertNotEqual(getattr(decision.skill if decision else None, "name", None), "drop_junk")
+
+        self.world.st["pos"] = [1.1, 64, 0.5]
+        self.state.set_status(self.world.status())
+        self.assertTrue(DropJunk.blocked(self.state), "crossing one cell is not a 3m move")
+        self.world.st["pos"] = [4.0, 64, 0.5]
+        self.state.set_status(self.world.status())
+        decision = planner.choose_proactive_survival(self.state)
+        self.assertEqual(decision.skill.name, "drop_junk")
+        drive(decision.skill, self.ex, self.state)
+        self.assertEqual(self.ex.acts, ["drop", "drop"])
+
+    def test_new_junk_can_be_dropped_but_mixed_pickup_still_blocks(self):
+        self.refill("diorite", "granite")
+        self.assertTrue(DropJunk.blocked(self.state))
+        self.refill("granite")
+        self.assertFalse(DropJunk.blocked(self.state))
+        drive(DropJunk(), self.ex, self.state)
+        self.assertEqual([args["item"] for op, args in self.world.calls if op == "drop"],
+                         ["diorite", "granite"])
+
+    def test_pending_skill_rechecks_live_bag_and_cooldown_expires(self):
+        self.refill("granite")
+        skill = DropJunk()
+        self.assertTrue(skill.can_start(self.state))
+        self.world.stacks[0]["name"] = "diorite"  # Pickup after selection, before dispatch.
+        drive(skill, self.ex, self.state)
+        self.assertEqual(self.ex.acts, ["drop"])
+        self.assertTrue(DropJunk.blocked(self.state))
+        self.now = 125.0
+        self.assertFalse(DropJunk.blocked(self.state))
+
+    def test_returning_to_same_dimension_does_not_restore_pickup_backoff(self):
+        self.refill()
+        self.assertTrue(DropJunk.blocked(self.state))
+        self.state.set_status({**self.world.status(), "dimension": "the_nether"})
+        self.state.set_status({**self.world.status(), "dimension": "overworld"})
+        self.assertFalse(DropJunk.blocked(self.state))
+
+
 class DepositFuseTests(unittest.TestCase):
     def test_full_bag_after_two_no_stand_failures_drops_locally_until_geometry_changes(self):
         chest = (6, 64, 0)

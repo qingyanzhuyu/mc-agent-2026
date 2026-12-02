@@ -2,14 +2,19 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from typing import TYPE_CHECKING
+from math import dist
+from time import monotonic
+from typing import NamedTuple, TYPE_CHECKING
+from weakref import WeakKeyDictionary
 
+from ..cardhit import card_hit
 from ..runtime import Replan
 from .base import Skill, rec
 from .camp_plan import empty_slot_count
 from .items import bare
 from .observations import refresh_inventory
 from .registry import register
+from .sightline import Cell, Point3, block_cell, feet_pos
 
 if TYPE_CHECKING:
     from ..loop.reserve import ReservationBook
@@ -37,6 +42,52 @@ _BRIDGE_STONE = ("cobblestone", "cobbled_deepslate")
 _PLAIN_FIELDS = frozenset({"name", "count", "slot"})
 PRESSURE_SLOTS = 2
 _TARGET_SLOTS = 4
+_PICKUP_BACKOFF_S = 25.0
+_PICKUP_BACKOFF_RADIUS = 3.0
+
+
+class _RecentDrop(NamedTuple):
+    until: float
+    pos: Point3
+    items: set[str]
+
+
+_WorldScope = tuple[str, int, int]
+_RECENT_DROPS: WeakKeyDictionary[State, dict[tuple[_WorldScope, Cell], _RecentDrop]] = WeakKeyDictionary()
+
+
+def _observed_pos(state: State) -> Point3 | None:
+    try:
+        return feet_pos(state.st)
+    except Replan:
+        return None
+
+
+def _remember_drop(state: State, scope: _WorldScope, pos: Point3, item: str) -> None:
+    sites = _RECENT_DROPS.setdefault(state, {})
+    site = (scope, block_cell(pos))
+    now = monotonic()
+    recent = sites.get(site)
+    items = recent.items if recent is not None and now < recent.until else set()
+    items.add(item)
+    sites[site] = _RecentDrop(now + _PICKUP_BACKOFF_S, pos, items)
+
+
+def _pickup_backoff(state: State, plan: list[tuple[str, int]]) -> str:
+    sites = _RECENT_DROPS.get(state)
+    if not sites or (pos := _observed_pos(state)) is None:
+        return ""
+    scope, now = state.world_scope(), monotonic()
+    picked_back_up = False
+    for site, recent in list(sites.items()):
+        if site[0] != scope or now >= recent.until or dist(pos, recent.pos) >= _PICKUP_BACKOFF_RADIUS:
+            del sites[site]
+        elif not picked_back_up and any(item in recent.items for item, _ in plan):
+            picked_back_up = True
+    if picked_back_up:
+        card_hit("C-402", "近站位满包且疑似吸回刚丢的杂物，暂缓再次清包")
+        return "疑似在原地吸回刚丢的杂物，暂缓重复清包"
+    return ""
 
 
 def select_junk(state: State, reservations: ReservationBook | None = None) -> list[tuple[str, int]]:
@@ -89,9 +140,10 @@ class DropJunk(Skill):
         slots = empty_slot_count(state)
         if slots is None or slots > PRESSURE_SLOTS:
             return "背包未确认将满"
-        if not select_junk(state):
+        plan = select_junk(state)
+        if not plan:
             return "没有可安全丢弃的杂物"
-        return ""
+        return _pickup_backoff(state, plan)
 
     def run(self, ex: Executor, state: State):
         scope, epoch = state.world_scope(), ex._preempt_epoch
@@ -103,13 +155,18 @@ class DropJunk(Skill):
         while slots is not None and slots < _TARGET_SLOTS:
             if state.world_scope() != scope or ex._preempt_epoch != epoch:
                 raise Replan("就地清包被安全状态或世界变更中断")
-            candidate = next((row for row in select_junk(state) if row[0] not in attempted), None)
-            if candidate is None:
+            plan = [row for row in select_junk(state) if row[0] not in attempted]
+            if not plan or _pickup_backoff(state, plan):
                 return
-            item, count = candidate
+            item, count = plan[0]
             attempted.add(item)
             before = state.count(item)
+            pos = _observed_pos(state)
             receipt = ex.drop(item, count)
+            # A confirmed action can outlive this generator if Safety aborts at the yield.
+            if (pos is not None and not receipt.get("interrupted_by")
+                    and state.world_scope() == scope and ex._preempt_epoch == epoch):
+                _remember_drop(state, scope, pos, item)
             yield rec("drop", receipt, item=item, count=count)
             if receipt.get("interrupted_by") or state.world_scope() != scope or ex._preempt_epoch != epoch:
                 raise Replan("就地清包被安全状态或世界变更中断")
