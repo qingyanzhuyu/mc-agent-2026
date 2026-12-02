@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import unittest
+from unittest.mock import call, patch
 
 from mcagent.client import ApiError
 from mcagent.runtime import Replan
@@ -231,6 +232,108 @@ class WindowScriptsTests(unittest.TestCase):
         drive(run_fuel(), ex2)
         self.assertEqual((got["count"], got["inventory_full"]), (2, True))
         world2.assert_exhausted()
+
+    def test_furnace_output_confirms_delayed_inventory_without_repeating_take(self):
+        empty_output = window(output=[])
+        for receipt, stale in (
+            (empty_output, 1),
+            ({"done": [{"op": "take", "from": "output", "took": {"iron_ingot": 1}}],
+              "window": window("blast_furnace", output=[])}, 2),
+        ):
+            with self.subTest(receipt=receipt):
+                world = ScriptedWorld(items={"iron_ingot": 2})
+                ex, state = world.session()
+                before = window(output=[{"name": "iron_ingot", "count": 1}])
+                after = {"items": [{"name": "iron_ingot", "count": 3}]}
+                world.queue("inventory", *([state.inventory] * stale), after)
+                world.queue("window_act", receipt)
+                result = {}
+
+                def collect():
+                    result.update((yield from collect_furnace(
+                        ex, state, TARGET, item="iron_ingot", view=before, inspect_after=False,
+                    )))
+
+                with patch("mcagent.skills.windows.sleep") as wait:
+                    drive(collect(), ex)
+                self.assertEqual(wait.call_args_list, [call(0.15), call(0.25)][:stale])
+                self.assertEqual((result["count"], state.count("iron_ingot")), (1, 3))
+                self.assertEqual(ex.acts, ["window/act"])
+                world.assert_exhausted()
+
+    def test_furnace_output_reconciliation_requires_inventory_delta(self):
+        world = ScriptedWorld(items={"iron_ingot": 2})
+        ex, state = world.session()
+        before = window(output=[{"name": "iron_ingot", "count": 1}])
+        world.queue("window_act", window(output=[]))
+        world.queue("inventory", state.inventory, state.inventory, state.inventory)
+        with patch("mcagent.skills.windows.sleep") as wait:
+            with self.assertRaisesRegex(Replan, "背包铁锭未确认增加 1 个"):
+                drive(collect_furnace(ex, state, TARGET, item="iron_ingot", view=before), ex)
+        self.assertEqual(wait.call_args_list, [call(0.15), call(0.25)])
+        self.assertEqual(ex.acts, ["window/act"])
+        world.assert_exhausted()
+
+    def test_furnace_output_does_not_reread_incomplete_or_interrupted_receipts(self):
+        empty_output = window(output=[])
+        before = window(output=[{"name": "iron_ingot", "count": 2}])
+        step = {"op": "take", "from": "output", "took": {"iron_ingot": 2}}
+        for receipt in (
+            window(),
+            before,
+            window("stonecutter", output=[]),
+            {"window": empty_output},
+            {"window": empty_output, "done": [{**step, "took": {"iron_ingot": 1}}]},
+            {"window": empty_output, "done": [{**step, "inventory_full": True}]},
+            {**empty_output, "inventory_full": True},
+            {**empty_output, "interrupted_by": "stop"},
+            {**empty_output, "dimension_changed": {"from": "overworld", "to": "the_nether"}},
+            ApiError("inventory_full", "output requires full stack"),
+        ):
+            with self.subTest(receipt=receipt):
+                world = ScriptedWorld()
+                ex, state = world.session()
+                world.queue("window_act", receipt)
+                world.queue("inventory", state.inventory)
+                with patch("mcagent.skills.windows.sleep") as wait:
+                    with self.assertRaises(Replan):
+                        drive(collect_furnace(ex, state, TARGET, item="iron_ingot", view=before), ex)
+                wait.assert_not_called()
+                self.assertEqual(ex.acts, ["window/act"])
+                world.assert_exhausted()
+
+    def test_furnace_output_does_not_credit_inventory_across_safety_or_session_changes(self):
+        for change in ("dimension", "death", "preemption", "token", "disconnect"):
+            with self.subTest(change=change):
+                world = ScriptedWorld()
+                world.st["dimension"] = "overworld"
+                world.token = "before"
+                ex, state = world.session()
+                before = window(output=[{"name": "iron_ingot", "count": 1}])
+
+                def inventory_after_change(world, **request):
+                    if change == "dimension":
+                        # Simulate a switch the background observer has not seen yet.
+                        world.st["dimension"] = "the_nether"
+                    elif change == "death":
+                        world.st["last_death"] = {"t": 1}
+                    elif change == "preemption":
+                        ex.emergency("test")
+                    elif change == "token":
+                        world.token = "after"
+                    else:
+                        world.queue("events", {"events": [{"type": "disconnected", "seq": 1}], "last_seq": 1})
+                        state.drain(world)
+                    return {"items": [{"name": "iron_ingot", "count": 1}]}
+
+                world.queue("window_act", window(output=[]))
+                world.queue("inventory", state.inventory, inventory_after_change)
+                with patch("mcagent.skills.windows.sleep") as wait:
+                    with self.assertRaisesRegex(Replan, "背包铁锭未确认增加 1 个"):
+                        drive(collect_furnace(ex, state, TARGET, item="iron_ingot", view=before), ex)
+                wait.assert_called_once_with(0.15)
+                self.assertEqual(ex.acts, ["window/act"])
+                world.assert_exhausted()
 
 
 class MineStepTests(unittest.TestCase):

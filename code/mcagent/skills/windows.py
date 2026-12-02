@@ -3,6 +3,10 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Generator, Sequence
+from time import sleep
+
+from mcagent.cardhit import card_hit
+
 from ..client import ApiError
 from ..runtime import Executor, Replan, State
 from .base import failure, rec
@@ -192,12 +196,43 @@ def _put(ex: Executor, state: State, target: dict, op: dict) -> Generator[dict, 
     return receipt
 
 
+def _committed_furnace_output(receipt: dict, item: str, count: int) -> bool:
+    if receipt.get("interrupted_by") or receipt.get("dimension_changed") or receipt.get("failed_op") is not None:
+        return False
+    view = receipt["window"] if isinstance(receipt.get("window"), dict) else receipt
+    if bare(view.get("window")) not in ("furnace", "blast_furnace", "smoker"):
+        return False
+    sections = view.get("sections")
+    if not isinstance(sections, dict) or sections.get("output") != []:
+        return False
+    # §4.9 output is taken as a whole stack. The local bridge returns only the resulting view.
+    if "done" not in receipt:
+        return view is receipt
+    done = receipt["done"]
+    if not isinstance(done, list) or len(done) != 1 or not isinstance(step := done[0], dict):
+        return False
+    took = step.get("took")
+    if step.get("op") != "take" or step.get("from") != "output" or not isinstance(took, dict) or len(took) != 1:
+        return False
+    (name, amount), = took.items()
+    return bare(name) == item and type(amount) is int and amount >= count
+
+
+def _output_take_scope(ex: Executor, state: State) -> tuple | None:
+    status = state.st
+    if status.get("alive") is False or status.get("ready") is False:
+        return None
+    # The existing runtime session counter also observes disconnects with an unchanged token.
+    return (state.world_scope(), state._in_wall_session, getattr(ex.client, "token", None), ex._preempt_epoch)
+
+
 def _take(
     ex: Executor, state: State, target: dict, section: str, item: str, count: int, *,
     failure_message: str | None = None, allow_partial_on_full: bool = False,
 ) -> Generator[dict, None, tuple[dict, int, bool]]:
     state.refresh_inventory(ex.client)
     before = state.count(item)
+    scope = _output_take_scope(ex, state) if section == "output" else None
     try:
         receipt = yield from apply_window_ops(ex, state, target, [
             {"op": "take", "from": section, "item": item, "count": count},
@@ -217,6 +252,24 @@ def _take(
         return receipt, gained, inv_full
     if allow_partial_on_full and gained > 0 and inv_full:
         return receipt, gained, True
+    if (scope is not None and not inv_full and _committed_furnace_output(receipt, item, count)
+            and _output_take_scope(ex, state) == scope):
+        for delay in (0.15, 0.25):
+            sleep(delay)
+            if _output_take_scope(ex, state) != scope:
+                break
+            state.invalidate_inventory()
+            state.refresh_inventory(ex.client)
+            if _output_take_scope(ex, state) != scope:
+                break
+            gained = state.count(item) - before
+            if gained >= count:
+                # Fence a late positive against a transition not yet seen by the observer.
+                state.refresh_status(ex.client, max_age_s=0)
+                if _output_take_scope(ex, state) == scope:
+                    card_hit("C-238", "熔炉取物后补读背包确认迟到产物，未重发取物")
+                    return receipt, gained, False
+                break
     raise Replan(failure_message or f"窗口取出后背包未确认收到 {count} 个 {item}")
 
 
