@@ -1198,7 +1198,7 @@ class StarterFieldToolUpgradeTests(unittest.TestCase):
         self.assertEqual(state.count("stone_axe"), 1)
         self.assertEqual(skill.verify_done(state, {"oak_log": 1}), "")
 
-    def test_gather_wood_skips_axe_preparation_during_table_window_backoff(self):
+    def test_gather_wood_skips_axe_preparation_when_timed_out_craft_has_spent_materials(self):
         for night in (False, True):
             with self.subTest(night=night):
                 log, table = (62, 64, 10), (65, 64, 10)
@@ -1208,9 +1208,14 @@ class StarterFieldToolUpgradeTests(unittest.TestCase):
                 )
                 world.st.update(on_ground=True, is_day=not night, time_of_day=15000 if night else 6000)
                 ex, state = world.session()
-                with patch.object(world, "craft", side_effect=ApiError("window_timeout", "windowOpen")) as craft:
+
+                def spend_stick_and_timeout(*args, **kwargs):
+                    world.items["stick"] -= 1
+                    raise ApiError("window_timeout", "windowOpen")
+
+                with patch.object(world, "craft", side_effect=spend_stick_and_timeout) as craft:
                     with patch("mcagent.skills.recipes.time.sleep"):
-                        with self.assertRaisesRegex(Replan, "未观测到扣料或产出"):
+                        with self.assertRaisesRegex(Replan, "材料减少"):
                             drive(craft_recipe(ex, state, "stone_pickaxe", table_pos=table), ex)
                     del world.blocks[table]
                     world.items["stick"] = 0  # 无棍、有原木和随身台；正常应先备料再放台。
@@ -1253,7 +1258,8 @@ class StarterFieldToolUpgradeTests(unittest.TestCase):
                 self.assertIn(table, memo_for(state).stations("crafting_table"))
                 self.assertEqual((state.count("oak_log"), state.count("stick"), state.count("stone_axe")), (1, 4, 0))
                 self.assertEqual(skill.verify_done(state, {"oak_log": 1}), "")
-                self.assertIn("3×3", craft_window_backoff_reason(state, "stone_axe"))
+                self.assertTrue(memo_for(state).is_blocked(table, category="station"))
+                self.assertEqual(craft_window_backoff_reason(state, "stone_axe"), "")
 
     def test_gather_wood_does_not_swallow_safety_preemption_with_timeout_cause(self):
         world = _StarterFieldWorld(

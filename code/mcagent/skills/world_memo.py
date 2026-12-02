@@ -584,14 +584,15 @@ class WorldResourceMemo:
     def mark_depleted(self, pos: Any, *, dimension: str = "overworld", category: Optional[str] = None) -> ResourceEntry:
         return self._update_status(pos, "depleted", dimension=dimension, category=category, count_attempt=False)
 
-    def is_blocked(self, pos: Any, *, dimension: str = "overworld", category: Optional[str] = None, unreachable_cooldown_s: Optional[float] = None) -> bool:
-        """判断目标格在给定维度下是否受限（`protected`/`depleted` 永久受限，`unreachable` 冷却内受限）。"""
+    def is_blocked(self, pos: Any, *, dimension: str = "overworld", category: Optional[str] = None, unreachable_cooldown_s: Optional[float] = None, error_code: Optional[str] = None) -> bool:
+        """判断目标格是否受限，可限定为指定失败原因。"""
         dim, cell, cd = _norm_dim(dimension), block_cell(pos), self._cooldown(unreachable_cooldown_s)
         with self._lock:
             now = float(self._clock())
             entries = ([e for k, e in self._entries.items() if k[0] == dim and k[2] == cell] if category is None
                        else [e for k in ((dim, category, cell), (dim, _FALLBACK_CAT, cell)) if (e := self._entries.get(k)) is not None])
-            return any(self._is_entry_blocked(e, now, cd) for e in entries)
+            return any((error_code is None or e.error_code == error_code) and self._is_entry_blocked(e, now, cd)
+                       for e in entries)
 
     def query(self, category: str, *, dimension: str = "overworld", origin: Any = None, include_unreachable: bool = False, unreachable_cooldown_s: Optional[float] = None) -> list[ResourceEntry]:
         """查询指定维度与类别的可选候选（剔除 `protected`/`depleted` 与未过冷却的 `unreachable`）。"""

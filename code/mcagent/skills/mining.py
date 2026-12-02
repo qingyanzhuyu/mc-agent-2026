@@ -14,7 +14,7 @@ from ..client import ApiError
 from ..runtime import Executor, Replan, State
 from .base import failure, rec
 from .items import AIR, NAV_FAIL_CODES, PICKAXE_ORDER, STONE_OR_BETTER_PICKS, bare, block_name
-from .recipes import RECIPES, _ingredient_items, craft_recipe, craft_window_backoff_reason
+from .recipes import RECIPES, _ingredient_items, craft_recipe, craft_table_cooling, craft_window_backoff_reason
 from .sightline import DIG_EYE_REACH, EYE_HEIGHT_STANDING, STATION_EYE_REACH, block_cell, can_reach_block, eye_to_block_dist
 from .voxel_cache import Cell, client_get_blocks_batch, get_cached_blocks, has_batch_get_blocks, track_local_mutation
 
@@ -236,13 +236,18 @@ def try_craft_spare_stone_pick(
     if st is None:
         return False
     table = None
+    cooled_table = False
     nearby = ex.client.find_blocks(types=[_TABLE], radius=math.ceil(STATION_EYE_REACH + EYE_HEIGHT_STANDING), limit=8)
     for row in sorted(nearby.get("blocks") or (), key=lambda row: eye_to_block_dist(st, row["pos"])):
         cell = block_cell(row["pos"])
         if table_at(st, cell):
+            if craft_table_cooling(state, cell):
+                cooled_table = True
+                card_hit("C-307", "补石镐跳过仍在冷却的工作台")
+                continue
             table = cell
             break
-    if surface_spare and (table is None or is_underground_in_mine(ex, state)):
+    if surface_spare and ((table is None and not cooled_table) or is_underground_in_mine(ex, state)):
         return False
 
     make_table = table is None and state.count(_TABLE) == 0
@@ -301,6 +306,8 @@ def try_craft_spare_stone_pick(
             yield rec("place", receipt, item=_TABLE, pos=list(spot))
             if work_stance() is None or bare(get_cached_blocks(ex, [spot], force=True)[spot].get("name")) != _TABLE:
                 return False
+            if surface_spare:
+                card_hit("C-307", "地表补备用石镐改用就地放置的工作台")
             table = spot
             placed = True
             record_placed_station(state, _TABLE, spot, dimension=dim, scope="field")

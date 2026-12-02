@@ -6,8 +6,9 @@ from collections import deque
 from unittest.mock import patch
 
 from mcagent.client import ApiError
-from mcagent.loop.starter_skills import CraftGear, _craft_with_space, reset_world_memo
+from mcagent.loop.starter_skills import KNOWN_TABLES, CraftGear, _craft_with_space, reset_world_memo
 from mcagent.runtime import EnvBlocked, Replan
+from mcagent.skills.mining import try_craft_spare_stone_pick
 from mcagent.skills.recipes import craft_recipe
 from mcagent.skills.survival_farm import PlantSeed
 from mcagent.skills.testing import GridWorld, drive
@@ -348,7 +349,7 @@ class CraftWindowTimeoutTests(unittest.TestCase):
                          ["oak_planks", "wooden_pickaxe", "oak_planks"])
         self.assertEqual((state.count("wooden_pickaxe"), state.count("oak_log")), (1, 1))
 
-    def test_both_goals_wait_for_the_failed_window_before_the_next_dispatch(self):
+    def test_both_goals_wait_for_the_failed_window_when_the_station_is_unknown(self):
         for failed_item, items in (
             ("oak_planks", {"oak_log": 3}),
             ("wooden_hoe", {"oak_planks": 5, "stick": 4}),
@@ -368,7 +369,7 @@ class CraftWindowTimeoutTests(unittest.TestCase):
                     self.assertTrue(pickaxe.can_start(state))
                     self.assertTrue(plant.can_start(state))
                     with self.assertRaisesRegex(Replan, "未观测到扣料或产出"):
-                        flow = (_craft_with_space(ex, state, failed_item, table_pos=[2, 64, 0])
+                        flow = (_craft_with_space(ex, state, failed_item)
                                 if failed_item == "wooden_hoe" else craft_recipe(ex, state, failed_item))
                         drive(flow, ex)
                     self.assertFalse(pickaxe.can_start(state))
@@ -383,6 +384,99 @@ class CraftWindowTimeoutTests(unittest.TestCase):
                         drive(pickaxe, ex, state)
                         self.assertEqual(state.count("wooden_pickaxe"), 1)
                 self.assertEqual(ex.acts, ["craft"] * (2 if failed_item == "wooden_hoe" else 1))
+
+    def test_known_table_timeout_cools_only_that_station_and_craft_gear_places_replacement(self):
+        old = (2, 64, 0)
+        new = (1, 64, 0)
+        for starter in (True, False):
+            for carried in (True, False):
+                with self.subTest(starter=starter, carried=carried):
+                    item = "stone_pickaxe"
+                    supply = {"crafting_table": 1} if carried else {"oak_planks": 4}
+                    make_table = [] if carried else [
+                        ({"gained": 1}, {"oak_planks": -4, "crafting_table": 1}),
+                    ]
+                    world = CraftWorld(
+                        items={"stick": 2, "cobblestone": 3, **supply},
+                        tables=[old],
+                        crafts=[
+                            (ApiError("window_timeout", "windowOpen"), {}),
+                            *make_table,
+                            ({"gained": 1}, {item: 1, "cobblestone": -3, "stick": -2}),
+                        ],
+                    )
+                    world.blocks.update({(0, 63, 0): "grass_block", (1, 63, 0): "grass_block"})
+                    ex, state = world.session()
+                    memo = memo_for(state)
+                    memo.mark_reachable(old, category="station", block="crafting_table")
+                    KNOWN_TABLES[:] = [old]
+                    with patch("time.sleep"):
+                        with self.assertRaisesRegex(Replan, "window_timeout.*未观测到扣料或产出"):
+                            flow = CraftGear(item=item) if starter else craft_recipe(ex, state, item)
+                            drive(flow, ex, state)
+                    self.assertEqual(ex.acts, ["craft"])
+                    self.assertTrue(memo.is_blocked(old, category="station"))
+                    self.assertNotIn(old, KNOWN_TABLES)
+                    self.assertFalse(memo.is_blocked(old, dimension="the_nether", category="station"))
+                    for table_pos in (old, None):
+                        with self.assertRaises(EnvBlocked):
+                            drive(craft_recipe(ex, state, item, table_pos=table_pos), ex)
+                    self.assertEqual(ex.acts, ["craft"])
+
+                    gear = CraftGear(item=item)
+                    self.assertTrue(gear.can_start(state))
+                    steps = drive(gear, ex, state)
+                    self.assertEqual([step["op"] for step in steps], ["place", "craft"] if carried else
+                                     ["craft", "place", "craft"])
+                    self.assertEqual(steps[-2]["pos"], list(new))
+                    self.assertEqual(world.blocks[old], "crafting_table")
+                    self.assertTrue(memo.is_blocked(old, category="station"))
+                    self.assertEqual(state.count(item), 1)
+
+    def test_known_table_with_inventory_changes_is_not_cooled(self):
+        table = (2, 64, 0)
+        for gained in (0, 1):
+            with self.subTest(gained=gained):
+                world = CraftWorld(
+                    items={"cobblestone": 6, "stick": 4},
+                    tables=[table],
+                    crafts=[(ApiError("window_timeout", self._SLOT_TIMEOUT),
+                             {"stone_pickaxe": gained, "cobblestone": -3, "stick": -2})],
+                )
+                ex, state = world.session()
+                with patch("time.sleep"):
+                    if gained:
+                        drive(craft_recipe(ex, state, "stone_pickaxe"), ex)
+                        self.assertEqual(state.count("stone_pickaxe"), 1)
+                    else:
+                        with self.assertRaisesRegex(Replan, "材料减少"):
+                            drive(craft_recipe(ex, state, "stone_pickaxe"), ex)
+                        with self.assertRaisesRegex(Replan, "退避"):
+                            drive(craft_recipe(ex, state, "stone_pickaxe"), ex)
+                self.assertEqual(ex.acts, ["craft"])
+                self.assertFalse(memo_for(state).is_blocked(table, category="station"))
+
+    def test_smelt_iron_spare_pick_places_a_table_after_station_timeout(self):
+        old = (2, 64, 0)
+        world = CraftWorld(
+            items={"stone_pickaxe": 1, "cobblestone": 3, "stick": 2, "crafting_table": 1},
+            tables=[old],
+            crafts=[
+                (ApiError("window_timeout", "windowOpen"), {}),
+                ({"gained": 1}, {"stone_pickaxe": 1, "cobblestone": -3, "stick": -2}),
+            ],
+        )
+        world.blocks.update({(0, 63, 0): "grass_block", (1, 63, 0): "grass_block"})
+        ex, state = world.session()
+        with patch("time.sleep"), self.assertRaisesRegex(Replan, "window_timeout"):
+            drive(try_craft_spare_stone_pick(ex, state, surface_spare=True), ex)
+        self.assertEqual(ex.acts, ["craft"])
+        self.assertTrue(memo_for(state).is_blocked(old, category="station"))
+
+        steps = drive(try_craft_spare_stone_pick(ex, state, surface_spare=True), ex)
+        self.assertEqual([step["op"] for step in steps], ["place", "craft"])
+        self.assertEqual(steps[0]["pos"], [1, 64, 0])
+        self.assertEqual(state.count("stone_pickaxe"), 2)
 
     def test_late_output_recovers_but_spent_material_without_output_never_resends(self):
         for starter in (False, True):

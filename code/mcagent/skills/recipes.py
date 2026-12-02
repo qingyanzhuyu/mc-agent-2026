@@ -13,11 +13,13 @@ from dataclasses import dataclass
 import time
 from weakref import WeakKeyDictionary
 
+from ..cardhit import card_hit
 from ..client import ApiError
 from ..runtime import EnvBlocked, Executor, Replan, State
 from .base import failure, rec
 from .items import bare, block_name
-from .sightline import STATION_EYE_REACH, can_reach_block, eye_to_block_dist
+from .sightline import STATION_EYE_REACH, block_cell, can_reach_block, eye_to_block_dist
+from .world_memo import memo_for
 
 
 @dataclass(frozen=True)
@@ -105,6 +107,7 @@ CRAFT_EMPTY_RETRIES = 2
 _CRAFT_EMPTY_BACKOFF_S = 0.30
 _CRAFT_WINDOW_BACKOFF_S = 30.0
 _CRAFT_WINDOW_DEADLINES: WeakKeyDictionary[State, dict[str, tuple[tuple[str, int, int], float]]] = WeakKeyDictionary()
+KNOWN_TABLES: list[tuple[float, float, float]] = []
 
 
 def _ingredient_items(ingredient: str) -> tuple[str, ...]:
@@ -182,19 +185,32 @@ def _is_craft_window_timeout(exc: Replan) -> bool:
     )
 
 
+def craft_table_cooling(state: State, pos: Sequence[float]) -> bool:
+    return memo_for(state).is_blocked(
+        pos, dimension=state.world_scope()[0], category="station", error_code="window_timeout",
+    )
+
+
 def craft_once(
-    ex: Executor, state: State, item: str, before: int, bag_before: dict[str, int],
+    ex: Executor, state: State, item: str, before: int, bag_before: dict[str, int], *,
+    table_pos: Sequence[int] | None = None,
 ) -> dict:
     """槽位回执超时后只读背包；仅凭库存未变不能证明网关没有提交动作。"""
     scope = state.world_scope()
+    window = _craft_window(item)
+    if window == "2×2":
+        table_pos = None
+    if table_pos is not None and craft_table_cooling(state, table_pos):
+        card_hit("C-307", "拒绝对仍在冷却的指定工作台发合成请求")
+        raise crafting_table_unavailable()
     try:
         return ex.craft(item, 1)
     except Replan as exc:
         if not _is_craft_window_timeout(exc):
             raise
-        window = _craft_window(item)
         deadlines = _CRAFT_WINDOW_DEADLINES.setdefault(state, {})
         deadlines[window] = (scope, time.monotonic() + _CRAFT_WINDOW_BACKOFF_S)
+        spent = False
         for poll in range(7):
             if poll:
                 time.sleep(0.05)
@@ -205,10 +221,21 @@ def craft_once(
             if (gained := state.count(item) - before) > 0:
                 del deadlines[window]
                 return {"crafted": item, "gained": gained, "recovered": True}
-        if any(state.count(name) < qty for name, qty in bag_before.items()):
+            spent = spent or any(state.count(name) < qty for name, qty in bag_before.items())
+        if spent:
             detail = "背包材料减少但成品未确认"
         else:
             detail = "未观测到扣料或产出，但无法确认动作未提交"
+            if table_pos is not None:
+                cell = block_cell(table_pos)
+                memo_for(state).mark_unreachable(
+                    cell, dimension=scope[0], category="station", error_code="window_timeout", block="crafting_table",
+                )
+                if cell in KNOWN_TABLES:
+                    KNOWN_TABLES.remove(cell)
+                # Keep the unconfirmed attempt as a failure; a later dispatch can choose another table.
+                del deadlines[window]
+                card_hit("C-307", "工作台合成超时且无库存变化，仅冷却该台坐标")
         raise CraftWindowFault(f"{exc}；{detail}") from exc
 
 
@@ -271,6 +298,9 @@ def _table_position(ex: Executor, state: State) -> Generator[dict, None, list[in
         if isinstance(block.get("pos"), list) and len(block["pos"]) == 3
     ]
     for pos in sorted(candidates, key=lambda pos: eye_to_block_dist(state.st, pos)):
+        if craft_table_cooling(state, pos):
+            card_hit("C-307", "配方选台跳过仍在冷却的工作台")
+            continue
         if _at_table(ex, state, pos):
             return pos
         if eye_to_block_dist(state.st, pos) <= _TABLE_REACH and not _is_table_block(ex, pos):
@@ -371,7 +401,7 @@ def craft_recipe(
         for retry in range(empty_retries + 1):
             # §4.8 没写 count 的精确单位。统一每次请求 1，再读背包核对一份产出。
             try:
-                receipt = craft_once(ex, state, item, current, bag_before)
+                receipt = craft_once(ex, state, item, current, bag_before, table_pos=table)
             except Replan as exc:
                 code, extra = failure(exc)
                 if code == "inventory_full":

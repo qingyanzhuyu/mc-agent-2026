@@ -44,8 +44,9 @@ from ..skills.ore_ledger import (
 )
 from ..skills.reach import settle_dry_landing
 from ..skills.recipes import (
-    CRAFT_EMPTY_RETRIES, RECIPES, CraftWindowFault, check_craft_window_backoff, craft_bag_counts, craft_once,
-    craft_recipe, craft_window_backoff_reason, has_craft_materials, is_empty_craft_receipt, recheck_empty_craft,
+    CRAFT_EMPTY_RETRIES, KNOWN_TABLES, RECIPES, CraftWindowFault, check_craft_window_backoff, craft_bag_counts,
+    craft_once, craft_recipe, craft_table_cooling, craft_window_backoff_reason, has_craft_materials,
+    is_empty_craft_receipt, recheck_empty_craft,
 )
 from ..skills.registry import register
 from ..skills.shelter_work import MINING_DROPS, mine_in_shelter, require_shelter_worksite, shelter_crafting_table
@@ -96,7 +97,6 @@ _SOFT_LOS_BLOCKS: frozenset[str] = frozenset({
 # 运行期动态记录触发过 protected_region 的点位、已放置工作台与脱困落点（非硬编码坐标，符合 §2B.1）
 PROTECTED_ZONES: list[tuple[float, float]] = []
 VISITED_ANCHORS: list[tuple[float, float]] = []
-KNOWN_TABLES: list[tuple[float, float, float]] = []
 RECENT_RECOVERY_LANDINGS: deque[tuple[float, float, float]] = deque(maxlen=10)
 
 
@@ -795,7 +795,7 @@ def _craft_with_space(
             fields = {"candidate_table": table_pos, "request_feet": feet}
             hurt_at = state.last_hurt_at
         try:
-            result = craft_once(ex, state, item, before, bag_before)
+            result = craft_once(ex, state, item, before, bag_before, table_pos=table_pos)
         except Replan as e:
             code, extra = failure(e)
             if (st is not None and code in ("stalled", "path_not_found") and "抢占" not in str(e)
@@ -948,9 +948,17 @@ def _craft_field_gear_here(
     st, _ = _refresh_stance(ex, state)
     dim = _dim_of(st)
     nearby = ex.client.find_blocks(types=["crafting_table"], radius=5, limit=5) or {}
-    table = next((pos for b in nearby.get("blocks") or ()
-                  if _is_valid_pos3(pos := b.get("pos"))
-                  and can_reach_block(ex, st, pos, reach=STATION_EYE_REACH)), None)
+    table = None
+    for row in nearby.get("blocks") or ():
+        pos = row.get("pos")
+        if not _is_valid_pos3(pos):
+            continue
+        if craft_table_cooling(state, pos):
+            card_hit("C-307", "就地制斧跳过仍在冷却的工作台")
+            continue
+        if can_reach_block(ex, st, pos, reach=STATION_EYE_REACH):
+            table = pos
+            break
     newly_placed = table is None
     if newly_placed:
         if not state.count("crafting_table") and not (
@@ -2835,7 +2843,10 @@ class CraftGear(Skill):
 
         if shelter is not None:
             require_shelter_worksite(ex, state)
-            if not can_afford_gear(state, target, assume_no_table="crafting_table" not in shelter.get("work_stations", {})):
+            known_table = shelter.get("work_stations", {}).get("crafting_table")
+            if not can_afford_gear(
+                state, target, assume_no_table=known_table is None or craft_table_cooling(state, known_table),
+            ):
                 raise Replan(f"避难所内合成 {target} 所需材料不足")
             yield from _prepare_gear_sticks(ex, state, s_need, check_safety=check_local)
             table = yield from shelter_crafting_table(ex, state)
@@ -2854,11 +2865,15 @@ class CraftGear(Skill):
         memo.ingest_find_blocks(nearby_resp, dimension=dim, origin=st, category="station")
         valid_tables: list[dict] = []
         seen_table_cells: set[tuple[int, int, int]] = set()
+        skipped_cooled_table = False
 
         def _add_table_cand(pos_raw, *, from_memo: bool) -> None:
+            nonlocal skipped_cooled_table
             if not _is_valid_pos3(pos_raw) or _is_protected(pos_raw):
                 return
             if memo.is_blocked(pos_raw, dimension=dim, category="station"):
+                if not skipped_cooled_table:
+                    skipped_cooled_table = craft_table_cooling(state, pos_raw)
                 return
             cell = (math.floor(pos_raw[0]), math.floor(pos_raw[1]), math.floor(pos_raw[2]))
             if cell in seen_table_cells:
@@ -2869,7 +2884,7 @@ class CraftGear(Skill):
             valid_tables.append({"name": "crafting_table", "pos": [cell[0], cell[1], cell[2]], "from_memo": from_memo})
 
         for b in (nearby_resp.get("blocks") or []):
-            if isinstance(b.get("pos"), list) and len(b["pos"]) == 3 and not memo.is_blocked(b["pos"], dimension=dim, category="station"):
+            if isinstance(b.get("pos"), list) and len(b["pos"]) == 3:
                 _add_table_cand(b["pos"], from_memo=False)
         if not night_starter:
             for e in memo.query("station", dimension=dim, origin=st):
@@ -3078,9 +3093,9 @@ class CraftGear(Skill):
                     raise Replan("备料期间已离开原工作台会话")
                 if not local_table_ready(tpos):
                     break
-            record_table(tpos)
             yield from _craft_with_space(ex, state, target, table_pos=tpos, check_safety=check_safety,
                                          table_world=table_world)
+            record_table(tpos)
             return
 
         if unconfirmed_tables:
@@ -3127,6 +3142,8 @@ class CraftGear(Skill):
                             ex, state, st, clear_cover=False, preserve_route=True, expected_pos=spot, excluded=excluded,
                         )) is not None):
                     table, newly_placed = yield from place_table(spot)
+                    if skipped_cooled_table:
+                        card_hit("C-307", "基础装备跳过超时旧台，改用已安全就地放置的工作台")
                     yield from craft_at_table(table, newly_placed=newly_placed)
                     return
 
@@ -3215,7 +3232,6 @@ class CraftGear(Skill):
                     _forget_known_table(tpos)
                     memo.mark_unreachable(tpos, dimension=dim, category="station", error_code="unreachable", block="crafting_table")
                     continue
-            record_table(tpos)
             active_table_pos = tpos
             break
 
@@ -3227,12 +3243,15 @@ class CraftGear(Skill):
 
         yield from _prepare_gear_sticks(ex, state, s_need, check_safety=check_safety)
 
-        newly_placed_table = active_table_pos is None
-        if newly_placed_table:
+        reusing_table = active_table_pos is not None
+        newly_placed_table = False
+        if not reusing_table:
             yield from prepare_table()
             active_table_pos, newly_placed_table = yield from place_table(preserve_route=place_after_cutoff)
         yield from _prepare_recipe_planks(ex, state, p_need, target, check_safety=check_safety)
         yield from craft_at_table(active_table_pos, newly_placed=newly_placed_table)
+        if reusing_table:
+            record_table(active_table_pos)
 
     def verify_done(self, state: "State", before_counts: dict[str, int]) -> str:
         if self._mine_exit_recovery:

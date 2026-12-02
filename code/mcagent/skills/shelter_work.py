@@ -309,6 +309,8 @@ def _can_place_station(info, *, can_excavate):
 
 def observe_shelter_stations(ex, state, st, info, kinds):
     """Verify only requested interior stations, never scan beyond the enclosure."""
+    from .recipes import craft_table_cooling
+
     air, _ = _room(info)
     recorded = info.get("work_stations", {})
     faces = {cell for interior in air for cell in _neighbors(interior)} - air
@@ -324,6 +326,9 @@ def observe_shelter_stations(ex, state, st, info, kinds):
         kind = bare(blocks.get(cell, {}).get("name"))
         if (kind in kinds and (kind not in stations or cell == recorded.get(kind))
                 and can_reach_block(ex, st, cell, reach=STATION_EYE_REACH, cache=blocks)):
+            if kind == "crafting_table" and craft_table_cooling(state, cell):
+                card_hit("C-307", "避难所观测跳过仍在冷却的工作台")
+                continue
             stations[kind] = cell
     if stations != recorded:
         info = {**info, "work_stations": stations}
@@ -584,11 +589,17 @@ def _station_slots(stance, reserved):
 
 
 def _local_station(ex, state, kinds, *, idle_furnace=False):
+    from .recipes import craft_table_cooling
+
     st, info = require_shelter_worksite(ex, state)
     air, reserved = _room(info)
     stance = block_cell(info["pos"])
     book = lease_book_for(state)
     stations = info.get("work_stations", {})
+    table = stations.get("crafting_table")
+    if "crafting_table" in kinds and table is not None and craft_table_cooling(state, table):
+        card_hit("C-307", "避难所制装不再复用超时工作台")
+        stations = {kind: pos for kind, pos in stations.items() if kind != "crafting_table"}
     for kind in kinds:
         cell = stations.get(kind)
         if (cell is not None and bare(observe_block(ex, cell, force=True).get("name")) == kind

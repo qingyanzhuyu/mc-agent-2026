@@ -39,7 +39,9 @@ from .nav import overlaps_player_aabb, step_up_1x2
 from .nav_control import available as control_available, control_climb_stair
 from .observations import refresh_inventory as _fresh_inventory
 from .ore_ledger import pickaxe_for_ore, record_ore_observations, required_picks_for_ore
-from .recipes import RECIPES, _ingredient_items, craft_recipe, craft_window_backoff_reason
+from .recipes import (
+    RECIPES, CraftWindowFault, _ingredient_items, craft_recipe, craft_table_cooling, craft_window_backoff_reason,
+)
 from .sightline import DIG_EYE_REACH, STATION_EYE_REACH, block_cell, can_reach_block, eye_to_block_dist
 from .voxel_cache import client_get_blocks_batch, get_block_snapshot, get_cached_blocks, has_batch_get_blocks, voxel_cache_for
 from .world_memo import ALL_LOG_BLOCKS, memo_for
@@ -537,7 +539,7 @@ def _recover_climb_pick(
             yield from _make_matching_planks(ex, state, 3)
         yield from craft_recipe(ex, state, pick, goal_qty=before + 1, table_pos=table, empty_retries=1)
     except Replan as err:
-        if _is_preemption(err) or (failure(err)[0] not in (
+        if _is_preemption(err) or (not isinstance(err, CraftWindowFault) and failure(err)[0] not in (
             "replan", "missing_ingredients", "need_crafting_table", "inventory_full", "no_window", "no_recipe",
         ) and not any(craft_window_backoff_reason(state, item) for item in (pick, "crafting_table"))):
             raise
@@ -1710,6 +1712,9 @@ def _approach_crafting_tables(
     dim = routes.scope[0]
     memo = memo_for(state)
     for table in sorted(candidates, key=lambda p: eye_to_block_dist(st, p)):
+        if craft_table_cooling(state, table):
+            card_hit("C-307", "返表找台跳过仍在冷却的工作台")
+            continue
         if eye_to_block_dist(st, table) > 96.0:
             continue
         pos = list(table)
@@ -1763,6 +1768,10 @@ def _local_crafting_table(
         return None, "当前不是安全干燥的工作站位"
     vc = voxel_cache_for(state)
     tables = [] if skip_scan else sorted(_nearby_exit_tables(ex), key=lambda p: eye_to_block_dist(st, p))
+    available = [pos for pos in tables if not craft_table_cooling(state, pos)]
+    if len(available) != len(tables):
+        card_hit("C-307", "矿道补镐找台跳过仍在冷却的工作台")
+        tables = available
 
     def reachable(pos: Sequence[int]) -> bool:
         return (can_reach_block(ex, st, pos, reach=STATION_EYE_REACH, reject_waterlogged=True)
