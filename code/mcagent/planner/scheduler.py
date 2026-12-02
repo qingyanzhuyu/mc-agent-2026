@@ -1,7 +1,8 @@
 """事件驱动的模型预取槽。只思考，不持有 Client/Executor，不运行游戏动作。
 
 主循环与 CampaignPlanner 在触发换目标时 notify，在技能边界 poll / poll_detailed；
-查询结果永不阻塞等待模型。超时或世代失效的结果自动丢弃，当拍由规则 Objective 先行推进。
+查询结果永不阻塞等待模型。超时当拍走规则兜底；战略层可复核首次轮询时已完成的超期原值。
+世代失效的结果不能复用。
 """
 from __future__ import annotations
 
@@ -45,10 +46,18 @@ class DecisionScheduler:
         self._failures = 0
         self._generation = 0
 
-    def has_pending(self) -> bool:
-        """当前是否有尚未取走或正在后台计算的请求。"""
+    def has_pending(self, *, kind: Optional[str] = None) -> bool:
+        """是否有正在计算或尚未取走的请求，可按类型筛选。"""
         with self._lock:
-            return self._pending is not None
+            return self._pending is not None and (kind is None or self._pending["meta"].get("kind") == kind)
+
+    def update_pending_meta(self, kind: str, **updates: Any) -> bool:
+        """标记指定类型的请求，不改变其截止时间。"""
+        with self._lock:
+            if self._pending is None or self._pending["meta"].get("kind") != kind:
+                return False
+            self._pending["meta"].update(updates)
+            return True
 
     def invalidate(self) -> Optional[dict[str, Any]]:
         """目标/阶段/安全意图变更时丢弃旧计划；不会产生第二个失控工作线程。"""

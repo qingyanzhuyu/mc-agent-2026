@@ -197,15 +197,13 @@ class LandmarkAsyncTests(unittest.TestCase):
         self.assertEqual(decision.objective.goal_id, "follow_ender_eye")
 
     def test_state_changes_still_invalidate_pending_objective_with_landmark_deferred(self) -> None:
-        for reason in ("respawn", "day_night_changed", "safe_mode"):
+        for reason in ("respawn", "safe_mode"):
             with self.subTest(reason=reason):
                 planner, state, rows, release = self._start_pending_objective()
                 memo_for(state).record_landmark("stronghold", state.pos)
                 planner.select(state, [])
                 if reason == "respawn":
                     state._record_death(mono_ts=self.clock())
-                elif reason == "day_night_changed":
-                    state.set_status({**state.st, "is_day": False})
                 else:
                     state.safe_mode_until = time.monotonic() + 60.0
 

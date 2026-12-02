@@ -376,6 +376,7 @@ class StrategyOrchestrator:
         self, *, trigger: str, source: str, obj: Optional[Objective], ms: float,
         prompt_tokens: int = 0, completion_tokens: int = 0, errors: Sequence[str] = (),
         adopted: bool = True, replaced_goal_id: Optional[str] = None,
+        revalidated_for: Sequence[str] = (),
     ) -> None:
         p = self.planner
         if p.on_objective_telemetry is None:
@@ -392,6 +393,7 @@ class StrategyOrchestrator:
             "prompt_tokens": int(prompt_tokens), "completion_tokens": int(completion_tokens), "total_tokens": total_tok,
             "cumulative_prompt_tokens": cum_p, "cumulative_completion_tokens": cum_c, "cumulative_total_tokens": cum_p + cum_c,
             "errors": list(errors), "adopted": bool(adopted), "replaced_goal_id": replaced_goal_id,
+            **({"revalidated_for": list(revalidated_for)} if revalidated_for else {}),
         })
 
     def record_objective_history(self, obj: Objective, *, outcome: str, failure_kind: str, now: float, detail: str = "") -> None:
@@ -650,8 +652,10 @@ class StrategyOrchestrator:
 
         if died_since_last:
             invalidate_pending_async(self, "respawn")
-        elif day_night_flipped:
-            invalidate_pending_async(self, "day_night_changed")
+        elif day_night_flipped and self.scheduler is not None:
+            if not self.scheduler.update_pending_meta("objective", revalidate_day_night=True):
+                # 战术兜底仍不复用跨昼夜的结果。
+                invalidate_pending_async(self, "day_night_changed")
 
         if (urgent := p.rules.choose_urgent_survival_or_safe_mode(state)) is not None:
             if state.in_safe_mode:
@@ -674,6 +678,7 @@ class StrategyOrchestrator:
         # 轮询前记录 pending（含已完成但未取走的结果），让模型目标先用于本拍。
         if landmark is not None and self.scheduler is not None and self.scheduler.has_pending():
             self._deferred_landmark, landmark = landmark, None
+        before_poll = self.current_objective
         fallback_skill_decision = poll_async_scheduler(self, state, now)
         fired_trigger: Optional[str] = None
         if (trig_info := self._detect_trigger(
@@ -685,7 +690,10 @@ class StrategyOrchestrator:
             trigger, old_outcome, f_kind = trig_info
             if landmark is not None:
                 self._deferred_landmark = None
-            if self._switch_objective(
+            # 本拍已按当前昼夜采纳模型目标，不再立即用规则覆盖它。
+            if trigger == "day_night_changed" and self.current_objective is not before_poll:
+                fired_trigger = trigger
+            elif self._switch_objective(
                 state, trigger=trigger, old_outcome=old_outcome, failure_kind=f_kind, now=now,
                 landmark=landmark if trigger == "landmark_opportunity" else None, deferred=was_deferred,
             ):

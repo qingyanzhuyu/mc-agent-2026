@@ -203,7 +203,8 @@ def dispatch_async_objective(
     exclude_goals: Collection[str] = (),
 ) -> bool:
     p = orch.planner
-    if orch.scheduler is None or p.llm is None:
+    # A worker may finish after polling but before rule selection dispatches the next request.
+    if orch.scheduler is None or p.llm is None or orch.scheduler.has_pending(kind="objective"):
         return False
     orch.scheduler.config = state.config
     ctx = orch.build_context(
@@ -354,7 +355,9 @@ def poll_async_scheduler(orch: "StrategyOrchestrator", state: State, now: float)
     status = polled["status"]
 
     if kind == "objective":
-        if status != "ready" or not isinstance(polled["value"], dict):
+        # At the first overdue boundary only already-completed work has a raw result.
+        payload = polled["raw_value"] if status == "timeout" else polled["value"]
+        if not isinstance(payload, dict):
             err_msg = polled.get("error") or f"异步目标决策未就绪 ({status})"
             orch.emit_objective_telemetry(
                 trigger=trigger, source="llm_fallback_rule", obj=orch.current_objective,
@@ -362,7 +365,6 @@ def poll_async_scheduler(orch: "StrategyOrchestrator", state: State, now: float)
             )
             return None
 
-        payload = polled["value"]
         usage = payload.get("usage") or {}
         p_tok = int(usage.get("prompt_tokens", 0))
         c_tok = int(usage.get("completion_tokens", 0))
@@ -375,6 +377,12 @@ def poll_async_scheduler(orch: "StrategyOrchestrator", state: State, now: float)
                 errors=payload.get("errors") or ["模型未产出合法 Objective"], adopted=False,
             )
             return None
+
+        revalidated_for = []
+        if meta.get("revalidate_day_night"):
+            revalidated_for.append("day_night_changed")
+        if status == "timeout":
+            revalidated_for.append("timeout")
 
         goal_id = raw_choice["goal_id"]
         stale_reason = orch.stale_goal_reason(goal_id, meta["goal_revision"], state)
@@ -396,11 +404,13 @@ def poll_async_scheduler(orch: "StrategyOrchestrator", state: State, now: float)
                 hub_suspensions=p.rules._hub_suspensions,
                 abandoned_goals=p.rules._abandoned_goals,
                 source="llm", now=now,
+                check_night_risk=bool(revalidated_for),
             )
         if validated is None:
             orch.emit_objective_telemetry(
                 trigger=trigger, source="llm_fallback_rule", obj=orch.current_objective,
                 ms=dt_ms, prompt_tokens=p_tok, completion_tokens=c_tok, errors=boundary_errs, adopted=False,
+                revalidated_for=revalidated_for,
             )
             return None
 
@@ -409,6 +419,7 @@ def poll_async_scheduler(orch: "StrategyOrchestrator", state: State, now: float)
             orch.emit_objective_telemetry(
                 trigger=trigger, source="llm", obj=validated, ms=dt_ms,
                 prompt_tokens=p_tok, completion_tokens=c_tok, adopted=False,
+                revalidated_for=revalidated_for,
             )
             return None
         if orch.current_objective is not None and old_gid != validated.goal_id:
@@ -416,10 +427,13 @@ def poll_async_scheduler(orch: "StrategyOrchestrator", state: State, now: float)
                 orch.current_objective, outcome="switched", failure_kind="none", now=now, detail="采纳模型目标"
             )
         orch.apply_objective(validated, now=now)
+        if revalidated_for:
+            card_hit("C-293", f"{trigger}: 复核采纳 {validated.goal_id} ({'+'.join(revalidated_for)})")
         card_hit("C-291", f"采纳模型目标 {validated.goal_id}")
         orch.emit_objective_telemetry(
             trigger=trigger, source="llm", obj=validated, ms=dt_ms,
             prompt_tokens=p_tok, completion_tokens=c_tok, adopted=True, replaced_goal_id=old_gid,
+            revalidated_for=revalidated_for,
         )
         return None
 

@@ -21,6 +21,7 @@ from ..skills import REGISTRY, bind_args
 from ..skills.combat_scene import SKELETONS
 from ..skills.furnace_lease import lease_book_for
 from ..skills.items import STONE_OR_BETTER_PICKS, bare, best_pickaxe, first_armor_trim_template
+from ..skills.night_shelter import is_night_shelter_window, safe_for_night_work
 from ..skills.survival_camp import plan_wool_dyeing
 from ..skills.survival_food import cooked_food_count, inventory_food_restore
 from ..skills.world_memo import memo_for
@@ -2834,6 +2835,28 @@ _NIGHT_COMBAT_GOALS: frozenset[str] = frozenset({
     "sniper_duel",
     "voluntary_exile",
 })
+_HIGH_NIGHT_RISK_WEIGHT = 0.15
+
+
+def _has_iron_protection(state: State) -> bool:
+    return has_equipped_armor(state) or any(state.count(a) >= 1 for a in _IRON_PLUS_ARMOR_ITEMS)
+
+
+def _deflect_is_ready(root_id: str, state: State, hp: float, shield: bool, iron_ingots: int) -> bool:
+    return root_id == "deflect_arrow" and hp >= 12.0 and (
+        shield or (iron_ingots >= 1 and total_planks(state) >= 6)
+    )
+
+
+def _night_activity_weight(
+    step_id: str, root_id: str, *, armor: bool, shield: bool, hp: float, deflect_ready: bool,
+) -> float:
+    if step_id in _NIGHT_SURFACE_GOALS:
+        return 0.5 if armor or shield else _HIGH_NIGHT_RISK_WEIGHT
+    if step_id in _NIGHT_COMBAT_GOALS or root_id in _NIGHT_COMBAT_GOALS:
+        # Ready deflection has its own ranking; its skill still checks combat safety.
+        return 1.0 if deflect_ready or (armor and shield and hp >= 16.0) else _HIGH_NIGHT_RISK_WEIGHT
+    return 1.6 if step_id in _NIGHT_UNDERGROUND_GOALS else 1.0
 
 
 def has_taming_items(state: State) -> bool:
@@ -2852,6 +2875,21 @@ def _resolve_is_day(state: State, explicit: Optional[bool] = None) -> Optional[b
         tick = float(tod) % 24000.0
         return not (state.config.night_start <= tick < state.config.night_end)
     return None
+
+
+def night_objective_is_risky(state: State, st: Mapping[str, Any], step_id: str, root_id: str) -> bool:
+    """沿用夜间工作安全门，以及规则排序中最重的夜间活动降权。"""
+    if (bare(st.get("dimension") or "overworld").strip().lower() or "overworld") != "overworld":
+        return False
+    if _resolve_is_day(state) is not False and not is_night_shelter_window(st):
+        return False
+    if not safe_for_night_work(state, st, clear_dist=12.0):
+        return True
+    hp, shield = float(st.get("health", 20.0)), state.count("shield") >= 1
+    return _night_activity_weight(
+        step_id, root_id, armor=_has_iron_protection(state), shield=shield, hp=hp,
+        deflect_ready=_deflect_is_ready(root_id, state, hp, shield, state.count("iron_ingot")),
+    ) == _HIGH_NIGHT_RISK_WEIGHT
 
 
 def _has_sleep_bed_ready(state: State, memo: Any, dim: str) -> bool:
@@ -2896,7 +2934,7 @@ def survival_readiness_multiplier(
     has_sword = any(state.count(s) >= 1 for s in _SWORD_ITEMS)
     has_food_reserve = cooked_food_count(state) >= 6 or inventory_food_restore(state) >= 18
     has_shield = state.count("shield") >= 1
-    has_iron_armor = has_equipped_armor(state) or any(state.count(a) >= 1 for a in _IRON_PLUS_ARMOR_ITEMS)
+    has_iron_armor = _has_iron_protection(state)
 
     mult = 1.0
 
@@ -2931,11 +2969,7 @@ def survival_readiness_multiplier(
             elif root_goal.id == "allay_deliver_item_to_player":
                 mult *= 0.25
 
-    deflect_ready = (
-        root_goal.id == "deflect_arrow"
-        and hp >= 12.0
-        and (has_shield or (iron_ingots >= 1 and total_planks(state) >= 6))
-    )
+    deflect_ready = _deflect_is_ready(root_goal.id, state, hp, has_shield, iron_ingots)
     if deflect_ready:
         hostile = st.get("nearest_hostile")
         skeleton_observed = isinstance(hostile, Mapping) and bare(hostile.get("name")) in SKELETONS
@@ -2975,16 +3009,10 @@ def survival_readiness_multiplier(
     # (c) Day/Night Dual-Track Weighting (Overworld only)
     if resolved_day is not None and dim == "overworld":
         if resolved_day is False:
-            if bed_ready:
-                mult *= 6.0
-            elif step_goal.id in _NIGHT_SURFACE_GOALS:
-                mult *= 0.15 if (not has_iron_armor and not has_shield) else 0.5
-            elif step_goal.id in _NIGHT_COMBAT_GOALS or root_goal.id in _NIGHT_COMBAT_GOALS:
-                # Ready deflection has its own ranking; the skill still checks combat safety.
-                if not deflect_ready and not (has_iron_armor and has_shield and hp >= 16.0):
-                    mult *= 0.15
-            elif step_goal.id in _NIGHT_UNDERGROUND_GOALS:
-                mult *= 1.6
+            mult *= 6.0 if bed_ready else _night_activity_weight(
+                step_goal.id, root_goal.id, armor=has_iron_armor, shield=has_shield, hp=hp,
+                deflect_ready=deflect_ready,
+            )
         else:
             if sleep_goal:
                 mult *= 0.1

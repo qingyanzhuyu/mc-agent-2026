@@ -462,6 +462,7 @@ def resolve_objective(
     abandoned_goals: Collection[str] = (),
     exclude_goals: Collection[str] = (),
     source: str = "llm", now: Optional[float] = None,
+    check_night_risk: bool = False,
 ) -> tuple[Optional[Objective], list[str]]:
     """校验候选字典并构造 `Objective`；不合法返回 `(None, 错误原文列表)`。"""
     if errs := _choice_shape_errors(obj):
@@ -506,7 +507,8 @@ def resolve_objective(
         if unmet:
             return None, [f"目标 {goal_id} 依赖尚未探明的地标 {list(unmet)}，请先通过岛体检或探索发现后再选"]
     probe = _make_probe_planner(state, **common_kw)
-    if info := _objective_suspension(probe, state, goal, chain, memo, state.snapshot(), hub_suspensions or {}):
+    status = state.snapshot()
+    if info := _objective_suspension(probe, state, goal, chain, memo, status, hub_suspensions or {}):
         from ..loop.context import scrub_sensitive_text
 
         reason = scrub_sensitive_text(info.message)
@@ -517,6 +519,10 @@ def resolve_objective(
         if info.missing_predicate == "no_tactical_skill":
             return None, [f"目标 {goal_id} 无法展开出可启动技能：{reason}"]
         return None, [f"目标 {goal_id} 当前被环境挂起：{reason}（唤醒条件={info.wake_on}）"]
+    if check_night_risk and goals_mod.night_objective_is_risky(
+        state, status, probe._last_selected_goal_id or goal_id, goal_id,
+    ):
+        return None, [f"目标 {goal_id} 当前夜间行动风险过高"]
 
     return _build_objective(obj, goal_id, goal.budget_s, source=source, now=now), []
 

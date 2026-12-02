@@ -1001,6 +1001,8 @@ class SoakObserver:
             "adopted": adopted,
             "replaced_goal_id": replaced_goal_id,
         }
+        if revalidated_for := telemetry.get("revalidated_for"):
+            row["revalidated_for"] = list(revalidated_for)
         self.objective_decisions.append(row)
         self._append_jsonl(self.timeline_path, row)
 
