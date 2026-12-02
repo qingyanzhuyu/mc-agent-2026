@@ -1717,6 +1717,29 @@ class SmeltIronTests(unittest.TestCase):
 
 
 class CraftIronGearTests(unittest.TestCase):
+    def test_owned_shears_without_iron_does_not_open_crafting_menu(self):
+        _, state = GridWorld(items={"shears": 1}).session()
+
+        self.assertTrue(CraftIronGear.blocked(state))
+        reason, params = CraftIronGear.menu_entry(state)
+        self.assertTrue(reason)
+        self.assertNotIn("item", params)
+
+    def test_menu_only_offers_missing_affordable_gear(self):
+        world = GridWorld(items={"iron_ingot": 3, "stick": 2, "crafting_table": 1})
+        _, state = world.session()
+
+        reason, params = CraftIronGear.menu_entry(state)
+        self.assertEqual(reason, "")
+        self.assertEqual(set(params["item"].choices), {"iron_pickaxe", "bucket", "iron_sword", "shears"})
+
+        world.items["shears"] = 1
+        state.set_inventory(world.inventory())
+        reason, params = CraftIronGear.menu_entry(state)
+        self.assertEqual(reason, "")
+        self.assertEqual(set(params["item"].choices), {"iron_pickaxe", "bucket", "iron_sword"})
+        self.assertFalse(CraftIronGear(item="shears").can_start(state))
+
     def test_registered_and_copper_tool_does_not_replace_explicit_iron_pickaxe(self):
         self.assertIs(REGISTRY["craft_iron_gear"], CraftIronGear)
         world = ScriptedWorld(blocks={(1, 64, 0): "crafting_table"},
@@ -1810,6 +1833,9 @@ class CraftIronGearTests(unittest.TestCase):
             self.assertFalse(CraftIronGear(item="bucket").can_start(state))
             self.assertTrue(CraftIronGear(item="shears").can_start(state))
             self.assertEqual(CraftIronGear.blocked(state), "")
+            reason, params = CraftIronGear.menu_entry(state)
+            self.assertEqual(reason, "")
+            self.assertEqual(params["item"].choices, ("shears",))
 
     def test_missing_ingredients_replan_without_action(self):
         world = ScriptedWorld(items={"iron_ingot": 2, "stick": 2})

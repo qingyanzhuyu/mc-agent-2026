@@ -1,6 +1,8 @@
 """Craft exact iron equipment using the shared vanilla recipe table."""
 from __future__ import annotations
 
+from dataclasses import replace
+
 from ..cardhit import card_hit
 from ..runtime import Replan
 from .base import Param, Skill, rec
@@ -101,26 +103,59 @@ class CraftIronGear(Skill):
     goal = "acq:{item}"
     cooldown_s = 30.0  # Preserve the ordinary failure cooldown alongside the window gate.
     verified = "live"
+    _OWNED_REASON = "已持有成品"
+    _MATERIAL_REASON = "没有未持有且材料备齐的铁器"
 
     @classmethod
-    def blocked(cls, state):
+    def blocked(cls, state) -> str:
+        return cls._item_availability(state, first_only=True)[0]
+
+    @classmethod
+    def menu_entry(cls, state) -> tuple[str, dict[str, Param]]:
+        reason, available = cls._item_availability(state)
+        if reason:
+            return reason, {}
+        item = cls.params["item"]
+        if available == item.choices:
+            return "", cls.params
+        card_hit("C-403", "铁器可启动菜单仅展示可合成且未持有的成品")
+        return "", {"item": replace(item, choices=available)}
+
+    @classmethod
+    def _item_availability(cls, state, *, first_only: bool = False) -> tuple[str, tuple[str, ...]]:
         st = state.snapshot()
         shelter = shelter_at_stance(state, st)
         if shelter is not None and not shelter_static_allowed(state, st, shelter):
-            return "避难所当前不适合继续制作铁器"
+            return "避难所当前不适合继续制作铁器", ()
+        available = []
+        owned = False
         backoff = ""
-        for item in _GEAR:
-            if state.count(item):
-                return ""
-            if _can_craft(item, state, shelter):
-                reason = _iron_gear_backoff(state, item, st, shelter)
-                if not reason:
-                    return ""
+        for item in cls.params["item"].choices:
+            reason = cls._item_blocker(state, item, st, shelter)
+            if not reason:
+                if first_only:
+                    return "", (item,)
+                available.append(item)
+            elif reason == cls._OWNED_REASON:
+                owned = True
+            elif reason != cls._MATERIAL_REASON:
                 backoff = backoff or reason
+        if available:
+            return "", tuple(available)
+        if owned:
+            card_hit("C-403", "已有铁器但没有可启动的新配方，阻止整项放行")
         if backoff:
             card_hit("C-382", "可制作的铁器均在合成窗口退避，不进入可启动菜单")
-            return backoff
-        return "缺少铁锭或配套材料，当前无法制作铁器"
+            return backoff, ()
+        return cls._MATERIAL_REASON, ()
+
+    @classmethod
+    def _item_blocker(cls, state, item, st, shelter) -> str:
+        if state.count(item):
+            return cls._OWNED_REASON
+        if not _can_craft(item, state, shelter):
+            return cls._MATERIAL_REASON
+        return _iron_gear_backoff(state, item, st, shelter)
 
     def can_start(self, state):
         item = self.args["item"]
@@ -128,14 +163,12 @@ class CraftIronGear(Skill):
         shelter = shelter_at_stance(state, st)
         if shelter is not None and not shelter_static_allowed(state, st, shelter):
             return False
-        if state.count(item):
-            return True
-        if not _can_craft(item, state, shelter):
-            return False
-        if _iron_gear_backoff(state, item, st, shelter):
+        reason = self._item_blocker(state, item, st, shelter)
+        if reason == self._OWNED_REASON:
+            card_hit("C-403", "阻止派发已持有成品的铁器配方")
+        elif reason and reason != self._MATERIAL_REASON:
             card_hit("C-382", f"铁器 {item} 所需合成窗口正在退避，阻止派发")
-            return False
-        return True
+        return not reason
 
     @classmethod
     def material_plan(cls, args: dict, state) -> tuple[tuple[str, int, str], ...]:
