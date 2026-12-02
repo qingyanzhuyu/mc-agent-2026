@@ -448,6 +448,9 @@ def _find_step_cell(ex: "Executor", st: dict, cache: Any, dim: str, tried_places
         return None
     fx, fy, fz = block_cell(pos)
     for sy in (fy, fy + 1):
+        if sy > fy and st.get("submerged"):
+            card_hit("C-368", "潜水时跳过头高垫脚层，保留水平通路")
+            break
         for dx, dz in _CARDINALS:
             x, z = fx + dx, fz + dz
             cand = (x, sy, z)
@@ -808,7 +811,7 @@ def _approach_shore(
 
 
 def escape_water_to_shore(ex: "Executor", state: "State", *, max_steps: int = 10) -> Generator[dict, None, bool]:
-    """优先经干岸、垫脚或换岸脱水；只有被困时才破拆松软岸壁或顶板。"""
+    """优先经可攀登干岸脱水；潜水时先上浮或走有顶水路，再考虑垫脚。"""
     st = _refresh_status(ex, state)
     dim = str(st.get("dimension") or "overworld")
 
@@ -912,6 +915,19 @@ def escape_water_to_shore(ex: "Executor", state: "State", *, max_steps: int = 10
             if shore is None and failed_shore is not None and _is_dry_standable(cache, ex.client, failed_shore, dim):
                 shore = failed_shore
             shore_climbable = shore is not None and (cur_fy is None or shore[1] <= cur_fy + 1)
+            if not shore_climbable and st.get("submerged"):
+                if under_solid_roof():
+                    card_hit("C-368", "水下无可直接登岸点，先走已验证的有顶水路")
+                    st, steps_left, stone_attempted = yield from _escape_covered_water(
+                        ex, state, st, cache, dim, steps_left + 1, stone_attempted, protected_steps=tried_places,
+                    )
+                    continue
+                if not surface_pulsed and not control_unsupported and nav_control.available(ex):
+                    card_hit("C-368", "水下无可直接登岸点，先检查垂直上浮再选垫脚")
+                    surface_pulsed = True
+                    yield from nav_control.control_surface_jump(ex, state)
+                    st = state.snapshot()
+                    continue
             step_cell = soft_dig = None
             if not shore_climbable and not using_step:
                 state.refresh_inventory(ex.client)
@@ -990,21 +1006,9 @@ def escape_water_to_shore(ex: "Executor", state: "State", *, max_steps: int = 10
                         ex, state, st, cache, dim, steps_left, stone_attempted, protected_steps=tried_places,
                     )
                 continue
-            elif under_solid_roof():
-                st, steps_left, stone_attempted = yield from _escape_covered_water(
-                    ex, state, st, cache, dim, steps_left + 1, stone_attempted, protected_steps=tried_places,
-                )
-                continue
             elif control_unsupported:
                 break
             else:
-                if not surface_pulsed and st.get("submerged") and nav_control.available(ex):
-                    surface_pulsed = True
-                    surfaced = yield from nav_control.control_surface_jump(ex, state)
-                    st = state.snapshot()
-                    if surfaced or not active() or not (st.get("in_water") or st.get("submerged")):
-                        continue
-                    p_cur = _valid_vec3(st.get("pos"))
                 hostile_pos = _valid_vec3(nh_cur.get("pos")) if nh_cur else None
                 yaw, search, guided = _open_water_heading(ex, state, cache, dim, p_cur, hostile_pos, tried_shores)
                 ok, err_code = yield from _control_step(ex, forward=True, jump=True, yaw=yaw, ms=600)

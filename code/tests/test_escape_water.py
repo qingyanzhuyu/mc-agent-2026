@@ -327,6 +327,78 @@ class TestEscapeWater(unittest.TestCase):
         self.assertEqual(ex.acts, ["move_to", "control", "control"])
         self.assertEqual(steps[0]["error_code"], "path_not_found")
 
+    def test_submerged_mine_stairs_surface_before_climbing_without_blocking_tread(self) -> None:
+        # Feet have slipped just below y=61. The only route west crosses the
+        # flooded tread before reaching dry ground at y=62.
+        blocks = _basin_blocks(0, 60, 0, depth=3, radius=0)
+        blocks.update({(-1, y, 0): name for y, name in enumerate(
+            ("stone", "water", "water", "air", "air"), start=60,
+        )})
+        blocks[(-2, 61, 0)] = "stone"
+        world = EscapeWorld(pos=(0.5, 60.9, 0.5), blocks=blocks, items={"dirt": 4},
+                            in_water=True, submerged=True)
+
+        def lift(req):
+            if req.get("jump") and not req.get("forward"):
+                world.st.update(pos=[0.5, 61.2, 0.5])
+
+        def climb(dest):
+            if world.st["pos"][1] < 61 or any(world.blocks[(-1, y, 0)] != "water" for y in (61, 62)):
+                raise ApiError("path_not_found", "flooded stair is blocked")
+            self.assertEqual(dest, [-1.5, 62.0, 0.5])
+            world.st.update(in_water=False, submerged=False, on_ground=True)
+
+        world.on_control, world.on_move = lift, climb
+        ex, state = world.session()
+        ok, _ = _drive_result(escape_water_to_shore(ex, state, max_steps=3), ex)
+
+        self.assertNotIn("place", ex.acts)
+        self.assertTrue(ok)
+        self.assertEqual(state.pos, [-1.5, 62.0, 0.5])
+
+    def test_submerged_under_roof_uses_water_corridor_before_unclimbable_shore(self) -> None:
+        blocks = _covered_basin()
+        _low_east_shore(blocks)
+        blocks[(0, 65, -2)] = "stone"  # Scanned dry ledge at y=66, two blocks above the bot.
+        world = EscapeWorld(blocks=blocks, items={"dirt": 4}, in_water=True, submerged=True)
+        world.on_move = _unreachable_shore
+
+        def swim(req):
+            self.assertTrue(req["forward"])
+            self.assertAlmostEqual(req["yaw"], -math.pi / 2)
+            if world.st["pos"][0] < 1:
+                self.assertEqual(world.blocks[(1, 64, 0)], "water")
+                world.st["pos"] = [1.5, 63.0, 0.5]
+            else:
+                world.st.update(pos=[2.5, 62.0, 0.5], in_water=False, submerged=False, on_ground=True)
+
+        world.on_control = swim
+        ex, state = world.session()
+        ok, _ = _drive_result(escape_water_to_shore(ex, state, max_steps=2), ex)
+
+        self.assertNotIn("place", ex.acts)
+        self.assertTrue(ok)
+        self.assertEqual(state.pos, [2.5, 62.0, 0.5])
+
+    def test_submerged_step_needs_dry_feet_and_head_and_cannot_be_placed_at_head_height(self) -> None:
+        for feet, head, places in (
+            ("water", "air", False),  # A head-height tread would have dry clearance.
+            ("air", "stone", False),
+            ("air", None, False),
+            ("air", {"name": "air", "properties": {"waterlogged": "true"}}, False),
+            ("air", "air", True),
+        ):
+            with self.subTest(feet=feet, head=head):
+                blocks = _basin_blocks(0, 61, 0, depth=2, radius=0)
+                blocks.update({(1, 61, 0): "water", (1, 62, 0): feet, (1, 63, 0): head, (1, 64, 0): "air"})
+                world = EscapeWorld(pos=(0.5, 61.0, 0.5), blocks=blocks, items={"dirt": 2},
+                                    in_water=True, submerged=True)
+                ex, state = world.session()
+                _, steps = _drive_result(escape_water_to_shore(ex, state, max_steps=2), ex)
+
+                placed = [step["pos"] for step in steps if step and step["op"] == "place"]
+                self.assertEqual(placed, [[1, 61, 0]] if places else [])
+
     def test_rejects_unknown_waterlogged_lava_blocked_and_unsupported_corridors(self) -> None:
         cases = [
             ((1, 65, 0), None),
