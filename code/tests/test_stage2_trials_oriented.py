@@ -81,6 +81,9 @@ class TrialsWorld(ScriptedWorld):
         self.resin_per_dig: int = 3
         self.silk_required_for_heart: bool = False
 
+    def supports(self, route):
+        return False if route == "control" else None  # Trial fixtures script legacy /attack receipts.
+
     def status(self, timeout=10):
         if self.status_y_seq:
             self.st["pos"][1] = float(self.status_y_seq.pop(0))

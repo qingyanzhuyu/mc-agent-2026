@@ -33,6 +33,10 @@ class CombatWorld(ScriptedWorld):
         self.held = held
         self.offhand = offhand
         self.visible_blocks = []
+        self.control_supported = False
+
+    def supports(self, route):
+        return self.control_supported if route == "control" else None
 
     def inventory(self, timeout=10):
         snapshot = super().inventory(timeout)
@@ -179,6 +183,7 @@ class CounterattackTests(CombatTestCase):
         if offhand == "totem_of_undying":
             items.update(shield=1, totem_of_undying=1)
         world = CombatWorld(items, entities=(target,), held="stone_sword", offhand=offhand)
+        world.control_supported = True  # Emergency retreat still uses /control.
         world.blocks.update({(x, 63, z): "stone" for x in range(-12, 0) for z in range(-8, 9)})
         world.st.update(health=self_hp, held={"name": "stone_sword"},
                         offhand={"name": offhand} if offhand else None,
@@ -277,14 +282,27 @@ class HuntMobTests(CombatTestCase):
 
     def test_normal_melee_equip_then_reward(self):
         world = CombatWorld({"stone_sword": 1}, entities=[mob("spider")])
+        world.control_supported = True
         world.equip_expected()
-        world.attack_result(progress=(KILL_MOB,), loot={"string": 2})
+
+        def chase(w, forward, sprint, **_):
+            self.assertTrue(forward and sprint)
+            w.st["pos"] = [3.5, 64, 0.5]
+            return {"pos": w.st["pos"]}
+
+        def strike(w, hit, stop_on, **_):
+            self.assertEqual((hit, stop_on), (1, ("death",)))
+            target = w.entities.pop()
+            w.items["string"] = 2
+            w.seen.add(KILL_MOB)
+            return {"hits": [{"entity": {"id": target["id"]}}], "hit_interval_ms": 625}
+
+        world.queue("control", chase, strike)
         ex, state, records = self.run_skill(world, HuntMob())
-        self.assertEqual(ex.acts, ["equip", "attack"])
+        self.assertEqual(ex.acts, ["equip", "control", "control"])
         self.assertEqual(state.count("string"), 2)
         self.assertEqual(progress_records(records), [{KILL_MOB: True}])
-        attack = next(args for op, args in world.calls if op == "attack")
-        self.assertEqual((attack["entity_id"], attack["stop_on"]), (91, ("death",)))
+        world.assert_exhausted()
 
     def hunt_planner(self, *, other_goals=(), clock=None):
         self.enterContext(patch.dict(skill_base._COOLDOWN, clear=True))

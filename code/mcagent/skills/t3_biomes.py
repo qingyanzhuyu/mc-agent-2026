@@ -298,7 +298,7 @@ class AssistAxolotlHunt(_BiomeSkill):
         yield from equip_item(ex, state, weapon, "hand")
         st = yield from _approach_ent(ex, state, prey, reach=ENTITY_EYE_REACH); _check_hp(st)
         if (retreat := _find_retreat(ex, st, prey["pos"])) is not None and _grounded(ex, st):
-            yield from combat_melee(ex, state, prey, retreat_pos=retreat, radius=min(16, radius))
+            yield from combat_melee(ex, state, prey, retreat_pos=retreat, radius=min(16, radius), land_control=False)
         else:
             receipt = ex.attack(prey["id"], timeout_ms=8000, stop_on=("hurt", "death"))
             yield rec("attack", receipt, entity_id=prey["id"])

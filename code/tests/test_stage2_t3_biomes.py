@@ -106,6 +106,9 @@ class BiomeWorld(ScriptedWorld):
         self.wolf_armor_full = False
         self.next_eid = 900
 
+    def supports(self, route):
+        return getattr(self, "control_supported", False) if route == "control" else None
+
     def inventory(self, timeout=10):
         if self._pending_deliver is not None:
             self._deliver_polls += 1
@@ -447,12 +450,14 @@ class AssistAxolotlHuntTests(unittest.TestCase):
             items={"iron_sword": 1, "axolotl_bucket": 1},
             entities=[{"id": 31, "name": "drowned", "type": "hostile", "pos": [3.5, 64.0, 0.5]}],
         )
+        world.control_supported = True
         ex, state = world.session()
         skill = AssistAxolotlHunt()
         drive(skill, ex, state)
         self.assertEqual(skill.verify_done(state), "")
         self.assertIn("interact", ex.acts)
         self.assertIn("attack", ex.acts)
+        self.assertNotIn("control", ex.acts)
 
     def test_assist_hunt_in_water_uses_direct_attack(self):
         world = BiomeWorld(

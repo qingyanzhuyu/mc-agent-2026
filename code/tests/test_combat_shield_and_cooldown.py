@@ -191,18 +191,23 @@ class CombatShieldAndCooldownTests(unittest.TestCase):
             w.st["held"] = {"name": item}
             return {"equipped": {"name": item}}
 
-        def kill_with_minor_hurt(w, entity_id, stop_on=None, **_):
-            self.assertEqual(stop_on, ("death",))
+        def chase(w, forward, sprint, **_):
+            self.assertTrue(forward and sprint)
+            w.st["pos"] = [3.5, 64, 0.5]
+            return {"pos": w.st["pos"]}
+
+        def kill_with_minor_hurt(w, hit, stop_on, **_):
+            self.assertEqual((hit, stop_on), (1, ("death",)))
             w.st["health"] = 17  # 近战吃 1 下普攻不该误判失败
             live.clear()
-            return {"killed": True, "hits": 4}
+            return {"hits": [{"entity": {"id": 701}}], "hit_interval_ms": 625}
 
         world.queue("equip", equip_sword)
-        world.queue("attack", kill_with_minor_hurt)
+        world.queue("control", chase, kill_with_minor_hurt)
         ex, state = world.session()
         with patch("mcagent.skills.combat_scene.time.sleep", return_value=None):
             drive(HuntMob(), ex, state)
-        self.assertEqual(ex.acts, ["equip", "attack"])
+        self.assertEqual(ex.acts, ["equip", "control", "control"])
         world.assert_exhausted()
 
     def test_counterattack_omits_hardcoded_600ms_and_uses_shield_with_cooldown(self):

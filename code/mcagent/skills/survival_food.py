@@ -6,9 +6,14 @@ import time
 from time import monotonic
 from typing import Iterator, Optional
 
+from ..cardhit import card_hit
 from ..client import ApiError
 from ..runtime import EnvBlocked, Replan
 from .base import Param, Skill, failure, rec
+from .combat_control import (
+    check_interrupted, check_preempted, control_available, control_chase_and_strike,
+    dry_combat_stance, entity_dead, hostile_near, world_stamp,
+)
 from .field import _fresh_block, _standable_cell, place_block, scan_blocks
 from .food_forage import FOOD_MOVE_FAILURES, collect_visible_drops, forage_move, forage_surface_stride, harvest_shore_kelp
 from .furnace import collect_furnace, load_furnace
@@ -75,6 +80,7 @@ _HUNT_MAX_ROUNDS: int = 4
 _HUNT_MAX_HOPS = 2
 _HUNT_REACQUIRE_DIST = 3.5
 _HUNT_MELEE_RANGE = 3.2  # /attack 的站桩近战距离。
+_HUNT_CONTROL_RANGE = 10.0
 _HUNT_SCAN_RADIUS = 48
 _HUNT_NEAR_RADIUS = 28
 _HUNT_FAR_MOVE_DISTANCE = 24
@@ -496,8 +502,8 @@ class GatherFood(Skill):
                              searched_volume="半径 16 格熔炉或烟熏炉", wake_on="chunk_moved")
 
     @staticmethod
-    def _observe_prey(ex, eid: int) -> tuple[Optional[dict], bool]:
-        """Re-observe target passive entity; returns `(entity_or_none, near_hostile)`."""
+    def _observe_prey(ex, st, eid: int) -> tuple[Optional[dict], bool]:
+        """Re-observe the same animal and check threats near either end of the chase."""
         try:
             entities = ex.client.get_entities(radius=_HUNT_SCAN_RADIUS).get("entities") or []
         except ApiError as exc:
@@ -505,41 +511,118 @@ class GatherFood(Skill):
                 raise Replan("世界实体加载尚未就绪（not_ready），暂无法复查猎物") from exc
             raise
         target = next((e for e in entities if e.get("id") == eid), None)
-        if target is None or target.get("alive") is False:
-            return (None, False)
-        hp = target.get("health")
-        if isinstance(hp, (int, float)) and not isinstance(hp, bool) and hp <= 0:
-            return (None, False)
-        if not target.get("pos"):
-            return (None, False)
-        hostiles = [e for e in entities if e.get("type") == "hostile" and e.get("alive") is not False and e.get("pos")]
-        try:
-            near_hostile = any(math.dist(point3(target["pos"]), point3(h["pos"])) <= 8.0 for h in hostiles)
-        except Replan:
-            near_hostile = False
-        return (target, near_hostile)
+        if target is None or entity_dead(target) or not target.get("pos"):
+            return None, False
+        return target, hostile_near(st, entities, feet_pos(st), point3(target["pos"]))
+
+    @staticmethod
+    def _validate_hunt_stance(ex, state, st, previous, epoch):
+        check_preempted(ex, state, epoch)
+        if world_stamp(st) != world_stamp(previous) or st.get("alive") is not True or st.get("ready") is not True:
+            raise Replan("追击期间世界或生命状态已改变")
+        if not dry_combat_stance(st) or hostile_near(st):
+            raise Replan("追击期间站位不安全或有敌怪逼近")
+        if st.get("health", 20) < previous.get("health", 20):
+            raise Replan("追击期间受击")
+
+    @staticmethod
+    def _settle_hunt_hop(ex, state, st, deadline, validate):
+        """首次追击和远跳后共用短落地复核；期间不发移动或挥砍。"""
+        settle_until = min(deadline, monotonic() + 0.5)
+        while st.get("on_ground") is not True:
+            remaining = settle_until - monotonic()
+            if remaining <= 0:
+                break
+            yield rec("wait_landing", reason="food_hunt")
+            validate(state.snapshot())
+            remaining = settle_until - monotonic()
+            if remaining <= 0:
+                break
+            time.sleep(min(0.05, remaining))
+            st = state.refresh_status(ex.client, max_age_s=0)
+            validate(st)
+        if st.get("on_ground") is not True:
+            yield rec("food_hunt_landing", reason="not_grounded", pos=st.get("pos"))
+        return st
+
+    @staticmethod
+    def _hunt_stalls(stalls, before, after):
+        end = feet_pos(after)
+        drift = math.hypot(end[0] - before[0], end[2] - before[2])
+        return stalls + 1 if drift < _HUNT_STALL_DRIFT else 0
 
     def _hunt_single_animal(self, ex, state, eid: int, stalls: int, deadline: float):
         """追击只走已观察坐标；返回击杀结果及连续低位移失败次数。"""
+        epoch = ex._preempt_epoch
+        previous = state.snapshot()
+
+        def validate(st):
+            nonlocal previous
+            self._validate_hunt_stance(ex, state, st, previous, epoch)
+            previous = st
+
         inv = state.refresh_inventory(ex.client)
         if (w := next((x for x in _WEAPONS if state.count(x) > 0), None)) and bare((inv.get("held") or {}).get("name")) != w:
             if monotonic() >= deadline:
                 return False, stalls
+            check_preempted(ex, state, epoch)
             yield rec("equip", ex.equip(w, "hand"), item=w, slot="hand")
         hops = 0
         ever_hit = False
+        has_control = control_available(ex)
+        sidestep_used = False
         for _ in range(_HUNT_MAX_ROUNDS):
             previous_pos = None
             while monotonic() < deadline:
-                fresh, near_hostile = self._observe_prey(ex, eid)
-                if fresh is None:
-                    return ever_hit, stalls
-                if near_hostile:
-                    return False, stalls
-                cur_pos = fresh["pos"]
                 st = state.refresh_status(ex.client, max_age_s=0)
+                validate(st)
                 before = feet_pos(st)
+                fresh, near_hostile = self._observe_prey(ex, st, eid)
+                if fresh is None or near_hostile:
+                    return fresh is None and ever_hit, stalls
+                if not _on_ground(st):
+                    st = yield from self._settle_hunt_hop(ex, state, st, deadline, validate)
+                    if not _on_ground(st):
+                        return False, self._hunt_stalls(stalls, before, st)
+                    if monotonic() >= deadline:
+                        return False, stalls
+                    fresh, near_hostile = self._observe_prey(ex, st, eid)
+                    if fresh is None or near_hostile:
+                        return fresh is None and ever_hit, stalls
+                    before = feet_pos(st)
+                    card_hit("C-145", "首次追击前短暂腾空，踩稳并重扫猎物后继续")
+                cur_pos = fresh["pos"]
                 dist = math.dist(before, cur_pos)
+                if has_control and dist <= _HUNT_CONTROL_RANGE:
+                    yield rec("food_hunt_control", entity_id=eid, reason="enter", initial_dist=dist,
+                              remaining_s=max(0, deadline - monotonic()))
+                    validate(state.snapshot())
+                    chase = yield from control_chase_and_strike(
+                        ex, state, eid, target_name=bare(fresh["name"]), radius=_HUNT_SCAN_RADIUS,
+                        abort_on_hostile=True, max_chase_dist=_HUNT_CONTROL_RANGE, deadline=deadline,
+                        fallback=False, allow_snapshot=False, allow_sidestep=not sidestep_used,
+                    )
+                    sidestep_used |= chase.sidestep_used
+                    ever_hit |= chase.hits > 0
+                    yield rec("food_hunt_control", entity_id=eid, reason=chase.reason, **chase.trace(deadline))
+                    st = state.snapshot()
+                    validate(st)
+                    if chase.reason == "unsupported_api":
+                        has_control = False
+                        continue
+                    if chase.reason in ("unsafe_stance", "hostile_near"):
+                        raise Replan(f"终止狩猎：{chase.reason}")
+                    if chase.reason != "out_of_range":
+                        if chase.reason in ("blocked", "sidestep_failed", "not_arrived"):
+                            stalls = self._hunt_stalls(stalls, before, st)
+                        return chase.killed, 0 if chase.killed else stalls
+                    if not _on_ground(st):
+                        continue  # The next observation must settle and re-scan before a static hop.
+                    cur_pos = chase.target["pos"]
+                    before = feet_pos(st)
+                    dist = math.dist(before, cur_pos)
+                    if dist <= _HUNT_CONTROL_RANGE:
+                        continue
                 if dist < _HUNT_MELEE_RANGE and eye_to_point_dist(st, cur_pos) <= ENTITY_EYE_REACH:
                     break
                 if hops >= _HUNT_MAX_HOPS or (
@@ -552,28 +635,34 @@ class GatherFood(Skill):
                 hops += 1
                 previous_pos = cur_pos
                 res, error = None, None
+                check_preempted(ex, state, epoch)
                 try:
-                    res = ex.move_to(pos=cur_pos, rng=2, timeout=timeout, retries=0)
+                    res = ex.move_to(pos=cur_pos, rng=2, timeout=timeout, retries=0, stop_on=("hurt", "death"))
                 except Replan as exc:
                     error = failure(exc)[0]
                     if error not in FOOD_MOVE_FAILURES or "抢占" in str(exc):
                         raise
                 after = state.refresh_status(ex.client, max_age_s=0)
-                end = feet_pos(after)
-                drift = math.hypot(end[0] - before[0], end[2] - before[2])
-                stalls = stalls + 1 if error and drift < _HUNT_STALL_DRIFT else 0
-                yield rec("move_to", res, pos=cur_pos, from_pos=before, to_pos=end,
+                yield rec("move_to", res, pos=cur_pos, from_pos=before, to_pos=after.get("pos"),
                           error_code=error, reason="food_hunt_chase")
-                if (_state_dim(after) != _state_dim(st) or after.get("alive") is False
-                        or after.get("ready") is False or (res and (res.get("interrupted_by") or res.get("dimension_changed")))):
-                    raise Replan("追击后世界未就绪、站位已失效或移动被中断")
-                if error:
+                check_interrupted(res or {})
+                validate(after)
+                if not _on_ground(after):
+                    after = yield from self._settle_hunt_hop(ex, state, after, deadline, validate)
+                    if not _on_ground(after):
+                        return False, self._hunt_stalls(stalls, before, after)
+                    if monotonic() < deadline:
+                        card_hit("C-145", "远距坐标追击后短暂腾空，落地后重扫猎物")
+                stalls = self._hunt_stalls(stalls, before, after) if error else 0
+                if error and (stalls >= _HUNT_STALL_LIMIT or math.dist(before, feet_pos(after)) < 0.05):
                     return False, stalls
+                # 超时也可能推进；只从新站位重扫，仍受原跳数与总预算限制。
             else:
                 return False, stalls
             timeout_ms = min(_HUNT_ATTACK_TIMEOUT_MS, int((deadline - monotonic()) * 1000))
             if timeout_ms < 50:
                 return False, stalls
+            check_preempted(ex, state, epoch)
             state.foraging_passive = True
             atk_res, atk_err = None, None
             try:
@@ -590,8 +679,7 @@ class GatherFood(Skill):
                 yield rec("attack", entity_id=eid, error_code=atk_err)
                 return atk_err == "no_such_entity" and ever_hit, stalls
             yield rec("attack", atk_res, entity_id=eid)
-            if atk_res and atk_res.get("interrupted_by"):
-                raise Replan("狩猎被中断")
+            check_interrupted(atk_res or {})
             hits = int(atk_res.get("hits") or 0) if isinstance(atk_res, dict) else 0
             if isinstance(atk_res, dict) and atk_res.get("killed") is True:
                 return True, stalls
@@ -600,10 +688,11 @@ class GatherFood(Skill):
             ever_hit = True
         if monotonic() >= deadline:
             return False, stalls
-        fresh, _ = self._observe_prey(ex, eid)
+        fresh, _ = self._observe_prey(ex, state.snapshot(), eid)
         return fresh is None, stalls
 
-    def _hunt_animals(self, ex, state, target_restore: int, attempted: set[int], hunted: int, deadline: float):
+    def _hunt_animals(self, ex, state, target_restore: int, attempted: set[int], hunted: int, deadline: float,
+                      *, before_forage, epoch):
         if len(attempted) - hunted >= MAX_HUNT_ATTEMPTS or monotonic() >= deadline:
             return hunted, False
         try:
@@ -613,7 +702,9 @@ class GatherFood(Skill):
                 raise Replan("世界实体加载尚未就绪（not_ready），请稍后再试") from exc
             raise
         hostiles = [e for e in entities if e.get("type") == "hostile" and e.get("alive") is not False and e.get("pos")]
-        origin = feet_pos(state.refresh_status(ex.client, max_age_s=0))
+        st = state.refresh_status(ex.client, max_age_s=0)
+        self._validate_hunt_stance(ex, state, st, before_forage, epoch)
+        origin = feet_pos(st)
         need_wool = sum(state.count(w) for w in _WOOLS) < 3
         prey = []
         for ent in entities:
@@ -638,6 +729,7 @@ class GatherFood(Skill):
             if eid in attempted:
                 continue
             attempted.add(eid)
+            before_drops = {item: state.count(item) for item in _HUNT_DROPS}
             killed, stalls = yield from self._hunt_single_animal(ex, state, eid, stalls, deadline)
             if stalls >= _HUNT_STALL_LIMIT:
                 return hunted, True
@@ -645,6 +737,10 @@ class GatherFood(Skill):
                 continue
             yield from collect_visible_drops(ex, state, _HUNT_DROPS, deadline=deadline, radius=8, max_targets=3)
             state.refresh_inventory(ex.client)
+            gained = {item: delta for item, qty in before_drops.items() if (delta := state.count(item) - qty) > 0}
+            if gained:
+                card_hit("C-145", "狩猎后已确认肉、羊毛或皮革入包")
+            yield rec("food_hunt_pickup", entity_id=eid, gained=gained)
             hunted += 1
         return hunted, False
 
@@ -751,6 +847,8 @@ class GatherFood(Skill):
                 if monotonic() >= deadline:
                     break
                 hunt_deadline = deadline - _STRIDE_RESERVE_S if attempt == 0 else deadline
+                epoch = ex._preempt_epoch
+                before_forage = state.refresh_status(ex.client, max_age_s=0)
                 static_deadline = min(hunt_deadline, monotonic() + _STATIC_FOOD_BUDGET_S)
                 yield from collect_visible_drops(ex, state, FOOD_RESTORE, deadline=static_deadline,
                                                  radius=_STATIC_FOOD_RADIUS, max_targets=1)
@@ -759,7 +857,9 @@ class GatherFood(Skill):
                 if self._current_restore(state) >= target_restore:
                     return
                 previous_hunted = hunted
-                hunted, stuck = yield from self._hunt_animals(ex, state, target_restore, attempted, hunted, hunt_deadline)
+                hunted, stuck = yield from self._hunt_animals(
+                    ex, state, target_restore, attempted, hunted, hunt_deadline, before_forage=before_forage, epoch=epoch,
+                )
                 if hunted > previous_hunted and raw_meat_count(state) > 0:
                     yield from self._cook_food(ex, state, deadline)
                 if (not stuck and not self._made_progress(state) and self.args["cook"]

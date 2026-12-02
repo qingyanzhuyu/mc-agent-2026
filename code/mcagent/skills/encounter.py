@@ -9,8 +9,13 @@ from mcagent.cardhit import card_hit
 from ..client import ApiError
 from ..runtime import EnvBlocked, Replan
 from .base import failure, rec
+from .combat_control import (
+    check_interrupted, check_preempted, control_available, control_chase_and_strike, entity_dead,
+    level_backstep_clear, swing_cooldown_s, world_stamp,
+)
+from .combat_materials import carried_sword
 from .field import _bounded, _cell, _grounded, _observed_block, _position, _standable_cell, scan_entities
-from .items import AIR, bare, pick_placeable, total_placeable
+from .items import AIR, bare, best_axe, pick_placeable, total_placeable
 from .observations import completed_advancements
 from .sightline import eye_pos, voxel_line_cells
 
@@ -22,6 +27,7 @@ _KITE_HOSTILES = frozenset({"creeper"})
 _TALL_HOSTILES = frozenset({"wither_skeleton", "enderman", "iron_golem"})
 _LOW_HOSTILES = frozenset({"spider", "cave_spider", "silverfish", "endermite", "slime", "magma_cube"})
 _BUNKER_REACH = 3.5
+_CONTROL_MELEE_RANGE = 8
 _AXE_COOLDOWN_S: dict[str, float] = {
     "wooden_axe": 1.25, "stone_axe": 1.25, "iron_axe": 1.12,
     "golden_axe": 1.0, "diamond_axe": 1.0, "netherite_axe": 1.0,
@@ -398,7 +404,7 @@ def dump_water_crowd_control(ex, state):
 
 
 def combat_melee(ex, state, entity, *, retreat_pos, timeout_ms=8000, radius=8,
-                 advancement=None, advancement_polls=3, tactic="auto", max_rounds=6):
+                 advancement=None, advancement_polls=3, tactic="auto", max_rounds=6, land_control=True):
     """§3.2、§3.5、§3.7、§4.6、§4.11、§4.16、§4.17：支持 auto/kite/bunker_hit/direct 的单目标近战。"""
     _bounded(timeout_ms, 1, 20000, "交战超时")
     _bounded(radius, 1, 16, "近战观察半径")
@@ -424,115 +430,114 @@ def combat_melee(ex, state, entity, *, retreat_pos, timeout_ms=8000, radius=8,
     killed = False
 
     try:
-        if resolved == "direct" and not has_shield:
-            try:
-                receipt = ex.attack(target["id"], timeout_ms=timeout_ms, stop_on=("death",))
-            except Replan as exc:
-                _translate_attack_replan(ex, state, target, exc)
-            yield rec("attack", receipt, entity_id=target["id"])
-            state.refresh_status(ex.client, max_age_s=0)
-            after_inventory = state.refresh_inventory(ex.client)
-            after = _current_entity(ex, state, target, radius, required=False)
-            killed = _check_killed(receipt, after, require_receipt_killed=True)
-            if not killed:
-                interrupted_by = receipt.get("interrupted_by")
-                if interrupted_by:
-                    raise Replan(f"本次近战被中断（interrupted_by={interrupted_by}），未确认击杀")
-                raise Replan("本次近战未确认击杀")
-        elif resolved == "direct":
-            burst_timeout = min(timeout_ms, 3000)
+        if resolved in ("direct", "kite"):
+            kite = resolved == "kite"
+            legacy_hits = 1 if kite else (2 if has_shield else None)
+            burst_ms = min(timeout_ms, 3000) if legacy_hits else timeout_ms
+            can_control = control_available(ex)
+            controlled = weapon_checked = False
             last_hit_at = 0.0
+            world, epoch = world_stamp(st), ex._preempt_epoch
+            control_radius = max(radius, 12)  # Leave margin to distinguish fleeing targets from kills.
             for round_idx in range(max_rounds):
-                if round_idx > 0:
-                    wait_attack_cooldown(last_hit_at, weapon_cooldown_s(_held_weapon_name(state, st)))
-                    st = state.refresh_status(ex.client, max_age_s=0)
+                if round_idx:
+                    cooldown = weapon_cooldown_s(_held_weapon_name(state, st))
+                    if controlled and last_hit_at:
+                        cooldown = max(cooldown, swing_cooldown_s(receipt))
+                    wait_attack_cooldown(last_hit_at, cooldown)
+                    fresh = _current_entity(ex, state, target, control_radius if controlled else radius, required=False)
+                    st = state.snapshot()
                     if _hp_critical(state, st):
                         raise Replan(f"近战期间血量危急（hp={st.get('health')}），中止交战")
-                    fresh = _current_entity(ex, state, target, radius, required=False)
-                    if fresh is None or (type(fresh.get("health")) in (int, float) and fresh["health"] <= 0):
+                    if controlled and (world_stamp(st) != world or st.get("ready") is not True or fresh is None):
+                        raise Replan("实时近战目标已丢失或世界已改变，未确认击杀")
+                    if fresh is None or entity_dead(fresh):
                         after, killed = fresh, True
                         break
                     target = fresh
                 if shield_raised:
                     shield_raised = _set_shield_guard(ex, state, False)
-                try:
-                    receipt = ex.attack(target["id"], timeout_ms=burst_timeout, max_hits=2,
-                                        stop_on=("death",))
-                except Replan as exc:
-                    _translate_attack_replan(ex, state, target, exc)
+                in_range = math.dist(_position(st["pos"]), target["pos"]) <= _CONTROL_MELEE_RANGE
+                if controlled and not in_range:
+                    raise Replan("实时近战目标已离开追击范围，未确认击杀")
+                controlled = False
+                if land_control and can_control and in_range:
+                    check_preempted(ex, state, epoch)
+                    deadline = time.monotonic() + burst_ms / 1000
+                    # §4.16 不会像 /attack 自动换武器。
+                    if not weapon_checked:
+                        held = _held_weapon_name(state, st)
+                        if not held.endswith(("_sword", "_axe")) and held not in ("trident", "mace"):
+                            if weapon := carried_sword(state) or best_axe(state):
+                                yield rec("equip", ex.equip(weapon, "hand"), item=weapon, slot="hand")
+                        weapon_checked = True
+                    check_preempted(ex, state, epoch)
+                    if world_stamp(state.snapshot()) != world:
+                        raise Replan("近战准备期间世界已改变")
+                    burst = yield from control_chase_and_strike(
+                        ex, state, target["id"], target_name=bare(target["name"]), radius=control_radius,
+                        max_chase_dist=_CONTROL_MELEE_RANGE, max_swings=1 if legacy_hits else max_rounds,
+                        allow_crit=not kite, fallback=False, allow_snapshot=False, deadline=deadline,
+                    )
+                    if burst.reason == "unsupported_api":
+                        can_control = False
+                        target = burst.target
+                    else:
+                        controlled = True
+                        after, killed, receipt = burst.target, burst.killed, burst.receipt or {}
+                        if not killed and (not legacy_hits or burst.reason not in ("hit", "missed")):
+                            raise Replan(f"实时近战中止（{burst.reason}），未确认击杀")
+                        if burst.hits:
+                            card_hit("C-145", f"{resolved} 实时近战命中目标")
+                if not controlled:
+                    check_preempted(ex, state, epoch)
+                    options = {"max_hits": legacy_hits} if legacy_hits else {}
+                    try:
+                        receipt = ex.attack(target["id"], timeout_ms=burst_ms, stop_on=("death",), **options)
+                    except Replan as exc:
+                        _translate_attack_replan(ex, state, target, exc)
+                    yield rec("attack", receipt, entity_id=target["id"], tactic=resolved, **options)
+                    check_interrupted(receipt)
+                    after = _current_entity(ex, state, target, radius, required=False)
+                    killed = _check_killed(receipt, after, require_receipt_killed=not legacy_hits)
                 last_hit_at = time.monotonic()
-                yield rec("attack", receipt, entity_id=target["id"], tactic="direct", max_hits=2)
-                st = state.refresh_status(ex.client, max_age_s=0)
-                after_inventory = state.refresh_inventory(ex.client)
-                after = _current_entity(ex, state, target, radius, required=False)
-                if receipt.get("interrupted_by") == "stop":
-                    raise Replan("本次近战被中断（interrupted_by=stop），未确认击杀")
-                if _check_killed(receipt, after, require_receipt_killed=False):
-                    killed = True
+                if killed or not legacy_hits:
                     break
-                _look_at_target(ex, eye_pos(st), after or target)
-                shield_raised = _set_shield_guard(ex, state, True)
-                if _hp_critical(state, st):
-                    raise Replan(f"近战期间血量危急（hp={st.get('health')}），中止交战")
-                if after is not None:
-                    target = after
-            if not killed:
-                interrupted_by = receipt.get("interrupted_by")
-                if interrupted_by:
-                    raise Replan(f"本次近战被中断（interrupted_by={interrupted_by}），未确认击杀")
-                raise Replan("本次近战未确认击杀")
-        elif resolved == "kite":
-            burst_timeout = min(timeout_ms, 3000)
-            last_hit_at = 0.0
-            for round_idx in range(max_rounds):
-                if round_idx > 0:
-                    wait_attack_cooldown(last_hit_at, weapon_cooldown_s(_held_weapon_name(state, st)))
-                    st = state.refresh_status(ex.client, max_age_s=0)
-                    if _hp_critical(state, st):
-                        raise Replan(f"风筝近战期间血量危急（hp={st.get('health')}），中止交战")
-                    fresh = _current_entity(ex, state, target, radius, required=False)
-                    if fresh is None or (type(fresh.get("health")) in (int, float) and fresh["health"] <= 0):
-                        after, killed = fresh, True
-                        break
-                    target = fresh
-                if shield_raised:
-                    shield_raised = _set_shield_guard(ex, state, False)
-                try:
-                    receipt = ex.attack(target["id"], timeout_ms=burst_timeout, max_hits=1,
-                                        stop_on=("death",))
-                except Replan as exc:
-                    _translate_attack_replan(ex, state, target, exc)
-                last_hit_at = time.monotonic()
-                yield rec("attack", receipt, entity_id=target["id"], tactic="kite", max_hits=1)
-                st = state.refresh_status(ex.client, max_age_s=0)
-                after_inventory = state.refresh_inventory(ex.client)
-                after = _current_entity(ex, state, target, radius, required=False)
-                if receipt.get("interrupted_by") == "stop":
-                    raise Replan("本次近战被中断（interrupted_by=stop），未确认击杀")
-                if _check_killed(receipt, after, require_receipt_killed=False):
-                    killed = True
-                    break
+                st = state.snapshot()
                 if has_shield:
+                    if not kite:
+                        _look_at_target(ex, eye_pos(st), after or target)
                     shield_raised = _set_shield_guard(ex, state, True)
                 if _hp_critical(state, st):
-                    raise Replan(f"风筝近战期间血量危急（hp={st.get('health')}），中止交战")
-                yaw, _, _ = _look_at_target(ex, eye_pos(st), after or target)
-                try:
-                    back_res = ex.control(back=True, ms=450, yaw=yaw, stop_on=("death",))
-                    yield rec("control", back_res, tactic="kite_backstep", entity_id=target["id"])
-                except (Replan, AttributeError) as exc:
-                    code, _ = failure(exc)
-                    if isinstance(exc, AttributeError) or code == "unsupported_api":
-                        yield rec("control", None, tactic="kite_backstep", error_code="unsupported_api")
-                        if retreat_pos is not None:
-                            mv = ex.move_to(pos=list(retreat_pos), rng=1, stop_on=("death",))
-                            yield rec("move_to", mv, tactic="kite_retreat", pos=list(retreat_pos))
-                    else:
-                        raise
+                    raise Replan(f"近战期间血量危急（hp={st.get('health')}），中止交战")
+                if kite:
+                    if can_control:
+                        yaw, _, _ = _look_at_target(ex, eye_pos(st), after or target)
+                        if controlled and not level_backstep_clear(ex, st, yaw):
+                            raise Replan("风筝近战未确认当前站位的后撤路径")
+                        check_preempted(ex, state, epoch)
+                        try:
+                            back_res = ex.control(back=True, ms=450, yaw=yaw, stop_on=("death",))
+                        except (ApiError, Replan) as exc:
+                            if failure(exc)[0] != "unsupported_api" or "抢占" in str(exc):
+                                raise
+                            yield rec("control", tactic="kite_backstep", error_code="unsupported_api")
+                            can_control = False
+                        else:
+                            yield rec("control", back_res, tactic="kite_backstep", entity_id=target["id"])
+                            check_interrupted(back_res)
+                    if not can_control and retreat_pos is not None:
+                        pos = list(retreat_pos)
+                        check_preempted(ex, state, epoch)
+                        mv = ex.move_to(pos=pos, rng=1, stop_on=("death",))
+                        yield rec("move_to", mv, tactic="kite_retreat", pos=pos)
+                        check_interrupted(mv)
                 if after is not None:
                     target = after
             if not killed:
-                raise Replan("风筝近战达到轮次上限，未确认击杀")
+                raise Replan("风筝近战达到轮次上限，未确认击杀" if kite else "本次近战未确认击杀")
+            if controlled:
+                receipt = {**receipt, "killed": True}
         else:  # bunker_hit: §4.16 + §4.17 定点无伤挥砍，绝不调 /attack 走下掩体
             consecutive_misses = 0
             last_hit_at = 0.0
@@ -591,7 +596,7 @@ def combat_melee(ex, state, entity, *, retreat_pos, timeout_ms=8000, radius=8,
     confirmed = yield from _verify_advancement(ex, advancement, advancement_polls)
     return {"receipt": receipt, "target_before": target_before, "target_after": after,
             "inventory_before": initial_inventory, "inventory_after": after_inventory,
-            "confirmed": confirmed or health == 0 or after is None, "tactic": resolved}
+            "confirmed": confirmed or health == 0 or after is None or (after or {}).get("alive") is False, "tactic": resolved}
 
 
 def shoot_projectile(ex, state, *, entity=None, pos=None, weapon="bow", charge_ms=1100,

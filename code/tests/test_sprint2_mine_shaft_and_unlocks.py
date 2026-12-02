@@ -287,19 +287,26 @@ class Sprint2HuntMobOpenFieldTests(unittest.TestCase):
         spider = {"id": 41, "name": "spider", "type": "hostile", "pos": [4.5, 64.0, 0.5], "health": 16}
         world = _OpenFieldCombatWorld({"iron_sword": 1, "shield": 1}, entities=[spider], held="iron_sword", offhand="shield")
 
-        def attack(w, entity_id, **_):
-            w.entities = [e for e in w.entities if e["id"] != entity_id]
+        def chase(w, forward, sprint, **_):
+            self.assertTrue(forward and sprint)
+            w.st["pos"] = [2.5, 64, 0.5]
+            return {"pos": w.st["pos"]}
+
+        def strike(w, hit, stop_on, **_):
+            self.assertEqual((hit, stop_on), (1, ("death",)))
+            w.entities = []
             w.items["string"] = w.items.get("string", 0) + 2
             w.seen.add(KILL_MOB)
-            return {"killed": True, "hits": 2}
+            return {"hits": [{"entity": {"id": 41}}], "hit_interval_ms": 625}
 
-        world.queue("posture", {"blocking": True}, {"blocking": False})
-        world.queue("attack", attack)
+        world.queue("control", chase, strike)
         ex, state = world.session()
         records = drive(HuntMob(target="spider", drop="string", count=2), ex, state)
+        self.assertEqual(ex.acts, ["control", "control"])
         self.assertEqual(state.count("string"), 2)
         kill_rec = next(r for r in records if r["op"] == "combat_kill_receipt")
         self.assertEqual(kill_rec["tactic"], "kite")
+        world.assert_exhausted()
 
     def test_open_field_isolated_zombie_with_iron_armor_and_blocks_uses_pillar_up(self) -> None:
         zombie = {"id": 42, "name": "zombie", "type": "hostile", "pos": [2.5, 64.0, 0.5], "health": 20}

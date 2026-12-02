@@ -127,27 +127,32 @@ class TestEncounterHardModeTactics(unittest.TestCase):
         self.sleep_patch.start()
         self.addCleanup(self.sleep_patch.stop)
 
-    def test_auto_tactic_kites_creeper_with_max_hits_1_and_backstep(self):
-        creeper = _mob("creeper", identifier=77, pos=(3.5, 64.0, 0.5), health=20)
+    def test_auto_tactic_kites_creeper_with_single_strikes_and_backstep(self):
+        creeper = _mob("creeper", identifier=77, pos=(2.5, 64.0, 0.5), health=20)
         world = HardCombatWorld({"iron_sword": 1}, entities=[creeper], held="iron_sword")
 
-        def hit_1(w, entity_id, max_hits=None, **_):
-            self.assertEqual(max_hits, 1)
+        def hit_1(w, hit, **_):
+            self.assertEqual(hit, 1)
             w.entities[0]["health"] = 10
-            return {"killed": False, "hits": 1}
+            return {"hits": [{"entity": {"id": 77}}], "hit_interval_ms": 625}
 
         def backstep(w, **req):
             self.assertTrue(req.get("back"))
             self.assertEqual(req.get("ms"), 450)
-            return {"moved": 1.8, "pos": list(w.st["pos"])}
+            w.st["pos"] = [-1.3, 64, 0.5]
+            return {"moved": 1.8, "pos": w.st["pos"]}
 
-        def hit_2(w, entity_id, max_hits=None, **_):
-            self.assertEqual(max_hits, 1)
+        def approach(w, forward, sprint, **_):
+            self.assertTrue(forward and sprint)
+            w.st["pos"] = [0.5, 64, 0.5]
+            return {"pos": w.st["pos"]}
+
+        def hit_2(w, hit, **_):
+            self.assertEqual(hit, 1)
             w.entities = []
-            return {"killed": True, "hits": 1}
+            return {"hits": [{"entity": {"id": 77}}], "hit_interval_ms": 625}
 
-        world.queue("attack", hit_1, hit_2)
-        world.queue("control", backstep)
+        world.queue("control", hit_1, backstep, approach, hit_2)
         ex, state = world.session()
 
         res, steps = _drive_ret(
@@ -157,26 +162,26 @@ class TestEncounterHardModeTactics(unittest.TestCase):
 
         self.assertEqual(res["tactic"], "kite")
         self.assertTrue(res["confirmed"])
-        self.assertEqual(ex.acts, ["attack", "control", "attack"])
-        self.assertEqual([s["op"] for s in steps], ["attack", "control", "attack"])
+        self.assertEqual(ex.acts, ["control"] * 4)
+        self.assertEqual([s.get("tactic") or s.get("reason") for s in steps],
+                         ["combat_strike", "kite_backstep", "combat_chase", "combat_strike"])
         world.assert_exhausted()
 
     def test_kite_with_offhand_shield_blocks_between_hits_and_clears_on_abort(self):
-        creeper = _mob("creeper", identifier=78, pos=(3.5, 64.0, 0.5), health=20)
+        creeper = _mob("creeper", identifier=78, pos=(2.5, 64.0, 0.5), health=20)
         world = HardCombatWorld({"iron_sword": 1, "shield": 1}, entities=[creeper], held="iron_sword", offhand="shield")
 
-        def hit_1(w, **_):
+        def hit_1(w, hit, **_):
+            self.assertEqual(hit, 1)
             w.entities[0]["health"] = 10
-            return {"killed": False, "hits": 1}
+            return {"hits": [{"entity": {"id": 78}}], "hit_interval_ms": 625}
 
-        world.queue("attack", hit_1)
-        world.queue("control", {"moved": 1.5})
+        world.queue("control", hit_1, {"moved": 1.5})
         ex, state = world.session()
 
         flow = combat_melee(ex, state, creeper, retreat_pos=(-1.5, 64.0, 0.5), tactic="auto")
-        # Step 1: attack(max_hits=1)
         first = next(flow)
-        self.assertEqual(first["op"], "attack")
+        self.assertEqual((first["op"], first["hit"]), ("control", 1))
         # Step 2: shield raises then control(back=True)
         second = next(flow)
         self.assertEqual(second["op"], "control")
@@ -244,7 +249,7 @@ class TestEncounterHardModeTactics(unittest.TestCase):
         self.assertEqual(ex.acts, ["control", "control"])
         world.assert_exhausted()
 
-    def test_direct_with_offhand_shield_uses_max_hits_2_and_raises_shield_between_bursts(self):
+    def test_legacy_direct_with_offhand_shield_uses_max_hits_2_and_raises_shield_between_bursts(self):
         skel = _mob("skeleton", identifier=51, pos=(4.5, 64.0, 0.5), health=20)
         world = HardCombatWorld(
             {"iron_sword": 1, "shield": 1},
@@ -252,6 +257,7 @@ class TestEncounterHardModeTactics(unittest.TestCase):
             held="iron_sword",
             offhand="shield",
         )
+        world.supports = lambda route: False if route == "control" else None
 
         def burst_1(w, max_hits=None, **_):
             self.assertEqual(max_hits, 2)
@@ -296,8 +302,8 @@ class TestEncounterHardModeTactics(unittest.TestCase):
             ex,
         )
         self.assertEqual(res["tactic"], "kite")
-        self.assertEqual(ex.acts, ["attack", "control", "move_to", "attack"])
-        self.assertEqual(steps[1]["error_code"], "unsupported_api")
+        self.assertEqual(ex.acts, ["control", "attack", "move_to", "attack"])
+        self.assertEqual(steps[0]["error_code"], "unsupported_api")
         world.assert_exhausted()
 
     @staticmethod
@@ -534,23 +540,35 @@ class TestHuntMobHardMode(unittest.TestCase):
         world.equip_expected()
         world.equip_expected()
 
-        def hit_1(w, max_hits=None, **_):
-            self.assertEqual(max_hits, 1)
-            w.entities[0]["health"] = 10
-            return {"killed": False, "hits": 1}
+        def approach(w, forward, **_):
+            self.assertTrue(forward)
+            w.st["pos"] = [3.5, 64, 0.5]
+            return {"pos": w.st["pos"]}
 
-        def hit_2(w, max_hits=None, **_):
-            self.assertEqual(max_hits, 1)
+        def hit_1(w, hit, **_):
+            self.assertEqual(hit, 1)
+            w.entities[0]["health"] = 10
+            return {"hits": [{"entity": {"id": 301}}], "hit_interval_ms": 625}
+
+        def backstep(w, back, ms, **_):
+            self.assertTrue(back)
+            self.assertEqual(ms, 450)
+            w.st["pos"] = [2.0, 64, 0.5]
+            w.entities[0]["pos"] = [4.0, 64, 0.5]
+            return {"pos": w.st["pos"]}
+
+        def hit_2(w, hit, **_):
+            self.assertEqual(hit, 1)
+            self.assertFalse(w.st.get("blocking"))
             w.entities = []
             w.seen.add(KILL_MOB)
-            return {"killed": True, "hits": 1}
+            return {"hits": [{"entity": {"id": 301}}], "hit_interval_ms": 625}
 
-        world.queue("attack", hit_1, hit_2)
-        world.queue("control", {"moved": 1.6})
+        world.queue("control", approach, hit_1, backstep, hit_2)
         ex, state = world.session()
 
         steps = drive(HuntMob(target="creeper"), ex, state)
-        self.assertEqual(ex.acts, ["equip", "equip", "attack", "control", "attack"])
+        self.assertEqual(ex.acts, ["equip", "equip"] + ["control"] * 4)
         self.assertFalse(world.st.get("blocking"))
         kill_rec = next(s for s in steps if s and s["op"] == "combat_kill_receipt")
         self.assertEqual(kill_rec["tactic"], "kite")
@@ -574,19 +592,24 @@ class TestHuntMobHardMode(unittest.TestCase):
             w.items["bucket"] = 1
             return {"interacted": True}
 
-        def kite_kill(w, max_hits=None, **_):
-            self.assertEqual(max_hits, 1)
+        def approach(w, forward, **_):
+            self.assertTrue(forward)
+            w.st["pos"] = [1.5, 64, 0.5]
+            return {"pos": w.st["pos"]}
+
+        def kite_kill(w, hit, **_):
+            self.assertEqual(hit, 1)
             w.entities = [e for e in w.entities if e["id"] != 401]
             w.seen.add(KILL_MOB)
-            return {"killed": True, "hits": 1}
+            return {"hits": [{"entity": {"id": 401}}], "hit_interval_ms": 625}
 
         world.queue("equip", equip_and_ambush)
         world.queue("interact", dump_water)
-        world.queue("attack", kite_kill)
+        world.queue("control", approach, kite_kill)
         ex, state = world.session()
 
         steps = drive(HuntMob(), ex, state)
-        self.assertEqual(ex.acts, ["equip", "interact", "attack"])
+        self.assertEqual(ex.acts, ["equip", "interact", "control", "control"])
         defense = [s for s in steps if s and s["op"] == "combat_crowd_defense"]
         self.assertEqual(defense[0]["result"]["method"], "water_bucket")
         world.assert_exhausted()
