@@ -1062,6 +1062,7 @@ def craft_mine_exit_pick(ex: Executor, state: State) -> Generator[dict, None, No
     def eligible() -> bool:
         return state.world_scope() == wait.scope and _safe_pick_stance(state.st)
 
+    retreat_block = "无已核实退路"
     while eligible():
         if dim != "overworld" or _surface_reached(ex, cur, reference, shaft_entry=entry):
             _PICK_WAITS.pop(state, None)
@@ -1092,11 +1093,14 @@ def craft_mine_exit_pick(ex: Executor, state: State) -> Generator[dict, None, No
             break
         timeout = budget.timeout()
         if timeout < 1:
-            # A verified continuation is not a same-site retry; keep the visited set.
             if stance != start:
-                wait.exhausted = None
-                yield rec("mine_exit_retreat_progress", pos=list(cur))
-                return
+                _fresh_inventory(ex, state)
+                pick = pickaxe_for_ore(state, wait.ore) if wait.ore else best_pickaxe(state)
+                if eligible() and not state.inventory_dirty and pick is not None and not _worn_pick(state):
+                    _PICK_WAITS.pop(state, None)
+                    return
+                card_hit("C-429", "退步耗尽预算且未确认可用镐，交回井下补镐退避")
+            retreat_block = "本轮步行预算已耗尽"
             break
         dest = landings[0]
         wait.tried.add(dest)
@@ -1115,7 +1119,7 @@ def craft_mine_exit_pick(ex: Executor, state: State) -> Generator[dict, None, No
             and all(p in wait.tried for p in wait.observation.landings)):
         _release_pick_wait(state, wait.scope, wait.exhausted.cell, wait.exhausted_at, "确认缺料且无可用工作台或未试退路")
     reason = wait.exhausted_reason.reason if wait.exhausted_reason is not None else "无可用工作台"
-    raise _blocked_climb_pick(state, f"{reason}；无已核实退路")
+    raise _blocked_climb_pick(state, f"{reason}；{retreat_block}")
 
 
 def _record_preserved_ore(state: State, cell: Sequence[int], name: str, dim: str, st: dict) -> None:

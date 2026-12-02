@@ -92,6 +92,42 @@ class MineExitPickRecoveryTests(unittest.TestCase):
         self.assertEqual(state.count("stone_pickaxe"), 1)
         self.assertFalse(mine_return.mine_exit_recovery_active(state))
 
+    def test_retreat_budget_exhaustion_requires_usable_pick_to_complete(self):
+        for loadout in ("missing", "worn", "late_pick"):
+            with self.subTest(loadout=loadout):
+                self.clock.return_value = 100.0
+                world, ex, state, _ = self.start(
+                    items={"oak_planks": 2, "cobblestone": 3}, table=True, worn=loadout == "worn",
+                )
+                world.fault = "window_timeout"
+                # A covered corridor offers a second retreat step, but the first uses up the budget.
+                for x in (-1, -2):
+                    del world.blocks[x, 59, 0], world.blocks[x, 60, 0]
+
+                def retreat():
+                    for step in mine_return.craft_mine_exit_pick(ex, state):
+                        if step["op"] == "craft":
+                            self.clock.return_value += 8.0
+                        elif step["op"] == "move_to":
+                            self.clock.return_value += 4.0
+                            if loadout == "late_pick":
+                                world.items["stone_pickaxe"] = 1
+                        yield step
+
+                if loadout == "late_pick":
+                    drive(retreat(), ex, state)
+                    self.assertEqual(state.count("stone_pickaxe"), 1)
+                    self.assertFalse(mine_return.mine_exit_recovery_active(state))
+                else:
+                    with self.assertRaises(EnvBlocked) as caught:
+                        drive(retreat(), ex, state)
+                    self.assertEqual(caught.exception.missing_predicate, "mine_exit_pickaxe")
+                    self.assertEqual(state.count("stone_pickaxe"), 0)
+                    self.assertFalse(mine_return.mine_exit_pick_request(state)[0])
+                    self.assertEqual(mine_return.mine_exit_pick_backoff_remaining(state), 20.0)
+                self.assertEqual(ex.acts, ["craft", "move_to"])
+                self.assertEqual(state.pos, [-0.5, 59.0, 0.5])
+
     def test_third_failure_releases_wait_and_cools_only_that_cell(self):
         world, ex, state, planner = self.start(items={"oak_planks": 2, "cobblestone": 3}, table=True)
         world.fault = "gained=0"
