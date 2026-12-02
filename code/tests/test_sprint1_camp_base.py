@@ -794,6 +794,89 @@ class ManageCampChestSkillTests(unittest.TestCase):
         self.assertEqual(world_b.blocks.get(tuple(camp_b["chest"])), "chest")
         self.assertEqual(world_b.blocks.get(tuple(camp_b["crafting_table"])), "crafting_table")
 
+    def test_setup_skips_neighbor_cell_intersecting_player_box(self):
+        world = CampGridWorld(
+            pos=(0.75, 64.0, 0.5),
+            blocks={**self._flat_floor(), (3, 64, 0): "crafting_table"},
+            items={"oak_planks": 8},
+        )
+        ex, state = world.session()
+        skill = make("manage_camp_chest", {"mode": "setup"})
+
+        drive(skill, ex, state)
+
+        self.assertEqual(ex.acts, ["craft", "place"])
+        self.assertEqual(world.blocks.get((-1, 64, 0)), "chest")
+        self.assertEqual(memo_for(state).get_camp()["chests"]["kit"], [-1, 64, 0])
+        self.assertEqual(skill.verify_done(state), "")
+
+    def test_setup_reselects_from_fresh_stance_after_clearing_cover(self):
+        world = CampGridWorld(
+            blocks={
+                **self._flat_floor(), (1, 64, 0): "short_grass",
+                (-1, 64, 0): "short_grass", (-1, 65, 0): "stone",
+            },
+            items={"chest": 1},
+        )
+        ex, state = world.session()
+        dig = world.dig
+
+        def drift_during_dig(*args, **kwargs):
+            receipt = dig(*args, **kwargs)
+            world.st["pos"] = [0.75, 64.0, 0.75]
+            return receipt
+
+        with patch.object(world, "dig", side_effect=drift_during_dig):
+            drive(make("manage_camp_chest", {"mode": "setup"}), ex, state)
+
+        # 新站位也挡住 +Z；-X 虽不相交但箱顶不空，改放 -Z。
+        self.assertEqual(ex.acts, ["dig", "place"])
+        self.assertEqual(world.blocks.get((0, 64, -1)), "chest")
+        self.assertEqual(memo_for(state).get_camp()["chests"]["kit"], [0, 64, -1])
+
+    def test_setup_does_not_retry_original_target_after_gateway_collision(self):
+        world = CampGridWorld(blocks=self._flat_floor(), items={"chest": 1})
+        ex, state = world.session()
+        place = world.place
+
+        def reject_first_target(item, pos, **kwargs):
+            if pos == [1, 64, 0]:
+                # The gateway caught a transient overlap; the next status is centered again.
+                raise ApiError("blocked_by_self", "inside own hitbox")
+            return place(item, pos, **kwargs)
+
+        with patch.object(world, "place", side_effect=reject_first_target) as place_attempt:
+            drive(make("manage_camp_chest", {"mode": "setup"}), ex, state)
+
+        self.assertEqual([call.args[1] for call in place_attempt.call_args_list], [[1, 64, 0], [-1, 64, 0]])
+        self.assertEqual(world.blocks.get((-1, 64, 0)), "chest")
+        self.assertEqual(memo_for(state).get_camp()["chests"]["kit"], [-1, 64, 0])
+
+    def test_setup_uses_ring_search_when_all_supported_candidates_overlap(self):
+        world = CampGridWorld(
+            pos=(0.75, 64.0, 0.75),
+            blocks={
+                **{(x, 63, z): "stone" for x in (0, 1) for z in (0, 1)},
+                (8, 63, 0): "stone", (0, 63, 8): "stone",
+            },
+            items={"chest": 1},
+        )
+        ex, state = world.session()
+
+        move_to = world.move_to
+
+        def land_at_edge(*args, pos, **kwargs):
+            return move_to(*args, pos=[pos[0] + 0.25, pos[1], pos[2] + 0.25], **kwargs)
+
+        with patch.object(world, "move_to", side_effect=land_at_edge):
+            with self.assertRaises(EnvBlocked) as blocked:
+                drive(make("manage_camp_chest", {"mode": "setup"}), ex, state)
+
+        self.assertEqual(blocked.exception.missing_predicate, "camp_place_spot")
+        self.assertEqual(ex.acts, ["move_to"] * 3)
+        self.assertEqual(world.items["chest"], 1)
+        self.assertIsNone(memo_for(state).get_camp())
+
     def test_setup_only_clears_ground_cover_at_table_and_chest_cells(self):
         floor = self._flat_floor(-2, 2, -2, 2)
         cover = {(x, y + 1, z): "short_grass" for x, y, z in floor}

@@ -28,10 +28,11 @@ from .field import (
 )
 from .items import AIR, NAV_FAIL_CODES, PICKAXE_ORDER, STONE_OR_BETTER_PICKS, bare, is_safe_solid_floor
 from .mine_return import is_underground_in_mine, return_to_surface_from_mine
+from .nav import overlaps_player_aabb
 from .observations import refresh_inventory
 from .recipes import _table_position, craft_recipe
 from .registry import register
-from .sightline import block_cell, can_reach_block, eye_to_block_dist, point3
+from .sightline import block_cell, can_reach_block, eye_to_block_dist, feet_pos, point3
 from .windows import is_storage_window, put_window_item, take_container_item, window_view
 from .world_memo import ALL_LOG_BLOCKS, memo_for
 
@@ -50,15 +51,22 @@ def _bounded_move_to(ex: "Executor", pos: Sequence[float], *, rng: int = 2, time
     except TypeError:
         return ex.move_to(pos=dest, rng=rng)
 
+
+def _no_camp_place_spot() -> EnvBlocked:
+    return EnvBlocked("周围未找到可安全放置营地设施的实心支撑空位", missing_predicate="camp_place_spot", searched_volume="角色周围 1 格实心支撑平面", wake_on="chunk_moved")
+
+
 def _find_place_spot(
     ex: "Executor", state: "State", *, require_top_air: bool = True, avoid_chests: Sequence[tuple[int, int, int]] = (),
+    exclude: tuple[int, int, int] | None = None,
 ) -> tuple[int, int, int]:
     status = state.refresh_status(ex.client, max_age_s=0)
-    px, py, pz = block_cell(status.get("pos"))
+    player = feet_pos(status)
+    px, py, pz = block_cell(player)
     for dy in (0, 1, -1):
         for dx, dz in _ADJACENT:
             cand = (px + dx, py + dy, pz + dz)
-            if (cand[0] == px and cand[2] == pz and abs(cand[1] - py) <= 1) or _is_protected_cell(cand):
+            if cand == exclude or _is_protected_cell(cand):
                 continue
             if avoid_chests and _adjacent_to_any_chest(cand, avoid_chests):
                 continue
@@ -67,38 +75,58 @@ def _find_place_spot(
             if (is_safe_solid_floor(_observed_block(ex, (cand[0], cand[1] - 1, cand[2])))
                     and (not require_top_air or bare(_observed_block(ex, (cand[0], cand[1] + 1, cand[2])).get("name")) in AIR)
                     and can_reach_block(ex, status, cand, reach=INTERACT_EYE_REACH)):
+                if overlaps_player_aabb(player, cand):
+                    card_hit("C-208", "营地选点跳过与玩家碰撞箱相交的合规候选")
+                    continue
                 return cand
-    raise EnvBlocked("周围未找到可安全放置营地设施的实心支撑空位", missing_predicate="camp_place_spot", searched_volume="角色周围 1 格实心支撑平面", wake_on="chunk_moved")
+    raise _no_camp_place_spot()
+
 
 def _place_with_protection_retry(
     ex: "Executor", state: "State", item: str, dim: str, *, require_top_air: bool = True, avoid_chests: Sequence[tuple[int, int, int]] = (),
 ):
     memo = memo_for(state)
     for ring_idx in range(4):
-        try:
-            spot = _find_place_spot(ex, state, require_top_air=require_top_air, avoid_chests=avoid_chests)
-        except EnvBlocked:
-            if ring_idx >= 3:
-                raise
-            px, py, pz = block_cell(state.refresh_status(ex.client, max_age_s=0).get("pos"))
-            dx, dz = _RING_SHIFTS[ring_idx % len(_RING_SHIFTS)]
-            dest = [px + dx + 0.5, float(py), pz + dz + 0.5]
-            yield rec("move_to", _bounded_move_to(ex, dest, rng=2, timeout=30.0), pos=dest)
-            continue
-        try:
-            yield from place_block(ex, state, item, spot)
-            return spot
-        except Replan as exc:
-            if failure(exc)[0] != "protected_region":
-                raise
-            _record_protected_cell(spot, memo, dim)
-            yield rec("protected_region_skip", item=item, pos=list(spot))
-            if ring_idx >= 3:
-                raise
-            dx, dz = _RING_SHIFTS[ring_idx % len(_RING_SHIFTS)]
-            dest = [spot[0] + dx + 0.5, float(spot[1]), spot[2] + dz + 0.5]
-            yield rec("move_to", _bounded_move_to(ex, dest, rng=2, timeout=30.0), pos=dest)
-    raise EnvBlocked(f"多次绕开保护区后仍无法放置 {item}", missing_predicate="camp_place_spot", searched_volume="出生点保护区外缘环带", wake_on="chunk_moved")
+        exclude = None
+        ring_origin = None
+        for _ in range(2):
+            try:
+                spot = _find_place_spot(
+                    ex, state, require_top_air=require_top_air, avoid_chests=avoid_chests, exclude=exclude,
+                )
+            except EnvBlocked:
+                if ring_idx >= 3:
+                    raise
+                break
+            if exclude is not None:
+                card_hit("C-208", "放置因自身碰撞被拒后按新鲜站位补试另一格")
+            try:
+                yield from place_block(ex, state, item, spot)
+                return spot
+            except Replan as exc:
+                code, _ = failure(exc)
+                if code == "blocked_by_self":
+                    yield rec("self_overlap_skip", item=item, pos=list(spot))
+                    if exclude is None:
+                        exclude = spot
+                        continue
+                    if ring_idx >= 3:
+                        raise _no_camp_place_spot() from exc
+                    break
+                if code != "protected_region":
+                    raise
+                _record_protected_cell(spot, memo, dim)
+                yield rec("protected_region_skip", item=item, pos=list(spot))
+                if ring_idx >= 3:
+                    raise
+                ring_origin = spot
+                break
+        if ring_origin is None:
+            ring_origin = block_cell(state.refresh_status(ex.client, max_age_s=0).get("pos"))
+        px, py, pz = ring_origin
+        dx, dz = _RING_SHIFTS[ring_idx]
+        dest = [px + dx + 0.5, float(py), pz + dz + 0.5]
+        yield rec("move_to", _bounded_move_to(ex, dest, rng=2, timeout=30.0), pos=dest)
 
 
 def _has_single_wood_planks(state: "State", target_planks: int) -> bool:
