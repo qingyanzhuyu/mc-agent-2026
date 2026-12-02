@@ -660,6 +660,7 @@ class StrategyOrchestrator:
                 urgent.skill, urgent.source, urgent.reason, objective=self.current_objective,
                 objective_source=self.current_objective.source if self.current_objective else None,
                 safety_escape=urgent.safety_escape,
+                idle_wake_on=urgent.idle_wake_on,
             )
 
         self.active_expansion_holds(state, now)
@@ -693,6 +694,7 @@ class StrategyOrchestrator:
                 objective_source=self.current_objective.source if self.current_objective else None,
                 objective_trigger=fired_trigger,
                 safety_escape=proactive.safety_escape,
+                idle_wake_on=proactive.idle_wake_on,
             )
 
         # Like the regular dispatch path, probe at most two objectives in one tick.

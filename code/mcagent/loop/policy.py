@@ -159,6 +159,7 @@ class PlanDecision:
     cooldown_remaining_s: Optional[float] = None
     routine_fallback: bool = False
     objective_deferred: bool = False  # Safety/返表暂扣战术，未尝试展开目标。
+    idle_wake_on: Optional[str] = None
 
 
 def _needs_surface_food(food: float, hp: float) -> bool:
@@ -996,7 +997,8 @@ class RulePlanner:
                 if not skill.is_cooling():
                     card_hit("C-165", "返表失镐，派发就地补镐或沿已知退路换位")
                     return PlanDecision(skill, "rule", "返表失镐，核实就地补镐或沿已知退路换位")
-        return PlanDecision(None, "idle", "返表失镐，避险等待配方、工作台或退路变化")
+        return PlanDecision(None, "idle", "返表失镐，避险等待配方、工作台或退路变化",
+                            idle_wake_on="mine_exit_pick_site_changed")
 
     def _env_recovery_cell(self, state: State) -> tuple[str, int, int]:
         death_epoch = state.death_epoch
@@ -1687,7 +1689,8 @@ class RulePlanner:
                 except (TypeError, ValueError):
                     pass
             if hdist >= 16.0:
-                return PlanDecision(None, "idle", f"低血量自然回血驻留 (hp={hp:.1f}, food={food:.0f})")
+                return PlanDecision(None, "idle", f"低血量自然回血驻留 (hp={hp:.1f}, food={food:.0f})",
+                                    idle_wake_on="health_recovered")
         return None
 
     def _has_first_iron(self, state: State) -> bool:
@@ -2169,7 +2172,8 @@ class RulePlanner:
                    for name, args in shelter_work_candidates(state, info, now=now))
 
     def _choose_shelter_work(self, state: State, st: Mapping[str, Any], info: dict) -> PlanDecision:
-        if info.get("opening") or should_open_shelter(state, st):
+        opening = info.get("opening") or should_open_shelter(state, st)
+        if opening:
             if (leave := self._try_make("night_shelter", {}, state)) is not None:
                 return PlanDecision(leave, "rule", "从已记录的避难所出口出坑")
             if shelter_hazard(state, st) and (escape := self._choose_safety_escape(state)) is not None:
@@ -2193,7 +2197,8 @@ class RulePlanner:
                     and (wait := self._try_make("night_shelter", {}, state)) is not None):
                 card_hit("C-242", "封口洞内圆石已足，派发等待")
                 return PlanDecision(wait, "rule", "洞内圆石库存已足，封口等待可采矿石、室内作业或天亮")
-        return PlanDecision(None, "idle", "封口避难所内驻留，等待安全作业或天亮")
+        return PlanDecision(None, "idle", "封口避难所内驻留，等待安全作业或天亮",
+                            idle_wake_on="day" if not opening else None)
 
     def _night_surface_guard(self, state: State, st: Mapping[str, Any], reason: str) -> Optional[PlanDecision]:
         if (shelter := self._try_make("night_shelter", {}, state)) is not None:
@@ -2395,7 +2400,7 @@ class RulePlanner:
                 and safe_for_night_work(state, st, clear_dist=12.0)):
             # Local cooking, lease pickup and iron gear have already had priority.
             card_hit("C-242", "安全矿道圆石已足，原地等待而非外迁")
-            return PlanDecision(None, "idle", "夜间圆石库存已足，留在矿道等待就地作业")
+            return PlanDecision(None, "idle", "夜间圆石库存已足，留在矿道等待就地作业", idle_wake_on="day")
         return None
 
     def choose(self, state: State) -> PlanDecision:
@@ -2782,6 +2787,7 @@ class CampaignPlanner:
             return PlanDecision(
                 None, "idle", f"focus 目标 {skill.goal} 冷却中",
                 cooldown_blocked=True, blocked_goal_id=self.target_goal,
+                cooldown_remaining_s=max(0.0, skill_base._COOLDOWN.get(skill.cooldown_key(state), 0.0) - time.time()),
             )
         if not skill.can_start(state):
             return PlanDecision(None, "idle", f"focus 技能参数 {self.focus_args} 当前不可启动")

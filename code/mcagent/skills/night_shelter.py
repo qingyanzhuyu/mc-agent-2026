@@ -54,6 +54,7 @@ _LANDING_PROBE_LIMIT = 3
 _SHORT_DROP_RESERVE_S = 1.0
 _ENTRY_MOVE_FAILURE_LIMIT = 2
 _SHELTER_PATH_FAILURES = frozenset({"path_not_found", "stalled"})
+SHELTER_DAWN_TICK = 23500
 _DAWN_SAFE_HOSTILE_DIST = 12.0
 _DAWN_UNDEAD_TRACK_DIST = 18
 _DAWN_REROUTE_DIST = 16
@@ -325,7 +326,7 @@ def is_night_shelter_window(st: Mapping[str, Any]) -> bool:
     tod = st.get("time_of_day")
     if _is_finite_num(tod):
         tod_mod = float(tod) % 24000.0
-        return 12600.0 <= tod_mod <= 23500.0
+        return 12600.0 <= tod_mod <= SHELTER_DAWN_TICK
     return st.get("is_day") is False
 
 
@@ -333,7 +334,7 @@ def is_night_pickaxe_window(st: Mapping[str, Any]) -> bool:
     """补镐可以早于避难窗口；不要提前派发地表封洞。"""
     tod = st.get("time_of_day")
     if _is_finite_num(tod):
-        return bare(st.get("dimension") or "overworld") == "overworld" and 11800 <= tod % 24000 < 23500
+        return bare(st.get("dimension") or "overworld") == "overworld" and 11800 <= tod % 24000 < SHELTER_DAWN_TICK
     return is_night_shelter_window(st)
 
 
@@ -419,7 +420,7 @@ def _dawn_reached(st: Mapping[str, Any]) -> bool:
     if not _is_finite_num(tod):
         return st.get("is_day") is True
     tod_mod = tod % 24000.0
-    return tod_mod >= 23500.0 or not is_night_shelter_window(st)
+    return tod_mod >= SHELTER_DAWN_TICK or not is_night_shelter_window(st)
 
 
 def should_open_shelter(state: "State", st: Mapping[str, Any]) -> bool:

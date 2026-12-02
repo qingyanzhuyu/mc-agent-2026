@@ -33,8 +33,10 @@ from ..skills.combat_eval import (
 from ..skills.iron import SmeltIron, SmeltSafetyInterrupted
 from ..skills.items import bare, is_safe_solid_floor
 from ..skills.mine_return import observe_mine_exit_recovery
+from ..skills.night_shelter import SHELTER_DAWN_TICK, is_night_pickaxe_window
 from ..skills.ore_ledger import ores_for_dimension, record_ore_observations
 from ..skills.shelter_work import clear_shelter_mining_safety_pause
+from ..skills.sightline import block_cell
 from ..skills.world_memo import (
     BIOME_BLOCK_FINGERPRINTS, SIGN_BLOCKS, STRUCTURE_FINGERPRINTS, entity_landmark_tags, memo_for,
 )
@@ -361,6 +363,7 @@ class MainLoop:
         return True
 
     def _relog_clear_hostiles(self, trigger: HostileRelog, chunk: tuple[str, int, int]) -> None:
+        self._end_dispatch_idle("reconnect")
         self._fast_fail_streak = None
         self._relog_after = self._clock() + _RELOG_COOLDOWN_S
         self.log(f"[loop] relog_mob_clear: {trigger.reason} ({len(trigger.hostiles)} hostiles, threat={trigger.threat})")
@@ -963,6 +966,7 @@ class MainLoop:
             try:
                 self._refresh_world_state(inventory_only=inventory_only, force_status=force_status)
             except ApiError as e:
+                self._end_dispatch_idle("observation_unavailable")
                 if e.code == "not_ready":
                     self._refresh_not_ready_streak += 1
                     st = self.state.st
@@ -999,6 +1003,7 @@ class MainLoop:
         death_signaled: bool = False,
     ) -> bool:
         """仅在真实死亡恢复后返回 True；非致命恢复失败留给下一拍。"""
+        self._end_dispatch_idle("session_recovery")
         self._fast_fail_streak = None
         try:
             recovered_death = self._recover_session_or_respawn(
@@ -1029,6 +1034,7 @@ class MainLoop:
     def _defer_unready_dispatch(self, pre_inv_fp: dict[str, int]) -> bool:
         if not self._status_unready(self.state.st):
             return False
+        self._end_dispatch_idle("not_ready")
         self._pending_session_recovery = _PendingSessionRecovery(pre_inv_fp, waiting_for_spawn=True)
         return True
 
@@ -1290,6 +1296,50 @@ class MainLoop:
                 triggered_death_loop=triggered_death_loop,
             )
 
+    def _end_dispatch_idle(self, reason: str) -> None:
+        if (finish := getattr(self.observer, "end_dispatch_idle", None)) is not None:
+            finish(self.state, reason)
+
+    def _observe_dispatch_idle(self, decision: PlanDecision, last_env_scope: Optional[str]) -> None:
+        observe = getattr(self.observer, "on_dispatch_idle", None)
+        if observe is None:
+            return
+        st = self.state.st
+        pos = self._pos_tuple(st)
+        if not st.get("ready") or self._is_dead_now() or pos is None:
+            self._end_dispatch_idle("not_ready")
+            return
+        objective = getattr(decision, "objective", None) or getattr(self.planner, "current_objective", None)
+        goal_id = (getattr(objective, "goal_id", None) or self.config.target_goal
+                   or getattr(decision, "blocked_goal_id", None) or getattr(self.planner, "focus_skill", None))
+        wake_on = getattr(decision, "idle_wake_on", None)
+        deadline_mono = deadline_tod = None
+        environment = None
+        if self.state.in_safe_mode:
+            wake_on = "safe_mode_elapsed"
+            deadline_mono = self.state.safe_mode_until
+        elif wake_on == "day":
+            tod = st.get("time_of_day")
+            if isinstance(tod, (int, float)) and math.isfinite(tod) and is_night_pickaxe_window(st):
+                deadline_tod = SHELTER_DAWN_TICK
+        else:
+            if goal_id and (blocked_targets := getattr(self.planner, "blocked_targets", None)) is not None:
+                blocks = blocked_targets(self.state, goal_id, refresh=False)
+                environment = next(iter(blocks.values()), None)
+            if environment is None and last_env_scope is not None:
+                block_for_scope = getattr(getattr(self.planner, "rules", None), "environment_block", None)
+                if block_for_scope is not None:
+                    environment = block_for_scope(last_env_scope)
+            if environment is not None:
+                wake_on = wake_on or environment.wake_on
+            elif getattr(decision, "cooldown_blocked", False):
+                wake_on = "cooldown_expired"
+                if (remaining := getattr(decision, "cooldown_remaining_s", None)) is not None:
+                    deadline_mono = time.monotonic() + remaining
+        observe(self.state, foot_cell=block_cell(pos), reason=decision.reason, goal_id=goal_id,
+                wake_on=wake_on, deadline_mono=deadline_mono, deadline_tod=deadline_tod,
+                environment=environment)
+
     def run(self) -> RunResult:
         started_mono = time.monotonic()
         steps = 0
@@ -1298,6 +1348,7 @@ class MainLoop:
         deaths_recovered = 0
         stop_reason = "stopped"
         active_skill: Optional[Skill] = None
+        last_env_scope: Optional[str] = None
         refresh_after_relog = False
 
         monitor = (
@@ -1409,6 +1460,7 @@ class MainLoop:
                     continue
 
                 if self._is_dead_now():
+                    self._end_dispatch_idle("death")
                     if self.config.stop_on_death:
                         self._record_death_and_stop(pre_inv_fp, cause_hint="status_dead")
                         stop_reason = "death_stopped"
@@ -1541,6 +1593,7 @@ class MainLoop:
                         self._idle_spin_count = 0
 
                     if decision.skill is None:
+                        self._observe_dispatch_idle(decision, last_env_scope)
                         observe_mine_exit_recovery(self.executor, self.state)
                         self._maybe_radar_scan(idle=True)
                         if self.config.idle_sleep_s > 0:
@@ -1559,6 +1612,7 @@ class MainLoop:
                     continue
 
                 active_skill = decision.skill
+                last_env_scope = None
                 skill_start_pos = self._pos_tuple(self.state.st)
                 self.log(f"[loop] -> {active_skill} ({decision.source}: {decision.reason})")
                 verifier = getattr(active_skill, "verify_done", None)
@@ -1752,6 +1806,7 @@ class MainLoop:
                         if environment is not None:
                             self._path_failures.pop(scope, None)
                             self.planner.record_environment_block(active_skill, environment, self.state)
+                            last_env_scope = scope
                         else:
                             skills_replan += 1
                             if code in ("path_not_found", "stalled") and not needs_session_recovery and not route_deferred:
@@ -1926,6 +1981,7 @@ class MainLoop:
                         self._sleep(retry_delay)
 
         finally:
+            self._end_dispatch_idle("run_end")
             if active_skill is not None:
                 active_skill.abort()
             release_materials = getattr(self.planner, "release_skill_materials", None)

@@ -21,9 +21,11 @@ import statistics
 import subprocess
 import time
 from collections import deque
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Mapping, Optional
 
+from ..cardhit import card_hit
 from ..runtime import EnvBlocked, State, _inv_fingerprint
 from ..skills.items import AIR, bare
 from .draft_scores import ADVANCEMENT_SCORES_V2
@@ -44,6 +46,7 @@ _ITEM_MILESTONES: tuple[tuple[str, tuple[str, ...], int], ...] = (
 )
 
 _SEVERITY_RANK = {"P0": 0, "P1": 1, "P2": 2, "P3": 3}
+_DISPATCH_IDLE_STALL_S = 60.0
 
 # 站位/工况前置未确认类环境变量：属于局部作业站位或本地前置准备问题，不等于真实资源枯竭（如 wood / exposed_iron / plantable_seed）
 _STANCE_ONLY_ENV_PREDICATES: frozenset[str] = frozenset({
@@ -84,6 +87,19 @@ _MOB_COMBAT_KEYWORDS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("explosion", ("explosion",)),
     ("magic", ("magic",)),
 )
+
+
+@dataclass(slots=True)
+class _DispatchIdle:
+    started: float
+    scope: tuple[str, int]
+    foot_cell: tuple[int, int, int]
+    progress: tuple[int, int]
+    inventory: Optional[dict]
+    counts: Optional[dict[str, int]]
+    hp: Optional[float]
+    detail: dict
+    incident: Optional[dict] = None
 
 
 def _classify_death_incident(
@@ -315,6 +331,7 @@ class SoakObserver:
 
         self._recent_steps: deque[dict] = deque(maxlen=20)
         self._stuck_window: deque[tuple[list[float], dict[str, int]]] = deque(maxlen=self.stuck_steps)
+        self._dispatch_idle: Optional[_DispatchIdle] = None
         self._goal_failures: dict[str, deque[float]] = {}
         self._session_interruptions: dict[tuple[str, str], deque[list[Any]]] = {}
         self._incidents: dict[str, dict] = {}
@@ -381,7 +398,84 @@ class SoakObserver:
             "total_elapsed_s": 0.0,
         })
 
+    def on_dispatch_idle(
+        self, state: State, *, foot_cell: tuple[int, int, int], reason: str,
+        goal_id: Optional[str], wake_on: Optional[str], deadline_mono: Optional[float],
+        deadline_tod: Optional[int], environment: Optional[EnvBlocked],
+    ) -> None:
+        now = time.monotonic()
+        if deadline_tod is not None or (wake_on == "safe_mode_elapsed" and deadline_mono is not None):
+            self.end_dispatch_idle(state, wake_on or "scheduled_wait")
+            return
+
+        # Only existing observations count. Planner reason churn and a ticking cooldown are not progress.
+        scope = state.world_scope()
+        progress = len(self.goals_reached), len(self.server_advancements)
+        inventory = None if state.inventory_dirty else state.inventory
+        hp = state.hp if wake_on == "health_recovered" else None
+        idle = self._dispatch_idle
+        if idle is not None:
+            if (
+                scope != idle.scope or foot_cell != idle.foot_cell or progress != idle.progress
+                or (hp is not None and idle.hp is not None and hp > idle.hp)
+            ):
+                self.end_dispatch_idle(state, "observed_progress")
+                idle = None
+            elif inventory is not None and inventory is not idle.inventory:
+                counts = idle.counts if inventory == idle.inventory else _inv_fingerprint(inventory)
+                if idle.counts is not None and counts != idle.counts:
+                    self.end_dispatch_idle(state, "observed_progress")
+                    idle = None
+                else:
+                    idle.inventory, idle.counts = inventory, counts
+
+        if idle is None:
+            self._dispatch_idle = _DispatchIdle(
+                now, scope, foot_cell, progress, inventory, _inv_fingerprint(inventory), hp, {
+                    "started_elapsed_s": round(now - self.started_mono, 1),
+                    "dimension": scope[0],
+                    "foot_cell": list(foot_cell),
+                    "goal_id": goal_id,
+                    "reason": reason,
+                    "wake_on": wake_on,
+                    "wait_until_elapsed_s": (
+                        round(deadline_mono - self.started_mono, 1) if deadline_mono is not None else None
+                    ),
+                    "environment": environment.evidence() if environment is not None else None,
+                },
+            )
+        elif idle.incident is None and now - idle.started >= _DISPATCH_IDLE_STALL_S:
+            self._record_dispatch_idle_stall(idle, state, now)
+
+    def _record_dispatch_idle_stall(
+        self, idle: _DispatchIdle, state: State, now: float, end_reason: Optional[str] = None,
+    ) -> None:
+        idle.detail["duration_s"] = round(now - idle.started, 1)
+        idle.detail["end_reason"] = end_reason
+        if idle.incident is None:
+            idle.incident = self._report_incident(
+                code="DISPATCH_IDLE_STALL", severity="P1", category="strategy",
+                title=f"连续 {_DISPATCH_IDLE_STALL_S:g}s 无技能派发且无可核验进展",
+                detail=idle.detail, state=state, outcome="stuck",
+                custom_fingerprint=f"DISPATCH_IDLE_STALL:{idle.started}",
+                tape_slice=self.tape.recent(30) if self.tape is not None else None,
+            )
+            card_hit("C-257", "已连接且无派发无进展达到 60 秒，生成异常包")
+        else:
+            idle.incident["last_seen_s"] = round(now - self.started_mono, 1)
+            Path(idle.incident["path"]).write_text(
+                json.dumps(idle.incident, ensure_ascii=False, indent=2), encoding="utf-8",
+            )
+
+    def end_dispatch_idle(self, state: State, reason: str) -> None:
+        idle, self._dispatch_idle = self._dispatch_idle, None
+        if idle is not None:
+            now = time.monotonic()
+            if now - idle.started >= _DISPATCH_IDLE_STALL_S:
+                self._record_dispatch_idle_stall(idle, state, now, end_reason=reason)
+
     def on_skill_start(self, skill, plan_source: str, reason: str, state: State) -> dict[str, int]:
+        self.end_dispatch_idle(state, "skill_start")
         self._pre_death_status = None
         st = state.snapshot()
         inv = copy.deepcopy(state.inventory)
@@ -969,6 +1063,7 @@ class SoakObserver:
         self, state: State, client=None, *, stop_reason: str = "",
         environment_blocked: Optional[Mapping[str, EnvBlocked]] = None,
     ) -> None:
+        self.end_dispatch_idle(state, "run_end")
         self.on_progress_tick(state, client=client, force=True)
         self.update_goals_reached(state)
         reached_map = {gid: gid in self.goals_reached for gid in self.target_goals}
