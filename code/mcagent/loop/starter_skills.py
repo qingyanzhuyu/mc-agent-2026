@@ -61,7 +61,7 @@ from ..skills.sightline import (
     API_DIG_EYE_REACH, DIG_EYE_REACH, STATION_EYE_REACH,
     block_cell, block_center, can_reach_block, eye_pos, eye_to_block_dist, voxel_line_cells,
 )
-from ..skills.voxel_cache import client_get_blocks_batch
+from ..skills.voxel_cache import client_get_blocks_batch, get_cached_blocks
 from ..skills.workstations import reclaim_field_station
 from ..skills.world_memo import WorldResourceMemo, memo_for, reset_all_world_memos, structure_tags_for
 
@@ -101,6 +101,13 @@ SAFE_GROUND: tuple[str, ...] = (
 )
 _SCOUT_UNSTABLE_STEP_FLOORS = frozenset({"sand", "red_sand", "gravel", "mud", "dirt_path"})
 _SCOUT_STRUCTURE_TAGS = frozenset({"village", "stronghold", "ruined_portal", "bee_nest"})
+# /get_block 没有碰撞形状，只用已知整块地形证明坑壁，不能把树叶或地被算进去。
+_SCOUT_PIT_WALLS = SOLID_SUPPORT | {
+    "bedrock", "rooted_dirt", "podzol", "mycelium", "mud", "packed_mud", "moss_block",
+    "pale_moss_block", "sand", "red_sand", "gravel", "snow_block",
+    "netherrack", "blackstone", "basalt", "end_stone",
+}
+_SCOUT_PILLAR_BLOCKS = frozenset({"cobblestone", "dirt", "cobbled_deepslate"})
 _SOFT_LOS_BLOCKS: frozenset[str] = frozenset({
     "oak_leaves", "birch_leaves", "spruce_leaves", "jungle_leaves", "acacia_leaves", "dark_oak_leaves",
     "cherry_leaves", "mangrove_leaves", "pale_oak_leaves", "azalea_leaves", "flowering_azalea_leaves",
@@ -1580,6 +1587,18 @@ class ScoutIsland(Skill):
             nonlocal st, cur, stalled_exit, stalled_step
             if not allow_above_sea and cur[1] >= 62.0:
                 return False
+            start_y = float(cur[1])
+            has_higher_goal = goal_y is not None and goal_y > start_y + 0.5
+            if start_y >= 62.0 and not has_higher_goal:
+                ix, fy, iz = block_cell(cur)
+                sides = [(ix + dx, iz + dz) for dx, dz in CARDINALS]
+                walls = get_cached_blocks(
+                    ex, [(x, y, z) for x, z in sides for y in (fy, fy + 1)], state=state, dimension=dim,
+                )
+                if sum(any(bare(walls.get((x, y, z), {}).get("name")) in _SCOUT_PIT_WALLS
+                           for y in (fy, fy + 1)) for x, z in sides) < 3:
+                    card_hit("C-412", "地表无更高目标且未证实三面坑壁，拒绝向上开梯或垫块")
+                    return False
             vc = _voxel_cache(state)
             unsafe = {"water", "lava", "flowing_water", "flowing_lava", "bedrock", "crafting_table"}
             liquids = {"water", "lava", "flowing_water", "flowing_lava"}
@@ -1597,11 +1616,10 @@ class ScoutIsland(Skill):
                 "stone", "cobblestone", "deepslate", "cobbled_deepslate",
                 "andesite", "diorite", "granite", "tuff", "sandstone", "red_sandstone", "netherrack",
             }
-            start_y = float(cur[1])
             target_y = max(start_y, float(min_target_y) if min_target_y is not None else start_y)
             climb_cap_y = (
-                min(start_y + 5.0, float(goal_y))
-                if goal_y is not None and float(goal_y) > start_y + 0.5
+                min(start_y + 5.0, goal_y)
+                if has_higher_goal
                 else target_y + 3.5
             )
 
@@ -2068,6 +2086,15 @@ class ScoutIsland(Skill):
 
                     if not step_options:
                         break
+                    if cur[1] >= 64.0:
+                        x, y, z = block_cell(cur)
+                        below = [(x, y - 1, z), (x, y - 2, z)]
+                        sides = [(x + dx, y - 1, z + dz) for dx, dz in CARDINALS]
+                        base = get_cached_blocks(ex, below + sides, state=state, dimension=dim)
+                        if (all(bare(base.get(p, {}).get("name")) in _SCOUT_PILLAR_BLOCKS for p in below)
+                                and sum(bare(base.get(p, {}).get("name")) in AIR for p in sides) >= 3):
+                            card_hit("C-412", "脚下两格为垫块且三面悬空，停止续垫孤柱")
+                            return False
                     step_options.sort(key=lambda item: item[0])
                     climbed_layer = False
                     for _, nx, nz, place_seq in step_options:
@@ -2159,9 +2186,37 @@ class ScoutIsland(Skill):
         def _try_final_local_recovery(dest_hint) -> Generator[dict, None, bool]:
             if (yield from _recover_with_guard(dest_hint)):
                 return True
+            if repeated_landing is None:
+                return False
+            # The distant anchor list omits nearby rims. Verify a real higher landing
+            # before treating a short, partially open pit as a targeted ascent.
+            rim_y = None
+            if cur[1] >= 62.0:
+                ix, _, iz = block_cell(cur)
+                rims = []
+                for row in land.get("blocks") or []:
+                    if not _is_valid_pos3(p := row.get("pos")):
+                        continue
+                    x, y, z = block_cell(p)
+                    if (1 <= abs(x - ix) + abs(z - iz) <= 4
+                            and 1.5 < y + 1 - cur[1] <= 5.0 and y + 1 > scout_start_pos[1] + 0.5
+                            and not _is_protected((x, y + 1, z))
+                            and not memo.is_near_void_edge(p, dimension=dim, margin=8.0)):
+                        rims.append((x, y, z))
+                if rims:
+                    cells = get_cached_blocks(
+                        ex, [(x, y + dy, z) for x, y, z in rims for dy in (0, 1, 2)], state=state, dimension=dim,
+                    )
+                    rim_y = min((
+                        y + 1.0 for x, y, z in rims
+                        if bare(cells.get((x, y, z), {}).get("name")) in _SCOUT_PIT_WALLS
+                        and all(is_clear_space(cells.get((x, y + dy, z))) for dy in (1, 2))
+                    ), default=None)
+                    if rim_y is not None:
+                        card_hit("C-412", "复落地表后找到经复核的近处高沿，以高沿为爬升目标")
             # A short descent and a climb back to the original step is not progress.
-            return repeated_landing is not None and (yield from _try_staircase_climb_out(
-                allow_above_sea=True, min_target_y=scout_start_pos[1],
+            return (yield from _try_staircase_climb_out(
+                allow_above_sea=True, min_target_y=scout_start_pos[1], goal_y=rim_y,
             ))
 
         def _try_known_surface_route(
@@ -2401,18 +2456,17 @@ class ScoutIsland(Skill):
             return
         if attempts == 0 and (yield from _try_underground_surface_escape()):
             return
-        # 周边陆地站位明显高于自身（>= 2 格深坑：候选站位 y+1 > cur.y + 1.5），或身处地下（Y < 62），
-        # 或已在同一局部位置发生过水平恢复弹跳时，优先向上挖阶梯/连续交替垫块爬出，
-        # 避免先跑水平脱困把刚垫高的一格又走回坑底形成两格来回打转。
+        # 有更高的陆地站位或身处低处才优先向上；地表水平弹跳不能当作凹坑证据。
         high_stand_ys = [float(c[-1][1] + 1.0) for c in cands + climb_cands if float(c[-1][1] + 1.0) > cur[1] + 1.5]
-        recent_pit_bounce = any(same_scout_recovery_area(cur, old) for old in RECENT_RECOVERY_LANDINGS)
-        if high_stand_ys or cur[1] < 62.0 or recent_pit_bounce:
-            climb_goal = min(high_stand_ys) if high_stand_ys else (64.0 if cur[1] < 62.0 else None)
+        if high_stand_ys or cur[1] < 62.0:
+            climb_goal = min(high_stand_ys) if high_stand_ys else 64.0
             if (yield from _try_staircase_climb_out(
                 allow_above_sea=True, goal_y=climb_goal,
                 min_target_y=scout_start_pos[1] if repeated_landing is not None else None,
             )):
                 return
+        elif any(same_scout_recovery_area(cur, old) for old in RECENT_RECOVERY_LANDINGS):
+            card_hit("C-412", "地表没有更高候选，水平恢复弹跳不再触发盲目垫高")
         if not attempted_recovery:
             fallback_dest = cands[0][-1] if cands else (list(target_wood.pos) if target_wood is not None else None)
             if (yield from _try_final_local_recovery(fallback_dest)):

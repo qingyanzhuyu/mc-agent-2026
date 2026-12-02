@@ -416,6 +416,84 @@ class ScoutRecoveryTests(unittest.TestCase):
         steps = drive(make("scout_island"), ex, state)
         self.assertEqual([s["pos"] for s in steps], [[6.5, 64, 0.5]])
 
+    def test_surface_bounces_recover_locally_without_building_a_tower(self):
+        for prior_landings in (1, 2):
+            with self.subTest(prior_landings=prior_landings):
+                reset_world_memo()
+                # The far anchor is rejected, but there is safe level ground nearby.
+                blocks = {(x, 69, z): "grass_block" for x in range(-2, 3) for z in range(-2, 3)}
+                blocks[8, 69, 0] = "grass_block"
+                world = ScoutFailureWorld(blocks=blocks, failures={(8.5, 70.0, 0.5): "path_not_found"})
+                world.st["pos"] = [0.5, 70.0, 0.5]
+                world.items["cobblestone"] = 64
+                RECENT_RECOVERY_LANDINGS.extend([(0.5, 70.0, 0.5)] * prior_landings)
+                ex, state = world.session()
+
+                drive(make("scout_island"), ex, state)
+
+                self.assertNotEqual(state.pos, [0.5, 70.0, 0.5])
+                self.assertLessEqual(state.pos[1], 71.0)
+                # The independent physical exit can place one local step after a repeat.
+                self.assertLessEqual(ex.acts.count("place"), prior_landings - 1)
+                self.assertTrue(all(
+                    args["pos"][1] <= 71.0 for op, args in world.calls if op == "move_to"
+                ))
+
+    def test_surface_one_cell_pit_still_carves_stairs_to_the_rim(self):
+        blocks = {(x, y, z): "dirt" for x in range(-3, 4) for z in range(-3, 4) for y in range(69, 73)}
+        for y in range(70, 73):
+            del blocks[0, y, 0]
+        blocks[8, 76, 0] = "grass_block"  # Observed higher land, unreachable from inside the pit.
+        world = ScoutFailureWorld(blocks=blocks)
+        world.st["pos"] = [0.5, 70.0, 0.5]
+        world.items["cobblestone"] = 64
+        RECENT_RECOVERY_LANDINGS.append((0.5, 70.0, 0.5))
+        ex, state = world.session()
+
+        drive(make("scout_island"), ex, state)
+
+        self.assertIn("dig", ex.acts)
+        self.assertEqual(state.pos[1], 73.0)
+        self.assertNotIn("place", ex.acts)
+
+    def test_repeated_landing_in_walled_surface_pit_can_climb_without_a_higher_anchor(self):
+        # Rooted dirt is a solid pit wall but not one of the scanned land anchors.
+        blocks = {(x, y, z): "rooted_dirt" for x in range(-3, 4) for z in range(-3, 4) for y in range(69, 73)}
+        for y in range(70, 73):
+            del blocks[0, y, 0]
+        # The local recovery steps down from the low side into the same pit.
+        for y in (71, 72):
+            del blocks[-1, y, 0]
+        blocks[8, 70, 0] = "grass_block"
+        world = ScoutFailureWorld(blocks=blocks, failures={(8.5, 71.0, 0.5): "path_not_found"})
+        world.st["pos"] = [-0.5, 71.0, 0.5]
+        world.items["cobblestone"] = 64
+        RECENT_RECOVERY_LANDINGS.extend([(0.5, 70.0, 0.5)] * 2)
+        ex, state = world.session()
+
+        steps = drive(make("scout_island"), ex, state)
+
+        self.assertIn([0.5, 70.0, 0.5], [s["pos"] for s in steps if s["op"] == "move_to_recover"])
+        self.assertIn("dig", ex.acts)
+        self.assertEqual(state.pos[1], 73.0)
+
+    def test_surface_pillar_does_not_grow_even_with_a_higher_goal(self):
+        blocks = {
+            (0, 73, 0): "cobblestone",
+            (0, 72, 0): "cobblestone",
+            (1, 72, 0): "stone",  # A valid base for the old two-block step.
+            (8, 80, 0): "grass_block",
+        }
+        world = ScoutFailureWorld(blocks=blocks)
+        world.st["pos"] = [0.5, 74.0, 0.5]
+        world.items["cobblestone"] = 64
+        ex, state = world.session()
+
+        drive(make("scout_island"), ex, state)
+
+        self.assertNotIn("place", ex.acts)
+        self.assertEqual(state.pos, [1.5, 73.0, 0.5])
+
     def test_above_sea_pit_trapped_climbs_staircase_instead_of_looping(self):
         # 复现 local-target T4-P2 实测缺陷：角色在 Y=67 地表凹坑（高于海平面 Y=62）持镐被围困，
         # 高位地表没有已观察的安全跨越路线，而水平脱困在同一凹坑内打转；须触发 1x2 阶梯向上脱困。
