@@ -5,7 +5,7 @@ from unittest.mock import patch
 from mcagent.client import ApiError
 from mcagent.loop.engine import LoopConfig, MainLoop
 from mcagent.loop.policy import CampaignPlanner, RulePlanner
-from mcagent.loop.starter_skills import GatherWood
+from mcagent.loop.starter_skills import CraftGear, GatherWood, reset_world_memo
 from mcagent.runtime import EnvBlocked
 from mcagent.skills import mine_return
 from mcagent.skills.testing import drive
@@ -233,6 +233,44 @@ class MineExitRecoveryTests(unittest.TestCase):
         self.assertLessEqual(sum(s for _, _, s in world.moves), 12)
         self.assertNotIn("dig", ex.acts)
         self.assertFalse(mine_return.mine_exit_recovery_active(state))
+
+
+class CraftGearMineReturnTests(unittest.TestCase):
+    def setUp(self):
+        reset_world_memo()
+        self.addCleanup(reset_world_memo)
+
+    def test_finishes_at_the_temporary_table_when_the_requested_pick_is_crafted(self):
+        old_table = (8, 90, 0)
+        blocks = {
+            **_step_blocks("dirt"),
+            (-1, 58, 0): "air",  # No worksite before opening the first riser.
+            (1, 59, 2): "stone",  # Supports a side table in reach after the rise.
+            (1, 62, 0): "stone", (2, 60, 0): "stone",
+            (2, 61, 0): "stone", (2, 62, 0): "stone",
+            old_table: "crafting_table",
+        }
+        for target, materials in (
+            ("stone_pickaxe", {"cobblestone": 3}),
+            ("wooden_pickaxe", {"oak_planks": 3}),
+        ):
+            with self.subTest(target=target):
+                world = _ReturnWorld(blocks, {"crafting_table": 1, "stick": 2, **materials})
+                world.blocked_destinations.add(old_table)
+                ex, state = world.session()
+                memo_for(state).record_station("crafting_table", old_table, dimension="overworld")
+                gear = CraftGear(item=target)
+
+                steps = drive(gear, ex, state)
+
+                self.assertEqual(gear.verify_done(state, {}), "")
+                self.assertEqual(state.pos, [1.5, 60.0, 0.5])
+                self.assertIn("temp_crafting_table", [step.get("reason") for step in steps])
+                self.assertEqual(
+                    [(dest, rng) for dest, rng, _ in world.moves], [((1.5, 60.0, 0.5), 0.4)],
+                )
+                self.assertEqual(world.dug_with, [("dirt", None)] * 3)
+                self.assertEqual([args["item"] for act, args in world.calls if act == "craft"], [target])
 
 
 class MineReturnNoHandRockTests(unittest.TestCase):

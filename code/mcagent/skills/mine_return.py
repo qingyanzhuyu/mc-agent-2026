@@ -867,8 +867,9 @@ def _climb_out_stairs(
     shaft_entry: Sequence[int] | None = None,
     max_steps: int = 64,
     trail: Sequence[Sequence[float]] = (),
-) -> Generator[dict, None, bool]:
-    """在既有矿道不通时开凿有界 1×2 阶梯，优先走不需补镐的路线。"""
+    stop_after_pick: Callable[[], bool] | None = None,
+) -> Generator[dict, None, bool | None]:
+    """在既有矿道不通时开凿有界 1×2 阶梯；None 表示补镐后按调用方目标早停。"""
     vc = voxel_cache_for(state)
     scope = state.world_scope()
     cells = [block_cell(wp) for wp in trail]
@@ -892,7 +893,7 @@ def _climb_out_stairs(
         wait.reason = reason
         return _blocked_climb_pick(state, reason)
 
-    def try_pick(stance: Cell, ore: str, left: int | None) -> Generator[dict, None, str | None]:
+    def try_pick(stance: Cell, ore: str, left: int | None) -> Generator[dict, None, tuple[str | None, bool]]:
         if left is not None:
             card_hit("C-165", "开凿硬岩前检查最后一把低耐久镐能否就地补换")
         reason = yield from _recover_climb_pick(ex, state, ore=ore, replace_worn=left is not None)
@@ -900,7 +901,12 @@ def _climb_out_stairs(
             checked[stance, ore] = checked[block_cell(state.pos), ore] = reason
         if left is not None:
             yield rec("mine_exit_pick_preflight", durability_left=left, blocker=reason)
-        return reason
+        # 补镐配方已核对背包，只有调用方的目标实收才允许提前结束。
+        stop = (reason is None and stop_after_pick is not None
+                and state.world_scope() == scope and stop_after_pick())
+        if stop:
+            card_hit("C-283", "返表补镐已达成合成目标，不再开凿下一阶")
+        return reason, stop
 
     steps_left = max(1, int(max_steps))
     while steps_left:
@@ -937,7 +943,9 @@ def _climb_out_stairs(
         )
         if (chosen is not None and chosen.hard_cuts and worn and (stance, chosen.pick_ore) not in checked):
             ore = chosen.pick_ore
-            reason = yield from try_pick(stance, ore, left)
+            reason, stop = yield from try_pick(stance, ore, left)
+            if stop:
+                return None
             interrupted_by_pick_loss = (reason, ore) if reason is not None else None
             steps_left += 1  # No stair was attempted; rebuild from the observed stance.
             continue
@@ -945,7 +953,9 @@ def _climb_out_stairs(
             if blocked_ore is not None:
                 blocker = checked.get((stance, blocked_ore))
                 if blocker is None:
-                    reason = yield from try_pick(stance, blocked_ore, left if worn else None)
+                    reason, stop = yield from try_pick(stance, blocked_ore, left if worn else None)
+                    if stop:
+                        return None
                     interrupted_by_pick_loss = (reason, blocked_ore) if reason is not None else None
                     steps_left += 1
                     continue
@@ -1024,7 +1034,9 @@ def _climb_out_stairs(
                         break
                     blocker = checked.get((stance, ore))
                     if blocker is None:
-                        blocker = yield from try_pick(stance, ore, None)
+                        blocker, stop = yield from try_pick(stance, ore, None)
+                        if stop:
+                            return None
                     if blocker is not None:
                         interrupted_by_pick_loss = (blocker, ore)
                     st, after_craft, _ = _cur_status(ex, state)
@@ -1038,7 +1050,9 @@ def _climb_out_stairs(
                 remaining = _single_pick_left(state)
                 if remaining is not None and remaining <= _LOW_EXIT_PICK:
                     if (stance, ore) not in checked:
-                        reason = yield from try_pick(stance, ore, remaining)
+                        reason, stop = yield from try_pick(stance, ore, remaining)
+                        if stop:
+                            return None
                         interrupted_by_pick_loss = (reason, ore) if reason is not None else None
                         reselect = True
                         break
@@ -1238,8 +1252,9 @@ def _return_via_anchors(
 
 def return_to_surface_from_mine(
     ex: Executor, state: State, *, target_y: Optional[float] = None, max_climb_steps: int = 64,
+    stop_after_pick: Callable[[], bool] | None = None,
 ) -> Generator[dict, None, bool]:
-    """回溯矿道；轨迹与无破坏锚点均失败后才开阶。"""
+    """回溯矿道，再尝试锚点和开阶；若补镐满足早停条件，返回 False 且不清除矿道。"""
     st, cur, dim = _cur_status(ex, state)
     scope = state.world_scope()
     trail = _return_trail(state, cur)
@@ -1310,7 +1325,7 @@ def return_to_surface_from_mine(
 
     # 3. 若既有矿道不可通行且仍处地下，尝试安全向上开凿有界阶梯。
     if max_climb_steps > 0 and (trail_failed or is_underground_in_mine(ex, state)):
-        if (yield from _climb_out_stairs(
+        climbed = yield from _climb_out_stairs(
             ex,
             state,
             target_y=target_y,
@@ -1318,7 +1333,11 @@ def return_to_surface_from_mine(
             shaft_entry=shaft_entry,
             max_steps=max_climb_steps,
             trail=trail.waypoints if trail is not None else (),
-        )):
+            stop_after_pick=stop_after_pick,
+        )
+        if climbed is None:
+            return False  # 目标满足但未返表，不按返表成功清理轨迹。
+        if climbed:
             if trail is not None:
                 invalidate_mine_trails(state, reason="returned_to_surface", trail=trail)
             return True

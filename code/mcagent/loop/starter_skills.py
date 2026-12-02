@@ -2584,6 +2584,7 @@ class CraftGear(Skill):
         if target == "stick":
             state.invalidate_inventory()
         state.refresh_inventory(ex.client)
+        before_target = state.count(target)
         if reason := _gear_craft_backoff(state, target):
             raise Replan(reason)
         shelter = shelter_at_stance(state, st)
@@ -2900,7 +2901,16 @@ class CraftGear(Skill):
             and any(tb["pos"][1] > cur_pos_now[1] + 2.0 for tb in valid_tables)
             and ((underground_now and not local_level_tables) or has_return_mine_trail(state, cur_pos_now))
         ):
-            yield from return_to_surface_from_mine(ex, state)
+            def target_gained() -> bool:
+                return state.count(target) > before_target
+
+            yield from return_to_surface_from_mine(
+                ex, state, stop_after_pick=target_gained if craft_pick else None,
+            )
+            state.refresh_inventory(ex.client)
+            if target_gained():
+                card_hit("C-283", "返表后确认目标已入包，结束 craft_gear 不再找台")
+                return
             st, cur_pos_now = _refresh_stance(ex, state)
 
         active_table_pos = None
