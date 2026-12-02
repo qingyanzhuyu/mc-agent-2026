@@ -40,10 +40,12 @@ class LandingReplayWorld(DriftWorld):
         self.frames = iter(frames)
         self.next_frame = next(self.frames, None)
 
-    def move_to(self, *args, pos, **kwargs):
-        super().move_to(*args, pos=pos, **kwargs)
-        self.st.update(pos=[1.49, 63.9, 0.5], on_ground=False)
-        return {"pos": self.st["pos"]}
+    def move_to(self, *args, pos, rng=1, **kwargs):
+        result = super().move_to(*args, pos=pos, rng=rng, **kwargs)
+        if rng == 1 and pos[1] == 63:
+            self.st.update(pos=[1.01, 63.9, 0.5], on_ground=False)
+            return {"pos": self.st["pos"]}
+        return result
 
     def advance(self, seconds):
         self.elapsed += seconds
@@ -207,17 +209,49 @@ class MineStepAndDryStartTests(unittest.TestCase):
         self.assertEqual(len(world.moves), 1)
         self.assertLessEqual(world.elapsed, 0.8)
 
-    def test_landing_deadline_includes_fast_wait_and_does_not_realign_target_cell(self):
-        for frames in ((), ((0.81, LandingReplayWorld.land),)):
-            with self.subTest(frames=frames):
-                world = LandingReplayWorld(*frames)
+    def test_recenter_waits_for_ground_then_next_stair_can_be_cut(self):
+        world = LandingReplayWorld()
+        world.blocks.update({(2, 61, 0): "stone", (2, 62, 0): "stone"})
+        ex, state = world.session()
+        landings = []
+
+        def advance(seconds):
+            world.advance(seconds)
+            if len(world.moves) == 2:
+                world.st["on_ground"] = True
+
+        def descend():
+            for cell in ((1, 63, 0), (2, 62, 0)):
+                yield from mine_step(ex, state, cell, plug_caves=False, after_step=landings.append)
+
+        with (patch("mcagent.skills.mining.monotonic", side_effect=lambda: world.elapsed),
+              patch("mcagent.skills.mining.time") as clock):
+            clock.sleep.side_effect = advance
+            steps = drive(descend(), ex)
+
+        self.assertEqual([(s["pos"], s["on_ground"]) for s in landings],
+                         [([1.5, 63, 0.5], True), ([2.5, 62, 0.5], True)])
+        self.assertEqual([rng for _, rng, _ in world.moves], [1, 0.35, 1])
+        self.assertEqual(world.moves[1], ([1.5, 63.0, 0.5], 0.35, 4))
+        self.assertIn([2, 62, 0], [s["pos"] for s in steps if s["op"] == "dig"])
+
+    def test_recenter_receipt_without_ground_does_not_commit_or_retry(self):
+        world = LandingReplayWorld()
+        landings = []
+        with self.assertRaisesRegex(Replan, r"未确认到达落脚点.*wait_reason=not_grounded"):
+            self.replay_landing(world, landings)
+        self.assertFalse(landings)
+        self.assertEqual([rng for _, rng, _ in world.moves], [1, 0.35])
+
+    def test_airborne_landing_cannot_recenter_if_column_changes(self):
+        for cell, block in (((1, 62, 0), "air"), ((1, 64, 0), "stone"), ((1, 63, 1), "water")):
+            with self.subTest(cell=cell, block=block):
+                world = LandingReplayWorld((0.66, lambda w: w.blocks.update({cell: block})))
                 landings = []
-                ex, state = world.session()
-                with self.assertRaisesRegex(Replan, r"未确认到达落脚点.*wait_reason=deadline"):
-                    self.replay_landing(world, landings, ex=ex, state=state)
+                with self.assertRaisesRegex(Replan, r"承重/净空变化"):
+                    self.replay_landing(world, landings)
                 self.assertFalse(landings)
-                self.assertEqual(ex.acts, ["dig"] * 3 + ["move_to"])
-                self.assertLessEqual(world.elapsed, 0.8)
+                self.assertEqual([rng for _, rng, _ in world.moves], [1])
 
     def test_status_completed_after_deadline_cannot_commit(self):
         for start_wait, request_time in ((0.07, 0.80), (0.60, 0.25)):

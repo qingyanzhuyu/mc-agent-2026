@@ -606,14 +606,26 @@ def mine_step(ex: Executor, state: State, pos: Sequence[int], *,
     wait_ms = round((monotonic() - began) * 1000)
     landing_delay_ms = wait_ms
     message = "探矿阶梯未确认到达落脚点，停止下行"
-    if wait_reason is None:
+    # Expiring the passive wait can trigger one correction, not confirm a landing.
+    same_cell_airborne = (not corrected and wait_reason in (None, "deadline")
+                          and current.get("on_ground") is False and cell_at(current) == landing)
+    if wait_reason is None or same_cell_airborne:
         column = _mine_column(ex, pos, force=True)
         check_column(current, column, "下阶后", cleared=True, stage="landed", expected=landing)
-        wait_reason = landing_hazard(state.st)
-        if (wait_reason is None and not corrected
-                and cell_at(current) == cell_at(state.st) == above_landing):
-            current = await_ground((yield from _recenter_stance(ex, state, dest, landing=True)),
-                                   stop=lambda status: landing_hazard(status) is not None)
+        latest = state.st
+        hazard = landing_hazard(latest)
+        wait_reason = hazard or wait_reason
+        recenter_here = (same_cell_airborne and hazard is None
+                         and cell_at(latest) == landing and latest.get("on_ground") is False)
+        if recenter_here or (wait_reason is None and not corrected
+                             and cell_at(current) == cell_at(latest) == above_landing):
+            if recenter_here:
+                card_hit("C-290", "安全目标脚格仍未落地，执行一次同格居中")
+            current = await_ground(
+                (yield from _recenter_stance(ex, state, dest, landing=True)),
+                stop=lambda status: (landing_hazard(status) is not None
+                                     or (recenter_here and cell_at(status) != landing)),
+            )
             wait_reason = landing_hazard(current)
             landing_delay_ms = round((monotonic() - began) * 1000)
             if wait_reason is None:
