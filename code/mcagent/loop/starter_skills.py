@@ -3340,6 +3340,7 @@ class CraftGear(Skill):
         active_table_pos = None
         stalled_approaches = 0
         place_after_cutoff = False
+        watchdog_stalled = False
         for tb in valid_tables:
             tpos, from_memo = tb["pos"], bool(tb.get("from_memo"))
             if skip_cooled_table(tpos):
@@ -3362,9 +3363,16 @@ class CraftGear(Skill):
                     moved = _bounded_move_to(ex, tpos, rng=2, timeout=30.0)
                 except Replan as e:
                     code, extra = failure(e)
+                    # Executor's own watchdog keeps the /stop receipt but is not a safety preemption.
+                    watchdog = (code == "stalled" and str(e) == "stalled_early"
+                                and all(extra.get(k) in (None, "stop") for k in ("cause", "interrupted_by")))
                     if ((code not in NAV_FAIL_CODES and not (from_memo and code == "timeout")) or "抢占" in str(e)
-                            or any(extra.get(k) for k in ("cause", "interrupted_by", "dimension_changed"))):
+                            or extra.get("dimension_changed")
+                            or (not watchdog and (extra.get("cause") or extra.get("interrupted_by")))):
                         raise
+                    if watchdog:
+                        watchdog_stalled = True
+                        card_hit("C-358", "寻台被移动看门狗早停，暂避失败台位并继续找安全工位")
                     _forget_known_table(tpos)
                     memo.mark_unreachable(tpos, dimension=dim, category="station", error_code=code, block="crafting_table")
                     yield rec("move_to", pos=tpos, error_code=code)
@@ -3404,6 +3412,10 @@ class CraftGear(Skill):
             # No alternative table was found; respect the worksite backoff.
             card_hit("C-189", "失败站位无其它工位可用，等待站位变化或退避到期")
             raise CraftTableStanceBlocked(min(cooled.values()))
+        if active_table_pos is None and watchdog_stalled:
+            st = settle_local_table_stance(st)
+            if not local_placement_allowed(st):
+                raise CraftTableStanceBlocked(time.monotonic() + _TABLE_CRAFT_FAILURE_TTL_S)
         require_materials(assume_no_table=active_table_pos is None)
 
         yield from _prepare_gear_sticks(ex, state, s_need, check_safety=check_safety)
@@ -3412,7 +3424,9 @@ class CraftGear(Skill):
         newly_placed_table = False
         if not reusing_table:
             yield from prepare_table()
-            active_table_pos, newly_placed_table = yield from place_table(preserve_route=place_after_cutoff)
+            active_table_pos, newly_placed_table = yield from place_table(
+                preserve_route=place_after_cutoff or watchdog_stalled,
+            )
         yield from _prepare_recipe_planks(ex, state, p_need, target, check_safety=check_safety)
         yield from craft_at_table(active_table_pos, newly_placed=newly_placed_table)
         if reusing_table:

@@ -294,6 +294,87 @@ class CraftGearWorksiteTests(unittest.TestCase):
         self.assertEqual(world.blocks[1, 64, 0], "leaf_litter")
         self.assertEqual(state.count("wooden_pickaxe"), 1)
 
+    def test_wooden_pickaxe_uses_dry_canopy_support_instead_of_walking_to_table(self):
+        table = (1, 69, 0)
+        world = RichGridWorld(
+            pos=(0.1, 69, 0.3),
+            blocks={(0, 68, 0): "mangrove_leaves", (1, 68, 0): "mangrove_leaves",
+                    (1, 70, 0): "vine", (-9, 71, -5): "crafting_table"},
+            items={"mangrove_log": 2, "mangrove_planks": 2, "stick": 5, "crafting_table": 1},
+        )
+        ex, state = world.session()
+
+        drive(make("craft_gear", {"item": "wooden_pickaxe"}), ex, state)
+
+        self.assertNotIn("move_to", ex.acts)
+        self.assertEqual([tuple(req["pos"]) for op, req in world.calls if op == "place"], [table])
+        self.assertEqual(world.blocks[1, 68, 0], "mangrove_leaves")
+        self.assertEqual(state.count("wooden_pickaxe"), 1)
+
+    def test_watchdog_stall_tries_another_observed_table(self):
+        first, second = (6, 64, 0), (10, 64, 0)
+        world = RichGridWorld(
+            blocks={(0, 63, 0): "stone", (9, 63, 0): "stone",
+                    first: "crafting_table", second: "crafting_table"},
+            items={"oak_planks": 3, "stick": 2, "crafting_table": 1},
+        )
+        ex, state = world.session()
+        move_to = world.move_to
+
+        def move(*args, pos, **kwargs):
+            if tuple(pos) == first:
+                # Inject the watchdog's acknowledgement while still running the real Executor.
+                ex._in_flight_move.stopped = True
+                raise ApiError("interrupted", "Action move_to interrupted by stop", {"cause": "stop"})
+            return move_to(*args, pos=(9.5, 64, 0.5), **kwargs)
+
+        with patch.object(world, "move_to", side_effect=move) as approaches:
+            drive(make("craft_gear", {"item": "wooden_pickaxe"}), ex, state)
+        self.assertEqual([tuple(call.kwargs["pos"]) for call in approaches.call_args_list], [first, second])
+        self.assertEqual(state.count("wooden_pickaxe"), 1)
+
+    def test_unsafe_canopy_worksite_suspends_gear_but_external_stop_is_not_a_path_miss(self):
+        for watchdog in (True, False):
+            with self.subTest(watchdog=watchdog):
+                world = RichGridWorld(
+                    blocks={(0, 63, 0): "mangrove_leaves", (1, 63, 0): "mangrove_leaves",
+                            (9, 66, 0): "crafting_table"},
+                    items={"oak_planks": 3, "stick": 2, "crafting_table": 1},
+                )
+                ex, state = world.session()
+                planner = RulePlanner(target_goal="prep_wooden_pickaxe")
+                skill = planner.choose(state).skill
+                read_block = world.get_block
+
+                def block(pos):
+                    if tuple(pos) == (1, 63, 0):
+                        return {"name": "mangrove_leaves", "properties": {"waterlogged": True}}
+                    return read_block(pos)
+
+                def stop_move(*args, **kwargs):
+                    if watchdog:
+                        ex._in_flight_move.stopped = True
+                    raise ApiError("interrupted", "Action move_to interrupted by stop", {"cause": "stop"})
+
+                with patch.object(world, "get_block", side_effect=block), \
+                        patch.object(world, "move_to", side_effect=stop_move) as approach:
+                    with self.assertRaises(EnvBlocked if watchdog else Replan) as stopped:
+                        drive(skill, ex, state)
+                approach.assert_called_once()
+                self.assertEqual(ex.acts, ["move_to"])
+                if not watchdog:
+                    self.assertNotIsInstance(stopped.exception, EnvBlocked)
+                    continue
+                planner.record_environment_block(skill, stopped.exception, state)
+                recovery = planner.choose(state)
+                self.assertEqual(recovery.skill.name, "scout_island")
+                self.assertTrue(recovery.environment_recovery)
+                world.st["pos"] = [1.5, 64, 1.5]
+                world.blocks.update({(1, 63, 1): "stone", (0, 63, 1): "stone"})
+                state.set_status(world.status())
+                drive(planner.choose(state).skill, ex, state)
+                self.assertEqual(state.count("wooden_pickaxe"), 1)
+
     def test_old_table_search_ends_on_steep_target_or_second_consecutive_failure(self):
         cases = (
             (54, ("stalled",)),

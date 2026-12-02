@@ -1920,6 +1920,7 @@ def _find_adjacent_table_spot(
                 break
 
     cover = None
+    canopy_spot = None
     for cell in candidates:
         if overlaps_player_aabb(cur, cell):
             continue
@@ -1927,10 +1928,16 @@ def _find_adjacent_table_spot(
         if spot not in AIR and (not clear_cover or cover is not None or spot not in PASSABLE_COVER):
             continue
         cx, cy, cz = cell
+        leaf_support = False
         if not supported((cx, cy - 1, cz)) and not any(
             supported((cx + ox, cy + oy, cz + oz)) for ox, oy, oz in _BLOCK_FACES if oy != -1
         ):
-            continue
+            floor = observed((cx, cy - 1, cz))
+            # A dry leaf block is a full collision block, but only use it as
+            # a temporary floor anchor after the route-preserving live probe.
+            leaf_support = preserve_route and bare(floor.get("name")).endswith("_leaves") and _dry_block(floor)
+            if not leaf_support:
+                continue
         if not can_reach_block(ex, st, cell, passable=_TABLE_OPEN_CELLS,
                                reject_waterlogged=preserve_route, cache=snap):
             continue
@@ -1938,9 +1945,16 @@ def _find_adjacent_table_spot(
             if not excluded:
                 card_hit("C-303", "井下放台避开未记录的唯一干燥出口")
             continue
+        if leaf_support:
+            if canopy_spot is None or (spot in AIR and canopy_spot[1] not in AIR):
+                canopy_spot = (list(cell), spot)
+            continue
         if spot in AIR:
             return list(cell), spot
         cover = (list(cell), spot)
+    if cover is None and canopy_spot is not None:
+        card_hit("C-358", "常规承托缺失，选用经复查的干燥树叶作临时放台支撑")
+        return canopy_spot
     return cover
 
 
