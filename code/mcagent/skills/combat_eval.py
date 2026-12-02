@@ -7,6 +7,7 @@ from collections.abc import Generator, Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Optional
 
+from ..cardhit import card_hit
 from ..client import ApiError
 from ..runtime import Replan
 from .base import rec
@@ -311,6 +312,22 @@ def should_relog_clear_hostiles(
     if state.is_in_sealed_shelter():
         return None
     hostiles = observe_active_relog_hostiles(ex, state)
+    if any(mob["name"] == "phantom" for mob in hostiles):
+        # 盘旋中的幻翼不参与任何重连门槛，包括合围和逃生失败。
+        hurt = state.get_recent_hurt() or {}
+        attacker = hurt.get("source_entity") or {}
+        attacker_id = attacker.get("id") if bare(attacker.get("name")) == "phantom" else None
+        player_y = state.pos[1]
+        active = []
+        for mob in hostiles:
+            if mob["name"] == "phantom" and (attacker_id is None or mob.get("id") != attacker_id):
+                pos = mob.get("pos") or ()
+                if not (mob["dist"] <= 6.0 and len(pos) >= 3 and pos[1] - player_y <= 3.0):
+                    card_hit("C-338", "未近身且未致伤的幻翼不计入重连威胁")
+                    continue
+            active.append(mob)
+        hostiles = active
+
     if len(hostiles) >= 3:
         px, _, pz = state.pos
         quadrants = set()

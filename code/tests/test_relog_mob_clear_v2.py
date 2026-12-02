@@ -25,10 +25,10 @@ def open_ground(world):
                          for dx in range(-1, 2) for dz in range(-1, 2)})
 
 
-def mob(name, eid, dx, dz=0):
+def mob(name, eid, dx, dz=0, *, dy=0):
     x, y, z = ORIGIN
-    return {"type": "hostile", "name": name, "id": eid, "pos": [x + dx, y, z + dz],
-            "dist": math.hypot(dx, dz), "health": 20}
+    return {"type": "hostile", "name": name, "id": eid, "pos": [x + dx, y + dy, z + dz],
+            "dist": math.hypot(dx, dy, dz), "health": 20}
 
 
 class RelogWorld(GridWorld):
@@ -135,6 +135,34 @@ class RelogTriggerTests(unittest.TestCase):
         self.assertIsNone(self.decide([blaze], "obtain_blaze_rod"))
         self.assertIsNone(self.decide([mob("ghast", 1, 5)], "spyglass_at_ghast"))
         self.assertIsNotNone(self.decide([blaze, mob("blaze", 2, 5), mob("blaze", 3, 6)], "obtain_blaze_rod"))
+
+    def test_circling_phantom_does_not_trigger_or_count_toward_a_pack(self):
+        circling = mob("phantom", 1, math.sqrt(105), dy=8)  # dist=13
+        distant_mobs = [mob("zombie", 2, -11, 5), mob("skeleton", 3, 10, -6)]
+        self.assertIsNone(self.decide([circling]))
+        self.assertIsNone(self.decide([circling, *distant_mobs]))
+
+    def test_phantom_requires_both_dive_thresholds_even_after_escape_failure(self):
+        self.world.st["health"] = 8
+        for dx, dy in ((3, 4), (7, 1.5)):
+            with self.subTest(dx=dx, dy=dy):
+                self.assertIsNone(self.decide([mob("phantom", 1, dx, dy=dy)], escape_failed=True))
+        self.world.st["health"] = 20
+        for dx, dz, dy in ((3, 3, 1.5), (6, 0, 0), (3, 0, 3)):
+            with self.subTest(dx=dx, dz=dz, dy=dy):
+                trigger = self.decide([mob("phantom", 1, dx, dz, dy=dy)])
+                self.assertEqual((trigger.reason, trigger.threat), ("unwinnable_hostile", "phantom"))
+
+    def test_recent_hurt_exempts_only_the_confirmed_phantom_attacker(self):
+        attacker = mob("phantom", 1, math.sqrt(105), dy=8)
+        other = mob("phantom", 2, 8, dy=8)
+        self.state.drain(self.world)
+        self.world.hurt_by = {"source": "mob_attack", "source_entity": attacker, "likely_attacker": other}
+        self.state.drain(self.world)
+        self.assertIsNone(self.decide([other]))
+        trigger = self.decide([other, attacker])
+        self.assertEqual((trigger.reason, trigger.threat), ("unwinnable_hostile", "phantom"))
+        self.assertEqual([m["id"] for m in trigger.hostiles], [attacker["id"]])
 
     def test_ordinary_mob_requires_closeness_weakness_and_blocked_escape(self):
         self.world.st["health"] = 12
