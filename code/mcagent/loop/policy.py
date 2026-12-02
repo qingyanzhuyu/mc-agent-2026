@@ -80,6 +80,7 @@ from .bed_dispatch import choose_bed_priority
 from .context import DecisionContext, ObjectiveRecord, count_pending_landmark_goals, is_daytime
 from .diamond_push import SMALL_GOALS, has_spare_pick
 from .floating_surface import FloatingSurfaceBudget
+from .gear_table_wait import GearTableBlocked, gear_table_block
 from .goals import (
     CORE_MAINLINE_GOALS,
     DEFAULT_CAMPAIGN_STAGES, GOALS, GOAL_MAP, HUB_DOWNSTREAM_THRESHOLD, OFFICIAL_CAMPAIGN_STAGES,
@@ -546,6 +547,8 @@ class _EnvironmentFailure:
             return cls(error, False, _environment_position(status),
                        FoodSourceWait.observe(error, state, now=now, startup=startup))
         predicate = error.missing_predicate
+        if isinstance(error, GearTableBlocked):
+            return cls(error, False, None, None)
         if predicate == "mine_exit_pickaxe":
             # A fallback that already hit the same blocker during handoff must not loop on the same cell.
             site = (state.world_scope(), block_cell(state.pos)) if mine_exit_pick_recovery_cooling(state) else None
@@ -735,6 +738,8 @@ class _EnvironmentBlock:
             # A deadline is not proof of a target. Even after the backoff,
             # only a qualifying observation can release this suspension.
             return failure
+        if isinstance(error, GearTableBlocked):
+            return failure if gear_table_block(state, error.item) is error else None
         if isinstance(error, CraftTableStanceBlocked) and self.clock() >= error.retry_at:
             return None
         if isinstance(error, NightShelterSiteBlocked) and not is_night_shelter_window(status):
@@ -1593,13 +1598,22 @@ class RulePlanner:
             card_hit("C-330", f"{goal.id} 被连续秒退的 300 秒目标冷却挡住")
             return error
         name, args = goal.skill, goal.args_dict
+        table_wait = (
+            gear_table_block(state, args.get("item", CraftGear.params["item"].default))
+            if name == "craft_gear" else None
+        )
         if not all(check_item_expr(state, expr) for expr in goal.prereq_items):
             for expression, fallback, fallback_args in goal.gather_fallbacks:
                 if not check_item_expr(state, expression):
+                    if table_wait is not None and fallback not in self.registry:
+                        return table_wait
                     name, args = fallback, dict(fallback_args)
+                    table_wait = None  # Rank the supply step, not the suspended craft.
                     break
             else:
-                return None
+                return table_wait
+        if table_wait is not None:
+            return table_wait
         cls = self.registry.get(name)
         if cls is None:
             return None
@@ -2661,8 +2675,10 @@ class RulePlanner:
         if (not is_night_pickaxe_window(st) or st.get("on_ground") is False
                 or not safe_for_night_work(state, st, clear_dist=10.0)):
             return None
-        if (item := night_pickaxe_target(state)) is not None:
+        if (item := night_pickaxe_target(state, assume_no_table=False)) is not None:
             if (craft := self._try_make("craft_gear", {"item": item}, state)) is not None:
+                if not can_afford_gear(state, item):
+                    card_hit("C-212", "安全夜间站位允许一次近场确认现有工作台")
                 return PlanDecision(craft, "rule", f"黄昏/夜间先就地合成 {item}，再转地下作业")
         return None
 

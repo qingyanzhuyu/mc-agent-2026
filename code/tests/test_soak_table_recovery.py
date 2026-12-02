@@ -3,8 +3,11 @@ import unittest
 
 from mcagent.client import ApiError
 from mcagent.loop import RulePlanner, reset_world_memo
+from mcagent.loop.gear_table_wait import observe_gear_table_wait
+from mcagent.loop.goals import GOAL_MAP
 from mcagent.loop.starter_skills import KNOWN_TABLES, has_known_table
-from mcagent.runtime import Replan
+from mcagent.planner import skill_choice
+from mcagent.runtime import EnvBlocked, Replan
 from mcagent.skills import make
 from mcagent.skills.base import _COOLDOWN
 from mcagent.skills.testing import drive
@@ -58,17 +61,70 @@ class TableRecoveryTests(unittest.TestCase):
         self.assertNotIn((6, 66, 0), KNOWN_TABLES)
         self.assertEqual(world.blocks[tuple(steps[2]["result"]["pos"])], "crafting_table")
 
-    def test_missing_replacement_materials_invalidates_anchor_and_planner_gathers(self):
-        # Captured incident had enough sticks/cobble, but only three planks.
-        world = TableFailureWorld(items={"oak_planks": 3, "stick": 2, "cobblestone": 7,
-                                         "wooden_pickaxe": 1})
+    def test_unreachable_table_blocks_all_table_dependent_recipes_without_blocking_wood_supply(self):
+        world = TableFailureWorld(items={"oak_planks": 3, "stick": 2, "cobblestone": 7})
         ex, state = world.session()
-        KNOWN_TABLES.append((6, 66, 0))
-        with self.assertRaisesRegex(Replan, "木板不足"):
-            drive(make("craft_gear", {"item": "stone_pickaxe"}), ex, state)
+        goals = ("prep_wood", "prep_wooden_pickaxe", "mine_stone", "upgrade_tools")
+        planner = RulePlanner(target_goal="prep_wooden_pickaxe", ledger=tuple(GOAL_MAP[g] for g in goals))
+        first = planner.choose(state).skill
+        self.assertEqual(first.goal, "craft:wooden_pickaxe")
+        with self.assertRaisesRegex(EnvBlocked, "木板不足") as raised:
+            drive(first, ex, state)
+        planner.record_environment_block(first, raised.exception, state)
         self.assertEqual(ex.acts, ["move_to"])
         self.assertFalse(has_known_table(state.pos))
-        self.assertEqual(RulePlanner().choose(state).skill.name, "gather_wood")
+
+        world.blocks.update({(4, y, 0): "stone" for y in (65, 66, 67)})
+        for pos, cobble in (((0.5, 64, 0.5), 7), ((1.5, 64, 0.5), 64), ((3.5, 65, 0.5), 64)):
+            with self.subTest(pos=pos, cobble=cobble):
+                world.st["pos"] = list(pos)
+                state.set_status(world.status())
+                world.items["cobblestone"] = cobble
+                state.set_inventory(world.inventory())
+                observe_gear_table_wait(ex, state)
+                self.assertEqual(planner.choose(state).skill.name, "gather_wood")
+                other = planner.for_objective("upgrade_tools").choose_for_objective(state).skill
+                self.assertEqual(other.name, "gather_wood")
+                for item in ("wooden_pickaxe", "stone_pickaxe"):
+                    choice = {"skill": "craft_gear", "args": {"item": item}}
+                    self.assertFalse(skill_choice.validate_choice(choice, state)[0])
+                menu = skill_choice.menu(state, {"craft_gear": type(first)})
+                self.assertNotIn("- craft_gear(", menu)
+        self.assertEqual(ex.acts, ["move_to"])
+
+    def test_waiting_recipe_crafts_after_getting_wood_portable_table_or_local_access(self):
+        for item in ("wooden_pickaxe", "stone_pickaxe"):
+            for recovery in ("wood", "portable", "local_access"):
+                with self.subTest(item=item, recovery=recovery):
+                    reset_world_memo()
+                    world = TableFailureWorld(items={"oak_planks": 3, "stick": 2, "cobblestone": 3})
+                    world.blocks[0, 63, 0] = "grass_block"
+                    ex, state = world.session()
+                    skill = make("craft_gear", {"item": item})
+                    with self.assertRaises(EnvBlocked) as raised:
+                        drive(skill, ex, state)
+                    planner = RulePlanner()
+                    planner.record_environment_block(skill, raised.exception, state)
+                    if recovery == "wood":
+                        world.items["oak_log"] = 1
+                    elif recovery == "portable":
+                        world.items["crafting_table"] = 1
+                    else:
+                        # Direct reach from the new stance can override the failed approach.
+                        table = (6, 66, 0)
+                        world.st["pos"] = [3.5, 65.0, 0.5]
+                        world.blocks[3, 64, 0] = "grass_block"
+                        self.assertTrue(memo_for(state).is_blocked(table, category="station"))
+                    state.set_status(world.status())
+                    state.set_inventory(world.inventory())
+                    observe_gear_table_wait(ex, state)
+                    planner.refresh_environment_blocks(state)
+                    self.assertIsNone(planner.environment_block(skill.goal))
+                    choice = {"skill": "craft_gear", "args": {"item": item}}
+                    candidate = skill_choice.from_choice(choice, state)
+                    drive(candidate, ex, state)
+                    self.assertEqual(state.count(item), 1)
+                    self.assertEqual(ex.acts.count("move_to"), 1)
 
     def test_tries_next_table_without_spending_replacement_materials(self):
         world = TableFailureWorld(

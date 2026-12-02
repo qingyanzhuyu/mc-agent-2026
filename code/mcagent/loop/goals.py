@@ -38,6 +38,7 @@ from .diamond_push import (
 )
 from .starter_skills import (
     can_afford_gear,
+    gear_prerequisite_ready,
     has_known_table,
     total_cobble,
     total_logs,
@@ -2170,6 +2171,21 @@ GOAL_MAP: dict[str, GoalSpec] = {g.id: g for g in GOALS}
 # 物资表达式求值与目标达成判据
 # ============================================================================
 
+def _known_gear_table(state: State) -> bool:
+    if has_known_table(state.pos):
+        return True
+    pos = state.st.get("pos")
+    if not isinstance(pos, (list, tuple)) or len(pos) != 3:
+        return False
+    dim = state.world_scope()[0]
+    memo = memo_for(state)
+    return any(
+        math.dist(pos, block_center(table)) <= 24.0
+        and not memo.is_blocked(table, dimension=dim, category="station")
+        for table in memo.stations("crafting_table", dimension=dim)
+    )
+
+
 def eval_item_expr(state: State, expr: str) -> tuple[bool, int, int, str]:
     """求值单条物资判据表达式，返回 `(是否满足, 当前数量, 需要数量, 可读说明)`。"""
     raw = expr.strip()
@@ -2187,20 +2203,6 @@ def eval_item_expr(state: State, expr: str) -> tuple[bool, int, int, str]:
     if lhs == "@bed_wood":
         cur = need if has_existing_bed(state) else bed_planks_available(state)
         return cur >= need, cur, need, f"造床木板当量 ({cur}/{need})"
-
-    assume_no_tbl = not has_known_table(state.pos)
-    if assume_no_tbl:
-        st_pos_tbl = state.st.get("pos") if isinstance(state.st, Mapping) else None
-        if isinstance(st_pos_tbl, (list, tuple)) and len(st_pos_tbl) >= 3:
-            dim_tbl = str((state.st.get("dimension") if isinstance(state.st, Mapping) else None) or "overworld").removeprefix("minecraft:").strip().lower() or "overworld"
-            cur3_tbl = (float(st_pos_tbl[0]), float(st_pos_tbl[1]), float(st_pos_tbl[2]))
-            m_tbl = memo_for(state)
-            if any(
-                math.dist(cur3_tbl, (p[0] + 0.5, p[1] + 0.5, p[2] + 0.5)) <= 24.0
-                and not m_tbl.is_blocked(p, dimension=dim_tbl, category="station")
-                for p in m_tbl.stations("crafting_table", dimension=dim_tbl)
-            ):
-                assume_no_tbl = False
 
     if lhs == "@logs":
         cur = total_logs(state)
@@ -2229,7 +2231,7 @@ def eval_item_expr(state: State, expr: str) -> tuple[bool, int, int, str]:
     elif lhs == "@wood_for_pickaxe":
         ready = (
             best_pickaxe(state) is not None
-            or can_afford_gear(state, "wooden_pickaxe", assume_no_table=assume_no_tbl)
+            or gear_prerequisite_ready(state, "wooden_pickaxe")
         )
         cur = 1 if ready else 0
         label = "木镐所需原木/木板"
@@ -2257,7 +2259,8 @@ def eval_item_expr(state: State, expr: str) -> tuple[bool, int, int, str]:
         label = "背包或附近可用熔炉"
     elif lhs.startswith("@gear_ready:"):
         gear_item = lhs.split(":", 1)[1].strip()
-        cur = 1 if can_afford_gear(state, gear_item, assume_no_table=assume_no_tbl) else 0
+        assume_no_table = gear_item not in ("wooden_pickaxe", "stone_pickaxe") and not _known_gear_table(state)
+        cur = int(gear_prerequisite_ready(state, gear_item, assume_no_table=assume_no_table))
         label = f"合成 {gear_item} 所需材料与工作台条件"
     elif lhs == "@armor_trim_template":
         cur = int(first_armor_trim_template(state) is not None)

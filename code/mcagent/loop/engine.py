@@ -45,6 +45,7 @@ from ..skills.world_memo import (
 )
 from .auditor import SoakObserver
 from .diamond_push import has_spare_pick
+from .gear_table_wait import observe_gear_table_wait
 from .goals import GOAL_MAP, GoalSpec, is_goal_achieved, normalize_goal_ids
 from .objective_opportunities import OBJECTIVE_ENTITY_TYPES
 from .policy import CampaignPlanner, PlanDecision, _requires_physical_escape
@@ -1646,6 +1647,7 @@ class MainLoop:
                     observe_camp_withdraw_access(self.executor, self.state)
                     observe_camp_deposit_access(self.executor, self.state)
                     observe_allay_approach(self.executor, self.state)
+                    observe_gear_table_wait(self.executor, self.state)
                     decision = self.planner.select(self.state, list(self.recent_failures))
                 if decision.skill is None:
                     if decision.safety_escape:

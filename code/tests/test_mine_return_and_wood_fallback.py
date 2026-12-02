@@ -349,7 +349,8 @@ class WoodShoreTests(unittest.TestCase):
     def test_dry_stall_allows_prep_wood_to_resume_after_one_cell(self):
         near, far = (6, 64, 0), (12, 64, 0)
         world = SightlineSkillWorld(
-            blocks={near: "acacia_log", far: "acacia_log"}, items={"acacia_log": 2},
+            # Keep prep_wood needed even if a workbench can be reused.
+            blocks={near: "acacia_log", far: "acacia_log"}, items={"acacia_log": 1},
             move_failures={near: "stalled", far: "stalled"},
         )
         ex, state = world.session()
@@ -380,4 +381,4 @@ class WoodShoreTests(unittest.TestCase):
         self.assertIsInstance(second, GatherWood)
         steps = drive(second, ex, state)
         self.assertEqual([(step["op"], step["pos"]) for step in steps], [("dig", list(new_trunk))])
-        self.assertEqual(state.count("acacia_log"), 3)
+        self.assertEqual(state.count("acacia_log"), 2)

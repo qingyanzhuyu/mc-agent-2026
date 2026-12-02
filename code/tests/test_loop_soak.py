@@ -793,7 +793,7 @@ class AuditorNoiseAndTapeReplayTests(unittest.TestCase):
         self.assertFalse(seen_telemetry[0]["ok"])
 
     def test_live_inc001_regressions_dense_scout_canopy_wood_and_table_memo(self):
-        """回归真机首跑 INC-001 抓到的三处问题：密集草地 limit=40 饥饿、高树冠悬空原木寻路失败、无工作台时 8 木板误触发合木镐。"""
+        """密集草地与悬空原木回归；2 原木只够带台合成，不可先花掉木板。"""
         blocks = {}
         # 近处 5 格内铺满 >50 块草方块（旧版 limit=40 会被近处草块截断导致找不到远端落脚点）
         for dx in range(-4, 5):
@@ -812,7 +812,7 @@ class AuditorNoiseAndTapeReplayTests(unittest.TestCase):
         steps = drive(make("scout_island", {"radius": 24}), ex, state)
         self.assertEqual(steps[0]["pos"], [12.5, 64, 0.5])
 
-        # 重置回原点验证悬空树冠跳过与 2 原木不误触木镐合成
+        # 重置回原点验证悬空树冠跳过与不足以同时造台和合镐时的调度。
         world.st["pos"] = [0.5, 64.0, 0.5]
         world.blocks[(5, 63, 0)] = "grass_block"
         state.set_status(world.status())
@@ -830,9 +830,16 @@ class AuditorNoiseAndTapeReplayTests(unittest.TestCase):
         # 悬空 (1,69,0) 被跳过，成功砍下 2 块可达白桦原木并正常完成（不抛 Replan）
         self.assertEqual(state.count("birch_log"), 2)
 
-        # 2) 仅有 2 原木（8 木板）且尚未放置工作台：采木冷却不应外迁，也不应误调 craft_gear。
+        # 2) 仅有 2 原木（8 木板）且无台：允许一次确认，无台时暂停到材料或台位变化。
         make("gather_wood").mark_failed()
         planner = CampaignPlanner(mode="campaign", min_verified="offline")
+        dec = planner.select(state, [])
+        self.assertEqual(dec.skill.goal, "craft:wooden_pickaxe")
+        before = list(ex.acts)
+        with self.assertRaises(EnvBlocked) as raised:
+            drive(dec.skill, ex, state)
+        self.assertEqual(ex.acts, before)
+        planner.record_environment_block(dec.skill, raised.exception, state)
         dec = planner.select(state, [])
         self.assertIsNone(dec.skill)
         self.assertTrue(dec.cooldown_blocked)

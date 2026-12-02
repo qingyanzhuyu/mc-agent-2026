@@ -56,7 +56,9 @@ from ..skills.recipes import (
 )
 from ..skills.registry import register
 from ..skills.scout_recovery import scout_local_exit, scout_trapped
-from ..skills.shelter_work import MINING_DROPS, mine_in_shelter, require_shelter_worksite, shelter_crafting_table
+from ..skills.shelter_work import (
+    MINING_DROPS, mine_in_shelter, observe_shelter_stations, require_shelter_worksite, shelter_crafting_table,
+)
 from ..skills.sightline import (
     API_DIG_EYE_REACH, DIG_EYE_REACH, STATION_EYE_REACH,
     block_cell, block_center, can_reach_block, eye_pos, eye_to_block_dist, voxel_line_cells,
@@ -64,6 +66,7 @@ from ..skills.sightline import (
 from ..skills.voxel_cache import client_get_blocks_batch, get_cached_blocks
 from ..skills.workstations import reclaim_field_station
 from ..skills.world_memo import WorldResourceMemo, memo_for, reset_all_world_memos, structure_tags_for
+from .gear_table_wait import gear_table_block, suspend_gear_table
 
 if TYPE_CHECKING:
     from ..runtime import Executor, State
@@ -608,6 +611,11 @@ def can_afford_gear(state: "State", item: str, *, assume_no_table: bool = True) 
     if total_cobble(state) < c_need:
         return False
     return _can_prepare_gear_wood(state, p_need, s_need, assume_no_table=assume_no_table)
+
+
+def gear_prerequisite_ready(state: "State", item: str, *, assume_no_table: bool = False) -> bool:
+    # A payable recipe may look for a table once before falling back to supplies.
+    return can_afford_gear(state, item, assume_no_table=assume_no_table) and gear_table_block(state, item) is None
 
 
 def _can_prepare_gear_wood(state: "State", p_need: int, s_need: int, *, assume_no_table: bool) -> bool:
@@ -3131,6 +3139,8 @@ class CraftGear(Skill):
         elif state.count(target) >= 1 or (target == "wooden_pickaxe" and best_pickaxe(state) is not None):
             return cls._OWNED_REASON
         if can_afford_gear(state, target, assume_no_table=False):
+            if gear_table_block(state, target) is not None:
+                return "当前站位无可达工作台，先补原木或安全换位找台"
             return _gear_craft_backoff(state, target)
         if target == "stick":
             return "缺少制棍用的木板、原木或竹子"
@@ -3196,6 +3206,11 @@ class CraftGear(Skill):
         table_world = _table_world(state, st)
         if total_cobble(state) < c_need:
             raise Replan(f"合成 {target} 圆石不足：需 {c_need}，现 {total_cobble(state)}")
+        if not can_afford_gear(state, target, assume_no_table=False):
+            card_hit("C-212", f"{target} 即使有台也付不起配方，跳过寻台")
+            raise Replan(f"合成 {target} 木板不足：同种材料无法完成木棍及目标配方，需补充原木")
+        if wait := gear_table_block(state, target):
+            raise wait
 
         def craft_table_recipe(
             item: str, table: list, *, avoid_on_timeout: bool = False, verify_landing: bool = False,
@@ -3224,12 +3239,11 @@ class CraftGear(Skill):
                 yield from craft_table_recipe("stone_axe", table, avoid_on_timeout=avoid_on_timeout)
 
         if shelter is not None:
-            require_shelter_worksite(ex, state)
-            known_table = shelter.get("work_stations", {}).get("crafting_table")
-            if not can_afford_gear(
-                state, target, assume_no_table=known_table is None or craft_table_cooling(state, known_table),
-            ):
-                raise Replan(f"避难所内合成 {target} 所需材料不足")
+            st, shelter = require_shelter_worksite(ex, state)
+            if not can_afford_gear(state, target, assume_no_table=True):
+                shelter = observe_shelter_stations(ex, state, st, shelter, ("crafting_table",))
+                if "crafting_table" not in shelter.get("work_stations", {}):
+                    raise suspend_gear_table(state, st, target)
             yield from _prepare_gear_sticks(ex, state, s_need, check_safety=check_local)
             table = yield from shelter_crafting_table(ex, state)
             yield from _prepare_recipe_planks(ex, state, p_need, target, check_safety=check_local)
@@ -3352,7 +3366,9 @@ class CraftGear(Skill):
 
         def require_materials(*, assume_no_table: bool) -> None:
             if not can_afford_gear(state, target, assume_no_table=assume_no_table):
-                raise Replan(f"合成 {target} 木板不足：同种材料无法完成木棍、工作台与目标配方，需补充原木")
+                if assume_no_table and can_afford_gear(state, target, assume_no_table=False):
+                    raise suspend_gear_table(state, st, target)
+                raise Replan(f"合成 {target} 木板不足：同种材料无法完成目标配方，需补充原木")
 
         def cooled_tables(now: dict) -> dict[_TableCell, float]:
             if not _is_valid_pos3(now.get("pos")):

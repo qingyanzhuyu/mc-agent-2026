@@ -12,7 +12,9 @@ from mcagent.planner import llm as llm_mod
 from mcagent.planner.llm import LLMClient, LLMError
 from mcagent.runtime import EnvBlocked
 from mcagent.skills import Skill, base as skill_base
+from mcagent.skills.testing import drive
 from mcagent.skills.world_memo import memo_for
+from tests.test_soak_table_recovery import TableFailureWorld
 from tests.test_strategy_convergence import FakeClock, _fresh_state, _ok_json, _wait_worker
 
 
@@ -207,6 +209,33 @@ class AsyncSkillFallbackTests(unittest.TestCase):
 
         memo.clear_survey_spiral_block(dimension="overworld")
         self._expect_immediate_choice(planner)
+
+    def test_in_flight_choice_cannot_switch_to_another_recipe_at_the_same_blocked_table(self):
+        world = TableFailureWorld(items={"oak_planks": 3, "stick": 2, "cobblestone": 16})
+        world.st.update(dimension="overworld", is_day=True, time_of_day=1000)
+        ex, self.state = world.session()
+        planner = self._planner(CraftGear)
+        self.reply = {"skill": "craft_gear", "args": {"item": "stone_pickaxe"}}
+        self.assertIsNone(self._select(planner).skill)
+        self.assertIn("stone_pickaxe", self.prompts[0].split("暂不可启动", 1)[0])
+
+        wooden = CraftGear(item="wooden_pickaxe")
+        with self.assertRaises(EnvBlocked) as raised:
+            drive(wooden, ex, self.state)
+        planner.record_environment_block(wooden, raised.exception, self.state)
+        self.assertIsNone(self._select(planner).skill)
+        self.assertFalse(self.calls[-1]["ok"])
+        self.assertEqual(ex.acts, ["move_to"])
+
+        self.assertIsNone(self._select(planner, 40).skill)
+        self.assertNotIn("- craft_gear(", self.prompts[-1].split("暂不可启动", 1)[0])
+        self.assertIsNone(self._select(planner).skill)
+
+        world.items["crafting_table"] = 1
+        self.state.set_inventory(world.inventory())
+        self.assertIsNone(self._select(planner).skill)
+        recovered = self._select(planner)
+        self.assertEqual((recovered.source, recovered.skill.goal), ("llm", "craft:stone_pickaxe"))
 
     def test_existing_menu_candidate_cooldown_wakes_without_other_change(self):
         OtherRoute().mark_failed(cooldown_s=45)

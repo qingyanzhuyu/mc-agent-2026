@@ -40,6 +40,7 @@ class MixedPlankRecoveryTests(unittest.TestCase):
         with self.assertRaisesRegex(Replan, "木板不足"):
             drive(make("craft_gear", {"item": "wooden_pickaxe"}), ex, state)
         self.assertEqual(ex.acts, [])
+        self.assertNotIn("find_blocks", [name for name, _ in world.calls])
         self.assertEqual(RulePlanner().choose(state).skill.name, "gather_wood")
 
     def test_each_recipe_rechecks_species_after_previous_recipe_consumes_planks(self):
