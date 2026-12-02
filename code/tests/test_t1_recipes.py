@@ -208,6 +208,45 @@ class EmptyCraftRecoveryTests(unittest.TestCase):
         self.addCleanup(reset_world_memo)
         self.sleep = self.enterContext(patch("mcagent.skills.recipes.time.sleep"))
 
+    def test_both_paths_retry_stick_with_no_debit_or_one_plank_debited(self):
+        for starter in (True, False):
+            for debited in (0, 1):
+                with self.subTest(starter=starter, debited=debited):
+                    world = CraftWorld(
+                        items={"oak_planks": 2 + debited},
+                        crafts=[({"gained": 0}, {"oak_planks": -debited}),
+                                ({"gained": 4}, {"oak_planks": -2, "stick": 4})],
+                    )
+                    ex, state = world.session()
+                    outcome = {}
+
+                    def make_sticks():
+                        if starter:
+                            yield from _craft_with_space(ex, state, "stick")
+                        else:
+                            outcome.update((yield from craft_recipe(ex, state, "stick", goal_qty=2)))
+
+                    steps = drive(make_sticks(), ex)
+                    self.assertEqual([step["retry"] for step in steps], [0, 1])
+                    self.assertEqual(world.calls, [("craft", {"item": "stick", "count": 1})] * 2)
+                    self.assertEqual((state.count("stick"), state.count("oak_planks")), (4, 0))
+                    if not starter:
+                        self.assertEqual(outcome["consumed"], {"oak_planks": 2 + debited})
+
+    def test_stick_retry_requires_enough_material_and_only_one_partial_debit_retry(self):
+        for starter in (True, False):
+            for planks, debit, requests in ((2, 1, 1), (4, 2, 1), (4, 1, 2)):
+                with self.subTest(starter=starter, planks=planks, debit=debit):
+                    world = CraftWorld(
+                        items={"oak_planks": planks},
+                        crafts=[({"gained": 0}, {"oak_planks": -debit})] * requests,
+                    )
+                    ex, state = world.session()
+                    flow = (_craft_with_space(ex, state, "stick") if starter else craft_recipe(ex, state, "stick"))
+                    with self.assertRaises(Replan):
+                        drive(flow, ex)
+                    self.assertEqual(ex.acts, ["craft"] * requests)
+
     def test_craft_gear_keeps_new_table_until_pickaxe_is_confirmed(self):
         for item, materials in (
             ("wooden_pickaxe", {"oak_planks": 3, "stick": 2}),

@@ -751,9 +751,9 @@ def _craft_with_space(
     table_world: _TableWorld | None = None, verify_landing: bool = False,
 ) -> Iterator[dict]:
     """原地恢复静默空合成，保留满包腾位和失效工作台的处理。"""
-    dimension = state.st.get("dimension")
     retried_for_space = False
     retry = 0
+    partial_retry = False
     table_cell = block_cell(table_pos) if table_world is not None else None
     repositioned_to = None
     failed_until = 0.0
@@ -794,6 +794,9 @@ def _craft_with_space(
             # §4.8 takes no table coordinate. This is the client's checked candidate only.
             fields = {"candidate_table": table_pos, "request_feet": feet}
             hurt_at = state.last_hurt_at
+        scope = state.world_scope()
+        if partial_retry:
+            card_hit("C-317", f"craft_with_space: {item} 空合成部分扣料后原地补发")
         try:
             result = craft_once(ex, state, item, before, bag_before, table_pos=table_pos)
         except Replan as e:
@@ -889,17 +892,19 @@ def _craft_with_space(
                 return
             raise Replan(f"合成 {item} 后背包数量未增加")
         if (
-            retry < empty_retries and after == before and has_craft_materials(item, bag_before)
-            and (not RECIPES[item].requires_table or _is_valid_pos3(table_pos))
+            not partial_retry and retry < empty_retries and after == before
+            and (recipe := RECIPES.get(item)) is not None
+            and (not recipe.requires_table or _is_valid_pos3(table_pos))
         ):
-            confirmed = recheck_empty_craft(ex, state, item, before, bag_before, dimension=dimension, table=table_pos)
-            if confirmed is not None:
-                _, after, retryable = confirmed
-                if after > before:
-                    return
-                if retryable:
-                    retry += 1
-                    continue
+            _, after, retry_kind = recheck_empty_craft(
+                ex, state, item, before, bag_before, scope=scope, table=table_pos,
+            )
+            if after > before:
+                return
+            if retry_kind is not None:
+                partial_retry = retry_kind == "partial_debit"
+                retry += 1
+                continue
         # 合成未确认，不进入 CraftGear 的成功后回收。
         station = "，需核实工作台" if table_pos is not None else ""
         raise Replan(f"合成 {item} 后背包数量未增加（gained=0，已原地重试 {retry} 次{station}）")

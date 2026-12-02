@@ -11,6 +11,7 @@ from __future__ import annotations
 from collections.abc import Generator, Sequence
 from dataclasses import dataclass
 import time
+from typing import Literal
 from weakref import WeakKeyDictionary
 
 from ..cardhit import card_hit
@@ -140,6 +141,12 @@ def craft_bag_counts(state: State, inventory: dict) -> dict[str, int]:
     return {name: state.count(name) for name in names}
 
 
+def _record_craft_consumption(consumed: dict[str, int], bag_before: dict[str, int], state: State) -> None:
+    for name, previous in bag_before.items():
+        if (used := previous - state.count(name)) > 0:
+            consumed[name] = consumed.get(name, 0) + used
+
+
 def is_empty_craft_receipt(receipt: dict) -> bool:
     """Executor 已解包 ok=True；缺失 gained 或其它回执不能证明空合成。"""
     return type(receipt.get("gained")) is int and receipt["gained"] == 0
@@ -256,30 +263,54 @@ def _at_table(ex: Executor, state: State, pos: list[int]) -> bool:
     return can_reach_block(ex, state.st, pos, reach=_TABLE_REACH)
 
 
+def _is_partial_craft_debit(item: str, bag_before: dict[str, int], lost: dict[str, int]) -> bool:
+    recipe = RECIPES[item]
+    if recipe.requires_table:
+        return False
+    lost_total = sum(lost.values())
+    for variant in _recipe_variants(item, recipe):
+        if not _craft_capacity(variant, bag_before):
+            continue
+        matched = required = 0
+        for ingredient, qty in variant.ingredients:
+            used = sum(lost.get(name, 0) for name in _ingredient_items(ingredient))
+            if used > qty:
+                break
+            matched += used
+            required += qty
+        else:
+            if matched == lost_total < required:
+                return True
+    return False
+
+
 def recheck_empty_craft(
     ex: Executor, state: State, item: str, before: int, bag_before: dict[str, int], *,
-    dimension: str | None, table: list[int] | None,
-) -> tuple[dict, int, bool] | None:
-    """只有退避后仍无产出、无扣料且仍可原地合成，才允许重发。"""
-    if any(state.count(name) < qty for name, qty in bag_before.items()):
-        return None
+    scope: tuple[str, int, int], table: list[int] | None,
+) -> tuple[dict, int, Literal["unchanged", "partial_debit"] | None]:
+    """退避后仅在无产出且仍可原地合成时补发；2×2 可容忍不足一批的扣料。"""
     time.sleep(_CRAFT_EMPTY_BACKOFF_S)
     status = state.refresh_status(ex.client, max_age_s=0)
     state.invalidate_inventory()
     inventory = state.refresh_inventory(ex.client)
     after = state.count(item)
-    retryable = (
-        after == before and status.get("alive") is not False and status.get("ready") is not False
-        and status.get("dimension") == dimension
-        and all(state.count(name) >= qty for name, qty in bag_before.items())
-    )
-    if retryable and table is not None:
+    if (after != before or status.get("alive") is False or status.get("ready") is False
+            or state.world_scope() != scope):
+        return inventory, after, None
+    remaining = craft_bag_counts(state, inventory)
+    if not has_craft_materials(item, remaining):
+        return inventory, after, None
+    lost = {name: delta for name, qty in bag_before.items() if (delta := qty - remaining.get(name, 0)) > 0}
+    if lost and not _is_partial_craft_debit(item, bag_before, lost):
+        return inventory, after, None
+    if table is not None:
         # 退避期间工作台可能被移除或遮挡；不用上一次到台时的方块缓存。
         invalidate = getattr(ex.client, "invalidate_block_cache", None)
         if callable(invalidate):
             invalidate()
-        retryable = _at_table(ex, state, table)
-    return inventory, after, retryable
+        if not _at_table(ex, state, table):
+            return inventory, after, None
+    return inventory, after, "partial_debit" if lost else "unchanged"
 
 
 def crafting_table_unavailable() -> EnvBlocked:
@@ -396,10 +427,13 @@ def craft_recipe(
 
         # 服务端按产物 ID 选配方。即使走未建模的替代路线，也记录背包实际净减少的材料。
         bag_before = craft_bag_counts(state, inventory)
-        dimension = state.st.get("dimension")
+        partial_retry = False
         expected = min(variant.output for variant, available in capacity.items() if available > 0)
         for retry in range(empty_retries + 1):
             # §4.8 没写 count 的精确单位。统一每次请求 1，再读背包核对一份产出。
+            scope = state.world_scope()
+            if partial_retry:
+                card_hit("C-317", f"craft_recipe: {item} 空合成部分扣料后原地补发")
             try:
                 receipt = craft_once(ex, state, item, current, bag_before, table_pos=table)
             except Replan as exc:
@@ -438,29 +472,26 @@ def craft_recipe(
                         break
             if after - current >= expected:
                 break
-            if retry < empty_retries and after == current and is_empty_craft_receipt(receipt):
-                confirmed = recheck_empty_craft(ex, state, item, current, bag_before, dimension=dimension, table=table)
-                if confirmed is not None:
-                    inventory, after, retryable = confirmed
-                    if after - current >= expected:
-                        break
-                    if retryable:
-                        # 退避期间可能捡到可替代材料，按重发前的实际库存判断产量与实耗。
-                        bag_before = craft_bag_counts(state, inventory)
-                        stock = {name: state.count(name) for name in input_items}
-                        output = min((variant.output for variant in variants if _craft_capacity(variant, stock)), default=0)
-                        if output:
-                            if shelter_only:
-                                require_shelter_worksite(ex, state)
-                            expected = output
-                            continue
+            if not partial_retry and retry < empty_retries and after == current and is_empty_craft_receipt(receipt):
+                inventory, after, retry_kind = recheck_empty_craft(
+                    ex, state, item, current, bag_before, scope=scope, table=table,
+                )
+                if after - current >= expected:
+                    break
+                if retry_kind is not None:
+                    if shelter_only:
+                        require_shelter_worksite(ex, state)
+                    partial_retry = retry_kind == "partial_debit"
+                    if partial_retry:
+                        _record_craft_consumption(consumed, bag_before, state)
+                    # 退避期间的库存变化可能影响服务端选用的配方与产量。
+                    bag_before = craft_bag_counts(state, inventory)
+                    expected = min(variant.output for variant in variants if _craft_capacity(variant, bag_before))
+                    continue
             raise Replan(f"合成 {item} 后背包仅增加 {after - current} 件，预期至少 {expected} 件")
         batches += 1
         gained += after - current
-        for name, previous in bag_before.items():
-            used = previous - state.count(name)
-            if used > 0:
-                consumed[name] = consumed.get(name, 0) + used
+        _record_craft_consumption(consumed, bag_before, state)
         current = after
 
     return {"item": item, "before": before, "after": current, "gained": gained, "consumed": consumed}
