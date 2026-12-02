@@ -170,5 +170,11 @@ class MineStoneStopLossTests(unittest.TestCase):
                 with self.assertRaisesRegex(Replan, "附近未找到可安全挖掘"):
                     drive(MineStone(count=1), ex, state)
 
-                self.assertEqual(world.moves, [((i + 0.5, 64.0 - i, 0.5), 8.0) for i in range(1, 7)])
-                self.assertEqual(world.blocks[(7, 57, 0)], "terracotta")
+                # The lava also borders step 6's head clearance, so it must stop one step earlier.
+                first_unsafe_step = 6 if hazard == "lava" else 7
+                self.assertEqual(world.moves, [
+                    ((i + 0.5, 64.0 - i, 0.5), 8.0) for i in range(1, first_unsafe_step)
+                ])
+                self.assertEqual(world.blocks[(first_unsafe_step, 64 - first_unsafe_step, 0)], "terracotta")
+                if first_unsafe_step == 6:
+                    self.assertEqual(world.blocks[(7, 57, 0)], "terracotta")
