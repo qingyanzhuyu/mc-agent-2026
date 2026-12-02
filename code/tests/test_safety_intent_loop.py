@@ -205,7 +205,7 @@ class TestSafetyIntentConsumption(unittest.TestCase):
         ]
         for raw_intent, expected_intent in cases:
             with self.subTest(raw_intent=raw_intent):
-                state = _make_state()
+                state = _make_state(submerged=expected_intent == "surface")
                 state.safety_intent = raw_intent
                 rule_planner = RulePlanner(registry=reg, min_verified="offline")
                 dec_rule = rule_planner.choose(state)
@@ -302,7 +302,7 @@ class TestSafetyIntentConsumption(unittest.TestCase):
             ({"kind": "escape_lava", "why": "in_lava", "severity": "urgent"}, 16),
         ):
             with self.subTest(raw_intent=raw_intent):
-                state = _make_state()
+                state = _make_state(submerged=raw_intent["kind"] == "surface")
                 state.set_safety_intent(raw_intent)
                 rule_dec = RulePlanner(registry=reg_no_escape, min_verified="offline").choose(state)
                 self.assertIsNotNone(rule_dec.skill)
@@ -327,10 +327,13 @@ class TestDirectPhysicalHazards(unittest.TestCase):
         _COOLDOWN.clear()
 
     def test_direct_hazards_trigger_escape_even_when_safety_intent_is_none(self) -> None:
+        def water_at_head(_):
+            return {"name": "water"}
+
         reg = _make_registry()
         hazard_cases = [
-            ({"in_water": True, "oxygen": 8}, "surface"),
-            ({"in_water": True, "oxygen": 10}, "surface"),
+            ({"in_water": True, "submerged": True, "oxygen": 20}, "surface"),
+            ({"in_water": True, "oxygen": 6}, "surface"),
             ({"in_lava": True}, "douse"),
             ({"on_fire": True, "in_water": False}, "douse"),
         ]
@@ -339,13 +342,15 @@ class TestDirectPhysicalHazards(unittest.TestCase):
                 state = _make_state(**overrides)
                 self.assertIsNone(state.safety_intent)
 
-                dec_rule = RulePlanner(registry=reg, min_verified="offline").choose(state)
+                dec_rule = RulePlanner(registry=reg, min_verified="offline", read_block=water_at_head).choose(state)
                 self.assertIsNotNone(dec_rule.skill)
                 self.assertEqual(dec_rule.skill.name, "emergency_escape")
                 self.assertEqual(dec_rule.skill.args["intent"], expected_intent)
                 self.assertTrue(dec_rule.safety_escape)
 
-                dec_camp = CampaignPlanner(mode="campaign", strategy="rule", min_verified="offline", registry=reg).select(state, [])
+                dec_camp = CampaignPlanner(
+                    mode="campaign", strategy="rule", min_verified="offline", registry=reg, read_block=water_at_head,
+                ).select(state, [])
                 self.assertIsNotNone(dec_camp.skill)
                 self.assertEqual(dec_camp.skill.name, "emergency_escape")
                 self.assertEqual(dec_camp.skill.args["intent"], expected_intent)
@@ -356,12 +361,14 @@ class TestDirectPhysicalHazards(unittest.TestCase):
             {"in_water": True, "submerged": True, "oxygen": -1},
             {"submerged": True},
             {"in_lava": True},
-            {"oxygen": 6},
+            {"in_water": True, "oxygen": 6},
         ):
             with self.subTest(hazard=hazard):
                 clock = _FakeClock()
                 registry = _make_registry(escape_cls=EmergencyEscape)
-                planner = RulePlanner(registry=registry, min_verified="offline", clock=clock)
+                planner = RulePlanner(
+                    registry=registry, min_verified="offline", clock=clock, read_block=lambda _: {"name": "water"},
+                )
                 with patch("mcagent.skills.base.time.time", clock):
                     state = _make_state(health=14, food=16, **hazard)
                     EmergencyEscape(intent="surface").mark_failed(cooldown_s=12)
@@ -379,10 +386,13 @@ class TestDirectPhysicalHazards(unittest.TestCase):
                                       "oxygen": 20})
                     self.assertEqual(planner.choose(state).skill.name, "gather_wood")
 
-    def test_in_water_with_ample_oxygen_does_not_trigger_surface_escape(self) -> None:
+    def test_oxygen_without_current_drowning_evidence_does_not_block_gathering(self) -> None:
         reg = _make_registry()
         for overrides in (
             {"in_water": True, "oxygen": 16},
+            {"in_water": True, "oxygen": 7},
+            {"in_water": True, "oxygen": 6},
+            {"in_water": False, "oxygen": 4},
             {"in_water": True, "on_fire": True, "oxygen": 20},
         ):
             with self.subTest(overrides=overrides):

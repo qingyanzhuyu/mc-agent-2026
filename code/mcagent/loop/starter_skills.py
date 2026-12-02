@@ -22,7 +22,7 @@ from weakref import WeakKeyDictionary
 from ..cardhit import card_hit
 from ..client import ApiError, Client
 from ..runtime import EnvBlocked, Replan, has_equipped_armor
-from ..skills import nav, nav_control
+from ..skills import escape, nav, nav_control
 from ..skills.batch_dig import DIG_TARGET_ERRORS, FAST_DIG_REACH, batch_dig_and_collect
 from ..skills.base import REQUIRED, Param, Skill, failure, rec
 from ..skills.furnace_lease import has_active_furnace_lease
@@ -81,6 +81,9 @@ _STARTER_HOP_S = 12.0
 _WOOD_STALL_CODES = frozenset({"stalled", "move_timeout", "timeout", "read_timeout"})
 _WOOD_CLUSTER_FAIL_CODES = _WOOD_STALL_CODES | {"path_not_found"}
 _WOOD_WATER_BLOCKS = WATER_BLOCKS | {"kelp", "kelp_plant", "seagrass", "tall_seagrass"}
+_WOOD_EXPAND_ABOVE = 8
+_WOOD_LOW_TRUNK_DY = 6
+_WOOD_MAX_BASE_RISE = 10
 _STARTER_MOVE_FAILURES = _WOOD_STALL_CODES.union(NAV_FAIL_CODES)
 _STONE_STAND_CACHE = "mine_stone:stand"
 PEEL_SURFACE: tuple[str, ...] = ("grass_block", "dirt", "coarse_dirt", "podzol", "leaf_litter")
@@ -419,6 +422,23 @@ def _no_wood_blocked() -> EnvBlocked:
     )
 
 
+def _dry_wood_shore_blocked() -> EnvBlocked:
+    card_hit("C-367", "登岸未确认且无可直接采集的原木，交回寻岸")
+    return EnvBlocked(
+        "身处水中且未能登岸，先外迁或寻岸后再补木",
+        missing_predicate="dry_wood_shore", searched_volume="本轮登岸路线与近身原木",
+        wake_on="cell_or_inventory_changed",
+    )
+
+
+def _beside_wood_shore(ex: "Executor", site: tuple[int, int, int]) -> bool:
+    x, y, z = site
+    cells = [(x + dx, y + dy, z + dz) for dx, dz in CARDINALS for dy in (0, -1)]
+    # Waterlogging on a solid neighbour alone doesn't make this a water route.
+    return any(bare(block.get("name")) in _WOOD_WATER_BLOCKS
+               for block in client_get_blocks_batch(ex.client, cells, use_cache=False).values())
+
+
 def _is_submerged_wood_log(ex: "Executor", vc, pt: tuple[int, int, int], dim: str, *, force: bool = False) -> bool:
     if bare(dim) != "overworld":
         return False
@@ -452,7 +472,9 @@ def _resolve_log_base(
     """沿树干下探到最低一节原木，避免直接寻路高处树冠。"""
     reach_mod = _reach_mod()
     if reach_mod is not None and hasattr(reach_mod, "select_column_base"):
-        base = reach_mod.select_column_base(ex.client, state, pt, match_names=ALL_LOGS)
+        base = reach_mod.select_column_base(
+            ex.client, state, pt, match_names=ALL_LOGS, max_drop=16 if pt[1] > cur[1] + _WOOD_EXPAND_ABOVE else 8,
+        )
         if isinstance(base, (list, tuple)) and len(base) >= 3:
             bpt = (int(base[0]), int(base[1]), int(base[2]))
             return bpt, _probe_block_name(ex, list(bpt), vc=vc, dim=dim) if bpt != pt else None
@@ -471,6 +493,7 @@ def _collect_live_woods(
     memo: WorldResourceMemo, vc, cur_cell: tuple[int, int, int],
     bad_positions: set[tuple[int, int, int]], blocks: list,
     resolved_bases: dict[tuple[int, int, int], tuple[tuple[int, int, int], Optional[str]]],
+    *, direct_only: bool = False,
 ) -> tuple[list[dict], set[tuple[int, int, int]]]:
     cands: list[dict] = []
     live_keys: set[tuple[int, int, int]] = set()
@@ -483,9 +506,14 @@ def _collect_live_woods(
         live_keys.add(raw_pt)
         if raw_pt in bad_positions or (vc and vc.is_unreachable("gather_wood", raw_pt, dimension=dim, stance_cell=cur_cell)):
             continue
-        if raw_pt not in resolved_bases:
-            resolved_bases[raw_pt] = _resolve_log_base(ex, state, vc, raw_pt, cur, dim)
-        pt, base_name = resolved_bases[raw_pt]
+        if direct_only:
+            if not _can_dig_wood(ex, st, raw_pt):
+                continue
+            pt, base_name = raw_pt, None
+        else:
+            if raw_pt not in resolved_bases:
+                resolved_bases[raw_pt] = _resolve_log_base(ex, state, vc, raw_pt, cur, dim)
+            pt, base_name = resolved_bases[raw_pt]
         live_keys.add(pt)
         if pt in seen_pts:
             continue
@@ -1459,16 +1487,19 @@ class ScoutIsland(Skill):
         def _try_water_escape() -> Generator[dict, None, bool]:
             nonlocal attempted_water_escape, st, cur
             esc = _escape_mod()
-            if attempted_water_escape or not st.get("in_water") or esc is None or not hasattr(esc, "escape_water_to_shore"):
+            if attempted_water_escape or not nav._wet(st) or esc is None or not hasattr(esc, "escape_water_to_shore"):
                 return False
             attempted_water_escape = True
             before_esc = list(cur)
             esc_res = yield from esc.escape_water_to_shore(ex, state)
             st, cur = _refresh_stance(ex, state)
-            if esc_res or not st.get("in_water") or math.dist(cur, before_esc) >= 0.8:
+            if esc_res and st.get("on_ground") is True and not nav._wet(st):
                 VISITED_ANCHORS.append((float(cur[0]), float(cur[2])))
                 if _is_valid_pos3(cur):
                     memo.mark_grid_visited(cur, dimension=dim)
+                return True
+            if _dim_of(st) == dim and math.hypot(cur[0] - before_esc[0], cur[2] - before_esc[2]) >= 0.8:
+                card_hit("C-367", "寻岸已横移但未确认登岸，不把水格写入探索锚点")
                 return True
             return False
 
@@ -2543,16 +2574,36 @@ class GatherWood(Skill):
         st, cur = _refresh_stance(ex, state)
         if shelter_at_stance(state, st) is not None:
             raise Replan("封口避难所中不出洞补木")
+
+        tried_shore = shore_encountered = False
+
+        def try_shore(st, cur):
+            nonlocal tried_shore, shore_encountered
+            if not nav._wet(st):
+                tried_shore = False
+            elif not tried_shore:
+                tried_shore = shore_encountered = True
+                card_hit("C-367", "补木先尝试登岸，不从水中寻路去树")
+                landed = yield from escape.escape_water_to_shore(ex, state)
+                st, cur = _refresh_stance(ex, state)
+                if not nav._wet(st):
+                    if st.get("on_ground") is not True or (not landed and not nav_control.on_dry_ground(ex, st)):
+                        raise _dry_wood_shore_blocked()
+                    tried_shore = False
+            return st, cur
+
+        st, cur = yield from try_shore(st, cur)
         state.refresh_inventory(ex.client)
         if self.args["night_start"]:
+            if nav._wet(st):
+                raise _dry_wood_shore_blocked()
             yield from self._gather_nearby_at_night(ex, state, st, cur)
             return
-        st0, cur0 = _refresh_stance(ex, state)
-        if is_underground_in_mine(ex, state):
+        if not nav._wet(st) and is_underground_in_mine(ex, state):
             near_logs = ex.client.find_blocks(types=list(ALL_LOGS), radius=10, limit=8) or {}
             has_level_log = any(
                 isinstance(b.get("pos"), list) and len(b["pos"]) == 3
-                and abs(float(b["pos"][1]) - float(cur0[1])) <= 4.0
+                and abs(float(b["pos"][1]) - cur[1]) <= 4.0
                 for b in (near_logs.get("blocks") or [])
             )
             if not has_level_log:
@@ -2564,25 +2615,29 @@ class GatherWood(Skill):
                         searched_volume="半径 10 内同层原木、已知回程锚点与有界向上阶梯",
                         wake_on="cell_or_inventory_changed",
                     )
+                st, cur = yield from try_shore(*_refresh_stance(ex, state))
 
         state.refresh_inventory(ex.client)
-        yield from self._maybe_craft_axe(ex, state)
+        if not nav._wet(st):
+            yield from self._maybe_craft_axe(ex, state)
         start_logs, want, memo, vc = total_logs(state), int(self.args["count"]), memo_for(state), _voxel_cache(state)
 
         preferred_species: Optional[str] = next((lg for lg in ALL_LOGS if state.count(lg) >= 1), None)
         bad_positions: set[tuple[int, int, int]] = set()
         last_nav_err: Optional[Replan] = None
         used_recovery = False
-        attempts = stale_memo_skips = consecutive_stalls = 0
+        attempts = stale_memo_skips = consecutive_stalls = dig_stalls = 0
         skipped_submerged = False
         stalled_site: Optional[tuple[str, tuple[int, int, int]]] = None
+        move_stall_site: Optional[tuple[str, tuple[int, int, int]]] = None
         no_path_cell: Optional[tuple[int, int, int]] = None
         no_path_count = 0
         retry_nearest = False
         scan_pos: Optional[tuple[float, ...]] = None
         scan_time = 0.0
         scan_dim = ""
-        cached_r32_blocks: list[dict] = []
+        scan_wet = False
+        cached_near_blocks: list[dict] = []
         cached_r64_blocks: Optional[list[dict]] = None
         resolved_bases = {}
         dug_since_scan = False
@@ -2595,34 +2650,47 @@ class GatherWood(Skill):
             return found.get("blocks") or []
 
         while total_logs(state) - start_logs < want and attempts < want + 6 and stale_memo_skips < 32:
-            st, cur = _refresh_stance(ex, state)
+            st, cur = yield from try_shore(*_refresh_stance(ex, state))
+            wet = nav._wet(st)
             dim = _dim_of(st)
             cur_cell = (math.floor(cur[0]), math.floor(cur[1]), math.floor(cur[2]))
             vc and vc.clear_stance_blacklist_if_moved(cur)
 
             now = time.monotonic()
             reused_scan = not (
-                scan_pos is None or dim != scan_dim or dug_since_scan
+                scan_pos is None or dim != scan_dim or wet != scan_wet or dug_since_scan
                 or math.dist(cur, scan_pos) >= 6.0 or now - scan_time >= 15.0
             )
             if not reused_scan:
                 scan_pos, scan_time, scan_dim = tuple(cur), now, dim
-                cached_r32_blocks = scan_logs(32, st, dim)
+                scan_wet = wet
+                cached_near_blocks = scan_logs(7 if wet else 32, st, dim)
                 cached_r64_blocks = None
                 resolved_bases.clear()
                 dug_since_scan = False
             cands, _ = _collect_live_woods(
-                ex, state, st, cur, dim, memo, vc, cur_cell, bad_positions, cached_r32_blocks, resolved_bases,
+                ex, state, st, cur, dim, memo, vc, cur_cell, bad_positions, cached_near_blocks, resolved_bases,
+                direct_only=wet,
             )
 
-            if not cands:
+            memo_fallback = not wet and not cands
+            expand_high = not wet and bool(cached_near_blocks) and all(
+                isinstance(b, dict) and _is_valid_pos3(b.get("pos")) and b["pos"][1] > cur[1] + _WOOD_EXPAND_ABOVE
+                for b in cached_near_blocks
+            )
+            if memo_fallback or expand_high:
                 # None 表示尚未扩搜；空列表也是有效快照。
                 if cached_r64_blocks is None:
+                    if expand_high:
+                        card_hit("C-367", "近扫只见高位原木，扩搜低高差树干")
                     cached_r64_blocks = scan_logs(64, st, dim)
                     reused_scan = False
-                cands, live_keys = _collect_live_woods(
+                expanded, live_keys = _collect_live_woods(
                     ex, state, st, cur, dim, memo, vc, cur_cell, bad_positions, cached_r64_blocks, resolved_bases,
                 )
+                low_trunks = [b for b in expanded if abs(b["pos"][1] - cur[1]) <= _WOOD_LOW_TRUNK_DY] if expand_high else []
+                cands = low_trunks or (expanded if memo_fallback else cands)
+            if memo_fallback:
                 cooled_wood = vc is not None and any(
                     vc.is_unreachable(self.name, pt, dimension=dim, stance_cell=cur_cell) for pt in live_keys
                 )
@@ -2645,6 +2713,8 @@ class GatherWood(Skill):
                     )
 
             if not cands:
+                if wet and total_logs(state) == start_logs:
+                    raise _dry_wood_shore_blocked()
                 break
 
             if preferred_species is None:
@@ -2670,6 +2740,21 @@ class GatherWood(Skill):
             chosen = min(cands, key=wood_order)
             target, from_memo = chosen["pos"], bool(chosen["from_memo"])
             t_key = (int(target[0]), int(target[1]), int(target[2]))
+            if t_key[1] > cur[1] + _WOOD_MAX_BASE_RISE:
+                if from_memo:
+                    base, _ = _resolve_log_base(ex, state, vc, t_key, cur, dim)
+                    if (base[1] <= cur[1] + _WOOD_MAX_BASE_RISE and base not in bad_positions
+                            and not _is_under_feet(cur, base) and not _is_protected(base)
+                            and not memo.is_blocked(base, dimension=dim, category="wood")
+                            and not (vc and vc.is_unreachable(self.name, base, dimension=dim, stance_cell=cur_cell))):
+                        target, t_key = list(base), base
+                if t_key[1] > cur[1] + _WOOD_MAX_BASE_RISE:
+                    card_hit("C-367", "树干基部仍过高，当前站位不寻路到树梢")
+                    bad_positions.add(t_key)
+                    vc and vc.mark_unreachable(self.name, t_key, dimension=dim, stance_cell=cur_cell)
+                    last_nav_err = Replan("没有可砍的裸露原木：已验证的树干基部高出站位超过十格")
+                    stale_memo_skips += 1
+                    continue
 
             if from_memo and eye_to_block_dist(st, target) <= 36.0:
                 probed = _probe_block_name(ex, target, vc=vc, dim=dim)
@@ -2683,7 +2768,7 @@ class GatherWood(Skill):
                     stale_memo_skips += 1
                     continue
 
-            if _is_submerged_wood_log(ex, vc, t_key, dim):
+            if not wet and _is_submerged_wood_log(ex, vc, t_key, dim):
                 card_hit("C-356", "观察到原木邻水，跳过并冷却沉船原木簇")
                 self._cool_move_target(
                     memo, vc, bad_positions, t_key, dim, "submerged_log", chosen["name"],
@@ -2706,10 +2791,12 @@ class GatherWood(Skill):
             attempts += 1
             moved_for_target = False
             remote_memo = from_memo and eye_to_block_dist(st, target) > 36.0
-            if remote_memo or not _can_dig_wood(ex, st, target):
+            if not wet and (remote_memo or not _can_dig_wood(ex, st, target)):
                 if not remote_memo and eye_to_block_dist(st, target) <= FAST_DIG_REACH:
                     yield from _clear_los(ex, state, st, target, max_clear=2, reach=FAST_DIG_REACH, vc=vc, dim=dim, soft_only=True)
                     st, cur = _refresh_stance(ex, state)
+                    if nav._wet(st):
+                        continue
                 if remote_memo or not _can_dig_wood(ex, st, target):
                     move_site = (dim, block_cell(cur))
                     high_target = t_key[1] - move_site[1][1] > 2
@@ -2762,12 +2849,13 @@ class GatherWood(Skill):
                         escaped = False
                         try:
                             if recover_stance or recover_step:
-                                used_recovery = True
-                                if recover_step:
-                                    escaped = yield from self._climb_path_failure_step(ex, state, move_cell)
-                                else:
-                                    _, cur = _refresh_stance(ex, state)
-                                    escaped, _ = yield from _run_nav_recovery(ex, state, cur, dest=target, stalled=True)
+                                recover_st, cur = _refresh_stance(ex, state)
+                                if not nav._wet(recover_st):
+                                    used_recovery = True
+                                    if recover_step:
+                                        escaped = yield from self._climb_path_failure_step(ex, state, move_cell)
+                                    else:
+                                        escaped, _ = yield from _run_nav_recovery(ex, state, cur, dest=target, stalled=True)
                         finally:
                             if not escaped:
                                 self._cool_move_target(
@@ -2776,26 +2864,38 @@ class GatherWood(Skill):
                                 )
                         if escaped:
                             # 卡的是旧站位而非目标；已确认移位，可从新站位重新选目标。
-                            consecutive_stalls = 0
+                            consecutive_stalls, move_stall_site = 0, None
                             stalled_site = None
                             no_path_cell, no_path_count = None, 0
                             scan_pos = None
                             continue
                         last_nav_err = e
-                        consecutive_stalls = consecutive_stalls + 1 if code in _WOOD_STALL_CODES else 0
+                        if code in _WOOD_STALL_CODES:
+                            consecutive_stalls = consecutive_stalls + 1 if move_stall_site == move_site else 1
+                            move_stall_site = move_site
+                        else:
+                            consecutive_stalls, move_stall_site = 0, None
                         if consecutive_stalls >= 2:
                             memo.advance_spiral_cursor(dimension=dim)
+                            end_st, _ = _refresh_stance(ex, state)
+                            if nav._wet(end_st):
+                                consecutive_stalls, move_stall_site = 0, None
+                                continue
                             break
                         continue
                     _check_local_action(result)
                     moved_for_target = True
-                    consecutive_stalls = 0
+                    consecutive_stalls, move_stall_site = 0, None
                     no_path_cell, no_path_count = None, 0
                     st, cur = _refresh_stance(ex, state)
+                    if nav._wet(st):
+                        continue
                     reachable = _can_dig_wood(ex, st, target)
                     if not reachable and eye_to_block_dist(st, target) <= FAST_DIG_REACH:
                         yield from _clear_los(ex, state, st, target, max_clear=2, reach=FAST_DIG_REACH, vc=vc, dim=dim, soft_only=True)
                         st, cur = _refresh_stance(ex, state)
+                        if nav._wet(st):
+                            continue
                         reachable = _can_dig_wood(ex, st, target)
                     if not reachable:
                         # A range-based move can return before the log is actually within dig reach.
@@ -2824,7 +2924,16 @@ class GatherWood(Skill):
             no_path_cell, no_path_count = None, 0
             try:
                 yield from nav.prepare_wood_axe(ex, state)
-                dug_res = yield from nav.dig_with_recovery(ex, state, target, collect=True)
+                if wet:
+                    st, cur = _refresh_stance(ex, state)
+                    if _dim_of(st) != dim or _is_under_feet(cur, target) or not _can_dig_wood(ex, st, target):
+                        continue
+                    card_hit("C-367", "登岸未成，只砍当前眼距及视线可达原木")
+                    dug_res = ex.dig(target, collect=True, stop_on=("hurt", "death"))
+                    yield rec("dig", dug_res, pos=target)
+                    _check_local_action(dug_res)
+                else:
+                    dug_res = yield from nav.dig_with_recovery(ex, state, target, collect=True)
                 dug_since_scan = bare(dug_res.get("dug")) in ALL_LOGS
                 if vc is not None:
                     vc.invalidate(t_key, dimension=dim)
@@ -2832,7 +2941,7 @@ class GatherWood(Skill):
                 after_name = _probe_block_name(ex, target, vc=vc, dim=dim)
                 if after_name is not None and after_name not in ALL_LOGS:
                     memo.mark_depleted(t_key, dimension=dim, category="wood")
-                consecutive_stalls = 0
+                consecutive_stalls, move_stall_site, dig_stalls = 0, None, 0
                 retry_nearest = False
             except Replan as e:
                 code, _ = failure(e)
@@ -2850,15 +2959,18 @@ class GatherWood(Skill):
                     if code == "stalled":
                         stalled_site = (dim, block_cell(cur))
                         retry_nearest = True
-                        consecutive_stalls += 1
-                        if consecutive_stalls >= 2:
+                        dig_stalls += 1
+                        if dig_stalls >= 2:
                             break
                     continue
                 raise
             state.refresh_inventory(ex.client)
 
         if total_logs(state) <= start_logs:
-            if stalled_site is not None or no_path_count >= 2:
+            if nav._wet(state.st):
+                raise _dry_wood_shore_blocked()
+            repeated_move_stall = move_stall_site if consecutive_stalls >= 2 else None
+            if repeated_move_stall is not None or stalled_site is not None or no_path_count >= 2:
                 end_st, end = _refresh_stance(ex, state)
                 was_airborne = end_st.get("on_ground") is False
                 if was_airborne:
@@ -2866,10 +2978,21 @@ class GatherWood(Skill):
                     end_st = settle_dry_landing(ex, state)
                     end = end_st.get("pos") or state.pos
                 end_site = (_dim_of(end_st), block_cell(end))
+                if nav._wet(end_st):
+                    raise _dry_wood_shore_blocked()
+                if (end_st.get("on_ground") is True and end_site == repeated_move_stall
+                        and (shore_encountered or _beside_wood_shore(ex, end_site[1]))):
+                    card_hit("C-367", "涉水或邻水站位两次原木寻路卡停未获木，换岸后重试")
+                    raise EnvBlocked(
+                        "水岸站位连续寻路原木卡停，挂起补木并先外迁换岸",
+                        missing_predicate="reachable_wood_site", searched_volume="同站位两次寻路与近场恢复路线",
+                        wake_on="chunk_moved",
+                    ) from last_nav_err
                 if end_st.get("on_ground") is False and last_nav_err is not None:
                     raise last_nav_err
                 if end_st.get("on_ground") is True and (
-                    end_site == stalled_site or (no_path_count >= 2 and end_site == (dim, no_path_cell))
+                    end_site == repeated_move_stall or end_site == stalled_site
+                    or (no_path_count >= 2 and end_site == (dim, no_path_cell))
                 ):
                     if was_airborne:
                         card_hit("C-268", "补木寻路结束后复查落地，同格无产出，挂起补木")

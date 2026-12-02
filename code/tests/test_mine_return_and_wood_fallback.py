@@ -9,10 +9,11 @@ from mcagent.loop.policy import CampaignPlanner, PlanDecision, RulePlanner
 from mcagent.loop.starter_skills import GatherWood
 from mcagent.runtime import EnvBlocked
 from mcagent.skills import nav
-from mcagent.skills.base import _COOLDOWN
+from mcagent.skills.base import _COOLDOWN, rec
 from mcagent.skills.mine_return import _climb_out_stairs, is_underground_in_mine
 from mcagent.skills.testing import GridWorld, drive
 from mcagent.skills.world_memo import memo_for
+from tests.test_starter_sightline import SightlineSkillWorld
 
 _WOOD_STOCK = "维持木料安全库存"
 _CROSS = ((0, 0), (2, 0), (0, 2), (-2, 0), (0, -2))
@@ -215,3 +216,168 @@ class WoodStockFallbackTests(unittest.TestCase):
             self.assertIs(self._choose().skill, replacement)
         self.planner.record_skill_outcome("gather_wood", ok=False)
         self._stock_skill()
+
+
+class WoodShoreTests(unittest.TestCase):
+    def test_failed_landing_blocks_remote_wood_until_a_local_change(self):
+        world = SightlineSkillWorld(blocks={(12, 64, 0): "oak_log"})
+        world.st.update(in_water=True, submerged=False, on_ground=False)
+        ex, state = world.session()
+        wood = GatherWood(count=1)
+        with (patch("mcagent.skills.escape.escape_water_to_shore", return_value=iter(())) as shore,
+              self.assertRaises(EnvBlocked) as caught):
+            drive(wood, ex, state)
+        shore.assert_called_once_with(ex, state)
+        self.assertEqual(ex.acts, [])
+        self.assertEqual(caught.exception.missing_predicate, "dry_wood_shore")
+        self.assertEqual(caught.exception.wake_on, "cell_or_inventory_changed")
+
+        planner = RulePlanner(ledger=())
+        planner.record_environment_block(wood, caught.exception, state)
+        self.assertIsNotNone(planner.environment_block("acq:wood"))
+        world.st.update(in_water=False, on_ground=True)  # Landed in the same foot cell.
+        state.set_status(world.status())
+        planner.refresh_environment_blocks(state)
+        self.assertIsNone(planner.environment_block("acq:wood"))
+
+    def test_landing_then_wood_uses_new_position(self):
+        world = SightlineSkillWorld(blocks={(20, 64, 0): "oak_log", (18, 63, 0): "dirt"})
+        world.st.update(in_water=True, submerged=False, on_ground=False)
+        ex, state = world.session()
+
+        def land(ex, state):
+            dest = [18.5, 64.0, 0.5]
+            moved = ex.move_to(pos=dest, rng=0.4)
+            world.st.update(in_water=False, on_ground=True)
+            yield rec("move_to", moved, pos=dest)
+            return True
+
+        with patch("mcagent.skills.escape.escape_water_to_shore", side_effect=land):
+            steps = drive(GatherWood(count=1), ex, state)
+        self.assertEqual(ex.acts, ["move_to", "dig"])
+        self.assertEqual(steps[-1]["pos"], [20, 64, 0])
+        self.assertEqual(state.count("oak_log"), 1)
+
+    def test_approach_that_ends_in_water_seeks_shore_before_retry(self):
+        world = SightlineSkillWorld(blocks={(7, 64, 0): "oak_log", (15, 64, 0): "oak_log"})
+        ex, state = world.session()
+
+        def fall_in(*args, **kwargs):
+            world.st.update(in_water=True, on_ground=False, pos=[2.5, 63.0, 0.5])
+            raise ApiError("move_timeout", "fell in the water")
+
+        with (patch.object(world, "move_to", side_effect=fall_in) as move,
+              patch("mcagent.skills.escape.escape_water_to_shore", return_value=iter(())) as shore,
+              self.assertRaises(EnvBlocked) as caught):
+            drive(GatherWood(count=1), ex, state)
+        shore.assert_called_once_with(ex, state)
+        move.assert_called_once()  # C-381 may short-control toward shore, but cannot retry a tree.
+        self.assertEqual(move.call_args.kwargs["pos"], [7, 64, 0])
+        self.assertEqual(caught.exception.missing_predicate, "dry_wood_shore")
+
+    def test_failed_landing_can_still_dig_a_reachable_log(self):
+        world = SightlineSkillWorld(blocks={(2, 65, 0): "oak_log", (12, 64, 0): "birch_log"})
+        world.st.update(in_water=True, submerged=False, on_ground=False)
+        ex, state = world.session()
+        with patch("mcagent.skills.escape.escape_water_to_shore", return_value=iter(())) as shore:
+            drive(GatherWood(count=1), ex, state)
+        shore.assert_called_once_with(ex, state)
+        self.assertEqual(ex.acts, ["dig"])
+        self.assertEqual(state.count("oak_log"), 1)
+
+    def test_high_only_near_scan_expands_before_navigation(self):
+        high, low = (10, 83, 0), (40, 65, 0)
+        for has_low in (True, False):
+            with self.subTest(has_low=has_low):
+                blocks = {high: "birch_log", (10, 82, 0): "stone"}
+                if has_low:
+                    blocks[low] = "oak_log"
+                world = SightlineSkillWorld(blocks=blocks)
+                ex, state = world.session()
+                if has_low:
+                    drive(GatherWood(count=1), ex, state)
+                else:
+                    with self.assertRaises(EnvBlocked):
+                        drive(GatherWood(count=1), ex, state)
+                calls = [(op, args.get("radius") if op == "find_blocks" else args.get("pos"))
+                         for op, args in world.calls if op in ("find_blocks", "move_to")]
+                self.assertEqual(calls[:2], [("find_blocks", 32), ("find_blocks", 64)])
+                self.assertEqual([pos for op, pos in calls if op == "move_to"], [list(low)] if has_low else [])
+                self.assertEqual(state.count("oak_log"), int(has_low))
+
+    def test_high_hit_with_a_low_contiguous_trunk_approaches_the_trunk_base(self):
+        world = SightlineSkillWorld(
+            blocks={(7, y, 0): "birch_log" for y in range(64, 81)},
+            stuck_moves={(7, 64, 0): (6.5, 64.0, 0.5)},
+        )
+        ex, state = world.session()
+        canopy = {"blocks": [{"name": "birch_log", "pos": [7, 80, 0]}]}
+        with patch.object(world, "find_blocks", return_value=canopy):
+            steps = drive(GatherWood(count=1), ex, state)
+        self.assertEqual([(step["op"], step["pos"]) for step in steps],
+                         [("move_to", [7, 64, 0]), ("dig", [7, 64, 0])])
+        self.assertEqual(state.count("birch_log"), 1)
+
+    def test_two_stationary_timeouts_only_require_relocation_at_the_shore(self):
+        targets = ((6, 64, 0), (12, 64, 0))
+        for shore in (False, True):
+            with self.subTest(shore=shore):
+                blocks = dict.fromkeys(targets, "oak_log")
+                if shore:
+                    blocks[(0, 63, 1)] = "water"
+                world = SightlineSkillWorld(
+                    blocks=blocks, items={"acacia_log": 2},
+                    move_failures={targets[0]: "timeout", targets[1]: "move_timeout"},
+                )
+                ex, state = world.session()
+                wood = GatherWood(count=1)
+                with self.assertRaises(EnvBlocked) as caught:
+                    drive(wood, ex, state)
+                self.assertEqual(ex.acts, ["move_to", "move_to"])
+                self.assertEqual(caught.exception.missing_predicate,
+                                 "reachable_wood_site" if shore else "reachable_log_route")
+                self.assertEqual(caught.exception.wake_on,
+                                 "chunk_moved" if shore else "cell_or_inventory_changed")
+                planner = RulePlanner(ledger=())
+                planner.record_environment_block(wood, caught.exception, state)
+                for x, blocked in ((0.5, True), (1.5, shore), (25.5, False)):
+                    world.st["pos"] = [x, 64.0, 0.5]
+                    state.set_status(world.status())
+                    planner.refresh_environment_blocks(state)
+                    self.assertEqual(planner.environment_block("acq:wood") is not None, blocked)
+
+    def test_dry_stall_allows_prep_wood_to_resume_after_one_cell(self):
+        near, far = (6, 64, 0), (12, 64, 0)
+        world = SightlineSkillWorld(
+            blocks={near: "acacia_log", far: "acacia_log"}, items={"acacia_log": 2},
+            move_failures={near: "stalled", far: "stalled"},
+        )
+        ex, state = world.session()
+        planner = RulePlanner(registry={"gather_wood": GatherWood}, target_goal="prep_wood")
+        first = planner.choose_for_objective(state).skill
+        shore_cell = (0, 63, 1)
+        get_block = world.get_block
+
+        def observe(pos):
+            if tuple(pos) == shore_cell:
+                return {"name": "oak_stairs", "properties": {"waterlogged": True}}
+            return get_block(pos)
+
+        # A single waterlogged solid beside the bot isn't a bay to relocate around.
+        self.assertIsInstance(first, GatherWood)
+        with (patch.object(world, "get_block", side_effect=observe),
+              self.assertRaises(EnvBlocked) as caught):
+            drive(first, ex, state)
+        planner.record_environment_block(first, caught.exception, state)
+        self.assertIsNone(planner.choose_for_objective(state).skill)
+
+        # A single step exposes another trunk, still in the same chunk and inventory.
+        new_trunk = (1, 64, 3)
+        world.blocks[new_trunk] = "acacia_log"
+        world.st["pos"] = [1.5, 64.0, 0.5]
+        state.set_status(world.status())
+        second = planner.choose_for_objective(state).skill
+        self.assertIsInstance(second, GatherWood)
+        steps = drive(second, ex, state)
+        self.assertEqual([(step["op"], step["pos"]) for step in steps], [("dig", list(new_trunk))])
+        self.assertEqual(state.count("acacia_log"), 3)

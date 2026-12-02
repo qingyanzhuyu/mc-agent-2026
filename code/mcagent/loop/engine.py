@@ -13,7 +13,7 @@ import time
 from collections import deque
 from concurrent.futures import Future
 from dataclasses import dataclass
-from functools import cache
+from functools import cache, partial
 from threading import Thread
 from typing import Callable, Optional
 
@@ -38,6 +38,7 @@ from ..skills.night_shelter import SHELTER_DAWN_TICK, is_night_pickaxe_window
 from ..skills.ore_ledger import ores_for_dimension, record_ore_observations
 from ..skills.shelter_work import clear_shelter_mining_safety_pause
 from ..skills.sightline import block_cell
+from ..skills.voxel_cache import get_block_snapshot
 from ..skills.world_memo import (
     BIOME_BLOCK_FINGERPRINTS, PALE_GARDEN_DENSE_FINGERPRINTS, SIGN_BLOCKS,
     entity_landmark_tags, memo_for, structure_fingerprints_for,
@@ -498,7 +499,8 @@ class MainLoop:
                 or self.state.get_in_wall() is not None):
             self._fast_fail_streak = None
         elif skill.name == "emergency_escape" and error_code == "interrupted" and (
-            (st := self.state.st).get("on_fire") or _requires_physical_escape(st)
+            (st := self.state.st).get("on_fire")
+            or _requires_physical_escape(st, read_block=partial(get_block_snapshot, self.client, force=True))
         ):
             card_hit("C-362", "物理险情持续时，应急中断不计入快失败退避")
             self._fast_fail_streak = None

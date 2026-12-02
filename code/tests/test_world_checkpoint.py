@@ -581,8 +581,8 @@ class EmergencyEscapeSkillTests(unittest.TestCase):
         sk_surface = make("emergency_escape", {"intent": "surface"})
         self.assertEqual(sk_surface.verify_done(_state_with(in_water=False, submerged=False), {}), "")
         self.assertNotEqual(sk_surface.verify_done(_state_with(in_water=True, submerged=True, oxygen=20), {}), "")
-        self.assertEqual(sk_surface.verify_done(_state_with(in_water=True, submerged=False, oxygen=15), {}), "")
-        self.assertNotEqual(sk_surface.verify_done(_state_with(in_water=True, submerged=False, oxygen=14), {}), "")
+        # A false submerged flag plus oxygen alone is not a geometric observation.
+        self.assertNotEqual(sk_surface.verify_done(_state_with(in_water=True, submerged=False, oxygen=20), {}), "")
 
         # douse
         sk_douse = make("emergency_escape", {"intent": "douse"})

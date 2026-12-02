@@ -158,6 +158,21 @@ class ScoutIslandReachIntegrationTests(unittest.TestCase):
         self.assertEqual(steps[0]["pos"], [3.5, 64.0, 0.5])
         self.assertEqual(VISITED_ANCHORS, [(3.5, 0.5)])
 
+    def test_swimming_progress_does_not_record_a_dry_scout_anchor(self):
+        world = IntegrationWorld(blocks={(0, 63, 0): "water", (0, 64, 0): "water"})
+        world.st.update(in_water=True, on_ground=False)
+        ex, state = world.session()
+
+        def still_swimming(ex, state):
+            pos = [2.5, 64.0, 0.5]
+            yield rec("move_to", ex.move_to(pos=pos, rng=1), pos=pos)
+            return False
+
+        with patch.object(escape_mod, "escape_water_to_shore", side_effect=still_swimming):
+            drive(make("scout_island", {"radius": 16}), ex, state)
+        self.assertTrue(world.st["in_water"])
+        self.assertEqual(VISITED_ANCHORS, [])
+
     def test_records_structure_fingerprints_as_landmarks(self):
         world = IntegrationWorld(
             blocks={(10, 63, 0): "grass_block", (4, 64, 2): "hay_block", (5, 64, 2): "bell"}

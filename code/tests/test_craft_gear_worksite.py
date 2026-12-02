@@ -496,7 +496,7 @@ class CraftGearWorksiteTests(unittest.TestCase):
             ({}, True, {}),
             ({"oak_log": 1}, False, {}),
             ({"oak_log": 1}, True, {"nearest_hostile": {"name": "zombie", "dist": 4}}),
-            ({"oak_log": 1}, True, {"in_water": True}),
+            ({"oak_log": 1}, True, {"in_water": True, "submerged": False}),
         ]
         for stock, side_spot, status in cases:
             with self.subTest(stock=stock, side_spot=side_spot, status=status):

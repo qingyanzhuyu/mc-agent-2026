@@ -222,7 +222,8 @@ class CooldownStateMachineTests(unittest.TestCase):
         for hazard, intent, error_code, expect_backoff in (
             ({"submerged": True, "oxygen": -1}, "surface", "interrupted", False),
             ({"submerged": True}, "surface", "interrupted", False),
-            ({"oxygen": 6}, "surface", "interrupted", False),
+            ({"oxygen": 6}, "surface", "interrupted", True),
+            ({"in_water": True, "oxygen": 6}, "surface", "interrupted", False),
             ({"in_lava": True}, "douse", "interrupted", False),
             ({"on_fire": True}, "douse", "interrupted", False),
             ({}, "flee", "interrupted", True),
@@ -233,6 +234,8 @@ class CooldownStateMachineTests(unittest.TestCase):
                 clock = _FakeClock()
                 state = _make_state()
                 client = _StubClient()
+                if hazard.get("in_water"):
+                    client.get_block = lambda pos: {"name": "water" if tuple(pos) == (0, 65, 0) else "air"}
                 planner = CampaignPlanner(strategy="legacy")
                 loop = MainLoop(client, state, _StubExecutor(client), planner, clock=clock, log=lambda *_: None)
                 with _patch_clock(clock):

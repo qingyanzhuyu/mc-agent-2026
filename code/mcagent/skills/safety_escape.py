@@ -4,14 +4,22 @@ from __future__ import annotations
 import math
 import time
 from collections.abc import Mapping
+from functools import partial
 from typing import Any, Callable, Generator, Optional
 
 from ..cardhit import card_hit
-from ..client import ApiError
+from ..client import FATAL, ApiError
 from ..runtime import Replan, State, effective_hostile_flee_dist
 from .base import Param, Skill, rec
+from .mining import WATER_BLOCKS, matches_fluid
 from .nav_control import control_flee_burst, control_surface_jump
 from .registry import register
+from .voxel_cache import get_block_snapshot
+
+
+BlockReader = Callable[[tuple[int, int, int]], Mapping[str, Any] | None]
+_HEAD_WATER_BLOCKS = WATER_BLOCKS | {"kelp", "kelp_plant", "seagrass", "tall_seagrass"}
+_OPEN_OCEAN_SURFACE_Y = 62.2
 
 
 def _is_number(val: Any) -> bool:
@@ -24,6 +32,23 @@ def _valid_pos(pos: Any) -> Optional[tuple[float, float, float]]:
     if not all(_is_number(axis) for axis in pos):
         return None
     return (float(pos[0]), float(pos[1]), float(pos[2]))
+
+
+def head_in_water(st: Mapping[str, Any], read_block: BlockReader | None) -> bool | None:
+    """Read the §3.1 head cell; a missing §3.4 observation is not air."""
+    if read_block is None or (pos := _valid_pos(st.get("pos"))) is None:
+        return None
+    x, y, z = pos
+    try:
+        block = read_block((math.floor(x), math.floor(y + 1.6), math.floor(z)))
+    except ApiError as exc:
+        if exc.kind == FATAL:
+            raise
+        return None
+    name = block.get("name") if isinstance(block, Mapping) else None
+    if not isinstance(name, str) or not name.strip():
+        return None
+    return matches_fluid(block, _HEAD_WATER_BLOCKS)
 
 
 def _state_dict(state: Any) -> dict[str, Any]:
@@ -151,6 +176,7 @@ class EmergencyEscape(Skill):
     _pit_exit_threat: Optional[int] = None
     _wall_cleared: bool = False
     _contact_fire: bool = False
+    _read_surface_block: BlockReader | None = None
 
     @staticmethod
     def _has_active_hazard(state: Any) -> bool:
@@ -158,27 +184,27 @@ class EmergencyEscape(Skill):
             return True
         if isinstance(state, State) and state.has_contact_fire():
             return True
-        intent_raw = getattr(state, "safety_intent", None)
-        if isinstance(intent_raw, str) and intent_raw.strip():
+        kind = getattr(state, "safety_intent", None)
+        if isinstance(kind, Mapping):
+            expires_at = kind.get("expires_at")
+            kind = kind.get("kind") or kind.get("intent")
+            if _is_number(expires_at) and time.monotonic() >= expires_at:
+                kind = None
+        kind = kind.strip().lower() if isinstance(kind, str) else ""
+        if kind and kind != "surface":
             return True
-        if isinstance(intent_raw, Mapping):
-            kind = intent_raw.get("kind") or intent_raw.get("intent")
-            if isinstance(kind, str) and kind.strip():
-                expires_at = intent_raw.get("expires_at")
-                if not (_is_number(expires_at) and time.monotonic() >= float(expires_at)):
-                    return True
         st = _state_dict(state)
         if st.get("in_water") or st.get("submerged") or st.get("in_lava") or st.get("on_fire"):
             return True
-        for key in ("oxygen", "air", "breath"):
-            val = st.get(key)
-            if _is_number(val) and float(val) < 20.0:
-                return True
         hostile = st.get("nearest_hostile")
         if isinstance(hostile, Mapping):
             dist = hostile.get("dist")
             if _is_number(dist) and float(dist) <= 12.0:
                 return True
+        if kind == "surface" or any(
+            _is_number(val := st.get(key)) and val < 20.0 for key in ("oxygen", "air", "breath")
+        ):
+            card_hit("C-367", "干地的旧氧量或上浮意图不再单独开放应急脱险")
         return False
 
     @classmethod
@@ -192,6 +218,8 @@ class EmergencyEscape(Skill):
 
     def run(self, ex, state):
         intent = self.args["intent"]
+        if intent == "surface":
+            self._read_surface_block = partial(get_block_snapshot, ex.client, force=True)
         setter = getattr(state, "set_active_escape", None)
         if callable(setter):
             setter(intent)
@@ -275,16 +303,25 @@ class EmergencyEscape(Skill):
             return "" if self._wall_cleared and state.get_in_wall() is None else "窒息未解除：尚未确认净空且无新受伤"
 
         if intent == "surface":
-            in_water = bool(st.get("in_water"))
-            submerged = bool(st.get("submerged"))
-            oxygen = None
-            for key in ("oxygen", "air", "breath"):
-                if key in st and st[key] is not None:
-                    oxygen = st[key]
-                    break
-            if (not in_water and not submerged) or (not submerged and _is_number(oxygen) and oxygen >= 15):
+            unfinished = "上浮未完成：未确认头部离水"
+            if st.get("submerged"):
+                return unfinished
+            read_block = self._read_surface_block
+            wet_head = head_in_water(st, read_block)
+            if wet_head is True:
+                return unfinished
+            if st.get("in_water") is False:
                 return ""
-            return "上浮未完成：仍处于水下或氧气未恢复"
+            if wet_head is False or (
+                read_block is not None
+                and (pos := _valid_pos(st.get("pos"))) is not None
+                and pos[1] >= _OPEN_OCEAN_SURFACE_Y
+            ):
+                oxygen = st.get("oxygen")
+                if not _is_number(oxygen) or oxygen < 15:
+                    card_hit("C-367", "由头格或海面高度确认浮出水面，不等待冻结的氧气读数")
+                return ""
+            return unfinished
 
         if intent == "douse":
             if isinstance(state, State) and state.has_contact_fire(st):

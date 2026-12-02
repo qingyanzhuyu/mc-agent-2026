@@ -1,8 +1,7 @@
 """水体/岩浆/着火/避敌脱困原语单测（verified: offline）。
 
-所有测试均经 `skills.testing.drive()` 驱动，严格验证"一次阻塞动作对应一次 yield"、
-不伪造完成状态（只要 `in_water` 或 `submerged` 仍为 True 绝不返回 True）、
-软顶/实心顶板脱困与安全抢占即时透传。
+动作原语经 `skills.testing.drive()` 驱动，校验一步至多一次阻塞动作、实际登岸、
+软顶/实心顶板脱困与安全抢占透传。另覆盖上浮后置验收及规划派发。
 """
 from __future__ import annotations
 
@@ -10,12 +9,17 @@ import math
 import time
 import unittest
 from typing import Any, Callable, Optional
+from unittest.mock import patch
 
 from mcagent.client import ApiError
+from mcagent.loop.policy import CampaignPlanner, PlanDecision, _is_urgent_escape_hazard
+from mcagent.loop.starter_skills import ScoutIsland
 from mcagent.runtime import Replan
+from mcagent.skills.base import _COOLDOWN
 from mcagent.skills.escape import _flee_hostile, escape_hazard_step, escape_water_to_shore
+from mcagent.skills.safety_escape import EmergencyEscape
 from mcagent.skills.testing import CountingExecutor, GridWorld, drive
-from mcagent.skills.voxel_cache import reset_all_voxel_caches
+from mcagent.skills.voxel_cache import get_block_snapshot, reset_all_voxel_caches
 from mcagent.skills.world_memo import memo_for
 
 
@@ -913,6 +917,175 @@ class TestEscapeWater(unittest.TestCase):
         world.on_control = lambda _: (_ for _ in ()).throw(Replan("动作被安全层抢占: escape_lava"))
         with self.assertRaises(Replan):
             _drive_result(escape_water_to_shore(ex, state), ex)
+
+
+class TestWaterSafetyDispatch(unittest.TestCase):
+    def setUp(self) -> None:
+        reset_all_voxel_caches()
+        self.addCleanup(reset_all_voxel_caches)
+        self.enterContext(patch.dict(_COOLDOWN, clear=True))
+
+    def assert_escape(self, choice: PlanDecision | None, intent: str = "surface") -> None:
+        self.assertIsNotNone(choice)
+        self.assertTrue(choice.safety_escape)
+        self.assertIsInstance(choice.skill, EmergencyEscape)
+        self.assertEqual(choice.skill.args["intent"], intent)
+
+    def test_oxygen_surface_requires_submersion_or_observed_water_at_the_head(self) -> None:
+        head = (-1, 56, -1)  # Floor of y+1.6, not y+1.62 or a truncation of negative x/z.
+        for wet, submerged, oxygen, block, escape in (
+            (False, False, 2, "water", False),
+            (True, False, 6, "air", False),
+            (True, False, 6, "ice", False),
+            (True, False, 6, {}, False),
+            (True, False, 6, None, False),
+            (True, False, 6.1, "water", False),
+            (True, False, 6, "minecraft:flowing_water", True),
+            (True, True, 20, None, True),
+        ):
+            world = EscapeWorld(
+                pos=(-0.1, 55.39, -0.1), in_water=wet, submerged=submerged,
+                blocks={head: block, (-1, 57, -1): "air"},
+            )
+            world.st.update(is_day=True, oxygen=oxygen, food=9)
+            _, state = world.session()
+            planner = CampaignPlanner(ledger=(), read_block=world.get_block)
+            for raw in (None, "surface", {"kind": "surface", "severity": "urgent", "why": "旧氧量"}):
+                with self.subTest(wet=wet, submerged=submerged, oxygen=oxygen, block=block, raw=raw):
+                    state.safety_intent = raw
+                    self.assertEqual(_is_urgent_escape_hazard(state, read_block=world.get_block), escape)
+                    choice = planner.rules.choose_urgent_survival_or_safe_mode(state)
+                    if escape:
+                        self.assert_escape(choice)
+                    else:
+                        self.assertIsNone(choice)
+
+    def test_dry_oxygen_or_monitor_surface_intent_does_not_open_the_start_gate(self) -> None:
+        world = EscapeWorld()
+        _, state = world.session()
+        for oxygen in (2, 20):
+            world.st.update(oxygen=oxygen, air=oxygen, breath=oxygen)
+            state.set_status(world.status())
+            for intent in (None, "surface", {"kind": "surface", "severity": "urgent"}):
+                with self.subTest(oxygen=oxygen, intent=intent):
+                    state.safety_intent = intent
+                    self.assertTrue(EmergencyEscape.blocked(state))
+                    self.assertFalse(EmergencyEscape(intent="surface").can_start(state))
+
+    def test_surface_completion_uses_fresh_geometry_not_oxygen(self) -> None:
+        world = EscapeWorld(pos=(0.5, 55.0, 0.5), blocks={(0, 54, 0): "stone"})
+        ex, state = world.session()
+        with patch("mcagent.skills.safety_escape.get_block_snapshot", wraps=get_block_snapshot) as read:
+            skill = EmergencyEscape(intent="surface")
+            drive(skill, ex, state)
+
+            for wet, submerged, y, head, oxygen, complete in (
+                (False, False, 55.0, None, 1, True),
+                (True, False, 55.0, "air", 1, True),
+                (True, False, 55.0, "water", 20, False),
+                (True, False, 55.0, None, 20, False),
+                (True, False, 62.199, None, 20, False),
+                (True, False, 62.2, None, 1, True),
+                (True, False, 64.0, "minecraft:seagrass", 1, False),
+                (True, False, 64.0, {"name": "oak_slab", "properties": {"waterlogged": "true"}}, 20, False),
+                (False, False, 64.0, "water", 20, False),
+                (True, True, 64.0, "air", 20, False),
+            ):
+                with self.subTest(wet=wet, submerged=submerged, y=y, head=head, oxygen=oxygen):
+                    cell = (0, math.floor(y + 1.6), 0)
+                    world.blocks[cell] = head
+                    world.st.update(pos=[0.5, y, 0.5], in_water=wet, submerged=submerged, oxygen=oxygen)
+                    state.set_status(world.status())
+                    read.reset_mock()
+                    self.assertEqual(skill.verify_done(state) == "", complete)
+                    if submerged:
+                        read.assert_not_called()
+                    else:
+                        read.assert_called_once_with(world, cell, force=True)
+
+    def test_surface_verifier_without_bound_reader_cannot_infer_surface_from_height(self) -> None:
+        world = EscapeWorld(pos=(0.5, 64.0, 0.5), in_water=True)
+        _, state = world.session()
+        skill = EmergencyEscape(intent="surface")
+        self.assertTrue(skill.verify_done(state))
+        state.set_status({**state.snapshot(), "in_water": False})
+        self.assertEqual(skill.verify_done(state), "")
+
+    def test_surface_geometry_propagates_fatal_api_errors(self) -> None:
+        world = EscapeWorld(pos=(0.5, 62.2, 0.5), blocks={(0, 62, 0): "stone"})
+        ex, state = world.session()
+        skill = EmergencyEscape(intent="surface")
+        drive(skill, ex, state)
+        state.set_status({**state.snapshot(), "in_water": True, "oxygen": 6, "is_day": True})
+        fatal = ApiError("unauthorized")
+        with patch.object(world, "get_block", side_effect=fatal) as read:
+            planner = CampaignPlanner(ledger=(), read_block=read)
+            for check in (skill.verify_done, planner.rules.choose_urgent_survival_or_safe_mode):
+                with self.assertRaises(ApiError) as caught:
+                    check(state)
+                self.assertIs(caught.exception, fatal)
+
+    def test_night_or_distant_hostile_shares_two_dispatches_then_twenty_seconds_of_scouting(self) -> None:
+        for daytime, hostile in ((False, None), (True, {"name": "zombie", "dist": 15.0})):
+            with self.subTest(daytime=daytime):
+                world = EscapeWorld(pos=(0.5, 62.4, 0.5), in_water=True, nearest_hostile=hostile)
+                world.st.update(is_day=daytime, oxygen=7, on_ground=False)
+                _, state = world.session()
+                now = 100.0
+                planner = CampaignPlanner(read_block=world.get_block, clock=lambda: now)
+                self.assert_escape(planner.select(state, []))
+                tactical = planner.rules.for_objective("prep_wood")
+                self.assert_escape(tactical.choose_for_objective(state))
+                self.assertIsInstance(planner.select(state, []).skill, ScoutIsland)
+
+                # Briefly leaving the water in midair does not start a new swim.
+                world.st.update(in_water=False)
+                state.set_status(world.status())
+                planner.select(state, [])
+                world.st.update(in_water=True)
+                state.set_status(world.status())
+                now = 119.99
+                self.assertIsInstance(planner.select(state, []).skill, ScoutIsland)
+                now = 120.0
+                self.assert_escape(planner.select(state, []))
+
+    def test_urgent_hazards_bypass_floating_cooldown_and_new_episodes_reset_it(self) -> None:
+        for changed, expected in (
+            ({"oxygen": 6}, "surface"),
+            ({"in_lava": True}, "douse"),
+            ({"nearest_hostile": {"name": "creeper", "dist": 2.0}}, "flee"),
+            ({"hurt": "arrow"}, "surface"),
+            ({"hurt": "in_wall"}, "surface"),
+            ({"submerged": True}, "surface"),
+            ({"in_water": False, "on_ground": True}, None),
+            ({"dimension": "the_nether"}, "surface"),
+        ):
+            with self.subTest(changed=changed):
+                world = EscapeWorld(
+                    pos=(0.5, 62.4, 0.5), in_water=True, blocks={(0, 64, 0): "water"},
+                )
+                world.st.update(is_day=False, oxygen=7, on_ground=False, dimension="overworld")
+                _, state = world.session()
+                state.drain(world)  # Synchronize history before injecting a fresh hurt.
+                planner = CampaignPlanner(ledger=(), read_block=world.get_block, clock=lambda: 100.0)
+                for _ in range(2):
+                    self.assert_escape(planner.select(state, []))
+                self.assertIsInstance(planner.select(state, []).skill, ScoutIsland)
+
+                world.st.update({key: value for key, value in changed.items() if key != "hurt"})
+                state.set_status(world.status())
+                if "hurt" in changed:
+                    event = {"seq": 1, "type": "hurt", "source": changed["hurt"], "health": 19, "damage": 1}
+                    with patch.object(world, "events", return_value={"events": [event], "last_seq": 1}):
+                        state.drain(world)
+                choice = planner.rules.choose_urgent_survival_or_safe_mode(state)
+                if expected is not None:
+                    self.assert_escape(choice, expected)
+
+                if changed.keys() & {"submerged", "in_water", "dimension"}:
+                    world.st.update(in_water=True, submerged=False, on_ground=False)
+                    state.set_status(world.status())
+                    self.assert_escape(planner.select(state, []))
 
 
 if __name__ == "__main__":

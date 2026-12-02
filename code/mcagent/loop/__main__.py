@@ -24,6 +24,7 @@ from ..preflight import OFFICIAL_HOSTS
 from ..runtime import Executor, Fatal, State
 from ..skills import REGISTRY, contract_errors
 from ..skills.mine_return import observe_pre_mine_surface
+from ..skills.voxel_cache import get_block_snapshot
 from .goals import GOAL_STAGES, normalize_goal_ids
 from . import (
     GOAL_MAP,
@@ -342,6 +343,7 @@ def main(argv: list[str] | None = None) -> int:
         require_iron=True if args.require_iron else None,
         max_seconds=args.match_seconds or args.max_seconds,
         mine_surface_observer=partial(observe_pre_mine_surface, executor),
+        read_block=partial(get_block_snapshot, client, force=True),
     )
     if args.match_elapsed > 0:  # 分段续跑：战略层的"已进行时间"接着上一段算
         planner._started_mono -= float(args.match_elapsed)

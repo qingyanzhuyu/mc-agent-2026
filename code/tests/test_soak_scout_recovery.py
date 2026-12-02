@@ -318,7 +318,7 @@ class ScoutRecoveryTests(unittest.TestCase):
             (7, 63, 2): "grass_block",
             (18, 63, 0): "grass_block",
         })
-        world.st["in_water"] = True
+        world.st.update(in_water=True, submerged=False)
         ex, state = world.session()
         steps = drive(make("scout_island"), ex, state)
         self.assertEqual([step["pos"] for step in steps], [[6.5, 64, 0.5]])

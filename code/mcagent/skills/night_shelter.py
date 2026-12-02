@@ -10,6 +10,7 @@
 出生点两格内不下挖；外迁无解时可在距出生格至少两格处用侧龛或围盒。
 沙柱与天然岩壁是露天临时避险，不视为封口避难所；沙子只作有支撑的脚下垫块。
 依赖掉落封顶时须先核实首格掉落入包。
+Y≤63 时，只有水线附近的四向邻格均已核验无水才允许垂直下挖。
 树冠/悬空站位无可用方案时，有界预检干地的避难方案后才尝试换向寻路或一格短降；站稳并重新预检后才开挖。
 
 严格遵守 `AGENTS.md` §9.2：每发一个阻塞动作（`dig` / `place` / `move_to` / `equip` / `use_item`）精确 `yield rec(...)` 一次；
@@ -1021,13 +1022,17 @@ def _probe_shelter(
             not is_clear_space(blk := snap.get((fx, fy - d, fz))) and _can_dig_cell(blk, has_pick=has_pick)[0]
             for d in (1, 2)
         ):
-            if fy <= 63 and any(
-                _block_name(blk := snap.get((fx + dx, fy + dy, fz + dz)))
-                in ("water", "flowing_water", "bubble_column") or _is_waterlogged(blk)
-                for dx, dz in _CARDINAL_DIRS for dy in (0, -1)
-            ):
-                card_hit("C-379", "低位站点侧邻有水，禁用竖挖避难方案")
-                return None
+            if fy <= 63:
+                for dx, dz in _CARDINAL_DIRS:
+                    for dy in (0, -1):
+                        blk = snap.get((fx + dx, fy + dy, fz + dz))
+                        name = _block_name(blk)
+                        if name in ("water", "flowing_water", "bubble_column") or _is_waterlogged(blk):
+                            card_hit("C-379", "低位站点侧邻有水，禁用竖挖避难方案")
+                            return None
+                        if not name or name == "void_air" or name in _FLUIDS or nav_control.is_water_block(name):
+                            card_hit("C-367", "低处四邻未核验或有流体，禁用竖挖避难")
+                            return None
             # 逐方向补查出口，首个通过即停。
             for dx, dz in _CARDINAL_DIRS:
                 if not _is_solid_non_fluid(snap.get((fx + dx, fy - 3, fz + dz))):
