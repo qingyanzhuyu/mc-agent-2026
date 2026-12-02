@@ -2823,7 +2823,7 @@ class TestSoakDeepSeg01Deaths(unittest.TestCase):
         # 复现 seg-25（hp=2.0）与 seg-28（hp=0.9）两度复发的致死链：刚从蜘蛛/苦力怕逃出仅剩 0.9 血无甲，
         # allay_deliver_item 立即启动并借 goto_known_landmark_or_biome 折返掠夺者前哨站 [-83, 68, -33] 撞回怪堆秒死；
         # 1) AllayDeliverItem.blocked 在无甲低血（<=10）及全 T3 技能在残血（<=hp_crit=6）必须阻断；
-        # 2) goto_known_landmark_or_biome 在残血（<=hp_crit=6）必须直接返回 False 严禁发出 move_to。
+        # 2) 地标折返在残血时挂起直到安全出行条件恢复，严禁发出 move_to。
         from mcagent.skills.landmark_nav import goto_known_landmark_or_biome
         from mcagent.skills.t3_biomes import AllayDeliverItem
         from mcagent.skills.world_memo import memo_for, reset_all_world_memos
@@ -2848,13 +2848,9 @@ class TestSoakDeepSeg01Deaths(unittest.TestCase):
         self.assertTrue(bool(AllayDeliverItem.blocked(st_c)), "AllayDeliverItem must be blocked at hp=0.9")
 
         gen = goto_known_landmark_or_biome(ex_c, st_c, "pillager_outpost")
-        moved = True
-        try:
-            while True:
-                next(gen)
-        except StopIteration as stop:
-            moved = bool(stop.value)
-        self.assertFalse(moved)
+        with self.assertRaises(EnvBlocked) as blocked:
+            drive(gen, ex_c)
+        self.assertEqual(blocked.exception.missing_predicate, "safe_landmark_travel")
         self.assertEqual(w_crit.moves, 0, "landmark_nav must NOT walk back to outpost at crit hp=0.9")
 
         # 场景 B：无甲低血 hp=8.0 -> AllayDeliverItem 仍阻断；满血 hp=18.0 -> 放行

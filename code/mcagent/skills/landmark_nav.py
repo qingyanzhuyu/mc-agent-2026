@@ -7,9 +7,13 @@ from __future__ import annotations
 
 import math
 from collections.abc import Generator, Sequence
+from time import monotonic, sleep
+
+from requests import Timeout
 
 from ..cardhit import card_hit
-from ..runtime import Executor, Replan, State
+from ..client import ApiError
+from ..runtime import EnvBlocked, Executor, Replan, State
 from . import nav
 from .base import failure, rec
 from .items import bare
@@ -101,14 +105,59 @@ def _toward_landmark(cur: Point3, dest: Point3, distance: float, attempted: set[
             if cell not in attempted and _horizontal_distance(cur, nav._hop_center(cell)) >= _MIN_HOP]
 
 
-def _check_landmark_travel(state: State, st: dict, previous_hp: float) -> None:
-    night = is_night_shelter_window(st)
-    # Existing night-only skills may still travel, but need the stricter night-work clearance.
-    if (state.safety_intent or st.get("on_ground") is False
-            or not safe_for_night_work(state, st, clear_dist=12.0 if night else 8.0,
-                                       min_hp=14.0 if night else 8.0)
-            or st.get("health", 20.0) <= 8 or st.get("health", 20.0) < previous_hp):
+def landmark_travel_ready(state: State, st: dict, *, night: bool) -> bool:
+    return (st.get("on_ground") is not False
+            and safe_for_night_work(state, st, clear_dist=12.0 if night else 8.0,
+                                    min_hp=14.0 if night else 8.0)
+            and (night or st.get("health", 20.0) > 8.0))
+
+
+def _check_landmark_interruption(ex: Executor, state: State, scope: tuple[str, int, int], epoch: int) -> None:
+    if state.world_scope() != scope or ex._preempt_epoch != epoch:
+        raise Replan("地标分段导航被抢占或世界已变化")
+    if state.safety_intent:
         raise Replan("地标分段导航遇险或受伤，交由避险")
+
+
+def _check_landmark_damage(before: dict, after: dict) -> None:
+    hp, previous_hp = after.get("health", 20.0), before.get("health", 20.0)
+    if type(hp) in (float, int) and type(previous_hp) in (float, int) and hp < previous_hp:
+        raise Replan("地标分段导航遇险或受伤，交由避险")
+
+
+def _sample_landmark_landing(
+    ex: Executor, state: State, st: dict, scope: tuple[str, int, int], epoch: int,
+) -> dict:
+    deadline = monotonic() + 0.4
+    while st.get("on_ground") is False and deadline - monotonic() > 0.1:
+        sleep(0.1)
+        _check_landmark_interruption(ex, state, scope, epoch)
+        remaining = deadline - monotonic()
+        if remaining <= 0:
+            break
+        try:
+            st = state.refresh_status(ex.client, max_age_s=0, timeout_s=remaining)
+        except TimeoutError:
+            break
+        except ApiError as err:
+            if err.code != "network" or not isinstance(err.__cause__, Timeout):
+                raise
+            break
+        _check_landmark_interruption(ex, state, scope, epoch)
+    if st.get("on_ground") is True:
+        card_hit("C-417", "地标出发短时复读确认落地")
+    return st
+
+
+def _check_landmark_travel(state: State, st: dict) -> None:
+    night = is_night_shelter_window(st)
+    if not landmark_travel_ready(state, st, night=night):
+        wake_on = "day" if night else "health_or_clear_area"
+        card_hit("C-417", f"地标安全出行门槛不满足，挂起至 {wake_on}")
+        raise EnvBlocked(
+            "地标安全出行条件不足", missing_predicate="safe_landmark_travel",
+            searched_volume="地标安全出行门槛", wake_on=wake_on,
+        )
 
 
 def walk_to_landmark_anchor(
@@ -116,20 +165,25 @@ def walk_to_landmark_anchor(
 ) -> Generator[dict, None, None]:
     cx, _, cz = block_center(cell)
     dest = (cx, float(cell[1]), cz)
-    cur = feet_pos(st)
+    field_travel = not any(tag in label.lower() for tag in ("shelter", "bunker", "camp"))
     rng = max(1, int(rng))
-    if _horizontal_distance(cur, dest) <= _MAX_LEG:
-        yield from _landmark_leg(ex, dest, rng=rng, timeout=30.0, label=label)
-        state.refresh_status(ex.client, max_age_s=0)
-        return
-
     scope, epoch = state.world_scope(), ex._preempt_epoch
-    hp = st.get("health", 20.0)
     attempted: set[Cell] = set()
     for leg in range(_MAX_LEGS):
-        _check_landmark_travel(state, st, hp)
+        _check_landmark_interruption(ex, state, scope, epoch)
+        if field_travel and st.get("on_ground") is False:
+            landed = _sample_landmark_landing(ex, state, st, scope, epoch)
+            _check_landmark_interruption(ex, state, scope, epoch)
+            if leg:
+                _check_landmark_damage(st, landed)
+            st = landed
+        cur = feet_pos(st)
         distance = _horizontal_distance(cur, dest)
         final = distance <= _MAX_LEG
+        direct = leg == 0 and final
+        # A nearby shelter allows retreat; a segmented trip still needs safe departure.
+        if field_travel or not direct:
+            _check_landmark_travel(state, st)
         if final:
             target = dest  # A landmark may itself be a solid block; keep the approach radius.
         else:
@@ -137,16 +191,18 @@ def walk_to_landmark_anchor(
             target = nav._stand_waypoint(ex, state, scope[0], candidates, support=_LANDMARK_SUPPORT)
             if target is None:
                 raise nav.NavRouteBlocked("向地标无已观察到的干燥航点")
-        if state.world_scope() != scope or ex._preempt_epoch != epoch or state.safety_intent:
-            raise Replan("地标分段导航被抢占或世界已变化")
-        if leg == 0:
+        _check_landmark_interruption(ex, state, scope, epoch)
+        if leg == 0 and not final:
             card_hit("C-333", f"远距地标 {label} 改走已核实的干燥航点")
-        yield from _landmark_leg(ex, target, rng=rng if final else 0, timeout=_LEG_TIMEOUT, label=label)
-        st = state.refresh_status(ex.client, max_age_s=0)
-        if state.world_scope() != scope or ex._preempt_epoch != epoch:
-            raise Replan("地标分段导航被抢占或世界已变化")
-        _check_landmark_travel(state, st, hp)
-        hp, cur = st.get("health", 20.0), feet_pos(st)
+        yield from _landmark_leg(ex, target, rng=rng if final else 0,
+                                timeout=30.0 if direct else _LEG_TIMEOUT, label=label)
+        after = state.refresh_status(ex.client, max_age_s=0)
+        _check_landmark_interruption(ex, state, scope, epoch)
+        _check_landmark_damage(st, after)
+        if direct:
+            return
+        st = after
+        cur = feet_pos(st)
         if math.dist(cur, dest) <= rng or math.dist(block_cell(cur), cell) <= rng:
             return
         if final:
@@ -173,19 +229,10 @@ def goto_known_landmark_or_biome(
     - 严格复用 `sightline.eye_to_block_dist` 排序与测距（AGENTS.md §9.2 #8）；
     - 若最近锚点已在 `min_dist` 格内，不发多余 `move_to`，返回 `False`；
     - 远距使用已确认可站立的航点，每次移动都先 yield，再复查状态。
+    - 有可导航锚点但出行门槛不满足时挂起当前目标，而非回报未找到锚点。
     """
     st = state.refresh_status(ex.client, max_age_s=0)
     label_check = kinds if isinstance(kinds, str) else ",".join(str(k) for k in kinds)
-    hp = (st or {}).get("health")
-    hp_crit = min(6.0, float(getattr(getattr(state, "config", None), "hp_crit", 6.0) or 6.0))
-    if (
-        isinstance(hp, (int, float))
-        and not isinstance(hp, bool)
-        and float(hp) <= hp_crit
-        and not any(tag in label_check.lower() for tag in ("bunker", "shelter", "camp"))
-    ):
-        # 残血危急（<=6.0，如刚逃离蜘蛛/苦力怕仅剩 0.9~2.0 血）严禁立即折返奔赴野外结构地标撞回怪堆（避难所/碉堡回撤除外）
-        return False
     anchor = select_landmark_anchor(state, st, kinds, min_dist=min_dist)
     if anchor is None:
         return False

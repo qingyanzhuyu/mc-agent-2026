@@ -3,11 +3,16 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 from mcagent.loop import CampaignPlanner, LoopConfig, MainLoop
 from mcagent.loop.goals import GOAL_MAP, GoalSpec, goal_landmarks_satisfied, rank_actionable_goals
+from mcagent.loop.policy import RulePlanner
 from mcagent.planner.objective import collect_objective_candidates
-from mcagent.runtime import Executor, State
+from mcagent.runtime import EnvBlocked, Executor, Replan, State
+from mcagent.skills import make
+from mcagent.skills import landmark_nav
+from mcagent.skills.testing import GridWorld, drive
 from mcagent.skills.world_memo import memo_for
 
 
@@ -206,3 +211,107 @@ class NearbyLandmarkPriorityTests(unittest.TestCase):
         self.assertEqual(self._rank(goal, "lush_caves", completed=False), ["regular", goal])
         self.assertEqual(self._rank(goal, "lush_caves", suspended=("kill_a_mob",)), ["regular", goal])
         self.assertEqual(self._rank(goal, "lush_caves", suspended=(goal,)), ["regular"])
+
+
+class LandmarkTravelSafetyTests(unittest.TestCase):
+    def _route(self, distance=16, kind="bee_nest", **status):
+        world = GridWorld(blocks={(x, 63, 0): "stone" for x in range(distance + 1)})
+        world.st.update(dimension="overworld", is_day=True, nearest_hostile=None)
+        world.st.update(status)
+        ex, state = world.session()
+        memo_for(state).record_landmark(kind, (distance, 64, 0))
+        return world, ex, state, landmark_nav.goto_known_landmark_or_biome(ex, state, kind)
+
+    def test_unsafe_departures_suspend_short_and_segmented_travel(self):
+        for distance in (16, 96):
+            for hp, night, wake in ((7.0, False, "health_or_clear_area"),
+                                    (8.0, False, "health_or_clear_area"), (11.0, True, "day")):
+                with self.subTest(distance=distance, hp=hp, night=night):
+                    _, ex, _, route = self._route(distance, health=hp, is_day=not night)
+                    with self.assertRaises(EnvBlocked) as blocked:
+                        drive(route, ex)
+                    self.assertEqual(blocked.exception.missing_predicate, "safe_landmark_travel")
+                    self.assertEqual(blocked.exception.wake_on, wake)
+                    self.assertEqual(ex.acts, [])
+
+    def test_damage_during_short_and_segmented_travel_still_replans(self):
+        for distance in (16, 96):
+            with self.subTest(distance=distance):
+                world, ex, _, route = self._route(distance, health=16)
+                next(route)
+                world.st["health"] = 14
+                with self.assertRaisesRegex(Replan, "遇险或受伤，交由避险") as caught:
+                    drive(route, ex)
+                self.assertIs(type(caught.exception), Replan)
+                self.assertEqual(ex.acts, ["move_to"])
+
+    def test_nearby_hostile_without_damage_suspends_before_next_leg(self):
+        world, ex, _, route = self._route(96)
+        next(route)
+        world.st["nearest_hostile"] = {"name": "creeper", "dist": 6}
+        with self.assertRaises(EnvBlocked) as blocked:
+            drive(route, ex)
+        self.assertEqual(blocked.exception.missing_predicate, "safe_landmark_travel")
+        self.assertEqual(ex.acts, ["move_to"])
+
+    def test_landing_sample_can_resume_travel_but_never_waits_past_budget(self):
+        for lands in (True, False):
+            with self.subTest(lands=lands):
+                world, ex, _, route = self._route(on_ground=False)
+                elapsed = 0.0
+
+                def tick(delay):
+                    nonlocal elapsed
+                    elapsed += delay
+                    world.st["on_ground"] = lands
+
+                with (patch.object(landmark_nav, "monotonic", lambda: elapsed),
+                      patch.object(landmark_nav, "sleep", tick)):
+                    if lands:
+                        drive(route, ex)
+                    else:
+                        with self.assertRaises(EnvBlocked):
+                            drive(route, ex)
+                self.assertLessEqual(elapsed, 0.4)
+                self.assertEqual(ex.acts, ["move_to"] if lands else [])
+
+    def test_nearby_shelter_retreat_is_not_suspended_for_low_health(self):
+        _, ex, _, route = self._route(kind="micro_village_bunker", health=5, is_day=False)
+        drive(route, ex)
+        self.assertEqual(ex.acts, ["move_to"])
+
+    def test_planner_holds_daytime_suspension_until_healthy_and_clear(self):
+        world, ex, state, route = self._route(health=7, nearest_hostile={"name": "zombie", "dist": 6})
+        planner = RulePlanner()
+        skill = make("harvest_honey_wax", {"mode": "wax_on"})
+        with self.assertRaises(EnvBlocked) as blocked:
+            drive(route, ex)
+        planner.record_environment_block(skill, blocked.exception, state)
+        for health, distance in ((7, 6), (7, 12), (8, 12), (9, 6)):
+            world.st.update(health=health, nearest_hostile={"name": "zombie", "dist": distance})
+            state.set_status(world.status())
+            planner.refresh_environment_blocks(state)
+            self.assertIs(planner.environment_block(skill.attempted_scope), blocked.exception)
+        world.st["nearest_hostile"] = None
+        state.set_status(world.status())
+        planner.refresh_environment_blocks(state)
+        self.assertIsNone(planner.environment_block(skill.attempted_scope))
+        drive(landmark_nav.goto_known_landmark_or_biome(ex, state, "bee_nest"), ex)
+        self.assertEqual(ex.acts, ["move_to"])
+
+    def test_planner_holds_night_suspension_until_shelter_window_ends(self):
+        world, ex, state, route = self._route(health=11, time_of_day=12600)
+        planner = RulePlanner()
+        skill = make("transplant_creaking_heart")
+        with self.assertRaises(EnvBlocked) as blocked:
+            drive(route, ex)
+        planner.record_environment_block(skill, blocked.exception, state)
+        for tod, is_day in ((12600, True), (13000, False)):
+            world.st.update(time_of_day=tod, is_day=is_day)
+            state.set_status(world.status())
+            planner.refresh_environment_blocks(state)
+            self.assertIs(planner.environment_block(skill.attempted_scope), blocked.exception)
+        world.st["time_of_day"] = 23501
+        state.set_status(world.status())
+        planner.refresh_environment_blocks(state)
+        self.assertIsNone(planner.environment_block(skill.attempted_scope))

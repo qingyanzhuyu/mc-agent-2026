@@ -31,6 +31,7 @@ from ..skills.field import SOLID_SURFACE_STANCE
 from ..skills.furnace_lease import best_fuel_for
 from ..skills.iron import SmeltIron, has_active_iron_lease, has_ready_iron_lease
 from ..skills.items import AIR, PICKAXE_ORDER, PLACEABLE_BLOCKS, bare, best_axe, best_pickaxe
+from ..skills.landmark_nav import landmark_travel_ready
 from ..skills.mine_return import (
     is_in_known_mine, mine_exit_pick_backoff_remaining, mine_exit_pick_recovery_cooling,
     mine_exit_pick_request, mine_exit_recovery_active, remember_mine_exit_block,
@@ -500,7 +501,7 @@ def _local_environment_observation(error: EnvBlocked, state: State, status: dict
     wake_on = error.wake_on
     if wake_on == "inventory_changed":
         return None if state.inventory_dirty else _inv_fingerprint(state.inventory)
-    if wake_on in ("wheat_seed_search_ready", "shelter_hard_face", "dry_ground"):
+    if wake_on in ("wheat_seed_search_ready", "shelter_hard_face", "dry_ground", "health_or_clear_area"):
         return None  # Each of these owns its own wake evidence.
     if wake_on == "survey_spiral_ready":
         return status.get("dimension") or "overworld"
@@ -689,6 +690,16 @@ class _EnvironmentBlock:
                 return failure
             if not read_only:
                 card_hit("C-357", "已在干地落稳，解除播种站位挂起")
+            return None
+        if wake_on == "health_or_clear_area" or (wake_on == "day" and error.missing_predicate == "safe_landmark_travel"):
+            night = is_night_shelter_window(status)
+            ready = not night if wake_on == "day" else (
+                not state.safety_intent and landmark_travel_ready(state, status, night=night)
+            )
+            if not status or not ready:
+                return failure
+            if not read_only:
+                card_hit("C-417", f"地标出行挂起解除：{wake_on}")
             return None
         if wake_on == "food_source_moved":
             if state.world_scope() != previous.scope:
