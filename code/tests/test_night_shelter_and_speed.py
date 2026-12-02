@@ -19,6 +19,8 @@ from mcagent.skills.field import scan_blocks
 from mcagent.skills.night_shelter import NightShelter, NightShelterSiteBlocked, can_dig_night_shelter, is_night_shelter_window
 from mcagent.skills.scripted_world import ScriptedWorld
 from mcagent.skills.shelter_work import shelter_work_candidates
+from mcagent.skills.strider_track import verify_overworld_lava_track
+from mcagent.skills.t4_strider_and_trident import _scan_track_grid
 from mcagent.skills.testing import GridWorld, drive
 from mcagent.skills.world_memo import memo_for, reset_all_world_memos
 from tests.test_d0_core import FakeResponse, FakeSession
@@ -73,6 +75,8 @@ class _ShelterGridWorld(GridWorld):
         ]}
 
     def find_blocks(self, types, radius=16, limit=20) -> dict:
+        if not 1 <= limit <= 500:
+            raise ApiError("bad_args", "limit must be between 1 and 500")
         hits = []
         for cell, name in self.blocks.items():
             if name in types:
@@ -623,6 +627,27 @@ class NightShelterSkillTests(unittest.TestCase):
         with self.assertRaises(NightShelterSiteBlocked):
             drive(NightShelter(poll_interval_s=0.0), ex, state)
         self.assertEqual(w.calls, [])
+
+    def test_pickless_rock_finds_high_cover_when_low_stone_fills_scan(self):
+        # Solid ribs are exposed to the air gaps between them. The closest
+        # 500 scan hits are all below the ledge even though it is just 6 blocks away.
+        blocks = {
+            (x, y, z): "stone" for x in range(-16, 17) if x % 3
+            for z in range(-16, 17) for y in range(55, 63)
+        }
+        blocks.update({(x, 63, z): "stone" for x in range(-16, 17) for z in range(-16, 17)})
+        blocks.update(dict.fromkeys(((3, 64, 0), (4, 65, 0), (5, 66, 0), (6, 66, 0)), "oak_planks"))
+        blocks.update(dict.fromkeys(((7, 67, 0), (7, 68, 0), (6, 69, 0)), "stone"))
+        world = _ShelterGridWorld(blocks=blocks, tod_seq=[18000] * 20 + [23600])
+        ex, state = world.session()
+
+        skill = NightShelter(poll_interval_s=0)
+        steps = self._drive_to_night_work(skill, ex, state)
+
+        self.assertEqual(steps[0]["pos"], [6.5, 67.0, 0.5])
+        self.assertTrue(any(s["result"]["mode"] == "natural_cover" for s in steps if s["op"] == "shelter_wait"))
+        self.assertEqual(ex.acts, ["move_to"])
+        self.assertEqual(skill.verify_done(state), "")
 
     @staticmethod
     def _drive_to_night_work(skill, ex, state):
@@ -1884,6 +1909,28 @@ class NightShelterSkillTests(unittest.TestCase):
         st.last_hurt_info = {"source": "mob_attack"}
         haz_hurt = safety.hazards(st)
         self.assertTrue(any(h["kind"] == "flee" for h in haz_hurt))
+
+
+class StriderTrackScanTests(unittest.TestCase):
+    def test_truncated_scan_verifies_far_lava_and_roof_before_accepting_track(self):
+        blocks = {(x, 63, z): "stone" for x in range(-14, 15) for z in range(-14, 15)}
+        blocks.update({(x, 64, 0): "lava" for x in range(1, 56)})
+        blocks.update({(x, 67, 0): "stone" for x in range(1, 56)})
+        for gap, expected in ((None, 55), ((47, 64, 0), 46), ((47, 67, 0), 46)):
+            with self.subTest(gap=gap):
+                world = _ShelterGridWorld(blocks=blocks)
+                if gap is not None:
+                    del world.blocks[gap]
+                ex, state = world.session()
+                grid = _scan_track_grid(ex)
+
+                def verify_track():
+                    length = yield from verify_overworld_lava_track(
+                        ex, state, state.st, (1, 64, 0), 1, 0, grid,
+                    )
+                    self.assertEqual(length, expected)
+
+                drive(verify_track(), ex)
 
 
 class RelaxedNightPolicyTests(unittest.TestCase):

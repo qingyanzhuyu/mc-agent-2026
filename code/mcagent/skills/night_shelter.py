@@ -1223,33 +1223,61 @@ def _natural_cover(ex, state, cell: Cell, wall: tuple[int, int], dim: str) -> bo
             and (_box_solid(snap.get(roof)) or all(_box_solid(snap.get(c)) for c in (wall_top, *shoulders))))
 
 
-def _find_natural_cover(ex, state, origin, pos, dim, safe, deadline):
-    # A radius-16 plateau can contribute hundreds of closer exposed floor blocks.
-    hits = ex.client.find_blocks(types=tuple(sorted(_HARD_DIG_BLOCKS)), radius=_ROCK_SOFT_RADIUS, limit=2048)
-    candidates = set()
-    for hit in hits.get("blocks") or ():
-        if (p := _entity_position(hit)) is None:
-            continue
-        x, y, z = block_cell(p)
-        if not origin[1] + 1 <= y <= origin[1] + 5:
-            continue
-        for dx, dz in _CARDINAL_DIRS:
-            for cell in ((x - dx, y - 2, z - dz), (x, y - 2, z)):
-                if _landing_distance_sq(cell, pos) <= _ROCK_SOFT_RADIUS ** 2 and safe(cell, excavation=False):
-                    candidates.add((cell, (dx, dz)))
-    vc = voxel_cache_for(state)
-    ranked = sorted(candidates, key=lambda c: (_landing_distance_sq(c[0], pos), abs(c[0][1] - origin[1]), c))
-    for start in range(0, min(len(ranked), 96), 16):
+def _cover_anchor_batches(ex, vc, origin: Cell, dim: str, deadline: float):
+    ox, oy, oz = origin
+    types, limit = tuple(sorted(_HARD_DIG_BLOCKS)), 500
+    # §3.3 has no height filter. Narrow the sphere before paying for exact voxel reads.
+    for radius in (_ROCK_SOFT_RADIUS, 9):
         if time.monotonic() >= deadline:
-            break
-        batch = ranked[start:start + 16]
-        snap = vc.get_blocks_batch(ex.client, [p for cell, _ in batch for p in _landing_cells(cell)],
-                                   dimension=dim, force=True)
-        for cell, wall in batch:
+            return
+        hits = ex.client.find_blocks(types=types, radius=radius, limit=limit).get("blocks") or ()
+        if radius == _ROCK_SOFT_RADIUS:
+            card_hit("C-416", "天然岩壁广扫使用网关允许的 500 条上限")
+        else:
+            card_hit("C-416", "天然岩壁广扫被低处方块占满，缩小半径补扫")
+        anchors = [cell for hit in hits if (p := _entity_position(hit)) is not None
+                   and oy + 1 <= (cell := block_cell(p))[1] <= oy + 5]
+        if anchors:
+            yield anchors
+            return
+        if len(hits) < limit:
+            return
+
+    # The near scan can also saturate. Read only the upper band, near-first.
+    columns = sorted((dx * dx + dz * dz, ox + dx, oz + dz)
+                     for dx in range(-6, 7) for dz in range(-6, 7) if dx * dx + dz * dz <= 36)
+    for start in range(0, len(columns), 8):
+        if time.monotonic() >= deadline:
+            return
+        card_hit("C-416", "近扫也被低处方块占满，批查水平 6 格内的上方候选")
+        snap = vc.get_blocks_batch(
+            ex.client, [(x, y, z) for _, x, z in columns[start:start + 8] for y in range(oy + 1, oy + 6)],
+            dimension=dim, force=True,
+        )
+        yield [cell for cell, blk in snap.items() if _block_name(blk) in _HARD_DIG_BLOCKS]
+
+
+def _find_natural_cover(ex, state, origin, pos, dim, safe, deadline):
+    vc = voxel_cache_for(state)
+    for anchors in _cover_anchor_batches(ex, vc, origin, dim, deadline):
+        candidates = set()
+        for x, y, z in anchors:
+            for dx, dz in _CARDINAL_DIRS:
+                for cell in ((x - dx, y - 2, z - dz), (x, y - 2, z)):
+                    if _landing_distance_sq(cell, pos) <= _ROCK_SOFT_RADIUS ** 2 and safe(cell, excavation=False):
+                        candidates.add((cell, (dx, dz)))
+        ranked = sorted(candidates, key=lambda c: (_landing_distance_sq(c[0], pos), abs(c[0][1] - origin[1]), c))
+        for start in range(0, min(len(ranked), 96), 16):
             if time.monotonic() >= deadline:
-                break
-            if _dry_surface(snap, cell) and _natural_cover(ex, state, cell, wall, dim):
-                return cell, {"mode": "natural_cover", "wall": wall}
+                return None
+            batch = ranked[start:start + 16]
+            snap = vc.get_blocks_batch(ex.client, [p for cell, _ in batch for p in _landing_cells(cell)],
+                                       dimension=dim, force=True)
+            for cell, wall in batch:
+                if time.monotonic() >= deadline:
+                    return None
+                if _dry_surface(snap, cell) and _natural_cover(ex, state, cell, wall, dim):
+                    return cell, {"mode": "natural_cover", "wall": wall}
     return None
 
 

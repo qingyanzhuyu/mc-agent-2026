@@ -5,26 +5,21 @@ import math, sys
 from collections.abc import Generator, Iterable, Mapping, Sequence
 from typing import Any, Optional
 
+from ..cardhit import card_hit
 from ..client import ApiError
 from ..runtime import EnvBlocked, Executor, Replan, State
 from .base import Param, Skill, failure, rec
 from .interaction import _clear_posture, use_item_on
-from .items import AIR, bare, is_clear_space, is_safe_solid_floor, pick_placeable, total_placeable
+from .items import bare, is_clear_space, is_safe_solid_floor
 from .observations import observe_block, refresh_inventory
 from .registry import register
-from .sightline import (DIG_EYE_REACH, ENTITY_EYE_REACH, STATION_EYE_REACH, block_cell,
-                        can_reach_block, eye_to_block_dist, eye_to_point_dist, feet_pos)
-from .t2_trials_oriented import _place_cell
+from .sightline import ENTITY_EYE_REACH, block_cell, eye_to_block_dist, eye_to_point_dist, feet_pos
+from .strider_track import TRACK_SCAN_TYPES, is_lava_source, verify_overworld_lava_track
 from .world_memo import memo_for
 
 _CARDINALS = ((1, 0), (-1, 0), (0, 1), (0, -1))
 _B13_FALLBACK_CODES = frozenset({"cannot_use", "unsupported", "unsupported_api", "bad_args"})
 _LIQUIDS = frozenset({"water", "flowing_water", "lava", "flowing_lava", "bubble_column"})
-_TRACK_SCAN_TYPES = (
-    "lava", "cobblestone", "cobbled_deepslate", "deepslate", "stone", "tuff", "andesite", "diorite", "granite",
-    "dirt", "grass_block", "netherrack", "basalt", "blackstone", "obsidian", "bedrock", "oak_planks", "spruce_planks",
-    "birch_planks", "dark_oak_planks", "sandstone", "bricks", "stone_bricks", "glass",
-)
 _SAFE_TRIDENT_TARGETS = (
     "armor_stand", "cow", "sheep", "pig", "chicken", "rabbit", "squid", "glow_squid",
     "cod", "salmon", "horse", "donkey", "mule", "llama", "goat", "frog", "turtle", "camel", "armadillo",
@@ -120,8 +115,6 @@ def _has_throwable_trident(state: State) -> tuple[bool, bool]:
 def _trident_has_loyalty(state: State) -> bool:
     return any(bare(s.get("name")) == "trident" and _stack_ench_level(s, "riptide") == 0 and _stack_ench_level(s, "loyalty") >= 1
                for s in _inv_stacks(state, include_armor=False))
-def _is_lava_source(blk: Mapping[str, Any]) -> bool:
-    return bare(blk.get("name")) == "lava" and (blk.get("properties") or {}).get("level") in (None, 0, "0")
 def _safe_shore_near(ex: Executor, target: Sequence[float], origin: Sequence[float], *, r: int = 4) -> Optional[tuple[int, int, int]]:
     tx, ty, tz = block_cell(target)
     cands = [c for dy in (0, 1, -1, 2) for dx in range(-r, r + 1) for dz in range(-r, r + 1)
@@ -185,27 +178,13 @@ def _trigger_strider_boost(ex: Executor, state: State, st: dict, *, strict: bool
     if strict: raise Replan(_B13_UNSUPPORTED_MSG)
     return False
 def _scan_track_grid(ex: Executor) -> dict[tuple[int, int, int], dict]:
-    return {tuple(block_cell(b["pos"])): b for b in _find_blocks(ex, _TRACK_SCAN_TYPES, radius=64, limit=4096)}
-def _verify_overworld_lava_track(ex: Executor, state: State, st: dict, start_cell: tuple[int, int, int], dx: int, dz: int,
-                                 grid: dict[tuple[int, int, int], dict], length: int = 55, *, allow_repair: bool = False) -> Generator[dict, None, int]:
-    sx, ly, sz = start_cell; roof_span = range(2, 16 if ly <= -50 else 7)
-    for i in range(length):
-        cell = (sx + i * dx, ly, sz + i * dz)
-        if not _is_lava_source(grid.get(cell) or {}):
-            if not (allow_repair and state.count("lava_bucket") >= 1 and can_reach_block(ex, st, cell, reach=STATION_EYE_REACH)): return i
-            yield from use_item_on(ex, state, cell, "lava_bucket")
-            if not _is_lava_source(blk := observe_block(ex, list(cell))): return i
-            grid[cell] = blk
-        if not any((bn := bare((grid.get((cell[0], ly + dy, cell[2])) or {}).get("name"))) and bn not in AIR and bn not in _LIQUIDS for dy in roof_span):
-            roof = (cell[0], ly + 3, cell[2])
-            if not (allow_repair and total_placeable(state) >= 1 and can_reach_block(ex, st, roof, reach=DIG_EYE_REACH)): return i
-            yield from _place_cell(ex, state, blk_name := pick_placeable(state), roof); refresh_inventory(ex, state)
-            grid[roof] = {"name": blk_name, "pos": list(roof)}
-    return length
+    hits = _find_blocks(ex, TRACK_SCAN_TYPES, radius=64, limit=500)
+    card_hit("C-416", "炽足兽轨道广扫使用网关允许的 500 条上限")
+    return {tuple(b["pos"]): b for b in hits}
 def _find_lava_start(ex: Executor, anchor: Sequence[float]) -> tuple[int, int, int]:
     ax, ay, az = block_cell(anchor)
     return next(((ax + ox, y, az + oz) for ox, oz in ((0, 0), *_CARDINALS) for y in (ay, ay - 1, ay + 1)
-                 if _is_lava_source(observe_block(ex, [ax + ox, y, az + oz]))), (ax, ay, az))
+                 if is_lava_source(observe_block(ex, [ax + ox, y, az + oz]))), (ax, ay, az))
 
 class _StriderTridentSkill(Skill):
     verified = "offline"
@@ -281,7 +260,7 @@ class RideStriderOverworld(_StriderTridentSkill):
         start_cell, grid, chosen = _find_lava_start(ex, feet_pos(st) if riding else strider["pos"]), _scan_track_grid(ex), None
         for repair in (False, True):
             for dx, dz in _CARDINALS:
-                if (n_ok := (yield from _verify_overworld_lava_track(ex, state, st, start_cell, dx, dz, grid, length=55, allow_repair=repair))) >= 52:
+                if (n_ok := (yield from verify_overworld_lava_track(ex, state, st, start_cell, dx, dz, grid, length=55, allow_repair=repair))) >= 52:
                     chosen = (dx, dz, n_ok); break
             if chosen is not None: break
         if chosen is None:
