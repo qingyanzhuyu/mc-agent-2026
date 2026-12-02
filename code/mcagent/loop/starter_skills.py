@@ -2889,15 +2889,31 @@ class CraftGear(Skill):
         if total_cobble(state) < c_need:
             raise Replan(f"合成 {target} 圆石不足：需 {c_need}，现 {total_cobble(state)}")
 
-        def maybe_craft_axe(table: list, check: Callable[[], None] | None) -> Iterator[dict]:
+        def craft_table_recipe(
+            item: str, table: list, *, avoid_on_timeout: bool = False, verify_landing: bool = False,
+        ) -> Iterator[dict]:
+            try:
+                yield from _craft_with_space(ex, state, item, table_pos=table, check_safety=check_safety,
+                                             table_world=table_world, verify_landing=verify_landing)
+            except CraftWindowFault:
+                if (avoid_on_timeout and _table_world(state, state.snapshot()) == table_world
+                        and not craft_table_cooling(state, table)):
+                    # craft_once already cools the candidate when inventory is unchanged.
+                    _forget_known_table(table)
+                    memo_for(state).mark_unreachable(
+                        table, dimension=dim, category="station", error_code="window_timeout", block="crafting_table",
+                    )
+                    card_hit("C-322", "已有工作台合成窗超时且未确认产出，按台位暂避")
+                raise
+
+        def maybe_craft_axe(table: list, *, avoid_on_timeout: bool = False) -> Iterator[dict]:
             if target != "stone_pickaxe":
                 return
             state.refresh_inventory(ex.client)
             if (total_cobble(state) >= 6 and not best_axe(state)
                     and can_afford_gear(state, "stone_axe", assume_no_table=False)):
-                yield from _prepare_gear_sticks(ex, state, 2, check_safety=check)
-                yield from _craft_with_space(ex, state, "stone_axe", table_pos=table, check_safety=check,
-                                             table_world=table_world)
+                yield from _prepare_gear_sticks(ex, state, 2, check_safety=check_safety)
+                yield from craft_table_recipe("stone_axe", table, avoid_on_timeout=avoid_on_timeout)
 
         if shelter is not None:
             require_shelter_worksite(ex, state)
@@ -2911,7 +2927,7 @@ class CraftGear(Skill):
             yield from _prepare_recipe_planks(ex, state, p_need, target, check_safety=check_local)
             yield from _craft_with_space(ex, state, target, table_pos=table, check_safety=check_local,
                                          table_world=table_world, verify_landing=True)
-            yield from maybe_craft_axe(table, check_local)
+            yield from maybe_craft_axe(table)
             state.refresh_inventory(ex.client)
             return
 
@@ -3118,9 +3134,8 @@ class CraftGear(Skill):
                 raise
 
         def craft_at_table(table: list, *, newly_placed: bool) -> Iterator[dict]:
-            yield from _craft_with_space(ex, state, target, table_pos=table, check_safety=check_safety,
-                                         table_world=table_world, verify_landing=True)
-            yield from maybe_craft_axe(table, check_safety)
+            yield from craft_table_recipe(target, table, avoid_on_timeout=not newly_placed, verify_landing=True)
+            yield from maybe_craft_axe(table, avoid_on_timeout=not newly_placed)
             # 合成未确认会 Replan；成功后由统一门禁决定是否回收，否则保留台账。
             if not night_starter and newly_placed and (yield from reclaim_field_station(
                 ex, state, "crafting_table", table, dimension=dim, newly_placed=True,
@@ -3158,8 +3173,7 @@ class CraftGear(Skill):
                     raise Replan("备料期间已离开原工作台会话")
                 if not local_table_ready(tpos):
                     break
-            yield from _craft_with_space(ex, state, target, table_pos=tpos, check_safety=check_safety,
-                                         table_world=table_world)
+            yield from craft_table_recipe(target, tpos, avoid_on_timeout=True)
             record_table(tpos)
             return
 

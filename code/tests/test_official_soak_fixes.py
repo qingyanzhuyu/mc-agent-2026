@@ -92,6 +92,93 @@ class CraftGearReuseTableTests(unittest.TestCase):
         self.assertEqual([s["op"] for s in steps], ["craft"])
         self.assertEqual(state.count("stone_sword"), 1)
 
+    def test_existing_table_window_timeout_skips_it_after_shared_backoff(self):
+        backup = (13, 64, 0)
+        for distance in (1, 8):
+            with self.subTest(distance=distance):
+                failed = (distance, 64, 0)
+                world = GridWorld(
+                    blocks={
+                        failed: "crafting_table", backup: "crafting_table",
+                        (distance - 1, 63, 0): "grass_block", (12, 63, 0): "grass_block",
+                    },
+                    items={"stick": 2, "cobblestone": 4},
+                )
+                ex, state = world.session()
+                memo = memo_for(state)
+                KNOWN_TABLES[:] = [failed]
+
+                def approach(*args, pos, **kwargs):
+                    world.st["pos"] = [pos[0] - 0.5, pos[1], pos[2] + 0.5]
+                    return {"pos": world.st["pos"]}
+
+                def timeout(*args, **kwargs):
+                    # No inventory change is already handled by the shared station cooldown.
+                    world.items["cobblestone"] -= 1
+                    raise ApiError("window_timeout", "windowOpen")
+
+                with (
+                    patch.object(world, "move_to", side_effect=approach) as move,
+                    patch("mcagent.skills.recipes.time") as clock,
+                ):
+                    clock.monotonic.return_value = 1000.0
+                    with patch.object(world, "craft", side_effect=timeout) as craft:
+                        with self.assertRaisesRegex(Replan, "window_timeout.*材料减少"):
+                            drive(CraftGear(item="stone_pickaxe"), ex, state)
+                    craft.assert_called_once()
+                    self.assertEqual([tuple(c.kwargs["pos"]) for c in move.call_args_list],
+                                     [failed] if distance > 1 else [])
+                    self.assertTrue(memo.is_blocked(failed, category="station", error_code="window_timeout"))
+                    self.assertNotIn(failed, KNOWN_TABLES)
+                    self.assertFalse(memo.is_blocked(backup, category="station"))
+
+                    clock.monotonic.return_value = 1029.0
+                    ex.acts.clear()
+                    with self.assertRaisesRegex(Replan, "3×3.*退避"):
+                        drive(CraftGear(item="stone_pickaxe"), ex, state)
+                    self.assertEqual(ex.acts, [])
+
+                    clock.monotonic.return_value = 1031.0
+                    steps = drive(CraftGear(item="stone_pickaxe"), ex, state)
+                    self.assertEqual([tuple(s["pos"]) for s in steps if s["op"] == "move_to"], [backup])
+                    self.assertEqual(tuple(steps[-1]["candidate_table"]), backup)
+                    self.assertEqual(state.count("stone_pickaxe"), 1)
+
+    def test_newly_placed_table_is_not_blocked_by_window_timeout_with_material_loss(self):
+        table = (1, 64, 0)
+        world = GridWorld(
+            blocks={(0, 63, 0): "grass_block", (1, 63, 0): "grass_block"},
+            items={"crafting_table": 1, "stick": 2, "cobblestone": 4},
+        )
+        ex, state = world.session()
+
+        def timeout(*args, **kwargs):
+            world.items["cobblestone"] -= 1
+            raise ApiError("window_timeout", "windowOpen")
+
+        with (
+            patch.object(world, "craft", side_effect=timeout),
+            patch("mcagent.skills.recipes.time.sleep"),
+            self.assertRaisesRegex(Replan, "window_timeout.*材料减少"),
+        ):
+            drive(CraftGear(item="stone_pickaxe"), ex, state)
+        self.assertEqual(world.blocks[table], "crafting_table")
+        self.assertFalse(memo_for(state).is_blocked(table, category="station"))
+        self.assertIn(table, KNOWN_TABLES)
+
+    def test_safety_preemption_with_window_timeout_cause_does_not_block_table(self):
+        table = (1, 64, 0)
+        world = GridWorld(blocks={table: "crafting_table"}, items={"stick": 2, "cobblestone": 3})
+        ex, state = world.session()
+
+        def preempt(*args, **kwargs):
+            ex.emergency("近敌")
+            raise ApiError("window_timeout", "windowOpen")
+
+        with patch.object(world, "craft", side_effect=preempt), self.assertRaisesRegex(Replan, "安全层抢占"):
+            drive(CraftGear(item="stone_pickaxe"), ex, state)
+        self.assertFalse(memo_for(state).is_blocked(table, category="station"))
+
     def _mine_craft_session(self, items, *, blocks=None):
         origin = (0.5, 59.0, 0.5)
         world = GridWorld(
