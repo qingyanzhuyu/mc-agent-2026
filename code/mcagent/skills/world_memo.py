@@ -1657,8 +1657,10 @@ class WorldResourceMemo:
                 summary["island_survey_exhausted"] = True
             return summary
 
-    def save_checkpoint(self, path: str | os.PathLike[str]) -> None:
-        """原子保存台账检查点为 UTF-8 JSON（`schema_version=1`）。"""
+    def save_checkpoint(
+        self, path: str | os.PathLike[str], *, furnace_leases: list[dict[str, Any]] | None = None,
+    ) -> None:
+        """原子保存台账和可选熔炉租约为 UTF-8 JSON（`schema_version=1`）。"""
         target = Path(path)
         with self._lock:
             stations_out: dict[str, dict[str, list[list[int]]]] = {}
@@ -1725,6 +1727,8 @@ class WorldResourceMemo:
                 },
                 "void_edges": {dim: [list(pt) for pt in edges] for dim, edges in self._void_edges.items() if edges},
             }
+        if furnace_leases is not None:
+            payload["furnace_leases"] = furnace_leases
         serialized = json.dumps(payload, ensure_ascii=False, indent=2)
         target.parent.mkdir(parents=True, exist_ok=True)
         tmp_path: Optional[str] = None
@@ -1750,8 +1754,10 @@ class WorldResourceMemo:
                 except OSError:
                     pass
 
-    def load_checkpoint(self, path: str | os.PathLike[str]) -> bool:
-        """安全读取并校验 JSON 检查点（`schema_version=1`），成功则原子替换内部状态。"""
+    def load_checkpoint(
+        self, path: str | os.PathLike[str], *, furnace_leases_out: list[Any] | None = None,
+    ) -> bool:
+        """安全读取、原子替换 v1 台账；成功时传出可选租约，缺失或非列表视为空。"""
         try:
             target = Path(path)
             raw = target.read_text(encoding="utf-8")
@@ -2176,6 +2182,9 @@ class WorldResourceMemo:
                 self._spiral_rings_completed = new_rings_completed
                 self._void_edges = new_void_edges
                 self.landmark_version = lv
+            if furnace_leases_out is not None:
+                leases = data.get("furnace_leases")
+                furnace_leases_out[:] = leases if isinstance(leases, list) else []
             return True
         except Exception:
             return False

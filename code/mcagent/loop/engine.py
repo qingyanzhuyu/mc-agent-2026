@@ -30,6 +30,7 @@ from ..skills.combat_eval import (
     RELOG_ESCAPE_RADIUS, RELOG_HOSTILE_RADIUS, HostileRelog, observe_active_relog_hostiles,
     should_relog_clear_hostiles,
 )
+from ..skills.furnace_lease import lease_book_for
 from ..skills.iron import SmeltIron, SmeltSafetyInterrupted
 from ..skills.items import bare, is_safe_solid_floor
 from ..skills.mine_return import observe_mine_exit_recovery
@@ -227,6 +228,7 @@ class MainLoop:
         self.failure_escalations: list[str] = []
         self._relocated_cells: set[tuple[str, int, int]] = set()
         self._checkpoint_achieved_goals: set[str] = set()
+        self._checkpoint_lease_signature: tuple[tuple, ...] = ()
         self._last_roadside_scan_at: float = float(self._clock())
         self._last_roadside_scan_pos: Optional[tuple[float, float, float]] = self._pos_tuple(self.state.st)
         self._last_roadside_scan_dim: Optional[str] = (
@@ -351,6 +353,7 @@ class MainLoop:
         if active_skill is not None:
             active_skill.abort()
             self.planner.release_skill_materials()
+            self._save_checkpoint_if_configured(only_if_leases_changed=True)
             if self.observer is not None:
                 if self.state.st.get("sneaking") or self.state.st.get("blocking"):
                     try:
@@ -488,26 +491,33 @@ class MainLoop:
         if not path:
             return
         try:
-            from ..skills.world_memo import memo_for
-            loader = getattr(memo_for(self.state), "load_checkpoint", None)
-            if callable(loader):
-                loader(path)
+            leases = []
+            if memo_for(self.state).load_checkpoint(path, furnace_leases_out=leases) and leases:
+                book = lease_book_for(self.state)
+                if book.import_leases(leases):
+                    self._checkpoint_lease_signature = book.checkpoint_signature()
+                    card_hit("C-260", "启动时从检查点恢复熔炉租约")
         except Exception as e:
             self.log(f"[loop] 加载检查点失败 ({path}): {e}")
 
-    def _save_checkpoint_if_configured(self) -> None:
+    def _save_checkpoint_if_configured(self, *, only_if_leases_changed: bool = False) -> None:
         path = self.config.checkpoint_path
         if not path:
             return
         try:
-            from ..skills.world_memo import memo_for
-            saver = getattr(memo_for(self.state), "save_checkpoint", None)
-            if callable(saver):
-                saver(path)
+            book = lease_book_for(self.state)
+            signature = book.checkpoint_signature()
+            changed = signature != self._checkpoint_lease_signature
+            if only_if_leases_changed and not changed:
+                return
+            memo_for(self.state).save_checkpoint(path, furnace_leases=book.export_leases())
+            self._checkpoint_lease_signature = signature
+            if changed:
+                card_hit("C-260", "活跃熔炉租约变更已写入检查点")
         except Exception as e:
             self.log(f"[loop] 保存检查点失败 ({path}): {e}")
 
-    def _maybe_save_checkpoint_on_goal_progress(self, *, force: bool = False) -> None:
+    def _maybe_save_checkpoint_on_progress(self, *, force: bool = False) -> None:
         if not self.config.checkpoint_path:
             return
         completed_advs = set(self._server_advancements)
@@ -521,8 +531,7 @@ class MainLoop:
             if g.id not in self._checkpoint_achieved_goals and is_goal_achieved(g, self.state, completed_advs):
                 self._checkpoint_achieved_goals.add(g.id)
                 newly_achieved = True
-        if force or newly_achieved:
-            self._save_checkpoint_if_configured()
+        self._save_checkpoint_if_configured(only_if_leases_changed=not (force or newly_achieved))
 
     def _record_current_biome(self) -> Optional[str]:
         """零额外 HTTP 成本：直接从当前 `/status` 快照将脚下群系及锚点坐标写入 `WorldResourceMemo`。"""
@@ -1364,6 +1373,8 @@ class MainLoop:
             else None
         )
         try:
+            # A readiness failure still runs the final save; load the previous state first.
+            self._load_checkpoint_if_configured()
             st = self._wait_ready_guarded()
             if st is None:
                 self.log(f"[loop] 启动后连续 {self.config.outage_limit_s:.0f}s 未就绪，停机")
@@ -1383,7 +1394,6 @@ class MainLoop:
                 self.state.invalidate_inventory()  # 留给第一拍的刷新补读
                 self._note_outage(e)
             self._seen_deaths_len = len(self.state.deaths)
-            self._load_checkpoint_if_configured()
             if st.get("ready") and self._pos_tuple(st) is not None:
                 try:
                     memo_for(self.state).set_spawn(
@@ -1403,7 +1413,7 @@ class MainLoop:
                     self.observer.on_progress_tick(self.state, client=self.client, force=True)
 
             if self._sync_and_check_target_goal():
-                self._maybe_save_checkpoint_on_goal_progress(force=True)
+                self._maybe_save_checkpoint_on_progress(force=True)
                 if self.config.stop_on_goal:
                     stop_reason = "goal_reached"
             if stop_reason != "goal_reached" and self.state.count("glow_ink_sac") >= 1:
@@ -1477,7 +1487,7 @@ class MainLoop:
                 self._record_current_biome()
 
                 if self._sync_and_check_target_goal():
-                    self._maybe_save_checkpoint_on_goal_progress(force=True)
+                    self._maybe_save_checkpoint_on_progress(force=True)
                     if self.config.stop_on_goal:
                         stop_reason = "goal_reached"
                         break
@@ -1705,6 +1715,7 @@ class MainLoop:
                         if self.observer is not None and self.observer.tape is not None:
                             self.observer.tape.end_skill_slice()
                         active_skill.abort()
+                        self._save_checkpoint_if_configured(only_if_leases_changed=True)
                         code, extra = failure(e)
                         is_real_death = (
                             died_during_skill
@@ -1964,7 +1975,7 @@ class MainLoop:
                             count_for_stop_loss=ok or self._count_for_stop_loss(finished_skill),
                         )
                     target_reached = self._sync_and_check_target_goal()
-                    self._maybe_save_checkpoint_on_goal_progress(force=target_reached)
+                    self._maybe_save_checkpoint_on_progress(force=target_reached)
                     if target_reached and self.config.stop_on_goal:
                         stop_reason = "goal_reached"
                         goal_reached_now = True

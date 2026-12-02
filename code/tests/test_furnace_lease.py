@@ -1,7 +1,9 @@
 """Fault injection for opening a furnace with an active iron lease."""
 from __future__ import annotations
 
+import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 from requests import ReadTimeout
@@ -10,11 +12,59 @@ from mcagent.client import ApiError
 from mcagent.loop.policy import RulePlanner
 from mcagent.loop.reserve import ReservationBook
 from mcagent.runtime import Replan
-from mcagent.skills.furnace_lease import lease_book_for
+from mcagent.skills.furnace_lease import FurnaceLeaseBook, lease_book_for
 from mcagent.skills.iron import SmeltIron
 from mcagent.skills.testing import drive
-from mcagent.skills.world_memo import memo_for
+from mcagent.skills.world_memo import WorldResourceMemo, memo_for
 from test_hybrid_furnace_lease import FURNACE, FurnaceWorld, _station_view
+
+
+class FurnaceLeaseCheckpointTests(unittest.TestCase):
+    def test_rebases_remaining_time_and_makes_overdue_batches_collectable(self):
+        original = FurnaceLeaseBook(clock=lambda: 5000.0)
+        original.register_lease(
+            FURNACE, dimension="the_nether", station_kind="blast_furnace",
+            input_item="raw_iron", count=8, started_at=4998.0,
+            consumer="smelt_iron", returns_empty_bucket=True,
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            checkpoint = Path(tmp) / "world.json"
+            WorldResourceMemo().save_checkpoint(checkpoint, furnace_leases=original.export_leases(wall_now=10_000.0))
+            payload = []
+            self.assertTrue(WorldResourceMemo().load_checkpoint(checkpoint, furnace_leases_out=payload))
+
+        for elapsed, remaining in ((30.0, 8.0), (60.0, 0.0)):
+            with self.subTest(elapsed=elapsed):
+                restored = FurnaceLeaseBook(clock=lambda: 100.0)
+                restored.import_leases(payload, wall_now=10_000.0 + elapsed)
+                batch, = restored.active_leases()
+                self.assertEqual((batch.pos, batch.dimension, batch.station_kind), (FURNACE, "the_nether", "blast_furnace"))
+                self.assertEqual((batch.input_item, batch.expected_output, batch.count), ("raw_iron", "iron_ingot", 8))
+                self.assertEqual((batch.consumer, batch.returns_empty_bucket), ("smelt_iron", True))
+                self.assertEqual((batch.started_at, batch.ready_at), (98.0 - elapsed, 100.0 + remaining))
+                self.assertEqual(restored.ready_leases(), [] if remaining else [batch])
+
+    def test_skips_invalid_and_stale_rows_without_discarding_bucket_only_lease(self):
+        original = FurnaceLeaseBook(clock=lambda: 100.0)
+        lease = original.register_lease(FURNACE, input_item="raw_iron", count=1, returns_empty_bucket=True)
+        original.update_after_pickup(lease, count=0, wait_for_bucket=True, batch_done=True)
+        row, = original.export_leases(wall_now=10_000.0)
+        invalid = [
+            {"dimension": None}, {"station_kind": "chest"}, {"count": True},
+            {"returns_empty_bucket": False}, {"pos": [1, 64, 1.5]},
+            {"pos": [1, 64, 10**500]}, {"expected_output": " "},
+            {"ready_at_wall": float("nan")}, {"started_at_wall": 10**500},
+            {"started_at_wall": 2799.0, "ready_at_wall": 2809.0},
+            {"ready_at_wall": 9999.0}, {"ready_at_wall": 18_000.0},
+        ]
+        restored = FurnaceLeaseBook(clock=lambda: 100.0)
+        restored.import_leases({"corrupt": row}, wall_now=10_000.0)
+        restored.import_leases(
+            [None, row, *({**row, "pos": [i + 10, 64, 0], **fields} for i, fields in enumerate(invalid))],
+            wall_now=10_000.0,
+        )
+        batch, = restored.active_leases()
+        self.assertEqual((batch.pos, batch.count, batch.returns_empty_bucket), (FURNACE, 0, True))
 
 
 def open_timeout():

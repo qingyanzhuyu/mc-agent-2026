@@ -6,16 +6,22 @@ import math
 from pathlib import Path
 import re
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
+from mcagent.loop.engine import LoopConfig, MainLoop
+from mcagent.loop.policy import CampaignPlanner, PlanDecision
 from mcagent.runtime import State
 from mcagent.skills import REGISTRY, bind_args, contract_errors, make, rec
 from mcagent.skills.base import _COOLDOWN
+from mcagent.skills.furnace_lease import lease_book_for
+from mcagent.skills.iron import SmeltIron
 from mcagent.skills.safety_escape import EmergencyEscape
 from mcagent.skills.scripted_world import ScriptedWorld
 from mcagent.skills.testing import GridWorld, drive
 from mcagent.skills.world_memo import WorldResourceMemo, reset_all_world_memos
+from test_hybrid_furnace_lease import FURNACE, FurnaceWorld, _station_view
 
 _COORD_TRIPLET_RE = re.compile(r"-?\d+(?:\.\d+)?\s*,\s*-?\d+(?:\.\d+)?\s*,\s*-?\d+(?:\.\d+)?")
 _BRACKETED_COORD_RE = re.compile(r"[\[(]\s*-?\d+[^\]\)\n]*-?\d+[^\]\)\n]*-?\d+\s*[\])]")
@@ -275,7 +281,9 @@ class WorldMemoCheckpointTests(unittest.TestCase):
             self.assertIn("村庄钟声", raw_text)
 
             restored = WorldResourceMemo(clock=lambda: now[0])
-            self.assertTrue(restored.load_checkpoint(ckpt))
+            leases = [None]
+            self.assertTrue(restored.load_checkpoint(ckpt, furnace_leases_out=leases))
+            self.assertEqual(leases, [])
 
             self.assertEqual(restored.landmark_version, orig.landmark_version)
             self.assertEqual(restored._stations, orig._stations)
@@ -405,6 +413,67 @@ class WorldMemoCheckpointTests(unittest.TestCase):
         self.assertFalse(memo.has_active_portal(dimension="the_nether"))
         self.assertFalse(memo.is_region_blocked("gather_wood", (1, 2)))
         self.assertEqual(memo.query("wood"), [])
+
+
+class FurnaceCheckpointLifecycleTests(unittest.TestCase):
+    def _engine(self, world, path):
+        ex, state = world.session()
+        planner = CampaignPlanner(min_verified="offline")
+        planner.rules.active_goals = ()  # Isolate the lease trigger from goal-progress writes.
+        return MainLoop(world, state, ex, planner, config=LoopConfig(
+            checkpoint_path=str(path), idle_sleep_s=0, enable_monitor=False,
+            enable_mob_relog=False, enable_roadside_scan=False,
+        ), log=lambda *_: None)
+
+    def test_checkpoints_iron_load_and_pickup_before_next_planning_tick(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "world.json"
+            loading = FurnaceWorld([_station_view()], items={"raw_iron": 5, "coal": 1, "iron_ingot": 1})
+            first = self._engine(loading, path)
+
+            def after_load():
+                row, = json.loads(path.read_text(encoding="utf-8"))["furnace_leases"]
+                self.assertEqual((row["pos"], row["count"], row["ready_at_wall"]), (list(FURNACE), 5, 10_050.0))
+                return PlanDecision(None, "idle", "loaded")
+
+            load_plan = iter((lambda: PlanDecision(SmeltIron(count=5), "rule", "load iron"), after_load))
+            with (
+                patch("mcagent.skills.furnace_lease.time", wraps=time) as lease_time,
+                patch.object(lease_book_for(first.state), "_clock", return_value=5000.0),
+                patch.object(first.planner, "select", side_effect=lambda *_: next(load_plan)()),
+            ):
+                lease_time.time.return_value = 10_000.0
+                self.assertEqual(first.run().stop_reason, "idle:loaded")
+
+            for furnace_present in (True, False):
+                with self.subTest(furnace_present=furnace_present):
+                    saved = Path(tmp) / f"restart-{furnace_present}.json"
+                    saved.write_text(path.read_text(encoding="utf-8"), encoding="utf-8")
+                    collecting = FurnaceWorld([_station_view(output=5)], items={"iron_ingot": 1})
+                    if not furnace_present:
+                        collecting.blocks.pop(FURNACE)
+                    restarted = self._engine(collecting, saved)
+
+                    def plan_pickup():
+                        batch, = lease_book_for(restarted.state).ready_leases()
+                        self.assertEqual((batch.started_at, batch.ready_at), (40.0, 100.0))
+                        return restarted.planner.rules.choose_proactive_survival(restarted.state)
+
+                    def after_pickup():
+                        self.assertEqual(restarted.state.count("iron_ingot"), 6 if furnace_present else 1)
+                        self.assertEqual(json.loads(saved.read_text(encoding="utf-8"))["furnace_leases"], [])
+                        return PlanDecision(None, "idle", "pickup_checked")
+
+                    pickup_plan = iter((plan_pickup, after_pickup))
+                    with (
+                        patch("mcagent.skills.furnace_lease.time", wraps=time) as lease_time,
+                        patch.object(lease_book_for(restarted.state), "_clock", return_value=100.0),
+                        patch.object(restarted.planner, "select", side_effect=lambda *_: next(pickup_plan)()),
+                    ):
+                        lease_time.time.return_value = 10_060.0
+                        result = restarted.run()
+                    self.assertEqual(result.stop_reason, "idle:pickup_checked")
+                    self.assertEqual(result.skills_replan, int(not furnace_present))
 
 
 class EmergencyEscapeSkillTests(unittest.TestCase):

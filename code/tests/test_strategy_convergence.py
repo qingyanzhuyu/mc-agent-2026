@@ -417,8 +417,8 @@ class CheckpointLifecycleTests(unittest.TestCase):
                 checkpoint_path=ckpt_path,
             )
             with (
-                patch.object(memo, "load_checkpoint", side_effect=lambda p: events.append(("load", str(p))) or True),
-                patch.object(memo, "save_checkpoint", side_effect=lambda p: events.append(("save", str(p)))),
+                patch.object(memo, "load_checkpoint", side_effect=lambda p, **_: events.append(("load", str(p))) or True),
+                patch.object(memo, "save_checkpoint", side_effect=lambda p, **_: events.append(("save", str(p)))),
             ):
                 res = MainLoop(world, state, ex, planner, config=cfg, log=lambda *_: None).run()
 
@@ -454,8 +454,8 @@ class CheckpointLifecycleTests(unittest.TestCase):
                 checkpoint_path=ckpt_path,
             )
             with (
-                patch.object(memo, "load_checkpoint", side_effect=lambda p: events.append(("load", str(p))) or False),
-                patch.object(memo, "save_checkpoint", side_effect=lambda p: events.append(("save", str(p)))),
+                patch.object(memo, "load_checkpoint", side_effect=lambda p, **_: events.append(("load", str(p))) or False),
+                patch.object(memo, "save_checkpoint", side_effect=lambda p, **_: events.append(("save", str(p)))),
             ):
                 res = MainLoop(world, state, ex, planner, config=cfg, log=lambda *_: None).run()
 
@@ -485,8 +485,8 @@ class CheckpointLifecycleTests(unittest.TestCase):
             checkpoint_path=None,
         )
         with (
-            patch.object(memo, "load_checkpoint", side_effect=lambda p: events.append(("load", str(p))) or True),
-            patch.object(memo, "save_checkpoint", side_effect=lambda p: events.append(("save", str(p)))),
+            patch.object(memo, "load_checkpoint", side_effect=lambda p, **_: events.append(("load", str(p))) or True),
+            patch.object(memo, "save_checkpoint", side_effect=lambda p, **_: events.append(("save", str(p)))),
         ):
             res = MainLoop(world, state, ex, planner, config=cfg, log=lambda *_: None).run()
 

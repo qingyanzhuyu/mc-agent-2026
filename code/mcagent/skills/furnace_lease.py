@@ -19,11 +19,12 @@ from .items import bare
 from .recipes import craft_recipe
 from .sightline import Cell, block_cell
 from .windows import _positive_count, _take, window_amount, window_section, window_view
-from .world_memo import memo_for
+from .world_memo import _parse_cell, memo_for
 
 SMELTING_STATIONS: tuple[str, ...] = ("furnace", "blast_furnace", "smoker")
 STATION_SECONDS_PER_ITEM: dict[str, float] = {"furnace": 10.0, "blast_furnace": 5.0, "smoker": 5.0}
 IRON_LEASE_PICKUP_LEAD_S = 2.0
+_CHECKPOINT_MAX_AGE_S = 2 * 60 * 60
 _IRON_LEASE_PICKUP_RETRY_S = 15.0
 _IRON_LEASE_MAX_PICKUP_FAILURES = 3
 _IRON_WINDOW_RETRY_S = 30.0
@@ -232,6 +233,85 @@ class FurnaceLeaseBook:
             if fuel_item and type(fuel_count) is int and fuel_count >= 1:
                 reservation_book.move_to_container(state, consumer, bare(fuel_item), fuel_count)
         return lease
+
+    def checkpoint_signature(self) -> tuple[tuple, ...]:
+        """Identify persisted batches without treating pickup backoff as progress."""
+        with self._lock:
+            if not self._leases:
+                return ()
+            return tuple(
+                (lease.dimension, lease.pos, lease.station_kind, lease.input_item, lease.expected_output,
+                 lease.count, lease.started_at, lease.consumer, lease.returns_empty_bucket)
+                for lease in self._leases.values()
+            )
+
+    def export_leases(self, wall_now: float | None = None) -> list[dict[str, Any]]:
+        """Snapshot active batches using wall-clock timestamps portable across processes."""
+        with self._lock:
+            if not self._leases:
+                return []
+            wall = time.time() if wall_now is None else wall_now
+            mono = self._clock()
+            return [
+                {
+                    "dimension": lease.dimension,
+                    "pos": list(lease.pos),
+                    "station_kind": lease.station_kind,
+                    "input_item": lease.input_item,
+                    "expected_output": lease.expected_output,
+                    "count": lease.count,
+                    "started_at_wall": wall + (lease.started_at - mono),
+                    "ready_at_wall": wall + (lease.ready_at - mono),
+                    "consumer": lease.consumer,
+                    "returns_empty_bucket": lease.returns_empty_bucket,
+                }
+                for lease in self._leases.values()
+            ]
+
+    def import_leases(self, items: object, wall_now: float | None = None) -> int:
+        """Merge recent batches from a checkpoint, ignoring invalid rows individually."""
+        if not isinstance(items, (list, tuple)) or not items:
+            return 0
+        wall = time.time() if wall_now is None else wall_now
+        mono = self._clock()
+        restored: dict[tuple[str, Cell], FurnaceLease] = {}
+        for row in items:
+            if not isinstance(row, dict):
+                continue
+            cell = _parse_cell(row.get("pos"))
+            if cell is None or not all(-(2**31) <= axis < 2**31 for axis in cell):
+                continue
+            names = (row.get("dimension"), row.get("station_kind"), row.get("input_item"), row.get("expected_output"))
+            if not all(isinstance(name, str) for name in names):
+                continue
+            dim, kind, raw, output = (bare(name).strip() for name in names)
+            if kind not in SMELTING_STATIONS or not (dim and raw and output):
+                continue
+            count = row.get("count")
+            bucket = row.get("returns_empty_bucket", False)
+            consumer = row.get("consumer", "")
+            if type(count) is not int or type(bucket) is not bool or count < int(not bucket):
+                continue
+            if not isinstance(consumer, str):
+                continue
+            start, ready = row.get("started_at_wall"), row.get("ready_at_wall")
+            if type(start) not in (int, float) or type(ready) not in (int, float):
+                continue
+            try:
+                age, remaining = wall - float(start), float(ready) - wall
+            except (TypeError, OverflowError):
+                continue
+            if not (0.0 <= age <= _CHECKPOINT_MAX_AGE_S and -age <= remaining <= _CHECKPOINT_MAX_AGE_S):
+                continue
+            restored[(dim, cell)] = FurnaceLease(
+                pos=cell, dimension=dim, station_kind=kind, input_item=raw, expected_output=output,
+                count=count, started_at=mono - age, ready_at=mono + max(0.0, remaining),
+                consumer=consumer, returns_empty_bucket=bucket,
+            )
+        if restored:
+            with self._lock:
+                self._leases.update(restored)
+        return len(restored)
 
     def _list_leases(self, *, dimension: str | None = None, cutoff: float | None = None) -> list[FurnaceLease]:
         dim = _norm_dim(dimension) if dimension is not None else None
