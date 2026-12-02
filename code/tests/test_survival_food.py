@@ -12,6 +12,7 @@ from mcagent.loop.policy import CampaignPlanner
 from mcagent.runtime import EnvBlocked, Replan
 from mcagent.skills import make
 from mcagent.skills.testing import drive
+from mcagent.skills.survival_food import GatherFood
 from test_sprint1_survival_food import FoodWorld, _animal
 
 
@@ -92,6 +93,62 @@ class TestStaticHunting(unittest.TestCase):
             drive(make("gather_food", {"target_restore": 4, "cook": False}), ex, state)
 
         self.assertEqual([req["entity_id"] for op, req in world.calls if op == "attack"], [1, 2])
+
+
+class TestHuntSafety(unittest.TestCase):
+    def test_nearby_hostile_blocks_hunt_on_dry_ground(self):
+        world = FoodWorld(items={"stone_sword": 1}, on_ground=True,
+                          nearest_hostile={"name": "zombie", "dist": 6.5})
+        _, state = world.session()
+        hunt = GatherFood(hunt=True)
+
+        self.assertFalse(hunt.can_start(state))
+        self.assertIn("敌对生物", GatherFood.blocked(state))
+
+        world.st["nearest_hostile"] = {"name": "zombie", "dist": 8.1}
+        state.set_status(world.status())
+        self.assertTrue(hunt.can_start(state))
+        self.assertEqual(GatherFood.blocked(state), "")
+
+    def test_nearby_hostile_still_allows_cook_only(self):
+        world = FoodWorld(items={"beef": 2, "coal": 1}, blocks={(2, 64, 0): "furnace"},
+                          nearest_hostile={"name": "zombie", "dist": 6.5})
+        ex, state = world.session()
+        cook = GatherFood(hunt=False)
+
+        self.assertEqual(GatherFood.blocked(state), "")
+        self.assertFalse(GatherFood(hunt=True).can_start(state))
+        self.assertTrue(cook.can_start(state))
+        with patch("time.sleep", return_value=None):
+            drive(cook, ex, state)
+        self.assertEqual(state.count("cooked_beef"), 2)
+
+    def test_hostile_during_chase_defers_redispatch_after_it_disappears(self):
+        class AmbushWorld(MovingCowWorld):
+            def move_to(self, *args, **kwargs):
+                receipt = super().move_to(*args, **kwargs)
+                self.st["nearest_hostile"] = {"name": "zombie", "dist": 6.5}
+                return receipt
+
+        world = AmbushWorld()
+        ex, state = world.session()
+        now = 100.0
+        planner = CampaignPlanner(mode="focus", focus_skill="gather_food", focus_args={"cook": False},
+                                  clock=lambda: now)
+        skill = planner.select(state, []).skill
+        with self.assertRaisesRegex(EnvBlocked, "敌怪逼近") as caught:
+            drive(skill, ex, state)
+        self.assertEqual(len(world.hops), 1)
+        self.assertNotIn("attack", ex.acts)
+        planner.record_environment_block(skill, caught.exception, state)
+
+        del world.st["nearest_hostile"]
+        state.set_status(world.status())
+        for now in (100.09, 100.18, 100.27, 109.99):
+            with self.subTest(now=now):
+                self.assertIsNone(planner.select(state, []).skill)
+        now = 115.0
+        self.assertEqual(planner.select(state, []).skill.name, "gather_food")
 
 
 class TestEmergencyForage(unittest.TestCase):

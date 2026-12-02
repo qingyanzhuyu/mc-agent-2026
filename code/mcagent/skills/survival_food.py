@@ -88,6 +88,7 @@ _HUNT_MAX_HOPS = 2
 _HUNT_REACQUIRE_DIST = 3.5
 _HUNT_MELEE_RANGE = 1.6  # 猎物脚底距离上限；眼距另行校验。
 _HUNT_CONTROL_RANGE = 10.0
+_HUNT_UNSAFE_RETRY_S = 12.0
 FOOD_SOURCE_SCAN_RADIUS = 48
 FOOD_SOURCE_STARTUP_WINDOW_S = 3.0
 _FOOD_SOURCE_WAKE_DELAY_S = 5.0
@@ -424,6 +425,9 @@ class GatherFood(Skill):
         if not food_hunt_stance_ready(st):
             card_hit("C-357", "拒绝 gather_food(hunt=True)：未确认干燥落地")
             return False
+        if hostile_near(st):
+            card_hit("C-424", "附近有敌怪，拒绝启动狩猎补粮")
+            return False
         target = self.args["target_restore"]
         if self._current_restore(state) < target:
             return True
@@ -457,6 +461,9 @@ class GatherFood(Skill):
         if not has_cookable and not food_hunt_stance_ready(st):
             card_hit("C-357", "站位未干燥落地且不能仅烹煮或取炉，屏蔽补粮候选")
             return "等待干燥落地再外出补粮"
+        if not has_cookable and hostile_near(st):
+            card_hit("C-424", "附近有敌怪且不能仅烹煮或取炉，屏蔽补粮候选")
+            return "附近 8 格内存在敌对生物，暂缓外出狩猎补粮"
         return ""
 
     def _made_progress(self, state) -> bool:
@@ -636,13 +643,18 @@ class GatherFood(Skill):
             return None, False
         return target, hostile_near(st, entities, feet_pos(st), point3(target["pos"]))
 
-    @staticmethod
-    def _validate_hunt_stance(ex, state, st, previous, epoch):
+    def _validate_hunt_stance(self, ex, state, st, previous, epoch):
         check_preempted(ex, state, epoch)
         if world_stamp(st) != world_stamp(previous) or st.get("alive") is not True or st.get("ready") is not True:
             raise Replan("追击期间世界或生命状态已改变")
         if not dry_combat_stance(st) or hostile_near(st):
-            raise Replan("追击期间站位不安全或有敌怪逼近")
+            reason = "追击期间站位不安全或有敌怪逼近"
+            if not self._made_progress(state):
+                card_hit("C-424", "追击站位不安全且尚无补粮进展，短暂挂起狩猎")
+                raise EnvBlocked(reason, missing_predicate="safe_food_hunt_stance",
+                                 searched_volume="追击站位及周围 8 格",
+                                 wake_on="cooldown", retry_after_s=_HUNT_UNSAFE_RETRY_S)
+            raise Replan(reason)
         if st.get("health", 20) < previous.get("health", 20):
             raise Replan("追击期间受击")
 
