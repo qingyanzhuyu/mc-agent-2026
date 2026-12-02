@@ -75,3 +75,36 @@ runner 对每臂独立恢复同一个 SHA-256 归档、运行 `--mode campaign -
 - 无羊场景 `negative_control_pass` 要求两臂专程猎羊与羊毛返表均为 0；用 `iron_dispatches`、`first_iron_in_inventory_s` 和 `iron_progress` 排查是否侵占铁线。两侧的普通觅食、非羊毛返表不算违反负对照。
 
 冷启动仅继续监测遇羊概率与整体副作用；没有遇羊的轮次不能判 C-023 羊毛成床闭环失败。
+
+## 蜂蜡链：满巢／未满巢配对 + 独立涂蜡轮
+
+**只用于独占的队内 Vanilla Java 1.21.11 副本和专用离线角色。** HTTP API、网关的 Minecraft 后端和 RCON 都必须是数字回环地址；不要用共享挂机服或端口转发。布置会覆盖站点周边地形、清除近区实体与角色进度、冻结晴天日时、关闭自然刷怪。选已加载、无出生点保护、周边无其它蜂巢/资源干扰的平坦站点。
+
+1. 让专用角色在线空闲，不启动策略。分别用下列场景布置两份**独立归档**；每次布置后等角色落地，正常停服保存世界及该角色的 `playerdata` 和 `advancements`。不单独保存区块、不复制在线存档。
+
+   ```bash
+   python3 tools/test-island/rcon_ctl.py scene honey_full --player honey_bot --origin 128,72,128
+   # 存成 $HONEY_ARCHIVE 后，在同几何的副本重新布置：
+   python3 tools/test-island/rcon_ctl.py scene honey_wax_full --player honey_bot --origin 128,72,128
+   # 存成 $WAX_ARCHIVE
+   ```
+
+   两个场景都有平整石质承重、空烟柱、近场沙、空普通熔炉和工作台；起始包有木、煤和食物，没有玻璃、瓶或营火。涂蜡轮额外带剪刀、铜块和斧，未发蜜脾。`honey_unripe` 可用 `--dry scene honey_unripe` 单独预览，但**配对不另存未满归档**：未满臂同样恢复 `$HONEY_ARCHIVE`，只把已核验的蜂巢从 `honey_level=5` 改为 `0`。巢内外均无蜂，不靠活体采蜜填充。
+
+2. 准备队内可信可执行恢复 hook，接收 `<归档绝对路径> <玩家名>`。每次停服并恢复完整归档，启动该 Vanilla 副本和全新空闲的 `tools/local-api-bridge` 后返回；不要登录、改日时、补物资或跑策略。依赖已安装在 `--project` 对应的 UV 环境。`--workspace` 选要测的代码树；验 C-072 须选含其备料/挂起逻辑的版本。
+
+   ```bash
+   export MC_API_BASE=http://127.0.0.1:8787/api/v1
+   # 从本地秘密配置加载 RCON_PASS；RCON_HOST 默认 127.0.0.1。
+   python3 tools/test-island/honey_preflight.py \
+     --workspace "$WORKTREE" --project "$REPO" \
+     --snapshot "$HONEY_ARCHIVE" --wax-snapshot "$WAX_ARCHIVE" \
+     --restore-hook "$RESTORE_WORLD" --player honey_bot --origin 128 72 128 \
+     --seconds 180 --output "$NEW_PAIR_DIR"
+   ```
+
+3. 每轮启动正常 `campaign --strategy rule --goal …` 前核验：归档 SHA-256、角色、日时、蜂巢、承重/烟柱/工位、精确背包和未完成目标。复用已验收的本地会话，不直接调技能，不载入旧 checkpoint。世界与角色标识来自同一封存归档；两臂起点除蜜量必须一致。运行日志再次核验角色起点和配置。起点失配或运行日志不完整，保留 `rejected.json` 和原日志，不生成正式配对报告。观察口径见 [规范 v1.3.21 §3.1–3.4、§3.7、§4.1、§4.4、§4.9](../../docs/99-原始记录/api-spec-v1.3.21.md)。
+
+`report.json` 逐臂列出命中证据：满巢的砂入炉、玻璃产出、空瓶入包、交互前已点燃且中间净空的烟柱、蜜瓶入包与 `safely_harvest_honey`；独立涂蜡轮的剪巢、蜜脾入包、同一铜块涂蜡再脱蜡与 `wax_on`/`wax_off`。未满臂必须被运行中的程序实际观察且跑完预算，蜂巢相关移动、备料、交互请求（包含失败请求）均为零才通过；没观察到是 `not_observed`，不是通过。`goal_misses`、`outcomes`、`environment_blocked_goals`、HTTP 回执及原始 `out.log` 用于定位未达成的阻塞原文；`null` 表示缺少证据。
+
+输出用独立的新目录，不放在挂机的 `main/`、`exp/` 或分段 A/B 目录内。此入口不登记冷启动基线；正常冷启动触达率和回归仍单独跑。

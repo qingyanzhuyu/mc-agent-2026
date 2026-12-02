@@ -40,6 +40,74 @@ LOOPBACK = ("127.0.0.1", "::1")
 OVERWORLD = "execute in minecraft:overworld"
 _WHITE_ADULT = "Age:0,Color:0b,Sheared:0b"
 
+HONEY_SCENES = {"honey_full": 5, "honey_unripe": 0, "honey_wax_full": 5}
+HONEY_DAYTIME = 1000
+HONEY_RULES = {"advance_time": "false", "advance_weather": "false", "spawn_mobs": "false", "block_drops": "true"}
+
+
+def require_honey_player(player: str) -> None:
+    if not re.fullmatch(r"[A-Za-z0-9_]{2,16}", player):
+        raise ValueError("蜂巢夹具需要明确的 Minecraft 玩家名，不允许选择器")
+
+
+def honey_layout(origin):
+    x, y, z = origin
+    if not -60 <= y <= 313:
+        raise ValueError("蜂巢夹具 origin 的 Y 必须在 -60..313")
+    return {
+        "start": (x + 0.5, y, z + 0.5),
+        "nest": (x + 5, y + 3, z),
+        "fire": (x + 5, y, z),
+        "smoke_gap": ((x + 5, y + 1, z), (x + 5, y + 2, z)),
+        "table": (x - 2, y, z),
+        "furnace": (x - 2, y, z - 2),
+        "sand": tuple((x + dx, y, z + 2) for dx in range(3)),
+    }
+
+
+def honey_kit(scene):
+    kit = {"oak_log": 8, "coal": 4, "bread": 8}
+    if scene == "honey_wax_full":
+        kit.update(shears=1, copper_block=1, iron_axe=1)
+    return kit
+
+
+def _xyz(pos):
+    return " ".join(map(str, pos))
+
+
+def honey_nest_command(layout, level):
+    return (f"{OVERWORLD} run setblock {_xyz(layout['nest'])} "
+            f"minecraft:bee_nest[facing=west,honey_level={level}]{{bees:[]}}")
+
+
+def _honey_scene_commands(scene, player, origin, base_reset):
+    require_honey_player(player)
+    x, y, z = origin
+    layout = honey_layout(origin)
+    start = _xyz(layout["start"])
+    return [
+        *(f"gamerule minecraft:{rule} {value}" for rule, value in HONEY_RULES.items()),
+        f"{OVERWORLD} run time set {HONEY_DAYTIME}",
+        f"{OVERWORLD} run weather clear",
+        f"{OVERWORLD} run fill {x-12} {y-4} {z-12} {x+12} {y-1} {z+12} minecraft:stone",
+        f"{OVERWORLD} run fill {x-12} {y} {z-12} {x+12} {y+6} {z+12} minecraft:air",
+        f"{OVERWORLD} positioned {start} run kill @e[type=!minecraft:player,distance=..64]",
+        f"{OVERWORLD} positioned {start} run kill @e[type=minecraft:item,distance=..64]",
+        honey_nest_command(layout, HONEY_SCENES[scene]),
+        f"{OVERWORLD} run setblock {_xyz(layout['table'])} minecraft:crafting_table",
+        f"{OVERWORLD} run setblock {_xyz(layout['furnace'])} minecraft:furnace",
+        *(f"{OVERWORLD} run setblock {_xyz(pos)} minecraft:sand" for pos in layout["sand"]),
+        f"{OVERWORLD} run tp {player} {start} -90 0",
+        f"{OVERWORLD} run spawnpoint {player} {x} {y} {z}",
+        *base_reset,
+        f"xp set {player} 0 points",
+        f"advancement revoke {player} everything",
+        f"effect give {player} minecraft:instant_health 1 10 true",
+        f"effect give {player} minecraft:saturation 1 10 true",
+        *(f"give {player} minecraft:{item} {count}" for item, count in honey_kit(scene).items()),
+    ]
+
 
 class RconError(RuntimeError):
     pass
@@ -226,6 +294,43 @@ def release_wool_archive(command, scene):
         raise RconError(f"未启动首夜时钟：{reply!r}")
 
 
+
+def verify_honey_scene(command, scene, player, origin):
+    """Read-only checks on the actual restored server, not just the setup command list."""
+    require_honey_player(player)
+    layout = honey_layout(origin)
+    nest = _xyz(layout["nest"])
+    furnace = _xyz(layout["furnace"])
+    start = _xyz(layout["start"])
+    x, y, z = origin
+    checks = {
+        "player": f"if entity @a[name={player},distance=..0.05,gamemode=survival] unless entity @a[name=!{player}]",
+        "nest": (f"if block {nest} minecraft:bee_nest[facing=west,honey_level={HONEY_SCENES[scene]}]"
+                 f" unless data block {nest} bees[0] unless entity @e[type=minecraft:bee,distance=..64]"),
+        "furnace": f"if block {furnace} minecraft:furnace[lit=false] unless data block {furnace} Items[0]",
+        "crafting_table": f"if block {_xyz(layout['table'])} minecraft:crafting_table",
+        "nearby_sand": " ".join(f"if block {_xyz(pos)} minecraft:sand" for pos in layout["sand"]),
+        "smoke": " ".join(f"if block {_xyz(pos)} minecraft:air" for pos in (layout["fire"], *layout["smoke_gap"])),
+    }
+    for dz in (-1, 0, 1):
+        checks[f"walkway_z{dz:+}"] = " ".join(
+            f"if block {x+dx} {y+dy} {z+dz} minecraft:{'stone' if dy == -1 else 'air'}"
+            for dx in range(7) for dy in (-1, 0, 1)
+        )
+    replies = {}
+    for rule, value in HONEY_RULES.items():
+        reply = command(f"gamerule minecraft:{rule}").strip()
+        if not reply.endswith(f" is currently set to: {value}"):
+            raise RconError(f"蜂巢夹具 gamerule {rule}: {reply!r}")
+        replies[rule] = reply
+    for name, check in checks.items():
+        reply = command(f"{OVERWORLD} positioned {start} {check} run time query daytime").strip()
+        if reply != f"The time is {HONEY_DAYTIME}":
+            raise RconError(f"蜂巢夹具 {name}/日时: {reply!r}")
+        replies[name] = reply
+    return replies
+
+
 def build_scene_commands(scene: str, player: str, cx: int = 0, cy: int = 70, cz: int = 0, *,
                          stage: bool = False) -> list[str]:
     """生成指定测试场景的 RCON 指令序列（纯函数，便于离线测试审查）。"""
@@ -237,6 +342,8 @@ def build_scene_commands(scene: str, player: str, cx: int = 0, cy: int = 70, cz:
     ]
     if scene in WOOL_SCENES:
         return _wool_scene_commands(scene, player, (cx, cy, cz), base_reset, stage=stage)
+    if scene in HONEY_SCENES:
+        return _honey_scene_commands(scene, player, (cx, cy, cz), base_reset)
     if scene == "empty_day":
         return [
             *base_reset,
@@ -322,7 +429,7 @@ def main(argv: list[str] | None = None) -> int:
     g.add_argument("--keep-inventory", choices=("true", "false"), required=True)
 
     s = sub.add_parser("scene", help="一键布置测试场景")
-    s.add_argument("name", choices=("empty_day", "night_combat", "low_hp_hunger", "stone_tier", *WOOL_SCENES))
+    s.add_argument("name", choices=("empty_day", "night_combat", "low_hp_hunger", "stone_tier", *WOOL_SCENES, *HONEY_SCENES))
     s.add_argument("--player", required=True)
     s.add_argument("--origin", default="0,70,0", help="x,y,z 整数坐标")
     s.add_argument("--exclusive", action="store_true", help="确认独占队内靶场；配对夹具会覆写地形和世界规则")
@@ -341,10 +448,13 @@ def main(argv: list[str] | None = None) -> int:
     args = p.parse_args(sys.argv[1:] if argv is None else argv)
 
     wool_scene = args.cmd == "scene" and args.name in WOOL_SCENES  # card_hit: 无（仅靶场工具，无挂机 bot 改动）
+    honey_scene = args.cmd == "scene" and args.name in HONEY_SCENES  # card_hit: 无（仅靶场工具，无挂机 bot 改动）
     if args.cmd == "scene" and args.stage and not wool_scene:
         p.error("--stage 只适用于首夜夹具")
     if wool_scene and not args.dry and (not args.exclusive or args.host not in LOOPBACK):
         p.error("首夜夹具只允许在独占队内靶场布置，须传 --exclusive 并使用数字回环 RCON")
+    if honey_scene and args.host not in LOOPBACK:
+        p.error("蜂巢夹具仅限 local-target：RCON 必须使用数字回环地址")
 
     if args.cmd == "reset-episode" and args.restore_hook:
         snap_id = time.strftime("snap-%Y%m%d-%H%M%S")
@@ -376,7 +486,7 @@ def main(argv: list[str] | None = None) -> int:
         ]
 
     if args.dry:
-        preview = cmds if wool_scene else cmds[:20]
+        preview = cmds if wool_scene or honey_scene else cmds[:20]
         for c in preview:
             print(f"[dry-rcon] /{c}")
         if len(preview) < len(cmds):
