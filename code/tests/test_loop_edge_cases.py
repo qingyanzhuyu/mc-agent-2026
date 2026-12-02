@@ -359,24 +359,36 @@ class TestMainLoopDisasterRecovery(unittest.TestCase):
             self.assertEqual(data["category"], "bug")
             self.assertEqual(data["code"], "DEATH_LOOP_TRIGGERED")
 
-    def test_disconnected_spatial_actions_return_original_error_without_replay(self):
+    def test_disconnected_actions_return_original_error_and_invalidate_cache_without_replay(self):
         for name, kwargs in (
             ("dig", {"pos": [1, 64, 0]}),
             ("place", {"item": "cobblestone", "pos": [1, 64, 0]}),
             ("move_to", {"pos": [1, 64, 0]}),
+            ("craft", {"item": "stone_axe"}),
+            ("use_item", {"item": "water_bucket", "target": {"pos": [1, 64, 0]}}),
+            ("window_act", {"target": {"pos": [1, 64, 0]}, "ops": []}),
+            ("window_view", {"target": {"pos": [1, 64, 0]}}),
+            ("attack", {"entity_id": 1}),
+            ("control", {"forward": True, "ms": 100}),
+            ("interact", {"pos": [1, 64, 0]}),
+            ("drop", {"item": "cobblestone"}),
+            ("shoot", {"entity_id": 1}),
         ):
             with self.subTest(action=name):
                 client = EdgeCaseMockClient()
                 ex = CountingExecutor(client, State())
                 error = ApiError("not_connected", "Bot disconnected during action")
                 with (
-                    patch.object(client, name, side_effect=[error, {}]) as action,
+                    patch.object(client, name, create=True, side_effect=[error, {}]) as action,
+                    patch.object(client, "invalidate_block_cache", wraps=client.invalidate_block_cache) as invalidate,
                     self.assertRaises(Replan) as raised,
                 ):
                     getattr(ex, name)(**kwargs)
                 self.assertIs(raised.exception.__cause__, error)
                 action.assert_called_once()
                 self.assertEqual(client.ensure_connected_count, 0)
+                invalidate.assert_called_once_with(full=True)
+                self.assertIsNone(ex.active_action)
 
     def test_mainloop_rediscovers_wood_after_action_disconnect(self):
         start, rejoined = [128.5, 64, 0.5], [272.5, 64, 0.5]
@@ -449,6 +461,62 @@ class TestMainLoopDisasterRecovery(unittest.TestCase):
         self.assertEqual(state.count("oak_log"), 1)
         self.assertEqual(result.deaths_recovered, 0)
         self.assertFalse(any(row["event"] == "death_recovered" for row in timeline))
+
+    def test_mainloop_replans_craft_with_fresh_inventory_and_position(self):
+        start, rejoined = (128.5, 64, 0.5), (272.5, 64, 0.5)
+        trace = []
+
+        class DisconnectingCraftClient(EdgeCaseMockClient):
+            def craft(self, item, count, *, stop_on=None):
+                trace.append(("craft", item, tuple(self.st["pos"])))
+                if len(trace) == 1:
+                    # The server consumed the log and produced planks before disconnecting.
+                    self.items = {"oak_planks": 4}
+                    self.status_errors.append(ApiError("not_connected", "Bot is not connected"))
+                    raise ApiError("not_connected", "Bot disconnected during craft")
+                return {}
+
+            def connect(self, timeout=20):
+                trace.append(("connect", ex.active_action))
+                self.st["pos"] = list(rejoined)
+                return super().connect(timeout=timeout)
+
+        class CraftChain(Skill):
+            name = "test_craft_chain"
+            goal = "test:craft_chain"
+
+            def run(self, ex, state):
+                item = "stick" if state.count("oak_planks") else "oak_planks"
+                yield rec("craft", ex.craft(item))
+
+        client = DisconnectingCraftClient(pos=start, items={"oak_log": 1})
+        ex, state = client.session()
+        planner = CampaignPlanner(mode="campaign", min_verified="offline")
+        cfg = LoopConfig(enable_monitor=False, enable_roadside_scan=False, respawn_poll_s=0.01)
+        first, second = CraftChain(), CraftChain()
+        decisions = [
+            PlanDecision(first, "rule", "test"),
+            PlanDecision(second, "rule", "test"),
+            PlanDecision(None, "rule", "test complete", stop_episode=True),
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            obs = SoakObserver(tmp)
+            loop = MainLoop(client, state, ex, planner, config=cfg, observer=obs, log=lambda *_: None)
+            with (
+                patch.object(planner, "select", side_effect=decisions),
+                patch.object(planner, "record_skill_outcome", wraps=planner.record_skill_outcome) as outcome,
+                patch("time.sleep"),
+            ):
+                loop.run()
+            timeline = [json.loads(line) for line in obs.timeline_path.read_text(encoding="utf-8").splitlines()]
+
+        self.assertEqual(trace, [("craft", "oak_planks", start), ("connect", None), ("craft", "stick", rejoined)])
+        self.assertEqual(
+            [(row["outcome"], row["error_code"]) for row in timeline if row["event"] == "skill_end"],
+            [("session_interrupted", "not_connected"), ("completed", "")],
+        )
+        self.assertFalse(first.is_cooling())
+        self.assertEqual([call.kwargs["ok"] for call in outcome.call_args_list], [True])
 
     def test_mainloop_recovers_from_death_interruption_before_status_and_events(self):
         for extra, expected_deaths in (
