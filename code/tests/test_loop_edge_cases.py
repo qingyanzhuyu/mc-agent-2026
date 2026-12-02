@@ -11,11 +11,11 @@
 """
 from __future__ import annotations
 
-import importlib.util
 import io
 import json
 import math
 import os
+import sys
 import tempfile
 import time
 import unittest
@@ -1053,10 +1053,9 @@ class TestRconCtlPureFunctions(unittest.TestCase):
     def setUpClass(cls):
         rcon_script = Path(__file__).resolve().parent.parent.parent / "tools" / "test-island" / "rcon_ctl.py"
         cls.rcon_path = rcon_script
-        spec = importlib.util.spec_from_file_location("rcon_ctl", str(rcon_script))
-        assert spec is not None and spec.loader is not None
-        cls.rcon_mod = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(cls.rcon_mod)
+        with patch.object(sys, "path", [str(rcon_script.parent), *sys.path]):
+            import rcon_ctl
+        cls.rcon_mod = rcon_ctl
 
     def test_build_scene_commands_all_presets(self):
         mod = self.rcon_mod

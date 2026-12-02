@@ -18,6 +18,8 @@ import sys
 import time
 from typing import Iterable
 
+import food_forage_scene as food_forage
+
 RCON_AUTH = 3
 RCON_EXEC = 2
 WOOL_SCENE = "day1_wool_bed"
@@ -340,6 +342,8 @@ def build_scene_commands(scene: str, player: str, cx: int = 0, cy: int = 70, cz:
         f"xp set {player} 0 levels",
         f"gamemode survival {player}",
     ]
+    if scene in food_forage.SCENES:
+        return food_forage.scene_commands(scene, player, (cx, cy, cz), base_reset)
     if scene in WOOL_SCENES:
         return _wool_scene_commands(scene, player, (cx, cy, cz), base_reset, stage=stage)
     if scene in HONEY_SCENES:
@@ -429,7 +433,8 @@ def main(argv: list[str] | None = None) -> int:
     g.add_argument("--keep-inventory", choices=("true", "false"), required=True)
 
     s = sub.add_parser("scene", help="一键布置测试场景")
-    s.add_argument("name", choices=("empty_day", "night_combat", "low_hp_hunger", "stone_tier", *WOOL_SCENES, *HONEY_SCENES))
+    s.add_argument("name", choices=("empty_day", "night_combat", "low_hp_hunger", "stone_tier",
+                                    *WOOL_SCENES, *HONEY_SCENES, *food_forage.SCENES))
     s.add_argument("--player", required=True)
     s.add_argument("--origin", default="0,70,0", help="x,y,z 整数坐标")
     s.add_argument("--exclusive", action="store_true", help="确认独占队内靶场；配对夹具会覆写地形和世界规则")
@@ -449,6 +454,7 @@ def main(argv: list[str] | None = None) -> int:
 
     wool_scene = args.cmd == "scene" and args.name in WOOL_SCENES  # card_hit: 无（仅靶场工具，无挂机 bot 改动）
     honey_scene = args.cmd == "scene" and args.name in HONEY_SCENES  # card_hit: 无（仅靶场工具，无挂机 bot 改动）
+    shortage = args.cmd == "scene" and args.name in food_forage.SCENES  # card_hit: 无（仅靶场工具，无挂机 bot 改动）
     if args.cmd == "scene" and args.stage and not wool_scene:
         p.error("--stage 只适用于首夜夹具")
     if wool_scene and not args.dry and (not args.exclusive or args.host not in LOOPBACK):
@@ -486,10 +492,12 @@ def main(argv: list[str] | None = None) -> int:
         ]
 
     if args.dry:
-        preview = cmds if wool_scene or honey_scene else cmds[:20]
+        preview = cmds if wool_scene or honey_scene or shortage else cmds[:20]
         for c in preview:
             print(f"[dry-rcon] /{c}")
-        if len(preview) < len(cmds):
+        if shortage:
+            print(f"[dry-rcon] calibrate and verify food={food_forage.SCENES[args.name].food}")
+        elif len(preview) < len(cmds):
             print(f"... 共 {len(cmds)} 条分片指令")
         return 0
 
@@ -497,10 +505,18 @@ def main(argv: list[str] | None = None) -> int:
         print("缺少 RCON 密码（--password 或环境变量 RCON_PASS）", file=sys.stderr)
         return 2
 
+    if shortage and args.host not in food_forage.LOCAL_ADDRESSES:
+        p.error("shortage scenes require a numeric loopback RCON endpoint")
     with RconClient(args.host, args.port, args.password) as rcon:
         if wool_scene:
             verify_wool_exclusive(rcon.command, args.player)
+        if shortage:
+            food_forage.require_only_player(rcon.command, args.player)
         _exec_batch(rcon, cmds, dry=False)
+        if shortage:
+            food_forage.calibrate_food(rcon.command, args.player, food_forage.SCENES[args.name].food)
+            food_forage.verify_scene(rcon.command, args.name, args.player, (cx, cy, cz))
+            food_forage.mark_hit(f"布置并核验缺粮场景：{args.name}")
         if wool_scene and args.stage:
             verify_wool_archive(rcon.command, args.name, args.player, (cx, cy, cz))
     return 0

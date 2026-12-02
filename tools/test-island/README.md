@@ -108,3 +108,35 @@ runner 对每臂独立恢复同一个 SHA-256 归档、运行 `--mode campaign -
 `report.json` 逐臂列出命中证据：满巢的砂入炉、玻璃产出、空瓶入包、交互前已点燃且中间净空的烟柱、蜜瓶入包与 `safely_harvest_honey`；独立涂蜡轮的剪巢、蜜脾入包、同一铜块涂蜡再脱蜡与 `wax_on`/`wax_off`。未满臂必须被运行中的程序实际观察且跑完预算，蜂巢相关移动、备料、交互请求（包含失败请求）均为零才通过；没观察到是 `not_observed`，不是通过。`goal_misses`、`outcomes`、`environment_blocked_goals`、HTTP 回执及原始 `out.log` 用于定位未达成的阻塞原文；`null` 表示缺少证据。
 
 输出用独立的新目录，不放在挂机的 `main/`、`exp/` 或分段 A/B 目录内。此入口不登记冷启动基线；正常冷启动触达率和回归仍单独跑。
+
+## 缺粮食物链配对（C-256）
+
+使用独占、可覆写的 Vanilla 1.21.11 靶场。主世界用无结构的虚空超平坦，选出生保护区外的坐标，避免天然食材、未清空的地形和其他玩家干扰。RCON、HTTP 网关及网关的 Minecraft 后端都必须用数字回环地址；不得转发正式端点。布置会清背包、进度与附近实体，覆写地形，固定晴天白昼，停自然刷怪和随机刻；不改运行时 Safety。
+
+| `--scene` | 独立起点（均有石剑） | 观察 |
+|---|---|---|
+| `food_carrot` | 饱食 12，干地、空口粮，仅近场成熟胡萝卜 | `gather_food` → 挖采/拾取 → 入包 → 进食 |
+| `food_kelp` | 同上，仅一格深的带实底海带水槽、可达空炉和 4 煤 | 海带入包 → 装炉 → 后续独立租约回收 → 干海带入包 → 进食 |
+| `food_empty_surface` | 饱食 12，干地实底，无食材 | 不凭空增粮；未派发不算通过 |
+| `food_empty_mine` | 饱食 12，封顶矿道，无食材；站位比地表低 8 格而非极低 Y | `surface_food_access` 明确挡住且没有地下地表觅食调用 |
+| `food_pantry_bread` | 饱食 12，3 小麦和近场工作台 | 原地加工面包并吃到 |
+| `food_pantry_stew` | 饱食 12，红棕蘑菇各一和碗一 | 原地加工蘑菇煲并吃到 |
+| `food_rotten_flesh` | 饱食 8，唯一食物为一份腐肉 | `use_item` 饱食正差；腐肉不计入常备口粮 |
+| `food_leaves`（可选） | 饱食 12，只有一簇常驻橡叶 | 同簇工作量至多 4 格／3 秒；空收后若再次看到同簇才验证 90 秒暂避，随机苹果不影响通过 |
+
+先让靶场专用玩家独自在线且空闲。每个场景从干净世界布置、停服归档一次（包括玩家数据）。布置从满饱食用原版饥饿效果校准目标值并清掉效果，快照前读回验证；`--dry scene` 仅预览，不连服务器。
+
+```bash
+export MC_API_BASE=http://127.0.0.1:8787/api/v1
+SCENE=food_carrot
+python3 tools/test-island/rcon_ctl.py scene "$SCENE" --player forage_bot --origin 128,70,128
+# 停服归档为 $SCENE_ARCHIVE；每个场景用自己的归档。
+python3 tools/test-island/food_forage_pair.py \
+  --scene "$SCENE" --project "$REPO" --base "$BASE_WORKTREE" --card "$CARD_WORKTREE" \
+  --snapshot "$SCENE_ARCHIVE" --restore-hook "$RESTORE_WORLD" \
+  --player forage_bot --origin 128 70 128 --seconds 180 --output "$PAIR_OUTPUT"
+```
+
+可执行恢复 hook 接收 `<归档绝对路径> <玩家名>`；每臂停服，从该归档恢复世界和玩家数据，重启本地服、专用网关并让该玩家在线就绪。不要为任一臂二次发料或载入旧检查点。驱动在每次恢复前后校验归档 SHA-256，通过 RCON 只读核对饱食、背包、时间、地形和附近无生物/掉落物，再核对 campaign 自己最初的状态和背包。两臂用同一正常规则 `campaign`，不传 `--goal`、`--skill`，不占模型额度。测 C-138 时，卡臂用带 C-138 机制的工作区；驱动不向任一臂注入技能。
+
+`$PAIR_OUTPUT/$SCENE/<sha256>/report.json` 和各臂 `prepared.json`、`timeline.jsonl`、`http_tape.jsonl` 独立于冷启动和分段报告。先看起点是否可比，再看两臂 `stages` 及未达理由。采拾回执和就绪租约不是实收入包的替代；胡萝卜及海带均预置足量来源，实测底仓须在同份背包观测中看到至少 8 点本场食物。只对已实际入包、可吃的食物计点，不重复计租约或累加已经吃掉的份量。退出 `0`：卡臂通过；`1`：可比但机制未证实或越过安全门；`2`：无效配对。换 `--output` 复测同档，不覆盖证据。隔离场景不用于外推真实收益或死亡差。回执字段见 [API v1.3.21 §3.1–3.6、§4.2、§4.5、§4.8–4.9](../../docs/99-原始记录/api-spec-v1.3.21.md)。
