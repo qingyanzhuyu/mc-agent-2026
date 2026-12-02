@@ -88,6 +88,7 @@ SESSION_CODES: frozenset[str] = _DEATH_CODES | {"not_connected", "wrong_server"}
 _RELOG_COOLDOWN_S = 35.0
 _RELOG_ESCAPE_FAILURE_S = 15.0
 _RELOG_CHUNK_BACKOFF_S = 180.0
+_RELOG_PHANTOM_BACKOFF_S = 300.0
 _RELOG_SPAWN_BACKOFF_S = 600.0
 _SPAWN_STALL_CONNECT_AFTER_S = 20.0
 _SPAWN_STALL_DEADLINE_S = 35.0
@@ -259,6 +260,7 @@ class MainLoop:
         self._relog_after = -math.inf
         self._relog_teleports_to_spawn = False
         self._relog_chunk_after: dict[tuple[str, int, int], float] = {}
+        self._relog_phantom_after: dict[tuple[str, int, int], float] = {}
         self._relog_escape_chunk: Optional[tuple[str, int, int]] = None
         self._relog_escape_failure: Optional[tuple[float, tuple[str, int, int]]] = None
 
@@ -358,6 +360,9 @@ class MainLoop:
                 return False
             if not self._has_relog_footing(st):
                 return False
+            if trigger.threat == "phantom" and now < self._relog_phantom_after.get(chunk, -math.inf):
+                card_hit("C-426", "同区块幻翼仍在退避期，跳过清怪重连")
+                return False
             # Only called between synchronous Executor actions. /stop also releases held controls.
             self.executor.stop(raise_on_error=True)
         except ApiError as e:
@@ -414,6 +419,12 @@ class MainLoop:
                     teleported_to_spawn = self._relog_teleports_to_spawn = True
                     self._relog_after = ready_at + _RELOG_SPAWN_BACKOFF_S
                     card_hit("C-391", "重连返回出生点，清怪重连全局退避 600 秒")
+                if trigger.threat == "phantom" and (landed_chunk := self._relog_chunk()) is not None:
+                    # An empty scan after reconnect does not mean insomnia has reset.
+                    self._relog_phantom_after = {
+                        key: until for key, until in self._relog_phantom_after.items() if ready_at < until
+                    }
+                    self._relog_phantom_after[landed_chunk] = ready_at + _RELOG_PHANTOM_BACKOFF_S
                 remaining = len(observe_active_relog_hostiles(self.executor, self.state))
                 now = self._clock()
                 self._relog_chunk_after = {key: until for key, until in self._relog_chunk_after.items() if now < until}

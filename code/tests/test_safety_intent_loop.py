@@ -15,6 +15,7 @@ from mcagent.skills.base import _COOLDOWN
 from mcagent.skills.escape import _flee_hostile
 from mcagent.skills.safety_escape import EmergencyEscape
 from mcagent.skills.testing import CountingExecutor, GridWorld, drive
+from mcagent.skills.world_memo import memo_for
 
 
 class _MockEmergencyEscape(Skill):
@@ -611,6 +612,63 @@ class TestMainLoopSafetyIntentAck(unittest.TestCase):
     def tearDown(self) -> None:
         reset_world_memo()
         _COOLDOWN.clear()
+
+    def test_mob_relog_backoff_after_empty_phantom_scan(self) -> None:
+        for first, second, move_chunk, suppressed in (
+            ("phantom", "phantom", False, True),
+            ("phantom", "phantom", True, False),
+            ("phantom", "skeleton", False, False),
+            ("skeleton", "skeleton", False, False),
+        ):
+            with self.subTest(first=first, second=second, move_chunk=move_chunk):
+                clock = _FakeClock()
+                landing = [16.0, 64.0, 0.5]  # 7.5 blocks to spawn, across a chunk boundary.
+
+                class RelogWorld(_LoopMockClient):
+                    def get_entities(self, radius=32, types=None):
+                        mob = self.st.get("nearest_hostile")
+                        return {"entities": [mob] if mob else []}
+
+                    def disconnect(self):
+                        self.calls.append(("disconnect", {}))
+
+                    def ensure_connected(self, *, min_interval_s):
+                        clock.sleep(min_interval_s)
+                        self.st.pop("nearest_hostile", None)
+                        if self.calls.count(("disconnect", {})) == 1:
+                            self.st["pos"] = landing
+
+                client = RelogWorld(pos=(8.5, 64.0, 0.5), items={"oak_log": 1})
+                client.st.update(dimension="overworld", is_day=False)
+                ex, state = client.session()
+                memo_for(state).set_spawn(landing)
+                planner = CampaignPlanner(strategy="rule", registry=_make_registry(), clock=clock)
+                loop = MainLoop(client, state, ex, planner, clock=clock, log=lambda *_: None,
+                                config=LoopConfig(enable_monitor=False, enable_mob_relog=True))
+
+                def attempt(threat):
+                    x, y, z = client.st["pos"]
+                    client.st["nearest_hostile"] = {
+                        "id": 1, "type": "hostile", "name": threat, "dist": 3.0, "pos": [x + 3, y, z],
+                    }
+                    state.set_status(client.status())
+                    loop._mark_relog_escape_failure()
+                    return loop._maybe_relog_clear_hostiles()
+
+                self.assertTrue(attempt(first))
+                ready_at = clock()
+                if move_chunk:
+                    client.st["pos"] = [landing[0] + 16, *landing[1:]]
+                clock.now = ready_at + 53.0  # 84 seconds after the first disconnect.
+                if suppressed:
+                    for age in (53.0, 299.99):
+                        clock.now = ready_at + age
+                        self.assertFalse(attempt(second))
+                        self.assertEqual(client.calls.count(("disconnect", {})), 1)
+                        self.assertEqual(client.calls.count(("stop", {})), 1)
+                    clock.now = ready_at + 300.0
+                self.assertTrue(attempt(second))
+                self.assertEqual(client.calls.count(("disconnect", {})), 2)
 
     def test_mainloop_executes_escape_once_clears_intent_and_resumes_normal_goal(self) -> None:
         executed: list[tuple[str, dict[str, Any]]] = []
