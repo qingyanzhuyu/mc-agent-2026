@@ -6,7 +6,6 @@ import json
 import re
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
-from dataclasses import replace
 from unittest.mock import patch
 
 from mcagent.loop import (
@@ -234,14 +233,13 @@ class HubRecoveryAndWakeupTests(unittest.TestCase):
             mode="campaign",
             strategy="rule",
             min_verified="offline",
-            ledger=tuple(replace(g, max_fails_per_ep=4) if g.id == "smelt_iron" else g for g in GOALS),
             include_stages=GOAL_STAGES,
             clock=clock,
         )
         cp.rules.completed_advancements.update({"minecraft:story/mine_stone", "minecraft:story/upgrade_tools"})
 
-        # 夹具注入有限次数，验证通用的枢纽计数挂起；生产主线只临时退避。
-        for _ in range(4):
+        # 触发 smelt_iron 达到 max_fails_per_ep（4 次）
+        for _ in range(GOAL_MAP["smelt_iron"].max_fails_per_ep):
             cp.rules._last_selected_goal_id = "smelt_iron"
             cp.record_skill_outcome("smelt_iron", ok=False, elapsed_s=15.0)
 
@@ -289,7 +287,7 @@ class HubRecoveryAndWakeupTests(unittest.TestCase):
         self.assertTrue(rp.abandon_goal("smelt_iron"))
         self.assertIn("smelt_iron", rp._hub_suspensions)
         self.assertNotIn("smelt_iron", rp._abandoned_goals)
-        self.assertEqual(rp.ep_goal_fails.get("smelt_iron", 0), 0)
+        self.assertGreaterEqual(rp.ep_goal_fails["smelt_iron"], 4)
 
         # 位移不足 32 格（20 格）且冷却未满 -> 仍挂起
         st_near = _starter_done_state(pos=(20.5, 64.0, 0.5))
@@ -309,7 +307,7 @@ class HubRecoveryAndWakeupTests(unittest.TestCase):
         self.assertIn("smelt_iron", ranked_step_ids)
 
     def test_non_core_hub_wakes_on_escalating_cooldown_and_respects_restart_cap(self) -> None:
-        gid = "find_fortress"
+        gid = "iron_tools"
         clock = _FakeClock(5000.0)
         st = _starter_done_state(pos=(10.0, 64.0, 10.0))
         rp = RulePlanner(
@@ -474,7 +472,6 @@ class SurveyFallbackUpgradeTests(unittest.TestCase):
             mode="campaign",
             strategy="rule",
             min_verified="offline",
-            ledger=tuple(replace(g, max_fails_per_ep=4) if g.id == "smelt_iron" else g for g in GOALS),
             include_stages=GOAL_STAGES,
             clock=clock,
         )
@@ -484,7 +481,7 @@ class SurveyFallbackUpgradeTests(unittest.TestCase):
         from mcagent.planner.objective import Objective
 
         cp.set_objective(Objective(goal_id="smelt_iron", budget_s=210.0, why="test", source="rule", started_at=clock()))
-        for _ in range(4):
+        for _ in range(GOAL_MAP["smelt_iron"].max_fails_per_ep):
             cp.record_skill_outcome("smelt_iron", ok=False, elapsed_s=10.0)
 
         dec_switched = cp.select(st, [])

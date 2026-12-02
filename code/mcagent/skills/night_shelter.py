@@ -1547,7 +1547,7 @@ class NightShelter(Skill):
             ready = self.work_ready(state, info, now)
         else:
             ready = any(
-                not skill.is_cooling(state) and not skill.blocked(state) and skill.can_start(state)
+                not skill.is_cooling() and not skill.blocked(state) and skill.can_start(state)
                 for name, args in shelter_work_candidates(state, info, now=now)
                 if (skill := make(name, args)) is not None
             )

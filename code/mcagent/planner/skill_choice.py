@@ -48,12 +48,12 @@ def _usable(registry: dict, min_verified: str) -> dict[str, type[Skill]]:
     return {n: c for n, c in sorted(registry.items()) if meets_verification(c, min_verified)}
 
 
-def _fixed_goal_cooling(cls: type[Skill], state: "State") -> str:
+def _fixed_goal_cooling(cls: type[Skill]) -> str:
     """固定 goal（不含 `{参数}` 模板）若在失败冷却期，任何参数都无法通过 `resolve_choice`，须直接在菜单标明。"""
     goal_tpl = getattr(cls, "goal", "")
     if not goal_tpl or "{" in goal_tpl:
         return ""
-    rem = _COOLDOWN.get(cls.failure_scope(goal_tpl, state), 0.0) - time.time()
+    rem = _COOLDOWN.get(goal_tpl, 0.0) - time.time()
     if rem > 0:
         return f"目标 {goal_tpl} 刚失败冷却中（剩 {rem:.0f}s）"
     return ""
@@ -62,7 +62,7 @@ def _fixed_goal_cooling(cls: type[Skill], state: "State") -> str:
 def has_ready_skill(state: "State", registry: Optional[dict] = None, min_verified: str = "live") -> bool:
     """当前是否存在至少一个未受阻且未整类冷却的可选技能（避免空菜单白烧 LLM token）。"""
     for cls in _usable(REGISTRY if registry is None else registry, min_verified).values():
-        if not cls.blocked(state) and not _fixed_goal_cooling(cls, state):
+        if not cls.blocked(state) and not _fixed_goal_cooling(cls):
             return True
     return False
 
@@ -71,9 +71,9 @@ def cooling_menu_goals(state: "State", registry: dict[str, type[Skill]], min_ver
     """可用菜单中仅因整类冷却而暂不可选的目标键。"""
     now = time.time()
     return frozenset(
-        key for cls in registry.values()
-        if meets_verification(cls, min_verified) and not cls.blocked(state)
-        and _COOLDOWN.get(key := cls.failure_scope(cls.goal, state), 0.0) > now
+        cls.goal for cls in registry.values()
+        if _COOLDOWN.get(cls.goal, 0.0) > now
+        and meets_verification(cls, min_verified) and not cls.blocked(state)
     )
 
 
@@ -81,7 +81,7 @@ def menu(state: "State", registry: Optional[dict] = None, min_verified: str = "l
     """渲染技能菜单。默认只收真机验证过的技能；联调时可传 `min_verified="offline"`。"""
     ready, held = [], []
     for name, cls in _usable(REGISTRY if registry is None else registry, min_verified).items():
-        reason = cls.blocked(state) or _fixed_goal_cooling(cls, state)
+        reason = cls.blocked(state) or _fixed_goal_cooling(cls)
         if reason:
             held.append(f"- {name}：{reason}")
         else:
@@ -115,9 +115,8 @@ def resolve_choice(obj: Any, state: Optional["State"], registry: Optional[dict],
         if reason:
             return None, [f"{name} 现在不可启动：{reason}"], None
     skill = cls(**bound)
-    cooldown_key = skill.cooldown_key(state)
-    if _COOLDOWN.get(cooldown_key, 0.0) > time.time():
-        return None, [f"{skill.goal} 刚失败过，还在冷却，换一个目标"], cooldown_key
+    if skill.is_cooling():
+        return None, [f"{skill.goal} 刚失败过，还在冷却，换一个目标"], skill._fail_key()
     if state is not None and not skill.can_start(state):
         return None, [f"{name} 在参数 {bound} 下不可启动，换参数或换技能"], None
     return skill, [], None

@@ -116,10 +116,10 @@ class SkillFallbackRetry:
             self.rule_ready_at = min(self.rule_ready_at, meta["rule_ready_at"])
 
 
-def _unblocked_registry(planner: "CampaignPlanner", state: State) -> dict[str, type[Skill]]:
+def _unblocked_registry(planner: "CampaignPlanner") -> dict[str, type[Skill]]:
     return {
         name: cls for name, cls in planner.registry.items()
-        if planner.rules.environment_block(cls.failure_scope(cls.goal, state)) is None
+        if planner.rules.environment_block(cls.goal) is None
     }
 
 
@@ -129,7 +129,7 @@ def _skill_menu_registry(
     from .goals import check_item_expr, normalize_goal_ids
     from .starter_skills import total_cobble, total_logs, total_planks
 
-    registry = _unblocked_registry(planner, state)
+    registry = _unblocked_registry(planner)
     ranked = planner.rules._rank(state) if planner.target_goal else ()
     if not async_fallback and not ranked:
         return registry
@@ -448,14 +448,12 @@ def poll_async_scheduler(orch: "StrategyOrchestrator", state: State, now: float)
         errs: list[str] = list(payload.get("errors") or [])
         if isinstance(choice_obj, dict):
             chosen_skill, v_errs, cooldown_key = skill_choice.resolve_choice(
-                choice_obj, state, _unblocked_registry(p, state), p.min_verified,
+                choice_obj, state, _unblocked_registry(p), p.min_verified,
             )
             errs.extend(v_errs)
             rejected = chosen_skill is None
         # 注册表过滤的是类模板（如 craft:{item}）；采纳前还要检查实参绑定后的目标。
-        if chosen_skill is not None and p.rules.environment_block(
-            type(chosen_skill).failure_scope(chosen_skill.goal, state)
-        ):
+        if chosen_skill is not None and p.rules.environment_block(chosen_skill.goal):
             errs.append(f"{chosen_skill.goal} 环境条件尚未变化")
             chosen_skill = None
             rejected = True
@@ -534,7 +532,7 @@ def select_legacy_skill_llm(planner: "CampaignPlanner", state: State, recent_fai
         used = max(1, used)
     if chosen is not None:
         planner.rules.refresh_environment_blocks(state)
-    if chosen is not None and planner.rules.environment_block(type(chosen).failure_scope(chosen.goal, state)):
+    if chosen is not None and planner.rules.environment_block(chosen.goal):
         errors.append(f"{chosen.goal} 环境条件尚未变化")
         chosen = None
     if chosen is not None and planner.rules.blocks_iron_spend(chosen, state):

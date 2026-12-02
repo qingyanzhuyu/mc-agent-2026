@@ -328,23 +328,19 @@ class StrategyOrchestrator:
             elapsed_s=round(self.current_objective_elapsed(now), 1), detail=detail,
         ))
 
-    def on_skill_outcome(
-        self, skill_name: str, *, ok: bool, elapsed_s: float, count_for_stop_loss: bool = True,
-    ) -> None:
+    def on_skill_outcome(self, skill_name: str, *, ok: bool, elapsed_s: float) -> None:
         self.sync_external_objective()
         if self.current_objective is None:
             return
         gid = self.current_objective.goal_id
         for_objective = skill_name == self._objective_skill_name
         self._objective_skill_name = None
-        if for_objective and count_for_stop_loss:
+        if for_objective:
             if ok:
                 self._objective_skill_elapsed_s = 0.0
             elif elapsed_s > 0.0:
                 self._objective_skill_elapsed_s += float(elapsed_s)
         self._observe_advancement_progress()
-        if not count_for_stop_loss:
-            return
 
         if skill_name in _NON_OBJECTIVE_BUDGET_SKILLS and not for_objective:
             return

@@ -24,7 +24,6 @@ from ..skills.combat_eval import (
     RELOG_ESCAPE_RADIUS, RELOG_HOSTILE_RADIUS, HostileRelog, observe_active_relog_hostiles,
     should_relog_clear_hostiles,
 )
-from ..skills.iron import SmeltIron
 from ..skills.items import bare, is_safe_solid_floor
 from ..skills.mine_return import observe_mine_exit_recovery
 from ..skills.ore_ledger import ores_for_dimension, record_ore_observations
@@ -198,7 +197,7 @@ class MainLoop:
         self._outage_since: Optional[float] = None
         self._refresh_not_ready_streak = 0
         self._pending_session_recovery: Optional[_PendingSessionRecovery] = None
-        self._fast_fail_streak: Optional[tuple[tuple[str, str, str, str], int]] = None
+        self._fast_fail_streak: Optional[tuple[tuple[str, str, str], int]] = None
         self.transient_faults = 0
         # 3 层同位冷却空转脱困状态机（normal -> local_retry -> relocate -> goal_abandoned）
         self._idle_spin_count: int = 0
@@ -437,7 +436,7 @@ class MainLoop:
         if session_interrupted or outcome == "completed" or elapsed_s >= 1.0:
             self._fast_fail_streak = None
         else:
-            key = (skill.name, skill.attempted_scope, outcome, error_code)
+            key = (skill.name, outcome, error_code)
             previous = self._fast_fail_streak
             streak = previous[1] + 1 if previous is not None and previous[0] == key else 1
             self._fast_fail_streak = (key, streak)
@@ -449,10 +448,6 @@ class MainLoop:
         if cooldown_s is not None:
             skill.mark_failed(cooldown_s=cooldown_s)
         return delay
-
-    @staticmethod
-    def _count_for_stop_loss(skill: Skill) -> bool:
-        return not isinstance(skill, SmeltIron) or skill.attempted_scope != skill.goal
 
     def _load_checkpoint_if_configured(self) -> None:
         path = self.config.checkpoint_path
@@ -1434,7 +1429,7 @@ class MainLoop:
                                     if ranked:
                                         target_gid = ranked[0].step_goal.id
                                 abandon_fn = getattr(self.planner, "abandon_goal", None)
-                                abandoned = abandon_fn(target_gid, state=self.state) if (callable(abandon_fn) and target_gid) else False
+                                abandoned = abandon_fn(target_gid) if (callable(abandon_fn) and target_gid) else False
                                 # 本次同位停滞已止损；保留其他技能冷却，让规划器正常切换候选。
                                 self._set_cooldown_stalled(True)
                                 self.log(f"[loop] 同位冷却空转 -> Tier 3 goal_abandoned: target={target_gid} abandoned={abandoned}")
@@ -1634,18 +1629,17 @@ class MainLoop:
                         outcome = "env_blocked" if environment is not None else (
                             "session_interrupted" if spawn_unready else "replan"
                         )
-                        scope = active_skill.attempted_scope
                         streak = 0
                         if environment is not None:
-                            self._path_failures.pop(scope, None)
+                            self._path_failures.pop(active_skill.goal, None)
                             self.planner.record_environment_block(active_skill, environment, self.state)
                         else:
                             skills_replan += 1
                             if code in ("path_not_found", "stalled") and not needs_session_recovery:
-                                streak = self._path_failures.get(scope, 0) + 1
-                                self._path_failures[scope] = streak
+                                streak = self._path_failures.get(active_skill.goal, 0) + 1
+                                self._path_failures[active_skill.goal] = streak
                             elif not spawn_unready:
-                                self._path_failures.pop(scope, None)
+                                self._path_failures.pop(active_skill.goal, None)
                         retry_delay = self._finish_skill_attempt(
                             active_skill, outcome, code, skill_dt, path_streak=streak,
                             ordinary_cooldown=environment is None and not spawn_unready and not (
@@ -1678,7 +1672,6 @@ class MainLoop:
                                 failed_name,
                                 ok=False,
                                 elapsed_s=skill_dt,
-                                count_for_stop_loss=self._count_for_stop_loss(active_skill),
                                 completed_advs=(
                                     set(self.observer.server_advancements)
                                     if self.observer is not None
@@ -1713,7 +1706,7 @@ class MainLoop:
                     finished_skill = active_skill
                     active_skill = None
                     finished_name = finished_skill.name
-                    self._path_failures.pop(finished_skill.attempted_scope, None)
+                    self._path_failures.pop(finished_skill.goal, None)
                     if self.observer is not None and self.observer.tape is not None:
                         self.observer.tape.end_skill_slice()
                     try:
@@ -1790,7 +1783,6 @@ class MainLoop:
                             ok=ok,
                             elapsed_s=skill_dt,
                             completed_advs=completed_advs,
-                            count_for_stop_loss=ok or self._count_for_stop_loss(finished_skill),
                         )
                     target_reached = self._sync_and_check_target_goal()
                     self._maybe_save_checkpoint_on_goal_progress(force=target_reached)

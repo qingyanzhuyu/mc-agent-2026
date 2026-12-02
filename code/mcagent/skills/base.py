@@ -182,25 +182,11 @@ class Skill:
             flow.close()
 
     # ---- 失败冷却（循环用它避免反复撞同一堵墙）
-    @classmethod
-    def failure_scope(cls, goal: str, state: "State") -> str:
-        """Scope of an attempt selected against the current state."""
-        return goal
-
-    @property
-    def attempted_scope(self) -> str:
-        """Scope the attempt actually reached, even if it changed the state."""
+    def _fail_key(self) -> str:
         return self.goal
 
-    def _fail_key(self) -> str:
-        return self.attempted_scope
-
-    def cooldown_key(self, state: Optional["State"] = None) -> str:
-        key = self._fail_key()
-        return key if state is None else self.failure_scope(key, state)
-
-    def is_cooling(self, state: Optional["State"] = None) -> bool:
-        until = _COOLDOWN.get(self.cooldown_key(state), 0.0)
+    def is_cooling(self) -> bool:
+        until = _COOLDOWN.get(self._fail_key(), 0.0)
         return time.time() < until
 
     def mark_failed(self, *, cooldown_s: Optional[float] = None) -> None:

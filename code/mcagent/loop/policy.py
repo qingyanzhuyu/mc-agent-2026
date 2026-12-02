@@ -57,7 +57,6 @@ from ..skills.world_memo import ALL_LOG_BLOCKS, format_memo_summary, memo_for
 from . import subgoals as subgoals_mod
 from .context import DecisionContext, ObjectiveRecord, count_pending_landmark_goals, is_daytime
 from .goals import (
-    CORE_MAINLINE_GOALS,
     DEFAULT_CAMPAIGN_STAGES, GOALS, GOAL_MAP, HUB_DOWNSTREAM_THRESHOLD, OFFICIAL_CAMPAIGN_STAGES,
     IRON_OR_BETTER_PICKS,
     STONE_OR_BETTER_PICKS, GoalPlanStep, GoalSpec,
@@ -102,12 +101,6 @@ DEFAULT_HUB_WAKE_MOVE_DIST: float = 32.0
 DEFAULT_HUB_MAX_RESTARTS: int = 8
 _CORE_HUB_GOALS = frozenset({"prep_wood", "mine_stone", "upgrade_tools", "smelt_iron"})
 _CORE_HUB_COOLDOWN_S = 60.0
-# Former thresholds; used only to mark when C-148 avoids a stop that would have fired.
-_C148_OLD_FAILURE_LIMITS = {
-    "smelt_iron": 4, "iron_tools": 3, "mine_diamond": 4, "prep_diamond_pickaxe": 3,
-    "form_obsidian": 3, "enter_the_nether": 2,
-}
-_C148_OLD_HARD_BUDGETS = {"mine_diamond": 420.0, "form_obsidian": 240.0, "enter_the_nether": 120.0}
 DEFAULT_RECON_INTERVAL_S: float = 900.0
 DEFAULT_RECON_INITIAL_DELAY_S: float = 300.0
 _WOOD_STOCK_RETRY_S = 90.0
@@ -614,7 +607,6 @@ class _HubSuspension:
     cooldown_s: float
     restart_count: int = 0
     reason: str = ""
-    prospecting_iron: bool = False
 
     def should_wake(self, state: State, *, now: float, move_dist: float = DEFAULT_HUB_WAKE_MOVE_DIST) -> Optional[str]:
         if self.cooldown_s >= 0.0 and (now - self.suspended_at) >= self.cooldown_s:
@@ -749,7 +741,7 @@ class RulePlanner:
         self.hub_wake_dist: float = max(1.0, float(hub_wake_dist))
         self.hub_max_restarts: int = max(0, int(hub_max_restarts))
         self.hub_goal_ids = compute_hub_goal_ids(self.ledger, min_downstream=hub_min_downstream).union(
-            CORE_MAINLINE_GOALS & self.ledger_map.keys()
+            _CORE_HUB_GOALS & self.ledger_map.keys()
         )
         self._hub_suspensions: dict[str, _HubSuspension] = {}
         self._on_goal_unavailable: Optional[Callable[[str], None]] = None
@@ -766,7 +758,7 @@ class RulePlanner:
         self._last_recon_at: Optional[float] = None
 
     def is_hub_goal(self, goal_id: Optional[str]) -> bool:
-        """主线固定保护；其他枢纽按台账 DAG 下游闭包识别。"""
+        """基础枢纽固定保护；其他枢纽按台账 DAG 下游闭包识别。"""
         return bool(goal_id and goal_id in self.hub_goal_ids)
 
     def _extract_pos(self, state: Optional[State]) -> tuple[str, float, float]:
@@ -789,7 +781,7 @@ class RulePlanner:
         scale = min(3.0, 1.0 + (2.0 / 3.0) * max(0, int(restart_count)))
         return round(self.hub_cooldown_s * scale, 1)
 
-    def _goal_cooldown_keys(self, goal_id: str, state: State) -> Iterator[str]:
+    def _goal_cooldown_keys(self, goal_id: str) -> Iterator[str]:
         spec = self.ledger_map.get(goal_id)
         if spec is None:
             return
@@ -799,30 +791,26 @@ class RulePlanner:
                 continue
             bound, errs = bind_args(cls, sargs or {})
             if not errs:
-                yield cls.failure_scope(cls.goal.format(**bound), state)
+                yield cls.goal.format(**bound)
 
-    def _clear_single_goal_cooldown(self, goal_id: str, state: State) -> None:
-        for key in self._goal_cooldown_keys(goal_id, state):
+    def _clear_single_goal_cooldown(self, goal_id: str) -> None:
+        for key in self._goal_cooldown_keys(goal_id):
             skill_base._COOLDOWN.pop(key, None)
 
     def suspend_hub_goal(self, goal_id: str, *, state: Optional[State] = None, reason: str = "") -> bool:
-        """挂起枢纽；只有主线之外的枢纽可耗尽累计重启额度。"""
+        """挂起枢纽；只有非基础枢纽可耗尽累计重启额度并转为本轮放弃。"""
         if not goal_id or goal_id not in self.ledger_map or not self.is_hub_goal(goal_id):
             return False
         if self._on_goal_unavailable is not None:
             self._on_goal_unavailable(goal_id)
         spec = self.ledger_map[goal_id]
         core = goal_id in _CORE_HUB_GOALS
-        mainline = goal_id in CORE_MAINLINE_GOALS
         if goal_id in self._hub_suspensions:
             if self._last_selected_goal_id == goal_id:
                 self._last_selected_goal_id = None
             return True
         restarts = self._hub_restart_counts.get(goal_id, 0)
-        restart_cap = 0 < self.hub_max_restarts <= restarts
-        if restart_cap and mainline and not core:
-            card_hit("C-148", f"{goal_id} 达到枢纽重启上限，仍只临时挂起")
-        if restart_cap and not mainline:
+        if not core and self.hub_max_restarts > 0 and restarts >= self.hub_max_restarts:
             self._abandoned_goals.add(goal_id)
             if spec.max_fails_per_ep > 0:
                 self.ep_goal_fails[goal_id] = max(self.ep_goal_fails.get(goal_id, 0), spec.max_fails_per_ep)
@@ -839,9 +827,8 @@ class RulePlanner:
             cooldown_s=min(self.hub_cooldown_s, _CORE_HUB_COOLDOWN_S) if core else self._next_hub_cooldown(restarts),
             restart_count=restarts,
             reason=reason,
-            prospecting_iron=goal_id == "smelt_iron" and (state is None or not SmeltIron.has_furnace_work(state)),
         )
-        if not mainline:
+        if not core:
             self._abandoned_goals.add(goal_id)
         if spec.max_fails_per_ep > 0:
             self.ep_goal_fails[goal_id] = max(self.ep_goal_fails.get(goal_id, 0), spec.max_fails_per_ep)
@@ -849,19 +836,14 @@ class RulePlanner:
             self._last_selected_goal_id = None
         return True
 
-    def _wake_hub(
-        self, goal_id: str, suspension: _HubSuspension, state: State, *, reset_elapsed: bool = True,
-    ) -> None:
+    def _wake_hub(self, goal_id: str, suspension: _HubSuspension, *, reset_elapsed: bool = True) -> None:
         del self._hub_suspensions[goal_id]
         self._abandoned_goals.discard(goal_id)
         self.ep_goal_fails[goal_id] = 0
         if reset_elapsed and goal_id in self.ep_goal_elapsed:
             self.ep_goal_elapsed[goal_id] = 0.0
         self._hub_restart_counts[goal_id] = suspension.restart_count + 1
-        # A phase switch is not evidence that either iron failure has cleared.
-        phase_changed = goal_id == "smelt_iron" and suspension.prospecting_iron == SmeltIron.has_furnace_work(state)
-        if not phase_changed:
-            self._clear_single_goal_cooldown(goal_id, state)
+        self._clear_single_goal_cooldown(goal_id)
 
     def record_environment_block(self, skill: Skill, error: EnvBlocked, state: State) -> None:
         self._extract_pos(state)
@@ -884,7 +866,7 @@ class RulePlanner:
                 if item != "stick":
                     record(cls.goal.format(item=item))
         else:
-            record(skill.attempted_scope)
+            record(skill.goal)
         if skill.name == "gather_wood" and error.missing_predicate == "mine_exit_route":
             if (site := _WoodStockSite.observe(state)) is not None:
                 self._wood_mine_block = site
@@ -904,11 +886,8 @@ class RulePlanner:
         now = self._clock()
         woken_hubs: list[str] = []
         for gid, susp in list(self._hub_suspensions.items()):
-            furnace_work = susp.prospecting_iron and (SmeltIron.has_iron_input(state) or has_ready_iron_lease(state))
-            if furnace_work or susp.should_wake(state, now=now, move_dist=self.hub_wake_dist) is not None:
-                if furnace_work:
-                    card_hit("C-148", "已有粗铁或可回收租约，提前解除探矿挂起")
-                self._wake_hub(gid, susp, state)
+            if susp.should_wake(state, now=now, move_dist=self.hub_wake_dist) is not None:
+                self._wake_hub(gid, susp)
                 woken_hubs.append(gid)
 
         woken_set = set(woken_hubs)
@@ -1004,15 +983,15 @@ class RulePlanner:
             if reset_elapsed and gid in self.ep_goal_elapsed:
                 trial.ep_goal_elapsed = dict(self.ep_goal_elapsed)
                 trial.ep_goal_elapsed.pop(gid)
-            trial._recovery_cooldown_keys = frozenset(self._goal_cooldown_keys(gid, state))
+            trial._recovery_cooldown_keys = frozenset(self._goal_cooldown_keys(gid))
             if trial.first_expandable_step(state, exclude_goals=exclude_goals, required_goal=gid) is None:
                 continue
             if suspension is not None:
-                self._wake_hub(gid, suspension, state, reset_elapsed=reset_elapsed)
+                self._wake_hub(gid, suspension, reset_elapsed=reset_elapsed)
             else:
                 self._abandoned_goals.discard(gid)
                 self.ep_goal_fails.pop(gid, None)
-                self._clear_single_goal_cooldown(gid, state)
+                self._clear_single_goal_cooldown(gid)
             return gid
         return None
 
@@ -1035,7 +1014,7 @@ class RulePlanner:
                 return
             bound, errs = bind_args(cls, args or {})
             if not errs:
-                keys.add(cls.failure_scope(cls.goal.format(**bound), state))
+                keys.add(cls.goal.format(**bound))
 
         if goal_id and goal_id in self.ledger_map:
             g = self.ledger_map[goal_id]
@@ -1169,7 +1148,7 @@ class RulePlanner:
         if cls is None:
             return None
         bound, errors = bind_args(cls, args)
-        return None if errors else self.environment_block(cls.failure_scope(cls.goal.format(**bound), state))
+        return None if errors else self.environment_block(cls.goal.format(**bound))
 
     def blocked_targets(self, state: State, target_goals: Any, *, refresh: bool = True) -> dict[str, EnvBlocked]:
         if refresh:
@@ -1210,8 +1189,6 @@ class RulePlanner:
             return False
         if self._rank(state):
             return False
-        if self._hub_suspensions.keys() & CORE_MAINLINE_GOALS and self._rank(state, ignore_mainline_suspensions=True):
-            return False
         return not self.blocked_targets(state, self.target_goal, refresh=False)
 
     def _needs_first_iron_pick(self, state: State) -> bool:
@@ -1251,7 +1228,7 @@ class RulePlanner:
         if cls is None or not skill_choice.meets_verification(cls, self.min_verified) or cls.blocked(state):
             return None
         inst = cls(**(args or {}))
-        if (self.environment_block(cls.failure_scope(inst.goal, state)) or inst.is_cooling(state) or not inst.can_start(state)
+        if (self.environment_block(inst.goal) or inst.is_cooling() or not inst.can_start(state)
                 or self.blocks_iron_spend(inst, state) or not self._materials_ready(inst, state)):
             return None
         if isinstance(inst, NightShelter):
@@ -1277,7 +1254,7 @@ class RulePlanner:
         if arg_errs:
             return None, f"技能 {name} 参数非法（{' | '.join(arg_errs)}）", None
         inst = cls(**bound)
-        env_blk = self.environment_block(cls.failure_scope(inst.goal, state))
+        env_blk = self.environment_block(inst.goal)
         if env_blk is not None:
             return None, f"技能目标 {inst.goal} 被环境挂起（{env_blk}）", None
         if not inst.can_start(state):
@@ -1286,9 +1263,8 @@ class RulePlanner:
             return None, IRON_RESERVE_REASON, None
         if not self._materials_ready(inst, state):
             return None, f"技能 {name} 的物资被预留、数量不足或库存待刷新", None
-        cooldown_key = inst.cooldown_key(state)
-        if cooldown_key not in self._recovery_cooldown_keys:
-            remaining = skill_base._COOLDOWN.get(cooldown_key, 0.0) - time.time()
+        if inst.goal not in self._recovery_cooldown_keys:
+            remaining = skill_base._COOLDOWN.get(inst._fail_key(), 0.0) - time.time()
             if remaining > 0.0:
                 return None, f"技能 {name}（{inst.goal}）处于失败冷却期", remaining
         if isinstance(inst, NightShelter):
@@ -1992,20 +1968,17 @@ class RulePlanner:
                 return step
         return None
 
-    def _rank(self, state: State, *, ignore_mainline_suspensions: bool = False):
+    def _rank(self, state: State):
         self._extract_pos(state)
         active_goals = self.active_goals
         if self._gate_campaign_tiers and not self.target_goal:
             excluded = campaign_tier_exclusions(state, self.ledger_map, self.completed_advancements)
             if excluded:
                 active_goals = tuple(g for g in active_goals if g.id not in excluded)
-        held_hubs = set(self._hub_suspensions)
-        if ignore_mainline_suspensions:
-            held_hubs.difference_update(CORE_MAINLINE_GOALS)
         suspended = (
             {g.id for g in active_goals if self._environment_blocks and self._block_for_goal(g, state)}
-            | self._abandoned_goals
-            | held_hubs
+            | set(self._abandoned_goals)
+            | set(self._hub_suspensions)
         )
         return rank_actionable_goals(
             state,
@@ -2044,16 +2017,11 @@ class RulePlanner:
         ok: bool,
         elapsed_s: float = 0.0,
         completed_advs: Collection[str] = (),
-        count_for_stop_loss: bool = True,
     ) -> Optional[str]:
         """同步服务端已达成进度，并将本轮技能耗时与失败次数记入对应目标以支持单轮止损。"""
         if completed_advs:
             self.completed_advancements.update(completed_advs)
         self._finish_wood_stock_attempt(skill_name, ok=ok)
-        if not count_for_stop_loss:
-            card_hit("C-148", "探矿中断不计入目标整局停损")
-            self._last_selected_goal_id = None
-            return None
 
         gid = self._last_selected_goal_id
         matched_goal = self.ledger_map.get(gid) if gid else None
@@ -2074,18 +2042,11 @@ class RulePlanner:
                     break
 
         if gid is not None:
-            spec = self.ledger_map.get(gid)
             if elapsed_s > 0.0:
-                previous_elapsed = self.ep_goal_elapsed.get(gid, 0.0)
-                total_elapsed = previous_elapsed + float(elapsed_s)
-                self.ep_goal_elapsed[gid] = total_elapsed
-                budget = _C148_OLD_HARD_BUDGETS.get(gid)
-                if budget is not None and previous_elapsed < budget <= total_elapsed and spec and not spec.stop_loss:
-                    card_hit("C-148", f"{gid} 达到旧时间上限，保留主线重试")
+                self.ep_goal_elapsed[gid] = self.ep_goal_elapsed.get(gid, 0.0) + float(elapsed_s)
             if not ok:
                 self.ep_goal_fails[gid] = self.ep_goal_fails.get(gid, 0) + 1
-                if self.ep_goal_fails[gid] == _C148_OLD_FAILURE_LIMITS.get(gid) and spec and not spec.max_fails_per_ep:
-                    card_hit("C-148", f"{gid} 达到旧失败上限，保留主线重试")
+                spec = self.ledger_map.get(gid)
                 if (
                     spec is not None
                     and self.is_hub_goal(gid)
@@ -2400,12 +2361,11 @@ class RulePlanner:
                         self._env_recovery_counts[cell] = self._env_recovery_counts.get(cell, 0) + 1
                         return PlanDecision(scout, "rule", "聚焦目标因环境挂起，外迁重新观察", environment_recovery=True)
                 return PlanDecision(None, "idle", "等待聚焦目标的环境条件变化")
-            exhausted = self.targets_exhausted(state)
             return PlanDecision(
                 None,
                 "idle",
-                f"目标 {self.target_goal} 已达成或本轮已止损" if exhausted else f"等待聚焦目标 {self.target_goal} 恢复",
-                stop_episode=exhausted,
+                f"目标 {self.target_goal} 已达成或本轮已止损",
+                stop_episode=self.targets_exhausted(state),
             )
 
         # 常规战役模式：已激活台账目标全部达成后维持基础物资安全库存并持续探索
@@ -2634,10 +2594,7 @@ class CampaignPlanner:
     def blocked_targets(self, state: State, target_goals: Any, *, refresh: bool = True) -> dict[str, EnvBlocked]:
         return self.rules.blocked_targets(state, target_goals, refresh=refresh)
 
-    def record_skill_outcome(
-        self, skill_name: str, *, ok: bool, elapsed_s: float = 0.0,
-        completed_advs: Collection[str] = (), count_for_stop_loss: bool = True,
-    ) -> None:
+    def record_skill_outcome(self, skill_name: str, *, ok: bool, elapsed_s: float = 0.0, completed_advs: Collection[str] = ()) -> None:
         self.release_skill_materials()
         if (wood := self._pre_mine_wood) is not None and skill_name == wood.name:
             self._pre_mine_wood = None
@@ -2650,14 +2607,9 @@ class CampaignPlanner:
             return  # 行前补给不消耗采矿目标的失败次数或技能时间。
         if self._last_selected_goal_id and self.rules._last_selected_goal_id is None:
             self.rules._last_selected_goal_id = self._last_selected_goal_id
-        self.rules.record_skill_outcome(
-            skill_name, ok=ok, elapsed_s=elapsed_s, completed_advs=completed_advs,
-            count_for_stop_loss=count_for_stop_loss,
-        )
+        self.rules.record_skill_outcome(skill_name, ok=ok, elapsed_s=elapsed_s, completed_advs=completed_advs)
         if self.strategy != "legacy":
-            self._strategy.on_skill_outcome(
-                skill_name, ok=ok, elapsed_s=elapsed_s, count_for_stop_loss=count_for_stop_loss,
-            )
+            self._strategy.on_skill_outcome(skill_name, ok=ok, elapsed_s=elapsed_s)
         self._last_selected_goal_id = None
 
     def _select_legacy_skill_llm(self, state: State, recent_failures: list[str]) -> PlanDecision:
@@ -2678,11 +2630,11 @@ class CampaignPlanner:
         if cls is not None and not skill_choice.meets_verification(cls, self.min_verified):
             return PlanDecision(None, "idle", f"focus 技能 {self.focus_skill} 需要 verified={self.min_verified}，当前为 {cls.verified}")
         skill = make(self.focus_skill, self.focus_args, registry=self.registry)
-        if (environment := self.rules.environment_block(type(skill).failure_scope(skill.goal, state))) is not None:
+        if (environment := self.rules.environment_block(skill.goal)) is not None:
             return PlanDecision(None, "idle", f"focus 技能环境挂起: {environment}")
         if reason := type(skill).blocked(state):
             return PlanDecision(None, "idle", f"focus 技能前置未满足: {reason}")
-        if skill.is_cooling(state):
+        if skill.is_cooling():
             return PlanDecision(
                 None, "idle", f"focus 目标 {skill.goal} 冷却中",
                 cooldown_blocked=True, blocked_goal_id=self.target_goal,
@@ -2695,8 +2647,6 @@ class CampaignPlanner:
 
     def _pre_mine_surface_status(self, state: State, skill: Skill) -> Optional[Mapping[str, Any]]:
         if self.mode != "campaign" or self.target_goal or skill.args.get("collect_only"):
-            return None
-        if isinstance(skill, SmeltIron) and skill.has_furnace_work(state):
             return None
         if is_daytime(state) is not True:
             return None

@@ -717,12 +717,11 @@ class Sprint15CoreFixesAndShelterTests(unittest.TestCase):
 
         # 下界/末地止损收紧与热备保护验证
         self.assertEqual(validate_ledger(GOALS), [])
-        self.assertEqual(GOAL_MAP["enter_the_nether"].budget_s, 240.0)
-        self.assertFalse(GOAL_MAP["enter_the_nether"].stop_loss)
+        self.assertEqual(GOAL_MAP["enter_the_nether"].budget_s, 120.0)
         self.assertEqual(GOAL_MAP["find_fortress"].budget_s, 180.0)
         self.assertEqual(GOAL_MAP["enter_the_end"].budget_s, 240.0)
         self.assertEqual(GOAL_MAP["find_end_city"].budget_s, 270.0)
-        for gid in NETHER_END_HIGH_RISK_GOALS - {"enter_the_nether"}:
+        for gid in NETHER_END_HIGH_RISK_GOALS:
             self.assertTrue(GOAL_MAP[gid].stop_loss)
             self.assertLessEqual(GOAL_MAP[gid].max_fails_per_ep, 2)
 

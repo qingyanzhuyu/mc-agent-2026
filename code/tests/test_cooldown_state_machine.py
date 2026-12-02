@@ -131,8 +131,8 @@ class _TwoGoalSwitchPlanner(CampaignPlanner):
         self._goal_b = goal_b
         self.rules.active_goals = (goal_a,)
 
-    def abandon_goal(self, goal_id: str | None, *, state: State | None = None) -> bool:
-        ok = super().abandon_goal(goal_id, state=state)
+    def abandon_goal(self, goal_id: str | None) -> bool:
+        ok = super().abandon_goal(goal_id)
         if ok and goal_id == self._goal_a.id:
             self.rules.active_goals = (self._goal_a, self._goal_b)
         return ok
