@@ -20,6 +20,7 @@ from .items import bare
 from .observations import completed_advancements as completed
 from .sightline import eye_pos
 
+MIN_COMBAT_HEALTH = 14
 KILL_MOB = "minecraft:adventure/kill_a_mob"
 DEFLECT = "minecraft:story/deflect_arrow"
 SHOOT_ARROW = "minecraft:adventure/shoot_arrow"
@@ -66,7 +67,7 @@ class Encounter:
     open_field: bool = False
 
 
-def gate_reason(state, status, *, min_health: float = 14):
+def gate_reason(state, status, *, min_health: float = MIN_COMBAT_HEALTH):
     if status.get("ready") is not True or not status.get("dimension") or status.get("alive") is not True:
         return "缺少就绪且存活的战斗状态"
     if state.in_safe_mode or status.get("on_ground") is not True or any(
@@ -82,7 +83,7 @@ def gate_reason(state, status, *, min_health: float = 14):
 
 def _safe_status(ex, state, previous=None, *, stay=False, allow_minor_hurt=False, check_start_support=False):
     status = state.refresh_status(ex.client, max_age_s=0)
-    reason = gate_reason(state, status, min_health=10 if allow_minor_hurt else 14)
+    reason = gate_reason(state, status, min_health=10 if allow_minor_hurt else MIN_COMBAT_HEALTH)
     if reason:
         raise Replan(reason)
     if check_start_support:
@@ -145,7 +146,7 @@ def has_open_field_kit(state) -> bool:
     has_shield = state.count("shield") >= 1 or offhand_name == "shield"
     has_armor = has_equipped_armor(state) or any(state.count(a) >= 1 for a in _IRON_PLUS_ARMOR)
     hp = state.snapshot().get("health")
-    hp_ok = type(hp) in (int, float) and math.isfinite(hp) and hp >= 14
+    hp_ok = type(hp) in (int, float) and math.isfinite(hp) and hp >= MIN_COMBAT_HEALTH
     return bool(has_sword and (has_shield or has_armor) and hp_ok)
 
 

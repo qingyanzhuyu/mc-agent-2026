@@ -16,6 +16,7 @@ import time
 from typing import TYPE_CHECKING, Any, Callable, Collection, Mapping, Optional, Sequence
 
 from ..runtime import State
+from ..skills.combat_scene import MIN_COMBAT_HEALTH
 from ..skills.items import STONE_OR_BETTER_PICKS, best_pickaxe
 from ..skills.world_memo import memo_for
 from .llm import LLMClient, LLMError
@@ -210,6 +211,17 @@ def _format_hub_suspension_info(goal: "GoalSpec", susp: Any) -> SuspendedGoalInf
     )
 
 
+def _objective_suspension(goal: "GoalSpec", state: State) -> Optional[SuspendedGoalInfo]:
+    from ..loop.objective_opportunities import objective_opportunity_reason
+
+    reason = objective_opportunity_reason(goal, state.st)
+    if not reason:
+        return None
+    return SuspendedGoalInfo(
+        goal.id, goal.title, goal.score, f"health>={MIN_COMBAT_HEALTH:g}", "生命不足", reason,
+    )
+
+
 def _chain_resource_priors(
     chain: Sequence["GoalSpec"], state: State, memo: WorldResourceMemo,
 ) -> tuple[dict[str, None], bool]:
@@ -333,6 +345,9 @@ def collect_objective_candidates(
             or goals_mod.is_goal_stopped_out(node, ep_goal_fails, ep_goal_elapsed)
             for node in chain[:-1]
         ):
+            continue
+        if (info := _objective_suspension(g, state)) is not None:
+            suspended.append(info)
             continue
 
         probe = _make_probe_planner(
@@ -486,6 +501,8 @@ def resolve_objective(
         unmet, _ = _chain_resource_priors(chain, state, memo)
         if unmet:
             return None, [f"目标 {goal_id} 依赖尚未探明的地标 {list(unmet)}，请先通过岛体检或探索发现后再选"]
+    if (info := _objective_suspension(goal, state)) is not None:
+        return None, [f"目标 {goal_id} 当前被挂起：{info.message}（唤醒条件={info.wake_on}）"]
 
     probe = _make_probe_planner(goal_id, **common_kw)
     probe.refresh_environment_blocks(state)
