@@ -225,6 +225,24 @@ class WorldMemoIngestAndQueryTests(unittest.TestCase):
         stations = self.memo.query("station")
         self.assertEqual({e.block for e in stations}, {"crafting_table", "cyan_bed"})
 
+    def test_ingest_only_full_hives_when_honey_level_is_known(self):
+        for name in ("minecraft:bee_nest", "beehive"):
+            for level in ("0", "1", "2", "3", "4", "5", 5):
+                with self.subTest(name=name, level=level):
+                    memo = WorldResourceMemo(clock=lambda: self.now[0])
+                    memo.ingest_find_blocks({"blocks": [
+                        {"name": name, "pos": [5, 65, 6], "properties": {"honey_level": level}},
+                    ]})
+                    self.assertEqual(memo.has_landmark("bee_nest"), str(level) == "5")
+
+    def test_ingest_hives_without_honey_level_remain_landmarks(self):
+        self.memo.ingest_find_blocks({"blocks": [
+            {"name": "bee_nest", "pos": [0, 65, 0]},
+            {"name": "beehive", "pos": [9, 65, 0], "properties": {"facing": "north"}},
+        ]})
+        self.memo.ingest_find_blocks({"blocks": {"bee_nest": {"nearest": [18, 65, 0]}}})
+        self.assertEqual(self.memo.landmarks("bee_nest"), [(0, 65, 0), (9, 65, 0), (18, 65, 0)])
+
     def test_dist_zero_and_missing_dist_fallback_to_origin(self):
         resp = {
             "blocks": [

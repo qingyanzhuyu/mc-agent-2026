@@ -92,6 +92,7 @@ _SPAWN_STALL_CONNECT_AFTER_S = 20.0
 _SPAWN_STALL_DEADLINE_S = 35.0
 _CHUNK_LOADING_CODES = frozenset({"not_loaded", "not_ready", "not_connected"})
 _RADAR_CELL_SIZE = 32
+_RADAR_Y_OFFSET = _RADAR_CELL_SIZE // 2  # Keep the usual surface band (Y=48..79) together.
 _RadarCell = tuple[str, int, int, int]  # Dimension, X/Y/Z grids; the exploration map stays 2D.
 _SAFETY_RECHECK_S = 0.25
 
@@ -601,7 +602,7 @@ class MainLoop:
         if pos is None:
             return
 
-        gy = math.floor(pos[1] / _RADAR_CELL_SIZE)
+        gy = math.floor((pos[1] + _RADAR_Y_OFFSET) / _RADAR_CELL_SIZE)
         if scope != self._radar_scope:
             self._radar_scope = scope
             self._radar_pos = None
@@ -640,6 +641,13 @@ class MainLoop:
         panorama = self._radar_needs_panorama
         lanes = _roadside_structure_blocks(dim)
         if all(not tags or cell in scanned for tags, scanned in zip(lanes, self._radar_scanned)):
+            if (
+                prev is not None
+                and math.floor(prev[1] / _RADAR_CELL_SIZE) != math.floor(pos[1] / _RADAR_CELL_SIZE)
+                and math.floor((prev[1] + _RADAR_Y_OFFSET) / _RADAR_CELL_SIZE) == gy
+                and prev[0] // _RADAR_CELL_SIZE == gx and prev[2] // _RADAR_CELL_SIZE == gz
+            ):
+                card_hit("C-374", "偏移 Y 层边界后复用同列已扫雷达格")
             self._radar_needs_panorama = False
             return
         if self._radar_pending is not None or not (panorama or moved or changed_layer or (idle and displacement == 0)):

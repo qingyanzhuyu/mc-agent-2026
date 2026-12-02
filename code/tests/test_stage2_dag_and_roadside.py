@@ -468,7 +468,8 @@ class RoadsideIncrementalScanTests(unittest.TestCase):
             {"name": "pale_oak_log", "pos": [14, 64, 16]},
             {"name": "creaking_heart", "pos": [94, 64, 18]},
             {"name": "crying_obsidian", "pos": [100, 64, 15]},
-            {"name": "bee_nest", "pos": [-96, 64, 10]},
+            {"name": "bee_nest", "pos": [-95, 64, 10], "properties": {"honey_level": "0"}},
+            {"name": "beehive", "pos": [-96, 64, 10], "properties": {"honey_level": "5"}},
             {"name": "trial_spawner", "pos": [12, 48, 90]},
             {"name": "suspicious_sand", "pos": [100, 60, 20]},
             *({"name": name, "pos": [11, 64, 11]} for name in
@@ -535,29 +536,34 @@ class RoadsideIncrementalScanTests(unittest.TestCase):
         memo = memo_for(state)
 
         with patch.object(world, "get_block", side_effect=AssertionError("radar must not read individual blocks")):
-            for y, expected_trial, expected_dark in (
-                (105.0, [], []),
-                (16.0, [(11, -30, 12)], []),
-                (-54.0, [(11, -30, 12)], [(124, -54, 10)]),
+            for y, dispatch, expected_trial, expected_dark in (
+                (105.0, True, [], []),
+                (63.0, True, [(11, -30, 12)], []),
+                (64.0, False, [(11, -30, 12)], []),
+                (16.0, True, [(11, -30, 12)], []),
+                (-54.0, True, [(11, -30, 12)], [(124, -54, 10)]),
             ):
                 with self.subTest(y=y):
                     world.pos = (10.5, y, 10.5)
                     state.set_status(world.status())
                     loop._maybe_radar_scan()
-                    self.assertIsNotNone(loop._radar_pending)
-                    loop._radar_pending.result(timeout=2)
-                    loop._maybe_radar_scan()
+                    if dispatch:
+                        self.assertIsNotNone(loop._radar_pending)
+                        loop._radar_pending.result(timeout=2)
+                        loop._maybe_radar_scan()
+                    else:
+                        self.assertIsNone(loop._radar_pending)
                     self.assertEqual(memo.landmarks("trial_chambers"), expected_trial)
                     self.assertEqual(memo.landmarks("deep_dark"), expected_dark)
 
-            for y in (16.0, 105.0, -54.0):
+            for y in (16.0, 105.0, -54.0, 63.0, 64.0, 63.0):
                 world.pos = (10.5, y, 10.5)
                 state.set_status(world.status())
                 loop._maybe_radar_scan(idle=True)
                 self.assertIsNone(loop._radar_pending)
 
         self.assertEqual([(call["radius"], call["limit"]) for call in world.find_blocks_calls],
-                         [(128, 64)] * 6)
+                         [(128, 64)] * 8)
 
     def test_layer_crossed_in_flight_rescans_after_landing(self):
         clock = _FakeClock()
@@ -572,13 +578,13 @@ class RoadsideIncrementalScanTests(unittest.TestCase):
                 return payload
 
         world = World(clock=clock)
-        world.pos = (10.5, 0.25, 10.5)
+        world.pos = (10.5, -15.75, 10.5)
         loop, state, _ = self._make_loop(world, clock=clock)
         loop._maybe_radar_scan()
         pending = loop._radar_pending
         try:
             self.assertTrue(started.wait(timeout=2))
-            world.pos = (10.5, -0.25, 10.5)
+            world.pos = (10.5, -16.25, 10.5)
             state.set_status({**world.status(), "on_ground": True})
             loop._maybe_radar_scan()
             self.assertIs(loop._radar_pending, pending)

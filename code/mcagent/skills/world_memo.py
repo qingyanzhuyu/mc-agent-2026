@@ -70,11 +70,12 @@ CATEGORY_BLOCKS: dict[str, tuple[str, ...]] = {
 }
 PALE_GARDEN_DENSE_FINGERPRINTS = ("pale_oak_log", "pale_moss_block")
 _TRIAL_CHAMBER_COPPER_BULB = "waxed_oxidized_copper_bulb"
+_BEE_NEST_BLOCKS = ("bee_nest", "beehive")
 STRUCTURE_FINGERPRINTS: dict[str, tuple[str, ...]] = {
     "village": ("hay_block", "bell", "composter", "lectern", "blast_furnace", "smoker", "smithing_table", "grindstone"),
     "stronghold": ("end_portal_frame", "infested_stone_bricks"),
     "ruined_portal": ("crying_obsidian", "gold_block"),
-    "bee_nest": ("bee_nest",),
+    "bee_nest": _BEE_NEST_BLOCKS,
     "trial_chambers": ("trial_spawner", "vault", _TRIAL_CHAMBER_COPPER_BULB),
     "deep_dark": ("sculk_catalyst", "sculk_shrieker"),
     "archaeology": ("suspicious_sand", "suspicious_gravel"),
@@ -1731,6 +1732,13 @@ class WorldResourceMemo:
                     continue
                 if radar_tags is not None and bname not in radar_tags:
                     continue
+                if (
+                    bname in _BEE_NEST_BLOCKS
+                    and isinstance(properties, Mapping) and "honey_level" in properties
+                    and not is_ripe_bee_nest(bname, properties)
+                ):
+                    card_hit("C-374", "扫描已知蜂巢未满蜜，不登记可采集地标")
+                    continue
                 if bname == "nether_portal":
                     self.record_active_portal(cell, dimension=dim)
                     ingested += 1
@@ -2434,6 +2442,14 @@ def is_lava_bucket_source(name: str, properties: Any) -> bool:
     """Only lava level 0 or a full lava cauldron supports empty-bucket interaction."""
     return name == "lava_cauldron" or (
         name == "lava" and isinstance(properties, Mapping) and str(properties.get("level")) == "0"
+    )
+
+
+def is_ripe_bee_nest(name: str, properties: Any) -> bool:
+    """Require explicit full honey; callers may still accept legacy scans with no honey level."""
+    return (
+        name in _BEE_NEST_BLOCKS
+        and isinstance(properties, Mapping) and str(properties.get("honey_level")) == "5"
     )
 
 
