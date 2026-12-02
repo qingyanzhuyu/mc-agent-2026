@@ -85,6 +85,7 @@ RECIPES: dict[str, Recipe] = {
     "fishing_rod": Recipe((("stick", 3), ("string", 2))),
     "bow": Recipe((("stick", 3), ("string", 3))),
     "arrow": Recipe((("flint", 1), ("stick", 1), ("feather", 1)), output=4),
+    "brush": Recipe((("feather", 1), ("copper_ingot", 1), ("stick", 1))),
     "crossbow": Recipe((("stick", 3), ("iron_ingot", 1), ("string", 2), ("tripwire_hook", 1))),
     "tripwire_hook": Recipe((("iron_ingot", 1), ("stick", 1), ("#planks", 1)), output=2),
     "book": Recipe((("paper", 3), ("leather", 1)), requires_table=False),

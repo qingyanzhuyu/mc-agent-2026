@@ -4,6 +4,7 @@ from __future__ import annotations
 from dataclasses import replace
 import math
 import unittest
+from unittest.mock import patch
 
 from mcagent.client import ApiError
 from mcagent.loop.engine import LoopConfig, MainLoop
@@ -695,6 +696,55 @@ class BiomeQuickActionTests(unittest.TestCase):
         with self.assertRaises(EnvBlocked):
             ex2, st2 = OverworldTestWorld(blocks=_flat_floor(), items={"brush": 1}).session()
             drive(BiomeQuickAction(action="brush_armadillo"), ex2, st2)
+
+    def test_brush_armadillo_keeps_materials_without_reachable_target(self):
+        items = {"copper_ingot": 1, "feather": 1, "oak_planks": 2}
+        blocks = _flat_floor(x1=1)
+        blocks[(1, 64, 0)] = "crafting_table"
+        unreachable = {"id": 31, "name": "armadillo", "type": "animal", "pos": [7.5, 64.0, 0.5]}
+        for entities in ([], [unreachable]):
+            with self.subTest(entities=entities):
+                w = OverworldTestWorld(blocks=blocks, items=items, entities=entities)
+                ex, st = w.session()
+                with self.assertRaises(EnvBlocked) as ctx:
+                    drive(BiomeQuickAction(action="brush_armadillo"), ex, st)
+                self.assertEqual(ctx.exception.missing_predicate, "visible_entity:armadillo")
+                self.assertNotIn("craft", ex.acts)
+                self.assertEqual(w.items, items)
+
+    def test_brush_armadillo_confirms_delayed_brush_without_recrafting(self):
+        class DelayedBrushWorld(OverworldTestWorld):
+            hide_brush_once = False
+
+            def craft(self, item, count=1, *, stop_on=None):
+                receipt = super().craft(item, count, stop_on=stop_on)
+                if item == "brush":
+                    self.hide_brush_once = True
+                    receipt["gained"] = 0
+                return receipt
+
+            def inventory(self, timeout=10):
+                inventory = super().inventory(timeout)
+                if self.hide_brush_once:
+                    self.hide_brush_once = False
+                    # First post-craft read shows the spent inputs but not the output slot.
+                    inventory["items"] = [s for s in inventory["items"] if s["name"] != "brush"]
+                return inventory
+
+        blocks = _flat_floor()
+        blocks[(1, 64, 1)] = "crafting_table"
+        w = DelayedBrushWorld(
+            blocks=blocks, items={"copper_ingot": 2, "feather": 2, "stick": 2},
+            entities=[{"id": 31, "name": "armadillo", "type": "animal", "pos": [2.5, 64.0, 0.5]}],
+        )
+        ex, st = w.session()
+        skill = BiomeQuickAction(action="brush_armadillo")
+        with patch("mcagent.skills.recipes.time.sleep"):
+            drive(skill, ex, st)
+        self.assertEqual(ex.acts.count("craft"), 1)
+        self.assertEqual(st.count("brush"), 1)
+        self.assertEqual(st.count("armadillo_scute"), 1)
+        self.assertEqual(skill.verify_done(st), "")
 
     def test_powder_snow_equips_leather_boots_before_stepping(self):
         blocks = _flat_floor()

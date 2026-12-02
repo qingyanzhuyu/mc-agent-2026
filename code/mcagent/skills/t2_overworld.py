@@ -5,6 +5,7 @@ from collections.abc import Sequence
 import math
 import time
 
+from ..cardhit import card_hit
 from ..runtime import EnvBlocked, Replan
 from .base import Param, Skill, rec
 from .encounter import _ARROWS, _retreat_clear, shoot_projectile, verify_shot_lane
@@ -19,6 +20,7 @@ from .items import AIR, STONE_OR_BETTER_PICKS, bare, best_pickaxe
 from .landmark_nav import goto_known_landmark_or_biome
 from .mine_return import ensure_crafting_table_ready
 from .observations import completed_advancements, observe_block, refresh_inventory
+from .recipes import craft_recipe
 from .registry import register
 from .sightline import (
     API_DIG_EYE_REACH, DIG_EYE_REACH, ENTITY_EYE_REACH, STATION_EYE_REACH,
@@ -236,23 +238,25 @@ def _find_retreat(ex, state, away_from):
     return next((c for c in cands if _retreat_clear(ex, st["pos"], c)), None)
 
 
+def _ready_crafting_table(ex, state, item: str, *, reserve_planks: int = 0):
+    st = state.refresh_status(ex.client, max_age_s=0)
+    scan = scan_blocks(ex, state, "crafting_table", radius=16, limit=5)
+    if scan["blocks"]:
+        tpos = tuple(min(scan["blocks"], key=lambda b: eye_to_block_dist(st, b["pos"]))["pos"])
+    else:
+        tpos = yield from ensure_crafting_table_ready(ex, state, reserve_planks=reserve_planks, skip_nearby_scan=True)
+    if tpos is None:
+        raise _blocked(f"合成 {item} 附近缺少可用工作台", "station_ready:crafting_table", "半径 16 格")
+    st = state.refresh_status(ex.client, max_age_s=0)
+    if not can_reach_block(ex, st, tpos, reach=STATION_EYE_REACH):
+        yield rec("move_to", ex.move_to(pos=list(tpos), rng=2), pos=list(tpos))
+        state.refresh_status(ex.client, max_age_s=0)
+    return tpos
+
+
 def _craft_with_table(ex, state, item: str, err_msg: str, *, require_table: bool = True, reserve_planks: int = 0):
     if require_table:
-        st = state.refresh_status(ex.client, max_age_s=0)
-        scan = scan_blocks(ex, state, "crafting_table", radius=16, limit=5)
-        tpos = None
-        if scan["blocks"]:
-            tpos = tuple(min(scan["blocks"], key=lambda b: eye_to_block_dist(st, b["pos"]))["pos"])
-        else:
-            ready = yield from ensure_crafting_table_ready(ex, state, reserve_planks=reserve_planks, skip_nearby_scan=True)
-            if ready is not None:
-                tpos = tuple(ready)
-        if tpos is None:
-            raise _blocked(f"合成 {item} 附近缺少可用工作台", "station_ready:crafting_table", "半径 16 格")
-        st = state.refresh_status(ex.client, max_age_s=0)
-        if not can_reach_block(ex, st, tpos, reach=STATION_EYE_REACH):
-            yield rec("move_to", ex.move_to(pos=list(tpos), rng=2), pos=list(tpos))
-            state.refresh_status(ex.client, max_age_s=0)
+        yield from _ready_crafting_table(ex, state, item, reserve_planks=reserve_planks)
     before = state.count(item)
     yield rec("craft", ex.craft(item, 1), item=item, count=1)
     refresh_inventory(ex, state)
@@ -1019,12 +1023,29 @@ class BiomeQuickAction(_OverworldSkill):
             raise Replan("放置干涸恶魂入水未确认")
 
     def _brush_armadillo(self, ex, state, radius: int):
-        if state.count("brush") < 1:
-            if not _can_craft_brush(state):
-                raise Replan("背包缺少刷子或合成材料（1铜锭+1羽毛+1木棍）")
+        needs_brush = state.count("brush") < 1
+        if needs_brush and not _can_craft_brush(state):
+            raise Replan("背包缺少刷子或合成材料（1铜锭+1羽毛+1木棍）")
+        try:
+            ent = yield from _scan_req_or_landmark(
+                ex, state, "armadillo", radius, "未找到可达犰狳", "visible_entity:armadillo",
+                landmark="savanna|badlands", entity=True,
+            )
+        except EnvBlocked:
+            if needs_brush:
+                card_hit("C-321", "未找到可达犰狳，跳过备料和合成刷子")
+            raise
+        if needs_brush:
             yield from _ensure_sticks(ex, state, 1)
-            yield from _craft_with_table(ex, state, "brush", "合成刷子未增加数量")
-        ent = yield from _scan_req_or_landmark(ex, state, "armadillo", radius, "未找到可达犰狳", "visible_entity:armadillo", landmark="savanna|badlands", entity=True)
+            table = yield from _ready_crafting_table(ex, state, "brush")
+            result = yield from craft_recipe(ex, state, "brush", table_pos=table)
+            if result["gained"] > 0:
+                card_hit("C-321", "共享配方流程确认刷子已入包")
+            # Crafting can move the bot to a table while the original target moves away.
+            ent = _scan_req(
+                ex, state, "armadillo", radius, "合成刷子后未找到可达犰狳",
+                "visible_entity:armadillo", entity=True,
+            )
         yield from _approach(ex, state, ent["pos"], reach=ENTITY_EYE_REACH, max_distance=radius)
         before_sc = state.count("armadillo_scute")
         yield from _use_check(ex, state, ent["id"], "brush", lambda ev: state.count("armadillo_scute") > before_sc or ev["receipt"].get("changed") is True, "刷犰狳后未确认掉落或交互成功")
