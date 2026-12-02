@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import math
 import time
+from collections import deque
 from contextlib import closing
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Callable, Collection, Generator, Iterator, Optional, Sequence
@@ -27,13 +28,16 @@ from .furnace_lease import (
     checked_smelting_station, collect_leased, lease_book_for, load_and_lease, smelt_seconds_per_item,
     view_iron_lease, window_open_timeout,
 )
+from .iron_trip import (
+    MIN_EXIT_USES, SHALLOW_TRIP_DEPTH, craft_trip_gear, dry_trip_status, refresh_worksite, trip_furnace, trip_picks,
+)
 from .items import (
     AIR, NAV_FAIL_CODES, PASSABLE_COVER, PICKAXE_ORDER, PLACEABLE_BLOCKS, STONE_OR_BETTER_PICKS,
     bare, best_pickaxe, block_name,
 )
 from .mine_return import (
-    has_open_mine_ceiling, iron_reentry_stance_safe, is_in_known_mine, record_mine_trail,
-    recorded_mine_waypoints, resume_iron_mine_trail,
+    _reference_surface_y, has_open_mine_ceiling, iron_reentry_stance_safe, is_in_known_mine, is_underground_in_mine,
+    record_mine_trail, recorded_mine_waypoints, resume_iron_mine_trail, return_to_surface_from_mine,
 )
 from .mine_return import _entry_cooling as shaft_entry_cooling
 from .mine_shaft import (
@@ -49,7 +53,7 @@ from .nav import NavRouteBlocked, SegmentedRouteLimit, _hop_cluster, move_segmen
 from .observations import completed_advancements
 from .ore_ledger import (
     mine_reachable_ores_and_record, ore_category, query_harvestable_memo_ores,
-    record_ore_observations,
+    record_ore_observations, walk_dry_ore_route,
 )
 from .reach_check import move_or_fallback
 from .recipes import craft_recipe
@@ -116,6 +120,12 @@ PROSPECT_RADIUS = 8
 PROSPECT_WIDE_STRIDE = 4
 SHALLOW_IRON_Y = 16
 MAX_PROSPECT_STEPS = 56
+LONG_TRIP_COUNT = 12
+FIRST_TRIP_BATCH = 4
+# Leave 140s of the goal budget for settling the furnace and retreating.
+TRIP_MINING_SECONDS = 400.0
+_TRIP_CANOPY_RADIUS = 12
+_UPGRADE_ORES = ("diamond_ore", "gold_ore", "redstone_ore", "emerald_ore")
 SURFACE_RETRY_Y = 56
 SURFACE_START_TTL_S = 120.0
 _IRON_ROUTE_TTL_S = 60.0
@@ -281,6 +291,7 @@ def _dry_prospect_start(ex: "Executor", cell: Cell, *, force: bool = False) -> b
 def _retry_surface_start(
     ex: "Executor", state: "State", status: dict,
     eligible: Callable[[Cell], bool], attempted: set[tuple[int, int]],
+    *, radius: int = PROSPECT_RADIUS,
 ) -> Generator[dict, None, Cell | None]:
     if len(attempted) >= 2:
         return None
@@ -297,7 +308,7 @@ def _retry_surface_start(
     if not dry_status(status):
         raise Replan("未确认地表站位安全，停止移动重开探矿")
     origin = current = status["pos"]
-    found = ex.client.find_blocks(types=list(_SURFACE_FLOORS), radius=PROSPECT_RADIUS, limit=96)
+    found = ex.client.find_blocks(types=list(_SURFACE_FLOORS), radius=radius, limit=96)
     sites = []
     for block in found.get("blocks") or ():
         pos = block.get("pos")
@@ -308,25 +319,25 @@ def _retry_surface_start(
         cell = (x, floor_y + 1, z)
         dest = (x + 0.5, float(cell[1]), z + 0.5)
         distance = math.dist(origin, dest)
-        if distance <= PROSPECT_RADIUS and eligible(cell):
+        if distance <= radius and eligible(cell):
             sites.append((distance, cell, dest))
     for _, cell, dest in sorted(sites):
         column = (cell[0], cell[2])
         current_column = (math.floor(current[0]), math.floor(current[2]))
         if (column == current_column or column in attempted or not eligible(cell)
-                or math.dist(current, dest) > PROSPECT_RADIUS or not _dry_prospect_start(ex, cell)):
+                or math.dist(current, dest) > radius or not _dry_prospect_start(ex, cell)):
             continue
         attempted.add(column)
         card_hit("C-113", "浅阶受阻后尝试移位重开")
         try:
-            after = yield from move_local(ex, state, dest, max_distance=PROSPECT_RADIUS, require_move=True)
+            after = yield from move_local(ex, state, dest, max_distance=radius, require_move=True)
             if not dry_status(after):
                 raise Replan("探矿移位后未确认在同一维度干地落脚")
             landing = after["pos"]
             actual = block_cell(landing)
             landed_column = (actual[0], actual[2])
             if (landed_column != current_column and (landed_column == column or landed_column not in attempted)
-                    and eligible(actual) and math.dist(origin, landing) <= PROSPECT_RADIUS
+                    and eligible(actual) and math.dist(origin, landing) <= radius
                     and _dry_prospect_start(ex, actual, force=True)):
                 return actual
             # §4.1 / G-751: a successful range=1 move may stop in an unsuitable neighbor.
@@ -340,7 +351,7 @@ def _retry_surface_start(
                 if (receipt.get("dimension_changed") or receipt.get("interrupted_by") or not dry_status(after)):
                     raise Replan("探矿移位精确落脚中断或未确认安全")
                 landing = after["pos"]
-                if (block_cell(landing) == cell and math.dist(origin, landing) <= PROSPECT_RADIUS
+                if (block_cell(landing) == cell and math.dist(origin, landing) <= radius
                         and _dry_prospect_start(ex, cell, force=True)):
                     return cell
         except Replan as err:
@@ -1045,14 +1056,17 @@ def _fuel_batches(stock, fuels, remaining: int) -> tuple[list[tuple[str, int, in
     return plan, remaining
 
 
-def _pickup_stair_coal(
-    ex: "Executor", state: "State", landing: Cell, *, epoch: int, scope: tuple[str, int, int],
+def _pickup_stair_drop(
+    ex: "Executor", state: "State", landing: Cell, *, epoch: int, scope: tuple[str, int, int], item: str,
 ) -> Generator[dict, None, Cell | None]:
-    """Give the first ingot one optional fuel move on a level, observed floor."""
+    """Make at most one local move for a relevant drop on a verified level floor."""
     if not callable(getattr(ex.client, "get_entities", None)):
         return None
-    fuels = _fuels_for(state)
-    if not _fuel_batches(state.count, fuels, 1)[1]:
+
+    def needed():
+        return item != "coal" or bool(_fuel_batches(state.count, _fuels_for(state), 1)[1])
+
+    if not needed():
         return None
 
     hp, hurt_at = state.hp, state.last_hurt_at
@@ -1060,19 +1074,19 @@ def _pickup_stair_coal(
     # Landing or the scan can already have picked up enough coal without moving.
     state.invalidate_inventory()
     state.refresh_inventory(ex.client)
-    if not scan["ready"] or not _fuel_batches(state.count, fuels, 1)[1]:
+    if not scan["ready"] or not needed():
         return None
     before = state.refresh_status(ex.client, max_age_s=0)
     _check_ore_context(ex, state, epoch, scope)
     if state.hp < hp or state.last_hurt_at > hurt_at:
-        raise _UnsafeOreBatch("阶梯拾煤前受击，停止探矿")
+        raise _UnsafeOreBatch("阶梯拾矿前受击，停止探矿")
     if (before.get("alive") is not True or before.get("ready") is not True
             or not before.get("pos") or block_cell(before["pos"]) != landing
             or not _batch_footing(before) or not dry_footing(ex, landing, SOLID_SUPPORT)):
         return None
     x, y, z = landing
     for entity in scan["entities"]:
-        if _drop_name(entity) != "coal":
+        if _drop_name(entity) != item:
             continue
         cell = block_cell(entity["pos"])
         nx, ny, nz = cell
@@ -1086,7 +1100,7 @@ def _pickup_stair_coal(
 
         _check_ore_context(ex, state, epoch, scope)
         if state.hp < hp or state.last_hurt_at > hurt_at:
-            raise _UnsafeOreBatch("阶梯拾煤前受击，停止探矿")
+            raise _UnsafeOreBatch("阶梯拾矿前受击，停止探矿")
         # Pin the goal to verified ground instead of following a moving entity.
         dest = [nx + 0.5, float(ny), nz + 0.5]
         card_hit("C-281", "落稳且缺首锭燃料，沿已核验实底尝试一次拾煤")
@@ -1096,9 +1110,9 @@ def _pickup_stair_coal(
             code, extra = failure(err)
             if code not in (*NAV_FAIL_CODES, "timeout", "stalled_early") or _is_ore_preemption(err, code):
                 raise
-            yield rec("move_to", pos=dest, reason="stair_coal_pickup", error_code=code, error=extra)
+            yield rec("move_to", pos=dest, reason=f"stair_{item}_pickup", error_code=code, error=extra)
         else:
-            yield rec("move_to", receipt, pos=dest, reason="stair_coal_pickup")
+            yield rec("move_to", receipt, pos=dest, reason=f"stair_{item}_pickup")
             _check_ore_receipt(receipt)
 
         after = settle_local_status(ex, state)
@@ -1108,7 +1122,7 @@ def _pickup_stair_coal(
                 or after.get("ready") is not True or after.get("alive") is not True
                 or state.hp < hp or state.last_hurt_at > hurt_at
                 or not dry_footing(ex, actual, SOLID_SUPPORT)):
-            raise _UnsafeOreBatch("阶梯拾煤后未确认原地或相邻干燥落脚，停止探矿")
+            raise _UnsafeOreBatch("阶梯拾矿后未确认原地或相邻干燥落脚，停止探矿")
         state.invalidate_inventory()
         state.refresh_inventory(ex.client)
         return actual
@@ -1165,6 +1179,18 @@ def _iron_work_block(state: State, status: dict, *, has_iron_input: bool = False
         return f"低血量无甲无盾且身处地下(hp={hp:.1f}<=6.0, Y={pos[1]:.0f})，暂缓寻矿，先脱险回血"
     card_hit("C-420", "不再仅因低血量无甲无盾阻塞采铁")
     return ""
+
+
+class _TripRetreat(EnvBlocked):
+    def __init__(self, message: str):
+        super().__init__(message, missing_predicate="iron_trip_worksite",
+                         searched_volume="当前干燥矿道与已核验返路", wake_on="cooldown", retry_after_s=30.0)
+
+
+def _prospect_step_limit(start_y: int, long_trip: bool) -> int:
+    if long_trip:
+        return min(112, max(MAX_PROSPECT_STEPS, start_y - SHALLOW_IRON_Y + 8))
+    return min(MAX_PROSPECT_STEPS, max(PROSPECT_STEPS, start_y - SHALLOW_IRON_Y))
 
 
 @register
@@ -1287,6 +1313,491 @@ class SmeltIron(Skill):
         if self.args["collect_only"]:
             return has_ready_iron_lease(state)
         return super().can_start(state)
+
+    @property
+    def _long_trip(self):
+        return self.args["async_lease"] and self.args["count"] >= LONG_TRIP_COUNT
+
+    def _prepare_trip_entry(self, ex, state):
+        scope, epoch = state.world_scope(), ex._preempt_epoch
+        st = _halt_residual_motion(ex, state)
+        if st.get("in_lava"):
+            raise _dry_prospect_blocked("身处岩浆中无法向下开挖探矿阶梯，请先换干燥地形")
+        if st.get("in_water") or st.get("submerged"):
+            st = yield from _land_for_prospect(ex, state, st)
+        ground = refresh_worksite(ex, state, status=st)
+        _check_ore_context(ex, state, epoch, scope)
+        if ground is not None:
+            return ground
+        st = state.st
+        if dry_trip_status(st) and st.get("on_ground") is True and not is_underground_in_mine(ex, state):
+            cell = yield from _retry_surface_start(ex, state, st, lambda _: True, set(), radius=_TRIP_CANOPY_RADIUS)
+            _check_ore_context(ex, state, epoch, scope)
+            if cell is not None and (ground := refresh_worksite(ex, state)) is not None:
+                card_hit("C-237", "离开树冠等非实底站位，确认干地后才探铁")
+                return ground
+        raise EnvBlocked(
+            "探铁未找到可作业的干燥实底，暂挂后再选矿口", missing_predicate="dry_ground",
+            searched_volume=f"当前落点及 {_TRIP_CANOPY_RADIUS} 格内的地表站位",
+            wake_on="cooldown", retry_after_s=SURFACE_START_TTL_S,
+        )
+
+    def _begin_trip(self, ex, state, st):
+        self._trip_scope, self._trip_epoch = state.world_scope(), ex._preempt_epoch
+        self._trip_deadline = time.monotonic() + TRIP_MINING_SECONDS
+        self._trip_lease = self._trip_portable = None
+        self._trip_batch_attempt = self._trip_gear_attempt = None
+        self._trip_smelted = 0
+        self._trip_first_ingot = state.count("iron_ingot") > 0
+        self._trip_fuel_sites: set[Cell] = set()
+        self._trip_fuel_digs = 0
+        self._trip_links: dict[Cell, set[Cell]] = {}
+        self._trip_return_path: set[Cell] = set()
+        self._trip_walked: set[Cell] = set()
+        self._trip_exit_y = _reference_surface_y(state, self._trip_scope[0])
+        self._trip_origin = block_cell(st["pos"])
+        self._trip_underground = is_underground_in_mine(ex, state)
+        self._anchor_trip(ex, state, self._trip_origin)
+
+    def _anchor_trip(self, ex, state, origin):
+        self._trip_walked.add(origin)
+        if origin in self._trip_return_path:
+            return
+        if (not is_in_known_mine(state, origin) and has_open_mine_ceiling(ex, origin)
+                and dry_footing(ex, origin, SOLID_SUPPORT)):
+            self._trip_exit_y = origin[1]
+            self._trip_return_path.add(origin)
+            return
+        paths = [tuple(map(block_cell, trail)) for trail in recorded_mine_waypoints(state)]
+        for path in paths:
+            for a, b in zip(path, path[1:]):
+                self._link_trip(a, b)
+        for path in paths:
+            entry = path[0]
+            if (entry[1] <= origin[1] or (self._trip_exit_y is not None and entry[1] < self._trip_exit_y - 3)
+                    or not (route := self._trip_route(entry, origin))):
+                continue
+            if (dry_footing(ex, entry, SOLID_SUPPORT) and has_open_mine_ceiling(ex, entry)
+                    and all(dry_footing(ex, pos, SOLID_SUPPORT) for pos in route)):
+                self._trip_exit_y = entry[1]
+                self._trip_return_path.update((entry, *route))
+                card_hit("C-237", "续接已走过且重验实底的返程阶梯")
+                break
+
+    def _link_trip(self, a, b):
+        if abs(a[1] - b[1]) <= 1 and abs(a[0] - b[0]) + abs(a[2] - b[2]) == 1:
+            self._trip_links.setdefault(a, set()).add(b)
+            self._trip_links.setdefault(b, set()).add(a)
+            return True
+        return False
+
+    def _trip_landing(self, origin, landing):
+        self._trip_walked.add(landing)
+        if self._link_trip(origin, landing) and origin in self._trip_return_path:
+            self._trip_return_path.add(landing)
+
+    def _trip_route(self, start, goal):
+        previous = {start: None}
+        pending = deque([start])
+        while pending and goal not in previous:
+            cell = pending.popleft()
+            for neighbor in sorted(self._trip_links.get(cell, ())):
+                if neighbor not in previous:
+                    previous[neighbor] = cell
+                    pending.append(neighbor)
+        if goal not in previous:
+            return None
+        route = []
+        while goal != start:
+            route.append(goal)
+            goal = previous[goal]
+        return route[::-1]
+
+    def _trip_reserve(self, state, *, extra_depth=0):
+        if block_cell(state.pos) in self._trip_return_path:
+            return MIN_EXIT_USES
+        reference = self._trip_exit_y
+        if reference is None:
+            reference = self._trip_origin[1] + SHALLOW_TRIP_DEPTH
+        return max(MIN_EXIT_USES, 3 * (math.ceil(reference - state.pos[1]) + extra_depth))
+
+    def _trip_protected(self):
+        return {(x, y + dy, z) for x, y, z in self._trip_walked | self._trip_return_path
+                for dy in (-1, 0, 1, 2)}
+
+    def _trip_interrupted(self, ex, state, err=None):
+        intent = state.safety_intent or {}
+        if (state.world_scope() != self._trip_scope or ex._preempt_epoch != self._trip_epoch
+                or state.in_safe_mode or state.st.get("alive") is False
+                or (intent.get("severity") == "urgent" and time.monotonic() < intent.get("expires_at", math.inf))):
+            return True
+        if err is None:
+            return False
+        code, extra = failure(err)
+        return (isinstance(err, (SmeltSafetyInterrupted, _UnsafeOreBatch)) or _is_ore_preemption(err, code)
+                or code in {"dead", "not_ready", "not_connected", "wrong_server", "death_loop_cooldown"}
+                or extra.get("dimension_changed") or extra.get("interrupted_by")
+                or extra.get("cause") in {"hurt", "death", "server_changed"})
+
+    def _trip_site(self, ex, state, status=None):
+        st = refresh_worksite(ex, state, status=status)
+        if self._trip_interrupted(ex, state):
+            raise SmeltSafetyInterrupted("探铁工作站被安全层中断")
+        if st is None:
+            raise _TripRetreat("未确认干燥井下作业站位，暂挂探铁")
+        return st
+
+    def _replace_trip_pick(self, ex, state, reserve, protected):
+        key = (block_cell(state.pos), trip_picks(state), state.count("cobblestone"), state.count("cobbled_deepslate"))
+        if key == self._trip_gear_attempt:
+            return False
+        self._trip_gear_attempt = key
+        return (yield from craft_trip_gear(ex, state, "stone_pickaxe", reserve=reserve, protected=protected))
+
+    def _trip_guard(self, ex, state, *, cuts, descending=False, protected=(), prepare=True, reserve=None):
+        self._trip_site(ex, state)
+        if state.hp <= 10 or time.monotonic() >= self._trip_deadline:
+            raise _TripRetreat("残血或达到开凿时间边界，优先结清熔炉")
+        state.refresh_inventory(ex.client)
+        if reserve is None:
+            reserve = self._trip_reserve(state, extra_depth=int(descending))
+        uses = trip_picks(state)
+        near_exit = (block_cell(state.pos) in self._trip_return_path and self._trip_exit_y is not None
+                     and self._trip_exit_y - state.pos[1] < SHALLOW_TRIP_DEPTH)
+        spare = sum(n >= MIN_EXIT_USES for n in uses) >= 2
+        if prepare and (sum(uses) < reserve + cuts or (descending and not spare)):
+            if (yield from self._replace_trip_pick(ex, state, reserve, self._trip_protected() | set(protected))):
+                uses = trip_picks(state)
+                spare = sum(n >= MIN_EXIT_USES for n in uses) >= 2
+        if descending and not (spare or near_exit):
+            card_hit("C-237", "未验证备镐或近场返路，停止继续下探")
+            raise _TripRetreat("缺少可确认的备镐，停止深探并补给")
+        if sum(uses) < reserve + cuts:
+            card_hit("C-237", "守住返程所需耐久，停止开凿")
+            raise _TripRetreat("继续采掘将耗尽返程耐久")
+        return reserve
+
+    def _trip_total(self, state):
+        return (self._trip_smelted + state.count("raw_iron") + 9 * state.count("raw_iron_block")
+                + (self._trip_lease.count if self._trip_lease else 0))
+
+    def _trip_sweep(self, ex, state, excluded, *, max_mine, iron_only=False, blocks=None):
+        origin, keep_open = block_cell(state.pos), self._trip_protected()
+        retreat = None
+        raw_before = state.count("raw_iron")
+        reserve = self._trip_reserve(state)
+
+        def new_batch():
+            # Short-step sweeps must retrace before installing a worksite.
+            return self._trip_lease is None and raw_before < FIRST_TRIP_BATCH <= state.count("raw_iron")
+
+        def guard(cell):
+            nonlocal retreat
+            at_origin = block_cell(state.pos) == origin
+            if self._trip_total(state) >= self.args["count"] or (new_batch() and not at_origin):
+                return False
+            try:
+                yield from self._trip_guard(ex, state, cuts=1, protected=keep_open | {cell},
+                                            prepare=at_origin, reserve=reserve)
+            except _TripRetreat as err:
+                retreat = err
+                return False  # Return from temporary ore stances before handling the stop.
+            return True
+
+        def after_mine():
+            if self._trip_lease is not None:
+                card_hit("C-237", "铁租约在途时继续采掘矿脉")
+            elif new_batch() and block_cell(state.pos) == origin:
+                yield from self._trip_checkpoint(ex, state, excluded)
+
+        eligible = IRON_ORES if iron_only or not self._trip_first_ingot else None
+        mined = yield from mine_reachable_ores_and_record(
+            ex, state, blocks=blocks, allow_scan=blocks is None, scan_radius=8, max_mine=max_mine,
+            excluded=excluded | keep_open, eligible_ores=eligible, allow_step=True,
+            before_dig=guard, after_mine=after_mine,
+        )
+        if retreat is not None:
+            raise retreat
+        if mined and new_batch():
+            yield from self._trip_checkpoint(ex, state, excluded)
+        return mined
+
+    def _trip_first_fuel(self, ex, state, excluded):
+        fuels = tuple(fuel for fuel in _fuels_for(state) if fuel[0] != "wooden_pickaxe")
+        origin = block_cell(state.pos)
+        if (self._trip_first_ingot or len(self._trip_fuel_sites) >= 2 or origin in self._trip_fuel_sites
+                or self._trip_fuel_digs >= 2 or not _fuel_batches(state.count, fuels, 1)[1]):
+            return
+        self._trip_fuel_sites.add(origin)
+        deadline = time.monotonic() + 10.0
+        reserve = self._trip_reserve(state)
+
+        def guard(_):
+            yield from ()
+            return (not self._trip_interrupted(ex, state) and time.monotonic() < deadline
+                    and sum(trip_picks(state)) > reserve and bool(_fuel_batches(state.count, fuels, 1)[1]))
+
+        for step in mine_reachable_ores_and_record(
+            ex, state, scan_radius=5, allow_scan=True, eligible_ores=_COAL_ORES,
+            excluded=excluded | self._trip_protected(), max_mine=2 - self._trip_fuel_digs, before_dig=guard,
+            allow_step=True, step_radius=3.5,
+        ):
+            if step["op"] == "dig":
+                self._trip_fuel_digs += 1
+                if (step.get("result") or {}).get("dug") in _COAL_ORES:
+                    card_hit("C-237", "首锭前有界补采近场燃料")
+            yield step
+
+    def start_smelt_lease(self, ex, state, *, count, retreat=False):
+        st = self._trip_site(ex, state)
+        book = lease_book_for(state)
+        dim, origin = self._trip_scope[0], block_cell(st["pos"])
+        reserve, keep_open = self._trip_reserve(state), self._trip_protected()
+
+        def stock(item):
+            have = state.count(item)
+            if item == "wooden_pickaxe":
+                return 0
+            if not retreat:
+                if item.endswith("_planks"):
+                    return max(0, have - (0 if state.count("crafting_table") else 4)
+                               - (2 if state.count("stick") < 2 else 0))
+                if item.endswith("_log") or item == "bamboo_block":
+                    return max(0, have - 1)
+                if item == "stick":
+                    return max(0, have - 2)
+            return have
+
+        fuels = _fuels_for(state)
+        if not _fuel_batches(stock, fuels, count)[0]:
+            return False
+        kinds = stations_for_item("raw_iron")
+
+        def available(pos):
+            return (book.get_lease(pos, dimension=dim) is None
+                    and not book.iron_approach_deferred(pos, dimension=dim, origin=origin)
+                    and book.unleased_iron_window_retry_mode(pos, origin, scope=self._trip_scope) != "deferred")
+
+        station = yield from trip_furnace(ex, state, kinds, reserve=reserve, protected=keep_open, available=available)
+        if station is None and not any(state.count(kind) for kind in kinds):
+            if (yield from craft_trip_gear(ex, state, "furnace", reserve=reserve, protected=keep_open)):
+                station = yield from trip_furnace(
+                    ex, state, kinds, reserve=reserve, protected=keep_open, available=available,
+                )
+        if station is None or not (plans := _fuel_batches(stock, fuels, count)[0]):
+            return False
+        pos, kind, placed = station
+        target = {"pos": pos}
+        try:
+            view = yield from _inspect_station(ex, state, target, station_kind=kind, retries=0)
+        except Replan as err:
+            if window_open_timeout(err) is not None:
+                book.record_unleased_iron_window_timeout(pos, origin, scope=self._trip_scope)
+                raise IronWindowDeferred(str(err)) from err
+            raise
+        book.clear_unleased_iron_window_backoff(pos, scope=self._trip_scope)
+        if window_section(view, "input"):
+            return False
+        if window_amount(view, "output", "iron_ingot"):
+            before = state.count("iron_ingot")
+            result = yield from _collect_station(
+                ex, state, target, item="iron_ingot", view=view, station_kind=kind, require_empty=True,
+            )
+            self._trip_smelted += max(0, state.count("iron_ingot") - before)
+            self._trip_first_ingot |= state.count("iron_ingot") > 0
+            view = result["view"]
+        elif window_section(view, "output"):
+            return False
+        fuel, fuel_count, batch = plans[0]
+        self._trip_lease_since = _smelt_event_cursor(ex, state)
+        self._trip_lease = self._phase_lease = lease = yield from load_and_lease(
+            ex, state, pos, input_item="raw_iron", count=batch, fuel_item=fuel, fuel_count=fuel_count,
+            station_kind=kind, consumer=self.name, view=view, replace_fuel=True,
+            check_safety=lambda: self._trip_site(ex, state),
+        )
+        self._trip_station_anchor = origin
+        if placed:
+            self._trip_portable = lease.pos
+        card_hit("C-237", f"长趟就地开启铁租约：{batch} 块")
+        yield rec("smelt_lease_started", {"pos": list(lease.pos), "count": batch,
+                  "ready_at": lease.ready_at, "station_kind": kind}, reason="long_iron_trip")
+        return True
+
+    def _trip_walk_to(self, ex, state, target):
+        origin = block_cell(state.pos)
+        if target == origin:
+            return True
+        if origin[1] == target[1] and (yield from walk_dry_ore_route(ex, state, target)):
+            return True
+        route = self._trip_route(block_cell(state.pos), target)
+        if route is None or len(route) > 24:
+            return False
+        for cell in route:
+            self._trip_site(ex, state)
+            if not dry_footing(ex, cell, SOLID_SUPPORT):
+                return False
+            st = yield from move_local(ex, state, [cell[0] + .5, cell[1], cell[2] + .5],
+                                       rng=0, max_distance=2, retries=0, stop_on=("hurt", "death"))
+            if block_cell(self._trip_site(ex, state, st)["pos"]) != cell:
+                return False
+        return True
+
+    def _trip_upgrade(self, ex, state, excluded):
+        if not is_underground_in_mine(ex, state):
+            return
+        reserve, keep_open = self._trip_reserve(state), self._trip_protected()
+        upgraded = False
+        if state.count("iron_ingot") >= 3 and best_pickaxe(state) not in PICKAXE_ORDER[:3]:
+            upgraded = yield from craft_trip_gear(ex, state, "iron_pickaxe", reserve=reserve, protected=keep_open)
+        feet = (state.inventory.get("armor") or {}).get("feet") or {}
+        if (state.count("iron_ingot") >= 4 and not state.count("iron_boots")
+                and bare(feet.get("name")) not in ("iron_boots", "diamond_boots", "netherite_boots")):
+            yield from craft_trip_gear(ex, state, "iron_boots", reserve=reserve, protected=keep_open)
+        if not upgraded:
+            return
+        omit = excluded | keep_open
+        hits = query_harvestable_memo_ores(state, _UPGRADE_ORES, max_dist=6.0, excluded=omit)
+
+        def guard(_):
+            yield from ()
+            return not self._trip_interrupted(ex, state) and state.hp > 10 and sum(trip_picks(state)) > reserve
+
+        if hits and (mined := (yield from mine_reachable_ores_and_record(
+            ex, state, candidates=hits, excluded=omit, max_mine=12, before_dig=guard, allow_step=True,
+        ))):
+            card_hit("C-237", "井下铁镐升级后实采已记录的高镐级矿")
+            yield rec("ore_memo_reharvest", count=mined)
+
+    def _trip_take_batch(self, ex, state, excluded, *, wait=False, retreat=False, resume=True):
+        lease = self._trip_lease
+        st = self._trip_site(ex, state)
+        origin = block_cell(st["pos"])
+        if not can_reach_block(ex, st, lease.pos, reach=STATION_EYE_REACH, reject_waterlogged=True):
+            if not (yield from self._trip_walk_to(ex, state, self._trip_station_anchor)):
+                raise _TripRetreat("熔炉没有已核验的短程干路，保留租约")
+            if not can_reach_block(ex, self._trip_site(ex, state), lease.pos, reach=STATION_EYE_REACH,
+                                   reject_waterlogged=True):
+                raise _TripRetreat("失去熔炉视线，保留租约")
+        before = state.count("iron_ingot")
+        if wait:
+            yield from self._poll_and_take(
+                ex, state, list(lease.pos), {"pos": list(lease.pos)}, lease.count, since=self._trip_lease_since,
+                station_kind=lease.station_kind, first_lease=lease,
+                worksite_check=lambda status: self._trip_site(ex, state, status),
+            )
+        else:
+            yield from collect_leased(ex, state, lease, check_safety=lambda: self._trip_site(ex, state))
+        gained = max(0, state.count("iron_ingot") - before)
+        self._trip_smelted += gained
+        self._trip_first_ingot |= gained > 0
+        if lease_book_for(state).get_lease(lease.pos, dimension=lease.dimension) is not lease:
+            self._trip_lease = None
+        if not retreat and gained:
+            yield from self._trip_upgrade(ex, state, excluded)
+        if self._trip_lease is None and self._trip_portable == lease.pos and (
+                sum(trip_picks(state)) > self._trip_reserve(state) and _ore_batch_reach(ex, state.st, lease.pos)):
+            view = yield from _inspect_station(ex, state, {"pos": list(lease.pos)}, station_kind=lease.station_kind)
+            if not any(window_section(view, section) for section in ("input", "output", "fuel")):
+                if (yield from reclaim_field_station(ex, state, lease.station_kind, lease.pos, dimension=lease.dimension,
+                                                     newly_placed=True, furnace_emptied=True)):
+                    self._trip_portable = None
+        if resume and not (yield from self._trip_walk_to(ex, state, origin)):
+            raise _TripRetreat("收铁后无法安全返回采矿站位")
+
+    def _trip_checkpoint(self, ex, state, excluded):
+        st = self._trip_site(ex, state)
+        if (lease := self._trip_lease) is not None:
+            far = eye_to_block_dist(st, lease.pos) >= 10.0
+            if far or (time.monotonic() >= lease.ready_at and not lease_book_for(state).iron_window_deferred(lease)):
+                yield from self._trip_take_batch(ex, state, excluded, wait=far)
+            return
+        if state.count("raw_iron_block"):
+            yield from self._unpack_raw_iron_blocks(ex, state)
+        raw = state.count("raw_iron")
+        if raw >= FIRST_TRIP_BATCH:
+            count = min(raw, self.args["count"] - self._trip_smelted)
+            key = (block_cell(st["pos"]), count, tuple(state.count(n) for n, _ in _fuels_for(state)))
+            if count > 0 and key != self._trip_batch_attempt:
+                self._trip_batch_attempt = key
+                yield from self._trip_first_fuel(ex, state, excluded)
+                yield from self.start_smelt_lease(ex, state, count=count)
+
+    def _finish_trip_smelting(self, ex, state, excluded, *, retreat):
+        if self._trip_lease is not None:
+            yield from self._trip_take_batch(ex, state, excluded, wait=True, retreat=retreat, resume=False)
+            if self._trip_lease is not None:
+                return
+        if state.count("raw_iron_block"):
+            yield from self._unpack_raw_iron_blocks(ex, state)
+        goal = self._trip_smelted + 1 if retreat else self.args["count"]
+        while (count := min(goal - self._trip_smelted, state.count("raw_iron"))) > 0:
+            yield from self._trip_first_fuel(ex, state, excluded)
+            started = yield from self.start_smelt_lease(ex, state, count=count, retreat=retreat)
+            if not started and not retreat:
+                started = yield from self.start_smelt_lease(ex, state, count=1, retreat=True)
+            if not started:
+                raise _TripRetreat("缺燃料或安全炉位，保留已采粗铁")
+            before = self._trip_smelted
+            yield from self._trip_take_batch(ex, state, excluded, wait=True, retreat=retreat, resume=False)
+            if retreat and self._trip_smelted > before:
+                card_hit("C-237", "触线撤退前就地取出至少一锭铁")
+            if self._trip_smelted == before or self._trip_lease is not None:
+                break
+
+    def _collect_long(self, ex, state, excluded):
+        for _ in range(self.args["count"] + MAX_ORE_ROUTE_FAILURES):
+            self._trip_site(ex, state)
+            if state.hp <= 10 or time.monotonic() >= self._trip_deadline:
+                raise _TripRetreat("残血或达到采掘时间边界，优先结清熔炉")
+            yield from self._trip_checkpoint(ex, state, excluded.points)
+            if self._trip_total(state) >= self.args["count"]:
+                return
+            if (yield from self._trip_sweep(ex, state, excluded.points, max_mine=12, iron_only=True)):
+                continue
+            candidates = yield from self._prospect(ex, state, excluded, in_reach_only=True, checked_wide_shallow=True)
+            if self._trip_total(state) >= self.args["count"]:
+                return
+            if not candidates:
+                raise _TripRetreat("探矿无下一块可采铁，先结清熔炉")
+            rows = [{"name": block_name(ex, p), "pos": p} for p in candidates]
+            if not (yield from self._trip_sweep(ex, state, excluded.points, max_mine=12, iron_only=True, blocks=rows)):
+                excluded.points.update(map(block_cell, candidates))
+        raise _TripRetreat("探采次数触线，先就地烧铁")
+
+    def _run_long_trip(self, ex, state):
+        self._begin_trip(ex, state, (yield from self._prepare_trip_entry(ex, state)))
+        excluded = _session_excluded_for(ex.client, state)
+        error = None
+        try:
+            yield from self._collect_long(ex, state, excluded)
+        except (EnvBlocked, MiningToolUnavailable, MineStepUnsafe, IronWindowDeferred, LocalMoveMiss) as err:
+            if self._trip_interrupted(ex, state, err):
+                raise
+            error = err
+            yield rec("iron_trip_stop", reason=str(err))
+        state.refresh_inventory(ex.client)
+        if not isinstance(error, IronWindowDeferred) and (self.has_iron_input(state) or self._trip_lease):
+            try:
+                yield from self._finish_trip_smelting(ex, state, excluded.points, retreat=error is not None)
+            except (Replan, ApiError) as err:
+                if self._trip_interrupted(ex, state, err):
+                    raise
+                self._furnace_phase = True
+                error = error or err
+                yield rec("iron_trip_smelt_deferred", reason=str(err))
+        if (error is not None and (self._trip_underground or len(self._trip_walked) > 1)
+                and (self._trip_exit_y is None or state.pos[1] < self._trip_exit_y - 4)
+                and not self._trip_interrupted(ex, state) and refresh_worksite(ex, state) is not None):
+            card_hit("C-237", "触线保存炉内进度后沿现有矿道返程")
+            try:
+                if not (yield from return_to_surface_from_mine(ex, state, target_y=self._trip_exit_y)):
+                    yield rec("iron_trip_exit_deferred", reason="未确认返表")
+            except (Replan, ApiError) as err:
+                if self._trip_interrupted(ex, state, err):
+                    raise
+                yield rec("iron_trip_exit_deferred", reason=str(err))
+        if not self._trip_smelted and self._trip_lease is None:
+            raise error or _TripRetreat("长趟采铁未取得铁锭或在途租约")
 
     def _unpack_raw_iron_blocks(self, ex: "Executor", state: "State") -> Iterator[dict]:
         deficit = max(0, self.args["count"] - state.count("raw_iron"))
@@ -1715,10 +2226,15 @@ class SmeltIron(Skill):
             return (yield from _land_for_prospect(ex, state, status)), True
 
         st0, new_shaft = yield from ensure_dry(_halt_residual_motion(ex, state))
+        long_trip = self._long_trip and not state.is_in_sealed_shelter()
+        if long_trip and not hasattr(self, "_trip_scope"):
+            self._begin_trip(ex, state, (yield from self._prepare_trip_entry(ex, state)))
+            st0 = state.st
         trail_scope = state.world_scope()
         dim = trail_scope[0]
         flooded_chunks = _flooded_chunks_for(ex.client, dim)
-        resumed = None if new_shaft else (yield from resume_iron_mine_trail(
+        anchored_lease = long_trip and self._trip_lease is not None
+        resumed = None if new_shaft or anchored_lease else (yield from resume_iron_mine_trail(
             ex, state, st0, excluded=excluded.points - excluded.walk_failed, flooded_chunks=flooded_chunks,
         ))
         resume_target = None if resumed is None else resumed.target
@@ -1749,7 +2265,7 @@ class SmeltIron(Skill):
 
         if resume_target is None:
             _check_blocked_chunk(start_chunk)
-        if state.count("stone_pickaxe") == 1 and best_pickaxe(state) == "stone_pickaxe":
+        if not long_trip and state.count("stone_pickaxe") == 1 and best_pickaxe(state) == "stone_pickaxe":
             yield from try_craft_spare_stone_pick(ex, state, surface_spare=True)
 
         memo = memo_for(state)
@@ -1776,7 +2292,7 @@ class SmeltIron(Skill):
             track_primary = existing_shaft is None
             existing_shaft = camp = None
         approach_entry = None
-        if resumed is None and existing_shaft is not None:
+        if not anchored_lease and resumed is None and existing_shaft is not None:
             low_pos = existing_shaft["lowest_pos"]
             entry_pos = existing_shaft["entry"]
             low_chunk = (int(low_pos[0]) // 16, int(low_pos[2]) // 16)
@@ -1786,7 +2302,7 @@ class SmeltIron(Skill):
                 anchor = low_pos if int(existing_shaft["lowest_y"]) >= SHALLOW_IRON_Y - 4 else entry_pos
                 if 3.0 < math.dist(start, anchor) <= 64.0:
                     approach_entry = entry_pos
-        elif resumed is None and camp is not None and camp.get("mine_entry") is not None:
+        elif not anchored_lease and resumed is None and camp is not None and camp.get("mine_entry") is not None:
             me = tuple(camp["mine_entry"])
             me_chunk = (int(me[0]) // 16, int(me[2]) // 16)
             if (me_chunk not in flooded_chunks and me_chunk not in exhausted_shafts
@@ -1819,6 +2335,10 @@ class SmeltIron(Skill):
             start_y = start[1]
             start_chunk = (start[0] // 16, start[2] // 16)
             _check_blocked_chunk(start_chunk)
+        if long_trip and start not in self._trip_walked:
+            self._anchor_trip(ex, state, start)
+        if anchored_lease and existing_shaft is not None:
+            track_primary = start in (block_cell(existing_shaft["entry"]), block_cell(existing_shaft["lowest_pos"]))
 
         surface_origin = start
         attempted_starts: set[tuple[int, int]] = set()
@@ -1839,7 +2359,7 @@ class SmeltIron(Skill):
                 return True
             return False
 
-        max_steps = min(MAX_PROSPECT_STEPS, max(PROSPECT_STEPS, start_y - SHALLOW_IRON_Y))
+        max_steps = _prospect_step_limit(start_y, long_trip)
         visited = {(x, z) for x, _, z in resumed.route} if resumed else set()
         completed_steps = 0
         shaft_start_step = 0
@@ -1873,7 +2393,7 @@ class SmeltIron(Skill):
                     and bare(get_block_snapshot(ex.client, list(resume_target), force=True).get("name")) in IRON_ORES):
                 # The old blacklist was for walking, not a dig from this newly reached stance.
                 return [list(resume_target)]
-            if candidates or state.count("raw_iron") or state.count("raw_iron_block"):
+            if candidates or (not long_trip and self.has_iron_input(state)):
                 return candidates
             # Count landings, not cuts or retries; entering the iron band never adds an extra scan.
             if not in_reach_only and completed_steps % PROSPECT_WIDE_STRIDE == 0:
@@ -1903,6 +2423,8 @@ class SmeltIron(Skill):
                 origin = block_cell(status.get("pos") or state.pos)
                 x, y, z = origin
                 if landed:
+                    if long_trip:
+                        raise _TripRetreat("离开干燥矿道，停止下探")
                     # The swim is not part of the previous shaft's return trail.
                     next_chunk = (x // 16, z // 16)
                     _check_blocked_chunk(next_chunk)
@@ -1917,6 +2439,12 @@ class SmeltIron(Skill):
                     backtracks = stance_retries = water_plug_failures = 0
                     shaft_start_step = completed_steps
                     existing_shaft, new_shaft, track_primary = None, True, True
+                if long_trip:
+                    yield from self._trip_checkpoint(ex, state, excluded.points)
+                    if self._trip_total(state) >= self.args["count"]:
+                        return []
+                    if y <= SHALLOW_IRON_Y:
+                        break
                 visited.add((x, z))
                 preferred = heading
                 if (resume_target is not None and resume_target[1] < y
@@ -1947,6 +2475,8 @@ class SmeltIron(Skill):
                     has_water = (not sealed and not start_excluded and not cooled_cuts
                                  and any(column_has_water(ex, cut) for cut in available))
                     if has_water:
+                        if long_trip:
+                            raise _TripRetreat("下一阶未证实干路，保留出口不封堵")
                         can_recover_water = (
                             completed_steps > shaft_start_step
                             or existing_shaft is not None
@@ -1974,6 +2504,8 @@ class SmeltIron(Skill):
                     elif not sealed and y >= SURFACE_RETRY_Y and shaft_steps < 4 and (
                         start_excluded or cooled_cuts or _has_surface_obstacle(ex, available)
                     ):
+                        if long_trip and self._trip_lease is not None:
+                            raise _TripRetreat("浅阶受阻，先结清当前熔炉再换位置")
                         remember_shallow_start(y)
                         new_start = yield from _retry_surface_start(
                             ex, state, status, eligible_surface_start, attempted_starts,
@@ -1987,7 +2519,9 @@ class SmeltIron(Skill):
                         start = new_start
                         start_y = start[1]
                         start_chunk = (start[0] // 16, start[2] // 16)
-                        max_steps = min(MAX_PROSPECT_STEPS, max(PROSPECT_STEPS, start_y - SHALLOW_IRON_Y))
+                        max_steps = _prospect_step_limit(start_y, long_trip)
+                        if long_trip:
+                            self._anchor_trip(ex, state, start)
                         waypoints = [[start[0] + 0.5, float(start_y), start[2] + 0.5]]
                         surface_entry = has_open_mine_ceiling(ex, waypoints[0])
                         resume_target = None
@@ -2018,10 +2552,21 @@ class SmeltIron(Skill):
                         continue
                     break
                 visited.add((pos[0], pos[2]))
+                budget = {}
+                if long_trip:
+                    keep_open = {(pos[0], pos[1] + dy, pos[2]) for dy in range(-1, 4)}
+                    yield from self._trip_guard(ex, state, cuts=3, descending=True, protected=keep_open)
+
+                    def before_dig(_):
+                        yield from self._trip_guard(ex, state, cuts=1, protected=keep_open, prepare=False)
+                        return True
+
+                    budget = dict(before_dig=before_dig, plug_caves=False)
                 try:
-                    coal_cut = False
+                    coal_cut = iron_cut = False
                     with closing(mine_step(
                         ex, state, pos, collect_ores=_IRON_VEIN_ORES, spare_pick_reserved=visited,
+                        **budget,
                     )) as cuts_flow:
                         while True:
                             try:
@@ -2029,8 +2574,10 @@ class SmeltIron(Skill):
                             except StopIteration as done:
                                 dest, _ = done.value
                                 break
-                            if step["op"] == "dig" and step["result"].get("dug") in _COAL_ORES:
-                                coal_cut = True
+                            if step["op"] == "dig":
+                                dug = bare((step.get("result") or {}).get("dug"))
+                                coal_cut |= dug in _COAL_ORES
+                                iron_cut |= dug in _IRON_VEIN_ORES
                             yield step
                 except MineStepUnsafe as err:
                     if err.reason == "cave_breach" and err.origin is not None and err.plugged_cell is not None:
@@ -2069,6 +2616,10 @@ class SmeltIron(Skill):
                 heading = (pos[0] - x, pos[2] - z)
                 waypoints.append(dest)
                 completed_steps += 1
+                if long_trip:
+                    self._trip_landing(origin, block_cell(dest))
+                    if completed_steps == MAX_PROSPECT_STEPS + 1:
+                        card_hit("C-237", "实际落地越过旧 56 级探矿上限")
                 _IRON_EARLY_STALLS.pop(state, None)
                 if track_primary:
                     if new_shaft or memo.get_mine_shaft(dimension=dim) is None:
@@ -2082,8 +2633,8 @@ class SmeltIron(Skill):
                         )
                 if coal_cut and not pickup_attempted:
                     landing = block_cell(dest)
-                    pickup_cell = yield from _pickup_stair_coal(
-                        ex, state, landing, epoch=prospect_epoch, scope=trail_scope,
+                    pickup_cell = yield from _pickup_stair_drop(
+                        ex, state, landing, epoch=prospect_epoch, scope=trail_scope, item="coal",
                     )
                     if pickup_cell is not None:
                         pickup_attempted = True
@@ -2091,12 +2642,28 @@ class SmeltIron(Skill):
                             px, py, pz = pickup_cell
                             waypoints.append([px + 0.5, float(py), pz + 0.5])
                             visited.add((px, pz))
+                            if long_trip:
+                                self._trip_landing(landing, pickup_cell)
+                if long_trip and iron_cut:
+                    landing = block_cell(state.pos)
+                    pickup_cell = yield from _pickup_stair_drop(
+                        ex, state, landing, epoch=prospect_epoch, scope=trail_scope, item="raw_iron",
+                    )
+                    if pickup_cell is not None and pickup_cell != landing:
+                        px, py, pz = pickup_cell
+                        waypoints.append([px + 0.5, float(py), pz + 0.5])
+                        visited.add((px, pz))
+                        self._trip_landing(landing, pickup_cell)
+                if long_trip and completed_steps % 2 == 0:
+                    yield from self._trip_sweep(ex, state, excluded.points, max_mine=6)
+                    if self._trip_total(state) >= self.args["count"]:
+                        return []
                 observation = observe_step(state.st)
                 if observation is not None:
                     if state.count("raw_iron_block"):
                         yield from self._unpack_raw_iron_blocks(ex, state)
                     return observation
-                if completed_steps > 0 and completed_steps % 4 == 0:
+                if not long_trip and completed_steps > 0 and completed_steps % 4 == 0:
                     yield from mine_reachable_ores_and_record(
                         ex,
                         state,
@@ -2118,19 +2685,44 @@ class SmeltIron(Skill):
                 stance = state.st if state.st.get("pos") is not None else state.pos
                 return excluded.blocks_walk(ex, stance, cell)
 
-            branch_ores = yield from branch_mine_level(
-                ex,
-                state,
-                level_y=SHALLOW_IRON_Y,
-                target_ores=IRON_ORES,
-                bonus_ores=_COAL_ORES,
-                scan_radius=16,
-                max_length=16,
-                scan_stride=3,
-                dimension=dim,
-                excluded=excluded.points,
-                skip_target=skip_target if excluded.caves else None,
-            )
+            options = {}
+            branch_stop = None
+            if long_trip:
+                yield from self._trip_checkpoint(ex, state, excluded.points)
+                if self._trip_total(state) >= self.args["count"]:
+                    return []
+
+                def guard_branch(cell):
+                    nonlocal branch_stop
+                    try:
+                        yield from self._trip_guard(ex, state, cuts=1, protected=(cell,), prepare=False)
+                    except _TripRetreat as err:
+                        branch_stop = err
+                        return False
+                    return True
+
+                yield from self._trip_guard(ex, state, cuts=2, protected=self._trip_protected())
+                options = dict(before_dig=guard_branch, on_landing=self._trip_landing,
+                               collect_bonus=self._trip_first_ingot)
+            try:
+                branch_ores = yield from branch_mine_level(
+                    ex,
+                    state,
+                    level_y=cur_end[1] if long_trip else SHALLOW_IRON_Y,
+                    target_ores=IRON_ORES,
+                    bonus_ores=_COAL_ORES,
+                    scan_radius=6 if long_trip else 16,
+                    max_length=16,
+                    scan_stride=3,
+                    dimension=dim,
+                    excluded=excluded.points | self._trip_protected() if long_trip else excluded.points,
+                    skip_target=skip_target if excluded.caves else None,
+                    **options,
+                )
+            except MineStepUnsafe as err:
+                if branch_stop is not None and err.stage == "budget":
+                    raise branch_stop from err
+                raise
             if branch_ores or state.count("raw_iron") >= 1 or state.count("raw_iron_block") >= 1:
                 return branch_ores
 
@@ -2638,6 +3230,7 @@ class SmeltIron(Skill):
         since: int,
         station_kind: Optional[str] = None,
         first_lease: FurnaceLease | None = None,
+        worksite_check: Callable[[dict], dict] | None = None,
     ) -> Iterator[dict]:
         kind = station_kind or getattr(self, "_station_kind", "furnace")
         sec = smelt_seconds_per_item(kind)
@@ -2658,6 +3251,8 @@ class SmeltIron(Skill):
         def check_safety() -> None:
             check_preempt()
             status = state.refresh_status(ex.client, max_age_s=0)
+            if worksite_check is not None:
+                worksite_check(status)
             if not _smelt_close_hostile(status):
                 check_preempt()
                 return
@@ -2721,7 +3316,8 @@ class SmeltIron(Skill):
         if not ready():
             raise Replan(f"观察熔炉 {pos} 等待 {wait_limit}s 后铁未烧完，检查燃料/原料：{view}")
         if first_lease is not None:
-            yield from collect_leased(ex, state, first_lease, view=view)
+            yield from collect_leased(ex, state, first_lease, view=view,
+                                      check_safety=check_safety if worksite_check is not None else None)
             return
         result = yield from _collect_station(
             ex,
@@ -2806,6 +3402,7 @@ class SmeltIron(Skill):
     def run(self, ex: "Executor", state: "State") -> Iterator[dict]:
         self._phase_lease: FurnaceLease | None = None
         self._picked_up_bucket = False
+        self._trip_smelted = 0
         self._furnace_phase = self.has_furnace_work(state)
         state.invalidate_inventory()
         state.refresh_inventory(ex.client)
@@ -2832,6 +3429,13 @@ class SmeltIron(Skill):
             if state.count("iron_ingot") > start_ingots:
                 return
             raise Replan(f"检查背包后：{reason}")
+        local_only = self.has_iron_input(state) and (
+            self.prospecting_cooling() or best_pickaxe(state) not in STONE_OR_BETTER_PICKS
+        )
+        if (self._long_trip and not local_only and not state.is_in_sealed_shelter()
+                and state.world_scope()[0] == "overworld"):
+            yield from self._run_long_trip(ex, state)
+            return
         remaining_goal = max(1, self.args["count"] - (state.count("iron_ingot") - start_ingots))
         if self.has_iron_input(state):
             if self.prospecting_cooling():
@@ -2948,7 +3552,7 @@ class SmeltIron(Skill):
                 )
 
     def verify_done(self, state: "State", before_counts: dict[str, int]) -> str:
-        if state.count("iron_ingot") > before_counts.get("iron_ingot", 0):
+        if getattr(self, "_trip_smelted", 0) or state.count("iron_ingot") > before_counts.get("iron_ingot", 0):
             return ""
         if getattr(self, "_picked_up_bucket", False):
             return ""

@@ -1,0 +1,225 @@
+"""Long iron trip regression scenarios with observed terrain and inventory."""
+import unittest
+from unittest.mock import patch
+
+from mcagent.runtime import EnvBlocked
+from mcagent.skills import iron
+from mcagent.skills.iron_trip import craft_trip_gear, trip_picks
+from mcagent.skills.testing import GridWorld, drive
+from mcagent.skills.world_memo import memo_for
+from test_iron import IronWorld, view
+from test_iron_stair_throttle_recovery import ProspectWorld
+
+
+class TripWorld(IronWorld):
+    def __init__(self, *, items, y=40, views=None, uses=131):
+        super().__init__(items=items, views=views)
+        self.st['pos'] = [0.5, float(y), 0.5]
+        self.blocks = {(x, y - 1, z): 'stone' for x in range(-2, 7) for z in range(-2, 4)}
+        self.held = self.boots = None
+        self.uses = uses
+        self.air_reads = 0
+
+    def status(self, *args, **kwargs):
+        if self.air_reads:
+            self.air_reads -= 1
+            self.st.update(on_ground=False, pos=[0.5, 41.2, 0.5])
+        elif not self.st['on_ground']:
+            self.st.update(on_ground=True, pos=[0.5, 40.0, 0.5])
+        return super().status(*args, **kwargs)
+
+    def inventory(self, timeout=10):
+        inv = super().inventory(timeout)
+        rows = []
+        for row in inv['items']:
+            name = row['name']
+            if name.endswith('_pickaxe'):
+                maximum = 131 if name == 'stone_pickaxe' else 250
+                for i in range(row['count']):
+                    life = self.uses if name == 'stone_pickaxe' and i == 0 else maximum
+                    rows.append({**row, 'count': 1, 'durability': [life, maximum], 'slot': len(rows)})
+            else:
+                rows.append({**row, 'slot': len(rows)})
+        inv['items'] = rows
+        inv['held'] = next((row for row in rows if row['name'] == self.held), None)
+        inv['armor'] = {'feet': {'name': self.boots} if self.boots else None}
+        return inv
+
+    def equip(self, item, slot='hand', *, stop_on=None):
+        result = super().equip(item, slot, stop_on=stop_on)
+        if slot == 'hand':
+            self.held = item
+        elif slot == 'feet':
+            self.boots = item
+        return result
+
+    def craft(self, item, count=1, *, stop_on=None):
+        recipes = {'iron_pickaxe': {'iron_ingot': 3, 'stick': 2}, 'iron_boots': {'iron_ingot': 4},
+                   'stone_pickaxe': {'cobblestone': 3, 'stick': 2}, 'crafting_table': {'oak_planks': 4},
+                   'oak_planks': {'oak_log': 1}, 'stick': {'oak_planks': 2}}
+        if item not in recipes:
+            return super().craft(item, count, stop_on=stop_on)
+        if item.endswith(('_pickaxe', '_boots')):
+            assert 'crafting_table' in self.blocks.values()
+        self.calls.append(('craft', {'item': item}))
+        for material, qty in recipes[item].items():
+            self.items[material] -= qty * count
+            assert self.items[material] >= 0, (item, material)
+        gained = count * (4 if item in ('oak_planks', 'stick') else 1)
+        self.items[item] = self.items.get(item, 0) + gained
+        return {'crafted': item, 'gained': gained}
+
+    def dig(self, pos, collect=True, *, stop_on=None):
+        name = self.blocks[tuple(pos)]
+        if name == 'gold_ore':
+            assert self.held == 'iron_pickaxe'
+        if name == 'stone':
+            assert self.held == 'stone_pickaxe' and not collect and self.uses > 0
+            self.uses -= 1
+        result = GridWorld.dig(self, pos, collect=False, stop_on=stop_on)
+        if drop := {'coal_ore': 'coal', 'gold_ore': 'raw_gold', 'iron_ore': 'raw_iron'}.get(name):
+            self.items[drop] = self.items.get(drop, 0) + 1
+            result['gained'] = {drop: 1}
+        return result
+
+
+class LongIronTripTests(unittest.TestCase):
+    def setUp(self):
+        zones = patch('mcagent.loop.starter_skills.PROTECTED_ZONES', [])
+        zones.start()
+        self.addCleanup(zones.stop)
+
+    def test_y105_reaches_y16_with_backup_and_y95_without(self):
+        class DeepWorld(ProspectWorld):
+            uses = 500
+
+            def inventory(self, timeout=10):
+                inv = super().inventory(timeout)
+                for row in inv['items']:
+                    if row['name'].endswith('_pickaxe'):
+                        row['durability'] = [self.uses, 1561]
+                inv['held'] = next(row for row in inv['items'] if row['name'] == self.st['held']['name'])
+                return inv
+
+            def dig(self, pos, collect=True, *, stop_on=None):
+                self.uses -= 1
+                return super().dig(pos, collect=collect, stop_on=stop_on)
+
+        for spare in (True, False):
+            with self.subTest(spare=spare):
+                world = DeepWorld(start_y=105, length=89, ore=(89, 16, 1), exposed_by=(89, 16, 0))
+                if spare:
+                    world.items['diamond_pickaxe'] = 1
+                    world.st['held'] = {'name': 'diamond_pickaxe'}
+                world.blocks[world.ore] = 'iron_ore'
+                ex, state = world.session()
+                skill = iron.SmeltIron(count=12)
+                flow = skill._prospect(ex, state, iron._OreExclusions(), in_reach_only=True, checked_wide_shallow=True)
+                if spare:
+                    drive(flow, ex, max_steps=1000)
+                    self.assertEqual(world.st['pos'][1], 16)
+                else:
+                    with self.assertRaises(EnvBlocked):
+                        drive(flow, ex, max_steps=1000)
+                    self.assertEqual(world.st['pos'][1], 95)
+
+    def test_canopy_moves_to_dry_rock_or_yields_to_cooldown_without_digging(self):
+        for accessible in (True, False):
+            with self.subTest(accessible=accessible):
+                world = TripWorld(y=115, items={'stone_pickaxe': 1, 'furnace': 1})
+                world.blocks = {(0, 114, 0): 'oak_leaves'}
+                if accessible:
+                    world.blocks.update({(2, 104, 0): 'stone', (3, 103, 0): 'stone'})
+                ex, state = world.session()
+                skill = iron.SmeltIron(count=12)
+                if accessible:
+                    drive(skill._prepare_trip_entry(ex, state), ex)
+                    self.assertEqual(state.pos, [2.5, 105.0, 0.5])
+                    self.assertEqual(ex.acts, ['move_to'])
+                else:
+                    with self.assertRaises(EnvBlocked) as blocked:
+                        drive(skill, ex, state)
+                    self.assertEqual(blocked.exception.missing_predicate, 'dry_ground')
+                    self.assertEqual(ex.acts, [])
+
+    def test_unknown_deep_return_reserves_three_cuts_per_level(self):
+        world = TripWorld(items={'stone_pickaxe': 1})
+        ex, state = world.session()
+        memo_for(state).set_mine_shaft((-65, 105, 0), dimension='overworld',
+                                     lowest_y=40, lowest_pos=(0, 40, 0), heading=(1, 0))
+        skill = iron.SmeltIron(count=12)
+        skill._begin_trip(ex, state, state.st)
+        with self.assertRaisesRegex(EnvBlocked, '返程耐久'):
+            drive(skill._trip_guard(ex, state, cuts=1), ex)
+        self.assertEqual(ex.acts, [])
+
+    def test_verified_niche_allows_49_or_60_use_pick_to_fund_its_replacement(self):
+        for y, uses in ((76, 49), (79, 60)):
+            with self.subTest(y=y, uses=uses):
+                world = TripWorld(y=y, uses=uses, items={'stone_pickaxe': 1, 'cobblestone': 3,
+                                                        'oak_log': 7, 'stick': 3})
+                world.blocks = {(0, y - 1, 0): 'stone', (1, y - 1, 0): 'stone'}
+                target = (1, y, 0)
+                world.blocks.update(dict.fromkeys((target, (1, y + 1, 0), (2, y, 0), (1, y, -1), (1, y, 1)), 'stone'))
+                ex, state = world.session()
+                drive(craft_trip_gear(ex, state, 'stone_pickaxe', reserve=110), ex)
+                self.assertEqual(ex.acts, ['equip', 'dig', 'craft', 'craft', 'place', 'craft', 'equip'])
+                self.assertEqual(world.blocks[target], 'crafting_table')
+                self.assertEqual(trip_picks(state, item='stone_pickaxe'), (uses - 1, 131))
+                self.assertEqual(world.held, 'stone_pickaxe')
+
+    def test_y69_without_table_site_does_not_spend_planks_or_sticks(self):
+        items = {'stone_pickaxe': 1, 'cobblestone': 3, 'oak_planks': 5, 'stick': 3}
+        world = TripWorld(y=69, uses=4, items=items)
+        world.blocks = {(0, 68, 0): 'stone'}
+        ex, state = world.session()
+        drive(craft_trip_gear(ex, state, 'stone_pickaxe', reserve=17), ex)
+        self.assertEqual(ex.acts, [])
+        self.assertEqual(world.items, items)
+
+    def test_retreat_smelted_stashed_raw_iron_before_leaving(self):
+        world = TripWorld(items={'raw_iron': 1, 'stone_pickaxe': 1, 'coal': 1}, views=[view(), view(output=1), view()])
+        world.blocks[(-1, 40, 0)] = 'furnace'
+        world.st['health'] = 9
+        ex, state = world.session()
+        steps = drive(iron.SmeltIron(count=12), ex, state)
+        self.assertEqual(state.count('iron_ingot'), 1)
+        self.assertEqual(state.count('raw_iron'), 0)
+        self.assertNotIn('dig', ex.acts)
+        self.assertTrue(any(step['op'] == 'iron_trip_stop' for step in steps))
+
+    def test_settles_then_mines_during_smelting_and_reharvests_with_iron_pick(self):
+        world = TripWorld(items={'stone_pickaxe': 1, 'raw_iron': 7, 'coal': 2, 'stick': 2, 'furnace': 1},
+                          views=[view(), view(output=7), view(), view(output=5), view()])
+        world.air_reads = 3
+        gold = (1, 40, 0)
+        world.blocks.update({gold: 'gold_ore', (0, 43, 0): 'stone',
+                             (-1, 40, 0): 'furnace', (0, 40, -1): 'crafting_table'})
+        vein = [(x, 40, 1) for x in range(1, 6)]
+        world.blocks.update(dict.fromkeys(vein, 'iron_ore'))
+        ex, state = world.session()
+        steps = drive(iron.SmeltIron(count=12), ex, state)
+        start = next(i for i, step in enumerate(steps) if step['op'] == 'smelt_lease_started')
+        dig = next(i for i, step in enumerate(steps) if step['op'] == 'dig' and tuple(step['pos']) in vein)
+        self.assertLess(start, dig)
+        self.assertEqual(world.held, 'iron_pickaxe')
+        self.assertEqual(world.boots, 'iron_boots')
+        self.assertEqual(state.count('raw_gold'), 1)
+        self.assertEqual(state.count('iron_ingot'), 5)
+        self.assertEqual(state.count('raw_iron'), 0)
+
+    def test_first_four_ore_are_loaded_before_finishing_the_vein(self):
+        world = TripWorld(items={'stone_pickaxe': 1, 'coal': 2, 'furnace': 1},
+                          views=[view(), view(output=4), view(), view(output=8), view()])
+        world.blocks[(-1, 40, 0)] = 'furnace'
+        vein = {(x, 40, z) for x in range(1, 5) for z in (1, 2, 3)}
+        world.blocks.update(dict.fromkeys(vein, 'iron_ore'))
+        ex, state = world.session()
+        steps = drive(iron.SmeltIron(count=12), ex, state)
+        start = next(i for i, step in enumerate(steps) if step['op'] == 'smelt_lease_started')
+        cuts = [i for i, step in enumerate(steps) if step['op'] == 'dig' and tuple(step['pos']) in vein]
+        self.assertEqual(len(cuts), 12)
+        self.assertLess(cuts[3], start)
+        self.assertLess(start, cuts[4])
+        self.assertEqual(state.count('iron_ingot'), 12)
+        self.assertEqual(state.count('raw_iron'), 0)

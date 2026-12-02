@@ -239,7 +239,7 @@ class RankingTelemetryStopLossAndLlmHintTests(unittest.TestCase):
 
                 starter = CampaignPlanner(target_goal="smelt_iron", min_verified="live") if day else planner
                 skill = choose(starter)
-                self.assertEqual((skill.name, skill.args["count"]), ("smelt_iron", 10))
+                self.assertEqual((skill.name, skill.args["count"]), ("smelt_iron", 12))
                 planner.record_skill_outcome(skill.name, ok=True, completed_advs=("minecraft:story/smelt_iron",))
 
                 for stock, expected in (
@@ -253,6 +253,9 @@ class RankingTelemetryStopLossAndLlmHintTests(unittest.TestCase):
                     skill = choose(planner, **stock)
                     self.assertEqual((skill.name, skill.args.get("item")), expected)
                     planner.record_skill_outcome(skill.name, ok=True)
+
+    def test_iron_trip_budget(self):
+        self.assertEqual(GOAL_MAP["smelt_iron"].budget_s, 540.0)
 
     def test_healthy_night_planner_does_not_spend_the_first_ingot_on_a_shield(self):
         state = self._empty_state()
