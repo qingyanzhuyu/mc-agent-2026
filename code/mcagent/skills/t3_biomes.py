@@ -434,7 +434,7 @@ class BoatWithGoat(_BiomeSkill):
     def _run(self, ex: Executor, state: State):
         st, radius = self._begin(ex, state), self.args["radius"]
         boat_item = yield from self._ensure_boat(ex, state)
-        goats = yield from _req_ents_or_landmark(ex, state, "goat", radius, f"半径 {radius} 格内未发现山羊", "visible_entity:goat", "jagged_peaks|frozen_peaks|snowy_slopes|meadow")
+        goats = yield from _req_ents_or_landmark(ex, state, "goat", radius, f"半径 {radius} 格内未发现山羊", "visible_entity:goat", "goat|jagged_peaks|frozen_peaks|snowy_slopes")
         st = state.refresh_status(ex.client, max_age_s=0)
         goat = min(goats, key=lambda e: eye_to_point_dist(st, e["pos"]))
         st = yield from _approach_ent(ex, state, goat, reach=5.0)

@@ -101,7 +101,7 @@ class _PendingSessionRecovery:
 
 # Dense fingerprints must not compete for the sparse structure lane's limit.
 _RADAR_SECONDARY_STRUCTURES = frozenset({
-    "powder_snow", "lush_caves", "swamp", "mangrove_swamp", "meadow", "cold_biome", "amethyst_geode",
+    "powder_snow", "lush_caves", "swamp", "mangrove_swamp", "cold_biome", "amethyst_geode",
 })
 _RADAR_BIOME_TAGS = _RADAR_SECONDARY_STRUCTURES | frozenset(BIOME_BLOCK_FINGERPRINTS)
 

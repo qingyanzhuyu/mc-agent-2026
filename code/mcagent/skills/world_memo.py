@@ -24,6 +24,7 @@ import time
 from typing import Any, Callable, Optional
 import weakref
 
+from ..cardhit import card_hit
 from ..runtime import Replan
 from .items import bare
 from .sightline import Cell, Point3, block_cell, block_center, eye_to_block_dist, point3
@@ -84,7 +85,6 @@ STRUCTURE_FINGERPRINTS: dict[str, tuple[str, ...]] = {
     "pale_garden": ("pale_oak_log", "pale_moss_block", "creaking_heart"),
     "pillager_outpost": ("white_banner", "white_wall_banner"),
     "dried_ghast": ("dried_ghast",),
-    "meadow": ("allium",),
     "swamp": ("lily_pad", "blue_orchid"),
     "mangrove_swamp": ("mangrove_log", "mangrove_roots", "muddy_mangrove_roots", "mangrove_propagule"),
     "cold_biome": ("packed_ice", "blue_ice", "snow_block"),
@@ -114,7 +114,7 @@ BIOME_BLOCK_FINGERPRINTS: dict[str, tuple[str, ...]] = {
 _RADAR_EXPLORATION_TAGS = frozenset(BIOME_BLOCK_FINGERPRINTS) | {
     "village", "ruined_portal", "pillager_outpost", "bee_nest", "stronghold",
     "trial_chambers", "nether_fortress", "bastion_remnant", "end_city",
-    "lush_caves", "pale_garden", "meadow", "swamp", "mangrove_swamp", "cold_biome",
+    "lush_caves", "pale_garden", "swamp", "mangrove_swamp", "cold_biome",
 }
 ENTITY_LANDMARK_TAGS: dict[str, tuple[str, ...]] = {
     "villager": ("village",),
@@ -130,7 +130,7 @@ ENTITY_LANDMARK_TAGS: dict[str, tuple[str, ...]] = {
     "armadillo": ("savanna",),
     "wolf": ("wolf",),
     "parrot": ("jungle",),
-    "goat": ("meadow",),
+    "goat": ("goat",),
     "tadpole": ("swamp",),
     "frog": ("swamp",),
     "sheep": ("sheep_flock",),
@@ -390,6 +390,8 @@ def structure_tags_for(names: Iterable[str], *, dimension: str | None = None) ->
 def entity_landmark_tags(entity_name: str) -> tuple[str, ...]:
     """根据实体名称映射对应的规范结构/群系地标标签（单点真相源，供 survey 与 roadside 共用）。"""
     ename = bare(entity_name).strip().lower() if isinstance(entity_name, str) else ""
+    if ename == "goat":
+        card_hit("C-337", "山羊目击不再推断草甸")
     return ENTITY_LANDMARK_TAGS.get(ename, ()) if ename else ()
 
 
@@ -1878,6 +1880,9 @@ class WorldResourceMemo:
                         meta = item.get("meta", {})
                         if not isinstance(meta, Mapping):
                             return False
+                        if k == "meadow" and (meta.get("block") == "allium" or meta.get("entity") == "goat"):
+                            card_hit("C-337", "恢复台账时淘汰旧版误报的草甸锚点")
+                            continue
                         parsed_items.append((cell, dict(meta)))
                     if parsed_items:
                         new_landmarks[(dim, k)] = parsed_items

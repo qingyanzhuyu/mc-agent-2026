@@ -16,6 +16,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Collection, Mapping, Optional, Sequence
 
+from ..cardhit import card_hit
 from ..runtime import State, has_equipped_armor
 from ..skills import REGISTRY, bind_args
 from ..skills.combat_scene import SKELETONS
@@ -80,6 +81,7 @@ class GoalSpec:
     done_predicates: tuple[str, ...] = ()      # 子目标/世界记忆复合达成谓词表达式
     requires_landmarks: tuple[str, ...] = ()   # 静默地标/群系先验门控（支持 "a|b" OR 表达式）
     biome_evidence_entities: tuple[str, ...] = ()  # 非空时，群系门控要求确认到访或邻近实体佐证
+    requires_biome_visit: bool = False         # 地标门控仅接受 /status 已到访群系，不接受指纹地标
     est_cost_without_items_s: Optional[float] = None  # 缺料时保留补料成本
     requires_prereq_items_to_plan: bool = False       # 缺触发物资时不展开整条机会链
 
@@ -1460,7 +1462,7 @@ GOALS: tuple[GoalSpec, ...] = (
         est_cost_s=240.0,
         stage="graduated",
         editable_files=_T3_BIOMES_EDITABLE,
-        requires_landmarks=("jagged_peaks|frozen_peaks|snowy_slopes|meadow",),
+        requires_landmarks=("goat|jagged_peaks|frozen_peaks|snowy_slopes",),
     ),
     GoalSpec(
         id="silk_touch_nest",
@@ -1588,7 +1590,6 @@ GOALS: tuple[GoalSpec, ...] = (
         tier="T4",
         score=30,
         skill="decorated_pot_sherds",
-        prereq_goals=("minecraft_trials_edition",),
         done_advancements=("minecraft:adventure/craft_decorated_pot_using_only_sherds",),
         budget_s=300.0,
         max_fails_per_ep=2,
@@ -1616,6 +1617,7 @@ GOALS: tuple[GoalSpec, ...] = (
         stage="graduated",
         editable_files=_T4_QUICK_EDITABLE,
         requires_landmarks=("meadow",),
+        requires_biome_visit=True,
     ),
     GoalSpec(
         id="voluntary_exile",
@@ -1671,7 +1673,7 @@ GOALS: tuple[GoalSpec, ...] = (
         tier="T4",
         score=60,
         skill="leash_frog_variants",
-        prereq_goals=("tadpole_in_a_bucket", "enter_the_end"),
+        prereq_goals=("tadpole_in_a_bucket",),
         done_advancements=("minecraft:husbandry/leash_all_frog_variants",),
         budget_s=480.0,
         max_fails_per_ep=2,
@@ -1679,8 +1681,7 @@ GOALS: tuple[GoalSpec, ...] = (
         est_cost_s=300.0,
         stage="graduated",
         editable_files=_T4_END_FROGS_EDITABLE,
-        # 仅门控产蝌蚪所需的 swamp|mangrove_swamp；冷群系可由主世界冷群系或 enter_the_end 末地兜底，
-        # 暖群系可由主世界暖群系或 enter_the_nether 下界兜底，不硬门控主世界冷/暖群系以免屏蔽跨维孵化路线。
+        # 温度变体按技能就地观察，不要求跨维度；这里只门控产蝌蚪的沼泽。
         requires_landmarks=("swamp|mangrove_swamp",),
     ),
     GoalSpec(
@@ -2351,7 +2352,8 @@ def _biome_matches(alt: str, visited_biome: str) -> bool:
 
 
 def _landmark_req_satisfied(
-    req: str, memo: Any, *, state: State | None = None, biome_evidence_entities: tuple[str, ...] = (),
+    req: str, memo: Any, *, state: State | None = None,
+    biome_evidence_entities: tuple[str, ...] = (), requires_biome_visit: bool = False,
 ) -> bool:
     alts = [a.strip().lower() for a in str(req).split("|") if a.strip()]
     if not alts:
@@ -2371,10 +2373,8 @@ def _landmark_req_satisfied(
     has_lm = getattr(memo, "has_landmark", None)
     get_biomes = getattr(memo, "biomes", None)
     for dim in _LANDMARK_DIMS:
-        if callable(has_lm):
-            for alt in alts:
-                if has_lm(alt, dimension=dim):
-                    return True
+        if not requires_biome_visit and callable(has_lm) and any(has_lm(alt, dimension=dim) for alt in alts):
+            return True
         if callable(get_biomes):
             visited = get_biomes(dimension=dim) or ()
             for alt in alts:
@@ -2396,6 +2396,7 @@ def unmet_required_landmarks(goal: GoalSpec, memo: Any, *, state: State | None =
         return tuple(goal.requires_landmarks)
     return tuple(req for req in goal.requires_landmarks if not _landmark_req_satisfied(
         req, memo, state=state, biome_evidence_entities=goal.biome_evidence_entities,
+        requires_biome_visit=goal.requires_biome_visit,
     ))
 
 
@@ -3182,6 +3183,8 @@ def rank_actionable_goals(
             shared_dependents=step_shared,
             marginal_roi=round(m_roi, 4),
         )
+        if g.id == step.step_goal.id == "leash_all_frog_variants" and "minecraft:story/enter_the_end" not in completed_advs:
+            card_hit("C-337", "未进末地也可直接推进青蛙变体")
         raw_candidates.append((prio, step))
 
     raw_candidates.sort(key=lambda item: item[0], reverse=True)

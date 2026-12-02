@@ -218,10 +218,14 @@ class HubRecoveryAndWakeupTests(unittest.TestCase):
             "form_obsidian",
             "enter_the_nether",
             "find_fortress",
-            "enter_the_end",
         ):
             self.assertIn(expected_hub, hubs, msg=f"{expected_hub} 下游数={counts.get(expected_hub)}")
             self.assertGreaterEqual(counts[expected_hub], 5)
+
+        # Frog variants no longer pull in the End chain. The remaining dependents
+        # still make entry a hub when the caller explicitly uses a lower threshold.
+        self.assertNotIn("enter_the_end", hubs)
+        self.assertIn("enter_the_end", compute_hub_goal_ids(GOALS, min_downstream=4))
 
         for leaf in ("plant_seed", "sleep_in_bed", "breed_an_animal", "lava_bucket"):
             self.assertNotIn(leaf, hubs)

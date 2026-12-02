@@ -332,7 +332,7 @@ class SubgoalsAndWorldMemoFixTests(unittest.TestCase):
 
         self.assertEqual(
             structure_tags_for(["allium", "emerald_ore", "cornflower", "azure_bluet", "oxeye_daisy"]),
-            {"meadow": ["allium"]},
+            {},
         )
 
         swamp_fp = STRUCTURE_FINGERPRINTS["swamp"]

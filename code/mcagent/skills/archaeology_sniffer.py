@@ -154,6 +154,68 @@ def _ensure_brush(ex: Executor, state: State, skill_name: str) -> Generator[dict
     refresh_inventory(ex, state)
     if state.count("brush") < 1: raise Replan("工作台合成刷子后背包未确认新增 brush")
 
+def brush_for_loot(ex: Executor, state: State, skill_name: str, *, target: str, radius: int = 24,
+                   min_sherds: int = 0) -> Generator[dict, None, None]:
+    """Brush exposed blocks; a sherd stock target requires actual inventory."""
+    is_egg = target == "sniffer_egg"
+    count = (lambda: state.count("sniffer_egg")) if is_egg else (lambda: _sherd_count(state))
+    required = min_sherds or count() + 1
+    adv = "husbandry/obtain_sniffer_egg" if is_egg else "adventure/salvage_sherd"
+    def achieved() -> bool:
+        return count() >= required or (not min_sherds and _has_adv(ex, adv))
+
+    if achieved(): return
+    yield from _ensure_brush(ex, state, skill_name)
+    blks = _ready(scan_blocks(ex, state, _SUSPICIOUS, radius=radius, limit=12, skill_name=skill_name))["blocks"]
+    if not blks:
+        moved = yield from goto_known_landmark_or_biome(ex, state, "archaeology|warm_ocean_ruins")
+        if not moved and is_egg: moved = yield from goto_known_landmark_or_biome(ex, state, "warm_ocean")
+        if moved: blks = _ready(scan_blocks(ex, state, _SUSPICIOUS, radius=radius, limit=12, skill_name=skill_name))["blocks"]
+    if not blks: raise _env_blocked(f"半径 {radius} 格内未发现可疑沙子或沙砾", "visible_block:suspicious_sand", f"半径 {radius} 格")
+    st = state.refresh_status(ex.client, max_age_s=0)
+    blks.sort(key=lambda b: (0 if (not is_egg or bare(b["name"]) == "suspicious_sand") else 1, eye_to_block_dist(st, b["pos"])))
+    memo_for(state).record_landmark("archaeology", block_cell(blks[0]["pos"]), dimension=_dim(state))
+
+    drop_pred = (lambda n: n == "sniffer_egg") if is_egg else (lambda n: n.endswith("_pottery_sherd"))
+    use_interact, approached_any, last_blocked = False, False, None
+    for blk in blks[:_MAX_BRUSH_BLOCKS]:
+        cell = block_cell(blk["pos"])
+        st = yield from _ensure_oxygen(ex, state)
+        if _obs_name(ex, cell) not in _SUSPICIOUS: continue
+        in_water = bool(st.get("in_water") or st.get("submerged") or _obs_name(ex, (cell[0], cell[1] + 1, cell[2])) in _WATER_BLOCKS)
+        try: st = yield from _approach_block(ex, state, cell, reach=DIG_EYE_REACH, allow_water=in_water)
+        except EnvBlocked as exc: last_blocked = exc; continue
+        approached_any = True
+        if hasattr(ex.client, "look"):
+            try: ex.look(pos=list(block_center(cell)))
+            except (ApiError, Replan): pass
+        strokes_left = _MAX_BRUSH_STROKES
+        while strokes_left > 0:
+            st = yield from _ensure_oxygen(ex, state)
+            if _obs_name(ex, cell) not in _SUSPICIOUS: break
+            if not can_reach_block(ex, st, cell, reach=DIG_EYE_REACH, passable=_BRUSH_PASSABLE if in_water else AIR):
+                st = yield from _approach_block(ex, state, cell, reach=DIG_EYE_REACH, allow_water=in_water)
+            if not use_interact:
+                try: receipt = ex.use_item("brush", target={"pos": list(cell)}, ms=_BRUSH_MS)
+                except Replan as exc:
+                    code, _ = failure(exc)
+                    if code not in _BRUSH_FALLBACK_CODES: raise
+                    use_interact = True; yield rec("use_item", item="brush", target={"pos": list(cell)}, error_code=code); continue
+                yield rec("use_item", receipt, item="brush", target={"pos": list(cell)}, ms=_BRUSH_MS)
+            else:
+                yield rec("interact", ex.interact(pos=list(cell), item="brush"), pos=list(cell), item="brush")
+            strokes_left -= 1
+            voxel_cache_for(state).invalidate(cell, dimension=_dim(state)); refresh_inventory(ex, state)
+            if achieved(): return
+            if _obs_name(ex, cell) not in _SUSPICIOUS: break
+        yield from _ensure_oxygen(ex, state)
+        yield from _collect_drops(ex, state, drop_pred, fallback_cell=cell, allow_water=in_water)
+        if achieved(): return
+    if not approached_any and last_blocked is not None: raise last_blocked
+    want = f"{min_sherds} 片陶片" if min_sherds else ("嗅探兽蛋" if is_egg else "陶片")
+    raise Replan(f"已刷完附近可疑方块，暂未确认获得{want}")
+
+
 class _ArchSnifferSkill(Skill):
     verified, _done_msg = "offline", "未确认考古或嗅探兽技能完成"
     def _begin(self, ex: Executor, state: State) -> dict:
@@ -186,66 +248,10 @@ class BrushArchaeology(_ArchSnifferSkill):
     def _delta_done(self, state: State, before: dict) -> bool:
         return (state.count("sniffer_egg") > before.get("sniffer_egg", 0)) if self.args["target"] == "sniffer_egg" else (
             _sherd_count(state) > sum(v for k, v in before.items() if bare(k).endswith("_pottery_sherd")))
-    def _achieved(self, ex: Executor, state: State, target: str, before_qty: int) -> bool:
-        return (state.count("sniffer_egg") > before_qty or _has_adv(ex, "husbandry/obtain_sniffer_egg")) if target == "sniffer_egg" else (
-            _sherd_count(state) > before_qty or _has_adv(ex, "adventure/salvage_sherd"))
-    def _scan_suspicious(self, ex: Executor, state: State, radius: int, target: str) -> Generator[dict, None, list[dict]]:
-        blks = _ready(scan_blocks(ex, state, _SUSPICIOUS, radius=radius, limit=12, skill_name=self.name))["blocks"]
-        if not blks:
-            moved = yield from goto_known_landmark_or_biome(ex, state, "archaeology|warm_ocean_ruins")
-            if not moved and target == "sniffer_egg": moved = yield from goto_known_landmark_or_biome(ex, state, "warm_ocean")
-            if moved: blks = _ready(scan_blocks(ex, state, _SUSPICIOUS, radius=radius, limit=12, skill_name=self.name))["blocks"]
-        if not blks: raise _env_blocked(f"半径 {radius} 格内未发现可疑沙子或沙砾", "visible_block:suspicious_sand", f"半径 {radius} 格")
-        return blks
-
     def _run(self, ex: Executor, state: State):
         self._begin(ex, state)
-        target, radius = self.args["target"], self.args["radius"]
-        before_qty = state.count("sniffer_egg") if target == "sniffer_egg" else _sherd_count(state)
-        if self._achieved(ex, state, target, before_qty): self._done = True; return
-        yield from _ensure_brush(ex, state, self.name)
-        blks = yield from self._scan_suspicious(ex, state, radius, target)
-        st = state.refresh_status(ex.client, max_age_s=0)
-        blks.sort(key=lambda b: (0 if (target != "sniffer_egg" or bare(b["name"]) == "suspicious_sand") else 1, eye_to_block_dist(st, b["pos"])))
-        memo_for(state).record_landmark("archaeology", block_cell(blks[0]["pos"]), dimension=_dim(state))
-
-        drop_pred = (lambda n: n == "sniffer_egg") if target == "sniffer_egg" else (lambda n: n.endswith("_pottery_sherd"))
-        use_interact, approached_any, last_blocked = False, False, None
-        for blk in blks[:_MAX_BRUSH_BLOCKS]:
-            cell = block_cell(blk["pos"])
-            st = yield from _ensure_oxygen(ex, state)
-            if _obs_name(ex, cell) not in _SUSPICIOUS: continue
-            in_water = bool(st.get("in_water") or st.get("submerged") or _obs_name(ex, (cell[0], cell[1] + 1, cell[2])) in _WATER_BLOCKS)
-            try: st = yield from _approach_block(ex, state, cell, reach=DIG_EYE_REACH, allow_water=in_water)
-            except EnvBlocked as exc: last_blocked = exc; continue
-            approached_any = True
-            if hasattr(ex.client, "look"):
-                try: ex.look(pos=list(block_center(cell)))
-                except (ApiError, Replan): pass
-            strokes_left = _MAX_BRUSH_STROKES
-            while strokes_left > 0:
-                st = yield from _ensure_oxygen(ex, state)
-                if _obs_name(ex, cell) not in _SUSPICIOUS: break
-                if not can_reach_block(ex, st, cell, reach=DIG_EYE_REACH, passable=_BRUSH_PASSABLE if in_water else AIR):
-                    st = yield from _approach_block(ex, state, cell, reach=DIG_EYE_REACH, allow_water=in_water)
-                if not use_interact:
-                    try: receipt = ex.use_item("brush", target={"pos": list(cell)}, ms=_BRUSH_MS)
-                    except Replan as exc:
-                        code, _ = failure(exc)
-                        if code not in _BRUSH_FALLBACK_CODES: raise
-                        use_interact = True; yield rec("use_item", item="brush", target={"pos": list(cell)}, error_code=code); continue
-                    yield rec("use_item", receipt, item="brush", target={"pos": list(cell)}, ms=_BRUSH_MS)
-                else:
-                    yield rec("interact", ex.interact(pos=list(cell), item="brush"), pos=list(cell), item="brush")
-                strokes_left -= 1
-                voxel_cache_for(state).invalidate(cell, dimension=_dim(state)); refresh_inventory(ex, state)
-                if self._achieved(ex, state, target, before_qty): self._done = True; return
-                if _obs_name(ex, cell) not in _SUSPICIOUS: break
-            yield from _ensure_oxygen(ex, state)
-            yield from _collect_drops(ex, state, drop_pred, fallback_cell=cell, allow_water=in_water)
-            if self._achieved(ex, state, target, before_qty): self._done = True; return
-        if not approached_any and last_blocked is not None: raise last_blocked
-        raise Replan(f"已刷完附近可疑方块，暂未确认获得{'嗅探兽蛋' if target == 'sniffer_egg' else '陶片'}")
+        yield from brush_for_loot(ex, state, self.name, target=self.args["target"], radius=self.args["radius"])
+        self._done = True
 
 @register
 class HatchAndRaiseSniffer(_ArchSnifferSkill):

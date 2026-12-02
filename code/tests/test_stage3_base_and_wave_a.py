@@ -375,9 +375,8 @@ class Stage3BaseExtensionsTests(_WaveATestBase):
     def test_goal_tiers_exact_order(self) -> None:
         self.assertEqual(GOAL_TIERS, ("T0_PREP", "T1", "T2", "T3", "T4_PREP", "T4"))
 
-    def test_world_memo_five_new_fingerprints_and_structure_tags(self) -> None:
+    def test_world_memo_structure_fingerprints(self) -> None:
         expected_fingerprints = {
-            "meadow": "allium",
             "swamp": "lily_pad",
             "mangrove_swamp": "mangrove_roots",
             "cold_biome": "packed_ice",
@@ -911,16 +910,16 @@ class DecoratedPotSherdsTests(_WaveATestBase):
 
     def test_happy_path_mine_pots_duplicate_sherds_and_craft_grid(self) -> None:
         blocks = _flat(-4, 4, -4, 4, y=63)
-        blocks[(2, 64, 0)] = "decorated_pot"
-        blocks[(2, 64, 1)] = "decorated_pot"
+        for cell in ((2, 64, 0), (2, 64, 1), (1, 64, -2), (2, 64, -1)):
+            blocks[cell] = "decorated_pot"
         blocks[(-2, 64, 0)] = "crafting_table"
         world = WaveAWorld(pos=(0.5, 64.0, 0.5), blocks=blocks, items={"iron_pickaxe": 1})
 
-        # Each Trial Chamber decorated_pot drops 2 identical sherds -> duplicates allowed!
+        # A patterned Trial Chamber pot supplies one sherd; duplicates are allowed in the recipe.
         def _on_dig(w: WaveAWorld, pos, collect):
             dug = w.blocks.pop(tuple(pos), "air")
             if dug == "decorated_pot" and collect:
-                w.items["flow_pottery_sherd"] = w.items.get("flow_pottery_sherd", 0) + 2
+                w.items["flow_pottery_sherd"] = w.items.get("flow_pottery_sherd", 0) + 1
             return {"dug": dug}
 
         def _on_wact(w: WaveAWorld, target, ops):
@@ -978,15 +977,15 @@ class DecoratedPotSherdsTests(_WaveATestBase):
 
     def test_navigates_to_known_trial_chambers_landmark_when_pots_out_of_range(self) -> None:
         blocks = {**_flat(-4, 4, -4, 4, y=63), **_flat(76, 84, -4, 4, y=63)}
-        blocks[(82, 64, 0)] = "decorated_pot"
-        blocks[(82, 64, 1)] = "decorated_pot"
+        for cell in ((82, 64, 0), (82, 64, 1), (80, 64, -2), (82, 64, -1)):
+            blocks[cell] = "decorated_pot"
         blocks[(78, 64, 0)] = "crafting_table"
         world = WaveAWorld(pos=(0.5, 64.0, 0.5), blocks=blocks, items={"iron_pickaxe": 1})
 
         def _on_dig(w: WaveAWorld, pos, collect):
             dug = w.blocks.pop(tuple(pos), "air")
             if dug == "decorated_pot" and collect:
-                w.items["flow_pottery_sherd"] = w.items.get("flow_pottery_sherd", 0) + 2
+                w.items["flow_pottery_sherd"] = w.items.get("flow_pottery_sherd", 0) + 1
             return {"dug": dug}
 
         world.on_dig = _on_dig
@@ -2106,7 +2105,7 @@ class WaveALedgerAndROIContractTests(_WaveATestBase):
             ],
         )
         memo = memo_for(st)
-        for lm in ("village", "pillager_outpost", "trial_chambers", "meadow"):
+        for lm in ("village", "pillager_outpost", "trial_chambers"):
             memo.record_landmark(lm, [100, 64, 100], dimension="overworld")
         ranked = rank_actionable_goals(st, active, completed_advs=completed)
         by_step = {step.step_goal.id: step for step in ranked}
@@ -2118,10 +2117,9 @@ class WaveALedgerAndROIContractTests(_WaveATestBase):
         # T4_PREP step drives allay_deliver_cake_to_note_block
         self.assertIn("prep_two_cakes", by_step)
         self.assertEqual(by_step["prep_two_cakes"].root_goal.id, "allay_deliver_cake_to_note_block")
-        # Shared prereq minecraft_trials_edition is amortized across 2 Wave A goals
-        self.assertIn("minecraft_trials_edition", by_step)
-        self.assertGreaterEqual(by_step["minecraft_trials_edition"].shared_dependents, 2)
-        self.assertGreater(by_step["minecraft_trials_edition"].marginal_roi, by_step["minecraft_trials_edition"].roi)
+        # The pot is actionable without sending a bot back through the trials prerequisite.
+        pot = "craft_decorated_pot_using_only_sherds"
+        self.assertEqual([node.id for node in by_step[pot].chain], [pot])
 
         # 2) Shared T4_PREP amortization (two scored T4 goals sharing prep_ominous_bottle)
         shared_prep = GOAL_MAP["prep_ominous_bottle"]
