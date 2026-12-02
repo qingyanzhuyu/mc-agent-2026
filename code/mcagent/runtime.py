@@ -22,6 +22,7 @@ from typing import Any, Callable, Literal, Optional
 
 import requests
 
+from .cardhit import card_hit
 from .client import ApiError, FATAL, REPLAN, RETRY, Client
 
 
@@ -123,6 +124,19 @@ def _locked(method):
 
 _SUPPORT_CACHE_TTL_S = 1.5
 _ACTIVE_RISK_ACTIONS = frozenset({"move_to", "control", "attack", "shoot", "dismount"})
+_IN_WALL_QUIET_S = 0.75
+_FOOTING_HISTORY_S = 20.0
+
+
+def _is_in_wall(source: object) -> bool:
+    return str(source or "").strip().lower().removeprefix("minecraft:") in ("in_wall", "inwall")
+
+
+@dataclass(frozen=True)
+class InWallHurt:
+    seq: int | None
+    observed_at: float
+    scope: tuple[str, int, int]
 
 
 def _edit_near_support(target: tuple, under: tuple) -> bool:
@@ -174,6 +188,9 @@ class State:
         self.sealed_shelter: Optional[dict[str, Any]] = None
         self.last_hurt_at: float = 0.0
         self.last_hurt_info: dict[str, Any] = {}
+        self._in_wall: InWallHurt | None = None
+        self._events_have_more = False
+        self._dry_footings: deque[tuple[tuple[int, int, int], float]] = deque(maxlen=8)
 
     @_locked
     def _record_death(
@@ -212,6 +229,7 @@ class State:
         self.death_epoch += 1
         self.sealed_shelter = None
         self._invalidate_support()
+        self._reset_in_wall()
         self._wake_safety()
         if self.deaths_in(60) >= 2:
             self.safe_mode_until = max(self.safe_mode_until, now_mono + self.SAFE_COOLDOWN_S)
@@ -223,11 +241,18 @@ class State:
             if self._world_dimension:
                 self._dimension_epoch += 1
             self._world_dimension = dim
+            self._reset_in_wall()
 
     @_locked
     def world_scope(self) -> tuple[str, int, int]:
         """维度、死亡计数、切维计数；切回原维度也改变 scope。"""
         return self._world_dimension or "overworld", self.death_epoch, self._dimension_epoch
+
+    def _reset_in_wall(self) -> None:
+        self._in_wall = None
+        self._dry_footings.clear()
+        if isinstance(self.safety_intent, dict) and self.safety_intent.get("kind") == "in_wall":
+            self.safety_intent = None
 
     # ---- 更新
     def _update_support_site(self) -> None:
@@ -300,6 +325,17 @@ class State:
                     self._record_death(mono_ts=now_mono - max(0.0, age_s), server_t_ms=ld_t_ms)
                 else:
                     self._seen_death_t_ms.add(ld_t_ms)
+        if (
+            (site := self._support_site) is not None and self._in_wall is None
+            and st.get("ready") and st.get("on_ground") is True
+            and not (st.get("submerged") or st.get("in_lava") or st.get("dimension_changing"))
+        ):
+            x, _, z = site[-1]
+            cell = (x, site[-2], z)
+            if self._dry_footings and self._dry_footings[-1][0] == cell:
+                self._dry_footings[-1] = (cell, now_mono)
+            else:
+                self._dry_footings.append((cell, now_mono))
 
     @_locked
     def set_inventory(self, inv: dict) -> None:
@@ -406,6 +442,39 @@ class State:
         return self.active_escape_intent
 
     @_locked
+    def get_in_wall(self) -> InWallHurt | None:
+        return self._in_wall if self.st.get("alive", True) else None
+
+    @_locked
+    def recent_dry_footings(self) -> tuple[tuple[int, int, int], ...]:
+        if self._in_wall is None:
+            return ()
+        cutoff = self._in_wall.observed_at - _FOOTING_HISTORY_S
+        return tuple(cell for cell, at in reversed(self._dry_footings) if at >= cutoff)
+
+    @_locked
+    def clear_in_wall(self, hit: InWallHurt, pos: tuple[float, float, float]) -> bool:
+        """A fresh clearance observation cannot consume a newer hurt or a changed stance."""
+        if (
+            self._in_wall is not hit or self._events_have_more
+            or self.events_at < hit.observed_at + _IN_WALL_QUIET_S
+            or not self.st.get("ready") or not self.st.get("alive", True) or self.st.get("on_ground") is not True
+            or any(self.st.get(k) for k in ("in_water", "submerged", "in_lava", "in_vehicle"))
+            or tuple(self.st.get("pos") or ()) != pos
+        ):
+            return False
+        self._in_wall = None
+        if _is_in_wall(self.last_hurt_info.get("source")):
+            self.last_hurt_at = 0.0
+            self.last_hurt_info = {}
+        if isinstance(self.safety_intent, dict) and self.safety_intent.get("kind") == "in_wall":
+            self.safety_intent = None
+        return True
+
+    def in_wall_quiet_remaining(self, hit: InWallHurt) -> float:
+        return max(0.0, hit.observed_at + _IN_WALL_QUIET_S - time.monotonic())
+
+    @_locked
     def clear_recent_hurt(self) -> None:
         self.last_hurt_at = 0.0
         self.last_hurt_info = {}
@@ -427,9 +496,10 @@ class State:
         with self._lock:
             booting = not self._events_booted
             last_seq = self.last_seq
+            scope = self.world_scope()
         if not booting:
             result = client.events(since=last_seq, limit=limit)
-            return self._consume_events(result)
+            return self._consume_events(result, observed_scope=scope)
 
         combined: list[dict] = []
         still_more = False
@@ -446,12 +516,13 @@ class State:
         )
 
     @_locked
-    def _consume_events(self, result: dict) -> list[dict]:
+    def _consume_events(self, result: dict, *, observed_scope: tuple[str, int, int] | None = None) -> list[dict]:
         was_booted = self._events_booted
         out = result.get("events") or []
         self.last_seq = result.get("last_seq", self.last_seq)
         self.events.extend(out)
-        if not result.get("has_more"):
+        self._events_have_more = bool(result.get("has_more"))
+        if not self._events_have_more:
             self._events_booted = True
         self.events_at = time.monotonic()
 
@@ -473,6 +544,7 @@ class State:
                     self.invalidate_inventory()
                     self.last_hurt_at = 0.0
                     self.last_hurt_info = {}
+                    self._reset_in_wall()
                     self.safety_intent = None
                     if was_booted:
                         self._record_death(mono_ts=now_mono, server_t_ms=ev_t_ms, seq=seq)
@@ -489,6 +561,7 @@ class State:
                 elif etype == "spawn":
                     self.last_hurt_at = 0.0
                     self.last_hurt_info = {}
+                    self._reset_in_wall()
                     if was_booted:
                         self._invalidate_support()
                         self._wake_safety()
@@ -503,6 +576,14 @@ class State:
                         "damage": ev.get("damage"),
                         "health": ev.get("health"),
                     }
+                    if (
+                        _is_in_wall(ev.get("source")) and self.st.get("alive", True)
+                        and (observed_scope is None or observed_scope == self.world_scope())
+                        and (ev_t_ms is None or ref_t_ms - ev_t_ms <= 4000)
+                    ):
+                        if self._in_wall is None:
+                            card_hit("C-195", "新鲜 in_wall 受伤锁存为独立物理险情")
+                        self._in_wall = InWallHurt(seq, now_mono, self.world_scope())
                 elif etype == "death_loop":
                     self.safe_mode_until = max(self.safe_mode_until, now_mono + self.SAFE_COOLDOWN_S)
         return out
@@ -1146,6 +1227,8 @@ class Safety:
         if st.get("submerged") and oxygen is not None and float(oxygen) < self.config.oxygen_warn:
             add("surface", f"氧气 {oxygen}")
         support = s.get_support()
+        if (hit := s.get_in_wall()) is not None:
+            add("in_wall", f"方块窒息 hurt(source=in_wall, seq={hit.seq})", hurt_seq=hit.seq)
         if (
             support.get("risk")
             and time.monotonic() - support.get("at", 0) <= self.config.support_ttl_s
@@ -1248,7 +1331,7 @@ class Safety:
             )
             emitted_flee = True
         recent_hurt = s.get_recent_hurt(max_age_s=4.0) if hasattr(s, "get_recent_hurt") else None
-        if isinstance(recent_hurt, dict):
+        if isinstance(recent_hurt, dict) and not _is_in_wall(recent_hurt.get("source")):
             hurt_src = str(recent_hurt.get("source") or "").strip().lower()
             src_ent = recent_hurt.get("source_entity") if isinstance(recent_hurt.get("source_entity"), dict) else {}
             att_ent = recent_hurt.get("likely_attacker") if isinstance(recent_hurt.get("likely_attacker"), dict) else {}
@@ -1765,8 +1848,9 @@ class Executor:
 
         return self.act("move_to", _call, retries=retries)
 
-    def dig(self, pos, collect: bool = True, *, stop_on=None) -> dict:
-        return self.act("dig", lambda: self.client.dig(pos, collect=collect, stop_on=stop_on), _block_pos=pos)
+    def dig(self, pos, collect: bool = True, *, stop_on=None, retries: int = 2) -> dict:
+        return self.act("dig", lambda: self.client.dig(pos, collect=collect, stop_on=stop_on),
+                        retries=retries, _block_pos=pos)
 
     def place(self, item, pos=None, *, stop_on=None) -> dict:
         return self.act("place", lambda: self.client.place(item, pos, stop_on=stop_on), _block_pos=pos)
@@ -2287,6 +2371,8 @@ class SafetyMonitor:
             if h["severity"] == "urgent" and not _same_escape_kind(active_escape, h["kind"])
         ]
         keys = {h["kind"] for h in urgent}
+        if active_escape == "in_wall" and any(h["kind"] == "in_wall" for h in hazards):
+            keys.add("in_wall")  # Keep a continuous suffocation episode latched during its own escape.
         # 持续存在的危险不重新触发；解除后也要过冷静期，防止阈值抖动。
         if reconcile:
             self._active.intersection_update(keys)

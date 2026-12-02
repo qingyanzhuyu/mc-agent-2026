@@ -1,0 +1,224 @@
+"""Offline coverage of suffocation preemption, retreat and independent clearance."""
+from __future__ import annotations
+
+import math
+import threading
+import unittest
+from unittest.mock import patch
+
+from mcagent.client import ApiError
+from mcagent.loop import CampaignPlanner, LoopConfig, MainLoop, RulePlanner
+from mcagent.runtime import Replan, Safety, SafetyMonitor
+from mcagent.skills.base import Skill, _COOLDOWN, rec
+from mcagent.skills.safety_escape import EmergencyEscape
+from mcagent.skills.testing import GridWorld, drive
+
+
+class Tunnel(GridWorld):
+    def __init__(self, *, safe_floor=True, obstruction="stone", lands=True):
+        blocks = {(0, 23, 0): "stone", (0, 26, 0): "stone", (1, 23, 0): "stone"}
+        if not safe_floor:
+            del blocks[0, 23, 0]
+        if obstruction:
+            blocks[1, 25, 0] = obstruction
+        super().__init__(pos=(0.5, 24, 0.5), blocks=blocks)
+        self.st.update(dimension="overworld")
+        self.lands = lands
+        self.hits = []
+        self.dig_started = threading.Event()
+        self.dig_stopped = threading.Event()
+        self.block_dig = False
+
+    def hurt(self, source="in_wall", **fields):
+        self.hits.append(dict(fields, seq=len(self.hits) + 1, type="hurt", source=source))
+        self.st["health"] -= 1
+
+    def events(self, since=0, limit=100):
+        return {"events": self.hits[since:since + limit], "last_seq": min(since + limit, len(self.hits))}
+
+    def control(self, **keys):
+        self.calls.append(("control", keys))
+        if self.lands and keys.get("forward") and abs(keys.get("yaw", 0) - math.pi / 2) < 0.01:
+            self.st["pos"] = [0.5, 24, 0.5]
+        # Even a stationary failure can have an apparently successful receipt.
+        return {"pos": [0.5, 24, 0.5], "moved": 0.9}
+
+    def wait_ready(self, timeout=120):
+        return self.status()
+
+    def advancements(self, **kwargs):
+        return {"advancements": []}
+
+    def get_block(self, pos, *, use_cache=True):
+        block = super().get_block(pos)
+        if block["name"] == "stone":
+            block.update(diggable=True, harvest_tool_ok=True)
+        return block
+
+    def dig(self, pos, collect=True, *, stop_on=None):
+        if self.block_dig:
+            self.dig_started.set()
+            if not self.dig_stopped.wait(2):
+                raise AssertionError("safety never stopped the ordinary dig")
+            raise ApiError("interrupted", "stopped")
+        return super().dig(pos, collect=collect, stop_on=stop_on)
+
+    def stop(self):
+        self.dig_stopped.set()
+        return super().stop()
+
+
+class InWallEscapeTests(unittest.TestCase):
+    def setup_tunnel(self, **kwargs):
+        world = Tunnel(**kwargs)
+        ex, state = world.session()
+        state.drain(world)  # Start after the initial historical-event sync.
+        world.st["pos"] = [1.4, 24, 0.5]
+        state.set_status(world.status())
+        return world, ex, state
+
+    def choose(self, state):
+        # A directed ordinary skill must also yield to the physical hazard.
+        planner = CampaignPlanner(mode="focus", focus_skill="mine_stone", min_verified="offline")
+        decision = planner.select(state, [])
+        self.assertIsInstance(decision.skill, EmergencyEscape)
+        self.assertEqual(decision.skill.args["intent"], "in_wall")
+        self.assertTrue(decision.safety_escape)
+        return decision.skill
+
+    @patch("mcagent.runtime._IN_WALL_QUIET_S", 0)
+    def test_first_hurt_preempts_dig_and_retreat_is_verified(self):
+        world, ex, state = self.setup_tunnel()
+        world.block_dig = True
+        monitor = SafetyMonitor(world, state, ex)
+        interrupted = []
+
+        def dig():
+            try:
+                ex.dig([2, 24, 0])
+            except Replan as err:
+                interrupted.append(err)
+
+        worker = threading.Thread(target=dig, daemon=True)
+        worker.start()
+        self.assertTrue(world.dig_started.wait(2))
+        try:
+            world.hurt("minecraft:inWall", likely_attacker={"name": "zombie"})
+            hazard = monitor.tick(force_status=True)
+        finally:
+            worker.join(2)
+        self.assertFalse(worker.is_alive())
+        self.assertEqual((hazard["kind"], hazard["severity"]), ("in_wall", "urgent"))
+        self.assertEqual([h["kind"] for h in Safety().hazards(state)], ["in_wall"])
+        self.assertEqual(len(interrupted), 1)
+
+        skill = self.choose(state)
+        flow = skill.run(ex, state)
+        self.assertEqual(next(flow)["op"], "control")
+        world.hurt("in_wall")
+        monitor.tick(force_status=True)
+        self.assertEqual([op for op, _ in world.calls], ["stop", "control"])
+        # The extra event arrived before the post-action status and must not clear.
+        with self.assertRaisesRegex(Replan, "窒息未解除"):
+            next(flow)
+        self.assertEqual(Safety().check(state)["kind"], "in_wall")
+        # On the next decision the observed resting place is clear, and no hurt repeats.
+        retry = self.choose(state)
+        self.assertEqual(drive(retry, ex, state), [])
+        self.assertEqual(retry.verify_done(state), "")
+        self.assertFalse(any(h["kind"] == "in_wall" for h in Safety().hazards(state)))
+
+    @patch("mcagent.runtime._IN_WALL_QUIET_S", 0)
+    def test_verified_retreat_completes_after_one_short_control(self):
+        world, ex, state = self.setup_tunnel()
+        world.hurt()
+        state.drain(world)
+        skill = self.choose(state)
+        self.assertEqual([step["op"] for step in drive(skill, ex, state)], ["control"])
+        self.assertEqual(state.pos, [0.5, 24, 0.5])
+        self.assertEqual(skill.verify_done(state), "")
+        self.assertIsNone(Safety().check(state))
+
+    def test_missing_support_and_fake_control_receipt_keep_normal_mining_blocked(self):
+        for safe_floor, expected_ops in ((False, []), (True, ["control"])):
+            with self.subTest(safe_floor=safe_floor):
+                world, ex, state = self.setup_tunnel(safe_floor=safe_floor, lands=False, obstruction="bedrock")
+                world.hurt()
+                state.drain(world)
+                with self.assertRaisesRegex(Replan, "窒息未解除"):
+                    drive(self.choose(state), ex, state)
+                self.assertEqual([op for op, _ in world.calls], expected_ops)
+                # Other damage must not overwrite or time out an unresolved collision.
+                world.hurt("fall")
+                with patch("mcagent.runtime.time.monotonic", return_value=state.events_at + 10):
+                    state.drain(world)
+                    self.assertEqual(RulePlanner(min_verified="offline").choose(state).skill.args["intent"], "in_wall")
+
+    @patch("mcagent.runtime._IN_WALL_QUIET_S", 0)
+    def test_digs_only_the_intersecting_non_support_block(self):
+        world, ex, state = self.setup_tunnel(safe_floor=False)
+        world.hurt()
+        state.drain(world)
+        skill = self.choose(state)
+        self.assertEqual([step["pos"] for step in drive(skill, ex, state)], [[1, 25, 0]])
+        self.assertEqual(world.blocks[1, 23, 0], "stone")
+        self.assertEqual(skill.verify_done(state), "")
+
+    def test_loop_stops_ordinary_mining_after_hurt_receipt_even_without_monitor(self):
+        class MineStone(Skill):
+            name = "mine_stone"
+            goal = "acq:cobblestone"
+
+            def run(self, ex, state):
+                yield rec("dig", ex.dig([2, 24, 0]))
+
+        class HurtWhileMining(Tunnel):
+            def dig(self, pos, collect=True, *, stop_on=None):
+                self.calls.append(("dig", {"pos": pos}))
+                self.st["pos"] = [1.4, 24, 0.5]
+                self.hurt()
+                raise ApiError("interrupted", "Action dig interrupted by hurt", {"cause": "hurt"})
+
+        world = HurtWhileMining(safe_floor=False, obstruction="bedrock")
+        ex, state = world.session()
+        planner = CampaignPlanner(mode="focus", focus_skill="mine_stone", min_verified="offline",
+                                  registry={"mine_stone": MineStone, "emergency_escape": EmergencyEscape})
+        config = LoopConfig(mode="focus", enable_monitor=False, enable_roadside_scan=False, idle_sleep_s=0)
+        with patch.dict(_COOLDOWN, clear=True):
+            result = MainLoop(world, state, ex, planner, config=config, log=lambda *_: None).run()
+        self.assertEqual(result.skills_completed, 0)
+        self.assertEqual([op for op, _ in world.calls], ["dig", "stop"])
+        self.assertIn("窒息未解除", result.stop_reason)
+        self.assertEqual(Safety().check(state)["kind"], "in_wall")
+
+    @patch("mcagent.runtime._IN_WALL_QUIET_S", 0)
+    def test_open_body_after_one_hurt_requires_no_action(self):
+        world, ex, state = self.setup_tunnel(obstruction=None)
+        world.hurt()
+        state.drain(world)
+        skill = self.choose(state)
+        self.assertEqual(drive(skill, ex, state), [])
+        self.assertIsNone(Safety().check(state))
+
+    def test_other_hurt_and_previous_dimension_do_not_trigger_suffocation(self):
+        world, _, state = self.setup_tunnel()
+        for source in ("fall", "mob_attack"):
+            world.hurt(source)
+            state.drain(world)
+            self.assertNotIn("in_wall", [h["kind"] for h in Safety().hazards(state)])
+        world.hurt()
+        state.drain(world)
+        skill = self.choose(state)
+        world.st.update(dimension="the_nether")
+        state.set_status(world.status())
+        self.assertNotIn("in_wall", [h["kind"] for h in Safety().hazards(state)])
+        self.assertFalse(skill.can_start(state))
+
+    def test_death_event_clears_old_hurt_even_if_status_already_observed_death(self):
+        world, _, state = self.setup_tunnel()
+        world.hurt(t=1000)
+        world.hits.append({"seq": 2, "t": 1100, "type": "death"})
+        world.st["last_death"] = {"t": 1100}
+        state.set_status(world.status())
+        state.drain(world)
+        self.assertNotIn("in_wall", [h["kind"] for h in Safety().hazards(state)])

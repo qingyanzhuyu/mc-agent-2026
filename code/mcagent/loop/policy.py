@@ -235,6 +235,12 @@ def _night_shelter_reason(state: State) -> Optional[str]:
 def _extract_escape_intent(state: State, *, physical_only: bool = False) -> Optional[tuple[str, str]]:
     """提取需要立即脱险的安全意图（兼容 dict/str 格式的 `state.safety_intent` 及直读物理险情）。"""
     st = state.snapshot()
+    if (hit := state.get_in_wall()) is not None:
+        if st.get("in_lava"):
+            return "escape_lava", "in_lava"
+        if st.get("submerged") or st.get("in_water"):
+            return "surface", "方块窒息且处于水中"
+        return "in_wall", f"hurt(source=in_wall, seq={hit.seq})"
     raw = None if physical_only else getattr(state, "safety_intent", None)
     kind = ""
     why = ""
@@ -1106,6 +1112,8 @@ class RulePlanner:
             return None
         args: dict[str, Any] = {}
         intent_param = cls.params.get("intent")
+        if intent == "in_wall" and (intent_param is None or intent not in (intent_param.choices or ())):
+            return None  # Physical suffocation must never fall back to hostile escape.
         if intent_param is not None:
             choices = tuple(intent_param.choices or ())
             if choices:
@@ -1145,6 +1153,11 @@ class RulePlanner:
         if extracted is None:
             return None
         intent, why = extracted
+        if state.get_in_wall() is not None:
+            esc = self._build_emergency_escape(intent, state, confirmed=True)
+            if esc is None or esc.is_cooling(state):
+                return PlanDecision(None, "idle", f"窒息未解除，暂停其他作业 ({why})")
+            return PlanDecision(esc, "rule", f"方块窒息应急脱险 ({why})", safety_escape=True)
         esc = self._build_emergency_escape(intent, state, confirmed=relog_reason is not None or urgent)
         if esc is not None:
             return PlanDecision(esc, "rule", f"安全意图应急脱险 ({intent}: {why})", safety_escape=True)
@@ -1532,6 +1545,8 @@ class RulePlanner:
         """在一切目标之上的致命抢占脱险、生存补给、`safe_mode` 避险与软安全意图处理。"""
         self._last_selected_goal_id = None
         st = state.snapshot()
+        if state.get_in_wall() is not None:
+            return self._choose_safety_escape(state)
         shelter = shelter_at_stance(state, st)
         if shelter is not None and (shelter.get("opening") or should_open_shelter(state, st)):
             return self._choose_shelter_work(state, st, shelter)
@@ -2828,6 +2843,8 @@ class CampaignPlanner:
         return choice
 
     def _select_skill(self, state: State, recent_failures: list[str]) -> PlanDecision:
+        if state.get_in_wall() is not None:
+            return self.rules.choose_urgent_survival_or_safe_mode(state) or PlanDecision(None, "idle", "复核窒息状态")
         if mine_exit_recovery_active(state):
             self._last_selected_goal_id = self.rules._last_selected_goal_id = None
             recovery = self.rules.choose_urgent_survival_or_safe_mode(state)

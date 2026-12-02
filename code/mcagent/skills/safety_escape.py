@@ -134,9 +134,9 @@ def _fallback_escape_step(ex: Any, state: Any, intent: str) -> Generator[dict, N
 @register
 class EmergencyEscape(Skill):
     name = "emergency_escape"
-    description = "响应安全意图执行上浮上岸、灭火或脱离敌对生物"
+    description = "响应安全意图：上浮、灭火、脱离敌怪或方块窒息"
     params = {
-        "intent": Param(str, "紧急安全意图", default="surface", choices=("surface", "flee", "douse")),
+        "intent": Param(str, "紧急安全意图", default="surface", choices=("surface", "flee", "douse", "in_wall")),
     }
     goal = "safety:{intent}"
     cooldown_s = 1.0
@@ -147,9 +147,12 @@ class EmergencyEscape(Skill):
     _sealed_corridor: bool = False
     _cover_taken: bool = False
     _pit_exit_threat: Optional[int] = None
+    _wall_cleared: bool = False
 
     @staticmethod
     def _has_active_hazard(state: Any) -> bool:
+        if callable(get_in_wall := getattr(state, "get_in_wall", None)) and get_in_wall() is not None:
+            return True
         intent_raw = getattr(state, "safety_intent", None)
         if isinstance(intent_raw, str) and intent_raw.strip():
             return True
@@ -178,6 +181,8 @@ class EmergencyEscape(Skill):
         return "" if cls._has_active_hazard(state) else "当前无紧急安全风险"
 
     def can_start(self, state) -> bool:
+        if self.args["intent"] == "in_wall":
+            return state.get_in_wall() is not None
         return self._has_active_hazard(state)
 
     def run(self, ex, state):
@@ -195,6 +200,11 @@ class EmergencyEscape(Skill):
             setter(intent)
         try:
             escape_step = _resolve_escape_hazard_step()
+            if intent == "in_wall":
+                self._wall_cleared = bool(escape_step and (yield from escape_step(ex, state, intent)))
+                if not self._wall_cleared:
+                    raise Replan("窒息未解除：无已验证安全退路，或净空/伤害后验未通过")
+                return True
             if escape_step is not None:
                 gen = escape_step(ex, state, intent)
                 sealed_places = 0
@@ -239,6 +249,9 @@ class EmergencyEscape(Skill):
     def verify_done(self, state, before_counts=None) -> str:
         st = _state_dict(state)
         intent = self.args["intent"]
+        if intent == "in_wall":
+            return "" if self._wall_cleared and state.get_in_wall() is None else "窒息未解除：尚未确认净空且无新受伤"
+
 
         if intent == "surface":
             in_water = bool(st.get("in_water"))

@@ -13,6 +13,7 @@ from contextlib import closing
 from itertools import groupby, islice
 from typing import TYPE_CHECKING, Any, Callable, Generator, Optional
 
+from ..cardhit import card_hit
 from ..client import ApiError
 from ..runtime import Replan, effective_hostile_flee_dist, has_equipped_armor
 from . import nav, nav_control
@@ -21,11 +22,12 @@ from .items import (
     AIR, NAV_FAIL_CODES, PICKAXE_ORDER, bare, best_pickaxe, is_clear_space, is_safe_solid_floor,
     pick_placeable, total_placeable,
 )
+from .mining import SOLID_SUPPORT
 from .sightline import DIG_EYE_REACH, block_cell, can_reach_block, eye_pos, eye_to_block_dist, voxel_line_cells
-from .voxel_cache import has_batch_get_blocks, voxel_cache_for
+from .voxel_cache import client_get_blocks_batch, has_batch_get_blocks, voxel_cache_for
 
 if TYPE_CHECKING:
-    from ..runtime import Executor, State
+    from ..runtime import Executor, InWallHurt, State
 
 Cell = tuple[int, int, int]
 PLACE_EYE_REACH: float = DIG_EYE_REACH
@@ -3370,8 +3372,184 @@ def _flee_hostile(ex: "Executor", state: "State") -> Generator[dict, None, bool]
     return False
 
 
+_WALL_HALF_WIDTH = 0.35  # 0.3 player half-width + 0.05 status rounding.
+_WALL_FLOORS = SOLID_SUPPORT | {"bedrock", "obsidian", "netherrack", "blackstone", "basalt"}
+_FALLING_ROOF = {"sand", "red_sand", "gravel", "suspicious_sand", "suspicious_gravel",
+                 "anvil", "chipped_anvil", "damaged_anvil", "pointed_dripstone"}
+
+
+def _wall_stance(st: dict) -> tuple[float, float, float] | None:
+    if (not st.get("ready") or not st.get("alive", True)
+            or any(st.get(k) for k in ("in_water", "submerged", "in_lava", "in_vehicle"))):
+        return None
+    return _valid_vec3(st.get("pos"))
+
+
+def _wall_columns(start: Sequence[float], end: Sequence[float]) -> Iterator[tuple[int, int]]:
+    # Only used for a short one-column transition; a bounding rectangle safely overapproximates the sweep.
+    w = _WALL_HALF_WIDTH
+    for x in range(math.floor(min(start[0], end[0]) - w), math.floor(max(start[0], end[0]) + w) + 1):
+        for z in range(math.floor(min(start[2], end[2]) - w), math.floor(max(start[2], end[2]) + w) + 1):
+            yield x, z
+
+
+def _wall_body(pos: tuple[float, float, float]) -> tuple[Cell, ...]:
+    y = pos[1]
+    return tuple((x, h, z) for x, z in _wall_columns(pos, pos)
+                 for h in range(math.floor(y), math.ceil(y + nav.PLAYER_HEIGHT + 0.05)))
+
+
+def _wall_name(block: dict) -> str:
+    return "" if _is_water_cell(block) else bare(block.get("name"))
+
+
+def _wall_clear(ex: "Executor", st: dict, pos: tuple[float, float, float]) -> bool:
+    if st.get("on_ground") is not True:
+        return False
+    x, y, z = pos
+    floor = (math.floor(x), math.floor(y - 0.01), math.floor(z))
+    body = _wall_body(pos)
+    blocks = client_get_blocks_batch(ex.client, [floor, *body], use_cache=False)
+    return (_wall_name(blocks[floor]) in _WALL_FLOORS
+            and all(_wall_name(blocks[cell]) in _COVERED_AIR for cell in body))
+
+
+def _confirm_wall_clear(ex: "Executor", state: "State", hit: "InWallHurt", target: Cell) -> bool:
+    while delay := state.in_wall_quiet_remaining(hit):
+        time.sleep(min(delay, 0.15))
+        state.drain(ex.client)
+        if state.get_in_wall() is not hit:
+            return False
+    st = _refresh_status(ex, state)
+    pos = _wall_stance(st)
+    if (pos is None or state.world_scope() != hit.scope or block_cell(pos) != target
+            or not _wall_clear(ex, st, pos)):
+        return False
+    state.drain(ex.client)
+    if not state.clear_in_wall(hit, pos):
+        return False
+    card_hit("C-195", "新鲜站位净空且无新 in_wall，解除锁存")
+    ex.log(f"  [safety] 窒息解除: hurt_seq={hit.seq} pos={pos} grounded=true no_new_in_wall=true")
+    return True
+
+
+def _wall_retreat(ex: "Executor", pos: tuple[float, float, float], target: Cell) -> dict | None:
+    sx, sy, sz = block_cell(pos)
+    tx, ty, tz = target
+    height = ty - sy
+    if abs(tx - sx) + abs(tz - sz) != 1 or abs(height) > 1 or pos[1] - sy > 0.1:
+        return None
+    end = (tx + 0.5, ty, tz + 0.5)
+    dx, dz = end[0] - pos[0], end[2] - pos[2]
+    # Level movement uses the vanilla sneak edge guard. A descent cannot sneak across
+    # the lip, so it requires a supported runout and never jumps.
+    if height == -1:
+        length = math.hypot(dx, dz)
+        end = (end[0] + 0.55 * dx / length, ty, end[2] + 0.55 * dz / length)
+    floors = {(tx, ty - 1, tz)}
+    clear = set()
+    for x, z in _wall_columns(pos, end):
+        if (x, z) == (sx, sz):
+            if height == 1:
+                floors.add((x, sy - 1, z))
+                clear.update(((x, sy + 2, z), (x, sy + 3, z)))
+            continue  # Existing intersection is what we are trying to leave.
+        if (x, z) == (tx, tz):
+            clear.update((x, y, z) for y in range(ty, max(ty + 2, sy + (4 if height == 1 else 2))))
+        elif height == -1 and (x - tx, z - tz) == (tx - sx, tz - sz):
+            floors.add((x, ty - 1, z))
+            clear.update((x, y, z) for y in range(ty, sy + 2))
+        else:
+            return None  # Do not cross an unverified side column.
+    blocks = client_get_blocks_batch(ex.client, [*sorted(floors), *sorted(clear)], use_cache=False)
+    if (any(_wall_name(blocks[cell]) not in _WALL_FLOORS for cell in floors)
+            or any(_wall_name(blocks[cell]) not in _COVERED_AIR for cell in clear)):
+        return None
+    return dict(forward=True, sneak=height != -1, jump=height == 1,
+                yaw=math.atan2(-dx, -dz), ms=700 if height == 0 else (375 if height == 1 else 200))
+
+
+def _wall_cut(ex: "Executor", st: dict, pos: tuple[float, float, float],
+              footings: Sequence[Cell]) -> Cell | None:
+    if st.get("on_ground") is not True:
+        return None
+    x, y, z = pos
+    floor = (math.floor(x), math.floor(y - 0.01), math.floor(z))
+    body = _wall_body(pos)
+    blocks = client_get_blocks_batch(ex.client, [floor, *body], use_cache=False)
+    blockers = [cell for cell in body if _wall_name(blocks[cell]) not in _COVERED_AIR]
+    if len(blockers) != 1 or _wall_name(blocks[floor]) not in _WALL_FLOORS:
+        return None
+    target = blockers[0]
+    bx, by, bz = target
+    block = blocks[target]
+    if (by < y or (st.get("sneaking") and by >= y + 1.5) or not nav.overlaps_player_aabb(pos, target)
+            or (bx, by + 1, bz) in footings
+            or _wall_name(block) not in SOLID_SUPPORT | {"gravel", "sand", "red_sand"}
+            or block.get("diggable") is not True or block.get("harvest_tool_ok") is not True):
+        return None
+    above = (bx, by + 1, bz)
+    neighbors = [above, (bx, by - 1, bz), *((bx + dx, by, bz + dz) for dx, dz in _CARDINALS)]
+    blocks.update(client_get_blocks_batch(ex.client, [c for c in neighbors if c not in blocks], use_cache=False))
+    if (_wall_name(blocks[above]) in _FALLING_ROOF
+            or any(not (name := _wall_name(blocks[c])) or name in _FLUID_OR_FIRE | {"void_air", "powder_snow"}
+                   for c in neighbors)):
+        return None
+    return target if can_reach_block(ex, st, target, reach=2.0, reject_waterlogged=True,
+                                     passable=_COVERED_AIR, cache=blocks) else None
+
+
+def _escape_in_wall(ex: "Executor", state: "State") -> Generator[dict, None, bool]:
+    hit = state.get_in_wall()
+    if hit is None:
+        return False
+    st = _refresh_status(ex, state)
+    pos = _wall_stance(st)
+    if pos is None or state.world_scope() != hit.scope:
+        return False
+    origin = block_cell(pos)
+    if _wall_clear(ex, st, pos):
+        if _confirm_wall_clear(ex, state, hit, origin):
+            return True
+        # A second hurt disproves clearance even if the local voxel view still looks open.
+        newer = state.get_in_wall()
+        if newer is None or newer is hit or newer.scope != hit.scope:
+            return False
+        hit = newer
+    footings = state.recent_dry_footings()
+    if nav_control.available(ex):
+        for target in footings:
+            if target[1] > origin[1] and st.get("on_ground") is not True:
+                continue
+            if (keys := _wall_retreat(ex, pos, target)) is None:
+                continue
+            latest = _refresh_status(ex, state)
+            if (_wall_stance(latest) != pos or state.world_scope() != hit.scope
+                    or (keys["jump"] and latest.get("on_ground") is not True)):
+                return False
+            card_hit("C-195", "窒息时短控退往已观测且重新验证的干燥落脚格")
+            yield from _control_step(ex, **keys, record_extra={
+                "reason": "in_wall_retreat", "hurt_seq": hit.seq, "start_pos": pos, "target": target,
+            })
+            return _confirm_wall_clear(ex, state, hit, target)
+    target = _wall_cut(ex, st, pos, footings)
+    if target is None:
+        return False
+    latest = _refresh_status(ex, state)
+    if state.world_scope() != hit.scope or _wall_stance(latest) != pos or latest.get("on_ground") is not True:
+        return False
+    card_hit("C-195", "没有安全退路，原地仅挖一格已实证的非承重阻塞")
+    yield from _exec_step(
+        "dig", lambda: ex.dig(list(target), collect=False, stop_on=("death",), retries=0),
+        pos=list(target), reason="in_wall_obstruction", hurt_seq=hit.seq,
+    )
+    return _confirm_wall_clear(ex, state, hit, origin)
+
+
 def escape_hazard_step(ex: "Executor", state: "State", intent: str) -> Generator[dict, None, bool]:
     """按安全意图分派单轮应急脱困流程（遭遇敌怪时先评估双方战力与躲避可行性，决定反杀或规避）。"""
+    if intent == "in_wall":
+        return (yield from _escape_in_wall(ex, state))
     if intent in ("surface", "escape_water"):
         return (yield from escape_water_to_shore(ex, state))
     if intent in ("douse", "escape_lava"):

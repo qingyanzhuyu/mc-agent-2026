@@ -304,7 +304,7 @@ class MainLoop:
 
     def _maybe_relog_clear_hostiles(self, active_skill: Optional[Skill] = None) -> bool:
         now = self._clock()
-        if not self.config.enable_mob_relog:
+        if not self.config.enable_mob_relog or self.state.get_in_wall() is not None:
             return False
         st = self.state.st
         nearest_dist = (st.get("nearest_hostile") or {}).get("dist", math.inf)
@@ -456,7 +456,8 @@ class MainLoop:
                 cooldown_s = skill.cooldown_s if cap is None else min(cap, skill.cooldown_s)
 
         delay = 0.0
-        if session_interrupted or outcome == "completed" or elapsed_s >= 1.0:
+        if (session_interrupted or outcome == "completed" or elapsed_s >= 1.0
+                or self.state.get_in_wall() is not None):
             self._fast_fail_streak = None
         else:
             key = (skill.name, skill.attempted_scope, outcome, error_code)
@@ -769,10 +770,21 @@ class MainLoop:
                     clear_hurt()
 
     def _maybe_set_hurt_flee_intent(self, failed_name: str, extra: dict) -> None:
-        """非战斗技能受击中断且 18 格内有敌对生物（或刚遭远程箭矢命中）时，立即写入 flee 意图防原地/乱走被点死。"""
+        """先拉取受击来源；只有非窒息受击才能借敌情生成 flee 意图。"""
         if failed_name == "emergency_escape":
             return
         if extra.get("cause", extra.get("interrupted_by")) != "hurt":
+            return
+        if self.state.get_in_wall() is not None:
+            return
+        # A hurt receipt can arrive on a skipped /events frame. The closest
+        # hostile or an earlier hurt event cannot establish this hit's source.
+        try:
+            self.state.drain(self.client)
+        except ApiError as e:
+            if e.kind == FATAL:
+                raise
+        if self.state.get_in_wall() is not None:
             return
         st = self.state.snapshot()
         hostile = extra.get("nearest_hostile") or st.get("nearest_hostile")
@@ -788,15 +800,6 @@ class MainLoop:
             hname = bare(hostile.get("name") or "").strip().lower()
         if not math.isfinite(hdist) or hdist > 18.0:
             recent_hurt = self.state.get_recent_hurt(max_age_s=4.0) if hasattr(self.state, "get_recent_hurt") else None
-            if recent_hurt is None:
-                # A hurt receipt can arrive on a skipped /events frame. Get the attacker
-                # evidence before selecting another skill instead of waiting for the monitor.
-                try:
-                    self.state.drain(self.client)
-                except ApiError as e:
-                    if e.kind == FATAL:
-                        raise
-                recent_hurt = self.state.get_recent_hurt(max_age_s=4.0)
             if isinstance(recent_hurt, dict):
                 hurt_src = str(recent_hurt.get("source") or "").strip().lower()
                 src_ent = recent_hurt.get("source_entity") if isinstance(recent_hurt.get("source_entity"), dict) else {}
@@ -1554,6 +1557,7 @@ class MainLoop:
                 if callable(verifier) and before_counts is None:
                     before_counts = _inv_fingerprint(self.state.inventory) or {}
                 steps_at_skill_start = steps
+                in_wall_escape = active_skill.name == "emergency_escape" and active_skill.args.get("intent") == "in_wall"
                 relog_flee = (self.config.enable_mob_relog and active_skill.name == "emergency_escape"
                               and active_skill.args.get("intent") == "flee")
                 escape_step_hp = None
@@ -1591,6 +1595,12 @@ class MainLoop:
                         if self._is_dead_now():
                             died_during_skill = True
                             raise Replan("角色已死亡，中断当前技能等待重生")
+                        if self.state.get_in_wall() is not None and not in_wall_escape and not (
+                            decision.safety_escape and active_skill.name == "emergency_escape"
+                            and active_skill.args.get("intent") in ("surface", "douse")
+                        ):
+                            card_hit("C-195", "未脱困，抢占普通技能的下一步动作")
+                            raise Replan("动作被方块窒息安全意图抢占")
 
                         if steps > steps_at_skill_start and self._maybe_relog_clear_hostiles(active_skill):
                             active_skill = None
@@ -1808,7 +1818,7 @@ class MainLoop:
                             raise
                     post_err = (verifier(self.state, before_counts) or "") if callable(verifier) else ""
                     ok = not post_err
-                    if finished_name == "emergency_escape" or getattr(decision, "safety_escape", False):
+                    if not in_wall_escape and (finished_name == "emergency_escape" or getattr(decision, "safety_escape", False)):
                         self._acknowledge_safety_intent(completed=ok)
                     if relog_flee:
                         if ok:
