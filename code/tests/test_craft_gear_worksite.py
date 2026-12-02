@@ -109,6 +109,76 @@ class CraftGearWorksiteTests(unittest.TestCase):
         record_mine_trail(state, [(4.5, 69, 0.5), (1.5, 64, 0.5)], scope=state.world_scope())
         return world, ex, state
 
+    def narrow_shaft(self, *, backing="stone", trail=True, old_table=True, pick="stone_pickaxe", held=None):
+        world = RichGridWorld(
+            pos=(0.65, 28, 0.5),
+            blocks={
+                (0, 27, 0): "stone",
+                (1, 28, 0): "stone",  # Only exit: up one step to the east.
+                **{(0, y, z): "stone" for y in (28, 29, 30) for z in (-1, 1)},
+                (-1, 27, 0): "stone", (-1, 28, 0): "stone", (-1, 29, 0): "stone",
+                (-1, 28, -1): "stone", (-1, 28, 1): "stone", (-2, 28, 0): backing,
+                (0, 31, 0): "stone",
+            },
+            items={"cobblestone": 8, "oak_log": 1, **({pick: 1} if pick else {})},
+        )
+        world.st.update(dimension="overworld", held=held)
+        ex, state = world.session()
+        if trail:
+            record_mine_trail(state, [(7.5, 90, 0.5), (1.5, 29, 0.5), state.pos], scope=state.world_scope())
+        if old_table:
+            table = (8, 90, 0)
+            world.blocks[table] = "crafting_table"
+            memo_for(state).record_station("crafting_table", table)
+        return world, ex, state
+
+    def test_underground_furnace_carves_one_recess_without_returning_or_blocking_stair(self):
+        for trail, pick, held in (
+            (True, "stone_pickaxe", None),
+            (False, None, {"name": "iron_pickaxe", "count": 1, "slot": 36}),
+        ):
+            with self.subTest(trail=trail, pick=pick):
+                reset_world_memo()
+                world, ex, state = self.narrow_shaft(trail=trail, pick=pick, held=held)
+                original = world.blocks.copy()
+                with patch.object(world, "dig", wraps=world.dig) as dig:
+                    drive(make("craft_gear", {"item": "furnace"}), ex, state)
+                dig.assert_called_once_with([-1, 28, 0], collect=False, stop_on=("hurt", "death"))
+                self.assertEqual(ex.acts, ["craft", "craft", "dig", "place", "craft"])
+                self.assertEqual(world.blocks, {**original, (-1, 28, 0): "crafting_table"})
+                self.assertEqual(state.count("furnace"), 1)
+
+    def test_unsafe_wall_or_insufficient_pick_never_plugs_the_only_exit(self):
+        for backing, pick in (("water", "stone_pickaxe"), ("stone", "wooden_pickaxe")):
+            with self.subTest(backing=backing, pick=pick):
+                world, ex, state = self.narrow_shaft(backing=backing, pick=pick, trail=False, old_table=False)
+                original = world.blocks.copy()
+                with self.assertRaises(EnvBlocked):
+                    drive(make("craft_gear", {"item": "furnace"}), ex, state)
+                self.assertEqual(world.blocks, original)
+                self.assertNotIn("dig", ex.acts)
+                self.assertNotIn("place", ex.acts)
+
+    def test_underground_recess_rechecks_damage_and_backing_after_dig(self):
+        for change in ("damage", "backing"):
+            with self.subTest(change=change):
+                world, ex, state = self.narrow_shaft(old_table=False)
+                dig = world.dig
+
+                def dig_then_change(*args, **kwargs):
+                    result = dig(*args, **kwargs)
+                    if change == "damage":
+                        world.st["health"] = 19
+                    else:
+                        world.blocks[-2, 28, 0] = "water"
+                    return result
+
+                with patch.object(world, "dig", side_effect=dig_then_change), self.assertRaises(Replan):
+                    drive(make("craft_gear", {"item": "furnace"}), ex, state)
+                self.assertEqual(ex.acts, ["craft", "craft", "dig"])
+                self.assertEqual(state.count("crafting_table"), 1)
+                self.assertEqual(state.count("furnace"), 0)
+
     def test_dry_side_spot_beats_mine_return_and_does_not_block_trail(self):
         world, ex, state = self.furnace_worksite({"oak_log": 1})
         steps = drive(make("craft_gear", {"item": "furnace"}), ex, state)

@@ -3004,10 +3004,15 @@ class CraftGear(Skill):
         def placement_site(now: dict) -> _TablePlaceSite:
             return state.world_scope(), now.get("server"), block_cell(now.get("pos") or state.pos)
 
+        def has_recess_pick(now: dict) -> bool:
+            held = (state.inventory or {}).get("held", now.get("held"))
+            return (bare((held or {}).get("name")) in STONE_OR_BETTER_PICKS
+                    or best_pickaxe(state) in STONE_OR_BETTER_PICKS)
+
         def table_worksite_blocked(message: str) -> EnvBlocked:
             return EnvBlocked(
                 message, missing_predicate=CRAFT_TABLE_WORKSITE,
-                searched_volume="眼前工作台、相邻脚格与头格、夜间可封闭侧壁",
+                searched_volume="眼前工作台、相邻脚格与头格、可封闭侧壁",
                 wake_on="cell_inventory_or_night_changed",
             )
 
@@ -3088,9 +3093,11 @@ class CraftGear(Skill):
                     excluded = _excluded_table_spots(state, placement_site(now))
                     cooled = cooled_tables(now)
                     excluded.update(cooled)
+                    mine_worksite = not night_starter and is_underground_in_mine(ex, state)
                     spot = yield from prepare_crafting_table_spot(
                         ex, state, now, clear_cover=not excluded,
-                        preserve_route=preserve_route or bool(excluded), excluded=excluded,
+                        preserve_route=mine_worksite or preserve_route or bool(excluded),
+                        excluded=excluded, preserve_exit=mine_worksite,
                     )
                     if spot is None and night_starter and not excluded:
                         spot = yield from carve_crafting_table_recess(ex, state, now, check_safety=check_local)
@@ -3161,17 +3168,17 @@ class CraftGear(Skill):
 
         # A verified spot is cheaper than returning to the mine entrance or pathing to remote tables.
         if can_place_local_table(st):
-            site = block_cell(st["pos"])
-            scope, server = state.world_scope(), st.get("server")
-            excluded = _excluded_table_spots(state, placement_site(st))
+            scope, server, site = placement_site(st)
+            mine_worksite = not night_starter and is_underground_in_mine(ex, state)
+            health, hurt_at = state.hp, state.last_hurt_at
+            excluded = _excluded_table_spots(state, (scope, server, site))
             excluded.update(cooled_tables(st))
             spot = yield from prepare_crafting_table_spot(
-                ex, state, st, clear_cover=False, preserve_route=True, excluded=excluded,
+                ex, state, st, clear_cover=False, preserve_route=True, excluded=excluded, preserve_exit=mine_worksite,
             )
             if spot is None:
-                health, hurt_at = state.hp, state.last_hurt_at
                 spot = yield from prepare_crafting_table_spot(
-                    ex, state, st, clear_cover=True, preserve_route=True, excluded=excluded,
+                    ex, state, st, clear_cover=True, preserve_route=True, excluded=excluded, preserve_exit=mine_worksite,
                 )
                 st = state.snapshot()
                 if (_table_world(state, st) != (scope, server) or not local_placement_allowed(st)
@@ -3179,7 +3186,8 @@ class CraftGear(Skill):
                     raise Replan("清理放台落点时站位、会话或安全状态变化")
                 if spot is not None:
                     card_hit("C-313", "没有安全空气格时清理地被，就地放工作台")
-            if spot is not None:
+            try_recess = spot is None and mine_worksite and has_recess_pick(st)
+            if spot is not None or try_recess:
                 yield from _prepare_gear_sticks(ex, state, s_need, check_safety=check_safety)
                 yield from prepare_table()
                 yield from _prepare_recipe_planks(ex, state, p_need, target, check_safety=check_safety)
@@ -3195,15 +3203,32 @@ class CraftGear(Skill):
                 if shelter_at_stance(state, st) is not None:
                     raise Replan("备料期间已进入避难所，重新核实室内工作台")
                 if (block_cell(cur) == site and local_placement_allowed(st) and state.count("crafting_table")
-                        and can_afford_gear(state, target, assume_no_table=False)
-                        and (yield from prepare_crafting_table_spot(
-                            ex, state, st, clear_cover=False, preserve_route=True, expected_pos=spot, excluded=excluded,
-                        )) is not None):
-                    table, newly_placed = yield from place_table(spot)
-                    if skipped_cooled_table:
-                        card_hit("C-307", "基础装备跳过超时旧台，改用已安全就地放置的工作台")
-                    yield from craft_at_table(table, newly_placed=newly_placed)
-                    return
+                        and can_afford_gear(state, target, assume_no_table=False)):
+                    if try_recess and has_recess_pick(st):
+                        def check_recess_safety() -> None:
+                            now, _ = _refresh_stance(ex, state)
+                            if (_table_world(state, now) != (scope, server) or not local_placement_allowed(now)
+                                    or state.hp < health or state.last_hurt_at > hurt_at
+                                    or shelter_at_stance(state, now) is not None):
+                                raise Replan("井下开凿工作台凹位期间站位不安全")
+
+                        # Prepare all materials before digging so the recess can be filled immediately.
+                        spot = yield from carve_crafting_table_recess(
+                            ex, state, st, check_safety=check_recess_safety, preserve_route=True, excluded=excluded,
+                        )
+                        if spot is not None:
+                            card_hit("C-303", "井下无安全空位，改在已确认的侧壁凹位就地放台")
+                    elif spot is not None:
+                        spot = yield from prepare_crafting_table_spot(
+                            ex, state, st, clear_cover=False, preserve_route=True, expected_pos=spot,
+                            excluded=excluded, preserve_exit=mine_worksite,
+                        )
+                    if spot is not None:
+                        table, newly_placed = yield from place_table(spot)
+                        if skipped_cooled_table:
+                            card_hit("C-307", "基础装备跳过超时旧台，改用已安全就地放置的工作台")
+                        yield from craft_at_table(table, newly_placed=newly_placed)
+                        return
 
         cur_pos_now = st.get("pos") or state.pos
         underground_now = not night_starter and is_underground_in_mine(ex, state)

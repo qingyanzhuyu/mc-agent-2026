@@ -108,6 +108,7 @@ class CraftGearReuseTableTests(unittest.TestCase):
     def test_mine_sword_and_furnace_reuse_the_left_pickaxe_table_without_returning(self):
         world, ex, state = self._mine_craft_session(
             {"crafting_table": 1, "stick": 3, "cobblestone": 13},
+            blocks={(-1, 58, 0): "stone"},  # Another dry exit remains open after placement.
         )
         steps = drive(CraftGear(item="stone_pickaxe"), ex, state)
         self.assertEqual([s["op"] for s in steps], ["place", "craft"])

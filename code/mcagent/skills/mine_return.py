@@ -1832,7 +1832,7 @@ def _table_route_columns(state: State) -> set[tuple[int, int]]:
 def _find_adjacent_table_spot(
     ex: Executor, state: State, st: dict, *,
     clear_cover: bool = True, preserve_route: bool = False, expected_pos: Sequence[int] | None = None,
-    excluded: Collection[Cell] = (),
+    excluded: Collection[Cell] = (), preserve_exit: bool = False,
     mine_local: bool = False, force: bool = False,
 ) -> Optional[tuple[list[int], str]]:
     cur = st.get("pos") or state.pos
@@ -1865,6 +1865,7 @@ def _find_adjacent_table_spot(
         candidates = remaining
     if not candidates:
         return None
+    protect_exit = preserve_route and (preserve_exit or bool(excluded))
 
     snap = {}
     if preserve_route or has_batch_get_blocks(ex.client):
@@ -1874,7 +1875,7 @@ def _find_adjacent_table_spot(
             probe.extend((footing, (x, y, z), (x, y + 1, z)))
             # A ray to a foot-level spot can pass through the cell just above it.
             probe.extend((cx, cy + 1, cz) for cx, cy, cz in candidates)
-            if excluded:
+            if protect_exit:
                 probe.append((x, y + 2, z))
                 probe.extend((x + dx, y + dy, z + dz) for dx, dz in CARDINALS for dy in range(-2, 3))
         snap = get_cached_blocks(ex, probe, state=state, dimension=st.get("dimension"), force=preserve_route)
@@ -1904,7 +1905,7 @@ def _find_adjacent_table_spot(
         return is_clear_space(block) and _dry_block(block)
 
     retreat_columns: set[tuple[int, int]] = set()
-    if excluded and preserve_route:
+    if protect_exit:
         # Trails reserve known exits; also leave the only dry flat step, rise or drop
         # open when the approach wasn't recorded. A refused air cell can still be walked through.
         for dx, dz in CARDINALS:
@@ -1926,14 +1927,16 @@ def _find_adjacent_table_spot(
         if spot not in AIR and (not clear_cover or cover is not None or spot not in PASSABLE_COVER):
             continue
         cx, cy, cz = cell
-        if len(retreat_columns) == 1 and (cx, cz) in retreat_columns:
-            continue
         if not supported((cx, cy - 1, cz)) and not any(
             supported((cx + ox, cy + oy, cz + oz)) for ox, oy, oz in _BLOCK_FACES if oy != -1
         ):
             continue
         if not can_reach_block(ex, st, cell, passable=_TABLE_OPEN_CELLS,
                                reject_waterlogged=preserve_route, cache=snap):
+            continue
+        if len(retreat_columns) == 1 and (cx, cz) in retreat_columns:
+            if not excluded:
+                card_hit("C-303", "井下放台避开未记录的唯一干燥出口")
             continue
         if spot in AIR:
             return list(cell), spot
@@ -1944,12 +1947,12 @@ def _find_adjacent_table_spot(
 def prepare_crafting_table_spot(
     ex: Executor, state: State, st: dict, *, clear_cover: bool = True,
     preserve_route: bool = False, expected_pos: Sequence[int] | None = None,
-    excluded: Collection[Cell] = (),
+    excluded: Collection[Cell] = (), preserve_exit: bool = False,
 ) -> Generator[dict, None, Optional[list[int]]]:
-    """Choose an adjacent supported spot, optionally reserving routes and excluding prior refusals."""
+    """Choose an adjacent supported spot without blocking reserved routes or the protected exit."""
     found = _find_adjacent_table_spot(
         ex, state, st, clear_cover=clear_cover, preserve_route=preserve_route, expected_pos=expected_pos,
-        excluded=excluded,
+        excluded=excluded, preserve_exit=preserve_exit,
     )
     if found is None:
         return None
@@ -1967,6 +1970,7 @@ def prepare_crafting_table_spot(
 
 def carve_crafting_table_recess(
     ex: Executor, state: State, st: dict, *, check_safety: Callable[[], None],
+    preserve_route: bool = False, excluded: Collection[Cell] = (),
 ) -> Generator[dict, None, Optional[list[int]]]:
     """Open one backed side cell, leaving the standing floor and staircase intact."""
     origin = st.get("pos") or state.pos
@@ -1974,8 +1978,12 @@ def carve_crafting_table_recess(
     x, y, z = stance
     dim, *_ = scope = state.world_scope()
     memo = memo_for(state)
+    reserved = _table_route_columns(state) if preserve_route else ()
+    footing = (x, math.floor(origin[1] - 0.01), z)
 
     def backing_is_solid(blocks: dict, cells: tuple[Cell, ...]) -> bool:
+        if preserve_route and (not is_safe_solid_floor(blocks[footing]) or not _dry_block(blocks[footing])):
+            return False
         for cell in cells:
             block = blocks.get(cell, {})
             if (bare(block.get("name")) not in _TABLE_RECESS_BACKING
@@ -1992,12 +2000,13 @@ def carve_crafting_table_recess(
 
     for dx, dz in ((1, 0), (-1, 0), (0, 1), (0, -1)):
         cell = (x + dx, y, z + dz)
-        if overlaps_player_aabb(origin, cell) or is_protected_cell(cell) or memo.is_blocked(cell, dimension=dim):
+        if (cell in excluded or (cell[0], cell[2]) in reserved or overlaps_player_aabb(origin, cell)
+                or is_protected_cell(cell) or memo.is_blocked(cell, dimension=dim)):
             continue
         # All faces except the player's dry cell must stay closed and provide a solid floor.
         sides = tuple((cell[0] + ox, y + oy, cell[2] + oz)
                       for ox, oy, oz in _BLOCK_FACES if (ox, oy, oz) != (-dx, 0, -dz))
-        probe = (cell, *sides)
+        probe = (cell, *sides, footing) if preserve_route else (cell, *sides)
         blocks = get_cached_blocks(ex, probe, state=state, dimension=dim, force=True)
         block = blocks.get(cell, {})
         if (bare(block.get("name")) not in _TABLE_RECESS_ROCK or block.get("diggable") is False
@@ -2012,12 +2021,17 @@ def carve_crafting_table_recess(
         yield rec("dig", dug, pos=pos, reason="carve_crafting_table_recess")
         if cause := dug.get("interrupted_by"):
             raise Replan(f"工作台凹位开挖中断：{cause}")
+        if dug.get("dimension_changed"):
+            raise Replan("工作台凹位开挖期间切换了维度")
         now = checked_stance()
         blocks = get_cached_blocks(ex, probe, state=state, dimension=dim, force=True)
         if (bare(blocks.get(cell, {}).get("name")) in AIR and backing_is_solid(blocks, sides)
                 and not overlaps_player_aabb(now["pos"], cell)
                 and can_reach_block(ex, now, cell, reach=STATION_EYE_REACH, cache=blocks)):
             return pos
+        if preserve_route:
+            # Do not let the fallback treat a failed recess as ordinary air.
+            raise Replan("井下工作台凹位开挖后未确认安全")
         return None
     return None
 
