@@ -246,8 +246,10 @@ def _is_under_feet(player_pos: list[float], block_pos: list) -> bool:
     return int(block_pos[0]) == fx and int(block_pos[2]) == fz and float(block_pos[1]) <= fy
 
 
-def _refresh_stance(ex: "Executor", state: "State") -> tuple[dict, list[float]]:
-    st = state.refresh_status(ex.client, max_age_s=0)
+def _refresh_stance(
+    ex: "Executor", state: "State", *, timeout_s: float | None = None,
+) -> tuple[dict, list[float]]:
+    st = state.refresh_status(ex.client, max_age_s=0, timeout_s=timeout_s)
     cur = st.get("pos") or state.pos
     return (st if st.get("pos") else {**st, "pos": cur}), cur
 
@@ -2939,7 +2941,44 @@ class CraftGear(Skill):
             state.refresh_inventory(ex.client)
             return
 
+        def local_placement_allowed(now: dict, *, require_ground: bool = True) -> bool:
+            return (_is_valid_pos3(now.get("pos")) and now.get("ready") is not False and now.get("alive") is not False
+                    and (not require_ground or now.get("on_ground") is True) and not state.in_safe_mode
+                    and not any(now.get(k) for k in ("in_water", "submerged", "in_lava", "in_vehicle", "on_fire"))
+                    and hostile_clear(now, clear_dist if night_starter else 8.0))
+
+        def settle_local_table_stance(now: dict) -> dict:
+            def safe_to_wait(status: dict) -> bool:
+                return (local_placement_allowed(status, require_ground=False)
+                        and (not night_starter or safe_for_night_work(state, status, clear_dist=clear_dist)))
+
+            if (now.get("on_ground") is not False or not safe_to_wait(now)
+                    or not can_afford_gear(state, target, assume_no_table=True)):
+                return now
+
+            health, hurt_at = state.hp, state.last_hurt_at
+            poll_s = 0.1
+            deadline = time.monotonic() + 0.6
+            while time.monotonic() + poll_s < deadline:
+                time.sleep(poll_s)
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                try:
+                    now, _ = _refresh_stance(ex, state, timeout_s=remaining)
+                except TimeoutError:
+                    break
+                if (_table_world(state, now) != table_world or not safe_to_wait(now)
+                        or state.hp < health or state.last_hurt_at > hurt_at):
+                    raise Replan("等待落地期间会话或安全状态变化")
+                if now.get("on_ground") is not False:
+                    if now.get("on_ground") is True:
+                        card_hit("C-349", "短时复读取到安全落地，恢复就地工位检查")
+                    break
+            return now
+
         if night_starter:
+            st = settle_local_table_stance(st)
             _check_night_starter(state, st, clear_dist=clear_dist)
         memo = memo_for(state)
 
@@ -3015,12 +3054,6 @@ class CraftGear(Skill):
                 yield from _prepare_recipe_planks(ex, state, 4, "crafting_table", check_safety=check_safety)
                 yield from _craft_with_space(ex, state, "crafting_table", check_safety=check_safety)
                 state.refresh_inventory(ex.client)
-
-        def local_placement_allowed(now: dict) -> bool:
-            return (_is_valid_pos3(now.get("pos")) and now.get("ready") is not False and now.get("alive") is not False
-                    and now.get("on_ground") is True and not state.in_safe_mode
-                    and not any(now.get(k) for k in ("in_water", "submerged", "in_lava", "in_vehicle", "on_fire"))
-                    and hostile_clear(now, clear_dist if night_starter else 8.0))
 
         def can_place_local_table(now: dict) -> bool:
             return local_placement_allowed(now) and can_afford_gear(state, target, assume_no_table=True)
@@ -3189,6 +3222,8 @@ class CraftGear(Skill):
             valid_tables = [tb for tb in valid_tables if tuple(tb["pos"]) not in unconfirmed_tables]
 
         # A verified spot is cheaper than returning to the mine entrance or pathing to remote tables.
+        if not night_starter:
+            st = settle_local_table_stance(st)
         if can_place_local_table(st):
             scope, server, site = placement_site(st)
             mine_worksite = not night_starter and is_underground_in_mine(ex, state)

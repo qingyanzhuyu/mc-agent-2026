@@ -1,4 +1,5 @@
 """CraftGear worksite selection, preparation and night safety."""
+from contextlib import contextmanager
 import unittest
 from unittest.mock import patch
 
@@ -186,6 +187,84 @@ class CraftGearWorksiteTests(unittest.TestCase):
         self.assertEqual(steps[-2]["pos"], [-1, 64, 0])
         self.assertNotIn((1, 64, 0), world.blocks)
         self.assertEqual(state.count("furnace"), 1)
+
+    @contextmanager
+    def landing_clock(self, on_tick):
+        with patch("mcagent.loop.starter_skills.time") as clock:
+            elapsed = 0.0
+            clock.monotonic.side_effect = lambda: 100.0 + elapsed
+
+            def sleep(delay):
+                nonlocal elapsed
+                elapsed += delay
+                on_tick(elapsed)
+
+            clock.sleep.side_effect = sleep
+            yield lambda: elapsed
+
+    def test_airborne_mine_sword_waits_then_places_beside_landing_instead_of_returning(self):
+        world, ex, state = self.furnace_worksite({"crafting_table": 1, "stick": 1})
+        world.st.update(pos=[0.5, 64.9, 0.5], on_ground=False)
+
+        def land(elapsed):
+            if elapsed >= 0.15:
+                world.st.update(pos=[0.5, 64, 0.5], on_ground=True)
+
+        with (self.landing_clock(land),
+              patch("mcagent.loop.starter_skills.return_to_surface_from_mine") as retreat):
+            steps = drive(make("craft_gear", {"item": "stone_sword"}), ex, state)
+        retreat.assert_not_called()
+        self.assertEqual(ex.acts, ["place", "craft"])
+        self.assertEqual(steps[0]["pos"], [-1, 64, 0])
+        self.assertEqual(state.count("stone_sword"), 1)
+
+    def test_airborne_night_sword_waits_then_uses_backed_recess(self):
+        world = self.worksite()
+        world.items["wooden_pickaxe"] = 1
+        world.st.update(pos=[0.35, 64.8, 0.65], on_ground=False)
+        ex, state = world.session()
+
+        def land(elapsed):
+            if elapsed >= 0.15:
+                world.st.update(pos=[0.35, 64, 0.65], on_ground=True)
+
+        with self.landing_clock(land):
+            steps = drive(make("craft_gear", {"item": "stone_sword"}), ex, state)
+        self.assertEqual(ex.acts, ["dig", "place", "craft"])
+        self.assertEqual(steps[0]["pos"], [1, 64, 0])
+        self.assertEqual(world.blocks[1, 64, 0], "crafting_table")
+        self.assertEqual(state.count("stone_sword"), 1)
+
+    def test_landing_wait_is_bounded_and_skips_unaffordable_or_unsafe_local_work(self):
+        cases = (
+            ({"crafting_table": 1}, {}, True),
+            ({}, {}, False),
+            ({"crafting_table": 1}, {"in_water": True}, False),
+            ({"crafting_table": 1}, {"nearest_hostile": {"name": "zombie", "dist": 4}}, False),
+        )
+        for stock, hazard, should_wait in cases:
+            with self.subTest(stock=stock, hazard=hazard):
+                world, ex, state = self.furnace_worksite({"stick": 1, **stock})
+                world.st.update(on_ground=False, **hazard)
+                with (self.landing_clock(lambda _: None) as elapsed,
+                      patch("mcagent.loop.starter_skills.return_to_surface_from_mine",
+                            side_effect=Replan("mine return chosen")),
+                      self.assertRaisesRegex(Replan, "mine return")):
+                    drive(make("craft_gear", {"item": "stone_sword"}), ex, state)
+                self.assertEqual(ex.acts, [])
+                if should_wait:
+                    self.assertAlmostEqual(elapsed(), 0.6, delta=0.11)
+                else:
+                    self.assertEqual(elapsed(), 0)
+
+    def test_hazard_on_landing_cancels_local_work(self):
+        world, ex, state = self.furnace_worksite({"crafting_table": 1, "stick": 1})
+        world.st["on_ground"] = False
+        with (self.landing_clock(lambda _: world.st.update(on_ground=True, in_lava=True)),
+              self.assertRaisesRegex(Replan, "等待落地")):
+            drive(make("craft_gear", {"item": "stone_sword"}), ex, state)
+        self.assertEqual(ex.acts, [])
+        self.assertEqual(state.count("crafting_table"), 1)
 
     def test_carried_table_can_use_safe_air_where_a_remembered_table_is_gone(self):
         world, ex, state = self.furnace_worksite({"crafting_table": 1})
