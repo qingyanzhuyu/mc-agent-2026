@@ -2523,23 +2523,25 @@ class RulePlanner:
         if (shelter := self._try_make("night_shelter", {}, state)) is not None:
             return PlanDecision(shelter, "rule", f"夜间/黄昏主动挖洞封口避险 ({reason})")
         blocked_site = self.environment_block(NightShelter.goal)
-        exposed_site = (
-            isinstance(blocked_site, NightShelterSiteBlocked)
-            and (blocked_site.floor in AIR or blocked_site.floor.endswith("_leaves"))
-            and not state.is_in_sealed_shelter()
-        )
+        floor = blocked_site.floor if isinstance(blocked_site, NightShelterSiteBlocked) else ""
+        sealed = state.is_in_sealed_shelter()
+        canopy_site = floor in AIR or floor.endswith("_leaves")
+        # Plain EnvBlocked carries no floor; the spawn-specific failure still identifies the exposed stance.
+        spawn_exposed = blocked_site is not None and str(blocked_site).startswith("出生点附近禁止垂直挖坑")
+        exposed_ground = spawn_exposed or floor in ("sand", "red_sand", "gravel")
+        exposed_site = not sealed and (canopy_site or exposed_ground)
         shore_site = (
             isinstance(blocked_site, NightShelterSiteBlocked) and blocked_site.floor in WATER_BLOCKS
             and st.get("on_ground") is True
             and isinstance(self.environment_block(MineStone.goal), NightStarterStoneBlocked)
         )
         if (
-            blocked_site and st.get("on_ground") is not False
+            blocked_site and not sealed and st.get("on_ground") is not False
             and safe_for_night_work(state, st, clear_dist=12.0, min_hp=0.0 if exposed_site else 16.0)
         ):
             cell = self._env_recovery_cell(state)
             attempts = self._env_recovery_counts.get(cell, 0)
-            # Once per chunk, plus one bounded retry if the new water-floor stance has neither stone nor shelter.
+            # Exposed sites can still use the short scout, subject to its own route suspension and cooldown.
             extra_shore_scout = shore_site and attempts == 1
             if exposed_site or attempts == 0 or extra_shore_scout:
                 if (scout := self._try_make("scout_island", {"radius": 12}, state)) is not None:
@@ -2547,6 +2549,9 @@ class RulePlanner:
                         self._env_recovery_counts[cell] = 2
                         card_hit("C-364", "新站位脚下是水且无法采石封洞，用一次额外短程外迁")
                     self._env_recovery_counts.setdefault(cell, 1)
+                    if exposed_ground and not canopy_site and (state.hp < 16.0 or (attempts > 0 and not extra_shore_scout)):
+                        site = "出生点禁挖" if spawn_exposed else f"脚下 {floor}"
+                        card_hit("C-352", f"{site} 无遮蔽，继续派发 12 格短程外迁")
                     return PlanDecision(scout, "rule", "当前站位无法安全封洞，尝试外迁到附近陆地")
         if exposed_site:
             return None

@@ -502,6 +502,53 @@ class TestSoakDeepSeg01Deaths(unittest.TestCase):
                 self.assertEqual(after_wake.name, "mine_stone")
                 self.assertEqual(after_wake.args["night_start"], wake == "move")
 
+    def test_night_shelter_blocked_at_spawn_or_on_sand_still_scouts_in_used_chunk(self) -> None:
+        from mcagent.loop.starter_skills import ScoutIsland
+        from mcagent.skills.world_memo import memo_for
+
+        for floor, at_spawn in (("sand", True), ("sand", False), ("red_sand", False), ("gravel", False)):
+            with self.subTest(floor=floor, at_spawn=at_spawn):
+                w = _NightStarterWorld(pos=(1.5, 64, 1.5), blocks={(8, 63, 1): floor})
+                _, state = w.session()
+                planner = RulePlanner(ledger=(), registry={cls.name: cls for cls in (NightShelter, ScoutIsland)})
+                memo_for(state).set_spawn((8 if at_spawn else 1, 64, 1), dimension="overworld")
+                planner.record_environment_block(NightShelter(), NightShelterSiteBlocked(
+                    "无安全封洞位置", floor="dirt", searched_volume="脚下及四向",
+                ), state)
+                self.assertEqual(planner.choose(state).skill.name, "scout_island")  # Consume the chunk allowance.
+
+                w.st["pos"] = [8.5, 64, 1.5]
+                state.set_status(w.status())
+                if at_spawn:
+                    blocked = EnvBlocked(
+                        "出生点附近禁止垂直挖坑，且无壁龛或安全横向撤离路线",
+                        missing_predicate="safe_night_shelter_site", searched_volume="四向壁龛及近场地表",
+                        wake_on="cell_or_inventory_changed",
+                    )
+                else:
+                    blocked = NightShelterSiteBlocked("无安全封洞位置", floor=floor, searched_volume="脚下及四向")
+                planner.record_environment_block(NightShelter(), blocked, state)
+                self.assertFalse(state.is_in_sealed_shelter())
+                decision = planner.choose(state)
+                self.assertIsNotNone(decision.skill, decision.reason)
+                self.assertEqual((decision.skill.name, decision.skill.args["radius"]), ("scout_island", 12))
+
+                w.st["nearest_hostile"] = {"name": "zombie", "dist": 11.0}
+                state.set_status(w.status())
+                self.assertIsNone(planner.choose(state).skill)
+
+                w.st.pop("nearest_hostile")
+                state.set_status(w.status())
+                planner.record_environment_block(decision.skill, EnvBlocked(
+                    "未找到安全陆地路线", missing_predicate="safe_scout_route", searched_volume="周边陆地",
+                    wake_on="cell_or_inventory_changed",
+                ), state)
+                self.assertIsNone(planner.choose(state).skill)
+
+                w.st["pos"] = [13.5, 64, 1.5]
+                state.set_status(w.status())
+                self.assertEqual(planner.choose(state).skill.name, "night_shelter")
+
     def test_return_to_surface_places_cobblestone_step_in_open_cave_without_pickaxe(self) -> None:
         # 洞穴空腔内四周齐脚均为 air、脚下为 stone，背包无镐但有圆石 -> 必须放圆石台阶爬出而非秒返 False
         blocks = {(x, 43, z): "stone" for x in range(-3, 5) for z in range(-3, 4)}
