@@ -80,7 +80,7 @@ from .subgoals import item_available, tool_ready
 from .starter_skills import (
     CRAFT_TABLE_WORKSITE,
     CraftGear, CraftTableStanceBlocked,
-    MineStone, NightStarterStoneBlocked,
+    MineStone, NightStarterStoneBlocked, ScoutIsland,
     PROTECTED_ZONES, can_afford_gear, eat_threat_reason, has_known_table, total_cobble, total_logs, total_planks,
     same_scout_recovery_area,
 )
@@ -124,6 +124,10 @@ _WOOD_STOCK_RETRY_MOVE = 16.0
 _WOOD_STOCK_RETRY_ASCENT = 8.0
 _ENV_BLOCK_WAKE_DIST = 24.0
 _ENV_BLOCK_TTL_S = 120.0
+_IDLE_UNSTICK_WAKES = frozenset({"chunk_moved", "cell_or_inventory_changed", "pit_exit_or_inventory_changed"})
+_IDLE_UNSTICK_AFTER_S = 45.0
+_IDLE_UNSTICK_WINDOW_S = 300.0
+_IDLE_UNSTICK_LIMIT = 3
 _ENV_BLOCK_MAX_CELLS = 16
 _OBSERVATION_COOLDOWN_S = 600.0
 _SMALL_GOAL_ENV_FAIL_LIMIT = 2
@@ -524,13 +528,33 @@ class _EnvironmentBlock:
     pending_in_scope: bool = True
     observation_goal_id: str = ""
     observation_cooldown_until: float = 0.0
+    pending_since: float = 0.0
 
     @property
-    def error(self) -> Optional[EnvBlocked]:
+    def active_failure(self) -> Optional[_EnvironmentFailure]:
         failure = self.pending if self.pending_in_scope else None
         if failure is None and self.returned_cell is not None:
             failure = self.blocked_sites[self.returned_cell]
+        return failure
+
+    @property
+    def error(self) -> Optional[EnvBlocked]:
+        failure = self.active_failure
         return failure.error if failure is not None else None
+
+    def active_since(self) -> float:
+        if self.pending_in_scope and self.pending is not None:
+            return self.pending_since
+        return self.blocked_cells[self.returned_cell]
+
+    def release_active(self) -> None:
+        failure = self.active_failure
+        if failure is self.pending:
+            self.pending = None
+        if failure is not None and failure.regional and failure.position is not None:
+            cell = failure.position[0]
+            if cell in self.blocked_cells:
+                self._forget(cell)
 
     def copy(self) -> _EnvironmentBlock:
         # The evidence records are immutable; only the maps and active state are owned by the planner.
@@ -554,8 +578,8 @@ class _EnvironmentBlock:
         self.pending = failure
         self.pending_in_scope = True
         self.returned_cell = None
+        now = self.pending_since = self.clock()
         if failure.regional and failure.position is not None:
-            now = self.clock()
             self._expire(now)
             cell = failure.position[0]
             if cell in self.blocked_cells:
@@ -844,6 +868,8 @@ class RulePlanner:
         self._env_recovery_death_epoch = 0
         self._max_env_recovery_per_cell: int = 4
         self._clock: Callable[[], float] = clock
+        self._idle_unstick_since: Optional[tuple[tuple[str, int, int, int], float]] = None
+        self._idle_unstick_attempts: dict[tuple[str, int, int, int], deque[tuple[float, set[int]]]] = {}
         self.hub_cooldown_s: float = max(0.0, float(hub_cooldown_s))
         self.hub_wake_dist: float = max(1.0, float(hub_wake_dist))
         self.hub_max_restarts: int = max(0, int(hub_max_restarts))
@@ -1421,7 +1447,8 @@ class RulePlanner:
             state, f"candidate:{inst.goal}", plan, for_pick=_uses_pick_reserve(inst),
         )
 
-    def _diagnose_skill(self, name: str, args: Optional[dict], state: State) -> tuple[Optional[Skill], str, Optional[float]]:
+    def _diagnose_skill(self, name: str, args: Optional[dict], state: State, *,
+                        ignore_environment: bool = False) -> tuple[Optional[Skill], str, Optional[float]]:
         """检查单个技能，只有失败冷却是唯一阻塞时才返回剩余秒数。"""
         cls = self.registry.get(name)
         if cls is None:
@@ -1435,7 +1462,7 @@ class RulePlanner:
         if arg_errs:
             return None, f"技能 {name} 参数非法（{' | '.join(arg_errs)}）", None
         inst = cls(**bound)
-        env_blk = self.environment_block(inst.cooldown_key(state))
+        env_blk = None if ignore_environment else self.environment_block(inst.cooldown_key(state))
         if env_blk is not None:
             return None, f"技能目标 {inst.goal} 被环境挂起（{env_blk}）", None
         if not inst.can_start(state):
@@ -2531,7 +2558,58 @@ class RulePlanner:
             return PlanDecision(None, "idle", "夜间圆石库存已足，留在矿道等待就地作业", idle_wake_on="day")
         return None
 
+    def _choose_idle_unstick(
+        self, state: State, previous: Optional[tuple[tuple[str, int, int, int], float]],
+    ) -> Optional[PlanDecision]:
+        active = [(key, block, error) for key, block in self._environment_blocks.items()
+                  if (error := block.error) is not None]
+        if not active or any(error.wake_on not in _IDLE_UNSTICK_WAKES for _, _, error in active):
+            return None
+        st = state.snapshot()
+        pos = st.get("pos")
+        if (not isinstance(pos, (list, tuple)) or len(pos) != 3
+                or not all(isinstance(n, (int, float)) and math.isfinite(n) for n in pos)
+                or not st.get("on_ground") or st.get("ready") is False or st.get("alive") is False
+                or any(st.get(flag) for flag in ("in_water", "submerged", "in_lava", "on_fire", "in_vehicle"))
+                or state.in_safe_mode or state.safety_intent or state.active_escape_intent):
+            return None
+        cell = (state.world_scope()[0], *map(math.floor, pos))
+        now = self._clock()
+        since = previous[1] if previous is not None and previous[0] == cell else now
+        self._idle_unstick_since = cell, since
+        if now - since < _IDLE_UNSTICK_AFTER_S:
+            return None
+        for key, history in list(self._idle_unstick_attempts.items()):
+            while history and now - history[0][0] >= _IDLE_UNSTICK_WINDOW_S:
+                history.popleft()
+            if not history:
+                del self._idle_unstick_attempts[key]
+        history = self._idle_unstick_attempts.get(cell)
+        if history is not None and len(history) >= _IDLE_UNSTICK_LIMIT:
+            return None
+        # This dispatch has its own local route; the regular scout suspension still applies.
+        scout, _, _ = self._diagnose_skill("scout_island", {"radius": 12}, state, ignore_environment=True)
+        if not isinstance(scout, ScoutIsland):
+            return None
+        key, block, error = min(active, key=lambda entry: entry[1].active_since())
+        block.release_active()
+        if block.pending is None and not block.blocked_cells:
+            del self._environment_blocks[key]
+        if history is None:
+            history = self._idle_unstick_attempts[cell] = deque()
+        avoid = set().union(*(headings for _, headings in history))
+        attempted: set[int] = set()
+        history.append((now, attempted))
+        scout.enable_idle_recovery(avoid, attempted, error if key == scout.cooldown_key(state) else None)
+        self._idle_unstick_since = None
+        reason = (f"同脚格空闲 {now - since:.0f}s，解除 {key} 环境挂起"
+                  f"（{error.missing_predicate}/{error.wake_on}），重派 scout_island 脱困模式"
+                  f"（5 分钟内第 {len(history)}/{_IDLE_UNSTICK_LIMIT} 次）")
+        card_hit("C-376", reason)
+        return PlanDecision(scout, "rule", reason, environment_recovery=True)
+
     def choose(self, state: State) -> PlanDecision:
+        idle_since, self._idle_unstick_since = self._idle_unstick_since, None
         self._last_selected_goal_id = None
         self._wood_stock_pending = None
         self.refresh_environment_blocks(state)
@@ -2587,6 +2665,8 @@ class RulePlanner:
                 if SmeltIron.waiting_for_pick_replacement(state):
                     return PlanDecision(None, "idle", "等待补齐石镐或更好的镐")
                 if cooling_goal_id is not None:
+                    if (recovery := self._choose_idle_unstick(state, idle_since)) is not None:
+                        return recovery
                     return PlanDecision(
                         None, "idle", f"目标 {cooling_goal_id} 处于失败冷却期",
                         cooldown_blocked=True, blocked_goal_id=cooling_goal_id,
@@ -2608,6 +2688,8 @@ class RulePlanner:
                 )
             if fb_cooling is not None:
                 shortest_cooldown = min(shortest_cooldown or fb_cooling, fb_cooling)
+            if (recovery := self._choose_idle_unstick(state, idle_since)) is not None:
+                return recovery
             return PlanDecision(
                 None,
                 "idle",
@@ -2625,6 +2707,8 @@ class RulePlanner:
                     if scout is not None:
                         self._env_recovery_counts[cell] = self._env_recovery_counts.get(cell, 0) + 1
                         return PlanDecision(scout, "rule", "聚焦目标因环境挂起，外迁重新观察", environment_recovery=True)
+                if (recovery := self._choose_idle_unstick(state, idle_since)) is not None:
+                    return recovery
                 return PlanDecision(None, "idle", "等待聚焦目标的环境条件变化")
             exhausted = self.targets_exhausted(state)
             return PlanDecision(
@@ -2659,6 +2743,8 @@ class RulePlanner:
             return PlanDecision(
                 fb_skill, "rule", fb_reason, routine_fallback=fb_skill.name in ("scout_island", "survey_island"),
             )
+        if (recovery := self._choose_idle_unstick(state, idle_since)) is not None:
+            return recovery
         return PlanDecision(
             None,
             "idle",
@@ -3017,6 +3103,8 @@ class CampaignPlanner:
             self.reservations.reset(state)
         choice = self._apply_pre_mine_food_gate(state, self._select_skill(state, recent_failures))
         choice = self._apply_pre_mine_wood_gate(state, choice)
+        if choice.skill is not None:
+            self.rules._idle_unstick_since = None
         # 异步技能可替换 routine_fallback；只给实际选中的补库存实例记账。
         if (pending := self.rules._wood_stock_pending) is not None and choice.skill is not pending[0]:
             self.rules._wood_stock_pending = None

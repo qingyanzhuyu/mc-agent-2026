@@ -52,6 +52,7 @@ from ..skills.recipes import (
     is_empty_craft_receipt, recheck_empty_craft,
 )
 from ..skills.registry import register
+from ..skills.scout_recovery import scout_local_exit
 from ..skills.shelter_work import MINING_DROPS, mine_in_shelter, require_shelter_worksite, shelter_crafting_table
 from ..skills.sightline import (
     API_DIG_EYE_REACH, DIG_EYE_REACH, STATION_EYE_REACH,
@@ -1265,9 +1266,39 @@ class ScoutIsland(Skill):
     cooldown_s = 12.0
     verified = "live"
 
+    _idle_recovery: Optional[tuple[set[int], set[int], Optional[EnvBlocked]]] = None
+
+    def enable_idle_recovery(self, avoid: set[int], attempted: set[int], released: Optional[EnvBlocked]) -> None:
+        # Internal dispatch mode, not a model-selectable argument.
+        self._idle_recovery = avoid, attempted, released
+
+    def _local_exit(self, ex: "Executor", state: "State", st: dict, cur: list[float]) -> Generator[dict, None, bool]:
+        dim, memo = _dim_of(st), memo_for(state)
+        if state.is_in_sealed_shelter() or (self._idle_recovery is None and bare(dim) != "overworld"):
+            return False
+        if self._idle_recovery is None and best_pickaxe(state):
+            return False
+        spawn = memo.get_spawn(dimension=dim)
+
+        def protected(pos) -> bool:
+            x, y, z = map(math.floor, pos)
+            return (_is_protected(pos, state=state)
+                    or (spawn is not None and (x, z) == (spawn[0], spawn[2]) and y < spawn[1]))
+
+        avoid, attempted = self._idle_recovery[:2] if self._idle_recovery is not None else (set(), None)
+        if attempted is not None:
+            avoid = avoid | memo.scout_stalled_headings(cur, dimension=dim)
+        return (yield from scout_local_exit(ex, state, protected=protected, avoid=avoid, attempted=attempted))
+
     def run(self, ex: "Executor", state: "State") -> Iterator[dict]:
         st, cur = _refresh_stance(ex, state)
         surfaced = False
+        if self._idle_recovery is not None:
+            if (yield from self._local_exit(ex, state, st, cur)):
+                return
+            if (released := self._idle_recovery[2]) is not None:
+                raise released  # The newly sampled route still cannot wake ordinary scout.
+            raise Replan("同格脱困未找到新落脚点，保留原探图挂起")
         dim, memo, r = _dim_of(st), memo_for(state), int(self.args["radius"])
         overworld = dim.removeprefix("minecraft:") == "overworld"
         if overworld and is_underground_in_mine(ex, state):
@@ -1291,6 +1322,9 @@ class ScoutIsland(Skill):
                         elif not moved:
                             vc.mark_unreachable("scout_mine_recovery", blocked_at, dimension=dim)
             except EnvBlocked as err:
+                if (exit_y is None and err.missing_predicate == "mine_exit_pickaxe"
+                        and (yield from self._local_exit(ex, state, *_refresh_stance(ex, state)))):
+                    return
                 # 无已知井口的反复落坑，仍按离坑或背包变化唤醒，不因坑内挪步重派。
                 if (
                     exit_y is None and err.missing_predicate == "mine_exit_pickaxe"
@@ -1303,6 +1337,8 @@ class ScoutIsland(Skill):
             if not surfaced:
                 if float(cur[1]) - start_y >= 0.8:
                     raise Replan("地下矿道已抬升但尚未返表，从新站位重新规划")
+                if exit_y is None and (yield from self._local_exit(ex, state, st, cur)):
+                    return
                 repeated_pit = exit_y is None and _is_repeated_scout_landing(cur)
                 raise EnvBlocked(
                     "身处地下矿道，已知返程和近场脱困均未能返表，停止扫描安全陆地",
@@ -1412,19 +1448,21 @@ class ScoutIsland(Skill):
             return (_dim_of(st) == dim and st.get("on_ground") and st.get("alive", True)
                     and not any(st.get(flag) for flag in ("in_water", "in_lava", "in_vehicle", "on_fire")))
 
-        def _suspend_unchanged_exit(*, no_land: bool = False) -> None:
+        def _suspend_unchanged_exit(*, no_land: bool = False) -> Generator[dict, None, bool]:
             mine_stalled = underground and stalled_exit
             if not (mine_stalled or stalled_step or no_land or checked_canopy or repeated_landing is not None):
-                return
+                return False
             end_st, end = _refresh_stance(ex, state)
             if (
                 _dim_of(end_st) != dim or not end_st.get("alive", True)
                 or any(end_st.get(flag) for flag in ("in_water", "in_lava", "in_vehicle", "on_fire"))
             ):
-                return
+                return False
             if repeated_landing is not None and same_scout_recovery_area(end, repeated_landing):
                 if end_st.get("on_ground") is False:
-                    return
+                    return False
+                if (yield from self._local_exit(ex, state, end_st, end)):
+                    return True
                 raise EnvBlocked(
                     "探索反复落在同一凹坑，其他安全出口和上阶均未能脱困 "
                     f"(pos={[round(float(v), 1) for v in end]}, pick={best_pickaxe(state)}, "
@@ -1437,6 +1475,8 @@ class ScoutIsland(Skill):
                 math.dist(end, scout_start_pos) < 0.8
                 and tuple(map(math.floor, end)) == tuple(map(math.floor, scout_start_pos))
             ):
+                if (yield from self._local_exit(ex, state, end_st, end)):
+                    return True
                 if mine_stalled:
                     why = "地下寻路和近场脱困未能离开原处，挂起探图"
                 elif stalled_step:
@@ -1449,6 +1489,7 @@ class ScoutIsland(Skill):
                     searched_volume="可见陆地及近场落脚点、上阶和返程路点",
                     wake_on="cell_or_inventory_changed",
                 )
+            return False
 
         def _try_water_escape() -> Generator[dict, None, bool]:
             nonlocal attempted_water_escape, st, cur
@@ -2222,7 +2263,8 @@ class ScoutIsland(Skill):
                 return
             if (yield from _try_final_local_recovery(list(target_wood.pos) if target_wood is not None else None)):
                 return
-            _suspend_unchanged_exit(no_land=not skipped_cooled_anchor)
+            if (yield from _suspend_unchanged_exit(no_land=not skipped_cooled_anchor)):
+                return
             raise Replan("周边未找到可安全落脚的新陆地方块（防虚空不盲走）")
 
         radar = None
@@ -2361,7 +2403,8 @@ class ScoutIsland(Skill):
             if climbed:
                 RECENT_RECOVERY_LANDINGS.clear()
                 return
-        _suspend_unchanged_exit(no_land=attempts == 0 and not skipped_cooled_anchor)
+        if (yield from _suspend_unchanged_exit(no_land=attempts == 0 and not skipped_cooled_anchor)):
+            return
         if last_nav_err is not None:
             raise last_nav_err
         raise Replan("周边未找到有两格空气的安全新陆地站位（防虚空不盲走）")
