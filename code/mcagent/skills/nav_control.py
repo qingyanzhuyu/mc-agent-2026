@@ -238,13 +238,26 @@ def stair_recenter_target(ex: Executor, pos: Pos, target: Cell) -> tuple[float, 
     names: dict[Cell, str] = {}
     if target[1] != y + 1 or dist <= 0.15 or _rise_direction(ex, center, target, seen=names) is None:
         return None
-    # Moving inward may start touching, but must not overlap, a side wall.
+    # The centered footprint is entirely in (x, z). Moving straight inward
+    # cannot enter a new outer column; keep checking body clearance in all of them.
     cols = _sweep(pos, dx, dz, dist, half_width=0.30 - 1e-9)
     _read_names(ex, [(sx, h, sz) for sx, sz in sorted(cols) for h in (y - 1, y, y + 1)], names)
-    if all(_full(names[sx, y - 1, sz]) and names[sx, y, sz] in _OPEN and names[sx, y + 1, sz] in _OPEN
-           for sx, sz in cols):
-        return center
-    return None
+    leaving_unsupported_edge = False
+    for sx, sz in cols:
+        if names[sx, y, sz] not in _OPEN or names[sx, y + 1, sz] not in _OPEN:
+            return None
+        if _full(names[sx, y - 1, sz]):
+            continue
+        # The current cell still needs full support. An outer column may lack it
+        # only when the movement is strictly inward on every axis it overlaps.
+        if ((sx, sz) == (x, z)
+                or (sx != x and (sx - x) * dx >= 0)
+                or (sz != z and (sz - z) * dz >= 0)):
+            return None
+        leaving_unsupported_edge = True
+    if leaving_unsupported_edge:
+        card_hit("C-386", "保留本格承重和净空，允许远离悬空边回中")
+    return center
 
 
 def _rise(ex: Executor, state: State, pos: Pos, target: Cell, *, reason: str, ms: int,

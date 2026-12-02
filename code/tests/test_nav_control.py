@@ -151,6 +151,36 @@ class NavControlTests(unittest.TestCase):
         self.assertTrue(all(350 <= r["ms"] <= 380 for r in records if r.get("jump")))
         self.assertEqual(world.st["pos"], [3.4, 67, 0.5])
 
+    def test_turning_stair_can_recenter_away_from_unsupported_edge(self):
+        blocks = {(15357, 51, 25617): "stone", (15358, 52, 25617): "stone",
+                  (15359, 52, 25617): "stone", (15357, 54, 25618): "diorite"}
+        target = (15358, 53, 25617)
+        # /status rounds to one decimal; also exercise strict AABB overlap on one and two axes.
+        for x, z in ((15357.6, 25617.8), (15357.6, 25617.85), (15357.15, 25617.85)):
+            with self.subTest(x=x, z=z):
+                pos = (x, 52, z)
+                world = ScriptedWorld(pos=pos, blocks=blocks)
+                session = world.session()
+                climb = nav_control.control_climb_stair
+                self.assertEqual(self.run_flow(world, climb, (1, 0), session=session), (None, []))
+                center = nav_control.stair_recenter_target(session[0], pos, target)
+                self.assertEqual(center, (15357.5, 52.0, 25617.5))
+
+                world.st["pos"] = list(center)
+                world.queue("control", at((15358.5, 53, 25617.5)), {"released": True})
+                ok, records = self.run_flow(world, climb, (1, 0), session=session)
+                self.assertTrue(ok)
+                self.assertEqual([r["reason"] for r in records if r.get("jump")], ["climb_stair"])
+
+    def test_turning_stair_recenter_still_requires_floor_clearance_and_safe_takeoff(self):
+        blocks = {(0, 63, 0): "stone", (1, 64, 0): "stone", (2, 64, 0): "stone"}
+        for cell, name in (((0, 63, 0), "air"), ((0, 65, 1), "stone"), ((1, 66, 0), "diorite")):
+            with self.subTest(cell=cell, name=name):
+                pos = (0.6, 64, 0.85)
+                world = ScriptedWorld(pos=pos, blocks=blocks | {cell: name})
+                ex, _ = world.session()
+                self.assertIsNone(nav_control.stair_recenter_target(ex, pos, (1, 65, 0)))
+
     def test_g291_mine_retries_control_at_next_tread_after_local_fallback(self):
         for rejected in (False, True):
             with self.subTest(rejected=rejected):
