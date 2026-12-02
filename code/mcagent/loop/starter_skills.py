@@ -584,13 +584,21 @@ def _can_prepare_gear_wood(state: "State", p_need: int, s_need: int, *, assume_n
     return payable(potential, recipes)
 
 
-def _gear_craft_backoff(state: "State", target: str) -> str:
+def _gear_craft_backoff(state: "State", target: str, *, make_table: bool = True) -> str:
     if reason := craft_window_backoff_reason(state, target):
         return reason
-    if target != "stick" and (reason := craft_window_backoff_reason(state, "stick")):
-        planks, sticks, _ = _GEAR_NEEDS[target]
-        if state.count("stick") < sticks or (planks and all(state.count(p) < planks for p in ALL_PLANKS)):
-            return reason
+    if target == "stick":
+        return ""
+    planks, sticks, _ = _GEAR_NEEDS[target]
+    if (reason := craft_window_backoff_reason(state, "stick")) and state.count("stick") < sticks:
+        return reason
+    if (planks and (reason := craft_window_backoff_reason(state, "oak_planks"))
+            and all(state.count(p) < planks for p in ALL_PLANKS)):
+        return reason
+    if (make_table and (reason := craft_window_backoff_reason(state, "crafting_table"))
+            and state.count("crafting_table") < 1 and not has_known_table(state.pos)):
+        card_hit("C-348", "基础装备需要新制工作台，2×2 槽位退避中不派发")
+        return reason
     return ""
 
 
@@ -2381,7 +2389,7 @@ class GatherWood(Skill):
     ) -> Iterator[dict]:
         if best_axe(state):
             return
-        if _gear_craft_backoff(state, "stone_axe"):
+        if _gear_craft_backoff(state, "stone_axe", make_table=False):
             card_hit("C-279", "合成窗退避中，补木跳过制斧备料与找台")
             return
 

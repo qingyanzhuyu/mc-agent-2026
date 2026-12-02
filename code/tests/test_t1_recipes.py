@@ -370,6 +370,7 @@ class CraftWindowTimeoutTests(unittest.TestCase):
         )
         now = 100.0
         ex, state = world.session()
+        KNOWN_TABLES.append((2, 64, 0))
         with patch("mcagent.skills.recipes.time.monotonic", side_effect=lambda: now), patch("time.sleep"):
             with self.assertRaisesRegex(Replan, "updateSlot:0"):
                 drive(craft_recipe(ex, state, "oak_planks", goal_qty=9), ex)
@@ -413,6 +414,9 @@ class CraftWindowTimeoutTests(unittest.TestCase):
                         drive(flow, ex)
                     self.assertFalse(pickaxe.can_start(state))
                     self.assertFalse(plant.can_start(state))
+                    if failed_item == "oak_planks":
+                        for skill in (CraftGear, PlantSeed):
+                            self.assertIn("2×2 槽位确认故障退避", skill.blocked(state))
                     state.set_inventory({"items": [{"name": "nether_wart", "count": 1}]})
                     self.assertTrue(plant.can_start(state))  # 不需要锄头的路线不被暂停
                     state.set_inventory(world.inventory())
@@ -423,6 +427,52 @@ class CraftWindowTimeoutTests(unittest.TestCase):
                         drive(pickaxe, ex, state)
                         self.assertEqual(state.count("wooden_pickaxe"), 1)
                 self.assertEqual(ex.acts, ["craft"] * (2 if failed_item == "wooden_hoe" else 1))
+
+    def test_backoff_blocks_building_a_table_but_not_using_a_known_or_held_table(self):
+        world = CraftWorld(
+            items={"oak_log": 1, "oak_planks": 8, "stick": 2, "wheat_seeds": 1},
+            tables=[(2, 64, 0)],
+            crafts=[(ApiError("window_timeout", self._SLOT_TIMEOUT), {})],
+        )
+        ex, state = world.session()
+        pickaxe = CraftGear(item="wooden_pickaxe")
+        self.assertTrue(pickaxe.can_start(state))
+        self.assertTrue(PlantSeed().can_start(state))
+        with patch("mcagent.skills.recipes.time.monotonic", return_value=100.0), patch("time.sleep"):
+            with self.assertRaisesRegex(Replan, "updateSlot:0"):
+                drive(craft_recipe(ex, state, "oak_planks", goal_qty=12), ex)
+            for skill in (CraftGear, PlantSeed):
+                self.assertIn("合成 crafting_table 暂缓：2×2 槽位确认故障退避", skill.blocked(state))
+            self.assertFalse(pickaxe.can_start(state))
+
+            KNOWN_TABLES.append((2, 64, 0))
+            self.assertTrue(pickaxe.can_start(state))
+            self.assertTrue(PlantSeed().can_start(state))
+
+            KNOWN_TABLES.clear()
+            world.items["crafting_table"] = 1
+            state.set_inventory(world.inventory())
+            self.assertTrue(pickaxe.can_start(state))
+            self.assertTrue(PlantSeed().can_start(state))
+
+    def test_backoff_blocks_log_conversion_even_with_sticks_and_a_table(self):
+        world = CraftWorld(
+            items={"oak_log": 1, "birch_log": 1, "stick": 2, "crafting_table": 1, "wheat_seeds": 1},
+            crafts=[(ApiError("window_timeout", self._SLOT_TIMEOUT), {})],
+        )
+        ex, state = world.session()
+        pickaxe = CraftGear(item="wooden_pickaxe")
+        with patch("mcagent.skills.recipes.time.monotonic", return_value=100.0), patch("time.sleep"):
+            with self.assertRaisesRegex(Replan, "updateSlot:0"):
+                drive(craft_recipe(ex, state, "oak_planks"), ex)
+            self.assertFalse(pickaxe.can_start(state))
+            for skill in (CraftGear, PlantSeed):
+                self.assertIn("合成 oak_planks 暂缓：2×2 槽位确认故障退避", skill.blocked(state))
+
+            world.items["birch_planks"] = 2
+            state.set_inventory(world.inventory())
+            self.assertFalse(pickaxe.can_start(state))  # 木镐仍缺一块板；木锄已够。
+            self.assertTrue(PlantSeed().can_start(state))
 
     def test_known_table_timeout_cools_only_that_station_and_craft_gear_places_replacement(self):
         old = (2, 64, 0)

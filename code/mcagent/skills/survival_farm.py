@@ -93,8 +93,16 @@ def _has_farm_tools(state):
 def _hoe_craft_backoff(state) -> str:
     if reason := craft_window_backoff_reason(state, "wooden_hoe"):
         return reason
-    if state.count("stick") < 2 or _total_planks(state) < 2:
-        return craft_window_backoff_reason(state, "stick")
+    if _total_planks(state) < 2 and (reason := craft_window_backoff_reason(state, "oak_planks")):
+        return reason
+    if state.count("stick") < 2 and (reason := craft_window_backoff_reason(state, "stick")):
+        return reason
+    if (reason := craft_window_backoff_reason(state, "crafting_table")) and state.count("crafting_table") < 1:
+        from ..loop.starter_skills import has_known_table
+
+        if not has_known_table(state.pos):
+            card_hit("C-348", "木锄需要新制工作台，2×2 槽位退避中不派发播种")
+            return reason
     return ""
 
 
