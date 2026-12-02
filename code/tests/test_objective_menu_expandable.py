@@ -366,7 +366,7 @@ class ExpandableObjectiveMenuTests(unittest.TestCase):
         error = EnvBlocked("外扩受阻", missing_predicate="exposed_route", searched_volume="近处",
                            wake_on="survey_spiral_ready")
         planner.rules.record_environment_block(_Ready(), error, self.state)
-        self.state.set_status({**self.status, "pos": [12.5, 64, 0.5]})
+        self.state.set_status({**self.status, "pos": [original[0] + 32, original[1], original[2]]})
         self.assertEqual([item.goal_id for item in planner.build_context(self.state).eligible_goals], [goal.id])
         self.assertTrue(memo.is_survey_spiral_blocked(original, dimension="overworld"))
         self.assertEqual(planner.rules.blocked_targets(self.state, goal.id, refresh=False), {goal.id: error})

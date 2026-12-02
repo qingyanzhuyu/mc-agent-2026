@@ -154,7 +154,7 @@ _PASSIVE_BIOMES = frozenset({
 VALID_STATUSES: tuple[str, ...] = ("untested", "reachable", "unreachable", "protected", "depleted")
 _STALL_COOLDOWNS_S = (120.0, 300.0, 900.0)
 SPIRAL_RING_RADII: tuple[int, ...] = (48, 96, 160, 240, 320)
-_SURVEY_SPIRAL_ESCAPE_DIST = 6.0
+_SURVEY_SPIRAL_ESCAPE_DIST = 32.0
 _SURVEY_SPIRAL_INITIAL_COOLDOWN_S = 120.0
 _SURVEY_SPIRAL_MAX_COOLDOWN_S = 240.0
 _BIOME_DWELL_S = 5.0
@@ -462,6 +462,8 @@ class WorldResourceMemo:
         self._spiral_cursor: dict[str, dict[str, int]] = {}
         self._spiral_rings_completed: dict[str, int] = {}
         self._survey_spiral_blocks: dict[str, tuple[Point3, float, float]] = {}
+        # A retry of the same cursor can fail again after its spatial block is pruned.
+        self._survey_spiral_failed_cursors: dict[str, tuple[int, int]] = {}
         self._void_edges: dict[str, list[tuple[int, int]]] = {}
         self._objective_entities: tuple[tuple[str, int, int], float, tuple[dict, ...]] | None = None
         self.landmark_version: int = 0
@@ -493,6 +495,7 @@ class WorldResourceMemo:
             self._spiral_cursor.clear()
             self._spiral_rings_completed.clear()
             self._survey_spiral_blocks.clear()
+            self._survey_spiral_failed_cursors.clear()
             self._void_edges.clear()
             self._objective_entities = None
             self.landmark_version = 0
@@ -1222,18 +1225,25 @@ class WorldResourceMemo:
         with self._lock:
             return int(self._spiral_rings_completed.get(dim, (self._spiral_cursor.get(dim) or {}).get("ring", 0)))
 
-    def record_survey_spiral_block(self, pos: Point3, *, dimension: str) -> None:
-        """记录外扩受阻点；同一地点连续受阻时延长冷却。"""
+    def record_survey_spiral_block(self, pos: Point3, *, dimension: str) -> bool:
+        """记录外扩受阻并按站位退避；返回本次是否与上次受阻的提交游标相同。"""
         dim = _norm_dim(dimension)
         with self._lock:
             delay = _SURVEY_SPIRAL_INITIAL_COOLDOWN_S
             previous = self._survey_spiral_blocks.get(dim)
-            if previous is not None and math.dist(pos, previous[0]) < _SURVEY_SPIRAL_ESCAPE_DIST:
-                delay = min(2 * previous[2], _SURVEY_SPIRAL_MAX_COOLDOWN_S)
+            if previous is not None:
+                origin, _, old_delay = previous
+                if math.hypot(pos[0] - origin[0], pos[2] - origin[2]) < _SURVEY_SPIRAL_ESCAPE_DIST:
+                    delay = min(2 * old_delay, _SURVEY_SPIRAL_MAX_COOLDOWN_S)
             self._survey_spiral_blocks[dim] = (pos, self._clock() + delay, delay)
+            cur = self._spiral_cursor.get(dim)
+            cursor = (cur["ring"], cur["sector"]) if cur is not None else (0, 0)
+            repeated = self._survey_spiral_failed_cursors.get(dim) == cursor
+            self._survey_spiral_failed_cursors[dim] = cursor
+            return repeated
 
     def is_survey_spiral_blocked(self, pos: Any, *, dimension: str, prune: bool = True) -> bool:
-        """离开六格后视为不受阻；真实唤醒时才清除记录，原地到期保留退避。"""
+        """同维度水平离开 32 格解禁；只读检查不清记录，原地到期保留退避。"""
         dim = _norm_dim(dimension)
         with self._lock:
             blocked = self._survey_spiral_blocks.get(dim)
@@ -1244,15 +1254,22 @@ class WorldResourceMemo:
                 current_pos = point3(pos)
             except Replan:
                 current_pos = None
-            if current_pos is not None and math.dist(current_pos, blocked_pos) >= _SURVEY_SPIRAL_ESCAPE_DIST:
-                if prune:
-                    del self._survey_spiral_blocks[dim]
-                return False
-            return self._clock() < until
+            if current_pos is not None:
+                dx, dz = current_pos[0] - blocked_pos[0], current_pos[2] - blocked_pos[2]
+                if math.hypot(dx, dz) >= _SURVEY_SPIRAL_ESCAPE_DIST:
+                    if prune:
+                        del self._survey_spiral_blocks[dim]
+                    return False
+            active = self._clock() < until
+            if active and prune and current_pos is not None and math.dist(current_pos, blocked_pos) >= 6.0:
+                card_hit("C-306", "已达到旧六格解封门槛，水平未离开32格，继续挂起体检")
+            return active
 
     def clear_survey_spiral_block(self, *, dimension: str) -> None:
+        dim = _norm_dim(dimension)
         with self._lock:
-            self._survey_spiral_blocks.pop(_norm_dim(dimension), None)
+            self._survey_spiral_blocks.pop(dim, None)
+            self._survey_spiral_failed_cursors.pop(dim, None)
 
     def record_void_edge(self, pos: Any, *, dimension: str = "overworld") -> bool:
         """记录虚空/悬崖边界点（每维度上限 64 点，12 格内去重）。"""

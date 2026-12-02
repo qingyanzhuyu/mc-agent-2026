@@ -519,7 +519,7 @@ class SurveyIslandSkillTests(unittest.TestCase):
         self.assertLess(len(world.move_calls), full_move_count)
         self.assertEqual(skill.verify_done(state), "")
 
-    def test_blocked_spiral_preserves_final_ring_and_retries_after_six_blocks(self) -> None:
+    def test_blocked_spiral_preserves_final_ring_until_32_horizontal_blocks_away(self) -> None:
         world = _SurveyGridWorld(items={"stone_pickaxe": 1})
         ex, state = world.session()
         memo = memo_for(state)
@@ -551,13 +551,17 @@ class SurveyIslandSkillTests(unittest.TestCase):
             self.assertFalse(SurveyIsland(sectors=2).can_start(state))
             self.assertFalse(validate_choice(choice, state)[0])
 
-            world.st["pos"][1] += 5.5
-            state.set_status(world.status())
-            planner.refresh_environment_blocks(state)
-            self.assertIsNotNone(planner.environment_block(skill.goal))
-            self.assertFalse(SurveyIsland(sectors=2).can_start(state))
+            x, y, z = world.st["pos"]
+            for dx, dy, dz in ((0, 40, 0), (10, 0, 0), (0, 0, 31.99)):
+                with self.subTest(displacement=(dx, dy, dz)):
+                    world.st["pos"] = [x + dx, y + dy, z + dz]
+                    state.set_status(world.status())
+                    self.assertTrue(memo.is_survey_spiral_blocked(state.pos, dimension="overworld"))
+                    planner.refresh_environment_blocks(state)
+                    self.assertIsNotNone(planner.environment_block(skill.goal))
+                    self.assertFalse(SurveyIsland(sectors=2).can_start(state))
 
-            world.st["pos"][1] += 0.5
+            world.st["pos"] = [x, y, z + 32]
             state.set_status(world.status())
             planner.refresh_environment_blocks(state)
             self.assertIsNone(planner.environment_block(skill.goal))
@@ -583,17 +587,17 @@ class SurveyIslandSkillTests(unittest.TestCase):
             registry={cls.name: cls for cls in (SurveyIsland, ScoutIsland)}, ledger=(),
         )
 
-        def stalled_sector(*_, **__):
-            yield from ()
-            return {"moved": False, "landmarks": []}
-
-        with (patch.object(memo, "_clock", return_value=100.0) as clock,
-              patch("mcagent.skills.survey.survey_sector", new=stalled_sector)):
+        start = memo.get_spiral_cursor()
+        with patch.object(memo, "_clock", return_value=100.0) as clock:
             skill = planner.choose(state).skill
             self.assertIsInstance(skill, SurveyIsland)
             with self.assertRaisesRegex(EnvBlocked, "全部移动受阻") as failure:
                 drive(skill, ex, state)
+            self.assertEqual(failure.exception.wake_on, "survey_spiral_ready")
             planner.record_environment_block(skill, failure.exception, state)
+            self.assertEqual(memo.get_spiral_cursor(), start)
+            world.st["pos"][0] += 10
+            state.set_status(world.status())
             for now in (101.0, 130.0, 159.0):
                 with self.subTest(now=now):
                     clock.return_value = now
@@ -609,6 +613,7 @@ class SurveyIslandSkillTests(unittest.TestCase):
             self.assertTrue(retry.can_start(state))
             with self.assertRaisesRegex(EnvBlocked, "全部移动受阻") as failure:
                 drive(retry, ex, state)
+            self.assertEqual(memo.get_spiral_cursor(), {**start, "sector": start["sector"] + 1})
             planner.record_environment_block(retry, failure.exception, state)
             clock.return_value = 459.99
             planner.refresh_environment_blocks(state)
@@ -617,7 +622,41 @@ class SurveyIslandSkillTests(unittest.TestCase):
             clock.return_value = 460.0
             planner.refresh_environment_blocks(state)
             self.assertIsNone(planner.environment_block(retry.goal))
-            self.assertTrue(SurveyIsland(sectors=2).can_start(state))
+            self.assertIsInstance(planner.choose(state).skill, SurveyIsland)
+
+    def test_blocked_cursor_retry_survives_moving_away_and_blocks_are_dimension_local(self) -> None:
+        world = _SurveyGridWorld(items={"stone_pickaxe": 1})
+        ex, state = world.session()
+        memo = memo_for(state)
+        for idx in range(2):
+            memo.mark_sector_done(idx)
+        planner = RulePlanner(ledger=())
+        start = memo.get_spiral_cursor()
+
+        with patch.object(memo, "_clock", return_value=100.0):
+            skill = SurveyIsland(sectors=2)
+            with self.assertRaises(EnvBlocked) as failure:
+                drive(skill, ex, state)
+            planner.record_environment_block(skill, failure.exception, state)
+            world.st["pos"][0] += 32
+            state.set_status(world.status())
+            planner.refresh_environment_blocks(state)
+            self.assertIsNone(planner.environment_block(skill.goal))
+
+            retry = SurveyIsland(sectors=2)
+            self.assertTrue(retry.can_start(state))
+            with self.assertRaises(EnvBlocked) as failure:
+                drive(retry, ex, state)
+            planner.record_environment_block(retry, failure.exception, state)
+            self.assertEqual(memo.get_spiral_cursor(), {**start, "sector": start["sector"] + 1})
+            self.assertTrue(memo.is_survey_spiral_blocked(state.pos, dimension="overworld"))
+
+            world.st["dimension"] = "the_nether"
+            state.set_status(world.status())
+            planner.refresh_environment_blocks(state)
+            self.assertIsNone(planner.environment_block(retry.goal))
+            self.assertFalse(memo.is_survey_spiral_blocked(state.pos, dimension="the_nether"))
+            self.assertTrue(SurveyIsland(dimension="the_nether", sectors=2).can_start(state))
 
     def test_dimension_mismatch_blocks_can_start_and_raises_replan(self) -> None:
         nether_world = _SurveyGridWorld(

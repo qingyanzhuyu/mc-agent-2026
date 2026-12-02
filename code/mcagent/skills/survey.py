@@ -485,7 +485,10 @@ class SurveyIsland(Skill):
                     blocked_at = feet_pos(latest if _norm_dim(latest.get("dimension")) == dim else st)
                 except Replan:
                     blocked_at = feet_pos(st)
-                memo.record_survey_spiral_block(blocked_at, dimension=dim)
+                if memo.record_survey_spiral_block(blocked_at, dimension=dim):
+                    # 整批失败时 cur 可能只指向预览扇区；只跳过已提交的起始游标。
+                    memo.advance_spiral_cursor(dimension=dim)
+                    card_hit("C-306", "同一螺旋游标连续两次受阻，跳过起始扇区")
                 raise EnvBlocked(
                     "扇区外扩全部移动受阻（疑似困在封闭地形），优先脱困后再体检",
                     missing_predicate="reachable_survey_waypoint",
