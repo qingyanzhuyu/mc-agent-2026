@@ -86,6 +86,117 @@ class Tier1StructuralRetryTests(unittest.TestCase):
         self.assertIsNone(memo_for(state).get_camp(dimension="overworld"))
 
 
+class Tier1ConstructionStanceTests(unittest.TestCase):
+    def test_cross_cell_overlap_after_clearing_wall_moves_then_builds_and_verifies_exit(self):
+        wall = (2, 64, 1)
+        landed = [1.5, 64.0, 1.5]
+
+        class EdgeWorld(_ExitWorld):
+            wall_stance = None
+
+            def place(self, item, pos=None, *, stop_on=None):
+                if not any(op == "place" for op, _ in self.calls):
+                    self.blocks[wall] = "leaf_litter"  # Arrives after the initial survey.
+                if tuple(pos) == wall:
+                    self.wall_stance = self.status()["pos"]
+                return super().place(item, pos, stop_on=stop_on)
+
+            def dig(self, pos, collect=True, *, stop_on=None):
+                result = super().dig(pos, collect, stop_on=stop_on)
+                if tuple(pos) == wall:
+                    self.st["pos"] = [1.8, 64, 1.5]  # Feet in x=1, body extends into x=2.
+                return result
+
+        world = EdgeWorld()
+        ex, state = world.session()
+        skill = BuildSpawnShelter()
+        steps = drive(skill, ex, state)
+        self.assertEqual(world.wall_stance, landed)
+        self.assertEqual(world.blocks[wall], "cobblestone")
+        exit_check = next(step for step in steps if step["op"] == "shelter_exit_verified")
+        self.assertEqual(exit_check["door"], [0, 64, 2])
+        self.assertEqual(exit_check["end"], [0.5, 64.0, 3.5])
+        self.assertEqual(skill.verify_done(state), "")
+
+    def test_overlap_without_safe_neighbor_does_not_send_place(self):
+        cell = (1, 64, 0)
+        world = GridWorld(pos=(0.8, 64, 0.5), items={"cobblestone": 1}, blocks={
+            (1, 63, 0): "stone",  # Supports the player at the edge, not the centered stance.
+            (-1, 63, 0): "stone", (-1, 65, 0): "stone",
+            (0, 63, -1): "stone", (0, 64, -1): "water",
+            (0, 63, 1): "oak_slab",
+        })
+        ex, state = world.session()
+        drive(_place_structural(ex, state, cell, "cobblestone", memo=memo_for(state), dim="overworld"), ex)
+        self.assertEqual(ex.acts, [])
+        self.assertNotIn(cell, world.blocks)
+
+    def test_short_move_receipt_cannot_authorize_placement_without_a_safe_landing(self):
+        cell = (1, 64, 0)
+        for fault in ("still_overlapping", "airborne"):
+            with self.subTest(fault=fault):
+                world = GridWorld(pos=(0.8, 64, 0.5), blocks={(0, 63, 0): "stone"}, items={"cobblestone": 1})
+                ex, state = world.session()
+
+                def move(*args, pos, rng, timeout, **kwargs):
+                    if fault == "airborne":
+                        world.st.update(pos=list(pos), on_ground=False)
+                    return {"pos": pos}
+
+                with patch.object(world, "move_to", side_effect=move) as short_move:
+                    drive(_place_structural(ex, state, cell, "cobblestone", memo=memo_for(state), dim="overworld"), ex)
+                self.assertEqual(short_move.call_count, 1)
+                args = short_move.call_args.kwargs
+                self.assertEqual(args["pos"], [0.5, 64, 0.5])
+                self.assertEqual((args["rng"], args["timeout"]), (0, 2.0))
+                self.assertEqual(ex.acts, ["move_to"])
+                self.assertNotIn(cell, world.blocks)
+
+    def test_overlap_reintroduced_at_field_guard_is_local_and_keeps_prior_block(self):
+        previous, cell = (0, 64, -1), (1, 64, 0)
+        world = GridWorld(blocks={previous: "cobblestone"}, items={"cobblestone": 1})
+        ex, state = world.session()
+        state.inventory_dirty = True
+        inventory = world.inventory
+
+        def inventory_after_push():
+            world.st["pos"] = [0.8, 64, 0.5]
+            return inventory()
+
+        with patch.object(world, "inventory", side_effect=inventory_after_push):
+            steps = drive(_place_structural(ex, state, cell, "cobblestone", memo=memo_for(state), dim="overworld"), ex)
+        self.assertEqual(ex.acts, [])
+        self.assertEqual(world.blocks, {previous: "cobblestone"})
+        self.assertEqual([s["error_code"] for s in steps], ["blocked_by_self"])
+
+    def test_unfilled_pad_rejects_candidate_without_declaring_completion(self):
+        pad = (1, 63, 1)
+
+        class HoleWorld(_ExitWorld):
+            def dig(self, pos, collect=True, *, stop_on=None):
+                result = super().dig(pos, collect, stop_on=stop_on)
+                if tuple(pos) == pad:
+                    self.st["pos"] = [1.5, 63, 1.5]
+                return result
+
+            def move_to(self, *args, pos=None, rng=1, timeout=None, **kwargs):
+                if rng == 0 and timeout == 2.0:
+                    return {"pos": pos}  # Refused landing; actual status stays in the hole.
+                return super().move_to(*args, pos=pos, rng=rng, timeout=timeout, **kwargs)
+
+        world = HoleWorld(obstacles={pad: "short_grass", (1, 62, 1): "stone"})
+        ex, state = world.session()
+        skill = BuildSpawnShelter()
+        with self.assertRaises(Replan):
+            drive(skill, ex, state)
+        placed = {tuple(args["pos"]) for op, args in world.calls if op == "place"}
+        self.assertEqual(placed, {(-2, 64, -2)})  # Keep the successful trial block only.
+        self.assertEqual(world.blocks[(-2, 64, -2)], "cobblestone")
+        self.assertNotIn(pad, world.blocks)
+        self.assertIsNone(memo_for(state).get_camp(dimension="overworld"))
+        self.assertNotEqual(skill.verify_done(state), "")
+
+
 class Tier1SiteSearchPauseTests(unittest.TestCase):
     def setUp(self):
         self.now = 1000.0

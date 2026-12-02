@@ -331,12 +331,12 @@ def place_block(ex, state, item, pos, *, expected_block=None, properties=None):
         raise Replan(f"缺少要放置的 {item}")
     stance = state.refresh_status(ex.client, max_age_s=0)
     if overlaps_player_aabb(_position(stance.get("pos")), pos):
-        raise Replan(f"放置点 {pos} 与自身站位重叠")
+        raise Replan(f"放置点 {pos} 与自身站位重叠") from ApiError("blocked_by_self")
     if bare(before.get("name")) not in AIR:
         yield from clear_placement_cover(ex, state, pos, stance)
         stance = state.refresh_status(ex.client, max_age_s=0)
         if overlaps_player_aabb(_position(stance.get("pos")), pos):
-            raise Replan(f"放置点 {pos} 与自身站位重叠")
+            raise Replan(f"放置点 {pos} 与自身站位重叠") from ApiError("blocked_by_self")
     receipt = ex.place(item, pos=list(pos))
     voxel_cache_for(state).invalidate(pos, dimension=_state_dim(state))
     yield rec("place", receipt, item=item, pos=list(pos))

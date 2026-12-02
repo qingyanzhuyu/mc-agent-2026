@@ -131,11 +131,11 @@ def _dry_grounded(st: Mapping[str, Any]) -> bool:
     )
 
 
-def _placement_reachable(ex: "Executor", st: Mapping[str, Any], cell: Cell) -> bool:
+def _placement_reachable(ex: "Executor", st: Mapping[str, Any], cell: Cell, *, reach: float = STATION_EYE_REACH) -> bool:
     return (
         _dry_grounded(st)
         and not overlaps_player_aabb(feet_pos(st), cell)
-        and can_reach_block(ex, st, cell, reach=STATION_EYE_REACH, passable=_PROBE_PASSABLE, reject_waterlogged=True)
+        and can_reach_block(ex, st, cell, reach=reach, passable=_PROBE_PASSABLE, reject_waterlogged=True)
     )
 
 
@@ -186,6 +186,58 @@ def _site_is_valid(ex: "Executor", cx: int, cy: int, cz: int, *, radius: int = 2
     return evaluate_shelter_site(ex, cx, cy, cz, radius=radius) is not None
 
 
+def _shift_placement_stance(ex: "Executor", state: "State", st: dict, cell: Cell, reach: float):
+    origin = feet_pos(st)
+    overlapping = overlaps_player_aabb(origin, cell)
+    if overlapping:
+        card_hit("C-248", "当前碰撞箱与待放格重叠，改查安全施工邻位")
+    x, y, z = block_cell(origin)
+    # Centering the current column can clear an edge overlap. Also allow one
+    # cardinal step up or down, e.g. out of a shallow foundation hole.
+    points = [(x + 0.5, y, z + 0.5)]
+    points.extend(
+        (x + dx + 0.5, y + dy, z + dz + 0.5)
+        for dx, dz in ((1, 0), (-1, 0), (0, 1), (0, -1)) for dy in (0, 1, -1)
+    )
+    if not overlapping:
+        # A wall already laid or a recessed pad can need a different sightline.
+        points.extend(
+            (x + dx + 0.5, y, z + dz + 0.5)
+            for dx in range(-2, 3) for dz in range(-2, 3) if abs(dx) + abs(dz) > 1
+        )
+    points.sort(key=partial(math.dist, origin))
+    read = partial(observe_block, ex, force=True)
+    for point in points:
+        if (point != origin and not overlaps_player_aabb(point, cell)
+                and eye_to_block_dist(point, cell) <= reach
+                and shelter_exit_cell_is_dry(read, block_cell(point))
+                and can_reach_block(ex, point, cell, reach=reach, passable=_PROBE_PASSABLE, reject_waterlogged=True)):
+            break
+    else:
+        yield rec("shelter_approach_blocked", pos=list(cell), error_code="no_safe_stance")
+        return False
+
+    scope = _shelter_scope(state, st)
+    dest = list(point)
+    try:
+        result = ex.move_to(pos=dest, rng=0, timeout=2.0, retries=0, stop_on=("hurt", "death"))
+    except Replan as exc:
+        code = _cell_failure_code(exc)
+        if code not in _SITE_MOVE_FAILURES or failure(exc)[1].get("dimension_changed"):
+            raise
+        _check_site_world(state, state.refresh_status(ex.client, max_age_s=0), scope)
+        yield rec("shelter_approach_blocked", pos=dest, error_code=code)
+        return False
+    yield rec("move_to", result, pos=dest, target=list(cell), reason="shelter_placement_stance")
+    if result.get("interrupted_by") or result.get("dimension_changed"):
+        raise Replan("避难所施工站位短移被打断或切换维度")
+    after = state.refresh_status(ex.client, max_age_s=0)
+    _check_site_world(state, after, scope)
+    stand = block_cell(point)
+    return (_placement_reachable(ex, after, cell, reach=reach)
+            and block_cell(after.get("pos")) == stand and shelter_exit_cell_is_dry(read, stand))
+
+
 def _approach_cell(
     ex: "Executor",
     state: "State",
@@ -200,7 +252,14 @@ def _approach_cell(
         if not (yield from escape_water_to_dry_shore(ex, state)):
             return False
         st = state.refresh_status(ex.client, max_age_s=0)
-    if can_reach_block(ex, st, cell, reach=reach) or eye_to_block_dist(st, cell) <= reach:
+    if avoid_overlap:
+        if _placement_reachable(ex, st, cell, reach=reach):
+            return True
+        if not _dry_grounded(st):
+            return False
+        if eye_to_block_dist(st, cell) <= reach + 2.0 or overlaps_player_aabb(feet_pos(st), cell):
+            return (yield from _shift_placement_stance(ex, state, st, cell, reach))
+    elif can_reach_block(ex, st, cell, reach=reach) or eye_to_block_dist(st, cell) <= reach:
         return True
     dest: list[float] = [float(cell[0]), float(cell[1]), float(cell[2])]
     if avoid_overlap:
@@ -221,6 +280,12 @@ def _approach_cell(
             if moves.consecutive_failures >= 3:
                 raise _ShelterSiteUnreachable("连续三次无法到达避难所施工点") from exc
         return False
+    if avoid_overlap:
+        st = state.refresh_status(ex.client, max_age_s=0)
+        if not _placement_reachable(ex, st, cell, reach=reach):
+            if _dry_grounded(st):
+                return (yield from _shift_placement_stance(ex, state, st, cell, reach))
+            return False
     if moves is not None:
         moves.consecutive_failures = 0
     return True
@@ -268,12 +333,13 @@ def _place_structural(
     memo: Any, dim: str, moves: Optional[_SiteMoves] = None,
     probe: bool = False,
 ):
-    st = state.refresh_status(ex.client, max_age_s=0)
-    px, py, pz = block_cell(st.get("pos"))
-    if cell[0] == px and cell[2] == pz and abs(cell[1] - py) <= 1:
-        return False
-    if probe and not _placement_reachable(ex, st, cell):
-        return False
+    if probe:
+        st = state.refresh_status(ex.client, max_age_s=0)
+        px, py, pz = block_cell(st.get("pos"))
+        if cell[0] == px and cell[2] == pz and abs(cell[1] - py) <= 1:
+            return False
+        if not _placement_reachable(ex, st, cell):
+            return False
     cur_name = bare(_observed_block(ex, cell).get("name"))
     if cur_name == bare(item) or cur_name in _BLAST_BLOCKS:
         return not probe
@@ -287,7 +353,7 @@ def _place_structural(
         return False
     if not probe and not (yield from _approach_cell(ex, state, cell, avoid_overlap=True, moves=moves)):
         return False
-    if cur_name not in AIR and not _placement_reachable(ex, state.refresh_status(ex.client, max_age_s=0), cell):
+    if probe and cur_name not in AIR and not _placement_reachable(ex, state.refresh_status(ex.client, max_age_s=0), cell):
         return False
     try:
         yield from place_block(ex, state, item, cell)
@@ -299,6 +365,8 @@ def _place_structural(
             raise
         if code not in _LOCAL_CELL_FAILURES:
             raise
+        if code == "blocked_by_self":
+            card_hit("C-248", "放置阶段再次重叠，保留已放块，仅记当前施工格失败")
         yield rec("place", item=item, pos=list(cell), error_code=code)
         return False
 
@@ -681,10 +749,13 @@ class BuildSpawnShelter(Skill):
             card_hit("C-271", "新建整地保留本蓝图已核验的防爆结构格")
 
         # 用已验证的方案整平；实际挖/放动作仍逐格复核。
-        yield from level_shelter_footprint(
+        earthwork = yield from level_shelter_footprint(
             ex, state, center, memo=memo, dim=dim, clear_fn=clear, place_fn=place,
             site_eval=site, skip_cells=skip_cells,
         )
+        if earthwork["padded"] < len(pad_set):
+            card_hit("C-248", "地基垫格未全部确认，候选不进入砌墙验收")
+            return None
         placed = 1
         # 再清室内净空（保证中心与箱顶均为 AIR），随后砌墙封顶
         skip_keep = frozenset({"chest", "furnace", "crafting_table", "torch"}) | _BED_SET
@@ -710,8 +781,18 @@ class BuildSpawnShelter(Skill):
             yield from _cross_open_door(ex, state, read, passage, installed_door)
             yield from _cross_open_door(ex, state, read, passage[::-1], installed_door)
 
-        remaining_walls = [c for c in bp["wall_cells"] if c != probe_cell]
-        for cell in (*remaining_walls, *bp["roof_cells"]):
+        # Work the corners before the neighboring side blocks hide them, and
+        # close the roof from the perimeter inward to preserve sightlines.
+        cx, _, cz = center
+
+        def outside_first(c: Cell) -> int:
+            return -abs(c[0] - cx) - abs(c[2] - cz)
+
+        walls = sorted(bp["wall_cells"], key=lambda c: (c[1], outside_first(c)))
+        roof = sorted(bp["roof_cells"], key=outside_first)
+        for cell in (*walls, *roof):
+            if cell == probe_cell:
+                continue
             if (blk := _pick_blast_block(ex, state)) is None:
                 break
             if (yield from place(ex, state, cell, blk, memo=memo, dim=dim)):
