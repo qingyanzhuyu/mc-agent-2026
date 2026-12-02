@@ -1,4 +1,4 @@
-"""阶段二架构体检最小 TDD 回归单测：新制铁甲/盾自动穿戴、跨门强制 auto_bunker、地下回营存箱与禁地下建营。"""
+"""阶段二架构回归：铁甲盾牌自动穿戴、跨门 auto_bunker 与地下营地门禁。"""
 from __future__ import annotations
 
 import math
@@ -6,7 +6,7 @@ import unittest
 
 from mcagent.client import ApiError
 from mcagent.loop.policy import RulePlanner
-from mcagent.runtime import RuntimeConfig, State
+from mcagent.runtime import Replan, RuntimeConfig, State
 from mcagent.skills.camp_base import ManageCampChest
 from mcagent.skills.iron_gear import CraftIronGear
 from mcagent.skills.items import bare
@@ -118,8 +118,8 @@ class Phase2AuditFixesTests(unittest.TestCase):
         self.assertIsNone(rem)
         self.assertTrue(eff_args.get("auto_bunker"))
 
-    def test_underground_camp_setup_blocked_and_deposit_ascends_mine_shaft(self) -> None:
-        # 1) 地下 Y=32 不自动触发 Tier 0 建营
+    def test_underground_camp_setup_and_deposit_are_blocked(self) -> None:
+        # 地下 Y=32 不自动触发 Tier 0 建营。
         st_deep = State(RuntimeConfig())
         st_deep.set_status({"ready": True, "alive": True, "health": 20, "food": 20, "pos": [0.5, 32.0, 0.5], "dimension": "overworld", "is_day": True})
         st_deep.set_inventory({
@@ -134,7 +134,7 @@ class Phase2AuditFixesTests(unittest.TestCase):
         dec = RulePlanner(min_verified="offline").choose_proactive_survival(st_deep)
         self.assertTrue(dec is None or dec.skill.name != "manage_camp_chest")
 
-        # 2) 地下携带富余铁锭回营地存箱时先沿主矿井返回地表
+        # 即使携带富余铁锭，地下存仓也不能触发返表。
         w = _Phase2World(
             pos=(0.5, 34.0, 0.5),
             blocks={(0, 33, 0): "stone", (0, 36, 0): "stone", (1, 64, 0): "chest", (1, 63, 0): "grass_block"},
@@ -145,9 +145,11 @@ class Phase2AuditFixesTests(unittest.TestCase):
         memo.set_mine_shaft([0, 64, 0], dimension="overworld", lowest_y=34, lowest_pos=[0, 34, 0])
         memo.set_camp([0, 64, 0], dimension="overworld", chest=[1, 64, 0])
 
-        steps = drive(ManageCampChest(mode="deposit"), ex, st)
-        self.assertTrue(any(s.get("reason") == "return_primary_mine_shaft" for s in steps))
-        self.assertGreaterEqual(w.containers[(1, 64, 0)].get("iron_ingot", 0), 8)
+        self.assertFalse(ManageCampChest(mode="deposit").can_start(st))
+        with self.assertRaises(Replan):
+            drive(ManageCampChest(mode="deposit"), ex, st)
+        self.assertEqual(ex.acts, [])
+        self.assertEqual(st.count("iron_ingot"), 12)
 
 
 if __name__ == "__main__":

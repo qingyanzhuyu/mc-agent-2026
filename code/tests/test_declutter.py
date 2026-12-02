@@ -12,7 +12,7 @@ from mcagent.skills.camp_base import ManageCampChest
 from mcagent.skills.declutter import DropJunk, select_junk
 from mcagent.skills.testing import drive
 from mcagent.skills.world_memo import memo_for
-from test_sprint1_camp_base import CampGridWorld
+from test_sprint1_camp_base import CampGridWorld, ControlCampGridWorld
 
 
 class BagWorld(CampGridWorld):
@@ -146,7 +146,7 @@ class PickupBackoffTests(unittest.TestCase):
 
 
 class DepositFuseTests(unittest.TestCase):
-    def test_full_bag_after_two_no_stand_failures_drops_locally_until_geometry_changes(self):
+    def test_full_bag_without_verified_landing_drops_locally_until_near_chest(self):
         chest = (6, 64, 0)
         world = BagWorld([("leaf_litter", 2), ("oak_leaves", 3), ("diorite", 4), ("calcite", 8),
                           ("iron_ingot", 10), ("raw_iron", 8), ("iron_pickaxe", 1),
@@ -155,14 +155,6 @@ class DepositFuseTests(unittest.TestCase):
         ex, state = world.session()
         memo_for(state).set_camp(chest, chest=chest)
         planner = RulePlanner(min_verified="offline")
-        for _ in range(2):
-            decision = planner.choose_proactive_survival(state)
-            self.assertEqual((decision.skill.name, decision.skill.args["mode"]), ("manage_camp_chest", "deposit"))
-            with self.assertRaisesRegex(Replan, "没有可达开箱站位"):
-                drive(decision.skill, ex, state)
-        self.assertFalse(ManageCampChest(mode="deposit").can_start(state))
-        world.st["pos"] = [3.5, 64, 0.5]
-        state.set_status(world.status())
         observe_camp_deposit_access(ex, state)
         self.assertFalse(ManageCampChest(mode="deposit").can_start(state))
 
@@ -175,9 +167,9 @@ class DepositFuseTests(unittest.TestCase):
                           ("iron_ingot", "raw_iron", "iron_pickaxe", "bread", "flint")},
                          {"iron_ingot": 10, "raw_iron": 8, "iron_pickaxe": 1, "bread": 16, "flint": 6})
 
-        world.blocks[chest] = "trapped_chest"
-        with patch("mcagent.skills.camp_access.monotonic", return_value=1e12):
-            observe_camp_deposit_access(ex, state)
+        world.st["pos"] = [3.5, 64, 0.5]
+        state.set_status(world.status())
+        observe_camp_deposit_access(ex, state)
         decision = planner.choose_proactive_survival(state)
         self.assertEqual((decision.skill.name, decision.skill.args["mode"]), ("manage_camp_chest", "deposit"))
 
@@ -187,6 +179,7 @@ class DepositFuseTests(unittest.TestCase):
         ex, state = world.session()
         memo_for(state).set_camp(chest, chest=chest)
         skill = ManageCampChest(mode="deposit")
+        observe_camp_deposit_access(ex, state)
         with patch.object(world, "window_view", side_effect=ApiError("window_timeout", "open timed out")) as view:
             for _ in range(2):
                 self.assertTrue(skill.can_start(state))
@@ -196,21 +189,24 @@ class DepositFuseTests(unittest.TestCase):
             self.assertEqual(view.call_count, 2)
         state.set_status({**world.status(), "dimension": "the_nether"})
         state.set_status(world.status())
+        observe_camp_deposit_access(ex, state)
         self.assertTrue(skill.can_start(state))
 
-    def test_failed_landing_fuses_only_that_container(self):
-        chest, other = (6, 64, 0), (0, 64, 2)
-        world = CampGridWorld(items={"iron_ingot": 10}, blocks={chest: "chest", (5, 63, 0): "stone"})
+    def test_failed_short_landing_still_allows_another_chest_already_in_reach(self):
+        chest, other = (4, 64, 0), (0, 64, 2)
+        floor = {(x, 63, 0): "stone" for x in range(5)}
+        world = ControlCampGridWorld(items={"iron_ingot": 10}, blocks={chest: "chest", **floor})
         ex, state = world.session()
         memo = memo_for(state)
         memo.set_camp(chest, chest=chest)
         skill = ManageCampChest(mode="deposit")
+        observe_camp_deposit_access(ex, state)
+        self.assertTrue(skill.can_start(state))
         with patch("mcagent.skills.camp_base._grounded", return_value=False):
-            for _ in range(2):
-                world.st["pos"] = [0.5, 64, 0.5]
-                state.set_status(world.status())
-                with self.assertRaisesRegex(Replan, "未确认安全落地"):
-                    drive(skill, ex, state)
+            with self.assertRaisesRegex(Replan, "存仓短接近失败"):
+                drive(skill, ex, state)
+        self.assertEqual([args["ms"] for op, args in world.calls if op == "control" and args["forward"]], [300])
+        self.assertNotIn("window/view", ex.acts)
         self.assertFalse(skill.can_start(state))
         world.st["pos"] = [0.5, 64, 0.5]
         state.set_status(world.status())
@@ -230,6 +226,7 @@ class DepositFuseTests(unittest.TestCase):
         skill = ManageCampChest(mode="deposit")
         for i in range(3):
             with patch.object(world, "window_view", side_effect=ApiError("window_timeout", "open timed out")):
+                observe_camp_deposit_access(ex, state)
                 self.assertTrue(skill.can_start(state))
                 with self.assertRaisesRegex(Replan, "window_timeout"):
                     drive(skill, ex, state)

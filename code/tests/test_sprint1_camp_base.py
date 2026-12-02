@@ -16,7 +16,7 @@ from mcagent.planner.llm import LLMClient
 from mcagent.runtime import EnvBlocked, Replan, State
 from mcagent.skills import REGISTRY, contract_errors, load_all, make
 from mcagent.skills.base import FORBIDDEN_PARAMS, PARAM_TYPES, _COOLDOWN, failure
-from mcagent.skills.camp_access import observe_camp_withdraw_access
+from mcagent.skills.camp_access import observe_camp_deposit_access, observe_camp_withdraw_access
 from mcagent.skills.camp_base import (
     ManageCampChest,
     compute_deposit_plan,
@@ -279,6 +279,17 @@ class CampGridWorld(GridWorld):
             else:
                 raise ApiError("invalid_op", f"不支持的窗口操作: {op!r}")
         return {"ok": True, "done": done}
+
+
+class ControlCampGridWorld(CampGridWorld):
+    """An unobstructed forward pulse with enough displacement to enter window reach."""
+
+    def control(self, *, forward=False, yaw=0, ms=0, **kwargs):
+        self.calls.append(("control", {"forward": forward, "ms": ms}))
+        if forward:
+            self.st["pos"][0] -= 1.3 * math.sin(yaw)
+            self.st["pos"][2] -= 1.3 * math.cos(yaw)
+        return {"pos": list(self.st["pos"])}
 
 
 class WorldMemoCampAndDeathTests(unittest.TestCase):
@@ -751,8 +762,8 @@ class ManageCampChestSkillTests(unittest.TestCase):
         # deposit can_start
         dep = make("manage_camp_chest", {"mode": "deposit"})
         self.assertFalse(dep.can_start(_make_state(items={"oak_log": 2})))  # 无富余物资
-        self.assertFalse(dep.can_start(_make_state(items={"diamond": 3})))  # 无箱且无造箱材料
-        self.assertTrue(dep.can_start(_make_state(items={"diamond": 3, "oak_log": 2})))
+        self.assertFalse(dep.can_start(_make_state(items={"diamond": 3})))  # 无已知营地箱
+        self.assertFalse(dep.can_start(_make_state(items={"diamond": 3, "oak_log": 2})))  # 造箱归 setup
 
         # withdraw can_start
         wd = make("manage_camp_chest", {"mode": "withdraw"})
@@ -1047,7 +1058,8 @@ class ManageCampChestSkillTests(unittest.TestCase):
         self.assertEqual(dec.skill.verify_done(state), "")
 
     def test_deposit_end_to_end_preserves_carry_quotas_and_syncs_memo(self):
-        blocks = {**self._flat_floor(), (8, 64, 0): "chest"}
+        chest = (4, 64, 0)
+        blocks = {**self._flat_floor(), chest: "chest"}
         initial_items = {
             "iron_pickaxe": 2,
             "stone_pickaxe": 1,
@@ -1058,17 +1070,19 @@ class ManageCampChestSkillTests(unittest.TestCase):
             "diamond": 3,
             "obsidian": 4,
         }
-        world = CampGridWorld(blocks=blocks, items=initial_items, containers={(8, 64, 0): {}})
+        world = ControlCampGridWorld(blocks=blocks, items=initial_items, containers={chest: {}})
         ex, state = world.session()
         before_counts = {k: state.count(k) for k in initial_items}
 
         memo = memo_for(state)
-        memo.set_camp([8, 64, 0], chest=[8, 64, 0])
+        memo.set_camp(chest, chest=chest)
+        observe_camp_deposit_access(ex, state)
 
         skill = make("manage_camp_chest", {"mode": "deposit"})
         self.assertTrue(skill.can_start(state))
         steps = drive(skill, ex, state)
-        self.assertEqual(steps[0]["op"], "move_to")
+        self.assertEqual([args["ms"] for op, args in world.calls if op == "control" and args["forward"]], [300])
+        self.assertNotIn("move_to", ex.acts)
         self.assertIn("window_act", [s["op"] for s in steps])
         self.assertEqual(skill.verify_done(state, before_counts=before_counts), "")
 
@@ -1091,7 +1105,7 @@ class ManageCampChestSkillTests(unittest.TestCase):
             "diamond": 3,
             "obsidian": 4,
         }
-        self.assertEqual(world.containers[(8, 64, 0)], expected_stored)
+        self.assertEqual(world.containers[chest], expected_stored)
         camp = memo.get_camp()
         assert camp is not None
         self.assertEqual(camp["stored_items"], expected_stored)
@@ -1211,6 +1225,7 @@ class ManageCampChestSkillTests(unittest.TestCase):
                     patch.object(world, "window_act", side_effect=ApiError("bad_args", "destination full")) as rejected,
                 ):
                     state.set_inventory(world.inventory())
+                    observe_camp_deposit_access(ex, state)
                     choice = planner.choose_proactive_survival(state)
                     self.assertEqual(choice.skill.args["mode"], "deposit")
                     with self.assertRaisesRegex(Replan, "营地箱满") as blocked:
@@ -1232,6 +1247,7 @@ class ManageCampChestSkillTests(unittest.TestCase):
                         memo.set_camp(chest, chests={"bulk": spare})
                     else:
                         now[0] += 1
+                    observe_camp_deposit_access(ex, state)
                     next_choice = planner.choose_proactive_survival(state)
                     self.assertEqual(next_choice.skill.args["mode"], "deposit")
 
@@ -1312,6 +1328,7 @@ class ManageCampChestSkillTests(unittest.TestCase):
             with self.assertRaisesRegex(Replan, "unknown destination"):
                 drive(ManageCampChest(mode="deposit"), ex, state)
         self.assertEqual(ex.acts, ["window/view", "window/act"])
+        observe_camp_deposit_access(ex, state)
         self.assertTrue(ManageCampChest(mode="deposit").can_start(state))
 
     def test_deposit_uses_double_chest_slots_and_pearl_stack_limit(self):
@@ -1588,33 +1605,27 @@ class ManageCampChestSkillTests(unittest.TestCase):
         self.assertNotEqual(*destinations)
         self.assertEqual(state.count("stone_pickaxe"), 1)
 
-    def test_deposit_exhaustion_is_environmental_without_counting_cached_misses(self):
-        chest = (6, 64, 0)
-        world = CampGridWorld(
+    def test_deposit_defers_without_moving_when_observed_landing_loses_support(self):
+        chest = (4, 64, 0)
+        support = (1, 63, 0)
+        world = ControlCampGridWorld(
             blocks={**self._flat_floor(), chest: "chest"}, items={"iron_ingot": 10},
         )
         ex, state = world.session()
         memo_for(state).set_camp(chest, chest=chest)
         skill = ManageCampChest(mode="deposit")
-        reason = "unreachable_recent"
-        tried = []
+        observe_camp_deposit_access(ex, state)
+        self.assertTrue(skill.can_start(state))
 
-        def miss(_ex, _state, target, **kwargs):
-            tried.append(tuple(target))
-            yield from ()
-            return {"ok": False, "reason": reason, "msg": reason}
-
-        with patch("mcagent.skills.camp_base.move_or_fallback", side_effect=miss):
-            for i in range(4):
-                if i == 2:
-                    reason = "path_not_found"
-                tried.clear()
-                self.assertTrue(skill.can_start(state))
-                with self.assertRaisesRegex(EnvBlocked, "没有可达开箱站位"):
-                    drive(skill, ex, state)
-                self.assertEqual(len(set(tried)), 2)
-        self.assertFalse(skill.can_start(state))
+        del world.blocks[support]
+        with self.assertRaisesRegex(Replan, "等待自然进入箱子近场"):
+            drive(skill, ex, state)
         self.assertEqual(ex.acts, [])
+        self.assertEqual(state.count("iron_ingot"), 10)
+
+        world.blocks[support] = "grass_block"
+        observe_camp_deposit_access(ex, state)
+        self.assertFalse(skill.can_start(state))
 
     def test_stalled_chest_route_suspends_withdraw_but_hurt_does_not(self):
         chest = (6, 64, 0)

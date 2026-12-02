@@ -1,7 +1,7 @@
-"""Camp container geometry, approach cells, and withdraw dispatch/backoffs."""
+"""Camp container geometry, local deposit opportunities, and withdraw backoffs."""
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from itertools import product
 import math
@@ -12,13 +12,14 @@ from weakref import WeakKeyDictionary
 from ..cardhit import card_hit
 from ..client import ApiError
 from ..runtime import Executor, Replan, State
+from . import nav_control
 from .camp_plan import (
-    INTERACT_EYE_REACH, SWORD_ORDER, compute_withdraw_plan, fused_deposit_chests,
-    observe_fused_deposit_geometry, state_snap,
+    INTERACT_EYE_REACH, SWORD_ORDER, classify_chest_role, compute_deposit_plan, compute_withdraw_plan,
+    deposit_chest_fused, fused_deposit_chests, observe_fused_deposit_geometry, state_snap,
 )
 from .field import _standable_cell
 from .items import PLACEABLE_BLOCKS, bare, best_pickaxe
-from .mine_return import is_in_known_mine
+from .mine_return import has_open_mine_ceiling, is_in_known_mine
 from .night_shelter import safe_for_night_work
 from .sightline import Cell, Point3, block_cell, block_center, can_reach_block, eye_pos, eye_to_block_dist, point3, voxel_line_cells
 from .voxel_cache import get_cached_blocks
@@ -31,6 +32,8 @@ _BACKOFF_S = 120.0
 _RECHECK_S = 5.0
 _START_RADIUS_SQ = 12.0 ** 2
 _MAX_TRIP = 64.0
+_DEPOSIT_HEIGHT = 3.0
+_DEPOSIT_RADIUS = 12.0
 
 
 class ChestGeometry(NamedTuple):
@@ -141,7 +144,150 @@ def observe_chest_geometry(ex: Executor, cell: Cell) -> ChestGeometry | None:
     return ChestGeometry(body_name, lid_name, props.get("type"), props.get("facing"))
 
 
-def chest_approach_cells(ex: Executor, status: Mapping, cell: Cell):
+def camp_chests(camp: Mapping) -> dict[str, Cell]:
+    chests = {role: block_cell(pos) for role, pos in (camp.get("chests") or {}).items()}
+    if not chests and camp.get("chest"):
+        chests["kit"] = block_cell(camp["chest"])
+    return chests
+
+
+@dataclass(slots=True)
+class _DepositAccess:
+    scope: tuple[str, int, int]
+    site: tuple[Cell, tuple[Cell, ...], bool] | None = None
+    check_after: float = 0.0
+    stands: dict[Cell, Point3 | None] = field(default_factory=dict)
+    failed_approach: Cell | None = None
+
+
+_DEPOSIT_ACCESS: WeakKeyDictionary[State, _DepositAccess] = WeakKeyDictionary()
+
+
+def _deposit_safe(state: State, status: Mapping) -> bool:
+    # Opening a nearby box doesn't require enough health for a resupply trip.
+    return (status.get("on_ground") is True and (state.safety_intent or {}).get("severity") != "urgent"
+            and safe_for_night_work(state, status, clear_dist=10.0, min_hp=0.0))
+
+
+def _deposit_origin(state: State, status: Mapping) -> Point3 | None:
+    if not _deposit_safe(state, status):
+        return None
+    try:
+        return point3(status.get("pos"))
+    except Replan:
+        return None
+
+
+def deposit_local_chests(state: State, status: Mapping, chests: dict[str, Cell]) -> dict[str, Cell]:
+    origin = _deposit_origin(state, status)
+    if origin is None or not chests:
+        return {}
+    x, y, z = origin
+    nearby = {role: cell for role, cell in chests.items()
+              if abs(y - cell[1]) <= _DEPOSIT_HEIGHT
+              and math.hypot(x - cell[0] - 0.5, z - cell[2] - 0.5) <= _DEPOSIT_RADIUS}
+    if nearby and state.world_scope()[0] == "overworld" and is_in_known_mine(state, origin):
+        return {}
+    return nearby
+
+
+def deposit_at_surface(ex: Executor, status: Mapping, camp: Mapping) -> bool:
+    x, y, z = block_cell(status["pos"])
+    cx, cy, cz = camp["pos"]
+    # The known camp roof is surface infrastructure, not evidence of a mine.
+    return ((camp.get("shelter_tier", 0) >= 1 and cy <= y <= cy + 1 and max(abs(x - cx), abs(z - cz)) <= 2)
+            or has_open_mine_ceiling(ex, status["pos"]))
+
+
+def deposit_short_approach_worthwhile(plan: Sequence[tuple[str, int]]) -> bool:
+    # Lapis/redstone and bulk can wait until normal travel brings the bot into eye range.
+    return any(classify_chest_role(item) != "bulk" and item not in ("lapis_lazuli", "redstone") for item, _ in plan)
+
+
+def observed_deposit_access(state: State, status: Mapping) -> dict[Cell, Point3 | None]:
+    """Current read-only evidence; a None stand means open in place."""
+    probe = _DEPOSIT_ACCESS.get(state)
+    if probe is None or probe.site is None or probe.scope != state.world_scope() or monotonic() >= probe.check_after:
+        return {}
+    origin = _deposit_origin(state, status)
+    if origin is None or probe.site[0] != block_cell(origin):
+        return {}
+    return {cell: stand for cell, stand in probe.stands.items()
+            if ((stand is None and eye_to_block_dist(status, cell) <= INTERACT_EYE_REACH)
+                or (stand is not None and probe.failed_approach is None))}
+
+
+def defer_deposit_approach(state: State, cell: Cell) -> None:
+    scope = state.world_scope()
+    probe = _DEPOSIT_ACCESS.get(state)
+    if probe is None or probe.scope != scope:
+        probe = _DEPOSIT_ACCESS[state] = _DepositAccess(scope)
+    probe.failed_approach = cell
+    probe.site = None
+
+
+def clear_deposit_approach(state: State, cell: Cell) -> None:
+    probe = _DEPOSIT_ACCESS.get(state)
+    if probe is not None and probe.scope == state.world_scope() and probe.failed_approach == cell:
+        probe.failed_approach = None
+        probe.site = None
+
+
+def chest_in_opening_reach(ex: Executor, status: Mapping, cell: Cell) -> bool:
+    return eye_to_block_dist(status, cell) <= INTERACT_EYE_REACH and fresh_chest_sightline(ex, status, cell)
+
+
+def _within_deposit_step(origin: Point3, stand: Point3) -> bool:
+    return (abs(block_cell(origin)[1] - stand[1]) <= 1
+            and math.hypot(origin[0] - stand[0], origin[2] - stand[2]) <= 3.0)
+
+
+def recheck_deposit_stand(ex: Executor, status: Mapping, cell: Cell, stand: Point3) -> bool:
+    if not _within_deposit_step(point3(status["pos"]), stand):
+        return False
+    x, y, z = block_cell(stand)
+    get_cached_blocks(ex, [(x, y + dy, z) for dy in (-1, 0, 1)], force=True)
+    return _standable_cell(ex, stand) and fresh_chest_sightline(ex, {"pos": stand}, cell)
+
+
+def _observe_deposit_opportunity(ex: Executor, state: State, status: Mapping) -> None:
+    scope = state.world_scope()
+    camp = memo_for(state).get_camp(dimension=scope[0]) or {}
+    cells = tuple(dict.fromkeys(cell for cell in deposit_local_chests(state, status, camp_chests(camp)).values()
+                                if not deposit_chest_fused(state, cell)))
+    if not cells or not (plan := compute_deposit_plan(state)):
+        return
+    probe = _DEPOSIT_ACCESS.get(state)
+    if probe is None or probe.scope != scope:
+        probe = _DEPOSIT_ACCESS[state] = _DepositAccess(scope)
+    allow_short = (probe.failed_approach is None and deposit_short_approach_worthwhile(plan)
+                   and nav_control.available(ex))
+    if not allow_short and all(eye_to_block_dist(status, cell) > INTERACT_EYE_REACH for cell in cells):
+        return
+    origin = point3(status["pos"])
+    site = (block_cell(origin), cells, allow_short)
+    now = monotonic()
+    if probe.site == site and now < probe.check_after:
+        return
+    stands = {}
+    if deposit_at_surface(ex, status, camp):
+        for cell in cells:
+            if not allow_short and eye_to_block_dist(status, cell) > INTERACT_EYE_REACH:
+                continue
+            geometry = observe_chest_geometry(ex, cell)
+            if geometry is None or not geometry.openable:
+                continue
+            if chest_in_opening_reach(ex, status, cell):
+                stands[cell] = None
+            elif allow_short:
+                stand = next(chest_approach_cells(ex, status, cell, short_step=True), None)
+                if stand is not None:
+                    stands[cell] = stand
+    if state.world_scope() == scope:
+        probe.site, probe.stands, probe.check_after = site, stands, now + _RECHECK_S
+
+
+def chest_approach_cells(ex: Executor, status: Mapping, cell: Cell, *, short_step: bool = False):
     x, y, z = cell
     origin = point3(status.get("pos"))
     stands = sorted(
@@ -151,7 +297,8 @@ def chest_approach_cells(ex: Executor, status: Mapping, cell: Cell):
     )
     cache = {}
     for pos in stands:
-        if (eye_to_block_dist(pos, cell) <= INTERACT_EYE_REACH
+        if ((not short_step or _within_deposit_step(origin, pos))
+                and eye_to_block_dist(pos, cell) <= INTERACT_EYE_REACH
                 and _standable_cell(ex, pos)
                 and can_reach_block(ex, pos, cell, reach=INTERACT_EYE_REACH, cache=cache)):
             yield pos
@@ -191,15 +338,12 @@ def record_withdraw_backoff(state: State, dim: str, cell: Cell, *, origin: Point
 
 
 def observe_camp_deposit_access(ex: Executor, state: State) -> None:
-    """Recheck a fused box only while naturally in reach, without walking or opening it."""
-    records = tuple(fused_deposit_chests(state))
-    if not records:
-        return
+    """Sample nearby opportunities and recheck fused boxes without walking or opening."""
     status = state_snap(state)
     if not status.get("pos") or status.get("ready") is False or status.get("alive") is False:
         return
     scope, now = state.world_scope(), monotonic()
-    for cell, record in records:
+    for cell, record in tuple(fused_deposit_chests(state)):
         if now < record.check_after or eye_to_block_dist(status, cell) > INTERACT_EYE_REACH:
             continue
         record.check_after = now + _RECHECK_S
@@ -209,6 +353,10 @@ def observe_camp_deposit_access(ex: Executor, state: State) -> None:
             continue
         if geometry is not None and state.world_scope() == scope:
             observe_fused_deposit_geometry(state, cell, geometry)
+    try:
+        _observe_deposit_opportunity(ex, state, status)
+    except ApiError:
+        pass  # Failed or unloaded observations are not access evidence.
 
 
 def observe_camp_withdraw_access(ex: Executor, state: State) -> None:

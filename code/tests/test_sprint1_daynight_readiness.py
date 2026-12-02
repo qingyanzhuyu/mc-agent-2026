@@ -26,8 +26,10 @@ from mcagent.loop.goals import rank_actionable_goals, survival_readiness_multipl
 from mcagent.runtime import EnvBlocked, Executor, State, effective_hostile_flee_dist
 from mcagent.skills import base as skill_base
 from mcagent.skills import make
+from mcagent.skills.camp_access import observe_camp_deposit_access
 from mcagent.skills.voxel_cache import reset_all_voxel_caches
 from mcagent.skills.world_memo import memo_for, reset_all_world_memos
+from test_sprint1_camp_base import CampGridWorld
 
 _COORD_TRIPLET_RE = re.compile(r"[\[\(]\s*-?\d+(?:\.\d+)?\s*,\s*-?\d+(?:\.\d+)?\s*,\s*-?\d+(?:\.\d+)?\s*[\]\)]")
 
@@ -762,12 +764,13 @@ class TestSurvivalPolicyLayer(unittest.TestCase):
     def test_camp_surplus_deposit(self) -> None:
         for surplus in ({"iron_ingot": 10}, {"diamond": 4}):
             _reset_globals()
-            st = _make_state(
-                items={"stone_sword": 1, "cooked_beef": 4, **surplus},
-                pos=(10.5, 64.0, 10.5),
-                is_day=True,
-            )
-            memo_for(st).set_camp([0, 64, 0], chest=[1, 64, 0], stored_items={})
+            chest = (1, 64, 0)
+            world = CampGridWorld(items={"stone_sword": 1, "cooked_beef": 4, **surplus},
+                                  blocks={chest: "chest", (0, 63, 0): "grass_block"})
+            world.st["is_day"] = True
+            ex, st = world.session()
+            memo_for(st).set_camp([0, 64, 0], chest=chest, stored_items={})
+            observe_camp_deposit_access(ex, st)
             dec = RulePlanner(min_verified="offline").choose_survival_or_safe_mode(st)
             self.assertIsNotNone(dec)
             self.assertIsNotNone(dec.skill)

@@ -2318,13 +2318,12 @@ class RulePlanner:
             slots = _camp_plan.empty_slot_count(state)
             junk = self._try_make("drop_junk", {}, state) if slots is not None and slots <= PRESSURE_SLOTS else None
             if (
-                (junk is None or has_camp_chest)
-                and _camp_plan.is_near_camp(state, max_dist=96.0)
+                has_camp_chest
                 and _camp_plan.has_surplus_for_deposit(state, reservations=self.reservations)
             ):
                 dep = self._try_make("manage_camp_chest", {"mode": "deposit"}, state)
                 if dep is not None:
-                    return PlanDecision(dep, "rule", "携带高价值或满包富余物资，回营地箱存仓")
+                    return PlanDecision(dep, "rule", "已确认营地箱可顺路接触，存放随身富余物资")
             if junk is not None:
                 card_hit("C-329", "背包将满且无可派发的营地存仓，改为就地清包")
                 return PlanDecision(junk, "rule", "背包将满且无可用营地箱，就地丢白名单杂物")

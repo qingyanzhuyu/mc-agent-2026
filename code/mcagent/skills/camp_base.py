@@ -10,9 +10,13 @@ from weakref import WeakKeyDictionary
 
 from ..cardhit import card_hit
 from ..runtime import EnvBlocked, Replan
+from . import nav_control
 from .base import Param, Skill, failure, rec
 from .camp_access import (
-    CONTAINERS as _CONTAINER_BLOCKS, ChestGeometry, chest_approach_cells, fresh_chest_sightline, observe_chest_geometry,
+    CONTAINERS as _CONTAINER_BLOCKS, ChestGeometry, _deposit_origin, camp_chests, chest_approach_cells,
+    chest_in_opening_reach, clear_deposit_approach, defer_deposit_approach, deposit_at_surface,
+    deposit_local_chests, deposit_short_approach_worthwhile, observe_chest_geometry, observed_deposit_access,
+    recheck_deposit_stand,
     record_withdraw_backoff, withdraw_on_backoff, withdraw_route_allowed, withdraw_safe, withdraw_targets,
 )
 from .camp_plan import (
@@ -32,13 +36,13 @@ from .field import (
     scan_entities, settle_local_status,
 )
 from .items import AIR, NAV_FAIL_CODES, PICKAXE_ORDER, STONE_OR_BETTER_PICKS, bare, is_safe_solid_floor
-from .mine_return import is_in_known_mine, is_underground_in_mine, return_to_surface_from_mine
+from .mine_return import is_in_known_mine
 from .nav import overlaps_player_aabb
 from .observations import refresh_inventory
 from .reach_check import move_or_fallback
 from .recipes import _table_position, craft_recipe
 from .registry import register
-from .sightline import Cell, block_cell, can_reach_block, eye_to_block_dist, feet_pos, point3
+from .sightline import Cell, Point3, block_cell, can_reach_block, eye_to_block_dist, feet_pos, point3
 from .windows import is_storage_window, put_window_item, take_container_item, window_amount, window_view
 from .world_memo import ALL_LOG_BLOCKS, _CAMP_OVERFLOW_PREFIX, memo_for
 
@@ -49,13 +53,6 @@ _ADJACENT = ((1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (1, -1), (-1, 1), (-1, -1
 _RING_SHIFTS = ((8, 0), (-8, 0), (0, 8), (0, -8), (8, 8), (-8, 8), (8, -8), (-8, -8))
 _LOG_PLANK_PAIRS = tuple((log, log.removesuffix("_log") + "_planks") for log in ALL_LOG_BLOCKS)
 _FULL_RECHECK_S = 180.0
-
-
-def _camp_chests(camp: Mapping) -> dict[str, Cell]:
-    chests = {role: block_cell(pos) for role, pos in (camp.get("chests") or {}).items()}
-    if not chests and camp.get("chest"):
-        chests["kit"] = block_cell(camp["chest"])
-    return chests
 
 
 def _carried_valuables(state: State) -> dict[str, int]:
@@ -267,40 +264,35 @@ def _chest_failure(exc: Replan) -> tuple[str, dict]:
     return ("" if "抢占" in str(exc) or extra.get("cause") in ("hurt", "death", "stop") else code), extra
 
 
-def _camp_access_blocked(message: str, *, retry_after_s: float = 0.0) -> EnvBlocked:
+def _camp_access_blocked(message: str) -> EnvBlocked:
     return EnvBlocked(
         message, missing_predicate=CAMP_CHEST_ACCESS,
         searched_volume="营地容器、箱盖及周围两格站位",
-        wake_on="cooldown" if retry_after_s else "cell_or_inventory_changed",
-        retry_after_s=retry_after_s,
+        wake_on="cell_or_inventory_changed",
     )
 
 
-class _DepositApproachFailure(Replan):
-    """An unsafe landing counted by the deposit fuse, not an exhausted set of routes."""
+class _DepositDeferred(Replan):
+    """Wait for a new local storage opportunity instead of imposing a skill cooldown."""
 
 
-def _reach_chest(ex: "Executor", state: "State", status: dict, chest_pos: tuple[int, int, int], *, withdraw: bool):
+def _reach_chest_for_withdraw(ex: "Executor", state: "State", status: dict, chest_pos: Cell):
     scope, epoch = state.world_scope(), ex._preempt_epoch
     dim, origin = scope[0], point3(status.get("pos"), label="当前坐标")
-    if withdraw:
-        if not (withdraw_safe(state, status) and withdraw_route_allowed(state, status, dim, chest_pos, origin)):
-            raise Replan("当前站位不宜专程接近营地箱")
-        if withdraw_on_backoff(state, dim, chest_pos, origin):
-            raise Replan(f"营地容器 {chest_pos} 正在退避")
+    if not (withdraw_safe(state, status) and withdraw_route_allowed(state, status, dim, chest_pos, origin)):
+        raise Replan("当前站位不宜专程接近营地箱")
+    if withdraw_on_backoff(state, dim, chest_pos, origin):
+        raise Replan(f"营地容器 {chest_pos} 正在退避")
 
     def check_context():
-        current = (_same_withdraw_context(ex, state, scope, epoch) if withdraw
-                   else state.world_scope() == scope and ex._preempt_epoch == epoch)
-        if not current:
+        if not _same_withdraw_context(ex, state, scope, epoch):
             raise Replan("接近营地箱被安全状态或世界变更中断")
 
     def check_geometry():
         geometry = observe_chest_geometry(ex, chest_pos)
         check_context()
         if geometry is not None and not geometry.openable:
-            if withdraw:
-                record_withdraw_backoff(state, dim, chest_pos, geometry=geometry)
+            record_withdraw_backoff(state, dim, chest_pos, geometry=geometry)
             if geometry.body not in _CONTAINER_BLOCKS:
                 card_hit("C-280", "营地旧容器已不存在，不再向旧箱位寻路")
                 raise _camp_access_blocked(f"营地旧容器 {chest_pos} 已不存在（{geometry.body}）")
@@ -308,40 +300,29 @@ def _reach_chest(ex: "Executor", state: "State", status: dict, chest_pos: tuple[
             raise _camp_access_blocked(f"营地箱 {chest_pos} 上方的 {geometry.lid} 挡住箱盖")
         return geometry
 
-    def reachable(st):
-        if withdraw:
-            return (eye_to_block_dist(st, chest_pos) <= INTERACT_EYE_REACH
-                    and fresh_chest_sightline(ex, st, chest_pos))
-        return can_reach_block(ex, st, chest_pos, reach=INTERACT_EYE_REACH)
-
     geometry = check_geometry()
-    if not withdraw and chest_pos[1] > origin[1] + 6.0 and is_underground_in_mine(ex, state):
-        yield from return_to_surface_from_mine(ex, state)
-        status = state.refresh_status(ex.client, max_age_s=0)
-        geometry = check_geometry()
-    if reachable(status):
+    if chest_in_opening_reach(ex, status, chest_pos):
         check_context()
         if geometry is None:
             raise Replan(f"营地容器 {chest_pos} 所在区块尚未确认加载")
         return geometry
 
-    attempted = observed_miss = False
+    observed_miss = False
     for stand in islice(chest_approach_cells(ex, status, chest_pos), 2):
         check_context()
         dest = list(stand)
-        attempted = True
         card_hit("C-280", "改走有承重、净空与箱体视线的开箱站位")
         try:
             moved = yield from move_or_fallback(
                 ex, state, dest, purpose=ManageCampChest.name, rng=0.4,
-                timeout=12.0 if withdraw else None, allow_edits=False,
+                timeout=12.0, allow_edits=False,
             )
             err = moved.get("error")
             if (moved.get("ok") is False and err is not None
                     and _chest_failure(err)[0] not in (*NAV_FAIL_CODES, "stalled_early", "unreachable_recent")):
                 raise err
         except Replan as exc:
-            if withdraw and _chest_failure(exc)[0] == "timeout" and _same_withdraw_context(ex, state, scope, epoch):
+            if _chest_failure(exc)[0] == "timeout" and _same_withdraw_context(ex, state, scope, epoch):
                 record_withdraw_backoff(state, dim, chest_pos, origin=origin)
             raise
         if moved.get("interrupted_by") or moved.get("dimension_changed"):
@@ -355,25 +336,62 @@ def _reach_chest(ex: "Executor", state: "State", status: dict, chest_pos: tuple[
         if status.get("ready") is False or status.get("alive") is False:
             raise Replan("接近营地箱后角色未就绪")
         if not _grounded(ex, status):
-            if not withdraw:
-                check_context()
-                record_deposit_failure(state, chest_pos, geometry)
-                raise _DepositApproachFailure("接近营地箱后未确认安全落地")
             raise Replan("接近营地箱后未确认安全落地")
-        if reachable(status):
+        if chest_in_opening_reach(ex, status, chest_pos):
             if (geometry := check_geometry()) is not None:
                 return geometry
     check_context()
-    if withdraw and observed_miss:
+    if observed_miss:
         record_withdraw_backoff(state, dim, chest_pos, origin=origin)
-    elif not withdraw and (observed_miss or not attempted):
-        record_deposit_failure(state, chest_pos, geometry)
     card_hit("C-280", "用尽可开箱站位预算，从当前站位挂起营地操作")
-    # Let the per-chest fuse observe a later real miss rather than suspending deposit indefinitely.
-    raise _camp_access_blocked(
-        f"营地容器 {chest_pos} 没有可达开箱站位",
-        retry_after_s=0.0 if withdraw else ManageCampChest.cooldown_s,
-    )
+    raise _camp_access_blocked(f"营地容器 {chest_pos} 没有可达开箱站位")
+
+
+def _reach_deposit_chest(ex: "Executor", state: "State", status: dict, chest_pos: Cell,
+                         camp: Mapping, stand: Point3 | None):
+    scope, epoch = state.world_scope(), ex._preempt_epoch
+
+    def check_context():
+        if state.world_scope() != scope or ex._preempt_epoch != epoch:
+            raise Replan("营地存仓被安全状态或世界变更中断")
+
+    def openable_geometry(st):
+        if not deposit_local_chests(state, st, {"target": chest_pos}) or not deposit_at_surface(ex, st, camp):
+            return None
+        geometry = observe_chest_geometry(ex, chest_pos)
+        return geometry if geometry is not None and geometry.openable else None
+
+    geometry = openable_geometry(status)
+    check_context()
+    if geometry is None:
+        raise _DepositDeferred("营地存仓等待已确认的地表可开箱机会")
+    if chest_in_opening_reach(ex, status, chest_pos):
+        check_context()
+        card_hit("C-217", "地表近箱已确认可开，原地存仓")
+        return geometry
+    if stand is None:
+        raise _DepositDeferred("等待自然进入营地箱可交互范围")
+
+    if recheck_deposit_stand(ex, status, chest_pos, stand):
+        check_context()
+        # Pathfinder can dig; the guarded control primitive uses one short pulse instead.
+        card_hit("C-217", "选择已验证落脚点，只试一步无挖掘按键接近")
+        try:
+            yield from nav_control.control_step_to(ex, state, stand, max_steps=1)
+        except Replan as exc:
+            if _chest_failure(exc)[0] not in ("timeout", "move_timeout", "stalled"):
+                raise
+        else:
+            status = settle_local_status(ex, state)
+            check_context()
+            if (_grounded(ex, status, force=True) and chest_in_opening_reach(ex, status, chest_pos)
+                    and (geometry := openable_geometry(status)) is not None):
+                check_context()
+                return geometry
+    check_context()
+    defer_deposit_approach(state, chest_pos)
+    card_hit("C-217", "存仓短接近或落脚复核失败，等正常行程进入箱子近场")
+    raise _DepositDeferred("营地存仓短接近失败，等待自然进入箱子近场")
 
 
 def _backoff_window_timeout(
@@ -384,10 +402,15 @@ def _backoff_window_timeout(
         record_withdraw_backoff(state, scope[0], chest_pos, geometry=geometry)
 
 
-def _open_specific_chest(ex: "Executor", state: "State", chest_pos: tuple[int, int, int], *, withdraw: bool = False):
+def _open_specific_chest(ex: "Executor", state: "State", chest_pos: Cell, *,
+                         deposit_camp: Mapping | None = None, stand: Point3 | None = None):
     status = state.refresh_status(ex.client, max_age_s=0)
     scope, epoch = state.world_scope(), ex._preempt_epoch
-    geometry = yield from _reach_chest(ex, state, status, chest_pos, withdraw=withdraw)
+    withdraw = deposit_camp is None
+    geometry = yield from (_reach_chest_for_withdraw(ex, state, status, chest_pos) if withdraw
+                           else _reach_deposit_chest(ex, state, status, chest_pos, deposit_camp, stand))
+    if not withdraw and _deposit_origin(state, _state_snap(state)) is None:
+        raise _DepositDeferred("当前状态不宜进行营地存仓")
     target = {"pos": list(chest_pos)}
     try:
         view = yield from window_view(ex, target, retries=0)
@@ -607,20 +630,25 @@ class ManageCampChest(Skill):
         mode, dim, memo = self.args["mode"], _state_dim(state), memo_for(state)
         if mode == "setup":
             return self._can_setup(state, dim, memo.get_camp(dimension=dim) or {})
-        camp = memo.get_camp(dimension=dim)
-        has_chest = (isinstance(camp, Mapping) and bool(camp.get("chest") or camp.get("chests"))) or memo.has_station("chest", dimension=dim)
         if mode == "deposit":
-            if not (has_chest or _has_chest_or_materials(state)) or not compute_deposit_plan(state):
+            chests = camp_chests(memo.get_camp(dimension=dim) or {})
+            if not chests or not (plan := compute_deposit_plan(state)):
                 return False
-            chests = _camp_chests(camp or {})
             capacity = _DEPOSIT_CAPACITY.get(state, {}).get(dim)
             if capacity and capacity.retry_at and capacity.waiting(state, set(chests.values())):
                 card_hit("C-325", "满仓冷却中，跳过存仓派发")
                 return False
-            if chests and all(deposit_chest_fused(state, cell) for cell in chests.values()):
-                card_hit("C-329", "营地箱连续两次接近或开窗失败，熔断挡住存仓派发")
+            if all(deposit_chest_fused(state, cell) for cell in chests.values()):
+                card_hit("C-329", "营地箱连续两次开窗失败，熔断挡住存仓派发")
                 return False
-            return True
+            st = _state_snap(state)
+            if not (local := deposit_local_chests(state, st, chests)):
+                if _deposit_origin(state, st) is not None:
+                    card_hit("C-217", "尚未返表或不在营地近场，保留待存物资而不派发")
+                return False
+            access = observed_deposit_access(state, st)
+            allow_short = deposit_short_approach_worthwhile(plan)
+            return any(cell in access and (access[cell] is None or allow_short) for cell in local.values())
         try:
             pos = point3(_state_snap(state).get("pos"), label="当前坐标")
         except Replan:
@@ -678,13 +706,21 @@ class ManageCampChest(Skill):
         memo.clear_last_death(dimension=dim)
         self._op_result = {"mode": "recover_corpse", "death_pos": list(death_pos)}
 
-    def _run_deposit(self, ex: "Executor", state: State, dim: str, memo: Any):
+    def _run_deposit(self, ex: "Executor", state: State, status: dict, dim: str, memo: Any):
         plan = compute_deposit_plan(state)
         if not plan:
             raise Replan("当前背包没有需要存入营地箱子的未预留富余物资")
         camp = memo.get_camp(dimension=dim) or {}
-        chests = _camp_chests(camp)
-        known = set(chests.values())
+        all_chests = camp_chests(camp)
+        chests = deposit_local_chests(state, status, all_chests)
+        if not chests:
+            self._waiting_for_storage = True
+            if _deposit_origin(state, status) is None:
+                raise _DepositDeferred("当前状态不宜进行营地存仓")
+            if all_chests:
+                card_hit("C-217", "执行前拒绝地下或远处存仓，不走返表")
+            raise _DepositDeferred("日常存仓等待返表并经过已知营地箱")
+        known = set(all_chests.values())
         if known and all(deposit_chest_fused(state, cell) for cell in known):
             raise Replan("营地箱存仓已熔断")
         capacity = _DEPOSIT_CAPACITY.setdefault(state, {}).setdefault(dim, _DepositCapacity())
@@ -699,36 +735,28 @@ class ManageCampChest(Skill):
         capacity.full_until = {cell: until for cell, until in capacity.full_until.items() if cell in known and until > now}
         full = capacity.full_until
 
-        if not chests or (len(chests) == 1 and not full):
-            # Keep initial discovery and the single-box replacement path.
-            role = next(iter(chests), "kit")
-            cell = yield from _find_or_create_camp_chest(ex, state, dim, skill_name=self.name, role=role)
-            if chests.get(role) != cell:
-                _sync_camp_memo(memo, dim, cell, role=role)
-                chests[role] = cell
-                known = {cell}
-
         pending, moved = dict(plan), {}
         tried: dict[Cell, set[str]] = {}
         access_blocks: dict[Cell, Replan] = {}
         primary = None
+        observed = observed_deposit_access(state, status)
+        can_move = (deposit_short_approach_worthwhile(plan)
+                    and not any(stand is None and cell not in full for cell, stand in observed.items()))
 
         def deposit_at(role: str, cell: Cell, items: list[str]):
-            nonlocal primary
+            nonlocal primary, can_move
             if not items or cell in full or cell in access_blocks:
                 return
             if deposit_chest_fused(state, cell):
                 card_hit("C-329", "有其他仓位时跳过已熔断的营地箱")
                 return
+            stand = observed.get(cell) if can_move else None
+            if stand is not None:
+                can_move = False
             scope, epoch = state.world_scope(), ex._preempt_epoch
             try:
-                _, target, view, geometry = yield from _open_specific_chest(ex, state, cell)
-            except _DepositApproachFailure as exc:
-                access_blocks[cell] = exc
-                return
-            except EnvBlocked as exc:
-                if exc.missing_predicate != CAMP_CHEST_ACCESS:
-                    raise
+                _, target, view, geometry = yield from _open_specific_chest(ex, state, cell, deposit_camp=camp, stand=stand)
+            except _DepositDeferred as exc:
                 access_blocks[cell] = exc
                 return
             except Replan as exc:
@@ -749,6 +777,7 @@ class ManageCampChest(Skill):
                 raise
             if state.world_scope() == scope and ex._preempt_epoch == epoch:
                 clear_deposit_failure(state, cell)
+                clear_deposit_approach(state, cell)
             memo.update_camp_stored(_aggregate_container(view), dimension=dim, role=role)
 
         default_role = "kit" if "kit" in chests else next(iter(chests))
@@ -773,10 +802,13 @@ class ManageCampChest(Skill):
                 if cell not in full and pending.keys() <= items:
                     capacity.mark_full(cell)
                     card_hit("C-325", "观察确认有待存物资放不下，记录仓位容量不足")
+            if not moved and access_blocks and not tried:
+                self._waiting_for_storage = all(isinstance(exc, _DepositDeferred) for exc in access_blocks.values())
+                raise next(iter(access_blocks.values()))
             if full:
                 expanded = yield from _expand_camp_storage(ex, state, dim, known)
                 if expanded is not None:
-                    index = next(i for i in range(1, len(chests) + 2) if f"{_CAMP_OVERFLOW_PREFIX}{i}" not in chests)
+                    index = next(i for i in range(1, len(all_chests) + 2) if f"{_CAMP_OVERFLOW_PREFIX}{i}" not in all_chests)
                     role = f"{_CAMP_OVERFLOW_PREFIX}{index}"
                     camp = memo.get_camp(dimension=dim)
                     memo.set_camp(camp["pos"], dimension=dim, chests={role: expanded})
@@ -794,8 +826,6 @@ class ManageCampChest(Skill):
                     if not moved:
                         self._waiting_for_storage = True
                         raise Replan("营地箱满，当前无法扩箱")
-            elif access_blocks and not moved:
-                raise next(iter(access_blocks.values()))
         if not moved:
             raise Replan("营地箱未能容纳任何计划物资")
         if memo.camp_has_recovery_kit(dimension=dim):
@@ -814,7 +844,7 @@ class ManageCampChest(Skill):
             return
         refresh_inventory(ex, state)
         if mode == "deposit":
-            yield from self._run_deposit(ex, state, dim, memo)
+            yield from self._run_deposit(ex, state, status, dim, memo)
             return
         camp = memo.get_camp(dimension=dim) or {}
         targets = withdraw_targets(state)
@@ -826,7 +856,7 @@ class ManageCampChest(Skill):
         access_block = None
         for role, cell in targets:
             try:
-                cpos, target, view, geometry = yield from _open_specific_chest(ex, state, cell, withdraw=True)
+                cpos, target, view, geometry = yield from _open_specific_chest(ex, state, cell)
             except EnvBlocked as exc:
                 if exc.missing_predicate != CAMP_CHEST_ACCESS:
                     raise
