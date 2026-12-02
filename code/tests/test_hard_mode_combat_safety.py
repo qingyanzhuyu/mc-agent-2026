@@ -749,7 +749,7 @@ class TestHardModeSafetyAndEating(unittest.TestCase):
             dec_eat = planner.choose(st_case)
             self.assertEqual(dec_eat.skill.name, "eat_food")
 
-    def test_flee_close_creeper_shields_backsteps_lowers_and_verifies_7m_clearance(self):
+    def test_flee_close_creeper_shields_backsteps_lowers_and_verifies_clearance(self):
         world = HardCombatWorld({"shield": 1}, pos=(0.5, 64.0, 0.5))
         world.st["nearest_hostile"] = {"name": "creeper", "pos": [3.5, 64.0, 0.5], "dist": 3.0}
 
@@ -777,17 +777,17 @@ class TestHardModeSafetyAndEating(unittest.TestCase):
         self.assertFalse(world.st.get("blocking"))
         world.assert_exhausted()
 
-        # EmergencyEscape.verify_done 对苦力怕要求 >= 7.0 格
+        # 未拉开有效身位时，出口距离须超过无甲状态的 9m 逃跑触发距离。
         esc = EmergencyEscape(intent="flee")
         esc._start_pos = (0.5, 64.0, 0.5)
         state.set_status({
             "pos": [1.5, 64.0, 0.5],
-            "nearest_hostile": {"name": "creeper", "dist": 6.2},
+            "nearest_hostile": {"name": "creeper", "dist": 9.0},
         })
         self.assertTrue(esc.verify_done(state))
         state.set_status({
             "pos": [1.5, 64.0, 0.5],
-            "nearest_hostile": {"name": "creeper", "dist": 7.2},
+            "nearest_hostile": {"name": "creeper", "dist": 9.5},
         })
         self.assertEqual(esc.verify_done(state), "")
 

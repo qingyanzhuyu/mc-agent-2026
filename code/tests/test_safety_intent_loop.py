@@ -12,8 +12,9 @@ from mcagent.loop import GOAL_MAP, CampaignPlanner, LoopConfig, MainLoop, RulePl
 from mcagent.runtime import Replan, RuntimeConfig, State
 from mcagent.skills import Param, Skill, rec
 from mcagent.skills.base import _COOLDOWN
+from mcagent.skills.escape import _flee_hostile
 from mcagent.skills.safety_escape import EmergencyEscape
-from mcagent.skills.testing import CountingExecutor, GridWorld
+from mcagent.skills.testing import CountingExecutor, GridWorld, drive
 
 
 class _MockEmergencyEscape(Skill):
@@ -106,6 +107,31 @@ class _LoopMockClient(GridWorld):
     def advancements(self, status: str = "completed", include_recipes: bool = False) -> dict:
         return {"advancements": []}
 
+
+
+class _PinnedCreeperTunnel(_LoopMockClient):
+    def __init__(self) -> None:
+        blocks = {
+            (x, y, z): "stone"
+            for x in range(-9, 8) for y in range(32, 36) for z in range(-1, 2)
+            if y in (32, 35) or z != 0 or x == 7
+        }
+        super().__init__(pos=(0.5, 33.1, 0.5), blocks=blocks)
+        self.st.update(
+            nearest_hostile={"id": 1, "name": "creeper", "dist": 7.7, "pos": [-7.2, 33.1, 0.5]},
+            on_ground=False,
+        )
+
+    def control(self, **keys: Any) -> dict:
+        self.calls.append(("control", keys))
+        return {"pos": list(self.st["pos"]), "moved": 0, "on_ground": False}
+
+    def move_to(self, *args, rng=1, **kwargs) -> dict:
+        if rng == 2:
+            raise ApiError("path_not_found", "tunnel ends at a wall")
+        result = super().move_to(*args, rng=rng, **kwargs)
+        self.st.pop("nearest_hostile", None)
+        return result
 
 class _FakeClock:
     def __init__(self, initial: float = 1000.0) -> None:
@@ -481,6 +507,41 @@ class TestMainLoopSafetyIntentAck(unittest.TestCase):
             "<scout_island:explore:island>" in line and "安全意图兜底脱险 (flee: monitor:" in line
             for line in logs
         ))
+
+    def test_pinned_creeper_in_trigger_range_replans_into_scout(self) -> None:
+        client = _PinnedCreeperTunnel()
+        ex, state = client.session()
+        planner = CampaignPlanner(
+            mode="campaign", strategy="rule", min_verified="offline",
+            registry=_make_registry(escape_cls=EmergencyEscape),
+        )
+        logs = []
+        loop = MainLoop(
+            client, state, ex, planner,
+            config=LoopConfig(max_steps=20, idle_sleep_s=0, enable_monitor=False, enable_roadside_scan=False),
+            log=logs.append,
+        )
+        with patch("mcagent.skills.base.time.time", return_value=1000.0):
+            res = loop.run()
+
+        self.assertTrue(any(op == "control" and req["ms"] == 800 for op, req in client.calls))
+        self.assertEqual(res.skills_replan, 1)
+        self.assertTrue(any(
+            "<scout_island:explore:island>" in line and "安全意图兜底脱险 (flee:" in line
+            for line in logs
+        ))
+
+    def test_flee_primitive_rejects_pinned_creeper(self) -> None:
+        ex, state = _PinnedCreeperTunnel().session()
+        escaped = []
+
+        def capture_flee():
+            escaped.append((yield from _flee_hostile(ex, state)))
+
+        steps = drive(capture_flee(), ex)
+        self.assertIn("path_not_found", [step.get("error_code") for step in steps])
+        self.assertIn(800, [step.get("ms") for step in steps if step["op"] == "control"])
+        self.assertEqual(escaped, [False])
 
     def test_mainloop_replan_clears_resolved_hazard_intent(self) -> None:
         executed: list[tuple[str, dict[str, Any]]] = []

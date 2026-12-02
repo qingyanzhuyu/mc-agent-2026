@@ -6,8 +6,9 @@ import time
 from collections.abc import Mapping
 from typing import Any, Callable, Generator, Optional
 
+from ..cardhit import card_hit
 from ..client import ApiError
-from ..runtime import Replan
+from ..runtime import Replan, effective_hostile_flee_dist
 from .base import Param, Skill, rec
 from .nav_control import control_flee_burst, control_surface_jump
 from .registry import register
@@ -234,15 +235,16 @@ class EmergencyEscape(Skill):
                 self._sealed_corridor = bool(ok and sealed_places >= 2)
                 self._pit_exit_threat = pit_exit if ok else None
                 self._cover_taken = bool(ok and cover_ok and pit_exit is None)
-                if intent == "flee":
-                    # Skill.step() treats any generator return as success. Fail here so
-                    # the loop keeps the hazard active and can dispatch its scout fallback.
-                    if reason := self.verify_done(state):
-                        raise Replan(reason)
-                    if not ok:
-                        raise Replan("脱离未完成：未找到可确认的安全退路")
-                return ok
-            return (yield from _fallback_escape_step(ex, state, intent))
+            else:
+                ok = yield from _fallback_escape_step(ex, state, intent)
+            if intent == "flee":
+                # Skill.step() treats any generator return as success. Fail here so
+                # the loop keeps the hazard active and can dispatch its scout fallback.
+                if reason := self.verify_done(state):
+                    raise Replan(reason)
+                if not ok:
+                    raise Replan("脱离未完成：未找到可确认的安全退路")
+            return ok
         finally:
             if callable(setter):
                 setter(None)
@@ -276,9 +278,24 @@ class EmergencyEscape(Skill):
             hostile = st.get("nearest_hostile")
             if not isinstance(hostile, Mapping) or not hostile:
                 return ""
+            from .escape import FLEE_MIN_HORIZONTAL_PROGRESS, creeper_flee_clearance, short_range_flee_confirmed
+
             h_name = str(hostile.get("name", "")).removeprefix("minecraft:").strip().lower()
-            safe_dist = 7.0 if h_name == "creeper" else 6.0
+            is_creeper = h_name == "creeper"
+            safe_dist = creeper_flee_clearance(state) if is_creeper else 6.0
             dist = hostile.get("dist")
+            cur_pos = _valid_pos(st.get("pos"))
+            start = self._start_pos
+            stalled = start is not None and cur_pos is not None and math.hypot(
+                cur_pos[0] - start[0], cur_pos[2] - start[2],
+            ) < FLEE_MIN_HORIZONTAL_PROGRESS
+            if stalled and (not _is_number(dist) or dist < (
+                safe_dist if is_creeper else effective_hostile_flee_dist(state, h_name)
+            )):
+                if is_creeper and _is_number(dist) and dist >= 7.0:
+                    card_hit("C-294", "苦力怕仍在旧 7m 验收范围外、但未达到新安全距")
+                card_hit("C-294", "未封道或进掩体，水平停滞且敌怪仍触发逃生")
+                return "脱离未完成：敌对生物仍处于近战威胁距离，水平位移不足 0.35m"
             if _is_number(dist) and dist >= safe_dist:
                 return ""
             if (
@@ -286,15 +303,13 @@ class EmergencyEscape(Skill):
                 and _is_number(dist) and dist >= 4.5
             ):
                 return ""
-            cur_pos = _valid_pos(st.get("pos"))
-            if self._start_pos is not None and cur_pos is not None:
-                if math.dist(self._start_pos, cur_pos) >= 4.0:
+            if start is not None and cur_pos is not None:
+                if math.dist(start, cur_pos) >= 4.0:
                     return ""
-            if self._start_pos is not None:
-                from .escape import short_range_flee_confirmed
-
-                if short_range_flee_confirmed(self._start_pos, self._start_hostile_dist, st, min_moved=1.5):
+                if short_range_flee_confirmed(start, self._start_hostile_dist, st, min_moved=1.5):
                     return ""
+            if is_creeper and _is_number(dist) and dist >= 7.0:
+                card_hit("C-294", "苦力怕仍在旧 7m 验收范围外、但未达到新安全距")
             return "脱离未完成：敌对生物仍处于近战威胁距离"
 
         return ""
