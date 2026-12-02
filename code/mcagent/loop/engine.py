@@ -92,6 +92,21 @@ _SPAWN_STALL_DEADLINE_S = 35.0
 _CHUNK_LOADING_CODES = frozenset({"not_loaded", "not_ready", "not_connected"})
 _RADAR_CELL_SIZE = 32
 _RadarCell = tuple[str, int, int, int]  # Dimension, X/Y/Z grids; the exploration map stays 2D.
+_SAFETY_RECHECK_S = 0.25
+
+
+def _zero_health(reply: dict) -> bool:
+    hp = reply.get("health")
+    return isinstance(hp, (int, float)) and not isinstance(hp, bool) and hp <= 0
+
+
+def _status_dead(st: dict) -> bool:
+    if not st.get("alive", True):
+        return True
+    if _zero_health(st):
+        card_hit("C-216", "状态血量为零且 alive 尚未同步，阻止派发并等待重生")
+        return True
+    return False
 
 
 @dataclass
@@ -100,6 +115,7 @@ class _PendingSessionRecovery:
     death_confirmed: bool = False
     triggered_death_loop: bool = False
     waiting_for_spawn: bool = False
+    awaiting_death_status: bool = False
 
 
 # Dense fingerprints must not compete for the sparse structure lane's limit.
@@ -976,7 +992,7 @@ class MainLoop:
                 if self._clock() >= deadline:
                     raise ApiError("not_ready", "脚下区块加载探测超时")
                 pos = self._pos_tuple(st)
-                if not st.get("ready") or not st.get("alive", True) or pos is None:
+                if not st.get("ready") or _status_dead(st) or pos is None:
                     raise ApiError("not_ready", "没有可探测区块的存活角色坐标")
                 x, y, z = pos
                 below = [math.floor(x), math.floor(y) - 1, math.floor(z)]
@@ -1083,10 +1099,13 @@ class MainLoop:
         return ready is False or (ready is None and st.get("pos") == [0, 0, 0])
 
     def _defer_unready_dispatch(self, pre_inv_fp: dict[str, int]) -> bool:
-        if not self._status_unready(self.state.st):
+        dead = self._is_dead_now()
+        if not dead and not self._status_unready(self.state.st):
             return False
-        self._end_dispatch_idle("not_ready")
-        self._pending_session_recovery = _PendingSessionRecovery(pre_inv_fp, waiting_for_spawn=True)
+        self._end_dispatch_idle("death" if dead else "not_ready")
+        self._pending_session_recovery = _PendingSessionRecovery(
+            pre_inv_fp, death_confirmed=dead, waiting_for_spawn=not dead,
+        )
         return True
 
     def _wait_ready_guarded(self) -> Optional[dict]:
@@ -1110,7 +1129,7 @@ class MainLoop:
             return st
 
     def _is_dead_now(self) -> bool:
-        if not self.state.st.get("alive", True):
+        if _status_dead(self.state.st):
             return True
         if len(self.state.deaths) > self._seen_deaths_len:
             return True
@@ -1166,9 +1185,18 @@ class MainLoop:
                 st = self.client.status()
                 self.state.set_status(st)
                 last_st = st
-                pending.death_confirmed |= self._is_dead_now()
-                alive = st.get("alive", True)
+                alive = not _status_dead(st)
+                observed_death = not alive or len(self.state.deaths) > self._seen_deaths_len
+                pending.death_confirmed |= observed_death
                 ready = alive and st.get("ready", False)
+                if pending.awaiting_death_status and not observed_death:
+                    # This status may predate the lethal hurt receipt. Sample again
+                    # before accepting a live status, even if events now confirm death.
+                    self.state.drain(self.client)
+                    pending.awaiting_death_status = not self._is_dead_now()
+                    self._sleep(max(0.0, min(poll_s, deadline - self._clock())))
+                    continue
+                pending.awaiting_death_status = False
                 if not ready:
                     if st.get("pos") == [0, 0, 0] and (alive or pending.waiting_for_spawn):
                         not_ready = True
@@ -1249,6 +1277,11 @@ class MainLoop:
             clear_shelter_mining_safety_pause(self.state)
             self.log(f"[loop] 会话恢复就绪 ({recovery_ms:.0f}ms) pos={self.state.pos}")
             return False
+
+        self.state.set_safety_intent(None)
+        self.state.clear_recent_hurt()
+        if callable(reset := getattr(self.planner, "reset_close_fight", None)):
+            reset()
 
         ld = (last_st.get("last_death") or {}) if isinstance(last_st, dict) else {}
         cause = str(ld.get("cause") or "")
@@ -1400,7 +1433,7 @@ class MainLoop:
         stop_reason = "stopped"
         active_skill: Optional[Skill] = None
         last_env_scope: Optional[str] = None
-        refresh_after_relog = False
+        force_observation = False
 
         monitor = (
             SafetyMonitor(
@@ -1482,15 +1515,15 @@ class MainLoop:
 
                 pre_inv_fp = _inv_fingerprint(self.state.inventory) or {}
                 try:
-                    if not refresh_after_relog and self._use_async_observation(monitor):
+                    if not force_observation and self._use_async_observation(monitor):
                         if self.state.inventory_dirty or not self.state.inventory:
                             refreshed = self._refresh_with_backoff(inventory_only=True)
                         else:
                             refreshed = True
                     else:
-                        refreshed = self._refresh_with_backoff(force_status=refresh_after_relog)
+                        refreshed = self._refresh_with_backoff(force_status=force_observation)
                         if refreshed:
-                            refresh_after_relog = False
+                            force_observation = False
                 except ApiError as e:
                     if e.code not in SESSION_CODES and e.code != "not_ready":
                         raise  # 只剩致命错误
@@ -1547,7 +1580,7 @@ class MainLoop:
                     if chunk == self._relog_chunk():
                         decision = self.planner.plan_relog_escape(self.state)
                 elif self._maybe_relog_clear_hostiles():
-                    refresh_after_relog = True
+                    force_observation = True
                     continue
                 # Startup, a new dimension and movement can all make a panorama due before planning.
                 self._maybe_radar_scan()
@@ -1557,6 +1590,15 @@ class MainLoop:
                     observe_allay_approach(self.executor, self.state)
                     decision = self.planner.select(self.state, list(self.recent_failures))
                 if decision.skill is None:
+                    if decision.safety_escape:
+                        self._end_dispatch_idle("safety_escape")
+                        self._idle_spin_count = 0
+                        if self.config.idle_sleep_s == 0:
+                            stop_reason = f"idle:{decision.reason}"
+                            break
+                        self._sleep(_SAFETY_RECHECK_S)
+                        force_observation = True
+                        continue
                     if getattr(decision, "stop_episode", False):
                         if self.observer is not None:
                             self.observer.on_progress_tick(self.state, client=self.client)
@@ -1737,7 +1779,7 @@ class MainLoop:
 
                         if steps > steps_at_skill_start and self._maybe_relog_clear_hostiles(active_skill):
                             active_skill = None
-                            refresh_after_relog = True
+                            force_observation = True
                             break
 
                         if relog_flee:
@@ -1748,6 +1790,9 @@ class MainLoop:
                             skill_done = True
                             break
                         steps += 1
+                        receipt = (active_skill.last or {}).get("result")
+                        if isinstance(receipt, dict) and receipt.get("interrupted_by") == "hurt" and _zero_health(receipt):
+                            raise ApiError("interrupted", "动作部分完成但受击后血量为零", receipt)
                         if self.observer is not None:
                             self.observer.on_step(active_skill, active_skill.last, self.state, client=self.client)
                         if relog_flee:
@@ -1775,13 +1820,18 @@ class MainLoop:
                         active_skill.abort()
                         self._save_checkpoint_if_configured(only_if_leases_changed=True)
                         code, extra = failure(e)
+                        interrupted_by = extra.get("cause", extra.get("interrupted_by")) if code == "interrupted" else None
+                        lethal_hurt = interrupted_by == "hurt" and _zero_health(extra)
+                        if lethal_hurt:
+                            card_hit("C-216", "受击回执血量为零，在死亡事件同步之前封锁派发")
+                            self._pending_session_recovery = _PendingSessionRecovery(
+                                pre_inv_fp, awaiting_death_status=True,
+                            )
                         is_real_death = (
                             died_during_skill
                             or code in _DEATH_CODES
-                            or (
-                                code == "interrupted"
-                                and extra.get("cause", extra.get("interrupted_by")) == "death"
-                            )
+                            or interrupted_by == "death"
+                            or lethal_hurt
                             or self._is_dead_now()
                         )
                         needs_session_recovery = is_real_death or code == "not_connected"
@@ -1856,7 +1906,9 @@ class MainLoop:
                                 self._unreleased_busy_streak = 0
                                 if callable(stop_fn):
                                     stop_fn(raise_on_error=False)
-                                if code == "interrupted":
+                                if interrupted_by == "hurt":
+                                    if callable(record := getattr(self.planner, "record_close_hurt_receipt", None)):
+                                        record(self.state, extra)
                                     self._maybe_set_hurt_flee_intent(failed_name, extra)
                         elif not needs_session_recovery:
                             self._unreleased_busy_streak = 0

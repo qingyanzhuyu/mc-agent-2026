@@ -256,6 +256,43 @@ class TestSafetyIntentConsumption(unittest.TestCase):
         self.assertEqual(dec_idle.source, "idle")
         self.assertFalse(dec_idle.safety_escape)
 
+    def test_close_hurt_receipt_blocks_with_lagging_status_then_releases_on_fresh_status(self) -> None:
+        clock = _FakeClock()
+        planner = CampaignPlanner(strategy="rule", registry=_make_registry(), clock=clock)
+        with patch("mcagent.loop.policy.time.monotonic", clock), patch("mcagent.skills.base.time.time", clock):
+            state = _make_state(health=10, food=16)
+            _COOLDOWN.update({"safety:flee": clock() + 5, "explore:island": clock() + 12})
+            planner.record_close_hurt_receipt(state, {
+                "nearest_hostile": {"name": "spider", "dist": 1.4}, "health": 8,
+            })
+            wait = planner.select(state, [])
+            self.assertIsNone(wait.skill)
+            self.assertTrue(wait.safety_escape)
+            self.assertFalse(wait.cooldown_blocked)
+
+            clock.sleep(0.25)
+            state.set_status({**state.st, "health": 8, "nearest_hostile": None})
+            self.assertEqual(planner.select(state, []).skill.name, "gather_wood")
+
+    def test_loss_after_escape_dispatch_allows_only_one_retry_above_critical_hp(self) -> None:
+        clock = _FakeClock()
+        state = _make_state(health=12, food=16, nearest_hostile={"name": "spider", "dist": 2})
+        planner = RulePlanner(registry=_make_registry(), clock=clock)
+        with patch("mcagent.skills.base.time.time", clock):
+            first = planner.choose(state)
+            self.assertEqual(first.skill.name, "emergency_escape")
+            first.skill.mark_failed()
+            _MockScoutIsland().mark_failed()
+            self.assertIsNone(planner.choose(state).skill)
+
+            state.set_status({**state.st, "health": 10})
+            retry = planner.choose(state)
+            self.assertEqual(retry.skill.name, "emergency_escape")
+            self.assertIsNot(first.skill, retry.skill)
+            retry.skill.mark_failed()
+            state.set_status({**state.st, "health": 4})
+            self.assertIsNone(planner.choose(state).skill)
+
     def test_narrow_registry_without_emergency_escape_falls_back_to_scout_island(self) -> None:
         reg_no_escape = _make_registry(escape_cls=None, scout_cls=_MockScoutIsland, gather_cls=_MockGatherWood)
         for raw_intent, expected_radius in (
@@ -408,6 +445,24 @@ class TestPriorityAndStrategyPreemption(unittest.TestCase):
                 if llm is not None:
                     self.assertEqual(llm.calls, 0)
 
+    def test_pinned_zombie_blocks_rule_and_async_objective_expansion(self) -> None:
+        for strategy in ("rule", "llm"):
+            with self.subTest(strategy=strategy):
+                llm = _ForbiddenLLM() if strategy == "llm" else None
+                planner = CampaignPlanner(strategy=strategy, llm=llm, registry=_make_registry())
+                _COOLDOWN.clear()
+                state = _make_state(health=10, food=16, nearest_hostile={"name": "zombie", "dist": 1.2})
+                _MockEmergencyEscape().mark_failed()
+                _MockScoutIsland().mark_failed()
+                for hp in (10, 5):
+                    state.set_status({**state.st, "health": hp})
+                    wait = planner.select(state, [])
+                    self.assertIsNone(wait.skill)
+                    self.assertTrue(wait.safety_escape)
+                    self.assertFalse(wait.cooldown_blocked)
+                if llm is not None:
+                    self.assertEqual(llm.calls, 0)
+
 
 class TestMainLoopSafetyIntentAck(unittest.TestCase):
     def setUp(self) -> None:
@@ -542,6 +597,147 @@ class TestMainLoopSafetyIntentAck(unittest.TestCase):
         self.assertIn("path_not_found", [step.get("error_code") for step in steps])
         self.assertIn(800, [step.get("ms") for step in steps if step["op"] == "control"])
         self.assertEqual(escaped, [False])
+
+    def test_pinned_spider_blocks_work_until_distance_or_cooldown_changes(self) -> None:
+        for release in ("distance", "cooldown"):
+            with self.subTest(release=release):
+                _COOLDOWN.clear()
+                clock = _FakeClock()
+                started = []
+                waits = []
+                spider = {"id": 1, "name": "spider", "dist": 2.2}
+
+                class PinnedWorld(_LoopMockClient):
+                    def move_to(self, *args, **kwargs):
+                        if started[-1] == "scout_island":
+                            spider["dist"] = 1.4
+                            self.st["health"] = 2
+                            raise ApiError("interrupted", "Action move_to interrupted by hurt", {
+                                "cause": "hurt", "health": 2, "nearest_hostile": dict(spider),
+                            })
+                        if clock() >= 1005:
+                            self.st["nearest_hostile"] = {**spider, "dist": 20}
+                        else:
+                            spider["dist"] = 1.2 if self.st["health"] > 4 else spider["dist"]
+                            self.st["health"] = min(self.st["health"], 4)
+                        return {"pos": self.st["pos"], "health": self.st["health"]}
+
+                    def dig(self, *args, **kwargs):
+                        assert self.st["nearest_hostile"]["dist"] > 6, "ordinary work started with the spider still in range"
+                        return super().dig(*args, **kwargs)
+
+                class PinnedEscape(_MockEmergencyEscape):
+                    def run(self, ex, state):
+                        started.append(self.name)
+                        yield from super().run(ex, state)
+                        if state.refresh_status(ex.client, max_age_s=0)["nearest_hostile"]["dist"] <= 6:
+                            raise Replan("脱离未完成：敌对生物仍处于近战威胁距离")
+
+                class InterruptedScout(_MockScoutIsland):
+                    def run(self, ex, state):
+                        started.append(self.name)
+                        yield from super().run(ex, state)
+
+                class ResumeWood(_MockGatherWood):
+                    def run(self, ex, state):
+                        started.append(self.name)
+                        yield from super().run(ex, state)
+
+                client = PinnedWorld(blocks={(1, 64, 0): "oak_log"})
+                client.st.update(health=6, food=16, nearest_hostile=spider, time_of_day=1000)
+                state = State(dataclasses.replace(RuntimeConfig(), status_ttl_s=60.0))
+                planner = CampaignPlanner(
+                    strategy="rule",
+                    registry=_make_registry(escape_cls=PinnedEscape, scout_cls=InterruptedScout, gather_cls=ResumeWood),
+                    clock=clock,
+                )
+
+                def sleep(seconds):
+                    self.assertGreaterEqual(seconds, 0.2)
+                    self.assertLessEqual(seconds, 0.3)
+                    waits.append(seconds)
+                    clock.sleep(seconds)
+                    if release == "distance" and len(waits) == 3:
+                        client.st["nearest_hostile"] = {**spider, "dist": 20}
+
+                loop = MainLoop(
+                    client, state, CountingExecutor(client, state), planner,
+                    config=LoopConfig(max_steps=4 if release == "cooldown" else 3, max_seconds=8,
+                                      idle_sleep_s=10, enable_monitor=False, enable_mob_relog=False,
+                                      enable_roadside_scan=False),
+                    clock=clock, sleep=sleep, log=lambda *_: None,
+                )
+                with patch("mcagent.loop.engine.time.monotonic", clock), patch("mcagent.skills.base.time.time", clock):
+                    result = loop.run()
+
+                self.assertEqual(result.stop_reason, "max_steps_reached")
+                expected = ["emergency_escape", "scout_island", "emergency_escape"]
+                if release == "cooldown":
+                    expected.append("emergency_escape")
+                self.assertEqual(started, [*expected, "gather_wood"])
+                self.assertFalse(loop.failure_escalations)
+                self.assertGreaterEqual(len(waits), 3)
+
+    def test_zero_hp_receipt_or_status_blocks_work_until_respawn(self) -> None:
+        for death_evidence in ("status", "receipt", "partial"):
+            with self.subTest(death_evidence=death_evidence):
+                _COOLDOWN.clear()
+                clock = _FakeClock()
+                start = clock()
+                events_delivered = []
+
+                class RespawnWorld(_LoopMockClient):
+                    hit = False
+
+                    def move_to(self, *args, **kwargs):
+                        self.hit = True
+                        if death_evidence == "partial":
+                            return {"interrupted_by": "hurt", "health": 0, "pos": self.st["pos"]}
+                        if death_evidence == "status":
+                            self.st["health"] = 0
+                        raise ApiError("interrupted", "Action move_to interrupted by hurt", {
+                            "cause": "hurt", "health": 2 if death_evidence == "status" else 0,
+                            "nearest_hostile": self.st["nearest_hostile"],
+                        })
+
+                    def status(self, **kwargs):
+                        if self.hit and clock() >= start + 0.3:
+                            self.st.update(health=20, nearest_hostile=None)
+                        return super().status(**kwargs)
+
+                    def events(self, since=0, limit=100):
+                        if death_evidence != "status" and self.hit and clock() >= start + 0.3 and since == 0:
+                            events_delivered.append(clock())
+                            return {"events": [{"type": "death", "seq": 1}, {"type": "spawn", "seq": 2}], "last_seq": 2}
+                        return super().events(since, limit)
+
+                client = RespawnWorld(blocks={(1, 64, 0): "oak_log"})
+                client.st.update(health=2, food=16, nearest_hostile={"name": "spider", "dist": 1.4})
+                state = State(dataclasses.replace(RuntimeConfig(), status_ttl_s=0.0))
+                ex = CountingExecutor(client, state)
+                planner = CampaignPlanner(strategy="rule", registry=_make_registry(), clock=clock)
+                wood_started_at = []
+
+                def log(line):
+                    if "-> <gather_wood:" in line:
+                        wood_started_at.append(clock())
+
+                loop = MainLoop(
+                    client, state, ex, planner,
+                    config=LoopConfig(max_steps=2 if death_evidence == "partial" else 1,
+                                      max_seconds=2, respawn_poll_s=0.1, respawn_timeout_s=1,
+                                      enable_monitor=False, enable_mob_relog=False, enable_roadside_scan=False),
+                    clock=clock, sleep=clock.sleep, log=log,
+                )
+                with patch("mcagent.loop.engine.time.monotonic", clock), patch("mcagent.skills.base.time.time", clock):
+                    result = loop.run()
+
+                self.assertEqual(result.deaths_recovered, 1)
+                self.assertEqual(ex.acts, ["move_to", "dig"])
+                self.assertEqual(len(wood_started_at), 1)
+                self.assertGreaterEqual(wood_started_at[0], start + 0.3)
+                if death_evidence != "status":
+                    self.assertLessEqual(events_delivered[0], wood_started_at[0])
 
     def test_mainloop_replan_clears_resolved_hazard_intent(self) -> None:
         executed: list[tuple[str, dict[str, Any]]] = []

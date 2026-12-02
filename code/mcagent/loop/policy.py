@@ -91,6 +91,9 @@ if TYPE_CHECKING:
 STRATEGIES: tuple[str, ...] = ("legacy", "rule", "llm")
 _SAFETY_INTENT_DEFAULT_TTL_S: float = 15.0
 _ESCAPE_INTENT_KINDS: frozenset[str] = frozenset({"flee", "douse", "surface", "escape_lava", "lava", "void_risk"})
+_CLOSE_HOSTILE_DIST = 6.0
+_CRITICAL_ESCAPE_HP = 4.0
+_HURT_RECEIPT_TTL_S = 1.0
 _SURVIVAL_SWORDS: tuple[str, ...] = ("stone_sword", "iron_sword", "diamond_sword", "netherite_sword")
 _PRE_MINE_LOG_EQUIV = 10
 _PRE_MINE_WOOD_SKILLS = frozenset({"mine_stone", "smelt_iron", "mine_diamond"})
@@ -174,6 +177,20 @@ class PlanDecision:
     routine_fallback: bool = False
     objective_deferred: bool = False  # Safety/返表暂扣战术，未尝试展开目标。
     idle_wake_on: Optional[str] = None
+
+
+@dataclass
+class _CloseFight:
+    dimension: Optional[str]
+    hp: float
+    attempted_escape: bool = False
+    retry_pending: bool = False
+    retry_used: bool = False
+
+
+def _close_hostile(hostile: Any) -> bool:
+    dist = hostile.get("dist") if isinstance(hostile, Mapping) else None
+    return isinstance(dist, (int, float)) and not isinstance(dist, bool) and 0 <= dist <= _CLOSE_HOSTILE_DIST
 
 
 def _needs_surface_food(food: float, hp: float) -> bool:
@@ -864,6 +881,8 @@ class RulePlanner:
         self._recovery_cooldown_keys: Collection[str] = ()
         self._last_expand_cooldown_blocked: bool = False
         self._last_expand_blocked_goal_id: Optional[str] = None
+        self._close_fight: Optional[_CloseFight] = None
+        self._close_hurt_receipt: Optional[tuple[float, Optional[str], dict]] = None
         self._env_recovery_counts: dict[tuple[str, int, int], int] = {}
         self._env_recovery_death_epoch = 0
         self._max_env_recovery_per_cell: int = 4
@@ -1277,7 +1296,9 @@ class RulePlanner:
                 cleared.append(k)
         return cleared
 
-    def _build_emergency_escape(self, intent: str, state: State, *, confirmed: bool = False) -> Optional[Skill]:
+    def _build_emergency_escape(
+        self, intent: str, state: State, *, confirmed: bool = False, ignore_cooldown: bool = False,
+    ) -> Optional[Skill]:
         cls = self.registry.get("emergency_escape")
         if cls is None and self.registry is REGISTRY:
             try:
@@ -1305,7 +1326,7 @@ class RulePlanner:
         if confirmed:
             # A fresh scan after reconnect establishes the hazard even beyond the normal 12-block start gate.
             return cls(**args)
-        return self._try_make("emergency_escape", args, state)
+        return self._try_make("emergency_escape", args, state, ignore_cooldown=ignore_cooldown)
 
     def make_relocate_skill(self, state: State) -> Optional[Skill]:
         """构造单次外迁/脱困技能（优先 `scout_island`，缺失时退回 `emergency_escape`）。"""
@@ -1319,14 +1340,70 @@ class RulePlanner:
             return sc
         return self._build_emergency_escape("flee", state)
 
-    def _choose_safety_escape(self, state: State, *, relog_reason: Optional[str] = None) -> Optional[PlanDecision]:
-        """消费 `SafetyMonitor` 软/硬安全意图与直读物理险情，优先派发 `EmergencyEscape`，否则平稳回退 `scout_island`。"""
+    def record_close_hurt_receipt(self, state: State, extra: dict) -> None:
+        if _close_hostile(extra.get("nearest_hostile")):
+            self._close_hurt_receipt = (time.monotonic(), state.st.get("dimension"), extra)
+
+    def reset_close_fight(self) -> None:
+        self._close_fight = None
+        self._close_hurt_receipt = None
+
+    def _observe_close_fight(self, state: State) -> Optional[_CloseFight]:
+        st = state.snapshot()
+        dimension = st.get("dimension")
+        hostile = st.get("nearest_hostile")
+        status_hp = hp = float(st.get("health", 20))
+        receipt = self._close_hurt_receipt
+        hurt = None
+        if receipt is not None:
+            at, receipt_dimension, extra = receipt
+            if state.status_at > at or dimension != receipt_dimension or time.monotonic() - at > _HURT_RECEIPT_TTL_S:
+                self._close_hurt_receipt = None
+            else:
+                hurt = extra
+        if hurt is None and state.last_hurt_at >= state.status_at:
+            hurt = state.get_recent_hurt(max_age_s=_HURT_RECEIPT_TTL_S)
+        if hurt is not None and _close_hostile(hurt.get("nearest_hostile") or hurt.get("likely_attacker")):
+            hostile = hurt.get("nearest_hostile") or hurt.get("likely_attacker")
+            hurt_hp = hurt.get("health")
+            if isinstance(hurt_hp, (int, float)) and not isinstance(hurt_hp, bool) and 0 < hurt_hp < hp:
+                hp = hurt_hp
+
+        fight = self._close_fight
+        if not _close_hostile(hostile):
+            if fight is not None:
+                self._close_fight = None
+                raw = state.safety_intent
+                # The short recheck can disprove an older flee intent. Preserve other hazards.
+                name = bare(hostile.get("name") or "") if isinstance(hostile, Mapping) else ""
+                dist = hostile.get("dist") if isinstance(hostile, Mapping) else None
+                if (raw == "flee" or isinstance(raw, Mapping) and raw.get("kind") == "flee") and (
+                    dist is None or isinstance(dist, (int, float)) and dist >= effective_hostile_flee_dist(state, name)
+                ):
+                    _clear_state_safety_intent(state)
+            return None
+        if fight is None or fight.dimension != dimension:
+            fight = self._close_fight = _CloseFight(dimension, hp, retry_pending=status_hp > _CRITICAL_ESCAPE_HP >= hp)
+        elif not fight.retry_used:
+            fight.retry_pending |= fight.hp > _CRITICAL_ESCAPE_HP >= hp or (fight.attempted_escape and hp < fight.hp)
+        fight.hp = hp
+        return fight
+
+    def _choose_safety_escape(
+        self, state: State, *, relog_reason: Optional[str] = None, close_only: bool = False,
+    ) -> Optional[PlanDecision]:
+        """派发应急技能或地形脱困；已证实近敌时，即使两条路线受阻也不派普通作业。"""
+        fight = self._observe_close_fight(state)
+        if close_only and fight is None:
+            return None
         mine_wait = mine_exit_recovery_active(state)
         urgent = mine_wait and _is_urgent_escape_hazard(state)
         physical = _extract_escape_intent(state, physical_only=True) if urgent else None
         extracted = physical or _extract_escape_intent(state)
         if extracted is None and relog_reason is not None:
             extracted = "flee", relog_reason
+        if extracted is None and fight is not None:
+            extracted = "flee", "状态或受击确认近敌"
         if extracted is None:
             return None
         intent, why = extracted
@@ -1335,18 +1412,32 @@ class RulePlanner:
             if esc is None or esc.is_cooling(state):
                 return PlanDecision(None, "idle", f"窒息未解除，暂停其他作业 ({why})")
             return PlanDecision(esc, "rule", f"方块窒息应急脱险 ({why})", safety_escape=True)
-        esc = self._build_emergency_escape(intent, state, confirmed=relog_reason is not None or urgent)
+        # Preserve mine-exit handling for physical hazards, not unlimited retries against a close hostile.
+        confirmed = relog_reason is not None or (urgent and (fight is None or intent != "flee"))
+        esc = self._build_emergency_escape(intent, state, confirmed=confirmed)
         if esc is not None:
+            if fight is not None:
+                fight.attempted_escape = True
             return PlanDecision(esc, "rule", f"安全意图应急脱险 ({intent}: {why})", safety_escape=True)
         if state.has_contact_fire():
             return PlanDecision(None, "idle", "接触火焰未解除，等待安全短控")
-        if mine_wait:
-            return None  # Generic scout would recurse into the same mine exit.
-        # 应急技能不可用或本轮失败尚在冷却：换 scout 的地形脱困路线，不立即重跑同一技能。
-        radius = 16 if intent in ("surface", "douse", "escape_lava") else 24
-        sc = self._try_make("scout_island", {"radius": radius}, state)
-        if sc is not None:
-            return PlanDecision(sc, "rule", f"安全意图兜底脱险 ({intent}: {why})", safety_escape=True)
+        if not mine_wait:  # Generic scout would recurse into the same mine exit.
+            # 应急技能不可用或在冷却：优先换 scout 的地形脱困路线。
+            radius = 16 if intent in ("surface", "douse", "escape_lava") else 24
+            sc = self._try_make("scout_island", {"radius": radius}, state)
+            if sc is not None:
+                if fight is not None:
+                    fight.attempted_escape = True
+                return PlanDecision(sc, "rule", f"安全意图兜底脱险 ({intent}: {why})", safety_escape=True)
+        if fight is not None:
+            if intent == "flee" and fight.retry_pending and not fight.retry_used:
+                esc = self._build_emergency_escape(intent, state, ignore_cooldown=True)
+                if esc is not None:
+                    fight.retry_used = fight.attempted_escape = True
+                    card_hit("C-216", "同一近敌处境首次残血或新掉血，绕过一次应急技能冷却")
+                    return PlanDecision(esc, "rule", f"受击后重建应急脱险 ({why})", safety_escape=True)
+            card_hit("C-216", "近敌仍在且无法派发逃生，暂停普通作业")
+            return PlanDecision(None, "idle", "近敌仍在，等待下一拍复核退路", safety_escape=True)
         return None
 
     def _block_for_goal(self, goal: GoalSpec, state: State) -> Optional[EnvBlocked]:
@@ -1425,12 +1516,15 @@ class RulePlanner:
             return self._try_make("gather_wood", {"count": 1, "night_start": is_night_shelter_window(st)}, state)
         return None
 
-    def _try_make(self, name: str, args: Optional[dict], state: State) -> Optional[Skill]:
+    def _try_make(
+        self, name: str, args: Optional[dict], state: State, *, ignore_cooldown: bool = False,
+    ) -> Optional[Skill]:
         cls = self.registry.get(name)
         if cls is None or not skill_choice.meets_verification(cls, self.min_verified) or cls.blocked(state):
             return None
         inst = cls(**(args or {}))
-        if (self.environment_block(inst.cooldown_key(state)) or inst.is_cooling(state) or not inst.can_start(state)
+        if (self.environment_block(inst.cooldown_key(state))
+                or (not ignore_cooldown and inst.is_cooling(state)) or not inst.can_start(state)
                 or not self._materials_ready(inst, state)):
             return None
         if isinstance(inst, NightShelter):
@@ -1730,12 +1824,13 @@ class RulePlanner:
         shelter = shelter_at_stance(state, st)
         if shelter is not None and (shelter.get("opening") or should_open_shelter(state, st)):
             return self._choose_shelter_work(state, st, shelter)
-        # 致命物理险情（岩浆/濒溺/近身苦力怕 <5 格）必须先于进食与 safe_mode 脱险
-        if shelter is None and _is_urgent_escape_hazard(state):
-            urgent_escape = self._choose_safety_escape(state)
+        # 真实近敌（含受击回执）与致命物理险情先于进食及 safe_mode 普通作业。
+        if shelter is None:
+            urgent = _is_urgent_escape_hazard(state)
+            urgent_escape = self._choose_safety_escape(state, close_only=not urgent)
             if urgent_escape is not None:
                 return urgent_escape
-            if mine_exit_recovery_active(state):
+            if urgent and mine_exit_recovery_active(state):
                 return PlanDecision(None, "idle", "紧急险情未解除，暂停井下补镐")
 
         hp = float(st.get("health", 20))
@@ -2939,6 +3034,12 @@ class CampaignPlanner:
     def plan_relog_escape(self, state: State) -> Optional[PlanDecision]:
         return self.rules._choose_safety_escape(state, relog_reason="重连后原区块仍有主动敌怪")
 
+    def record_close_hurt_receipt(self, state: State, extra: dict) -> None:
+        self.rules.record_close_hurt_receipt(state, extra)
+
+    def reset_close_fight(self) -> None:
+        self.rules.reset_close_fight()
+
     def record_environment_block(
         self, skill: Skill, error: EnvBlocked, state: State, *, elapsed_s: Optional[float] = None,
     ) -> None:
@@ -2984,6 +3085,9 @@ class CampaignPlanner:
     def _select_focus(self, state: State) -> PlanDecision:
         assert self.focus_skill is not None
         self._last_selected_goal_id = self.target_goal if (self.target_goal in self.rules.ledger_map) else None
+        if (escape := self.rules._choose_safety_escape(state, close_only=True)) is not None:
+            self._last_selected_goal_id = None
+            return escape
         if state.in_safe_mode:
             return PlanDecision(None, "idle", f"safe_mode 冷却中（{state.safe_mode_remaining:.0f}s）")
         if getattr(state, "safety_intent", None) and "emergency_escape" in self.registry:
