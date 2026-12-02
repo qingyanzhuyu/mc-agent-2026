@@ -2680,6 +2680,15 @@ class RulePlanner:
                     return PlanDecision(scout, "rule", "当前站位无法安全封洞，尝试外迁到附近陆地")
         if exposed_site:
             return None
+        if (
+            blocked_site is not None and not sealed and not shore_site
+            and st.get("on_ground") is True and self.environment_block(ScoutIsland.goal) is not None
+            and safe_for_night_work(state, st, clear_dist=12.0)
+        ):
+            # Let normal goals run first, then the bounded same-stance recovery.
+            # Keep the scout suspension so fallback cannot retry the same long route.
+            card_hit("C-436", "封洞和短程外迁均挂起，交还常规规划与近场脱困")
+            return None
         return PlanDecision(None, "idle", f"夜间避险驻留 ({reason})", idle_wake_on="day" if shore_site else None)
 
     def _choose_night_pickaxe(self, state: State, st: Mapping[str, Any]) -> Optional[PlanDecision]:

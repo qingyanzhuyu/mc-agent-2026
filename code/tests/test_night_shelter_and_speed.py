@@ -1882,6 +1882,45 @@ class NightShelterSkillTests(unittest.TestCase):
                     shelter.mark_failed()
                     self.assertEqual(getattr(planner.choose(state).skill, "name", None), "scout_island")
 
+    def test_failed_night_preflight_and_blocked_scout_use_bounded_local_exit(self) -> None:
+        blocks = {(0, 64 - depth, 0): name for depth, name in
+                  enumerate(("cobblestone", "cobblestone", "dirt", "dirt"), 1)}
+        blocks[(1, 63, 0)] = "cobblestone"  # One safe step, not a sheltered exit corridor.
+        world = _ShelterGridWorld(blocks=blocks, items={"stone_pickaxe": 1}, tod_seq=[18000])
+        world.st["armor_points"] = 0
+        ex, state = world.session()
+        now = 100.0
+        planner = CampaignPlanner(ledger=(), clock=lambda: now, registry={
+            name: REGISTRY[name] for name in ("night_shelter", "scout_island")
+        })
+        shelter = planner.select(state, []).skill
+        self.assertIsInstance(shelter, NightShelter)
+        scout = REGISTRY["scout_island"]()
+        scout_block = EnvBlocked("已观察陆地及恢复路线均不可达: stalled_early",
+                                 missing_predicate="safe_scout_route", searched_volume="近场陆地",
+                                 wake_on="cell_or_inventory_changed")
+        planner.record_environment_block(scout, scout_block, state)
+        with self.assertRaises(NightShelterSiteBlocked) as blocked:
+            drive(shelter, ex, state)
+        self.assertEqual(blocked.exception.missing_predicate, "safe_night_shelter_site")
+        self.assertEqual(blocked.exception.floor, "cobblestone")
+        self.assertFalse(state.is_in_sealed_shelter())
+        planner.record_environment_block(shelter, blocked.exception, state)
+
+        self.assertIsNone(planner.select(state, []).skill)
+        now += 44
+        self.assertIsNone(planner.select(state, []).skill)
+        now += 1
+        decision = planner.select(state, [])
+        self.assertTrue(decision.environment_recovery, decision.reason)
+        self.assertEqual((decision.skill.name, decision.skill.args["radius"]), ("scout_island", 12))
+        self.assertIs(planner.rules.environment_block(scout.goal), scout_block)
+
+        drive(decision.skill, ex, state)
+        self.assertEqual(state.pos, [1.5, 64.0, 0.5])
+        self.assertIsNone(planner.rules.environment_block(scout.goal))
+        self.assertIsInstance(planner.select(state, []).skill, NightShelter)
+
     def test_air_floor_allows_repeat_relocation_but_stone_keeps_same_life_limit(self) -> None:
         for floor in ("cave_air", "stone"):
             with self.subTest(floor=floor):
