@@ -5,9 +5,11 @@ import unittest
 from unittest.mock import patch
 
 from mcagent.client import ApiError
+from mcagent.loop import LoopConfig, MainLoop
 from mcagent.loop.goals import GOAL_MAP
 from mcagent.loop.policy import CampaignPlanner, RulePlanner
 from mcagent.runtime import EnvBlocked, Replan
+from mcagent.skills.base import _COOLDOWN
 from mcagent.skills.furnace import load_furnace
 from mcagent.skills.furnace_lease import collect_leased, lease_book_for
 from mcagent.skills.iron import SmeltIron, _collect_station, has_active_iron_lease, has_ready_iron_lease
@@ -15,6 +17,7 @@ from mcagent.skills.t2_overworld import _smelt_copper_ingots
 from mcagent.skills.testing import drive
 from mcagent.skills.world_memo import memo_for
 from test_stage2_alt_routes import _AltIronWorld, _station_view
+from test_safety_intent_loop import _MockEmergencyEscape
 
 FURNACE = (2, 64, 0)
 
@@ -24,6 +27,19 @@ class FurnaceWorld(_AltIronWorld):
         super().__init__(items={"raw_iron": 5, "coal": 1} if items is None else items,
                          blocks={FURNACE: "furnace"}, views=views, pos=pos)
         self.completed = completed
+        self.event_log = []
+
+    def wait_ready(self, timeout=120):
+        return self.status()
+
+    def events(self, since=0, limit=100):
+        batch = [e for e in self.event_log if e["seq"] > since][:limit]
+        return {"events": batch, "last_seq": batch[-1]["seq"] if batch else since}
+
+    def mob_attack(self):
+        self.st.update(health=17, nearest_hostile={"id": 42, "name": "zombie", "dist": 4})
+        self.event_log.append({"seq": len(self.event_log) + 1, "type": "hurt", "source": "mob_attack",
+                               "health": 17, "damage": 3})
 
     def find_blocks(self, types=None, radius=16, limit=20, *, properties=None, mature=None):
         return super().find_blocks(types, radius, limit)
@@ -45,9 +61,7 @@ def food_residue():
 
 class HybridFurnaceTests(unittest.TestCase):
     def setUp(self):
-        sleep = patch("mcagent.skills.iron.time.sleep")
-        self.sleep = sleep.start()
-        self.addCleanup(sleep.stop)
+        self.enterContext(patch("mcagent.skills.iron.POLL_SECONDS", 0.01))
 
     def test_first_batch_clears_leftover_food_then_takes_first_ingot(self):
         world = FurnaceWorld([
@@ -65,11 +79,116 @@ class HybridFurnaceTests(unittest.TestCase):
             {"op": "take", "from": "output", "item": "iron_ingot", "count": 1},
         ])
         self.assertEqual((state.count("cooked_beef"), state.count("iron_ingot")), (2, 1))
-        self.sleep.assert_called_once()
         lease, = lease_book_for(state).active_leases(dimension="overworld")
         self.assertEqual(lease.count, 4)
         self.assertEqual(lease.ready_at - lease.started_at, 50)
         self.assertEqual(skill.verify_done(state, {}), "")
+
+    def test_first_ingot_wait_yields_on_new_melee_before_reopening_or_taking(self):
+        for first_poll in (_station_view(input_count=5), _station_view(input_count=4, output=1)):
+            with self.subTest(out=first_poll["sections"]["output"]):
+                world = FurnaceWorld([_station_view(), first_poll, _station_view(input_count=4, output=1)])
+                ex, state = world.session()
+                book = lease_book_for(state)
+                view = world.window_view
+                in_flight = []
+
+                def struck_after_first_poll(*args, **kwargs):
+                    receipt = view(*args, **kwargs)
+                    if len(world.views) == 1:
+                        lease = book.get_lease(FURNACE)
+                        in_flight.append((lease, lease.count, lease.ready_at))
+                        world.mob_attack()
+                    return receipt
+
+                with patch.object(world, "window_view", side_effect=struck_after_first_poll):
+                    with self.assertRaisesRegex(Replan, "熔炼等待.*近战"):
+                        drive(SmeltIron(count=5), ex, state)
+
+                self.assertEqual([op for op, _ in world.calls if op.startswith("window_")],
+                                 ["window_view", "window_act", "window_act", "window_view"])
+                lease, count, ready_at = in_flight[0]
+                self.assertIs(book.get_lease(FURNACE), lease)
+                self.assertEqual((lease.count, lease.ready_at), (count, ready_at))
+                self.assertEqual(state.safety_intent["kind"], "flee")
+
+    def test_urgent_safety_signal_wakes_nonleased_wait_and_leaves_batch_for_recovery(self):
+        world = FurnaceWorld([_station_view(), _station_view(input_count=5), _station_view(output=5)])
+        ex, state = world.session()
+
+        def signal_during_wait(timeout):
+            state.set_safety_intent({"kind": "flee", "severity": "urgent", "why": "近身苦力怕"})
+            return True
+
+        with patch.object(state._safety_wake, "wait", side_effect=signal_during_wait):
+            with self.assertRaisesRegex(Replan, "熔炼等待.*安全"):
+                drive(SmeltIron(count=5, async_lease=False), ex, state)
+        self.assertEqual([op for op, _ in world.calls if op.startswith("window_")],
+                         ["window_view", "window_act", "window_act", "window_view"])
+        self.assertEqual(lease_book_for(state).active_leases(), [])
+
+        state.set_safety_intent(None)
+        drive(SmeltIron(count=5, async_lease=False), ex, state)
+        self.assertEqual([op["op"] for op in world.ops()], ["put", "put", "take"])
+        self.assertEqual(state.count("iron_ingot"), 5)
+
+    def test_old_unread_melee_is_not_treated_as_a_hit_during_this_batch(self):
+        world = FurnaceWorld([_station_view(), _station_view(input_count=5), _station_view(input_count=4, output=1)])
+        ex, state = world.session()
+        state.drain(world)
+        world.mob_attack()
+
+        drive(SmeltIron(count=5), ex, state)
+
+        self.assertEqual(state.count("iron_ingot"), 1)
+        self.assertEqual(lease_book_for(state).get_lease(FURNACE).count, 4)
+
+    def test_wait_timeout_rechecks_melee_and_current_hostile_distance_before_opening(self):
+        for dist in (5, 5.1):
+            with self.subTest(dist=dist):
+                world = FurnaceWorld([_station_view(), _station_view(input_count=5),
+                                      _station_view(input_count=4, output=1)])
+                ex, state = world.session()
+
+                def hit_without_signal(timeout):
+                    world.mob_attack()
+                    world.st["nearest_hostile"]["dist"] = dist
+                    return False
+
+                with patch.object(state._safety_wake, "wait", side_effect=hit_without_signal):
+                    if dist == 5:
+                        with self.assertRaisesRegex(Replan, "熔炼等待.*近战"):
+                            drive(SmeltIron(count=5), ex, state)
+                    else:
+                        drive(SmeltIron(count=5), ex, state)
+                self.assertEqual(sum(op == "window_view" for op, _ in world.calls), 2 if dist == 5 else 3)
+                self.assertEqual(state.count("iron_ingot"), 0 if dist == 5 else 1)
+
+    def test_main_loop_hands_off_to_escape_without_furnace_failure(self):
+        world = FurnaceWorld([_station_view(), _station_view(input_count=5), _station_view(input_count=4, output=1)])
+        ex, state = world.session()
+        view = world.window_view
+
+        def struck_after_first_poll(*args, **kwargs):
+            receipt = view(*args, **kwargs)
+            if len(world.views) == 1:
+                world.mob_attack()
+            return receipt
+
+        planner = CampaignPlanner(mode="focus", focus_skill="smelt_iron", focus_args={"count": 5},
+                                  registry={"smelt_iron": SmeltIron, "emergency_escape": _MockEmergencyEscape},
+                                  min_verified="offline", target_goal="smelt_iron")
+        loop = MainLoop(world, state, ex, planner,
+                        config=LoopConfig(mode="focus", max_steps=5, max_seconds=2, enable_monitor=False, enable_mob_relog=False,
+                                          enable_roadside_scan=False), log=lambda *_: None)
+        with patch.object(world, "window_view", side_effect=struck_after_first_poll), patch.dict(_COOLDOWN, clear=True):
+            result = loop.run()
+            self.assertNotIn(SmeltIron.furnace_scope, _COOLDOWN)
+        self.assertEqual([op for op, _ in world.calls if op.startswith("window_") or op == "move_to"],
+                         ["window_view", "window_act", "window_act", "window_view", "move_to"])
+        self.assertEqual(result.skills_replan, 0)
+        self.assertFalse(planner.rules.ep_goal_fails)
+        self.assertEqual(lease_book_for(state).get_lease(FURNACE).count, 5)
 
     def test_mixed_fuels_load_all_ten_before_returning_for_async_pickup(self):
         world = FurnaceWorld(
@@ -105,7 +224,7 @@ class HybridFurnaceTests(unittest.TestCase):
         self.assertEqual([req["target"]["pos"] for op, req in world.calls if op == "window_act"],
                          [list(FURNACE)] * len(world.ops()))
 
-    def test_later_batch_needs_no_output_poll_or_sleep(self):
+    def test_later_batch_needs_no_output_poll(self):
         for ingots, completed in ((1, False), (0, True)):
             with self.subTest(ingots=ingots, completed=completed):
                 world = FurnaceWorld([_station_view()], completed=completed,
@@ -124,7 +243,6 @@ class HybridFurnaceTests(unittest.TestCase):
                 self.assertTrue(SmeltIron(count=5).verify_done(state, before))
                 book.complete_lease(lease.pos, dimension=lease.dimension)
                 self.assertTrue(skill.verify_done(state, before))
-        self.sleep.assert_not_called()
 
     def test_full_inventory_leaves_output_and_raw_unmodified(self):
         world = FurnaceWorld([food_residue()])
@@ -231,7 +349,6 @@ class HybridFurnaceTests(unittest.TestCase):
         self.assertEqual([op["count"] for op in world.ops()], [3, 1])
         self.assertEqual(state.count("iron_ingot"), 4)
         self.assertEqual(book.active_leases(), [])
-        self.sleep.assert_not_called()
 
     def test_three_stalled_pickups_release_lease_and_stop_priority_dispatch(self):
         world = FurnaceWorld([_station_view()], items={

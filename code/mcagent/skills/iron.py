@@ -935,6 +935,22 @@ def _fuel_batches(stock, fuels, remaining: int) -> tuple[list[tuple[str, int, in
     return plan, remaining
 
 
+class SmeltSafetyInterrupted(Replan):
+    """Leave the smelting batch in place and yield to the loop's survival policy."""
+
+
+def _smelt_event_cursor(ex: "Executor", state: "State") -> int:
+    # Drain before loading (or starting a new recovery), not after the first view.
+    state.drain(ex.client)
+    return state.last_seq
+
+
+def _smelt_close_hostile(status: dict) -> dict | None:
+    hostile = status.get("nearest_hostile")
+    dist = hostile.get("dist") if isinstance(hostile, dict) else None
+    return hostile if isinstance(dist, (int, float)) and 0 <= dist <= 5 else None
+
+
 @register
 class SmeltIron(Skill):
     name = "smelt_iron"
@@ -2238,6 +2254,7 @@ class SmeltIron(Skill):
         target: dict,
         batch: int,
         *,
+        since: int,
         station_kind: Optional[str] = None,
         first_lease: FurnaceLease | None = None,
     ) -> Iterator[dict]:
@@ -2247,15 +2264,67 @@ class SmeltIron(Skill):
         deadline = time.monotonic() + sec * batch + 20
         max_polls = math.ceil((sec * batch + 20) / POLL_SECONDS) + 1
         view = {}
+        epoch = ex._preempt_epoch
+
+        def check_preempt() -> None:
+            intent = state.safety_intent or {}
+            urgent = intent.get("severity") == "urgent" and time.monotonic() < intent.get("expires_at", math.inf)
+            if urgent or ex._preempt_epoch != epoch:
+                reason = intent.get("why") if urgent else ex._preempt_reason
+                card_hit("C-247", "熔炼等待响应安全抢占，停止开炉")
+                raise SmeltSafetyInterrupted(f"熔炼等待被安全层中断：{reason}")
+
+        def check_safety() -> None:
+            check_preempt()
+            status = state.refresh_status(ex.client, max_age_s=0)
+            if not _smelt_close_hostile(status):
+                check_preempt()
+                return
+            # §3.6 is pull-only; the monitor may have skipped this events frame.
+            state.drain(ex.client)
+            with state._lock:
+                check_preempt()
+                hostile = _smelt_close_hostile(state.st)
+                if not hostile:
+                    return
+                for ev in reversed(state.events):
+                    seq = ev.get("seq")
+                    if seq is None:
+                        continue
+                    if seq <= since:
+                        return
+                    if ev.get("type") != "hurt" or ev.get("source") != "mob_attack":
+                        continue
+                    why = f"近战受击 seq={seq}，{hostile.get('name', 'hostile')} 距离 {hostile['dist']:g}"
+                    now = time.monotonic()
+                    state.set_safety_intent({
+                        "kind": "flee", "severity": "soft", "why": why,
+                        "source": "hurt_interrupt", "at": now, "expires_at": now + 10.0,
+                        "hostile": hostile.get("name"), "dist": hostile["dist"],
+                    })
+                    break
+                else:
+                    return
+            card_hit("C-247", "熔炼等待发现本段近战受击且仍有近敌，移交撤离")
+            raise SmeltSafetyInterrupted(f"熔炼等待中断：{why}")
 
         def ready():
             return ((first_lease is not None or not window_section(view, "input"))
                     and window_amount(view, "output", "iron_ingot") >= batch)
 
+        check_safety()
         for poll in range(max_polls):
             if poll:
-                time.sleep(POLL_SECONDS)
+                next_poll = time.monotonic() + POLL_SECONDS
+                while (remaining := next_poll - time.monotonic()) > 0 and state._safety_wake.wait(remaining):
+                    check_safety()
+                    if state._safety_wake.is_set():
+                        # The monitor owns this flag. Do not clear it or spin on a pending wake.
+                        time.sleep(max(0.0, next_poll - time.monotonic()))
+                        break
+                check_safety()
             view = yield from _inspect_station(ex, state, target, station_kind=kind)
+            check_safety()
             if ready():
                 break
             if time.monotonic() >= deadline:
@@ -2297,6 +2366,7 @@ class SmeltIron(Skill):
             _record_station(state, block_name, pos, dimension=dim)
             self._station_kind = block_name
             target = {"pos": pos}
+            since = _smelt_event_cursor(ex, state)
             view = yield from _inspect_station(ex, state, target, station_kind=block_name)
             in_raw = window_amount(view, "input", "raw_iron")
             out_ingot = window_amount(view, "output", "iron_ingot")
@@ -2310,7 +2380,7 @@ class SmeltIron(Skill):
                         output_item="iron_ingot",
                     )
                 view = yield from self._poll_and_take(
-                    ex, state, pos, target, in_raw + out_ingot, station_kind=block_name,
+                    ex, state, pos, target, in_raw + out_ingot, since=since, station_kind=block_name,
                 )
                 if view and window_amount(view, "fuel", "bucket") > 0:
                     yield from _collect_station(
@@ -2419,15 +2489,16 @@ class SmeltIron(Skill):
                     callable(getattr(ex.client, "advancements", None))
                     and "story/smelt_iron" in completed_advancements(ex)
                 )
+                since = _smelt_event_cursor(ex, state) if wait_first else None
                 lease = yield from load_and_lease(
                     ex, state, pos, input_item="raw_iron", count=batch, fuel_item=fuel,
                     fuel_count=fuel_count, station_kind=station_kind, consumer=self.name,
                     view=view, replace_fuel=True,
                 )
                 self._phase_lease = lease
-                if wait_first:
+                if since is not None:
                     yield from self._poll_and_take(
-                        ex, state, pos, target, 1, station_kind=station_kind, first_lease=lease,
+                        ex, state, pos, target, 1, since=since, station_kind=station_kind, first_lease=lease,
                     )
                 if book.get_lease(pos, dimension=lease.dimension) is lease:
                     yield rec("smelt_lease_started", {
@@ -2436,12 +2507,13 @@ class SmeltIron(Skill):
                         "returns_empty_bucket": lease.returns_empty_bucket,
                     })
                 return
+            since = _smelt_event_cursor(ex, state)
             yield from load_furnace(
                 ex, state, target, raw_item="raw_iron", raw_count=batch, fuel_item=fuel,
                 fuel_count=fuel_count, view=view, replace_fuel=True, output_item="iron_ingot",
             )
             view = yield from self._poll_and_take(
-                ex, state, pos, target, batch, station_kind=station_kind,
+                ex, state, pos, target, batch, since=since, station_kind=station_kind,
             )
             if fuel == "lava_bucket" and view and window_amount(view, "fuel", "bucket") > 0:
                 bucket_res = yield from _collect_station(

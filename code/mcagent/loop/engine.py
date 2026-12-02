@@ -29,7 +29,7 @@ from ..skills.combat_eval import (
     RELOG_ESCAPE_RADIUS, RELOG_HOSTILE_RADIUS, HostileRelog, observe_active_relog_hostiles,
     should_relog_clear_hostiles,
 )
-from ..skills.iron import SmeltIron
+from ..skills.iron import SmeltIron, SmeltSafetyInterrupted
 from ..skills.items import bare, is_safe_solid_floor
 from ..skills.mine_return import observe_mine_exit_recovery
 from ..skills.ore_ledger import ores_for_dimension, record_ore_observations
@@ -1652,8 +1652,6 @@ class MainLoop:
                         )
                         needs_session_recovery = is_real_death or code == "not_connected"
                         recovery_err = e if isinstance(e, ApiError) else None
-                        self.recent_failures.append(f"{active_skill.name}: {e}")
-                        self.log(f"[loop] 技能中断 {active_skill}: {e}")
                         if not needs_session_recovery:
                             st = self.state.st
                             # API §5: a lone not_ready can be endpoint-specific. Check the
@@ -1680,6 +1678,20 @@ class MainLoop:
                                     self._note_outage(refresh_err)
                             is_real_death |= self._is_dead_now()
                             needs_session_recovery |= is_real_death
+                        if isinstance(e, SmeltSafetyInterrupted) and not needs_session_recovery:
+                            self._unreleased_busy_streak = 0
+                            self._fast_fail_streak = None
+                            self.planner.release_skill_materials()
+                            self.log(f"[loop] 安全中断 {active_skill}: {e}")
+                            if self.observer is not None:
+                                self.observer.on_skill_end(
+                                    active_skill, "safety_preempted", self.state,
+                                    error_code="interrupted", error_msg=str(e), died_or_disconnected=False,
+                                )
+                            active_skill = None
+                            continue
+                        self.recent_failures.append(f"{active_skill.name}: {e}")
+                        self.log(f"[loop] 技能中断 {active_skill}: {e}")
                         spawn_unready = (
                             needs_session_recovery and not is_real_death
                             and recovery_err is not None and recovery_err.code == "not_ready"
