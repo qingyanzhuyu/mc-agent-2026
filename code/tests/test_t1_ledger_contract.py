@@ -193,6 +193,6 @@ class ReservationIntegrationTests(unittest.TestCase):
         world.queue("craft", craft)
         ex, state = world.session()
         loop = MainLoop(world, state, ex, planner, log=lambda *_: None,
-                        config=LoopConfig(mode="focus", max_steps=1, enable_monitor=False))
+                        config=LoopConfig(mode="focus", max_steps=1, enable_monitor=False, enable_roadside_scan=False))
         self.assertEqual(loop.run().stop_reason, "max_steps_reached")
         self.assertEqual(planner.reservations.entries, ())

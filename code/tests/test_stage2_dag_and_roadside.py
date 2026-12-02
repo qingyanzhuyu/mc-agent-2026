@@ -1,15 +1,20 @@
 """Stage 2 Wave 3: Multi-Goal Shared-Subgraph Marginal ROI & Roadside Incremental Scan tests (verified: offline)."""
 from __future__ import annotations
 
+import math
 import unittest
+from threading import Event
+from unittest.mock import patch
 
 from mcagent.client import FATAL, ApiError
 from mcagent.loop import CampaignPlanner, GoalSpec, LoopConfig, MainLoop, reset_world_memo
 from mcagent.loop.goals import GoalPlanStep, rank_actionable_goals
+from mcagent.loop.starter_skills import ScoutIsland
 from mcagent.runtime import State
 from mcagent.skills import Skill, base as skill_base
 from mcagent.skills.base import rec
-from mcagent.skills.testing import CountingExecutor
+from mcagent.skills.survey import SurveyIsland
+from mcagent.skills.testing import CountingExecutor, GridWorld, drive
 from mcagent.skills.world_memo import memo_for, reset_all_world_memos
 
 
@@ -38,6 +43,9 @@ class _OneTickSkill(Skill):
 
 class _MockRoadsideWorld:
     """支持可控 find_blocks / get_entities 响应与时钟推进的轻量世界替身。"""
+
+    pos = (10.5, 64.0, 10.5)
+    biome = ""
 
     def __init__(
         self,
@@ -74,7 +82,8 @@ class _MockRoadsideWorld:
             "food": 20,
             "is_day": True,
             "dimension": self.dimension,
-            "pos": [10.5, 64.0, 10.5],
+            "pos": list(self.pos),
+            "biome": self.biome,
         }
 
     def inventory(self):
@@ -87,7 +96,11 @@ class _MockRoadsideWorld:
         self.find_blocks_calls.append({"types": list(types or ()), "radius": radius, "limit": limit})
         if self.blocks_err is not None:
             raise self.blocks_err
-        return self.blocks_resp
+        rows = [
+            row for row in self.blocks_resp["blocks"]
+            if row["name"].removeprefix("minecraft:") in types and math.dist(row["pos"], self.pos) <= radius
+        ]
+        return {"blocks": sorted(rows, key=lambda row: math.dist(row["pos"], self.pos))[:limit]}
 
     def get_entities(self, radius=32, types=None):
         self.get_entities_calls.append({"radius": radius, "types": list(types or ())})
@@ -294,7 +307,6 @@ class RoadsideIncrementalScanTests(unittest.TestCase):
             enable_monitor=False,
             enable_roadside_scan=enable_roadside_scan,
             roadside_scan_interval_s=interval_s,
-            roadside_scan_radius=16,
         )
         ex = CountingExecutor(world, state)
         loop = MainLoop(world, state, ex, planner, config=cfg, clock=clock, log=lambda *_: None)
@@ -304,7 +316,7 @@ class RoadsideIncrementalScanTests(unittest.TestCase):
         clock = _FakeClock(1000.0)
         world = _MockRoadsideWorld(
             clock=clock,
-            blocks_resp={"blocks": [{"name": "hay_block", "pos": [14, 64, 12]}]},
+            blocks_resp={"blocks": [{"name": "iron_ore", "pos": [14, 64, 12]}]},
             entities_resp={"entities": [{"id": 1, "name": "wandering_trader", "pos": [12, 64, 11]}]},
         )
         loop, state, _ = self._make_loop(world, clock=clock, interval_s=30.0)
@@ -318,12 +330,12 @@ class RoadsideIncrementalScanTests(unittest.TestCase):
         # 满 30s：触发一次扫描并写入地标
         clock.advance(0.1)
         found = loop._maybe_roadside_scan()
-        self.assertEqual(set(found), {"village", "wandering_trader"})
+        self.assertEqual(set(found), {"wandering_trader"})
         self.assertEqual(len(world.find_blocks_calls), 1)
         self.assertEqual(len(world.get_entities_calls), 1)
-        self.assertEqual(world.find_blocks_calls[0]["radius"], 16)
+        self.assertEqual(world.find_blocks_calls[0]["radius"], 48)
         self.assertEqual(world.find_blocks_calls[0]["limit"], 64)
-        self.assertEqual(world.get_entities_calls[0]["radius"], 16)
+        self.assertEqual(world.get_entities_calls[0]["radius"], 48)
 
         # 再次立即调用（未过下一个 30s）：不触发
         clock.advance(25.0)
@@ -364,11 +376,13 @@ class RoadsideIncrementalScanTests(unittest.TestCase):
         )
         planner._strategy.landmark_cooldown_s = 60.0
 
-        # 技能执行时推进时钟 35s，确保第 1 个技能完成边界触发沿途扫描，第 2 拍 select 捕获 landmark_opportunity
+        # First dispatch must not wait for the panorama; the next planning beat consumes it.
         orig_step = _OneTickSkill.step
 
         def advancing_step(skill_self, ex, st):
             done = orig_step(skill_self, ex, st)
+            if loop._radar_pending is not None:
+                loop._radar_pending.result(timeout=2)
             if done:
                 clock.advance(35.0)
             return done
@@ -436,6 +450,139 @@ class RoadsideIncrementalScanTests(unittest.TestCase):
         clock.advance(15.0)
         with self.assertRaises(ApiError):
             loop3._maybe_roadside_scan()
+
+    def test_panorama_sees_distant_landmarks_despite_dense_ores_and_deduplicates_cells(self):
+        clock = _FakeClock()
+        world = _MockRoadsideWorld(clock=clock, blocks_resp={"blocks": [
+            *({"name": ("coal_ore", "iron_ore")[i % 2], "pos": [12 + i % 8, 64, 11 + i // 8]}
+              for i in range(80)),
+            {"name": "hay_block", "pos": [112, 64, 10]},
+            {"name": "terracotta", "pos": [-98, 64, 10]},
+            {"name": "dark_oak_log", "pos": [10, 68, 115]},
+        ]})
+        loop, state, _ = self._make_loop(world, clock=clock)
+        state.set_status({**world.status(), "on_ground": False})
+        loop._maybe_radar_scan(idle=True)
+        self.assertIsNone(loop._radar_pending)
+        state.set_status({**world.status(), "on_ground": True})
+        loop._maybe_radar_scan(idle=True)
+        loop._radar_pending.result(timeout=2)
+        loop._maybe_radar_scan(idle=True)
+        loop._maybe_roadside_scan(force=True)
+
+        radar, nearby = world.find_blocks_calls
+        self.assertEqual((radar["radius"], nearby["radius"]), (128, 48))
+        self.assertFalse(set(radar["types"]) & set(nearby["types"]))
+        memo = memo_for(state)
+        self.assertEqual(memo.landmarks("village"), [(112, 64, 10)])
+        self.assertEqual(memo.landmarks("badlands"), [(-98, 64, 10)])
+        self.assertEqual(memo.landmarks("dark_forest"), [(10, 68, 115)])
+        self.assertFalse(memo.has_landmark("pillager_outpost"))
+        self.assertNotIn("badlands", memo.biomes())
+        self.assertIn((13, 64, 11), {entry.pos for entry in memo.query("iron_ore")})
+
+        clock.advance(90)
+        state.set_status({**state.st, "pos": [28.5, 70, 28.5]})
+        loop._maybe_radar_scan(idle=True)
+        self.assertIsNone(loop._radar_pending)
+        self.assertEqual(len(world.find_blocks_calls), 2)
+
+        world.dimension = "the_nether"
+        state.set_status(world.status())
+        loop._maybe_radar_scan(idle=True)
+        loop._radar_pending.result(timeout=2)
+        loop._maybe_radar_scan(idle=True)
+        self.assertIn("nether_bricks", world.find_blocks_calls[2]["types"])
+        self.assertNotIn("terracotta", world.find_blocks_calls[2]["types"])
+
+    def test_multistep_travel_samples_biome_and_never_waits_for_radar(self):
+        clock = _FakeClock()
+        started, release = Event(), Event()
+
+        class World(_MockRoadsideWorld):
+            def find_blocks(self, **kwargs):
+                if kwargs["radius"] == 128 and self.pos[2] < 0:
+                    started.set()
+                    release.wait(timeout=2)
+                return super().find_blocks(**kwargs)
+
+        world = World(clock=clock)
+        loop, state, _ = self._make_loop(world, clock=clock)
+
+        def travel(skill, ex, state):
+            loop._radar_pending.result(timeout=2)  # Startup panorama complete at the initial position.
+            world.pos = (30.5, 64, 10.5)
+            state.set_status(world.status())
+            yield rec("move_to")
+            self.assertEqual(len(world.find_blocks_calls), 1)
+            world.pos, world.biome = (30.5, 64, -9.5), "taiga"
+            state.set_status(world.status())
+            yield rec("move_to")
+            self.assertTrue(started.wait(timeout=2))
+            self.assertFalse(loop._radar_pending.done())
+            self.assertIn("taiga", memo_for(state).biomes())
+            release.set()
+            loop._radar_pending.result(timeout=2)
+            yield rec("travel_continues")
+
+        try:
+            with patch.object(_OneTickSkill, "run", travel):
+                self.assertEqual(loop.run().stop_reason, "max_steps_reached")
+        finally:
+            release.set()
+        self.assertEqual([call["radius"] for call in world.find_blocks_calls], [128, 128])
+
+    def test_inflight_panorama_cannot_publish_into_another_dimension(self):
+        clock = _FakeClock()
+        started, release = Event(), Event()
+
+        class World(_MockRoadsideWorld):
+            def find_blocks(self, **kwargs):
+                if "hay_block" in kwargs["types"]:
+                    started.set()
+                    release.wait(timeout=2)
+                    return {"blocks": [{"name": "hay_block", "pos": [112, 64, 10]}]}
+                return super().find_blocks(**kwargs)
+
+        world = World(clock=clock)
+        loop, state, _ = self._make_loop(world, clock=clock)
+        loop._maybe_radar_scan()
+        try:
+            self.assertTrue(started.wait(timeout=2))
+            pending = loop._radar_pending
+            world.dimension = "the_nether"
+            state.set_status(world.status())
+            loop._maybe_radar_scan()
+            self.assertIs(loop._radar_pending, pending)
+        finally:
+            release.set()
+        pending.result(timeout=2)
+        loop._maybe_radar_scan()
+        loop._radar_pending.result(timeout=2)
+        loop._maybe_radar_scan()
+        self.assertFalse(memo_for(state).has_landmark("village", dimension="overworld"))
+        self.assertFalse(memo_for(state).has_landmark("village", dimension="the_nether"))
+        self.assertIn("nether_bricks", world.find_blocks_calls[0]["types"])
+
+    def test_explorers_choose_safe_radar_heading_over_default_east(self):
+        class Land(GridWorld):
+            def find_blocks(self, types=None, radius=16, limit=64):
+                if types is None:
+                    return {"blocks": {}}
+                return {"blocks": [
+                    {"name": name, "pos": list(pos)} for pos, name in self.blocks.items() if name in types
+                ][:limit]}
+
+        for skill in (ScoutIsland(radius=24), SurveyIsland(sectors=1, radius=24)):
+            with self.subTest(skill=skill.name):
+                reset_world_memo()
+                world = Land(blocks={(x, 63, 0): "grass_block" for x in (0, -24, 24)},
+                             items={"oak_log": 1, "stone_pickaxe": 1})
+                ex, state = world.session()
+                memo_for(state).record_landmark("village", (-100, 64, 0), meta={"radar": True})
+                steps = drive(skill, ex, state)
+                first_move = next(row for row in steps if row and row["op"] == "move_to")
+                self.assertEqual(first_move["pos"], [-23.5, 64, 0.5])
 
 
 if __name__ == "__main__":

@@ -327,11 +327,9 @@ class RoadsideOreLedgerTests(unittest.TestCase):
         reset_all_world_memos()
         skill_base._COOLDOWN.clear()
 
-    def test_roadside_scan_records_exposed_ores_in_single_find_blocks_call(self) -> None:
+    def test_near_scan_records_exposed_ores_without_consuming_radar_slots(self) -> None:
         overworld_blocks = _roadside_structure_blocks("overworld")
-        self.assertIn("iron_ore", overworld_blocks)
-        self.assertIn("diamond_ore", overworld_blocks)
-        self.assertIn("gold_ore", overworld_blocks)
+        self.assertTrue({"iron_ore", "diamond_ore", "gold_ore"}.isdisjoint(overworld_blocks))
         self.assertNotIn("glow_berries", overworld_blocks)
 
         calls: list[dict] = []
@@ -341,10 +339,12 @@ class RoadsideOreLedgerTests(unittest.TestCase):
                 calls.append({"types": list(types or ()), "radius": radius, "limit": limit})
                 return {
                     "blocks": [
-                        {"name": "hay_block", "pos": [15, 64, 10]},
-                        {"name": "iron_ore", "pos": [12, 62, 4]},
-                        {"name": "diamond_ore", "pos": [18, -58, 6]},
-                        *([{"name": "nether_portal", "pos": [5, 64, 0]}] if "nether_portal" in types else []),
+                        row for row in (
+                            {"name": "hay_block", "pos": [15, 64, 10]},
+                            {"name": "iron_ore", "pos": [12, 62, 4]},
+                            {"name": "diamond_ore", "pos": [18, 34, 6]},
+                            {"name": "nether_portal", "pos": [5, 64, 0]},
+                        ) if row["name"] in types
                     ]
                 }
 
@@ -356,12 +356,14 @@ class RoadsideOreLedgerTests(unittest.TestCase):
         cfg = LoopConfig(enable_monitor=False, enable_roadside_scan=True, roadside_scan_interval_s=0.0)
         loop = MainLoop(w, state, ex, planner, config=cfg, log=lambda *_: None)
 
-        found = loop._maybe_roadside_scan(force=True)
-        # 仅 1 次 find_blocks 请求，地标返回不受矿石污染，且铁矿/钻石矿均已自动写入台账
-        self.assertEqual(len(calls), 1)
-        self.assertEqual(found, ["village"])
+        loop._maybe_roadside_scan(force=True)
+        loop._maybe_radar_scan(idle=True)
+        loop._radar_pending.result(timeout=2)
+        loop._maybe_radar_scan(idle=True)
+        self.assertEqual([call["radius"] for call in calls], [48, 128])
+        self.assertTrue(memo_for(state).has_landmark("village"))
         self.assertIn((12, 62, 4), [e.pos for e in memo_for(state).query("iron_ore", dimension="overworld")])
-        self.assertIn((18, -58, 6), [e.pos for e in memo_for(state).query("diamond_ore", dimension="overworld")])
+        self.assertIn((18, 34, 6), [e.pos for e in memo_for(state).query("diamond_ore", dimension="overworld")])
         self.assertEqual(BuildAndEnterPortal.blocked(state), "")
 
 

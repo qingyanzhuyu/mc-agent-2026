@@ -11,9 +11,13 @@ from __future__ import annotations
 import math
 import time
 from collections import deque
+from concurrent.futures import Future
 from dataclasses import dataclass
+from functools import cache
+from threading import Thread
 from typing import Callable, Optional
 
+from ..cardhit import card_hit
 from ..client import FATAL, ApiError, Client
 from ..runtime import (
     EnvBlocked, Executor, Fatal, Replan, Safety, SafetyMonitor, State,
@@ -29,7 +33,9 @@ from ..skills.items import bare, is_safe_solid_floor
 from ..skills.mine_return import observe_mine_exit_recovery
 from ..skills.ore_ledger import ores_for_dimension, record_ore_observations
 from ..skills.shelter_work import clear_shelter_mining_safety_pause
-from ..skills.world_memo import SIGN_BLOCKS, STRUCTURE_FINGERPRINTS, entity_landmark_tags, memo_for, structure_tags_for
+from ..skills.world_memo import (
+    BIOME_BLOCK_FINGERPRINTS, SIGN_BLOCKS, STRUCTURE_FINGERPRINTS, entity_landmark_tags, memo_for,
+)
 from .auditor import SoakObserver
 from .goals import GOAL_MAP, GoalSpec, is_goal_achieved, normalize_goal_ids
 from .policy import CampaignPlanner, PlanDecision
@@ -63,6 +69,7 @@ class LoopConfig:
     roadside_scan_radius: int = 48
     roadside_scan_limit: int = 64
     roadside_scan_move_dist: float = 8.0
+    radar_scan_radius: int = 128
     enable_mob_relog: bool = True
 
 
@@ -75,6 +82,7 @@ _RELOG_CHUNK_BACKOFF_S = 180.0
 _SPAWN_STALL_CONNECT_AFTER_S = 20.0
 _SPAWN_STALL_DEADLINE_S = 35.0
 _CHUNK_LOADING_CODES = frozenset({"not_loaded", "not_ready", "not_connected"})
+_RADAR_CELL_SIZE = 32
 
 
 @dataclass
@@ -129,7 +137,9 @@ _NON_BLOCK_ROADSIDE_NAMES: dict[str, str] = {
 }
 
 
-def _roadside_structure_blocks(dimension: str) -> list[str]:
+@cache
+def _roadside_structure_blocks(dimension: str) -> dict[str, tuple[str, ...]]:
+    """Radar request types and the tags each block can support in this dimension."""
     dim = bare(dimension).strip().lower() or "overworld"
     if "nether" in dim:
         bucket = "the_nether"
@@ -137,19 +147,23 @@ def _roadside_structure_blocks(dimension: str) -> list[str]:
         bucket = "the_end"
     else:
         bucket = "overworld"
-    blocks = ["nether_portal"] if bucket == "overworld" else []
-    seen = set(blocks)
-    for tag in _ROADSIDE_DIM_STRUCTURES.get(bucket, ()):
-        for bname in STRUCTURE_FINGERPRINTS.get(tag, ()):
-            eff = _NON_BLOCK_ROADSIDE_NAMES.get(bname, bname)
-            if eff and eff not in seen:
-                seen.add(eff)
-                blocks.append(eff)
-    for bname in ores_for_dimension(dim):
-        if bname and bname not in seen:
-            seen.add(bname)
-            blocks.append(bname)
-    return blocks
+    tags = _ROADSIDE_DIM_STRUCTURES[bucket]
+    fingerprints = {tag: STRUCTURE_FINGERPRINTS[tag] for tag in tags}
+    blocks: dict[str, list[str]] = {}
+    if bucket == "overworld":
+        blocks["nether_portal"] = []
+        fingerprints.update(BIOME_BLOCK_FINGERPRINTS)
+        fingerprints["pillager_outpost"] += ("white_wall_banner",)
+        fingerprints["cold_biome"] = tuple(name for name in STRUCTURE_FINGERPRINTS["cold_biome"] if name != "end_stone")
+        fingerprints["trial_vault_ominous"] = STRUCTURE_FINGERPRINTS["trial_vault_ominous"]
+    ores = set(ores_for_dimension(dim))
+    for tag, names in fingerprints.items():
+        for name in names:
+            if name in ores or (tag == "pillager_outpost" and name == "dark_oak_log"):
+                continue  # A forest is not evidence of an outpost; ores have a separate request.
+            block = _NON_BLOCK_ROADSIDE_NAMES.get(name, name)
+            blocks.setdefault(block, []).append(tag)
+    return {block: tuple(kinds) for block, kinds in blocks.items()}
 
 
 @dataclass
@@ -214,6 +228,13 @@ class MainLoop:
         self._last_roadside_scan_dim: Optional[str] = (
             str(self.state.st.get("dimension") or "overworld") if self.state.st else None
         )
+        self._radar_pending: Future | None = None
+        self._radar_scanned: set[tuple[str, int, int]] = set()
+        self._radar_scope: tuple[str, int, int] | None = None
+        self._radar_pos: tuple[float, float, float] | None = None
+        self._radar_dist = 0.0
+        self._radar_needs_panorama = True
+        self._radar_retry: tuple[tuple[str, int, int], float] | None = None
         self._unreleased_busy_streak: int = 0
         self._relog_after = -math.inf
         self._relog_chunk_after: dict[tuple[str, int, int], float] = {}
@@ -514,8 +535,99 @@ class MainLoop:
             return None
         return None
 
+    def _maybe_radar_scan(self, *, idle: bool = False) -> None:
+        """Asynchronous, single-flight panorama; never wait for it on the action/safety path."""
+        if not self.config.enable_roadside_scan:
+            return
+        find_blocks = getattr(self.client, "find_blocks", None)
+        if not callable(find_blocks):
+            return
+        st = self.state.st
+        scope = self.state.world_scope()
+        dim = bare(st.get("dimension") or "overworld").strip().lower()
+        if dim != scope[0] or not st.get("ready") or self._is_dead_now():
+            return
+        pos = self._pos_tuple(st)
+        if pos is None:
+            return
+
+        if scope != self._radar_scope:
+            self._radar_scope = scope
+            self._radar_pos = None
+            self._radar_dist = 0.0
+            self._radar_needs_panorama = True
+        prev, self._radar_pos = self._radar_pos, pos
+        displacement = math.hypot(pos[0] - prev[0], pos[2] - prev[2]) if prev is not None else 0.0
+        self._radar_dist += displacement
+        moved = self._radar_dist >= _RADAR_CELL_SIZE
+        memo = memo_for(self.state)
+
+        if (pending := self._radar_pending) is not None and pending.done():
+            self._radar_pending = None
+            observed_scope, origin, cell, tags, payload = pending.result()
+            if observed_scope == scope and payload is not None:
+                self._radar_scanned.add(cell)
+                discoveries: set[str] = set()
+                memo.ingest_find_blocks(payload, dimension=dim, origin=origin, radar_tags=tags, discoveries=discoveries)
+                if discoveries:
+                    card_hit("C-259", "雷达登记新结构或群系指纹")
+                    self.log(f"[loop] 远距雷达发现新地标: {', '.join(sorted(discoveries))}")
+
+        if self.state.safety_intent or self.state.active_escape_intent:
+            return
+        if st.get("on_ground") is False and not (moved and st.get("in_water")):
+            return
+        gx, gz = memo.mark_grid_visited(pos, dimension=dim)
+        cell = (dim, gx, gz)
+        panorama = self._radar_needs_panorama
+        if cell in self._radar_scanned:
+            self._radar_needs_panorama = False
+            return
+        if self._radar_pending is not None or not (panorama or moved or (idle and displacement == 0)):
+            return
+        now = self._clock()
+        if self._radar_retry is not None and self._radar_retry[0] == cell and now < self._radar_retry[1]:
+            return
+
+        self._radar_needs_panorama = False
+        self._radar_dist = 0.0
+        self._radar_retry = (cell, now + max(1.0, self.config.roadside_scan_interval_s))
+        radius = max(1, min(128, int(self.config.radar_scan_radius)))
+        limit = max(1, int(self.config.roadside_scan_limit))
+        tags = _roadside_structure_blocks(dim)
+        future = self._radar_pending = Future()
+
+        def scan() -> None:
+            try:
+                result = None
+                if self.state.world_scope() == scope:
+                    result = self._read_roadside_blocks(find_blocks, list(tags), radius, limit)
+                future.set_result((scope, pos, cell, tags, result))
+            except Exception as exc:
+                future.set_exception(exc)
+
+        if moved:
+            self._record_current_biome()
+            card_hit("C-259", "行进累计32格补扫并登记脚下群系")
+        else:
+            card_hit("C-259", "落地或静止空档启动全景雷达")
+        Thread(target=scan, name="world-radar", daemon=True).start()
+
+    @staticmethod
+    def _read_roadside_blocks(find_blocks, types: list[str], radius: int, limit: int) -> dict | None:
+        try:
+            response = find_blocks(types=types, radius=radius, limit=limit)
+        except ApiError as e:
+            if e.kind == FATAL:
+                raise
+            return None
+        if not isinstance(response, dict):
+            return None
+        payload = response.get("result", response) if "blocks" not in response else response
+        return payload if isinstance(payload, dict) and isinstance(payload.get("blocks"), (list, dict)) else None
+
     def _maybe_roadside_scan(self, force: bool = False) -> list[str]:
-        """技能完成边界的沿途增量扫描：满足时间间隔或位移>=8格/切维度时探测附近结构指纹与高价值机会实体。"""
+        """Retain the existing near-field cadence for ores, signs and opportunity entities."""
         if not self.config.enable_roadside_scan:
             return []
         if not self.state.ready or self._is_dead_now():
@@ -556,58 +668,19 @@ class MainLoop:
 
         find_blocks = getattr(self.client, "find_blocks", None)
         if callable(find_blocks):
-            block_types = _roadside_structure_blocks(dim)
+            if ores := ores_for_dimension(dim):
+                card_hit("C-259", "独立近距扫描裸露矿石")
+                payload = self._read_roadside_blocks(find_blocks, list(ores), radius, limit)
+                if payload is not None:
+                    rows = payload["blocks"]
+                    if isinstance(rows, dict):
+                        rows = [{"name": name, "pos": info.get("nearest", info.get("pos")), "dist": info.get("dist")}
+                                for name, info in rows.items() if isinstance(info, dict)]
+                    record_ore_observations(self.state, rows, dimension=dim, origin=cur_pos)
             if self.state.count("glow_ink_sac") >= 1:
-                block_types.extend(SIGN_BLOCKS)
-            if block_types:
-                resp = None
-                try:
-                    resp = find_blocks(types=block_types, radius=radius, limit=limit)
-                except ApiError as e:
-                    if e.kind == FATAL:
-                        raise
-                except Exception:
-                    resp = None
-                if isinstance(resp, dict):
-                    payload = (
-                        resp.get("result")
-                        if "blocks" not in resp and isinstance(resp.get("result"), dict)
-                        else resp
-                    )
-                    blocks = payload.get("blocks")
-                    rows: list[tuple[object, object]] = []
-                    if isinstance(blocks, list):
-                        for item in blocks:
-                            if isinstance(item, dict):
-                                rows.append((item.get("name"), item.get("pos")))
-                    elif isinstance(blocks, dict):
-                        for bname, info in blocks.items():
-                            if isinstance(info, dict):
-                                rows.append((
-                                    bname,
-                                    info.get("nearest") if info.get("nearest") is not None else info.get("pos"),
-                                ))
-                    for raw_name, raw_pos in rows:
-                        bname = bare(raw_name).strip().lower() if raw_name else ""
-                        if not bname or raw_pos is None:
-                            continue
-                        for tag in structure_tags_for((bname,)):
-                            try:
-                                if memo.record_landmark(
-                                    tag, raw_pos, dimension=dim,
-                                    meta={"block": bname, "source": "roadside_scan"},
-                                ):
-                                    newly_recorded.append(tag)
-                            except Exception:
-                                continue
+                payload = self._read_roadside_blocks(find_blocks, list(SIGN_BLOCKS), radius, limit)
+                if payload is not None:
                     memo.ingest_find_blocks(payload, dimension=dim, origin=cur_pos)
-                    ore_rows = [
-                        {"name": raw_name, "pos": raw_pos}
-                        for raw_name, raw_pos in rows
-                        if raw_name and raw_pos is not None
-                    ]
-                    if ore_rows:
-                        record_ore_observations(self.state, ore_rows, dimension=dim, origin=cur_pos)
 
         get_entities = getattr(self.client, "get_entities", None)
         if callable(get_entities):
@@ -1358,6 +1431,8 @@ class MainLoop:
                 elif self._maybe_relog_clear_hostiles():
                     refresh_after_relog = True
                     continue
+                # Startup, a new dimension and movement can all make a panorama due before planning.
+                self._maybe_radar_scan()
                 if decision is None:
                     decision = self.planner.select(self.state, list(self.recent_failures))
                 if decision.skill is None:
@@ -1451,6 +1526,7 @@ class MainLoop:
 
                     if decision.skill is None:
                         observe_mine_exit_recovery(self.executor, self.state)
+                        self._maybe_radar_scan(idle=True)
                         if self.config.idle_sleep_s > 0:
                             self._do_sleep(self.config.idle_sleep_s)
                         if self.observer is not None:
@@ -1522,6 +1598,7 @@ class MainLoop:
                         if relog_flee:
                             escape_step_hp = self.state.hp
                         done = active_skill.step(self.executor, self.state)
+                        self._maybe_radar_scan(idle=True)
                         if done:
                             skill_done = True
                             break

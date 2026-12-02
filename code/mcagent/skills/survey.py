@@ -5,6 +5,7 @@ import math
 from collections.abc import Mapping, Sequence
 from typing import Any, Generator, Optional
 
+from ..cardhit import card_hit
 from ..client import ApiError
 from ..runtime import EnvBlocked, Replan
 from .base import Param, Skill, rec
@@ -261,12 +262,16 @@ def _pick_sector_waypoint(
     ex: Any, state: Any, origin: tuple[float, float, float], dim: str,
     sector_idx: int, total_sectors: int, radius: int,
     *, ring_radius: Optional[int] = None, anchor: Optional[tuple[float, float, float]] = None,
+    direction: Optional[tuple[float, float]] = None,
 ) -> Optional[list[float]]:
     """沿扇区或环形目标射线探测经方块验证的干燥安全落脚路点，并避开虚空/熔岩海与悬崖边缘。"""
-    theta = 2.0 * math.pi * (sector_idx % total_sectors) / total_sectors
-    ux, uz = math.cos(theta), math.sin(theta)
+    if direction is not None:
+        ux, uz = direction
+    else:
+        theta = 2.0 * math.pi * (sector_idx % total_sectors) / total_sectors
+        ux, uz = math.cos(theta), math.sin(theta)
     ox, oy, oz = origin
-    if ring_radius is not None:
+    if ring_radius is not None and direction is None:
         ax, _, az = anchor if anchor is not None else origin
         vx, vz = (ax + ring_radius * ux) - ox, (az + ring_radius * uz) - oz
         if (vlen := math.hypot(vx, vz)) >= 4.0:
@@ -363,6 +368,7 @@ def _has_active_threat(state: Any, st: Mapping[str, Any]) -> bool:
 def survey_sector(
     ex: Any, state: Any, *, sector_idx: int = 0, total_sectors: int = 4, radius: int = 48,
     ring_radius: Optional[int] = None, anchor: Optional[tuple[float, float, float]] = None,
+    prefer_radar: bool = False,
 ) -> Generator[dict, None, dict]:
     """L2 扇区体检原语：高频扫方块/实体、登记网格/群系/地标、避险推进并复扫。"""
     if isinstance(total_sectors, bool) or int(total_sectors) < 1: raise ValueError(f"total_sectors 必须 >= 1；收到 {total_sectors!r}")
@@ -371,7 +377,19 @@ def survey_sector(
     st, dim = _require_ready_dim(ex, state)
     memo, scan_r = memo_for(state), 64 if eff_r >= 48 else eff_r
     cur_biome, discovered_tags, total_ingested = _sample_site(ex, state, memo, st, dim, sector_idx, scan_r)
-    wp = _pick_sector_waypoint(ex, state, feet_pos(st), dim, sector_idx, total_sectors, eff_r, ring_radius=ring_radius, anchor=anchor)
+    origin = feet_pos(st)
+    wp = None
+    if prefer_radar and not _has_active_threat(state, st):
+        hint = memo.query_unvisited_radar_direction(origin, dimension=dim)
+        if hint is not None:
+            dx = hint.pos[0] + 0.5 - origin[0]
+            dz = hint.pos[2] + 0.5 - origin[2]
+            hop_radius = max(1, min(eff_r, round(math.hypot(dx, dz))))
+            wp = _pick_sector_waypoint(ex, state, origin, dim, sector_idx, total_sectors, hop_radius, direction=hint.direction)
+            if wp is not None:
+                card_hit("C-259", "SurveyIsland 选中雷达方向的安全落点")
+    if wp is None:
+        wp = _pick_sector_waypoint(ex, state, origin, dim, sector_idx, total_sectors, eff_r, ring_radius=ring_radius, anchor=anchor)
     moved = (yield from _move_step(ex, wp, sector=sector_idx)) if wp is not None else False
     if moved:
         st2 = state.refresh_status(ex.client, max_age_s=0)
@@ -427,8 +445,11 @@ class SurveyIsland(Skill):
         anchor = (float(spawn[0]), float(spawn[1]), float(spawn[2])) if spawn is not None else feet_pos(st)
         missing = [i for i in range(sectors) if i not in memo.done_sectors(dimension=dim)]
         if missing:
-            for idx in missing:
-                res = yield from survey_sector(ex, state, sector_idx=idx, total_sectors=sectors, radius=radius, ring_radius=radius, anchor=anchor)
+            for offset, idx in enumerate(missing):
+                res = yield from survey_sector(
+                    ex, state, sector_idx=idx, total_sectors=sectors, radius=radius,
+                    ring_radius=radius, anchor=anchor, prefer_radar=offset == 0,
+                )
                 if isinstance(res, Mapping) and res.get("aborted_threat"):
                     raise Replan("扇区体检期间出现近身威胁或安全意图，立即让位脱险")
             if memo.get_spiral_cursor(dimension=dim)["ring"] == 0 and all(i in memo.done_sectors(dimension=dim) for i in range(sectors)):
@@ -440,7 +461,10 @@ class SurveyIsland(Skill):
                 # 首次获得移动或地标进展前只预览，失败整批不会空耗扇区或环数。
                 if offset and not any_progress:
                     cur = memo.get_spiral_cursor(dimension=dim, sectors_ahead=offset)
-                res = yield from survey_sector(ex, state, sector_idx=cur["sector"], total_sectors=8, radius=radius, ring_radius=cur["radius"], anchor=anchor)
+                res = yield from survey_sector(
+                    ex, state, sector_idx=cur["sector"], total_sectors=8, radius=radius,
+                    ring_radius=cur["radius"], anchor=anchor, prefer_radar=offset == 0,
+                )
                 if isinstance(res, Mapping) and res.get("aborted_threat"):
                     raise Replan("扇区体检期间出现近身威胁或安全意图，立即让位脱险")
                 if not any_progress:

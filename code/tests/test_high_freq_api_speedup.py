@@ -278,7 +278,7 @@ class HighFreqRuntimeAndRoadsideTests(unittest.TestCase):
                 self.ent_calls: list[dict] = []
             def find_blocks(self, types=None, radius=16, limit=20):
                 self.find_calls.append({"types": types, "radius": radius, "limit": limit})
-                return {"blocks": [{"name": "hay_block", "pos": [20, 64, 0]}]}
+                return {"blocks": [{"name": "iron_ore", "pos": [20, 64, 0]}]}
             def get_entities(self, radius=32, types=None):
                 self.ent_calls.append({"radius": radius, "types": types})
                 return {"entities": [{"id": 1, "name": "wandering_trader", "pos": [18, 64, 0]}]}
@@ -321,12 +321,12 @@ class HighFreqRuntimeAndRoadsideTests(unittest.TestCase):
         # 仅过 2s 但位移 >= 8 格：立即触发，且默认 radius=48, limit=64
         state.st["pos"] = [9.0, 64.0, 0.5]
         found = loop._maybe_roadside_scan()
-        self.assertEqual(set(found), {"village", "wandering_trader"})
+        self.assertEqual(set(found), {"wandering_trader"})
         self.assertEqual(len(world.find_calls), 1)
         self.assertEqual(world.find_calls[0]["radius"], 48)
         self.assertEqual(world.find_calls[0]["limit"], 64)
         self.assertEqual(world.ent_calls[0]["radius"], 48)
-        self.assertTrue(memo_for(state).has_landmark("village"))
+        self.assertIn((20, 64, 0), {entry.pos for entry in memo_for(state).query("iron_ore")})
 
         # 位移归零后未满 5s 不重复触发；满 5s 后正常时间触发
         clock.t += 4.9

@@ -23,6 +23,26 @@ from mcagent.skills.world_memo import (
 )
 
 
+class RadarDirectionTests(unittest.TestCase):
+    def test_ignores_non_radar_and_other_dimensions_then_expires_visited_hints(self):
+        memo = WorldResourceMemo()
+        origin = (0.5, 64, 0.5)
+        memo.record_landmark("village", (12, 64, 0))  # Not a radar observation.
+        memo.record_landmark("village", (40, 64, 0), dimension="the_nether", meta={"radar": True})
+        memo.record_landmark("badlands", (80, 64, 0), meta={"radar": True})
+        memo.record_landmark("bee_nest", (0, 64, -100), meta={"radar": True})
+
+        target = memo.query_unvisited_radar_direction(origin, dimension="overworld")
+        self.assertEqual((target.kind, target.pos), ("badlands", (80, 64, 0)))
+        self.assertEqual(target.direction, (1, 0))
+        memo.record_biome("wooded_badlands", pos=(40, 64, 10))
+        target = memo.query_unvisited_radar_direction(origin, dimension="overworld")
+        self.assertEqual(target.kind, "bee_nest")
+        self.assertEqual(target.direction, (0, -1))
+        memo.mark_grid_visited((0, 64, -101))
+        self.assertIsNone(memo.query_unvisited_radar_direction(origin, dimension="overworld"))
+
+
 class WorldMemoModuleContractTests(unittest.TestCase):
     def setUp(self):
         reset_all_world_memos()

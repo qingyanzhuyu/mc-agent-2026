@@ -94,6 +94,19 @@ BIOME_BLOCK_FINGERPRINTS: dict[str, tuple[str, ...]] = {
     "badlands": ("terracotta", "red_sand"),
     "jungle": ("jungle_log", "bamboo", "cocoa"),
     "warm_ocean_ruins": ("magma_block", "suspicious_sand"),
+    "desert": ("cactus", "chiseled_sandstone"),
+    "taiga": ("spruce_log", "podzol", "sweet_berry_bush"),
+    "cherry_grove": ("cherry_log",),
+    "sunflower_plains": ("sunflower",),
+    "snowy_plains": ("snow_block",),
+    "ice_spikes": ("packed_ice", "blue_ice"),
+    "dark_forest": ("dark_oak_log",),
+    "birch_forest": ("birch_log",),
+}
+_RADAR_EXPLORATION_TAGS = frozenset(BIOME_BLOCK_FINGERPRINTS) | {
+    "village", "ruined_portal", "pillager_outpost", "bee_nest", "stronghold",
+    "trial_chambers", "nether_fortress", "bastion_remnant", "end_city",
+    "lush_caves", "pale_garden", "meadow", "swamp", "mangrove_swamp", "cold_biome",
 }
 ENTITY_LANDMARK_TAGS: dict[str, tuple[str, ...]] = {
     "villager": ("village",),
@@ -358,6 +371,13 @@ def _biome_tag_matches(alt: str, candidate: str) -> bool:
     if not c or not a:
         return False
     return c == a or c.startswith(f"{a}_") or c.endswith(f"_{a}") or f"_{a}_" in c
+
+
+@dataclass(frozen=True, slots=True)
+class RadarDirection:
+    kind: str
+    pos: Cell
+    direction: tuple[float, float]  # Unit vector (x, z) toward the observed block center.
 
 
 @dataclass
@@ -781,6 +801,39 @@ class WorldResourceMemo:
                     for cell, _ in items
                 ]
             return [tuple(cell) for cell, _ in self._landmarks.get((dim, k), ())]
+
+    def query_unvisited_radar_direction(self, origin: Any, *, dimension: str = "overworld") -> Optional[RadarDirection]:
+        """Nearest unvisited radar hint in this dimension, never a confirmed biome or route."""
+        ox, oz = _extract_xz(origin)
+        dim = _norm_dim(dimension)
+        origin_grid = (math.floor(ox) // 32, math.floor(oz) // 32)
+        best = None
+        best_sq = math.inf
+        with self._lock:
+            visited = self._visited_grid.get(dim, ())
+            biomes = self.visited_biomes.get(dim, ())
+            for (d, kind), anchors in self._landmarks.items():
+                if d != dim or kind not in _RADAR_EXPLORATION_TAGS:
+                    continue
+                if any(_biome_tag_matches(kind, biome) for biome in biomes):
+                    continue
+                for cell, meta in anchors:
+                    if not meta.get("radar"):
+                        continue
+                    grid = (cell[0] // 32, cell[2] // 32)
+                    if grid == origin_grid or grid in visited:
+                        continue
+                    dx, dz = cell[0] + 0.5 - ox, cell[2] + 0.5 - oz
+                    dist_sq = dx * dx + dz * dz
+                    # Exclude stale directions left behind by long-distance travel.
+                    if 0 < dist_sq <= 128 * 128 and dist_sq < best_sq:
+                        best_sq = dist_sq
+                        best = kind, cell, dx, dz
+        if best is None:
+            return None
+        kind, cell, dx, dz = best
+        distance = math.sqrt(best_sq)
+        return RadarDirection(kind, cell, (dx / distance, dz / distance))
 
     def record_active_portal(self, pos: Any, *, dimension: str = "overworld") -> None:
         """记录已激活传送门坐标，同维度 2.0 格内去重。"""
@@ -1459,7 +1512,10 @@ class WorldResourceMemo:
                 return (False, "no_valuable_items")
             return (True, "eligible")
 
-    def ingest_find_blocks(self, response: Any, *, dimension: str = "overworld", origin: Any = None, category: Optional[str] = None) -> int:
+    def ingest_find_blocks(
+        self, response: Any, *, dimension: str = "overworld", origin: Any = None, category: Optional[str] = None,
+        radar_tags: Optional[Mapping[str, tuple[str, ...]]] = None, discoveries: Optional[set[str]] = None,
+    ) -> int:
         """吸收 `find_blocks` 明细或摘要响应；同时记录资源分类与结构指纹标签。"""
         if not isinstance(response, Mapping):
             return 0
@@ -1483,6 +1539,8 @@ class WorldResourceMemo:
                     continue
                 if not bname:
                     continue
+                if radar_tags is not None and bname not in radar_tags:
+                    continue
                 if bname == "nether_portal":
                     self.record_active_portal(cell, dimension=dim)
                     ingested += 1
@@ -1490,7 +1548,7 @@ class WorldResourceMemo:
                 dist_val = _finite_float(raw_dist)
                 if dist_val is None and origin is not None:
                     dist_val = _origin_dist(origin, cell)
-                tags = list(structure_tags_for((bname,)))
+                tags = radar_tags[bname] if radar_tags is not None else tuple(structure_tags_for((bname,)))
                 ptag = tags[0] if tags else None
                 targets = ([(category, ptag if category == "structure" else None)] if category is not None
                            else ([(c, ptag)] if (c := classify_block(bname)) is not None else []) + [("structure", t) for t in tags])
@@ -1500,7 +1558,11 @@ class WorldResourceMemo:
                         if cat == "station":
                             self._record_station_locked(bname, cell, dim)
                         elif cat == "structure" and tag:
-                            self._record_landmark_locked(tag, cell, dim, {"block": bname})
+                            meta = {"block": bname}
+                            if radar_tags is not None:
+                                meta["radar"] = True
+                            if self._record_landmark_locked(tag, cell, dim, meta) and discoveries is not None:
+                                discoveries.add(tag)
                 if targets:
                     self._entries.pop((dim, _FALLBACK_CAT, cell), None)
                     ingested += 1

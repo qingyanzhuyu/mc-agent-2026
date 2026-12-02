@@ -1937,6 +1937,17 @@ class ScoutIsland(Skill):
             _suspend_unchanged_exit(no_land=not skipped_cooled_anchor)
             raise Replan("周边未找到可安全落脚的新陆地方块（防虚空不盲走）")
 
+        radar = None
+        if (target_wood is None and not underground and not st.get("in_water")
+                and not state.safety_intent and not state.active_escape_intent):
+            radar = memo.query_unvisited_radar_direction(cur, dimension=dim)
+
+        def radar_progress(pos) -> float:
+            tx, _, tz = radar.pos
+            before = (tx + 0.5 - cur[0]) ** 2 + (tz + 0.5 - cur[2]) ** 2
+            after = (tx - pos[0]) ** 2 + (tz - pos[2]) ** 2
+            return max(0.0, before - after)
+
         # 落水时先找最近的干燥落脚点；在陆地上优先低惩罚组，缺木时同组优先靠近已知远木，否则优先沿螺旋外推方向探索未访问 32x32 网格。
         cands.sort(
             key=(lambda x: (-x[2], x[1]))
@@ -1944,6 +1955,10 @@ class ScoutIsland(Skill):
             else (lambda x: (x[3], x[0], x[1], x[4] if target_wood is not None else x[5], x[2]))
         )
         climb_cands.sort(key=lambda x: (x[0], x[1], x[2]))
+        if radar is not None:
+            # Stable sort: keep the existing ordering for candidates not approaching the hint.
+            cands.sort(key=lambda x: -radar_progress(x[-1]))
+            climb_cands.sort(key=lambda x: -radar_progress(x[-1]))
         cooled = memo.scout_stalled_headings(cur, dimension=dim)
 
         def _is_cooled(dest) -> bool:
@@ -1991,6 +2006,8 @@ class ScoutIsland(Skill):
                 raise
             attempts += 1
             before_c = list(cur)
+            if radar is not None and attempts == 1 and radar_progress(chosen) > 0:
+                card_hit("C-259", "ScoutIsland 选中雷达方向的安全落点")
             try:
                 moved = _bounded_move_to(ex, dest)
             except Replan as e:

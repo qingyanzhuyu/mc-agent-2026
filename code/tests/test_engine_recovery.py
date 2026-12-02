@@ -69,7 +69,7 @@ class TestSpawnRecovery(unittest.TestCase):
             with self.subTest(false_ready_flag=false_ready_flag):
                 client = EdgeCaseMockClient(items={"oak_log": 3})
                 h = LoopHarness(client, enable_monitor=True, respawn_poll_s=1, respawn_timeout_s=90,
-                                outage_limit_s=120)
+                                outage_limit_s=120, enable_roadside_scan=False)
                 status = client.status()
                 inv = client.inventory()
                 start = h.clock()

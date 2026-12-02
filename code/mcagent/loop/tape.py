@@ -172,6 +172,8 @@ class TapeClient(Client):
 
     def _thread_role(self) -> str:
         tname = threading.current_thread().name
+        if tname == "world-radar":
+            return "radar"
         return "monitor" if "safety-monitor" in tname else "main"
 
     def call(self, path: str, body: Any = None, method: str = "POST", timeout: float = 30) -> dict:
