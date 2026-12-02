@@ -31,7 +31,10 @@ from .items import (
     AIR, NAV_FAIL_CODES, PASSABLE_COVER, PICKAXE_ORDER, PLACEABLE_BLOCKS, STONE_OR_BETTER_PICKS,
     bare, best_pickaxe, block_name,
 )
-from .mine_return import record_mine_trail, recorded_mine_waypoints
+from .mine_return import (
+    has_open_mine_ceiling, iron_reentry_stance_safe, record_mine_trail, recorded_mine_waypoints,
+    resume_iron_mine_trail,
+)
 from .mine_shaft import (
     branch_mine_level, column_has_water, column_touches_natural_cave, navigate_to_shaft, plug_or_detour_water,
     shaft_waypoints,
@@ -851,6 +854,7 @@ def _cave_band(pos: Sequence[int]) -> tuple[int, int, int]:
 class _OreExclusions:
     points: set[tuple[int, int, int]] = field(default_factory=set)
     caves: set[tuple[int, int, int]] = field(default_factory=set)
+    walk_failed: set[Cell] = field(default_factory=set)
 
     def blocks_walk(self, ex: "Executor", stance, pos: Sequence[int]) -> bool:
         # New cuts may expose a block we can dig without retrying the failed route.
@@ -1570,13 +1574,19 @@ class SmeltIron(Skill):
             return (yield from _land_for_prospect(ex, state, status)), True
 
         st0, new_shaft = yield from ensure_dry(_halt_residual_motion(ex, state))
-        cur0 = st0.get("pos") or state.pos
-        dim = str(st0.get("dimension") or "overworld")
         trail_scope = state.world_scope()
-        start = tuple(map(math.floor, cur0))
+        dim = trail_scope[0]
+        flooded_chunks = _flooded_chunks_for(ex.client, dim)
+        resumed = None if new_shaft else (yield from resume_iron_mine_trail(
+            ex, state, st0, excluded=excluded.points - excluded.walk_failed, flooded_chunks=flooded_chunks,
+        ))
+        resume_target = None if resumed is None else resumed.target
+        if resumed is not None:
+            st0 = resumed.status
+        cur0 = st0.get("pos") or state.pos
+        start = block_cell(cur0)
         start_y = start[1]
         start_chunk = (start[0] // 16, start[2] // 16)
-        flooded_chunks = _flooded_chunks_for(ex.client, dim)
         exhausted_shafts = _exhausted_shafts_for(ex.client, dim)
         excluded_starts = _shallow_starts_for(ex.client, dim)
 
@@ -1596,7 +1606,8 @@ class SmeltIron(Skill):
                     wake_on="chunk_moved",
                 )
 
-        _check_blocked_chunk(start_chunk)
+        if resume_target is None:
+            _check_blocked_chunk(start_chunk)
         if state.count("stone_pickaxe") == 1 and best_pickaxe(state) == "stone_pickaxe":
             yield from try_craft_spare_stone_pick(ex, state, surface_spare=True)
 
@@ -1613,9 +1624,13 @@ class SmeltIron(Skill):
         if is_excluded_shallow_shaft(existing_shaft):
             # navigate_to_shaft prefers the primary even when a camp entry is present.
             existing_shaft, new_shaft = None, True
-        track_primary = True
+        track_primary = (
+            resumed is None or existing_shaft is None or (
+                bool(resumed.route) and resumed.route[0] == block_cell(existing_shaft["entry"])
+            )
+        )
         navigated = False
-        if existing_shaft is not None:
+        if resumed is None and existing_shaft is not None:
             low_pos = existing_shaft["lowest_pos"]
             entry_pos = existing_shaft["entry"]
             low_chunk = (int(low_pos[0]) // 16, int(low_pos[2]) // 16)
@@ -1626,7 +1641,7 @@ class SmeltIron(Skill):
                 if 3.0 < math.dist(start, anchor) <= 64.0:
                     yield from navigate_to_shaft(ex, state, target_y=SHALLOW_IRON_Y, dimension=dim, max_dist=64.0)
                     navigated = True
-        elif camp is not None and camp.get("mine_entry") is not None:
+        elif resumed is None and camp is not None and camp.get("mine_entry") is not None:
             me = tuple(camp["mine_entry"])
             me_chunk = (int(me[0]) // 16, int(me[2]) // 16)
             if (me_chunk not in flooded_chunks and me_chunk not in exhausted_shafts
@@ -1667,7 +1682,7 @@ class SmeltIron(Skill):
             return False
 
         max_steps = min(MAX_PROSPECT_STEPS, max(PROSPECT_STEPS, start_y - SHALLOW_IRON_Y))
-        visited: set[tuple[int, int]] = set()
+        visited = {(x, z) for x, _, z in resumed.route} if resumed else set()
         completed_steps = 0
         shaft_start_step = 0
         backtracks = 0
@@ -1680,6 +1695,11 @@ class SmeltIron(Skill):
         else:
             heading = self._initial_heading(start, excluded.points)
         waypoints: list[list[float]] = [[start[0] + 0.5, float(start_y), start[2] + 0.5]]
+        surface_entry = not (resumed and resumed.route) and _batch_footing(st0) and has_open_mine_ceiling(ex, cur0)
+
+        def remember_trail(*, dry: bool = True) -> None:
+            record_mine_trail(state, waypoints, scope=trail_scope, dry_descent=dry, surface_entry=surface_entry)
+
         cave_edges = _cave_edges_for(state, trail_scope)
         pickup_attempted = False
         prospect_epoch = ex._preempt_epoch
@@ -1689,6 +1709,12 @@ class SmeltIron(Skill):
                 ex, state, radius=PROSPECT_RADIUS, excluded=excluded,
                 in_reach_only=in_reach_only, status=status,
             )
+            if (resume_target is not None and resume_target in excluded.walk_failed
+                    and iron_reentry_stance_safe(status) and not under_feet(status["pos"], resume_target)
+                    and can_reach_block(ex, status, resume_target, reach=MINING_REACH, reject_waterlogged=True)
+                    and bare(get_block_snapshot(ex.client, list(resume_target), force=True).get("name")) in IRON_ORES):
+                # The old blacklist was for walking, not a dig from this newly reached stance.
+                return [list(resume_target)]
             if candidates or state.count("raw_iron") or state.count("raw_iron_block"):
                 return candidates
             # Count landings, not cuts or retries; entering the iron band never adds an extra scan.
@@ -1697,6 +1723,9 @@ class SmeltIron(Skill):
             return None
 
         reach_mod = _reach_mod()
+        if resumed is not None and resumed.route:
+            if (observed := observe_step(st0)) is not None:
+                return observed
         stance_retries = 0
         try:
             while completed_steps < max_steps:
@@ -1720,16 +1749,24 @@ class SmeltIron(Skill):
                     next_chunk = (x // 16, z // 16)
                     _check_blocked_chunk(next_chunk)
                     if completed_steps > shaft_start_step:
-                        record_mine_trail(state, waypoints, scope=trail_scope)
+                        remember_trail()
                     start, start_y, start_chunk = (x, y, z), y, next_chunk
                     waypoints = [[x + 0.5, float(y), z + 0.5]]
+                    surface_entry = _batch_footing(status) and has_open_mine_ceiling(ex, status["pos"])
+                    resume_target = None
                     visited.clear()
                     heading = self._initial_heading(start, excluded.points)
                     backtracks = stance_retries = water_plug_failures = 0
                     shaft_start_step = completed_steps
                     existing_shaft, new_shaft, track_primary = None, True, True
                 visited.add((x, z))
-                dirs = (heading,) + tuple(d for d in CARDINALS if d != heading)
+                preferred = heading
+                if (resume_target is not None and resume_target[1] < y
+                        and completed_steps - shaft_start_step < PROSPECT_RADIUS):
+                    dx, dz = resume_target[0] - x, resume_target[2] - z
+                    if dx or dz:
+                        preferred = (1 if dx > 0 else -1, 0) if abs(dx) >= abs(dz) else (0, 1 if dz > 0 else -1)
+                dirs = (preferred,) + tuple(d for d in CARDINALS if d != preferred)
                 columns = [(x + dx, y - 1, z + dz) for dx, dz in dirs]
                 sealed = _sealed_cave_columns(ex, state, cave_edges, origin, columns)
                 cuts = [cut for cut in columns if (cut[0], cut[2]) not in visited]
@@ -1784,13 +1821,15 @@ class SmeltIron(Skill):
                             local_blocked = True
                             break
                         if shaft_steps:
-                            record_mine_trail(state, waypoints, scope=trail_scope)
+                            remember_trail()
                         previous_start = start
                         start = new_start
                         start_y = start[1]
                         start_chunk = (start[0] // 16, start[2] // 16)
                         max_steps = min(MAX_PROSPECT_STEPS, max(PROSPECT_STEPS, start_y - SHALLOW_IRON_Y))
                         waypoints = [[start[0] + 0.5, float(start_y), start[2] + 0.5]]
+                        surface_entry = has_open_mine_ceiling(ex, waypoints[0])
+                        resume_target = None
                         visited.clear()
                         completed_steps = shaft_start_step = backtracks = water_plug_failures = stance_retries = 0
                         heading = self._initial_heading(start, excluded.points)
@@ -1904,7 +1943,7 @@ class SmeltIron(Skill):
                     )
         finally:
             if completed_steps > shaft_start_step:
-                record_mine_trail(state, waypoints, scope=trail_scope)
+                remember_trail(dry=not water_blocked)
 
         cur_end = tuple(map(math.floor, (state.refresh_status(ex.client, max_age_s=0).get("pos") or state.pos)))
         if not water_blocked and not local_blocked and not cave_limited and cur_end[1] <= SHALLOW_IRON_Y:
@@ -1969,6 +2008,7 @@ class SmeltIron(Skill):
     def _skip_uncollected_ore(self, ex, state, pos, vein, previous_loss, candidates, excluded: _OreExclusions):
         cell = tuple(pos)
         excluded.points.update(vein)
+        excluded.walk_failed.difference_update(vein)
         if len(vein) > 1:
             # The batch confirmed at least two adjacent digs, but none of their drops entered inventory.
             previous_loss = vein[1]
@@ -1988,6 +2028,7 @@ class SmeltIron(Skill):
                 blocked.update(neighbors)
                 observed.difference_update(neighbors)
             excluded.points.update(blocked)
+            excluded.walk_failed.difference_update(blocked)
         yield rec("ore_route_skip", pos=pos, error_code="drop_uncollected", vein_blacklisted=len(blocked))
         return same_vein, any(tuple(p) not in excluded.points for p in nearby)
 
@@ -2024,7 +2065,9 @@ class SmeltIron(Skill):
                 code, _ = failure(err)
                 if code in ("dead", "not_ready") or _is_ore_preemption(err, code):
                     raise
-                excluded.points.add(tuple(err.pos if isinstance(err, _OreDigFailed) else vpos))
+                failed_cell = tuple(err.pos if isinstance(err, _OreDigFailed) else vpos)
+                excluded.points.add(failed_cell)
+                excluded.walk_failed.discard(failed_cell)
                 state.refresh_inventory(ex.client)
                 if best_pickaxe(state) not in STONE_OR_BETTER_PICKS:
                     return
@@ -2116,6 +2159,10 @@ class SmeltIron(Skill):
                 ):
                     raise
                 excluded.points.add(tuple(pos))
+                if route_skip:
+                    excluded.walk_failed.add(tuple(pos))
+                else:
+                    excluded.walk_failed.discard(tuple(pos))
                 err_st = state.refresh_status(ex.client, max_age_s=0)
                 err_cur = err_st.get("pos") or state.pos
                 err_dim = str(err_st.get("dimension") or "overworld")
@@ -2134,7 +2181,10 @@ class SmeltIron(Skill):
                         if tuple(c) != tuple(pos) and math.dist(c, pos) <= ORE_VEIN_RADIUS
                     ]
                     for vp in vein_cluster:
-                        excluded.points.add(tuple(vp))
+                        cell = tuple(vp)
+                        if cell not in excluded.points:
+                            excluded.points.add(cell)
+                            excluded.walk_failed.add(cell)
                         vc_err.mark_unreachable(
                             "smelt_iron",
                             vp,

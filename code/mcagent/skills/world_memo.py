@@ -11,7 +11,7 @@
 from __future__ import annotations
 
 from collections import deque
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from functools import cache
 import json
@@ -619,6 +619,30 @@ class WorldResourceMemo:
             ]
         out.sort(key=(lambda e: (_origin_dist(origin, e.pos), -e.updated_at)) if origin is not None else (lambda e: (e.last_dist if e.last_dist is not None else math.inf, -e.updated_at)))
         return out
+
+    def nearest_iron_for_mine_tail(
+        self, tail: Point3, *, dimension: str, radius: float, excluded: Collection[Cell] = (),
+        reopen_from: Point3 | None = None, min_gain: float = 0.0,
+    ) -> tuple[Cell, float] | None:
+        """Find an observed, unspent ore; a failed walk from another stance is not depletion."""
+        dim = _norm_dim(dimension)
+        best = None
+        with self._lock:
+            for (edim, category, cell), entry in self._entries.items():
+                if edim != dim or category != "iron_ore" or cell in excluded:
+                    continue
+                fallback = self._entries.get((dim, _FALLBACK_CAT, cell))
+                if entry.status in ("protected", "depleted") or (
+                    fallback is not None and fallback.status in ("protected", "depleted")
+                ):
+                    continue
+                center = block_center(cell)
+                distance = math.dist(tail, center)
+                if distance >= radius or (reopen_from is not None and math.dist(reopen_from, center) - distance < min_gain):
+                    continue
+                if best is None or (distance, cell) < best:
+                    best = distance, cell
+        return (best[1], best[0]) if best is not None else None
 
     @staticmethod
     def _station_kind_matches(stored_kind: str, query_kind: str) -> bool:

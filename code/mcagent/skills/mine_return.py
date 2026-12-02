@@ -21,6 +21,7 @@ from ..client import FATAL, ApiError
 from ..runtime import EnvBlocked, Executor, Replan, Safety, State
 from .base import failure, rec
 from .camp_plan import is_protected_cell
+from .field import settle_local_status
 from .items import (
     AIR,
     NAV_FAIL_CODES,
@@ -36,16 +37,16 @@ from .items import (
     total_placeable,
 )
 from .mining import CARDINALS, SOLID_SUPPORT, matches_fluid, prepare_mining_pick
-from .nav import StepUpOverlap, overlaps_player_aabb, step_up_1x2
+from .nav import NavRouteBlocked, StepUpOverlap, move_segmented, overlaps_player_aabb, step_up_1x2
 from .nav_control import available as control_available, control_climb_stair, stair_face_distance, stair_recenter_target
 from .observations import refresh_inventory as _fresh_inventory
 from .ore_ledger import pickaxe_for_ore, record_ore_observations, required_picks_for_ore
 from .recipes import (
     RECIPES, CraftWindowFault, _ingredient_items, craft_recipe, craft_table_cooling, craft_window_backoff_reason,
 )
-from .sightline import DIG_EYE_REACH, STATION_EYE_REACH, block_cell, can_reach_block, eye_to_block_dist
+from .sightline import DIG_EYE_REACH, STATION_EYE_REACH, Point3, block_cell, can_reach_block, eye_to_block_dist
 from .voxel_cache import client_get_blocks_batch, get_block_snapshot, get_cached_blocks, has_batch_get_blocks, voxel_cache_for
-from .world_memo import ALL_LOG_BLOCKS, memo_for
+from .world_memo import ALL_LOG_BLOCKS, CATEGORY_BLOCKS, memo_for
 
 Cell = tuple[int, int, int]
 _PLANK_INPUTS = {
@@ -78,6 +79,11 @@ _SURFACE_ANCHOR_RADIUS = 96.0  # 水平距离，井深不影响地表锚点是�
 _CEILING_SIDES = ((2, 0), (-2, 0), (0, 2), (0, -2))
 _TRAIL_MOVE_TIMEOUT_S = 10.0
 _TRAIL_ENTRY_COOLDOWN_S = 30.0
+_IRON_REENTRY_RADIUS = 48.0
+_IRON_TAIL_RADIUS = 16.0
+_IRON_TAIL_GAIN = 4.0
+_IRON_REENTRY_HOP = 4  # Consecutive stairs in one direction, never skip a turn.
+_IRON_REENTRY_AIR = AIR - {"void_air"}
 _TRAIL_STAIR_FRESH_S = 30.0
 _TRAIL_STAIR_TAIL_RADIUS = 8.0
 _TRAIL_TAIL_SKIP_RADIUS = 2.5
@@ -101,6 +107,10 @@ _log = logging.getLogger(__name__)
 class _MineTrail:
     waypoints: list[tuple[float, float, float]]
     recorded_at: float
+    dry_reentry: bool = False
+    ore_target: Cell | None = None
+    return_end: int | None = -1  # Last confirmed index for ascent; None retires only the return route.
+    resume_after: float = 0.0
 
 
 @dataclass(slots=True)
@@ -186,25 +196,55 @@ def _trail_log(state: State) -> _TrailLog | None:
     return log
 
 
+def _stair_edge(a: Cell, b: Cell) -> bool:
+    return a[1] - b[1] in (0, 1) and abs(a[0] - b[0]) + abs(a[2] - b[2]) == 1
+
+
 def record_mine_trail(
     state: State, waypoints: Sequence[Sequence[float]], *, scope: tuple[str, int, int], extend: bool = False,
+    dry_descent: bool = False, surface_entry: bool = False,
 ) -> None:
     """scope 取自下探前，防止中断清理时跨死亡或切维补记旧坐标。"""
     log = _trail_log(state)
     if scope != state.world_scope() or state.st.get("alive") is False or len(waypoints) < 2:
         return
-    if waypoints[0][1] - waypoints[-1][1] <= (0 if extend else 1.5):
+    if not dry_descent and waypoints[0][1] - waypoints[-1][1] <= (0 if extend else 1.5):
+        return
+    route = [tuple(wp) for wp in waypoints]
+    parent = None
+    if dry_descent:
+        cells = list(map(block_cell, route))
+        dry_descent = all(_stair_edge(a, b) for a, b in zip(cells, cells[1:]))
+        if dry_descent and log is not None:
+            for previous in reversed(log.trails):
+                if not previous.dry_reentry or previous.resume_after > monotonic():
+                    continue
+                join = next((i for i, wp in enumerate(previous.waypoints) if block_cell(wp) == cells[0]), None)
+                if join is not None:
+                    route[:0] = previous.waypoints[:join]
+                    if join == len(previous.waypoints) - 1:
+                        parent = previous
+                    surface_entry = True
+                    break
+    reusable = dry_descent and surface_entry and route[0][1] - route[-1][1] > 1.5
+    if not reusable and route[0][1] - route[-1][1] <= (0 if extend else 1.5):
         return
     if log is None:
         log = MINE_TRAILS[state] = _TrailLog(scope)
     now = monotonic()
-    if extend and log.trails and block_cell(log.trails[-1].waypoints[-1]) == block_cell(waypoints[0]):
-        log.trails[-1].waypoints.extend(tuple(waypoints[i]) for i in range(1, len(waypoints)))
+    if reusable:
+        target = memo_for(state).nearest_iron_for_mine_tail(route[-1], dimension=scope[0], radius=_IRON_TAIL_RADIUS)
+        if parent is not None:
+            log.trails.remove(parent)
+        log.trails.append(_MineTrail(route, now, dry_reentry=True, ore_target=target[0] if target else None))
+    elif (extend and log.trails and not log.trails[-1].dry_reentry
+          and block_cell(log.trails[-1].waypoints[-1]) == block_cell(waypoints[0])):
+        log.trails[-1].waypoints.extend(route[1:])
         log.trails[-1].recorded_at = now
     else:
-        log.trails.append(_MineTrail([tuple(wp) for wp in waypoints], now))
-        if len(log.trails) > 6:
-            del log.trails[0]
+        log.trails.append(_MineTrail(route, now))
+    if len(log.trails) > 6:
+        del log.trails[0]
 
 
 def recorded_mine_waypoints(state: State) -> Iterator[Sequence[Sequence[float]]]:
@@ -212,6 +252,14 @@ def recorded_mine_waypoints(state: State) -> Iterator[Sequence[Sequence[float]]]
     if (log := _trail_log(state)) is not None:
         for trail in log.trails:
             yield trail.waypoints
+
+
+def _retire_return_trail(state: State, trail: _MineTrail, *, reason: str) -> None:
+    # An uphill shortcut can stall even though the individual steps remain dry downhill.
+    if trail.dry_reentry:
+        trail.return_end = None
+    else:
+        invalidate_mine_trails(state, reason=reason, trail=trail)
 
 
 def _local_waypoint(cur: Sequence[float], wp: Sequence[float]) -> bool:
@@ -223,9 +271,9 @@ def _local_mine_trails(state: State, cur: Sequence[float]) -> Sequence[_MineTrai
     if log is None:
         return ()
     for trail in reversed(log.trails):
-        if not _local_waypoint(cur, trail.waypoints[-1]):
-            invalidate_mine_trails(state, reason="trail_tail_out_of_range", trail=trail)
-    return log.trails
+        if trail.return_end is not None and not _local_waypoint(cur, trail.waypoints[trail.return_end]):
+            _retire_return_trail(state, trail, reason="trail_tail_out_of_range")
+    return [trail for trail in log.trails if trail.return_end is not None]
 
 
 def _entry_cooling(state: State, entry: Sequence[float]) -> bool:
@@ -391,9 +439,10 @@ def is_in_known_mine(state: State, pos: Sequence[float]) -> bool:
             (cx, cz) == (sx + depth * hx, sz + depth * hz) or [cx, cy, cz] == shaft["lowest_pos"]
         ):
             return True
-    for trail in _local_mine_trails(state, pos):
-        if pos[1] < trail.waypoints[0][1] and any(block_cell(pt) == (cx, cy, cz) for pt in trail.waypoints):
-            return True
+    _local_mine_trails(state, pos)  # Retire out-of-range return trails without discarding dry reentry routes.
+    if any(pos[1] < trail[0][1] and any(block_cell(pt) == (cx, cy, cz) for pt in trail)
+           for trail in recorded_mine_waypoints(state)):
+        return True
 
     py = float(pos[1])
     if py <= 56.0:
@@ -422,6 +471,157 @@ def _dry_block(block: Mapping[str, Any]) -> bool:
 
 def _dry_stance(st: Mapping[str, Any]) -> bool:
     return st.get("alive") is not False and not any(st.get(f) for f in ("in_water", "submerged", "in_lava"))
+
+
+class MineTrailResume(NamedTuple):
+    status: dict
+    target: Cell | None
+    route: Sequence[Cell] = ()
+
+
+def iron_reentry_stance_safe(st: dict) -> bool:
+    hostile = st.get("nearest_hostile")
+    dist = hostile.get("dist") if isinstance(hostile, Mapping) else None
+    return (st.get("pos") is not None and st.get("ready") is not False and st.get("alive") is not False
+            and st.get("on_ground") is True
+            and not any(st.get(flag) for flag in ("in_water", "submerged", "in_lava", "in_vehicle", "on_fire"))
+            and (not hostile or (isinstance(dist, (int, float)) and math.isfinite(dist) and dist > 8)))
+
+
+def _dry_reentry_cells(ex: Executor, entry: Cell, steps: Sequence[Cell]) -> bool:
+    clearance = (0, 1, 2) if steps[0][1] < entry[1] else (0, 1)
+    columns = [(entry, (0, 1)), *((cell, clearance) for cell in steps)]
+    cells = [(x, y + dy, z) for (x, y, z), offsets in columns for dy in (-1, *offsets)]
+    blocks = get_cached_blocks(ex, cells, force=True)
+    if any(not _dry_block(blocks.get(c, {})) for c in cells):
+        return False
+    for (x, y, z), offsets in columns:
+        if bare(blocks[(x, y - 1, z)].get("name")) not in SOLID_SUPPORT:
+            return False
+        for dy in offsets:
+            body = blocks[(x, y + dy, z)]
+            if ((x, y, z) == entry and bare(body.get("name")) != "void_air" and is_clear_space(body)):
+                continue
+            if bare(body.get("name")) not in _IRON_REENTRY_AIR:
+                return False
+    return True
+
+
+def resume_iron_mine_trail(
+    ex: Executor, state: State, status: dict, *,
+    excluded: Collection[Cell], flooded_chunks: Collection[tuple[int, int]],
+) -> Generator[dict, None, MineTrailResume | None]:
+    """Try one surface-connected dry route. Reobserve each group before walking it."""
+    log = _trail_log(state)
+    if log is None or not iron_reentry_stance_safe(status) or state.is_in_sealed_shelter():
+        return None
+    cur: Point3 = tuple(status["pos"])
+    scope, epoch = log.scope, ex._preempt_epoch
+    dim = scope[0]
+    memo = memo_for(state)
+    now = monotonic()
+    best = None
+    trail = None
+    for candidate in log.trails:
+        if not candidate.dry_reentry or candidate.resume_after > now:
+            continue
+        entry, tail = candidate.waypoints[0], candidate.waypoints[-1]
+        entry_dist = math.dist(cur, entry)
+        if (entry_dist > _IRON_REENTRY_RADIUS
+                or any((x // 16, z // 16) in flooded_chunks for x, _, z in map(block_cell, candidate.waypoints))):
+            continue
+        ore = memo.nearest_iron_for_mine_tail(tail, dimension=dim, radius=_IRON_TAIL_RADIUS,
+                                             excluded=excluded, reopen_from=cur, min_gain=_IRON_TAIL_GAIN)
+        candidate.ore_target = ore[0] if ore else None
+        if ore is not None and (best is None or (ore[1], entry_dist) < best):
+            best, trail = (ore[1], entry_dist), candidate
+    if trail is None or trail.ore_target is None or is_underground_in_mine(ex, state):
+        return None
+
+    target = trail.ore_target
+    ores = CATEGORY_BLOCKS["iron_ore"]
+    name = _probe_name(ex, target, force=True)
+    if name and name not in ores:
+        memo.mark_depleted(target, dimension=dim, category="iron_ore")
+        return None
+
+    def check_context() -> None:
+        if (state.world_scope() != scope or ex._preempt_epoch != epoch
+                or (state.safety_intent or {}).get("severity") == "urgent"):
+            raise Replan("沿旧铁矿阶梯下井期间角色状态变化或安全抢占")
+
+    def checked_status() -> dict:
+        after = state.refresh_status(ex.client, max_age_s=0)
+        check_context()
+        if after.get("on_ground") is False and _dry_stance(after):
+            after = settle_local_status(ex, state)
+        check_context()
+        if not iron_reentry_stance_safe(after):
+            raise Replan("沿旧铁矿阶梯下井未确认安全落脚")
+        return after
+
+    def route_miss(after: dict, pos: Cell) -> MineTrailResume:
+        trail.resume_after = monotonic() + _TRAIL_ENTRY_COOLDOWN_S
+        if block_cell(after["pos"]) not in (block_cell(cur), route[0]):
+            raise Replan(f"旧铁矿阶梯到 {pos} 受阻，停止下降并重新规划")
+        return MineTrailResume(after, None)
+
+    route = list(map(block_cell, trail.waypoints))
+    i = 0
+    while i < len(route) - 1:
+        dx, dy, dz = (b - a for a, b in zip(route[i], route[i + 1]))
+        end = i + 1
+        while end < min(len(route) - 1, i + _IRON_REENTRY_HOP):
+            x, y, z = route[end]
+            if route[end + 1] != (x + dx, y + dy, z + dz):
+                break
+            end += 1
+        if not _dry_reentry_cells(ex, route[i], route[i + 1:end + 1]):
+            check_context()
+            return route_miss(status, route[end])
+        check_context()
+        if i == 0:
+            card_hit("C-319", "以近矿干井的实走阶梯替代地表重开")
+            try:
+                for step in move_segmented(ex, state, trail.waypoints[0], rng=0.4):
+                    yield step
+                    check_context()
+            except NavRouteBlocked:
+                return route_miss(checked_status(), route[0])
+            status = checked_status()
+            if block_cell(status["pos"]) != route[0] or not _dry_reentry_cells(ex, route[0], route[1:end + 1]):
+                return route_miss(status, route[0])
+            check_context()
+            trail.return_end = 0
+        wp = trail.waypoints[end]
+        try:
+            receipt = ex.move_to(pos=list(wp), rng=0.4, timeout=_TRAIL_MOVE_TIMEOUT_S, retries=0,
+                                 stop_on=["hurt", "death"])
+        except Replan as err:
+            code, _ = failure(err)
+            if _is_preemption(err) or code not in _ROUTE_ERRS:
+                raise
+            check_context()
+            trail.resume_after = monotonic() + _TRAIL_ENTRY_COOLDOWN_S
+            yield rec("move_to", pos=list(wp), reason="resume_mine_trail", error_code=code)
+            return route_miss(checked_status(), route[end])
+        yield rec("move_to", receipt, pos=list(wp), reason="resume_mine_trail")
+        if receipt.get("interrupted_by") or receipt.get("dimension_changed"):
+            raise Replan("沿旧铁矿阶梯下井中断")
+        status = checked_status()
+        if block_cell(status["pos"]) != route[end] or receipt.get("partial"):
+            return route_miss(status, route[end])
+        trail.return_end = end
+        i = end
+
+    if (name := _probe_name(ex, target, force=True)) not in ores:
+        if name:
+            memo.mark_depleted(target, dimension=dim, category="iron_ore")
+        trail.ore_target = None
+    check_context()
+    yield rec("iron_mine_resume", pos=list(status["pos"]), entry=route[0], target=target)
+    check_context()
+    return MineTrailResume(status, trail.ore_target, route)
 
 
 def _climb_envelope(origin: Cell, floor: Cell) -> tuple[Cell, Cell, Cell]:
@@ -1216,7 +1416,7 @@ def _fail_trail(state: State, trail: _MineTrail, code: str) -> None:
         now = monotonic()
         log.cooldowns = {cell: until for cell, until in log.cooldowns.items() if until > now}
         log.cooldowns[block_cell(trail.waypoints[0])] = now + _TRAIL_ENTRY_COOLDOWN_S
-        invalidate_mine_trails(state, reason=code, trail=trail)
+        _retire_return_trail(state, trail, reason=code)
 
 
 def _trail_is_fresh(trail: _MineTrail) -> bool:
@@ -1265,10 +1465,9 @@ def _await_trail_tread(
 
 def _recover_trail_stall(
     ex: Executor, state: State, trail: _MineTrail, scope: tuple[str, int, int],
-    start: Sequence[float], segment_tail: int, failed_idx: int, epoch: int,
+    wps: Sequence[Sequence[float]], start: Sequence[float], segment_tail: int, failed_idx: int, epoch: int,
 ) -> Generator[dict, None, int | None]:
     """Rebase the return cursor on a grounded, observed tread, not the failed move's goal."""
-    wps = trail.waypoints
     before = block_cell(start)
     _check_trail_preemption(ex, epoch)
     health, hurt_at = state.st.get("health", 20), state.last_hurt_at
@@ -1522,12 +1721,14 @@ def return_to_surface_from_mine(
         if _at_surface(cur):
             return True
         wps = trail.waypoints
+        if (return_end := trail.return_end) is not None and return_end != -1:
+            wps = wps[:return_end + 1]
         last_idx = idx = segment_tail = len(wps) - 1
 
         def recover_stall(epoch: int) -> Generator[dict, None, bool]:
             nonlocal idx
             failed_hops.add(block_cell(wps[idx]))
-            reached = yield from _recover_trail_stall(ex, state, trail, scope, cur, segment_tail, idx, epoch)
+            reached = yield from _recover_trail_stall(ex, state, trail, scope, wps, cur, segment_tail, idx, epoch)
             if reached is None:
                 return False
             idx = reached
@@ -1536,7 +1737,7 @@ def return_to_surface_from_mine(
         while idx >= 0:
             wp = wps[idx]
             if not _local_waypoint(cur, wp):
-                invalidate_mine_trails(state, reason="trail_hop_out_of_range", trail=trail)
+                _retire_return_trail(state, trail, reason="trail_hop_out_of_range")
                 trail_failed = True
                 break
             distance = math.dist(cur, wp)
@@ -1565,12 +1766,12 @@ def return_to_surface_from_mine(
                 return False
             if not ok or (block_cell(cur) == prev_cell and block_cell(wp) != prev_cell):
                 if ok:
-                    invalidate_mine_trails(state, reason="no_displacement", trail=trail)
+                    _retire_return_trail(state, trail, reason="no_displacement")
                 failed_hops.add(block_cell(wp))
                 trail_failed = True
                 break
             if _at_surface(cur):
-                invalidate_mine_trails(state, reason="returned_to_surface", trail=trail)
+                _retire_return_trail(state, trail, reason="returned_to_surface")
                 return True
             segment_tail = idx
             idx -= 1
@@ -1601,14 +1802,14 @@ def return_to_surface_from_mine(
             reference_y=ref_y,
             shaft_entry=shaft_entry,
             max_steps=max_climb_steps,
-            trail=trail.waypoints if trail is not None else (),
+            trail=wps if trail is not None else (),
             stop_after_pick=stop_after_pick,
         )
         if climbed is None:
             return False  # 目标满足但未返表，不按返表成功清理轨迹。
         if climbed:
             if trail is not None:
-                invalidate_mine_trails(state, reason="returned_to_surface", trail=trail)
+                _retire_return_trail(state, trail, reason="returned_to_surface")
             return True
     st, cur_final, _ = _cur_status(ex, state)
     return _dry_stance(st) and _at_surface(cur_final)

@@ -1,0 +1,134 @@
+"""Re-enter a recorded dry mine after smelt_iron has been redispatched at the surface."""
+import unittest
+
+from mcagent.client import ApiError
+from mcagent.runtime import Replan
+from mcagent.skills.iron import SmeltIron, _session_excluded_for
+from mcagent.skills.mine_return import record_mine_trail, return_to_surface_from_mine
+from mcagent.skills.sightline import block_cell
+from mcagent.skills.testing import drive
+from mcagent.skills.world_memo import memo_for
+
+from test_iron import ProspectingWorld
+
+ENTRY = (0.5, 96.0, 0.5)
+TRAIL = [(x + 0.5, float(96 - x), 0.5) for x in range(23)]
+TAIL = TRAIL[-1]
+ORE = (30, 68, 0)  # 10 blocks from the tail; too deep for a surface ore walk.
+SURFACE = (0.5, 96.0, 5.5)
+FIRST_CUT = (23, 75, 0)
+
+
+class ResumeWorld(ProspectingWorld):
+    def __init__(self):
+        blocks = {(x, 95 - x, 0): "stone" for x in range(29)}
+        blocks.update({(x, 99 - x, 0): "stone" for x in range(1, 23)})
+        blocks.update({(x, 95, 5): "grass_block" for x in (0, 1)})
+        blocks.update({(1, y, 5): "stone" for y in (94, 96, 97)})
+        blocks.update({(23, y, 0): "stone" for y in range(72, 76)})
+        blocks[ORE] = "iron_ore"
+        super().__init__(blocks=blocks, items={"stone_pickaxe": 2, "coal": 1, "furnace": 1})
+        self.st.update(pos=list(TAIL), dimension="overworld")
+        self.refuse = None
+        self.change_dimension_at = None
+
+    def move_to(self, *args, **kwargs):
+        dest = tuple(kwargs["pos"])
+        if dest == self.refuse:
+            raise ApiError("stalled", "recorded hop unavailable")
+        receipt = super().move_to(*args, **kwargs)
+        if dest == self.change_dimension_at:
+            self.st["dimension"] = "the_nether"
+        return receipt
+
+    def return_and_restock(self):
+        ex, state = self.session()
+        scope = state.world_scope()
+        record_mine_trail(state, TRAIL[:17], scope=scope, dry_descent=True, surface_entry=True)
+        # A previous underground redispatch starts from an intermediate stair, not a new entrance.
+        record_mine_trail(state, TRAIL[15:], scope=scope, dry_descent=True)
+        memo_for(state).record_seen("iron_ore", "iron_ore", ORE)
+        self.st["pos"] = list(TAIL)
+        drive(return_to_surface_from_mine(ex, state, max_climb_steps=0), ex)
+        assert block_cell(state.pos) == block_cell(ENTRY)
+        self.st["pos"] = list(SURFACE)
+        self.calls.clear()
+        return ex, state
+
+
+def through_first_cut(ex, state):
+    skill = SmeltIron(count=1)
+    flow = skill.run(ex, state)
+    try:
+        def until_dig():
+            for step in flow:
+                yield step
+                if step["op"] == "dig":
+                    break
+        return drive(until_dig(), ex)
+    finally:
+        flow.close()
+
+
+class IronMineResumeTests(unittest.TestCase):
+    def test_after_surface_return_reenters_and_cuts_at_tail_toward_known_ore(self):
+        world = ResumeWorld()
+        ex, state = world.return_and_restock()
+        # Failure of a direct ore approach is not evidence that the block is exhausted.
+        excluded = _session_excluded_for(world, state)
+        excluded.points.add(ORE)
+        excluded.walk_failed.add(ORE)
+        steps = drive(SmeltIron(count=1)._collect(ex, state), ex)
+        first_dig = next(i for i, s in enumerate(steps) if s["op"] == "dig")
+        moves = [tuple(s["pos"]) for s in steps[:first_dig] if s["op"] == "move_to"]
+        self.assertEqual(moves[0], ENTRY)
+        self.assertEqual(moves[-1], TAIL)
+        self.assertGreater(len(moves), 2)
+        self.assertTrue(all(p in TRAIL for p in moves))
+        self.assertEqual(tuple(steps[first_dig]["pos"]), FIRST_CUT)
+        self.assertEqual(state.count("raw_iron"), 1)
+
+    def test_missing_ore_and_unsafe_stairs_do_not_send_bot_down_old_route(self):
+        for change in ("depleted", "gone", "water", "unsupported", "unreachable_entry", "dimension"):
+            with self.subTest(change=change):
+                world = ResumeWorld()
+                ex, state = world.return_and_restock()
+                if change == "depleted":
+                    memo_for(state).mark_depleted(ORE, dimension="overworld", category="iron_ore")
+                elif change == "gone":
+                    del world.blocks[ORE]
+                elif change == "water":
+                    world.blocks[block_cell(TRAIL[4])] = "water"
+                elif change == "unsupported":
+                    x, y, z = block_cell(TRAIL[4])
+                    del world.blocks[(x, y - 1, z)]
+                elif change == "unreachable_entry":
+                    world.refuse = ENTRY
+                else:
+                    world.st["dimension"] = "the_nether"
+                steps = through_first_cut(ex, state)
+                self.assertFalse(any(s["op"] == "move_to" and tuple(s["pos"]) in TRAIL[1:] for s in steps))
+                self.assertEqual(steps[-1]["op"], "dig")
+                self.assertNotEqual(tuple(steps[-1]["pos"]), FIRST_CUT)
+
+    def test_scope_change_during_reentry_stops_before_digging_or_descent(self):
+        world = ResumeWorld()
+        ex, state = world.return_and_restock()
+        world.change_dimension_at = ENTRY
+        with self.assertRaises(Replan):
+            through_first_cut(ex, state)
+        self.assertFalse(any(op == "dig" for op, _ in world.calls))
+        self.assertEqual([tuple(fields["pos"]) for op, fields in world.calls if op == "move_to"], [ENTRY])
+
+    def test_blocked_descent_leaves_only_reached_prefix_as_return_route(self):
+        world = ResumeWorld()
+        ex, state = world.return_and_restock()
+        world.refuse = TRAIL[8]
+        with self.assertRaises(Replan):
+            through_first_cut(ex, state)
+        self.assertEqual(tuple(state.pos), TRAIL[4])
+        self.assertFalse(any(op == "dig" for op, _ in world.calls))
+        steps = drive(return_to_surface_from_mine(ex, state, max_climb_steps=0), ex)
+        self.assertTrue(steps)
+        self.assertTrue(all(tuple(s["pos"]) in TRAIL[:5] for s in steps))
+        self.assertEqual(tuple(state.pos), ENTRY)
