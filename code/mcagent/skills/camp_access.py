@@ -1,9 +1,10 @@
-"""Withdraw-only dispatch and read-only wakeups for camp container backoffs."""
+"""Camp container geometry, approach cells, and withdraw dispatch/backoffs."""
 from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from itertools import product
+import math
 from time import monotonic
 from typing import NamedTuple
 from weakref import WeakKeyDictionary
@@ -12,7 +13,8 @@ from ..cardhit import card_hit
 from ..client import ApiError
 from ..runtime import Executor, Replan, State
 from .camp_plan import INTERACT_EYE_REACH, SWORD_ORDER, compute_withdraw_plan, state_snap
-from .items import AIR, bare, best_pickaxe
+from .field import _standable_cell
+from .items import PLACEABLE_BLOCKS, bare, best_pickaxe
 from .mine_return import is_in_known_mine
 from .night_shelter import safe_for_night_work
 from .sightline import Cell, Point3, block_cell, block_center, can_reach_block, eye_pos, eye_to_block_dist, point3, voxel_line_cells
@@ -20,6 +22,8 @@ from .voxel_cache import get_cached_blocks
 from .world_memo import memo_for
 
 CONTAINERS = ("chest", "trapped_chest", "barrel")
+# Only known solid full blocks prove a lid obstruction; glass and slabs do not.
+_LID_BLOCKERS = frozenset(PLACEABLE_BLOCKS) | {"grass_block", "stone_bricks", "deepslate", "bedrock", "obsidian"}
 _BACKOFF_S = 120.0
 _RECHECK_S = 5.0
 _START_RADIUS_SQ = 12.0 ** 2
@@ -34,7 +38,7 @@ class ChestGeometry(NamedTuple):
 
     @property
     def openable(self) -> bool:
-        return self.body in CONTAINERS and (self.body == "barrel" or self.lid in AIR)
+        return self.body in CONTAINERS and (self.body == "barrel" or self.lid not in _LID_BLOCKERS)
 
 
 @dataclass(slots=True)
@@ -126,10 +130,26 @@ def observe_chest_geometry(ex: Executor, cell: Cell) -> ChestGeometry | None:
     blocks = get_cached_blocks(ex, (cell, top), force=True)
     chest, lid = blocks.get(cell, {}), blocks.get(top, {})
     body_name, lid_name = bare(chest.get("name")), bare(lid.get("name"))
-    if not body_name or not lid_name:
+    if not body_name or (body_name in ("chest", "trapped_chest") and not lid_name):
         return None
     props = chest.get("properties") or {}
     return ChestGeometry(body_name, lid_name, props.get("type"), props.get("facing"))
+
+
+def chest_approach_cells(ex: Executor, status: Mapping, cell: Cell):
+    x, y, z = cell
+    origin = point3(status.get("pos"))
+    stands = sorted(
+        ((x + dx + 0.5, y + dy, z + dz + 0.5)
+         for dx, dy, dz in product(range(-2, 3), repeat=3)),
+        key=lambda pos: math.dist(origin, pos),
+    )
+    cache = {}
+    for pos in stands:
+        if (eye_to_block_dist(pos, cell) <= INTERACT_EYE_REACH
+                and _standable_cell(ex, pos)
+                and can_reach_block(ex, pos, cell, reach=INTERACT_EYE_REACH, cache=cache)):
+            yield pos
 
 
 def fresh_chest_sightline(ex: Executor, status: Mapping, cell: Cell) -> bool:

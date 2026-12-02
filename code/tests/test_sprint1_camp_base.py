@@ -970,7 +970,7 @@ class ManageCampChestSkillTests(unittest.TestCase):
         self.assertEqual(world.containers[(6, 64, 0)], expected_left)
         self.assertEqual(memo.get_camp()["stored_items"], expected_left)
 
-    def test_withdraw_same_blocked_start_only_paths_once_per_120_seconds(self):
+    def test_withdraw_same_blocked_start_only_paths_once_per_stance_budget(self):
         chest = (6, 64, 0)
         stock = {"iron_pickaxe": 1}
         world = CampGridWorld(blocks={**self._flat_floor(), chest: "chest"}, containers={chest: stock})
@@ -981,12 +981,13 @@ class ManageCampChestSkillTests(unittest.TestCase):
         with patch("mcagent.skills.camp_access.monotonic", return_value=1000) as clock, patch.object(
             world, "move_to", side_effect=ApiError("path_not_found", "No path to the goal!")
         ) as move:
-            with self.assertRaisesRegex(Replan, "path_not_found"):
+            with self.assertRaisesRegex(EnvBlocked, "没有可达开箱站位"):
                 drive(skill, ex, state)
-            self.assertEqual(move.call_count, 1)
-            self.assertEqual(move.call_args.kwargs["timeout"], 12.0)
-            self.assertEqual(move.call_args.kwargs["stop_on"], ["hurt", "death"])
-            self.assertEqual(ex.acts, ["move_to"])
+            self.assertEqual(move.call_count, 2)
+            for call in move.call_args_list:
+                self.assertEqual(call.kwargs["timeout"], 12.0)
+                self.assertEqual(call.kwargs["stop_on"], ["hurt", "death"])
+            self.assertEqual(ex.acts, ["move_to", "move_to"])
             world.st["pos"] = [1.5, 64.0, 0.5]
             state.set_status(world.status())
             clock.return_value = 1119
@@ -995,7 +996,7 @@ class ManageCampChestSkillTests(unittest.TestCase):
             self.assertNotEqual(getattr(getattr(choice, "skill", None), "args", {}).get("mode"), "withdraw")
             with self.assertRaises(Replan):
                 drive(skill, ex, state)
-            self.assertEqual(ex.acts, ["move_to"])
+            self.assertEqual(ex.acts, ["move_to", "move_to"])
             world.st["pos"] = [-11.5, 64.0, 0.5]
             state.set_status(world.status())
             self.assertTrue(skill.can_start(state))
@@ -1067,9 +1068,9 @@ class ManageCampChestSkillTests(unittest.TestCase):
 
         skill = make("manage_camp_chest", {"mode": "withdraw"})
         with patch.object(world, "move_to", side_effect=arrive):
-            with self.assertRaisesRegex(Replan, "未确认.*可原地开窗"):
+            with self.assertRaisesRegex(EnvBlocked, "没有可达开箱站位"):
                 drive(skill, ex, state)
-        self.assertEqual(ex.acts, ["move_to"])
+        self.assertEqual(ex.acts, ["move_to", "move_to"])
         self.assertFalse(skill.can_start(state))
 
     def test_withdraw_timeout_after_take_does_not_reopen_or_clear_stock(self):
@@ -1103,7 +1104,7 @@ class ManageCampChestSkillTests(unittest.TestCase):
                 with patch.object(world, "move_to", return_value=result):
                     with self.assertRaises(Replan):
                         drive(skill, ex, state)
-                self.assertEqual(ex.acts, ["move_to"])
+                self.assertEqual(ex.acts, ["move_to"] if interrupted else ["move_to", "move_to"])
                 self.assertEqual(skill.can_start(state), interrupted)
                 self.assertEqual(memo_for(state).get_camp()["stored_items"], stock)
 
@@ -1126,9 +1127,116 @@ class ManageCampChestSkillTests(unittest.TestCase):
         with patch.object(world, "wait_ready", create=True, side_effect=world.status):
             loop = MainLoop(world, state, ex, planner, config=config, log=lambda *_: None)
             loop.run()
-        self.assertEqual(ex.acts[1], "window/view")
-        self.assertEqual(ex.acts.count("move_to"), 1)
+        self.assertEqual(ex.acts[2], "window/view")
+        self.assertEqual(ex.acts.count("move_to"), 2)
         self.assertEqual(state.count("iron_pickaxe"), 1)
+
+    def test_covered_chest_yields_to_starter_without_spending_a_move(self):
+        chest, lid = (5, 63, 0), (5, 64, 0)
+        stock = {"iron_pickaxe": 1}
+        world = CampGridWorld(
+            blocks={**self._flat_floor(), chest: "chest", lid: "cobblestone"},
+            containers={chest: stock},
+        )
+        world.st["is_day"] = True
+        ex, state = world.session()
+        memo = memo_for(state)
+        memo.set_camp(chest, chest=chest, stored_items=stock)
+        planner = RulePlanner(min_verified="offline")
+        decision = planner.choose(state)
+        self.assertEqual(decision.skill.args["mode"], "withdraw")
+
+        with patch("mcagent.skills.camp_access.monotonic", return_value=1000) as clock:
+            with self.assertRaisesRegex(EnvBlocked, "cobblestone") as blocked:
+                drive(decision.skill, ex, state)
+
+            self.assertEqual(ex.acts, [])
+            self.assertEqual(world.blocks[lid], "cobblestone")
+            self.assertEqual(memo.get_camp()["stored_items"], stock)
+            planner.record_environment_block(decision.skill, blocked.exception, state)
+            with patch("mcagent.skills.base.time.time", return_value=10**10):
+                self.assertEqual(planner.choose(state).skill.name, "gather_wood")
+
+            # On a changed stance, a fresh sightline and an unblocked lid restore access.
+            del world.blocks[lid]
+            world.invalidate_block_cache(lid)
+            world.st["pos"] = [3.5, 64, 0.5]
+            state.set_status(world.status())
+            clock.return_value = 1006
+            observe_camp_withdraw_access(ex, state)
+            decision = planner.choose(state)
+            self.assertEqual(decision.skill.args["mode"], "withdraw")
+            drive(decision.skill, ex, state)
+            self.assertEqual(state.count("iron_pickaxe"), 1)
+
+    def test_withdraw_tries_distinct_visible_stance_after_early_stall(self):
+        chest = (6, 64, 0)
+        stock = {"stone_pickaxe": 1}
+        world = CampGridWorld(
+            blocks={**self._flat_floor(), chest: "chest"}, containers={chest: stock},
+        )
+        ex, state = world.session()
+        memo_for(state).set_camp(chest, chest=chest, stored_items=stock)
+        move = world.move_to
+        destinations = []
+
+        def stall_first(*args, pos=None, **kwargs):
+            destinations.append(tuple(pos))
+            self.assertNotEqual(tuple(map(math.floor, pos)), chest)
+            self.assertLess(kwargs["rng"], 1)
+            if len(destinations) == 1:
+                raise ApiError("stalled", "stalled_early")
+            return move(*args, pos=pos, **kwargs)
+
+        with patch.object(world, "move_to", side_effect=stall_first):
+            drive(ManageCampChest(mode="withdraw"), ex, state)
+
+        self.assertEqual(len(destinations), 2)
+        self.assertNotEqual(*destinations)
+        self.assertEqual(state.count("stone_pickaxe"), 1)
+
+    def test_stalled_chest_route_suspends_withdraw_but_hurt_does_not(self):
+        chest = (6, 64, 0)
+        stock = {"iron_pickaxe": 1}
+        for error in (ApiError("stalled", "stalled_early"),
+                      ApiError("interrupted", "hurt", {"cause": "hurt"})):
+            with self.subTest(code=error.code):
+                world = CampGridWorld(
+                    blocks={**self._flat_floor(), chest: "chest"}, containers={chest: stock},
+                )
+                ex, state = world.session()
+                memo_for(state).set_camp(chest, chest=chest, stored_items=stock)
+                with patch.object(world, "move_to", side_effect=error):
+                    with self.assertRaises(Replan) as blocked:
+                        drive(ManageCampChest(mode="withdraw"), ex, state)
+                if error.code == "stalled":
+                    self.assertIsInstance(blocked.exception, EnvBlocked)
+                    self.assertEqual(ex.acts, ["move_to", "move_to"])
+                else:
+                    self.assertNotIsInstance(blocked.exception, EnvBlocked)
+                    self.assertEqual(failure(blocked.exception)[0], "interrupted")
+                    self.assertEqual(ex.acts, ["move_to"])
+
+    def test_withdraw_skips_covered_kit_and_opens_vault_barrel(self):
+        kit, vault = (4, 64, 0), (0, 64, 2)
+        kit_stock, vault_stock = {"iron_chestplate": 1}, {"iron_pickaxe": 1}
+        world = CampGridWorld(
+            blocks={**self._flat_floor(), kit: "chest", (4, 65, 0): "cobblestone",
+                    vault: "barrel", (0, 65, 2): "cobblestone"},
+            containers={kit: kit_stock, vault: vault_stock},
+        )
+        ex, state = world.session()
+        memo = memo_for(state)
+        memo.set_camp(kit, chest=kit, chest_role="kit", stored_items=kit_stock)
+        memo.set_camp(kit, chests={"vault": vault})
+        memo.update_camp_stored(vault_stock, role="vault")
+
+        drive(ManageCampChest(mode="withdraw"), ex, state)
+
+        self.assertNotIn("move_to", ex.acts)
+        self.assertEqual(state.count("iron_pickaxe"), 1)
+        self.assertEqual(world.containers[kit], kit_stock)
+        self.assertEqual(memo.get_camp()["stored_items"], kit_stock)
 
     def test_recover_corpse_collects_drops_clears_death_and_rejects_lava(self):
         drops = [
