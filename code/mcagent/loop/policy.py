@@ -30,6 +30,7 @@ from ..skills.items import AIR, PICKAXE_ORDER, PLACEABLE_BLOCKS, bare, best_axe,
 from ..skills.mine_return import (
     is_in_known_mine, mine_exit_pick_request, mine_exit_recovery_active, remember_mine_exit_block,
 )
+from ..skills.mining import WATER_BLOCKS
 from ..skills.nether_portal import nether_preflight_missing
 from ..skills.night_shelter import (
     NightShelter, NightShelterSiteBlocked, hostile_clear, is_night_pickaxe_window, is_night_shelter_window,
@@ -78,6 +79,7 @@ from .subgoals import item_available, tool_ready
 from .starter_skills import (
     CRAFT_TABLE_WORKSITE,
     CraftGear, CraftTableStanceBlocked,
+    MineStone, NightStarterStoneBlocked,
     PROTECTED_ZONES, can_afford_gear, eat_threat_reason, has_known_table, total_cobble, total_logs, total_planks,
     same_scout_recovery_area,
 )
@@ -603,6 +605,8 @@ class _EnvironmentBlock:
             return None
         if isinstance(error, NightShelterSiteBlocked) and not is_night_shelter_window(status):
             return None
+        if isinstance(error, NightStarterStoneBlocked) and shelter_at_stance(state, status) is not None:
+            return None  # The exposed scan does not describe a newly sealed worksite.
         if wake_on == "wheat_seed_search_ready":
             return None if wheat_seed_search_ready(state) else failure
         if wake_on == "shelter_hard_face":
@@ -2300,19 +2304,29 @@ class RulePlanner:
             and (blocked_site.floor in AIR or blocked_site.floor.endswith("_leaves"))
             and not state.is_in_sealed_shelter()
         )
+        shore_site = (
+            isinstance(blocked_site, NightShelterSiteBlocked) and blocked_site.floor in WATER_BLOCKS
+            and st.get("on_ground") is True
+            and isinstance(self.environment_block(MineStone.goal), NightStarterStoneBlocked)
+        )
         if (
             blocked_site and st.get("on_ground") is not False
             and safe_for_night_work(state, st, clear_dist=12.0, min_hp=0.0 if exposed_site else 16.0)
         ):
-            # 普通站位每生命每区块限一次；露天站位仍遵守技能冷却，但不能驻留到天亮。
             cell = self._env_recovery_cell(state)
-            if exposed_site or not self._env_recovery_counts.get(cell):
+            attempts = self._env_recovery_counts.get(cell, 0)
+            # Once per chunk, plus one bounded retry if the new water-floor stance has neither stone nor shelter.
+            extra_shore_scout = shore_site and attempts == 1
+            if exposed_site or attempts == 0 or extra_shore_scout:
                 if (scout := self._try_make("scout_island", {"radius": 12}, state)) is not None:
+                    if extra_shore_scout:
+                        self._env_recovery_counts[cell] = 2
+                        card_hit("C-364", "新站位脚下是水且无法采石封洞，用一次额外短程外迁")
                     self._env_recovery_counts.setdefault(cell, 1)
                     return PlanDecision(scout, "rule", "当前站位无法安全封洞，尝试外迁到附近陆地")
         if exposed_site:
             return None
-        return PlanDecision(None, "idle", f"夜间避险驻留 ({reason})")
+        return PlanDecision(None, "idle", f"夜间避险驻留 ({reason})", idle_wake_on="day" if shore_site else None)
 
     def _choose_night_pickaxe(self, state: State, st: Mapping[str, Any]) -> Optional[PlanDecision]:
         if (not is_night_pickaxe_window(st) or st.get("on_ground") is False

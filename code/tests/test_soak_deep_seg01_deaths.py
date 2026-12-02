@@ -23,6 +23,7 @@ from mcagent.skills import base as skill_base
 from mcagent.skills.combat_eval import TacticalDecision, counterattack_hostile, decide_combat_or_flee
 from mcagent.skills.escape import _is_ranged_los_blocked, _resolve_flee_vector
 from mcagent.skills.mine_return import return_to_surface_from_mine
+from mcagent.skills.night_shelter import NightShelter, NightShelterSiteBlocked
 from mcagent.skills.safety_escape import EmergencyEscape
 from mcagent.skills.testing import GridWorld, drive
 from mcagent.skills.voxel_cache import reset_all_voxel_caches, voxel_cache_for
@@ -452,6 +453,54 @@ class TestSoakDeepSeg01Deaths(unittest.TestCase):
         self.assertEqual({tuple(step["pos"]) for step in steps if step["op"] == "dig"}, near)
         self.assertEqual(state.count("cobblestone"), len(near))
         self.assertEqual(skill.verify_done(state, {}), "")
+
+    def test_night_stone_scan_miss_allows_one_more_shore_relocation_then_waits(self) -> None:
+        for wake in ("move", "dawn"):
+            with self.subTest(wake=wake):
+                w = _NightStarterWorld(
+                    pos=(0.5, 63.1, 0.9), items={"wooden_pickaxe": 1, "mangrove_planks": 8},
+                )
+                ex, state = w.session()
+                planner = RulePlanner(ledger=())
+                shelter_miss = NightShelterSiteBlocked(
+                    "脚下是水，未找到安全避难所", floor="water", searched_volume="脚下四格及四向出口",
+                )
+                planner.record_environment_block(NightShelter(), shelter_miss, state)
+                starter = planner.choose(state).skill
+                self.assertEqual((starter.name, starter.args["night_start"]), ("mine_stone", True))
+                with self.assertRaises(EnvBlocked) as missing:
+                    drive(starter, ex, state)
+                self.assertEqual(ex.acts, [])
+                planner.record_environment_block(starter, missing.exception, state)
+                self.assertEqual(planner.choose(state).skill.name, "scout_island")
+
+                # The first scout used the chunk's allowance and found another water-floor stance.
+                w.st["pos"] = [2.5, 63.1, 3.9]
+                state.set_status(w.status())
+                starter = planner.choose(state).skill
+                self.assertEqual(starter.name, "mine_stone")
+                with self.assertRaises(EnvBlocked) as missing:
+                    drive(starter, ex, state)
+                planner.record_environment_block(starter, missing.exception, state)
+                shelter = planner.choose(state).skill
+                self.assertEqual(shelter.name, "night_shelter")
+                planner.record_environment_block(shelter, shelter_miss, state)
+                scout = planner.choose(state).skill
+                self.assertEqual((scout.name, scout.args["radius"]), ("scout_island", 12))
+                # No movement from the second scout: do not redispatch scout or mining.
+                for _ in range(2):
+                    wait = planner.choose(state)
+                    self.assertIsNone(wait.skill)
+                    self.assertEqual(wait.idle_wake_on, "day")
+
+                if wake == "move":
+                    w.st["pos"] = [3.5, 63.1, 3.9]
+                else:
+                    w.st.update(is_day=True, time_of_day=1000)
+                state.set_status(w.status())
+                after_wake = planner.choose(state).skill
+                self.assertEqual(after_wake.name, "mine_stone")
+                self.assertEqual(after_wake.args["night_start"], wake == "move")
 
     def test_return_to_surface_places_cobblestone_step_in_open_cave_without_pickaxe(self) -> None:
         # 洞穴空腔内四周齐脚均为 air、脚下为 stone，背包无镐但有圆石 -> 必须放圆石台阶爬出而非秒返 False

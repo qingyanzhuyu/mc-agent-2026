@@ -3476,6 +3476,16 @@ class CraftGear(Skill):
         return f"craft_gear({target}) 结束但背包数量未增加" if state.count(target) <= before_counts.get(target, 0) else ""
 
 
+class NightStarterStoneBlocked(EnvBlocked):
+    def __init__(self) -> None:
+        super().__init__(
+            "夜间开局站位未观察到可安全触及的石头",
+            missing_predicate="reachable_night_starter_stone",
+            searched_volume="半径 5 格内最多 16 个暴露石块及站位视线",
+            wake_on="cell_inventory_or_night_changed",
+        )
+
+
 @register
 class MineStone(Skill):
     name = "mine_stone"
@@ -3815,8 +3825,11 @@ class MineStone(Skill):
             if not result.get("warning") and candidates:
                 yield from self._maybe_upgrade_pick(ex, state, remaining, check_safety=check_safety)
             self._check_dig_tool(state, result)
+        if not digs:
+            card_hit("C-364", "夜间开局原地无可安全触及石块，挂起该站位采石")
+            raise NightStarterStoneBlocked()
         if self._collected(state, start_cobble) <= 0:
-            raise Replan("夜间开局站位没有可安全触及的石头")
+            raise Replan("夜间开局已挖石，但未捡到圆石")
 
     def run(self, ex: "Executor", state: "State") -> Iterator[dict]:
         self._upgrade_spent = 0
