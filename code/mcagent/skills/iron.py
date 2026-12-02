@@ -44,7 +44,7 @@ from .mining import (
     dry_footing, matches_fluid, mine_step, prepare_mining_pick,
     safe_mine_column, try_craft_spare_stone_pick, under_feet,
 )
-from .nav import NavRouteBlocked, _hop_cluster, move_segmented, overlaps_player_aabb
+from .nav import NavRouteBlocked, SegmentedRouteLimit, _hop_cluster, move_segmented, overlaps_player_aabb
 from .observations import completed_advancements
 from .ore_ledger import (
     mine_reachable_ores_and_record, ore_category, query_harvestable_memo_ores,
@@ -805,6 +805,14 @@ def _approach_furnace(
     """Return a reachable stance, or None for a proven route miss or an active backoff."""
     stance = _furnace_stance(ex, state, dimension)
     scope, epoch = state.world_scope(), ex._preempt_epoch
+    hp, hurt = state.hp, state.last_hurt_at
+
+    def checked_stance():
+        current = _furnace_stance(ex, state, dimension)
+        if state.world_scope() != scope or ex._preempt_epoch != epoch:
+            raise Replan("接近熔炉期间被抢占或世界状态已变化")
+        return current
+
     origin = block_cell(stance["pos"])
     book = lease_book_for(state)
     if lease is None:
@@ -821,7 +829,9 @@ def _approach_furnace(
         return None
     err = None
     try:
-        moved = yield from move_or_fallback(ex, state, pos, purpose=SmeltIron.name, rng=2, timeout=30.0)
+        moved = yield from move_or_fallback(
+            ex, state, pos, purpose=SmeltIron.name, rng=2, timeout=30.0, allow_direct_after_segments=lease is not None,
+        )
     except Replan as exc:
         code, extra = failure(exc)
         if not _is_furnace_route_miss(exc, code, extra):
@@ -836,12 +846,32 @@ def _approach_furnace(
             message = str(err) if err is not None else moved["msg"]
         else:
             message = f"熔炉 {pos} 未到达交互距离"
-    after = _furnace_stance(ex, state, dimension)
-    if state.world_scope() != scope or ex._preempt_epoch != epoch:
-        raise Replan("接近熔炉期间被抢占或世界状态已变化")
+    after = checked_stance()
     if can_reach_block(ex, after, pos, reach=STATION_EYE_REACH):
         return after
     if lease is not None:
+        if (isinstance(err, SegmentedRouteLimit) and reason != "unreachable_recent"
+                and _dry_furnace_stance(stance) and _dry_furnace_stance(after)
+                and not state.in_safe_mode and (state.safety_intent or {}).get("severity") != "urgent"
+                and state.hp >= hp and state.last_hurt_at <= hurt):
+            card_hit("C-409", "租约炉分段预算或格簇受阻，补一次短超时直达")
+            try:
+                direct = _bounded_move_to(ex, pos, rng=2, timeout=15.0)
+            except Replan as exc:
+                code, extra = failure(exc)
+                if not _is_furnace_route_miss(exc, code, extra):
+                    raise
+                reason, message, err = code, str(exc), exc
+                yield rec("move_to", pos=pos, error_code=code, error_msg=message)
+                checked_stance()
+            else:
+                yield rec("move_to", direct, pos=pos)
+                if direct.get("interrupted_by") or direct.get("dimension_changed"):
+                    raise Replan("接近熔炉的移动被打断或切换维度")
+                after = checked_stance()
+                if can_reach_block(ex, after, pos, reach=STATION_EYE_REACH):
+                    return after
+                message = f"熔炉 {pos} 未到达交互距离"
         if reason != "unreachable_recent":
             book.record_iron_pickup_failure(lease, origin=origin)
         # Keep the usual retry delay; a stance-only wake could strand a deferred lease.

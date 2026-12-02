@@ -5,9 +5,10 @@ from unittest.mock import patch
 from mcagent.client import ApiError
 from mcagent.loop.starter_skills import GatherWood
 from mcagent.runtime import Replan
+from mcagent.skills import nav
 from mcagent.skills.base import failure, rec
 from mcagent.skills.mine_return import record_mine_trail
-from mcagent.skills.reach_check import move_or_fallback, reach_hint
+from mcagent.skills.reach_check import known_stair_route, move_or_fallback, reach_hint
 from mcagent.skills.testing import GridWorld, drive
 from mcagent.skills.world_memo import memo_for
 
@@ -28,7 +29,83 @@ class ReachCheckTests(unittest.TestCase):
         trail = [(3.5, 67, 0.5), (2.5, 66, 0.5), (1.5, 65, 0.5), state.pos]
         record_mine_trail(state, trail, scope=state.world_scope())
         self.assertEqual(reach_hint(state, trail[0]), "ok")
-        self.assertEqual(reach_hint(state, (3.5, 67, 1.5)), "too_high")
+        self.assertEqual(reach_hint(state, (3.5, 67, 2.5)), "ok")
+        self.assertEqual(reach_hint(state, (3.5, 67, 3.5)), "too_high")
+
+    def test_stair_neighbor_must_be_connected_to_the_start(self):
+        _, state = GridWorld().session()
+        trail = [(4.5, 68, 0.5), (3.5, 67, 0.5), (1.5, 65, 0.5), state.pos]
+        record_mine_trail(state, trail, scope=state.world_scope())
+        self.assertFalse(known_stair_route(state, (4, 68, 1)))
+
+    def test_deep_furnace_next_to_recorded_stairs_gets_more_hops(self):
+        target = (0, 24, 1)
+        ex, state = GridWorld(pos=(0.5, 52, 0.5), blocks={target: "furnace"}).session()
+        trail = [(i % 2 + 0.5, 52 - i, 0.5) for i in range(29)]
+        record_mine_trail(state, trail, scope=state.world_scope())
+        self.assertTrue(known_stair_route(state, target))
+
+        def walk_segments(ex, state, dest, *, grade, max_hops, **kwargs):
+            self.assertEqual(grade, (-6, 6))
+            self.assertGreaterEqual(max_hops, 8)
+            # Three good hops only reach Y=43; eight are needed to reach range.
+            for i in (3, 6, 9, 12, 16, 20, 24, 28):
+                yield rec("move_to", ex.move_to(pos=list(trail[i]), rng=0))
+            return state.refresh_status(ex.client, max_age_s=0)
+
+        with patch.object(nav, "move_segmented", side_effect=walk_segments):
+            result, _ = self._approach(ex, state, target, rng=2)
+        self.assertTrue(result["ok"])
+        self.assertEqual(state.pos, list(trail[-1]))
+
+    def test_segment_route_failures_get_one_gateway_move_with_remaining_budget(self):
+        target = (0.5, 36, 0.5)
+        for error in (
+            nav.SegmentedRouteLimit("分段移动耗尽路点或时间预算"),
+            nav.SegmentedRouteLimit("分段目标格簇暂不可达"),
+        ):
+            with self.subTest(error=error):
+                ex, state = GridWorld().session()
+                now = 10.0
+
+                def blocked(*args, **kwargs):
+                    nonlocal now
+                    now += 3.0
+                    yield from ()
+                    raise error
+
+                with (patch.object(nav, "move_segmented", side_effect=blocked),
+                      patch("mcagent.skills.reach_check.monotonic", side_effect=lambda: now),
+                      patch.object(ex, "move_to", wraps=ex.move_to) as move):
+                    result, _ = self._approach(ex, state, target, rng=2)
+                self.assertTrue(result["ok"])
+                move.assert_called_once_with(pos=list(target), rng=2, timeout=4 + 28 / 1.8 - 3,
+                                             retries=0, stop_on=("hurt", "death"))
+
+    def test_segment_failure_does_not_retry_after_deadline_or_hazard(self):
+        for hazard in ("deadline", "water", "unsafe_target"):
+            with self.subTest(hazard=hazard):
+                world = GridWorld()
+                ex, state = world.session()
+                now = 10.0
+
+                def blocked(*args, deadline, **kwargs):
+                    nonlocal now
+                    if hazard == "deadline":
+                        now = deadline
+                    elif hazard == "water":
+                        world.st["in_water"] = True
+                    else:
+                        raise nav.UnsafeSegmentedRoute("分段目标不是干燥落点")
+                    yield from ()
+                    raise nav.SegmentedRouteLimit("分段移动耗尽路点或时间预算")
+
+                with (patch.object(nav, "move_segmented", side_effect=blocked),
+                      patch("mcagent.skills.reach_check.monotonic", side_effect=lambda: now)):
+                    result, _ = self._approach(ex, state, (0.5, 36, 0.5), rng=2,
+                                               allow_direct_after_segments=hazard == "unsafe_target")
+                self.assertFalse(result["ok"])
+                self.assertNotIn("move_to", ex.acts)
 
     def test_recent_stall_keys_cell_origin_and_dimension_and_expires(self):
         world = GridWorld()
@@ -121,12 +198,12 @@ class ReachCheckTests(unittest.TestCase):
                 if not dirt:
                     self.assertGreaterEqual(sum(method == 'dig' for method, _ in world.calls), 2)
 
-    def _approach(self, ex, state, target, *, rng=0):
+    def _approach(self, ex, state, target, *, rng=0, **kwargs):
         events, result = [], {}
         ex.on_reach_fallback = events.append
 
         def flow():
-            result.update((yield from move_or_fallback(ex, state, target, purpose="scout_island", rng=rng)))
+            result.update((yield from move_or_fallback(ex, state, target, purpose="scout_island", rng=rng, **kwargs)))
 
         drive(flow(), ex)
         return result, [(e["stage"], e["ok"], e["reason"]) for e in events]

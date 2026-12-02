@@ -78,19 +78,32 @@ def log_base_stance(ex, state, log, *, protected):
 
 
 def known_stair_route(state, target):
-    """A recorded staircase must connect the current and target cells."""
+    """A contiguous recorded staircase must reach the target or a nearby stance."""
     from .mine_return import recorded_mine_waypoints
 
     start, end = block_cell(state.pos), block_cell(target)
+    near = False
     for trail in recorded_mine_waypoints(state):
         cells = list(map(block_cell, trail))
-        if start not in cells or end not in cells:
+        try:
+            i = cells.index(start)
+        except ValueError:
             continue
-        lo, hi = sorted((cells.index(start), cells.index(end)))
-        if all(abs(a[1] - b[1]) <= 1 and abs(a[0] - b[0]) + abs(a[2] - b[2]) == 1
-               for a, b in zip(cells[lo:hi], cells[lo + 1:hi + 1])):
+        if start == end:
             return True
-    return False
+        for step in (-1, 1):
+            previous = start
+            for j in range(i + step, -1 if step < 0 else len(cells), step):
+                x, y, z = cells[j]
+                if abs(y - previous[1]) > 1 or abs(x - previous[0]) + abs(z - previous[2]) != 1:
+                    break
+                if cells[j] == end:
+                    return True
+                near |= abs(x - end[0]) + abs(y - end[1]) + abs(z - end[2]) <= 2
+                previous = cells[j]
+    if near:
+        card_hit("C-409", "目标两格内接入已记录的连续矿梯")
+    return near
 
 
 def _protected(state, cell):
@@ -350,6 +363,7 @@ def _descending(ex, state, dest, rng, check, allow_edits, deadline):
 
 def move_or_fallback(
     ex, state, target, *, purpose, rng=1, timeout=None, allow_edits=True, reached=None, move_fields=None,
+    allow_direct_after_segments=False,
 ):
     """One bounded approach. Callers own candidate switching, resource identity and hang-up."""
     cell = block_cell(target)
@@ -443,20 +457,35 @@ def move_or_fallback(
         card_hit("C-405", "目标高差可局部爬升，跳过对高处终点的分段寻路")
     if segmented or hint == "ok" or known:
         try:
+            remaining = budget
             if segmented:
-                # Fall back to the gateway only if the segment planner did not send a request.
+                max_hops = max(3, min(12, math.ceil(distance / 3.0))) if long_move else 3
+                if max_hops > 3:
+                    card_hit("C-409", "远距分段寻路使用按距离放宽的跳数上限")
                 try:
                     arrived = yield from nav.move_segmented(
-                        ex, state, dest, rng=rng, max_hops=3, hop_timeout=min(8.0, budget), deadline=began + budget,
+                        ex, state, dest, rng=rng, max_hops=max_hops, hop_timeout=min(8.0, budget),
+                        deadline=began + budget,
                         grade=(-6, 6) if known else (-3, 2), shore_on_wet=False, reached=reached,
                     )
                     result = {"pos": arrived["pos"]}
-                except nav.NoObservedWaypoint:
-                    if not (hint == "ok" or known) or monotonic() >= began + budget:
+                except nav.NavRouteBlocked as exc:
+                    _reported_failure(exc, _ROUTE_ERRORS)
+                    legacy_direct = isinstance(exc, nav.NoObservedWaypoint) and (hint == "ok" or known)
+                    # Preserve local terrain recovery and callers' candidate limits when the route is unproven.
+                    long_retry = long_move and (known or allow_direct_after_segments
+                                                or isinstance(exc, nav.SegmentedRouteLimit))
+                    if (not (legacy_direct or long_retry) or wet_start or isinstance(exc, nav.UnsafeSegmentedRoute)
+                            or failure(exc)[0] == "unreachable_recent"):
                         raise
+                    retry_st = check()
+                    remaining = began + budget - monotonic()
+                    if remaining <= 0 or nav._wet(retry_st):
+                        raise
+                    if not legacy_direct:
+                        card_hit("C-409", "干地分段受阻且尚有时间，改走一次网关直达")
                     segmented = False
             if not segmented:
-                remaining = max(0.1, budget - (monotonic() - began)) if long_move else budget
                 result = ex.move_to(pos=list(target), rng=rng, timeout=remaining, retries=0, stop_on=_STOP)
                 yield rec("move_to", result, pos=list(target), **move_fields)
                 _checked(result)
@@ -547,7 +576,12 @@ def move_or_fallback(
     if not shore_attempted and nav._wet(state.st):
         if (yield from shore()) and _fits(state.pos, dest, rng):
             return {"ok": True, "pos": state.pos}
-    if err is None or (isinstance(err, nav.NavRouteBlocked) and failure(err)[0] not in _ROUTE_ERRORS):
-        err = unreachable(str(err or "未确认到达安全落脚点"))
+    if err is None:
+        err = unreachable("未确认到达安全落脚点")
+    elif isinstance(err, nav.SegmentedRouteLimit):
+        # Preserve the specific limit for lease pickup, without changing the public failure code.
+        err.__cause__ = ApiError("unreachable", str(err))
+    elif isinstance(err, nav.NavRouteBlocked) and failure(err)[0] not in _ROUTE_ERRORS:
+        err = unreachable(str(err))
     event("unreachable", False, start, str(err))
     return failed(err)

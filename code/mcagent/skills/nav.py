@@ -122,6 +122,14 @@ class NoObservedWaypoint(NavRouteBlocked):
     """No initial intermediate stance; no movement attempt was spent."""
 
 
+class SegmentedRouteLimit(NavRouteBlocked):
+    """Segment budget or cluster cooldown stopped the route, not a safety veto."""
+
+
+class UnsafeSegmentedRoute(NavRouteBlocked):
+    """Do not retry this route by skipping the segmented planner's safety checks."""
+
+
 def _nav_status(ex: "Executor", state: "State", previous: Optional[dict] = None) -> dict:
     st = state.refresh_status(ex.client, max_age_s=0)
     if (not st.get("pos") or st.get("ready") is False or st.get("alive") is False
@@ -287,7 +295,7 @@ def move_segmented(
         raise Replan("分段移动停止：身处岩浆，交由避险")
     if avoid_water and _wet(st):
         if not shore_on_wet or not (yield from escape_water_to_dry_shore(ex, state)):
-            raise NavRouteBlocked("分段移动停止：未能登上 8 格内干岸")
+            raise UnsafeSegmentedRoute("分段移动停止：未能登上 8 格内干岸")
         st = _nav_status(ex, state, st)
     dim = str(st.get("dimension") or "overworld")
     cache = voxel_cache_for(state)
@@ -301,20 +309,20 @@ def move_segmented(
     while not arrived(st["pos"]):
         cur = st["pos"]
         if (max_hops is not None and hops >= max_hops) or (deadline is not None and monotonic() >= deadline):
-            raise NavRouteBlocked("分段移动耗尽路点或时间预算")
+            raise SegmentedRouteLimit("分段移动耗尽路点或时间预算")
         if cache.is_unreachable(_HOP_BLACKLIST, _hop_cluster(cell), dimension=dim):
-            raise NavRouteBlocked(f"分段目标格簇暂不可达: {cell}")
+            raise SegmentedRouteLimit(f"分段目标格簇暂不可达: {cell}")
         limit = min(max_hop, 8.0 if _wet(st) else 10.0)
         distance = math.dist(cur, point)
         final = distance <= limit and grade[0] <= point[1] - cur[1] <= grade[1]
         if final:
             if fire_landing_blocked(ex, state, cell, dim):
-                raise NavRouteBlocked(f"分段目标为近期火格: {cell}")
+                raise UnsafeSegmentedRoute(f"分段目标为近期火格: {cell}")
             if avoid_water:
                 blocks = cache.get_blocks_batch(ex.client, _hop_stance(cell), dimension=dim)
                 if any(_wet_block(b) or bare(b.get("name")) in ("lava", "flowing_lava") for b in blocks.values()
                        ) or (rng < 1 and not _dry_stance(blocks, cell)):
-                    raise NavRouteBlocked(f"分段目标不是干燥落点: {cell}")
+                    raise UnsafeSegmentedRoute(f"分段目标不是干燥落点: {cell}")
             target = point
         else:
             target = _stand_waypoint(ex, state, dim, _corridor_waypoints(cur, point, limit, grade))
@@ -325,7 +333,7 @@ def move_segmented(
         if deadline is not None:
             budget = min(budget, deadline - monotonic())
             if budget <= 0:
-                raise NavRouteBlocked("分段观察耗尽时间预算")
+                raise SegmentedRouteLimit("分段观察耗尽时间预算")
         hops += 1
         st = yield from _move_hop(ex, state, st, target, dest=point, rng=rng if final else 0,
                                   timeout=budget, reason="segmented_move")
@@ -334,7 +342,7 @@ def move_segmented(
         if avoid_water and _wet(st):
             if shore_on_wet:
                 yield from escape_water_to_dry_shore(ex, state)
-            raise NavRouteBlocked("分段移动经过水域，停止原路线")
+            raise UnsafeSegmentedRoute("分段移动经过水域，停止原路线")
         if reached is not None and reached(st):
             return st
         if final and not arrived(st["pos"]):
