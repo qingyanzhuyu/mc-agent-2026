@@ -145,6 +145,7 @@ class EmergencyEscape(Skill):
 
     _start_pos: Optional[tuple[float, float, float]] = None
     _start_hostile_dist: Optional[float] = None
+    _start_flee_clearance: float = 6.0
     _sealed_corridor: bool = False
     _cover_taken: bool = False
     _pit_exit_threat: Optional[int] = None
@@ -207,6 +208,12 @@ class EmergencyEscape(Skill):
             hostile = st.get("nearest_hostile")
             dist = hostile.get("dist") if isinstance(hostile, Mapping) else None
             self._start_hostile_dist = dist if _is_number(dist) else None
+            if intent == "flee":
+                from .escape import flee_progress_start_dist
+                from .items import bare
+
+                name = bare(hostile.get("name")).strip().lower() if isinstance(hostile, Mapping) else ""
+                self._start_flee_clearance = flee_progress_start_dist(state, name)
             self._sealed_corridor = False
             self._cover_taken = False
             self._pit_exit_threat = None
@@ -294,7 +301,9 @@ class EmergencyEscape(Skill):
             hostile = st.get("nearest_hostile")
             if not isinstance(hostile, Mapping) or not hostile:
                 return ""
-            from .escape import FLEE_MIN_HORIZONTAL_PROGRESS, creeper_flee_clearance, short_range_flee_confirmed
+            from .escape import (
+                FLEE_MIN_HORIZONTAL_PROGRESS, creeper_flee_clearance, flee_stalled_from_range, short_range_flee_confirmed,
+            )
 
             h_name = str(hostile.get("name", "")).removeprefix("minecraft:").strip().lower()
             is_creeper = h_name == "creeper"
@@ -312,6 +321,9 @@ class EmergencyEscape(Skill):
                     card_hit("C-294", "苦力怕仍在旧 7m 验收范围外、但未达到新安全距")
                 card_hit("C-294", "未封道或进掩体，水平停滞且敌怪仍触发逃生")
                 return "脱离未完成：敌对生物仍处于近战威胁距离，水平位移不足 0.35m"
+            if flee_stalled_from_range(start, self._start_hostile_dist, st, start_clearance=self._start_flee_clearance):
+                card_hit("C-312", "逃生验收拒绝仅靠起跑时已满足的距离，交回主循环失败处理")
+                return "脱离未完成：远距撤退未产生 1.5m 水平位移，也未拉开 2m 敌距"
             if _is_number(dist) and dist >= safe_dist:
                 return ""
             if (

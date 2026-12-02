@@ -1,7 +1,8 @@
 """Short-range flee confirms observed retreat, not the last action's displacement."""
 import unittest
 
-from mcagent.client import ApiError
+from requests import ReadTimeout
+
 from mcagent.runtime import Replan
 from mcagent.skills.escape import _flee_hostile
 from mcagent.skills.safety_escape import EmergencyEscape
@@ -9,8 +10,9 @@ from mcagent.skills.testing import GridWorld, drive
 
 
 class PursuitWorld(GridWorld):
-    def __init__(self, name, initial_dist, *, sprint_moved, sprint_dist, timeout_dist=None):
+    def __init__(self, name, initial_dist, *, sprint_moved, sprint_dist, timeout_dist=None, health=20):
         super().__init__(blocks={(x, 63, z): "stone" for x in range(-20, 21) for z in range(-8, 9)})
+        self.st["health"] = health
         self.name = name
         self.sprint_moved = sprint_moved
         self.sprint_dist = sprint_dist
@@ -35,10 +37,47 @@ class PursuitWorld(GridWorld):
         self.calls.append(("move_to", {"stop_on": stop_on}))
         if self.timeout_dist is not None:
             self.observe_hostile(self.timeout_dist)
-        raise ApiError("timeout", "no further displacement during pathfinding")
+        raise ReadTimeout("no further displacement during pathfinding")
 
 
 class FleeProgressTests(unittest.TestCase):
+    def test_low_health_flee_timeout_with_no_retreat_is_not_completed(self):
+        for start_dist, after_dist in ((8.9, 8.9), (8.9, 9.1), (10.0, 10.0)):
+            with self.subTest(start_dist=start_dist, after_dist=after_dist):
+                world = PursuitWorld(
+                    "zombie", start_dist, health=7.0,
+                    sprint_moved=0, sprint_dist=start_dist, timeout_dist=after_dist,
+                )
+                ex, state = world.session()
+                start = state.pos
+                outcomes = []
+
+                def capture_flee():
+                    outcomes.append((yield from _flee_hostile(ex, state)))
+
+                steps = drive(capture_flee(), ex)
+                timed_out = next(i for i, step in enumerate(steps) if step.get("error_code") == "timeout")
+                recovery = [step for step in steps[timed_out + 1:] if step["op"] == "control"]
+                self.assertGreaterEqual(len({step["yaw"] for step in recovery}), 2)
+                self.assertEqual(outcomes, [False])
+                self.assertEqual(state.pos, start)
+
+                for _ in range(3):
+                    skill = EmergencyEscape(intent="flee")
+                    with self.assertRaisesRegex(Replan, "脱离未完成"):
+                        drive(skill, ex, state)
+                    self.assertNotEqual(skill.verify_done(state), "")
+                    self.assertEqual(state.pos, start)
+
+    def test_low_health_flee_accepts_real_retreat_or_new_clearance(self):
+        for moved, after_dist in ((1.5, 8.9), (0, 10.9)):
+            with self.subTest(moved=moved, after_dist=after_dist):
+                world = PursuitWorld("zombie", 8.9, health=7.0, sprint_moved=moved, sprint_dist=after_dist)
+                ex, state = world.session()
+                skill = EmergencyEscape(intent="flee")
+                drive(skill, ex, state)
+                self.assertEqual(skill.verify_done(state), "")
+
     def test_timeout_preserves_retreat_from_start(self):
         world = PursuitWorld("zombie", 2.0, sprint_moved=2.25, sprint_dist=3.25, timeout_dist=4.5)
         ex, state = world.session()

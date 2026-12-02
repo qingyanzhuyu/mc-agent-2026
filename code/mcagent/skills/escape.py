@@ -2153,6 +2153,31 @@ def creeper_flee_clearance(state: State) -> float:
     return max(8.5, max(urgent, effective_hostile_flee_dist(state, "creeper")) + 0.5)
 
 
+def flee_progress_start_dist(state: State, name: str) -> float:
+    # Once the attempt starts outside ordinary melee range, a larger policy
+    # radius or a latched intent can still require escape.
+    return creeper_flee_clearance(state) if name == "creeper" else 6.0
+
+
+def flee_stalled_from_range(
+    start_pos: Optional[tuple[float, float, float]], start_dist: Any, st: Mapping[str, Any],
+    *, start_clearance: float,
+) -> bool:
+    """Require fresh progress when starting at or beyond the ordinary clearance."""
+    if (not isinstance(start_dist, (int, float)) or isinstance(start_dist, bool)
+            or not math.isfinite(start_dist) or start_dist < start_clearance):
+        return False
+    hostile = st.get("nearest_hostile")
+    if not isinstance(hostile, Mapping) or not hostile:
+        return False
+    dist = hostile.get("dist")
+    if isinstance(dist, (int, float)) and not isinstance(dist, bool) and math.isfinite(dist) and dist >= start_dist + 2.0:
+        return False
+    pos = _valid_vec3(st.get("pos"))
+    return start_pos is None or pos is None or math.hypot(pos[0] - start_pos[0], pos[2] - start_pos[2]) < 1.5
+
+
+
 def short_range_flee_confirmed(
     start_pos: tuple[float, float, float], start_dist: Any, st: Mapping[str, Any], *, min_moved: float,
 ) -> bool:
@@ -2324,6 +2349,14 @@ def _flee_hostile(ex: "Executor", state: "State") -> Generator[dict, None, bool]
     h_dist_raw = hostile.get("dist") if isinstance(hostile, dict) else None
     h_dist = float(h_dist_raw) if isinstance(h_dist_raw, (int, float)) and not isinstance(h_dist_raw, bool) else 99.0
     is_creeper = h_name == "creeper"
+    start_clearance = flee_progress_start_dist(state, h_name)
+
+    def retreat_progress_ok(current: Mapping[str, Any]) -> bool:
+        if flee_stalled_from_range(start_pos, h_dist_raw, current, start_clearance=start_clearance):
+            card_hit("C-312", "远距起跑后既未有效位移也未拉开敌距，继续脱困或报告失败")
+            return False
+        return True
+
     recent_hurt_info = state.get_recent_hurt(max_age_s=6.0) if hasattr(state, "get_recent_hurt") else None
     hurt_src_now = str(recent_hurt_info.get("source") or "").strip().lower() if isinstance(recent_hurt_info, dict) else ""
     hurt_ent_now = recent_hurt_info.get("source_entity") if isinstance(recent_hurt_info, dict) and isinstance(recent_hurt_info.get("source_entity"), dict) else {}
@@ -2822,7 +2855,8 @@ def _flee_hostile(ex: "Executor", state: "State") -> Generator[dict, None, bool]
             if not isinstance(mid_hostile, dict) or not mid_hostile:
                 return True
             md = mid_hostile.get("dist")
-            if isinstance(md, (int, float)) and not isinstance(md, bool) and float(md) >= fast_safe_dist:
+            if (isinstance(md, (int, float)) and not isinstance(md, bool)
+                    and float(md) >= fast_safe_dist and retreat_progress_ok(st_mid)):
                 return True
             cur_fast_dist = float(md) if isinstance(md, (int, float)) and not isinstance(md, bool) else cur_fast_dist
             ux, uz, h_pos = _resolve_flee_vector(ex, px, py, pz, mid_hostile, cache, dim, state=state)
@@ -2833,10 +2867,11 @@ def _flee_hostile(ex: "Executor", state: "State") -> Generator[dict, None, bool]
             if not isinstance(ah, dict) or not ah:
                 return True
             ad = ah.get("dist")
-            if isinstance(ad, (int, float)) and not isinstance(ad, bool) and float(ad) >= effective_hostile_flee_dist(state, h_name):
+            if (isinstance(ad, (int, float)) and not isinstance(ad, bool)
+                    and float(ad) >= effective_hostile_flee_dist(state, h_name) and retreat_progress_ok(st_after_fast)):
                 return True
             return (math.hypot(px - start_pos[0], pz - start_pos[2]) >= FLEE_MIN_HORIZONTAL_PROGRESS
-                    and math.dist(start_pos, (px, py, pz)) >= 3.0)
+                    and math.dist(start_pos, (px, py, pz)) >= 3.0 and retreat_progress_ok(st_after_fast))
 
     # 水中逃敌严禁直接走 5s 阻塞 move_to 跨河寻路（Mineflayer 在水中极易卡死原地上下扑腾 4-5 秒被溺尸三叉戟点杀）：
     # 改用短步疾跑游泳（800ms）优先游向远离敌怪的安全干岸；按水平位移 Δxz 判停滞防上下扑腾假位移，
@@ -2882,7 +2917,8 @@ def _flee_hostile(ex: "Executor", state: "State") -> Generator[dict, None, bool]
                     if not isinstance(nh_bank, dict) or not nh_bank:
                         return True
                     bd = nh_bank.get("dist")
-                    if isinstance(bd, (int, float)) and not isinstance(bd, bool) and float(bd) >= water_safe_dist:
+                    if (isinstance(bd, (int, float)) and not isinstance(bd, bool)
+                            and float(bd) >= water_safe_dist and retreat_progress_ok(st_cur)):
                         return True
                     ux, uz, h_pos = _resolve_flee_vector(
                         ex, px, py, pz, nh_bank, cache, dim, state=state, avoid_water=True, in_water=False,
@@ -3024,7 +3060,8 @@ def _flee_hostile(ex: "Executor", state: "State") -> Generator[dict, None, bool]
                 if not isinstance(nh_sw, dict) or not nh_sw:
                     return True
                 sd = nh_sw.get("dist")
-                if isinstance(sd, (int, float)) and not isinstance(sd, bool) and float(sd) >= water_safe_dist:
+                if (isinstance(sd, (int, float)) and not isinstance(sd, bool)
+                        and float(sd) >= water_safe_dist and retreat_progress_ok(st_cur)):
                     return True
                 ux, uz, h_pos = _resolve_flee_vector(
                     ex, px, py, pz, nh_sw, cache, dim, state=state, avoid_water=True, in_water=False,
@@ -3040,6 +3077,7 @@ def _flee_hostile(ex: "Executor", state: "State") -> Generator[dict, None, bool]
                 and not isinstance(sd, bool)
                 and float(sd) >= water_safe_dist
                 and not st_cur.get("submerged")
+                and retreat_progress_ok(st_cur)
             ):
                 return True
             ux, uz, h_pos = _resolve_flee_vector(
@@ -3057,6 +3095,7 @@ def _flee_hostile(ex: "Executor", state: "State") -> Generator[dict, None, bool]
                 and isinstance(ed, (int, float))
                 and not isinstance(ed, bool)
                 and float(ed) >= effective_hostile_flee_dist(state, h_name)
+                and retreat_progress_ok(st_cur)
             ):
                 return True
             return total_sw_xz >= 2.5
@@ -3118,7 +3157,8 @@ def _flee_hostile(ex: "Executor", state: "State") -> Generator[dict, None, bool]
                 st_blk = _refresh_status(ex, state)
                 if st_blk.get("alive") is False:
                     return False
-                if not is_ranged and short_range_flee_confirmed(start_pos, h_dist_raw, st_blk, min_moved=2.0):
+                if (not is_ranged and short_range_flee_confirmed(start_pos, h_dist_raw, st_blk, min_moved=2.0)
+                        and retreat_progress_ok(st_blk)):
                     return True
                 st_cur = st_blk
                 bpos = st_blk.get("pos")
@@ -3141,7 +3181,8 @@ def _flee_hostile(ex: "Executor", state: "State") -> Generator[dict, None, bool]
                     return True
                 bd_blk = nh_blk.get("dist")
                 safe_blk_dist = creeper_flee_clearance(state) if is_creeper else max(6.0, effective_hostile_flee_dist(state, h_name))
-                if isinstance(bd_blk, (int, float)) and not isinstance(bd_blk, bool) and float(bd_blk) >= safe_blk_dist:
+                if (isinstance(bd_blk, (int, float)) and not isinstance(bd_blk, bool)
+                        and float(bd_blk) >= safe_blk_dist and retreat_progress_ok(st_blk)):
                     return True
                 ux, uz, h_pos = _resolve_flee_vector(
                     ex, px, py, pz, nh_blk, cache, dim, state=state, avoid_water=True, in_water=False,
@@ -3180,19 +3221,21 @@ def _flee_hostile(ex: "Executor", state: "State") -> Generator[dict, None, bool]
                 st_pb = _refresh_status(ex, state)
                 if st_pb.get("alive") is False:
                     return False
-                if not is_ranged and short_range_flee_confirmed(start_pos, h_dist_raw, st_pb, min_moved=2.0):
+                if (not is_ranged and short_range_flee_confirmed(start_pos, h_dist_raw, st_pb, min_moved=2.0)
+                        and retreat_progress_ok(st_pb)):
                     return True
                 nh_pb = st_pb.get("nearest_hostile") or {}
                 if not isinstance(nh_pb, dict) or not nh_pb:
                     return True
                 d_pb = nh_pb.get("dist")
                 safe_pb_dist = creeper_flee_clearance(state) if is_creeper else effective_hostile_flee_dist(state, h_name)
-                if isinstance(d_pb, (int, float)) and not isinstance(d_pb, bool) and d_pb >= safe_pb_dist:
+                if (isinstance(d_pb, (int, float)) and not isinstance(d_pb, bool)
+                        and d_pb >= safe_pb_dist and retreat_progress_ok(st_pb)):
                     return True
                 p_pb = st_pb.get("pos")
                 if p_pb and len(p_pb) >= 3:
                     moved_pb = math.hypot(float(p_pb[0]) - px, float(p_pb[2]) - pz)
-                    if moved_pb >= 1.5:
+                    if moved_pb >= 1.5 and retreat_progress_ok(st_pb):
                         return True
                     if moved_pb < 0.35:
                         _record_blocked_yaw(state, dim, px, pz, safe_pb)
@@ -3212,9 +3255,11 @@ def _flee_hostile(ex: "Executor", state: "State") -> Generator[dict, None, bool]
         if burst:
             dist_now = hostile_now.get("dist")
             safe_burst_dist = creeper_flee_clearance(state) if is_creeper else max(6.0, effective_hostile_flee_dist(state, h_name))
-            if (not hostile_now or short_range_flee_confirmed(start_pos, h_dist_raw, st_cur, min_moved=1.5)
-                    or (isinstance(dist_now, (int, float)) and not isinstance(dist_now, bool)
-                        and dist_now >= safe_burst_dist)):
+            if not hostile_now or (
+                (short_range_flee_confirmed(start_pos, h_dist_raw, st_cur, min_moved=1.5)
+                 or (isinstance(dist_now, (int, float)) and not isinstance(dist_now, bool) and dist_now >= safe_burst_dist))
+                and retreat_progress_ok(st_cur)
+            ):
                 return True
             ux, uz, h_pos = _resolve_flee_vector(
                 ex, px, py, pz, hostile_now, cache, dim, state=state, avoid_water=True,
@@ -3240,9 +3285,14 @@ def _flee_hostile(ex: "Executor", state: "State") -> Generator[dict, None, bool]
     move_error = yield from _move_to_error(
         ex, [round(px + ux * flee_stride, 2), py, round(pz + uz * flee_stride, 2)], rng=2, timeout=2.2,
     )
-    moved = not move_error
+    st_after = _refresh_status(ex, state)
+    if st_after.get("alive") is False:
+        return False
+    # A successful pathfinder reply does not prove movement. Reuse the same
+    # guarded breach/pivot fallback as a timeout if a distant retreat stalled.
+    moved = not move_error and retreat_progress_ok(st_after)
     if not moved:
-        st_retry = _refresh_status(ex, state)
+        st_retry = st_after
         rpos = st_retry.get("pos")
         if isinstance(rpos, (list, tuple)) and len(rpos) >= 3:
             px, py, pz = float(rpos[0]), float(rpos[1]), float(rpos[2])
@@ -3385,7 +3435,7 @@ def _flee_hostile(ex: "Executor", state: "State") -> Generator[dict, None, bool]
                 if shield_up:
                     _set_shield(ex, state, False)
 
-    st_after = _refresh_status(ex, state)
+        st_after = _refresh_status(ex, state)
     if st_after.get("alive") is False:
         return False
     after_hostile = st_after.get("nearest_hostile") or {}
@@ -3414,15 +3464,19 @@ def _flee_hostile(ex: "Executor", state: "State") -> Generator[dict, None, bool]
         return True
     after_name = bare(after_hostile.get("name")).strip().lower()
     safe_dist = creeper_flee_clearance(state) if after_name == "creeper" else effective_hostile_flee_dist(state, after_name)
-    if (after_dist := after_hostile.get("dist")) is not None and float(after_dist) >= safe_dist:
+    after_dist = after_hostile.get("dist")
+    if (isinstance(after_dist, (int, float)) and not isinstance(after_dist, bool)
+            and after_dist >= safe_dist and retreat_progress_ok(st_after)):
         return True
     after_pos = _valid_vec3(st_after.get("pos"))
     stalled = after_pos is not None and math.hypot(
         after_pos[0] - start_pos[0], after_pos[2] - start_pos[2],
     ) < FLEE_MIN_HORIZONTAL_PROGRESS
-    if not is_ranged and short_range_flee_confirmed(start_pos, h_dist_raw, st_after, min_moved=1.5):
+    if (not is_ranged and short_range_flee_confirmed(start_pos, h_dist_raw, st_after, min_moved=1.5)
+            and retreat_progress_ok(st_after)):
         return True
-    if not stalled and after_pos is not None and math.dist(start_pos, after_pos) >= 1.5:
+    if (not stalled and after_pos is not None and math.dist(start_pos, after_pos) >= 1.5
+            and retreat_progress_ok(st_after)):
         if isinstance(h_pos, (list, tuple)) and len(h_pos) >= 3:
             return math.dist(after_pos, h_pos[:3]) > math.dist(start_pos, h_pos[:3]) + 0.5
         return True
