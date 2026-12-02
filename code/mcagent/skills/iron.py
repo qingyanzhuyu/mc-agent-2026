@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import math
 import time
+from contextlib import closing
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Callable, Collection, Generator, Iterator, Optional, Sequence
 from weakref import WeakKeyDictionary
@@ -17,8 +18,8 @@ from ..runtime import EnvBlocked, Replan, has_equipped_armor
 from .base import Param, Skill, _COOLDOWN, failure, rec
 from .batch_dig import FAST_DIG_REACH
 from .field import (
-    DropPickupUnconfirmed, LocalMoveMiss, _fresh_block, _grounded, clear_placement_cover,
-    collect_drops, is_placement_space, move_local, settle_local_status,
+    DropPickupUnconfirmed, LocalMoveMiss, _drop_name, _fresh_block, _grounded, clear_placement_cover,
+    collect_drops, is_placement_space, move_local, scan_entities, settle_local_status,
 )
 from .furnace import collect_furnace, load_furnace
 from .furnace_lease import (
@@ -955,6 +956,76 @@ def _fuel_batches(stock, fuels, remaining: int) -> tuple[list[tuple[str, int, in
     return plan, remaining
 
 
+def _pickup_stair_coal(
+    ex: "Executor", state: "State", landing: Cell, *, epoch: int, scope: tuple[str, int, int],
+) -> Generator[dict, None, Cell | None]:
+    """Give the first ingot one optional fuel move on a level, observed floor."""
+    if not callable(getattr(ex.client, "get_entities", None)):
+        return None
+    fuels = _fuels_for(state)
+    if not _fuel_batches(state.count, fuels, 1)[1]:
+        return None
+
+    hp, hurt_at = state.hp, state.last_hurt_at
+    scan = scan_entities(ex, state, "item", radius=2)
+    # Landing or the scan can already have picked up enough coal without moving.
+    state.invalidate_inventory()
+    state.refresh_inventory(ex.client)
+    if not scan["ready"] or not _fuel_batches(state.count, fuels, 1)[1]:
+        return None
+    before = state.refresh_status(ex.client, max_age_s=0)
+    _check_ore_context(ex, state, epoch, scope)
+    if state.hp < hp or state.last_hurt_at > hurt_at:
+        raise _UnsafeOreBatch("阶梯拾煤前受击，停止探矿")
+    if (before.get("alive") is not True or before.get("ready") is not True
+            or not before.get("pos") or block_cell(before["pos"]) != landing
+            or not _batch_footing(before) or not dry_footing(ex, landing, SOLID_SUPPORT)):
+        return None
+    x, y, z = landing
+    for entity in scan["entities"]:
+        if _drop_name(entity) != "coal":
+            continue
+        cell = block_cell(entity["pos"])
+        nx, ny, nz = cell
+        if ny != y or abs(nx - x) + abs(nz - z) > 1:
+            continue
+        if cell == landing:
+            if math.dist(before["pos"], entity["pos"]) <= 0.5:
+                return None  # Already in pickup range; no pathfinding.
+        elif not dry_footing(ex, cell, SOLID_SUPPORT):
+            continue
+
+        _check_ore_context(ex, state, epoch, scope)
+        if state.hp < hp or state.last_hurt_at > hurt_at:
+            raise _UnsafeOreBatch("阶梯拾煤前受击，停止探矿")
+        # Pin the goal to verified ground instead of following a moving entity.
+        dest = [nx + 0.5, float(ny), nz + 0.5]
+        card_hit("C-281", "落稳且缺首锭燃料，沿已核验实底尝试一次拾煤")
+        try:
+            receipt = ex.move_to(pos=dest, rng=0, timeout=4, retries=0, stop_on=("hurt", "death"))
+        except Replan as err:
+            code, extra = failure(err)
+            if code not in (*NAV_FAIL_CODES, "timeout", "stalled_early") or _is_ore_preemption(err, code):
+                raise
+            yield rec("move_to", pos=dest, reason="stair_coal_pickup", error_code=code, error=extra)
+        else:
+            yield rec("move_to", receipt, pos=dest, reason="stair_coal_pickup")
+            _check_ore_receipt(receipt)
+
+        after = settle_local_status(ex, state)
+        _check_ore_context(ex, state, epoch, scope)
+        actual = block_cell(after["pos"]) if after.get("pos") else None
+        if (actual not in (landing, cell) or not _batch_footing(after)
+                or after.get("ready") is not True or after.get("alive") is not True
+                or state.hp < hp or state.last_hurt_at > hurt_at
+                or not dry_footing(ex, actual, SOLID_SUPPORT)):
+            raise _UnsafeOreBatch("阶梯拾煤后未确认原地或相邻干燥落脚，停止探矿")
+        state.invalidate_inventory()
+        state.refresh_inventory(ex.client)
+        return actual
+    return None
+
+
 def _fuel_shortfall(count: int, remaining: int) -> Replan:
     return Replan(
         f"检查背包煤/木板/原木后燃料不足：需冶炼 {count} 个，"
@@ -1628,6 +1699,8 @@ class SmeltIron(Skill):
             heading = self._initial_heading(start, excluded.points)
         waypoints: list[list[float]] = [[start[0] + 0.5, float(start_y), start[2] + 0.5]]
         cave_edges = _cave_edges_for(state, trail_scope)
+        pickup_attempted = False
+        prospect_epoch = ex._preempt_epoch
 
         def observe_step(status: dict) -> list | None:
             candidates = self._ore_candidates(
@@ -1637,7 +1710,7 @@ class SmeltIron(Skill):
             if candidates or state.count("raw_iron") or state.count("raw_iron_block"):
                 return candidates
             # Count landings, not cuts or retries; entering the iron band never adds an extra scan.
-            if not in_reach_only and (completed_steps + 1) % PROSPECT_WIDE_STRIDE == 0:
+            if not in_reach_only and completed_steps % PROSPECT_WIDE_STRIDE == 0:
                 return self._ore_candidates(ex, state, excluded=excluded, status=status) or None
             return None
 
@@ -1764,9 +1837,19 @@ class SmeltIron(Skill):
                     break
                 visited.add((pos[0], pos[2]))
                 try:
-                    dest, observation = yield from mine_step(
-                        ex, state, pos, after_step=observe_step, spare_pick_reserved=visited,
-                    )
+                    coal_cut = False
+                    with closing(mine_step(
+                        ex, state, pos, collect_ores=_IRON_VEIN_ORES, spare_pick_reserved=visited,
+                    )) as cuts_flow:
+                        while True:
+                            try:
+                                step = next(cuts_flow)
+                            except StopIteration as done:
+                                dest, _ = done.value
+                                break
+                            if step["op"] == "dig" and step["result"].get("dug") in _COAL_ORES:
+                                coal_cut = True
+                            yield step
                 except MineStepUnsafe as err:
                     if err.reason == "cave_breach" and err.origin is not None and err.plugged_cell is not None:
                         if state.world_scope() != trail_scope:
@@ -1809,6 +1892,18 @@ class SmeltIron(Skill):
                         memo.update_mine_shaft(
                             dimension=dim, lowest_y=int(pos[1]), lowest_pos=pos, heading=heading,
                         )
+                if coal_cut and not pickup_attempted:
+                    landing = block_cell(dest)
+                    pickup_cell = yield from _pickup_stair_coal(
+                        ex, state, landing, epoch=prospect_epoch, scope=trail_scope,
+                    )
+                    if pickup_cell is not None:
+                        pickup_attempted = True
+                        if pickup_cell != landing:
+                            px, py, pz = pickup_cell
+                            waypoints.append([px + 0.5, float(py), pz + 0.5])
+                            visited.add((px, pz))
+                observation = observe_step(state.st)
                 if observation is not None:
                     if state.count("raw_iron_block"):
                         yield from self._unpack_raw_iron_blocks(ex, state)
@@ -1840,7 +1935,7 @@ class SmeltIron(Skill):
                 state,
                 level_y=SHALLOW_IRON_Y,
                 target_ores=IRON_ORES,
-                bonus_ores=("coal_ore", "deepslate_coal_ore"),
+                bonus_ores=_COAL_ORES,
                 scan_radius=16,
                 max_length=16,
                 scan_stride=3,

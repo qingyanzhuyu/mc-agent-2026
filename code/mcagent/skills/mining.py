@@ -353,6 +353,7 @@ def _recenter_stance(ex: Executor, state: State, dest: list[float], *, landing: 
 def mine_step(ex: Executor, state: State, pos: Sequence[int], *,
               allowed_picks: frozenset[str] = STONE_OR_BETTER_PICKS,
               solid: frozenset[str] = SOLID_SUPPORT,
+              collect_ores: Collection[str] | None = None,
               after_dig: Callable[[], Generator[dict, None, Any]] | None = None,
               after_step: Callable[[dict], Any] | None = None,
               plug_caves: bool = True,
@@ -364,6 +365,7 @@ def mine_step(ex: Executor, state: State, pos: Sequence[int], *,
     The per-cut after_dig guard can still stop before descent with (None, evidence).
     Otherwise return the landing waypoint and the optional after_step observation.
     Spare-pick recovery is opt-in; supplied columns must stay open for travel.
+    With a target list, only those ores request collection during the cuts.
     """
     if len(pos) != 3 or any(type(axis) is not int for axis in pos):
         raise Replan("阶梯落点需要三个整数坐标")
@@ -492,10 +494,19 @@ def mine_step(ex: Executor, state: State, pos: Sequence[int], *,
         if name in _CLEAR_AIR:
             known_air_set.add((x, y + dy, z))
             continue
+        collect = name.endswith("_ore") if collect_ores is None else name in collect_ores
+        if collect_ores is not None:
+            from .ore_ledger import required_picks_for_ore
+
+            required = required_picks_for_ore(name)
+            if required and not any(pick in allowed_picks and state.count(pick) for pick in required):
+                raise MineStepUnsafe("cut", f"探矿阶梯开凿 {target} 的 {name} 缺所需等级的镐")
+            if required and not collect and name.endswith("_ore"):
+                card_hit("C-281", f"必切副矿 {name} 关闭挖掘内拾取")
         try:
-            # 阶梯开凿非矿石填充块不启用 collect，防止服务端寻路捡圆石把角色提前拉进半挖坑位
+            # Do not let drop pathfinding pull the bot into a half-cut column.
             with track_local_mutation(ex, state, target, dimension=str(current.get("dimension") or "overworld")):
-                result = ex.dig(target, collect=name.endswith("_ore"))
+                result = ex.dig(target, collect=collect, stop_on=("hurt", "death"))
         except Replan as exc:
             code, _ = failure(exc)
             after_err = state.refresh_status(ex.client, max_age_s=0)
@@ -504,7 +515,9 @@ def mine_step(ex: Executor, state: State, pos: Sequence[int], *,
                     and grounded_at(after_err, origin)):
                 raise MineStepUnsafe("cut", f"探矿阶梯开凿 {target} 返回 {code}，改试其他方向") from exc
             raise
-        yield rec("dig", result, pos=target)
+        yield rec("dig", result, pos=target, collect=collect)
+        if result.get("interrupted_by") or result.get("dimension_changed"):
+            raise Replan("探矿阶梯开凿中断或切换维度，停止下行")
         dug = True
         state.refresh_inventory(ex.client)
         if result.get("warning"):
