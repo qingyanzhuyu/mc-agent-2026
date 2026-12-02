@@ -2378,11 +2378,14 @@ class RulePlanner:
         held_hubs = set(self._hub_suspensions)
         if ignore_mainline_suspensions:
             held_hubs.difference_update(CORE_MAINLINE_GOALS)
-        suspended = (
-            {g.id for g in active_goals if self._environment_blocks and self._block_for_goal(g, state)}
-            | self._abandoned_goals
-            | held_hubs
-        )
+        suspended = self._abandoned_goals | held_hubs
+        if self._environment_blocks:
+            checked = {g.id for g in active_goals}
+            checked.update(pid for g in active_goals if g.requires_landmarks for pid in g.prereq_goals)
+            suspended.update(
+                gid for gid in checked
+                if (goal := self.ledger_map.get(gid)) is not None and self._block_for_goal(goal, state)
+            )
         chain_available = None
         if opportunity_reasons is not None:
             status, memo = state.snapshot(), memo_for(state)

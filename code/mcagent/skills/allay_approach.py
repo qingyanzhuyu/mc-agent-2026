@@ -8,10 +8,11 @@ from weakref import WeakKeyDictionary
 from ..cardhit import card_hit
 from ..client import FATAL, ApiError
 from ..runtime import Executor, Replan, State
-from .base import failure, rec
+from .base import failure
 from .field import scan_entities
 from .landmark_nav import select_landmark_anchor, walk_to_landmark_anchor
 from .mine_return import has_open_mine_ceiling, is_in_known_mine, is_underground_in_mine, return_to_surface_from_mine
+from .nav import NavRouteBlocked
 from .sightline import Cell, Point3, block_cell, point3
 
 OUTPOST = "pillager_outpost"
@@ -137,12 +138,13 @@ def approach_allay_outpost(ex: Executor, state: State):
     scope, epoch, hp = state.world_scope(), ex._preempt_epoch, state.hp
     dim, cell = anchor
     try:
-        receipt = yield from walk_to_landmark_anchor(ex, cell, label=OUTPOST)
+        yield from walk_to_landmark_anchor(ex, state, st, cell, label=OUTPOST)
     except Replan as err:
         code, extra = failure(err)
         watchdog = code == "stalled" and str(err) == "stalled_early"
         cause = extra.get("cause") or extra.get("interrupted_by")
-        if (not (code == "path_not_found" or watchdog) or (cause and not (watchdog and cause == "stop"))
+        if (not (isinstance(err, NavRouteBlocked) or code == "path_not_found" or watchdog)
+                or (cause and not (watchdog and cause == "stop"))
                 or extra.get("target_unloaded") or extra.get("dimension_changed")):
             raise
         state.refresh_status(ex.client, max_age_s=0)
@@ -166,13 +168,8 @@ def approach_allay_outpost(ex: Executor, state: State):
             now + _BACKOFF_S,
         ))
         card_hit("C-200", f"{code} 暂避: {dim} {cell} 起步 {block_cell(pos)}")
-        if in_mine:
-            # The failed move already used this step's action slot. Give Safety a turn before recovering.
-            yield rec("move_to", error_code=code, reason="allay_outpost_approach", landmark=OUTPOST)
-            if safe_context():
-                card_hit("C-200", "地下前哨站寻路已失败，交已有矿道返表")
-                yield from return_to_surface_from_mine(ex, state, max_climb_steps=0)
+        if in_mine and safe_context():
+            card_hit("C-200", "地下前哨站寻路已失败，交已有矿道返表")
+            yield from return_to_surface_from_mine(ex, state, max_climb_steps=0)
         raise AllayApproachDeferred(str(err)) from err
-    if (reason := receipt.get("interrupted_by")) or receipt.get("dimension_changed"):
-        raise Replan("前哨站接近被中断") from ApiError("interrupted", "前哨站接近被中断", {"cause": reason})
     return True

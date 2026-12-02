@@ -701,6 +701,22 @@ class DiscoverStructureSkillTests(unittest.TestCase):
         self.assertTrue(memo_for(state).has_landmark("trial_chambers", dimension="overworld"))
         self.assertEqual(skill.verify_done(state), "")
 
+    def test_discover_uses_safe_hops_for_trial_chambers_recorded_beyond_local_scan(self) -> None:
+        blocks = {(x, 63, z): "grass_block" for x in range(100) for z in range(-2, 3)}
+        blocks[96, 63, 0] = "trial_spawner"
+        world = _SurveyGridWorld(blocks=blocks, dimension="overworld", biome="plains",
+                                 items={"iron_pickaxe": 1, "shield": 1})
+        ex, state = world.session()
+        memo_for(state).record_landmark("trial_chambers", (96, 63, 0))
+        skill = DiscoverStructure(structure="trial_chambers", radius=48)
+        start = tuple(state.pos)
+        drive(skill, ex, state)
+        self.assertGreaterEqual(len(world.move_calls), 4)
+        for a, b in zip([start, *world.move_calls], world.move_calls):
+            self.assertLessEqual(math.dist(a, b), 28)
+        self.assertLessEqual(math.dist(state.pos, (96.5, 64, 0.5)), 2)
+        self.assertEqual(skill.verify_done(state), "")
+
     def test_discover_nether_fortress_in_nether(self) -> None:
         extra = {
             (18, 63, 0): "nether_bricks",

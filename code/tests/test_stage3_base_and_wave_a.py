@@ -976,7 +976,7 @@ class DecoratedPotSherdsTests(_WaveATestBase):
             drive(DecoratedPotSherds(), ex, state)
 
     def test_navigates_to_known_trial_chambers_landmark_when_pots_out_of_range(self) -> None:
-        blocks = {**_flat(-4, 4, -4, 4, y=63), **_flat(76, 84, -4, 4, y=63)}
+        blocks = _flat(-4, 84, -4, 4, y=63)
         for cell in ((82, 64, 0), (82, 64, 1), (80, 64, -2), (82, 64, -1)):
             blocks[cell] = "decorated_pot"
         blocks[(78, 64, 0)] = "crafting_table"
@@ -1695,7 +1695,7 @@ class LeashFrogVariantsTests(_WaveATestBase):
                 reset_all_voxel_caches()
                 dim = "the_nether" if warm_biome == "nether_wastes" else "overworld"
                 start_biome = "plains"
-                blocks = {**_flat(-4, 4, -4, 4, y=63), **_flat(76, 84, -4, 4, y=63)}
+                blocks = _flat(-4, 84, -4, 4, y=63)
                 world = WaveAWorld(
                     pos=(0.5, 64.0, 0.5),
                     dimension=dim,
@@ -1913,7 +1913,7 @@ class CollectFroglightsTests(_WaveATestBase):
         self.assertFalse(state.st.get("blocking", False))
 
     def test_ranged_split_and_memo_anchor_navigation_to_basalt_deltas(self) -> None:
-        blocks = {**_flat(-4, 4, -4, 4, y=63, block="netherrack"), **_flat(56, 68, -4, 4, y=63, block="basalt")}
+        blocks = {**_flat(-4, 55, -4, 4, y=63, block="netherrack"), **_flat(56, 68, -4, 4, y=63, block="basalt")}
         world = WaveAWorld(
             pos=(0.5, 64.0, 0.5),
             dimension="the_nether",

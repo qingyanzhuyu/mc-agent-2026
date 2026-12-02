@@ -970,7 +970,7 @@ class UnlockOminousVaultTests(_WaveCTestBase):
 
     def test_landmark_nav_to_trial_chambers_and_low_hp_retreat_with_posture_cleanup(self) -> None:
         # Subcase A: ominous vault outside radius 48 -> navigates via trial_chambers landmark and unlocks
-        blocks = {**_flat(-4, 4, -4, 4, y=63), **_flat(86, 94, -4, 4, y=63), (91, 64, 0): "vault"}
+        blocks = {**_flat(-4, 94, -4, 4, y=63), (91, 64, 0): "vault"}
         w_nav = WaveCWorld(
             pos=(0.5, 64.0, 0.5),
             blocks=blocks,
@@ -1394,7 +1394,7 @@ class WinMicroVillageRaidTests(_WaveCTestBase):
 
     def test_raid_landmark_nav_to_village_and_bunker_and_low_hp_bottle_guard(self) -> None:
         # Subcase A: prep_only navigates to village landmark when villager is outside radius 32
-        blocks = {**_flat(-4, 4, -4, 4, y=63), **_flat(84, 96, -4, 4, y=63)}
+        blocks = _flat(-4, 96, -4, 4, y=63)
         w_prep = WaveCWorld(
             pos=(0.5, 64.0, 0.5),
             blocks=blocks,
@@ -1408,8 +1408,7 @@ class WinMicroVillageRaidTests(_WaveCTestBase):
         self.assertEqual(sk1.verify_done(st1), "")
         self.assertTrue(any(op == "move_to" and req["pos"] and req["pos"][0] >= 88.0 for op, req in w_prep.calls))
 
-        # Subcase B: full raid returns to remote micro_village_bunker before drinking ominous_bottle,
-        # and refuses to drink when HP < 10.0
+        # Subcase B: at critical HP, do not travel to the remote bunker or drink the ominous bottle.
         w_ret = WaveCWorld(
             pos=(0.5, 64.0, 0.5),
             blocks=blocks,
@@ -1420,7 +1419,7 @@ class WinMicroVillageRaidTests(_WaveCTestBase):
         memo_for(st2).record_landmark("micro_village_bunker", (90, 64, 0), dimension="overworld")
         with self.assertRaises(Replan):
             drive(WinMicroVillageRaid(prep_only=False), ex2, st2)
-        self.assertTrue(any(op == "move_to" and req["pos"] and req["pos"][0] >= 88.0 for op, req in w_ret.calls))
+        self.assertNotIn("move_to", ex2.acts)
         self.assertFalse(any(op == "use_item" for op, _ in w_ret.calls))
 
 

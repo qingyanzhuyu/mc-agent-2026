@@ -17,12 +17,13 @@ from pathlib import Path
 from typing import Any, Callable, Collection, Mapping, Optional, Sequence
 
 from ..cardhit import card_hit
-from ..runtime import State, has_equipped_armor
+from ..runtime import Replan, State, has_equipped_armor
 from ..skills import REGISTRY, bind_args
 from ..skills.combat_scene import SKELETONS
 from ..skills.furnace_lease import lease_book_for
 from ..skills.items import STONE_OR_BETTER_PICKS, bare, best_pickaxe, first_armor_trim_template
 from ..skills.night_shelter import is_night_shelter_window, safe_for_night_work
+from ..skills.sightline import block_center, feet_pos
 from ..skills.survival_camp import plan_wool_dyeing
 from ..skills.survival_food import cooked_food_count, inventory_food_restore
 from ..skills.world_memo import memo_for
@@ -2438,33 +2439,49 @@ def goal_defers_to_smelting(
     )
 
 
-def _locality_bonus_multiplier(goal: GoalSpec, state: State, memo: Any) -> float:
-    """若玩家正处于目标所需群系内，或距该群系/结构锚点 <=48 格，给予 1.35x 顺路加权。"""
-    if not goal.requires_landmarks:
+_RISKY_LANDMARKS = frozenset({"trial_chambers", "trial_vault_ominous", "pillager_outpost", "deep_dark", "ancient_city"})
+_NEARBY_LANDMARK_RADIUS = 128.0
+
+
+def _locality_bonus_multiplier(
+    goal: GoalSpec, state: State, memo: Any, *, is_day: Optional[bool] = None,
+) -> float:
+    """Weight only observed near-field opportunities in the current dimension."""
+    if not goal.requires_landmarks or not state.count("iron_pickaxe") or state.safety_intent:
         return 1.0
-    st = state.st or {}
-    cur_biome = str(st.get("biome") or "").removeprefix("minecraft:").strip().lower()
-    if cur_biome:
-        for req in goal.requires_landmarks:
-            alts = [a.strip().lower() for a in str(req).split("|") if a.strip()]
-            if any(_biome_matches(alt, cur_biome) for alt in alts):
-                return 1.35
-    pos = st.get("pos")
-    if memo is not None and isinstance(pos, (list, tuple)) and len(pos) >= 3:
-        try:
-            px, pz = float(pos[0]), float(pos[2])
-        except (TypeError, ValueError):
+    st = state.st
+    dim = state.world_scope()[0]
+    if dim == "overworld" and (_resolve_is_day(state, is_day) is not True or is_night_shelter_window(st)):
+        return 1.0
+    if not safe_for_night_work(state, st, clear_dist=8.0, min_hp=8.0) or state.hp <= 8.0:
+        return 1.0
+    protected = state.count("shield") or _has_iron_protection(state)
+    if not (protected or any(state.count(sword) for sword in _SWORD_ITEMS)):
+        return 1.0
+    positions = getattr(memo, "biome_or_landmark_positions", None)
+    if not callable(positions):
+        return 1.0
+    try:
+        origin = feet_pos(st)
+    except Replan:
+        return 1.0
+    distance = 0.0
+    for req in goal.requires_landmarks:
+        nearest = math.inf
+        risky = False
+        for alt in req.split("|"):
+            tag = bare(alt).strip().lower()
+            d = min((math.dist(origin, block_center(cell)) for cell in positions(tag, dimension=dim)),
+                    default=math.inf)
+            is_risky = tag in _RISKY_LANDMARKS
+            if d < nearest or (d == nearest and is_risky):
+                nearest, risky = d, is_risky
+        if nearest > _NEARBY_LANDMARK_RADIUS or (risky and not (protected and state.hp >= 14.0)):
             return 1.0
-        if not (math.isfinite(px) and math.isfinite(pz)):
-            return 1.0
-        dim = str(st.get("dimension") or "overworld").removeprefix("minecraft:").strip().lower() or "overworld"
-        pos_fn = getattr(memo, "biome_or_landmark_positions", None)
-        if callable(pos_fn):
-            for req in goal.requires_landmarks:
-                for cell in pos_fn(req, dimension=dim):
-                    if math.hypot(px - (cell[0] + 0.5), pz - (cell[2] + 0.5)) <= 48.0:
-                        return 1.35
-    return 1.0
+        distance = max(distance, nearest)
+    mult = 1.60 - 0.25 * distance / _NEARBY_LANDMARK_RADIUS
+    card_hit("C-333", f"已探明近场支线 {goal.id} 排序提权 {mult:.2f}x")
+    return mult
 
 
 # ============================================================================
@@ -3186,7 +3203,17 @@ def rank_actionable_goals(
                 active_goals_by_id=by_id,
                 memo=resolved_memo,
                 is_day=is_day,
-            ) * _locality_bonus_multiplier(g, state, resolved_memo)
+            )
+            if (
+                p_score > 0 and len(chain) == 1 and g.requires_landmarks
+                and all(check_item_expr(state, expr) for expr in g.prereq_items)
+                and all(
+                    pid not in suspended_goals and (parent := by_id.get(pid) or GOAL_MAP.get(pid)) is not None
+                    and is_prereq_satisfied(parent, state, completed_advs, memo=resolved_memo)
+                    for pid in g.prereq_goals
+                )
+            ):
+                mult *= _locality_bonus_multiplier(g, state, resolved_memo, is_day=is_day)
         sleep_prio = (
             1
             if (

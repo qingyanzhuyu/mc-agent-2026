@@ -344,7 +344,7 @@ class Stage2WorkstationsTests(unittest.TestCase):
             drive(s0, ex0, st0)
 
         # 2) Full 2-stage weakness_splash brewing at a remote village anchor (80, 64, 0)
-        remote_blocks = {(x, 63, z): "stone" for x in range(76, 85) for z in range(-4, 5)}
+        remote_blocks = {(x, 63, z): "stone" for x in range(85) for z in range(-4, 5)}
         remote_blocks[(81, 64, 0)] = "brewing_stand"
         w_remote = WorkstationWorld(
             blocks=remote_blocks,
@@ -377,7 +377,7 @@ class Stage2WorkstationsTests(unittest.TestCase):
         self.assertEqual(s2.verify_done(st2, before2), "")
 
     def test_trade_and_cure_zombie_villager_craft_golden_apple_and_village_anchor_fallback(self):
-        remote_blocks = {(x, 63, z): "stone" for x in range(76, 86) for z in range(-4, 5)}
+        remote_blocks = {(x, 63, z): "stone" for x in range(86) for z in range(-4, 5)}
 
         # 1) TradeVillager navigates to known village anchor when none nearby
         w_tr = WorkstationWorld(

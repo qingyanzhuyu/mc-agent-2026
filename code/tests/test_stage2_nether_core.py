@@ -384,7 +384,7 @@ class NetherCoreTests(unittest.TestCase):
         self.assertIsNotNone(lease_book_for(st).get_lease((2, 64, 0), dimension="the_nether"))
 
     def test_landmark_nav_fallback_for_hunt_blaze_wither_skull_and_loot_bastion(self):
-        remote_floor = {(x, 63, z): "netherrack" for x in range(86, 95) for z in range(-4, 5)}
+        remote_floor = {(x, 63, z): "netherrack" for x in range(95) for z in range(-4, 5)}
 
         # 1) HuntBlaze: blaze at remote nether_fortress anchor (90, 64, 0)
         w1 = NetherWorld(

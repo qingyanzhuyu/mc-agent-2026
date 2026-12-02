@@ -9,6 +9,7 @@ from unittest.mock import patch
 from mcagent.client import ApiError
 from mcagent.loop.goals import GOAL_MAP, check_item_expr
 from mcagent.runtime import EnvBlocked, Replan, State, _EarlyMoveStall
+from mcagent.skills.landmark_nav import goto_known_landmark_or_biome
 from mcagent.skills.registry import REGISTRY, contract_errors
 from mcagent.skills.scripted_world import ScriptedWorld
 from mcagent.skills.t3_biomes import (
@@ -313,6 +314,70 @@ class BiomeWorld(ScriptedWorld):
         return {"fired": True, "entity_id": entity_id}
 
 
+class LandmarkNavigationTests(unittest.TestCase):
+    def _route(self, *, blocks=None, hp=20):
+        world = BiomeWorld(blocks=blocks if blocks is not None else _flat_floor(x1=100, z0=-2, z1=2), hp=hp)
+        ex, state = world.session()
+        memo_for(state).record_landmark("lush_caves", (96, 64, 0))
+        return world, ex, state, goto_known_landmark_or_biome(ex, state, "lush_caves")
+
+    def test_remote_landmark_reaches_anchor_in_bounded_dry_hops(self):
+        blocks = _flat_floor(x1=100, z0=-2, z1=2)
+        blocks.update({(x, 64, 0): "water" for x in range(20, 29)})
+        world, ex, state, route = self._route(blocks=blocks)
+        steps = drive(route, ex)
+        self.assertGreaterEqual(len(steps), 4)
+        self.assertEqual(len(steps), len(ex.acts))
+        previous = [0.5, 64, 0.5]
+        for step in steps:
+            pos = step["pos"]
+            distance = math.hypot(pos[0] - previous[0], pos[2] - previous[2])
+            self.assertLessEqual(distance, 28)
+            self.assertLessEqual(step["timeout"], 12)
+            if step is not steps[-1]:
+                self.assertGreaterEqual(distance, 20)
+                self.assertEqual(world.get_block(tuple(map(math.floor, pos)))["name"], "air")
+            previous = pos
+        self.assertLessEqual(math.dist(state.pos, [96.5, 64, 0.5]), 4)
+
+    def test_route_hands_back_control_before_next_move_on_new_danger(self):
+        for change in (
+            {"health": 19},
+            {"health": 8},
+            {"nearest_hostile": {"name": "creeper", "dist": 5}},
+            {"dimension": "the_nether"},
+            {"safety_intent": {"kind": "flee"}},
+        ):
+            with self.subTest(change=change):
+                world, ex, state, route = self._route()
+                if "safety_intent" in change:
+                    world.on_move = lambda *_: state.set_safety_intent(change["safety_intent"])
+                else:
+                    world.on_move = lambda w, _: w.st.update(change)
+                with self.assertRaises(Replan):
+                    drive(route, ex)
+                self.assertEqual(ex.acts, ["move_to"])
+
+    def test_critical_hp_or_no_observed_dry_hop_prevents_departure(self):
+        for kwargs in ({"hp": 8}, {"blocks": _flat_floor(x1=19)}):
+            with self.subTest(kwargs=kwargs.keys()):
+                _, ex, _, route = self._route(**kwargs)
+                with self.assertRaises(Replan):
+                    drive(route, ex)
+                self.assertEqual(ex.acts, [])
+
+    def test_two_false_arrivals_stop_without_repeating_the_same_hop(self):
+        world, ex, state, route = self._route()
+        start = list(state.pos)
+        world.on_move = lambda w, _: w.st.update(pos=start)
+        with self.assertRaisesRegex(Replan, "无进展"):
+            drive(route, ex)
+        moves = [move["pos"] for op, move in world.calls if op == "move_to"]
+        self.assertEqual(len(moves), 2)
+        self.assertNotEqual(moves[0], moves[1])
+        self.assertEqual(state.pos, start)
+
+
 class BiomeContractTests(unittest.TestCase):
     def setUp(self):
         reset_all_voxel_caches()
@@ -608,8 +673,9 @@ class AllayDeliverItemTests(unittest.TestCase):
         reset_all_voxel_caches()
         reset_all_world_memos()
 
-    def _outpost(self, *args, **kwargs):
-        world = BiomeWorld(*args, items={"cookie": 3}, **kwargs)
+    def _outpost(self, *args, blocks=None, **kwargs):
+        floor = _flat_floor(x0=19, x1=42, z0=-2, z1=2, y=66)
+        world = BiomeWorld(*args, blocks=floor | (blocks or {}), items={"cookie": 3}, **kwargs)
         ex, state = world.session()
         memo_for(state).record_landmark("pillager_outpost", (40, 68, 0))
         return world, ex, state
@@ -618,7 +684,7 @@ class AllayDeliverItemTests(unittest.TestCase):
         move = world.move_to
 
         def fail(*args, pos=None, **kwargs):
-            if pos == [40.5, 68.0, 0.5]:
+            if pos == [40.5, 68.0, 0.5] or (pos and kwargs.get("rng") == 0 and pos[0] >= 20):
                 world.calls.append(("move_to", {"pos": pos}))
                 raise error
             return move(*args, pos=pos, **kwargs)
@@ -686,7 +752,7 @@ class AllayDeliverItemTests(unittest.TestCase):
             def wait_ready(self, timeout=120):
                 return self.status()
 
-        world = LoopWorld(items={"cookie": 3, "oak_log": 8})
+        world = LoopWorld(blocks=_flat_floor(x1=42, z0=-2, z1=2), items={"cookie": 3, "oak_log": 8})
         ex, state = world.session()
         memo_for(state).record_landmark("pillager_outpost", (40, 68, 0))
         goal = "allay_deliver_item_to_player"
@@ -705,7 +771,7 @@ class AllayDeliverItemTests(unittest.TestCase):
             world.entities.append({"id": 54, "name": "allay", "type": "other", "pos": [17.5, 64.5, 0.5]})
             run(3)
         outpost_moves = [args for name, args in world.calls
-                         if name == "move_to" and args.get("pos") == [40.5, 68.0, 0.5]]
+                         if name == "move_to" and args.get("pos") and args["pos"][0] >= 20]
         self.assertEqual(len(outpost_moves), 2)
         self.assertIn("drop", ex.acts)
 
@@ -723,7 +789,7 @@ class AllayDeliverItemTests(unittest.TestCase):
                 self.assertFalse(AllayDeliverItem.blocked(state))
                 with self.assertRaises(EnvBlocked):
                     drive(AllayDeliverItem(), ex, state)
-                self.assertEqual(ex.acts, ["move_to", "move_to"])
+                self.assertEqual(ex.acts, ["move_to", "move_to", "move_to"])
 
     def test_confirmed_mine_failure_yields_before_recovery_and_surface_wakes(self):
         from mcagent.skills.allay_approach import observe_allay_approach
@@ -739,8 +805,9 @@ class AllayDeliverItemTests(unittest.TestCase):
             with patch("mcagent.skills.allay_approach.return_to_surface_from_mine", side_effect=exit_mine):
                 with self.assertRaises(Replan):
                     drive(AllayDeliverItem(), ex, state)
-        self.assertEqual([params["pos"] for name, params in world.calls if name == "move_to"],
-                         [[40.5, 68, 0.5], [1.5, 67, 0.5]])
+        first, recovery = [params["pos"] for name, params in world.calls if name == "move_to"]
+        self.assertTrue(20 <= first[0] - 0.5 <= 28)
+        self.assertEqual(recovery, [1.5, 67, 0.5])
         self.assertTrue(AllayDeliverItem.blocked(state))
         world.st["pos"] = [1.5, 71, 0.5]
         state.set_status(world.status())
@@ -748,7 +815,7 @@ class AllayDeliverItemTests(unittest.TestCase):
         self.assertFalse(AllayDeliverItem.blocked(state))
         with self.assertRaises(EnvBlocked):
             drive(AllayDeliverItem(), ex, state)
-        self.assertEqual(ex.acts.count("move_to"), 3)
+        self.assertEqual(ex.acts.count("move_to"), 4)
 
     def test_hand_drop_and_deliver_happy_path(self):
         world = BiomeWorld(
@@ -890,7 +957,7 @@ class SilkTouchBeeNestTests(unittest.TestCase):
 
     def test_remote_bee_nest_anchor_respects_daytime_and_nighttime_protection(self):
         meta = {"diamond_axe": {"enchantments": [{"name": "silk_touch", "level": 1}]}}
-        blocks = _flat_floor(x0=54, x1=68, z0=-5, z1=5)
+        blocks = _flat_floor(x0=0, x1=68, z0=-5, z1=5)
         blocks[(62, 65, 0)] = "bee_nest"
         # 白天无雨无蜂：导航至 bee_nest 锚点后仍严格遵守归巢保护，不挖蜂巢
         w_day = BiomeWorld(pos=(0.5, 64.0, 0.5), blocks=blocks, items={"diamond_axe": 1}, item_meta=meta, time_of_day=6000)

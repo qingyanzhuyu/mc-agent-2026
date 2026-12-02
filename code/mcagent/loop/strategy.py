@@ -300,7 +300,17 @@ class StrategyOrchestrator:
             is_focused = root.id in focused
             mult = 1.0 if is_focused else survival_readiness_multiplier(
                 step, root, state, rules.completed_advancements, active_goals_by_id=rules.ledger_map, memo=memo,
-            ) * _locality_bonus_multiplier(root, state, memo)
+            )
+            if (
+                not is_focused and c.prereqs_met and c.marginal_roi and root.requires_landmarks
+                and all(
+                    (parent := rules.ledger_map.get(pid)) is not None
+                    and pid not in rules._hub_suspensions and pid not in rules._abandoned_goals
+                    and not (rules._environment_blocks and rules._block_for_goal(parent, state))
+                    for pid in root.prereq_goals
+                )
+            ):
+                mult *= _locality_bonus_multiplier(root, state, memo)
             # 空手开局时，木石底座可复用于后续铁器路线。
             if bootstrap and step.id == "prep_wood" and root.id in _STARTUP_MILESTONES:
                 mult *= 1.6

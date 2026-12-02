@@ -4,7 +4,7 @@
 1. WorldResourceMemo.record_biome(..., pos=...) 锚点落账、landmark_version 递增、变体匹配与虚空岛穷尽判定；
 2. MainLoop 零成本群系采样 + 沿途扫描实体->规范地标映射 + landmark_opportunity 唤醒；
 3. format_world_landmarks 渲染已探群系与全岛探尽状态（严守 J17 零坐标与字符上限）；
-4. rank_actionable_goals 顺路就近加权（1.35x）；
+4. rank_actionable_goals 铁器就绪后优先推进近场群系目标；
 5. RulePlanner.choose_proactive_survival 周期性群系外扩勘探调度与耗尽停探；
 6. L2 goto_known_landmark_or_biome 接入 T2/T3 群系技能（远离锚点时先导航再复扫完成）。
 """
@@ -281,8 +281,10 @@ class BiomeReconInfraTests(unittest.TestCase):
 
     def test_locality_bonus_prioritizes_nearby_biome_goal(self) -> None:
         state = State()
-        state.set_status({"ready": True, "alive": True, "health": 20, "food": 20, "dimension": "overworld", "biome": "jungle", "pos": [10.5, 64.0, 10.5]})
-        state.set_inventory({"items": [{"name": "iron_sword", "count": 1, "slot": 0}, {"name": "cooked_beef", "count": 10, "slot": 1}]})
+        state.set_status({"ready": True, "alive": True, "health": 20, "food": 20, "dimension": "overworld",
+                          "is_day": True, "biome": "jungle", "pos": [10.5, 64.0, 10.5]})
+        state.set_inventory({"items": [{"name": item, "count": 1, "slot": slot}
+                                       for slot, item in enumerate(("iron_pickaxe", "iron_sword"))]})
         memo = memo_for(state)
         memo.record_biome("savanna", pos=[500, 64, 500], dimension="overworld")
         memo.record_biome("jungle", pos=[10, 64, 10], dimension="overworld")

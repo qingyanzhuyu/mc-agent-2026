@@ -449,7 +449,7 @@ class UnlockTrialVaultTests(unittest.TestCase):
 
     def test_navigates_to_remote_trial_chambers_anchor_and_unlocks_vault(self):
         reset_all_world_memos()
-        blocks = _flat_floor(x0=54, x1=68, z0=-5, z1=5)
+        blocks = _flat_floor(x0=0, x1=68, z0=-5, z1=5)
         blocks[(62, 64, 0)] = "vault"
         world = TrialsWorld(
             pos=(0.5, 64.0, 0.5),
@@ -468,7 +468,7 @@ class UnlockTrialVaultTests(unittest.TestCase):
 
     def test_farms_trial_spawner_key_when_no_key_in_bag(self):
         reset_all_world_memos()
-        blocks = _flat_floor(x0=54, x1=68, z0=-5, z1=5)
+        blocks = _flat_floor(x0=0, x1=68, z0=-5, z1=5)
         blocks[(61, 64, 0)] = "trial_spawner"
         blocks[(63, 64, 0)] = "vault"
         world = TrialsWorld(
@@ -539,7 +539,7 @@ class WindChargeBounceTests(unittest.TestCase):
         self.assertEqual(skill.verify_done(state), "")
 
     def test_hunts_breeze_at_trial_chambers_crafts_wind_charge_and_bounces(self):
-        blocks = _flat_floor(x0=54, x1=68, z0=-5, z1=5)
+        blocks = _flat_floor(x0=0, x1=68, z0=-5, z1=5)
         world = TrialsWorld(
             pos=(0.5, 64.0, 0.5),
             blocks=blocks,
@@ -567,7 +567,7 @@ class WindChargeBounceTests(unittest.TestCase):
         self.assertEqual(skill.verify_done(state), "")
 
     def test_low_ceiling_navigates_to_trial_chambers_anchor_with_clear_headroom(self):
-        blocks = _flat_floor(x0=46, x1=56, z0=-5, z1=5)
+        blocks = _flat_floor(x0=0, x1=56, z0=-5, z1=5)
         blocks[(0, 68, 0)] = "stone"
         world = TrialsWorld(pos=(0.5, 64.0, 0.5), blocks=blocks, items={"wind_charge": 1}, hp=20.0)
         orig_use_item = world.use_item
@@ -582,7 +582,7 @@ class WindChargeBounceTests(unittest.TestCase):
         memo_for(state).record_landmark("trial_chambers", [50, 64, 0], dimension="overworld")
         skill = WindChargeBounce(target_dy=7)
         steps = drive(skill, ex, state)
-        self.assertEqual([s["op"] for s in steps], ["move_to", "use_item"])
+        self.assertEqual([s["op"] for s in steps], ["move_to", "move_to", "use_item"])
         self.assertEqual(skill.verify_done(state), "")
 
     def test_bounce_insufficient_height_raises_replan(self):
@@ -620,7 +620,7 @@ class ScrapeLitCopperBulbTests(unittest.TestCase):
         self.assertEqual(skill.verify_done(state), "")
 
     def test_navigates_to_remote_trial_chambers_anchor_and_auto_crafts_lever(self):
-        blocks = _flat_floor(x0=54, x1=68, z0=-5, z1=5)
+        blocks = _flat_floor(x0=0, x1=68, z0=-5, z1=5)
         blocks[(62, 64, 0)] = "oxidized_copper_bulb"
         world = TrialsWorld(
             pos=(0.5, 64.0, 0.5),
@@ -724,7 +724,7 @@ class TransplantCreakingHeartTests(unittest.TestCase):
         self.assertEqual(skill.verify_done(state), "")
 
     def test_pale_garden_anchor_silk_touch_harvests_heart_and_logs_then_places(self):
-        blocks = _flat_floor(x0=54, x1=68, z0=-5, z1=5)
+        blocks = _flat_floor(x0=0, x1=68, z0=-5, z1=5)
         blocks[(62, 64, 0)] = "creaking_heart"
         blocks[(63, 64, 0)] = "pale_oak_log"
         blocks[(63, 65, 0)] = "pale_oak_log"
@@ -748,7 +748,7 @@ class TransplantCreakingHeartTests(unittest.TestCase):
         self.assertEqual(skill.verify_done(state), "")
 
     def test_pale_garden_anchor_resin_craft_route_builds_heart_and_places(self):
-        blocks = _flat_floor(x0=54, x1=68, z0=-5, z1=5)
+        blocks = _flat_floor(x0=0, x1=68, z0=-5, z1=5)
         blocks[(62, 64, 1)] = "resin_clump"
         blocks[(62, 64, 2)] = "resin_clump"
         blocks[(62, 64, -1)] = "resin_clump"

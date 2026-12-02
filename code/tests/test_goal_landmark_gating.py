@@ -1,11 +1,11 @@
-"""Regression coverage for automatic wolf-armor objective selection."""
+"""Regression coverage for discovery gates and nearby landmark objective ordering."""
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
 
 from mcagent.loop import CampaignPlanner, LoopConfig, MainLoop
-from mcagent.loop.goals import GOAL_MAP, goal_landmarks_satisfied, rank_actionable_goals
+from mcagent.loop.goals import GOAL_MAP, GoalSpec, goal_landmarks_satisfied, rank_actionable_goals
 from mcagent.planner.objective import collect_objective_candidates
 from mcagent.runtime import Executor, State
 from mcagent.skills.world_memo import memo_for
@@ -148,3 +148,61 @@ class GoalLandmarkGatingTests(unittest.TestCase):
         self.assert_wolf_armor_landmarks(False)
         loop._maybe_roadside_scan(force=True)
         self.assert_wolf_armor_landmarks(True)
+
+
+class NearbyLandmarkPriorityTests(unittest.TestCase):
+    def _rank(self, goal_id, landmark, *, distance=80, y=64, dimension="overworld",
+              gear=("iron_pickaxe", "shield"), status=None, completed=True, suspended=(), competing_ratio=1.25):
+        goal = GOAL_MAP[goal_id]
+        regular = GoalSpec("regular", "常规目标", "T2", goal.score, "craft_gear",
+                           est_cost_s=goal.est_cost_s / competing_ratio)
+        state = State()
+        state.set_status({"ready": True, "alive": True, "health": 20, "is_day": True,
+                          "dimension": "overworld", "pos": [0.5, 64.5, 0.5], **(status or {})})
+        state.set_inventory({"items": [
+            {"name": item, "count": 1, "slot": slot}
+            for slot, item in enumerate((*gear, "oak_log", "shears", "water_bucket", "trial_key"))
+        ]})
+        if landmark:
+            memo_for(state).record_landmark(landmark, (distance, y, 0), dimension=dimension)
+        # Use real requirements but a one-step competitor to expose the ordering, not a private multiplier.
+        parents = tuple(GOAL_MAP[key] for key in goal.prereq_goals)
+        advs = tuple(adv for parent in parents for adv in parent.done_advancements) if completed else ()
+        steps = rank_actionable_goals(state, (regular, goal), completed_advs=advs, suspended_goals=suspended)
+        return [step.root_goal.id for step in steps]
+
+    def test_ready_biome_and_structure_objectives_overtake_higher_base_roi(self):
+        for goal, landmark in (("wax_on", "bee_nest"), ("tadpole_in_a_bucket", "swamp"),
+                               ("kill_axolotl_target", "lush_caves"), ("under_lock_and_key", "trial_chambers")):
+            with self.subTest(goal=goal):
+                self.assertEqual(self._rank(goal, landmark), [goal, "regular"])
+
+    def test_missing_safety_requirements_do_not_boost_even_a_close_landmark(self):
+        goal = "wax_on"
+        for inputs in (
+            {"gear": ("stone_pickaxe", "shield")},
+            {"gear": ("iron_pickaxe",)},
+            {"status": {"health": 8}},
+            {"status": {"is_day": False}},
+            {"status": {"nearest_hostile": {"name": "zombie", "dist": 5}}},
+            {"dimension": "the_nether"},
+            {"distance": 129},
+            {"distance": 30, "y": -62},  # Horizontal proximity alone does not qualify.
+        ):
+            with self.subTest(inputs=inputs):
+                self.assertEqual(self._rank(goal, "bee_nest", **({"distance": 30} | inputs)), ["regular", goal])
+        self.assertEqual(self._rank(goal, None), ["regular"])
+
+    def test_priority_decreases_with_distance_and_requires_protection_at_trials(self):
+        goal = "under_lock_and_key"
+        self.assertEqual(self._rank(goal, "trial_chambers", distance=5, competing_ratio=1.5), [goal, "regular"])
+        self.assertEqual(self._rank(goal, "trial_chambers", distance=128, competing_ratio=1.5), ["regular", goal])
+        self.assertEqual(self._rank(goal, "trial_chambers", distance=128), [goal, "regular"])
+        self.assertEqual(self._rank(goal, "trial_chambers", gear=("iron_pickaxe", "stone_sword")), ["regular", goal])
+        self.assertEqual(self._rank(goal, "trial_chambers", status={"health": 13}), ["regular", goal])
+
+    def test_unmet_or_suspended_prerequisite_is_not_a_nearby_opportunity(self):
+        goal = "kill_axolotl_target"
+        self.assertEqual(self._rank(goal, "lush_caves", completed=False), ["regular", goal])
+        self.assertEqual(self._rank(goal, "lush_caves", suspended=("kill_a_mob",)), ["regular", goal])
+        self.assertEqual(self._rank(goal, "lush_caves", suspended=(goal,)), ["regular"])

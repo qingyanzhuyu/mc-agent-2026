@@ -155,15 +155,18 @@ def _hop_stance(cell: tuple[int, int, int]) -> tuple[tuple[int, int, int], ...]:
     return cell, (x, y + 1, z), (x, y - 1, z)
 
 
-def _dry_stance(blocks: dict, cell: tuple[int, int, int], *, shore: bool = False) -> bool:
+def _dry_stance(
+    blocks: dict, cell: tuple[int, int, int], *, shore: bool = False, support: frozenset[str] = _HOP_SUPPORT,
+) -> bool:
     feet, head, floor = (blocks.get(p, {}) for p in _hop_stance(cell))
-    return (bare(floor.get("name")) in _HOP_SUPPORT
+    return (bare(floor.get("name")) in support
             and not any(_wet_block(b) for b in (floor, feet, head))
             and all(bare(b.get("name")) in _DRY_AIR if shore else is_clear_space(b) for b in (feet, head)))
 
 
 def _stand_waypoint(
     ex: "Executor", state: "State", dim: str, candidates: list[tuple[int, int, int]], *, shore: bool = False,
+    support: frozenset[str] = _HOP_SUPPORT,
 ) -> Optional[Pos]:
     cache = voxel_cache_for(state)
     pending = [cell for cell in candidates
@@ -173,7 +176,7 @@ def _stand_waypoint(
         group = pending[start:start + 8]
         blocks = cache.get_blocks_batch(ex.client, [p for cell in group for p in _hop_stance(cell)], dimension=dim)
         for cell in group:
-            if _dry_stance(blocks, cell, shore=shore):
+            if _dry_stance(blocks, cell, shore=shore, support=support):
                 return _hop_center(cell)
     return None
 

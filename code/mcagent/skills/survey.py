@@ -11,6 +11,7 @@ from ..runtime import EnvBlocked, Replan
 from .base import Param, Skill, rec
 from .field import scan_blocks
 from .items import AIR, PASSABLE_COVER, bare
+from .landmark_nav import walk_to_landmark_anchor
 from .observations import observe_block
 from .registry import register
 from .scout_recovery import scout_trapped
@@ -67,14 +68,12 @@ def _bounded_move_to(ex: Any, pos: Sequence[float], *, rng: int = 2, timeout: fl
     except TypeError:
         return ex.move_to(pos=dest, rng=rng)
 
-def _move_step(ex: Any, pos: Sequence[float], *, raise_on_replan: bool = False, **fields: Any) -> Generator[dict, None, bool]:
+def _move_step(ex: Any, pos: Sequence[float], **fields: Any) -> Generator[dict, None, bool]:
     dest = list(pos)
     try:
         receipt = _bounded_move_to(ex, dest, rng=2, timeout=25.0)
     except Replan as exc:
         yield rec("move_to", {"error": str(exc)}, pos=dest, **fields)
-        if raise_on_replan:
-            raise
         return False
     yield rec("move_to", receipt, pos=dest, **fields)
     return True
@@ -629,8 +628,9 @@ class DiscoverStructure(Skill):
         st = state.refresh_status(ex.client, max_age_s=0)
         target_cell = min(candidates, key=lambda cell: eye_to_block_dist(st, cell))
         if eye_to_block_dist(st, target_cell) > 3.5:
-            yield from _move_step(ex, _pick_approach_dest(ex, state, target_cell, cur_dim), raise_on_replan=True, structure=structure)
-        st2 = state.refresh_status(ex.client, max_age_s=0)
+            approach = block_cell(_pick_approach_dest(ex, state, target_cell, cur_dim))
+            yield from walk_to_landmark_anchor(ex, state, st, approach, label=structure, rng=2)
+        st2 = state.st
         memo.record_biome(st2.get("biome", ""), pos=st2.get("pos"), dimension=cur_dim, observed_at=state.status_at)
         memo.record_landmark(structure, target_cell, dimension=cur_dim, meta={"visited": True})
         self._done = True
