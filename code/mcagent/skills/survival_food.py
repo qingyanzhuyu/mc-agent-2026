@@ -764,7 +764,8 @@ class GatherFood(Skill):
                 check_preempted(ex, state, epoch)
                 try:
                     card_hit("C-400", "坐标追击用 1 格到达半径，避免在挥刀范围外停步")
-                    res = ex.move_to(pos=cur_pos, rng=1, timeout=timeout, retries=0, stop_on=("hurt", "death"))
+                    res = ex.move_to(pos=cur_pos, rng=1, timeout=timeout, retries=0, stop_on=("hurt", "death"),
+                                     avoid_recent_stalls=True)
                 except Replan as exc:
                     error = failure(exc)[0]
                     if error not in FOOD_MOVE_FAILURES or "抢占" in str(exc):
@@ -780,6 +781,9 @@ class GatherFood(Skill):
                         return False, self._hunt_stalls(stalls, before, after)
                     if monotonic() < deadline:
                         card_hit("C-145", "远距坐标追击后短暂腾空，落地后重扫猎物")
+                if error == "unreachable_recent":
+                    card_hit("C-404", "追击站位近期早停，换猎物且不计作本轮位移失败")
+                    return False, stalls
                 stalls = self._hunt_stalls(stalls, before, after) if error else 0
                 if error and (stalls >= _HUNT_STALL_LIMIT or math.dist(before, feet_pos(after)) < 0.05):
                     return False, stalls

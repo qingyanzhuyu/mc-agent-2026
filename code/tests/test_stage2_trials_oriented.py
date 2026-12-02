@@ -4,6 +4,7 @@ from __future__ import annotations
 import math
 import unittest
 from copy import deepcopy
+from unittest.mock import patch
 
 from mcagent.client import ApiError
 from mcagent.loop.goals import GOAL_MAP, check_item_expr
@@ -16,6 +17,7 @@ from mcagent.skills.t2_trials_oriented import (
     TransplantCreakingHeart,
     UnlockTrialVault,
     WindChargeBounce,
+    _approach_block,
     clear_trial_wave,
     place_oriented,
     power_block_once,
@@ -59,6 +61,31 @@ def _run_gen(gen, ex, state=None):
         if len(fired) > 1:
             raise AssertionError(f"第 {i + 1} 步发了 {len(fired)} 个阻塞动作 {fired}")
     raise AssertionError("生成器超过 200 步未结束")
+
+
+class TrialApproachTests(unittest.TestCase):
+    def test_cached_stance_rejection_uses_another_observed_stance(self):
+        target = (9, 64, 0)
+        first = (6.5, 64, 0.5)
+        world = GridWorld(blocks={(6, 63, 0): "stone", (7, 63, 0): "stone", target: "creaking_heart"})
+        ex, state = world.session()
+        with patch.object(world, "move_to", side_effect=ApiError("stalled", "stalled_early")):
+            with self.assertRaisesRegex(Replan, "stalled_early"):
+                ex.move_to(pos=first)
+        drive(_approach_block(ex, state, target), ex)
+        requested = [call["pos"] for op, call in world.calls if op == "move_to"]
+        self.assertEqual(requested, [[7.5, 64.0, 0.5]])
+
+    def test_only_stance_stalls_then_approach_suspends_without_retry(self):
+        target = (9, 64, 0)
+        world = GridWorld(blocks={(6, 63, 0): "stone", target: "creaking_heart"})
+        ex, state = world.session()
+        with patch.object(world, "move_to", side_effect=ApiError("stalled", "stalled_early")) as move:
+            for _ in range(2):
+                with self.assertRaises(EnvBlocked) as blocked:
+                    drive(_approach_block(ex, state, target), ex)
+                self.assertEqual(blocked.exception.wake_on, "cooldown")
+        move.assert_called_once()
 
 
 class TrialsWorld(ScriptedWorld):

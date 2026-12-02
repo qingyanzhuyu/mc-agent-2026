@@ -7,7 +7,7 @@ from itertools import combinations
 from time import monotonic
 
 from ..cardhit import card_hit
-from ..runtime import EnvBlocked, Replan
+from ..runtime import RECENT_MOVE_STALL_S, EnvBlocked, Replan
 from .base import Param, Skill, failure, rec
 from .batch_dig import FAST_DIG_REACH
 from .camp_plan import state_dim
@@ -277,11 +277,12 @@ def _move_to_seed_patch(ex, state, status, stand, max_distance, routes, *, entit
     def check_start(current):
         _require_seed_stance(ex, state, current, before)
 
-    attempted = False
+    move_reported = False
     try:
         for step in move_local(ex, state, stand, rng=1, retries=0, max_distance=max_distance,
-                               require_move=True, entity_id=entity_id, stop_on=_SEED_STOP_ON, check_start=check_start):
-            attempted = True
+                               require_move=True, entity_id=entity_id, stop_on=_SEED_STOP_ON, check_start=check_start,
+                               avoid_recent_stalls=entity_id is None):
+            move_reported = True
             yield step
     except Replan as exc:
         code, extra = failure(exc)
@@ -293,11 +294,13 @@ def _move_to_seed_patch(ex, state, status, stand, max_distance, routes, *, entit
             yield rec("move_to", pos=stand, entity_id=entity_id, error_code=code, error=extra)
             current = settle_local_status(ex, state)
         else:
-            current = state.snapshot()  # move_local already settled after a sent move.
+            current = state.snapshot()  # move_local already settled after reporting the move.
         _require_seed_stance(ex, state, current, before, force=True)
-        # Rejecting a target before the request, an unloaded chunk, or a despawn is not a failed route.
-        if attempted and not unloaded and code != "no_such_entity":
+        # A known stalled route is worth caching; a rejected stance, unloaded chunk or despawn is not.
+        if move_reported and not unloaded and code != "no_such_entity":
             routes.misses[_cell(stand)] = monotonic() + _SEED_MISS_TTL_S
+            if code == "unreachable_recent":
+                card_hit("C-404", "采种跳过近期早停的路线，尝试其他站位或挂起")
         return False
     _require_seed_stance(ex, state, state.snapshot(), before, force=True)
     return True
@@ -621,7 +624,22 @@ class PlantSeed(Skill):
                 base, pos, stand, status = _planting_site(ex, state, seed)
         else:
             hoe = None
-        yield from _approach(ex, state, status, stand, block_center(pos), block_pos=pos)
+        before_approach = _seed_baseline(state, status)
+        try:
+            yield from _approach(ex, state, status, stand, block_center(pos), block_pos=pos, avoid_recent_stalls=True)
+        except LocalMoveMiss as exc:
+            code, extra = failure(exc)
+            if (code not in ("stalled", "unreachable_recent") or extra.get("dimension_changed")
+                    or any(extra.get(k) not in (None, "stop") for k in ("cause", "interrupted_by"))):
+                raise
+            _require_seed_stance(ex, state, state.snapshot(), before_approach, force=True)
+            card_hit("C-404", "播种站位卡停或在冷却，挂起播种等待寻路冷却")
+            raise EnvBlocked(
+                "到播种地块的路线受阻，等待寻路冷却",
+                missing_predicate=f"reachable_planting_site:{base}",
+                searched_volume=f"半径 {_BLOCK_RADIUS} 格内选中的播种地块",
+                wake_on="cooldown", retry_after_s=RECENT_MOVE_STALL_S,
+            ) from exc
         if _block(ex, _above(pos)) not in AIR:
             raise Replan("播种前目标上方净空已变化，请换地块")
         current = _block(ex, pos)

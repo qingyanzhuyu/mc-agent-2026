@@ -486,13 +486,16 @@ def move_or_fallback(
                         card_hit("C-409", "干地分段受阻且尚有时间，改走一次网关直达")
                     segmented = False
             if not segmented:
-                result = ex.move_to(pos=list(target), rng=rng, timeout=remaining, retries=0, stop_on=_STOP)
+                result = ex.move_to(pos=list(target), rng=rng, timeout=remaining, retries=0,
+                                    stop_on=_STOP, avoid_recent_stalls=True)
                 yield rec("move_to", result, pos=list(target), **move_fields)
                 _checked(result)
         except Replan as exc:
             err = _reported_failure(exc, _ROUTE_ERRORS)
+            code, _ = failure(exc)
+            if code == "unreachable_recent":
+                card_hit("C-404", "已冷却寻路未发请求，继续检查近场恢复")
             if not isinstance(exc, nav.NavRouteBlocked):
-                code, _ = failure(exc)
                 yield rec("move_to", pos=list(target), error_code=code, error_msg=str(exc), **move_fields)
         st = settled(check())
         ok = (err is None and st.get("on_ground") is not False and not nav._wet(st)

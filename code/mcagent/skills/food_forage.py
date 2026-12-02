@@ -5,11 +5,12 @@ import math
 from collections.abc import Generator
 from time import monotonic
 
+from ..cardhit import card_hit
 from ..client import ApiError
 from ..runtime import Replan
 from .base import failure, rec
 from .field import _drop_name, _standable_cell, scan_blocks, scan_entities
-from .items import AIR, bare
+from .items import AIR, NAV_FAIL_CODES, bare
 from .observations import observe_block
 from .sightline import DIG_EYE_REACH, block_cell, can_reach_block
 from .world_memo import memo_for
@@ -17,9 +18,7 @@ from .world_memo import memo_for
 _FORAGE_GROUND: tuple[str, ...] = (
     "grass_block", "dirt", "coarse_dirt", "podzol", "rooted_dirt", "moss_block", "sand",
 )
-FOOD_MOVE_FAILURES = frozenset({
-    "path_not_found", "unreachable", "timeout", "move_timeout", "stalled", "out_of_reach", "read_timeout",
-})
+FOOD_MOVE_FAILURES = frozenset((*NAV_FAIL_CODES, "timeout", "out_of_reach", "read_timeout"))
 _KELP_BLOCKS = ("kelp", "kelp_plant")
 _KELP_SIGHTLINE = AIR | {"water", "seagrass", "tall_seagrass", *_KELP_BLOCKS}
 
@@ -28,13 +27,16 @@ def forage_move(ex, pos, *, rng, timeout: float, reason: str, stop_on=None):
     if timeout <= 0:
         return False
     try:
-        res = ex.move_to(pos=pos, rng=rng, timeout=timeout, retries=0, stop_on=stop_on) if stop_on else (
-            ex.move_to(pos=pos, rng=rng, timeout=timeout, retries=0)
+        res = ex.move_to(pos=pos, rng=rng, timeout=timeout, retries=0, stop_on=stop_on,
+                         avoid_recent_stalls=True) if stop_on else (
+            ex.move_to(pos=pos, rng=rng, timeout=timeout, retries=0, avoid_recent_stalls=True)
         )
     except Replan as exc:
         code, extra = failure(exc)
         if code not in FOOD_MOVE_FAILURES or extra.get("cause") in ("hurt", "death") or "抢占" in str(exc):
             raise
+        if code == "unreachable_recent":
+            card_hit("C-404", f"觅食跳过近期早停的站位：{reason}")
         yield rec("move_to", pos=pos, error_code=code, reason=reason)
         return False
     yield rec("move_to", res, pos=pos, reason=reason)

@@ -9,7 +9,7 @@ from requests import ReadTimeout
 from mcagent.client import ApiError
 from mcagent.loop.goals import GOAL_MAP
 from mcagent.loop.policy import CampaignPlanner
-from mcagent.runtime import EnvBlocked
+from mcagent.runtime import EnvBlocked, Replan
 from mcagent.skills import make
 from mcagent.skills.testing import drive
 from test_sprint1_survival_food import FoodWorld, _animal
@@ -120,6 +120,70 @@ class TestEmergencyForage(unittest.TestCase):
             drive(make("gather_food", {"target_restore": 4}), ex, state)
         self.assertNotIn("dig", ex.acts)
         self.assertNotIn("move_to", ex.acts)
+
+
+class TestCachedFoodRoutes(unittest.TestCase):
+    def cache_stall(self, world, ex, pos):
+        with patch.object(world, "move_to", side_effect=ApiError("stalled", "stalled_early")) as move:
+            with self.assertRaisesRegex(Replan, "stalled_early"):
+                ex.move_to(pos=pos, retries=0)
+            move.assert_called_once()
+
+    def test_cached_drop_approach_falls_through_to_hunting(self):
+        drop = {"id": 1, "name": "item", "type": "item", "item": "applex2", "pos": [7.5, 64, 0.5]}
+        world = FoodWorld(entities=[drop, _animal("pig", 2, (2.5, 64, 0.5))])
+        ex, state = world.session()
+        self.cache_stall(world, ex, drop["pos"])
+
+        steps = drive(make("gather_food", {"target_restore": 4, "cook": False}), ex, state)
+
+        self.assertTrue(any(s.get("error_code") == "unreachable_recent"
+                            and s.get("reason") == "food_pickup" for s in steps))
+        self.assertNotIn(drop["pos"], [req["pos"] for op, req in world.calls if op == "move_to"])
+        self.assertEqual(state.count("porkchop"), 2)
+
+    def test_cached_chases_skip_to_next_prey_without_counting_physical_stalls(self):
+        cows = [_animal("cow", i, (x, 64, 0.5)) for i, x in ((1, 5.5), (2, 6.5))]
+        world = FoodWorld(entities=[*cows, _animal("pig", 3, (8.5, 64, 0.5))])
+        ex, state = world.session()
+        for cow in cows:
+            self.cache_stall(world, ex, cow["pos"])
+
+        steps = drive(make("gather_food", {"target_restore": 4, "cook": False}), ex, state)
+
+        skipped = [s["pos"] for s in steps if s.get("error_code") == "unreachable_recent"]
+        self.assertEqual(skipped, [cow["pos"] for cow in cows])
+        self.assertEqual([req["entity_id"] for op, req in world.calls if op == "attack"], [3])
+        self.assertEqual(state.count("porkchop"), 2)
+
+    def test_hurt_during_chase_after_cached_rejection_is_not_a_route_miss(self):
+        cow = _animal("cow", 1, (5.5, 64, 0.5))
+        world = FoodWorld(entities=[cow, _animal("pig", 2, (8.5, 64, 0.5))])
+        ex, state = world.session()
+        self.cache_stall(world, ex, cow["pos"])
+
+        with patch.object(world, "move_to", return_value={"interrupted_by": "hurt"}) as move:
+            with self.assertRaisesRegex(Replan, "interrupted_by=hurt") as raised:
+                drive(make("gather_food", {"target_restore": 4, "cook": False}), ex, state)
+
+        self.assertNotIsInstance(raised.exception, EnvBlocked)
+        move.assert_called_once()
+        self.assertEqual(move.call_args.kwargs["pos"], [8.5, 64, 0.5])
+        self.assertNotIn("attack", ex.acts)
+
+    def test_cached_stride_without_food_suspends(self):
+        world = FoodWorld(blocks={(28, 63, 0): "grass_block"}, food=17)
+        ex, state = world.session()
+        self.cache_stall(world, ex, [28.5, 64, 0.5])
+        skill = make("gather_food", {"target_restore": 4, "cook": False})
+
+        with self.assertRaises(EnvBlocked) as raised:
+            drive(skill, ex, state)
+
+        self.assertEqual(raised.exception.wake_on, "food_source_moved")
+        self.assertEqual(skill.last["reason"], "food_forage_stride")
+        self.assertEqual(skill.last["error_code"], "unreachable_recent")
+        self.assertNotIn("move_to", [op for op, _ in world.calls])
 
 
 class TestFirstIronFoodGate(unittest.TestCase):

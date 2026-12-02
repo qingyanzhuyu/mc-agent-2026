@@ -114,10 +114,12 @@ def _stand_for(ex, status, target=None, reach=4, clear=None, *, block_pos=None, 
     return None
 
 
-def _approach(ex, state, status, stand, target=None, reach=4, *, block_pos=None):
+def _approach(ex, state, status, stand, target=None, reach=4, *, block_pos=None, avoid_recent_stalls=False):
     aim = block_center(block_pos) if block_pos is not None else target
     if tuple(status["pos"]) != tuple(stand):
-        status = yield from move_local(ex, state, stand, require_move=True)
+        status = yield from move_local(
+            ex, state, stand, require_move=True, avoid_recent_stalls=avoid_recent_stalls,
+        )
     fresh = state.refresh_status(ex.client, max_age_s=0)
     if (
         fresh.get("dimension") != status.get("dimension")

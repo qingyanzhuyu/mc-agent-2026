@@ -10,6 +10,7 @@ import unittest
 from typing import Any, Callable, Optional
 from unittest.mock import patch
 
+from mcagent.client import ApiError
 from mcagent.loop.policy import RulePlanner
 from mcagent.loop.starter_skills import ScoutIsland
 from mcagent.planner.skill_choice import validate_choice
@@ -498,6 +499,17 @@ class SurveyIslandSkillTests(unittest.TestCase):
         self.assertTrue(memo.has_landmark("village", dimension="overworld"))
         self.assertGreater(voxel_cache_for(state).stats()["ingested"], 0)
         self.assertEqual(skill.verify_done(state), "")
+
+    def test_survey_skips_cached_stall_and_moves_in_another_sector(self) -> None:
+        world = self._build_overworld_survey_world()
+        ex, state = world.session()
+        blocked, alternate = (8.5, 64, 0.5), (0.5, 64, 8.5)
+        with patch.object(world, "move_to", side_effect=ApiError("stalled", "stalled_early")):
+            with self.assertRaisesRegex(Replan, "stalled_early"):
+                ex.move_to(pos=blocked)
+        with patch("mcagent.skills.survey._pick_sector_waypoint", side_effect=(blocked, alternate)):
+            drive(SurveyIsland(sectors=2, radius=32), ex, state)
+        self.assertEqual(world.move_calls, [list(alternate)])
 
     def test_partial_resume_runs_only_remaining_sectors(self) -> None:
         full_world = self._build_overworld_survey_world()

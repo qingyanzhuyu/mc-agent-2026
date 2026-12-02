@@ -383,6 +383,21 @@ class CraftGearWorksiteTests(unittest.TestCase):
         self.assertEqual([tuple(call.kwargs["pos"]) for call in approaches.call_args_list], [first, second])
         self.assertEqual(state.count("wooden_pickaxe"), 1)
 
+    def test_cached_table_approach_suspends_gear_without_repeating_the_move(self):
+        table = (6, 64, 0)
+        world = RichGridWorld(blocks={(0, 63, 0): "stone", table: "crafting_table"},
+                              items={"oak_planks": 3, "stick": 2})
+        ex, state = world.session()
+        with patch.object(world, "move_to", side_effect=ApiError("stalled", "stalled_early")) as approaches:
+            with self.assertRaisesRegex(Replan, "stalled_early"):
+                ex.move_to(pos=table)
+            for _ in range(2):
+                with self.assertRaises(EnvBlocked):
+                    drive(make("craft_gear", {"item": "wooden_pickaxe"}), ex, state)
+        approaches.assert_called_once()
+        self.assertTrue(memo_for(state).is_blocked(table, category="station"))
+        self.assertEqual(state.count("oak_planks"), 3)
+
     def test_unsafe_canopy_worksite_suspends_gear_but_external_stop_is_not_a_path_miss(self):
         for watchdog in (True, False):
             with self.subTest(watchdog=watchdog):

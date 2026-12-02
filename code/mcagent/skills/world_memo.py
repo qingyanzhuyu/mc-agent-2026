@@ -25,7 +25,7 @@ from typing import Any, Callable, Optional
 import weakref
 
 from ..cardhit import card_hit
-from ..runtime import Replan
+from ..runtime import RECENT_MOVE_STALL_S, Replan
 from .items import bare
 from .sightline import Cell, Point3, block_cell, block_center, eye_to_block_dist, point3
 
@@ -618,8 +618,18 @@ class WorldResourceMemo:
             for cat in cats:
                 prev = self._entries.get((dim, cat, cell))
                 if recent:
-                    # No move was sent. Do not refresh cooldowns, spend an attempt, or create an observation.
-                    last_saved = replace(prev) if prev is not None else ResourceEntry(cat, bname, cell, dim)
+                    # No request was sent: don't refresh an active cooldown or count another stall.
+                    entry = prev or ResourceEntry(cat, bname, cell, dim)
+                    if (self._is_stall_blacklisted(dim, cat, cell)
+                            or any(e is not None and self._is_entry_blocked(e, now, self._default_cooldown_s)
+                                   for e in (prev, fb))):
+                        last_saved = replace(entry)
+                        continue
+                    last_saved = self._put(replace(
+                        entry, status="unreachable", error_code="unreachable_recent", updated_at=now,
+                        stall_cooldown_s=RECENT_MOVE_STALL_S,
+                    ))
+                    card_hit("C-404", "缓存未发移动，为同路线的未冷却资源记一次短避让")
                     continue
                 prot = (prev is not None and prev.status == "protected") or (fb is not None and fb.status == "protected")
                 eff = "protected" if (status == "unreachable" and prot) else status
@@ -2094,7 +2104,7 @@ class WorldResourceMemo:
                 if tag is not None and not isinstance(tag, str):
                     return False
                 stall_cooldown_s = _finite_float(item.get("stall_cooldown_s", 0.0))
-                if stall_cooldown_s is None or (stall_cooldown_s != 0.0 and stall_cooldown_s not in _STALL_COOLDOWNS_S):
+                if stall_cooldown_s not in (0.0, RECENT_MOVE_STALL_S, *_STALL_COOLDOWNS_S):
                     return False
                 new_entries[(dim, cat, cell)] = ResourceEntry(
                     cat, bare(block).strip(), cell, dim, status, error_code, last_dist, attempts, updated_at, tag,

@@ -265,6 +265,102 @@ class Stage2WorkstationsTests(unittest.TestCase):
             drive(TradeVillager(), ex_n, st_n)
         self.assertEqual((caught.exception.missing_predicate, caught.exception.wake_on), ("villager", "chunk_moved"))
 
+    def test_trade_villager_switches_after_movement_miss_but_not_interruption(self):
+        first = {"id": 101, "name": "villager", "type": "villager", "pos": [6.5, 64.0, 0.5]}
+        second = {"id": 102, "name": "villager", "type": "villager", "pos": [10.5, 64.0, 0.5]}
+
+        def arrive(world, **request):
+            world.st["pos"] = [9.5, 64.0, 1.5]
+            return {"pos": world.st["pos"]}
+
+        for interrupted in (False, True):
+            with self.subTest(interrupted=interrupted):
+                world = WorkstationWorld(
+                    blocks={(9, 63, 1): "stone"}, items={"emerald": 5},
+                    entities=[first, second], merchant_options=_merchant_opts(),
+                )
+                if interrupted:
+                    world.queue("move_to", {"interrupted_by": "hurt"})
+                else:
+                    world.queue("move_to", ApiError("stalled", "stalled_early"), arrive)
+                    world.queue("control", {"pos": world.st["pos"], "moved": 0, "on_ground": True}, {"released": True})
+                ex, state = world.session()
+                if interrupted:
+                    with self.assertRaises(Replan) as caught:
+                        drive(TradeVillager(), ex, state)
+                    self.assertNotIsInstance(caught.exception, EnvBlocked)
+                    self.assertEqual(ex.acts, ["move_to"])
+                else:
+                    records = drive(TradeVillager(), ex, state)
+                    self.assertEqual([r["entity_id"] for r in records if r["op"] == "move_to"], [101, 102])
+                    self.assertEqual([r["entity_id"] for r in records if r["op"] == "trade_evidence"], [102])
+                world.assert_exhausted()
+
+    def test_trim_armor_switches_station_after_stall_or_cached_rejection(self):
+        first, second = (6, 64, 0), (10, 64, 0)
+
+        def arrive(world, **request):
+            world.st["pos"] = [9.5, 64.0, 1.5]
+            return {"pos": world.st["pos"]}
+
+        for source in ("scan", "memo"):
+            for cached in (False, True):
+                with self.subTest(source=source, cached=cached):
+                    world = WorkstationWorld(
+                        blocks={first: "smithing_table", second: "smithing_table", (9, 63, 1): "stone"},
+                        items={"coast_armor_trim_smithing_template": 1, "iron_chestplate": 1, "emerald": 1},
+                    )
+                    world.queue("move_to", ApiError("stalled", "stalled_early"), arrive)
+                    world.queue("control", {"pos": world.st["pos"], "moved": 0, "on_ground": True}, {"released": True})
+                    ex, state = world.session()
+                    memo = memo_for(state)
+                    if source == "memo":
+                        world.queue("find_blocks", {"blocks": []})
+                        for pos in (first, second):
+                            memo.record_station("smithing_table", pos)
+                    if cached:
+                        with self.assertRaisesRegex(Replan, "stalled_early"):
+                            ex.move_to(pos=list(first), rng=2, retries=0)
+                        world.calls.clear()
+                    records = drive(TrimArmor(), ex, state)
+                    self.assertEqual(
+                        [tuple(c["pos"]) for m, c in world.calls if m == "move_to"],
+                        [second] if cached else [first, second],
+                    )
+                    misses = [r["error_code"] for r in records if r["op"] == "move_to" and "error_code" in r]
+                    self.assertEqual(misses, ["unreachable_recent" if cached else "stalled"])
+                    self.assertTrue(memo.is_blocked(first, category="station"))
+                    self.assertEqual(state.count("emerald"), 0)
+                    world.assert_exhausted()
+
+    def test_trim_armor_suspends_when_no_station_remains(self):
+        pos = (6, 64, 0)
+        world = WorkstationWorld(
+            blocks={pos: "smithing_table"},
+            items={"coast_armor_trim_smithing_template": 1, "iron_chestplate": 1, "emerald": 1},
+        )
+        world.queue("move_to", ApiError("stalled", "stalled_early"))
+        world.queue("control", {"pos": world.st["pos"], "moved": 0, "on_ground": True}, {"released": True})
+        ex, state = world.session()
+        with self.assertRaises(EnvBlocked) as caught:
+            drive(TrimArmor(), ex, state)
+        self.assertEqual(caught.exception.missing_predicate, "station_ready:smithing_table")
+        self.assertEqual(ex.acts, ["move_to", "control", "control"])
+        world.assert_exhausted()
+
+    def test_trim_armor_does_not_switch_after_movement_interruption(self):
+        world = WorkstationWorld(
+            blocks={(6, 64, 0): "smithing_table", (10, 64, 0): "smithing_table"},
+            items={"coast_armor_trim_smithing_template": 1, "iron_chestplate": 1, "emerald": 1},
+        )
+        world.queue("move_to", {"interrupted_by": "hurt"})
+        ex, state = world.session()
+        with self.assertRaises(Replan) as caught:
+            drive(TrimArmor(), ex, state)
+        self.assertNotIsInstance(caught.exception, EnvBlocked)
+        self.assertEqual(ex.acts, ["move_to"])
+        self.assertFalse(memo_for(state).is_blocked((6, 64, 0), category="station"))
+
     def test_trim_armor_happy_path_missing_materials_and_missing_station(self):
         world = WorkstationWorld(blocks={(2, 64, 0): "smithing_table"}, items={"coast_armor_trim_smithing_template": 1, "iron_chestplate": 1, "emerald": 1})
         ex, state = world.session()

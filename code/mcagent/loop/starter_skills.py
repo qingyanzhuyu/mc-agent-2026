@@ -3297,12 +3297,18 @@ class CraftGear(Skill):
         valid_tables: list[dict] = []
         seen_table_cells: set[tuple[int, int, int]] = set()
         skipped_cooled_table = False
+        approach_stalled = False
 
         def _add_table_cand(pos_raw, *, from_memo: bool) -> None:
-            nonlocal skipped_cooled_table
+            nonlocal skipped_cooled_table, approach_stalled
             if not _is_valid_pos3(pos_raw) or _is_protected(pos_raw):
                 return
             if memo.is_blocked(pos_raw, dimension=dim, category="station"):
+                if not approach_stalled:
+                    approach_stalled = any(
+                        memo.is_blocked(pos_raw, dimension=dim, category="station", error_code=code)
+                        for code in ("stalled", "stalled_early", "unreachable_recent")
+                    )
                 if not skipped_cooled_table:
                     skipped_cooled_table = craft_table_cooling(state, pos_raw)
                 return
@@ -3687,7 +3693,6 @@ class CraftGear(Skill):
         active_table_pos = None
         stalled_approaches = 0
         place_after_cutoff = False
-        watchdog_stalled = False
         for tb in valid_tables:
             tpos, from_memo = tb["pos"], bool(tb.get("from_memo"))
             if skip_cooled_table(tpos):
@@ -3732,8 +3737,11 @@ class CraftGear(Skill):
                             or (not watchdog and (extra.get("cause") or extra.get("interrupted_by")))):
                         raise
                     if watchdog:
-                        watchdog_stalled = True
+                        approach_stalled = True
                         card_hit("C-358", "寻台被移动看门狗早停，暂避失败台位并继续找安全工位")
+                    if code == "unreachable_recent":
+                        approach_stalled = True
+                        card_hit("C-404", "工作台路线在冷却，跳过旧台并继续找备选工位")
                     _forget_known_table(tpos)
                     memo.mark_unreachable(
                         tpos, dimension=dim, category="station", error_code=code, reason=code, block="crafting_table",
@@ -3773,9 +3781,10 @@ class CraftGear(Skill):
             # No alternative table was found; respect the worksite backoff.
             card_hit("C-189", "失败站位无其它工位可用，等待站位变化或退避到期")
             raise CraftTableStanceBlocked(min(cooled.values()))
-        if active_table_pos is None and watchdog_stalled:
+        if active_table_pos is None and approach_stalled:
             st = settle_local_table_stance(st)
-            if not local_placement_allowed(st):
+            if not can_place_local_table(st):
+                card_hit("C-404", "受阻台位没有备选且无法就地放台，挂起合成工位")
                 raise CraftTableStanceBlocked(time.monotonic() + _TABLE_CRAFT_FAILURE_TTL_S)
         require_materials(assume_no_table=active_table_pos is None)
 
@@ -3786,7 +3795,7 @@ class CraftGear(Skill):
         if not reusing_table:
             yield from prepare_table()
             active_table_pos, newly_placed_table = yield from place_table(
-                preserve_route=place_after_cutoff or watchdog_stalled,
+                preserve_route=place_after_cutoff or approach_stalled,
             )
         yield from _prepare_recipe_planks(ex, state, p_need, target, check_safety=check_safety)
         yield from craft_at_table(active_table_pos, newly_placed=newly_placed_table)

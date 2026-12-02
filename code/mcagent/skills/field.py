@@ -235,7 +235,7 @@ def settle_local_status(ex, state):
 
 
 def move_local(ex, state, pos, *, rng=1, max_distance=16, require_move=False, retries=None, entity_id=None,
-               stop_on=None, check_start=None):
+               stop_on=None, check_start=None, avoid_recent_stalls=False):
     """§3.1、§3.4、§4.1：验证站位；指定已观测掉落物时走到实体的拾取距离。"""
     if type(rng) not in (int, float) or not 0 <= rng <= 4:
         raise Replan("局部移动到达范围必须在 0–4 格之间")
@@ -257,6 +257,8 @@ def move_local(ex, state, pos, *, rng=1, max_distance=16, require_move=False, re
     options = {} if retries is None else {"retries": retries}
     if stop_on is not None:
         options["stop_on"] = stop_on
+    if avoid_recent_stalls:
+        options["avoid_recent_stalls"] = True
     miss = None
     try:
         if entity_id is None:
@@ -264,9 +266,9 @@ def move_local(ex, state, pos, *, rng=1, max_distance=16, require_move=False, re
         else:
             receipt = ex.move_to(**target, rng=0.5, timeout=4, **options)
     except Replan as exc:
-        if retries is None and entity_id is None:
-            raise
         code, extra = failure(exc)
+        if retries is None and entity_id is None and not avoid_recent_stalls:
+            raise
         if code not in (*NAV_FAIL_CODES, "timeout", "no_such_entity") or "抢占" in str(exc):
             raise
         miss = exc

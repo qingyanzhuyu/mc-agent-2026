@@ -80,7 +80,7 @@ class ReachCheckTests(unittest.TestCase):
                     result, _ = self._approach(ex, state, target, rng=2)
                 self.assertTrue(result["ok"])
                 move.assert_called_once_with(pos=list(target), rng=2, timeout=4 + 28 / 1.8 - 3,
-                                             retries=0, stop_on=("hurt", "death"))
+                                             retries=0, stop_on=("hurt", "death"), avoid_recent_stalls=True)
 
     def test_segment_failure_does_not_retry_after_deadline_or_hazard(self):
         for hazard in ("deadline", "water", "unsafe_target"):
@@ -117,18 +117,18 @@ class ReachCheckTests(unittest.TestCase):
             for clock_value in (100.0, 159.9):
                 clock.return_value = clock_value
                 with self.assertRaises(Replan) as ctx:
-                    ex.move_to(pos=[9.5, 64, -0.5])
+                    ex.move_to(pos=[9.5, 64, -0.5], avoid_recent_stalls=True)
                 self.assertEqual(failure(ctx.exception)[0], 'unreachable_recent')
             move.assert_called_once()
             move.side_effect = None
             move.return_value = {}
             state.set_status({**state.st, 'dimension': 'the_nether'})
-            ex.move_to(pos=[9, 64, -1])
+            ex.move_to(pos=[9, 64, -1], avoid_recent_stalls=True)
             state.set_status({**state.st, 'dimension': 'overworld', 'pos': [4.5, 64, 0.5]})
-            ex.move_to(pos=[9, 64, -1])
+            ex.move_to(pos=[9, 64, -1], avoid_recent_stalls=True)
             state.set_status({**state.st, 'pos': [0.5, 64, 0.5]})
             clock.return_value = 160.0
-            ex.move_to(pos=[9, 64, -1])
+            ex.move_to(pos=[9, 64, -1], avoid_recent_stalls=True)
             self.assertEqual(move.call_count, 4)
 
     def test_changed_terrain_and_emergency_can_reopen_recent_route(self):
@@ -139,15 +139,50 @@ class ReachCheckTests(unittest.TestCase):
             with self.assertRaisesRegex(Replan, "stalled_early"):
                 ex.move_to(pos=dest)
             with self.assertRaisesRegex(Replan, "unreachable_recent"):
-                ex.move_to(pos=dest)
+                ex.move_to(pos=dest, avoid_recent_stalls=True)
             with self.assertRaisesRegex(Replan, "stalled_early"):
-                ex.emergency("离开危险格", lambda runner: runner.move_to(pos=dest))
+                ex.emergency("离开危险格", lambda runner: runner.move_to(pos=dest, avoid_recent_stalls=True))
             self.assertEqual(move.call_count, 2)
             ex.dig([1, 65, 0], collect=False)
             move.side_effect = None
             move.return_value = {"pos": dest}
-            self.assertEqual(ex.move_to(pos=dest)["pos"], dest)
+            self.assertEqual(ex.move_to(pos=dest, avoid_recent_stalls=True)["pos"], dest)
             self.assertEqual(move.call_count, 3)
+
+    def test_ordinary_move_can_retry_with_a_different_range(self):
+        world = GridWorld()
+        ex, _ = world.session()
+        dest = [9, 64, 0]
+        with patch.object(world, "move_to", side_effect=ApiError("stalled", "stalled_early")):
+            with self.assertRaisesRegex(Replan, "stalled_early"):
+                ex.move_to(pos=dest, rng=0)
+        with patch.object(world, "move_to", wraps=world.move_to) as move:
+            self.assertEqual(ex.move_to(pos=dest, rng=2)["pos"], dest)
+        self.assertEqual(move.call_args.kwargs["rng"], 2)
+
+    def test_cached_pathfinder_miss_still_uses_local_step(self):
+        dest = [2.5, 64, 0.5]
+        world = GridWorld(blocks={(x, 63, 0): "stone" for x in range(3)})
+        ex, state = world.session()
+        result = {}
+
+        def step(ex, state, landing, *, max_steps):
+            world.st["pos"] = list(landing)
+            yield rec("control", pos=landing)
+            return True
+
+        def flow():
+            result.update((yield from move_or_fallback(ex, state, dest, purpose="scout_island", rng=0)))
+
+        with patch.object(world, "move_to", side_effect=ApiError("stalled", "stalled_early")) as move, \
+                patch("mcagent.skills.reach_check.nav_control.available", return_value=True), \
+                patch("mcagent.skills.reach_check.nav_control.control_step_to", side_effect=step):
+            with self.assertRaisesRegex(Replan, "stalled_early"):
+                ex.move_to(pos=dest)
+            drive(flow(), ex)
+        move.assert_called_once()
+        self.assertTrue(result["ok"])
+        self.assertEqual(state.pos, dest)
 
     def test_high_log_approaches_dry_base_and_digs_low_to_high(self):
         class HighExposure(GridWorld):

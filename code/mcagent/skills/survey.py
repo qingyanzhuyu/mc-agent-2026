@@ -8,7 +8,7 @@ from typing import Any, Generator, Optional
 from ..cardhit import card_hit
 from ..client import ApiError
 from ..runtime import EnvBlocked, Replan
-from .base import Param, Skill, rec
+from .base import Param, Skill, failure, rec
 from .field import scan_blocks
 from .items import AIR, PASSABLE_COVER, bare, is_clear_space, is_safe_solid_floor
 from .landmark_nav import walk_to_landmark_anchor
@@ -60,19 +60,24 @@ def resolve_eye_bearings(obs1: tuple[float, float, float], obs2: tuple[float, fl
     return (ix, iz) if math.isfinite(ix) and math.isfinite(iz) else None
 
 
-def _bounded_move_to(ex: Any, pos: Sequence[float], *, rng: int = 2, timeout: float = 25.0) -> dict:
+def _bounded_move_to(ex: Any, pos: Sequence[float], *, rng: int = 2, timeout: float = 25.0,
+                     avoid_recent_stalls: bool = False) -> dict:
     """带超时与不重试的有限移动；对不支持 timeout/retries 的替身回退基础签名。"""
     dest = list(pos)
     try:
-        return ex.move_to(pos=dest, rng=rng, timeout=timeout, retries=0)
+        options = {"avoid_recent_stalls": True} if avoid_recent_stalls else {}
+        return ex.move_to(pos=dest, rng=rng, timeout=timeout, retries=0, **options)
     except TypeError:
         return ex.move_to(pos=dest, rng=rng)
 
-def _move_step(ex: Any, pos: Sequence[float], **fields: Any) -> Generator[dict, None, bool]:
+def _move_step(ex: Any, pos: Sequence[float], *, avoid_recent_stalls: bool = False,
+               **fields: Any) -> Generator[dict, None, bool]:
     dest = list(pos)
     try:
-        receipt = _bounded_move_to(ex, dest, rng=2, timeout=25.0)
+        receipt = _bounded_move_to(ex, dest, rng=2, timeout=25.0, avoid_recent_stalls=avoid_recent_stalls)
     except Replan as exc:
+        if failure(exc)[0] == "unreachable_recent":
+            card_hit("C-404", "扇区移动跳过近期早停路点，继续体检其他扇区")
         yield rec("move_to", {"error": str(exc)}, pos=dest, **fields)
         return False
     yield rec("move_to", receipt, pos=dest, **fields)
@@ -463,7 +468,7 @@ def survey_sector(
                 card_hit("C-259", "SurveyIsland 选中雷达方向的安全落点")
     if wp is None:
         wp = _pick_sector_waypoint(ex, state, origin, dim, sector_idx, total_sectors, eff_r, ring_radius=ring_radius, anchor=anchor)
-    moved = (yield from _move_step(ex, wp, sector=sector_idx)) if wp is not None else False
+    moved = (yield from _move_step(ex, wp, sector=sector_idx, avoid_recent_stalls=True)) if wp is not None else False
     if moved:
         st2 = state.refresh_status(ex.client, max_age_s=0)
         dim = _norm_dim(st2.get("dimension") or dim)

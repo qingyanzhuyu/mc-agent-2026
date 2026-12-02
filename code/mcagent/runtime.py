@@ -1671,6 +1671,7 @@ _MOVE_EXPLICIT_MAX_S = 30.0
 _MOVE_STARTUP_GRACE_S = 4.5  # v1.3.21 寻路启动期 thinkTimeout=4s
 _MOVE_STILL_WINDOW_S = 4.0
 _MOVE_STILL_DIST = 0.35
+RECENT_MOVE_STALL_S = 60.0
 
 
 class LongMoveTimeout(float):
@@ -2135,10 +2136,12 @@ class Executor:
         allow_partial=None,
         retries=2,
         stop_on=None,
+        avoid_recent_stalls: bool = False,
     ) -> dict:
         """执行有界寻路：默认按距离使用 6–22s，无可用距离时使用 22s。
 
         显式预算上限为 30s；长途可传 LongMoveTimeout(seconds)，仍受零位移早停保护。
+        只有能处理不可达（切换候选或本地恢复）的调用方才开启 avoid_recent_stalls。
         """
         if retries is None:
             retries = 2
@@ -2161,10 +2164,12 @@ class Executor:
                 if stall_key is not None:
                     expires = self._recent_move_stalls.get(stall_key)
                     if expires is not None and time.monotonic() < expires:
-                        card_hit("C-381", "同维度同起点区刚早停过，跳过重复寻路")
-                        raise Replan("unreachable_recent") from ApiError(
-                            "unreachable_recent", "该目标从同一起点区寻路刚早停",
-                        )
+                        if avoid_recent_stalls:
+                            card_hit("C-381", "同维度同起点区刚早停过，跳过重复寻路")
+                            raise Replan("unreachable_recent") from ApiError(
+                                "unreachable_recent", "该目标从同一起点区寻路刚早停",
+                            )
+                        card_hit("C-404", "未接管寻路恢复的调用保留真实移动，不抛缓存拒绝")
             if supports_timeout:
                 extra["timeout"] = _move_budget(status.get("pos"), x, y, z, pos, entity_id, timeout)
             try:
@@ -2188,7 +2193,7 @@ class Executor:
                     cache = self._recent_move_stalls
                     while cache and next(iter(cache.values())) <= now:
                         cache.popitem(last=False)
-                    cache[stall_key] = now + 60.0
+                    cache[stall_key] = now + RECENT_MOVE_STALL_S
                     cache.move_to_end(stall_key)
                     if len(cache) > 256:
                         cache.popitem(last=False)

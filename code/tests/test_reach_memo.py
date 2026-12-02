@@ -48,16 +48,30 @@ class ReachMemoTests(unittest.TestCase):
         first = self._stall()
         self.now += 119
         skipped = self.memo.mark_unreachable(_WOOD, category="wood", reason="unreachable_recent")
-        unknown = (12, 65, -4)
-        self.memo.mark_unreachable(unknown, category="wood", error_code="unreachable_recent")
-        self.assertEqual(len(self.memo), 1)
-        self.assertFalse(self.memo.is_blocked(unknown))
         self.assertEqual(skipped, first)
         self.now += 1
         self.assertFalse(self.memo.is_blocked(_WOOD))
         self._stall()
         self.now += 120
         self.assertTrue(self.memo.is_blocked(_WOOD))
+
+    def test_cached_rejection_cools_a_different_resource_using_the_same_stance(self):
+        alias = (12, 65, -4)
+        skipped = self.memo.mark_unreachable(alias, category="wood", error_code="unreachable_recent")
+        self.assertEqual((skipped.attempts, skipped.stall_streak), (0, 0))
+        self.now += 59
+        self.memo.record_seen("wood", "spruce_log", alias)
+        self.assertTrue(self.memo.is_blocked(alias, category="wood"))
+        next_segment = WorldResourceMemo(clock=lambda: self.now)
+        with TemporaryDirectory() as temp_dir:
+            checkpoint = Path(temp_dir) / "world.json"
+            self.memo.save_checkpoint(checkpoint)
+            self.assertTrue(next_segment.load_checkpoint(checkpoint))
+        self.assertTrue(next_segment.is_blocked(alias, category="wood"))
+        self.memo.mark_unreachable(alias, category="wood", reason="unreachable_recent")
+        self.now += 1
+        self.assertFalse(self.memo.is_blocked(alias, category="wood"))
+        self.assertFalse(next_segment.is_blocked(alias, category="wood"))
 
     def test_non_stall_defaults_and_verified_success_reset_streak(self):
         self._stall()

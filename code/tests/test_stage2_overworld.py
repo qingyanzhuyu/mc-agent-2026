@@ -828,6 +828,41 @@ class BiomeQuickActionTests(unittest.TestCase):
             ex2, st2 = OverworldTestWorld(blocks=_flat_floor(), items={"leather_boots": 1}).session()
             drive(BiomeQuickAction(action="powder_snow"), ex2, st2)
 
+    def test_powder_snow_cached_step_suspends_without_another_native_move(self):
+        blocks = _flat_floor()
+        blocks[(2, 63, 0)] = "powder_snow"
+        w = OverworldTestWorld(blocks=blocks, items={"leather_boots": 1})
+        ex, st = w.session()
+        w.fail_move_to = ApiError("stalled", "stalled_early")
+        with self.assertRaisesRegex(Replan, "stalled_early"):
+            ex.move_to(pos=[2.5, 64.0, 0.5], rng=1, retries=0)
+        w.fail_move_to = None
+        w.calls.clear()
+        with self.assertRaises(EnvBlocked) as caught:
+            drive(BiomeQuickAction(action="powder_snow"), ex, st)
+        self.assertEqual(caught.exception.missing_predicate, "reachable:powder_snow")
+        self.assertEqual([op for op, _ in w.calls if op in ("equip", "move_to", "dig", "place")], ["equip"])
+
+    def test_crafting_switches_to_the_next_observed_table_after_stall(self):
+        first, second = (6, 64, 0), (10, 64, 0)
+        blocks = {**_flat_floor(x1=10), first: "crafting_table", second: "crafting_table"}
+        w = OverworldTestWorld(blocks=blocks, items={"leather": 4})
+        ex, st = w.session()
+        native = w.move_to
+
+        def move(*args, **kwargs):
+            if tuple(kwargs["pos"]) == first:
+                raise ApiError("stalled", "stalled_early")
+            kwargs["pos"] = [9.5, 64.0, 1.5]
+            return native(*args, **kwargs)
+
+        with patch.object(w, "move_to", side_effect=move):
+            records = drive(t2._craft_with_table(ex, st, "leather_boots", "未确认皮革靴"), ex)
+        self.assertEqual([tuple(r["pos"]) for r in records if r["op"] == "move_to"], [first, second])
+        self.assertEqual(ex.acts, ["move_to", "move_to", "craft"])
+        self.assertTrue(memo_for(st).is_blocked(first, category="station"))
+        self.assertEqual(st.count("leather_boots"), 1)
+
     def test_dried_ghast(self):
         blocks = _flat_floor()
         blocks[(2, 63, 0)] = "water"

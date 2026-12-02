@@ -199,7 +199,7 @@ def _move_hop(ex: "Executor", state: "State", st: dict, target: Pos, *, dest: Po
               rng: float, timeout: float, reason: str) -> Generator[dict, None, dict]:
     dim = str(st.get("dimension") or "overworld")
     try:
-        result = ex.move_to(pos=list(target), rng=rng, timeout=timeout, retries=0)
+        result = ex.move_to(pos=list(target), rng=rng, timeout=timeout, retries=0, avoid_recent_stalls=True)
     except Replan as err:
         code, _ = failure(err)
         if code not in _HOP_FAILURES or _is_preemption(err):

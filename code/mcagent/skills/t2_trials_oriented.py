@@ -4,7 +4,8 @@ from __future__ import annotations
 import math
 from collections.abc import Generator, Mapping, Sequence
 
-from ..runtime import EnvBlocked, Executor, Replan, State
+from ..cardhit import card_hit
+from ..runtime import RECENT_MOVE_STALL_S, EnvBlocked, Executor, Replan, State
 from .base import Param, Skill, rec
 from .encounter import _retreat_clear, combat_melee
 from .field import collect_drops, equip_item, place_block, scan_blocks, scan_entities
@@ -12,6 +13,7 @@ from .interaction import _clear_posture, use_item_on
 from .items import AIR, bare, is_clear_space, is_safe_solid_floor
 from .landmark_nav import goto_known_landmark_or_biome
 from .observations import observe_block, refresh_inventory
+from .reach_check import move_or_fallback
 from .registry import register
 from .sightline import (
     DIG_EYE_REACH,
@@ -154,23 +156,57 @@ def _pick_switch(state: State) -> str | None:
     return next((n for r in (state.inventory or {}).get("items") or ()
                  if isinstance(r, dict) and (n := bare(r.get("name"))).endswith("_button") and state.count(n) >= 1), None)
 
-def _standable_near_block(ex: Executor, target: tuple[int, int, int], origin: Sequence[float], *, reach: float = STATION_EYE_REACH) -> tuple[int, int, int] | None:
+def _standable_near_block(ex: Executor, target: tuple[int, int, int], origin: Sequence[float], *, reach: float = STATION_EYE_REACH, clear=None) -> tuple[int, int, int] | None:
     tx, ty, tz = target
     cands = [(tx + dx, ty + dy, tz + dz) for dy in (0, -1, 1, -2, 2) for dx in range(-3, 4) for dz in range(-3, 4)
-             if not (dx == 0 and dz == 0 and abs(dy) <= 1) and _is_standable(ex, (tx + dx, ty + dy, tz + dz))
+             if not (dx == 0 and dz == 0 and abs(dy) <= 1)
+             and (clear is None or clear((tx + dx, ty + dy, tz + dz)))
+             and _is_standable(ex, (tx + dx, ty + dy, tz + dz))
              and can_reach_block(ex, _pt((tx + dx, ty + dy, tz + dz)), target, reach=reach)]
     return min(cands, key=lambda c: math.dist(_pt(c), origin)) if cands else None
 
 def _approach_block(ex: Executor, state: State, target: tuple[int, int, int], *, reach: float = STATION_EYE_REACH) -> Generator[dict, None, dict]:
     st = state.refresh_status(ex.client, max_age_s=0)
     if can_reach_block(ex, st, target, reach=reach) and not _overlaps_player(target, st["pos"]): return st
-    dest_cell = _standable_near_block(ex, target, st["pos"], reach=reach) or _standable_near_block(ex, target, st["pos"], reach=DIG_EYE_REACH)
-    if dest_cell is None: raise _env_blocked(f"目标 {list(target)} 附近无安全可达站位", "standable_approach", "目标附近 3 格")
-    dest = list(_pt(dest_cell))
-    yield rec("move_to", ex.move_to(pos=dest, rng=1), pos=dest)
-    st = state.refresh_status(ex.client, max_age_s=0)
-    if eye_to_block_dist(st, target) > DIG_EYE_REACH: raise Replan(f"接近目标 {list(target)} 后仍超出眼距范围")
-    return st
+    cache, dim = voxel_cache_for(state), _dim(state)
+    attempted = set()
+    cooling = False
+
+    def reachable(now):
+        return (not _overlaps_player(target, now["pos"])
+                and can_reach_block(ex, now, target, reach=max(reach, DIG_EYE_REACH)))
+
+    for _ in range(2):
+        origin = block_cell(st["pos"])
+
+        def available(cell):
+            nonlocal cooling
+            if cell in attempted:
+                return False
+            if cache.is_unreachable("trial_block_approach", cell, dimension=dim, stance_cell=origin):
+                cooling = True
+                return False
+            return True
+
+        dest_cell = _standable_near_block(ex, target, st["pos"], reach=reach, clear=available)
+        if dest_cell is None and reach < DIG_EYE_REACH:
+            dest_cell = _standable_near_block(ex, target, st["pos"], reach=DIG_EYE_REACH, clear=available)
+        if dest_cell is None:
+            break
+        attempted.add(dest_cell)
+        moved = yield from move_or_fallback(
+            ex, state, _pt(dest_cell), purpose="trial_block_approach", rng=1, allow_edits=False, reached=reachable,
+        )
+        st = state.snapshot()
+        if moved["ok"] and reachable(st):
+            return st
+        cache.mark_unreachable("trial_block_approach", dest_cell, dimension=dim, stance_cell=origin,
+                               ttl_s=RECENT_MOVE_STALL_S)
+        card_hit("C-404", "试炼目标接近失败，暂避该站位并尝试备选")
+    if not attempted and not cooling:
+        raise _env_blocked(f"目标 {list(target)} 附近无安全可达站位", "standable_approach", "目标附近 3 格")
+    raise EnvBlocked(f"目标 {list(target)} 附近无安全可达站位", missing_predicate="standable_approach",
+                     searched_volume="目标附近 3 格", wake_on="cooldown", retry_after_s=RECENT_MOVE_STALL_S)
 
 def _find_retreat(ex: Executor, st: dict, away_from: Sequence[float]) -> list[float] | None:
     ox, oy, oz = block_cell(st["pos"])

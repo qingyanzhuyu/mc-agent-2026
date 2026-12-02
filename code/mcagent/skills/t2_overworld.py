@@ -10,7 +10,7 @@ from ..runtime import EnvBlocked, Replan
 from .base import Param, Skill, rec
 from .encounter import _ARROWS, _retreat_clear, shoot_projectile, verify_shot_lane
 from .field import (
-    _cell, _safe_support, _standable_cell, collect_drops, equip_item, move_local, place_block,
+    _cell, _grounded, _safe_support, _standable_cell, collect_drops, equip_item, move_local, place_block,
     scan_blocks, scan_entities,
 )
 from .furnace import collect_furnace, load_furnace
@@ -20,6 +20,7 @@ from .items import AIR, STONE_OR_BETTER_PICKS, bare, best_pickaxe
 from .landmark_nav import goto_known_landmark_or_biome
 from .mine_return import ensure_crafting_table_ready
 from .observations import completed_advancements, observe_block, refresh_inventory
+from .reach_check import move_or_fallback
 from .recipes import craft_recipe
 from .registry import register
 from .sightline import (
@@ -241,17 +242,34 @@ def _find_retreat(ex, state, away_from):
 def _ready_crafting_table(ex, state, item: str, *, reserve_planks: int = 0):
     st = state.refresh_status(ex.client, max_age_s=0)
     scan = scan_blocks(ex, state, "crafting_table", radius=16, limit=5)
-    if scan["blocks"]:
-        tpos = tuple(min(scan["blocks"], key=lambda b: eye_to_block_dist(st, b["pos"]))["pos"])
-    else:
+    if not scan["blocks"]:
         tpos = yield from ensure_crafting_table_ready(ex, state, reserve_planks=reserve_planks, skip_nearby_scan=True)
-    if tpos is None:
-        raise _blocked(f"合成 {item} 附近缺少可用工作台", "station_ready:crafting_table", "半径 16 格")
-    st = state.refresh_status(ex.client, max_age_s=0)
-    if not can_reach_block(ex, st, tpos, reach=STATION_EYE_REACH):
-        yield rec("move_to", ex.move_to(pos=list(tpos), rng=2), pos=list(tpos))
-        state.refresh_status(ex.client, max_age_s=0)
-    return tpos
+        if tpos is not None:
+            return tpos
+    else:
+        dim = _dim(state)
+        memo = memo_for(state)
+        for candidate in sorted(scan["blocks"], key=lambda b: eye_to_block_dist(st, b["pos"])):
+            tpos = tuple(candidate["pos"])
+            if memo.is_blocked(tpos, dimension=dim, category="station"):
+                continue
+            if can_reach_block(ex, st, tpos, reach=STATION_EYE_REACH):
+                return tpos
+            moved = yield from move_or_fallback(
+                ex, state, tpos, purpose="station:crafting_table", rng=2, allow_edits=False,
+                reached=lambda status: can_reach_block(ex, status, tpos, reach=STATION_EYE_REACH),
+            )
+            st = state.st
+            if moved["ok"] and _obs(ex, tpos) == "crafting_table" and can_reach_block(
+                ex, st, tpos, reach=STATION_EYE_REACH,
+            ):
+                return tpos
+            memo.mark_unreachable(
+                tpos, dimension=dim, category="station", block="crafting_table",
+                reason="unreachable" if moved["ok"] else moved["reason"],
+            )
+            card_hit("C-404", "工作台接近未确认，暂缓该坐标并尝试其余候选")
+    raise _blocked(f"合成 {item} 附近缺少可用工作台", "station_ready:crafting_table", "半径 16 格")
 
 
 def _craft_with_table(ex, state, item: str, err_msg: str, *, require_table: bool = True, reserve_planks: int = 0):
@@ -975,10 +993,21 @@ class BiomeQuickAction(_OverworldSkill):
         top = [ps[0] + 0.5, ps[1] + 1.0, ps[2] + 0.5]
         st = state.refresh_status(ex.client, max_age_s=0)
         if math.dist(st["pos"], top) > 3.5:
-            if (dest := _standable_near(ex, top, st["pos"], ENTITY_EYE_REACH)) is None: raise _blocked("细雪旁无安全落点", "standable_approach", f"半径 {radius} 格")
-            yield from move_local(ex, state, dest, rng=1, max_distance=radius)
-        yield rec("move_to", ex.move_to(pos=top, rng=1), pos=top)
-        if math.dist(state.refresh_status(ex.client, max_age_s=0)["pos"], top) > 1.65: raise Replan("移动后未确认踏上细雪")
+            dest = _standable_near(ex, top, st["pos"], ENTITY_EYE_REACH)
+            if dest is None or math.dist(st["pos"], dest) > radius:
+                raise _blocked("细雪旁无安全落点", "standable_approach", f"半径 {radius} 格")
+            if math.dist(st["pos"], dest) > 1.09 or not _grounded(ex, st):
+                moved = yield from move_or_fallback(ex, state, dest, purpose="powder_snow_approach", allow_edits=False)
+                if not moved["ok"] or not _grounded(ex, state.st):
+                    card_hit("C-404", "未到细雪旁的安全站位，挂起细雪动作")
+                    raise _blocked("未到达细雪旁安全落点", "reachable:powder_snow", f"半径 {radius} 格")
+        moved = yield from move_or_fallback(
+            ex, state, top, purpose="powder_snow", allow_edits=False,
+            reached=lambda status: math.dist(status["pos"], top) <= 1.65,
+        )
+        if not moved["ok"] or math.dist(state.st["pos"], top) > 1.65:
+            card_hit("C-404", "未确认踏上细雪，挂起细雪动作")
+            raise _blocked("移动后未确认踏上细雪", "reachable:powder_snow", f"半径 {radius} 格")
 
     def _harvest_dried_ghast_in_nether(self, ex, state, radius: int):
         if _can_craft_dried_ghast(state):

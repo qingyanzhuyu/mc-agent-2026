@@ -108,6 +108,87 @@ class SeedHarvestTests(unittest.TestCase):
         planner.record_environment_block(skill, raised.exception, state)
         return world, ex, state, planner
 
+    def test_cached_seed_approach_switches_grass_clusters(self):
+        world = Meadow({(6, 64, 0): "short_grass", (0, 64, 10): "fern"})
+        world.queue("move_to", ApiError("stalled", "stalled_early"), arrive)
+        world.queue("dig", cut_and_pick_up)
+        ex, state = world.session()
+        with self.assertRaisesRegex(Replan, "stalled_early"):
+            ex.move_to(pos=[5.5, 64, 0.5], retries=0)
+
+        steps = drive(_gather_wheat(ex, state, 1), ex)
+
+        self.assertEqual(steps[0]["error_code"], "unreachable_recent")
+        self.assertEqual(world.move_targets(), [[5.5, 64, 0.5], [0.5, 64, 9.5]])
+        self.assertEqual(state.count("wheat_seeds"), 1)
+        world.assert_exhausted()
+
+    def test_cached_final_approach_suspends_until_cooldown(self):
+        world = Meadow({(6, 63, 0): "farmland"})
+        world.items["wheat_seeds"] = 1
+        world.queue("advancements", {"ready": True, "advancements": []})
+        world.queue("move_to", ApiError("stalled", "stalled_early"))
+        ex, state = world.session()
+        with self.assertRaisesRegex(Replan, "stalled_early"):
+            ex.move_to(pos=[5.5, 64, 0.5], retries=0)
+        skill = PlantSeed()
+
+        with self.assertRaises(EnvBlocked) as raised:
+            drive(skill, ex, state)
+
+        blocked = raised.exception
+        self.assertEqual(blocked.missing_predicate, "reachable_planting_site:farmland")
+        self.assertEqual(blocked.wake_on, "cooldown")
+        self.assertEqual(skill.last["error_code"], "unreachable_recent")
+        self.assertEqual(world.move_targets(), [[5.5, 64, 0.5]])
+        self.assertEqual(state.count("wheat_seeds"), 1)
+        self.assertNotIn("use_item", ex.acts)
+        planner = RulePlanner(clock=self.clock)
+        planner.record_environment_block(skill, blocked, state)
+        self.clock.return_value = 100 + blocked.retry_after_s - 0.1
+        planner.refresh_environment_blocks(state)
+        self.assertIsNotNone(planner.environment_block(PlantSeed.goal))
+        self.clock.return_value = 100 + blocked.retry_after_s
+        planner.refresh_environment_blocks(state)
+        self.assertIsNone(planner.environment_block(PlantSeed.goal))
+        world.assert_exhausted()
+
+    def test_first_stall_reaches_planting_backoff_without_a_second_request(self):
+        world = Meadow({(6, 63, 0): "farmland"})
+        world.items["wheat_seeds"] = 1
+        world.queue("advancements", {"ready": True, "advancements": []})
+        world.queue("move_to", ApiError("stalled", "stalled_early"))
+        ex, state = world.session()
+
+        with self.assertRaises(EnvBlocked) as raised:
+            drive(PlantSeed(), ex, state)
+
+        self.assertEqual(raised.exception.wake_on, "cooldown")
+        self.assertEqual(world.move_targets(), [[5.5, 64, 0.5]])
+        self.assertEqual(state.count("wheat_seeds"), 1)
+        world.assert_exhausted()
+
+    def test_hurt_after_cached_final_approach_is_not_suspended_as_missing_site(self):
+        world = Meadow({(6, 63, 0): "farmland"})
+        world.items["wheat_seeds"] = 1
+        world.queue("advancements", {"ready": True, "advancements": []})
+        world.queue("move_to", ApiError("stalled", "stalled_early"))
+        ex, state = world.session()
+        with self.assertRaisesRegex(Replan, "stalled_early"):
+            ex.move_to(pos=[5.5, 64, 0.5], retries=0)
+        skill = PlantSeed()
+        self.assertFalse(skill.step(ex, state))
+        self.assertEqual(skill.last["error_code"], "unreachable_recent")
+        world.st["health"] = 19
+
+        with self.assertRaisesRegex(Replan, "受伤") as raised:
+            drive(skill, ex, state)
+
+        self.assertNotIsInstance(raised.exception, EnvBlocked)
+        self.assertEqual(world.move_targets(), [[5.5, 64, 0.5]])
+        self.assertNotIn("use_item", ex.acts)
+        world.assert_exhausted()
+
     def test_chunk_oscillation_does_not_wake_routes_but_local_ferns_are_cut(self):
         world, ex, state, planner = self.stall_meadow()
         for x in (-0.5, 0.5, -0.5):

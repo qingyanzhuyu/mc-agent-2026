@@ -5,19 +5,24 @@ import math
 import time
 from typing import Optional
 
+from ..cardhit import card_hit
 from ..runtime import EnvBlocked, Replan
 from .base import Param, Skill, rec
-from .field import _cell, _observed_block, _standable_cell, move_local, place_block, scan_blocks, scan_entities
+from .field import _cell, _grounded, _observed_block, _standable_cell, place_block, scan_blocks, scan_entities
 from .interaction import use_item, use_item_on
 from .items import bare, first_armor_trim_template
 from .landmark_nav import goto_known_landmark_or_biome
 from .observations import refresh_inventory
+from .reach_check import move_or_fallback
 from .recipes import RECIPES, craft_recipe
 from .registry import register
-from .sightline import ENTITY_EYE_REACH, STATION_EYE_REACH, can_reach_block, eye_to_block_dist, eye_to_point_dist, feet_pos
+from .sightline import (
+    ENTITY_EYE_REACH, STATION_EYE_REACH, block_center, can_reach_block,
+    eye_to_block_dist, eye_to_point_dist, feet_pos,
+)
 from .trade_smith_brew import brew_batch, smith_once, trade_once
 from .world_memo import memo_for
-from .workstations import find_known_station, reclaim_field_station
+from .workstations import reclaim_field_station, verify_or_prune_station
 
 _ADJACENT = ((1, 0), (-1, 0), (0, 1), (0, -1))
 _TRIM_MATERIALS = ("iron_ingot", "copper_ingot", "gold_ingot", "lapis_lazuli", "emerald", "diamond", "redstone", "quartz", "amethyst_shard", "netherite_ingot")
@@ -35,6 +40,32 @@ def _find_adjacent_stand(ex, pos, *, origin=None, max_dist: Optional[float] = No
     return None
 
 
+def _approach_station(ex, state, status, station, pos, *, dim, max_distance):
+    if can_reach_block(ex, status, pos, reach=STATION_EYE_REACH):
+        return True
+
+    stand = _find_adjacent_stand(ex, pos)
+    target = (stand[0] + 0.5, stand[1], stand[2] + 0.5) if stand is not None else pos
+    reason = "unreachable"
+    if stand is None or math.dist(feet_pos(status), target) <= max_distance:
+        moved = yield from move_or_fallback(
+            ex, state, target, purpose=f"station:{station}", rng=1 if stand is not None else 2,
+            allow_edits=False, reached=lambda st: can_reach_block(ex, st, pos, reach=STATION_EYE_REACH),
+        )
+        status = state.st
+        if moved["ok"] and (stand is None or _grounded(ex, status)) and (
+            bare(_observed_block(ex, pos).get("name")) == station
+            and (can_reach_block(ex, status, pos, reach=STATION_EYE_REACH)
+                 or eye_to_block_dist(status, pos) <= STATION_EYE_REACH + 1.0)
+        ):
+            return True
+        if not moved["ok"]:
+            reason = moved["reason"]
+    memo_for(state).mark_unreachable(pos, dimension=dim, category="station", block=station, reason=reason)
+    card_hit("C-404", "工作站接近未确认，暂缓该坐标并尝试其余候选")
+    return False
+
+
 def _find_station_nearby(ex, state, station: str, radius: int, *, skill_name: str = ""):
     status = state.refresh_status(ex.client, max_age_s=0)
     if status.get("ready") is False:
@@ -43,21 +74,17 @@ def _find_station_nearby(ex, state, station: str, radius: int, *, skill_name: st
     scan = scan_blocks(ex, state, (station,), radius=radius, limit=8, skill_name=skill_name)
     if scan.get("ready") is False:
         raise Replan("世界区块加载尚未就绪（not_ready），暂无法扫描工作站")
+    memo = memo_for(state)
     for block in sorted(scan.get("blocks") or (), key=lambda b: eye_to_block_dist(status, b["pos"])):
         pos = tuple(block["pos"])
-        if can_reach_block(ex, status, pos, reach=STATION_EYE_REACH):
-            memo_for(state).record_station(station, pos, dimension=dim)
+        if memo.is_blocked(pos, dimension=dim, category="station"):
+            continue
+        if (yield from _approach_station(
+            ex, state, status, station, pos, dim=dim, max_distance=min(max(radius, 16), 64),
+        )):
+            memo.record_station(station, pos, dimension=dim)
             return list(pos)
-        stand = _find_adjacent_stand(ex, pos)
-        if stand is not None:
-            cx, cy, cz = stand
-            yield from move_local(ex, state, (cx + 0.5, cy, cz + 0.5), rng=1, max_distance=min(max(radius, 16), 64))
-        else:
-            yield rec("move_to", ex.move_to(pos=list(pos), rng=2), pos=list(pos))
-        status = state.refresh_status(ex.client, max_age_s=0)
-        if bare(_observed_block(ex, pos).get("name")) == station and (can_reach_block(ex, status, pos, reach=STATION_EYE_REACH) or eye_to_block_dist(status, pos) <= STATION_EYE_REACH + 1.0):
-            memo_for(state).record_station(station, pos, dimension=dim)
-            return list(pos)
+        status = state.st
     return None
 
 
@@ -66,18 +93,20 @@ def _ensure_station_tracked(ex, state, station: str, radius: int, *, skill_name:
         return found, False
     status = state.refresh_status(ex.client, max_age_s=0)
     dim = str(status.get("dimension") or "overworld")
-    if (known := find_known_station(ex, state, station, dimension=dim, max_dist=16.0)) is not None:
-        if can_reach_block(ex, status, known, reach=STATION_EYE_REACH):
+    memo = memo_for(state)
+    origin = feet_pos(status)
+    for known in sorted(memo.stations(station, dimension=dim), key=lambda pos: math.dist(origin, block_center(pos))):
+        if math.dist(origin, block_center(known)) > 16.0:
+            break
+        if memo.is_blocked(known, dimension=dim, category="station"):
+            continue
+        if not verify_or_prune_station(ex, state, station, known, dimension=dim):
+            continue
+        if (yield from _approach_station(
+            ex, state, status, station, known, dim=dim, max_distance=min(max(radius, 16), 64),
+        )):
             return list(known), False
-        stand = _find_adjacent_stand(ex, known)
-        if stand is not None:
-            cx, cy, cz = stand
-            yield from move_local(ex, state, (cx + 0.5, cy, cz + 0.5), rng=1, max_distance=min(max(radius, 16), 64))
-        else:
-            yield rec("move_to", ex.move_to(pos=list(known), rng=2), pos=list(known))
-        status = state.refresh_status(ex.client, max_age_s=0)
-        if bare(_observed_block(ex, known).get("name")) == station and (can_reach_block(ex, status, known, reach=STATION_EYE_REACH) or eye_to_block_dist(status, known) <= STATION_EYE_REACH + 1.0):
-            return list(known), False
+        status = state.st
     refresh_inventory(ex, state)
     status = state.refresh_status(ex.client, max_age_s=0)
     if state.count(station) >= 1:
@@ -103,18 +132,20 @@ def _approach_entity(ex, state, entity: dict, *, reach: float = ENTITY_EYE_REACH
     status = state.refresh_status(ex.client, max_age_s=0)
     if status.get("ready") is False:
         raise Replan("世界实体加载尚未就绪（not_ready），请稍后再试")
-    if eye_to_point_dist(status, entity["pos"]) <= reach:
-        return status
-    stand = _find_adjacent_stand(ex, entity["pos"], origin=feet_pos(status), max_dist=max_distance)
-    if stand is not None:
-        cx, cy, cz = stand
-        yield from move_local(ex, state, (cx + 0.5, cy, cz + 0.5), rng=1, max_distance=min(max_distance, 64))
-    else:
-        yield rec("move_to", ex.move_to(pos=list(entity["pos"]), rng=2), pos=list(entity["pos"]), entity_id=entity["id"])
-    status = state.refresh_status(ex.client, max_age_s=0)
-    if eye_to_point_dist(status, entity["pos"]) > reach + 1.5:
-        raise Replan("接近目标实体后仍超出交互距离")
-    return status
+    pos = entity["pos"]
+    if eye_to_point_dist(status, pos) <= reach:
+        return True
+    stand = _find_adjacent_stand(ex, pos, origin=feet_pos(status), max_dist=max_distance)
+    target = (stand[0] + 0.5, stand[1], stand[2] + 0.5) if stand is not None else pos
+    moved = yield from move_or_fallback(
+        ex, state, target, purpose="workstation_entity", rng=1 if stand is not None else 2,
+        allow_edits=False, move_fields={"entity_id": entity["id"]},
+        reached=lambda st: eye_to_point_dist(st, pos) <= reach,
+    )
+    if moved["ok"] and (stand is None or _grounded(ex, state.st)) and eye_to_point_dist(state.st, pos) <= reach + 1.5:
+        return True
+    card_hit("C-404", "未安全接近实体，跳过该目标")
+    return False
 
 
 def _scan_sorted_entities(ex, state, types: tuple[str, ...], radius: int, *, label: str, pred: str, wake_on: str) -> list[dict]:
@@ -200,8 +231,9 @@ class TradeVillager(Skill):
         ordered = yield from _scan_sorted_entities_or_landmark(ex, state, ("villager", "wandering_trader"), radius, label="村民或流浪商人", pred="villager", wake_on="chunk_moved", landmark="village")
         last_exc: Optional[Replan] = None
         for ent in ordered:
+            if not (yield from _approach_entity(ex, state, ent, reach=ENTITY_EYE_REACH, max_distance=radius)):
+                continue
             try:
-                yield from _approach_entity(ex, state, ent, reach=ENTITY_EYE_REACH, max_distance=radius)
                 res = yield from trade_once(ex, state, ent["id"])
             except Replan as exc:
                 last_exc = exc
@@ -211,6 +243,10 @@ class TradeVillager(Skill):
             return
         if last_exc is not None:
             raise last_exc
+        raise EnvBlocked(
+            f"{radius} 格内没有可达的村民或流浪商人", missing_predicate="villager",
+            searched_volume=f"半径 {radius} 格实体", wake_on="chunk_moved",
+        )
 
     def verify_done(self, state, before_counts=None) -> str:
         items = _got_items(self._trade_result.get("got")) if isinstance(self._trade_result, dict) else {}
@@ -414,8 +450,15 @@ class CureZombieVillager(Skill):
                 raise Replan("合成 golden_apple 后背包未确认产出")
             self._crafted_golden_apple = True
             yield from reclaim_field_station(ex, state, "crafting_table", table_pos, newly_placed=table_new)
-        zv = (yield from _scan_sorted_entities_or_landmark(ex, state, ("zombie_villager",), radius, label="僵尸村民", pred="zombie_villager", wake_on="night", landmark="village"))[0]
-        yield from _approach_entity(ex, state, zv, reach=ENTITY_EYE_REACH, max_distance=radius)
+        ordered = yield from _scan_sorted_entities_or_landmark(ex, state, ("zombie_villager",), radius, label="僵尸村民", pred="zombie_villager", wake_on="night", landmark="village")
+        for zv in ordered:
+            if (yield from _approach_entity(ex, state, zv, reach=ENTITY_EYE_REACH, max_distance=radius)):
+                break
+        else:
+            raise EnvBlocked(
+                f"{radius} 格内没有可达的僵尸村民", missing_predicate="zombie_villager",
+                searched_volume=f"半径 {radius} 格实体", wake_on="night",
+            )
         splash_before = state.count("splash_potion")
         yield from use_item(ex, state, "splash_potion", target={"entity_id": zv["id"]}, verify=lambda _ev: state.count("splash_potion") < splash_before)
         apple_before = state.count("golden_apple")
