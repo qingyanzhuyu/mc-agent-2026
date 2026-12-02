@@ -81,11 +81,12 @@ def menu(state: "State", registry: Optional[dict] = None, min_verified: str = "l
     """渲染技能菜单。默认只收真机验证过的技能；联调时可传 `min_verified="offline"`。"""
     ready, held = [], []
     for name, cls in _usable(REGISTRY if registry is None else registry, min_verified).items():
-        reason = cls.blocked(state) or _fixed_goal_cooling(cls, state)
+        reason, params = cls.menu_entry(state)
+        reason = reason or _fixed_goal_cooling(cls, state)
         if reason:
             held.append(f"- {name}：{reason}")
         else:
-            sig = ", ".join(p.describe(n) for n, p in cls.params.items())
+            sig = ", ".join(p.describe(n) for n, p in params.items())
             ready.append(f"- {name}({sig}) — {cls.description}")
     lines = ["可启动技能（只能从这里选）：", *(ready or ["- （无）"])]
     if held:

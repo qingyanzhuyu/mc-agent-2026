@@ -12,6 +12,7 @@ from __future__ import annotations
 from collections import deque
 from collections.abc import Callable, Mapping
 from contextlib import closing
+from dataclasses import replace
 from itertools import chain, islice
 import math
 import time
@@ -23,7 +24,7 @@ from ..client import ApiError, Client
 from ..runtime import EnvBlocked, Replan, has_equipped_armor
 from ..skills import nav, nav_control
 from ..skills.batch_dig import DIG_TARGET_ERRORS, FAST_DIG_REACH, batch_dig_and_collect
-from ..skills.base import Param, Skill, failure, rec
+from ..skills.base import REQUIRED, Param, Skill, failure, rec
 from ..skills.furnace_lease import has_active_furnace_lease
 from ..skills.items import (
     AIR, NAV_FAIL_CODES, STONE_OR_BETTER_PICKS, bare, best_axe, best_pickaxe, is_clear_space,
@@ -2533,7 +2534,7 @@ class CraftGear(Skill):
             default="wooden_pickaxe",
         ),
     }
-    description = f"合成基础工具与熔炉；{params['item'].doc}"
+    description = "合成基础装备；缺木先用 gather_wood 补木"
     goal = "craft:{item}"
     cooldown_s = 20.0
     verified = "live"
@@ -2549,14 +2550,33 @@ class CraftGear(Skill):
 
     @classmethod
     def blocked(cls, state: "State") -> str:
+        return cls._item_availability(state, first_only=True)[0]
+
+    @classmethod
+    def menu_entry(cls, state: "State") -> tuple[str, dict[str, Param]]:
+        reason, available = cls._item_availability(state)
+        item = cls.params["item"]
+        if reason or available == item.choices:
+            return reason, cls.params
+        card_hit("C-184", "战术菜单过滤不可启动的 craft_gear 配方")
+        return "", {"item": replace(item, choices=available,
+                                    default=item.default if item.default in available else REQUIRED)}
+
+    @classmethod
+    def _item_availability(cls, state: "State", *, first_only: bool = False) -> tuple[str, tuple[str, ...]]:
+        available = []
         missing = []
         for target in cls.params["item"].choices:
             reason = cls._item_blocker(state, target)
             if not reason:
-                return ""
-            if reason != cls._OWNED_REASON:
+                if first_only:
+                    return "", (target,)
+                available.append(target)
+            elif reason != cls._OWNED_REASON:
                 missing.append(f"{target}：{reason}")
-        return "；".join(missing) or cls._OWNED_REASON
+        if available:
+            return "", tuple(available)
+        return "；".join(missing) or cls._OWNED_REASON, ()
 
     @classmethod
     def _item_blocker(cls, state: "State", target: str) -> str:

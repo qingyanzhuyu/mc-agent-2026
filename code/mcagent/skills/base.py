@@ -144,6 +144,11 @@ class Skill:
         """与参数无关的前置检查。返回空串 = 可以进菜单；否则返回一句原因（会给模型看）。"""
         return ""
 
+    @classmethod
+    def menu_entry(cls, state: "State") -> tuple[str, dict[str, Param]]:
+        """战术菜单的阻塞原因和展示用参数；参数绑定仍使用 `params`。"""
+        return cls.blocked(state), cls.params
+
     def can_start(self, state: "State") -> bool:
         """绑定参数后的最终检查。默认只看 `blocked()`；需要看参数时覆盖它。"""
         return not self.blocked(state)

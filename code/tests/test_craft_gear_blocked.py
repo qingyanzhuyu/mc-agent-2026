@@ -1,8 +1,10 @@
 import unittest
+from unittest.mock import patch
 
 from mcagent.loop.starter_skills import CraftGear
 from mcagent.planner import skill_choice
 from mcagent.runtime import State
+from mcagent.skills.base import _COOLDOWN
 
 
 def _state(**inventory: int) -> State:
@@ -50,3 +52,31 @@ class CraftGearBlockedTests(unittest.TestCase):
         self.assertIn("- craft_gear(", ready)
         self.assertTrue(CraftGear(item="stone_pickaxe").can_start(stocked))
         self.assertFalse(CraftGear(item="stick").can_start(stocked))
+
+    def test_tactical_menu_advertises_only_startable_items_and_restores_furnace(self):
+        inventory = {
+            "crafting_table": 1, "wooden_pickaxe": 1, "stone_axe": 1, "stone_sword": 1,
+            "furnace": 1, "stick": 2, "cobblestone": 3,
+        }
+        registry = {CraftGear.name: CraftGear}
+        state = _state(**inventory)
+        with patch.dict(_COOLDOWN, {}, clear=True):
+            self.assertIn("- craft_gear(item: stone_pickaxe) — ", skill_choice.menu(state, registry))
+            choice = {"skill": "craft_gear", "args": {"item": "stone_pickaxe"}}
+            self.assertEqual(skill_choice.validate_choice(choice, state, registry), (True, []))
+            choice["args"]["item"] = "furnace"
+            self.assertFalse(skill_choice.validate_choice(choice, state, registry)[0])
+
+            inventory.update(furnace=0, cobblestone=8)
+            state.set_inventory(_state(**inventory).inventory)
+            self.assertIn("- craft_gear(item: stone_pickaxe|furnace) — ", skill_choice.menu(state, registry))
+            self.assertEqual(skill_choice.validate_choice(choice, state, registry), (True, []))
+
+    def test_tactical_menu_preserves_the_default_when_wooden_pickaxe_is_startable(self):
+        state = _state(crafting_table=1, oak_planks=3, stick=2)
+        registry = {CraftGear.name: CraftGear}
+        with patch.dict(_COOLDOWN, {}, clear=True):
+            self.assertIn("- craft_gear(item: wooden_pickaxe = 'wooden_pickaxe') — ",
+                          skill_choice.menu(state, registry))
+            choice = skill_choice.from_choice({"skill": "craft_gear"}, state, registry)
+            self.assertEqual(choice.args["item"], "wooden_pickaxe")
