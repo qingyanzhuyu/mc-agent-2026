@@ -18,6 +18,7 @@ from ..client import ApiError
 from ..runtime import Replan, effective_hostile_flee_dist, has_equipped_armor
 from . import nav, nav_control
 from .base import failure, rec
+from .camp_plan import is_protected_cell
 from .items import (
     AIR, NAV_FAIL_CODES, PICKAXE_ORDER, bare, best_pickaxe, is_clear_space, is_safe_solid_floor,
     pick_placeable, total_placeable,
@@ -3376,6 +3377,7 @@ _WALL_HALF_WIDTH = 0.35  # 0.3 player half-width + 0.05 status rounding.
 _WALL_FLOORS = SOLID_SUPPORT | {"bedrock", "obsidian", "netherrack", "blackstone", "basalt"}
 _FALLING_ROOF = {"sand", "red_sand", "gravel", "suspicious_sand", "suspicious_gravel",
                  "anvil", "chipped_anvil", "damaged_anvil", "pointed_dripstone"}
+_WALL_UNSAFE = _FLUID_OR_FIRE | {"void_air", "powder_snow"}
 
 
 def _wall_stance(st: dict) -> tuple[float, float, float] | None:
@@ -3403,18 +3405,30 @@ def _wall_name(block: dict) -> str:
     return "" if _is_water_cell(block) else bare(block.get("name"))
 
 
-def _wall_clear(ex: "Executor", st: dict, pos: tuple[float, float, float]) -> bool:
-    if st.get("on_ground") is not True:
-        return False
+def _wall_supported(pos: tuple[float, float, float], blocks: dict[Cell, dict]) -> bool:
     x, y, z = pos
-    floor = (math.floor(x), math.floor(y - 0.01), math.floor(z))
+    fy = round(y)
+    if abs(y - fy) > 0.05:
+        return False  # No inferred collision geometry for slabs or fractional stances.
+    # Require some support even at the edges of /status's rounding uncertainty.
+    return any(
+        _wall_name(blocks[bx, fy - 1, bz]) in _WALL_FLOORS
+        and bx - 0.25 < x < bx + 1.25 and bz - 0.25 < z < bz + 1.25
+        for bx, bz in _wall_columns(pos, pos)
+    )
+
+
+def _wall_observe(ex: "Executor", pos: tuple[float, float, float]) -> tuple[tuple[Cell, ...], dict[Cell, dict]]:
     body = _wall_body(pos)
-    blocks = client_get_blocks_batch(ex.client, [floor, *body], use_cache=False)
-    return (_wall_name(blocks[floor]) in _WALL_FLOORS
-            and all(_wall_name(blocks[cell]) in _COVERED_AIR for cell in body))
+    floors = [(x, round(pos[1]) - 1, z) for x, z in _wall_columns(pos, pos)]
+    return body, client_get_blocks_batch(ex.client, [*floors, *body], use_cache=False)
 
 
-def _confirm_wall_clear(ex: "Executor", state: "State", hit: "InWallHurt", target: Cell) -> bool:
+def _wall_clear(pos: tuple[float, float, float], body: Sequence[Cell], blocks: dict[Cell, dict]) -> bool:
+    return _wall_supported(pos, blocks) and all(_wall_name(blocks[cell]) in _COVERED_AIR for cell in body)
+
+
+def _confirm_wall_clear(ex: "Executor", state: "State", hit: "InWallHurt") -> bool:
     while delay := state.in_wall_quiet_remaining(hit):
         time.sleep(min(delay, 0.15))
         state.drain(ex.client)
@@ -3422,32 +3436,39 @@ def _confirm_wall_clear(ex: "Executor", state: "State", hit: "InWallHurt", targe
             return False
     st = _refresh_status(ex, state)
     pos = _wall_stance(st)
-    if (pos is None or state.world_scope() != hit.scope or block_cell(pos) != target
-            or not _wall_clear(ex, st, pos)):
+    if pos is None or st.get("on_ground") is not True or state.get_in_wall() is not hit:
+        return False
+    body, blocks = _wall_observe(ex, pos)
+    if not _wall_clear(pos, body, blocks):
         return False
     state.drain(ex.client)
     if not state.clear_in_wall(hit, pos):
         return False
     card_hit("C-195", "新鲜站位净空且无新 in_wall，解除锁存")
-    ex.log(f"  [safety] 窒息解除: hurt_seq={hit.seq} pos={pos} grounded=true no_new_in_wall=true")
+    card_hit("C-202", "确认落地净空且无新增窒息，解除锁存")
+    ex.log(f"  [safety] 窒息解除: first_hurt_seq={hit.first_seq} hurt_seq={hit.seq} pos={pos}")
     return True
 
 
-def _wall_retreat(ex: "Executor", pos: tuple[float, float, float], target: Cell) -> dict | None:
+def _wall_retreat(ex: "Executor", pos: tuple[float, float, float], target: Cell,
+                  blocks: dict[Cell, dict]) -> dict | None:
     sx, sy, sz = block_cell(pos)
     tx, ty, tz = target
     height = ty - sy
-    if abs(tx - sx) + abs(tz - sz) != 1 or abs(height) > 1 or pos[1] - sy > 0.1:
+    dx_col, dz_col = tx - sx, tz - sz
+    if abs(dx_col) + abs(dz_col) != 1 or abs(height) > 1:
         return None
     end = (tx + 0.5, ty, tz + 0.5)
     dx, dz = end[0] - pos[0], end[2] - pos[2]
-    # Level movement uses the vanilla sneak edge guard. A descent cannot sneak across
-    # the lip, so it requires a supported runout and never jumps.
+    # Descend without jumping or sprinting. Use the same 200ms / 1.15-block
+    # runout bound as control_step_to, measured from takeoff, not beyond the tread.
     if height == -1:
         length = math.hypot(dx, dz)
-        end = (end[0] + 0.55 * dx / length, ty, end[2] + 0.55 * dz / length)
+        scale = max(1.0, 1.15 / length)
+        end = (pos[0] + dx * scale, ty, pos[2] + dz * scale)
     floors = {(tx, ty - 1, tz)}
     clear = set()
+    occupied_columns = set(_wall_columns(pos, pos))
     for x, z in _wall_columns(pos, end):
         if (x, z) == (sx, sz):
             if height == 1:
@@ -3456,12 +3477,14 @@ def _wall_retreat(ex: "Executor", pos: tuple[float, float, float], target: Cell)
             continue  # Existing intersection is what we are trying to leave.
         if (x, z) == (tx, tz):
             clear.update((x, y, z) for y in range(ty, max(ty + 2, sy + (4 if height == 1 else 2))))
-        elif height == -1 and (x - tx, z - tz) == (tx - sx, tz - sz):
+        elif (x, z) in occupied_columns and (x - sx, z - sz) == (-dx_col, -dz_col):
+            continue  # Leave an already intersecting rear wall; never enter a new side column.
+        elif height == -1 and (x - tx, z - tz) == (dx_col, dz_col):
             floors.add((x, ty - 1, z))
             clear.update((x, y, z) for y in range(ty, sy + 2))
         else:
             return None  # Do not cross an unverified side column.
-    blocks = client_get_blocks_batch(ex.client, [*sorted(floors), *sorted(clear)], use_cache=False)
+    blocks.update(client_get_blocks_batch(ex.client, sorted((floors | clear) - blocks.keys()), use_cache=False))
     if (any(_wall_name(blocks[cell]) not in _WALL_FLOORS for cell in floors)
             or any(_wall_name(blocks[cell]) not in _COVERED_AIR for cell in clear)):
         return None
@@ -3469,34 +3492,38 @@ def _wall_retreat(ex: "Executor", pos: tuple[float, float, float], target: Cell)
                 yaw=math.atan2(-dx, -dz), ms=700 if height == 0 else (375 if height == 1 else 200))
 
 
-def _wall_cut(ex: "Executor", st: dict, pos: tuple[float, float, float],
-              footings: Sequence[Cell]) -> Cell | None:
-    if st.get("on_ground") is not True:
-        return None
-    x, y, z = pos
-    floor = (math.floor(x), math.floor(y - 0.01), math.floor(z))
-    body = _wall_body(pos)
-    blocks = client_get_blocks_batch(ex.client, [floor, *body], use_cache=False)
+def _wall_cut(ex: "Executor", state: "State", st: dict, pos: tuple[float, float, float],
+              footings: Sequence[Cell], body: Sequence[Cell], blocks: dict[Cell, dict]) -> Cell | None:
     blockers = [cell for cell in body if _wall_name(blocks[cell]) not in _COVERED_AIR]
-    if len(blockers) != 1 or _wall_name(blocks[floor]) not in _WALL_FLOORS:
+    if len(blockers) != 1:
         return None
     target = blockers[0]
     bx, by, bz = target
     block = blocks[target]
-    if (by < y or (st.get("sneaking") and by >= y + 1.5) or not nav.overlaps_player_aabb(pos, target)
+    x, y, z = pos
+    # Do not treat the rounding margin as actual overlap, or a ray beginning
+    # inside the target (eye in a solid voxel) as an exposed face.
+    if (abs(bx + 0.5 - x) >= 0.75 or abs(bz + 0.5 - z) >= 0.75
+            or not y <= by < y + (1.45 if st.get("sneaking") else 1.75)
+            or block_cell(eye_pos(st)) == target or is_protected_cell(target)
             or (bx, by + 1, bz) in footings
             or _wall_name(block) not in SOLID_SUPPORT | {"gravel", "sand", "red_sand"}
             or block.get("diggable") is not True or block.get("harvest_tool_ok") is not True):
         return None
     above = (bx, by + 1, bz)
+    shelter = state.get_sealed_shelter() or {}
+    if bare(st.get("dimension") or "overworld") == shelter.get("dim", "overworld"):
+        seals = (shelter.get("cap"), *((shelter.get("exit_plan") or {}).get("seal_cells") or ()))
+        if any(target == tuple(cell) for cell in seals if cell):
+            return None
     neighbors = [above, (bx, by - 1, bz), *((bx + dx, by, bz + dz) for dx, dz in _CARDINALS)]
     blocks.update(client_get_blocks_batch(ex.client, [c for c in neighbors if c not in blocks], use_cache=False))
     if (_wall_name(blocks[above]) in _FALLING_ROOF
-            or any(not (name := _wall_name(blocks[c])) or name in _FLUID_OR_FIRE | {"void_air", "powder_snow"}
+            or any(not (name := _wall_name(blocks[c])) or name in _WALL_UNSAFE
                    for c in neighbors)):
         return None
     return target if can_reach_block(ex, st, target, reach=2.0, reject_waterlogged=True,
-                                     passable=_COVERED_AIR, cache=blocks) else None
+                                     passable=_COVERED_AIR, face_fallback=False, cache=blocks) else None
 
 
 def _escape_in_wall(ex: "Executor", state: "State") -> Generator[dict, None, bool]:
@@ -3505,45 +3532,73 @@ def _escape_in_wall(ex: "Executor", state: "State") -> Generator[dict, None, boo
         return False
     st = _refresh_status(ex, state)
     pos = _wall_stance(st)
-    if pos is None or state.world_scope() != hit.scope:
+    current = state.get_in_wall()
+    if pos is None or st.get("on_ground") is not True or current is None or current.episode != hit.episode:
         return False
-    origin = block_cell(pos)
-    if _wall_clear(ex, st, pos):
-        if _confirm_wall_clear(ex, state, hit, origin):
+    hit = current
+
+    def recheck():
+        latest = _refresh_status(ex, state)
+        current = state.get_in_wall()
+        if (current is None or current.episode != hit.episode or _wall_stance(latest) != pos
+                or latest.get("on_ground") is not True):
+            return None, latest
+        return current, latest
+
+    body, blocks = _wall_observe(ex, pos)
+    if _wall_clear(pos, body, blocks):
+        if _confirm_wall_clear(ex, state, hit):
             return True
-        # A second hurt disproves clearance even if the local voxel view still looks open.
-        newer = state.get_in_wall()
-        if newer is None or newer is hit or newer.scope != hit.scope:
+        # Damage can persist through a transiently open voxel view. A newer
+        # event at the same stance calls for a verified step, not another wait.
+        current, st = recheck()
+        if current is None or current is hit:
             return False
-        hit = newer
+        hit = current
+        body, blocks = _wall_observe(ex, pos)
+    if not _wall_supported(pos, blocks) or any(
+        not (name := _wall_name(blocks[cell])) or name in _WALL_UNSAFE for cell in body
+    ):
+        return False
+
+    sx, sy, sz = block_cell(pos)
     footings = state.recent_dry_footings()
     if nav_control.available(ex):
-        for target in footings:
-            if target[1] > origin[1] and st.get("on_ground") is not True:
+        # Prefer the most recent other tread. Without usable history, try newly
+        # observed same-level or one-block-down exits, never an exploratory jump.
+        side_cells = ((sx + dx, sy + height, sz + dz) for height in (0, -1) for dx, dz in _CARDINALS)
+        for target in dict.fromkeys((*footings, *side_cells)):
+            if (keys := _wall_retreat(ex, pos, target, blocks)) is None:
                 continue
-            if (keys := _wall_retreat(ex, pos, target)) is None:
-                continue
-            latest = _refresh_status(ex, state)
-            if (_wall_stance(latest) != pos or state.world_scope() != hit.scope
-                    or (keys["jump"] and latest.get("on_ground") is not True)):
+            current, latest = recheck()
+            if current is None or (keys["sneak"] is False and (latest.get("speed") or 0) > 0.8):
                 return False
-            card_hit("C-195", "窒息时短控退往已观测且重新验证的干燥落脚格")
+            if target in footings:
+                reason = "in_wall_retreat"
+                card_hit("C-195", "窒息时短控退往已观测且重新验证的干燥落脚格")
+                card_hit("C-202", "窒息短退到已复测的前一阶")
+            else:
+                reason = "in_wall_side_step"
+                card_hit("C-202", "窒息短步走实测安全侧格")
             yield from _control_step(ex, **keys, record_extra={
-                "reason": "in_wall_retreat", "hurt_seq": hit.seq, "start_pos": pos, "target": target,
+                "reason": reason, "hurt_seq": current.seq, "first_hurt_seq": current.first_seq,
+                "start_pos": pos, "target": target,
             })
-            return _confirm_wall_clear(ex, state, hit, target)
-    target = _wall_cut(ex, st, pos, footings)
+            return _confirm_wall_clear(ex, state, current)
+    target = _wall_cut(ex, state, st, pos, footings, body, blocks)
     if target is None:
         return False
-    latest = _refresh_status(ex, state)
-    if state.world_scope() != hit.scope or _wall_stance(latest) != pos or latest.get("on_ground") is not True:
+    current, latest = recheck()
+    if (current is None or latest.get("held") != st.get("held") or latest.get("sneaking") != st.get("sneaking")
+            or not state.claim_in_wall_cut(current)):
         return False
     card_hit("C-195", "没有安全退路，原地仅挖一格已实证的非承重阻塞")
+    card_hit("C-202", "无安全退路，仅执行一次原地窒息清障")
     yield from _exec_step(
         "dig", lambda: ex.dig(list(target), collect=False, stop_on=("death",), retries=0),
-        pos=list(target), reason="in_wall_obstruction", hurt_seq=hit.seq,
+        pos=list(target), reason="in_wall_obstruction", hurt_seq=current.seq, first_hurt_seq=current.first_seq,
     )
-    return _confirm_wall_clear(ex, state, hit, origin)
+    return _confirm_wall_clear(ex, state, current)
 
 
 def escape_hazard_step(ex: "Executor", state: "State", intent: str) -> Generator[dict, None, bool]:

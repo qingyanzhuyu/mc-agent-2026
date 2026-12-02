@@ -25,6 +25,8 @@ class Tunnel(GridWorld):
         self.st.update(dimension="overworld")
         self.lands = lands
         self.hits = []
+        self.cut_removes_block = True
+        self.harvest_tool_ok = True
         self.dig_started = threading.Event()
         self.dig_stopped = threading.Event()
         self.block_dig = False
@@ -52,7 +54,7 @@ class Tunnel(GridWorld):
     def get_block(self, pos, *, use_cache=True):
         block = super().get_block(pos)
         if block["name"] == "stone":
-            block.update(diggable=True, harvest_tool_ok=True)
+            block.update(diggable=True, harvest_tool_ok=self.harvest_tool_ok)
         return block
 
     def dig(self, pos, collect=True, *, stop_on=None):
@@ -61,6 +63,9 @@ class Tunnel(GridWorld):
             if not self.dig_stopped.wait(2):
                 raise AssertionError("safety never stopped the ordinary dig")
             raise ApiError("interrupted", "stopped")
+        if not self.cut_removes_block:
+            self.calls.append(("dig", {"pos": list(pos), "stop_on": stop_on}))
+            raise ApiError("dig_unconfirmed", "block still present")
         return super().dig(pos, collect=collect, stop_on=stop_on)
 
     def stop(self):
@@ -85,6 +90,114 @@ class InWallEscapeTests(unittest.TestCase):
         self.assertEqual(decision.skill.args["intent"], "in_wall")
         self.assertTrue(decision.safety_escape)
         return decision.skill
+
+    def test_g899_first_event_retreats_down_previous_tread_without_pathfinding(self):
+        # G-899/card-000 HTTP seq 7121, 7221, 7283–7284 and 7291–7292.
+        # Horizontal coordinates translated; the next tread past the landing is lower.
+        class Stair(Tunnel):
+            def control(self, **keys):
+                self.calls.append(("control", keys))
+                self.st["pos"] = [0.5, 63, -0.5]
+                return {"pos": self.st["pos"]}
+
+        world = Stair()
+        world.blocks = {
+            (0, 61, -2): "stone", (0, 62, -1): "stone", (0, 63, 0): "stone",
+            (0, 64, 1): "stone", (0, 65, 1): "stone", (0, 65, -2): "stone",
+        }
+        world.st.update(pos=[0.6, 63, -0.5], health=20, nearest_hostile=None)
+        ex, state = world.session()
+        state.drain(world)
+        world.st.update(pos=[0.5, 64, 0.4])
+        state.set_status(world.status())
+        world.st.update(pos=[0.4, 64, 0.7], health=19, speed=0)
+        world.hits.extend([
+            {"seq": 1, "type": "pickup", "t": 1796074339657, "item": "cobblestone", "count": 1},
+            {"seq": 2, "type": "hurt", "t": 1796074340000, "health": 19, "damage": 1, "source": "in_wall"},
+        ])
+        monitor = SafetyMonitor(world, state, ex)
+        self.assertEqual(monitor.tick(force_status=True)["kind"], "in_wall")
+        skill = self.choose(state)
+        flow = skill.run(ex, state)
+        step = next(flow)
+        self.assertEqual((step["op"], step["target"], step["first_hurt_seq"]), ("control", (0, 63, -1), 2))
+        self.assertEqual([op for op, _ in world.calls], ["stop", "control"])
+        keys = world.calls[-1][1]
+        self.assertAlmostEqual(keys["yaw"], 0, delta=0.1)
+        self.assertFalse(keys["jump"])
+        self.assertEqual(keys["stop_on"], ("death",))
+
+        world.hurt(t=1796074340405, health=18.8, damage=1)
+        monitor.tick(force_status=True)
+        with self.assertRaisesRegex(Replan, "窒息未解除"):
+            next(flow)
+        self.assertEqual(Safety().check(state)["kind"], "in_wall")
+        self.assertEqual([op for op, _ in world.calls], ["stop", "control"])
+
+    @patch("mcagent.runtime._IN_WALL_QUIET_S", 0)
+    def test_fresh_dry_side_cell_without_footing_history(self):
+        class SideExit(Tunnel):
+            def control(self, **keys):
+                self.calls.append(("control", keys))
+                self.st["pos"] = [2.5, 24, 0.5]
+                return {"pos": self.st["pos"]}
+
+        world = SideExit(safe_floor=False, obstruction="bedrock")
+        world.st["pos"] = [1.4, 24, 0.5]
+        world.blocks[2, 23, 0] = "stone"
+        ex, state = world.session()
+        state.drain(world)
+        world.hurt()
+        state.drain(world)
+        skill = self.choose(state)
+        self.assertEqual([step["target"] for step in drive(skill, ex, state)], [(2, 24, 0)])
+        self.assertAlmostEqual(world.calls[-1][1]["yaw"], -math.pi / 2)
+        self.assertEqual(skill.verify_done(state), "")
+
+    @patch("mcagent.runtime._IN_WALL_QUIET_S", 0)
+    def test_repeated_hurt_disproves_apparent_clearance_and_forces_local_step(self):
+        world, ex, state = self.setup_tunnel(obstruction=None)
+        world.hurt()
+        state.drain(world)
+        events = world.events
+
+        def hurt_once(**kwargs):
+            world.events = events
+            world.hurt()
+            return events(**kwargs)
+
+        world.events = hurt_once
+        skill = self.choose(state)
+        self.assertEqual([step["target"] for step in drive(skill, ex, state)], [(0, 24, 0)])
+        self.assertEqual(skill.verify_done(state), "")
+
+    @patch("mcagent.runtime._IN_WALL_QUIET_S", 0)
+    def test_new_episode_can_preempt_again_inside_stop_cooldown(self):
+        world, ex, state = self.setup_tunnel()
+        monitor = SafetyMonitor(world, state, ex)
+        world.hurt()
+        monitor.tick(force_status=True)
+        drive(self.choose(state), ex, state)
+        world.st["pos"] = [1.4, 24, 0.5]
+        world.hurt()
+        monitor.tick(force_status=True)
+        self.assertEqual([op for op, _ in world.calls], ["stop", "control", "stop"])
+        with self.assertRaises(Replan):
+            ex.move_to(pos=[48, 64, 48])
+        self.assertEqual([op for op, _ in world.calls], ["stop", "control", "stop"])
+
+    def test_events_read_across_backend_change_does_not_arm_old_hurt(self):
+        world, _, state = self.setup_tunnel()
+        world.hurt(t=1796074340000)
+        old_events = world.events
+
+        def change_backend(**kwargs):
+            state.set_status({**world.status(), "server": "new_backend"})
+            return old_events(**kwargs)
+
+        world.events = change_backend
+        state.drain(world)
+        self.assertIsNone(state.get_in_wall())
 
     @patch("mcagent.runtime._IN_WALL_QUIET_S", 0)
     def test_first_hurt_preempts_dig_and_retreat_is_verified(self):
@@ -157,12 +270,49 @@ class InWallEscapeTests(unittest.TestCase):
     @patch("mcagent.runtime._IN_WALL_QUIET_S", 0)
     def test_digs_only_the_intersecting_non_support_block(self):
         world, ex, state = self.setup_tunnel(safe_floor=False)
+        self.place_side_obstruction(world, state)
         world.hurt()
         state.drain(world)
         skill = self.choose(state)
-        self.assertEqual([step["pos"] for step in drive(skill, ex, state)], [[1, 25, 0]])
+        self.assertEqual([step["pos"] for step in drive(skill, ex, state)], [[2, 25, 0]])
         self.assertEqual(world.blocks[1, 23, 0], "stone")
         self.assertEqual(skill.verify_done(state), "")
+
+    @staticmethod
+    def place_side_obstruction(world, state):
+        del world.blocks[1, 25, 0]
+        world.blocks[2, 25, 0] = "stone"
+        world.st["pos"] = [1.8, 24, 0.5]
+        state.set_status(world.status())
+
+    def test_blocked_cut_cannot_retry_during_same_episode(self):
+        world, ex, state = self.setup_tunnel(safe_floor=False)
+        self.place_side_obstruction(world, state)
+        world.cut_removes_block = False
+        for _ in range(2):
+            world.hurt()
+            state.drain(world)
+            with self.assertRaisesRegex(Replan, "窒息未解除"):
+                drive(self.choose(state), ex, state)
+        self.assertEqual(world.calls, [("dig", {"pos": [2, 25, 0], "stop_on": ("death",)})])
+
+    def test_never_cuts_shelter_seal_fluid_contact_or_without_compatible_tool(self):
+        for reason in ("seal", "fluid", "tool", "eye_inside"):
+            with self.subTest(reason=reason):
+                world, ex, state = self.setup_tunnel(safe_floor=False)
+                if reason != "eye_inside":
+                    self.place_side_obstruction(world, state)
+                if reason == "seal":
+                    state.set_sealed_shelter({"dim": "overworld", "cap": (2, 25, 0), "pos": state.pos})
+                elif reason == "fluid":
+                    world.blocks[3, 25, 0] = "water"
+                elif reason == "tool":
+                    world.harvest_tool_ok = False
+                world.hurt()
+                state.drain(world)
+                with self.assertRaisesRegex(Replan, "窒息未解除"):
+                    drive(self.choose(state), ex, state)
+                self.assertEqual(world.calls, [])
 
     def test_loop_stops_ordinary_mining_after_hurt_receipt_even_without_monitor(self):
         class MineStone(Skill):

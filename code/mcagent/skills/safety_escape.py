@@ -1,4 +1,4 @@
-"""紧急安全脱险技能：响应 Safety 意图执行上浮、灭火/脱岩浆或脱离敌对生物。"""
+"""紧急安全脱险：上浮、灭火/脱岩浆、脱敌和方块窒息。"""
 from __future__ import annotations
 
 import math
@@ -186,14 +186,6 @@ class EmergencyEscape(Skill):
         return self._has_active_hazard(state)
 
     def run(self, ex, state):
-        st = _state_dict(state)
-        self._start_pos = _valid_pos(st.get("pos"))
-        hostile = st.get("nearest_hostile")
-        dist = hostile.get("dist") if isinstance(hostile, Mapping) else None
-        self._start_hostile_dist = dist if _is_number(dist) else None
-        self._sealed_corridor = False
-        self._cover_taken = False
-        self._pit_exit_threat = None
         intent = self.args["intent"]
         setter = getattr(state, "set_active_escape", None)
         if callable(setter):
@@ -201,10 +193,19 @@ class EmergencyEscape(Skill):
         try:
             escape_step = _resolve_escape_hazard_step()
             if intent == "in_wall":
+                # No generic pathfinder fallback: only the local proof can release the latch.
                 self._wall_cleared = bool(escape_step and (yield from escape_step(ex, state, intent)))
                 if not self._wall_cleared:
                     raise Replan("窒息未解除：无已验证安全退路，或净空/伤害后验未通过")
                 return True
+            st = _state_dict(state)
+            self._start_pos = _valid_pos(st.get("pos"))
+            hostile = st.get("nearest_hostile")
+            dist = hostile.get("dist") if isinstance(hostile, Mapping) else None
+            self._start_hostile_dist = dist if _is_number(dist) else None
+            self._sealed_corridor = False
+            self._cover_taken = False
+            self._pit_exit_threat = None
             if escape_step is not None:
                 gen = escape_step(ex, state, intent)
                 sealed_places = 0
@@ -251,7 +252,6 @@ class EmergencyEscape(Skill):
         intent = self.args["intent"]
         if intent == "in_wall":
             return "" if self._wall_cleared and state.get_in_wall() is None else "窒息未解除：尚未确认净空且无新受伤"
-
 
         if intent == "surface":
             in_water = bool(st.get("in_water"))

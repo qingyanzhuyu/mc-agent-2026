@@ -134,9 +134,10 @@ def _is_in_wall(source: object) -> bool:
 
 @dataclass(frozen=True)
 class InWallHurt:
-    seq: int | None
+    seq: int
+    first_seq: int
     observed_at: float
-    scope: tuple[str, int, int]
+    episode: int
 
 
 def _edit_near_support(target: tuple, under: tuple) -> bool:
@@ -189,6 +190,9 @@ class State:
         self.last_hurt_at: float = 0.0
         self.last_hurt_info: dict[str, Any] = {}
         self._in_wall: InWallHurt | None = None
+        self._in_wall_session = 0
+        self._in_wall_episode = 0
+        self._in_wall_cut_used = False
         self._events_have_more = False
         self._dry_footings: deque[tuple[tuple[int, int, int], float]] = deque(maxlen=8)
 
@@ -250,6 +254,7 @@ class State:
 
     def _reset_in_wall(self) -> None:
         self._in_wall = None
+        self._in_wall_cut_used = False
         self._dry_footings.clear()
         if isinstance(self.safety_intent, dict) and self.safety_intent.get("kind") == "in_wall":
             self.safety_intent = None
@@ -292,6 +297,9 @@ class State:
         prev_hp = self.st.get("health", 20)
         if _move_coordinate(hp) and _move_coordinate(prev_hp) and hp < prev_hp:
             self._wake_safety()
+        if was_booted and (st.get("server"), st.get("username")) != (self.st.get("server"), self.st.get("username")):
+            self._in_wall_session += 1
+            self._reset_in_wall()
         self._observe_dimension(st.get("dimension"))
         self.st = copy.deepcopy(st)
         self._update_support_site()
@@ -446,6 +454,23 @@ class State:
         return self._in_wall if self.st.get("alive", True) else None
 
     @_locked
+    def permits_in_wall_action(self) -> bool:
+        if self._in_wall is None or not self.st.get("alive", True):
+            return True
+        return (
+            self.active_escape_intent == "in_wall"
+            or (self.active_escape_intent == "surface" and (self.st.get("in_water") or self.st.get("submerged")))
+            or (self.active_escape_intent == "douse" and self.st.get("in_lava"))
+        )
+
+    @_locked
+    def claim_in_wall_cut(self, hit: InWallHurt) -> bool:
+        if self._in_wall is None or self._in_wall.episode != hit.episode or self._in_wall_cut_used:
+            return False
+        self._in_wall_cut_used = True
+        return True
+
+    @_locked
     def recent_dry_footings(self) -> tuple[tuple[int, int, int], ...]:
         if self._in_wall is None:
             return ()
@@ -464,6 +489,7 @@ class State:
         ):
             return False
         self._in_wall = None
+        self._in_wall_cut_used = False
         if _is_in_wall(self.last_hurt_info.get("source")):
             self.last_hurt_at = 0.0
             self.last_hurt_info = {}
@@ -496,7 +522,7 @@ class State:
         with self._lock:
             booting = not self._events_booted
             last_seq = self.last_seq
-            scope = self.world_scope()
+            scope = (self.world_scope(), self._in_wall_session)
         if not booting:
             result = client.events(since=last_seq, limit=limit)
             return self._consume_events(result, observed_scope=scope)
@@ -516,9 +542,12 @@ class State:
         )
 
     @_locked
-    def _consume_events(self, result: dict, *, observed_scope: tuple[str, int, int] | None = None) -> list[dict]:
+    def _consume_events(
+        self, result: dict, *, observed_scope: tuple[tuple[str, int, int], int] | None = None,
+    ) -> list[dict]:
         was_booted = self._events_booted
         out = result.get("events") or []
+        previous_seq = self.last_seq
         self.last_seq = result.get("last_seq", self.last_seq)
         self.events.extend(out)
         self._events_have_more = bool(result.get("has_more"))
@@ -566,6 +595,9 @@ class State:
                         self._invalidate_support()
                         self._wake_safety()
                     self.safety_intent = None
+                elif etype in ("kicked", "disconnected"):
+                    self._in_wall_session += 1
+                    self._reset_in_wall()
                 elif etype == "hurt" and was_booted:
                     self.last_hurt_at = now_mono
                     self._wake_safety()
@@ -577,13 +609,18 @@ class State:
                         "health": ev.get("health"),
                     }
                     if (
-                        _is_in_wall(ev.get("source")) and self.st.get("alive", True)
-                        and (observed_scope is None or observed_scope == self.world_scope())
+                        _is_in_wall(ev.get("source")) and self.st.get("ready") and self.st.get("alive", True)
+                        and observed_scope == (self.world_scope(), self._in_wall_session)
+                        and seq is not None and seq > previous_seq
                         and (ev_t_ms is None or ref_t_ms - ev_t_ms <= 4000)
                     ):
-                        if self._in_wall is None:
+                        prior = self._in_wall
+                        if prior is None:
+                            self._in_wall_episode += 1
                             card_hit("C-195", "新鲜 in_wall 受伤锁存为独立物理险情")
-                        self._in_wall = InWallHurt(seq, now_mono, self.world_scope())
+                            card_hit("C-202", "同会话首个窒息事件抢占普通动作")
+                        first_seq = prior.first_seq if prior is not None else seq
+                        self._in_wall = InWallHurt(seq, first_seq, now_mono, self._in_wall_episode)
                 elif etype == "death_loop":
                     self.safe_mode_until = max(self.safe_mode_until, now_mono + self.SAFE_COOLDOWN_S)
         return out
@@ -1223,12 +1260,15 @@ class Safety:
         # 致命物理险情（岩浆/缺氧/失重坠落/近身苦力怕）必须排在 safe_mode 之前，避免 65s 避险锁存遮蔽当前逃生意图
         if st.get("in_lava"):
             add("escape_lava", "在岩浆里")
+        hit = s.get_in_wall()
         oxygen = st.get("oxygen")
-        if st.get("submerged") and oxygen is not None and float(oxygen) < self.config.oxygen_warn:
+        if hit is not None and (st.get("submerged") or st.get("in_water")):
+            add("surface", "方块窒息且处于水中")
+        elif st.get("submerged") and oxygen is not None and float(oxygen) < self.config.oxygen_warn:
             add("surface", f"氧气 {oxygen}")
         support = s.get_support()
-        if (hit := s.get_in_wall()) is not None:
-            add("in_wall", f"方块窒息 hurt(source=in_wall, seq={hit.seq})", hurt_seq=hit.seq)
+        if hit is not None:
+            add("in_wall", f"方块窒息 hurt(source=in_wall, seq={hit.seq})", hurt_seq=hit.seq, episode=hit.episode)
         if (
             support.get("risk")
             and time.monotonic() - support.get("at", 0) <= self.config.support_ttl_s
@@ -1280,6 +1320,8 @@ class Safety:
                 dist=hostile.get("dist"),
                 creeper=True,
             )
+        if hit is not None:
+            return out  # No starvation/heal/safe-mode dispatch over an unresolved collision.
         close_hostile_threshold = max(6.0, float(self.config.hostile_flee_dist))
         close_non_creeper = (not in_sealed_shelter) and (not creeper_urgent) and bool(hostile) and hostile_dist < close_hostile_threshold
         emitted_flee = bool(creeper_urgent)
@@ -1706,6 +1748,9 @@ class Executor:
             while True:
                 if eff_priority != "emergency" and self._preempt_epoch != start_epoch:
                     raise Replan(f"动作被安全层抢占: {self._preempt_reason}")
+                if eff_priority != "emergency" and not self.state.permits_in_wall_action():
+                    card_hit("C-202", "锁存窒息时拒绝下一条普通动作")
+                    raise Replan("动作被方块窒息安全意图抢占")
                 attempt += 1
                 attempt_started = time.monotonic()
                 try:
@@ -2025,6 +2070,7 @@ class SafetyMonitor:
         self._get_block_supports_use_cache: Optional[bool] = None
         self._active: set[str] = set()
         self._triggered: dict[str, float] = {}
+        self._in_wall_stopped_episode: int | None = None
         self._last_y: Optional[float] = None
         self.session_error: Optional[str] = None
         self._last_err_msg: str = ""
@@ -2063,6 +2109,7 @@ class SafetyMonitor:
             or st.get("busy") in _ACTIVE_RISK_ACTIONS
             or self.executor.active_action in _ACTIVE_RISK_ACTIONS
             or self.state.get_active_escape()
+            or self.state.get_in_wall() is not None
             or self.state.in_safe_mode
             or self.state.support.get("risk")
             or any(self.state.get_risk_context().values())
@@ -2370,15 +2417,19 @@ class SafetyMonitor:
             h for h in hazards
             if h["severity"] == "urgent" and not _same_escape_kind(active_escape, h["kind"])
         ]
-        keys = {h["kind"] for h in urgent}
-        if active_escape == "in_wall" and any(h["kind"] == "in_wall" for h in hazards):
-            keys.add("in_wall")  # Keep a continuous suffocation episode latched during its own escape.
+        keys = {h["kind"] for h in urgent if h["kind"] != "in_wall"}
         # 持续存在的危险不重新触发；解除后也要过冷静期，防止阈值抖动。
         if reconcile:
             self._active.intersection_update(keys)
         now = time.monotonic()
-        fresh = [h for h in urgent if h["kind"] not in self._active
-                 and now - self._triggered.get(h["kind"], float("-inf")) >= self.config.stop_cooldown_s]
+        fresh = [
+            h for h in urgent
+            if (
+                h["episode"] != self._in_wall_stopped_episode if h["kind"] == "in_wall"
+                else h["kind"] not in self._active
+                and now - self._triggered.get(h["kind"], float("-inf")) >= self.config.stop_cooldown_s
+            )
+        ]
         if fresh:
             if (
                 all(h["kind"] in ("void_risk", "heal") for h in fresh)
@@ -2391,8 +2442,11 @@ class SafetyMonitor:
             def after_stop(ex):
                 # 在成功 stop 后、逃生回调前锁存；逃生失败也不能重新循环急停。
                 for h in fresh:
-                    self._active.add(h["kind"])
-                    self._triggered[h["kind"]] = now
+                    if h["kind"] == "in_wall":
+                        self._in_wall_stopped_episode = h["episode"]
+                    else:
+                        self._active.add(h["kind"])
+                        self._triggered[h["kind"]] = now
                 if self.on_hazard:
                     return self.on_hazard(hazard, ex, self.state)
             self.executor.emergency(reason, after_stop)
