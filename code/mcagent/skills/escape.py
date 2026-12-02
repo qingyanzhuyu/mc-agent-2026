@@ -817,13 +817,22 @@ def escape_water_to_shore(ex: "Executor", state: "State", *, max_steps: int = 10
                     steps_left -= 1
                     return True
 
+                stop_on = ("hurt", "death")
+                oxygen = st.get("oxygen")
+                if st.get("submerged") and (
+                    not isinstance(oxygen, (int, float)) or isinstance(oxygen, bool)
+                    or not math.isfinite(oxygen) or oxygen <= 6
+                    or (isinstance(recent_hurt, dict) and bare(recent_hurt.get("source")) == "drown")
+                ):
+                    card_hit("C-362", "水下有溺水风险，登岸寻路不中断于掉血")
+                    stop_on = ("death",)
                 card_hit("C-379", "登岸寻路使用精确干燥脚格")
                 yield from _move_to_bounded(
                     ex,
                     [shore[0] + 0.5, float(shore[1]), shore[2] + 0.5],
                     rng=0.4,
                     timeout=2.2 if under_hostile_fire else (5.0 if shore_climbable else 4.0),
-                    stop_on=("hurt", "death"),
+                    stop_on=stop_on,
                     retry_busy=retry_busy,
                 )
                 st = _refresh_status(ex, state)

@@ -20,6 +20,7 @@ from mcagent.runtime import EnvBlocked, Replan, RuntimeConfig, State
 from mcagent.skills import Param, Skill
 from mcagent.skills import base as skill_base
 from mcagent.skills.base import rec
+from mcagent.skills.safety_escape import EmergencyEscape
 
 
 class _FakeClock:
@@ -215,6 +216,33 @@ class CooldownStateMachineTests(unittest.TestCase):
                 self.assertEqual(loop._path_failures.get(goal_key), 3)
                 self.assertEqual(observed_delays, expected_seq)
                 self.assertEqual(clock.sleeps, [0.5] if duration < 1.0 else [])
+
+    def test_physical_escape_interrupts_keep_only_ordinary_cooldown(self) -> None:
+        for hazard, intent, error_code, expect_backoff in (
+            ({"submerged": True, "oxygen": -1}, "surface", "interrupted", False),
+            ({"submerged": True}, "surface", "interrupted", False),
+            ({"oxygen": 6}, "surface", "interrupted", False),
+            ({"in_lava": True}, "douse", "interrupted", False),
+            ({"on_fire": True}, "douse", "interrupted", False),
+            ({}, "flee", "interrupted", True),
+            ({"submerged": True, "oxygen": -1}, "surface", "path_not_found", True),
+        ):
+            with self.subTest(hazard=hazard, code=error_code):
+                skill_base._COOLDOWN.clear()
+                clock = _FakeClock()
+                state = _make_state()
+                client = _StubClient()
+                planner = CampaignPlanner(strategy="legacy")
+                loop = MainLoop(client, state, _StubExecutor(client), planner, clock=clock, log=lambda *_: None)
+                with _patch_clock(clock):
+                    for hp in (14, 12, 10):
+                        state.set_status({**state.st, **hazard, "health": hp})
+                        escape = EmergencyEscape(intent=intent)
+                        delay = loop._finish_skill_attempt(escape, "replan", error_code, 0.8)
+                        self.assertTrue(escape.is_cooling(state))
+                        clock.advance(escape.cooldown_s)
+                    self.assertEqual(delay, 0.5 if expect_backoff else 0.0)
+                    self.assertEqual(escape.is_cooling(state), expect_backoff)
 
     # ------------------------------------------------------------------
     # 2. 同位冷却空转 3 层状态机：local_retry -> relocate -> goal_abandoned -> goal_b

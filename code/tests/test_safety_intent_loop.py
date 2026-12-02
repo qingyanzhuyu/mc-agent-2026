@@ -351,6 +351,34 @@ class TestDirectPhysicalHazards(unittest.TestCase):
                 self.assertEqual(dec_camp.skill.args["intent"], expected_intent)
                 self.assertTrue(dec_camp.safety_escape)
 
+    def test_cooling_escape_and_scout_block_gathering_until_physical_hazard_clears(self) -> None:
+        for hazard in (
+            {"in_water": True, "submerged": True, "oxygen": -1},
+            {"submerged": True},
+            {"in_lava": True},
+            {"oxygen": 6},
+        ):
+            with self.subTest(hazard=hazard):
+                clock = _FakeClock()
+                registry = _make_registry(escape_cls=EmergencyEscape)
+                planner = RulePlanner(registry=registry, min_verified="offline", clock=clock)
+                with patch("mcagent.skills.base.time.time", clock):
+                    state = _make_state(health=14, food=16, **hazard)
+                    EmergencyEscape(intent="surface").mark_failed(cooldown_s=12)
+                    EmergencyEscape(intent="douse").mark_failed(cooldown_s=12)
+                    _MockScoutIsland().mark_failed()
+
+                    for hp in (14, 12, 10):
+                        state.set_status({**state.st, "health": hp})
+                        choice = planner.choose(state)
+                        self.assertIsNone(choice.skill)
+                        self.assertTrue(choice.safety_escape)
+                        clock.sleep(0.25)
+
+                    state.set_status({**state.st, "in_water": False, "submerged": False, "in_lava": False,
+                                      "oxygen": 20})
+                    self.assertEqual(planner.choose(state).skill.name, "gather_wood")
+
     def test_in_water_with_ample_oxygen_does_not_trigger_surface_escape(self) -> None:
         reg = _make_registry()
         for overrides in (

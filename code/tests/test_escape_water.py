@@ -431,6 +431,35 @@ class TestEscapeWater(unittest.TestCase):
         self.assertEqual(world.move_requests[0]["timeout"], 5.0)
         self.assertLessEqual(world.move_requests[0]["rng"], 0.4)
 
+    def test_shore_move_survives_drowning_ticks_but_still_stops_on_other_hurt(self) -> None:
+        class HurtDuringMove(EscapeWorld):
+            def move_to(self, *args, stop_on=None, **kwargs):
+                for _ in range(2):
+                    self.st["health"] -= 2
+                    if stop_on is None or "hurt" in stop_on:
+                        raise ApiError("interrupted", "受击中断", {"cause": "hurt", "health": self.st["health"]})
+                self.st.update(in_water=False, submerged=False, on_ground=True)
+                return super().move_to(*args, stop_on=stop_on, **kwargs)
+
+        for submerged, oxygen, reaches_shore in ((True, -1, True), (True, 6, True),
+                                                  (True, 20, False), (False, -1, False)):
+            with self.subTest(submerged=submerged, oxygen=oxygen):
+                blocks = {(0, 64, 0): "water", (0, 65, 0): "water", (2, 63, 0): "stone"}
+                world = HurtDuringMove(blocks=blocks, in_water=True, submerged=submerged)
+                world.st["oxygen"] = oxygen
+                ex, state = world.session()
+                flow = escape_water_to_shore(ex, state, max_steps=1)
+
+                if reaches_shore:
+                    ok, _ = _drive_result(flow, ex)
+                    self.assertTrue(ok)
+                    self.assertEqual(state.pos, [2.5, 64.0, 0.5])
+                    self.assertEqual(state.hp, 16)
+                else:
+                    with self.assertRaisesRegex(Replan, "受击中断"):
+                        _drive_result(flow, ex)
+                    self.assertTrue(world.st["in_water"])
+
     def test_trapped_basin_places_step_block_with_cobblestone_then_climbs(self) -> None:
         # 1 格深水池：中心 (0, 64, 0) 为水，周围 (1, 64, 0) 为水且下方 (1, 63, 0) 为石头，
         # 外围墙高 1 格到 y=64，需垫高方块才能上墙顶

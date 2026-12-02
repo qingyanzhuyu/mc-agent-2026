@@ -376,6 +376,19 @@ def _extract_escape_intent(state: State, *, physical_only: bool = False) -> Opti
     return None
 
 
+def _requires_physical_escape(st: Mapping[str, Any]) -> bool:
+    if st.get("submerged") or st.get("in_lava"):
+        return True
+    oxygen = st.get("oxygen")
+    return (isinstance(oxygen, (int, float)) and not isinstance(oxygen, bool)
+            and math.isfinite(oxygen) and oxygen <= 6)
+
+
+def _wait_for_physical_escape(why: str) -> PlanDecision:
+    card_hit("C-362", "物理险情未解除且无可派发退路，暂停普通作业")
+    return PlanDecision(None, "idle", f"物理险情未解除，等待下一拍复核退路 ({why})", safety_escape=True)
+
+
 def _is_urgent_escape_hazard(state: State) -> bool:
     """判断当前是否存在应优先于进食与 safe_mode 的致命/贴脸敌怪抢占险情。"""
     st = state.snapshot()
@@ -1437,9 +1450,10 @@ class RulePlanner:
     def _choose_safety_escape(
         self, state: State, *, relog_reason: Optional[str] = None, close_only: bool = False,
     ) -> Optional[PlanDecision]:
-        """派发应急技能或地形脱困；已证实近敌时，即使两条路线受阻也不派普通作业。"""
+        """派发应急或地形脱困；近敌或致命物理险情未解除时不派普通作业。"""
         fight = self._observe_close_fight(state)
-        if close_only and fight is None:
+        physical_hazard = _requires_physical_escape(state.st)
+        if close_only and fight is None and not physical_hazard:
             return None
         mine_wait = mine_exit_recovery_active(state)
         urgent = mine_wait and _is_urgent_escape_hazard(state)
@@ -1450,11 +1464,14 @@ class RulePlanner:
         if extracted is None and fight is not None:
             extracted = "flee", "状态或受击确认近敌"
         if extracted is None:
-            return None
+            # 氧气已低，但没有水中站位证据；等下一拍确认，不盲目移动。
+            return _wait_for_physical_escape("氧气不足") if physical_hazard else None
         intent, why = extracted
         if state.get_in_wall() is not None:
             esc = self._build_emergency_escape(intent, state, confirmed=True)
             if esc is None or esc.is_cooling(state):
+                if physical_hazard:
+                    return _wait_for_physical_escape(why)
                 return PlanDecision(None, "idle", f"窒息未解除，暂停其他作业 ({why})")
             return PlanDecision(esc, "rule", f"方块窒息应急脱险 ({why})", safety_escape=True)
         # Preserve mine-exit handling for physical hazards, not unlimited retries against a close hostile.
@@ -1465,6 +1482,8 @@ class RulePlanner:
                 fight.attempted_escape = True
             return PlanDecision(esc, "rule", f"安全意图应急脱险 ({intent}: {why})", safety_escape=True)
         if state.has_contact_fire():
+            if physical_hazard:
+                return _wait_for_physical_escape(why)
             return PlanDecision(None, "idle", "接触火焰未解除，等待安全短控")
         if not mine_wait:  # Generic scout would recurse into the same mine exit.
             # 应急技能不可用或在冷却：优先换 scout 的地形脱困路线。
@@ -1483,7 +1502,7 @@ class RulePlanner:
                     return PlanDecision(esc, "rule", f"受击后重建应急脱险 ({why})", safety_escape=True)
             card_hit("C-216", "近敌仍在且无法派发逃生，暂停普通作业")
             return PlanDecision(None, "idle", "近敌仍在，等待下一拍复核退路", safety_escape=True)
-        return None
+        return _wait_for_physical_escape(why) if physical_hazard else None
 
     def _block_for_goal(self, goal: GoalSpec, state: State) -> Optional[EnvBlocked]:
         hold = self._environment_blocks.get(f"goal:{goal.id}:fast_env") if goal.id in SMALL_GOALS else None
@@ -1869,6 +1888,8 @@ class RulePlanner:
         if state.has_contact_fire(st):
             card_hit("C-227", "接触火焰期间拦截补粮补木等常规派发")
             return self._choose_safety_escape(state) or PlanDecision(None, "idle", "等待确认已脱离火格")
+        if _requires_physical_escape(st):
+            return self._choose_safety_escape(state)
         shelter = shelter_at_stance(state, st)
         if shelter is not None and (shelter.get("opening") or should_open_shelter(state, st)):
             return self._choose_shelter_work(state, st, shelter)

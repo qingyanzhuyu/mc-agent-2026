@@ -46,7 +46,7 @@ from .auditor import SoakObserver
 from .diamond_push import has_spare_pick
 from .goals import GOAL_MAP, GoalSpec, is_goal_achieved, normalize_goal_ids
 from .objective_opportunities import OBJECTIVE_ENTITY_TYPES
-from .policy import CampaignPlanner, PlanDecision
+from .policy import CampaignPlanner, PlanDecision, _requires_physical_escape
 
 
 @dataclass
@@ -478,6 +478,11 @@ class MainLoop:
         delay = 0.0
         if (session_interrupted or outcome == "completed" or elapsed_s >= 1.0
                 or self.state.get_in_wall() is not None):
+            self._fast_fail_streak = None
+        elif skill.name == "emergency_escape" and error_code == "interrupted" and (
+            (st := self.state.st).get("on_fire") or _requires_physical_escape(st)
+        ):
+            card_hit("C-362", "物理险情持续时，应急中断不计入快失败退避")
             self._fast_fail_streak = None
         else:
             key = (skill.name, skill.attempted_scope, outcome, error_code)
