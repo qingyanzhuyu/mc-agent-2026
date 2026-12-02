@@ -14,7 +14,7 @@ import json
 import math
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any, Collection, Mapping, Optional, Sequence
+from typing import Any, Callable, Collection, Mapping, Optional, Sequence
 
 from ..cardhit import card_hit
 from ..runtime import State, has_equipped_armor
@@ -3072,6 +3072,7 @@ def rank_actionable_goals(
     memo: Any = None,
     is_day: Optional[bool] = None,
     allow_diamond_prereqs: bool = False,
+    chain_available: Optional[Callable[[Sequence[GoalSpec]], bool]] = None,
 ) -> list[GoalPlanStep]:
     """对所有尚未达成且未触发止损的目标计算未满足前置链，按共享子图边际性价比降序返回可执行步列表。"""
     resolved_memo = memo if memo is not None else memo_for(state)
@@ -3139,6 +3140,9 @@ def rank_actionable_goals(
         ):
             continue
         if g.id not in target_ids and not chain_landmarks_satisfied(chain, resolved_memo, state=state):
+            continue
+        # 先剔除不可推进的链，再给共享前置计收益；排序后同一步只保留一条链。
+        if chain_available is not None and not chain_available(chain):
             continue
         actionable_chains.append((g, chain))
         if g.score > 0:

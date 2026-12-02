@@ -1,8 +1,8 @@
-"""战略根目标的运行时门槛与本地机会；技能执行前仍会重新观测。"""
+"""战略与战术选目标时的运行时门槛；技能执行前仍会重新观测。"""
 from __future__ import annotations
 
 import math
-from typing import TYPE_CHECKING, Any, Mapping
+from typing import TYPE_CHECKING, Any, Mapping, Sequence
 
 from ..cardhit import card_hit
 from ..runtime import Replan
@@ -121,3 +121,17 @@ def local_entity_or_sleep_reason(
     if not rows and 2 <= dist <= 10 and allowed_name(bare(nearest.get("name"))):
         return ""
     return "附近没观察到落单的敌对生物"
+
+
+def chain_opportunity_reason(
+    chain: Sequence[GoalSpec], state: State, status: Mapping[str, Any], memo: WorldResourceMemo,
+) -> str:
+    """检查尚未满足的前置和根目标，不将瞬时机会缺失写入失败台账。"""
+    for node in reversed(chain):
+        reason = objective_opportunity_reason(node, status) or local_entity_or_sleep_reason(node, state, status, memo)
+        if reason:
+            root = chain[-1]
+            if node is root:
+                return f"{root.id}: {reason}"
+            return f"{root.id}: 前置「{node.title}」：{reason}"
+    return ""

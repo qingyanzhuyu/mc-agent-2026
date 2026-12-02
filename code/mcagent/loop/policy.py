@@ -74,6 +74,7 @@ from .goals import (
     is_goal_achieved, is_goal_stopped_out, is_prereq_satisfied, normalize_goal_ids, rank_actionable_goals,
     resolve_active_goals,
 )
+from .objective_opportunities import chain_opportunity_reason
 from .opportunity import OBSERVATION_WAKES, OpportunityWait
 from .reserve import ReservationBook, bind_reservation_book
 from .subgoals import item_available, tool_ready
@@ -1722,8 +1723,11 @@ class RulePlanner:
         if len(target_ids) == 1 and (goal := self.ledger_map.get(target_ids[0])) is not None:
             if not goal_opportunity_available(goal, state, allow_diamond_prereqs=self._allow_diamond_prereqs):
                 return None, f"目标 {goal.id} 尚缺现场机会或物资"
-        ranked = self._rank(state)
+        opportunity_reasons: list[str] = []
+        ranked = self._rank(state, opportunity_reasons=opportunity_reasons)
         if not ranked:
+            if opportunity_reasons:
+                return None, "；".join(opportunity_reasons[:3])
             if self.target_goal:
                 blocked = self.blocked_targets(state, self.target_goal, refresh=False)
                 if blocked:
@@ -2296,7 +2300,10 @@ class RulePlanner:
                 return step
         return None
 
-    def _rank(self, state: State, *, ignore_mainline_suspensions: bool = False):
+    def _rank(
+        self, state: State, *, ignore_mainline_suspensions: bool = False,
+        opportunity_reasons: Optional[list[str]] = None,
+    ) -> list[GoalPlanStep]:
         self._extract_pos(state)
         active_goals = self.active_goals
         if self._gate_campaign_tiers and not self.target_goal:
@@ -2311,6 +2318,17 @@ class RulePlanner:
             | self._abandoned_goals
             | held_hubs
         )
+        chain_available = None
+        if opportunity_reasons is not None:
+            status, memo = state.snapshot(), memo_for(state)
+
+            def chain_available(chain):
+                if reason := chain_opportunity_reason(chain, state, status, memo):
+                    card_hit("C-314", f"规则战术跳过 {reason}")
+                    opportunity_reasons.append(reason)
+                    return False
+                return True
+
         return rank_actionable_goals(
             state,
             active_goals,
@@ -2321,6 +2339,7 @@ class RulePlanner:
             telemetry=self.telemetry,
             suspended_goals=suspended,
             allow_diamond_prereqs=self._allow_diamond_prereqs,
+            chain_available=chain_available,
         )
 
     def current_goal_hint(self, state: State) -> str:
@@ -2713,8 +2732,9 @@ class RulePlanner:
             return urgent
 
         # 3) 目标台账解析与按性价比顺序派发
-        ranked = self._rank(state)
-        if ranked:
+        opportunity_reasons: list[str] = []
+        ranked = self._rank(state, opportunity_reasons=opportunity_reasons)
+        if ranked or opportunity_reasons:
             cooling_goal_id: Optional[str] = None
             shortest_cooldown = None
             for step in ranked:
@@ -2747,7 +2767,10 @@ class RulePlanner:
 
             # 其他可执行目标已先尝试；冷却时只有确实有环境挂起的目标才值得外迁。
             env_goal_id = None
-            explore_reason = f"目标 {ranked[0].step_goal.id} 未找到可启动技能"
+            top_goal_id = ranked[0].step_goal.id if ranked else None
+            explore_reason = (
+                f"目标 {top_goal_id} 未找到可启动技能" if top_goal_id else opportunity_reasons[0]
+            )
             if self._environment_blocks:
                 targets = self.target_goal or tuple(g.id for g in self.active_goals)
                 for gid, block in self.blocked_targets(state, targets, refresh=False).items():
@@ -2788,9 +2811,10 @@ class RulePlanner:
             return PlanDecision(
                 None,
                 "idle",
-                f"目标 {ranked[0].step_goal.id} 无符合 verified={self.min_verified} 且可启动的技能",
+                f"目标 {top_goal_id} 无符合 verified={self.min_verified} 且可启动的技能"
+                if top_goal_id else explore_reason,
                 cooldown_blocked=shortest_cooldown is not None,
-                blocked_goal_id=cooling_goal_id or env_goal_id or ranked[0].step_goal.id,
+                blocked_goal_id=cooling_goal_id or env_goal_id or top_goal_id,
                 cooldown_remaining_s=shortest_cooldown,
             )
 

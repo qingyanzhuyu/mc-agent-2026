@@ -2,15 +2,17 @@
 import json
 import time
 import unittest
+from dataclasses import replace
 
 from mcagent.loop import CampaignPlanner, reset_world_memo
 from mcagent.loop.engine import LoopConfig, MainLoop
 from mcagent.loop.goals import GOAL_MAP, GoalSpec
+from mcagent.loop.policy import RulePlanner
 from mcagent.loop.strategy_async import dispatch_async_objective, poll_async_scheduler
 from mcagent.planner.llm import LLMClient
 from mcagent.planner.objective import collect_objective_candidates, render_objective_menu, resolve_objective
 from mcagent.runtime import EnvBlocked, State
-from mcagent.skills import Skill
+from mcagent.skills import REGISTRY, Skill
 from mcagent.skills import base as skill_base
 from mcagent.skills.world_memo import memo_for
 
@@ -159,6 +161,68 @@ class ExpandableObjectiveMenuTests(unittest.TestCase):
                 self.assertIsNone(obj)
                 self.assertIn(expected, errs[0])
         self.assertIn("iron_tools", {row.goal_id for row in eligible})
+
+    def test_empty_objective_menu_does_not_dispatch_blocked_local_skills(self):
+        self.state.set_status({**self.status, "is_day": True, "time_of_day": 5000})
+        self.inventory(iron_pickaxe=1, bucket=1, wheat_seeds=2, white_bed=1)
+        for gid, expected in {
+            "tactical_fishing": "鱼", "breed_an_animal": "成对动物", "sleep_in_bed": "白天",
+        }.items():
+            with self.subTest(gid=gid):
+                goal = GOAL_MAP[gid]
+                registry = {goal.skill: REGISTRY[goal.skill]}
+                planner = CampaignPlanner(ledger=(goal,), registry=registry, strategy="rule")
+                self.assertIsNone(planner.rule_objective(self.state))
+                self.assertIsNone(planner.rules.choose(self.state).skill)
+                decision = planner.select(self.state, [])
+                self.assertIsNone(decision.objective)
+                self.assertIsNone(decision.skill)
+                self.assertIn(expected, decision.reason)
+
+                skill, reason = planner.rules.for_objective(gid).expand_objective_skill(self.state)
+                self.assertIsNone(skill)
+                self.assertIn(expected, reason)
+
+    def test_missing_opportunity_blocks_its_chain_but_not_an_independent_route_to_shared_prep(self):
+        self.inventory(iron_pickaxe=1, bucket=1)
+        prep = replace(_goal("shared_prep", _Ready, 0), requires_landmarks=("village",))
+        fish = replace(GOAL_MAP["tactical_fishing"], prereq_goals=(prep.id,))
+        dependent = replace(_goal("needs_fish", _Ready, 100), prereq_goals=(fish.id,))
+        alternative = replace(_goal("other_goal", _Ready, 5), prereq_goals=(prep.id,))
+        planner = RulePlanner(
+            ledger=(prep, fish, dependent, alternative), registry={_Ready.name: _Ready},
+            target_goal=dependent.id,
+        )
+        skill, reason = planner.expand_objective_skill(self.state)
+        self.assertIsNone(skill)
+        self.assertIn("前置", reason)
+        self.assertIn("鱼", reason)
+
+        planner = RulePlanner(
+            ledger=(prep, fish, dependent, alternative), registry={_Ready.name: _Ready},
+            target_goal=(dependent.id, alternative.id),
+        )
+        self.assertEqual(planner.choose(self.state).skill.name, _Ready.name)
+
+    def test_tactical_expansion_resumes_when_local_opportunity_appears(self):
+        self.inventory(bucket=1, wheat_seeds=2, white_bed=1)
+        self.state.set_status({**self.status, "is_day": True, "time_of_day": 5000})
+        ledger = tuple(GOAL_MAP[gid] for gid in ("tactical_fishing", "breed_an_animal", "sleep_in_bed"))
+        planner = RulePlanner(ledger=ledger)
+        for goal in ledger:
+            self.assertIsNone(planner.for_objective(goal.id).expand_objective_skill(self.state)[0])
+
+        memo_for(self.state).record_objective_entities(self.state.world_scope(), [
+            dict(id=1, name="cod", type="other", pos=[4, 64, 0], health=3),
+            dict(id=2, name="chicken", type="animal", pos=[2, 64, 0], health=4),
+            dict(id=3, name="chicken", type="animal", pos=[3, 64, 0], health=4),
+        ])
+        self.state.set_status(self.status)
+        for goal in ledger:
+            with self.subTest(gid=goal.id):
+                skill, reason = planner.for_objective(goal.id).expand_objective_skill(self.state)
+                self.assertIsNotNone(skill, reason)
+                self.assertEqual(skill.name, goal.skill)
 
     def test_existing_roadside_scan_reopens_opportunities_without_planning_io(self):
         target_ids = ("breed_an_animal", "kill_a_mob", "tactical_fishing", "sleep_in_bed")
