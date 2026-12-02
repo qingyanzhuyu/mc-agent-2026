@@ -17,6 +17,8 @@ from mcagent.runtime import EnvBlocked, Replan, State
 from mcagent.skills import Param, Skill
 from mcagent.skills import base as skill_base
 from mcagent.skills.base import rec
+from mcagent.skills.survey import SurveyIsland
+from mcagent.skills.t4_quick_exploits import DecoratedPotSherds
 from mcagent.skills.testing import CountingExecutor
 from tests.test_loop_soak import RichGridWorld
 
@@ -106,6 +108,49 @@ class EnvironmentBlockTests(unittest.TestCase):
         planner = RulePlanner(_REGISTRY, (_IRON,), target_goal="iron")
         planner.record_environment_block(FindIron(), _no_iron(), self.state)
         self.assertEqual(planner.choose(self.state).skill.name, Scout.name)
+
+    def test_campaign_limits_successful_relocations_for_a_blocked_pot_goal(self):
+        pot = GoalSpec(
+            "craft_decorated_pot_using_only_sherds", "陶罐", "T4", 30, DecoratedPotSherds.name,
+            done_advancements=("minecraft:adventure/craft_decorated_pot_using_only_sherds",), stage="graduated",
+        )
+        registry = {cls.name: cls for cls in (DecoratedPotSherds, SurveyIsland, Scout)}
+        pot_block = EnvBlocked("暂无饰纹陶罐", missing_predicate="decorated_pot",
+                               searched_volume="半径 48", wake_on="chunk_moved")
+        survey_block = EnvBlocked("扇区受阻", missing_predicate="survey_route",
+                                  searched_volume="附近扇区", wake_on="chunk_moved")
+        for ledger in ((pot,), (pot, _OTHER)):
+            with self.subTest(has_other_goal=len(ledger) > 1):
+                self.state.set_status({"pos": [1, 64, 1], "dimension": "overworld", "is_day": True})
+                planner = RulePlanner(registry, ledger)
+                planner.record_environment_block(DecoratedPotSherds(), pot_block, self.state)
+                planner.record_environment_block(SurveyIsland(), survey_block, self.state)
+
+                for hop in range(4):
+                    decision = planner.choose(self.state)
+                    self.assertIsInstance(decision.skill, Scout)
+                    self.assertTrue(decision.environment_recovery)
+                    self.state.set_status({"pos": [4 if hop % 2 == 0 else 1, 64, 1]})
+                    planner.record_skill_outcome(Scout.name, ok=True, elapsed_s=1.0)
+
+                decision = planner.choose(self.state)
+                self.assertIsNone(decision.skill)
+                self.assertTrue(decision.env_stalled)
+                self.assertEqual(decision.blocked_goal_id, pot.id)
+
+                with patch.dict(skill_base._COOLDOWN):
+                    Scout().mark_failed(cooldown_s=60.0)
+                    cooling = planner.choose(self.state)
+                    self.assertTrue(cooling.env_stalled)
+                    self.assertEqual(cooling.blocked_goal_id, pot.id)
+
+                self.state.set_status({"pos": [33, 64, 1]})
+                self.assertNotIn(pot.id, planner.blocked_targets(self.state, (pot.id,)))
+                planner.record_environment_block(DecoratedPotSherds(), pot_block, self.state)
+                planner.record_environment_block(SurveyIsland(), survey_block, self.state)
+                decision = planner.choose(self.state)
+                self.assertIsInstance(decision.skill, Scout)
+                self.assertTrue(decision.environment_recovery)
 
     def test_day_night_and_inventory_require_real_changed_evidence(self):
         planner = RulePlanner(_REGISTRY, (_IRON,), target_goal="iron")

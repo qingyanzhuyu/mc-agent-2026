@@ -1402,6 +1402,10 @@ class ScoutIsland(Skill):
             if (vlen := math.hypot(vx, vz)) >= 4.0:
                 sux, suz = vx / vlen, vz / vlen
         recent_anchors = VISITED_ANCHORS[-24:]
+
+        def near_recent_anchor(x: float, z: float) -> bool:
+            return any(math.hypot(x - vx, z - vz) <= 6.0 for vx, vz in recent_anchors)
+
         naked_on_surface = (
             float(cur[1]) >= 56.0
             and not has_equipped_armor(state)
@@ -2348,6 +2352,16 @@ class ScoutIsland(Skill):
             else (lambda x: (x[3], x[0], x[1], x[4] if target_wood is not None else x[5], x[2]))
         )
         climb_cands.sort(key=lambda x: (x[0], x[1], x[2]))
+        land_exploration = _dry_landed() and not (nav._wet(st) or underground or using_downhill)
+        deferred_land = set()
+        if land_exploration and len(cands) > 1:
+            # range=2 can turn an 8-block target into only 6 blocks of travel.
+            for candidate in cands:
+                x, y, z = candidate[-1]
+                if math.hypot(x + 0.5 - cur[0], z + 0.5 - cur[2]) <= 8.0 or near_recent_anchor(x + 0.5, z + 0.5):
+                    deferred_land.add((x, y, z))
+            if len(deferred_land) == len(cands):
+                deferred_land.clear()
         if radar is not None:
             # Stable sort: keep the existing ordering for candidates not approaching the hint.
             cands.sort(key=lambda x: -radar_progress(x[-1]))
@@ -2363,6 +2377,11 @@ class ScoutIsland(Skill):
         climb_cands.sort(key=steep_anchor)
         if first_anchor is not None and cands and cands[0] is not first_anchor and steep_anchor(first_anchor):
             card_hit("C-381", "探索优先验证低高差陆地，陡坡落点排后")
+        if deferred_land:
+            first_land = cands[0]
+            cands.sort(key=lambda c: (steep_anchor(c), tuple(c[-1]) in deferred_land))
+            if cands[0] is not first_land:
+                card_hit("C-431", "常规陆地探索优先尝试更远且未近访的落点")
         cooled = memo.scout_stalled_headings(cur, dimension=dim)
 
         def _is_cooled(dest) -> bool:
@@ -2386,7 +2405,10 @@ class ScoutIsland(Skill):
                     # 首跳保持探索优先级；失败或未到达后按当前站位先试近处。
                     ordered = iter(sorted(
                         chain(cands, climb_cands),
-                        key=lambda c: (steep_anchor(c), math.dist(cur, (c[-1][0] + 0.5, c[-1][1] + 1, c[-1][2] + 0.5))),
+                        key=lambda c: (
+                            steep_anchor(c), tuple(c[-1]) in deferred_land,
+                            math.dist(cur, (c[-1][0] + 0.5, c[-1][1] + 1, c[-1][2] + 0.5)),
+                        ),
                     ))
                     near_order = True
 
@@ -2400,6 +2422,7 @@ class ScoutIsland(Skill):
                 dim,
             )
         last_nav_err = None
+        short_revisit = False
         for ground, chosen, dest in islice(_waypoints(), 16):
             try:
                 if any(not is_clear_space(_get_block(ex, vc_head, [chosen[0], chosen[1] + dy, chosen[2]], dim)) for dy in (1, 2)):
@@ -2446,8 +2469,17 @@ class ScoutIsland(Skill):
             _check_local_action(moved)
             st, cur = _refresh_stance(ex, state)
             arrived = list(cur)
+            revisited = (
+                land_exploration and _dry_landed() and not nav._wet(st)
+                and abs(arrived[1] - scout_start_pos[1]) <= 1.0
+                and math.dist(arrived, scout_start_pos) < 4.0
+                and near_recent_anchor(arrived[0], arrived[2])
+            )
+            if revisited:
+                short_revisit = True
+                card_hit("C-431", "陆地短跳落回最近锚点，冷却目标且不记为完成")
             # 防止同 X/Z 假成功：原地未位移且距目标仍 > 3 格时不视为到达，继续尝试或转脱困
-            if ((math.dist(arrived, before_c) < 0.8 and math.dist(arrived, dest) > 3.0)
+            if (revisited or (math.dist(arrived, before_c) < 0.8 and math.dist(arrived, dest) > 3.0)
                     or (repeated_landing is not None and same_scout_recovery_area(arrived, repeated_landing))):
                 cool_anchor(dest)
                 if attempts >= 3:
@@ -2475,6 +2507,8 @@ class ScoutIsland(Skill):
                 return
         elif any(same_scout_recovery_area(cur, old) for old in RECENT_RECOVERY_LANDINGS):
             card_hit("C-412", "地表没有更高候选，水平恢复弹跳不再触发盲目垫高")
+        if short_revisit and not stalled_exit and repeated_landing is None:
+            raise Replan("陆地探索短跳回到近期锚点，未找到有效外迁路线")
         if not attempted_recovery:
             fallback_dest = cands[0][-1] if cands else (list(target_wood.pos) if target_wood is not None else None)
             if (yield from _try_final_local_recovery(fallback_dest)):

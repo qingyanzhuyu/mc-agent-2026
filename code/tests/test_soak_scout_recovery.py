@@ -325,6 +325,35 @@ class ScoutRecoveryTests(unittest.TestCase):
         self.assertEqual(state.pos, [6.5, 64, 0.5])
         self.assertFalse(state.st["in_water"])
 
+    def test_dry_land_prefers_farther_fresh_anchor_over_a_short_hop(self):
+        world = ScoutFailureWorld(blocks={(x, 63, 0): "grass_block" for x in (0, 6, 17)})
+        ex, state = world.session()
+        # The older visit penalizes the far landing in the ordinary ranking
+        # even though the landing is outside the 6-block revisit radius.
+        VISITED_ANCHORS.append((24.5, 0.5))
+
+        steps = drive(make("scout_island"), ex, state)
+
+        self.assertEqual([step["pos"] for step in steps], [[17.5, 64, 0.5]])
+
+    def test_short_dry_revisit_does_not_complete_and_cools_the_attempted_anchor(self):
+        world = ScoutFailureWorld(
+            blocks={(0, 63, z): "grass_block" for z in (0, -3, -5)},
+            arrivals={(0.5, 64, -4.5): (0.5, 64, -2.5)},
+        )
+        ex, state = world.session()
+        VISITED_ANCHORS.append((0.5, -2.5))
+
+        with self.assertRaisesRegex(Replan, "短跳"):
+            drive(make("scout_island"), ex, state)
+        self.assertEqual(state.pos, [0.5, 64.0, -2.5])
+        self.assertEqual(VISITED_ANCHORS, [(0.5, -2.5)])
+
+        world.st["pos"] = [0.5, 64, 0.5]
+        with self.assertRaises(Replan):
+            drive(make("scout_island"), ex, state)
+        self.assertEqual([args["pos"] for op, args in world.calls if op == "move_to"], [[0.5, 64, -4.5]])
+
     def test_all_failed_candidates_preserve_error_and_limit_action_attempts(self):
         blocks = {(x, 63, 0): "grass_block" for x in (6, 10, 14, 18, 22)}
         failures = {(x + 0.5, 64, 0.5): "path_not_found" for x, _, _ in blocks}

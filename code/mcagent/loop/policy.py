@@ -3004,6 +3004,28 @@ class RulePlanner:
             blocked_goal_id=gid, env_stalled=True,
         )
 
+    def _campaign_explore_decision(
+        self, state: State, skill: Optional[Skill], reason: str, target: Optional[tuple[str, EnvBlocked]],
+    ) -> Optional[PlanDecision]:
+        if skill is not None and skill.name not in ("scout_island", "survey_island"):
+            return PlanDecision(skill, "rule", reason)
+        if target is None:
+            if skill is None:
+                return None
+            return PlanDecision(skill, "rule", reason, routine_fallback=True)
+        cell = self._env_recovery_cell(state)
+        attempts = self._env_recovery_counts.get(cell, 0)
+        # 已用尽预算时，不因探图技能冷却而推迟停滞升级。
+        if attempts >= self._max_env_recovery_per_cell:
+            stall = self._environment_stall(state, target)
+            if stall is not None:
+                card_hit("C-431", f"{target[0]} 已用尽本区块外迁预算，交给停滞升级")
+            return stall
+        if skill is None:
+            return None
+        self._env_recovery_counts[cell] = attempts + 1
+        return PlanDecision(skill, "rule", reason, environment_recovery=True)
+
     def choose(self, state: State) -> PlanDecision:
         idle_since, self._idle_unstick_since = self._idle_unstick_since, None
         self._last_selected_goal_id = None
@@ -3076,12 +3098,10 @@ class RulePlanner:
                 survey_reason=f"{explore_reason}，先扇区外扩体检",
                 scout_reason=f"{explore_reason}，外迁探索",
             )
-            if fb_skill is not None:
-                return PlanDecision(
-                    fb_skill, "rule", fb_reason,
-                    environment_recovery=env_goal_id is not None and fb_skill.name in ("scout_island", "survey_island"),
-                    routine_fallback=env_goal_id is None and fb_skill.name in ("scout_island", "survey_island"),
-                )
+            if (
+                decision := self._campaign_explore_decision(state, fb_skill, fb_reason, env_target)
+            ) is not None:
+                return decision
             if fb_cooling is not None:
                 shortest_cooldown = min(shortest_cooldown or fb_cooling, fb_cooling)
             if (recovery := self._choose_idle_unstick(state, idle_since)) is not None:
@@ -3132,22 +3152,21 @@ class RulePlanner:
             if ms is not None:
                 return PlanDecision(ms, "rule", "维持圆石垫块与建造库存", routine_fallback=True)
 
+        env_target = self._blocked_recovery_target(state)
         fb_skill, fb_reason, fb_cooling = self._choose_explore_fallback(
             state,
             scout_radius=36,
             survey_reason="当前无可推进目标，优先分扇区外扩体检并唤醒挂起枢纽",
             scout_reason="基础石器齐备，持续扫描岛屿结构与矿脉",
         )
-        if fb_skill is not None:
-            return PlanDecision(
-                fb_skill, "rule", fb_reason, routine_fallback=fb_skill.name in ("scout_island", "survey_island"),
-            )
+        if (
+            decision := self._campaign_explore_decision(state, fb_skill, fb_reason, env_target)
+        ) is not None:
+            return decision
         if (recovery := self._choose_idle_unstick(state, idle_since)) is not None:
             return recovery
         # _rank() filters out env-blocked chains; a fully blocked campaign reaches this exit.
-        if fb_cooling is None and (
-            stall := self._environment_stall(state, self._blocked_recovery_target(state))
-        ) is not None:
+        if fb_cooling is None and (stall := self._environment_stall(state, env_target)) is not None:
             return stall
         return PlanDecision(
             None,
