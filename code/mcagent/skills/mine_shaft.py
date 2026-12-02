@@ -632,16 +632,20 @@ def branch_mine_level(
     skip_target: Callable[[Cell], bool] | None = None,
     observe_stance: Callable[[], None] | None = None,
     prepare_picks: Callable[[tuple[Cell, Cell]], frozenset[str] | None] | None = None,
+    track_primary_shaft: bool = True,
 ) -> Generator[dict, None, list[list[int]]]:
     """在固定 Y 矿层执行鱼骨挖矿法：左右支道各挖 `max_length`（默认 16）格，回主干道后沿脊柱推进 `rib_spacing`（默认 3）格。
 
     周期扫矿始终记账；允许顺采时才收伴生矿。一旦发现目标矿立即返回坐标。
     提供 prepare_picks 时由调用方检查具体开凿格；返回 None 时停止当前通道，不走隐式水绕行。
     observe_stance 在确认步进/回到主干道后记录落脚点，不接受近似回程或换站重试。
+    独立备用矿道传 track_primary_shaft=False，不读写主井档案。
     """
-    shaft = resolve_shaft_entry(ex, state, dimension=dimension)
-    memo = memo_for(state)
-    memo.next_mine_branch(level_y, dimension=dimension)
+    memo = memo_for(state) if track_primary_shaft else None
+    shaft = {}
+    if memo is not None:
+        shaft = resolve_shaft_entry(ex, state, dimension=dimension)
+        memo.next_mine_branch(level_y, dimension=dimension)
     hx, hz = map(int, shaft.get("heading") or (1, 0))
     if (hx, hz) not in CARDINALS:
         hx, hz = (1, 0)
@@ -809,6 +813,6 @@ def branch_mine_level(
         return hits
 
     _, end_cell = _cur_cell(ex, state)
-    if end_cell != spine_node:
+    if memo is not None and end_cell != spine_node:
         memo.update_mine_shaft(dimension=dimension, lowest_y=end_cell[1], lowest_pos=end_cell)
     return []

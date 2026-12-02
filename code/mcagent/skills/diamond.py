@@ -23,6 +23,7 @@ from .mine_shaft import (
     navigate_to_shaft, plug_or_detour_water,
 )
 from .mining import SOLID_SUPPORT, MineStepUnsafe, MiningToolUnavailable, mine_step
+from .nav import NavRouteBlocked
 from .observations import refresh_inventory as _fresh_inventory
 from .ore_ledger import (
     OVERWORLD_ALL_ORES, ore_category,
@@ -437,19 +438,34 @@ class MineDiamond(Skill):
         existing_shaft = memo.get_mine_shaft(dimension="overworld") if memo is not None else None
         camp = memo.get_camp(dimension="overworld") if (memo is not None and existing_shaft is None) else None
         start_cell = _cell(start["pos"])
+        if existing_shaft is not None:
+            entry_pos = _cell(existing_shaft["entry"])
+            approach_shaft = (
+                start_cell[1] > existing_shaft["lowest_y"] + 2
+                and min(math.dist(start_cell, existing_shaft["lowest_pos"]), math.dist(start_cell, entry_pos)) <= 64.0
+            )
+        else:
+            entry = (camp or {}).get("mine_entry")
+            entry_pos = _cell(entry) if entry is not None else None
+            approach_shaft = (entry_pos is not None and 3.0 < math.dist(start_cell, entry_pos) <= 64.0
+                              and start_cell[1] >= entry_pos[1] - 2)
+        bypass_shaft = entry_pos is not None and memo.is_blocked(
+            entry_pos, dimension="overworld", category="mine_shaft", error_code="route_blocked",
+        )
         try:
-            if existing_shaft is not None:
-                low_pos = tuple(existing_shaft["lowest_pos"])
-                entry_pos = tuple(existing_shaft["entry"])
-                low_y = int(existing_shaft["lowest_y"])
-                if start_cell[1] > low_y + 2 and min(math.dist(start_cell, low_pos), math.dist(start_cell, entry_pos)) <= 64.0:
-                    yield from navigate_to_shaft(ex, state, target_y=DIAMOND_LAYER_Y, dimension="overworld", max_dist=64.0)
+            if approach_shaft:
+                if bypass_shaft:
+                    card_hit("C-375", "跳过冷却中的井口，在当前站位探钻")
+                else:
+                    try:
+                        yield from navigate_to_shaft(ex, state, target_y=DIAMOND_LAYER_Y, dimension="overworld", max_dist=64.0)
+                    except NavRouteBlocked:
+                        memo.mark_unreachable(entry_pos, dimension="overworld", category="mine_shaft",
+                                              error_code="route_blocked", block="air")
+                        bypass_shaft = True
                     start = _safe_status(ex, state, "overworld")
-            elif camp is not None and camp.get("mine_entry") is not None:
-                me = _cell(camp["mine_entry"])
-                if 3.0 < math.dist(start_cell, me) <= 64.0 and start_cell[1] >= me[1] - 2:
-                    yield from navigate_to_shaft(ex, state, target_y=DIAMOND_LAYER_Y, dimension="overworld", max_dist=64.0)
-                    start = _safe_status(ex, state, "overworld")
+                    if bypass_shaft:
+                        card_hit("C-375", "井口路线受阻，冷却入口并从重新确认的干地探钻")
         except Replan:
             collected = state.count("diamond")
             if initial < collected < goal_qty:
@@ -471,7 +487,7 @@ class MineDiamond(Skill):
         visited_columns = {(path[0][0], path[0][2])}
         heading = (
             tuple(existing_shaft["heading"])
-            if (existing_shaft is not None and tuple(existing_shaft["heading"]) in CARDINALS)
+            if (not bypass_shaft and existing_shaft is not None and tuple(existing_shaft["heading"]) in CARDINALS)
             else CARDINALS[0]
         )
         stairs = 0
@@ -718,6 +734,7 @@ class MineDiamond(Skill):
                                 skip_target=skip_branch_target,
                                 observe_stance=observe_branch_stance,
                                 prepare_picks=prepare_branch_picks,
+                                track_primary_shaft=not bypass_shaft,
                             ))
                             if branch_hits or path[-1] != origin:
                                 continue
@@ -735,7 +752,8 @@ class MineDiamond(Skill):
                         lowest_y = min(lowest_y, path[-1][1])
                         if stairs == 25:
                             card_hit("C-324", "超过原 24 级截断并确认第 25 级落脚")
-                    if memo is not None:
+                    # The fallback trail is not connected to the primary shaft entrance.
+                    if memo is not None and not bypass_shaft:
                         if memo.get_mine_shaft(dimension="overworld") is None:
                             memo.set_mine_shaft(
                                 path[0],

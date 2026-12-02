@@ -8,6 +8,7 @@ from mcagent.runtime import EnvBlocked, Replan
 from mcagent.skills import make
 from mcagent.skills.diamond import CraftDiamondGear, MineDiamond
 from mcagent.skills.diamond_site import _standing
+from mcagent.skills.nav import NavRouteBlocked
 from mcagent.skills.scripted_world import ScriptedWorld
 from mcagent.skills.testing import drive
 from mcagent.skills.world_memo import memo_for
@@ -303,6 +304,62 @@ class DiamondTests(unittest.TestCase):
         self.assertEqual(world.blocks[(1, -55, 0)], "deepslate")
         self.assertEqual(world.blocks[(0, -54, 0)], "stone")
         world.assert_exhausted()
+
+    def test_blocked_shaft_descends_from_current_stance_and_skips_retry(self):
+        entry = (30, -53, 0)
+        local_start = (4.5, -53.0, 0.5)
+        cuts = tuple((x + 4, y, z) for x, y, z in CUTS)
+        deep_ore = (6, -54, 0)
+        world = DiamondWorld(
+            items={IRON: 1}, held=IRON, picks={IRON: 20},
+            blocks={**dict.fromkeys(cuts, "deepslate"), (5, -55, 0): "deepslate",
+                    (4, -54, 0): "stone", deep_ore: "deepslate_diamond_ore", ORE: "diamond_ore"},
+        )
+
+        def blocked_approach(*args, **kwargs):
+            world.st["pos"] = list(local_start)
+            raise NavRouteBlocked("井口路线受阻", waypoint=(10, -53, 0))
+
+        def land(world, *, pos, **kwargs):
+            world.st["pos"] = pos
+            world.exposed.append(deep_ore)
+            return {"pos": pos}
+
+        world.queue("move_to", land)
+        world.queue("dig", _dig(), _dig(), _dig(), _dig("diamond"), _dig("diamond"))
+        ex, state = world.session()
+        memo = memo_for(state)
+        shaft = memo.set_mine_shaft(entry, lowest_y=-56, lowest_pos=(32, -56, 0), heading=(0, 1))
+        with patch("mcagent.skills.diamond.navigate_to_shaft", side_effect=blocked_approach) as navigate:
+            steps = drive(MineDiamond(count=1), ex, state)
+            self.assertEqual([tuple(row["pos"]) for row in steps if row["op"] == "dig"], [*cuts, deep_ore])
+            self.assertEqual(state.count("diamond"), 1)
+            self.assertTrue(memo.is_blocked(entry, category="mine_shaft", error_code="route_blocked"))
+            self.assertEqual(memo.get_mine_shaft(), shaft)
+
+            world.st["pos"] = list(START)
+            world.exposed.append(ORE)
+            drive(MineDiamond(count=2), ex, state)
+            navigate.assert_called_once()
+        self.assertEqual(state.count("diamond"), 2)
+        world.assert_exhausted()
+
+    def test_blocked_shaft_does_not_dig_after_water_or_dimension_change(self):
+        for change in ({"in_water": True}, {"dimension": "the_nether"}):
+            with self.subTest(change=change):
+                world = DiamondWorld(items={IRON: 1}, held=IRON, picks={IRON: 20},
+                                     blocks={ORE: "diamond_ore"}, exposed=(ORE,))
+                ex, state = world.session()
+                memo_for(state).set_mine_shaft((30, -53, 0), lowest_y=-56, lowest_pos=(32, -56, 0))
+
+                def blocked_approach(*args, **kwargs):
+                    world.st.update(change)
+                    raise NavRouteBlocked("井口路线受阻")
+
+                with patch("mcagent.skills.diamond.navigate_to_shaft", side_effect=blocked_approach):
+                    with self.assertRaisesRegex(Replan, "安全站位"):
+                        drive(MineDiamond(count=1), ex, state)
+                self.assertEqual(ex.acts, [])
 
     def test_mine_descends_from_leaf_litter_without_clearing_it(self):
         feet, landing, ore = (0, 64, 0), (1, 63, 0), (2, 63, 0)
