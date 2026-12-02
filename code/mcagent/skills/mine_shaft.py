@@ -53,7 +53,7 @@ def _is_preemption(err: BaseException) -> bool:
 def _same_world(start: Mapping[str, Any], current: Mapping[str, Any]) -> bool:
     return current.get("alive") is not False and start.get("dimension") == current.get("dimension")
 
-def _bounded_move_to(ex: Executor, pos: Sequence[float | int], *, rng: int = 2, timeout: float = 30.0) -> dict:
+def _bounded_move_to(ex: Executor, pos: Sequence[float | int], *, rng: float = 2, timeout: float = 30.0) -> dict:
     try:
         return ex.move_to(pos=list(pos), rng=rng, timeout=timeout, retries=0)
     except TypeError:
@@ -625,10 +625,14 @@ def branch_mine_level(
     rib_spacing: int = HERRINGBONE_RIB_SPACING,
     collect_bonus: bool = True,
     skip_target: Callable[[Cell], bool] | None = None,
+    observe_stance: Callable[[], None] | None = None,
+    prepare_picks: Callable[[tuple[Cell, Cell]], frozenset[str] | None] | None = None,
 ) -> Generator[dict, None, list[list[int]]]:
     """在固定 Y 矿层执行鱼骨挖矿法：左右支道各挖 `max_length`（默认 16）格，回主干道后沿脊柱推进 `rib_spacing`（默认 3）格。
 
     周期扫矿始终记账；允许顺采时才收伴生矿。一旦发现目标矿立即返回坐标。
+    提供 prepare_picks 时由调用方检查具体开凿格；返回 None 时停止当前通道，不走隐式水绕行。
+    observe_stance 在确认步进/回到主干道后记录落脚点，不接受近似回程或换站重试。
     """
     shaft = resolve_shaft_entry(ex, state, dimension=dimension)
     memo = memo_for(state)
@@ -691,6 +695,8 @@ def branch_mine_level(
             ):
                 recovered_straight = False
                 if column_has_water(ex, [next_cell[0], next_cell[1] - 1, next_cell[2]]):
+                    if prepare_picks is not None:
+                        break
                     ok, _ = yield from plug_or_detour_water(
                         ex, state, cur_cell, direction, solid=solid, allowed_picks=allowed_picks,
                     )
@@ -717,12 +723,21 @@ def branch_mine_level(
             if ahead_hits:
                 return ahead_hits
             corridor_visited.add((next_cell[0], next_cell[2]))
+            picks = allowed_picks if prepare_picks is None else prepare_picks(
+                (next_cell, (next_cell[0], next_cell[1] + 1, next_cell[2])),
+            )
+            if picks is None:
+                break
             try:
                 yield from horizontal_step(
-                    ex, state, next_cell, allowed_picks=allowed_picks, solid=solid,
+                    ex, state, next_cell, allowed_picks=picks, solid=solid,
                     avoid_caves=True, plug_caves=True, known_air=known_air_cells,
                 )
-            except MineStepUnsafe:
+            except MineStepUnsafe as err:
+                if observe_stance is not None:
+                    if err.stage != "cut":
+                        raise
+                    observe_stance()
                 _, cur_now = _cur_cell(ex, state)
                 known_air_cells.add((cur_now[0], cur_now[1], cur_now[2]))
                 known_air_cells.add((cur_now[0], cur_now[1] + 1, cur_now[2]))
@@ -730,6 +745,8 @@ def branch_mine_level(
             known_air_cells.add((next_cell[0], next_cell[1], next_cell[2]))
             known_air_cells.add((next_cell[0], next_cell[1] + 1, next_cell[2]))
             steps_done = step_idx + 1
+            if observe_stance is not None:
+                observe_stance()
         if steps_done > 0 and last_scanned != steps_done:
             if (hits := (yield from _scan())):
                 return hits
@@ -742,13 +759,18 @@ def branch_mine_level(
             return True
         dest = [node[0] + 0.5, float(node[1]), node[2] + 0.5]
         try:
-            res = _bounded_move_to(ex, dest, rng=1, timeout=20.0)
+            res = _bounded_move_to(ex, dest, rng=0.5 if observe_stance is not None else 1, timeout=20.0)
             yield rec("move_to", res, pos=dest, reason="herringbone_return_spine")
         except Replan as err:
-            if _is_preemption(err):
+            if _is_preemption(err) or observe_stance is not None:
                 raise
             return False
         _, after_cell = _cur_cell(ex, state)
+        if observe_stance is not None:
+            if after_cell != node:
+                raise Replan("钻探支道未确认返回主干道节点")
+            observe_stance()
+            return True
         return after_cell[1] == node[1] and math.hypot(after_cell[0] - node[0], after_cell[2] - node[2]) <= 1.5
 
     # 1) 左支道（默认 16 格）
