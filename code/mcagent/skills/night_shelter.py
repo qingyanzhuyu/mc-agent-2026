@@ -1488,17 +1488,31 @@ class NightShelter(Skill):
     def _try_shelter_move(
         ex: "Executor", pos: list[float], *, rng: float = 0.6, timeout: float = 8.0,
         stop_on: tuple[str, ...] = ("death",), phase: str | None = None,
+        allow_timeout_fallback: bool = False,
     ):
         fields = {"pos": pos}
         if phase is not None:
             fields["phase"] = phase
+        if allow_timeout_fallback:
+            state = ex.state
+            scope, hp, hurt_at = state.world_scope(), state.hp, state.last_hurt_at
+            epoch = ex._preempt_epoch
         try:
             result = ex.move_to(pos=pos, rng=rng, timeout=timeout, retries=0, stop_on=stop_on)
         except Replan as exc:
             code, extra = failure(exc)
-            if (code not in _SHELTER_PATH_FAILURES or "抢占" in str(exc)
+            timeout_fallback = allow_timeout_fallback and code == "timeout"
+            if (not (code in _SHELTER_PATH_FAILURES or timeout_fallback) or "抢占" in str(exc)
                     or extra.get("cause") not in (None, "stop") or extra.get("dimension_changed")):
                 raise
+            if timeout_fallback:
+                if (extra.get("interrupted_by") not in (None, "stop") or ex._preempt_epoch != epoch
+                        or not state.ready or state.world_scope() != scope
+                        or state.hp < hp or state.last_hurt_at > hurt_at):
+                    raise
+                # Executor 已尝试止动但未暴露回执；回退前再清理残留寻路。
+                ex.stop(raise_on_error=False)
+                card_hit("C-342", f"{phase or 'shelter_surface'} 移位超时，止动并回退")
             yield rec("move_to", error_code=code, **fields)
             return False
         yield rec("move_to", result, **fields)
@@ -1509,7 +1523,9 @@ class NightShelter(Skill):
     def _move_to_surface(self, ex: "Executor", target: tuple[int, int, int], *, failed_entries=()):
         x, y, z = target
         pos = [x + 0.5, float(y), z + 0.5]
-        if not (yield from self._try_shelter_move(ex, pos, rng=0.4, timeout=5.0, stop_on=("hurt", "death"))):
+        if not (yield from self._try_shelter_move(
+            ex, pos, rng=0.4, timeout=5.0, stop_on=("hurt", "death"), allow_timeout_fallback=True,
+        )):
             raise self._route_blocked("避难所选址移位", (*failed_entries, target))
 
     def _relocate_from_canopy(self, ex: "Executor", state: "State", st: dict, *,
@@ -1621,7 +1637,7 @@ class NightShelter(Skill):
             x, y, z = target
             moved = yield from self._try_shelter_move(
                 ex, [x + 0.5, float(y), z + 0.5], rng=0.4, timeout=min(_LANDING_MOVE_TIMEOUT_S, remaining),
-                stop_on=("hurt", "death"), phase="shelter_relocate",
+                stop_on=("hurt", "death"), phase="shelter_relocate", allow_timeout_fallback=True,
             )
             st, here = observe_stance()
             if here == target:

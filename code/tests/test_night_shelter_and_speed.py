@@ -7,6 +7,8 @@ import unittest
 from typing import Any
 from unittest.mock import Mock, patch
 
+from requests import ReadTimeout
+
 from mcagent.client import ApiError
 from mcagent.loop.engine import MainLoop, _roadside_structure_blocks
 from mcagent.loop.policy import CampaignPlanner, RulePlanner
@@ -1231,6 +1233,42 @@ class NightShelterSkillTests(unittest.TestCase):
         self.assertIn(first_dig, [step["pos"] for step in steps if step["op"] == "place"])
         self.assertEqual(w.blocks[(0, 63, 0)], "grass_block")
 
+    def test_surface_move_timeout_blocks_the_failed_route(self) -> None:
+        w = _ShelterGridWorld(blocks=_flat_terrain())
+        ex, _ = w.session()
+
+        def timeout(**_):
+            raise Replan("read timeout") from ApiError("timeout")
+
+        with patch.object(ex, "move_to", side_effect=timeout), self.assertRaises(EnvBlocked) as failed:
+            drive(NightShelter()._move_to_surface(ex, (2, 64, 0)), ex)
+        self.assertEqual(failed.exception.missing_predicate, "reachable_night_shelter_route")
+        self.assertEqual(w.calls, [("stop", {})])
+
+    def test_surface_move_does_not_recover_after_session_loss_or_hurt(self) -> None:
+        for code, extra, message, status_change in (
+            ("not_connected", {}, "disconnected", {}),
+            ("interrupted", {"cause": "hurt"}, "hurt", {}),
+            ("timeout", {"dimension_changed": {"to": "the_nether"}}, "read timeout", {}),
+            ("timeout", {}, "动作被安全层抢占", {}),
+            ("timeout", {}, "read timeout", {"ready": False}),
+            ("timeout", {}, "read timeout", {"health": 5}),
+        ):
+            with self.subTest(code=code, extra=extra, message=message, status_change=status_change):
+                w = _ShelterGridWorld(blocks=_flat_terrain())
+                ex, state = w.session()
+                err = Replan(message)
+
+                def fail(**_):
+                    if status_change:
+                        state.set_status({**w.st, **status_change})
+                    raise err from ApiError(code, extra=extra)
+
+                with patch.object(ex, "move_to", side_effect=fail), self.assertRaises(Replan) as failed:
+                    drive(NightShelter()._move_to_surface(ex, (2, 64, 0)), ex)
+                self.assertIs(failed.exception, err)
+                self.assertEqual(w.calls, [])
+
     @staticmethod
     def _landing_scan(*feet_cells):
         return {"blocks": [{"pos": (x, y - 1, z)} for x, y, z in feet_cells]}
@@ -1452,6 +1490,32 @@ class NightShelterSkillTests(unittest.TestCase):
                 self.assertIn(first_dig["pos"], [s["pos"] for s in steps if s["op"] == "place"])
                 self.assertEqual(w.blocks[(0, 69, 0)], "oak_leaves")
 
+    def test_canopy_timeout_stops_before_trying_a_different_landing(self) -> None:
+        w = self._paired_canopy_world()
+        ex, state = w.session()
+        move_to = ex.move_to
+        first = [2.5, 64.0, 0.5]
+        alternate = [-2.5, 64.0, 0.5]
+        attempted = []
+
+        def timeout_first(*, pos, **kwargs):
+            attempted.append(pos)
+            if pos == first:
+                self.assertEqual(kwargs["timeout"], 5.0)
+                raise Replan("ReadTimeout") from ApiError("timeout")
+            self.assertIn(("stop", {}), w.calls)
+            return move_to(pos=pos, **kwargs)
+
+        hits = self._landing_scan((2, 64, 0), (-3, 64, 0))
+        with patch.object(w, "find_blocks", return_value=hits), \
+                patch.object(ex, "move_to", side_effect=timeout_first):
+            steps = self._drive_to_night_work(NightShelter(), ex, state)
+
+        self.assertEqual(attempted, [first, alternate])
+        failed_step = next(s for s in steps if s.get("error_code") == "timeout")
+        self.assertEqual((failed_step["pos"], failed_step["phase"]), (first, "shelter_relocate"))
+        self.assertEqual(state.get_sealed_shelter()["cap"], [-3, 63, 0])
+
     def test_canopy_move_does_not_continue_on_hurt_or_unconfirmed_ground(self) -> None:
         for outcome in ("hurt", "damage_on_stall", "death", "wrong_cell", "airborne", "floor_removed"):
             with self.subTest(outcome=outcome):
@@ -1492,14 +1556,14 @@ class NightShelterSkillTests(unittest.TestCase):
                 ex, state = w.session()
                 original_move = w.move_to
 
-                def stall_twice(*args, pos, **kwargs):
+                def fail_twice(*args, pos, **kwargs):
                     if len(ex.acts) == 1:
                         self.assertEqual(pos, [3.5, 68.0, 0.5])
                         raise ApiError("path_not_found")
                     if len(ex.acts) == 2:
                         self.assertEqual(pos, [0.5, 67.0, -2.5])
                         w.st["pos"] = [-1.5, 65, 0.5]
-                        raise ApiError("stalled")
+                        raise ReadTimeout("second canopy route timed out")
                     return original_move(*args, pos=pos, **kwargs)
 
                 def step_down(world, **_):
@@ -1508,7 +1572,7 @@ class NightShelterSkillTests(unittest.TestCase):
 
                 hits = self._landing_scan((3, 68, 0), (0, 67, -3), (-3, 64, 0))
                 with patch.object(w, "find_blocks", return_value=hits), \
-                        patch.object(w, "move_to", side_effect=stall_twice):
+                        patch.object(w, "move_to", side_effect=fail_twice):
                     if clear:
                         w.queue("control", step_down, {"released": True})
                         steps = drive(NightShelter(poll_interval_s=0), ex, state)
