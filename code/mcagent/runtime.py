@@ -36,7 +36,7 @@ class Replan(Exception):
 EnvironmentWake = Literal[
     "chunk_moved", "day", "night", "inventory_changed", "cell_or_inventory_changed", "pit_exit_or_inventory_changed",
     "survey_spiral_ready", "cell_inventory_or_night_changed", "wheat_seed_search_ready", "shelter_hard_face",
-    "combat_stance_changed",
+    "combat_stance_changed", "entity_seen", "site_seen",
 ]
 
 
@@ -50,7 +50,7 @@ class EnvBlocked(Replan):
         if wake_on not in ("chunk_moved", "day", "night", "inventory_changed",
                            "cell_or_inventory_changed", "pit_exit_or_inventory_changed", "survey_spiral_ready",
                            "cell_inventory_or_night_changed", "wheat_seed_search_ready", "shelter_hard_face",
-                           "combat_stance_changed"):
+                           "combat_stance_changed", "entity_seen", "site_seen"):
             raise ValueError(f"未知环境唤醒条件: {wake_on}")
         self.missing_predicate = missing_predicate
         self.searched_volume = searched_volume
@@ -125,6 +125,7 @@ def _locked(method):
 _SUPPORT_CACHE_TTL_S = 1.5
 _ACTIVE_RISK_ACTIONS = frozenset({"move_to", "control", "attack", "shoot", "dismount"})
 _IN_WALL_QUIET_S = 0.75
+_ENTITY_OBSERVATION_TTL_S = 15.0
 _FOOTING_HISTORY_S = 20.0
 
 
@@ -138,6 +139,16 @@ class InWallHurt:
     first_seq: int
     observed_at: float
     episode: int
+
+
+@dataclass(frozen=True)
+class EntityObservation:
+    scope: tuple[str, int, int]
+    observed_at: float
+    origin: tuple[float, float, float]
+    radius: float
+    types: frozenset[str]
+    rows: tuple[dict, ...]
 
 
 def _edit_near_support(target: tuple, under: tuple) -> bool:
@@ -195,6 +206,7 @@ class State:
         self._in_wall_cut_used = False
         self._events_have_more = False
         self._dry_footings: deque[tuple[tuple[int, int, int], float]] = deque(maxlen=8)
+        self._entity_observations: deque[EntityObservation] = deque(maxlen=8)
 
     @_locked
     def _record_death(
@@ -251,6 +263,34 @@ class State:
     def world_scope(self) -> tuple[str, int, int]:
         """维度、死亡计数、切维计数；切回原维度也改变 scope。"""
         return self._world_dimension or "overworld", self.death_epoch, self._dimension_epoch
+
+    @_locked
+    def record_entity_observation(self, scope, observed_at, origin, radius, types, rows) -> None:
+        if scope != self.world_scope() or not _move_position(origin):
+            return
+        if len(rows) >= 40:
+            tail = rows[-1]
+            limit = tail.get("pos") if isinstance(tail, dict) else None
+            radius = min(radius, math.dist(origin, limit)) if _move_position(limit) else 0.0
+        known = tuple(copy.deepcopy(row) for row in rows
+                      if isinstance(row, dict) and type(row.get("id")) is int and _move_position(row.get("pos")))
+        query = frozenset(types or ())
+        # Keep the newest result for a query, including a negative observation.
+        for previous in self._entity_observations:
+            if previous.types == query:
+                if previous.observed_at > observed_at:
+                    return
+                self._entity_observations.remove(previous)
+                break
+        self._entity_observations.append(EntityObservation(scope, observed_at, tuple(origin), radius, query, known))
+
+    @_locked
+    def recent_entity_observations(self, *, after: float) -> tuple[EntityObservation, ...]:
+        now = time.monotonic()
+        scope = self.world_scope()
+        return tuple(scan for scan in reversed(self._entity_observations)
+                     if scan.scope == scope and scan.observed_at > after
+                     and now - scan.observed_at <= _ENTITY_OBSERVATION_TTL_S)
 
     def _reset_in_wall(self) -> None:
         self._in_wall = None

@@ -66,6 +66,7 @@ from .goals import (
     is_goal_achieved, is_goal_stopped_out, is_prereq_satisfied, normalize_goal_ids, rank_actionable_goals,
     resolve_active_goals,
 )
+from .opportunity import OBSERVATION_WAKES, OpportunityWait
 from .reserve import ReservationBook, bind_reservation_book
 from .subgoals import item_available, tool_ready
 from .starter_skills import (
@@ -117,6 +118,7 @@ _WOOD_STOCK_RETRY_ASCENT = 8.0
 _ENV_BLOCK_WAKE_DIST = 24.0
 _ENV_BLOCK_TTL_S = 120.0
 _ENV_BLOCK_MAX_CELLS = 16
+_OBSERVATION_COOLDOWN_S = 600.0
 _HUNT_GOAL_PREFIX = HuntMob.goal.partition("{")[0]
 
 # These failures rule out the current stance, not the entire chunk.
@@ -482,6 +484,8 @@ class _EnvironmentBlock:
     blocked_sites: dict[_Chunk, _EnvironmentFailure] = field(default_factory=dict)
     returned_cell: Optional[_Chunk] = None
     pending_in_scope: bool = True
+    observation_goal_id: str = ""
+    observation_cooldown_until: float = 0.0
 
     @property
     def error(self) -> Optional[EnvBlocked]:
@@ -512,7 +516,7 @@ class _EnvironmentBlock:
         self.pending = failure
         self.pending_in_scope = True
         self.returned_cell = None
-        if failure.position is not None:
+        if failure.regional and failure.position is not None:
             now = self.clock()
             self._expire(now)
             cell = failure.position[0]
@@ -546,6 +550,17 @@ class _EnvironmentBlock:
             return None if self._left_region(failure.position, current) else failure
         error, previous = failure.error, failure.observation
         wake_on = error.wake_on
+        if wake_on in OBSERVATION_WAKES:
+            if previous.is_ready(state, status):
+                card_hit("C-292", f"{self.observation_goal_id}: 看到符合条件的新观测，解封")
+                return None
+            if current is not None and failure.position is not None and current[0] != failure.position[0]:
+                reason = "冷却中且无新证据" if self.clock() < self.observation_cooldown_until else "换区块但无新证据"
+                card_hit("C-292", f"{self.observation_goal_id}: {reason}，保持挂起")
+                return replace(failure, position=None)
+            # A deadline is not proof of a target. Even after the backoff,
+            # only a qualifying observation can release this suspension.
+            return failure
         if isinstance(error, NightShelterSiteBlocked) and not is_night_shelter_window(status):
             return None
         if wake_on == "wheat_seed_search_ready":
@@ -746,6 +761,7 @@ class RulePlanner:
         self.ep_goal_elapsed: dict[str, float] = {}
         self._last_selected_goal_id: Optional[str] = None
         self._environment_blocks: dict[str, _EnvironmentBlock] = {}
+        self._observation_misses: dict[str, int] = {}
         self._abandoned_goals: set[str] = set()
         self._recovery_cooldown_keys: Collection[str] = ()
         self._last_expand_cooldown_blocked: bool = False
@@ -876,6 +892,27 @@ class RulePlanner:
         self._extract_pos(state)
         if error.missing_predicate == "mine_exit_pickaxe":
             remember_mine_exit_block(state)
+        key = skill.attempted_scope
+        if error.wake_on in OBSERVATION_WAKES:
+            misses = min(2, self._observation_misses.get(key, 0) + 1)
+            self._observation_misses[key] = misses
+            block = self._environment_blocks.get(key)
+            if block is None:
+                block = self._environment_blocks[key] = _EnvironmentBlock(self._clock)
+            block.blocked_cells.clear()
+            block.blocked_sites.clear()
+            block.record(_EnvironmentFailure(
+                error, False, _environment_position(state.snapshot()), OpportunityWait.for_failure(error, skill),
+            ))
+            block.observation_goal_id = self._last_selected_goal_id or {
+                "acq:combat:any:none": "kill_a_mob", "t2:aquatic_fish": "tactical_fishing",
+            }.get(key, key.removeprefix("goal:"))
+            block.observation_cooldown_until = self._clock() + _OBSERVATION_COOLDOWN_S if misses >= 2 else 0.0
+            reason = "连续缺目标，冷却 600 秒" if misses >= 2 else "缺目标证据，换区块也不解封"
+            card_hit("C-292", f"{block.observation_goal_id}: {reason}")
+            self._last_selected_goal_id = None
+            return
+        self.clear_observation_streak(key)
         failure = _EnvironmentFailure.observe(error, state, state.snapshot())
 
         def record(goal: str) -> None:
@@ -899,6 +936,16 @@ class RulePlanner:
                 self._wood_mine_block = site
         self._finish_wood_stock_attempt(skill.name, ok=False, skill=skill)
         self._last_selected_goal_id = None
+
+    def clear_observation_streak(self, goal_key: str) -> None:
+        self._observation_misses.pop(goal_key, None)
+
+    def roadside_opportunity_types(self) -> tuple[str, ...]:
+        return tuple(dict.fromkeys(
+            name for block in self._environment_blocks.values()
+            if block.pending is not None and block.pending.error.wake_on in OBSERVATION_WAKES
+            for name in block.pending.observation.entity_types()
+        ))
 
     def refresh_environment_blocks(self, state: State) -> list[str]:
         self._extract_pos(state)

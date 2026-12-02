@@ -468,9 +468,37 @@ def _gather_wheat(ex, state, goal_qty, *, radius=_GRASS_RADIUS, limit=_GRASS_LIM
     elif now < blocked_until < math.inf:
         routes.pause = (tuple(status["pos"]), blocked_until)
     else:
-        wake = "chunk_moved"
+        wake = "site_seen" if planting else "chunk_moved"
     raise _site_missing(f"可达草丛未凑齐 {goal_qty} 粒小麦种子，请换观测区或补种子",
                         "reachable_wheat_seeds", radius, limit, wake=wake)
+
+
+def planting_opportunity_seen(terrain, state, status, missing, after):
+    if not _on_ground(status):
+        return False
+    if missing == "reachable_wheat_seeds":
+        if not state.inventory_dirty and (_find_seed(state) or state.count("pumpkin")):
+            return True
+        names, radius = (*_GRASS, "pumpkin"), _GRASS_RADIUS
+    else:
+        base = missing.partition(":")[2]
+        names = (base, *_TILLABLE) if base == "farmland" else (base,)
+        radius = _BLOCK_RADIUS
+    candidates = terrain.cache.observed_positions(
+        names, dimension=terrain.dimension, origin=status["pos"], radius=radius, after=after,
+    )
+    if missing != "reachable_wheat_seeds":
+        return any(_planting_stand(terrain, status, pos) is not None for pos in candidates)
+    return any(
+        abs(pos[1] - status["pos"][1]) <= 6
+        and _stand_for(terrain, status, block_pos=pos, reach=FAST_DIG_REACH) is not None
+        for pos in candidates
+    )
+
+
+def _planting_stand(ex, status, pos):
+    if _block(ex, _above(pos)) in AIR:
+        return _stand_for(ex, status, block_pos=pos)
 
 
 def _planting_site(ex, state, seed):
@@ -485,12 +513,10 @@ def _planting_site(ex, state, seed):
     _require_ready(status)
     for row in candidates:
         pos = tuple(row["pos"])
-        if _block(ex, _above(pos)) in AIR:
-            stand = _stand_for(ex, status, block_center(pos), block_pos=pos)
-            if stand is not None:
-                return base, pos, stand, status
+        if (stand := _planting_stand(ex, status, pos)) is not None:
+            return base, pos, stand, status
     raise _site_missing("未观察到上方净空并且有安全站位的播种地块",
-                        f"reachable_planting_site:{base}", _BLOCK_RADIUS, _BLOCK_LIMIT)
+                        f"reachable_planting_site:{base}", _BLOCK_RADIUS, _BLOCK_LIMIT, wake="site_seen")
 
 
 @register
@@ -593,9 +619,13 @@ def _scan_live_animals(ex, state, query, allowed):
     scan = scan_entities(ex, state, query, radius=_ANIMAL_RADIUS)
     if scan.get("ready") is False:
         raise Replan(f"世界实体加载尚未就绪（not_ready），暂无法观察 {query or 'auto'}")
-    return [entity for entity in scan["entities"]
-            if entity.get("type") == "animal" and bare(entity.get("name")) in allowed
-            and isinstance(entity.get("health"), (int, float)) and entity["health"] > 0]
+    return [entity for entity in scan["entities"] if _live_parent(entity, allowed)]
+
+
+def _live_parent(entity, allowed):
+    health = entity.get("health")
+    return (entity.get("type") == "animal" and bare(entity.get("name")) in allowed
+            and type(health) in (int, float) and health > 0)
 
 
 def _animals(ex, state, species):
@@ -603,7 +633,8 @@ def _animals(ex, state, species):
 
 
 def _pair_missing(species):
-    return _site_missing(f"未观察到可安全接触的同种 {species} 亲本两只", f"reachable_pair:{species}", _ANIMAL_RADIUS, 40)
+    return _site_missing(f"未观察到可安全接触的同种 {species} 亲本两只",
+                         f"reachable_pair:{species}", _ANIMAL_RADIUS, 40, wake="entity_seen")
 
 
 def _scan_animal_pairs(ex, state, requested: str) -> tuple[str | None, tuple[dict, dict] | None]:
@@ -611,14 +642,7 @@ def _scan_animal_pairs(ex, state, requested: str) -> tuple[str | None, tuple[dic
     animals = _scan_live_animals(ex, state, None if requested == "auto" else requested, allowed)
     status = state.refresh_status(ex.client, max_age_s=0)
     _require_ready(status)
-    by_species: dict[str, dict[int, dict]] = {}
-    for e in animals:
-        if not _baby(e) and e.get("in_love") is not True and _stand_for(ex, status, e["pos"]) is not None:
-            by_species.setdefault(bare(e.get("name")), {})[e["id"]] = e
-    paired = {
-        sp: p for sp, el in by_species.items()
-        if (p := next(((a, b) for a, b in combinations(el.values(), 2) if math.dist(a["pos"], b["pos"]) <= 6), None))
-    }
+    paired = _reachable_pairs(ex, status, animals)
     if not paired:
         return None, None
     if requested != "auto":
@@ -626,6 +650,35 @@ def _scan_animal_pairs(ex, state, requested: str) -> tuple[str | None, tuple[dic
     sp = (next((s for s in _FEEDS if s in paired and any(state.count(f) >= 2 for f in _FEEDS[s])), None)
           or ("chicken" if "chicken" in paired else next(s for s in _FEEDS if s in paired)))
     return sp, paired[sp]
+
+
+def _reachable_pairs(ex, status, animals):
+    by_species: dict[str, dict[int, dict]] = {}
+    for e in animals:
+        if not _baby(e) and e.get("in_love") is not True and _stand_for(ex, status, e["pos"]) is not None:
+            by_species.setdefault(bare(e.get("name")), {})[e["id"]] = e
+    return {
+        sp: p for sp, el in by_species.items()
+        if (p := next(((a, b) for a, b in combinations(el.values(), 2) if math.dist(a["pos"], b["pos"]) <= 6), None))
+    }
+
+
+def pair_observation_types(requested):
+    return tuple(_FEEDS) if requested == "auto" else (requested,)
+
+
+def animal_pair_seen(terrain, state, status, rows, requested):
+    allowed = tuple(
+        species for species in pair_observation_types(requested)
+        if species in _FEEDS and (
+            any(state.count(feed) >= 2 for feed in _FEEDS[species])
+            or (species == "chicken" and (state.count(_WHEAT) or _has_farm_tools(state)))
+        )
+    )
+    if not allowed or not _on_ground(status):
+        return False
+    nearby = (e for e in rows if _live_parent(e, allowed) and math.dist(status["pos"], e["pos"]) <= _ANIMAL_RADIUS)
+    return bool(_reachable_pairs(terrain, status, nearby))
 
 
 def _recheck_pair(ex, state, species, ids):
@@ -684,7 +737,7 @@ class BreedAnimal(Skill):
                 raise Replan(f"繁殖 {req_species} 需要两份 {req_food}，请先备足饲料")
         species, parents = _scan_animal_pairs(ex, state, requested)
         if species is None or parents is None:
-            raise _pair_missing(_feeding_route(self.args, state)[0])
+            raise _pair_missing(requested)
         food = next((f for f in _FEEDS[species] if state.count(f) >= 2), _FEEDS[species][0])
         if state.count(food) < 2:
             if food != _WHEAT:

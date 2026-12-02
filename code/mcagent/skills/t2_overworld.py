@@ -202,7 +202,8 @@ def _approach(ex, state, target_pos, *, reach: float = STATION_EYE_REACH, max_di
         yield from move_local(ex, state, dest, rng=1, max_distance=max_distance)
 
 
-def _scan_req(ex, state, types, radius: int, msg: str, pred: str, *, entity: bool = False, reach: float = ENTITY_EYE_REACH, filt=None):
+def _scan_req(ex, state, types, radius: int, msg: str, pred: str, *, entity: bool = False,
+              reach: float = ENTITY_EYE_REACH, filt=None, wake_on="chunk_moved"):
     scan = scan_entities(ex, state, types, radius=radius) if entity else scan_blocks(ex, state, types, radius=radius, limit=12)
     if scan.get("ready") is False:
         raise Replan("世界加载尚未就绪")
@@ -210,13 +211,13 @@ def _scan_req(ex, state, types, radius: int, msg: str, pred: str, *, entity: boo
     if not entity:
         blocks = scan["blocks"]
         if not blocks:
-            raise _blocked(msg, pred, f"半径 {radius} 格")
+            raise EnvBlocked(msg, missing_predicate=pred, searched_volume=f"半径 {radius} 格", wake_on=wake_on)
         return sorted(blocks, key=lambda b: eye_to_block_dist(st, b["pos"]))
     for ent in sorted((e for e in scan["entities"] if filt is None or filt(e)), key=lambda e: eye_to_point_dist(st, e["pos"])):
         need, dest = _reach_dest(ex, st, ent["pos"], reach)
         if not need or dest is not None:
             return ent
-    raise _blocked(msg, pred, f"半径 {radius} 格实体")
+    raise EnvBlocked(msg, missing_predicate=pred, searched_volume=f"半径 {radius} 格实体", wake_on=wake_on)
 
 
 def _scan_req_or_landmark(ex, state, types, radius: int, msg: str, pred: str, *, landmark: str | Sequence[str] | None = None, entity: bool = False, reach: float = ENTITY_EYE_REACH, filt=None):
@@ -305,12 +306,13 @@ def _pick_water_cell(ex, state, hits: Sequence[dict]):
     return next((tuple(b["pos"]) for b in ordered if not (b["pos"][0] == ox and b["pos"][2] == oz and abs(b["pos"][1] - oy) <= 1)), None)
 
 
-def _fill_water_bucket(ex, state, radius: int):
+def _fill_water_bucket(ex, state, radius: int, *, wake_on="chunk_moved"):
     if state.count("water_bucket") >= 1:
         return
     if state.count("bucket") < 1:
         raise Replan("背包缺少水桶或空桶")
-    hits = _scan_req(ex, state, "water", min(radius, 32), "附近未找到水源，无法装水桶", "visible_block:water")
+    hits = _scan_req(ex, state, "water", min(radius, 32), "附近未找到水源，无法装水桶",
+                     "visible_block:water", wake_on=wake_on)
     wpos = _pick_water_cell(ex, state, hits) or tuple(hits[0]["pos"])
     yield from _approach(ex, state, wpos, reach=STATION_EYE_REACH, max_distance=min(radius, 32), is_block=True, passable=_WATER_PASSABLE)
     st = state.refresh_status(ex.client, max_age_s=0)
@@ -320,6 +322,23 @@ def _fill_water_bucket(ex, state, radius: int):
     yield from _use_check(ex, state, wpos, "bucket", lambda ev: state.count("water_bucket") > before_wb or ev["receipt"].get("changed") is True, "装水后未确认获得水桶")
     if state.count("water_bucket") < 1:
         raise Replan("装水后背包仍无水桶")
+
+
+def fish_observation_types():
+    return _FISH_SPECIES
+
+
+def bucket_fish_seen(terrain, status, rows, radius):
+    for ent in rows:
+        health = ent.get("health")
+        if (bare(ent.get("name")) not in _FISH_SPECIES
+                or (type(health) in (int, float) and health <= 0)
+                or math.dist(status["pos"], ent["pos"]) > radius):
+            continue
+        need, dest = _reach_dest(terrain, status, ent["pos"], ENTITY_EYE_REACH)
+        if not need or (dest is not None and math.dist(status["pos"], dest) <= radius):
+            return True
+    return False
 
 
 def _ensure_campfire(ex, state) -> str:
@@ -676,12 +695,16 @@ class CatchAquaticMob(_OverworldSkill):
     def run(self, ex, state):
         self._begin(ex, state); target, radius = self.args["target"], self.args["radius"]
         species, buckets = (_FISH_SPECIES, _FISH_BUCKETS) if target == "fish" else (("axolotl",), ("axolotl_bucket",))
-        ent = yield from _scan_req_or_landmark(
-            ex, state, species, radius, f"未找到可达的 {target}", f"visible_entity:{target}",
-            landmark="lush_caves" if target == "axolotl" else None, entity=True,
-        )
+        if target == "fish":
+            ent = _scan_req(ex, state, species, radius, "未找到可达的 fish", "visible_entity:fish",
+                            entity=True, wake_on="entity_seen")
+        else:
+            ent = yield from _scan_req_or_landmark(
+                ex, state, species, radius, "未找到可达的 axolotl", "visible_entity:axolotl",
+                landmark="lush_caves", entity=True,
+            )
         if state.count("water_bucket") < 1:
-            yield from _fill_water_bucket(ex, state, radius)
+            yield from _fill_water_bucket(ex, state, radius, wake_on="site_seen" if target == "fish" else "chunk_moved")
             refreshed = scan_entities(ex, state, species, radius=radius)
             if refreshed.get("ready") is not False:
                 ent = next((e for e in refreshed["entities"] if e["id"] == ent["id"]), ent)

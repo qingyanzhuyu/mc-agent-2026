@@ -143,6 +143,7 @@ def scan_entities(ex, state, types=None, *, radius=32, limit=40):
     _bounded(limit, 1, 40, "实体搜索条数")
     names = [bare(types)] if isinstance(types, str) else [bare(name) for name in types or ()]
     snapshot = state.refresh_status(ex.client, max_age_s=0)
+    scope = state.world_scope()
     observed_at = time.monotonic()
     if snapshot.get("ready") is False:
         return _finish_scan(state, snapshot, observed_at, radius, "entities", [], ready=False)
@@ -157,6 +158,7 @@ def scan_entities(ex, state, types=None, *, radius=32, limit=40):
         if type(entity.get("id")) is int and entity.get("pos")
         and (not names or bare(entity.get("name")) in names or entity.get("type") in names)
     ]
+    state.record_entity_observation(scope, observed_at, snapshot.get("pos"), radius, names, entities)
     return _finish_scan(state, snapshot, observed_at, radius, "entities", hits)
 
 

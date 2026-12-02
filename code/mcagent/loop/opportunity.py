@@ -1,0 +1,71 @@
+"""Wake predicates for missing encounters and work sites. No API reads here."""
+from __future__ import annotations
+
+from dataclasses import dataclass
+import math
+import time
+
+from ..skills.combat import hunt_encounter_seen
+from ..skills.observations import CachedTerrain
+from ..skills.survival_farm import animal_pair_seen, pair_observation_types, planting_opportunity_seen
+from ..skills.survival_fish import cast_water_seen
+from ..skills.t2_overworld import bucket_fish_seen, fish_observation_types
+from ..skills.voxel_cache import voxel_cache_for
+
+OBSERVATION_WAKES = ("entity_seen", "site_seen")
+
+
+@dataclass(frozen=True)
+class OpportunityWait:
+    missing: str
+    radius: int
+    after: float
+
+    @classmethod
+    def for_failure(cls, error, skill):
+        return cls(error.missing_predicate, skill.args.get("radius", 32), time.monotonic())
+
+    def entity_types(self):
+        kind, _, target = self.missing.partition(":")
+        if kind == "safe_hostile":
+            return ("hostile",)
+        if kind == "reachable_pair":
+            return pair_observation_types(target)
+        if self.missing in ("visible_entity:fish", "visible_block:water"):
+            return fish_observation_types()
+        return ()
+
+    def is_ready(self, state, status):
+        origin = status.get("pos")
+        if (status.get("ready") is not True or status.get("alive") is not True
+                or not isinstance(origin, (list, tuple)) or len(origin) != 3
+                or not all(type(v) in (int, float) and math.isfinite(v) for v in origin)):
+            return False
+        terrain = CachedTerrain(voxel_cache_for(state), status.get("dimension") or "overworld")
+        kind, _, target = self.missing.partition(":")
+        if self.missing == "reachable_open_water":
+            return cast_water_seen(terrain, status, self.after)
+        if kind in ("reachable_wheat_seeds", "reachable_planting_site"):
+            return planting_opportunity_seen(terrain, state, status, self.missing, self.after)
+        if self.missing == "visible_block:water":
+            # This is the missing bucket fill input, not the rod skill's open-water predicate.
+            has_source = not state.inventory_dirty and state.count("water_bucket") > 0
+            if not has_source:
+                has_source = bool(terrain.cache.observed_positions(
+                    ("water",), dimension=terrain.dimension, origin=origin, radius=min(self.radius, 32), after=self.after,
+                ))
+            if not has_source:
+                return False
+        types = self.entity_types()
+        if not types:
+            return False
+        for scan in state.recent_entity_observations(after=self.after):
+            if scan.types and scan.types.isdisjoint(types) and not (kind == "reachable_pair" and "animal" in scan.types):
+                continue
+            # Never merge sightings from different requests into a pair or a pack.
+            if kind == "safe_hostile":
+                return hunt_encounter_seen(terrain, state, status, scan, target)
+            if kind == "reachable_pair":
+                return animal_pair_seen(terrain, state, status, scan.rows, target)
+            return bucket_fish_seen(terrain, status, scan.rows, self.radius)
+        return False

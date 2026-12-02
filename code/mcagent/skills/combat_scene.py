@@ -260,11 +260,10 @@ def _no_entity(description, missing, wake_on="chunk_moved"):
                       searched_volume=f"当前 {_SCAN_RADIUS} 格、至多 40 个实体", wake_on=wake_on)
 
 
-def select_encounter(ex, state, predicate, *, description, missing, max_distance, aimed=False,
-                     night_source=False, backstops=(), min_distance=2, splash_radius=0,
-                     rank_key=None, target_isolation_radius=0.0, max_pack_size=0,
-                     allow_open_field_mobs: Collection[str] = (), check_start_support=False):
-    origin, entities = _observe(ex, state, check_start_support=check_start_support)
+def find_encounter(ex, state, origin, entities, predicate, *, max_distance, aimed=False,
+                   backstops=(), min_distance=2, splash_radius=0, rank_key=None,
+                   target_isolation_radius=0.0, max_pack_size=0,
+                   allow_open_field_mobs: Collection[str] = ()):
     candidates = [entity for entity in entities if predicate(entity)]
     if rank_key is not None:
         candidates.sort(key=lambda entity: rank_key(entity, origin["pos"]))
@@ -296,9 +295,18 @@ def select_encounter(ex, state, predicate, *, description, missing, max_distance
         scene = Encounter(origin, retreat, target, aim, min_distance, max_distance, splash_radius,
                           open_field=open_field)
         if not aimed or _clear_shot(ex, state, scene, entities):
-            return scene
-    wake_on = "night" if not candidates and night_source and origin.get("is_day") else "chunk_moved"
-    raise _no_entity(description, missing, wake_on)
+            return scene, bool(candidates)
+    return None, bool(candidates)
+
+
+def select_encounter(ex, state, predicate, *, description, missing, night_source=False,
+                     check_start_support=False, wake_on=None, **options):
+    origin, entities = _observe(ex, state, check_start_support=check_start_support)
+    scene, has_candidates = find_encounter(ex, state, origin, entities, predicate, **options)
+    if scene is not None:
+        return scene
+    wake = wake_on or ("night" if not has_candidates and night_source and origin.get("is_day") else "chunk_moved")
+    raise _no_entity(description, missing, wake)
 
 
 def _backstop_present(ex, origin, aim):

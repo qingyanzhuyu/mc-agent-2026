@@ -241,7 +241,8 @@ class SurvivalTests(unittest.TestCase):
         world = SurvivalWorld({"wheat_seeds": 1})
         world.queue("advancements", progress())
         world.queue("find_blocks", blocks())
-        self.assert_blocked(world, "plant_seed", "reachable_planting_site:farmland", "半径 12 格内最多 10 个候选")
+        self.assert_blocked(world, "plant_seed", "reachable_planting_site:farmland",
+                            "半径 12 格内最多 10 个候选", "site_seen")
 
     def test_plant_seed_skips_dig_unconfirmed_grass_candidate(self):
         g1, g2 = (1, 64, 0), (0, 64, 1)
@@ -274,7 +275,8 @@ class SurvivalTests(unittest.TestCase):
         world.queue("get_entities", entities())
 
         world.queue("dig", cut_grass)
-        self.assert_blocked(world, "plant_seed", "reachable_wheat_seeds", "半径 20 格内最多 32 个候选")
+        self.assert_blocked(world, "plant_seed", "reachable_wheat_seeds",
+                            "半径 20 格内最多 32 个候选", "site_seen")
         world.assert_exhausted()
         self.assertEqual(world.blocks[carved], "carved_pumpkin")
 
@@ -422,7 +424,8 @@ class SurvivalTests(unittest.TestCase):
                 world = SurvivalWorld({"wheat_seeds": 2})
                 world.queue("advancements", progress())
                 world.queue("get_entities", entities(FIRST, other))
-                self.assert_blocked(world, "breed_animal", "reachable_pair:chicken", "半径 32 格内最多 40 个候选")
+                self.assert_blocked(world, "breed_animal", "reachable_pair:auto",
+                                    "半径 32 格内最多 40 个候选", "entity_seen")
 
     def test_breed_two_successful_feeds_without_breeding_fail(self):
         world = self.breeding_world(extra_polls=3)
@@ -591,7 +594,7 @@ class SurvivalTests(unittest.TestCase):
     def test_fish_water_without_clear_surface_is_environment_blocked(self):
         world = self.fish_world(extra={(2, 68, 0): "stone"})
         world.queue("advancements", progress())
-        self.assert_blocked(world, "catch_fish", "reachable_open_water", "半径 16 格内最多 10 个候选")
+        self.assert_blocked(world, "catch_fish", "reachable_open_water", "半径 16 格内最多 10 个候选", "site_seen")
 
     def test_fish_rejects_garbage_empty_payload_and_unconfirmed_old_fish(self):
         for caught in ("leather", "enchanted_book", None, "salmon"):

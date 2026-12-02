@@ -21,7 +21,7 @@ from .items import bare
 
 Cell = tuple[int, int, int]
 _MAX_CACHE_ENTRIES = 2048
-_Entry = tuple[float, Optional[int], dict, bool]  # expiry, generation, block, full /get_block snapshot
+_Entry = tuple[float, Optional[int], dict, bool, float]  # expiry, generation, block, full snapshot, observed_at
 
 
 def _counter(value: Any) -> Optional[int]:
@@ -85,15 +85,15 @@ class VoxelCache:
         if self._last_client_gen is None:
             self._last_client_gen = gen
             # 将此前尚未绑定 gen 的 ingest 条目标记为当前代次，后续代次变化时可一并失效
-            for key, (exp, tag, blk, full) in self._blocks.items():
+            for key, (exp, tag, blk, full, at) in self._blocks.items():
                 if tag is None:
-                    self._blocks[key] = (exp, gen, blk, full)
+                    self._blocks[key] = (exp, gen, blk, full, at)
         elif gen != self._last_client_gen:
             # 丢弃所有旧代次缓存；保留代次变化后新 ingest 的未绑定条目并绑定至新代次
             kept: dict[tuple[str, int, int, int], _Entry] = {}
-            for key, (exp, tag, blk, full) in self._blocks.items():
+            for key, (exp, tag, blk, full, at) in self._blocks.items():
                 if tag is None:
-                    kept[key] = (exp, gen, blk, full)
+                    kept[key] = (exp, gen, blk, full, at)
             self._blocks = kept
             self._last_client_gen = gen
         return gen
@@ -148,12 +148,32 @@ class VoxelCache:
                 payload = dict(item)
                 payload["name"] = name
                 payload["pos"] = list(cell)
-                self._blocks[(dim, *cell)] = (expires_at, gen_tag, copy.deepcopy(payload), False)
+                self._blocks[(dim, *cell)] = (expires_at, gen_tag, copy.deepcopy(payload), False, now)
                 count += 1
             if count:
                 self._ingested += count
                 self._evict_if_needed_locked(now)
         return count
+
+    def peek_block(self, pos, *, dimension: str, require_snapshot: bool = False) -> dict:
+        """Inspect live cache evidence only. Unknown cells never trigger an API read."""
+        cell = _norm_cell(pos)
+        if cell is None:
+            return {}
+        with self._lock:
+            entry = self._blocks.get((_norm_dim(dimension), *cell))
+            if entry is not None and self._clock() < entry[0] and (entry[3] or not require_snapshot):
+                return copy.deepcopy(entry[2])
+        return {}
+
+    def observed_positions(self, names, *, dimension: str, origin, radius: float, after: float) -> list[Cell]:
+        dim, now = _norm_dim(dimension), self._clock()
+        with self._lock:
+            return [
+                (x, y, z) for (edim, x, y, z), (expiry, _, block, _, observed_at) in self._blocks.items()
+                if edim == dim and observed_at > after and expiry > now and bare(block.get("name")) in names
+                and math.dist(origin, (x, y, z)) <= radius
+            ]
 
     def get_block(
         self,
@@ -180,7 +200,7 @@ class VoxelCache:
             if not force and eff_ttl > 0:
                 entry = self._blocks.get(key)
                 if entry is not None:
-                    expires_at, _, cached, full = entry
+                    expires_at, _, cached, full, _ = entry
                     if now < expires_at:
                         if full or not require_snapshot:
                             self._hits += 1
@@ -195,7 +215,7 @@ class VoxelCache:
             with self._lock:
                 cur_gen = _client_revision(client)
                 if cur_gen == gen_before:
-                    self._blocks[key] = (stored_at + eff_ttl, cur_gen, copy.deepcopy(res), True)
+                    self._blocks[key] = (stored_at + eff_ttl, cur_gen, copy.deepcopy(res), True, stored_at)
                     self._evict_if_needed_locked(stored_at)
         return copy.deepcopy(res) if isinstance(res, dict) else res
 
@@ -234,7 +254,7 @@ class VoxelCache:
                 res = fetched.get(cell, {})
                 out[cell] = copy.deepcopy(res) if isinstance(res, dict) else {}
                 if eff_ttl > 0 and cur_gen == gen_before and isinstance(res, dict) and bare(res.get("name")):
-                    self._blocks[(dim, *cell)] = (stored_at + eff_ttl, cur_gen, copy.deepcopy(res), True)
+                    self._blocks[(dim, *cell)] = (stored_at + eff_ttl, cur_gen, copy.deepcopy(res), True, stored_at)
             if eff_ttl > 0 and cur_gen == gen_before:
                 self._evict_if_needed_locked(stored_at)
         return out
@@ -276,8 +296,8 @@ class VoxelCache:
             for dy in range(radius + 1, height + 1):
                 self._blocks.pop((dim, x, y + dy, z), None)
 
-            for key, (exp, _, blk, full) in self._blocks.items():
-                self._blocks[key] = (exp, gen, blk, full)
+            for key, (exp, _, blk, full, at) in self._blocks.items():
+                self._blocks[key] = (exp, gen, blk, full, at)
 
     def invalidate(self, pos: Any, *, dimension: str = "overworld") -> None:
         """使单格缓存立即失效。"""

@@ -15,7 +15,7 @@ from .combat_materials import (
 )
 from .combat_scene import (
     DEFLECT, KILL_MOB, OL_BETSY, SHOOT_ARROW, SKELETONS, CrowdAmbush, check_after_action, completed,
-    confirm_progress, gate_reason, has_open_field_kit, interrupted, prepared_scene, refresh_encounter,
+    confirm_progress, find_encounter, gate_reason, has_open_field_kit, interrupted, prepared_scene, refresh_encounter,
     select_encounter, stop_activity, UnsupportedCombatStart,
 )
 from .encounter import combat_melee, dump_water_crowd_control, pillar_up, shoot_projectile
@@ -29,6 +29,8 @@ _DROPS = ("string", "bone", "arrow", "tipped_arrow", "spectral_arrow")
 _BACKSTOPS = ("stone", "cobblestone", "deepslate", "stone_bricks", "obsidian")
 _PREFERRED_HUNT_MOBS = frozenset(("spider", "zombie"))
 _SECONDARY_MELEE_MOBS = frozenset(("husk", "drowned", "slime", "silverfish", "endermite", "zombified_piglin"))
+_HUNT_DISTANCE = 10
+_HUNT_ISOLATION = 6.0
 
 
 @lru_cache(maxsize=1)
@@ -89,6 +91,31 @@ def _hunt_rank(entity, origin_pos):
     name = bare(entity.get("name"))
     tier = 0 if name in _PREFERRED_HUNT_MOBS else (1 if name in _SECONDARY_MELEE_MOBS else 2)
     return (tier, math.dist(_position(entity["pos"]), origin_pos))
+
+
+def _hunt_scene_options(state, requested, allowed):
+    candidates = allowed - {"creeper"} if requested == "any" else {requested}
+    return dict(
+        predicate=lambda entity: _hostile(entity) and bare(entity.get("name")) in candidates,
+        max_distance=_HUNT_DISTANCE, rank_key=_hunt_rank, target_isolation_radius=_HUNT_ISOLATION,
+        max_pack_size=3, allow_open_field_mobs=_PREFERRED_HUNT_MOBS if has_open_field_kit(state) else (),
+    )
+
+
+def hunt_encounter_seen(terrain, state, status, scan, requested):
+    """A species-only or truncated sighting cannot prove that a target is isolated."""
+    if gate_reason(state, status):
+        return False
+    if math.dist(scan.origin, status["pos"]) + _HUNT_ISOLATION >= scan.radius:
+        return False
+    options = _hunt_scene_options(state, requested, _allowed_vanilla_hostiles())
+    eligible = options["predicate"]
+    # Only consider targets whose 8-block pack neighborhood was wholly observed.
+    options["predicate"] = lambda entity: (
+        eligible(entity) and math.dist(scan.origin, entity["pos"]) + 8 < scan.radius
+    )
+    scene, _ = find_encounter(terrain, state, status, scan.rows, **options)
+    return scene is not None
 
 
 def _ready_ranged_plan(state):
@@ -208,19 +235,12 @@ class HuntMob(Skill):
         requested = bare(self.args["target"])
         if requested != "any" and requested not in allowed:
             raise Replan(f"{requested} 不属于 1.21.11 击杀判据")
-        candidates = allowed - {"creeper"} if requested == "any" else {requested}
-
-        def eligible(entity):
-            return _hostile(entity) and bare(entity.get("name")) in candidates
-
-        open_mobs = _PREFERRED_HUNT_MOBS if has_open_field_kit(state) else ()
+        options = _hunt_scene_options(state, requested, allowed)
         try:
             scene = select_encounter(
-                ex, state, eligible, description="有掩体退路的落单目标敌对生物",
-                missing=f"safe_hostile:{requested}", max_distance=10,
-                night_source=requested != "parched", rank_key=_hunt_rank,
-                target_isolation_radius=6.0, max_pack_size=3, allow_open_field_mobs=open_mobs,
-                check_start_support=True)
+                ex, state, description="有掩体退路的落单目标敌对生物",
+                missing=f"safe_hostile:{requested}", wake_on="entity_seen", check_start_support=True, **options,
+            )
         except UnsupportedCombatStart as exc:
             card_hit("C-206", "猎怪开战前确认站位无安全承重，挂起")
             raise HuntStanceBlocked(exc) from exc

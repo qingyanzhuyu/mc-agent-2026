@@ -32,6 +32,23 @@ def _cast_clear(ex, stand, pos):
     return ray_clear_to_point(ex, eye_pos(stand), _above(_center(pos), 0.95), target_cell=pos)
 
 
+def _cast_stand(ex, status, pos):
+    if _open_water_surface(ex, pos):
+        return _stand_for(
+            ex, status, block_center(pos), reach=_CAST_REACH,
+            clear=lambda point: _cast_clear(ex, {"pos": point, "sneaking": status.get("sneaking")}, pos),
+        )
+    return None
+
+
+def cast_water_seen(terrain, status, after):
+    if not _on_ground(status):
+        return False
+    return any(_cast_stand(terrain, status, pos) is not None for pos in terrain.cache.observed_positions(
+        ("water",), dimension=terrain.dimension, origin=status["pos"], radius=_WATER_RADIUS, after=after,
+    ))
+
+
 def _cast_site(ex, state):
     scan = scan_blocks(ex, state, "water", radius=_WATER_RADIUS, limit=10)
     if scan.get("ready") is False:
@@ -41,19 +58,10 @@ def _cast_site(ex, state):
     _require_ready(status)
     for row in candidates:
         pos = tuple(row["pos"])
-        if not _open_water_surface(ex, pos):
-            continue
-        stand = _stand_for(
-            ex,
-            status,
-            block_center(pos),
-            reach=_CAST_REACH,
-            clear=lambda candidate: _cast_clear(ex, {"pos": candidate, "sneaking": status.get("sneaking")}, pos),
-        )
-        if stand is not None:
+        if (stand := _cast_stand(ex, status, pos)) is not None:
             return pos, stand, status
     raise _site_missing("未观察到有安全岸位且水面上方无遮挡的钓点",
-                        "reachable_open_water", _WATER_RADIUS, 10)
+                        "reachable_open_water", _WATER_RADIUS, 10, wake="site_seen")
 
 
 def _caught_fish(receipt):

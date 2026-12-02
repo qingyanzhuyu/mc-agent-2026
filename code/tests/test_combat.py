@@ -423,12 +423,12 @@ class HuntMobTests(CombatTestCase):
         world = CombatWorld({"stone_sword": 1}, entities=[
             mob("cow"), mob("spider", identifier=92, category="animal"),
         ])
-        self.assert_env(world, HuntMob(), "safe_hostile:any")
+        self.assert_env(world, HuntMob(), "safe_hostile:any", "entity_seen")
 
     def test_no_default_creeper_and_daytime_parched_eligible(self):
         world = CombatWorld({"stone_sword": 1}, entities=[mob("creeper")], held="stone_sword")
         world.st["is_day"] = True
-        self.assert_env(world, HuntMob(), "safe_hostile:any", "night")
+        self.assert_env(world, HuntMob(), "safe_hostile:any", "entity_seen")
         world.entities = [mob("parched")]
         world.attack_result(progress=(KILL_MOB,))
         ex, _, _ = self.run_skill(world, HuntMob(target="parched"))

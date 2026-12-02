@@ -447,6 +447,8 @@ class MainLoop:
         path_streak: int = 0, ordinary_cooldown: bool = True, session_interrupted: bool = False,
     ) -> float:
         """Preserve ordinary cooldowns and return the delay before the next dispatch."""
+        if outcome != "env_blocked" and not session_interrupted and isinstance(self.planner, CampaignPlanner):
+            self.planner.rules.clear_observation_streak(skill.attempted_scope)
         cooldown_s = None
         if outcome != "completed" and ordinary_cooldown:
             cap = self.config.failure_cooldown_cap_s
@@ -687,8 +689,13 @@ class MainLoop:
         get_entities = getattr(self.client, "get_entities", None)
         if callable(get_entities):
             resp = None
+            extra_types = self.planner.rules.roadside_opportunity_types() if isinstance(self.planner, CampaignPlanner) else ()
+            types = tuple(dict.fromkeys((*_ROADSIDE_OPPORTUNITY_ENTITIES, *extra_types))) if extra_types else _ROADSIDE_OPPORTUNITY_ENTITIES
+            if extra_types:
+                scope = self.state.world_scope()
+                observed_at = time.monotonic()
             try:
-                resp = get_entities(radius=radius, types=list(_ROADSIDE_OPPORTUNITY_ENTITIES))
+                resp = get_entities(radius=radius, types=list(types))
             except ApiError as e:
                 if e.kind == FATAL:
                     raise
@@ -702,6 +709,8 @@ class MainLoop:
                 )
                 entities = payload.get("entities")
                 if isinstance(entities, list):
+                    if extra_types and payload.get("ready") is not False:
+                        self.state.record_entity_observation(scope, observed_at, cur_pos, radius, types, entities)
                     for ent in entities:
                         if not isinstance(ent, dict):
                             continue
