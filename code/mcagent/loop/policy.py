@@ -22,6 +22,7 @@ from ..skills import base as skill_base
 from ..skills import camp_plan as _camp_plan
 from ..skills.combat import HuntMob, HuntStanceBlocked
 from ..skills.combat_scene import gate_reason as combat_gate_reason, has_new_ground_support
+from ..skills.field import SOLID_SURFACE_STANCE
 from ..skills.furnace_lease import best_fuel_for
 from ..skills.iron import SmeltIron, has_active_iron_lease, has_ready_iron_lease
 from ..skills.items import AIR, PICKAXE_ORDER, PLACEABLE_BLOCKS, bare, best_axe, best_pickaxe
@@ -129,6 +130,7 @@ _STANCE_ENV_PREDICATES = frozenset({
     "safe_scout_route", "reachable_log_route", "safe_placement_site:crafting_table",
     "shelter_pick_durability", "covered_mining_face", "covered_station:crafting_table",
     "covered_station:furnace", "station_ready:furnace",
+    SOLID_SURFACE_STANCE,
     _camp_plan.CAMP_CHEST_ACCESS,
 })
 _ENV_WAKE_ITEMS = {
@@ -415,7 +417,7 @@ def _local_environment_observation(error: EnvBlocked, state: State, status: dict
     wake_on = error.wake_on
     if wake_on == "inventory_changed":
         return None if state.inventory_dirty else _inv_fingerprint(state.inventory)
-    if wake_on in ("wheat_seed_search_ready", "shelter_hard_face", "combat_stance_changed"):
+    if wake_on in ("wheat_seed_search_ready", "shelter_hard_face"):
         return None  # Each of these owns its own wake evidence.
     if wake_on == "survey_spiral_ready":
         return status.get("dimension") or "overworld"
@@ -587,6 +589,9 @@ class _EnvironmentBlock:
                 return failure
             if tuple(map(math.floor, pos)) != error.cell:
                 card_hit("C-206", "同维度落地换格，恢复猎怪候选")
+                return None
+            if not state.inventory_dirty and previous is not None and _inv_fingerprint(state.inventory) != previous[2]:
+                card_hit("C-289", "背包变化后恢复猎怪候选，重新复核站位")
                 return None
             if has_new_ground_support(state, status, after=error.observed_at):
                 card_hit("C-206", "同格取得新的安全承重证据，恢复猎怪候选")
@@ -2451,7 +2456,7 @@ class RulePlanner:
                 targets = self.target_goal or tuple(g.id for g in self.active_goals)
                 for gid, block in self.blocked_targets(state, targets, refresh=False).items():
                     if block.wake_on in ("chunk_moved", "cell_or_inventory_changed", "pit_exit_or_inventory_changed",
-                                         "wheat_seed_search_ready", "combat_stance_changed"):
+                                         "wheat_seed_search_ready"):
                         env_goal_id = gid
                         explore_reason = f"目标 {gid} 因环境挂起（{block.missing_predicate}）"
                         break

@@ -19,7 +19,7 @@ from .combat_scene import (
     select_encounter, stop_activity, UnsupportedCombatStart,
 )
 from .encounter import combat_melee, dump_water_crowd_control, pillar_up, shoot_projectile
-from .field import _cell, _position, collect_drops, equip_item, scan_blocks
+from .field import SOLID_SURFACE_STANCE, _cell, _position, collect_drops, equip_item, scan_blocks
 from .items import bare, total_placeable
 from .observations import refresh_inventory as _fresh_inventory
 from .registry import register
@@ -183,9 +183,9 @@ class HuntStanceBlocked(EnvBlocked):
         self.cell = error.cell
         self.observed_at = error.observed_at
         super().__init__(
-            str(error), missing_predicate="safe_hunt_stance",
+            str(error), missing_predicate=SOLID_SURFACE_STANCE,
             searched_volume=f"{self.dimension} 脚格 {self.cell} 的碰撞箱承重面",
-            wake_on="combat_stance_changed",
+            wake_on="cell_or_inventory_changed",
         )
 
 

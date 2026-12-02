@@ -6,13 +6,15 @@ from dataclasses import dataclass, field
 from itertools import combinations
 from time import monotonic
 
+from ..cardhit import card_hit
 from ..runtime import EnvBlocked, Replan
 from .base import Param, Skill, failure, rec
 from .batch_dig import FAST_DIG_REACH
 from .camp_plan import state_dim
 from .field import (
-    LocalMoveMiss, _drop_name, _grounded, _standable_cell, clear_placement_cover, is_placement_space, move_local,
-    place_block, scan_blocks, scan_entities, settle_local_status,
+    SOLID_SURFACE_STANCE, LocalMoveMiss, _drop_name, _ground_support, _grounded, _same_support_stance,
+    _standable_cell, clear_placement_cover, is_placement_space, move_local, place_block, scan_blocks,
+    scan_entities, settle_local_status,
 )
 from .interaction import use_item_on
 from .items import AIR, bare
@@ -561,6 +563,17 @@ class PlantSeed(Skill):
                              searched_volume="当前站位的矿道记录和地表证据",
                              wake_on="pit_exit_or_inventory_changed")
         _fresh_inventory(ex, state)
+        status = state.snapshot()
+        if _on_ground(status) and _ground_support(ex, status, force=True) is False:
+            current = state.refresh_status(ex.client, max_age_s=0)
+            if (not _on_ground(current) or _seed_scope(state, status) != _seed_scope(state, current)
+                    or status.get("dimension") != current.get("dimension")
+                    or not _same_support_stance(status["pos"], current.get("pos"))):
+                raise Replan("采种前未确认安全落地和脚下支撑，停止采种")
+            card_hit("C-289", "播种起点已落地但无安全承重，挂起播种")
+            raise EnvBlocked("采种前未确认安全落地和脚下支撑，停止采种",
+                             missing_predicate=SOLID_SURFACE_STANCE, searched_volume="当前脚格的碰撞箱承重面",
+                             wake_on="cell_or_inventory_changed")
         seed = _find_seed(state)
         if seed is None:
             if state.count("pumpkin") or (yield from _harvest_pumpkin(ex, state)):

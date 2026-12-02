@@ -2,8 +2,9 @@ import unittest
 from unittest.mock import patch
 
 from mcagent.client import ApiError
-from mcagent.loop.policy import RulePlanner
+from mcagent.loop.policy import CampaignPlanner, RulePlanner
 from mcagent.runtime import EnvBlocked, Replan
+from mcagent.skills import base as skill_base
 from mcagent.skills.scripted_world import ScriptedWorld
 from mcagent.skills.survival_farm import PlantSeed, _gather_wheat
 from mcagent.skills.testing import drive
@@ -57,6 +58,40 @@ def no_path():
 class SeedHarvestTests(unittest.TestCase):
     def setUp(self):
         self.clock = self.enterContext(patch("mcagent.skills.survival_farm.monotonic", return_value=100))
+
+    def test_plant_suspends_on_leaves_until_cell_or_inventory_changes(self):
+        self.enterContext(patch.dict(skill_base._COOLDOWN, clear=True))
+        for carried_seed in (False, True):
+            with self.subTest(carried_seed=carried_seed):
+                world = Meadow({})
+                world.blocks[(0, 63, 0)] = "oak_leaves"
+                if carried_seed:
+                    world.items["wheat_seeds"] = 1
+                world.queue("advancements", {"ready": True, "advancements": []})
+                ex, state = world.session()
+                planner = CampaignPlanner(mode="focus", focus_skill=PlantSeed.name,
+                                          registry={PlantSeed.name: PlantSeed})
+                skill = planner.select(state, []).skill
+                self.assertIsInstance(skill, PlantSeed)
+                with self.assertRaises(EnvBlocked) as raised:
+                    drive(skill, ex, state)
+                self.assertEqual(raised.exception.missing_predicate, "solid_surface_stance")
+                self.assertEqual(raised.exception.wake_on, "cell_or_inventory_changed")
+                planner.record_environment_block(skill, raised.exception, state)
+
+                for x in (0.6, 0.4, 0.5):
+                    world.st["pos"][0] = x
+                    state.set_status(world.status())
+                    self.assertIsNone(planner.select(state, []).skill)
+                self.assertEqual(ex.acts, [])
+                if carried_seed:
+                    world.st["pos"][0] = 1.5  # 干地，仍在同一区块。
+                    state.set_status(world.status())
+                else:
+                    world.items["wheat_seeds"] = 1
+                    state.set_inventory(world.inventory())
+                self.assertIsInstance(planner.select(state, []).skill, PlantSeed)
+                world.assert_exhausted()
 
     def stall_meadow(self):
         world = Meadow(dict.fromkeys(_PATCHES, "short_grass"))

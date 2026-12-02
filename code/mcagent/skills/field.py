@@ -24,6 +24,7 @@ _KNOWN_SUPPORT = set(PLACEABLE_BLOCKS) | {
     "bricks", "glass", "nether_bricks", "crimson_planks", "warped_planks",
 }
 _SLOTS = {"hand", "off-hand", "head", "torso", "legs", "feet"}
+SOLID_SURFACE_STANCE = "solid_surface_stance"
 
 
 def _bounded(value, lo, hi, label):
@@ -209,6 +210,14 @@ def _support_cells(pos):
     )))
     for cx, cz in columns:
         yield cx, support_y, cz
+
+
+def _same_support_stance(before, after):
+    """A fresh pose can reuse a negative support observation only over the same footprint."""
+    return before == after or (
+        after is not None and _cell(before) == _cell(after)
+        and tuple(_support_cells(before)) == tuple(_support_cells(after))
+    )
 
 
 class LocalMoveMiss(Replan):

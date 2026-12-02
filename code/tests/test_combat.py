@@ -328,7 +328,7 @@ class HuntMobTests(CombatTestCase):
     def test_rule_hunts_once_on_canopy_then_yields_and_rediscovers_from_dry_ground(self):
         world = CombatWorld({"stone_sword": 1, "oak_planks": 2}, entities=[mob("spider")], held="stone_sword")
         world.st["pos"] = [0.1, 64, 0.5]
-        world.blocks.update({(0, 63, 0): "air", (-1, 63, 0): "birch_leaves"})
+        world.blocks.update({(0, 63, 0): "air", (-1, 63, 0): "oak_leaves"})
         ex, state = world.session()
         loot = GoalSpec("loot", "掉落物", "T1", 30, HuntMob.name,
                         skill_args=(("target", "spider"), ("drop", "string")),
@@ -338,7 +338,16 @@ class HuntMobTests(CombatTestCase):
         now = [0.0]
         planner = self.hunt_planner(other_goals=(loot, sticks), clock=lambda: now[0])
 
-        blocked = self.run_blocked_hunt(planner, ex, state)
+        get_block = world.get_block
+
+        def drift(pos):
+            world.st["pos"][0] = 0.2  # 同脚格且碰撞箱仍只覆盖原来的两列。
+            return get_block(pos)
+
+        with patch.object(world, "get_block", side_effect=drift):
+            blocked = self.run_blocked_hunt(planner, ex, state)
+        self.assertEqual(blocked.missing_predicate, "solid_surface_stance")
+        self.assertEqual(blocked.wake_on, "cell_or_inventory_changed")
         self.assertIn("(0, 64, 0)", blocked.searched_volume)
         for elapsed in (0.5, 8.1, 150.0):
             now[0] = elapsed
@@ -369,6 +378,33 @@ class HuntMobTests(CombatTestCase):
         drive(decision.skill, ex, state)
         self.assertEqual(ex.acts, ["craft", "attack"])
         world.assert_exhausted()
+
+    def test_inventory_change_wakes_suspended_hunt(self):
+        world = CombatWorld({"stone_sword": 1}, held="stone_sword")
+        world.blocks[(0, 63, 0)] = "oak_leaves"
+        ex, state = world.session()
+        planner = self.hunt_planner()
+        self.run_blocked_hunt(planner, ex, state)
+        self.assertIsNone(planner.select(state, []).skill)
+        world.items["shield"] = 1
+        state.set_inventory(world.inventory())
+        self.assertIsInstance(planner.select(state, []).skill, HuntMob)
+
+    def test_drift_onto_an_unchecked_support_column_does_not_suspend_hunt(self):
+        world = CombatWorld({"stone_sword": 1}, held="stone_sword")
+        world.blocks[(0, 63, 0)] = "oak_leaves"
+        ex, state = world.session()
+        get_block = world.get_block
+
+        def drift(pos):
+            world.st["pos"][0] = 0.8  # 同脚格，但碰撞箱现在也覆盖隔壁的石头。
+            return get_block(pos)
+
+        with (patch.object(world, "get_block", side_effect=drift),
+              self.assertRaisesRegex(Replan, "无法复核当前脚下支撑") as caught):
+            drive(HuntMob(), ex, state)
+        self.assertNotIsInstance(caught.exception, EnvBlocked)
+        self.assertEqual(ex.acts, [])
 
     def test_new_solid_support_at_same_stance_wakes_without_treating_leaves_as_ground(self):
         world = CombatWorld({"stone_sword": 1}, entities=[mob("spider")], held="stone_sword")

@@ -6,14 +6,15 @@ import time
 from collections.abc import Collection
 from dataclasses import dataclass
 
+from ..cardhit import card_hit
 from ..client import ApiError
 from ..runtime import EnvBlocked, Replan, has_equipped_armor
 from .base import failure, rec
 from .combat_materials import carried_sword
 from .encounter import _line_cells, _retreat_clear, verify_shot_lane
 from .field import (
-    _cell, _ground_support, _grounded, _is_safe_support, _position, _safe_support, _standable_cell,
-    _support_cells, move_local, scan_entities,
+    _cell, _ground_support, _grounded, _is_safe_support, _position, _safe_support, _same_support_stance,
+    _standable_cell, _support_cells, move_local, scan_entities,
 )
 from .items import bare
 from .observations import completed_advancements as completed
@@ -90,7 +91,10 @@ def _safe_status(ex, state, previous=None, *, stay=False, allow_minor_hurt=False
             observed_at = time.monotonic()
             echoed = state.refresh_status(ex.client, max_age_s=0)
             if (not gate_reason(state, echoed) and echoed["dimension"] == status["dimension"]
-                    and echoed["health"] >= status["health"] and echoed.get("pos") == status["pos"]):
+                    and echoed["health"] >= status["health"]
+                    and _same_support_stance(status["pos"], echoed.get("pos"))):
+                if echoed["pos"] != status["pos"]:
+                    card_hit("C-289", "猎怪开战前同格漂移但承重列未变，仍挂起")
                 raise UnsupportedCombatStart(status, observed_at)
         if support is not True:
             raise Replan("无法复核当前脚下支撑")
