@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from itertools import islice
 from time import monotonic
 from typing import TYPE_CHECKING, Any, Optional
@@ -31,7 +31,7 @@ from .field import (
     scan_entities, settle_local_status,
 )
 from .items import AIR, NAV_FAIL_CODES, PICKAXE_ORDER, STONE_OR_BETTER_PICKS, bare, is_safe_solid_floor
-from .mine_return import is_underground_in_mine, return_to_surface_from_mine
+from .mine_return import is_in_known_mine, is_underground_in_mine, return_to_surface_from_mine
 from .nav import overlaps_player_aabb
 from .observations import refresh_inventory
 from .recipes import _table_position, craft_recipe
@@ -536,6 +536,36 @@ class ManageCampChest(Skill):
             return ""
         return "当前既无营地箱与造箱木材，也无可执行的受控捡尸记录"
 
+    @staticmethod
+    def _can_setup(state: "State", dim: str, camp: Mapping) -> bool:
+        if not _has_chest_or_materials(state):
+            return False
+        chests = camp.get("chests") or {}
+        if camp.get("chest") or chests:
+            if camp.get("shelter_tier", 0) < 1 or ("vault" in chests and "bulk" in chests):
+                card_hit("C-331", "现有营地箱无需扩建，禁用 setup")
+                return False
+        elif dim == "overworld":
+            try:
+                pos = feet_pos(_state_snap(state))
+            except Replan:
+                return False
+            if is_in_known_mine(state, pos):
+                card_hit("C-331", "已知矿道内无营地箱，禁止 setup 建主营地箱")
+                return False
+        return True
+
+    @classmethod
+    def menu_entry(cls, state: "State") -> tuple[str, dict[str, Param]]:
+        reason = cls.blocked(state)
+        if reason:
+            return reason, cls.params
+        dim = _state_dim(state)
+        if cls._can_setup(state, dim, memo_for(state).get_camp(dimension=dim) or {}):
+            return "", cls.params
+        mode = cls.params["mode"]
+        return "", {"mode": replace(mode, choices=tuple(choice for choice in mode.choices if choice != "setup"))}
+
     def can_start(self, state: "State") -> bool:
         if self.args["mode"] == "withdraw":
             return bool(withdraw_targets(state))
@@ -543,7 +573,7 @@ class ManageCampChest(Skill):
             return False
         mode, dim, memo = self.args["mode"], _state_dim(state), memo_for(state)
         if mode == "setup":
-            return _has_chest_or_materials(state)
+            return self._can_setup(state, dim, memo.get_camp(dimension=dim) or {})
         camp = memo.get_camp(dimension=dim)
         has_chest = (isinstance(camp, Mapping) and bool(camp.get("chest") or camp.get("chests"))) or memo.has_station("chest", dimension=dim)
         if mode == "deposit":

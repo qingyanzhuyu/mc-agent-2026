@@ -145,15 +145,18 @@ def choose(llm: "LLMClient", state_summary: str, state: "State", *, recent_failu
            thinking: bool = False, total_timeout: Optional[float] = None,
            usage_out: Optional[dict[str, int]] = None,
            rejected_cooldowns: Optional[list[Optional[str]]] = None,
+           menu_text: Optional[str] = None,
            ) -> tuple[Optional[Skill], list[str], int]:
     """让模型从菜单里选一个技能。返回 (技能实例或 None, 最后一次的错误列表, 实际调用次数)。
 
-    `state_summary` 与 `recent_failures` 由主循环准备（一屏以内）；菜单在这里现算。
+    `state_summary` 与 `recent_failures` 由主循环准备；未传入 `menu_text` 时菜单在这里现算。
     返回 None 时由调用方走规则兜底，不重试、不等待。
     若传入 `usage_out`，会把本次决策（含多次重问）消耗的 token 累加写入其中。
     `rejected_cooldowns` 只记录经技能校验器拒绝的回复，每次拒绝写入实际冷却键或 None。
     """
-    user = f"当前状态：\n{state_summary}\n\n{menu(state, registry, min_verified)}\n"
+    if menu_text is None:
+        menu_text = menu(state, registry, min_verified)
+    user = f"当前状态：\n{state_summary}\n\n{menu_text}\n"
     if recent_failures:
         user += f"\n最近失败：\n{recent_failures}\n"
 

@@ -284,6 +284,8 @@ def dispatch_async_skill_fallback(
     orch.scheduler.config = state.config
     with state._lock:
         state_snap = clone_state_for_worker(state)
+        # The worker State has no world memo; capture memo-dependent mode choices here.
+        menu_text = skill_choice.menu(state, ready_registry, p.min_verified)
         recovery_context = retry.observe(p, state)
     cooling_goals = skill_choice.cooling_menu_goals(state_snap, ready_registry, p.min_verified)
     summary = build_state_summary(state_snap, goal_hint=p.rules.current_goal_hint(state_snap))
@@ -304,6 +306,7 @@ def dispatch_async_skill_fallback(
                 registry=ready_registry, min_verified=p.min_verified,
                 attempts=1, thinking=False, total_timeout=timeout_budget, usage_out=usage,
                 rejected_cooldowns=rejected_cooldowns,
+                menu_text=menu_text,
             )
         except LLMError as exc:
             errors = [f"LLMError: {exc}"]

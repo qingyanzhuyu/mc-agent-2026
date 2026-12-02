@@ -12,6 +12,7 @@ from unittest.mock import patch
 from mcagent.client import ApiError
 from mcagent.loop.engine import LoopConfig, MainLoop
 from mcagent.loop.policy import CampaignPlanner, RulePlanner
+from mcagent.planner.llm import LLMClient
 from mcagent.runtime import EnvBlocked, Replan, State
 from mcagent.skills import REGISTRY, contract_errors, load_all, make
 from mcagent.skills.base import FORBIDDEN_PARAMS, PARAM_TYPES, _COOLDOWN, failure
@@ -779,6 +780,63 @@ class ManageCampChestSkillTests(unittest.TestCase):
         self.assertFalse(rec_skill.can_start(empty_state))
         memo_for(empty_state).record_death([10, 64, 0], cause="zombie", lost_items={"iron_pickaxe": 1})
         self.assertTrue(rec_skill.can_start(empty_state))
+
+    def test_setup_waits_until_back_at_known_mine_entrance(self):
+        state = _make_state(pos=(26.5, 38, 0.5), items={"chest": 1})
+        memo_for(state).set_mine_shaft([0, 64, 0], lowest_pos=[26, 38, 0])
+        setup = ManageCampChest(mode="setup")
+
+        self.assertFalse(setup.can_start(state))
+        self.assertNotIn("setup", ManageCampChest.menu_entry(state)[1]["mode"].choices)
+
+        state.set_status({**state.st, "pos": [0.5, 64.0, 0.5]})
+        self.assertTrue(setup.can_start(state))
+        self.assertIn("setup", ManageCampChest.menu_entry(state)[1]["mode"].choices)
+
+    def test_setup_only_available_for_missing_storage_at_an_existing_camp(self):
+        state = _make_state(items={"chest": 1})
+        memo = memo_for(state)
+        memo.set_camp([1, 64, 0], chests={"kit": [1, 64, 0]}, shelter_tier=0)
+        setup = ManageCampChest(mode="setup")
+
+        self.assertFalse(setup.can_start(state))
+        mode_choices = ManageCampChest.menu_entry(state)[1]["mode"].choices
+        self.assertNotIn("setup", mode_choices)
+        self.assertIn("deposit", mode_choices)
+
+        memo.set_camp([1, 64, 0], chests={"vault": [3, 64, 0]}, shelter_tier=1)
+        self.assertTrue(setup.can_start(state))
+        self.assertIn("setup", ManageCampChest.menu_entry(state)[1]["mode"].choices)
+
+        memo.set_camp([1, 64, 0], chests={"bulk": [5, 64, 0]})
+        self.assertFalse(setup.can_start(state))
+        self.assertNotIn("setup", ManageCampChest.menu_entry(state)[1]["mode"].choices)
+
+    def test_async_fallback_menu_hides_setup_using_camp_memo(self):
+        state = _make_state(items={"chest": 1})
+        memo_for(state).set_camp([1, 64, 0], chests={"kit": [1, 64, 0]}, shelter_tier=0)
+        prompts = []
+
+        def poster(url, headers, data, timeout, proxy):
+            prompts.append(json.loads(data)["messages"][-1]["content"])
+            # A stale model suggestion must still be rejected at dispatch.
+            choice = {"skill": "manage_camp_chest", "args": {"mode": "setup"}}
+            return 200, json.dumps({"choices": [{"message": {"content": json.dumps(choice)}}]})
+
+        planner = CampaignPlanner(
+            strategy="llm", llm=LLMClient(key="k", fast_proxy="", poster=poster, log=None),
+            ledger=(), registry={ManageCampChest.name: ManageCampChest},
+        )
+        self.assertIsNone(planner.select(state, []).skill)
+        assert planner.scheduler is not None
+        worker = planner.scheduler._worker
+        assert worker is not None
+        worker.join(timeout=3.0)
+        self.assertFalse(worker.is_alive())
+        (prompt,) = prompts
+        entry = next(line for line in prompt.splitlines() if line.startswith("- manage_camp_chest("))
+        self.assertNotIn("setup", entry)
+        self.assertIsNone(planner.select(state, []).skill)
 
     def test_setup_with_nearby_table_and_without_table(self):
         # 场景 A：已有附近工作台，从原木合木板再合箱子并放置（不重复放工作台）
