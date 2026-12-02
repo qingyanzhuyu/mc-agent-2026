@@ -300,35 +300,107 @@ class TestEncounterHardModeTactics(unittest.TestCase):
         self.assertEqual(steps[1]["error_code"], "unsupported_api")
         world.assert_exhausted()
 
-    def test_pillar_up_places_3_blocks_with_jump_posture_and_clears_on_abort(self):
-        world = HardCombatWorld({"cobblestone": 5}, pos=(0.5, 64.0, 0.5))
+    @staticmethod
+    def _place_pillar_block(w, item, pos, **_):
+        w.items[item] -= 1
+        w.blocks[tuple(pos)] = item
+        w.st.update(pos=[0.5, float(pos[1] + 1), 0.5], sneaking=True)
+        return {"placed": item, "pos": list(pos)}
 
-        def place_jump(w, item, pos, **_):
-            w.items[item] -= 1
-            w.blocks[tuple(pos)] = item
-            w.st["pos"] = [0.5, float(pos[1] + 1), 0.5]
-            return {"placed": item, "pos": list(pos)}
-
-        world.queue("place", place_jump, place_jump, place_jump)
+    def test_pillar_up_restores_standing_after_placement_and_soft_abort(self):
+        world = HardCombatWorld({"cobblestone": 5})
+        world.st["blocking"] = True
+        world.queue("place", *([self._place_pillar_block] * 3))
         ex, state = world.session()
 
         ok, steps = _drive_ret(pillar_up(ex, state, height=3), ex)
         self.assertTrue(ok)
         self.assertEqual(ex.acts, ["place", "place", "place"])
         self.assertEqual(world.st["pos"][1], 67.0)
+        self.assertFalse(world.st["sneaking"])
+        self.assertTrue(world.st["blocking"])
         self.assertFalse(world.st.get("jumping"))
         posture_jumps = [args.get("jump") for op, args in world.calls if op == "posture"]
         self.assertEqual(posture_jumps, [True, False])
 
-        # 验证中断时同样清理 jump=False
-        world2 = HardCombatWorld({"cobblestone": 5}, pos=(0.5, 64.0, 0.5))
-        world2.queue("place", place_jump)
+        world2 = HardCombatWorld({"cobblestone": 1})
+        world2.queue("place", self._place_pillar_block)
         ex2, state2 = world2.session()
-        flow = pillar_up(ex2, state2, height=3)
+        flow = pillar_up(ex2, state2, height=1)
         next(flow)
         self.assertTrue(world2.st.get("jumping"))
+        self.assertTrue(world2.st["sneaking"])
         flow.close()
         self.assertFalse(world2.st.get("jumping"))
+        self.assertFalse(world2.st["sneaking"])
+
+    def test_pillar_up_restores_standing_after_place_failure(self):
+        world = HardCombatWorld({"cobblestone": 1})
+
+        def fail_place(w, **_):
+            w.st["sneaking"] = True
+            raise ApiError("place_failed", "placement rejected")
+
+        world.queue("place", fail_place)
+        ex, state = world.session()
+        ok, steps = _drive_ret(pillar_up(ex, state, height=1), ex)
+        self.assertFalse(ok)
+        self.assertEqual(steps[0]["error_code"], "place_failed")
+        self.assertFalse(world.st["sneaking"])
+        self.assertFalse(world.st["jumping"])
+
+    def test_pillar_up_restores_entry_sneak_without_clearing_callers_jump(self):
+        def place_releasing_sneak(w, **req):
+            result = self._place_pillar_block(w, **req)
+            w.st["sneaking"] = False
+            return result
+
+        for jumping in (False, True):
+            with self.subTest(jumping=jumping):
+                world = HardCombatWorld({"cobblestone": 1})
+                world.st.update(sneaking=True, jumping=jumping)
+                world.queue("place", place_releasing_sneak)
+                ex, state = world.session()
+                ok, _ = _drive_ret(pillar_up(ex, state, height=1), ex)
+                self.assertTrue(ok)
+                self.assertTrue(world.st["sneaking"])
+                self.assertIs(world.st["jumping"], jumping)
+
+    def test_pillar_up_does_not_send_cleanup_after_death_respawn_or_dimension_change(self):
+        for update in (
+            {"alive": False, "health": 0},
+            {"last_death": {"t": 1}},
+            {"dimension": "the_nether"},
+        ):
+            with self.subTest(status_update=update):
+                world = HardCombatWorld({"cobblestone": 1})
+                world.queue("place", self._place_pillar_block)
+                ex, state = world.session()
+                flow = pillar_up(ex, state, height=1)
+                next(flow)
+                # The last cached status is still from before the placement.
+                world.st.update(sneaking=False, jumping=False, **update)
+                flow.close()
+                self.assertEqual(
+                    [args.get("jump") for op, args in world.calls if op == "posture"],
+                    [True],
+                )
+
+    def test_pillar_up_cleans_up_if_enabling_jump_times_out_after_application(self):
+        world = HardCombatWorld({"cobblestone": 1})
+        timeout = ApiError("timeout", "posture response lost")
+
+        def apply_then_timeout(w, **_):
+            w.st.update(jumping=True, sneaking=True)
+            raise timeout
+
+        world.queue("posture", apply_then_timeout, GridWorld.posture)
+        ex, state = world.session()
+        with self.assertRaises(ApiError) as raised:
+            drive(pillar_up(ex, state, height=1), ex)
+        self.assertIs(raised.exception, timeout)
+        self.assertFalse(world.st["jumping"])
+        self.assertFalse(world.st["sneaking"])
 
 
 class TestHuntMobHardMode(unittest.TestCase):

@@ -4,6 +4,8 @@ from __future__ import annotations
 import math
 import time
 
+from mcagent.cardhit import card_hit
+
 from ..client import ApiError
 from ..runtime import EnvBlocked, Replan
 from .base import failure, rec
@@ -307,6 +309,9 @@ def pillar_up(ex, state, *, height: int = 3, item: str | None = None):
     """§4.3、§4.11：持续跳跃配合脚下垫块，原地垫起安全高柱以脱离近战围攻。"""
     _bounded(height, 1, 5, "高柱高度")
     st = state.refresh_status(ex.client, max_age_s=0)
+    scope = state.world_scope()
+    entry_sneak = bool(st.get("sneaking"))
+    owns_jump = not st.get("jumping")
     if not _grounded(ex, st):
         return False
     state.refresh_inventory(ex.client)
@@ -318,8 +323,9 @@ def pillar_up(ex, state, *, height: int = 3, item: str | None = None):
         name = bare(_observed_block(ex, (fx, fy + dy, fz)).get("name"))
         if name not in AIR:
             return False
-    ex.posture(jump=True)
     try:
+        if owns_jump:
+            ex.posture(jump=True)
         for step in range(height):
             placed_step = False
             for retry in range(2):
@@ -350,11 +356,18 @@ def pillar_up(ex, state, *, height: int = 3, item: str | None = None):
             if not placed_step:
                 break
     finally:
-        if state.st.get("alive") is not False:
-            try:
-                ex.posture(jump=False)
-            except (ApiError, Replan, AttributeError):
-                pass
+        try:
+            # §4.11：死亡或切维后的角色不沿用旧姿态；不能只看放块前的状态。
+            latest = state.refresh_status(ex.client, max_age_s=0)
+            if (latest.get("alive") is not False and latest.get("ready") is not False
+                    and state.world_scope() == scope):
+                sneak_changed = bool(latest.get("sneaking")) != entry_sneak
+                if owns_jump or sneak_changed:
+                    restored = ex.posture(sneak=entry_sneak, jump=False if owns_jump else None)
+                    if sneak_changed and restored.get("sneaking") is entry_sneak:
+                        card_hit("C-181", "垫高收尾恢复了期间改变的潜行姿态")
+        except (ApiError, Replan, AttributeError):
+            pass
     after = state.refresh_status(ex.client, max_age_s=0)
     pos_after = after.get("pos") or [0.0, start_y, 0.0]
     return float(pos_after[1]) >= start_y + min(2.0, float(height))
