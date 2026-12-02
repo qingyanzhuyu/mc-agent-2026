@@ -337,9 +337,12 @@ class EmptyCraftRecoveryTests(unittest.TestCase):
             with self.subTest(starter=starter):
                 world = CraftWorld(items={"oak_log": 1}, crafts=[({"gained": 0}, {})])
                 ex, state = world.session()
+                elapsed = 0.0
 
                 def sync_slots(delay):
-                    if delay >= 0.25:
+                    nonlocal elapsed
+                    elapsed += delay
+                    if elapsed >= 0.25:
                         world.items.update(oak_log=0, oak_planks=4)
 
                 self.sleep.side_effect = sync_slots

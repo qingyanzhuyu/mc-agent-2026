@@ -5,9 +5,12 @@ from unittest.mock import patch
 from mcagent.client import ApiError
 from mcagent.loop.starter_skills import CraftGear, _craft_with_space
 from mcagent.runtime import Replan
-from mcagent.skills.recipes import craft_recipe, craft_window_backoff_reason
+from mcagent.skills.camp_base import ManageCampChest
+from mcagent.skills.recipes import craft_once, craft_recipe, craft_window_backoff_reason
 from mcagent.skills.survival_farm import _craft_wooden_hoe
 from mcagent.skills.testing import drive
+from mcagent.skills.world_memo import memo_for
+from test_camp_chest_mixed_planks import camp_setup_fixture
 from test_t1_recipes import CraftWorld
 
 
@@ -105,6 +108,68 @@ class CraftWindowBackoffTests(TestCase):
                     drive(_craft_wooden_hoe(ex, state), ex)
                 self.assertEqual(ex.acts, ["craft"])
                 self.assertEqual(state.count("acacia_log"), 9)
+
+    def test_empty_table_receipt_rechecks_inventory_without_latching_either_window(self):
+        table = (2, 64, 0)
+        receipt = {"crafted": "chest", "gained": 0, "used_table": True, "inventory": {"oak_planks": 3}}
+        for arrival_poll in (2, 4, None):
+            with self.subTest(arrival_poll=arrival_poll):
+                world = CraftWorld(items={"oak_planks": 11}, tables=[table],
+                                   crafts=[(receipt, {"oak_planks": -8})])
+                ex, state = world.session()
+                inventory = world.inventory
+                polls = 0
+
+                def read_inventory():
+                    nonlocal polls
+                    polls += 1
+                    if polls == arrival_poll:
+                        world.items["chest"] = 1
+                    return inventory()
+
+                with patch.object(world, "inventory", side_effect=read_inventory):
+                    result = craft_once(ex, state, "chest", 0, {"oak_planks": 11}, table_pos=table)
+
+                if arrival_poll is None:
+                    self.assertEqual(result, receipt)
+                else:
+                    self.assertEqual(result, {**receipt, "gained": 1, "recovered": True})
+                self.assertEqual(polls, arrival_poll or 4)
+                self.assertEqual(ex.acts, ["craft"])
+                self.assertEqual(craft_window_backoff_reason(state, "stick"), "")
+                self.assertEqual(craft_window_backoff_reason(state, "chest"), "")
+
+    def test_camp_setup_places_chest_after_delayed_inventory_sync(self):
+        world, ex, state = camp_setup_fixture(birch_logs=1)
+        craft, inventory = world.craft, world.inventory
+        pending = 0
+
+        def delayed_craft(item, count=1, *, stop_on=None):
+            nonlocal pending
+            receipt = craft(item, count, stop_on=stop_on)
+            if item != "chest":
+                return receipt
+            pending = world.items.pop(item)
+            return {**receipt, "gained": 0}
+
+        def read_inventory(*args, **kwargs):
+            nonlocal pending
+            snapshot = inventory(*args, **kwargs)
+            if pending:
+                world.items["chest"] = pending  # Visible starting from the second read.
+                pending = 0
+            return snapshot
+
+        with (
+            patch.object(world, "craft", side_effect=delayed_craft),
+            patch.object(world, "inventory", side_effect=read_inventory),
+        ):
+            drive(ManageCampChest(mode="setup"), ex, state)
+
+        chest_pos = memo_for(state).get_camp()["chest"]
+        self.assertEqual(world.blocks[tuple(chest_pos)], "chest")
+        self.assertEqual([args["item"] for op, args in world.calls if op == "craft"],
+                         ["birch_planks", "chest"])
 
     def test_three_by_three_streak_resets_after_product_or_world_change(self):
         fail = (ApiError("window_timeout", _SLOT_TIMEOUT), {"cobblestone": -1})

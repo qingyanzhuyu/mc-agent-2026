@@ -40,7 +40,7 @@ from .mine_return import is_in_known_mine
 from .nav import overlaps_player_aabb
 from .observations import refresh_inventory
 from .reach_check import move_or_fallback
-from .recipes import _table_position, craft_recipe
+from .recipes import _table_position, craft_bag_counts, craft_once, craft_recipe
 from .registry import register
 from .sightline import Cell, Point3, block_cell, can_reach_block, eye_to_block_dist, feet_pos, point3
 from .windows import is_storage_window, put_window_item, take_container_item, window_amount, window_view
@@ -214,7 +214,7 @@ def _ensure_chest_item(ex: "Executor", state: "State", dim: str, *, local_only: 
             wake_on="inventory_changed",
         )
     try:
-        yield from _table_position(ex, state, local_only=local_only)
+        table_pos = yield from _table_position(ex, state, local_only=local_only)
     except EnvBlocked as exc:
         state.refresh_inventory(ex.client)
         if state.count("crafting_table") < 1:
@@ -234,9 +234,10 @@ def _ensure_chest_item(ex: "Executor", state: "State", dim: str, *, local_only: 
     # 制台可能消耗原本够做箱子的木板；按制台、放置后的背包重新选。
     state.refresh_inventory(ex.client)
     yield from _craft_planks_until(ex, state, 8)
+    bag_before = craft_bag_counts(state, state.refresh_inventory(ex.client))
     before = state.count("chest")
     try:
-        receipt = ex.craft("chest", 1)
+        receipt = craft_once(ex, state, "chest", before, bag_before, table_pos=table_pos)
     except Replan as exc:
         if failure(exc)[0] != "missing_ingredients":
             raise

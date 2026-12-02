@@ -105,7 +105,7 @@ _TABLE_LIMIT = 5
 _TABLE_REACH = STATION_EYE_REACH
 _MAX_BATCHES = 64
 CRAFT_EMPTY_RETRIES = 2
-_CRAFT_EMPTY_BACKOFF_S = 0.30
+_CRAFT_EMPTY_POLL_DELAYS_S = (0.05, 0.1, 0.15)
 _CRAFT_WINDOW_BACKOFF_S = (30.0, 120.0, 300.0)
 
 
@@ -405,7 +405,7 @@ def craft_once(
     ex: Executor, state: State, item: str, before: int, bag_before: dict[str, int], *,
     table_pos: Sequence[int] | None = None,
 ) -> dict:
-    """统一提交合成；超时或 2×2 空回执先核对背包，再决定是否退避。"""
+    """统一提交合成；超时或空回执先核对背包，再决定是否退避。"""
     check_craft_window_backoff(state, item)
     scope = state.world_scope()
     window = _craft_window(item)
@@ -453,14 +453,16 @@ def craft_once(
         return receipt
     if type(receipt.get("gained")) is int and receipt["gained"] > 0:
         confirm_craft_window(state, item, scope)
-    elif inventory_window and is_empty_craft_receipt(receipt):
-        gained, spent = _poll_craft_inventory(ex, state, item, before, bag_before, scope, (_CRAFT_EMPTY_BACKOFF_S,))
+    elif is_empty_craft_receipt(receipt):
+        gained, spent = _poll_craft_inventory(ex, state, item, before, bag_before, scope, _CRAFT_EMPTY_POLL_DELAYS_S)
         if state.world_scope() != scope or state.connection_epoch != connection_epoch:
             raise Replan("核对空合成时切换了世界或会话，停止补发")
         if gained > 0:
             confirm_craft_window(state, item, scope)
-            return {**receipt, "gained": gained, "recovered": True}
-        if spent:
+            if not inventory_window:
+                card_hit("C-439", f"3×3 合成 {item} 空回执后确认成品入包")
+            return {**receipt, "crafted": item, "gained": gained, "recovered": True}
+        if inventory_window and spent:
             entry = _record_window_failure(state, window, debit_chunk=chunk)
             raise CraftWindowFault(f"合成 {item} 后 gained=0 且背包材料减少，{entry.debit_recovery()}")
     return receipt
@@ -505,11 +507,9 @@ def recheck_empty_craft(
     ex: Executor, state: State, item: str, before: int, bag_before: dict[str, int], *,
     scope: tuple[str, int, int], table: list[int] | None,
 ) -> tuple[dict, int, bool]:
-    """补发前再验站位和库存；2×2 在 craft_once 已等待过迟到产物。"""
+    """craft_once 已等过迟到产物，补发前再验站位和库存。"""
     window = _craft_window(item)
     connection_epoch = state.connection_epoch
-    if window != "2×2":
-        time.sleep(_CRAFT_EMPTY_BACKOFF_S)
     status = state.refresh_status(ex.client, max_age_s=0)
     state.invalidate_inventory()
     inventory = state.refresh_inventory(ex.client)
