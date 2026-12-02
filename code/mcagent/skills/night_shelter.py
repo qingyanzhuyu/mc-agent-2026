@@ -992,6 +992,13 @@ def _probe_shelter(
             not is_clear_space(blk := snap.get((fx, fy - d, fz))) and _can_dig_cell(blk, has_pick=has_pick)[0]
             for d in (1, 2)
         ):
+            if fy <= 63 and any(
+                _block_name(blk := snap.get((fx + dx, fy + dy, fz + dz)))
+                in ("water", "flowing_water", "bubble_column") or _is_waterlogged(blk)
+                for dx, dz in _CARDINAL_DIRS for dy in (0, -1)
+            ):
+                card_hit("C-379", "低位站点侧邻有水，禁用竖挖避难方案")
+                return None
             # 逐方向补查出口，首个通过即停。
             for dx, dz in _CARDINAL_DIRS:
                 if not _is_solid_non_fluid(snap.get((fx + dx, fy - 3, fz + dz))):

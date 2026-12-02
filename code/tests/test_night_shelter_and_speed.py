@@ -368,6 +368,28 @@ class NightShelterSkillTests(unittest.TestCase):
         self.assertEqual(sk.verify_done(state), "")
         self.assertGreaterEqual(w.st["pos"][1], 63.0)
 
+    def test_low_coastal_water_blocks_vertical_shelter_but_dry_site_does_not(self) -> None:
+        for water_y in (None, 62, 61):
+            with self.subTest(water_y=water_y):
+                blocks = {(x, y - 2, z): name for (x, y, z), name in _flat_terrain().items()}
+                if water_y is not None:
+                    blocks[1, water_y, 0] = "water"
+                world = _ShelterGridWorld(
+                    blocks=blocks, pos=(0.5, 62, 0.5), items={"dirt": 4},
+                    tod_seq=[18000] * 6 + [23600],
+                )
+                ex, state = world.session()
+                shelter = NightShelter(max_wait_s=10, poll_interval_s=0)
+
+                if water_y is None:
+                    self.assertIn("shelter_wait", [s["op"] for s in drive(shelter, ex, state)])
+                    self.assertEqual(ex.acts[0], "dig")
+                else:
+                    with self.assertRaises(NightShelterSiteBlocked):
+                        drive(shelter, ex, state)
+                    self.assertNotIn("dig", ex.acts)
+                    self.assertEqual(world.blocks[0, 61, 0], "grass_block")
+
     def test_first_dig_picks_up_cap_at_rim_and_returns_before_deepening(self):
         w = _FirstShelterDropWorld()
         ex, state = w.session()

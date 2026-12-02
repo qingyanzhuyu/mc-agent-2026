@@ -179,7 +179,7 @@ class TestEscapeWater(unittest.TestCase):
         reset_all_voxel_caches()
 
     def test_already_dry_returns_true_with_zero_actions(self) -> None:
-        world = EscapeWorld(pos=(0.5, 64.0, 0.5), in_water=False, submerged=False)
+        world = EscapeWorld(blocks={(0, 63, 0): "stone"})
         ex, state = world.session()
 
         ok, steps = _drive_result(escape_water_to_shore(ex, state), ex)
@@ -429,7 +429,7 @@ class TestEscapeWater(unittest.TestCase):
         self.assertEqual(steps[0]["op"], "move_to")
         self.assertEqual(world.move_requests[0]["pos"], [2.5, 64.0, 0.5])
         self.assertEqual(world.move_requests[0]["timeout"], 5.0)
-        self.assertEqual(world.move_requests[0]["rng"], 1)
+        self.assertLessEqual(world.move_requests[0]["rng"], 0.4)
 
     def test_trapped_basin_places_step_block_with_cobblestone_then_climbs(self) -> None:
         # 1 格深水池：中心 (0, 64, 0) 为水，周围 (1, 64, 0) 为水且下方 (1, 63, 0) 为石头，
@@ -461,6 +461,116 @@ class TestEscapeWater(unittest.TestCase):
         self.assertEqual(steps[0]["item"], "cobblestone")
         self.assertEqual(steps[1]["op"], "move_to")
         self.assertEqual(steps[1]["pos"][1], 65.0)
+
+    def test_placed_dirt_is_climbed_first_and_never_dug_as_bank_or_roof(self) -> None:
+        for under_step in (False, True):
+            with self.subTest(under_step=under_step):
+                tread = (1, 64, 0)
+                blocks = {(0, 64, 0): "water", tread: "water", (1, 63, 0): "stone"}
+                world = EscapeWorld(blocks=blocks, items={"dirt": 1}, in_water=True)
+                other_floor = (-1, 63, 0)
+                world.on_place = lambda *_: world.blocks.update({other_floor: "stone"})
+
+                def miss_first_climb(dest):
+                    if len(world.move_requests) == 1:
+                        self.assertEqual(dest, [1.5, 65.0, 0.5])
+                        world.blocks.pop(other_floor)
+                        if under_step:
+                            world.st.update(pos=[1.5, 63.2, 0.5], on_ground=False)
+                            world.blocks[(1, 63, 0)] = "water"
+                        else:
+                            world.blocks[(1, 66, 0)] = "stone"  # No longer a dry stand, but still a soft bank.
+                        world.invalidate_block_cache()
+                    raise ApiError("path_not_found", "cannot mount tread")
+
+                world.on_move = miss_first_climb
+                ex, state = world.session()
+                ok, _ = _drive_result(escape_water_to_shore(ex, state, max_steps=3), ex)
+
+                self.assertFalse(ok)
+                self.assertEqual(ex.acts[:2], ["place", "move_to"])
+                self.assertNotIn(("dig", {"pos": list(tread)}), world.calls)
+                self.assertEqual(world.blocks[tread], "dirt")
+
+    def test_shore_forward_jump_needs_ground_contact_not_just_dry_flags(self) -> None:
+        for landed in (False, True):
+            with self.subTest(landed=landed):
+                blocks = {(0, 62, 0): "water", (0, 61, 0): "stone"}
+                blocks.update({(x, 62, 0): "sand" for x in range(1, 6)})
+                world = EscapeWorld(pos=(0.7, 62.1, 0.5), blocks=blocks, in_water=True)
+                world.st["on_ground"] = False
+
+                def control(req):
+                    if req.get("forward"):
+                        self.assertGreater(req["ms"], 500)
+                        world.st.update(pos=[1.5, 63.35, 0.5], in_water=False, on_ground=False)
+                    elif req.get("jump"):
+                        world.st["pos"][1] = 62.75
+                    elif landed:
+                        world.st.update(pos=[1.5, 63, 0.5], on_ground=True)
+
+                world.on_control = control
+                ex, state = world.session()
+                ok, _ = _drive_result(escape_water_to_shore(ex, state, max_steps=1), ex)
+
+                self.assertEqual(ok, landed)
+                self.assertTrue(world.control_requests[0]["jump"])
+                self.assertFalse(world.control_requests[0].get("forward", False))
+                self.assertTrue(world.control_requests[1]["forward"] and world.control_requests[1]["jump"])
+                self.assertEqual(world.move_requests, [])
+
+    def test_shore_move_uses_precise_range_and_checks_water_at_feet(self) -> None:
+        class NearGoalWorld(EscapeWorld):
+            def move_to(self, *args, pos, rng, **kwargs):
+                if math.dist(self.st["pos"], pos) <= rng:
+                    return {"pos": self.st["pos"]}  # GoalNear accepts without moving.
+                return super().move_to(*args, pos=pos, rng=rng, **kwargs)
+
+        for flooded in (False, True):
+            with self.subTest(flooded=flooded):
+                blocks = {(0, 64, 0): "water", (1, 63, 0): "stone"}
+                world = NearGoalWorld(pos=(0.56, 64, 0.5), blocks=blocks, in_water=True)
+
+                def on_move(_):
+                    world.st.update(in_water=False, on_ground=True)
+                    if flooded:
+                        world.blocks[(1, 64, 0)] = "water"
+
+                world.on_move = on_move
+                ex, state = world.session()
+                ok, _ = _drive_result(escape_water_to_shore(ex, state, max_steps=1), ex)
+
+                self.assertEqual(ok, not flooded)
+                self.assertEqual(world.st["pos"], [1.5, 64.0, 0.5])
+
+    def test_two_failed_climbs_swim_tangent_and_rescan_for_a_lower_shore(self) -> None:
+        blocks = {(0, y, z): "water" for y in (61, 62) for z in range(-15, 1)}
+        blocks.update({(1, y, 0): "sandstone" for y in (62, 63)})
+        blocks[(1, 61, -11)] = "stone"
+        world = EscapeWorld(pos=(0.5, 62.3, 0.5), blocks=blocks, in_water=True)
+        world.st["on_ground"] = False
+
+        def on_move(dest):
+            if dest[1] == 64.0:
+                raise ApiError("path_not_found", "steep bank")
+            world.st.update(in_water=False, on_ground=True)
+
+        def on_control(req):
+            self.assertTrue(req["forward"])
+            self.assertAlmostEqual(req["yaw"], 0.0)  # -Z is tangent to the east bank.
+            self.assertEqual(len(world.move_requests), 2)
+            world.st["pos"][2] -= 2.6
+
+        world.on_move = on_move
+        world.on_control = on_control
+        ex, state = world.session()
+        ok, _ = _drive_result(escape_water_to_shore(ex, state), ex)
+
+        self.assertTrue(ok)
+        self.assertEqual([req["pos"] for req in world.move_requests], [
+            [1.5, 64.0, 0.5], [1.5, 64.0, 0.5], [1.5, 62.0, -10.5],
+        ])
+        self.assertEqual(ex.acts, ["move_to", "move_to", *["control"] * 4, "move_to"])
 
     def test_trapped_basin_without_blocks_swims_via_control(self) -> None:
         blocks = _basin_blocks(0, 64, 0, depth=2, radius=0)
@@ -496,7 +606,9 @@ class TestEscapeWater(unittest.TestCase):
         ok, steps = _drive_result(escape_water_to_shore(ex, state, max_steps=3), ex)
 
         self.assertFalse(ok)
-        self.assertEqual(len(steps), 3)
+        self.assertEqual([s["op"] for s in steps], ["move_to", "move_to"])
+        self.assertTrue(world.st["in_water"])
+        self.assertEqual(world.control_requests, [])  # No verified water corridor to relocate through.
 
     def test_control_unsupported_api_and_missing_method_handled_gracefully(self) -> None:
         blocks = _basin_blocks(0, 64, 0, depth=2, radius=0)

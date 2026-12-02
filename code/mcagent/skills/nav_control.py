@@ -10,7 +10,7 @@ from ..cardhit import card_hit
 from ..client import ApiError
 from ..runtime import CONTACT_FIRE_BLOCKS, Replan
 from .base import failure, rec
-from .items import AIR, PASSABLE_COVER, PLACEABLE_BLOCKS, bare
+from .items import AIR, PASSABLE_COVER, PLACEABLE_BLOCKS, bare, is_safe_solid_floor
 from .mining import SOLID_SUPPORT
 from .sightline import block_cell
 from .voxel_cache import client_get_blocks_batch
@@ -89,6 +89,20 @@ def _read_names(ex: Executor, cells: list[Cell], names: dict[Cell, str]) -> None
     for cell, block in client_get_blocks_batch(ex.client, missing, use_cache=False).items():
         waterlogged = (block.get("properties") or {}).get("waterlogged") in (True, "true")
         names[cell] = "" if waterlogged else bare(block.get("name"))
+
+
+def on_dry_ground(ex: Executor, st: dict) -> bool:
+    """Verify actual dry support, not a midair status sample or a move receipt."""
+    pos = st.get("pos")
+    if (not _dry(st) or st.get("on_ground") is not True or st.get("in_vehicle")
+            or not isinstance(pos, (list, tuple)) or len(pos) != 3
+            or not all(isinstance(v, (int, float)) and math.isfinite(v) for v in pos)):
+        return False
+    feet = block_cell(pos)
+    floor = (feet[0], math.floor(pos[1] - 1e-3), feet[2])
+    names: dict[Cell, str] = {}
+    _read_names(ex, [feet] if floor == feet else [feet, floor], names)
+    return bool(names[feet] and names[feet] not in _WATER and is_safe_solid_floor(names[floor]))
 
 
 def _full(name: str) -> bool:
@@ -200,7 +214,8 @@ def stair_face_distance(pos: Pos, start: Cell, direction: tuple[int, int]) -> fl
 
 
 def _rise_direction(ex: Executor, pos: Pos, target: Cell, *, swim: bool = False, sneak: bool = False,
-                    protected_fn: Protect = None, seen: dict[Cell, str] | None = None) -> tuple[float, float] | None:
+                    protected_fn: Protect = None, seen: dict[Cell, str] | None = None,
+                    reach: float | None = None) -> tuple[float, float] | None:
     start = block_cell(pos)
     tx, ty, tz = target
     sx, sz = tx - start[0], tz - start[2]
@@ -209,7 +224,7 @@ def _rise_direction(ex: Executor, pos: Pos, target: Cell, *, swim: bool = False,
     dx, dz, dist = _unit(pos, (tx + 0.5, ty, tz + 0.5))
     if dist > 1.65 or (not swim and stair_face_distance(pos, start, (sx, sz)) < 0.30 - 1e-6):
         return None
-    if not _guard(ex, pos, dx, dz, 2.0 if swim or not sneak else 1.6, landing=target,
+    if not _guard(ex, pos, dx, dz, reach if reach is not None else (2.0 if not sneak else 1.6), landing=target,
                   swim=swim, jump=True, protected_fn=protected_fn, seen=seen):
         return None
     return dx, dz
@@ -393,8 +408,95 @@ def control_shore_climb(ex: Executor, state: State, shore_cell: Cell, *, protect
     st, pos = _observe(ex, state)
     if pos is None or not _wet(st) or st.get("in_lava") or shore_cell[1] - block_cell(pos)[1] not in (0, 1):
         return False
-    return bool((yield from _rise(ex, state, pos, shore_cell, reason="shore_climb", ms=500,
-                                  swim=True, protected_fn=protected_fn)))
+    # Check the bank before rising, then re-check from the actual position before pressing forward.
+    seen: dict[Cell, str] = {}
+    short_heading = _rise_direction(ex, pos, shore_cell, swim=True, protected_fn=protected_fn, seen=seen)
+    if short_heading is None:
+        return False
+    dimension = st.get("dimension")
+    x, _, z = block_cell(pos)
+    towards_shore = (shore_cell[0] - x, shore_cell[2] - z)
+    if (shore_cell[1] - pos[1] >= 0.5 and stair_face_distance(pos, (x, 0, z), towards_shore) <= 0.4
+            and _can_surface_jump(ex, pos, _SWIM_CLEAR, half_width=0.30 - 1e-9)):
+        card_hit("C-379", "贴岸脚低，先纯跳上浮再前推")
+        if not (yield from _pulse(ex, "shore_lift", jump=True, ms=300, stop_on=("death",))):
+            return False
+        st, pos = _observe(ex, state)
+        if (pos is None or st.get("dimension") != dimension or st.get("in_lava")
+                or abs(shore_cell[1] - block_cell(pos)[1]) > 1):
+            return False
+        seen.clear()
+        short_heading = None
+    heading = _rise_direction(ex, pos, shore_cell, swim=True, protected_fn=protected_fn, seen=seen, reach=4.5)
+    if heading is not None:
+        ms = 850
+        card_hit("C-379", "确认岸内净空及承重后延长前跳")
+    else:
+        ms = 500  # A narrow ledge has no verified runout for the long pulse.
+        heading = short_heading or _rise_direction(ex, pos, shore_cell, swim=True, protected_fn=protected_fn, seen=seen)
+    if heading is None:
+        return False
+    dx, dz = heading
+    if not (yield from _pulse(ex, "shore_climb", forward=True, jump=True, yaw=math.atan2(-dx, -dz),
+                              ms=ms, stop_on=("death",))):
+        return False
+    yield from _release(ex)
+    st, after = _after_jump(ex, state, pos)
+    return bool(after and st.get("dimension") == dimension and block_cell(after) == shore_cell
+                and on_dry_ground(ex, st))
+
+
+def _swim_lane(ex: Executor, pos: Pos, dx: int, dz: int, reach: float) -> bool:
+    y = math.floor(pos[1])
+    cols = _sweep(pos, dx, dz, reach, half_width=0.30 - 1e-9)
+    names: dict[Cell, str] = {}
+    _read_names(ex, [(x, h, z) for x, z in sorted(cols) for h in range(y - 1, y + 3)], names)
+    for x, z in cols:
+        floor, feet, head, upper = (names[x, h, z] for h in range(y - 1, y + 3))
+        # Stay in observed water, including when the jumper's feet briefly clear the surface.
+        if not ((floor in _WATER and feet in _SWIM_CLEAR) or (_full(floor) and feet in _WATER)):
+            return False
+        if head not in _SWIM_CLEAR or upper not in _SWIM_CLEAR:
+            return False
+    return True
+
+
+def control_swim_along_shore(
+    ex: Executor, state: State, shore_cell: Cell, *, max_steps: int,
+) -> Generator[dict, None, tuple[int, bool]]:
+    """Swim to the next bank segment; return pulses spent and verified lateral progress."""
+    if not available(ex):
+        return 0, False
+    st, start = _observe(ex, state)
+    if start is None or not _wet(st) or st.get("in_lava"):
+        return 0, False
+    x, _, z = block_cell(start)
+    sx, sz = shore_cell[0] - x, shore_cell[2] - z
+    tangents = ((0, -1), (0, 1)) if abs(sx) >= abs(sz) else ((-1, 0), (1, 0))
+    heading = next(((dx, dz) for dx, dz in tangents if _swim_lane(ex, start, dx, dz, 12.0)), None)
+    if heading is None:
+        return 0, False
+    dx, dz = heading
+    yaw = math.atan2(-dx, -dz)
+    dim, pos, progress = st.get("dimension"), start, 0.0
+    for used in range(1, max_steps + 1):
+        if used > 1 and not _swim_lane(ex, pos, dx, dz, min(4.5, 12.0 - progress)):
+            return used - 1, False
+        if used == 1:
+            card_hit("C-379", "两次未登岸，沿已观测水道切线换岸段")
+        if not (yield from _pulse(ex, "shore_tangent", forward=True, jump=True, yaw=yaw,
+                                  ms=1500 if progress < 8.0 else 750, stop_on=("death",))):
+            return used, False
+        st, pos = _observe(ex, state)
+        if pos is None or st.get("dimension") != dim or not _wet(st) or st.get("in_lava"):
+            return used, False
+        advanced = (pos[0] - start[0]) * dx + (pos[2] - start[2]) * dz
+        if 10.0 <= advanced <= 15.0:
+            return used, True
+        if advanced - progress < 0.2 or advanced > 15.0:
+            return used, False
+        progress = advanced
+    return max_steps, False
 
 
 def control_flee_burst(ex: Executor, state: State, threat_pos: Pos, *, steps: int = 2,
@@ -436,6 +538,13 @@ def control_flee_burst(ex: Executor, state: State, threat_pos: Pos, *, steps: in
     return progressed and st.get("alive") is not False and _dry(st)
 
 
+def _can_surface_jump(ex: Executor, pos: Pos, allowed: set[str], *, half_width: float = _HALF_WIDTH) -> bool:
+    y = block_cell(pos)[1]
+    names: dict[Cell, str] = {}
+    _read_names(ex, [(x, h, z) for x, z in sorted(_sweep(pos, half_width=half_width)) for h in range(y, y + 4)], names)
+    return all(name in allowed for name in names.values())
+
+
 def control_surface_jump(ex: Executor, state: State) -> Flow:
     """Emergency vertical pulse in fluid, only under an observed open column."""
     if not available(ex):
@@ -443,11 +552,8 @@ def control_surface_jump(ex: Executor, state: State) -> Flow:
     st, pos = _observe(ex, state)
     if pos is None or _dry(st):
         return False
-    y = block_cell(pos)[1]
-    names: dict[Cell, str] = {}
-    _read_names(ex, [(x, h, z) for x, z in sorted(_sweep(pos)) for h in range(y, y + 4)], names)
     allowed = _LAVA_CLEAR if st.get("in_lava") else _SWIM_CLEAR
-    if any(name not in allowed for name in names.values()):
+    if not _can_surface_jump(ex, pos, allowed):
         return False
     if not (yield from _pulse(ex, "surface_jump", jump=True, ms=500, stop_on=("death",))):
         return False
