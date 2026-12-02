@@ -32,8 +32,8 @@ from .items import (
     bare, best_pickaxe, block_name,
 )
 from .mine_return import (
-    has_open_mine_ceiling, iron_reentry_stance_safe, record_mine_trail, recorded_mine_waypoints,
-    resume_iron_mine_trail,
+    has_open_mine_ceiling, iron_reentry_stance_safe, is_in_known_mine, record_mine_trail,
+    recorded_mine_waypoints, resume_iron_mine_trail,
 )
 from .mine_shaft import (
     branch_mine_level, column_has_water, column_touches_natural_cave, navigate_to_shaft, plug_or_detour_water,
@@ -1129,10 +1129,39 @@ def _smelt_event_cursor(ex: "Executor", state: "State") -> int:
     return state.last_seq
 
 
-def _smelt_close_hostile(status: dict) -> dict | None:
+def _smelt_close_hostile(status: dict, *, radius: float = 5.0) -> dict | None:
     hostile = status.get("nearest_hostile")
     dist = hostile.get("dist") if isinstance(hostile, dict) else None
-    return hostile if isinstance(dist, (int, float)) and 0 <= dist <= 5 else None
+    return hostile if isinstance(dist, (int, float)) and 0 <= dist <= radius else None
+
+
+def _iron_work_block(state: State, status: dict, *, has_iron_input: bool = False) -> str:
+    """Guard fragile players without treating mining and local smelting alike."""
+    if (bare(status.get("dimension") or "overworld").strip().lower() or "overworld") != "overworld":
+        return ""
+    hp = status.get("health", 20.0)
+    if (not isinstance(hp, (int, float)) or isinstance(hp, bool) or not math.isfinite(hp)
+            or hp > 8.0 or state.count("shield") or has_equipped_armor(state)):
+        return ""
+    if _smelt_close_hostile(status, radius=12.0):
+        card_hit("C-420", "残血无甲无盾且 12 格内有敌怪，暂停采铁冶炼")
+        return "低血量无甲无盾且 12 格内有敌怪，暂缓采铁冶炼"
+    if state.get_recent_hurt(4.0):
+        card_hit("C-420", "残血无甲无盾且过去 4 秒受伤，暂停采铁冶炼")
+        return "低血量无甲无盾且过去 4 秒内受伤，暂缓采铁冶炼"
+    pos = status.get("pos")
+    valid_pos = (isinstance(pos, (list, tuple)) and len(pos) == 3
+                 and all(isinstance(v, (int, float)) and math.isfinite(v) for v in pos))
+    in_cave_y = valid_pos and pos[1] < _SURFACE_Y
+    if has_iron_input:
+        if hp <= 6.0 and in_cave_y and not state.count("raw_iron_block") and state.count("raw_iron") < 3:
+            card_hit("C-420", "暗洞残血时允许熔炼手头不足三块的粗铁")
+        return ""
+    if (hp <= 6.0 and not state.is_in_sealed_shelter()
+            and (in_cave_y or (valid_pos and is_in_known_mine(state, pos)))):
+        return f"低血量无甲无盾且身处地下(hp={hp:.1f}<=6.0, Y={pos[1]:.0f})，暂缓寻矿，先脱险回血"
+    card_hit("C-420", "不再仅因低血量无甲无盾阻塞采铁")
+    return ""
 
 
 @register
@@ -1241,28 +1270,15 @@ class SmeltIron(Skill):
         if has_ready_iron_lease(state):
             return ""
         has_iron_input = cls.has_iron_input(state)
-        dim = bare((state.st or {}).get("dimension") or "overworld").strip().lower() or "overworld"
         if has_active_iron_lease(state):
             return "铁锭异步熔炉租约尚未就绪或暂缓回收"
         if not has_iron_input and waiting_for_pick:
             return "等待补齐石镐或更好的镐"
         if not has_iron_input and best_pickaxe(state) not in STONE_OR_BETTER_PICKS:
             return "背包无粗铁且缺石镐或更好的镐（木镐、金镐不能采铁）"
-        if dim == "overworld":
-            st_snap = state.st or {}
-            raw_hp = st_snap.get("health", 20.0)
-            hp_val = float(raw_hp) if isinstance(raw_hp, (int, float)) and not isinstance(raw_hp, bool) and math.isfinite(raw_hp) else 20.0
-            unprotected = not has_equipped_armor(state) and state.count("shield") < 1
-            if not has_iron_input and hp_val <= 8.0 and unprotected:
-                return f"低血量无甲无盾(hp={hp_val:.1f}<=8.0)，暂缓下矿寻铁，优先回地表补粮回血"
-            pos_now = st_snap.get("pos")
-            in_cave_y = isinstance(pos_now, (list, tuple)) and len(pos_now) >= 2 and isinstance(pos_now[1], (int, float)) and float(pos_now[1]) < 58.0
-            raw_iron_total = state.count("raw_iron") + 9 * state.count("raw_iron_block")
-            if in_cave_y and raw_iron_total < 3 and hp_val <= 6.0 and unprotected:
-                return f"残血无甲无盾身处暗洞且粗铁不足(hp={hp_val:.1f}<=6.0, raw_iron={raw_iron_total}<3, Y={float(pos_now[1]):.0f})，暂缓寻矿，先脱险回血"
         if not any(state.count(n) for n, _ in _fuels_for(state)) and best_pickaxe(state) not in STONE_OR_BETTER_PICKS:
             return "背包缺煤、木板或原木燃料，且无可采煤的镐"
-        return ""
+        return _iron_work_block(state, state.st, has_iron_input=has_iron_input)
 
     def can_start(self, state: "State") -> bool:
         if self.args["collect_only"]:
@@ -2206,11 +2222,8 @@ class SmeltIron(Skill):
     def _collect(self, ex: "Executor", state: "State") -> Iterator[dict]:
         status = state.refresh_status(ex.client, max_age_s=0)
         excluded = _session_excluded_for(ex.client, state)
-        dim_col = bare((status or {}).get("dimension") or "overworld").strip().lower() or "overworld"
-        raw_hp_col = (status or {}).get("health", 20.0)
-        hp_col = float(raw_hp_col) if isinstance(raw_hp_col, (int, float)) and not isinstance(raw_hp_col, bool) and math.isfinite(raw_hp_col) else 20.0
-        if dim_col == "overworld" and hp_col <= 8.0 and not has_equipped_armor(state) and state.count("shield") < 1:
-            raise Replan(f"低血量无甲无盾(hp={hp_col:.1f}<=8.0)，停止下洞继续采铁")
+        if reason := _iron_work_block(state, status):
+            raise Replan(reason)
         cur_col = (status.get("pos") or state.pos) if isinstance(status, dict) else state.pos
         route_failures = (
             sum(1 for p in excluded.points if math.hypot(p[0] - cur_col[0], p[2] - cur_col[2]) <= 32.0)

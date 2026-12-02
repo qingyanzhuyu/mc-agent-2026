@@ -294,6 +294,87 @@ class SmeltIronTests(unittest.TestCase):
         self.assertIn("未增加", SmeltIron().verify_done(state, {"iron_ingot": 3}))
         self.assertEqual(self.sleep.call_count, 1)
 
+    def test_obtain_armor_prospects_and_smelts_at_seven_hp_without_food(self):
+        world = ProspectingWorld(
+            items={"stone_pickaxe": 1, "iron_pickaxe": 1, "furnace": 1, "coal": 1},
+            blocks={(1, 62, 0): "stone", (2, 63, 0): "iron_ore",
+                    (2, 62, 0): "stone", (2, 64, 0): "stone"},
+            exposed_after={(2, 63, 0): (1, 63, 0)},
+            views=[view(), view(output=1), view()],
+        )
+        world.st.update(dimension="overworld", is_day=True, health=7.0, food=13, armor_points=0)
+        ex, state = world.session()
+        self.assertEqual(SmeltIron.blocked(state), "")
+        planner = CampaignPlanner(strategy="rule", target_goal="obtain_armor")
+        planner.rules.completed_advancements.update({
+            "minecraft:story/mine_stone", "minecraft:story/upgrade_tools", "minecraft:story/smelt_iron",
+        })
+        with patch.dict(skill_base._COOLDOWN, clear=True):
+            decision = planner.select(state, [])
+            self.assertIsInstance(decision.skill, SmeltIron, decision.reason)
+            steps = drive(decision.skill, ex, state)
+        self.assertTrue(any(step["op"] == "move_to" and step["pos"][1] == 63 for step in steps))
+        self.assertEqual(state.count("iron_ingot"), 1)
+
+    def test_critical_health_blocks_dark_cave_and_known_mine_but_not_sealed_shelter(self):
+        world = IronWorld(items={"stone_pickaxe": 1, "cobblestone": 16, "coal": 1})
+        world.st.update(dimension="overworld", health=6.0, pos=[0.5, 40.0, 0.5])
+        _, state = world.session()
+        self.assertIn("低血量", SmeltIron.blocked(state))
+
+        state.set_sealed_shelter({"pos": state.pos, "dim": "overworld"})
+        self.assertEqual(SmeltIron.blocked(state), "")
+        state.set_sealed_shelter(None)
+
+        world.st["pos"] = [1.5, 63.0, 0.5]
+        state.set_status(world.status())
+        self.assertEqual(SmeltIron.blocked(state), "")
+        memo_for(state).set_mine_shaft((0, 64, 0), lowest_y=63, lowest_pos=(1, 63, 0))
+        self.assertIn("低血量", SmeltIron.blocked(state))
+
+    def test_iron_mining_blocks_nearby_hostile_or_recent_hurt(self):
+        world = IronWorld()
+        world.st.update(dimension="overworld", health=7.0,
+                        nearest_hostile={"name": "zombie", "dist": 12.0})
+        _, state = world.session()
+        self.assertIn("敌怪", SmeltIron.blocked(state))
+        world.st["nearest_hostile"]["dist"] = 12.1
+        state.set_status(world.status())
+        self.assertEqual(SmeltIron.blocked(state), "")
+
+        with patch("mcagent.runtime.time.monotonic", return_value=100.0) as clock:
+            state.drain(world)
+            with patch.object(world, "events", return_value={"events": [
+                {"seq": 1, "type": "hurt", "source": "mob_attack", "health": 7.0},
+            ], "last_seq": 1}):
+                state.drain(world)
+            clock.return_value = 104.0
+            self.assertIn("受伤", SmeltIron.blocked(state))
+            clock.return_value = 104.1
+            self.assertEqual(SmeltIron.blocked(state), "")
+
+    def test_iron_mining_rechecks_hostiles_after_dispatch(self):
+        world = IronWorld()
+        world.st.update(dimension="overworld", health=7.0)
+        ex, state = world.session()
+        self.assertEqual(SmeltIron.blocked(state), "")
+        world.st["nearest_hostile"] = {"name": "zombie", "dist": 11.0}
+        with self.assertRaisesRegex(Replan, "敌怪"):
+            drive(SmeltIron(), ex, state)
+        self.assertFalse(ex.acts)
+
+    def test_one_raw_iron_can_be_smelted_at_critical_health_in_cave(self):
+        world = IronWorld(
+            items={"raw_iron": 1, "coal": 1},
+            blocks={(0, 39, 0): "stone", (1, 40, 0): "furnace"},
+            views=[view(), view(output=1), view()],
+        )
+        world.st.update(dimension="overworld", health=6.0, pos=[0.5, 40.0, 0.5])
+        self.assertEqual(SmeltIron.blocked(world.session()[1]), "")
+        _, ex, state = self.run_skill(world, count=1)
+        self.assertEqual(state.count("iron_ingot"), 1)
+        self.assertNotIn("dig", ex.acts)
+
     def test_ore_approach_rescans_exposed_vein_once_after_landing(self):
         from mcagent.skills import reach
 
