@@ -167,11 +167,18 @@ def check_craft_window_backoff(state: State, item: str) -> None:
         raise Replan(reason)
 
 
+class CraftWindowFault(Replan):
+    """合成窗故障已核对背包并锁存退避，提交结果仍未确认。"""
+
+
 def _is_craft_window_timeout(exc: Replan) -> bool:
-    code, _ = failure(exc)
-    return code == "window_timeout" or (
-        code == "bad_args"
-        and any(token in str(exc).lower() for token in ("updateslot", "did not fire within timeout"))
+    # Executor 的安全抢占也可能以 window_timeout 为 cause；只认原样透传的网关错误。
+    error = exc.__cause__
+    return isinstance(error, ApiError) and str(exc) == str(error) and (
+        error.code == "window_timeout" or (
+            error.code == "bad_args"
+            and any(token in error.message.lower() for token in ("updateslot", "did not fire within timeout"))
+        )
     )
 
 
@@ -202,7 +209,7 @@ def craft_once(
             detail = "背包材料减少但成品未确认"
         else:
             detail = "未观测到扣料或产出，但无法确认动作未提交"
-        raise Replan(f"{exc}；{detail}") from exc
+        raise CraftWindowFault(f"{exc}；{detail}") from exc
 
 
 def _is_table_block(ex: Executor, pos: list[int]) -> bool:

@@ -30,6 +30,7 @@ from mcagent.skills import nav
 from mcagent.skills.base import _COOLDOWN, failure, rec
 from mcagent.skills.furnace_lease import lease_book_for
 from mcagent.skills.items import AIR, NAV_FAIL_CODES, is_clear_space
+from mcagent.skills.recipes import craft_recipe, craft_window_backoff_reason
 from mcagent.skills.testing import drive
 from mcagent.skills.world_memo import memo_for
 from tests.test_loop_soak import RichGridWorld
@@ -1194,6 +1195,119 @@ class StarterFieldToolUpgradeTests(unittest.TestCase):
         self.assertEqual(state.count("oak_log"), 1)
         self.assertEqual(state.count("stone_axe"), 1)
         self.assertEqual(skill.verify_done(state, {"oak_log": 1}), "")
+
+    def test_gather_wood_skips_axe_preparation_during_table_window_backoff(self):
+        for night in (False, True):
+            with self.subTest(night=night):
+                log, table = (62, 64, 10), (65, 64, 10)
+                world = _StarterFieldWorld(
+                    blocks={log: "oak_log", table: "crafting_table"},
+                    items={"crafting_table": 1, "oak_log": 1, "stick": 2, "cobblestone": 3},
+                )
+                world.st.update(on_ground=True, is_day=not night, time_of_day=15000 if night else 6000)
+                ex, state = world.session()
+                with patch.object(world, "craft", side_effect=ApiError("window_timeout", "windowOpen")) as craft:
+                    with patch("mcagent.skills.recipes.time.sleep"):
+                        with self.assertRaisesRegex(Replan, "未观测到扣料或产出"):
+                            drive(craft_recipe(ex, state, "stone_pickaxe", table_pos=table), ex)
+                    del world.blocks[table]
+                    world.items["stick"] = 0  # 无棍、有原木和随身台；正常应先备料再放台。
+                    state.invalidate_inventory()
+                    world.calls.clear()
+                    steps = drive(make("gather_wood", {"count": 1, "night_start": night}), ex, state)
+
+                self.assertEqual([c.args[0] for c in craft.call_args_list], ["stone_pickaxe"])
+                self.assertEqual([(s["op"], s["result"]["tool"]) for s in steps], [("dig", None)])
+                self.assertFalse(any(op == "find_blocks" and args["types"] == ["crafting_table"]
+                                     for op, args in world.calls))
+                self.assertEqual((state.count("oak_log"), state.count("crafting_table")), (2, 1))
+
+    def test_gather_wood_falls_back_after_first_timeout_and_keeps_the_placed_table(self):
+        for night in (False, True):
+            with self.subTest(night=night):
+                log = (62, 64, 10)
+                world = _StarterFieldWorld(
+                    blocks={log: "oak_log"}, items={"crafting_table": 1, "oak_log": 1, "cobblestone": 3},
+                )
+                world.st.update(on_ground=True, is_day=not night, time_of_day=15000 if night else 6000)
+                ex, state = world.session()
+                skill = make("gather_wood", {"count": 1, "night_start": night})
+                craft = world.craft
+
+                def fail_axe(item, *args, **kwargs):
+                    if item == "stone_axe":
+                        raise ApiError("window_timeout", "Event windowOpen did not fire within timeout of 20000ms")
+                    return craft(item, *args, **kwargs)
+
+                with patch.object(world, "craft", side_effect=fail_axe) as request, patch("mcagent.skills.recipes.time.sleep"):
+                    steps = drive(skill, ex, state)
+
+                self.assertEqual([c.args[0] for c in request.call_args_list], ["oak_planks", "stick", "stone_axe"])
+                self.assertEqual([s["op"] for s in steps], ["craft", "craft", "place", "craft", "dig"])
+                self.assertEqual(steps[-2]["error_code"], "window_timeout")
+                self.assertEqual((steps[-1]["result"]["dug"], steps[-1]["result"]["tool"]), ("oak_log", None))
+                table = tuple(steps[2]["result"]["pos"])
+                self.assertEqual(world.blocks[table], "crafting_table")
+                self.assertIn(table, memo_for(state).stations("crafting_table"))
+                self.assertEqual((state.count("oak_log"), state.count("stick"), state.count("stone_axe")), (1, 4, 0))
+                self.assertEqual(skill.verify_done(state, {"oak_log": 1}), "")
+                self.assertIn("3×3", craft_window_backoff_reason(state, "stone_axe"))
+
+    def test_gather_wood_does_not_swallow_safety_preemption_with_timeout_cause(self):
+        world = _StarterFieldWorld(
+            blocks={(62, 64, 10): "oak_log", (65, 64, 10): "crafting_table"},
+            items={"stick": 2, "cobblestone": 3},
+        )
+        world.st["on_ground"] = True
+        ex, state = world.session()
+
+        def preempt(*args, **kwargs):
+            ex.emergency("近敌")
+            raise ApiError("window_timeout", "windowOpen")
+
+        with patch.object(world, "craft", side_effect=preempt), patch("mcagent.skills.recipes.time.sleep"):
+            with self.assertRaisesRegex(Replan, "动作被安全层抢占"):
+                drive(make("gather_wood", {"count": 1}), ex, state)
+        self.assertNotIn("dig", ex.acts)
+        self.assertEqual(craft_window_backoff_reason(state, "stone_axe"), "")
+
+    def test_gather_wood_rechecks_context_after_craft_window_timeout(self):
+        for night, status, preempt in (
+            (False, {"dimension": "the_nether"}, False),
+            (False, {"in_water": True}, False),
+            (False, {}, True),
+            (True, {"nearest_hostile": {"name": "zombie", "dist": 10}}, False),
+        ):
+            with self.subTest(night=night, status=status, preempt=preempt):
+                world = _StarterFieldWorld(
+                    blocks={(62, 64, 10): "oak_log", (65, 64, 10): "crafting_table"},
+                    items={"stick": 2, "cobblestone": 3},
+                )
+                world.st.update(on_ground=True, is_day=not night, time_of_day=15000 if night else 6000)
+                ex, state = world.session()
+                flow = make("gather_wood", {"count": 1, "night_start": night}).run(ex, state)
+
+                def change_context():
+                    yield next(flow)
+                    world.st.update(status)
+                    if preempt:
+                        ex.emergency("近敌")
+                    yield from flow
+
+                with patch.object(world, "craft", side_effect=ApiError("window_timeout", "windowOpen")):
+                    with patch("mcagent.skills.recipes.time.sleep"), self.assertRaises(Replan):
+                        drive(change_context(), ex)
+                self.assertEqual(ex.acts, ["craft"])
+                self.assertEqual(state.count("oak_log"), 0)
+
+    def test_gather_wood_uses_no_materials_when_there_is_no_table(self):
+        world = _StarterFieldWorld(blocks={(62, 64, 10): "oak_log"}, items={"oak_log": 1, "cobblestone": 3})
+        ex, state = world.session()
+
+        steps = drive(make("gather_wood", {"count": 1}), ex, state)
+
+        self.assertEqual([s["op"] for s in steps], ["dig"])
+        self.assertEqual(state.count("oak_log"), 2)
 
     def test_mine_stone_leaves_temporary_table_when_hostile_appears(self):
         world = _StarterFieldWorld(

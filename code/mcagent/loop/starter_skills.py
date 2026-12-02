@@ -40,7 +40,7 @@ from ..skills.night_shelter import (
 from ..skills.ore_ledger import mine_reachable_ores_and_record, ore_category
 from ..skills.reach import settle_dry_landing
 from ..skills.recipes import (
-    CRAFT_EMPTY_RETRIES, RECIPES, check_craft_window_backoff, craft_bag_counts, craft_once,
+    CRAFT_EMPTY_RETRIES, RECIPES, CraftWindowFault, check_craft_window_backoff, craft_bag_counts, craft_once,
     craft_recipe, craft_window_backoff_reason, has_craft_materials, is_empty_craft_receipt, recheck_empty_craft,
 )
 from ..skills.registry import register
@@ -2126,9 +2126,36 @@ class GatherWood(Skill):
     def _maybe_craft_axe(
         self, ex: "Executor", state: "State", *, check_safety: Callable[[], None] | None = None,
     ) -> Iterator[dict]:
-        if not best_axe(state):
-            before = total_logs(state)
+        if best_axe(state):
+            return
+        if _gear_craft_backoff(state, "stone_axe"):
+            card_hit("C-279", "合成窗退避中，补木跳过制斧备料与找台")
+            return
+
+        before = total_logs(state)
+        scope, server, epoch = state.world_scope(), state.st.get("server"), ex._preempt_epoch
+        hp, hurt_at = state.hp, state.last_hurt_at
+        try:
             yield from _craft_field_gear_here(ex, state, "stone_axe", make_table=False, check_safety=check_safety)
+        except CraftWindowFault:
+            if check_safety is not None:
+                check_safety()
+                st = state.st
+            else:
+                st = state.refresh_status(ex.client, max_age_s=0)
+            if ex._preempt_epoch != epoch or (state.safety_intent or {}).get("severity") == "urgent":
+                raise Replan("制斧期间被安全层抢占，停止补木")
+            if (state.world_scope() != scope or st.get("server") != server
+                    or st.get("ready") is not True or st.get("alive") is not True):
+                raise Replan("制斧后世界代次变化或角色未就绪，停止补木")
+            if (not _is_valid_pos3(st.get("pos")) or st.get("on_ground") is not True
+                    or any(st.get(flag) for flag in ("in_water", "submerged", "in_lava", "in_vehicle", "on_fire"))
+                    or state.in_safe_mode or state.get_in_wall() is not None
+                    or state.hp < hp or state.last_hurt_at > hurt_at or shelter_at_stance(state, st) is not None
+                    or (check_safety is None and not hostile_clear(st, 8.0))):
+                raise Replan("制斧后站位不安全，停止补木")
+            card_hit("C-279", "制斧链合成窗故障已复核背包和站位，继续补木")
+        finally:
             self._axe_logs_spent = max(0, before - total_logs(state))
 
     def _gather_nearby_at_night(self, ex: "Executor", state: "State", st: dict, origin: list[float]) -> Iterator[dict]:
