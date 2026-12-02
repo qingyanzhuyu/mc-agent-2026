@@ -94,7 +94,11 @@ _TABLE_ROUTE_COOLDOWN_S = 120.0
 _TABLE_ROUTE_STANCE_RADIUS = 4.0
 _LOW_EXIT_PICK = 6
 _EXIT_WALK_S = 12.0
-_EXIT_OBSERVE_S = 30.0
+_EXIT_OBSERVE_S = 10.0
+_EXIT_PICK_RETRY_S = 20.0
+_EXIT_PICK_MAX_ATTEMPTS = 3
+_EXIT_PICK_WAIT_LIMIT_S = 45.0
+_EXIT_PICK_SITE_COOLDOWN_S = 90.0
 _TABLE_NEAR = tuple((dx, dy, dz) for dy in (0, 1) for dx, dz in CARDINALS)
 _TABLE_EXTRA = tuple(
     (dx, dy, dz) for dy in (-1, 0, 1) for dx in range(-2, 3) for dz in range(-2, 3)
@@ -143,8 +147,11 @@ class _PickSite(NamedTuple):
     carries_table: bool
     has_room: bool
     safe: bool
-    pick_window_blocked: bool
-    table_window_blocked: bool
+
+
+class _PickFailure(NamedTuple):
+    reason: str
+    transient: bool = False
 
 
 class _PickObservation(NamedTuple):
@@ -166,16 +173,27 @@ class _ExitWalkBudget:
 @dataclass(slots=True)
 class _PickWait:
     scope: tuple[str, int, int]
+    created_at: float
+    cell: Cell
+    last_progress_at: float | None = None
+    exhausted_at: float = 0.0
+    attempts: dict[Cell, int] = field(default_factory=dict)
     ore: str = ""  # Preserve the minimum harvest tier of a blocked climb column.
     checked: _PickSite | None = None
     exhausted: _PickSite | None = None
-    reason: str = ""
+    exhausted_reason: _PickFailure | None = None
     tried: set[Cell] = field(default_factory=set)
     observation: _PickObservation | None = None
     observe_after: float = 0.0
 
+    @property
+    def deadline(self) -> float:
+        since = self.created_at if self.last_progress_at is None else self.last_progress_at
+        return since + _EXIT_PICK_WAIT_LIMIT_S
+
 
 _PICK_WAITS: WeakKeyDictionary[State, _PickWait] = WeakKeyDictionary()
+_PICK_SITE_COOLDOWNS: WeakKeyDictionary[State, dict[tuple[tuple[str, int, int], Cell], float]] = WeakKeyDictionary()
 
 
 def invalidate_mine_trails(
@@ -786,21 +804,23 @@ def _make_matching_planks(ex: Executor, state: State, needed: int) -> Generator[
 
 def _recover_climb_pick(
     ex: Executor, state: State, *, ore: str = "", replace_worn: bool = False, budget: _ExitWalkBudget | None = None,
-) -> Generator[dict, None, str | None]:
+) -> Generator[dict, None, _PickFailure | None]:
     """就地补能开路的镐；不递归返表，不借造台消耗最后的镐。"""
     state.refresh_inventory(ex.client)
     if not replace_worn and (pickaxe_for_ore(state, ore) if ore else best_pickaxe(state)):
         return None
+    if mine_exit_pick_recovery_cooling(state):
+        return _PickFailure("本站位已交还退路规划，暂缓就地补镐")
     pick, costs, can_supply, reason = _exit_recipe(state, ore)
     if pick is None:
-        return reason
+        return _PickFailure(reason)
     before = state.count(pick)
     try:
         if reason := craft_window_backoff_reason(state, pick):
-            return reason
+            return _PickFailure(reason, transient=True)
         table, reason = yield from _local_crafting_table(ex, state, can_supply=can_supply, budget=budget)
         if table is None:
-            return reason
+            return _PickFailure(reason)
         if state.count("stick") < 2:
             if costs and costs[0] == 2:
                 yield from _make_matching_planks(ex, state, 2)
@@ -809,11 +829,14 @@ def _recover_climb_pick(
             yield from _make_matching_planks(ex, state, 3)
         yield from craft_recipe(ex, state, pick, goal_qty=before + 1, table_pos=table, empty_retries=1)
     except Replan as err:
-        if _is_preemption(err) or (not isinstance(err, CraftWindowFault) and failure(err)[0] not in (
-            "replan", "missing_ingredients", "need_crafting_table", "inventory_full", "no_window", "no_recipe",
-        ) and not any(craft_window_backoff_reason(state, item) for item in (pick, "crafting_table"))):
+        code, _ = failure(err)
+        transient = (isinstance(err, CraftWindowFault) or code in ("replan", "window_timeout", "no_window")
+                     or any(craft_window_backoff_reason(state, item) for item in (pick, "crafting_table")))
+        if _is_preemption(err) or (not transient and code not in (
+            "missing_ingredients", "need_crafting_table", "inventory_full", "no_recipe",
+        )):
             raise
-        return str(err)
+        return _PickFailure(str(err), transient)
     _PICK_WAITS.pop(state, None)
     return None
 
@@ -838,11 +861,27 @@ def _blocked_climb_pick(state: State, reason: str) -> EnvBlocked:
     )
 
 
-def remember_mine_exit_block(state: State) -> _PickWait:
-    wait = _PICK_WAITS.get(state)
-    scope = state.world_scope()
-    if wait is None or wait.scope != scope:
-        wait = _PICK_WAITS[state] = _PickWait(scope)
+def mine_exit_pick_recovery_cooling(state: State) -> bool:
+    sites = _PICK_SITE_COOLDOWNS.get(state)
+    return bool(sites and monotonic() < sites.get((state.world_scope(), block_cell(state.pos)), 0.0))
+
+
+def _release_pick_wait(state: State, scope: tuple[str, int, int], cell: Cell, now: float, reason: str) -> None:
+    _PICK_WAITS.pop(state, None)
+    sites = _PICK_SITE_COOLDOWNS.setdefault(state, {})
+    for key, until in tuple(sites.items()):
+        if key[0] != scope or now >= until:
+            del sites[key]
+    sites[scope, cell] = now + _EXIT_PICK_SITE_COOLDOWN_S
+    card_hit("C-326", f"释放返表补镐等待并暂避当前格：{reason}")
+
+
+def remember_mine_exit_block(state: State) -> _PickWait | None:
+    if mine_exit_recovery_active(state):
+        return _PICK_WAITS[state]
+    if mine_exit_pick_recovery_cooling(state):
+        return None
+    wait = _PICK_WAITS[state] = _PickWait(state.world_scope(), monotonic(), block_cell(state.pos))
     return wait
 
 
@@ -860,6 +899,29 @@ def mine_exit_recovery_active(state: State, *, prune: bool = True) -> bool:
             if prune:
                 _PICK_WAITS.pop(state, None)
             return False
+    if mine_exit_pick_recovery_cooling(state):
+        return False
+    now = monotonic()
+    cell = block_cell(state.pos)
+    moved = cell != wait.cell and _safe_pick_stance(state.st)
+    if moved and prune:
+        wait.cell, wait.last_progress_at = cell, now
+    if not moved:
+        cell = wait.cell
+    deadline = now + _EXIT_PICK_WAIT_LIMIT_S if moved else wait.deadline
+    reason = ""
+    if now >= deadline:
+        reason = "同站位返表等待已达 45 秒"
+    elif wait.attempts.get(cell, 0) >= _EXIT_PICK_MAX_ATTEMPTS:
+        reason = "同格补镐已失败 3 次"
+    elif (wait.exhausted is not None and wait.exhausted.cell == cell
+          and now >= wait.exhausted_at + _EXIT_PICK_RETRY_S
+          and not (wait.exhausted_reason and wait.exhausted_reason.transient)):
+        reason = "短等待结束，未发现可复试的合成故障"
+    if reason:
+        if prune:
+            _release_pick_wait(state, wait.scope, cell, now, reason)
+        return False
     return True
 
 
@@ -873,8 +935,6 @@ def _exit_site(state: State, ore: str) -> _PickSite:
     return _PickSite(
         block_cell(state.pos), pick, costs, table, bool(state.count("crafting_table")),
         state.inventory.get("empty_slots") != 0, _safe_pick_stance(state.st),
-        bool(pick and craft_window_backoff_reason(state, pick)),
-        bool(pick and craft_window_backoff_reason(state, "crafting_table")),
     )
 
 
@@ -883,7 +943,15 @@ def mine_exit_pick_request(state: State) -> tuple[bool, str | None]:
         return False, None
     wait = _PICK_WAITS[state]
     site = _exit_site(state, wait.ore)
-    return site.safe and site != wait.exhausted, site.item
+    return site.safe and (site != wait.exhausted or monotonic() >= wait.exhausted_at + _EXIT_PICK_RETRY_S), site.item
+
+
+def mine_exit_pick_backoff_remaining(state: State) -> float:
+    wait = _PICK_WAITS.get(state)
+    if wait is None or wait.exhausted is None or wait.exhausted.cell != block_cell(state.pos):
+        return 0.0
+    deadline = min(wait.exhausted_at + _EXIT_PICK_RETRY_S, wait.deadline)
+    return max(0.0, deadline - monotonic())
 
 
 def _exit_landing_candidates(state: State, stance: Cell) -> tuple[Cell, ...]:
@@ -946,7 +1014,7 @@ def _observe_pick_site(ex: Executor, state: State, site: _PickSite) -> _PickObse
 
 
 def observe_mine_exit_recovery(ex: Executor, state: State) -> None:
-    """Read-only idle observation. Elapsed time alone never permits another skill attempt."""
+    """Permit early wake during the bounded wait only on verified worksite or route changes."""
     if not mine_exit_recovery_active(state):
         return
     wait = _PICK_WAITS[state]
@@ -977,12 +1045,20 @@ def craft_mine_exit_pick(ex: Executor, state: State) -> Generator[dict, None, No
     """Try local crafting plus at most two distinct movement targets in 12 s of walking."""
     _, cur, dim = _cur_status(ex, state)
     wait = remember_mine_exit_block(state)
+    if wait is None:
+        raise Replan("本站位补镐已交还退路规划")
     shaft = memo_for(state).get_mine_shaft(dimension=dim)
     entry = shaft["entry"] if shaft else None
     reference = _reference_surface_y(state, dim)
     budget = _ExitWalkBudget(monotonic() + _EXIT_WALK_S)
     start = block_cell(cur)
     wait.tried.add(start)
+    if wait.exhausted is not None:
+        if (start == wait.exhausted.cell and wait.exhausted_reason and wait.exhausted_reason.transient
+                and monotonic() >= wait.exhausted_at + _EXIT_PICK_RETRY_S):
+            card_hit("C-326", "合成故障退避到期，重新核验同格补镐")
+        wait.exhausted = wait.checked = None
+        wait.exhausted_reason = None
 
     def eligible() -> bool:
         return state.world_scope() == wait.scope and _safe_pick_stance(state.st)
@@ -998,13 +1074,16 @@ def craft_mine_exit_pick(ex: Executor, state: State) -> Generator[dict, None, No
                 ex, state, ore=wait.ore, replace_worn=_worn_pick(state), budget=budget,
             )
             if reason is None:
+                _PICK_WAITS.pop(state, None)
                 return
             if not eligible():
                 break
-            wait.reason = reason
+            wait.exhausted_reason = reason
             cur = state.pos
             wait.tried.add(block_cell(cur))
             wait.checked = _exit_site(state, wait.ore)
+            cell = wait.checked.cell
+            wait.attempts[cell] = wait.attempts.get(cell, 0) + 1
             if _surface_reached(ex, cur, reference, shaft_entry=entry):
                 _PICK_WAITS.pop(state, None)
                 return
@@ -1031,8 +1110,13 @@ def craft_mine_exit_pick(ex: Executor, state: State) -> Generator[dict, None, No
         raise Replan("井下恢复前须有安全、干燥的站位")
     wait.exhausted = _exit_site(state, wait.ore)
     wait.observation = _observe_pick_site(ex, state, wait.exhausted)
-    wait.observe_after = monotonic() + _EXIT_OBSERVE_S
-    raise _blocked_climb_pick(state, f"{wait.reason or '无可用工作台'}；无已核实退路")
+    wait.exhausted_at = monotonic()
+    wait.observe_after = wait.exhausted_at + _EXIT_OBSERVE_S
+    if (wait.exhausted.item is None and not wait.observation.reachable_tables
+            and all(p in wait.tried for p in wait.observation.landings)):
+        _release_pick_wait(state, wait.scope, wait.exhausted.cell, wait.exhausted_at, "确认缺料且无可用工作台或未试退路")
+    reason = wait.exhausted_reason.reason if wait.exhausted_reason is not None else "无可用工作台"
+    raise _blocked_climb_pick(state, f"{reason}；无已核实退路")
 
 
 def _record_preserved_ore(state: State, cell: Sequence[int], name: str, dim: str, st: dict) -> None:
@@ -1051,7 +1135,7 @@ class _ClimbStep:
 def _choose_climb_step(
     ex: Executor, state: State, st: dict, dim: str, stance: Cell,
     envelopes: Mapping[Cell, Sequence[Cell]], *,
-    uphill: Cell | None, pick_checks: Mapping[tuple[Cell, str], str], durability_left: int | None,
+    uphill: Cell | None, pick_checks: Collection[tuple[Cell, str]], durability_left: int | None,
 ) -> tuple[_ClimbStep | None, str | None]:
     """先排已验干燥、承重的台阶；仍由执行阶段逐格验证视线和实际落点。"""
     vc = voxel_cache_for(state)
@@ -1170,8 +1254,8 @@ def _climb_out_stairs(
     ledge_moves: set[Cell] = set()
     no_rise_streak = 0
     last_dir: Optional[tuple[int, int]] = None
-    interrupted_by_pick_loss: tuple[str, str] | None = None  # blocker, required ore
-    checked: dict[tuple[Cell, str], str] = {}
+    interrupted_by_pick_loss: tuple[_PickFailure, str] | None = None  # blocker, required ore
+    checked: dict[tuple[Cell, str], _PickFailure] = {}
     min_target_y = target_y - 2.0 if target_y is not None else None
     limit_ref = target_y if target_y is not None else reference_y
     max_y = math.floor((limit_ref if limit_ref is not None else 62.0) + _MAX_CLIMB_ABOVE_TARGET)
@@ -1179,21 +1263,22 @@ def _climb_out_stairs(
     def at_surface(pos: Sequence[float]) -> bool:
         return _surface_reached(ex, pos, reference_y, min_target_y=min_target_y, shaft_entry=shaft_entry)
 
-    def blocked(reason: str, ore: str) -> EnvBlocked:
-        wait = remember_mine_exit_block(state)
-        wait.ore = ore
-        wait.checked = _exit_site(state, ore)
-        wait.reason = reason
-        return _blocked_climb_pick(state, reason)
+    def blocked(failure: _PickFailure, ore: str, *, detail: str = "") -> EnvBlocked:
+        if (wait := remember_mine_exit_block(state)) is not None:
+            wait.ore = ore
+            wait.checked = _exit_site(state, ore)
+            wait.exhausted_reason = failure
+            wait.attempts.setdefault(wait.checked.cell, 1)
+        return _blocked_climb_pick(state, detail + failure.reason)
 
-    def try_pick(stance: Cell, ore: str, left: int | None) -> Generator[dict, None, tuple[str | None, bool]]:
+    def try_pick(stance: Cell, ore: str, left: int | None) -> Generator[dict, None, tuple[_PickFailure | None, bool]]:
         if left is not None:
             card_hit("C-165", "开凿硬岩前检查最后一把低耐久镐能否就地补换")
         reason = yield from _recover_climb_pick(ex, state, ore=ore, replace_worn=left is not None)
         if reason is not None and state.world_scope() == scope:
             checked[stance, ore] = checked[block_cell(state.pos), ore] = reason
         if left is not None:
-            yield rec("mine_exit_pick_preflight", durability_left=left, blocker=reason)
+            yield rec("mine_exit_pick_preflight", durability_left=left, blocker=reason.reason if reason else None)
         # 补镐配方已核对背包，只有调用方的目标实收才允许提前结束。
         stop = (reason is None and stop_after_pick is not None
                 and state.world_scope() == scope and stop_after_pick())
@@ -1253,7 +1338,7 @@ def _climb_out_stairs(
                     steps_left += 1
                     continue
                 detail = f"剩余 {left} 点耐久不足以开通台阶；" if worn else ""
-                raise blocked(detail + blocker, blocked_ore)
+                raise blocked(blocker, blocked_ore, detail=detail)
             break
         step, need_place, cuts = chosen.floor, chosen.needs_placement, chosen.cuts
         column_ore = chosen.pick_ore
@@ -1340,11 +1425,11 @@ def _climb_out_stairs(
                     if ore:
                         if required and (ore == bn or pickaxe_for_ore(state, bn) is None):
                             _record_preserved_ore(state, cell, bn, dim, st)
-                        interrupted_by_pick_loss = ("缺少可开凿阶梯所需的镐", ore)
+                        interrupted_by_pick_loss = (_PickFailure("缺少可开凿阶梯所需的镐"), ore)
                         failed_steps.discard(edge)
                         break  # 先重选安全路线，无路时才补足整列所需等级。
                     if recovered:
-                        interrupted_by_pick_loss = ("合成后仍无镐", ore)
+                        interrupted_by_pick_loss = (_PickFailure("合成后仍无镐"), ore)
                         break
                     blocker = checked.get((stance, ore))
                     if blocker is None:

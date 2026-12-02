@@ -119,10 +119,10 @@ class MineExitRecoveryTests(unittest.TestCase):
         ex, state = world.session()
         with patch.object(mine_return.voxel_cache_for(state), "_clock", return_value=100.0) as clock:
             reason = _run(mine_return._recover_climb_pick(ex, state), ex, state)
-            self.assertIn("候选工作台不可达", reason)
+            self.assertIn("候选工作台不可达", reason.reason)
             world.blocked_destinations.clear()
             clock.return_value = 219
-            self.assertIn("候选工作台不可达", _run(mine_return._recover_climb_pick(ex, state), ex, state))
+            self.assertIn("候选工作台不可达", _run(mine_return._recover_climb_pick(ex, state), ex, state).reason)
             self.assertEqual(len(world.moves), 1)
             clock.return_value = 220
             self.assertIsNone(_run(mine_return._recover_climb_pick(ex, state), ex, state))
@@ -140,7 +140,7 @@ class MineExitRecoveryTests(unittest.TestCase):
                 ex, state = world.session()
                 reason = _run(mine_return._recover_climb_pick(ex, state), ex, state)
                 if target is None:
-                    self.assertIn("放台空间不足", reason)
+                    self.assertIn("放台空间不足", reason.reason)
                     self.assertEqual(world.items["crafting_table"], 1)
                 else:
                     self.assertIsNone(reason)
@@ -180,20 +180,20 @@ class MineExitRecoveryTests(unittest.TestCase):
         self.assertLessEqual(world.moves[0][2], 12)
         self.assertEqual(ex.acts, ["move_to"])
 
-    def test_no_route_keeps_last_pick_and_reopens_only_after_observed_change(self):
+    def test_no_route_keeps_last_pick_and_new_table_wakes_short_wait_early(self):
         blocks = _step_blocks("stone")
         del blocks[-1, 58, 0]
         world = _ReturnWorld(blocks, {"wooden_pickaxe": 1, "stick": 2, "cobblestone": 3}, held="wooden_pickaxe")
         world.remaining = 1
         ex, state = world.session()
         planner = CampaignPlanner(strategy="rule")
-        with self.assertRaises(EnvBlocked) as blocked:
-            drive(mine_return.return_to_surface_from_mine(ex, state), ex, state)
-        planner.record_environment_block(GatherWood(count=1), blocked.exception, state)
-        decision = planner.select(state, [])
-        with self.assertRaises(EnvBlocked):
-            drive(decision.skill, ex, state)
-        with patch("mcagent.skills.mine_return.monotonic", return_value=1e12) as clock:
+        with patch("mcagent.skills.mine_return.monotonic", return_value=100.0) as clock:
+            with self.assertRaises(EnvBlocked) as blocked:
+                drive(mine_return.return_to_surface_from_mine(ex, state), ex, state)
+            planner.record_environment_block(GatherWood(count=1), blocked.exception, state)
+            decision = planner.select(state, [])
+            with self.assertRaises(EnvBlocked):
+                drive(decision.skill, ex, state)
             mine_return.observe_mine_exit_recovery(ex, state)
             self.assertIsNone(planner.select(state, []).skill)
             self.assertIsNone(planner.make_relocate_skill(state))
@@ -208,7 +208,7 @@ class MineExitRecoveryTests(unittest.TestCase):
                 ticks += 1
                 self.assertLessEqual(ticks, 3, "changed terrain did not wake pick recovery")
                 world.blocks[-1, 59, 0] = "crafting_table"
-                clock.return_value += 31
+                clock.return_value += 10
 
             cfg = LoopConfig(enable_monitor=False, enable_roadside_scan=False, max_steps=1)
             MainLoop(world, state, ex, planner, config=cfg, log=lambda _: None, sleep=sleep).run()

@@ -31,7 +31,8 @@ from ..skills.furnace_lease import best_fuel_for
 from ..skills.iron import SmeltIron, has_active_iron_lease, has_ready_iron_lease
 from ..skills.items import AIR, PICKAXE_ORDER, PLACEABLE_BLOCKS, bare, best_axe, best_pickaxe
 from ..skills.mine_return import (
-    is_in_known_mine, mine_exit_pick_request, mine_exit_recovery_active, remember_mine_exit_block,
+    is_in_known_mine, mine_exit_pick_backoff_remaining, mine_exit_pick_recovery_cooling,
+    mine_exit_pick_request, mine_exit_recovery_active, remember_mine_exit_block,
 )
 from ..skills.mining import WATER_BLOCKS
 from ..skills.nether_portal import nether_preflight_missing
@@ -49,7 +50,7 @@ from ..skills.shelter_work import (
     night_pickaxe_target, shelter_mining_allowed, shelter_mining_safety_pause, shelter_mining_suspended,
     shelter_work_candidates,
 )
-from ..skills.sightline import STATION_EYE_REACH, eye_to_block_dist
+from ..skills.sightline import STATION_EYE_REACH, block_cell, eye_to_block_dist
 from ..skills.survival_camp import _can_sleep_now
 from ..skills.survey import SurveyIsland
 from ..skills.survival_farm import wheat_seed_search_ready
@@ -538,8 +539,9 @@ class _EnvironmentFailure:
                        FoodSourceWait.observe(error, state, now=now, startup=startup))
         predicate = error.missing_predicate
         if predicate == "mine_exit_pickaxe":
-            # The recovery wait owns its wake evidence, not a stance or a chunk.
-            return cls(error, False, None, None)
+            # A fallback that already hit the same blocker during handoff must not loop on the same cell.
+            site = (state.world_scope(), block_cell(state.pos)) if mine_exit_pick_recovery_cooling(state) else None
+            return cls(error, False, None, site)
         combined = error.wake_on == "cell_or_inventory_changed" and predicate not in _STANCE_ENV_PREDICATES
         regional = error.wake_on == "chunk_moved" or (combined and predicate not in _LOCAL_ENV_PREDICATES)
         pos = _environment_position(status) if regional else None
@@ -769,7 +771,10 @@ class _EnvironmentBlock:
             elif updated is not site:
                 self.blocked_sites[cell] = updated
         if self.pending is not None and self.pending.error.missing_predicate == "mine_exit_pickaxe":
-            if not mine_exit_recovery_active(state, prune=not read_only):
+            cooling_site = mine_exit_pick_recovery_cooling(state) and self.pending.observation == (
+                state.world_scope(), block_cell(state.pos),
+            )
+            if not mine_exit_recovery_active(state, prune=not read_only) and not cooling_site:
                 self.pending = None
         elif self.pending is not None:
             pending = self.pending.update_inventory(state)
@@ -1191,17 +1196,22 @@ class RulePlanner:
         block = self._environment_blocks.get(goal_key)
         return block.error if block else None
 
-    def _choose_mine_exit_pick_recovery(self, state: State) -> PlanDecision:
-        if not state.in_safe_mode:
-            due, item = mine_exit_pick_request(state)
+    def _choose_mine_exit_pick_recovery(self, state: State) -> Optional[PlanDecision]:
+        if state.in_safe_mode:
+            return None
+        due, item = mine_exit_pick_request(state)
+        if due:
             cls = self.registry.get("craft_gear")
-            if due and cls is not None and issubclass(cls, CraftGear) and skill_choice.meets_verification(cls, self.min_verified):
+            if cls is not None and issubclass(cls, CraftGear) and skill_choice.meets_verification(cls, self.min_verified):
                 skill = cls.for_mine_exit(item)
                 if not skill.is_cooling():
                     card_hit("C-165", "返表失镐，派发就地补镐或沿已知退路换位")
                     return PlanDecision(skill, "rule", "返表失镐，核实就地补镐或沿已知退路换位")
-        return PlanDecision(None, "idle", "返表失镐，避险等待配方、工作台或退路变化",
-                            idle_wake_on="mine_exit_pick_site_changed")
+        elif (remaining := mine_exit_pick_backoff_remaining(state)) > 0:
+            # This bounded wait is not an ordinary skill cooldown or a stuck-goal escalation.
+            return PlanDecision(None, "idle", "返表补镐短暂退避", cooldown_remaining_s=remaining,
+                                idle_wake_on="mine_exit_pick_backoff")
+        return None
 
     def _env_recovery_cell(self, state: State) -> tuple[str, int, int]:
         death_epoch = state.death_epoch
@@ -1921,7 +1931,9 @@ class RulePlanner:
         if shelter is not None:
             return self._choose_shelter_work(state, st, shelter)
         if mine_exit_recovery_active(state):
-            return self._choose_safety_escape(state) or self._choose_mine_exit_pick_recovery(state)
+            recovery = self._choose_safety_escape(state) or self._choose_mine_exit_pick_recovery(state)
+            if recovery is not None:
+                return recovery
 
         if state.in_safe_mode:
             if not self.target_goal and is_night_shelter_window(st):
@@ -2041,6 +2053,13 @@ class RulePlanner:
                 if (decision := self._night_surface_guard(state, st, reason)) is not None:
                     return decision
             return self._choose_safety_escape(state) or PlanDecision(None, "idle", "夜间险情，停止推进")
+        if (not state.in_safe_mode and st.get("on_ground") is not False
+                and not any(st.get(flag) for flag in ("in_water", "submerged", "in_lava", "on_fire"))
+                and mine_exit_pick_recovery_cooling(state)):
+            scout = self._try_make("scout_island", {"radius": 32}, state)
+            if scout is not None:
+                card_hit("C-326", "补镐等待释放后，交给探路技能优先尝试安全返表")
+                return PlanDecision(scout, "rule", "返表补镐暂缓，优先沿安全路线撤离")
         hp = float(st.get("health", 20))
 
         hostile = st.get("nearest_hostile") or {}
