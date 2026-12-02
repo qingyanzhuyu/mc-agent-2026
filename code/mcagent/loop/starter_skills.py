@@ -34,7 +34,9 @@ from ..skills.mine_return import (
     carve_crafting_table_recess, craft_mine_exit_pick, has_return_mine_trail, invalidate_mine_trails, is_underground_in_mine,
     prepare_crafting_table_spot, record_mine_trail, return_to_surface_from_mine,
 )
-from ..skills.mining import CARDINALS, SOLID_SUPPORT, MineStepUnsafe, MiningToolUnavailable, matches_fluid, prepare_mining_pick
+from ..skills.mining import (
+    CARDINALS, SOLID_SUPPORT, WATER_BLOCKS, MineStepUnsafe, MiningToolUnavailable, matches_fluid, prepare_mining_pick,
+)
 from ..skills.night_shelter import (
     hostile_clear, is_night_pickaxe_window, is_night_shelter_window, safe_for_night_work, shelter_at_stance,
 )
@@ -75,6 +77,7 @@ _STONE_BATCH_SIZE = 4
 _STARTER_HOP_S = 12.0
 _WOOD_STALL_CODES = frozenset({"stalled", "move_timeout", "timeout", "read_timeout"})
 _WOOD_CLUSTER_FAIL_CODES = _WOOD_STALL_CODES | {"path_not_found"}
+_WOOD_WATER_BLOCKS = WATER_BLOCKS | {"kelp", "kelp_plant", "seagrass", "tall_seagrass"}
 _STARTER_MOVE_FAILURES = _WOOD_STALL_CODES.union(NAV_FAIL_CODES)
 _STONE_STAND_CACHE = "mine_stone:stand"
 PEEL_SURFACE: tuple[str, ...] = ("grass_block", "dirt", "coarse_dirt", "podzol", "leaf_litter")
@@ -423,6 +426,19 @@ def _no_wood_blocked() -> EnvBlocked:
         "半径 64 内及已知原木台账均没有可砍的裸露原木（或均在保护区/不可达处）",
         missing_predicate="exposed_log", searched_volume="半径 64 + 共享原木台账", wake_on="chunk_moved",
     )
+
+
+def _is_submerged_wood_log(ex: "Executor", vc, pt: tuple[int, int, int], dim: str, *, force: bool = False) -> bool:
+    if bare(dim) != "overworld":
+        return False
+    x, y, z = pt
+    neighbors = [(x, y + 1, z), *((x + dx, y, z + dz) for dx, dz in CARDINALS)]
+    if y <= 61:
+        # 深水船体也可能只从底面露出；低海拔本身不是有水的证据。
+        neighbors.append((x, y - 1, z))
+    blocks = (vc.get_blocks_batch(ex.client, neighbors, dimension=dim, force=force) if vc is not None
+              else client_get_blocks_batch(ex.client, neighbors, use_cache=not force))
+    return any(bare(block.get("name")) in _WOOD_WATER_BLOCKS for block in blocks.values())
 
 
 def _is_floating_canopy_log(ex: "Executor", vc, pt: tuple[int, int, int], dim: str) -> bool:
@@ -2368,14 +2384,16 @@ class GatherWood(Skill):
 
     _axe_logs_spent = 0
 
-    def _cool_move_target(self, memo, vc, bad_positions, target, dim, code, block, *, high_target):
+    def _cool_move_target(self, memo, vc, bad_positions, target, dim, code, block, *, high_target, submerged=False):
         memo.mark_unreachable(target, dimension=dim, category="wood", error_code=code, block=block)
         width = below = above = 0
         if code in _WOOD_CLUSTER_FAIL_CODES:
             # 高位失败不封掉下方可能可达的同一树干。
             above = 4
-            if not high_target:
+            if submerged or not high_target:
                 width, below = 2, 4
+        elif submerged:
+            width = below = above = 2
         tx, ty, tz = target
         for x in range(tx - width, tx + width + 1):
             for y in range(ty - below, ty + above + 1):
@@ -2519,6 +2537,7 @@ class GatherWood(Skill):
         last_nav_err: Optional[Replan] = None
         used_recovery = False
         attempts = stale_memo_skips = consecutive_stalls = 0
+        skipped_submerged = False
         stalled_site: Optional[tuple[str, tuple[int, int, int]]] = None
         no_path_cell: Optional[tuple[int, int, int]] = None
         no_path_count = 0
@@ -2583,7 +2602,8 @@ class GatherWood(Skill):
                         bad_positions.add(pt)
                         continue
                     cands.append({"pos": [pt[0], pt[1], pt[2]], "name": entry.block, "from_memo": True, "memo_status": entry.status})
-                if not cands and cooled_wood and last_nav_err is None and stalled_site is None and total_logs(state) == start_logs:
+                if (not cands and cooled_wood and not skipped_submerged and last_nav_err is None
+                        and stalled_site is None and total_logs(state) == start_logs):
                     raise Replan("原木候选仍在寻路冷却，稍后重试或改换站位")
 
             if not cands:
@@ -2625,6 +2645,16 @@ class GatherWood(Skill):
                     stale_memo_skips += 1
                     continue
 
+            if _is_submerged_wood_log(ex, vc, t_key, dim):
+                card_hit("C-356", "观察到原木邻水，跳过并冷却沉船原木簇")
+                self._cool_move_target(
+                    memo, vc, bad_positions, t_key, dim, "submerged_log", chosen["name"],
+                    high_target=False, submerged=True,
+                )
+                skipped_submerged = True
+                stale_memo_skips += 1
+                continue
+
             if (eye_to_block_dist(st, target) > FAST_DIG_REACH
                     and _is_floating_canopy_log(ex, vc, t_key, dim)):
                 bad_positions.update((t_key[0], t_key[1] + dy, t_key[2]) for dy in range(5))
@@ -2649,11 +2679,17 @@ class GatherWood(Skill):
                         result = _bounded_move_to(ex, target, rng=3)
                     except Replan as e:
                         code = _starter_move_failure(ex, e)
+                        # Executor 会把 HTTP ReadTimeout 归一为 timeout；此处也覆盖显式 read_timeout。
+                        submerged = code in ("read_timeout", "timeout", "path_not_found") and _is_submerged_wood_log(
+                            ex, vc, t_key, dim, force=True,
+                        )
+                        if submerged:
+                            card_hit("C-356", "原木寻路失败后确认邻水，按沉船簇冷却")
                         retry_nearest = True
                         if code == "stalled":
                             stalled_site = move_site
                         failed_move = rec("move_to", pos=target, error_code=code)
-                        if code == "path_not_found":
+                        if code == "path_not_found" and not submerged:
                             move_cell = block_cell(cur)
                             no_path_count = no_path_count + 1 if no_path_cell == move_cell else 1
                             no_path_cell = move_cell
@@ -2674,7 +2710,8 @@ class GatherWood(Skill):
                         finally:
                             if not escaped:
                                 self._cool_move_target(
-                                    memo, vc, bad_positions, t_key, dim, code, chosen["name"], high_target=high_target,
+                                    memo, vc, bad_positions, t_key, dim, code, chosen["name"],
+                                    high_target=high_target, submerged=submerged,
                                 )
                         if escaped:
                             # 卡的是旧站位而非目标；已确认移位，可从新站位重新选目标。

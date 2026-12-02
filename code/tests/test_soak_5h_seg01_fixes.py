@@ -1,6 +1,6 @@
 """5h soak seg-01 故障回归离线单测（verified: offline）。
 
-覆盖 seg-01 实测确认的三类根因：
+覆盖 seg-01 实测确认的故障：
 1. `smelt_iron` 进度已达成后石镐耗尽（或死后清包），下游目标（如 `obtain_armor` / `iron_tools`）
    的补料技能 `smelt_iron` 被 `blocked()` 阻塞时，策略层应沿该技能对应目标的 `prereq_goals`
    自动恢复未满足的 `must_hold_for_children` 工具/工作站前置（如 `upgrade_tools` 补石镐）。
@@ -9,22 +9,28 @@
    而应先收敛站位并按最新站位重新观测阶梯落点。
 3. `SmeltIron._mine()` 在 `move_to` / `clear_line_of_sight` 可能导致服务端自动切换手持物品
    （如 `wooden_hoe`）后，开挖目标铁矿前必须无条件复核并重新装备合规镐子，避免 `INC-005`。
+4. `GatherWood` 在沉船水域不逐块寻路，水下目标及其邻域应一并避开。
 """
 from __future__ import annotations
 
 import unittest
 from unittest.mock import patch
 
+from requests.exceptions import ReadTimeout
+
+from mcagent.client import ApiError
 from mcagent.loop import RulePlanner, reset_world_memo
 from mcagent.loop.goals import GOAL_STAGES
-from mcagent.runtime import Replan, State
+from mcagent.loop.starter_skills import GatherWood
+from mcagent.runtime import EnvBlocked, Replan, State
 from mcagent.skills import base as skill_base
 from mcagent.skills.iron import SmeltIron, reset_iron_memo
 from mcagent.skills.mining import MineStepUnsafe, mine_step
 from mcagent.skills.testing import GridWorld, drive
-from mcagent.skills.voxel_cache import reset_all_voxel_caches
-from mcagent.skills.world_memo import reset_all_world_memos
+from mcagent.skills.voxel_cache import reset_all_voxel_caches, voxel_cache_for
+from mcagent.skills.world_memo import memo_for, reset_all_world_memos
 from tests.test_iron_reach_integration import _ReachIronWorld, _furnace_view
+from tests.test_loop_soak import RichGridWorld
 
 
 class _TransientStanceProspectWorld(_ReachIronWorld):
@@ -215,6 +221,68 @@ class Soak5hSeg01FixesTests(unittest.TestCase):
         drive(SmeltIron(count=1), ex, state)
         self.assertEqual(world.dug_ore_with, ["stone_pickaxe"])
         self.assertGreaterEqual(state.count("iron_ingot"), 1)
+
+
+class GatherWoodShipwreckTests(unittest.TestCase):
+    def setUp(self) -> None:
+        reset_world_memo()
+        self.addCleanup(reset_world_memo)
+
+    def test_submerged_shipwreck_is_skipped_and_neighbor_is_cooled(self):
+        ship, neighbor = (5153, 54, 25647), (5155, 53, 25648)
+        for wet_cell, fluid in (
+            ((5153, 55, 25647), "water"),
+            ((5152, 54, 25647), "kelp_plant"),
+            ((5153, 53, 25647), "water"),
+        ):
+            with self.subTest(wet_cell=wet_cell, fluid=fluid):
+                world = RichGridWorld(pos=(5145.5, 63, 25647.5), blocks={
+                    ship: "oak_log", neighbor: "oak_log", wet_cell: fluid,
+                })
+                ex, state = world.session()
+                with self.assertRaises(EnvBlocked) as blocked:
+                    drive(GatherWood(count=1), ex, state)
+                self.assertEqual(blocked.exception.missing_predicate, "exposed_log")
+                self.assertNotIn("move_to", ex.acts)
+                self.assertNotIn("dig", ex.acts)
+                cache = voxel_cache_for(state)
+                self.assertTrue(cache.is_unreachable("gather_wood", neighbor))
+                self.assertFalse(cache.is_unreachable("gather_wood", neighbor, dimension="the_nether"))
+
+    def test_move_failure_with_new_water_evidence_cools_cluster_and_changes_target(self):
+        ship, neighbor, second, third = (8, 54, 0), (9, 53, 1), (16, 54, 0), (24, 54, 0)
+        for error in (ApiError("read_timeout", "boat route timeout"),
+                      ReadTimeout("boat route HTTP timeout"),
+                      ApiError("path_not_found", "boat route missing")):
+            with self.subTest(error=error):
+                world = RichGridWorld(
+                    pos=(0.5, 48, 0.5), blocks=dict.fromkeys((ship, neighbor, second, third), "oak_log")
+                )
+                ex, state = world.session()
+                original_move = world.move_to
+                is_no_path = getattr(error, "code", None) == "path_not_found"
+                attempted = []
+
+                def move(*args, pos=None, **kwargs):
+                    cell = tuple(pos)
+                    attempted.append(cell)
+                    if cell == ship:
+                        world.blocks[(8, 55, 0)] = "water"
+                        raise error
+                    if cell == second and not is_no_path:
+                        raise error
+                    return original_move(*args, pos=pos, **kwargs)
+
+                with patch.object(world, "move_to", side_effect=move):
+                    if is_no_path:
+                        drive(GatherWood(count=1), ex, state)
+                        self.assertEqual(state.count("oak_log"), 1)
+                    else:
+                        with self.assertRaisesRegex(Replan, "连续两个树簇"):
+                            drive(GatherWood(count=1), ex, state)
+                        self.assertEqual(memo_for(state).get_spiral_cursor()["sector"], 1)
+                self.assertEqual(attempted, [ship, second])
+                self.assertTrue(voxel_cache_for(state).is_unreachable("gather_wood", neighbor))
 
 
 if __name__ == "__main__":
