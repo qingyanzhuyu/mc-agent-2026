@@ -7,6 +7,8 @@ import unittest
 from dataclasses import replace
 from unittest.mock import patch
 
+from requests import ReadTimeout
+
 from mcagent.client import ApiError
 from mcagent.loop import CampaignPlanner, RulePlanner
 from mcagent.loop.goals import GOAL_MAP
@@ -14,6 +16,7 @@ from mcagent.loop.starter_skills import ScoutIsland, reset_world_memo
 from mcagent.runtime import EnvBlocked, Replan
 from mcagent.skills import REGISTRY
 from mcagent.skills import base as skill_base
+from mcagent.skills.furnace_lease import lease_book_for
 from mcagent.skills.iron import SmeltIron, _OreExclusions, _UnsafeOreBatch, reset_iron_memo
 from mcagent.skills.iron_gear import CraftIronGear
 from mcagent.skills.iron_lava import FillLavaBucket
@@ -1553,6 +1556,137 @@ class SmeltIronTests(unittest.TestCase):
             _, _, state = self.run_skill(world, count=3)
             self.assertEqual(state.count("iron_ingot"), 3)
             self.assertFalse(any(op == "dig" for op, _ in world.calls))
+
+    def test_old_furnace_timeout_skips_to_next_furnace_and_allows_verified_new_stance(self):
+        old, other = (5, 64, 0), (3, 64, 2)
+        arrived = [3.5, 64, 0.5]
+        world = IronWorld(items={}, blocks={old: "furnace", other: "furnace"})
+        ex, state = world.session()
+        book = lease_book_for(state)
+        views = iter([view(output=1), view(), view(output=1), view(output=1)])
+
+        def read(target, **kwargs):
+            if tuple(target["pos"]) == old and world.st["pos"] == arrived and state.count("iron_ingot") == 0:
+                raise ApiError("window_timeout", "windowOpen")
+            return next(views)
+
+        def arrive(*args, **kwargs):
+            world.st["pos"] = arrived
+            return {"pos": arrived}
+
+        with (
+            patch.object(book, "_clock", return_value=100.0),
+            patch.object(world, "move_to", side_effect=arrive) as move,
+            patch.object(world, "window_view", side_effect=read) as opens,
+        ):
+            drive(SmeltIron(count=1), ex, state)
+            self.assertEqual(state.count("iron_ingot"), 1)
+            with self.assertRaisesRegex(Replan, "缺石镐"):
+                drive(SmeltIron(count=1), ex, state)
+            world.st["pos"] = [5.5, 64, 2.5]
+            drive(SmeltIron(count=1), ex, state)
+            world.st["pos"] = arrived
+            drive(SmeltIron(count=1), ex, state)
+
+        move.assert_called_once()
+        self.assertEqual([tuple(c.args[0]["pos"]) for c in opens.call_args_list], [old, other, other, old, old])
+        self.assertEqual([tuple(data["target"]["pos"]) for op, data in world.calls if op == "window_act"],
+                         [other, old, old])
+        self.assertEqual(state.count("iron_ingot"), 3)
+        self.assertIn(old, memo_for(state).stations("furnace"))
+        self.assertEqual(book.active_leases(), [])
+
+    def test_old_furnace_retry_requires_verified_stance_or_expiry_and_is_scoped(self):
+        old = (2, 64, 0)
+        for wake in ("expiry", "dimension"):
+            with self.subTest(wake=wake):
+                world = IronWorld(items={}, blocks={old: "furnace"})
+                ex, state = world.session()
+                book = lease_book_for(state)
+                with (
+                    patch.object(book, "_clock", return_value=100.0) as clock,
+                    patch.object(world, "window_view", side_effect=[
+                        ApiError("window_timeout", "windowOpen"), view(output=1),
+                    ]) as opens,
+                    patch.object(world, "move_to", wraps=world.move_to) as move,
+                ):
+                    with self.assertRaisesRegex(Replan, "缺石镐"):
+                        drive(SmeltIron(count=1), ex, state)
+                    clock.return_value = 219.9
+                    world.st["pos"] = [-2.5, 64.0, 0.5]
+                    with self.assertRaisesRegex(Replan, "缺石镐"):
+                        drive(SmeltIron(count=1), ex, state)
+                    world.st["pos"] = [0.5, 64.0, 0.5]
+                    with self.assertRaisesRegex(Replan, "缺石镐"):
+                        drive(SmeltIron(count=1), ex, state)
+                    opens.assert_called_once()
+                    move.assert_not_called()
+                    if wake == "expiry":
+                        clock.return_value = 220.0
+                    else:
+                        world.st["dimension"] = "the_nether"
+                    drive(SmeltIron(count=1), ex, state)
+                    self.assertEqual(state.count("iron_ingot"), 1)
+
+    def test_loading_uses_another_furnace_or_places_spare_when_old_window_is_deferred(self):
+        old, other = (1, 64, 0), (2, 64, 0)
+        for spare in (False, True):
+            with self.subTest(spare=spare):
+                world = IronWorld(items={}, blocks={old: "furnace"}, views=[view(), view(output=1), view()])
+                ex, state = world.session()
+                read = world.window_view
+
+                def read_other(target, **kwargs):
+                    if tuple(target["pos"]) == old:
+                        raise ApiError("window_timeout", "windowOpen")
+                    return read(target, **kwargs)
+
+                with (
+                    patch.object(lease_book_for(state), "_clock", return_value=100.0),
+                    patch.object(world, "window_view", side_effect=read_other) as opens,
+                ):
+                    with self.assertRaisesRegex(Replan, "缺石镐"):
+                        drive(SmeltIron(count=1), ex, state)
+                    world.items.update(raw_iron=1, coal=1)
+                    if spare:
+                        world.items["furnace"] = 1
+                    else:
+                        world.blocks[other] = "furnace"
+                    drive(SmeltIron(count=1, async_lease=False), ex, state)
+                self.assertEqual(state.count("iron_ingot"), 1)
+                self.assertEqual(world.blocks[old], "furnace")
+                placed = [tuple(data["pos"]) for op, data in world.calls if op == "place"]
+                self.assertEqual(len(placed), int(spare))
+                destinations = placed if spare else [other]
+                self.assertEqual([tuple(c.args[0]["pos"]) for c in opens.call_args_list], [old, *destinations * 3])
+                self.assertEqual([tuple(data["target"]["pos"]) for op, data in world.calls if op == "window_act"],
+                                 destinations * 3)
+
+    def test_old_furnace_probe_propagates_non_open_errors_and_take_timeout(self):
+        old, other = (2, 64, 0), (0, 64, 2)
+
+        def transport_timeout(*args, **kwargs):
+            raise ApiError("network", "ReadTimeout") from ReadTimeout()
+
+        for error in (
+            ApiError("window_timeout", "windowOpen", {"cause": "hurt"}),
+            ApiError("timeout", "Event windowOpen did not fire within timeout of 20000ms"),
+            transport_timeout,
+        ):
+            with self.subTest(error=error):
+                world = IronWorld(items={}, blocks={old: "furnace", other: "furnace"}, views=[view(output=1)])
+                ex, state = world.session()
+                with patch.object(world, "window_view", side_effect=error) as opens:
+                    with self.assertRaisesRegex(Replan, "window_timeout|timeout|network"):
+                        drive(SmeltIron(count=1), ex, state)
+                    opens.assert_called_once()
+                with patch.object(world, "window_act", side_effect=ApiError("window_timeout", "windowOpen")) as acts:
+                    with self.assertRaisesRegex(Replan, "window_timeout"):
+                        drive(SmeltIron(count=1), ex, state)
+                    acts.assert_called_once()
+                    self.assertEqual(tuple(acts.call_args.args[0]["pos"]), old)
+                drive(SmeltIron(count=1), ex, state)
+                self.assertEqual(state.count("iron_ingot"), 1)
 
     def test_fake_mining_arrival_skips_route_across_retries_until_dimension_changes(self):
         ore = [6, 64, 0]

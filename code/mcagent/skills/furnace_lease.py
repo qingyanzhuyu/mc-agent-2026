@@ -171,10 +171,15 @@ class IronWindowDeferred(Replan):
     """Window pickup is already throttled by the lease book, not by skill goal."""
 
 
+_WorldScope = tuple[str, int, int]
+_WindowRetryMode = Literal["normal", "in_place", "deferred"]
+
+
 @dataclass
 class _IronWindowBackoff:
     until: float
     stances: dict[Cell, float]
+    scope: _WorldScope | None  # None for an active lease; ordinary probes use the current life/dimension.
 
 
 @dataclass
@@ -192,7 +197,6 @@ class FurnaceLease:
     consumer: str
     returns_empty_bucket: bool = False
     pickup_failures: int = 0
-    _window_backoff: _IronWindowBackoff | None = field(default=None, repr=False, compare=False)
     food_approach_backoff: tuple[float, Point3] | None = field(default=None, repr=False, compare=False)
 
 
@@ -203,6 +207,7 @@ class FurnaceLeaseBook:
         self._clock = clock
         self._lock = threading.RLock()
         self._leases: dict[tuple[str, tuple[int, int, int]], FurnaceLease] = {}
+        self._iron_window_backoffs: dict[tuple[str, Cell], _IronWindowBackoff] = {}
         # Route failures outlive lease release; starting in another area does not erase them.
         self._iron_approach_failures: dict[tuple[str, tuple[int, int, int], tuple[int, int, int]], float] = {}
 
@@ -231,6 +236,7 @@ class FurnaceLeaseBook:
         )
         with self._lock:
             self._leases[(dim, cell)] = lease
+            self._iron_window_backoffs.pop((dim, cell), None)
         if reservation_book is not None and state is not None and consumer:
             reservation_book.move_to_container(state, consumer, raw_input, count)
             if fuel_item and type(fuel_count) is int and fuel_count >= 1:
@@ -313,7 +319,9 @@ class FurnaceLeaseBook:
             )
         if restored:
             with self._lock:
-                self._leases.update(restored)
+                for key, lease in restored.items():
+                    self._leases[key] = lease
+                    self._iron_window_backoffs.pop(key, None)
         return len(restored)
 
     def _list_leases(self, *, dimension: str | None = None, cutoff: float | None = None) -> list[FurnaceLease]:
@@ -344,8 +352,10 @@ class FurnaceLeaseBook:
 
     def complete_lease(self, pos: Sequence[int | float], *, dimension: str = "overworld") -> Optional[FurnaceLease]:
         """Pop and return the active lease at `(dimension, pos)` if present."""
+        key = (_norm_dim(dimension), _norm_pos(pos))
         with self._lock:
-            return self._leases.pop((_norm_dim(dimension), _norm_pos(pos)), None)
+            self._iron_window_backoffs.pop(key, None)
+            return self._leases.pop(key, None)
 
     def iron_approach_deferred(
         self, pos: Sequence[int | float], *, dimension: str, origin: tuple[int, int, int],
@@ -379,42 +389,86 @@ class FurnaceLeaseBook:
             if lease.pickup_failures >= _IRON_LEASE_MAX_PICKUP_FAILURES:
                 self.record_iron_approach_failure(lease.pos, dimension=lease.dimension, origin=origin)
                 del self._leases[key]
+                self._iron_window_backoffs.pop(key, None)
             else:
                 lease.ready_at = max(
                     lease.ready_at, self._clock() + IRON_LEASE_PICKUP_LEAD_S + _IRON_LEASE_PICKUP_RETRY_S,
                 )
 
-    def iron_window_retry_mode(self, lease: FurnaceLease, origin: Cell) -> Literal["normal", "in_place", "deferred"]:
-        """During backoff, only untried stances may attempt an in-place open."""
+    def _iron_window_retry_mode(
+        self, key: tuple[str, Cell], origin: Cell, *, scope: _WorldScope | None = None,
+    ) -> _WindowRetryMode:
         with self._lock:
-            retry = lease._window_backoff
+            retry = self._iron_window_backoffs.get(key)
             now = self._clock()
-            if retry is None or retry.until <= now:
+            if retry is None or retry.scope != scope or retry.until <= now:
                 return "normal"
             return "deferred" if retry.stances.get(origin, now) > now else "in_place"
 
+    def iron_window_retry_mode(self, lease: FurnaceLease, origin: Cell) -> _WindowRetryMode:
+        """During backoff, only untried stances may attempt an in-place open."""
+        return self._iron_window_retry_mode((lease.dimension, lease.pos), origin)
+
+    def unleased_iron_window_retry_mode(
+        self, pos: Sequence[int | float], origin: Cell, *, scope: _WorldScope,
+    ) -> _WindowRetryMode:
+        return self._iron_window_retry_mode((scope[0], _norm_pos(pos)), origin, scope=scope)
+
+    def _record_iron_window_backoff(
+        self, key: tuple[str, Cell], origins: tuple[Cell, ...], *, scope: _WorldScope | None = None,
+    ) -> bool:
+        now = self._clock()
+        backoffs = self._iron_window_backoffs
+        if scope is not None:
+            # Expired ordinary entries need no history; leases distinguish a repeat failure.
+            for stale in [k for k, retry in backoffs.items()
+                          if retry.scope is not None and (retry.scope != scope or retry.until <= now)]:
+                del backoffs[stale]
+        prior = backoffs.get(key)
+        first = prior is None
+        until = now + (_IRON_WINDOW_RETRY_S if scope is None and first else _IRON_WINDOW_REPEAT_RETRY_S)
+        stances = {cell: end for cell, end in prior.stances.items() if end > now} if prior else {}
+        stances.update((cell, until) for cell in origins)
+        backoffs[key] = _IronWindowBackoff(until, stances, scope)
+        return first
+
     def record_iron_window_timeout(self, lease: FurnaceLease, origins: tuple[Cell, ...]) -> bool:
+        key = (lease.dimension, lease.pos)
         with self._lock:
-            if self._leases.get((lease.dimension, lease.pos)) is not lease:
+            if self._leases.get(key) is not lease:
                 return False
-            now = self._clock()
-            prior = lease._window_backoff
-            until = now + (_IRON_WINDOW_RETRY_S if prior is None else _IRON_WINDOW_REPEAT_RETRY_S)
-            stances = {cell: end for cell, end in prior.stances.items() if end > now} if prior else {}
-            stances.update((cell, until) for cell in origins)
-            lease._window_backoff = _IronWindowBackoff(until, stances)
-        card_hit("C-190", "铁炉首次开窗超时，暂缓 60 秒" if prior is None else "铁炉再次开窗超时，暂缓 120 秒")
+            first = self._record_iron_window_backoff(key, origins)
+        card_hit("C-190", "铁炉首次开窗超时，暂缓 60 秒" if first else "铁炉再次开窗超时，暂缓 120 秒")
         return True
+
+    def record_unleased_iron_window_timeout(
+        self, pos: Sequence[int | float], origin: Cell, *, scope: _WorldScope,
+    ) -> bool:
+        key = (scope[0], _norm_pos(pos))
+        with self._lock:
+            if key in self._leases:
+                return False
+            self._record_iron_window_backoff(key, (origin,), scope=scope)
+            return True
 
     def defer_iron_window_stance(self, lease: FurnaceLease, origin: Cell) -> None:
         """Do not redispatch an occluded/unsafe stance; this is not a window failure."""
         with self._lock:
-            if (retry := lease._window_backoff) is not None:
+            key = (lease.dimension, lease.pos)
+            if self._leases.get(key) is lease and (retry := self._iron_window_backoffs.get(key)) is not None:
                 retry.stances[origin] = retry.until
 
     def clear_iron_window_backoff(self, lease: FurnaceLease) -> None:
         with self._lock:
-            lease._window_backoff = None
+            key = (lease.dimension, lease.pos)
+            if self._leases.get(key) is lease:
+                self._iron_window_backoffs.pop(key, None)
+
+    def clear_unleased_iron_window_backoff(self, pos: Sequence[int | float], *, scope: _WorldScope) -> None:
+        key = (scope[0], _norm_pos(pos))
+        with self._lock:
+            if (retry := self._iron_window_backoffs.get(key)) is not None and retry.scope == scope:
+                del self._iron_window_backoffs[key]
 
     def update_after_pickup(
         self, lease: FurnaceLease, *, count: int, wait_for_bucket: bool, batch_done: bool,
@@ -428,15 +482,17 @@ class FurnaceLeaseBook:
             lease.pickup_failures = 0
             if batch_done and not wait_for_bucket:
                 del self._leases[key]
+                self._iron_window_backoffs.pop(key, None)
             elif lease.expected_output == "iron_ingot":
                 # If we arrived just before the last item, yield back to the planner
                 # instead of dispatching the same pickup again on the next tick.
                 lease.ready_at = max(lease.ready_at, self._clock() + IRON_LEASE_PICKUP_LEAD_S + 1.0)
 
     def clear(self) -> None:
-        """Remove all active leases."""
+        """Remove all active leases and open backoffs."""
         with self._lock:
             self._leases.clear()
+            self._iron_window_backoffs.clear()
 
 
 _REGISTRY_LOCK = threading.Lock()
@@ -553,7 +609,7 @@ def load_and_lease(
     )
 
 
-def _window_open_timeout(exc: Replan) -> ApiError | None:
+def window_open_timeout(exc: Replan) -> ApiError | None:
     cause = exc.__cause__
     if not isinstance(cause, ApiError) or str(exc) != str(cause):
         return None  # e.g. Executor preemption wrapping a late window_timeout.
@@ -576,7 +632,7 @@ def view_iron_lease(
     try:
         view = ex.window_view(target, retries=0)
     except Replan as exc:
-        cause = _window_open_timeout(exc)
+        cause = window_open_timeout(exc)
         if cause is not None and book.record_iron_window_timeout(lease, origins):
             raise IronWindowDeferred(str(exc)) from cause
         raise
