@@ -298,10 +298,17 @@ class ReachCheckTests(unittest.TestCase):
         blocks.update({(3, 64, 0): "stone", (4, 64, 0): "stone"})
         world = GridWorld(blocks=blocks)
         ex, state = world.session()
+
+        def walk_flat(ex, state, landing, **kwargs):
+            if landing[1] != state.pos[1]:
+                return False
+            return (yield from self._walk(ex, state, landing, **kwargs))
+
+        # The last short pulse is blocked; the stair-specific fallback still gets its turn.
         with self._stall_first_move(world), \
                 patch("mcagent.skills.reach_check.sleep", side_effect=lambda _: world.st.update(on_ground=True)), \
                 patch("mcagent.skills.reach_check.nav_control.available", return_value=True), \
-                patch("mcagent.skills.reach_check.nav_control.control_step_to", side_effect=self._walk), \
+                patch("mcagent.skills.reach_check.nav_control.control_step_to", side_effect=walk_flat), \
                 patch("mcagent.skills.reach_check.nav_control.control_climb_stair", side_effect=self._climb):
             result, events = self._approach(ex, state, (4.5, 65, 0.5), rng=1)
 
@@ -309,7 +316,69 @@ class ReachCheckTests(unittest.TestCase):
         self.assertEqual([(stage, ok) for stage, ok, _ in events],
                          [("pathfinder", False), ("step", False), ("ascend", True)])
         self.assertEqual([m["pos"] for name, m in world.calls if name == "move_to"],
-                         [[2.5, 64, 0.5], [3.5, 65, 0.5]])
+                         [[1.5, 64, 0.5], [2.5, 64, 0.5], [3.5, 65, 0.5]])
+
+    def _control_landing(self, pos, *, jump=False):
+        def land(world, **keys):
+            self.assertTrue(keys["forward"])
+            self.assertEqual(bool(keys.get("jump")), jump)
+            x, _, z = world.st["pos"]
+            heading = math.atan2(x - pos[0], z - pos[2])
+            self.assertAlmostEqual(math.cos(keys["yaw"] - heading), 1)
+            world.st["pos"] = list(pos)
+            return world.status()
+        return land
+
+    def test_non_cardinal_one_block_rise_and_drop_take_supported_intermediate_steps(self):
+        uphill = {(0, 63 if z < 3 else 64, z): "stone" for z in range(5)}
+        downhill = {(x, 63 if x == 0 else 62, 0): "stone" for x in range(4)}
+        for blocks, landings, final_jump in (
+            (uphill, [(0.5, 64, 1.5), (0.5, 64, 2.5), (0.5, 65, 3.5)], True),
+            (downhill, [(1.5, 63, 0.5), (2.5, 63, 0.5)], False),
+        ):
+            target = landings[-1]
+            with self.subTest(target=target):
+                world = ScriptedWorld(blocks=blocks)
+                world.queue("move_to", ApiError("path_not_found", "寻路未找到台阶"))
+                for i, landing in enumerate(landings):
+                    world.queue("control", self._control_landing(landing, jump=final_jump and i == len(landings) - 1),
+                                {"released": True})
+
+                result, events = self._approach(*world.session(), target)
+
+                self.assertTrue(result["ok"], result)
+                self.assertEqual(result["pos"], list(target))
+                self.assertEqual(events[-1], ("step", True, "arrived"))
+                world.assert_exhausted()
+
+    def test_flat_approach_uses_supported_cardinal_step_when_corridor_has_no_stance(self):
+        world = ScriptedWorld(blocks={(0, 63, 0): "stone", (0, 63, 1): "stone"})
+        world.queue("move_to", ApiError("path_not_found", "直行没有地板"))
+        world.queue("control", self._control_landing((0.5, 64, 1.5)), {"released": True})
+
+        result, events = self._approach(*world.session(), (5.5, 64, 2.5), rng=5.2)
+
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["pos"], [0.5, 64, 1.5])
+        self.assertEqual(events[-1], ("step", True, "arrived"))
+        world.assert_exhausted()
+
+    def test_solid_target_accepts_other_side_in_original_range_only_if_reached(self):
+        blocks = {(0, 65, 1): "stone", (1, 64, 1): "stone", (2, 63, -1): "stone",
+                  (2, 64, 0): "crafting_table"}
+        for allowed in (True, False):
+            with self.subTest(allowed=allowed):
+                world = ScriptedWorld(pos=(0.5, 66, 1.5), blocks=blocks)
+                world.queue("move_to", ApiError("target_solid", "工作台不能站立"))
+                landing = (1.5, 65, 1.5)
+                world.queue("control", self._control_landing(landing), {"released": True})
+
+                result, events = self._approach(*world.session(), (2, 64, 0), rng=2,
+                                                reached=lambda st: allowed and st["pos"] == list(landing))
+
+                self.assertEqual(result["ok"], allowed, result)
+                self.assertEqual([ok for stage, ok, _ in events if stage == "descend"], [allowed])
+                world.assert_exhausted()
 
     def _control_to(self, *pos):
         def reply(world, **_):

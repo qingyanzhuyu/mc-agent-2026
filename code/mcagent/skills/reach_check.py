@@ -144,12 +144,14 @@ def _safe_soft_roof(block):
     return name and not nav._wet_block(block) and name not in nav._UNSAFE_ROOF_BLOCKS and name != "void_air"
 
 
-def _soft_step(ex, state, landing, check, allow_edits, *, unstick=True):
+def _soft_step(ex, state, landing, check, allow_edits, *, unstick=True, arrived=None):
     if not nav_control.available(ex) or not landing:
         return False
     if (yield from nav_control.control_step_to(ex, state, landing, max_steps=2)):
         return True
     st = check()
+    if st.get("on_ground") is not True or nav._wet(st) or (arrived is not None and arrived(st)):
+        return False
     x, y, z = block_cell(st["pos"])
     tx, ty, tz = block_cell(landing)
     if allow_edits and abs(tx - x) + abs(tz - z) == 1 and ty in (y, y + 1):
@@ -172,9 +174,61 @@ def _soft_step(ex, state, landing, check, allow_edits, *, unstick=True):
             st = check()
         if (yield from nav_control.control_step_to(ex, state, landing, max_steps=2)):
             return True
+        st = check()
+        if st.get("on_ground") is not True or nav._wet(st) or (arrived is not None and arrived(st)):
+            return False
     if unstick:
         yield from nav_control.control_unstick(ex, state, landing)
     return False
+
+
+def _cardinal_neighbor(a, b):
+    return abs(a[0] - b[0]) + abs(a[2] - b[2]) == 1
+
+
+def _step_approach(ex, state, goal, check, allow_edits, *, arrived, deadline):
+    if not nav_control.available(ex):
+        return
+    target = block_cell(goal)
+    for hop in range(4):
+        st = check()
+        if monotonic() >= deadline or st.get("on_ground") is not True or nav._wet(st) or arrived(st):
+            return
+        pos = st["pos"]
+        origin = x, y, z = block_cell(pos)
+        far = _horizontal(pos, goal) > _STEP_RANGE
+        non_cardinal = y != target[1] and not _cardinal_neighbor(origin, target)
+        if not (far or non_cardinal):
+            if hop:
+                yield from nav_control.control_step_to(ex, state, goal, max_steps=2)
+            else:
+                yield from _soft_step(ex, state, goal, check, allow_edits, arrived=arrived)
+            return
+
+        dim = str(st.get("dimension") or "overworld")
+        center = _center(origin)
+        candidates = nav._corridor_waypoints(center, goal, 2.5, grade=(-1, 1))
+        candidates = [c for c in candidates if c != origin and (c[1] == y or _cardinal_neighbor(origin, c))
+                      and abs(c[1] - target[1]) <= 1 and _horizontal(pos, _center(c)) <= _STEP_RANGE]
+        candidates.sort(key=lambda c: not _cardinal_neighbor(origin, c))
+        waypoint = nav._stand_waypoint(ex, state, dim, candidates)
+        side_step = waypoint is None and y == target[1]
+        if side_step:
+            distance = math.dist(center, goal)
+            sides = [(x + dx, y, z + dz) for dx, dz in CARDINALS]
+            sides.sort(key=lambda c: math.dist(_center(c), goal))
+            waypoint = nav._stand_waypoint(ex, state, dim,
+                                           [c for c in sides if math.dist(_center(c), goal) < distance])
+        if waypoint is None or monotonic() >= deadline:
+            return
+        if far and not hop and not side_step:
+            card_hit("C-405", "近水平寻路失败且目标超出短控范围，先短控到已确认的近格")
+        if side_step:
+            card_hit("C-422", "平地走廊无站位，改走朝向目标的可站四邻格")
+        elif non_cardinal or hop or waypoint[1] != y:
+            card_hit("C-422", "短控先走已确认的中间格，落地后重算下一步")
+        if not (yield from nav_control.control_step_to(ex, state, waypoint, max_steps=2)):
+            return
 
 
 def _collect_fill(ex, state, check, deadline, *, max_cuts):
@@ -244,7 +298,7 @@ def _clear_climb_obstacles(ex, state, obstacles, origin, check, deadline):
     return True
 
 
-def _ascending(ex, state, dest, rng, check, allow_edits, deadline):
+def _ascending(ex, state, dest, arrived, check, allow_edits, deadline):
     if not nav_control.available(ex):
         return False
     placed = 0
@@ -254,13 +308,13 @@ def _ascending(ex, state, dest, rng, check, allow_edits, deadline):
         if monotonic() >= deadline or st.get("on_ground") is not True or nav._wet(st):
             break
         origin = x, y, z = block_cell(st["pos"])
-        if _fits(st["pos"], dest, rng):
+        if arrived(st):
             return True
         dest_y = block_cell(dest)[1]
         if y >= dest_y:
             if y == dest_y and _horizontal(st["pos"], dest) <= _STEP_RANGE:
                 card_hit("C-423", "已爬到目标高度，补一次水平短步")
-                yield from _soft_step(ex, state, dest, check, allow_edits, unstick=False)
+                yield from _soft_step(ex, state, dest, check, allow_edits, unstick=False, arrived=arrived)
             break
         if climbed == 6:
             break
@@ -347,7 +401,7 @@ def _ascending(ex, state, dest, rng, check, allow_edits, deadline):
         if not moved:
             break
     st = check()
-    return st.get("on_ground") is True and not nav._wet(st) and _fits(st["pos"], dest, rng)
+    return st.get("on_ground") is True and not nav._wet(st) and arrived(st)
 
 
 def _short_climb_approach(ex, state, goal, check, deadline):
@@ -379,7 +433,7 @@ def _short_climb_approach(ex, state, goal, check, deadline):
     return advanced
 
 
-def _descending(ex, state, dest, rng, check, allow_edits, deadline):
+def _descending(ex, state, dest, arrived, check, allow_edits, deadline):
     visited = set()
     dest_y = block_cell(dest)[1]
     state.refresh_inventory(ex.client)
@@ -388,7 +442,7 @@ def _descending(ex, state, dest, rng, check, allow_edits, deadline):
         if monotonic() >= deadline or st.get("on_ground") is not True or nav._wet(st):
             break
         x, y, z = origin = block_cell(st["pos"])
-        if _fits(st["pos"], dest, rng):
+        if arrived(st):
             return True
         visited.add(origin)
         if y < dest_y:
@@ -439,7 +493,7 @@ def _descending(ex, state, dest, rng, check, allow_edits, deadline):
         if not moved:
             break
     st = check()
-    return st.get("on_ground") is True and not nav._wet(st) and _fits(st["pos"], dest, rng)
+    return st.get("on_ground") is True and not nav._wet(st) and arrived(st)
 
 
 def move_or_fallback(
@@ -459,6 +513,14 @@ def move_or_fallback(
                 or any(st.get(k) for k in ("in_lava", "on_fire", "in_vehicle"))):
             raise Replan("接近目标被安全状态或会话变化抢占")
         return st
+
+    def arrived(st):
+        return _fits(st["pos"], dest, rng) and (reached is None or reached(st))
+
+    def fallback_result(st, goal):
+        if goal != dest and not _fits(st["pos"], goal, 0.4):
+            card_hit("C-422", "实心目标已满足原距离和到达条件，不强求指定邻格")
+        return {"ok": True, "pos": st["pos"]}
 
     def settled(st):
         if st.get("on_ground") is not False or nav._wet(st):
@@ -520,7 +582,7 @@ def move_or_fallback(
         err = unreachable("目标为流体或火格")
         event("unreachable", False, start, str(err))
         return failed(err)
-    if shore_attempted and _fits(st["pos"], dest, rng) and (reached is None or reached(st)):
+    if shore_attempted and arrived(st):
         return {"ok": True, "pos": st["pos"]}
 
     known = known_stair_route(state, dest)
@@ -548,13 +610,13 @@ def move_or_fallback(
                 if steep_segment:
                     card_hit("C-410", f"近场高差超过六格（{hint}），尝试沿已观察缓坡分段")
                 try:
-                    arrived = yield from nav.move_segmented(
+                    segment_status = yield from nav.move_segmented(
                         ex, state, dest, rng=rng, max_hops=max_hops, hop_timeout=min(8.0, budget),
                         deadline=began + budget,
                         grade=(-6, 6) if known and not steep_segment else (-3, 2),
                         shore_on_wet=False, reached=reached,
                     )
-                    result = {"pos": arrived["pos"]}
+                    result = {"pos": segment_status["pos"]}
                 except nav.NavRouteBlocked as exc:
                     _reported_failure(exc, _ROUTE_ERRORS)
                     legacy_direct = (not steep_segment and isinstance(exc, nav.NoObservedWaypoint)
@@ -602,7 +664,8 @@ def move_or_fallback(
             stance = log_base_stance(ex, state, cell, protected=lambda _: False)
             if stance is not None and _fits(stance, dest, rng):
                 goal = stance
-        goal_rng = rng if goal == dest else 0.4
+        if st.get("on_ground") is True and arrived(st):
+            return fallback_result(st, goal)
         for stage in ("climb_approach", "step", "ascend", "descend"):
             if nav._wet(st) or st.get("on_ground") is not True:
                 break
@@ -616,13 +679,6 @@ def move_or_fallback(
                 continue
             if stage == "descend" and not (dy <= -2 and horizontal <= 7 and (not long_move or dy >= -6)):
                 continue
-            landing = goal
-            short_approach = stage == "step" and horizontal > _STEP_RANGE
-            if short_approach:
-                candidates = nav._corridor_waypoints(_center(block_cell(st["pos"])), goal, 2.0, grade=(0, 0))
-                landing = nav._stand_waypoint(ex, state, dim, candidates)
-                if landing is None:
-                    continue
             began = monotonic()
             try:
                 if stage == "climb_approach":
@@ -646,22 +702,20 @@ def move_or_fallback(
                         if not (yield from _short_climb_approach(ex, state, goal, check, began + budget)):
                             raise
                 elif stage == "step":
-                    if short_approach and nav_control.available(ex):
-                        card_hit("C-405", "近水平寻路失败且目标超出短控范围，先短控到已确认的近格")
-                    yield from _soft_step(ex, state, landing, check, allow_edits and not short_approach,
-                                          unstick=not short_approach)
+                    yield from _step_approach(ex, state, goal, check, allow_edits, arrived=arrived,
+                                              deadline=began + budget)
                 elif stage == "ascend":
                     if dy == 1 and nav_control.available(ex):
                         card_hit("C-405", "短控未到达，允许手动上一个台阶")
                     if horizontal > _CLIMB_APPROACH_RANGE:
                         card_hit("C-423", "水平距超过旧门槛，进入放宽后的手动登阶")
-                    yield from _ascending(ex, state, goal, goal_rng, check, allow_edits, began + 20.0)
+                    yield from _ascending(ex, state, goal, arrived, check, allow_edits, began + 20.0)
                 else:
                     if dy >= -3:
                         card_hit("C-405", "两到三格浅高差进入逐格下坡兜底")
                     elif dy < -6:
                         card_hit("C-410", "近场深落差进入最多六步的逐格下坡兜底")
-                    yield from _descending(ex, state, goal, goal_rng, check, allow_edits, began + 20.0)
+                    yield from _descending(ex, state, goal, arrived, check, allow_edits, began + 20.0)
                 reason = "position_not_reached"
             except Replan as exc:
                 stage_error = _reported_failure(exc, _EDIT_ERRORS)
@@ -669,7 +723,7 @@ def move_or_fallback(
                 reason = str(stage_error)
             st = settled(check())
             grounded = st.get("on_ground") is True and not nav._wet(st)
-            ok = grounded and _fits(st["pos"], goal, goal_rng)
+            ok = grounded and arrived(st)
             if stage == "climb_approach" and not ok:
                 remaining = _horizontal(st["pos"], goal)
                 in_range = (grounded and remaining < horizontal and remaining <= _CLIMB_RANGE
@@ -680,7 +734,7 @@ def move_or_fallback(
             if ok:
                 if stage == "step":
                     card_hit("C-381", "寻路失败后短控到达已确认落点")
-                return {"ok": True, "pos": st["pos"]}
+                return fallback_result(st, goal)
     if not shore_attempted and nav._wet(state.st):
         if (yield from shore()) and _fits(state.pos, dest, rng):
             return {"ok": True, "pos": state.pos}
