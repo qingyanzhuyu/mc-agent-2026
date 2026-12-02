@@ -549,6 +549,29 @@ class TestSoakDeepSeg01Deaths(unittest.TestCase):
                 state.set_status(w.status())
                 self.assertEqual(planner.choose(state).skill.name, "night_shelter")
 
+    def test_low_hp_night_shelter_blocked_on_solid_ground_scouts_within_chunk_budget(self) -> None:
+        from mcagent.loop.starter_skills import ScoutIsland
+
+        for floor in ("cobblestone", "cobbled_deepslate", "oak_planks", "stone_bricks", "bricks", "terracotta", "stone"):
+            with self.subTest(floor=floor):
+                w = _NightStarterWorld(pos=(1.5, 79.0, 1.5), items={"stone_pickaxe": 1, "cobblestone": 64})
+                w.st.update(health=7.0, nearest_hostile={"name": "zombie", "dist": 11.0})
+                _, state = w.session()
+                planner = RulePlanner(ledger=(), registry={cls.name: cls for cls in (NightShelter, ScoutIsland)})
+                planner.record_environment_block(NightShelter(), NightShelterSiteBlocked(
+                    "当前站位没有通过预检的避难所", floor=floor, searched_volume="脚下四格及四向壁龛",
+                ), state)
+                self.assertIsNone(planner.choose(state).skill)
+
+                w.st["nearest_hostile"] = None
+                state.set_status(w.status())
+                # Simulate dispatches that leave the bot in the same stance.
+                for _ in range(planner._max_env_recovery_per_cell):
+                    decision = planner.choose(state)
+                    self.assertIsNotNone(decision.skill, decision.reason)
+                    self.assertEqual((decision.skill.name, decision.skill.args["radius"]), ("scout_island", 12))
+                self.assertIsNone(planner.choose(state).skill)
+
     def test_return_to_surface_places_cobblestone_step_in_open_cave_without_pickaxe(self) -> None:
         # 洞穴空腔内四周齐脚均为 air、脚下为 stone，背包无镐但有圆石 -> 必须放圆石台阶爬出而非秒返 False
         blocks = {(x, 43, z): "stone" for x in range(-3, 5) for z in range(-3, 4)}

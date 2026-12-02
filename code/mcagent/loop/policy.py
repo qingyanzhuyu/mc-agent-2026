@@ -2612,25 +2612,33 @@ class RulePlanner:
         spawn_exposed = blocked_site is not None and str(blocked_site).startswith("出生点附近禁止垂直挖坑")
         exposed_ground = spawn_exposed or floor in ("sand", "red_sand", "gravel")
         exposed_site = not sealed and (canopy_site or exposed_ground)
+        # A known dry floor whose shelter preflight failed need not be on a material allowlist.
+        blocked_ground = not sealed and bool(floor) and floor not in WATER_BLOCKS and not exposed_site
         shore_site = (
-            isinstance(blocked_site, NightShelterSiteBlocked) and blocked_site.floor in WATER_BLOCKS
+            floor in WATER_BLOCKS
             and st.get("on_ground") is True
             and isinstance(self.environment_block(MineStone.goal), NightStarterStoneBlocked)
         )
         if (
             blocked_site and not sealed and st.get("on_ground") is not False
-            and safe_for_night_work(state, st, clear_dist=12.0, min_hp=0.0 if exposed_site else 16.0)
+            and safe_for_night_work(state, st, clear_dist=12.0, min_hp=0.0 if exposed_site or blocked_ground else 16.0)
         ):
             cell = self._env_recovery_cell(state)
             attempts = self._env_recovery_counts.get(cell, 0)
             # Exposed sites can still use the short scout, subject to its own route suspension and cooldown.
             extra_shore_scout = shore_site and attempts == 1
-            if exposed_site or attempts == 0 or extra_shore_scout:
+            low_hp_ground = blocked_ground and st.get("health", 20.0) < 16.0
+            scout_limit = self._max_env_recovery_per_cell if low_hp_ground else 1
+            if exposed_site or attempts < scout_limit or extra_shore_scout:
                 if (scout := self._try_make("scout_island", {"radius": 12}, state)) is not None:
                     if extra_shore_scout:
                         self._env_recovery_counts[cell] = 2
                         card_hit("C-364", "新站位脚下是水且无法采石封洞，用一次额外短程外迁")
-                    self._env_recovery_counts.setdefault(cell, 1)
+                    elif low_hp_ground:
+                        self._env_recovery_counts[cell] = attempts + 1
+                        card_hit("C-418", f"脚下 {floor} 未通过封洞预检，残血时按区块预算派发 12 格外迁")
+                    else:
+                        self._env_recovery_counts.setdefault(cell, 1)
                     if exposed_ground and not canopy_site and (state.hp < 16.0 or (attempts > 0 and not extra_shore_scout)):
                         site = "出生点禁挖" if spawn_exposed else f"脚下 {floor}"
                         card_hit("C-352", f"{site} 无遮蔽，继续派发 12 格短程外迁")
