@@ -123,6 +123,9 @@ DEFAULT_HUB_COOLDOWN_S: float = 180.0
 DEFAULT_HUB_WAKE_MOVE_DIST: float = 32.0
 DEFAULT_HUB_MAX_RESTARTS: int = 8
 _CORE_HUB_GOALS = frozenset({"prep_wood", "mine_stone", "upgrade_tools", "smelt_iron"})
+_FAST_RECOVERY_GOALS = _CORE_HUB_GOALS | CORE_MAINLINE_GOALS
+_SIDE_REVIVE_DELAY_S = 600.0
+_SIDE_REVIVE_MOVE_DIST = 48.0
 _CORE_HUB_COOLDOWN_S = 60.0
 # Former thresholds; used only to mark when C-148 avoids a stop that would have fired.
 _C148_OLD_FAILURE_LIMITS = {
@@ -926,8 +929,11 @@ class RulePlanner:
         )
         self.completed_advancements: set[str] = set()
         self.ep_goal_fails: dict[str, int] = {}
+        self._side_stopped_meta: dict[str, tuple[float, _ChunkPosition | None]] = {}
         self.ep_goal_elapsed: dict[str, float] = {}
         self._last_selected_goal_id: Optional[str] = None
+        # Outcome callbacks run after the skill; read the latest status, not its dispatch position.
+        self._observed_state: State | None = None
         self._environment_blocks: dict[str, _EnvironmentBlock] = {}
         self._observation_misses: dict[str, int] = {}
         self._quick_env_fails: dict[str, int] = {}
@@ -1004,13 +1010,38 @@ class RulePlanner:
         for key in self._goal_cooldown_keys(goal_id, state):
             skill_base._COOLDOWN.pop(key, None)
 
+    def mark_goal_stopped_out(
+        self, goal_id: str, state: State | None, *, now: float | None = None,
+    ) -> None:
+        """Keep the first stop site until this failure budget is reopened."""
+        spec = self.ledger_map[goal_id]
+        if spec.max_fails_per_ep > 0:
+            self.ep_goal_fails[goal_id] = max(self.ep_goal_fails.get(goal_id, 0), spec.max_fails_per_ep)
+        if goal_id not in _FAST_RECOVERY_GOALS and goal_id not in self._side_stopped_meta:
+            pos = _environment_position(state.st) if state is not None else None
+            self._side_stopped_meta[goal_id] = (self._clock() if now is None else now, pos)
+            card_hit("C-396", f"{goal_id} 支线止损，记录冷却与位移起点")
+
+    def _side_goal_ready_to_revive(self, goal_id: str, state: State, now: float) -> bool:
+        meta = self._side_stopped_meta.get(goal_id)
+        if meta is None:
+            return False
+        stopped_at, stopped_pos = meta
+        if now - stopped_at < _SIDE_REVIVE_DELAY_S or stopped_pos is None:
+            return False
+        current = _environment_position(state.st)
+        return (
+            current is not None and current[0][0] == stopped_pos[0][0]
+            and math.hypot(current[1] - stopped_pos[1], current[2] - stopped_pos[2]) >= _SIDE_REVIVE_MOVE_DIST
+        )
+
     def suspend_hub_goal(self, goal_id: str, *, state: Optional[State] = None, reason: str = "") -> bool:
         """挂起枢纽；只有主线之外的枢纽可耗尽累计重启额度。"""
         if not goal_id or goal_id not in self.ledger_map or not self.is_hub_goal(goal_id):
             return False
         if self._on_goal_unavailable is not None:
             self._on_goal_unavailable(goal_id)
-        spec = self.ledger_map[goal_id]
+        now = self._clock()
         core = goal_id in _CORE_HUB_GOALS
         mainline = goal_id in CORE_MAINLINE_GOALS
         if goal_id in self._hub_suspensions:
@@ -1023,8 +1054,7 @@ class RulePlanner:
             card_hit("C-148", f"{goal_id} 达到枢纽重启上限，仍只临时挂起")
         if restart_cap and not mainline:
             self._abandoned_goals.add(goal_id)
-            if spec.max_fails_per_ep > 0:
-                self.ep_goal_fails[goal_id] = max(self.ep_goal_fails.get(goal_id, 0), spec.max_fails_per_ep)
+            self.mark_goal_stopped_out(goal_id, state, now=now)
             if self._last_selected_goal_id == goal_id:
                 self._last_selected_goal_id = None
             return False
@@ -1034,7 +1064,7 @@ class RulePlanner:
             dimension=dim,
             x=px,
             z=pz,
-            suspended_at=self._clock(),
+            suspended_at=now,
             cooldown_s=min(self.hub_cooldown_s, _CORE_HUB_COOLDOWN_S) if core else self._next_hub_cooldown(restarts),
             restart_count=restarts,
             reason=reason,
@@ -1042,8 +1072,7 @@ class RulePlanner:
         )
         if not mainline:
             self._abandoned_goals.add(goal_id)
-        if spec.max_fails_per_ep > 0:
-            self.ep_goal_fails[goal_id] = max(self.ep_goal_fails.get(goal_id, 0), spec.max_fails_per_ep)
+        self.mark_goal_stopped_out(goal_id, state, now=now)
         if self._last_selected_goal_id == goal_id:
             self._last_selected_goal_id = None
         return True
@@ -1054,6 +1083,7 @@ class RulePlanner:
         del self._hub_suspensions[goal_id]
         self._abandoned_goals.discard(goal_id)
         self.ep_goal_fails[goal_id] = 0
+        self._side_stopped_meta.pop(goal_id, None)
         if reset_elapsed and goal_id in self.ep_goal_elapsed:
             self.ep_goal_elapsed[goal_id] = 0.0
         self._hub_restart_counts[goal_id] = suspension.restart_count + 1
@@ -1153,8 +1183,10 @@ class RulePlanner:
 
     def refresh_environment_blocks(self, state: State, *, probe: bool = False) -> list[str]:
         """Refresh owned block records; a probe never prunes world evidence or changes hub state."""
-        if not probe and self._first_ready_at is None and state.ready:
-            self._first_ready_at = self._clock()
+        if not probe:
+            self._observed_state = state
+            if self._first_ready_at is None and state.ready:
+                self._first_ready_at = self._clock()
         self._extract_pos(state)
         if self._environment_blocks:
             status = state.snapshot()
@@ -1171,6 +1203,9 @@ class RulePlanner:
         for gid, susp in list(self._hub_suspensions.items()):
             furnace_work = susp.prospecting_iron and (SmeltIron.has_iron_input(state) or has_ready_iron_lease(state))
             if furnace_work or susp.should_wake(state, now=now, move_dist=self.hub_wake_dist) is not None:
+                if gid not in _FAST_RECOVERY_GOALS and not self._side_goal_ready_to_revive(gid, state, now):
+                    card_hit("C-396", f"{gid} 枢纽常规唤醒仍须满足支线冷却与位移")
+                    continue
                 if furnace_work:
                     card_hit("C-148", "已有粗铁或可回收租约，提前解除探矿挂起")
                 self._wake_hub(gid, susp, state)
@@ -1236,9 +1271,7 @@ class RulePlanner:
         if self._on_goal_unavailable is not None:
             self._on_goal_unavailable(goal_id)
         self._abandoned_goals.add(goal_id)
-        spec = self.ledger_map[goal_id]
-        if spec.max_fails_per_ep > 0:
-            self.ep_goal_fails[goal_id] = max(self.ep_goal_fails.get(goal_id, 0), spec.max_fails_per_ep)
+        self.mark_goal_stopped_out(goal_id, state)
         if self._last_selected_goal_id == goal_id:
             self._last_selected_goal_id = None
         return True
@@ -1246,7 +1279,7 @@ class RulePlanner:
     def recover_exhausted_goals(
         self, state: State, *, now: Optional[float] = None, exclude_goals: Collection[str] = (),
     ) -> Optional[str]:
-        """常规战略已无可展开目标时，优先解冻一个能恢复推进的基础枢纽。"""
+        """优先解冻核心枢纽；支线只有冷却并离开失败现场后才可重新评估。"""
         t_now = self._clock() if now is None else now
         candidates: list[tuple[int, float, str]] = []
         for goal in self.active_goals:
@@ -1257,9 +1290,14 @@ class RulePlanner:
             if gid in _CORE_HUB_GOALS and suspension is not None:
                 remaining = max(0.0, suspension.suspended_at + suspension.cooldown_s - t_now)
                 candidates.append((0, remaining, gid))
+            elif gid in _FAST_RECOVERY_GOALS and suspension is not None:
+                candidates.append((1, effective_goal_cost(goal, self.telemetry, state=state), gid))
             elif not self.target_goal and (
                 gid in self._abandoned_goals or is_goal_stopped_out(goal, self.ep_goal_fails)
             ) and not is_goal_stopped_out(goal, ep_goal_elapsed=self.ep_goal_elapsed):
+                if gid not in _FAST_RECOVERY_GOALS and not self._side_goal_ready_to_revive(gid, state, t_now):
+                    card_hit("C-396", f"{gid} 未满足 600 秒与同维度水平位移 48 格，保留支线止损")
+                    continue
                 candidates.append((1, effective_goal_cost(goal, self.telemetry, state=state), gid))
 
         # 只在标准排序与战术展开都通过后提交解冻；探测不清除全局技能冷却。
@@ -1280,10 +1318,15 @@ class RulePlanner:
                 continue
             if suspension is not None:
                 self._wake_hub(gid, suspension, state, reset_elapsed=reset_elapsed)
+                if gid in CORE_MAINLINE_GOALS and gid not in _CORE_HUB_GOALS:
+                    card_hit("C-396", f"{gid} 无可展开替代目标，恢复已挂起的核心主线")
             else:
                 self._abandoned_goals.discard(gid)
                 self.ep_goal_fails.pop(gid, None)
                 self._clear_single_goal_cooldown(gid, state)
+                self._side_stopped_meta.pop(gid, None)
+            if gid not in _FAST_RECOVERY_GOALS:
+                card_hit("C-396", f"{gid} 冷却与位移均满足且可展开，恢复支线")
             return gid
         return None
 
@@ -2360,6 +2403,7 @@ class RulePlanner:
         tactical.hub_goal_ids = self.hub_goal_ids
         tactical.completed_advancements = self.completed_advancements
         tactical.ep_goal_fails, tactical.ep_goal_elapsed = self.ep_goal_fails, self.ep_goal_elapsed
+        tactical._side_stopped_meta = self._side_stopped_meta
         tactical._environment_blocks = self._environment_blocks
         tactical._abandoned_goals = self._abandoned_goals
         tactical._hub_suspensions = self._hub_suspensions
@@ -2470,10 +2514,10 @@ class RulePlanner:
             self._last_selected_goal_id = None
             return None
 
-        gid = self._last_selected_goal_id
-        matched_goal = self.ledger_map.get(gid) if gid else None
-        if matched_goal is not None and not _goal_uses_skill(matched_goal, skill_name):
-            gid = None
+        # A dispatched ledger step (including its supply fallbacks) takes precedence
+        # over another goal that happens to use the same skill.
+        matched_goal = self.ledger_map.get(selected) if selected else None
+        gid = selected if matched_goal is not None and _goal_uses_skill(matched_goal, skill_name) else None
 
         if gid is None:
             for g in self.active_goals:
@@ -2496,13 +2540,11 @@ class RulePlanner:
                 self.ep_goal_fails[gid] = self.ep_goal_fails.get(gid, 0) + 1
                 if self.ep_goal_fails[gid] == _C148_OLD_FAILURE_LIMITS.get(gid) and spec and not spec.max_fails_per_ep:
                     card_hit("C-148", f"{gid} 达到旧失败上限，保留主线重试")
-                if (
-                    spec is not None
-                    and self.is_hub_goal(gid)
-                    and spec.max_fails_per_ep > 0
-                    and self.ep_goal_fails[gid] >= spec.max_fails_per_ep
-                ):
-                    self.suspend_hub_goal(gid, state=None, reason="max_fails")
+                if spec is not None and is_goal_stopped_out(spec, self.ep_goal_fails):
+                    if self.is_hub_goal(gid):
+                        self.suspend_hub_goal(gid, state=self._observed_state, reason="max_fails")
+                    else:
+                        self.mark_goal_stopped_out(gid, self._observed_state)
 
         self._last_selected_goal_id = None
         return gid

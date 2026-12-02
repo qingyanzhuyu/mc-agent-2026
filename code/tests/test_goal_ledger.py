@@ -527,6 +527,105 @@ class RankingTelemetryStopLossAndLlmHintTests(unittest.TestCase):
         )
         self.assertEqual(ranked_after, [])
 
+    def test_failed_side_goal_survives_env_block_and_empty_objective_retries(self):
+        class HeartWork(Skill):
+            name = "test_heart_work"
+            goal = "test:heart_work"
+
+        class WaxWork(Skill):
+            name = "test_wax_work"
+            goal = "test:wax_work"
+
+        heart = replace(GOAL_MAP["heart_transplanter"], skill=HeartWork.name, prereq_goals=(),
+                        requires_landmarks=())
+        wax = replace(GOAL_MAP["wax_on"], skill=WaxWork.name, skill_args=(), prereq_goals=(),
+                      requires_landmarks=(), gather_fallbacks=())
+        state = self._empty_state()
+        state.set_status({**state.st, "dimension": "overworld", "is_day": True, "on_ground": True})
+        state.set_inventory({"items": [{"name": "iron_pickaxe", "count": 1}, {"name": "shears", "count": 1}]})
+        now, decisions, dispatches = 590.0, [], []
+        planner = CampaignPlanner(strategy="rule", ledger=(heart, wax), clock=lambda: now,
+                                  registry={cls.name: cls for cls in (HeartWork, WaxWork)},
+                                  on_objective_telemetry=decisions.append)
+
+        def dispatch():
+            decision = planner.select(state, [])
+            if decision.skill is not None:
+                dispatches.append(decision.skill.name)
+            return decision
+
+        def move(x, *, y=64.0, dimension="overworld"):
+            state.set_status({**state.st, "pos": [x, y, 0.5], "dimension": dimension})
+
+        for started_at, failed_at in ((590.0, 595.0), (595.0, 600.3)):
+            now = started_at
+            self.assertEqual(dispatch().skill.name, HeartWork.name)
+            now = failed_at
+            move(10.5 if failed_at < 600.0 else 20.5)
+            planner.record_skill_outcome(HeartWork.name, ok=False, elapsed_s=failed_at - started_at)
+
+        wax_attempt = dispatch()
+        self.assertEqual(wax_attempt.skill.name, WaxWork.name)
+        self.assertEqual(wax_attempt.objective_trigger, "max_fails_reached")
+        self.assertEqual(planner.rules.ep_goal_fails[heart.id], 2)
+
+        now = 601.7
+        planner.record_environment_block(
+            wax_attempt.skill,
+            EnvBlocked("蜂巢不可达", missing_predicate="hive_route", searched_volume="近场",
+                       wake_on="cooldown", retry_after_s=1200.0),
+            state,
+        )
+        self.assertIsNone(dispatch().skill)
+        self.assertEqual(decisions[-1]["trigger"], "env_blocked")
+        self.assertIsNone(planner.current_objective)
+
+        for now, x in ((651.7, 20.5), (682.8, 30.5), (711.3, 30.5), (754.1, 30.5), (772.2, 20.5)):
+            with self.subTest(now=now, x=x):
+                move(x)
+                self.assertIsNone(dispatch().skill)
+                self.assertEqual(decisions[-1]["trigger"], "initial")
+                self.assertIsNone(planner.current_objective)
+                self.assertIsNone(planner.rules.recover_exhausted_goals(state, now=now))
+                self.assertEqual(planner.rules.ep_goal_fails[heart.id], 2)
+        self.assertEqual(dispatches, [HeartWork.name, HeartWork.name, WaxWork.name])
+
+        now = 1199.3
+        move(68.5)
+        self.assertIsNone(planner.rules.recover_exhausted_goals(state, now=now))  # 599s, 48 blocks
+        now = 1200.3
+        move(67.5, y=140.0)
+        self.assertIsNone(planner.rules.recover_exhausted_goals(state, now=now))  # 600s, 47 horizontal
+        move(68.5, dimension="the_nether")
+        self.assertIsNone(planner.rules.recover_exhausted_goals(state, now=now))
+        state.set_status({**state.st, "dimension": "overworld", "pos": None})
+        self.assertIsNone(planner.rules.recover_exhausted_goals(state, now=now))
+        move(68.5)
+        self.assertEqual(dispatch().skill.name, HeartWork.name)
+        self.assertNotIn(heart.id, planner.rules.ep_goal_fails)
+        planner.record_skill_outcome(HeartWork.name, ok=False, elapsed_s=5.0)
+        self.assertEqual(dispatch().skill.name, HeartWork.name)  # Both failure counters restarted.
+
+    def test_side_failure_counts_against_selected_goal_using_shared_supply_skill(self):
+        class Supply(Skill):
+            name = "test_supply"
+            goal = "test:supply"
+
+        other = GoalSpec(id="other_supply_goal", title="备选", tier="T1", score=5, skill=Supply.name,
+                         stage="graduated")
+        selected = GoalSpec(id="side", title="支线", tier="T1", score=30, skill="missing_main_skill",
+                            prereq_items=("stick>=1",), gather_fallbacks=(("stick>=1", Supply.name, ()),),
+                            max_fails_per_ep=2, stage="graduated")
+        state = self._empty_state()
+        planner = RulePlanner({Supply.name: Supply}, ledger=(other, selected), clock=lambda: 100.0)
+        for _ in range(2):
+            decision = planner.choose(state)
+            self.assertEqual(decision.skill.name, Supply.name)
+            self.assertIn("side", decision.reason)
+            planner.record_skill_outcome(Supply.name, ok=False)
+        self.assertEqual(planner.ep_goal_fails, {selected.id: 2})
+        self.assertIn(other.id, planner.choose(state).reason)
+
     def test_mainline_retries_after_backoff_and_repeated_hub_suspensions(self):
         for gid in (
             "prep_wood", "mine_stone", "upgrade_tools", "prep_furnace", "smelt_iron",

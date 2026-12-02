@@ -87,6 +87,14 @@ class StrategyExhaustionTests(unittest.TestCase):
         self.assertTrue(work.is_cooling())
         self.assertFalse(other.is_cooling())
 
+    def test_mainline_suspension_can_recover_without_waiting_for_side_goal_gate(self):
+        core = replace(_goal("prep_furnace"), max_fails_per_ep=0)
+        planner = self._planner(core)
+        planner.abandon_goal(core.id, state=self.state)
+
+        self.assertEqual(planner.rules.recover_exhausted_goals(self.state), core.id)
+        self.assertEqual(planner.select(self.state, []).objective.goal_id, core.id)
+
     def test_regular_goal_does_not_reopen_suspended_hub(self):
         planner = self._planner(_goal("prep_wood", cost=1), _goal("parallel", "other_work"))
         planner.abandon_goal("prep_wood", state=self.state)
@@ -101,17 +109,18 @@ class StrategyExhaustionTests(unittest.TestCase):
         planner = self._planner(_goal("prep_wood"), _goal("blocked_leaf", "other_work", cost=2,
                                                         prereqs=("prep_wood",)),
                                 _goal("costly_leaf", "other_work", cost=30), _goal("cheap_leaf", "other_work"), spent)
-        self._block_work(planner)
+        planner.record_environment_block(
+            _Work(), EnvBlocked("resource missing", missing_predicate="resource", searched_volume="local",
+                                wake_on="cooldown", retry_after_s=1200.0), self.state,
+        )
         for goal in planner.rules.active_goals:
-            if goal.id != "cheap_leaf":
-                planner.abandon_goal(goal.id, state=self.state)
-        planner.rules.ep_goal_fails["cheap_leaf"] = 2
+            planner.abandon_goal(goal.id, state=self.state)
         planner.rules.ep_goal_elapsed[spent.id] = spent.budget_s
 
-        decision = planner.select(self.state, [])
-
-        self.assertEqual(decision.objective.goal_id, "cheap_leaf")
-        self.assertEqual(decision.skill.name, "other_work")
+        self.now += 600
+        self.state.set_status({**self.state.st, "pos": [48.5, 64, 0.5]})
+        self.assertEqual(planner.rules.recover_exhausted_goals(self.state), "cheap_leaf")
+        self.assertEqual(planner.rules.first_expandable_step(self.state).root_goal.id, "cheap_leaf")
         self.assertIn("prep_wood", planner.rules._hub_suspensions)
         self.assertEqual(planner.rules._abandoned_goals, {"blocked_leaf", "costly_leaf", spent.id})
         self.assertEqual(planner.rules.ep_goal_elapsed[spent.id], spent.budget_s)

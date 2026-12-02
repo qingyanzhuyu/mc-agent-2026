@@ -24,6 +24,7 @@ from ..skills.world_memo import memo_for
 from .context import DecisionContext, ObjectiveRecord, build_decision_context, classify_failure_kind, is_daytime
 from .diamond_push import SMALL_GOALS, diamond_priority_roi, diamond_push_ready
 from .goals import (
+    CORE_MAINLINE_GOALS,
     GoalSpec, _locality_bonus_multiplier, goal_landmarks_satisfied, has_taming_items, is_goal_achieved,
     is_prereq_satisfied, normalize_goal_ids, survival_readiness_multiplier,
 )
@@ -516,7 +517,9 @@ class StrategyOrchestrator:
             self._objective_step = None
         if self.current_objective_elapsed(now) >= self.current_objective.budget_s:
             return "budget_exceeded", "budget_exceeded", "timeout"
-        if spec.max_fails_per_ep > 0 and self._consecutive_goal_fails.get(spec.id, 0) >= spec.max_fails_per_ep:
+        if spec.max_fails_per_ep > 0 and max(
+            self._consecutive_goal_fails.get(spec.id, 0), p.rules.ep_goal_fails.get(spec.id, 0),
+        ) >= spec.max_fails_per_ep:
             return "max_fails_reached", "max_fails", self._last_failure_kind.get(spec.id, "other_replan")
         if landmark_ready:
             return "landmark_opportunity", "switched", "none"
@@ -561,10 +564,11 @@ class StrategyOrchestrator:
             if trigger in ("max_fails_reached", "goal_abandoned") and spec is not None:
                 if p.rules.is_hub_goal(spec.id):
                     p.rules.suspend_hub_goal(spec.id, state=state, reason=trigger)
-                elif spec.max_fails_per_ep > 0:
-                    p.rules.ep_goal_fails[spec.id] = max(p.rules.ep_goal_fails.get(spec.id, 0), spec.max_fails_per_ep)
+                    if spec.id in CORE_MAINLINE_GOALS:
+                        self._consecutive_goal_fails[spec.id] = 0
+                else:
+                    p.rules.mark_goal_stopped_out(spec.id, state, now=now)
                 excluded.add(spec.id)
-                self._consecutive_goal_fails[spec.id] = 0
             elif trigger == "budget_exceeded" and spec is not None:
                 p.rules.ep_goal_elapsed[spec.id] = max(p.rules.ep_goal_elapsed.get(spec.id, 0.0), prev_obj.budget_s)
                 excluded.add(spec.id)
@@ -572,10 +576,11 @@ class StrategyOrchestrator:
         timed_out = trigger == "budget_exceeded"
         if landmark is None:
             rule_obj = self.rule_objective(state, exclude_goals=excluded, now=now, prefer_near_term=timed_out)
-            if rule_obj is None and excluded and timed_out:
+            if rule_obj is None and excluded and timed_out and replaced_gid in CORE_MAINLINE_GOALS:
                 rule_obj = self.rule_objective(state, now=now, prefer_near_term=True)
                 if rule_obj is not None:
                     excluded.clear()
+                    card_hit("C-396", f"{replaced_gid} 核心主线超时且无替代目标，允许重选")
         if rule_obj is None:
             reopened = p.rules.recover_exhausted_goals(state, now=now, exclude_goals=excluded)
             if reopened is not None:
