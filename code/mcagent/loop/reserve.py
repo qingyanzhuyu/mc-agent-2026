@@ -8,8 +8,10 @@ import threading
 from typing import Any, Literal, Optional
 import weakref
 
-from ..runtime import State
+from ..cardhit import card_hit
+from ..runtime import Replan, State
 from ..skills.items import bare
+from ..skills.pick_budget import iron_pick_reserve
 
 ReservationMode = Literal["consume", "borrow", "in_transit"]
 StockMode = Literal["consume", "borrow"]
@@ -26,6 +28,7 @@ class Reservation:
     item: str
     count: int
     mode: ReservationMode
+    for_pick: bool = False
 
 
 class ReservationBook:
@@ -86,12 +89,33 @@ class ReservationBook:
         shared -= sum(entry.count for entry in reserved if entry.item in _BUCKETS)
         return max(0, min(exact, shared))
 
+    @staticmethod
+    def _pick_floor(state: State, item: str, reserved: Iterable[Reservation]) -> int:
+        floor = iron_pick_reserve(state, item)
+        if not floor:
+            return 0
+        return max(0, floor - sum(r.count for r in reserved if r.for_pick and r.item == item))
+
+    @classmethod
+    def _fits_pick_floor(cls, state: State, item: str, count: int, available: int,
+                        reserved: Iterable[Reservation] = ()) -> bool:
+        if available < count:
+            return False
+        if available - cls._pick_floor(state, item, reserved) < count:
+            card_hit("C-328", f"备用铁镐预留挡住 {item}×{count}，可用库存 {available}")
+            return False
+        return True
+
     def available(self, state: State, item: str, consumer: str | None = None) -> int:
         if not self.observe(state) or state.inventory_dirty:
             return 0
         reserved = tuple(entry for entry in self.entries
                          if entry.mode != "in_transit" and entry.consumer != consumer)
-        return self._available(state, bare(item), reserved)
+        item = bare(item)
+        available = self._available(state, item, reserved)
+        if any(r.for_pick and r.consumer == consumer and r.item == item for r in self._entries.values()):
+            return available
+        return max(0, available - self._pick_floor(state, item, reserved))
 
     def reserve(self, state: State, consumer: str, item: str, count: int, *,
                 mode: StockMode = "consume") -> bool:
@@ -104,13 +128,13 @@ class ReservationBook:
         key = consumer, item, mode
         other = tuple(entry for other_key, entry in self._entries.items()
                       if other_key != key and entry.mode != "in_transit")
-        if self._available(state, item, other) < count:
+        if not self._fits_pick_floor(state, item, count, self._available(state, item, other), other):
             return False
         self._entries[key] = Reservation(consumer, item, count, mode)
         return True
 
-    def _plan_entries(self, state: State, consumer: str, requirements: Iterable[tuple[str, int, StockMode]]
-                      ) -> dict[tuple[str, str, ReservationMode], Reservation] | None:
+    def _plan_entries(self, state: State, consumer: str, requirements: Iterable[tuple[str, int, StockMode]],
+                      *, for_pick: bool) -> dict[tuple[str, str, ReservationMode], Reservation] | None:
         amounts: dict[tuple[str, StockMode], int] = {}
         for item, count, mode in requirements:
             item = bare(item)
@@ -125,20 +149,23 @@ class ReservationBook:
         held = [entry for entry in self.entries if entry.consumer != consumer and entry.mode != "in_transit"]
         planned = {}
         for (item, mode), count in amounts.items():
-            if self._available(state, item, tuple(held)) < count:
+            available = self._available(state, item, tuple(held))
+            if available < count or (not for_pick and not self._fits_pick_floor(state, item, count, available, held)):
                 return None
-            entry = Reservation(consumer, item, count, mode)
+            entry = Reservation(consumer, item, count, mode, for_pick)
             planned[(consumer, item, mode)] = entry
             held.append(entry)
         return planned
 
-    def can_reserve_plan(self, state: State, consumer: str, requirements: Iterable[tuple[str, int, StockMode]]) -> bool:
+    def can_reserve_plan(self, state: State, consumer: str, requirements: Iterable[tuple[str, int, StockMode]],
+                         *, for_pick: bool = False) -> bool:
         """Check the whole plan against other consumers and its own combined requests."""
-        return self._plan_entries(state, consumer, requirements) is not None
+        return self._plan_entries(state, consumer, requirements, for_pick=for_pick) is not None
 
-    def reserve_plan(self, state: State, consumer: str, requirements: Iterable[tuple[str, int, StockMode]]) -> bool:
+    def reserve_plan(self, state: State, consumer: str, requirements: Iterable[tuple[str, int, StockMode]],
+                     *, for_pick: bool = False) -> bool:
         """Atomically replace this consumer's stock plan, keeping existing container entries."""
-        planned = self._plan_entries(state, consumer, requirements)
+        planned = self._plan_entries(state, consumer, requirements, for_pick=for_pick)
         if planned is None:
             return False
         self.release(consumer, mode="consume")
@@ -167,7 +194,7 @@ class ReservationBook:
         if prior.count == count:
             del self._entries[key]
         else:
-            self._entries[key] = Reservation(consumer, item, prior.count - count, from_mode)
+            self._entries[key] = Reservation(consumer, item, prior.count - count, from_mode, prior.for_pick)
         return True
 
     def release(self, consumer: str, item: str | None = None, *,
@@ -223,4 +250,34 @@ def reserved_item_counts(state: Any, book: Optional[ReservationBook] = None) -> 
         name = bare(entry.item)
         if name:
             counts[name] = counts.get(name, 0) + int(entry.count)
+    for item in ("iron_ingot", "stick"):
+        held = min(state.count(item), resolved._pick_floor(state, item, (
+            entry for entry in resolved.entries if entry.mode != "in_transit"
+        )))
+        if held:
+            counts[item] = counts.get(item, 0) + held
     return counts
+
+
+def check_craft_pick_reserve(state: State, item: str, count: int, client: Any) -> None:
+    """Protect the same stock when a skill crafts internally without a material plan."""
+    from ..skills.recipes import RECIPES
+
+    item = bare(item)
+    if item in ("iron_pickaxe", "diamond_pickaxe"):
+        return
+    recipe = RECIPES.get(item)
+    ingredients = recipe.ingredients if recipe is not None else (("iron_ingot", 9),) if item == "iron_block" else ()
+    for name, cost in ingredients:
+        if name not in ("iron_ingot", "stick") or reservation_book_for(state) is None:
+            continue
+        if state.inventory_dirty:
+            state.refresh_inventory(client)
+        if name == "stick" and item in ("stone_pickaxe", "wooden_pickaxe"):
+            from ..skills.mine_return import mine_exit_recovery_active
+
+            if mine_exit_recovery_active(state):
+                continue
+        available, needed = state.count(name), cost * count
+        if available >= needed and not ReservationBook._fits_pick_floor(state, name, needed, available):
+            raise Replan(f"合成 {item} 不能动用备用铁镐预留的 {name}")

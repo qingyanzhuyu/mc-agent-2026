@@ -602,7 +602,7 @@ class TestSoakDeepSeg01Deaths(unittest.TestCase):
         state.drain(client)
         self.assertIsNone(state.safety_intent)
 
-        # 2) 低血量（hp=6.8）持 3 铁锭与木板且无盾：优先快造盾牌而非先造桶去追美西螈
+        # 2) 低血量时盾牌可优先于桶，但只能花铁镐预留之外的铁锭。
         planner = RulePlanner(min_verified="offline")
         st_low = State()
         st_low.set_status({
@@ -617,7 +617,7 @@ class TestSoakDeepSeg01Deaths(unittest.TestCase):
         })
         st_low.set_inventory({
             "items": [
-                {"name": "iron_ingot", "count": 3, "slot": 0},
+                {"name": "iron_ingot", "count": 4, "slot": 0},
                 {"name": "oak_planks", "count": 8, "slot": 1},
                 {"name": "stone_sword", "count": 1, "slot": 2},
                 {"name": "cooked_beef", "count": 4, "slot": 3},

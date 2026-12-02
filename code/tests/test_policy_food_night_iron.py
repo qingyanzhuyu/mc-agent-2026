@@ -110,7 +110,7 @@ class FoodAndNightIronTests(unittest.TestCase):
         world.st.update(dimension="overworld", is_day=False, time_of_day=16000)
         ex, state = world.session()
         table = {"blocks": [{"name": "crafting_table", "pos": [1, 40, 0]}]}
-        world.queue("find_blocks", table, table, table, table)
+        world.queue("find_blocks", *[table] * 5)
 
         def craft(item, consumes, output=1):
             def apply(fixture, **request):
@@ -125,20 +125,21 @@ class FoodAndNightIronTests(unittest.TestCase):
         planks = craft("oak_planks", {"oak_log": 1}, 4)
         world.queue("craft", planks, craft("stick", {"oak_planks": 2}, 4),
                     craft("iron_pickaxe", {"iron_ingot": 3, "stick": 2}),
-                    planks, craft("shield", {"iron_ingot": 1, "oak_planks": 6}),
-                    craft("iron_boots", {"iron_ingot": 4}), craft("bucket", {"iron_ingot": 3}))
-        for item in ("iron_pickaxe", "shield", "iron_boots", "bucket"):
-            if item == "shield":
-                world.items["iron_ingot"] += 8  # next furnace output
+                    craft("iron_pickaxe", {"iron_ingot": 3, "stick": 2}),
+                    craft("iron_boots", {"iron_ingot": 4}), craft("bucket", {"iron_ingot": 3}),
+                    planks, craft("shield", {"iron_ingot": 1, "oak_planks": 6}))
+        for index, item in enumerate(("iron_pickaxe", "iron_pickaxe", "iron_boots", "bucket", "shield")):
+            if index == 1:
+                world.items["iron_ingot"] += 11  # next furnace output
                 state.set_inventory(world.inventory())
             selected = self.planner.select(state, []).skill
-            self.assertEqual(selected.name, "craft_iron_gear")
+            self.assertEqual(selected.name, "craft_gear" if index == 1 else "craft_iron_gear")
             self.assertEqual(selected.args["item"], item)
             drive(selected, ex, state)
-            self.assertEqual(state.count(item), 1)
+            self.assertEqual(state.count(item), 2 if index == 1 else 1)
         world.assert_exhausted()
         equips = [(args["item"], args["slot"]) for op, args in world.calls if op == "equip"]
-        self.assertEqual(equips, [("shield", "off-hand"), ("iron_boots", "feet")])
+        self.assertEqual(equips, [("iron_boots", "feet"), ("shield", "off-hand")])
         self.assertEqual(self.planner.select(state, []).skill.name, "mine_diamond")
 
     def test_night_stone_fallback_uses_remaining_stock_after_ore_cooldown(self):
@@ -154,7 +155,7 @@ class FoodAndNightIronTests(unittest.TestCase):
                         world.items["cobbled_deepslate"] = deepslate
                         state.set_inventory(world.inventory())
                         selected = self.planner.rules._choose_night_mining_skill(state)
-                        if want is None:
+                        if want is None or pick == "stone_pickaxe":
                             self.assertIsNone(selected)
                         else:
                             self.assertEqual((selected[0].name, selected[0].args["count"]), ("mine_stone", want))

@@ -48,7 +48,7 @@ class P7bIntegrationTests(unittest.TestCase):
     def test_rule_and_legacy_reject_reserved_stock_and_model_target_cannot_expand(self):
         for strategy in ("rule", "legacy"):
             with self.subTest(strategy=strategy):
-                state = _state({"iron_ingot": 1, "flint": 1})
+                state = _state({"iron_ingot": 4, "flint": 1})
                 planner = _planner(strategy)
                 book = planner.reservations
                 self.assertTrue(book.reserve(state, "existing_plan", "iron_ingot", 1))
@@ -70,7 +70,7 @@ class P7bIntegrationTests(unittest.TestCase):
     def test_each_strategy_dispatches_through_timeout_recovery_without_resending(self):
         for strategy in STRATEGIES:
             with self.subTest(strategy=strategy):
-                inv = {"iron_ingot": 1, "flint": 1}
+                inv = {"iron_ingot": 4, "flint": 1}
                 state = _state(inv)
                 calls = []
 
@@ -83,8 +83,9 @@ class P7bIntegrationTests(unittest.TestCase):
                         return FakeResponse(200, {"ok": True, "result": _STATUS})
                     if endpoint == "craft":
                         self.assertEqual((method, body["item"], body["count"]), ("POST", "flint_and_steel", 1))
-                        self.assertEqual(inv, {"iron_ingot": 1, "flint": 1})
-                        inv.clear()
+                        self.assertEqual(inv, {"iron_ingot": 4, "flint": 1})
+                        inv["iron_ingot"] -= 1
+                        del inv["flint"]
                         inv["flint_and_steel"] = 1
                         return FakeResponse(200, TIMEOUT_ERR)
                     self.fail(f"意外请求 {method} {endpoint}")
@@ -111,7 +112,7 @@ class P7bIntegrationTests(unittest.TestCase):
                 self.assertEqual(calls.count("craft"), 1)
                 start = calls.index("craft")
                 self.assertEqual(calls[start + 1:start + 3], ["status", "inventory"])
-                self.assertEqual(inv, {"flint_and_steel": 1})
+                self.assertEqual(inv, {"iron_ingot": 3, "flint_and_steel": 1})
                 planner.record_skill_outcome(skill.name, ok=True)
                 self.assertEqual(planner.reservations.entries, ())
                 no_request.assert_not_called()

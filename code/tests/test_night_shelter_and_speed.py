@@ -243,12 +243,13 @@ def _flat_terrain(*, y3_block: str = "dirt") -> dict[tuple[int, int, int], str]:
 
 
 class _FragilePickShelterWorld(_ShelterGridWorld):
-    """第一块石头挖完后木镐损坏；dig 仍回报本次使用的镐。"""
+    """第一块石头挖完后所持镐损坏；dig 仍回报本次使用的镐。"""
 
-    def __init__(self, blocks, *, pickaxes: int):
-        super().__init__(blocks=blocks, items={"dirt": 4, "wooden_pickaxe": pickaxes})
+    def __init__(self, blocks, *, pickaxes: int, pick="wooden_pickaxe"):
+        super().__init__(blocks=blocks, items={"dirt": 4, pick: pickaxes})
+        self._fragile_pick = pick
         self._break_next_pick = True
-        self._hold("wooden_pickaxe")
+        self._hold(pick)
 
     def _hold(self, item: str | None) -> None:
         self.st["held"] = {"name": item, "count": 1} if item else None
@@ -264,7 +265,7 @@ class _FragilePickShelterWorld(_ShelterGridWorld):
     def dig(self, pos, collect=True, *, stop_on=None) -> dict:
         tool = (self.st["held"] or {}).get("name")
         res = super().dig(pos, collect=collect, stop_on=stop_on)
-        if res["dug"] == "stone" and tool == "wooden_pickaxe" and self._break_next_pick:
+        if res["dug"] == "stone" and tool == self._fragile_pick and self._break_next_pick:
             self.items[tool] -= 1
             self._hold(None)
             self._break_next_pick = False
@@ -545,7 +546,7 @@ class NightShelterSkillTests(unittest.TestCase):
         del blocks[0, 64, 0], blocks[0, 65, 0]
         blocks.update({(x, 65, 0): name for x, name in enumerate(layers, 1)})
         world = _ShelterGridWorld(
-            blocks=blocks, items={"stone_pickaxe": 1, "cobblestone": 43, "coal": 2}, tod_seq=[18000],
+            blocks=blocks, items={"stone_pickaxe": 1, "cobblestone": 23, "coal": 2}, tod_seq=[18000],
         )
         ex, state = world.session()
         state.set_sealed_shelter({
@@ -565,7 +566,7 @@ class NightShelterSkillTests(unittest.TestCase):
                 self.assertEqual(failure.exception.missing_predicate, "covered_mining_face")
                 self.assertEqual(failure.exception.wake_on, "cell_or_inventory_changed")
                 self.assertNotIn((1, 65, 0), world.blocks)
-                self.assertEqual(state.count("cobblestone"), 43)
+                self.assertEqual(state.count("cobblestone"), 23)
                 self.assertEqual(state.count("coal"), 2)
                 info = state.get_sealed_shelter()
                 self.assertTrue(info["mining_exhausted"])
@@ -621,7 +622,7 @@ class NightShelterSkillTests(unittest.TestCase):
             before = world.items.copy()
             drive(mine, ex, state)
             self.assertEqual(mine.verify_done(state, before), "")
-            self.assertEqual(state.count("cobblestone"), 44)
+            self.assertEqual(state.count("cobblestone"), 24)
             self.assertEqual(world.blocks[0, 66, 0], "bedrock")
 
     def test_shelter_soft_budget_does_not_block_other_work_or_new_shelter(self) -> None:
@@ -803,7 +804,7 @@ class NightShelterSkillTests(unittest.TestCase):
             with self.assertRaisesRegex(Replan, "洞内采矿掉落物未入包"):
                 drive(REGISTRY["mine_stone"](count=1), ex, state)
         self.assertNotIn((1, 65, 0), world.blocks)
-        self.assertEqual(state.count("cobblestone"), 43)
+        self.assertEqual(state.count("cobblestone"), 23)
         self.assertFalse(state.get_sealed_shelter().get("mining_exhausted"))
 
     def test_shelter_mining_stone_and_ore_drops_pass_postcondition(self) -> None:
@@ -903,11 +904,12 @@ class NightShelterSkillTests(unittest.TestCase):
                             for z in (-1, 0, 1):
                                 blocks[(x, y, z)] = "dirt"
                 blocks[first] = blocks[second] = "stone"
-                w = _FragilePickShelterWorld(blocks, pickaxes=1)
+                # Unknown durability permits the original rock plan, then the actual dig breaks the tool.
+                w = _FragilePickShelterWorld(blocks, pickaxes=1, pick="iron_pickaxe")
                 ex, state = w.session()
                 with self.assertRaisesRegex(Replan, "缺少挖掘硬方块的镐"):
                     drive(NightShelter(max_wait_s=10, poll_interval_s=0.0), ex, state)
-                self.assertEqual(state.count("wooden_pickaxe"), 0)
+                self.assertEqual(state.count("iron_pickaxe"), 0)
                 self.assertNotIn(first, w.blocks)
                 self.assertEqual(w.blocks[second], "stone")
                 self.assertNotIn(("dig", {"pos": list(second)}), w.calls)

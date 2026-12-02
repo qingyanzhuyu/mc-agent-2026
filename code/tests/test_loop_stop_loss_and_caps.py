@@ -448,7 +448,7 @@ class WoodStoneSaturationMenuTests(unittest.TestCase):
             GoalSpec(id="need_more_stone", title="就要挖石", tier="T1", score=5, skill="mine_stone", stage="graduated"),
         )
         rich_state = _make_state([
-            {"name": "wooden_pickaxe", "count": 1, "slot": 0},
+            {"name": "iron_pickaxe", "count": 1, "slot": 0, "durability": [250, 250]},
             {"name": "oak_log", "count": 25, "slot": 1},
             {"name": "cobblestone", "count": 64, "slot": 2},
         ])
@@ -550,7 +550,7 @@ class WoodStoneSaturationMenuTests(unittest.TestCase):
         need_more_cobble_state = _make_state([
             {"name": "oak_log", "count": 20, "slot": 0},
             {"name": "cobblestone", "count": 48, "slot": 1},
-            {"name": "wooden_pickaxe", "count": 1, "slot": 2},
+            {"name": "iron_pickaxe", "count": 1, "slot": 2, "durability": [250, 250]},
         ])
         _, seen_stone_fb = self._run_llm_select(
             state=need_more_cobble_state,
@@ -591,7 +591,7 @@ class WoodStoneSaturationMenuTests(unittest.TestCase):
             "scout_island": ScoutIsland,
         }
         multi_state = _make_state([
-            {"name": "wooden_pickaxe", "count": 1, "slot": 0},
+            {"name": "iron_pickaxe", "count": 1, "slot": 0, "durability": [250, 250]},
             {"name": "oak_log", "count": 21, "slot": 1},
             {"name": "cobblestone", "count": 88, "slot": 2},
         ])

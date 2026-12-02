@@ -1,10 +1,11 @@
 """夜间/黄昏快速挖洞封口避险与天亮安全出坑 L3 技能（`NightShelter`）。
 
-支持四种地形模式（使用 `voxel_cache.get_blocks_batch` 分阶段预检，按优先级择优）：
+支持四种地形模式（使用 `voxel_cache.get_blocks_batch` 分阶段预检，按优先级择优；
+铁镐预算紧张时优先选不需开凿岩层的方案）：
 1. `alcove`（1×2×2 侧坡壁龛）：向山坡/岩壁水平挖入两格并封堵入口 2 格；
 2. `dig3_fill1`（经典挖三填一）：脚下垂直挖深 3 格、头顶 `y-1` 封 1 块非重力实体方块，并预检可用阶梯出口；
 3. `dig2_anchor_fill1`（浅层锚点封口兜底）：当 `y-3` 为硬石且无镐时，下挖 2 格并在邻格立锚点后于 `y` 封顶。
-4. `surface_box`（无镐岩地围盒）：本格或邻格封闭脚格与头格，破晓只拆自放方块出盒。
+4. `surface_box`（地表围盒）：复用本格或邻格已有的墙壁和顶盖，补齐开口，破晓只拆自放方块出盒。
 
 出生点两格内只挖壁龛，必要时先外迁；依赖掉落封顶时须先核实首格掉落入包。
 树冠/悬空站位无可用方案时，有界预检干地的避难方案后才尝试换向寻路或一格短降；站稳并重新预检后才开挖。
@@ -33,6 +34,7 @@ from .items import (
 )
 from .nav import PLACE_REACH, overlaps_player_aabb
 from .observations import refresh_inventory
+from .pick_budget import iron_pick_status
 from .registry import register
 from .sightline import Cell, Point3, block_cell, can_reach_block, feet_pos
 from .voxel_cache import voxel_cache_for
@@ -972,45 +974,65 @@ def _probe_shelter(
             return None, snap
     if not _fetch_missing(_collect_core_probe_cells(fx, fy, fz, allow_vertical=allow_vertical)):
         return None, snap
-    if not soft_landing and len(failed_entries) < _ENTRY_MOVE_FAILURE_LIMIT:
-        for dx, dz in _CARDINAL_DIRS:
-            adj0 = snap.get((fx + dx, fy, fz + dz))
-            if adj0 and not is_clear_space(adj0) and not _is_hazard_above(adj0):
-                if not _fetch_missing(_collect_alcove_cells_for_dir(fx, fy, fz, dx, dz)):
-                    return None, snap
-                if (plan := _plan_alcove(
-                    snap, fx, fy, fz, has_pick=has_pick, inv_caps=inv_caps, failed_entries=failed_entries,
-                )) is not None:
-                    return plan, snap
 
-    floor = snap.get((fx, fy - 1, fz))
-    pickless_rock = not has_pick and _block_name(floor) in _HARD_DIG_BLOCKS
-    # 两种竖坑都要求前两格可挖，不能挖入空心草皮或无镐岩层。
-    if allow_vertical and not pickless_rock and all(
-        not is_clear_space(blk := snap.get((fx, fy - d, fz))) and _can_dig_cell(blk, has_pick=has_pick)[0]
-        for d in (1, 2)
-    ):
-        # 逐方向补查出口，首个通过即停。
-        for dx, dz in _CARDINAL_DIRS:
-            if not _is_solid_non_fluid(snap.get((fx + dx, fy - 3, fz + dz))):
-                continue
-            if not _fetch_missing(_collect_exit_cells_for_dir(fx, fy, fz, dx, dz)):
-                return None, snap
-            if (plan := _plan_dig3_fill1(snap, fx, fy, fz, has_pick=has_pick, inv_caps=inv_caps)) is not None:
-                return plan, snap
-        for dx, dz in _CARDINAL_DIRS:
-            if not _fetch_missing(_collect_exit_cells_for_dir(fx, fy, fz, dx, dz)):
-                return None, snap
-            if (plan := _plan_dig2_anchor_fill1(snap, fx, fy, fz, has_pick=has_pick, inv_caps=inv_caps)) is not None:
-                return plan, snap
-    if allow_vertical and pickless_rock:
+    def _probe_excavation(*, has_pick: bool):
+        if not soft_landing and len(failed_entries) < _ENTRY_MOVE_FAILURE_LIMIT:
+            for dx, dz in _CARDINAL_DIRS:
+                adj0 = snap.get((fx + dx, fy, fz + dz))
+                if adj0 and not is_clear_space(adj0) and not _is_hazard_above(adj0):
+                    if not _fetch_missing(_collect_alcove_cells_for_dir(fx, fy, fz, dx, dz)):
+                        return None
+                    if (plan := _plan_alcove(
+                        snap, fx, fy, fz, has_pick=has_pick, inv_caps=inv_caps, failed_entries=failed_entries,
+                    )) is not None:
+                        return plan
+
+        # 两种竖坑都要求前两格可挖，不能挖入空心草皮或无镐岩层。
+        if allow_vertical and all(
+            not is_clear_space(blk := snap.get((fx, fy - d, fz))) and _can_dig_cell(blk, has_pick=has_pick)[0]
+            for d in (1, 2)
+        ):
+            # 逐方向补查出口，首个通过即停。
+            for dx, dz in _CARDINAL_DIRS:
+                if not _is_solid_non_fluid(snap.get((fx + dx, fy - 3, fz + dz))):
+                    continue
+                if not _fetch_missing(_collect_exit_cells_for_dir(fx, fy, fz, dx, dz)):
+                    return None
+                if (plan := _plan_dig3_fill1(snap, fx, fy, fz, has_pick=has_pick, inv_caps=inv_caps)) is not None:
+                    return plan
+            for dx, dz in _CARDINAL_DIRS:
+                if not _fetch_missing(_collect_exit_cells_for_dir(fx, fy, fz, dx, dz)):
+                    return None
+                if (plan := _plan_dig2_anchor_fill1(snap, fx, fy, fz, has_pick=has_pick, inv_caps=inv_caps)) is not None:
+                    return plan
+        return None
+
+    excavation = _probe_excavation(has_pick=has_pick)
+    conserve_pick = has_pick and iron_pick_status(state) != "ok"
+    excavation_snap = snap
+    if excavation is not None:
+        if not conserve_pick:
+            return excavation, snap
+        # Keep the already-verified fallback independent of incomplete optional probes.
+        snap = snap.copy()
+        if (soft_plan := _probe_excavation(has_pick=False)) is not None:
+            if soft_plan == excavation:
+                return excavation, excavation_snap
+            soft_plan["pick_budget_saved"] = True
+            return soft_plan, snap
+
+    pickless_rock = not has_pick and _block_name(snap.get((fx, fy - 1, fz))) in _HARD_DIG_BLOCKS
+    if allow_vertical and (pickless_rock or (conserve_pick and excavation is not None)):
         box_items, count = _pickless_box_stock(state)
-        if count >= 4 and _fetch_missing(_box_probe_cells(origin)):
+        # C-286 保留原无镐起建门槛；已有镐时，借用天然墙顶可以只补少量开口。
+        if count >= (4 if pickless_rock else 1) and _fetch_missing(_box_probe_cells(origin)):
             if (plan := _plan_pickless_box(snap, origin, state, box_items, count)) is not None:
-                if count < 9 or sum(state.count(i) for i in box_items if i in PLACEABLE_BLOCKS) < 9:
+                if conserve_pick:
+                    plan["pick_budget_saved"] = True
+                elif count < 9 or sum(state.count(i) for i in box_items if i in PLACEABLE_BLOCKS) < 9:
                     card_hit("C-286", "可徒手拆离的四块起建材通过原地围盒预检")
                 return plan, snap
-    return None, snap
+    return excavation, excavation_snap
 
 
 def _spawn_xz_dist(x: int, z: int, spawn: Sequence[int]) -> int:
@@ -2291,6 +2313,8 @@ class NightShelter(Skill):
             else:
                 plan, snap = landing
                 landing = None
+            if plan is not None and plan.pop("pick_budget_saved", False):
+                card_hit("C-328", f"耐久预算紧张，采用免开凿岩层的夜间避难方案 {plan['mode']}")
             if plan is not None and plan["mode"] == "alcove":
                 for cell in plan["dig_cells"]:
                     yield from self._dig_cell(ex, state, cell, snap[cell], collect=_count_cap_blocks(state) < 2, dim=dim)

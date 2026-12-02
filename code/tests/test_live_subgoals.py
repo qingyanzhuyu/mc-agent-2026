@@ -436,7 +436,7 @@ class LiveSubgoalPredicatesTests(unittest.TestCase):
     def test_evaluate_all_subgoals_keys_no_stub_and_reservation_book(self) -> None:
         self.state.set_inventory({
             "items": [
-                {"name": "iron_ingot", "count": 5},
+                {"name": "iron_ingot", "count": 8},
                 {"name": "cobblestone", "count": 4},
                 {"name": "stone_pickaxe", "count": 1, "durability": [100, 131]},
                 {"name": "iron_sword", "count": 1},
@@ -496,8 +496,8 @@ class LiveSubgoalPredicatesTests(unittest.TestCase):
             {"frog_variants": ["cold", "temperate", "warm"]},
         )
 
-        # Reserve 3 iron_ingot -> allocatable becomes 2 < 3 -> item_available["iron_ingot"] turns False
-        self.assertTrue(book.reserve(self.state, "iron_pick", "iron_ingot", 3))
+        # Eight minus the pick floor and a three-ingot allocation leaves two, below the subgoal's three.
+        self.assertTrue(book.reserve(self.state, "other", "iron_ingot", 3))
         res_reserved = evaluate_all_subgoals(self.state, memo=self.memo, reservations=book)
         self.assertFalse(res_reserved["item_available"]["iron_ingot"])
         self.assertNotIn("待现场观察", json.dumps(res_reserved, ensure_ascii=False))

@@ -298,7 +298,7 @@ class CombatShieldAndCooldownTests(unittest.TestCase):
         self.assertTrue(all(s.get("skeleton_cover") for s in steps_bar if s.get("op") == "place"))
         self.assertEqual(esc.verify_done(st_bar), "")
 
-    def test_policy_reserves_first_iron_underground_unless_low_health_requires_shield(self):
+    def test_policy_reserves_iron_underground_even_at_low_health(self):
         reg = {"craft_iron_gear": CraftIronGear}
         planner = RulePlanner(registry=reg, min_verified="offline")
 
@@ -316,7 +316,8 @@ class CombatShieldAndCooldownTests(unittest.TestCase):
             return s
 
         self.assertIsNone(planner.choose_proactive_survival(make_st(iron=1)))
-        dec_ug = planner.choose_proactive_survival(make_st(iron=1, hp=11.0))
+        self.assertIsNone(planner.choose_proactive_survival(make_st(iron=1, hp=11.0)))
+        dec_ug = planner.choose_proactive_survival(make_st(iron=4, hp=11.0))
         self.assertIsNotNone(dec_ug)
         self.assertEqual(dec_ug.skill.name, "craft_iron_gear")
         self.assertEqual(dec_ug.skill.args["item"], "shield")

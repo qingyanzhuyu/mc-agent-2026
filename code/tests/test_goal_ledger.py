@@ -239,9 +239,10 @@ class RankingTelemetryStopLossAndLlmHintTests(unittest.TestCase):
 
                 for stock, expected in (
                     ({"iron_ingot": 10}, ("craft_iron_gear", "iron_pickaxe")),
-                    ({"iron_ingot": 7, "iron_pickaxe": 1}, ("craft_iron_gear", "iron_boots")),
-                    ({"iron_ingot": 3, "iron_pickaxe": 1, "iron_boots": 1}, ("craft_iron_gear", "bucket")),
-                    ({"diamond": 4, "iron_pickaxe": 1, "iron_boots": 1, "bucket": 1},
+                    ({"iron_ingot": 7, "iron_pickaxe": 1}, ("craft_gear", "iron_pickaxe")),
+                    ({"iron_ingot": 7, "iron_pickaxe": 2}, ("craft_iron_gear", "iron_boots")),
+                    ({"iron_ingot": 3, "iron_pickaxe": 2, "iron_boots": 1}, ("craft_iron_gear", "bucket")),
+                    ({"diamond": 4, "iron_pickaxe": 2, "iron_boots": 1, "bucket": 1},
                      ("craft_diamond_gear", "diamond_boots")),
                 ):
                     skill = choose(planner, **stock)

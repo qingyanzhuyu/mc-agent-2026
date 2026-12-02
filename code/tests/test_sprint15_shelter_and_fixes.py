@@ -245,7 +245,7 @@ class Sprint15CoreFixesAndShelterTests(unittest.TestCase):
 
         # 2) 建箱后不再重复 setup；有铁锭 + 原木(>=2根，0木板) -> 盾牌快路径生效且能自动拆板合盾
         memo_for(st).set_camp([0, 64, 0], chest=[1, 64, 0], stored_items={})
-        st_shield = _make_state(items={"iron_pickaxe": 1, "iron_ingot": 1, "oak_log": 2, "cooked_beef": 4})
+        st_shield = _make_state(items={"iron_pickaxe": 2, "iron_ingot": 1, "oak_log": 2, "cooked_beef": 4})
         memo_for(st_shield).set_camp([0, 64, 0], chest=[1, 64, 0], stored_items={})
         dec_sh = planner.choose_survival_or_safe_mode(st_shield)
         self.assertIsNotNone(dec_sh)
@@ -443,7 +443,7 @@ class Sprint15CoreFixesAndShelterTests(unittest.TestCase):
         plan = dict(compute_deposit_plan(st))
         self.assertNotIn("obsidian", plan, "预留的 10 黑曜石绝不能被存走")
         self.assertEqual(plan.get("diamond"), 1, "4 颗钻预留 3 颗后仅允许存 1 颗")
-        self.assertEqual(plan.get("iron_ingot"), 8)
+        self.assertEqual(plan.get("iron_ingot"), 5)
         self.assertEqual(plan.get("cooked_beef"), 4)
         self.assertEqual(plan.get("cobblestone"), 36, "empty_slots<=4 应触发大宗圆石卸货")
         self.assertTrue(has_surplus_for_deposit(st))

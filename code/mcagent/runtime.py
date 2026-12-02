@@ -2084,6 +2084,9 @@ class Executor:
         )
 
     def craft(self, item, count=1, *, stop_on=None) -> dict:
+        from .loop.reserve import check_craft_pick_reserve
+
+        check_craft_pick_reserve(self.state, item, count, self.client)
         return self.act(
             "craft",
             lambda: self.client.craft(item, count, stop_on=stop_on),

@@ -17,6 +17,7 @@ from .night_shelter import (
 )
 from .nav import overlaps_player_aabb
 from .observations import observe_block
+from .pick_budget import iron_pick_count, stone_budget_limited
 from .registry import register
 from .sightline import DIG_EYE_REACH, STATION_EYE_REACH, block_cell, can_reach_block, eye_to_block_dist, feet_pos
 from .voxel_cache import voxel_cache_for
@@ -117,7 +118,13 @@ def _gear_candidates(state, *, has_table):
     pick = best_pickaxe(state)
     if state.count("iron_ingot"):
         for item in _IRON_GEAR:
-            if state.count(item) or (item == "iron_pickaxe" and pick in _IRON_PICKS):
+            if item == "iron_pickaxe":
+                count = iron_pick_count(state)
+                if count == 1 and can_afford_gear(state, item, assume_no_table=not has_table):
+                    yield "craft_gear", {"item": item}
+                if count:
+                    continue
+            elif state.count(item):
                 continue
             if item == "iron_sword" and (state.count("diamond_sword") or state.count("netherite_sword")):
                 continue
@@ -206,12 +213,15 @@ def shelter_work_candidates(state, info, *, now=None):
         yield "mine_stone", {"count": 12}
     elif pick in STONE_OR_BETTER_PICKS:
         remaining = NIGHT_FALLBACK_COBBLE_CAP - cobble
-        if remaining > 0:
+        conserve = stone_budget_limited(state, cobble)
+        if remaining > 0 and not conserve:
             if remaining < 12:
                 card_hit("C-242", "封口兜底采石仅补到圆石库存上限")
             yield "mine_stone", {"count": min(12, remaining)}
         elif info.get("covered_ore_pick") == pick:
             yield "mine_stone", {"count": 12}
+        elif remaining > 0 and conserve:
+            card_hit("C-328", "封口洞内圆石已足，跳过耗镐补石")
         else:
             card_hit("C-242", "封口圆石已足且无可采矿石，跳过兜底采石")
 
@@ -429,7 +439,10 @@ def shelter_mining_probe_due(state, info, *, now):
         return False
     if shelter_mining_suspended(info):
         return now >= info["soft_budget_probe_at"]
-    return best_pickaxe(state) in STONE_OR_BETTER_PICKS and total_cobble(state) >= NIGHT_FALLBACK_COBBLE_CAP
+    cobble = total_cobble(state)
+    return best_pickaxe(state) in STONE_OR_BETTER_PICKS and (
+        cobble >= NIGHT_FALLBACK_COBBLE_CAP or stone_budget_limited(state, cobble)
+    )
 
 
 def refresh_shelter_mining_evidence(ex, state, st, info, *, now):
@@ -437,7 +450,8 @@ def refresh_shelter_mining_evidence(ex, state, st, info, *, now):
     from ..loop.starter_skills import total_cobble
 
     suspended = shelter_mining_suspended(info)
-    ore_only = total_cobble(state) >= NIGHT_FALLBACK_COBBLE_CAP
+    cobble = total_cobble(state)
+    ore_only = cobble >= NIGHT_FALLBACK_COBBLE_CAP or stone_budget_limited(state, cobble)
     if not suspended and not ore_only:
         return
     pick = best_pickaxe(state)
@@ -508,7 +522,7 @@ def mine_in_shelter(ex, state, count, *, prepare_pick, check_pick):
             if gained_material():
                 return
             raise Replan("洞内木镐采石库存已达上限")
-        ore_only = cobble >= NIGHT_FALLBACK_COBBLE_CAP
+        ore_only = cobble >= NIGHT_FALLBACK_COBBLE_CAP or stone_budget_limited(state, cobble)
         ores = _mining_ores(pick)
         materials = ores if ore_only else ores | _STONE
         target = hard_face = _covered_face(ex, state, st, info, materials=materials, has_pick=True, probe=ore_only)

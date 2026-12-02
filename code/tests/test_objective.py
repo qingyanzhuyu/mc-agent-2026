@@ -97,7 +97,7 @@ class ObjectiveRankingTests(unittest.TestCase):
         self.assertEqual(planner.rule_objective(state).goal_id, "iron_tools")
 
         after_pickaxe = _state(crafting_table=1, oak_log=3, cobblestone=8, iron_pickaxe=1,
-                               stone_sword=1, furnace=1, stick=2, iron_ingot=4)
+                               stone_sword=1, furnace=1, stick=2, iron_ingot=7)
         # The campaign tier gate only admits the diamond route after iron tools.
         candidates, _ = collect_objective_candidates(after_pickaxe)
         by_id = {c.goal_id: c for c in candidates}
@@ -147,7 +147,7 @@ class ObjectiveRankingTests(unittest.TestCase):
 
     def test_timeout_prefers_ready_known_score_to_deep_chain_or_unscouted_wax(self) -> None:
         # No local table: exercise objective timeout, not the proactive crafting path.
-        state = _state(oak_log=3, iron_pickaxe=1, iron_ingot=6, stick=2, shears=1, shield=1)
+        state = _state(oak_log=3, iron_pickaxe=2, iron_ingot=6, stick=2, shears=1, shield=1)
         stalled = replace(GOAL_MAP["shiny_gear"], prereq_goals=())
         quick = replace(GOAL_MAP["obtain_armor"], prereq_goals=())
         wax = replace(GOAL_MAP["wax_on"], prereq_goals=(), est_cost_s=10)

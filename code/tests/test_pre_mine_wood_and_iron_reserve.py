@@ -275,7 +275,7 @@ class IronReserveTests(unittest.TestCase):
         pick = planner.choose_proactive_survival(with_wood).skill
         self.assertEqual((pick.name, pick.args["item"]), ("craft_iron_gear", "iron_pickaxe"))
 
-    def test_armor_and_bucket_need_surplus_until_iron_pick_or_advancement(self):
+    def test_armor_and_bucket_need_surplus_until_two_picks(self):
         for item, cost in (("iron_boots", 4), ("iron_helmet", 5), ("iron_leggings", 7),
                            ("iron_chestplate", 8), ("bucket", 3)):
             with self.subTest(item=item):
@@ -283,14 +283,15 @@ class IronReserveTests(unittest.TestCase):
                                           focus_args={"item": item})
                 for ingots in (cost, cost + 2):
                     self.assertIsNone(planner.select(self.state(ingots), []).skill)
-                for state in (self.state(cost + 3), self.state(cost, iron_pickaxe=1),
-                              self.state(cost, diamond_pickaxe=1), self.state(cost, netherite_pickaxe=1)):
-                    self.assertEqual(planner.select(state, []).skill.args["item"], item)
+                self.assertEqual(planner.select(self.state(cost + 3, iron_pickaxe=1), []).skill.args["item"], item)
                 planner.record_skill_outcome("craft_iron_gear", ok=True, completed_advs={"minecraft:story/iron_tools"})
-                self.assertEqual(planner.select(self.state(cost), []).skill.args["item"], item)
+                for state in (self.state(cost), self.state(cost, iron_pickaxe=1), self.state(cost, diamond_pickaxe=1)):
+                    self.assertIsNone(planner.select(state, []).skill)
+                full = self.state(cost, iron_pickaxe=1, diamond_pickaxe=1)
+                self.assertEqual(planner.select(full, []).skill.args["item"], item)
 
-    def test_shield_can_spend_reserved_iron_only_at_low_health(self):
-        for iron, hp, expected in ((1, 20, None), (3, 12, None), (3, 11, "shield"), (4, 20, "shield")):
+    def test_shield_spends_only_surplus_even_at_low_health(self):
+        for iron, hp, expected in ((1, 20, None), (3, 12, None), (3, 11, None), (4, 20, "shield")):
             with self.subTest(iron=iron, hp=hp):
                 state = self.state(iron, hp=hp, oak_planks=6)
                 decision = RulePlanner().choose_proactive_survival(state)

@@ -99,7 +99,7 @@ class ReservationIntegrationTests(unittest.TestCase):
         stock(self.state, iron_ingot=6, stick=2)
         self.assertIs(self.planner.rules.reservations,
                       self.planner.rules.for_objective("iron_tools").reservations)
-        self.assertTrue(self.book.reserve_plan(self.state, "pick", plan(pick, self.state)))
+        self.assertTrue(self.book.reserve_plan(self.state, "pick", plan(pick, self.state), for_pick=True))
         before = self.book.entries
         self.assertFalse(self.book.reserve_plan(self.state, "boots", plan(boots, self.state)))
         self.assertEqual(self.book.entries, before)
@@ -135,7 +135,7 @@ class ReservationIntegrationTests(unittest.TestCase):
         world = EnchantWorld(items={**other, "diamond": 8}, at_table=False)
         _, state = world.session()
         self.assertTrue(self.book.reserve_plan(state, "boots", plan(boots, state)))
-        self.assertTrue(self.book.reserve_plan(state, "pick", plan(pick, state)))
+        self.assertTrue(self.book.reserve_plan(state, "pick", plan(pick, state), for_pick=True))
         self.assertIn(("diamond", 2, "consume"), plan(enchant, state))
         self.assertFalse(self.book.reserve_plan(state, "enchant", plan(enchant, state)))
         world.items["diamond"] = 9
@@ -154,7 +154,7 @@ class ReservationIntegrationTests(unittest.TestCase):
 
     def test_real_focus_dispatch_observes_contention_then_releases_when_finished(self):
         planner = CampaignPlanner(mode="focus", focus_skill="craft_iron_gear", focus_args={"item": "iron_boots"})
-        stock(self.state, iron_ingot=6, iron_pickaxe=1)
+        stock(self.state, iron_ingot=6, iron_pickaxe=2)
         self.assertTrue(planner.reservations.reserve(self.state, "pick", "iron_ingot", 3))
         self.assertIsNone(planner.select(self.state, []).skill)
         planner.reservations.release("pick")
@@ -164,14 +164,14 @@ class ReservationIntegrationTests(unittest.TestCase):
         self.assertEqual(planner.reservations.available(self.state, "iron_ingot"), 6)
 
     def test_dimension_change_discards_old_reservations_only_after_refresh(self):
-        stock(self.state, iron_ingot=4)
+        stock(self.state, iron_ingot=7)
         self.assertTrue(self.book.reserve(self.state, "prior", "iron_ingot", 4))
         self.state.set_status({"ready": True, "alive": True, "dimension": "nether"})
         self.state.invalidate_inventory()
         self.planner.select(self.state, [])
         self.assertTrue(self.book.stale)
         self.assertEqual(len(self.book.entries), 1)
-        stock(self.state, iron_ingot=4)
+        stock(self.state, iron_ingot=7)
         self.planner.select(self.state, [])
         self.assertFalse(self.book.stale)
         self.assertEqual(self.book.entries, ())
@@ -182,12 +182,12 @@ class ReservationIntegrationTests(unittest.TestCase):
                 return self.status()
 
         planner = CampaignPlanner(mode="focus", focus_skill="craft_iron_gear", focus_args={"item": "flint_and_steel"})
-        world = World(items={"iron_ingot": 1, "flint": 1})
+        world = World(items={"iron_ingot": 4, "flint": 1})
 
         def craft(world, *, item, count, **_):
             self.assertEqual({row.item for row in planner.reservations.entries}, {"iron_ingot", "flint"})
             self.assertEqual((item, count), ("flint_and_steel", 1))
-            world.items = {item: 1}
+            world.items = {item: 1, "iron_ingot": 3}
             return {"item": item}
 
         world.queue("craft", craft)

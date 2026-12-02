@@ -51,14 +51,14 @@ class PostIronFastTrackTests(unittest.TestCase):
         world.assert_exhausted()
         return state
 
-    def test_funded_pickaxe_crafts_before_shield_and_leaves_the_surplus_ingot(self):
+    def test_funded_pickaxe_crafts_before_shield_and_leaves_spare_pick_reserve(self):
         planner = self.planner("iron_tools", "deflect_arrow")
         ingredients = {"iron_ingot": 1, "oak_planks": 6}
-        world = self.world({**ingredients, "iron_ingot": 4, "raw_iron": 3, "coal": 1, "stick": 2})
+        world = self.world({**ingredients, "iron_ingot": 7, "raw_iron": 3, "coal": 1, "stick": 2})
         state = self.craft(planner, world, "iron_pickaxe", {"iron_ingot": 3, "stick": 2})
-        self.assertEqual(state.count("iron_ingot"), 1)
+        self.assertEqual(state.count("iron_ingot"), 4)
         state = self.craft(planner, world, "shield", ingredients)
-        self.assertEqual(state.count("iron_ingot"), 0)
+        self.assertEqual(state.count("iron_ingot"), 3)
         self.assert_next_skill(planner, state, "deflect_skeleton_arrow")
 
     def test_resmelts_for_missing_gear_after_iron_advancement(self):
@@ -69,10 +69,11 @@ class PostIronFastTrackTests(unittest.TestCase):
                 skill = self.assert_next_skill(planner, state, "smelt_iron")
                 self.assertEqual(skill.args["count"], count)
 
-    def test_three_ingots_craft_bucket_then_empty_bucket_enables_fishing(self):
+    def test_surplus_ingots_craft_bucket_then_empty_bucket_enables_fishing(self):
         planner = self.planner("tactical_fishing", completed=(_IRON_TOOLS,))
         ingredients = {"iron_ingot": 3}
-        state = self.craft(planner, self.world(ingredients), "bucket", ingredients)
+        state = self.craft(planner, self.world({"iron_ingot": 6, "iron_pickaxe": 1}), "bucket", ingredients)
+        self.assertEqual(state.count("iron_ingot"), 3)
         skill = self.assert_next_skill(planner, state, "catch_aquatic_mob")
         self.assertEqual(skill.args["target"], "fish")
 

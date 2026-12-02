@@ -42,6 +42,7 @@ from ..skills.observations import observe_block
 from ..skills.ore_ledger import (
     mine_reachable_ores_and_record, ore_category, pickaxe_for_ore, record_ore_observations, required_picks_for_ore,
 )
+from ..skills.pick_budget import IRON_PICK_INGOTS, IRON_PICK_STICKS, iron_pick_count, iron_pick_status, stone_budget_limited
 from ..skills.reach import settle_dry_landing
 from ..skills.recipes import (
     CRAFT_EMPTY_RETRIES, KNOWN_TABLES, RECIPES, CraftWindowFault, check_craft_window_backoff, craft_bag_counts,
@@ -531,6 +532,7 @@ def _planks_for_log(log_name: str) -> str:
 # 配方需求：(所需木板数, 所需木棍数, 所需圆石数)
 _GEAR_NEEDS: dict[str, tuple[int, int, int]] = {
     "wooden_pickaxe": (3, 2, 0), "stone_pickaxe": (0, 2, 3), "stone_axe": (0, 2, 3),
+    "iron_pickaxe": (0, IRON_PICK_STICKS, 0),
     "stone_sword": (0, 1, 2), "furnace": (0, 0, 8),
 }
 CRAFT_TABLE_WORKSITE = "crafting_table_worksite"
@@ -559,6 +561,8 @@ def can_afford_gear(state: "State", item: str, *, assume_no_table: bool = True) 
     if item == "stick":
         return total_planks(state) + 4 * total_logs(state) >= 2 or state.count("bamboo") >= 2
     if item not in _GEAR_NEEDS:
+        return False
+    if item == "iron_pickaxe" and state.count("iron_ingot") < IRON_PICK_INGOTS:
         return False
     p_need, s_need, c_need = _GEAR_NEEDS[item]
     if total_cobble(state) < c_need:
@@ -838,6 +842,11 @@ def _craft_with_space(
         inv = state.refresh_inventory(ex.client)
         before = state.count(item)
         bag_before = craft_bag_counts(state, inv)
+        if item == "iron_pickaxe":
+            if iron_pick_count(state) >= 2:
+                raise Replan("已持有两把铁级或更高等级的镐")
+            if not has_craft_materials(item, bag_before):
+                raise Replan("合成铁镐前未确认背包有三块铁锭和两根木棍")
         st = None
         fields = {}
         if table_cell is not None:
@@ -2791,7 +2800,7 @@ class CraftGear(Skill):
         "item": Param(
             str,
             "stick 限无棍且有2木板/2竹子（原木可拆）；石镐缺棍缺木先 gather_wood",
-            choices=("wooden_pickaxe", "stone_pickaxe", "stone_axe", "stone_sword", "furnace", "stick"),
+            choices=("wooden_pickaxe", "stone_pickaxe", "iron_pickaxe", "stone_axe", "stone_sword", "furnace", "stick"),
             default="wooden_pickaxe",
         ),
     }
@@ -2841,7 +2850,12 @@ class CraftGear(Skill):
 
     @classmethod
     def _item_blocker(cls, state: "State", target: str) -> str:
-        if state.count(target) >= 1 or (target == "wooden_pickaxe" and best_pickaxe(state) is not None):
+        if target == "iron_pickaxe":
+            if iron_pick_count(state) >= 2:
+                return cls._OWNED_REASON
+            if state.count("iron_ingot") < IRON_PICK_INGOTS:
+                return f"铁锭不足（需 {IRON_PICK_INGOTS} 块）"
+        elif state.count(target) >= 1 or (target == "wooden_pickaxe" and best_pickaxe(state) is not None):
             return cls._OWNED_REASON
         if can_afford_gear(state, target, assume_no_table=False):
             return _gear_craft_backoff(state, target)
@@ -2850,12 +2864,22 @@ class CraftGear(Skill):
         _, sticks, cobble = _GEAR_NEEDS[target]
         if total_cobble(state) < cobble:
             return f"圆石不足（需 {cobble} 块）"
-        if target in ("stone_pickaxe", "stone_axe"):
+        if target in ("stone_pickaxe", "iron_pickaxe", "stone_axe"):
             return f"需 {sticks} 根木棍，缺少制棍的木板或原木，先用 gather_wood 补木"
         return "缺少木板或原木"
 
     def can_start(self, state: "State") -> bool:
         return not self._item_blocker(state, str(self.args["item"]))
+
+    @classmethod
+    def material_plan(cls, args: dict, state: "State") -> tuple[tuple[str, int, str], ...]:
+        if args["item"] != "iron_pickaxe":
+            return ()
+        plan = (("iron_ingot", IRON_PICK_INGOTS, "consume"),)
+        # 缺棍时现做；只预留从现有库存消耗的木棍。
+        if sticks := min(state.count("stick"), _GEAR_NEEDS["iron_pickaxe"][1]):
+            return (*plan, ("stick", sticks, "consume"))
+        return plan
 
     def run(self, ex: "Executor", state: "State") -> Iterator[dict]:
         if self._mine_exit_recovery:
@@ -2867,7 +2891,8 @@ class CraftGear(Skill):
             state.invalidate_inventory()
         state.refresh_inventory(ex.client)
         before_target = state.count(target)
-        if reason := _gear_craft_backoff(state, target):
+        reason = self._item_blocker(state, target) if target == "iron_pickaxe" else _gear_craft_backoff(state, target)
+        if reason:
             raise Replan(reason)
         shelter = shelter_at_stance(state, st)
         craft_pick = target in ("stone_pickaxe", "wooden_pickaxe")
@@ -3408,6 +3433,7 @@ class MineStone(Skill):
     params = {
         "count": Param(int, "期望采集圆石数（含升镐消耗）", default=8, min=1, max=32),
         "night_start": Param(bool, "夜间木镐开局仅就地采石", default=False),
+        "night_fallback": Param(bool, "无床夜间普通补库存采石", default=False),
     }
     goal = "acq:cobblestone"
     cooldown_s = 20.0
@@ -3447,7 +3473,15 @@ class MineStone(Skill):
 
     @classmethod
     def blocked(cls, state: "State") -> str:
-        return "" if best_pickaxe(state) else "背包没有镐"
+        if not (pick := best_pickaxe(state)):
+            return "背包没有镐"
+        if stone_budget_limited(state, total_cobble(state)):
+            shelter = shelter_at_stance(state, state.snapshot())
+            if shelter is not None and shelter.get("covered_ore_pick") == pick:
+                return ""  # mine_in_shelter 已切到只采可达矿石。
+            card_hit("C-328", "圆石库存已足且铁级镐不足，跳过采石派发")
+            return "圆石库存已足，暂缓采石以节省铁级镐"
+        return ""
 
     @staticmethod
     def _require_pickaxe(state: "State") -> str:
@@ -3860,6 +3894,11 @@ class MineStone(Skill):
                         if (self._safe_stair_column(ex, sx1, fy - 1, sz1, vc=vc, dim=dim)
                                 and self._stair_column_has_tools(ex, state, sx1, fy - 1, sz1, vc, dim)):
                             safe_stair_dirs.append((dx, dz))
+                    if safe_stair_dirs and self.args["night_fallback"] and is_night_pickaxe_window(st):
+                        state.refresh_inventory(ex.client)
+                        if iron_pick_status(state) != "ok":
+                            card_hit("C-328", "铁级镐不足，夜间兜底采石不开新长梯")
+                            safe_stair_dirs.clear()
                     if safe_stair_dirs:
                         chosen_dir = safe_stair_dirs[0]
                         if callable(column_touches_natural_cave) and len(safe_stair_dirs) > 1:

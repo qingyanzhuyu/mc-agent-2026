@@ -437,24 +437,27 @@ class NightCheckMiningPolicyTests(unittest.TestCase):
                 self.assertEqual({name for name, _ in shelter_work_candidates(state, info)}, expected)
 
     def test_sealed_stone_fallback_stops_after_reaching_stock_cap(self):
-        world, ex, state = self._sealed_worksite(cobble=63)
-        planner = RulePlanner()
-        mine = planner.choose(state).skill
-        self.assertEqual(mine.name, "mine_stone")
-        drive(mine, ex, state)
-        self.assertEqual(state.count("cobbled_deepslate"), 1)
-        self.assertIn((2, 65, 0), world.blocks)
-        self.assertNotIn("mine_stone", [name for name, _ in shelter_work_candidates(state, state.get_sealed_shelter())])
+        for pick, cobble in (("stone_pickaxe", 31), ("iron_pickaxe", 63)):
+            with self.subTest(pick=pick, cobble=cobble):
+                world, ex, state = self._sealed_worksite(pick=pick, cobble=cobble)
+                planner = RulePlanner()
+                mine = planner.choose(state).skill
+                self.assertEqual(mine.name, "mine_stone")
+                drive(mine, ex, state)
+                self.assertEqual(state.count("cobbled_deepslate"), 1)
+                self.assertIn((2, 65, 0), world.blocks)
+                self.assertNotIn("mine_stone", [name for name, _ in shelter_work_candidates(state, state.get_sealed_shelter())])
 
     def test_at_cap_shelter_wait_hands_off_only_safe_harvestable_ore(self):
-        for face, pick, under, ready in (
-            ("cobbled_deepslate", "stone_pickaxe", "bedrock", False),
-            ("diamond_ore", "stone_pickaxe", "bedrock", False),
-            ("coal_ore", "stone_pickaxe", "lava", False),
-            ("coal_ore", "iron_pickaxe", "bedrock", True),
+        for face, pick, cobble, under, ready in (
+            ("cobbled_deepslate", "stone_pickaxe", 32, "bedrock", False),
+            ("diamond_ore", "stone_pickaxe", 80, "bedrock", False),
+            ("coal_ore", "stone_pickaxe", 80, "lava", False),
+            ("coal_ore", "stone_pickaxe", 32, "bedrock", True),
+            ("coal_ore", "iron_pickaxe", 80, "bedrock", True),
         ):
             with self.subTest(face=face, pick=pick, under=under):
-                world, ex, state = self._sealed_worksite(face=face, pick=pick, cobble=80)
+                world, ex, state = self._sealed_worksite(face=face, pick=pick, cobble=cobble)
                 world.blocks[1, 64, 0] = under
                 planner = RulePlanner()
                 wait = planner.choose(state).skill
@@ -524,7 +527,7 @@ class NightCheckMiningPolicyTests(unittest.TestCase):
                 self.assertEqual(RulePlanner().choose(state).skill.name, "night_shelter")
 
     def test_healthy_sealed_cave_mines_up_to_pickaxe_stock_cap(self) -> None:
-        for pick, cap in (("wooden_pickaxe", 16), ("stone_pickaxe", 64)):
+        for pick, cap in (("wooden_pickaxe", 16), ("stone_pickaxe", 32), ("iron_pickaxe", 64)):
             with self.subTest(pick=pick, cap=cap):
                 world, ex, state = self._sealed_room(
                     items={pick: 1, "cobblestone": cap - 2, "cobbled_deepslate": 1},

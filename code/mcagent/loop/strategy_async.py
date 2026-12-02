@@ -340,7 +340,7 @@ def dispatch_async_skill_fallback(
 
 def poll_async_scheduler(orch: "StrategyOrchestrator", state: State, now: float) -> Optional["PlanDecision"]:
     """在技能边界非阻塞检查 `DecisionScheduler` 是否已有完成的战略目标或兜底技能。"""
-    from .policy import IRON_RESERVE_REASON, PlanDecision
+    from .policy import PlanDecision
 
     p = orch.planner
     if orch.scheduler is None:
@@ -462,10 +462,10 @@ def poll_async_scheduler(orch: "StrategyOrchestrator", state: State, now: float)
             errs.append(f"{chosen_skill.goal} 环境条件尚未变化")
             chosen_skill = None
             rejected = True
-        if chosen_skill is not None and p.rules.blocks_iron_spend(chosen_skill, state):
-            errs.append(IRON_RESERVE_REASON)
+        if chosen_skill is not None and not p.rules._materials_ready(chosen_skill, state):
+            errs.append("技能所需物资不足、已被预留或库存待刷新")
             chosen_skill = None
-            # 留铁限制还受进度与血量影响，不按恢复条件暂停。
+            # 物资不足不按恢复条件暂停。
             rejected = False
         if p.on_llm_telemetry is not None:
             cum_p = int(p.llm.stats.get("prompt_tokens", 0)) if p.llm else 0
@@ -497,7 +497,7 @@ def poll_async_scheduler(orch: "StrategyOrchestrator", state: State, now: float)
 
 def select_legacy_skill_llm(planner: "CampaignPlanner", state: State, recent_failures: list[str]) -> "PlanDecision":
     """`--strategy rule --llm` 保留原有同步技能菜单路径。"""
-    from .policy import IRON_RESERVE_REASON, PlanDecision, build_state_summary
+    from .policy import PlanDecision, build_state_summary
 
     if planner.llm is None or state.in_safe_mode:
         dec = planner.rules.choose(state)
@@ -540,8 +540,8 @@ def select_legacy_skill_llm(planner: "CampaignPlanner", state: State, recent_fai
     if chosen is not None and planner.rules.environment_block(type(chosen).failure_scope(chosen.goal, state)):
         errors.append(f"{chosen.goal} 环境条件尚未变化")
         chosen = None
-    if chosen is not None and planner.rules.blocks_iron_spend(chosen, state):
-        errors.append(IRON_RESERVE_REASON)
+    if chosen is not None and not planner.rules._materials_ready(chosen, state):
+        errors.append("技能所需物资不足、已被预留或库存待刷新")
         chosen = None
     dt_ms = round((time.monotonic() - t0) * 1000.0, 1)
     prompt_tok = int(usage.get("prompt_tokens", 0))

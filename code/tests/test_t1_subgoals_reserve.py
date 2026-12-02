@@ -21,7 +21,7 @@ class ReservationTests(unittest.TestCase):
 
     def test_six_iron_cannot_be_reserved_for_pick_and_boots(self):
         stock(self.state, iron_ingot=6)
-        self.assertTrue(self.book.reserve(self.state, "pick", "iron_ingot", 3))
+        self.assertTrue(self.book.reserve_plan(self.state, "pick", (("iron_ingot", 3, "consume"),), for_pick=True))
         self.assertFalse(self.book.reserve(self.state, "boots", "iron_ingot", 4))
         self.assertEqual(self.book.available(self.state, "iron_ingot", "pick"), 6)
         self.assertEqual(self.book.available(self.state, "iron_ingot", "boots"), 3)
@@ -69,10 +69,10 @@ class ReservationTests(unittest.TestCase):
         self.assertEqual(self.book.available(self.state, "raw_iron"), 1)
 
     def test_death_marks_all_old_reservations_stale_until_reset(self):
-        stock(self.state, iron_ingot=4)
+        stock(self.state, iron_ingot=4, iron_pickaxe=2)
         self.assertTrue(self.book.reserve(self.state, "boots", "iron_ingot", 4))
         self.state.set_status({"ready": False, "alive": False, "dimension": "overworld"})
-        stock(self.state, iron_ingot=4)
+        stock(self.state, iron_ingot=4, iron_pickaxe=2)
         self.assertEqual(self.book.available(self.state, "iron_ingot"), 0)
         self.assertTrue(self.book.stale)
         self.assertEqual(len(self.book.entries), 1)
