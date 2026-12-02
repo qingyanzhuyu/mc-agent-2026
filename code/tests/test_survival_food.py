@@ -27,10 +27,10 @@ class MovingCowWorld(FoodWorld):
         self.timeout = timeout
 
     def move_to(self, x=None, z=None, y=None, entity_id=None, rng=1, pos=None, timeout=None, *, stop_on=None):
-        if rng == 2 and timeout != 20.0:  # The outward forage stride has its own movement budget.
+        if self.entities and self.entities[0]["id"] == 1 and pos == self.entities[0]["pos"]:
             self.hops.append((pos, entity_id, rng, timeout))
             if self.timeout:
-                self.entities[1]["pos"] = [3.5, 64, 0.5]
+                self.entities[1]["pos"] = [1.5, 64, 0.5]
                 raise ApiError("network", "read timed out") from ReadTimeout()
             if (new_pos := next(self.flee_positions, None)) is not None:
                 self.entities[0]["pos"] = new_pos
@@ -42,7 +42,7 @@ class TestStaticHunting(unittest.TestCase):
         world = MovingCowWorld([10.5, 64, 0.5])
         ex, state = world.session()
         drive(make("gather_food", {"target_restore": 4, "cook": False}), ex, state)
-        self.assertEqual(world.hops, [([5.5, 64, 0.5], None, 2, 6.0), ([10.5, 64, 0.5], None, 2, 6.0)])
+        self.assertEqual(world.hops, [([5.5, 64, 0.5], None, 1, 6.0), ([10.5, 64, 0.5], None, 1, 6.0)])
         self.assertEqual([req["chase"] for op, req in world.calls if op == "attack"], [False])
         self.assertEqual(state.count("beef"), 2)
 
@@ -61,10 +61,37 @@ class TestStaticHunting(unittest.TestCase):
         world.entities.append(_animal("pig", 2, (6.5, 64, 0.5)))
         ex, state = world.session()
         drive(make("gather_food", {"target_restore": 4, "cook": False}), ex, state)
-        self.assertEqual(world.hops, [([5.5, 64, 0.5], None, 2, 6.0)])
+        self.assertEqual(world.hops, [([5.5, 64, 0.5], None, 1, 6.0)])
         self.assertEqual([op for op, _ in world.calls].count("stop"), 1)
         self.assertEqual([req["entity_id"] for op, req in world.calls if op == "attack"], [2])
         self.assertEqual(state.count("porkchop"), 2)
+
+    def test_approaches_prey_at_1_9_before_stationary_attack(self):
+        world = MovingCowWorld()
+        world.entities[0]["pos"] = [2.4, 64, 0.5]
+        ex, state = world.session()
+
+        steps = drive(make("gather_food", {"target_restore": 4, "cook": False}), ex, state)
+
+        self.assertEqual([s["op"] for s in steps if s["op"] in ("move_to", "attack")][:2],
+                         ["move_to", "attack"])
+        self.assertEqual(world.hops, [([2.4, 64, 0.5], None, 1, 6.0)])
+        self.assertEqual(state.count("beef"), 2)
+
+    def test_two_stationary_zero_hit_attacks_end_hunt_before_third_prey(self):
+        class WhiffWorld(FoodWorld):
+            def attack(self, entity_id, timeout_ms=20000, **kwargs):
+                self.calls.append(("attack", {"entity_id": entity_id}))
+                return {"killed": False, "hits": 0}
+
+        world = WhiffWorld(entities=[_animal("cow", i, (x, 64, 0.5))
+                                    for i, x in enumerate((1.0, 1.5, 2.0), 1)])
+        ex, state = world.session()
+
+        with self.assertRaisesRegex(EnvBlocked, "连续两次追击失败"):
+            drive(make("gather_food", {"target_restore": 4, "cook": False}), ex, state)
+
+        self.assertEqual([req["entity_id"] for op, req in world.calls if op == "attack"], [1, 2])
 
 
 class TestEmergencyForage(unittest.TestCase):

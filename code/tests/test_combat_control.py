@@ -5,7 +5,7 @@ from time import monotonic
 from unittest.mock import patch
 
 from mcagent.client import ApiError
-from mcagent.runtime import Replan
+from mcagent.runtime import EnvBlocked, Replan
 from mcagent.skills import make
 from mcagent.skills.combat_control import control_chase_and_strike
 from mcagent.skills.encounter import combat_melee
@@ -156,6 +156,35 @@ class PursuitTests(unittest.TestCase):
         self.assertEqual(result.reason, "intercepted")
         self.assertEqual(ex.acts, ["control", "control"])
 
+    def test_food_control_moves_before_striking_prey_at_1_9(self):
+        w = PursuitWorld(2.4, name="cow")
+        ex, state = w.session()
+
+        def approach(w, **request):
+            self.assertTrue(request.get("forward"))
+            self.assertNotIn("hit", request)
+            return w.place_player(1.4)
+
+        w.queue("control", approach, self.kill)
+        result, steps = run(
+            make("gather_food", {"cook": False})._hunt_single_animal(ex, state, TARGET, 0, monotonic() + 5), ex,
+        )
+        self.assertEqual([s["reason"] for s in steps if s["op"] == "control"], ["combat_chase", "combat_strike"])
+        self.assertEqual(result, (True, 0))
+        w.assert_exhausted()
+
+    def test_food_control_zero_hit_bursts_stop_hunt_before_third_prey(self):
+        w = PursuitWorld(1.0, name="cow")
+        for eid, x in ((72, 1.5), (73, 2.0)):
+            w.entities[eid] = dict(w.entities[TARGET], id=eid, pos=[x, 64, 0.5])
+        w.queue("control", *(swing(None) for _ in range(4)))
+        ex, state = w.session()
+
+        with patch("mcagent.skills.combat_control.swing_cooldown_s", return_value=0):
+            with self.assertRaisesRegex(EnvBlocked, "连续两次追击失败"):
+                drive(make("gather_food", {"target_restore": 4, "cook": False}), ex, state)
+        w.assert_exhausted()
+
     def test_food_rescans_after_pickup_timeout_and_far_hop_landing(self):
         for pickup_distance in (3, 14):
             with self.subTest(pickup_distance=pickup_distance):
@@ -189,7 +218,7 @@ class PursuitTests(unittest.TestCase):
 
                 def chase(w, **request):
                     self.assertTrue(w.st["on_ground"] and request["forward"])
-                    return w.place_player(2.5)
+                    return w.place_player(w.entities[TARGET]["pos"][0] - 1)
 
                 def hit(w, **request):
                     self.assertTrue(w.st["on_ground"])
@@ -205,7 +234,7 @@ class PursuitTests(unittest.TestCase):
 
                 far = pickup_distance > 10
                 w.queue("move_to", pickup_timeout, *([chase_timeout] if far else []), collect)
-                w.queue("control", *([] if far else [chase]), hit)
+                w.queue("control", chase, hit)
                 with patch("mcagent.skills.survival_food.time.sleep", side_effect=land):
                     steps = drive(skill, ex, state)
                 self.assertEqual(state.count("mutton"), 2)

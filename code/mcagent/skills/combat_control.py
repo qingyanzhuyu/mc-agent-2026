@@ -262,17 +262,17 @@ def _move(ex, pos, rng, timeout, reason, **fields):
 def control_chase_and_strike(ex, state, entity_id, *, max_steps=16, stop_dist=2.7, allow_crit=False,
                              abort_on_hostile=False, max_chase_dist=10.0, target_name=None, radius=32,
                              max_swings=None, deadline=math.inf, fallback=True, allow_snapshot=True,
-                             allow_sidestep=False):
-    """按最新坐标追砍同一实体；各动作后 yield，危险时不走兼容路径。"""
+                             allow_sidestep=False, strike_feet_dist=math.inf):
+    """按最新坐标追砍；control 挥砍可另外限制脚底距，不替代眼距和遮挡检查。"""
     result = ChaseResult()
     result.reason = yield from _chase(ex, state, entity_id, result, max_steps, min(stop_dist, 3.0), allow_crit,
                                       abort_on_hostile, max_chase_dist, target_name, radius, max_swings,
-                                      deadline, fallback, allow_snapshot, allow_sidestep)
+                                      deadline, fallback, allow_snapshot, allow_sidestep, strike_feet_dist)
     return result
 
 
 def _chase(ex, state, eid, result, max_steps, reach, allow_crit, passive, max_dist, target_name,
-           radius, max_swings, deadline, fallback, allow_snapshot, allow_sidestep):
+           radius, max_swings, deadline, fallback, allow_snapshot, allow_sidestep, strike_feet_dist):
     legacy = not control_available(ex)
     types = ([target_name, "hostile"] if passive else [target_name]) if target_name else None
     start = state.snapshot()
@@ -357,7 +357,11 @@ def _chase(ex, state, eid, result, max_steps, reach, allow_crit, passive, max_di
             horizontal = math.hypot(dx, dz)
             yaw, pitch = math.atan2(-dx, -dz), math.atan2(dy, horizontal)
             blocks = {} if grounded else crit[1]
-            if math.dist(eye, aim) <= reach and _clear_ray(ex, eye, aim, blocks, airborne=not grounded):
+            can_strike = math.dist(eye, aim) <= reach and _clear_ray(ex, eye, aim, blocks, airborne=not grounded)
+            if can_strike and dist > strike_feet_dist:
+                card_hit("C-400", "猎物有视线但脚底距未到近身范围，先追不挥空")
+                can_strike = False
+            if can_strike:
                 if ready_at > now:
                     time.sleep(max(0, min(ready_at, deadline, now + 0.15) - time.monotonic()))
                     yield rec("wait_cooldown", entity_id=eid)

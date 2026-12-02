@@ -84,7 +84,7 @@ _HUNT_ATTACK_TIMEOUT_MS = 2500
 _HUNT_MAX_ROUNDS: int = 4
 _HUNT_MAX_HOPS = 2
 _HUNT_REACQUIRE_DIST = 3.5
-_HUNT_MELEE_RANGE = 3.2  # /attack 的站桩近战距离。
+_HUNT_MELEE_RANGE = 1.6  # 猎物脚底距离上限；眼距另行校验。
 _HUNT_CONTROL_RANGE = 10.0
 FOOD_SOURCE_SCAN_RADIUS = 48
 FOOD_SOURCE_STARTUP_WINDOW_S = 3.0
@@ -690,6 +690,7 @@ class GatherFood(Skill):
                         ex, state, eid, target_name=bare(fresh["name"]), radius=FOOD_SOURCE_SCAN_RADIUS,
                         abort_on_hostile=True, max_chase_dist=_HUNT_CONTROL_RANGE, deadline=deadline,
                         fallback=False, allow_snapshot=False, allow_sidestep=not sidestep_used,
+                        strike_feet_dist=_HUNT_MELEE_RANGE,
                     )
                     sidestep_used |= chase.sidestep_used
                     ever_hit |= chase.hits > 0
@@ -704,6 +705,10 @@ class GatherFood(Skill):
                     if chase.reason != "out_of_range":
                         if chase.reason in ("blocked", "sidestep_failed", "not_arrived"):
                             stalls = self._hunt_stalls(stalls, before, st)
+                        elif chase.reason == "missed" and chase.hits <= 0:
+                            stalls = self._hunt_stalls(stalls, before, st)
+                            if stalls:
+                                card_hit("C-400", "低位移的 control 挥空计入捕猎停滞")
                         return chase.killed, 0 if chase.killed else stalls
                     if not _on_ground(st):
                         continue  # The next observation must settle and re-scan before a static hop.
@@ -712,7 +717,7 @@ class GatherFood(Skill):
                     dist = math.dist(before, cur_pos)
                     if dist <= _HUNT_CONTROL_RANGE:
                         continue
-                if dist < _HUNT_MELEE_RANGE and eye_to_point_dist(st, cur_pos) <= ENTITY_EYE_REACH:
+                if dist <= _HUNT_MELEE_RANGE and eye_to_point_dist(st, cur_pos) <= ENTITY_EYE_REACH:
                     break
                 if hops >= _HUNT_MAX_HOPS or (
                     previous_pos is not None and math.dist(previous_pos, cur_pos) <= _HUNT_REACQUIRE_DIST
@@ -726,7 +731,8 @@ class GatherFood(Skill):
                 res, error = None, None
                 check_preempted(ex, state, epoch)
                 try:
-                    res = ex.move_to(pos=cur_pos, rng=2, timeout=timeout, retries=0, stop_on=("hurt", "death"))
+                    card_hit("C-400", "坐标追击用 1 格到达半径，避免在挥刀范围外停步")
+                    res = ex.move_to(pos=cur_pos, rng=1, timeout=timeout, retries=0, stop_on=("hurt", "death"))
                 except Replan as exc:
                     error = failure(exc)[0]
                     if error not in FOOD_MOVE_FAILURES or "抢占" in str(exc):
@@ -773,6 +779,9 @@ class GatherFood(Skill):
             if isinstance(atk_res, dict) and atk_res.get("killed") is True:
                 return True, stalls
             if hits <= 0:
+                stalls = self._hunt_stalls(stalls, before, state.snapshot())
+                if stalls:
+                    card_hit("C-400", "低位移的站桩 attack 零命中计入捕猎停滞")
                 return False, stalls
             ever_hit = True
         if monotonic() >= deadline:
