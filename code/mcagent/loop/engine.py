@@ -39,7 +39,7 @@ from ..skills.ore_ledger import ores_for_dimension, record_ore_observations
 from ..skills.shelter_work import clear_shelter_mining_safety_pause
 from ..skills.sightline import block_cell
 from ..skills.world_memo import (
-    BIOME_BLOCK_FINGERPRINTS, SIGN_BLOCKS, STRUCTURE_FINGERPRINTS, entity_landmark_tags, memo_for,
+    BIOME_BLOCK_FINGERPRINTS, SIGN_BLOCKS, entity_landmark_tags, memo_for, structure_fingerprints_for,
 )
 from .auditor import SoakObserver
 from .goals import GOAL_MAP, GoalSpec, is_goal_achieved, normalize_goal_ids
@@ -98,21 +98,13 @@ class _PendingSessionRecovery:
     waiting_for_spawn: bool = False
 
 
-# 沿途低频增量扫描：按维度分组的结构指纹标签与高价值机会实体白名单
-_ROADSIDE_DIM_STRUCTURES: dict[str, tuple[str, ...]] = {
-    "overworld": (
-        "village", "stronghold", "ruined_portal", "bee_nest", "trial_chambers",
-        "deep_dark", "archaeology", "powder_snow", "lush_caves",
-        "amethyst_geode", "pale_garden", "pillager_outpost",
-        "meadow", "swamp", "mangrove_swamp",
-    ),
-    "the_nether": (
-        "nether_fortress", "bastion_remnant", "ruined_portal", "dried_ghast",
-    ),
-    "the_end": (
-        "end_city",
-    ),
-}
+# Dense fingerprints must not compete for the sparse structure lane's limit.
+_RADAR_SECONDARY_STRUCTURES = frozenset({
+    "powder_snow", "lush_caves", "swamp", "mangrove_swamp", "meadow", "cold_biome", "amethyst_geode",
+})
+_RADAR_BIOME_TAGS = _RADAR_SECONDARY_STRUCTURES | frozenset(BIOME_BLOCK_FINGERPRINTS)
+
+# 沿途低频增量扫描：高价值机会实体白名单
 _ROADSIDE_OPPORTUNITY_ENTITIES: tuple[str, ...] = (
     "wandering_trader",
     "zombie_villager",
@@ -143,32 +135,27 @@ _NON_BLOCK_ROADSIDE_NAMES: dict[str, str] = {
 
 
 @cache
-def _roadside_structure_blocks(dimension: str) -> dict[str, tuple[str, ...]]:
-    """Radar request types and the tags each block can support in this dimension."""
-    dim = bare(dimension).strip().lower() or "overworld"
-    if "nether" in dim:
-        bucket = "the_nether"
-    elif "end" in dim:
-        bucket = "the_end"
-    else:
-        bucket = "overworld"
-    tags = _ROADSIDE_DIM_STRUCTURES[bucket]
-    fingerprints = {tag: STRUCTURE_FINGERPRINTS[tag] for tag in tags}
-    blocks: dict[str, list[str]] = {}
-    if bucket == "overworld":
-        blocks["nether_portal"] = []
-        fingerprints.update(BIOME_BLOCK_FINGERPRINTS)
-        fingerprints["pillager_outpost"] += ("white_wall_banner",)
-        fingerprints["cold_biome"] = tuple(name for name in STRUCTURE_FINGERPRINTS["cold_biome"] if name != "end_stone")
-        fingerprints["trial_vault_ominous"] = STRUCTURE_FINGERPRINTS["trial_vault_ominous"]
-    ores = set(ores_for_dimension(dim))
-    for tag, names in fingerprints.items():
+def _roadside_structure_blocks(dimension: str) -> tuple[dict[str, tuple[str, ...]], dict[str, tuple[str, ...]]]:
+    """Return disjoint sparse-structure and secondary radar request types and tags."""
+    overworld = dimension == "overworld"
+    rare: dict[str, tuple[str, ...]] = {"nether_portal": ()} if overworld else {}
+    secondary: dict[str, tuple[str, ...]] = {}
+    ores = set(ores_for_dimension(dimension))
+    for tag, names in structure_fingerprints_for(dimension).items():
+        lane = secondary if tag in _RADAR_SECONDARY_STRUCTURES else rare
         for name in names:
-            if name in ores or (tag == "pillager_outpost" and name == "dark_oak_log"):
-                continue  # A forest is not evidence of an outpost; ores have a separate request.
-            block = _NON_BLOCK_ROADSIDE_NAMES.get(name, name)
-            blocks.setdefault(block, []).append(tag)
-    return {block: tuple(kinds) for block, kinds in blocks.items()}
+            if name not in ores:
+                block = _NON_BLOCK_ROADSIDE_NAMES.get(name, name)
+                lane[block] = (*lane.get(block, ()), tag)
+    if overworld:
+        for tag, names in BIOME_BLOCK_FINGERPRINTS.items():
+            for name in names:
+                if name in ores:
+                    continue
+                # Shared evidence (suspicious sand) keeps both tags in the sparse lane.
+                lane = rare if name in rare else secondary
+                lane[name] = (*lane.get(name, ()), tag)
+    return rare, secondary
 
 
 @dataclass
@@ -235,7 +222,7 @@ class MainLoop:
             str(self.state.st.get("dimension") or "overworld") if self.state.st else None
         )
         self._radar_pending: Future | None = None
-        self._radar_scanned: set[tuple[str, int, int]] = set()
+        self._radar_scanned: tuple[set[tuple[str, int, int]], set[tuple[str, int, int]]] = (set(), set())
         self._radar_scope: tuple[str, int, int] | None = None
         self._radar_pos: tuple[float, float, float] | None = None
         self._radar_dist = 0.0
@@ -581,14 +568,19 @@ class MainLoop:
 
         if (pending := self._radar_pending) is not None and pending.done():
             self._radar_pending = None
-            observed_scope, origin, cell, tags, payload = pending.result()
-            if observed_scope == scope and payload is not None:
-                self._radar_scanned.add(cell)
+            observed_scope, origin, cell, scans, error = pending.result()
+            if observed_scope == scope == self.state.world_scope():
                 discoveries: set[str] = set()
-                memo.ingest_find_blocks(payload, dimension=dim, origin=origin, radar_tags=tags, discoveries=discoveries)
+                for lane, tags, payload in scans:
+                    self._radar_scanned[lane].add(cell)
+                    memo.ingest_find_blocks(payload, dimension=dim, origin=origin, radar_tags=tags, discoveries=discoveries)
+                    if lane == 0 and discoveries:
+                        card_hit("C-304", "独立稀有结构雷达用清洗后指纹登记地标")
                 if discoveries:
                     card_hit("C-259", "雷达登记新结构或群系指纹")
                     self.log(f"[loop] 远距雷达发现新地标: {', '.join(sorted(discoveries))}")
+            if error is not None:
+                raise error
 
         if self.state.safety_intent or self.state.active_escape_intent:
             return
@@ -597,7 +589,8 @@ class MainLoop:
         gx, gz = memo.mark_grid_visited(pos, dimension=dim)
         cell = (dim, gx, gz)
         panorama = self._radar_needs_panorama
-        if cell in self._radar_scanned:
+        lanes = _roadside_structure_blocks(dim)
+        if all(not tags or cell in scanned for tags, scanned in zip(lanes, self._radar_scanned)):
             self._radar_needs_panorama = False
             return
         if self._radar_pending is not None or not (panorama or moved or (idle and displacement == 0)):
@@ -610,21 +603,44 @@ class MainLoop:
         self._radar_dist = 0.0
         self._radar_retry = (cell, now + max(1.0, self.config.roadside_scan_interval_s))
         radius = max(1, min(128, int(self.config.radar_scan_radius)))
-        limit = max(1, int(self.config.roadside_scan_limit))
-        tags = _roadside_structure_blocks(dim)
+        if moved:
+            self._record_current_biome()
+        routes = []
+        for lane, tags in enumerate(lanes):
+            if not tags or cell in self._radar_scanned[lane]:
+                continue
+            if lane == 1 and (confirmed := memo.confirmed_biome_tags(_RADAR_BIOME_TAGS, dimension=dim)):
+                filtered = {block: kinds for block, kinds in tags.items() if confirmed.isdisjoint(kinds)}
+                if len(filtered) < len(tags):
+                    card_hit("C-304", "次级雷达跳过同维度已实踩群系的指纹")
+                tags = filtered
+                if not tags:
+                    self._radar_scanned[lane].add(cell)
+                    continue
+            routes.append((lane, tags))
+        if not routes:
+            return
         future = self._radar_pending = Future()
 
         def scan() -> None:
+            scans = []
+            error = None
             try:
-                result = None
-                if self.state.world_scope() == scope:
-                    result = self._read_roadside_blocks(find_blocks, list(tags), radius, limit)
-                future.set_result((scope, pos, cell, tags, result))
+                for i, (lane, tags) in enumerate(routes):
+                    if self.state.world_scope() != scope:
+                        break
+                    if i:
+                        card_hit("C-304", "同一后台雷达续发独立的次级请求")
+                    elif dim != "overworld":
+                        card_hit("C-304", "雷达只请求当前非主世界维度的结构指纹")
+                    payload = self._read_roadside_blocks(find_blocks, list(tags), radius, 64)
+                    if payload is not None:
+                        scans.append((lane, tags, payload))
             except Exception as exc:
-                future.set_exception(exc)
+                error = exc  # Publish earlier successes before propagating a fatal error.
+            future.set_result((scope, pos, cell, scans, error))
 
         if moved:
-            self._record_current_biome()
             card_hit("C-259", "行进累计32格补扫并登记脚下群系")
         else:
             card_hit("C-259", "落地或静止空档启动全景雷达")

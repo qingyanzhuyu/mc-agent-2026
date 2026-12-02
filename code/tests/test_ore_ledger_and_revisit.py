@@ -328,9 +328,9 @@ class RoadsideOreLedgerTests(unittest.TestCase):
         skill_base._COOLDOWN.clear()
 
     def test_near_scan_records_exposed_ores_without_consuming_radar_slots(self) -> None:
-        overworld_blocks = _roadside_structure_blocks("overworld")
-        self.assertTrue({"iron_ore", "diamond_ore", "gold_ore"}.isdisjoint(overworld_blocks))
-        self.assertNotIn("glow_berries", overworld_blocks)
+        for blocks in _roadside_structure_blocks("overworld"):
+            self.assertTrue({"iron_ore", "diamond_ore", "gold_ore"}.isdisjoint(blocks))
+            self.assertNotIn("glow_berries", blocks)
 
         calls: list[dict] = []
 
@@ -360,7 +360,7 @@ class RoadsideOreLedgerTests(unittest.TestCase):
         loop._maybe_radar_scan(idle=True)
         loop._radar_pending.result(timeout=2)
         loop._maybe_radar_scan(idle=True)
-        self.assertEqual([call["radius"] for call in calls], [48, 128])
+        self.assertEqual([call["radius"] for call in calls], [48, 128, 128])
         self.assertTrue(memo_for(state).has_landmark("village"))
         self.assertIn((12, 62, 4), [e.pos for e in memo_for(state).query("iron_ore", dimension="overworld")])
         self.assertIn((18, 34, 6), [e.pos for e in memo_for(state).query("diamond_ore", dimension="overworld")])

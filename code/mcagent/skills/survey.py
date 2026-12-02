@@ -124,7 +124,7 @@ def _sweep_blocks(
         bname, hpos = bare(hit.get("name")).strip().lower(), hit.get("pos")
         if not bname or hpos is None:
             continue
-        for tag in structure_tags_for((bname,)):
+        for tag in structure_tags_for((bname,), dimension=dim):
             try:
                 if not memo.is_blocked(hpos, dimension=dim) and memo.record_landmark(tag, hpos, dimension=dim, meta={"block": bname, **(landmark_meta or {})}):
                     new_tags.add(tag)

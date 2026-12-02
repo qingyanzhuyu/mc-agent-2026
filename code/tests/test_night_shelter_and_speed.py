@@ -1625,7 +1625,7 @@ class HighRttThroughputTests(unittest.TestCase):
         self.assertEqual(get_block_calls, 0, "broad census scan_blocks(types=None) must not issue serial get_block")
 
     def test_roadside_structure_blocks_excludes_invalid_glow_berries(self) -> None:
-        blocks = _roadside_structure_blocks("overworld")
+        _, blocks = _roadside_structure_blocks("overworld")
         self.assertNotIn("glow_berries", blocks)
         self.assertIn("cave_vines_plant", blocks)
         self.assertIn("cave_vines", blocks)

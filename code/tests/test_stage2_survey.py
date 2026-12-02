@@ -47,11 +47,15 @@ _NEW_STRUCTURE_TAGS: dict[str, tuple[str, ...]] = {
         "chiseled_polished_blackstone",
     ),
     "end_city": ("purpur_block", "purpur_pillar", "end_stone_bricks"),
-    "lush_caves": ("moss_block", "clay", "azalea", "glow_berries", "cave_vines"),
+    "lush_caves": ("moss_block", "azalea", "flowering_azalea", "glow_berries", "cave_vines", "spore_blossom"),
     "amethyst_geode": ("amethyst_block", "budding_amethyst", "calcite"),
     "pale_garden": ("pale_oak_log", "pale_moss_block", "creaking_heart"),
-    "pillager_outpost": ("dark_oak_log", "white_banner"),
-    "dried_ghast": ("dried_ghast", "bone_block"),
+    "pillager_outpost": ("white_banner", "white_wall_banner"),
+    "dried_ghast": ("dried_ghast",),
+}
+_STRUCTURE_DIMENSIONS = {
+    "nether_fortress": "the_nether", "bastion_remnant": "the_nether", "dried_ghast": "the_nether",
+    "end_city": "the_end",
 }
 
 
@@ -278,16 +282,16 @@ class WorldMemoSurveyTests(unittest.TestCase):
         for tag, blocks in _NEW_STRUCTURE_TAGS.items():
             with self.subTest(tag=tag):
                 self.assertEqual(STRUCTURE_FINGERPRINTS[tag], blocks)
-                tags = structure_tags_for([f"minecraft:{blocks[0]}"])
+                dim = _STRUCTURE_DIMENSIONS.get(tag, "overworld")
+                tags = structure_tags_for([f"minecraft:{blocks[0]}"], dimension=dim)
                 self.assertEqual(tags.get(tag), [blocks[0]])
 
                 memo = WorldResourceMemo(clock=lambda: 100.0)
                 n = memo.ingest_find_blocks(
                     {"blocks": [{"name": f"minecraft:{blocks[-1]}", "pos": [20, 64, 20], "dist": 20.0}]},
-                    dimension="the_nether" if tag in ("nether_fortress", "bastion_remnant", "dried_ghast") else "overworld",
+                    dimension=dim,
                 )
                 self.assertGreaterEqual(n, 1)
-                dim = "the_nether" if tag in ("nether_fortress", "bastion_remnant", "dried_ghast") else "overworld"
                 self.assertTrue(memo.has_landmark(tag, dimension=dim))
                 entries = memo.query("structure", dimension=dim)
                 self.assertTrue(any(e.tag == tag for e in entries))

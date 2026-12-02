@@ -2,7 +2,7 @@
 
 遵守 `AGENTS.md` §9（一文件一职责、零阻塞动作、零 HTTP 调用、导入不触发 `@register`）：
 - 坐标经 `skills.sightline.block_cell` 规整为整数角点 `(bx, by, bz)`；
-- 兼容 `/find_blocks` 明细与摘要模式；`crying_obsidian`/`obsidian` 同记资源与结构指纹；
+- 兼容 `/find_blocks` 明细与摘要模式；普通黑曜石只记资源，哭泣黑曜石另记废弃传送门指纹；
 - 常规技能复用已返回的扫描结果与状态快照采集地标，不发额外观察请求；
 - 状态粘性：`protected`/`depleted` 永久保留，`reachable` 不被 `untested` 降级，
   `unreachable` 在冷却窗（默认 120s，可注入单调时钟）内不被重扫洗白；
@@ -13,6 +13,7 @@ from __future__ import annotations
 from collections import deque
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
+from functools import cache
 import json
 import math
 import os
@@ -67,9 +68,9 @@ CATEGORY_BLOCKS: dict[str, tuple[str, ...]] = {
     ),
 }
 STRUCTURE_FINGERPRINTS: dict[str, tuple[str, ...]] = {
-    "village": ("hay_block", "bell", "composter", "lectern"),
-    "stronghold": ("stone_bricks", "mossy_stone_bricks", "cracked_stone_bricks", "end_portal_frame"),
-    "ruined_portal": ("crying_obsidian", "obsidian", "gold_block"),
+    "village": ("hay_block", "bell", "composter", "lectern", "blast_furnace", "smoker", "smithing_table", "grindstone"),
+    "stronghold": ("end_portal_frame", "infested_stone_bricks"),
+    "ruined_portal": ("crying_obsidian", "gold_block"),
     "bee_nest": ("bee_nest",),
     "trial_chambers": ("trial_spawner", "vault"),
     "deep_dark": ("sculk_catalyst", "sculk_shrieker"),
@@ -78,22 +79,29 @@ STRUCTURE_FINGERPRINTS: dict[str, tuple[str, ...]] = {
     "nether_fortress": ("nether_bricks", "nether_brick_fence", "nether_brick_stairs", "nether_wart"),
     "bastion_remnant": ("polished_blackstone_bricks", "gilded_blackstone", "cracked_polished_blackstone_bricks", "chiseled_polished_blackstone"),
     "end_city": ("purpur_block", "purpur_pillar", "end_stone_bricks"),
-    "lush_caves": ("moss_block", "clay", "azalea", "glow_berries", "cave_vines"),
+    "lush_caves": ("moss_block", "azalea", "flowering_azalea", "glow_berries", "cave_vines", "spore_blossom"),
     "amethyst_geode": ("amethyst_block", "budding_amethyst", "calcite"),
     "pale_garden": ("pale_oak_log", "pale_moss_block", "creaking_heart"),
-    "pillager_outpost": ("dark_oak_log", "white_banner"),
-    "dried_ghast": ("dried_ghast", "bone_block"),
-    "meadow": ("allium", "emerald_ore"),
+    "pillager_outpost": ("white_banner", "white_wall_banner"),
+    "dried_ghast": ("dried_ghast",),
+    "meadow": ("allium",),
     "swamp": ("lily_pad", "blue_orchid"),
     "mangrove_swamp": ("mangrove_log", "mangrove_roots", "muddy_mangrove_roots", "mangrove_propagule"),
-    "cold_biome": ("packed_ice", "blue_ice", "snow_block", "end_stone"),
+    "cold_biome": ("packed_ice", "blue_ice", "snow_block"),
     "trial_vault_ominous": ("vault", "trial_spawner", "chiseled_tuff_bricks"),
+}
+_STRUCTURE_DIMENSIONS: dict[str, tuple[str, ...]] = {
+    "ruined_portal": ("overworld", "the_nether"),
+    "nether_fortress": ("the_nether",),
+    "bastion_remnant": ("the_nether",),
+    "dried_ghast": ("the_nether",),
+    "end_city": ("the_end",),
 }
 BIOME_BLOCK_FINGERPRINTS: dict[str, tuple[str, ...]] = {
     "savanna": ("acacia_log",),
     "badlands": ("terracotta", "red_sand"),
     "jungle": ("jungle_log", "bamboo", "cocoa"),
-    "warm_ocean_ruins": ("magma_block", "suspicious_sand"),
+    "warm_ocean_ruins": ("suspicious_sand",),
     "desert": ("cactus", "chiseled_sandstone"),
     "taiga": ("spruce_log", "podzol", "sweet_berry_bush"),
     "cherry_grove": ("cherry_log",),
@@ -130,8 +138,7 @@ ENTITY_LANDMARK_TAGS: dict[str, tuple[str, ...]] = {
 _PASSIVE_BLOCK_LANDMARKS = {
     "bee_nest": "bee_nest",
     "beehive": "bee_nest",
-    "obsidian": "ruined_portal",
-    "crying_obsidian": "ruined_portal",
+    **dict.fromkeys(STRUCTURE_FINGERPRINTS["ruined_portal"], "ruined_portal"),
     "cobweb": "mineshaft",
     "rail": "mineshaft",
     "lava": "surface_lava",
@@ -352,10 +359,24 @@ def classify_block(name: str) -> Optional[str]:
     return _BLOCK_TO_CATEGORY[b] if b in _BLOCK_TO_CATEGORY else ("station" if len(b) > 4 and b.endswith("_bed") else None)
 
 
-def structure_tags_for(names: Iterable[str]) -> dict[str, list[str]]:
-    """根据方块名集合识别命中的结构指纹，返回 `{结构标签: [命中方块...]}`。"""
-    seen = {bare(n).strip().lower() for n in names if bare(n).strip()}
-    return {t: m for t, ms in STRUCTURE_FINGERPRINTS.items() if (m := [x for x in ms if x in seen])} if seen else {}
+@cache
+def structure_fingerprints_for(dimension: str) -> Mapping[str, tuple[str, ...]]:
+    """Only fingerprints native to this dimension; unlisted tags are Overworld-only."""
+    dim = _norm_dim(dimension).lower()
+    dim = {"nether": "the_nether", "end": "the_end"}.get(dim, dim)
+    return {
+        tag: blocks for tag, blocks in STRUCTURE_FINGERPRINTS.items()
+        if dim in _STRUCTURE_DIMENSIONS.get(tag, ("overworld",))
+    }
+
+
+def structure_tags_for(names: Iterable[str], *, dimension: str | None = None) -> dict[str, list[str]]:
+    """Return matching structure tags; omit dimension only for unscoped classification."""
+    seen = {bare(n).strip().lower() for n in names}
+    if not seen:
+        return {}
+    fingerprints = STRUCTURE_FINGERPRINTS if dimension is None else structure_fingerprints_for(dimension)
+    return {tag: matches for tag, blocks in fingerprints.items() if (matches := [b for b in blocks if b in seen])}
 
 
 def entity_landmark_tags(entity_name: str) -> tuple[str, ...]:
@@ -908,6 +929,12 @@ class WorldResourceMemo:
         dim = _norm_dim(dimension)
         with self._lock:
             return set(self.visited_biomes.get(dim, ()))
+
+    def confirmed_biome_tags(self, tags: Iterable[str], *, dimension: str = "overworld") -> set[str]:
+        """Match base biome tags against actual visits (including confirmed variants)."""
+        with self._lock:
+            biomes = self._confirmed_biomes.get(_norm_dim(dimension))
+            return {tag for tag in tags if any(_biome_tag_matches(tag, b) for b in biomes)} if biomes else set()
 
     def landmark_features(self) -> tuple[
         frozenset[tuple[str, str, int]], frozenset[tuple[str, str]], frozenset[tuple[str, str]],
@@ -1548,7 +1575,7 @@ class WorldResourceMemo:
                 dist_val = _finite_float(raw_dist)
                 if dist_val is None and origin is not None:
                     dist_val = _origin_dist(origin, cell)
-                tags = radar_tags[bname] if radar_tags is not None else tuple(structure_tags_for((bname,)))
+                tags = radar_tags[bname] if radar_tags is not None else tuple(structure_tags_for((bname,), dimension=dim))
                 ptag = tags[0] if tags else None
                 targets = ([(category, ptag if category == "structure" else None)] if category is not None
                            else ([(c, ptag)] if (c := classify_block(bname)) is not None else []) + [("structure", t) for t in tags])
@@ -2221,6 +2248,7 @@ def harvest_passive_landmarks(
     if st.get("ready") is False or st.get("alive") is False:
         return
     dim = st.get("dimension") or "overworld"
+    fingerprints = structure_fingerprints_for(dim) if blocks is not None else ()
     memo = None
     for rows, tags, source in (
         (blocks, _PASSIVE_BLOCK_LANDMARKS, "block"),
@@ -2229,6 +2257,8 @@ def harvest_passive_landmarks(
         for row in rows or ():
             name = bare(row.get("name"))
             if (tag := tags.get(name)) is None:
+                continue
+            if source == "block" and tag in STRUCTURE_FINGERPRINTS and tag not in fingerprints:
                 continue
             pos = row.get("pos")
             if tag == "surface_lava" and (
@@ -2273,7 +2303,7 @@ def format_memo_summary(state: Any, **kwargs: Any) -> str:
 __all__ = [
     "ALL_LOG_BLOCKS", "BED_BLOCKS", "BIOME_BLOCK_FINGERPRINTS", "CATEGORY_BLOCKS", "ENTITY_LANDMARK_TAGS",
     "SIGN_BLOCKS", "SPIRAL_RING_RADII", "STRUCTURE_FINGERPRINTS", "VALID_STATUSES",
-    "ResourceEntry", "WorldResourceMemo", "classify_block", "entity_landmark_tags", "structure_tags_for",
-    "harvest_passive_landmarks",
+    "ResourceEntry", "WorldResourceMemo", "classify_block", "entity_landmark_tags",
+    "structure_fingerprints_for", "structure_tags_for", "harvest_passive_landmarks",
     "memo_for", "reset_all_world_memos", "format_memo_summary",
 ]

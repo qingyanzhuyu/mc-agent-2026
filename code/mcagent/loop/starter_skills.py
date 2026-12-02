@@ -54,7 +54,7 @@ from ..skills.sightline import (
 )
 from ..skills.voxel_cache import client_get_blocks_batch
 from ..skills.workstations import reclaim_field_station
-from ..skills.world_memo import WorldResourceMemo, memo_for, reset_all_world_memos
+from ..skills.world_memo import WorldResourceMemo, memo_for, reset_all_world_memos, structure_tags_for
 
 if TYPE_CHECKING:
     from ..runtime import Executor, State
@@ -84,12 +84,7 @@ EDIBLE_FOODS: tuple[str, ...] = (
     "bread", "baked_potato", "golden_carrot", "apple", "carrot", "melon_slice", "sweet_berries",
     "glow_berries", "beef", "porkchop", "mutton", "chicken",
 )
-STRUCTURE_FINGERPRINTS: dict[str, tuple[str, ...]] = {
-    "village": ("hay_block", "bell", "composter", "lectern"),
-    "stronghold": ("stone_bricks", "mossy_stone_bricks", "cracked_stone_bricks", "end_portal_frame"),
-    "ruined_portal": ("crying_obsidian", "obsidian", "gold_block"),
-    "bee_nest": ("bee_nest",),
-}
+_SCOUT_STRUCTURE_TAGS = frozenset({"village", "stronghold", "ruined_portal", "bee_nest"})
 _SOFT_LOS_BLOCKS: frozenset[str] = frozenset({
     "oak_leaves", "birch_leaves", "spruce_leaves", "jungle_leaves", "acacia_leaves", "dark_oak_leaves",
     "cherry_leaves", "mangrove_leaves", "pale_oak_leaves", "azalea_leaves", "flowering_azalea_leaves",
@@ -364,7 +359,7 @@ def _clear_los(
     return can_reach_block(ex, _refresh_stance(ex, state)[0], tcell, reach=reach)
 
 
-def _scout_hits(summary: object) -> dict[str, list[str]]:
+def _scout_hits(summary: object, dimension: str) -> dict[str, list[str]]:
     blocks_map = (summary.get("blocks") or {}) if isinstance(summary, dict) else {}
     if isinstance(blocks_map, list):
         seen = {bare(b.get("name", "")) for b in blocks_map if isinstance(b, dict)}
@@ -372,7 +367,8 @@ def _scout_hits(summary: object) -> dict[str, list[str]]:
         seen = {bare(k) for k in blocks_map}
     else:
         return {}
-    return {tag: m for tag, names in STRUCTURE_FINGERPRINTS.items() if (m := [b for b in names if b in seen])}
+    return {tag: hits for tag, hits in structure_tags_for(seen, dimension=dimension).items()
+            if tag in _SCOUT_STRUCTURE_TAGS}
 
 
 def _record_scout_landmarks(memo, summary: object, hits: dict[str, list[str]], cur: list[float], dim: str) -> None:
@@ -1046,7 +1042,7 @@ class ScoutIsland(Skill):
             memo.mark_grid_visited(cur, dimension=dim)
         summary = ex.client.find_blocks(radius=r, limit=64)
         memo.ingest_find_blocks(summary, dimension=dim, origin=st)
-        hits = _scout_hits(summary)
+        hits = _scout_hits(summary, dim)
         _record_scout_landmarks(memo, summary, hits, cur, dim)
 
         anchor_cache = _voxel_cache(state)

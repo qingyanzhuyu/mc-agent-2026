@@ -17,6 +17,7 @@ from mcagent.skills.world_memo import (
     WorldResourceMemo,
     classify_block,
     format_memo_summary,
+    harvest_passive_landmarks,
     memo_for,
     reset_all_world_memos,
     structure_tags_for,
@@ -99,7 +100,7 @@ class WorldMemoModuleContractTests(unittest.TestCase):
             self.assertIn(bed, CATEGORY_BLOCKS["station"])
 
         tags = structure_tags_for([
-            "minecraft:hay_block", "bell", "stone_bricks", "crying_obsidian",
+            "minecraft:hay_block", "bell", "end_portal_frame", "crying_obsidian",
             "bee_nest", "trial_spawner", "sculk_catalyst", "suspicious_sand", "powder_snow",
             "nether_bricks", "nether_wart", "gilded_blackstone", "purpur_block",
             "moss_block", "amethyst_block", "creaking_heart", "white_banner", "dried_ghast",
@@ -116,6 +117,43 @@ class WorldMemoModuleContractTests(unittest.TestCase):
         self.assertEqual(tags["mangrove_swamp"], ["mangrove_roots"])
         self.assertEqual(tags["cold_biome"], ["packed_ice"])
         self.assertEqual(tags["trial_vault_ominous"], ["vault", "trial_spawner"])
+
+    def test_common_blocks_are_not_structure_evidence(self):
+        self.assertEqual(structure_tags_for([
+            "minecraft:clay", "dark_oak_log", "end_stone", "bone_block", "magma_block",
+            "stone_bricks", "mossy_stone_bricks", "cracked_stone_bricks", "emerald_ore", "obsidian",
+        ]), {})
+        self.assertEqual(structure_tags_for(["infested_stone_bricks"]), {"stronghold": ["infested_stone_bricks"]})
+        self.assertEqual(structure_tags_for(["white_wall_banner"]), {"pillager_outpost": ["white_wall_banner"]})
+        workstations = ["blast_furnace", "smoker", "smithing_table", "grindstone"]
+        self.assertEqual(structure_tags_for(workstations), {"village": workstations})
+
+    def test_dimensions_filter_both_matching_and_ingestion(self):
+        blocks = ["bell", "dried_ghast", "nether_bricks", "purpur_block", "gold_block"]
+        for dimension, expected in (
+            ("overworld", {"village", "ruined_portal"}),
+            ("minecraft:the_nether", {"dried_ghast", "nether_fortress", "ruined_portal"}),
+            ("the_end", {"end_city"}),
+        ):
+            with self.subTest(dimension=dimension):
+                self.assertEqual(set(structure_tags_for(blocks, dimension=dimension)), expected)
+                memo = WorldResourceMemo()
+                memo.ingest_find_blocks({"blocks": [
+                    {"name": block, "pos": [i, 64, 0]} for i, block in enumerate(blocks)
+                ]}, dimension=dimension)
+                self.assertEqual({e.tag for e in memo.query("structure", dimension=dimension)}, expected)
+
+    def test_passive_block_observations_do_not_mark_natural_obsidian_as_a_ruin(self):
+        state = State()
+        harvest_passive_landmarks(state, snapshot={"dimension": "overworld"}, blocks=[
+            {"name": "obsidian", "pos": [0, 64, 0]},
+            {"name": "crying_obsidian", "pos": [64, 64, 0]},
+        ])
+        self.assertEqual(memo_for(state).landmarks("ruined_portal"), [(64, 64, 0)])
+        harvest_passive_landmarks(state, snapshot={"dimension": "the_end"}, blocks=[
+            {"name": "crying_obsidian", "pos": [0, 64, 0]},
+        ])
+        self.assertFalse(memo_for(state).has_landmark("ruined_portal", dimension="the_end"))
 
     def test_anvil_family_matches_chipped_and_damaged(self):
         for variant in ("chipped_anvil", "damaged_anvil"):
@@ -174,7 +212,6 @@ class WorldMemoIngestAndQueryTests(unittest.TestCase):
         structs = self.memo.query("structure")
         self.assertEqual({(e.tag, e.block) for e in structs}, {
             ("ruined_portal", "crying_obsidian"),
-            ("ruined_portal", "obsidian"),
             ("village", "hay_block"),
         })
         stations = self.memo.query("station")

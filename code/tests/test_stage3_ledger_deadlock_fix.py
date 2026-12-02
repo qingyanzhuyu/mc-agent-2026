@@ -330,11 +330,10 @@ class SubgoalsAndWorldMemoFixTests(unittest.TestCase):
         self.assertIn("vault", ominous_fp)
         self.assertIn("trial_spawner", ominous_fp)
 
-        meadow_fp = STRUCTURE_FINGERPRINTS["meadow"]
-        for bad in ("cornflower", "azure_bluet", "oxeye_daisy"):
-            self.assertNotIn(bad, meadow_fp)
-        self.assertEqual(set(meadow_fp), {"allium", "emerald_ore"})
-        self.assertNotIn("meadow", structure_tags_for(["cornflower", "azure_bluet", "oxeye_daisy"]))
+        self.assertEqual(
+            structure_tags_for(["allium", "emerald_ore", "cornflower", "azure_bluet", "oxeye_daisy"]),
+            {"meadow": ["allium"]},
+        )
 
         swamp_fp = STRUCTURE_FINGERPRINTS["swamp"]
         self.assertNotIn("slime_block", swamp_fp)

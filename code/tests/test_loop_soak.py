@@ -905,8 +905,8 @@ class PassiveLandmarkAndEnvironmentTests(unittest.TestCase):
 
     def test_verified_block_scan_uses_current_hits_and_dimension(self):
         world = RichGridWorld(blocks={
-            (1, 64, 0): "cobweb", (2, 64, 0): "obsidian",
-            (3, 64, 0): "bee_nest", (4, 49, 0): "lava",
+            (1, 64, 0): "cobweb", (2, 64, 0): "crying_obsidian",
+            (3, 64, 0): "gold_block", (4, 49, 0): "lava", (5, 64, 0): "obsidian",
         })
         world.st["dimension"] = "minecraft:the_nether"
         ex, state = world.session()
@@ -914,11 +914,10 @@ class PassiveLandmarkAndEnvironmentTests(unittest.TestCase):
         with patch.object(world, "get_block", side_effect=lambda pos: (
             {"name": "air"} if tuple(pos) == (3, 64, 0) else original(pos)
         )):
-            scan_blocks(ex, state, ["cobweb", "obsidian", "bee_nest", "lava"], radius=24)
+            scan_blocks(ex, state, ["cobweb", "crying_obsidian", "gold_block", "lava", "obsidian"], radius=24)
         memo = memo_for(state)
         self.assertEqual(memo.landmarks("mineshaft", dimension="the_nether"), [(1, 64, 0)])
         self.assertEqual(memo.landmarks("ruined_portal", dimension="the_nether"), [(2, 64, 0)])
-        self.assertFalse(memo.has_landmark("bee_nest", dimension="the_nether"))
         self.assertFalse(memo.has_landmark("surface_lava", dimension="the_nether"))
         self.assertFalse(memo.has_landmark("ruined_portal", dimension="overworld"))
 

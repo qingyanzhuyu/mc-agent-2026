@@ -153,8 +153,8 @@ class WorldMemoStationLandmarkPortalTests(unittest.TestCase):
         self.assertEqual(self.memo.stations("furnace"), [(60, 64, 60)])
         self.assertFalse(self.memo.has_station("crafting_table"))
         self.assertFalse(self.memo.has_station("bed"))
-        self.assertEqual(self.memo.landmarks("village"), [(100, 64, 100), (109, 64, 100), (200, 64, 200)])
-        self.assertEqual(self.memo.landmark_version, 5)
+        self.assertEqual(self.memo.landmarks("village"), [(100, 64, 100), (109, 64, 100), (60, 64, 60), (200, 64, 200)])
+        self.assertEqual(self.memo.landmark_version, 6)
 
     def test_active_portal_dedup_and_dimension_isolation(self):
         self.assertFalse(self.memo.has_active_portal(dimension="overworld"))
