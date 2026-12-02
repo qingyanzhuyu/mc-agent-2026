@@ -121,6 +121,133 @@ class ReachCheckTests(unittest.TestCase):
                 if not dirt:
                     self.assertGreaterEqual(sum(method == 'dig' for method, _ in world.calls), 2)
 
+    def _approach(self, ex, state, target, *, rng=0):
+        events, result = [], {}
+        ex.on_reach_fallback = events.append
+
+        def flow():
+            result.update((yield from move_or_fallback(ex, state, target, purpose="scout_island", rng=rng)))
+
+        drive(flow(), ex)
+        return result, [(e["stage"], e["ok"], e["reason"]) for e in events]
+
+    def _stall_first_move(self, world):
+        move = world.move_to
+        failed = False
+
+        def stalled(*args, **kwargs):
+            nonlocal failed
+            if not failed:
+                failed = True
+                world.st["on_ground"] = False
+                raise ApiError("path_not_found", "脚步结束时还未落地")
+            return move(*args, **kwargs)
+
+        return patch.object(world, "move_to", side_effect=stalled)
+
+    def _walk(self, ex, state, landing, **_):
+        self.assertIs(state.st["on_ground"], True)
+        yield rec("move_to", ex.move_to(pos=list(landing), rng=0))
+        return True
+
+    def _climb(self, ex, state, direction, **_):
+        x, y, z = map(math.floor, state.pos)
+        dx, dz = direction
+        return (yield from self._walk(ex, state, (x + dx + 0.5, y + 1, z + dz + 0.5)))
+
+    def test_successful_move_waits_for_landing_before_deciding_arrival(self):
+        for landing, arrived in (([3.5, 64, 0.5], True), ([0.5, 64, 0.5], False), (None, False)):
+            with self.subTest(landing=landing):
+                world = GridWorld(blocks={(x, 63, 0): "stone" for x in range(5)})
+                ex, state = world.session()
+
+                def moving(*args, **kwargs):
+                    world.st.update(pos=[3.5, 64.3, 0.5], on_ground=False)
+                    return {"pos": world.st["pos"]}
+
+                def land(_):
+                    if landing is not None:
+                        world.st.update(pos=landing, on_ground=True)
+
+                with patch.object(world, "move_to", side_effect=moving), \
+                        patch("mcagent.skills.reach_check.sleep", side_effect=land) as wait:
+                    result, events = self._approach(ex, state, (4.5, 64, 0.5), rng=2)
+
+                self.assertEqual(ex.acts, ["move_to"])
+                self.assertEqual(result["ok"], arrived, result)
+                self.assertEqual(events[0], ("pathfinder", arrived, "arrived" if arrived else "position_not_reached"))
+                self.assertEqual(wait.call_count, 1 if landing is not None else 2)
+                if arrived:
+                    self.assertEqual(result["pos"], landing)
+
+    def test_failed_move_lands_then_short_steps_before_one_block_ascent(self):
+        blocks = {(x, 63, 0): "stone" for x in range(5)}
+        blocks.update({(3, 64, 0): "stone", (4, 64, 0): "stone"})
+        world = GridWorld(blocks=blocks)
+        ex, state = world.session()
+        with self._stall_first_move(world), \
+                patch("mcagent.skills.reach_check.sleep", side_effect=lambda _: world.st.update(on_ground=True)), \
+                patch("mcagent.skills.reach_check.nav_control.available", return_value=True), \
+                patch("mcagent.skills.reach_check.nav_control.control_step_to", side_effect=self._walk), \
+                patch("mcagent.skills.reach_check.nav_control.control_climb_stair", side_effect=self._climb):
+            result, events = self._approach(ex, state, (4.5, 65, 0.5), rng=1)
+
+        self.assertTrue(result["ok"], result)
+        self.assertEqual([(stage, ok) for stage, ok, _ in events],
+                         [("pathfinder", False), ("step", False), ("ascend", True)])
+        self.assertEqual([m["pos"] for name, m in world.calls if name == "move_to"],
+                         [[2.5, 64, 0.5], [3.5, 65, 0.5]])
+
+    def test_shallow_descent_after_failed_move_walks_supported_detour_before_mining(self):
+        for drop in (2, 3):
+            with self.subTest(drop=drop):
+                world = GridWorld(blocks={
+                    (0, 63, 0): "stone", (1, 63, 0): "stone", (1, 62, 0): "stone", (1, 64, 0): "stone",
+                    (0, 63, 1): "stone", (1, 62, 1): "stone", (2, 61, 1): "stone",
+                    (3, 63 - drop, 1): "stone", (3, 63 - drop, 0): "stone",
+                }, items={"stone_pickaxe": 1})
+                ex, state = world.session()
+                target = (3.5, 64 - drop, 0.5)
+                with self._stall_first_move(world), \
+                        patch("mcagent.skills.reach_check.sleep", side_effect=lambda _: world.st.update(on_ground=True)), \
+                        patch("mcagent.skills.reach_check.nav_control.control_step_to", side_effect=self._walk):
+                    result, events = self._approach(ex, state, target)
+
+                self.assertTrue(result["ok"], result)
+                self.assertEqual(events[-1], ("descend", True, "arrived"))
+                self.assertNotIn("dig", ex.acts)
+                self.assertEqual([m["pos"] for name, m in world.calls if name == "move_to"][0], [0.5, 64, 1.5])
+                self.assertEqual(state.pos, list(target))
+
+    def test_distant_high_target_lands_then_approaches_on_a_safe_hop_before_climbing(self):
+        blocks = {(x, 63, 0): "stone" for x in range(5)}
+        blocks.update({(5, 64, 0): "stone", (6, 65, 0): "stone", (7, 66, 0): "stone"})
+        world = GridWorld(blocks=blocks)
+        world.st["on_ground"] = False
+        ex, state = world.session()
+        target = (7.5, 67, 0.5)
+        with patch("mcagent.skills.reach_check.sleep", side_effect=lambda _: world.st.update(on_ground=True)), \
+                patch("mcagent.skills.reach_check.nav_control.available", return_value=True), \
+                patch("mcagent.skills.reach_check.nav_control.control_climb_stair", side_effect=self._climb):
+            result, events = self._approach(ex, state, target)
+
+        self.assertTrue(result["ok"], result)
+        self.assertEqual([(stage, ok) for stage, ok, _ in events],
+                         [("pathfinder", False), ("climb_approach", True), ("ascend", True)])
+        first = next(a["pos"] for method, a in world.calls if method == "move_to")
+        self.assertLess(first[1], target[1])
+        self.assertEqual(state.pos, list(target))
+
+    def test_far_climb_does_not_move_without_an_observed_approach_stance(self):
+        ex, state = GridWorld(blocks={(0, 63, 0): "stone"}).session()
+        with patch("mcagent.skills.reach_check.nav_control.available", return_value=True):
+            result, events = self._approach(ex, state, (7.5, 67, 0.5))
+
+        self.assertFalse(result["ok"], result)
+        self.assertEqual(ex.acts, [])
+        self.assertEqual([(stage, ok) for stage, ok, _ in events],
+                         [("pathfinder", False), ("climb_approach", False), ("unreachable", False)])
+
     def test_five_block_descent_uses_supported_mine_steps(self):
         world = GridWorld(blocks={(x, y, 0): 'stone' for x in range(6) for y in range(57, 64)},
                           items={'stone_pickaxe': 1})
