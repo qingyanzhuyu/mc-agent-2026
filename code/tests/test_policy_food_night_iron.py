@@ -3,9 +3,11 @@ import unittest
 from unittest.mock import patch
 
 from mcagent.loop.policy import CampaignPlanner, PlanDecision
+from mcagent.planner.skill_choice import validate_choice
 from mcagent.runtime import EnvBlocked
 from mcagent.skills import base, make
 from mcagent.skills.scripted_world import ScriptedWorld
+from mcagent.skills.survival_farm import PlantSeed
 from mcagent.skills.testing import GridWorld, drive
 from mcagent.skills.world_memo import memo_for
 
@@ -93,6 +95,65 @@ class FoodAndNightIronTests(unittest.TestCase):
                 state.set_inventory(world.inventory())
                 self.assertEqual(self.planner._apply_pre_mine_food_gate(state, choice).skill.name, "scout_island")
                 self.assertIs(self.planner._apply_pre_mine_food_gate(state, choice), choice)
+
+    def test_hunt_dispatch_requires_dry_ground(self):
+        world, state, mining = self.food_gate(food=13, food_blocked=False)
+        hunt = make("gather_food", {"hunt": True})
+        self.assertEqual(self.planner.rules.choose_proactive_survival(state).skill.name, hunt.name)
+
+        for unsafe in (
+            {"in_water": True, "on_ground": False},
+            {"in_water": True},
+            {"submerged": True},
+            {"in_lava": True},
+            {"on_fire": True},
+            {"on_ground": False},
+        ):
+            with self.subTest(unsafe=unsafe):
+                state.set_status({**world.status(), **unsafe})
+                self.assertIsNone(self.planner.rules.choose_proactive_survival(state))
+                self.assertIs(self.planner._apply_pre_mine_food_gate(state, mining), mining)
+                self.assertFalse(hunt.can_start(state))
+
+    def test_model_can_select_cooking_but_not_hunting_while_wet(self):
+        _, state, _ = self.food_gate(food=13, items={"beef": 1, "coal": 1, "furnace": 1},
+                                     food_blocked=False)
+        state.set_status({**state.snapshot(), "in_water": True, "on_ground": False})
+        selected = self.planner.rules.choose_proactive_survival(state).skill
+        self.assertEqual(selected.name, "gather_food")
+        self.assertIs(selected.args["hunt"], False)
+        for hunt in (False, True):
+            with self.subTest(hunt=hunt):
+                ok, errors = validate_choice({"skill": "gather_food", "args": {"hunt": hunt}}, state)
+                self.assertIs(ok, not hunt, errors)
+
+    def test_planting_requires_dry_ground(self):
+        world = GridWorld(items={"wheat_seeds": 1, "stone_hoe": 1})
+        _, state = world.session()
+        self.assertFalse(PlantSeed.blocked(state))
+        for unsafe in ({"in_water": True}, {"submerged": True}, {"on_ground": False}):
+            with self.subTest(unsafe=unsafe):
+                state.set_status({**world.status(), **unsafe})
+                self.assertTrue(PlantSeed.blocked(state))
+
+    def test_planting_suspends_if_water_entered_after_dispatch_and_wakes_on_same_cell_landing(self):
+        world = ScriptedWorld(blocks={(0, 63, 0): "stone"}, items={"stone_hoe": 1})
+        world.queue("advancements", {"ready": True, "advancements": []})
+        ex, state = world.session()
+        planner = CampaignPlanner(mode="focus", focus_skill=PlantSeed.name)
+        skill = planner.select(state, []).skill
+        self.assertIsInstance(skill, PlantSeed)
+
+        world.st.update(in_water=True, on_ground=False)
+        with self.assertRaises(EnvBlocked) as raised:
+            drive(skill, ex, state)
+        planner.record_environment_block(skill, raised.exception, state)
+        self.assertIsNone(planner.select(state, []).skill)
+        self.assertEqual(ex.acts, [])
+
+        world.st.update(in_water=False, on_ground=True)
+        state.set_status(world.status())
+        self.assertIsInstance(planner.select(state, []).skill, PlantSeed)
 
     def test_night_crafts_and_wears_gear_in_order_before_resuming_mining(self):
         class GearWorld(ScriptedWorld):

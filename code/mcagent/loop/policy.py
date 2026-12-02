@@ -53,6 +53,7 @@ from ..skills.shelter_work import (
 from ..skills.sightline import STATION_EYE_REACH, block_cell, eye_to_block_dist
 from ..skills.survival_camp import _can_sleep_now
 from ..skills.survey import SurveyIsland
+from ..skills.survival import _on_ground
 from ..skills.survival_farm import wheat_seed_search_ready
 from ..skills.survival_food import (
     COOK_ONLY_COOLDOWN_KEY,
@@ -65,6 +66,7 @@ from ..skills.survival_food import (
     cooked_food_count,
     cooked_food_restore,
     effective_food_restore,
+    food_hunt_stance_ready,
     has_ready_food_lease,
     inventory_food_restore,
     raw_meat_count,
@@ -500,7 +502,7 @@ def _local_environment_observation(error: EnvBlocked, state: State, status: dict
     wake_on = error.wake_on
     if wake_on == "inventory_changed":
         return None if state.inventory_dirty else _inv_fingerprint(state.inventory)
-    if wake_on in ("wheat_seed_search_ready", "shelter_hard_face"):
+    if wake_on in ("wheat_seed_search_ready", "shelter_hard_face", "dry_ground"):
         return None  # Each of these owns its own wake evidence.
     if wake_on == "survey_spiral_ready":
         return status.get("dimension") or "overworld"
@@ -681,6 +683,12 @@ class _EnvironmentBlock:
         wake_on = error.wake_on
         if wake_on == "cooldown":
             return None if self.clock() >= previous else failure
+        if wake_on == "dry_ground":
+            if not _on_ground(status):
+                return failure
+            if not read_only:
+                card_hit("C-357", "已在干地落稳，解除播种站位挂起")
+            return None
         if wake_on == "food_source_moved":
             if state.world_scope() != previous.scope:
                 return None
@@ -2255,9 +2263,12 @@ class RulePlanner:
             ))
             and (eff_restore := effective_food_restore(state)) < FOOD_RESERVE_LOW_WATER
         ):
-            gf = self._try_make("gather_food", {"target_restore": TWO_DAY_FOOD_RESTORE, "cook": True, "hunt": True}, state)
-            if gf is not None:
-                return PlanDecision(gf, "rule", f"食物底仓不足(有效={eff_restore}<{FOOD_RESERVE_LOW_WATER})，白天补粮至两天量({TWO_DAY_FOOD_RESTORE})")
+            if not food_hunt_stance_ready(st):
+                card_hit("C-357", "补粮底仓不足，但站位未干燥落地，跳过主动狩猎")
+            else:
+                gf = self._try_make("gather_food", {"target_restore": TWO_DAY_FOOD_RESTORE, "cook": True, "hunt": True}, state)
+                if gf is not None:
+                    return PlanDecision(gf, "rule", f"食物底仓不足(有效={eff_restore}<{FOOD_RESERVE_LOW_WATER})，白天补粮至两天量({TWO_DAY_FOOD_RESTORE})")
         if (
             (raw_meat_count(state) > 0 or state.count("kelp") > 0)
             and cooked_food_restore(state) < TWO_DAY_FOOD_RESTORE

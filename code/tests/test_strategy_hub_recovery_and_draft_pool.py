@@ -56,6 +56,7 @@ def _make_state(
     st.set_status({
         "ready": True,
         "alive": True,
+        "on_ground": True,
         "health": 20.0,
         "food": 20.0,
         "dimension": dimension,

@@ -383,7 +383,7 @@ class RankingTelemetryStopLossAndLlmHintTests(unittest.TestCase):
 
     def test_held_seed_outranks_iron_without_charging_for_seed_search(self):
         state = self._empty_state()
-        state.set_status({**state.st, "is_day": True})
+        state.set_status({**state.st, "is_day": True, "on_ground": True})
         ledger = tuple(GOAL_MAP[gid] for gid in ("prep_wood", "smelt_iron", "plant_seed"))
         logs = {"name": "oak_log", "count": 4}
         telemetry = {"plant_seed": {"episodes": 6, "hits": 1, "hit_rate": 0.25, "p50_elapsed_s": 100.0}}

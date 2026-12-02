@@ -31,7 +31,7 @@ class AsyncObjectiveRevalidationTests(unittest.TestCase):
             self.observer = SoakObserver(self.enterContext(TemporaryDirectory()), ledger=_LEDGER)
 
     def _start(self, goal_id: str, *, is_day: bool = True):
-        state = _fresh_state(is_day=is_day, pos=[123.5, 42.0, -456.5])
+        state = _fresh_state(is_day=is_day, pos=[123.5, 42.0, -456.5], on_ground=True)
         state.set_inventory({"items": [
             {"name": name, "count": count} for name, count in {
                 "stone_pickaxe": 1, "stone_sword": 1, "furnace": 1, "coal": 4,

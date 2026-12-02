@@ -293,7 +293,7 @@ class TestProactiveFoodReserve(unittest.TestCase):
         rp.completed_advancements.add("minecraft:story/smelt_iron")
         # 1) restore=12 (cooked_mutton x2 = 12 < 14) with stone_sword -> triggers daytime gather_food
         st_12 = State(RuntimeConfig())
-        st_12.set_status({"pos": [0.5, 64.0, 0.5], "dimension": "overworld", "ready": True, "alive": True, "health": 20.0, "food": 20.0, "is_day": True, "nearest_hostile": None})
+        st_12.set_status({"pos": [0.5, 64.0, 0.5], "dimension": "overworld", "ready": True, "alive": True, "on_ground": True, "health": 20.0, "food": 20.0, "is_day": True, "nearest_hostile": None})
         st_12.set_inventory({"items": [{"name": "stone_sword", "count": 1, "slot": 0}, {"name": "cooked_mutton", "count": 2, "slot": 1}], "empty_slots": 34})
         dec = rp.choose_proactive_survival(st_12)
         self.assertIsNotNone(dec)
@@ -351,7 +351,7 @@ class TestProactiveFoodReserve(unittest.TestCase):
 
         # 2) Once cooked_food_restore >= 32 (4 cooked_beef), even stray raw meat + furnace will NOT interrupt main quest
         st_full = State(RuntimeConfig())
-        st_full.set_status({"pos": [0.5, 64.0, 0.5], "dimension": "overworld", "ready": True, "alive": True, "health": 20.0, "food": 20.0, "is_day": True, "nearest_hostile": None})
+        st_full.set_status({"pos": [0.5, 64.0, 0.5], "dimension": "overworld", "ready": True, "alive": True, "on_ground": True, "health": 20.0, "food": 20.0, "is_day": True, "nearest_hostile": None})
         st_full.set_inventory({"items": [{"name": "cooked_beef", "count": 4, "slot": 0}, {"name": "chicken", "count": 1, "slot": 1}, {"name": "coal", "count": 2, "slot": 2}, {"name": "stone_sword", "count": 1, "slot": 3}], "empty_slots": 32})
         memo_for(st_full).record_station("furnace", [2, 64, 0], dimension="overworld")
         self.assertEqual(cooked_food_restore(st_full), 32)
@@ -359,7 +359,7 @@ class TestProactiveFoodReserve(unittest.TestCase):
 
         # 3) GatherFood.can_start rejects default 32-pt gather_food when already >=32 cooked, while allowing Nether 64-pt prep
         st_fed = State(RuntimeConfig())
-        st_fed.set_status({"pos": [0.5, 64.0, 0.5], "dimension": "overworld", "ready": True, "alive": True, "health": 20.0, "food": 20.0, "is_day": True, "nearest_hostile": None})
+        st_fed.set_status({"pos": [0.5, 64.0, 0.5], "dimension": "overworld", "ready": True, "alive": True, "on_ground": True, "health": 20.0, "food": 20.0, "is_day": True, "nearest_hostile": None})
         st_fed.set_inventory({"items": [{"name": "cooked_beef", "count": 4, "slot": 0}, {"name": "stone_sword", "count": 1, "slot": 1}], "empty_slots": 34})
         self.assertFalse(make("gather_food").can_start(st_fed))
         ok_choice, errs = validate_choice({"skill": "gather_food", "args": {}, "why": "再找吃的"}, st_fed)

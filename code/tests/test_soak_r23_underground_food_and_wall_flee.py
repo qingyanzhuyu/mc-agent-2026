@@ -69,6 +69,7 @@ class TestRun23UndergroundFoodAndWallFlee(unittest.TestCase):
         st_cave = State(RuntimeConfig())
         st_cave.set_status({
             "pos": [-113.2, 34.5, 30.5], "dimension": "overworld", "ready": True,
+            "on_ground": True,
             "alive": True, "health": 20.0, "food": 20.0, "is_day": True, "nearest_hostile": None,
         })
         st_cave.set_inventory({"items": [{"name": "stone_sword", "count": 1, "slot": 0}], "empty_slots": 35})
@@ -79,6 +80,7 @@ class TestRun23UndergroundFoodAndWallFlee(unittest.TestCase):
         st_surf = State(RuntimeConfig())
         st_surf.set_status({
             "pos": [-63.5, 68.0, 16.5], "dimension": "overworld", "ready": True,
+            "on_ground": True,
             "alive": True, "health": 20.0, "food": 20.0, "is_day": True, "nearest_hostile": None,
         })
         st_surf.set_inventory({"items": [{"name": "stone_sword", "count": 1, "slot": 0}], "empty_slots": 35})

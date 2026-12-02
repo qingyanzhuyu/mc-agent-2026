@@ -252,6 +252,11 @@ def has_cookable_food(state) -> bool:
         (raw_meat_count(state) > 0 or state.count("kelp") > 0) and _has_cooking_fuel(state)
     )
 
+
+def food_hunt_stance_ready(st) -> bool:
+    return st.get("on_ground") is True and dry_combat_stance(st)
+
+
 def _cooking_input(state) -> str:
     raw_item = max(RAW_MEAT_TO_COOKED, key=state.count)
     return raw_item if state.count(raw_item) else "kelp"
@@ -402,6 +407,9 @@ class GatherFood(Skill):
             return False
         if not self.args["hunt"]:
             return bool(self.args["cook"] and has_cookable_food(state))
+        if not food_hunt_stance_ready(st):
+            card_hit("C-357", "拒绝 gather_food(hunt=True)：未确认干燥落地")
+            return False
         target = self.args["target_restore"]
         if self._current_restore(state) < target:
             return True
@@ -427,6 +435,9 @@ class GatherFood(Skill):
         has_weapon = any(state.count(w) > 0 for w in _WEAPONS)
         if not has_weapon and not has_cookable and float(st.get("food", 20)) >= 18 and float(st.get("health", 20)) >= 18:
             return "空手且满状态时先备武器或待饥饿/受伤再补粮"
+        if not has_cookable and not food_hunt_stance_ready(st):
+            card_hit("C-357", "站位未干燥落地且不能仅烹煮或取炉，屏蔽补粮候选")
+            return "等待干燥落地再外出补粮"
         return ""
 
     def _made_progress(self, state) -> bool:

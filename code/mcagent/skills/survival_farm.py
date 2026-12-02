@@ -529,6 +529,14 @@ def _planting_site(ex, state, seed):
                         f"reachable_planting_site:{base}", _BLOCK_RADIUS, _BLOCK_LIMIT, wake="site_seen")
 
 
+def _require_planting_ground(status):
+    _require_ready(status)
+    if not _on_ground(status):
+        card_hit("C-357", "播种启动复核未干燥落地，挂起至干地落稳")
+        raise EnvBlocked("等待干燥落地再播种", missing_predicate="dry_ground_stance",
+                         searched_volume="当前角色站位", wake_on="dry_ground")
+
+
 @register
 class PlantSeed(Skill):
     name = "plant_seed"
@@ -538,8 +546,12 @@ class PlantSeed(Skill):
 
     @classmethod
     def blocked(cls, state):
-        if state.snapshot().get("ready") is False:
+        status = state.snapshot()
+        if status.get("ready") is False:
             return "世界正在加载区块和实体（ready=false），请稍候"
+        if not _on_ground(status):
+            card_hit("C-357", "播种候选未确认干燥落地，禁止派发")
+            return "等待干燥落地再播种"
         seed = _find_seed(state)
         if not seed and not _has_farm_tools(state):
             return "先备种子、锄头或木锄原料"
@@ -572,9 +584,11 @@ class PlantSeed(Skill):
                              wake_on="pit_exit_or_inventory_changed")
         _fresh_inventory(ex, state)
         status = state.snapshot()
-        if _on_ground(status) and _ground_support(ex, status, force=True) is False:
+        _require_planting_ground(status)
+        if _ground_support(ex, status, force=True) is False:
             current = state.refresh_status(ex.client, max_age_s=0)
-            if (not _on_ground(current) or _seed_scope(state, status) != _seed_scope(state, current)
+            _require_planting_ground(current)
+            if (_seed_scope(state, status) != _seed_scope(state, current)
                     or status.get("dimension") != current.get("dimension")
                     or not _same_support_stance(status["pos"], current.get("pos"))):
                 raise Replan("采种前未确认安全落地和脚下支撑，停止采种")
