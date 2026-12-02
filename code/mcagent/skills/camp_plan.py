@@ -55,6 +55,7 @@ VAULT_QUOTAS: tuple[tuple[str, int], ...] = (
     ("ancient_debris", 0), ("netherite_scrap", 0), ("netherite_ingot", 0),
     ("netherite_upgrade_smithing_template", 0), ("lapis_lazuli", 0), ("redstone", 0), ("emerald", 0),
 )
+_PLAIN_STACK_FIELDS = frozenset({"name", "count", "slot"})
 
 
 def state_snap(state: Any) -> Mapping[str, Any]:
@@ -66,11 +67,26 @@ def state_dim(state: Any) -> str:
     return bare(state_snap(state).get("dimension") or "overworld").strip() or "overworld"
 
 
-def bag_count(state: "State", item: str) -> int:
-    target = bare(item)
-    return sum(int(r.get("count", 0) or 0) for r in ((getattr(state, "inventory", None) or {}).get("items") or ())
-               if isinstance(r, Mapping) and bare(r.get("name")) == target)
-
+def deposit_limits(inventory: Mapping[str, Any], view: dict, item: str, slots: int) -> tuple[int, int]:
+    """Return (bag quantity, room) for a vanilla item from the camp deposit plan."""
+    bag_count, plain = 0, True
+    for stack in inventory.get("items") or ():
+        if isinstance(stack, Mapping) and bare(stack.get("name")) == item:
+            bag_count += int(stack["count"])
+            plain = plain and stack.keys() <= _PLAIN_STACK_FIELDS
+    stacks = view["sections"]["container"]  # §4.9: one row per occupied slot.
+    empty = max(0, slots - len(stacks))
+    if not plain:
+        # Different item components may prevent stacks from merging, even into one new slot.
+        return bag_count, empty
+    if item in ("shield", "totem_of_undying") or item.endswith(GEAR_SUFFIX):
+        return bag_count, empty
+    size = 16 if item == "ender_pearl" else 64
+    room = empty * size + sum(
+        max(0, size - int(stack["count"])) for stack in stacks
+        if bare(stack.get("name")) == item and stack.keys() <= _PLAIN_STACK_FIELDS
+    )
+    return bag_count, room
 
 def empty_slot_count(state: "State") -> Optional[int]:
     inv = getattr(state, "inventory", None)

@@ -75,6 +75,8 @@ def _make_state(
 class CampGridWorld(GridWorld):
     """支持营地建箱、容器存取、合成与掉落物自动拾取的离线网格世界替身。"""
 
+    _STACK_LIMITS = {"ender_pearl": 16, "iron_pickaxe": 1, "stone_pickaxe": 1, "iron_chestplate": 1}
+
     def __init__(
         self,
         *,
@@ -84,6 +86,7 @@ class CampGridWorld(GridWorld):
         items: dict[str, int] | None = None,
         containers: dict[tuple[int, int, int], dict[str, int]] | None = None,
         drops: list[dict] | None = None,
+        double_chests: tuple[tuple[int, int, int], ...] = (),
     ):
         super().__init__(pos=pos, blocks=blocks, items=items)
         self.st["dimension"] = dimension
@@ -91,6 +94,19 @@ class CampGridWorld(GridWorld):
             tuple(k): dict(v) for k, v in (containers or {}).items()
         }
         self.drops: list[dict] = [dict(d) for d in (drops or [])]
+        self.double_chests = double_chests
+
+    def get_block(self, pos) -> dict:
+        block = super().get_block(pos)
+        if block["name"] == "chest":
+            block["properties"] = {"type": "left" if tuple(pos) in self.double_chests else "single"}
+        return block
+
+    def _container_stacks(self, cell):
+        for item, qty in sorted(self.containers[cell].items()):
+            limit = self._STACK_LIMITS.get(item, 64)
+            for start in range(0, qty, limit):
+                yield item, min(qty - start, limit)
 
     def _pickup_nearby_drops(self, max_dist: float = 2.5) -> None:
         cur = self.st["pos"]
@@ -214,14 +230,13 @@ class CampGridWorld(GridWorld):
     def window_view(self, target, *, stop_on=None) -> dict:
         self.calls.append(("window_view", {"target": target}))
         cell = self._container_cell(target)
-        stored = self.containers.setdefault(cell, {})
+        self.containers.setdefault(cell, {})
         container_entries = [
             {"slot": idx, "name": name, "count": qty}
-            for idx, (name, qty) in enumerate(sorted(stored.items()))
-            if qty > 0
+            for idx, (name, qty) in enumerate(self._container_stacks(cell))
         ]
         return {
-            "window": "generic_9x3",
+            "window": bare(self.blocks[cell]),
             "target": bare(self.blocks.get(cell, "chest")),
             "sections": {"container": container_entries},
         }
@@ -239,6 +254,13 @@ class CampGridWorld(GridWorld):
                 have = self.items.get(item, 0)
                 if have < qty or qty <= 0:
                     raise ApiError("missing_item", f"背包 {item} 不足 {qty}")
+                slots = list(self._container_stacks(cell))
+                stack_limit = self._STACK_LIMITS.get(item, 64)
+                size = 54 if cell in self.double_chests else 27
+                room = (size - len(slots)) * stack_limit
+                room += sum(stack_limit - count for name, count in slots if name == item)
+                if qty > room:
+                    raise ApiError("bad_args", "destination full")
                 self.items[item] = have - qty
                 if self.items[item] <= 0:
                     self.items.pop(item, None)
@@ -1015,6 +1037,57 @@ class ManageCampChestSkillTests(unittest.TestCase):
         camp = memo.get_camp()
         assert camp is not None
         self.assertEqual(camp["stored_items"], expected_stored)
+
+    def test_deposit_caps_incident_bulk_transfer_to_observed_room(self):
+        chest = (1, 64, 0)
+        contents = {"cobblestone": 1237, "dirt": 111, "coal": 5, "oak_log": 1}
+        world = CampGridWorld(
+            blocks={**self._flat_floor(), chest: "chest"}, items={"cobblestone": 504},
+            containers={chest: contents},
+        )
+        ex, state = world.session()
+        memo = memo_for(state)
+        memo.set_camp(chest, chest=chest)
+        with patch.object(world, "inventory", side_effect=lambda: {**GridWorld.inventory(world), "empty_slots": 4}):
+            skill = make("manage_camp_chest", {"mode": "deposit"})
+            drive(skill, ex, state)
+            self.assertEqual(skill.verify_done(state, before_counts={"cobblestone": 504}), "")
+            self.assertEqual(state.count("cobblestone"), 269)
+            self.assertEqual(memo.get_camp()["stored_items"], {**contents, "cobblestone": 1472})
+            # The next attempt sees a full box; it must not send another put.
+            with self.assertRaises(Replan) as blocked:
+                drive(make("manage_camp_chest", {"mode": "deposit"}), ex, state)
+            self.assertEqual(failure(blocked.exception)[0], "replan")
+        self.assertEqual(
+            [body["ops"][0]["count"] for op, body in world.calls if op == "window_act"],
+            [235],
+        )
+
+    def test_deposit_skips_a_blocked_row_but_uses_another_items_partial_stack(self):
+        chest = (1, 64, 0)
+        world = CampGridWorld(
+            blocks={**self._flat_floor(), chest: "chest"}, items={"cobblestone": 128, "dirt": 64},
+            containers={chest: {"cobblestone": 26 * 64, "dirt": 50}},
+        )
+        ex, state = world.session()
+        memo_for(state).set_camp(chest, chest=chest)
+        with patch.object(world, "inventory", side_effect=lambda: {**GridWorld.inventory(world), "empty_slots": 4}):
+            drive(make("manage_camp_chest", {"mode": "deposit"}), ex, state)
+        self.assertEqual(state.count("cobblestone"), 128)
+        self.assertEqual(state.count("dirt"), 50)
+        self.assertEqual(world.containers[chest], {"cobblestone": 26 * 64, "dirt": 64})
+
+    def test_deposit_uses_double_chest_slots_and_pearl_stack_limit(self):
+        chest = (1, 64, 0)
+        world = CampGridWorld(
+            blocks={**self._flat_floor(), chest: "chest"}, items={"ender_pearl": 66},
+            containers={chest: {"cobblestone": 50 * 64, "ender_pearl": 14}}, double_chests=(chest,),
+        )
+        ex, state = world.session()
+        memo_for(state).set_camp(chest, chest=chest)
+        drive(make("manage_camp_chest", {"mode": "deposit"}), ex, state)
+        self.assertEqual(state.count("ender_pearl"), 16)
+        self.assertEqual(world.containers[chest]["ender_pearl"], 64)
 
     def test_withdraw_end_to_end_rearms_respawned_bot_and_syncs_memo(self):
         blocks = {**self._flat_floor(), (6, 64, 0): "chest"}

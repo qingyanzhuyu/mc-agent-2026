@@ -16,8 +16,8 @@ from .camp_plan import (
     ARMOR_BY_SLOT as _ARMOR_BY_SLOT, ARMOR_SLOTS, COOKED_FOOD_ORDER, EDIBLE_FOODS as _EDIBLE_FOODS,
     CAMP_CHEST_ACCESS, INTERACT_EYE_REACH, PLANK_ITEMS as _PLANK_ITEMS, STONE_OR_BETTER_SWORDS, SWORD_ORDER,
     adjacent_to_any_chest as _adjacent_to_any_chest, aggregate_container as _aggregate_container,
-    armor_equip_slot_for, bag_count as _bag_count, classify_chest_role, compute_deposit_plan,
-    compute_withdraw_plan, has_chest_or_materials as _has_chest_or_materials, has_surplus_for_deposit,
+    armor_equip_slot_for, classify_chest_role, compute_deposit_plan, compute_withdraw_plan, deposit_limits,
+    has_chest_or_materials as _has_chest_or_materials, has_surplus_for_deposit,
     is_near_camp, is_protected_cell as _is_protected_cell, needs_camp_withdraw,
     record_protected_cell as _record_protected_cell, state_dim as _state_dim, state_snap as _state_snap,
     sync_camp_memo as _sync_camp_memo,
@@ -329,8 +329,8 @@ def _open_specific_chest(ex: "Executor", state: "State", chest_pos: tuple[int, i
     return chest_pos, target, view, geometry
 
 
-def _open_camp_chest(
-    ex: "Executor", state: "State", dim: str, *, allow_create: bool, skill_name: str, open_window: bool = True, role: Optional[str] = None,
+def _find_or_create_camp_chest(
+    ex: "Executor", state: "State", dim: str, *, skill_name: str, role: Optional[str] = None,
 ):
     status, memo = state.refresh_status(ex.client, max_age_s=0), memo_for(state)
     camp, chest_pos = memo.get_camp(dimension=dim), None
@@ -347,27 +347,36 @@ def _open_camp_chest(
         if blocks := sorted(scan.get("blocks") or (), key=lambda b: eye_to_block_dist(status, b["pos"])):
             chest_pos = block_cell(blocks[0]["pos"])
         else:
-            if not allow_create:
-                raise EnvBlocked("未找到已记录或半径 24 格内可达的营地箱子", missing_predicate="camp_chest", searched_volume="营地记录与半径 24 格容器", wake_on="chunk_moved")
             yield from _ensure_chest_item(ex, state, dim)
             existing = [block_cell(p) for p in ((camp.get("chests") or {}).values() if isinstance(camp, Mapping) else ())]
             chest_pos = yield from _place_with_protection_retry(ex, state, "chest", dim, require_top_air=True, avoid_chests=existing)
             memo.record_station("chest", chest_pos, dimension=dim)
-    if not open_window:
-        return chest_pos, None, None
-    cpos, target, view, _ = yield from _open_specific_chest(ex, state, chest_pos)
-    return cpos, target, view
+    return chest_pos
 
 
-def _deposit_rows(ex: "Executor", state: "State", target: dict, view: dict, rows: Sequence[tuple[str, int]], moved: dict[str, int]):
+def _deposit_rows(
+    ex: "Executor", state: "State", target: dict, view: dict, geometry: ChestGeometry,
+    rows: Sequence[tuple[str, int]], moved: dict[str, int],
+):
+    kind = bare(view.get("window"))
+    double = kind in ("generic_9x6", "large_chest", "double_chest") or (
+        kind in ("chest", "trapped_chest") and geometry.kind in ("left", "right")
+    )
+    slots = 54 if double else 27
     for item, qty in rows:
-        state.refresh_inventory(ex.client)
-        if (put_qty := min(qty, _bag_count(state, item))) <= 0:
+        available, room = deposit_limits(state.refresh_inventory(ex.client), view, item, slots)
+        if (requested := min(qty, available)) <= 0:
             continue
+        if room <= 0:
+            card_hit("C-311", "箱内无可用堆叠或空槽，跳过本笔存仓")
+            continue
+        put_qty = min(requested, room)
+        if put_qty < requested:
+            card_hit("C-311", "按箱内实际剩余容量缩减存仓数量")
         try:
-            res = yield from put_window_item(ex, state, target, item, put_qty, to="container")
+            res = yield from put_window_item(ex, state, target, item, put_qty, to="container", view=view)
         except Replan as exc:
-            if failure(exc)[0] in ("container_full", "inventory_full") or "已满" in str(exc):
+            if failure(exc)[0] in ("section_full", "container_full", "inventory_full") or "已满" in str(exc):
                 break
             raise
         view, moved[item] = res["view"], moved.get(item, 0) + put_qty
@@ -452,7 +461,7 @@ class ManageCampChest(Skill):
         return bool(memo.should_attempt_corpse_recovery(pos, dimension=dim)[0])
 
     def _run_setup(self, ex: "Executor", state: "State", dim: str, memo: Any):
-        chest_pos, _, _ = yield from _open_camp_chest(ex, state, dim, allow_create=True, skill_name=self.name, open_window=False, role="kit")
+        chest_pos = yield from _find_or_create_camp_chest(ex, state, dim, skill_name=self.name, role="kit")
         _sync_camp_memo(memo, dim, chest_pos, role="kit")
         camp = memo.get_camp(dimension=dim) or {}
         chests = dict(camp.get("chests") or {"kit": list(chest_pos)})
@@ -523,17 +532,18 @@ class ManageCampChest(Skill):
                     role = classify_chest_role(item)
                     grouped.setdefault(role if role in chests_map else ("kit" if "kit" in chests_map else next(iter(chests_map))), []).append((item, qty))
                 for role, rows in grouped.items():
-                    cpos, target, view, _ = yield from _open_specific_chest(ex, state, chests_map[role])
+                    cpos, target, view, geometry = yield from _open_specific_chest(ex, state, chests_map[role])
                     primary_pos = primary_pos or cpos
-                    view = yield from _deposit_rows(ex, state, target, view, rows, moved)
+                    view = yield from _deposit_rows(ex, state, target, view, geometry, rows, moved)
                     _sync_camp_memo(memo, dim, cpos, stored_items=_aggregate_container(view), role=role)
             else:
-                chest_pos, target, view = yield from _open_camp_chest(ex, state, dim, allow_create=True, skill_name=self.name)
+                chest_pos = yield from _find_or_create_camp_chest(ex, state, dim, skill_name=self.name)
+                _, target, view, geometry = yield from _open_specific_chest(ex, state, chest_pos)
                 primary_pos = chest_pos
-                view = yield from _deposit_rows(ex, state, target, view, plan, moved)
+                view = yield from _deposit_rows(ex, state, target, view, geometry, plan, moved)
                 _sync_camp_memo(memo, dim, chest_pos, stored_items=_aggregate_container(view), role="kit" if "kit" in chests_map else None)
             if not moved:
-                raise Replan("未能向营地箱子存入任何计划物资")
+                raise Replan("营地箱未能容纳任何计划物资")
             if memo.camp_has_recovery_kit(dimension=dim):
                 memo.set_camp_kit_depleted(False, dimension=dim)
         else:

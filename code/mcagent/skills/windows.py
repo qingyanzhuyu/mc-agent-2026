@@ -148,11 +148,11 @@ def _positive_count(count: int) -> None:
 
 def put_window_item(
     ex: Executor, state: State, target: dict, item: str, count: int, to: str, *,
-    slot: int | None = None, verify: WindowVerifier | None = None,
+    slot: int | None = None, verify: WindowVerifier | None = None, view: dict | None = None,
 ) -> Generator[dict, None, dict]:
     _positive_count(count)
     item = bare(item)
-    before = yield from window_view(ex, target)
+    before = view if view is not None else (yield from window_view(ex, target))
     op = {"op": "put", "item": item, "count": count, "to": to}
     if slot is not None:
         op["slot"] = slot
