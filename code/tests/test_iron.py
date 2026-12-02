@@ -1100,18 +1100,107 @@ class SmeltIronTests(unittest.TestCase):
         _, _, state = self.run_skill(world)
         self.assertEqual(state.count("iron_ingot"), 1)
 
-    def test_fuel_shortfall_reports_quantity_before_place(self):
-        world = IronWorld(items={"raw_iron": 3, "oak_planks": 1, "furnace": 1})
-        with self.assertRaisesRegex(Replan, "燃料不足.*缺 2"):
+    def test_fuel_shortfall_ignores_far_occluded_and_support_coal(self):
+        coal = [(10, 65, 0), (3, 65, 0), (0, 63, 0)]
+        world = IronWorld(
+            items={"raw_iron": 3, "stone_pickaxe": 1},
+            blocks={**dict.fromkeys(coal, "coal_ore"),
+                    **dict.fromkeys(((1, y, 0) for y in (64, 65, 66)), "stone"),
+                    (0, 64, -2): "furnace"},
+        )
+        with self.assertRaisesRegex(Replan, "燃料不足.*缺 3"):
             self.run_skill(world)
-        self.assertFalse(any(c[0] == "place" for c in world.calls))
+        self.assertEqual(world.items["raw_iron"], 3)
+        self.assertFalse(any(op in ("move_to", "dig", "window_act") for op, _ in world.calls))
 
-    def test_mine_nearby_coal_before_wood(self):
-        world = IronWorld(items={"raw_iron": 3, "stone_pickaxe": 1, "furnace": 1, "oak_planks": 2},
-                          blocks={(2, 64, 0): "coal_ore"})
-        self.run_skill(world)
-        self.assertEqual(world.items["oak_planks"], 2)
-        self.assertTrue(any(c[0] == "dig" for c in world.calls))
+    def test_leaf_litter_fuels_full_batch_without_detour_to_unreachable_coal(self):
+        furnace = (0, 64, -2)
+        world = IronWorld(
+            items={"raw_iron": 6, "leaf_litter": 24, "stone_pickaxe": 1},
+            blocks={furnace: "furnace", (10, 65, 0): "coal_ore", (11, 65, 0): "coal_ore"},
+            views=[view(), view(output=6), view()],
+        )
+        world.move_to = lambda *args, **kwargs: self.fail(f"unexpected move_to: {kwargs}")
+        _, _, state = self.run_skill(world, count=6)
+        self.assertFalse(any(op == "dig" for op, _ in world.calls))
+        self.assertEqual(
+            [op for _, a in world.calls if a.get("target") == {"pos": list(furnace)}
+             for op in a.get("ops", ()) if op["op"] == "put"],
+            [{"op": "put", "item": "raw_iron", "count": 6, "to": "input"},
+             {"op": "put", "item": "leaf_litter", "count": 12, "to": "fuel"}],
+        )
+        self.assertEqual(state.count("iron_ingot"), 6)
+
+    def test_converts_inventory_log_before_mining_near_coal(self):
+        coal = (2, 64, 0)
+        world = IronWorld(
+            items={"raw_iron": 6, "stone_pickaxe": 1, "oak_log": 1, "stick": 2},
+            blocks={coal: "coal_ore", (0, 64, -2): "furnace"},
+            views=[view(), view(output=6), view()],
+        )
+        _, _, state = self.run_skill(world, count=6)
+        self.assertEqual(state.count("iron_ingot"), 6)
+        self.assertEqual(state.count("stick"), 2)
+        self.assertEqual(world.blocks[coal], "coal_ore")
+
+    def test_fuel_shortfall_mines_only_reachable_coal_until_batch_is_fueled(self):
+        for count in (6, 16):
+            with self.subTest(count=count):
+                local = [(2, 65, 0), (0, 65, 2), (-2, 65, 0)]
+                world = IronWorld(
+                    items={"raw_iron": count, "stone_pickaxe": 1},
+                    blocks={**dict.fromkeys(local, "coal_ore"),
+                            (10, 65, 0): "deepslate_coal_ore", (0, 64, -2): "furnace"},
+                    views=[view(), view(output=count), view()],
+                )
+                _, _, state = self.run_skill(world, count=count)
+                mined = {tuple(a["pos"]) for op, a in world.calls if op == "dig"}
+                needed = math.ceil(count / 8)
+                self.assertEqual(len(mined), needed)
+                self.assertLessEqual(mined, set(local))
+                self.assertFalse(any(op == "move_to" for op, _ in world.calls))
+                self.assertEqual(state.count("iron_ingot"), count)
+                self.assertEqual(state.count("coal"), 0)
+
+    def test_local_coal_route_failure_smelts_partial_batch_and_keeps_unfueled_iron(self):
+        coal = (2, 64, 0)
+        world = IronWorld(
+            items={"raw_iron": 3, "stone_pickaxe": 1, "oak_planks": 1},
+            blocks={coal: "coal_ore", (0, 64, -2): "furnace"},
+            views=[view(), view(output=1), view()],
+        )
+
+        def reject_dig(pos, **kwargs):
+            self.assertEqual(tuple(pos), coal)
+            raise ApiError("path_not_found", "no safe pickup route")
+
+        world.dig = reject_dig
+        _, ex, state = self.run_skill(world)
+        self.assertIn("dig", ex.acts)
+        self.assertNotIn("move_to", ex.acts)
+        self.assertEqual(state.count("iron_ingot"), 1)
+        self.assertEqual(state.count("raw_iron"), 2)
+
+    def test_local_coal_fallback_propagates_safety_and_readiness_interruptions(self):
+        for code, cause in (("interrupted", "hurt"), ("interrupted", "stop"), ("dead", "death"),
+                            ("not_ready", ""), ("partial", "hurt")):
+            with self.subTest(code=code, cause=cause):
+                world = IronWorld(
+                    items={"raw_iron": 3, "stone_pickaxe": 1, "oak_planks": 1},
+                    blocks={(2, 64, 0): "coal_ore", (0, 64, -2): "furnace"},
+                )
+                dig = world.dig
+
+                def interrupt(pos, **kwargs):
+                    if code == "partial":
+                        return {**dig(pos, **kwargs), "interrupted_by": cause}
+                    raise ApiError(code, f"{code}: {cause}", {"cause": cause})
+
+                world.dig = interrupt
+                with self.assertRaisesRegex(Replan, code if code != "partial" else "中断"):
+                    self.run_skill(world)
+                self.assertEqual(world.items["raw_iron"], 3)
+                self.assertFalse(any(op == "window_act" for op, _ in world.calls))
 
     def test_mixed_wood_is_separate_batches(self):
         world = IronWorld(items={"raw_iron": 2, "oak_planks": 1, "birch_log": 1, "furnace": 1},

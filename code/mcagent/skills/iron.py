@@ -52,7 +52,9 @@ from .sightline import (
     eye_to_block_dist,
 )
 from .survival_food import inventory_food_restore
-from .voxel_cache import Cell, get_cached_blocks, has_batch_get_blocks, track_local_mutation, voxel_cache_for
+from .voxel_cache import (
+    Cell, get_block_snapshot, get_cached_blocks, has_batch_get_blocks, track_local_mutation, voxel_cache_for,
+)
 from .windows import window_amount, window_section, window_view
 from .workstations import reclaim_field_station
 from .world_memo import memo_for
@@ -62,6 +64,7 @@ if TYPE_CHECKING:
 
 _IRON_VEIN_ORES = ("iron_ore", "deepslate_iron_ore")
 IRON_ORES = (*_IRON_VEIN_ORES, "raw_iron_block")
+_COAL_ORES = ("coal_ore", "deepslate_coal_ore")
 WOODS = ("oak", "birch", "spruce", "jungle", "acacia", "dark_oak", "cherry", "mangrove", "pale_oak")
 _FURNACE_SUPPORTS = SOLID_SUPPORT | frozenset(f"{wood}_planks" for wood in WOODS)
 _FURNACE_AIR = AIR - {"void_air"}
@@ -933,6 +936,13 @@ def _fuel_batches(stock, fuels, remaining: int) -> tuple[list[tuple[str, int, in
         if not remaining:
             break
     return plan, remaining
+
+
+def _fuel_shortfall(count: int, remaining: int) -> Replan:
+    return Replan(
+        f"检查背包煤/木板/原木后燃料不足：需冶炼 {count} 个，"
+        f"缺 {remaining} 个冶炼单位（至少 {math.ceil(remaining / 1.5)} 块木板）"
+    )
 
 
 class SmeltSafetyInterrupted(Replan):
@@ -2063,65 +2073,122 @@ class SmeltIron(Skill):
                 break
             plank = f"{log_wood}_planks"
             try:
-                yield from craft_recipe(ex, state, plank, goal_qty=state.count(plank) + 1)
+                for step in craft_recipe(ex, state, plank, goal_qty=state.count(plank) + 1):
+                    yield step
+                    _check_ore_receipt(step.get("result") or {})
             except Replan as exc:
                 if failure(exc)[0] == "inventory_full":
                     break
                 raise
 
-        # 若背包燃料仍不足（如起步造完工具仅剩 1 木板）且附近地表有树，顺手补砍 1 块原木转 4 木板。
-        if _fuel_batches(state.count, fuels, count)[1]:
-            log_types = [f"{w}_log" for w in WOODS]
-            logs = ex.client.find_blocks(types=log_types, radius=24, limit=8).get("blocks") or []
-            status = state.refresh_status(ex.client, max_age_s=0)
-            cur = status.get("pos") or state.pos
-            stance = status if status.get("pos") is not None else cur
-            for b in logs:
-                lpos = b.get("pos")
-                if not (isinstance(lpos, list) and len(lpos) == 3) or under_feet(cur, lpos):
+    def _mine_local_fuel_coal(self, ex: "Executor", state: "State", count: int) -> Iterator[dict]:
+        """Mine at most two already reachable blocks, without approach or cover clearing."""
+        epoch, scope = ex._preempt_epoch, state.world_scope()
+
+        def observe() -> dict:
+            st = state.refresh_status(ex.client, max_age_s=0)
+            _check_ore_context(ex, state, epoch, scope)
+            if not st.get("pos") or st.get("ready") is False or st.get("alive") is False:
+                raise _UnsafeOreBatch("补煤时角色未就绪或死亡")
+            return st
+
+        st = observe()
+        if not _batch_footing(st) or _smelt_close_hostile(st):
+            return
+        # The scan is foot-centered; allow headroom, then apply the tighter eye reach.
+        coal = ex.client.find_blocks(types=list(_COAL_ORES), radius=7, limit=12).get("blocks") or []
+        record_ore_observations(state, coal, dimension=scope[0], origin=st)
+        cells = {block_cell(pos) for b in coal if isinstance(pos := b.get("pos"), list) and len(pos) == 3}
+        attempts = 0
+        for cell in sorted(cells, key=lambda p: (eye_to_block_dist(st, p), p)):
+            if under_feet(st["pos"], cell) or not _ore_batch_reach(ex, st, cell):
+                continue
+            pos = list(cell)
+            try:
+                block = get_block_snapshot(ex.client, pos, force=True)
+            except ApiError as err:
+                if err.code == "not_loaded":
                     continue
-                if abs(lpos[1] - cur[1]) > 6.0:
-                    continue
-                try:
-                    if not can_reach_block(ex, stance, lpos, reach=MINING_REACH):
-                        yield rec("move_to", _bounded_move_to(ex, lpos, rng=3, timeout=30.0), pos=lpos)
-                    status = state.refresh_status(ex.client, max_age_s=0)
-                    cur = status.get("pos") or state.pos
-                    stance = status if status.get("pos") is not None else cur
-                    if (under_feet(cur, lpos)
-                            or not can_reach_block(ex, stance, lpos, reach=API_DIG_EYE_REACH)
-                            or bare(ex.client.get_block(lpos).get("name")) not in log_types):
-                        continue
-                    before_logs = sum(state.count(x) for x in log_types)
-                    yield rec("dig", ex.dig(lpos, collect=True), pos=lpos)
-                    state.refresh_inventory(ex.client)
-                    if sum(state.count(x) for x in log_types) > before_logs:
-                        w = next((w for w in WOODS if state.count(f"{w}_log") >= 1), None)
-                        if w is not None:
-                            plank = f"{w}_planks"
-                            yield from craft_recipe(ex, state, plank, goal_qty=state.count(plank) + 1)
-                        break
-                except Replan as err:
-                    status = state.refresh_status(ex.client, max_age_s=0)
-                    cur = status.get("pos") or state.pos
-                    stance = status if status.get("pos") is not None else cur
-                    code, _ = failure(err)
-                    if code in (
-                        "path_not_found", "unreachable", "move_timeout", "stalled",
-                        "out_of_reach", "dig_unconfirmed", "protected_region",
-                    ):
-                        yield rec("fuel_wood_skip", pos=lpos, error_code=code)
-                        continue
+                raise
+            ore = bare(block.get("name"))
+            if ore not in _COAL_ORES or block.get("diggable") is False:
+                continue
+            x, y, z = cell
+            faces = get_cached_blocks(ex, [(x + dx, y + dy, z + dz) for dx, dy, dz in _ORE_FACES])
+            if (any(not b.get("name") or matches_fluid(b) for b in faces.values())
+                    or _is_falling_block(bare(faces[(x, y + 1, z)].get("name")))):
+                continue
+            _check_ore_context(ex, state, epoch, scope)
+            attempts += 1
+            card_hit("C-196", "燃料短缺时只挖已在触及范围内的煤")
+            try:
+                with track_local_mutation(ex, state, cell, dimension=scope[0]):
+                    result = ex.dig(pos, collect=True, retries=0)
+            except Replan as err:
+                code, extra = failure(err)
+                if (_is_ore_preemption(err, code) or extra.get("cause") in ("hurt", "death", "stop")
+                        or extra.get("dimension_changed") or code not in (
+                            *NAV_FAIL_CODES, "timeout", "out_of_reach", "nothing_to_dig", "undiggable",
+                            "dig_unconfirmed", "protected_region", "not_loaded", "inventory_full",
+                        )):
                     raise
+                yield rec("fuel_coal_skip", pos=pos, error_code=code)
+            else:
+                yield rec("dig", result, pos=pos, collect=True, reason="fuel_coal")
+                _check_ore_receipt(result)
+                if bare(result.get("dug")) == ore:
+                    memo_for(state).mark_depleted(cell, dimension=scope[0], category="coal_ore")
+            st = observe()
+            state.refresh_inventory(ex.client)
+            if (attempts >= 2 or not _batch_footing(st) or _smelt_close_hostile(st)
+                    or best_pickaxe(state) not in STONE_OR_BETTER_PICKS
+                    or not _fuel_batches(state.count, _fuels_for(state), count)[1]):
+                return
+
+    def _gather_fuel_wood(self, ex: "Executor", state: "State") -> Iterator[dict]:
+        # 保留地表补砍 1 块原木的兜底；有可烧的小批次时不为它绕路。
+        log_types = [f"{w}_log" for w in WOODS]
+        logs = ex.client.find_blocks(types=log_types, radius=24, limit=8).get("blocks") or []
+        status = state.refresh_status(ex.client, max_age_s=0)
+        for b in logs:
+            cur = status.get("pos") or state.pos
+            lpos = b.get("pos")
+            if (not isinstance(lpos, list) or len(lpos) != 3
+                    or under_feet(cur, lpos) or abs(lpos[1] - cur[1]) > 6.0):
+                continue
+            try:
+                if not can_reach_block(ex, status, lpos, reach=MINING_REACH):
+                    result = _bounded_move_to(ex, lpos, rng=3, timeout=30.0)
+                    yield rec("move_to", result, pos=lpos)
+                    _check_ore_receipt(result)
+                    status = state.refresh_status(ex.client, max_age_s=0)
+                if (under_feet(status.get("pos") or state.pos, lpos)
+                        or not can_reach_block(ex, status, lpos, reach=API_DIG_EYE_REACH)
+                        or bare(ex.client.get_block(lpos).get("name")) not in log_types):
+                    continue
+                before_logs = sum(state.count(x) for x in log_types)
+                result = ex.dig(lpos, collect=True)
+                yield rec("dig", result, pos=lpos)
+                _check_ore_receipt(result)
+                state.refresh_inventory(ex.client)
+                if sum(state.count(x) for x in log_types) > before_logs:
+                    return
+            except Replan as err:
+                code, extra = failure(err)
+                if (_is_ore_preemption(err, code) or extra.get("cause") in ("hurt", "death", "stop")
+                        or extra.get("dimension_changed") or code not in (
+                            *NAV_FAIL_CODES, "timeout", "out_of_reach", "dig_unconfirmed",
+                            "protected_region", "nothing_to_dig", "undiggable",
+                        )):
+                    raise
+                yield rec("fuel_wood_skip", pos=lpos, error_code=code)
+            status = state.refresh_status(ex.client, max_age_s=0)
 
     def _fuel_plan(self, state: "State", count: int) -> list[tuple[str, int, int]]:
         plan, remaining = _fuel_batches(state.count, _fuels_for(state), count)
         if not remaining:
             return plan
-        raise Replan(
-            f"检查背包煤/木板/原木后燃料不足：需冶炼 {count} 个，"
-            f"缺 {remaining} 个冶炼单位（至少 {math.ceil(remaining / 1.5)} 块木板）"
-        )
+        raise _fuel_shortfall(count, remaining)
 
     def _furnace(self, ex: "Executor", state: "State", *, item: str = "raw_iron") -> Iterator[dict]:
         self._furnace_newly_placed = False
@@ -2374,6 +2441,9 @@ class SmeltIron(Skill):
                 self._furnace_phase = True
                 if not (view.get("info") or {}).get("burning") and not window_section(view, "fuel"):
                     yield from self._prepare_fuel(ex, state, in_raw)
+                    if _fuel_batches(state.count, _fuels_for(state), in_raw)[1]:
+                        yield from self._gather_fuel_wood(ex, state)
+                        yield from self._prepare_fuel(ex, state, in_raw)
                     fuel, fuel_count, _ = self._fuel_plan(state, in_raw)[0]
                     yield from load_furnace(
                         ex, state, target, fuel_item=fuel, fuel_count=fuel_count, view=view,
@@ -2440,26 +2510,25 @@ class SmeltIron(Skill):
             yield from self._collect(ex, state)
         self._furnace_phase = True
         count = min(remaining_goal, state.count("raw_iron"))
-        # 有镐才顺路采煤，最多两块；没有则转用背包木材，不等待环境刷新。
-        if (state.count("coal") + state.count("charcoal")) * 8 < count and best_pickaxe(state) in STONE_OR_BETTER_PICKS:
-            for _ in range(2):
-                coal = ex.client.find_blocks(types=["coal_ore", "deepslate_coal_ore"], radius=16, limit=12).get("blocks") or []
-                cur = state.refresh_status(ex.client, max_age_s=0).get("pos") or state.pos
-                record_ore_observations(
-                    state,
-                    coal,
-                    dimension=str((state.st or {}).get("dimension") or "overworld"),
-                    origin=cur,
-                )
-                nearby = [b["pos"] for b in coal if isinstance(b.get("pos"), list)
-                          and len(b["pos"]) == 3 and not under_feet(cur, b["pos"])]
-                if not nearby:
-                    break
-                yield from self._mine(ex, state, nearby[0], ("coal_ore", "deepslate_coal_ore"), "coal")
-                if (state.count("coal") + state.count("charcoal")) * 8 >= count:
-                    break
+        _, shortage = _fuel_batches(state.count, _fuels_for(state), count)
+        if (not shortage and (state.count("coal") + state.count("charcoal")) * 8 < count
+                and best_pickaxe(state) in STONE_OR_BETTER_PICKS):
+            card_hit("C-196", "背包已有足量替代燃料，跳过冶炼寻煤")
         yield from self._prepare_fuel(ex, state, count)
-        plan = self._fuel_plan(state, count)
+        plan, remaining = _fuel_batches(state.count, _fuels_for(state), count)
+        if remaining and best_pickaxe(state) in STONE_OR_BETTER_PICKS:
+            yield from self._mine_local_fuel_coal(ex, state, count)
+            plan, remaining = _fuel_batches(state.count, _fuels_for(state), count)
+        elif shortage and not remaining:
+            card_hit("C-196", "背包原木拆板已补足，跳过冶炼寻煤")
+        if remaining and not plan:
+            yield from self._gather_fuel_wood(ex, state)
+            yield from self._prepare_fuel(ex, state, count)
+            plan, remaining = _fuel_batches(state.count, _fuels_for(state), count)
+            if not plan:
+                raise _fuel_shortfall(count, remaining)
+        if remaining:
+            card_hit("C-196", "按现有燃料缩小冶炼批次，余下粗铁留包")
         pos = yield from self._furnace(ex, state)
         target = {"pos": pos}
         station_kind = getattr(self, "_station_kind", "furnace")
