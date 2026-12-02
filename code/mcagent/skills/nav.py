@@ -965,8 +965,9 @@ def dig_with_recovery(
     pos: Pos,
     *,
     collect: bool = True,
+    before_retry: Callable[[], Iterator[dict]] | None = None,
 ) -> Generator[dict, None, dict]:
-    """上游 §4.2：未确认挖掉时，只在实际换到安全站位、目标仍在的情况下重挖一次。"""
+    """上游 §4.2：换到安全站位且目标仍在时重挖一次；可在补挖前复查工具。"""
     if has_active_furnace_lease(state, pos):
         raise Replan(f"禁止挖掘活跃熔炉租约 {pos}")
     try:
@@ -1000,6 +1001,8 @@ def dig_with_recovery(
             or math.dist(arrived, stand) > 0.35 or block_name(ex, pos) != target_name
         ):
             raise
+        if before_retry is not None:
+            yield from before_retry()
         result = ex.dig(pos, collect=collect)
     _invalidate_voxel(state, pos)
     yield rec("dig", result, pos=pos)

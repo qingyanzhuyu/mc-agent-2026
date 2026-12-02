@@ -34,11 +34,12 @@ from ..skills.mine_return import (
     carve_crafting_table_recess, craft_mine_exit_pick, has_return_mine_trail, invalidate_mine_trails, is_underground_in_mine,
     prepare_crafting_table_spot, record_mine_trail, return_to_surface_from_mine,
 )
+from ..skills.mining import MineStepUnsafe, MiningToolUnavailable, prepare_mining_pick
 from ..skills.night_shelter import (
     hostile_clear, is_night_pickaxe_window, is_night_shelter_window, safe_for_night_work, shelter_at_stance,
 )
 from ..skills.ore_ledger import (
-    mine_reachable_ores_and_record, pickaxe_for_ore, record_ore_observations, required_picks_for_ore,
+    mine_reachable_ores_and_record, ore_category, pickaxe_for_ore, record_ore_observations, required_picks_for_ore,
 )
 from ..skills.reach import settle_dry_landing
 from ..skills.recipes import (
@@ -3088,13 +3089,13 @@ class MineStone(Skill):
         self, ex: "Executor", state: "State", name: str, pos, *, reserve: int = 0,
     ) -> Generator[dict, None, bool]:
         if required_picks_for_ore(name):
-            inv = state.refresh_inventory(ex.client)
+            state.refresh_inventory(ex.client)
             pick = pickaxe_for_ore(state, name)
             if pick is None:
                 record_ore_observations(state, ({"name": name, "pos": pos},))
                 card_hit("C-204", "缺少合规镐，保留实测矿块并跳过开挖")
                 return False
-            yield from self._equip_mining_pick(ex, state, inv, pick)
+            yield from prepare_mining_pick(ex, state, allowed=frozenset((pick,)))
         elif (
             name not in PEEL_SURFACE
             and name not in ("sand", "red_sand", "gravel", "clay", "snow", "snow_layer", "snow_block", "powder_snow", "leaves")
@@ -3131,6 +3132,53 @@ class MineStone(Skill):
         # 挖开三格净空后，不能让顶板流体或落沙/砾石灌入。
         roof = bare(_get_block(ex, vc, [x, y + 3, z], dim, force=force).get("name"))
         return bool(roof) and roof not in cls._STAIR_FLUIDS and roof not in cls._FALLING_BLOCKS
+
+    @staticmethod
+    def _stair_column_has_tools(ex, state, x, y, z, vc, dim) -> bool:
+        ores = []
+        for clear_y in (y + 2, y + 1, y):
+            pos = [x, clear_y, z]
+            name = _probe_block_name(ex, pos, vc, dim)
+            if required_picks_for_ore(name):
+                ores.append({"name": name, "pos": pos})
+        if ores:
+            record_ore_observations(state, ores, dimension=dim)
+            state.refresh_inventory(ex.client)
+            if any(pickaxe_for_ore(state, ore["name"]) is None for ore in ores):
+                card_hit("C-198", "预检矿种所需镐级不足，未开挖即换列")
+                return False
+        return True
+
+    def _dig_stair_block(self, ex, state, pos, name, vc, dim) -> Generator[dict, None, dict | None]:
+        def prepare():
+            if not (yield from self._prepare_stair_pickaxe(ex, state, name, pos)):
+                raise MiningToolUnavailable("采石开阶缺少合规镐")
+            st = state.refresh_status(ex.client, max_age_s=0)
+            for _ in range(4):
+                if (st.get("on_ground") is not False or not st.get("alive", True)
+                        or st.get("in_water") or st.get("in_lava")):
+                    break
+                time.sleep(0.05)
+                st = state.refresh_status(ex.client, max_age_s=0)
+            if _is_under_feet(st.get("pos") or state.pos, pos):
+                raise MineStepUnsafe("cut", "拒绝挖阶梯脚下方块")
+            # 装备或恢复移动期间方块可能变化，不能按旧方块的镐级发刀。
+            actual = _probe_block_name(ex, pos, vc, dim, force=True)
+            if actual != name:
+                if required_picks_for_ore(actual):
+                    record_ore_observations(state, ({"name": actual, "pos": pos},), dimension=dim)
+                raise MineStepUnsafe("cut", "阶梯方块发生变化")
+
+        try:
+            yield from prepare()
+            return (yield from nav.dig_with_recovery(
+                ex, state, pos, collect=name not in PEEL_SURFACE, before_retry=prepare,
+            ))
+        except MiningToolUnavailable:
+            card_hit("C-198", "挖掘或补挖前合规镐已不可用，换列保矿")
+            return None
+        except MineStepUnsafe:
+            return None
 
     @classmethod
     def _move(cls, ex, pos, *, rng, timeout) -> dict:
@@ -3398,7 +3446,8 @@ class MineStone(Skill):
                             continue
                         if bare(_get_block(ex, vc, [sx1, fy, sz1], dim).get("name", "")) == "crafting_table":
                             continue
-                        if self._safe_stair_column(ex, sx1, fy - 1, sz1, vc=vc, dim=dim):
+                        if (self._safe_stair_column(ex, sx1, fy - 1, sz1, vc=vc, dim=dim)
+                                and self._stair_column_has_tools(ex, state, sx1, fy - 1, sz1, vc, dim)):
                             safe_stair_dirs.append((dx, dz))
                     if safe_stair_dirs:
                         chosen_dir = safe_stair_dirs[0]
@@ -3423,7 +3472,8 @@ class MineStone(Skill):
                     if ((sx, sz) not in stair_columns and not _is_protected(cell)
                             and not (vc and vc.is_unreachable(_STONE_STAND_CACHE, cell, dimension=dim))
                             and not memo.is_blocked(cell, dimension=dim, unreachable_cooldown_s=0)
-                            and self._safe_stair_column(ex, sx, sy, sz, vc, dim)):
+                            and self._safe_stair_column(ex, sx, sy, sz, vc, dim)
+                            and (stair_step == 1 or self._stair_column_has_tools(ex, state, sx, sy, sz, vc, dim))):
                         stair_columns.add((sx, sz))
                         stair_steps_taken += 1
                         reobserve_stair = False
@@ -3435,23 +3485,10 @@ class MineStone(Skill):
                                 stair_origin, reobserve_stair = None, True
                                 break
                             if bname and bname not in AIR and bname != "crafting_table":
-                                if not (yield from self._prepare_stair_pickaxe(ex, state, bname, [sx, clear_y, sz])):
+                                dug_res = yield from self._dig_stair_block(ex, state, [sx, clear_y, sz], bname, vc, dim)
+                                if dug_res is None:
                                     stair_origin, reobserve_stair = None, True
                                     break
-                                st_now = state.refresh_status(ex.client, max_age_s=0)
-                                for _ in range(4):
-                                    if (st_now.get("on_ground") is not False or not st_now.get("alive", True)
-                                            or st_now.get("in_water") or st_now.get("in_lava")):
-                                        break
-                                    time.sleep(0.05)
-                                    st_now = state.refresh_status(ex.client, max_age_s=0)
-                                cur = st_now.get("pos") or state.pos
-                                if _is_under_feet(cur, [sx, clear_y, sz]):
-                                    stair_origin, reobserve_stair = None, True
-                                    break
-                                dug_res = yield from nav.dig_with_recovery(
-                                    ex, state, [sx, clear_y, sz], collect=bname not in PEEL_SURFACE
-                                )
                                 dug_stair_cells[clear_y] = bname
                                 if bname in STONE_Targets:
                                     bad_positions.add((sx, clear_y, sz))
@@ -3489,34 +3526,30 @@ class MineStone(Skill):
                             clear_pos = [sx, clear_y, sz]
                             blk = _get_block(ex, vc, clear_pos, dim, force=True)
                             bname = bare(blk.get("name", ""))
-                            if bname in AIR:
-                                continue
-                            # 仅对“刚刚挖过的非重力实心块”原位幽灵回滚补挖一次；
-                            # 新坠入的沙/砾石或此前为空的格被回填一律立即中止，守住坍塌安全不变量。
-                            if (
-                                bname
-                                and bname == dug_stair_cells.get(clear_y)
-                                and bname not in self._STAIR_FLUIDS and bname not in self._FALLING_BLOCKS
-                                and bname not in ("crafting_table", "bedrock")
-                                and (yield from self._prepare_stair_pickaxe(ex, state, bname, clear_pos))
-                            ):
-                                cur = state.refresh_status(ex.client, max_age_s=0).get("pos") or state.pos
-                                if not _is_under_feet(cur, clear_pos):
-                                    dug_res = yield from nav.dig_with_recovery(
-                                        ex, state, clear_pos, collect=bname not in PEEL_SURFACE
-                                    )
-                                    vc and vc.invalidate_radius(clear_pos, radius=1, dimension=dim)
-                                    state.refresh_inventory(ex.client)
-                                    remaining = want - self._collected(state, start_cobble)
-                                    if remaining <= 0:
-                                        return
-                                    if not dug_res.get("warning"):
-                                        yield from self._maybe_upgrade_pick(ex, state, remaining)
-                                    self._check_dig_tool(state, dug_res)
-                                    blk2 = _get_block(ex, vc, clear_pos, dim, force=True)
-                                    if bare(blk2.get("name", "")) in AIR:
-                                        continue
-                            raise Replan("阶梯净空发生变化，停止进入并重新观察")
+                            prev_name = dug_stair_cells.get(clear_y)
+                            if bname not in AIR:
+                                # 只允许刚挖过的非重力实心块原位回滚补挖一次。
+                                if (not bname or bname != prev_name or bname in self._STAIR_FLUIDS
+                                        or bname in self._FALLING_BLOCKS or bname in ("crafting_table", "bedrock")):
+                                    raise Replan("阶梯净空发生变化，停止进入并重新观察")
+                                dug_res = yield from self._dig_stair_block(ex, state, clear_pos, bname, vc, dim)
+                                if dug_res is None:
+                                    stair_origin, reobserve_stair = None, True
+                                    break
+                                vc and vc.invalidate_radius(clear_pos, radius=1, dimension=dim)
+                                state.refresh_inventory(ex.client)
+                                remaining = want - self._collected(state, start_cobble)
+                                if remaining <= 0:
+                                    return
+                                if not dug_res.get("warning"):
+                                    yield from self._maybe_upgrade_pick(ex, state, remaining)
+                                self._check_dig_tool(state, dug_res)
+                                if bare(_get_block(ex, vc, clear_pos, dim, force=True).get("name")) not in AIR:
+                                    raise Replan("阶梯净空发生变化，停止进入并重新观察")
+                            if category := ore_category(prev_name):
+                                memo.mark_depleted(clear_pos, dimension=dim, category=category)
+                        if reobserve_stair:
+                            continue
                         if not self._safe_stair_column(ex, sx, sy, sz, vc, dim, force=True):
                             stair_origin = None
                             continue
