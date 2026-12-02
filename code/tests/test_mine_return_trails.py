@@ -132,7 +132,7 @@ class MineReturnTrailsTests(unittest.TestCase):
 class _StairReplay(GridWorld):
     """G-1042: long hop stalls one tread up; first pulse rises mostly vertically."""
 
-    def __init__(self, *, omit_tread=False):
+    def __init__(self, *, omit_tread=False, recenter_x=2.5, retreat_x=None):
         self.treads = [(i + 0.5, 19.0 + i, 0.5) for i in range(10)]
         self.from_tread = self.treads[2]
         self.failed_hop = self.treads[7]
@@ -141,6 +141,8 @@ class _StairReplay(GridWorld):
         super().__init__(pos=self.treads[1], blocks=blocks, items={"stone_pickaxe": 1})
         self.st["dimension"] = "overworld"
         self.moves = []
+        self.recenter_x = recenter_x
+        self.retreat_x = retreat_x
         self.jumps = []
         self.stalls = {self.failed_hop: {"pos": (2.7, 21.0, 0.5)}}
         self.air_frames = []
@@ -158,11 +160,13 @@ class _StairReplay(GridWorld):
             self.st.update(self.stalls[tuple(pos)])
             raise ApiError("stalled", "recorded long hop stalled")
         if rng == 0 and tuple(pos) == self.from_tread:
-            self.st.update(pos=(2.6, 21.0, 0.5), on_ground=True)
-            return {"pos": self.st["pos"], "dist": 0.1}
+            self.st.update(pos=(self.recenter_x, 21.0, 0.5), on_ground=True)
+            return {"pos": self.st["pos"], "dist": abs(self.recenter_x - 2.5)}
         return super().move_to(*args, pos=pos, rng=rng, timeout=timeout, **kwargs)
 
-    def control(self, *, jump=False, **keys):
+    def control(self, *, jump=False, back=False, **keys):
+        if back and self.retreat_x is not None:
+            self.st.update(pos=(self.retreat_x, 21.0, 0.5), on_ground=True)
         if jump:
             self.jumps.append(tuple(self.st["pos"]))
             if len(self.jumps) == 1:
@@ -212,10 +216,26 @@ class RecentTrailStallTests(unittest.TestCase):
         self.assertEqual([s["pos"] for s in steps if s["op"] == "mine_trail_step_confirmed"],
                          [list(block_cell(t)) for t in world.treads[3:5]])
         self.assertEqual(world.moves, [world.failed_hop, world.from_tread, world.treads[-1]])
-        self.assertEqual(world.jumps, [(2.6, 21.0, 0.5), world.treads[3]])
+        self.assertEqual(world.jumps, [world.from_tread, world.treads[3]])
         self.assertEqual(tuple(world.state.pos), world.treads[-1])
         self.assertNotIn("dig", world.ex.acts)
         self.assertEqual(world.state.count("stone_pickaxe"), 1)
+
+    def test_recenter_receipt_still_close_requires_observed_retreat_before_jump(self):
+        for retreat_x in (2.44, 2.6):
+            with self.subTest(retreat_x=retreat_x):
+                world = self.replay(recenter_x=2.6, retreat_x=retreat_x)
+                world.air_frames = [{"pos": world.treads[3], "on_ground": True}]
+                steps = world.run_return(fallback=True)
+                recenter = next(i for i, step in enumerate(steps) if step["reason"] == "mine_trail_recenter")
+                self.assertTrue(steps[recenter + 1]["back"])
+                self.assertFalse(steps[recenter + 1].get("jump"))
+                if retreat_x < 2.5:
+                    self.assertEqual(world.jumps, [(retreat_x, 21.0, 0.5), world.treads[3]])
+                    self.assertEqual(tuple(world.state.pos), world.treads[-1])
+                else:
+                    self.assertEqual(world.jumps, [])
+                    self.assertEqual(steps[-1]["reason"], "return_spawn")
 
     def test_terminal_landing_sample_falls_back_without_another_press(self):
         outcomes = {
@@ -237,7 +257,7 @@ class RecentTrailStallTests(unittest.TestCase):
                     world.air_frames = [outcomes[case], target]
                 steps = world.run_return(fallback=True)
                 self.assertNotIn("mine_trail_step_confirmed", [s["op"] for s in steps])
-                self.assertEqual(world.jumps, [(2.6, 21.0, 0.5)])
+                self.assertEqual(world.jumps, [world.from_tread])
                 self.assertEqual(world.moves.count(world.failed_hop), 1)
                 self.assertEqual(steps[-1]["reason"], "return_spawn")
                 self.assertNotIn("dig", world.ex.acts)
@@ -270,7 +290,7 @@ class RecentTrailStallTests(unittest.TestCase):
         world.air_frames = [{"pos": world.treads[3], "on_ground": True}]
         world.stalls[world.treads[-1]] = {"pos": world.treads[5]}
         drive(return_to_surface_from_mine(world.ex, world.state, target_y=28, max_climb_steps=0), world.ex)
-        self.assertEqual(world.jumps, [(2.6, 21.0, 0.5), world.treads[3]])
+        self.assertEqual(world.jumps, [world.from_tread, world.treads[3]])
         self.assertEqual(world.moves, [world.failed_hop, world.from_tread, world.treads[-1]])
         self.assertFalse(has_return_mine_trail(world.state, world.treads[1]))
 

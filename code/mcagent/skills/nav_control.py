@@ -35,6 +35,7 @@ _SWIM_CLEAR = _OPEN | _WATER
 _LAVA_CLEAR = _OPEN | {"lava", "flowing_lava"}
 _WALK_CLEAR = _OPEN | PASSABLE_COVER
 _HALF_WIDTH = 0.31
+_STAIR_TAKEOFF_MARGIN = 0.48
 
 
 def available(ex: Executor) -> bool:
@@ -246,7 +247,7 @@ def _rise_direction(ex: Executor, pos: Pos, target: Cell, *, swim: bool = False,
     if abs(sx) + abs(sz) != 1:
         return None
     dx, dz, dist = _unit(pos, (tx + 0.5, ty, tz + 0.5))
-    if dist > 1.65 or (not swim and stair_face_distance(pos, start, (sx, sz)) < 0.30 - 1e-6):
+    if dist > 1.65 or (not swim and stair_face_distance(pos, start, (sx, sz)) < _HALF_WIDTH):
         return None
     if not _guard(ex, pos, dx, dz, reach if reach is not None else (2.0 if not sneak else 1.6), landing=target,
                   swim=swim, jump=True, protected_fn=protected_fn, seen=seen):
@@ -293,6 +294,29 @@ def _rise(ex: Executor, state: State, pos: Pos, target: Cell, *, reason: str, ms
     heading = _rise_direction(ex, pos, target, swim=swim, sneak=sneak, protected_fn=protected_fn, reach=reach)
     if heading is None or (can_press is not None and not can_press(pos)):
         return None
+    if not swim:
+        start = block_cell(pos)
+        x, y, z = start
+        sx, sz = direction = (target[0] - x, target[2] - z)
+        if stair_face_distance(pos, start, direction) < _STAIR_TAKEOFF_MARGIN:
+            # One sneak pulse away from the riser, allowing a verified lower tread
+            # behind us, but requiring full support under the current cell.
+            seen: dict[Cell, str] = {}
+            if (not _guard(ex, pos, -sx, -sz, 0.35, unstick=True, protected_fn=protected_fn, seen=seen)
+                    or not _full(seen[x, y - 1, z])):
+                return None
+            scope = state.world_scope()
+            card_hit("C-408", "贴近干地台阶，先沿已核验的退路潜行微退")
+            if not (yield from _pulse(ex, "stair_backoff", back=True, sneak=True,
+                                      yaw=math.atan2(-sx, -sz), ms=150, stop_on=("hurt", "death"))):
+                return False
+            st, pos = _observe(ex, state)
+            if (pos is None or state.world_scope() != scope or not st.get("on_ground") or not _dry(st)
+                    or block_cell(pos) != start or stair_face_distance(pos, start, direction) < _STAIR_TAKEOFF_MARGIN):
+                return False
+            heading = _rise_direction(ex, pos, target, sneak=sneak, protected_fn=protected_fn, reach=reach)
+            if heading is None or (can_press is not None and not can_press(pos)):
+                return False
     dx, dz = heading
     stop = {"stop_on": ("death",)} if swim else {}
     if not (yield from _pulse(ex, reason, forward=True, jump=True, yaw=math.atan2(-dx, -dz), sneak=sneak, ms=ms, **stop)):

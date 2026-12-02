@@ -38,7 +38,7 @@ from .items import (
 )
 from .mining import CARDINALS, SOLID_SUPPORT, matches_fluid, prepare_mining_pick
 from .nav import NavRouteBlocked, StepUpOverlap, _held_tool_name, move_segmented, overlaps_player_aabb, step_up_1x2
-from .nav_control import available as control_available, control_climb_stair, stair_face_distance, stair_recenter_target
+from .nav_control import available as control_available, control_climb_stair, stair_recenter_target
 from .observations import refresh_inventory as _fresh_inventory
 from .ore_ledger import pickaxe_for_ore, record_ore_observations, required_picks_for_ore
 from .recipes import (
@@ -87,7 +87,6 @@ _IRON_REENTRY_AIR = AIR - {"void_air"}
 _TRAIL_STAIR_FRESH_S = 30.0
 _TRAIL_STAIR_TAIL_RADIUS = 8.0
 _TRAIL_TAIL_SKIP_RADIUS = 2.5
-_TRAIL_STAIR_EDGE_MARGIN = 0.35
 _TRAIL_LANDING_S = 0.5
 _TRAIL_LANDING_POLL_S = 0.05
 _TABLE_ROUTE_COOLDOWN_S = 120.0
@@ -1669,8 +1668,8 @@ def _recover_trail_stall(
         def climb() -> Generator[dict, None, bool | None]:
             def can_press(pos: Sequence[float]) -> bool:
                 latest = state.st
-                return (at_cell(latest, stance) and latest["pos"] == pos
-                        and stair_face_distance(pos, stance, direction) > _TRAIL_STAIR_EDGE_MARGIN + 1e-6)
+                # The common control path checks clearance before jumping, also after recentering.
+                return at_cell(latest, stance) and latest["pos"] == pos
 
             def confirm() -> bool:
                 return _await_trail_tread(ex, state, stance, target, safe)
@@ -1683,6 +1682,8 @@ def _recover_trail_stall(
                             step = next(motion)
                         except StopIteration as done:
                             return done.value
+                        if step.get("reason") == "stair_backoff":
+                            card_hit("C-408", "原路短阶改走贴墙微退，未直接起跳")
                         if step.get("jump") and step["result"] is not None:
                             card_hit("C-185", "核验通过的原路短阶发出单次跳跃")
                         yield step
@@ -1693,10 +1694,8 @@ def _recover_trail_stall(
 
         if not at_cell(state.st, stance):
             return None
-        # Keep the previous same-cell recenter, at most once and only before any press on this edge.
-        pos = state.st["pos"]
-        near_face = stair_face_distance(pos, stance, direction) <= _TRAIL_STAIR_EDGE_MARGIN + 1e-6
-        climbed = None if near_face else (yield from climb())
+        # Recenter at most once, and only if the guarded control path made no press.
+        climbed = yield from climb()
         if climbed is None and not recentered and at_cell(state.st, stance):
             center = stair_recenter_target(ex, state.st["pos"], target)
             if center is not None and at_cell(state.st, stance):

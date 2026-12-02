@@ -141,13 +141,47 @@ class NavControlTests(unittest.TestCase):
         self.assertTrue(records[1]["jump"])
         self.assertEqual(world.blocks[(0, 65, 0)], "cobblestone")
 
+    def test_close_stair_face_backs_off_before_forward_jump(self):
+        # G-1440/seg-001, translated to a local -X stair with a lower tread behind.
+        for face, after_retreat in ((0.35, 0.51), (0.40, 0.56), (0.45, 0.50), (0.40, 0.46)):
+            with self.subTest(face=face, after_retreat=after_retreat):
+                world = ScriptedWorld(pos=(face, 56, 0.5), blocks={
+                    (0, 55, 0): "stone", (-1, 56, 0): "stone", (-2, 56, 0): "stone", (1, 54, 0): "stone",
+                })
+                world.queue("control", at((after_retreat, 56, 0.5)))
+                clears_wall = after_retreat >= 0.50
+                if clears_wall:
+                    world.queue("control", at((-0.5, 57, 0.5)), {"released": True})
+                ok, records = self.run_flow(world, nav_control.control_climb_stair, (-1, 0))
+                self.assertTrue(records[0]["back"] and records[0]["sneak"])
+                self.assertFalse(records[0].get("forward") or records[0].get("jump"))
+                self.assertAlmostEqual(records[0]["yaw"], math.pi / 2)
+                if clears_wall:
+                    self.assertTrue(ok)
+                    self.assertTrue(records[1]["forward"] and records[1]["jump"])
+                    self.assertEqual(world.st["pos"], [-0.5, 57, 0.5])
+                else:
+                    self.assertFalse(ok)
+                    self.assertEqual(len(records), 1)
+                    self.assertEqual(world.st["pos"], [after_retreat, 56, 0.5])
+
+    def test_close_stair_face_does_not_back_off_toward_unverified_ground(self):
+        for rear_floor in ("air", "lava"):
+            with self.subTest(rear_floor=rear_floor):
+                world = ScriptedWorld(pos=(0.45, 56, 0.5), blocks={
+                    (0, 55, 0): "stone", (-1, 56, 0): "stone", (-2, 56, 0): "stone", (1, 54, 0): rear_floor,
+                })
+                self.assertEqual(self.run_flow(world, nav_control.control_climb_stair, (-1, 0)), (None, []))
+
     def test_g291_off_center_landing_and_close_face_continue_up_staircase(self):
         world = ScriptedWorld(blocks=stairs() | {(5, y, 0): "stone" for y in (66, 67, 68)})
         world.queue("control", at((1.6, 65, 0.5)), {"released": True},
-                    at((2.7, 66.8, 0.5), on_ground=False), at((2.7, 66, 0.5), on_ground=True, released=True),
+                    at((1.44, 65, 0.5)),
+                    at((2.49, 66.8, 0.5), on_ground=False), at((2.49, 66, 0.5), on_ground=True, released=True),
                     at((3.4, 67, 0.5)), {"released": True})
         _, records = self.run_flow(world, _climb_out_stairs, target_y=72, max_steps=3)
-        self.assertEqual([r["op"] for r in records], ["control"] * 6)
+        self.assertEqual([r["op"] for r in records], ["control"] * 7)
+        self.assertTrue(records[2]["back"])
         self.assertTrue(all(350 <= r["ms"] <= 380 for r in records if r.get("jump")))
         self.assertEqual(world.st["pos"], [3.4, 67, 0.5])
 
