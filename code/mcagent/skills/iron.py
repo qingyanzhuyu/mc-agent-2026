@@ -168,13 +168,7 @@ def _nearby_iron_lease(state: "State", *, due_only: bool) -> FurnaceLease | None
     leases = (book.ready_leases(dimension=dim, lead_s=IRON_LEASE_PICKUP_LEAD_S)
               if due_only else book.active_leases(dimension=dim))
     for lease in leases:
-        if lease.expected_output != "iron_ingot" or math.dist(pos, lease.pos) > 48.0:
-            continue
-        if not due_only:
-            return lease
-        # The lead applies to smelting readiness, never to the deadline after a failed open.
-        mode = book.iron_window_retry_mode(lease, block_cell(pos))
-        if mode == "normal" or (mode == "in_place" and _candidate_iron_window_stance(st, lease.pos)):
+        if lease.expected_output == "iron_ingot" and math.dist(pos, lease.pos) <= 48.0:
             return lease
     return None
 
@@ -745,11 +739,9 @@ def _verified_iron_window_stance(ex: "Executor", state: "State", stance: dict, p
 
 def _approach_furnace(
     ex: "Executor", state: "State", pos: list, dimension: str, *, lease: FurnaceLease | None = None,
-    stance: dict | None = None,
 ) -> Iterator[dict]:
     """Return a reachable stance, or None for a proven route miss or an active backoff."""
-    if stance is None:
-        stance = _furnace_stance(ex, state, dimension)
+    stance = _furnace_stance(ex, state, dimension)
     origin = block_cell(stance["pos"])
     book = lease_book_for(state)
     if lease is None:
@@ -792,20 +784,10 @@ def _approach_furnace(
 
 def collect_smelt_lease(ex: "Executor", state: "State", lease: FurnaceLease) -> Iterator[dict]:
     """Move into station reach if needed and collect output/bucket for `lease`."""
-    stance = _furnace_stance(ex, state, lease.dimension)
-    origin = block_cell(stance["pos"])
-    book = lease_book_for(state)
-    mode = book.iron_window_retry_mode(lease, origin)
-    if mode == "deferred":
-        raise IronWindowDeferred(f"熔炉 {lease.pos} 从当前站位开窗暂缓")
-    if mode == "in_place":
-        # Before expiry, a different cell only permits a stationary, verified open.
-        if not _verified_iron_window_stance(ex, state, stance, lease.pos):
-            book.defer_iron_window_stance(lease, origin)
-            raise IronWindowDeferred(f"熔炉 {lease.pos} 的新站位尚未确认可安全开窗")
-    else:
-        stance = yield from _approach_furnace(ex, state, list(lease.pos), lease.dimension, lease=lease, stance=stance)
-    return (yield from collect_leased(ex, state, lease, window_origins=(origin, block_cell(stance["pos"]))))
+    if lease_book_for(state).iron_window_deferred(lease):
+        raise IronWindowDeferred(f"熔炉 {lease.pos} 开窗暂缓")
+    yield from _approach_furnace(ex, state, list(lease.pos), lease.dimension, lease=lease)
+    return (yield from collect_leased(ex, state, lease))
 
 
 def _inspect_station(
@@ -2506,9 +2488,7 @@ class SmeltIron(Skill):
                 view = yield from _inspect_station(ex, state, target, station_kind=kind)
             else:
                 with checked_smelting_station(ex, state, pos, dimension=first_lease.dimension):
-                    view = yield from view_iron_lease(
-                        ex, target, lease_book_for(state), first_lease, origins=(block_cell(state.pos),),
-                    )
+                    view = yield from view_iron_lease(ex, target, lease_book_for(state), first_lease)
                     if kind == "furnace" and bare(view.get("window")) != kind:
                         raise Replan("目标窗口未确认是普通熔炉")
             check_safety()
@@ -2665,13 +2645,16 @@ class SmeltIron(Skill):
         target = {"pos": pos}
         station_kind = getattr(self, "_station_kind", "furnace")
         scope = state.world_scope()
-        view = yield from _inspect_station(ex, state, target, station_kind=station_kind)
         dim = str((state.st or {}).get("dimension") or "overworld")
         book = lease_book_for(state)
+        existing = book.get_lease(pos, dimension=dim)
+        if existing is not None and existing.expected_output == "iron_ingot":
+            raise Replan(f"熔炉 {pos} 已有活跃铁锭租约，停止开窗和装料")
+        view = yield from _inspect_station(ex, state, target, station_kind=station_kind)
         book.clear_unleased_iron_window_backoff(pos, scope=scope)
-        if (existing := book.get_lease(pos, dimension=dim)) is not None:
+        if existing is not None:
             # A finished food batch may share the station; never replace an in-flight batch.
-            if existing.expected_output == "iron_ingot" or window_section(view, "input"):
+            if window_section(view, "input"):
                 raise Replan(f"熔炉 {pos} 已有活跃租约，停止装料")
             yield from collect_leased(ex, state, existing, view=view)
             if book.get_lease(pos, dimension=dim) is not None:

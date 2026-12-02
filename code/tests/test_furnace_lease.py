@@ -12,7 +12,7 @@ from mcagent.client import ApiError
 from mcagent.loop.policy import RulePlanner
 from mcagent.loop.reserve import ReservationBook
 from mcagent.runtime import Replan
-from mcagent.skills.furnace_lease import FurnaceLeaseBook, lease_book_for
+from mcagent.skills.furnace_lease import FurnaceLeaseBook, collect_leased, lease_book_for
 from mcagent.skills.iron import SmeltIron
 from mcagent.skills.testing import drive
 from mcagent.skills.world_memo import WorldResourceMemo, memo_for
@@ -73,13 +73,14 @@ def open_timeout():
 
 class IronWindowBackoffTests(unittest.TestCase):
     def test_open_timeout_yields_priority_and_recovers_original_batch_after_backoff(self):
-        world = FurnaceWorld([_station_view(output=3)], items={"iron_ingot": 1, "raw_iron": 3})
+        world = FurnaceWorld([_station_view(output=3)], items={"iron_ingot": 1, "raw_iron": 6, "coal": 1})
+        world.st["sneaking"] = True
         ex, state = world.session()
         book = lease_book_for(state)
         planner = RulePlanner(target_goal="iron_tools")
         reservations = ReservationBook()
         self.assertTrue(reservations.reserve(state, "smelt_iron", "raw_iron", 3))
-        world.items.pop("raw_iron")
+        world.items["raw_iron"] = 3
         memo_for(state).record_station("furnace", FURNACE)
         with patch.object(book, "_clock", return_value=100.0) as clock:
             lease = book.register_lease(FURNACE, input_item="raw_iron", count=3, ready_at=90,
@@ -96,19 +97,29 @@ class IronWindowBackoffTests(unittest.TestCase):
                     skill = planner.choose_proactive_survival(state).skill
                     with self.assertRaisesRegex(Replan, "window_timeout"):
                         drive(skill, ex, state)
+                    record = skill.last
+                    self.assertEqual(
+                        (record["op"], record["pos"], record["dimension"], record["backoff_s"], record["error_code"]),
+                        ("iron_lease_window_deferred", list(FURNACE), "overworld", retry_after, "window_timeout"),
+                    )
                     with patch.dict("mcagent.skills.base._COOLDOWN", clear=True):
                         skill.mark_failed()
                         self.assertFalse(skill.is_cooling())
                     self.assertIsNone(planner.choose_proactive_survival(state))
-                    with self.assertRaises(Replan):
+                    self.assertFalse(SmeltIron(collect_only=True).can_start(state))
+                    with self.assertRaisesRegex(Replan, "附近没有到期"):
                         drive(SmeltIron(collect_only=True), ex, state)
+                    with self.assertRaisesRegex(Replan, "租约"):
+                        drive(SmeltIron(), ex, state)
                     opens.assert_called_once()
                 self.assertIs(book.get_lease(FURNACE), lease)
                 self.assertEqual((lease.count, lease.ready_at, lease.pickup_failures), (3, 90, 0))
                 self.assertEqual(reservations.entries, transit)
                 self.assertEqual(memo_for(state).stations("furnace"), [FURNACE])
+                self.assertEqual(state.count("raw_iron"), 3)
                 self.assertEqual(world.ops(), [])
                 clock.return_value = started + 20 + retry_after - 0.1
+                self.assertEqual(book.ready_leases(lead_s=2.0), [])
                 self.assertIsNone(planner.choose_proactive_survival(state))
             clock.return_value = 320.0
             drive(planner.choose_proactive_survival(state).skill, ex, state)
@@ -147,49 +158,57 @@ class IronWindowBackoffTests(unittest.TestCase):
         self.assertEqual(state.count("iron_ingot"), 3)
         self.assertEqual([op["op"] for op in world.ops()], ["put", "put", "take"])
 
-    def test_new_stance_must_have_supported_feet_and_clear_sightline(self):
-        start, arrived, occluded, clear = (7.5, 64, 0.5), (4.5, 64, 0.5), (0.5, 64, 0.5), (2.5, 64, 2.5)
-        world = FurnaceWorld([_station_view(input_count=2, output=1)], pos=start)
+    def test_moving_to_another_reachable_stance_does_not_bypass_furnace_backoff(self):
+        world = FurnaceWorld([_station_view(input_count=2, output=1)])
         ex, state = world.session()
         book = lease_book_for(state)
         planner = RulePlanner(target_goal="iron_tools")
 
-        def set_pos(pos):
-            world.st["pos"] = list(pos)
-            state.set_status(world.status())
-
-        def arrive(*args, **kwargs):
-            set_pos(arrived)
-            return {"pos": list(arrived)}
-
         with patch.object(book, "_clock", return_value=100.0) as clock:
             lease = book.register_lease(FURNACE, input_item="raw_iron", count=3, ready_at=90)
-            with patch.object(world, "move_to", side_effect=arrive) as move, patch.object(
-                world, "window_view", side_effect=open_timeout(),
-            ) as opens, self.assertRaisesRegex(Replan, "window_timeout"):
-                drive(SmeltIron(collect_only=True), ex, state)
-            move.assert_called_once()
+            with patch.object(world, "window_view", side_effect=open_timeout()) as opens:
+                with self.assertRaisesRegex(Replan, "window_timeout"):
+                    drive(SmeltIron(collect_only=True), ex, state)
+                world.st["pos"] = [2.5, 64, 2.5]
+                state.set_status(world.status())
+                self.assertIsNone(planner.choose_proactive_survival(state))
+                with self.assertRaisesRegex(Replan, "开窗暂缓"):
+                    drive(collect_leased(ex, state, lease), ex)
+                opens.assert_called_once()
+
+            clock.return_value = 160.0
+            drive(planner.choose_proactive_survival(state).skill, ex, state)
+            self.assertEqual((state.count("iron_ingot"), lease.count), (1, 2))
+            clock.return_value = 161.0
+            with patch.object(world, "window_view", side_effect=open_timeout()) as opens:
+                with self.assertRaisesRegex(Replan, "window_timeout"):
+                    drive(collect_leased(ex, state, lease), ex)
+                opens.assert_called_once()
+            self.assertEqual(book.ready_leases(now=220.9), [])
+            self.assertEqual(book.ready_leases(now=221.0), [lease])
+
+    def test_lost_furnace_after_backoff_is_removed_without_another_open(self):
+        world = FurnaceWorld([])
+        ex, state = world.session()
+        book = lease_book_for(state)
+        memo_for(state).record_station("furnace", FURNACE)
+        planner = RulePlanner(target_goal="iron_tools")
+
+        with patch.object(book, "_clock", return_value=100.0) as clock, patch.object(
+            world, "window_view", side_effect=open_timeout(),
+        ) as opens:
+            book.register_lease(FURNACE, input_item="raw_iron", count=3, ready_at=0)
+            with self.assertRaisesRegex(Replan, "window_timeout"):
+                drive(planner.choose_proactive_survival(state).skill, ex, state)
+            del world.blocks[FURNACE]
+            clock.return_value = 160.0
+            with self.assertRaisesRegex(Replan, "已不存在"):
+                drive(planner.choose_proactive_survival(state).skill, ex, state)
             opens.assert_called_once()
             self.assertIsNone(planner.choose_proactive_survival(state))
-            set_pos(start)
-            self.assertIsNone(planner.choose_proactive_survival(state))
-
-            set_pos(occluded)
-            world.blocks.update({(1, 64, 0): "stone", (1, 65, 0): "stone"})
-            with patch.object(world, "window_view", wraps=world.window_view) as opens:
-                with self.assertRaises(Replan):
-                    drive(SmeltIron(collect_only=True), ex, state)
-                opens.assert_not_called()
-            self.assertIsNone(planner.choose_proactive_survival(state))
-
-            set_pos(clear)
-            with patch.object(world, "move_to", wraps=world.move_to) as move:
-                drive(planner.choose_proactive_survival(state).skill, ex, state)
-                move.assert_not_called()
-            self.assertEqual((state.count("iron_ingot"), lease.count), (1, 2))
-            clock.return_value = 101.0
-            set_pos(arrived)
-            self.assertIsNotNone(planner.choose_proactive_survival(state))
+        self.assertEqual(book.active_leases(), [])
+        self.assertEqual(memo_for(state).stations("furnace"), [])
+        self.assertEqual(world.ops(), [])
 
     def test_other_furnace_and_dimension_still_dispatch(self):
         world = FurnaceWorld([_station_view(output=1)])
@@ -230,6 +249,23 @@ class IronWindowBackoffTests(unittest.TestCase):
                 self.assertEqual((lease.count, lease.pickup_failures), (3, 0))
                 drive(planner.choose_proactive_survival(state).skill, ex, state)
                 self.assertEqual(state.count("iron_ingot"), 3)
+
+    def test_timeout_receipt_after_executor_preemption_does_not_start_window_backoff(self):
+        world = FurnaceWorld([_station_view(output=3)])
+        ex, state = world.session()
+        book = lease_book_for(state)
+        lease = book.register_lease(FURNACE, input_item="raw_iron", count=3, ready_at=0)
+
+        def preempt_then_timeout(*args, **kwargs):
+            ex.emergency("hurt")
+            raise open_timeout()
+
+        with patch.object(world, "window_view", side_effect=preempt_then_timeout) as opens:
+            with self.assertRaises(Replan):
+                drive(SmeltIron(collect_only=True), ex, state)
+            opens.assert_called_once()
+        self.assertEqual(book.ready_leases(), [lease])
+        self.assertEqual((lease.count, lease.pickup_failures, world.ops()), (3, 0, []))
 
     def test_window_act_timeout_does_not_replay_take_or_defer_new_observation(self):
         world = FurnaceWorld([_station_view(output=3), _station_view()])

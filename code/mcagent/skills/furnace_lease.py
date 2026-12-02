@@ -179,7 +179,7 @@ _WindowRetryMode = Literal["normal", "in_place", "deferred"]
 class _IronWindowBackoff:
     until: float
     stances: dict[Cell, float]
-    scope: _WorldScope | None  # None for an active lease; ordinary probes use the current life/dimension.
+    scope: _WorldScope
 
 
 @dataclass
@@ -198,6 +198,7 @@ class FurnaceLease:
     returns_empty_bucket: bool = False
     pickup_failures: int = 0
     food_approach_backoff: tuple[float, Point3] | None = field(default=None, repr=False, compare=False)
+    _window_retry_at: float | None = field(default=None, repr=False, compare=False)
 
 
 class FurnaceLeaseBook:
@@ -324,12 +325,17 @@ class FurnaceLeaseBook:
                     self._iron_window_backoffs.pop(key, None)
         return len(restored)
 
-    def _list_leases(self, *, dimension: str | None = None, cutoff: float | None = None) -> list[FurnaceLease]:
+    def _list_leases(
+        self, *, dimension: str | None = None, now: float | None = None, lead_s: float = 0.0,
+    ) -> list[FurnaceLease]:
         dim = _norm_dim(dimension) if dimension is not None else None
+        cutoff = now + lead_s if now is not None else math.inf
         with self._lock:
             out = [
                 lease for (ldim, _), lease in self._leases.items()
-                if (dim is None or ldim == dim) and (cutoff is None or lease.ready_at <= cutoff)
+                if (dim is None or ldim == dim) and (now is None or (
+                    lease.ready_at <= cutoff and (lease._window_retry_at is None or lease._window_retry_at <= now)
+                ))
             ]
         out.sort(key=lambda item: (item.ready_at, item.pos))
         return out
@@ -337,9 +343,9 @@ class FurnaceLeaseBook:
     def ready_leases(
         self, *, now: float | None = None, dimension: str | None = None, lead_s: float = 0.0,
     ) -> list[FurnaceLease]:
-        """Return leases due within the lead time, sorted by `(ready_at, pos)`."""
-        cutoff = (float(self._clock()) if now is None else float(now)) + lead_s
-        return self._list_leases(dimension=dimension, cutoff=cutoff)
+        """Return due leases; lead time applies to maturity, not window backoff."""
+        now = float(self._clock()) if now is None else float(now)
+        return self._list_leases(dimension=dimension, now=now, lead_s=lead_s)
 
     def active_leases(self, *, dimension: str | None = None) -> list[FurnaceLease]:
         """Return all active leases, sorted by `(ready_at, pos)`."""
@@ -389,57 +395,33 @@ class FurnaceLeaseBook:
             if lease.pickup_failures >= _IRON_LEASE_MAX_PICKUP_FAILURES:
                 self.record_iron_approach_failure(lease.pos, dimension=lease.dimension, origin=origin)
                 del self._leases[key]
-                self._iron_window_backoffs.pop(key, None)
             else:
                 lease.ready_at = max(
                     lease.ready_at, self._clock() + IRON_LEASE_PICKUP_LEAD_S + _IRON_LEASE_PICKUP_RETRY_S,
                 )
 
-    def _iron_window_retry_mode(
-        self, key: tuple[str, Cell], origin: Cell, *, scope: _WorldScope | None = None,
-    ) -> _WindowRetryMode:
+    def iron_window_deferred(self, lease: FurnaceLease) -> bool:
         with self._lock:
-            retry = self._iron_window_backoffs.get(key)
-            now = self._clock()
-            if retry is None or retry.scope != scope or retry.until <= now:
-                return "normal"
-            return "deferred" if retry.stances.get(origin, now) > now else "in_place"
+            return lease._window_retry_at is not None and self._clock() < lease._window_retry_at
 
-    def iron_window_retry_mode(self, lease: FurnaceLease, origin: Cell) -> _WindowRetryMode:
-        """During backoff, only untried stances may attempt an in-place open."""
-        return self._iron_window_retry_mode((lease.dimension, lease.pos), origin)
+    def record_iron_window_timeout(self, lease: FurnaceLease) -> float:
+        """Back off from the failure receipt; zero means the lease is no longer active."""
+        with self._lock:
+            if self._leases.get((lease.dimension, lease.pos)) is not lease:
+                return 0
+            delay = _IRON_WINDOW_RETRY_S if lease._window_retry_at is None else _IRON_WINDOW_REPEAT_RETRY_S
+            lease._window_retry_at = self._clock() + delay
+            return delay
 
     def unleased_iron_window_retry_mode(
         self, pos: Sequence[int | float], origin: Cell, *, scope: _WorldScope,
     ) -> _WindowRetryMode:
-        return self._iron_window_retry_mode((scope[0], _norm_pos(pos)), origin, scope=scope)
-
-    def _record_iron_window_backoff(
-        self, key: tuple[str, Cell], origins: tuple[Cell, ...], *, scope: _WorldScope | None = None,
-    ) -> bool:
-        now = self._clock()
-        backoffs = self._iron_window_backoffs
-        if scope is not None:
-            # Expired ordinary entries need no history; leases distinguish a repeat failure.
-            for stale in [k for k, retry in backoffs.items()
-                          if retry.scope is not None and (retry.scope != scope or retry.until <= now)]:
-                del backoffs[stale]
-        prior = backoffs.get(key)
-        first = prior is None
-        until = now + (_IRON_WINDOW_RETRY_S if scope is None and first else _IRON_WINDOW_REPEAT_RETRY_S)
-        stances = {cell: end for cell, end in prior.stances.items() if end > now} if prior else {}
-        stances.update((cell, until) for cell in origins)
-        backoffs[key] = _IronWindowBackoff(until, stances, scope)
-        return first
-
-    def record_iron_window_timeout(self, lease: FurnaceLease, origins: tuple[Cell, ...]) -> bool:
-        key = (lease.dimension, lease.pos)
         with self._lock:
-            if self._leases.get(key) is not lease:
-                return False
-            first = self._record_iron_window_backoff(key, origins)
-        card_hit("C-190", "铁炉首次开窗超时，暂缓 60 秒" if first else "铁炉再次开窗超时，暂缓 120 秒")
-        return True
+            retry = self._iron_window_backoffs.get((scope[0], _norm_pos(pos)))
+            now = self._clock()
+            if retry is None or retry.scope != scope or retry.until <= now:
+                return "normal"
+            return "deferred" if retry.stances.get(origin, now) > now else "in_place"
 
     def record_unleased_iron_window_timeout(
         self, pos: Sequence[int | float], origin: Cell, *, scope: _WorldScope,
@@ -448,21 +430,21 @@ class FurnaceLeaseBook:
         with self._lock:
             if key in self._leases:
                 return False
-            self._record_iron_window_backoff(key, (origin,), scope=scope)
+            now = self._clock()
+            backoffs = self._iron_window_backoffs
+            for stale in [k for k, retry in backoffs.items() if retry.scope != scope or retry.until <= now]:
+                del backoffs[stale]
+            prior = backoffs.get(key)
+            until = now + _IRON_WINDOW_REPEAT_RETRY_S
+            stances = {cell: end for cell, end in prior.stances.items() if end > now} if prior else {}
+            stances[origin] = until
+            backoffs[key] = _IronWindowBackoff(until, stances, scope)
             return True
-
-    def defer_iron_window_stance(self, lease: FurnaceLease, origin: Cell) -> None:
-        """Do not redispatch an occluded/unsafe stance; this is not a window failure."""
-        with self._lock:
-            key = (lease.dimension, lease.pos)
-            if self._leases.get(key) is lease and (retry := self._iron_window_backoffs.get(key)) is not None:
-                retry.stances[origin] = retry.until
 
     def clear_iron_window_backoff(self, lease: FurnaceLease) -> None:
         with self._lock:
-            key = (lease.dimension, lease.pos)
-            if self._leases.get(key) is lease:
-                self._iron_window_backoffs.pop(key, None)
+            if self._leases.get((lease.dimension, lease.pos)) is lease:
+                lease._window_retry_at = None
 
     def clear_unleased_iron_window_backoff(self, pos: Sequence[int | float], *, scope: _WorldScope) -> None:
         key = (scope[0], _norm_pos(pos))
@@ -482,7 +464,6 @@ class FurnaceLeaseBook:
             lease.pickup_failures = 0
             if batch_done and not wait_for_bucket:
                 del self._leases[key]
-                self._iron_window_backoffs.pop(key, None)
             elif lease.expected_output == "iron_ingot":
                 # If we arrived just before the last item, yield back to the planner
                 # instead of dispatching the same pickup again on the next tick.
@@ -626,14 +607,19 @@ def window_open_timeout(exc: Replan) -> ApiError | None:
 
 
 def view_iron_lease(
-    ex: Executor, target: dict, book: FurnaceLeaseBook, lease: FurnaceLease, *, origins: tuple[Cell, ...],
+    ex: Executor, target: dict, book: FurnaceLeaseBook, lease: FurnaceLease,
 ) -> Generator[dict, None, dict]:
     """Open an already checked iron station once; only a confirmed GUI timeout defers it."""
+    if book.iron_window_deferred(lease):
+        raise IronWindowDeferred(f"熔炉 {lease.pos} 开窗暂缓")
     try:
         view = ex.window_view(target, retries=0)
     except Replan as exc:
         cause = window_open_timeout(exc)
-        if cause is not None and book.record_iron_window_timeout(lease, origins):
+        if cause is not None and (delay := book.record_iron_window_timeout(lease)):
+            card_hit("C-188", "活跃铁锭租约开窗超时，按炉位与维度退避")
+            yield rec("iron_lease_window_deferred", pos=list(lease.pos), dimension=lease.dimension,
+                      backoff_s=delay, error_code=cause.code)
             raise IronWindowDeferred(str(exc)) from cause
         raise
     observed = isinstance(view.get("sections"), dict)
@@ -650,7 +636,6 @@ def view_iron_lease(
 
 def collect_leased(
     ex: Executor, state: State, lease: FurnaceLease, *, view: dict | None = None,
-    window_origins: tuple[Cell, Cell] | None = None,
     check_safety: Callable[[], None] | None = None,
 ) -> Generator[dict, None, int]:
     """Collect the witnessed output, including an early partial batch."""
@@ -660,10 +645,10 @@ def collect_leased(
         if view is None:
             if check_safety is not None:
                 check_safety()
-            if window_origins is None:
-                view = yield from window_view(ex, target)
+            if lease.expected_output == "iron_ingot":
+                view = yield from view_iron_lease(ex, target, book, lease)
             else:
-                view = yield from view_iron_lease(ex, target, book, lease, origins=window_origins)
+                view = yield from window_view(ex, target)
         if bare(view.get("window")).strip() not in SMELTING_STATIONS:
             raise Replan(f"目标窗口 {view.get('window')!r} 不是有效熔炼工作站")
         out_item = bare(lease.expected_output).strip()
