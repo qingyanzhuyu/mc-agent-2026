@@ -10,8 +10,10 @@ import time
 from collections import deque
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import closing
+from dataclasses import dataclass
 from itertools import groupby, islice
 from typing import TYPE_CHECKING, Any, Callable, Generator, Optional
+from weakref import WeakKeyDictionary
 
 from ..cardhit import card_hit
 from ..client import ApiError
@@ -28,6 +30,7 @@ from .items import (
 from .mining import SOLID_SUPPORT
 from .sightline import DIG_EYE_REACH, block_cell, can_reach_block, eye_pos, eye_to_block_dist, voxel_line_cells
 from .voxel_cache import client_get_blocks_batch, has_batch_get_blocks, voxel_cache_for
+from .world_memo import memo_for
 
 if TYPE_CHECKING:
     from ..runtime import Executor, InWallHurt, State
@@ -47,6 +50,13 @@ _SOFT_OVERHANG = frozenset({
 })
 _CARDINALS: tuple[tuple[int, int], ...] = ((1, 0), (-1, 0), (0, 1), (0, -1))
 _SWIM_YAWS: tuple[float, ...] = (0.0, math.pi / 2, math.pi, -math.pi / 2)
+_BLIND_SWIM_LEG_PULSES = 4
+_BLIND_SWIM_TURN = math.pi * (3 - math.sqrt(5))  # Golden angle: successive legs do not close a square.
+_SWIM_DETOURS = (0.0, math.pi / 4, -math.pi / 4, math.pi / 2, -math.pi / 2)
+_SHORE_RADAR_TYPES = (
+    "grass_block", "dirt", "coarse_dirt", "podzol", "mycelium", "mud",
+    "sand", "red_sand", "gravel", "stone", "sandstone", "red_sandstone", "clay",
+)
 _SHORE_OFFSETS: tuple[tuple[int, int], ...] = tuple(
     sorted(
         ((dx, dz) for dx in range(-6, 7) for dz in range(-6, 7) if (dx, dz) != (0, 0)),
@@ -58,6 +68,20 @@ _FLEE_DIRECTIONS = tuple(
 )
 _WATER_DIRECTION_PENALTY = 22.0
 FLEE_MIN_HORIZONTAL_PROGRESS = 0.35
+
+
+@dataclass(slots=True)
+class _OpenWaterSearch:
+    scope: tuple[str, int, int]
+    blind_yaw: float = 0.0
+    blind_pulses: int = 0
+    detour_idx: int = 0
+    scan_origin: tuple[float, float, float] | None = None
+    rescan_at: float = 0.0
+    shore: Cell | None = None
+
+
+_OPEN_WATER_SEARCHES: WeakKeyDictionary[State, _OpenWaterSearch] = WeakKeyDictionary()
 
 
 def _is_preemption(err: BaseException) -> bool:
@@ -332,6 +356,79 @@ def _find_dry_shore(
         if (shore := _find_shore_in_ring(ex, cache, dim, fy, columns, tried_shores)) is not None:
             return shore
     return None
+
+
+def _find_offshore_stance(
+    ex: "Executor", cache: Any, dim: str, pos: tuple[float, float, float], tried_shores: set[Cell],
+) -> Cell | None:
+    # Query likely bank supports rather than reading every voxel in a 16-block radius.
+    find_blocks = getattr(ex.client, "find_blocks", None)
+    if not callable(find_blocks):
+        return None
+    try:
+        rows = find_blocks(types=_SHORE_RADAR_TYPES, radius=16, limit=32).get("blocks") or []
+    except ApiError as err:
+        if err.code not in ("not_loaded", "not_ready", "unsupported_api", "unknown_api"):
+            raise
+        return None
+
+    fx, fy, fz = block_cell(pos)
+    candidates = []
+    for row in rows:
+        floor = _valid_vec3(row.get("pos")) if isinstance(row, dict) else None
+        if floor is None:
+            continue
+        x, y, z = block_cell(floor)
+        feet = (x, y + 1, z)
+        if (x, z) != (fx, fz) and fy - 1 <= feet[1] <= fy + 2 and feet not in tried_shores:
+            candidates.append(feet)
+    return min(
+        _standable_shores(ex, cache, dim, candidates),
+        key=lambda cell: (cell[0] + 0.5 - pos[0]) ** 2 + (cell[2] + 0.5 - pos[2]) ** 2,
+        default=None,
+    )
+
+
+def _open_water_heading(
+    ex: "Executor", state: "State", cache: Any, dim: str, pos: tuple[float, float, float] | None,
+    hostile_pos: tuple[float, float, float] | None, tried_shores: set[Cell],
+) -> tuple[float, _OpenWaterSearch, bool]:
+    scope = state.world_scope()
+    search = _OPEN_WATER_SEARCHES.get(state)
+    if search is None or search.scope != scope:
+        search = _OPEN_WATER_SEARCHES[state] = _OpenWaterSearch(scope)
+
+    if pos is not None:
+        origin = search.scan_origin
+        if (origin is None or time.monotonic() >= search.rescan_at
+                or math.hypot(pos[0] - origin[0], pos[2] - origin[2]) >= 4):
+            search.shore = _find_offshore_stance(ex, cache, dim, pos, tried_shores)
+            search.scan_origin, search.rescan_at = pos, time.monotonic() + 5
+
+        shore = search.shore if search.shore not in tried_shores else None
+        spawn = memo_for(state).get_spawn(dimension=dim) if shore is None else None
+        target = shore if shore is not None else spawn
+        if target is not None:
+            dx, dz = target[0] + 0.5 - pos[0], target[2] + 0.5 - pos[2]
+            if math.hypot(dx, dz) >= 1.0:
+                card_hit("C-388", "开阔水体朝已核验的雷达干岸游" if shore is not None else "开阔水体朝已知出生点游")
+                if search.detour_idx:
+                    card_hit("C-388", "直游未向目标推进，改侧向绕游")
+                return math.atan2(-dx, -dz) + _SWIM_DETOURS[search.detour_idx], search, True
+
+    if search.blind_pulses >= _BLIND_SWIM_LEG_PULSES:
+        search.blind_yaw = math.remainder(search.blind_yaw + _BLIND_SWIM_TURN, math.tau)
+        search.blind_pulses = 0
+        card_hit("C-388", "没有陆地线索，跨派发短程试游后换向")
+    # Count before yielding so aborting this generator cannot restart the leg.
+    search.blind_pulses += 1
+    search.detour_idx = 0
+    yaw = search.blind_yaw
+    if pos is not None and hostile_pos is not None:
+        dx, dz = pos[0] - hostile_pos[0], pos[2] - hostile_pos[2]
+        if 1e-4 < math.hypot(dx, dz) <= 16.0:
+            yaw = math.atan2(-dx, -dz) + math.remainder(yaw, math.pi)
+    return yaw, search, False
 
 
 def _find_step_cell(ex: "Executor", st: dict, cache: Any, dim: str, tried_places: set[Cell]) -> Optional[Cell]:
@@ -653,7 +750,7 @@ def escape_water_to_shore(ex: "Executor", state: "State", *, max_steps: int = 10
 
     cache = voxel_cache_for(state)
     tried_shores, tried_digs, tried_places = set(), set(), set()
-    swim_idx, control_unsupported, shore_fails = 0, False, 0
+    control_unsupported, shore_fails = False, 0
     placed_shore: Optional[Cell] = None
     failed_shore: Optional[Cell] = None
     steps_left = max(0, int(max_steps))
@@ -679,7 +776,10 @@ def escape_water_to_shore(ex: "Executor", state: "State", *, max_steps: int = 10
                 return False
             if st.get("in_water") or st.get("submerged"):
                 return None
-        return nav_control.on_dry_ground(ex, st)
+        landed = nav_control.on_dry_ground(ex, st)
+        if landed:
+            _OPEN_WATER_SEARCHES.pop(state, None)
+        return landed
 
     def under_solid_roof() -> bool:
         pos = _valid_vec3(st.get("pos"))
@@ -803,6 +903,7 @@ def escape_water_to_shore(ex: "Executor", state: "State", *, max_steps: int = 10
                     climbed = yield from nav_control.control_shore_climb(ex, state, shore)
                     st = state.snapshot()
                     if climbed and active():
+                        _OPEN_WATER_SEARCHES.pop(state, None)
                         return True
                     landing = check_landing()
                     if landing is not None:
@@ -861,20 +962,21 @@ def escape_water_to_shore(ex: "Executor", state: "State", *, max_steps: int = 10
                     if surfaced or not active() or not (st.get("in_water") or st.get("submerged")):
                         continue
                     p_cur = _valid_vec3(st.get("pos"))
-                hp = _valid_vec3(nh_cur.get("pos")) if nh_cur else None
-                yaw = _SWIM_YAWS[swim_idx % len(_SWIM_YAWS)]
-                if p_cur is not None and hp is not None:
-                    ux, uz = p_cur[0] - hp[0], p_cur[2] - hp[2]
-                    if 1e-4 < math.hypot(ux, uz) <= 16.0:
-                        yaw += math.atan2(-ux, -uz)
+                hostile_pos = _valid_vec3(nh_cur.get("pos")) if nh_cur else None
+                yaw, search, guided = _open_water_heading(ex, state, cache, dim, p_cur, hostile_pos, tried_shores)
                 ok, err_code = yield from _control_step(ex, forward=True, jump=True, yaw=yaw, ms=600)
                 st = _refresh_status(ex, state)
-                after_pos = _valid_vec3(st.get("pos"))
-                moved_xz = math.hypot(after_pos[0] - p_cur[0], after_pos[2] - p_cur[2]) if (p_cur and after_pos) else 0.0
                 if not ok and err_code == "unsupported_api":
                     control_unsupported = True
-                elif not ok or moved_xz < 0.4:
-                    swim_idx += 1
+                else:
+                    after = _valid_vec3(st.get("pos"))
+                    advance = (-(after[0] - p_cur[0]) * math.sin(yaw) - (after[2] - p_cur[2]) * math.cos(yaw)
+                               if after is not None and p_cur is not None else 0.0)
+                    progressed = ok and advance >= 0.4
+                    if guided:
+                        search.detour_idx = 0 if progressed else (search.detour_idx + 1) % len(_SWIM_DETOURS)
+                    elif not progressed:
+                        search.blind_pulses = _BLIND_SWIM_LEG_PULSES
                 continue
         st = _refresh_status(ex, state)
 

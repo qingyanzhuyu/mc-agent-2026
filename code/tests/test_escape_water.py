@@ -15,6 +15,7 @@ from mcagent.runtime import Replan
 from mcagent.skills.escape import escape_hazard_step, escape_water_to_shore
 from mcagent.skills.testing import CountingExecutor, GridWorld, drive
 from mcagent.skills.voxel_cache import reset_all_voxel_caches
+from mcagent.skills.world_memo import memo_for
 
 
 class EscapeWorld(GridWorld):
@@ -122,6 +123,12 @@ def _drive_result(flow, ex: CountingExecutor) -> tuple[bool, list[Optional[dict]
 
     steps = drive(_wrapper(), ex)
     return bool(box.get("ret")), steps
+
+
+def _swim_one_block(world: EscapeWorld, req: dict) -> None:
+    x, y, z = world.st["pos"]
+    yaw = req["yaw"]
+    world.st["pos"] = [x - math.sin(yaw), y, z - math.cos(yaw)]
 
 
 def _basin_blocks(fx: int = 0, fy: int = 64, fz: int = 0, *, depth: int = 1, radius: int = 1) -> dict:
@@ -619,6 +626,64 @@ class TestEscapeWater(unittest.TestCase):
         # 验证朝向有轮换
         yaws = [req["yaw"] for req in world.control_requests]
         self.assertEqual(len(set(yaws)), 3)
+
+    def test_open_water_changes_heading_across_escape_dispatches_even_with_progress(self) -> None:
+        world = EscapeWorld(in_water=True)
+        world.on_control = lambda req: _swim_one_block(world, req)
+        ex, state = world.session()
+        start = world.st["pos"]
+
+        for _ in range(8):
+            ok, _ = _drive_result(escape_water_to_shore(ex, state, max_steps=1), ex)
+            self.assertFalse(ok)
+            self.assertLess(math.dist(start, world.st["pos"]), 5.0)
+
+        self.assertGreater(len({req["yaw"] for req in world.control_requests}), 1)
+
+    def test_open_water_swims_south_toward_known_spawn_across_dispatches(self) -> None:
+        world = EscapeWorld(in_water=True)
+        world.on_control = lambda req: _swim_one_block(world, req)
+        ex, state = world.session()
+        memo_for(state).set_spawn([0, 70, 32])
+
+        for _ in range(4):
+            before = world.st["pos"][2]
+            ok, _ = _drive_result(escape_water_to_shore(ex, state, max_steps=1), ex)
+            self.assertFalse(ok)
+            self.assertGreater(world.st["pos"][2], before + 0.9)
+        self.assertEqual(world.move_requests, [])
+
+    def test_open_water_detours_when_current_carries_bot_away_from_spawn(self) -> None:
+        world = EscapeWorld(in_water=True)
+        ex, state = world.session()
+        memo_for(state).set_spawn([0, 70, 32])
+        world.on_control = lambda _: world.st.update(pos=[0.5, 64.0, -0.5])
+        _drive_result(escape_water_to_shore(ex, state, max_steps=1), ex)
+
+        world.on_control = lambda req: _swim_one_block(world, req)
+        _drive_result(escape_water_to_shore(ex, state, max_steps=1), ex)
+
+        self.assertGreater(abs(world.st["pos"][0] - 0.5), 0.5)
+        self.assertGreater(world.st["pos"][2], 0)
+
+    def test_open_water_uses_radar_dry_shore_not_nearer_submerged_sand(self) -> None:
+        blocks = {(0, 63, -8): "sand", (0, 64, -8): "water", (0, 63, 12): "sand"}
+        world = EscapeWorld(blocks=blocks, in_water=True)
+        world.find_blocks_reply = {"blocks": [
+            {"name": "sand", "pos": [0, 63, -8]},
+            {"name": "sand", "pos": [0, 63, 12]},
+        ]}
+        world.on_control = lambda req: _swim_one_block(world, req)
+        world.on_move = lambda _: world.st.update(in_water=False)
+        ex, state = world.session()
+        memo_for(state).set_spawn([0, 70, -32])
+
+        ok, _ = _drive_result(escape_water_to_shore(ex, state), ex)
+
+        self.assertTrue(ok)
+        self.assertGreaterEqual(world.st["pos"][2], 12)
+        self.assertTrue(world.control_requests)
+        self.assertEqual([req["pos"] for req in world.move_requests], [[0.5, 64.0, 12.5]])
 
     def test_critical_never_fake_complete_while_still_in_water(self) -> None:
         # 即使 move_to 到达目标格但服务端仍回报 in_water=True，也绝对不能返回 True
