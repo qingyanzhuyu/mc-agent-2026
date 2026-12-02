@@ -1,10 +1,12 @@
-"""Regression coverage for discovery gates and nearby landmark objective ordering."""
+"""Regression coverage for landmark objective gating, ordering, and navigation cooldowns."""
+from math import dist
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
+from mcagent.client import ApiError
 from mcagent.loop import CampaignPlanner, LoopConfig, MainLoop
 from mcagent.loop.goals import GOAL_MAP, GoalSpec, goal_landmarks_satisfied, rank_actionable_goals
 from mcagent.loop.policy import RulePlanner
@@ -12,6 +14,9 @@ from mcagent.planner.objective import collect_objective_candidates
 from mcagent.runtime import EnvBlocked, Executor, Replan, State
 from mcagent.skills import make
 from mcagent.skills import landmark_nav
+from mcagent.skills.landmark_nav import walk_to_landmark_anchor
+from mcagent.skills.survey import DiscoverStructure
+from mcagent.skills.t4_quick_exploits import DecoratedPotSherds
 from mcagent.skills.testing import GridWorld, drive
 from mcagent.skills.world_memo import memo_for
 
@@ -315,3 +320,103 @@ class LandmarkTravelSafetyTests(unittest.TestCase):
         state.set_status(world.status())
         planner.refresh_environment_blocks(state)
         self.assertIsNone(planner.environment_block(skill.attempted_scope))
+
+
+class _TrialWorld(GridWorld):
+    def find_blocks(self, *, types, radius, limit, **kwargs):
+        return {"blocks": [
+            {"name": name, "pos": list(cell)} for cell, name in self.blocks.items()
+            if (types is None or name in types)
+            and dist(self.st["pos"], [part + 0.5 for part in cell]) <= radius
+        ][:limit]}
+
+
+class TrialLandmarkCooldownTests(unittest.TestCase):
+    cell = (-12808, -3, 25705)
+
+    def _session(self, *, pos=(-12810.5, 75.0, 25705.5), blocks=None):
+        world = _TrialWorld(pos=pos, blocks=blocks, items={"iron_pickaxe": 1})
+        ex, state = world.session()
+        memo = memo_for(state)
+        memo.record_landmark("trial_chambers", self.cell)
+        return world, ex, state, memo
+
+    def _assert_parked(self, error):
+        self.assertEqual(error.missing_predicate, "reachable_landmark:trial_chambers")
+        self.assertEqual(error.wake_on, "chunk_moved")
+
+    def test_deep_final_stall_cools_the_landmark_anchor(self):
+        world, ex, state, memo = self._session()
+        with patch.object(world, "move_to", side_effect=ApiError("stalled", "stalled_early")) as move:
+            with self.assertRaises(EnvBlocked) as caught:
+                drive(walk_to_landmark_anchor(ex, state, state.st, self.cell, label="trial_chambers"), ex)
+        self._assert_parked(caught.exception)
+        self.assertTrue(memo.is_blocked(self.cell, category="landmark", error_code="route_blocked"))
+        self.assertFalse(memo.is_blocked(self.cell, dimension="the_nether", category="landmark"))
+        move.assert_called_once()
+
+    def test_deep_final_stall_after_a_surface_hop(self):
+        blocks = {(x, 74, z): "stone" for x in range(-12858, -12807) for z in range(25704, 25707)}
+        world, ex, state, memo = self._session(pos=(-12857.5, 75.0, 25705.5), blocks=blocks)
+        advance = world.move_to
+
+        def move(*args, **kwargs):
+            if kwargs["pos"][1] < 75:
+                raise ApiError("stalled", "stalled_early")
+            return advance(*args, **kwargs)
+
+        with patch.object(world, "move_to", side_effect=move) as action:
+            with self.assertRaises(EnvBlocked) as caught:
+                drive(walk_to_landmark_anchor(ex, state, state.st, self.cell, label="trial_chambers"), ex)
+        self._assert_parked(caught.exception)
+        self.assertTrue(memo.is_blocked(self.cell, category="landmark"))
+        self.assertEqual([call.kwargs["pos"][1] for call in action.call_args_list], [75.0, -3.0])
+
+    def test_shallow_stall_and_unloaded_target_are_not_landmark_route_evidence(self):
+        for height, error in (
+            (8, ApiError("stalled", "stalled_early")),
+            (75, ApiError("path_not_found", extra={"target_unloaded": True})),
+        ):
+            with self.subTest(height=height, error=error.code):
+                world, ex, state, memo = self._session(pos=(-12810.5, height, 25705.5))
+                with patch.object(world, "move_to", side_effect=error):
+                    with self.assertRaises(Replan) as caught:
+                        drive(walk_to_landmark_anchor(ex, state, state.st, self.cell, label="trial_chambers"), ex)
+                self.assertNotIsInstance(caught.exception, EnvBlocked)
+                self.assertFalse(memo.is_blocked(self.cell, category="landmark"))
+
+    def test_discovery_and_pots_share_the_cooldown_in_both_directions(self):
+        for first, second in (
+            (DiscoverStructure(structure="trial_chambers"), DecoratedPotSherds()),
+            (DecoratedPotSherds(), DiscoverStructure(structure="trial_chambers")),
+        ):
+            with self.subTest(first=first.name):
+                # Discovery stands above the spawner; a fresh scan can return the original fingerprint again.
+                world, ex, state, memo = self._session(pos=(-12810.5, 35.0, 25705.5),
+                                                       blocks={self.cell: "trial_spawner"})
+                with patch.object(world, "move_to", side_effect=ApiError("stalled", "stalled_early")) as move:
+                    with self.assertRaises(EnvBlocked) as caught:
+                        drive(first, ex, state)
+                    self._assert_parked(caught.exception)
+                    self.assertTrue(memo.is_blocked(self.cell, category="landmark", error_code="route_blocked"))
+                    self.assertEqual(move.call_args.kwargs["pos"][1], -2 if first.name == "discover_structure" else -3)
+                    with self.assertRaises(EnvBlocked) as caught:
+                        drive(second, ex, state)
+                    self.assertEqual(caught.exception.wake_on, "chunk_moved")
+                    move.assert_called_once()
+                    self.assertEqual(ex.acts, ["move_to"])
+
+    def test_each_skill_tries_an_alternate_uncooled_anchor_before_parking(self):
+        other = (-12799, -3, 25705)
+        for skill in (DecoratedPotSherds(), DiscoverStructure(structure="trial_chambers")):
+            with self.subTest(skill=skill.name):
+                world, ex, state, memo = self._session()
+                memo.record_landmark("trial_chambers", (-12806, 74, 25705))
+                memo.mark_unreachable((-12806, 74, 25705), category="landmark", error_code="route_blocked")
+                memo.record_landmark("trial_chambers", other)
+                with patch.object(world, "move_to", side_effect=ApiError("path_not_found")) as move:
+                    with self.assertRaises(EnvBlocked) as caught:
+                        drive(skill, ex, state)
+                self._assert_parked(caught.exception)
+                self.assertEqual([call.kwargs["pos"][0] for call in move.call_args_list], [-12807.5, -12798.5])
+                self.assertTrue(memo.is_blocked(other, category="landmark", error_code="route_blocked"))

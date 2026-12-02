@@ -11,7 +11,7 @@ from ..runtime import EnvBlocked, Replan
 from .base import Param, Skill, failure, rec
 from .field import scan_blocks
 from .items import AIR, PASSABLE_COVER, bare, is_clear_space, is_safe_solid_floor
-from .landmark_nav import walk_to_landmark_anchor
+from .landmark_nav import LandmarkRouteBlocked, available_landmark_anchors, walk_to_landmark_anchor
 from .observations import observe_block
 from .registry import register
 from .scout_recovery import scout_trapped
@@ -701,14 +701,26 @@ class DiscoverStructure(Skill):
             candidates = self._collect_targets(ex, state, structure, cur_dim, radius)
         if not candidates: raise EnvBlocked(f"周边扇区未发现 {structure} 结构指纹", missing_predicate=f"structure:{structure}", searched_volume=f"4 扇区半径 {radius} 格", wake_on="chunk_moved")
         st = state.refresh_status(ex.client, max_age_s=0)
-        target_cell = min(candidates, key=lambda cell: eye_to_block_dist(st, cell))
-        if eye_to_block_dist(st, target_cell) > 3.5:
-            approach = block_cell(_pick_approach_dest(ex, state, target_cell, cur_dim))
-            yield from walk_to_landmark_anchor(ex, state, st, approach, label=structure, rng=2)
-        st2 = state.st
-        memo.record_biome(st2.get("biome", ""), pos=st2.get("pos"), dimension=cur_dim, observed_at=state.status_at)
-        memo.record_landmark(structure, target_cell, dimension=cur_dim, meta={"visited": True})
-        self._done = True
+        available = available_landmark_anchors(memo, candidates, dimension=cur_dim)
+        tried_blocked_route = False
+        for target_cell in sorted(available, key=lambda cell: eye_to_block_dist(st, cell)):
+            if tried_blocked_route:
+                card_hit("C-414", f"结构探索改试 {structure} 备选锚点")
+            if eye_to_block_dist(st, target_cell) > 3.5:
+                approach = block_cell(_pick_approach_dest(ex, state, target_cell, cur_dim))
+                try:
+                    yield from walk_to_landmark_anchor(ex, state, st, target_cell, label=structure, rng=2,
+                                                       approach=approach)
+                except LandmarkRouteBlocked:
+                    st = state.st
+                    tried_blocked_route = True
+                    continue
+            st2 = state.st
+            memo.record_biome(st2.get("biome", ""), pos=st2.get("pos"), dimension=cur_dim, observed_at=state.status_at)
+            memo.record_landmark(structure, target_cell, dimension=cur_dim, meta={"visited": True})
+            self._done = True
+            return
+        raise LandmarkRouteBlocked(structure)
 
     def verify_done(self, state, before_counts=None) -> str:
         structure, memo = self.args["structure"], memo_for(state)
