@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import re
 import socket
 import struct
 import subprocess
@@ -19,6 +20,25 @@ from typing import Iterable
 
 RCON_AUTH = 3
 RCON_EXEC = 2
+WOOL_SCENE = "day1_wool_bed"
+NO_WOOL_SCENE = "day1_wool_bed_no_sheep"
+WOOL_SCENES = (WOOL_SCENE, NO_WOOL_SCENE)
+WOOL_DAYTIME = 8000
+WOOL_FLOCK = ((7, 0), (8, 4), (10, -3))
+WOOL_KIT = {
+    "stone_sword": 1, "stone_pickaxe": 1, "oak_log": 8, "oak_planks": 12,
+    "stick": 4, "cobblestone": 3, "cooked_beef": 8,
+}
+WOOL_PREREQS = ("minecraft:story/root", "minecraft:story/mine_stone", "minecraft:story/upgrade_tools")
+WOOL_RULES = {
+    "advance_weather": "false", "spawn_mobs": "false", "spawn_patrols": "false",
+    "spawn_wandering_traders": "false", "spawn_phantoms": "false",
+    "keep_inventory": "false", "block_drops": "true", "mob_drops": "true",
+    "limited_crafting": "false", "players_sleeping_percentage": "100",
+}
+LOOPBACK = ("127.0.0.1", "::1")
+OVERWORLD = "execute in minecraft:overworld"
+_WHITE_ADULT = "Age:0,Color:0b,Sheared:0b"
 
 
 class RconError(RuntimeError):
@@ -86,7 +106,128 @@ class RconClient:
         return out
 
 
-def build_scene_commands(scene: str, player: str, cx: int = 0, cy: int = 70, cz: int = 0) -> list[str]:
+def wool_start_pos(origin: tuple[int, int, int]) -> tuple[float, int, float]:
+    x, y, z = origin
+    if not -59 <= y <= 312:
+        raise ValueError("首夜夹具 origin 的 Y 必须在 -59..312")
+    return x + 0.5, y, z + 0.5
+
+
+def require_wool_player(player: str) -> None:
+    if not re.fullmatch(r"[A-Za-z0-9_]{2,16}", player):
+        raise ValueError("首夜夹具需要明确的 Minecraft 玩家名，不允许选择器")
+
+
+def _wool_scene_commands(scene, player, origin, base_reset, *, stage):
+    require_wool_player(player)
+    x, y, z = wool_start_pos(origin)
+    cx, _, cz = origin
+
+    def fill(x1, y1, z1, x2, y2, z2, block):
+        return (f"{OVERWORLD} run fill {cx+x1} {y+y1} {cz+z1} "
+                f"{cx+x2} {y+y2} {cz+z2} minecraft:{block}")
+
+    cmds = [
+        "gamerule minecraft:advance_time false",
+        *(f"gamerule minecraft:{name} {value}" for name, value in WOOL_RULES.items()),
+        f"{OVERWORLD} run weather clear",
+        f"gamemode spectator {player}",
+        fill(-20, -5, -20, 20, -2, 20, "stone"),
+        fill(-20, -1, -20, 20, -1, 20, "grass_block"),
+        fill(-20, 0, -20, 20, 7, 20, "air"),
+        fill(-20, 0, -20, -20, 1, 20, "bedrock"),
+        fill(20, 0, -20, 20, 1, 20, "bedrock"),
+        fill(-19, 0, -20, 19, 1, -20, "bedrock"),
+        fill(-19, 0, 20, 19, 1, 20, "bedrock"),
+        fill(-9, 0, -2, -8, 1, 2, "iron_ore"),
+        fill(-9, 0, 4, -8, 1, 7, "coal_ore"),
+        f"{OVERWORLD} run setblock {cx-4} {y} {cz+4} minecraft:crafting_table",
+        f"{OVERWORLD} run setblock {cx-5} {y} {cz+4} minecraft:furnace",
+        f"{OVERWORLD} positioned {x} {y} {z} run kill @e[type=!player,distance=..64]",
+        f"{OVERWORLD} positioned {x} {y} {z} run kill @e[type=item,distance=..64]",
+        f"{OVERWORLD} run tp {player} {x} {y} {z} -90 0",
+        f"{OVERWORLD} run spawnpoint {player} {cx} {y} {cz}",
+        *base_reset,
+        f"xp set {player} 0 points",
+        f"advancement revoke {player} everything",
+        f"effect give {player} minecraft:instant_health 1 10 true",
+        f"effect give {player} minecraft:saturation 1 10 true",
+        *(f"give {player} minecraft:{item} {count}" for item, count in WOOL_KIT.items()),
+        *(f"advancement grant {player} only {adv}" for adv in WOOL_PREREQS),
+    ]
+    if scene == WOOL_SCENE:
+        nbt = _WHITE_ADULT + (",NoAI:1b" if stage else "")
+        cmds.extend(f"{OVERWORLD} run summon minecraft:sheep {x+dx} {y} {z+dz} {{{nbt}}}"
+                    for dx, dz in WOOL_FLOCK)
+    cmds.append(f"{OVERWORLD} run time set {WOOL_DAYTIME}")
+    if not stage:
+        cmds.append("gamerule minecraft:advance_time true")
+    return cmds
+
+
+def wool_time(command, kind):
+    reply = command(f"{OVERWORLD} run time query {kind}").strip()
+    match = re.fullmatch(r"The time is (\d+)", reply)
+    if not match:
+        raise RconError(f"首夜夹具 time query {kind}: {reply!r}")
+    return int(match[1])
+
+
+def verify_wool_exclusive(command, player):
+    reply = command(f"execute unless entity @a[name=!{player}] if entity @a[name={player}]").strip()
+    if reply != "Test passed, count: 1":
+        raise RconError(f"首夜夹具需要唯一在线角色 {player}：{reply!r}")
+
+
+def verify_wool_archive(command, scene, player, origin):
+    """Read-only staging checks; the bridge does not expose sheep age, color or shearing."""
+    verify_wool_exclusive(command, player)
+    if wool_time(command, "daytime") != WOOL_DAYTIME or wool_time(command, "day") != 0:
+        raise RconError("首夜归档须冻结在第 0 日 8000 tick")
+    for name, value in {**WOOL_RULES, "advance_time": "false"}.items():
+        reply = command(f"gamerule minecraft:{name}").strip()
+        if not reply.endswith(f" is currently set to: {value}"):
+            raise RconError(f"首夜夹具规则不符 {name}={value}：{reply!r}")
+
+    cx, y, cz = origin
+    x, _, z = wool_start_pos(origin)
+    at_start = f"{OVERWORLD} positioned {x} {y} {z}"
+    checks = [
+        "unless entity @e[type=!player,type=!sheep,distance=..64]",
+        f"if block {cx} {y-1} {cz} minecraft:grass_block",
+        f"if block {cx} {y} {cz} minecraft:air",
+        f"if block {cx} {y+1} {cz} minecraft:air",
+        f"if block {cx-8} {y} {cz} minecraft:iron_ore",
+        f"if block {cx-4} {y} {cz+4} minecraft:crafting_table",
+        f"if block {cx-5} {y} {cz+4} minecraft:furnace",
+    ]
+    if scene == NO_WOOL_SCENE:
+        checks.append("unless entity @e[type=sheep]")
+    for condition in checks:
+        reply = command(f"{at_start} {condition} run time query daytime").strip()
+        if reply != f"The time is {WOOL_DAYTIME}":
+            raise RconError(f"首夜夹具不符 {condition}：{reply!r}")
+    if scene == WOOL_SCENE:
+        for condition in ("if entity @e[type=sheep]",
+                          f"if entity @e[type=sheep,nbt={{{_WHITE_ADULT},NoAI:1b}},distance=6..12]"):
+            reply = command(f"{at_start} {condition}").strip()
+            if reply != f"Test passed, count: {len(WOOL_FLOCK)}":
+                raise RconError(f"首夜夹具羊群不符：{reply!r}")
+
+
+def release_wool_archive(command, scene):
+    if scene == WOOL_SCENE:
+        command(f"{OVERWORLD} as @e[type=sheep] run data merge entity @s {{NoAI:0b}}")
+        reply = command(f"{OVERWORLD} if entity @e[type=sheep,nbt={{NoAI:1b}}]").strip()
+        if reply != "Test failed":
+            raise RconError(f"未解除羊群暂存：{reply!r}")
+    reply = command("gamerule minecraft:advance_time true").strip()
+    if not reply.endswith(" is now set to: true"):
+        raise RconError(f"未启动首夜时钟：{reply!r}")
+
+
+def build_scene_commands(scene: str, player: str, cx: int = 0, cy: int = 70, cz: int = 0, *,
+                         stage: bool = False) -> list[str]:
     """生成指定测试场景的 RCON 指令序列（纯函数，便于离线测试审查）。"""
     base_reset = [
         f"clear {player}",
@@ -94,6 +235,8 @@ def build_scene_commands(scene: str, player: str, cx: int = 0, cy: int = 70, cz:
         f"xp set {player} 0 levels",
         f"gamemode survival {player}",
     ]
+    if scene in WOOL_SCENES:
+        return _wool_scene_commands(scene, player, (cx, cy, cz), base_reset, stage=stage)
     if scene == "empty_day":
         return [
             *base_reset,
@@ -179,9 +322,11 @@ def main(argv: list[str] | None = None) -> int:
     g.add_argument("--keep-inventory", choices=("true", "false"), required=True)
 
     s = sub.add_parser("scene", help="一键布置测试场景")
-    s.add_argument("name", choices=("empty_day", "night_combat", "low_hp_hunger", "stone_tier"))
+    s.add_argument("name", choices=("empty_day", "night_combat", "low_hp_hunger", "stone_tier", *WOOL_SCENES))
     s.add_argument("--player", required=True)
     s.add_argument("--origin", default="0,70,0", help="x,y,z 整数坐标")
+    s.add_argument("--exclusive", action="store_true", help="确认独占队内靶场；配对夹具会覆写地形和世界规则")
+    s.add_argument("--stage", action="store_true", help="首夜夹具归档专用：暂存羊群和 8000 tick 时钟")
 
     v = sub.add_parser("carve-void", help="在指定中心四周清出到底的虚空边界带")
     v.add_argument("--center", default="0,0", help="cx,cz")
@@ -194,6 +339,12 @@ def main(argv: list[str] | None = None) -> int:
     r.add_argument("--restore-hook", default="", help="可选：停服恢复世界快照的本地 shell 脚本路径")
 
     args = p.parse_args(sys.argv[1:] if argv is None else argv)
+
+    wool_scene = args.cmd == "scene" and args.name in WOOL_SCENES  # card_hit: 无（仅靶场工具，无挂机 bot 改动）
+    if args.cmd == "scene" and args.stage and not wool_scene:
+        p.error("--stage 只适用于首夜夹具")
+    if wool_scene and not args.dry and (not args.exclusive or args.host not in LOOPBACK):
+        p.error("首夜夹具只允许在独占队内靶场布置，须传 --exclusive 并使用数字回环 RCON")
 
     if args.cmd == "reset-episode" and args.restore_hook:
         snap_id = time.strftime("snap-%Y%m%d-%H%M%S")
@@ -208,8 +359,11 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "gamerule":
         cmds = [f"gamerule keepInventory {args.keep_inventory}"]
     elif args.cmd == "scene":
-        cx, cy, cz = (int(x) for x in args.origin.split(","))
-        cmds = build_scene_commands(args.name, args.player, cx, cy, cz)
+        try:
+            cx, cy, cz = (int(x) for x in args.origin.split(","))
+            cmds = build_scene_commands(args.name, args.player, cx, cy, cz, stage=args.stage)
+        except ValueError as err:
+            p.error(str(err))
     elif args.cmd == "carve-void":
         cx, cz = (int(x) for x in args.center.split(","))
         cmds = build_void_perimeter_commands(cx, cz, args.radius, args.ring_width)
@@ -222,9 +376,10 @@ def main(argv: list[str] | None = None) -> int:
         ]
 
     if args.dry:
-        for c in cmds[:20]:
+        preview = cmds if wool_scene else cmds[:20]
+        for c in preview:
             print(f"[dry-rcon] /{c}")
-        if len(cmds) > 20:
+        if len(preview) < len(cmds):
             print(f"... 共 {len(cmds)} 条分片指令")
         return 0
 
@@ -233,7 +388,11 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     with RconClient(args.host, args.port, args.password) as rcon:
+        if wool_scene:
+            verify_wool_exclusive(rcon.command, args.player)
         _exec_batch(rcon, cmds, dry=False)
+        if wool_scene and args.stage:
+            verify_wool_archive(rcon.command, args.name, args.player, (cx, cy, cz))
     return 0
 
 
