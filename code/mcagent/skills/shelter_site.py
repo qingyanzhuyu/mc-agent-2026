@@ -12,6 +12,7 @@ from functools import partial
 from time import monotonic
 from typing import Any, Optional
 
+from ..cardhit import card_hit
 from ..client import ApiError
 from ..runtime import EnvBlocked, Executor, Replan, State
 from .camp_plan import is_protected_cell
@@ -61,6 +62,9 @@ _MAX_CANDIDATES = 25
 _SCAN_SECONDS = 15.0
 # The selected plan is handed to construction, so no separate recheck budget is needed.
 _MAX_SELECTION_READS = 499
+_MAX_COLD_UNLOADED_CHUNKS = 3
+_INCOMPLETE_SCAN_UNLOADED_READS = 6
+_CHUNKS_LOADING = "避难所选址期间周围区块尚未加载完成 (not_loaded)"
 MAX_PAD_CELLS = 10
 MAX_TRIM_CELLS = 10
 MAX_TOTAL_EDITS = 14
@@ -290,6 +294,9 @@ def select_shelter_site(
     anchor = block_cell(spawn) if spawn is not None else cur
     voxels = voxel_cache_for(state)
     remaining_reads = _MAX_SELECTION_READS
+    unloaded_chunks: set[tuple[int, int]] = set()
+    unavailable_reads = 0
+    read_succeeded = False
     seen: set[Cell] = set()
     best = None
     best_score = None
@@ -299,18 +306,30 @@ def select_shelter_site(
             raise _SiteScanLimit
 
     def read(cell: Cell) -> dict:
-        nonlocal remaining_reads
+        nonlocal remaining_reads, unavailable_reads, read_succeeded
         check_deadline()
         if remaining_reads == 0:
             raise _SiteScanLimit
         remaining_reads -= 1
+        # API §3.4: not_loaded applies to the entire chunk. Do not probe it again this scan.
+        chunk = (cell[0] // 16, cell[2] // 16)
+        if chunk in unloaded_chunks:
+            card_hit("C-419", "跳过本轮已确认未加载区块的重复查块")
+            unavailable_reads += 1
+            return {}
         try:
-            return voxels.get_block(ex.client, cell, dimension=dim, require_snapshot=True)
+            block = voxels.get_block(ex.client, cell, dimension=dim, require_snapshot=True)
         except ApiError as exc:
-            if exc.code == "not_loaded":
-                return {}
-            # Session readiness errors must not masquerade as exhausted terrain.
-            raise
+            if exc.code != "not_loaded":
+                raise
+            unloaded_chunks.add(chunk)
+            unavailable_reads += 1
+            if not read_succeeded and len(unloaded_chunks) >= _MAX_COLD_UNLOADED_CHUNKS:
+                card_hit("C-419", "选址未读到已加载方块，连续三个区块未加载，停止扫描")
+                raise Replan(_CHUNKS_LOADING) from exc
+            return {}
+        read_succeeded = True
+        return block
 
     def scan_column(x: int, y: int, z: int, *, max_delta: int, priority: bool = False) -> bool:
         nonlocal best, best_score
@@ -350,6 +369,9 @@ def select_shelter_site(
 
     if best is not None:
         return best
+    if unavailable_reads and (not read_succeeded or unavailable_reads >= _INCOMPLETE_SCAN_UNLOADED_READS):
+        card_hit("C-419", "选址无可用地基且区块观测不足，改为临时重规划")
+        raise Replan(_CHUNKS_LOADING)
 
     raise EnvBlocked(
         "选址预算内未找到平坦或可轻量整平的干燥 5×5 避难所地基",

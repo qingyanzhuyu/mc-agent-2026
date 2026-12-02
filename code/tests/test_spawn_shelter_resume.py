@@ -291,6 +291,45 @@ class Tier1SiteSearchPauseTests(unittest.TestCase):
         self.assertEqual(raised.exception.code, "not_ready")
         self.assertTrue(BuildSpawnShelter().can_start(state))
 
+    def test_unloaded_chunks_stop_selection_and_allow_building_after_load(self):
+        world = GridWorld(blocks=_floor(0), items={"cobblestone": 64})
+        ex, state = self.session(world)
+        with patch.object(world, "get_block", side_effect=ApiError("not_loaded", "loading chunk")) as read:
+            with self.assertRaisesRegex(Replan, "not_loaded") as raised:
+                drive(BuildSpawnShelter(), ex, state)
+        self.assertNotIsInstance(raised.exception, EnvBlocked)
+        self.assertLessEqual(read.call_count, 3)
+        self.assertEqual(ex.acts, [])
+
+        shelter = BuildSpawnShelter()
+        drive(shelter, ex, state)
+        self.assertEqual(shelter.verify_done(state), "")
+
+    def test_partial_load_only_replans_if_no_verified_site(self):
+        for has_site in (False, True):
+            with self.subTest(has_site=has_site):
+                world = GridWorld(pos=(8.5, 64, 0.5), blocks=_floor(8, 10) if has_site else {})
+                ex, state = world.session()
+                get_block = world.get_block
+                unloaded_chunks = set()
+
+                def read(pos):
+                    if pos[0] < 0:
+                        chunk = (pos[0] // 16, pos[2] // 16)
+                        self.assertNotIn(chunk, unloaded_chunks, "repeated request to an unloaded chunk")
+                        unloaded_chunks.add(chunk)
+                        raise ApiError("not_loaded", "western chunks not loaded")
+                    return get_block(pos)
+
+                with patch.object(world, "get_block", new=read):
+                    if has_site:
+                        site = select_shelter_site(ex, state, "overworld")
+                        self.assertEqual(site["center"], (8, 64, 10))
+                    else:
+                        with self.assertRaisesRegex(Replan, "not_loaded") as raised:
+                            select_shelter_site(ex, state, "overworld")
+                        self.assertNotIsInstance(raised.exception, EnvBlocked)
+
     def test_static_shortage_is_still_environment_blocked(self):
         world = _ShelterRouteWorld(items={"cobblestone": 64})
         ex, state = self.session(world)
