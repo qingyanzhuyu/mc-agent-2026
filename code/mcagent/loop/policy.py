@@ -57,7 +57,10 @@ from ..skills.survival_food import (
     COOK_ONLY_COOLDOWN_KEY,
     FOOD_RESERVE_LOW_WATER,
     FOOD_SOURCE_SCAN_RADIUS,
+    FOOD_SOURCE_STARTUP_WINDOW_S,
+    PASSIVE_FOOD_MOBS,
     TWO_DAY_FOOD_RESTORE,
+    FoodSourceWait,
     cooked_food_count,
     cooked_food_restore,
     effective_food_restore,
@@ -510,12 +513,15 @@ class _EnvironmentFailure:
     inventory_baseline: tuple[tuple[str, int], ...] = ()
 
     @classmethod
-    def observe(cls, error: EnvBlocked, state: State, status: dict, *, now: float) -> _EnvironmentFailure:
+    def observe(
+        cls, error: EnvBlocked, state: State, status: dict, *, now: float, startup: bool = False,
+    ) -> _EnvironmentFailure:
         if error.wake_on == "cooldown":
             return cls(error, False, None, now + error.retry_after_s)
         if error.wake_on == "food_source_moved":
             # 只记最后一次补粮失败的位置，不继承通用区块黑名单。
-            return cls(error, False, _environment_position(status), state.world_scope())
+            return cls(error, False, _environment_position(status),
+                       FoodSourceWait.observe(error, state, now=now, startup=startup))
         predicate = error.missing_predicate
         if predicate == "mine_exit_pickaxe":
             # The recovery wait owns its wake evidence, not a stance or a chunk.
@@ -558,6 +564,7 @@ class _EnvironmentBlock:
     observation_goal_id: str = ""
     observation_cooldown_until: float = 0.0
     pending_since: float = 0.0
+    last_food_chunk: Optional[_Chunk] = None
 
     @property
     def active_failure(self) -> Optional[_EnvironmentFailure]:
@@ -608,6 +615,8 @@ class _EnvironmentBlock:
         self.pending_in_scope = True
         self.returned_cell = None
         now = self.pending_since = self.clock()
+        if failure.error.wake_on == "food_source_moved":
+            self.last_food_chunk = failure.position[0] if failure.position is not None else None
         if failure.regional and failure.position is not None:
             self._expire(now)
             cell = failure.position[0]
@@ -646,18 +655,25 @@ class _EnvironmentBlock:
         if wake_on == "cooldown":
             return None if self.clock() >= previous else failure
         if wake_on == "food_source_moved":
+            if state.world_scope() != previous.scope:
+                return None
             if current is None:
                 return failure
             if failure.position is None:
-                return replace(failure, position=current, observation=state.world_scope())
-            if state.world_scope() != previous:
-                return None
+                return replace(failure, position=current)
             cell, x, z = current
-            origin_cell, origin_x, origin_z = failure.position
+            _, origin_x, origin_z = failure.position
             if math.hypot(x - origin_x, z - origin_z) >= FOOD_SOURCE_SCAN_RADIUS:
                 return None
-            if cell != origin_cell and not read_only:
-                card_hit("C-115", "已跨区块但距补粮失败点不足 48 格，保持挂起")
+            if reason := previous.wake_reason(state, status, now=self.clock()):
+                if not read_only:
+                    card_hit("C-385", reason)
+                return None
+            if cell != self.last_food_chunk and not read_only:
+                self.last_food_chunk = cell
+                if cell != failure.position[0]:
+                    card_hit("C-115", "已跨区块但距补粮失败点不足 48 格，保持挂起")
+                    card_hit("C-385", "保持补粮挂起日志只在换区块时记录")
             return failure
         if wake_on in OBSERVATION_WAKES:
             if previous.is_ready(state, status):
@@ -899,6 +915,7 @@ class RulePlanner:
         self._env_recovery_death_epoch = 0
         self._max_env_recovery_per_cell: int = 4
         self._clock: Callable[[], float] = clock
+        self._first_ready_at: Optional[float] = None
         self._idle_unstick_since: Optional[tuple[tuple[str, int, int, int], float]] = None
         self._idle_unstick_attempts: dict[tuple[str, int, int, int], deque[float]] = {}
         self.hub_cooldown_s: float = max(0.0, float(hub_cooldown_s))
@@ -1068,7 +1085,9 @@ class RulePlanner:
             # or the use of another furnace.
             self._last_selected_goal_id = None
             return
-        failure = _EnvironmentFailure.observe(error, state, state.snapshot(), now=self._clock())
+        now = self._clock()
+        startup = self._first_ready_at is not None and now - self._first_ready_at < FOOD_SOURCE_STARTUP_WINDOW_S
+        failure = _EnvironmentFailure.observe(error, state, state.snapshot(), now=now, startup=startup)
 
         def record(goal: str) -> None:
             block = self._environment_blocks.get(goal)
@@ -1096,14 +1115,20 @@ class RulePlanner:
         self._observation_misses.pop(goal_key, None)
 
     def roadside_opportunity_types(self) -> tuple[str, ...]:
+        def entity_types(failure: _EnvironmentFailure) -> tuple[str, ...]:
+            if failure.error.wake_on == "food_source_moved":
+                return PASSIVE_FOOD_MOBS
+            return failure.observation.entity_types() if failure.error.wake_on in OBSERVATION_WAKES else ()
+
         return tuple(dict.fromkeys(
             name for block in self._environment_blocks.values()
-            if block.pending is not None and block.pending.error.wake_on in OBSERVATION_WAKES
-            for name in block.pending.observation.entity_types()
+            if block.pending is not None for name in entity_types(block.pending)
         ))
 
     def refresh_environment_blocks(self, state: State, *, probe: bool = False) -> list[str]:
         """Refresh owned block records; a probe never prunes world evidence or changes hub state."""
+        if not probe and self._first_ready_at is None and state.ready:
+            self._first_ready_at = self._clock()
         self._extract_pos(state)
         if self._environment_blocks:
             status = state.snapshot()

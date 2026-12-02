@@ -1,6 +1,7 @@
 """地表补粮：白天狩猎、烹煮与就地采食。"""
 from __future__ import annotations
 
+from dataclasses import dataclass
 import math
 import time
 from time import monotonic
@@ -86,6 +87,8 @@ _HUNT_REACQUIRE_DIST = 3.5
 _HUNT_MELEE_RANGE = 3.2  # /attack 的站桩近战距离。
 _HUNT_CONTROL_RANGE = 10.0
 FOOD_SOURCE_SCAN_RADIUS = 48
+FOOD_SOURCE_STARTUP_WINDOW_S = 3.0
+_FOOD_SOURCE_WAKE_DELAY_S = 5.0
 _FOOD_SOURCE_STRIDE_BACKOFF_S = 120.0
 _FOOD_SOURCE_FAILURES: WeakKeyDictionary[State, tuple[tuple[str, int, int], float]] = WeakKeyDictionary()
 _HUNT_NEAR_RADIUS = 28
@@ -97,6 +100,58 @@ TWO_DAY_FOOD_RESTORE: int = 32
 COOK_ONLY_COOLDOWN_KEY = "survival:cook_food"
 FOOD_RESERVE_LOW_WATER: int = 14
 MAX_HUNT_ANIMALS_PER_RUN: int = 3
+
+
+def _is_food_prey(row: dict) -> bool:
+    return (bare(row.get("name")) in PASSIVE_FOOD_MOBS and row.get("alive") is not False
+            and row.get("baby") is not True and row.get("is_baby") is not True
+            and type(row.get("id")) is int and bool(row.get("pos")))
+
+
+class FoodSourceBlocked(EnvBlocked):
+    def __init__(self, reason: str, *, seen_prey: set[int], empty_scan: bool) -> None:
+        super().__init__(reason, missing_predicate="food_source",
+                         searched_volume=f"半径 {FOOD_SOURCE_SCAN_RADIUS} 格动物、24 格静态食物、5 格海带",
+                         wake_on="food_source_moved")
+        self.seen_prey = frozenset(seen_prey)
+        self.empty_scan = empty_scan
+
+
+@dataclass(frozen=True)
+class FoodSourceWait:
+    scope: tuple[str, int, int]
+    after: float
+    inventory_at: float
+    food_counts: tuple[int, ...]
+    seen_prey: frozenset[int]
+    check_at: float
+    retry_empty: bool
+
+    @classmethod
+    def observe(cls, error: EnvBlocked, state: State, *, now: float, startup: bool) -> FoodSourceWait:
+        seen_prey = error.seen_prey if isinstance(error, FoodSourceBlocked) else frozenset()
+        return cls(
+            state.world_scope(), time.monotonic(), state.inventory_at,
+            tuple(state.count(item) for item in FOOD_RESTORE), seen_prey,
+            now + _FOOD_SOURCE_WAKE_DELAY_S, startup and isinstance(error, FoodSourceBlocked) and error.empty_scan,
+        )
+
+    def wake_reason(self, state: State, status: dict, *, now: float) -> str:
+        if (not state.inventory_dirty and state.inventory_at > self.inventory_at
+                and any(state.count(item) > count for item, count in zip(FOOD_RESTORE, self.food_counts))):
+            return "背包新增食物，解除补粮挂起"
+        if now < self.check_at or status.get("ready") is not True or status.get("alive") is not True:
+            return ""
+        try:
+            origin = feet_pos(status)
+        except Replan:
+            return ""
+        for scan in state.recent_entity_observations(after=self.after):
+            for row in scan.rows:
+                if (_is_food_prey(row) and row["id"] not in self.seen_prey
+                        and math.dist(origin, row["pos"]) <= FOOD_SOURCE_SCAN_RADIUS):
+                    return "48 格内发现新猎物，解除补粮挂起"
+        return "开段实体列表为空，五秒后复核一次" if self.retry_empty else ""
 
 
 def inventory_food_restore(state) -> int:
@@ -726,9 +781,9 @@ class GatherFood(Skill):
         return fresh is None, stalls
 
     def _hunt_animals(self, ex, state, target_restore: int, attempted: set[int], hunted: int, deadline: float,
-                      *, before_forage, epoch):
+                      *, before_forage, epoch, seen_prey: set[int]):
         if len(attempted) - hunted >= MAX_HUNT_ATTEMPTS or monotonic() >= deadline:
-            return hunted, False
+            return hunted, False, None
         try:
             entities = ex.client.get_entities(radius=FOOD_SOURCE_SCAN_RADIUS).get("entities") or []
         except ApiError as exc:
@@ -742,9 +797,10 @@ class GatherFood(Skill):
         need_wool = sum(state.count(w) for w in _WOOLS) < 3
         prey = []
         for ent in entities:
-            if (bare(ent.get("name")) not in PASSIVE_FOOD_MOBS or ent.get("alive") is False
-                    or ent.get("baby") is True or ent.get("is_baby") is True
-                    or type(ent.get("id")) is not int or ent["id"] in attempted or not ent.get("pos")):
+            if not _is_food_prey(ent):
+                continue
+            seen_prey.add(ent["id"])
+            if ent["id"] in attempted:
                 continue
             try:
                 pos = point3(ent["pos"])
@@ -766,7 +822,7 @@ class GatherFood(Skill):
             before_drops = {item: state.count(item) for item in _HUNT_DROPS}
             killed, stalls = yield from self._hunt_single_animal(ex, state, eid, stalls, deadline)
             if stalls >= _HUNT_STALL_LIMIT:
-                return hunted, True
+                return hunted, True, False
             if not killed:
                 continue
             yield from collect_visible_drops(ex, state, _HUNT_DROPS, deadline=deadline, radius=8, max_targets=3)
@@ -776,7 +832,7 @@ class GatherFood(Skill):
                 card_hit("C-145", "狩猎后已确认肉、羊毛或皮革入包")
             yield rec("food_hunt_pickup", entity_id=eid, gained=gained)
             hunted += 1
-        return hunted, False
+        return hunted, False, not entities
 
     def _craft_hay(self, ex, state, target_restore: int, deadline: float):
         if state.count("hay_block") > 0 and monotonic() < deadline:
@@ -876,6 +932,8 @@ class GatherFood(Skill):
         st, target_restore = state.refresh_status(ex.client, max_age_s=0), self.args["target_restore"]
         if not is_night_shelter_window(st) and self._current_restore(state) < target_restore:
             attempted: set[int] = set()
+            seen_prey: set[int] = set()
+            empty_scan = None
             hunted, stuck = 0, False
             for attempt in range(2):
                 if monotonic() >= deadline:
@@ -891,9 +949,12 @@ class GatherFood(Skill):
                 if self._current_restore(state) >= target_restore:
                     return
                 previous_hunted = hunted
-                hunted, stuck = yield from self._hunt_animals(
-                    ex, state, target_restore, attempted, hunted, hunt_deadline, before_forage=before_forage, epoch=epoch,
+                hunted, stuck, scan_empty = yield from self._hunt_animals(
+                    ex, state, target_restore, attempted, hunted, hunt_deadline,
+                    before_forage=before_forage, epoch=epoch, seen_prey=seen_prey,
                 )
+                if scan_empty is not None:
+                    empty_scan = scan_empty and empty_scan is not False
                 if hunted > previous_hunted and raw_meat_count(state) > 0:
                     yield from self._cook_food(ex, state, deadline)
                 if (not stuck and not self._made_progress(state) and self.args["cook"]
@@ -922,9 +983,7 @@ class GatherFood(Skill):
                       "补粮已到 20 秒上限" if monotonic() >= deadline else
                       "附近未找到可获取的被动动物、干草块、甜浆果、掉落食物或可烹煮海带")
             _FOOD_SOURCE_FAILURES[state] = state.world_scope(), monotonic()
-            raise EnvBlocked(reason, missing_predicate="food_source",
-                             searched_volume=f"半径 {FOOD_SOURCE_SCAN_RADIUS} 格动物、24 格静态食物、5 格海带",
-                             wake_on="food_source_moved")
+            raise FoodSourceBlocked(reason, seen_prey=seen_prey, empty_scan=empty_scan is True)
 
     def verify_done(self, state, before_counts=None) -> str:
         if (self.args["hunt"] or not self.args["cook"]) and self._current_restore(state) >= self.args["target_restore"]:

@@ -6,12 +6,14 @@ import unittest
 from unittest.mock import patch
 
 from mcagent.loop.context import summarize_inventory_and_status
+from mcagent.loop.engine import LoopConfig, MainLoop
 from mcagent.loop.policy import CampaignPlanner, PlanDecision, RulePlanner, build_state_summary
 from mcagent.planner.objective import OBJECTIVE_SYSTEM_PROMPT
 from mcagent.planner.skill_choice import SKILL_SYSTEM_PROMPT, validate_choice
 from mcagent.runtime import EnvBlocked, RuntimeConfig, State
 from mcagent.skills import make
 from mcagent.skills.base import _COOLDOWN
+from mcagent.skills.field import scan_entities
 from mcagent.skills.furnace_lease import lease_book_for
 from mcagent.skills.survival_food import (
     TWO_DAY_FOOD_RESTORE,
@@ -164,6 +166,104 @@ class TestProactiveFoodReserve(unittest.TestCase):
         self.assertEqual(planner.select(state, []).skill.name, "gather_food")
         self.assertEqual(planner.rules.choose_proactive_survival(state).skill.name, "gather_food")
 
+    def test_food_source_wakes_at_five_seconds_on_new_live_roadside_prey(self):
+        now = 0.0
+        world = _ForageFoodWorld(items={"stone_sword": 1})
+        world.st.update(food=7, health=13)
+        ex, state = world.session()
+        planner = CampaignPlanner(mode="focus", focus_skill="gather_food", clock=lambda: now)
+        with patch("time.monotonic", lambda: now):
+            skill = planner.select(state, []).skill
+            with self.assertRaises(EnvBlocked) as blocked:
+                drive(skill, ex, state)
+            self.assertEqual(blocked.exception.wake_on, "food_source_moved")
+            planner.record_environment_block(skill, blocked.exception, state)
+            self.assertIsNone(planner.select(state, []).skill)
+
+            # The one startup retry still sees nothing. The next wake must come from evidence.
+            now = 5.0
+            retry = planner.select(state, []).skill
+            self.assertIsNotNone(retry)
+            with self.assertRaises(EnvBlocked) as still_empty:
+                drive(retry, ex, state)
+            planner.record_environment_block(retry, still_empty.exception, state)
+
+            now = 9.999
+            world.entities = [{"id": 19, "type": "animal", "name": "sheep", "pos": [32.5, 64.0, 0.5]}]
+            loop = MainLoop(world, state, ex, planner, config=LoopConfig(), log=lambda _: None)
+            loop._maybe_roadside_scan(force=True)
+            self.assertIsNone(planner.select(state, []).skill)
+
+            now = 10.0
+            retry = planner.select(state, []).skill
+            self.assertIsNotNone(retry)
+            drive(retry, ex, state)
+            self.assertGreater(inventory_food_restore(state), 0)
+
+    def test_startup_empty_scan_only_retries_once_without_evidence(self):
+        now = 0.0
+        world = _ForageFoodWorld(items={"stone_sword": 1})
+        world.st.update(food=7, health=13)
+        ex, state = world.session()
+        # Time waiting for ready is not part of the startup window.
+        planner = CampaignPlanner(mode="focus", focus_skill="gather_food", clock=lambda: now)
+        now = 60.0
+        for failure_at in (61.0, 66.0):
+            skill = planner.select(state, []).skill
+            self.assertIsNotNone(skill)
+            now = failure_at
+            with self.assertRaises(EnvBlocked) as blocked:
+                drive(skill, ex, state)
+            planner.record_environment_block(skill, blocked.exception, state)
+            self.assertIsNone(planner.select(state, []).skill)
+            now += 4.999
+            self.assertIsNone(planner.select(state, []).skill)
+            now = failure_at + 5.0
+        self.assertIsNone(planner.select(state, []).skill)
+
+    def test_nonempty_food_miss_needs_new_in_range_adult_prey_or_new_food(self):
+        now = 0.0
+        world = _ForageFoodWorld(items={"stone_sword": 1})
+        ex, state = world.session()
+        planner = CampaignPlanner(mode="focus", focus_skill="gather_food", clock=lambda: now)
+        known = {"id": 19, "type": "animal", "name": "sheep", "pos": [32.5, 64.0, 0.5]}
+        world.entities = [known, {"id": 20, "type": "hostile", "name": "zombie", "pos": [33.5, 64.0, 0.5]}]
+        with patch("time.monotonic", lambda: now):
+            skill = planner.select(state, []).skill
+            now = 1.0
+            with self.assertRaises(EnvBlocked) as blocked:
+                drive(skill, ex, state)
+            planner.record_environment_block(skill, blocked.exception, state)
+
+            now = 6.0
+            world.entities = [known, dict(known, id=21, baby=True), dict(known, id=22, pos=[49.5, 64.0, 0.5])]
+            scan_entities(ex, state, radius=64)
+            self.assertIsNone(planner.select(state, []).skill)
+            world.items["coal"] = 1
+            state.set_inventory(world.inventory())
+            self.assertIsNone(planner.select(state, []).skill)
+            world.items["bread"] = 1
+            state.set_inventory(world.inventory())
+            self.assertIsNotNone(planner.select(state, []).skill)
+
+    def test_food_source_hold_logs_only_on_actual_chunk_changes(self):
+        now = 0.0
+        world = _ForageFoodWorld(pos=(15.5, 64.0, 0.5), items={"stone_sword": 1})
+        ex, state = world.session()
+        planner = CampaignPlanner(mode="focus", focus_skill="gather_food", clock=lambda: now)
+        skill = planner.select(state, []).skill
+        now = 10.0
+        with self.assertRaises(EnvBlocked) as blocked:
+            drive(skill, ex, state)
+        planner.record_environment_block(skill, blocked.exception, state)
+
+        with patch("mcagent.loop.policy.card_hit") as hit:
+            for x in (16.5, 16.5, 19.5, 32.5, 32.5, 16.5, 16.5):
+                now += 5.0
+                state.set_status({**state.snapshot(), "pos": [x, 64.0, 0.5]})
+                self.assertIsNone(planner.select(state, []).skill)
+            self.assertEqual(sum(c.args[0] == "C-115" for c in hit.call_args_list), 3)
+
     def test_food_source_block_allows_cooking_without_losing_hunt_block(self):
         world = _ForageFoodWorld(items={"stone_sword": 1}, blocks={(0, 63, 0): "stone"})
         ex, state = world.session()
@@ -174,7 +274,7 @@ class TestProactiveFoodReserve(unittest.TestCase):
             drive(hunt, ex, state)
         planner.record_environment_block(hunt, no_food.exception, state)
 
-        world.items.update(beef=4, coal=1, furnace=1)
+        world.items.update(kelp=1, coal=1, furnace=1)
         state.set_inventory(world.inventory())
         cook = planner.choose_proactive_survival(state).skill
         self.assertFalse(cook.args["hunt"])
