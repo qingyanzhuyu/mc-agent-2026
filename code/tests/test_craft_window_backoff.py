@@ -1,0 +1,110 @@
+"""故障注入：合成窗口的跨配方退避与扣料后的止损。"""
+from unittest import TestCase
+from unittest.mock import patch
+
+from mcagent.client import ApiError
+from mcagent.loop.starter_skills import CraftGear, _craft_with_space
+from mcagent.runtime import Replan
+from mcagent.skills.recipes import craft_bag_counts, craft_once, craft_recipe, craft_window_backoff_reason
+from mcagent.skills.survival_farm import PlantSeed, _craft_wooden_hoe
+from mcagent.skills.testing import drive
+from test_t1_recipes import CraftWorld
+
+
+_SLOT_TIMEOUT = "Event updateSlot:0 did not fire within timeout of 20000ms"
+
+
+class CraftWindowBackoffTests(TestCase):
+    def setUp(self):
+        self.now = 100.0
+        self.enterContext(patch("mcagent.skills.recipes.time.monotonic", side_effect=lambda: self.now))
+        self.enterContext(patch("mcagent.skills.recipes.time.sleep"))
+
+    def test_spent_update_slot_escalates_across_recipes_but_requires_a_new_chunk(self):
+        world = CraftWorld(
+            items={"acacia_log": 9, "acacia_planks": 3},
+            crafts=[(ApiError("window_timeout", _SLOT_TIMEOUT), {"acacia_log": -1})] * 3,
+        )
+        ex, state = world.session()
+
+        def attempt(item):
+            bag = state.refresh_inventory(ex.client)
+            return craft_once(ex, state, item, state.count(item), craft_bag_counts(state, bag))
+
+        for index, delay in enumerate((30, 120, 300), start=1):
+            with self.subTest(delay=delay):
+                with self.assertRaisesRegex(Replan, "updateSlot:0.*材料减少"):
+                    attempt("acacia_planks")
+                self.assertIn(f"剩余 {delay:.1f}s", craft_window_backoff_reason(state, "stick"))
+                with self.assertRaisesRegex(Replan, "退避"):
+                    attempt("stick")
+                self.now += delay
+                self.assertFalse(PlantSeed().can_start(state))
+                self.assertFalse(CraftGear(item="wooden_pickaxe").can_start(state))
+                with self.assertRaisesRegex(Replan, "换区块"):
+                    attempt("acacia_planks")
+                self.assertEqual(world.items["acacia_log"], 9 - index)
+                world.st["pos"] = [index * 16 + 0.5, 64.0, 0.5]
+                state.set_status(world.status())
+                self.assertEqual(craft_window_backoff_reason(state, "stick"), "")
+        self.assertEqual(ex.acts, ["craft"] * 3)
+
+    def test_three_by_three_progress_does_not_unlock_the_failed_inventory_window(self):
+        world = CraftWorld(
+            items={"acacia_log": 9, "acacia_planks": 3, "stick": 2, "crafting_table": 1},
+            tables=[(2, 64, 0)],
+            crafts=[
+                (ApiError("window_timeout", _SLOT_TIMEOUT), {"acacia_log": -1}),
+                ({"gained": 1, "used_table": True}, {"wooden_hoe": 1, "acacia_planks": -2, "stick": -2}),
+            ],
+        )
+        ex, state = world.session()
+        with self.assertRaisesRegex(Replan, "updateSlot:0"):
+            drive(craft_recipe(ex, state, "acacia_planks", goal_qty=7), ex)
+        drive(_craft_wooden_hoe(ex, state), ex)
+        self.now += 30
+        with self.assertRaisesRegex(Replan, "换区块"):
+            drive(craft_recipe(ex, state, "acacia_planks", goal_qty=5), ex)
+        self.assertEqual([args["item"] for op, args in world.calls if op == "craft"],
+                         ["acacia_planks", "wooden_hoe"])
+        self.assertEqual(state.count("wooden_hoe"), 1)
+
+    def test_spent_empty_receipt_blocks_both_callers_even_with_no_retry_budget(self):
+        for runner in (_craft_with_space, craft_recipe):
+            with self.subTest(runner=runner.__name__):
+                world = CraftWorld(
+                    items={"acacia_planks": 3, "acacia_log": 9},
+                    crafts=[({"gained": 0}, {"acacia_planks": -1})],
+                )
+                ex, state = world.session()
+                with self.assertRaisesRegex(Replan, "gained=0.*材料减少"):
+                    drive(runner(ex, state, "stick", empty_retries=0), ex)
+                self.now += 31
+                with self.assertRaisesRegex(Replan, "换区块"):
+                    drive(_craft_wooden_hoe(ex, state), ex)
+                self.assertEqual(ex.acts, ["craft"])
+                self.assertEqual(state.count("acacia_log"), 9)
+
+    def test_three_by_three_streak_resets_after_product_or_world_change(self):
+        fail = (ApiError("window_timeout", _SLOT_TIMEOUT), {"cobblestone": -1})
+        world = CraftWorld(
+            items={"cobblestone": 16, "stick": 8, "acacia_log": 9}, tables=[(2, 64, 0)],
+            crafts=[fail, fail, ({"gained": 1}, {"stone_axe": 1, "cobblestone": -3, "stick": -2}), fail, fail],
+        )
+        ex, state = world.session()
+        for delay in (30, 120):
+            with self.assertRaisesRegex(Replan, "window_timeout"):
+                drive(craft_recipe(ex, state, "stone_axe"), ex)
+            self.assertIn(f"剩余 {delay:.1f}s", craft_window_backoff_reason(state, "furnace"))
+            self.assertEqual(craft_window_backoff_reason(state, "acacia_planks"), "")
+            self.now += delay
+        drive(craft_recipe(ex, state, "stone_axe"), ex)
+        with self.assertRaisesRegex(Replan, "window_timeout"):
+            drive(_craft_with_space(ex, state, "stone_axe"), ex)
+        self.assertIn("剩余 30.0s", craft_window_backoff_reason(state, "furnace"))
+        world.st["dimension"] = "the_nether"
+        state.set_status(world.status())
+        self.assertEqual(craft_window_backoff_reason(state, "furnace"), "")
+        with self.assertRaisesRegex(Replan, "window_timeout"):
+            drive(_craft_with_space(ex, state, "stone_axe"), ex)
+        self.assertIn("剩余 30.0s", craft_window_backoff_reason(state, "furnace"))

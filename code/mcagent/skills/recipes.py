@@ -9,9 +9,8 @@ JAR SHA-1 64bb6d763bed0a9f1d632ec347938594144943ed。内嵌
 from __future__ import annotations
 
 from collections.abc import Callable, Generator, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import time
-from typing import Literal
 from weakref import WeakKeyDictionary
 
 from ..cardhit import card_hit
@@ -107,8 +106,18 @@ _TABLE_REACH = STATION_EYE_REACH
 _MAX_BATCHES = 64
 CRAFT_EMPTY_RETRIES = 2
 _CRAFT_EMPTY_BACKOFF_S = 0.30
-_CRAFT_WINDOW_BACKOFF_S = 30.0
-_CRAFT_WINDOW_DEADLINES: WeakKeyDictionary[State, dict[str, tuple[tuple[str, int, int], float]]] = WeakKeyDictionary()
+_CRAFT_WINDOW_BACKOFF_S = (30.0, 120.0, 300.0)
+
+
+@dataclass
+class _CraftWindowBackoff:
+    scope: tuple[str, int, int]
+    failures: int = 0
+    deadline: float = 0.0
+    debit_chunks: set[tuple[int, int]] = field(default_factory=set)
+
+
+_CRAFT_WINDOW_DEADLINES: WeakKeyDictionary[State, dict[str, _CraftWindowBackoff]] = WeakKeyDictionary()
 KNOWN_TABLES: list[tuple[float, float, float]] = []
 EDIBLE_FOODS: tuple[str, ...] = (
     "cooked_beef", "cooked_porkchop", "cooked_mutton", "cooked_chicken", "cooked_cod", "cooked_salmon",
@@ -291,17 +300,56 @@ def _craft_window(item: str) -> str:
     return "2×2" if recipe is not None and not recipe.requires_table else "3×3"
 
 
+def _craft_chunk(state: State) -> tuple[int, int]:
+    x, _, z = block_cell(state.pos)
+    return x // 16, z // 16
+
+
+def _window_backoff(state: State, window: str) -> _CraftWindowBackoff | None:
+    if (windows := _CRAFT_WINDOW_DEADLINES.get(state)) is not None:
+        if (entry := windows.get(window)) is not None and entry.scope == state.world_scope():
+            return entry
+    return None
+
+
+def _record_window_failure(
+    state: State, window: str, *, debit_chunk: tuple[int, int] | None = None, station_only: bool = False,
+) -> None:
+    entry = _window_backoff(state, window)
+    if entry is None:
+        entry = _CraftWindowBackoff(state.world_scope())
+        _CRAFT_WINDOW_DEADLINES.setdefault(state, {})[window] = entry
+    entry.failures += 1
+    if debit_chunk is not None:
+        entry.debit_chunks.add(debit_chunk)
+        card_hit("C-406", "2×2 合成扣料无成品，隔离请求区块")
+    if not station_only or entry.failures > 1:
+        delay = _CRAFT_WINDOW_BACKOFF_S[min(entry.failures, len(_CRAFT_WINDOW_BACKOFF_S)) - 1]
+        entry.deadline = time.monotonic() + delay
+        if entry.failures > 1:
+            card_hit("C-406", f"{window} 连续合成窗故障，升级至 {delay:.0f}s 退避")
+
+
+def confirm_craft_window(state: State, item: str, scope: tuple[str, int, int]) -> None:
+    if (windows := _CRAFT_WINDOW_DEADLINES.get(state)) is not None and state.world_scope() == scope:
+        windows.pop(_craft_window(item), None)
+        if not windows:
+            del _CRAFT_WINDOW_DEADLINES[state]
+
+
 def craft_window_backoff_reason(state: State, item: str) -> str:
-    deadlines = _CRAFT_WINDOW_DEADLINES.get(state)
-    if not deadlines:
-        return ""
     window = _craft_window(item)
-    last = deadlines.get(window)
-    if last is not None:
-        scope, deadline = last
-        remaining = deadline - time.monotonic()
-        if remaining > 0 and scope == state.world_scope():
-            return f"合成 {item} 暂缓：{window} 槽位确认故障退避（剩余 {remaining:.1f}s）"
+    if (entry := _window_backoff(state, window)) is None:
+        return ""
+    debit_blocked = entry.debit_chunks and _craft_chunk(state) in entry.debit_chunks
+    remaining = entry.deadline - time.monotonic()
+    if remaining > 0:
+        next_step = "，请换区块再试" if debit_blocked else ""
+        return f"合成 {item} 暂缓：{window} 槽位确认故障退避（剩余 {remaining:.1f}s）{next_step}"
+    # §4.8 没有参数能强制小配方走 3×3；放台不能视为修好了背包窗口。
+    if debit_blocked:
+        card_hit("C-406", "2×2 退避到期仍在扣料区块，拒绝盲试")
+        return f"合成 {item} 暂缓：{window} 扣料无成品，请换区块再试"
     return ""
 
 
@@ -335,48 +383,82 @@ def craft_once(
     ex: Executor, state: State, item: str, before: int, bag_before: dict[str, int], *,
     table_pos: Sequence[int] | None = None,
 ) -> dict:
-    """槽位回执超时后只读背包；仅凭库存未变不能证明网关没有提交动作。"""
+    """统一提交合成；超时或 2×2 空回执先核对背包，再决定是否退避。"""
+    check_craft_window_backoff(state, item)
     scope = state.world_scope()
     window = _craft_window(item)
-    if window == "2×2":
-        table_pos = None
-    if table_pos is not None and craft_table_cooling(state, table_pos):
+    inventory_window = window == "2×2"
+    chunk = _craft_chunk(state) if inventory_window else None
+    if not inventory_window and table_pos is not None and craft_table_cooling(state, table_pos):
         card_hit("C-307", "拒绝对仍在冷却的指定工作台发合成请求")
         raise crafting_table_unavailable()
+
     try:
-        return ex.craft(item, 1)
+        receipt = ex.craft(item, 1)
     except Replan as exc:
         if not _is_craft_window_timeout(exc):
             raise
-        deadlines = _CRAFT_WINDOW_DEADLINES.setdefault(state, {})
-        deadlines[window] = (scope, time.monotonic() + _CRAFT_WINDOW_BACKOFF_S)
-        spent = False
-        for poll in range(7):
-            if poll:
-                time.sleep(0.05)
-            state.invalidate_inventory()
-            state.refresh_inventory(ex.client)
-            if state.world_scope() != scope:
-                raise
-            if (gained := state.count(item) - before) > 0:
-                del deadlines[window]
-                return {"crafted": item, "gained": gained, "recovered": True}
-            spent = spent or any(state.count(name) < qty for name, qty in bag_before.items())
-        if spent:
-            detail = "背包材料减少但成品未确认"
-        else:
-            detail = "未观测到扣料或产出，但无法确认动作未提交"
-            if table_pos is not None:
-                cell = block_cell(table_pos)
-                memo_for(state).mark_unreachable(
-                    cell, dimension=scope[0], category="station", error_code="window_timeout", block="crafting_table",
-                )
-                if cell in KNOWN_TABLES:
-                    KNOWN_TABLES.remove(cell)
-                # Keep the unconfirmed attempt as a failure; a later dispatch can choose another table.
-                del deadlines[window]
-                card_hit("C-307", "工作台合成超时且无库存变化，仅冷却该台坐标")
+        try:
+            gained, spent = _poll_craft_inventory(ex, state, item, before, bag_before, scope, (0.05,) * 6)
+        except ApiError:
+            if state.world_scope() == scope:
+                _record_window_failure(state, window)
+            raise
+        if state.world_scope() != scope:
+            raise
+        if gained > 0:
+            confirm_craft_window(state, item, scope)
+            return {"crafted": item, "gained": gained, "recovered": True}
+        station_only = not spent and not inventory_window and table_pos is not None
+        _record_window_failure(
+            state, window, debit_chunk=chunk if spent else None, station_only=station_only,
+        )
+        if station_only:
+            cell = block_cell(table_pos)
+            memo_for(state).mark_unreachable(
+                cell, dimension=scope[0], category="station", error_code="window_timeout", block="crafting_table",
+            )
+            if cell in KNOWN_TABLES:
+                KNOWN_TABLES.remove(cell)
+            card_hit("C-307", "工作台合成超时且无库存变化，冷却该台坐标")
+        detail = "背包材料减少但成品未确认" if spent else "未观测到扣料或产出，但无法确认动作未提交"
+        if spent and inventory_window:
+            detail += "，请换区块再试"
         raise CraftWindowFault(f"{exc}；{detail}") from exc
+
+    if receipt.get("interrupted_by"):
+        return receipt
+    if type(receipt.get("gained")) is int and receipt["gained"] > 0:
+        confirm_craft_window(state, item, scope)
+    elif inventory_window and is_empty_craft_receipt(receipt):
+        gained, spent = _poll_craft_inventory(ex, state, item, before, bag_before, scope, (_CRAFT_EMPTY_BACKOFF_S,))
+        if state.world_scope() != scope:
+            raise Replan("核对空合成时切换了世界或会话，停止补发")
+        if gained > 0:
+            confirm_craft_window(state, item, scope)
+            return {**receipt, "gained": gained, "recovered": True}
+        if spent:
+            _record_window_failure(state, window, debit_chunk=chunk)
+            raise CraftWindowFault(f"合成 {item} 后 gained=0 且背包材料减少，请换区块再试")
+    return receipt
+
+
+def _poll_craft_inventory(
+    ex: Executor, state: State, item: str, before: int, bag_before: dict[str, int],
+    scope: tuple[str, int, int], delays: tuple[float, ...],
+) -> tuple[int, bool]:
+    spent = False
+    for delay in (0.0, *delays):
+        if delay:
+            time.sleep(delay)
+        state.invalidate_inventory()
+        state.refresh_inventory(ex.client)
+        if state.world_scope() != scope:
+            break
+        if (gained := state.count(item) - before) > 0:
+            return gained, spent
+        spent = spent or any(state.count(name) < qty for name, qty in bag_before.items())
+    return 0, spent
 
 
 def _is_table_block(ex: Executor, pos: list[int]) -> bool:
@@ -396,54 +478,37 @@ def _at_table(ex: Executor, state: State, pos: list[int]) -> bool:
     return can_reach_block(ex, state.st, pos, reach=_TABLE_REACH)
 
 
-def _is_partial_craft_debit(item: str, bag_before: dict[str, int], lost: dict[str, int]) -> bool:
-    recipe = RECIPES[item]
-    if recipe.requires_table:
-        return False
-    lost_total = sum(lost.values())
-    for variant in _recipe_variants(item, recipe):
-        if not _craft_capacity(variant, bag_before):
-            continue
-        matched = required = 0
-        for ingredient, qty in variant.ingredients:
-            used = sum(lost.get(name, 0) for name in _ingredient_items(ingredient))
-            if used > qty:
-                break
-            matched += used
-            required += qty
-        else:
-            if matched == lost_total < required:
-                return True
-    return False
-
-
 def recheck_empty_craft(
     ex: Executor, state: State, item: str, before: int, bag_before: dict[str, int], *,
     scope: tuple[str, int, int], table: list[int] | None,
-) -> tuple[dict, int, Literal["unchanged", "partial_debit"] | None]:
-    """退避后仅在无产出且仍可原地合成时补发；2×2 可容忍不足一批的扣料。"""
-    time.sleep(_CRAFT_EMPTY_BACKOFF_S)
+) -> tuple[dict, int, bool]:
+    """补发前再验站位和库存；2×2 在 craft_once 已等待过迟到产物。"""
+    window = _craft_window(item)
+    if window != "2×2":
+        time.sleep(_CRAFT_EMPTY_BACKOFF_S)
     status = state.refresh_status(ex.client, max_age_s=0)
     state.invalidate_inventory()
     inventory = state.refresh_inventory(ex.client)
     after = state.count(item)
     if (after != before or status.get("alive") is False or status.get("ready") is False
             or state.world_scope() != scope):
-        return inventory, after, None
+        return inventory, after, False
     remaining = craft_bag_counts(state, inventory)
+    if any(remaining.get(name, 0) < qty for name, qty in bag_before.items()):
+        if window == "2×2":
+            _record_window_failure(state, window, debit_chunk=_craft_chunk(state))
+            raise CraftWindowFault(f"合成 {item} 后 gained=0 且背包材料减少，请换区块再试")
+        return inventory, after, False
     if not has_craft_materials(item, remaining):
-        return inventory, after, None
-    lost = {name: delta for name, qty in bag_before.items() if (delta := qty - remaining.get(name, 0)) > 0}
-    if lost and not _is_partial_craft_debit(item, bag_before, lost):
-        return inventory, after, None
+        return inventory, after, False
     if table is not None:
         # 退避期间工作台可能被移除或遮挡；不用上一次到台时的方块缓存。
         invalidate = getattr(ex.client, "invalidate_block_cache", None)
         if callable(invalidate):
             invalidate()
         if not _at_table(ex, state, table):
-            return inventory, after, None
-    return inventory, after, "partial_debit" if lost else "unchanged"
+            return inventory, after, False
+    return inventory, after, True
 
 
 def crafting_table_unavailable() -> EnvBlocked:
@@ -565,13 +630,10 @@ def craft_recipe(
 
         # 服务端按产物 ID 选配方。即使走未建模的替代路线，也记录背包实际净减少的材料。
         bag_before = craft_bag_counts(state, inventory)
-        partial_retry = False
         expected = min(variant.output for variant, available in capacity.items() if available > 0)
         for retry in range(empty_retries + 1):
             # §4.8 没写 count 的精确单位。统一每次请求 1，再读背包核对一份产出。
             scope = state.world_scope()
-            if partial_retry:
-                card_hit("C-317", f"craft_recipe: {item} 空合成部分扣料后原地补发")
             try:
                 receipt = craft_once(ex, state, item, current, bag_before, table_pos=table)
             except Replan as exc:
@@ -610,23 +672,21 @@ def craft_recipe(
                         break
             if after - current >= expected:
                 break
-            if not partial_retry and retry < empty_retries and after == current and is_empty_craft_receipt(receipt):
-                inventory, after, retry_kind = recheck_empty_craft(
+            if retry < empty_retries and after == current and is_empty_craft_receipt(receipt):
+                inventory, after, can_retry = recheck_empty_craft(
                     ex, state, item, current, bag_before, scope=scope, table=table,
                 )
                 if after - current >= expected:
                     break
-                if retry_kind is not None:
+                if can_retry:
                     if shelter_only:
                         require_shelter_worksite(ex, state)
-                    partial_retry = retry_kind == "partial_debit"
-                    if partial_retry:
-                        _record_craft_consumption(consumed, bag_before, state)
                     # 退避期间的库存变化可能影响服务端选用的配方与产量。
                     bag_before = craft_bag_counts(state, inventory)
                     expected = min(variant.output for variant in variants if _craft_capacity(variant, bag_before))
                     continue
             raise Replan(f"合成 {item} 后背包仅增加 {after - current} 件，预期至少 {expected} 件")
+        confirm_craft_window(state, item, scope)
         batches += 1
         gained += after - current
         _record_craft_consumption(consumed, bag_before, state)

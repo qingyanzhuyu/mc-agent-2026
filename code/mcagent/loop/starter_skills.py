@@ -50,7 +50,8 @@ from ..skills.reach_check import known_stair_route, log_base_stance, move_or_fal
 from ..skills.recipes import (
     CRAFT_EMPTY_RETRIES, EDIBLE_FOODS, KNOWN_TABLES, RECIPES, CraftWindowFault, _craft_needs_empty_slot,
     check_craft_window_backoff, clear_craft_slot_before_request, craft_bag_counts, craft_once,
-    craft_recipe, craft_table_cooling, craft_window_backoff_reason, ensure_craft_slot, has_craft_materials,
+    confirm_craft_window, craft_recipe, craft_table_cooling, craft_window_backoff_reason, ensure_craft_slot,
+    has_craft_materials,
     is_empty_craft_receipt, recheck_empty_craft,
 )
 from ..skills.registry import register
@@ -804,7 +805,6 @@ def _craft_with_space(
     retried_for_space = False
     cleared_before_craft = False
     retry = 0
-    partial_retry = False
     table_cell = block_cell(table_pos) if table_world is not None else None
     repositioned_to = None
     failed_until = 0.0
@@ -858,8 +858,6 @@ def _craft_with_space(
             )
             cleared_before_craft = True
             continue  # 腾格后重验安全、工位和铁镐预算，并更新合成基线。
-        if partial_retry:
-            card_hit("C-317", f"craft_with_space: {item} 空合成部分扣料后原地补发")
         try:
             result = craft_once(ex, state, item, before, bag_before, table_pos=table_pos)
         except Replan as e:
@@ -926,6 +924,7 @@ def _craft_with_space(
         if after <= before:
             after = _wait_craft_inventory_sync(ex, state, item, before)
         if after > before:
+            confirm_craft_window(state, item, scope)
             return
         if not is_empty_craft_receipt(result):
             if table_pos is None:
@@ -934,18 +933,19 @@ def _craft_with_space(
         slots = state.inventory.get("empty_slots")
         full = type(slots) is int and slots == 0
         if (
-            not retried_for_space and not partial_retry and (full or retry < empty_retries)
+            not retried_for_space and (full or retry < empty_retries)
             and after == before
             and (recipe := RECIPES.get(item)) is not None
             and (not recipe.requires_table or _is_valid_pos3(table_pos))
         ):
-            inventory, after, retry_kind = recheck_empty_craft(
+            inventory, after, can_retry = recheck_empty_craft(
                 ex, state, item, before, bag_before, scope=scope, table=table_pos,
             )
             if after > before:
+                confirm_craft_window(state, item, scope)
                 return
             slots = inventory.get("empty_slots")
-            if retry_kind is not None and type(slots) is int and slots == 0:
+            if can_retry and type(slots) is int and slots == 0:
                 if cleared_before_craft:
                     raise Replan(f"合成 {item} 后背包仍满，未确认产出（gained=0）")
                 has_space = yield from ensure_craft_slot(ex, state, inventory, check_safety)
@@ -954,11 +954,9 @@ def _craft_with_space(
                 if has_space:
                     card_hit("C-309", "静默空合成确认腾出槽位后重试")
                     retried_for_space = True
-                    partial_retry = retry_kind == "partial_debit"
                     retry += 1
                     continue
-            elif retry_kind is not None and retry < empty_retries:
-                partial_retry = retry_kind == "partial_debit"
+            elif can_retry and retry < empty_retries:
                 retry += 1
                 continue
         # 合成未确认，不进入 CraftGear 的成功后回收。

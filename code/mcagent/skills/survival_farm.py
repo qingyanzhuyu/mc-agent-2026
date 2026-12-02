@@ -83,17 +83,23 @@ def _raw_wood_plank_potential(state) -> int:
     return total
 
 
+def _hoe_planks_needed(state) -> int:
+    return 2 + (2 if state.count("stick") < 2 else 0)
+
+
 def _has_farm_tools(state):
     if _held_hoe(state):
         return True
-    planks_needed = 2 + (2 if state.count("stick") < 2 else 0)
-    return (_total_planks(state) + _raw_wood_plank_potential(state)) >= planks_needed
+    return _total_planks(state) + _raw_wood_plank_potential(state) >= _hoe_planks_needed(state)
 
 
 def _hoe_craft_backoff(state) -> str:
     if reason := craft_window_backoff_reason(state, "wooden_hoe"):
         return reason
-    if _total_planks(state) < 2 and (reason := craft_window_backoff_reason(state, "oak_planks")):
+    planks = _total_planks(state)
+    if planks < _hoe_planks_needed(state) and (reason := craft_window_backoff_reason(state, "oak_planks")):
+        if planks >= 2:
+            card_hit("C-406", "播种木板够木锄但不够同时做棍，退避中跳过原木加工")
         return reason
     if state.count("stick") < 2 and (reason := craft_window_backoff_reason(state, "stick")):
         return reason
@@ -170,7 +176,7 @@ def _place_local_table(ex, state):
 def _craft_wooden_hoe(ex, state):
     if reason := _hoe_craft_backoff(state):
         raise Replan(reason)
-    planks_needed = 2 + (2 if state.count("stick") < 2 else 0)
+    planks_needed = _hoe_planks_needed(state)
     if _total_planks(state) + _raw_wood_plank_potential(state) >= planks_needed:
         yield from _craft_planks_from_logs(ex, state, planks_needed)
         if state.count("stick") < 2 and _total_planks(state) >= 2:
