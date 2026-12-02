@@ -412,13 +412,14 @@ class TestRegistryAndContract(unittest.TestCase):
 
         skill = make("gather_food")
         self.assertIsInstance(skill, GatherFood)
-        self.assertEqual(skill.args, {"target_restore": 32, "cook": True, "hunt": True})
+        self.assertEqual(skill.args, {"target_restore": 32, "cook": True, "hunt": True, "shelter_only": False})
 
     def test_gather_food_param_bounds_and_types(self):
         self.assertEqual(make("gather_food", {"target_restore": 4, "cook": False}).args,
-                         {"target_restore": 4, "cook": False, "hunt": True})
-        self.assertEqual(make("gather_food", {"target_restore": 32, "cook": True, "hunt": False}).args,
-                         {"target_restore": 32, "cook": True, "hunt": False})
+                         {"target_restore": 4, "cook": False, "hunt": True, "shelter_only": False})
+        self.assertEqual(make("gather_food", {"target_restore": 32, "cook": True, "hunt": False,
+                                             "shelter_only": True}).args,
+                         {"target_restore": 32, "cook": True, "hunt": False, "shelter_only": True})
         self.assertEqual(make("gather_food", {"target_restore": 64}).args["target_restore"], 64)
         for bad in (
             {"target_restore": 3},
@@ -426,6 +427,7 @@ class TestRegistryAndContract(unittest.TestCase):
             {"target_restore": True},
             {"cook": "yes"},
             {"hunt": "no"},
+            {"shelter_only": "yes"},
             {"pos": [1, 64, 0]},
         ):
             with self.subTest(bad=bad):

@@ -72,6 +72,10 @@ class _MineWorld(GridWorld):
         hits.sort(key=lambda h: h["distance"])
         return {"blocks": hits[: int(limit)]}
 
+    def get_entities(self, radius=32, types=None):
+        mob = self.st.get("nearest_hostile")
+        return {"entities": [mob] if mob and mob["dist"] <= radius and (not types or mob["name"] in types) else []}
+
     def move_to(self, x=None, z=None, y=None, entity_id=None, rng=1, pos=None, timeout=None, *, stop_on=None):
         dest = list(pos) if pos is not None else [x, y, z]
         self.move_targets.append(list(dest))
@@ -291,7 +295,7 @@ class Phase1MineReturnShelterDeathTests(unittest.TestCase):
         world.blocks[local] = "crafting_table"
 
         state.set_sealed_shelter({**state.get_sealed_shelter(), "work_stations": {"crafting_table": local}})
-        world.st["nearest_hostile"] = {"name": "zombie", "dist": 2}
+        world.st["nearest_hostile"] = {"name": "creeper", "dist": 2}
         state.set_status(world.status())
         self.assertFalse(skill.can_start(state))
         with self.assertRaisesRegex(Replan, "避难所当前不适合"):

@@ -8,6 +8,7 @@ import mcagent.loop  # noqa: F401
 from mcagent.loop.policy import RulePlanner
 from mcagent.runtime import State
 from mcagent.skills import base as skill_base
+from mcagent.skills.furnace_lease import lease_book_for
 from mcagent.skills.iron import SmeltIron, _OreExclusions
 from mcagent.skills.mine_return import return_to_surface_from_mine
 from mcagent.skills.mine_shaft import (
@@ -53,6 +54,10 @@ class _TunnelWorld(GridWorld):
     def find_blocks(self, types=None, radius=16, limit=8):
         return {"blocks": []}
 
+    def get_entities(self, radius=32, types=None):
+        mob = self.st.get("nearest_hostile")
+        return {"entities": [mob] if mob and mob["dist"] <= radius and (not types or mob["name"] in types) else []}
+
     def equip(self, item, slot="hand", *, stop_on=None):
         self.st["held"] = {"name": item}
         return {"equipped": item, "slot": slot}
@@ -71,7 +76,7 @@ class _TunnelWorld(GridWorld):
         self.dug.append(key)
         if collect and old == "stone":
             self.items["cobblestone"] = self.items.get("cobblestone", 0) + 1
-        return {"dug": old, "pos": list(key)}
+        return {"dug": old}  # §4.2: the dug block's coordinates are not the player's position.
 
     def place(self, item, pos=None, *, stop_on=None):
         key = (int(pos[0]), int(pos[1]), int(pos[2]))
@@ -454,8 +459,7 @@ class NightCheckMiningPolicyTests(unittest.TestCase):
                 planner = RulePlanner()
                 wait = planner.choose(state).skill
                 self.assertIsInstance(wait, NightShelter)
-                if ready:
-                    world.queue("get_entities", {"entities": []})
+                world.queue("get_entities", {"entities": []})
                 self.assertEqual(wait._wake_for_work(ex, state, state.snapshot(), state.get_sealed_shelter(),
                                                     time.monotonic()), ready)
                 if not ready:
@@ -477,6 +481,85 @@ class NightCheckMiningPolicyTests(unittest.TestCase):
                 self.assertIn((2, 65, 0), world.blocks)
                 self.assertEqual(world.blocks[0, 66, 0], "bedrock")
                 self.assertIsInstance(planner.choose(state).skill, NightShelter)
+
+    def _sealed_room(self, *, items, kind="alcove", health=20.0, nearest_hostile=None, stations=None):
+        pos = (0.5, 64.0, 0.5)
+        seal = ((-1, 64, 0), (-1, 65, 0))
+        if kind == "surface_box":
+            entrance, exit_cell = (0, 64, 0), (-1, 64, 0)
+            cap = (0, 66, 0)
+            shell = (cap, *((x, y, z) for x, z in ((-1, 0), (1, 0), (0, -1), (0, 1)) for y in (64, 65)))
+            overrides = dict.fromkeys(shell, "cobblestone")
+            plan = {"mode": kind, "exit": exit_cell, "placed": overrides.copy()}
+            surface_y = 64
+        else:
+            entrance = exit_cell = (-2, 64, 0)
+            cap = seal[-1]
+            overrides = dict.fromkeys(((0, 64, 0), (0, 65, 0), *((-2, y, 0) for y in range(64, 68))), "air")
+            overrides.update(dict.fromkeys(seal, "cobblestone"))
+            plan = {"mode": kind, "seal_cells": seal}
+            surface_y = 68
+        stations = stations or {}
+        overrides.update({cell: name for name, cell in stations.items()})
+        world = _TunnelWorld(pos=pos, overrides=overrides, items=items, surface_y=surface_y)
+        world.st.update(is_day=False, time_of_day=15000, health=health, nearest_hostile=nearest_hostile)
+        ex, state = world.session()
+        state.set_sealed_shelter({
+            "kind": kind, "dim": "overworld", "pos": pos, "cap": cap, "entrance": entrance,
+            "exit_cells": (exit_cell,), "exit_plan": plan, "work_stations": stations,
+        })
+        return world, ex, state
+
+    def test_sealed_mining_refuses_low_health_near_zombie_and_surface_box(self) -> None:
+        for kind, health, hostile in (
+            ("alcove", 13.9, None),
+            ("alcove", 20.0, {"name": "zombie", "dist": 3.5}),
+            ("surface_box", 20.0, None),
+        ):
+            with self.subTest(kind=kind, health=health, hostile=hostile):
+                _, _, state = self._sealed_room(
+                    items={"stone_pickaxe": 1, "cobblestone": 12},
+                    kind=kind, health=health, nearest_hostile=hostile,
+                )
+                self.assertEqual(RulePlanner().choose(state).skill.name, "night_shelter")
+
+    def test_healthy_sealed_cave_mines_up_to_pickaxe_stock_cap(self) -> None:
+        for pick, cap in (("wooden_pickaxe", 16), ("stone_pickaxe", 64)):
+            with self.subTest(pick=pick, cap=cap):
+                world, ex, state = self._sealed_room(
+                    items={pick: 1, "cobblestone": cap - 2, "cobbled_deepslate": 1},
+                )
+                planner = RulePlanner()
+                mine = planner.choose(state).skill
+                self.assertEqual(mine.name, "mine_stone")
+                drive(mine, ex, state)
+                self.assertEqual(len(world.dug), 1)
+                self.assertEqual(state.count("cobblestone") + state.count("cobbled_deepslate"), cap)
+                self.assertEqual(planner.choose(state).skill.name, "night_shelter")
+
+    def test_pending_local_furnace_lease_defers_mining_not_static_work(self) -> None:
+        furnace = (0, 65, -1)
+        world, _, state = self._sealed_room(
+            items={"stone_pickaxe": 1, "cobblestone": 12},
+            stations={"crafting_table": (1, 64, 0), "furnace": furnace},
+        )
+        planner = RulePlanner()
+        self.assertEqual(planner.choose(state).skill.name, "mine_stone")
+        book = lease_book_for(state)
+        book.register_lease(
+            furnace, input_item="raw_iron", count=1, consumer="smelt_shelter_iron",
+            ready_at=time.monotonic() + 600.0,
+        )
+        world.items["stick"] = 1
+        state.set_inventory(world.inventory())
+        craft = planner.choose(state).skill
+        self.assertEqual((craft.name, craft.args["item"]), ("craft_gear", "stone_sword"))
+
+        del world.items["stick"]
+        state.set_inventory(world.inventory())
+        self.assertEqual(planner.choose(state).skill.name, "night_shelter")
+        book.complete_lease(furnace)
+        self.assertEqual(planner.choose(state).skill.name, "mine_stone")
 
 
 if __name__ == "__main__":

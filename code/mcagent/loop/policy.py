@@ -32,13 +32,14 @@ from ..skills.nether_portal import nether_preflight_missing
 from ..skills.night_shelter import (
     NightShelter, NightShelterSiteBlocked, hostile_clear, is_night_pickaxe_window, is_night_shelter_window,
     safe_for_night_work,
-    safe_for_shelter_work, shelter_at_stance, shelter_hazard, should_open_shelter,
+    shelter_at_stance, shelter_hazard, should_open_shelter,
     _CAP_BLOCK_ORDER,
 )
 from ..skills.recipes import RECIPES
 from ..skills.shelter_work import (
     NIGHT_FALLBACK_COBBLE_CAP,
-    night_pickaxe_target, shelter_mining_safety_pause, shelter_mining_suspended, shelter_work_candidates,
+    night_pickaxe_target, shelter_mining_allowed, shelter_mining_safety_pause, shelter_mining_suspended,
+    shelter_work_candidates,
 )
 from ..skills.sightline import STATION_EYE_REACH, eye_to_block_dist
 from ..skills.survival_camp import _can_sleep_now
@@ -2165,11 +2166,11 @@ class RulePlanner:
         self._last_selected_goal_id = None
         return gid
 
-    def _shelter_work_ready(self, state: State, info: dict, now: float) -> bool:
+    def _shelter_work_ready(self, state: State, info: dict, now: float) -> Optional[str]:
         if self._environment_blocks:
             self.refresh_environment_blocks(state)
-        return any(self._try_make(name, args, state) is not None
-                   for name, args in shelter_work_candidates(state, info, now=now))
+        return next((name for name, args in shelter_work_candidates(state, info, now=now)
+                     if self._try_make(name, args, state) is not None), None)
 
     def _choose_shelter_work(self, state: State, st: Mapping[str, Any], info: dict) -> PlanDecision:
         opening = info.get("opening") or should_open_shelter(state, st)
@@ -2179,24 +2180,21 @@ class RulePlanner:
             if shelter_hazard(state, st) and (escape := self._choose_safety_escape(state)) is not None:
                 return escape
         else:
-            safe = safe_for_shelter_work(state, st)
-            if safe:
-                for name, args in shelter_work_candidates(state, info):
-                    if (skill := self._try_make(name, args, state)) is not None:
-                        return PlanDecision(skill, "rule", "夜间留在封口避难所就地作业")
-            pause = shelter_mining_safety_pause(state, info)
-            if pause or (safe and shelter_mining_suspended(info)):
-                if (wait := self._try_make("night_shelter", {}, state)) is not None:
-                    if pause:
-                        card_hit("C-249", "派发封口等待，采石须重新确认安全")
-                        return PlanDecision(wait, "rule", f"洞内采石暂挂，等待安全稳定 ({pause[1]})")
+            for name, args in shelter_work_candidates(state, info):
+                if (skill := self._try_make(name, args, state)) is not None:
+                    return PlanDecision(skill, "rule", "夜间留在封口避难所就地作业")
+            if (wait := self._try_make("night_shelter", {}, state)) is not None:
+                if pause := shelter_mining_safety_pause(state, info):
+                    card_hit("C-249", "派发封口等待，采石须重新确认安全")
+                    return PlanDecision(wait, "rule", f"洞内采石暂挂，等待安全稳定 ({pause[1]})")
+                if shelter_mining_suspended(info):
                     return PlanDecision(wait, "rule", "剥土预算已用尽，封口等待新石面或天亮")
-            if (safe and info.get("kind") != "surface_box"
-                    and best_pickaxe(state) in STONE_OR_BETTER_PICKS
-                    and total_cobble(state) >= NIGHT_FALLBACK_COBBLE_CAP
-                    and (wait := self._try_make("night_shelter", {}, state)) is not None):
-                card_hit("C-242", "封口洞内圆石已足，派发等待")
-                return PlanDecision(wait, "rule", "洞内圆石库存已足，封口等待可采矿石、室内作业或天亮")
+                if (shelter_mining_allowed(state, st, info)
+                        and best_pickaxe(state) in STONE_OR_BETTER_PICKS
+                        and total_cobble(state) >= NIGHT_FALLBACK_COBBLE_CAP):
+                    card_hit("C-242", "封口洞内圆石已足，派发等待")
+                    return PlanDecision(wait, "rule", "洞内圆石库存已足，封口等待可采矿石、室内作业或天亮")
+                return PlanDecision(wait, "rule", "封口等待安全作业或天亮")
         return PlanDecision(None, "idle", "封口避难所内驻留，等待安全作业或天亮",
                             idle_wake_on="day" if not opening else None)
 

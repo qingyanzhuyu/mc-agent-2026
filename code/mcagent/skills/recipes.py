@@ -294,16 +294,6 @@ def _table_position(ex: Executor, state: State) -> Generator[dict, None, list[in
     raise crafting_table_unavailable()
 
 
-def shelter_crafting_allowed(state: State, st: dict, shelter: dict) -> bool:
-    from .night_shelter import is_night_shelter_window, safe_for_night_work
-
-    return (
-        not shelter.get("opening")
-        and is_night_shelter_window(st)
-        and safe_for_night_work(state, st, clear_dist=5.0)
-    )
-
-
 def craft_recipe(
     ex: Executor, state: State, item: str, *, goal_qty: int = 1, shelter_only: bool = False,
     table_pos: Sequence[int] | None = None,

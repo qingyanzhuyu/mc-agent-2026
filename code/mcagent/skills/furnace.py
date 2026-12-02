@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Generator
+from collections.abc import Callable, Generator
 
 from ..runtime import Executor, Replan, State
 from .base import failure
@@ -24,6 +24,7 @@ def load_furnace(
     ex: Executor, state: State, target: dict, *, raw_item: str | None = None,
     raw_count: int = 0, fuel_item: str, fuel_count: int,
     view: dict | None = None, replace_fuel: bool = False, output_item: str | None = None,
+    check_safety: Callable[[], None] | None = None,
 ) -> Generator[dict, None, list[dict]]:
     """Load a new batch or refuel an observed batch. Inventory is checked per operation."""
     _positive_count(fuel_count)
@@ -32,6 +33,8 @@ def load_furnace(
     elif raw_count != 0:
         raise Replan("炉批原料数量缺少对应的原料物品")
     if view is None:
+        if check_safety is not None:
+            check_safety()
         view = yield from inspect_furnace(ex, target)
     pos = target.get("pos")
     if raw_item is not None and window_section(view, "input"):
@@ -57,8 +60,12 @@ def load_furnace(
             raise Replan(f"熔炉 {pos} output 槽观测不明确，停止装料")
         _positive_count(old_count)
         # §4.9: the server checks stack capacity and leaves the entire output if it won't fit.
+        if check_safety is not None:
+            check_safety()
         receipt, _, _ = yield from _take(ex, state, target, "output", old_item, old_count)
         receipts.append(receipt)
+        if check_safety is not None:
+            check_safety()
         view = yield from window_view(ex, target)
         if window_section(view, "output"):
             raise Replan(f"熔炉 {pos} output 仍有产物，停止装料")
@@ -74,6 +81,8 @@ def load_furnace(
             raise Replan(f"熔炉 {pos} fuel 槽观测不明确，停止换料")
         previous = state.count(old_item)
         try:
+            if check_safety is not None:
+                check_safety()
             take_receipt = yield from apply_window_ops(ex, state, target, [
                 {"op": "take", "from": "fuel"},
             ])
@@ -89,6 +98,8 @@ def load_furnace(
                 raise Replan(f"背包已满（inventory_full），熔炉 {pos} 换燃料仅部分取出 {old_item}，燃料槽仍有余量")
             raise Replan(f"熔炉 {pos} 换燃料时未确认收到 {old_count} 个 {old_item}")
     for to, item, count in inputs:
+        if check_safety is not None:
+            check_safety()
         receipts.append((yield from _put(ex, state, target, {
             "op": "put", "item": item, "count": count, "to": to,
         })))

@@ -440,7 +440,10 @@ class NightShelterSkillTests(unittest.TestCase):
                 self.assertTrue(info["mining_exhausted"])
                 self.assertTrue(state.is_in_sealed_shelter())
                 self.assertNotIn("mine_stone", [name for name, _ in shelter_work_candidates(state, info)])
-                self.assertIsNone(planner.choose(state).skill)
+                waiting = planner.choose(state).skill
+                self.assertIsInstance(waiting, NightShelter)
+                self.assertFalse(waiting.step(ex, state))
+                self.assertEqual(waiting.last["op"], "shelter_wait")
 
     def test_shelter_soft_budget_waits_for_safe_rock_despite_inventory_and_cooldown(self) -> None:
         world, ex, state = self._sealed_work_face("dirt", "dirt")

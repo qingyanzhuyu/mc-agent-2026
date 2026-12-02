@@ -432,6 +432,7 @@ def load_and_lease(
     count: int, fuel_item: str, fuel_count: int = 1, station_kind: str = "furnace",
     expected_output: str | None = None, consumer: str = "", reservation_book: Any = None,
     view: dict | None = None, replace_fuel: bool = False,
+    check_safety: Callable[[], None] | None = None,
 ) -> Generator[dict, None, FurnaceLease]:
     """Load a batch and register it without waiting for output."""
     kind = bare(station_kind).strip()
@@ -446,12 +447,14 @@ def load_and_lease(
     if book.get_lease(cell, dimension=dim) is not None:
         raise Replan(f"熔炉 {cell} 已有活跃租约，停止装料")
     if view is None:
+        if check_safety is not None:
+            check_safety()
         view = yield from window_view(ex, target)
     if bare(view.get("window")).strip() not in (kind, "furnace"):
         raise Replan(f"目标窗口 {view.get('window')!r} 与预期工作站 {kind} 不符")
     yield from load_furnace(
         ex, state, target, raw_item=raw, raw_count=count, fuel_item=fuel, fuel_count=fuel_count,
-        view=view, replace_fuel=replace_fuel, output_item=exp_out,
+        view=view, replace_fuel=replace_fuel, output_item=exp_out, check_safety=check_safety,
     )
     try:
         rec_fn = getattr(memo_for(state), "record_station", None)
@@ -485,12 +488,15 @@ def _window_open_timeout(exc: Replan) -> ApiError | None:
 def collect_leased(
     ex: Executor, state: State, lease: FurnaceLease, *, view: dict | None = None,
     window_origins: tuple[Cell, Cell] | None = None,
+    check_safety: Callable[[], None] | None = None,
 ) -> Generator[dict, None, int]:
     """Collect the witnessed output, including an early partial batch."""
     target = {"pos": list(lease.pos)}
     book = lease_book_for(state)
     with checked_smelting_station(ex, state, lease.pos, dimension=lease.dimension):
         if view is None:
+            if check_safety is not None:
+                check_safety()
             if window_origins is None:
                 view = yield from window_view(ex, target)
             else:
@@ -515,6 +521,8 @@ def collect_leased(
         available = window_amount(view, "output", out_item)
         collected = 0
         if available > 0:
+            if check_safety is not None:
+                check_safety()
             _, collected, _ = yield from _take(ex, state, target, "output", out_item, available)
         remaining = max(0, lease.count - collected)
         batch_done = remaining == 0 or not window_section(view, "input")
@@ -523,6 +531,8 @@ def collect_leased(
         if bucket_avail > 0:
             # Commit confirmed output before another interruptible window action.
             book.update_after_pickup(lease, count=remaining, wait_for_bucket=True, batch_done=batch_done)
+            if check_safety is not None:
+                check_safety()
             _, bucket_gained, _ = yield from _take(
                 ex, state, target, "fuel", "bucket", bucket_avail, allow_partial_on_full=True,
             )

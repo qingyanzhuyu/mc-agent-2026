@@ -43,6 +43,7 @@ if TYPE_CHECKING:
 _CARDINAL_DIRS: tuple[tuple[int, int], ...] = ((1, 0), (-1, 0), (0, 1), (0, -1))
 _BOX_FACES = tuple((dx, 0, dz) for dx, dz in _CARDINAL_DIRS) + ((0, -1, 0), (0, 1, 0))
 _WORK_POLL_S = 15.0
+_WORK_CREEPER_RADIUS = 8
 _MINING_SAFE_SAMPLE_GAP_S = 4.0
 _SPAWN_PIT_RADIUS = 2
 _LANDING_RADIUS = 6
@@ -129,7 +130,8 @@ _GUARANTEED_CAP_DROPS: frozenset[str] = frozenset({
     "blackstone", "basalt",
 })
 
-_BOX_FULL_BLOCKS = (_SOFT_DIG_BLOCKS | _HARD_DIG_BLOCKS | set(PLACEABLE_BLOCKS) | {"bedrock", "crafting_table"}) - {
+_BOX_STATIONS = ("crafting_table", "furnace", "smoker", "blast_furnace")
+_BOX_FULL_BLOCKS = (_SOFT_DIG_BLOCKS | _HARD_DIG_BLOCKS | set(PLACEABLE_BLOCKS) | {"bedrock", *_BOX_STATIONS}) - {
     "mud", "muddy_mangrove_roots", "farmland", "dirt_path", "soul_sand",
 }
 
@@ -426,6 +428,24 @@ def _dawn_reached(st: Mapping[str, Any]) -> bool:
 def should_open_shelter(state: "State", st: Mapping[str, Any]) -> bool:
     """派发出窖技能；黎明敌怪净空由技能在封口内轮询。"""
     return shelter_hazard(state, st) or (not state.in_safe_mode and _dawn_reached(st))
+
+
+def shelter_static_allowed(state: "State", st: Mapping[str, Any], info: Mapping[str, Any]) -> bool:
+    """State-only gate; observations must also confirm the seal and creeper clearance."""
+    hp = st.get("health")
+    hostile = st.get("nearest_hostile")
+    if isinstance(hostile, Mapping) and bare(hostile.get("name")) == "creeper":
+        dist = _hostile_dist(hostile, st.get("pos"))
+        if dist is None or dist <= _WORK_CREEPER_RADIUS:
+            return False
+    return (
+        bool(info.get("cap")) and not info.get("opening")
+        and st.get("ready") is not False and st.get("alive") is not False
+        and st.get("on_ground") is not False and not st.get("in_vehicle")
+        and not state.in_safe_mode and is_night_shelter_window(st) and not _dawn_reached(st)
+        and _is_finite_num(hp) and hp >= 4.0
+        and not shelter_hazard(state, st) and not state.get_recent_hurt(max_age_s=5.0)
+    )
 
 
 def _shelter_precondition_reason(state: "State") -> str:
@@ -875,6 +895,22 @@ def _plan_surface_box(snap, base, materials, reusable):
     return None
 
 
+def _plan_box_stations(snap, base, plan, state):
+    """Reserve only supported non-exit wall cells already in the construction order."""
+    exit_column = plan["exit"][::2]
+    walls = tuple(cell for cell in _box_shell(base)[1:] if cell[::2] != exit_column)
+    stations = {kind: cell for cell in walls if (kind := _block_name(snap.get(cell))) in _BOX_STATIONS}
+    slots = iter(cell for cell in plan["order"] if cell in walls and cell[1] == base[1]
+                 and _block_name(snap.get(cell)) in AIR
+                 and _box_solid(snap.get((cell[0], cell[1] - 1, cell[2]))))
+    for kind in _BOX_STATIONS:
+        if kind not in stations and state.count(kind):
+            if (cell := next(slots, None)) is None:
+                break
+            stations[kind] = cell
+    return stations
+
+
 def _protect_spawn_floor(snap: dict[tuple[int, int, int], dict], spawn: Optional[Sequence[int]]) -> None:
     if spawn is not None:
         floor = (spawn[0], spawn[1] - 1, spawn[2])
@@ -945,6 +981,7 @@ def _probe_shelter(
                 return None, snap
             if (plan := _plan_surface_box(snap, origin, box_count, reusable)) is not None:
                 plan["items"] = box_items
+                plan["wall_stations"] = _plan_box_stations(snap, origin, plan, state)
                 return plan, snap
     return None, snap
 
@@ -1060,7 +1097,7 @@ class NightShelter(Skill):
     goal = "safety:night_shelter"
     verified = "live"
     cooldown_s = 15.0
-    work_ready: Optional[Callable[["State", dict, float], bool]] = None
+    work_ready: Optional[Callable[["State", dict, float], Optional[str]]] = None
 
     @classmethod
     def blocked(cls, state: "State") -> str:
@@ -1147,7 +1184,7 @@ class NightShelter(Skill):
     def _place_cell(
         self, ex: "Executor", state: "State", item: str, cell: tuple[int, int, int], *,
         stand_cell: tuple[int, int, int], dim: str, shelter: Optional[dict] = None,
-        box_items: Optional[Sequence[str]] = None,
+        box_items: Optional[Sequence[str]] = None, optional_station: bool = False,
     ):
         stop_on = ("hurt", "death") if box_items is not None else ("death",)
         st = self._cap_status(ex, state, stand_cell, dim)
@@ -1189,7 +1226,9 @@ class NightShelter(Skill):
                 code, _ = failure(exc)
                 if code == "protected_region":
                     record_protected_cell(cell, memo_for(state), dim)
-                if code != "place_failed" or "抢占" in str(exc):
+                if "抢占" in str(exc) or (code != "place_failed" and not (
+                    optional_station and code in ("no_support", "use_window_api", "missing_item", "blocked_by_self")
+                )):
                     raise
                 placed = _block_name(ex.client.get_block(pos, use_cache=False))
                 if placed in (first_item, item):
@@ -1209,7 +1248,7 @@ class NightShelter(Skill):
                 st = self._cap_status(ex, state, stand_cell, dim)
                 can_place = self._can_place_cap(ex, st, cell)
                 shifted = False
-                if backup is None or not can_place:
+                if (backup is None or not can_place) and not optional_station:
                     before = feet_pos(st)
                     yield from self._adjust_cap_stance(ex, st, stand_cell, retry=True)
                     st = self._cap_status(ex, state, stand_cell, dim)
@@ -1580,41 +1619,36 @@ class NightShelter(Skill):
                 failed.append(side)
         raise self._route_blocked("避难所出口", failed)
 
-    @staticmethod
-    def _work_enclosed(ex, state, info) -> bool:
-        from .shelter_work import shelter_seals_intact
-
-        if not shelter_seals_intact(ex, state, info):
-            return False
-        # /status 的最近敌怪可能是另一个生物。
-        try:
-            return ex.client.get_entities(radius=8, types=["creeper"]).get("entities") == []
-        except ApiError as exc:
-            if exc.code in ("not_loaded", "not_ready"):
-                return False
-            raise
-
     def _wake_for_work(self, ex: "Executor", state: "State", st, info, now: float) -> bool:
         from .registry import make
         from .shelter_work import (
-            clear_shelter_mining_safety_pause, night_pickaxe_target, observe_shelter_table,
-            refresh_shelter_mining_evidence, shelter_mining_safety_pause, shelter_work_candidates,
+            clear_shelter_mining_safety_pause, observe_shelter_stations, refresh_shelter_mining_evidence,
+            shelter_mining_allowed, shelter_mining_probe_due, shelter_mining_safety_pause, shelter_station_needs,
+            shelter_surroundings_clear, shelter_work_candidates,
         )
 
-        if info["kind"] == "surface_box" or not safe_for_shelter_work(state, st):
+        if not shelter_static_allowed(state, st, info):
             self._mining_safe_sample = None
             return False
         refresh_inventory(ex, state)
-        if (best_pickaxe(state) is None and night_pickaxe_target(state) is None
-                and night_pickaxe_target(state, assume_no_table=False) is not None):
-            info = observe_shelter_table(ex, state, st, info)
-        refresh_shelter_mining_evidence(ex, state, st, info, now=now)
-        pause = shelter_mining_safety_pause(state, info)
+        mining_safe = shelter_mining_allowed(state, st, info)
+        pause = shelter_mining_safety_pause(state, info) if mining_safe else None
+        check_face = mining_safe and shelter_mining_probe_due(state, info, now=now)
+        if not mining_safe:
+            self._mining_safe_sample = None
+        kinds = shelter_station_needs(state, info, now=now)
+        if not (kinds or pause or check_face or next(shelter_work_candidates(state, info, now=now), None)):
+            return False
+        if not shelter_surroundings_clear(ex, state, info):
+            self._mining_safe_sample = None
+            return False
+        previous_stations = info.get("work_stations", {})
+        if kinds:
+            info = observe_shelter_stations(ex, state, st, info, kinds)
+        if check_face:
+            refresh_shelter_mining_evidence(ex, state, st, info, now=now)
         if pause:
-            if not self._work_enclosed(ex, state, info):
-                self._mining_safe_sample = None
-                return False
-            sample = self._mining_safe_sample
+            sample = getattr(self, "_mining_safe_sample", None)
             if sample is None or sample[0] != pause or state.last_hurt_at > sample[1]:
                 self._mining_safe_sample = (pause, now)
             elif now - sample[1] >= _MINING_SAFE_SAMPLE_GAP_S:
@@ -1624,22 +1658,37 @@ class NightShelter(Skill):
         if self.work_ready is not None:
             ready = self.work_ready(state, info, now)
         else:
-            ready = any(
-                not skill.is_cooling(state) and not skill.blocked(state) and skill.can_start(state)
-                for name, args in shelter_work_candidates(state, info, now=now)
+            ready = next((
+                name for name, args in shelter_work_candidates(state, info, now=now)
                 if (skill := make(name, args)) is not None
-            )
-        return ready and (bool(pause) or self._work_enclosed(ex, state, info))
+                and not skill.is_cooling(state) and not skill.blocked(state) and skill.can_start(state)
+            ), None)
+        if ready and ready != "mine_stone":
+            if info["kind"] == "surface_box":
+                card_hit("C-243", f"地表围盒唤醒 {ready}")
+            elif not mining_safe:
+                card_hit("C-243", f"放宽静态门槛后唤醒 {ready}")
+            elif previous_stations != info.get("work_stations", {}):
+                card_hit("C-243", f"发现本洞工位后唤醒 {ready}")
+        elif (not ready and kinds and kinds.isdisjoint(info.get("work_stations", {}))
+              and not getattr(self, "_no_station_wait", False)):
+            self._no_station_wait = True
+            card_hit("C-243", "没有可用室内工位，维持封口等待")
+        return ready is not None
 
     def _wait_inside(self, ex: "Executor", state: "State"):
+        from .shelter_work import next_shelter_lease_check
+
         now = time.monotonic()
         deadline = now + self.args["max_wait_s"]
         next_work_check = now + _WORK_POLL_S
+        last_work_check = -math.inf
+        lease_due = next_shelter_lease_check(state, state.get_sealed_shelter(), after=last_work_check)
         interval = self.args["poll_interval_s"]
         dawn_deadline: Optional[float] = None
         self._mining_safe_sample = None
         while True:
-            work_due = time.monotonic() >= next_work_check
+            work_due = time.monotonic() >= min(next_work_check, lease_due)
             status_at = state.status_at
             st = state.refresh_status(ex.client, max_age_s=0 if work_due else min(1.0, interval * 0.5))
             fresh_work_status = work_due and state.status_at > status_at
@@ -1652,7 +1701,8 @@ class NightShelter(Skill):
                 return "emergency"
             dawn = not state.in_safe_mode and _dawn_reached(st)
             if self._mining_safe_sample and (
-                dawn or not safe_for_shelter_work(state, st) or state.last_hurt_at > self._mining_safe_sample[1]
+                dawn or not shelter_static_allowed(state, st, info) or not safe_for_shelter_work(state, st)
+                or state.last_hurt_at > self._mining_safe_sample[1]
             ):
                 self._mining_safe_sample = None
             wake_deadline = deadline
@@ -1672,17 +1722,23 @@ class NightShelter(Skill):
                 continue
 
             now = time.monotonic()
-            if work_due:
+            if not dawn and fresh_work_status:
+                last_work_check = now
+                lease_woke_early = lease_due < next_work_check
                 next_work_check = now + _WORK_POLL_S
-                if (not dawn and info["kind"] != "surface_box" and fresh_work_status
-                        and self._wake_for_work(ex, state, st, info, now)):
+                if self._wake_for_work(ex, state, st, info, now):
+                    if lease_woke_early:
+                        card_hit("C-243", "本洞炉批到期早于例行拍，提前复核唤醒")
                     return "stay"
+                info = state.get_sealed_shelter()
+                now = time.monotonic()
+            lease_due = next_shelter_lease_check(state, info, after=last_work_check) if not dawn else math.inf
             remaining = wake_deadline - now
             if remaining <= 0:
                 return "exit" if dawn else "stay"
             if interval > 0:
-                if not dawn and info["kind"] != "surface_box":
-                    remaining = min(remaining, next_work_check - now)
+                if not dawn:
+                    remaining = min(remaining, min(next_work_check, lease_due) - now)
                 if remaining > 0:
                     time.sleep(min(interval, remaining))
             yield rec("shelter_wait", {"mode": info["kind"], "tod": st.get("time_of_day"), "hp": hp})
@@ -1882,6 +1938,7 @@ class NightShelter(Skill):
         dim, base = info["dim"], info["entrance"]
         plan = info["exit_plan"]
         x, y, z = base
+        station_cells = {cell: kind for kind, cell in plan["wall_stations"].items()}
         st = self._cap_status(ex, state, base, dim)
         px, _, pz = feet_pos(st)
         if max(abs(px - (x + 0.5)), abs(pz - (z + 0.5))) > 0.18:
@@ -1920,15 +1977,34 @@ class NightShelter(Skill):
             item = next((item for item in materials if state.count(item)), None)
             if item is None:
                 raise Replan("围盒剩余建材不足")
+            station = station_cells.get(cell)
+            optional = (
+                station is not None and state.count(station)
+                and self._can_place_cap(ex, self._cap_status(ex, state, base, dim), cell)
+                and _block_name(ex.client.get_block(list(cell), use_cache=False)) in AIR
+            )
             placed[cell] = yield from self._place_cell(
-                ex, state, item, cell, stand_cell=base, dim=dim, box_items=materials,
+                ex, state, station if optional else item, cell, stand_cell=base, dim=dim,
+                box_items=materials, optional_station=optional,
             )
         shell = _box_shell(base)
         snap = voxel_cache_for(state).get_blocks_batch(ex.client, shell, dimension=dim, force=True)
         if (not all(_box_solid(snap.get(cell)) for cell in shell)
                 or any(cell in shell and _block_name(snap.get(cell)) != item for cell, item in placed.items())):
             raise Replan("未确认围盒四壁与屋顶封闭")
-        state.set_sealed_shelter({**info, "entered_at": time.monotonic(), "exit_plan": {**plan, "placed": placed}})
+        st = self._cap_status(ex, state, base, dim) if station_cells else None
+        stations = {
+            kind: cell for cell, kind in station_cells.items()
+            if _block_name(snap.get(cell)) == kind and can_reach_block(ex, st, cell, cache=snap)
+        }
+        if stations:
+            card_hit("C-243", "围盒非出口侧壁确认可用工位")
+        # Alternate dawn exits may use other walls, but must never dismantle a workstation.
+        removable = {cell: item for cell, item in placed.items() if item not in _BOX_STATIONS}
+        state.set_sealed_shelter({
+            **info, "entered_at": time.monotonic(), "work_stations": stations,
+            "exit_plan": {**plan, "placed": removable, "seal_cells": shell},
+        })
 
     def _leave_shallow_pit(self, ex: "Executor", state: "State", origin: tuple[int, int, int], *, dim: str):
         fx, fy, fz = origin

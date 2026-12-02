@@ -1,4 +1,4 @@
-"""Offline regressions for dusk pick crafting, shelter handoff and rocky shelters."""
+"""Offline regressions for sealed night work, dusk crafting, and rocky shelters."""
 import math
 from types import SimpleNamespace
 import unittest
@@ -8,11 +8,13 @@ from mcagent.client import ApiError
 from mcagent.loop.policy import RulePlanner
 from mcagent.runtime import EnvBlocked, Replan
 from mcagent.skills import base as skill_base
+from mcagent.skills.furnace_lease import lease_book_for
 from mcagent.skills.night_shelter import NightShelter
 from mcagent.skills.shelter_work import shelter_crafting_table
 from mcagent.skills.testing import drive
 from mcagent.skills.world_memo import reset_all_world_memos
 from tests.test_night_shelter_and_speed import _ShelterGridWorld, _flat_terrain, _make_state
+from tests.test_sprint15_shelter_and_fixes import _Sprint15World
 
 
 def _rock_floor():
@@ -52,7 +54,7 @@ class _NightWorld(_ShelterGridWorld):
     def place(self, item, pos=None, *, stop_on=None):
         target = tuple(pos)
         self.placement_requests.append((target, item))
-        supports = {"stone", "dirt", "cobblestone", "grass_block", "crafting_table"}
+        supports = {"stone", "dirt", "cobblestone", "grass_block", "crafting_table", "furnace"}
         if not any(self.blocks.get(tuple(a + b for a, b in zip(target, delta))) in supports
                    for delta in ((1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0, -1))):
             raise ApiError("no_support", f"no face-adjacent support at {target}")
@@ -71,6 +73,59 @@ class _NightWorld(_ShelterGridWorld):
         self.items["stick"] -= 2
         self.items[item] = 1
         return {"crafted": item, "gained": 1}
+
+
+class _ProductiveWorld(_NightWorld):
+    def __init__(self, *, blocks, items, zombie_dist=3.5, **kwargs):
+        super().__init__(blocks=blocks, items=items, **kwargs)
+        zombie = {"name": "zombie", "dist": zombie_dist}
+        self.st.update(health=8.8, nearest_hostile=zombie)
+        self.hostiles = [zombie]
+        self.approach_on_sleep = False
+        self.furnace_in, self.furnace_fuel, self.furnace_out = {}, {}, {}
+        self.containers = {}
+        self.pending_smelt = None
+
+    window_view = _Sprint15World.window_view
+    window_act = _Sprint15World.window_act
+
+    def sleep(self, seconds):
+        super().sleep(seconds)
+        if self.approach_on_sleep:
+            self.st["nearest_hostile"]["dist"] = 3.5
+            self.approach_on_sleep = False
+        if (lease := self.pending_smelt) is not None and self.now >= lease.ready_at:
+            self.furnace_in[lease.pos].clear()
+            self.furnace_fuel[lease.pos].clear()
+            self.furnace_out[lease.pos] = {lease.expected_output: lease.count}
+            self.pending_smelt = None
+
+    def craft(self, item, count=1, *, stop_on=None):
+        x, y, z = map(math.floor, self.st["pos"])
+        table = any(
+            self.blocks.get((x + dx, y + dy, z + dz)) == "crafting_table"
+            for dx, dz in ((-1, 0), (1, 0), (0, -1), (0, 1)) for dy in (0, 1)
+        )
+        if item != "iron_boots" or count != 1 or not table or self.items.get("iron_ingot", 0) < 4:
+            raise ApiError("missing_ingredients", "need four ingots and an adjacent table")
+        self.calls.append(("craft", {"item": item}))
+        self.items["iron_ingot"] -= 4
+        self.items[item] = 1
+        return {"crafted": item, "gained": 1}
+
+    def cave(self, *, cap="stone"):
+        for x, z in ((-1, 0), (1, 0), (0, -1), (0, 1)):
+            self.blocks[x, 64, z] = self.blocks[x, 65, z] = "stone"
+        self.blocks.update({
+            (0, 66, 0): cap, (-1, 65, 0): "crafting_table", (0, 65, -1): "furnace",
+            (2, 65, 0): "crafting_table", (0, 65, 2): "furnace",  # beyond solid walls
+        })
+        ex, state = self.session()
+        state.set_sealed_shelter({
+            "pos": (0, 64, 0), "dim": "overworld", "kind": "dig3_fill1", "cap": (0, 66, 0),
+            "exit_plan": {"seal_cells": ((0, 66, 0),)},
+        })
+        return ex, state
 
 
 class NightProductiveAndBoxTests(unittest.TestCase):
@@ -277,3 +332,215 @@ class NightProductiveAndBoxTests(unittest.TestCase):
         self.assertIn((1, 65, 0), world.uncached)
         self.assertEqual(tuple(map(math.floor, world.st["pos"])), (1, 63, 0))
         self.assertIsNone(state.get_sealed_shelter())
+
+    def _choose_wait(self, state):
+        waiting = self.planner.choose(state).skill
+        self.assertIsInstance(waiting, NightShelter)
+        return waiting
+
+    def _produce_at_local_stations(self, world, ex, state, *, furnace):
+        book = lease_book_for(state)
+        first_act = len(ex.acts)
+        first_call = len(world.calls)
+        stance = tuple(world.st["pos"])
+        with (
+            patch.object(book, "_clock", lambda: world.now),
+            patch("mcagent.skills.shelter_work.monotonic", side_effect=lambda: world.now),
+        ):
+            craft = self.planner.choose(state).skill
+            self.assertEqual((craft.name, craft.args["item"]), ("craft_iron_gear", "iron_boots"))
+            drive(craft, ex, state)
+            self.assertEqual(state.count("iron_boots"), 1)
+            self.assertEqual(state.count("iron_ingot"), 3)
+
+            for name, raw, output in (
+                ("gather_food", "beef", "cooked_beef"),
+                ("smelt_shelter_iron", "raw_iron", "iron_ingot"),
+            ):
+                with self.subTest(batch=raw):
+                    work = self.planner.choose(state).skill
+                    self.assertEqual(work.name, name)
+                    before = state.count(output)
+                    drive(work, ex, state)
+                    self.assertEqual(world.furnace_in[furnace], {raw: 1})
+                    self.assertEqual(world.furnace_fuel[furnace], {"coal": 1})
+                    self.assertEqual(state.count(raw), 0)
+                    self.assertEqual(state.count(output), before)
+                    lease = book.get_lease(furnace)
+                    self.assertIsNotNone(lease)
+                    self.assertEqual((lease.consumer, lease.expected_output), (name, output))
+                    self.assertGreater(lease.ready_at, world.now)
+                    self.assertLess(lease.ready_at - world.now, 15)
+                    world.pending_smelt = lease
+
+                    self._run(world, self._choose_wait(state), ex, state)
+                    self.assertEqual(world.now, lease.ready_at)
+                    self.assertEqual(world.furnace_out[furnace], {output: 1})
+                    self.assertEqual(state.count(output), before)
+                    pickup = self.planner.choose(state).skill
+                    self.assertEqual(pickup.name, name)
+                    drive(pickup, ex, state)
+                    self.assertEqual(state.count(output), before + 1)
+                    self.assertEqual(world.furnace_out[furnace].get(output, 0), 0)
+                    self.assertIsNone(book.get_lease(furnace))
+
+        calls = world.calls[first_call:]
+        self.assertEqual({tuple(req["target"]["pos"]) for op, req in calls if op.startswith("window_")}, {furnace})
+        self.assertEqual(
+            [(op["from"], op["item"], op["count"])
+             for method, req in calls if method == "window_act" for op in req["ops"] if op["op"] == "take"],
+            [("output", "cooked_beef", 1), ("output", "iron_ingot", 1)],
+        )
+        self.assertTrue({"dig", "move_to", "control", "place"}.isdisjoint(ex.acts[first_act:]))
+        self.assertEqual(tuple(world.st["pos"]), stance)
+        self.assertTrue(state.is_in_sealed_shelter())
+
+    def test_low_health_cave_wakes_from_refreshed_stock_and_finishes_local_work(self):
+        world = _ProductiveWorld(blocks=_rock_floor(), items={"stone_pickaxe": 1})
+        ex, state = world.cave()
+        waiting = self._choose_wait(state)
+        world.items.update(iron_ingot=7, beef=1, raw_iron=1, coal=2)
+        self.assertEqual(state.count("iron_ingot"), 0)
+        self._run(world, waiting, ex, state)
+        self.assertEqual(world.now, 15)
+        self.assertEqual(state.count("iron_ingot"), 7)
+        self.assertEqual(
+            state.get_sealed_shelter()["work_stations"],
+            {"crafting_table": (-1, 65, 0), "furnace": (0, 65, -1)},
+        )
+        self._produce_at_local_stations(world, ex, state, furnace=(0, 65, -1))
+        self.assertEqual(world.blocks[(0, 66, 0)], "stone")
+        self._choose_wait(state)
+        self.assertTrue({"dig", "move_to", "control", "place"}.isdisjoint(ex.acts))
+
+    def test_real_box_supports_carried_or_existing_workstations_and_keeps_them_at_dawn(self):
+        for reuse_table in (False, True):
+            with self.subTest(reuse_table=reuse_table):
+                blocks = _rock_floor()
+                items = {"cobblestone": 10, "furnace": 1, "iron_ingot": 7, "beef": 1, "raw_iron": 1, "coal": 2}
+                if reuse_table:
+                    blocks[(-1, 65, 0)] = "crafting_table"
+                else:
+                    items["crafting_table"] = 1
+                world = _ProductiveWorld(blocks=blocks, items=items, zombie_dist=20.0)
+                world.approach_on_sleep = True  # build with clear space; wake with the zombie at 3.5
+                ex, state = world.session()
+                self._run(world, self._choose_wait(state), ex, state)
+                self.assertEqual(world.now, 15)
+                self.assertEqual(state.snapshot()["nearest_hostile"]["dist"], 3.5)
+                info = state.get_sealed_shelter()
+                self.assertEqual(info["kind"], "surface_box")
+                stations = info["work_stations"]
+                self.assertEqual(set(stations), {"crafting_table", "furnace"})
+                for kind, cell in stations.items():
+                    x, y, z = cell
+                    self.assertEqual(world.blocks[cell], kind)
+                    self.assertEqual(abs(x) + abs(z), 1)
+                    self.assertNotEqual(cell[::2], info["exit_cells"][0][::2])
+                    if kind == "crafting_table" and reuse_table:
+                        self.assertEqual(cell, (-1, 65, 0))
+                        self.assertNotIn((cell, kind), world.placement_requests)
+                    else:
+                        self.assertIn((cell, kind), world.placement_requests)
+                        self.assertEqual(world.blocks[x, y - 1, z], "stone")
+                        self.assertEqual(state.count(kind), 0)
+                self._produce_at_local_stations(world, ex, state, furnace=stations["furnace"])
+
+                # Even with a pick and clearance now, no work remains except waiting for dawn.
+                world.items["stone_pickaxe"] = 1
+                world.st["health"] = 20.0
+                del world.st["nearest_hostile"]
+                world.hostiles.clear()
+                state.set_status(world.status())
+                state.set_inventory(world.inventory())
+                steps = self._run(world, self._choose_wait(state), ex, state)
+                self.assertGreaterEqual(world.now, world.dawn_at)
+                self.assertIsNone(state.get_sealed_shelter())
+                self.assertIn(tuple(map(math.floor, world.st["pos"])), info["exit_cells"])
+                for kind, cell in stations.items():
+                    self.assertEqual(world.blocks[cell], kind)
+                    self.assertNotIn(cell, {tuple(step["pos"]) for step in steps if step["op"] == "dig"})
+
+    def test_wake_denials_leave_room_sealed_and_no_material_skips_station_scans(self):
+        for risk in ("no_material", "hidden_creeper", "recent_hurt", "broken_seal", "critical_health"):
+            with self.subTest(risk=risk):
+                items = {} if risk == "no_material" else {"raw_iron": 1, "coal": 1}
+                world = _ProductiveWorld(blocks=_rock_floor(), items=items)
+                if risk == "critical_health":
+                    world.st["health"] = 3.9
+                if risk == "hidden_creeper":
+                    world.hostiles.append({"name": "creeper", "dist": 8.0})
+                ex, state = world.cave(cap="air" if risk == "broken_seal" else "stone")
+                if risk == "recent_hurt":
+                    state.last_hurt_at = 95.1
+                    state.last_hurt_info = {"source": "mob_attack"}
+                # The status timestamp advances during the poll, while hurt is still just under 5 s old.
+                with (
+                    patch("mcagent.runtime.time.monotonic", side_effect=lambda: 100 + world.now / 1000),
+                    patch.object(world, "get_block", wraps=world.get_block) as block_reads,
+                    patch.object(world, "find_blocks", wraps=world.find_blocks) as block_search,
+                ):
+                    steps = self._run(world, NightShelter(max_wait_s=16), ex, state)
+                self.assertEqual(world.now, 16)
+                self.assertIn("shelter_wait", [step["op"] for step in steps])
+                self.assertIsNotNone(state.get_sealed_shelter())
+                self.assertEqual(ex.acts, [])
+                if risk == "no_material":
+                    block_search.assert_not_called()
+                    self.assertLessEqual({tuple(call.args[0]) for call in block_reads.call_args_list}, {(0, 66, 0)})
+
+    def test_optional_furnace_placement_failure_still_completes_the_box(self):
+        world = _ProductiveWorld(
+            blocks=_rock_floor(), items={"cobblestone": 10, "furnace": 1, "raw_iron": 1, "coal": 1},
+            zombie_dist=6.5, dawn_at=25,
+        )
+        ex, state = world.session()
+        place = world.place
+        refused = []
+
+        def reject_furnace(item, pos=None, *, stop_on=None):
+            if item == "furnace":
+                refused.append(tuple(pos))
+                raise ApiError("no_support", "station placement refused")
+            return place(item, pos, stop_on=stop_on)
+
+        # Give the dawn exit a clear exterior without changing the construction setup.
+        world.st.pop("nearest_hostile")
+        world.hostiles.clear()
+        state.set_status(world.status())
+        with patch.object(world, "place", side_effect=reject_furnace):
+            steps = self._run(world, self._choose_wait(state), ex, state)
+        self.assertTrue(refused)
+        self.assertTrue(all(world.blocks.get(cell) == "cobblestone" for cell in refused))
+        self.assertIn("shelter_wait", [step["op"] for step in steps])
+        self.assertGreaterEqual(world.now, world.dawn_at)
+        self.assertNotIn("window/view", ex.acts)
+        self.assertEqual(state.count("furnace"), 1)
+        self.assertEqual(state.count("raw_iron"), 1)
+        self.assertIsNone(state.get_sealed_shelter())
+
+    def test_due_local_output_beats_craft_but_cannot_be_taken_after_losing_stance(self):
+        for name, raw, output in (
+            ("gather_food", "beef", "cooked_beef"),
+            ("smelt_shelter_iron", "raw_iron", "iron_ingot"),
+        ):
+            with self.subTest(batch=raw):
+                world = _ProductiveWorld(blocks=_rock_floor(), items={"iron_ingot": 7})
+                ex, state = world.cave()
+                furnace = (0, 65, -1)
+                state.set_sealed_shelter({
+                    **state.get_sealed_shelter(), "work_stations": {"furnace": furnace, "crafting_table": (-1, 65, 0)},
+                })
+                self.assertEqual(self.planner.choose(state).skill.name, "craft_iron_gear")
+                book = lease_book_for(state)
+                book.register_lease(furnace, input_item=raw, expected_output=output, count=1, ready_at=0, consumer=name)
+                world.furnace_out[furnace] = {output: 1}
+                pickup = self.planner.choose(state).skill
+                self.assertEqual(pickup.name, name)
+                self.assertFalse(pickup.step(ex, state))
+                self.assertEqual(pickup.last["op"], "window_view")
+                world.st["pos"] = [4.5, 64.0, 0.5]
+                with self.assertRaises(Replan):
+                    drive(pickup, ex, state)
+                self.assertEqual(world.furnace_out[furnace], {output: 1})
+                self.assertNotIn("window/act", ex.acts)

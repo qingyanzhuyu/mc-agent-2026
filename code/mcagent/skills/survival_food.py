@@ -17,7 +17,7 @@ from .furnace_lease import (
     lease_book_for, smelt_output_for, smelt_seconds_per_item,
 )
 from .items import bare
-from .night_shelter import is_night_shelter_window, safe_for_night_work, shelter_at_stance
+from .night_shelter import is_night_shelter_window, shelter_at_stance, shelter_static_allowed
 from .observations import observe_block
 from .registry import register
 from .sightline import (
@@ -278,6 +278,7 @@ class GatherFood(Skill):
         "target_restore": Param(int, "目标食物总回复量（32点≈两天）", default=TWO_DAY_FOOD_RESTORE, min=4, max=64),
         "cook": Param(bool, "是否尽量烹煮原料", default=True),
         "hunt": Param(bool, "不足时是否外出狩猎或采食（仅烹煮/取炉时设为False）", default=True),
+        "shelter_only": Param(bool, "只允许在封口避难所原地烹煮或取炉", default=False),
     }
     goal = "survival:gather_food"
     verified = "live"
@@ -298,11 +299,14 @@ class GatherFood(Skill):
     def can_start(self, state) -> bool:
         st = state.snapshot()
         if (shelter := shelter_at_stance(state, st)) is not None:
+            from .shelter_work import shelter_food_ready
+
             return (
-                self.args["cook"] and not self.args["hunt"] and not shelter.get("opening")
-                and is_night_shelter_window(st) and safe_for_night_work(state, st, clear_dist=5.0)
-                and has_cookable_food(state)
+                self.args["cook"] and not self.args["hunt"] and shelter_static_allowed(state, st, shelter)
+                and shelter_food_ready(state, st, shelter)
             )
+        if self.args["shelter_only"]:
+            return False
         if not self.args["hunt"]:
             return bool(self.args["cook"] and has_cookable_food(state))
         target = self.args["target_restore"]
@@ -340,7 +344,7 @@ class GatherFood(Skill):
             or effective_food_restore(state) > self._before_effective
         )
 
-    def _collect_food_leases(self, ex, state, deadline: float, *, local_status=None):
+    def _collect_food_leases(self, ex, state, deadline: float):
         book = lease_book_for(state)
         for lease in _food_leases(state, ready_only=True):
             if monotonic() >= deadline:
@@ -351,14 +355,10 @@ class GatherFood(Skill):
                 book.complete_lease(pos, dimension=dim)
                 self._lease_pickup_failure = f"熟食熔炉 {lease.pos} 已不存在"
                 continue
-            if local_status is None:
-                reached = yield from _reach_block(ex, state, pos, STATION_EYE_REACH, deadline=deadline)
-                if monotonic() >= deadline:
-                    return
-                st = state.snapshot() if reached else state.refresh_status(ex.client, max_age_s=0)
-            else:
-                st = local_status
-                reached = can_reach_block(ex, st, pos, reach=STATION_EYE_REACH)
+            reached = yield from _reach_block(ex, state, pos, STATION_EYE_REACH, deadline=deadline)
+            if monotonic() >= deadline:
+                return
+            st = state.snapshot() if reached else state.refresh_status(ex.client, max_age_s=0)
             if _state_dim(st) != dim:
                 raise Replan("回炉期间维度已变化")
             if monotonic() >= deadline:
@@ -722,19 +722,16 @@ class GatherFood(Skill):
         self._before_cooked, self._loaded_furnace = cooked_food_count(state), False
         self._lease_pickup_failure = ""
         self._lease_unreachable = False
-        if shelter_at_stance(state, st) is not None:
+        if self.args["shelter_only"] or shelter_at_stance(state, st) is not None:
             if not self.args["cook"] or self.args["hunt"]:
                 raise Replan("封口避难所内只允许原地烹煮或取回熟食，不外出补粮")
-            from .shelter_work import load_in_shelter, require_shelter_worksite
+            from .shelter_work import smelt_in_shelter
 
-            st, _ = require_shelter_worksite(ex, state)
-            yield from self._collect_food_leases(ex, state, deadline, local_status=st)
-            if (monotonic() < deadline and not self._made_progress(state)
-                    and state.count(raw_item := _cooking_input(state)) and _has_cooking_fuel(state)):
-                cooked_item = smelt_output_for(raw_item, RAW_MEAT_TO_COOKED.get(raw_item))
-                self._loaded_furnace = yield from load_in_shelter(
-                    ex, state, input_item=raw_item, output_item=cooked_item, kinds=_FOOD_STATIONS, consumer=self.name,
-                )
+            raw_item = _cooking_input(state)
+            self._loaded_furnace = yield from smelt_in_shelter(
+                ex, state, input_item=raw_item, output_item=smelt_output_for(raw_item, RAW_MEAT_TO_COOKED.get(raw_item)),
+                kinds=_FOOD_STATIONS, consumer=self.name,
+            )
         else:
             yield from self._cook_food(ex, state, deadline)
         if not self.args["hunt"]:

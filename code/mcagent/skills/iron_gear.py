@@ -5,7 +5,7 @@ from ..runtime import Replan
 from .base import Param, Skill, rec
 from .camp_plan import armor_equip_slot_for
 from .mine_return import ensure_crafting_table_ready
-from .night_shelter import shelter_at_stance
+from .night_shelter import shelter_at_stance, shelter_static_allowed
 from .recipes import (
     RECIPES,
     _ingredient_items,
@@ -14,7 +14,6 @@ from .recipes import (
     craft_recipe,
     crafting_table_unavailable,
     has_craft_materials,
-    shelter_crafting_allowed,
 )
 from .registry import register
 from .world_memo import ALL_LOG_BLOCKS
@@ -68,7 +67,7 @@ class CraftIronGear(Skill):
     def blocked(cls, state):
         st = state.snapshot()
         shelter = shelter_at_stance(state, st)
-        if shelter is not None and not shelter_crafting_allowed(state, st, shelter):
+        if shelter is not None and not shelter_static_allowed(state, st, shelter):
             return "避难所当前不适合继续制作铁器"
         if any(state.count(item) or _can_craft(item, state, shelter) for item in _GEAR):
             return ""
@@ -78,7 +77,7 @@ class CraftIronGear(Skill):
         item = self.args["item"]
         st = state.snapshot()
         shelter = shelter_at_stance(state, st)
-        if shelter is not None and not shelter_crafting_allowed(state, st, shelter):
+        if shelter is not None and not shelter_static_allowed(state, st, shelter):
             return False
         return bool(state.count(item) or _can_craft(item, state, shelter))
 
@@ -116,7 +115,7 @@ class CraftIronGear(Skill):
         st = state.refresh_status(ex.client, max_age_s=0)
         shelter = shelter_at_stance(state, st)
         indoor = shelter is not None
-        if indoor and not state.count(item) and not shelter_crafting_allowed(state, st, shelter):
+        if indoor and not state.count(item) and not shelter_static_allowed(state, st, shelter):
             raise Replan("避难所当前不适合继续制作铁器")
         if not state.count(item) and _affordable(item, state):
             plank_qty = next((qty for ingredient, qty in _gear_ingredients(item, state) if ingredient == "#planks"), 0)
