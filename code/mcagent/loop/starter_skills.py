@@ -56,6 +56,7 @@ from ..skills.recipes import (
 )
 from ..skills.registry import register
 from ..skills.scout_recovery import scout_local_exit, scout_trapped
+from ..skills.scout_terrain import sample_outer_land
 from ..skills.shelter_work import (
     MINING_DROPS, mine_in_shelter, observe_shelter_stations, require_shelter_worksite, shelter_crafting_table,
 )
@@ -1380,7 +1381,8 @@ class ScoutIsland(Skill):
                 target_wood, cur_wood_dist = woods[0], cand_dist
 
         # limit 适度放大至 250~350 以覆盖近处地表之外的远端陆地（bot_session.js 上限 500）
-        land = ex.client.find_blocks(types=list(SAFE_GROUND), radius=min(r, 28), limit=min(350, max(250, r * 7)))
+        land_radius, land_limit = min(r, 28), min(350, max(250, r * 7))
+        land = ex.client.find_blocks(types=list(SAFE_GROUND), radius=land_radius, limit=land_limit)
         land_blocks = land.get("blocks") or []
         if overworld and (edges := memo.void_edges(dimension=dim)):
             if st.get("on_ground") and any(math.hypot(cur[0] - x, cur[2] - z) <= 10.0 for x, z in edges):
@@ -1413,7 +1415,26 @@ class ScoutIsland(Skill):
         )
         cands, climb_cands, downhill_cands = [], [], []
         highland = overworld and cur[1] >= 75.0 and not st.get("in_water")
-        for b in land_blocks:
+        outer_positions = set()
+
+        def supplemental_land():
+            # chain reaches this only after the original scan has filled the candidate lists.
+            if len(land_blocks) < land_limit or land_radius < 14:
+                return
+            scanned = {tuple(p) for b in land_blocks if isinstance(p := b.get("pos"), list) and len(p) == 3}
+            if (any(c[2] <= -12.0 for c in cands) and (not highland or downhill_cands)
+                    and any(math.hypot(x - cur[0], z - cur[2]) >= 14.0 for x, _, z in scanned)):
+                return
+            extra = sample_outer_land(ex.client, anchor_cache, cur, dimension=dim, radius=land_radius, ground_types=SAFE_GROUND)
+            if overworld and memo.void_edges(dimension=dim):
+                for b in extra:
+                    memo.prune_void_edges_near(b["pos"], dimension=dim)
+            outer_positions.update(tuple(b["pos"]) for b in extra if tuple(b["pos"]) not in scanned)
+            if outer_positions:
+                card_hit("C-427", "地表扫描近场饱和，补入净空已确认的外环落脚块")
+                yield from (b for b in extra if tuple(b["pos"]) in outer_positions)
+
+        for b in chain(land_blocks, supplemental_land()):
             p = b.get("pos")
             if not (isinstance(p, list) and len(p) == 3) or _is_protected(p, radius=8.0):
                 continue
@@ -2346,11 +2367,10 @@ class ScoutIsland(Skill):
             return max(0.0, before - after)
 
         # 落水时先找最近的干燥落脚点；在陆地上优先低惩罚组，缺木时同组优先靠近已知远木，否则优先沿螺旋外推方向探索未访问 32x32 网格。
-        cands.sort(
-            key=(lambda x: (-x[2], x[1]))
-            if st.get("in_water")
-            else (lambda x: (x[3], x[0], x[1], x[4] if target_wood is not None else x[5], x[2]))
+        scout_order = (lambda x: (-x[2], x[1])) if st.get("in_water") else (
+            lambda x: (x[3], x[0], x[1], x[4] if target_wood is not None else x[5], x[2])
         )
+        cands.sort(key=scout_order)
         climb_cands.sort(key=lambda x: (x[0], x[1], x[2]))
         land_exploration = _dry_landed() and not (nav._wet(st) or underground or using_downhill)
         deferred_land = set()
@@ -2382,6 +2402,9 @@ class ScoutIsland(Skill):
             cands.sort(key=lambda c: (steep_anchor(c), tuple(c[-1]) in deferred_land))
             if cands[0] is not first_land:
                 card_hit("C-431", "常规陆地探索优先尝试更远且未近访的落点")
+        if not using_downhill and outer_positions:
+            # Keep ordinary land first, but let the new descent compete if those routes cannot be used.
+            cands.extend(sorted((c for c in downhill_cands if tuple(c[-1]) in outer_positions), key=scout_order))
         cooled = memo.scout_stalled_headings(cur, dimension=dim)
 
         def _is_cooled(dest) -> bool:
@@ -2406,6 +2429,7 @@ class ScoutIsland(Skill):
                     ordered = iter(sorted(
                         chain(cands, climb_cands),
                         key=lambda c: (
+                            not using_downhill and c[-1][1] + 1 - scout_start_pos[1] < -10.0,
                             steep_anchor(c), tuple(c[-1]) in deferred_land,
                             math.dist(cur, (c[-1][0] + 0.5, c[-1][1] + 1, c[-1][2] + 0.5)),
                         ),
@@ -2435,8 +2459,10 @@ class ScoutIsland(Skill):
             before_c = list(cur)
             if radar is not None and attempts == 1 and radar_progress(chosen) > 0:
                 card_hit("C-259", "ScoutIsland 选中雷达方向的安全落点")
-            if using_downhill and chosen[1] + 1 - scout_start_pos[1] < -10.0:
+            if chosen[1] + 1 - scout_start_pos[1] < -10.0:
                 card_hit("C-366", "ScoutIsland 扩大高地下坡窗口并通过净空校验")
+                if not using_downhill:
+                    card_hit("C-427", "常规落脚路线没用上，尝试外环下坡")
             if ground in _SCOUT_BIOME_GROUND:
                 card_hit("C-366", "ScoutIsland 采用新增群系地表落脚点")
             try:

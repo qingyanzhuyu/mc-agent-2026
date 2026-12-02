@@ -4,19 +4,31 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 
-from mcagent.loop.starter_skills import ScoutIsland, reset_world_memo
+from mcagent.loop.starter_skills import ScoutIsland, _scout_anchor_cluster, reset_world_memo
 from mcagent.runtime import EnvBlocked
 from mcagent.skills.survey import _pick_sector_waypoint
 from mcagent.skills.testing import drive
+from mcagent.skills.voxel_cache import voxel_cache_for
 from mcagent.skills.world_memo import WorldResourceMemo, memo_for
 from tests.test_stage2_survey import _SurveyGridWorld
 
 
 class _BatchSurveyWorld(_SurveyGridWorld):
     def get_blocks_batch(self, positions, **kwargs):
+        self.calls.append(("get_blocks_batch", {"positions": tuple(positions)}))
         return {p: self.get_block(p) for p in positions if p not in self.unloaded}
 
     unloaded = frozenset()
+
+
+def _dense_badlands(extra):
+    ground = {
+        (x, y, z): "terracotta"
+        for x in range(-8, 9) for z in range(-8, 9) if x * x + z * z <= 64
+        for y in range(91, 94)
+    }
+    ground.update(extra)
+    return _BatchSurveyWorld(pos=(0.5, 94, 0.5), blocks=ground, biome="badlands")
 
 
 class SurveyAndScoutBiomeTests(unittest.TestCase):
@@ -31,6 +43,46 @@ class SurveyAndScoutBiomeTests(unittest.TestCase):
                 ex, state = world.session()
                 drive(ScoutIsland(), ex, state)
                 self.assertEqual(world.move_calls, [[12.5, 102, 0.5]])
+
+    def test_scout_samples_outer_grass_and_clears_only_supported_void_hints(self):
+        world = _dense_badlands({
+            **{(x, 93, 0): "grass_block" if x >= 18 else "terracotta" for x in range(9, 24)},
+            (-26, 93, 0): "terracotta", (-26, 95, 0): "polished_andesite",
+            (0, 93, 26): "grass_block",
+        })
+        world.unloaded = {(0, 95, 26)}
+        ex, state = world.session()
+        memo = memo_for(state)
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "memo.json"
+            path.write_text(json.dumps({
+                "schema_version": 1, "landmark_version": 0,
+                "stations": {}, "landmarks": {}, "portals": {}, "resources": [],
+                "void_edges": {"overworld": [[25, 0], [-26, 0], [0, 26]]},
+            }), encoding="utf-8")
+            self.assertTrue(memo.load_checkpoint(path))
+
+        drive(ScoutIsland(radius=36), ex, state)
+
+        outer_batches = [args for action, args in world.calls
+                         if action == "get_blocks_batch" and (20, 75, 0) in args["positions"]]
+        self.assertEqual(len(outer_batches), 1)
+        self.assertEqual(state.pos, [20.5, 94.0, 0.5])
+        self.assertCountEqual(memo.void_edges(), [(-26, 0), (0, 26)])
+
+    def test_scout_considers_sampled_descent_when_nearby_waypoints_are_cooled(self):
+        # Terraces give bounded descents to the navigator without exposing a sampled landing at x=14.
+        floors = (92, 91, 90, 88, 87, 85, 85, 84, 82, 81, 80, 79)
+        world = _dense_badlands({(x, y, 0): "red_sand" for x, y in enumerate(floors, start=9)})
+        ex, state = world.session()
+        cache = voxel_cache_for(state)
+        for x, y, z in world.blocks:
+            if x * x + z * z <= 64:
+                cache.mark_unreachable("scout_island", _scout_anchor_cluster((x, y + 1, z)))
+
+        drive(ScoutIsland(radius=36), ex, state)
+
+        self.assertEqual(state.pos, [20.5, 80.0, 0.5])
 
     def test_scout_checks_headroom_before_using_highland_descent(self):
         world = _SurveyGridWorld(pos=(0.5, 102, 0.5), blocks={
