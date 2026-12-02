@@ -16,7 +16,10 @@ from ..planner import skill_choice
 from ..planner.llm import LLMClient
 from ..planner.objective import Objective, campaign_tier_exclusions
 from ..planner.scheduler import DecisionScheduler
-from ..runtime import OXYGEN_FULL, EnvBlocked, Replan, State, _inv_fingerprint, effective_hostile_flee_dist, has_equipped_armor
+from ..runtime import (
+    OXYGEN_FULL, EnvBlocked, Replan, Safety, State, _inv_fingerprint,
+    effective_hostile_flee_dist, has_equipped_armor, safety_proximity_hostile,
+)
 from ..skills import REGISTRY, Skill, bind_args, make
 from ..skills import base as skill_base
 from ..skills import camp_plan as _camp_plan
@@ -310,8 +313,8 @@ def _extract_escape_intent(state: State, *, physical_only: bool = False) -> Opti
     if kind in _ESCAPE_INTENT_KINDS:
         norm = "escape_lava" if kind in ("escape_lava", "lava") else ("flee" if kind == "void_risk" else kind)
         return norm, why or norm
+    hostile = safety_proximity_hostile(state, st)
     if kind == "heal":
-        hostile = st.get("nearest_hostile") or {}
         if isinstance(hostile, Mapping) and hostile:
             hname = str(hostile.get("name") or "").removeprefix("minecraft:").strip().lower()
             flee_dist = effective_hostile_flee_dist(state, hname)
@@ -321,7 +324,6 @@ def _extract_escape_intent(state: State, *, physical_only: bool = False) -> Opti
     # 直接物理险情兜底（即使后台 monitor 未启动或尚未刷出 safety_intent）
     if st.get("in_lava"):
         return "escape_lava", "in_lava"
-    hostile = st.get("nearest_hostile") or {}
     if isinstance(hostile, Mapping) and hostile:
         hname = str(hostile.get("name") or "").removeprefix("minecraft:").strip().lower()
         creeper_dist = float(getattr(state.config, "creeper_urgent_dist", 5.0))
@@ -359,6 +361,14 @@ def _extract_escape_intent(state: State, *, physical_only: bool = False) -> Opti
         get_hurt = getattr(state, "get_recent_hurt", None)
         if callable(get_hurt) and get_hurt(max_age_s=6.0):
             return "surface", "in_water_recent_hurt"
+    # A real hit can still require evasive action without any confirmed close mob.
+    raw_hostile = st.get("nearest_hostile")
+    if (isinstance(raw_hostile, dict)
+            and bare(raw_hostile.get("name")).strip().lower() == "enderman" and state.get_recent_hurt()):
+        for hazard in Safety(state.config).hazards(state):
+            if hazard.get("hurt_triggered") and (not physical_only or hazard["severity"] == "urgent"):
+                card_hit("C-203", "末影人近距证据不足，仍按真实受击派发逃生")
+                return "flee", hazard["why"]
     return None
 
 
@@ -375,7 +385,7 @@ def _is_urgent_escape_hazard(state: State) -> bool:
             ox = float(OXYGEN_FULL)
         if math.isfinite(ox) and ox < float(getattr(state.config, "oxygen_warn", 6.0)):
             return True
-    hostile = st.get("nearest_hostile") or {}
+    hostile = safety_proximity_hostile(state, st)
     if isinstance(hostile, Mapping) and hostile:
         hname = str(hostile.get("name") or "").removeprefix("minecraft:").strip().lower()
         creeper_dist = float(getattr(state.config, "creeper_urgent_dist", 5.0))

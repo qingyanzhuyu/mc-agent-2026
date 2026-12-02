@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 from mcagent.client import ApiError
 from mcagent.loop import GOAL_MAP, CampaignPlanner, LoopConfig, MainLoop, RulePlanner, reset_world_memo
-from mcagent.runtime import Replan, RuntimeConfig, State
+from mcagent.runtime import Replan, RuntimeConfig, Safety, State
 from mcagent.skills import Param, Skill, rec
 from mcagent.skills.base import _COOLDOWN
 from mcagent.skills.escape import _flee_hostile
@@ -370,6 +370,107 @@ class TestDirectPhysicalHazards(unittest.TestCase):
                 self.assertIsNotNone(dec_camp.skill)
                 self.assertEqual(dec_camp.skill.name, "gather_wood")
                 self.assertFalse(dec_camp.safety_escape)
+
+
+class TestEndermanProximity(unittest.TestCase):
+    def setUp(self) -> None:
+        reset_world_memo()
+        _COOLDOWN.clear()
+        self.addCleanup(reset_world_memo)
+        self.addCleanup(_COOLDOWN.clear)
+        self.mob = {"id": 73, "name": "minecraft:enderman", "type": "hostile", "dist": 6.7}
+        self.state = _make_state(nearest_hostile=self.mob)
+        self.rules = RulePlanner(registry=_make_registry(), min_verified="offline")
+        self.safety = Safety(self.state.config)
+        self.client = GridWorld()
+        self.state.drain(self.client)
+
+    def _hurt(self, *, age=0, **details):
+        event = {
+            "seq": 1, "type": "hurt", "t": int((time.time() - age) * 1000), "damage": 2,
+            "likely_attacker": self.mob, **details,
+        }
+        with patch.object(self.client, "events", return_value={"last_seq": 1, "events": [event]}):
+            self.state.drain(self.client)
+
+    def _loop(self):
+        return MainLoop(self.client, self.state, CountingExecutor(self.client, self.state), self.rules,
+                        config=LoopConfig(enable_roadside_scan=True), log=lambda _: None)
+
+    def _flee(self):
+        return next((h for h in self.safety.hazards(self.state) if h["kind"] == "flee"), None)
+
+    def test_unconfirmed_enderman_does_not_preempt_wood(self):
+        self.assertIsNone(self._flee())
+        decision = self.rules.choose(self.state)
+        self.assertEqual(decision.skill.name, "gather_wood")
+        self.assertFalse(decision.safety_escape)
+
+    def test_matching_source_entity_enables_normal_distance_flee(self):
+        self._hurt(source="mob_attack", source_entity={"id": 73, "name": "enderman"})
+        self.assertEqual(self._flee()["dist"], 6.7)
+        self.assertIn("距离 6.7", self._flee()["why"])
+        decision = self.rules.choose(self.state)
+        self.assertEqual(decision.skill.name, "emergency_escape")
+        self.assertEqual(decision.skill.args["intent"], "flee")
+        self.assertIn("enderman", decision.reason)
+
+    def test_unknown_hurt_still_flees_without_naming_likely_enderman(self):
+        self._hurt()
+        flee = self._flee()
+        self.assertTrue(flee["hurt_triggered"])
+        self.assertEqual(flee["hostile"], "hostile")
+        self.assertNotIn("enderman", flee["why"])
+        decision = self.rules.choose(self.state)
+        self.assertEqual(decision.skill.name, "emergency_escape")
+        self.assertTrue(decision.safety_escape)
+        self.assertNotIn("enderman", decision.reason)
+
+    def test_action_hurt_receipt_without_event_keeps_generic_flee(self):
+        self._loop()._maybe_set_hurt_flee_intent("gather_wood", {"cause": "hurt", "nearest_hostile": self.mob})
+        self.assertEqual(self.state.safety_intent["kind"], "flee")
+        self.assertEqual(self.state.safety_intent["hostile"], "hostile")
+
+    def test_fall_does_not_turn_likely_enderman_into_attacker(self):
+        self._hurt(source="fall")
+        self.assertIsNone(self._flee())
+
+    def test_wrong_id_stale_or_previous_dimension_hurt_cannot_prove_proximity(self):
+        for case in ("wrong_id", "stale", "dimension", "respawn"):
+            with self.subTest(case=case):
+                self.state = _make_state(nearest_hostile=self.mob)
+                self.state.drain(self.client)
+                self._hurt(
+                    age=8 if case == "stale" else 0, source="mob_attack",
+                    source_entity={"id": 74 if case == "wrong_id" else 73, "name": "enderman"},
+                )
+                if case == "dimension":
+                    self.state.set_status(dict(self.state.st, dimension="the_nether"))
+                elif case == "respawn":
+                    self.state.set_status(dict(self.state.st, alive=False))
+                    self.state.set_status(dict(self.state.st, alive=True))
+                flee = self._flee()
+                self.assertTrue(flee is None or flee.get("hurt_triggered"), flee)
+
+    def test_existing_entity_scan_exposes_urgent_creeper_behind_enderman(self):
+        self.state.set_status(dict(self.state.st, pos=[0.5, 54.0, 0.5],
+                                   nearest_hostile=dict(self.mob, dist=2.0)))
+        scan = [
+            dict(self.mob, pos=[2.5, 54.0, 0.5]),
+            {"id": 75, "name": "zombie", "type": "hostile", "pos": [4.5, 54.0, 0.5]},
+            {"id": 76, "name": "creeper", "type": "hostile", "pos": [7.5, 54.0, 0.5]},
+        ]
+        loop = self._loop()
+        with patch.object(self.client, "get_entities", create=True, return_value={"entities": scan}) as read:
+            loop._maybe_roadside_scan(force=True)
+        self.assertEqual((self._flee()["hostile"], self._flee()["severity"]), ("creeper", "urgent"))
+        decision = self.rules.choose(self.state)
+        self.assertEqual(decision.skill.name, "emergency_escape")
+        self.assertIn("creeper", decision.reason)
+        read.assert_called_once()
+        with patch.object(self.client, "get_entities", create=True, return_value={"entities": scan[:1]}):
+            loop._maybe_roadside_scan(force=True)
+        self.assertIsNone(self._flee())
 
 
 class TestPriorityAndStrategyPreemption(unittest.TestCase):

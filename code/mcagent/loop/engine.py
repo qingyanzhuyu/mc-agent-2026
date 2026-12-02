@@ -21,7 +21,7 @@ from ..cardhit import card_hit
 from ..client import FATAL, ApiError, Client
 from ..runtime import (
     EnvBlocked, Executor, Fatal, Replan, Safety, SafetyMonitor, State,
-    _accepts_keyword, _inv_fingerprint, has_equipped_armor,
+    _accepts_keyword, _inv_fingerprint, has_equipped_armor, safety_proximity_hostile,
 )
 from ..skills.allay_approach import AllayApproachDeferred, observe_allay_approach
 from ..skills.base import Skill, failure
@@ -760,7 +760,8 @@ class MainLoop:
             base_types = _ROADSIDE_OVERWORLD_ENTITIES if overworld else _ROADSIDE_OPPORTUNITY_ENTITIES
             extra_types = self.planner.rules.roadside_opportunity_types() if isinstance(self.planner, CampaignPlanner) else ()
             types = tuple(dict.fromkeys((*base_types, *extra_types))) if extra_types else base_types
-            if extra_types:
+            record_entities = bool(extra_types) or "hostile" in types
+            if record_entities:
                 observed_at = time.monotonic()
             try:
                 resp = get_entities(radius=radius, types=list(types))
@@ -777,7 +778,7 @@ class MainLoop:
                 )
                 entities = payload.get("entities")
                 if isinstance(entities, list):
-                    if extra_types and payload.get("ready") is not False:
+                    if record_entities and payload.get("ready") is not False:
                         self.state.record_entity_observation(scope, observed_at, cur_pos, radius, types, entities)
                     if overworld and self.state.world_scope() == scope:
                         memo.record_objective_entities(scope, entities)
@@ -870,6 +871,17 @@ class MainLoop:
         hostile = extra.get("nearest_hostile") or st.get("nearest_hostile")
         hname = ""
         hdist = 99.0
+        if isinstance(hostile, dict) and bare(hostile.get("name")).strip().lower() == "enderman":
+            hostile = safety_proximity_hostile(self.state, {**st, "nearest_hostile": hostile})
+            if not hostile:
+                hit_flee = next((h for h in self.safety.hazards(self.state) if h.get("hurt_triggered")), None)
+                if hit_flee is not None:
+                    hname, hdist = hit_flee["hostile"], hit_flee["dist"]
+                elif not self.state.get_recent_hurt():
+                    hname, hdist = "hostile", 16.0  # The action receipt confirms hurt, not its attacker.
+                else:
+                    return
+                card_hit("C-203", "受击中断不把未确认的最近末影人标为攻击者")
         if isinstance(hostile, dict) and hostile:
             try:
                 raw_d = float(hostile.get("dist", 99.0))

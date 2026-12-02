@@ -137,6 +137,7 @@ _CONTACT_FIRE_HURT_S = 4.0
 _FIRE_CELL_TTL_S = 120.0
 _IN_WALL_QUIET_S = 0.75
 _ENTITY_OBSERVATION_TTL_S = 15.0
+_SAFETY_ENTITY_TTL_S = 4.0
 _FOOTING_HISTORY_S = 20.0
 
 
@@ -222,6 +223,8 @@ class State:
         self.sealed_shelter: Optional[dict[str, Any]] = None
         self.last_hurt_at: float = 0.0
         self.last_hurt_info: dict[str, Any] = {}
+        self._hurt_entity_at = -math.inf
+        self._entity_evidence_since = -math.inf
         self._fire_hurt_at = -math.inf
         self._fire_contact_unverified = False
         self._fire_cells: dict[tuple[str, tuple[int, int, int]], float] = {}
@@ -269,6 +272,7 @@ class State:
 
         self.deaths.append(ts)
         self.death_epoch += 1
+        self._entity_evidence_since = now_mono
         self.sealed_shelter = None
         self._clear_fire_contact()
         self._invalidate_support()
@@ -283,6 +287,7 @@ class State:
         if dim and dim != self._world_dimension:
             if self._world_dimension:
                 self._dimension_epoch += 1
+                self._entity_evidence_since = time.monotonic()
                 self._clear_fire_contact()
             self._world_dimension = dim
             self._reset_in_wall()
@@ -367,6 +372,7 @@ class State:
             self._wake_safety()
         if was_booted and (st.get("server"), st.get("username")) != (self.st.get("server"), self.st.get("username")):
             self._in_wall_session += 1
+            self._entity_evidence_since = time.monotonic()
             self._reset_in_wall()
         self._observe_dimension(st.get("dimension"))
         self.st = copy.deepcopy(st)
@@ -594,6 +600,14 @@ class State:
             return None
         return copy.deepcopy(self.last_hurt_info)
 
+    @_locked
+    def confirmed_hurt_entity(self) -> dict | None:
+        """§3.6 的真实伤害来源，不使用 likely_attacker 或跨作用域的旧事件。"""
+        if (self._hurt_entity_at > self._entity_evidence_since
+                and time.monotonic() - self._hurt_entity_at <= _SAFETY_ENTITY_TTL_S):
+            return copy.deepcopy(self.last_hurt_info.get("source_entity"))
+        return None
+
     def _clear_fire_contact(self) -> None:
         self._fire_hurt_at = -math.inf
         self._fire_contact_unverified = False
@@ -739,6 +753,7 @@ class State:
                         self._record_death(mono_ts=now_mono, server_t_ms=ev_t_ms, seq=seq)
                 elif etype == "spawn":
                     self.last_hurt_at = 0.0
+                    self._entity_evidence_since = now_mono
                     self.last_hurt_info = {}
                     self._clear_fire_contact()
                     self._reset_in_wall()
@@ -748,6 +763,7 @@ class State:
                     self.safety_intent = None
                 elif etype in ("kicked", "disconnected"):
                     self._in_wall_session += 1
+                    self._entity_evidence_since = now_mono
                     self._reset_in_wall()
                 elif etype == "hurt" and was_booted:
                     self.last_hurt_at = now_mono
@@ -759,6 +775,16 @@ class State:
                         "damage": ev.get("damage"),
                         "health": ev.get("health"),
                     }
+                    self._hurt_entity_at = -math.inf
+                    if (
+                        isinstance(ev.get("source_entity"), dict)
+                        and observed_scope == (self.world_scope(), self._in_wall_session)
+                        and seq is not None and seq > previous_seq
+                    ):
+                        age = 0.0 if ev_t_ms is None else max(
+                            0.0, now_wall - ev_t_ms / 1000, (ref_t_ms - ev_t_ms) / 1000,
+                        )
+                        self._hurt_entity_at = now_mono - age
                     if str(ev.get("source") or "").removeprefix("minecraft:").lower() == "in_fire":
                         death_t = (self.st.get("last_death") or {}).get("t")
                         age = 0.0 if ev_t_ms is None else max(
@@ -1400,6 +1426,77 @@ def effective_hostile_flee_dist(state: State, hostile_name: str = "") -> float:
     return base
 
 
+def _creeper_urgent_distance(s: State, st: dict, config: RuntimeConfig) -> float:
+    base = float(config.creeper_urgent_dist)
+    pos = st.get("pos")
+    if _move_position(pos) and pos[1] < 56.0 and not has_equipped_armor(s):
+        offhand = st.get("offhand")
+        if (not isinstance(offhand, dict) or _mob_name(offhand) != "shield") and s.count("shield") < 1:
+            # 困难模式地下无甲无盾时，贴爆可满血秒杀。
+            return max(base, 7.5)
+    return base
+
+
+def _mob_name(entity: dict) -> str:
+    return str(entity.get("name") or "").strip().lower().removeprefix("minecraft:")
+
+
+def safety_proximity_hostile(s: State, st: dict, *, config: RuntimeConfig | None = None) -> dict:
+    """普通安全调度的近距威胁，仅读 /status、/events 和已有 §3.5 观测。"""
+    raw = st.get("nearest_hostile")
+    if not isinstance(raw, dict) or not raw:
+        return {}
+    if _mob_name(raw) != "enderman":
+        return raw
+    # §3.1 / §3.5 不提供攻击目标；hostile 类别与 likely_attacker 均不足以确认激怒。
+    attacker = s.confirmed_hurt_entity()
+
+    def hit_player(entity: dict) -> bool:
+        return (attacker is not None and type(entity.get("id")) is int
+                and entity["id"] == attacker.get("id") and _mob_name(entity) == _mob_name(attacker))
+
+    if hit_player(raw):
+        return raw
+    cfg = config or s.config
+    if _move_coordinate(raw.get("dist")) and raw["dist"] < max(6.0, effective_hostile_flee_dist(s, "enderman")):
+        card_hit("C-203", "近距末影人无对本玩家攻击证据，不按距离派发逃生")
+    pos = st.get("pos")
+    if not _move_position(pos):
+        return {}
+    with s._lock:
+        scans = s.recent_entity_observations(after=max(
+            s._entity_evidence_since, time.monotonic() - _SAFETY_ENTITY_TTL_S,
+        ))
+    day = st.get("is_day")
+    if not isinstance(day, bool) and _move_coordinate(st.get("time_of_day")):
+        day = not (cfg.night_start <= st["time_of_day"] % 24000 < cfg.night_end)
+    best, best_rank = None, (True, True, 24.0)
+    seen = set()
+    for scan in sorted(scans, key=lambda scan: scan.observed_at, reverse=True):
+        for row in scan.rows:
+            if row["id"] in seen:
+                continue
+            seen.add(row["id"])
+            health = row.get("health")
+            if row.get("type") != "hostile" or (_move_coordinate(health) and health <= 0):
+                continue
+            name = _mob_name(row)
+            if (name in ("enderman", "zombified_piglin") or (name == "spider" and day is not False)) and not hit_player(row):
+                continue
+            dist = math.dist(pos, row["pos"])
+            if dist >= 24.0:
+                continue
+            urgent_creeper = name == "creeper" and dist < _creeper_urgent_distance(s, st, cfg)
+            rank = not urgent_creeper, dist >= effective_hostile_flee_dist(s, name), dist
+            if rank < best_rank:
+                best, best_rank = row, rank
+    if best is not None:
+        if not best_rank[1] or not best_rank[0]:
+            card_hit("C-203", "复用已有实体观测，分流被中立末影人遮挡的主动敌怪")
+        return {**best, "dist": best_rank[2]}
+    return {}
+
+
 class Safety:
     """纯判断：urgent 抢占，soft 留给执行层在动作边界切换技能。"""
 
@@ -1440,39 +1537,14 @@ class Safety:
             card_hit("C-227", "接触火焰或同生命新鲜 in_fire 优先 urgent douse")
             add("douse", "in_fire：接触火焰", source="contact_fire")
             return out  # Nearby mobs and hunger must not preempt the guarded fire retreat.
-        raw_hostile = st.get("nearest_hostile")
-        hostile = raw_hostile if isinstance(raw_hostile, dict) else {}
-        hostile_name = (
-            str(hostile.get("name", "")).removeprefix("minecraft:").strip().lower()
-            if hostile
-            else ""
-        )
+        hostile = safety_proximity_hostile(s, st, config=self.config)
+        hostile_name = _mob_name(hostile)
         raw_dist = hostile.get("dist", 99.0) if hostile else 99.0
         if isinstance(raw_dist, (int, float)) and not isinstance(raw_dist, bool) and math.isfinite(raw_dist):
             hostile_dist = float(raw_dist)
         else:
             hostile_dist = 99.0
-        offhand_name = (
-            str((st.get("offhand") or {}).get("name") or "").removeprefix("minecraft:").strip().lower()
-            if isinstance(st.get("offhand"), dict)
-            else ""
-        )
-        has_shield_def = offhand_name == "shield" or (hasattr(s, "count") and s.count("shield") >= 1)
-        pos_now = st.get("pos")
-        in_underground_cave = (
-            isinstance(pos_now, (list, tuple))
-            and len(pos_now) >= 3
-            and isinstance(pos_now[1], (int, float))
-            and not isinstance(pos_now[1], bool)
-            and float(pos_now[1]) < 56.0
-        )
-        # 困难模式无甲无盾身处地下矿洞（Y<56，地形狭窄易卡墙）时，苦力怕 4.5m 贴爆即满血秒杀（20->0）：
-        # 将地下无甲无盾 urgent 抢占半径由 5.0m 扩至 7.5m，避免长距 move_to 走进深坑逼近至 4.5m 才急停。
-        creeper_urgent_thresh = (
-            max(float(self.config.creeper_urgent_dist), 7.5)
-            if (in_underground_cave and not has_equipped_armor(s) and not has_shield_def)
-            else float(self.config.creeper_urgent_dist)
-        )
+        creeper_urgent_thresh = _creeper_urgent_distance(s, st, self.config) if hostile_name == "creeper" else 0.0
         # 若角色已处于确认封口的挖洞避难所内且未受伤/未入水火岩浆，屏蔽洞外敌怪触发的误逃生（防挖开自封顶送死）
         in_sealed_shelter = bool(hasattr(s, "is_in_sealed_shelter") and s.is_in_sealed_shelter())
         creeper_urgent = (not in_sealed_shelter) and hostile_name == "creeper" and hostile_dist < creeper_urgent_thresh
@@ -1539,14 +1611,20 @@ class Safety:
             emitted_flee = True
         recent_hurt = s.get_recent_hurt(max_age_s=4.0) if hasattr(s, "get_recent_hurt") else None
         if isinstance(recent_hurt, dict) and not _is_in_wall(recent_hurt.get("source")):
-            hurt_src = str(recent_hurt.get("source") or "").strip().lower()
-            src_ent = recent_hurt.get("source_entity") if isinstance(recent_hurt.get("source_entity"), dict) else {}
-            att_ent = recent_hurt.get("likely_attacker") if isinstance(recent_hurt.get("likely_attacker"), dict) else {}
-            src_name = str(src_ent.get("name") or att_ent.get("name") or "").removeprefix("minecraft:").strip().lower()
+            hurt_src = str(recent_hurt.get("source") or "").strip().lower().removeprefix("minecraft:")
+            src_ent = recent_hurt.get("source_entity")
+            att_ent = recent_hurt.get("likely_attacker")
+            src_name = _mob_name(src_ent) if isinstance(src_ent, dict) else ""
+            if src_name == "enderman" and not s.confirmed_hurt_entity():
+                src_name = ""
+            if not src_name and isinstance(att_ent, dict) and _mob_name(att_ent) != "enderman":
+                src_name = _mob_name(att_ent)
             is_arrow_or_ranged = hurt_src in ("arrow", "trident") or src_name in (
                 "skeleton", "stray", "bogged", "pillager", "parched", "witch", "blaze", "ghast", "drowned",
             )
-            is_mob_attack = hurt_src in ("mob_attack", "mob_projectile", "indirect_magic") or bool(src_name)
+            damage = recent_hurt.get("damage")
+            unknown_hit = hurt_src in ("", "unknown") and _move_coordinate(damage) and damage > 0
+            is_mob_attack = hurt_src in ("mob_attack", "mob_projectile", "indirect_magic") or bool(src_name) or unknown_hit
             if (is_arrow_or_ranged or is_mob_attack) and (not has_equipped_armor(s) or hp < self.config.hp_risk):
                 sev = "urgent" if (hp <= self.config.hp_crit and not s.get_active_escape()) else "soft"
                 if not emitted_flee:
