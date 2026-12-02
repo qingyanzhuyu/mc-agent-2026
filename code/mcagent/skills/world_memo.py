@@ -253,6 +253,14 @@ def _validate_strict_items(items: Any) -> Optional[dict[str, int]]:
 
 
 _CAMP_CHEST_ROLES: tuple[str, ...] = ("kit", "vault", "bulk")
+_CAMP_OVERFLOW_PREFIX = "overflow_"
+
+
+def _is_camp_chest_role(role: Optional[str]) -> bool:
+    if role in _CAMP_CHEST_ROLES:
+        return True
+    return bool(role and role.startswith(_CAMP_OVERFLOW_PREFIX)
+                and role.removeprefix(_CAMP_OVERFLOW_PREFIX).isdecimal())
 
 
 def _copy_camp(camp: Mapping[str, Any]) -> dict[str, Any]:
@@ -260,13 +268,13 @@ def _copy_camp(camp: Mapping[str, Any]) -> dict[str, Any]:
     chests = {
         str(role): list(pos)
         for role, pos in chests_raw.items()
-        if str(role) in _CAMP_CHEST_ROLES and pos is not None
+        if _is_camp_chest_role(str(role)) and pos is not None
     }
     chest_items_raw = camp.get("chest_items") if isinstance(camp.get("chest_items"), Mapping) else {}
     chest_items = {
         str(role): dict(items)
         for role, items in chest_items_raw.items()
-        if str(role) in _CAMP_CHEST_ROLES and isinstance(items, Mapping)
+        if _is_camp_chest_role(str(role)) and isinstance(items, Mapping)
     }
     return {
         "pos": list(camp["pos"]),
@@ -1259,10 +1267,10 @@ class WorldResourceMemo:
         if isinstance(chests, Mapping):
             for role, raw_pos in chests.items():
                 rname = str(role).strip().lower()
-                if rname in _CAMP_CHEST_ROLES and raw_pos is not None:
+                if _is_camp_chest_role(rname) and raw_pos is not None:
                     chest_updates[rname] = block_cell(raw_pos)
         norm_role = str(chest_role).strip().lower() if chest_role else None
-        if norm_role in _CAMP_CHEST_ROLES and "chest" in station_updates:
+        if _is_camp_chest_role(norm_role) and "chest" in station_updates:
             chest_updates[norm_role] = station_updates["chest"]
         mine_cell = block_cell(mine_entry) if mine_entry is not None else None
         if shelter_tier is not None and (isinstance(shelter_tier, bool) or int(shelter_tier) not in (0, 1, 2)):
@@ -1302,7 +1310,7 @@ class WorldResourceMemo:
                 camp["kit_depleted"] = bool(kit_depleted)
             if stored_items is not None:
                 normalized = _normalize_stored_items(stored_items)
-                if norm_role in _CAMP_CHEST_ROLES:
+                if _is_camp_chest_role(norm_role):
                     camp["chest_items"][norm_role] = normalized
                     merged: dict[str, int] = {}
                     for bucket in camp["chest_items"].values():
@@ -1328,7 +1336,7 @@ class WorldResourceMemo:
         dimension: str = "overworld",
         role: Optional[str] = None,
     ) -> None:
-        """更新指定维度主营地的箱内存储物品清单（支持按 kit/vault/bulk 角色聚合）。"""
+        """更新指定维度主营地的箱内存储物品清单，按仓位聚合。"""
         dim = _norm_dim(dimension)
         normalized = _normalize_stored_items(stored_items)
         norm_role = str(role).strip().lower() if role else None
@@ -1336,7 +1344,7 @@ class WorldResourceMemo:
             camp = self._camps.get(dim)
             if camp is None:
                 return
-            if norm_role in _CAMP_CHEST_ROLES:
+            if _is_camp_chest_role(norm_role):
                 camp.setdefault("chest_items", {})[norm_role] = normalized
                 merged: dict[str, int] = {}
                 for bucket in camp["chest_items"].values():
@@ -2000,7 +2008,7 @@ class WorldResourceMemo:
                     if not isinstance(raw_chests, Mapping):
                         return False
                     for rname, rpos in raw_chests.items():
-                        if not isinstance(rname, str) or rname not in _CAMP_CHEST_ROLES:
+                        if not isinstance(rname, str) or not _is_camp_chest_role(rname):
                             return False
                         rcell = _parse_cell(rpos)
                         if rcell is None:
@@ -2014,7 +2022,7 @@ class WorldResourceMemo:
                     if not isinstance(raw_ci, Mapping):
                         return False
                     for rname, ritems in raw_ci.items():
-                        if not isinstance(rname, str) or rname not in _CAMP_CHEST_ROLES:
+                        if not isinstance(rname, str) or not _is_camp_chest_role(rname):
                             return False
                         validated = _validate_strict_items(ritems)
                         if validated is None:

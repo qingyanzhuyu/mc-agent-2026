@@ -323,7 +323,7 @@ def crafting_table_unavailable() -> EnvBlocked:
     )
 
 
-def _table_position(ex: Executor, state: State) -> Generator[dict, None, list[int]]:
+def _table_position(ex: Executor, state: State, *, local_only: bool = False) -> Generator[dict, None, list[int]]:
     observed = ex.client.find_blocks(types=["crafting_table"], radius=_TABLE_RADIUS, limit=_TABLE_LIMIT)
     candidates = [
         block["pos"] for block in (observed.get("blocks") or [])[:_TABLE_LIMIT]
@@ -335,6 +335,8 @@ def _table_position(ex: Executor, state: State) -> Generator[dict, None, list[in
             continue
         if _at_table(ex, state, pos):
             return pos
+        if local_only:
+            continue
         if eye_to_block_dist(state.st, pos) <= _TABLE_REACH and not _is_table_block(ex, pos):
             continue
         dimension = state.snapshot().get("dimension")

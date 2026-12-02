@@ -102,7 +102,9 @@ def withdraw_targets(state: State) -> list[tuple[str, Cell]]:
     camp = memo.get_camp(dimension=dim) or {}
     chests, by_role = camp.get("chests") or {}, camp.get("chest_items") or {}
     stock = camp.get("stored_items") or {}
-    candidates = [(r, block_cell(chests[r])) for r in ("kit", "vault", "bulk") if r in chests]
+    preferred = ("kit", "vault", "bulk")
+    candidates = [(r, block_cell(chests[r])) for r in preferred if r in chests]
+    candidates.extend((r, block_cell(pos)) for r, pos in chests.items() if r not in preferred)
     if not candidates:
         candidates = [(None, block_cell(camp["chest"]))] if camp.get("chest") else [
             (None, cell) for cell in memo.stations("chest", dimension=dim)

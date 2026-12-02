@@ -1077,6 +1077,185 @@ class ManageCampChestSkillTests(unittest.TestCase):
         self.assertEqual(state.count("dirt"), 50)
         self.assertEqual(world.containers[chest], {"cobblestone": 26 * 64, "dirt": 64})
 
+    def test_deposit_falls_back_from_gateway_full_and_skips_it_on_next_trip(self):
+        for message in ("destination full", "Container FULL"):
+            with self.subTest(message=message):
+                vault, bulk = (1, 64, 0), (-1, 64, 0)
+                world = CampGridWorld(
+                    blocks={**self._flat_floor(), vault: "chest", bulk: "chest"},
+                    items={"diamond": 3, "cobblestone": 128},
+                )
+                ex, state = world.session()
+                memo_for(state).set_camp(vault, chests={"vault": vault, "bulk": bulk})
+                window_act = world.window_act
+
+                def put(target, ops, **kwargs):
+                    if tuple(target["pos"]) == vault:
+                        raise ApiError("bad_args", message)
+                    return window_act(target, ops, **kwargs)
+
+                with (
+                    patch.object(world, "window_act", side_effect=put) as attempt,
+                    patch.object(world, "inventory", side_effect=lambda: {**GridWorld.inventory(world), "empty_slots": 4}),
+                ):
+                    drive(ManageCampChest(mode="deposit"), ex, state)
+                    world.items["diamond"] = 2
+                    state.set_inventory(world.inventory())
+                    world.calls.clear()
+                    drive(ManageCampChest(mode="deposit"), ex, state)
+
+                self.assertEqual(
+                    sum(tuple(call.args[0]["pos"]) == vault for call in attempt.call_args_list), 1,
+                )
+                self.assertEqual(world.containers[bulk], {"diamond": 5, "cobblestone": 64})
+                self.assertTrue(all(tuple(args["target"]["pos"]) == bulk for op, args in world.calls if op == "window_view"))
+
+    def test_deposit_fallback_preserves_carry_quota_after_partial_gateway_put(self):
+        vault, spare = (1, 64, 0), (-1, 64, 0)
+        world = CampGridWorld(
+            blocks={**self._flat_floor(), vault: "chest", spare: "chest"}, items={"iron_ingot": 10},
+        )
+        ex, state = world.session()
+        memo = memo_for(state)
+        memo.set_camp(vault, chests={"vault": vault, "bulk": spare})
+        window_act = world.window_act
+
+        def put(target, ops, **kwargs):
+            if tuple(target["pos"]) == vault:
+                window_act(target, [{**ops[0], "count": 3}], **kwargs)
+                raise ApiError("bad_args", "destination full")
+            return window_act(target, ops, **kwargs)
+
+        with patch.object(world, "window_act", side_effect=put):
+            skill = ManageCampChest(mode="deposit")
+            drive(skill, ex, state)
+
+        self.assertEqual(state.count("iron_ingot"), 4)
+        self.assertEqual(world.containers, {vault: {"iron_ingot": 3}, spare: {"iron_ingot": 3}})
+        self.assertEqual(memo.get_camp()["stored_items"], {"iron_ingot": 6})
+        self.assertEqual(skill.verify_done(state, before_counts={"iron_ingot": 10}), "")
+
+    def test_full_deposit_cooldown_ignores_bulk_but_wakes_on_valuables_or_new_chest(self):
+        for wake in ("valuable", "new_chest", "timeout"):
+            with self.subTest(wake=wake):
+                chest, spare = (1, 64, 0), (-1, 64, 0)
+                world = CampGridWorld(
+                    blocks={**self._flat_floor(), chest: "chest"}, items={"cobblestone": 128},
+                )
+                ex, state = world.session()
+                memo = memo_for(state)
+                memo.set_camp(chest, chest=chest)
+                planner = RulePlanner(min_verified="offline")
+                now = [1000.0]
+                with (
+                    patch("mcagent.skills.camp_base.monotonic", side_effect=lambda: now[0]),
+                    patch.object(world, "inventory", side_effect=lambda: {**GridWorld.inventory(world), "empty_slots": 4}),
+                    patch.object(world, "window_act", side_effect=ApiError("bad_args", "destination full")) as rejected,
+                ):
+                    state.set_inventory(world.inventory())
+                    choice = planner.choose_proactive_survival(state)
+                    self.assertEqual(choice.skill.args["mode"], "deposit")
+                    with self.assertRaisesRegex(Replan, "营地箱满") as blocked:
+                        drive(choice.skill, ex, state)
+                    self.assertEqual(failure(blocked.exception)[0], "replan")
+                    rejected.assert_called_once()
+                    choice.skill.mark_failed()
+
+                    world.items.update(cobblestone=192, dirt=64)
+                    state.set_inventory(world.inventory())
+                    now[0] += 179
+                    self.assertIsNone(planner.choose_proactive_survival(state))
+                    self.assertFalse(ManageCampChest(mode="deposit").can_start(state))
+                    if wake == "valuable":
+                        world.items["diamond"] = 2
+                        state.set_inventory(world.inventory())
+                    elif wake == "new_chest":
+                        world.blocks[spare] = "chest"
+                        memo.set_camp(chest, chests={"bulk": spare})
+                    else:
+                        now[0] += 1
+                    next_choice = planner.choose_proactive_survival(state)
+                    self.assertEqual(next_choice.skill.args["mode"], "deposit")
+
+                world.calls.clear()
+                with (
+                    patch("mcagent.skills.camp_base.monotonic", side_effect=lambda: now[0]),
+                    patch.object(world, "inventory", side_effect=lambda: {**GridWorld.inventory(world), "empty_slots": 4}),
+                ):
+                    drive(next_choice.skill, ex, state)
+                expected = spare if wake == "new_chest" else chest
+                self.assertEqual(world.containers[expected]["cobblestone"], 128)
+                self.assertTrue(all(tuple(args["target"]["pos"]) == expected for op, args in world.calls if op == "window_view"))
+
+    def test_full_deposit_expands_camp_without_replacing_kit_and_retains_stock(self):
+        kit, vault, bulk = (1, 64, 0), (-1, 64, 0), (0, 64, 1)
+        kit_stock = {"iron_pickaxe": 1}
+        table = (0, 64, -2)
+        world = CampGridWorld(
+            blocks={**self._flat_floor(), kit: "chest", vault: "chest", bulk: "chest", table: "crafting_table"},
+            items={"diamond": 3, "iron_ingot": 8, "oak_planks": 8}, containers={kit: kit_stock},
+        )
+        ex, state = world.session()
+        memo = memo_for(state)
+        memo.set_camp(kit, chest=kit, stored_items=kit_stock, chest_role="kit", chests={"vault": vault, "bulk": bulk})
+        window_act = world.window_act
+
+        def put(target, ops, **kwargs):
+            if tuple(target["pos"]) in (kit, vault, bulk):
+                raise ApiError("bad_args", "destination full")
+            return window_act(target, ops, **kwargs)
+
+        with patch.object(world, "window_act", side_effect=put) as attempt:
+            drive(ManageCampChest(mode="deposit"), ex, state)
+
+        targets = [tuple(call.args[0]["pos"]) for call in attempt.call_args_list]
+        self.assertEqual(targets[0], vault)
+        self.assertCountEqual(targets[:3], [vault, kit, bulk])
+        new_chest, = set(world.containers) - {kit, vault, bulk}
+        self.assertEqual(targets[3:], [new_chest, new_chest])
+        self.assertEqual(world.containers[new_chest], {"diamond": 3, "iron_ingot": 4})
+        camp = memo.get_camp()
+        self.assertEqual(camp["chest"], list(kit))
+        self.assertEqual(camp["stored_items"], {**kit_stock, "diamond": 3, "iron_ingot": 4})
+        self.assertEqual({tuple(cell) for cell in camp["chests"].values()}, {kit, vault, bulk, new_chest})
+        with tempfile.TemporaryDirectory() as tmp:
+            checkpoint = Path(tmp) / "camp.json"
+            memo.save_checkpoint(checkpoint)
+            loaded = WorldResourceMemo()
+            self.assertTrue(loaded.load_checkpoint(checkpoint))
+            self.assertEqual(loaded.get_camp(), camp)
+
+        world.items.clear()
+        state.set_inventory(world.inventory())
+        drive(ManageCampChest(mode="withdraw"), ex, state)
+        self.assertEqual(state.count("iron_pickaxe"), 1)
+        self.assertEqual(state.count("iron_ingot"), 4)
+        self.assertEqual(world.containers[new_chest], {"diamond": 3})
+        self.assertEqual(memo.get_camp()["chest"], list(kit))
+
+    def test_full_deposit_does_not_expand_without_safe_support(self):
+        chest = (1, 64, 0)
+        world = CampGridWorld(blocks={chest: "chest"}, items={"diamond": 2, "chest": 1})
+        ex, state = world.session()
+        memo_for(state).set_camp(chest, chest=chest)
+        with patch.object(world, "window_act", side_effect=ApiError("bad_args", "destination full")):
+            with self.assertRaisesRegex(Replan, "营地箱满"):
+                drive(ManageCampChest(mode="deposit"), ex, state)
+        self.assertNotIn("place", ex.acts)
+        self.assertNotIn("move_to", ex.acts)
+        self.assertFalse(ManageCampChest(mode="deposit").can_start(state))
+
+    def test_other_bad_args_is_not_treated_as_a_full_box(self):
+        chest = (1, 64, 0)
+        world = CampGridWorld(blocks={**self._flat_floor(), chest: "chest"}, items={"diamond": 2, "chest": 1})
+        ex, state = world.session()
+        memo_for(state).set_camp(chest, chest=chest)
+        with patch.object(world, "window_act", side_effect=ApiError("bad_args", "unknown destination")):
+            with self.assertRaisesRegex(Replan, "unknown destination"):
+                drive(ManageCampChest(mode="deposit"), ex, state)
+        self.assertEqual(ex.acts, ["window/view", "window/act"])
+        self.assertTrue(ManageCampChest(mode="deposit").can_start(state))
+
     def test_deposit_uses_double_chest_slots_and_pearl_stack_limit(self):
         chest = (1, 64, 0)
         world = CampGridWorld(
