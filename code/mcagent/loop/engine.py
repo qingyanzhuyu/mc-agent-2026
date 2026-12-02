@@ -993,6 +993,17 @@ class MainLoop:
         specs = [self._resolve_goal_spec(gid) for gid in normalize_goal_ids(self.config.target_goal)]
         return [g for g in specs if g is not None]
 
+    def _refresh_server_advancements(self) -> None:
+        """Best-effort direct refresh when there is no observer."""
+        try:
+            adv = self.client.advancements(status="completed", include_recipes=False)
+            for item in (adv.get("advancements") or []):
+                aid = item.get("id") if isinstance(item, dict) else None
+                if aid:
+                    self._server_advancements.add(aid)
+        except Exception:
+            pass
+
     def _sync_and_check_target_goal(self) -> bool:
         completed_advs = set(self._server_advancements)
         if self.observer is not None:
@@ -1542,8 +1553,13 @@ class MainLoop:
                 monitor.start()
             if self.observer is not None:
                 self.observer.on_run_start(self.state)
-                if self.config.target_goal:
-                    self.observer.on_progress_tick(self.state, client=self.client, force=True)
+                self.observer.on_progress_tick(self.state, client=self.client, force=True)
+                if not self.config.target_goal and self.observer.server_advancements:
+                    card_hit("C-434", "常规战役首拍规划前已同步服务端进度")
+            elif self.client is not None:
+                self._refresh_server_advancements()
+                if self._server_advancements:
+                    card_hit("C-434", "无观察者时首拍规划前已同步服务端进度")
 
             if self._sync_and_check_target_goal():
                 self._maybe_save_checkpoint_on_progress(force=True)
@@ -2134,14 +2150,7 @@ class MainLoop:
                             self.state, client=self.client, force=force_tick
                         )
                     elif force_tick:
-                        try:
-                            adv = self.client.advancements(status="completed", include_recipes=False)
-                            for item in (adv.get("advancements") or []):
-                                aid = item.get("id") if isinstance(item, dict) else None
-                                if aid:
-                                    self._server_advancements.add(aid)
-                        except Exception:
-                            pass
+                        self._refresh_server_advancements()
                     completed_advs = set(self._server_advancements)
                     if self.observer is not None:
                         completed_advs.update(self.observer.server_advancements)
