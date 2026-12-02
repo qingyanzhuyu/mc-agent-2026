@@ -6,8 +6,10 @@ from unittest.mock import patch
 
 from mcagent.client import ApiError
 from mcagent.loop.policy import RulePlanner
+from mcagent.runtime import EnvBlocked, Replan
 from mcagent.skills import base as skill_base
 from mcagent.skills.night_shelter import NightShelter
+from mcagent.skills.shelter_work import shelter_crafting_table
 from mcagent.skills.testing import drive
 from mcagent.skills.world_memo import reset_all_world_memos
 from tests.test_night_shelter_and_speed import _ShelterGridWorld, _flat_terrain, _make_state
@@ -63,7 +65,7 @@ class _NightWorld(_ShelterGridWorld):
 
     def craft(self, item, count=1, *, stop_on=None):
         self.calls.append(("craft", {"item": item}))
-        if item != "stone_pickaxe" or self.blocks.get((-1, 61, 0)) != "crafting_table":
+        if item != "stone_pickaxe" or not self.find_blocks(types=["crafting_table"], radius=4, limit=1)["blocks"]:
             raise ApiError("no_recipe", "test recipe needs the existing table")
         self.items["cobblestone"] -= 3
         self.items["stick"] -= 2
@@ -144,6 +146,95 @@ class NightProductiveAndBoxTests(unittest.TestCase):
         self.assertEqual([step["op"] for step in drive(chosen, ex, state)], ["craft"])
         self.assertEqual(state.count("stone_pickaxe"), 1)
         self.assertEqual(world.blocks[seal], "dirt")
+
+    def _sealed_alcove(self, *, items=None, **status):
+        blocks = {(x, y, z): "stone" for x in range(-2, 3) for y in range(84, 88) for z in range(-2, 3)}
+        seals = ((1, 85, 0), (1, 86, 0))
+        for y in (85, 86):
+            del blocks[0, y, 0], blocks[2, y, 0]
+            blocks[1, y, 0] = "dirt"
+        if items is None:
+            items = {"crafting_table": 1, "stick": 2, "cobblestone": 3}
+        world = _NightWorld(blocks=blocks, items=items)
+        world.st.update(pos=[0.5, 85.0, 0.5], health=14.2)
+        world.st.update(status)
+        ex, state = world.session()
+        state.set_sealed_shelter({
+            "kind": "alcove", "dim": "overworld", "pos": state.pos, "cap": seals[-1],
+            "exit_cells": ((2, 85, 0),), "exit_plan": {"seal_cells": seals},
+        })
+        return world, ex, state, seals
+
+    def test_sealed_stone_alcove_hand_digs_one_station_and_replaces_lost_pick(self):
+        world, ex, state, _ = self._sealed_alcove()
+        before = dict(world.blocks)
+        chosen = self.planner.choose(state).skill
+        self.assertEqual((chosen.name, chosen.args["item"]), ("craft_gear", "stone_pickaxe"))
+        with patch.object(world, "dig", wraps=world.dig) as dig:
+            steps = drive(chosen, ex, state)
+        self.assertEqual([step["op"] for step in steps], ["dig", "place", "craft"])
+        cell = tuple(steps[0]["pos"])
+        self.assertIn(cell, ((-1, 86, 0), (0, 86, -1), (0, 86, 1)))
+        dig.assert_called_once_with(list(cell), collect=False, stop_on=("hurt", "death"))
+        self.assertEqual(world.blocks, {**before, cell: "crafting_table"})
+        self.assertEqual(state.get_sealed_shelter()["work_stations"]["crafting_table"], cell)
+        self.assertEqual(state.count("stone_pickaxe"), 1)
+
+    def test_no_pick_prefers_supported_eye_level_soft_wall(self):
+        world, ex, state, _ = self._sealed_alcove()
+        soft_wall = (0, 86, -1)
+        world.blocks.update({soft_wall: "dirt", (-1, 85, 0): "dirt"})
+        before = dict(world.blocks)
+        steps = drive(shelter_crafting_table(ex, state), ex)
+        self.assertEqual([step["op"] for step in steps], ["dig", "place"])
+        self.assertEqual(world.blocks, {**before, soft_wall: "crafting_table"})
+
+    def test_no_pick_station_rejects_unsafe_shelter(self):
+        for case in ("low_health", "hostile", "surface_box", "broken_seal"):
+            with self.subTest(case=case):
+                world, ex, state, seals = self._sealed_alcove(
+                    **({"health": 10} if case == "low_health" else
+                       {"nearest_hostile": {"name": "zombie", "dist": 4}} if case == "hostile" else {})
+                )
+                if case == "surface_box":
+                    state.set_sealed_shelter({**state.get_sealed_shelter(), "kind": case})
+                elif case == "broken_seal":
+                    del world.blocks[seals[0]]
+                with self.assertRaises(Replan):
+                    drive(shelter_crafting_table(ex, state), ex)
+                self.assertEqual(ex.acts, [])
+
+    def test_no_pick_reuses_slot_if_health_drops_after_dig(self):
+        world, ex, state, _ = self._sealed_alcove()
+        flow = shelter_crafting_table(ex, state)
+        cut = next(flow)
+        self.assertEqual(cut["op"], "dig")
+        cell = tuple(cut["pos"])
+        world.st["health"] = 10
+        with self.assertRaises(Replan):
+            drive(flow, ex)
+        self.assertNotIn(cell, world.blocks)
+        self.assertEqual(ex.acts, ["dig"])
+
+        world.st["health"] = 14.2
+        steps = drive(shelter_crafting_table(ex, state), ex)
+        self.assertEqual([step["op"] for step in steps], ["place"])
+        self.assertEqual(world.blocks[cell], "crafting_table")
+
+    def test_no_pick_station_does_not_punch_stone_without_materials_or_cover(self):
+        for case in ("no_pick_recipe", "open_backing", "non_stone_wall"):
+            with self.subTest(case=case):
+                items = {"crafting_table": 1, "cobblestone": 3} if case == "no_pick_recipe" else None
+                world, ex, state, _ = self._sealed_alcove(items=items)
+                if case == "open_backing":
+                    for y in (85, 86):
+                        for x, z in ((-2, 0), (0, -2), (0, 2)):
+                            del world.blocks[x, y, z]
+                elif case == "non_stone_wall":
+                    world.blocks[0, 86, -1] = "andesite"
+                with self.assertRaises(EnvBlocked):
+                    drive(shelter_crafting_table(ex, state), ex)
+                self.assertEqual(ex.acts, [])
 
     def test_other_nearer_mob_does_not_hide_creeper_from_wake_check(self):
         world = _NightWorld(blocks=_flat_terrain(), items={"stone_pickaxe": 1, "dirt": 4}, dawn_at=45)

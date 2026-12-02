@@ -221,7 +221,7 @@ def observe_shelter_table(ex, state, st, info):
     return info
 
 
-def _covered_face(ex, state, st, info, *, materials, has_pick, cells=None, probe=False):
+def _covered_face(ex, state, st, info, *, materials, has_pick, cells=None, probe=False, allow_hand_stone=False):
     air, reserved = _room(info)
     if cells is None:
         cells = {p for cell in air for p in _neighbors(cell)}
@@ -252,7 +252,9 @@ def _covered_face(ex, state, st, info, *, materials, has_pick, cells=None, probe
         if name not in materials or not _is_solid_stable(block):
             continue
         ok, needs_pick = _can_dig_cell(block, has_pick=has_pick)
-        if name in _DIAMOND_ORES:
+        if allow_hand_stone and not has_pick and name == "stone":
+            ok, needs_pick = block.get("diggable") is not False, False
+        elif name in _DIAMOND_ORES:
             ok, needs_pick = has_pick and block.get("diggable") is not False, True
         if not ok:
             continue
@@ -414,6 +416,48 @@ def mine_in_shelter(ex, state, count, *, prepare_pick, check_pick):
             dug_rock = True
 
 
+def _open_pickless_table_slot(ex, state, st, info, slots, air, reserved):
+    """Open at most one covered side cell without spending a pickaxe use."""
+    # Exclude the entire column if either height belongs to the seal or exit.
+    lower = {(x, y, z) for x, y, z in slots if (x, y + 1, z) not in reserved}
+    upper = {(x, y + 1, z) for x, y, z in lower}
+    walls = lower | upper
+    if not walls:
+        return None
+    blocks = voxel_cache_for(state).get_blocks_batch(ex.client, walls, dimension=info["dim"], force=True)
+
+    # Reuse an eye-level slot if a previous dig succeeded but placement did not.
+    for cell in sorted(upper & air):
+        x, y, z = cell
+        if (not is_protected_cell(cell) and bare(blocks.get(cell, {}).get("name")) in AIR
+                and _is_solid_stable(blocks.get((x, y - 1, z)))
+                and can_reach_block(ex, st, cell, reach=STATION_EYE_REACH, cache=blocks)):
+            card_hit("C-301", "失镐时复用已开出的齐眼工作台位")
+            return cell
+
+    # _covered_face also checks that the block directly below an eye-level slot is solid.
+    soft = {p for p in upper if bare(blocks.get(p, {}).get("name")) in _SOFT_DIG_BLOCKS}
+    target = _covered_face(ex, state, st, info, materials=_SOFT_DIG_BLOCKS, has_pick=False, cells=soft)
+    if target is not None:
+        card_hit("C-301", "失镐时清理有承重的齐眼软土壁放工作台")
+    elif (not info.get("work_stations")
+            and all(bare(blocks.get(p, {}).get("name")) == "stone" for p in walls)
+            and night_pickaxe_target(state, assume_no_table=False) is not None):
+        target = _covered_face(ex, state, st, info, materials={"stone"}, has_pick=False,
+                               cells=walls, allow_hand_stone=True)
+        if target is not None:
+            card_hit("C-301", "失镐时徒手清出一格封闭石壁放工作台补镐")
+    if target is None:
+        return None
+    cell, _, _ = target
+    yield from _dig_face(ex, state, info, cell, collect=False, needs_pick=False)
+    return cell
+
+
+def _station_slots(stance, reserved):
+    return {p for p in _neighbors(stance) if p[1] == stance[1] and p not in reserved}
+
+
 def _local_station(ex, state, kinds, *, idle_furnace=False):
     st, info = require_shelter_worksite(ex, state)
     air, reserved = _room(info)
@@ -429,11 +473,18 @@ def _local_station(ex, state, kinds, *, idle_furnace=False):
     item = next((kind for kind in kinds if state.count(kind) and kind not in stations), None)
     if item is None:
         return None
-    slots = {p for p in _neighbors(stance) if p[1] == stance[1] and p not in reserved and not is_protected_cell(p)}
-    cell = next((p for p in sorted(slots & air) if bare(ex.client.get_block(list(p)).get("name")) in AIR
+    slots = _station_slots(stance, reserved)
+    open_slots = slots & air
+    cell = next((p for p in sorted(open_slots) if not is_protected_cell(p)
+                 and bare(ex.client.get_block(list(p)).get("name")) in AIR
                  and can_reach_block(ex, st, p, reach=STATION_EYE_REACH)), None)
     if cell is None:
         pick = best_pickaxe(state)
+        if item == "crafting_table" and not open_slots and pick is None:
+            cell = yield from _open_pickless_table_slot(ex, state, st, info, slots, air, reserved)
+            if cell is not None:
+                _, info = require_shelter_worksite(ex, state)
+    if cell is None:
         target = _covered_face(ex, state, st, info, materials=_SOFT_DIG_BLOCKS | _STONE, has_pick=bool(pick), cells=slots)
         if target is None:
             return None
