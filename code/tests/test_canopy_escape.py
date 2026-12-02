@@ -1,0 +1,182 @@
+from __future__ import annotations
+
+import math
+import unittest
+from unittest.mock import patch
+
+from mcagent.client import ApiError
+from mcagent.loop.engine import LoopConfig, MainLoop
+from mcagent.loop.policy import CampaignPlanner, PlanDecision
+from mcagent.runtime import EnvBlocked, Replan
+from mcagent.skills import Skill, make
+from mcagent.skills.base import _COOLDOWN
+from mcagent.skills.camp_access import withdraw_on_backoff
+from mcagent.skills.camp_base import _reach_chest_for_withdraw
+from mcagent.skills.testing import GridWorld, drive
+
+
+class CanopyWorld(GridWorld):
+    def wait_ready(self, timeout=120):
+        return self.status()
+
+    def dig(self, pos, collect=True, *, stop_on=None):
+        if collect or set(stop_on or ()) != {"hurt", "death"}:
+            raise AssertionError("Tree cuts must stop on hurt/death and not collect")
+        return super().dig(pos, collect, stop_on=stop_on)
+
+    def move_to(self, *args, pos=None, **kwargs):
+        x, y, z = map(math.floor, self.st["pos"])
+        tx, ty, tz = map(math.floor, pos)
+        if abs(tx - x) + abs(tz - z) != 1 or not 0 <= y - ty <= 4:
+            raise AssertionError("Not a short, adjacent descent")
+        wet = self.blocks.get((tx, ty, tz)) == "water"
+        if any(self.blocks.get((tx, h, tz), "air") != "air" for h in range(ty + wet, y + 2)):
+            raise AssertionError("Moved before clearing the descent column")
+        floor = self.blocks.get((tx, ty - 1, tz), "")
+        if floor != "dirt" and not floor.endswith("_leaves"):
+            raise AssertionError("No solid tread in the fixture")
+        # The action contract reports the new stance; this fixture does not simulate gravity.
+        self.st.update(on_ground=not wet, in_water=wet)
+        return super().move_to(*args, pos=pos, **kwargs)
+
+
+def birch_world(floor_y=77):
+    return CanopyWorld(pos=(0.5, 82, 0.5), blocks={
+        **{(x, 81, z): "birch_leaves" for x in (0, 1) for z in (0, 1)},
+        **{(x, floor_y, z): "dirt" for x in range(-4, 5) for z in range(-4, 5)},
+        **{(x, y, z): "birch_leaves" for x, z in ((-1, 0), (1, 0), (0, -1), (0, 1)) for y in (82, 83)},
+    })
+
+
+class FailedSkill(Skill):
+    def __init__(self, name, code="stalled", message="stalled_early", dx=0):
+        self.name = self.goal = name
+        self.error = ApiError(code, message)
+        self.dx = dx
+        super().__init__()
+
+    def run(self, ex, state):
+        ex.client.st["pos"][0] += self.dx
+        raise Replan(str(self.error)) from self.error
+
+
+class CanopyEscapeTests(unittest.TestCase):
+    def run_loop(self, world, skills, *, clock=lambda: 10.0, min_verified="offline"):
+        ex, state = world.session()
+        planner = CampaignPlanner(registry={}, ledger=(), min_verified=min_verified)
+        decisions = (PlanDecision(skill, "rule", "test") for skill in skills)
+        stop = PlanDecision(None, "idle", "test done", stop_episode=True)
+        cfg = LoopConfig(enable_monitor=False, enable_mob_relog=False, enable_roadside_scan=False)
+        with patch.dict(_COOLDOWN, clear=True), patch.object(planner, "select", side_effect=lambda *_: next(decisions, stop)):
+            return MainLoop(world, state, ex, planner, config=cfg, clock=clock, log=lambda _: None).run()
+
+    def test_three_cross_skill_stalls_escape_birch_crown_before_next_selection(self):
+        world = birch_world()
+
+        def choices():
+            yield FailedSkill("storage", "stalled", "stalled_early")
+            self.assertFalse(world.calls)
+            yield FailedSkill("creaking", "path_not_found", "no path")
+            self.assertFalse(world.calls)
+            yield FailedSkill("honey", "stalled", "stalled_early")
+            x, y, z = map(math.floor, world.st["pos"])
+            self.assertEqual(y, 78)
+            self.assertEqual(world.blocks[x, y - 1, z], "dirt")
+
+        result = self.run_loop(world, choices())
+        self.assertEqual(result.skills_replan, 3)
+        self.assertEqual(result.skills_completed, 1)
+        self.assertEqual([op for op, _ in world.calls], ["dig", "dig", "move_to"])
+
+    def test_mangrove_cage_cuts_a_two_block_gap_then_exits(self):
+        blocks = {(x, 63, z): "dirt" for x in range(-4, 5) for z in range(-4, 5)}
+        for x, z in ((-1, 0), (1, 0), (0, -1), (0, 1)):
+            blocks[x, 64, z] = "mangrove_roots"
+            blocks[x, 65, z] = "mangrove_leaves"
+        world = CanopyWorld(blocks=blocks)
+        ex, state = world.session()
+        drive(make("descend_canopy", {}), ex, state)
+        self.assertEqual(ex.acts[:3], ["dig", "dig", "move_to"])
+        head, feet = [tuple(call["pos"]) for _, call in world.calls[:2]]
+        self.assertEqual(head, (feet[0], feet[1] + 1, feet[2]))
+        self.assertGreaterEqual(math.dist(world.st["pos"], (0.5, 64, 0.5)), 3)
+
+    def test_seven_block_descent_requires_an_intermediate_tread(self):
+        world = birch_world(floor_y=74)
+        ex, state = world.session()
+        with self.assertRaises(Replan):
+            drive(make("descend_canopy", {}), ex, state)
+        self.assertFalse(world.calls)
+        world.blocks[-1, 77, 0] = "birch_leaves"
+        drive(make("descend_canopy", {}), ex, state)
+        self.assertEqual([call["pos"][1] for op, call in world.calls if op == "move_to"], [78, 75])
+
+    def test_shallow_water_requires_daylight_and_a_dry_exit(self):
+        for daytime, bank in ((True, True), (True, False), (False, True)):
+            with self.subTest(daytime=daytime, bank=bank):
+                blocks = {(0, 81, 0): "birch_leaves", (1, 79, 0): "water", (1, 78, 0): "dirt"}
+                if bank:
+                    blocks[2, 78, 0] = "dirt"
+                world = CanopyWorld(pos=(0.5, 82, 0.5), blocks=blocks)
+                world.st["is_day"] = daytime
+                ex, state = world.session()
+                if daytime and bank:
+                    drive(make("descend_canopy", {}), ex, state)
+                    self.assertEqual([call["pos"] for op, call in world.calls if op == "move_to"],
+                                     [(1.5, 79, 0.5), (2.5, 79, 0.5)])
+                else:
+                    with self.assertRaises(Replan):
+                        drive(make("descend_canopy", {}), ex, state)
+                    self.assertFalse(world.calls)
+
+    def test_same_cell_cooldown_survives_more_stalls_until_45_seconds(self):
+        world = birch_world(floor_y=74)
+        now = [10.0]
+
+        def choices():
+            for i in range(9):
+                if i == 6:
+                    now[0] += 44.9
+                if i == 7:
+                    now[0] += 0.1
+                yield FailedSkill(f"stall_{i}")
+
+        result = self.run_loop(world, choices(), clock=lambda: now[0])
+        self.assertEqual(result.skills_replan, 11)  # Nine stalls, two failed recoveries.
+        self.assertFalse(world.calls)
+
+    def test_movement_and_unrelated_failures_break_the_streak(self):
+        for middle in (FailedSkill("moved", dx=2), FailedSkill("other", "missing_item", "no tool")):
+            with self.subTest(middle=middle.name):
+                world = birch_world()
+                result = self.run_loop(world, [FailedSkill("first"), middle, FailedSkill("last")])
+                self.assertEqual(result.skills_completed, 0)
+                self.assertFalse(world.calls)
+
+    def test_hazard_and_live_only_gate_prevent_offline_recovery(self):
+        for min_verified, hostile in (("live", None), ("offline", {"name": "creeper", "dist": 2})):
+            with self.subTest(min_verified=min_verified, hostile=hostile):
+                world = birch_world()
+                world.st["nearest_hostile"] = hostile
+                result = self.run_loop(world, [FailedSkill(n) for n in ("one", "two", "three")],
+                                       min_verified=min_verified)
+                self.assertEqual(result.skills_replan, 3)
+                self.assertFalse(world.calls)
+
+    def test_failed_withdraw_landing_exhausts_both_stands_and_records_backoff(self):
+        chest = (7, 64, 0)
+        # The gateway reports feet down on the crown, but the skill cannot confirm safe support.
+        world = GridWorld(blocks={
+            chest: "chest", (0, 63, 0): "birch_leaves",
+            **{(x, 63, 0): "stone" for x in range(1, 7)},
+        })
+        ex, state = world.session()
+        origin = tuple(state.pos)
+
+        with patch.object(world, "move_to", side_effect=ApiError("stalled", "stalled_early")) as move:
+            with self.assertRaisesRegex(EnvBlocked, "未确认安全落地") as blocked:
+                drive(_reach_chest_for_withdraw(ex, state, world.status(), chest), ex)
+        self.assertEqual(move.call_count, 2)
+        self.assertNotEqual(move.call_args_list[0].kwargs["pos"], move.call_args_list[1].kwargs["pos"])
+        self.assertEqual(blocked.exception.wake_on, "cell_or_inventory_changed")
+        self.assertTrue(withdraw_on_backoff(state, "overworld", chest, origin))

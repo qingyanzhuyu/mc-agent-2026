@@ -308,6 +308,7 @@ def _reach_chest_for_withdraw(ex: "Executor", state: "State", status: dict, ches
         return geometry
 
     observed_miss = False
+    unconfirmed_landing = False
     for stand in islice(chest_approach_cells(ex, status, chest_pos), 2):
         check_context()
         dest = list(stand)
@@ -336,7 +337,9 @@ def _reach_chest_for_withdraw(ex: "Executor", state: "State", status: dict, ches
         if status.get("ready") is False or status.get("alive") is False:
             raise Replan("接近营地箱后角色未就绪")
         if not _grounded(ex, status):
-            raise Replan("接近营地箱后未确认安全落地")
+            unconfirmed_landing = True
+            card_hit("C-359", "开箱站位未确认落地，继续尝试剩余站位")
+            continue
         if chest_in_opening_reach(ex, status, chest_pos):
             if (geometry := check_geometry()) is not None:
                 return geometry
@@ -344,7 +347,11 @@ def _reach_chest_for_withdraw(ex: "Executor", state: "State", status: dict, ches
     if observed_miss:
         record_withdraw_backoff(state, dim, chest_pos, origin=origin)
     card_hit("C-280", "用尽可开箱站位预算，从当前站位挂起营地操作")
-    raise _camp_access_blocked(f"营地容器 {chest_pos} 没有可达开箱站位")
+    message = f"营地容器 {chest_pos} 没有可达开箱站位"
+    if unconfirmed_landing:
+        card_hit("C-359", "开箱站位用尽且未确认落地，按环境挂起")
+        message += "（未确认安全落地）"
+    raise _camp_access_blocked(message)
 
 
 def _reach_deposit_chest(ex: "Executor", state: "State", status: dict, chest_pos: Cell,

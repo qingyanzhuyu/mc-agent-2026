@@ -26,6 +26,7 @@ from ..runtime import (
 from ..skills.allay_approach import AllayApproachDeferred, observe_allay_approach
 from ..skills.base import Skill, failure
 from ..skills.camp_access import observe_camp_deposit_access, observe_camp_withdraw_access
+from ..skills.canopy_escape import DescendCanopy
 from ..skills.combat_eval import (
     RELOG_ESCAPE_RADIUS, RELOG_HOSTILE_RADIUS, HostileRelog, observe_active_relog_hostiles,
     should_relog_clear_hostiles,
@@ -44,6 +45,7 @@ from ..skills.world_memo import (
     entity_landmark_tags, memo_for, structure_fingerprints_for,
 )
 from .auditor import SoakObserver
+from .canopy_recovery import CanopyRecovery
 from .diamond_push import has_spare_pick
 from .gear_table_wait import observe_gear_table_wait
 from .goals import GOAL_MAP, GoalSpec, is_goal_achieved, normalize_goal_ids
@@ -233,6 +235,7 @@ class MainLoop:
         self._refresh_not_ready_streak = 0
         self._pending_session_recovery: Optional[_PendingSessionRecovery] = None
         self._fast_fail_streak: Optional[tuple[tuple[str, str, str, str], int]] = None
+        self._canopy_recovery = CanopyRecovery()
         self.transient_faults = 0
         # 3 层同位冷却空转脱困状态机（normal -> local_retry -> relocate -> goal_abandoned）
         self._idle_spin_count: int = 0
@@ -389,6 +392,7 @@ class MainLoop:
     def _relog_clear_hostiles(self, trigger: HostileRelog, chunk: tuple[str, int, int]) -> None:
         self._end_dispatch_idle("reconnect")
         self._fast_fail_streak = None
+        self._canopy_recovery.reset()
         cooldown_s = _RELOG_SPAWN_BACKOFF_S if self._relog_teleports_to_spawn else _RELOG_COOLDOWN_S
         self._relog_after = self._clock() + cooldown_s
         self.log(f"[loop] relog_mob_clear: {trigger.reason} ({len(trigger.hostiles)} hostiles, threat={trigger.threat})")
@@ -532,7 +536,9 @@ class MainLoop:
 
     @staticmethod
     def _count_for_stop_loss(skill: Skill) -> bool:
-        return not isinstance(skill, SmeltIron) or skill.attempted_scope != skill.goal
+        return not isinstance(skill, DescendCanopy) and (
+            not isinstance(skill, SmeltIron) or skill.attempted_scope != skill.goal
+        )
 
     def _load_checkpoint_if_configured(self) -> None:
         path = self.config.checkpoint_path
@@ -1141,6 +1147,7 @@ class MainLoop:
         """仅在真实死亡恢复后返回 True；非致命恢复失败留给下一拍。"""
         self._end_dispatch_idle("session_recovery")
         self._fast_fail_streak = None
+        self._canopy_recovery.reset()
         try:
             recovered_death = self._recover_session_or_respawn(
                 pre_inv_fp, initial_err=initial_err, death_signaled=death_signaled,
@@ -1659,6 +1666,8 @@ class MainLoop:
                 # Startup, a new dimension and movement can all make a panorama due before planning.
                 self._maybe_radar_scan()
                 if decision is None:
+                    decision = self._canopy_recovery.choose(self, cur_pos)
+                if decision is None:
                     self._maybe_roadside_scan()
                     observe_camp_withdraw_access(self.executor, self.state)
                     observe_camp_deposit_access(self.executor, self.state)
@@ -1802,6 +1811,8 @@ class MainLoop:
                 active_skill = decision.skill
                 last_env_scope = None
                 skill_start_pos = self._pos_tuple(self.state.st)
+                canopy_context = self._canopy_recovery.context(self.state, self.executor)
+                canopy_start = skill_start_pos if canopy_context[0][0] == "overworld" else None
                 self.log(f"[loop] -> {active_skill} ({decision.source}: {decision.reason})")
                 verifier = getattr(active_skill, "verify_done", None)
                 before_counts = None
@@ -1873,6 +1884,11 @@ class MainLoop:
                         receipt = (active_skill.last or {}).get("result")
                         if isinstance(receipt, dict) and receipt.get("interrupted_by") == "hurt" and _zero_health(receipt):
                             raise ApiError("interrupted", "动作部分完成但受击后血量为零", receipt)
+                        if canopy_start is not None:
+                            step = active_skill.last or {}
+                            move_receipt = (receipt or step.get("error")
+                                            if step.get("op") in ("move_to", "control") else None)
+                            canopy_start = self._canopy_recovery.sample(self, canopy_start, move_receipt)
                         if self.observer is not None:
                             self.observer.on_step(active_skill, active_skill.last, self.state, client=self.client)
                         if relog_flee:
@@ -1942,6 +1958,15 @@ class MainLoop:
                                     self._note_outage(refresh_err)
                             is_real_death |= self._is_dead_now()
                             needs_session_recovery |= is_real_death
+                        if (needs_session_recovery or decision.safety_escape or failed_name == "emergency_escape"
+                                or isinstance(active_skill, DescendCanopy) or isinstance(e, SmeltSafetyInterrupted)
+                                or ("抢占" in str(e) or (extra.get("cause") in ("hurt", "death", "stop")
+                                                        and str(e) != "stalled_early"))):
+                            self._canopy_recovery.reset()
+                        else:
+                            if canopy_start is not None:
+                                canopy_start = self._canopy_recovery.sample(self, canopy_start, extra)
+                            self._canopy_recovery.record_failure(self, canopy_context, canopy_start, code, str(e))
                         if isinstance(e, SmeltSafetyInterrupted) and not needs_session_recovery:
                             self._unreleased_busy_streak = 0
                             self._fast_fail_streak = None
@@ -2085,6 +2110,7 @@ class MainLoop:
                     break
 
                 if skill_done and active_skill is not None:
+                    self._canopy_recovery.reset()
                     self._unreleased_busy_streak = 0
                     skill_dt = max(0.0, self._clock() - skill_t0)
                     finished_skill = active_skill
@@ -2160,7 +2186,8 @@ class MainLoop:
                             ok=ok,
                             elapsed_s=skill_dt,
                             completed_advs=completed_advs,
-                            count_for_stop_loss=ok or self._count_for_stop_loss(finished_skill),
+                            count_for_stop_loss=not isinstance(finished_skill, DescendCanopy)
+                            and (ok or self._count_for_stop_loss(finished_skill)),
                         )
                     target_reached = self._sync_and_check_target_goal()
                     self._maybe_save_checkpoint_on_progress(force=target_reached)
