@@ -1,0 +1,175 @@
+import math
+import unittest
+from unittest.mock import patch
+
+from mcagent.client import ApiError
+from mcagent.loop.starter_skills import GatherWood
+from mcagent.runtime import Replan
+from mcagent.skills.base import failure, rec
+from mcagent.skills.mine_return import record_mine_trail
+from mcagent.skills.reach_check import move_or_fallback, reach_hint
+from mcagent.skills.testing import GridWorld, drive
+from mcagent.skills.world_memo import memo_for
+
+
+class ReachCheckTests(unittest.TestCase):
+    def test_hint_uses_foot_cells_and_current_water(self):
+        world = GridWorld()
+        _, state = world.session()
+        self.assertEqual(reach_hint(state, (1, 67, 0)), 'too_high')
+        self.assertEqual(reach_hint(state, (1, 60, 0)), 'too_low')
+        self.assertEqual(reach_hint(state, (1, 64, 0), target_block={'name': 'water'}), 'wet')
+        state.set_status({**state.st, 'submerged': True})
+        self.assertEqual(reach_hint(state, (1, 64, 0)), 'wet')
+
+    def test_confirmed_cardinal_stair_is_not_flagged_as_high(self):
+        world = GridWorld()
+        _, state = world.session()
+        trail = [(3.5, 67, 0.5), (2.5, 66, 0.5), (1.5, 65, 0.5), state.pos]
+        record_mine_trail(state, trail, scope=state.world_scope())
+        self.assertEqual(reach_hint(state, trail[0]), "ok")
+        self.assertEqual(reach_hint(state, (3.5, 67, 1.5)), "too_high")
+
+    def test_recent_stall_keys_cell_origin_and_dimension_and_expires(self):
+        world = GridWorld()
+        ex, state = world.session()
+        with patch.object(world, 'move_to', side_effect=ApiError('stalled', 'stalled_early')) as move, \
+                patch('mcagent.runtime.time.monotonic', return_value=100.0) as clock:
+            with self.assertRaisesRegex(Replan, 'stalled_early'):
+                ex.move_to(pos=[9, 64, -1])
+            for clock_value in (100.0, 159.9):
+                clock.return_value = clock_value
+                with self.assertRaises(Replan) as ctx:
+                    ex.move_to(pos=[9.5, 64, -0.5])
+                self.assertEqual(failure(ctx.exception)[0], 'unreachable_recent')
+            move.assert_called_once()
+            move.side_effect = None
+            move.return_value = {}
+            state.set_status({**state.st, 'dimension': 'the_nether'})
+            ex.move_to(pos=[9, 64, -1])
+            state.set_status({**state.st, 'dimension': 'overworld', 'pos': [4.5, 64, 0.5]})
+            ex.move_to(pos=[9, 64, -1])
+            state.set_status({**state.st, 'pos': [0.5, 64, 0.5]})
+            clock.return_value = 160.0
+            ex.move_to(pos=[9, 64, -1])
+            self.assertEqual(move.call_count, 4)
+
+    def test_changed_terrain_and_emergency_can_reopen_recent_route(self):
+        world = GridWorld(blocks={(1, 65, 0): "dirt"})
+        ex, _ = world.session()
+        dest = [9, 64, 0]
+        with patch.object(world, "move_to", side_effect=ApiError("stalled", "stalled_early")) as move:
+            with self.assertRaisesRegex(Replan, "stalled_early"):
+                ex.move_to(pos=dest)
+            with self.assertRaisesRegex(Replan, "unreachable_recent"):
+                ex.move_to(pos=dest)
+            with self.assertRaisesRegex(Replan, "stalled_early"):
+                ex.emergency("离开危险格", lambda runner: runner.move_to(pos=dest))
+            self.assertEqual(move.call_count, 2)
+            ex.dig([1, 65, 0], collect=False)
+            move.side_effect = None
+            move.return_value = {"pos": dest}
+            self.assertEqual(ex.move_to(pos=dest)["pos"], dest)
+            self.assertEqual(move.call_count, 3)
+
+    def test_high_log_approaches_dry_base_and_digs_low_to_high(self):
+        class HighExposure(GridWorld):
+            def find_blocks(self, types=None, radius=16, limit=20, **kwargs):
+                return {'blocks': [{'name': 'birch_log', 'pos': [5, 69, 0]}]}
+
+        blocks = {(5, y, 0): 'birch_log' for y in range(67, 70)}
+        blocks.update({(5, 66, 0): 'dirt', (4, 64, 0): 'dirt', (0, 63, 0): 'dirt'})
+        world = HighExposure(blocks=blocks, items={'wooden_axe': 1})
+        ex, state = world.session()
+        drive(GatherWood(count=2), ex, state)
+        moves = [tuple(a['pos']) for method, a in world.calls if method == 'move_to']
+        digs = [a['pos'] for method, a in world.calls if method == 'dig']
+        self.assertEqual([tuple(map(math.floor, p)) for p in moves], [(4, 65, 0)])
+        self.assertEqual(digs[:2], [[5, 67, 0], [5, 68, 0]])
+
+    def test_builds_confirmed_stairs_and_can_collect_missing_material(self):
+        for dirt in (0, 3):
+            with self.subTest(dirt=dirt):
+                world = GridWorld(blocks={
+                    (0, 63, 0): 'stone', (1, 63, 0): 'dirt', (3, 66, 0): 'stone',
+                    (0, 64, 1): 'dirt', (0, 65, 1): 'dirt', (3, 65, 0): 'stone',
+                    (-1, 65, 0): 'dirt', (-1, 64, 0): 'dirt',
+                }, items={'dirt': dirt})
+                ex, state = world.session()
+
+                def witnessed_climb(ex, state, direction, **kwargs):
+                    x, y, z = map(math.floor, state.pos)
+                    dx, dz = direction
+                    self.assertIn(world.blocks[x + dx, y, z + dz], {'dirt', 'stone'})
+                    point = [x + dx + 0.5, y + 1, z + dz + 0.5]
+                    yield rec('control', ex.move_to(pos=point), pos=point)
+                    return True
+
+                result = {}
+
+                def flow():
+                    result.update((yield from move_or_fallback(ex, state, [3.5, 67, 0.5], purpose='scout_island', rng=0)))
+
+                # Script only the landing receipt; retain real placement planning and guards.
+                with patch('mcagent.skills.reach_check.nav_control.available', return_value=True), \
+                        patch('mcagent.skills.reach_check.nav_control.control_climb_stair', side_effect=witnessed_climb):
+                    drive(flow(), ex)
+                self.assertTrue(result['ok'], result)
+                self.assertEqual(state.pos, [3.5, 67, 0.5])
+                self.assertEqual([a['pos'] for method, a in world.calls if method == 'place'],
+                                 [[1, 64, 0], [2, 64, 0], [2, 65, 0]])
+                if not dirt:
+                    self.assertGreaterEqual(sum(method == 'dig' for method, _ in world.calls), 2)
+
+    def test_five_block_descent_uses_supported_mine_steps(self):
+        world = GridWorld(blocks={(x, y, 0): 'stone' for x in range(6) for y in range(57, 64)},
+                          items={'stone_pickaxe': 1})
+        for y in range(59, 64):
+            world.blocks.pop((5, y, 0))
+        ex, state = world.session()
+        result = {}
+
+        def flow():
+            result.update((yield from move_or_fallback(ex, state, [5.5, 59, 0.5], purpose='scout_island', rng=0)))
+
+        drive(flow(), ex)
+        self.assertTrue(result['ok'], result)
+        heights = [m['pos'][1] for name, m in world.calls if name == 'move_to']
+        self.assertEqual(heights[-5:], [63, 62, 61, 60, 59])
+        self.assertTrue(all(y == 64 for y in heights[:-5]))
+
+    def test_water_dispatch_and_dry_failure_do_not_emit_long_move(self):
+        world = GridWorld()
+        world.st['in_water'] = True
+        ex, state = world.session()
+        events = []
+        ex.on_reach_fallback = events.append
+        result = {}
+
+        def flow():
+            result.update((yield from move_or_fallback(ex, state, [25, 64, 0], purpose='gather_wood')))
+
+        with patch('mcagent.skills.reach_check.escape_water_to_shore', return_value=iter(())) as escape:
+            drive(flow(), ex)
+        escape.assert_called_once()
+        self.assertFalse(result['ok'])
+        self.assertEqual([s['stage'] for s in events], ['shore', 'unreachable'])
+        self.assertFalse(any(name == 'move_to' for name, _ in world.calls))
+
+    def test_water_destination_and_spawn_protection_do_not_start_terrain_edits(self):
+        for target in ((2.5, 64, 0.5), (3.5, 67, 0.5)):
+            with self.subTest(target=target):
+                world = GridWorld(blocks={
+                    (0, 63, 0): "stone", (1, 63, 0): "stone", (2, 64, 0): "water", (3, 66, 0): "stone",
+                }, items={"dirt": 6})
+                ex, state = world.session()
+                memo_for(state).set_spawn(state.pos)
+                result = {}
+
+                def flow():
+                    result.update((yield from move_or_fallback(ex, state, target, purpose="scout_island", rng=0)))
+
+                with patch("mcagent.skills.reach_check.nav_control.available", return_value=True):
+                    drive(flow(), ex)
+                self.assertFalse(result["ok"], result)
+                self.assertFalse(ex.acts)

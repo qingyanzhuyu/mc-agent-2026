@@ -141,14 +141,18 @@ class TableRecoveryTests(unittest.TestCase):
         self.assertEqual(KNOWN_TABLES, [(3.0, 64.0, 0.0)])
 
     def test_abort_after_failed_move_never_starts_replacement_actions(self):
-        world = TableFailureWorld(items={"oak_planks": 4, "stick": 2, "cobblestone": 3})
+        materials = {"oak_planks": 4, "stick": 2, "cobblestone": 3}
+        world = TableFailureWorld(items=materials)
         ex, state = world.session()
         KNOWN_TABLES.append((6, 66, 0))
         skill = make("craft_gear", {"item": "stone_pickaxe"})
         self.assertFalse(skill.step(ex, state))
         self.assertEqual(skill.last["error_code"], "path_not_found")
+        # The scheduler may preempt at this receipt without resuming the generator.
         skill.abort()
         self.assertEqual(ex.acts, ["move_to"])
+        self.assertEqual(world.items, materials)
+        self.assertEqual(world.blocks[6, 66, 0], "crafting_table")
         self.assertFalse(has_known_table(state.pos))
 
 

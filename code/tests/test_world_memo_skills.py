@@ -1,6 +1,7 @@
 """starter_skills 接入共享世界资源台账 skills.world_memo 离线回归单测（verified: offline）。"""
 from __future__ import annotations
 
+import math
 import unittest
 
 from mcagent.client import ApiError
@@ -181,14 +182,14 @@ class WorldMemoSkillsIntegrationTests(unittest.TestCase):
         self.assertEqual(steps2[0]["pos"], [18, 64, 0])
         self.assertEqual(state.count("oak_log"), 2)
 
-        # 只剩冷却中的树时不发动作，也不把临时失败挂起到跨区块。
+        # 只剩冷却中的树时同格挂起；换一格即可重新评估。
         world.st["pos"] = [0.5, 64.0, 0.5]
         state.set_status(world.status())
         ex.acts.clear()
-        with self.assertRaisesRegex(Replan, "冷却") as caught:
+        with self.assertRaisesRegex(EnvBlocked, "冷却") as caught:
             drive(make("gather_wood", {"count": 1}), ex, state)
         self.assertEqual(ex.acts, [])
-        self.assertNotIsInstance(caught.exception, EnvBlocked)
+        self.assertEqual(caught.exception.wake_on, "cell_or_inventory_changed")
 
     def test_gather_wood_raises_env_blocked_when_radius_64_and_memo_empty(self):
         world = MemoSkillWorld(blocks={(10, 63, 0): "grass_block"})
@@ -279,7 +280,7 @@ class WorldMemoSkillsIntegrationTests(unittest.TestCase):
         self.assertEqual(steps_bag[0]["pos"], [-23.5, 64, 0.5])
 
     def test_craft_gear_reuses_memo_table_within_48_and_handles_depleted_or_unreachable(self):
-        # 1) radius=16 外但 <=48 格的已知工作台：直接走过去复用，无需消耗木板重造工作台
+        # radius=16 外但 <=48 格的已知工作台：分段接近，不消耗木板重造工作台。
         world = MemoSkillWorld(
             blocks={
                 **{(x, 63, 0): "grass_block" for x in range(31)},
@@ -292,8 +293,12 @@ class WorldMemoSkillsIntegrationTests(unittest.TestCase):
         memo_for(state).record_seen("station", "crafting_table", [30, 64, 0], dist=30.0)
 
         steps = drive(make("craft_gear", {"item": "stone_pickaxe"}), ex, state)
-        self.assertEqual([s["op"] for s in steps], ["move_to", "craft"])
-        self.assertEqual(steps[0]["pos"], [30, 64, 0])
+        moves = [s["pos"] for s in steps if s["op"] == "move_to"]
+        self.assertGreater(len(moves), 1)
+        self.assertTrue(all(0 < math.dist(a, b) <= 10 for a, b in zip(
+            [[0.5, 64, 0.5], *moves], moves,
+        )))
+        self.assertEqual([s["op"] for s in steps if s["op"] != "move_to"], ["craft"])
         self.assertEqual(state.count("stone_pickaxe"), 1)
         self.assertIn((30.0, 64.0, 0.0), KNOWN_TABLES)
         self.assertEqual(memo_for(state).query("station")[0].status, "reachable")

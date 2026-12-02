@@ -129,12 +129,17 @@ class CraftGearWorksiteTests(unittest.TestCase):
         self.assertEqual(ex.acts, ["dig"])
         self.assertEqual(state.count("crafting_table"), 1)
 
-    def furnace_worksite(self, stock, *, side_spot=True):
+    def furnace_worksite(self, stock, *, side_spot=True, table_height=69):
+        table = (5, table_height, 0)
+        landing = (4.5, table_height, 0.5)
+        trail = [landing, (1.5, 64, 0.5)]
+        if table_height == 66:
+            # A walkable rise, with no need to invent an unobserved climb.
+            trail[1:1] = [(3.5, 66, 0.5), (2.5, 65, 0.5)]
         blocks = {
             (0, 63, 0): "stone",
-            (1, 63, 0): "stone",  # East has support, but is on the return trail.
-            (4, 68, 0): "stone",
-            (5, 69, 0): "crafting_table",
+            **{(int(x), y - 1, 0): "stone" for x, y, _ in trail},
+            table: "crafting_table",
         }
         if side_spot:
             blocks[(-1, 63, 0)] = "stone"
@@ -143,16 +148,16 @@ class CraftGearWorksiteTests(unittest.TestCase):
         move_to = world.move_to
 
         def move_to_table(*args, pos, **kwargs):
-            if tuple(pos) != (5, 69, 0):
-                return move_to(*args, pos=pos, **kwargs)
             # A range-2 approach ends on the dry landing, not inside the table.
-            result = move_to(*args, pos=(4.5, 69, 0.5), **kwargs)
-            world.st["in_water"] = False
+            dest = landing if tuple(pos) == table else pos
+            result = move_to(*args, pos=dest, **kwargs)
+            if tuple(dest) == trail[-1]:
+                world.st["in_water"] = False
             return result
 
         world.move_to = move_to_table
         ex, state = world.session()
-        record_mine_trail(state, [(4.5, 69, 0.5), (1.5, 64, 0.5)], scope=state.world_scope())
+        record_mine_trail(state, trail, scope=state.world_scope())
         return world, ex, state
 
     def narrow_shaft(self, *, backing="stone", trail=True, old_table=True, pick="stone_pickaxe", held=None):
@@ -444,9 +449,16 @@ class CraftGearWorksiteTests(unittest.TestCase):
                     raise ApiError(next(failures, "stalled"), "old table unreachable")
 
                 with patch.object(world, "move_to", side_effect=fail_move) as move:
-                    drive(make("craft_gear", {"item": "wooden_pickaxe"}), ex, state)
-                self.assertEqual([tuple(call.kwargs["pos"]) for call in move.call_args_list],
-                                 old_tables[:len(codes)])
+                    steps = drive(make("craft_gear", {"item": "wooden_pickaxe"}), ex, state)
+                attempts = [s for s in steps if s["op"] == "move_to"]
+                self.assertEqual(move.call_count, len(codes))
+                self.assertEqual([s["error_code"] for s in attempts], list(codes))
+                self.assertEqual(
+                    [tuple(int(v) for v in s.get("route_target", s["pos"])) for s in attempts],
+                    old_tables[:len(codes)],
+                )
+                self.assertEqual(tuple(move.call_args_list[0].kwargs["pos"]), (5.5, 64, 0.5))
+                self.assertLessEqual(move.call_args_list[0].kwargs["timeout"], 8.0)
                 self.assertEqual(world.blocks[5, 64, 0], "crafting_table")
                 self.assertEqual(state.count("wooden_pickaxe"), 1)
 
@@ -488,19 +500,25 @@ class CraftGearWorksiteTests(unittest.TestCase):
         ]
         for stock, side_spot, status in cases:
             with self.subTest(stock=stock, side_spot=side_spot, status=status):
-                world, ex, state = self.furnace_worksite(stock, side_spot=side_spot)
+                world, ex, state = self.furnace_worksite(stock, side_spot=side_spot, table_height=66)
                 world.st.update(status)
                 if status.get("in_water"):
                     world.blocks[0, 64, 0] = "water"
-                drive(make("craft_gear", {"item": "furnace"}), ex, state)
-                self.assertEqual(ex.acts, ["move_to", "craft"])
-                self.assertEqual(world.st["pos"][1], 69)
+                    world.blocks[-1, 64, 0] = "water"
+                steps = drive(make("craft_gear", {"item": "furnace"}), ex, state)
+                if status.get("in_water"):
+                    shore = steps.pop(0)
+                    self.assertEqual((shore["op"], shore["reason"]), ("move_to", "dry_shore"))
+                    self.assertEqual(shore["result"]["pos"], [1.5, 64.0, 0.5])
+                self.assertEqual([s["op"] for s in steps], ["move_to", "craft"])
+                self.assertEqual(state.pos, [4.5, 66.0, 0.5])
+                self.assertEqual(state.count("oak_log"), stock.get("oak_log", 0))
                 self.assertEqual(state.count("furnace"), 1)
 
     def test_changes_during_table_preparation_fall_back_to_the_old_table(self):
         for change in ("support", "clearance", "stance"):
             with self.subTest(change=change):
-                world, ex, state = self.furnace_worksite({"oak_log": 1})
+                world, ex, state = self.furnace_worksite({"oak_log": 1}, table_height=66)
                 craft = world.craft
 
                 def craft_then_change(item, *args, **kwargs):
@@ -517,7 +535,7 @@ class CraftGearWorksiteTests(unittest.TestCase):
                 with patch.object(world, "craft", side_effect=craft_then_change):
                     drive(make("craft_gear", {"item": "furnace"}), ex, state)
                 self.assertEqual(ex.acts, ["craft", "craft", "move_to", "craft"])
-                self.assertEqual(world.st["pos"][1], 69)
+                self.assertEqual(state.pos, [4.5, 66.0, 0.5])
                 self.assertEqual(state.count("crafting_table"), 1)
                 self.assertEqual(state.count("furnace"), 1)
 

@@ -213,6 +213,8 @@ class MainLoop:
         self.planner = planner
         self.config = config or LoopConfig(mode=planner.mode)
         self.observer = observer
+        if observer is not None and isinstance(executor, Executor):
+            self.executor.on_reach_fallback = getattr(observer, "on_reach_fallback", None)
         self.safety = safety or Safety(state.config)
         self.log = log
         self.recent_failures: deque[str] = deque(maxlen=12)

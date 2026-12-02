@@ -505,7 +505,8 @@ class Sprint15CoreFixesAndShelterTests(unittest.TestCase):
         self.assertIsNotNone(camp["chest"])
         self.assertNotIn(tuple(camp["chest"]), protected)
         self.assertTrue(len(PROTECTED_ZONES) >= 1)
-        self.assertTrue(all(k["timeout"] == 30.0 for k in world.move_kwargs))
+        self.assertTrue(world.move_kwargs)
+        self.assertTrue(all(0 < k["timeout"] <= 30.0 for k in world.move_kwargs))
 
     def test_shelter_aborts_on_first_unsafe_move_after_probe(self) -> None:
         for code in ("interrupted", "dead", "not_connected", "death_loop_cooldown", "path_not_found"):

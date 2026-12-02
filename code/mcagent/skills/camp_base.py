@@ -35,6 +35,7 @@ from .items import AIR, NAV_FAIL_CODES, PICKAXE_ORDER, STONE_OR_BETTER_PICKS, ba
 from .mine_return import is_in_known_mine, is_underground_in_mine, return_to_surface_from_mine
 from .nav import overlaps_player_aabb
 from .observations import refresh_inventory
+from .reach_check import move_or_fallback
 from .recipes import _table_position, craft_recipe
 from .registry import register
 from .sightline import Cell, block_cell, can_reach_block, eye_to_block_dist, feet_pos, point3
@@ -127,6 +128,7 @@ def _place_with_protection_retry(
     local_only: bool = False,
 ):
     memo = memo_for(state)
+    scope, epoch = state.world_scope(), ex._preempt_epoch
     for ring_idx in range(1 if local_only else 4):
         last_ring = local_only or ring_idx == 3
         exclude = None
@@ -171,7 +173,11 @@ def _place_with_protection_retry(
         px, py, pz = ring_origin
         dx, dz = _RING_SHIFTS[ring_idx]
         dest = [px + dx + 0.5, float(py), pz + dz + 0.5]
-        yield rec("move_to", _bounded_move_to(ex, dest, rng=2, timeout=30.0), pos=dest)
+        # A route miss may still leave a new stance. Reobserve it before trying the next ring.
+        moved = yield from move_or_fallback(ex, state, dest, purpose=ManageCampChest.name, rng=2, timeout=30.0)
+        if (moved.get("interrupted_by") or moved.get("dimension_changed")
+                or state.world_scope() != scope or ex._preempt_epoch != epoch):
+            raise Replan("搜索营地设施落点的移动被中断")
 
 
 def _has_single_wood_planks(state: "State", target_planks: int) -> bool:
@@ -261,15 +267,17 @@ def _chest_failure(exc: Replan) -> tuple[str, dict]:
     return ("" if "抢占" in str(exc) or extra.get("cause") in ("hurt", "death", "stop") else code), extra
 
 
-def _camp_access_blocked(message: str) -> EnvBlocked:
+def _camp_access_blocked(message: str, *, retry_after_s: float = 0.0) -> EnvBlocked:
     return EnvBlocked(
         message, missing_predicate=CAMP_CHEST_ACCESS,
-        searched_volume="营地容器、箱盖及周围两格站位", wake_on="cell_or_inventory_changed",
+        searched_volume="营地容器、箱盖及周围两格站位",
+        wake_on="cooldown" if retry_after_s else "cell_or_inventory_changed",
+        retry_after_s=retry_after_s,
     )
 
 
 class _DepositApproachFailure(Replan):
-    """A counted deposit failure; retry is controlled by the chest fuse, not the generic environment block."""
+    """An unsafe landing counted by the deposit fuse, not an exhausted set of routes."""
 
 
 def _reach_chest(ex: "Executor", state: "State", status: dict, chest_pos: tuple[int, int, int], *, withdraw: bool):
@@ -317,27 +325,31 @@ def _reach_chest(ex: "Executor", state: "State", status: dict, chest_pos: tuple[
             raise Replan(f"营地容器 {chest_pos} 所在区块尚未确认加载")
         return geometry
 
-    options = {"timeout": 12.0, "stop_on": ["hurt", "death"]} if withdraw else {}
-    reason = "camp_withdraw_approach" if withdraw else "camp_chest_approach"
-    attempted = False
+    attempted = observed_miss = False
     for stand in islice(chest_approach_cells(ex, status, chest_pos), 2):
         check_context()
         dest = list(stand)
         attempted = True
         card_hit("C-280", "改走有承重、净空与箱体视线的开箱站位")
         try:
-            receipt = ex.move_to(pos=dest, rng=0.4, retries=0, **options)
+            moved = yield from move_or_fallback(
+                ex, state, dest, purpose=ManageCampChest.name, rng=0.4,
+                timeout=12.0 if withdraw else None, allow_edits=False,
+            )
+            err = moved.get("error")
+            if (moved.get("ok") is False and err is not None
+                    and _chest_failure(err)[0] not in (*NAV_FAIL_CODES, "stalled_early", "unreachable_recent")):
+                raise err
         except Replan as exc:
-            code, extra = _chest_failure(exc)
-            if code not in NAV_FAIL_CODES and code != "stalled_early":
-                if withdraw and code == "timeout" and _same_withdraw_context(ex, state, scope, epoch):
-                    record_withdraw_backoff(state, dim, chest_pos, origin=origin)
-                raise
-            yield rec("move_to", pos=dest, error_code=code, error=extra, reason=reason)
-        else:
-            yield rec("move_to", receipt, pos=dest, reason=reason)
-            if receipt.get("interrupted_by") or receipt.get("dimension_changed"):
-                raise Replan("接近营地箱的移动已中断或切维")
+            if withdraw and _chest_failure(exc)[0] == "timeout" and _same_withdraw_context(ex, state, scope, epoch):
+                record_withdraw_backoff(state, dim, chest_pos, origin=origin)
+            raise
+        if moved.get("interrupted_by") or moved.get("dimension_changed"):
+            raise Replan("接近营地箱的移动已中断或切维")
+        check_context()
+        if moved.get("reason") == "unreachable_recent":
+            continue
+        observed_miss = True
         status = settle_local_status(ex, state)
         check_context()
         if status.get("ready") is False or status.get("alive") is False:
@@ -352,13 +364,16 @@ def _reach_chest(ex: "Executor", state: "State", status: dict, chest_pos: tuple[
             if (geometry := check_geometry()) is not None:
                 return geometry
     check_context()
-    if withdraw and attempted:
+    if withdraw and observed_miss:
         record_withdraw_backoff(state, dim, chest_pos, origin=origin)
-    card_hit("C-280", "用尽可开箱站位预算，从当前站位挂起营地操作")
-    if not withdraw:
+    elif not withdraw and (observed_miss or not attempted):
         record_deposit_failure(state, chest_pos, geometry)
-        raise _DepositApproachFailure(f"营地容器 {chest_pos} 没有可达开箱站位")
-    raise _camp_access_blocked(f"营地容器 {chest_pos} 没有可达开箱站位")
+    card_hit("C-280", "用尽可开箱站位预算，从当前站位挂起营地操作")
+    # Let the per-chest fuse observe a later real miss rather than suspending deposit indefinitely.
+    raise _camp_access_blocked(
+        f"营地容器 {chest_pos} 没有可达开箱站位",
+        retry_after_s=0.0 if withdraw else ManageCampChest.cooldown_s,
+    )
 
 
 def _backoff_window_timeout(

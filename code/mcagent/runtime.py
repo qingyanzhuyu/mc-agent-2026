@@ -17,7 +17,7 @@ from functools import wraps
 import os
 import threading
 import time
-from collections import deque
+from collections import OrderedDict, deque
 from typing import Any, Callable, Literal, Optional
 
 import requests
@@ -1702,6 +1702,22 @@ def _move_budget(origin, x, y, z, pos, entity_id, timeout) -> float:
     return min(_MOVE_DEFAULT_MAX_S, max(6.0, 4.0 + dist / 1.8))
 
 
+def _move_stall_key(status, x, y, z, pos, entity_id):
+    origin = status.get("pos")
+    if entity_id is not None or status.get("in_vehicle") or not _move_position(origin):
+        return None
+    if pos is not None:
+        if not _move_position(pos):
+            return None
+        dest = tuple(map(math.floor, pos))
+    elif _move_coordinate(x) and _move_coordinate(z) and (y is None or _move_coordinate(y)):
+        dest = (math.floor(x), None if y is None else math.floor(y), math.floor(z))
+    else:
+        return None
+    dim = str(status.get("dimension") or "overworld").removeprefix("minecraft:")
+    return dim, dest, tuple(math.floor(v) // 4 for v in origin)
+
+
 @dataclass(slots=True)
 class _MoveAttempt:
     started_at: float
@@ -1776,6 +1792,8 @@ class Executor:
         self._preempt_epoch = 0
         self._preempt_reason = ""
         self._in_flight_move: Optional[_MoveAttempt] = None
+        self._recent_move_stalls = OrderedDict()
+        self.on_reach_fallback: Optional[Callable[[dict], None]] = None
 
     def _record(self, row: dict) -> None:
         if not self.log_path:
@@ -2013,6 +2031,10 @@ class Executor:
                         "t": round(t0, 3), "name": name, "ms": round((time.time() - t0) * 1000),
                         "ok": True, "attempt": attempt, "result": _shrink(result),
                     })
+                    if (name in ("dig", "place") and block_target and isinstance(result, dict)
+                            and result.get("dug" if name == "dig" else "placed")
+                            and not result.get("interrupted_by")):
+                        self._invalidate_nearby_move_stalls(block_target)
                     if isinstance(result, dict) and any(k in result for k in ("pos", "health", "food")):
                         self.state.patch_action(result, action=name)
                     return result
@@ -2129,9 +2151,22 @@ class Executor:
         # 旧离线替身没有 HTTP 预算参数；真实 Client 及其继承者直接走快路径。
         supports_timeout = getattr(call, "__func__", None) is Client.move_to or _accepts_keyword(call, "timeout")
 
+        stall_key = None
+
         def _call() -> dict:
+            nonlocal stall_key
+            status = self.state.st
+            if threading.get_ident() != self._emergency_tid:
+                stall_key = _move_stall_key(status, x, y, z, pos, entity_id)
+                if stall_key is not None:
+                    expires = self._recent_move_stalls.get(stall_key)
+                    if expires is not None and time.monotonic() < expires:
+                        card_hit("C-381", "同维度同起点区刚早停过，跳过重复寻路")
+                        raise Replan("unreachable_recent") from ApiError(
+                            "unreachable_recent", "该目标从同一起点区寻路刚早停",
+                        )
             if supports_timeout:
-                extra["timeout"] = _move_budget(self.state.st.get("pos"), x, y, z, pos, entity_id, timeout)
+                extra["timeout"] = _move_budget(status.get("pos"), x, y, z, pos, entity_id, timeout)
             try:
                 return call(x, z, y=y, entity_id=entity_id, rng=rng, pos=pos, stop_on=stop_on, **extra)
             except requests.ReadTimeout as err:
@@ -2141,7 +2176,36 @@ class Executor:
                     raise ApiError("timeout", err.message, err.extra) from err
                 raise
 
-        return self.act("move_to", _call, retries=retries)
+        try:
+            return self.act("move_to", _call, retries=retries)
+        except Replan as err:
+            cause = err.__cause__
+            if (stall_key is not None and isinstance(cause, ApiError)
+                    and cause.code == "stalled" and cause.message == "stalled_early"
+                    and "抢占" not in str(err)):
+                now = time.monotonic()
+                with self._cond:
+                    cache = self._recent_move_stalls
+                    while cache and next(iter(cache.values())) <= now:
+                        cache.popitem(last=False)
+                    cache[stall_key] = now + 60.0
+                    cache.move_to_end(stall_key)
+                    if len(cache) > 256:
+                        cache.popitem(last=False)
+            raise
+
+    def _invalidate_nearby_move_stalls(self, changed) -> None:
+        if not self._recent_move_stalls:
+            return
+        dim = str(self.state.st.get("dimension") or "overworld").removeprefix("minecraft:")
+        cluster = tuple(v // 4 for v in changed)
+        with self._cond:
+            for key in tuple(self._recent_move_stalls):
+                world, dest, start = key
+                if world == dim and (start == cluster or all(
+                    d is None or abs(d - c) <= 1 for d, c in zip(dest, changed)
+                )):
+                    del self._recent_move_stalls[key]
 
     def dig(self, pos, collect: bool = True, *, stop_on=None, retries: int = 2) -> dict:
         return self.act("dig", lambda: self.client.dig(pos, collect=collect, stop_on=stop_on),

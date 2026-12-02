@@ -152,6 +152,7 @@ _PASSIVE_BIOMES = frozenset({
 })
 
 VALID_STATUSES: tuple[str, ...] = ("untested", "reachable", "unreachable", "protected", "depleted")
+_STALL_COOLDOWNS_S = (120.0, 300.0, 900.0)
 SPIRAL_RING_RADII: tuple[int, ...] = (48, 96, 160, 240, 320)
 _SURVEY_SPIRAL_ESCAPE_DIST = 6.0
 _SURVEY_SPIRAL_INITIAL_COOLDOWN_S = 120.0
@@ -427,6 +428,8 @@ class ResourceEntry:
     attempts: int = 0
     updated_at: float = 0.0
     tag: Optional[str] = None
+    stall_streak: int = 0  # Segment-local; never serialized.
+    stall_cooldown_s: float = 0.0
 
 
 class WorldResourceMemo:
@@ -438,6 +441,8 @@ class WorldResourceMemo:
         self._clock, self._max_per_bucket, self._default_cooldown_s = clock, int(max_per_bucket), float(unreachable_cooldown_s)
         self._lock = threading.RLock()
         self._entries: dict[tuple[str, str, Cell], ResourceEntry] = {}
+        # Keep the segment veto even when capacity eviction drops the observation.
+        self._stall_blacklist: dict[tuple[str, str, Cell], str] = {}
         self._stations: dict[tuple[str, str], list[Cell]] = {}
         self._station_meta: dict[tuple[str, str, Cell], dict[str, Any]] = {}
         self._landmarks: dict[tuple[str, str], list[tuple[Cell, dict[str, Any]]]] = {}
@@ -468,6 +473,7 @@ class WorldResourceMemo:
     def clear(self) -> None:
         with self._lock:
             self._entries.clear()
+            self._stall_blacklist.clear()
             self._stations.clear()
             self._station_meta.clear()
             self._landmarks.clear()
@@ -517,7 +523,22 @@ class WorldResourceMemo:
 
     @staticmethod
     def _is_entry_blocked(entry: ResourceEntry, now: float, cooldown_s: float) -> bool:
-        return entry.status in ("protected", "depleted") or (entry.status == "unreachable" and (now - entry.updated_at) < cooldown_s)
+        return entry.status in ("protected", "depleted") or (
+            entry.status == "unreachable" and now - entry.updated_at < (entry.stall_cooldown_s or cooldown_s)
+        )
+
+    def _is_stall_blacklisted(self, dim: str, cat: str, cell: Cell) -> bool:
+        return bool(self._stall_blacklist) and (
+            (dim, cat, cell) in self._stall_blacklist or (dim, _FALLBACK_CAT, cell) in self._stall_blacklist
+        )
+
+    def _clear_stall_blacklist(self, dim: str, category: Optional[str], cell: Cell) -> None:
+        if category is None:
+            for key in [k for k in self._stall_blacklist if k[0] == dim and k[2] == cell]:
+                del self._stall_blacklist[key]
+        else:
+            self._stall_blacklist.pop((dim, category, cell), None)
+            self._stall_blacklist.pop((dim, _FALLBACK_CAT, cell), None)
 
     def _put(self, entry: ResourceEntry) -> ResourceEntry:
         dim, cat = entry.dimension, entry.category
@@ -533,12 +554,21 @@ class WorldResourceMemo:
         now = float(self._clock())
         prev = self._entries.get((dim, category, cell))
         used_fb = prev is None and category != _FALLBACK_CAT and (prev := self._entries.get((dim, _FALLBACK_CAT, cell))) is not None
+        if status == "reachable":
+            self._clear_stall_blacklist(dim, category, cell)
+            if not used_fb and category != _FALLBACK_CAT:
+                fallback = self._entries.get((dim, _FALLBACK_CAT, cell))
+                if fallback is not None and (fallback.stall_streak or fallback.stall_cooldown_s):
+                    self._entries.pop((dim, _FALLBACK_CAT, cell))
         if prev is None:
             return self._put(ResourceEntry(category, block, cell, dim, status, "", dist_val, 0, now, tag))
         next_status, next_err, next_at = status, ("" if status in ("untested", "reachable") else prev.error_code), now
+        stall_streak, stall_cooldown_s = 0, 0.0
         if status == "untested":
-            if prev.status in ("protected", "depleted") or (prev.status == "unreachable" and (now - prev.updated_at) < self._default_cooldown_s):
+            stall_streak = prev.stall_streak
+            if self._is_entry_blocked(prev, now, self._default_cooldown_s):
                 next_status, next_err, next_at = prev.status, prev.error_code, prev.updated_at
+                stall_cooldown_s = prev.stall_cooldown_s
             elif prev.status == "reachable":
                 next_status, next_err = "reachable", ""
         elif status == "unreachable" and prev.status == "protected":
@@ -546,6 +576,7 @@ class WorldResourceMemo:
         saved = self._put(ResourceEntry(
             category, block or prev.block, cell, dim, next_status, next_err,
             dist_val if dist_val is not None else prev.last_dist, prev.attempts, next_at, tag if tag is not None else prev.tag,
+            stall_streak=stall_streak, stall_cooldown_s=stall_cooldown_s,
         ))
         if used_fb and drop_fb:
             self._entries.pop((dim, _FALLBACK_CAT, cell), None)
@@ -565,23 +596,43 @@ class WorldResourceMemo:
         with self._lock:
             self._entries.pop((_norm_dim(dimension), category, block_cell(pos)), None)
 
-    def _update_status(self, pos: Any, status: str, *, dimension: str, category: Optional[str], block: Optional[str] = None, error_code: Optional[str] = None, count_attempt: bool = True) -> ResourceEntry:
+    def _update_status(
+        self, pos: Any, status: str, *, dimension: str, category: Optional[str], block: Optional[str] = None,
+        error_code: Optional[str] = None, count_attempt: bool = True, reason: Optional[str] = None,
+    ) -> ResourceEntry:
         dim, cell, bname = _norm_dim(dimension), block_cell(pos), bare(block).strip() if block else ""
+        recent = status == "unreachable" and "unreachable_recent" in (reason, error_code)
         with self._lock:
             now = float(self._clock())
             cats = [category] if category is not None else (sorted(k[1] for k in self._entries if k[0] == dim and k[2] == cell) or [(classify_block(bname) if bname else None) or _FALLBACK_CAT])
             fb = self._entries.get((dim, _FALLBACK_CAT, cell))
-            if category is not None and category != _FALLBACK_CAT and status == "reachable":
-                self._entries.pop((dim, _FALLBACK_CAT, cell), None)
+            if status == "reachable":
+                self._clear_stall_blacklist(dim, category, cell)
+                if category is not None and category != _FALLBACK_CAT:
+                    self._entries.pop((dim, _FALLBACK_CAT, cell), None)
             last_saved: Optional[ResourceEntry] = None
             for cat in cats:
                 prev = self._entries.get((dim, cat, cell))
+                if recent:
+                    # No move was sent. Do not refresh cooldowns, spend an attempt, or create an observation.
+                    last_saved = replace(prev) if prev is not None else ResourceEntry(cat, bname, cell, dim)
+                    continue
                 prot = (prev is not None and prev.status == "protected") or (fb is not None and fb.status == "protected")
                 eff = "protected" if (status == "unreachable" and prot) else status
                 err = "" if eff == "reachable" else (str(error_code) if error_code is not None else (prev.error_code if prev else ""))
+                stall_streak, stall_cooldown_s = 0, 0.0
+                if eff == "unreachable" and reason in ("stalled", "stalled_early"):
+                    previous = prev or fb
+                    stall_streak = min((previous.stall_streak if previous else 0) + 1, len(_STALL_COOLDOWNS_S))
+                    stall_cooldown_s = _STALL_COOLDOWNS_S[stall_streak - 1]
+                    key = (dim, cat, cell)
+                    if stall_streak == len(_STALL_COOLDOWNS_S) and key not in self._stall_blacklist:
+                        self._stall_blacklist[key] = err
+                        card_hit("C-381", "资源连续三次接近卡停，本段暂不再选")
                 last_saved = self._put(ResourceEntry(
                     cat, bname or (prev.block if prev else ""), cell, dim, eff, err, prev.last_dist if prev else None,
                     (prev.attempts if prev else 0) + (1 if count_attempt else 0), now, prev.tag if prev else None,
+                    stall_streak=stall_streak, stall_cooldown_s=stall_cooldown_s,
                 ))
             assert last_saved is not None
             return last_saved
@@ -589,8 +640,15 @@ class WorldResourceMemo:
     def mark_reachable(self, pos: Any, *, dimension: str = "overworld", category: Optional[str] = None, block: Optional[str] = None) -> ResourceEntry:
         return self._update_status(pos, "reachable", dimension=dimension, category=category, block=block)
 
-    def mark_unreachable(self, pos: Any, *, dimension: str = "overworld", category: Optional[str] = None, error_code: str = "", block: Optional[str] = None) -> ResourceEntry:
-        return self._update_status(pos, "unreachable", dimension=dimension, category=category, block=block, error_code=error_code)
+    def mark_unreachable(
+        self, pos: Any, *, dimension: str = "overworld", category: Optional[str] = None, error_code: str = "",
+        block: Optional[str] = None, reason: Optional[str] = None,
+    ) -> ResourceEntry:
+        """Pass an explicit move reason to count stalls; cached rejections are not attempts."""
+        return self._update_status(
+            pos, "unreachable", dimension=dimension, category=category, block=block,
+            error_code=error_code or reason or "", reason=reason,
+        )
 
     def mark_protected(self, pos: Any, *, dimension: str = "overworld", category: Optional[str] = None, block: Optional[str] = None) -> ResourceEntry:
         return self._update_status(pos, "protected", dimension=dimension, category=category, block=block)
@@ -603,21 +661,29 @@ class WorldResourceMemo:
         dim, cell, cd = _norm_dim(dimension), block_cell(pos), self._cooldown(unreachable_cooldown_s)
         with self._lock:
             now = float(self._clock())
+            if category is None:
+                if any(d == dim and p == cell and (error_code is None or code == error_code)
+                       for (d, _, p), code in self._stall_blacklist.items()):
+                    return True
+            elif any((code := self._stall_blacklist.get(key)) is not None and (error_code is None or code == error_code)
+                     for key in ((dim, category, cell), (dim, _FALLBACK_CAT, cell))):
+                return True
             entries = ([e for k, e in self._entries.items() if k[0] == dim and k[2] == cell] if category is None
                        else [e for k in ((dim, category, cell), (dim, _FALLBACK_CAT, cell)) if (e := self._entries.get(k)) is not None])
             return any((error_code is None or e.error_code == error_code) and self._is_entry_blocked(e, now, cd)
                        for e in entries)
 
     def query(self, category: str, *, dimension: str = "overworld", origin: Any = None, include_unreachable: bool = False, unreachable_cooldown_s: Optional[float] = None) -> list[ResourceEntry]:
-        """查询指定维度与类别的可选候选（剔除 `protected`/`depleted` 与未过冷却的 `unreachable`）。"""
+        """Return candidates, excluding protected, depleted, and segment-blacklisted resources."""
         dim, cd = _norm_dim(dimension), self._cooldown(unreachable_cooldown_s)
         with self._lock:
             now = float(self._clock())
             out = [
                 replace(e) for (edim, ecat, cell), e in self._entries.items()
                 if edim == dim and ecat == category and e.status not in ("protected", "depleted")
+                and not self._is_stall_blacklisted(dim, category, cell)
                 and not ((fb := self._entries.get((dim, _FALLBACK_CAT, cell))) is not None and category != _FALLBACK_CAT and self._is_entry_blocked(fb, now, cd))
-                and (e.status != "unreachable" or include_unreachable or (now - e.updated_at) >= cd)
+                and (include_unreachable or not self._is_entry_blocked(e, now, cd))
             ]
         out.sort(key=(lambda e: (_origin_dist(origin, e.pos), -e.updated_at)) if origin is not None else (lambda e: (e.last_dist if e.last_dist is not None else math.inf, -e.updated_at)))
         return out
@@ -632,6 +698,8 @@ class WorldResourceMemo:
         with self._lock:
             for (edim, category, cell), entry in self._entries.items():
                 if edim != dim or category != "iron_ore" or cell in excluded:
+                    continue
+                if self._is_stall_blacklisted(dim, category, cell):
                     continue
                 fallback = self._entries.get((dim, _FALLBACK_CAT, cell))
                 if entry.status in ("protected", "depleted") or (
@@ -1706,7 +1774,8 @@ class WorldResourceMemo:
                 if edim != dim or ecat == _FALLBACK_CAT:
                     continue
                 fb = self._entries.get((dim, _FALLBACK_CAT, cell))
-                if self._is_entry_blocked(e, now, cd) or (fb is not None and self._is_entry_blocked(fb, now, cd)):
+                if (self._is_stall_blacklisted(dim, ecat, cell) or self._is_entry_blocked(e, now, cd)
+                        or (fb is not None and self._is_entry_blocked(fb, now, cd))):
                     continue
                 if ecat == "structure":
                     if e.tag:
@@ -1795,6 +1864,7 @@ class WorldResourceMemo:
                     "attempts": e.attempts,
                     "updated_at": e.updated_at,
                     "tag": e.tag,
+                    **({"stall_cooldown_s": e.stall_cooldown_s} if e.stall_cooldown_s else {}),
                 }
                 for e in self._entries.values()
             ]
@@ -1974,8 +2044,12 @@ class WorldResourceMemo:
                 tag = item.get("tag")
                 if tag is not None and not isinstance(tag, str):
                     return False
+                stall_cooldown_s = _finite_float(item.get("stall_cooldown_s", 0.0))
+                if stall_cooldown_s is None or (stall_cooldown_s != 0.0 and stall_cooldown_s not in _STALL_COOLDOWNS_S):
+                    return False
                 new_entries[(dim, cat, cell)] = ResourceEntry(
-                    cat, bare(block).strip(), cell, dim, status, error_code, last_dist, attempts, updated_at, tag
+                    cat, bare(block).strip(), cell, dim, status, error_code, last_dist, attempts, updated_at, tag,
+                    stall_cooldown_s=stall_cooldown_s,
                 )
 
             biome_sets: dict[str, dict[str, set[str]]] = {"visited_biomes": {}, "confirmed_biomes": {}}
@@ -2260,6 +2334,7 @@ class WorldResourceMemo:
 
             with self._lock:
                 self._entries = new_entries
+                self._stall_blacklist.clear()
                 self._stations = new_stations
                 self._station_meta = new_station_meta
                 self._landmarks = new_landmarks

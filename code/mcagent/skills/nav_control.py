@@ -250,9 +250,10 @@ def stair_recenter_target(ex: Executor, pos: Pos, target: Cell) -> tuple[float, 
 def _rise(ex: Executor, state: State, pos: Pos, target: Cell, *, reason: str, ms: int,
           swim: bool = False, sneak: bool = False, protected_fn: Protect = None,
           can_press: Callable[[Pos], bool] | None = None,
-          confirm_landing: Callable[[], bool] | None = None) -> Generator[dict, None, bool | None]:
+          confirm_landing: Callable[[], bool] | None = None,
+          reach: float | None = None) -> Generator[dict, None, bool | None]:
     """None: no safe press. False: attempted, but no verified landing."""
-    heading = _rise_direction(ex, pos, target, swim=swim, sneak=sneak, protected_fn=protected_fn)
+    heading = _rise_direction(ex, pos, target, swim=swim, sneak=sneak, protected_fn=protected_fn, reach=reach)
     if heading is None or (can_press is not None and not can_press(pos)):
         return None
     dx, dz = heading
@@ -378,7 +379,8 @@ def control_leave_fire(ex: Executor, state: State, st: dict, scope: tuple,
 
 def control_climb_stair(ex: Executor, state: State, step_dir: tuple[int, int], *, steps: int = 1,
                         start_cell: Cell | None = None, can_press: Callable[[Pos], bool] | None = None,
-                        confirm_landing: Callable[[], bool] | None = None) -> Generator[dict, None, bool | None]:
+                        confirm_landing: Callable[[], bool] | None = None,
+                        narrow: bool = False) -> Generator[dict, None, bool | None]:
     """True on verified ascent, None on rejected takeoff, False on failed control.
 
     Known stairs may supply a scoped post-release observation and a pre-press gate.
@@ -394,8 +396,12 @@ def control_climb_stair(ex: Executor, state: State, step_dir: tuple[int, int], *
         if start_cell is not None and (ix, y, iz) != start_cell:
             return None
         start_cell = None
-        result = yield from _rise(ex, state, pos, (ix + dx, y + 1, iz + dz), reason="climb_stair", ms=375,
-                                  can_press=can_press, confirm_landing=confirm_landing)
+        # A constructed tread can be only one cell wide; shorten the guarded press,
+        # never permit an unobserved runout. The old stair callers keep their pulse.
+        result = yield from _rise(
+            ex, state, pos, (ix + dx, y + 1, iz + dz), reason="climb_stair", ms=250 if narrow else 375,
+            can_press=can_press, confirm_landing=confirm_landing, reach=1.18 if narrow else None,
+        )
         if result is not True:
             return result
     return True

@@ -1379,7 +1379,7 @@ class ManageCampChestSkillTests(unittest.TestCase):
             self.assertEqual(move.call_count, 2)
             for call in move.call_args_list:
                 self.assertEqual(call.kwargs["timeout"], 12.0)
-                self.assertEqual(call.kwargs["stop_on"], ["hurt", "death"])
+                self.assertEqual(tuple(call.kwargs["stop_on"]), ("hurt", "death"))
             self.assertEqual(ex.acts, ["move_to", "move_to"])
             world.st["pos"] = [1.5, 64.0, 0.5]
             state.set_status(world.status())
@@ -1587,6 +1587,34 @@ class ManageCampChestSkillTests(unittest.TestCase):
         self.assertEqual(len(destinations), 2)
         self.assertNotEqual(*destinations)
         self.assertEqual(state.count("stone_pickaxe"), 1)
+
+    def test_deposit_exhaustion_is_environmental_without_counting_cached_misses(self):
+        chest = (6, 64, 0)
+        world = CampGridWorld(
+            blocks={**self._flat_floor(), chest: "chest"}, items={"iron_ingot": 10},
+        )
+        ex, state = world.session()
+        memo_for(state).set_camp(chest, chest=chest)
+        skill = ManageCampChest(mode="deposit")
+        reason = "unreachable_recent"
+        tried = []
+
+        def miss(_ex, _state, target, **kwargs):
+            tried.append(tuple(target))
+            yield from ()
+            return {"ok": False, "reason": reason, "msg": reason}
+
+        with patch("mcagent.skills.camp_base.move_or_fallback", side_effect=miss):
+            for i in range(4):
+                if i == 2:
+                    reason = "path_not_found"
+                tried.clear()
+                self.assertTrue(skill.can_start(state))
+                with self.assertRaisesRegex(EnvBlocked, "没有可达开箱站位"):
+                    drive(skill, ex, state)
+                self.assertEqual(len(set(tried)), 2)
+        self.assertFalse(skill.can_start(state))
+        self.assertEqual(ex.acts, [])
 
     def test_stalled_chest_route_suspends_withdraw_but_hurt_does_not(self):
         chest = (6, 64, 0)

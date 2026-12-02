@@ -1,6 +1,8 @@
 """Offline coverage of first-ingot collection, shared slots, and asynchronous retrieval."""
 from __future__ import annotations
 
+import math
+import time
 import unittest
 from unittest.mock import patch
 
@@ -13,6 +15,7 @@ from mcagent.skills.base import _COOLDOWN
 from mcagent.skills.furnace import load_furnace
 from mcagent.skills.furnace_lease import collect_leased, lease_book_for
 from mcagent.skills.iron import SmeltIron, _collect_station, has_active_iron_lease, has_ready_iron_lease
+from mcagent.skills.sightline import block_cell
 from mcagent.skills.t2_overworld import _smelt_copper_ingots
 from mcagent.skills.testing import drive
 from mcagent.skills.world_memo import memo_for
@@ -51,6 +54,17 @@ class FurnaceWorld(_AltIronWorld):
 
     def ops(self):
         return [req["ops"][0] for op, req in self.calls if op == "window_act"]
+
+    def move_to_observed_stance(self, *args, pos, rng, timeout, **kwargs):
+        assert 0 < timeout <= 24.0
+        # The range goal stops on a neighboring floor, not inside the furnace.
+        landing = (3.5, 64.0, 0.5) if rng == 2 and block_cell(pos) == FURNACE else pos
+        x, y, z = block_cell(landing)
+        assert self.blocks.get((x, y - 1, z)) == "stone", landing
+        assert (x, y, z) not in self.blocks and (x, y + 1, z) not in self.blocks, landing
+        self.calls.append(("move_to", {"pos": list(pos)}))
+        self.st["pos"] = list(landing)
+        return {"pos": list(landing)}
 
 
 def food_residue():
@@ -261,16 +275,29 @@ class HybridFurnaceTests(unittest.TestCase):
         self.assertEqual(world.last_view["sections"]["output"], food_residue()["sections"]["output"])
 
     def test_pickup_preempts_target_and_ignores_earlier_distant_lease(self):
-        world = FurnaceWorld([_station_view(output=4)], pos=(2, 112, 0))
+        start = (19.5, 64.0, 0.5)
+        world = FurnaceWorld([_station_view(output=4)], pos=start)
+        world.blocks.update({(x, 63, 0): "stone" for x in range(10, 20)})
         ex, state = world.session()
         book = lease_book_for(state)
-        with patch.object(book, "_clock", return_value=100.0):
+        with (patch.object(book, "_clock", return_value=100.0),
+              patch.object(world, "move_to", side_effect=world.move_to_observed_stance)):
             book.register_lease((90, 64, 0), input_item="raw_iron", count=4, ready_at=90)
             nearby = book.register_lease(FURNACE, input_item="raw_iron", count=4, ready_at=102.5)
             planner = CampaignPlanner(target_goal="iron_tools")
             self.assertIsNone(planner.rules.choose_proactive_survival(state))
             nearby.ready_at = 102.0
-            drive(planner.select(state, []).skill, ex, state)
+            decision = planner.select(state, [])
+            self.assertTrue(decision.skill.args["collect_only"])
+            steps = drive(decision.skill, ex, state)
+        moves = [s for s in steps if s["op"] == "move_to"]
+        self.assertGreater(len(moves), 1)
+        self.assertEqual(block_cell(moves[-1]["pos"]), FURNACE)
+        previous = start
+        for hop in moves:
+            self.assertLessEqual(math.dist(previous, hop["pos"]), 10.0)
+            previous = hop["result"]["pos"]
+        self.assertEqual(state.pos, [3.5, 64.0, 0.5])
         self.assertEqual(world.ops(), [{"op": "take", "from": "output", "item": "iron_ingot", "count": 4}])
         self.assertEqual(state.count("iron_ingot"), 4)
         self.assertEqual([lease.pos for lease in book.active_leases()], [(90, 64, 0)])
@@ -359,9 +386,11 @@ class HybridFurnaceTests(unittest.TestCase):
         planner = RulePlanner(target_goal="iron_tools")
         memo = memo_for(state)
         memo.record_station("furnace", FURNACE)
-        with patch.object(book, "_clock", return_value=100.0) as clock, patch.object(
-            world, "move_to", side_effect=ApiError("stalled", "stalled_early"),
-        ) as move:
+        with (patch.object(book, "_clock", return_value=100.0) as clock,
+              patch("mcagent.runtime.time", wraps=time) as executor_clock,
+              patch.object(world, "move_to", side_effect=ApiError("stalled", "stalled_early")) as move):
+            # Expire both the lease retry and the Executor's same-origin stall cache.
+            executor_clock.monotonic.side_effect = lambda: time.monotonic() + clock.return_value - 100.0
             lease = book.register_lease(FURNACE, input_item="raw_iron", count=4, ready_at=100.0)
             for attempt in range(3):
                 decision = planner.choose_proactive_survival(state)
@@ -371,8 +400,9 @@ class HybridFurnaceTests(unittest.TestCase):
                     drive(decision.skill, ex, state)
                 if attempt < 2:
                     self.assertIs(book.get_lease(FURNACE), lease)
+                    self.assertEqual(lease.pickup_failures, attempt + 1)
                 self.assertIsNone(planner.choose_proactive_survival(state))
-                clock.return_value += 60.0
+                clock.return_value += 61.0
             self.assertIsNone(book.get_lease(FURNACE))
             self.assertIsNone(planner.choose_proactive_survival(state))
             self.assertTrue(SmeltIron().can_start(state))
@@ -388,6 +418,25 @@ class HybridFurnaceTests(unittest.TestCase):
                          [local, local])
         self.assertIn(FURNACE, memo.stations("furnace"))
         self.assertEqual(world.blocks[FURNACE], "furnace")
+
+    def test_cached_pickup_route_miss_does_not_spend_lease_failure_budget(self):
+        world = FurnaceWorld([_station_view()], pos=(8.5, 64, 0.5))
+        ex, state = world.session()
+        book = lease_book_for(state)
+        lease = book.register_lease(FURNACE, input_item="raw_iron", count=4, ready_at=0.0)
+
+        def cached_miss(_ex, _state, target, **kwargs):
+            self.assertEqual(tuple(target), FURNACE)
+            yield from ()
+            return {"ok": False, "reason": "unreachable_recent", "msg": "最近不可达"}
+
+        with patch("mcagent.skills.iron.move_or_fallback", side_effect=cached_miss):
+            with self.assertRaises(EnvBlocked) as blocked:
+                drive(SmeltIron(collect_only=True), ex, state)
+        self.assertEqual(blocked.exception.wake_on, "cooldown")
+        self.assertIs(book.get_lease(FURNACE), lease)
+        self.assertEqual((lease.pickup_failures, lease.ready_at), (0, 0.0))
+        self.assertEqual(ex.acts, [])
 
     def test_stalled_observed_and_known_furnaces_fall_through_in_one_dispatch(self):
         known_bad, known_good = (26, 64, 0), (28, 64, 0)
@@ -420,7 +469,7 @@ class HybridFurnaceTests(unittest.TestCase):
     def test_normal_route_failure_recovers_old_output_after_reach_move_expiry_or_dimension_change(self):
         for reason, start, new_start, delta, dimension, should_move in (
             ("sightline", (8.5, 64, 0.5), (5.5, 64, 0.5), 0, "overworld", False),
-            ("vertical departure", (8.5, 64, 0.5), (8.5, 70, 0.5), 0, "overworld", True),
+            ("vertical departure", (13.5, 64, 0.5), (13.5, 70, 0.5), 0, "overworld", True),
             ("expiry", (8.5, 64, 0.5), (8.5, 64, 0.5), 120, "overworld", True),
             ("dimension", (8.5, 64, 0.5), (8.5, 64, 0.5), 0, "the_nether", True),
         ):
@@ -435,7 +484,7 @@ class HybridFurnaceTests(unittest.TestCase):
                         with self.assertRaises(EnvBlocked) as blocked:
                             drive(SmeltIron(count=4), ex, state)
                         self.assertEqual(blocked.exception.wake_on, "cell_or_inventory_changed")
-                        world.st["pos"] = [8.5, 69, 0.5]  # Still within six 3D feet cells.
+                        world.st["pos"] = [start[0], 69, start[2]]  # Still within six 3D feet cells.
                         clock.return_value = 219.0
                         with self.assertRaises(EnvBlocked):
                             drive(SmeltIron(count=4), ex, state)
@@ -446,9 +495,19 @@ class HybridFurnaceTests(unittest.TestCase):
                         self.assertEqual(move.call_count, 1)
                     world.st.update(pos=list(new_start), dimension=dimension)
                     clock.return_value = 100.0 + (delta or 119)
-                    drive(SmeltIron(count=4), ex, state)
-                self.assertEqual([tuple(req["pos"]) for op, req in world.calls if op == "move_to"],
-                                 [FURNACE] if should_move else [])
+                    if reason == "vertical departure":
+                        # This stance can descend in bounded observed hops, not one blind six-block drop.
+                        stairs = (64, 64, 65, 65, 66, 66, 67, 67, 68, 69, 70)
+                        world.blocks.update({(x, y - 1, 0): "stone" for x, y in enumerate(stairs, start=3)})
+                        world.invalidate_block_cache(full=True)
+                    with patch.object(world, "move_to", side_effect=world.move_to_observed_stance):
+                        drive(SmeltIron(count=4), ex, state)
+                destinations = [block_cell(req["pos"]) for op, req in world.calls if op == "move_to"]
+                if reason == "vertical departure":
+                    self.assertEqual(destinations, [(9, 67, 0), FURNACE])
+                else:
+                    self.assertEqual(destinations, [FURNACE] if should_move else [])
+                self.assertEqual(state.pos, [3.5, 64.0, 0.5] if should_move else list(new_start))
                 self.assertEqual(state.count("iron_ingot"), 5)
                 self.assertEqual(world.ops(), [{"op": "take", "from": "output", "item": "iron_ingot", "count": 4}])
 

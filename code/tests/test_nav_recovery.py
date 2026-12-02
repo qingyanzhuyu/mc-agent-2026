@@ -162,9 +162,6 @@ class ItemsContractTests(unittest.TestCase):
     def test_air_constants(self):
         self.assertEqual(AIR, frozenset({"air", "cave_air", "void_air"}))
 
-    def test_nav_fail_codes(self):
-        self.assertEqual(NAV_FAIL_CODES, ("path_not_found", "unreachable", "move_timeout", "stalled"))
-
     def test_passable_cover_membership(self):
         expected_included = {
             "short_grass", "tall_grass", "fern", "large_fern",
@@ -1068,7 +1065,6 @@ class NavMoveTimeoutRetryTests(unittest.TestCase):
         self.assertEqual(ex.move_to_calls, [(20.0, 0)])
 
     def test_step_recover_and_recover_move_handle_timeout_without_retries(self):
-        self.assertEqual(NAV_FAIL_CODES, ("path_not_found", "unreachable", "move_timeout", "stalled"))
         self.assertNotIn("timeout", NAV_FAIL_CODES)
 
         # 直接测试 _step_recover

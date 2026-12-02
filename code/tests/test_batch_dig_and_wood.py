@@ -147,8 +147,9 @@ class BatchDigAndWoodTests(unittest.TestCase):
 
     def test_failed_high_log_does_not_cool_a_lower_log(self):
         high, low = (7, 68, 0), (7, 64, 0)
-        world = BatchWorld({high: "oak_log", (7, 67, 0): "dirt"})
-        world.move_failures[high] = "read_timeout"
+        stance = (6.5, 66, 0.5)
+        world = BatchWorld({high: "oak_log", (7, 67, 0): "dirt", (6, 65, 0): "dirt"})
+        world.move_failures[stance] = "read_timeout"
         ex, state = world.session()
         first = GatherWood(count=1)
         self.assertFalse(first.step(ex, state))
@@ -157,9 +158,9 @@ class BatchDigAndWoodTests(unittest.TestCase):
         with self.assertRaisesRegex(Replan, "冷却"):
             drive(GatherWood(count=1), ex, state)
         world.blocks[low] = "oak_log"
-        world.st["pos"] = [5.5, 64.0, 0.5]
+        world.st["pos"] = [7.5, 64.0, 2.5]
         drive(GatherWood(count=1), ex, state)
-        self.assertEqual(world.moves, [(high, 12.0)])
+        self.assertEqual(world.moves, [(stance, 12.0)])
         self.assertEqual(world.digs, [(low, True)])
 
     def test_wood_keeps_per_log_collection_without_an_axe(self):
@@ -184,7 +185,8 @@ class BatchDigAndWoodTests(unittest.TestCase):
             self.assertEqual(caught.exception.missing_predicate, "reachable_log_route")
             self.assertEqual(caught.exception.wake_on, "cell_or_inventory_changed")
             recovery.assert_called_once()
-            self.assertEqual(world.moves, [(first, 12.0), (second, 12.0)])
+            self.assertEqual([pos for pos, _ in world.moves], [first, second])
+            self.assertTrue(all(0 < seconds <= 12 for _, seconds in world.moves))
             self.assertEqual(memo_for(state).get_spiral_cursor()["sector"], 1)
             cache.clear_stance_blacklist_if_moved([100, 64, 100])
             clock.return_value = 119.9

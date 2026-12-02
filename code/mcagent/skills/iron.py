@@ -50,6 +50,7 @@ from .ore_ledger import (
     mine_reachable_ores_and_record, ore_category, query_harvestable_memo_ores,
     record_ore_observations,
 )
+from .reach_check import move_or_fallback
 from .recipes import craft_recipe
 from .registry import register
 from .sightline import (
@@ -579,6 +580,12 @@ def _bounded_move_to(ex: "Executor", pos, *, rng: int = 2, timeout: float = 30.0
         return ex.move_to(pos=pos, rng=rng)
 
 
+def _is_furnace_route_miss(exc: Replan, code: str, extra: dict) -> bool:
+    return (code in (*NAV_FAIL_CODES, "stalled_early", "timeout", "read_timeout", "unreachable_recent")
+            and not _is_ore_preemption(exc, code) and not extra.get("dimension_changed")
+            and extra.get("cause") not in ("hurt", "death", "server_changed"))
+
+
 def _station_dimension(status: dict) -> str:
     return bare(status.get("dimension")).strip() or "overworld"
 
@@ -741,6 +748,7 @@ def _furnace_retreat_step(
     visited: set[tuple[int, int]],
 ) -> Generator[dict, None, dict | None]:
     scope = state.world_scope()
+    epoch = ex._preempt_epoch
     st = _furnace_stance(ex, state, dim)
     if state.world_scope() != scope or block_cell(st["pos"]) != origin or not _safe_furnace_relocation(st):
         return None
@@ -766,19 +774,19 @@ def _furnace_retreat_step(
     bx, by, bz = dest
     pos = [bx + 0.5, by, bz + 0.5]
     try:
-        moved = ex.move_to(pos=pos, rng=0, timeout=4.0, retries=0)
+        moved = yield from move_or_fallback(
+            ex, state, pos, purpose=SmeltIron.name, rng=0, timeout=4.0, allow_edits=False,
+        )
     except Replan as exc:
         code, extra = failure(exc)
-        if (code not in (*NAV_FAIL_CODES, "timeout", "read_timeout") or _is_ore_preemption(exc, code)
-                or extra.get("dimension_changed") or extra.get("cause") in ("hurt", "death", "server_changed")):
+        if not _is_furnace_route_miss(exc, code, extra):
             raise
-        yield rec("move_to", pos=pos, reason="furnace_retreat", error_code=code)
         return None
-    yield rec("move_to", moved, pos=pos, reason="furnace_retreat")
     after = _furnace_stance(ex, state, dim)
-    if moved.get("interrupted_by") or moved.get("dimension_changed") or state.world_scope() != scope:
+    if (moved.get("interrupted_by") or moved.get("dimension_changed")
+            or state.world_scope() != scope or ex._preempt_epoch != epoch):
         raise Replan("熔炉选址回退被打断或世界状态已变化")
-    if (not _safe_furnace_relocation(after) or block_cell(after["pos"]) != dest
+    if (moved.get("ok") is False or not _safe_furnace_relocation(after) or block_cell(after["pos"]) != dest
             or not dry_footing(ex, dest, _FURNACE_SUPPORTS)):
         return None
     card_hit("C-246", "安全回退一步后重选熔炉位")
@@ -796,6 +804,7 @@ def _approach_furnace(
 ) -> Iterator[dict]:
     """Return a reachable stance, or None for a proven route miss or an active backoff."""
     stance = _furnace_stance(ex, state, dimension)
+    scope, epoch = state.world_scope(), ex._preempt_epoch
     origin = block_cell(stance["pos"])
     book = lease_book_for(state)
     if lease is None:
@@ -810,29 +819,39 @@ def _approach_furnace(
         return stance
     if lease is None and book.iron_approach_deferred(pos, dimension=dimension, origin=origin):
         return None
+    err = None
     try:
-        receipt = _bounded_move_to(ex, pos, rng=2, timeout=30.0)
+        moved = yield from move_or_fallback(ex, state, pos, purpose=SmeltIron.name, rng=2, timeout=30.0)
     except Replan as exc:
         code, extra = failure(exc)
-        if (code not in (*NAV_FAIL_CODES, "timeout", "read_timeout") or _is_ore_preemption(exc, code)
-                or extra.get("dimension_changed") or extra.get("cause") in ("hurt", "death", "server_changed")):
+        if not _is_furnace_route_miss(exc, code, extra):
             raise
-        if lease is not None:
-            book.record_iron_pickup_failure(lease, origin=origin)
-            raise
-        book.record_iron_approach_failure(pos, dimension=dimension, origin=origin)
-        yield rec("move_to", pos=pos, error_code=code, error_msg=str(exc))
-        return None
-    yield rec("move_to", receipt, pos=pos)
-    if receipt.get("interrupted_by") or receipt.get("dimension_changed"):
-        raise Replan("接近熔炉的移动被打断或切换维度")
+        reason, message, err = code, str(exc), exc
+    else:
+        if moved.get("interrupted_by") or moved.get("dimension_changed"):
+            raise Replan("接近熔炉的移动被打断或切换维度")
+        reason = moved.get("reason")
+        if moved.get("ok") is False:
+            err = moved.get("error")
+            message = str(err) if err is not None else moved["msg"]
+        else:
+            message = f"熔炉 {pos} 未到达交互距离"
     after = _furnace_stance(ex, state, dimension)
+    if state.world_scope() != scope or ex._preempt_epoch != epoch:
+        raise Replan("接近熔炉期间被抢占或世界状态已变化")
     if can_reach_block(ex, after, pos, reach=STATION_EYE_REACH):
         return after
     if lease is not None:
-        book.record_iron_pickup_failure(lease, origin=origin)
-        raise Replan(f"熔炉 {pos} 未到达交互距离")
-    book.record_iron_approach_failure(pos, dimension=dimension, origin=origin)
+        if reason != "unreachable_recent":
+            book.record_iron_pickup_failure(lease, origin=origin)
+        # Keep the usual retry delay; a stance-only wake could strand a deferred lease.
+        raise EnvBlocked(
+            message, missing_predicate="station_ready:furnace",
+            searched_volume=f"从 {origin} 至租约炉位 {tuple(pos)} 的接近路线",
+            wake_on="cooldown", retry_after_s=SmeltIron.cooldown_s,
+        ) from err
+    if reason != "unreachable_recent":
+        book.record_iron_approach_failure(pos, dimension=dimension, origin=origin)
     return None
 
 

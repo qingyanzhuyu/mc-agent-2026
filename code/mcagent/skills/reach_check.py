@@ -1,0 +1,484 @@
+"""Bounded approach and local movement recovery for observed targets (API §4.1, §4.16)."""
+from __future__ import annotations
+
+import math
+from time import monotonic
+from typing import Literal
+
+from ..cardhit import card_hit
+from ..client import ApiError
+from ..runtime import Replan
+from . import nav, nav_control
+from .base import failure, rec
+from .camp_plan import is_protected_cell
+from .escape import escape_water_to_shore
+from .furnace_lease import has_active_furnace_lease
+from .items import AIR, NAV_FAIL_CODES, PICKAXE_ORDER, bare, best_pickaxe, is_clear_space, pick_placeable, total_placeable
+from .mining import CARDINALS, MineStepUnsafe, MiningToolUnavailable, mine_step, safe_mine_column
+from .observations import fire_landing_blocked, observe_block
+from .sightline import block_cell, can_reach_block, eye_to_block_dist
+from .voxel_cache import voxel_cache_for
+from .world_memo import memo_for
+
+_ROUTE_ERRORS = frozenset(NAV_FAIL_CODES) | {"timeout", "read_timeout", "target_solid", "target_unloaded"}
+_EDIT_ERRORS = _ROUTE_ERRORS | {"protected_region", "dig_unconfirmed", "out_of_reach", "no_support", "place_failed",
+                                 "blocked_by_self", "missing_item", "inventory_full"}
+_OPEN = AIR - {"void_air"}
+_FILL = {"dirt", "grass_block", "stone", "cobblestone", "andesite", "diorite", "granite", "tuff"}
+_STOP = ("hurt", "death")
+
+
+def reach_hint(state, target, *, target_block=None, known_stairs=None) -> Literal["ok", "too_high", "too_low", "wet"]:
+    """Cheap target-foot-cell hint. Callers may pass the block they already observed."""
+    if nav._wet(state.st):
+        return "wet"
+    origin = state.st.get("pos")
+    if target_block is None:
+        dim = str(state.st.get("dimension") or "overworld")
+        target_block = voxel_cache_for(state).peek_block(block_cell(target), dimension=dim)
+    if nav._wet_block(target_block):
+        return "wet"
+    dy = block_cell(target)[1] - block_cell(origin)[1] if origin else 0
+    if dy > 2 and not (known_stair_route(state, target) if known_stairs is None else known_stairs):
+        return "too_high"
+    return "too_low" if dy < -3 else "ok"
+
+
+def _center(cell):
+    return cell[0] + 0.5, cell[1], cell[2] + 0.5
+
+
+def _fits(pos, dest, rng):
+    if rng < 1:
+        return block_cell(pos) == block_cell(dest) and math.dist(pos, dest) <= max(0.16, rng)
+    return math.dist(pos, dest) <= rng or math.dist(block_cell(pos), block_cell(dest)) <= rng
+
+
+def _read(state, ex, cells, *, force=False):
+    return voxel_cache_for(state).get_blocks_batch(
+        ex.client, cells, dimension=str(state.st.get("dimension") or "overworld"), force=force,
+    )
+
+
+def log_base_stance(ex, state, log, *, protected):
+    """Find dry footing beside the lowest reachable part of an observed trunk column."""
+    x, y, z = block_cell(log)
+    dim = str(state.st.get("dimension") or "overworld")
+    cur = state.pos
+    candidates = [(x + dx, y + dy, z + dz) for dy in (0, -1, -2, 1, -3)
+                  for dx, dz in CARDINALS if not protected((x + dx, y + dy, z + dz))]
+    candidates.sort(key=lambda c: (abs(y - c[1]) > 2, abs(c[1] - cur[1]) > 2, math.dist(cur, _center(c))))
+    return nav._stand_waypoint(ex, state, dim, candidates)
+
+
+def known_stair_route(state, target):
+    """A recorded staircase must connect the current and target cells."""
+    from .mine_return import recorded_mine_waypoints
+
+    start, end = block_cell(state.pos), block_cell(target)
+    for trail in recorded_mine_waypoints(state):
+        cells = list(map(block_cell, trail))
+        if start not in cells or end not in cells:
+            continue
+        lo, hi = sorted((cells.index(start), cells.index(end)))
+        if all(abs(a[1] - b[1]) <= 1 and abs(a[0] - b[0]) + abs(a[2] - b[2]) == 1
+               for a, b in zip(cells[lo:hi], cells[lo + 1:hi + 1])):
+            return True
+    return False
+
+
+def _protected(state, cell):
+    dim = str(state.st.get("dimension") or "overworld")
+    memo = memo_for(state)
+    spawn = memo.get_spawn(dimension=dim)
+    return (is_protected_cell(cell) or has_active_furnace_lease(state, cell)
+            or (spawn is not None and max(abs(cell[0] - spawn[0]), abs(cell[2] - spawn[2])) <= 16)
+            or memo.is_near_void_edge(cell, dimension=dim, margin=2.0))
+
+
+def _checked(result):
+    if result.get("interrupted_by") or result.get("dimension_changed"):
+        raise Replan("接近目标时动作被打断或切换维度")
+    return result
+
+
+def _reported_failure(exc, codes):
+    code, extra = failure(exc)
+    watchdog = code == "stalled" and "stalled_early" in str(exc)
+    if ("抢占" in str(exc) or extra.get("dimension_changed")
+            or any(extra.get(k) not in ((None, "stop") if watchdog else (None,)) for k in ("cause", "interrupted_by"))):
+        raise exc
+    if code in codes or isinstance(exc, (nav.NavRouteBlocked, MineStepUnsafe, MiningToolUnavailable)):
+        return exc
+    raise exc
+
+
+def _soft_step(ex, state, landing, check, allow_edits):
+    if not nav_control.available(ex) or not landing:
+        return False
+    if (yield from nav_control.control_step_to(ex, state, landing, max_steps=2)):
+        return True
+    st = check()
+    x, y, z = block_cell(st["pos"])
+    tx, ty, tz = block_cell(landing)
+    if allow_edits and abs(tx - x) + abs(tz - z) == 1 and ty in (y, y + 1):
+        origin = (x, y, z)
+        for cell in ((tx, ty + 1, tz), (tx, ty, tz), (x, y + 2, z)):
+            if _protected(state, cell):
+                continue
+            if block_cell(st["pos"]) != origin or st.get("on_ground") is not True or nav._wet(st):
+                return False
+            cx, cy, cz = cell
+            roof = observe_block(ex, (cx, cy + 1, cz), force=True)
+            if (not roof.get("name") or nav._wet_block(roof)
+                    or bare(roof["name"]) in nav._UNSAFE_ROOF_BLOCKS):
+                continue
+            b = observe_block(ex, cell, force=True)
+            name = bare(b.get("name"))
+            if not (name.endswith("_leaves") or name in ("vine", "cobweb", "snow")):
+                continue
+            if b.get("diggable") is False or nav._wet_block(b) or not can_reach_block(ex, st, cell, reach=4.2):
+                continue
+            result = ex.dig(list(cell), collect=False, retries=0, stop_on=_STOP)
+            yield rec("dig", result, pos=list(cell), reason="reach_soft_step")
+            _checked(result)
+            st = check()
+        if (yield from nav_control.control_step_to(ex, state, landing, max_steps=2)):
+            return True
+    yield from nav_control.control_unstick(ex, state, landing)
+    return False
+
+
+def _collect_fill(ex, state, check, deadline, *, max_cuts):
+    """Take only reachable, dry side blocks; don't dig support, overhead or a protected cell."""
+    x, y, z = block_cell(state.pos)
+    cells = [(x + dx, y + dy, z + dz) for dx, dz in CARDINALS for dy in (1, 0)]
+    cells = [(cx, cy, cz) for cx, cy, cz in cells if not _protected(state, (cx, cy, cz))]
+    cols = _read(state, ex, [p for cx, cy, cz in cells for p in (
+        (cx, cy, cz), (cx, cy + 1, cz), (cx, cy + 2, cz), *((cx + dx, cy, cz + dz) for dx, dz in CARDINALS),
+    )], force=True)
+    picks = best_pickaxe(state)
+    cuts = 0
+    for cell in cells:
+        st = check()
+        cx, cy, cz = cell
+        b = cols[cell]
+        name = bare(b.get("name"))
+        if (cuts >= max_cuts or total_placeable(state) >= 4 or monotonic() >= deadline
+                or block_cell(st["pos"]) != (x, y, z)):
+            break
+        sides = [cols[(cx + dx, cy, cz + dz)] for dx, dz in CARDINALS]
+        if (name not in _FILL or b.get("diggable") is False or (name not in ("dirt", "grass_block") and not picks)
+                or any(not bare(side.get("name")) or nav._wet_block(side)
+                       or bare(side.get("name")) in ("lava", "flowing_lava") for side in (*sides, b))):
+            continue
+        if cy == y and nav._dry_stance(cols, (cx, cy + 1, cz)):
+            continue  # Never turn a usable natural stair into construction material.
+        roof = bare(cols[cx, cy + 1, cz].get("name"))
+        if (not roof or roof in nav._UNSAFE_ROOF_BLOCKS or not can_reach_block(ex, st, cell, reach=4.2)
+                or st.get("on_ground") is not True or nav._wet(st)):
+            continue
+        picks = best_pickaxe(state)
+        if name not in ("dirt", "grass_block") and not picks:
+            continue
+        if name not in ("dirt", "grass_block") and bare((st.get("held") or {}).get("name")) != picks:
+            result = ex.equip(picks, stop_on=_STOP)
+            yield rec("equip", result, item=picks)
+            _checked(result)
+            st = check()
+            if block_cell(st["pos"]) != (x, y, z) or not can_reach_block(ex, st, cell, reach=4.2):
+                break
+        result = ex.dig(list(cell), collect=True, retries=0, stop_on=_STOP)
+        cuts += 1
+        yield rec("dig", result, pos=list(cell), reason="reach_fill_material")
+        _checked(result)
+        state.refresh_inventory(ex.client)
+    return cuts
+
+
+def _ascending(ex, state, dest, rng, check, allow_edits, deadline):
+    if not nav_control.available(ex):
+        return False
+    placed = 0
+    cuts_left = 4
+    for _ in range(6):
+        st = check()
+        if monotonic() >= deadline or st.get("on_ground") is not True or nav._wet(st):
+            break
+        origin = x, y, z = block_cell(st["pos"])
+        if _fits(st["pos"], dest, rng):
+            return True
+        if y >= block_cell(dest)[1]:
+            break
+        steps = []
+        for dx, dz in CARDINALS:
+            tread = (x + dx, y, z + dz)
+            land = (tread[0], y + 1, tread[2])
+            # Only build into the approach corridor, never climb away aimlessly.
+            if math.dist(_center(land), dest) >= math.dist(_center(origin), dest):
+                continue
+            lower = (tread[0], y - 1, tread[2])
+            head = (tread[0], y + 2, tread[2])
+            cells = [tread, lower, land, head, (x, y - 1, z), (x, y + 2, z)]
+            blocks = _read(state, ex, cells, force=True)
+            names = {c: bare(blocks[c].get("name")) for c in cells}
+            if (any(nav._wet_block(b) for b in blocks.values()) or any(names[p] not in _OPEN for p in (land, head, cells[-1]))
+                    or not nav_control._full(names[cells[-2]])):
+                continue
+            if nav_control._full(names[tread]):
+                fill = ()
+            elif names[tread] in _OPEN and nav_control._full(names[lower]):
+                fill = (tread,)
+            elif names[tread] in _OPEN and names[lower] in _OPEN:
+                # Anchor one cell sideways into the existing takeoff's floor.
+                fill = (lower, tread)
+            else:
+                continue
+            if fill and (not allow_edits or placed + len(fill) > 6 or any(_protected(state, p) for p in fill)):
+                continue
+            steps.append((len(fill), math.dist(_center(land), dest), (dx, dz), fill))
+        if not steps:
+            break
+        steps.sort()
+        moved = False
+        for _, _, direction, fill in steps:
+            if fill:
+                state.refresh_inventory(ex.client)
+                if total_placeable(state) < len(fill) and cuts_left:
+                    cuts_left -= (yield from _collect_fill(ex, state, check, deadline, max_cuts=cuts_left))
+                if total_placeable(state) < len(fill):
+                    continue
+                for p in fill:
+                    st = check()
+                    b = observe_block(ex, p, force=True)
+                    if (monotonic() >= deadline or block_cell(st["pos"]) != origin or nav._wet(st)
+                            or st.get("on_ground") is not True or _protected(state, p) or nav._wet_block(b)
+                            or bare(b.get("name")) not in _OPEN or nav.overlaps_player_aabb(st["pos"], p)
+                            or eye_to_block_dist(st, p) > nav.PLACE_REACH):
+                        return False
+                    item = pick_placeable(state)
+                    result = ex.place(item, list(p), stop_on=_STOP)
+                    placed += 1
+                    card_hit("C-381", "高差路线放置有支撑的非重力踏步")
+                    yield rec("place", result, item=item, pos=list(p), reason="reach_tread")
+                    _checked(result)
+                    state.refresh_inventory(ex.client)
+            if monotonic() >= deadline:
+                return False
+            check()
+            result = yield from nav_control.control_climb_stair(ex, state, direction, start_cell=origin, narrow=bool(fill))
+            if result:
+                moved = True
+                break
+            if result is False or fill:
+                return False
+        if not moved:
+            break
+    st = check()
+    return st.get("on_ground") is True and not nav._wet(st) and _fits(st["pos"], dest, rng)
+
+
+def _descending(ex, state, dest, rng, check, allow_edits, deadline):
+    visited = set()
+    state.refresh_inventory(ex.client)
+    for _ in range(6):
+        st = check()
+        if monotonic() >= deadline or st.get("on_ground") is not True or nav._wet(st):
+            break
+        x, y, z = origin = block_cell(st["pos"])
+        if _fits(st["pos"], dest, rng):
+            return True
+        visited.add(origin)
+        if y <= block_cell(dest)[1]:
+            break
+        edges = [(x + dx, y + dy, z + dz) for dy in (-1, 0) for dx, dz in CARDINALS]
+        edges = [c for c in edges if c not in visited and math.dist(_center(c), dest) <= math.dist(_center(origin), dest) + 0.8]
+        edges.sort(key=lambda c: (c[1] == y, math.dist(_center(c), dest)))
+        dim = str(state.st.get("dimension") or "overworld")
+        moved = False
+        for cell in edges:
+            if monotonic() >= deadline:
+                return False
+            if nav._stand_waypoint(ex, state, dim, [cell]) and (
+                yield from nav_control.control_step_to(ex, state, _center(cell), max_steps=2)
+            ):
+                moved = True
+                break
+            if not (allow_edits and cell[1] == y - 1 and best_pickaxe(state)):
+                continue
+            if block_cell(check()["pos"]) != origin:
+                return False
+            cx, cy, cz = cell
+            if any(_protected(state, (cx, cy + dy, cz)) for dy in range(3)) or not safe_mine_column(ex, cell):
+                continue
+
+            def time_left():
+                check()
+                if False:
+                    yield
+                return "budget" if monotonic() >= deadline else None
+
+            card_hit("C-381", "低处目标通过逐级查承重的探矿阶梯接近")
+            tread, _ = yield from mine_step(ex, state, cell, allowed_picks=frozenset(PICKAXE_ORDER),
+                                            collect_ores=(), after_dig=time_left)
+            moved = tread is not None
+            break
+        if not moved:
+            break
+    st = check()
+    return st.get("on_ground") is True and not nav._wet(st) and _fits(st["pos"], dest, rng)
+
+
+def move_or_fallback(
+    ex, state, target, *, purpose, rng=1, timeout=None, allow_edits=True, reached=None, move_fields=None,
+):
+    """One bounded approach. Callers own candidate switching, resource identity and hang-up."""
+    cell = block_cell(target)
+    move_fields = move_fields or {}
+    dest = tuple(v + 0.5 if i != 1 and v == cell[i] else v for i, v in enumerate(target))
+    scope, hp, hurt, epoch = state.world_scope(), state.hp, state.last_hurt_at, ex._preempt_epoch
+
+    def check():
+        st = nav._nav_status(ex, state)
+        if (state.world_scope() != scope or ex._preempt_epoch != epoch or state.last_hurt_at > hurt or state.hp < hp
+                or (state.safety_intent or {}).get("severity") == "urgent"
+                or any(st.get(k) for k in ("in_lava", "on_fire", "in_vehicle"))):
+            raise Replan("接近目标被安全状态或会话变化抢占")
+        return st
+
+    def event(stage, ok, start, reason):
+        if ex.on_reach_fallback is not None:
+            ex.on_reach_fallback({
+                "purpose": purpose, "stage": stage, "ok": bool(ok), "ms": round((monotonic() - start) * 1000),
+                "reason": reason, "target": list(target),
+            })
+
+    def shore():
+        nonlocal shore_attempted
+        shore_attempted = True
+        start = monotonic()
+        card_hit("C-381", "涉水起点交给已有限步登岸，不发长距寻路")
+        landed = hasattr(ex.client, "find_blocks") and (yield from nav.escape_water_to_dry_shore(ex, state))
+        if allow_edits and not landed:
+            landed = yield from escape_water_to_shore(ex, state, max_steps=3)
+        st = check()
+        ok = landed and nav_control.on_dry_ground(ex, st)
+        event("shore", ok, start, "dry_ground" if ok else "no_dry_shore")
+        return ok
+
+    def failed(err):
+        code, _ = failure(err)
+        return {"ok": False, "msg": code, "reason": code, "detail": str(err), "error": err}
+
+    def unreachable(reason):
+        err = Replan(reason)
+        err.__cause__ = ApiError("unreachable", reason)
+        return err
+
+    start = monotonic()
+    st = check()
+    wet_start = nav._wet(st)
+    shore_attempted = False
+    err = None
+    if wet_start and not (yield from shore()):
+        err = unreachable("未登上干岸")
+    st = check()
+    if err is not None:
+        event("unreachable", False, start, str(err))
+        return failed(err)
+    b = observe_block(ex, cell)
+    dim = str(st.get("dimension") or "overworld")
+    if (nav._wet_block(b) or bare(b.get("name")) in ("lava", "flowing_lava")
+            or fire_landing_blocked(ex, state, cell, dim)):
+        err = unreachable("目标为流体或火格")
+        event("unreachable", False, start, str(err))
+        return failed(err)
+    if shore_attempted and _fits(st["pos"], dest, rng) and (reached is None or reached(st)):
+        return {"ok": True, "pos": st["pos"]}
+
+    known = known_stair_route(state, dest)
+    hint = reach_hint(state, dest, target_block=b, known_stairs=known)
+    distance = math.dist(st["pos"], dest)
+    budget = min(24.0, timeout if timeout is not None else max(6.0, 4.0 + distance / 1.8))
+    began = monotonic()
+    result = {}
+    long_move = distance > 12
+    segmented = long_move or (hint != "ok" and distance > 6 and abs(st["pos"][1] - dest[1]) <= 6)
+    if segmented or hint == "ok" or known:
+        try:
+            if segmented:
+                # Fall back to the gateway only if the segment planner did not send a request.
+                try:
+                    arrived = yield from nav.move_segmented(
+                        ex, state, dest, rng=rng, max_hops=3, hop_timeout=min(8.0, budget), deadline=began + budget,
+                        grade=(-6, 6) if known else (-3, 2), shore_on_wet=False, reached=reached,
+                    )
+                    result = {"pos": arrived["pos"]}
+                except nav.NoObservedWaypoint:
+                    if not (hint == "ok" or known) or monotonic() >= began + budget:
+                        raise
+                    segmented = False
+            if not segmented:
+                remaining = max(0.1, budget - (monotonic() - began)) if long_move else budget
+                result = ex.move_to(pos=list(target), rng=rng, timeout=remaining, retries=0, stop_on=_STOP)
+                yield rec("move_to", result, pos=list(target), **move_fields)
+                _checked(result)
+        except Replan as exc:
+            err = _reported_failure(exc, _ROUTE_ERRORS)
+            if not isinstance(exc, nav.NavRouteBlocked):
+                code, _ = failure(exc)
+                yield rec("move_to", pos=list(target), error_code=code, error_msg=str(exc), **move_fields)
+        st = check()
+        ok = (err is None and st.get("on_ground") is not False and not nav._wet(st)
+              and (_fits(st["pos"], dest, rng) or (reached is not None and reached(st))))
+        event("pathfinder", ok, began, "arrived" if ok else str(err or "position_not_reached"))
+        if ok:
+            return {**result, "ok": True}
+    else:
+        card_hit("C-381", "根据脚格高差跳过近场盲目寻路，先检查手动阶梯")
+        err = unreachable(hint)
+        event("pathfinder", False, began, hint)
+
+    if not nav._wet(st):
+        goal = dest
+        if rng >= 1 and not is_clear_space(b) and b.get("name"):
+            stance = log_base_stance(ex, state, cell, protected=lambda _: False)
+            if stance is not None and _fits(stance, dest, rng):
+                goal = stance
+        for stage, action in (("step", _soft_step), ("ascend", _ascending), ("descend", _descending)):
+            st = check()
+            dy = block_cell(goal)[1] - block_cell(st["pos"])[1]
+            horizontal = math.hypot(goal[0] - st["pos"][0], goal[2] - st["pos"][2])
+            if nav._wet(st) or st.get("on_ground") is False:
+                break
+            if stage == "step" and (horizontal > 3.05 or abs(dy) > 1):
+                continue
+            if stage == "ascend" and not (1 < dy <= 6 and horizontal <= 6.5):
+                continue
+            if stage == "descend" and not (-6 <= dy < -3 and horizontal <= 7):
+                continue
+            began = monotonic()
+            try:
+                if stage == "step":
+                    yield from action(ex, state, goal, check, allow_edits)
+                else:
+                    yield from action(ex, state, goal, rng if goal == dest else 0.4, check, allow_edits, began + 20.0)
+                reason = "position_not_reached"
+            except Replan as exc:
+                stage_error = _reported_failure(exc, _EDIT_ERRORS)
+                err = err or stage_error
+                reason = str(stage_error)
+            st = check()
+            ok = st.get("on_ground") is True and not nav._wet(st) and _fits(st["pos"], goal, rng if goal == dest else 0.4)
+            event(stage, ok, began, "arrived" if ok else reason)
+            if ok:
+                if stage == "step":
+                    card_hit("C-381", "寻路失败后短控到达已确认落点")
+                return {"ok": True, "pos": st["pos"]}
+    if not shore_attempted and nav._wet(state.st):
+        if (yield from shore()) and _fits(state.pos, dest, rng):
+            return {"ok": True, "pos": state.pos}
+    if err is None or (isinstance(err, nav.NavRouteBlocked) and failure(err)[0] not in _ROUTE_ERRORS):
+        err = unreachable(str(err or "未确认到达安全落脚点"))
+    event("unreachable", False, start, str(err))
+    return failed(err)

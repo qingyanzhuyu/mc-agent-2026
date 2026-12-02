@@ -6,7 +6,7 @@ from pathlib import Path
 
 from mcagent.client import ApiError
 from mcagent.loop import CampaignPlanner, LoopConfig, MainLoop, SoakObserver, reset_world_memo
-from mcagent.runtime import Replan
+from mcagent.runtime import EnvBlocked, Replan
 from mcagent.skills import make
 from mcagent.skills.base import _COOLDOWN, failure
 from mcagent.skills.testing import drive
@@ -51,12 +51,21 @@ class ScoutAccountingTests(unittest.TestCase):
         skill = make("scout_island")
         self.obs.on_skill_start(skill, "rule", "regression", self.state)
         if error_code:
-            with self.assertRaises(Replan) as caught:
+            exc = EnvBlocked if error_code == "path_not_found" else Replan
+            with self.assertRaises(exc) as caught:
                 drive(skill, self.ex, self.state)
             code, _ = failure(caught.exception)
             self.assertEqual(code, error_code)
             skill.abort()
-            self.obs.on_skill_end(skill, "replan", self.state, error_code=code, error_msg=str(caught.exception))
+            if error_code == "path_not_found":
+                self.assertEqual(caught.exception.missing_predicate, "safe_scout_route")
+                self.obs.on_skill_end(
+                    skill, "env_blocked", self.state, error_code="env_blocked",
+                    error_msg=str(caught.exception), environment=caught.exception,
+                )
+            else:
+                self.assertNotIsInstance(caught.exception, EnvBlocked)
+                self.obs.on_skill_end(skill, "replan", self.state, error_code=code, error_msg=str(caught.exception))
         else:
             steps = drive(skill, self.ex, self.state)
             self.assertTrue(steps)
@@ -92,55 +101,56 @@ class ScoutAccountingTests(unittest.TestCase):
         self.budget_stop()
         self.assertEqual(self.incidents(), [])
         stats = self.obs.skill_stats["scout_island"]
-        self.assertEqual((stats["started"], stats["ok"], stats["replan"], stats["budget_stopped"]), (4, 1, 2, 1))
+        self.assertEqual((stats["started"], stats["ok"], stats["replan"], stats["budget_stopped"]), (4, 1, 1, 1))
         self.assertNotIn("scout_island:budget_stopped", self.obs.env_variance_counts)
+        self.assertEqual(self.obs.env_variance_counts["scout_island:env_blocked"], 1)
         timeline = [json.loads(line) for line in Path(self.tmp.name, "timeline.jsonl").read_text(encoding="utf-8").splitlines()]
         self.assertEqual([r["outcome"] for r in timeline if r["event"] == "skill_end"],
-                         ["replan", "replan", "completed", "budget_stopped"])
+                         ["replan", "env_blocked", "completed", "budget_stopped"])
 
     def test_budget_stop_neither_adds_nor_clears_real_failure_history(self):
-        self.scout("path_not_found")
-        self.scout("path_not_found")
+        self.scout("interrupted")
+        self.scout("interrupted")
         self.budget_stop()
         self.assertEqual(self.incidents(), [])
         self.assertEqual(self.obs.skill_stats["scout_island"]["replan"], 2)
         # Three real failures still trigger the unchanged threshold, even across a cancellation.
-        self.scout("path_not_found")
+        self.scout("interrupted")
         incidents = self.incidents()
         self.assertEqual(len(incidents), 1)
         self.assertEqual((incidents[0]["code"], incidents[0]["detail"]["recent_failures"]),
                          ("REPLAN_OSCILLATION", 3))
         self.assertEqual(incidents[0]["skill_context"]["outcome"], "replan")
-        self.assertEqual(self.obs.env_variance_counts["scout_island:path_not_found"], 3)
+        self.assertEqual(self.obs.env_variance_counts["scout_island:interrupted"], 3)
 
     def test_success_resets_same_goal_but_does_not_hide_later_three_failures(self):
-        self.scout("path_not_found")
-        self.scout("path_not_found")
+        self.scout("interrupted")
+        self.scout("interrupted")
         self.scout()
-        self.scout("path_not_found")
-        self.scout("path_not_found")
+        self.scout("interrupted")
+        self.scout("interrupted")
         self.assertEqual(self.incidents(), [])
-        self.scout("path_not_found")
+        self.scout("interrupted")
         self.assertEqual(len(self.incidents()), 1)
         self.assertEqual(self.incidents()[0]["detail"]["recent_failures"], 3)
         self.assertEqual(self.obs.skill_stats["scout_island"]["replan"], 5)
 
     def test_success_for_other_goal_does_not_clear_scout_failures(self):
-        self.scout("path_not_found")
-        self.scout("path_not_found")
+        self.scout("interrupted")
+        self.scout("interrupted")
         self.world.blocks[(2, 64, 0)] = "oak_log"
         other = make("gather_wood", {"count": 1})
         self.obs.on_skill_start(other, "rule", "other goal completed", self.state)
         drive(other, self.ex, self.state)
         self.obs.on_skill_end(other, "completed", self.state)
-        self.scout("path_not_found")
+        self.scout("interrupted")
         self.assertEqual(self.incidents()[0]["detail"]["recent_failures"], 3)
 
     def test_failed_postcondition_does_not_reset_real_failure_history(self):
-        self.scout("path_not_found")
-        self.scout("path_not_found")
+        self.scout("interrupted")
+        self.scout("interrupted")
         self.scout(postcondition_error="injected failed postcondition")
-        self.scout("path_not_found")
+        self.scout("interrupted")
         self.assertEqual({i["code"] for i in self.incidents()},
                          {"SKILL_POSTCONDITION_FAIL", "REPLAN_OSCILLATION"})
         self.assertEqual(self.obs.skill_stats["scout_island"]["ok"], 0)
@@ -168,8 +178,9 @@ class ScoutAccountingTests(unittest.TestCase):
                          {"replan", "fatal", "unexpected_exception"})
 
     def test_loop_step_budget_after_failed_action_is_not_a_third_skill_failure(self):
-        self.scout("path_not_found")
-        self.scout("path_not_found")
+        self.scout("interrupted")
+        self.scout("interrupted")
+        self.world.nav_error = "path_not_found"
         planner = CampaignPlanner(mode="focus", focus_skill="scout_island")
         loop = MainLoop(self.world, self.state, self.ex, planner, observer=self.obs,
                         config=LoopConfig(mode="focus", max_steps=1, enable_monitor=False, idle_sleep_s=0),

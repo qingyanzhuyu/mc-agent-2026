@@ -197,10 +197,10 @@ class PreMineWoodTests(unittest.TestCase):
         self.assertEqual(planner.select(state, []).skill.name, "gather_wood")
 
     def test_wood_approaches_log_outside_bridge_dig_reach(self):
-        origin, log = (0.1, 104.0, 0.7), (-1, 107, 4)  # 4.28 blocks from standing eyes.
+        origin, log = (0.1, 104.0, 0.7), (-1, 106, 5)  # Outside the 4.2-block eye reach.
         world = SightlineSkillWorld(
             pos=origin, blocks={log: "oak_log", (0, 103, 1): "dirt"},
-            stuck_moves={log: (0.1, 104.0, 1.7)},
+            stuck_moves={log: (0.1, 104.0, 2.7)},
         )
         ex, state = world.session()
 
@@ -232,7 +232,7 @@ class PreMineWoodTests(unittest.TestCase):
     def test_stationary_wood_stall_or_short_approach_releases_mining(self):
         origin = (0.1, 104.0, 0.7)
         cases = (
-            ((-1, 107, 4), {}, "move_to"),
+            ((-1, 106, 5), {}, "move_to"),
             ((2, 104, 0), {(1, 104, 0): "stone", (1, 105, 0): "stone"}, "move_to"),
             ((2, 104, 0), {}, "dig"),
         )
@@ -263,7 +263,7 @@ class PreMineWoodTests(unittest.TestCase):
 
     def test_wood_watchdog_stop_uses_landed_stance_to_release_mining(self):
         origin = (0.3, 100.0, 0.8)
-        trees = ((7, 104, 0), (13, 104, 0))
+        trees = ((7, 102, 0), (13, 102, 0))
         blocks = {(0, 99, 0): "grass_block", (0, 99, 1): "grass_block"}
         for x, y, z in trees:
             blocks[x, y, z] = "oak_log"
@@ -292,9 +292,13 @@ class PreMineWoodTests(unittest.TestCase):
                     patch.object(world, "move_to", side_effect=watchdog_stop),
                     patch.object(starter_skills, "settle_dry_landing", partial(settle_dry_landing, sleep_fn=tick)),
                 ):
-                    if landing != origin:
+                    if landing is None:
                         with self.assertRaisesRegex(Replan, "stalled_early"):
                             drive(wood, ex, state)
+                    elif landing != origin:
+                        with self.assertRaises(EnvBlocked) as caught:
+                            drive(wood, ex, state)
+                        self.assertEqual(caught.exception.missing_predicate, "reachable_log_route")
                     else:
                         with self.assertRaises(EnvBlocked) as caught:
                             drive(wood, ex, state)

@@ -41,7 +41,7 @@ class WoodRecoveryTests(unittest.TestCase):
         high = [(-42, 75, 139), (-40, 80, 143), (-40, 81, 142),
                 (-41, 81, 141), (-41, 81, 144), (-41, 82, 140),
                 (-50, 74, 134), (-49, 78, 149)]
-        blocked_low, reachable_low = (-20, 72, 134), (-17, 70, 130)
+        blocked_low, reachable_low = (-20, 71, 134), (-17, 70, 130)
         blocks = {p: "oak_log" for p in high + [blocked_low, reachable_low]}
         failures = {p: "path_not_found" for p in high + [blocked_low]}
         world = WoodFailureWorld(pos=(-35.7, 69, 140.5), blocks=blocks,
@@ -61,11 +61,12 @@ class WoodRecoveryTests(unittest.TestCase):
         steps = drive(make("gather_wood", {"count": 1}), ex, state)
         self.assertEqual(steps[0]["pos"], [15, 65, 0])
         self.assertEqual(state.count("oak_log"), 1)
-        # Height is a preference; a tree on a hill remains a valid fallback.
-        world = WoodFailureWorld(blocks={(8, 70, 0): "birch_log"})
+        # A tree on a hill remains a valid fallback through an observed stance.
+        world = WoodFailureWorld(blocks={(8, 68, 0): "birch_log", (7, 65, 0): "dirt"})
         ex, state = world.session()
         steps = drive(make("gather_wood", {"count": 1}), ex, state)
-        self.assertEqual(steps[0]["pos"], [8, 70, 0])
+        self.assertEqual(steps[0]["pos"], [7.5, 66, 0.5])
+        self.assertEqual(state.count("birch_log"), 1)
 
     def test_failed_move_yields_before_fallback_and_abort_starts_no_new_action(self):
         world = WoodFailureWorld(blocks={(6, 64, 0): "oak_log", (12, 64, 0): "oak_log"},

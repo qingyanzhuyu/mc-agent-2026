@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import json
+import math
 import unittest
 from unittest.mock import DEFAULT, patch
 
@@ -500,15 +501,21 @@ class ScoutIslandUndergroundEscapeTests(unittest.TestCase):
                 if abs(dx) >= 5 or abs(dz) >= 5:
                     for y in range(51, 58):
                         blocks[(dx, y, dz)] = "stone"
-        blocks[(4, 63, 0)] = "cobblestone"
-        blocks[(4, 64, 0)] = "crafting_table"
+        # 真实可落脚的缓坡：每批短跳最多抬升两格，工作台放在坡顶站位旁边。
+        for x in range(23):
+            floor = 51 + sum(x >= step for step in (4, 7, 11, 14, 18, 22))
+            blocks[x, floor, 0] = "cobblestone"
+            for y in range(floor + 1, 59):
+                blocks.pop((x, y, 0), None)
+        blocks[22, 57, 1] = "cobblestone"
+        blocks[22, 58, 1] = "crafting_table"
         world = GridWorld(
             blocks=blocks,
             items={"stone_pickaxe": 1, "cobblestone": 64},
             pos=(0.5, 52.0, 0.5),
         )
         ex, state = world.session()
-        memo_for(state).record_station("crafting_table", [4, 64, 0], dimension="overworld")
+        memo_for(state).record_station("crafting_table", [22, 58, 1], dimension="overworld")
         # 模拟常规 SAFE_GROUND 查询被石壁占满，但能走到已记录的站点。
         orig_find = world.find_blocks
         def buried_land_find(types=None, radius=16, limit=20, **kw):
@@ -517,9 +524,29 @@ class ScoutIslandUndergroundEscapeTests(unittest.TestCase):
             return orig_find(types=types, radius=radius, limit=limit, **kw)
         world.find_blocks = buried_land_find
 
+        move = world.move_to
+
+        def stop_beside_table(*args, **kwargs):
+            if kwargs["pos"] == [22.5, 58.0, 1.5]:
+                self.assertEqual(kwargs["rng"], 2)
+                return move(*args, **{**kwargs, "pos": [22.5, 58.0, 0.5]})
+            return move(*args, **kwargs)
+
+        world.move_to = stop_beside_table
+
         sk = ScoutIsland(radius=36)
         recs = drive(sk, ex, state, max_steps=10)
-        self.assertEqual(state.pos, [4.5, 64.0, 0.5], recs)
+        self.assertTrue(recs)
+        prior = [0.5, 52.0, 0.5]
+        for step in recs:
+            self.assertEqual(step["op"], "move_to")
+            self.assertLessEqual(math.dist(prior, step["pos"]), 10.0)
+            rise = step["pos"][1] - prior[1]
+            self.assertGreaterEqual(rise, 0.0)
+            self.assertLessEqual(rise, 2.0)
+            prior = step["result"]["pos"]
+        self.assertEqual(recs[-1]["pos"], [22.5, 58.0, 1.5])
+        self.assertEqual(state.pos, [22.5, 58.0, 0.5])
 
     def test_scout_digs_upward_staircase_when_trapped_underground_with_pickaxe(self):
         # 无矿井档案时，也必须沿 1×2 阶梯到达露天地面，而非升一格就算脱困。

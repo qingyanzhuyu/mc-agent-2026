@@ -196,8 +196,8 @@ class CraftGearAndMineStoneIntegrationTests(unittest.TestCase):
         reset_world_memo()
         _COOLDOWN.clear()
 
-    def test_craft_gear_records_reused_and_placed_table_and_handles_strict_mock_move(self):
-        # 1) 复用远处工作台 + strict mock move_to（不接受 timeout/retries 时回退）
+    def test_craft_gear_records_reused_and_placed_table_with_bounded_move(self):
+        # 复用远处工作台时，寻路必须有预算并可被受伤或死亡打断。
         world = IntegrationWorld(
             blocks={
                 **{(x, 63, 0): "grass_block" for x in range(9)},
@@ -208,13 +208,15 @@ class CraftGearAndMineStoneIntegrationTests(unittest.TestCase):
             move_landings={(8, 64, 0): (7.5, 64.0, 0.5)},
         )
         ex, state = world.session()
-        orig_move = ex.move_to
-
-        def strict_move_to(*, pos=None, rng=1):
-            return orig_move(pos=pos, rng=rng)
-
-        ex.move_to = strict_move_to
         drive(make("craft_gear", {"item": "stone_pickaxe"}), ex, state)
+        self.assertEqual(ex.acts, ["move_to", "craft"])
+        self.assertEqual(state.pos, [7.5, 64.0, 0.5])
+        self.assertEqual(state.count("stone_pickaxe"), 1)
+        approach, = world.move_kwargs
+        self.assertEqual(approach["rng"], 2)
+        self.assertEqual(approach["stop_on"], ("hurt", "death"))
+        self.assertGreater(approach["timeout"], 0.0)
+        self.assertLessEqual(approach["timeout"], 24.0)
         self.assertIn((8, 64, 0), memo_for(state).stations("crafting_table"))
 
         # 2) 无斧时新放工作台保留在原地及台账中，供后续合成复用。

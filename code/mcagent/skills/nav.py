@@ -15,6 +15,7 @@ from __future__ import annotations
 import math
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Callable, Generator, Iterator, Optional, Sequence
+from time import monotonic
 
 from ..client import ApiError
 from ..runtime import Fatal, Replan
@@ -112,6 +113,14 @@ _SHORE_SUPPORT_TYPES = tuple(sorted(_HOP_SUPPORT))
 class NavRouteBlocked(Replan):
     """Route cannot proceed. Safety preemption and session errors are not route failures."""
 
+    def __init__(self, message: str, *, waypoint: Pos | None = None):
+        super().__init__(message)
+        self.waypoint = waypoint
+
+
+class NoObservedWaypoint(NavRouteBlocked):
+    """No initial intermediate stance; no movement attempt was spent."""
+
 
 def _nav_status(ex: "Executor", state: "State", previous: Optional[dict] = None) -> dict:
     st = state.refresh_status(ex.client, max_age_s=0)
@@ -187,14 +196,14 @@ def _move_hop(ex: "Executor", state: "State", st: dict, target: Pos, *, dest: Po
         if code in _HOP_TIMEOUT_CODES:
             _blacklist_hop(state, dim, target, dest)
         yield rec("move_to", pos=list(target), route_target=list(dest), reason=reason, timeout=timeout, error_code=code)
-        raise NavRouteBlocked(str(err)) from err
+        raise NavRouteBlocked(str(err), waypoint=target) from err
     yield rec("move_to", result, pos=list(target), route_target=list(dest), reason=reason, timeout=timeout)
     if result.get("interrupted_by") or result.get("dimension_changed"):
         raise Replan("分段移动被打断或切换维度")
     after = _nav_status(ex, state, st)
     if math.dist(st["pos"], after["pos"]) < 0.1 and not result.get("partial"):
         _blacklist_hop(state, dim, target, dest)
-        raise NavRouteBlocked(f"分段移动卡停: {target}")
+        raise NavRouteBlocked(f"分段移动卡停: {target}", waypoint=target)
     if result.get("partial"):
         raise NavRouteBlocked(f"分段移动只到达了部分路程: {target}")
     return after
@@ -238,7 +247,7 @@ def escape_water_to_dry_shore(ex: "Executor", state: "State") -> Generator[dict,
     return not _wet(after) and not after.get("in_lava") and block_cell(after["pos"]) == block_cell(target)
 
 
-def _corridor_waypoints(cur: Pos, dest: Pos, limit: float) -> list[tuple[int, int, int]]:
+def _corridor_waypoints(cur: Pos, dest: Pos, limit: float, grade: tuple[int, int] = (-6, 6)) -> list[tuple[int, int, int]]:
     dx, dy, dz = (b - a for a, b in zip(cur, dest))
     dist = math.dist(cur, dest)
     scale = min(1.0, limit / dist, 6 / abs(dy) if dy else 1.0)
@@ -251,7 +260,7 @@ def _corridor_waypoints(cur: Pos, dest: Pos, limit: float) -> list[tuple[int, in
             for off in (0, -1, 1):
                 cell = (x + off * ox, y + dy_off, z + off * oz)
                 point = _hop_center(cell)
-                if (abs(point[1] - cur[1]) <= 6 and math.dist(point, cur) <= limit
+                if (grade[0] <= point[1] - cur[1] <= grade[1] and math.dist(point, cur) <= limit
                         and math.dist(point, dest) < dist - 0.5):
                     candidates[cell] = None
     return list(candidates)
@@ -260,6 +269,9 @@ def _corridor_waypoints(cur: Pos, dest: Pos, limit: float) -> list[tuple[int, in
 def move_segmented(
     ex: "Executor", state: "State", dest: Pos, *, max_hop: float = 10.0, hop_timeout: float = 12.0,
     avoid_water: bool = True, rng: float = 1.0,
+    max_hops: int | None = None, deadline: float | None = None, grade: tuple[int, int] = (-6, 6),
+    shore_on_wet: bool = True,
+    reached: Callable[[dict], bool] | None = None,
 ) -> Generator[dict, None, dict]:
     """Bound each request, pick observed intermediate stances and recheck arrival (§4.1)."""
     if max_hop <= 0 or hop_timeout <= 0:
@@ -271,7 +283,7 @@ def move_segmented(
     if st.get("in_lava"):
         raise Replan("分段移动停止：身处岩浆，交由避险")
     if avoid_water and _wet(st):
-        if not (yield from escape_water_to_dry_shore(ex, state)):
+        if not shore_on_wet or not (yield from escape_water_to_dry_shore(ex, state)):
             raise NavRouteBlocked("分段移动停止：未能登上 8 格内干岸")
         st = _nav_status(ex, state, st)
     dim = str(st.get("dimension") or "overworld")
@@ -282,13 +294,16 @@ def move_segmented(
             return math.dist(pos, point) <= 0.16
         return math.dist(pos, point) <= rng or math.dist(block_cell(pos), cell) <= rng
 
+    hops = 0
     while not arrived(st["pos"]):
         cur = st["pos"]
+        if (max_hops is not None and hops >= max_hops) or (deadline is not None and monotonic() >= deadline):
+            raise NavRouteBlocked("分段移动耗尽路点或时间预算")
         if cache.is_unreachable(_HOP_BLACKLIST, _hop_cluster(cell), dimension=dim):
             raise NavRouteBlocked(f"分段目标格簇暂不可达: {cell}")
         limit = min(max_hop, 8.0 if _wet(st) else 10.0)
         distance = math.dist(cur, point)
-        final = distance <= limit and abs(point[1] - cur[1]) <= 6
+        final = distance <= limit and grade[0] <= point[1] - cur[1] <= grade[1]
         if final:
             if fire_landing_blocked(ex, state, cell, dim):
                 raise NavRouteBlocked(f"分段目标为近期火格: {cell}")
@@ -299,16 +314,26 @@ def move_segmented(
                     raise NavRouteBlocked(f"分段目标不是干燥落点: {cell}")
             target = point
         else:
-            target = _stand_waypoint(ex, state, dim, _corridor_waypoints(cur, point, limit))
+            target = _stand_waypoint(ex, state, dim, _corridor_waypoints(cur, point, limit, grade))
             if target is None:
-                raise NavRouteBlocked(f"向 {cell} 无已观察到的安全短跳落点")
+                error = NavRouteBlocked if hops else NoObservedWaypoint
+                raise error(f"向 {cell} 无已观察到的安全短跳落点")
+        budget = min(12.0, hop_timeout)
+        if deadline is not None:
+            budget = min(budget, deadline - monotonic())
+            if budget <= 0:
+                raise NavRouteBlocked("分段观察耗尽时间预算")
+        hops += 1
         st = yield from _move_hop(ex, state, st, target, dest=point, rng=rng if final else 0,
-                                  timeout=min(12.0, hop_timeout), reason="segmented_move")
+                                  timeout=budget, reason="segmented_move")
         if st.get("in_lava"):
             raise Replan("分段移动结束于岩浆，交由避险")
         if avoid_water and _wet(st):
-            yield from escape_water_to_dry_shore(ex, state)
+            if shore_on_wet:
+                yield from escape_water_to_dry_shore(ex, state)
             raise NavRouteBlocked("分段移动经过水域，停止原路线")
+        if reached is not None and reached(st):
+            return st
         if final and not arrived(st["pos"]):
             raise NavRouteBlocked(f"分段移动未到达目标: {cell}")
         if not final and (block_cell(st["pos"]) != block_cell(target) or math.dist(st["pos"], point) >= distance):

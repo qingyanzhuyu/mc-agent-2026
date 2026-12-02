@@ -16,9 +16,10 @@ from tests.test_loop_soak import RichGridWorld
 
 
 class ScoutFailureWorld(RichGridWorld):
-    def __init__(self, *, blocks=None, failures=None):
-        super().__init__(blocks=blocks or {(18, 63, 0): "grass_block", (10, 63, 0): "grass_block"})
+    def __init__(self, *, blocks=None, failures=None, arrivals=None):
+        super().__init__(blocks=blocks or {(11, 63, 0): "grass_block", (6, 63, 0): "grass_block"})
         self.failures = failures or {}
+        self.arrivals = arrivals or {}
         self.block_reads = []
 
     def get_block(self, pos):
@@ -32,10 +33,14 @@ class ScoutFailureWorld(RichGridWorld):
             if self.failures[dest] == "stalled_early":
                 raise _EarlyMoveStall({"pos": list(self.st["pos"]), "cause": "stop"})
             raise ApiError(self.failures[dest], "injected scout navigation failure")
-        return super().move_to(*args, **kwargs)
+        result = super().move_to(*args, **kwargs)
+        if dest in self.arrivals:
+            self.st["pos"] = list(self.arrivals[dest])
+            return {**result, "pos": list(self.st["pos"])}
+        return result
 
 
-def _pit_world(*, roofed=True, far_failure="path_not_found"):
+def _pit_world(*, roofed=True):
     # Relative geometry from ep-000138: one step down and back, but andesite
     # blocks the next step's headroom and the alternate column for a placed step.
     blocks = {(x, y, z): "andesite"
@@ -47,7 +52,7 @@ def _pit_world(*, roofed=True, far_failure="path_not_found"):
         del blocks[0, 50, 0]
     blocks[0, 46, 0] = blocks[1, 47, 0] = "stone"
     blocks[12, 49, 0] = "stone"
-    world = ScoutFailureWorld(blocks=blocks, failures={(12.5, 50, 0.5): far_failure})
+    world = ScoutFailureWorld(blocks=blocks)
     world.st["pos"] = [0.5, 47.0, 0.5]
     world.items.update(cobblestone=64, oak_planks=3, stick=3)
     RECENT_RECOVERY_LANDINGS.extend([(-0.5, 46.0, 0.5)] * 2)
@@ -103,13 +108,13 @@ class ScoutRecoveryTests(unittest.TestCase):
         self.assertIn("dig", ex.acts)
 
     def test_repeated_local_landing_does_not_skip_a_safe_alternative(self):
-        # 只有露天凹坑才能直接尝试安全陆地；有顶矿道应先返表。
-        world = _pit_world(roofed=False, far_failure="stalled")
-        world.blocks[7, 49, 0] = "stone"
+        world = _pit_world(roofed=False)
+        world.blocks[-7, 48, 0] = "stone"  # within the dry pathfinder's two-block rise
         ex, state = world.session()
         drive(make("scout_island"), ex, state)
-        self.assertEqual(state.pos, [7.5, 50.0, 0.5])
-        self.assertEqual(VISITED_ANCHORS, [(7.5, 0.5)])
+        self.assertNotIn([12.5, 50.0, 0.5], [args["pos"] for op, args in world.calls if op == "move_to"])
+        self.assertEqual(state.pos, [-6.5, 49.0, 0.5])
+        self.assertEqual(VISITED_ANCHORS, [(-6.5, 0.5)])
 
     def _spent_low_pit(self, *, table_error=None):
         # Open sky over the upper step keeps this on the ordinary pit path,
@@ -125,12 +130,21 @@ class ScoutRecoveryTests(unittest.TestCase):
         for y in (19, 20, 21):
             del blocks[1, y, 0]
         blocks[18, 18, 0] = "stone"
-        blocks[9, 30, 0] = "crafting_table"
-        table = (9.5, 30.0, 0.5)
+        # A low doorway out of the pit gives the pathfinder a detour to the
+        # station, without creating a new adjacent up-step for local recovery.
+        for y in (19, 20):
+            del blocks[1, y, 1]
+        for x in range(1, 10):
+            blocks[x, min(21, 17 + x), 2] = "blackstone"
+        blocks[9, 21, 3] = "blackstone"
+        blocks[9, 22, 3] = "crafting_table"
+        table = (9.5, 22.0, 3.5)
         failures = {(18.5, 19.0, 0.5): "path_not_found"}
         if table_error:
             failures[table] = table_error
-        world = ScoutFailureWorld(blocks=blocks, failures=failures)
+        world = ScoutFailureWorld(
+            blocks=blocks, failures=failures, arrivals={table: (9.5, 22.0, 2.5)},
+        )
         world.st["pos"] = [0.5, 20.0, 0.5]
         world.items.update(oak_planks=3, stick=3, cobblestone=128)
         KNOWN_TABLES.append(table)
@@ -142,8 +156,9 @@ class ScoutRecoveryTests(unittest.TestCase):
         ex, state = world.session()
         steps = drive(make("scout_island"), ex, state)
         self.assertIn("move_to_recover", [step["op"] for step in steps])
-        self.assertEqual(state.pos, [9.5, 30.0, 0.5])
-        self.assertEqual(VISITED_ANCHORS, [(9.5, 0.5)])
+        self.assertIn([9.5, 22.0, 3.5], [step["pos"] for step in steps if step["op"] == "move_to"])
+        self.assertEqual(state.pos, [9.5, 22.0, 2.5])
+        self.assertEqual(VISITED_ANCHORS, [(9.5, 2.5)])
         self.assertFalse(RECENT_RECOVERY_LANDINGS)
 
     def test_exhausted_upper_route_waits_for_pit_exit_or_inventory_change(self):
@@ -160,7 +175,7 @@ class ScoutRecoveryTests(unittest.TestCase):
                 self.assertEqual(blocked.exception.missing_predicate, "safe_scout_route")
                 self.assertEqual(state.pos, [0.5, 20.0, 0.5])
                 self.assertEqual(ex.acts, ["move_to"] * 4)
-                self.assertEqual(world.calls.count(("move_to", {"pos": [9.5, 30.0, 0.5]})), 1)
+                self.assertEqual(world.calls.count(("move_to", {"pos": [9.5, 22.0, 3.5]})), 1)
                 planner.record_environment_block(scout, blocked.exception, state)
                 self.assertIsNone(planner.choose(state).skill)
 
@@ -174,37 +189,38 @@ class ScoutRecoveryTests(unittest.TestCase):
                 self.assertEqual(planner.choose(state).skill.name, scout.name)
 
     def test_failed_farthest_candidate_yields_then_moves_to_alternative(self):
-        world = ScoutFailureWorld(failures={(18.5, 64, 0.5): "path_not_found"})
+        world = ScoutFailureWorld(failures={(11.5, 64, 0.5): "path_not_found"})
         ex, state = world.session()
         steps = drive(make("scout_island"), ex, state)
         self.assertEqual([s["op"] for s in steps], ["move_to", "move_to"])
         self.assertEqual(steps[0]["error_code"], "path_not_found")
-        self.assertEqual([s["pos"] for s in steps], [[18.5, 64, 0.5], [10.5, 64, 0.5]])
-        self.assertEqual(VISITED_ANCHORS, [(10.5, 0.5)])
+        self.assertEqual([s["pos"] for s in steps], [[11.5, 64, 0.5], [6.5, 64, 0.5]])
+        self.assertEqual(state.pos, [6.5, 64, 0.5])
+        self.assertEqual(VISITED_ANCHORS, [(6.5, 0.5)])
 
     def test_timeout_cools_anchor_cluster_and_next_hop_prefers_nearer_ground(self):
         world = ScoutFailureWorld(
-            blocks={(x, 63, 0): "grass_block" for x in (10, 15, 18, 20)},
-            failures={(20.5, 64, 0.5): "timeout"},
+            blocks={(x, 63, 0): "grass_block" for x in (6, 8, 10, 11)},
+            failures={(11.5, 64, 0.5): "timeout"},
         )
         ex, state = world.session()
         with (patch.object(voxel_cache_for(state), "_clock", return_value=0.0) as clock,
               patch.object(world, "move_to", wraps=world.move_to) as move):
             steps = drive(make("scout_island"), ex, state)
-            self.assertEqual([s["pos"] for s in steps], [[20.5, 64, 0.5], [10.5, 64, 0.5]])
+            self.assertEqual([s["pos"] for s in steps], [[11.5, 64, 0.5], [6.5, 64, 0.5]])
             self.assertEqual(steps[0]["error_code"], "timeout")
             self.assertEqual([c.kwargs["timeout"] for c in move.call_args_list], [12.0, 12.0])
 
             world.st["pos"] = [0.5, 64.0, 0.5]
             clock.return_value = 119.9
             steps = drive(make("scout_island"), ex, state)
-            self.assertEqual([s["pos"] for s in steps], [[15.5, 64, 0.5]])
+            self.assertEqual([s["pos"] for s in steps], [[8.5, 64, 0.5]])
 
             world.st["pos"] = [0.5, 64.0, 0.5]
             clock.return_value = 120.0
             world.failures.clear()
             steps = drive(make("scout_island"), ex, state)
-            self.assertEqual([s["pos"] for s in steps], [[20.5, 64, 0.5]])
+            self.assertEqual([s["pos"] for s in steps], [[11.5, 64, 0.5]])
 
     def test_early_stall_skips_same_heading_even_if_it_fills_the_prefetch_batch(self):
         north = {(x, 63, z): "grass_block" for x in range(-8, 9, 4) for z in range(-22, -9, 4)}
@@ -245,7 +261,8 @@ class ScoutRecoveryTests(unittest.TestCase):
         )
         ex, state = world.session()
         now = 100.0
-        with patch.object(memo_for(state), "_clock", lambda: now):
+        with (patch.object(memo_for(state), "_clock", lambda: now),
+              patch("mcagent.runtime.time.monotonic", lambda: now)):
             first = make("scout_island")
             with self.assertRaises(Replan):
                 drive(first, ex, state)
@@ -255,12 +272,14 @@ class ScoutRecoveryTests(unittest.TestCase):
             now += 40.0
             world.st["pos"] = list(drop)
             del world.blocks[(0, 63, 0)]
+            world.invalidate_block_cache((0, 63, 0))
             before = list(ex.acts)
             with self.assertRaises(Replan):
                 drive(make("scout_island"), ex, state)
             self.assertEqual(ex.acts, before)
 
             world.blocks[(-1, 62, -1)] = "stone"
+            world.invalidate_block_cache((-1, 62, -1))
             steps = drive(make("scout_island"), ex, state)
             self.assertEqual([s["pos"] for s in steps], [[-0.5, 63, -0.5]])
             self.assertEqual(state.pos, [-0.5, 63, -0.5])
@@ -268,6 +287,7 @@ class ScoutRecoveryTests(unittest.TestCase):
             now += 21.0
             world.st["pos"] = [0.5, 64, 0.5]
             world.blocks[(0, 63, 0)] = "stone"
+            world.invalidate_block_cache((0, 63, 0))
             del world.failures[drop]
             steps = drive(make("scout_island"), ex, state)
             self.assertEqual([s["pos"] for s in steps], [list(drop)])
@@ -285,11 +305,25 @@ class ScoutRecoveryTests(unittest.TestCase):
         self.assertEqual(ex.acts, ["move_to"])
 
     def test_in_water_prefers_nearest_dry_land_over_farthest_destination(self):
-        world = ScoutFailureWorld(blocks={(18, 63, 0): "grass_block", (6, 63, 0): "sand"})
+        class ShoreWorld(ScoutFailureWorld):
+            def move_to(self, *args, **kwargs):
+                result = super().move_to(*args, **kwargs)
+                if tuple(result["pos"]) == (6.5, 64.0, 0.5):
+                    self.st["in_water"] = False
+                return result
+
+        world = ShoreWorld(blocks={
+            (0, 64, 0): "water",
+            (6, 63, 0): "sand",
+            (7, 63, 2): "grass_block",
+            (18, 63, 0): "grass_block",
+        })
         world.st["in_water"] = True
         ex, state = world.session()
         steps = drive(make("scout_island"), ex, state)
-        self.assertEqual(steps[0]["pos"], [6.5, 64, 0.5])
+        self.assertEqual([step["pos"] for step in steps], [[6.5, 64, 0.5]])
+        self.assertEqual(state.pos, [6.5, 64, 0.5])
+        self.assertFalse(state.st["in_water"])
 
     def test_all_failed_candidates_preserve_error_and_limit_action_attempts(self):
         blocks = {(x, 63, 0): "grass_block" for x in (6, 10, 14, 18, 22)}
@@ -297,7 +331,7 @@ class ScoutRecoveryTests(unittest.TestCase):
         world = ScoutFailureWorld(blocks=blocks, failures=failures)
         ex, state = world.session()
         skill = make("scout_island")
-        with self.assertRaisesRegex(Replan, "path_not_found"):
+        with self.assertRaisesRegex(EnvBlocked, "path_not_found"):
             drive(skill, ex, state)
         self.assertEqual(ex.acts, ["move_to"] * 3)
         self.assertEqual(skill.last["error_code"], "path_not_found")
@@ -306,8 +340,10 @@ class ScoutRecoveryTests(unittest.TestCase):
     def test_repeated_failed_scouts_do_not_create_fictitious_visit_history(self):
         # ep-0004: repeated failures from below the surface used to mark each
         # unreachable destination visited, changing the next invocation's ranking.
-        blocks = {(x, 63, 0): "grass_block" for x in (6, 10, 14, 18, 22)}
-        failures = {(x + 0.5, 64, 0.5): "path_not_found" for x, _, _ in blocks}
+        land = ((11, 0), (8, 7), (0, 11), (-8, 7), (-11, 0))
+        blocks = {(x, 61, z): "grass_block" for x, z in land}
+        blocks[0, 59, 0] = "stone"
+        failures = {(x + 0.5, 62, z + 0.5): "path_not_found" for x, z in land}
         world = ScoutFailureWorld(blocks=blocks, failures=failures)
         world.st["pos"][1] = 60.0
         ex, state = world.session()
@@ -316,7 +352,8 @@ class ScoutRecoveryTests(unittest.TestCase):
         destinations = []
         for count in (3, 2, 0):
             before = len(world.calls)
-            with self.assertRaisesRegex(Replan, "path_not_found" if count else "未找到"):
+            exc = EnvBlocked if count else Replan
+            with self.assertRaisesRegex(exc, "path_not_found" if count else "未找到"):
                 drive(make("scout_island"), ex, state)
             attempted = [tuple(args["pos"]) for op, args in world.calls[before:] if op == "move_to"]
             self.assertEqual(len(attempted), count)
@@ -326,33 +363,31 @@ class ScoutRecoveryTests(unittest.TestCase):
         self.assertEqual(ex.acts, ["move_to"] * 5)
 
     def test_fallback_success_records_observed_arrival_instead_of_requested_target(self):
-        class NearArrivalWorld(ScoutFailureWorld):
-            def move_to(self, *args, **kwargs):
-                result = super().move_to(*args, **kwargs)
-                # A successful range=2 move can stop short of the requested point.
-                self.st["pos"][0] -= 1.0
-                return {**result, "pos": list(self.st["pos"])}
-
-        world = NearArrivalWorld(failures={(18.5, 64, 0.5): "path_not_found"})
+        # A successful range=2 move can stop short on a different dry stance.
+        world = ScoutFailureWorld(
+            blocks={(x, 63, 0): "grass_block" for x in (4, 6, 11)},
+            failures={(11.5, 64, 0.5): "path_not_found"},
+            arrivals={(6.5, 64, 0.5): (4.5, 64, 0.5)},
+        )
         ex, state = world.session()
         steps = drive(make("scout_island"), ex, state)
         self.assertEqual([step["op"] for step in steps], ["move_to", "move_to"])
         self.assertEqual(steps[0]["error_code"], "path_not_found")
-        self.assertEqual(steps[1]["pos"], [10.5, 64, 0.5])
-        self.assertEqual(state.pos, [9.5, 64.0, 0.5])
-        self.assertEqual(VISITED_ANCHORS, [(9.5, 0.5)])
+        self.assertEqual(steps[1]["pos"], [6.5, 64, 0.5])
+        self.assertEqual(state.pos, [4.5, 64.0, 0.5])
+        self.assertEqual(VISITED_ANCHORS, [(4.5, 0.5)])
 
     def test_failed_region_is_not_retried_at_neighboring_block(self):
         world = ScoutFailureWorld(
-            blocks={(18, 63, 0): "grass_block", (17, 63, 0): "grass_block", (10, 63, 0): "grass_block"},
-            failures={(18.5, 64, 0.5): "unreachable"},
+            blocks={(x, 63, 0): "grass_block" for x in (6, 10, 11)},
+            failures={(11.5, 64, 0.5): "unreachable"},
         )
         ex, state = world.session()
         steps = drive(make("scout_island"), ex, state)
-        self.assertEqual([s["pos"] for s in steps], [[18.5, 64, 0.5], [10.5, 64, 0.5]])
+        self.assertEqual([s["pos"] for s in steps], [[11.5, 64, 0.5], [6.5, 64, 0.5]])
 
     def test_abort_after_failed_move_starts_no_fallback_and_marks_no_visit(self):
-        world = ScoutFailureWorld(failures={(18.5, 64, 0.5): "move_timeout"})
+        world = ScoutFailureWorld(failures={(11.5, 64, 0.5): "move_timeout"})
         ex, state = world.session()
         skill = make("scout_island")
         self.assertFalse(skill.step(ex, state))
@@ -362,7 +397,7 @@ class ScoutRecoveryTests(unittest.TestCase):
         self.assertEqual(VISITED_ANCHORS, [])
 
     def test_safety_interruption_is_propagated_without_fallback(self):
-        world = ScoutFailureWorld(failures={(18.5, 64, 0.5): "interrupted"})
+        world = ScoutFailureWorld(failures={(11.5, 64, 0.5): "interrupted"})
         ex, state = world.session()
         with self.assertRaisesRegex(Replan, "interrupted"):
             drive(make("scout_island"), ex, state)
@@ -372,18 +407,18 @@ class ScoutRecoveryTests(unittest.TestCase):
     def test_unloaded_candidate_is_skipped_without_navigation(self):
         class UnloadedWorld(ScoutFailureWorld):
             def get_block(self, pos):
-                if pos[0] == 18:
+                if pos[0] == 11:
                     raise ApiError("not_loaded", "injected unloaded standing space")
                 return super().get_block(pos)
 
         world = UnloadedWorld()
         ex, state = world.session()
         steps = drive(make("scout_island"), ex, state)
-        self.assertEqual([s["pos"] for s in steps], [[10.5, 64, 0.5]])
+        self.assertEqual([s["pos"] for s in steps], [[6.5, 64, 0.5]])
 
     def test_above_sea_pit_trapped_climbs_staircase_instead_of_looping(self):
         # 复现 local-target T4-P2 实测缺陷：角色在 Y=67 地表凹坑（高于海平面 Y=62）持镐被围困，
-        # 所有高位地表候选 path_not_found 且水平脱困在同一凹坑内反复打转时，须触发 1x2 阶梯向上脱困。
+        # 高位地表没有已观察的安全跨越路线，而水平脱困在同一凹坑内打转；须触发 1x2 阶梯向上脱困。
         blocks = {
             # 高位地表候选（全部不可直达）
             (10, 72, 0): "grass_block",
@@ -399,8 +434,7 @@ class ScoutRecoveryTests(unittest.TestCase):
             (0, 66, -1): "stone", (0, 67, -1): "stone", (0, 68, -1): "stone",
             (0, 66, 2): "stone", (0, 67, 2): "stone", (0, 68, 2): "stone",
         }
-        failures = {(x + 0.5, 73, 0.5): "path_not_found" for x in (10, 14, 18)}
-        world = ScoutFailureWorld(blocks=blocks, failures=failures)
+        world = ScoutFailureWorld(blocks=blocks)
         world.st["pos"] = [0.5, 67.0, 0.5]
         world.items["wooden_pickaxe"] = 1
         RECENT_RECOVERY_LANDINGS.extend([(0.5, 67.0, 0.5), (0.5, 67.0, 1.5)])
@@ -408,6 +442,7 @@ class ScoutRecoveryTests(unittest.TestCase):
         steps = drive(make("scout_island"), ex, state)
         self.assertGreaterEqual(state.pos[1], 68.0)
         self.assertIn("dig", [s["op"] for s in steps])
+        self.assertFalse(any(s["op"] == "move_to" and s["pos"][0] >= 10 for s in steps))
         self.assertEqual(list(RECENT_RECOVERY_LANDINGS), [])
 
     def test_pit_escape_without_pickaxe_uses_placeable_step_up(self):
@@ -425,8 +460,7 @@ class ScoutRecoveryTests(unittest.TestCase):
             (0, 66, -1): "stone", (0, 67, -1): "stone", (0, 68, -1): "stone",
             (0, 66, 2): "stone", (0, 67, 2): "stone", (0, 68, 2): "stone",
         }
-        failures = {(x + 0.5, 73, 0.5): "path_not_found" for x in (10, 14, 18)}
-        world = ScoutFailureWorld(blocks=blocks, failures=failures)
+        world = ScoutFailureWorld(blocks=blocks)
         world.st["pos"] = [0.5, 67.0, 0.5]
         world.items["dirt"] = 8
         RECENT_RECOVERY_LANDINGS.extend([(0.5, 67.0, 0.5), (0.5, 67.0, 1.5)])
@@ -434,6 +468,7 @@ class ScoutRecoveryTests(unittest.TestCase):
         steps = drive(make("scout_island"), ex, state)
         self.assertGreaterEqual(state.pos[1], 68.0)
         self.assertIn("place", [s["op"] for s in steps])
+        self.assertFalse(any(s["op"] == "move_to" and s["pos"][0] >= 10 for s in steps))
         self.assertEqual(list(RECENT_RECOVERY_LANDINGS), [])
 
     def test_underground_overhead_fake_move_success_climbs_but_cannot_scan_without_surface(self):
@@ -505,8 +540,7 @@ class ScoutRecoveryTests(unittest.TestCase):
         for y in (59, 60, 61, 62):
             for x, z in ((-1, 0), (2, 0), (0, -1), (1, -1), (0, 1), (1, 1)):
                 blocks[(x, y, z)] = "stone"
-        failures = {(x + 0.5, 63, 0.5): "path_not_found" for x in (10, 14, 18)}
-        world = ScoutFailureWorld(blocks=blocks, failures=failures)
+        world = ScoutFailureWorld(blocks=blocks)
         world.st["pos"] = [0.5, 60.0, 0.5]
         world.items["cobblestone"] = 12
         ex, state = world.session()
@@ -514,6 +548,7 @@ class ScoutRecoveryTests(unittest.TestCase):
         place_steps = [s for s in steps if s["op"] == "place"]
         self.assertGreaterEqual(len(place_steps), 3)
         self.assertGreaterEqual(state.pos[1], 63.0)
+        self.assertFalse(any(s["op"] == "move_to" and s["pos"][0] >= 10 for s in steps))
 
     def test_two_block_shallow_pit_detected_and_climbed_out(self):
         # 2 格深凹坑（坑底站位 Y=62，地表草块 Y=63 即站位 Y=64，差值刚好 2 格不可跳出）：
@@ -552,8 +587,7 @@ class ScoutRecoveryTests(unittest.TestCase):
         for y in (59, 60, 61, 62):
             for z in range(-1, 2):
                 blocks[(3, y, z)] = "stone"
-        failures = {(x + 0.5, 63, 0.5): "path_not_found" for x in (12, 16, 20)}
-        world = ScoutFailureWorld(blocks=blocks, failures=failures)
+        world = ScoutFailureWorld(blocks=blocks)
         world.st["pos"] = [0.5, 60.0, 0.5]
         world.items["cobblestone"] = 12
         ex, state = world.session()
@@ -561,6 +595,7 @@ class ScoutRecoveryTests(unittest.TestCase):
         self.assertIn("place", [s["op"] for s in steps])
         self.assertGreaterEqual(state.pos[1], 63.0)
         self.assertGreaterEqual(state.pos[0], 3.0)
+        self.assertFalse(any(s["op"] == "move_to" and s["pos"][0] >= 12 for s in steps))
 
     def test_pit_escape_harvests_adjacent_soft_dirt_when_inventory_empty(self):
         # 2 格深石壁坑且背包全空无镐，但坑底旁边有一块安全泥土（下方有石托底）：
@@ -653,8 +688,7 @@ class ScoutRecoveryTests(unittest.TestCase):
             (0, 60, 1): "gravel", (0, 61, 1): "gravel", (0, 62, 1): "gravel", (0, 63, 1): "gravel",
             (0, 60, -1): "sand", (0, 61, -1): "sand", (0, 62, -1): "sand", (0, 63, -1): "sand",
         }
-        failures = {(x + 0.5, 64, 0.5): "path_not_found" for x in (10, 14, 18)}
-        world = ScoutFailureWorld(blocks=blocks, failures=failures)
+        world = ScoutFailureWorld(blocks=blocks)
         world.st["pos"] = [0.5, 60.0, 0.5]
         world.items.clear()
         ex, state = world.session()
@@ -663,6 +697,7 @@ class ScoutRecoveryTests(unittest.TestCase):
         dug_positions = [s["pos"] for s in steps if s["op"] == "dig"]
         self.assertTrue(dug_positions)
         self.assertTrue(all(p[0] != -1 for p in dug_positions))
+        self.assertFalse(any(s["op"] == "move_to" and s["pos"][0] >= 10 for s in steps))
 
     def test_protected_zone_pit_walks_out_of_protection_then_climbs(self):
         # 角色位于已知保护区 (0, 0) 半径 6 格内，东侧通道延伸到保护区外（x=7）后遇到坑壁（x=8）：
@@ -679,15 +714,17 @@ class ScoutRecoveryTests(unittest.TestCase):
         # 保护区外 x=8 处有可挖坑壁（Y=60..62）
         for y in (59, 60, 61, 62):
             blocks[(8, y, 0)] = "dirt"
-        failures = {(x + 0.5, 64, 0.5): "path_not_found" for x in (16, 20, 24)}
-        world = ScoutFailureWorld(blocks=blocks, failures=failures)
+        world = ScoutFailureWorld(blocks=blocks)
         world.st["pos"] = [0.5, 60.0, 0.5]
         PROTECTED_ZONES.append((0.0, 0.0))
         ex, state = world.session()
         steps = drive(make("scout_island"), ex, state)
         self.assertGreater(state.pos[0], 6.0)
         self.assertGreaterEqual(state.pos[1], 61.0)
-        self.assertIn("dig", [s["op"] for s in steps])
+        digs = [s["pos"] for s in steps if s["op"] == "dig"]
+        self.assertTrue(digs)
+        self.assertTrue(all(pos[0] > 6.0 for pos in digs))
+        self.assertFalse(any(s["op"] == "move_to" and s["pos"][0] >= 16 for s in steps))
 
     def test_pickaxe_harvests_adjacent_stone_for_step_up_when_no_placeables(self):
         # 背包有石镐但 0 垫块，四周坑壁顶上有水无法开阶梯，坑底旁边有安全托底石头：

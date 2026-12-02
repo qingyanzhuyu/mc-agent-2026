@@ -16,7 +16,7 @@ if TYPE_CHECKING:
 AIR = frozenset({"air", "cave_air", "void_air"})
 
 #: 寻路常见失败状态码
-NAV_FAIL_CODES: tuple[str, ...] = ("path_not_found", "unreachable", "move_timeout", "stalled")
+NAV_FAIL_CODES: tuple[str, ...] = ("path_not_found", "unreachable", "move_timeout", "stalled", "unreachable_recent")
 
 #: 常见无害、不阻挡通行的地被植物与覆盖物（25种）
 PASSABLE_COVER: frozenset[str] = frozenset({

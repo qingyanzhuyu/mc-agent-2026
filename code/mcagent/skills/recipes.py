@@ -456,6 +456,8 @@ def crafting_table_unavailable() -> EnvBlocked:
 
 
 def _table_position(ex: Executor, state: State, *, local_only: bool = False) -> Generator[dict, None, list[int]]:
+    from .reach_check import move_or_fallback
+
     observed = ex.client.find_blocks(types=["crafting_table"], radius=_TABLE_RADIUS, limit=_TABLE_LIMIT)
     candidates = [
         block["pos"] for block in (observed.get("blocks") or [])[:_TABLE_LIMIT]
@@ -472,15 +474,7 @@ def _table_position(ex: Executor, state: State, *, local_only: bool = False) -> 
         if eye_to_block_dist(state.st, pos) <= _TABLE_REACH and not _is_table_block(ex, pos):
             continue
         dimension = state.snapshot().get("dimension")
-        try:
-            result = ex.move_to(pos=pos, rng=2)
-        except Replan as exc:
-            code, _ = failure(exc)
-            if code not in {"path_not_found", "unreachable", "timeout", "move_timeout", "stalled"}:
-                raise
-            yield rec("move_to", pos=pos, error_code=code)
-        else:
-            yield rec("move_to", result, pos=pos)
+        yield from move_or_fallback(ex, state, pos, purpose="craft_table", rng=2)
         current = state.refresh_status(ex.client, max_age_s=0)
         if current.get("dimension") != dimension or current.get("alive") is False:
             raise Replan("接近工作台时角色死亡或切换维度，需重新核实")

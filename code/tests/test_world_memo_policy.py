@@ -264,8 +264,7 @@ class WorldMemoPolicyTests(unittest.TestCase):
         world = RichGridWorld(
             pos=(0.5, 64.0, 0.5),
             blocks={
-                (10, 63, 0): "grass_block",
-                (26, 63, 0): "grass_block",
+                **{(x, 63, 0): "grass_block" for x in range(27)},
                 (23, 64, 0): "oak_log",
                 (23, 65, 0): "oak_log",
                 (23, 66, 0): "oak_log",

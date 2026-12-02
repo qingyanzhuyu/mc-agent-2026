@@ -715,14 +715,24 @@ class ScoutCanopyDescentTests(unittest.TestCase):
     def test_scout_height_window_uses_standing_height(self):
         world = NavRecoverySkillWorld(
             pos=(0.7, 115, 0.1),
-            blocks={(0, 114, 0): "oak_leaves", (6, 104, 0): "grass_block"},
+            blocks={
+                (0, 114, 0): "oak_leaves",
+                (7, 111, 0): "blackstone",
+                (14, 108, 0): "blackstone",
+                (22, 105, 1): "blackstone",
+                (22, 104, 0): "grass_block",  # standing height is exactly 10 below the start
+                (24, 103, 0): "grass_block",  # 11 below: outside the scout window
+            },
         )
         ex, state = world.session()
-        drive(make("scout_island", {"radius": 36}), ex, state)
-        self.assertEqual(state.pos, [6.5, 105, 0.5])
+        steps = drive(make("scout_island", {"radius": 36}), ex, state)
+        self.assertEqual([s["route_target"] for s in steps], [[22.5, 105.0, 0.5]] * 3)
+        self.assertEqual([s["pos"] for s in steps], [
+            [7.5, 112.0, 0.5], [14.5, 109.0, 0.5], [22.5, 106.0, 1.5],
+        ])
+        self.assertEqual(state.pos, [22.5, 106.0, 1.5])  # dry landing within range=2
 
-    def test_unreachable_ground_falls_back_to_observed_canopy_descent(self):
-        ground = (6.5, 105.0, 0.5)
+    def test_ground_without_a_safe_route_falls_back_to_observed_canopy_descent(self):
         descent = (2.5, 114.0, 0.5)
         world = NavRecoverySkillWorld(
             pos=(0.7, 115, 0.1),
@@ -733,13 +743,12 @@ class ScoutCanopyDescentTests(unittest.TestCase):
                 (0, 112, 1): "lava",
                 (6, 104, 0): "grass_block",
             },
-            move_failures={ground: "path_not_found", (1.5, 115.0, 0.5): "stalled"},
+            move_failures={(1.5, 115.0, 0.5): "stalled"},
         )
         ex, state = world.session()
         drive(make("scout_island", {"radius": 36}), ex, state)
         self.assertEqual(state.pos, list(descent))
-        self.assertEqual([tuple(args["pos"]) for op, args in world.calls if op == "move_to"],
-                         [ground, descent])
+        self.assertEqual([tuple(args["pos"]) for op, args in world.calls if op == "move_to"], [descent])
 
     def test_no_safe_descent_blocks_redispatch_until_stance_changes(self):
         world = NavRecoverySkillWorld(
@@ -789,14 +798,14 @@ class ScoutMineStallTests(unittest.TestCase):
         blocks = {
             (0, 64, 0): "stone", (0, 68, 0): "cobblestone",
             (-1, 65, 0): "stone", (-2, 66, 0): "stone",
-            (10, 66, 10): "stone", (7, 63, 10): "stone", (1, 57, 11): "stone",
+            (8, 66, 7): "stone", (6, 63, 7): "stone", (1, 61, 8): "stone",
         }
         for x, z in ((1, 0), (0, -1), (0, 1)):
             blocks.update({(x, y, z): "stone" for y in range(64, 69)})
         return NavRecoverySkillWorld(pos=(0.3, 65, 0.4), blocks=blocks, move_failures={
-            (10.5, 67, 10.5): "path_not_found",
-            (7.5, 64, 10.5): "path_not_found",
-            (1.5, 58, 11.5): "path_not_found",
+            (8.5, 67, 7.5): "path_not_found",
+            (6.5, 64, 7.5): "path_not_found",
+            (1.5, 62, 8.5): "path_not_found",
             (-0.5, 66, 0.5): "stalled",
         })
 

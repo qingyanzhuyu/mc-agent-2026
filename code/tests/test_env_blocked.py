@@ -63,7 +63,7 @@ _REGISTRY = {cls.name: cls for cls in (FindIron, FindGem, FindShelter, Scout)}
 class IronScoutWorld(RichGridWorld):
     def __init__(self, navigation_error=None):
         super().__init__(
-            blocks={(x, 63, 0): "grass_block" for x in (10, 21, 26)} | {(23, 64, 0): "iron_ore"},
+            blocks={(x, 63, 0): "grass_block" for x in range(27)} | {(23, 64, 0): "iron_ore"},
             items={"stone_pickaxe": 1},
         )
         self.navigation_error = navigation_error
@@ -207,7 +207,8 @@ class EnvironmentBlockTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as run_dir:
             result, rows, tickets = self.run_iron_scout(IronScoutWorld(), 1, run_dir)
             self.assertEqual(result.stop_reason, "max_steps_reached")
-            self.assertGreaterEqual(self.state.pos[0], 16)
+            self.assertGreater(self.state.pos[0], 0.5)
+            self.assertLess(self.state.pos[0], 16)  # Budget stopped at the first safe hop.
             self.assertEqual(rows[-1]["environment_blocked_goals"]["iron"]["wake_on"], "chunk_moved")
             self.assertEqual(tickets, [])
 
@@ -225,11 +226,15 @@ class EnvironmentBlockTests(unittest.TestCase):
         world.blocks.update({(x, 63, z): "grass_block" for x in (8, 12, 16, 20) for z in (-12, -6, 6, 12)})
         with tempfile.TemporaryDirectory() as run_dir, patch.object(Skill, "is_cooling", return_value=False):
             result, rows, tickets = self.run_iron_scout(world, 10, run_dir)
-            self.assertEqual(result.skills_replan, 3)
-            failures = [row for row in rows if row.get("event") == "skill_end"
-                        and row["error_code"] == "path_not_found"]
-            self.assertEqual(len(failures), 3)
-            self.assertTrue(all(row.get("environment_recovery") for row in failures))
+            self.assertEqual(result.skills_replan, 0)
+            failures = [row for row in rows if row.get("event") == "skill_end" and row["skill"] == "scout_island"]
+            self.assertEqual(len(failures), 1)
+            self.assertEqual(failures[0]["outcome"], "env_blocked")
+            self.assertEqual(failures[0]["environment"]["wake_on"], "cell_or_inventory_changed")
+            failed_approaches = [row for row in rows if row.get("event") == "reach_fallback"
+                                 and row["stage"] == "pathfinder"]
+            self.assertEqual(len(failed_approaches), 3)
+            self.assertTrue(all(not row["ok"] and "path_not_found" in row["reason"] for row in failed_approaches))
             self.assertIn("iron", rows[-1]["environment_blocked_goals"])
             self.assertEqual(tickets, [])
 

@@ -513,6 +513,11 @@ class SoakObserver:
         })
         return fp
 
+    def on_reach_fallback(self, record: dict) -> None:
+        self._append_jsonl(self.timeline_path, {
+            "event": "reach_fallback", "elapsed_s": self._elapsed_s(), **record,
+        })
+
     def on_step(self, skill, record: Optional[dict], state: State, client=None) -> None:
         if self._skill_ctx is not None:
             self._skill_ctx["steps"] += 1

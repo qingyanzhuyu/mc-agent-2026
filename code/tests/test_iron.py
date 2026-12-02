@@ -1445,7 +1445,7 @@ class SmeltIronTests(unittest.TestCase):
         self.addCleanup(reset_world_memo)
         deep_ores = [(x, 54, 1) for x in range(2, 5)]
         stair_blocks = {(x, y, 0): "stone" for x in range(1, 5) for y in range(63 - x, 64)}
-        surface_far = {(20, 63, 0): "grass_block"}
+        surface_far = {(x, 63, 0): "grass_block" for x in range(5, 21)}
         lower_ledge = {(x, 57, 1): "stone" for x in (0, 1)}
         world = IronWorld(blocks={**dict.fromkeys(deep_ores, "iron_ore"), **stair_blocks,
                                   **surface_far, **lower_ledge})
@@ -1477,7 +1477,7 @@ class SmeltIronTests(unittest.TestCase):
 
         # ScoutIsland 在井底 Y=60 沿记录阶梯先退回井口 Y=64，再外迁至新区块 x=20.5。
         drive(ScoutIsland(radius=36), ex, state)
-        self.assertGreaterEqual(state.pos[0], 20.0)
+        self.assertLessEqual(abs(state.pos[0] - 20.5), 2.0)
         self.assertEqual(int(state.pos[1]), 64)
 
     def test_prospect_turns_around_mid_stair_water_and_smelts_without_blocking_return(self):

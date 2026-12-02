@@ -256,7 +256,7 @@ class GatherWoodShipwreckTests(unittest.TestCase):
                       ApiError("path_not_found", "boat route missing")):
             with self.subTest(error=error):
                 world = RichGridWorld(
-                    pos=(0.5, 48, 0.5), blocks=dict.fromkeys((ship, neighbor, second, third), "oak_log")
+                    pos=(0.5, 52, 0.5), blocks=dict.fromkeys((ship, neighbor, second, third), "oak_log")
                 )
                 ex, state = world.session()
                 original_move = world.move_to
@@ -278,8 +278,9 @@ class GatherWoodShipwreckTests(unittest.TestCase):
                         drive(GatherWood(count=1), ex, state)
                         self.assertEqual(state.count("oak_log"), 1)
                     else:
-                        with self.assertRaisesRegex(Replan, "连续两个树簇"):
+                        with self.assertRaises(EnvBlocked) as caught:
                             drive(GatherWood(count=1), ex, state)
+                        self.assertEqual(caught.exception.missing_predicate, "reachable_log_route")
                         self.assertEqual(memo_for(state).get_spiral_cursor()["sector"], 1)
                 self.assertEqual(attempted, [ship, second])
                 self.assertTrue(voxel_cache_for(state).is_unreachable("gather_wood", neighbor))
