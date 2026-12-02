@@ -1100,6 +1100,173 @@ class NightShelterSkillTests(unittest.TestCase):
         self.assertEqual(w.blocks[(0, 63, 0)], "grass_block")
 
     @staticmethod
+    def _landing_scan(*feet_cells):
+        return {"blocks": [{"pos": (x, y - 1, z)} for x, y, z in feet_cells]}
+
+    @staticmethod
+    def _hollow_column(blocks, x, z):
+        blocks.pop((x, 62, z), None)
+        blocks.pop((x, 61, z), None)
+        blocks[(x, 60, z)] = "grass_block"
+
+    def _paired_canopy_world(self, *, hollow=()):
+        blocks = _flat_terrain()
+        blocks[(0, 69, 0)] = "oak_leaves"
+        for x, z in hollow:
+            self._hollow_column(blocks, x, z)
+        return _ShelterGridWorld(
+            blocks=blocks, pos=(0.5, 70, 0.5), items={"dirt": 64, "stone_pickaxe": 1}, tod_seq=[18000],
+        )
+
+    def test_canopy_skips_hollow_grass_for_confirmed_shelter(self) -> None:
+        w = self._paired_canopy_world(hollow=((2, 0),))
+        ex, state = w.session()
+        with patch.object(w, "find_blocks", return_value=self._landing_scan((2, 64, 0), (-3, 64, 0))) as scan:
+            steps = self._drive_to_night_work(NightShelter(), ex, state)
+        scan.assert_called_once()
+        self.assertEqual([s["pos"] for s in steps if s.get("phase") == "shelter_relocate"], [[-2.5, 64.0, 0.5]])
+        landing = next(s for s in steps if s["op"] == "shelter_landing")
+        self.assertEqual((landing["pos"], landing["plan"]), ([-3, 64, 0], "dig3_fill1"))
+        self.assertEqual(next(s["pos"] for s in steps if s["op"] == "dig"), [-3, 63, 0])
+        self.assertEqual(w.blocks[(2, 63, 0)], "grass_block")
+        self.assertEqual(state.get_sealed_shelter()["cap"], [-3, 63, 0])
+
+    def test_canopy_limits_probes_when_no_shelter_is_confirmed(self) -> None:
+        # Only the fourth candidate can be sealed. Seeing more dry land must not restart the probe budget.
+        w = self._paired_canopy_world(hollow=((2, 0), (-3, 0), (0, -4)))
+        ex, state = w.session()
+        hits = self._landing_scan((2, 64, 0), (-3, 64, 0), (0, 64, -4), (0, 64, 5))
+        with patch.object(w, "find_blocks", return_value=hits) as scan, \
+                patch.object(w, "get_blocks_batch", wraps=w.get_blocks_batch) as reads, self.assertRaises(EnvBlocked) as failed:
+            drive(NightShelter(), ex, state)
+        scan.assert_called_once()
+        self.assertNotIn((0, 62, 5), {cell for call in reads.call_args_list for cell in call.args[0]})
+        self.assertEqual(failed.exception.missing_predicate, "safe_night_shelter_site")
+        self.assertEqual(ex.acts, [])
+        self.assertIsNone(state.get_sealed_shelter())
+
+    def test_canopy_incomplete_probe_is_not_proof_of_no_route(self) -> None:
+        for has_alternate in (False, True):
+            with self.subTest(has_alternate=has_alternate):
+                w = self._paired_canopy_world()
+                ex, state = w.session()
+                get_block = w.get_block
+
+                def partial(pos, **kwargs):
+                    return {} if tuple(pos) == (2, 62, 0) else get_block(pos, **kwargs)
+
+                sites = ((2, 64, 0), (-3, 64, 0)) if has_alternate else ((2, 64, 0),)
+                with patch.object(w, "find_blocks", return_value=self._landing_scan(*sites)), \
+                        patch.object(w, "get_block", side_effect=partial):
+                    if has_alternate:
+                        steps = self._drive_to_night_work(NightShelter(), ex, state)
+                        self.assertEqual([s["pos"] for s in steps if s.get("phase") == "shelter_relocate"],
+                                         [[-2.5, 64.0, 0.5]])
+                        self.assertTrue(state.is_in_sealed_shelter())
+                    else:
+                        with self.assertRaisesRegex(EnvBlocked, "观测不全"):
+                            drive(NightShelter(), ex, state)
+                        self.assertEqual(ex.acts, [])
+
+    def test_canopy_revalidates_landing_and_changes_direction_once(self) -> None:
+        for change in ("hollow", "no_floor", "wrong_cell", "deadline"):
+            with self.subTest(change=change):
+                w = self._paired_canopy_world()
+                ex, state = w.session()
+                move_to = w.move_to
+                now = 100.0
+
+                def move_and_change(*args, pos, **kwargs):
+                    nonlocal now
+                    if pos == [2.5, 64.0, 0.5]:
+                        self._hollow_column(w.blocks, 2, 0)
+                        if change == "wrong_cell":
+                            return {"pos": pos}  # reported success, still on the canopy
+                        if change == "no_floor":
+                            del w.blocks[(2, 63, 0)]
+                        if change == "deadline":
+                            now += 12.0
+                    return move_to(*args, pos=pos, **kwargs)
+
+                hits = self._landing_scan((2, 64, 0), (-3, 64, 0))
+                with patch.object(w, "find_blocks", return_value=hits) as scan, \
+                        patch.object(w, "move_to", side_effect=move_and_change) as moves:
+                    if change == "deadline":
+                        with patch("mcagent.skills.night_shelter.time") as clock, self.assertRaises(EnvBlocked):
+                            clock.monotonic.side_effect = lambda: now
+                            drive(NightShelter(), ex, state)
+                        self.assertEqual(ex.acts, ["move_to"])
+                        self.assertIsNone(state.get_sealed_shelter())
+                    else:
+                        steps = self._drive_to_night_work(NightShelter(), ex, state)
+                        self.assertEqual([call.kwargs["pos"] for call in moves.call_args_list],
+                                         [[2.5, 64.0, 0.5], [-2.5, 64.0, 0.5]])
+                        landings = [(s["pos"], s["plan"]) for s in steps if s["op"] == "shelter_landing"]
+                        self.assertEqual(landings, ([([2, 64, 0], None)] if change != "wrong_cell" else [])
+                                         + [([-3, 64, 0], "dig3_fill1")])
+                        self.assertEqual(next(s["pos"] for s in steps if s["op"] == "dig"), [-3, 63, 0])
+                        self.assertEqual(state.get_sealed_shelter()["cap"], [-3, 63, 0])
+                scan.assert_called_once()
+
+    def test_canopy_observation_hurt_or_dimension_change_hands_off_before_action(self) -> None:
+        for hazard in ("hurt", "dimension"):
+            for when in ("before_move", "after_move"):
+                with self.subTest(hazard=hazard, when=when):
+                    w = self._paired_canopy_world()
+                    ex, state = w.session()
+                    get_block = w.get_block
+
+                    def observe(pos, **kwargs):
+                        if tuple(pos) == (2, 62, 0) and bool(ex.acts) == (when == "after_move"):
+                            if hazard == "hurt":
+                                w.st["health"] = 5.7
+                            else:
+                                w.st["dimension"] = "the_nether"
+                        return get_block(pos, **kwargs)
+
+                    hits = self._landing_scan((2, 64, 0), (-3, 64, 0))
+                    with patch.object(w, "find_blocks", return_value=hits), \
+                            patch.object(w, "get_block", side_effect=observe), self.assertRaisesRegex(
+                                Replan, "受伤" if hazard == "hurt" else "会话状态已变",
+                            ):
+                        drive(NightShelter(), ex, state)
+                    self.assertEqual(ex.acts, ["move_to"] if when == "after_move" else [])
+                    self.assertIsNone(state.get_sealed_shelter())
+
+    def test_canopy_short_drop_does_not_step_onto_hollow_grass(self) -> None:
+        class ControlShelterWorld(_ShelterGridWorld, ScriptedWorld):
+            pass
+
+        blocks = _flat_terrain()
+        blocks[(0, 64, 0)] = "oak_leaves"
+        for dx, dz in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+            self._hollow_column(blocks, dx, dz)
+        w = ControlShelterWorld(blocks=blocks, pos=(0.5, 65, 0.5), tod_seq=[18000])
+        ex, state = w.session()
+        with patch.object(w, "find_blocks", return_value={"blocks": []}), self.assertRaises(EnvBlocked):
+            drive(NightShelter(), ex, state)
+        self.assertEqual(ex.acts, [])
+        self.assertIsNone(state.get_sealed_shelter())
+        w.assert_exhausted()
+
+    def test_canopy_skips_floor_that_disappears_during_site_probe(self) -> None:
+        w = self._paired_canopy_world()
+        ex, state = w.session()
+        get_block = w.get_block
+
+        def collapse_during_probe(pos, **kwargs):
+            if tuple(pos) == (2, 62, 0):
+                w.blocks.pop((2, 63, 0), None)
+            return get_block(pos, **kwargs)
+
+        hits = self._landing_scan((2, 64, 0), (-3, 64, 0))
+        with patch.object(w, "find_blocks", return_value=hits), \
+                patch.object(w, "get_block", side_effect=collapse_during_probe):
+            steps = self._drive_to_night_work(NightShelter(), ex, state)
+        self.assertEqual([s["pos"] for s in steps if s.get("phase") == "shelter_relocate"], [[-2.5, 64.0, 0.5]])
+        self.assertEqual(state.get_sealed_shelter()["cap"], [-3, 63, 0])
+
+    @staticmethod
     def _canopy_terrain() -> dict:
         blocks = {cell: name for cell, name in _flat_terrain().items() if cell[0] <= -3}
         blocks.update({
@@ -1110,6 +1277,11 @@ class NightShelterSkillTests(unittest.TestCase):
             (1, 65, 0): "birch_leaves",
             (-2, 64, 0): "oak_leaves",
         })
+        # Both remote route targets must have a shelter plan before the path budget is exercised.
+        for x, y, z, dx, dz in ((3, 68, 0, 0, 1), (0, 67, -3, 0, -1)):
+            blocks.update({(x, y - depth, z): "dirt" for depth in (2, 3, 4)})
+            blocks.update({(x + n * dx, y - 4 + n, z + n * dz): "dirt" for n in (1, 2, 3)})
+            blocks[(x + dx, y - 1, z + dz)] = "dirt"  # side face for the seal
         return blocks
 
     def test_canopy_first_route_stalls_then_rechecks_and_seals_on_alternate(self) -> None:
@@ -1131,7 +1303,11 @@ class NightShelterSkillTests(unittest.TestCase):
                         raise ApiError(code)
                     return original_move(*args, pos=pos, stop_on=stop_on, **kwargs)
 
-                with patch.object(w, "move_to", side_effect=stall_first):
+                targets = [(3, 68, 0), (4, 66, 0), (-3, 64, 0)]
+                if code != "stalled":
+                    targets.append((0, 67, -3))
+                with patch.object(w, "find_blocks", return_value=self._landing_scan(*targets)), \
+                        patch.object(w, "move_to", side_effect=stall_first):
                     steps = drive(NightShelter(poll_interval_s=0), ex, state)
 
                 relocations = [s for s in steps if s.get("phase") == "shelter_relocate"]
@@ -1164,7 +1340,8 @@ class NightShelterSkillTests(unittest.TestCase):
                         w.st["alive"] = False
                     return {"pos": list(pos), **({"interrupted_by": "hurt"} if outcome == "hurt" else {})}
 
-                with patch.object(w, "move_to", side_effect=move_report), \
+                with patch.object(w, "find_blocks", return_value=self._landing_scan((3, 68, 0))), \
+                        patch.object(w, "move_to", side_effect=move_report), \
                         patch("mcagent.skills.night_shelter.time.sleep"), self.assertRaises(Replan):
                     drive(NightShelter(poll_interval_s=0), ex, state)
                 self.assertEqual(ex.acts, ["move_to"])
@@ -1197,7 +1374,9 @@ class NightShelterSkillTests(unittest.TestCase):
                     world.st["pos"] = [-2.5, 64.0, 0.5]
                     return {"pos": world.st["pos"]}
 
-                with patch.object(w, "move_to", side_effect=stall_twice):
+                hits = self._landing_scan((3, 68, 0), (0, 67, -3), (-3, 64, 0))
+                with patch.object(w, "find_blocks", return_value=hits), \
+                        patch.object(w, "move_to", side_effect=stall_twice):
                     if clear:
                         w.queue("control", step_down, {"released": True})
                         steps = drive(NightShelter(poll_interval_s=0), ex, state)
