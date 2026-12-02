@@ -41,7 +41,7 @@ class PitWorld(RichGridWorld):
             self.assert_collect_requested = collect
             # Terracotta breaks by hand, but the game only drops it with a pickaxe.
             super().dig(pos, collect=False, stop_on=stop_on)
-            return {"dug": "red_terracotta", "gained": {}}
+            return {"dug": "red_terracotta", "gained": {}, "warning": "wrong tool: no drops"}
         return super().dig(pos, collect=collect, stop_on=stop_on)
 
 
@@ -54,7 +54,7 @@ class IdleUnstickTests(unittest.TestCase):
         self.t = 0.0
         self.registry = {cls.name: cls for cls in (GatherWood, ScoutIsland)}
 
-    def test_campaign_thaws_only_oldest_and_limits_same_foot_to_three_per_five_minutes(self):
+    def test_campaign_keeps_suspensions_until_landing_and_limits_pending_dispatches(self):
         _, state = RichGridWorld().session()
         planner = CampaignPlanner(registry=self.registry, ledger=(), clock=lambda: self.t)
         rules = planner.rules
@@ -70,11 +70,9 @@ class IdleUnstickTests(unittest.TestCase):
             decision = planner.select(state, [])
             self.assertEqual(decision.skill.name, scout.name)
             self.assertTrue(decision.environment_recovery)
-            released, retained = (wood, scout) if attempt % 2 == 0 else (scout, wood)
-            self.assertIn(released.goal, decision.reason)
-            self.assertIsNone(rules.environment_block(released.goal))
-            self.assertIsNotNone(rules.environment_block(retained.goal))
-            rules.record_environment_block(released, blocked_scout() if released is scout else blocked_wood(), state)
+            self.assertIn(wood.goal, decision.reason)
+            self.assertIsNotNone(rules.environment_block(wood.goal))
+            self.assertIsNotNone(rules.environment_block(scout.goal))
             self.t += 1
             self.assertIsNone(planner.select(state, []).skill)
             self.t += 45
@@ -98,11 +96,11 @@ class IdleUnstickTests(unittest.TestCase):
         self.t = 45
         self.assertEqual(planner.choose(state).skill.name, scout.name)
 
-    def test_non_movement_wake_prevents_forced_release(self):
+    def test_non_movement_wakes_do_not_trigger_recovery(self):
         _, state = RichGridWorld().session()
         planner = RulePlanner(self.registry, ledger=(), clock=lambda: self.t)
         scout, wood = ScoutIsland(), GatherWood(count=3)
-        planner.record_environment_block(scout, blocked_scout(), state)
+        planner.record_environment_block(scout, blocked_scout("night"), state)
         planner.record_environment_block(wood, blocked_wood("night"), state)
         self.assertIsNone(planner.choose(state).skill)
         self.t = 120
@@ -139,13 +137,13 @@ class IdleUnstickTests(unittest.TestCase):
         world = PitWorld(extra={(2, 102, 0): "terracotta", (2, 103, 0): "terracotta", (2, 104, 0): "dirt"})
         ex, state = world.session()
         steps = drive(ScoutIsland(), ex, state)
-        self.assertEqual([s["op"] for s in steps], ["dig", "move_to", "dig", "move_to"])
-        self.assertEqual(state.pos, [2.5, 104.0, 0.5])
-        self.assertTrue(world.assert_collect_requested)
+        self.assertEqual([s["op"] for s in steps], ["dig", "move_to"])
+        self.assertEqual(state.pos, [1.5, 103.0, 0.5])
+        self.assertFalse(world.assert_collect_requested)
         self.assertEqual(state.count("red_terracotta"), 0)
         self.assertEqual(world.blocks[1, 102, 0], "red_terracotta")
         self.assertEqual(world.blocks[2, 103, 0], "terracotta")
-        self.assertEqual(state.count("dirt"), 1)
+        self.assertEqual(world.blocks[2, 104, 0], "dirt")
 
     def test_excavation_skips_lava_and_spawn_support_and_does_not_walk_into_void(self):
         world = PitWorld(extra={(2, 103, 0): "lava", (-1, 101, 0): "air", (-1, 102, 0): "air",

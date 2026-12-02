@@ -13,6 +13,7 @@ from .field import scan_blocks
 from .items import AIR, PASSABLE_COVER, bare
 from .observations import observe_block
 from .registry import register
+from .scout_recovery import scout_trapped
 from .sightline import block_cell, eye_to_block_dist, feet_pos
 from .voxel_cache import has_batch_get_blocks, voxel_cache_for
 from .world_memo import SPIRAL_RING_RADII, STRUCTURE_FINGERPRINTS, entity_landmark_tags, memo_for, structure_tags_for
@@ -227,6 +228,9 @@ def _pick_ray_waypoint(
             if memo.is_near_void_edge((wx, wz), dimension=dim):
                 continue
             for dy in (0, 1, -1, 2, -2):
+                if scout_trapped(state, (wx, base_y + dy, wz)):
+                    card_hit("C-378", "射线探路避开已确认困点")
+                    continue
                 if _is_nether_safe_waypoint(ex, cache, wx, base_y + dy, wz, dim):
                     return [wx + 0.5, float(base_y + dy), wz + 0.5]
     return None
@@ -308,6 +312,9 @@ def _pick_sector_waypoint(
         if memo.is_near_void_edge((wx, wz), dimension=dim):
             continue
         for dy in dy_list:
+            if scout_trapped(state, (wx, base_y + dy, wz)):
+                card_hit("C-378", "扇区体检避开已确认困点")
+                continue
             if _is_nether_safe_waypoint(ex, cache, wx, base_y + dy, wz, dim, allow_fallback=allow_fb):
                 return [wx + 0.5, float(base_y + dy), wz + 0.5]
         if has_origin_floor and not (high_rtt and dim == "overworld" and base_y < 58):

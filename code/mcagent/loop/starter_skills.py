@@ -54,7 +54,7 @@ from ..skills.recipes import (
     is_empty_craft_receipt, recheck_empty_craft,
 )
 from ..skills.registry import register
-from ..skills.scout_recovery import scout_local_exit
+from ..skills.scout_recovery import scout_local_exit, scout_trapped
 from ..skills.shelter_work import MINING_DROPS, mine_in_shelter, require_shelter_worksite, shelter_crafting_table
 from ..skills.sightline import (
     API_DIG_EYE_REACH, DIG_EYE_REACH, STATION_EYE_REACH,
@@ -1197,17 +1197,16 @@ class ScoutIsland(Skill):
     cooldown_s = 12.0
     verified = "live"
 
-    _idle_recovery: Optional[tuple[set[int], set[int], Optional[EnvBlocked]]] = None
+    _idle_recovery: Optional[tuple[tuple[str, int, int], tuple[int, int, int], Callable[[], None], Optional[EnvBlocked]]] = None
 
-    def enable_idle_recovery(self, avoid: set[int], attempted: set[int], released: Optional[EnvBlocked]) -> None:
+    def enable_idle_recovery(self, state: "State", cell: tuple[int, int, int],
+                             on_escape: Callable[[], None], blocked: Optional[EnvBlocked]) -> None:
         # Internal dispatch mode, not a model-selectable argument.
-        self._idle_recovery = avoid, attempted, released
+        self._idle_recovery = state.world_scope(), cell, on_escape, blocked
 
     def _local_exit(self, ex: "Executor", state: "State", st: dict, cur: list[float]) -> Generator[dict, None, bool]:
         dim, memo = _dim_of(st), memo_for(state)
         if state.is_in_sealed_shelter() or (self._idle_recovery is None and bare(dim) != "overworld"):
-            return False
-        if self._idle_recovery is None and best_pickaxe(state):
             return False
         spawn = memo.get_spawn(dimension=dim)
 
@@ -1216,20 +1215,23 @@ class ScoutIsland(Skill):
             return (_is_protected(pos, state=state)
                     or (spawn is not None and (x, z) == (spawn[0], spawn[2]) and y < spawn[1]))
 
-        avoid, attempted = self._idle_recovery[:2] if self._idle_recovery is not None else (set(), None)
-        if attempted is not None:
-            avoid = avoid | memo.scout_stalled_headings(cur, dimension=dim)
-        return (yield from scout_local_exit(ex, state, protected=protected, avoid=avoid, attempted=attempted))
+        return (yield from scout_local_exit(
+            ex, state, protected=protected, avoid=memo.scout_stalled_headings(cur, dimension=dim),
+            may_walk=self._idle_recovery is not None,
+        ))
 
     def run(self, ex: "Executor", state: "State") -> Iterator[dict]:
         st, cur = _refresh_stance(ex, state)
         surfaced = False
         if self._idle_recovery is not None:
-            if (yield from self._local_exit(ex, state, st, cur)):
+            scope, cell, on_escape, blocked = self._idle_recovery
+            if state.world_scope() == scope and block_cell(cur) == cell and (yield from self._local_exit(ex, state, st, cur)):
+                on_escape()
                 return
-            if (released := self._idle_recovery[2]) is not None:
-                raise released  # The newly sampled route still cannot wake ordinary scout.
-            raise Replan("同格脱困未找到新落脚点，保留原探图挂起")
+            raise blocked or EnvBlocked(
+                "同格脱困未确认新落脚点，保留探图挂起", missing_predicate="safe_scout_route",
+                searched_volume="已观察的相邻踏步与落脚面", wake_on="cell_or_inventory_changed",
+            )
         dim, memo, r = _dim_of(st), memo_for(state), int(self.args["radius"])
         overworld = dim.removeprefix("minecraft:") == "overworld"
         if overworld and is_underground_in_mine(ex, state):
@@ -1309,6 +1311,10 @@ class ScoutIsland(Skill):
 
         def anchor_cooling(dest) -> bool:
             nonlocal skipped_cooled_anchor
+            if scout_trapped(state, block_cell(dest)):
+                card_hit("C-378", "ScoutIsland 略过已确认的困点落脚格")
+                skipped_cooled_anchor = True
+                return True
             if anchor_cache and anchor_cache.is_unreachable(self.name, _scout_anchor_cluster(dest), dimension=dim):
                 skipped_cooled_anchor = True
                 return True
@@ -2055,7 +2061,8 @@ class ScoutIsland(Skill):
             nonlocal st, cur, repeated_landing
 
             def excluded(pos) -> bool:
-                return _is_protected(pos) or (bool(cooled) and _scout_heading(origin, pos) in cooled)
+                return (_is_protected(pos) or scout_trapped(state, block_cell(pos))
+                        or (bool(cooled) and _scout_heading(origin, pos) in cooled))
 
             def observe(step: dict) -> None:
                 nonlocal saw_early_stall, cooled

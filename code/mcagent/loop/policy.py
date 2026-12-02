@@ -43,6 +43,7 @@ from ..skills.night_shelter import (
 )
 from ..skills.pick_budget import IRON_PICK_INGOTS, iron_pick_count, iron_pick_restock
 from ..skills.recipes import RECIPES
+from ..skills.scout_recovery import SCOUT_EXIT_LIMIT, scout_trapped
 from ..skills.shelter_work import (
     NIGHT_FALLBACK_COBBLE_CAP,
     night_pickaxe_target, shelter_mining_allowed, shelter_mining_safety_pause, shelter_mining_suspended,
@@ -50,6 +51,7 @@ from ..skills.shelter_work import (
 )
 from ..skills.sightline import STATION_EYE_REACH, eye_to_block_dist
 from ..skills.survival_camp import _can_sleep_now
+from ..skills.survey import SurveyIsland
 from ..skills.survival_farm import wheat_seed_search_ready
 from ..skills.survival_food import (
     COOK_ONLY_COOLDOWN_KEY,
@@ -134,7 +136,6 @@ _ENV_BLOCK_TTL_S = 120.0
 _IDLE_UNSTICK_WAKES = frozenset({"chunk_moved", "cell_or_inventory_changed", "pit_exit_or_inventory_changed"})
 _IDLE_UNSTICK_AFTER_S = 45.0
 _IDLE_UNSTICK_WINDOW_S = 300.0
-_IDLE_UNSTICK_LIMIT = 3
 _ENV_BLOCK_MAX_CELLS = 16
 _OBSERVATION_COOLDOWN_S = 600.0
 _SMALL_GOAL_ENV_FAIL_LIMIT = 2
@@ -899,7 +900,7 @@ class RulePlanner:
         self._max_env_recovery_per_cell: int = 4
         self._clock: Callable[[], float] = clock
         self._idle_unstick_since: Optional[tuple[tuple[str, int, int, int], float]] = None
-        self._idle_unstick_attempts: dict[tuple[str, int, int, int], deque[tuple[float, set[int]]]] = {}
+        self._idle_unstick_attempts: dict[tuple[str, int, int, int], deque[float]] = {}
         self.hub_cooldown_s: float = max(0.0, float(hub_cooldown_s))
         self.hub_wake_dist: float = max(1.0, float(hub_wake_dist))
         self.hub_max_restarts: int = max(0, int(hub_max_restarts))
@@ -2687,7 +2688,12 @@ class RulePlanner:
     ) -> Optional[PlanDecision]:
         active = [(key, block, error) for key, block in self._environment_blocks.items()
                   if (error := block.error) is not None]
-        if not active or any(error.wake_on not in _IDLE_UNSTICK_WAKES for _, _, error in active):
+        movable = [entry for entry in active if entry[2].wake_on in _IDLE_UNSTICK_WAKES]
+        if not active or (len(movable) != len(active) and not any(
+            (key == ScoutIsland.goal and error.wake_on in _IDLE_UNSTICK_WAKES)
+            or (key.startswith(SurveyIsland.goal.partition("{")[0]) and error.wake_on == "survey_spiral_ready")
+            for key, _, error in active
+        )):
             return None
         st = state.snapshot()
         pos = st.get("pos")
@@ -2695,40 +2701,51 @@ class RulePlanner:
                 or not all(isinstance(n, (int, float)) and math.isfinite(n) for n in pos)
                 or not st.get("on_ground") or st.get("ready") is False or st.get("alive") is False
                 or any(st.get(flag) for flag in ("in_water", "submerged", "in_lava", "on_fire", "in_vehicle"))
-                or state.in_safe_mode or state.safety_intent or state.active_escape_intent):
+                or state.in_safe_mode or state.is_in_sealed_shelter()
+                or state.safety_intent or state.active_escape_intent):
             return None
-        cell = (state.world_scope()[0], *map(math.floor, pos))
+        foot = tuple(map(math.floor, pos))
+        if scout_trapped(state, foot):
+            return None
+        cell = (state.world_scope()[0], *foot)
         now = self._clock()
         since = previous[1] if previous is not None and previous[0] == cell else now
         self._idle_unstick_since = cell, since
         if now - since < _IDLE_UNSTICK_AFTER_S:
             return None
         for key, history in list(self._idle_unstick_attempts.items()):
-            while history and now - history[0][0] >= _IDLE_UNSTICK_WINDOW_S:
+            while history and now - history[0] >= _IDLE_UNSTICK_WINDOW_S:
                 history.popleft()
             if not history:
                 del self._idle_unstick_attempts[key]
         history = self._idle_unstick_attempts.get(cell)
-        if history is not None and len(history) >= _IDLE_UNSTICK_LIMIT:
+        if history is not None and len(history) >= SCOUT_EXIT_LIMIT:
             return None
         # This dispatch has its own local route; the regular scout suspension still applies.
         scout, _, _ = self._diagnose_skill("scout_island", {"radius": 12}, state, ignore_environment=True)
         if not isinstance(scout, ScoutIsland):
             return None
-        key, block, error = min(active, key=lambda entry: entry[1].active_since())
-        block.release_active()
-        if block.pending is None and not block.blocked_cells:
-            del self._environment_blocks[key]
+        scout_key = scout.cooldown_key(state)
+        scout_block = next((entry for entry in movable if entry[0] == scout_key), None)
+        oldest = min(movable, key=lambda entry: entry[1].active_since(), default=None)
+        releasable = tuple(entry for entry in (oldest, scout_block) if entry is not None)
+
+        def on_escape() -> None:
+            for key, block, error in releasable:
+                if self._environment_blocks.get(key) is block and block.error is error:
+                    block.release_active()
+                    if block.pending is None and not block.blocked_cells:
+                        del self._environment_blocks[key]
+                    card_hit("C-378", f"确认新脚格落地，解除 {key} 环境挂起")
+
         if history is None:
             history = self._idle_unstick_attempts[cell] = deque()
-        avoid = set().union(*(headings for _, headings in history))
-        attempted: set[int] = set()
-        history.append((now, attempted))
-        scout.enable_idle_recovery(avoid, attempted, error if key == scout.cooldown_key(state) else None)
+        history.append(now)
+        scout.enable_idle_recovery(state, foot, on_escape, scout_block[2] if scout_block else None)
         self._idle_unstick_since = None
-        reason = (f"同脚格空闲 {now - since:.0f}s，解除 {key} 环境挂起"
-                  f"（{error.missing_predicate}/{error.wake_on}），重派 scout_island 脱困模式"
-                  f"（5 分钟内第 {len(history)}/{_IDLE_UNSTICK_LIMIT} 次）")
+        reason = (f"同脚格空闲 {now - since:.0f}s，派 scout_island 物理脱困"
+                  f"（5 分钟内第 {len(history)}/{SCOUT_EXIT_LIMIT} 次；"
+                  f"确认离开后才解除 {oldest[0] if oldest else '本站位'} 挂起）")
         card_hit("C-376", reason)
         return PlanDecision(scout, "rule", reason, environment_recovery=True)
 
