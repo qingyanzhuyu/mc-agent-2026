@@ -17,7 +17,7 @@ from mcagent.runtime import EnvBlocked, Replan
 from mcagent.skills import REGISTRY
 from mcagent.skills import base as skill_base
 from mcagent.skills.furnace_lease import lease_book_for
-from mcagent.skills.iron import SmeltIron, _OreExclusions, _UnsafeOreBatch, reset_iron_memo
+from mcagent.skills.iron import SmeltIron, _OreExclusions, _UnsafeOreBatch, _cool_iron_route, reset_iron_memo
 from mcagent.skills.iron_gear import CraftIronGear
 from mcagent.skills.iron_lava import FillLavaBucket
 from mcagent.skills.mine_return import MINE_TRAILS, record_mine_trail
@@ -668,6 +668,53 @@ class SmeltIronTests(unittest.TestCase):
         self.assertEqual(next(step["pos"] for step in steps if step["op"] == "dig"), [1, 64, 0])
         self.assertEqual(world.blocks[tuple(deep_ore)], "iron_ore")
         self.assertEqual(state.count("iron_ingot"), 1)
+
+    def test_far_cave_ore_on_wide_scan_yields_to_local_prospecting(self):
+        cave, cut, local = (35, 55, 0), (1, 65, 0), (2, 65, 0)
+        world = ProspectingWorld(
+            blocks={cave: "iron_ore", cut: "stone", local: "iron_ore", (0, 65, 0): "stone",
+                    (1, 64, 0): "stone", (2, 64, 0): "stone", (2, 66, 0): "stone"},
+            exposed_after={local: cut},
+        )
+        world.st["pos"][1] = 66.0
+        ex, state = world.session()
+        skill = SmeltIron(count=1)
+        self.assertEqual(skill._ore_candidates(ex, state, radius=64), [])
+
+        steps = drive(skill._collect(ex, state), ex)
+        self.assertEqual([s["route_target"] for s in steps if s["op"] == "move_to"], [[1.5, 65.0, 0.5]])
+        self.assertEqual([tuple(s["pos"]) for s in steps if s["op"] == "dig"], [cut, local])
+        self.assertEqual(state.count("raw_iron"), 1)
+
+    def test_surface_scan_keeps_shallow_outcrops_and_near_lower_ore(self):
+        shallow, near, far = (45, 62, 0), (12, 55, 0), (16, 55, 0)
+        world = IronWorld(blocks=dict.fromkeys((shallow, near, far), "iron_ore"))
+        world.st["pos"][1] = 66.0
+        ex, state = world.session()
+
+        candidates = SmeltIron()._ore_candidates(ex, state, radius=64)
+        self.assertCountEqual(candidates, [list(shallow), list(near)])
+
+    def test_far_cave_ore_requires_connected_shaft_and_both_entry_cooldowns_clear(self):
+        cave, off_route = (35, 55, 0), (35, 55, 16)
+        world = IronWorld(blocks=dict.fromkeys((cave, off_route), "iron_ore"))
+        world.st["pos"][1] = 66.0
+        ex, state = world.session()
+        skill = SmeltIron()
+        trail = [(x, 66 - (x + 1) // 2, 0) for x in range(23)]
+        entry = trail[0]
+        shaft_floor = (0, 65, 0)
+        memo_for(state).set_mine_shaft(shaft_floor, lowest_pos=trail[-1])
+        self.assertEqual(skill._ore_candidates(ex, state, radius=64), [])
+
+        record_mine_trail(state, trail, scope=state.world_scope(), dry_descent=True, surface_entry=True)
+        self.assertEqual(skill._ore_candidates(ex, state, radius=64), [list(cave)])
+        with patch("mcagent.skills.mine_return.monotonic", return_value=100.0):
+            MINE_TRAILS[state].cooldowns[entry] = 101.0
+            self.assertEqual(skill._ore_candidates(ex, state, radius=64), [])
+            del MINE_TRAILS[state].cooldowns[entry]
+        _cool_iron_route(state, shaft_floor, "overworld")
+        self.assertEqual(skill._ore_candidates(ex, state, radius=64), [])
 
     def test_exhausted_direct_routes_switch_to_local_stair_scan(self):
         # Distinct cave bands within the surface cap can still exhaust the direct route budget.

@@ -35,6 +35,7 @@ from .mine_return import (
     has_open_mine_ceiling, iron_reentry_stance_safe, is_in_known_mine, record_mine_trail,
     recorded_mine_waypoints, resume_iron_mine_trail,
 )
+from .mine_return import _entry_cooling as shaft_entry_cooling
 from .mine_shaft import (
     branch_mine_level, column_has_water, column_touches_natural_cave, navigate_to_shaft, plug_or_detour_water,
     shaft_waypoints,
@@ -129,6 +130,8 @@ _UNSEALED_BLOCKS = AIR | MINE_FLUIDS
 ORE_VEIN_RADIUS = 3.5  # 与慢路由失败的矿簇判据一致。
 _SURFACE_Y = 58
 _SURFACE_ORE_DY = 14
+_SURFACE_CAVE_DROP = 4
+_SURFACE_CAVE_RADIUS = 16
 _UNDERGROUND_ORE_DY = 20
 _SHAFT_WAYPOINT_RADIUS = 16
 _ORE_FACES = ((0, 1, 0), (0, -1, 0), (1, 0, 0), (-1, 0, 0), (0, 0, 1), (0, 0, -1))
@@ -1596,20 +1599,39 @@ class SmeltIron(Skill):
             and (hp_val <= 12.0 or (hp_val < 16.0 and inventory_food_restore(state) < 4))
         )
         nearby_shaft = None
+        shaft_entries: tuple[Sequence[int], ...] = ()
 
         def eligible(pos: Sequence[int]) -> bool:
-            nonlocal nearby_shaft
+            nonlocal nearby_shaft, shaft_entries
             dy = abs(pos[1] - cur[1])
             if dy > _UNDERGROUND_ORE_DY or (max_dy is not None and dy > max_dy):
                 return False
             if tuple(pos) in excluded.points or under_feet(cur, pos):
                 return False
-            if cur[1] >= _SURFACE_Y and dy > _SURFACE_ORE_DY:
-                if nearby_shaft is None:
-                    nearby_shaft = _nearby_shaft_waypoints(state, memo.get_mine_shaft(dimension=dim), cur)
-                center = (pos[0] + 0.5, pos[1], pos[2] + 0.5)
-                if not any(math.dist(center, wp) <= _SHAFT_WAYPOINT_RADIUS for wp in nearby_shaft):
-                    return False
+            if not in_reach_only and cur[1] >= _SURFACE_Y:
+                # An exposed face in a remote cave is not evidence of a path from the surface.
+                far_descent = (
+                    cur[1] - pos[1] > _SURFACE_CAVE_DROP
+                    and math.dist(cur, block_center(pos)) > _SURFACE_CAVE_RADIUS
+                )
+                if far_descent or dy > _SURFACE_ORE_DY:
+                    if nearby_shaft is None:
+                        shaft = memo.get_mine_shaft(dimension=dim)
+                        nearby_shaft = _nearby_shaft_waypoints(state, shaft, cur)
+                        if shaft is not None and nearby_shaft:
+                            # A stored floor marker can be one cell below the observed trail entry.
+                            shaft_entries = (shaft["entry"], block_cell(nearby_shaft[0]))
+                    center = (pos[0] + 0.5, pos[1], pos[2] + 0.5)
+                    if not any(math.dist(center, wp) <= _SHAFT_WAYPOINT_RADIUS for wp in nearby_shaft):
+                        if far_descent and dy <= _SURFACE_ORE_DY:
+                            card_hit("C-428", "地表跳过没有已知矿井进路的远处下方铁矿")
+                        return False
+                    if far_descent and any(
+                        shaft_entry_cooling(state, entry) or _iron_route_cooling(state, entry, dim)
+                        for entry in shaft_entries
+                    ):
+                        card_hit("C-428", "矿井入口冷却中，跳过远处下方铁矿")
+                        return False
             if vc.is_unreachable("smelt_iron", pos, dimension=dim, stance_cell=cur_cell):
                 return False
             if (not in_reach_only and _iron_route_cooling(state, pos, dim)
