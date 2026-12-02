@@ -1259,6 +1259,29 @@ def _path_enters_water(
     return False
 
 
+def _adjacent_dry_retreat(
+    ex: "Executor", pos: tuple[float, float, float], ux: float, uz: float, cache: Any, dim: str,
+) -> Optional[Cell]:
+    """Look for a dry sidestep or retreat without crossing a water gap."""
+    fx, fy, fz = block_cell(pos)
+    headings = sorted(_CARDINALS, key=lambda d: -(d[0] * ux + d[1] * uz))
+    cells = [(fx + dx, fy, fz + dz) for dx, dz in headings if dx * ux + dz * uz >= -1e-6]
+    return next(_standable_shores(ex, cache, dim, cells), None)
+
+
+def _guard_without_retreat(
+    ex: "Executor", state: "State", shield_yaw: float,
+) -> Generator[dict, None, None]:
+    shield_up = False
+    try:
+        shield_up = _set_shield(ex, state, True)
+        if shield_up:
+            yield from _control_step(ex, sneak=True, yaw=shield_yaw, ms=450)
+    finally:
+        if shield_up:
+            _set_shield(ex, state, False)
+
+
 def _find_safe_dry_shore_away(
     ex: "Executor",
     st: dict,
@@ -3431,6 +3454,7 @@ def _flee_hostile(ex: "Executor", state: "State") -> Generator[dict, None, bool]
             away_yaw = math.atan2(-ux, -uz)
 
     flee_stride = 18.0 if (is_ranged and not has_shield) else (16.0 if is_creeper else 12.0)
+    local_retreat = None
     if not (st_cur.get("in_water") or st_cur.get("submerged")):
         # 干地逃离若远端落点伸入河道，收缩落点到入水前的干地岸段，防止 move_to 把角色带下水
         stride_probes = (6, 8, 10, 12, int(flee_stride))
@@ -3443,19 +3467,34 @@ def _flee_hostile(ex: "Executor", state: "State") -> Generator[dict, None, bool]
                 ):
                     flee_stride = cand_stride
                     break
+            else:
+                card_hit("C-370", "远撤与全部缩步均入水，改走相邻干格或原地防守")
+                local_retreat = _adjacent_dry_retreat(ex, (px, py, pz), ux, uz, cache, dim)
+                if local_retreat is None:
+                    if has_shield:
+                        yield from _guard_without_retreat(ex, state, shield_yaw)
+                    return False
     # 脱险寻路超时上限压紧至 2.2s（原 5.0s）：一旦地形/矿洞墙体导致 pathfinder 原地重算卡滞，
     # 最多 2.2s 即中止并转入实时换向疾跑跳，严禁原地站桩 5s 连吃 3~4 箭/刀致死。
     before_mt = (px, py, pz)
-    move_error = yield from _move_to_error(
-        ex, [round(px + ux * flee_stride, 2), py, round(pz + uz * flee_stride, 2)], rng=2, timeout=2.2,
-    )
+    if local_retreat is None:
+        move_error = yield from _move_to_error(
+            ex, [round(px + ux * flee_stride, 2), py, round(pz + uz * flee_stride, 2)], rng=2, timeout=2.2,
+        )
+    else:
+        x, y, z = local_retreat
+        move_error = yield from _move_to_error(ex, [x + 0.5, float(y), z + 0.5], rng=0, timeout=2.2)
     st_after = _refresh_status(ex, state)
     if st_after.get("alive") is False:
         return False
-    # A successful pathfinder reply does not prove movement. Reuse the same
-    # guarded breach/pivot fallback as a timeout if a distant retreat stalled.
-    moved = not move_error and retreat_progress_ok(st_after)
-    if not moved:
+    if local_retreat is not None:
+        landed = _valid_vec3(st_after.get("pos"))
+        if (move_error or landed is None or block_cell(landed) != local_retreat
+                or st_after.get("on_ground") is not True or st_after.get("in_water") or st_after.get("submerged")):
+            return False
+    # Only a long retreat may fall back to sprinting; that would overrun a small platform.
+    long_retreat_moved = local_retreat is None and not move_error and retreat_progress_ok(st_after)
+    if local_retreat is None and not long_retreat_moved:
         st_retry = st_after
         rpos = st_retry.get("pos")
         if isinstance(rpos, (list, tuple)) and len(rpos) >= 3:
@@ -3603,7 +3642,7 @@ def _flee_hostile(ex: "Executor", state: "State") -> Generator[dict, None, bool]
     if st_after.get("alive") is False:
         return False
     after_hostile = st_after.get("nearest_hostile") or {}
-    if moved and isinstance(after_hostile, dict) and after_hostile:
+    if long_retreat_moved and isinstance(after_hostile, dict) and after_hostile:
         after_d = after_hostile.get("dist")
         after_pos_now = st_after.get("pos")
         after_hpos = after_hostile.get("pos")

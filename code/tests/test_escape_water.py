@@ -7,12 +7,13 @@
 from __future__ import annotations
 
 import math
+import time
 import unittest
 from typing import Any, Callable, Optional
 
 from mcagent.client import ApiError
 from mcagent.runtime import Replan
-from mcagent.skills.escape import escape_hazard_step, escape_water_to_shore
+from mcagent.skills.escape import _flee_hostile, escape_hazard_step, escape_water_to_shore
 from mcagent.skills.testing import CountingExecutor, GridWorld, drive
 from mcagent.skills.voxel_cache import reset_all_voxel_caches
 from mcagent.skills.world_memo import memo_for
@@ -184,6 +185,54 @@ class TestEscapeWater(unittest.TestCase):
 
     def tearDown(self) -> None:
         reset_all_voxel_caches()
+
+    def test_trident_flee_turns_to_a_dry_neighbor_on_three_by_three_platform(self) -> None:
+        blocks = {
+            (x, y, z): "stone" if abs(x) <= 1 and abs(z) <= 1 else "water"
+            for x in range(-20, 21) for z in range(-20, 21) for y in (62, 63)
+        }
+        hostile = {"id": 1, "name": "drowned", "pos": [-3.5, 63, 0.5], "dist": 5.1}
+        world = EscapeWorld(pos=(1.5, 64, 0.5), blocks=blocks, nearest_hostile=hostile)
+        ex, state = world.session()
+        state.last_hurt_at = time.monotonic()
+        state.last_hurt_info = {"source": "trident", "source_entity": hostile}
+
+        def observe_retreat(dest):
+            x, y, z = map(math.floor, dest)
+            self.assertEqual(blocks.get((x, y - 1, z)), "stone", f"wet flee target: {dest}")
+            self.assertEqual(x, 1)  # From the east edge, retreat sideways, not west towards the drowned.
+            self.assertEqual(abs(z), 1)
+            world.st["nearest_hostile"] = None
+
+        world.on_move = observe_retreat
+        ok, _ = _drive_result(_flee_hostile(ex, state), ex)
+
+        self.assertTrue(ok)
+        self.assertEqual(len(world.move_requests), 1)
+        self.assertLess(world.move_requests[0]["rng"], 1)
+
+    def test_flee_guards_in_place_when_dry_ground_is_across_water(self) -> None:
+        blocks = {
+            (x, y, z): "water"
+            for x in range(-20, 21) for z in range(-20, 21) for y in (62, 63)
+        }
+        blocks.update({(0, 63, 0): "stone", (2, 63, 0): "stone"})
+        hostile = {"id": 1, "name": "drowned", "pos": [-3.5, 63, 0.5], "dist": 4.1}
+        world = EscapeWorld(blocks=blocks, nearest_hostile=hostile)
+        world.st["offhand"] = {"name": "shield", "count": 1}
+
+        def observe_guard(req):
+            self.assertTrue(world.st["blocking"])
+            self.assertFalse(any(req.get(key) for key in ("forward", "back", "left", "right", "jump")))
+
+        world.on_control = observe_guard
+        ex, state = world.session()
+        ok, _ = _drive_result(_flee_hostile(ex, state), ex)
+
+        self.assertFalse(ok)
+        self.assertEqual(world.move_requests, [])
+        self.assertEqual(len(world.control_requests), 1)
+        self.assertFalse(world.st["blocking"])
 
     def test_already_dry_returns_true_with_zero_actions(self) -> None:
         world = EscapeWorld(blocks={(0, 63, 0): "stone"})
