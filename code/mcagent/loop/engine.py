@@ -235,6 +235,8 @@ class MainLoop:
         self.state = state
         self.executor = executor
         self.planner = planner
+        if isinstance(planner, CampaignPlanner):
+            planner.rules.station_client = client
         self.config = config or LoopConfig(mode=planner.mode)
         self.observer = observer
         if observer is not None and isinstance(executor, Executor):

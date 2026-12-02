@@ -100,6 +100,7 @@ from .goals import (
 from .objective_opportunities import chain_opportunity_reason
 from .opportunity import OBSERVATION_WAKES, OpportunityWait
 from .reserve import ReservationBook, bind_reservation_book
+from .side_iron import furnace_worksite
 from .subgoals import item_available, tool_ready
 from .starter_skills import (
     CRAFT_TABLE_WORKSITE,
@@ -970,10 +971,12 @@ class RulePlanner:
         clock: Callable[[], float] = time.monotonic,
         gate_campaign_tiers: bool = False,
         read_block: BlockReader | None = None,
+        station_client=None,
     ):
         self.registry = REGISTRY if registry is None else registry
         self.min_verified = min_verified
         self.reservations = reservations
+        self.station_client = station_client
         self.ledger: tuple[GoalSpec, ...] = tuple(ledger)
         self.ledger_map: dict[str, GoalSpec] = {g.id: g for g in self.ledger}
         default_stages = OFFICIAL_CAMPAIGN_STAGES if min_verified == "live" else DEFAULT_CAMPAIGN_STAGES
@@ -1809,6 +1812,32 @@ class RulePlanner:
             inst.work_ready = self._shelter_work_ready
         return inst, "", None
 
+    def _diagnose_supply(
+        self, goal: GoalSpec, requirement: str, name: str, args: dict, state: State,
+    ) -> tuple[Optional[Skill], str, Optional[float], str]:
+        inst, reason, remaining = self._diagnose_skill(name, args, state)
+        if inst is None:
+            return None, reason, remaining, goal.id
+        if name == "smelt_iron" and not inst.args.get("collect_only") and not has_ready_iron_lease(state):
+            prep = self.ledger_map.get("prep_furnace")
+            can_prepare = (
+                prep is not None and prep.stage in self.include_stages
+                and prep.id not in self._abandoned_goals and prep.id not in self._hub_suspensions
+                and not is_goal_stopped_out(prep, self.ep_goal_fails, self.ep_goal_elapsed)
+            )
+            furnace_ready, can_craft_locally = furnace_worksite(state, self.station_client, check_table=can_prepare)
+            if not furnace_ready:
+                if prep is not None and can_craft_locally:
+                    craft, reason, remaining = self._diagnose_skill(prep.skill, prep.args_dict, state)
+                    if craft is not None:
+                        card_hit("C-191", f"{goal.id} 补铁前先在近场合炉")
+                        return craft, f"为目标 {goal.id} 补铁前先推进 {prep.id}", None, prep.id
+                    card_hit("C-191", f"{goal.id} 的就地合炉当前受阻，推迟补铁")
+                    return None, reason, remaining, prep.id
+                card_hit("C-191", f"{goal.id} 无可交互铁炉或就地合炉方案，推迟补铁")
+                return None, "补铁前未确认可用熔炉，且无法就地合炉", None, goal.id
+        return inst, f"为目标 {goal.id} 补齐前置材料（{requirement}）", None, goal.id
+
     def _recover_blocked_skill_prereq(
         self,
         skill_name: str,
@@ -1862,10 +1891,10 @@ class RulePlanner:
                     return rec_inst, rec_why
             if not ready or parent.gather_when_blocked:
                 for req_expr, fb_skill, fb_args in _supplies(parent, state, completed_advs=self.completed_advancements):
-                    cand, _, _ = self._diagnose_skill(fb_skill, fb_args, state)
+                    cand, why, _, owner = self._diagnose_supply(parent, req_expr, fb_skill, fb_args, state)
                     if cand is not None:
-                        self._last_selected_goal_id = parent.id
-                        return cand, f"恢复受阻前置 {parent.id} 补齐材料（{req_expr}）"
+                        self._last_selected_goal_id = owner
+                        return cand, why
                     rec_inst, rec_why = self._recover_blocked_skill_prereq(fb_skill, state, seen)
                     if rec_inst is not None:
                         return rec_inst, rec_why
@@ -2002,17 +2031,17 @@ class RulePlanner:
                 matched_fb = False
                 for req_expr, fb_skill, fb_args in _supplies(g, state, completed_advs=self.completed_advancements):
                     matched_fb = True
-                    inst, why_not, remaining = self._diagnose_skill(fb_skill, fb_args, state)
+                    inst, why_not, remaining, owner = self._diagnose_supply(g, req_expr, fb_skill, fb_args, state)
                     if inst is not None:
-                        self._last_selected_goal_id = g.id
-                        return inst, f"为目标 {g.id} 补齐前置材料（{req_expr}）"
+                        self._last_selected_goal_id = owner
+                        return inst, why_not
                     if remaining is None:
                         rec_inst, rec_why = self._recover_blocked_skill_prereq(fb_skill, state)
                         if rec_inst is not None:
                             return rec_inst, rec_why
                     reasons.append(f"{g.id}({req_expr}): {why_not}")
                     if remaining is not None and cooling_step_id is None:
-                        cooling_step_id = g.id
+                        cooling_step_id = owner
                 if not ready and not matched_fb:
                     unmet = [expr for expr in g.prereq_items if not check_item_expr(state, expr)]
                     reasons.append(f"{g.id}: 缺少前置物资 {unmet} 且无补料技能")
@@ -2547,6 +2576,7 @@ class RulePlanner:
             reservations=self.reservations, hub_cooldown_s=self.hub_cooldown_s,
             hub_wake_dist=self.hub_wake_dist, hub_max_restarts=self.hub_max_restarts, clock=self._clock,
             read_block=self._read_block,
+            station_client=self.station_client,
         )
         tactical._allow_diamond_prereqs = self._allow_diamond_prereqs
         tactical._floating_surface = self._floating_surface
@@ -3183,12 +3213,12 @@ class RulePlanner:
                         shortest_cooldown = min(shortest_cooldown or remaining, remaining)
                 if not ready or g.gather_when_blocked:
                     for req_expr, fb_skill, fb_args in _supplies(g, state, completed_advs=self.completed_advancements):
-                        inst, _, remaining = self._diagnose_skill(fb_skill, fb_args, state)
+                        inst, why, remaining, owner = self._diagnose_supply(g, req_expr, fb_skill, fb_args, state)
                         if inst is not None:
-                            self._last_selected_goal_id = g.id
-                            return PlanDecision(inst, "rule", f"为目标 {g.id} 补齐前置材料（{req_expr}）")
+                            self._last_selected_goal_id = owner
+                            return PlanDecision(inst, "rule", why)
                         if remaining is not None:
-                            cooling_goal_id = cooling_goal_id or g.id
+                            cooling_goal_id = cooling_goal_id or owner
                             shortest_cooldown = min(shortest_cooldown or remaining, remaining)
 
             if (wait := self._choose_night_mine_wait(state)) is not None:

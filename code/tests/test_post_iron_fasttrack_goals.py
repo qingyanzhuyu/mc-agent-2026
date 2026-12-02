@@ -80,13 +80,13 @@ class PostIronFastTrackTests(unittest.TestCase):
         state.set_status({**state.snapshot(), "nearest_hostile": {"name": "skeleton", "dist": 5}})
         self.assert_next_skill(planner, state, "deflect_skeleton_arrow")
 
-    def test_resmelts_for_missing_gear_after_iron_advancement(self):
+    def test_resmelts_for_missing_gear_with_a_furnace_after_iron_advancement(self):
         for goal, stock, count in (("deflect_arrow", 0, 1), ("tactical_fishing", 2, 3)):
             with self.subTest(goal=goal):
                 planner = self.planner(goal)
                 picks = _SPARE_PICKS if goal == "tactical_fishing" else {}
                 _, state = self.world(
-                    {**picks, "iron_ingot": stock, "raw_iron": 3, "oak_planks": 6},
+                    {**picks, "iron_ingot": stock, "raw_iron": 3, "oak_planks": 6, "furnace": 1},
                     fish_nearby=goal == "tactical_fishing",
                 ).session()
                 skill = self.assert_next_skill(planner, state, "smelt_iron")

@@ -1473,40 +1473,98 @@ class SmeltIronTests(unittest.TestCase):
         self.assertEqual(state.count("iron_ingot"), 5)
         self.assertFalse(any(c[0] == "place" for c in world.calls))
 
-    def test_wax_on_missing_furnace_tries_relocation_and_waits_for_new_evidence(self):
+    def test_smelt_iron_without_furnace_reports_missing_station(self):
         world = IronWorld(items={"raw_iron": 7, "coal": 8, "cobblestone": 64, "birch_planks": 3, "stick": 3})
         world.st.update(dimension="overworld", is_day=True, pos=[0.5, 35.0, 0.5])
         ex, state = world.session()
-        memo_for(state).record_landmark("bee_nest", [16, 63, 0], dimension="overworld")
-        registry = {name: REGISTRY[name] for name in ("smelt_iron", "craft_iron_gear", "scout_island")}
-        wax = GOAL_MAP["wax_on"]
-        planner = CampaignPlanner(strategy="rule", registry=registry, ledger=(wax,))
-        planner.rules.completed_advancements.add("minecraft:story/upgrade_tools")
+        with self.assertRaises(EnvBlocked) as caught:
+            drive(SmeltIron(count=2), ex, state)
+        self.assertEqual(caught.exception.missing_predicate, "station_ready:furnace")
+        self.assertEqual(world.items["raw_iron"], 7)
+        self.assertFalse(ex.acts)
 
-        with patch.dict(skill_base._COOLDOWN, clear=True):
-            decision = planner.select(state, [])
-            self.assertIsInstance(decision.skill, SmeltIron)
-            self.assertEqual(decision.skill.args["count"], 2)
-            with self.assertRaises(EnvBlocked) as caught:
-                drive(decision.skill, ex, state)
-            self.assertEqual(caught.exception.missing_predicate, "station_ready:furnace")
-            self.assertEqual(world.items["raw_iron"], 7)
-            self.assertFalse(ex.acts)
-            planner.record_environment_block(decision.skill, caught.exception, state)
+    def side_iron_planner(self, *, items=None, blocks=None, target=None, other_goals=()):
+        world = IronWorld(items={"stone_pickaxe": 1, "coal": 1, "cobblestone": 8, **(items or {})},
+                          blocks=blocks)
+        world.st.update(dimension="overworld", is_day=True)
+        _, state = world.session()
+        memo_for(state).record_landmark("bee_nest", (16, 64, 0), dimension="overworld")
+        rules = RulePlanner(
+            target_goal=target,
+            ledger=(GOAL_MAP["wax_on"], GOAL_MAP["prep_furnace"], *other_goals),
+            station_client=world,
+        )
+        return rules, world, state
 
-            recovery = planner.select(state, []).skill
-            self.assertIsInstance(recovery, ScoutIsland)
-            planner.record_environment_block(
-                recovery, EnvBlocked("原处无法脱困", missing_predicate="mine_exit_route",
-                                     searched_volume="近场落脚点", wake_on="cell_or_inventory_changed"),
-                state,
-            )
-            planner.clear_tactical_cooldowns(state, goal_id=wax.id)
-            self.assertIsNone(planner.select(state, []).skill)
+    def test_side_iron_prepares_furnace_before_wax_materials_in_both_paths(self):
+        rules, _, state = self.side_iron_planner(blocks={(2, 64, 0): "crafting_table"})
+        objective = rules.for_objective("wax_on")
+        for skill in (objective.expand_objective_skill(state)[0], rules.choose(state).skill):
+            self.assertEqual((skill.name, skill.args["item"]), ("craft_gear", "furnace"))
 
-            world.items["furnace"] = 1
-            state.set_inventory(world.inventory())
-            self.assertIsInstance(planner.select(state, []).skill, SmeltIron)
+    def test_side_iron_can_prepare_with_a_placeable_table(self):
+        rules, _, state = self.side_iron_planner(items={"crafting_table": 1}, target="wax_on")
+        self.assertEqual(rules.choose(state).skill.args["item"], "furnace")
+
+    def test_side_iron_preserves_requested_count_with_portable_or_reachable_furnace(self):
+        for items, blocks in (({"furnace": 1}, {}), ({"blast_furnace": 1}, {}),
+                              ({}, {(2, 64, 0): "furnace"}), ({}, {(2, 64, 0): "blast_furnace"})):
+            with self.subTest(items=items, blocks=blocks):
+                rules, _, state = self.side_iron_planner(items=items, blocks=blocks, target="wax_on")
+                for skill in (rules.expand_objective_skill(state)[0], rules.choose(state).skill):
+                    self.assertIsInstance(skill, SmeltIron)
+                    self.assertEqual(skill.args["count"], 2)
+                    self.assertFalse(skill.args["collect_only"])
+
+    def test_side_iron_ignores_stale_occluded_wrong_dimension_and_non_iron_stations(self):
+        for blocks in ({}, {(2, 64, 0): "smoker"}, {(6, 64, 0): "furnace"},
+                       {(2, 64, 0): "furnace", (1, 64, 0): "stone", (1, 65, 0): "stone"}):
+            with self.subTest(blocks=blocks):
+                rules, _, state = self.side_iron_planner(
+                    blocks={(-2, 64, 0): "crafting_table", **blocks}, target="wax_on",
+                )
+                memo_for(state).record_station("furnace", (0, 64, 2), dimension="overworld")
+                memo_for(state).record_station("furnace", (0, 64, -2), dimension="the_nether")
+                self.assertEqual(rules.expand_objective_skill(state)[0].args["item"], "furnace")
+                self.assertEqual(rules.choose(state).skill.args["item"], "furnace")
+
+    def test_side_iron_lets_next_goal_run_without_local_furnace_plan(self):
+        sword = GOAL_MAP["prep_stone_sword"]
+        # There is a table at the current site, but not enough stone for a furnace.
+        rules, _, state = self.side_iron_planner(
+            items={"cobblestone": 2, "stick": 1}, blocks={(2, 64, 0): "crafting_table"},
+            target="wax_on,prep_stone_sword", other_goals=(sword,),
+        )
+        memo_for(state).record_station("crafting_table", (2, 64, 0), dimension="overworld")
+        for skill in (rules.expand_objective_skill(state)[0], rules.choose(state).skill):
+            self.assertEqual((skill.name, skill.args["item"]), ("craft_gear", "stone_sword"))
+
+    def test_side_iron_does_not_use_cold_or_distant_tables_to_prepare(self):
+        self.enterContext(patch.dict(skill_base._COOLDOWN, clear=True))
+        for table, cooling in (((12, 64, 0), False), ((2, 64, 0), True)):
+            with self.subTest(table=table, cooling=cooling):
+                rules, _, state = self.side_iron_planner(blocks={table: "crafting_table"}, target="wax_on")
+                memo_for(state).record_station("crafting_table", table, dimension="overworld")
+                if cooling:
+                    rules.registry["craft_gear"](item="furnace").mark_failed()
+                with self.subTest(path="expand"):
+                    self.assertIsNone(rules.expand_objective_skill(state)[0])
+                with self.subTest(path="rule"):
+                    skill = rules.choose(state).skill
+                    self.assertNotIsInstance(skill, SmeltIron)
+                    self.assertFalse(skill and skill.args.get("item") == "furnace")
+
+    def test_side_iron_does_not_require_portable_furnace_to_collect_ready_lease(self):
+        rules, _, state = self.side_iron_planner(target="wax_on")
+        lease_book_for(state).register_lease(
+            (12, 64, 0), dimension="overworld", station_kind="furnace",
+            input_item="raw_iron", expected_output="iron_ingot", count=2,
+            consumer="smelt_iron", ready_at=0.0,
+        )
+        pickup = rules.choose(state).skill
+        self.assertIsInstance(pickup, SmeltIron)
+        self.assertTrue(pickup.args["collect_only"])
+        self.assertEqual(rules.expand_objective_skill(state)[0].name, "smelt_iron")
 
     def test_no_safe_furnace_placement(self):
         world = IronWorld(items={"raw_iron": 3, "coal": 1, "furnace": 1})
