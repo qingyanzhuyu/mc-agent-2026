@@ -530,9 +530,11 @@ def move_or_fallback(
     began = monotonic()
     result = {}
     long_move = distance > 12
-    local_high = (hint == "too_high" and cell[1] - block_cell(st["pos"])[1] <= 6
+    dy = dest[1] - st["pos"][1]
+    steep_segment = not long_move and ((hint == "too_low" and dy < -6) or (hint == "too_high" and dy > 6))
+    local_high = (not steep_segment and hint == "too_high" and cell[1] - block_cell(st["pos"])[1] <= 6
                   and nav_control.available(ex))
-    segment_needed = long_move or (hint != "ok" and distance > 6 and abs(st["pos"][1] - dest[1]) <= 6)
+    segment_needed = long_move or steep_segment or (hint != "ok" and distance > 6 and abs(dy) <= 6)
     segmented = segment_needed and not local_high
     if local_high and segment_needed:
         card_hit("C-405", "目标高差可局部爬升，跳过对高处终点的分段寻路")
@@ -543,16 +545,20 @@ def move_or_fallback(
                 max_hops = max(3, min(12, math.ceil(distance / 3.0))) if long_move else 3
                 if max_hops > 3:
                     card_hit("C-409", "远距分段寻路使用按距离放宽的跳数上限")
+                if steep_segment:
+                    card_hit("C-410", f"近场高差超过六格（{hint}），尝试沿已观察缓坡分段")
                 try:
                     arrived = yield from nav.move_segmented(
                         ex, state, dest, rng=rng, max_hops=max_hops, hop_timeout=min(8.0, budget),
                         deadline=began + budget,
-                        grade=(-6, 6) if known else (-3, 2), shore_on_wet=False, reached=reached,
+                        grade=(-6, 6) if known and not steep_segment else (-3, 2),
+                        shore_on_wet=False, reached=reached,
                     )
                     result = {"pos": arrived["pos"]}
                 except nav.NavRouteBlocked as exc:
                     _reported_failure(exc, _ROUTE_ERRORS)
-                    legacy_direct = isinstance(exc, nav.NoObservedWaypoint) and (hint == "ok" or known)
+                    legacy_direct = (not steep_segment and isinstance(exc, nav.NoObservedWaypoint)
+                                     and (hint == "ok" or known))
                     # Preserve local terrain recovery and callers' candidate limits when the route is unproven.
                     long_retry = long_move and (known or allow_direct_after_segments
                                                 or isinstance(exc, nav.SegmentedRouteLimit))
@@ -608,7 +614,7 @@ def move_or_fallback(
                 continue
             if stage == "ascend" and not (1 <= dy <= 6 and horizontal <= _CLIMB_RANGE):
                 continue
-            if stage == "descend" and not (-6 <= dy <= -2 and horizontal <= 7):
+            if stage == "descend" and not (dy <= -2 and horizontal <= 7 and (not long_move or dy >= -6)):
                 continue
             landing = goal
             short_approach = stage == "step" and horizontal > _STEP_RANGE
@@ -653,6 +659,8 @@ def move_or_fallback(
                 else:
                     if dy >= -3:
                         card_hit("C-405", "两到三格浅高差进入逐格下坡兜底")
+                    elif dy < -6:
+                        card_hit("C-410", "近场深落差进入最多六步的逐格下坡兜底")
                     yield from _descending(ex, state, goal, goal_rng, check, allow_edits, began + 20.0)
                 reason = "position_not_reached"
             except Replan as exc:

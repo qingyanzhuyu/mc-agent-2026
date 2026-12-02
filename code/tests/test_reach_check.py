@@ -473,6 +473,38 @@ class ReachCheckTests(unittest.TestCase):
         self.assertEqual([(stage, ok) for stage, ok, _ in events],
                          [("pathfinder", False), ("climb_approach", False), ("unreachable", False)])
 
+    def test_near_high_target_approaches_over_observed_slope(self):
+        world = GridWorld(blocks={
+            (0, 63, 0): "stone", (5, 65, 0): "stone", (6, 67, 1): "stone",
+            (5, 69, 0): "stone", (6, 71, 0): "stone",
+        })
+        ex, state = world.session()
+
+        result, events = self._approach(ex, state, (6.5, 72, 0.5), rng=2.25)
+
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(events, [("pathfinder", True, "arrived")])
+        self.assertEqual([m["pos"] for name, m in world.calls if name == "move_to"],
+                         [[5.5, 66, 0.5], [6.5, 68, 1.5], [5.5, 70, 0.5]])
+
+    def test_near_deep_target_descends_at_most_six_steps_without_a_segment_waypoint(self):
+        stairs = [(0, 63, 1), (0, 62, 2), (1, 61, 2), (2, 60, 2),
+                  (3, 59, 2), (4, 58, 2), (4, 57, 1), (4, 56, 0)]
+        blocks = {(x, y - 1, z): "stone" for x, y, z in stairs}
+        blocks[0, 63, 0] = "stone"
+        world = GridWorld(blocks=blocks)
+        ex, state = world.session()
+
+        with patch("mcagent.skills.reach_check.nav_control.control_step_to", side_effect=self._walk):
+            result, events = self._approach(ex, state, (4.9, 56, 0.5))
+
+        self.assertFalse(result["ok"], result)
+        self.assertEqual([(stage, ok) for stage, ok, _ in events],
+                         [("pathfinder", False), ("descend", False), ("unreachable", False)])
+        self.assertIn("无已观察到的安全短跳落点", events[0][2])
+        self.assertEqual([m["pos"] for name, m in world.calls if name == "move_to"],
+                         [[x + 0.5, y, z + 0.5] for x, y, z in stairs[:6]])
+
     def test_five_block_descent_uses_supported_mine_steps(self):
         world = GridWorld(blocks={(x, y, 0): 'stone' for x in range(6) for y in range(57, 64)},
                           items={'stone_pickaxe': 1})
