@@ -56,10 +56,6 @@ _SITE_SEARCH_PAUSE_DIST = 12.0
 _SITE_SEARCH_PAUSE_REASON = "此接近区域的避难所地基选址暂挂"
 _SITE_SEARCH_FAILED = "多个避难所地基不可达或无法试放"
 _PROBE_PASSABLE = AIR | PASSABLE_COVER
-_NO_COLLECT_COVER = frozenset({
-    "leaf_litter", "short_grass", "tall_grass", "short_dry_grass", "tall_dry_grass",
-    "fern", "large_fern",
-})
 _SiteFailure = tuple[float, Cell, Point3]
 
 
@@ -131,7 +127,7 @@ def _dry_grounded(st: Mapping[str, Any]) -> bool:
     )
 
 
-def _placement_reachable(ex: "Executor", st: Mapping[str, Any], cell: Cell) -> bool:
+def _probe_reachable(ex: "Executor", st: Mapping[str, Any], cell: Cell) -> bool:
     return (
         _dry_grounded(st)
         and not overlaps_player_aabb(feet_pos(st), cell)
@@ -238,29 +234,15 @@ def _clear_if_needed(
         return False
     if not in_place and not (yield from _approach_cell(ex, state, cell, reach=DIG_EYE_REACH, moves=moves)):
         return False
-    # 削平得到的泥土等仍供垫基；仅施工净空里的落叶、草和树叶不主动拾取。
-    collect = bname not in _NO_COLLECT_COVER and not bname.endswith("_leaves")
-    if not collect:
-        current = _observed_block(ex, cell, force=True)
-        current_name = bare(current.get("name"))
-        if current_name in AIR:
-            return True
-        if current_name != bname or current.get("diggable") is False:
-            return False
-        card_hit("C-276", "施工清除落叶、树叶或草，不主动拾取")
-    target = list(cell)
     try:
-        receipt = ex.dig(target, collect=collect, stop_on=("hurt", "death"))
+        yield rec("dig", ex.dig(list(cell), collect=True), pos=list(cell))
+        return True
     except Replan as exc:
         code = _cell_failure_code(exc)
         if code not in _LOCAL_CELL_FAILURES:
             raise
-        yield rec("dig", pos=target, error_code=code)
+        yield rec("dig", pos=list(cell), error_code=code)
         return False
-    yield rec("dig", receipt, pos=target)
-    if cause := receipt.get("interrupted_by"):
-        raise Replan(f"避难所清障中断：{cause}") from ApiError("interrupted", extra=receipt)
-    return collect or bare(_observed_block(ex, cell, force=True).get("name")) in AIR
 
 
 def _place_structural(
@@ -272,7 +254,7 @@ def _place_structural(
     px, py, pz = block_cell(st.get("pos"))
     if cell[0] == px and cell[2] == pz and abs(cell[1] - py) <= 1:
         return False
-    if probe and not _placement_reachable(ex, st, cell):
+    if probe and not _probe_reachable(ex, st, cell):
         return False
     cur_name = bare(_observed_block(ex, cell).get("name"))
     if cur_name == bare(item) or cur_name in _BLAST_BLOCKS:
@@ -285,9 +267,10 @@ def _place_structural(
             return False
     if state.count(item) < 1:
         return False
-    if not probe and not (yield from _approach_cell(ex, state, cell, avoid_overlap=True, moves=moves)):
-        return False
-    if cur_name not in AIR and not _placement_reachable(ex, state.refresh_status(ex.client, max_age_s=0), cell):
+    if probe:
+        if cur_name not in AIR and not _probe_reachable(ex, state.refresh_status(ex.client, max_age_s=0), cell):
+            return False
+    elif not (yield from _approach_cell(ex, state, cell, avoid_overlap=True, moves=moves)):
         return False
     try:
         yield from place_block(ex, state, item, cell)
@@ -640,7 +623,7 @@ class BuildSpawnShelter(Skill):
         ]
         st = state.refresh_status(ex.client, max_age_s=0)
         _check_site_world(state, st, scope)
-        if not any(_placement_reachable(ex, st, cell) for cell in probe_cells):
+        if not any(_probe_reachable(ex, st, cell) for cell in probe_cells):
             stand = min(
                 (c for c in site["stand_cells"] if any(
                     probe != c and eye_to_block_dist((c[0] + 0.5, c[1], c[2] + 0.5), probe) <= STATION_EYE_REACH
@@ -655,7 +638,7 @@ class BuildSpawnShelter(Skill):
 
         # Only probe in place. Confirm placement before earthwork or camp registration.
         for probe_cell in probe_cells:
-            if not _placement_reachable(ex, st, probe_cell):
+            if not _probe_reachable(ex, st, probe_cell):
                 continue
             blk = _pick_blast_block(ex, state)
             if blk is None:
