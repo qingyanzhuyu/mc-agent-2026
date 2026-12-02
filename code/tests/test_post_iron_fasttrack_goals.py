@@ -77,6 +77,7 @@ class PostIronFastTrackTests(unittest.TestCase):
         self.assertEqual(state.count("iron_ingot"), 4)
         state = self.craft(planner, world, "shield", ingredients)
         self.assertEqual(state.count("iron_ingot"), 3)
+        state.set_status({**state.snapshot(), "nearest_hostile": {"name": "skeleton", "dist": 5}})
         self.assert_next_skill(planner, state, "deflect_skeleton_arrow")
 
     def test_resmelts_for_missing_gear_after_iron_advancement(self):

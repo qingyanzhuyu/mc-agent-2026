@@ -6,15 +6,17 @@ from typing import TYPE_CHECKING, Any, Mapping, Sequence
 
 from ..cardhit import card_hit
 from ..runtime import Replan
-from ..skills.combat import HuntMob, _allowed_vanilla_hostiles
+from ..skills.combat import DeflectSkeletonArrow, HuntMob, _allowed_vanilla_hostiles
 from ..skills.combat_scene import (
-    MIN_COMBAT_HEALTH, _aim, _hostile_pack_size, _hostiles_near, _hostiles_near_target, _live_hostile,
+    MIN_COMBAT_HEALTH, SKELETONS, _aim, _hostile_pack_size, _hostiles_near, _hostiles_near_target, _live_hostile,
 )
+from ..skills.iron_lava import FillLavaBucket
 from ..skills.items import bare
-from ..skills.sightline import feet_pos
+from ..skills.mine_return import is_in_known_mine
+from ..skills.sightline import eye_to_block_dist, feet_pos
 from ..skills.survival_camp import SleepInBed, _sleep_window
 from ..skills.survival_farm import BreedAnimal, _ANIMAL_RADIUS, _FEEDS, _WHEAT, _baby
-from ..skills.t2_overworld import CatchAquaticMob, _FISH_SPECIES
+from ..skills.t2_overworld import CatchAquaticMob, HarvestHoneyAndWax, _FISH_SPECIES
 
 if TYPE_CHECKING:
     from ..runtime import State
@@ -33,6 +35,9 @@ _COMBAT_ACTIONS = {
     "fire_crossbow": "弩射",
 }
 
+_ARROW_OPPORTUNITY_MOBS = SKELETONS | {"stray", "bogged"}
+_DEFLECT_RADIUS = 12  # DeflectSkeletonArrow.run's encounter range.
+
 
 def objective_opportunity_reason(goal: GoalSpec, status: Mapping[str, Any]) -> str:
     action = _COMBAT_ACTIONS.get(goal.skill)
@@ -45,9 +50,74 @@ def objective_opportunity_reason(goal: GoalSpec, status: Mapping[str, Any]) -> s
     return ""
 
 
+def _has_hive_opportunity(goal: GoalSpec, state: State, status: Mapping[str, Any], memo: WorldResourceMemo) -> bool:
+    if goal.id == "wax_on" and state.count("honeycomb"):
+        # No harvesting needed; the skill still finds or obtains unwaxed copper.
+        return True
+    dim = state.world_scope()[0]
+    if not memo.has_landmark("bee_nest", dimension=dim):
+        return False
+    if dim != "overworld" or status.get("alive") is False or state.is_in_sealed_shelter():
+        return True
+    try:
+        origin = feet_pos(status)
+    except Replan:
+        return True  # No position to confirm that a known hive is separated by the mine.
+    # The live mine check reads the ceiling; strategic screening uses only recorded evidence.
+    if not is_in_known_mine(state, origin):
+        return True
+    radius = goal.args_dict.get("radius", HarvestHoneyAndWax.params["radius"].default)
+    return any(
+        eye_to_block_dist(status, pos) <= radius
+        and (pos[1] <= math.floor(origin[1]) or is_in_known_mine(state, pos))
+        for pos in memo.landmarks("bee_nest", dimension=dim)
+    )
+
+
+def _has_skeleton_opportunity(state: State, status: Mapping[str, Any], memo: WorldResourceMemo) -> bool:
+    nearest = status.get("nearest_hostile")
+    if isinstance(nearest, Mapping) and bare(nearest.get("name")) in _ARROW_OPPORTUNITY_MOBS:
+        dist = nearest.get("dist")
+        if type(dist) in (float, int) and 0 <= dist <= _DEFLECT_RADIUS:
+            return True
+    rows = memo.recent_objective_entities(state.world_scope(), max_age_s=20)
+    if not rows:
+        return False
+    try:
+        origin = feet_pos(status)
+    except Replan:
+        return False
+    return any(_live_hostile(row) and bare(row.get("name")) in _ARROW_OPPORTUNITY_MOBS
+               and math.dist(origin, row["pos"]) <= _DEFLECT_RADIUS for row in rows)
+
+
 def local_entity_or_sleep_reason(
     goal: GoalSpec, state: State, status: Mapping[str, Any], memo: WorldResourceMemo,
 ) -> str:
+    if goal.id in ("wax_on", "safely_harvest_honey") and goal.skill == HarvestHoneyAndWax.name:
+        if not _has_hive_opportunity(goal, state, status, memo):
+            card_hit("C-335", f"无可用蜂巢，挂起 {goal.id}")
+            return "未观测到可用蜂巢（或身处地下矿道）"
+        return ""
+    if goal.id == "lava_bucket" and goal.skill == FillLavaBucket.name:
+        dim = state.world_scope()[0]
+        if not (state.count("lava_bucket")
+                or memo.has_landmark("surface_lava", dimension=dim)
+                or memo.has_landmark("lava", dimension=dim)
+                or memo.biome_or_landmark_positions("lava", dimension=dim)
+                or memo.query("lava", dimension=dim)
+                or memo.query("lava_source", dimension=dim)):
+            card_hit("C-335", "无岩浆观测，挂起 lava_bucket")
+            return "尚未观测到岩浆源，待探明岩浆后再舀"
+        return ""
+    if goal.id == "deflect_arrow" and goal.skill == DeflectSkeletonArrow.name:
+        health = status.get("health")
+        if (type(health) in (int, float) and math.isfinite(health) and health >= MIN_COMBAT_HEALTH
+                and state.count("shield") and not _has_skeleton_opportunity(state, status, memo)):
+            card_hit("C-335", "持盾但未观察到骷髅，挂起 deflect_arrow")
+            return "附近未观察到骷髅，暂不切入挡箭"
+        return ""
+
     if goal.id == "sleep_in_bed" and goal.skill == SleepInBed.name:
         if reason := SleepInBed.blocked(state):
             return reason

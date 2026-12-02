@@ -38,6 +38,12 @@ _QUICK_IRON_GOALS = frozenset({
     "smelt_iron", "iron_tools", "obtain_armor", "lava_bucket", "deflect_arrow",
     "tactical_fishing", "use_lodestone",
 })
+_OPPORTUNITY_WAKE = {
+    "safely_harvest_honey": ("site_seen:bee_nest", "bee_nest"),
+    "wax_on": ("site_seen:bee_nest", "bee_nest"),
+    "lava_bucket": ("site_seen:lava", "lava"),
+    "deflect_arrow": ("entity_seen:skeleton", "skeleton"),
+}
 OBJECTIVE_MENU_HEADER = (
     "只选「可选目标」列表中的目标；「被挂起目标」说明它们现在为什么做不了。\n"
     "可选目标（只能从这里选 goal_id）："
@@ -219,11 +225,34 @@ def _format_hub_suspension_info(goal: "GoalSpec", susp: Any) -> SuspendedGoalInf
     )
 
 
+def _local_opportunity_suspension(
+    goal: "GoalSpec", node: "GoalSpec", state: State, status: Mapping[str, Any], memo: WorldResourceMemo,
+) -> Optional[SuspendedGoalInfo]:
+    from ..loop.objective_opportunities import local_entity_or_sleep_reason
+
+    if not (reason := local_entity_or_sleep_reason(node, state, status, memo)):
+        return None
+    if node is not goal:
+        reason = f"前置「{node.title}」：{reason}"
+    wake_on, predicate = _OPPORTUNITY_WAKE.get(node.id, ("", "no_tactical_skill"))
+    return SuspendedGoalInfo(goal.id, goal.title, goal.score, wake_on, predicate, reason)
+
+
+def _unscouted_lava_suspension(
+    goal: "GoalSpec", state: State, status: Mapping[str, Any], memo: WorldResourceMemo,
+) -> Optional[SuspendedGoalInfo]:
+    # C-330 still controls dispatch (confirmed source and bucket/spare pick).
+    # Its early rejection would otherwise hide the no-observation wake hint.
+    if goal.id == "lava_bucket":
+        return _local_opportunity_suspension(goal, goal, state, status, memo)
+    return None
+
+
 def _objective_suspension(
     probe, state: State, goal: "GoalSpec", chain: Sequence["GoalSpec"], memo: WorldResourceMemo,
     status: dict, hub_suspensions: Mapping[str, Any],
 ) -> Optional[SuspendedGoalInfo]:
-    from ..loop.objective_opportunities import local_entity_or_sleep_reason, objective_opportunity_reason
+    from ..loop.objective_opportunities import objective_opportunity_reason
 
     for node in reversed(chain):
         if node.id in hub_suspensions:
@@ -243,8 +272,8 @@ def _objective_suspension(
         return SuspendedGoalInfo(goal.id, goal.title, goal.score, "", "no_tactical_skill", reason)
 
     for node in reversed(chain):
-        if reason := local_entity_or_sleep_reason(node, state, status, memo):
-            return cannot_expand(reason if node is goal else f"前置「{node.title}」：{reason}")
+        if info := _local_opportunity_suspension(goal, node, state, status, memo):
+            return info
 
     goals_mod, _ = _loop_modules()
     probe.target_goal = goal.id
@@ -265,10 +294,10 @@ def _chain_resource_priors(
     unscouted = False
     for node in chain:
         for req in goals_mod.unmet_required_landmarks(node, memo, state=state):
-            if node.id == "wax_on" and req == "bee_nest":
-                unscouted = unscouted or (state.count("honeycomb") < 1 and not memo.has_landmark("beehive"))
-            else:
-                required[req] = None
+            if (req == "bee_nest" and node.id in ("wax_on", "safely_harvest_honey")
+                    and node.skill == "harvest_honey_wax"):
+                continue  # The local opportunity gate owns these hive requirements.
+            required[req] = None
         if node.id == "shiny_gear" and state.count("diamond") < 4:
             unscouted = unscouted or not memo.query("diamond_ore", include_unreachable=True)
     return required, unscouted
@@ -366,6 +395,8 @@ def collect_objective_candidates(
         if g.id in exclude_goals or goals_mod.is_goal_achieved(g, state, completed_advs, memo=memo):
             continue
         if not goals_mod.goal_opportunity_available(g, state, memo=memo, allow_diamond_prereqs=bool(focus_goals)):
+            if info := _unscouted_lava_suspension(g, state, status, memo):
+                suspended.append(info)
             continue
         if g.id not in focused and goals_mod.goal_defers_to_smelting(g, state, completed_advs):
             continue
@@ -500,7 +531,10 @@ def resolve_objective(
         if tier_reason:
             return None, [f"目标 {goal_id} 当前不可选：{tier_reason}"]
     memo = memo_for(state)
+    status = state.snapshot()
     if not goals_mod.goal_opportunity_available(goal, state, memo=memo, allow_diamond_prereqs=bool(focus_goals)):
+        if info := _unscouted_lava_suspension(goal, state, status, memo):
+            return None, [f"目标 {goal_id} 当前被挂起：{info.message}（唤醒条件={info.wake_on}）"]
         missing = f"触发物资 {list(goal.prereq_items)}" if goal.requires_prereq_items_to_plan else "启动机会或物资"
         return None, [f"目标 {goal_id} 尚缺{missing}，请改选其他目标"]
     chain = _remaining_chain(goal, state, ledger_map, completed_advs, memo)
@@ -514,7 +548,6 @@ def resolve_objective(
             return None, [f"目标 {goal_id} 依赖尚未探明的地标 {list(unmet)}，请先通过岛体检或探索发现后再选"]
     probe = _make_probe_planner(state, **common_kw)
     probe._allow_diamond_prereqs = bool(focus_goals)
-    status = state.snapshot()
     if info := _objective_suspension(probe, state, goal, chain, memo, status, hub_suspensions or {}):
         from ..loop.context import scrub_sensitive_text
 

@@ -3,6 +3,7 @@ import json
 import time
 import unittest
 from dataclasses import replace
+from unittest.mock import patch
 
 from mcagent.loop import CampaignPlanner, reset_world_memo
 from mcagent.loop.engine import LoopConfig, MainLoop
@@ -14,7 +15,7 @@ from mcagent.planner.objective import collect_objective_candidates, render_objec
 from mcagent.runtime import EnvBlocked, State
 from mcagent.skills import REGISTRY, Skill
 from mcagent.skills import base as skill_base
-from mcagent.skills.world_memo import memo_for
+from mcagent.skills.world_memo import harvest_passive_landmarks, memo_for
 
 
 class ObjectiveMenuExpandableTests(unittest.TestCase):
@@ -223,6 +224,91 @@ class ExpandableObjectiveMenuTests(unittest.TestCase):
                 skill, reason = planner.for_objective(goal.id).expand_objective_skill(self.state)
                 self.assertIsNotNone(skill, reason)
                 self.assertEqual(skill.name, goal.skill)
+
+    def assert_suspended_for_opportunity(self, goal_id, wake_on, reason, *, ledger):
+        eligible, suspended = collect_objective_candidates(self.state, ledger=ledger)
+        self.assertNotIn(goal_id, {row.goal_id for row in eligible})
+        entry = {row.goal_id: row for row in suspended}[goal_id]
+        self.assertEqual(entry.wake_on, wake_on)
+        self.assertIn(reason, entry.message)
+        obj, errors = resolve_objective({"goal_id": goal_id}, self.state, ledger=ledger)
+        self.assertIsNone(obj)
+        self.assertIn(wake_on, errors[0])
+
+    def test_lava_bucket_waits_for_lava_in_current_dimension(self):
+        goal = GOAL_MAP["lava_bucket"]
+        ledger = (goal,)
+        self.inventory(bucket=1)
+        memo = memo_for(self.state)
+        memo.record_landmark("surface_lava", [5, 64, 1], dimension="the_nether")
+        memo.record_seen("lava_source", "lava", [5, 64, 1], dimension="the_nether")
+        self.assert_suspended_for_opportunity(goal.id, "site_seen:lava", "尚未观测到岩浆源", ledger=ledger)
+        planner = CampaignPlanner(ledger=ledger, target_goal=goal.id)
+        self.assertIsNone(planner.rule_objective(self.state))
+
+        memo.record_landmark("surface_lava", [5, 64, 1])
+        # C-330 still requires a confirmed source, not just a lava landmark.
+        self.assertIsNone(planner.rule_objective(self.state))
+        memo.record_seen("lava_source", "lava", [5, 64, 1])
+        self.assertEqual(planner.rule_objective(self.state).goal_id, goal.id)
+        obj, errors = resolve_objective({"goal_id": goal.id}, self.state, ledger=ledger)
+        self.assertEqual(errors, [])
+        self.assertEqual(obj.goal_id, goal.id)
+
+    def test_bee_goals_wait_for_hive_and_do_not_retreat_to_surface_from_mine(self):
+        ids = ("safely_harvest_honey", "wax_on")
+        ledger = tuple(GOAL_MAP[gid] for gid in ids)
+        self.inventory(stone_pickaxe=1, glass_bottle=1, campfire=1, shears=1)
+        for gid in ids:
+            self.assert_suspended_for_opportunity(gid, "site_seen:bee_nest", "未观测到可用蜂巢", ledger=ledger)
+
+        memo = memo_for(self.state)
+        memo.set_mine_shaft([0, 72, 0], lowest_pos=[8, 64, 0])
+        self.state.set_status({**self.status, "pos": [8.5, 64, 0.5]})
+        harvest_passive_landmarks(self.state, blocks=[{"name": "beehive", "pos": [3, 74, 0]}])
+        for gid in ids:
+            self.assert_suspended_for_opportunity(gid, "site_seen:bee_nest", "地下矿道", ledger=ledger)
+
+        self.state.set_status({**self.status, "pos": [0.5, 72, 0.5]})
+        eligible, _ = collect_objective_candidates(self.state, ledger=ledger)
+        self.assertEqual({row.goal_id for row in eligible}, set(ids))
+
+        self.state.set_status({**self.status, "pos": [8.5, 64, 0.5]})
+        memo.record_landmark("bee_nest", [10, 64, 1])
+        eligible, _ = collect_objective_candidates(self.state, ledger=ledger)
+        self.assertEqual({row.goal_id for row in eligible}, set(ids))
+
+    def test_honeycomb_bypasses_hive_check_only_for_wax_on(self):
+        ledger = (GOAL_MAP["wax_on"], GOAL_MAP["safely_harvest_honey"])
+        self.inventory(stone_pickaxe=1, honeycomb=1, copper_block=1, glass_bottle=1, campfire=1)
+        eligible, _ = collect_objective_candidates(self.state, ledger=ledger)
+        self.assertEqual([row.goal_id for row in eligible], ["wax_on"])
+        self.assert_suspended_for_opportunity(
+            "safely_harvest_honey", "site_seen:bee_nest", "未观测到可用蜂巢", ledger=ledger,
+        )
+
+    def test_deflect_arrow_waits_for_current_nearby_skeleton_evidence(self):
+        goal = GOAL_MAP["deflect_arrow"]
+        ledger = (goal,)
+        self.inventory(shield=1)
+        self.state.set_status({**self.status, "nearest_hostile": {"name": "zombie", "dist": 3}})
+        self.assert_suspended_for_opportunity(goal.id, "entity_seen:skeleton", "未观察到骷髅", ledger=ledger)
+
+        memo = memo_for(self.state)
+        skeleton = dict(id=3, name="minecraft:skeleton", type="hostile", pos=[5.5, 64, 0.5])
+        with patch.object(memo, "_clock", return_value=100.0) as clock:
+            memo.record_objective_entities(self.state.world_scope(), [skeleton])
+            eligible, _ = collect_objective_candidates(self.state, ledger=ledger)
+            self.assertEqual([row.goal_id for row in eligible], [goal.id])
+            clock.return_value = 120.1
+            self.assert_suspended_for_opportunity(goal.id, "entity_seen:skeleton", "未观察到骷髅", ledger=ledger)
+
+        for name in ("skeleton", "stray", "bogged", "parched"):
+            with self.subTest(name=name):
+                self.state.set_status({**self.status, "nearest_hostile": {"name": name, "dist": 5}})
+                obj, errors = resolve_objective({"goal_id": goal.id}, self.state, ledger=ledger)
+                self.assertEqual(errors, [])
+                self.assertEqual(obj.goal_id, goal.id)
 
     def test_existing_roadside_scan_reopens_opportunities_without_planning_io(self):
         target_ids = ("breed_an_animal", "kill_a_mob", "tactical_fishing", "sleep_in_bed")

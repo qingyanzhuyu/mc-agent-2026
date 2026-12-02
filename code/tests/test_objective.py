@@ -127,22 +127,19 @@ class ObjectiveRankingTests(unittest.TestCase):
         self.assertEqual(candidate.est_remaining_cost_s, total)
         self.assertAlmostEqual(candidate.marginal_roi, expected * 0.85**2)
 
-    def test_unknown_wax_yields_to_iron_but_remains_available(self) -> None:
+    def test_unknown_wax_stays_suspended_until_hive_is_seen(self) -> None:
         wax = replace(GOAL_MAP["wax_on"], prereq_goals=(), est_cost_s=10)
         tools = replace(GOAL_MAP["iron_tools"], prereq_goals=())
         state = _state(stone_pickaxe=1, shears=1, iron_ingot=6, stick=2, crafting_table=1)
         planner = CampaignPlanner(strategy="rule", ledger=(wax, tools))
 
-        candidates, _ = collect_objective_candidates(state, ledger=(wax, tools))
-        self.assertEqual([c.goal_id for c in candidates], [tools.id, wax.id])
+        candidates, suspended = collect_objective_candidates(state, ledger=(wax, tools))
+        self.assertEqual([c.goal_id for c in candidates], [tools.id])
+        self.assertEqual({row.goal_id: row.wake_on for row in suspended}, {wax.id: "site_seen:bee_nest"})
         self.assertEqual(planner.rule_objective(state).goal_id, tools.id)
-        context = planner.build_context(state)
-        short_menu = context.render(max_chars=len(context.render()) - 1)
-        self.assertIn(f"- {tools.id}:", short_menu)
-        self.assertNotIn(f"- {wax.id}:", short_menu)
-        self.assertEqual(planner.rule_objective(state, exclude_goals={tools.id}).goal_id, wax.id)
+        self.assertIsNone(planner.rule_objective(state, exclude_goals={tools.id}))
 
-        memo_for(state).record_landmark("beehive", [8, 64, 4])
+        memo_for(state).record_landmark("bee_nest", [8, 64, 4])
         self.assertEqual(planner.rule_objective(state).goal_id, wax.id)
 
     def test_timeout_prefers_ready_known_score_to_deep_chain_or_unscouted_wax(self) -> None:
