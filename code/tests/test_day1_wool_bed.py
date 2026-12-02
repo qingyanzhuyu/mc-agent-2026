@@ -8,6 +8,7 @@ from mcagent.loop.engine import LoopConfig, MainLoop
 from mcagent.loop.policy import CampaignPlanner, RulePlanner
 from mcagent.runtime import EnvBlocked, Replan
 from mcagent.skills import make
+from mcagent.skills.survival_camp import _shear_for_wool
 from mcagent.skills.testing import drive
 from mcagent.skills.world_memo import memo_for
 from test_sprint1_survival_food import FoodWorld, _animal, _hostile
@@ -83,6 +84,30 @@ class TimeoutWorld(WoolWorld):
                 self.st["health"] -= 1
             raise ApiError("timeout", "approach timed out")
         return super().move_to(*args, pos=pos, timeout=timeout, **kwargs)
+
+
+class EdgeWoolWorld(WoolWorld):
+    def move_wool_to_edge(self):
+        drop = next(e for e in self.entities if e.get("item") == "white_woolx1")
+        drop["pos"] = [3.8, 64, 0.5]
+
+    def attack(self, entity_id, timeout_ms=20000, **kwargs):
+        receipt = super().attack(entity_id, timeout_ms, **kwargs)
+        self.move_wool_to_edge()
+        return receipt
+
+    def interact(self, pos=None, entity_id=None, item=None, **kwargs):
+        if entity_id is None:
+            return super().interact(pos=pos, item=item, **kwargs)
+        self.calls.append(("interact", {"entity_id": entity_id, "item": item}))
+        if entity_id == 1:
+            raise ApiError("cannot_interact", "shearing rejected")
+        animal = next(e for e in self.entities if e["id"] == entity_id)
+        animal["sheared"] = True
+        self.entities.append({"id": 9001, "type": "item", "name": "item",
+                              "item": "white_woolx1", "pos": list(animal["pos"])})
+        self.move_wool_to_edge()
+        return {"gained": {"white_wool": 1}}
 
 
 class Day1WoolBedTests(unittest.TestCase):
@@ -204,6 +229,76 @@ class Day1WoolBedTests(unittest.TestCase):
         drive(make("gather_food", {"for_wool": True}), ex, state)
         self.assertEqual([x for x, _ in world.approaches[:2]], [15.5, 8.5])
         self.assertEqual(world.attacked, [2])
+
+    def test_airborne_wool_uses_a_safe_stance_or_leaves_the_drop(self):
+        for support, expected in (((4, 63, 0), (4.5, 64, 0.5)),
+                                  ((3, 62, 0), (3.5, 63, 0.5)), (None, None)):
+            with self.subTest(support=support):
+                blocks = {(3, 63, 0): "air", (4, 63, 0): "air"}
+                if support is not None:
+                    blocks[support] = "stone"
+                world = EdgeWoolWorld(items={"white_wool": 2}, blocks=blocks, entities=[sheep(1, 2.8)])
+                ex, state = world.session()
+                sight(world, state)
+                skill = make("gather_food", {"for_wool": True})
+                if expected is None:
+                    with self.assertRaises(EnvBlocked):
+                        drive(skill, ex, state)
+                    self.assertNotIn("move_to", ex.acts)
+                    self.assertEqual(state.count("white_wool"), 2)
+                else:
+                    drive(skill, ex, state)
+                    self.assertEqual(state.count("white_wool"), 3)
+                    self.assertEqual([tuple(args["pos"]) for op, args in world.calls if op == "move_to"],
+                                     [expected])
+
+    def test_successful_direct_move_without_wool_rescans_for_pickup(self):
+        class MovingDropWorld(WoolWorld):
+            def _pickup_nearby_drops(self, pickup_radius=2.2):
+                drop = next(e for e in self.entities if e.get("item") == "white_woolx1")
+                if drop["pos"][0] == 2.8:
+                    drop["pos"][0] = 4.8
+                    return
+                super()._pickup_nearby_drops(pickup_radius)
+
+        world = MovingDropWorld(items={"white_wool": 2}, entities=[sheep(1, 2.8)])
+        ex, state = world.session()
+        sight(world, state)
+        drive(make("gather_food", {"for_wool": True}), ex, state)
+        self.assertEqual([args["pos"][0] for op, args in world.calls if op == "move_to"], [2.8, 4.8])
+        self.assertEqual(state.count("white_wool"), 3)
+
+    def test_failed_sheep_cools_across_runs_with_sole_target_and_expiry_fallbacks(self):
+        for alternative, elapsed, expected in ((True, 50, 2), (False, 50, 1), (True, 90, 1)):
+            with self.subTest(alternative=alternative, elapsed=elapsed):
+                world = TimeoutWorld(productive=False, items={"white_wool": 2},
+                                     entities=[sheep(1, 15.5, color="white")])
+                ex, state = world.session()
+                now = time.monotonic()
+                with (patch("mcagent.skills.wool_hunt.monotonic", side_effect=lambda: now),
+                      patch("mcagent.skills.survival_food.monotonic", side_effect=lambda: now)):
+                    sight(world, state)
+                    with self.assertRaises(EnvBlocked):
+                        drive(make("gather_food", {"for_wool": True}), ex, state)
+                    self.assertEqual([x for x, _ in world.approaches], [15.5])
+                    world.entities[0]["pos"][0] = 2.5
+                    if alternative:
+                        world.entities.append(sheep(2, 3.5))
+                    now += elapsed
+                    sight(world, state)
+                    drive(make("gather_food", {"for_wool": True}), ex, state)
+                self.assertEqual(world.attacked, [expected])
+                self.assertEqual(state.count("white_wool"), 3)
+
+    def test_failed_shearing_rotates_across_runs_and_collects_edge_wool(self):
+        world = EdgeWoolWorld(items={"white_wool": 2, "shears": 1}, time_of_day=12542,
+                              blocks={(3, 63, 0): "air"}, entities=[sheep(1, 2.5)])
+        ex, state = world.session()
+        drive(_shear_for_wool(ex, state, "white_wool"), ex)
+        world.entities.append(sheep(2, 2.8))
+        drive(_shear_for_wool(ex, state, "white_wool"), ex)
+        self.assertEqual([args["entity_id"] for op, args in world.calls if op == "interact"], [1, 2])
+        self.assertEqual(state.count("white_wool"), 3)
 
     def test_same_flock_retries_after_cooldown_but_not_on_stale_or_other_scope(self):
         world = WoolWorld(items={"white_wool": 2}, entities=[sheep(1, 15.5), _hostile("zombie", 99, (21.5, 64, 0.5))])

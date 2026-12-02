@@ -4,13 +4,15 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 import math
+from time import monotonic
 
 from ..cardhit import card_hit
 from ..client import ApiError
 from ..runtime import EnvBlocked, Replan
 from .base import Param, Skill, failure, rec
 from .camp_plan import is_protected_cell, record_protected_cell, state_snap
-from .field import collect_drops, move_local, place_block, scan_blocks, scan_entities
+from .combat_control import check_interrupted, check_preempted
+from .field import LocalMoveMiss, move_local, place_block, scan_blocks, scan_entities
 from .interaction import use_item_on
 from .items import AIR, bare
 from .recipes import RECIPES, _ingredient_items, craft_recipe, crafting_table_unavailable
@@ -334,32 +336,66 @@ def _bed_placement(ex, status):
 
 
 def _shear_for_wool(ex, state, reserved_wool):
-    """§4.4 支持剪毛，羊颜色和掉落时序用库存及实体复读验证。"""
-    for animal in scan_entities(ex, state, "sheep", radius=8, limit=3)["entities"]:
-        if animal.get("baby") is True or animal.get("is_baby") is True or animal.get("sheared") is True:
-            continue
+    """§4.4 支持剪毛；与捕羊共用目标退避和现场拾取。"""
+    from .wool_hunt import collect_wool_drops, cool_sheep, sheep_cooldowns, wool_total
+    from .wool_surface import wool_sheep
+
+    candidates = [e for e in scan_entities(ex, state, "sheep", radius=8)["entities"] if wool_sheep(e)]
+    cooldowns = sheep_cooldowns(state)
+    scope, hp, hurt_at, epoch = state.world_scope(), state.hp, state.last_hurt_at, ex._preempt_epoch
+    targets = (reserved_wool,) if reserved_wool else _WOOLS
+
+    def refresh():
         status = _fresh_sleep_status(ex, state)
+        check_preempted(ex, state, epoch)
+        if state.world_scope() != scope or state.hp < hp or state.last_hurt_at > hurt_at:
+            raise Replan("剪羊期间受击或世界变化，交回安全层")
+        return status
+
+    ranked = sorted(candidates, key=lambda e: cooldowns.get(e["id"], 0.0))
+    for index, animal in enumerate(ranked[:3]):
+        eid = animal["id"]
+        status = refresh()
+        if eid != candidates[index]["id"]:
+            card_hit("C-438", f"剪羊避开冷却中的优先目标，改试羊 {eid}")
         stand = _stand_for(ex, status, animal["pos"])
         if stand is None:
+            cool_sheep(cooldowns, eid)
             continue
-        fresh = yield from _approach(ex, state, status, stand, animal["pos"])
-        cur = next((r for r in scan_entities(ex, state, "sheep", radius=8)["entities"] if r["id"] == animal["id"]), None)
+        try:
+            yield from _approach(ex, state, status, stand, animal["pos"], avoid_recent_stalls=True)
+        except LocalMoveMiss:
+            refresh()
+            cool_sheep(cooldowns, eid)
+            continue
+        fresh = refresh()
+        cur = next((r for r in scan_entities(ex, state, "sheep", radius=8)["entities"]
+                    if r["id"] == eid and wool_sheep(r)), None)
         if cur is None or not _can_reach(fresh, cur["pos"], ENTITY_EYE_REACH):
+            cool_sheep(cooldowns, eid)
             continue
-        evidence = yield from use_item_on(ex, state, animal["id"], "shears")
+        before = wool_total(state)
+        try:
+            evidence = yield from use_item_on(ex, state, eid, "shears")
+        except Replan as exc:
+            code, extra = failure(exc)
+            if code not in ("no_such_entity", "cannot_interact", "out_of_reach") or extra.get("cause") or "抢占" in str(exc):
+                raise
+            yield rec("interact", entity_id=eid, item="shears", error_code=code)
+            refresh()
+            cool_sheep(cooldowns, eid)
+            continue
+        check_interrupted(evidence["receipt"])
         _fresh_inventory(ex, state)
-        if bed := _sheared_bed(state, reserved_wool):
+        if (bed := _sheared_bed(state, reserved_wool)) is None:
+            yield from collect_wool_drops(ex, state, targets, deadline=monotonic() + 8.0, refresh=refresh)
+            bed = _sheared_bed(state, reserved_wool)
+        if wool_total(state) > before:
+            cooldowns.pop(eid, None)
+        else:
+            cool_sheep(cooldowns, eid)
+        if bed is not None:
             return bed
-        drops = evidence["receipt"].get("gained") or {}
-        if isinstance(drops, dict):
-            for item in ((reserved_wool,) if reserved_wool else _WOOLS):
-                if drops.get(item, 0) or drops.get(f"minecraft:{item}", 0):
-                    try:
-                        yield from collect_drops(ex, state, item, count=1, max_targets=2)
-                    except EnvBlocked:
-                        pass
-                    if bed := _sheared_bed(state, reserved_wool):
-                        return bed
     return None
 
 

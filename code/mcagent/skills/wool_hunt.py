@@ -1,14 +1,15 @@
 """Bounded sheep approach and inventory-verified wool pickup (L2)."""
 from math import dist, floor
 from time import monotonic
+from weakref import WeakKeyDictionary
 
 from ..cardhit import card_hit
 from ..client import ApiError
-from ..runtime import EnvBlocked, Replan
+from ..runtime import EnvBlocked, Replan, State
 from .base import failure, rec
 from .combat_control import check_interrupted, check_preempted
 from .field import _drop_name
-from .food_forage import FOOD_MOVE_FAILURES, forage_move
+from .food_forage import FOOD_MOVE_FAILURES, collect_visible_drops, forage_move
 from .items import AIR, PASSABLE_COVER, bare
 from .sightline import ENTITY_EYE_REACH, block_cell, eye_pos, eye_to_point_dist, feet_pos, point3, ray_clear_to_point
 from .survival_camp import _WOOLS, needs_wool_for_bed, same_color_wool_count
@@ -20,6 +21,24 @@ from .wool_surface import (
 _STOP_ON = ("hurt", "death")
 _ATTACK_FAILURES = FOOD_MOVE_FAILURES | {"not_found", "no_such_entity", "blocked_by_wall"}
 _SWING_CLEAR = AIR | PASSABLE_COVER
+_SHEEP_COOLDOWN_S = 90.0
+_SHEEP_COOLDOWNS: WeakKeyDictionary[State, tuple[tuple[str, int, int], dict[int, float]]] = WeakKeyDictionary()
+
+
+def sheep_cooldowns(state):
+    scope = state.world_scope()
+    entry = _SHEEP_COOLDOWNS.get(state)
+    if entry is None or entry[0] != scope:
+        entry = _SHEEP_COOLDOWNS[state] = (scope, {})
+    deadlines = entry[1]
+    now = monotonic()
+    for eid in [eid for eid, until in deadlines.items() if until <= now]:
+        del deadlines[eid]
+    return deadlines
+
+
+def cool_sheep(cooldowns, eid):
+    cooldowns[eid] = monotonic() + _SHEEP_COOLDOWN_S
 
 
 def sheep_priority(state, sheep):
@@ -41,7 +60,7 @@ def wool_pickup(state, gained, eid, mode):
 def _scene(ex, state, status, *, kind="sheep", radius=WOOL_RADIUS + WOOL_CLEARANCE):
     scope, observed_at = state.world_scope(), monotonic()
     try:
-        result = ex.client.get_entities(radius=radius, types=[kind, "hostile"])
+        result = ex.client.get_entities(radius=radius, types=[kind] if kind == "hostile" else [kind, "hostile"])
     except ApiError as exc:
         if exc.code == "not_ready":
             raise Replan("世界实体未就绪，停止捕羊") from exc
@@ -66,6 +85,46 @@ def _scene(ex, state, status, *, kind="sheep", radius=WOOL_RADIUS + WOOL_CLEARAN
         state.record_entity_observation(scope, observed_at, feet_pos(status), radius,
                                         ("sheep", "hostile"), relevant)
     return relevant, observed_at
+
+
+def _pickup_stances(pos):
+    x, y, z = block_cell(pos)
+    yield pos[0], y, pos[2]
+    yield x + 0.5, y - 1, z + 0.5
+    # A supported neighboring center can be within pickup distance without stepping over the edge.
+    for dx, dz in ((-1, 0), (1, 0), (0, -1), (0, 1)):
+        cx, cz = x + dx + 0.5, z + dz + 0.5
+        if (cx - pos[0]) ** 2 + (cz - pos[2]) ** 2 <= 1.0:
+            yield cx, y, cz
+
+
+def collect_wool_drops(ex, state, targets, *, deadline, refresh, move=None):
+    def approach(drop):
+        st = refresh()
+        if st is None:
+            return False
+        here = feet_pos(st)
+        for pos in _pickup_stances(point3(drop)):
+            if dist(here, pos) > 8 or not surface_cell(state, ex.client, pos, mine_mouth=True):
+                continue
+            rows, seen_at = _scene(ex, state, st, kind="hostile", radius=WOOL_CLEARANCE + 8)
+            if not isinstance(rows, list) or hostile_near_segment(rows, here, pos):
+                return False
+            timeout = min(4.0, deadline - monotonic())
+            if timeout <= 0 or monotonic() - seen_at >= WOOL_SIGHTING_S:
+                return False
+            card_hit("C-438", "羊毛兜底：移向已复核承重和净空的拾取站位")
+            if move is None:
+                yield from forage_move(ex, pos, rng=0.5, timeout=timeout, reason="wool_pickup_fallback",
+                                       stop_on=_STOP_ON)
+                refresh()
+            else:
+                yield from move(pos, 0.5, timeout, "wool_pickup_fallback")
+            return True
+        return False
+
+    yield from collect_visible_drops(ex, state, targets, deadline=deadline, radius=8, max_targets=2,
+                                     approach=approach)
 
 
 def _blocked():
@@ -175,6 +234,10 @@ def gather_bed_wool(ex, state, st, deadline, *, dedicated, weapon, settle_hop, a
         validate(status)
         return status
 
+    def refresh_pickup():
+        status = refresh()
+        return None if wool_hunt_blocker(state, status, dedicated=dedicated) else status
+
     def move(pos, rng, cap, reason):
         timeout = min(cap, deadline - monotonic())
         if timeout <= 0:
@@ -214,13 +277,18 @@ def gather_bed_wool(ex, state, st, deadline, *, dedicated, weapon, settle_hop, a
             break
         here = feet_pos(st)
         rows, _ = _scene(ex, state, st)
-        choice = min(((*sheep_priority(state, e), dist(here, e["pos"]), e["id"]) for e in rows
-                      if wool_sheep(e) and e["id"] not in attempted
-                      and (anchor is None or dist(anchor, e["pos"]) <= WOOL_RADIUS)
-                      and dist(here, e["pos"]) <= WOOL_RADIUS and not hostile_near_segment(rows, here, e["pos"])),
-                     default=None)
-        if choice is None:
+        choices = [(*sheep_priority(state, e), distance, e["id"]) for e in rows
+                   if wool_sheep(e) and e["id"] not in attempted
+                   and (anchor is None or dist(anchor, e["pos"]) <= WOOL_RADIUS)
+                   and (distance := dist(here, e["pos"])) <= WOOL_RADIUS
+                   and not hostile_near_segment(rows, here, e["pos"])]
+        if not choices:
             break
+        cooldowns = sheep_cooldowns(state)
+        # Fresh targets win; if all are cooling, try the oldest failure first.
+        choice = min(choices, key=lambda c: (cooldowns.get(c[-1], 0.0), c))
+        if cooldowns and choice != min(choices):
+            card_hit("C-438", f"捕羊绕过仍冷却的首选，改试羊 {choice[-1]}")
         eid = choice[-1]
         attempted.add(eid)
         if failed:
@@ -237,8 +305,10 @@ def gather_bed_wool(ex, state, st, deadline, *, dedicated, weapon, settle_hop, a
         killed_at = yield from _kill_sheep(ex, state, eid, anchor, deadline, mode=mode, dedicated=dedicated,
                                            validate=validate, refresh=refresh, move=move)
         if killed_at is None:
+            cool_sheep(cooldowns, eid)
             failed += 1
             continue
+        cooldowns.pop(eid, None)
         kills += 1
         # Standing attacks do not auto-collect (§4.6); only inventory deltas count as wool progress.
         state.invalidate_inventory()
@@ -264,6 +334,9 @@ def gather_bed_wool(ex, state, st, deadline, *, dedicated, weapon, settle_hop, a
                 state.refresh_inventory(ex.client)
                 got = wool_total(state) - before
                 break
+            if got <= 0 and monotonic() < deadline:
+                yield from collect_wool_drops(ex, state, _WOOLS, deadline=deadline, refresh=refresh_pickup, move=move)
+                got = wool_total(state) - before
         if got > 0:
             gained += got
             yield wool_pickup(state, got, eid, mode)

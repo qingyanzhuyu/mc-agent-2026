@@ -45,8 +45,8 @@ def forage_move(ex, pos, *, rng, timeout: float, reason: str, stop_on=None):
     return True
 
 
-def collect_visible_drops(ex, state, targets, *, deadline: float, radius: int, max_targets: int):
-    """只尝试可见、落点有承重和净空的掉落物，按背包实收更新状态。"""
+def collect_visible_drops(ex, state, targets, *, deadline: float, radius: int, max_targets: int, approach=None):
+    """有界拾取并复读背包；自定义 approach(pos) 须验证站位，发出移动才返回 True。"""
     if monotonic() >= deadline:
         return
     scan = scan_entities(ex, state, "item", radius=radius)
@@ -60,13 +60,19 @@ def collect_visible_drops(ex, state, targets, *, deadline: float, radius: int, m
         if _drop_name(entity) not in targets:
             continue
         cell = block_cell(pos)
-        if cell in attempted or not _standable_cell(ex, pos):
+        if cell in attempted:
             continue
-        timeout = min(4.0, deadline - monotonic())
-        if timeout <= 0:
-            break
+        if approach is not None:
+            if not (yield from approach(pos)):
+                continue
+        else:
+            if not _standable_cell(ex, pos):
+                continue
+            timeout = min(4.0, deadline - monotonic())
+            if timeout <= 0:
+                break
+            yield from forage_move(ex, pos, rng=0.5, timeout=timeout, reason="food_pickup")
         attempted.add(cell)
-        yield from forage_move(ex, pos, rng=0.5, timeout=timeout, reason="food_pickup")
         state.invalidate_inventory()
         state.refresh_inventory(ex.client)
 
