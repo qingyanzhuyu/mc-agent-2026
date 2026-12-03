@@ -8,26 +8,27 @@ from weakref import WeakKeyDictionary
 
 from ..cardhit import card_hit
 from ..runtime import EnvBlocked, Replan
-from .base import Param, Skill, rec
+from .base import Param, Skill, failure, rec
 from .camp_plan import empty_slot_count
 from .copper_furnace import (
-    COPPER_BATCH, _MAX_INDEPENDENT_BATCH, _WINDOW_ERRORS, _can_load, _can_work, _check_receipt,
-    _copper_deficit, _fresh_stance, _fuel_plan, _inspect, _iron_pending, _load, _load_deficit, _reachable, _recoverable,
+    COPPER_BATCH, COPPER_LEASE_RADIUS, _MAX_INDEPENDENT_BATCH, _WINDOW_ERRORS, _can_load, _can_work,
+    _check_receipt, _copper_deficit, _fresh_stance, _fuel_plan, _inspect, _iron_pending, _load, _load_deficit,
+    _reachable, _recoverable, nearby_copper_lease,
 )
 from .field import _fresh_block, _is_safe_support, place_block
 from .furnace_lease import FurnaceLease, collect_leased, lease_book_for
 from .iron_gear import _disposable_stack, copper_gear_candidates, copper_work_safe, has_outgrown_copper
 from .items import AIR, NAV_FAIL_CODES, bare
-from .mine_return import ensure_crafting_table_ready
+from .mine_return import _local_crafting_table
 from .mining import CARDINALS, matches_fluid
 from .nav import overlaps_player_aabb
 from .night_shelter import is_night_shelter_window, shelter_at_stance
 from .recipes import RECIPES, _ingredient_items, craft_recipe
 from .registry import register
-from .sightline import Cell, STATION_EYE_REACH, block_cell, eye_to_block_dist
+from .sightline import DIG_EYE_REACH, STATION_EYE_REACH, Cell, block_cell, can_reach_block, eye_to_block_dist
 from .t2_workstations import _find_adjacent_stand
 from .windows import window_amount
-from .workstations import record_placed_station
+from .workstations import can_reclaim_station, reclaim_field_station, record_placed_station
 from .world_memo import memo_for
 
 _STATIONS = ("blast_furnace", "furnace")
@@ -35,7 +36,7 @@ _PLACE_AIR = AIR - {"void_air"}
 _STONE_INGREDIENT, _STONE_COST = RECIPES["furnace"].ingredients[0]
 _STONE = _ingredient_items(_STONE_INGREDIENT)
 _PICKUP_RADIUS = 48
-_WAIT_RADIUS = 16
+_REUSE_RADIUS = 8
 _PICKUP_PAUSE = 60
 _SHELTER_PICKUP_PAUSE = 600
 _PICKUP_ROUTE_PAUSES = (_PICKUP_PAUSE, 600, 1200, 2400)
@@ -92,13 +93,15 @@ def _load_site_stock(state):
 
     reserved = reserved_item_counts(state)
     stone = sum(max(0, state.count(item) - reserved.get(item, 0)) for item in _STONE)
-    return sum(state.count(kind) for kind in _STATIONS), min(2, stone // _STONE_COST)
+    return _portable_furnaces(state), min(2, stone // _STONE_COST)
 
 
-def _allow_place(stock):
-    portable, craftable = stock
-    # If no furnace is carried, crafting one now must still leave a replacement for iron.
-    return portable > 1 or craftable >= (1 if portable else 2)
+def _portable_furnaces(state):
+    return sum(state.count(kind) for kind in _STATIONS)
+
+
+def _allow_place(portable):
+    return portable >= 2
 
 
 def _remote_pickup_block(st, deficit):
@@ -185,8 +188,7 @@ def _work(state, st, *, mark_remote_gate=False, local_pickup_only=False):
         return remote, 0
     if mark_remote_gate and denied_remote:
         card_hit("C-048", f"{denied_remote}，跳过远处到期铜炉")
-    if any(lease.consumer == COPPER_BATCH and eye_to_block_dist(st, lease.pos) <= _WAIT_RADIUS
-           for lease in book.active_leases(dimension=dim)):
+    if nearby_copper_lease(state, dim, origin):
         return None, 0  # Do not replace a nearby batch in flight or in pickup backoff.
     raw = min(deficit, state.count("raw_copper"), _MAX_INDEPENDENT_BATCH)
     minimum = min(_MIN_BATCH, deficit)
@@ -195,8 +197,9 @@ def _work(state, st, *, mark_remote_gate=False, local_pickup_only=False):
     stock = _load_site_stock(state)
     if any(entry.blocks(origin, stock, now) for entry in _load_backoffs.get(state, {}).get(scope, ())):
         return None, 0
+    reuse_radius = STATION_EYE_REACH if shelter else _REUSE_RADIUS
     if (shelter or not any(stock)) and not any(
-            eye_to_block_dist(st, pos) <= STATION_EYE_REACH and book.get_lease(pos, dimension=dim) is None
+            eye_to_block_dist(st, pos) <= reuse_radius and book.get_lease(pos, dimension=dim) is None
             for kind in _STATIONS for pos in memo_for(state).stations(kind, dimension=dim)):
         return None, 0
     return None, raw
@@ -246,79 +249,153 @@ def _defer_load(state, st, scope, *, reserve_furnace=False, table_origin=None):
         reason = "附近没有可达空炉或安全放炉位"
     card_hit("C-048", reason)
     raise CopperLoadSiteBlocked(reason, missing_predicate="station_ready:furnace",
-                                searched_volume="半径 5 格和相邻三层台阶", wake_on="cell_or_inventory_changed")
+                                searched_volume="半径 8 格和相邻三层台阶", wake_on="cell_or_inventory_changed")
 
 
-def _load_at_stance(ex, state, st, scope, epoch):
+def _load_existing(ex, state, st, scope, epoch, source):
     dim = scope[0]
-    source = "无待炼铁料，独立装炉"
-    stations = ex.client.find_blocks(types=list(_STATIONS), radius=5, limit=8).get("blocks") or ()
-    for row in stations:
-        pos, kind = row.get("pos"), bare(row.get("name"))
-        if not isinstance(pos, (list, tuple)) or len(pos) != 3 or kind not in _STATIONS:
-            continue
-        if not _can_load(ex, state, st, pos, dim):
-            continue
+    book = lease_book_for(state)
+    stations = ex.client.find_blocks(types=list(_STATIONS), radius=_REUSE_RADIUS, limit=8).get("blocks") or ()
+    distant = []
+
+    def load(pos, kind):
+        if not _can_load(ex, state, state.snapshot(), pos, dim):
+            return None
         try:
             view = yield from _inspect(ex, state, pos, kind, dim)
         except Replan as err:
             if not _recoverable(err, _WINDOW_ERRORS):
                 raise
+            yield rec("window_view", target={"pos": list(pos)}, error_code=failure(err)[0])
+            return None
+        return (yield from _load(ex, state, pos, kind, view, scope=scope, epoch=epoch, minimum=_MIN_BATCH, source=source))
+
+    for row in stations:
+        pos, kind = row.get("pos"), bare(row.get("name"))
+        if not isinstance(pos, (list, tuple)) or len(pos) != 3 or kind not in _STATIONS:
             continue
-        lease = yield from _load(ex, state, pos, kind, view, scope=scope, epoch=epoch, minimum=_MIN_BATCH, source=source)
-        if lease is not None or not _copper_deficit(state):
+        if book.get_lease(pos, dimension=dim) is not None:
+            continue
+        if not _reachable(ex, state.snapshot(), pos):
+            distant.append((eye_to_block_dist(st, pos), tuple(pos), kind))
+            continue
+        if (lease := (yield from load(pos, kind))) is not None or not _copper_deficit(state):
             return lease
-        st = state.snapshot()
-    if has_outgrown_copper(state) or not _can_work(state, st, dim) or not _load_deficit(state, source):
+
+    if not distant:
+        return None
+    deadline = monotonic() + 5
+    for _, pos, kind in sorted(distant):
+        now = state.snapshot()
+        if (shelter_at_stance(state, now) is not None or _remote_pickup_block(now, _copper_deficit(state))
+                or not _can_work(state, now, dim)):
+            return None
+        if book.get_lease(pos, dimension=dim) is not None or nearby_copper_lease(state, dim, pos):
+            continue
+        if not _reachable(ex, now, pos):
+            stand = _find_adjacent_stand(
+                ex, pos, origin=st["pos"], max_dist=_REUSE_RADIUS,
+                stand_filter=lambda feet: _reachable(ex, {"pos": feet, "sneaking": now.get("sneaking")}, pos),
+            )
+            remaining = deadline - monotonic()
+            if stand is None or remaining < 1:
+                continue
+            dest = [stand[0] + 0.5, stand[1], stand[2] + 0.5]
+            try:
+                receipt = ex.move_to(pos=dest, rng=0, timeout=remaining, retries=0, stop_on=("hurt", "death"))
+            except Replan as err:
+                if not _recoverable(err, _MOVE_ERRORS):
+                    raise
+                yield rec("move_to", pos=dest, reason="copper_reuse", error_code=failure(err)[0])
+                _fresh_stance(ex, state, scope, epoch, settle=True)
+                continue
+            yield rec("move_to", receipt, pos=dest, reason="copper_reuse")
+            _check_receipt(receipt)
+            now = _fresh_stance(ex, state, scope, epoch, settle=True)
+            if shelter_at_stance(state, now) is not None:
+                return None
+        if (lease := (yield from load(pos, kind))) is not None:
+            card_hit("C-602", "短移复用 8 格近场铜炉，未另造炉")
+            return lease
+    return None
+
+
+def _load_at_stance(ex, state, st, scope, epoch):
+    dim = scope[0]
+    source = "无待炼铁料，独立装炉"
+    if (lease := (yield from _load_existing(ex, state, st, scope, epoch, source))) is not None:
+        return lease
+    st = _fresh_stance(ex, state, scope, epoch)
+    state.refresh_inventory(ex.client)
+    if (state.inventory_dirty or has_outgrown_copper(state) or not _can_work(state, st, dim)
+            or not _load_deficit(state, source)):
         return None
     if shelter_at_stance(state, st) is not None:
         _defer_load(state, st, scope)
-    if not _allow_place(_load_site_stock(state)):
+    portable, craftable = _load_site_stock(state)
+    if portable + craftable < 2:
         _defer_load(state, st, scope, reserve_furnace=True)
-    kind = next((name for name in _STATIONS if state.count(name)), None)
-    if kind is None:
-        if next(_placement_cells(ex, st), None) is None:
+
+    book = lease_book_for(state)
+
+    def placement_cells(now):
+        for cell in _placement_cells(ex, now):
+            if nearby_copper_lease(state, dim, cell):
+                card_hit("C-602", "安全放炉位附近已有活跃铜炉租约，不再放第二炉")
+            elif book.get_lease(cell, dimension=dim) is None:
+                yield cell
+
+    crafted_spare = False
+    if not _allow_place(portable):
+        if next(placement_cells(st), None) is None:
             _defer_load(state, st, scope)
         origin = block_cell(st["pos"])
         try:
-            table = yield from ensure_crafting_table_ready(ex, state, local_only=True)
+            table, _ = yield from _local_crafting_table(ex, state, can_supply=False)
         except Replan as err:
             if _recoverable(err, _TABLE_ERRORS):
                 _defer_load(state, _fresh_stance(ex, state, scope, epoch), scope, table_origin=origin)
             raise
         if table is None:
+            if portable == 1:
+                card_hit("C-602", "未核实可达工作台，不动用铁线最后一座便携炉")
             _defer_load(state, _fresh_stance(ex, state, scope, epoch), scope, table_origin=origin)
         st = _fresh_stance(ex, state, scope, epoch, settle=True)
         state.refresh_inventory(ex.client)
+        portable, craftable = _load_site_stock(state)
         if (state.inventory_dirty or has_outgrown_copper(state) or not _can_work(state, st, dim)
-                or not _load_deficit(state, source)
-                or not _allow_place(_load_site_stock(state))):
+                or shelter_at_stance(state, st) is not None or not _load_deficit(state, source)
+                or portable + craftable < 2):
             return None
-        try:
-            yield from craft_recipe(ex, state, "furnace", table_pos=table)
-        except Replan as err:
-            if _recoverable(err, _TABLE_ERRORS):
-                _defer_load(state, _fresh_stance(ex, state, scope, epoch), scope, table_origin=origin)
-            raise
+        if not _allow_place(portable):
+            if next(placement_cells(st), None) is None:
+                _defer_load(state, st, scope)
+            try:
+                yield from craft_recipe(ex, state, "furnace", goal_qty=2 - state.count("blast_furnace"), table_pos=table)
+            except Replan as err:
+                if _recoverable(err, _TABLE_ERRORS):
+                    _defer_load(state, _fresh_stance(ex, state, scope, epoch), scope, table_origin=origin)
+                raise
+            crafted_spare = True
+            card_hit("C-602", "用已有工作台合成额外熔炉，留够两座后才允许放铜炉")
         if entries := _load_backoffs.get(state, {}).get(scope):
             entries[:] = [entry for entry in entries if not entry.table_miss or not entry.matches(origin)]
-        kind = "furnace"
     st = _fresh_stance(ex, state, scope, epoch)
     state.refresh_inventory(ex.client)
     if (state.inventory_dirty or has_outgrown_copper(state) or not _can_work(state, st, dim)
             or shelter_at_stance(state, st) is not None
             or not _load_deficit(state, source)):
         return None
-    if not _allow_place(_load_site_stock(state)):
+    if not _allow_place(_portable_furnaces(state)):
         _defer_load(state, st, scope, reserve_furnace=True)
+    kind = ("furnace" if crafted_spare and state.count("furnace")
+            else next(name for name in _STATIONS if state.count(name)))
     origin = st["pos"]
     origin_y = block_cell(origin)[1]
     health, carried = state.hp, state.count(kind)
-    book = lease_book_for(state)
     last_place_failure = None
-    for pos in _placement_cells(ex, st):
-        if book.get_lease(pos, dimension=dim) is not None:
-            continue
+    newly_placed = True
+    for pos in placement_cells(st):
         if pos[1] != origin_y:
             card_hit("C-048", "铜炉使用有承重和净空的斜梯邻格")
         if last_place_failure is not None:
@@ -340,8 +417,9 @@ def _load_at_stance(ex, state, st, scope, epoch):
             if observed == kind:
                 card_hit("C-564", "放炉回执失败但已确认原格有炉，复用该炉")
                 record_placed_station(state, kind, pos, dimension=dim)
+                newly_placed = state.count(kind) < carried
                 break
-            if not observed or state.count(kind) != carried or not _allow_place(_load_site_stock(state)):
+            if not observed or state.count(kind) != carried or not _allow_place(_portable_furnaces(state)):
                 raise
             last_place_failure = err
             continue
@@ -354,7 +432,8 @@ def _load_at_stance(ex, state, st, scope, epoch):
     if not _can_load(ex, state, st, pos, dim):
         return None
     view = yield from _inspect(ex, state, pos, kind, dim)
-    return (yield from _load(ex, state, pos, kind, view, scope=scope, epoch=epoch, minimum=_MIN_BATCH, source=source))
+    return (yield from _load(ex, state, pos, kind, view, scope=scope, epoch=epoch, minimum=_MIN_BATCH,
+                             source=source, newly_placed=newly_placed))
 
 
 def _defer_pickup(state, scope, lease: FurnaceLease, *origins, route_failure=False):
@@ -368,6 +447,46 @@ def _defer_pickup(state, scope, lease: FurnaceLease, *origins, route_failure=Fal
     else:
         delays.update({(scope, lease.pos, origin): now + _PICKUP_PAUSE for origin in origins})
     _pickup_backoffs[state] = delays
+
+
+def _reclaim_copper_furnace(ex, state, lease, scope, epoch):
+    pos, kind, dim = lease.pos, lease.station_kind, lease.dimension
+
+    def can_salvage(st):
+        return (not state.inventory_dirty and state.count("furnace") < 2
+                and (bool(empty_slot_count(state)) or 0 < state.count(kind) < 64)
+                and copper_work_safe(state, st) and shelter_at_stance(state, st) is None
+                and can_reclaim_station(state, kind, pos, dimension=dim, newly_placed=lease.newly_placed)[0]
+                and can_reach_block(ex, st, pos, reach=DIG_EYE_REACH, reject_waterlogged=True))
+
+    st = _fresh_stance(ex, state, scope, epoch)
+    state.refresh_inventory(ex.client)
+    if not can_salvage(st):
+        return
+    before = state.count(kind)
+
+    def before_dig():
+        st = _fresh_stance(ex, state, scope, epoch)
+        state.refresh_inventory(ex.client)
+        if not can_salvage(st) or bare(_fresh_block(ex, pos).get("name")) != kind:
+            return False
+        try:
+            view = yield from _inspect(ex, state, pos, kind, dim)
+        except Replan as err:
+            if not _recoverable(err, _WINDOW_ERRORS):
+                raise
+            return False
+        sections = view.get("sections") or {}
+        if ((view.get("info") or {}).get("burning") is not False
+                or any(sections.get(slot) != [] for slot in ("input", "fuel", "output"))):
+            return False
+        st = _fresh_stance(ex, state, scope, epoch)
+        state.refresh_inventory(ex.client)
+        return can_salvage(st) and bare(_fresh_block(ex, pos).get("name")) == kind
+
+    if (yield from reclaim_field_station(ex, state, kind, pos, dimension=dim, newly_placed=lease.newly_placed,
+                                         before_dig=before_dig)) and state.count(kind) > before:
+        card_hit("C-602", "取铜后收回已熄火且三槽清空的便携炉")
 
 
 def _pickup(ex, state, st, lease, scope, epoch, *, local_pickup_only):
@@ -410,7 +529,7 @@ def _pickup(ex, state, st, lease, scope, epoch, *, local_pickup_only):
             raise Replan("铜炉周围没有视线通畅的安全站位")
         dest = [stand[0] + 0.5, stand[1], stand[2] + 0.5]
         card_hit("C-559", "移动到已确认可交互的铜炉站位中心并复查落地")
-        if distance > _WAIT_RADIUS:
+        if distance > COPPER_LEASE_RADIUS:
             card_hit("C-048", f"回收旧半径外的到期铜炉（{distance:.1f} 格）")
         try:
             result = ex.move_to(pos=dest, rng=0, timeout=25, retries=0, stop_on=("hurt", "death"))
@@ -485,6 +604,8 @@ def _pickup(ex, state, st, lease, scope, epoch, *, local_pickup_only):
         card_hit("C-048", f"从异步铜炉领取 {collected} 铜锭")
     if lease_pending:
         _defer_pickup(state, scope, lease, origin, block_cell(state.pos))
+    elif collected and lease.newly_placed and not local_pickup_only:
+        yield from _reclaim_copper_furnace(ex, state, lease, scope, epoch)
 
 
 @register
