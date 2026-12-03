@@ -326,6 +326,41 @@ class TerrainTreadTest(unittest.TestCase):
                          dict.fromkeys(range(4, 20), 1))
         self.assertFalse(self.gateway.reads)
 
+    def _return_during_section_token_race(self, spent_tokens):
+        state = self.ex.state
+        self.gateway.position = [5.5, 62, 5.5]
+        self.gateway.blocks[(5, 61, 5)] = "stone"
+        state.set_status(self.client.status())
+        surface_return.remember_underground(state)
+
+        view = self.client.terrain_view
+        clock = view.now
+        # Prime the stance and one far section without consuming scan-time tokens.
+        view.prefetch([(5, y, 5) for y in (61, 62, 304)])
+        clock.advance(1.0)
+        view.prefetch([(16 * i, 64, 16) for i in range(-7, -7 + spent_tokens)])
+        started_at = clock()
+
+        def competing_scan(delay):
+            clock.advance(delay)
+            if clock() - started_at == 1.0:
+                # A competing observer wins the first wakeup and takes the returned tokens.
+                view.prefetch([(16 * i, 64, 32) for i in range(-7, 8)])
+
+        with patch.object(surface_return.time, "sleep", side_effect=competing_scan):
+            records = drive(ReturnToSurface(), self.ex, state)
+
+        self.assertEqual(records[-1]["op"], "surface_confirmed")
+        self.assertEqual(surface_return.confirmed_surface(state), (5, 62, 5))
+        self.assertLessEqual(clock() - started_at, 2.1)
+        self.assertFalse(self.gateway.reads)
+
+    def test_return_survives_token_expiry_at_first_sky_section(self):
+        self._return_during_section_token_race(spent_tokens=15)  # First sky section starts at Y=64.
+
+    def test_return_survives_token_expiry_partway_up_open_sky(self):
+        self._return_during_section_token_race(spent_tokens=5)
+
     def test_missing_near_sky_section_recovers_the_roof_with_one_batch(self):
         roof = (5, 70, 5)
         self.gateway.blocks[roof] = "stone"

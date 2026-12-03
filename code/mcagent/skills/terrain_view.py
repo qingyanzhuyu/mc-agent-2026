@@ -164,7 +164,8 @@ class TerrainView:
         return True
 
     def _load(self, key: _Key, indexes: Iterable[int], since: float, *, force: bool,
-              record_recent_reuse: bool = False, token_wait_until: float | None = None) -> bool:
+              record_recent_reuse: bool = False, token_wait_until: float | None = None,
+              on_token_timeout: Callable[[], None] | None = None) -> bool:
         waiting_epoch = None
         while True:
             with self._lock:
@@ -191,6 +192,8 @@ class TerrainView:
                     return False
                 ready_at = self._issued[0] + _SECTION_WINDOW_S
                 if ready_at > token_wait_until:
+                    if on_token_timeout is not None:
+                        on_token_timeout()
                     return False
                 waiting_epoch = self._scope_epoch
             # Wait only on local token denial, never on a gateway error or under the view lock.
@@ -353,6 +356,7 @@ class TerrainView:
         self, cells: Iterable[Cell], *, force: bool = False, dimension: str | None = None,
         opaque: Collection[Cell] | bool = (), max_age_s: float | None = None,
         token_wait_until: float | None = None,
+        on_token_timeout: Callable[[], None] | None = None,
     ) -> dict[Cell, str]:
         """Read a name snapshot without reconstructing /get_block fields.
 
@@ -360,6 +364,7 @@ class TerrainView:
         stale section reads never yield an opaque solid marker.
         A bounded age tightens per-cell TTLs; force still requires a new sample.
         token_wait_until uses the view clock and bounds waiting for a local token only.
+        on_token_timeout only records expiry; it runs under the view lock.
         """
         with self._lock:
             dim, epoch = self._dimension, self._scope_epoch
@@ -372,7 +377,7 @@ class TerrainView:
         for section, group in self._groups(cells).items():
             key = dim, section
             if not self._load(key, group, since, force=force, record_recent_reuse=not force and max_age_s is not None,
-                              token_wait_until=token_wait_until):
+                              token_wait_until=token_wait_until, on_token_timeout=on_token_timeout):
                 continue
             with self._lock:
                 if epoch != self._scope_epoch:

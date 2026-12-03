@@ -36,11 +36,12 @@ def has_terrain_view(client) -> bool:
 
 def section_names(client, cells: Iterable[Cell], *, reason: str, dimension: str | None = None,
                   force: bool = False, max_age_s: float | None = None,
-                  token_wait_until: float | None = None) -> dict[Cell, str]:
+                  token_wait_until: float | None = None,
+                  on_token_timeout: Callable[[], None] | None = None) -> dict[Cell, str]:
     """Prefetch each relevant section once, then use the returned local snapshot."""
     if has_terrain_view(client) and (names := client.terrain_view.prefetch_names(
         cells, dimension=dimension, force=force, opaque=True, max_age_s=max_age_s,
-        token_wait_until=token_wait_until,
+        token_wait_until=token_wait_until, on_token_timeout=on_token_timeout,
     )):
         card_hit('C-488', reason)
         return names

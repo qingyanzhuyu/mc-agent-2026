@@ -305,6 +305,14 @@ def _sky_obstruction(ex, cell, *, force=True, max_rise=None):
     use_sections = has_terrain_view(client)
     # A full surface column needs 16 sections; local tokens return after one second.
     token_wait_until = client.terrain_view.now() + 1.1 if use_sections else None  # card_hit: 无（仅调整等待上限）
+    can_extend_wait = low < 128 and max_rise is None
+    dimension = ex.state.st.get("dimension") if use_sections else None
+    token_timed_out = False
+
+    def note_token_timeout():
+        nonlocal token_timed_out
+        token_timed_out = True
+
     reason = "返表天空列读取区块段"
     used_batch = False
     while lo < top:
@@ -313,8 +321,18 @@ def _sky_obstruction(ex, cell, *, force=True, max_rise=None):
         cells = [(x, h, z) for h in range(lo, hi)]
         refresh = force and lo < low + 24
         if use_sections:
-            names = section_names(client, cells, reason=reason, dimension=ex.state.st.get("dimension"),
-                                  force=refresh, token_wait_until=token_wait_until)
+            names = section_names(client, cells, reason=reason, dimension=dimension, force=refresh,
+                                  token_wait_until=token_wait_until,
+                                  on_token_timeout=note_token_timeout if can_extend_wait else None)
+            if token_timed_out and can_extend_wait:
+                # A competing observer can take the tokens we just waited for.
+                # Allow one more refill for the whole column before falling back.
+                can_extend_wait = False
+                token_wait_until += 1.0
+                names = section_names(client, cells, reason=reason, dimension=dimension, force=refresh,
+                                      token_wait_until=token_wait_until)
+                if names:
+                    card_hit("C-736", "返表天空列缺段，延长令牌窗口后补齐区块段证据")
             if names:
                 card_hit("C-594", "返表天空列使用区块段验证净空与顶板")
             snapshots = {}
