@@ -18,7 +18,7 @@ from mcagent.skills.t2_overworld import (
     SniperDuel, SummonIronGolem, TameAnimal,
 )
 from mcagent.skills.testing import GridWorld, drive
-from mcagent.skills.world_memo import memo_for, reset_all_world_memos
+from mcagent.skills.world_memo import WorldResourceMemo, memo_for, reset_all_world_memos
 
 
 def _flat_floor(x0=-5, x1=5, z0=-5, z1=5, y=63, block="stone"):
@@ -71,6 +71,8 @@ class OverworldTestWorld(GridWorld):
         block = super().get_block(pos)
         if tuple(pos) in self.honey_levels:
             block["properties"] = {"honey_level": self.honey_levels[tuple(pos)]}
+        elif block["name"] in ("campfire", "soul_campfire"):
+            block["properties"] = {"lit": True}
         return block
 
     def find_blocks(self, types=None, radius=16, limit=20, properties=None, mature=None):
@@ -762,10 +764,10 @@ class HarvestHoneyAndWaxTests(unittest.TestCase):
                 self.assertEqual(state.count("honeycomb"), 2)
                 self.assertEqual(world.blocks[copper], "waxed_copper_block")
 
-    def test_honey_places_campfire_beneath_nest_before_interacting(self):
+    def test_honey_steps_aside_to_place_campfire_beneath_nest_before_interacting(self):
         blocks = _flat_floor()
         blocks[(2, 66, 0)] = "bee_nest"
-        world = OverworldTestWorld(blocks=blocks, items={"campfire": 1, "glass_bottle": 1},
+        world = OverworldTestWorld(pos=(2.5, 64.0, 0.5), blocks=blocks, items={"campfire": 1, "glass_bottle": 1},
                                    honey_levels={(2, 66, 0): 5})
         ex, state = world.session()
         skill = HarvestHoneyAndWax(mode="honey")
@@ -776,18 +778,60 @@ class HarvestHoneyAndWaxTests(unittest.TestCase):
         self.assertEqual(ops[1], ("interact", "glass_bottle", [2, 66, 0]))
         self.assertEqual(skill.verify_done(state), "")
 
-    def test_honey_replans_without_campfire_spot_and_env_blocked_without_nest(self):
-        blocks = _flat_floor()
-        blocks[(2, 67, 0)] = "bee_nest"
-        for y in (64, 65, 66):
-            blocks[(2, y, 0)] = "oak_log"  # no AIR cell beneath nest
-        world = OverworldTestWorld(blocks=blocks, items={"campfire": 1, "glass_bottle": 1},
-                                   honey_levels={(2, 67, 0): 5})
+    def test_wax_on_clears_only_leaves_and_places_five_below_nest(self):
+        nest, leaf, fire, log, copper = (2, 69, 0), (2, 65, 0), (2, 64, 0), (2, 63, 0), (4, 64, 1)
+        blocks = _flat_floor() | {
+            (1, 64, 0): "stone", nest: "bee_nest", leaf: "birch_leaves",
+            fire: "birch_leaves", log: "birch_log", copper: "copper_block",
+        }
+        world = OverworldTestWorld(pos=(1.5, 65.0, 0.5), blocks=blocks, honey_levels={nest: 5},
+                                   items={"campfire": 1, "shears": 1})
         ex, state = world.session()
-        with self.assertRaisesRegex(Replan, "营火"):
-            drive(HarvestHoneyAndWax(mode="honey"), ex, state)
-        self.assertFalse(any(c[0] == "interact" for c in world.calls))
+        drive(HarvestHoneyAndWax(mode="wax_on"), ex, state)
+        ops = [(op, args.get("item"), args["pos"]) for op, args in world.calls
+               if op in ("dig", "place", "interact")]
+        self.assertEqual(ops, [
+            ("dig", None, list(fire)), ("dig", None, list(leaf)),
+            ("place", "campfire", list(fire)), ("interact", "shears", list(nest)),
+            ("interact", "honeycomb", list(copper)),
+        ])
+        self.assertEqual(world.blocks[log], "birch_log")
+        self.assertEqual(world.blocks[copper], "waxed_copper_block")
 
+    def test_honey_cools_only_the_blocked_nest_and_retries_after_600s(self):
+        blocked, other, sideways = (2, 67, 0), (3, 66, 1), (3, 64, 0)
+        logs = {(2, y, 0): "oak_log" for y in (64, 65, 66)}
+        blocks = _flat_floor() | logs | {blocked: "bee_nest", sideways: "campfire"}
+        world = OverworldTestWorld(blocks=blocks, items={"campfire": 2, "glass_bottle": 2},
+                                   honey_levels={blocked: 5})
+        ex, state = world.session()
+        now = 100.0
+        memo = WorldResourceMemo(clock=lambda: now)
+        with patch.object(t2, "memo_for", return_value=memo):
+            with self.assertRaisesRegex(EnvBlocked, "缺少安全营火位置") as failed:
+                drive(HarvestHoneyAndWax(mode="honey"), ex, state)
+            self.assertEqual(failed.exception.wake_on, "cooldown")
+            self.assertFalse(any(op in ("dig", "place", "interact") for op, _ in world.calls))
+            self.assertTrue(logs.items() <= world.blocks.items())
+            with self.assertRaisesRegex(EnvBlocked, "营火位置仍在冷却"):
+                drive(HarvestHoneyAndWax(mode="honey"), ex, state)
+            self.assertFalse(any(op in ("move_to", "dig", "place", "interact") for op, _ in world.calls))
+
+            for log in logs:
+                del world.blocks[log]
+            world.blocks[other] = "beehive"
+            world.honey_levels[other] = 5
+            world.invalidate_block_cache(full=True)
+            now += 599.0
+            drive(HarvestHoneyAndWax(mode="honey"), ex, state)
+            self.assertEqual([args["pos"] for op, args in world.calls if op == "interact"], [list(other)])
+
+            now += 1.0
+            drive(HarvestHoneyAndWax(mode="honey"), ex, state)
+            self.assertEqual([args["pos"] for op, args in world.calls if op == "interact"],
+                             [list(other), list(blocked)])
+
+    def test_honey_env_blocked_without_nest(self):
         no_nest = OverworldTestWorld(blocks=_flat_floor(), items={"campfire": 1, "glass_bottle": 1})
         ex2, state2 = no_nest.session()
         with self.assertRaises(EnvBlocked):

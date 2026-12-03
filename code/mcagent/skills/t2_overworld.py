@@ -55,6 +55,9 @@ _LOG_TO_PLANK = {
 _LOG_ITEMS = tuple(_LOG_TO_PLANK.keys())
 _PLANK_ITEMS = tuple(dict.fromkeys((*_LOG_TO_PLANK.values(), "bamboo_planks")))
 _SIGN_RADIUS = 8
+_CAMPFIRES = ("campfire", "soul_campfire")
+_NEST_FIRE_COOLDOWN_S = 600.0
+_NEST_RESCAN_S = 60.0
 _UNWAXED_COPPER = ("copper_block", "exposed_copper", "weathered_copper", "oxidized_copper", "cut_copper",
                    "exposed_cut_copper", "weathered_cut_copper", "oxidized_cut_copper", "chiseled_copper", "copper_grate", "copper_bulb")
 _WAXED_COPPER = tuple(f"waxed_{c}" for c in _UNWAXED_COPPER)
@@ -113,7 +116,7 @@ def _inv_item(state, pred) -> str | None:
 
 def _count_logs(state) -> int: return sum(state.count(n) for n in _LOG_ITEMS)
 def _count_planks(state) -> int: return sum(state.count(n) for n in _PLANK_ITEMS)
-def _has_campfire(state) -> bool: return state.count("campfire") >= 1 or state.count("soul_campfire") >= 1
+def _has_campfire(state) -> bool: return any(state.count(item) >= 1 for item in _CAMPFIRES)
 
 
 def _can_craft_sticks(state, need: int, *, reserve_logs: int = 0, reserve_planks: int = 0) -> bool:
@@ -553,30 +556,105 @@ def _ensure_campfire(ex, state) -> str:
     return "campfire"
 
 
-def _ensure_campfire_under_nest(ex, state, npos: tuple[int, int, int]):
+def _lit_campfire(block: dict) -> bool:
+    return (bare(block.get("name")) in _CAMPFIRES
+            and (block.get("properties") or {}).get("lit") in (True, "true"))
+
+
+def _nest_fire_site(ex, npos):
+    # Java checks the vertical column of the nest; an adjacent fire cannot pacify it.
     nx, ny, nz = npos
-    cells = [(nx, ny - d, nz) for d in (1, 2, 3)]
-    already_has_campfire = _has_campfire(state)
-    site_cells = [(nx, ny - d, nz) for d in (1, 2, 3, 4)]
-    terrain = SkillTerrain(ex, site_cells if already_has_campfire else cells)
-    existing = any(terrain.name(c) in ("campfire", "soul_campfire") for c in cells)
-    if terrain.used_section:
-        card_hit("C-489", "蜂巢下使用分节地形查找现有营火")
-    if existing:
-        return
-    campfire_item = yield from _ensure_campfire(ex, state)
-    ox, oy, oz = _cell(state.refresh_status(ex.client, max_age_s=0)["pos"])
-    if not already_has_campfire:
-        terrain = SkillTerrain(ex, site_cells)
-    cpos = next((c for c in cells
-                 if terrain.is_air(c) and _is_safe_support(terrain.name((c[0], c[1] - 1, c[2])))
-                 and not ((nx, nz) == (ox, oz) and abs(c[1] - oy) <= 1)), None)
-    if terrain.used_section:
-        card_hit("C-489", "蜂巢下使用分节地形筛选营火放置点")
-    if cpos is None:
-        raise Replan("蜂巢正下方缺少安全营火位置")
-    yield from _approach(ex, state, cpos, reach=DIG_EYE_REACH, max_distance=16, is_block=True)
-    yield from place_block(ex, state, campfire_item, cpos)
+    column = [(nx, ny - depth, nz) for depth in range(1, 7)]
+    terrain = SkillTerrain(ex, column)
+    leaves = []
+    for i, pos in enumerate(column[:-1]):
+        name = terrain.name(pos)
+        if name in _CAMPFIRES and _lit_campfire(terrain.block(pos)):
+            return pos, leaves, True
+        if name.endswith("_leaves"):
+            leaves.append(pos)
+        elif name not in AIR:
+            break
+        floor = terrain.name(column[i + 1])
+        if _is_safe_support(floor) or floor in _LOG_TO_PLANK:
+            if terrain.used_section:
+                card_hit("C-489", "蜂巢下使用分节地形筛选营火放置点")
+            return pos, leaves, False
+    return None
+
+
+def _nest_fire_blocked(state, npos, reason):
+    memo_for(state).record_blocked_region(f"nest_campfire:{_dim(state)}", npos, ttl_s=_NEST_FIRE_COOLDOWN_S)
+    card_hit("C-785", f"蜂巢 {npos} 缺少安全营火位置，冷却 600 秒")
+    return EnvBlocked(f"{reason}（蜂巢 {npos}）", missing_predicate="campfire_site:bee_nest",
+                      searched_volume="蜂巢正下方 5 格", wake_on="cooldown", retry_after_s=_NEST_RESCAN_S)
+
+
+def _approach_nest_fire(ex, state, npos, pos):
+    try:
+        st = state.refresh_status(ex.client, max_age_s=0)
+        if overlaps_player_aabb(st["pos"], pos):
+            dest = _standable_near(ex, block_center(pos), st["pos"], DIG_EYE_REACH, target_block=pos)
+            if dest is None:
+                raise _blocked("营火位置附近无安全站位", "standable_approach", "营火附近")
+            yield from move_local(ex, state, dest, rng=0)
+            card_hit("C-785", f"移到烟柱旁站位以腾出蜂巢 {npos} 的营火操作格")
+        else:
+            yield from _approach(ex, state, pos, reach=DIG_EYE_REACH, max_distance=16, is_block=True)
+    except (EnvBlocked, LocalMoveMiss) as exc:
+        raise _nest_fire_blocked(state, npos, "营火位置附近无可达站位") from exc
+    st = state.refresh_status(ex.client, max_age_s=0)
+    if (not _grounded(ex, st) or overlaps_player_aabb(st["pos"], pos)
+            or not can_reach_block(ex, st, pos, reach=DIG_EYE_REACH, passable=_PASSABLE,
+                                   reject_waterlogged=True)):
+        raise _nest_fire_blocked(state, npos, "未确认可安全操作营火位置")
+    return st
+
+
+def _ensure_campfire_under_nest(ex, state, npos: tuple[int, int, int]):
+    site = _nest_fire_site(ex, npos)
+    if site is None:
+        raise _nest_fire_blocked(state, npos, "蜂巢正下方缺少安全营火位置")
+    cpos, leaves, existing = site
+    if not existing:
+        campfire_item = yield from _ensure_campfire(ex, state)
+    for pos in reversed(leaves):
+        st = yield from _approach_nest_fire(ex, state, npos, pos)
+        block = observe_block(ex, pos, force=True)
+        if bare(block.get("name")) in AIR:
+            continue
+        if (not bare(block.get("name")).endswith("_leaves") or block.get("diggable") is False
+                or (block.get("properties") or {}).get("waterlogged") in (True, "true")
+                or pos in _support_cells(st["pos"])):
+            raise _nest_fire_blocked(state, npos, "营火烟路树叶不可安全清理")
+        receipt = ex.dig(list(pos), collect=False, stop_on=("hurt", "death"))
+        voxel_cache_for(state).invalidate(pos, dimension=_dim(state))
+        card_hit("C-785", f"为蜂巢 {npos} 清理营火烟路树叶 {pos}")
+        yield rec("dig", receipt, pos=list(pos))
+        if receipt.get("interrupted_by") or receipt.get("dimension_changed"):
+            raise Replan("清理营火烟路中断")
+        if bare(observe_block(ex, pos, force=True).get("name")) not in AIR:
+            raise _nest_fire_blocked(state, npos, "清理树叶后未确认营火烟路净空")
+    if not existing:
+        yield from _approach_nest_fire(ex, state, npos, cpos)
+        fire = yield from place_block(ex, state, campfire_item, cpos)
+        if not _lit_campfire(fire):
+            raise _nest_fire_blocked(state, npos, "放置后未确认营火点燃")
+    if npos[1] - cpos[1] >= 4:
+        card_hit("C-785", f"使用蜂巢正下方第 {npos[1] - cpos[1]} 格的营火")
+
+
+def _prepare_smoked_nest(ex, state, npos, radius):
+    harvest_pos = tuple(state.pos)
+    yield from _ensure_campfire_under_nest(ex, state, npos)
+    st = state.refresh_status(ex.client, max_age_s=0)
+    if (tuple(st["pos"]) != harvest_pos
+            and not can_reach_block(ex, st, npos, reach=STATION_EYE_REACH, passable=_PASSABLE)
+            and _standable_cell(ex, harvest_pos)
+            and can_reach_block(ex, harvest_pos, npos, reach=STATION_EYE_REACH, passable=_PASSABLE)):
+        yield from move_local(ex, state, harvest_pos, rng=0, max_distance=radius)
+        card_hit("C-785", f"营火就绪后返回蜂巢 {npos} 的可采集站位")
+    yield from _approach(ex, state, npos, reach=STATION_EYE_REACH, max_distance=radius, is_block=True)
 
 
 def _pick_smelt_fuel(state, need_items: int) -> tuple[str, int, int] | None:
@@ -1255,11 +1333,20 @@ class HarvestHoneyAndWax(_OverworldSkill):
         return self._can_wax_off(state)
 
     def _find_full_nest(self, ex, state, radius: int):
-        hits = yield from _scan_req_or_landmark(
+        scanned = yield from _scan_req_or_landmark(
             ex, state, ("bee_nest", "beehive"), radius, "未找到蜂巢或蜂箱",
             "visible_block:bee_nest", landmark="bee_nest",
         )
         memo, dimension = memo_for(state), _dim(state)
+        hits = []
+        for hit in scanned:
+            if memo.is_region_blocked(f"nest_campfire:{dimension}", hit["pos"]):
+                card_hit("C-785", f"跳过营火位置仍在冷却的蜂巢 {hit['pos']}")
+            else:
+                hits.append(hit)
+        if not hits:
+            raise EnvBlocked("附近蜂巢的营火位置仍在冷却", missing_predicate="campfire_site:bee_nest",
+                             searched_volume=f"半径 {radius} 格", wake_on="cooldown", retry_after_s=_NEST_RESCAN_S)
         unknown_level = False
         for idx, hit in enumerate(hits):
             level = str((hit.get("properties") or {}).get("honey_level"))
@@ -1305,9 +1392,7 @@ class HarvestHoneyAndWax(_OverworldSkill):
             result = yield from craft_recipe(ex, state, "shears")
             if result["gained"] > 0:
                 card_hit("C-697", "用 2 个铁锭就地合剪刀以采蜜脾")
-        yield from _ensure_campfire_under_nest(ex, state, npos)
-        yield from _approach(ex, state, npos, reach=STATION_EYE_REACH, max_distance=radius,
-                             is_block=True, passable=_PASSABLE)
+        yield from _prepare_smoked_nest(ex, state, npos, radius)
         before_hc = state.count("honeycomb")
         ev = yield from use_item_on(ex, state, npos, "shears")
         if state.count("honeycomb") <= before_hc:
@@ -1371,8 +1456,7 @@ class HarvestHoneyAndWax(_OverworldSkill):
                     card_hit("C-697", "把 3 块玻璃合成为一批采蜜用玻璃瓶")
             npos = yield from self._find_full_nest(ex, state, radius)
             yield from _approach(ex, state, npos, reach=STATION_EYE_REACH, max_distance=radius, is_block=True)
-            yield from _ensure_campfire_under_nest(ex, state, npos)
-            yield from _approach(ex, state, npos, reach=STATION_EYE_REACH, max_distance=radius, is_block=True)
+            yield from _prepare_smoked_nest(ex, state, npos, radius)
             before_hb = state.count("honey_bottle")
             yield from _use_check(ex, state, npos, "glass_bottle", lambda ev: state.count("honey_bottle") > before_hb or ev["receipt"].get("changed") is True, "采蜜后未确认获得蜂蜜瓶")
         elif mode == "wax_on":
