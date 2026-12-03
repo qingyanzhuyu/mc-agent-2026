@@ -747,8 +747,8 @@ class CopperAgeSmeltingTests(unittest.TestCase):
                     drive(SmeltCopper(), ex, state)
                     self.assertEqual(state.count("copper_ingot"), 3)
 
-    def test_first_table_miss_blocks_loading_until_move_table_stock_or_deadline(self):
-        for wake in ("move", "table", "planks", "deadline"):
+    def test_first_table_miss_blocks_loading_until_table_stock_or_deadline(self):
+        for wake in ("table", "planks", "deadline"):
             with self.subTest(wake=wake):
                 world, ex, state = self.furnace_placement_site(furnaces=1, cobblestone=16)
                 world.items["oak_planks"] = 3
@@ -763,13 +763,7 @@ class CopperAgeSmeltingTests(unittest.TestCase):
                     state.set_inventory(world.inventory())
                     self.assertEqual(_work(state, state.snapshot()), (None, 0))
 
-                    if wake == "move":
-                        world.st["pos"][0] += 3
-                        state.set_status(world.status())
-                        self.assertEqual(_work(state, state.snapshot()), (None, 0))
-                        world.st["pos"][0] += 1
-                        state.set_status(world.status())
-                    elif wake == "table":
+                    if wake == "table":
                         world.items["crafting_table"] = 1
                         state.set_inventory(world.inventory())
                     elif wake == "planks":
@@ -780,6 +774,23 @@ class CopperAgeSmeltingTests(unittest.TestCase):
                         self.assertEqual(_work(state, state.snapshot()), (None, 0))
                         now += 1
                     self.assertEqual(_work(state, state.snapshot()), (None, 8))
+
+    def test_table_miss_still_blocks_after_scouting_eight_cells(self):
+        world, ex, state = self.furnace_placement_site(
+            furnaces=1, cobblestone=16, blocks={(x, 63, 0): "stone" for x in range(2, 13)},
+        )
+        now = 5000
+        with patch("mcagent.skills.copper_smelt.monotonic", side_effect=lambda: now):
+            with self.assertRaisesRegex(CopperLoadSiteBlocked, "没有找到已核实可达的工作台"):
+                drive(SmeltCopper(), ex, state)
+
+            now += 29
+            start_x = world.st["pos"][0]
+            for distance, raw in ((8, 0), (11, 0), (12, 8)):
+                with self.subTest(distance=distance):
+                    world.st["pos"][0] = start_x + distance
+                    state.set_status(world.status())
+                    self.assertEqual(_work(state, state.snapshot()), (None, raw))
 
     def test_two_failed_table_setups_defer_the_load_stance_for_180_seconds(self):
         for table in (False, True):

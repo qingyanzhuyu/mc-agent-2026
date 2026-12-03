@@ -67,7 +67,7 @@ class _LoadBackoff:
 
     def matches(self, cell):
         if self.table_stock is not None:
-            return math.dist(cell, self.origin) < 4 or math.dist(cell, self.end) < 4
+            return math.dist(cell, self.origin) < 12 or math.dist(cell, self.end) < 12
         return math.dist(cell, self.origin) <= 2 or math.dist(cell, self.end) <= 2
 
     def stock_still_blocks(self, state, stock):
@@ -79,7 +79,11 @@ class _LoadBackoff:
                 and (had_planks or not _has_table_planks(state)))
 
     def blocks(self, state, cell, stock, now):
-        return self.until > now and self.matches(cell) and self.stock_still_blocks(state, stock)
+        blocked = self.until > now and self.matches(cell) and self.stock_still_blocks(state, stock)
+        if (blocked and self.table_stock is not None
+                and math.dist(cell, self.origin) >= 4 and math.dist(cell, self.end) >= 4):
+            card_hit("C-685", "移出旧 4 格退避范围后仍跳过铜炉重复寻台")
+        return blocked
 
 
 class CopperLoadSiteBlocked(EnvBlocked):
