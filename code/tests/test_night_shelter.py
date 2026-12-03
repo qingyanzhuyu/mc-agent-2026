@@ -27,7 +27,7 @@ class NightShelterPitTests(unittest.TestCase):
         snap.update((cell, {"name": name}) for cell, name in blocks.items())
         return planner(snap, *_ORIGIN, has_pick=False, inv_caps=2)
 
-    def test_vertical_pits_require_full_walls_at_head_and_feet(self):
+    def test_vertical_pits_require_closed_walls_at_head_and_feet(self):
         x, y, z = _ORIGIN
         for planner, depth in _PITS:
             ground = _flat_ground("dirt")
@@ -40,10 +40,15 @@ class NightShelterPitTests(unittest.TestCase):
                 with self.subTest(depth=depth, gap=gap):
                     self.assertIsNone(self._plan(planner, {**ground, gap: "air"}))
 
-            for material in ("stone_slab", "oak_fence", "oak_leaves", "mud", "unknown"):
+            for material in ("stone_slab", "oak_fence", "oak_leaves", "dirt_path", "farmland", "soul_sand", "unknown"):
                 with self.subTest(depth=depth, material=material):
                     wall = (x - 1, y + 1 - depth, z)
                     self.assertIsNone(self._plan(planner, {**ground, wall: material}))
+
+            for material in ("mud", "muddy_mangrove_roots"):
+                with self.subTest(depth=depth, material=material):
+                    wall = (x - 1, y + 1 - depth, z)
+                    self.assertEqual(self._plan(planner, {**ground, wall: material})["stand_y"], y - depth)
 
     def test_probe_rejects_cross_section_opening_without_point_reads(self):
         x, y, z = _ORIGIN

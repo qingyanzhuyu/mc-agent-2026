@@ -21,6 +21,7 @@ from mcagent.skills.field import scan_blocks
 from mcagent.skills.night_shelter import (
     SHELTER_DAWN_TICK, NightShelter, NightShelterLandingBlocked, NightShelterSiteBlocked,
     can_dig_night_shelter, is_night_shelter_window,
+    _probe_shelter,
 )
 from mcagent.skills.scripted_world import ScriptedWorld
 from mcagent.skills.shelter_work import shelter_work_candidates
@@ -127,6 +128,41 @@ class _ShelterGridWorld(GridWorld):
         if cell == (int(px // 1), int(py // 1) - 1, int(pz // 1)):
             self.st["pos"] = [px, py - 1.0, pz]
         return res
+
+
+class _MangroveShelterWorld(_ShelterGridWorld):
+    """Report the 14/16-block mud collision height; roots and stone stand at full height."""
+
+    def __init__(self, *, soil="mud", bottom="stone", surface_y=63, miss_first_drop=False):
+        super().__init__(
+            blocks={(x, y + surface_y - 64, z): soil if y >= 61 else name
+                    for (x, y, z), name in _flat_terrain().items()},
+            pos=(0.5, surface_y - 0.125 if soil == "mud" else surface_y, 0.5),
+            tod_seq=[18000],
+        )
+        self.blocks[0, surface_y - 4, 0] = bottom
+        self.miss_first_drop = miss_first_drop
+
+    def dig(self, pos, collect=True, *, stop_on=None):
+        px, py, pz = self.st["pos"]
+        x, y, z = pos
+        below = (x, y - 1, z)
+        underfoot = (x, z) == (math.floor(px), math.floor(pz)) and (
+            py == y + (0.875 if self.blocks.get(tuple(pos)) == "mud" else 1)
+        )
+        result = super().dig(pos, collect=collect and not (
+            self.miss_first_drop and not self.calls
+        ), stop_on=stop_on)
+        if underfoot:
+            self.st["pos"] = [px, y - (0.125 if self.blocks.get(below) == "mud" else 0), pz]
+        return result
+
+    def move_to(self, *args, **kwargs):
+        result = super().move_to(*args, **kwargs)
+        x, y, z = self.st["pos"]
+        if y.is_integer() and self.blocks.get((math.floor(x), int(y) - 1, math.floor(z))) == "mud":
+            self.st["pos"][1] -= 0.125
+        return {**result, "pos": self.st["pos"].copy()}
 
 
 class _FirstShelterDropWorld(_ShelterGridWorld):
@@ -614,6 +650,57 @@ class NightShelterSkillTests(unittest.TestCase):
         self.assertIsNone(state.get_sealed_shelter())
         self.assertEqual(sk.verify_done(state), "")
         self.assertGreaterEqual(w.st["pos"][1], 63.0)
+
+    def test_mangrove_site_preflights_barehand_shaft_but_not_flooded_wall(self) -> None:
+        for soil in ("mud", "muddy_mangrove_roots"):
+            with self.subTest(soil=soil):
+                world = _MangroveShelterWorld(soil=soil)
+                ex, state = world.session()
+                kwargs = dict(dim="overworld", has_pick=False, inv_caps=0, allow_vertical=True, spawn=None,
+                              failed_entries=(), fresh_landing=True)
+
+                plan, _, coastal = _probe_shelter(ex, state, (0, 63, 0), **kwargs)
+                self.assertIsNotNone(plan)
+                self.assertEqual(plan["mode"], "dig3_fill1")
+                self.assertFalse(coastal)
+
+                world.blocks[1, 62, 0] = "water"
+                plan, _, coastal = _probe_shelter(ex, state, (0, 63, 0), **kwargs)
+                self.assertIsNone(plan)
+                self.assertTrue(coastal)
+
+    def test_barehand_mangrove_shaft_seals_and_exits(self) -> None:
+        for soil, bottom, surface_y, miss_first_drop in (
+            ("mud", "stone", 63, False),
+            ("mud", "mud", 65, True),
+            ("muddy_mangrove_roots", "stone", 63, False),
+        ):
+            with self.subTest(soil=soil, bottom=bottom, miss_first_drop=miss_first_drop):
+                world = _MangroveShelterWorld(
+                    soil=soil, bottom=bottom, surface_y=surface_y, miss_first_drop=miss_first_drop,
+                )
+                ex, state = world.session()
+                shelter = NightShelter(poll_interval_s=0)
+
+                def through_dawn():
+                    for step in shelter.run(ex, state):
+                        if step["op"] == "shelter_wait":
+                            self.assertEqual(world.st["pos"][1], 61.875 if bottom == "mud" else surface_y - 3)
+                            self.assertEqual(state.get_sealed_shelter()["kind"], "dig3_fill1")
+                            self.assertEqual(world.blocks[0, surface_y - 1, 0], soil)
+                            world.set_dawn(23600)
+                        yield step
+
+                with patch("mcagent.skills.night_shelter.time.sleep"):
+                    steps = drive(through_dawn(), ex, state)
+
+                self.assertEqual(world.calls[:4], [
+                    ("dig", {"pos": [0, surface_y - d, 0]}) for d in (1, 2, 3)
+                ] + [("place", {"item": soil, "pos": [0, surface_y - 1, 0]})])
+                self.assertIn("shelter_wait", [step["op"] for step in steps])
+                self.assertEqual(world.blocks[0, surface_y - 4, 0], bottom)
+                self.assertIsNone(state.get_sealed_shelter())
+                self.assertGreaterEqual(world.st["pos"][1], surface_y - 0.125)
 
     def test_low_coastal_water_blocks_vertical_shelter_but_dry_site_does_not(self) -> None:
         for water_y in (None, 62, 61):
