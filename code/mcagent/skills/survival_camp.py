@@ -272,7 +272,9 @@ def _bed_craft_blocker(state, status):
         dist = hostile.get("dist") if isinstance(hostile, Mapping) else None
         if type(dist) not in (int, float) or not math.isfinite(dist) or dist <= 24:
             return "24 格内有敌怪，先避险再合成床"
-    if status.get("armor_points") == 0:
+    from ..loop.subgoals import effective_armor_points
+
+    if effective_armor_points(state, status) <= 0.0:
         return "夜间露天无甲，先进入封闭掩体再合成床"
     if not safe_for_night_work(state, status, clear_dist=24.0):
         return "角色状态不适合夜间就地合成床"

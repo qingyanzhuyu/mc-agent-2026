@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
+from math import isfinite
 from typing import Any
 
+from ..cardhit import card_hit
 from ..runtime import State
 from ..skills.items import bare
 from ..skills.world_memo import BED_BLOCKS, CATEGORY_BLOCKS, memo_for
@@ -107,6 +109,41 @@ def _armor_points_for_item(name: str) -> int:
     if idx is not None and pts is not None:
         return pts[idx]
     return 0
+
+
+def _equipped_armor(inventory: Mapping[str, Any]) -> Iterable[Mapping[str, Any]]:
+    armor = inventory.get("armor")
+    if not isinstance(armor, Mapping):
+        return
+    # §3.2 slots first; retain the legacy piece-named slots accepted by raid readiness.
+    for piece in (
+        armor.get("head") or armor.get("helmet"),
+        armor.get("chest") or armor.get("torso") or armor.get("chestplate"),
+        armor.get("legs") or armor.get("leggings"),
+        armor.get("feet") or armor.get("boots"),
+    ):
+        if isinstance(piece, Mapping) and piece.get("name"):
+            count = piece.get("count", 1)
+            if _is_num(count) and count >= 1:
+                yield piece
+
+
+def effective_armor_points(state: State, status: Mapping[str, Any] | None = None) -> float:
+    """Take the higher of reported armor and confirmed worn armor (API §3.1–3.2)."""
+    if status is None:
+        status = state.snapshot()
+    raw = status.get("armor_points")
+    if not _is_num(raw) or not isfinite(raw):
+        raw = status.get("armor")
+    status_armor = float(raw) if _is_num(raw) and isfinite(raw) and raw > 0 else 0.0
+    if state.inventory_dirty:
+        return status_armor
+
+    inventory_armor = sum(_armor_points_for_item(piece.get("name")) for piece in _equipped_armor(state.inventory))
+    if inventory_armor > status_armor:
+        card_hit("C-492", f"穿戴护甲值补足状态缺报（{status_armor:g}→{inventory_armor}）")
+        return float(inventory_armor)
+    return status_armor
 
 
 def _in_world(status: Mapping, dimension: str) -> bool:
@@ -350,21 +387,7 @@ def ominous_ready(
     if mode == "raid":
         if state.count("milk_bucket") >= 1:
             return True
-        armor_pieces = 0
-        computed_points = 0
-        armor = inv.get("armor")
-        if isinstance(armor, Mapping):
-            for piece in armor.values():
-                if isinstance(piece, Mapping) and bool(piece) and _is_num(piece.get("count", 1)) and piece.get("count", 1) >= 1:
-                    pname = bare(piece.get("name")).strip().lower()
-                    if pname:
-                        armor_pieces += 1
-                        computed_points += _armor_points_for_item(pname)
-        raw_ap = status.get("armor_points")
-        if not _is_num(raw_ap):
-            raw_ap = status.get("armor")
-        armor_points = float(raw_ap) if _is_num(raw_ap) else float(computed_points)
-        if armor_points < 8 and armor_pieces < 2:
+        if effective_armor_points(state, status) < 8 and sum(1 for _ in _equipped_armor(inv)) < 2:
             return False
 
     return True

@@ -428,7 +428,7 @@ class Sprint2BreedAndSleepTests(unittest.TestCase):
         floor = {(x, 63, z): "stone" for x in range(-3, 5) for z in range(-3, 4)}
         floor[(-2, 64, 0)] = "crafting_table"
         world = ScriptedWorld(blocks=floor, items={"white_wool": 3, "oak_log": 1})
-        world.st.update(dimension="overworld", is_day=False, is_sleeping=False)
+        world.st.update(dimension="overworld", is_day=False, is_sleeping=False, armor_points=3)
         world.queue("advancements", _adv(), _adv("minecraft:adventure/sleep_in_bed"))
         world.queue("find_blocks", {"blocks": []}, {"blocks": [{"pos": [-2, 64, 0], "name": "crafting_table"}]})
 

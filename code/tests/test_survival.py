@@ -46,10 +46,17 @@ SECOND = chicken(12, (2.5, 64, 0.5))
 
 
 class SurvivalWorld(ScriptedWorld):
-    def __init__(self, items=None, extra=None, **status):
+    def __init__(self, items=None, extra=None, *, worn_armor=None, **status):
         floor = {(x, 63, z): "stone" for x in range(-3, 5) for z in range(-3, 4)}
         super().__init__(blocks={**floor, **(extra or {})}, items=items)
         self.st.update({"dimension": "overworld", "is_day": False, "is_sleeping": False, **status})
+        self.worn_armor = worn_armor
+
+    def inventory(self, timeout=10):
+        inv = super().inventory(timeout)
+        if self.worn_armor is not None:
+            inv["armor"] = self.worn_armor
+        return inv
 
 
 def plant(world, *, pos, item, **_):
@@ -454,7 +461,11 @@ class SurvivalTests(unittest.TestCase):
 
     def test_sleep_crafts_same_color_bed_then_rechecks_both_halves(self):
         table = (-2, 64, 0)
-        world = SurvivalWorld({"white_wool": 3, "red_wool": 1, "oak_planks": 3}, extra={table: "crafting_table"})
+        world = SurvivalWorld(
+            {"white_wool": 3, "red_wool": 1, "oak_planks": 3}, extra={table: "crafting_table"},
+            armor_points=0,
+            worn_armor={"head": {"name": "copper_helmet"}, "chest": {"name": "copper_chestplate"}},
+        )
         world.queue("advancements", progress(), progress(SLEEP))
         world.queue("find_blocks", blocks(), {"blocks": [{"pos": list(table)}]})
 
@@ -473,7 +484,7 @@ class SurvivalTests(unittest.TestCase):
         self.assertEqual(world.items["red_wool"], 1)
 
     def test_sleep_mixed_wool_cannot_make_a_bed(self):
-        world = SurvivalWorld({"white_wool": 2, "red_wool": 1, "oak_planks": 3})
+        world = SurvivalWorld({"white_wool": 2, "red_wool": 1, "oak_planks": 3}, armor_points=3)
         world.queue("advancements", progress())
         world.queue("find_blocks", blocks())
         with self.assertRaisesRegex(Replan, "3 块同色羊毛"):

@@ -547,7 +547,7 @@ class ExpandableObjectiveMenuTests(unittest.TestCase):
         self.state.set_status({**self.status, "nearest_hostile": {"name": "skeleton", "dist": 12}})
         self.assertEqual(offered("deflect_arrow"), {core.id, "deflect_arrow"})
 
-        self.state.set_status(self.status)
+        self.state.set_status({**self.status, "armor_points": 3})
         self.inventory(iron_pickaxe=1, crafting_table=1, oak_planks=3, white_wool=2, black_wool=1)
         self.assertEqual(offered("sleep_in_bed"), {core.id})
         self.inventory(iron_pickaxe=1, crafting_table=1, oak_planks=3, white_wool=3)

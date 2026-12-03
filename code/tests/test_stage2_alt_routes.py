@@ -553,6 +553,7 @@ class SurvivalCampAltRoutesTests(unittest.TestCase):
             {"white_wool": 2, "red_wool": 1, "bone_meal": 1, "oak_planks": 3},
             extra={table: "crafting_table"},
         )
+        world.st["armor_points"] = 3
         world.queue("advancements", _adv("minecraft:adventure/sleep_in_bed", False), _adv("minecraft:adventure/sleep_in_bed", True))
         world.queue("find_blocks", {"blocks": []}, {"blocks": [{"pos": list(table), "name": "crafting_table"}]})
 
@@ -600,6 +601,7 @@ class SurvivalCampAltRoutesTests(unittest.TestCase):
 
     def test_mixed_wool_without_sufficient_dye_replans(self):
         world = _CampAltWorld({"white_wool": 1, "red_wool": 1, "blue_wool": 1, "white_dye": 1, "oak_planks": 3})
+        world.st["armor_points"] = 3
         world.queue("advancements", _adv("minecraft:adventure/sleep_in_bed", False))
         world.queue("find_blocks", {"blocks": []})
         ex, state = world.session()

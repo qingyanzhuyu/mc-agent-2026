@@ -68,7 +68,7 @@ class FoodAndNightIronTests(unittest.TestCase):
     def test_first_pick_keeps_urgent_survival_and_ready_sleep(self):
         for items, status, expected in (
             ({"white_bed": 1}, {"is_day": False, "time_of_day": 12600}, "sleep_in_bed"),
-            ({"white_wool": 3, "oak_log": 2}, {"is_day": False, "time_of_day": 12600}, "sleep_in_bed"),
+            ({"white_wool": 3, "oak_log": 2}, {"is_day": False, "time_of_day": 12600, "armor_points": 3}, "sleep_in_bed"),
             ({"bread": 1}, {"is_day": True, "food": 8}, "eat_food"),
             ({}, {"is_day": False, "time_of_day": 16000,
                   "nearest_hostile": {"name": "zombie", "dist": 10}}, "night_shelter"),

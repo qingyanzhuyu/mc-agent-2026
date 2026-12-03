@@ -237,6 +237,7 @@ class Day1WoolBedTests(unittest.TestCase):
                                 "oak_planks": 3, "cooked_beef": 4},
                           blocks={(-2, 64, 0): "crafting_table"},
                           entities=[sheep(1, 2.5, color="brown"), sheep(2, 8.5, color="white"), sheep(3, 6.5)])
+        world.st["armor_points"] = 3
         ex, state = world.session()
         rules = RulePlanner(target_goal="sleep_in_bed")
         memo_for(state).record_station("crafting_table", (-2, 64, 0), dimension="overworld")
@@ -271,6 +272,7 @@ class Day1WoolBedTests(unittest.TestCase):
 
         world = ClosingDayWorld(items={"white_wool": 2, "oak_planks": 3, "crafting_table": 1},
                                 entities=[sheep(1, 6.5)])
+        world.st["armor_points"] = 3
         ex, state = world.session()
         planner = CampaignPlanner(strategy="rule", target_goal="sleep_in_bed")
         config = LoopConfig(target_goal="sleep_in_bed", stop_on_goal=True, max_steps=30, max_seconds=5,

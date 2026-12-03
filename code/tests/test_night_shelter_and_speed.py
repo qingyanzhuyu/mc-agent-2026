@@ -12,9 +12,11 @@ from requests import ReadTimeout
 from mcagent.client import ApiError
 from mcagent.loop.engine import LoopConfig, MainLoop, _roadside_structure_blocks
 from mcagent.loop.policy import CampaignPlanner, PlanDecision, RulePlanner, _armor_points_of, _night_shelter_reason
+from mcagent.loop.subgoals import effective_armor_points, ominous_ready
 from mcagent.runtime import EnvBlocked, Executor, Replan, RuntimeConfig, Safety, State, _EarlyMoveStall
 from mcagent.skills import REGISTRY, contract_errors
 from mcagent.skills import base as skill_base
+from mcagent.skills.copper_mining import _safe_at_stance
 from mcagent.skills.field import scan_blocks
 from mcagent.skills.night_shelter import (
     SHELTER_DAWN_TICK, NightShelter, NightShelterLandingBlocked, NightShelterSiteBlocked,
@@ -23,6 +25,7 @@ from mcagent.skills.night_shelter import (
 from mcagent.skills.scripted_world import ScriptedWorld
 from mcagent.skills.shelter_work import shelter_work_candidates
 from mcagent.skills.strider_track import verify_overworld_lava_track
+from mcagent.skills.survival_camp import _bed_craft_blocker
 from mcagent.skills.t4_strider_and_trident import _scan_track_grid
 from mcagent.skills.testing import GridWorld, drive
 from mcagent.skills.world_memo import memo_for, reset_all_world_memos
@@ -343,6 +346,62 @@ def _make_state(
     inv_items = [{"name": k, "count": v, "slot": i} for i, (k, v) in enumerate((items or {}).items()) if v > 0]
     st.set_inventory({"items": inv_items})
     return st
+
+
+class EffectiveArmorTests(unittest.TestCase):
+    def setUp(self):
+        self.state = _make_state(items={
+            "iron_pickaxe": 1, "iron_sword": 1, "ominous_bottle": 1, "copper_chestplate": 1,
+        })
+        self.state.set_status({**self.state.snapshot(), "on_ground": True})
+        self.copper = {
+            "head": {"name": "minecraft:copper_helmet"},
+            "chest": {"name": "copper_chestplate"},
+            "torso": {"name": "copper_chestplate"},
+        }
+
+    def wear(self, armor):
+        self.state.set_inventory({**self.state.inventory, "armor": armor})
+
+    def test_uses_higher_total_and_ignores_stale_or_duplicate_equipment(self):
+        self.wear(self.copper)
+        self.assertEqual(effective_armor_points(self.state), 6.0)
+        self.wear({**self.copper, "chest": None})
+        self.assertEqual(effective_armor_points(self.state), 6.0)
+        self.assertEqual(effective_armor_points(self.state, {"armor_points": 5}), 6.0)
+        self.assertEqual(effective_armor_points(self.state, {"armor": 9}), 9.0)
+        self.state.invalidate_inventory()
+        self.assertEqual(effective_armor_points(self.state), 0.0)
+        self.assertEqual(effective_armor_points(self.state, {"armor_points": 9}), 9.0)
+
+    def test_worn_copper_allows_outdoor_bed_crafting_but_not_near_enemies(self):
+        status = self.state.snapshot()
+        self.assertIn("夜间露天无甲", _bed_craft_blocker(self.state, status))
+        self.wear(self.copper)
+        self.assertEqual(_bed_craft_blocker(self.state, status), "")
+        nearby = {**status, "nearest_hostile": {"name": "zombie", "dist": 18}}
+        self.assertIn("24 格内有敌怪", _bed_craft_blocker(self.state, nearby))
+        self.assertIn("角色状态不适合", _bed_craft_blocker(self.state, {**status, "in_water": True}))
+        self.state.invalidate_inventory()
+        self.assertIn("夜间露天无甲", _bed_craft_blocker(self.state, status))
+
+    def test_copper_bonus_stops_at_six_points_with_an_iron_pick(self):
+        status = self.state.snapshot()
+        self.wear({"chest": self.copper["chest"], "feet": {"name": "copper_boots"}})
+        self.assertTrue(_safe_at_stance(self.state, status))
+        self.wear(self.copper)
+        self.assertFalse(_safe_at_stance(self.state, status))
+
+    def test_raid_uses_either_source_of_eight_points_or_two_distinct_pieces(self):
+        self.wear(self.copper)
+        self.assertTrue(ominous_ready(self.state, "raid"))
+        self.wear({"chest": self.copper["chest"], "torso": self.copper["torso"]})
+        self.assertFalse(ominous_ready(self.state, "raid"))
+        self.wear({"chest": {"name": "diamond_chestplate"}})
+        self.assertTrue(ominous_ready(self.state, "raid"))
+        self.wear({"chest": self.copper["chest"]})
+        self.state.set_status({**self.state.snapshot(), "armor_points": 8})
+        self.assertTrue(ominous_ready(self.state, "raid"))
 
 
 class NightShelterSkillTests(unittest.TestCase):

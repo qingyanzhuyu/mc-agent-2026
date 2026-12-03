@@ -81,6 +81,7 @@ class BedDispatchWindowTests(unittest.TestCase):
             with self.subTest(denial=denial, tick=rejected_tick, borrowed=borrowed):
                 world = DeniedSleepWorld(blocks={(2, 64, 0): "white_bed", (3, 64, 0): "white_bed"},
                                          time_of_day=12600, is_day=True)
+                bedside = world.st["pos"].copy()
                 ex, state = world.session()
                 memo = memo_for(state)
                 bed = (2, 64, 0)
@@ -101,6 +102,7 @@ class BedDispatchWindowTests(unittest.TestCase):
                     state.set_status(world.status())
                     self.assertEqual(SLEEP in planner.blocked_targets(state, SLEEP), blocked)
                 self.assertIsNone(planner.rules.choose_for_objective(state).skill)
-                world.st["time_of_day"] = 12600
+                # The loop may scout while sleep is deferred. Retry from the known bed.
+                world.st.update(time_of_day=12600, pos=bedside)
                 state.set_status(world.status())
                 self.assertEqual(planner.rules.choose_for_objective(state).skill.name, SLEEP)

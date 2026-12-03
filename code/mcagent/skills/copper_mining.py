@@ -69,8 +69,10 @@ def _hand_budget(held: object, picks: list[Mapping]) -> int:
 
 
 def _safe_at_stance(state: State, st: dict) -> bool:
+    from ..loop.subgoals import effective_armor_points
+
     return (copper_work_safe(state, st)
-            and (not state.count("iron_pickaxe") or (st.get("armor_points") or 0) < 6))
+            and (not state.count("iron_pickaxe") or effective_armor_points(state, st) < 6.0))
 
 
 def _safe_target(ex: Executor, state: State, st: dict, cell: Cell, *, dim: str, force: bool) -> str:
