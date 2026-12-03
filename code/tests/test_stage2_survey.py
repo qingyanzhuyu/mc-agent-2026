@@ -21,6 +21,7 @@ from mcagent.skills.base import FORBIDDEN_PARAMS, PARAM_TYPES, _COOLDOWN
 from mcagent.skills.expedition import OverworldExpedition
 from mcagent.skills.items import bare
 from mcagent.skills.mine_return import record_mine_trail
+from mcagent.skills.scout_terrain import sample_outer_land
 from mcagent.skills.survey import (
     NETHER_BIOMES,
     DiscoverStructure,
@@ -930,6 +931,70 @@ class SurveyIslandSkillTests(unittest.TestCase):
             _pick_overworld_waypoint(ex, state, tuple(gateway.position), ((16, 0),), (0, 1, -1), check_void=True),
             [16.5, 69.0, 0.5],
         )
+
+    def test_outer_land_waits_for_section_tokens_and_only_confirms_snow_and_hidden_floor(self):
+        clock = _Clock()
+        ex, state, gateway = self._terrain_session(y=64, clock=clock)
+        ex.client.terrain_view.prefetch(
+            (x, 64, z) for x in range(16, 113, 16) for z in (16, 32)
+        )
+        landing, snowy_floor = (0, 63, -14), (0, 63, 14)
+        snow = (0, 64, 14)
+        gateway.blocks.update({landing: "stone", snowy_floor: "stone"})
+        gateway.section_names.update({landing: OCCLUDED, snow: "snow"})
+        point_block = gateway.block_at
+
+        def block_at(cell):
+            if cell == snow:
+                return {"name": "snow", "pos": list(cell), "properties": {"layers": 8}}
+            return point_block(cell)
+
+        started = clock()
+        with (patch("mcagent.skills.terrain_view.time.sleep", side_effect=clock.advance),
+              patch.object(gateway, "block_at", new=block_at)):
+            land = sample_outer_land(ex.client, voxel_cache_for(state), tuple(gateway.position),
+                                     dimension="overworld", radius=14, ground_types={"stone"})
+
+        self.assertEqual(land, [{"name": "stone", "pos": list(landing)}])
+        self.assertGreaterEqual(clock(), started + 1)
+        self.assertLessEqual(clock(), started + 1.1)
+        self.assertEqual(gateway.reads, {snow: 1, landing: 1})
+
+    def test_outer_land_does_not_point_read_missing_clearance_after_wait_expires(self):
+        clock = _Clock()
+        ex, state, gateway = self._terrain_session(clock=clock)
+        ex.client.terrain_view.prefetch(
+            (16 * cx, 64, 16 * cz) for cx in range(4, 9) for cz in range(1, 4)
+        )
+        # The refill covers the southern column only up to Y=63; its known
+        # floor and foot position do not prove head clearance at Y=64.
+        landing, unverified_floor = (14, 68, 0), (0, 62, -20)
+        gateway.blocks.update({landing: "stone", unverified_floor: "stone"})
+        started = clock()
+        with patch("mcagent.skills.terrain_view.time.sleep", side_effect=clock.advance):
+            land = sample_outer_land(ex.client, voxel_cache_for(state), tuple(gateway.position),
+                                     dimension="overworld", radius=26, ground_types={"stone"})
+
+        self.assertEqual(land, [{"name": "stone", "pos": list(landing)}])
+        self.assertGreaterEqual(clock(), started + 1)
+        self.assertLessEqual(clock(), started + 1.1)
+        self.assertIn((0, 3, -2), gateway.sections)
+        self.assertNotIn((0, 4, -2), gateway.sections)
+        self.assertFalse(gateway.reads)
+
+    def test_outer_land_falls_back_to_point_reads_when_section_support_is_rejected(self):
+        ex, state, gateway = self._terrain_session()
+        landing, head = (14, 62, 0), (14, 64, 0)
+        gateway.blocks[landing] = "stone"
+        gateway.section_errors[(0, 4, 0)] = ApiError("unknown_api", "section endpoint unavailable")
+
+        land = sample_outer_land(ex.client, voxel_cache_for(state), tuple(gateway.position),
+                                 dimension="overworld", radius=14, ground_types={"stone"})
+
+        self.assertEqual(land, [{"name": "stone", "pos": list(landing)}])
+        self.assertIs(ex.client.supports("get_section"), False)
+        self.assertEqual(gateway.reads[landing], 1)  # Even the partially sampled section falls back.
+        self.assertEqual(gateway.reads[head], 1)
 
     def test_survey_island_sweeps_all_sectors_avoids_hazards_and_records_landmarks(self) -> None:
         world = self._build_overworld_survey_world()
