@@ -7,7 +7,8 @@ from ..cardhit import card_hit
 from ..client import FATAL, ApiError
 from ..runtime import EnvBlocked, Replan, State
 from ..skills.night_shelter import safe_for_night_work
-from ..skills.sightline import Point3, block_center, feet_pos
+from ..skills.observations import CachedTerrain, observe_block
+from ..skills.sightline import STATION_EYE_REACH, Point3, block_center, can_reach_block, feet_pos
 from ..skills.spawn_bed import BindSpawnBed
 from ..skills.survival_camp import (
     BED_DUSK_TICK, BED_NIGHT_START, SleepInBed, _BEDS, _can_sleep_now, _held_bed, _nearby_known_bed, _sleep_window,
@@ -15,6 +16,7 @@ from ..skills.survival_camp import (
     nearby_village_bed, plan_wool_dyeing, same_color_wool_count, sleep_clearance,
 )
 from ..skills.survival_food import TWO_DAY_FOOD_RESTORE, has_ready_food_lease
+from ..skills.voxel_cache import voxel_cache_for
 from ..skills.world_memo import memo_for
 from .goals import check_item_expr, first_iron_can_sleep, is_goal_achieved, is_goal_stopped_out
 
@@ -143,6 +145,23 @@ def bed_window_pause(skill_name, error, status):
                           searched_volume="当前主世界 /status 昼夜快照", wake_on=wake_on)
 
 
+def _sheltered_bed_reachable(rules, state, st, pos):
+    terrain = CachedTerrain(voxel_cache_for(state), st["dimension"])
+
+    def read_block(cell):
+        block = observe_block(terrain, cell, require_snapshot=False)
+        if block or rules._read_block is None:
+            return block
+        try:
+            return rules._read_block(cell)
+        except ApiError as exc:
+            if exc.kind == FATAL:
+                raise
+            return {}
+
+    return can_reach_block(terrain, st, pos, reach=STATION_EYE_REACH, read_block=read_block)
+
+
 def choose_sleep_priority(
     rules, state, st, *, collect_food_first=False, first_iron=False, sealed_stance=False,
 ):
@@ -162,12 +181,20 @@ def choose_sleep_priority(
     if not repeat and is_goal_stopped_out(goal, rules.ep_goal_fails, rules.ep_goal_elapsed):
         return None
     bound = memo_for(state).get_respawn_bed()
-    bound_dist = None
+    sheltered = sealed_stance or state.is_in_sealed_shelter()
     if bound is not None:
         if not st.get("pos") or (bound_dist := math.dist(st["pos"], block_center(bound["pos"]))) > 48:
             return None
-    sheltered = state.is_in_sealed_shelter()
-    existing = (_held_bed(state) or _nearby_known_bed(state, st)) if sheltered else has_existing_bed(state)
+        if sealed_stance and bound_dist > 6:
+            card_hit("C-865", "封口洞内跳过 6 格外的已绑定重生床")
+            return None
+    if sheltered and bound is not None:
+        if not _sheltered_bed_reachable(rules, state, st, bound["pos"]):
+            card_hit("C-860", "封口内绑定床超出交互眼距或无法确认无遮挡，留在避难所")
+            return None
+        existing = True
+    else:
+        existing = (_held_bed(state) or _nearby_known_bed(state, st)) if sheltered else has_existing_bed(state)
     ready = (
         first_iron_can_sleep(state) if first_iron and not sheltered else existing or (
             check_item_expr(state, "@bed_wood>=3")
@@ -181,9 +208,6 @@ def choose_sleep_priority(
             return None
         else:
             if (skill := rules._try_make(goal.skill, {**goal.args_dict, "repeat": repeat}, state)) is not None:
-                if sealed_stance and bound_dist is not None and bound_dist > 6:
-                    card_hit("C-865", "封口洞内跳过 6 格外的已绑定重生床")
-                    return None
                 if collect_food_first and has_ready_food_lease(state):
                     pickup = rules._try_make("gather_food", {"target_restore": TWO_DAY_FOOD_RESTORE, "hunt": False}, state)
                     if pickup is not None:

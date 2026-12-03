@@ -19,7 +19,8 @@ class SealedShelterSleepDispatchTests(unittest.TestCase):
             "pos": self.state.pos, "dim": "overworld", "kind": "dig3_fill1", "cap": cap,
             "exit_plan": {"seal_cells": (cap,)},
         })
-        self.rules = RulePlanner()
+        self.world = world
+        self.rules = RulePlanner(read_block=world.get_block)
 
     def _choose_inside(self):
         st = self.state.snapshot()
@@ -39,5 +40,6 @@ class SealedShelterSleepDispatchTests(unittest.TestCase):
 
     def test_unbound_or_nearby_bound_bed_keeps_sleep_priority(self):
         self.assertEqual(self._choose_inside().skill.name, "sleep_in_bed")
+        self.world.blocks.update({(2, 64, 0): "white_bed", (3, 64, 0): "white_bed"})
         memo_for(self.state).set_respawn_bed((2, 64, 0), (3, 64, 0), "white_bed")
         self.assertEqual(self._choose_inside().skill.name, "sleep_in_bed")

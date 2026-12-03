@@ -8,9 +8,10 @@ import unittest
 from unittest.mock import patch
 
 from mcagent.client import ApiError
+from mcagent.loop.bed_dispatch import choose_sleep_priority
 from mcagent.loop.goals import GOAL_MAP
-from mcagent.loop.policy import CampaignPlanner
-from mcagent.runtime import Replan
+from mcagent.loop.policy import CampaignPlanner, RulePlanner
+from mcagent.runtime import EnvBlocked, Replan
 from mcagent.skills import make
 from mcagent.skills.survival_camp import _bed_head
 from mcagent.skills.testing import drive
@@ -84,9 +85,11 @@ class SpawnBedWorld(FoodWorld):
         return {**receipt, "gained": {BED: 1} if collect else {}}
 
     def interact(self, pos=None, entity_id=None, item=None, *, stop_on=None):
-        assert self.st["dimension"] == "overworld" and self.st["is_day"] is True
+        assert self.st["dimension"] == "overworld"
         assert self.blocks.get(tuple(pos)) == BED
         self.calls.append(("interact", {"pos": tuple(pos)}))
+        if self.click_receipt.get("slept") is True:
+            self.st["is_sleeping"] = True
         return dict(self.click_receipt)
 
 
@@ -163,6 +166,99 @@ class SpawnBedTests(unittest.TestCase):
         self.assertIsNone(memo.get_respawn_bed())
         self.assertNotIn("interact", ex.acts)
         self.assertNotIn(BED, world.blocks.values())
+
+    def test_sleep_replaces_destroyed_bound_bed_and_allows_rebind_after_relog(self):
+        foot, head = (-4, 64, 0), (-5, 64, 0)
+        world = SpawnBedWorld(items={BED: 1}, is_day=False, time_of_day=15000, click_receipt={"slept": True})
+        ex, state = world.session()
+        memo = memo_for(state)
+        memo.set_camp(WORKPOINT, bed=head)
+        memo.set_respawn_bed(head, foot, BED)
+        memo.record_station(BED, foot)
+        # Both previously bound cells now return loaded air.
+        drive(make("sleep_in_bed", {"repeat": True}), ex, state)
+
+        self.assertIsNone(memo.get_respawn_bed())
+        self.assertTrue(all(cell not in memo.stations("bed") for cell in (foot, head)))
+        self.assertTrue(state.snapshot()["is_sleeping"])
+        replacement = next(args["pos"] for op, args in world.calls if op == "place" and args["item"] == BED)
+        self.assertEqual(memo.get_camp()["bed"], replacement)
+        path = self.checkpoint(memo)
+
+        world.st.update(is_day=True, time_of_day=1000, is_sleeping=False)
+        world.click_receipt = DAY_CLICK
+        ex, state = world.session()
+        restored = memo_for(state)
+        self.assertTrue(restored.load_checkpoint(path))
+        drive(make(BIND, {}), ex, state)
+        self.assertEqual(restored.get_respawn_bed()["foot"], tuple(replacement))
+
+    def test_dusk_travel_clears_destroyed_bed_without_placing_before_night(self):
+        foot, head = (-7, 64, 0), (-8, 64, 0)
+        world = SpawnBedWorld(items={BED: 1}, time_of_day=12400)
+        ex, state = world.session()
+        memo = memo_for(state)
+        memo.set_respawn_bed(head, foot, BED)
+        memo.record_station(BED, foot)
+
+        with self.assertRaises(EnvBlocked) as denied:
+            drive(make("sleep_in_bed", {"repeat": True}), ex, state)
+        self.assertEqual(denied.exception.wake_on, "night")
+        self.assertIsNone(memo.get_respawn_bed())
+        self.assertEqual(ex.acts, [])
+
+    def test_unconfirmed_destruction_keeps_binding_and_delays_sleep_retry(self):
+        foot, head = (-4, 64, 0), (-5, 64, 0)
+        for unloaded in (False, True):
+            with self.subTest(unloaded=unloaded):
+                world = SpawnBedWorld(items={BED: 1}, is_day=False, time_of_day=15000)
+                if not unloaded:
+                    world.blocks[foot] = BED
+                ex, state = world.session()
+                memo = memo_for(state)
+                memo.set_respawn_bed(head, foot, BED)
+                memo.record_station(BED, foot)
+                old = memo.get_respawn_bed()
+                get_block = world.get_block
+
+                def observe(pos):
+                    if unloaded and tuple(pos) == foot:
+                        raise ApiError("not_loaded", "chunks loading")
+                    return get_block(pos)
+
+                with (patch.object(world, "get_block", side_effect=observe),
+                      patch("mcagent.skills.survival_camp.monotonic", return_value=1000.0) as clock):
+                    with self.assertRaisesRegex(Replan, "已绑定的重生床当前不可达"):
+                        drive(make("sleep_in_bed", {"repeat": True}), ex, state)
+                    rules = RulePlanner()
+                    clock.return_value = 1029.0
+                    self.assertIsNone(choose_sleep_priority(rules, state, state.snapshot()))
+                    clock.return_value = 1030.0
+                    self.assertEqual(choose_sleep_priority(rules, state, state.snapshot()).skill.name, "sleep_in_bed")
+                self.assertEqual(memo.get_respawn_bed(), old)
+                self.assertIn(foot, memo.stations("bed"))
+                self.assertEqual(ex.acts, [])
+
+    def test_sealed_shelter_does_not_dispatch_sleep_through_roof_or_wall(self):
+        for pos, foot, head, seal in (
+            ((0.5, 61, 0.5), (1, 64, 0), (0, 64, 0), {(0, 63, 0): "stone"}),
+            ((0.5, 64, 0.5), (3, 64, 0), (2, 64, 0), {(1, 64, 0): "stone", (1, 65, 0): "stone"}),
+        ):
+            with self.subTest(pos=pos):
+                world = SpawnBedWorld(pos=pos, blocks=seal, items={BED: 1}, is_day=False, time_of_day=15000)
+                world.install_bed(foot, head)
+                _, state = world.session()
+                state.set_sealed_shelter({"pos": pos, "dim": "overworld"})
+                memo = memo_for(state)
+                memo.set_respawn_bed(head, foot, BED)
+                memo.record_station(BED, head)
+                rules = RulePlanner(read_block=world.get_block)
+
+                self.assertIsNone(choose_sleep_priority(rules, state, state.snapshot()))
+                self.assertIsNotNone(memo.get_respawn_bed())
+
+                state.set_sealed_shelter(None)
+                self.assertEqual(choose_sleep_priority(rules, state, state.snapshot()).skill.name, "sleep_in_bed")
 
     def test_relocates_owned_bed_after_reloading_checkpoint(self):
         old_foot, old_head = (59, 64, 0), (60, 64, 0)
