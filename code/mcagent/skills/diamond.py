@@ -620,6 +620,9 @@ def _connected_shaft_air(state, origin, primary_cells):
     return {_above(cell, dy) for cell in connected for dy in (0, 1, 2)}
 
 
+_DAWN_PIT_BLOCK = "避难所已到黎明出洞时段，请先拆封离坑再采钻"
+
+
 def _mining_safety_block(state, st) -> str:
     if reason := _world_block(st):
         return reason
@@ -630,8 +633,12 @@ def _mining_safety_block(state, st) -> str:
     if st.get("on_ground") is not True or _stance_hazard(st):
         card_hit("C-383", "采钻派发前拦截未落地、涉水、岩浆、着火或骑乘状态")
         return "采钻前须在安全干地落地，不能涉水、触岩浆、着火或骑乘"
-    if is_night_shelter_window(st) and not diamond_night_site(state, st):
-        return "夜间采钻须从已知安全矿道或封口避难坑开始"
+    if is_night_shelter_window(st):
+        if not diamond_night_site(state, st):
+            return "夜间采钻须从已知安全矿道或封口避难坑开始"
+    elif shelter_at_stance(state, st) is not None:
+        card_hit("C-778", "白天仍在避难坑，拦截采钻派发")
+        return _DAWN_PIT_BLOCK
     return ""
 
 
@@ -767,15 +774,18 @@ class MineDiamond(Skill):
         shelter = shelter_at_stance(state, status)
         shelter_trail, continuation = (), False
         if shelter is not None:
+            if not night_work:
+                card_hit("C-778", "采钻启动时白天仍在避难坑，原地停止")
+                raise Replan(_DAWN_PIT_BLOCK)
             if not _excavatable_shelter(shelter):
                 raise Replan("此类避难所没有可安全下探的封口岩壁")
             status, shelter = require_shelter_worksite(ex, state, excavating=True)
             if shelter_mining_safety_pause(state, shelter):
                 raise Replan("洞内开凿仍在等待安全状态稳定")
-        else:
+        elif night_work:
             shelter, shelter_trail, continuation = _shelter_trail(state, status)
-        if shelter is not None:
-            night_work = True
+        elif _shelter_trail(state, status)[0] is not None:
+            card_hit("C-778", "白天在旧避难矿道按正常矿道流程采钻")
         check_worksite(status)
         exit_reserve = (shelter or {}).get("exit_pick_uses") or 0
         try:
@@ -2260,9 +2270,14 @@ class CraftDiamondGear(Skill):
         dim = bare(status["dimension"])
         shelter = shelter_at_stance(state, status)
         in_mine = dim == "overworld" and is_in_known_mine(state, status["pos"])
-        enclosed = _shelter_trail(state, status)[0] if shelter is None and in_mine else None
-        scope, stance = state.world_scope(), _cell(status["pos"])
         night_work = in_mine and is_night_shelter_window(status)
+        enclosed = None
+        if shelter is None and in_mine:
+            if night_work:
+                enclosed = _shelter_trail(state, status)[0]
+            elif _shelter_trail(state, status)[0] is not None:
+                card_hit("C-778", "白天在旧避难矿道按正常矿道流程合成钻装")
+        scope, stance = state.world_scope(), _cell(status["pos"])
 
         def check_local_worksite():
             st = _safe_status(ex, state, dim)

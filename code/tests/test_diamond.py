@@ -1182,6 +1182,61 @@ class DiamondTests(unittest.TestCase):
         })
         return world, ex, state
 
+    def _daytime_shelter_trail(self):
+        world, ex, state = self._sealed_diamond_pit()
+        landing = (0.5, -54.0, 1.5)
+        for y in (-54, -53, -52):
+            world.blocks[(0, y, 1)] = "air"
+        world.st.update(pos=list(landing), is_day=True, time_of_day=1000)
+        state.set_status(world.status())
+        record_mine_trail(state, (START, landing), scope=state.world_scope(), extend=True, shelter=True)
+        return world, ex, state
+
+    def test_daylight_blocks_mining_in_sealed_pit(self):
+        world, ex, state = self._sealed_diamond_pit()
+        world.st.update(is_day=True, time_of_day=1000)
+        state.set_status(world.status())
+        skill = MineDiamond(count=1)
+
+        self.assertIn("拆封离坑", skill.blocked(state))
+        self.assertFalse(skill.can_start(state))
+        with self.assertRaisesRegex(Replan, "拆封离坑"):
+            drive(skill, ex, state)
+        self.assertEqual(ex.acts, [])
+
+    def test_daylight_mines_diamonds_in_old_shelter_trail(self):
+        world, ex, state = self._daytime_shelter_trail()
+        ore = (0, -53, 2)
+        world.blocks[ore] = "deepslate_diamond_ore"
+        world.exposed.append(ore)
+        skill = MineDiamond(count=1)
+
+        self.assertEqual(skill.blocked(state), "")
+        with patch("mcagent.skills.diamond.card_hit") as hit:
+            steps = drive(skill, ex, state)
+
+        self.assertEqual([tuple(step["pos"]) for step in steps if step["op"] == "dig"], [ore])
+        self.assertEqual(state.count("diamond"), 1)
+        self.assertEqual(world.blocks[(0, -51, 0)], "cobblestone")
+        self.assertTrue(any(call.args[0] == "C-778" for call in hit.call_args_list))
+
+    def test_daylight_crafts_diamond_pickaxe_in_old_shelter_trail(self):
+        world, ex, state = self._daytime_shelter_trail()
+        table = (1, -53, 1)
+        world.items.update(diamond=3, stick=2)
+        world.blocks[table] = "crafting_table"
+        world.exposed.append(table)
+        world.queue("craft", _craft)
+
+        with patch("mcagent.skills.diamond.card_hit") as hit:
+            steps = drive(CraftDiamondGear(item="diamond_pickaxe"), ex, state)
+
+        self.assertEqual([step["op"] for step in steps], ["craft"])
+        self.assertEqual(state.count("diamond_pickaxe"), 1)
+        self.assertEqual(world.blocks[(0, -51, 0)], "cobblestone")
+        self.assertTrue(any(call.args[0] == "C-778" for call in hit.call_args_list))
+        world.assert_exhausted()
+
     def test_night_mining_rejects_unknown_stance_even_near_primary_shaft(self):
         for floor_name in ("stone", "dirt_path"):
             with self.subTest(floor_name=floor_name):
