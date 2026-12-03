@@ -25,7 +25,9 @@ from mcagent.skills.survey import (
     NETHER_BIOMES,
     DiscoverStructure,
     SurveyIsland,
+    _is_nether_safe_waypoint,
     _pick_overworld_waypoint,
+    _stand_cells,
     resolve_eye_bearings,
     survey_sector,
 )
@@ -692,6 +694,128 @@ class SurveyIslandSkillTests(unittest.TestCase):
             dimension="overworld",
             biome_fn=biome_at,
         )
+
+    def test_nether_alias_prefetches_and_checks_lava_cliffs_and_overhead(self) -> None:
+        for dim in ("nether", "the_nether"):
+            cells = set(_stand_cells(0, 64, 0, dim))
+            for hazard, safe in (
+                ({}, True),
+                ({(1, 63, 0): "lava"}, False),
+                ({(0, 66, 0): "flowing_lava"}, False),
+                ({(1, 63, 0): "air", (-1, 63, 0): "air", (0, 63, 1): "air"}, False),
+            ):
+                with self.subTest(dim=dim, hazard=hazard):
+                    blocks = _flat_ground("netherrack", extent=1, hazards=hazard)
+                    names = {cell: blocks.get(cell, "air") for cell in cells}
+                    self.assertEqual(
+                        _is_nether_safe_waypoint(lambda cell, _: names[cell], 0, 64, 0, dim), safe,
+                    )
+
+    def _sealed_nether_world(self, *, waypoint_beyond_wall=False):
+        # Eastward exit crosses the x=32 survey-grid boundary, four cuts from the room.
+        class SealedRoom(_SurveyGridWorld):
+            def find_blocks(self, *args, **kwargs):
+                result = super().find_blocks(*args, **kwargs)
+                if self.st["pos"][0] < 33.0:
+                    if isinstance(result["blocks"], dict):
+                        result["blocks"].pop("nether_bricks", None)
+                    else:
+                        result["blocks"] = [hit for hit in result["blocks"] if hit["name"] != "nether_bricks"]
+                        result["total"] = len(result["blocks"])
+                return result
+
+            def move_to(self, x=None, z=None, y=None, entity_id=None, rng=1, pos=None, timeout=None, *, stop_on=None):
+                dest = tuple(map(math.floor, pos))
+                here = tuple(map(math.floor, self.st["pos"]))
+                if math.dist(here, dest) != 1 or any(
+                    (dest[0], dest[1] + dy, dest[2]) in self.blocks for dy in (0, 1)
+                ):
+                    self.calls.append(("blocked_move", {"pos": list(pos)}))
+                    raise ApiError("path_not_found", "the Nether wall blocks the route")
+                return super().move_to(x=x, z=z, y=y, entity_id=entity_id, rng=rng, pos=pos,
+                                       timeout=timeout, stop_on=stop_on)
+
+        blocks = {(x, y, z): "netherrack" for x in range(26, 38)
+                  for y in range(63, 69) for z in range(-2, 3)}
+        for x in (28, *range(33, 37 if waypoint_beyond_wall else 36)):
+            for y in (64, 65):
+                del blocks[x, y, 0]
+        blocks[33, 64, 1] = "nether_bricks"
+        return SealedRoom(
+            pos=(28.5, 64.0, 0.5), blocks=blocks, items={"iron_pickaxe": 1}, dimension="nether",
+            biome_fn=lambda pos: "warped_forest" if pos[0] >= 33 else "nether_wastes",
+        )
+
+    def test_nether_sector_tunnels_through_wall_then_samples_exit(self) -> None:
+        for blocked_move in (False, True):
+            with self.subTest(blocked_move=blocked_move):
+                world = self._sealed_nether_world(waypoint_beyond_wall=blocked_move)
+                ex, state = world.session()
+                drive(survey_sector(ex, state, radius=8, sector_idx=2,
+                                    ring_radius=8, anchor=(44.5, 64, 0.5)), ex, state)
+                cuts = [tuple(args["pos"]) for action, args in world.calls if action == "dig"]
+                self.assertEqual(cuts, [(x, y, 0) for x in range(29, 33) for y in (65, 64)])
+                self.assertEqual([dest[0] for dest in world.move_calls], [29.5, 30.5, 31.5, 32.5, 33.5])
+                self.assertEqual(any(action == "blocked_move" for action, _ in world.calls), blocked_move)
+                self.assertTrue(all(world.blocks[x, 63, 0] == "netherrack" for x in range(29, 34)))
+                memo = memo_for(state)
+                self.assertTrue(memo.is_grid_visited((33.5, 64, 0.5), dimension="the_nether"))
+                self.assertIn("warped_forest", memo.biomes(dimension="the_nether"))
+                self.assertTrue(memo.has_landmark("nether_fortress", dimension="the_nether"))
+
+    def test_nether_sector_stops_before_hazardous_tunnel_faces(self) -> None:
+        for cell, hazard in (
+            ((31, 65, 0), "lava"),
+            ((30, 64, 1), "flowing_lava"),
+            ((30, 63, 1), "magma_block"),
+            ((30, 65, -1), "fire"),
+            ((30, 66, 1), "soul_fire"),
+            ((30, 66, -1), "gravel"),
+            ((30, 63, 0), "air"),
+        ):
+            with self.subTest(cell=cell, hazard=hazard):
+                world = self._sealed_nether_world()
+                world.blocks[cell] = hazard
+                ex, state = world.session()
+                drive(survey_sector(ex, state, radius=8), ex, state)
+                cuts = [tuple(args["pos"]) for action, args in world.calls if action == "dig"]
+                self.assertEqual(cuts, [(29, 65, 0), (29, 64, 0)])
+                self.assertEqual(world.move_calls, [[29.5, 64.0, 0.5]])
+                self.assertEqual(world.blocks[cell], hazard)
+
+    def test_nether_tunnel_rechecks_overhead_after_opening_the_head_cell(self) -> None:
+        world = self._sealed_nether_world()
+        ex, state = world.session()
+        dig = world.dig
+
+        def reveal_lava(pos, **kwargs):
+            result = dig(pos, **kwargs)
+            world.blocks[29, 66, 0] = "lava"
+            return result
+
+        with patch.object(world, "dig", side_effect=reveal_lava):
+            drive(survey_sector(ex, state, radius=8), ex, state)
+
+        self.assertNotIn((29, 65, 0), world.blocks)
+        self.assertEqual(world.blocks[29, 64, 0], "netherrack")
+        self.assertEqual(world.blocks[29, 66, 0], "lava")
+        self.assertFalse(world.move_calls)
+
+    def test_nether_sector_does_not_tunnel_without_a_pick_or_while_threatened(self) -> None:
+        for flags, items in (
+            ({}, {"wooden_pickaxe": 1}),
+            ({"on_fire": True}, {"iron_pickaxe": 1}),
+            ({"in_lava": True}, {"iron_pickaxe": 1}),
+            ({"nearest_hostile": {"name": "hoglin", "dist": 3}}, {"iron_pickaxe": 1}),
+        ):
+            with self.subTest(flags=flags, items=items):
+                world = self._sealed_nether_world()
+                world.st.update(flags)
+                world.items = items
+                ex, state = world.session()
+                drive(survey_sector(ex, state, radius=8), ex, state)
+                self.assertNotIn("dig", ex.acts)
+                self.assertFalse(world.move_calls)
 
     def test_survey_sector_primitive_records_sector_biome_and_voxel_cache(self) -> None:
         world = self._build_overworld_survey_world()
