@@ -25,7 +25,7 @@ class _DryExhaustedShaftWorld(_ReachIronWorld):
     """已深入岩层的干矿井耗尽后，退回原矿口。"""
 
     def __init__(self) -> None:
-        blocks = {(x, y, 11): "stone" for x in range(-85, -73) for y in range(-49 - x, 38)}
+        blocks = {(x, y, 11): "stone" for x in range(-85, -64) for y in range(-49 - x, 38)}
         blocks[(-86, 37, 11)] = "stone"
         super().__init__(
             pos=(-85.5, 38.0, 11.5),
@@ -66,10 +66,10 @@ class Soak5hSeg06MiningTests(unittest.TestCase):
         world = _DryExhaustedShaftWorld()
         ex, state = world.session()
 
-        # 第 1 次下矿：深入岩层后在无支撑处触发 EnvBlocked。
+        # 阶梯进入可支矿的铁层后无可采铁，才算井口耗尽。
         with self.assertRaises(EnvBlocked):
             drive(SmeltIron(count=3), ex, state)
-        self.assertLessEqual(world.st["pos"][1], 28)
+        self.assertLessEqual(world.st["pos"][1], 19)
 
         # 模拟 scout_island 沿 mine_trail 爬回原矿口。
         world.st["pos"] = [-85.5, 38.0, 11.5]
