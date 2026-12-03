@@ -19,7 +19,7 @@ import math
 import threading
 import time
 from collections import OrderedDict, deque
-from collections.abc import Collection, Iterable
+from collections.abc import Callable, Collection, Iterable
 from dataclasses import dataclass, field
 
 from ..cardhit import card_hit
@@ -256,9 +256,10 @@ class TerrainView:
         return info is not None and info.danger
 
     @staticmethod
-    def _payload(cell: Cell, name: str | None, pos, need_props: bool, need_harvest: bool) -> dict:
+    def _payload(cell: Cell, name: str | None, pos, need_props: bool | Callable[[str], bool],
+                 need_harvest: bool) -> dict:
         info = BLOCK_TABLE.get(name)
-        if info is None or (need_props and info.has_states):
+        if info is None or (info.has_states and (need_props(name) if callable(need_props) else need_props)):
             return {}
         harvest = None if info.diggable else False
         if info.diggable and pos is not None:
@@ -280,10 +281,15 @@ class TerrainView:
             result['partial'] = True
         return result
 
-    def blocks(self, cells: Iterable[Cell], *, need_props: bool = True, need_harvest: bool = True,
+    def blocks(self, cells: Iterable[Cell], *, need_props: bool | Callable[[str], bool] = True,
+               need_harvest: bool = True, solid_only: Collection[Cell] = (),
                max_age_s: float | None = None, sampled_since: float | None = None,
                dimension: str | None = None) -> dict[Cell, dict]:
-        """Return only reconstructible cells. Callers handle full-snapshot fallbacks."""
+        """Prefetch and return evidence; only ``solid_only`` cells may expose an opaque geometry marker.
+
+        A ``need_props`` predicate selects named blocks that require authoritative properties.
+        Callers must use a point read for cells omitted from this snapshot.
+        """
         with self._lock:
             dim = self._dimension
         if dimension is not None and dim != dimension:
@@ -307,7 +313,10 @@ class TerrainView:
                     continue
                 pos = self._fresh_position(now)
                 for i, cell in group.items():
-                    if block := self._payload(cell, snap.name(i, now, since), pos, need_props, need_harvest):
+                    name = snap.name(i, now, since)
+                    if name == 'occluded' and cell in solid_only:
+                        out[cell] = {'name': 'occluded'}
+                    elif block := self._payload(cell, name, pos, need_props, need_harvest):
                         out[cell] = block
         if out:
             with self._lock:

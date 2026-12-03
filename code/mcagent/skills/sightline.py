@@ -11,7 +11,7 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Collection, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from itertools import product
 from typing import TYPE_CHECKING, Any
 
@@ -141,15 +141,24 @@ def voxel_line_cells(start: Any, end: Any) -> list[Cell]:
     return out
 
 
+def sight_envelope(source: Any, target: Cell) -> Iterator[Cell]:
+    """Cover center/face rays and corner ties; callers check reach before enumerating."""
+    start = block_cell(eye_pos(source))
+    xs, ys, zs = (range(min(a, b), max(a, b) + 1) for a, b in zip(start, target))
+    return (cell for cell in product(xs, ys, zs) if cell != target)
+
+
 def _is_cell_passable(
     ex: "Executor",
     cell: Cell,
     passable_names: frozenset[str],
     reject_waterlogged: bool,
     cache: dict[Cell, dict],
+    read_block: Callable[[Cell], dict] | None,
 ) -> bool:
     if cell not in cache:
-        cache[cell] = observe_block(ex, list(cell), require_snapshot=reject_waterlogged)
+        cache[cell] = (read_block(cell) if read_block is not None
+                       else observe_block(ex, list(cell), require_snapshot=reject_waterlogged))
     block = cache[cell]
     if not isinstance(block, dict):
         return False
@@ -168,10 +177,12 @@ def ray_clear_to_point(
     passable: Collection[str] = AIR,
     reject_waterlogged: bool = False,
     cache: dict[Cell, dict] | None = None,
+    read_block: Callable[[Cell], dict] | None = None,
 ) -> bool:
     """检查从 `start` 到 `aim_point`（落于 `target_cell` 内）的直线体素路径是否无遮挡。
 
     当射线恰好擦过体素棱边或顶点时，保守要求相邻夹角格也全部可穿透，防止隔对角双石缝误判可见。
+    When supplied, read_block owns cache misses instead of the default observation and batch path.
     """
     s = point3(start, label="射线起点")
     aim = point3(aim_point, label="瞄准点")
@@ -182,8 +193,7 @@ def ray_clear_to_point(
 
     passable_set = frozenset(bare(name) for name in passable)
     block_cache = cache if cache is not None else {}
-    state = observation_state(ex)
-    if state is not None and has_batch_get_blocks(ex.client):
+    if read_block is None and (state := observation_state(ex)) is not None and has_batch_get_blocks(ex.client):
         line_cells = [c for c in voxel_line_cells(s, aim) if c != end_cell and c not in block_cache]
         if len(line_cells) >= 2:
             fetched = voxel_cache_for(state).get_blocks_batch(
@@ -195,7 +205,7 @@ def ray_clear_to_point(
     sign = tuple(1 if d > 0 else -1 for d in delta)
 
     while cell != end_cell:
-        if not _is_cell_passable(ex, cell, passable_set, reject_waterlogged, block_cache):
+        if not _is_cell_passable(ex, cell, passable_set, reject_waterlogged, block_cache, read_block):
             return False
         crossings = tuple(
             ((cell[i] + (sign[i] > 0)) - s[i]) / d if cell[i] != end_cell[i] else math.inf
@@ -209,7 +219,7 @@ def ray_clear_to_point(
         if sum(hit) > 1:
             corners = product(*(tuple({a, b}) for a, b in zip(cell, stepped)))
             if any(
-                not _is_cell_passable(ex, corner, passable_set, reject_waterlogged, block_cache)
+                not _is_cell_passable(ex, corner, passable_set, reject_waterlogged, block_cache, read_block)
                 for corner in corners
                 if corner not in (cell, stepped)
             ):
@@ -228,6 +238,7 @@ def can_see_block(
     reject_waterlogged: bool = False,
     face_fallback: bool = True,
     cache: dict[Cell, dict] | None = None,
+    read_block: Callable[[Cell], dict] | None = None,
 ) -> bool:
     """检查玩家眼睛是否能无遮挡看到目标方块。
 
@@ -249,6 +260,7 @@ def can_see_block(
         passable=passable_set,
         reject_waterlogged=reject_waterlogged,
         cache=block_cache,
+        read_block=read_block,
     ):
         return True
     if not face_fallback:
@@ -269,7 +281,7 @@ def can_see_block(
         if nz == 1 and eye[2] <= bz + 1:
             continue
         neighbor = (bx + nx, by + ny, bz + nz)
-        if not _is_cell_passable(ex, neighbor, passable_set, reject_waterlogged, block_cache):
+        if not _is_cell_passable(ex, neighbor, passable_set, reject_waterlogged, block_cache, read_block):
             continue
         face_aim = (
             center[0] + _FACE_INSET * nx,
@@ -284,6 +296,7 @@ def can_see_block(
             passable=passable_set,
             reject_waterlogged=reject_waterlogged,
             cache=block_cache,
+            read_block=read_block,
         ):
             return True
     return False
@@ -301,6 +314,7 @@ def can_reach_block(
     reject_waterlogged: bool = False,
     face_fallback: bool = True,
     cache: dict[Cell, dict] | None = None,
+    read_block: Callable[[Cell], dict] | None = None,
 ) -> bool:
     """两段式原地触达判定：先做零请求眼距粗筛，通过后再按需做 3D 体素视线遮挡复核。"""
     if eye_to_block_dist(source, block_pos, sneaking=sneaking) > reach:
@@ -316,4 +330,5 @@ def can_reach_block(
         reject_waterlogged=reject_waterlogged,
         face_fallback=face_fallback,
         cache=cache,
+        read_block=read_block,
     )

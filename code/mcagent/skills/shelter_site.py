@@ -7,18 +7,18 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Callable, Collection, Generator, Iterator, Mapping, Sequence
-from functools import partial
+from collections.abc import Callable, Collection, Generator, Iterable, Iterator, Mapping, Sequence
 from time import monotonic
 from typing import Any, Optional
 
 from ..cardhit import card_hit
-from ..client import ApiError
+from ..client import ApiError, Client
 from ..runtime import EnvBlocked, Executor, Replan, State
 from .camp_plan import is_protected_cell
 from .items import AIR, PASSABLE_COVER, PLACEABLE_BLOCKS, bare, is_clear_space, is_safe_solid_floor
 from .mining import SOLID_SUPPORT, matches_fluid
 from .observations import observe_block
+from .shelter_terrain import needs_dry_state, point_block, point_block_or_empty, section_blocks
 from .sightline import block_cell
 from .voxel_cache import voxel_cache_for
 from .world_memo import BED_BLOCKS, memo_for
@@ -60,7 +60,7 @@ _RING_DIRS: tuple[tuple[float, float], ...] = (
 _SITE_RADIUS = 2
 _MAX_CANDIDATES = 25
 _SCAN_SECONDS = 15.0
-# The selected plan is handed to construction, so no separate recheck budget is needed.
+# Count decision reads, independent of how the evidence was fetched.
 _MAX_SELECTION_READS = 499
 _MAX_COLD_UNLOADED_CHUNKS = 3
 _INCOMPLETE_SCAN_UNLOADED_READS = 6
@@ -95,6 +95,30 @@ def _footprint_columns(radius: int) -> Iterator[tuple[int, int]]:
                     yield dx, dz
 
 
+def shelter_block_reader(
+    ex: Executor, cells: Iterable[Cell], *, reason: str, force: bool = False, dimension: str | None = None,
+    needs_state: Callable[[str], bool] | None = needs_dry_state,
+) -> Callable[[Cell], dict]:
+    """Read one observation footprint, preserving point-read semantics for section misses."""
+    client = ex.client
+    if not issubclass(type(client), Client):
+        return lambda cell: observe_block(ex, cell, force=force)
+    observed = section_blocks(client, cells, dimension=dimension, force=force,
+                              needs_state=needs_state, reason=reason)
+
+    def read(cell: Cell) -> dict:
+        if cell not in observed:
+            observed[cell] = point_block_or_empty(ex, cell, force=force)
+        return observed[cell]
+
+    return read
+
+
+def shelter_stance_cells(cell: Cell) -> tuple[Cell, Cell, Cell]:
+    x, y, z = cell
+    return (x, y - 1, z), cell, (x, y + 1, z)
+
+
 def _dry_stance(floor: dict, feet: dict, head: dict) -> bool:
     return (
         bare(floor.get("name")) not in _FLUID_OR_BEDROCK
@@ -106,8 +130,9 @@ def _dry_stance(floor: dict, feet: dict, head: dict) -> bool:
 
 
 def confirm_shelter_stance(ex: Executor, cell: Cell) -> bool:
-    x, y, z = cell
-    return _dry_stance(*(observe_block(ex, p, force=True) for p in ((x, y - 1, z), cell, (x, y + 1, z))))
+    cells = shelter_stance_cells(cell)
+    read = shelter_block_reader(ex, cells, force=True, reason="shelter_arrival_stance")
+    return _dry_stance(*(read(p) for p in cells))
 
 
 def shelter_passage(center: Cell, direction: DoorDirection) -> tuple[Cell, Cell, Cell]:
@@ -115,6 +140,24 @@ def shelter_passage(center: Cell, direction: DoorDirection) -> tuple[Cell, Cell,
     x, y, z = center
     dx, dz = direction
     return (x + dx, y, z + dz), (x + 2 * dx, y, z + 2 * dz), (x + 3 * dx, y, z + 3 * dz)
+
+
+def shelter_exit_cells(center: Cell) -> Iterator[Cell]:
+    for direction in _DOOR_DIRECTIONS:
+        for stance in shelter_passage(center, direction):
+            yield from shelter_stance_cells(stance)
+
+
+def _site_coverage(center: Cell, radius: int, *, max_delta: int = 0) -> Iterator[Cell]:
+    cx, cy, cz = center
+    for dx, dz in _footprint_columns(radius):
+        for y in range(cy - max_delta - 2, cy + max_delta + 3):
+            yield cx + dx, y, cz + dz
+    if radius == _SITE_RADIUS:
+        for direction in _DOOR_DIRECTIONS:
+            x, _, z = shelter_passage(center, direction)[2]
+            for y in range(cy - max_delta - 1, cy + max_delta + 2):
+                yield x, y, z
 
 
 def shelter_exit_cell_is_dry(read: Callable[[Cell], dict], cell: Cell, *, open_door: str = "") -> bool:
@@ -161,8 +204,9 @@ def evaluate_shelter_site(
     _read: Optional[Callable[[Cell], dict]] = None,
 ) -> Optional[dict[str, Any]]:
     """按列惰性检查干燥且最多 ±1 格轻量整平的地基。"""
-    # observe_block uses the State's VoxelCache and requires a full block snapshot.
-    read = _read if _read is not None else partial(observe_block, ex)
+    read = _read if _read is not None else shelter_block_reader(
+        ex, _site_coverage((cx, cy, cz), radius), reason="shelter_site_footprint",
+    )
 
     pad_cells: list[Cell] = []
     trim_cells: list[Cell] = []
@@ -292,8 +336,10 @@ def select_shelter_site(
         priority_pts.append(cur)
 
     anchor = block_cell(spawn) if spawn is not None else cur
-    voxels = voxel_cache_for(state)
+    client = ex.client
+    voxels = None if issubclass(type(client), Client) else voxel_cache_for(state)
     remaining_reads = _MAX_SELECTION_READS
+    observed: dict[Cell, dict] = {}
     unloaded_chunks: set[tuple[int, int]] = set()
     unavailable_reads = 0
     read_succeeded = False
@@ -304,6 +350,15 @@ def select_shelter_site(
     def check_deadline() -> None:
         if monotonic() >= deadline:
             raise _SiteScanLimit
+
+    def prefetch(centers: Iterable[Cell], *, max_delta: int, reason: str) -> dict[Cell, dict]:
+        check_deadline()
+        return section_blocks(
+            client,
+            (cell for center in centers for cell in _site_coverage(center, _SITE_RADIUS, max_delta=max_delta)
+             if (cell[0] // 16, cell[2] // 16) not in unloaded_chunks),
+            dimension=dim, needs_state=needs_dry_state, reason=reason,
+        )
 
     def read(cell: Cell) -> dict:
         nonlocal remaining_reads, unavailable_reads, read_succeeded
@@ -317,8 +372,14 @@ def select_shelter_site(
             card_hit("C-419", "跳过本轮已确认未加载区块的重复查块")
             unavailable_reads += 1
             return {}
+        if (block := observed.get(cell)) is not None:
+            read_succeeded = True
+            return block
         try:
-            block = voxels.get_block(ex.client, cell, dimension=dim, require_snapshot=True)
+            if voxels is None:
+                block = point_block(client, cell)
+            else:
+                block = voxels.get_block(client, cell, dimension=dim, require_snapshot=True)
         except ApiError as exc:
             if exc.code != "not_loaded":
                 raise
@@ -333,8 +394,6 @@ def select_shelter_site(
 
     def scan_column(x: int, y: int, z: int, *, max_delta: int, priority: bool = False) -> bool:
         nonlocal best, best_score
-        if is_protected_cell((x, y, z)):
-            return False
         for sy in _probe_surface_ys(read, x, y, z, max_delta=max_delta):
             center = (x, sy, z)
             if center in seen or center in excluded:
@@ -355,14 +414,25 @@ def select_shelter_site(
         return False
 
     try:
-        if any(scan_column(*pt, max_delta=2, priority=True) for pt in priority_pts):
-            return best
+        for pt in priority_pts:
+            if is_protected_cell(pt):
+                continue
+            observed = prefetch((pt,), max_delta=2, reason="shelter_site_priority")
+            if scan_column(*pt, max_delta=2, priority=True):
+                return best
         for r in _RING_RADII:
-            for ux, uz in _RING_DIRS:
-                x, z = anchor[0] + round(r * ux), anchor[2] + round(r * uz)
-                if scan_column(x, anchor[1], z, max_delta=4):
+            ring = [
+                (anchor[0] + round(r * ux), anchor[1], anchor[2] + round(r * uz))
+                for ux, uz in _RING_DIRS
+            ]
+            ring = [pt for pt in ring if not is_protected_cell(pt)]
+            observed = prefetch(ring, max_delta=4, reason="shelter_site_ring")
+            for pt in ring:
+                if scan_column(*pt, max_delta=4):
                     return best
-            if best_score is not None and ((r == 14 and best_score[0] <= 2) or (r == 18 and best_score[0] <= 4)):
+            if best_score is not None and (
+                (r == 14 and best_score[0] <= 2) or (r == 18 and best_score[0] <= 4)
+            ):
                 break
     except _SiteScanLimit:
         pass

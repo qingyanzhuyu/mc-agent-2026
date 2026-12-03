@@ -8,9 +8,9 @@ from .items import bare, is_clear_space
 from .mine_return import _ceiling_cells, is_in_known_mine, recorded_mine_waypoints
 from .nav_control import _full
 from .night_shelter import _is_waterlogged, _night_work_blocker, is_night_shelter_window, shelter_at_stance
+from .shelter_terrain import needs_dry_state, shelter_blocks
 from .sightline import Point3, block_cell, feet_pos, point3
 from .survival_camp import _can_sleep_now
-from .voxel_cache import voxel_cache_for
 from .world_memo import memo_for
 
 WOOL_RADIUS = 24
@@ -105,8 +105,9 @@ def surface_cell(state, client, pos, *, mine_mouth=False):
     support, head = (x, y - 1, z), (x, y + 1, z)
     # A recorded exit may sit below a natural overhang. Its own two blocks must still be clear.
     ceiling = () if mine_mouth or any(block_cell(p) == cell for p in _mine_exits(state)) else _ceiling_cells(x, y, z)
-    blocks = voxel_cache_for(state).get_blocks_batch(client, [support, cell, head, *ceiling],
-                                                     require_snapshot=True, force=True)
+    cells = [support, cell, head, *ceiling]
+    blocks = shelter_blocks(client, cells, dimension="overworld", force=True,
+                            needs_state=needs_dry_state, reason="wool_surface")
     return (_full(bare(blocks[support].get("name"))) and not any(_is_waterlogged(b) for b in blocks.values())
             and is_clear_space(blocks[cell]) and is_clear_space(blocks[head])
             and all(is_clear_space(blocks[c]) or bare(blocks[c].get("name")).endswith(("_log", "_leaves")) for c in ceiling))

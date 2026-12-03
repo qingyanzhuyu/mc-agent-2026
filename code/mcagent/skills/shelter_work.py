@@ -16,10 +16,12 @@ from .night_shelter import (
     shelter_at_stance, shelter_hazard, shelter_static_allowed, shelter_work_blocker, should_open_shelter,
 )
 from .nav import overlaps_player_aabb
-from .observations import observe_block
 from .pick_budget import iron_pick_count, stone_budget_limited
 from .registry import register
-from .sightline import DIG_EYE_REACH, STATION_EYE_REACH, block_cell, can_reach_block, eye_to_block_dist, feet_pos
+from .shelter_terrain import needs_dry_state, point_block_or_empty, point_blocks, section_blocks, shelter_blocks
+from .sightline import (
+    DIG_EYE_REACH, STATION_EYE_REACH, block_cell, can_reach_block, eye_to_block_dist, feet_pos, sight_envelope,
+)
 from .voxel_cache import voxel_cache_for
 from .world_memo import memo_for
 from .workstations import record_placed_station
@@ -234,6 +236,61 @@ def _neighbors(cell):
     return ((x - 1, y, z), (x + 1, y, z), (x, y - 1, z), (x, y + 1, z), (x, y, z - 1), (x, y, z + 1))
 
 
+def _below(cell):
+    x, y, z = cell
+    return x, y - 1, z
+
+
+def _sight_cells(st, targets):
+    reach = max(DIG_EYE_REACH, STATION_EYE_REACH)
+    return {cell for target in targets if eye_to_block_dist(st, target) <= reach
+            for cell in sight_envelope(st, target)}
+
+
+class _WorkTerrain:
+    """Share section and point evidence within one action-free worksite observation."""
+
+    def __init__(self, ex, st, dim, cells, *, sight_targets=(), needs_state=needs_dry_state, force=True, reason):
+        self.ex, self.force = ex, force
+        exact = set(cells)
+        sight = _sight_cells(st, sight_targets)
+        observed = section_blocks(ex.client, exact | sight, dimension=dim, force=force,
+                                  needs_state=needs_state, solid_only=sight - exact, reason=reason)
+        self.blocks = {cell: block for cell, block in observed.items() if cell in exact}
+        # A point fallback for LOS is not reused for a later forced material check.
+        self.sight = observed
+
+    def batch(self, cells):
+        missing = [cell for cell in cells if cell not in self.blocks]
+        if missing:
+            fetched = point_blocks(self.ex.client, missing, force=self.force)
+            self.blocks.update(fetched)
+            self.sight.update(fetched)
+        return self.blocks
+
+    def block(self, cell):
+        if cell not in self.blocks:
+            # Match the old single-read policy (not_loaded/not_ready -> no evidence).
+            block = self.blocks[cell] = point_block_or_empty(self.ex, cell, force=self.force)
+            if block:
+                self.sight[cell] = block
+        return self.blocks[cell]
+
+    def reachable(self, st, cell, *, reach):
+        return can_reach_block(
+            self.ex, st, cell, reach=reach, cache=self.sight,
+            read_block=lambda p: point_block_or_empty(self.ex, p, force=self.force),
+        )
+
+
+def _work_reachable(ex, st, info, cell, *, reason):
+    if eye_to_block_dist(st, cell) > DIG_EYE_REACH:
+        return False
+    terrain = _WorkTerrain(ex, st, info["dim"], (), sight_targets=(cell,),
+                           needs_state=None, force=False, reason=reason)
+    return terrain.reachable(st, cell, reach=DIG_EYE_REACH)
+
+
 def _seal_cells(info):
     if info.get("kind") == "surface_box":
         return _box_shell(block_cell(info["pos"]))
@@ -242,8 +299,11 @@ def _seal_cells(info):
 
 def shelter_seals_intact(ex, state, info):
     seals = _seal_cells(info)
-    blocks = voxel_cache_for(state).get_blocks_batch(ex.client, seals, dimension=info["dim"], force=True)
-    solid = _box_solid if info.get("kind") == "surface_box" else _is_solid_stable
+    surface_box = info.get("kind") == "surface_box"
+    blocks = shelter_blocks(ex.client, seals, dimension=info["dim"], force=True,
+                            needs_state=needs_dry_state, solid_only=set(seals) if surface_box else (),
+                            reason="work-seals")
+    solid = _box_solid if surface_box else _is_solid_stable
     return all(solid(blocks.get(p)) for p in seals)
 
 
@@ -333,12 +393,14 @@ def observe_shelter_stations(ex, state, st, info, kinds):
     else:
         faces.difference_update(_seal_cells(info))
     cells = sorted(faces)
-    blocks = voxel_cache_for(state).get_blocks_batch(ex.client, cells, dimension=info["dim"], force=True)
+    terrain = _WorkTerrain(ex, st, info["dim"], cells, sight_targets=cells,
+                           needs_state=None, reason="work-station-observation")
+    blocks = terrain.batch(cells)
     stations = {kind: cell for kind, cell in recorded.items() if kind not in kinds}
     for cell in cells:
         kind = bare(blocks.get(cell, {}).get("name"))
         if (kind in kinds and (kind not in stations or cell == recorded.get(kind))
-                and can_reach_block(ex, st, cell, reach=STATION_EYE_REACH, cache=blocks)):
+                and terrain.reachable(st, cell, reach=STATION_EYE_REACH)):
             if kind == "crafting_table" and craft_table_cooling(state, cell):
                 card_hit("C-307", "避难所观测跳过仍在冷却的工作台")
                 continue
@@ -349,32 +411,40 @@ def observe_shelter_stations(ex, state, st, info, kinds):
     return info
 
 
-def _covered_face(ex, state, st, info, *, materials, has_pick, cells=None, probe=False, allow_hand_stone=False):
-    air, reserved = _room(info)
-    if cells is None:
-        cells = {p for cell in air for p in _neighbors(cell)}
+def _face_candidates(state, st, info, cells, air, reserved):
     x, y, z = block_cell(info["pos"])
-    dim = info["dim"]
-    memo, vc = memo_for(state), voxel_cache_for(state)
+    dim, memo = info["dim"], memo_for(state)
+    frontier = []
+    for dist, cell in sorted((eye_to_block_dist(st, p), p) for p in cells - air - reserved):
+        if dist > DIG_EYE_REACH:
+            break
+        if (y - 1 <= cell[1] <= y + 1 and (cell[0], cell[2]) != (x, z)
+                and not is_protected_cell(cell) and not memo.is_blocked(cell, dimension=dim)):
+            frontier.append(cell)
+    return frontier
 
-    def eligible_cells():
-        for dist, cell in sorted((eye_to_block_dist(st, p), p) for p in cells - air - reserved):
-            if dist > DIG_EYE_REACH:
-                break
-            if (y - 1 <= cell[1] <= y + 1 and (cell[0], cell[2]) != (x, z)
-                    and not is_protected_cell(cell) and not memo.is_blocked(cell, dimension=dim)):
-                yield cell
 
+def _face_observation_cells(frontier):
+    return set(frontier).union(neighbor for cell in frontier for neighbor in _neighbors(cell))
+
+
+def _mining_frontier(ex, state, st, info, *, reason):
+    air, reserved = _room(info)
+    cells = {p for cell in air for p in _neighbors(cell)}
+    frontier = _face_candidates(state, st, info, cells, air, reserved)
+    terrain = _WorkTerrain(ex, st, info["dim"], _face_observation_cells(frontier),
+                           sight_targets=frontier, reason=reason)
+    return frontier, terrain, air
+
+
+def _covered_face(st, frontier, terrain, air, *, materials, has_pick, probe=False, allow_hand_stone=False):
     if probe:
-        # Only matching blocks need fresh neighbor and sightline checks.
-        frontier = tuple(eligible_cells())
-        observed = vc.get_blocks_batch(ex.client, frontier, dimension=dim, force=True)
-        candidates = (cell for cell in frontier if bare(observed.get(cell, {}).get("name")) in materials)
-    else:
-        candidates = eligible_cells()
-    for cell in candidates:
+        # On the point fallback, only matching blocks need their neighbors checked.
+        observed = terrain.batch(frontier)
+        frontier = (cell for cell in frontier if bare(observed.get(cell, {}).get("name")) in materials)
+    for cell in frontier:
         neighbors = _neighbors(cell)
-        blocks = vc.get_blocks_batch(ex.client, (cell, *neighbors), dimension=dim, force=True)
+        blocks = terrain.batch((cell, *neighbors))
         block = blocks.get(cell, {})
         name = bare(block.get("name"))
         if name not in materials or not _is_solid_stable(block):
@@ -394,7 +464,7 @@ def _covered_face(ex, state, st, info, *, materials, has_pick, cells=None, probe
                 continue
             break
         else:
-            if can_reach_block(ex, st, cell, reach=DIG_EYE_REACH, cache=blocks):
+            if terrain.reachable(st, cell, reach=DIG_EYE_REACH):
                 return cell, needs_pick, name
     return None
 
@@ -461,7 +531,8 @@ def refresh_shelter_mining_evidence(ex, state, st, info, *, now):
     if not pick or (ore_only and pick not in STONE_OR_BETTER_PICKS):
         return
     ores = _mining_ores(pick)
-    target = _covered_face(ex, state, st, info, materials=ores if ore_only else ores | _STONE,
+    frontier, terrain, air = _mining_frontier(ex, state, st, info, reason="work-mining-probe")
+    target = _covered_face(st, frontier, terrain, air, materials=ores if ore_only else ores | _STONE,
                            has_pick=True, probe=True)
     if suspended:
         if target is not None and shelter_seals_intact(ex, state, info):
@@ -528,9 +599,11 @@ def mine_in_shelter(ex, state, count, *, prepare_pick, check_pick):
         ore_only = cobble >= NIGHT_FALLBACK_COBBLE_CAP or stone_budget_limited(state, cobble)
         ores = _mining_ores(pick)
         materials = ores if ore_only else ores | _STONE
-        target = hard_face = _covered_face(ex, state, st, info, materials=materials, has_pick=True, probe=ore_only)
+        frontier, terrain, air = _mining_frontier(ex, state, st, info, reason="work-mining-frontier")
+        target = hard_face = _covered_face(st, frontier, terrain, air, materials=materials,
+                                           has_pick=True, probe=ore_only)
         if target is None and not ore_only:
-            target = _covered_face(ex, state, st, info, materials=_SOFT_DIG_BLOCKS, has_pick=False)
+            target = _covered_face(st, frontier, terrain, air, materials=_SOFT_DIG_BLOCKS, has_pick=False)
         if target is None:
             if gained_material():
                 return
@@ -552,7 +625,7 @@ def mine_in_shelter(ex, state, count, *, prepare_pick, check_pick):
             if not (yield from prepare_pick(ex, state, name, cell, reserve=info.get("exit_pick_uses") or 0)):
                 raise Replan("洞内矿石缺少合规镐，保留矿块")
             st, info = require_shelter_worksite(ex, state, mining_site=mining_site)
-            if not can_reach_block(ex, st, cell, reach=DIG_EYE_REACH):
+            if not _work_reachable(ex, st, info, cell, reason="work-mining-reach-recheck"):
                 raise Replan("洞内采矿站位已经变化")
         if ore_only:
             card_hit("C-242", "封口库存达上限，仅挖已核验可采矿石")
@@ -562,35 +635,29 @@ def mine_in_shelter(ex, state, count, *, prepare_pick, check_pick):
             dug_rock = True
 
 
-def _open_pickless_table_slot(ex, state, st, info, slots, air, reserved):
+def _open_pickless_table_slot(ex, state, st, info, terrain, frontier, upper, air):
     """Open at most one covered side cell without spending a pickaxe use."""
-    # Exclude the entire column if either height belongs to the seal or exit.
-    lower = {(x, y, z) for x, y, z in slots if (x, y + 1, z) not in reserved}
-    upper = {(x, y + 1, z) for x, y, z in lower}
-    walls = lower | upper
-    if not walls:
-        return None
-    blocks = voxel_cache_for(state).get_blocks_batch(ex.client, walls, dimension=info["dim"], force=True)
+    walls = upper | {_below(p) for p in upper}
+    blocks = terrain.batch(walls)
 
     # Reuse an eye-level slot if a previous dig succeeded but placement did not.
     for cell in sorted(upper & air):
-        x, y, z = cell
         if (not is_protected_cell(cell) and bare(blocks.get(cell, {}).get("name")) in AIR
-                and _is_solid_stable(blocks.get((x, y - 1, z)))
-                and can_reach_block(ex, st, cell, reach=STATION_EYE_REACH, cache=blocks)):
+                and _is_solid_stable(blocks.get(_below(cell)))
+                and terrain.reachable(st, cell, reach=STATION_EYE_REACH)):
             card_hit("C-301", "失镐时复用已开出的齐眼工作台位")
             return cell
 
     # _covered_face also checks that the block directly below an eye-level slot is solid.
-    soft = {p for p in upper if bare(blocks.get(p, {}).get("name")) in _SOFT_DIG_BLOCKS}
-    target = _covered_face(ex, state, st, info, materials=_SOFT_DIG_BLOCKS, has_pick=False, cells=soft)
+    soft = [p for p in frontier if p in upper and bare(blocks.get(p, {}).get("name")) in _SOFT_DIG_BLOCKS]
+    target = _covered_face(st, soft, terrain, air, materials=_SOFT_DIG_BLOCKS, has_pick=False)
     if target is not None:
         card_hit("C-301", "失镐时清理有承重的齐眼软土壁放工作台")
     elif (not info.get("work_stations")
             and all(bare(blocks.get(p, {}).get("name")) == "stone" for p in walls)
             and night_pickaxe_target(state, assume_no_table=False) is not None):
-        target = _covered_face(ex, state, st, info, materials={"stone"}, has_pick=False,
-                               cells=walls, allow_hand_stone=True)
+        target = _covered_face(st, [p for p in frontier if p in walls], terrain, air,
+                               materials={"stone"}, has_pick=False, allow_hand_stone=True)
         if target is not None:
             card_hit("C-301", "失镐时徒手清出一格封闭石壁放工作台补镐")
     if target is None:
@@ -617,46 +684,63 @@ def _local_station(ex, state, kinds, *, idle_furnace=False):
     if "crafting_table" in kinds and table is not None and craft_table_cooling(state, table):
         card_hit("C-307", "避难所制装不再复用超时工作台")
         stations = {kind: pos for kind, pos in stations.items() if kind != "crafting_table"}
+
+    item = None if info.get("kind") == "surface_box" else next(
+        (kind for kind in kinds if state.count(kind) and kind not in stations), None)
+    slots = _station_slots(stance, reserved) if item is not None else set()
+    open_slots = slots & air
+    pick = best_pickaxe(state) if slots else None
+    upper = set()
+    if item == "crafting_table" and not open_slots and pick is None:
+        # Exclude the entire column if either height belongs to the seal or exit.
+        upper = {(x, y + 1, z) for x, y, z in slots if (x, y + 1, z) not in reserved}
+    frontier = _face_candidates(state, st, info, slots | upper, air, reserved) if slots else []
+    station_cells = {cell for kind in kinds if (cell := stations.get(kind)) is not None}
+    slot_cells = open_slots | upper
+    sight_targets = station_cells | slot_cells | set(frontier)
+    exact = station_cells | slot_cells | {_below(p) for p in slot_cells} | _face_observation_cells(frontier)
+    terrain = _WorkTerrain(ex, st, info["dim"], exact, sight_targets=sight_targets, reason="work-station-search")
+
     for kind in kinds:
         cell = stations.get(kind)
-        if (cell is not None and bare(observe_block(ex, cell, force=True).get("name")) == kind
-                and can_reach_block(ex, st, cell, reach=STATION_EYE_REACH)
+        if (cell is not None and bare(terrain.block(cell).get("name")) == kind
+                and terrain.reachable(st, cell, reach=STATION_EYE_REACH)
                 and (not idle_furnace or book.get_lease(cell, dimension=info["dim"]) is None)):
             return kind, cell
     can_excavate = shelter_mining_allowed(state, st, info)
-    if not _can_place_station(info, can_excavate=can_excavate):
+    if item is None or not _can_place_station(info, can_excavate=can_excavate):
         return None
-    item = next((kind for kind in kinds if state.count(kind) and kind not in stations), None)
-    if item is None:
-        return None
-    slots = _station_slots(stance, reserved)
-    open_slots = slots & air
-    cell = next((p for p in sorted(open_slots) if not is_protected_cell(p) and _station_space(ex, st, p)), None)
+    cell = next((p for p in sorted(open_slots) if not is_protected_cell(p) and _station_space(st, p, terrain)), None)
     if cell is None and not can_excavate:
         return None
-    pick = best_pickaxe(state)
-    if cell is None and item == "crafting_table" and not open_slots and pick is None:
-        cell = yield from _open_pickless_table_slot(ex, state, st, info, slots, air, reserved)
+    if cell is None and upper:
+        cell = yield from _open_pickless_table_slot(ex, state, st, info, terrain, frontier, upper, air)
         if cell is not None:
             st, info = require_shelter_worksite(ex, state, excavating=True)
     if cell is None:
-        target = _covered_face(ex, state, st, info, materials=_SOFT_DIG_BLOCKS | _STONE, has_pick=bool(pick), cells=slots)
+        target = _covered_face(st, [p for p in frontier if p in slots], terrain, air,
+                               materials=_SOFT_DIG_BLOCKS | _STONE, has_pick=bool(pick))
         if target is None:
             return None
         cell, needs_pick, _ = target
         if needs_pick:
             yield rec("equip", ex.equip(pick, "hand", stop_on=("hurt", "death")), item=pick)
         st, info = require_shelter_worksite(ex, state, excavating=True)
-        if not can_reach_block(ex, st, cell, reach=DIG_EYE_REACH):
+        if not _work_reachable(ex, st, info, cell, reason="work-station-dig-recheck"):
             raise Replan("洞内工作站位已经变化")
         yield from _dig_face(ex, state, info, cell, collect=False, needs_pick=needs_pick)
     st, info = require_shelter_worksite(ex, state)
-    if not _station_space(ex, st, cell):
+    terrain = _WorkTerrain(ex, st, info["dim"], (cell, _below(cell)), sight_targets=(cell,),
+                           reason="work-slot-recheck")
+    if not _station_space(st, cell, terrain):
         raise Replan("室内工位已不满足净空、承重或触达条件")
     receipt = ex.place(item, pos=list(cell), stop_on=("hurt", "death"))
     voxel_cache_for(state).invalidate(cell, dimension=info["dim"])
     yield rec("place", receipt, item=item, pos=list(cell))
-    if receipt.get("interrupted_by") or bare(observe_block(ex, cell, force=True).get("name")) != item:
+    if receipt.get("interrupted_by"):
+        raise Replan("室内工位未确认放置成功")
+    terrain = _WorkTerrain(ex, st, info["dim"], (cell,), needs_state=None, reason="work-station-readback")
+    if bare(terrain.block(cell).get("name")) != item:
         raise Replan("室内工位未确认放置成功")
     record_placed_station(state, item, cell, dimension=info["dim"])
     state.set_sealed_shelter({**info, "work_stations": {**stations, item: cell},
@@ -664,13 +748,12 @@ def _local_station(ex, state, kinds, *, idle_furnace=False):
     return item, cell
 
 
-def _station_space(ex, st, cell):
-    x, y, z = cell
+def _station_space(st, cell, terrain):
     return (
         not overlaps_player_aabb(feet_pos(st), cell)
-        and bare(observe_block(ex, cell, force=True).get("name")) in AIR
-        and _is_solid_stable(observe_block(ex, (x, y - 1, z), force=True))
-        and can_reach_block(ex, st, cell, reach=STATION_EYE_REACH)
+        and bare(terrain.block(cell).get("name")) in AIR
+        and _is_solid_stable(terrain.block(_below(cell)))
+        and terrain.reachable(st, cell, reach=STATION_EYE_REACH)
     )
 
 
@@ -743,9 +826,11 @@ def load_in_shelter(ex, state, *, input_item, output_item, kinds, consumer):
 
 def _require_shelter_station(ex, state, kind, pos):
     st, info = require_shelter_worksite(ex, state)
-    block = observe_block(ex, pos, force=True)
+    terrain = _WorkTerrain(ex, st, info["dim"], (pos,), sight_targets=(pos,),
+                           needs_state=None, reason="work-station-lease")
+    block = terrain.block(pos)
     if (info.get("work_stations", {}).get(kind) != pos or bare(block.get("name")) != kind
-            or not can_reach_block(ex, st, pos, reach=STATION_EYE_REACH)):
+            or not terrain.reachable(st, pos, reach=STATION_EYE_REACH)):
         raise Replan("室内熔炉已不在当前可达工作位")
 
 

@@ -16,8 +16,8 @@ from .mine_return import is_underground_in_mine
 from .nav import _UNSAFE_ROOF_BLOCKS
 from .reach import settle_dry_landing
 from .registry import register
+from .shelter_terrain import needs_dry_state, point_block_or_empty, point_blocks, section_blocks, shelter_blocks
 from .sightline import Cell, Point3, block_cell, can_reach_block, feet_pos
-from .voxel_cache import client_get_blocks_batch
 
 _DIRS = ((1, 0), (-1, 0), (0, 1), (0, -1))
 _HANGING = {"vine", "pale_hanging_moss"}
@@ -53,14 +53,23 @@ def _pose_allowed(state, st: dict) -> bool:
             and state.get_in_wall() is None and not state.is_in_sealed_shelter())
 
 
-def _below(ex, cell: Cell, depth: int) -> tuple[int, str]:
+def _drop_column(cell: Cell, depth: int) -> list[Cell]:
     x, y, z = cell
-    cells = [(x, y - d, z) for d in range(1, depth + 1)]
-    blocks = client_get_blocks_batch(ex.client, cells, use_cache=False)
+    return [(x, y - d, z) for d in range(1, depth + 1)]
+
+
+def _first_obstruction(cells: list[Cell], blocks: dict[Cell, dict]) -> tuple[int, str]:
     for d, probe in enumerate(cells, 1):
         if (name := _name(blocks[probe])) not in _OPEN:
             return d, name
     return 0, ""
+
+
+def _below(ex, cell: Cell, depth: int) -> tuple[int, str]:
+    cells = _drop_column(cell, depth)
+    blocks = shelter_blocks(ex.client, cells, dimension="overworld", force=True,
+                            needs_state=needs_dry_state, reason="canopy_below")
+    return _first_obstruction(cells, blocks)
 
 
 def canopy_candidate(ex, state, st: dict, *, dispatch: bool = False) -> bool:
@@ -70,12 +79,18 @@ def canopy_candidate(ex, state, st: dict, *, dispatch: bool = False) -> bool:
         x, y, z = cell = block_cell(st.get("pos"))
     except Replan:
         return False
-    cells = [(x, y - 1, z)] + [(x + dx, y + dy, z + dz) for dx, dz in _DIRS for dy in (0, 1)]
-    names = (bare(b.get("name")) for b in client_get_blocks_batch(ex.client, cells, use_cache=False).values())
+    falling = st.get("on_ground") is False
+    column = _drop_column(cell, 10 if falling else 1)
+    nearby = [column[0], *((x + dx, y + dy, z + dz) for dx, dz in _DIRS for dy in (0, 1))]
+    blocks = section_blocks(ex.client, (*nearby, *column[1:]), dimension="overworld", force=True,
+                            needs_state=needs_dry_state if falling else None, reason="canopy_candidate")
+    blocks.update(point_blocks(ex.client, [p for p in nearby if p not in blocks], force=True))
+    names = (bare(blocks[p].get("name")) for p in nearby)
     if not any(_canopy(name) or (not dispatch and name in _HANGING) for name in names):
-        if st.get("on_ground") is not False:
+        if not falling:
             return False
-        depth, name = _below(ex, cell, 10)
+        blocks.update(point_blocks(ex.client, [p for p in column if p not in blocks], force=True))
+        depth, name = _first_obstruction(column, blocks)
         if depth < 2 or not (_solid(name) or name == "water"):
             return False
     return not is_underground_in_mine(ex, state)
@@ -102,8 +117,14 @@ def _escaped(origin: Point3, pos: Point3, floor: str) -> bool:
                               or math.hypot(pos[0] - origin[0], pos[2] - origin[2]) >= 3)
 
 
+def _needs_hop_state(name: str) -> bool:
+    # Water needs a source level; cuts still require point-observed diggability.
+    return name == "water" or _canopy(name) or name in _HANGING or needs_dry_state(name)
+
+
 def _hops(ex, pos: Point3, origin: Point3, cache: dict[Cell, dict], *,
-          swimming: bool, allow_cut: bool, allow_water: bool, target: Cell | None = None):
+          swimming: bool, allow_cut: bool, allow_water: bool, target: Cell | None = None,
+          prefetched: bool = False):
     x, y, z = block_cell(pos)
     cols = [(x + dx, z + dz) for dx, dz in _DIRS]
     # Only a centered player can release a single known support without relying on side columns.
@@ -115,7 +136,13 @@ def _hops(ex, pos: Point3, origin: Point3, cache: dict[Cell, dict], *,
     low = y if swimming else max(math.ceil(pos[1] - _MAX_DROP), math.ceil(origin[1] - 10))
     top = y + 1 + int(swimming)
     missing = [(tx, h, tz) for tx, tz in cols for h in range(low - 1, top + 2) if (tx, h, tz) not in cache]
-    cache.update(client_get_blocks_batch(ex.client, missing, use_cache=False))
+    # Keep fallback local to the columns actually visited by the search or recheck.
+    if missing:
+        if prefetched:
+            cache.update(point_blocks(ex.client, missing, force=True))
+        else:
+            cache.update(shelter_blocks(ex.client, missing, dimension="overworld", force=True,
+                                        needs_state=_needs_hop_state, reason="canopy_hops"))
     for tx, tz in cols:
         vertical = (tx, tz) == (x, z)
         overlaps = abs(pos[0] - tx - 0.5) < 0.85 and abs(pos[2] - tz - 0.5) < 0.85
@@ -142,14 +169,24 @@ def _hops(ex, pos: Point3, origin: Point3, cache: dict[Cell, dict], *,
                 yield _Hop(cell, tuple(cuts), floor)
 
 
-def _bank_exists(ex, hop: _Hop, origin: Point3, cache: dict[Cell, dict]) -> bool:
+def _bank_exists(ex, hop: _Hop, origin: Point3, cache: dict[Cell, dict], *, prefetched=False) -> bool:
     return any(_escaped(origin, _center(bank.cell), bank.floor) for bank in _hops(
         ex, _center(hop.cell), origin, cache, swimming=True, allow_cut=False, allow_water=False,
+        prefetched=prefetched,
     ))
 
 
 def _next_hop(ex, st, pos: Point3, origin: Point3, rejected: set[Cell], remaining: int) -> _Hop | None:
-    cache: dict[Cell, dict] = {}
+    ox, _, oz = block_cell(origin)
+    y = block_cell(pos)[1]
+    # Dry hops never rise. A swimming or bank check can read up to y + 3.
+    columns = [(x, z) for x in range(ox - 4, ox + 5) for z in range(oz - 4, oz + 5)
+               if (x + 0.5 - origin[0]) ** 2 + (z + 0.5 - origin[2]) ** 2 <= 16]
+    cache = section_blocks(
+        ex.client, ((x, h, z) for x, z in columns
+                    for h in range(min(y, math.ceil(origin[1] - 10)) - 1, y + 4)),
+        dimension="overworld", force=True, needs_state=_needs_hop_state, reason="canopy_route_snapshot",
+    )
     swimming = _wet(st)
     queue = deque([(pos, None, remaining)])
     seen = {block_cell(pos)}
@@ -159,16 +196,17 @@ def _next_hop(ex, st, pos: Point3, origin: Point3, rejected: set[Cell], remainin
         wet = swimming and first is None
         hops = _hops(ex, here, origin, cache, swimming=wet,
                      allow_cut=not wet and (first is not None or st.get("on_ground") is True),
-                     allow_water=not wet and left > 1 and st.get("is_day") is True)
+                     allow_water=not wet and left > 1 and st.get("is_day") is True, prefetched=True)
         for hop in sorted(hops, key=lambda h: (h.cell[1], h.cell[::2] == block_cell(here)[::2], len(h.cuts))):
             if hop.cell in seen or (first is None and hop.cell in rejected):
                 continue
             if first is None and hop.cuts and not can_reach_block(
                 ex, st, hop.cuts[0], passable=_OPEN, reject_waterlogged=True, cache=cache,
+                read_block=lambda p: point_block_or_empty(ex, p),
             ):
                 continue
             if hop.wet:
-                if water is None and _bank_exists(ex, hop, origin, cache):
+                if water is None and _bank_exists(ex, hop, origin, cache, prefetched=True):
                     water = first or hop
                 continue  # Search all dry routes before choosing a shallow-water one.
             if _escaped(origin, _center(hop.cell), hop.floor):
