@@ -10,6 +10,7 @@ from ..cardhit import card_hit
 from ..runtime import Replan
 from .base import Skill, failure, rec
 from .block_table import BLOCK_TABLE
+from .escape import bypassed_ocean_bank
 from .items import AIR, bare, is_clear_space, is_safe_solid_floor, standing_cells
 from .nav_control import _sweep, is_water_block
 from .ocean_surface import SEA_SURFACE_Y, deep_ocean_surface_keys
@@ -329,6 +330,13 @@ class DepartOceanSpawn(Skill):
             if wet:
                 search.departed = True
                 card_hit("C-515", "已观测浮空石台且角色落水，直接接续离岛")
+        elif wet and (bank := bypassed_ocean_bank(state)) is not None and (
+            math.hypot(pos[0] - bank[0] - 0.5, pos[2] - bank[2] - 0.5) <= 16
+            and _islet(view, (bank[0] + 0.5, bank[1], bank[2] + 0.5), wet=True)
+        ):
+            search.departed = True
+            reason = ""
+            card_hit("C-566", "应急换岸后已离开浮台近场，沿已验证浮台续接离岛")
         search.probe = site, now, reason, exits
         return reason
 

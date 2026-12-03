@@ -169,6 +169,12 @@ def _deep_covered_basin() -> dict:
     return blocks
 
 
+def _floating_ocean_blocks() -> dict:
+    blocks = {(x, y, z): "water" for x in range(-8, 9) for z in range(-18, 18) for y in range(56, 63)}
+    blocks.update({(x, 63, z): "stone" for x in (-1, 0, 1) for z in (-1, 0, 1)})
+    return blocks
+
+
 def _low_east_shore(blocks: dict) -> None:
     # 水道下沉一格后才接到 y=62 干岸；初始脚底 y=64 的普通探岸最低只查 y=63。
     blocks.update({(1, y, 0): "water" for y in range(63, 66)})
@@ -466,6 +472,65 @@ class TestEscapeWater(unittest.TestCase):
         self.assertFalse(state.st["submerged"])
         self.assertTrue(state.st["in_water"])
         self.assertFalse(landed)  # Surfacing has not put the bot on dry land.
+
+    def test_deep_surface_bypasses_floating_platform_and_reaches_real_bank(self) -> None:
+        blocks = _floating_ocean_blocks()
+        for z in (-12, -11, -10):
+            blocks[(5, 62, z)] = blocks[(6, 62, z)] = "stone"
+        world = EscapeWorld(pos=(3.5, 59.7, 0.5), blocks=blocks, in_water=True, submerged=True)
+        world.st["on_ground"] = False
+        ex, state = world.session()
+        state.terrain_view = SimpleNamespace(prefetch_names=lambda cells: {
+            cell: blocks.get(cell, "air") for cell in cells
+        })
+
+        def control(req):
+            if not req.get("forward"):
+                # The surfacing receipt has clear fluid flags but feet are still airborne.
+                world.st.update(pos=[3.5, 62.8, 0.5], in_water=False, submerged=False)
+                return
+            self.assertTrue(req.get("jump"))
+            self.assertAlmostEqual(req["yaw"], 0.0)  # Verified water tangent, not west into the platform.
+            world.st["pos"][2] -= 2.6
+
+        def settle(_):
+            if not world.st["on_ground"]:
+                world.st["in_water"] = True
+
+        def move(dest):
+            self.assertEqual(dest[1], 63)
+            self.assertGreaterEqual(dest[0], 5.5)
+            world.st.update(in_water=False, submerged=False, on_ground=True)
+
+        world.on_control, world.on_move = control, move
+        with patch("mcagent.skills.escape.time.sleep", side_effect=settle):
+            self.assertTrue(_drive_result(escape_hazard_step(ex, state, "surface"), ex)[0])
+
+        self.assertFalse(state.st["in_water"])
+        self.assertTrue(state.st["on_ground"])
+        self.assertLess(state.pos[2], -9)
+        self.assertTrue(world.move_requests)
+
+    def test_bypassed_platform_is_not_a_swim_target_on_next_dispatch(self) -> None:
+        world = EscapeWorld(pos=(3.5, 62.7, 0.5), blocks=_floating_ocean_blocks(), in_water=True)
+        world.st["on_ground"] = False
+        world.find_blocks_reply = {"blocks": [{"name": "stone", "pos": [1, 63, 0]}]}
+        world.on_move = _unreachable_shore
+        ex, state = world.session()
+        memo_for(state).set_spawn([0, 64, 0])
+
+        def swim(req):
+            self.assertTrue(req["forward"] and req["jump"])
+            self.assertAlmostEqual(req["yaw"], 0)
+            world.st["pos"][2] -= 2.6
+
+        world.on_control = swim
+        self.assertFalse(_drive_result(escape_water_to_shore(ex, state, max_steps=4), ex)[0])
+        self.assertLess(state.pos[2], -9)
+        before = state.pos[2]
+        self.assertFalse(_drive_result(escape_water_to_shore(ex, state, max_steps=1), ex)[0])
+        self.assertLess(state.pos[2], before)
+        self.assertEqual(world.move_requests, [])
 
     def test_deep_water_route_rejects_unknown_or_unsafe_water_support(self) -> None:
         # The third cell below the start or every adjacent lane is not water.

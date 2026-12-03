@@ -30,7 +30,7 @@ from .items import (
     pick_placeable, total_placeable,
 )
 from .mining import SOLID_SUPPORT
-from .ocean_surface import deep_ocean_surface_keys
+from .ocean_surface import SEA_SURFACE_Y, deep_ocean_surface_keys
 from .sightline import DIG_EYE_REACH, block_cell, can_reach_block, eye_pos, eye_to_block_dist, voxel_line_cells
 from .terrain_scan import OCCLUDED, has_terrain_view, section_block, section_names, terrain_block, terrain_blocks
 from .voxel_cache import has_batch_get_blocks, voxel_cache_for
@@ -104,6 +104,7 @@ class _OpenWaterSearch:
     shore: Cell | None = None
     spawn_stalled: bool = False
     spawn_retreat: _SpawnRetreat | None = None
+    bypassed_shore: Cell | None = None
 
 
 _OPEN_WATER_SEARCHES: WeakKeyDictionary[State, _OpenWaterSearch] = WeakKeyDictionary()
@@ -164,6 +165,22 @@ def _back_off_water_steps(state: State, st: dict, dim: str) -> None:
             del backoff.pending[cell]
             backoff.blocked[cell] = time.monotonic() + _WATER_STEP_BACKOFF_S
             card_hit("C-526", "垫脚后仍困水下，将附近失败放置格跨派发短期拉黑")
+
+
+def _open_water_search(state: "State") -> _OpenWaterSearch:
+    scope = state.world_scope()
+    search = _OPEN_WATER_SEARCHES.get(state)
+    if search is None or search.scope != scope:
+        search = _OPEN_WATER_SEARCHES[state] = _OpenWaterSearch(scope)
+    return search
+
+
+def bypassed_ocean_bank(state: "State") -> Cell | None:
+    """Observed floating bank from this swim, for the ocean departure handoff."""
+    search = _OPEN_WATER_SEARCHES.get(state)
+    if search is not None and search.scope == state.world_scope():
+        return search.bypassed_shore
+    return None
 
 
 def _is_preemption(err: BaseException) -> bool:
@@ -635,6 +652,22 @@ def _find_dry_shore(
     return None
 
 
+def _floating_ocean_bank(ex: "Executor", cache: Any, dim: str, shore: Cell) -> bool:
+    x, y, z = shore
+    if dim != "overworld" or y != SEA_SURFACE_Y + 1:
+        return False
+    below = ((x, y - 2, z), (x, y - 3, z))
+    read = _terrain_reader(ex.client, cache, dim, below, reason="辨认海面上方悬空的高岸")
+    return all(_covered_block_name(read(cell)) in _WATER_BLOCKS for cell in below)
+
+
+def _over_deep_water(ex: "Executor", cache: Any, dim: str, feet: Cell) -> bool:
+    x, y, z = feet
+    below = tuple((x, y - d, z) for d in (1, 2, 3))
+    read = _terrain_reader(ex.client, cache, dim, below, reason="悬空岸旁复核是否为深水")
+    return _covered_water_support(read, feet) == "deep_water"
+
+
 def _find_offshore_stance(
     ex: "Executor", cache: Any, dim: str, pos: tuple[float, float, float], tried_shores: set[Cell],
 ) -> Cell | None:
@@ -671,10 +704,7 @@ def _open_water_heading(
     hostile_pos: tuple[float, float, float] | None, tried_shores: set[Cell],
     *, submerged: bool,
 ) -> tuple[float, _OpenWaterSearch, Literal["shore", "spawn", "retreat", "blind"]]:
-    scope = state.world_scope()
-    search = _OPEN_WATER_SEARCHES.get(state)
-    if search is None or search.scope != scope:
-        search = _OPEN_WATER_SEARCHES[state] = _OpenWaterSearch(scope)
+    search = _open_water_search(state)
 
     if pos is not None:
         retreat = search.spawn_retreat
@@ -694,7 +724,17 @@ def _open_water_heading(
             search.scan_origin, search.rescan_at = pos, time.monotonic() + 5
 
         shore = search.shore if search.shore not in tried_shores else None
+        bypassed = search.bypassed_shore
+        if bypassed is not None and shore is not None and _floating_ocean_bank(ex, cache, dim, shore):
+            tried_shores.add(shore)
+            card_hit("C-566", "离岛后忽略雷达发现的悬空高岸")
+            shore = None
         spawn = memo_for(state).get_spawn(dimension=dim) if shore is None else None
+        if bypassed is not None and spawn is not None and (
+            spawn[1] >= bypassed[1] and math.hypot(spawn[0] - bypassed[0], spawn[2] - bypassed[2]) <= 6
+        ):
+            card_hit("C-566", "远离悬空高岸后不再折返同一浮台的出生点")
+            spawn = None
         target = shore if shore is not None else spawn
         if target is not None:
             dx, dz = target[0] + 0.5 - pos[0], target[2] + 0.5 - pos[2]
@@ -1480,7 +1520,8 @@ def escape_water_to_shore(ex: "Executor", state: "State", *, max_steps: int = 10
             )
         else:
             p_cur = _valid_vec3(st.get("pos"))
-            cur_fy = block_cell(p_cur)[1] if p_cur is not None else None
+            cur_cell = block_cell(p_cur) if p_cur is not None else None
+            cur_fy = cur_cell[1] if cur_cell is not None else None
             if shore is None:
                 if under_hostile_fire and p_cur is not None:
                     ents = _collect_nearby_hostiles(ex, p_cur[0], p_cur[1], p_cur[2], nh_cur or {}, radius=18)
@@ -1541,6 +1582,23 @@ def escape_water_to_shore(ex: "Executor", state: "State", *, max_steps: int = 10
                     on_ok=lambda: cache.invalidate(dig_pos, dimension=dim),
                     pos=dig_pos,
                 )
+            elif (shore is not None and not shore_climbable and st.get("submerged") is False
+                  and cur_cell is not None and cur_fy == SEA_SURFACE_Y - 1 and nav_control.available(ex)
+                  and _floating_ocean_bank(ex, cache, dim, shore)
+                  and _over_deep_water(ex, cache, dim, cur_cell)):
+                # A dry stance above a water-backed slab is not a landing from
+                # the adjacent water. A pathfind can dive under the slab.
+                tried_shores.add(shore)
+                _open_water_search(state).bypassed_shore = shore
+                card_hit("C-566", "拒绝寻路钻入悬空高岸，改查切向水路换岸")
+                used, _ = yield from nav_control.control_swim_along_shore(ex, state, shore, max_steps=steps_left + 1)
+                steps_left -= max(0, used - 1)
+                if used == 0:
+                    yield from nav_control.control_shore_slide(ex, state, shore)
+                st = state.snapshot()
+                if (landing := (yield from finish_shore(p_cur or shore))) is not None:
+                    return landing
+                continue
             elif shore is not None:
                 covered = under_solid_roof()
 
@@ -4724,10 +4782,11 @@ def escape_hazard_step(ex: "Executor", state: "State", intent: str) -> Generator
     if intent == "in_wall":
         return (yield from _escape_in_wall(ex, state))
     if intent == "surface" and state.st.get("submerged") and (yield from _surface_deep_ocean(ex, state)):
-        st = _refresh_status(ex, state)
-        if st.get("in_water") is False and st.get("submerged") is False:
-            return True
-        card_hit("C-543", "深水上浮后未确认脱水，接续登岸")
+        st = state.snapshot()
+        if st.get("in_water") is False and st.get("on_ground") is False:
+            card_hit("C-566", "上浮短暂离水但尚未落地，复查是否回沉")
+        if st.get("in_water") or st.get("on_ground") is not True:
+            card_hit("C-543", "深水上浮后未确认脱水，接续登岸")
     if intent in ("surface", "escape_water"):
         return (yield from escape_water_to_shore(ex, state))
     if intent in ("douse", "escape_lava"):
