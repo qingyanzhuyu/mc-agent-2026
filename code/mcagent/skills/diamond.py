@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from collections.abc import Generator, Mapping
 from contextlib import closing
+from dataclasses import dataclass
 import math
 from time import monotonic
 
@@ -11,8 +12,8 @@ from ..runtime import EnvBlocked, Replan, has_equipped_armor
 from .base import Param, Skill, failure, rec
 from .camp_plan import armor_equip_slot_for
 from .diamond_site import (
-    CARDINALS, CONTAINERS, DIAMOND_ORES, _above, _approach, _cell, _center,
-    _dry_name, _in_reach, _nearby, _safe_excavation, _safe_status, _stance_hazard,
+    CARDINALS, CONTAINERS, DIAMOND_ORES, Cell, _above, _approach, _cell, _center,
+    _dry_name, _in_reach, _nearby, _observe_excavation, _safe_excavation, _safe_status, _stance_hazard,
     _standing, _standing_with, ensure_stable_diamond_stance,
 )
 from .field import DropNotCollected, _slot_item, equip_item, mine_block_batch, place_block, scan_blocks
@@ -68,6 +69,7 @@ _PROSPECT_BUDGET_S = 420.0  # Match the mine_diamond GoalSpec attempt budget.
 _SCAN_RADIUS = 32
 _CUT_SCAN_RADIUS = 5
 _DIAMOND_MAX_GEN_Y = 16  # Vanilla Overworld, Minecraft 1.21.
+_DESCENT_OBSERVATION_MAX_AGE_S = 1.0
 
 LAPIS_ORES = frozenset(("lapis_ore", "deepslate_lapis_ore"))
 REDSTONE_ORES = frozenset(("redstone_ore", "deepslate_redstone_ore"))
@@ -80,6 +82,17 @@ _BONUS_ORE_INFO = {
 }
 _BONUS_STABLE = SOLID_SUPPORT | frozenset(PLACEABLE_BLOCKS) | DIAMOND_ORES | BONUS_ORES | {"bedrock", "obsidian"}
 _FACES = ((1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0, -1))
+
+
+@dataclass(frozen=True, slots=True)
+class _DescentObservation:
+    origin: Cell
+    landing: Cell
+    n_actions: int
+    preempt_epoch: int
+    scope: tuple[str, int, int]
+    checked_at: float
+    blocks: dict[Cell, dict]
 
 
 def _voxel_cache(state):
@@ -1505,15 +1518,26 @@ class MineDiamond(Skill):
         self, ex, state, origin, path, visited_columns, landing, prospect_lava, *,
         exit_reserve=None, before_dig=None, ore_preserved=None, fork_air=None,
         known_air=None, before_action=None,
+        initial_observed: _DescentObservation | None = None,
     ):
         column = (landing[0], landing[2])
         cuts = tuple(_above(landing, dy) for dy in (0, 1, 2))
         visited_columns.add(column)
-        if (_cell(_safe_status(ex, state, "overworld")["pos"]) != origin
-                or not _safe_excavation(ex, origin, cuts, path, landing=landing)):
+        if _cell(_safe_status(ex, state, "overworld")["pos"]) != origin:
             return None
-        snapshot = section_mining_blocks(ex, cuts)
-        names = [_dry_name(mining_block(ex, cell, snapshot=snapshot)) for cell in cuts]
+        if (initial_observed is not None
+                and initial_observed.origin == origin and initial_observed.landing == landing
+                and initial_observed.n_actions == ex.n_actions
+                and initial_observed.preempt_epoch == ex._preempt_epoch
+                and initial_observed.scope == state.world_scope()
+                and monotonic() - initial_observed.checked_at < _DESCENT_OBSERVATION_MAX_AGE_S):
+            observed = initial_observed.blocks
+            card_hit("C-600", "开凿前复用选向时已核验的干燥落点与切削方块")
+        else:
+            observed = _observe_excavation(ex, origin, cuts, path, landing=landing, force=True)
+            if observed is None:
+                return None
+        names = [_dry_name(observed[cell]) for cell in cuts]
         picks = yield from _terrain_picks(ex, state, names, path=path, cuts=cuts, exit_reserve=exit_reserve)
 
         def guard_fork_action(status, _cell_to_cut):
@@ -1573,17 +1597,21 @@ class MineDiamond(Skill):
     ):
         x, y, z = origin
         dirs = (heading, *(d for d in CARDINALS if d != heading))
-        safe_dirs = [
-            (dx, dz) for dx, dz in dirs
-            if (x + dx, z + dz) not in visited_columns
-            and _safe_excavation(
-                ex,
-                origin,
-                tuple(_above((x + dx, y - 1, z + dz), dy) for dy in (0, 1, 2)),
-                path,
-                landing=(x + dx, y - 1, z + dz),
-            )
-        ]
+
+        def probe(landing):
+            cuts = tuple(_above(landing, dy) for dy in (0, 1, 2))
+            n_actions, epoch, scope = ex.n_actions, ex._preempt_epoch, state.world_scope()
+            observed = _observe_excavation(ex, origin, cuts, path, landing=landing)
+            if observed is not None:
+                return _DescentObservation(origin, landing, n_actions, epoch, scope, monotonic(), observed)
+            return None
+
+        safe_dirs = {}
+        for dx, dz in dirs:
+            if (x + dx, z + dz) not in visited_columns:
+                observed = probe((x + dx, y - 1, z + dz))
+                if observed is not None:
+                    safe_dirs[dx, dz] = observed
         enclosed = known_air is not None
         cave_fallback = False
         if enclosed or len(safe_dirs) > 1:
@@ -1595,11 +1623,11 @@ class MineDiamond(Skill):
             if enclosed:
                 # Night in a known shaft may skirt a dry cave; a sealed pit never may.
                 cave_fallback = allow_cave_fallback and bool(safe_dirs) and not non_cave
-                ordered_dirs = safe_dirs if cave_fallback else non_cave
+                ordered_dirs = list(safe_dirs) if cave_fallback else non_cave
             else:
                 ordered_dirs = non_cave + [d for d in safe_dirs if d not in non_cave]
         else:
-            ordered_dirs = safe_dirs
+            ordered_dirs = list(safe_dirs)
         for dx, dz in ordered_dirs:
             landing = (x + dx, y - 1, z + dz)
             try:
@@ -1607,6 +1635,7 @@ class MineDiamond(Skill):
                     ex, state, origin, path, visited_columns, landing, prospect_lava,
                     exit_reserve=exit_reserve, before_dig=before_dig, ore_preserved=ore_preserved,
                     known_air=None if cave_fallback else known_air, before_action=before_action,
+                    initial_observed=safe_dirs.get((dx, dz)),
                 )
                 if step is not None:
                     if cave_fallback and step is not False:
@@ -1615,7 +1644,8 @@ class MineDiamond(Skill):
             except MineStepUnsafe as exc:
                 if exc.stage == "move" or _cell(_safe_status(ex, state, "overworld")["pos"]) != origin:
                     raise
-                continue
+                # Even a failed dig may change terrain without incrementing n_actions.
+                safe_dirs.clear()
         if recover_water and not enclosed and any(
             (x + dx, z + dz) not in visited_columns
             and column_has_water(ex, [x + dx, y - 1, z + dz])
@@ -1631,11 +1661,11 @@ class MineDiamond(Skill):
                 ndx, ndz = new_heading
                 landing = (x + ndx, y - 1, z + ndz)
                 column = (landing[0], landing[2])
-                cuts = tuple(_above(landing, dy) for dy in (0, 1, 2))
-                if column not in visited_columns and _safe_excavation(ex, origin, cuts, path, landing=landing):
+                if column not in visited_columns and (observed := probe(landing)) is not None:
                     try:
                         return (yield from self._cut_descent(
                             ex, state, origin, path, visited_columns, landing, prospect_lava,
+                            initial_observed=observed,
                         ))
                     except MineStepUnsafe as exc:
                         if exc.stage == "move" or _cell(_safe_status(ex, state, "overworld")["pos"]) != origin:

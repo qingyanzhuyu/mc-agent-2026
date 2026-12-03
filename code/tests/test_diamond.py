@@ -1,16 +1,18 @@
 import unittest
+from contextlib import closing
 from copy import deepcopy
 from math import floor
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
-from mcagent.client import ApiError
+from mcagent.client import ApiError, Client, Config
 from mcagent.loop.goals import GOAL_MAP, check_item_expr
 from mcagent.loop.policy import RulePlanner
 from mcagent.planner.skill_choice import validate_choice
-from mcagent.runtime import EnvBlocked, Replan
+from mcagent.runtime import EnvBlocked, Replan, State
 from mcagent.skills import make
+from mcagent.skills.base import rec
 from mcagent.skills.diamond import CraftDiamondGear, MineDiamond, diamond_armor_equipped, diamond_night_site
 from mcagent.skills.diamond_site import DIAMOND_ORES, _standing
 from mcagent.skills.field import SOLID_SURFACE_STANCE
@@ -21,8 +23,10 @@ from mcagent.skills.mine_shaft import (
 from mcagent.skills.mining import MiningToolUnavailable
 from mcagent.skills.nav import NavRouteBlocked
 from mcagent.skills.scripted_world import ScriptedWorld
-from mcagent.skills.testing import drive
+from mcagent.skills.testing import CountingExecutor, drive
 from mcagent.skills.world_memo import memo_for
+from test_terrain_view import _Clock
+from test_terrain_view_area2 import _MiningGateway
 
 
 START = (0.5, -53.0, 0.5)
@@ -487,6 +491,94 @@ class DiamondTests(unittest.TestCase):
         self.assertEqual(world.blocks[(1, -55, 0)], "deepslate")
         self.assertEqual(world.blocks[(0, -54, 0)], "stone")
         world.assert_exhausted()
+
+    def _descent_rpc_fixture(self):
+        clock, gateway = _Clock(), _MiningGateway()
+        origin, landing, side = (15, 70, 8), (16, 69, 8), (17, 71, 8)
+        gateway.position = [15.5, 70.0, 8.5]
+        gateway.motion["on_ground"] = True
+        gateway.blocks.update({(14, 69, 8): "stone", (15, 69, 8): "stone",
+                               (16, 68, 8): "stone", (16, 71, 8): "stone", side: "oak_slab"})
+        gateway.properties[side] = {"waterlogged": False}
+        pick = {"name": IRON, "count": 1, "slot": 0, "durability": [50, 250]}
+        inventory_reads = []
+
+        def call(route, body, method, timeout):
+            if route == "inventory":
+                inventory_reads.append((gateway.sections.copy(), gateway.reads.copy()))
+                return {"items": [pick], "held": pick}
+            return gateway(route, body, method, timeout)
+
+        client = Client(Config("http://example.invalid", "", "", max_rps=100000,
+                               block_cache_ttl_s=15), log=lambda _: None)
+        self.addCleanup(client.session.close)
+        client._call = call
+        client.terrain_view = type(client.terrain_view)(client, clock=clock)
+        state = State()
+        state.set_status(client.status())
+        ex = CountingExecutor(client, state)
+        flow = MineDiamond()._down_step(
+            ex, state, origin, [origin], {(14, 8), (15, 7), (15, 9)}, (1, 0),
+            lambda *args, **kwargs: None, recover_water=False,
+        )
+        return gateway, clock, ex, flow, landing, side, inventory_reads
+
+    def test_descent_reuses_candidate_rpc_reads_until_first_dig(self):
+        for section_unavailable in (False, True):
+            with self.subTest(section_unavailable=section_unavailable):
+                world, clock, ex, flow, landing, side, inventory = self._descent_rpc_fixture()
+                section = tuple(axis // 16 for axis in landing)
+                if section_unavailable:
+                    world.section_errors[section] = ApiError("not_loaded", "section unavailable")
+                with patch("mcagent.skills.diamond.monotonic", clock), closing(flow):
+                    first = next(flow)
+                    self.assertEqual((first["op"], tuple(first["pos"])), ("dig", (16, 71, 8)))
+                    sections, blocks = inventory[0]  # Before the tool budget and first cut.
+                    self.assertEqual(sections[section], 1)
+                    self.assertEqual(blocks[side], 1)
+
+                    # The dig exposes water in a face that was dry at selection.
+                    world.properties[side]["waterlogged"] = True
+                    ex.client.invalidate_block_cache(side, radius=0)
+                    remaining = drive(flow, ex)
+                    self.assertEqual(remaining, [])
+                    self.assertGreater(world.sections[section], sections[section])
+                    self.assertGreater(world.reads[side], blocks[side])
+                    self.assertEqual(ex.acts, ["dig"])
+
+    def test_descent_rechecks_waterlogged_face_after_action_or_expiry(self):
+        original_cut = MineDiamond._cut_descent
+        for invalidation in ("place", "dig", "expiry", "moved"):
+            with self.subTest(invalidation=invalidation):
+                world, clock, ex, flow, landing, side, inventory = self._descent_rpc_fixture()
+                section = tuple(axis // 16 for axis in landing)
+                edit = (13, 70, 8)  # Does not invalidate the cached face in the landing section.
+                if invalidation == "dig":
+                    world.blocks[edit] = "stone"
+
+                def before_cut(skill, *args, **kwargs):
+                    if invalidation == "place":
+                        yield rec("place", ex.place("stone", pos=edit))
+                    elif invalidation == "dig":
+                        yield rec("dig", ex.dig(edit, collect=False))
+                    elif invalidation == "expiry":
+                        clock.advance(1.1)
+                    else:
+                        world.position[0] -= 1
+                    world.properties[side]["waterlogged"] = True
+                    world.sections.clear()
+                    world.reads.clear()
+                    inventory.clear()  # Executor may read inventory for the injected action.
+                    return (yield from original_cut(skill, *args, **kwargs))
+
+                with patch("mcagent.skills.diamond.monotonic", clock), \
+                        patch.object(MineDiamond, "_cut_descent", before_cut):
+                    drive(flow, ex)
+                self.assertEqual(ex.acts, [invalidation] if invalidation in ("place", "dig") else [])
+                self.assertFalse(inventory, "unsafe cut reached the tool budget")
+                if invalidation != "moved":
+                    self.assertEqual(world.sections[section], 1)
+                    self.assertEqual(world.reads[side], 1)
 
     def test_unconfirmed_descent_cut_recenters_before_retrying_same_block(self):
         deep_ore = (2, -54, 0)

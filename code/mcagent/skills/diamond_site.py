@@ -166,55 +166,64 @@ def _in_reach(ex, stand, target: Cell, *, reach: float) -> bool:
 
 
 def _safe_excavation(ex, origin: Cell, cuts, protected, *, landing: Cell | None = None) -> bool:
-    """Check where to cut using current support, clearances and observed neighboring fluid."""
+    return _observe_excavation(ex, origin, cuts, protected, landing=landing) is not None
+
+
+def _observe_excavation(
+    ex, origin: Cell, cuts, protected, *, landing: Cell | None = None, force: bool = False,
+) -> dict[Cell, dict] | None:
+    """Return the validated block observations, or None if this cut is unsafe."""
     preserved = {_above(cell, dy) for cell in {origin, *protected} for dy in (-1, 0, 1)}
     cuts = set(cuts)
     if cuts & preserved:
-        return False
+        return None
     stances = {origin, *protected[-2:]}
     probe = [_above(cell, dy) for cell in stances for dy in (-1, 0, 1)]
     for x, y, z in cuts:
         probe.append((x, y, z))
         probe.extend((x + dx, y + dy, z + dz) for dx, dy, dz in _FACES)
-    if has_mining_view(ex):
-        landing_cells = _mine_column_cells(landing) if landing is not None else ()
-        snapshot = section_mining_blocks(ex, (*probe, *landing_cells))
-        batch = mining_blocks(ex, probe, snapshot=snapshot)
+    section_backed = has_mining_view(ex)
+    if section_backed:
+        if landing is not None:
+            probe.extend(_mine_column_cells(landing))
+        snapshot = section_mining_blocks(ex, probe, force=force)
+        batch = mining_blocks(ex, probe, force=force, snapshot=snapshot)
     elif has_batch_get_blocks(ex.client):
         snapshot = None
         if landing is not None:
             probe.extend(_above(landing, dy) for dy in (-1, 0, 1, 2, 3))
-        batch = client_get_blocks_batch(ex.client, probe)
+        batch = client_get_blocks_batch(ex.client, probe, use_cache=not force)
     else:
         snapshot, batch = None, {}
 
     def read_blk(cell):
-        # A fresh cut can expose previously unseen fluid; old air nearby is not evidence.
-        return batch[cell] if cell in batch else mining_block(ex, cell, force=True, snapshot=snapshot)
+        if cell not in batch:
+            batch[cell] = mining_block(ex, cell, force=True, snapshot=snapshot)
+        return batch[cell]
 
     for cell in stances:
         if not _standing_with(read_blk, cell):
-            return False
+            return None
     if landing is not None:
         try:
-            if not safe_mine_column(ex, landing, blocks=snapshot):
-                return False
+            if not safe_mine_column(ex, landing, blocks=batch if section_backed else None, force=force):
+                return None
         except ApiError as exc:
             if exc.code != "not_loaded":
                 raise
-            return False
+            return None
     for cut in cuts:
         x, y, z = cut
         if _dry_name(read_blk(_above(cut, 1))) not in _STABLE | AIR:
-            return False
+            return None
         if not all(_dry_name(read_blk((x + dx, y + dy, z + dz))) for dx, dy, dz in _FACES):
-            return False
+            return None
         block = read_blk(cut)
         allowed = AIR | SOLID_SUPPORT if landing is not None else DIAMOND_ORES
         name = _dry_name(block)
         if name not in allowed or (name not in AIR and block.get("diggable") is False):
-            return False
-    return True
+            return None
+    return batch
 
 
 def _nearby(ex, state, kinds, *, radius: int, limit: int) -> list[Cell]:
