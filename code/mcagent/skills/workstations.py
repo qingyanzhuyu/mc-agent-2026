@@ -5,6 +5,7 @@
    `smithing_table`、`jukebox` 用完即收；`crafting_table` 通常仅在远处/深地下用斧回收，现场升工具的便携台除外。
 2. 有镐且清空才收（`TIER2_PICKAXE_RECLAIM`）：`furnace`、`blast_furnace`、`smoker`、`anvil`、`chipped_anvil`、`damaged_anvil`、`stonecutter`、`brewing_stand`、`crafter`、`grindstone`
    —— 须持有木镐及以上（防徒手挖碎销毁）；若为熔炼站还必须无活跃 `FurnaceLease` 且确认炉内已取空；
+   收空铁炉可显式允许回收非营地的已登记野炉，并要求更高镐级和入包空间。
 3. 高价值严苛工具回收（`TIER3_DIAMOND_PICK_RECLAIM`）：`enchanting_table`
    —— 须持有钻石镐或下界合金镐才允许回收，否则只记台账不拆；
 4. 绝不自动拆除（`NEVER_AUTO_RECLAIM` + 全部 `camp` 基地设施 + 床位另走 30 格无怪策略）：
@@ -20,8 +21,9 @@ from ..cardhit import card_hit
 from ..client import ApiError
 from ..runtime import Replan
 from .base import failure, rec
+from .camp_plan import _PLAIN_STACK_FIELDS, empty_slot_count
 from .furnace_lease import lease_book_for
-from .items import SkillTerrain, bare, best_axe, best_pickaxe, norm_dim
+from .items import PICKAXE_ORDER, SkillTerrain, bare, best_axe, best_pickaxe, norm_dim, stack_remaining_durability
 from .sightline import DIG_EYE_REACH, block_cell, can_reach_block, eye_to_block_dist
 from .voxel_cache import voxel_cache_for
 from .world_memo import BED_BLOCKS, CATEGORY_BLOCKS, memo_for
@@ -206,11 +208,13 @@ def can_reclaim_station(
     newly_placed: bool = False,
     furnace_emptied: bool = True,
     portable_table: bool = False,
+    allow_registered_field: bool = False,
+    min_picks: Collection[str] | None = None,
 ) -> tuple[bool, str, Optional[str]]:
     """按分级回收规则返回 `(可回收, 原因, 需装备的工具名或None)`。"""
-    if not newly_placed:
-        return False, "复用已有工作站不自动拆除", None
     k = bare(kind).strip().lower()
+    if not newly_placed and not (allow_registered_field and k in _SMELTING_STATIONS):
+        return False, "复用已有工作站不自动拆除", None
     if not k or k in NEVER_AUTO_RECLAIM or k.endswith("_bed") or k == "bed":
         return False, f"{k} 属于禁止自动拆除类型", None
     dim = _norm_dim(state, dimension)
@@ -223,6 +227,8 @@ def can_reclaim_station(
     memo = memo_for(state)
     if memo.is_camp_station(k, cell, dimension=dim):
         return False, "基地常驻工作站禁止自动拆除", None
+    if not newly_placed and cell not in memo.stations(k, dimension=dim):
+        return False, "未登记的野外工作站不自动拆除", None
 
     if k == "crafting_table":
         axe = best_axe(state)
@@ -245,9 +251,27 @@ def can_reclaim_station(
         return True, "tier1_immediate", None
 
     if k in TIER2_PICKAXE_RECLAIM:
-        pick = best_pickaxe(state)
-        if not pick:
-            return False, f"无镐禁止徒手挖碎 {k}", None
+        if min_picks is None:
+            pick = best_pickaxe(state)
+            if not pick:
+                return False, f"无镐禁止徒手挖碎 {k}", None
+        else:
+            if state.inventory_dirty:
+                return False, "未确认当前背包，保留工作站", None
+            stacks = state.inventory.get("items") or ()
+            picks = {
+                name for stack in stacks
+                if (name := bare(stack.get("name"))) in min_picks and stack.get("count", 0) > 0
+                and (stack_remaining_durability(stack) or 0) > 0
+            }
+            pick = next((name for name in PICKAXE_ORDER if name in picks), None)
+            if not pick:
+                return False, f"无合格的可用镐，保留 {k}", None
+            if not empty_slot_count(state) and not any(
+                bare(stack.get("name")) == k and 0 < stack.get("count", 0) < 64
+                and stack.keys() <= _PLAIN_STACK_FIELDS for stack in stacks
+            ):
+                return False, f"无入包空间，保留 {k}", None
         if k in _SMELTING_STATIONS:
             if not furnace_emptied:
                 return False, f"{k} 炉内未清空暂不回收", None
@@ -264,6 +288,23 @@ def can_reclaim_station(
     return False, f"{k} 未纳入自动回收白名单，保留在台账中", None
 
 
+def _reclaim_stance_safe(st: dict) -> bool:
+    nh = st.get("nearest_hostile")
+    dist = nh.get("dist") if isinstance(nh, Mapping) else None
+    return not (st.get("alive") is False or (
+        isinstance(dist, (int, float)) and not isinstance(dist, bool) and math.isfinite(dist) and dist < 8.0
+    ))
+
+
+def _reclaim_interrupted(ex: "Executor", epoch: int, exc: Replan | ApiError) -> bool:
+    code, extra = failure(exc)
+    return (
+        ex._preempt_epoch != epoch or "抢占" in str(exc)
+        or code in ("interrupted", "dead", "not_connected", "death_loop_cooldown", "void_risk")
+        or bool(extra.get("dimension_changed")) or extra.get("cause") in ("hurt", "death", "server_changed")
+    )
+
+
 def reclaim_field_station(
     ex: "Executor",
     state: "State",
@@ -275,15 +316,21 @@ def reclaim_field_station(
     furnace_emptied: bool = True,
     portable_table: bool = False,
     before_dig: Callable[[], Generator[dict, None, bool]] | None = None,
+    allow_registered_field: bool = False,
+    min_picks: Collection[str] | None = None,
+    exact_remove: bool = False,
+    skip_equip: bool = False,
+    dig_retries: int | None = None,
 ) -> Generator[dict, None, bool]:
     """L2 原语：满足分级门禁时原地（或近距）回收野外临时工作站并从 `WorldResourceMemo` 销账。
 
     严格遵守 1 阻塞动作 = 1 `yield`；任何可恢复失败均安全降级返回 `False`（保留台账，不阻断已完成的主技能）。
     依赖新鲜窗口证据的回收者可在装备工具之后、发出挖掘之前通过 before_dig 重新核验。
+    exact_remove 仅凭同一世界内的目标方块挖掘回执销账；skip_equip 使用 /dig 的自动选镐。
     """
     allowed, _why, req_tool = can_reclaim_station(
         state, kind, pos, dimension=dimension, newly_placed=newly_placed, furnace_emptied=furnace_emptied,
-        portable_table=portable_table,
+        portable_table=portable_table, allow_registered_field=allow_registered_field, min_picks=min_picks,
     )
     if not allowed:
         return False
@@ -291,16 +338,12 @@ def reclaim_field_station(
     dim = _norm_dim(state, dimension)
     k = bare(kind).strip().lower()
     cell = block_cell(pos)
+    epoch = ex._preempt_epoch
+    scope = state.world_scope() if exact_remove else None
 
     st = _state_snap(state)
-    if st.get("alive") is False:
+    if not _reclaim_stance_safe(st):
         return False
-    # 若正在受近身敌怪威胁，直接放弃回收留给台账复用，安全第一
-    nh = st.get("nearest_hostile")
-    if isinstance(nh, Mapping):
-        raw_d = nh.get("dist")
-        if isinstance(raw_d, (int, float)) and not isinstance(raw_d, bool) and math.isfinite(float(raw_d)) and float(raw_d) < 8.0:
-            return False
 
     try:
         if k == "crafting_table":
@@ -313,41 +356,62 @@ def reclaim_field_station(
     except Exception:
         return False
 
-    if req_tool:
+    if req_tool and not skip_equip:
         held = bare((((getattr(state, "inventory", None) or {}).get("held") or {}).get("name")) or ((st.get("held") or {}).get("name")))
         if held != req_tool:
             try:
                 res_eq = ex.equip(req_tool, slot="hand")
                 yield rec("equip", res_eq, item=req_tool, slot="hand", reason="reclaim_station")
             except (Replan, ApiError) as exc:
-                code = failure(exc)[0]
-                if code in ("interrupted", "dead", "not_connected", "death_loop_cooldown") or "抢占" in str(exc):
+                if _reclaim_interrupted(ex, epoch, exc):
                     raise
                 return False
 
-    if before_dig is not None and not (yield from before_dig()):
-        return False
+    dig_options = {} if dig_retries is None else {"retries": dig_retries}
 
+    if before_dig is not None:
+        try:
+            ready = yield from before_dig()
+        except (Replan, ApiError) as exc:
+            if not allow_registered_field or _reclaim_interrupted(ex, epoch, exc):
+                raise
+            return False
+        if not ready:
+            return False
+        dig_options["stop_on"] = ("hurt", "death")
+        if (allow_registered_field or min_picks is not None) and (
+            not _reclaim_stance_safe(_state_snap(state)) or not can_reclaim_station(
+                state, k, cell, dimension=dim, newly_placed=newly_placed, furnace_emptied=furnace_emptied,
+                portable_table=portable_table, allow_registered_field=allow_registered_field, min_picks=min_picks,
+            )[0]
+        ):
+            return False
     try:
-        if before_dig is None:
-            res_dig = ex.dig(list(cell), collect=True)
-        else:
-            res_dig = ex.dig(list(cell), collect=True, stop_on=("hurt", "death"))
+        if allow_registered_field and k in _SMELTING_STATIONS:
+            card_hit("C-296", "铁批收空且无活跃租约，单次挖回野炉")
+        res_dig = ex.dig(list(cell), collect=True, **dig_options)
     except (Replan, ApiError) as exc:
         code = failure(exc)[0]
         if code == "protected_region":
             _record_protected_cell(cell, memo_for(state), dim)
-        if code in ("interrupted", "dead", "not_connected", "death_loop_cooldown") or "抢占" in str(exc):
+        if _reclaim_interrupted(ex, epoch, exc):
             raise
         return False
 
     if res_dig.get("interrupted_by") or res_dig.get("dimension_changed"):
         yield rec("dig", res_dig, pos=list(cell), collect=True, item=k, reason="reclaim_station")
         raise Replan("工作站回收中断或切换维度")
+    if exact_remove and (bare(res_dig.get("dug")) != k or state.world_scope() != scope):
+        yield rec("dig", res_dig, pos=list(cell), collect=True, item=k, reason="reclaim_station")
+        return False
 
     voxel_cache_for(state).invalidate(cell, dimension=dim)
-    memo_for(state).remove_station(k, cell, dimension=dim)
+    memo_for(state).remove_station(k, cell, dimension=dim, exact=exact_remove)
     if getattr(ex, "client", None) is not None:
-        state.refresh_inventory(ex.client)
+        try:
+            state.refresh_inventory(ex.client)
+        except ApiError as exc:
+            if not exact_remove or _reclaim_interrupted(ex, epoch, exc):
+                raise
     yield rec("dig", res_dig, pos=list(cell), collect=True, item=k, reason="reclaim_station")
     return True

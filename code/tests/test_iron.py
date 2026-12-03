@@ -65,6 +65,10 @@ class IronWorld(GridWorld):
         self.last_view = view()
         self.no_drop = False
 
+    def inventory(self, timeout=10):
+        inv = super().inventory(timeout)
+        return {**inv, "empty_slots": 36 - len(inv["items"])}
+
     def find_blocks(self, types=None, radius=16, limit=20):
         self.calls.append(("find_blocks", {"types": types, "radius": radius, "limit": limit}))
         if types is None:
@@ -132,6 +136,8 @@ class VeinWorld(IronWorld):
                 item["durability"] = held["durability"]
         if self.slots is not None:
             inv["empty_slots"] = self.slots
+        else:
+            inv.pop("empty_slots")
         return inv
 
     def dig(self, pos, collect=True, *, stop_on=None):
@@ -546,8 +552,10 @@ class SmeltIronTests(unittest.TestCase):
         self.sleep = patcher.start()
         self.addCleanup(patcher.stop)
 
-    def run_skill(self, world, count=3):
+    def run_skill(self, world, count=3, *, camp_furnace=None):
         ex, state = world.session()
+        if camp_furnace is not None:
+            memo_for(state).record_station("furnace", camp_furnace, scope="camp")
         return drive(SmeltIron(count=count, async_lease=False), ex, state), ex, state
 
     def test_registered_and_normal_mine_place_smelt_take(self):
@@ -592,7 +600,8 @@ class SmeltIronTests(unittest.TestCase):
 
         self.assertEqual(state.count("iron_ingot"), 1)
         self.assertEqual(skill.verify_done(state, {"iron_ingot": 0}), "")
-        self.assertEqual(ex.acts, ["window/view", "window/act"])
+        self.assertEqual(state.count("furnace"), 1)
+        self.assertEqual(ex.acts, ["window/view", "window/act", "window/view", "dig"])
 
     def test_obtain_armor_defers_prospecting_at_seven_hp_until_food_is_available(self):
         world = ProspectingWorld(
@@ -1159,7 +1168,7 @@ class SmeltIronTests(unittest.TestCase):
             return move(*args, pos=pos, rng=rng, timeout=timeout, **kwargs)
 
         world.move_to = record_move
-        _, _, state = self.run_skill(world, count=1)
+        _, _, state = self.run_skill(world, count=1, camp_furnace=(41, 64, 0))
         self.assertGreater(len(hops), 1)
         for start, end, timeout in hops:
             self.assertLessEqual(math.dist(start, end), 10)
@@ -2216,7 +2225,7 @@ class SmeltIronTests(unittest.TestCase):
             views=[view(), view(output=6), view()],
         )
         world.move_to = lambda *args, **kwargs: self.fail(f"unexpected move_to: {kwargs}")
-        _, _, state = self.run_skill(world, count=6)
+        _, _, state = self.run_skill(world, count=6, camp_furnace=furnace)
         self.assertFalse(any(op == "dig" for op, _ in world.calls))
         self.assertEqual(
             [op for _, a in world.calls if a.get("target") == {"pos": list(furnace)}
@@ -2248,7 +2257,7 @@ class SmeltIronTests(unittest.TestCase):
                             (10, 65, 0): "deepslate_coal_ore", (0, 64, -2): "furnace"},
                     views=[view(), view(output=count), view()],
                 )
-                _, _, state = self.run_skill(world, count=count)
+                _, _, state = self.run_skill(world, count=count, camp_furnace=(0, 64, -2))
                 mined = {tuple(a["pos"]) for op, a in world.calls if op == "dig"}
                 needed = math.ceil(count / 8)
                 self.assertEqual(len(mined), needed)
@@ -2270,7 +2279,7 @@ class SmeltIronTests(unittest.TestCase):
             raise ApiError("path_not_found", "no safe pickup route")
 
         world.dig = reject_dig
-        _, ex, state = self.run_skill(world)
+        _, ex, state = self.run_skill(world, camp_furnace=(0, 64, -2))
         self.assertIn("dig", ex.acts)
         self.assertNotIn("move_to", ex.acts)
         self.assertEqual(state.count("iron_ingot"), 1)
