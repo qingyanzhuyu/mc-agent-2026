@@ -250,11 +250,24 @@ def _clear_state_safety_intent(state: State) -> None:
 
 
 def _armor_points_of(state: State) -> float:
-    st = state.snapshot()
-    raw = st.get("armor_points", 0.0)
-    if isinstance(raw, (int, float)) and not isinstance(raw, bool) and math.isfinite(float(raw)):
-        return float(raw)
-    return 0.0
+    raw = state.snapshot().get("armor_points", 0.0)
+    status_armor = 0.0
+    if isinstance(raw, (int, float)) and not isinstance(raw, bool) and math.isfinite(raw):
+        status_armor = max(0.0, float(raw))
+
+    # Only count confirmed equipment (§3.2); chest and torso denote the same slot.
+    armor = None if state.inventory_dirty else state.inventory.get("armor")
+    inventory_armor = 0.0
+    if isinstance(armor, Mapping):
+        for piece in (armor.get("head"), armor.get("chest") or armor.get("torso"),
+                      armor.get("legs"), armor.get("feet")):
+            if isinstance(piece, Mapping):
+                count = piece.get("count", 1)
+                if type(count) in (int, float) and count >= 1:
+                    inventory_armor += subgoals_mod._armor_points_for_item(piece.get("name"))
+    if inventory_armor > status_armor:
+        card_hit("C-461", f"穿戴护甲值补足状态缺报（{status_armor:g}→{inventory_armor:g}）")
+    return max(status_armor, inventory_armor)
 
 
 def _at_overworld_mine_surface(state: State, st: Mapping[str, Any]) -> bool:

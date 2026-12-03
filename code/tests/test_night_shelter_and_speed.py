@@ -11,7 +11,7 @@ from requests import ReadTimeout
 
 from mcagent.client import ApiError
 from mcagent.loop.engine import MainLoop, _roadside_structure_blocks
-from mcagent.loop.policy import CampaignPlanner, RulePlanner
+from mcagent.loop.policy import CampaignPlanner, RulePlanner, _armor_points_of, _night_shelter_reason
 from mcagent.runtime import EnvBlocked, Executor, Replan, RuntimeConfig, Safety, State, _EarlyMoveStall
 from mcagent.skills import REGISTRY, contract_errors
 from mcagent.skills import base as skill_base
@@ -2147,6 +2147,40 @@ class RelaxedNightPolicyTests(unittest.TestCase):
                 st.set_status({**st.snapshot(), "health": 20.0,
                                "nearest_hostile": {"name": "zombie", "dist": 11.0}})
                 self.assertEqual(planner.choose_survival_or_safe_mode(st).skill.name, "night_shelter")
+
+    def test_equipped_copper_with_sword_clears_night_shelter_gate(self) -> None:
+        state = _make_state(items={"stone_sword": 1, "copper_chestplate": 1}, armor_points=0.0)
+        sword = state.inventory["items"][0]
+        armor = {"head": {"name": "copper_helmet"}, "chest": None, "legs": None, "feet": None}
+        state.set_inventory({**state.inventory, "held": sword, "armor": armor})
+        self.assertEqual(_armor_points_of(state), 2.0)
+        self.assertEqual(_night_shelter_reason(state), "缺少夜间防卫装备(armor=2)")
+
+        armor["chest"] = {"name": "copper_chestplate"}
+        state.set_inventory({"items": [sword], "held": sword, "armor": armor})
+        self.assertEqual(_armor_points_of(state), 6.0)
+        self.assertIsNone(_night_shelter_reason(state))
+
+        state.invalidate_inventory()
+        self.assertEqual(_night_shelter_reason(state), "缺少夜间防卫装备(armor=0)")
+
+    def test_night_armor_uses_higher_total_without_double_counting_chest_alias(self) -> None:
+        state = _make_state(armor_points=3.0)
+        armor = {
+            "head": {"name": "minecraft:turtle_helmet"},
+            "torso": {"name": "iron_chestplate"},
+            "legs": {"name": "copper_leggings"},
+            "feet": {"name": "copper_boots"},
+        }
+        state.set_inventory({"armor": armor})
+        self.assertEqual(_armor_points_of(state), 12.0)
+
+        armor["chest"] = armor["torso"]
+        state.set_inventory({"armor": armor})
+        self.assertEqual(_armor_points_of(state), 12.0)
+
+        state.set_status({**state.snapshot(), "armor_points": 15.0})
+        self.assertEqual(_armor_points_of(state), 15.0)
 
     def test_mob_at_7_5m_prefers_dig_in_while_close_mob_flees_first(self) -> None:
         planner = RulePlanner(min_verified="live")
