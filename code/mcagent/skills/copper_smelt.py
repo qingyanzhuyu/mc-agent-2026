@@ -35,12 +35,15 @@ _STATIONS = ("blast_furnace", "furnace")
 _PLACE_AIR = AIR - {"void_air"}
 _STONE_INGREDIENT, _STONE_COST = RECIPES["furnace"].ingredients[0]
 _STONE = _ingredient_items(_STONE_INGREDIENT)
+_PLANK_INGREDIENT, _TABLE_PLANK_COST = RECIPES["crafting_table"].ingredients[0]
+_TABLE_PLANKS = _ingredient_items(_PLANK_INGREDIENT)
 _PICKUP_RADIUS = 48
 _REUSE_RADIUS = 8
 _PICKUP_PAUSE = 60
 _SHELTER_PICKUP_PAUSE = 600
-_PICKUP_ROUTE_PAUSES = (_PICKUP_PAUSE, 600, 1200, 2400)
+_PICKUP_ROUTE_PAUSES = (300, 600, 1200, 2400)
 _LOAD_PAUSE = 45
+_TABLE_MISS_PAUSE = 30
 _REPEATED_FAILURE_PAUSE = 180
 _MIN_BATCH = 3
 _MOVE_ERRORS = (*NAV_FAIL_CODES, "stalled_early", "timeout", "read_timeout")
@@ -59,13 +62,24 @@ class _LoadBackoff:
     end: Cell
     stock: tuple[int, int]
     until: float
-    table_miss: bool
+    table_stock: tuple[bool, bool] | None
+    first_table_miss: bool
 
     def matches(self, cell):
+        if self.table_stock is not None:
+            return math.dist(cell, self.origin) < 4 or math.dist(cell, self.end) < 4
         return math.dist(cell, self.origin) <= 2 or math.dist(cell, self.end) <= 2
 
-    def blocks(self, cell, stock, now):
-        return self.until > now and (self.table_miss or self.stock == stock) and self.matches(cell)
+    def stock_still_blocks(self, state, stock):
+        if self.table_stock is None:
+            return self.stock == stock
+        had_table, had_planks = self.table_stock
+        return (not _allow_place(stock[0])
+                and (had_table or not state.count("crafting_table"))
+                and (had_planks or not _has_table_planks(state)))
+
+    def blocks(self, state, cell, stock, now):
+        return self.until > now and self.matches(cell) and self.stock_still_blocks(state, stock)
 
 
 class CopperLoadSiteBlocked(EnvBlocked):
@@ -94,6 +108,10 @@ def _load_site_stock(state):
     reserved = reserved_item_counts(state)
     stone = sum(max(0, state.count(item) - reserved.get(item, 0)) for item in _STONE)
     return _portable_furnaces(state), min(2, stone // _STONE_COST)
+
+
+def _has_table_planks(state):
+    return any(state.count(item) >= _TABLE_PLANK_COST for item in _TABLE_PLANKS)
 
 
 def _portable_furnaces(state):
@@ -195,7 +213,7 @@ def _work(state, st, *, mark_remote_gate=False, local_pickup_only=False):
     if not raw or raw < minimum or _fuel_plan(state, raw, {})[0] < minimum:
         return None, 0
     stock = _load_site_stock(state)
-    if any(entry.blocks(origin, stock, now) for entry in _load_backoffs.get(state, {}).get(scope, ())):
+    if any(entry.blocks(state, origin, stock, now) for entry in _load_backoffs.get(state, {}).get(scope, ())):
         return None, 0
     reuse_radius = STATION_EYE_REACH if shelter else _REUSE_RADIUS
     if (shelter or not any(stock)) and not any(
@@ -224,19 +242,29 @@ def _defer_load(state, st, scope, *, reserve_furnace=False, table_origin=None):
     now = monotonic()
     end = block_cell(st["pos"])
     origin = end if table_origin is None else table_origin
-    # A zero deadline retains the first table miss without blocking its verification retry.
+    stock = _load_site_stock(state)
+    # Keep the first miss after its pause so another failure at the same site can escalate.
     entries = [entry for entry in _load_backoffs.get(state, {}).get(scope, ())
-               if entry.until == 0 or entry.until > now]
-    repeated = table_origin is not None and any(
-        entry.table_miss and entry.matches(origin) for entry in entries
-    )
-    until = now + _LOAD_PAUSE if table_origin is None else 0
-    if repeated:
-        until = now + _REPEATED_FAILURE_PAUSE
-        card_hit("C-473", "同站位连续两次无可达工作台，暂停铜炉装料 180 秒")
+               if entry.first_table_miss or entry.until > now]
+    table_stock = None
+    first_table_miss = False
+    if table_origin is None:
+        until = now + _LOAD_PAUSE
+    else:
+        table_stock = (bool(state.count("crafting_table")), _has_table_planks(state))
+        first_table_miss = not any(
+            entry.table_stock is not None and entry.matches(origin) and entry.stock_still_blocks(state, stock)
+            for entry in entries
+        )
+        if first_table_miss:
+            until = now + _TABLE_MISS_PAUSE
+            card_hit("C-660", "首次未核实可达工作台，同站位暂停铜炉装料 30 秒")
+        else:
+            until = now + _REPEATED_FAILURE_PAUSE
+            card_hit("C-473", "同站位连续两次无可达工作台，暂停铜炉装料 180 秒")
     _load_backoffs[state] = {scope: [
         *(entry for entry in entries if not entry.matches(origin)),
-        _LoadBackoff(origin, end, _load_site_stock(state), until, table_origin is not None),
+        _LoadBackoff(origin, end, stock, until, table_stock, first_table_miss),
     ]}
     if table_origin is not None:
         raise CopperLoadSiteBlocked("铜炉装料没有找到已核实可达的工作台",
@@ -379,7 +407,7 @@ def _load_at_stance(ex, state, st, scope, epoch):
             crafted_spare = True
             card_hit("C-602", "用已有工作台合成额外熔炉，留够两座后才允许放铜炉")
         if entries := _load_backoffs.get(state, {}).get(scope):
-            entries[:] = [entry for entry in entries if not entry.table_miss or not entry.matches(origin)]
+            entries[:] = [entry for entry in entries if entry.table_stock is None or not entry.matches(origin)]
     st = _fresh_stance(ex, state, scope, epoch)
     state.refresh_inventory(ex.client)
     if (state.inventory_dirty or has_outgrown_copper(state) or not _can_work(state, st, dim)
@@ -443,6 +471,8 @@ def _defer_pickup(state, scope, lease: FurnaceLease, *origins, route_failure=Fal
         lease.approach_failures += 1
         pause = _PICKUP_ROUTE_PAUSES[min(lease.approach_failures, len(_PICKUP_ROUTE_PAUSES)) - 1]
         delays[(scope, lease.pos, None)] = now + pause
+        if lease.approach_failures == 1:
+            card_hit("C-660", "铜炉首回回收路线失败，整炉退避 300 秒")
         card_hit("C-559", f"铜炉连续 {lease.approach_failures} 次回收路线失败，整炉退避 {pause} 秒")
     else:
         delays.update({(scope, lease.pos, origin): now + _PICKUP_PAUSE for origin in origins})

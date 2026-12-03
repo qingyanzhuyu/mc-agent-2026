@@ -12,7 +12,7 @@ from mcagent.planner.objective import Objective
 from mcagent.runtime import EnvBlocked, Replan
 from mcagent.skills.base import failure
 from mcagent.skills.copper_furnace import COPPER_BATCH, _fuel_plan
-from mcagent.skills.copper_smelt import SmeltCopper, _work
+from mcagent.skills.copper_smelt import CopperLoadSiteBlocked, SmeltCopper, _work
 from mcagent.skills.furnace_lease import lease_book_for
 from mcagent.skills.iron import LONG_TRIP_COUNT, SmeltIron
 from mcagent.skills.iron_gear import CraftCopperGear, copper_gear_candidates
@@ -650,6 +650,33 @@ class CopperAgeSmeltingTests(unittest.TestCase):
         self.assertIs(lease_book_for(state).get_lease(FURNACE), lease)
         self.assertFalse(SmeltCopper().can_start(state))
 
+    def test_first_path_not_found_blocks_remote_pickup_even_after_240_seconds(self):
+        world = CopperFurnaceWorld({}, pos=(40.5, 64, 0.5))
+        ex, state = world.session()
+        ready_copper(world, state)
+        planner = RulePlanner()
+        now = 5000
+
+        with patch("mcagent.skills.copper_smelt.monotonic", side_effect=lambda: now), \
+                patch.object(world, "move_to", side_effect=ApiError("path_not_found", "no path")) as move:
+            choice = planner._choose_copper_work(state, state.snapshot())
+            self.assertEqual(choice.skill.name, COPPER_BATCH)
+            with self.assertRaises(Replan) as blocked:
+                drive(choice.skill, ex, state)
+            self.assertEqual(failure(blocked.exception)[0], "path_not_found")
+
+            world.st["pos"][0] += 4
+            state.set_status(world.status())
+            for elapsed in (0, 100, 240, 299):
+                with self.subTest(elapsed=elapsed):
+                    now = 5000 + elapsed
+                    self.assertIsNone(planner._choose_copper_work(state, state.snapshot()))
+            move.assert_called_once()
+
+        with patch("mcagent.skills.copper_smelt.monotonic", return_value=5300):
+            drive(SmeltCopper(), ex, state)
+        self.assertEqual(world.ops, [("take", "copper_ingot", FURNACE)])
+
     def test_failed_pickup_routes_escalate_furnace_wide_across_expiry(self):
         for code in ("stalled", "path_not_found", None):
             with self.subTest(code=code):
@@ -667,7 +694,7 @@ class CopperAgeSmeltingTests(unittest.TestCase):
 
                 with patch("mcagent.skills.copper_smelt.monotonic", side_effect=lambda: now), \
                         patch.object(world, "move_to", side_effect=miss) as move:
-                    for attempt, delay in enumerate((60, 600, 1200), start=1):
+                    for attempt, delay in enumerate((300, 600, 1200), start=1):
                         choice = planner._choose_copper_work(state, state.snapshot())
                         self.assertEqual(choice.skill.name, COPPER_BATCH)
                         with self.assertRaisesRegex(Replan, "铜炉移动结束但未进入交互距离" if code is None else "."):
@@ -706,7 +733,7 @@ class CopperAgeSmeltingTests(unittest.TestCase):
                         self.assertEqual(world.ops, [])
 
                         if attempt == 0:
-                            now += 59
+                            now += 299
                             state.set_status({**world.status(), "pos": [13.5, 64, 0.5], "in_water": False})
                             self.assertFalse(SmeltCopper().can_start(state))
                             now += 1
@@ -720,6 +747,40 @@ class CopperAgeSmeltingTests(unittest.TestCase):
                     drive(SmeltCopper(), ex, state)
                     self.assertEqual(state.count("copper_ingot"), 3)
 
+    def test_first_table_miss_blocks_loading_until_move_table_stock_or_deadline(self):
+        for wake in ("move", "table", "planks", "deadline"):
+            with self.subTest(wake=wake):
+                world, ex, state = self.furnace_placement_site(furnaces=1, cobblestone=16)
+                world.items["oak_planks"] = 3
+                state.set_inventory(world.inventory())
+                now = 5000
+
+                with patch("mcagent.skills.copper_smelt.monotonic", side_effect=lambda: now):
+                    with self.assertRaisesRegex(CopperLoadSiteBlocked, "没有找到已核实可达的工作台"):
+                        drive(SmeltCopper(), ex, state)
+                    self.assertEqual(_work(state, state.snapshot()), (None, 0))
+                    world.items["birch_planks"] = 1
+                    state.set_inventory(world.inventory())
+                    self.assertEqual(_work(state, state.snapshot()), (None, 0))
+
+                    if wake == "move":
+                        world.st["pos"][0] += 3
+                        state.set_status(world.status())
+                        self.assertEqual(_work(state, state.snapshot()), (None, 0))
+                        world.st["pos"][0] += 1
+                        state.set_status(world.status())
+                    elif wake == "table":
+                        world.items["crafting_table"] = 1
+                        state.set_inventory(world.inventory())
+                    elif wake == "planks":
+                        world.items["oak_planks"] += 1
+                        state.set_inventory(world.inventory())
+                    else:
+                        now += 29
+                        self.assertEqual(_work(state, state.snapshot()), (None, 0))
+                        now += 1
+                    self.assertEqual(_work(state, state.snapshot()), (None, 8))
+
     def test_two_failed_table_setups_defer_the_load_stance_for_180_seconds(self):
         for table in (False, True):
             with self.subTest(failed_route=table):
@@ -732,12 +793,14 @@ class CopperAgeSmeltingTests(unittest.TestCase):
                 now = 5000
                 with patch("mcagent.skills.copper_smelt.monotonic", side_effect=lambda: now), \
                         patch.object(world, "move_to", side_effect=ApiError("stalled", "stalled_early")):
-                    for _ in range(2):
+                    for attempt in range(2):
                         choice = planner._choose_copper_work(state, state.snapshot())
                         self.assertEqual(choice.skill.name, COPPER_BATCH)
                         with self.assertRaises(EnvBlocked) as blocked:
                             drive(choice.skill, ex, state)
                         planner.record_environment_block(choice.skill, blocked.exception, state)
+                        if attempt == 0:
+                            now += 30
                     now += 179
                     self.assertIsNone(planner._choose_copper_work(state, state.snapshot()))
                     self.assertEqual(world.ops, [])
