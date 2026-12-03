@@ -1,7 +1,7 @@
 import unittest
 from contextlib import closing
 from copy import deepcopy
-from math import floor
+from math import dist, floor
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
@@ -16,7 +16,7 @@ from mcagent.skills.base import rec
 from mcagent.skills.diamond import (
     CraftDiamondGear, MineDiamond, collect_bonus_ores, diamond_armor_equipped, diamond_night_site,
 )
-from mcagent.skills.diamond_site import DIAMOND_ORES, _standing
+from mcagent.skills.diamond_site import DIAMOND_ORES, _approach, _standing
 from mcagent.skills.field import SOLID_SURFACE_STANCE
 from mcagent.skills.mine_return import record_mine_trail, recorded_mine_waypoints, return_to_surface_from_mine
 from mcagent.skills.mine_shaft import (
@@ -185,6 +185,97 @@ def _place_table(world, *, item, pos, **kwargs):
     world.items[item] -= 1
     world.exposed.append(tuple(pos))
     return {"placed": item, "pos": pos}
+
+
+class DiamondApproachTests(unittest.TestCase):
+    def _approach_result(self, world, ore):
+        ex, state = world.session()
+        origin = tuple(map(floor, state.pos))
+        result = None
+
+        def approach():
+            nonlocal result
+            result = yield from _approach(ex, state, ore, state.st, dimension="overworld", protected=[origin])
+
+        drive(approach(), ex, state)
+        return result
+
+    def test_adjacent_center_within_old_radius_requires_exact_cell_move(self):
+        ore = (5070, -58, -25548)
+        stand = (5070, -58, -25550)
+        world = ScriptedWorld(pos=(5070.5, -58, -25548.6), blocks={
+            (5070, -59, -25549): "deepslate", (5070, -59, -25550): "deepslate",
+            ore: "deepslate_diamond_ore", (5070, -57, -25548): "deepslate",
+        })
+        world.st["dimension"] = "overworld"
+
+        def move(world, *, pos, rng, **kwargs):
+            # Model the server's radius shortcut: successful receipt, but no movement.
+            if dist(world.st["pos"], pos) > rng:
+                world.st["pos"] = list(pos)
+            return {"pos": list(world.st["pos"])}
+
+        world.queue("move_to", move)
+        landed = self._approach_result(world, ore)
+
+        self.assertEqual(tuple(map(floor, landed["pos"])), stand)
+        self.assertEqual(tuple(map(floor, world.st["pos"])), stand)
+        self.assertEqual([args["rng"] for op, args in world.calls if op == "move_to"], [0])
+
+    def test_uses_current_stance_at_normal_dig_reach(self):
+        ore = (4, -58, 0)
+        world = ScriptedWorld(pos=(0.5, -58, 0.5), blocks={
+            (0, -59, 0): "deepslate", (1, -59, 0): "deepslate", ore: "deepslate_diamond_ore",
+        })
+        world.st["dimension"] = "overworld"
+
+        self.assertEqual(self._approach_result(world, ore)["pos"], [0.5, -58, 0.5])
+        self.assertFalse(any(op == "move_to" for op, _ in world.calls))
+
+    def _two_stances(self, *moves):
+        ore = (0, -58, 4)
+        world = ScriptedWorld(pos=(0.5, -58, 0.5), blocks={
+            (x, -59, 0): "deepslate" for x in (-1, 0, 1)
+        })
+        world.blocks.update({ore: "deepslate_diamond_ore", (0, -57, 1): "deepslate"})
+        world.st["dimension"] = "overworld"
+        world.queue("move_to", *moves)
+        return world, ore
+
+    @staticmethod
+    def _stop_in_wrong_cell(world, **kwargs):
+        # Inside move_local's rounding tolerance, but not in the requested east cell.
+        world.st["pos"] = [0.9, -58, 0.5]
+        return {"pos": list(world.st["pos"])}
+
+    @staticmethod
+    def _land(world, *, pos, **kwargs):
+        world.st["pos"] = list(pos)
+        return {"pos": list(pos)}
+
+    def test_switches_stance_after_wrong_cell_or_local_path_failure(self):
+        for miss in (self._stop_in_wrong_cell, ApiError("stalled", "stalled_early")):
+            with self.subTest(miss=miss):
+                world, ore = self._two_stances(miss, self._land)
+
+                self.assertEqual(self._approach_result(world, ore)["pos"], [-0.5, -58, 0.5])
+                self.assertEqual([args["pos"] for op, args in world.calls if op == "move_to"],
+                                 [[1.5, -58, 0.5], [-0.5, -58, 0.5]])
+
+    def test_replans_after_both_observed_stances_fail(self):
+        world, ore = self._two_stances(ApiError("stalled", "stalled_early"), {"pos": [0.1, -58, 0.5]})
+        world.st["pos"][0] = 0.1  # Within 0.65 of the west center, still in the origin cell.
+
+        with self.assertRaisesRegex(Replan, "移动回执未确认到达钻矿旁的观察站位"):
+            self._approach_result(world, ore)
+
+        world.assert_exhausted()
+
+    def test_does_not_switch_stance_after_interruption(self):
+        world, ore = self._two_stances(ApiError("interrupted", extra={"cause": "stop"}))
+
+        with self.assertRaisesRegex(Replan, "interrupted"):
+            self._approach_result(world, ore)
 
 
 class DiamondTests(unittest.TestCase):

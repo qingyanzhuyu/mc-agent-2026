@@ -7,11 +7,11 @@ import time
 from ..cardhit import card_hit
 from ..client import ApiError
 from ..runtime import EnvBlocked, Replan
-from .field import SOLID_SURFACE_STANCE, move_local, scan_blocks
+from .field import SOLID_SURFACE_STANCE, LocalMoveMiss, move_local, scan_blocks
 from .items import AIR, MINE_WORKSTATION_FLOORS, PASSABLE_COVER, PLACEABLE_BLOCKS, bare
 from .mining import SOLID_SUPPORT, _mine_column_cells, safe_mine_column
 from .mining_terrain import has_mining_view, mining_block, mining_blocks, section_mining_blocks
-from .sightline import can_reach_block
+from .sightline import DIG_EYE_REACH, can_reach_block
 from .voxel_cache import client_get_blocks_batch, has_batch_get_blocks
 
 Cell = tuple[int, int, int]
@@ -234,19 +234,33 @@ def _nearby(ex, state, kinds, *, radius: int, limit: int) -> list[Cell]:
 
 
 def _approach(ex, state, target: Cell, status, *, dimension: str, protected):
-    """Use the current stance or one observed dry cardinal foothold beside it."""
-    if _in_reach(ex, status, target, reach=4):
+    """Use the current stance or try observed dry cardinal footholds beside it."""
+    if _in_reach(ex, status, target, reach=DIG_EYE_REACH):
         return status
     x, y, z = _cell(status["pos"])
     stances = [(x + dx, y, z + dz) for dx, dz in CARDINALS]
     snapshot = section_mining_blocks(ex, (_above(cell, dy) for cell in stances for dy in (-1, 0, 1)))
+    last_miss = None
     for stand in stances:
         next_stance = {"pos": _center(stand), "sneaking": bool(status.get("sneaking"))}
-        if (_standing(ex, stand, snapshot=snapshot) and _in_reach(ex, next_stance, target, reach=4)
+        if not (_standing(ex, stand, snapshot=snapshot)
+                and _in_reach(ex, next_stance, target, reach=DIG_EYE_REACH)
                 and _safe_excavation(ex, stand, (target,), protected)):
-            after = yield from move_local(ex, state, _center(stand), rng=1, require_move=True)
-            checked = _safe_status(ex, state, dimension)
-            if _cell(after["pos"]) != stand or _cell(checked["pos"]) != stand:
-                raise Replan("移动回执未确认到达钻矿旁的观察站位")
-            return checked
+            continue
+        if last_miss is not None:
+            card_hit("C-771", "钻矿观察站位未到达，改试另一处已核验站位")
+        card_hit("C-771", "钻矿观察站位要求精确落格，不接受一格半径内停步")
+        try:
+            after = yield from move_local(ex, state, next_stance["pos"], rng=0, require_move=True, retries=0)
+        except LocalMoveMiss as exc:
+            last_miss = exc
+            after = None
+        # An unsafe landing or a session change must stop the approach, not switch stances.
+        status = _safe_status(ex, state, dimension)
+        if after is not None:
+            if _cell(after["pos"]) == stand and _cell(status["pos"]) == stand:
+                return status
+            last_miss = Replan("移动回执未确认到达钻矿旁的观察站位")
+    if last_miss is not None:
+        raise last_miss
     return None
