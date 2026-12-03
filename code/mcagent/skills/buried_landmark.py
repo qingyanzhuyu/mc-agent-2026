@@ -11,7 +11,7 @@ from .field import scan_blocks
 from .items import NAV_FAIL_CODES, SOLID_SUPPORT, bare
 from .mine_return import record_mine_trail
 from .mine_shaft import horizontal_step, safe_horizontal_cell, shaft_waypoints
-from .mining import MineStepUnsafe, MiningToolUnavailable, dry_footing, mine_step, safe_mine_column
+from .mining import MineStepUnsafe, MiningToolUnavailable, dry_footing, mine_step, _footing, _safe_footing, safe_mine_column
 from .mining_terrain import mining_blocks
 from .nav import NavRouteBlocked
 from .night_shelter import safe_for_night_work
@@ -160,8 +160,11 @@ class BuriedTravel:
         return block_cell(feet_pos(st))
 
     def require_dry_entry(self, cell: Cell) -> None:
-        if not dry_footing(self.ex, cell, _SOLID):
+        footing = _footing(self.ex, cell, force=True)
+        if not _safe_footing(footing, _SOLID, allow_cover=True):
             raise blocked_access(self.kind, f"结构入口净空或承重不安全: {cell}")
+        if not _safe_footing(footing, _SOLID):
+            card_hit("C-668", f"{self.kind} 入口放行脚下有实底的干燥地被")
 
     def follow(self, st: dict, route: Sequence[Cell]) -> Generator[dict, None, bool]:
         ex, state = self.ex, self.state

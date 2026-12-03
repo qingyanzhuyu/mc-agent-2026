@@ -40,7 +40,7 @@ from ..skills.mine_return import (
 )
 from ..skills.mining import (
     CARDINALS, SOLID_SUPPORT, WATER_BLOCKS, MineStepUnsafe, MiningToolUnavailable, matches_fluid, prepare_mining_pick,
-    dry_footing, recenter_for_dig,
+    _footing, _safe_footing, recenter_for_dig,
 )
 from ..skills.night_shelter import (
     hostile_clear, is_night_pickaxe_window, is_night_shelter_window, safe_for_night_work, shelter_at_stance,
@@ -3209,8 +3209,11 @@ class _WoodDigs:
             check(status)
             if (was_wet or status.get("on_ground") is not True or status.get("sneaking")
                     or _is_under_feet(status["pos"], pos) or _is_protected(pos, state=state)
-                    or not dry_footing(ex, site, SOLID_SUPPORT) or not _can_dig_wood(ex, status, pos)):
+                    or not _safe_footing(footing := _footing(ex, site, force=True), SOLID_SUPPORT, allow_cover=True)
+                    or not _can_dig_wood(ex, status, pos)):
                 raise Replan("补木 dig_unconfirmed 后无法安全补挖") from ApiError("dig_unconfirmed")
+            if not _safe_footing(footing, SOLID_SUPPORT):
+                card_hit("C-668", "补木未确认后放行脚下有实底的干燥地被，继续回中补挖")
 
         def realign():
             check_retry(state.st)

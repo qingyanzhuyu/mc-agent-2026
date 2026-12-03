@@ -343,8 +343,13 @@ def _try_craft_spare_pick(
                 or st.get("on_ground") is not True or state.in_safe_mode or state.is_in_sealed_shelter()
                 or any(st.get(key) for key in ("in_water", "submerged", "in_lava", "in_vehicle", "on_fire"))
                 or not hostile_clear(st, 8.0)
-                or block_cell(st["pos"]) != origin or not dry_footing(ex, origin, SOLID_SUPPORT)):
+                or block_cell(st["pos"]) != origin):
             return None
+        footing = _footing(ex, origin, force=True)
+        if not _safe_footing(footing, SOLID_SUPPORT, allow_cover=True):
+            return None
+        if not _safe_footing(footing, SOLID_SUPPORT):
+            card_hit("C-668", "补镐放行脚下有实底的干燥地被，继续原地使用工位")
         return st
 
     def table_at(st: dict, cell: Cell, snapshot=None) -> bool:
