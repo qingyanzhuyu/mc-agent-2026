@@ -44,7 +44,7 @@ from ..skills.mining import WATER_BLOCKS
 from ..skills.nether_portal import nether_preflight_missing
 from ..skills.night_shelter import (
     NightShelter, NightShelterSiteBlocked, hostile_clear, is_night_pickaxe_window, is_night_shelter_window,
-    safe_for_night_work,
+    pending_shelter_entry, safe_for_night_work,
     shelter_at_stance, shelter_hazard, should_open_shelter,
     _CAP_BLOCK_ORDER,
 )
@@ -1619,7 +1619,7 @@ class RulePlanner:
 
     def _choose_safety_escape(
         self, state: State, *, relog_reason: Optional[str] = None, close_only: bool = False,
-        read_block: BlockReader | None = None,
+        read_block: BlockReader | None = None, allow_scout: bool = True,
     ) -> Optional[PlanDecision]:
         """派发应急或地形脱困；近敌或致命物理险情未解除时不派普通作业。"""
         fight = self._observe_close_fight(state)
@@ -1664,7 +1664,7 @@ class RulePlanner:
             if physical_hazard:
                 return _wait_for_physical_escape(why)
             return PlanDecision(None, "idle", "接触火焰未解除，等待安全短控")
-        if not mine_wait:  # Generic scout would recurse into the same mine exit.
+        if not mine_wait and allow_scout:  # Scout may recurse into the mine exit or edit blocks on an unverified stance.
             # 应急技能不可用或在冷却：优先换 scout 的地形脱困路线。
             radius = 16 if intent in ("surface", "douse", "escape_lava") else 24
             sc = self._try_make("scout_island", {"radius": radius}, state)
@@ -2154,6 +2154,18 @@ class RulePlanner:
                 return PlanDecision(eat, "rule", f"生存补给 hp={hp} food={food}")
         if shelter is not None:
             return self._choose_shelter_work(state, st, shelter)
+        entry_hold = pending_shelter_entry(state, st)
+        if ((entry_hold is not None and (st.get("on_ground") is not True or is_night_shelter_window(st)))
+                or (st.get("on_ground") is False and not mine_exit_recovery_active(state)
+                    and _night_shelter_reason(state) is not None)):
+            if (escape := self._choose_safety_escape(state, read_block=read_block, allow_scout=False)) is not None:
+                return escape
+            if entry_hold is None or not entry_hold.waiting(st):
+                if (entry := self._try_make("night_shelter", {}, state)) is not None:
+                    return PlanDecision(entry, "rule", "避难进场先确认安全落脚")
+            if entry_hold is not None:
+                card_hit("C-251", "同台阶暂不重派避难或普通作业，等待落脚证据")
+            return PlanDecision(None, "idle", "避难进场未确认安全落脚，暂停普通作业")
         if underground:
             if _extract_escape_intent(state, read_block=read_block) is not None or state.in_safe_mode:
                 return self._choose_safety_escape(state, read_block=read_block) or PlanDecision(
