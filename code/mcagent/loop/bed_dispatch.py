@@ -8,12 +8,14 @@ from ..client import FATAL, ApiError
 from ..runtime import EnvBlocked, Replan, State
 from ..skills.night_shelter import safe_for_night_work
 from ..skills.sightline import Point3, block_center, feet_pos
+from ..skills.spawn_bed import BindSpawnBed
 from ..skills.survival_camp import (
     BED_DUSK_TICK, BED_NIGHT_START, SleepInBed, _BEDS, _can_sleep_now, _held_bed, _nearby_known_bed, _sleep_window,
     bed_day_tick, bed_reclaim_ready, daytime_sleep_denial, dusk_bed_target, has_existing_bed,
     nearby_village_bed, plan_wool_dyeing, same_color_wool_count, sleep_clearance,
 )
 from ..skills.survival_food import TWO_DAY_FOOD_RESTORE, has_ready_food_lease
+from ..skills.world_memo import memo_for
 from .goals import check_item_expr, first_iron_can_sleep, is_goal_achieved, is_goal_stopped_out
 
 
@@ -157,6 +159,9 @@ def choose_sleep_priority(rules, state, st, *, collect_food_first=False, first_i
     repeat = is_goal_achieved(goal, state, rules.completed_advancements)
     if not repeat and is_goal_stopped_out(goal, rules.ep_goal_fails, rules.ep_goal_elapsed):
         return None
+    bound = memo_for(state).get_respawn_bed()
+    if bound is not None and (not st.get("pos") or math.dist(st["pos"], block_center(bound["pos"])) > 48):
+        return None
     sheltered = state.is_in_sealed_shelter()
     existing = (_held_bed(state) or _nearby_known_bed(state, st)) if sheltered else has_existing_bed(state)
     ready = (
@@ -182,10 +187,18 @@ def choose_sleep_priority(rules, state, st, *, collect_food_first=False, first_i
                 if sheltered or not safe_for_night_work(state, st, clear_dist=12.0):
                     card_hit("C-510", "封口内或床边敌距放宽，改为优先入睡跳夜")
                 card_hit("C-023", "原版睡眠窗口开启，优先派发已有床或床料齐全的睡眠")
-                if not sheltered and nearby_village_bed(state):
+                if bound is None and not sheltered and nearby_village_bed(state):
                     card_hit("C-258", "夜间派发借用村内登记床位")
                     return PlanDecision(skill, "rule", "借用附近村庄的已登记床位")
                 return PlanDecision(skill, "rule", "安全入睡跳过黑夜并绑定重生点")
+    return None
+
+
+def choose_spawn_bed_priority(rules, state):
+    from .policy import PlanDecision
+
+    if (skill := rules._try_make(BindSpawnBed.name, {}, state)) is not None:
+        return PlanDecision(skill, "rule", "下矿前在安全工作点安放或搬迁重生床")
     return None
 
 
@@ -195,6 +208,8 @@ def choose_bed_priority(rules, state, st, *, collect_food_first, first_iron=Fals
     if (decision := choose_sleep_priority(
         rules, state, st, collect_food_first=collect_food_first, first_iron=first_iron,
     )) is not None:
+        return decision
+    if (decision := choose_spawn_bed_priority(rules, state)) is not None:
         return decision
     goal = rules.ledger_map.get("sleep_in_bed")
     if (goal is None or goal not in rules.active_goals or goal.id in rules._abandoned_goals

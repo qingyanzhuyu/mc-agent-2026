@@ -2251,6 +2251,7 @@ class Executor:
         verify_done: Optional[Callable[[dict[str, int], dict[str, int]], bool]] = None,
         priority: str = "normal",
         _block_pos=None,
+        _allow_respawn_bed: bool = False,
     ) -> dict:
         tid = threading.get_ident()
         with self._cond:
@@ -2275,8 +2276,13 @@ class Executor:
         attempt = 0
         self.state._begin_status_mutation()
         try:
+            bed_memo = None
             if name in ("dig", "place"):
                 block_target = tuple(map(math.floor, _block_pos)) if _move_position(_block_pos) else ()
+                if block_target and not (name == "dig" and _allow_respawn_bed):
+                    from .skills.world_memo import memo_for
+
+                    bed_memo = memo_for(self.state)
                 self._invalidate_support_cache(block_target, editing=True)
             if name in _ACTIVE_RISK_ACTIONS and (name != "move_to" or eff_priority == "emergency"):
                 self.state._wake_safety()
@@ -2287,6 +2293,11 @@ class Executor:
                 if eff_priority != "emergency" and not self.state.permits_in_wall_action():
                     card_hit("C-202", "锁存窒息时拒绝下一条普通动作")
                     raise Replan("动作被方块窒息安全意图抢占")
+                if bed_memo is not None:
+                    dim = self.state.st.get("dimension") or self.state.world_scope()[0]
+                    if bed_memo.is_respawn_bed_cell(block_target, dimension=dim):
+                        card_hit("C-800", f"{name} 拒绝改动已绑定重生床格")
+                        raise Replan(f"{name} 不得改动已绑定重生床格 {block_target}")
                 attempt += 1
                 attempt_started = time.monotonic()
                 try:
@@ -2489,10 +2500,13 @@ class Executor:
                 )):
                     del self._recent_move_stalls[key]
 
-    def dig(self, pos, collect: bool = True, *, tool: str | None = None, stop_on=None, retries: int = 2) -> dict:
+    def dig(
+        self, pos, collect: bool = True, *, tool: str | None = None, stop_on=None, retries: int = 2,
+        allow_respawn_bed: bool = False,
+    ) -> dict:
         options = {} if tool is None else {"tool": tool}
         return self.act("dig", lambda: self.client.dig(pos, collect=collect, stop_on=stop_on, **options),
-                        retries=retries, _block_pos=pos)
+                        retries=retries, _block_pos=pos, _allow_respawn_bed=allow_respawn_bed)
 
     def place(self, item, pos=None, *, stop_on=None, retries: int = 2) -> dict:
         return self.act("place", lambda: self.client.place(item, pos, stop_on=stop_on),

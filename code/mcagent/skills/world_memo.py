@@ -218,6 +218,16 @@ def _parse_cell(value: Any) -> Optional[Cell]:
     return (int(value[0]), int(value[1]), int(value[2]))
 
 
+def _respawn_bed_record(pos: Any, foot: Any, bed: Any, dim: str, bound_at: Any) -> dict[str, Any] | None:
+    head_cell, foot_cell = _parse_cell(pos), _parse_cell(foot)
+    name, timestamp = bare(bed), _finite_float(bound_at)
+    if (head_cell is None or foot_cell is None or name not in BED_BLOCKS
+            or timestamp is None or timestamp < 0 or head_cell[1] != foot_cell[1]
+            or abs(head_cell[0] - foot_cell[0]) + abs(head_cell[2] - foot_cell[2]) != 1):
+        return None
+    return {"pos": head_cell, "foot": foot_cell, "bed": name, "dimension": dim, "bound_at": timestamp}
+
+
 def _parse_pair2(value: Any) -> Optional[tuple[int, int]]:
     if not isinstance(value, (list, tuple)) or len(value) != 2:
         return None
@@ -595,6 +605,7 @@ class WorldResourceMemo:
         self._mine_shafts: dict[str, dict[str, Any]] = {}
         self._last_deaths: dict[str, dict[str, Any]] = {}
         self._spawn_pos: dict[str, Cell] = {}
+        self._respawn_beds: dict[str, dict[str, Any]] = {}
         self._visited_grid: dict[str, set[tuple[int, int]]] = {}
         self._spiral_cursor: dict[str, dict[str, int]] = {}
         self._spiral_rings_completed: dict[str, int] = {}
@@ -604,7 +615,7 @@ class WorldResourceMemo:
         self._void_edges: dict[str, dict[tuple[int, int], bool]] = {}  # XZ -> verified by the current survey rules
         self._objective_entities: tuple[tuple[str, int, int], float, tuple[dict, ...]] | None = None
         self._goal_env_misses: dict[tuple[GoalEnvScope, str], _GoalEnvMiss] = {}
-        self.goal_env_revision = 0
+        self.checkpoint_revision = 0  # Bed bindings and goal holds need saves between goal completions.
         self.landmark_version: int = 0
 
     def __len__(self) -> int:
@@ -632,6 +643,7 @@ class WorldResourceMemo:
             self._mine_shafts.clear()
             self._last_deaths.clear()
             self._spawn_pos.clear()
+            self._respawn_beds.clear()
             self._visited_grid.clear()
             self._spiral_cursor.clear()
             self._spiral_rings_completed.clear()
@@ -640,7 +652,7 @@ class WorldResourceMemo:
             self._void_edges.clear()
             self._objective_entities = None
             self._goal_env_misses.clear()
-            self.goal_env_revision += 1
+            self.checkpoint_revision += 1
             self.landmark_version = 0
 
     def set_spawn(self, pos: Any, *, dimension: str = "overworld", overwrite: bool = False) -> list[int]:
@@ -663,6 +675,37 @@ class WorldResourceMemo:
     def spawn_pos(self) -> Optional[list[int]]:
         """主世界已锚定的出生点坐标副本。"""
         return self.get_spawn(dimension="overworld")
+
+    def set_respawn_bed(self, pos: Cell, foot: Cell, bed: str, *, dimension: str = "overworld") -> None:
+        """Record a confirmed bed binding separately from the original spawn anchor."""
+        dim = _norm_dim(dimension)
+        record = _respawn_bed_record(pos, foot, bed, dim, time.time())
+        if record is None:
+            raise ValueError("重生床须为有效颜色的两个同高相邻方块")
+        with self._lock:
+            self._respawn_beds[dim] = record
+            self.checkpoint_revision += 1
+
+    def get_respawn_bed(self, *, dimension: str = "overworld") -> dict[str, Any] | None:
+        """Return a copy of the last confirmed binding; callers revalidate its live geometry."""
+        dim = _norm_dim(dimension)
+        with self._lock:
+            record = self._respawn_beds.get(dim)
+            return record.copy() if record is not None else None
+
+    def clear_respawn_bed(self, *, dimension: str = "overworld") -> None:
+        with self._lock:
+            if self._respawn_beds.pop(_norm_dim(dimension), None) is not None:
+                self.checkpoint_revision += 1
+
+    def is_respawn_bed_cell(self, pos: Any, *, dimension: str = "overworld") -> bool:
+        """Protect only the remembered head and foot in that dimension."""
+        dim = _norm_dim(dimension)
+        with self._lock:
+            if (record := self._respawn_beds.get(dim)) is None:
+                return False
+            cell = block_cell(pos)
+            return cell == record["pos"] or cell == record["foot"]
 
     def _cooldown(self, override: Optional[float]) -> float:
         return self._default_cooldown_s if override is None else float(override)
@@ -1089,7 +1132,7 @@ class WorldResourceMemo:
                 return GoalEnvRank.NORMAL
             if (miss.parts and supplied()) or self._goal_env_evidence(scope[2], miss.kinds) - miss.evidence:
                 del self._goal_env_misses[key]
-                self.goal_env_revision += 1
+                self.checkpoint_revision += 1
                 return GoalEnvRank.NORMAL
             if miss.failures < 2:
                 return GoalEnvRank.NORMAL
@@ -1117,7 +1160,7 @@ class WorldResourceMemo:
                 )
             elif previous is not None:
                 self._goal_env_misses[key] = replace(previous, failures=failures, retry_at=0.0)
-            self.goal_env_revision += 1
+            self.checkpoint_revision += 1
             if failures >= 2:
                 card_hit("C-643", f"{goal_id} 缺环境：{'冷却 30 分钟后末位重试' if failures == 2 else '本局停选直到发现新证据'}")
                 return True
@@ -2295,6 +2338,7 @@ class WorldResourceMemo:
                 "primary_mine_shafts": {dim: _copy_shaft(s) for dim, s in self._mine_shafts.items()},
                 "last_deaths": {dim: _copy_death(death) for dim, death in self._last_deaths.items()},
                 "spawn_positions": {dim: list(cell) for dim, cell in self._spawn_pos.items()},
+                "respawn_beds": self._respawn_beds.copy(),
                 "visited_grid": {dim: [list(c) for c in sorted(cells)] for dim, cells in self._visited_grid.items() if cells},
                 "scout_breakout": {
                     dim: {"heading": route.heading, "blocked_hops": route.blocked_hops}
@@ -2610,6 +2654,21 @@ class WorldResourceMemo:
                         return False
                     new_spawn_pos[_norm_dim(raw_dim)] = scell
 
+            new_respawn_beds: dict[str, dict[str, Any]] = {}
+            beds_raw = data.get("respawn_beds", {})
+            if not isinstance(beds_raw, Mapping):
+                return False
+            for raw_dim, row in beds_raw.items():
+                if not isinstance(raw_dim, str) or not isinstance(row, Mapping):
+                    return False
+                dim = _norm_dim(raw_dim)
+                if dim in new_respawn_beds or bare(row.get("dimension")).strip() != dim:
+                    return False
+                record = _respawn_bed_record(row.get("pos"), row.get("foot"), row.get("bed"), dim, row.get("bound_at"))
+                if record is None:
+                    return False
+                new_respawn_beds[dim] = record
+
             new_last_deaths: dict[str, dict[str, Any]] = {}
             if "last_deaths" in data:
                 deaths_raw = data["last_deaths"]
@@ -2827,13 +2886,14 @@ class WorldResourceMemo:
                 self._mine_shafts = new_mine_shafts
                 self._last_deaths = new_last_deaths
                 self._spawn_pos = new_spawn_pos
+                self._respawn_beds = new_respawn_beds
                 self._visited_grid = new_visited_grid
                 self._scout_breakout = new_scout_breakout
                 self._spiral_cursor = new_spiral_cursor
                 self._spiral_rings_completed = new_rings_completed
                 self._void_edges = new_void_edges
                 self._goal_env_misses = new_goal_env_misses
-                self.goal_env_revision += 1
+                self.checkpoint_revision += 1
                 self.landmark_version = lv
             if furnace_leases_out is not None:
                 leases = data.get("furnace_leases")

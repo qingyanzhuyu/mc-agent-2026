@@ -126,7 +126,7 @@ def bed_reclaim_ready(state, st):
     if pending is None:
         return False
     scope, pos, _ = pending
-    if scope != state.world_scope():
+    if scope != state.world_scope() or memo_for(state).is_respawn_bed_cell(pos):
         _BED_TO_RECLAIM.pop(state, None)
         return False
     radius = sleep_clearance(state) if state.is_in_sealed_shelter() else 30.0
@@ -141,7 +141,8 @@ def bed_reclaim_ready(state, st):
 
 def _portable_bed(state, pos, bed):
     memo = memo_for(state)
-    return not (is_protected_cell(pos) or memo.is_camp_station("bed", pos, dimension="overworld")
+    return not (memo.is_respawn_bed_cell(pos) or is_protected_cell(pos)
+                or memo.is_camp_station("bed", pos, dimension="overworld")
                 or _is_village_bed(_village_bed_rows(memo, include_unreachable=True), pos, bed))
 
 
@@ -385,6 +386,10 @@ def _recorded_bed_target(status, memo):
     except Replan:
         return None
     dim = "overworld"
+    if (bound := memo.get_respawn_bed(dimension=dim)) is not None:
+        pos = bound["pos"]
+        dist = math.dist(origin, block_center(pos))
+        return (pos, dist) if dist <= _CAMP_BED_RADIUS else None
     camp_bed = (memo.get_camp(dimension=dim) or {}).get("bed")
     borrowed = _village_bed_rows(memo, include_unreachable=True)
     nearest = None
@@ -405,7 +410,9 @@ def dusk_bed_target(state, status, *, memo=None):
     if tick is None or not BED_DUSK_TICK <= tick < BED_NIGHT_START or _can_sleep_now(status):
         return None
     memo = memo_for(state) if memo is None else memo
-    if (target := _recorded_bed_target(status, memo)) is None or _nearby_village_beds(status, memo):
+    if (target := _recorded_bed_target(status, memo)) is None:
+        return None
+    if memo.get_respawn_bed() is None and _nearby_village_beds(status, memo):
         return None
     pos, distance = target
     # Straight-line distance is only a lower bound; allow 1 block/s plus 10 s
@@ -580,8 +587,15 @@ def register_village_beds(ex, state, radius, *, local):
 
 
 def _existing_bed(ex, state, *, local_only=False):
-    candidates = scan_blocks(ex, state, _BEDS, radius=_BED_RADIUS, limit=8)["blocks"]
     status = state.refresh_status(ex.client, max_age_s=0)
+    if (bound := memo_for(state).get_respawn_bed()) is not None:
+        pos, bed, foot = bound["pos"], bound["bed"], bound["foot"]
+        if (_bed_observed(ex, pos, bed, foot)
+                and (not local_only or can_reach_block(ex, status, pos, reach=STATION_EYE_REACH))
+                and _stand_for(ex, status, block_pos=pos) is not None):
+            return pos, bed
+        return None
+    candidates = scan_blocks(ex, state, _BEDS, radius=_BED_RADIUS, limit=8)["blocks"]
     borrowed = _village_bed_rows(memo_for(state), include_unreachable=True)
     for row in candidates:
         pos = tuple(row["pos"])
@@ -607,7 +621,7 @@ def _bed_head(status, foot):
     return x, y, z + (1 if dz > 0 else -1)
 
 
-def _bed_placement(ex, status):
+def _bed_placement(ex, status, *, accepts=None):
     """Pick two same-height cells within three blocks of the current stance."""
     origin = _cell(status["pos"])
     x, y, z = origin
@@ -627,6 +641,7 @@ def _bed_placement(ex, status):
 
     for foot, head in pairs:
         if (not overlaps_player_aabb(status["pos"], foot) and open_slot(foot) and open_slot(head)
+                and (accepts is None or accepts(foot, head))
                 and can_reach_block(ex, status, foot, reach=STATION_EYE_REACH, passable=_BED_OPEN,
                                     read_block=read_geometry)):
             if terrain.used_section:
@@ -635,14 +650,18 @@ def _bed_placement(ex, status):
     raise _site_missing("未观察到可安全容纳两格床的平面，请换平坦位置", "supported_bed_space", 3, len(pairs))
 
 
-def _place_bed(ex, state, bed, foot, head):
+def _place_bed(ex, state, bed, foot, head, *, check_site=None, on_confirmed=None):
     scope = state.world_scope()
-    for cell in (foot, head):
-        if bare(observe_block(ex, cell, force=True).get("name")) in PASSABLE_COVER:
-            yield from clear_placement_cover(ex, state, cell, _fresh_sleep_status(ex, state))
+    if check_site is None:
+        for cell in (foot, head):
+            if bare(observe_block(ex, cell, force=True).get("name")) in PASSABLE_COVER:
+                yield from clear_placement_cover(ex, state, cell, _fresh_sleep_status(ex, state))
 
     def check_placement(stance):
-        _sleep_window(stance, state)
+        if check_site is None:
+            _sleep_window(stance, state)
+        else:
+            check_site(stance, foot, head)
         terrain = SkillTerrain(ex, standing_cells((foot, head)), fresh=True)
         if (state.world_scope() != scope or _bed_head(stance, foot) != head
                 or not all(terrain.is_air(cell) and _bed_half_supported(terrain, cell) for cell in (foot, head))
@@ -650,7 +669,7 @@ def _place_bed(ex, state, bed, foot, head):
             raise Replan("摆床前站位朝向或两格床位已变化")
         card_hit("C-712", "按已复核的床脚和床头方向摆床")
 
-    yield from place_block(ex, state, bed, foot, check_status=check_placement)
+    yield from place_block(ex, state, bed, foot, check_status=check_placement, on_confirmed=on_confirmed)
 
 
 def _shear_for_wool(ex, state, reserved_wool):
@@ -935,7 +954,8 @@ class SleepInBed(Skill):
             yield from self._travel_to_bed(ex, state, dusk_bed, status, early=True)
             status = _fresh_sleep_status(ex, state)
         sheltered = state.is_in_sealed_shelter()
-        if not sheltered and (choices := _nearby_village_beds(status, memo_for(state))):
+        bound = memo_for(state).get_respawn_bed()
+        if bound is None and not sheltered and (choices := _nearby_village_beds(status, memo_for(state))):
             yield from _borrow_village_bed(ex, state, status, choices, already_achieved=already_achieved)
             return
         if already_achieved and not self.args["repeat"]:
@@ -951,9 +971,14 @@ class SleepInBed(Skill):
                     pass  # Preserve the portable bed / craft fallback.
                 else:
                     existing = _existing_bed(ex, state)
+        if bound is not None and existing is None:
+            # Clicking any other bed would overwrite the server's verified spawn point.
+            raise Replan("已绑定的重生床当前不可达，保留重生点")
         head = None
         if existing:
             pos, bed = existing
+            if bound is not None:
+                head = bound["foot"]  # _bed_observed takes the opposite half as its last argument.
         else:
             _fresh_inventory(ex, state)
             bed = _held_bed(state)

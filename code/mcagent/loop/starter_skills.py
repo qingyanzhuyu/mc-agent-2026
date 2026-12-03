@@ -5885,6 +5885,13 @@ class MineStone(Skill):
 
     @staticmethod
     def _stone_cell_protected(state, pos, lease_hit: str, *, stair: bool = False) -> bool:
+        memo = memo_for(state)
+        dim = state.st.get("dimension") or state.world_scope()[0]
+        if memo.is_respawn_bed_cell(pos, dimension=dim) or (stair and any(
+            memo.is_respawn_bed_cell((pos[0], pos[1] + dy, pos[2]), dimension=dim) for dy in (1, 2, 3)
+        )):
+            card_hit("C-800", "采石跳过会挖到任一重生床格的候选")
+            return True
         if _is_protected(pos, state=state):
             if has_active_furnace_lease(state, pos):
                 card_hit("C-494", lease_hit)
@@ -6009,7 +6016,11 @@ class MineStone(Skill):
             raise Replan("夜间短程采石仅用于木镐开局")
         candidates = _nearby_starter_blocks(ex, origin, STONE_Targets, radius=5, limit=16)
         dim = _dim_of(st)
-        candidates = [pos for pos in candidates if not self._protects_camp_shell(pos, dim)]
+        memo = memo_for(state)
+        candidates = [
+            pos for pos in candidates
+            if not memo.is_respawn_bed_cell(pos, dimension=dim) and not self._protects_camp_shell(pos, dim)
+        ]
         candidates.sort(key=lambda pos: eye_to_block_dist(st, pos))
         start_cobble, want = total_cobble(state), min(self.args["count"], 16)
         hp = st.get("health", 20)

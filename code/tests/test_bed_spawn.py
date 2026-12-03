@@ -1,0 +1,280 @@
+"""Offline regressions for a daytime respawn bed, separate from scoring sleep."""
+from dataclasses import replace
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import math
+import time
+import unittest
+from unittest.mock import patch
+
+from mcagent.client import ApiError
+from mcagent.loop.goals import GOAL_MAP
+from mcagent.loop.policy import CampaignPlanner
+from mcagent.runtime import Replan
+from mcagent.skills import make
+from mcagent.skills.survival_camp import _bed_head
+from mcagent.skills.testing import drive
+from mcagent.skills.world_memo import memo_for
+from tests.test_sprint1_survival_food import FoodWorld
+
+
+BIND = "bind_spawn_bed"
+BED = "white_bed"
+WORKPOINT = (0, 64, 0)
+DAY_CLICK = {"slept": False, "interacted": True, "daytime": True}
+RECIPE = {"white_wool": 3, "oak_planks": 3, "crafting_table": 1}
+FACING = {(1, 0): "east", (-1, 0): "west", (0, 1): "south", (0, -1): "north"}
+
+
+class SpawnBedWorld(FoodWorld):
+    """A single native placement creates two oriented blocks; one dig drops one bed."""
+
+    def __init__(self, *, click_receipt=None, **kwargs):
+        super().__init__(is_sleeping=False, **kwargs)
+        self.click_receipt = DAY_CLICK if click_receipt is None else click_receipt
+
+    def inventory(self, timeout=10):
+        self.calls.append(("inventory", {BED: self.items.get(BED, 0)}))
+        return super().inventory(timeout)
+
+    def get_block(self, pos):
+        result = super().get_block(pos)
+        self.calls.append(("get_block", {"pos": tuple(pos), "name": result["name"]}))
+        return result
+
+    def install_bed(self, foot, head):
+        facing = FACING[head[0] - foot[0], head[2] - foot[2]]
+        for cell, part in ((foot, "foot"), (head, "head")):
+            self.blocks[cell] = BED
+            self.block_props[cell] = {"part": part, "facing": facing, "occupied": False}
+
+    def craft(self, item, count=1, *, stop_on=None):
+        if item != BED:
+            return super().craft(item, count, stop_on=stop_on)
+        self.calls.append(("craft", {"item": item, "count": count}))
+        assert "crafting_table" in self.blocks.values()
+        for ingredient in ("white_wool", "oak_planks"):
+            assert self.items.get(ingredient, 0) >= 3 * count
+            self.items[ingredient] -= 3 * count
+        self.items[BED] = self.items.get(BED, 0) + count
+        return {"crafted": BED, "count": count, "gained": count}
+
+    def place(self, item, pos=None, *, stop_on=None):
+        if item != BED:
+            return super().place(item, pos, stop_on=stop_on)
+        foot = tuple(pos)
+        head = _bed_head(self.status(), foot)
+        if head is None or any(self.blocks.get(cell, "air") != "air" for cell in (foot, head)):
+            raise ApiError("cannot_place", "native bed does not fit")
+        receipt = super().place(item, pos, stop_on=stop_on)
+        self.install_bed(foot, head)
+        return receipt
+
+    def dig(self, pos, collect=True, *, tool=None, stop_on=None):
+        cell = tuple(pos)
+        if self.blocks.get(cell) != BED:
+            return super().dig(pos, collect, stop_on=stop_on)
+        props = self.block_props[cell]
+        dx, dz = next(delta for delta, facing in FACING.items() if facing == props["facing"])
+        sign = 1 if props["part"] == "foot" else -1
+        other = (cell[0] + sign * dx, cell[1], cell[2] + sign * dz)
+        receipt = super().dig(pos, collect, stop_on=stop_on)
+        self.blocks.pop(other, None)
+        self.block_props.pop(other, None)
+        return {**receipt, "gained": {BED: 1} if collect else {}}
+
+    def interact(self, pos=None, entity_id=None, item=None, *, stop_on=None):
+        assert self.st["dimension"] == "overworld" and self.st["is_day"] is True
+        assert self.blocks.get(tuple(pos)) == BED
+        self.calls.append(("interact", {"pos": tuple(pos)}))
+        return dict(self.click_receipt)
+
+
+class SpawnBedTests(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(patch.dict("mcagent.skills.base._COOLDOWN", clear=True))
+
+    def checkpoint(self, memo):
+        path = Path(self.enterContext(TemporaryDirectory())) / "checkpoint.json"
+        memo.save_checkpoint(path)
+        return path
+
+    def assert_bound(self, world, state, *, since):
+        record = memo_for(state).get_respawn_bed()
+        self.assertIsNotNone(record)
+        head, foot = record["pos"], record["foot"]
+        self.assertIsInstance(head, tuple)
+        self.assertIsInstance(foot, tuple)
+        self.assertEqual((record["bed"], record["dimension"]), (BED, "overworld"))
+        self.assertLessEqual(since, record["bound_at"])
+        self.assertLessEqual(record["bound_at"], time.time())
+        self.assertEqual(world.blocks[head], BED)
+        self.assertEqual(world.blocks[foot], BED)
+        self.assertEqual(world.block_props[head]["part"], "head")
+        self.assertEqual(world.block_props[foot]["part"], "foot")
+        self.assertEqual([args["pos"] for op, args in world.calls if op == "place" and args["item"] == BED],
+                         [list(foot)])
+        clicked = [args["pos"] for op, args in world.calls if op == "interact"]
+        self.assertEqual(len(clicked), 1)
+        self.assertIn(clicked[0], (foot, head))
+        self.assertFalse(state.snapshot()["is_sleeping"])
+        return head, foot
+
+    def test_daytime_crafts_and_binds_before_campaign_mines(self):
+        world = SpawnBedWorld(items={**RECIPE, "stone_pickaxe": 1, "oak_log": 12, "cooked_beef": 6})
+        ex, state = world.session()
+        memo_for(state).set_mine_shaft(WORKPOINT)
+        planner = CampaignPlanner(strategy="rule", ledger=(replace(GOAL_MAP["mine_stone"], prereq_goals=()),))
+
+        choice = planner.select(state, [])
+        self.assertIsNotNone(choice.skill, choice.reason)
+        self.assertEqual((choice.skill.name, choice.skill.args), (BIND, {}))
+        self.assertIsNone(choice.goal_work_for)
+        started = int(time.time())
+        drive(choice.skill, ex, state)
+
+        self.assert_bound(world, state, since=started)
+        self.assertEqual([(args["item"], args["count"]) for op, args in world.calls if op == "craft"], [(BED, 1)])
+        self.assertEqual([state.count(item) for item in ("white_wool", "oak_planks", BED)], [0, 0, 0])
+        resumed = planner.select(state, [])
+        self.assertIsNotNone(resumed.skill, resumed.reason)
+        self.assertEqual(resumed.skill.name, "mine_stone")
+
+    def test_bootstraps_workbench_and_bed_from_logs(self):
+        world = SpawnBedWorld(items={"white_wool": 3, "oak_log": 2})
+        ex, state = world.session()
+        started = time.time()
+        drive(make(BIND, {}), ex, state)
+        self.assert_bound(world, state, since=started)
+        crafted = [args["item"] for action, args in world.calls if action == "craft"]
+        self.assertEqual([item for item in crafted if item != "oak_planks"], ["crafting_table", BED])
+        self.assertEqual(state.count("oak_log"), 0)
+
+    def test_blocked_headroom_does_not_bind(self):
+        roof = {(x, 66, z): "stone" for x in range(-12, 13) for z in range(-12, 13)}
+        world = SpawnBedWorld(items={BED: 1}, blocks=roof)
+        ex, state = world.session()
+        memo = memo_for(state)
+        memo.set_camp(WORKPOINT)
+        try:
+            drive(make(BIND, {}), ex, state)
+        except Replan:
+            pass
+        self.assertIsNone(memo.get_respawn_bed())
+        self.assertNotIn("interact", ex.acts)
+        self.assertNotIn(BED, world.blocks.values())
+
+    def test_relocates_owned_bed_after_reloading_checkpoint(self):
+        old_foot, old_head = (59, 64, 0), (60, 64, 0)
+        floor = {(x, 63, z): "stone" for x in range(13, 66) for z in range(-5, 6)}
+        world = SpawnBedWorld(blocks=floor)
+        world.install_bed(old_foot, old_head)
+        _, old_state = world.session()
+        old_memo = memo_for(old_state)
+        old_memo.set_mine_shaft((60, 64, 0))
+        old_memo.set_respawn_bed(old_head, old_foot, BED)
+        path = self.checkpoint(old_memo)
+
+        ex, state = world.session()
+        memo = memo_for(state)
+        self.assertTrue(memo.load_checkpoint(path))
+        memo.set_mine_shaft(WORKPOINT)
+        self.assertEqual(state.count(BED), 0)
+        started = int(time.time())
+        drive(make(BIND, {}), ex, state)
+
+        head, foot = self.assert_bound(world, state, since=started)
+        self.assertLessEqual(max(math.dist(cell, WORKPOINT) for cell in (head, foot)), 8)
+        self.assertNotIn(old_head, world.blocks)
+        self.assertNotIn(old_foot, world.blocks)
+        self.assertNotIn("craft", ex.acts)
+        self.assertEqual(ex.acts.count("dig"), 1)
+        dig = next(i for i, (op, _) in enumerate(world.calls) if op == "dig")
+        place = next(i for i, (op, args) in enumerate(world.calls) if op == "place" and args["item"] == BED)
+        click = next(i for i, (op, _) in enumerate(world.calls) if op == "interact")
+        self.assertIn(tuple(world.calls[dig][1]["pos"]), (old_head, old_foot))
+        self.assertIn(("inventory", {BED: 1}), world.calls[dig + 1:place])
+        confirmation = world.calls[place + 1:]
+        self.assertIn(("inventory", {BED: 0}), confirmation)
+        checked_cells = {args["pos"] for op, args in world.calls[place + 1:click]
+                         if op == "get_block" and args["name"] == BED}
+        self.assertTrue({head, foot} <= checked_cells)
+        self.assertEqual(state.count(BED), 0)
+
+    def test_stale_ownership_does_not_dig_halves_of_different_beds(self):
+        old_foot, old_head = (59, 64, 0), (60, 64, 0)
+        floor = {(x, 63, z): "stone" for x in range(55, 66) for z in range(-5, 6)}
+        world = SpawnBedWorld(blocks=floor)
+        # Both memo cells still have the right color, but no longer form the owned pair.
+        world.install_bed((58, 64, 0), old_foot)
+        world.install_bed(old_head, (61, 64, 0))
+        ex, state = world.session()
+        memo = memo_for(state)
+        memo.set_mine_shaft(WORKPOINT)
+        memo.set_respawn_bed(old_head, old_foot, BED)
+        before = dict(world.blocks)
+
+        try:
+            drive(make(BIND, {}), ex, state)
+        except Replan:
+            pass
+        self.assertNotIn("dig", ex.acts)
+        self.assertNotIn("interact", ex.acts)
+        self.assertEqual(world.blocks, before)
+
+    def test_checkpointed_protection_rejects_exact_halves_in_executor(self):
+        foot, head, neighbor = (2, 64, 0), (3, 64, 0), (2, 64, 1)
+        world = SpawnBedWorld(items={"cobblestone": 1})
+        world.install_bed(foot, head)
+        _, writer = world.session()
+        saved = memo_for(writer)
+        saved.set_respawn_bed(head, foot, "minecraft:white_bed", dimension="minecraft:overworld")
+        path = self.checkpoint(saved)
+
+        ex, state = world.session()
+        memo = memo_for(state)
+        self.assertTrue(memo.load_checkpoint(path))
+        self.assertEqual(memo.get_respawn_bed(), saved.get_respawn_bed())
+        self.assertIsNone(memo.get_respawn_bed(dimension="the_nether"))
+        before = dict(world.blocks)
+        for cell in (foot, head):
+            with self.subTest(cell=cell):
+                with self.assertRaises(Replan):
+                    ex.dig(cell)
+                with self.assertRaises(Replan):
+                    ex.place("cobblestone", cell)
+        self.assertEqual(world.blocks, before)
+        self.assertFalse(any(op in ("dig", "place") for op, _ in world.calls))
+
+        ex.place("cobblestone", neighbor)
+        self.assertEqual(ex.dig(neighbor)["dug"], "cobblestone")
+        memo.clear_respawn_bed()
+        self.assertIsNone(memo.get_respawn_bed())
+        self.assertEqual(ex.dig(head)["dug"], BED)
+
+    def test_nether_direct_invocation_never_acts(self):
+        world = SpawnBedWorld(items={**RECIPE, BED: 1}, dimension="the_nether")
+        ex, state = world.session()
+        memo = memo_for(state)
+        memo.set_mine_shaft(WORKPOINT, dimension="the_nether")
+        skill = make(BIND, {})
+        self.assertFalse(skill.can_start(state))
+        try:
+            drive(skill, ex, state)
+        except Replan:
+            pass
+        self.assertEqual(ex.acts, [])
+        self.assertIsNone(memo.get_respawn_bed())
+        self.assertIsNone(memo.get_respawn_bed(dimension="the_nether"))
+
+    def test_daytime_denial_without_interaction_is_not_a_bind_receipt(self):
+        world = SpawnBedWorld(items={BED: 1}, click_receipt={**DAY_CLICK, "interacted": False})
+        ex, state = world.session()
+        memo = memo_for(state)
+        memo.set_camp(WORKPOINT)
+        try:
+            drive(make(BIND, {}), ex, state)
+        except Replan:
+            pass
+        self.assertIn("interact", ex.acts)
+        self.assertIsNone(memo.get_respawn_bed())

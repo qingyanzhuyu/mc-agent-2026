@@ -105,7 +105,9 @@ from ..skills.world_memo import ALL_LOG_BLOCKS, format_memo_summary, memo_for
 from . import subgoals as subgoals_mod
 from . import brake_ledger
 from .idle_filler import choose_idle_work
-from .bed_dispatch import BedWindowPause, SleepWait, choose_bed_priority, choose_sleep_priority
+from .bed_dispatch import (
+    BedWindowPause, SleepWait, choose_bed_priority, choose_sleep_priority, choose_spawn_bed_priority,
+)
 from .context import DecisionContext, ObjectiveRecord, count_pending_landmark_goals, is_daytime
 from .diamond_push import (
     DIAMOND_GEAR_PHASES, FULL_DIAMOND_ARMOR, SMALL_GOALS, deep_descent_restock_needed, diamond_departure_supply,
@@ -3424,6 +3426,11 @@ class RulePlanner:
         if inst is not None:
             if inst.name == ReturnToOverworld.name:
                 card_hit("C-609", "主世界战役目标先执行返门，保留原目标")
+            if (inst.name == "mine_diamond"
+                    or (inst.name == "smelt_iron" and not inst.args.get("collect_only")
+                        and not SmeltIron.has_furnace_work(state))):
+                if (bed_work := choose_spawn_bed_priority(self, state)) is not None:
+                    return bed_work
             return self._gate_surface_dispatch(
                 state, self._goal_decision(inst, reason, for_goal_id=self._last_expand_supply_goal_id),
             )

@@ -490,7 +490,7 @@ GOALS: tuple[GoalSpec, ...] = (
     # ---- 批次 2：顺手生存项（床、种地、繁殖） ----
     GoalSpec(
         id="sleep_in_bed",
-        title="甜蜜的梦（躺床设重生点并防幻翼）",
+        title="甜蜜的梦（实际入睡；白天绑定重生点不计分）",
         tier="T1",
         score=5,
         skill="sleep_in_bed",
@@ -506,7 +506,8 @@ GOALS: tuple[GoalSpec, ...] = (
         est_cost_s=12.0,
         est_cost_without_items_s=45.0,
         stage="graduated",
-        editable_files=("code/mcagent/skills/survival_camp.py", "code/mcagent/skills/survival_food.py",
+        editable_files=("code/mcagent/skills/survival_camp.py", "code/mcagent/skills/spawn_bed.py",
+                        "code/mcagent/skills/survival_food.py",
                         "code/tests/test_day1_wool_bed.py"),
     ),
     GoalSpec(

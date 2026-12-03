@@ -44,7 +44,7 @@ from ..skills.night_shelter import (
 from ..skills.ore_ledger import ores_for_dimension, record_ore_observations
 from ..skills.pick_budget import iron_pick_count
 from ..skills.shelter_work import clear_shelter_mining_safety_pause
-from ..skills.sightline import Cell, block_cell
+from ..skills.sightline import Cell, block_cell, block_center
 from ..skills.surface_return import (
     confirmed_surface, observe_surface_return, reset_pending_return, surface_return_hold,
 )
@@ -290,7 +290,7 @@ class MainLoop:
         self._tier3_last_escape_at: float = -math.inf
         self._checkpoint_achieved_goals: set[str] = set()
         self._checkpoint_lease_signature: tuple[tuple, ...] = ()
-        self._checkpoint_goal_env_revision = 0
+        self._checkpoint_revision = 0
         self._last_roadside_scan_at: float = float(self._clock())
         self._last_roadside_scan_pos: Optional[tuple[float, float, float]] = self._pos_tuple(self.state.st)
         self._last_roadside_scan_dim: Optional[str] = (
@@ -512,6 +512,7 @@ class MainLoop:
             ready_at = self._clock()
             self.state.set_status(ready)
             after = self._pos_tuple(ready)
+            self._observe_respawn_bed_arrival(ready, segment_start=False)
             displaced = (before is not None and after is not None
                          and (bare(ready.get("dimension")) or "overworld") == chunk[0]
                          and math.hypot(after[0] - before[0], after[2] - before[2]) >= _RECONNECT_RESET_HORIZONTAL)
@@ -580,6 +581,20 @@ class MainLoop:
             except (TypeError, ValueError):
                 return None
         return None
+
+    def _observe_respawn_bed_arrival(self, st: dict, *, segment_start: bool) -> None:
+        if not st.get("ready") or (pos := self._pos_tuple(st)) is None:
+            return
+        dim = bare(st.get("dimension"))
+        memo = memo_for(self.state)
+        bed = memo.get_respawn_bed(dimension=dim)
+        if not isinstance(bed, dict):
+            return
+        distance = math.dist(pos, block_center(bed["pos"]))
+        self.log(f"[loop] respawn_bed_arrival distance={distance:.2f} segment_start={segment_start}")
+        spawn = memo.get_spawn(dimension=dim)
+        if distance <= 4 and spawn is not None and math.dist(pos, block_center(spawn)) > 8:
+            card_hit("C-800", "换段开局在床边而非世界出生点" if segment_start else "重连落在已绑定床边")
 
     @classmethod
     def _cell_key(cls, state: State) -> tuple[str, int, int]:
@@ -933,7 +948,7 @@ class MainLoop:
             leases = []
             memo = memo_for(self.state)
             if memo.load_checkpoint(path, furnace_leases_out=leases):
-                self._checkpoint_goal_env_revision = memo.goal_env_revision
+                self._checkpoint_revision = memo.checkpoint_revision
                 if leases:
                     book = lease_book_for(self.state)
                     if book.import_leases(leases):
@@ -951,11 +966,11 @@ class MainLoop:
             signature = book.checkpoint_signature()
             changed = signature != self._checkpoint_lease_signature
             memo = memo_for(self.state)
-            revision = memo.goal_env_revision
-            if only_if_leases_changed and not changed and revision == self._checkpoint_goal_env_revision:
+            revision = memo.checkpoint_revision
+            if only_if_leases_changed and not changed and revision == self._checkpoint_revision:
                 return
             memo.save_checkpoint(path, furnace_leases=book.export_leases())
-            self._checkpoint_goal_env_revision = revision
+            self._checkpoint_revision = revision
             self._checkpoint_lease_signature = signature
             if changed:
                 card_hit("C-260", "活跃熔炉租约变更已写入检查点")
@@ -1748,6 +1763,7 @@ class MainLoop:
             self.state.set_status(last_st)
             self.state.invalidate_inventory()
             inv = self.state.refresh_inventory(self.client)
+        self._observe_respawn_bed_arrival(last_st, segment_start=False)
 
         recovery_ms = (self._clock() - t0) * 1000.0
         self.state.drain(self.client)
@@ -1959,6 +1975,7 @@ class MainLoop:
                 return RunResult(0, 0, 0, 0, round(time.monotonic() - started_mono, 2),
                                  stop_reason, self.transient_faults)
             self.state.set_status(st)
+            self._observe_respawn_bed_arrival(st, segment_start=True)
             if self._last_roadside_scan_pos is None:
                 self._last_roadside_scan_pos = self._pos_tuple(st)
                 self._last_roadside_scan_dim = str(self.state.st.get("dimension") or "overworld")
@@ -2107,7 +2124,7 @@ class MainLoop:
                     observe_gear_table_wait(self.executor, self.state)
                     decision = self.planner.select(self.state, list(self.recent_failures))
                     if (self.config.checkpoint_path and
-                            memo_for(self.state).goal_env_revision != self._checkpoint_goal_env_revision):
+                            memo_for(self.state).checkpoint_revision != self._checkpoint_revision):
                         self._save_checkpoint_if_configured(only_if_leases_changed=True)
                 if decision.skill is None:
                     if decision.safety_escape:
@@ -2618,7 +2635,7 @@ class MainLoop:
                                 ),
                             )
                         if (self.config.checkpoint_path and
-                                memo_for(self.state).goal_env_revision != self._checkpoint_goal_env_revision):
+                                memo_for(self.state).checkpoint_revision != self._checkpoint_revision):
                             self._save_checkpoint_if_configured(only_if_leases_changed=True)
                         active_skill = None
                         if needs_session_recovery:

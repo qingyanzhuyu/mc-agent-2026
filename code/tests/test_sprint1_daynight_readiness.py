@@ -691,9 +691,10 @@ class TestSurvivalPolicyLayer(unittest.TestCase):
             self.assertNotEqual(dec_near.skill.name, "sleep_in_bed")
             self.assertEqual(dec_near.skill.name, "night_shelter")
 
-        # Does NOT trigger in daytime
+        # Daytime binds the spawn point without dispatching scoring sleep.
         st_day = _make_state(items={"white_bed": 1, "cooked_beef": 4}, is_day=True)
-        self.assertIsNone(RulePlanner(min_verified="offline").choose_survival_or_safe_mode(st_day))
+        self.assertEqual(RulePlanner(min_verified="offline").choose_survival_or_safe_mode(st_day).skill.name,
+                         "bind_spawn_bed")
 
         # Does NOT trigger when target_goal is set
         st_night_safe = _make_state(items={"white_bed": 1, "cooked_beef": 4}, is_day=False)
