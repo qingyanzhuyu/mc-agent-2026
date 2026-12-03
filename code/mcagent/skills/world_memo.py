@@ -477,6 +477,17 @@ class RadarDirection:
 
 
 @dataclass
+class ShelterWork:
+    """Trial-confirmed blueprint, not a usable camp."""
+
+    center: Cell
+    direction: tuple[int, int]
+    confirmed: set[Cell]
+    stand: Cell
+    foundation_ready: bool = False
+
+
+@dataclass
 class ResourceEntry:
     """台账中的单格资源记录。"""
 
@@ -517,6 +528,7 @@ class WorldResourceMemo:
         self._last_biome_sample: tuple[tuple[str, str], float] | None = None
         self.survey_sectors_done: dict[str, set[int]] = {}
         self._camps: dict[str, dict[str, Any]] = {}
+        self._shelter_work: dict[tuple[str, str | None, Cell], ShelterWork] = {}
         self._mine_shafts: dict[str, dict[str, Any]] = {}
         self._last_deaths: dict[str, dict[str, Any]] = {}
         self._spawn_pos: dict[str, Cell] = {}
@@ -550,6 +562,7 @@ class WorldResourceMemo:
             self._last_biome_sample = None
             self.survey_sectors_done.clear()
             self._camps.clear()
+            self._shelter_work.clear()
             self._mine_shafts.clear()
             self._last_deaths.clear()
             self._spawn_pos.clear()
@@ -1480,6 +1493,27 @@ class WorldResourceMemo:
             if any(count > reserved.get(name, 0) and _is_recovery_kit_item(name) for name, count in items.items()):
                 return True
         return False
+
+    def shelter_works(self, *, dimension: str, server: str | None) -> tuple[ShelterWork, ...]:
+        scope = (_norm_dim(dimension), server)
+        with self._lock:
+            return tuple(replace(work, confirmed=work.confirmed.copy())
+                         for (dim, host, _), work in self._shelter_work.items()
+                         if (dim, host) == scope)
+
+    def record_shelter_work(self, work: ShelterWork, *, dimension: str, server: str | None) -> None:
+        with self._lock:
+            self._shelter_work[_norm_dim(dimension), server, work.center] = replace(
+                work, confirmed=work.confirmed.copy(),
+            )
+
+    def confirm_shelter_cell(self, center: Cell, cell: Cell, *, dimension: str, server: str | None) -> None:
+        with self._lock:
+            self._shelter_work[_norm_dim(dimension), server, center].confirmed.add(cell)
+
+    def clear_shelter_work(self, center: Cell, *, dimension: str, server: str | None) -> None:
+        with self._lock:
+            self._shelter_work.pop((_norm_dim(dimension), server, center), None)
 
     def set_camp(
         self,
@@ -2598,6 +2632,7 @@ class WorldResourceMemo:
                 self._last_biome_sample = None
                 self.survey_sectors_done = new_sectors
                 self._camps = new_camps
+                self._shelter_work.clear()
                 self._mine_shafts = new_mine_shafts
                 self._last_deaths = new_last_deaths
                 self._spawn_pos = new_spawn_pos

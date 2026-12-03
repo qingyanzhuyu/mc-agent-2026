@@ -6,11 +6,13 @@ from unittest.mock import patch
 from mcagent.client import ApiError
 from mcagent.loop.policy import RulePlanner
 from mcagent.runtime import EnvBlocked, Replan
+from mcagent.skills import shelter_repair, spawn_shelter
 from mcagent.skills.night_shelter import NightShelter
-from mcagent.skills.shelter_site import select_shelter_site
+from mcagent.skills.shelter_site import evaluate_shelter_site, select_shelter_site, shelter_passage
+from mcagent.skills.sightline import STATION_EYE_REACH, block_cell, can_reach_block
 from mcagent.skills.spawn_shelter import BuildSpawnShelter, _place_structural, shelter_blueprint
 from mcagent.skills.testing import GridWorld, drive
-from mcagent.skills.world_memo import memo_for
+from mcagent.skills.world_memo import ShelterWork, memo_for
 from tests.test_shelter_site_fast_scan import _floor, _ShelterRouteWorld
 from tests.test_spawn_shelter_exit import _ExitWorld
 
@@ -528,3 +530,216 @@ class Tier1ClearanceTests(unittest.TestCase):
                     drive(BuildSpawnShelter(), ex, state)
                 self.assertEqual(ex.acts, ["dig"])
                 self.assertIsNone(memo_for(state).get_camp(dimension="overworld"))
+
+
+_CENTER = (0, 64, 0)
+_PASSAGE = shelter_passage(_CENTER, (0, 1))
+_GATE = (0, 64, 4)
+_POCKET = (1, 64, 4)
+_GAPS = {(x, 66, -1) for x in (-1, 0, 1)}
+
+
+def _stance(cell):
+    x, y, z = cell
+    return [x + 0.5, y, z + 0.5]
+
+
+class Tier1ResumeTests(unittest.TestCase):
+    def setUp(self):
+        self.now = 1000.0
+        self.enterContext(patch.object(spawn_shelter, "monotonic", new=lambda: self.now))
+        self.enterContext(patch("mcagent.loop.starter_skills.PROTECTED_ZONES", new=[]))
+        self.enterContext(patch("mcagent.skills.base._COOLDOWN", new={}))
+
+    @staticmethod
+    def _no_new_site():
+        return patch.object(spawn_shelter, "select_shelter_site", side_effect=AssertionError("selected a new site"))
+
+    def _shell(self, gaps, stock, *, blocked=False, start=_POCKET):
+        bp = shelter_blueprint(*_CENTER)
+        confirmed = set(bp["wall_cells"] + bp["roof_cells"]) - gaps
+        world = _ExitWorld()
+        world.blocks = _floor(0) | dict.fromkeys(confirmed, "cobblestone")
+        for x, y, z in (_GATE, _POCKET, (1, 64, 5)):
+            world.blocks[x, y - 1, z] = "grass_block"
+        if blocked:
+            world.blocks[_GATE] = "bedrock"
+        world.st.update(pos=_stance(start), is_day=True, time_of_day=6000)
+        world.items.update(cobblestone=stock, shield=1)
+        ex, state = world.session()
+        memo_for(state).record_shelter_work(
+            ShelterWork(_CENTER, (0, 1), confirmed, _CENTER, foundation_ready=True),
+            dimension="overworld", server=state.snapshot().get("server"),
+        )
+        return world, ex, state
+
+    def test_52_of_55_repairs_through_linked_doorway_when_exterior_has_no_sight(self):
+        world, ex, state = self._shell(_GAPS, 3)
+        inner, threshold, outer = _PASSAGE
+        for stand in (_POCKET, _GATE, outer):
+            self.assertFalse(any(can_reach_block(ex, _stance(stand), gap, reach=STATION_EYE_REACH) for gap in _GAPS))
+        put = world.place
+
+        def visible_place(item, pos=None, **kwargs):
+            self.assertTrue(can_reach_block(ex, world.status(), pos, reach=STATION_EYE_REACH))
+            return put(item, pos, **kwargs)
+
+        skill = RulePlanner(min_verified="live").choose(state).skill
+        self.assertIsInstance(skill, BuildSpawnShelter)
+        with self._no_new_site(), patch.object(world, "place", side_effect=visible_place):
+            drive(skill, ex, state)
+        self.assertIn((outer, threshold), world.walks)
+        self.assertEqual(world.walks[-2:], [(inner, threshold), (threshold, outer)])
+        self.assertCountEqual([tuple(args["pos"]) for op, args in world.calls if op == "place"], _GAPS)
+        self.assertNotIn("dig", ex.acts)
+        self.assertEqual(skill.verify_done(state), "")
+
+    def test_disconnected_work_holds_same_side_until_deadline_or_route_change(self):
+        for opens in (False, True):
+            with self.subTest(opens=opens):
+                self.now = 1000
+                world, ex, state = self._shell(_GAPS, 3, blocked=True)
+                planner = RulePlanner(min_verified="live")
+                skill = planner.choose(state).skill
+                self.assertIsInstance(skill, BuildSpawnShelter)
+                with self._no_new_site(), self.assertRaises(EnvBlocked) as paused:
+                    drive(skill, ex, state)
+                planner.record_environment_block(skill, paused.exception, state)
+                world.st["pos"] = _stance((1, 64, 5))
+                state.set_status(world.status())
+                self.now += 9 if opens else 59
+                planner.refresh_environment_blocks(state)
+                self.assertNotIsInstance(planner.choose(state).skill, BuildSpawnShelter)
+                with self._no_new_site(), self.assertRaises(EnvBlocked):
+                    drive(BuildSpawnShelter(), ex, state)
+                self.assertEqual(ex.acts, [])
+                if opens:
+                    del world.blocks[_GATE]
+                    self.now = 1010
+                else:
+                    self.now = 1060
+                planner.refresh_environment_blocks(state)
+                skill = planner.choose(state).skill
+                self.assertIsInstance(skill, BuildSpawnShelter)
+                if opens:
+                    with self._no_new_site():
+                        drive(skill, ex, state)
+                    self.assertEqual(skill.verify_done(state), "")
+
+    def test_nine_gaps_require_normal_stock_and_actual_entry_before_placing(self):
+        gaps = {(x, 66, z) for x in (-1, 0, 1) for z in (0, 1, 2)}
+        inner, threshold, outer = _PASSAGE
+        world, ex, state = self._shell(gaps, 47, start=outer)
+        self.assertNotIsInstance(RulePlanner(min_verified="live").choose(state).skill, BuildSpawnShelter)
+        world.items["cobblestone"] = 48
+        state.set_inventory(world.inventory())
+        with (self._no_new_site(), patch.object(world, "move_to", return_value={"pos": _stance(threshold)}),
+              self.assertRaises(EnvBlocked)):
+            drive(BuildSpawnShelter(), ex, state)
+        self.assertEqual(ex.acts, ["move_to"])
+        self.assertIsNone(memo_for(state).get_camp(dimension="overworld"))
+        self.now += 60
+        put = world.place
+
+        def after_entry(*args, **kwargs):
+            self.assertEqual(world.walks[:2], [(outer, threshold), (threshold, inner)])
+            return put(*args, **kwargs)
+
+        with self._no_new_site(), patch.object(world, "place", side_effect=after_entry):
+            skill = BuildSpawnShelter()
+            drive(skill, ex, state)
+        self.assertEqual(skill.verify_done(state), "")
+
+    def test_hurt_during_earthwork_resumes_original_trial_across_slope(self):
+        stand, trim = (1, 64, 0), (1, 64, -1)
+        for distance, height in ((11, 2), (15, 1)):
+            with self.subTest(distance=distance, height=height):
+                remote = (stand[0], stand[1] + height, distance)
+                world = _ExitWorld(obstacles={trim: "dirt", (remote[0], remote[1] - 1, remote[2]): "grass_block"})
+                world.st.update(pos=_stance(stand), is_day=True, time_of_day=6000)
+                world.items.update(cobblestone=96, shield=1)
+                ex, state = world.session()
+                with (patch.object(spawn_shelter, "select_shelter_site", return_value=evaluate_shelter_site(ex, *_CENTER)),
+                      patch.object(world, "dig", side_effect=ApiError("interrupted", "hurt", {"cause": "hurt"})),
+                      self.assertRaisesRegex(Replan, "hurt|interrupted")):
+                    drive(BuildSpawnShelter(), ex, state)
+                (trial,) = [tuple(args["pos"]) for op, args in world.calls if op == "place"]
+                self.assertIsNone(memo_for(state).get_camp(dimension="overworld"))
+                world.st["pos"] = _stance(remote)
+                state.set_status(world.status())
+                self.now += 16
+                world.calls.clear()
+                move = world.move_to
+
+                def approach(*args, pos=None, rng=1, timeout=None, stop_on=None, **kwargs):
+                    if block_cell(world.st["pos"]) == remote:
+                        self.assertEqual((pos, rng, timeout, stop_on), (_stance(stand), 0, 5.0, ("hurt", "death")))
+                        return GridWorld.move_to(world, pos=pos, rng=rng, timeout=timeout, stop_on=stop_on)
+                    return move(*args, pos=pos, rng=rng, timeout=timeout, stop_on=stop_on, **kwargs)
+
+                skill = RulePlanner(min_verified="live").choose(state).skill
+                self.assertIsInstance(skill, BuildSpawnShelter)
+                with self._no_new_site(), patch.object(world, "move_to", side_effect=approach):
+                    drive(skill, ex, state)
+                self.assertEqual([tuple(args["pos"]) for op, args in world.calls if op == "dig"], [trim])
+                self.assertNotIn(trial, [tuple(args["pos"]) for op, args in world.calls if op == "place"])
+                self.assertEqual(memo_for(state).get_camp(dimension="overworld")["pos"], list(_CENTER))
+
+    def test_earthwork_move_timeout_lands_before_filling_pad_without_suspension(self):
+        pad = (1, 63, 1)
+
+        class LateLandingWorld(_ExitWorld):
+            fault = False
+
+            def dig(self, pos, collect=True, *, stop_on=None):
+                receipt = super().dig(pos, collect, stop_on=stop_on)
+                if tuple(pos) == pad:
+                    self.st["pos"] = _stance(pad)
+                    self.fault = True
+                return receipt
+
+            def move_to(self, *args, pos=None, **kwargs):
+                if self.fault:
+                    self.fault = False
+                    GridWorld.move_to(self, pos=pos)
+                    self.st["on_ground"] = False
+                    raise ApiError("timeout", "earthwork move timed out while landing")
+                return super().move_to(*args, pos=pos, **kwargs)
+
+        for landing_after in (0.24, 0.53):
+            with self.subTest(landing_after=landing_after):
+                world = LateLandingWorld(obstacles={pad: "short_grass", (1, 62, 1): "stone"})
+                ex, state = world.session()
+                delays = []
+
+                def sleep(delay):
+                    delays.append(delay)
+                    if sum(delays) >= landing_after:
+                        world.st["on_ground"] = True
+
+                settle = shelter_repair.settle_dry_landing
+                skill = BuildSpawnShelter()
+                with patch.object(shelter_repair, "settle_dry_landing", side_effect=lambda *a, **kw: settle(*a, **kw, sleep_fn=sleep)):
+                    steps = drive(skill, ex, state)
+                self.assertGreaterEqual(sum(delays), landing_after)
+                self.assertLessEqual(sum(delays), 0.55)
+                self.assertEqual(world.blocks[pad], "cobblestone")
+                self.assertNotIn("shelter_work_suspended", [step["op"] for step in steps])
+                self.assertEqual(skill.verify_done(state), "")
+
+    def test_failed_repair_move_in_water_only_attempts_one_shore(self):
+        world, ex, state = self._shell(_GAPS, 3)
+        moves = []
+
+        def no_landing(*args, pos, **kwargs):
+            moves.append(block_cell(pos))
+            world.st.update(pos=_stance((1, 64, 5)), in_water=True, on_ground=False)
+            raise ApiError("path_not_found")
+
+        shore = {"blocks": [{"name": "grass_block", "pos": [1, 63, 4]}]}
+        with (self._no_new_site(), patch.object(world, "move_to", side_effect=no_landing),
+              patch.object(world, "find_blocks", create=True, return_value=shore),
+              self.assertRaises(EnvBlocked)):
+            drive(BuildSpawnShelter(), ex, state)
+        self.assertEqual(moves, [_GATE, _POCKET])
+        self.assertFalse(BuildSpawnShelter().can_start(state))
