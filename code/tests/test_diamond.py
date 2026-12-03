@@ -3639,6 +3639,29 @@ class DiamondGoalRecoveryTests(unittest.TestCase):
             self.assertEqual(decision.skill.args[key], value, decision.reason)
         return decision.skill
 
+    def test_failed_canopy_descent_blocks_mining_until_relocation(self):
+        world = ProspectWorld(start=(0.5, 80, 0.5), blocks={
+            (0, 79, 0): "spruce_leaves", (32, 63, 0): "stone",
+        }, exposures={})
+        ex, state = world.session()
+        ledger = tuple(GOAL_MAP[name] for name in ("smelt_iron", "iron_tools", "mine_diamond"))
+        planner = RulePlanner(ledger=ledger, target_goal="mine_diamond")
+        planner.completed_advancements.update({"minecraft:story/iron_tools", "minecraft:story/smelt_iron"})
+        skill = self.assert_dispatch(planner, state, "mine_diamond")
+
+        with self.assertRaisesRegex(EnvBlocked, "树冠.*落点") as blocked:
+            drive(skill, ex, state)
+
+        self.assertEqual(blocked.exception.missing_predicate, "solid_ground")
+        self.assertEqual(blocked.exception.wake_on, "chunk_moved")
+        self.assertEqual(ex.acts, [])
+        planner.record_environment_block(skill, blocked.exception, state)
+        self.assert_dispatch(planner, state, "scout_island")
+
+        world.st["pos"] = [32.5, 64, 0.5]
+        state.set_status(world.status())
+        self.assert_dispatch(planner, state, "mine_diamond")
+
     def test_post_diamond_goals_restock_then_craft_without_a_surviving_iron_pick(self):
         for goal, item, count in (
             ("shiny_gear", "diamond_boots", 4),

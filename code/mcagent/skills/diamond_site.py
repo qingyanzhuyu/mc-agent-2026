@@ -208,7 +208,13 @@ def ensure_stable_diamond_stance(
         try:
             yield from DescendCanopy().run(ex, state, landing_floors=_STABLE)
         except CanopyRouteUnavailable as exc:
-            if _canopy(floor) or ex.n_actions != actions:
+            if _canopy(floor):
+                card_hit("C-861", "树冠无安全短降路线，挂起本区采钻并让位外迁")
+                raise DiamondStanceBlocked(
+                    f"采钻未确认树冠短降落点：{exc}", missing_predicate="solid_ground",
+                    searched_volume="树冠短阶和安全落点", wake_on="chunk_moved",
+                ) from exc
+            if ex.n_actions != actions:
                 raise DiamondStanceUnconfirmed(f"采钻未确认树冠短降落点：{exc}") from exc
             descent_miss = f"；短降未找到实底：{exc}"
         else:
