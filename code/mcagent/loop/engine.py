@@ -60,6 +60,7 @@ from .flee_retry import flee_stall_active, record_flee_result
 from .gear_table_wait import observe_gear_table_wait
 from .goals import GOAL_MAP, GoalSpec, is_goal_achieved, normalize_goal_ids
 from .mine_cooldown import MINE_RETRY_WAKE
+from .night_prep import FOOD_RECHECK_S, FOOD_RECHECK_WAKE
 from .objective_opportunities import OBJECTIVE_ENTITY_TYPES
 from .policy import MINE_RETURN_WAKE, CampaignPlanner, PlanDecision, _is_urgent_escape_hazard, _requires_physical_escape
 
@@ -611,18 +612,22 @@ class MainLoop:
         now = self._clock()
         if self._tier3_env_idle_since is None:
             self._tier3_env_idle_since = now
+        food_recheck = getattr(decision, "idle_wake_on", None) == FOOD_RECHECK_WAKE
+        backoff = FOOD_RECHECK_S if food_recheck else _TIER3_ESCAPE_BACKOFF_S
         if (
             self._failure_tier < 2
             or now - self._tier3_env_idle_since < _TIER3_ESCAPE_IDLE_S
-            or now - self._tier3_last_escape_at < _TIER3_ESCAPE_BACKOFF_S
+            or now - self._tier3_last_escape_at < backoff
         ):
             return decision
 
         self._tier3_last_escape_at = now  # No available skill also consumes this attempt.
+        if food_recheck:
+            card_hit("C-701", "残血补给受阻进入环境恢复，复核短程外迁")
         reason = f"Tier {self._failure_tier} 白天长停滞外迁"
         card_hit("C-471", f"{reason}：复核外迁候选，停滞 {now - self._tier3_env_idle_since:.1f} 秒")
         make_relocate = getattr(self.planner, "make_relocate_skill", None)
-        # The factory clears tactical cooldowns (including relocation) after its safety guards.
+        # The factory owns the safety guards and relocation cooldown policy.
         skill = make_relocate(self.state) if callable(make_relocate) else None
         self.log(f"[loop] {reason}: {skill if skill is not None else '仍无可用外迁'}")
         if skill is None:
@@ -1890,7 +1895,9 @@ class MainLoop:
                 block_for_scope = getattr(getattr(self.planner, "rules", None), "environment_block", None)
                 if block_for_scope is not None:
                     environment = block_for_scope(last_env_scope)
-            if environment is not None:
+            if wake_on == FOOD_RECHECK_WAKE and decision.cooldown_remaining_s is not None:
+                deadline_mono = time.monotonic() + decision.cooldown_remaining_s
+            elif environment is not None:
                 wake_on = wake_on or environment.wake_on
             elif getattr(decision, "cooldown_blocked", False):
                 wake_on = MINE_RETRY_WAKE

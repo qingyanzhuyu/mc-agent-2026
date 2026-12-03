@@ -257,9 +257,10 @@ class TestProactiveFoodReserve(unittest.TestCase):
         planner.record_environment_block(skill, blocked.exception, state)
 
         with patch("mcagent.loop.policy.card_hit") as hit:
-            for x in (16.5, 16.5, 19.5, 32.5, 32.5, 16.5, 16.5):
+            # Cross three times outside the original chunk, always within the 16-block wake distance.
+            for x, z in ((16.5, .5), (16.5, .5), (19.5, .5), (16.5, -.5), (16.5, -.5), (16.5, .5), (16.5, .5)):
                 now += 5.0
-                state.set_status({**state.snapshot(), "pos": [x, 64.0, 0.5]})
+                state.set_status({**state.snapshot(), "pos": [x, 64.0, z]})
                 self.assertIsNone(planner.select(state, []).skill)
             self.assertEqual(sum(c.args[0] == "C-115" for c in hit.call_args_list), 3)
 

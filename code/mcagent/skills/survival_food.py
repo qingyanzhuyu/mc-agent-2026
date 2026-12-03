@@ -123,6 +123,8 @@ _FOOD_LANDMARK_KEY = "gather_food:landmark"
 _FOOD_LANDMARK_RETRY_S = 60.0
 FOOD_SOURCE_STARTUP_WINDOW_S = 3.0
 _FOOD_SOURCE_WAKE_DELAY_S = 5.0
+_FOOD_SOURCE_WAKE_DISTANCE = 16.0
+_FOOD_SOURCE_LOW_HP_RETRY_S = 120.0
 _FOOD_SOURCE_STRIDE_BACKOFF_S = 120.0
 _FOOD_SOURCE_FAILURES: WeakKeyDictionary[State, tuple[tuple[str, int, int], float]] = WeakKeyDictionary()
 _HUNT_NEAR_RADIUS = 28
@@ -181,11 +183,12 @@ class FoodSourceBlocked(EnvBlocked):
 @dataclass(frozen=True)
 class FoodSourceWait:
     scope: tuple[str, int, int]
+    origin: Point3
     after: float
     inventory_at: float
     food_counts: tuple[int, ...]
     seen_prey: frozenset[int]
-    check_at: float
+    blocked_at: float
     retry_empty: bool
     local_inputs: tuple[bool, ...]
     local_retry_at: float
@@ -194,18 +197,19 @@ class FoodSourceWait:
     def observe(cls, error: EnvBlocked, state: State, *, now: float, startup: bool) -> FoodSourceWait:
         seen_prey = error.seen_prey if isinstance(error, FoodSourceBlocked) else frozenset()
         return cls(
-            state.world_scope(), time.monotonic(), state.inventory_at,
+            state.world_scope(), tuple(state.pos), time.monotonic(), state.inventory_at,
             tuple(state.count(item) for item in FOOD_RESTORE), seen_prey,
-            now + _FOOD_SOURCE_WAKE_DELAY_S, startup and isinstance(error, FoodSourceBlocked) and error.empty_scan,
+            now, startup and isinstance(error, FoodSourceBlocked) and error.empty_scan,
             _food_fallback_inputs(state),
             now + LOCAL_FOOD_RETRY_S if isinstance(error, FoodSourceBlocked) and error.retry_local else math.inf,
         )
 
-    def wake_reason(self, state: State, status: dict, *, now: float) -> str:
+    def wake_reason(self, state: State, status: dict, *, now: float, read_only: bool) -> str:
         if (not state.inventory_dirty and state.inventory_at > self.inventory_at
                 and any(state.count(item) > count for item, count in zip(FOOD_RESTORE, self.food_counts))):
             return "背包新增食物，解除补粮挂起"
-        if now < self.check_at or status.get("ready") is not True or status.get("alive") is not True:
+        if (now - self.blocked_at < _FOOD_SOURCE_WAKE_DELAY_S
+                or status.get("ready") is not True or status.get("alive") is not True):
             return ""
         try:
             origin = feet_pos(status)
@@ -217,8 +221,17 @@ class FoodSourceWait:
             return "背包新增备选食源所需材料，解除补粮挂起"
         if now >= self.local_retry_at:
             return "近场备选食源退避已满，复查成熟度或可达性"
-        if self.local_retry_at == math.inf and local_food_seen(state, origin, after=self.after):
-            return "观察到新的近场备选食源，解除补粮挂起"
+        if self.local_retry_at == math.inf:
+            if math.hypot(origin[0] - self.origin[0], origin[2] - self.origin[2]) >= _FOOD_SOURCE_WAKE_DISTANCE:
+                if not read_only:
+                    card_hit("C-701", "寻粮横移至少 16 格，解除无食源挂起")
+                return "已换寻粮站位，解除补粮挂起"
+            if now - self.blocked_at >= _FOOD_SOURCE_LOW_HP_RETRY_S and float(status.get("health", 20)) <= 12:
+                if not read_only:
+                    card_hit("C-701", "残血无食源挂起满 120 秒，复查近场")
+                return "残血补粮挂起已满 120 秒，复查近场"
+            if local_food_seen(state, origin, after=self.after):
+                return "观察到新的近场备选食源，解除补粮挂起"
         for scan in state.recent_entity_observations(after=self.after):
             for row in scan.rows:
                 if (_is_food_prey(row) and row["id"] not in self.seen_prey
