@@ -1,8 +1,12 @@
 """Stationary gear and workstations for long iron trips; never consume the return route."""
 from __future__ import annotations
 
+import math
+import time
+
 from ..cardhit import card_hit
-from ..runtime import Replan
+from ..client import ApiError
+from ..runtime import Replan, _move_coordinate, _move_position, _same_hostile
 from .base import rec
 from .camp_plan import is_protected_cell
 from .field import settle_local_status
@@ -31,6 +35,11 @@ _DRY_AIR = AIR - {"void_air"}
 _FLOORS = SOLID_SUPPORT | frozenset(_PLANKS) | {"bedrock", "obsidian"}
 _STOP_ON = ("hurt", "death")
 _FACES = ((0, -1, 0), (0, 1, 0), *((dx, 0, dz) for dx, dz in CARDINALS))
+_TRIP_HOSTILE_RADIUS = 8
+_TRIP_HOSTILE_Y_GAP = 4
+_TRIP_HOSTILE_SCAN_AGE_S = 0.75
+_UNSAFE_FOOTING = "未确认干燥井下作业站位，暂挂探铁"
+_NEARBY_HOSTILE = "井下作业站位有近敌威胁，暂挂探铁"
 
 
 def _uses(stack):
@@ -45,30 +54,81 @@ def trip_picks(state, *, item=None):
                  if isinstance(row, dict) and bare(row.get("name")) in names and (uses := _uses(row)) > 0)
 
 
-def dry_trip_status(st):
+def _trip_hostile_position(st, hostile, state, client):
+    pos = hostile.get("pos")
+    if _move_position(pos):
+        return pos
+    if state is None or type(hostile.get("id")) is not int:
+        return None
+    # §3.1 may expose only the closest hostile's ID and range; §3.5 has its coordinates.
+    origin = tuple(st["pos"])
+    now = time.monotonic()
+    scan = max((s for s in state.recent_entity_observations(after=now - _TRIP_HOSTILE_SCAN_AGE_S)
+                if s.origin == origin and s.radius >= hostile["dist"] and (not s.types or "hostile" in s.types)),
+               key=lambda s: s.observed_at, default=None)
+    if scan is not None:
+        for row in scan.rows:
+            if _same_hostile(hostile, row) and abs(math.dist(origin, row["pos"]) - hostile["dist"]) <= 0.5:
+                return row["pos"]
+    observe = getattr(client, "get_entities", None)
+    if not callable(observe):
+        return None
+    scope = state.world_scope()
+    try:
+        result = observe(radius=_TRIP_HOSTILE_RADIUS, types=["hostile"])
+    except ApiError:
+        return None  # Keep the distance guard when the vertical gap cannot be confirmed.
+    if result.get("ready") is False or state.world_scope() != scope:
+        return None
+    rows = result.get("entities") or []
+    state.record_entity_observation(scope, now, origin, _TRIP_HOSTILE_RADIUS, ("hostile",), rows)
+    return next((row["pos"] for row in rows
+                 if isinstance(row, dict) and _same_hostile(hostile, row) and _move_position(row.get("pos"))), None)
+
+
+def _trip_status_blocker(st, state=None, client=None):
+    if (not _move_position(st.get("pos")) or st.get("alive") is False or st.get("ready") is False
+            or any(st.get(flag) for flag in ("in_water", "submerged", "in_lava", "on_fire", "in_vehicle"))):
+        return _UNSAFE_FOOTING
     hostile = st.get("nearest_hostile")
     distance = hostile.get("dist") if isinstance(hostile, dict) else None
-    return (bool(st.get("pos")) and st.get("alive") is not False and st.get("ready") is not False
-            and not any(st.get(flag) for flag in ("in_water", "submerged", "in_lava", "on_fire", "in_vehicle"))
-            and not (isinstance(distance, (int, float)) and distance < 8.0))
+    if not _move_coordinate(distance) or distance >= _TRIP_HOSTILE_RADIUS:
+        return ""
+    if distance >= _TRIP_HOSTILE_Y_GAP:
+        pos = _trip_hostile_position(st, hostile, state, client)
+        if (_move_position(pos) and abs(pos[1] - st["pos"][1]) >= _TRIP_HOSTILE_Y_GAP
+                and (state is None or not state.get_recent_hurt())):
+            card_hit("C-556", "近敌与作业站位高差至少四格且近期未受伤，不因距离中断探铁")
+            return ""
+    return _NEARBY_HOSTILE
 
 
-def refresh_worksite(ex, state, *, status=None):
-    """Settle one transient airborne observation, then validate the actual dry landing."""
+def dry_trip_status(st, *, state=None, client=None):
+    return not _trip_status_blocker(st, state, client)
+
+
+def check_trip_worksite(ex, state, *, status=None):
+    """Return the confirmed dry landing or the reason it cannot be used."""
     scope = state.world_scope()
     st = status if status is not None else state.refresh_status(ex.client, max_age_s=0)
-    if not dry_trip_status(st):
-        return None
+    if reason := _trip_status_blocker(st, state, ex.client):
+        return None, reason
     airborne = st.get("on_ground") is False
     if airborne:
         st = settle_local_status(ex, state)
+        if reason := _trip_status_blocker(st, state, ex.client):
+            return None, reason
     if (state.world_scope() != scope or (bare(st.get("dimension")) or scope[0]) != scope[0]
-            or st.get("on_ground") is not True or not dry_trip_status(st)
+            or st.get("on_ground") is not True
             or not dry_footing(ex, block_cell(st["pos"]), _FLOORS) or state.world_scope() != scope):
-        return None
+        return None, _UNSAFE_FOOTING
     if airborne:
         card_hit("C-237", "等到实际干燥落地后继续探铁")
-    return st
+    return st, ""
+
+
+def refresh_worksite(ex, state, *, status=None):
+    return check_trip_worksite(ex, state, status=status)[0]
 
 
 def _station_kind(ex, st, cell, kinds, *, sections=None):

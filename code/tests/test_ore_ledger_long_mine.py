@@ -4,7 +4,7 @@ from unittest.mock import patch
 
 from mcagent.runtime import EnvBlocked
 from mcagent.skills import iron
-from mcagent.skills.iron_trip import craft_trip_gear, trip_picks
+from mcagent.skills.iron_trip import craft_trip_gear, dry_trip_status, trip_picks
 from mcagent.skills.testing import GridWorld, drive
 from mcagent.skills.world_memo import memo_for
 from test_iron import ProspectingWorld, view
@@ -204,6 +204,66 @@ class LongIronTripTests(unittest.TestCase):
         self.assertTrue(any(s['op'] == 'move_to' and s['pos'] == [1.5, 63.0, 0.5] for s in steps))
         self.assertNotIn(ore, world.blocks)
         self.assertEqual(state.count('iron_ingot'), 1)
+
+    def test_trip_worksite_distinguishes_vertical_gap_nearby_threat_and_wet_footing(self):
+        world = TripWorld(y=33, items={})
+        ex, state = world.session()
+        skill = iron.SmeltIron(count=12)
+        skill._begin_trip(ex, state, state.st)
+        for x, y, distance, blocked in ((1.7, 26, 7.1, False), (5.6, 37, 6.5, False),
+                                        (5.7, 36.9, 6.5, True), (7.0, 33, 6.5, True)):
+            with self.subTest(y=y):
+                world.st['nearest_hostile'] = {'name': 'creeper', 'pos': [x, y, 0.5], 'dist': distance}
+                self.assertEqual(dry_trip_status(world.status()), not blocked)
+                if blocked:
+                    with self.assertRaisesRegex(iron._TripRetreat, '近敌威胁'):
+                        skill._trip_site(ex, state)
+                else:
+                    self.assertEqual(skill._trip_site(ex, state)['pos'], [0.5, 33.0, 0.5])
+
+        world.st['nearest_hostile'] = {'name': 'creeper', 'pos': [1.7, 26, 0.5], 'dist': 7.1}
+        state.drain(world)  # Establish the event cursor before injecting a live hurt event.
+        with patch.object(world, 'events', return_value={'last_seq': 1, 'events': [
+            {'seq': 1, 'type': 'hurt', 'source': 'mob_attack', 'health': 18},
+        ]}):
+            state.drain(world)
+        with self.assertRaisesRegex(iron._TripRetreat, '近敌威胁'):
+            skill._trip_site(ex, state)
+        state.clear_recent_hurt()
+        world.st['in_water'] = True
+        with self.assertRaisesRegex(iron._TripRetreat, '未确认干燥井下作业站位'):
+            skill._trip_site(ex, state)
+
+    def test_trip_furnace_checks_positionless_status_after_loading_raw_iron(self):
+        for mob_pos, distance, fuel_loaded in (([2.1, 26, 0.5], 7.2, True),
+                                               ([7.0, 33, 0.5], 6.5, False), (None, 7.2, False)):
+            with self.subTest(mob_pos=mob_pos):
+                world = TripWorld(y=33, items={'raw_iron': 4, 'coal': 1}, views=[view()])
+                world.blocks[(1, 33, 0)] = 'furnace'
+                hostile = {'id': 17, 'name': 'creeper', 'dist': distance}
+                window_act = world.window_act
+
+                def report_hostile_after_input(target, ops, *, stop_on=None):
+                    result = window_act(target, ops, stop_on=stop_on)
+                    if ops[0].get('to') == 'input':
+                        world.st['nearest_hostile'] = hostile
+                    return result
+
+                ex, state = world.session()
+                skill = iron.SmeltIron(count=12)
+                skill._begin_trip(ex, state, state.st)
+                rows = [{**hostile, 'pos': mob_pos, 'type': 'hostile'}] if mob_pos is not None else []
+                with patch.object(world, 'window_act', side_effect=report_hostile_after_input), \
+                        patch.object(world, 'get_entities', return_value={'entities': rows}, create=True):
+                    flow = skill.start_smelt_lease(ex, state, count=4)
+                    if fuel_loaded:
+                        drive(flow, ex)
+                    else:
+                        with self.assertRaisesRegex(iron._TripRetreat, '近敌威胁'):
+                            drive(flow, ex)
+                puts = [call['ops'][0]['item'] for name, call in world.calls if name == 'window_act']
+                self.assertEqual(puts, ['raw_iron', 'coal'] if fuel_loaded else ['raw_iron'])
+                self.assertEqual(state.count('coal'), 0 if fuel_loaded else 1)
 
     def test_long_trip_guard_stops_on_hostile_recent_hurt_or_deadline(self):
         for cause, reason in (('hostile', '敌怪'), ('hurt', '受伤'), ('deadline', '时间边界')):

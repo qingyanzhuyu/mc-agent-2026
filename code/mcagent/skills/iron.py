@@ -36,7 +36,8 @@ from .furnace_lease import (
     view_iron_lease, window_open_timeout,
 )
 from .iron_trip import (
-    MIN_EXIT_USES, SHALLOW_TRIP_DEPTH, craft_trip_gear, dry_trip_status, refresh_worksite, trip_furnace, trip_picks,
+    MIN_EXIT_USES, SHALLOW_TRIP_DEPTH, check_trip_worksite, craft_trip_gear, dry_trip_status,
+    refresh_worksite, trip_furnace, trip_picks,
 )
 from .items import (
     AIR, NAV_FAIL_CODES, PASSABLE_COVER, PICKAXE_ORDER, PLACEABLE_BLOCKS, STONE_OR_BETTER_PICKS,
@@ -1459,11 +1460,12 @@ class SmeltIron(Skill):
         if ground is not None:
             return ground
         st = state.st
-        if local_iron is not None and dry_trip_status(st) and st.get("on_ground") is True:
+        if local_iron is not None and dry_trip_status(st, state=state, client=ex.client) and st.get("on_ground") is True:
             if (yield from self._try_local_trip_iron(ex, state, st, local_iron)):
                 return None  # Already holding input; use the normal smelting path, not a new shaft.
             st = state.st
-        if dry_trip_status(st) and st.get("on_ground") is True and not is_underground_in_mine(ex, state):
+        if (dry_trip_status(st, state=state, client=ex.client) and st.get("on_ground") is True
+                and not is_underground_in_mine(ex, state)):
             cell = yield from _retry_surface_start(ex, state, st, lambda _: True, set(), radius=_TRIP_CANOPY_RADIUS)
             _check_ore_context(ex, state, epoch, scope)
             if cell is not None and (ground := refresh_worksite(ex, state)) is not None:
@@ -1504,7 +1506,7 @@ class SmeltIron(Skill):
         state.refresh_inventory(ex.client)
         check_work()
         if self.has_iron_input(state):
-            if not dry_trip_status(state.st) or state.st.get("on_ground") is not True:
+            if not dry_trip_status(state.st, state=state, client=ex.client) or state.st.get("on_ground") is not True:
                 raise _TripRetreat("拾取露矿后未确认安全落脚，保留已采粗铁")
             card_hit("C-459", "没有干燥开井站位，采到原地可达的露铁后冶炼")
             return True
@@ -1610,11 +1612,11 @@ class SmeltIron(Skill):
                 or extra.get("cause") in {"hurt", "death", "server_changed"})
 
     def _trip_site(self, ex, state, status=None):
-        st = refresh_worksite(ex, state, status=status)
+        st, blocker = check_trip_worksite(ex, state, status=status)
         if self._trip_interrupted(ex, state):
             raise SmeltSafetyInterrupted("探铁工作站被安全层中断")
-        if st is None:
-            raise _TripRetreat("未确认干燥井下作业站位，暂挂探铁")
+        if blocker:
+            raise _TripRetreat(blocker)
         return st
 
     def _replace_trip_pick(self, ex, state, reserve, protected):
