@@ -967,12 +967,9 @@ class WorldResourceMemo:
         with self._lock:
             self._record_station_locked(k, cell, dim, scope=scope)
 
-    def remove_station(
-        self, kind: Optional[str], pos: Any, *, dimension: str = "overworld", exact: bool = False,
-    ) -> bool:
-        """注销工作站；exact 仅注销已确认移除的方块，不清理附近去重记录。"""
+    def remove_station(self, kind: Optional[str], pos: Any, *, dimension: str = "overworld") -> bool:
+        """从工作站台账销账（主动回收或现场核验已消失/被毁时调用）。"""
         dim, cell = _norm_dim(dimension), block_cell(pos)
-        radius = 0.0 if exact else 1.5
         k = bare(kind).strip().lower() if kind is not None else None
         if kind is not None and not k:
             return False
@@ -986,7 +983,7 @@ class WorldResourceMemo:
                 cells = self._stations.get((d, sk)) or []
                 kept: list[Cell] = []
                 for existing in cells:
-                    if math.dist(cell, existing) <= radius:
+                    if math.dist(cell, existing) <= 1.5:
                         removed = True
                         self._station_meta.pop((d, sk, existing), None)
                     else:
@@ -1009,7 +1006,7 @@ class WorldResourceMemo:
                         isinstance(fpos, (list, tuple))
                         and len(fpos) >= 3
                         and (k is None or self._station_kind_matches(k, family) or self._station_kind_matches(family, k))
-                        and math.dist(cell, (float(fpos[0]), float(fpos[1]), float(fpos[2]))) <= radius
+                        and math.dist(cell, (float(fpos[0]), float(fpos[1]), float(fpos[2]))) <= 1.5
                     ):
                         camp[field_k] = None
         return removed
