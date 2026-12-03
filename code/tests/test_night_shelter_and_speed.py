@@ -676,6 +676,71 @@ class NightShelterSkillTests(unittest.TestCase):
         self.assertNotIn("dig", ex.acts)
         self.assertIsNone(state.get_sealed_shelter())
 
+    @staticmethod
+    def _solid_relocation_world(floor, below, distance):
+        blocks = {
+            (x, y, z): floor if x < distance and y == 63 else name
+            for (x, y, z), name in _flat_terrain(radius=distance + 3).items()
+            if x >= -1 and abs(z) <= 2
+        }
+        for depth, name in enumerate(below, 2):
+            blocks[(0, 64 - depth, 0)] = name
+        blocks[(distance, 63, 0)] = "dirt"
+        return _ShelterGridWorld(blocks=blocks, items={"dirt": 4}, tod_seq=[18000])
+
+    def test_non_excavatable_floor_relocates_to_nearest_solid_ground_and_seals(self) -> None:
+        for floor, below, distance in (
+            ("ice", ("water", "water", "water"), 12),
+            ("birch_leaves", ("birch_leaves", "air", "air"), 8),
+            ("furnace", ("dirt", "dirt", "dirt"), 1),
+        ):
+            with self.subTest(floor=floor):
+                world = self._solid_relocation_world(floor, below, distance)
+                ex, state = world.session()
+
+                shelter = NightShelter(max_wait_s=5)
+                steps = self._drive_to_night_work(shelter, ex, state)
+
+                self.assertEqual((steps[0]["op"], steps[0]["pos"]), ("move_to", [distance + 0.5, 64.0, 0.5]))
+                first_dig = [distance, 63, 0]
+                self.assertEqual(next(s["pos"] for s in steps if s["op"] == "dig"), first_dig)
+                cap = state.get_sealed_shelter()["cap"]
+                self.assertEqual(cap[::2], [distance, 0])
+                self.assertIn(("place", {"item": "dirt", "pos": cap}), world.calls)
+                self.assertTrue(state.is_in_sealed_shelter())
+                self.assertEqual(shelter.verify_done(state), "")
+                self.assertEqual(world.blocks[(0, 63, 0)], floor)
+
+    def test_solid_relocation_skips_nearer_ground_by_a_hostile(self) -> None:
+        world = self._solid_relocation_world("furnace", ("dirt", "dirt", "dirt"), 2)
+        world.blocks.update({
+            (x, y, z): "furnace" if x > -3 and y == 63 else name
+            for (x, y, z), name in _flat_terrain(radius=6).items() if x < 0 and abs(z) <= 2
+        })
+        world.set_dawn(18000, ("zombie", 9.0))
+        ex, state = world.session()
+
+        steps = self._drive_to_night_work(NightShelter(max_wait_s=5), ex, state)
+
+        self.assertEqual((steps[0]["op"], steps[0]["pos"]), ("move_to", [-2.5, 64.0, 0.5]))
+        self.assertTrue(state.is_in_sealed_shelter())
+
+    def test_solid_relocation_leaves_a_destination_that_floods_undug(self) -> None:
+        world = self._solid_relocation_world("furnace", ("dirt", "dirt", "dirt"), 1)
+        ex, state = world.session()
+        move = world.move_to
+
+        def flood_on_arrival(*args, **kwargs):
+            result = move(*args, **kwargs)
+            world.blocks[(1, 62, 0)] = "water"
+            return result
+
+        with patch.object(world, "move_to", side_effect=flood_on_arrival), self.assertRaises(Replan):
+            drive(NightShelter(), ex, state)
+        self.assertEqual(world.st["pos"], [1.5, 64.0, 0.5])
+        self.assertEqual(ex.acts, ["move_to"])
+        self.assertIsNone(state.get_sealed_shelter())
+
     def test_first_dig_picks_up_cap_at_rim_and_returns_before_deepening(self):
         w = _FirstShelterDropWorld()
         ex, state = w.session()
