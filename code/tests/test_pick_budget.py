@@ -103,7 +103,7 @@ class PickBudgetTests(unittest.TestCase):
         planner = CampaignPlanner(strategy="legacy")
         planner.record_skill_outcome("craft_iron_gear", ok=True, completed_advs={"minecraft:story/iron_tools"})
         skill = planner.select(state, []).skill
-        self.assertEqual((skill.name, skill.args["item"]), ("craft_gear", "iron_pickaxe"))
+        self.assertEqual((skill.name, skill.args["item"]), ("craft_iron_gear", "iron_pickaxe"))
         drive(skill, ex, state)
         self.assertEqual(state.count("iron_pickaxe"), 1)
         self.assertEqual(state.count("iron_ingot"), 0)

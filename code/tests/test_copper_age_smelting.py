@@ -862,7 +862,8 @@ class CopperAgeSmeltingTests(unittest.TestCase):
         world = CopperFurnaceWorld({"furnace": 1, "raw_copper": 6, "coal": 1},
                                    blocks={(0, 63, 0): "stone", (0, 63, 1): "stone"})
         ex, state = world.session()
-        planner = CampaignPlanner(strategy="legacy")
+        # Exercise copper's worksite wake without a pending downstream mining goal.
+        planner = CampaignPlanner(strategy="legacy", ledger=(GOAL_MAP["iron_tools"],))
         planner.rules.completed_advancements.add("minecraft:story/iron_tools")
         choice = planner.select(state, [])
         self.assertEqual(choice.skill.name, COPPER_BATCH)

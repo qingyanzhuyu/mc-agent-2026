@@ -30,6 +30,7 @@ from .goals import (
     is_prereq_satisfied, normalize_goal_ids, survival_readiness_multiplier,
 )
 from .mine_cooldown import MINE_RETRY_WAKE
+from .pick_restore import iron_pick_restore_needed
 from .routine_explore import ROUTINE_EXPLORE_WAKE
 from .shelter_yield import record_shelter_yield
 from .strategy_async import (
@@ -504,7 +505,10 @@ class StrategyOrchestrator:
         spec = p.rules.ledger_map.get(self.current_objective.goal_id)
         if spec is None:
             return "no_tactical_skill", "no_skill", "missing_prereq"
-        if is_goal_achieved(spec, state, p.rules.completed_advancements):
+        restoring_pick = spec.id == "iron_tools" and iron_pick_restore_needed(
+            state, p.rules.active_goals, p.rules.completed_advancements, target_ids=normalize_goal_ids(p.target_goal),
+        )
+        if not restoring_pick and is_goal_achieved(spec, state, p.rules.completed_advancements):
             return "goal_achieved", "achieved", "none"
         if spec.id in p.rules.first_iron_exclusions(state):
             card_hit("C-372", f"首镐主轴可推进，切换已持有的支线目标 {spec.id}")

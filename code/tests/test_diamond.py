@@ -2324,7 +2324,7 @@ class DiamondGoalRecoveryTests(unittest.TestCase):
                 })
                 if goal == "prep_diamond_pickaxe":
                     planner.completed_advancements.add("minecraft:story/shiny_gear")
-                self.assert_dispatch(planner, state, "smelt_iron", count=6)
+                self.assert_dispatch(planner, state, "smelt_iron", count=3)
                 # The furnace finishes and the ingots have been collected.
                 del world.items["raw_iron"]
                 world.items["iron_ingot"] = 3

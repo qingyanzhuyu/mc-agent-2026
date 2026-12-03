@@ -44,6 +44,7 @@ from .diamond_push import (
     post_iron_core_active, post_iron_core_priority, side_target_confirmed_reachable,
 )
 from .objective_opportunities import immediate_opportunity_ready
+from .pick_restore import iron_pick_restore_needed, iron_pick_restore_spec
 from .starter_skills import (
     can_afford_gear,
     gear_prerequisite_ready,
@@ -60,6 +61,7 @@ GOAL_TIERS: tuple[str, ...] = ("T0_PREP", "T1", "T2", "T3", "T4_PREP", "T4")
 PICKAXE_PREP_GOAL = "prep_wooden_pickaxe"
 _IRON_BOOTS_INGOTS = dict(RECIPES["iron_boots"].ingredients)["iron_ingot"]
 _IRON_BOOTS_INPUT = f"iron_ingot>={_IRON_BOOTS_INGOTS}"
+_STONE_PICK_INPUT = "cobblestone|cobbled_deepslate>=3"
 
 # These dependencies may back off or relocate but must not be retired for the episode.
 CORE_MAINLINE_GOALS = frozenset({
@@ -132,6 +134,9 @@ class GoalSpec:
     def active_prereqs(self, state: State) -> tuple[str, ...]:
         if self.id == PICKAXE_PREP_GOAL and mine_pick_prep_item(state) is not None:
             return ()
+        if (self.id == "upgrade_tools" and check_item_expr(state, _STONE_PICK_INPUT)
+                and mine_pick_prep_item(state) is None):
+            return ()  # Existing stone stock can replace a lost pick without first crafting a wooden one.
         return self.prereq_goals
 
     def for_state(self, state: State) -> GoalSpec:
@@ -338,7 +343,7 @@ GOALS: tuple[GoalSpec, ...] = (
         must_hold_for_children=True,
         held_items=("@stone_plus_pickaxe>=1",),
         gather_fallbacks=(
-            ("cobblestone|cobbled_deepslate>=3", "mine_stone", (("count", 8),)),
+            (_STONE_PICK_INPUT, "mine_stone", (("count", 8),)),
             ("@gear_ready:stone_pickaxe>=1", "gather_wood", (("count", 2),)),
         ),
         budget_s=150.0,
@@ -2363,7 +2368,7 @@ def eval_item_expr(state: State, expr: str) -> tuple[bool, int, int, str]:
         cur = 1 if best_pickaxe(state) in STONE_OR_BETTER_PICKS else 0
         label = "石镐及以上"
     elif lhs == "@iron_plus_pickaxe":
-        cur = 1 if best_pickaxe(state) in IRON_OR_BETTER_PICKS else 0
+        cur = int(iron_pick_count(state) > 0)
         label = "铁镐及以上"
     elif lhs == "@diamond_plus_pickaxe":
         cur = 1 if best_pickaxe(state) in DIAMOND_OR_BETTER_PICKS else 0
@@ -3361,6 +3366,11 @@ def rank_actionable_goals(
     by_id = {g.id: g for g in active_goals}
     order_idx = {g.id: idx for idx, g in enumerate(active_goals)}
     target_ids = set(normalize_goal_ids(target_goal))
+    restore = None
+    if "iron_tools" in by_id and iron_pick_restore_needed(
+        state, active_goals, completed_advs, target_ids=target_ids, memo=resolved_memo,
+    ):
+        restore = iron_pick_restore_spec(by_id["iron_tools"], state)
     core_active = not target_ids and post_iron_core_active(state, completed_advs)
     diamond_ready = not target_ids and diamond_push_ready(state, _resolve_is_day(state, is_day))
     status = state.snapshot() if core_active or diamond_ready else None
@@ -3384,7 +3394,8 @@ def rank_actionable_goals(
     actionable_chains: list[tuple[GoalSpec, list[GoalSpec]]] = []
     node_dependents: dict[str, set[str]] = {}
     node_downstream_score: dict[str, int] = {}
-    for g in active_goals:
+    for spec in active_goals:
+        g = restore if restore is not None and spec.id == restore.id else spec
         if is_goal_achieved(g, state, completed_advs, memo=resolved_memo):
             continue
         if g.id not in target_ids and goal_defers_to_smelting(g, state, completed_advs):
@@ -3525,7 +3536,8 @@ def rank_actionable_goals(
                 root_id, state, status, resolved_memo,
             )
             diamond_priority = diamond_goal_priority(root_id, step_id) if diamond_ready else 0
-            return sleep_now, diamond_priority or (post_iron_core_priority(root_id) if core_active else 0), prio
+            return (step.root_goal is restore, sleep_now,
+                    diamond_priority or (post_iron_core_priority(root_id) if core_active else 0), prio)
 
         raw_candidates.sort(key=core_rank, reverse=True)
         if raw_candidates:
@@ -3537,7 +3549,7 @@ def rank_actionable_goals(
                 if any(not post_iron_core_priority(step.root_goal.id) for _, step in raw_candidates):
                     card_hit("C-387", "战术排序将铁后核心步骤排在支线之前")
     else:
-        raw_candidates.sort(key=lambda item: item[0], reverse=True)
+        raw_candidates.sort(key=lambda item: (item[1].root_goal is restore, item[0]), reverse=True)
 
     deduped: list[GoalPlanStep] = []
     seen_step_ids: set[str] = set()
@@ -3546,6 +3558,8 @@ def rank_actionable_goals(
             continue
         seen_step_ids.add(step.step_goal.id)
         deduped.append(step)
+    if deduped and deduped[0].root_goal is restore:
+        card_hit("C-688", f"已得铁镐进度但无可用镐，优先展开补镐步骤 {deduped[0].step_goal.id}")
     return deduped
 
 

@@ -127,6 +127,7 @@ from .mine_cooldown import MINE_RETRY_WAKE, MineRetry, earlier_mine_retry, in_mi
 from .night_prep import choose_food_prep, in_dusk_food_window
 from .objective_opportunities import chain_opportunity_reason
 from .opportunity import OBSERVATION_WAKES, OpportunityWait, choose_open_hunt_priority
+from .pick_restore import iron_pick_restore_needed
 from .reserve import ReservationBook, bind_reservation_book
 from .routine_explore import ROUTINE_EXPLORE_WAKE, RoutineExploreBudget
 from .shelter_yield import DayShelterYield, record_shelter_yield
@@ -2099,6 +2100,11 @@ class RulePlanner:
         inst, reason, remaining = self._diagnose_skill(name, args, state)
         if inst is None:
             return None, reason, remaining, goal.id
+        if name == "smelt_iron" and goal.id == "iron_tools" and not goal.done_advancements:
+            # Restoration is mainline work; the prerequisite chain already checks furnace readiness.
+            inst.allow_copper_handoff = False
+            card_hit("C-688", f"补铁镐只派发缺少的 {inst.args['count']} 块铁锭")
+            return inst, "为补造铁镐冶炼缺少的铁锭", None, goal.id
         if name == "smelt_iron" and not inst.args.get("collect_only") and not has_ready_iron_lease(state):
             prep = self.ledger_map.get("prep_furnace")
             can_prepare = (
@@ -2263,7 +2269,10 @@ class RulePlanner:
         self._last_expand_cooldown = self._last_expand_mine_retry = None
         target_ids = normalize_goal_ids(self.target_goal)
         if len(target_ids) == 1 and (goal := self.ledger_map.get(target_ids[0])) is not None:
-            if is_goal_achieved(goal, state, self.completed_advancements):
+            restoring_pick = goal.id == "iron_tools" and iron_pick_restore_needed(
+                state, (), self.completed_advancements, target_ids=target_ids,
+            )
+            if not restoring_pick and is_goal_achieved(goal, state, self.completed_advancements):
                 return None, f"目标 {goal.id} 已达成"
             if not goal_opportunity_available(goal, state, allow_diamond_prereqs=self._allow_diamond_prereqs):
                 return None, f"目标 {goal.id} 尚缺现场机会或物资"
@@ -2653,8 +2662,16 @@ class RulePlanner:
 
     def _choose_ready_score_craft(
         self, state: State, *, local_table: bool, night_mining: bool = False, diamond: Optional[Skill] = None,
+        restore_pick: bool = False,
     ) -> Optional[PlanDecision]:
         """优先用铁兑现护具和空桶；没有可用采矿镐时才优先补镐。"""
+        if restore_pick:
+            tactical = self.for_objective("iron_tools")
+            skill, reason = tactical.expand_objective_skill(state)
+            if skill is not None:
+                self._last_selected_goal_id = tactical._last_selected_goal_id
+                card_hit("C-688", f"生存检查后优先派发补镐步骤 {skill.name}")
+                return self._goal_decision(skill, reason)
         upgrade = next_core_gear_upgrade(state, self.completed_advancements) if local_table or night_mining else None
         pick_first = upgrade is not None and upgrade[0] == "craft_iron_gear" and (
             not iron_pick_count(state) or iron_pick_restock(state, self.completed_advancements)
@@ -2856,9 +2873,13 @@ class RulePlanner:
         )) is not None:
             return bed_work
         diamond = self._priority_diamond_work(state)
+        restore_pick = (
+            (pick_goal := self.ledger_map.get("iron_tools")) is not None and pick_goal in self.active_goals
+            and iron_pick_restore_needed(state, self.active_goals, self.completed_advancements, memo=memo)
+        )
 
         if (safe_12 and hp >= 12.0 and not state.in_safe_mode and not state.inventory_dirty
-                and (state.count("iron_ingot") >= 1 or state.count("diamond") >= 3)
+                and (restore_pick or state.count("iron_ingot") >= 1 or state.count("diamond") >= 3)
                 and not state.get_recent_hurt(max_age_s=2.0)
                 and not any(st.get(flag) for flag in ("in_water", "submerged", "in_lava", "on_fire"))):
             local_table = state.count("crafting_table") >= 1
@@ -2876,7 +2897,7 @@ class RulePlanner:
                 and (night_safe or safe_for_night_work(state, st, clear_dist=12.0))
             )
             if not defer_spare and (choice := self._choose_ready_score_craft(
-                state, local_table=local_table, diamond=diamond[0] if diamond else None,
+                state, local_table=local_table, diamond=diamond[0] if diamond else None, restore_pick=restore_pick,
             )) is not None:
                 return choice
 
@@ -4711,7 +4732,7 @@ class CampaignPlanner:
         if (pending := self.rules._wood_stock_pending) is not None and choice.skill is not pending[0]:
             self.rules._wood_stock_pending = None
         if isinstance(choice.skill, SmeltIron):
-            choice.skill.allow_copper_handoff = not self.rules.copper_target_goals()
+            choice.skill.allow_copper_handoff &= not self.rules.copper_target_goals()
             if choice.skill.allow_copper_handoff and state.count("raw_copper") and self.rules.first_iron_rush(state):
                 choice.skill.allow_copper_handoff = False
                 card_hit("C-372", "首镐前不接续铜炉")

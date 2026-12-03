@@ -401,6 +401,7 @@ def collect_objective_candidates(
     from ..loop.context import is_daytime
     from ..loop.diamond_push import diamond_goal_priority, diamond_push_ready, post_iron_core_active, post_iron_core_priority
     from ..loop.objective_opportunities import immediate_opportunity_ready
+    from ..loop.pick_restore import PICK_RESTORE_PRIORITY, iron_pick_restore_needed, iron_pick_restore_spec
 
     goals_mod, _ = _loop_modules()
     all_goals: tuple["GoalSpec", ...] = tuple(goals_mod.GOALS if ledger is None else ledger)
@@ -432,7 +433,11 @@ def collect_objective_candidates(
 
     eligible: list[ObjectiveCandidate] = []
     suspended: list[SuspendedGoalInfo] = []
+    restore_pick = iron_pick_restore_needed(state, active_pool, completed_advs, target_ids=focused, memo=memo)
     for g in active_pool:
+        restoring = restore_pick and g.id == "iron_tools"
+        if restoring:
+            g = iron_pick_restore_spec(g, state)
         if g.id in exclude_goals or goals_mod.is_goal_achieved(g, state, completed_advs, memo=memo):
             continue
         if not goals_mod.goal_opportunity_available(g, state, memo=memo, allow_diamond_prereqs=bool(focus_goals)):
@@ -470,18 +475,23 @@ def collect_objective_candidates(
         eligible.append(ObjectiveCandidate(
             g.id, g.title, g.score, round(rem_cost, 1), prereqs_met, missing,
             clamp_budget(g.budget_s), marginal_roi=roi, sleep_now=sleep_now,
-            progression_priority=diamond_goal_priority(g.id, chain[0].id) if diamond_ready else 0,
+            progression_priority=(PICK_RESTORE_PRIORITY if restoring else
+                                  diamond_goal_priority(g.id, chain[0].id) if diamond_ready else 0),
         ))
-    diamond_active = any(c.progression_priority for c in eligible)
+    diamond_active = diamond_ready and any(c.progression_priority for c in eligible)
     core_active = focus_ids is None and post_iron_core_active(state, completed_advs)
-    if diamond_active or core_active:
+    if diamond_active or core_active or restore_pick:
         def priority(candidate):
             return candidate.progression_priority or (post_iron_core_priority(candidate.goal_id) if core_active else 0)
 
-        core_priority = max(map(priority, eligible), default=0)
+        core_priority = max((priority(c) for c in eligible if c.progression_priority != PICK_RESTORE_PRIORITY),
+                            default=0)
         if core_priority:
             allowed = []
             for c in eligible:
+                if c.progression_priority == PICK_RESTORE_PRIORITY:
+                    allowed.append(c)
+                    continue
                 if hold := _defer_until_core_stage(c, state, status, memo, priority(c), core_priority, diamond_active):
                     if diamond_active and (c.goal_id == "obtain_armor" or not post_iron_core_priority(c.goal_id)):
                         card_hit("C-475", f"钻石阶段可推进，战略菜单暂缓 {c.goal_id}")
@@ -493,7 +503,9 @@ def collect_objective_candidates(
                     ))
                 else:
                     allowed.append(c)
-            eligible = sorted(allowed, key=lambda c: (c.sleep_now, priority(c)), reverse=True)
+            eligible = allowed
+        if core_priority or restore_pick:
+            eligible.sort(key=lambda c: (c.sleep_now, priority(c)), reverse=True)
     # Keep recorded wake conditions ahead of transient checks in compact prompts.
     suspended.sort(key=lambda item: not item.wake_on)
     return eligible, suspended
@@ -564,6 +576,7 @@ def resolve_objective(
     """校验候选字典并构造 `Objective`；不合法返回 `(None, 错误原文列表)`。"""
     from ..loop.context import is_daytime
     from ..loop.diamond_push import diamond_push_ready, post_iron_core_active
+    from ..loop.pick_restore import iron_pick_restore_needed, iron_pick_restore_spec
 
     if errs := _choice_shape_errors(obj):
         return None, errs
@@ -592,6 +605,11 @@ def resolve_objective(
             return None, [f"目标 {goal_id} 不在本轮聚焦目标 {focus_goals!r} 的依赖闭包内"]
     if goal.stage not in set(eff_stages) and not focus_goals:
         return None, [f"目标 {goal_id} 的 stage={goal.stage!r} 不在当前允许阶段 {list(eff_stages)} 内（min_verified={min_verified}）"]
+    if goal_id == "iron_tools" and iron_pick_restore_needed(
+        state, focus_closure if focus_goals else (g for g in all_goals if g.stage in eff_stages),
+        completed_advs, target_ids=goals_mod.normalize_goal_ids(focus_goals),
+    ):
+        goal = iron_pick_restore_spec(goal, state)
     if goals_mod.is_goal_achieved(goal, state, completed_advs):
         return None, [f"目标 {goal_id}（{goal.title}）在本局已达成，请换未达成的目标"]
     if not focus_goals:

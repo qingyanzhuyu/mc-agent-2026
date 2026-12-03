@@ -99,7 +99,7 @@ class DiamondPushTests(unittest.TestCase):
         planner.rules.completed_advancements.update({SMELTED, IRON_TOOLS})
         choice = planner.select(state, [])
         self.assertIsNotNone(choice.skill, choice.reason)
-        self.assertEqual((choice.skill.name, choice.skill.args["item"]), ("craft_gear", "iron_pickaxe"))
+        self.assertEqual((choice.skill.name, choice.skill.args["item"]), ("craft_iron_gear", "iron_pickaxe"))
 
     def test_diamond_armour_saves_for_the_next_piece_and_replaces_boots_after_death(self):
         advs = {"minecraft:story/shiny_gear"}
@@ -225,10 +225,10 @@ class DiamondPushTests(unittest.TestCase):
                 decision = planner.select(state, [])
                 self.assertEqual((decision.skill.name, decision.skill.args), ("craft_iron_gear", {"item": "bucket"}))
 
-    def test_lost_pick_allows_boots_or_pick_recovery_only_after_first_diamond(self):
+    def test_first_diamond_gate_keeps_pick_restoration_separate(self):
         state = state_with(("stone_pickaxe", 120), raw_iron=6, furnace=1, coal=2, stick=4)
         ledger = tuple(GOAL_MAP[gid] for gid in ("smelt_iron", "iron_tools", "mine_diamond", "shiny_gear"))
-        for diamonds, expected in ((0, None), (2, "smelt_iron"), (4, "craft_diamond_gear")):
+        for diamonds, expected in ((0, "smelt_iron"), (2, "smelt_iron"), (4, "craft_diamond_gear")):
             with self.subTest(diamonds=diamonds, expected=expected):
                 state.set_inventory({"items": [i for i in state.inventory["items"] if i["name"] != "diamond"]
                                      + [{"name": "diamond", "count": diamonds}]})
@@ -236,13 +236,16 @@ class DiamondPushTests(unittest.TestCase):
                 candidates, _ = collect_objective_candidates(state, ledger=ledger, completed_advs=completed)
                 ids = {c.goal_id for c in candidates}
                 self.assertNotIn("mine_diamond", ids)
-                self.assertEqual("shiny_gear" in ids, expected is not None)
+                self.assertEqual("iron_tools" in ids, diamonds < 4)
+                self.assertEqual("shiny_gear" in ids, diamonds > 0)
                 valid, _ = validate_objective({"goal_id": "shiny_gear"}, state, ledger=ledger, completed_advs=completed)
-                self.assertEqual(valid, expected is not None)
+                self.assertEqual(valid, diamonds > 0)
                 planner = CampaignPlanner(strategy="rule", ledger=ledger)
                 planner.rules.completed_advancements.update(completed)
                 skill, _ = planner.rules.for_objective("shiny_gear").expand_objective_skill(state)
                 self.assertEqual(skill.name if skill else None, expected)
+                if expected == "smelt_iron":
+                    self.assertEqual(skill.args["count"], 3)
 
     def test_lava_requires_a_local_dimension_source_and_first_pick_before_crafting_bucket(self):
         ledger = (GOAL_MAP["lava_bucket"],)
