@@ -634,9 +634,9 @@ class SmeltIronTests(unittest.TestCase):
 
         world.st["pos"] = [1.5, 63.0, 0.5]
         state.set_status(world.status())
-        self.assertEqual(SmeltIron.blocked(state), "")
+        self.assertIn("暂缓下矿寻铁", SmeltIron.blocked(state))
         memo_for(state).set_mine_shaft((0, 64, 0), lowest_y=63, lowest_pos=(1, 63, 0))
-        self.assertIn("低血量", SmeltIron.blocked(state))
+        self.assertIn("身处地下", SmeltIron.blocked(state))
 
     def test_iron_mining_blocks_nearby_hostile_or_recent_hurt(self):
         world = IronWorld()

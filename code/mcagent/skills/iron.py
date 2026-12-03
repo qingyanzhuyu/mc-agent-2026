@@ -81,7 +81,7 @@ from .recipes import craft_recipe
 from .registry import register
 from .sightline import (
     API_DIG_EYE_REACH, DIG_EYE_REACH, STATION_EYE_REACH, block_cell, block_center, can_reach_block,
-    eye_to_block_dist,
+    eye_pos, eye_to_block_dist,
 )
 from .survival_food import inventory_food_restore
 from .voxel_cache import Cell, has_batch_get_blocks, track_local_mutation, voxel_cache_for
@@ -1370,7 +1370,23 @@ def _smelt_close_hostile(status: dict, *, radius: float = 5.0) -> dict | None:
     return hostile if isinstance(dist, (int, float)) and 0 <= dist <= radius else None
 
 
-def _iron_work_block(state: State, status: dict, *, has_iron_input: bool = False) -> str:
+_LOW_HP_PROSPECT_BLOCK = "低血量无甲无盾(hp<=6.0)，暂缓下矿寻铁，先回血或做盾/甲"
+
+
+def _has_local_surface_iron(state: State, status: dict) -> bool:
+    if not _batch_footing(status):
+        return False
+    # The planner has no Executor. Cache evidence permits a fresh in-place scan, never a descent.
+    cells = voxel_cache_for(state).observed_positions(
+        IRON_ORES, dimension="overworld", origin=eye_pos(status), radius=MINING_REACH + 1, after=0.0,
+    )
+    return any(not under_feet(status["pos"], cell) and eye_to_block_dist(status, cell) <= MINING_REACH
+               for cell in cells)
+
+
+def _iron_work_block(
+    state: State, status: dict, *, has_iron_input: bool = False, surface_only: bool = False,
+) -> str:
     """Guard fragile players without treating mining and local smelting alike."""
     if (bare(status.get("dimension") or "overworld").strip().lower() or "overworld") != "overworld":
         return ""
@@ -1386,15 +1402,18 @@ def _iron_work_block(state: State, status: dict, *, has_iron_input: bool = False
         return "低血量无甲无盾且过去 4 秒内受伤，暂缓采铁冶炼"
     pos = status.get("pos")
     valid_pos = (isinstance(pos, (list, tuple)) and len(pos) == 3
-                 and all(isinstance(v, (int, float)) and math.isfinite(v) for v in pos))
+                 and all(isinstance(v, (int, float)) and not isinstance(v, bool)
+                         and math.isfinite(v) for v in pos))
     in_cave_y = valid_pos and pos[1] < _SURFACE_Y
     if has_iron_input:
         if hp <= 6.0 and in_cave_y and not state.count("raw_iron_block") and state.count("raw_iron") < 3:
             card_hit("C-420", "暗洞残血时允许熔炼手头不足三块的粗铁")
         return ""
-    if (hp <= 6.0 and not state.is_in_sealed_shelter()
-            and (in_cave_y or (valid_pos and is_in_known_mine(state, pos)))):
-        return f"低血量无甲无盾且身处地下(hp={hp:.1f}<=6.0, Y={pos[1]:.0f})，暂缓寻矿，先脱险回血"
+    if hp <= 6.0 and valid_pos and not state.is_in_sealed_shelter():
+        if in_cave_y or is_in_known_mine(state, pos):
+            return f"低血量无甲无盾且身处地下(hp={hp:.1f}<=6.0, Y={pos[1]:.0f})，暂缓寻矿，先脱险回血"
+        if not surface_only:
+            return _LOW_HP_PROSPECT_BLOCK
     card_hit("C-420", "不再仅因低血量无甲无盾阻塞采铁")
     return ""
 
@@ -1566,23 +1585,34 @@ class SmeltIron(Skill):
 
     @classmethod
     def blocked(cls, state: "State") -> str:
+        return cls._start_check(state)[0]
+
+    @classmethod
+    def _start_check(cls, state: State) -> tuple[str, bool]:
+        """Return the dispatch blocker and whether collection must stay in place."""
         waiting_for_pick = cls.waiting_for_pick_replacement(state)
         if has_ready_iron_lease(state):
-            return ""
+            return "", False
         has_iron_input = cls.has_iron_input(state)
         if has_active_iron_lease(state):
-            return "铁锭异步熔炉租约尚未就绪或暂缓回收"
+            return "铁锭异步熔炉租约尚未就绪或暂缓回收", False
         if not has_iron_input and waiting_for_pick:
-            return "等待补齐石镐或更好的镐"
+            return "等待补齐石镐或更好的镐", False
         if not has_iron_input and best_pickaxe(state) not in STONE_OR_BETTER_PICKS:
-            return "背包无粗铁且缺石镐或更好的镐（木镐、金镐不能采铁）"
+            return "背包无粗铁且缺石镐或更好的镐（木镐、金镐不能采铁）", False
         if not any(state.count(n) for n, _ in _fuels_for(state)) and best_pickaxe(state) not in STONE_OR_BETTER_PICKS:
             if not (has_iron_input and state.st.get("pos") and any(
                 lease.consumer == COPPER_BATCH and eye_to_block_dist(state.st, lease.pos) <= STATION_EYE_REACH
                 for lease in lease_book_for(state).active_leases(dimension=state.world_scope()[0])
             )):
-                return "背包缺煤、木板或原木燃料，且无可采煤的镐"
-        return _iron_work_block(state, state.st, has_iron_input=has_iron_input)
+                return "背包缺煤、木板或原木燃料，且无可采煤的镐", False
+        st = state.st
+        reason = _iron_work_block(state, st, has_iron_input=has_iron_input)
+        if reason == _LOW_HP_PROSPECT_BLOCK:
+            if _has_local_surface_iron(state, st):
+                return "", True
+            card_hit("C-742", "地表残血无甲无盾且无粗铁或近场露铁，拦在开井前")
+        return reason, False
 
     def can_start(self, state: "State") -> bool:
         if self.args["collect_only"]:
@@ -1623,12 +1653,14 @@ class SmeltIron(Skill):
             wake_on="cooldown", retry_after_s=SURFACE_START_TTL_S,
         )
 
-    def _try_local_trip_iron(self, ex, state, st, excluded):
+    def _try_local_trip_iron(self, ex, state, st, excluded, *, surface_only=False):
         scope, epoch = state.world_scope(), ex._preempt_epoch
 
         def check_work():
             _check_ore_context(ex, state, epoch, scope)
-            if reason := _iron_work_block(state, state.st, has_iron_input=self.has_iron_input(state)):
+            if reason := _iron_work_block(
+                state, state.st, has_iron_input=self.has_iron_input(state), surface_only=surface_only,
+            ):
                 raise _TripRetreat(reason)
 
         check_work()
@@ -1654,7 +1686,10 @@ class SmeltIron(Skill):
         if self.has_iron_input(state):
             if not dry_trip_status(state.st, state=state, client=ex.client) or state.st.get("on_ground") is not True:
                 raise _TripRetreat("拾取露矿后未确认安全落脚，保留已采粗铁")
-            card_hit("C-459", "没有干燥开井站位，采到原地可达的露铁后冶炼")
+            if surface_only:
+                card_hit("C-742", "地表残血仅采到原地可达的露铁，不开井")
+            else:
+                card_hit("C-459", "没有干燥开井站位，采到原地可达的露铁后冶炼")
             return True
         return False
 
@@ -1777,6 +1812,8 @@ class SmeltIron(Skill):
         if time.monotonic() >= self._trip_deadline:
             return "达到采掘时间边界，优先结清熔炉"
         if reason := _iron_work_block(state, state.st, has_iron_input=self.has_iron_input(state)):
+            if reason == _LOW_HP_PROSPECT_BLOCK:
+                card_hit("C-742", "长趟在地表达到残血线，停止下探")
             return reason
         if state.hp <= 10:
             card_hit("C-459", "长趟按 C-420 风险条件放行原先被血量拦住的采掘")
@@ -4419,7 +4456,7 @@ class SmeltIron(Skill):
                         ex, state, pos, kind, dimension=dim, view=view, burn_fuel=burn_fuel,
                     )
                 return
-        reason = self.blocked(state)
+        reason, surface_only = self._start_check(state)
         if reason:
             if state.count("iron_ingot") > start_ingots:
                 return
@@ -4431,10 +4468,16 @@ class SmeltIron(Skill):
                 missing_predicate="iron_pickup_space", searched_volume="已同步背包",
                 wake_on="inventory_changed",
             )
+        if surface_only:
+            st = state.refresh_status(ex.client, max_age_s=0)
+            if not _batch_footing(st) or not (yield from self._try_local_trip_iron(
+                ex, state, st, _session_excluded_for(ex.client, state), surface_only=True,
+            )):
+                raise Replan(_LOW_HP_PROSPECT_BLOCK)
         local_only = self.has_iron_input(state) and (
             self.prospecting_cooling() or best_pickaxe(state) not in STONE_OR_BETTER_PICKS
         )
-        if (self._long_trip and not local_only and not state.is_in_sealed_shelter()
+        if (self._long_trip and not surface_only and not local_only and not state.is_in_sealed_shelter()
                 and state.world_scope()[0] == "overworld"):
             if (yield from self._run_long_trip(ex, state)):
                 return

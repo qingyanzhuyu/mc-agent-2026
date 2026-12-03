@@ -232,7 +232,7 @@ class LongIronTripTests(unittest.TestCase):
         self.assertEqual(ex.acts, [])
         self.assertEqual(world.items, items)
 
-    def test_fragile_surface_trip_opens_a_stair_and_smelts_its_iron(self):
+    def test_fragile_surface_trip_can_open_a_stair_after_recovering_above_six_hp(self):
         world = TripWorld(y=64, items={'stone_pickaxe': 1, 'coal': 1, 'furnace': 1},
                           views=[view(), view(output=1), view()])
         roof, ore = (1, 65, 0), (1, 63, 0)
@@ -240,6 +240,9 @@ class LongIronTripTests(unittest.TestCase):
                         (1, 64, 0): 'stone', roof: 'stone', (-1, 64, 0): 'furnace'}
         world.st.update(health=4.3, food=5)
         ex, state = world.session()
+        self.assertIn('暂缓下矿寻铁', iron.SmeltIron.blocked(state))
+        world.st['health'] = 7.0
+        state.set_status(world.status())
         find_blocks = world.find_blocks
 
         def exposed_only(*args, **kwargs):
