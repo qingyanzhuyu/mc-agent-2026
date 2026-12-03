@@ -94,6 +94,7 @@ class IdleOre(Skill):
 class IdleSeeds(Skill):
     name = "idle_seeds"
     goal = "idle:seeds"
+    cooldown_s = 60.0
 
     def run(self, ex, state):
         st = state.refresh_status(ex.client, max_age_s=0)

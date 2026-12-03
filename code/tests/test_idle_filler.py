@@ -9,10 +9,11 @@ from mcagent.client import Client, Config, RequestDeadlineExceeded, request_dead
 from mcagent.loop import CampaignPlanner, LoopConfig, MainLoop
 from mcagent.loop.policy import PlanDecision
 from mcagent.loop.starter_skills import GatherWood, reset_world_memo
-from mcagent.runtime import EnvBlocked
+from mcagent.runtime import EnvBlocked, Replan
 from mcagent.skills import Skill, rec
 from mcagent.skills.base import _COOLDOWN
 from mcagent.skills.furnace_lease import lease_book_for
+from mcagent.skills.idle_work import IdleSeeds
 from mcagent.skills.surface_return import remember_underground
 from mcagent.skills.testing import drive
 from tests.test_cooldown_state_machine import _FakeClock
@@ -170,14 +171,17 @@ class IdleFillerTests(unittest.TestCase):
         self.assertEqual(loop.failure_escalations, ["local_retry"])
         self.assertEqual((result.skills_completed, result.skills_replan, state.count("oak_log")), (1, 0, 4))
 
-    def test_no_grass_cools_seed_filler_only_in_attempted_chunk(self):
+    def test_no_grass_cools_idle_seeds_then_keeps_attempted_chunk_paused(self):
         world = RichGridWorld(pos=(-0.5, 64, 0.5), blocks={(-1, 63, 0): "dirt"}, items={"oak_log": 8})
         world.st.update(is_day=True, time_of_day=4000)
         ex, state = world.session()
         loop = self._loop(world, ex, state)
+        self.enterContext(patch.dict(_COOLDOWN, clear=True))
+        self.enterContext(patch("mcagent.skills.base.time.time", side_effect=self.clock))
 
         def idle(*_):
-            self.clock.advance(1)
+            if self.clock() == 0:
+                self.clock.advance(1)
             return PlanDecision(None, "idle", "无可派发工作")
 
         with (patch.object(self.planner, "select", side_effect=idle),
@@ -191,20 +195,48 @@ class IdleFillerTests(unittest.TestCase):
         self.assertIsNone(self.planner._choose_idle_filler(state, self.idle))
         origin = list(state.pos)
         state.set_status({**world.status(), "pos": [0.5, 64, 0.5]})
+        self.clock.advance(59)
+        self.assertTrue(IdleSeeds().is_cooling(state))
+        self.assertIsNone(self.planner._choose_idle_filler(state, self.idle))
+        self.clock.advance(1)
         self.assertEqual(self.planner._choose_idle_filler(state, self.idle).skill.name, "idle_seeds")
         state.set_status({**world.status(), "pos": origin})
         self.assertIsNone(self.planner._choose_idle_filler(state, self.idle))
-        self.clock.advance(90)
+        self.clock.advance(30)
         self.assertEqual(self.planner._choose_idle_filler(state, self.idle).skill.name, "idle_seeds")
+
+    def test_idle_seed_dispatch_stops_at_one_seed_or_completed_without_hoe(self):
+        for completed, hoe, seeds, expected in (
+            (False, False, 0, "idle_seeds"),
+            (False, True, 1, None),
+            (True, False, 0, None),
+            (True, True, 0, "idle_seeds"),
+            (True, True, 1, None),
+        ):
+            with self.subTest(completed=completed, hoe=hoe, seeds=seeds):
+                items = {"oak_log": 8}
+                if hoe:
+                    items["stone_hoe"] = 1
+                if seeds:
+                    items["wheat_seeds"] = seeds
+                world = RichGridWorld(items=items)
+                world.st.update(is_day=True, time_of_day=4000)
+                _, state = world.session()
+                self.planner.rules.completed_advancements = (
+                    {"minecraft:husbandry/plant_seed"} if completed else set()
+                )
+                decision = self.planner._choose_idle_filler(state, self.idle)
+                self.assertEqual(decision.skill.name if decision else None, expected)
 
     def _run_one_gap(self, skill):
         world = RichGridWorld()
         world.st.update(is_day=True, time_of_day=4000)
         ex, state = world.session()
         loop = self._loop(world, ex, state)
+        start = self.clock()
 
         def idle(*_):
-            if self.clock() == 0:
+            if self.clock() == start:
                 self.clock.advance(1)
             return PlanDecision(None, "idle", "无可派发工作")
 
@@ -223,14 +255,33 @@ class IdleFillerTests(unittest.TestCase):
         self.assertFalse(loop.recent_failures)
         return result
 
-    def test_filler_miss_does_not_pollute_objective_backoff(self):
-        class Miss(Skill):
-            def step(self, *_):
-                raise EnvBlocked("补给未找到", missing_predicate="food", searched_volume="当前站位",
-                                 wake_on="cooldown", retry_after_s=10)
+    def test_filler_failure_respects_cooldown_without_polluting_objective_backoff(self):
+        def blocked(retry_after_s):
+            return EnvBlocked("补给未找到", missing_predicate="food", searched_volume="当前站位",
+                              wake_on="cooldown", retry_after_s=retry_after_s)
 
-        self._run_one_gap(Miss())
-        self.assertEqual(self.clock.sleeps, [])
+        class Miss(Skill):
+            goal = "test:idle_filler_miss"
+
+            def step(self, *_):
+                raise error
+
+        for error, skill_cooldown, expected in (
+            (Replan("补给未找到"), 30.0, 60.0),
+            (blocked(75.0), 30.0, 75.0),
+            (blocked(10.0), 90.0, 90.0),
+        ):
+            with (self.subTest(error=error, skill_cooldown=skill_cooldown),
+                  patch.dict(_COOLDOWN, clear=True),
+                  patch("mcagent.skills.base.time.time", side_effect=self.clock)):
+                miss = Miss()
+                miss.cooldown_s = skill_cooldown
+                self.assertEqual(self._run_one_gap(miss).skills_replan, 1)
+                self.assertEqual(self.clock.sleeps, [])
+                self.clock.advance(expected - 1)
+                self.assertTrue(miss.is_cooling())
+                self.clock.advance(1)
+                self.assertFalse(miss.is_cooling())
 
     def test_budget_stops_before_the_next_action(self):
         calls = []

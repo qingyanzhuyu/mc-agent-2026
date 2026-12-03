@@ -2596,8 +2596,6 @@ class MainLoop:
                         scope = active_skill.attempted_scope
                         streak = 0
                         if decision.filler:
-                            if not needs_session_recovery and not safety_preempted and code != "interrupted":
-                                record_idle_filler_miss(self.state, filler_site, self._clock())
                             skills_replan += 1
                         elif environment is not None:
                             self._path_failures.pop(scope, None)
@@ -2616,6 +2614,13 @@ class MainLoop:
                         safety_preempted |= canopy_context[1] != getattr(self.executor, "_preempt_epoch", None)
                         brake_outcome = "safety_preempted" if safety_preempted else outcome
                         if decision.filler:
+                            if not needs_session_recovery and not safety_preempted and code != "interrupted":
+                                record_idle_filler_miss(self.state, filler_site, self._clock())
+                                if isinstance(e, Replan):
+                                    cooldown_s = max(60.0, active_skill.cooldown_s,
+                                                     getattr(environment, "retry_after_s", 0.0) or 0.0)
+                                    active_skill.mark_failed(cooldown_s=cooldown_s)
+                                    card_hit("C-836", f"{failed_name} 失败，仅写入技能冷却 {cooldown_s:g} 秒")
                             retry_delay = 0.0
                         elif route_deferred or sleep_pause is not None:
                             self._fast_fail_streak = None

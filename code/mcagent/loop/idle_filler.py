@@ -163,10 +163,14 @@ def choose_idle_work(rules, state, *, night_hold):
             hunt.idle_hunt_radius = _NEAR_PREY
             card_hit("C-795", "无可派技能时地表补木补粮：附近畜群")
             return hunt
-    if (can_add and "plant_seed" in rules.registry and state.count("wheat_seeds") < 3
-            and wheat_seed_search_ready(state)
-            and (_held_hoe(state) or not state.count("wheat_seeds"))
-            and (skill := _internal(rules, state, IdleSeeds())) is not None):
-        card_hit("C-795", "无可派技能时白天地表采种子")
-        return skill
+    if can_add and "plant_seed" in rules.registry:
+        seeds = state.count("wheat_seeds")
+        if seeds:
+            if seeds < 3 and _held_hoe(state):
+                card_hit("C-836", "已有一粒小麦种子，不再凑三粒")
+        elif "minecraft:husbandry/plant_seed" in rules.completed_advancements and not _held_hoe(state):
+            card_hit("C-836", "播种进度已完成且无锄，跳过填充采种")
+        elif wheat_seed_search_ready(state) and (skill := _internal(rules, state, IdleSeeds())) is not None:
+            card_hit("C-795", "无可派技能时白天地表采种子")
+            return skill
     return rules._try_make("drop_junk", {}, state)
