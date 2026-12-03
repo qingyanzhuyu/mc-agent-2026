@@ -1771,6 +1771,31 @@ def _is_copper_furnace(view: dict, lease: FurnaceLease | None) -> bool:
     return bool(window_amount(view, "input", "raw_copper") or window_amount(view, "output", "copper_ingot"))
 
 
+class _IronProspectChunkBlocked(EnvBlocked):
+    def __init__(self, chunk: tuple[int, int], *, flooded: bool):
+        self.chunk = chunk
+        if flooded:
+            super().__init__(
+                f"当前区块 {chunk} 已探明存在水矿洞，直接绕开前往其他区域",
+                missing_predicate="dry_iron_shaft", searched_volume=f"已跳过积水区块 {chunk}",
+                wake_on="chunk_moved",
+            )
+        else:
+            super().__init__(
+                f"当前区块 {chunk} 的探矿阶梯已耗尽，直接外迁换区探索",
+                missing_predicate="exposed_iron", searched_volume=f"已跳过耗尽矿口区块 {chunk}",
+                wake_on="chunk_moved",
+            )
+
+    @classmethod
+    def for_chunk(cls, chunk, flooded_chunks, exhausted_shafts):
+        if chunk in flooded_chunks:
+            return cls(chunk, flooded=True)
+        if chunk in exhausted_shafts:
+            return cls(chunk, flooded=False)
+        return None
+
+
 class _TripRetreat(EnvBlocked):
     def __init__(self, message: str):
         super().__init__(message, missing_predicate="iron_trip_worksite",
@@ -2016,6 +2041,7 @@ class SmeltIron(Skill):
         st = state.st
         if local_iron is not None and dry_trip_status(st, state=state, client=ex.client) and st.get("on_ground") is True:
             if (yield from self._try_local_trip_iron(ex, state, st, local_iron, target=target)):
+                card_hit("C-459", "没有干燥开井站位，改用已有或原地采到的粗铁")
                 return None  # Already holding input; use the normal smelting path, not a new shaft.
             st = state.st
         if (dry_trip_status(st, state=state, client=ex.client) and st.get("on_ground") is True
@@ -2043,7 +2069,6 @@ class SmeltIron(Skill):
 
         check_work()
         if self.has_iron_input(state):
-            card_hit("C-459", "没有干燥开井站位，直接冶炼已有粗铁")
             return True
         candidates = self._ore_candidates(ex, state, excluded=excluded, in_reach_only=True, status=st)
         if not candidates:
@@ -2068,8 +2093,6 @@ class SmeltIron(Skill):
                 raise _TripRetreat("拾取露矿后未确认安全落脚，保留已采粗铁")
             if surface_only:
                 card_hit("C-742", "地表残血仅采到原地可达的露铁，不开井")
-            else:
-                card_hit("C-459", "没有干燥开井站位，采到原地可达的露铁后冶炼")
             return True
         return False
 
@@ -2645,6 +2668,7 @@ class SmeltIron(Skill):
             or isinstance(error, MineStepUnsafe) and error.stage == "cut"
         )
         keep_working = local_shaft_failure and bool(recorded_workings(state, state.pos))
+        surfaced = False
         if (error is not None and not isinstance(error, (_IronBranchIncomplete, _IronRibsEmpty))
                 and not keep_working
                 and (self._trip_underground or len(self._trip_walked) > 1)
@@ -2655,13 +2679,42 @@ class SmeltIron(Skill):
                 raise SmeltSafetyInterrupted("触线时自家矿道已入夜，交回就地封口而非返表")
             card_hit("C-237", "触线保存炉内进度后沿现有矿道返程")
             try:
-                if not (yield from return_to_surface_from_mine(ex, state, target_y=self._trip_exit_y)):
+                surfaced = yield from return_to_surface_from_mine(ex, state, target_y=self._trip_exit_y)
+                if not surfaced:
                     yield rec("iron_trip_exit_deferred", reason="未确认返表")
             except (Replan, ApiError) as err:
                 if self._trip_interrupted(ex, state, err):
                     raise
                 yield rec("iron_trip_exit_deferred", reason=str(err))
         if not self._trip_smelted and self._trip_lease is None:
+            if surfaced and isinstance(error, _IronProspectChunkBlocked):
+                st = state.refresh_status(ex.client, max_age_s=0)
+                if self._trip_interrupted(ex, state):
+                    raise SmeltSafetyInterrupted("返表后安全上下文已变化，停止探铁") from error
+                if st.get("pos") is not None and st.get("ready") is not False:
+                    x, _, z = block_cell(st["pos"])
+                    chunk = (x // 16, z // 16)
+                    if chunk != error.chunk:
+                        dim = self._trip_scope[0]
+                        landing_block = _IronProspectChunkBlocked.for_chunk(
+                            chunk, _flooded_chunks_for(ex.client, dim), _exhausted_shafts_for(ex.client, dim),
+                        )
+                        if landing_block is not None:
+                            card_hit("C-845", "跨区返表后按实际落地区块保留区域挂起")
+                            raise landing_block from error
+                        if (iron_reentry_stance_safe(st) and time.monotonic() < self._trip_deadline
+                                and (yield from self._try_local_trip_iron(
+                                    ex, state, st, excluded, target=self._trip_target,
+                                ))):
+                            card_hit("C-845", "跨区返表后用地表粗铁继续冶炼，不重开矿井")
+                            return False  # Hand off to normal smelting; do not start a new descent.
+                        card_hit("C-845", "跨区返表后在新落地区块按时间挂起探铁")
+                        raise EnvBlocked(
+                            f"返表至区块 {chunk}，未取得可冶炼粗铁，暂挂探铁",
+                            missing_predicate="exposed_iron",
+                            searched_volume=f"返表落地区块 {chunk}；原阻塞区块 {error.chunk}",
+                            wake_on="cooldown", retry_after_s=30.0,
+                        ) from error
             raise error or _TripRetreat("长趟采铁未取得铁锭或在途租约")
         return True
 
@@ -3701,20 +3754,8 @@ class SmeltIron(Skill):
             raise _iron_route_blocked(start, cooled_high_entry, "当前仍在暂避的原井阶梯，先退出")
 
         def _check_blocked_chunk(chunk: tuple[int, int]) -> None:
-            if chunk in flooded_chunks:
-                raise EnvBlocked(
-                    f"当前区块 {chunk} 已探明存在水矿洞，直接绕开前往其他区域",
-                    missing_predicate="dry_iron_shaft",
-                    searched_volume=f"已跳过积水区块 {chunk}",
-                    wake_on="chunk_moved",
-                )
-            if chunk in exhausted_shafts:
-                raise EnvBlocked(
-                    f"当前区块 {chunk} 的探矿阶梯已耗尽，直接外迁换区探索",
-                    missing_predicate="exposed_iron",
-                    searched_volume=f"已跳过耗尽矿口区块 {chunk}",
-                    wake_on="chunk_moved",
-                )
+            if blocked := _IronProspectChunkBlocked.for_chunk(chunk, flooded_chunks, exhausted_shafts):
+                raise blocked
 
         if resume_target is None:
             _check_blocked_chunk(start_chunk)
