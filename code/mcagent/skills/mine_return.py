@@ -782,7 +782,7 @@ class MineTrailResume(NamedTuple):
 
 
 class IronMineRouteMiss(Replan):
-    """An exact shaft failed after moving; do not start digging from that landing."""
+    """An exact shaft failed after moving; the caller must check where it landed."""
 
 
 def checkpoint_iron_route(shaft: Mapping[str, Any]) -> list[Cell]:
@@ -824,23 +824,34 @@ def iron_reentry_stance_safe(st: dict) -> bool:
             and (not hostile or (isinstance(dist, (int, float)) and math.isfinite(dist) and dist > 8)))
 
 
-def _dry_reentry_cells(ex: Executor, entry: Cell, steps: Sequence[Cell]) -> bool:
+def _reentry_cells_dry(ex: Executor, entry: Cell, steps: Sequence[Cell]) -> bool | None:
+    """Distinguish an observed obstruction from missing block observations."""
     clearance = (0, 1, 2) if steps and steps[0][1] < entry[1] else (0, 1)
     columns = [(entry, (0, 1)), *((cell, clearance) for cell in steps)]
     cells = [(x, y + dy, z) for (x, y, z), offsets in columns for dy in (-1, *offsets)]
     blocks = mining_blocks(ex, cells, force=True)
-    if any(not _dry_block(blocks.get(c, {})) for c in cells):
-        return False
+    complete = True
     for (x, y, z), offsets in columns:
-        if bare(blocks[(x, y - 1, z)].get("name")) not in SOLID_SUPPORT:
-            return False
-        for dy in offsets:
-            body = blocks[(x, y + dy, z)]
-            if ((x, y, z) == entry and bare(body.get("name")) != "void_air" and is_clear_space(body)):
+        for dy in (-1, *offsets):
+            block = blocks.get((x, y + dy, z), {})
+            name = bare(block.get("name"))
+            if name in ("", "occluded"):
+                complete = False
                 continue
-            if bare(body.get("name")) not in _IRON_REENTRY_AIR:
+            if matches_fluid(block):
                 return False
-    return True
+            if dy == -1:
+                if name not in SOLID_SUPPORT:
+                    return False
+            elif name not in _IRON_REENTRY_AIR and not (
+                (x, y, z) == entry and name != "void_air" and is_clear_space(block)
+            ):
+                return False
+    return True if complete else None
+
+
+def _dry_reentry_cells(ex: Executor, entry: Cell, steps: Sequence[Cell]) -> bool:
+    return _reentry_cells_dry(ex, entry, steps) is True
 
 
 def resume_iron_mine_trail(
@@ -906,6 +917,9 @@ def resume_iron_mine_trail(
             ):
                 card_hit("C-500", "候选旧井井底区块已耗尽，且无可直接采到的铁矿，跳过下井")
                 continue
+        elif shaft is None and shaft_entry_cooling(state, entry, dimension=dim):
+            card_hit("C-874", "露铁轨迹跳过仍在冷却的井口")
+            continue
         if ore is None:
             trail = candidate
             break
@@ -945,6 +959,8 @@ def _follow_iron_mine_trail(
     flooded_chunks: Collection[tuple[int, int]], scope: tuple[str, int, int], epoch: int, *,
     recovered_route: Sequence[Cell] = (),
 ) -> Generator[dict, None, MineTrailResume | None]:
+    from .mine_shaft import cool_shaft_entry
+
     cur: Point3 = tuple(status["pos"])
     cur_cell = block_cell(cur)
     dim = scope[0]
@@ -973,8 +989,6 @@ def _follow_iron_mine_trail(
         if not iron_reentry_stance_safe(after):
             trail.resume_after = monotonic() + _TRAIL_ENTRY_COOLDOWN_S
             if shaft is not None:
-                from .mine_shaft import cool_shaft_entry
-
                 cool_shaft_entry(state, route[0], dimension=dim)
             card_hit("C-847", "旧铁矿阶梯落脚不安全，冷却轨迹并暂避已知井口")
             raise Replan("沿旧铁矿阶梯下井未确认安全落脚")
@@ -982,13 +996,17 @@ def _follow_iron_mine_trail(
 
     def route_miss(after: dict, pos: Cell) -> None:
         trail.resume_after = monotonic() + _TRAIL_ENTRY_COOLDOWN_S
-        # Only fall through to normal shaft selection from the original cell.
+        # Report displacement so the caller can keep underground failures from reopening a shaft.
         if block_cell(after["pos"]) == cur_cell:
             return None
         error = IronMineRouteMiss if shaft is not None else Replan
         raise error(f"旧铁矿阶梯到 {pos} 受阻，停止下降并重新规划")
 
     route = recovered_route or list(map(block_cell, trail.waypoints))
+
+    def cool_blocked_entry() -> None:
+        cool_shaft_entry(state, route[0], dimension=dim)
+        card_hit("C-874", "首段铁矿阶梯受阻，在地表冷却井口并取消复走")
 
     def check_recovered_exit(index: int) -> bool:
         if recovered_route:
@@ -1050,8 +1068,10 @@ def _follow_iron_mine_trail(
 
     for i, end in _iron_stair_runs(route, i, len(route) - 1):
         steps = route[i + 1:end + 1]
-        dry = _dry_reentry_cells(ex, route[i], steps)
+        dry = _reentry_cells_dry(ex, route[i], steps)
         check_context()
+        if i == 0 and dry is False:
+            return cool_blocked_entry()
         if not dry:
             return route_miss(status, route[end])
         if i == 0 and approach_entry:
@@ -1062,7 +1082,7 @@ def _follow_iron_mine_trail(
             dry = _dry_reentry_cells(ex, route[0], steps)
             check_context()
             if not dry:
-                return route_miss(status, route[0])
+                return cool_blocked_entry()
         trail.return_end = i
         wp = trail.waypoints[end]
         try:

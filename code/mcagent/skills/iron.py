@@ -3540,6 +3540,14 @@ class SmeltIron(Skill):
                 )
             except IronMineRouteMiss as err:
                 displaced = err
+            if resumed is None:
+                # Reentry can decline after a checked move to the old mouth.
+                st0 = state.st
+                cur = block_cell(st0.get("pos") or state.pos)
+                if primary_route is None and shaft_entry_cooling(state, cur, dimension=dim):
+                    avoid_entry = cur
+                    existing_shaft = None
+                    card_hit("C-874", "露铁轨迹在冷却井口停步，就地另选开挖点")
         if primary_route is not None and resumed is None:
             _check_ore_context(ex, state, prospect_epoch, trail_scope)
             if not iron_reentry_stance_safe(st0) or state.is_in_sealed_shelter():
@@ -3549,7 +3557,9 @@ class SmeltIron(Skill):
             cool_shaft_entry(state, bypassed_entry, dimension=dim)
             card_hit("C-540", "原高井复核失败，暂避井口并允许另选探矿起点")
             if displaced is not None:
-                raise _iron_route_blocked(cur, bypassed_entry, "原井中途受阻，保留已核验回程") from displaced
+                if is_underground_in_mine(ex, state):
+                    raise _iron_route_blocked(cur, bypassed_entry, "原井中途受阻，保留已核验回程") from displaced
+                card_hit("C-874", "主井复走受阻但仍在地表，改用附近干地新开探井")
             primary_route = existing_shaft = None
         if resumed is not None:
             st0 = resumed.status
@@ -3567,7 +3577,12 @@ class SmeltIron(Skill):
         start_chunk = (start[0] // 16, start[2] // 16)
         cooled_high_entry = bypassed_entry if bypassed_entry is not None and bypassed_entry[1] >= _HIGH_SHAFT_Y else None
         cooled_high_route = set(saved_route or checkpoint_iron_route(primary)) if cooled_high_entry is not None else set()
-        cooled_high_columns = {(x, z) for x, _, z in cooled_high_route}
+        cooled_shaft_columns = {(x, z) for x, _, z in cooled_high_route}
+        if avoid_entry == start and bypassed_entry is None:
+            # A live ore trail has no primary checkpoint, but its upper columns are not new starts.
+            for route in recorded_mine_waypoints(state):
+                if block_cell(route[0]) == start:
+                    cooled_shaft_columns.update((math.floor(x), math.floor(z)) for x, _, z in route)
         if (cooled_high_entry is not None and start[1] < cooled_high_entry[1]
                 and (start in cooled_high_route or start == block_cell(primary["lowest_pos"]))):
             raise _iron_route_blocked(start, cooled_high_entry, "当前仍在暂避的原井阶梯，先退出")
@@ -3600,7 +3615,7 @@ class SmeltIron(Skill):
                 and not shaft_entry_recently_blocked(state, shaft["entry"], dimension=dim)
             )
 
-        camp = memo.get_camp(dimension=dim) if primary is None and not new_shaft else None
+        camp = memo.get_camp(dimension=dim) if primary is None and not new_shaft and avoid_entry is None else None
         if is_excluded_shallow_shaft(existing_shaft):
             existing_shaft = None
         seed_shaft = can_seed_shaft(after_shore=new_shaft)
@@ -3715,7 +3730,7 @@ class SmeltIron(Skill):
             if not (y >= SURFACE_RETRY_Y and (x, z) not in excluded_starts
                     and not _iron_route_cooling(state, cell, dim)
                     and cell != avoid_entry
-                    and (x, z) not in cooled_high_columns
+                    and (x, z) not in cooled_shaft_columns
                     and math.hypot(x - surface_origin[0], z - surface_origin[2]) >= 3
                     and chunk not in blocked_chunks):
                 return False
@@ -4012,8 +4027,10 @@ class SmeltIron(Skill):
                     cuts = [cut for cut in cuts if cut not in sealed]
                 shaft_steps = completed_steps - shaft_start_step
                 start_excluded = shaft_steps == 0 and (start[0], start[2]) in excluded_starts
-                at_cooled_entry = cooled_high_entry is not None and (x, z) == (cooled_high_entry[0], cooled_high_entry[2])
-                start_excluded |= at_cooled_entry
+                cooled_entry = avoid_entry if origin == avoid_entry else None
+                if cooled_high_entry is not None and (x, z) == (cooled_high_entry[0], cooled_high_entry[2]):
+                    cooled_entry = cooled_high_entry
+                start_excluded |= cooled_entry is not None
                 available, cooled_hops = [], []
                 retired_cuts = blocked_stairs.get(origin, ())
                 for cut in cuts:
@@ -4092,8 +4109,8 @@ class SmeltIron(Skill):
                             ex, state, status, eligible_surface_start, attempted_starts,
                         )
                         if new_start is None:
-                            if at_cooled_entry:
-                                raise _iron_route_blocked(origin, cooled_high_entry, "旧井口附近未找到安全的新起点")
+                            if cooled_entry is not None:
+                                raise _iron_route_blocked(origin, cooled_entry, "旧井口附近未找到安全的新起点")
                             local_blocked = True
                             break
                         if shaft_steps:

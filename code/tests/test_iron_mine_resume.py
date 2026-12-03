@@ -498,6 +498,55 @@ class IronMineResumeTests(unittest.TestCase):
                 self.assertTrue(shaft_entry_cooling(state, ENTRY, dimension="overworld"))
                 self.assertEqual(memo_for(state).get_mine_shaft()["route"], [list(block_cell(p)) for p in TRAIL])
 
+    def test_surface_reentry_miss_reopens_near_the_actual_landing(self):
+        for failure in ("checkpoint_flood", "live_trail_flood", "checkpoint_stall"):
+            with self.subTest(failure=failure):
+                world = ResumeWorld()
+                ex, state = (world.return_and_restock() if failure == "live_trail_flood" else
+                             self.restart_with_shaft(world, route=TRAIL))
+                stalled = failure == "checkpoint_stall"
+                move = world.move_to
+
+                def move_with_flood(*args, pos, **kwargs):
+                    receipt = move(*args, pos=pos, **kwargs)
+                    if not stalled and block_cell(pos) == block_cell(ENTRY):
+                        world.blocks[block_cell(TRAIL[2])] = "water"
+                    return receipt
+
+                if stalled:
+                    world.refuse = TRAIL[4]
+                with patch.object(world, "move_to", side_effect=move_with_flood):
+                    steps = through_first_cut(ex, state)
+
+                moves = [tuple(step["pos"]) for step in steps if step["op"] == "move_to"]
+                self.assertEqual(moves, [ENTRY, TRAIL[4], SURFACE] if stalled else [ENTRY, SURFACE])
+                self.assertEqual(tuple(steps[-1]["pos"]), (1, 97, 5))
+                self.assertTrue(shaft_entry_cooling(state, ENTRY, dimension="overworld"))
+
+    def test_visible_blocked_ore_trail_skips_the_walk_and_stays_cooled_after_30s(self):
+        world = ResumeWorld()
+        ex, state = world.return_and_restock()
+        memo = memo_for(state)
+        blocked = block_cell(TRAIL[2])
+        world.blocks[blocked] = "water"
+
+        def resume():
+            status = state.refresh_status(world, max_age_s=0)
+            return resume_iron_mine_trail(ex, state, status, excluded=(), flooded_chunks=(), exhausted_shafts=())
+
+        with (patch.object(memo, "_clock", return_value=100.0) as memo_clock,
+              patch("mcagent.skills.mine_return.monotonic", return_value=100.0) as trail_clock):
+            self.assertEqual(drive(resume(), ex), [])
+            self.assertTrue(shaft_entry_cooling(state, ENTRY, dimension="overworld"))
+            del world.blocks[blocked]
+            memo_clock.return_value = trail_clock.return_value = 250.0
+            self.assertEqual(drive(resume(), ex), [])
+            self.assertEqual(tuple(state.pos), SURFACE)
+            self.assertFalse(any(op == "move_to" for op, _ in world.calls))
+            memo_clock.return_value = trail_clock.return_value = 400.0
+            self.assertEqual(drive(resume(), ex)[-1]["op"], "iron_mine_resume")
+            self.assertEqual(tuple(state.pos), TAIL)
+
     def test_restart_on_middle_tread_does_not_descend_past_an_unverified_exit(self):
         world = ResumeWorld()
         world.blocks[block_cell(TRAIL[2])] = "water"
