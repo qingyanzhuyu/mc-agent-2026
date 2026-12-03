@@ -2,13 +2,19 @@
 from collections import Counter
 from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 from mcagent.client import ApiError, Client, Config
+from mcagent.runtime import Executor, State
 from mcagent.skills.diamond_site import _safe_excavation, _standing
+from mcagent.skills.iron import _prospect_columns
 from mcagent.skills.iron_lava import _observed_route
 from mcagent.skills.mine_return import _has_solid_mine_ceiling
-from mcagent.skills.mining import dry_footing, safe_mine_column
-from test_terrain_view import _Gateway
+from mcagent.skills.mining import dry_footing, mine_step, safe_mine_column
+from mcagent.skills.mining_terrain import MINING_PROBE_MAX_AGE_S
+from mcagent.skills.ore_ledger import mine_reachable_ores_and_record
+from mcagent.skills.testing import CountingExecutor, drive
+from test_terrain_view import _Clock, _Gateway
 
 
 class _MiningGateway(_Gateway):
@@ -18,6 +24,17 @@ class _MiningGateway(_Gateway):
             return {"name": name, "pos": list(cell), "diggable": True,
                     "properties": self.properties.get(cell, {})}
         return super().block_at(cell)
+
+
+class _MiningActionsGateway(_MiningGateway):
+    def __call__(self, path, body=None, method="POST", timeout=30):
+        if path == "inventory":
+            pick = {"name": "stone_pickaxe", "count": 1}
+            return {"items": [pick], "held": pick}
+        if path == "move_to":
+            self.position = [body[axis] for axis in ("x", "y", "z")]
+            return {"reached": True, "pos": self.position}
+        return super().__call__(path, body, method, timeout)
 
 
 class TerrainViewMiningTests(unittest.TestCase):
@@ -54,6 +71,83 @@ class TerrainViewMiningTests(unittest.TestCase):
                 self.assertEqual(gateway.sections, {(0, 4, 0): 1})
                 self.assertEqual(gateway.reads, Counter(
                     [face] if name == "oak_slab" else [pos] if masked_cut else []))
+
+    def test_iron_candidates_share_sections_and_see_support_removed_by_dig(self):
+        gateway = _MiningGateway()
+        cuts = [(x, 68, 8) for x in range(3, 11)]
+        origin = (3, 69, 7)
+        gateway.blocks.update({(x, 67, 8): "stone" for x, _, _ in cuts})
+        gateway.blocks[(3, 69, 9)] = "cave_air"
+        section, _ = self.paths(gateway)
+        section.client.terrain_view.now = _Clock()
+        ex = Executor(section.client, State(), log=lambda _: None)
+        self.assertEqual(_prospect_columns(ex, cuts, origin),
+                         (list(map(list, cuts)), list(map(list, cuts[1:]))))
+        self.assertEqual(gateway.sections, {(0, 4, 0): 1})
+        self.assertFalse(gateway.reads)
+
+        ex.dig((3, 67, 8), collect=False)
+        remaining = list(map(list, cuts[1:]))
+        self.assertEqual(_prospect_columns(ex, cuts, origin), (remaining, remaining))
+        self.assertEqual(gateway.sections, {(0, 4, 0): 2})
+        self.assertFalse(gateway.reads)
+
+    def test_iron_stair_refreshes_after_cut_but_not_again_for_same_landing(self):
+        gateway = _MiningActionsGateway()
+        gateway.position = [5.5, 69, 5.5]
+        gateway.motion["on_ground"] = True
+        landing = (6, 68, 5)
+        cut = (6, 70, 5)
+        gateway.blocks.update({(5, 68, 5): "stone", (6, 67, 5): "stone", cut: "stone"})
+        section, _ = self.paths(gateway)
+        section.client.terrain_view.now = _Clock()
+        state = State()
+        ex = CountingExecutor(section.client, state)
+
+        def allow_cut(_cell):
+            yield from ()
+            return True
+
+        drive(mine_step(ex, state, landing, before_dig=allow_cut), ex)
+
+        self.assertEqual(state.pos, [6.5, 68.0, 5.5])
+        self.assertEqual(gateway.name_at(cut), "air")
+        self.assertEqual(gateway.sections, {(0, 4, 0): 2})
+
+    def test_stale_ore_candidates_share_faces_but_verify_each_target(self):
+        gateway = _MiningActionsGateway()
+        gateway.position = [5.5, 69, 5.5]
+        section, _ = self.paths(gateway)
+        section.client.terrain_view.now = _Clock()
+        state = State()
+        state.refresh_status(section.client, max_age_s=0)
+        state.refresh_inventory(section.client)
+        ex = CountingExecutor(section.client, state)
+        cells = [(x, 69, z) for x in range(4, 8) for z in (7, 8)]
+        rows = [{"name": "iron_ore", "pos": list(cell)} for cell in cells]
+        # All sightings are stale: the section and exact target reads now see air.
+        self.assertEqual(drive(mine_reachable_ores_and_record(ex, state, blocks=rows), ex), [])
+        self.assertEqual(gateway.sections, {(0, 4, 0): 1})
+        self.assertEqual(gateway.reads, Counter(cells))
+
+    def test_expired_point_fallback_rechecks_waterlogged_faces(self):
+        gateway = _MiningGateway()
+        cut, face = (5, 65, 5), (6, 65, 5)
+        gateway.blocks.update({(5, 64, 5): "stone", face: "oak_slab"})
+        gateway.properties[face] = {"waterlogged": False}
+        section, _ = self.paths(gateway)
+        clock = _Clock()
+        section.client.terrain_view.now = clock
+        with patch("mcagent.client.time.monotonic", clock):
+            self.assertTrue(safe_mine_column(section, cut, max_age_s=MINING_PROBE_MAX_AGE_S))
+            self.assertTrue(safe_mine_column(section, cut, max_age_s=MINING_PROBE_MAX_AGE_S))
+            self.assertEqual(gateway.reads, {face: 1})
+
+            clock.advance(MINING_PROBE_MAX_AGE_S + 0.01)
+            gateway.properties[face]["waterlogged"] = True
+            self.assertFalse(safe_mine_column(section, cut, max_age_s=MINING_PROBE_MAX_AGE_S))
+        self.assertEqual(gateway.sections, {(0, 4, 0): 2})
+        self.assertEqual(gateway.reads, {face: 2})
 
     def test_excavation_only_accepts_confirmed_diamond(self):
         stance, ore = (5, 65, 5), (7, 65, 5)

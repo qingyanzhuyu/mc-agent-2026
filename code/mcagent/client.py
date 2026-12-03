@@ -989,7 +989,7 @@ class Client:
 
         out: dict[tuple[int, int, int], dict] = {}
         missing: list[tuple[int, int, int]] = []
-        if use_cache and self.cfg.block_cache_ttl_s > 0:
+        if use_cache and self.cfg.block_cache_ttl_s > 0 and (max_age_s is None or max_age_s > 0):
             with self._block_cache_lock:
                 now = time.monotonic()
                 for key in keys:

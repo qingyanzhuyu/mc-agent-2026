@@ -347,12 +347,13 @@ class TerrainView:
             dim, epoch = self._dimension, self._scope_epoch
         if dimension is not None and dim.removeprefix('minecraft:') != dimension.removeprefix('minecraft:'):
             return {}
+        force = force or (max_age_s is not None and max_age_s <= 0)
         now = self.now() if force or max_age_s is not None else float('-inf')
         since = now - max_age_s if not force and max_age_s is not None else now
         out = {}
         for section, group in self._groups(cells).items():
             key = dim, section
-            if not self._load(key, group, since, force=force, record_recent_reuse=max_age_s is not None):
+            if not self._load(key, group, since, force=force, record_recent_reuse=not force and max_age_s is not None):
                 continue
             with self._lock:
                 if epoch != self._scope_epoch:

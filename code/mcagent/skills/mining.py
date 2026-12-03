@@ -18,7 +18,9 @@ from .items import (
     AIR, NAV_FAIL_CODES, PICKAXE_ORDER, SOLID_SUPPORT, STONE_OR_BETTER_PICKS, bare, best_pickaxe,
     stack_remaining_durability,
 )
-from .mining_terrain import has_mining_view, mining_blocks, mining_name, mining_names, section_mining_blocks
+from .mining_terrain import (
+    MINING_PROBE_MAX_AGE_S, has_mining_view, mining_blocks, mining_name, mining_names, section_mining_blocks,
+)
 from .observations import observe_block
 from .pick_budget import IRON_PICK_INGOTS
 from .recipes import RECIPES, _ingredient_items, craft_recipe, craft_table_cooling, craft_window_backoff_reason
@@ -99,11 +101,13 @@ def _column_from_blocks(cells: Sequence[Cell], blocks: dict[Cell, dict]) -> _Col
     return names, dry, blocks
 
 def _mine_column(ex: Executor, pos: Sequence[int], *, force: bool = False,
-                 blocks: Mapping[Cell, dict] | None = None) -> _ColumnSnapshot:
+                 blocks: Mapping[Cell, dict] | None = None, max_age_s: float | None = None) -> _ColumnSnapshot:
     cells = _mine_column_cells(pos)
     if not has_batch_get_blocks(ex.client):
-        return _column_from_blocks(cells, client_get_blocks_batch(ex.client, cells, use_cache=not force))
-    return _column_from_blocks(cells, mining_blocks(ex, cells, force=force, snapshot=blocks))
+        return _column_from_blocks(cells, client_get_blocks_batch(
+            ex.client, cells, use_cache=not (force or max_age_s is not None),
+        ))
+    return _column_from_blocks(cells, mining_blocks(ex, cells, force=force, snapshot=blocks, max_age_s=max_age_s))
 
 
 def _safe_column(column: _ColumnSnapshot, solid: frozenset[str], *, cleared: bool = False,
@@ -116,9 +120,9 @@ def _safe_column(column: _ColumnSnapshot, solid: frozenset[str], *, cleared: boo
 
 def safe_mine_column(ex: Executor, pos: Sequence[int], *,
                      solid: frozenset[str] = SOLID_SUPPORT, force: bool = False,
-                     blocks: Mapping[Cell, dict] | None = None) -> bool:
+                     blocks: Mapping[Cell, dict] | None = None, max_age_s: float | None = None) -> bool:
     """Check the support, roof, three cuts and their four horizontal faces."""
-    return _safe_column(_mine_column(ex, pos, force=force, blocks=blocks), solid)
+    return _safe_column(_mine_column(ex, pos, force=force, blocks=blocks, max_age_s=max_age_s), solid)
 
 
 def mine_column_lacks_support(ex: Executor, pos: Cell, *, solid: frozenset[str]) -> bool:
@@ -207,11 +211,11 @@ def _require_mining_pick(
         raise MiningToolUnavailable("探矿开凿前未确认手持所需等级的可用镐")
 
 
-def _footing(ex: Executor, cell: Cell, *, force: bool,
-             blocks: Mapping[Cell, dict] | None = None) -> tuple[str, str, str]:
+def _footing(ex: Executor, cell: Cell, *, force: bool = False, blocks: Mapping[Cell, dict] | None = None,
+             max_age_s: float | None = None) -> tuple[str, str, str]:
     x, y, z = cell
     floor, head = (x, y - 1, z), (x, y + 1, z)
-    blocks = mining_blocks(ex, (floor, cell, head), force=force, snapshot=blocks)
+    blocks = mining_blocks(ex, (floor, cell, head), force=force, snapshot=blocks, max_age_s=max_age_s)
     return (_dry_name(blocks.get(floor) or {}), _dry_name(blocks.get(cell) or {}),
             _dry_name(blocks.get(head) or {}))
 
@@ -221,9 +225,10 @@ def _safe_footing(footing: tuple[str, str, str], solid: frozenset[str]) -> bool:
     return support in solid and feet in _CLEAR_AIR and head in _CLEAR_AIR
 
 
-def dry_footing(ex: Executor, cell: Cell, solid: frozenset[str], *, force: bool = True,
-                blocks: Mapping[Cell, dict] | None = None) -> bool:
-    return _safe_footing(_footing(ex, cell, force=force, blocks=blocks), solid)
+def dry_footing(ex: Executor, cell: Cell, solid: frozenset[str], *, force: bool | None = None,
+                blocks: Mapping[Cell, dict] | None = None, max_age_s: float | None = None) -> bool:
+    return _safe_footing(_footing(ex, cell, force=max_age_s is None if force is None else force,
+                                  blocks=blocks, max_age_s=max_age_s), solid)
 
 
 def _spare_pick_planks(state: State, *, make_table: bool) -> dict[str, int] | None:
@@ -702,7 +707,7 @@ def mine_step(ex: Executor, state: State, pos: Sequence[int], *,
         nonlocal corrected
         settled = await_ground(status)
         if dry_same_world(settled) and settled is not status:
-            column = _mine_column(ex, pos, force=True)
+            column = _mine_column(ex, pos, max_age_s=MINING_PROBE_MAX_AGE_S)
         status = settled
         if grounded_at(status, origin) or grounded_at(status, landing):
             return status, column
@@ -713,14 +718,14 @@ def mine_step(ex: Executor, state: State, pos: Sequence[int], *,
         # Never recover from the column being cut: the remaining floor may be a dig target.
         if (nx, nz) == (x, z) or abs(nx - cx) + abs(nz - cz) > 1 or abs(ny - cy) > 1:
             raise Replan(f"{message}: {diagnostic(phase, origin, status, column[0])}")
-        current_footing = _footing(ex, cell, force=True)
+        current_footing = _footing(ex, cell, max_age_s=MINING_PROBE_MAX_AGE_S)
         if not _safe_footing(current_footing, solid):
             raise Replan(f"{message}: {diagnostic(phase, origin, status, current_footing)}")
         if cell == (cx, cy + 1, cz):
             # G-819: the old feet block was restored and is now the confirmed floor.
             detail = diagnostic(phase, origin, status, current_footing)
             raise MineStepUnsafe("stance", f"{message}：旧站位成为承重: {detail}", raised_stance=cell)
-        home_footing = _footing(ex, origin, force=True)
+        home_footing = _footing(ex, origin, max_age_s=MINING_PROBE_MAX_AGE_S)
         if corrected or not _safe_footing(home_footing, solid):
             detail = diagnostic(phase, origin, status, home_footing)
             raise Replan(f"{message}: {detail} corrected={corrected}")
@@ -730,16 +735,16 @@ def mine_step(ex: Executor, state: State, pos: Sequence[int], *,
         home = [cx + 0.5, float(cy), cz + 0.5]
         after = await_ground((yield from _recenter_stance(ex, state, home)))
         if grounded_at(after, landing):
-            return after, _mine_column(ex, pos, force=True)
+            return after, _mine_column(ex, pos, max_age_s=MINING_PROBE_MAX_AGE_S)
         if grounded_at(after, origin):
-            home_footing = _footing(ex, origin, force=True)
+            home_footing = _footing(ex, origin, max_age_s=MINING_PROBE_MAX_AGE_S)
             if _safe_footing(home_footing, solid):
-                return after, _mine_column(ex, pos, force=True)
+                return after, _mine_column(ex, pos, max_age_s=MINING_PROBE_MAX_AGE_S)
         raise Replan(f"{message}: {diagnostic(phase + '/回正后', origin, after, home_footing)}")
 
     if not dry_same_world(start):
         raise Replan(f"探矿阶梯开工状态不安全: {diagnostic('前置', origin, start)}")
-    column = _mine_column(ex, pos)
+    column = _mine_column(ex, pos, max_age_s=MINING_PROBE_MAX_AGE_S)
     if y != cy - 1 or abs(x - cx) + abs(z - cz) != 1:
         detail = diagnostic("前置", landing, start, column[0])
         raise MineStepUnsafe("stance", f"阶梯落点须位于现场站位相邻方向且低一格: {detail}")
@@ -757,7 +762,7 @@ def mine_step(ex: Executor, state: State, pos: Sequence[int], *,
     for dy in (2, 1, 0):
         cell = (x, y + dy, z)
         target = list(cell)
-        observed = mining_name(ex, cell, strict=True)
+        observed = mining_name(ex, cell, strict=True, max_age_s=MINING_PROBE_MAX_AGE_S)
         if observed in _CLEAR_AIR:
             known_air_set.add(cell)
             continue
@@ -768,7 +773,7 @@ def mine_step(ex: Executor, state: State, pos: Sequence[int], *,
             current = state.refresh_status(ex.client, max_age_s=0)
             if not guarded_status_ok(current):
                 raise Replan(f"探矿阶梯耐久检查前状态不安全: {diagnostic(phase, origin, current)}")
-            column = _mine_column(ex, pos, force=True)
+            column = _mine_column(ex, pos, max_age_s=MINING_PROBE_MAX_AGE_S)
             current, column = yield from restore_stance(current, column, phase, "探矿阶梯站位变化，停止挖掘")
             if not guarded_status_ok(current):
                 raise Replan(f"探矿阶梯站位调整后状态不安全: {diagnostic(phase, origin, current)}")
@@ -812,8 +817,10 @@ def mine_step(ex: Executor, state: State, pos: Sequence[int], *,
                 current = state.refresh_status(ex.client, max_age_s=0)
         if not dry_same_world(current):
             raise Replan(f"探矿阶梯站位不安全: {diagnostic(phase, origin, current)}")
-        # Recheck after action yields without trusting a prior route-selection snapshot.
-        column = _mine_column(ex, pos, force=True)
+        # Recheck the terrain view, not an earlier route snapshot; local edits invalidate it.
+        column = _mine_column(ex, pos, max_age_s=MINING_PROBE_MAX_AGE_S)
+        if has_mining_view(ex):
+            card_hit("C-532", "探矿阶梯开凿前按短窗复核区块段，不为装备或站位检查强刷")
         if guarded:
             if not grounded_at(current, origin) or not guarded_status_ok(current):
                 raise Replan(f"探矿阶梯开凿前站位变化: {diagnostic(phase, origin, current)}")
@@ -873,9 +880,12 @@ def mine_step(ex: Executor, state: State, pos: Sequence[int], *,
         state.refresh_inventory(ex.client)
         if result.get("warning") or (guarded and result.get("tool") and bare(result["tool"]) not in picks):
             raise MiningToolUnavailable("探矿工具告警或已无所需镐，停止开凿")
-        if mining_name(ex, cell, strict=True) not in _CLEAR_AIR:
+        # Refresh the whole edited envelope once so later checks share its evidence.
+        column = _mine_column(ex, pos, force=True)
+        actual = column[0][4 - dy] or mining_name(ex, cell, strict=True, force=True, snapshot={})
+        if actual not in _CLEAR_AIR:
             after_dig_status = state.refresh_status(ex.client, max_age_s=0)
-            names = _mine_column(ex, pos, force=True)[0] if dry_same_world(after_dig_status) else ()
+            names = column[0] if dry_same_world(after_dig_status) else ()
             detail = diagnostic("挖后", origin, after_dig_status, names)
             message = f"探矿阶梯开凿 {target} 后方块未清除，停止下行: {detail}"
             if grounded_at(after_dig_status, origin):
@@ -915,7 +925,7 @@ def mine_step(ex: Executor, state: State, pos: Sequence[int], *,
     current = state.refresh_status(ex.client, max_age_s=0)
     if not dry_same_world(current) or (guarded and not guarded_status_ok(current)):
         raise Replan(f"探矿阶梯站位变化，停止下行: {diagnostic('下阶前', origin, current)}")
-    column = _mine_column(ex, pos, force=True)
+    column = _mine_column(ex, pos, max_age_s=MINING_PROBE_MAX_AGE_S)
     current, column = yield from restore_stance(
         current, column, "下阶前", "探矿阶梯站位变化，停止下行", cleared=True,
     )
@@ -992,7 +1002,9 @@ def mine_step(ex: Executor, state: State, pos: Sequence[int], *,
     same_cell_airborne = (not corrected and wait_reason in (None, "deadline")
                           and current.get("on_ground") is False and cell_at(current) == landing)
     if wait_reason is None or same_cell_airborne:
-        column = _mine_column(ex, pos, force=True)
+        column = _mine_column(ex, pos, max_age_s=MINING_PROBE_MAX_AGE_S)
+        if has_mining_view(ex):
+            card_hit("C-532", "探矿阶梯落地复核复用未编辑的短窗区块段")
         check_column(current, column, "下阶后", cleared=True, stage="landed", expected=landing)
         latest = state.st
         hazard = landing_hazard(latest)
@@ -1011,7 +1023,7 @@ def mine_step(ex: Executor, state: State, pos: Sequence[int], *,
             wait_reason = landing_hazard(current)
             landing_delay_ms = round((monotonic() - began) * 1000)
             if wait_reason is None:
-                column = _mine_column(ex, pos, force=True)
+                column = _mine_column(ex, pos, max_age_s=MINING_PROBE_MAX_AGE_S)
                 check_column(current, column, "下阶回正后", cleared=True, stage="landed", expected=landing)
                 wait_reason = landing_hazard(state.st)
     if wait_reason is None and grounded_at(current, landing) and not grounded_at(state.st, landing):
