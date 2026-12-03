@@ -17,8 +17,8 @@ from ..runtime import EnvBlocked, Executor, Replan, State
 from . import nav
 from .base import failure, rec
 from .buried_landmark import (
-    _SOLID, BuriedRouteBlocked, BuriedTravel, FINGERPRINTS, access_route, blocked_access, is_buried,
-    is_buried_route_failure, nearby_shaft_route,
+    BuriedRouteBlocked, BuriedTravel, CAVE_LANDMARK_FINGERPRINTS, FINGERPRINTS,
+    access_route, blocked_access, is_buried, is_buried_route_failure, nearby_shaft_route,
 )
 from .items import STONE_OR_BETTER_PICKS, bare, norm_dim
 from .mining import dry_footing
@@ -360,7 +360,7 @@ def _recover_surface_entry(
     for cell in sorted(neighbors, key=lambda cell: math.dist(entry, cell)):
         if _horizontal_distance(cell, target) > _BURIED_ENTRY_RADIUS:
             continue
-        if not dry_footing(ex, cell, _SOLID, allow_cover=True):
+        if not dry_footing(ex, cell, travel.solid, allow_cover=True):
             continue
         if travel.check(state.refresh_status(ex.client, force_network=True)) != entry:
             raise blocked_access(travel.kind, "开凿入口换位前已偏离落脚格")
@@ -397,7 +397,7 @@ def approach_buried_structure(
         state.refresh_inventory(ex.client)
         if not any(state.count(pick) for pick in STONE_OR_BETTER_PICKS):
             raise blocked_access(kind, "开凿地下结构入口需要石镐或更好的镐", route_failed=False)
-    shaft = nearby_shaft_route(state, target) if not access else ()
+    shaft = nearby_shaft_route(state, kind, target) if not access else ()
     path = access[1] if access else shaft
     try:
         if path:
@@ -414,7 +414,7 @@ def approach_buried_structure(
         else:
             card_hit("C-415", f"{kind} 深埋地标改走地表入口")
             yield from walk_to_landmark_anchor(
-                ex, state, st, target, label=kind, rng=0, surface=True, surface_support=_SOLID,
+                ex, state, st, target, label=kind, rng=0, surface=True, surface_support=travel.solid,
             )
             entry = travel.check(state.st)
             if _horizontal_distance(entry, target) > _BURIED_ENTRY_RADIUS:
@@ -427,6 +427,8 @@ def approach_buried_structure(
                     raise
                 entry = neighbor
             route = [entry]
+        if kind in CAVE_LANDMARK_FINGERPRINTS:
+            card_hit("C-696", f"{kind} 已确认开凿站位，开始{'同层平推' if shaft else '阶梯下掘'}")
         yield from travel.excavate(route, target, horizontal_only=bool(shaft))
         return True
     except Replan as err:
@@ -480,13 +482,17 @@ def goto_known_landmark_or_biome(
         try:
             if anchor[0] == "overworld":
                 for req in label_check.replace("|", ",").split(","):
-                    kind = bare(req).strip().lower()
+                    tag = bare(req).strip().lower()
+                    kind = "lush_caves" if allow_excavate and tag == "axolotl" else tag
                     if kind in FINGERPRINTS and (
-                        anchor[1] in memo_for(state).landmarks(kind)
-                        or access_route(state, block_cell(feet_pos(st)), kind, anchor[1]) is not None
+                        anchor[1] in memo_for(state).landmarks(tag)
+                        or access_route(state, block_cell(feet_pos(st)), kind, anchor[1],
+                                        partial=allow_excavate) is not None
                     ):
                         if allow_excavate:
                             card_hit("C-695", f"地标 {kind} 启用地下通路开凿")
+                        if tag != kind:
+                            card_hit("C-696", "使用美西螈锚点查找繁茂洞穴通路")
                         entered = yield from approach_buried_structure(
                             ex, state, st, kind, anchor[1], excavate=allow_excavate,
                         )
