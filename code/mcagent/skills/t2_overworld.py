@@ -9,7 +9,8 @@ import time
 from ..cardhit import card_hit
 from ..runtime import EnvBlocked, Replan
 from .base import Param, Skill, rec
-from .encounter import _ARROWS, shoot_projectile, verify_shot_lane
+from .combat_control import entity_dead, world_stamp
+from .encounter import _ARROWS, _completed, _hp_critical, _retreat_clear, shoot_projectile, verify_shot_lane
 from .field import (
     _NEW_MINE_SUPPORT, _PASSABLE, _cell, _grounded, _is_safe_support, _standable_cell, _state_dim,
     collect_drops, equip_item, move_local, place_block, scan_blocks, scan_entities,
@@ -723,19 +724,21 @@ class SummonIronGolem(_OverworldSkill):
 
 @register
 class SniperDuel(_OverworldSkill):
-    name, description, goal = "sniper_duel", "在 50 格以上用弓射杀骷髅完成狙击手对决", "t2:sniper_duel"
+    name, description, goal = "sniper_duel", "在 50 格外用弓或弩补射骷髅直至击杀", "t2:sniper_duel"
     verified = "live"
     params = {"radius": Param(int, "搜索骷髅半径", default=64, min=32, max=64)}
-    _done_msg = "未确认 50 格狙击发射"
+    _done_msg = "未确认远距骷髅击杀或狙击手对决进度"
+    _advancement = "minecraft:adventure/sniper_duel"
+    _min_range = 51
+    _max_range = 60
 
     @classmethod
     def blocked(cls, state) -> str:
-        return "背包缺少弓" if state.count("bow") < 1 else ("" if sum(state.count(a) for a in _ARROWS) >= 4 else "背包箭矢不足 4 支")
+        if not (state.count("bow") or state.count("crossbow")):
+            return "背包缺少弓或弩"
+        return "" if sum(state.count(a) for a in _ARROWS) >= 4 else "背包箭矢不足 4 支"
 
-    def _delta_done(self, state, before: dict) -> bool:
-        return sum(state.count(a) for a in _ARROWS) < sum(before.get(a, 0) for a in _ARROWS)
-
-    def _step_back_site(self, ex, st, target_pos):
+    def _step_back_site(self, ex, st, target_pos, *, short):
         px, py, pz = st["pos"]
         dx, dz = px - target_pos[0], pz - target_pos[2]
         norm = math.hypot(dx, dz)
@@ -748,33 +751,109 @@ class SniperDuel(_OverworldSkill):
                 for dy in (0, 1, -1):
                     cell = (math.floor(target_pos[0] + rx * dist), math.floor(py) + dy, math.floor(target_pos[2] + rz * dist))
                     dest = _centered_stance(cell)
-                    if 50.5 <= _hdist(dest, target_pos) <= 63.0 and math.dist(st["pos"], dest) <= 64.0:
+                    if (self._min_range <= _hdist(dest, target_pos) <= self._max_range
+                            and math.dist(st["pos"], dest) <= (6 if short else 64)):
                         candidates.append((cell, dest))
         terrain = SkillTerrain(ex, standing_cells(c for c, _ in candidates))
-        dest = next((p for c, p in candidates if _section_standable_cell(ex, terrain, c)), None)
+        dest = next((p for c, p in candidates if _section_standable_cell(ex, terrain, c)
+                     and (not short or _retreat_clear(ex, st["pos"], p))), None)
         if terrain.used_section:
             card_hit("C-489", "狙击后退使用分节地形筛选远距安全站位")
         return dest
 
+    @staticmethod
+    def _check_safety(state, st, scope, hp, started):
+        if st.get("ready") is False or st.get("alive") is False or world_stamp(st) != scope:
+            raise Replan("狙击期间生命或世界状态已变化")
+        if _hp_critical(state, st) or state.hp < hp or state.last_hurt_at > started:
+            card_hit("C-614", "狙击受伤或残血，停止射击")
+            raise Replan("狙击受伤或血量不足，交还安全层")
+        dist = (st.get("nearest_hostile") or {}).get("dist")
+        if type(dist) in (int, float) and dist <= 12:
+            card_hit("C-614", "狙击发现 12 格内近敌，停止射击")
+            raise Replan("狙击出现近敌，交还安全层")
+
+    @staticmethod
+    def _scan_skeletons(ex, state, radius):
+        scan = scan_entities(ex, state, "skeleton", radius=radius)
+        if not scan["ready"]:
+            raise Replan("世界加载尚未就绪")
+        return scan["entities"]
+
     def run(self, ex, state):
-        self._begin(ex, state); radius = self.args["radius"]
-        scan = scan_entities(ex, state, ("skeleton", "parched"), radius=radius)
-        if scan.get("ready") is False: raise Replan("世界加载尚未就绪")
-        if not scan["entities"]: raise _blocked(f"半径 {radius} 格内未发现骷髅", "visible_entity:skeleton", f"半径 {radius} 格实体")
+        self._done = _completed(ex, self._advancement)
+        if self._done:
+            return
+        self._begin(ex, state)
+        radius = self.args["radius"]
+        started = time.monotonic()
         st = state.refresh_status(ex.client, max_age_s=0)
-        target = min(scan["entities"], key=lambda e: (0 if 50.0 <= _hdist(st["pos"], e["pos"]) <= 64.0 else 1, abs(_hdist(st["pos"], e["pos"]) - 52.0)))
-        if _hdist(st["pos"], target["pos"]) < 50.0:
-            if (dest := self._step_back_site(ex, st, target["pos"])) is None:
-                raise _blocked("无法找到 50 格以上安全后退站位", "sniper_range:>=50", f"半径 {radius} 格")
-            yield from move_local(ex, state, dest, rng=1, max_distance=64)
-            if _hdist(state.refresh_status(ex.client, max_age_s=0)["pos"], target["pos"]) < 50.0:
-                raise _blocked("后退后仍不足 50 格水平射距", "sniper_range:>=50", f"半径 {radius} 格")
-        if (retreat := _find_retreat(ex, state, target["pos"])) is None: raise Replan("缺少同高水平撤离格")
-        aiming = (target["pos"][0], target["pos"][1] + 0.5, target["pos"][2])
-        if (lane := verify_shot_lane(ex, state, aiming, retreat_pos=retreat, min_horizontal=50, max_distance=64))["status"] != "clear":
-            raise Replan(lane["reason"])
-        yield from shoot_projectile(ex, state, entity=target, weapon="bow", charge_ms=1100, retreat_pos=retreat, min_horizontal=50, max_distance=64)
-        self._done = True
+        scope, hp = world_stamp(st), state.hp
+        targets = self._scan_skeletons(ex, state, radius)
+        st = state.st
+        self._check_safety(state, st, scope, hp, started)
+        candidates = [e for e in targets if not entity_dead(e) and _hdist(st["pos"], e["pos"]) <= self._max_range]
+        if not candidates:
+            raise _blocked(f"半径 {radius} 格内没有射程内的活骷髅", "visible_entity:skeleton", f"半径 {radius} 格实体")
+        target = min(candidates, key=lambda e: (max(0, self._min_range - _hdist(st["pos"], e["pos"])),
+                                                abs(_hdist(st["pos"], e["pos"]) - 52)))
+        eid = target["id"]
+        weapon = "bow" if state.count("bow") else "crossbow"
+
+        for shot in range(6):
+            if _hdist(st["pos"], target["pos"]) < self._min_range:
+                dest = self._step_back_site(ex, st, target["pos"], short=shot > 0)
+                if dest is None or not _grounded(ex, st):
+                    raise _blocked("无法找到 51 格以上安全后退站位", "sniper_range:>=51", f"半径 {radius} 格")
+                yield from move_local(ex, state, dest, rng=0, max_distance=6 if shot else 64,
+                                      stop_on=("hurt", "death"))
+                target = next((e for e in self._scan_skeletons(ex, state, 64) if e["id"] == eid), None)
+                st = state.st
+                self._check_safety(state, st, scope, hp, started)
+                if shot and (_completed(ex, self._advancement) or (target is not None and entity_dead(target))):
+                    self._done = True
+                    return
+                if target is None or entity_dead(target) or _hdist(st["pos"], target["pos"]) < self._min_range:
+                    raise Replan("后退后未观测到足够射距的活骷髅")
+                if shot:
+                    card_hit("C-614", "骷髅靠近后短退，重新核实至少 51 格射距")
+            if _hdist(st["pos"], target["pos"]) > self._max_range:
+                raise Replan("骷髅已超出狙击射距")
+            refresh_inventory(ex, state)
+            if not state.count(weapon) or not any(state.count(a) for a in _ARROWS):
+                raise Replan("狙击已没有可用弓弩或箭矢")
+            retreat = _find_level_retreat(ex, st["pos"], target["pos"])
+            x, y, z = target["pos"]
+            lane = verify_shot_lane(ex, state, (x, y + 0.5, z), retreat_pos=retreat,
+                                    min_horizontal=self._min_range, max_distance=64)
+            if lane["status"] != "clear":
+                raise Replan(lane["reason"])
+            self._check_safety(state, state.st, scope, hp, started)
+            if _hdist(state.pos, target["pos"]) > self._max_range:
+                raise Replan("骷髅已超出狙击射距")
+            receipt = ex.shoot(entity_id=eid, weapon=weapon, charge_ms=1100, stop_on=("hurt", "death"))
+            yield rec("shoot", receipt, entity_id=eid, weapon=weapon, horizontal=lane["horizontal_dist"])
+            if receipt.get("interrupted_by") or receipt.get("dimension_changed") or receipt.get("fired") is not True:
+                raise Replan("狙击发射被中断或未确认")
+            if shot:
+                card_hit("C-614", "远距骷髅仍存活，发射补箭")
+            elif weapon == "crossbow":
+                card_hit("C-614", "使用弩发起远距狙击")
+
+            ticks = (receipt.get("aim") or {}).get("flight_ticks")
+            delay = min(2.2, max(1.5, ticks / 20 + 0.2)) if type(ticks) in (int, float) else 1.8
+            for _ in range(4):
+                self._check_safety(state, state.refresh_status(ex.client, max_age_s=0), scope, hp, started)
+                time.sleep(delay / 4)
+            target = next((e for e in self._scan_skeletons(ex, state, 64) if e["id"] == eid), None)
+            st = state.st
+            self._check_safety(state, st, scope, hp, started)
+            if _completed(ex, self._advancement) or (target is not None and entity_dead(target)):
+                self._done = True
+                return
+            if target is None:
+                raise Replan("骷髅已离开观测范围，未确认击杀或进度")
+        raise Replan(self._done_msg)
 
 
 @register

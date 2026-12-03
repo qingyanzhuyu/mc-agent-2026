@@ -1,21 +1,24 @@
-"""从有支撑的远端站位向标靶面心发一箭，计分由服务器确认。"""
+"""有支撑的远端射位、标靶面心微调与服务端进度确认。"""
 from __future__ import annotations
 
 import math
+import time
+from itertools import pairwise
 
+from ..cardhit import card_hit
 from ..client import ApiError
 from ..runtime import EnvBlocked, Replan
 from .base import Skill, rec
+from .combat_control import world_stamp
 from .enchant import _ADJACENT, _craft_plan, _placement_sites, _place_checked, _site_state
-from .encounter import _completed, _retreat_clear, _verify_advancement, shoot_projectile, verify_shot_lane
+from .encounter import _ARROWS, _completed, _hp_critical, _retreat_clear, shoot_projectile, verify_shot_lane
 from .field import _cell, _observed_block, _standable_cell, move_local, scan_blocks
-from .items import bare
+from .items import AIR, bare
 from .registry import register
-from .sightline import eye_pos, feet_pos
+from .sightline import eye_pos, feet_pos, ray_clear_to_point
 
 
 _ADVANCEMENT = "minecraft:adventure/bullseye"
-_AMMO = ("arrow", "spectral_arrow", "tipped_arrow")
 _TARGET = "target"
 _CRAFTABLE = {_TARGET, "hay_block", "bow", "arrow"}
 _MIN_RANGE = 31  # 判据为 30，留 1 格给触面位置和读数舍入。
@@ -31,12 +34,11 @@ def _weapon(state):
 
 
 def _arrow_kind(state):
-    return next((name for name in _AMMO if state.count(name)), "arrow")
+    return next((name for name in _ARROWS if state.count(name)), "arrow")
 
 
-def _ammo_ambiguous(state, weapon):
-    return ((weapon == "crossbow" and state.count("firework_rocket") > 0)
-            or sum(state.count(name) > 0 for name in _AMMO) > 1)
+def _crossbow_has_rockets(state, weapon):
+    return weapon == "crossbow" and state.count("firework_rocket") > 0
 
 
 def _requirements(state, *, target):
@@ -77,33 +79,56 @@ def _range_ok(feet, aim):
     return _horizontal(eye, aim) >= _MIN_RANGE and math.dist(eye, aim) <= _MAX_RANGE
 
 
+def _step_clear(ex, start, end):
+    if (abs(start[0] - end[0]) + abs(start[2] - end[2]) != 1
+            or abs(start[1] - end[1]) > 1 or not _standable_cell(ex, end)):
+        return False
+    if start[1] == end[1]:
+        return True
+    # 跨台阶时，低处站位也必须有抬高后的头部净空。
+    low = min((start, end), key=lambda p: p[1])
+    return bare(_observed_block(ex, (low[0], low[1] + 2, low[2])).get("name")) in AIR
+
+
+def _waypoints(cells):
+    points = []
+    anchor = cells[0]
+    for prev, cell in pairwise(cells):
+        if prev[1] != cell[1]:
+            if anchor != prev:
+                points.append(_foot_center(prev))
+            points.append(_foot_center(cell))
+            anchor = cell
+        elif abs(anchor[0] - cell[0]) + abs(anchor[2] - cell[2]) == _STRIDE:
+            points.append(_foot_center(cell))
+            anchor = cell
+    if anchor != cells[-1]:
+        points.append(_foot_center(cells[-1]))
+    return points
+
+
 def _walk_plan(ex, origin, target):
-    """只接受有支撑的单向水平走廊，落点各向先过承重再逐格复核。"""
-    origin_pos = feet_pos(origin)
+    """沿干燥单向走廊逐格验证支撑、台阶净空及远端射道。"""
+    start = _cell(feet_pos(origin))
     sneaking = origin.get("sneaking") if isinstance(origin, dict) else None
-    start = _cell(origin_pos)
+    target = tuple(target)
     for dx, dz in _ADJACENT:
-        line = [(start[0] + dx * n, start[1], start[2] + dz * n)
-                for n in range(1, _MIN_RANGE + 4)]
-        candidate = next(
-            (
-                cell
-                for cell in line
-                if _range_ok(
-                    {"pos": _foot_center(cell), "sneaking": sneaking} if sneaking is not None else _foot_center(cell),
-                    _face_center(_foot_center(cell), target),
-                )
-            ),
-            None,
-        )
-        if candidate is None or not _standable_cell(ex, candidate):
-            continue
-        if _retreat(ex, _foot_center(candidate), target) is None:
-            continue
-        distance = abs(candidate[0] - start[0]) + abs(candidate[2] - start[2])
-        cells = line[:distance]
-        if tuple(target) not in cells and all(_standable_cell(ex, cell) for cell in cells):
-            return [_foot_center(cells[i]) for i in (*range(_STRIDE - 1, len(cells) - 1, _STRIDE), len(cells) - 1)]
+        cells = [start]
+        for _ in range(_MIN_RANGE + 3):
+            prev = cells[-1]
+            x, y, z = prev[0] + dx, prev[1], prev[2] + dz
+            cell = next(((x, y + dy, z) for dy in (0, 1, -1)
+                         if abs(y + dy - start[1]) <= 2
+                         and (x, y + dy, z) != target and _step_clear(ex, prev, (x, y + dy, z))), None)
+            if cell is None:
+                break
+            cells.append(cell)
+            feet = _foot_center(cell)
+            stance = {"pos": feet, "sneaking": sneaking}
+            aim = _face_center(feet, target)
+            if (_range_ok(stance, aim) and _retreat(ex, feet, target) is not None
+                    and ray_clear_to_point(ex, eye_pos(stance), aim)):
+                return _waypoints(cells)
     return None
 
 
@@ -129,20 +154,25 @@ def _prepare_lane(ex, state, *, allow_place):
                 return pos, route, True
     raise EnvBlocked("没有可复核的 30 格标靶射位与退路，请换一处有安全跑道的空旷区域",
                      missing_predicate="safe_bullseye_lane",
-                     searched_volume="半径 40 格 6 个标靶候选及四向最多 34 格的同高走廊",
+                     searched_volume="半径 40 格 6 个标靶候选及四向最多 34 格的安全走廊",
                      wake_on="chunk_moved")
 
 
 def _follow_route(ex, state, route):
     for point in route:
         status = _site_state(ex, state)
-        if _cell(status["pos"]) == _cell(point):
+        start, end = _cell(status["pos"]), _cell(point)
+        if start == end:
             continue
-        if not _retreat_clear(ex, status["pos"], point):
+        slope = start[1] != end[1]
+        clear = _step_clear(ex, start, end) if slope else _retreat_clear(ex, status["pos"], point)
+        if not clear:
             raise Replan("射位走廊与上次观察不一致，暂不继续后撤")
-        reached = yield from move_local(ex, state, point, max_distance=_STRIDE + 1, require_move=True)
-        if _cell(reached["pos"]) != _cell(point):
+        reached = yield from move_local(ex, state, point, rng=0, max_distance=_STRIDE + 1, require_move=True)
+        if _cell(reached["pos"]) != end:
             raise Replan("尚未到指定安全落脚格，请重新确认射位")
+        if slope:
+            card_hit("C-614", "沿已复核的单格高差走向标靶射位")
 
 
 def _stop_active_draw(ex, weapon):
@@ -157,45 +187,68 @@ def _stop_active_draw(ex, weapon):
 
 def _shoot_center(ex, state, pos, weapon):
     start = _site_state(ex, state)
-    if bare(_observed_block(ex, pos).get("name")) != _TARGET:
-        raise Replan("射位复核时标靶已变化")
-    aim = _face_center(start["pos"], pos)
-    retreat = _retreat(ex, start["pos"], pos)
-    if not _range_ok(start, aim) or retreat is None:
-        raise Replan("当前位置未确认是距离合格的安全射位")
+    hp, started, scope = state.hp, time.monotonic(), world_stamp(start)
     if _completed(ex, _ADVANCEMENT):
         return
-    state.invalidate_inventory()
-    state.refresh_inventory(ex.client)
-    if _ammo_ambiguous(state, weapon):
-        raise Replan("射位复核出现多种弹药，无法确认所计划的箭矢")
-    arrow = _arrow_kind(state)
-    if not state.count(arrow):
-        raise Replan("射位复核时已没有预备的箭矢")
-    try:
-        result = yield from shoot_projectile(ex, state, pos=aim, weapon=weapon, retreat_pos=retreat,
-                                             min_horizontal=_MIN_RANGE, max_distance=_MAX_RANGE)
-    finally:
-        _stop_active_draw(ex, weapon)
-    yield rec("bullseye_shot_evidence", None, horizontal=result["lane"]["horizontal_dist"],
-              ammo_spent=result["ammo_spent"], aim=result["receipt"].get("aim"))
-    if any(item != arrow or qty != 1 for item, qty in result["ammo_spent"].items()):
-        raise Replan("标靶射击实扣与所声明的单箭物资不一致")
-    confirmed = yield from _verify_advancement(ex, _ADVANCEMENT, 3)
-    yield rec("bullseye_advancement_evidence", None, advancement_confirmed=confirmed)
+    for offset in (0.0, -0.15, 0.15, -0.3):
+        st = _site_state(ex, state)
+        if world_stamp(st) != scope or _hp_critical(state, st) or state.hp < hp or state.last_hurt_at > started:
+            raise Replan("标靶射击期间受伤、血量不足或世界变化")
+        dist = (st.get("nearest_hostile") or {}).get("dist")
+        if type(dist) in (int, float) and dist <= 12:
+            raise Replan("标靶射位出现近敌")
+        if bare(_observed_block(ex, pos).get("name")) != _TARGET:
+            raise Replan("射位复核时标靶已变化")
+        aim = _face_center(st["pos"], pos)
+        aim[1] += offset
+        retreat = _retreat(ex, st["pos"], pos)
+        if not _range_ok(st, aim) or retreat is None:
+            raise Replan("当前位置未确认是距离合格的安全射位")
+        state.invalidate_inventory()
+        state.refresh_inventory(ex.client)
+        if _crossbow_has_rockets(state, weapon):
+            raise Replan("弩同时有烟花，不能确保发射箭矢")
+        kinds = sum(state.count(name) > 0 for name in _ARROWS)
+        if not kinds:
+            break
+        try:
+            result = yield from shoot_projectile(ex, state, pos=aim, weapon=weapon, retreat_pos=retreat,
+                                                 min_horizontal=_MIN_RANGE, max_distance=_MAX_RANGE)
+        finally:
+            _stop_active_draw(ex, weapon)
+        receipt = result["receipt"]
+        if receipt.get("interrupted_by") or receipt.get("dimension_changed"):
+            raise Replan("标靶射击被中断")
+        debit = result["ammo_spent"]
+        spent = sum(debit.get(name, 0) for name in _ARROWS)
+        if spent not in (0, 1) or debit.get("firework_rocket", 0) > 0:
+            raise Replan("标靶射击实扣与所声明的单箭物资不一致")
+        if kinds > 1:
+            card_hit("C-614", "混合箭矢仍可射标靶，按总箭量对账")
+        if offset:
+            card_hit("C-614", "标靶进度未确认，微调瞄点后补射")
+        yield rec("bullseye_shot_evidence", None, horizontal=result["lane"]["horizontal_dist"],
+                  ammo_spent=debit, aim=receipt.get("aim"))
+        time.sleep(1.5)
+        if _completed(ex, _ADVANCEMENT):
+            yield rec("bullseye_advancement_evidence", None, advancement_confirmed=True)
+            return
+        if spent != 1:
+            raise Replan("标靶进度未确认，且没有观察到单箭实扣")
+    raise Replan("标靶射击结束，进度未确认")
 
 
 @register
 class HitBullseye(Skill):
     name = "hit_bullseye"
-    description = "复用或放置标靶，在合格的远端射位射面心并查进度"
+    description = "复用或放置标靶，在远端射位微调补射并查进度"
     goal = "adventure:bullseye"
     verified = "live"
 
     @classmethod
     def blocked(cls, state):
-        if _ammo_ambiguous(state, _weapon(state)):
-            return "无法确认弓弩和箭矢的唯一扣减，请只保留一种箭并移除弩的烟花"
+        if _crossbow_has_rockets(state, _weapon(state)):
+            return "无法确认弓弩和箭矢的唯一扣减，请移除弩的烟花"
         if _craft_plan(state, _requirements(state, target=False), _CRAFTABLE).missing:
             return "缺可用弓弩和箭矢，或缺制作它们的材料"
         return ""

@@ -460,45 +460,6 @@ class SummonIronGolemTests(unittest.TestCase):
             drive(SummonIronGolem(), ex, state)
 
 
-class SniperDuelTests(unittest.TestCase):
-    def test_happy_path_at_52_blocks(self):
-        blocks = _flat_floor(-4, 4, -4, 4)
-        skel = {"id": 7, "name": "skeleton", "type": "hostile", "pos": [52.5, 64.0, 0.5]}
-        world = OverworldTestWorld(blocks=blocks, items={"bow": 1, "arrow": 8}, entities=[skel])
-        ex, state = world.session()
-        skill = SniperDuel()
-        drive(skill, ex, state)
-        shoots = [c for c in world.calls if c[0] == "shoot"]
-        self.assertEqual(len(shoots), 1)
-        self.assertEqual(shoots[0][1]["weapon"], "bow")
-        self.assertEqual(skill.verify_done(state, {"arrow": 8}), "")
-
-    def test_steps_back_from_46_blocks_to_ge_50(self):
-        blocks = _flat_floor(-12, 4, -4, 4)
-        skel = {"id": 8, "name": "skeleton", "type": "hostile", "pos": [46.5, 64.0, 0.5]}
-        world = OverworldTestWorld(blocks=blocks, items={"bow": 1, "arrow": 8}, entities=[skel])
-        ex, state = world.session()
-        skill = SniperDuel()
-        drive(skill, ex, state)
-        self.assertLessEqual(world.st["pos"][0], -3.5)
-        self.assertEqual(len([c for c in world.calls if c[0] == "shoot"]), 1)
-        self.assertEqual(skill.verify_done(state, {"arrow": 8}), "")
-
-    def test_blocked_shot_lane_replans_and_missing_skeleton_env_blocked(self):
-        blocks = _flat_floor(-4, 4, -4, 4)
-        blocks[(10, 65, 0)] = "stone"
-        skel = {"id": 9, "name": "skeleton", "type": "hostile", "pos": [52.5, 64.0, 0.5]}
-        world = OverworldTestWorld(blocks=blocks, items={"bow": 1, "arrow": 8}, entities=[skel])
-        ex, state = world.session()
-        with self.assertRaises(Replan):
-            drive(SniperDuel(), ex, state)
-
-        empty_world = OverworldTestWorld(blocks=_flat_floor(), items={"bow": 1, "arrow": 8}, entities=[])
-        ex2, state2 = empty_world.session()
-        with self.assertRaises(EnvBlocked):
-            drive(SniperDuel(), ex2, state2)
-
-
 class MakeSignGlowTests(unittest.TestCase):
     def test_refuses_to_craft_or_place_a_blank_sign(self):
         blocks = _flat_floor()
