@@ -37,6 +37,13 @@ _BLOCK_CACHE_AIR_TTL = 5.0
 _BLOCK_CACHE_VOLATILE_TTL = 1.5
 _BLOCK_CACHE_CAPACITY = 4096
 _AIR_BLOCKS = frozenset({"air", "cave_air", "void_air"})
+# v1.3.27 /get_section 只给方块名（埋住的格统一报 "occluded"），不给状态、硬度、能否挖。
+# 只有"没有方块状态、本来就挖不动"的方块能从方块名原样还原出 /get_block 的全部字段
+# （minecraft-data pc/1.21.11 blocks.json：states 为空且 diggable=false；canDigBlock 先看 diggable，恒为 false）。
+# 其它方块照旧逐格 /get_block，语义不变。
+_SECTION_EXACT: dict[str, float] = {"air": 0.0, "cave_air": 0.0, "void_air": 0.0, "bedrock": -1.0}
+_SECTION_MIN_CELLS = 6         # 一批里同一区块段至少这么多格没缓存才整段拿
+_SECTION_MAX_PER_BATCH = 4     # 每批最多拿几段（网关限每个 bot 20 段/秒）
 _FLUID_BLOCKS = frozenset({"water", "lava", "flowing_water", "flowing_lava", "bubble_column",
                            "kelp", "kelp_plant", "seagrass", "tall_seagrass"})
 _FLUID_ITEMS = frozenset({"bucket", "water_bucket", "lava_bucket", "powder_snow_bucket",
@@ -164,7 +171,8 @@ CODE_CLASS: dict[str, str] = {
 }
 
 # v1.3.3 以后才有的可选接口：旧部署返回 unknown_api 时只记为不支持，不按 FATAL 终止（见 Client.call）
-OPTIONAL_ROUTES: frozenset[str] = frozenset({"control", "look"})
+# v1.3.27 /get_section：旧部署（含 11-23 版本地网关）没有，批量查块退回逐格
+OPTIONAL_ROUTES: frozenset[str] = frozenset({"control", "look", "get_section"})
 
 # 每个动作的 HTTP 超时（秒）：API 是阻塞式，超时 < 动作时长会误判失败
 ACTION_TIMEOUT = {
@@ -949,6 +957,10 @@ class Client:
             return out
 
         is_bg = self._is_background_thread()
+        if len(missing) >= _SECTION_MIN_CELLS and self._route_support.get("get_section") is not False:
+            missing = self._fill_from_sections(missing, out, use_cache=use_cache, is_bg=is_bg)
+            if not missing:
+                return out
 
         def _fetch_one(cell: tuple[int, int, int]) -> tuple[tuple[int, int, int], dict]:
             try:
@@ -978,6 +990,96 @@ class Client:
             for k, val in pool.map(_fetch_one, missing):
                 out[k] = val
         return out
+
+    def get_section(self, pos=None, *, section=None, encoding: str = "rle") -> dict:
+        """v1.3.27 §3.4.1：一次取 16×16×16 区块段的方块名（只读、不占动作锁、防矿透）。
+
+        section=(cx, cy, cz) 或 pos=世界坐标；都不给时取 bot 所在区块段。旧部署抛 unsupported_api。
+        """
+        body: dict = {"encoding": encoding}
+        if section is not None:
+            body["cx"], body["cy"], body["cz"] = (int(v) for v in section)
+        elif pos is not None:
+            body["pos"] = list(pos)[:3]
+        return self.call("get_section", body, timeout=10)
+
+    @staticmethod
+    def _section_names(res: dict) -> Optional[list[str]]:
+        """把 get_section 结果解成 4096 个方块名（yzx 顺序）；格式不对返回 None。"""
+        palette, data = res.get("palette"), res.get("data")
+        if not isinstance(palette, list) or not isinstance(data, list) or res.get("order", "yzx") != "yzx":
+            return None
+        try:
+            if res.get("encoding", "rle") == "flat":
+                names = [palette[int(i)] for i in data]
+            else:
+                names = []
+                for idx, run in data:
+                    names.extend([palette[int(idx)]] * int(run))
+        except (TypeError, ValueError, IndexError):
+            return None
+        return names if len(names) == 4096 else None
+
+    def _fill_from_sections(self, missing: list[_Cell], out: dict, *, use_cache: bool, is_bg: bool) -> list[_Cell]:
+        """批量查块的整段快路：同一区块段缺得多时整段拿一次，只收能原样还原 /get_block 的格。
+
+        出任何错（旧网关、限流、超出范围、断线……）都不抛，剩下的格照旧逐格查，错误语义不变。
+        返回还要逐格查的格。
+        """
+        groups: dict[_Cell, list[_Cell]] = {}
+        for cell in missing:
+            groups.setdefault((cell[0] >> 4, cell[1] >> 4, cell[2] >> 4), []).append(cell)
+        picked = sorted((g for g in groups.items() if len(g[1]) >= _SECTION_MIN_CELLS),
+                        key=lambda g: -len(g[1]))[:_SECTION_MAX_PER_BATCH]
+        if not picked:
+            return missing
+        done: set[_Cell] = set()
+        for sec, cells in picked:
+            with self._block_cache_lock:
+                revision = self._block_cache_revision
+            try:
+                if is_bg:
+                    with self.background_observation():
+                        res = self.get_section(section=sec)
+                else:
+                    res = self.get_section(section=sec)
+            except ApiError as err:
+                if err.code in ("unsupported_api", "rate_limited"):
+                    break
+                continue
+            except Exception:  # 快路不能比逐格更脆：任何意外都交回逐格
+                break
+            names = self._section_names(res) if isinstance(res, dict) else None
+            origin = res.get("origin") if names else None
+            if names is None or list(origin or []) != [sec[0] * 16, sec[1] * 16, sec[2] * 16]:
+                continue
+            now = time.monotonic()
+            fresh: list[tuple[_Cell, dict]] = []
+            for cell in cells:
+                name = names[((cell[1] & 15) << 8) | ((cell[2] & 15) << 4) | (cell[0] & 15)]
+                hardness = _SECTION_EXACT.get(name)
+                if hardness is None:
+                    continue
+                block = {"name": name, "pos": list(cell), "properties": {}, "diggable": False,
+                         "hardness": hardness, "harvest_tool_ok": False}
+                out[cell] = block
+                done.add(cell)
+                fresh.append((cell, block))
+            if use_cache and self.cfg.block_cache_ttl_s > 0 and fresh:
+                with self._block_cache_lock:
+                    # 读的途中挖/放过方块就不进缓存，免得把旧的空气写回去
+                    if self._block_cache_revision == revision:
+                        for cell, block in fresh:
+                            if cell in self._block_reads:
+                                continue
+                            ttl = _BLOCK_CACHE_AIR_TTL if block["name"] in _AIR_BLOCKS else _BLOCK_CACHE_STATIC_TTL
+                            self._block_cache[cell] = (now, ttl, copy.deepcopy(block))
+                            self._block_cache.move_to_end(cell)
+                        while len(self._block_cache) > _BLOCK_CACHE_CAPACITY:
+                            self._block_cache.popitem(last=False)
+        if done:
+            card_hit("GW-1327", "整段查块代替逐格查询")
+        return [c for c in missing if c not in done]
 
     def get_entities(self, radius=32, types=None) -> dict:
         body: dict = {"radius": radius}
@@ -1064,9 +1166,14 @@ class Client:
                     radius = 2 if fluid else self._edit_radius_locked(actual) if column else 1
                     self._evict_blocks_locked(actual, radius, column)
 
-    def dig(self, pos, collect=True, *, stop_on=None) -> dict:
+    def dig(self, pos, collect=True, *, tool=None, stop_on=None) -> dict:
+        """tool（v1.3.27）：None/"auto" 网关自动挑最快的、同速保留手上的；"hand" 不换手上的东西；
+        具体物品名（"shears"、"diamond_pickaxe"）背包没有时在寻路前就报 missing_item。"""
         pos = list(pos) if pos is not None else None
-        return self._block_action("dig", {"pos": pos, "collect": collect}, pos, stop_on=stop_on)
+        body: dict = {"pos": pos, "collect": collect}
+        if tool:
+            body["tool"] = tool
+        return self._block_action("dig", body, pos, stop_on=stop_on)
 
     def place(self, item, pos=None, *, stop_on=None) -> dict:
         body: dict = {"item": item}
@@ -1098,9 +1205,12 @@ class Client:
         return self._block_action("use_item", body, pos, stop_on=stop_on)
 
     def attack(self, entity_id, timeout_ms=20000, *, max_hits=None, interval_ms=None,
-               chase=None, feedback=None, stop_on=None) -> dict:
+               chase=None, feedback=None, weapon=None, stop_on=None) -> dict:
         # v1.3.11 §4.6 + PR #4 (937045f)：max_hits / interval_ms / chase=false 原地挥刀 / feedback=true 回执
+        # v1.3.27：weapon None/"auto" 按伤害挑剑斧三叉戟重锤；"hand" 不换；具体物品名没有时报 missing_item。返回体带实际用的 weapon
         body: dict = {"entity_id": entity_id}
+        if weapon:
+            body["weapon"] = weapon
         if timeout_ms is not None:
             body["timeout"] = timeout_ms
         if max_hits is not None:
