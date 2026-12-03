@@ -3886,15 +3886,37 @@ class SmeltIron(Skill):
             scope = state.world_scope()
             target = {"pos": pos}
             since = _smelt_event_cursor(ex, state)
-            try:
-                view = yield from _inspect_station(ex, state, target, station_kind=block_name, retries=0)
-            except Replan as exc:
-                cause = window_open_timeout(exc)
-                if (cause is None or cause.code != "window_timeout" or state.world_scope() != scope
-                        or not book.record_unleased_iron_window_timeout(pos, block_cell(stance["pos"]), scope=scope)):
-                    raise
-                card_hit("C-194", "无租约旧炉只读开窗超时，暂缓同站位并继续搜索")
-                yield rec("window_view", target=target, error_code=cause.code, error_msg=str(exc))
+            origin = block_cell(stance["pos"])
+            epoch, hurt_at = ex._preempt_epoch, state.last_hurt_at
+            view = None
+            for attempt in range(2):
+                try:
+                    view = yield from _inspect_station(ex, state, target, station_kind=block_name, retries=0)
+                except Replan as exc:
+                    cause = window_open_timeout(exc)
+                    if (cause is None or state.world_scope() != scope
+                            or ex._preempt_epoch != epoch or state.last_hurt_at != hurt_at):
+                        raise
+                    failed = rec("window_view", target=target, error_code=cause.code, error_msg=str(exc))
+                    if attempt == 0 and cause.code == "no_window":
+                        # no_window is REPLAN in Executor; yield before the explicit second open.
+                        yield failed
+                        time.sleep(0.3)
+                        current = _furnace_stance(ex, state, dim)
+                        if (state.world_scope() != scope or ex._preempt_epoch != epoch
+                                or state.last_hurt_at != hurt_at or block_cell(current["pos"]) != origin
+                                or not _verified_iron_window_stance(ex, state, current, pos)):
+                            raise Replan("旧炉重试前站位不再安全或世界状态已变化") from None
+                        card_hit("C-575", "旧炉 no_window 后确认原站位可达并复开一次")
+                        continue
+                    if not book.record_unleased_iron_window_timeout(pos, origin, scope=scope):
+                        raise
+                    if cause.code != "window_timeout":
+                        card_hit("C-575", "旧炉开窗失败已按站位退避，继续检查下一炉")
+                    card_hit("C-194", "无租约旧炉只读开窗超时，暂缓同站位并继续搜索")
+                    yield failed
+                break
+            if view is None:
                 continue
             book.clear_unleased_iron_window_backoff(pos, scope=scope)
             self._station_kind = block_name

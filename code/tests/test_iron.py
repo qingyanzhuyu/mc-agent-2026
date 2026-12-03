@@ -2118,6 +2118,71 @@ class SmeltIronTests(unittest.TestCase):
             self.assertEqual(state.count("iron_ingot"), 3)
             self.assertFalse(any(op == "dig" for op, _ in world.calls))
 
+    def test_old_furnace_no_window_retries_in_place_and_recovers_smelting_batch(self):
+        old = (2, 64, 0)
+        world = IronWorld(items={}, blocks={old: "furnace"})
+        ex, state = world.session()
+        with patch.object(world, "window_view", side_effect=[
+            ApiError("no_window", "furnace did not open a GUI"),
+            view(input_count=1), view(output=1), view(),
+        ]) as opens:
+            drive(SmeltIron(count=1), ex, state)
+
+        self.assertEqual([tuple(c.args[0]["pos"]) for c in opens.call_args_list], [old] * 4)
+        self.assertEqual(state.count("iron_ingot"), 1)
+        self.assertFalse(any(op in ("move_to", "dig", "place") for op, _ in world.calls))
+
+    def test_old_furnace_repeated_no_window_defers_that_stance_and_collects_from_next(self):
+        old, other = (2, 64, 0), (0, 64, 2)
+        world = IronWorld(items={}, blocks={old: "furnace", other: "furnace"})
+        ex, state = world.session()
+        book = lease_book_for(state)
+        with patch.object(book, "_clock", return_value=100.0), patch.object(
+            world, "window_view", side_effect=[
+                ApiError("no_window", "furnace did not open a GUI"),
+                ApiError("no_window", "furnace did not open a GUI"),
+                view(output=1),
+            ],
+        ) as opens:
+            drive(SmeltIron(count=1), ex, state)
+            self.assertEqual(book.unleased_iron_window_retry_mode(
+                old, block_cell(state.pos), scope=state.world_scope(),
+            ), "deferred")
+
+        self.assertEqual([tuple(c.args[0]["pos"]) for c in opens.call_args_list], [old, old, other])
+        self.assertEqual([tuple(data["target"]["pos"]) for op, data in world.calls if op == "window_act"], [other])
+        self.assertEqual(state.count("iron_ingot"), 1)
+
+    def test_old_furnace_legacy_gui_timeout_skips_to_next_furnace(self):
+        old, other = (2, 64, 0), (0, 64, 2)
+        world = IronWorld(items={}, blocks={old: "furnace", other: "furnace"})
+        ex, state = world.session()
+        with patch.object(world, "window_view", side_effect=[
+            ApiError("timeout", "Event windowOpen did not fire within timeout of 20000ms"),
+            view(output=1),
+        ]) as opens:
+            drive(SmeltIron(count=1), ex, state)
+
+        self.assertEqual([tuple(c.args[0]["pos"]) for c in opens.call_args_list], [old, other])
+        self.assertEqual(state.count("iron_ingot"), 1)
+
+    def test_old_furnace_no_window_does_not_retry_after_safety_preemption(self):
+        old = (2, 64, 0)
+        world = IronWorld(items={}, blocks={old: "furnace"})
+        ex, state = world.session()
+        skill = SmeltIron(count=1)
+        with patch.object(world, "window_view", side_effect=[
+            ApiError("no_window", "furnace did not open a GUI"), view(output=1),
+        ]) as opens:
+            self.assertFalse(skill.step(ex, state))
+            ex.emergency("hurt")
+            with self.assertRaises(Replan):
+                drive(skill, ex, state)
+        opens.assert_called_once()
+        self.assertEqual(lease_book_for(state).unleased_iron_window_retry_mode(
+            old, block_cell(state.pos), scope=state.world_scope(),
+        ), "normal")
+
     def test_old_furnace_timeout_skips_to_next_furnace_and_allows_verified_new_stance(self):
         old, other = (5, 64, 0), (3, 64, 2)
         arrived = [3.5, 64, 0.5]
@@ -2231,14 +2296,17 @@ class SmeltIronTests(unittest.TestCase):
 
         for error in (
             ApiError("window_timeout", "windowOpen", {"cause": "hurt"}),
-            ApiError("timeout", "Event windowOpen did not fire within timeout of 20000ms"),
+            ApiError("no_window", "furnace did not open a GUI", {"cause": "hurt"}),
+            ApiError("no_window", "furnace did not open a GUI", {"interrupted_by": "death"}),
+            ApiError("no_window", "furnace did not open a GUI", {"cause": "server_changed"}),
+            ApiError("timeout", "generic timeout"),
             transport_timeout,
         ):
             with self.subTest(error=error):
                 world = IronWorld(items={}, blocks={old: "furnace", other: "furnace"}, views=[view(output=1)])
                 ex, state = world.session()
                 with patch.object(world, "window_view", side_effect=error) as opens:
-                    with self.assertRaisesRegex(Replan, "window_timeout|timeout|network"):
+                    with self.assertRaisesRegex(Replan, "no_window|window_timeout|timeout|network"):
                         drive(SmeltIron(count=1), ex, state)
                     opens.assert_called_once()
                 with patch.object(world, "window_act", side_effect=ApiError("window_timeout", "windowOpen")) as acts:

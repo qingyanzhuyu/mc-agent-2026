@@ -2,9 +2,12 @@
 import unittest
 from unittest.mock import patch
 
+from mcagent.client import ApiError
 from mcagent.runtime import EnvBlocked
 from mcagent.skills import iron
+from mcagent.skills.furnace_lease import IronWindowDeferred, lease_book_for
 from mcagent.skills.iron_trip import craft_trip_gear, dry_trip_status, trip_picks
+from mcagent.skills.sightline import block_cell
 from mcagent.skills.testing import GridWorld, drive
 from mcagent.skills.world_memo import memo_for
 from test_iron import ProspectingWorld, view
@@ -233,6 +236,27 @@ class LongIronTripTests(unittest.TestCase):
         world.st['in_water'] = True
         with self.assertRaisesRegex(iron._TripRetreat, '未确认干燥井下作业站位'):
             skill._trip_site(ex, state)
+
+    def test_trip_furnace_no_window_defers_without_loading_materials(self):
+        furnace = (1, 33, 0)
+        world = TripWorld(y=33, items={'raw_iron': 4, 'coal': 1})
+        world.blocks[furnace] = 'furnace'
+        ex, state = world.session()
+        skill = iron.SmeltIron(count=12)
+        skill._begin_trip(ex, state, state.st)
+        with patch.object(world, 'window_view', side_effect=ApiError(
+            'no_window', 'furnace did not open a GUI',
+        )) as opens, self.assertRaises(IronWindowDeferred):
+            drive(skill.start_smelt_lease(ex, state, count=4), ex)
+
+        opens.assert_called_once()
+        book = lease_book_for(state)
+        self.assertEqual(book.unleased_iron_window_retry_mode(
+            furnace, block_cell(state.pos), scope=state.world_scope(),
+        ), 'deferred')
+        self.assertEqual(book.active_leases(), [])
+        self.assertNotIn('window/act', ex.acts)
+        self.assertEqual((state.count('raw_iron'), state.count('coal')), (4, 1))
 
     def test_trip_furnace_checks_positionless_status_after_loading_raw_iron(self):
         for mob_pos, distance, fuel_loaded in (([2.1, 26, 0.5], 7.2, True),

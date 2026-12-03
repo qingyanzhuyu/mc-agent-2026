@@ -610,6 +610,9 @@ def window_open_timeout(exc: Replan) -> ApiError | None:
     if (extra.get("interrupted_by") or extra.get("dimension_changed")
             or extra.get("cause") in ("hurt", "death", "server_changed")):
         return None
+    if cause.code == "no_window":
+        card_hit("C-575", "已核验熔炉未打开界面，纳入开窗恢复")
+        return cause
     if cause.code == "window_timeout" or (
         cause.code in ("timeout", "bad_args") and "windowopen" in cause.message.lower()
         and "did not fire within timeout" in cause.message.lower()
@@ -621,7 +624,7 @@ def window_open_timeout(exc: Replan) -> ApiError | None:
 def view_iron_lease(
     ex: Executor, target: dict, book: FurnaceLeaseBook, lease: FurnaceLease,
 ) -> Generator[dict, None, dict]:
-    """Open an already checked iron station once; only a confirmed GUI timeout defers it."""
+    """Open an already checked iron station once; only a GUI open failure defers it."""
     if book.iron_window_deferred(lease):
         raise IronWindowDeferred(f"熔炉 {lease.pos} 开窗暂缓")
     try:
