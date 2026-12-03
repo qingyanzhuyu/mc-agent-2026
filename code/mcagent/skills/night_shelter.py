@@ -1195,13 +1195,17 @@ def _landing_cells(cell: Cell) -> tuple[Cell, Cell, Cell]:
     return (x, y - 1, z), cell, (x, y + 1, z)
 
 
+def _has_dry_clearance(feet: Any, head: Any) -> bool:
+    return all(is_clear_space(blk) and not _is_coastal_water(blk) for blk in (feet, head))
+
+
 def _is_dry_landing(snap: Mapping[Cell, dict], cell: Cell, *, soft: bool = False) -> bool:
     below, feet, head = _landing_cells(cell)
     floor = snap.get(below)
     return (
         (_block_name(floor) in _SOFT_DIG_BLOCKS and _can_dig_cell(floor, has_pick=False)[0]
          if soft else _block_name(floor) in _LANDING_FLOORS and _is_solid_stable(floor))
-        and all(is_clear_space(blk) and not _is_coastal_water(blk) for blk in (snap.get(feet), snap.get(head)))
+        and _has_dry_clearance(snap.get(feet), snap.get(head))
     )
 
 
@@ -2014,14 +2018,19 @@ class NightShelter(Skill):
             or not nav_control._sweep(pos) <= swept
         )):
             reject("未在核验格站稳或安全状态变化")
+        below, feet, head = _landing_cells(here)
         snap = voxel_cache_for(state).get_blocks_batch(
-            ex.client, _landing_cells(here), dimension=state_dim(state), force=True,
+            ex.client, (below, feet, head), dimension=state_dim(state), force=True,
         )
         st = state.refresh_status(ex.client, max_age_s=0)
         pos = _entry_position(st)
+        floor = snap.get(below)
+        # Confirm current footing without using the stricter prospective landing checks.
         if (unsafe(st) or st.get("on_ground") is not True or block_cell(pos) != here
-                or not _is_dry_landing(snap, here)):
+                or not _is_solid_non_fluid(floor) or not _has_dry_clearance(snap.get(feet), snap.get(head))):
             reject("未确认落脚格承重与净空")
+        if not _is_dry_landing(snap, here):
+            card_hit("C-476", f"已站稳于 {_block_name(floor)}，继续避难选址")
         # Keep the entry guarded through the following preflight and its yield.
         state._night_shelter_entry_hold = _EntryHold(
             scope, (pos,), time.monotonic() + _ENTRY_EDGE_HOLD_S, move_spent=move_spent,
