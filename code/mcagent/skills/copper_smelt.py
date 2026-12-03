@@ -36,6 +36,7 @@ _STONE = _ingredient_items(_STONE_INGREDIENT)
 _PICKUP_RADIUS = 48
 _WAIT_RADIUS = 16
 _PICKUP_PAUSE = 60
+_PICKUP_ROUTE_PAUSES = (_PICKUP_PAUSE, 600, 1200, 2400)
 _LOAD_PAUSE = 45
 _REPEATED_FAILURE_PAUSE = 180
 _MIN_BATCH = 3
@@ -292,13 +293,12 @@ def _load_at_stance(ex, state, st, scope, epoch):
 def _defer_pickup(state, scope, lease: FurnaceLease, *origins, route_failure=False):
     now = monotonic()
     delays = {key: until for key, until in _pickup_backoffs.get(state, {}).items() if until > now and key[0] == scope}
-    if route_failure and lease.approach_failures:
-        lease.approach_failures = 0
-        delays[(scope, lease.pos, None)] = now + _REPEATED_FAILURE_PAUSE
-        card_hit("C-473", "同一铜炉的接近或回收复核连续两次失败，暂停回收 180 秒")
+    if route_failure:
+        lease.approach_failures += 1
+        pause = _PICKUP_ROUTE_PAUSES[min(lease.approach_failures, len(_PICKUP_ROUTE_PAUSES)) - 1]
+        delays[(scope, lease.pos, None)] = now + pause
+        card_hit("C-559", f"铜炉连续 {lease.approach_failures} 次回收路线失败，整炉退避 {pause} 秒")
     else:
-        if route_failure:
-            lease.approach_failures = 1
         delays.update({(scope, lease.pos, origin): now + _PICKUP_PAUSE for origin in origins})
     _pickup_backoffs[state] = delays
 
@@ -321,7 +321,10 @@ def _pickup(ex, state, st, lease, scope, epoch, *, local_pickup_only):
         if not _can_work(state, st, lease.dimension):
             _defer_pickup(state, scope, lease, origin)
             raise Replan("铜炉非原地可达，先处理铁料")
-        stand = _find_adjacent_stand(ex, lease.pos, origin=st["pos"], max_dist=_PICKUP_RADIUS)
+        stand = _find_adjacent_stand(
+            ex, lease.pos, origin=st["pos"], max_dist=_PICKUP_RADIUS,
+            stand_filter=lambda feet: _reachable(ex, {"pos": feet, "sneaking": st.get("sneaking")}, lease.pos),
+        )
         state.invalidate_inventory()
         state.refresh_inventory(ex.client)
         st = _fresh_stance(ex, state, scope, epoch)
@@ -336,21 +339,26 @@ def _pickup(ex, state, st, lease, scope, epoch, *, local_pickup_only):
         if shelter_at_stance(state, st) is not None:
             _defer_pickup(state, scope, lease, origin)
             raise Replan("避难所内铜炉不可原地交互")
-        dest, rng = ([stand[0] + 0.5, stand[1], stand[2] + 0.5], 1) if stand else (list(lease.pos), 2)
+        if stand is None:
+            _defer_pickup(state, scope, lease, route_failure=True)
+            card_hit("C-559", "铜炉周围没有确认视线通畅的安全站位，不盲走到炉边")
+            raise Replan("铜炉周围没有视线通畅的安全站位")
+        dest = [stand[0] + 0.5, stand[1], stand[2] + 0.5]
+        card_hit("C-559", "移动到已确认可交互的铜炉站位中心并复查落地")
         if distance > _WAIT_RADIUS:
             card_hit("C-048", f"回收旧半径外的到期铜炉（{distance:.1f} 格）")
         try:
-            result = ex.move_to(pos=dest, rng=rng, timeout=25, retries=0, stop_on=("hurt", "death"))
+            result = ex.move_to(pos=dest, rng=0, timeout=25, retries=0, stop_on=("hurt", "death"))
         except Replan as err:
             if _recoverable(err, _MOVE_ERRORS):
-                after = _fresh_stance(ex, state, scope, epoch)
-                _defer_pickup(state, scope, lease, origin, block_cell(after["pos"]), route_failure=True)
+                _fresh_stance(ex, state, scope, epoch)
+                _defer_pickup(state, scope, lease, route_failure=True)
             raise
         yield rec("move_to", result, pos=dest, reason="copper_pickup")
         _check_receipt(result)
         st = _fresh_stance(ex, state, scope, epoch, settle=True)
         if not _reachable(ex, st, lease.pos):
-            _defer_pickup(state, scope, lease, origin, block_cell(st["pos"]), route_failure=True)
+            _defer_pickup(state, scope, lease, route_failure=True)
             raise Replan("铜炉移动结束但未进入交互距离")
 
     def check_pickup():
@@ -368,7 +376,7 @@ def _pickup(ex, state, st, lease, scope, epoch, *, local_pickup_only):
             reason = "不再可从当前站位交互"
         else:
             return now
-        _defer_pickup(state, scope, lease, origin, block_cell(now["pos"]), route_failure=True)
+        _defer_pickup(state, scope, lease, route_failure=True)
         card_hit("C-498", f"铜炉{reason}，触发回收退避")
         raise Replan(f"铜炉{reason}")
 

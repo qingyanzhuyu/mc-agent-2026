@@ -315,8 +315,49 @@ class CopperAgeSmeltingTests(unittest.TestCase):
         self.assertEqual(world.sections["input"], [{"name": "raw_copper", "count": 8}])
         self.assertEqual(lease_book_for(state).get_lease(FURNACE).count, 8)
 
-    def test_two_failed_pickup_routes_defer_the_same_furnace_for_180_seconds(self):
-        for code in ("stalled", "path_not_found"):
+    def test_pickup_skips_vine_occluded_stand_and_waits_for_exact_landing(self):
+        blocks = {
+            FURNACE: "furnace", (8, 63, 2): "stone",
+            (1, 63, 2): "stone", (1, 64, 2): "vine", (1, 65, 2): "vine",
+            (-1, 63, 2): "stone",
+        }
+        world = CopperFurnaceWorld({}, blocks=blocks, pos=(8.5, 64, 2.5))
+        ex, state = world.session()
+        ready_copper(world, state)
+
+        def move(*_xz, pos, rng, **kwargs):
+            # Range 1 can report success next to the requested cell, before landing.
+            dest = list(pos) if rng == 0 else [pos[0] + 1, pos[1] + 0.4, pos[2]]
+            world.st.update(pos=dest, on_ground=False)
+            return {"pos": dest}
+
+        def land(_delay):
+            world.st["on_ground"] = True
+
+        with patch.object(world, "move_to", side_effect=move) as request, \
+                patch("mcagent.skills.field.time.sleep", side_effect=land):
+            drive(SmeltCopper(), ex, state)
+        self.assertEqual(request.call_args.kwargs["pos"], [-0.5, 64, 2.5])
+        self.assertEqual(request.call_args.kwargs["rng"], 0)
+        self.assertEqual(world.ops, [("take", "copper_ingot", FURNACE)])
+
+    def test_pickup_never_moves_to_furnace_without_a_visible_stand(self):
+        blocks = {
+            FURNACE: "furnace", (8, 63, 2): "stone",
+            (1, 63, 2): "stone", (1, 64, 2): "vine", (1, 65, 2): "vine",
+        }
+        world = CopperFurnaceWorld({}, blocks=blocks, pos=(8.5, 64, 2.5))
+        ex, state = world.session()
+        lease = ready_copper(world, state)
+
+        with self.assertRaises(Replan):
+            drive(SmeltCopper(), ex, state)
+        self.assertEqual(ex.acts, [])
+        self.assertIs(lease_book_for(state).get_lease(FURNACE), lease)
+        self.assertFalse(SmeltCopper().can_start(state))
+
+    def test_failed_pickup_routes_escalate_furnace_wide_across_expiry(self):
+        for code in ("stalled", "path_not_found", None):
             with self.subTest(code=code):
                 world = CopperFurnaceWorld({}, pos=(12.5, 64, 0.5))
                 ex, state = world.session()
@@ -326,28 +367,27 @@ class CopperAgeSmeltingTests(unittest.TestCase):
 
                 def miss(*args, **kwargs):
                     world.st["pos"][0] += 2
+                    if code is None:
+                        return {"pos": list(world.st["pos"])}
                     raise ApiError(code, "stalled_early" if code == "stalled" else "no path")
 
                 with patch("mcagent.skills.copper_smelt.monotonic", side_effect=lambda: now), \
                         patch.object(world, "move_to", side_effect=miss) as move:
-                    for attempt in range(2):
+                    for attempt, delay in enumerate((60, 600, 1200), start=1):
                         choice = planner._choose_copper_work(state, state.snapshot())
                         self.assertEqual(choice.skill.name, COPPER_BATCH)
-                        with self.assertRaises(Replan):
+                        with self.assertRaisesRegex(Replan, "铜炉移动结束但未进入交互距离" if code is None else "."):
                             drive(choice.skill, ex, state)
-                        if attempt == 0:
-                            self.assertFalse(SmeltCopper().can_start(state))
-                            now += 60
-                    state.set_status({**world.status(), "pos": [13.5, 64, 0.5]})
-                    self.assertIsNone(planner._choose_copper_work(state, state.snapshot()))
-                    now += 179
-                    self.assertFalse(SmeltCopper().can_start(state))
-                    self.assertEqual(move.call_count, 2)
-                    self.assertIs(lease_book_for(state).get_lease(FURNACE), lease)
-                    now += 1
+                        world.st["pos"][0] += 1  # A different origin must not bypass this furnace's backoff.
+                        state.set_status(world.status())
+                        now += delay - 1
+                        self.assertIsNone(planner._choose_copper_work(state, state.snapshot()))
+                        self.assertEqual(move.call_count, attempt)
+                        self.assertIs(lease_book_for(state).get_lease(FURNACE), lease)
+                        now += 1
                     self.assertTrue(SmeltCopper().can_start(state))
 
-    def test_two_failed_pickup_rechecks_defer_the_same_furnace_for_180_seconds(self):
+    def test_two_failed_pickup_rechecks_defer_the_same_furnace_for_600_seconds(self):
         origin = (12.5, 64, 0.5)
         for unsafe in (True, False):
             with self.subTest(unsafe=unsafe):
@@ -357,13 +397,13 @@ class CopperAgeSmeltingTests(unittest.TestCase):
                 now = 5000
                 with patch("mcagent.skills.copper_smelt.monotonic", side_effect=lambda: now):
                     for attempt in range(2):
-                        world.st.update(pos=list(origin), on_ground=True)
+                        world.st.update(pos=list(origin), in_water=False)
                         state.set_status(world.status())
                         self.assertTrue(SmeltCopper().can_start(state))
                         flow = SmeltCopper().run(ex, state)
                         self.assertEqual(next(flow)["op"], "move_to")
                         if unsafe:
-                            world.st["on_ground"] = False
+                            world.st["in_water"] = True
                         else:
                             self.assertEqual(next(flow)["op"], "window_view")
                             world.st["pos"] = [6.5, 64, 0.5]  # Displaced beyond reach after opening.
@@ -373,14 +413,13 @@ class CopperAgeSmeltingTests(unittest.TestCase):
 
                         if attempt == 0:
                             now += 59
-                            for pos in (world.st["pos"], origin):
-                                state.set_status({**world.status(), "pos": list(pos), "on_ground": True})
-                                self.assertFalse(SmeltCopper().can_start(state), pos)
+                            state.set_status({**world.status(), "pos": [13.5, 64, 0.5], "in_water": False})
+                            self.assertFalse(SmeltCopper().can_start(state))
                             now += 1
 
-                    world.st.update(pos=[13.5, 64, 0.5], on_ground=True)
+                    world.st.update(pos=[13.5, 64, 0.5], in_water=False)
                     state.set_status(world.status())
-                    now += 179
+                    now += 599
                     self.assertFalse(SmeltCopper().can_start(state))
                     now += 1
                     self.assertTrue(SmeltCopper().can_start(state))

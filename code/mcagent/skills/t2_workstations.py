@@ -39,12 +39,15 @@ _MERCHANTS = ("villager", "wandering_trader")
 _MERCHANT_SCAN = dict(label="村民或流浪商人", pred="villager", wake_on="chunk_moved")
 
 
-def _find_adjacent_stand(ex, pos, *, origin=None, max_dist: Optional[float] = None):
+def _find_adjacent_stand(ex, pos, *, origin=None, max_dist: Optional[float] = None, stand_filter=None):
     bx, by, bz = _cell(pos)
     for dy in (0, -1, 1):
         for dx, dz in _ADJACENT:
             cand = (bx + dx, by + dy, bz + dz)
-            if (origin is None or max_dist is None or math.dist(origin, (cand[0] + 0.5, cand[1], cand[2] + 0.5)) <= max_dist) and _standable_cell(ex, cand):
+            feet = (cand[0] + 0.5, cand[1], cand[2] + 0.5)
+            if origin is not None and max_dist is not None and math.dist(origin, feet) > max_dist:
+                continue
+            if _standable_cell(ex, cand) and (stand_filter is None or stand_filter(feet)):
                 return cand
     return None
 
