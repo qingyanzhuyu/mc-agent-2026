@@ -2204,7 +2204,8 @@ class RulePlanner:
         seen: set[str],
     ) -> tuple[Optional[Skill], str]:
         """深度优先展开 `goal` 未满足的 `prereq_goals`（工具/工作站耗尽或死后丢失时自动补造）。"""
-        if not goal_opportunity_available(goal, state, allow_diamond_prereqs=self._allow_diamond_prereqs):
+        if not goal_opportunity_available(goal, state, completed_advs=self.completed_advancements,
+                                          allow_diamond_prereqs=self._allow_diamond_prereqs):
             return None, ""
         for pid in goal.active_prereqs(state):
             parent = self.ledger_map.get(pid)
@@ -2212,7 +2213,8 @@ class RulePlanner:
                 continue
             if is_prereq_satisfied(parent, state, self.completed_advancements):
                 continue
-            if not goal_opportunity_available(parent, state, allow_diamond_prereqs=self._allow_diamond_prereqs):
+            if not goal_opportunity_available(parent, state, completed_advs=self.completed_advancements,
+                                              allow_diamond_prereqs=self._allow_diamond_prereqs):
                 continue
             if goal_env_hold(parent.id, state):
                 continue
@@ -2327,7 +2329,8 @@ class RulePlanner:
             )
             if not restoring_pick and is_goal_achieved(goal, state, self.completed_advancements):
                 return None, f"目标 {goal.id} 已达成"
-            if not goal_opportunity_available(goal, state, allow_diamond_prereqs=self._allow_diamond_prereqs):
+            if not goal_opportunity_available(goal, state, completed_advs=self.completed_advancements,
+                                              allow_diamond_prereqs=self._allow_diamond_prereqs):
                 return None, f"目标 {goal.id} 尚缺现场机会或物资"
         opportunity_reasons: list[tuple[str, str]] = []
         ranked = self._rank(state, opportunity_reasons=opportunity_reasons, record_env_miss=record_env_miss)

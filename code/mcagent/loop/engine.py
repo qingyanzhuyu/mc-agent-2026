@@ -50,7 +50,7 @@ from ..skills.surface_return import (
 )
 from ..skills.voxel_cache import get_block_snapshot
 from ..skills.world_memo import (
-    BIOME_BLOCK_FINGERPRINTS, PALE_GARDEN_DENSE_FINGERPRINTS, SIGN_BLOCKS,
+    BIOME_BLOCK_FINGERPRINTS, PALE_GARDEN_DENSE_FINGERPRINTS, PUMPKIN_BLOCKS, SIGN_BLOCKS,
     entity_landmark_tags, memo_for, structure_fingerprints_for,
 )
 from .auditor import SoakObserver
@@ -197,7 +197,7 @@ def _roadside_structure_blocks(dimension: str) -> tuple[dict[str, tuple[str, ...
     """Return disjoint sparse-structure and secondary radar request types and tags."""
     overworld = dimension == "overworld"
     rare: dict[str, tuple[str, ...]] = {"nether_portal": ()} if overworld else {}
-    secondary: dict[str, tuple[str, ...]] = {}
+    secondary: dict[str, tuple[str, ...]] = dict.fromkeys(PUMPKIN_BLOCKS, ()) if overworld else {}
     ores = set(ores_for_dimension(dimension))
     for tag, names in structure_fingerprints_for(dimension).items():
         for name in names:

@@ -338,7 +338,7 @@ def campaign_tier_exclusions(
     state: State, ledger_map: Mapping[str, "GoalSpec"], completed_advs: Collection[str],
 ) -> dict[str, str]:
     """返回本拍战役不可选的战略根及原因；定向测试与战术展开不调用。"""
-    from ..loop.goals import IRON_OR_BETTER_PICKS, goal_landmarks_satisfied
+    from ..loop.goals import IRON_OR_BETTER_PICKS, goal_landmarks_satisfied, goal_opportunity_available
     from ..skills.t2_overworld import MakeSignGlow
 
     pick = best_pickaxe(state)
@@ -377,6 +377,10 @@ def campaign_tier_exclusions(
         if goal.tier not in ("T0_PREP", "T1"):
             if goal.id == "make_sign_glow" and not state.inventory_dirty and not MakeSignGlow.blocked(state):
                 card_hit("C-546", "铁镐前放行持荧光墨囊且已知近场告示牌的直接机会")
+                continue
+            if goal.id == "summon_iron_golem" and goal_opportunity_available(
+                goal, state, completed_advs=completed_advs,
+            ):
                 continue
             blocked[goal.id] = "铁器阶段未解锁（暂缓 T2–T4 支线）"
             card_hit("C-546", f"铁镐前按 tier 屏蔽 {goal.tier} 支线")
@@ -447,7 +451,9 @@ def collect_objective_candidates(
             g = iron_pick_restore_spec(g, state)
         if g.id in exclude_goals or goals_mod.is_goal_achieved(g, state, completed_advs, memo=memo):
             continue
-        if not goals_mod.goal_opportunity_available(g, state, memo=memo, allow_diamond_prereqs=bool(focus_goals)):
+        if not goals_mod.goal_opportunity_available(
+            g, state, memo=memo, completed_advs=completed_advs, allow_diamond_prereqs=bool(focus_goals),
+        ):
             if info := _unscouted_lava_suspension(g, state, status, memo):
                 suspended.append(info)
             continue
@@ -458,7 +464,7 @@ def collect_objective_candidates(
             suspended.append(info)
             continue
         if any(not goals_mod.goal_opportunity_available(
-            node, state, memo=memo, allow_diamond_prereqs=bool(focus_goals),
+            node, state, memo=memo, completed_advs=completed_advs, allow_diamond_prereqs=bool(focus_goals),
         ) for node in chain[:-1]):
             continue
         if focus_ids is None and _chain_required_landmarks(chain, state, memo):
@@ -631,7 +637,9 @@ def resolve_objective(
     memo = memo_for(state)
     status = state.snapshot()
     goal = goal.for_state(state)
-    if not goals_mod.goal_opportunity_available(goal, state, memo=memo, allow_diamond_prereqs=bool(focus_goals)):
+    if not goals_mod.goal_opportunity_available(
+        goal, state, memo=memo, completed_advs=completed_advs, allow_diamond_prereqs=bool(focus_goals),
+    ):
         if info := _unscouted_lava_suspension(goal, state, status, memo):
             return None, [f"目标 {goal_id} 当前被挂起：{info.message}（唤醒条件={info.wake_on}）"]
         missing = f"触发物资 {list(goal.prereq_items)}" if goal.requires_prereq_items_to_plan else "启动机会或物资"
@@ -640,7 +648,7 @@ def resolve_objective(
     if info := _side_target_suspension(goal, chain, state, status, memo):
         return None, [f"目标 {goal_id} 当前被挂起：{info.message}（唤醒条件={info.wake_on}）"]
     if any(not goals_mod.goal_opportunity_available(
-        node, state, memo=memo, allow_diamond_prereqs=bool(focus_goals),
+        node, state, memo=memo, completed_advs=completed_advs, allow_diamond_prereqs=bool(focus_goals),
     ) for node in chain[:-1]):
         return None, [f"目标 {goal_id} 的未完成前置尚缺启动机会或物资，请改选其他目标"]
     if not focus_goals and (unmet := _chain_required_landmarks(chain, state, memo)):

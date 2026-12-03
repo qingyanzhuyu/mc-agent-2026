@@ -40,7 +40,7 @@ from ..skills.world_memo import GoalEnvRank, WorldResourceMemo, memo_for
 from . import subgoals
 from .diamond_push import (
     DIAMOND_READINESS_GOALS, EXACT_SIDE_TARGET_GOALS, FULL_DIAMOND_ARMOR, diamond_cost, diamond_goal_needs_pick,
-    diamond_goal_priority, diamond_push_ready, diamond_survival_ready, next_diamond_armor,
+    diamond_goal_priority, diamond_push_ready, diamond_survival_ready, golem_opportunity_ready, next_diamond_armor,
     post_iron_core_active, post_iron_core_priority, side_target_confirmed_reachable,
 )
 from .goal_environment import goal_env_rank, goal_env_scope
@@ -1103,9 +1103,6 @@ GOALS: tuple[GoalSpec, ...] = (
         tier="T2",
         score=30,
         skill="summon_iron_golem",
-        prereq_goals=("smelt_iron",),
-        prereq_items=("carved_pumpkin|pumpkin>=1",),
-        requires_prereq_items_to_plan=True,
         done_advancements=("minecraft:adventure/summon_iron_golem",),
         budget_s=300.0,
         max_fails_per_ep=3,
@@ -2467,8 +2464,14 @@ def _crossbow_source_observed(state: State, memo: Any) -> bool:
 
 
 def goal_opportunity_available(
-    goal: GoalSpec, state: State, *, memo: Any = None, allow_diamond_prereqs: bool = False,
+    goal: GoalSpec, state: State, *, memo: Any = None, completed_advs: Collection[str] = (),
+    allow_diamond_prereqs: bool = False,
 ) -> bool:
+    if goal.id == "summon_iron_golem":
+        if not golem_opportunity_ready(state, completed_advs, memo=memo):
+            return False  # This opportunity never expands into a mining/smelting prerequisite.
+        card_hit("C-644", "钻石阶段已达且铁傀儡材料齐备，开放铁后优先目标")
+        return True
     if goal.id == "adventuring_time":
         return not OverworldExpedition.blocked(state)
     if (goal.id == "ol_betsy" and bare(state.st.get("dimension") or "overworld") == "overworld"
@@ -2965,7 +2968,9 @@ def _collect_unmet_chain(
             return True
         if node.id in suspended_goals or is_goal_stopped_out(node, ep_goal_fails, ep_goal_elapsed):
             return False
-        if not goal_opportunity_available(node, state, memo=memo, allow_diamond_prereqs=allow_diamond_prereqs):
+        if not goal_opportunity_available(
+            node, state, memo=memo, completed_advs=completed_advs, allow_diamond_prereqs=allow_diamond_prereqs,
+        ):
             return False
         if node_available is not None and not node_available(node):
             return False

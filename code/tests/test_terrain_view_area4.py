@@ -84,14 +84,16 @@ class Area4TerrainTests(unittest.TestCase):
         self.assertEqual(_stand_for(fast, st, target=target, reach=4), expected)
         self.assertEqual(gateway.reads, {})
 
-    def test_golem_t_shape_picks_clear_axis(self):
-        blocks = {(5, 69, 4): "stone", (5, 70, 3): "stone"}
+    def test_golem_t_shape_picks_only_open_three_by_three_site(self):
+        blocks = {(x, 69, z): "stone" for x in range(4, 7) for z in range(3, 7)}
+        blocks.update({(3, 69, z): "stone" for z in range(4, 7)})
+        blocks[(3, 72, 6)] = "stone"  # Outside the T but obstructs the nearer footprint.
         legacy, legacy_state, _, _ = self.scene(blocks, force_cells="unknown_api")
         fast, state, _, gateway = self.scene(blocks)
         skill = SummonIronGolem()
         expected = ((5, 70, 4), (5, 71, 4), (6, 71, 4), (4, 71, 4), (5, 72, 4))
-        self.assertEqual(skill._find_t_shape(legacy, legacy_state, carve=False), expected)
-        self.assertEqual(skill._find_t_shape(fast, state, carve=False), expected)
+        self.assertEqual(skill._find_t_shape(legacy, legacy_state), expected)
+        self.assertEqual(skill._find_t_shape(fast, state), expected)
         self.assertEqual(gateway.sections, {(0, 4, 0): 1})
         self.assertFalse(gateway.reads)
 

@@ -353,7 +353,8 @@ class SummonIronGolemTests(unittest.TestCase):
         )
 
     def test_happy_path_with_iron_blocks_and_t_shape(self):
-        world = OverworldTestWorld(blocks=_flat_floor(), items={"iron_block": 4, "carved_pumpkin": 1})
+        world = OverworldTestWorld(blocks=_flat_floor(), items={"iron_block": 4, "carved_pumpkin": 1, "stone_pickaxe": 1})
+        world.instant_golem = True
         ex, state = world.session()
         before = {"carved_pumpkin": 1}
         skill = SummonIronGolem()
@@ -366,7 +367,10 @@ class SummonIronGolemTests(unittest.TestCase):
     def test_crafts_from_36_iron_ingots_and_handles_instant_spawn(self):
         blocks = _flat_floor()
         blocks[(2, 64, 0)] = "crafting_table"
-        world = OverworldTestWorld(blocks=blocks, items={"iron_ingot": 36, "carved_pumpkin": 1})
+        world = OverworldTestWorld(blocks=blocks, items={
+            "iron_ingot": 36, "carved_pumpkin": 1, "iron_pickaxe": 1,
+            "shield": 1, "bucket": 1, "iron_helmet": 1,
+        })
         world.instant_golem = True
         ex, state = world.session()
         skill = SummonIronGolem()
@@ -381,10 +385,11 @@ class SummonIronGolemTests(unittest.TestCase):
                 blocks = _flat_floor()
                 if craft_shears:
                     blocks[(2, 64, 0)] = "crafting_table"
-                    items = {"iron_block": 3, "iron_ingot": 11, "pumpkin": 1}
+                    items = {"iron_block": 3, "iron_ingot": 11, "pumpkin": 1, "iron_pickaxe": 1,
+                             "shield": 1, "bucket": 1, "iron_helmet": 1}
                 else:
                     items = {"iron_block": 4, "shears": 1, "pumpkin": 1}
-                world = OverworldTestWorld(blocks=blocks, items=items)
+                world = OverworldTestWorld(blocks=blocks, items={**items, "stone_pickaxe": 1})
                 world.instant_golem = True
                 ex, state = world.session()
                 skill = SummonIronGolem()
@@ -408,7 +413,7 @@ class SummonIronGolemTests(unittest.TestCase):
                 self.assertEqual(skill.verify_done(state, {}), "")
 
     def test_plain_pumpkin_cannot_spend_iron_reserved_for_blocks(self):
-        world = OverworldTestWorld(items={"iron_block": 3, "iron_ingot": 10, "pumpkin": 1})
+        world = OverworldTestWorld(items={"iron_block": 3, "iron_ingot": 10, "pumpkin": 1, "stone_pickaxe": 1})
         ex, state = world.session()
         with self.assertRaises(Replan):
             drive(SummonIronGolem(), ex, state)
@@ -417,7 +422,7 @@ class SummonIronGolemTests(unittest.TestCase):
     def test_plain_pumpkin_requires_an_unobstructed_carving_site(self):
         blocks = {(0, 63, 0): "stone", (3, 63, 0): "stone"}
         blocks.update({(1, y, z): "stone" for y in (64, 65) for z in range(-1, 2)})
-        world = OverworldTestWorld(blocks=blocks, items={"iron_block": 4, "shears": 1, "pumpkin": 1})
+        world = OverworldTestWorld(blocks=blocks, items={"iron_block": 4, "shears": 1, "pumpkin": 1, "stone_pickaxe": 1})
         ex, state = world.session()
         with self.assertRaises(EnvBlocked):
             drive(SummonIronGolem(), ex, state)
@@ -430,7 +435,9 @@ class SummonIronGolemTests(unittest.TestCase):
                 self.blocks[tuple(pos)] = "pumpkin"
                 return receipt
 
-        world = UnconfirmedCarveWorld(blocks=_flat_floor(), items={"iron_block": 4, "shears": 1, "pumpkin": 1})
+        world = UnconfirmedCarveWorld(blocks=_flat_floor(), items={
+            "iron_block": 4, "shears": 1, "pumpkin": 1, "stone_pickaxe": 1,
+        })
         ex, state = world.session()
         with self.assertRaises(Replan):
             drive(SummonIronGolem(), ex, state)
@@ -441,7 +448,7 @@ class SummonIronGolemTests(unittest.TestCase):
             def dig(self, pos, collect=True, *, stop_on=None):
                 return super().dig(pos, collect=False, stop_on=stop_on)
 
-        world = LostDropWorld(blocks=_flat_floor(), items={"iron_block": 4, "shears": 1, "pumpkin": 1})
+        world = LostDropWorld(blocks=_flat_floor(), items={"iron_block": 4, "shears": 1, "pumpkin": 1, "stone_pickaxe": 1})
         ex, state = world.session()
         with self.assertRaisesRegex(Replan, "挖掘后未收回雕刻南瓜"):
             drive(SummonIronGolem(), ex, state)
@@ -454,7 +461,7 @@ class SummonIronGolemTests(unittest.TestCase):
                 for z in range(-3, 4):
                     if (x, z) != (0, 0):
                         blocks[(x, y, z)] = "stone"
-        world = OverworldTestWorld(blocks=blocks, items={"iron_block": 4, "carved_pumpkin": 1})
+        world = OverworldTestWorld(blocks=blocks, items={"iron_block": 4, "carved_pumpkin": 1, "stone_pickaxe": 1})
         ex, state = world.session()
         with self.assertRaises(EnvBlocked):
             drive(SummonIronGolem(), ex, state)

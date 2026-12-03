@@ -66,13 +66,13 @@ class ObjectiveRankingTests(unittest.TestCase):
             chain = _remaining_chain(goal, state, ledger, completed, memo_for(state))
             self.assertEqual([g.id for g in chain], [goal_id])
 
-    def test_no_pumpkin_excludes_golem_even_if_smelting_could_start(self):
+    def test_no_pumpkin_excludes_funded_post_diamond_golem(self):
         golem = GOAL_MAP["summon_iron_golem"]
         ledger = (GOAL_MAP["smelt_iron"], golem)
-        completed = ("minecraft:story/iron_tools",)  # No current iron pick after a death.
+        completed = ("minecraft:story/iron_tools", "minecraft:story/mine_diamond")
         for head in (None, "pumpkin", "carved_pumpkin"):
             with self.subTest(head=head):
-                state = _state(stone_pickaxe=1, furnace=1, coal=1, **({head: 1} if head else {}))
+                state = _state(iron_pickaxe=1, iron_block=4, shears=1, **({head: 1} if head else {}))
                 candidates, _ = collect_objective_candidates(state, ledger=ledger, completed_advs=completed)
                 self.assertEqual(golem.id in {c.goal_id for c in candidates}, head is not None)
                 ok, _ = validate_objective({"goal_id": golem.id}, state, ledger=ledger, completed_advs=completed)

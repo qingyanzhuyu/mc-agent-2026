@@ -350,7 +350,7 @@ class RankingTelemetryStopLossAndLlmHintTests(unittest.TestCase):
         state = self._empty_state()
         trim, golem = "trim_with_any_armor_pattern", "summon_iron_golem"
         ledger = tuple(GOAL_MAP[gid] for gid in ("smelt_iron", trim, golem))
-        smelted = ("minecraft:story/smelt_iron",)
+        post_diamond = ("minecraft:story/smelt_iron", "minecraft:story/mine_diamond")
 
         def rank(completed=(), **items):
             state.set_inventory({"items": [{"name": name, "count": count} for name, count in items.items()]})
@@ -358,13 +358,13 @@ class RankingTelemetryStopLossAndLlmHintTests(unittest.TestCase):
                 state, ledger, completed_advs=completed,
             )}
 
-        for completed in ((), smelted):
-            ranked = rank(completed, netherite_upgrade_smithing_template=1, iron_boots=1, iron_block=4)
+        for completed in ((), post_diamond):
+            ranked = rank(completed, netherite_upgrade_smithing_template=1, iron_boots=1, iron_block=4, stone_pickaxe=1)
             self.assertNotIn(trim, ranked)
             self.assertNotIn(golem, ranked)
         self.assertIn(trim, rank(**{"minecraft:coast_armor_trim_smithing_template": 1}, iron_boots=1))
         for head in ("pumpkin", "carved_pumpkin"):
-            self.assertEqual(rank(smelted, **{head: 1}, iron_block=4, shears=1)[golem], 110)
+            self.assertEqual(rank(post_diamond, **{head: 1}, iron_block=4, shears=1, stone_pickaxe=1)[golem], 110)
 
     def test_diamond_chain_cost_includes_both_mining_and_armor(self):
         state = self._empty_state()

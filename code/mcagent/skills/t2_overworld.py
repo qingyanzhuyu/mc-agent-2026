@@ -8,11 +8,12 @@ import time
 
 from ..cardhit import card_hit
 from ..runtime import EnvBlocked, Replan
-from .base import Param, Skill, rec
+from .base import Param, Skill, failure, rec
 from .combat_control import entity_dead, world_stamp
 from .encounter import _ARROWS, _completed, _hp_critical, _retreat_clear, shoot_projectile, verify_shot_lane
 from .field import (
-    _NEW_MINE_SUPPORT, _PASSABLE, _cell, _grounded, _is_safe_support, _standable_cell, _state_dim,
+    LocalMoveMiss, _NEW_MINE_SUPPORT, _PASSABLE, _cell, _grounded, _is_safe_support, _standable_cell,
+    _state_dim, _support_cells,
     collect_drops, equip_item, move_local, place_block, scan_blocks, scan_entities,
 )
 from .furnace import collect_furnace, load_furnace
@@ -21,9 +22,11 @@ from .interaction import _clear_posture, use_item_on
 from .items import AIR, STONE_OR_BETTER_PICKS, SkillTerrain, bare, best_pickaxe, standing_cells
 from .landmark_nav import goto_known_landmark_or_biome
 from .mine_return import ensure_crafting_table_ready
+from .nav import overlaps_player_aabb
 from .observations import completed_advancements, observation_state, observe_block, refresh_inventory
+from .pick_budget import IRON_PICK_INGOTS, iron_pick_status
 from .reach_check import move_or_fallback
-from .recipes import craft_recipe
+from .recipes import RECIPES, craft_recipe
 from .registry import register
 from .sightline import (
     API_DIG_EYE_REACH, DIG_EYE_REACH, ENTITY_EYE_REACH, STATION_EYE_REACH,
@@ -31,7 +34,7 @@ from .sightline import (
 )
 from .voxel_cache import voxel_cache_for
 from .windows import window_amount, window_section, window_view
-from .world_memo import SIGN_BLOCKS, memo_for
+from .world_memo import PUMPKIN_BLOCKS, SIGN_BLOCKS, memo_for
 from .workstations import find_known_station, reclaim_field_station
 
 _CARDINAL = ((1, 0), (-1, 0), (0, 1), (0, -1))
@@ -69,6 +72,15 @@ _SMELT_FUELS: tuple[tuple[str, float], ...] = (
     *((p, 1.5) for p in _BURNABLE_PLANK_ITEMS),
     ("stick", 0.5),
     *((lg, 1.5) for lg in _BURNABLE_LOG_ITEMS),
+)
+_GOLEM_PUMPKIN_RADIUS = 32
+_GOLEM_STOP_ON = ("hurt", "death")
+_GOLEM_IRON_RESERVES = tuple(
+    (dict(RECIPES[item].ingredients)["iron_ingot"], names) for item, names in (
+        ("shield", ("shield",)),
+        ("bucket", ("bucket", "water_bucket", "lava_bucket")),
+        ("iron_helmet", ("iron_helmet", "diamond_helmet", "netherite_helmet")),
+    )
 )
 
 
@@ -631,71 +643,170 @@ class _OverworldSkill(Skill):
 class SummonIronGolem(_OverworldSkill):
     name, description, goal = "summon_iron_golem", "用 4 个铁块与南瓜召唤铁傀儡，普通南瓜先雕刻", "t2:iron_golem"
     verified = "live"
-    _done_msg = "未确认铁傀儡建造或雕刻南瓜消耗"
+    _done_msg = "未确认铁傀儡召唤"
+
+    @staticmethod
+    def _pumpkin_targets(state, memo=None):
+        if not state.st.get("pos"):
+            return ()
+        memo = memo_for(state) if memo is None else memo
+        return (row for row in memo.query("pumpkin", origin=state.st["pos"])
+                if eye_to_block_dist(state.st, row.pos) <= _GOLEM_PUMPKIN_RADIUS)
+
+    @staticmethod
+    def _surplus_ingots(state):
+        pick_reserve = 0 if iron_pick_status(state) == "ok" else IRON_PICK_INGOTS
+        reserve = pick_reserve + sum(
+            cost for cost, names in _GOLEM_IRON_RESERVES if not any(state.count(name) for name in names)
+        )
+        spendable = max(0, state.count("iron_ingot") - reserve)
+        return spendable - 9 * max(0, 4 - state.count("iron_block"))
 
     @classmethod
-    def blocked(cls, state) -> str:
-        carve = state.count("carved_pumpkin") < 1
-        if carve and state.count("pumpkin") < 1:
-            return "背包缺少南瓜或雕刻南瓜"
-        missing_blocks = max(0, 4 - state.count("iron_block"))
-        surplus_ingots = state.count("iron_ingot") - 9 * missing_blocks
-        if surplus_ingots < 0:
-            return "缺少 4 个铁块或 36 个铁锭"
-        if carve and state.count("shears") < 1 and surplus_ingots < 2:
-            return "雕刻南瓜需要剪刀或合成铁块后富余的 2 个铁锭"
-        return ""
+    def _can_carve(cls, state):
+        return state.count("shears") > 0 or cls._surplus_ingots(state) >= 2
 
-    def _delta_done(self, state, before: dict) -> bool: return state.count("carved_pumpkin") < before.get("carved_pumpkin", 0)
+    @classmethod
+    def blocked(cls, state, *, memo=None) -> str:
+        if _dim(state) != "overworld" or state.is_in_sealed_shelter():
+            return "铁傀儡需要主世界开阔站位"
+        if cls._surplus_ingots(state) < 0:
+            return "缺少 4 个铁块或其等量铁锭"
+        if best_pickaxe(state) not in STONE_OR_BETTER_PICKS:
+            return "缺少失败时能回收铁块的镐"
+        if state.count("carved_pumpkin"):
+            return ""
+        can_carve = cls._can_carve(state)
+        if can_carve and state.count("pumpkin"):
+            return ""
+        if any(row.block == "carved_pumpkin" or can_carve for row in cls._pumpkin_targets(state, memo)):
+            return ""
+        return ("未持有或观测到近场南瓜" if can_carve else
+                "需雕刻南瓜，或普通南瓜加剪刀／合成铁块后富余的 2 个铁锭")
 
-    def _find_t_shape(self, ex, state, *, carve: bool):
+    def _collect_known_pumpkin(self, ex, state):
+        memo = memo_for(state)
+        can_carve = self._can_carve(state)
+        for row in self._pumpkin_targets(state, memo):
+            if row.block == "pumpkin" and not can_carve:
+                continue
+            pos = row.pos
+            try:
+                yield from _approach(ex, state, pos, reach=DIG_EYE_REACH,
+                                     max_distance=_GOLEM_PUMPKIN_RADIUS, is_block=True)
+            except (EnvBlocked, LocalMoveMiss):
+                memo.mark_unreachable(pos, category="pumpkin", block=row.block, reason="unreachable")
+                continue
+            name = bare(observe_block(ex, pos, force=True).get("name"))
+            if name not in PUMPKIN_BLOCKS:
+                if name:
+                    memo.mark_depleted(pos, category="pumpkin")
+                continue
+            if name == "pumpkin" and not can_carve:
+                continue
+            st = state.refresh_status(ex.client, max_age_s=0)
+            if not self._can_dig(ex, st, pos):
+                memo.mark_unreachable(pos, category="pumpkin", block=name, reason="unreachable")
+                continue
+            card_hit("C-644", "采集雷达已记录且现场复核可挖的南瓜")
+            yield from self._dig(ex, state, pos)
+            if bare(observe_block(ex, pos, force=True).get("name")) in AIR:
+                memo.mark_depleted(pos, category="pumpkin")
+            refresh_inventory(ex, state)
+            if state.count(name):
+                return
+        raise _blocked("没有可采集并带回的已知南瓜", "reachable:pumpkin", f"半径 {_GOLEM_PUMPKIN_RADIUS} 格")
+
+    def _find_t_shape(self, ex, state):
         st = state.refresh_status(ex.client, max_age_s=0)
         ox, oy, oz = _cell(st["pos"])
-        offsets = sorted(((dx, dz) for dx in range(-3, 4) for dz in range(-3, 4) if dx or dz), key=lambda d: d[0] * d[0] + d[1] * d[1])
-        sites = []
-        for by in (oy, oy - 1, oy + 1):
-            for dx, dz in offsets:
-                bx, bz = ox + dx, oz + dz
-                base = (bx, by, bz)
-                axes = []
-                for ax, az in ((1, 0), (0, 1)):
-                    feet = ((bx + ax, by, bz + az), (bx - ax, by, bz - az))
-                    if all((x, z) != (ox, oz) for x, _, z in feet):
-                        pts = (base, (bx, by + 1, bz), (bx + ax, by + 1, bz + az), (bx - ax, by + 1, bz - az), (bx, by + 2, bz))
-                        axes.append((pts, feet))
-                sites.append(((bx, by - 1, bz), axes))
+        offsets = sorted(((dx, dz) for dx in range(-3, 4) for dz in range(-3, 4) if dx or dz),
+                         key=lambda d: d[0] ** 2 + d[1] ** 2)
+        sites = [(ox + dx, y, oz + dz) for y in (oy, oy - 1, oy + 1) for dx, dz in offsets]
 
-        def cells():
-            for floor, axes in sites:
-                yield floor
-                for pts, feet in axes:
-                    yield from pts
-                    yield from feet
+        def footprint(base, levels):
+            bx, by, bz = base
+            return ((bx + dx, by + dy, bz + dz)
+                    for dx in (-1, 0, 1) for dz in (-1, 0, 1) for dy in levels)
 
-        terrain = SkillTerrain(ex, cells())
-        for floor, axes in sites:
-            if not _is_safe_support(terrain.name(floor)):
+        terrain = SkillTerrain(ex, (cell for base in sites for cell in footprint(base, range(-1, 3))))
+
+        def read_cell(cell):
+            return {"name": terrain.name(cell)}
+
+        for base in sites:
+            if not all(_is_safe_support(terrain.name(p)) for p in footprint(base, (-1,))):
                 continue
-            for pts, feet in axes:
-                if all(terrain.is_air(p) for p in (*pts, *feet)):
-                    if not carve or can_reach_block(ex, st, pts[0], reach=STATION_EYE_REACH):
-                        if terrain.used_section:
-                            card_hit("C-489", "铁傀儡使用分节地形筛选 T 字净空")
-                        return pts
-                    break
+            if not all(terrain.is_air(p) for p in footprint(base, (0, 1, 2))):
+                continue
+            bx, by, bz = base
+            axes = ((1, 0), (0, 1)) if abs(bz - oz) >= abs(bx - ox) else ((0, 1), (1, 0))
+            for ax, az in axes:
+                pts = (base, (bx, by + 1, bz), (bx + ax, by + 1, bz + az),
+                       (bx - ax, by + 1, bz - az), (bx, by + 2, bz))
+                if any(overlaps_player_aabb(st["pos"], p) for p in pts):
+                    continue
+                if not all(can_reach_block(ex, st, p, reach=STATION_EYE_REACH, read_block=read_cell) for p in pts):
+                    continue
+                if terrain.used_section:
+                    card_hit("C-489", "铁傀儡使用分节地形筛选 T 字净空")
+                card_hit("C-644", "找到有平整支撑且三层净空的 3×3 铁傀儡工位")
+                return pts
         return None
+
+    @staticmethod
+    def _can_dig(ex, st, pos):
+        return (pos not in _support_cells(st["pos"])
+                and _grounded(ex, st, force=True)
+                and can_reach_block(ex, st, pos, reach=DIG_EYE_REACH, passable=_PASSABLE))
+
+    @staticmethod
+    def _dig(ex, state, pos):
+        receipt = ex.dig(list(pos), collect=True, stop_on=_GOLEM_STOP_ON)
+        voxel_cache_for(state).invalidate(pos, dimension=_dim(state))
+        yield rec("dig", receipt, pos=list(pos))
+        if receipt.get("interrupted_by") or receipt.get("dimension_changed"):
+            raise Replan("铁傀儡材料挖掘中断")
+
+    @staticmethod
+    def _summoned(ex, state, shape, before_head):
+        refresh_inventory(ex, state)
+        return state.count("carved_pumpkin") < before_head and all(
+            bare(observe_block(ex, pos, force=True).get("name")) in AIR for pos in shape
+        )
+
+    def _reclaim(self, ex, state, placed, check_status):
+        refresh_inventory(ex, state)
+        before = state.count("iron_block")
+        expected = sum(item == "iron_block" for item, _ in placed)
+        for item, pos in reversed(placed):
+            if bare(observe_block(ex, pos, force=True).get("name")) != item:
+                continue
+            st = state.refresh_status(ex.client, max_age_s=0)
+            check_status(st)
+            if self._can_dig(ex, st, pos):
+                card_hit("C-644", "放置失败后拆回本趟确认摆放的材料")
+                yield from self._dig(ex, state, pos)
+        refresh_inventory(ex, state)
+        if state.count("iron_block") < before + expected:
+            raise Replan("失败建筑的铁块未全部安全回收入包")
 
     def run(self, ex, state):
         self._begin(ex, state)
+        if not state.count("carved_pumpkin") and not (state.count("pumpkin") and self._can_carve(state)):
+            yield from self._collect_known_pumpkin(ex, state)
         carve = state.count("carved_pumpkin") < 1
+        if state.count("iron_block") < 4:
+            yield from _ready_crafting_table(ex, state, "iron_block")
+        if (shape := self._find_t_shape(ex, state)) is None:
+            raise _blocked("附近缺少有承重和净空的 3×3 铁傀儡工位", "clear_t_shape:iron_golem", "半径 3 格")
         if carve and state.count("shears") < 1:
             yield from _craft_with_table(ex, state, "shears", "合成剪刀未增加数量", require_table=False)
         while state.count("iron_block") < 4:
-            yield from _craft_with_table(ex, state, "iron_block", "合成铁块未增加数量")
-        if (shape := self._find_t_shape(ex, state, carve=carve)) is None:
-            raise _blocked("附近缺少可用的 T 字形铁傀儡空地", "clear_t_shape:iron_golem", "半径 3 格")
+            yield from _craft_with_table(ex, state, "iron_block", "合成铁块未增加数量", require_table=False)
         if carve:
             base = shape[0]
+            before_carve = state.st["pos"]
             yield from place_block(ex, state, "pumpkin", base)
             st = state.refresh_status(ex.client, max_age_s=0)
             if not can_reach_block(ex, st, base, reach=STATION_EYE_REACH):
@@ -705,22 +816,57 @@ class SummonIronGolem(_OverworldSkill):
                 and bare(ev["after"]["block"].get("name")) == "carved_pumpkin"
             ))
             st = state.refresh_status(ex.client, max_age_s=0)
-            if not can_reach_block(ex, st, base, reach=DIG_EYE_REACH):
+            if not self._can_dig(ex, st, base):
                 raise Replan("雕刻南瓜不在可见、可挖掘的范围内")
             before = state.count("carved_pumpkin")
-            yield rec("dig", ex.dig(list(base), collect=True), pos=base)
+            yield from self._dig(ex, state, base)
             refresh_inventory(ex, state)
             if state.count("carved_pumpkin") <= before or not _is_air(ex, base):
                 raise Replan("挖掘后未收回雕刻南瓜或底座未清空")
-        for pos in shape[:-1]:
-            yield from place_block(ex, state, "iron_block", pos)
-        before_p, head = state.count("carved_pumpkin"), shape[-1]
+            # /dig collect can move to the pickup; don't build into the new stance.
+            st = state.refresh_status(ex.client, max_age_s=0)
+            if st["pos"] != before_carve and (shape := self._find_t_shape(ex, state)) is None:
+                raise _blocked("拾取南瓜后缺少 3×3 铁傀儡工位", "clear_t_shape:iron_golem", "半径 3 格")
+
+        scope, hurt_at = state.world_scope(), state.last_hurt_at
+
+        def check_status(st):
+            if (state.world_scope() != scope or state.last_hurt_at > hurt_at or st.get("alive") is False
+                    or st.get("on_ground") is not True or state.safety_intent
+                    or any(st.get(flag) for flag in ("in_water", "submerged", "in_lava", "on_fire"))):
+                raise Replan("铁傀儡施工站位或安全条件已变化")
+
+        placed = []
+
+        def place(item, pos):
+            n = len(placed)
+            yield from place_block(ex, state, item, pos, check_status=check_status,
+                                   on_confirmed=lambda cell, _: placed.append((item, cell)))
+            if len(placed) == n:
+                raise Replan(f"铁傀儡工位 {pos} 已被占用")
+
+        before_head = None
         try:
-            yield from place_block(ex, state, "carved_pumpkin", head)
-        except Replan:
+            for pos in shape[:-1]:
+                yield from place("iron_block", pos)
             refresh_inventory(ex, state)
-            if state.count("carved_pumpkin") < before_p and _is_air(ex, head):
-                self._done = True; return
+            before_head = state.count("carved_pumpkin")
+            yield from place("carved_pumpkin", shape[-1])
+            if not self._summoned(ex, state, shape, before_head):
+                raise Replan("完整 T 字结构未触发铁傀儡召唤")
+        except Replan as exc:
+            code, detail = failure(exc)
+            if (code in ("interrupted", "dimension_changed", "dead", "not_connected", "not_ready")
+                    or detail.get("interrupted_by") or detail.get("dimension_changed") or "抢占" in str(exc)):
+                raise
+            check_status(state.refresh_status(ex.client, max_age_s=0))
+            # The game can consume the pattern before /place ever observes the head.
+            if (before_head is not None and code in ("place_failed", "timeout", "read_timeout")
+                    and self._summoned(ex, state, shape, before_head)):
+                self._done = True
+                return
+            if placed:
+                yield from self._reclaim(ex, state, placed, check_status)
             raise
         self._done = True
 

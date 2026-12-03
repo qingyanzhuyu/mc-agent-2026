@@ -21,6 +21,7 @@ from ..skills.recipes import RECIPES
 from ..skills.sightline import block_center, feet_pos
 from ..skills.survival_farm import _FEEDS
 from ..skills.survival_food import cooked_food_count, inventory_food_restore
+from ..skills.t2_overworld import SummonIronGolem
 from .subgoals import tool_ready
 
 DIAMOND_DEFERRED_GOALS = frozenset({
@@ -38,6 +39,7 @@ _MIN_PICK_USES = 80
 
 POST_IRON_CORE_ORDER = (
     "iron_tools", "obtain_armor", "mine_diamond", "shiny_gear", "prep_diamond_pickaxe",
+    "summon_iron_golem",
     "form_obsidian", "enter_the_nether", FULL_DIAMOND_ARMOR,
 )
 POST_IRON_CORE_GOALS = frozenset((*POST_IRON_CORE_ORDER, "smelt_iron"))
@@ -73,10 +75,27 @@ _SURFACE_LANDMARKS = frozenset({
 })
 
 
+def _golem_diamond_ready(state, completed_advs):
+    return ("minecraft:story/mine_diamond" in completed_advs
+            or "minecraft:story/shiny_gear" in completed_advs
+            or state.count("diamond") > 0
+            or any(_already_has_gear(item, state) for item in (
+                *DIAMOND_ARMOR_ORDER, "diamond_pickaxe", "diamond_sword",
+                "diamond_axe", "diamond_shovel", "diamond_hoe",
+            )))
+
+
+def golem_opportunity_ready(state, completed_advs, *, memo=None):
+    return (not state.inventory_dirty and _golem_diamond_ready(state, completed_advs)
+            and not SummonIronGolem.blocked(state, memo=memo))
+
+
 def post_iron_core_active(state, completed_advs):
     return "minecraft:story/enter_the_nether" not in completed_advs and (
         "minecraft:story/smelt_iron" in completed_advs
         or state.count("iron_ingot") > 0 or state.count("iron_pickaxe") > 0
+        or ("minecraft:adventure/summon_iron_golem" not in completed_advs
+            and golem_opportunity_ready(state, completed_advs))
     )
 
 

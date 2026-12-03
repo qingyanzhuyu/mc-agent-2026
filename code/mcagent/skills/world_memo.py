@@ -51,11 +51,13 @@ SIGN_BLOCKS: tuple[str, ...] = tuple(
     for wood in (*(log.removesuffix("_log") for log in ALL_LOG_BLOCKS), "bamboo", "crimson", "warped")
     for kind in ("sign", "wall_sign", "hanging_sign", "wall_hanging_sign")
 )
+PUMPKIN_BLOCKS = ("pumpkin", "carved_pumpkin")
 CATEGORY_BLOCKS: dict[str, tuple[str, ...]] = {
     "wood": ALL_LOG_BLOCKS,
     "water": ("water",),
     "lava": ("lava", "lava_cauldron"),
     "sign": SIGN_BLOCKS,
+    "pumpkin": PUMPKIN_BLOCKS,
     "iron_ore": ("iron_ore", "deepslate_iron_ore", "raw_iron_block"),
     "coal_ore": ("coal_ore", "deepslate_coal_ore"),
     "copper_ore": ("copper_ore", "deepslate_copper_ore", "raw_copper_block"),
