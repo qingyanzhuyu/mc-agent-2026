@@ -24,6 +24,7 @@ from .furnace_lease import (
     lease_book_for, smelt_output_for, smelt_seconds_per_item,
 )
 from .items import bare
+from .mine_return import is_underground_in_mine
 from .night_shelter import is_night_shelter_window, shelter_at_stance, shelter_static_allowed
 from .observations import observe_block
 from .registry import register
@@ -88,6 +89,7 @@ _HUNT_MAX_HOPS = 2
 _HUNT_REACQUIRE_DIST = 3.5
 _HUNT_MELEE_RANGE = 1.6  # 猎物脚底距离上限；眼距另行校验。
 _HUNT_CONTROL_RANGE = 10.0
+_HUNT_MAX_HEIGHT_DELTA = 12.0
 _HUNT_UNSAFE_RETRY_S = 12.0
 FOOD_SOURCE_SCAN_RADIUS = 48
 FOOD_SOURCE_STARTUP_WINDOW_S = 3.0
@@ -863,6 +865,9 @@ class GatherFood(Skill):
                 continue
             try:
                 pos = point3(ent["pos"])
+                if abs(pos[1] - origin[1]) > _HUNT_MAX_HEIGHT_DELTA:
+                    card_hit("C-447", "跳过与站位高差超过 12 格的猎物")
+                    continue
                 if not any(math.dist(pos, point3(h["pos"])) <= 8.0 for h in hostiles):
                     dist = math.dist(origin, pos)
                     far = dist > _HUNT_NEAR_RADIUS
@@ -1035,17 +1040,22 @@ class GatherFood(Skill):
                 if self._current_restore(state) >= target_restore:
                     yield from self._top_up_wool(ex, state, hunt_deadline, attempted=attempted, hunted=hunted)
                     return
-                previous_hunted = hunted
-                hunted, stuck, scan_empty = yield from self._hunt_animals(
-                    ex, state, target_restore, attempted, hunted, hunt_deadline,
-                    before_forage=before_forage, epoch=epoch, seen_prey=seen_prey,
-                )
-                if scan_empty is not None:
-                    empty_scan = scan_empty and empty_scan is not False
-                if not stuck and self._current_restore(state) >= target_restore:
-                    yield from self._top_up_wool(ex, state, hunt_deadline, attempted=attempted, hunted=hunted)
-                if hunted > previous_hunted and raw_meat_count(state) > 0:
-                    yield from self._cook_food(ex, state, deadline)
+                state.refresh_status(ex.client, max_age_s=0)
+                underground = is_underground_in_mine(ex, state)
+                if underground:
+                    card_hit("C-447", "确认身处矿道，跳过地表狩猎")
+                else:
+                    previous_hunted = hunted
+                    hunted, stuck, scan_empty = yield from self._hunt_animals(
+                        ex, state, target_restore, attempted, hunted, hunt_deadline,
+                        before_forage=before_forage, epoch=epoch, seen_prey=seen_prey,
+                    )
+                    if scan_empty is not None:
+                        empty_scan = scan_empty and empty_scan is not False
+                    if not stuck and self._current_restore(state) >= target_restore:
+                        yield from self._top_up_wool(ex, state, hunt_deadline, attempted=attempted, hunted=hunted)
+                    if hunted > previous_hunted and raw_meat_count(state) > 0:
+                        yield from self._cook_food(ex, state, deadline)
                 if (not stuck and not self._made_progress(state) and self.args["cook"]
                         and not state.count("kelp") and _has_cooking_fuel(state)):
                     yield from harvest_shore_kelp(ex, state, deadline=hunt_deadline)
@@ -1053,6 +1063,10 @@ class GatherFood(Skill):
                         yield from self._cook_food(ex, state, deadline)
                 if self._made_progress(state) or self._current_restore(state) >= target_restore:
                     return
+                if underground:
+                    raise EnvBlocked("矿道内无可就地获取的食物，暂不追击地表猎物",
+                                     missing_predicate="food_source", searched_volume="当前矿道站位及近场食物",
+                                     wake_on="pit_exit_or_inventory_changed")
                 if attempt == 1:
                     break
                 if not stuck:
