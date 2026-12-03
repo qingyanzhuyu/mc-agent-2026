@@ -3,15 +3,16 @@ from __future__ import annotations
 
 import math
 from collections.abc import Generator
-from time import monotonic
+from time import monotonic, sleep
 
 from ..cardhit import card_hit
 from ..client import ApiError
 from ..runtime import Replan
 from .base import failure, rec
-from .field import _drop_name, _standable_cell, scan_blocks, scan_entities
+from .combat_control import check_preempted, dry_combat_stance
+from .field import _drop_name, _stance_cells, _standable_cell, _support_snapshot, scan_blocks, scan_entities
 from .items import AIR, NAV_FAIL_CODES, SkillTerrain, bare
-from .sightline import DIG_EYE_REACH, block_cell, can_reach_block
+from .sightline import DIG_EYE_REACH, block_cell, can_reach_block, feet_pos
 from .world_memo import memo_for
 
 _FORAGE_GROUND: tuple[str, ...] = (
@@ -44,6 +45,33 @@ def forage_move(ex, pos, *, rng, timeout: float, reason: str, stop_on=None):
     return True
 
 
+def _nearby_pickup_stance(ex, st, drop, cell, deadline):
+    """Search near the drop, including dry land one step below it."""
+    if st.get("on_ground") is not True or not dry_combat_stance(st):
+        return None
+    here = feet_pos(st)
+    if abs(drop[1] - here[1]) > 1.5 or math.dist(here, drop) > 3.5:
+        return None
+    x, y, z = cell
+    candidates = []
+    for dy in (0, -1):
+        for dx in (-1, 0, 1):
+            for dz in (-1, 0, 1):
+                if dx == dy == dz == 0:
+                    continue
+                pos = (x + dx + 0.5, y + dy, z + dz + 0.5)
+                # A neighboring center must be close to the drop on both horizontal axes.
+                if (abs(pos[0] - drop[0]) <= 1.0 and abs(pos[2] - drop[2]) <= 1.0
+                        and abs(pos[1] - here[1]) <= 1.5 and math.dist(here, pos) <= 3.5):
+                    candidates.append(pos)
+    candidates.sort(key=lambda pos: (math.hypot(pos[0] - drop[0], pos[2] - drop[2]), math.dist(here, pos)))
+    if not candidates or monotonic() >= deadline:
+        return None
+    names = _support_snapshot(ex, (c for pos in candidates for c in _stance_cells(block_cell(pos))),
+                              dimension=st.get("dimension"))
+    return next((pos for pos in candidates if monotonic() < deadline and _standable_cell(ex, pos, names=names)), None)
+
+
 def collect_visible_drops(ex, state, targets, *, deadline: float, radius: int, max_targets: int, approach=None):
     """有界拾取并复读背包；自定义 approach(pos) 须验证站位，发出移动才返回 True。"""
     if monotonic() >= deadline:
@@ -56,24 +84,47 @@ def collect_visible_drops(ex, state, targets, *, deadline: float, radius: int, m
         if len(attempted) >= max_targets or monotonic() >= deadline:
             break
         pos = entity["pos"]
-        if _drop_name(entity) not in targets:
+        item = _drop_name(entity)
+        if item not in targets:
             continue
         cell = block_cell(pos)
         if cell in attempted:
             continue
+        settle_on_no_gain = None
         if approach is not None:
             if not (yield from approach(pos)):
                 continue
         else:
-            if not _standable_cell(ex, pos):
-                continue
+            dest = pos
+            fallback = not _standable_cell(ex, pos)
+            if fallback:
+                epoch = ex._preempt_epoch
+                dest = _nearby_pickup_stance(ex, state.snapshot(), pos, cell, deadline)
+                if dest is None:
+                    continue
+                before = state.count(item)
             timeout = min(4.0, deadline - monotonic())
             if timeout <= 0:
                 break
-            yield from forage_move(ex, pos, rng=0.5, timeout=timeout, reason="food_pickup")
+            if fallback:
+                check_preempted(ex, state, epoch)
+                card_hit("C-642", "掉落格不可站，改从已复核的低一级或相邻干地拾取")
+            moved = yield from forage_move(ex, dest, rng=0.5, timeout=timeout, reason="food_pickup",
+                                           stop_on=("hurt", "death") if fallback else None)
+            if fallback and moved:
+                settle_on_no_gain = (before, epoch)
         attempted.add(cell)
         state.invalidate_inventory()
         state.refresh_inventory(ex.client)
+        if settle_on_no_gain is not None:
+            before, epoch = settle_on_no_gain
+            # A short approach can arrive before a fresh drop is eligible for pickup.
+            if state.count(item) <= before and (remaining := min(0.5, deadline - monotonic())) > 0:
+                check_preempted(ex, state, epoch)
+                sleep(remaining)
+                check_preempted(ex, state, epoch)
+                state.invalidate_inventory()
+                state.refresh_inventory(ex.client)
 
 
 def harvest_shore_kelp(ex, state, *, deadline: float) -> Generator[dict, None, None]:

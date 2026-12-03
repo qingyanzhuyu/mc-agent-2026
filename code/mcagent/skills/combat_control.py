@@ -447,7 +447,11 @@ def _chase(ex, state, eid, result, max_steps, reach, allow_crit, passive, max_di
             if can_strike:
                 if ready_at > now:
                     time.sleep(max(0, min(ready_at, deadline, now + 0.15) - time.monotonic()))
-                    yield rec("wait_cooldown", entity_id=eid)
+                    if passive:
+                        # Keep observing prey and hazards without counting read-only polls as skill steps.
+                        card_hit("C-642", "狩猎挥砍冷却保持复查，但不产生停滞步骤")
+                    else:
+                        yield rec("wait_cooldown", entity_id=eid)
                     continue
                 if apex and _crit_ready(ex, eye, aim, apex, blocks, crit_cells, names):
                     # Carry only the envelope, then observe it after the jump and before checking descent.
