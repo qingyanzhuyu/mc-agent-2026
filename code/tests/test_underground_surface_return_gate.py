@@ -388,6 +388,54 @@ class SurfaceReturnTest(unittest.TestCase):
         self.assertIsInstance(planner.select(state, [failure]).skill, GatherWood)
         self.assertIsInstance(planner.select(state, [failure, failure]).skill, ReturnToSurface)
 
+    def test_confirmed_surface_exempts_nearby_old_waypoints_until_descent(self):
+        entry = (-25601.5, 72, 17931.5)
+        surface, neighbor, lower = (-25604.5, 69, 17931.5), (-25605.5, 69, 17931.5), (-25606.5, 68, 17931.5)
+        diagonal, outside = (-25608.5, 68, 17935.5), (-25609.5, 68, 17931.5)
+        below, deep = (-25604.5, 67, 17931.5), (-25604.5, 66, 17931.5)
+        world = ExitWorld({(-25607, 67, 17931): "grass_block"}, start=surface)
+        ex, state = world.session()
+        memo_for(state).set_mine_shaft(entry, lowest_pos=deep, heading=(-1, 0))
+        mine_return.record_mine_trail(
+            state, (entry, surface, neighbor, lower, diagonal, outside, below, deep), scope=state.world_scope(),
+        )
+        surface_return._confirm(state, surface_return._mine(state, create=True), (-25605, 69, 17931))
+
+        for pos, underground in (
+            (neighbor, False), (lower, False), (diagonal, False), (outside, True),
+            (below, True), (neighbor, False), (deep, True), (neighbor, True),
+        ):
+            with self.subTest(pos=pos, underground=underground):
+                world.st["pos"] = list(pos)
+                state.set_status(world.status())
+                if pos == lower:
+                    # The loop's wake probe must not reclassify this recorded hillside or re-anchor it.
+                    surface_return.observe_surface_return(ex, state)
+                self.assertIs(surface_return.is_underground(state), underground)
+
+    def test_explicit_underground_evidence_overrides_even_the_confirmed_cell(self):
+        world = ExitWorld({(0, 58, 0): "grass_block"})
+        ex, state = world.session()
+        surface_return._confirm(state, surface_return._mine(state, create=True), (0, 59, 0))
+
+        surface_return.remember_underground(state)
+        self.assertTrue(surface_return.is_underground(state))
+        self.assertEqual(drive(ReturnToSurface(), ex, state)[-1]["op"], "surface_confirmed")
+        self.assertFalse(surface_return.is_underground(state))
+
+    def test_pending_return_is_not_exempt_on_the_old_surface_anchor(self):
+        world = ExitWorld(FLOOR, start=(1.5, 61, 0.5))
+        ex, state = self.session(world)
+        surface_return._confirm(state, surface_return._mine(state, create=True), (1, 61, 0))
+        world.st["pos"] = list(START)
+        state.set_status(world.status())
+        with self.assertRaises(EnvBlocked):
+            drive(ReturnToSurface(), ex, state)
+
+        world.st["pos"] = [1.5, 61, 0.5]
+        state.set_status(world.status())
+        self.assertTrue(surface_return.is_underground(state))
+
     def test_tread_gates_surface_choices_but_same_height_slope_does_not(self):
         entry = (30, 105, 48)
         slope, tread, branch = (36.3, 101, 47.7), (34.5, 101, 48.5), (34.5, 101, 50.5)
