@@ -21,14 +21,14 @@ class Ocean(GridWorld):
 
     _block_cache_key = staticmethod(Client._block_cache_key)
 
-    def __init__(self, trees=(), *, land=False, beach=False, islet_radius=1):
+    def __init__(self, trees=(), *, land=False, beach=False, islet_radius=1, sand_height=None):
         super().__init__()
         self.st.update(dimension="overworld", time_of_day=3000, in_water=False, submerged=False, oxygen=20)
         self.trees = dict(trees)
         self.sections = []
         self.drowned = []
         self.land = land
-        self.beach = beach
+        self.sand_height = sand_height or (lambda x, z: 63 if beach and x >= 65 else 0)
         self.islet_radius = islet_radius
         self.stall = False
         self.tick = 1.0
@@ -56,12 +56,13 @@ class Ocean(GridWorld):
         ox, oy, oz = (v * 16 for v in section)
         palette = ["air", "water", "stone", "sand"]
         data = []
+        sand = {(x, z): self.sand_height(x, z) for z in range(oz, oz + 16) for x in range(ox, ox + 16)}
         for y in range(oy, oy + 16):
             for z in range(oz, oz + 16):
                 for x in range(ox, ox + 16):
                     if self.land and x >= 1 and y <= 63:
                         idx = 2
-                    elif self.beach and x >= 65 and y <= 63:
+                    elif 63 <= sand[x, z] and y <= sand[x, z]:
                         idx = 3
                     elif y == 63 and max(abs(x), abs(z)) <= self.islet_radius:
                         idx = 2
@@ -83,9 +84,10 @@ class Ocean(GridWorld):
                              if math.dist(p, self.st["pos"]) <= radius]}
 
     def _arrive(self, x, z):
-        dry = self.beach and x >= 65
+        height = self.sand_height(x, z)
+        dry = height >= 63
         self.tick += 1.0
-        self.st.update(pos=[x, 64.0 if dry else 62.8, z], in_water=not dry, on_ground=dry, submerged=False)
+        self.st.update(pos=[x, height + 1.0 if dry else 62.8, z], in_water=not dry, on_ground=dry, submerged=False)
         return {"pos": self.st["pos"]}
 
     def move_to(self, x=None, z=None, y=None, *, entity_id=None, rng=1, pos=None, timeout=None,
@@ -171,6 +173,70 @@ class OceanDepartureTests(unittest.TestCase):
         self.assertAlmostEqual(state.pos[0], 0.5)
         self.assertLess(state.pos[2], -20)
         choice.skill.abort()
+
+    def test_forest_then_grass_then_sand_choose_the_nearest_within_each_tier(self):
+        world = Ocean({(20, 63, 0): "sand", (30, 63, 0): "sand",
+                       (-40, 63, 0): "grass_block", (80, 63, 0): "dirt",
+                       (90, 71, 0): "oak_log", (0, 73, 93): "oak_leaves"})
+        _, state = world.session()
+        for expected, remove in (
+            ((90, 71, 0), ((90, 71, 0),)),
+            ((0, 73, 93), ((0, 73, 93),)),
+            ((-40, 63, 0), ((-40, 63, 0), (80, 63, 0))),
+            ((30, 63, 0), ()),
+        ):
+            with self.subTest(expected=expected):
+                cue, _ = ocean_departure._cues(world, world.view, state.st, state.pos, set(), sections=False)
+                self.assertEqual(cue, expected)
+                for cell in remove:
+                    del world.trees[cell]
+
+    def test_near_sand_alone_does_not_turn_departure(self):
+        world = Ocean({(15, 63, 0): "sand"})
+        _, state = world.session()
+        cue, _ = ocean_departure._cues(world, world.view, state.st, state.pos, set(), sections=True)
+        self.assertIsNone(cue)
+
+    def test_blocked_lead_turns_back_into_open_water_and_stays_on_new_heading(self):
+        world = Ocean({(30, 63, 0): "sand"}, islet_radius=-1,
+                      sand_height=lambda x, z: 68 if x >= 2 or (x >= 0 and abs(z) >= 2) else 0)
+        world.st.update(pos=[0.5, 62.8, 0.5], in_water=True, on_ground=False)
+        ex, state = world.session()
+        ocean_departure._search(state).departed = True
+        with patch.object(ocean_departure, "time", SimpleNamespace(
+            monotonic=lambda: 360.0 if len(world.calls) >= 4 else 0.0,
+        )):
+            with self.assertRaisesRegex(Replan, "360 秒"):
+                drive(DepartOceanSpawn(), ex, state)
+        first, keys = world.calls[0]
+        self.assertEqual(first, "control")
+        self.assertGreater(math.sin(keys["yaw"]), 0)  # Retreat west, away from the eastward lead.
+        self.assertLess(state.pos[0], -30)  # Still heading away after the 24 m cue rescan.
+
+    def test_departed_bot_can_leave_a_wide_woodless_sandbar_at_night(self):
+        world = Ocean({(0, 63, 20): "sand"}, sand_height=lambda x, z: 63 if x >= -4 and z >= -4 else 0)
+        world.st.update(time_of_day=18000)
+        self.assertNotEqual(self.choose(world)[0].skill.name, DepartOceanSpawn.name)
+        ex, state = world.session()
+        ocean_departure._search(state).departed = True
+        self.assertEqual(DepartOceanSpawn.confirmed_block(state), "")
+        with patch.object(ocean_departure, "time", SimpleNamespace(
+            monotonic=lambda: 360.0 if len(world.calls) >= 3 else 0.0,
+        )):
+            with self.assertRaisesRegex(Replan, "360 秒"):
+                drive(DepartOceanSpawn(), ex, state)
+        self.assertTrue(state.st["in_water"])
+        self.assertLess(state.pos[2], -50)  # Continue north even when the sandbar is the only distant cue.
+
+    def test_sandbar_resume_still_requires_two_open_directions_and_no_logs_within_64(self):
+        for world in (
+            Ocean(sand_height=lambda x, z: 63 if x >= -4 or abs(z) > 2 else 0),
+            Ocean({(50, 65, 0): "oak_log"}, sand_height=lambda x, z: 63 if x >= -4 and z >= -4 else 0),
+        ):
+            with self.subTest(logs=world.trees):
+                _, state = world.session()
+                ocean_departure._search(state).departed = True
+                self.assertNotEqual(DepartOceanSpawn.confirmed_block(state), "")
 
     def test_nearby_grass_is_a_heading_not_a_veto_by_day_or_night(self):
         for tod in (3000, 18000):

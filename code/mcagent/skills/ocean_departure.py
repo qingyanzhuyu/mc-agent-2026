@@ -24,8 +24,10 @@ _DIRECTIONS = ((0, -1), (_DIAG, -_DIAG), (1, 0), (_DIAG, _DIAG),
 _LABELS = ("北", "东北", "东", "东南", "南", "西南", "西", "西北")
 _QUARTER_TURNS = (0, 2, 4, 6)
 _LOGS = tuple(name for name in BLOCK_TABLE if name.endswith("_log"))
-_TREES = (*_LOGS, *(name for name in BLOCK_TABLE if name.endswith("_leaves")), "grass_block")
-_SOIL = ("dirt", "podzol")
+_TREES = (*_LOGS, *(name for name in BLOCK_TABLE if name.endswith("_leaves")))
+_SOIL = ("grass_block", "dirt", "podzol")
+_SAND = ("sand",)
+_SAND_CUE_MIN, _SANDBAR_EXIT_REACH = 24, 12
 _WOOD = (*_LOGS, *BOAT_PLANKS.values(), "warped_planks", "crimson_planks", "wooden_pickaxe",
          "wooden_axe", "wooden_sword", "wooden_shovel", "wooden_hoe")
 _OPEN = AIR - {"void_air"}
@@ -43,6 +45,14 @@ class _Search:
     progress: float = 0.0
     departed: bool = False
     probe: tuple | None = None
+    sandbar: tuple[float, float, float] | None = None
+    failed_leads: dict[int, tuple[float, float, float]] = field(default_factory=dict)
+
+    def excluded(self, pos):
+        # Recompute bearings from the current position: a retreat can put the
+        # same blocked shore in a different compass sector on the next scan.
+        return self.used | {_sector(pos, lead) for lead in self.failed_leads.values()
+                            if math.hypot(lead[0] - pos[0], lead[2] - pos[2]) <= 128}
 
     def finish_leg(self):
         self.used.add(self.heading)
@@ -113,6 +123,26 @@ def _islet(view, pos, *, wet):
                and names.get((a, h + 1, b)) in _OPEN for (a, h, b), name in names.items())
 
 
+def _open_water(view, cols):
+    names = view.prefetch_names((x, y, z) for x, z in cols for y in (SEA_SURFACE_Y - 1, SEA_SURFACE_Y))
+    return all(is_water_block(names.get((x, SEA_SURFACE_Y - 1, z)))
+               and (names.get((x, SEA_SURFACE_Y, z)) in _OPEN
+                    or is_water_block(names.get((x, SEA_SURFACE_Y, z)))) for x, z in cols)
+
+
+def _sandbar_exits(view, pos):
+    x, y, z = block_cell(pos)
+    footing = (x, y - 1, z)
+    if view.prefetch_names((footing,)).get(footing) not in ("sand", "red_sand"):
+        return ()
+    exits = tuple(i for i, (dx, dz) in enumerate(_DIRECTIONS)
+                  if _open_water(view, _sweep((pos[0] + dx * _SANDBAR_EXIT_REACH, pos[1],
+                                              pos[2] + dz * _SANDBAR_EXIT_REACH)))
+                  and _lane(view, pos, dx, dz, _SANDBAR_EXIT_REACH))
+    # The terrain observer owns the same read-only client as the Executor.
+    return exits if len(exits) >= 2 and not _rows(view._client, _LOGS, 64) else ()
+
+
 def _landed(view, pos):
     x, y, z = block_cell(pos)
     cell = (x, y, z)
@@ -121,38 +151,61 @@ def _landed(view, pos):
     return _standable(names, cell) and any(_standable(names, p) for p in adjacent)
 
 
+def _bearing(dx, dz):
+    return round(math.atan2(dx, -dz) / (math.pi / 4)) % 8
+
+
 def _sector(pos, target):
-    angle = math.atan2(target[0] - pos[0], pos[2] - target[2])
-    return round(angle / (math.pi / 4)) % 8
+    return _bearing(target[0] - pos[0], target[2] - pos[2])
 
 
-def _cues(client, view, st, pos, excluded, *, sections):
-    # The typed scan returns exposed seabed as well as shore. A row below the
-    # open ocean's waterline is not a shore cue, even if it is dirt or sand.
-    candidates = []
-    seabed_soil = False
-    for types, radius, limit in ((_TREES, 128, 16), (_SOIL, 64, 16), (("sand",), 128, 48)):
-        for row in _rows(client, types, radius, limit):
+def _cues(client, view, st, pos, excluded, *, sections, sandbar=None):
+    sandbar_sector = None
+    if sandbar is not None and 2 < math.hypot(sandbar[0] - pos[0], sandbar[2] - pos[2]) <= 128:
+        sandbar_sector = _sector(pos, sandbar)
+    skipped_sand = False
+
+    def eligible(p, *, sand):
+        nonlocal skipped_sand
+        sector = _sector(pos, p)
+        if sector in excluded:
+            return False
+        distance = math.hypot(p[0] + 0.5 - pos[0], p[2] + 0.5 - pos[2])
+        if sand and (distance <= _SAND_CUE_MIN or sector == sandbar_sector):
+            if not skipped_sand:
+                card_hit("C-521", "跳过近身沙地或刚离开的沙洲扇区")
+                skipped_sand = True
+            return False
+        return distance > 2
+
+    # A typed scan can include seabed. Check for exposed land above the waterline
+    # and stop after the first usable tier instead of mixing it with closer sand.
+    for types, limit in ((_TREES, 16), (_SOIL, 16), (_SAND, 48)):
+        candidates = []
+        seabed_soil = False
+        for row in _rows(client, types, 128, limit):
             p = _position(row)
             if p is None:
                 continue
             if p[1] < SEA_SURFACE_Y:
                 seabed_soil |= types == _SOIL
                 continue
-            if math.hypot(p[0] - pos[0], p[2] - pos[2]) > 2 and _sector(pos, p) not in excluded:
+            if eligible(p, sand=types == _SAND):
                 candidates.append(p)
-    if sections and seabed_soil:
-        card_hit("C-515", "忽略海平面下的泥土，不再误判有岸并取消远游")
-    if candidates:
-        best = min(candidates, key=lambda p: eye_to_block_dist(st, p))
-        return best, "近处陆地" if math.dist(pos, best) <= 64 else "远距方块"
+        if sections and seabed_soil:
+            card_hit("C-515", "忽略海平面下的泥土，不再误判有岸并取消远游")
+        if candidates:
+            best = min(candidates, key=lambda p: eye_to_block_dist(st, p))
+            card_hit("C-521", "分级定向：" + ("林木" if types == _TREES else "草土" if types == _SOIL else "远沙"))
+            return best, "近处陆地" if math.dist(pos, best) <= 64 else "远距方块"
     if sections:
         cx, _, cz = (v >> 4 for v in block_cell(pos))
         cells = ((x, SEA_SURFACE_Y, z) for dx, dz in _DIRECTIONS
                  for bx, bz in ((16 * (cx + round(dx * 7)), 16 * (cz + round(dz * 7))),)
                  for x in range(bx, bx + 16) for z in range(bz, bz + 16))
         names = view.prefetch_names(cells)
-        candidate = min((p for p, name in names.items() if _floor(name) and _sector(pos, p) not in excluded),
+        candidate = min((p for p, name in names.items() if _floor(name)
+                         and eligible(p, sand=name in ("sand", "red_sand"))),
                         key=lambda p: eye_to_block_dist(st, p), default=None)
         if candidate is not None:
             return candidate, "远处区块段"
@@ -171,11 +224,22 @@ def _lane(view, pos, dx, dz, reach):
                                    or is_water_block(names.get((x, surface, z)))))]
     if not dry_or_unknown:
         return True
-    names = view.prefetch_names((x, h, z) for x, z in dry_or_unknown for h in range(y - 3, y + 4))
-    return all(any((is_water_block(names.get((x, h, z))) and
+
+    def passable(x, z):
+        return any((is_water_block(names.get((x, h, z))) and
                     (names.get((x, h + 1, z)) in _OPEN or is_water_block(names.get((x, h + 1, z)))))
                    or _standable(names, (x, h, z)) for h in (y, y - 1, y - 2, y + 1, y + 2))
-               for x, z in dry_or_unknown)
+
+    # Reject nearby cliffs before reading all the dry columns ahead; leave
+    # section budget for checking an escape lane on the other side.
+    nearest = min(dry_or_unknown, key=lambda p: (p[0] + 0.5 - pos[0]) ** 2 + (p[1] + 0.5 - pos[2]) ** 2)
+    x, z = nearest
+    names.update(view.prefetch_names((x, h, z) for h in range(y - 3, y + 4)))
+    if not passable(x, z):
+        return False
+    dry_or_unknown.remove(nearest)
+    names.update(view.prefetch_names((x, h, z) for x, z in dry_or_unknown for h in range(y - 3, y + 4)))
+    return all(passable(x, z) for x, z in dry_or_unknown)
 
 
 def _clear_up(view, pos):
@@ -197,11 +261,13 @@ def _avoid_drowned(dx, dz, pos, threats, dist):
     return True
 
 
-def _route(view, pos, dx, dz, reach, threats):
-    for offset in (0, 1, -1, 2, -2):
+def _route(view, pos, dx, dz, reach, threats, *, offsets=(0, 1, -1, 2, -2), water_end=False):
+    for offset in offsets:
         angle = offset * math.pi / 4
         cos, sin = math.cos(angle), math.sin(angle)
         a, b = dx * cos - dz * sin, dx * sin + dz * cos
+        if water_end and not _open_water(view, _sweep((pos[0] + reach * a, pos[1], pos[2] + reach * b))):
+            continue
         if _avoid_drowned(a, b, pos, threats, reach) and _lane(view, pos, a, b, reach):
             if offset and threats and not _avoid_drowned(dx, dz, pos, threats, reach):
                 card_hit("C-505", "避开溺尸，换到已观测的侧向航线")
@@ -250,16 +316,20 @@ class DepartOceanSpawn(Skill):
         if search.departed and wet:
             return ""
         pos = point3(state.pos)
-        site = block_cell(pos), bool(wet)
+        site = block_cell(pos), bool(wet), search.departed
         now = time.monotonic()
         if search.probe is not None and search.probe[0] == site and now - search.probe[1] < 2:
             return search.probe[2]
-        if _islet(view, pos, wet=wet):
+        exits = _sandbar_exits(view, pos) if search.departed and not wet else ()
+        if exits:
+            reason = ""
+            card_hit("C-521", "已远游且 64 格无原木，确认两向出海后放行沙洲再出发")
+        elif _islet(view, pos, wet=wet):
             reason = ""
             if wet:
                 search.departed = True
                 card_hit("C-515", "已观测浮空石台且角色落水，直接接续离岛")
-        search.probe = site, now, reason
+        search.probe = site, now, reason, exits
         return reason
 
     def run(self, ex, state):
@@ -270,6 +340,7 @@ class DepartOceanSpawn(Skill):
         traveled, no_progress = 0.0, 0
         reason, cue_kind = "被中断", "续游"
         lead, rescan_at, retry_path_at = None, 24.0, 0.0
+        was_dry, exits = False, ()
         try:
             st = state.refresh_status(ex.client, max_age_s=0)
             start = pos = point3(st.get("pos"))
@@ -279,32 +350,46 @@ class DepartOceanSpawn(Skill):
             if not _wet(st):
                 # Preserve a section slot for the departure footing before the eight distant reads.
                 view.prefetch_names(standing_cells((block_cell(pos),)))
-            if search.heading is None:
-                lead, cue_kind = _cues(ex.client, view, st, pos, search.used, sections=True)
-                if lead is not None:
-                    search.heading = _sector(pos, lead)
-                    card_hit("C-505", f"用{cue_kind}确定离岛航向")
-                    if cue_kind == "近处陆地":
-                        card_hit("C-515", "近处露出水面的陆地用于定向，不再拦截出发")
-                else:
-                    first = 0 if search.previous is None else (search.previous + 2) % 8
-                    search.heading = next(i for parity in (0, 1) for turn in _QUARTER_TURNS
-                                          if (i := (first + turn + parity) % 8) not in search.used)
-                    card_hit("C-505", "无干岸线索，沿未走过的方位直游")
-            heading = search.heading
-            direction = _LABELS[heading]
-            card_hit("C-505", "无木海上起点或未完成航程，派发离岛远游")
-            ex.log(f"[离岛远游] 派发 起点={start} 方向={direction} 距离=0 停因=未停 ({cue_kind})")
             while True:
                 if (state.world_scope()[0] != "overworld" or _search(state) is not search or ex._preempt_epoch != epoch
                         or st.get("ready") is not True or st.get("alive") is False or st.get("in_lava")):
                     raise Replan("航行遇险或会话变化")
-                if (traveled > 0 and st.get("on_ground") is True and not _wet(st) and _landed(view, pos)
+                dry = st.get("on_ground") is True and not _wet(st)
+                if (traveled > 0 and dry and _landed(view, pos)
                         and _rows(ex.client, ALL_LOG_BLOCKS, 32)):
                     _searches.pop(state, None)
                     card_hit("C-505", "站稳宽岸且 32 格内有原木，交回补木")
                     reason = "有原木的干岸已确认，交回补木"
                     return
+                if dry and not was_dry and search.departed:
+                    exits = search.probe[3] if not traveled else _sandbar_exits(view, pos)
+                    if exits:
+                        search.sandbar = pos
+                        search.heading = next((i for i in exits if i not in search.used), exits[0])
+                        search.progress = 0.0
+                        lead = None
+                        card_hit("C-521", "改沿已核实的方向离开无树沙洲，记住沙洲位置")
+                elif not dry:
+                    exits = ()
+                was_dry = dry
+                if search.heading is None:
+                    lead, cue_kind = _cues(ex.client, view, st, pos, search.excluded(pos),
+                                          sections=True, sandbar=search.sandbar)
+                    if lead is not None:
+                        search.heading = _sector(pos, lead)
+                        card_hit("C-505", f"用{cue_kind}确定离岛航向")
+                        if cue_kind == "近处陆地":
+                            card_hit("C-515", "近处露出水面的陆地用于定向，不再拦截出发")
+                    else:
+                        first = 0 if search.previous is None else (search.previous + 2) % 8
+                        search.heading = next(i for parity in (0, 1) for turn in _QUARTER_TURNS
+                                              if (i := (first + turn + parity) % 8) not in search.used)
+                        card_hit("C-505", "无干岸线索，沿未走过的方位直游")
+                heading = search.heading
+                if direction == "未定":
+                    direction = _LABELS[heading]
+                    card_hit("C-505", "无木海上起点或未完成航程，派发离岛远游")
+                    ex.log(f"[离岛远游] 派发 起点={start} 方向={direction} 距离=0 停因=未停 ({cue_kind})")
                 left = _MAX_DISTANCE - traveled
                 if time.monotonic() - started >= _MAX_S - 0.05 or left <= 0.5:
                     if search.progress >= _LEG_MIN:
@@ -324,11 +409,12 @@ class DepartOceanSpawn(Skill):
                         card_hit("C-505", "头部在水下，暂停前游先换气")
                     op, args = "control", dict(keys, stop_on=("death",))
                 else:
-                    if traveled >= rescan_at:
-                        lead, _ = _cues(ex.client, view, st, pos, search.used, sections=False)
+                    if traveled >= rescan_at and not exits:
+                        lead, _ = _cues(ex.client, view, st, pos, search.excluded(pos),
+                                       sections=False, sandbar=search.sandbar)
                         rescan_at = traveled + 24
                     dx, dz = _DIRECTIONS[heading]
-                    reach = min(24.0, left)
+                    reach = min(_SANDBAR_EXIT_REACH if exits else 24.0, left)
                     if lead is not None:
                         a, b = lead[0] + 0.5 - pos[0], lead[2] + 0.5 - pos[2]
                         if (d := math.hypot(a, b)) > 2:
@@ -344,7 +430,18 @@ class DepartOceanSpawn(Skill):
                     else:
                         # Short, automatically released pulses; verify the whole swept lane before pressing.
                         ms = min(1500, int((left - 0.15) * 150))
-                        if ms < 50 or (route := _route(view, pos, dx, dz, ms / 150 + 0.15, threats)) is None:
+                        pulse_reach = ms / 150 + 0.15
+                        route = _route(view, pos, dx, dz, pulse_reach, threats) if ms >= 50 else None
+                        if route is None and lead is not None and ms >= 50:
+                            route = _route(view, pos, dx, dz, pulse_reach, threats,
+                                           offsets=(3, -3, 4), water_end=True)
+                            if route is not None:
+                                search.failed_leads[_sector(pos, lead)] = lead
+                                lead = None
+                                heading = search.heading = _bearing(*route)
+                                search.progress = 0.0
+                                card_hit("C-521", "前五向无安全航道，放弃受阻线索并转回已核实的开阔水面")
+                        if route is None:
                             search.finish_leg()
                             raise Replan("没有已观测的安全航道")
                         a, b = route
