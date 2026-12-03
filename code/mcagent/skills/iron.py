@@ -52,13 +52,14 @@ from .items import (
 from .mine_return import (
     IronMineRouteMiss, _dry_reentry_cells, _reference_surface_y, _stair_edge, checkpoint_iron_route,
     continuing_dry_descent, has_open_mine_ceiling, iron_reentry_stance_safe, is_in_known_mine,
-    is_underground_in_mine, recorded_mine_waypoints, resume_iron_mine_trail, return_to_surface_from_mine,
+    is_underground_in_mine, record_mine_trail, recorded_mine_waypoints, resume_iron_mine_trail,
+    return_to_surface_from_mine,
 )
 from .mine_return import _entry_cooling as trail_entry_cooling
 from .mine_shaft import (
     BranchProgress,
     DEEP_SHAFT_MAX_Y, DEEP_SHAFT_MIN_DROP, branch_mine_level, column_has_water, column_touches_natural_cave,
-    cool_shaft_entry, navigate_to_shaft, plug_or_detour_water, remember_shaft_descent, saved_shaft_route,
+    cool_shaft_entry, horizontal_step, navigate_to_shaft, plug_or_detour_water, remember_shaft_descent, saved_shaft_route,
     shaft_entry_cooling, shaft_entry_recently_blocked, shaft_waypoints,
 )
 from .mining import (
@@ -71,7 +72,8 @@ from .mining_terrain import (
     MINING_PROBE_MAX_AGE_S, has_mining_view, mining_block, mining_blocks, mining_name, mining_names, section_mining_blocks,
 )
 from .nav import (
-    NavRouteBlocked, SegmentedRouteLimit, _hop_cluster, is_hop_cluster_blocked, move_segmented, overlaps_player_aabb,
+    NavRouteBlocked, SegmentedRouteLimit, UnsafeSegmentedRoute, _hop_cluster, is_hop_cluster_blocked,
+    move_segmented, overlaps_player_aabb,
 )
 from .observations import completed_advancements
 from .ore_ledger import (
@@ -80,7 +82,7 @@ from .ore_ledger import (
 )
 from .ore_tunnel import SHORT_IRON_ORES, SHORT_ORE_DY, SHORT_ORE_RADIUS, approach_short_ore
 from .pick_budget import iron_pick_count
-from .reach_check import move_or_fallback
+from .reach_check import _protected, move_or_fallback
 from .recipes import craft_recipe
 from .registry import register
 from .sightline import (
@@ -177,6 +179,9 @@ _CAVE_BREACH_TTL_S = 120.0
 _UNSEALED_BLOCKS = AIR | MINE_FLUIDS
 ORE_VEIN_RADIUS = 3.5  # 与慢路由失败的矿簇判据一致。
 _SURFACE_Y = 58
+_IRON_DRIFT_RANGE = 16
+_IRON_DRIFT_DY = 4
+_IRON_DRIFT_STEPS = 16
 _SURFACE_ORE_DY = 14
 _SURFACE_CAVE_DROP = 4
 _SURFACE_CAVE_RADIUS = 16
@@ -1428,6 +1433,20 @@ class _OreApproachFailed(NavRouteBlocked):
         self.start_y = start_y
 
 
+def _near_drift_target(cur: Sequence[float], cell: Cell) -> bool:
+    return (abs(cur[1] - cell[1]) <= _IRON_DRIFT_DY
+            and math.dist(cur, block_center(cell)) <= _IRON_DRIFT_RANGE
+            and not under_feet(cur, cell))
+
+
+def _confirmed_drift_ore(ex: Executor, state: State, cell: Cell, dim: str) -> bool:
+    if memo_for(state).is_blocked(cell, dimension=dim, category="iron_ore"):
+        return False
+    block = mining_block(ex, cell, force=True, dimension=dim)
+    return (bare(block.get("name")) in _IRON_VEIN_ORES
+            and block.get("diggable") is not False and not matches_fluid(block))
+
+
 def _ore_walk_tier(pos: Sequence[int], cur: Sequence[float]) -> int:
     dy = abs(pos[1] - cur[1])
     horizontal_sq = (pos[0] + 0.5 - cur[0]) ** 2 + (pos[2] + 0.5 - cur[2]) ** 2
@@ -2078,7 +2097,7 @@ class SmeltIron(Skill):
         return _first_pick_batch(state) or FIRST_TRIP_BATCH
 
     def _trip_sweep(self, ex, state, excluded, *, max_mine, iron_only=False, blocks=None,
-                    short_attempts=None, exclusions=None):
+                    short_attempts=None, exclusions=None, step_radius=None):
         if self._trip_restoring_pick:
             max_mine = min(max_mine, self._trip_target - self._trip_total(state))
             if max_mine <= 0:
@@ -2132,7 +2151,7 @@ class SmeltIron(Skill):
                 ex, state, blocks=blocks, allow_scan=blocks is None, scan_radius=8, max_mine=max_mine,
                 excluded=excluded | keep_open, eligible_ores=eligible, allow_step=True,
                 excluded_bonus_ores=COPPER_ORE_FAMILY,
-                step_radius=_HIGH_ORE_RADIUS if high_scan else 6.0,
+                step_radius=step_radius if step_radius is not None else (_HIGH_ORE_RADIUS if high_scan else 6.0),
                 before_dig=guard, after_mine=after_mine,
             )
         if retreat is not None:
@@ -2442,8 +2461,7 @@ class SmeltIron(Skill):
             if self._trip_total(state) >= self._trip_target:
                 return
             if not candidates:
-                if ((self._trip_high_shaft and self._trip_total(state) > before_prospect)
-                        or sum(short_attempts.values()) > before_short):
+                if self._trip_total(state) > before_prospect or sum(short_attempts.values()) > before_short:
                     continue  # Sweep the rest of the exposed vein before another cut.
                 raise _TripRetreat("探矿无下一块可采铁，先结清熔炉")
             rows = _observed_ore_rows(ex, candidates)
@@ -2513,10 +2531,229 @@ class SmeltIron(Skill):
             attempts = yield from collect_bonus_copper(ex, state, budget=budget, excluded=excluded)
             self._copper_budget -= attempts
 
+    def _cut_to_near_iron(
+        self, ex: Executor, state: State, target: Cell, *, start: Sequence[float],
+        epoch: int, scope: tuple[str, int, int],
+    ) -> Generator[dict, None, dict | None]:
+        dim = scope[0]
+        if dim != "overworld" or state.is_in_sealed_shelter():
+            return None
+        if start[1] >= _SURFACE_Y and not any(
+            block_cell(trail[-1]) == block_cell(start) and trail[0][1] > trail[-1][1]
+            for trail in recorded_mine_waypoints(state)
+        ):
+            return None
+        status = state.refresh_status(ex.client, max_age_s=0)
+        _check_ore_context(ex, state, epoch, scope)
+        if (not iron_reentry_stance_safe(status) or state.in_safe_mode
+                or not _near_drift_target(status["pos"], target)
+                or not _confirmed_drift_ore(ex, state, target, dim)):
+            return None
+        status = _halt_residual_motion(ex, state)
+        _check_ore_context(ex, state, epoch, scope)
+        if not iron_reentry_stance_safe(status) or not _near_drift_target(status["pos"], target):
+            return None
+        origin = block_cell(status["pos"])
+        waypoints = [status["pos"]]
+        protected = {(x, y - 1, z) for trail in recorded_mine_waypoints(state)
+                     for x, y, z in map(block_cell, trail)}
+        if self._long_trip:
+            protected.update(self._trip_protected())
+        known_air: set[Cell] = set()
+        hit = False
+        hp, hurt_at = state.hp, state.last_hurt_at
+
+        def safe_stance(st: dict, expected: Cell) -> bool:
+            _check_ore_context(ex, state, epoch, scope)
+            return (iron_reentry_stance_safe(st) and not state.in_safe_mode
+                    and state.hp >= hp and state.last_hurt_at <= hurt_at
+                    and block_cell(st["pos"]) == expected and dry_footing(ex, expected, SOLID_SUPPORT))
+
+        def cut_protected(st: dict, cut: Cell) -> bool:
+            return (cut == target or cut in protected or _protected(state, cut)
+                    or overlaps_player_aabb(st["pos"], cut))
+
+        def before_action(st: dict, cut: Cell | None) -> None:
+            nonlocal hit
+            if not safe_stance(st, origin):
+                raise _UnsafeOreBatch("近铁横切站位或安全状态变化")
+            if cut is not None and cut_protected(st, cut):
+                raise MineStepUnsafe("cut", "近铁横切保留目标矿与原矿道承重")
+            if self._long_trip and (reason := self._trip_work_block(state)):
+                raise _TripRetreat(reason)
+            _check_ore_context(ex, state, epoch, scope)
+            if not hit and cut is not None:
+                card_hit("C-501", "到矿寻路失败，沿实见露铁方向切安全短巷")
+                hit = True
+
+        def keep_pick(_cut: Cell) -> Generator[dict, None, bool]:
+            # Leave a use for the observed ore, in addition to the exit reserve.
+            if self._long_trip:
+                yield from self._trip_guard(ex, state, cuts=2, prepare=False)
+                return True
+            yield from ()
+            uses = trip_picks(state)
+            # Missing durability is tolerated by the existing mining primitives.
+            return not uses or sum(uses) >= MIN_EXIT_USES + 2
+
+        def dry_faces(cell: Cell) -> bool:
+            x, y, z = cell
+            faces = [(x + dx, y + dy, z + dz) for dx, dy, dz in _ORE_FACES]
+            blocks = mining_blocks(ex, faces, force=True)
+            return (all(block.get("name") and not matches_fluid(block) for block in blocks.values())
+                    and not _is_falling_block(bare(blocks[(x, y + 1, z)].get("name"))))
+
+        def guard_clear(cut: Cell) -> Generator[dict, None, bool]:
+            if not self._long_trip:
+                state.refresh_inventory(ex.client)
+            block = mining_block(ex, cut, force=True, dimension=dim)
+            return (bare(block.get("name")) in SOLID_SUPPORT and block.get("diggable") is not False
+                    and not matches_fluid(block) and dry_faces(cut) and (yield from keep_pick(cut)))
+
+        def guard_pickup(st: dict) -> Generator[dict, None, dict]:
+            state.refresh_inventory(ex.client)
+            if full_without_pickup_stack(state, ("raw_iron",)):
+                if not (yield from _clear_ore_pickup_space(ex, state, "raw_iron", epoch=epoch, scope=scope)):
+                    card_hit("C-501", "近铁短巷没有粗铁拾取空间，保留露铁")
+                    raise _OrePickupFull("raw_iron")
+                st = state.refresh_status(ex.client, max_age_s=0)
+                if not safe_stance(st, origin):
+                    raise _UnsafeOreBatch("近铁清包后未确认原站位")
+            return st
+
+        if not safe_stance(status, origin):
+            return None
+        status = yield from guard_pickup(status)
+        reach_mod = _reach_mod()
+        # The long-trip collector digs without server-side approach or pickup.
+        dig_reach = _ORE_BATCH_REACH if self._long_trip else MINING_REACH
+        try:
+            for step in range(_IRON_DRIFT_STEPS + 1):
+                x, y, z = origin
+                protected.add((x, y - 1, z))
+                if not under_feet(status["pos"], target) and eye_to_block_dist(status, target) <= MINING_REACH:
+                    if not _confirmed_drift_ore(ex, state, target, dim) or not dry_faces(target):
+                        return None
+                    reachable = can_reach_block(ex, status, target, reach=MINING_REACH, reject_waterlogged=True)
+                    if not reachable and reach_mod is not None:
+                        with closing(reach_mod.clear_line_of_sight(
+                            ex, state, target, max_clear=2, reach=API_DIG_EYE_REACH,
+                            protected_fn=lambda cut: cut_protected(state.st, block_cell(cut)),
+                            check_stance=lambda st: before_action(st, None), before_dig=guard_clear,
+                        )) as clearance:
+                            for record in clearance:
+                                result = record.get("result") or {}
+                                if record["op"] == "dig" and result.get("dug"):
+                                    card_hit("C-501", "眼距内清开露铁的挡视岩块")
+                                yield record
+                                _check_ore_context(ex, state, epoch, scope)
+                                _check_ore_receipt(result)
+                        status = state.refresh_status(ex.client, max_age_s=0)
+                        if not safe_stance(status, origin):
+                            raise _UnsafeOreBatch("近铁清障后未确认原站位")
+                        reachable = can_reach_block(ex, status, target, reach=MINING_REACH, reject_waterlogged=True)
+                        if reachable and (not _confirmed_drift_ore(ex, state, target, dim) or not dry_faces(target)):
+                            return None
+                    if reachable and eye_to_block_dist(status, target) <= dig_reach:
+                        checked = yield from guard_pickup(status)
+                        if checked is not status and (
+                            not can_reach_block(ex, checked, target, reach=dig_reach, reject_waterlogged=True)
+                            or not _confirmed_drift_ore(ex, state, target, dim) or not dry_faces(target)
+                        ):
+                            return None
+                        return checked
+                dx, dz = target[0] - x, target[2] - z
+                if step == _IRON_DRIFT_STEPS or not (dx or dz):
+                    break
+                if abs(dx) >= abs(dz):
+                    x += 1 if dx > 0 else -1
+                else:
+                    z += 1 if dz > 0 else -1
+                if (x, z) == (target[0], target[2]):
+                    break  # Never cut the target as rock cover or stand on it.
+                ox, oy, oz = origin
+                known_air.update((ox, oy + dy, oz) for dy in (0, 1))
+                down = (x, y - 1, z)
+                if (y > target[1] and down not in protected and safe_mine_column(ex, down)
+                        and not column_touches_natural_cave(ex, down, known_air=known_air, prev_cell=origin)):
+                    landing = down
+                    advance = mine_step(ex, state, landing, before_dig=keep_pick, before_action=before_action,
+                                        collect_ores=(), plug_caves=False, known_air=known_air)
+                else:
+                    landing = (x, y, z)
+                    advance = horizontal_step(
+                        ex, state, landing, before_dig=keep_pick, before_action=before_action,
+                        protected=protected, avoid_caves=False, plug_caves=False, known_air=known_air,
+                    )
+                try:
+                    with closing(advance):
+                        for record in advance:
+                            yield record
+                            _check_ore_context(ex, state, epoch, scope)
+                            _check_ore_receipt(record.get("result") or {})
+                except (MineStepUnsafe, MineStepRouteCooling):
+                    status = state.refresh_status(ex.client, max_age_s=0)
+                    if not safe_stance(status, origin):
+                        raise _UnsafeOreBatch("近铁横切中断后未确认原站位")
+                    return None
+                status = state.refresh_status(ex.client, max_age_s=0)
+                if not safe_stance(status, landing):
+                    raise _UnsafeOreBatch("近铁横切未确认干燥实底落脚")
+                if self._long_trip:
+                    self._trip_landing(origin, landing)
+                origin = landing
+                waypoints.append(status["pos"])
+        finally:
+            if len(waypoints) > 1:
+                record_mine_trail(state, waypoints, scope=scope, extend=True, dry_descent=True, allow_level=True)
+        return None
+
+    def _trip_near_iron(self, ex, state, status, excluded, resume_target, *, epoch, scope):
+        """Try the normal dry walk first; spend rock cuts only on a confirmed target."""
+        if not iron_reentry_stance_safe(status):
+            return None
+        cur = status["pos"]
+        dim = scope[0]
+        target = resume_target
+        if (target is None or (target in excluded.points and target not in excluded.walk_failed)
+                or not _near_drift_target(cur, target) or not _confirmed_drift_ore(ex, state, target, dim)):
+            candidates = self._ore_candidates(
+                ex, state, status=status, excluded=excluded, radius=_IRON_DRIFT_RANGE, max_dy=_IRON_DRIFT_DY,
+            )
+            target = next((cell for pos in candidates if _near_drift_target(cur, cell := block_cell(pos))
+                           and _confirmed_drift_ore(ex, state, cell, dim)), None)
+        if target is None or target in self._trip_protected():
+            return None
+        pos = list(target)
+        if not can_reach_block(ex, status, target, reach=_ORE_BATCH_REACH, reject_waterlogged=True):
+            mined = yield from self._trip_sweep(
+                ex, state, excluded.points - {target}, max_mine=1, iron_only=True,
+                blocks=_observed_ore_rows(ex, [pos]), step_radius=_IRON_DRIFT_RANGE,
+            )
+            _check_ore_context(ex, state, epoch, scope)
+            if mined:
+                return []
+            if block_cell(state.pos) != block_cell(cur):
+                raise _TripRetreat("短步寻矿后未回到原干燥站位")
+            if not (yield from self._cut_to_near_iron(ex, state, target, start=cur, epoch=epoch, scope=scope)):
+                distance = eye_to_block_dist(state.st, target)
+                previous = eye_to_block_dist(status, target)
+                if distance < previous and distance <= MINING_REACH + 1.5:
+                    card_hit("C-501", "短巷已推进到近场，保留露铁供后续复查")
+                    excluded.points.discard(target)
+                    excluded.walk_failed.discard(target)
+                elif distance >= previous:
+                    excluded.points.add(target)
+                    excluded.walk_failed.add(target)
+                return None
+        excluded.points.discard(target)
+        excluded.walk_failed.discard(target)
+        return [pos]
+
     def _mine(
         self, ex: "Executor", state: "State", pos, ores, drop: str, *,
         candidates: Sequence[Sequence[int]] = (), excluded: _OreExclusions | None = None,
-        max_blocks: int = 1, allow_surplus: bool = True,
+        max_blocks: int = 1, allow_surplus: bool = True, allow_drift: bool = False,
     ) -> Iterator[dict]:
         epoch = ex._preempt_epoch
         status = state.refresh_status(ex.client, max_age_s=0)
@@ -2528,6 +2765,7 @@ class SmeltIron(Skill):
         stance = status if status.get("pos") is not None else cur
         approach_start = cur
         landed = cleared = False
+        walk_miss = None
         reach_mod = _reach_mod()
 
         def clear_cover() -> Iterator[dict]:
@@ -2557,12 +2795,23 @@ class SmeltIron(Skill):
                     status = yield from move_segmented(ex, state, pos, rng=rng)
                 except NavRouteBlocked as err:
                     _check_ore_context(ex, state, epoch, scope)
-                    # A preflight rejection has no failed action receipt.
-                    if drop == "raw_iron" and err.__cause__ is not None:
+                    code, extra = failure(err)
+                    if (allow_drift and not isinstance(err, (UnsafeSegmentedRoute, SegmentedRouteLimit))
+                            and not _is_ore_preemption(err, code) and not extra.get("dimension_changed")
+                            and extra.get("cause") not in ("hurt", "death", "server_changed")
+                            and (err.__cause__ is None or code in ("path_not_found", "arrival_unconfirmed"))):
+                        if err.__cause__ is not None:
+                            walk_miss = _OreApproachFailed(err, cur[1])
+                            walk_miss.__cause__ = err
+                        else:
+                            walk_miss = err
+                        status = state.st
+                    elif drop == "raw_iron" and err.__cause__ is not None:
                         raise _OreApproachFailed(err, cur[1]) from err
-                    raise
+                    else:
+                        raise
                 _check_ore_context(ex, state, epoch, scope)
-                if (reach_mod is not None and hasattr(reach_mod, "settle_dry_landing")
+                if (walk_miss is None and reach_mod is not None and hasattr(reach_mod, "settle_dry_landing")
                         and not status.get("on_ground")
                         and not status.get("in_water")
                         and not status.get("in_lava")):
@@ -2571,7 +2820,7 @@ class SmeltIron(Skill):
                 cur = status.get("pos") or state.pos
                 _check_ore_context(ex, state, epoch, scope)
                 stance = status if status.get("pos") is not None else cur
-                if (reach_mod is not None
+                if (walk_miss is None and reach_mod is not None
                         and status.get("dimension") == dimension
                         and not under_feet(cur, pos)
                         and not can_reach_block(ex, stance, pos, reach=MINING_REACH)
@@ -2585,8 +2834,16 @@ class SmeltIron(Skill):
             raise _UnsafeOreBatch("移动到矿点期间维度变化，重新观察后再挖")
         if under_feet(cur, pos):
             raise Replan(f"观察到 {drop} 矿 {pos} 已在脚下，停止挖掘以保留支撑")
-        if not can_reach_block(ex, stance, pos, reach=API_DIG_EYE_REACH):
-            raise _OreRouteUnconfirmed(f"移动后未确认到达矿点 {pos} 的挖掘范围")
+        if walk_miss is not None or not can_reach_block(ex, stance, pos, reach=API_DIG_EYE_REACH):
+            improved = (yield from self._cut_to_near_iron(
+                ex, state, block_cell(pos), start=approach_start, epoch=epoch, scope=scope,
+            )) if allow_drift else None
+            if improved is None:
+                if walk_miss is not None:
+                    raise walk_miss
+                raise _OreRouteUnconfirmed(f"移动后未确认到达矿点 {pos} 的挖掘范围")
+            status = improved
+            cur = status["pos"]
         block_type = mining_name(ex, pos, dimension=dim_name, strict=True)
         if block_type not in ores:
             memo_for(state).mark_depleted(
@@ -3506,6 +3763,13 @@ class SmeltIron(Skill):
                                     max_age_s=MINING_PROBE_MAX_AGE_S) in IRON_ORES):
                 # The old blacklist was for walking, not a dig from this newly reached stance.
                 return [list(resume_target)]
+            if (not long_trip and resume_target is not None and iron_reentry_stance_safe(status)
+                    and (not candidates or block_cell(candidates[0]) != resume_target)
+                    and _near_drift_target(status["pos"], resume_target)
+                    and _confirmed_drift_ore(ex, state, resume_target, dim)):
+                # Reassess the route from the verified tail, even if walking failed from the surface.
+                card_hit("C-501", "从已核验旧井底重新尝试近距露铁")
+                return [list(resume_target), *(pos for pos in candidates if tuple(pos) != resume_target)]
             if (yield from shortcut(candidates, targets)):
                 return []
             if candidates or (not long_trip and self.has_iron_input(state)):
@@ -3544,6 +3808,7 @@ class SmeltIron(Skill):
             if (observed := (yield from observe_step(st0))) is not None:
                 return observed
         stance_retries = 0
+        last_drift_step = -1
         try:
             while completed_steps < max_steps:
                 status = _halt_residual_motion(ex, state)
@@ -3587,6 +3852,18 @@ class SmeltIron(Skill):
                     yield from self._trip_checkpoint(ex, state, excluded.points)
                     if self._trip_total(state) >= self._trip_target:
                         return []
+                    if ((start_y < _SURFACE_Y or resume_route)
+                            and completed_steps != last_drift_step
+                            and completed_steps % PROSPECT_WIDE_STRIDE == 0):
+                        last_drift_step = completed_steps
+                        nearby = yield from self._trip_near_iron(
+                            ex, state, state.st, excluded, resume_target,
+                            epoch=prospect_epoch, scope=trail_scope,
+                        )
+                        if nearby is not None:
+                            return nearby
+                        if block_cell(state.pos) != origin:
+                            continue  # Rebuild the descent from any confirmed corridor landing.
                 if state.count("bucket") and (completed_steps or not surface_entry or y <= _IRON_BRANCH_MAX_Y):
                     yield from fill_prospect_lava()
                 if y <= SHALLOW_IRON_Y or (completed_steps == 0 and y <= _IRON_BRANCH_MAX_Y):
@@ -4306,6 +4583,7 @@ class SmeltIron(Skill):
                 yield from self._mine(
                     ex, state, pos, IRON_ORES, "raw_iron", candidates=candidates, excluded=excluded,
                     max_blocks=target - state.count("raw_iron"), allow_surplus=not first_batch and pick_target is None,
+                    allow_drift=True,
                 )
             except _OreDropUncollected as err:
                 same_vein, has_more = yield from self._skip_uncollected_ore(
