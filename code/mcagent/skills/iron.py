@@ -1467,8 +1467,8 @@ def _high_iron_context(state: State, cur: Cell) -> bool:
     ))
 
 
-def _first_high_pick_batch(state: State, high_shaft: bool) -> int:
-    if (high_shaft and state.count("iron_ingot") < _FIRST_PICK_INGOTS
+def _first_pick_batch(state: State) -> int:
+    if (state.count("iron_ingot") < _FIRST_PICK_INGOTS
             and best_pickaxe(state) in ("stone_pickaxe", "copper_pickaxe")):
         return _FIRST_PICK_INGOTS
     return 0
@@ -1850,7 +1850,7 @@ class SmeltIron(Skill):
                 + (self._trip_lease.count if self._trip_lease else 0))
 
     def _trip_batch_threshold(self, state):
-        return _first_high_pick_batch(state, self._trip_high_shaft) or FIRST_TRIP_BATCH
+        return _first_pick_batch(state) or FIRST_TRIP_BATCH
 
     def _trip_sweep(self, ex, state, excluded, *, max_mine, iron_only=False, blocks=None):
         origin = block_cell(state.pos)
@@ -2132,7 +2132,10 @@ class SmeltIron(Skill):
                 yield from self._trip_first_fuel(ex, state, excluded)
                 started = yield from self.start_smelt_lease(ex, state, count=count)
                 if started and raw < FIRST_TRIP_BATCH:
-                    card_hit("C-345", "长趟采铁已提前投炉首批铁镐用铁")
+                    if self._trip_high_shaft:
+                        card_hit("C-345", "长趟采铁已提前投炉首批铁镐用铁")
+                    else:
+                        card_hit("C-514", "普通矿井长趟采铁攒到 3 块粗铁即投炉")
 
     def _finish_trip_smelting(self, ex, state, excluded, *, retreat):
         if self._trip_lease is not None:
@@ -3788,7 +3791,7 @@ class SmeltIron(Skill):
             raise Replan(reason)
         cur_col = (status.get("pos") or state.pos) if isinstance(status, dict) else state.pos
         high_shaft = _high_iron_context(state, block_cell(cur_col))
-        first_batch = _first_high_pick_batch(state, high_shaft)
+        first_batch = _first_pick_batch(state) if high_shaft else 0
         target = min(self.args["count"], first_batch) if first_batch else self.args["count"]
         route_failures = (
             sum(1 for p in excluded.points if math.hypot(p[0] - cur_col[0], p[2] - cur_col[2]) <= 32.0)

@@ -23,7 +23,7 @@ from mcagent.skills import reach
 from mcagent.skills.field import LocalMoveMiss, _KNOWN_SUPPORT, _standable_cell, move_local
 from mcagent.skills.furnace_lease import lease_book_for
 from mcagent.skills.iron import (
-    TRIP_MINING_SECONDS, SmeltIron, _OreExclusions, _UnsafeOreBatch, _cave_edges_for,
+    FIRST_TRIP_BATCH, TRIP_MINING_SECONDS, SmeltIron, _OreExclusions, _UnsafeOreBatch, _cave_edges_for,
     _cool_iron_route, _exhausted_shafts_for, _flooded_chunks_for, _prospect_step_limit, reset_iron_memo,
     _retry_surface_start,
 )
@@ -1486,6 +1486,48 @@ class SmeltIronTests(unittest.TestCase):
                 self.assertNotIn([3, 16, 1], [args["pos"] for op, args in world.calls if op == "dig"])
                 self.assertIn(12, {args["radius"] for op, args in world.calls if op == "find_blocks"})
                 self.assertFalse(_exhausted_shafts_for(world, "overworld"))
+
+    def test_long_trip_at_y66_loads_three_ore_before_mining_the_rest(self):
+        class LongTripWorld(IronWorld):
+            def inventory(self, timeout=10):
+                inv = super().inventory(timeout)
+                for row in inv["items"]:
+                    if row["name"] == "stone_pickaxe":
+                        row["durability"] = [131, 131]
+                return inv
+
+        y = 66
+        vein = {(x, y, z) for x in range(1, 5) for z in (1, 2, 3)}
+        world = LongTripWorld(
+            items={"stone_pickaxe": 1, "coal": 3, "furnace": 1},
+            blocks={**dict.fromkeys(((x, y - 1, z) for x in range(-2, 7) for z in range(-2, 4)), "stone"),
+                    **dict.fromkeys(vein, "iron_ore"), (-1, y, 0): "furnace"},
+            views=[view(), view(output=3), view(), view(output=9)],
+        )
+        world.st["pos"] = [0.5, float(y), 0.5]
+        ex, state = world.session()
+        skill = SmeltIron(count=12)
+        self.assertEqual(skill._trip_batch_threshold(state), 3)
+
+        with patch("mcagent.skills.iron.card_hit") as hit:
+            steps = drive(skill, ex, state)
+
+        leases = [(i, step["result"]["count"]) for i, step in enumerate(steps)
+                  if step["op"] == "smelt_lease_started"]
+        cuts = [i for i, step in enumerate(steps) if step["op"] == "dig" and tuple(step["pos"]) in vein]
+        self.assertEqual([count for _, count in leases], [3, 9])
+        self.assertEqual(len(cuts), 12)
+        self.assertLess(cuts[2], leases[0][0])
+        self.assertLess(leases[0][0], cuts[3])
+        self.assertEqual(state.count("iron_ingot"), 12)
+        self.assertEqual(sum(call.args[0] == "C-514" for call in hit.call_args_list), 1)
+
+    def test_long_trip_uses_standard_batch_when_first_pick_is_available(self):
+        for items in ({"stone_pickaxe": 1, "iron_ingot": 3}, {"iron_pickaxe": 1},
+                      {"diamond_pickaxe": 1}, {"netherite_pickaxe": 1}):
+            with self.subTest(items=items):
+                _, state = GridWorld(items=items).session()
+                self.assertEqual(SmeltIron(count=12)._trip_batch_threshold(state), FIRST_TRIP_BATCH)
 
     @staticmethod
     def high_stair_blocks(first, last):

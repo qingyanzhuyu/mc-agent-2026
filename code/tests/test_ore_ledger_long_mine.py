@@ -472,7 +472,7 @@ class LongIronTripTests(unittest.TestCase):
         self.assertEqual(state.count('raw_iron'), 0)
 
     def test_first_four_ore_are_loaded_before_finishing_the_vein(self):
-        world = TripWorld(items={'stone_pickaxe': 1, 'coal': 2, 'furnace': 1},
+        world = TripWorld(items={'stone_pickaxe': 1, 'iron_ingot': 3, 'coal': 2, 'furnace': 1},
                           views=[view(), view(output=4), view(), view(output=8), view()])
         world.blocks[(-1, 40, 0)] = 'furnace'
         vein = {(x, 40, z) for x in range(1, 5) for z in (1, 2, 3)}
@@ -484,7 +484,7 @@ class LongIronTripTests(unittest.TestCase):
         self.assertEqual(len(cuts), 12)
         self.assertLess(cuts[3], start)
         self.assertLess(start, cuts[4])
-        self.assertEqual(state.count('iron_ingot'), 12)
+        self.assertEqual(state.count('iron_ingot'), 15)
         self.assertEqual(state.count('raw_iron'), 0)
 
     def test_first_three_high_ore_are_loaded_before_finishing_the_vein(self):
