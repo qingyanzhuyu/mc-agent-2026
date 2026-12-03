@@ -712,9 +712,13 @@ class GatherFood(Skill):
         )
 
     def _raise_cooking_blocked(self):
+        predicate = "station_ready:furnace"
+        if self._lease_unreachable:
+            predicate = "leased_furnace_reachable"
+            card_hit("C-835", "熟食租约炉不可达，报告路线阻塞而非缺炉")
         if self._window_deferred:
             raise EnvBlocked(
-                "熟食炉开窗未就绪，待短暂冷却后重试", missing_predicate="station_ready:furnace",
+                "熟食炉开窗未就绪，待短暂冷却后重试", missing_predicate=predicate,
                 searched_volume="附近熔炉或烟熏炉", wake_on="cooldown", retry_after_s=_FOOD_WINDOW_BACKOFF_S,
             )
         wake = "food_lease_ready" if self._lease_unreachable else "chunk_moved"
@@ -724,7 +728,7 @@ class GatherFood(Skill):
             wake, retry_after_s = "cooldown", self.cooldown_s
         raise EnvBlocked(
             self._cook_block_reason or self._lease_pickup_failure or "未能装炉烹煮食物或取回熟食",
-            missing_predicate="station_ready:furnace",
+            missing_predicate=predicate,
             searched_volume="半径 16 格熔炉或烟熏炉、已知工作站与就绪租约",
             wake_on=wake, retry_after_s=retry_after_s,
         )

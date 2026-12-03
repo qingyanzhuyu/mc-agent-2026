@@ -11,8 +11,10 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from ..cardhit import card_hit
 from ..runtime import EnvBlocked
+from ..skills.declutter import select_junk
 from ..skills.iron import iron_shaft_exhausted
 from ..skills.mine_return import recorded_workings
+from ..skills.night_shelter import is_night_shelter_window
 from ..skills.surface_return import is_underground
 
 if TYPE_CHECKING:
@@ -25,6 +27,7 @@ _RADIUS_SQ = 12.0 ** 2
 _MINING_HEIGHT = 8.0
 _MINING_SKILLS = frozenset({"mine_diamond", "smelt_iron", "mine_stone", "resume_mine_trail"})
 _PICK_FAILURES = ("耐久", "补镐", "无所需镐")
+_INVENTORY_FULL_MESSAGES = ("背包已满", "物品栏已满", "无处拾取", "先腾格")
 RELOCATION_DISTANCE = 24.0
 _ALWAYS_EXEMPT = frozenset({"emergency_escape", "night_shelter", "eat_food"})
 _UNCOUNTED = frozenset({"completed", "safety_preempted", "session_interrupted"})
@@ -37,7 +40,9 @@ Scope = tuple[tuple[str, int, int], str | None, str | None]
 Remedy = tuple[str, dict[str, Any]]
 
 
-def remedy_for(skill_name: str, reason: str, error: BaseException | Mapping | None) -> Remedy | None:
+def remedy_for(
+    skill_name: str, reason: str, error: BaseException | Mapping | None, *, is_night: bool = False,
+) -> Remedy | None:
     """Return a semantic dispatch offer, not a guarantee that terrain permits it."""
     detail = error if isinstance(error, Mapping) else {}
     pred = detail.get("missing_predicate") or getattr(error, "missing_predicate", "")
@@ -48,7 +53,13 @@ def remedy_for(skill_name: str, reason: str, error: BaseException | Mapping | No
     if pred == "leased_furnace_reachable" or "未到达交互距离" in reason or "接近格仍在退避" in reason:
         card_hit("C-815", "租约炉接近失败不派工位补救")
         return None
+    if "无法到达交互距离" in reason:
+        card_hit("C-835", "熟食炉无法到达交互距离，不派空炉补救")
+        return None
     if skill_name == "build_spawn_shelter" and "平坦" in reason and "地基" in reason:
+        if not is_night:
+            card_hit("C-835", "白天避难所无平坦地基，不派夜间挖坑")
+            return None
         condition = "pit"
     elif skill_name == "descend_canopy" and ("树冠脱困短阶" in reason or "安全落点" in reason):
         condition = "leaves"
@@ -96,9 +107,17 @@ def _mine_workings(state: State, pos: Point):
     return recorded_workings(state, (pos[0], pos[1], pos[2]))
 
 
-def _pick_replacement(name: str, code: str, message: str) -> str | None:
-    if name in _MINING_SKILLS and (code == "miningtoolunavailable" or any(term in message for term in _PICK_FAILURES)):
-        return "iron_pickaxe" if name == "mine_diamond" else "stone_pickaxe"
+def _pick_replacement(state: State, name: str, code: str, message: str) -> str | None:
+    if name not in _MINING_SKILLS or not (
+        code == "miningtoolunavailable" or any(term in message for term in _PICK_FAILURES)
+    ):
+        return None
+    if name == "mine_diamond":
+        if state.count("iron_ingot") >= 3:
+            return "iron_pickaxe"
+    elif state.count("cobblestone") >= 3 and state.count("stick") >= 2:
+        return "stone_pickaxe"
+    card_hit("C-835", "补镐材料不足，按普通失败计数")
     return None
 
 
@@ -179,7 +198,9 @@ def record_failure(
     if ledger is None or ledger.scope != scope:
         state._brake_ledger = ledger = _Ledger(scope)
     reason = " ".join(_DYNAMIC_DETAIL.sub("", message).split())[:60]
-    if pick := _pick_replacement(name, code, message):
+    if any(term in message for term in _INVENTORY_FULL_MESSAGES):
+        code = "inventory_full"
+    if code != "inventory_full" and (pick := _pick_replacement(state, name, code, message)):
         response = Response(name, reason, 1, "remedy", now + _WINDOW_S, pos, ("craft_gear", {"item": pick}),
                             pick_replacement=True)
         ledger.pending["remedy"] = response
@@ -203,10 +224,20 @@ def record_failure(
             center = entry.pos
     failures.append(_Failure(code, reason, pos, now))
 
-    if n == 2 and (remedy := remedy_for(name, reason, error)) is not None:
+    remedy = None
+    if code == "inventory_full":
+        if n > 2 or not select_junk(state):
+            card_hit("C-835", "背包满不是地形失败，不换井、不禁区、不外迁")
+            return None
+        remedy = ("drop_junk", {})
+        card_hit("C-835", "背包满且有可丢杂物，就地清包而不外迁")
+    elif n == 2:
+        remedy = remedy_for(name, reason, error, is_night=is_night_shelter_window(status))
+    if remedy is not None:
         response = Response(name, reason, n, "remedy", now + _WINDOW_S, pos, remedy)
         ledger.pending["remedy"] = response
-        card_hit("C-782", "同地同因第二次失败转补救")
+        if code != "inventory_full":
+            card_hit("C-782", "同地同因第二次失败转补救")
         return response
     if n < 3 or _exempt(name, safety_return):
         return None

@@ -13,14 +13,17 @@ from mcagent.skills.brake_remedies import (
     dig_in_shelter_fallback, leaf_descent, place_own_station, reclaim_own_station, secure_footing,
 )
 from mcagent.skills.diamond_site import _standing
+from mcagent.skills.furnace_lease import lease_book_for
 from mcagent.skills.mine_exit_steps import StepSearch
 from mcagent.skills.registry import make
 from mcagent.skills.shelter_site import ShelterTerrainBlocked
 from mcagent.skills.spawn_shelter import BuildSpawnShelter
+from mcagent.skills.survival_food import GatherFood
 from mcagent.skills.testing import GridWorld, drive
 from mcagent.skills.world_memo import memo_for
 from tests.test_loop_soak import RichGridWorld
 from tests.test_night_shelter_and_speed import _ShelterGridWorld, _flat_terrain
+from tests.test_sprint1_survival_food import FoodWorld
 
 
 def _drive_result(flow, ex):
@@ -398,6 +401,22 @@ class DispatchRemedyTests(unittest.TestCase):
                 self.assertEqual(remedy_for(skill, reason, error), ("remedy_condition", {"condition": condition}))
         self.assertIsNone(remedy_for("build_spawn_shelter", "背包已满", ApiError("inventory_full")))
 
+    def test_unreachable_food_lease_reports_reachability_not_missing_furnace(self):
+        high = (34, 76, 0)
+        world = FoodWorld(blocks={high: "furnace"})
+        ex, state = world.session()
+        lease_book_for(state).register_lease(high, input_item="beef", count=2, ready_at=0,
+                                             consumer="gather_food")
+        with patch.object(world, "move_to", side_effect=ApiError("stalled", "stalled_early")):
+            with self.assertRaisesRegex(EnvBlocked, "无法到达交互距离") as blocked:
+                drive(GatherFood(cook=True, hunt=False), ex, state)
+        self.assertEqual(blocked.exception.missing_predicate, "leased_furnace_reachable")
+        self.assertEqual(blocked.exception.wake_on, "food_lease_ready")
+
+    def test_food_furnace_distance_error_skips_empty_furnace_remedy(self):
+        reason = "熟食熔炉 (1,2,3) 无法到达交互距离"
+        self.assertIsNone(remedy_for("gather_food", reason, {"missing_predicate": "station_ready:furnace"}))
+
     def test_second_lease_approach_failure_does_not_queue_a_remedy(self):
         cases = (
             ("熔炉 [1, 2, 3] 未到达交互距离", "station_ready:furnace"),
@@ -432,14 +451,24 @@ class DispatchRemedyTests(unittest.TestCase):
         reason = "选址预算内未找到平坦或可轻量整平的干燥 5×5 避难所地基"
         error = EnvBlocked(reason, missing_predicate="shelter_flat_site", searched_volume="选址范围",
                            wake_on="chunk_moved")
-        offer = remedy_for("build_spawn_shelter", reason, error)
-        self.assertEqual(offer, ("remedy_condition", {"condition": "pit"}))
+        self.assertIsNone(remedy_for("build_spawn_shelter", reason, error, is_night=False))
+        self.assertEqual(remedy_for("build_spawn_shelter", reason, error, is_night=True),
+                         ("remedy_condition", {"condition": "pit"}))
+        _, day_state = _ShelterGridWorld(blocks=_flat_terrain(), tod_seq=[6000]).session()
+        for _ in range(2):
+            self.assertIsNone(record_failure(
+                day_state, "build_spawn_shelter", "env_blocked", "env_blocked", reason, error, now=10.0,
+            ))
 
         blocks = _flat_terrain()
         blocks.update({(x, y, z): "dirt" for x in (1, 2, 3) for y in (64, 65, 66) for z in (-1, 0, 1)})
         world = _NightUntilSealedWorld(blocks=blocks, items={"dirt": 4}, tod_seq=[18000])
         ex, state = world.session()
-        skill = make(*offer)
+        for _ in range(2):
+            response = record_failure(
+                state, "build_spawn_shelter", "env_blocked", "env_blocked", reason, error, now=10.0,
+            )
+        skill = make(*response.remedy)
         drive(skill, ex, state)
         first_dig = next(args["pos"] for op, args in world.calls if op == "dig")
         self.assertEqual(first_dig, [0, 63, 0])

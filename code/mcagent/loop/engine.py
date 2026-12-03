@@ -2723,10 +2723,24 @@ class MainLoop:
                         relocation_observed = False
                         self._escape_probe_error(refresh_err)
                     post_err = (verifier(self.state, before_counts) or "") if callable(verifier) else ""
+                    environment = None
                     if not post_err and decision.brake_relocation is not None:
                         _, relocation = decision.brake_relocation
                         if not relocation_observed or not relocation.confirmed(self.state):
                             post_err = "连撞外迁未完成：未确认离开禁区并在至少 24 格外落地"
+                            environment = EnvBlocked(
+                                post_err, missing_predicate="brake_relocation_landing",
+                                searched_volume="本次外迁尝试的落脚点", wake_on="cooldown",
+                                retry_after_s=max(1.0, finished_skill.cooldown_s),
+                            )
+                            card_hit("C-835", "外迁未确认达标落地，按环境阻塞退避")
+                            if isinstance(self.planner, CampaignPlanner):
+                                self.planner.record_environment_block(
+                                    finished_skill, environment, self.state, elapsed_s=skill_dt,
+                                )
+                            else:
+                                self.planner.record_environment_block(finished_skill, environment, self.state)
+                            last_env_scope = finished_skill.attempted_scope
                     ok = not post_err
                     if not in_wall_escape and (finished_name == "emergency_escape" or getattr(decision, "safety_escape", False)):
                         self._acknowledge_safety_intent(completed=ok)
@@ -2750,13 +2764,14 @@ class MainLoop:
                         skills_replan += 1
                         if not decision.filler:
                             self.recent_failures.append(f"{finished_name}: {post_err}")
-                        self.log(f"[loop] 技能后置验收失败 {finished_skill}: {post_err}")
-                    outcome = "completed" if ok else "postcondition_failed"
-                    code = "" if ok else "postcondition_failed"
+                        label = "技能环境阻塞" if environment is not None else "技能后置验收失败"
+                        self.log(f"[loop] {label} {finished_skill}: {post_err}")
+                    outcome = "completed" if ok else ("env_blocked" if environment is not None else "postcondition_failed")
+                    code = "" if ok else outcome
                     retry_delay = self._finish_skill_attempt(
                         finished_skill, outcome, code, skill_dt, session_interrupted=self._is_dead_now(),
-                        error_msg=post_err, main_path=main_path, safety_return=decision.brake_safety_return,
-                        filler=decision.filler,
+                        ordinary_cooldown=environment is None, error_msg=post_err, error=environment,
+                        main_path=main_path, safety_return=decision.brake_safety_return, filler=decision.filler,
                     )
                     goal_specs = list(self._resolve_target_goal_specs())
                     active_rules_goals = getattr(getattr(self.planner, "rules", None), "active_goals", ()) or ()
@@ -2771,6 +2786,7 @@ class MainLoop:
                             self.state,
                             error_code=code,
                             error_msg=post_err,
+                            **({"environment": environment, "environment_recovery": True} if environment is not None else {}),
                         )
                         self.observer.on_progress_tick(
                             self.state, client=self.client, force=force_tick
@@ -2780,7 +2796,7 @@ class MainLoop:
                     completed_advs = set(self._server_advancements)
                     if self.observer is not None:
                         completed_advs.update(self.observer.server_advancements)
-                    if not decision.filler and hasattr(self.planner, "record_skill_outcome"):
+                    if not decision.filler and environment is None and hasattr(self.planner, "record_skill_outcome"):
                         self.planner.record_skill_outcome(
                             finished_name,
                             ok=ok,

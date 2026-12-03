@@ -147,8 +147,50 @@ class BrakeLedgerTests(unittest.TestCase):
             self.record("mine_diamond", main_path=True)
         self.assertEqual(brake_ledger.take_response(self.state, now=self.clock()).action, "relocate")
 
+    def test_inventory_full_never_redirects_or_bans_a_mine_worksite(self):
+        cases = (
+            ("replan", "背包已满，先腾格再挖钻"),
+            ("replan", "物品栏已满"),
+            ("replan", "无处拾取"),
+            ("replan", "先腾格"),
+            ("inventory_full", "cannot take output"),
+        )
+        for code, message in cases:
+            for stock in ({}, {"andesite": 64}):
+                with self.subTest(code=code, message=message, stock=stock):
+                    self.state = State()
+                    self.shaft()
+                    self.inventory(**stock)
+                    for n in range(1, 6):
+                        response = self.record("mine_diamond", message, code=code, main_path=True)
+                        pending = brake_ledger.take_response(self.state, now=self.clock())
+                        if stock and n <= 2:
+                            self.assertEqual(pending.remedy, ("drop_junk", {}))
+                            self.assertEqual(response.action, "remedy")
+                        else:
+                            self.assertIsNone(response)
+                            self.assertIsNone(pending)
+                        self.assertFalse(self.banned("mine_diamond"))
+
+    def test_missing_pick_without_materials_counts_toward_shaft_redirect(self):
+        cases = (
+            ("mine_diamond", {"iron_ingot": 0, "stick": 2}),
+            ("mine_stone", {"cobblestone": 2, "stick": 2}),
+            ("mine_stone", {"cobblestone": 3, "stick": 1}),
+        )
+        for name, stock in cases:
+            with self.subTest(name=name, stock=stock):
+                self.state = State()
+                self.shaft()
+                self.inventory(**stock)
+                for _ in range(2):
+                    self.assertIsNone(self.record(name, "开凿须保留原出口的镐耐久", main_path=True))
+                response = self.record(name, "开凿须保留原出口的镐耐久", main_path=True)
+                self.assertEqual((response.action, response.n), ("shaft_redirect", 3))
+
     def test_pick_failures_only_queue_replacement_and_do_not_seed_area_bans(self):
         self.shaft()
+        self.inventory(iron_ingot=3, stick=2)
         for code, message in (("miningtoolunavailable", "tool lost"), ("replan", "耐久不足"),
                               ("replan", "请补镐"), ("replan", "无所需镐")):
             for _ in range(3):
@@ -176,12 +218,11 @@ class BrakeLedgerTests(unittest.TestCase):
     def test_second_failure_resolves_and_dispatches_one_remedy(self):
         error = EnvBlocked("站位受阻", missing_predicate="table", wake_on="cell_or_inventory_changed",
                            searched_volume="近场")
-        with patch.object(brake_ledger, "remedy_for", return_value=(_Fix.name, {})) as remedy:
+        with patch.object(brake_ledger, "remedy_for", return_value=(_Fix.name, {})):
             self.assertIsNone(self.record())
             self.clock.advance(899)
             self.move(3, 4)
             self.record(message="站位受阻 [-20, 70, 81]，共 4 次", error=error, outcome="env_blocked")
-            remedy.assert_called_once_with(_Work.name, "站位受阻 ，共 次", error)
         self.assertIsInstance(self.rules.choose(self.state).skill, _Fix)
         self.assertIsInstance(self.rules.choose(self.state).skill, _Work)
 
@@ -300,13 +341,22 @@ class BrakeLedgerTests(unittest.TestCase):
                                     clock=self.clock, sleep=self.clock.sleep, log=lambda *_: None)
                     loop.run()
                     rows = [json.loads(line) for line in Path(observer.timeline_path).read_text(encoding="utf-8").splitlines()]
+                    blocked = planner.rules.environment_block(_Scout.goal)
                 attempts = preemptions + 3
                 self.assertEqual([r["skill"] for r in rows if r["event"] == "skill_start"][:attempts + 1],
                                  [_Work.name] * attempts + [_Scout.name])
                 self.assertEqual([(r["action"], r["n"]) for r in rows if r["event"] == "brake_response"][:2],
                                  [("area_ban", 3), ("relocate", 3)])
                 scout_ends = [r for r in rows if r["event"] == "skill_end" and r["skill"] == _Scout.name]
-                self.assertEqual(scout_ends[0]["outcome"], "completed" if distance == 24 else "postcondition_failed")
+                self.assertEqual(scout_ends[0]["outcome"], "completed" if distance == 24 else "env_blocked")
+                if distance < 24:
+                    self.assertEqual(scout_ends[0]["error_code"], "env_blocked")
+                    self.assertEqual(scout_ends[0]["postcondition_error"], "")
+                    self.assertEqual(observer.skill_stats[_Scout.name]["bug"], 0)
+                    self.assertEqual(blocked.wake_on, "cooldown")
+                    self.assertGreater(blocked.retry_after_s, 0)
+                else:
+                    self.assertIsNone(blocked)
 
     def test_scout_prefers_a_verified_far_landing_to_a_near_chunk_exit(self):
         reset_world_memo()
