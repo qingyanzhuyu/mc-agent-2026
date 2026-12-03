@@ -24,8 +24,8 @@ from mcagent.skills.field import LocalMoveMiss, _KNOWN_SUPPORT, _standable_cell,
 from mcagent.skills.furnace_lease import lease_book_for
 from mcagent.skills.iron import (
     FIRST_TRIP_BATCH, TRIP_MINING_SECONDS, SmeltIron, _OreExclusions, _UnsafeOreBatch, _cave_edges_for,
-    _cool_iron_route, _exhausted_shafts_for, _flooded_chunks_for, _prospect_step_limit, reset_iron_memo,
-    _retry_surface_start,
+    _cool_iron_route, _exhausted_shafts_for, _flooded_chunks_for, _prepare_furnace_spot, _prospect_step_limit,
+    _retry_surface_start, reset_iron_memo,
 )
 from mcagent.skills.iron_gear import CraftIronGear
 from mcagent.skills.iron_lava import FillLavaBucket
@@ -2276,6 +2276,102 @@ class SmeltIronTests(unittest.TestCase):
                 self.assertEqual(world.blocks[(1, 42, 0)], roof)
                 self.assertEqual(state.count("iron_ingot"), 1)
 
+    def test_furnace_recess_confirms_or_recenters_one_unconfirmed_cut(self):
+        head = [1, 41, 0]
+        for cleared in (False, True):
+            with self.subTest(cleared=cleared):
+                world = self.mine_furnace_world(
+                    {(1, 39, 0): "stone", (1, 40, 0): "stone", tuple(head): "grass_block"},
+                    pos=(0.25, 40.0, 0.5),
+                )
+                dig = world.dig
+                first = True
+
+                def unconfirmed_once(pos, **kwargs):
+                    nonlocal first
+                    if pos == head and first:
+                        first = False
+                        if cleared:
+                            dig(pos, **kwargs)
+                        raise ApiError("dig_unconfirmed")
+                    return dig(pos, **kwargs)
+
+                with patch.object(world, "dig", side_effect=unconfirmed_once):
+                    steps, _, state = self.run_skill(world, count=1)
+
+                actions = [(s["op"], s.get("pos")) for s in steps if s["op"] in ("dig", "move_to", "place")]
+                expected = [("dig", head)]
+                if not cleared:
+                    expected += [("move_to", [0.5, 40.0, 0.5]), ("dig", head)]
+                self.assertEqual(actions[:len(expected) + 2], expected + [
+                    ("dig", [1, 40, 0]), ("place", [1, 40, 0]),
+                ])
+                self.assertEqual(state.count("iron_ingot"), 1)
+
+    def test_furnace_recess_abandons_direction_after_failed_recovery(self):
+        head = [1, 41, 0]
+        for fault in ("retry", "blocked", "replaced"):
+            with self.subTest(fault=fault):
+                world = self.mine_furnace_world(
+                    {(x, y, 0): "stone" for x in (1, -1) for y in (39, 40, 41)},
+                    pos=(0.4 if fault == "blocked" else 0.3, 40.0, 0.5),
+                )
+                ex, state = world.session()
+                keep_clear = set()
+                cell = None
+
+                def prepare():
+                    nonlocal cell
+                    cell, _ = yield from _prepare_furnace_spot(ex, state, state.st, keep_clear, retry=False)
+
+                dig, move_to = world.dig, world.move_to
+
+                def dig_other_wall(pos, **kwargs):
+                    if pos == head:
+                        raise ApiError("dig_unconfirmed")
+                    return dig(pos, **kwargs)
+
+                def recenter(*args, **kwargs):
+                    if fault == "blocked":
+                        raise ApiError("path_not_found")
+                    result = move_to(*args, **kwargs)
+                    if fault == "replaced":
+                        world.blocks[tuple(head)] = "dirt"
+                    return result
+
+                with (patch.object(world, "dig", side_effect=dig_other_wall) as cuts,
+                      patch.object(world, "move_to", side_effect=recenter)):
+                    drive(prepare(), ex)
+
+                expected = [head] * (2 if fault == "retry" else 1) + [[-1, 41, 0], [-1, 40, 0]]
+                self.assertEqual([call.args[0] for call in cuts.call_args_list], expected)
+                self.assertEqual(keep_clear, {(1, 0)})
+                self.assertEqual(cell, (-1, 40, 0))
+                self.assertEqual(world.blocks[tuple(head)], "dirt" if fault == "replaced" else "stone")
+
+    def test_furnace_recess_failed_direction_is_skipped_on_redispatch(self):
+        world = self.mine_furnace_world({(1, y, 0): "stone" for y in (39, 40, 41)})
+        ex, state = world.session()
+        dig = world.dig
+
+        def unconfirmed(pos, **kwargs):
+            if pos == [1, 41, 0]:
+                raise ApiError("dig_unconfirmed")
+            return dig(pos, **kwargs)
+
+        with patch.object(world, "dig", side_effect=unconfirmed) as cuts:
+            with self.assertRaisesRegex(EnvBlocked, "无安全熔炉位置"):
+                drive(SmeltIron(count=1, async_lease=False), ex, state)
+            self.assertEqual([call.args[0] for call in cuts.call_args_list], [[1, 41, 0], [1, 41, 0]])
+            # Same session and stance, new skill instance and a newly available alternate wall.
+            world.blocks.update({(-1, y, 0): "stone" for y in (39, 40, 41)})
+            world.invalidate_block_cache()
+            steps = drive(SmeltIron(count=1, async_lease=False), ex, state)
+
+        self.assertEqual([call.args[0] for call in cuts.call_args_list].count([1, 41, 0]), 2)
+        self.assertEqual(next(s["pos"] for s in steps if s["op"] == "place"), [-1, 40, 0])
+        self.assertEqual(state.count("iron_ingot"), 1)
+
     def test_furnace_recess_rejects_fluid_or_falling_blocks(self):
         for cell, name in (
             ((1, 42, 0), "gravel"), ((1, 42, 0), "water"), ((1, 42, 0), "lava"),
@@ -2291,13 +2387,16 @@ class SmeltIronTests(unittest.TestCase):
                 self.assertEqual(ex.acts, [])
 
     def test_furnace_recess_rechecks_after_a_cut_before_digging_or_placing(self):
-        for fault in ("flood", "lost_support", "hurt", "death", "scope", "unsafe_drift"):
+        for fault in ("flood", "lost_support", "hurt", "death", "scope", "unsafe_drift", "unconfirmed_hurt"):
             with self.subTest(fault=fault):
                 world = self.mine_furnace_world({(1, y, 0): "stone" for y in (39, 40, 41)})
                 ex, state = world.session()
                 dig = world.dig
 
                 def dig_then_fault(pos, **kwargs):
+                    if fault == "unconfirmed_hurt":
+                        world.st["health"] -= 1
+                        raise ApiError("dig_unconfirmed")
                     result = dig(pos, **kwargs)
                     if fault == "flood":
                         world.blocks[(2, 40, 0)] = "water"
