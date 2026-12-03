@@ -8,7 +8,7 @@ from unittest.mock import patch
 from mcagent.loop import CampaignPlanner, reset_world_memo
 from mcagent.loop.engine import LoopConfig, MainLoop
 from mcagent.loop.goals import GOAL_MAP, GoalSpec
-from mcagent.loop.objective_opportunities import _has_hive_opportunity
+from mcagent.loop.objective_opportunities import _has_hive_opportunity, chain_opportunity_reason
 from mcagent.loop.policy import RulePlanner
 from mcagent.loop.strategy_async import dispatch_async_objective, poll_async_scheduler
 from mcagent.planner.llm import LLMClient
@@ -163,6 +163,75 @@ class ExpandableObjectiveMenuTests(unittest.TestCase):
                 self.assertIsNone(obj)
                 self.assertIn(expected, errs[0])
         self.assertIn("iron_tools", {row.goal_id for row in eligible})
+
+    def test_redstone_goals_stay_off_campaign_menu_before_iron_tools(self):
+        self.inventory(oak_log=6, crafting_table=1)
+        goals = {"use_lodestone", "crafters_crafting_crafters"}
+        eligible, _ = collect_objective_candidates(self.state)
+        self.assertFalse(goals & {row.goal_id for row in eligible})
+
+        self.inventory(oak_log=6, crafting_table=1, stone_pickaxe=1, iron_ingot=5, stick=2)
+        eligible, _ = collect_objective_candidates(self.state, completed_advs={"minecraft:story/smelt_iron"})
+        ids = {row.goal_id for row in eligible}
+        self.assertFalse(goals & ids)
+        self.assertIn("iron_tools", ids)
+
+    def test_redstone_goals_reopen_on_their_respective_materials(self):
+        lodestone, crafter = "use_lodestone", "crafters_crafting_crafters"
+        completed = {"minecraft:story/" + adv for adv in ("mine_stone", "upgrade_tools", "smelt_iron", "iron_tools")}
+        # The campaign defers side work while its post-iron core line can advance.
+        completed.add("minecraft:story/enter_the_nether")
+        # A spare pick keeps the five ingots available to these side objectives.
+        base = dict(iron_pickaxe=1, diamond_pickaxe=1, stone_sword=1, furnace=1, iron_ingot=5, crafting_table=1)
+        components = dict(crafter=1, hopper=1, dropper=1, lever=1)
+        planner = RulePlanner()
+        planner.completed_advancements.update(completed)
+        for supplies, expected in (
+            ({}, {}),
+            (dict(redstone=1, **components), {lodestone: "craft_iron_gear"}),
+            (dict(compass=1), {lodestone: "attune_lodestone"}),
+            (dict(redstone=2), {lodestone: "craft_iron_gear"}),
+            (dict(redstone=2, **components), {lodestone: "craft_iron_gear", crafter: "crafter_chain"}),
+        ):
+            with self.subTest(supplies=supplies):
+                self.inventory(**base, **supplies)
+                eligible, suspended = collect_objective_candidates(self.state, completed_advs=completed)
+                self.assertEqual({row.goal_id for row in eligible} & {lodestone, crafter}, expected.keys())
+                reasons = {row.goal_id: row.message for row in suspended}
+                for gid, missing in ((lodestone, "尚未获取红石或指南针"), (crafter, "缺少红石或合成器前置组件")):
+                    skill, reason = planner.for_objective(gid).expand_objective_skill(self.state)
+                    if gid in expected:
+                        self.assertIsNotNone(skill, reason)
+                        self.assertEqual(skill.name, expected[gid])
+                        if skill.name == "craft_iron_gear":
+                            self.assertEqual(skill.args["item"], "compass")
+                    else:
+                        self.assertIsNone(skill)
+                        self.assertIn(missing, reason)
+                        self.assertIn(missing, reasons[gid])
+
+    def test_lodestone_redstone_evidence_requires_local_harvestable_ore(self):
+        chain = (GOAL_MAP["use_lodestone"],)
+        memo = memo_for(self.state)
+        self.inventory(iron_pickaxe=1)
+
+        def assert_blocked():
+            blocked = chain_opportunity_reason(chain, self.state, self.state.snapshot(), memo)
+            self.assertIsNotNone(blocked)
+            self.assertEqual(blocked[0], "use_lodestone")
+            self.assertIn("尚未获取红石或指南针", blocked[1])
+
+        ore = [4, 63, 0]
+        memo.record_seen("redstone_ore", "deepslate_redstone_ore", ore, dimension="the_nether")
+        memo.record_seen("redstone_ore", "redstone_ore", [4, -50, 0])
+        assert_blocked()
+        memo.record_seen("redstone_ore", "deepslate_redstone_ore", ore)
+        self.assertIsNone(chain_opportunity_reason(chain, self.state, self.state.snapshot(), memo))
+        self.inventory(stone_pickaxe=1)
+        assert_blocked()
+        self.inventory(iron_pickaxe=1)
+        memo.mark_depleted(ore, category="redstone_ore")
+        assert_blocked()
 
     def test_empty_objective_menu_does_not_dispatch_blocked_local_skills(self):
         self.state.set_status({**self.status, "is_day": True, "time_of_day": 5000})
