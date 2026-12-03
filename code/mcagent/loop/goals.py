@@ -38,6 +38,7 @@ from ..skills.survival_camp import (
     known_bed_for_sleep, needs_wool_for_bed, plan_wool_dyeing, same_color_wool_count,
 )
 from ..skills.survival_food import cooked_food_count, inventory_food_restore, wool_weapon
+from ..skills.surface_return import is_underground
 from ..skills.t2_overworld import HarvestHoneyAndWax, TACTICAL_FISHING_RADIUS, fishing_bucket_ready
 from ..skills.wool_surface import WOOL_RADIUS, wool_hunt_blocker, wool_landmark_window, wool_opportunity
 from ..skills.world_memo import GoalEnvRank, WorldResourceMemo, memo_for
@@ -2499,19 +2500,24 @@ def goal_opportunity_available(
         return True
     if goal.id == "adventuring_time":
         return not OverworldExpedition.blocked(state)
-    if goal.id == "ol_betsy":
-        st = state.st
-        if (bare(st.get("dimension") or "overworld") == "overworld"
-                and not check_item_expr(state, _CROSSBOW_STOCK[0])):
-            resolved_day = _resolve_is_day(state)
+    if (goal.id in ("ol_betsy", "shoot_arrow", "fishy_business")
+            and bare(state.st.get("dimension") or "overworld") == "overworld"
+            and not check_item_expr(state, _STRING_GOAL_STOCK[goal.id])):
+        resolved_day = _resolve_is_day(state)
+        # Keep the discounted scouting option for bow and rod on the surface in daylight.
+        if goal.id == "ol_betsy" or resolved_day is not True or is_underground(state):
             memo = memo_for(state) if memo is None else memo
             if not string_source_observed(state, memo, is_day=resolved_day):
-                if resolved_day is True:
+                if goal.id != "ol_betsy":
+                    card_hit("C-818", f"{goal.id} 缺线，且地下或未确认白昼时没有可用线源，暂缓目标")
+                elif resolved_day is True:
                     card_hit("C-604", "白天缺弩和两根线，未见可采线索，暂不选扣下悬刀")
                     card_hit("C-612", "白天缺弩且无同层蜘蛛或矿井线索，暂缓扣下悬刀")
                 else:
                     card_hit("C-760", "未确认白昼且缺弩缺线，无可采矿井线索，暂缓扣下悬刀")
                 return False
+    if goal.id == "ol_betsy":
+        st = state.st
         # Match the existing skeleton hunt fallback; other hostiles don't unlock it.
         if not any(state.count(item) for item in AMMO) and not nearby_hostile_observed(
             state, st, memo_for(state) if memo is None else memo, names=("skeleton",), radius=_HUNT_DISTANCE,

@@ -419,6 +419,47 @@ class RankingTelemetryStopLossAndLlmHintTests(unittest.TestCase):
         state.set_status({**state.st, "nearest_hostile": {"name": "zombie", "dist": 6.0}})
         self.assertEqual(rank_actionable_goals(state, ledger)[0].step_goal.id, "kill_a_mob")
 
+    def test_bow_and_rod_wait_for_a_string_source_underground_or_without_daylight(self):
+        for y, day_fields, expected in (
+            (33, {"is_day": True}, False),
+            (64, {"is_day": False}, False),
+            (64, {}, False),
+            (64, {"is_day": True}, True),
+        ):
+            with self.subTest(y=y, day_fields=day_fields):
+                state = self._empty_state()
+                state.set_status({**state.st, "pos": [0.5, y, 0.5], "dimension": "overworld",
+                                  "on_ground": True, **day_fields})
+                state.set_inventory({"items": [{"name": "stone_sword", "count": 1}]})
+                if y == 33:
+                    memo_for(state).set_mine_shaft((0, 64, 0), lowest_pos=(0, 33, 0))
+                for goal_id in ("shoot_arrow", "fishy_business"):
+                    self.assertEqual(goal_opportunity_available(GOAL_MAP[goal_id], state), expected, goal_id)
+
+    def test_bow_and_rod_string_gate_recovers_with_stock_or_same_level_mineshaft(self):
+        for goal_id, gear, needed in (("shoot_arrow", "bow", 3), ("fishy_business", "fishing_rod", 2)):
+            with self.subTest(goal=goal_id):
+                state = self._empty_state()
+                state.set_status({**state.st, "pos": [0.5, 33, 0.5], "dimension": "overworld",
+                                  "is_day": False, "on_ground": True})
+                memo = memo_for(state)
+                memo.set_mine_shaft((0, 64, 0), lowest_pos=(0, 33, 0))
+                memo.record_landmark("mineshaft", (7, 43, 0))
+                sword = {"name": "stone_sword", "count": 1}
+                goal = GOAL_MAP[goal_id]
+
+                for item, count, expected in (
+                    ("string", needed - 1, False),
+                    ("string", needed, True),
+                    (gear, 1, True),
+                ):
+                    state.set_inventory({"items": [sword, {"name": item, "count": count}]})
+                    self.assertEqual(goal_opportunity_available(goal, state, memo=memo), expected, item)
+
+                state.set_inventory({"items": [sword]})
+                memo.record_landmark("mineshaft", (7, 33, 0))
+                self.assertTrue(goal_opportunity_available(goal, state, memo=memo))
+
     def test_string_goals_dispatch_with_exact_recipe_or_finished_gear_before_first_kill(self):
         for goal_id, gear, count, ingredients in (
             ("fishy_business", "fishing_rod", 2, {"stick": 3}),
@@ -519,8 +560,8 @@ class RankingTelemetryStopLossAndLlmHintTests(unittest.TestCase):
         ranked = rank_actionable_goals(state, ledger, completed_advs={"minecraft:story/smelt_iron"}, memo=memo)
         self.assertIn("ol_betsy", {step.root_goal.id for step in ranked})
 
-    def test_sniper_chain_discounts_missing_string_in_tactics_and_strategy(self):
-        for is_day, ratio in ((True, 0.15), (False, 0.05)):
+    def test_sniper_chain_waits_at_night_but_discounts_daytime_without_a_string_source(self):
+        for is_day in (True, False):
             with self.subTest(is_day=is_day):
                 state = self._empty_state()
                 state.set_status({**state.st, "dimension": "overworld", "is_day": is_day, "on_ground": True})
@@ -536,14 +577,21 @@ class RankingTelemetryStopLossAndLlmHintTests(unittest.TestCase):
 
                 def candidate():
                     menu, _ = collect_objective_candidates(state, ledger=ledger, focus_goals=(sniper.id,))
-                    return next(item for item in menu if item.goal_id == sniper.id)
+                    return next((item for item in menu if item.goal_id == sniper.id), None)
 
                 without_source = candidate()
-                self.assertEqual(ranked()[0].root_goal.id, side.id)
+                before = ranked()
+                if not is_day:
+                    self.assertIsNone(without_source)
+                    self.assertTrue({shoot.id, sniper.id}.isdisjoint(step.root_goal.id for step in before))
+                self.assertEqual(before[0].root_goal.id, side.id)
                 memo.record_landmark("mineshaft", (7, 64, 0))
                 with_source = candidate()
-                self.assertAlmostEqual(without_source.marginal_roi, with_source.marginal_roi * ratio)
-                self.assertGreater(without_source.est_remaining_cost_s, with_source.est_remaining_cost_s)
+                self.assertIsNotNone(with_source)
+                if is_day:
+                    self.assertIsNotNone(without_source)
+                    self.assertAlmostEqual(without_source.marginal_roi, with_source.marginal_roi * 0.15)
+                    self.assertGreater(without_source.est_remaining_cost_s, with_source.est_remaining_cost_s)
                 self.assertEqual((ranked()[0].root_goal.id, ranked()[0].step_goal.id), (sniper.id, shoot.id))
 
     def test_night_betsy_needs_less_priority_without_a_local_mineshaft(self):

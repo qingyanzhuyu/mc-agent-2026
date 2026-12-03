@@ -123,6 +123,8 @@ class GatherStringTests(unittest.TestCase):
         world.st["is_day"] = False
         world.items.update(stone_pickaxe=1, stick=3, arrow=1)
         ex, state = world.session()
+        # A remembered nearby rail opens the goal gate but does not guarantee webs.
+        memo_for(state).record_landmark("mineshaft", (2, 64, 0))
         now = 100.0
         planner = RulePlanner(ledger=(GOAL_MAP["fishy_business"], GOAL_MAP["shoot_arrow"]), clock=lambda: now)
         planner.target_goal = "fishy_business"
