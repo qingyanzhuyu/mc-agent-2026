@@ -19,6 +19,7 @@ from .registry import register
 from .sightline import DIG_EYE_REACH, ENTITY_EYE_REACH, STATION_EYE_REACH, block_cell, can_reach_block, eye_to_block_dist, eye_to_point_dist, feet_pos
 from .site_terrain import check_totem_pillar_base, find_micro_village_place_site
 from .t2_trials_oriented import _approach_block, _place_cell, clear_trial_wave
+from .t_common import cell_overlaps as _overlaps, skill_dim as _dim
 from .world_memo import BED_BLOCKS, memo_for
 
 _CARDINALS = ((1, 0), (-1, 0), (0, 1), (0, -1))
@@ -29,12 +30,9 @@ _MELEE = ("netherite_sword", "diamond_sword", "iron_sword", "stone_sword", "neth
 _RANGED, _ARROWS = ("crossbow", "bow"), ("arrow", "spectral_arrow", "tipped_arrow")
 _RAID_WAVE_POLL_S, _TOTEM_FALL_POLL_S = 1.0, 0.25
 
-def _dim(state: State) -> str: return bare((state.st or {}).get("dimension")) or "overworld"
 def _server_difficulty(state: State) -> str: return str((state.snapshot() or {}).get("difficulty") or os.environ.get("MC_DIFFICULTY") or getattr(getattr(state, "config", None), "difficulty", "") or "").strip().lower()
 def _is_easy_or_peaceful(state: State) -> bool: return _server_difficulty(state) in ("easy", "peaceful") or memo_for(state).has_landmark("raid_no_evoker_easy", dimension=_dim(state))
 def _is_elevated(state: State) -> bool: return bool((state.st or {}).get("elevated_column") or memo_for(state).has_landmark("totem_pillar", dimension=_dim(state)))
-def _overlaps(c: tuple[int, int, int], st: Mapping[str, Any]) -> bool:
-    px, py, pz = block_cell(feet_pos(st)); return c[0] == px and c[2] == pz and abs(c[1] - py) <= 1
 def _inv_stacks(state: State, *, include_armor: bool = True) -> list[Mapping[str, Any]]:
     inv = state.inventory or {}
     raw: list[Any] = [*(inv.get("items") or ()), inv.get("held"), inv.get("offhand"), *(inv["armor"].values() if include_armor and isinstance(inv.get("armor"), Mapping) else ())]

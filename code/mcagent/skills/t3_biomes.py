@@ -19,6 +19,13 @@ from .registry import register
 from .sightline import (DIG_EYE_REACH, ENTITY_EYE_REACH, STATION_EYE_REACH, block_cell,
                         block_center, can_reach_block, can_see_block, eye_to_block_dist, eye_to_point_dist)
 from .t2_overworld import _find_level_retreat
+from .t_common import (
+    cell_overlaps as _overlaps,
+    cell_point as _pt,
+    chunk_env_blocked as _env_blocked,
+    raw_skill_dim as _dim,
+    require_scan_ready as _ready,
+)
 from .voxel_cache import voxel_cache_for
 from .workstations import find_known_station, reclaim_field_station, record_placed_station
 
@@ -29,8 +36,6 @@ _BOATS = tuple(f"{w}_boat" for w in _BOAT_WOODS) + ("bamboo_raft",)
 _ALLAY_PREF = ("cobblestone", "dirt", "oak_planks", "stick", "apple", "cookie")
 _NON_KILLABLE = frozenset({"player", "item", "experience_orb", "boat", "chest_boat", "minecart", "armor_stand", "allay", "villager", "iron_golem", "wolf", "cat", "axolotl"})
 
-def _dim(state: State) -> str: return str((state.st or {}).get("dimension") or "overworld")
-def _pt(c: tuple[int, int, int]) -> tuple[float, float, float]: return (c[0] + 0.5, float(c[1]), c[2] + 0.5)
 def _gate(state: State, ok: bool, msg: str) -> str:
     if not state.ready:
         return "世界尚未就绪（ready=false）"
@@ -39,11 +44,6 @@ def _gate(state: State, ok: bool, msg: str) -> str:
     if isinstance(hp, (int, float)) and not isinstance(hp, bool) and float(hp) <= hp_crit:
         return f"残血危急(hp={hp:g}<={hp_crit:g})，暂停高风险群系/结构探索优先回血"
     return "" if ok else msg
-def _env_blocked(msg: str, pred: str, vol: str, *, wake_on: str = "chunk_moved") -> EnvBlocked:
-    return EnvBlocked(msg, missing_predicate=pred, searched_volume=vol, wake_on=wake_on)
-def _ready(scan: dict) -> dict:
-    if scan.get("ready") is False: raise Replan("世界加载尚未就绪（ready=false）")
-    return scan
 def _req_ents(ex: Executor, state: State, types, radius: int, msg: str, pred: str) -> list[dict]:
     ents = _ready(scan_entities(ex, state, types, radius=radius))["entities"]
     if not ents: raise _env_blocked(msg, pred, f"半径 {radius} 格实体")
@@ -62,9 +62,6 @@ def _req_blks_or_landmark(ex: Executor, state: State, types, radius: int, msg: s
     except EnvBlocked:
         if not (yield from goto_known_landmark_or_biome(ex, state, landmark)): raise
         return _req_blks(ex, state, types, radius, msg, pred, skill=skill)
-def _overlaps(c: tuple[int, int, int], p: Sequence[float]) -> bool:
-    px, py, pz = block_cell(p)
-    return c[0] == px and c[2] == pz and abs(c[1] - py) <= 1
 def _inv_entries(state: State) -> list[dict]:
     inv = state.inventory or {}
     return [r for r in (inv.get("items") or ()) if isinstance(r, dict)] + [inv[k] for k in ("held", "offhand") if isinstance(inv.get(k), dict)]

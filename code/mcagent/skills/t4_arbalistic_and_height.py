@@ -3,12 +3,13 @@ from __future__ import annotations
 
 import math
 from collections.abc import Generator, Iterable, Mapping, Sequence
+from functools import partial
 from typing import Any
 
 from ..cardhit import card_hit
 from ..client import ApiError
 from ..loop.subgoals import enchantment_ready, mob_collection_ready
-from ..runtime import EnvBlocked, Executor, Replan, State
+from ..runtime import Executor, Replan, State
 from .base import Param, Skill, failure, rec
 from .interaction import _clear_posture
 from .items import AIR, SkillTerrain, bare, best_pickaxe, pick_placeable, standing_cells, total_placeable
@@ -17,9 +18,18 @@ from .observations import refresh_inventory
 from .registry import register
 from .sightline import (DIG_EYE_REACH, ENTITY_EYE_REACH, STATION_EYE_REACH, block_cell,
                         block_center, can_reach_block, eye_to_block_dist, eye_to_point_dist, feet_pos)
+from .t_common import (
+    cell_overlaps as _overlaps,
+    chunk_env_blocked as _env_blocked,
+    equip_hand_if_needed as _equip_hand,
+    place_station_cell,
+    skill_dim as _dim,
+)
 from .trade_smith_brew import trade_once
 from .voxel_cache import voxel_cache_for
 from .world_memo import memo_for
+
+_place_cell = partial(place_station_cell, record_station=False)
 
 _MERCHANTS = ("wandering_trader", "villager")
 _FISH_BUCKETS = ("cod_bucket", "salmon_bucket", "tropical_fish_bucket", "pufferfish_bucket")
@@ -31,9 +41,6 @@ _WEAPONS = frozenset({"crossbow", "bow", "trident", "mace"})
 _CTRL_FALLBACK = frozenset({"unsupported", "unsupported_api", "bad_args", "unknown_op"})
 _HIGH_PORTAL_Y, _HIGH_TRADE_Y = 314, 319
 
-def _dim(state: State) -> str: return bare((state.st or {}).get("dimension")) or "overworld"
-def _env_blocked(msg: str, pred: str, vol: str) -> EnvBlocked:
-    return EnvBlocked(msg, missing_predicate=pred, searched_volume=vol, wake_on="chunk_moved")
 def _is_weapon(name: str) -> bool:
     b = bare(name); return b in _WEAPONS or b.endswith(("_sword", "_axe", "_pickaxe", "_shovel", "_hoe"))
 def _cur_y(state: State) -> float:
@@ -92,13 +99,8 @@ def _find_blocks(ex: Executor, types: Sequence[str], radius: int = 16, limit: in
     return [{"name": bare(b.get("name")), "pos": list(block_cell(b["pos"])), **{k: v for k, v in b.items() if k not in ("name", "pos")}}
             for b in (raw or ()) if isinstance(b, Mapping) and b.get("pos")]
 
-def _place_cell(ex: Executor, state: State, item: str, cell: tuple[int, int, int]) -> Generator[dict, None, None]:
-    r = ex.place(item, list(cell)); voxel_cache_for(state).invalidate(cell, dimension=_dim(state)); yield rec("place", r, item=item, pos=list(cell))
 def _dig_cell(ex: Executor, state: State, cell: tuple[int, int, int]) -> Generator[dict, None, None]:
     r = ex.dig(list(cell), collect=True); voxel_cache_for(state).invalidate(cell, dimension=_dim(state)); yield rec("dig", r, pos=list(cell))
-def _equip_hand(ex: Executor, state: State, item: str) -> Generator[dict, None, None]:
-    held = (state.inventory or {}).get("held") or (state.st or {}).get("held") or {}
-    if bare(held.get("name")) != bare(item): yield rec("equip", ex.equip(bare(item), "hand"), item=bare(item), slot="hand")
 def _safe_look(ex: Executor, **kwargs: Any) -> None:
     try: ex.look(**kwargs)
     except (ApiError, Replan) as exc:
@@ -113,8 +115,6 @@ def _fill_air_cells(ex: Executor, state: State, cells: Sequence[tuple[int, int, 
         if refresh_before: refresh_inventory(ex, state)
         yield from _place_cell(ex, state, pick_placeable(state), cell); terrain = None
         if not refresh_before: refresh_inventory(ex, state)
-def _overlaps(cell: tuple[int, int, int], st: dict) -> bool:
-    px, py, pz = block_cell(feet_pos(st)); return cell[0] == px and cell[2] == pz and abs(cell[1] - py) <= 1
 def _approach_block(ex: Executor, state: State, cell: tuple[int, int, int], *, reach: float = STATION_EYE_REACH) -> Generator[dict, None, dict]:
     st = state.refresh_status(ex.client, max_age_s=0)
     if can_reach_block(ex, st, cell, reach=reach) and not _overlaps(cell, st): return st

@@ -21,6 +21,7 @@ from .sightline import (
     DIG_EYE_REACH, ENTITY_EYE_REACH, STATION_EYE_REACH, block_cell, block_center,
     can_reach_block, can_see_block, eye_to_block_dist, eye_to_point_dist, feet_pos,
 )
+from .t_common import equip_hand_if_needed as _equip_hand, portal_skill_dim as _dim
 from .voxel_cache import voxel_cache_for
 from .world_memo import memo_for
 
@@ -62,11 +63,6 @@ _BIOME_LANDMARKS: dict[str, str] = {
     "warm": "|".join(sorted(_WARM_BIOMES)),
     "temperate": "|".join(sorted(_TEMPERATE_BIOMES)),
 }
-
-def _dim(src: Any) -> str:
-    raw = src.get("dimension") if isinstance(src, Mapping) else (getattr(src, "st", None) or {}).get("dimension")
-    n = bare(raw).strip().lower()
-    return "the_end" if n in ("the_end", "end") else ("the_nether" if n in ("the_nether", "nether") else (n or "overworld"))
 
 def _biome_temp(dim: str, biome: str) -> str:
     d, b = bare(dim).strip().lower(), bare(biome).strip().lower()
@@ -255,11 +251,6 @@ def _is_small_magma_cube(ent: Mapping[str, Any]) -> bool:
         if isinstance(raw, (int, float)) and not isinstance(raw, bool):
             return float(raw) <= 2.0
     return True
-
-def _equip_hand(ex: Executor, state: State, item: str) -> Generator[dict, None, None]:
-    held = (state.inventory or {}).get("held") or (state.st or {}).get("held") or {}
-    if bare(held.get("name")) != bare(item):
-        yield rec("equip", ex.equip(bare(item), "hand"), item=bare(item), slot="hand")
 
 def _is_adv_done(adv_snap: Any, adv_id: str) -> bool:
     if not isinstance(adv_snap, Mapping):

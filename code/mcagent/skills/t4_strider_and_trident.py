@@ -15,6 +15,7 @@ from .observations import refresh_inventory
 from .registry import register
 from .sightline import ENTITY_EYE_REACH, block_cell, eye_to_block_dist, eye_to_point_dist, feet_pos
 from .strider_track import TRACK_SCAN_TYPES, is_lava_source, verify_overworld_lava_track
+from .t_common import portal_skill_dim as _dim
 from .world_memo import memo_for
 
 _CARDINALS = ((1, 0), (-1, 0), (0, 1), (0, -1))
@@ -27,9 +28,6 @@ _SAFE_TRIDENT_TARGETS = (
 _SAFE_TRIDENT_SET = frozenset(_SAFE_TRIDENT_TARGETS)
 _B13_UNSUPPORTED_MSG = "api_b13_unsupported: 诡异菌钓竿未触发耐久 -1，当前端点不支持 B13 加速"
 
-def _dim(state: State) -> str:
-    raw = bare((state.st or {}).get("dimension")).strip().lower()
-    return "the_nether" if raw in ("the_nether", "nether") else ("the_end" if raw in ("the_end", "end") else (raw or "overworld"))
 def _is_preemption(exc: BaseException) -> bool: return failure(exc)[0] in ("replan", "interrupted") or "抢占" in str(exc)
 def _inv_stacks(state: State, *, include_armor: bool = False) -> list[Mapping[str, Any]]:
     inv = state.inventory or {}

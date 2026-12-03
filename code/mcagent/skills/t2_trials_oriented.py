@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Generator, Mapping, Sequence
+from functools import partial
 
 from ..cardhit import card_hit
 from ..runtime import RECENT_MOVE_STALL_S, EnvBlocked, Executor, Replan, State
@@ -26,8 +27,18 @@ from .sightline import (
     eye_to_point_dist,
 )
 from .t2_overworld import _find_level_retreat
+from .t_common import (
+    cell_overlaps as _overlaps_player,
+    cell_point as _pt,
+    chunk_env_blocked as _env_blocked,
+    place_station_cell,
+    raw_skill_dim as _dim,
+    require_scan_ready as _ready_scan,
+)
 from .voxel_cache import voxel_cache_for
 from .world_memo import memo_for
+
+_place_cell = partial(place_station_cell, dimension_of=_dim, record_station=False)
 
 _CARDINALS = ((1, 0), (-1, 0), (0, 1), (0, -1))
 _OFFSETS_6 = ((1, 0, 0), (-1, 0, 0), (0, 0, 1), (0, 0, -1), (0, 1, 0), (0, -1, 0))
@@ -41,8 +52,6 @@ _UNWAXED_OX_BULBS = ("exposed_copper_bulb", "weathered_copper_bulb", "oxidized_c
 _ALL_OX_BULBS = _UNWAXED_OX_BULBS + tuple(f"waxed_{b}" for b in _UNWAXED_OX_BULBS)
 _OX_STAGE = {"copper_bulb": 0, "exposed_copper_bulb": 1, "weathered_copper_bulb": 2, "oxidized_copper_bulb": 3}
 
-def _dim(state: State) -> str: return str((state.st or {}).get("dimension") or "overworld")
-def _pt(c: tuple[int, int, int]) -> tuple[float, float, float]: return (c[0] + 0.5, float(c[1]), c[2] + 0.5)
 def _is_lit(blk: dict) -> bool: return (blk.get("properties") or {}).get("lit") in (True, "true")
 def _inv_entries(state: State) -> list[dict]:
     inv = state.inventory or {}
@@ -75,12 +84,6 @@ def _has_landmark_context(state: State, kind: str) -> bool:
         return True
     return any(memo.has_landmark(a, dimension=dim) for a in alts)
 def _gate(state: State, ok: bool, msg: str) -> str: return "世界尚未就绪（ready=false）" if not state.ready else ("" if ok else msg)
-def _env_blocked(msg: str, pred: str, vol: str) -> EnvBlocked: return EnvBlocked(msg, missing_predicate=pred, searched_volume=vol, wake_on="chunk_moved")
-
-def _ready_scan(scan: dict) -> dict:
-    if scan.get("ready") is False: raise Replan("世界加载尚未就绪（ready=false）")
-    return scan
-
 def _req_blks_or_landmark(ex: Executor, state: State, types, radius: int, msg: str, pred: str, landmark: str, *, skill_name: str = "") -> Generator[dict, None, list[dict]]:
     def nearby():
         hits = _ready_scan(scan_blocks(ex, state, types, radius=radius, limit=12, skill_name=skill_name))["blocks"]
@@ -147,10 +150,6 @@ def _dig_block_cell(ex: Executor, state: State, cell: tuple[int, int, int], *, t
     voxel_cache_for(state).invalidate(cell, dimension=_dim(state))
     yield rec("dig", receipt, pos=list(cell))
     refresh_inventory(ex, state)
-
-def _overlaps_player(cell: tuple[int, int, int], player_pos: Sequence[float]) -> bool:
-    px, py, pz = block_cell(player_pos)
-    return cell[0] == px and cell[2] == pz and abs(cell[1] - py) <= 1
 
 def _pick_switch(state: State) -> str | None:
     for item in ("lever", "stone_button"):
@@ -248,11 +247,6 @@ def _oriented_candidates(ex: Executor, cell: tuple[int, int, int], origin: Seque
         card_hit("C-489", "定向放置使用分节地形筛选多侧站位")
     cands.sort(key=lambda c: (0 if c == cur_cell else 1, math.dist(_pt(c), origin)))
     return cands[:max_sides]
-
-def _place_cell(ex: Executor, state: State, item: str, cell: tuple[int, int, int]) -> Generator[dict, None, None]:
-    receipt = ex.place(item, list(cell))
-    voxel_cache_for(state).invalidate(cell, dimension=_dim(state))
-    yield rec("place", receipt, item=item, pos=list(cell))
 
 # ---- L2 原语（不注册）
 

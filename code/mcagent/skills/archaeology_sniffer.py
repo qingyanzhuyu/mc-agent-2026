@@ -17,6 +17,13 @@ from .registry import register
 from .sightline import (DIG_EYE_REACH, ENTITY_EYE_REACH, STATION_EYE_REACH, block_cell,
                         block_center, can_reach_block, eye_to_block_dist, eye_to_point_dist)
 from .site_terrain import find_archaeology_approach_cell, find_sniffer_place_site
+from .t_common import (
+    cell_overlaps as _overlaps,
+    cell_point as _pt,
+    chunk_env_blocked as _env_blocked,
+    require_scan_ready as _ready,
+    skill_dim as _dim,
+)
 from .voxel_cache import voxel_cache_for
 from .world_memo import memo_for
 
@@ -33,14 +40,7 @@ def _gate(state: State, ok: bool, msg: str) -> str:
     if not state.ready: return "世界尚未就绪（ready=false）"
     if state.st.get("alive") is False: return "角色已死亡，暂无法执行当前技能"
     return "" if ok else msg
-def _dim(state: State) -> str: return bare((state.st or {}).get("dimension") or "overworld") or "overworld"
-def _pt(c: tuple[int, int, int]) -> tuple[float, float, float]: return (c[0] + 0.5, float(c[1]), c[2] + 0.5)
 def _obs_name(ex: Executor, pos: Sequence[int]) -> str: return SkillTerrain(ex, (pos,)).name(pos)
-def _env_blocked(msg: str, pred: str, vol: str, *, wake_on: str = "chunk_moved") -> EnvBlocked:
-    return EnvBlocked(msg, missing_predicate=pred, searched_volume=vol, wake_on=wake_on)
-def _ready(scan: dict) -> dict:
-    if scan.get("ready") is False: raise Replan("世界加载尚未就绪（ready=false）")
-    return scan
 def _inv_entries(state: State) -> list[dict]:
     inv = state.inventory or {}
     return [r for r in (inv.get("items") or ()) if isinstance(r, dict)] + [inv[k] for k in ("held", "offhand") if isinstance(inv.get(k), dict)]
@@ -53,9 +53,6 @@ def _pick_hoe(state: State) -> str | None:
         (n for r in _inv_entries(state) if (n := bare(r.get("name"))).endswith("_hoe") and state.count(n) >= 1), None)
 def _pick_sniffer_seed(state: State) -> str | None: return next((s for s in _SNIFFER_CROPS if state.count(s) >= 1), None)
 def _is_baby(ent: dict) -> bool: return ent.get("baby") is True or ent.get("is_baby") is True
-def _overlaps(c: tuple[int, int, int], pos: Sequence[float]) -> bool:
-    px, py, pz = block_cell(pos)
-    return c[0] == px and c[2] == pz and abs(c[1] - py) <= 1
 def _has_adv(ex: Executor, adv_id: str) -> bool:
     return hasattr(ex.client, "advancements") and bare(adv_id) in completed_advancements(ex)
 def _read_oxygen(st: dict) -> float | None:
