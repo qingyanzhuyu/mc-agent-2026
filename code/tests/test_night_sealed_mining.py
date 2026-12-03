@@ -8,7 +8,7 @@ from unittest.mock import patch
 import mcagent.loop  # noqa: F401
 from mcagent.client import ApiError
 from mcagent.loop.policy import RulePlanner
-from mcagent.loop.starter_skills import CraftGear, CraftTableStanceBlocked
+from mcagent.loop.starter_skills import CraftGear, CraftTableStanceBlocked, MineStone, StoneSiteBlocked
 from mcagent.runtime import Replan, State
 from mcagent.skills import base as skill_base
 from mcagent.skills.diamond import CraftDiamondGear, MineDiamond
@@ -395,6 +395,20 @@ class NightCheckMiningPolicyTests(unittest.TestCase):
                 memo_for(state).set_mine_shaft((0, 88, 0), lowest_y=86, lowest_pos=(2, 86, 0), heading=(1, 0))
                 decision = RulePlanner().choose(state)
                 self.assertIsInstance(decision.skill, NightShelter, decision.reason)
+
+    def test_clear_night_surface_shelters_before_recovering_a_blocked_mine(self):
+        state = _make_night_state(
+            pos=(0.5, 63, 0.5),
+            items={"stone_pickaxe": 1, "stone_sword": 1, "shield": 1, "furnace": 1, "coal": 4},
+        )
+        planner = RulePlanner()
+        planner.record_environment_block(
+            MineStone(count=12),
+            StoneSiteBlocked(stair_steps=0, approach_moves=0, canopy_cell=(0, 63, 0)),
+            state,
+        )
+        decision = planner.choose(state)
+        self.assertIsInstance(decision.skill, NightShelter, decision.reason)
 
     def test_night_surface_does_not_revert_to_iron_mining_when_shelter_is_cooling(self):
         state = _make_night_state(items={"stone_pickaxe": 1, "furnace": 1, "coal": 4})

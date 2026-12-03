@@ -432,17 +432,18 @@ class IronReserveTests(unittest.TestCase):
         self.assertTrue(book.reserve_plan(state, "other", sticks))
         self.assertFalse(book.can_reserve_plan(state, "craft", sticks, craft_item="stone_pickaxe"))
 
-    def test_missing_sticks_send_safe_surface_to_wood_not_boots(self):
+    def test_missing_sticks_use_daytime_wood_or_shelter_at_night_not_boots(self):
         planner = RulePlanner()
-        for night in (False, True):
-            with self.subTest(night=night):
-                state = self.state(4, night=night, stone_pickaxe=1)
-                wood = planner.choose_proactive_survival(state).skill
-                self.assertEqual((wood.name, wood.args["night_start"]), ("gather_wood", night))
+        surface = self.state(4, stone_pickaxe=1)
+        wood = planner.choose_proactive_survival(surface).skill
+        self.assertEqual((wood.name, wood.args["night_start"]), ("gather_wood", False))
+        night_surface = self.state(4, night=True, stone_pickaxe=1)
+        self.assertEqual(planner.choose_proactive_survival(night_surface).skill.name, "night_shelter")
         underground = self.state(4, night=True, y=40, stone_pickaxe=1)
         memo_for(underground).set_mine_shaft((-24, 64, 0), lowest_y=40, lowest_pos=(0, 40, 0), heading=(1, 0))
         self.assertEqual(planner.choose_proactive_survival(underground).skill.name, "smelt_iron")
         with_wood = self.state(4, night=True, y=40, stone_pickaxe=1, oak_log=1)
+        memo_for(with_wood).set_mine_shaft((-24, 64, 0), lowest_y=40, lowest_pos=(0, 40, 0), heading=(1, 0))
         pick = planner.choose_proactive_survival(with_wood).skill
         self.assertEqual((pick.name, pick.args["item"]), ("craft_iron_gear", "iron_pickaxe"))
 

@@ -13,6 +13,7 @@ from mcagent.skills import REGISTRY, base, make
 from mcagent.skills.furnace_lease import lease_book_for
 from mcagent.skills.scripted_world import ScriptedWorld
 from mcagent.skills.survival_farm import PlantSeed
+from mcagent.skills.surface_return import remember_underground
 from mcagent.skills.testing import GridWorld, drive
 from mcagent.skills.world_memo import memo_for
 from test_day1_wool_bed import WoolWorld
@@ -685,6 +686,7 @@ class FoodAndNightIronTests(unittest.TestCase):
         })
         world.st.update(dimension="overworld", is_day=False, time_of_day=16000)
         ex, state = world.session()
+        remember_underground(state)
         table = {"blocks": [{"name": "crafting_table", "pos": [1, 40, 0]}]}
         world.queue("find_blocks", *[table] * 6)
 
@@ -861,13 +863,16 @@ class FoodAndNightIronTests(unittest.TestCase):
         self.assertEqual(skill.name, "mine_stone", reason)
         self.assertEqual(skill.args["count"], 1)
 
-    def test_dusk_only_crafts_at_safe_surface_distance(self):
+    def test_shelter_window_defers_surface_iron_pick_even_at_safe_distance(self):
         world = GridWorld(items={"stone_pickaxe": 1, "iron_ingot": 3, "stick": 2})
         world.st.update(is_day=True, time_of_day=12600, nearest_hostile={"name": "zombie", "dist": 11.5})
         _, state = world.session()
         decision = self.planner.select(state, [])
         self.assertEqual(decision.skill.name, "night_shelter")
         world.st["nearest_hostile"]["dist"] = 12.0
+        state.set_status(world.status())
+        self.assert_dispatch(self.planner.select(state, []), "night_shelter")
+        world.st["time_of_day"] = 12599
         state.set_status(world.status())
         selected = self.planner.select(state, []).skill
         self.assertEqual(selected.name, "craft_iron_gear")

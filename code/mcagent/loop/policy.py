@@ -3334,9 +3334,11 @@ class RulePlanner:
         if best_pickaxe(state) not in STONE_OR_BETTER_PICKS:
             if night_safe and (starter := self._choose_night_starter(state, allow_wood=near_surface_for_camp)) is not None:
                 return starter
-        elif (mine_window and (night_safe or safe_for_night_work(state, st, clear_dist=12.0))
-              and (mining := self._choose_night_mining_skill(state, diamond=diamond)) is not None):
-            return mining
+        elif mine_window and (night_safe or safe_for_night_work(state, st, clear_dist=12.0)):
+            if night and diamond is None and _exposed_mine_stance(state):
+                card_hit("C-843", "夜间露天跳过采矿优先分支，交给地表避险")
+            elif (mining := self._choose_night_mining_skill(state, diamond=diamond)) is not None:
+                return mining
 
         # 8.5 无掩护不能开新阶梯；即使已经有防卫装备，也先去避险。
         if night:
@@ -3787,6 +3789,8 @@ class RulePlanner:
             return PlanDecision(camp, "rule", f"回营地入室避险 ({reason})")
         if (shelter := self._try_make("night_shelter", {}, state)) is not None:
             return PlanDecision(shelter, "rule", f"夜间/黄昏主动挖洞封口避险 ({reason})")
+        if (recovery := self._choose_stone_canopy_recovery(state)) is not None:
+            return recovery
         blocked_site = self.environment_block(NightShelter.goal)
         site_block = blocked_site if isinstance(blocked_site, NightShelterSiteBlocked) else None
         floor = site_block.floor if site_block is not None else ""
@@ -3967,6 +3971,9 @@ class RulePlanner:
                 card_hit("C-242", "夜间兜底采石仅补到圆石库存上限")
             return PlanDecision(mine, "rule", "夜间无睡眠，转入矿道采石")
 
+        return self._choose_stone_canopy_recovery(state)
+
+    def _choose_stone_canopy_recovery(self, state: State) -> Optional[PlanDecision]:
         block = self._environment_blocks.get(MineStone.goal)
         site = block.active_failure if block is not None else None
         if (site is not None and not site.relocation_attempted and site.position is not None

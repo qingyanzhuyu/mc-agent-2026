@@ -62,20 +62,26 @@ class MineStoneCanopyTests(unittest.TestCase):
         self.assertIsInstance(planner.choose(state).skill, NightShelter)
         world.st["on_ground"] = True
         state.set_status(world.status())
+        retry = planner.choose(state).skill
+        self.assertIsInstance(retry, NightShelter)
+        with self.assertRaises(EnvBlocked) as caught:
+            drive(retry, ex, state)
+        planner.record_environment_block(retry, caught.exception, state)
         recovery = planner.choose(state)
         scout = recovery.skill
         self.assertTrue(recovery.environment_recovery)
         self.assertIsInstance(scout, ScoutIsland)
         self.assertEqual(scout.args["radius"], 12)
-        self.assertIsInstance(planner.choose(state).skill, NightShelter)
+        self.assertFalse(planner.choose(state).environment_recovery)
 
         drive(scout, ex, state)
         self.assertEqual(state.pos, [1.5, 77.0, 0.5])
-        self.assertIsInstance(planner.choose(state).skill, NightShelter)
+        self.assertIsInstance(planner.choose(state).skill, ScoutIsland)
         world.st["pos"] = [16.5, 77.0, 0.5]
         state.set_status(world.status())
         self.assertIsInstance(planner.choose(state).skill, NightShelter)
-        # The current planner requires 24 horizontal blocks, not merely a chunk boundary.
+        self.assertIsNotNone(planner.environment_block(MineStone.goal))
+        # Stone recovery needs 24 horizontal blocks, not merely a chunk boundary.
         world.st["pos"] = [32.5, 77.0, 0.5]
         state.set_status(world.status())
         self.assertIsInstance(planner.choose(state).skill, NightShelter)
