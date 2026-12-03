@@ -272,26 +272,6 @@ def record_mine_trail(
         del log.trails[0]
 
 
-def rebase_mine_trails_at_exit(state: State, exit_cell: Cell) -> None:
-    """Drop obsolete higher approaches only where the verified exit joins the actual trail."""
-    if (log := _trail_log(state)) is None:
-        return
-    for i in range(len(log.trails) - 1, -1, -1):
-        trail = log.trails[i]
-        if trail.waypoints[0][1] <= exit_cell[1]:
-            continue
-        start = next((j for j, wp in enumerate(trail.waypoints) if block_cell(wp) == exit_cell), None)
-        if not start:
-            continue
-        if start == len(trail.waypoints) - 1:
-            del log.trails[i]
-        else:
-            del trail.waypoints[:start]
-            if (end := trail.return_end) is not None and end != -1:
-                trail.return_end = end - start if end > start else None
-        card_hit("C-480", "用已确认的低处露天出口截断旧矿道高入口")
-
-
 def recorded_mine_waypoints(state: State) -> Iterator[Sequence[Sequence[float]]]:
     """下井用的同会话轨迹；不套用从井底返程的距离限制。"""
     if (log := _trail_log(state)) is not None:
@@ -507,8 +487,6 @@ def _surface_reached(
 
 def is_underground_in_mine(ex: Executor, state: State) -> bool:
     """以已知避难所、矿道记录和头顶岩土区分地下矿道与地表。"""
-    from .surface_return import confirmed_surface
-
     st = state.st if isinstance(state.st, Mapping) and state.st.get("pos") is not None else state.refresh_status(ex.client, max_age_s=0)
     if not isinstance(st, Mapping) or st.get("alive") is False or state.world_scope()[0] != "overworld":
         return False
@@ -517,12 +495,7 @@ def is_underground_in_mine(ex: Executor, state: State) -> bool:
         return False
     if state.is_in_sealed_shelter():
         return False
-    cell = block_cell(pos)
-    cx, cy, cz = cell
-    surface = confirmed_surface(state) if _safe_pick_stance(st) and not st.get("dimension_changing") else None
-    if surface == cell:
-        card_hit("C-480", "地表技能沿用返表实测出口，跳过地下判定")
-        return False
+    cx, cy, cz = block_cell(pos)
     memo = memo_for(state)
     camp = memo.get_camp(dimension="overworld")
     if camp and camp["shelter_tier"] >= 1:
@@ -532,12 +505,6 @@ def is_underground_in_mine(ex: Executor, state: State) -> bool:
             return False
 
     if is_in_known_mine(state, pos):
-        if surface is not None:
-            sx, sy, sz = surface
-            # Another column near the exit can still be a covered tunnel.
-            if cy >= sy - 3 and max(abs(cx - sx), abs(cz - sz)) <= 4 and has_open_mine_ceiling(ex, pos):
-                card_hit("C-480", "出口邻坡复核露天，跳过旧矿道判定")
-                return False
         return True
     return _natural_mine_roof(ex, pos) is True
 
