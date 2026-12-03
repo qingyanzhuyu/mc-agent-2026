@@ -48,6 +48,10 @@ from .workstations import reclaim_field_station
 DIAMOND_ARMOR_ORDER = ("diamond_boots", "diamond_chestplate", "diamond_leggings", "diamond_helmet")
 _DIAMOND_PICKS = ("diamond_pickaxe", "netherite_pickaxe")
 _IRON_PICKS = tuple(pick for pick in PICKAXE_ORDER if pick in (*_DIAMOND_PICKS, "iron_pickaxe"))
+_FULL_PICK_USES = {"iron_pickaxe": 250, "diamond_pickaxe": 1561, "netherite_pickaxe": 2031}
+_MAX_TERRAIN_CUT_USES = 4
+_PROSPECT_PICK_USES = 16
+_DEEP_LOCAL_ORE_Y = -40
 _CLEAR_FAIL_CODES = frozenset({
     *NAV_FAIL_CODES, "out_of_reach", "dig_unconfirmed", "protected_region",
     "not_loaded", "cannot_interact", "no_los", "los_blocked", "cannot_clear",
@@ -182,8 +186,9 @@ def _pick(inventory, names, minimum: int) -> str | None:
     )), None)
 
 
-def has_usable_iron_pickaxe(state) -> bool:
-    return _pick(state.inventory, ("iron_pickaxe",), 1) is not None
+def has_sufficient_iron_pick_wear(state) -> bool:
+    # A worn pick can still dig, but must not suppress the iron-pick replacement recipe.
+    return _terrain_pick_stock(state, names=("iron_pickaxe",), assume_full=True)[1] >= _PROSPECT_PICK_USES
 
 
 def _hand_pick(ex, state, minimum: int):
@@ -195,10 +200,14 @@ def _hand_pick(ex, state, minimum: int):
     return pick
 
 
-def _terrain_pick_stock(state) -> tuple[frozenset[str], int]:
+def _terrain_pick_stock(state, *, names=_IRON_PICKS, assume_full=False) -> tuple[frozenset[str], int]:
     picks = set()
     total = 0
     for name, count, left in iron_pick_entries(state, include_offhand=False):
+        if name not in names:
+            continue
+        if left is None and assume_full:
+            left = _FULL_PICK_USES[name]
         if left is not None:
             picks.add(name)
             total += count * left
@@ -207,7 +216,7 @@ def _terrain_pick_stock(state) -> tuple[frozenset[str], int]:
 
 def _terrain_picks(ex, state, names, *, path, cuts=(), water_detour=False, exit_reserve=None):
     """Check worst-case wear for this cut and restock without leaving the shaft."""
-    remaining = 4 if water_detour else sum(name not in AIR for name in names)
+    remaining = _MAX_TERRAIN_CUT_USES if water_detour else sum(name not in AIR for name in names)
     if not remaining:
         return frozenset(_IRON_PICKS)
     inv = _fresh_inventory(ex, state)
@@ -406,10 +415,41 @@ def collect_bonus_ores(
     return mined
 
 
+def _can_work_local_diamonds(state, st, dimension: str, wear: int) -> bool:
+    if not wear or dimension != "overworld" or not st.get("pos"):
+        return False
+    origin = _cell(st["pos"])
+    if wear <= _MAX_TERRAIN_CUT_USES and origin[1] > _DEEP_LOCAL_ORE_Y:
+        return False
+    memo = _world_memo(state)
+    if memo is None:
+        return False
+    vc = _voxel_cache(state)
+    # The ledger is only a hint. Execution still verifies the ore, line of sight and safe footing.
+    return any(
+        entry.status != "unreachable" and entry.block in DIAMOND_ORES
+        and eye_to_block_dist(st, entry.pos) <= DIG_EYE_REACH
+        and (vc is None or not vc.is_unreachable("mine_diamond", entry.pos, dimension=dimension, stance_cell=origin))
+        for entry in memo.query("diamond_ore", dimension=dimension)
+    )
+
+
+def _mining_wear_ready(state, dimension: str, wear: int) -> bool:
+    return wear >= _PROSPECT_PICK_USES or _can_work_local_diamonds(state, state.st, dimension, wear)
+
+
 def diamond_mining_supplied(state, missing: int, dimension: str) -> bool:
-    """No replacement pick is needed if known stock covers the batch shortfall."""
-    return (missing <= 0 or _pick(state.inventory, _IRON_PICKS, 1) is not None
-            or (bool(dimension) and _known_stored_diamonds(state, dimension) >= missing))
+    """Budget the whole carried iron tier, without counting the held mirror or uncrafted tools."""
+    if missing <= 0:
+        return True
+    _, wear = _terrain_pick_stock(state, assume_full=True)
+    if _mining_wear_ready(state, dimension, wear):
+        return True
+    if dimension and _known_stored_diamonds(state, dimension) >= missing:
+        return True
+    if wear:
+        card_hit("C-661", f"剩余铁级镐耐久 {wear} 不足以派发采钻，转入补镐前置")
+    return False
 
 
 def diamond_night_site(state, st) -> bool:
@@ -533,7 +573,7 @@ class MineDiamond(Skill):
             return reason
         # Class gate checks the smallest batch; the instance checks its actual count.
         if not diamond_mining_supplied(state, cls.params["count"].min - held, bare(st.get("dimension"))):
-            return "采钻需要有耐久的铁镐、钻石镐或下界合金镐"
+            return "采钻需要耐久足够的铁镐、钻石镐或下界合金镐，请先补镐"
         return ""
 
     def can_start(self, state) -> bool:
@@ -552,10 +592,16 @@ class MineDiamond(Skill):
 
     @classmethod
     def material_plan(cls, args: dict, state) -> tuple[tuple[str, int, str], ...]:
-        if state.count("diamond") >= args.get("count", 4):
+        missing = args.get("count", 4) - state.count("diamond")
+        dim = bare(state.st.get("dimension"))
+        if missing <= 0 or (dim and _known_stored_diamonds(state, dim) >= missing):
             return ()
-        pick = _pick(state.inventory, _IRON_PICKS, 1)
-        return ((pick, 1, "borrow"),) if pick else ()
+        picks, wear = _terrain_pick_stock(state, assume_full=True)
+        if not _mining_wear_ready(state, dim, wear):
+            return ()
+        names = tuple(name for name in _IRON_PICKS if name in picks)
+        pick = _pick(state.inventory, names, 1) or names[0]
+        return ((pick, 1, "borrow"),)
 
     def run(self, ex, state):
         deadline = monotonic() + _PROSPECT_BUDGET_S
@@ -644,6 +690,8 @@ class MineDiamond(Skill):
             check_worksite(start)
             if _pick(_fresh_inventory(ex, state), _IRON_PICKS, 1) is None:
                 raise Replan("开采暴露钻矿前请补有耐久的铁镐、钻石镐或下界合金镐")
+            _, wear = _terrain_pick_stock(state)
+            local_only = wear < _PROSPECT_PICK_USES and _can_work_local_diamonds(state, start, "overworld", wear)
             memo = _world_memo(state)
             existing_shaft = memo.get_mine_shaft(dimension="overworld") if memo is not None else None
             primary_route = saved_shaft_route(existing_shaft)
@@ -689,7 +737,7 @@ class MineDiamond(Skill):
                 elif existing_shaft is not None and not approach_shaft and start_cell not in shaft_anchors:
                     bypass_shaft = True
             entry_failed = False
-            if approach_shaft and not bypass_shaft:
+            if approach_shaft and not (bypass_shaft or local_only):
                 if (existing_shaft is not None and continuing_dry_descent(state, start_cell, other_than=entry_pos)
                         and shaft_entry_recently_blocked(state, entry_pos, dimension="overworld")):
                     card_hit("C-463", "旧井可重试，但继续已确认的备用干阶")
@@ -988,17 +1036,17 @@ class MineDiamond(Skill):
                         origin=status,
                     )
                 memo_ore_cells: set[tuple[int, int, int]] = set()
-                if not ores and memo is not None and not shelter:
+                if (not ores or local_only) and memo is not None and not shelter:
                     memo_diamonds = query_harvestable_memo_ores(
                         state,
                         ("diamond_ore",),
                         dimension="overworld",
-                        max_dist=64.0,
+                        max_dist=DIG_EYE_REACH + 2 if local_only else 64.0,
                         excluded=tried_ores,
                         origin=status,
                     )
                     for _, cell in memo_diamonds:
-                        if cell in tried_ores:
+                        if cell in tried_ores or cell in ores:
                             continue
                         if vc is not None and vc.is_unreachable(
                             "mine_diamond", cell, dimension="overworld", stance_cell=origin,
@@ -1016,7 +1064,7 @@ class MineDiamond(Skill):
                         continue
                     check_budget()
                     if ore in memo_ore_cells:
-                        if math.dist(origin, ore) > 5.0:
+                        if not local_only and math.dist(origin, ore) > 5.0:
                             if resume_workings or night_work:
                                 continue  # Don't leave deep workings for a distant ledger candidate.
                             try:
@@ -1051,17 +1099,21 @@ class MineDiamond(Skill):
                                     vc.invalidate(ore, dimension="overworld")
                                 tried_ores.add(ore)
                                 continue
-                    # Adjacent safe stances may extend the four-block digging budget by one.
-                    if (eye_to_block_dist(status, ore) > DIG_EYE_REACH + 1
-                            or ore_preserved(ore, origin)
-                            or not _safe_excavation(ex, origin, (ore,), path)):
+                    # Adjacent safe stances can extend reach, but not on the local-only path.
+                    if eye_to_block_dist(status, ore) > DIG_EYE_REACH + (0 if local_only else 1):
+                        continue
+                    if ore_preserved(ore, origin) or not _safe_excavation(ex, origin, (ore,), path):
                         if ore in memo_ore_cells:
                             tried_ores.add(ore)
+                        if local_only and vc is not None:
+                            vc.mark_unreachable("mine_diamond", ore, dimension="overworld", stance_cell=origin)
                         continue
                     if _in_reach(ex, status, ore, reach=DIG_EYE_REACH):
                         stand = status
-                    elif night_work:
-                        continue  # No stance detours or improvised sightline cuts at night.
+                    elif local_only or night_work:
+                        if local_only and vc is not None:
+                            vc.mark_unreachable("mine_diamond", ore, dimension="overworld", stance_cell=origin)
+                        continue  # No detour or sightline cut on the local-only or night path.
                     else:
                         stand = yield from _approach(ex, state, ore, status, dimension="overworld", protected=path)
                     if stand is None:
@@ -1123,6 +1175,8 @@ class MineDiamond(Skill):
                             dimension="overworld",
                             category=ore_category("diamond_ore") or "diamond_ore",
                         )
+                    if local_only:
+                        card_hit("C-661", "残镐确认采到近场暴露钻矿，不启动下探或支道")
                     after_mine = _safe_status(ex, state, "overworld")
                     check_worksite(after_mine)
                     landed = _cell(after_mine["pos"])
@@ -1131,11 +1185,13 @@ class MineDiamond(Skill):
                         waypoints.append(after_mine["pos"])
                         visited_columns.add((landed[0], landed[2]))
                     if state.count("diamond") >= goal_qty:
-                        if not night_work and landed[1] <= 0 and monotonic() < deadline:
+                        if not (night_work or local_only) and landed[1] <= 0 and monotonic() < deadline:
                             yield from collect_bonus_ores(ex, state, protected=path)
                         return
                     break
                 else:
+                    if local_only:
+                        raise MiningToolUnavailable("残镐仅可直采近场暴露钻矿，继续探钻前请补镐")
                     if descent_stopped:
                         if not night_work and origin == path[-1] and origin[1] <= 0:
                             yield from collect_bonus_ores(ex, state, protected=path)

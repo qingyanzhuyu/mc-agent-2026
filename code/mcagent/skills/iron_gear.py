@@ -15,7 +15,7 @@ from ..runtime import EnvBlocked, Replan, State
 from .base import Param, Skill, rec
 from .camp_plan import armor_equip_slot_for, empty_slot_count, is_near_camp
 from .declutter import select_junk
-from .diamond import has_usable_iron_pickaxe
+from .diamond import has_sufficient_iron_pick_wear
 from .field import _slot_item
 from .items import AIR, PLACEABLE_BLOCKS, bare
 from .mine_return import ensure_crafting_table_ready, is_in_known_mine
@@ -83,7 +83,7 @@ def _affordable(item, state):
 
 
 def _has_gear(item, state) -> bool:
-    return has_usable_iron_pickaxe(state) if item == "iron_pickaxe" else state.count(item) > 0
+    return has_sufficient_iron_pick_wear(state) if item == "iron_pickaxe" else state.count(item) > 0
 
 
 def _can_craft(item, state, shelter):
@@ -283,7 +283,7 @@ class CraftIronGear(_ExactGear):
         if item == "iron_pickaxe" and not _has_gear(item, state):
             goal_qty += state.count(item)
             if goal_qty > 1:
-                card_hit("C-226", "库存铁镐无可用耐久，按净增一把补造")
+                card_hit("C-226", "库存铁镐耐久不足，按净增一把补造")
         crafted = yield from craft_recipe(ex, state, item, goal_qty=goal_qty, shelter_only=indoor, table_pos=ready_pos)
         if isinstance(crafted, dict) and int(crafted.get("gained", 0) or 0) > 0:
             slot = armor_equip_slot_for(item)

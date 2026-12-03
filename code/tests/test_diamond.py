@@ -6,7 +6,7 @@ from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 from mcagent.client import ApiError
-from mcagent.loop.goals import GOAL_MAP
+from mcagent.loop.goals import GOAL_MAP, check_item_expr
 from mcagent.loop.policy import RulePlanner
 from mcagent.planner.skill_choice import validate_choice
 from mcagent.runtime import EnvBlocked, Replan
@@ -198,10 +198,65 @@ class DiamondTests(unittest.TestCase):
     def test_mine_gate_accepts_iron_or_better_with_durability(self):
         for pick in (IRON, "diamond_pickaxe", "netherite_pickaxe"):
             with self.subTest(pick=pick):
-                _, state = DiamondWorld(items={pick: 1}, picks={pick: 1}).session()
+                _, state = DiamondWorld(items={pick: 1}, picks={pick: 16}).session()
                 self.assertEqual(MineDiamond.blocked(state), "")
                 _, state = DiamondWorld(items={pick: 1}, picks={pick: 0}).session()
                 self.assertIn("铁镐", MineDiamond.blocked(state))
+
+    def test_mine_gate_totals_pick_wear_without_counting_held_twice(self):
+        world = DiamondWorld(items={IRON: 1, "diamond_pickaxe": 1}, held=IRON,
+                             picks={IRON: 8, "diamond_pickaxe": 7})
+        world.st["pos"] = [0.5, 64.0, 0.5]
+        _, state = world.session()
+        self.assertFalse(MineDiamond().can_start(state))
+        world.picks["diamond_pickaxe"] = 8
+        state.set_inventory(world.inventory())
+        self.assertTrue(MineDiamond().can_start(state))
+
+        del world.picks["diamond_pickaxe"]  # Legacy inventory fixture without wear metadata.
+        state.set_inventory(world.inventory())
+        self.assertTrue(MineDiamond().can_start(state))
+
+    def test_worn_pick_allows_direct_deep_ore_but_not_blind_prospecting(self):
+        start = (0.5, -55.0, 0.5)
+        ore = (-2, -54, 0)
+        for wear in (1, 5):
+            with self.subTest(wear=wear):
+                world = ProspectWorld(start=start, blocks={
+                    (0, -56, 0): "deepslate", (0, -54, 0): "air", ore: "deepslate_diamond_ore",
+                }, exposures={})
+                world.picks[IRON] = wear
+                world.items["diamond"] = 3
+                world.exposed.append(ore)
+                ex, state = world.session()
+                skill = MineDiamond(count=4)
+                memo = memo_for(state)
+                memo.record_seen("diamond_ore", "deepslate_diamond_ore", ore, dimension="the_nether")
+                memo.record_seen("diamond_ore", "deepslate_diamond_ore", (20, -54, 0))
+                self.assertFalse(skill.can_start(state))
+                memo.record_seen("diamond_ore", "deepslate_diamond_ore", ore)
+                self.assertTrue(skill.can_start(state))
+                self.assertTrue(check_item_expr(state, "@diamond_pick_ready:4>=1"))
+                self.assertEqual(skill.material_plan(skill.args, state), ((IRON, 1, "borrow"),))
+                self.assertEqual([row["op"] for row in drive(skill, ex, state)], ["dig"])
+                self.assertEqual(state.count("diamond"), 4)
+                self.assertFalse(MineDiamond(count=5).can_start(state))
+
+    def test_worn_pick_stops_after_local_ore_without_starting_a_cut(self):
+        ore = (-2, -54, 0)
+        world = ProspectWorld(start=(0.5, -55.0, 0.5), blocks={
+            (0, -56, 0): "deepslate", (0, -54, 0): "air", ore: "deepslate_diamond_ore",
+        }, exposures={})
+        world.picks[IRON] = 5
+        world.exposed.append(ore)
+        ex, state = world.session()
+        memo_for(state).record_seen("diamond_ore", "deepslate_diamond_ore", ore)
+
+        with self.assertRaises(MiningToolUnavailable):
+            drive(MineDiamond(count=4), ex, state)
+
+        self.assertEqual(state.count("diamond"), 1)
+        self.assertEqual(ex.acts, ["dig"])
 
     def test_mine_gate_requires_landed_dry_status_even_with_partial_stock(self):
         for status in (
@@ -293,7 +348,7 @@ class DiamondTests(unittest.TestCase):
         self.assertFalse(MineDiamond(count=3).can_start(state))
         self.assertFalse(validate_choice(request, state)[0])
 
-        world.picks[IRON] = 1
+        world.picks[IRON] = 16
         state.set_inventory(world.inventory())
         self.assertTrue(validate_choice(request, state)[0])
         state.set_status({**state.snapshot(), "health": 8})
@@ -313,6 +368,7 @@ class DiamondTests(unittest.TestCase):
         self.assertFalse(skill.can_start(state))
         memo.set_camp(START, chest=CHEST, stored_items={"diamond": 2})
         self.assertTrue(skill.can_start(state))
+        self.assertTrue(check_item_expr(state, "@diamond_pick_ready:3>=1"))
 
         world.queue("window_view", _container("diamond", 2), _container("diamond", 0))
         world.queue("window_act", _take)
@@ -2035,6 +2091,39 @@ class DiamondGoalRecoveryTests(unittest.TestCase):
         self.assertEqual(state.count(IRON), 2)
         self.assert_dispatch(planner, state, "mine_diamond", count=4)
         world.assert_exhausted()
+
+    def test_surface_batch_replaces_worn_pick_before_descending(self):
+        for wear in (2, 9):
+            with self.subTest(wear=wear):
+                table = (1, 64, 0)
+                world = DiamondWorld(
+                    items={"diamond": 1, IRON: 1, "stick": 2, "oak_planks": 4,
+                           "raw_iron": 3, "coal": 1, "furnace": 1},
+                    picks={IRON: wear}, held=IRON, blocks={table: "crafting_table"}, exposed=(table,),
+                )
+                world.st["pos"] = [0.5, 64.0, 0.5]
+                ex, state = world.session()
+                mining = MineDiamond(count=4)
+                self.assertFalse(mining.can_start(state))
+                self.assertEqual(mining.material_plan(mining.args, state), ())
+                self.assertFalse(check_item_expr(state, "@diamond_pick_ready:4>=1"))
+                planner = RulePlanner(target_goal="shiny_gear")
+                planner.completed_advancements.update({
+                    "minecraft:story/mine_diamond", "minecraft:story/iron_tools", "minecraft:story/smelt_iron",
+                })
+                self.assert_dispatch(planner, state, "smelt_iron", count=6)
+
+                del world.items["raw_iron"]
+                world.items["iron_ingot"] = 3
+                state.set_inventory(world.inventory())
+                self.assertFalse(mining.can_start(state))
+                skill = self.assert_dispatch(planner, state, "craft_iron_gear", item=IRON)
+                world.queue("craft", self._craft_iron_pick)
+                self.assertEqual([row["op"] for row in drive(skill, ex, state)], ["craft"])
+                self.assertEqual(state.count(IRON), 2)
+                self.assertTrue(check_item_expr(state, "@diamond_pick_ready:4>=1"))
+                self.assert_dispatch(planner, state, "mine_diamond", count=4)
+                world.assert_exhausted()
 
     def test_post_diamond_goals_use_known_stock_instead_of_rebuilding_pick(self):
         for goal, count in (("prep_diamond_pickaxe", 3), ("shiny_gear", 4)):
