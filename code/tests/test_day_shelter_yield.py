@@ -8,6 +8,7 @@ from mcagent.loop.goals import GoalSpec
 from mcagent.loop.policy import CampaignPlanner
 from mcagent.runtime import EnvBlocked, Replan
 from mcagent.skills import REGISTRY, spawn_shelter
+from mcagent.skills.shelter_site import ShelterTerrainBlocked
 from mcagent.skills.spawn_shelter import BuildSpawnShelter
 from mcagent.skills.testing import GridWorld, drive
 
@@ -84,7 +85,7 @@ class DayShelterYieldTests(unittest.TestCase):
         planner = CampaignPlanner(registry=self.registry, ledger=(goal,), clock=lambda: self.now)
         first_end = self.fail_new_shelter(planner, elapsed=5.0, environment=True)
         self.set_status(pos=[32.5, 64.0, 0.5])  # Clear the first site's local environment block.
-        self.now = first_end + 175.0
+        self.now = first_end + 235.0  # Second failure ends exactly 240 seconds after the first.
         shelter = self.select(planner)
         self.assertIsInstance(shelter, BuildSpawnShelter)
         with patch.object(spawn_shelter, "_terrain_scan_paused", return_value=True):
@@ -105,6 +106,23 @@ class DayShelterYieldTests(unittest.TestCase):
         self.assertFalse(hold.active(self.state, ()))
         self.assertIsInstance(self.select(planner), BuildSpawnShelter)
 
+    def test_short_terrain_failures_180_5_seconds_apart_defer(self):
+        planner = self.planner()
+        with (
+            patch.object(spawn_shelter, "monotonic", side_effect=lambda: self.now),
+            patch.object(spawn_shelter, "select_shelter_site", side_effect=ShelterTerrainBlocked((0, 64, 0))),
+        ):
+            for attempt_at in (self.now, self.now + 180.5):
+                self.now = attempt_at
+                skill = self.select(planner)
+                self.assertIsInstance(skill, BuildSpawnShelter)
+                with self.assertRaises(ShelterTerrainBlocked) as caught:
+                    drive(skill, self.ex, self.state)
+                self.now += 0.1
+                planner.record_environment_block(skill, caught.exception, self.state, elapsed_s=0.1)
+
+        self.assertTrue(planner.rules._day_shelter.active(self.state, ()))
+
     def test_short_failures_across_states_or_outside_window_do_not_defer(self):
         for different_state in (False, True):
             with self.subTest(different_state=different_state):
@@ -113,7 +131,7 @@ class DayShelterYieldTests(unittest.TestCase):
                 if different_state:
                     self.ex, self.state = self.world.session()
                 else:
-                    self.now += 180.0
+                    self.now += 235.5  # The next 5-second attempt ends outside the 240-second window.
                 self.fail_new_shelter(planner, elapsed=5.0)
                 self.assertIsInstance(self.select(planner), BuildSpawnShelter)
 

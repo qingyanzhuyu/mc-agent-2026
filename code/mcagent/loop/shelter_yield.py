@@ -58,16 +58,19 @@ class DayShelterYield:
         expensive_failure = elapsed_s > 45.0 and built.started_new_tier1
         if not expensive_failure:
             last = self._last_failure
-            if last is None or last[0] is not state or now - last[1] > 180.0:
+            # Leave dispatch time after the shelter site's own 180-second cooldown.
+            if last is None or last[0] is not state or (gap := now - last[1]) > 240.0:
                 self._last_failure = state, now
                 return
+            if gap > 180.0:
+                card_hit("C-879", "接住超过 180 秒的白天建棚连败，让位 240 秒")
+            else:
+                card_hit("C-838", "180 秒内同一会话两次白天自动建棚失败，让位 240 秒")
         self._last_failure = None
         self._hold = _Hold(
             state, now + 240.0, frozenset(advancements),
             frozenset(g.id for g in goals if is_goal_achieved(g, state, advancements)),
         )
-        if not expensive_failure:
-            card_hit("C-838", "180 秒内同一会话两次白天自动建棚失败，让位 240 秒")
 
     def confirm_goal(self, goal: GoalSpec, skill_name: str, advancements: Collection[str]) -> None:
         hold = self._hold
