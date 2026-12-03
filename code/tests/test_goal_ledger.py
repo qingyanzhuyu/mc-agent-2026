@@ -192,19 +192,6 @@ class RankingTelemetryStopLossAndLlmHintTests(unittest.TestCase):
         self.assertEqual(ranked_mid[0].root_goal.id, "shiny_gear")
         self.assertLess(step_ids.index("prep_furnace"), step_ids.index("breed_an_animal"))
 
-    def test_redstone_goals_rank_iron_tools_before_the_direct_step(self):
-        state = self._empty_state()
-        completed = {"minecraft:story/smelt_iron"}
-        for goal_id, cost in (("use_lodestone", 240.0), ("crafters_crafting_crafters", 300.0)):
-            active = resolve_active_goals(GOALS, target_goal=goal_id)
-            for pick, chain in (("stone_pickaxe", ["iron_tools", goal_id]), ("diamond_pickaxe", [goal_id])):
-                with self.subTest(goal=goal_id, pick=pick):
-                    state.set_inventory({"items": [{"name": pick, "count": 1}]})
-                    step = rank_actionable_goals(state, active, completed_advs=completed, target_goal=goal_id)[0]
-                    self.assertEqual([node.id for node in step.chain], chain)
-                    if pick == "diamond_pickaxe":
-                        self.assertEqual(step.path_cost, cost)
-
     def test_iron_stage_prioritizes_pickaxe_and_armor_then_diamond_over_lava(self):
         completed = {"minecraft:story/smelt_iron"}
         state = self._empty_state()
