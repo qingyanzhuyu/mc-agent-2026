@@ -729,8 +729,7 @@ class StrategyOrchestrator:
         if fired_trigger is None and self._take_taming_opportunity(state, now):
             fired_trigger = "t2_inventory_opportunity"
 
-        if (proactive := p.rules.choose_proactive_survival(state)) is not None:
-            proactive = p.rules._gate_surface_dispatch(state, proactive)
+        if (proactive := p.rules._choose_proactive_dispatch(state)) is not None:
             p._last_selected_goal_id = p.rules._last_selected_goal_id
             return replace(
                 proactive, objective=self.current_objective,

@@ -22,6 +22,8 @@ FLOOR = {(0, 58, 0): "stone", (0, 64, 0): "stone"}
 
 
 class ExitWorld(RichGridWorld):
+    pick_left = 129
+
     def __init__(self, blocks, items=None, *, route=(), start=START):
         super().__init__(pos=start, blocks=blocks, items=items)
         self.st.update(dimension="overworld", is_day=True, on_ground=True)
@@ -42,7 +44,7 @@ class ExitWorld(RichGridWorld):
         inv = super().inventory(timeout)
         for entry in inv["items"]:
             if entry["name"] == "stone_pickaxe":
-                entry["durability"] = [129, 131]
+                entry["durability"] = [self.pick_left, 131]
         return inv
 
     def dig(self, pos, collect=True, *, stop_on=None):
@@ -82,6 +84,77 @@ class SurfaceReturnTest(unittest.TestCase):
                 self.assertEqual(world.moves[-len(route) + 1:], list(route[1:]))
                 self.assertEqual([args["item"] for op, args in world.calls if op == "craft"], crafts)
                 self.assertEqual(world.blocks[table], "crafting_table")
+
+    def test_last_two_rocks_rejoin_the_open_mine_with_one_pick_use(self):
+        start, landing, exit_pos = (0.5, 55, 0.5), (1.5, 56, 0.5), (2.5, 57, 0.5)
+        wall = ((1, 56, 0), (1, 57, 0))
+
+        class WornPickWorld(ExitWorld):
+            def dig(self, pos, collect=True, *, stop_on=None):
+                result = super().dig(pos, collect=collect, stop_on=stop_on)
+                if self.items.get("stone_pickaxe"):
+                    self.items.pop("stone_pickaxe")
+                    return dict(result, tool="stone_pickaxe")
+                return dict(result, tool="hand", warning="wrong tool; no drops")
+
+        world = WornPickWorld(
+            {(0, 54, 0): "stone", (0, 60, 0): "stone", (1, 55, 0): "stone",
+             (2, 56, 0): "stone", (1, 60, 0): "stone", **dict.fromkeys(wall, "stone")},
+            {"stone_pickaxe": 1, "iron_ingot": 3, "copper_ingot": 6, "stick": 4,
+             "cobblestone": 354, "spruce_planks": 1},
+            start=start, route=(start, landing, exit_pos),
+        )
+        world.pick_left = 1
+        ex, state = world.session()
+        mine_return.record_mine_trail(state, (exit_pos, landing, start), scope=state.world_scope())
+
+        records = drive(ReturnToSurface(), ex, state)
+
+        self.assertEqual([r["result"]["tool"] for r in records if r["op"] == "dig"], ["stone_pickaxe", "hand"])
+        self.assertEqual(world.cuts, list(wall))
+        self.assertEqual(world.moves[-2:], [landing, exit_pos])
+        self.assertEqual(records[-1]["op"], "surface_confirmed")
+
+    def test_last_flat_wall_reaches_a_real_worksite(self):
+        landing, exit_pos = (1.5, 59, 0.5), (2.5, 60, 0.5)
+        wall, table = ((1, 59, 0), (1, 60, 0)), (2, 60, 1)
+        world = ExitWorld(
+            {**FLOOR, **dict.fromkeys(wall, "stone"), (1, 58, 0): "stone",
+             (0, 61, 0): "bedrock", (1, 64, 0): "stone", (2, 59, 0): "stone",
+             (2, 64, 0): "stone", table: "crafting_table", (3, 60, 0): "stone", (3, 61, 0): "stone"},
+            {"cobblestone": 3, "stick": 2}, route=(START, landing, exit_pos, (3.5, 61, 0.5)),
+        )
+        ex, state = self.session(world)
+
+        records = drive(ReturnToSurface(), ex, state)
+
+        self.assertEqual(world.cuts, [*wall, (3, 61, 0)])
+        self.assertEqual(world.moves[-3:], [landing, exit_pos, (3.5, 61, 0.5)])
+        ops = [(r["op"], r.get("item")) for r in records]
+        self.assertIn(("craft", "stone_pickaxe"), ops)
+        self.assertEqual(records[-1]["op"], "surface_confirmed")
+        self.assertEqual(world.blocks[table], "crafting_table")
+
+    def test_retry_does_not_open_a_second_wall_after_spending_the_hand_budget(self):
+        landing, middle, next_landing, exit_pos = EAST, (2.5, 61, 0.5), (3.5, 62, 0.5), (4.5, 63, 0.5)
+        first_wall, second_wall = ((1, 60, 0), (1, 61, 0)), ((3, 62, 0), (3, 63, 0))
+        world = ExitWorld(
+            {**FLOOR, **dict.fromkeys((*first_wall, *second_wall), "stone"),
+             (1, 59, 0): "stone", (2, 60, 0): "stone", (3, 61, 0): "stone", (4, 62, 0): "stone",
+             (1, 65, 0): "stone", (2, 65, 0): "stone"},
+            route=(START, landing, middle, next_landing, exit_pos),
+        )
+        ex, state = self.session(world, (exit_pos, next_landing, middle, landing, START))
+        rules = RulePlanner(ledger=(), min_verified="live")
+        with self.assertRaises(EnvBlocked):
+            drive(rules.choose(state).skill, ex, state)
+        self.assertEqual(tuple(state.pos), middle)
+        self.clock.return_value += 45
+        surface_return.observe_surface_return(ex, state)
+        with self.assertRaises(EnvBlocked):
+            drive(rules.choose(state).skill, ex, state)
+        self.assertEqual(world.cuts, list(first_wall))
+        self.assertEqual([world.blocks[p] for p in second_wall], ["stone", "stone"])
 
     def test_no_pick_cuts_soft_step_after_hold_but_never_hard_block(self):
         world = ExitWorld({**FLOOR, (1, 59, 0): "stone", (1, 60, 0): "stone"})
@@ -384,6 +457,40 @@ class SurfaceReturnTest(unittest.TestCase):
         self.assertEqual(world.moves.count(EAST), 2)
         self.assertEqual(dispatched, [(45.0, EAST)])
         self.assertEqual(loop.failure_escalations, [])
+
+    def test_two_unresuppliable_holds_release_local_dispatch_until_evidence_changes(self):
+        rocks = {(x, y, z): "stone" for x in range(-2, 3) for y in range(57, 64) for z in range(-2, 3)}
+        del rocks[0, 59, 0], rocks[0, 60, 0]
+        world = ExitWorld(rocks, {"stone_pickaxe": 1, "stick": 4, "cobblestone": 354, "spruce_planks": 1})
+        world.pick_left = 1
+        ex, state = self.session(world)
+        rules = RulePlanner(ledger=(), min_verified="live")
+        with self.assertRaises(EnvBlocked):
+            drive(rules.make_relocate_skill(state), ex, state)
+        self.assertTrue(surface_return.return_pending(state))
+        self.clock.return_value += 45
+        surface_return.observe_surface_return(ex, state)
+        with self.assertRaises(EnvBlocked):
+            drive(rules.choose(state).skill, ex, state)
+        idle = rules.choose(state)
+        self.assertTrue(idle.env_stalled)
+        self.assertFalse(idle.mine_recovery)
+
+        local = type("LocalTask", (base.Skill,), {"name": "drop_junk", "goal": "local"})()
+        with (patch.object(rules, "choose_proactive_survival", return_value=PlanDecision(GatherWood(), "rule", "wood")),
+              patch.object(rules, "expand_objective_skill", return_value=(local, "local"))):
+            for _ in range(3):
+                self.clock.return_value += 120
+                surface_return.observe_surface_return(ex, state)
+                self.assertIs(rules.choose_for_objective(state).skill, local)
+                self.assertIsNone(rules.make_relocate_skill(state))
+        self.assertFalse(surface_return.return_pending(state))
+        self.assertTrue(surface_return.is_underground(state))
+        self.assertFalse(world.cuts)
+        world.items["crafting_table"] = 1
+        self.clock.return_value += 15
+        surface_return.observe_surface_return(ex, state)
+        self.assertIsInstance(rules.choose(state).skill, ReturnToSurface)
 
     def test_resume_cannot_pathfind_down_to_old_anchor(self):
         resumed, exit_pos, old_anchor = (0.5, 65, 0.5), (1.5, 66, 0.5), (-3.5, 65.75, 0.5)

@@ -425,4 +425,8 @@ def craft_trip_gear(ex, state, item, *, reserve, protected=()):
         ))):
             raise Replan(f"未确认 {item} 装备及返程耐久")
         card_hit("C-237", f"井下确认新 {item} 入包并装备对应物品")
+    if site is not None:
+        from .surface_return import pack_mine_table
+
+        yield from pack_mine_table(ex, state, table)
     return True

@@ -64,6 +64,7 @@ from ..skills.shelter_work import (
 from ..skills.sightline import STATION_EYE_REACH, block_cell, eye_to_block_dist
 from ..skills.surface_return import (
     ReturnToSurface, can_make_local_pick, has_usable_pick, is_underground, remember_underground, return_pending,
+    return_deferred,
 )
 from ..skills.survival_camp import has_existing_bed
 from ..skills.survey import SurveyIsland
@@ -1546,6 +1547,8 @@ class RulePlanner:
         return self._try_make("emergency_escape", args, state, ignore_cooldown=ignore_cooldown)
 
     def _choose_surface_return(self, state: State, reason: str) -> PlanDecision:
+        if return_deferred(state):
+            return PlanDecision(None, "idle", f"当前矿道无可用退路：{reason}", env_stalled=True)
         self._last_selected_goal_id = self._wood_stock_pending = None
         if skill := self._try_make(ReturnToSurface.name, {}, state):
             card_hit("C-105", reason)
@@ -1554,7 +1557,7 @@ class RulePlanner:
                             objective_deferred=True, idle_wake_on=MINE_RETURN_WAKE)
 
     def _required_surface_return(self, state: State, *, allow_pickaxe_prep: bool = True) -> Optional[PlanDecision]:
-        if is_underground(state):
+        if is_underground(state) and not return_deferred(state):
             if return_pending(state):
                 return self._choose_surface_return(state, "继续已开始的返表任务")
             if not has_usable_pick(state) and not can_make_local_pick(state):
@@ -1567,12 +1570,17 @@ class RulePlanner:
                 return self._choose_surface_return(state, "无可用镐且无法原地补镐")
         return None
 
+    @staticmethod
+    def _requires_surface_skill(name: str, state: State) -> bool:
+        return name in _SURFACE_SKILLS and (
+            name != NightShelter.name or not shelter_at_stance(state, state.st)
+        )
+
     def _gate_surface_dispatch(self, state: State, choice: PlanDecision) -> PlanDecision:
         skill = choice.skill
         if skill is None or choice.mine_recovery:
             return choice
-        if (skill.name in _SURFACE_SKILLS and is_underground(state)
-                and not (skill.name == NightShelter.name and shelter_at_stance(state, state.st))):
+        if self._requires_surface_skill(skill.name, state) and is_underground(state):
             gated = self._choose_surface_return(state, f"{skill.name} 需要地表站位")
         elif choice.source == "llm":
             # 模型结果可以跨拍；采纳具体技能前重新核实是否已进入返表处境。
@@ -1582,7 +1590,8 @@ class RulePlanner:
         if gated is None:
             return choice
         return replace(
-            choice, skill=gated.skill, source=gated.source, reason=gated.reason, objective_deferred=True,
+            choice, skill=gated.skill, source=gated.source, reason=gated.reason,
+            objective_deferred=gated.objective_deferred, env_stalled=gated.env_stalled,
             routine_fallback=False, environment_recovery=False, idle_wake_on=gated.idle_wake_on,
         )
 
@@ -1810,6 +1819,8 @@ class RulePlanner:
     def _try_make(
         self, name: str, args: Optional[dict], state: State, *, ignore_cooldown: bool = False,
     ) -> Optional[Skill]:
+        if self._requires_surface_skill(name, state) and return_deferred(state):
+            return None
         cls = self.registry.get(name)
         if cls is None or not skill_choice.meets_verification(cls, self.min_verified) or cls.blocked(state):
             return None
@@ -1844,6 +1855,8 @@ class RulePlanner:
                         ignore_environment: bool = False,
                         pickaxe_prep: bool = False) -> tuple[Optional[Skill], str, Optional[float]]:
         """检查单个技能，只有失败冷却是唯一阻塞时才返回剩余秒数。"""
+        if self._requires_surface_skill(name, state) and return_deferred(state):
+            return None, "当前矿道返表暂缓，此技能需要地表", None
         cls = self.registry.get(name)
         if cls is None:
             return None, f"技能 {name!r} 未在 REGISTRY 注册", None
@@ -2709,12 +2722,16 @@ class RulePlanner:
             and eye_to_block_dist(st, village) > VILLAGE_HANDOFF
         )
 
+    def _choose_proactive_dispatch(self, state: State) -> Optional[PlanDecision]:
+        if (choice := self.choose_proactive_survival(state)) is None:
+            return None
+        gated = self._gate_surface_dispatch(state, choice)
+        # A deferred exit must not let a proactive surface proposal mask local objectives.
+        return None if gated is not choice and gated.env_stalled else gated
+
     def choose_survival_or_safe_mode(self, state: State) -> Optional[PlanDecision]:
-        choice = self.choose_urgent_survival_or_safe_mode(state) or self._required_surface_return(state)
-        if choice is not None:
-            return choice
-        choice = self.choose_proactive_survival(state)
-        return self._gate_surface_dispatch(state, choice) if choice is not None else None
+        return (self.choose_urgent_survival_or_safe_mode(state) or self._required_surface_return(state)
+                or self._choose_proactive_dispatch(state))
 
     def choose_for_objective(self, state: State) -> PlanDecision:
         """战术层入口：先处理生存补给与 `safe_mode`，再针对 `target_goal` 展开下一技能。"""
@@ -3428,7 +3445,7 @@ class RulePlanner:
                 scout_reason=f"{explore_reason}，外迁探索",
             )
             if fb_skill is None and is_underground(state):
-                return PlanDecision(None, "idle", fb_reason, objective_deferred=True, idle_wake_on=MINE_RETURN_WAKE)
+                return self._choose_surface_return(state, "地下不能用地表探索兜底")
             if (
                 decision := self._campaign_explore_decision(state, fb_skill, fb_reason, env_target)
             ) is not None:
@@ -3493,7 +3510,7 @@ class RulePlanner:
             scout_reason="基础石器齐备，持续扫描岛屿结构与矿脉",
         )
         if fb_skill is None and is_underground(state):
-            return PlanDecision(None, "idle", fb_reason, objective_deferred=True, idle_wake_on=MINE_RETURN_WAKE)
+            return self._choose_surface_return(state, "地下不能用地表探索兜底")
         if (
             decision := self._campaign_explore_decision(state, fb_skill, fb_reason, env_target)
         ) is not None:

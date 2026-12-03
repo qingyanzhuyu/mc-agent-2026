@@ -67,6 +67,7 @@ from ..skills.sightline import (
     block_cell, block_center, can_reach_block, eye_pos, eye_to_block_dist, voxel_line_cells,
 )
 from ..skills.survival import _on_ground
+from ..skills.surface_return import pack_mine_table
 from ..skills.voxel_cache import client_get_blocks_batch, get_cached_blocks
 from ..skills.workstations import reclaim_field_station
 from ..skills.world_memo import WorldResourceMemo, memo_for, reset_all_world_memos, structure_tags_for
@@ -3678,15 +3679,19 @@ class CraftGear(Skill):
 
         def craft_at_table(table: list, *, newly_placed: bool) -> Iterator[dict]:
             yield from craft_table_recipe(target, table, avoid_on_timeout=not newly_placed, verify_landing=True)
-            if local_pick is not None and best_pickaxe(state) is not None:
+            pick_ready = local_pick is not None and best_pickaxe(state) is not None
+            if not pick_ready:
+                yield from maybe_craft_axe(table, avoid_on_timeout=not newly_placed)
+            if newly_placed and not night_starter:
+                reclaimed = yield from pack_mine_table(ex, state, table)
+                if not reclaimed and not pick_ready:
+                    reclaimed = yield from reclaim_field_station(
+                        ex, state, "crafting_table", table, dimension=dim, newly_placed=True,
+                    )
+                if reclaimed:
+                    _forget_known_table(table)
+            if pick_ready:
                 card_hit("C-221", "矿道就地补镐已确认入包，交还目标规划")
-                return
-            yield from maybe_craft_axe(table, avoid_on_timeout=not newly_placed)
-            # 合成未确认会 Replan；成功后由统一门禁决定是否回收，否则保留台账。
-            if not night_starter and newly_placed and (yield from reclaim_field_station(
-                ex, state, "crafting_table", table, dimension=dim, newly_placed=True,
-            )):
-                _forget_known_table(table)
 
         unconfirmed_tables: set[tuple[int, int, int]] = set()
 

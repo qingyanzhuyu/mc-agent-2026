@@ -32,6 +32,11 @@ _FLOORS = SOLID_SUPPORT | _SOFT | frozenset(PLACEABLE_BLOCKS) | {"bedrock", "obs
 PICK_RESERVE = 6
 _MIN_ASCENT_RUN = 3
 _MAX_ASCENT_RUN = 4
+LAST_LINK_ROCK = mine_return._TABLE_RECESS_ROCK | {
+    "cobblestone", "deepslate", "cobbled_deepslate", "calcite", "dripstone_block", "smooth_basalt",
+    "sandstone", "red_sandstone", "terracotta", "mossy_cobblestone", "stone_bricks",
+}
+LAST_LINK_MAX_ROCK = 2
 
 
 def read(ex, cells, *, snapshot=None):
@@ -76,6 +81,10 @@ def floor(block):
 
 def clear(block):
     return dry(block) and is_clear_space(block)
+
+
+def _stable_roof(block):
+    return clear(block) or floor(block)
 
 
 def above(cell, dy):
@@ -207,9 +216,11 @@ class StepSearch:
         del self.failed[edge]
         return True
 
-    def _open_paths(self, start, *, max_hops, min_y, new_descents=False):
+    def _open_paths(self, start, *, max_hops, min_y, new_descents=False, avoid=None):
         pending = deque([(start, ())])
         seen = {start}
+        if avoid is not None:
+            seen.add(avoid)
         while pending:
             cell, path = pending.popleft()
             if path:
@@ -335,8 +346,29 @@ class StepSearch:
                 candidates.append(step)
         return sorted(candidates, key=lambda s: (len(s.hard), len(s.cuts) + bool(s.pad), s.dest not in self.known))
 
+    def last_links(self, origin, stairs):
+        """One supported tread or a flat doorway, never a newly placed pad."""
+        x, y, z = origin
+        for dx, dz in CARDINALS:
+            dest = x + dx, y, z + dz
+            base, feet, head = stance_cells(dest)
+            blocks = self.read((base, feet, head))
+            if not floor(blocks[base]):
+                continue
+            cuts = tuple(p for p in (feet, head) if not clear(blocks[p]))
+            hard = tuple(name(blocks[p]) for p in cuts if name(blocks[p]) not in _SOFT)
+            step = Step(dest, cuts, hard=hard)
+            if (hard and all(n in LAST_LINK_ROCK for n in hard) and self.allows(origin, step)
+                    and all(_can_cut(p, blocks[p]) and all(dry(self.read(faces(p))[c]) for c in faces(p))
+                            for p in cuts)):
+                yield step
+        for step in stairs:
+            if (step.pad is None and 0 < len(step.hard) <= LAST_LINK_MAX_ROCK
+                    and all(n in LAST_LINK_ROCK for n in step.hard)):
+                yield step
 
-def action(op, call, pos, *, reason="mine_surface_tread"):
+
+def action(op, call, pos, *, reason="mine_surface_tread", allow_no_drops=False):
     try:
         result = call()
     except (ApiError, Replan) as err:
@@ -346,7 +378,8 @@ def action(op, call, pos, *, reason="mine_surface_tread"):
         yield rec(op, pos=list(pos), error_code=code, reason=reason)
         return False
     yield rec(op, result, pos=list(pos), reason=reason)
-    return not (op == "dig" and result.get("warning") and bare(result.get("dug")) not in _SOFT)
+    return not (op == "dig" and result.get("warning") and bare(result.get("dug")) not in _SOFT
+                and not (allow_no_drops and bare(result.get("dug")) in LAST_LINK_ROCK))
 
 
 def _inward_recenter(ex, pos, origin, dest):
@@ -397,7 +430,7 @@ def _clear_takeoff_roof(guard, st, origin, reserve):
     return dug and clear(read(ex, (roof,))[roof])
 
 
-def _move_step(guard, origin, dest, reserve):
+def _move_step(guard, origin, dest, reserve, *, clear_roof=True):
     ex, state = guard.ex, guard.state
     ascent = dest[1] > origin[1]
     direction = dest[0] - origin[0], dest[2] - origin[2]
@@ -450,7 +483,7 @@ def _move_step(guard, origin, dest, reserve):
                     st, actual = guard.landing()
                     if actual != origin:
                         return actual
-            if (yield from _clear_takeoff_roof(guard, st, origin, reserve)):
+            if clear_roof and (yield from _clear_takeoff_roof(guard, st, origin, reserve)):
                 if _open_transition(origin, dest, read(ex, checks)):
                     yield from pulse()
                 st, actual = guard.landing()
@@ -481,10 +514,12 @@ def execute_run(guard, origin, run):
     return guard.landing()
 
 
-def execute_step(guard, origin, step, reserved, *, reserve=PICK_RESERVE):
+def execute_step(guard, origin, step, reserved, *, reserve=PICK_RESERVE, last_link=False):
     ex, state = guard.ex, guard.state
     dest = step.dest
-    if step.hard:
+    if last_link:
+        rock_left = LAST_LINK_MAX_ROCK
+    elif step.hard:
         allowed = capable_picks(pick_stock(state), step.hard, reserve=reserve)
         if not allowed:
             return origin, "整阶所需硬块超出余镐预算"
@@ -493,19 +528,43 @@ def execute_step(guard, origin, step, reserved, *, reserve=PICK_RESERVE):
         st, current = guard.landing()
         if current != origin:
             return current, "凿阶前脚格变化"
-        blocks = read(ex, sorted({face for cut in step.cuts[index:] for face in faces(cut)}))
+        support = (above(dest, -1),) if last_link else ()
+        blocks = read(ex, sorted({*support, *(face for cut in step.cuts[index:] for face in faces(cut))}))
+        if support and (not floor(blocks[support[0]]) or any(
+                not _stable_roof(blocks[above(cut, 1)]) for cut in step.cuts[index:])):
+            return origin, "紧急回连落脚或顶板不稳定"
         if clear(blocks[p]):
             continue
         n = name(blocks[p])
         if not _safe_cut(ex, st, p, blocks):
             return origin, "凿阶净空不安全"
         if n not in _SOFT:
-            hard = tuple(name(blocks[c]) for c in step.cuts[index:] if not clear(blocks[c]) and name(blocks[c]) not in _SOFT)
-            if not capable_picks(pick_stock(state), hard, reserve=reserve) or not harvestable(ex, p, blocks[p]):
+            hard = tuple(name(blocks[c]) for c in step.cuts[index:]
+                         if not clear(blocks[c]) and name(blocks[c]) not in _SOFT)
+            if last_link:
+                if len(hard) > rock_left or any(kind not in LAST_LINK_ROCK for kind in hard):
+                    return origin, "紧急回连的硬岩已超出核验预算"
+                if allowed := capable_picks(pick_stock(state), (n,), reserve=0):
+                    yield from guard.flow(prepare_mining_pick(ex, state, allowed=allowed))
+                    st, current = guard.landing()
+                    blocks = read(ex, (*faces(p), *support))
+                    if (current != origin or name(blocks[p]) != n or not floor(blocks[support[0]])
+                            or not _stable_roof(blocks[above(p, 1)]) or not _safe_cut(ex, st, p, blocks)):
+                        return current, "紧急回连的站位或岩壁已变化"
+                rock_left -= 1
+            elif not capable_picks(pick_stock(state), hard, reserve=reserve) or not harvestable(ex, p, blocks[p]):
                 return origin, "采掘条件变化或剩余硬块超出余镐预算"
-        if dest[1] > origin[1] and p == above(origin, 3):
-            card_hit("C-453", "起跳前预清已核验干燥且余镐足够的顶板")
-        dug = yield from guard.flow(action("dig", lambda: ex.dig(list(p), collect=False, stop_on=STOP_ON), p))
+        if last_link:
+            if n not in _SOFT:
+                card_hit("C-474", "仅破开通往已核验矿道或工位的最后一阶硬岩")
+            dug = yield from guard.flow(action("dig", lambda: ex.dig(
+                list(p), collect=False, stop_on=STOP_ON, retries=0), p, reason="mine_exit_last_link",
+                allow_no_drops=True))
+            dug = dug and clear(read(ex, (p,))[p])
+        else:
+            if dest[1] > origin[1] and p == above(origin, 3):
+                card_hit("C-453", "起跳前预清已核验干燥且余镐足够的顶板")
+            dug = yield from guard.flow(action("dig", lambda: ex.dig(list(p), collect=False, stop_on=STOP_ON), p))
         state.refresh_inventory(ex.client)
         if not dug:
             return guard.landing()[1], "凿阶未确认"
@@ -525,7 +584,7 @@ def execute_step(guard, origin, step, reserved, *, reserve=PICK_RESERVE):
             return guard.landing()[1], "垫脚未确认"
         if (current := guard.landing()[1]) != origin:
             return current, "垫脚后脚格变化"
-    actual = yield from _move_step(guard, origin, dest, reserve)
+    actual = yield from _move_step(guard, origin, dest, reserve, clear_roof=not last_link)
     if actual is None:
         return origin, "短阶承重或净空变化"
     return actual, None if actual == dest else "短阶未登上"

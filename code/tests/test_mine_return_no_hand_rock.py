@@ -144,9 +144,13 @@ class MineExitRecoveryTests(unittest.TestCase):
                     self.assertEqual(world.items["crafting_table"], 1)
                 else:
                     self.assertIsNone(reason)
-                    self.assertEqual(world.blocks.get(target), "crafting_table")
+                    self.assertNotIn(target, world.blocks)
+                    self.assertEqual(state.count("crafting_table"), 1)
                     self.assertEqual(world.items["stone_pickaxe"], 1)
-                self.assertEqual(world.dug_with, [("dirt", None)] if material == "dirt" else [])
+                expected_cuts = [("dirt", None)] if material == "dirt" else []
+                if target is not None:
+                    expected_cuts.append(("crafting_table", None))
+                self.assertEqual(world.dug_with, expected_cuts)
 
     def test_last_durability_is_not_spent_before_local_replacement(self):
         world = _ReturnWorld({**_step_blocks("stone"), (-1, 59, 0): "crafting_table"},
@@ -272,6 +276,22 @@ class CraftGearMineReturnTests(unittest.TestCase):
                 self.assertEqual(world.dug_with, [("dirt", None)] * 3)
                 self.assertEqual([args["item"] for act, args in world.calls if act == "craft"], [target])
 
+    def test_packs_own_mine_table_only_if_four_matching_planks_are_missing(self):
+        for planks, packed in (({"spruce_planks": 1, "oak_planks": 3}, True), ({"oak_planks": 4}, False)):
+            with self.subTest(planks=planks):
+                blocks = {**_step_blocks("stone"), (0, 58, 1): "stone"}
+                world = _ReturnWorld(blocks, {"crafting_table": 1, "stick": 2, "cobblestone": 3, **planks})
+                ex, state = world.session()
+                memo_for(state).set_mine_shaft([8, 90, 0], lowest_y=59, lowest_pos=state.pos)
+
+                records = drive(CraftGear(item="stone_sword"), ex, state)
+
+                table = next(tuple(record["pos"]) for record in records
+                             if record["op"] == "place" and record["item"] == "crafting_table")
+                self.assertEqual(state.count("stone_sword"), 1)
+                self.assertEqual(state.count("crafting_table"), int(packed))
+                self.assertEqual(world.blocks.get(table), None if packed else "crafting_table")
+
 
 class PickaxePrepTests(unittest.TestCase):
     def setUp(self):
@@ -301,7 +321,8 @@ class PickaxePrepTests(unittest.TestCase):
 
                     self.assertEqual(prep.verify_done(state, {}), "")
                     self.assertEqual(state.count("stone_pickaxe"), 1)
-                    self.assertEqual(ex.acts, ["place", "craft"] if placed else ["craft"])
+                    self.assertEqual(ex.acts, ["place", "craft", "dig"] if placed else ["craft"])
+                    self.assertEqual(state.count("crafting_table"), int(placed))
                     self.assertEqual([req["item"] for op, req in world.calls if op == "craft"], ["stone_pickaxe"])
                     self.assertEqual(state.pos, [0.5, 59.0, 0.5])
                     self.assertEqual(choose(planner, state).skill.name, "smelt_iron")
@@ -414,7 +435,8 @@ class MineReturnNoHandRockTests(unittest.TestCase):
                 world = _ReturnWorld(_step_blocks("stone"), items)
                 ex, state = world.session()
                 self.assertTrue(_run(mine_return.return_to_surface_from_mine(ex, state), ex, state))
-                self.assertEqual(world.dug_with, [("stone", pick)] * 3)
+                self.assertEqual(world.dug_with, [("crafting_table", None), *([("stone", pick)] * 3)])
+                self.assertEqual(state.count("crafting_table"), 1)
                 self.assertEqual(state.pos, [1.5, 60.0, 0.5])
 
     def test_reuses_a_reachable_table_when_only_sticks_and_cobblestone_remain(self):
@@ -437,7 +459,8 @@ class MineReturnNoHandRockTests(unittest.TestCase):
         ex, state = world.session()
         with patch("mcagent.skills.recipes.time.sleep"):
             self.assertTrue(_run(mine_return.return_to_surface_from_mine(ex, state), ex, state))
-        self.assertEqual(world.dug_with, [("stone", "stone_pickaxe")] * 3)
+        self.assertEqual(world.dug_with, [("crafting_table", None), *([("stone", "stone_pickaxe")] * 3)])
+        self.assertEqual(state.count("crafting_table"), 1)
         self.assertEqual(ex.acts.count("craft"), 2)
         self.assertEqual(state.count("stone_pickaxe"), 1)
 
@@ -456,6 +479,23 @@ class MineReturnNoHandRockTests(unittest.TestCase):
         self.assertFalse(world.hand_rock)
         self.assertEqual(ex.acts, [])
         self.assertEqual(state.pos, [0.5, 59.0, 0.5])
+        self.assertEqual(world.blocks, blocks)
+
+    def test_dispatch_return_does_not_hand_cut_three_rock_riser_even_to_recorded_exit(self):
+        landing = (1.5, 60, 0.5)
+        blocks = _step_blocks("stone")
+        del blocks[-1, 58, 0]
+        world = _ReturnWorld(blocks, {})
+        world.blocked_destinations.add(landing)
+        ex, state = world.session()
+        mine_return.record_mine_trail(state, (landing, tuple(state.pos)), scope=state.world_scope())
+        surface_return.remember_underground(state)
+
+        with self.assertRaises(EnvBlocked):
+            drive(surface_return.ReturnToSurface(), ex, state)
+
+        self.assertFalse(world.hand_rock)
+        self.assertNotIn("dig", ex.acts)
         self.assertEqual(world.blocks, blocks)
 
     def test_failed_open_step_does_not_fall_back_to_hand_cutting_rock(self):

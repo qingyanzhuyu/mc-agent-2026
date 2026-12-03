@@ -966,11 +966,12 @@ def _recover_climb_pick(
     if pick is None:
         return _PickFailure(reason)
     before = state.count(pick)
+    placed = []
     try:
         if reason := craft_window_backoff_reason(state, pick):
             return _PickFailure(reason, transient=True)
         table, reason = yield from _local_crafting_table(
-            ex, state, can_supply=can_supply, budget=budget, allow_walk=allow_walk,
+            ex, state, can_supply=can_supply, budget=budget, allow_walk=allow_walk, on_placed=placed.append,
         )
         if table is None:
             return _PickFailure(reason)
@@ -990,6 +991,10 @@ def _recover_climb_pick(
         )):
             raise
         return _PickFailure(str(err), transient)
+    if placed:
+        from .surface_return import pack_mine_table
+
+        yield from pack_mine_table(ex, state, placed[0])
     _PICK_WAITS.pop(state, None)
     return None
 

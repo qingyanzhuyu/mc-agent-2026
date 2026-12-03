@@ -194,9 +194,11 @@ class CraftGearWorksiteTests(unittest.TestCase):
                 original = world.blocks.copy()
                 with patch.object(world, "dig", wraps=world.dig) as dig:
                     drive(make("craft_gear", {"item": "furnace"}), ex, state)
-                dig.assert_called_once_with([-1, 28, 0], collect=False, stop_on=("hurt", "death"))
-                self.assertEqual(ex.acts, ["craft", "craft", *(["equip"] if pick else []), "dig", "place", "craft"])
-                self.assertEqual(world.blocks, {**original, (-1, 28, 0): "crafting_table"})
+                self.assertEqual([call.args[0] for call in dig.call_args_list], [[-1, 28, 0], [-1, 28, 0]])
+                self.assertEqual([call.kwargs["collect"] for call in dig.call_args_list], [False, True])
+                del original[-1, 28, 0]
+                self.assertEqual(world.blocks, original)
+                self.assertEqual(state.count("crafting_table"), 1)
                 self.assertEqual(state.count("furnace"), 1)
 
     def test_unsafe_wall_or_insufficient_pick_never_plugs_the_only_exit(self):
