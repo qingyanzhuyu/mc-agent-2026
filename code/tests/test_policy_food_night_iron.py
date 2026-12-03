@@ -4,7 +4,7 @@ import unittest
 from unittest.mock import patch
 
 from mcagent.loop.engine import LoopConfig, MainLoop
-from mcagent.loop.goals import FIRST_IRON_GOALS, GOALS, GOAL_STAGES
+from mcagent.loop.goals import FIRST_IRON_GOALS, GOALS, GOAL_MAP, GOAL_STAGES
 from mcagent.loop.policy import CampaignPlanner, PlanDecision, RulePlanner
 from mcagent.planner.objective import Objective
 from mcagent.planner.skill_choice import validate_choice
@@ -771,6 +771,68 @@ class FoodAndNightIronTests(unittest.TestCase):
                     self.assertEqual(choice.goal_work_for, "lava_bucket")
                 else:
                     self.assert_dispatch(choice, "craft_iron_gear", item="bucket")
+
+    def night_surface_goal_state(self, **status):
+        world = GridWorld(pos=(0.5, 70.0, 0.5), items={
+            "iron_pickaxe": 1, "iron_sword": 1, "shield": 1, "cobblestone": 64, "oak_log": 4, "wheat": 2,
+        })
+        world.st.update(dimension="overworld", is_day=False, time_of_day=16000, armor_points=15,
+                        offhand={"name": "shield", "count": 1, "slot": 45})
+        world.st.update(status)
+        _, state = world.session()
+        state.set_inventory({**world.inventory(), "armor": {
+            "head": {"name": "iron_helmet", "count": 1, "slot": 5},
+            "torso": {"name": "iron_chestplate", "count": 1, "slot": 6},
+            "legs": {"name": "iron_leggings", "count": 1, "slot": 7},
+            "feet": {"name": "iron_boots", "count": 1, "slot": 8},
+        }})
+        memo = memo_for(state)
+        memo.set_mine_shaft((-5, 75, 0), lowest_y=70, lowest_pos=(0, 70, 0))
+        memo.set_camp((-5, 75, 0), shelter_tier=1)
+        memo.record_objective_entities(state.world_scope(), [
+            {"id": i, "name": "cow", "type": "animal", "pos": [i, 75, 1], "health": 10} for i in (1, 2)
+        ])
+        return state
+
+    def test_surface_dispatch_waits_only_in_a_safe_night_mine(self):
+        rules = RulePlanner()
+        breed = make("breed_animal", {})
+        choice = PlanDecision(breed, "rule", "breed_an_animal")
+        wait = rules._gate_surface_dispatch(self.night_surface_goal_state(), choice)
+        self.assertIsNone(wait.skill, wait.reason)
+        self.assertEqual((wait.source, wait.idle_wake_on, wait.objective_deferred), ("idle", "day", True))
+        for status in ({"is_day": True, "time_of_day": 1000}, {"nearest_hostile": {"name": "zombie", "dist": 11.0}}):
+            with self.subTest(status=status):
+                self.assert_dispatch(rules._gate_surface_dispatch(self.night_surface_goal_state(**status), choice),
+                                     "return_to_surface")
+        critical = rules._gate_surface_dispatch(
+            self.night_surface_goal_state(health=10, food=10),
+            PlanDecision(make("scout_island", {"radius": 32}), "rule", "surface scout"),
+        )
+        self.assert_dispatch(critical, "return_to_surface")
+        self.assertTrue(critical.brake_safety_return)
+
+    def test_strategic_surface_goal_waits_without_spending_budget_but_focus_returns(self):
+        goal = "breed_an_animal"
+        ledger = (GOAL_MAP["prep_wood"], GOAL_MAP[goal])
+        state = self.night_surface_goal_state()
+        for options in ({}, {"target_goal": goal}, {"mode": "focus", "focus_skill": "breed_animal"}):
+            with self.subTest(options=options):
+                planner = CampaignPlanner(ledger=ledger, clock=lambda: self.now, **options)
+                objective = Objective(goal, 20, started_at=self.now)
+                planner.set_objective(objective, now=self.now)
+                if options:
+                    self.assert_dispatch(planner.select(state, []), "return_to_surface")
+                    continue
+                for _ in range(4):
+                    self.now += 7
+                    wait = planner.select(state, [])
+                    self.assertIsNone(wait.skill, wait.reason)
+                    self.assertEqual((wait.source, wait.idle_wake_on, wait.objective_deferred), ("idle", "day", True))
+                    self.assertIn("breed_animal", wait.reason)
+                    self.assertIs(wait.objective, objective)
+                self.assertIs(planner.current_objective, objective)
+                self.assertEqual(planner._strategy.current_objective_elapsed(self.now), 0)
 
     def test_night_stone_fallback_uses_remaining_stock_after_ore_cooldown(self):
         for pick in ("stone_pickaxe", "iron_pickaxe"):

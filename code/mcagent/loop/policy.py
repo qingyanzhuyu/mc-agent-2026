@@ -1212,6 +1212,7 @@ class RulePlanner:
         default_stages = OFFICIAL_CAMPAIGN_STAGES if min_verified == "live" else DEFAULT_CAMPAIGN_STAGES
         self.include_stages: tuple[str, ...] = tuple(default_stages if include_stages is None else include_stages)
         self.target_goal: Optional[str] = target_goal
+        self._autonomous_target = False
         self._campaign_copper_targets: Callable[[], tuple[str, ...]] | None = None
         self._gate_campaign_tiers = gate_campaign_tiers
         self._gate_first_iron = gate_first_iron and all(
@@ -1853,7 +1854,18 @@ class RulePlanner:
             return replace(gated, objective=choice.objective, objective_source=choice.objective_source,
                            objective_trigger=choice.objective_trigger)
         if self._requires_surface_skill(skill.name, state) and is_underground(state):
-            gated = self._choose_surface_return(state, f"{skill.name} 需要地表站位")
+            st = state.st
+            if ((not self.target_goal or self._autonomous_target) and not return_pending(state)
+                    and not choice.safety_escape and is_night_shelter_window(st)
+                    and best_pickaxe(state) in STONE_OR_BETTER_PICKS
+                    and (pos := st.get("pos")) and is_in_known_mine(state, pos)
+                    and safe_for_night_work(state, st, clear_dist=12.0)):
+                self._last_selected_goal_id = None
+                card_hit("C-894", f"安全矿道夜间推迟 {skill.name} 返表至天亮")
+                gated = PlanDecision(None, "idle", f"夜间留在安全矿道待命，不为 {skill.name} 冒夜返表",
+                                     objective_deferred=True, idle_wake_on="day")
+            else:
+                gated = self._choose_surface_return(state, f"{skill.name} 需要地表站位")
         elif choice.source == "llm":
             # 模型结果可以跨拍；采纳具体技能前重新核实是否已进入返表处境。
             gated = self._required_surface_return(state)
@@ -3574,6 +3586,8 @@ class RulePlanner:
             read_block=self._read_block,
             station_client=self.station_client,
         )
+        # Tactical target_goal narrows the ledger; it is not necessarily an explicit focus.
+        tactical._autonomous_target = self._autonomous_target or not self.target_goal
         tactical._campaign_copper_targets = self.copper_target_goals
         tactical._allow_diamond_prereqs = self._allow_diamond_prereqs
         tactical._first_iron_obtained = self._first_iron_obtained
