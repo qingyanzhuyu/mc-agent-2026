@@ -16,7 +16,10 @@ from ..client import ApiError
 from ..runtime import EnvBlocked, Executor, Replan, State
 from . import nav
 from .base import failure, rec
-from .buried_landmark import BuriedTravel, FINGERPRINTS, access_route, blocked_access, is_buried, nearby_shaft_route
+from .buried_landmark import (
+    BuriedRouteBlocked, BuriedTravel, FINGERPRINTS, access_route, blocked_access, is_buried,
+    is_buried_route_failure, nearby_shaft_route,
+)
 from .items import NAV_FAIL_CODES, STONE_OR_BETTER_PICKS, bare, norm_dim
 from .night_shelter import is_night_shelter_window, safe_for_night_work
 from .sightline import Cell, Point3, block_cell, block_center, eye_to_block_dist, feet_pos
@@ -309,23 +312,24 @@ def approach_buried_structure(
     ex: Executor, state: State, st: dict, kind: str, target: Cell, *, excavate: bool,
 ) -> Generator[dict, None, bool | None]:
     """None leaves normal landmark navigation in charge; a bool means the recorded route handled it."""
-    if kind not in FINGERPRINTS or _norm_dim(state) != "overworld":
+    dim = _norm_dim(state)
+    if kind not in FINGERPRINTS or dim != "overworld":
         return None
     current = block_cell(feet_pos(st))
     access = access_route(state, current, kind, target, partial=excavate)
-    if not is_buried(kind, st, target) and not (access and current in access[0]):
+    if not is_buried(kind, st, target) and not (access and current in access[1]):
         return None
     if not access and not excavate:
         card_hit("C-415", f"{kind} 未登记入口，后续技能不直走地下坐标")
-        raise blocked_access(kind, "地下地标尚未登记可安全通行的入口")
+        raise blocked_access(kind, "地下地标尚未登记可安全通行的入口", route_failed=False)
     travel = BuriedTravel(ex, state, kind, st)
-    complete = access is not None and access[1]
+    complete = access is not None and access[2]
     if not complete:
         state.refresh_inventory(ex.client)
         if not any(state.count(pick) for pick in STONE_OR_BETTER_PICKS):
-            raise blocked_access(kind, "开凿地下结构入口需要石镐或更好的镐")
+            raise blocked_access(kind, "开凿地下结构入口需要石镐或更好的镐", route_failed=False)
     shaft = nearby_shaft_route(state, target) if not access else ()
-    path = access[0] if access else shaft
+    path = access[1] if access else shaft
     try:
         if path:
             approached = current not in path
@@ -348,12 +352,20 @@ def approach_buried_structure(
             route = [entry]
         yield from travel.excavate(route, target, horizontal_only=bool(shaft))
         return True
-    except EnvBlocked:
-        raise
     except Replan as err:
-        if isinstance(err, nav.NavRouteBlocked) or failure(err)[0] in NAV_FAIL_CODES:
-            raise blocked_access(kind, str(err)) from err
-        raise
+        if not is_buried_route_failure(err):
+            raise
+        if state.world_scope() == travel.scope and ex._preempt_epoch == travel.epoch:
+            memo = memo_for(state)
+            if access and not complete:
+                memo.record_landmark(kind, access[0], dimension=dim,
+                                     meta={"access_route": None, "access_complete": False})
+            memo.mark_unreachable(target, dimension=dim, category="landmark",
+                                  error_code="buried_route_blocked", cooldown_s=180.0)
+            card_hit("C-674", f"{kind} 地下通路受阻，冷却地标锚点 180 秒")
+        if isinstance(err, BuriedRouteBlocked):
+            raise
+        raise blocked_access(kind, str(err)) from err
 
 
 def goto_known_landmark_or_biome(

@@ -708,12 +708,18 @@ class DiscoverStructure(Skill):
     def _collect_targets(self, ex: Any, state: Any, structure: str, dim: str, radius: int) -> list[tuple[int, int, int]]:
         fp_blocks = STRUCTURE_FINGERPRINTS.get(structure, ())
         hits, _, _ = _sweep_blocks(ex, state, types=fp_blocks or None, radius=radius, limit=64)
-        cells: dict[tuple[int, int, int], None] = {c: None for c in memo_for(state).landmarks(structure, dimension=dim)}
+        anchors = memo_for(state).landmarks(structure, dimension=dim)
+        cells: dict[tuple[int, int, int], None] = dict.fromkeys(anchors)
         fp_set = set(fp_blocks)
         for hit in hits:
             if bare(hit.get("name")).strip().lower() in fp_set and hit.get("pos") is not None:
                 try: cells[block_cell(hit["pos"])] = None
                 except Replan: continue
+        if structure in BURIED_FINGERPRINTS:
+            # Use the same coalesced anchors as planning; raw fingerprints can bypass their cooldown.
+            if len(cells) > len(anchors):
+                card_hit("C-674", f"{structure} 跳过不在台账中的原始指纹坐标")
+            return anchors
         return list(cells)
 
     def _triangulate_stronghold(self, ex: Any, state: Any, dim: str, radius: int) -> Generator[dict, None, list[tuple[int, int, int]]]:

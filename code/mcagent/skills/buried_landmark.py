@@ -6,9 +6,9 @@ from collections.abc import Generator, Sequence
 
 from ..cardhit import card_hit
 from ..runtime import EnvBlocked, Executor, Replan, State
-from .base import rec
+from .base import failure, rec
 from .field import scan_blocks
-from .items import SOLID_SUPPORT, bare
+from .items import NAV_FAIL_CODES, SOLID_SUPPORT, bare
 from .mine_return import record_mine_trail
 from .mine_shaft import horizontal_step, safe_horizontal_cell, shaft_waypoints
 from .mining import (
@@ -16,6 +16,7 @@ from .mining import (
     safe_mine_column,
 )
 from .mining_terrain import mining_blocks
+from .nav import NavRouteBlocked
 from .night_shelter import safe_for_night_work
 from .reach_check import _protected
 from .sightline import Cell, block_cell, can_reach_block, can_see_block, feet_pos
@@ -41,9 +42,19 @@ _MAX_ROOF_BYPASS = 8
 _MIN_BURIED_DEPTH = 12
 
 
-def blocked_access(kind: str, reason: str) -> EnvBlocked:
-    return EnvBlocked(reason, missing_predicate=f"buried_access:{kind}", searched_volume=kind,
-                      wake_on="cooldown", retry_after_s=90.0)
+class BuriedRouteBlocked(EnvBlocked):
+    """The approach or its terrain failed, not a temporary work prerequisite."""
+
+
+def blocked_access(kind: str, reason: str, *, route_failed: bool = True) -> EnvBlocked:
+    error = BuriedRouteBlocked if route_failed else EnvBlocked
+    return error(reason, missing_predicate=f"buried_access:{kind}", searched_volume=kind,
+                 wake_on="cooldown", retry_after_s=90.0)
+
+
+def is_buried_route_failure(err: Replan) -> bool:
+    return (isinstance(err, (BuriedRouteBlocked, NavRouteBlocked))
+            or (not isinstance(err, EnvBlocked) and failure(err)[0] in NAV_FAIL_CODES))
 
 
 def is_buried(kind: str, st: dict, target: Cell) -> bool:
@@ -69,10 +80,10 @@ def _connected(route: Sequence[Cell]) -> bool:
 
 def access_route(
     state: State, current: Cell, kind: str, target: Cell, *, partial: bool = False,
-) -> tuple[tuple[Cell, ...], bool] | None:
-    options = ((route, complete) for anchor, route, complete in memo_for(state).landmark_accesses(kind)
+) -> tuple[Cell, tuple[Cell, ...], bool] | None:
+    options = ((anchor, route, complete) for anchor, route, complete in memo_for(state).landmark_accesses(kind)
                if (complete or partial) and math.dist(anchor, target) <= 16 and _connected(route))
-    return min(options, key=lambda row: (current not in row[0], not row[1], math.dist(current, row[0][0])),
+    return min(options, key=lambda row: (current not in row[1], not row[2], math.dist(current, row[1][0])),
                default=None)
 
 
@@ -140,7 +151,7 @@ class BuriedTravel:
         if (self.state.safety_intent or st.get("on_ground") is not True
                 or not safe_for_night_work(self.state, st, clear_dist=8, min_hp=14)
                 or st.get("health", 20.0) < self.hp):
-            raise blocked_access(self.kind, "地下结构通路站位、血量或敌情不安全")
+            raise blocked_access(self.kind, "地下结构通路站位、血量或敌情不安全", route_failed=False)
         if cut is not None and (_protected(self.state, cut)
                                 or not can_reach_block(self.ex, st, cut, reject_waterlogged=True)):
             raise blocked_access(self.kind, "地下结构通路切点受保护或原地不可达")
@@ -186,6 +197,7 @@ class BuriedTravel:
             a, b = route[-2:]
             heading = (_TURNS.index((b[0] - a[0], b[2] - a[2])) + 1) % len(_TURNS)
         complete = False
+        resumable = True
         detour: list[Cell] = []
 
         def before_action(st: dict, cut: Cell | None) -> None:
@@ -236,9 +248,18 @@ class BuriedTravel:
                 visited.add(landing)
                 supports.add((landing[0], landing[1] - 1, landing[2]))
             raise blocked_access(kind, "已达地下结构通路的最大阶梯长度")
-        except (MineStepUnsafe, MiningToolUnavailable) as err:
+        except MiningToolUnavailable as err:
+            raise blocked_access(kind, str(err), route_failed=False) from err
+        except MineStepUnsafe as err:
+            resumable = False
             raise blocked_access(kind, str(err)) from err
+        except Replan as err:
+            resumable = not is_buried_route_failure(err)
+            raise
         finally:
             if state.world_scope() == self.scope and _connected(route):
                 record_mine_trail(state, route, scope=self.scope, dry_descent=True, surface_entry=True)
-                memo.record_landmark(kind, target, meta={"access_route": tuple(route), "access_complete": complete})
+                if resumable:
+                    memo.record_landmark(kind, target, meta={"access_route": tuple(route), "access_complete": complete})
+                else:
+                    card_hit("C-674", f"{kind} 开凿死路的已走台阶只保留作返程")

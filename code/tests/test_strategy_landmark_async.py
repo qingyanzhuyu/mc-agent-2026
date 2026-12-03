@@ -8,12 +8,20 @@ from dataclasses import replace
 from unittest.mock import patch
 
 from mcagent.loop import CampaignPlanner, reset_world_memo
+from mcagent.loop.diamond_push import side_target_confirmed_reachable
 from mcagent.loop.goals import GOALS, GOAL_MAP
 from mcagent.planner import llm as llm_mod
 from mcagent.planner.llm import LLMClient
 from mcagent.planner.objective import Objective
+from mcagent.runtime import EnvBlocked
 from mcagent.skills import base as skill_base
-from mcagent.skills.world_memo import memo_for
+from mcagent.skills.buried_landmark import BuriedTravel, blocked_access
+from mcagent.skills.landmark_nav import LandmarkRouteBlocked
+from mcagent.skills.mine_return import has_return_mine_trail
+from mcagent.skills.mining import MiningToolUnavailable
+from mcagent.skills.survey import DiscoverStructure
+from mcagent.skills.testing import GridWorld, drive
+from mcagent.skills.world_memo import WorldResourceMemo, memo_for
 from tests.test_strategy_convergence import FakeClock, _fresh_state, _ok_json, _wait_worker
 
 
@@ -222,3 +230,69 @@ class LandmarkAsyncTests(unittest.TestCase):
                     self.assertEqual(planner.select(state, []).objective_trigger, "landmark_opportunity")
                 else:
                     self.assertEqual(selected.objective_trigger, reason)
+
+
+class BuriedLandmarkCooldownTests(unittest.TestCase):
+    kind = "trial_chambers"
+    target = (2, 44, 0)
+    route = ((-3, 67, 0), (-2, 66, 0), (-1, 65, 0), (0, 64, 0))
+
+    def session(self, blocks=None, hits=(), *, pick=True):
+        floors = {(x, y - 1, z): "stone" for x, y, z in self.route}
+        world = GridWorld(blocks={**floors, **(blocks or {})},
+                          items={"stone_pickaxe": 1} if pick else {})
+        world.st.update(dimension="overworld", is_day=True)
+        world.find_blocks = lambda **_: {"blocks": list(hits)}
+        ex, state = world.session()
+        clock = FakeClock()
+        with patch("mcagent.skills.world_memo.WorldResourceMemo", return_value=WorldResourceMemo(clock=clock)):
+            memo = memo_for(state)
+        memo.record_landmark(self.kind, self.target)
+        return ex, state, memo, clock
+
+    def test_failed_excavation_cools_anchor_for_planner_and_discovery(self):
+        # The fresh scan reports a closer fingerprint of the same memoized landmark.
+        ex, state, memo, clock = self.session(hits=({"name": "vault", "pos": (0, 44, 0)},))
+        memo.record_landmark(self.kind, self.target, meta={"access_route": self.route})
+        goal = GOAL_MAP["who_needs_rockets"]
+        self.assertEqual(side_target_confirmed_reachable(goal, state, state.st, memo), "")
+        err = blocked_access(self.kind, "阶梯列有流体、未知格或缺少承重")
+        with patch.object(BuriedTravel, "excavate", side_effect=err):
+            with self.assertRaisesRegex(EnvBlocked, "阶梯列有流体"):
+                drive(DiscoverStructure(structure=self.kind), ex, state)
+
+        self.assertTrue(memo.is_blocked(self.target, dimension="overworld", category="landmark"))
+        self.assertFalse(memo.is_blocked(self.target, dimension="the_nether", category="landmark"))
+        self.assertEqual(memo.landmark_accesses(self.kind), [])
+        clock.advance(90.0)
+        self.assertNotEqual(side_target_confirmed_reachable(goal, state, state.st, memo), "")
+        with self.assertRaises(LandmarkRouteBlocked):
+            drive(DiscoverStructure(structure=self.kind), ex, state)
+        clock.advance(89.9)
+        self.assertTrue(memo.is_blocked(self.target, dimension="overworld", category="landmark"))
+        clock.advance(0.2)
+        self.assertFalse(memo.is_blocked(self.target, dimension="overworld", category="landmark"))
+        self.assertEqual(side_target_confirmed_reachable(goal, state, state.st, memo), "")
+
+    def test_unsafe_column_keeps_walked_prefix_for_return_only(self):
+        for blocks in ({(0, 63, 1): "water", (0, 62, 1): "stone"}, {}):
+            with self.subTest(blocks=blocks):
+                ex, state, memo, _ = self.session(blocks)
+                travel = BuriedTravel(ex, state, self.kind, state.st)
+                with self.assertRaisesRegex(EnvBlocked, "阶梯列有流体、未知格或缺少承重"):
+                    drive(travel.excavate(list(self.route), self.target), ex)
+                self.assertEqual(ex.acts, [])
+                self.assertEqual(memo.landmark_accesses(self.kind), [])
+                self.assertTrue(has_return_mine_trail(state, state.pos))
+
+    def test_missing_pick_does_not_cool_or_discard_resumable_route(self):
+        for pick in (False, True):
+            with self.subTest(pick_at_start=pick):
+                ex, state, memo, _ = self.session({(0, 62, 1): "stone"}, pick=pick)
+                memo.record_landmark(self.kind, self.target, meta={"access_route": self.route})
+                with patch("mcagent.skills.buried_landmark.mine_step",
+                           side_effect=MiningToolUnavailable("探矿开凿前手持的镐已耗尽")):
+                    with self.assertRaisesRegex(EnvBlocked, "镐"):
+                        drive(DiscoverStructure(structure=self.kind), ex, state)
+                self.assertFalse(memo.is_blocked(self.target, dimension="overworld", category="landmark"))
+                self.assertEqual(memo.landmark_accesses(self.kind), [(self.target, self.route, False)])

@@ -677,6 +677,7 @@ class WorldResourceMemo:
     def _update_status(
         self, pos: Any, status: str, *, dimension: str, category: Optional[str], block: Optional[str] = None,
         error_code: Optional[str] = None, count_attempt: bool = True, reason: Optional[str] = None,
+        cooldown_s: Optional[float] = None,
     ) -> ResourceEntry:
         dim, cell, bname = _norm_dim(dimension), block_cell(pos), bare(block).strip() if block else ""
         recent = status == "unreachable" and "unreachable_recent" in (reason, error_code)
@@ -708,7 +709,7 @@ class WorldResourceMemo:
                 prot = (prev is not None and prev.status == "protected") or (fb is not None and fb.status == "protected")
                 eff = "protected" if (status == "unreachable" and prot) else status
                 err = "" if eff == "reachable" else (str(error_code) if error_code is not None else (prev.error_code if prev else ""))
-                stall_streak, stall_cooldown_s = 0, 0.0
+                stall_streak, stall_cooldown_s = 0, cooldown_s or 0.0
                 if eff == "unreachable" and reason in ("stalled", "stalled_early"):
                     previous = prev or fb
                     stall_streak = min((previous.stall_streak if previous else 0) + 1, len(_STALL_COOLDOWNS_S))
@@ -730,12 +731,13 @@ class WorldResourceMemo:
 
     def mark_unreachable(
         self, pos: Any, *, dimension: str = "overworld", category: Optional[str] = None, error_code: str = "",
-        block: Optional[str] = None, reason: Optional[str] = None,
+        block: Optional[str] = None, reason: Optional[str] = None, cooldown_s: Optional[float] = None,
     ) -> ResourceEntry:
-        """Pass an explicit move reason to count stalls; cached rejections are not attempts."""
+        """Mark unreachable with an optional non-stall cooldown; explicit stall reasons keep their own schedule."""
         return self._update_status(
             pos, "unreachable", dimension=dimension, category=category, block=block,
             error_code=error_code or reason or "", reason=reason,
+            cooldown_s=cooldown_s,
         )
 
     def mark_protected(self, pos: Any, *, dimension: str = "overworld", category: Optional[str] = None, block: Optional[str] = None) -> ResourceEntry:
