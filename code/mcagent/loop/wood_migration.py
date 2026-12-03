@@ -39,7 +39,7 @@ def wooded_radar(memo, pos, dim):
     return memo.query_unvisited_radar_direction(pos, dimension=dim, kinds=_WOODED_RADAR)
 
 
-def scan_distant_wood(ex, state, memo, dim):
+def scan_distant_wood(ex, state, memo, dim, *, skip_log):
     """Typed §3.3 scan: a log fingerprint is a bearing, not a reachability claim."""
     if bare(dim) != "overworld" or wooded_radar(memo, state.pos, dim) is not None:
         return
@@ -49,6 +49,9 @@ def scan_distant_wood(ex, state, memo, dim):
         return
     recorded = False
     for name, pos in _observed_blocks(found):
+        if skip_log(pos):
+            card_hit("C-444", "远距外迁雷达不把深层原木标为林地方向")
+            continue
         if kind := _LOG_BIOMES.get(name):
             recorded |= memo.record_landmark(kind, pos, dimension=dim, meta={"radar": True})
     if recorded:

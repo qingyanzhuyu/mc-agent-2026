@@ -10,7 +10,7 @@
 from __future__ import annotations
 
 from collections import deque
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import closing
 from dataclasses import replace
 from itertools import chain, islice
@@ -610,6 +610,11 @@ def _is_submerged_wood_log(
     return any(bare(block.get("name")) in _WOOD_WATER_BLOCKS for block in blocks.values())
 
 
+def _is_buried_mineshaft_log(cur: Sequence[float], pos: Sequence[float], dim: str, underground: bool) -> bool:
+    """露天地表补木不追深层结构原木；已在地下时仍可利用它们。"""
+    return not underground and bare(dim) == "overworld" and cur[1] >= 55.0 and pos[1] < min(48, cur[1] - 16.0)
+
+
 def _is_floating_canopy_log(ex: "Executor", vc, pt: tuple[int, int, int], dim: str, *, names) -> bool:
     """检查原木是否悬空在真实地表上方 >=4 格（树干底部已被砍空，move_to(rng=3) 必然 stalled）。"""
     x, y, z = pt
@@ -651,7 +656,7 @@ def _collect_live_woods(
     memo: WorldResourceMemo, vc, cur_cell: tuple[int, int, int],
     bad_positions: set[tuple[int, int, int]], blocks: list,
     resolved_bases: dict[tuple[int, int, int], tuple[tuple[int, int, int], Optional[str]]],
-    *, direct_only: bool = False,
+    *, buried_log: Callable[[Sequence[float]], bool], direct_only: bool = False,
 ) -> tuple[list[dict], set[tuple[int, int, int]]]:
     cands: list[dict] = []
     live_keys: set[tuple[int, int, int]] = set()
@@ -662,6 +667,9 @@ def _collect_live_woods(
         if not (isinstance(p, list) and len(p) == 3):
             continue
         raw_pt = (int(p[0]), int(p[1]), int(p[2]))
+        if buried_log(raw_pt):
+            card_hit("C-444", "地表补木跳过当前站位下方的深层实时候选")
+            continue
         live_keys.add(raw_pt)
         if raw_pt in bad_positions or (vc and vc.is_unreachable("gather_wood", raw_pt, dimension=dim, stance_cell=cur_cell)):
             continue
@@ -679,11 +687,15 @@ def _collect_live_woods(
                     names = section_names(
                         ex.client, ((x, y - dy, z) for x, y, z in bases
                                     if (x, y, z) not in resolved_bases and (x, y, z) not in bad_positions
+                                    and not buried_log((x, y, z))
                                     for dy in range(1, _log_base_depth(y, cur) + 1)),
                         dimension=dim, reason="补木批量核对候选树干柱",
                     )
                 resolved_bases[raw_pt] = _resolve_log_base(ex, vc, raw_pt, cur, dim, names=names)
             pt, base_name = resolved_bases[raw_pt]
+            if pt != raw_pt and buried_log(pt):
+                card_hit("C-444", "地表补木不寻路到下探发现的深层原木基部")
+                continue
         live_keys.add(pt)
         if pt in seen_pts:
             continue
@@ -3716,7 +3728,9 @@ class GatherWood(Skill):
             if total_logs(state):
                 memo_for(state).set_scout_breakout(None, dimension=_dim_of(st))
             return
-        if not nav._wet(st) and is_underground_in_mine(ex, state):
+        underground = not nav._wet(st) and is_underground_in_mine(ex, state)
+        mine_site = (state.world_scope(), block_cell(cur)) if not nav._wet(st) else None
+        if underground:
             near_logs = ex.client.find_blocks(types=list(ALL_LOGS), radius=10, limit=8) or {}
             has_level_log = any(
                 isinstance(b.get("pos"), list) and len(b["pos"]) == 3
@@ -3733,6 +3747,7 @@ class GatherWood(Skill):
                         wake_on="cell_or_inventory_changed",
                     )
                 st, cur = yield from try_shore(*_refresh_stance(ex, state))
+                mine_site = None
 
         state.refresh_inventory(ex.client)
         if not nav._wet(st):
@@ -3763,11 +3778,29 @@ class GatherWood(Skill):
         waterline = Waterline(ex, state, _dim_of(st))
         skipped_across_water = False
 
-        def scan_logs(radius: int, st: dict, dim: str) -> list[dict]:
+        def buried_log(pos: Sequence[float]) -> bool:
+            nonlocal underground, mine_site
+            if not _is_buried_mineshaft_log(cur, pos, dim, underground=False):
+                return False
+            # 只有换站后遇到深层候选时才重读地下证据，复用开场判断。
+            site = state.world_scope(), block_cell(cur)
+            if site != mine_site:
+                underground = is_underground_in_mine(ex, state)
+                mine_site = site
+            return not underground
+
+        def scan_logs(radius: int) -> list[dict]:
             found = ex.client.find_blocks(types=log_types, radius=radius, limit=radius)
-            memo.ingest_find_blocks(found, dimension=dim, origin=st, category="wood")
+            blocks = found.get("blocks") or []
+            wood_blocks = [
+                b for b in blocks
+                if not (isinstance(b, dict) and _is_valid_pos3(p := b.get("pos")) and buried_log(p))
+            ]
+            if len(wood_blocks) != len(blocks):
+                card_hit("C-444", "补木扫描排除深层原木，不登记共享 wood 台账")
+            memo.ingest_find_blocks({"blocks": wood_blocks}, dimension=dim, origin=st, category="wood")
             vc and vc.ingest_find_blocks(found, dimension=dim, client=ex.client)
-            return found.get("blocks") or []
+            return wood_blocks
 
         def leave_unexpected_water(status, pos, before, target):
             cool_wood_water_route(vc, dim, before, target)
@@ -3798,13 +3831,13 @@ class GatherWood(Skill):
             if not reused_scan:
                 scan_pos, scan_time, scan_dim = tuple(cur), now, dim
                 scan_wet = wet
-                cached_near_blocks = scan_logs(7 if wet else 32, st, dim)
+                cached_near_blocks = scan_logs(7 if wet else 32)
                 cached_r64_blocks = None
                 resolved_bases.clear()
                 dug_since_scan = False
             cands, _ = _collect_live_woods(
                 ex, st, cur, dim, memo, vc, cur_cell, bad_positions, cached_near_blocks, resolved_bases,
-                direct_only=wet,
+                buried_log=buried_log, direct_only=wet,
             )
             if canopy_stalls:
                 cands = [b for b in cands if not canopy_cooling(b["pos"])]
@@ -3819,10 +3852,11 @@ class GatherWood(Skill):
                 if cached_r64_blocks is None:
                     if expand_high:
                         card_hit("C-367", "近扫只见高位原木，扩搜低高差树干")
-                    cached_r64_blocks = scan_logs(64, st, dim)
+                    cached_r64_blocks = scan_logs(64)
                     reused_scan = False
                 expanded, live_keys = _collect_live_woods(
                     ex, st, cur, dim, memo, vc, cur_cell, bad_positions, cached_r64_blocks, resolved_bases,
+                    buried_log=buried_log,
                 )
                 if canopy_stalls:
                     expanded = [b for b in expanded if not canopy_cooling(b["pos"])]
@@ -3836,6 +3870,9 @@ class GatherWood(Skill):
                     cooled_wood |= any(canopy_cooling(pt) for pt in live_keys)
                 for entry in memo.query("wood", dimension=dim, origin=st, include_unreachable=True):
                     pt = entry.pos
+                    if buried_log(pt):
+                        card_hit("C-444", "地表补木跳过已登记在共享 wood 台账中的深层原木")
+                        continue
                     if pt in live_keys or pt in bad_positions or _is_under_feet(cur, pt) or _is_protected(pt):
                         continue
                     if (vc and vc.is_unreachable(self.name, pt, dimension=dim, stance_cell=cur_cell)) or canopy_cooling(pt):
@@ -4306,7 +4343,7 @@ class GatherWood(Skill):
             if skipped_across_water:
                 raise wood_across_water_blocked()
             if cached_r64_blocks == []:
-                scan_distant_wood(ex, state, memo, _dim_of(state.st))
+                scan_distant_wood(ex, state, memo, _dim_of(state.st), skip_log=buried_log)
             if total_logs(state) == 0 and bare(dim) == "overworld":
                 memo.arm_scout_breakout(dimension=dim)
             raise _no_wood_blocked()
