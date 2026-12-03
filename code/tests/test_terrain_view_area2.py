@@ -158,6 +158,43 @@ class TerrainViewMiningTests(unittest.TestCase):
         self.assertEqual(gateway.sections, {(0, 4, 0): 2})
         self.assertFalse(gateway.reads)
 
+    def test_iron_candidates_stop_after_first_safe_non_cave_column(self):
+        origin = (8, 69, 8)
+        cuts = [(9, 68, 8), (8, 68, 9), (8, 68, 7)]
+        lips = [(10, 68, 8), (8, 68, 10), (8, 68, 6)]
+        first_roof = (9, 71, 8)
+        # Give each column a disjoint set of occluded support, roof and outer face cells.
+        occluded = [
+            {(x, y - 1, z), (x, y + 3, z)} | {(fx, y + dy, fz) for dy in range(3)}
+            for (x, y, z), (fx, _, fz) in zip(cuts, lips)
+        ]
+        for hazards, checked, safe, non_cave in (
+            ({}, 1, (0,), (0,)),
+            ({lips[0]: "water"}, 2, (1,), (1,)),
+            ({first_roof: "sand"}, 2, (1,), (1,)),
+            ({lips[0]: "cave_air"}, 2, (0, 1), (1,)),
+            ({lips[0]: "cave_air", lips[1]: "water", lips[2]: "cave_air"}, 3, (0, 2), ()),
+        ):
+            with self.subTest(hazards=hazards):
+                gateway = _MiningGateway()
+                gateway.position = [8.5, 69, 8.5]
+                gateway.blocks.update(dict.fromkeys(product(range(5, 12), range(66, 74), range(5, 12)), "stone"))
+                gateway.blocks.update({origin: "air", (8, 70, 8): "air", **hazards})
+                visible_hazards = {cell for cell, name in hazards.items() if name != "sand"}
+                gateway.section_names.update(dict.fromkeys(set().union(*occluded) - visible_hazards, "occluded"))
+                section, _ = self.paths(gateway)
+                section.client.terrain_view.now = _Clock()
+                ex = Executor(section.client, State(), log=lambda _: None)
+
+                self.assertEqual(
+                    _prospect_columns(ex, cuts, origin, stop_on_non_cave=True),
+                    ([list(cuts[i]) for i in safe], [list(cuts[i]) for i in non_cave]),
+                )
+                self.assertEqual(gateway.sections, {(0, 4, 0): 1})
+                # Named water still needs its properties; cave air does not.
+                cave_cells = {cell for cell, name in hazards.items() if name == "cave_air"}
+                self.assertEqual(gateway.reads, Counter(set().union(*occluded[:checked]) - cave_cells))
+
     def test_iron_stair_refreshes_after_cut_but_not_again_for_same_landing(self):
         gateway = _MiningActionsGateway()
         gateway.position = [5.5, 69, 5.5]

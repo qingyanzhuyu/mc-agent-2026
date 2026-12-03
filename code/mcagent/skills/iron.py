@@ -385,9 +385,9 @@ def _blocked_prospect_edges(
 
 
 def _prospect_columns(
-    ex: Executor, cuts: Sequence[Cell], origin: Cell, *, surface: bool = False,
+    ex: Executor, cuts: Sequence[Cell], origin: Cell, *, surface: bool = False, stop_on_non_cave: bool = False,
 ) -> tuple[list[list[int]], list[list[int]]]:
-    """Rank safe stairs without reopening the same section for every direction."""
+    """Rank safe stairs in input order; with early stop, return only the checked prefix."""
     snapshot = None
     if cuts and has_mining_view(ex):
         x, y, z = origin
@@ -400,11 +400,20 @@ def _prospect_columns(
         if len(cuts) > 1 and snapshot:
             card_hit("C-532", "探铁选阶共用候选柱和洞口初筛的短窗区块段快照")
 
-    safe = [list(cut) for cut in cuts if safe_mine_column(
-        ex, cut, blocks=snapshot, max_age_s=MINING_PROBE_MAX_AGE_S if snapshot is not None else None,
-        surface=surface,
-    )]
-    return safe, [cut for cut in safe if not column_touches_natural_cave(ex, cut, prev_cell=origin, snapshot=snapshot)]
+    safe, non_cave = [], []
+    max_age_s = MINING_PROBE_MAX_AGE_S if snapshot is not None else None
+    for i, cut in enumerate(cuts):
+        if not safe_mine_column(ex, cut, blocks=snapshot, max_age_s=max_age_s, surface=surface):
+            continue
+        candidate = list(cut)
+        safe.append(candidate)
+        if column_touches_natural_cave(ex, candidate, prev_cell=origin, snapshot=snapshot):
+            continue
+        non_cave.append(candidate)
+        if stop_on_non_cave and i + 1 < len(cuts):
+            card_hit("C-840", "探铁选中首个安全非洞穴阶梯，跳过其余候选柱精读")
+            break
+    return safe, non_cave
 
 
 def _has_surface_obstacle(ex: "Executor", cuts: Sequence[Cell], *, surface: bool) -> bool:
@@ -4100,7 +4109,7 @@ class SmeltIron(Skill):
                            and 0 <= start_y - y < _SURFACE_COVER_STEPS and shaft_steps < _SURFACE_COVER_STEPS
                            and (not high_shaft or has_open_mine_ceiling(ex, start)))
                 safe_candidates, non_cave = ([], []) if start_excluded else _prospect_columns(
-                    ex, available, origin, surface=surface,
+                    ex, available, origin, surface=surface, stop_on_non_cave=True,
                 )
                 pos = (non_cave or safe_candidates)[0] if safe_candidates else None
                 if cooled_hops:
