@@ -14,6 +14,7 @@ from ..client import ApiError
 from ..runtime import Executor, Replan, State
 from .base import failure, rec
 from .items import AIR, NAV_FAIL_CODES, PICKAXE_ORDER, SOLID_SUPPORT, STONE_OR_BETTER_PICKS, bare, block_name
+from .pick_budget import IRON_PICK_INGOTS
 from .recipes import RECIPES, _ingredient_items, craft_recipe, craft_table_cooling, craft_window_backoff_reason
 from .sightline import DIG_EYE_REACH, EYE_HEIGHT_STANDING, STATION_EYE_REACH, block_cell, can_reach_block, eye_to_block_dist
 from .voxel_cache import Cell, client_get_blocks_batch, get_cached_blocks, has_batch_get_blocks, track_local_mutation
@@ -238,15 +239,39 @@ def try_craft_spare_stone_pick(
     ex: Executor, state: State, *, reserved_columns: Collection[tuple[int, int]] = (),
     surface_spare: bool = False,
 ) -> Generator[dict, None, bool]:
-    """Make one stone pick without moving or cutting a worksite into the shaft."""
-    from .mine_return import is_underground_in_mine, recorded_mine_waypoints
+    return (yield from _try_craft_spare_pick(
+        ex, state, "stone_pickaxe", reserved_columns=reserved_columns, surface_spare=surface_spare,
+    ))
+
+
+def try_craft_spare_iron_pick(
+    ex: Executor, state: State, *, reserved_columns: Collection[tuple[int, int]], can_carve: bool,
+) -> Generator[dict, None, bool]:
+    return (yield from _try_craft_spare_pick(
+        ex, state, "iron_pickaxe", reserved_columns=reserved_columns, can_carve=can_carve,
+    ))
+
+
+def _try_craft_spare_pick(
+    ex: Executor, state: State, pick: str, *, reserved_columns: Collection[tuple[int, int]],
+    surface_spare: bool = False, can_carve: bool = False,
+) -> Generator[dict, None, bool]:
+    """Make one pick without moving or blocking the shaft."""
+    from .mine_return import (
+        _find_adjacent_table_spot, carve_crafting_table_recess, is_underground_in_mine, recorded_mine_waypoints,
+    )
     from .night_shelter import hostile_clear
     from .workstations import reclaim_field_station, record_placed_station
 
     state.refresh_inventory(ex.client)
-    before = state.count("stone_pickaxe")
-    if (before != int(surface_spare) or craft_window_backoff_reason(state, "stone_pickaxe")
-            or sum(state.count(item) for item in _STONE_RECIPE_MATERIALS) < 3):
+    before = state.count(pick)
+    iron = pick == "iron_pickaxe"
+    if (not iron and before != int(surface_spare)) or craft_window_backoff_reason(state, pick):
+        return False
+    if iron:
+        if state.count("iron_ingot") < IRON_PICK_INGOTS or not is_underground_in_mine(ex, state):
+            return False
+    elif sum(state.count(item) for item in _STONE_RECIPE_MATERIALS) < 3:
         return False
     origin = block_cell(state.pos)
     scope = state.world_scope()
@@ -276,7 +301,8 @@ def try_craft_spare_stone_pick(
         if table_at(st, cell):
             if craft_table_cooling(state, cell):
                 cooled_table = True
-                card_hit("C-307", "补石镐跳过仍在冷却的工作台")
+                if not iron:
+                    card_hit("C-307", "补石镐跳过仍在冷却的工作台")
                 continue
             table = cell
             break
@@ -288,14 +314,27 @@ def try_craft_spare_stone_pick(
     if planks is None:
         return False
     spot = None
+    excluded: Collection[Cell] = ()
+
+    def find_spot(st, *, expected=None):
+        if not iron:
+            return _spare_table_spot(ex, st, reserved_columns)
+        found = _find_adjacent_table_spot(
+            ex, state, st, clear_cover=False, preserve_route=True, preserve_exit=True,
+            excluded=excluded, expected_pos=expected,
+        )
+        return tuple(found[0]) if found is not None else None
+
     if table is None:
         # The current trial may have started partway down an older, turning route.
         reserved_columns = {*reserved_columns, *(
             (math.floor(wp[0]), math.floor(wp[2]))
             for trail in recorded_mine_waypoints(state) for wp in trail
         )}
-        spot = _spare_table_spot(ex, st, reserved_columns)
-        if spot is None:
+        if iron:
+            excluded = {(x, origin[1] + dy, z) for x, z in reserved_columns for dy in (0, 1)}
+        spot = find_spot(st)
+        if spot is None and not can_carve:
             return False
 
     class WorksiteChanged(Replan):
@@ -320,6 +359,18 @@ def try_craft_spare_stone_pick(
     placed = False
     crafted = False
     try:
+        if table is None and spot is None:
+            def check_safety():
+                if work_stance() is None:
+                    raise WorksiteChanged("井下补镐凹位开挖期间站位不再安全")
+
+            recess = yield from carve_crafting_table_recess(
+                ex, state, st, check_safety=check_safety, preserve_route=True,
+                excluded=excluded, allow_deepslate=True,
+            )
+            if recess is None:
+                return False
+            spot = tuple(recess)
         for item, qty in planks.items():
             yield from craft_here(item, qty)
         if make_table:
@@ -328,7 +379,7 @@ def try_craft_spare_stone_pick(
             yield from craft_here("stick", 2)
         if spot is not None:
             st = work_stance()
-            if st is None or _spare_table_spot(ex, st, reserved_columns) != spot:
+            if st is None or find_spot(st, expected=spot) != spot:
                 return False
             try:
                 with track_local_mutation(ex, state, spot, kind="place", dimension=dim):
@@ -344,13 +395,15 @@ def try_craft_spare_stone_pick(
             table = spot
             placed = True
             record_placed_station(state, _TABLE, spot, dimension=dim, scope="field")
-        yield from craft_here("stone_pickaxe", before + 1, table_pos=table)
-        crafted = state.count("stone_pickaxe") > before
+        yield from craft_here(pick, before + 1, table_pos=table)
+        crafted = state.count(pick) > before
     except WorksiteChanged:
         pass
     except (ApiError, Replan) as err:
         if failure(err)[0] not in _WORKSITE_FAILURES:
             raise
+        if iron:
+            raise MiningToolUnavailable("井下补造铁镐失败，停止开凿以保留铁镐耐久") from err
 
     if placed:
         try:

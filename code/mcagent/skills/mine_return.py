@@ -2178,7 +2178,7 @@ def prepare_crafting_table_spot(
 
 def carve_crafting_table_recess(
     ex: Executor, state: State, st: dict, *, check_safety: Callable[[], None],
-    preserve_route: bool = False, excluded: Collection[Cell] = (),
+    preserve_route: bool = False, excluded: Collection[Cell] = (), allow_deepslate: bool = False,
 ) -> Generator[dict, None, Optional[list[int]]]:
     """Open one backed side cell, leaving the standing floor and staircase intact."""
     origin = st.get("pos") or state.pos
@@ -2208,7 +2208,9 @@ def carve_crafting_table_recess(
 
     def carve_stance(blocks: dict, cell: Cell, sides: tuple[Cell, ...]) -> dict | None:
         block = blocks.get(cell, {})
-        if (bare(block.get("name")) not in _TABLE_RECESS_ROCK or block.get("diggable") is False
+        rock = bare(block.get("name"))
+        if ((rock not in _TABLE_RECESS_ROCK and not (allow_deepslate and rock == "deepslate"))
+                or block.get("diggable") is False
                 or not backing_is_solid(blocks, sides)):
             return None
         now = checked_stance()

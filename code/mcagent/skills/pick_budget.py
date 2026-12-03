@@ -1,6 +1,7 @@
 """Stock and wear policy for picks capable of harvesting diamonds."""
 from __future__ import annotations
 
+from collections.abc import Iterator
 from typing import TYPE_CHECKING, Literal
 
 from .items import bare
@@ -11,33 +12,57 @@ if TYPE_CHECKING:
 
 IRON_PICK_INGOTS = 3
 IRON_PICK_STICKS = 2
+DEEP_DESCENT_TARGET_Y = -54
 _IRON_PICK_TIER = frozenset({"iron_pickaxe", "diamond_pickaxe", "netherite_pickaxe"})
 
 
-def _pick_stock(state: State) -> tuple[int, int | None]:
+def iron_pick_entries(state: State, *, include_offhand: bool = True) -> Iterator[tuple[str, int, int | None]]:
     """§3.2: durability[0] is remaining durability; held mirrors a hotbar slot."""
     inv = state.inventory or {}
-    offhand = inv.get("offhand") or {}
+    offhand = (inv.get("offhand") or {}) if include_offhand else {}
     offhand_slot = offhand.get("slot")
-    count, remaining = 0, None
+
+    def pick(row):
+        if not isinstance(row, dict) or (name := bare(row.get("name"))) not in _IRON_PICK_TIER:
+            return None
+        qty = row.get("count", 0)
+        if type(qty) is not int or qty <= 0:
+            return None
+        durability = row.get("durability")
+        left = (durability[0] if isinstance(durability, (list, tuple)) and len(durability) == 2
+                and type(durability[0]) is int else None)
+        return (name, qty, left) if left is None or left > 0 else None
+
     for row in inv.get("items") or ():
-        if not isinstance(row, dict):
-            continue
-        if offhand_slot is not None and row.get("slot") == offhand_slot:
+        if isinstance(row, dict) and offhand_slot is not None and row.get("slot") == offhand_slot:
             offhand = {}
-        if bare(row.get("name")) in _IRON_PICK_TIER:
-            durability = row.get("durability")
-            left = durability[0] if durability else None
-            if left != 0 and (qty := row.get("count", 0)) > 0:
-                count += qty
-                remaining = left
-    if bare(offhand.get("name")) in _IRON_PICK_TIER:
-        durability = offhand.get("durability")
-        left = durability[0] if durability else None
-        if left != 0 and (qty := offhand.get("count", 0)) > 0:
-            count += qty
-            remaining = left
+        if entry := pick(row):
+            yield entry
+    if entry := pick(offhand):
+        yield entry
+
+
+def _pick_stock(state: State) -> tuple[int, int | None]:
+    count, remaining = 0, None
+    for _, qty, remaining in iron_pick_entries(state):
+        count += qty
     return count, remaining
+
+
+def total_iron_pick_durability(state: State) -> int:
+    return sum(qty * left for _, qty, left in iron_pick_entries(state) if left is not None)
+
+
+def deep_descent_pick_deficit(state: State, current_y: float, target_y: int = DEEP_DESCENT_TARGET_Y) -> bool:
+    """Allow at most two iron picks; count only confirmed wear toward the estimate."""
+    need = max(180, max(0, int(current_y) - target_y) * 3 + 60)
+    count = total = 0
+    for name, qty, left in iron_pick_entries(state):
+        count += qty
+        if name != "iron_pickaxe" or count >= 2:
+            return False
+        total += qty * (left or 0)
+    return total < need
 
 
 def iron_pick_count(state: State) -> int:

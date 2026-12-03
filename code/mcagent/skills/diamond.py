@@ -22,13 +22,14 @@ from .mine_shaft import (
     DIAMOND_LAYER_Y, branch_mine_level, column_has_water,
     navigate_to_shaft, plug_or_detour_water,
 )
-from .mining import SOLID_SUPPORT, MineStepUnsafe, MiningToolUnavailable, mine_step
+from .mining import SOLID_SUPPORT, MineStepUnsafe, MiningToolUnavailable, mine_step, try_craft_spare_iron_pick
 from .nav import NavRouteBlocked
 from .observations import refresh_inventory as _fresh_inventory
 from .ore_ledger import (
     OVERWORLD_ALL_ORES, ore_category,
     query_harvestable_memo_ores, record_ore_observations,
 )
+from .pick_budget import DEEP_DESCENT_TARGET_Y, IRON_PICK_INGOTS, iron_pick_entries
 from .recipes import RECIPES, craft_recipe
 from .registry import register
 from .sightline import DIG_EYE_REACH, STATION_EYE_REACH, eye_to_block_dist
@@ -177,22 +178,43 @@ def _hand_pick(ex, state, minimum: int):
     return pick
 
 
-def _terrain_picks(ex, state, names, *, water_detour=False) -> frozenset[str]:
-    """Check worst-case iron wear for this column; /dig may auto-select iron."""
+def _terrain_pick_stock(state) -> tuple[frozenset[str], int]:
+    picks = set()
+    total = 0
+    for name, count, left in iron_pick_entries(state, include_offhand=False):
+        if left is not None:
+            picks.add(name)
+            total += count * left
+    return frozenset(picks), total
+
+
+def _terrain_picks(ex, state, names, *, path, cuts=(), water_detour=False):
+    """Check worst-case wear for this cut and restock without leaving the shaft."""
     remaining = 4 if water_detour else sum(name not in AIR for name in names)
     if not remaining:
         return frozenset(_IRON_PICKS)
     inv = _fresh_inventory(ex, state)
-    usable = [entry for entry in inv.get("items") or ()
-              if bare(entry.get("name")) in _IRON_PICKS and _durable(entry, 1)]
-    if sum(entry["durability"][0] for entry in usable) <= remaining:
+    picks, wear = _terrain_pick_stock(state)
+    if wear <= remaining + 12 and state.count("iron_ingot") >= IRON_PICK_INGOTS:
+        reserved = {(x, z) for x, _, z in (*path, *cuts)}
+        restocked = yield from try_craft_spare_iron_pick(ex, state, reserved_columns=reserved, can_carve=wear > 1)
+        inv = _fresh_inventory(ex, state)  # A failed worksite may have cost one dig.
+        picks, new_wear = _terrain_pick_stock(state)
+        if restocked:
+            if new_wear <= max(wear, remaining):
+                raise MiningToolUnavailable("井下补镐后未确认可用铁镐耐久，停止开凿")
+            card_hit("C-413", "井下就地补铁镐，确认耐久增加后继续采钻")
+            return picks
+        wear = new_wear
+    if wear <= remaining:
         raise MiningToolUnavailable("开凿可能耗尽采钻所需的铁镐耐久，请补镐")
     held = inv.get("held") or {}
+    # The gateway's bestHarvestTool can switch away from a held stone pick; it is
+    # not a wear-saving option while carrying an iron-tier pick for diamonds.
     if (not water_detour and bare(held.get("name")) == "stone_pickaxe" and _durable(held, remaining + 1)
             and not any(name.endswith("_ore") for name in names)):
-        card_hit("C-324", "普通开凿允许沿用手持备用石镐，仍保留采钻耐久")
-        return frozenset(("stone_pickaxe",))
-    return frozenset(bare(entry["name"]) for entry in usable)
+        card_hit("C-413", "不再用手持石镐估算开凿耐久，按网关自动选铁级镐预算")
+    return picks
 
 
 def _remember_lava(ex, state, memo, status, seen) -> None:
@@ -473,6 +495,7 @@ class MineDiamond(Skill):
             raise
         path = [_cell(start["pos"])]
         start_y = lowest_y = path[0][1]
+        started_with_two_iron = start_y > DEEP_DESCENT_TARGET_Y and state.count("iron_pickaxe") >= 2
         descent_depth = max(0, start_y - _MIN_Y)
         waypoints = [start["pos"]]
         trail_scope = state.world_scope()
@@ -524,7 +547,7 @@ class MineDiamond(Skill):
             names = [_dry_name(_block(ex, cell, force=True)) for cell in cuts]
             if any(name in DIAMOND_ORES for name in names):
                 return None  # Never use a corridor cut to destroy an unharvestable target.
-            return _terrain_picks(ex, state, names)
+            return (yield from _terrain_picks(ex, state, names, path=path, cuts=cuts))
 
         def skip_branch_target(ore):
             current = _cell(state.pos)
@@ -769,6 +792,12 @@ class MineDiamond(Skill):
                                 lowest_pos=path[-1],
                                 heading=heading,
                             )
+                    if started_with_two_iron and path[-1][1] <= DEEP_DESCENT_TARGET_Y < origin[1]:
+                        _fresh_inventory(ex, state)
+                        _, wear = _terrain_pick_stock(state)
+                        card_hit("C-413", "双铁镐开钻后确认落脚至 Y=-54 或更深")
+                        yield rec("diamond_pick_budget", {"y": path[-1][1], "remaining_durability": wear},
+                                  pos=list(path[-1]))
                     if path[-1][1] < origin[1] and stairs % 4 == 0:
                         observed = scan_blocks(ex, state, OVERWORLD_ALL_ORES, radius=8, limit=12, verify=False)
                         if bare(observed["dimension"]) == "overworld" and observed["blocks"]:
@@ -818,7 +847,9 @@ class MineDiamond(Skill):
         if (_cell(_safe_status(ex, state, "overworld")["pos"]) != origin
                 or not _safe_excavation(ex, origin, cuts, path, landing=landing)):
             return None
-        picks = _terrain_picks(ex, state, [_dry_name(_block(ex, cell)) for cell in cuts])
+        picks = yield from _terrain_picks(
+            ex, state, [_dry_name(_block(ex, cell)) for cell in cuts], path=path, cuts=cuts,
+        )
 
         def observe_cut():
             status = _safe_status(ex, state, "overworld")
@@ -884,9 +915,8 @@ class MineDiamond(Skill):
             and column_has_water(ex, [x + dx, y - 1, z + dz])
             for dx, dz in dirs
         ):
-            recovered, new_heading = yield from plug_or_detour_water(
-                ex, state, origin, heading, allowed_picks=_terrain_picks(ex, state, (), water_detour=True),
-            )
+            picks = yield from _terrain_picks(ex, state, (), path=path, water_detour=True)
+            recovered, new_heading = yield from plug_or_detour_water(ex, state, origin, heading, allowed_picks=picks)
             if recovered:
                 cur_st = _safe_status(ex, state, "overworld")
                 cur_cell = _cell(cur_st["pos"])

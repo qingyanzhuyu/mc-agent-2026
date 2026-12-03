@@ -718,7 +718,7 @@ def branch_mine_level(
     collect_bonus: bool = True,
     skip_target: Callable[[Cell], bool] | None = None,
     observe_stance: Callable[[], None] | None = None,
-    prepare_picks: Callable[[tuple[Cell, Cell]], frozenset[str] | None] | None = None,
+    prepare_picks: Callable[[tuple[Cell, Cell]], Generator[dict, None, frozenset[str] | None]] | None = None,
     before_dig: BeforeMiningDig | None = None,
     on_landing: Callable[[Cell, Cell], None] | None = None,
     track_primary_shaft: bool = True,
@@ -835,9 +835,9 @@ def branch_mine_level(
             if ahead_hits:
                 return ahead_hits
             corridor_visited.add((next_cell[0], next_cell[2]))
-            picks = allowed_picks if prepare_picks is None else prepare_picks(
+            picks = allowed_picks if prepare_picks is None else (yield from prepare_picks(
                 (next_cell, (next_cell[0], next_cell[1] + 1, next_cell[2])),
-            )
+            ))
             if picks is None:
                 break
             try:

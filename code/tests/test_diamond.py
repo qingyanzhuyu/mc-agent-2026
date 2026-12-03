@@ -8,6 +8,8 @@ from mcagent.runtime import EnvBlocked, Replan
 from mcagent.skills import make
 from mcagent.skills.diamond import CraftDiamondGear, MineDiamond
 from mcagent.skills.diamond_site import _standing
+from mcagent.skills.mine_return import record_mine_trail
+from mcagent.skills.mining import MiningToolUnavailable
 from mcagent.skills.nav import NavRouteBlocked
 from mcagent.skills.scripted_world import ScriptedWorld
 from mcagent.skills.testing import drive
@@ -56,9 +58,18 @@ class ProspectWorld(DiamondWorld):
 
     def __init__(self, *, start, blocks, exposures, openings=None):
         super().__init__(items={IRON: 1}, blocks=blocks, picks={IRON: 250}, held=IRON)
+        self.spare_iron = []
         self.st["pos"] = list(start)
         self.exposures = dict(exposures)
         self.openings = dict(openings or {})
+
+    def inventory(self, timeout=10):
+        inv = super().inventory(timeout)
+        if self.spare_iron:
+            next(entry for entry in inv["items"] if entry["name"] == IRON)["count"] = 1
+            inv["items"].extend({"name": IRON, "count": 1, "slot": 20 + i, "durability": [left, 250]}
+                                for i, left in enumerate(self.spare_iron))
+        return inv
 
     def get_block(self, pos):
         block = super().get_block(pos)
@@ -81,6 +92,9 @@ class ProspectWorld(DiamondWorld):
         # Model /dig's ability to auto-select iron even if a spare is held.
         assert self.picks[IRON] > 0
         self.picks[IRON] -= 1
+        if self.picks[IRON] == 0 and self.spare_iron:
+            self.items[IRON] -= 1
+            self.picks[IRON] = self.spare_iron.pop(0)
         self.invalidate_block_cache(cell)
         self.calls.append(("dig", {"pos": list(pos)}))
         return {**_dig("diamond" if name == "deepslate_diamond_ore" and collect else None)(self, pos=pos),
@@ -380,15 +394,15 @@ class DiamondTests(unittest.TestCase):
         self.assertEqual(world.blocks[feet], "leaf_litter")
 
     def test_surface_descent_reaches_deep_diamond_and_records_only_safe_lava(self):
-        for start_y in (40, 64):
-            with self.subTest(start_y=start_y):
-                # Reuse a pre-cut upper section, then cut 80 solid steps with one iron pick.
+        for start_y, spare in ((40, False), (64, False), (43, True)):
+            with self.subTest(start_y=start_y, spare=spare):
+                # A single pick can reuse a pre-cut section; two can cut the entire path.
                 depth = start_y + 54
                 landings = [(n, start_y - n, 0) for n in range(1, depth + 1)]
                 blocks = {(0, start_y - 1, 0): "stone"}
                 for x, y, z in landings:
                     blocks[x, y - 1, z] = "deepslate"
-                    if x > depth - 80:
+                    if spare or x > depth - 80:
                         blocks.update({(x, y + dy, z): "deepslate" for dy in (0, 1, 2)})
                 lx, ly, _ = landings[47]
                 source, flowing, blocked = (lx, ly - 1, 2), (lx, ly - 1, -2), (lx + 1, ly - 1, 2)
@@ -398,11 +412,17 @@ class DiamondTests(unittest.TestCase):
                 blocks[ore] = "deepslate_diamond_ore"
                 world = ProspectWorld(start=(0.5, start_y, 0.5), blocks=blocks,
                                       exposures={landings[47]: (source, flowing, blocked), landings[-1]: (ore,)})
+                if spare:
+                    world.picks[IRON] = 177
+                    world.items[IRON] = 2
+                    world.spare_iron.append(250)
                 ex, state = world.session()
                 steps = drive(MineDiamond(count=1), ex, state, max_steps=500)
                 self.assertEqual([tuple(map(floor, row["pos"])) for row in steps if row["op"] == "move_to"],
                                  landings)
                 self.assertEqual(state.count("diamond"), 1)
+                if spare:
+                    self.assertEqual(world.picks[IRON], 177 + 250 - (3 * depth + 1))
                 memo = memo_for(state)
                 self.assertEqual([(entry.pos, entry.status) for entry in memo.query("lava")], [(source, "reachable")])
                 self.assertEqual(memo.landmarks("lava"), [source])
@@ -450,15 +470,15 @@ class DiamondTests(unittest.TestCase):
                 self.assertEqual([args["pos"] for name, args in world.calls if name == "dig"], [list(cuts[0])])
                 self.assertEqual(ex.acts, ["dig"])
 
-    def test_held_stone_spare_can_cut_terrain_but_cannot_harvest_diamond(self):
+    def test_held_stone_spare_does_not_avoid_iron_wear(self):
         stone = "stone_pickaxe"
         world = DiamondWorld(items={IRON: 1, stone: 1}, held=stone, picks={IRON: 20, stone: 15},
                              blocks={**dict.fromkeys(CUTS, "deepslate"), (1, -55, 0): "deepslate",
                                      ORE: "diamond_ore"})
 
         def cut(world, *, pos, **kwargs):
-            self.assertEqual(world.held, stone)
-            world.picks[stone] -= 1
+            self.assertEqual(world.held, IRON)
+            world.picks[IRON] -= 1
             return _dig(expose=ORE)(world, pos=pos)
 
         def harvest(world, *, pos, **kwargs):
@@ -480,6 +500,90 @@ class DiamondTests(unittest.TestCase):
         with self.assertRaisesRegex(Replan, "耐久"):
             drive(MineDiamond(count=1), ex, state)
         self.assertEqual(ex.acts, [])
+
+    def test_descent_replaces_worn_pick_on_site_without_blocking_stairs(self):
+        start = (0, -15, 0)
+        ledge = (0, -15, 1)
+        landings = [(i, -15 - i, 0) for i in range(1, 7)]
+        ore = (6, -20, 2)
+        for worksite in ("carried_table", "craft_table", "reuse_table", "craft_fails", "no_iron"):
+            with self.subTest(worksite=worksite):
+                blocks = {(0, -16, 0): "stone", (-1, -15, 0): "stone", ore: "deepslate_diamond_ore"}
+                for x, y, z in landings:
+                    blocks.update({(x, y + dy, z): "deepslate" for dy in (-1, 0, 1, 2)})
+                blocks[0, -16, 1] = "stone"
+                if worksite == "craft_table":
+                    # Fully backed one-block recess; the next stair is in a different column.
+                    blocks.update(dict.fromkeys((ledge, (0, -14, 1), (0, -15, 2),
+                                                (-1, -15, 1), (1, -15, 1)), "deepslate"))
+                if worksite in ("reuse_table", "craft_fails"):
+                    blocks[ledge] = "crafting_table"
+                world = ProspectWorld(start=(0.5, -15.0, 0.5), blocks=blocks, exposures={landings[-1]: (ore,)})
+                world.picks[IRON] = 12
+                world.items.update(iron_ingot=0 if worksite == "no_iron" else 3,
+                                   stick=0 if worksite == "craft_table" else 2)
+                if worksite in ("carried_table", "no_iron"):
+                    world.items["crafting_table"] = 1
+                if worksite == "craft_table":
+                    world.items["oak_log"] = 2
+
+                def place_table(world, *, item, pos, **kwargs):
+                    self.assertEqual((item, tuple(pos)), ("crafting_table", ledge))
+                    self.assertEqual(world.blocks.get(ledge, "air"), "air")
+                    world.items[item] -= 1
+                    world.blocks[ledge] = item
+                    return {"placed": item, "pos": pos}
+
+                def craft(world, *, item, count, **kwargs):
+                    self.assertEqual(tuple(map(floor, world.st["pos"])), start)
+                    self.assertEqual(count, 1)
+                    ingredients, output = {
+                        "oak_planks": ({"oak_log": 1}, 4),
+                        "crafting_table": ({"oak_planks": 4}, 1),
+                        "stick": ({"oak_planks": 2}, 4),
+                        IRON: ({"iron_ingot": 3, "stick": 2}, 1),
+                    }[item]
+                    for ingredient, needed in ingredients.items():
+                        self.assertGreaterEqual(world.items[ingredient], needed)
+                        world.items[ingredient] -= needed
+                    if item == IRON:
+                        self.assertEqual(world.blocks[ledge], "crafting_table")
+                        world.spare_iron.append(250)
+                    world.items[item] = world.items.get(item, 0) + output
+                    return {"crafted": item, "gained": output}
+
+                ex, state = world.session()
+                memo_for(state).set_mine_shaft((0, 20, 0), lowest_y=-15, lowest_pos=start, heading=(1, 0))
+                record_mine_trail(state, [(-0.5, -14, 0.5), (0.5, -15, 0.5)],
+                                  scope=state.world_scope(), extend=True)
+                if worksite == "craft_fails":
+                    world.exposed.append(ledge)
+                    world.queue("craft", ApiError("missing_ingredients"))
+                    with self.assertRaises(MiningToolUnavailable):
+                        drive(MineDiamond(count=1), ex, state)
+                    self.assertEqual(state.pos[1], -15)
+                    self.assertEqual(world.picks[IRON], 12)
+                    world.assert_exhausted()
+                    continue
+                if worksite == "no_iron":
+                    with self.assertRaises(MiningToolUnavailable):
+                        drive(MineDiamond(count=1), ex, state)
+                    self.assertEqual(state.pos[1], -18)
+                    self.assertEqual(world.picks[IRON], 3)
+                    self.assertNotIn("craft", ex.acts)
+                    self.assertNotIn("place", ex.acts)
+                    continue
+                world.queue("craft", *([craft] * (5 if worksite == "craft_table" else 1)))
+                if worksite != "reuse_table":
+                    world.queue("place", place_table)
+                else:
+                    world.exposed.append(ledge)
+                steps = drive(MineDiamond(count=1), ex, state)
+                self.assertEqual([tuple(map(floor, row["pos"])) for row in steps if row["op"] == "move_to"],
+                                 landings)
+                self.assertEqual(state.count("diamond"), 1)
+                self.assertGreater(world.picks[IRON], 230)
+                world.assert_exhausted()
 
     def test_descent_records_lapis_without_mining_before_new_diamond(self):
         deep_ore = (4, -56, -2)

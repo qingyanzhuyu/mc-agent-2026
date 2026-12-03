@@ -2,12 +2,13 @@ import unittest
 from unittest.mock import patch
 
 from mcagent.client import ApiError
+from mcagent.loop.diamond_push import diamond_push_ready
 from mcagent.loop.policy import CampaignPlanner, RulePlanner
 from mcagent.loop.reserve import ReservationBook, reserved_item_counts
 from mcagent.loop.starter_skills import MineStone
 from mcagent.runtime import Replan
 from mcagent.skills import base
-from mcagent.skills.pick_budget import iron_pick_status
+from mcagent.skills.pick_budget import deep_descent_pick_deficit, iron_pick_status, total_iron_pick_durability
 from mcagent.skills.testing import drive
 from tests.test_loop_soak import RichGridWorld
 from tests.test_starter_skills import StoneWorld
@@ -71,6 +72,42 @@ class PickBudgetTests(unittest.TestCase):
                 drive(skill, ex, state)
                 self.assertEqual(state.count("iron_pickaxe"), 1 + first_pick_held)
                 self.assertEqual(state.count("iron_ingot"), 0)
+
+    def test_deep_descent_budget_counts_all_slots_without_counting_held_twice(self):
+        _, state = self.world().session()
+        iron = {"name": "iron_pickaxe", "count": 1, "slot": 0, "durability": [177, 250]}
+        spare = {**iron, "slot": 45, "durability": [243, 250]}
+        diamond = {**spare, "name": "diamond_pickaxe", "durability": [20, 1561]}
+        for inv, total, deficit in (
+            ({"items": [iron], "held": iron}, 177, True),
+            ({"items": [iron], "offhand": spare, "held": iron}, 420, False),
+            ({"items": [iron, spare], "offhand": spare, "held": iron}, 420, False),
+            ({"items": [diamond], "held": diamond}, 20, False),
+        ):
+            with self.subTest(inv=inv):
+                state.set_inventory(inv)
+                self.assertEqual(total_iron_pick_durability(state), total)
+                self.assertIs(deep_descent_pick_deficit(state, 43), deficit)
+        state.set_inventory({"items": [{**iron, "durability": [180, 250]}]})
+        self.assertFalse(deep_descent_pick_deficit(state, -54))
+        self.assertTrue(deep_descent_pick_deficit(state, 43))
+
+    def test_deep_descent_prefers_second_pick_only_when_preparable(self):
+        for materials in ({"iron_ingot": 7, "stick": 2}, {"iron_ingot": 7, "oak_planks": 2},
+                          {"iron_ingot": 2, "stick": 2}, {"iron_ingot": 7}):
+            with self.subTest(materials=materials):
+                world = self.world(iron_pickaxe=1, crafting_table=1, **materials)
+                world.st["pos"] = [0.5, 43.0, 0.5]
+                _, state = world.session()
+                next(row for row in state.inventory["items"] if row["name"] == "iron_pickaxe")["durability"] = [177, 250]
+                prep = materials["iron_ingot"] >= 3 and bool(materials.keys() & {"stick", "oak_planks"})
+                self.assertIs(diamond_push_ready(state, True), not prep)
+                if prep:
+                    planner = CampaignPlanner(strategy="legacy")
+                    planner.record_skill_outcome("craft_iron_gear", ok=True,
+                                                 completed_advs={"minecraft:story/iron_tools"})
+                    skill = planner.select(state, []).skill
+                    self.assertEqual((skill.name, skill.args["item"]), ("craft_gear", "iron_pickaxe"))
 
     def test_low_pick_only_blocks_stone_top_up_at_stock_floor(self):
         world = self.world(iron_pickaxe=1, cobblestone=32)

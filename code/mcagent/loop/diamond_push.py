@@ -4,7 +4,9 @@ import math
 from ..cardhit import card_hit
 from ..skills.items import bare
 from ..skills.mine_return import is_in_known_mine
-from ..skills.pick_budget import iron_pick_count, iron_pick_status
+from ..skills.pick_budget import (
+    IRON_PICK_INGOTS, deep_descent_pick_deficit, iron_pick_count, iron_pick_status, total_iron_pick_durability,
+)
 from ..skills.survival_food import cooked_food_count
 from .subgoals import tool_ready
 
@@ -32,11 +34,25 @@ def diamond_goal_needs_pick(goal_id, state):
 def diamond_push_ready(state, is_day):
     st = state.st
     hp = st.get("health")
-    return (bare(st.get("dimension") or "overworld") == "overworld"
+    pos = st.get("pos")
+    if not (bare(st.get("dimension") or "overworld") == "overworld"
             and not state.inventory_dirty
             and (iron_pick_status(state) == "ok" or tool_ready(state, "pickaxe", "iron", _MIN_PICK_USES))
             and type(hp) in (int, float) and math.isfinite(hp) and diamond_survival_ready(state, hp)
-            and (is_day is True or ((pos := st.get("pos")) and is_in_known_mine(state, pos))))
+            and (is_day is True or (pos and is_in_known_mine(state, pos)))):
+        return False
+    if (state.count("iron_ingot") >= IRON_PICK_INGOTS and isinstance(pos, (list, tuple)) and len(pos) == 3
+            and type(pos[1]) in (int, float) and math.isfinite(pos[1])
+            and total_iron_pick_durability(state) > 0
+            and deep_descent_pick_deficit(state, pos[1])):
+        from .starter_skills import CraftGear
+
+        # The existing core-gear pass already dispatches this restock before armor and goal expansion.
+        spare = CraftGear(item="iron_pickaxe")
+        if spare.can_start(state) and not spare.is_cooling(state):
+            card_hit("C-413", "深钻耐久不足且可补铁镐，暂不加权直推采钻")
+            return False
+    return True
 
 
 def diamond_priority_roi(roi, side_roi):
