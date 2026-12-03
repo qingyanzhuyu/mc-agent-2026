@@ -135,6 +135,12 @@ class GoalSpec:
         return self.prereq_goals
 
     def for_state(self, state: State) -> GoalSpec:
+        if self.id == "enchant_item" and self.gather_fallbacks:
+            if state.count("enchanting_table"):
+                return replace(self, prereq_items=("lapis_lazuli>=1",), gather_fallbacks=())
+            if not state.count("lapis_lazuli"):
+                # Diamond prospecting supplies lapis; don't send a lapis-less enchanter after table inputs.
+                return replace(self, gather_fallbacks=())
         if self.id != FULL_DIAMOND_ARMOR or (item := next_diamond_armor(state)) is None:
             return self
         args = (("item", item),)
@@ -757,7 +763,12 @@ GOALS: tuple[GoalSpec, ...] = (
         score=30,
         skill="enchant_item",
         prereq_goals=("prep_wood", "mine_diamond", "form_obsidian"),
-        prereq_items=("lapis_lazuli>=1",),
+        prereq_items=("lapis_lazuli>=1", "obsidian>=4", "diamond>=2"),
+        gather_when_blocked=True,
+        gather_fallbacks=(
+            ("obsidian>=4", "mine_obsidian", (("count", 4),)),
+            ("diamond>=2", "mine_diamond", (("count", 4),)),
+        ),
         done_advancements=("minecraft:story/enchant_item",),
         budget_s=360.0,
         max_fails_per_ep=2,
@@ -3314,6 +3325,16 @@ def survival_readiness_multiplier(
     if betsy_ready:
         card_hit("C-604", "铁后已有可射弹药与弩或其材料，扣下悬刀排序乘 3.5")
         mult *= 3.5
+
+    if (
+        root_goal.id == "enchant_item"
+        and state.count("lapis_lazuli") >= 1
+        and (st.get("xp_level") or 0) >= 1
+        and ("minecraft:story/form_obsidian" in completed_advs
+             or state.count("obsidian") >= 4 or state.count("enchanting_table") >= 1)
+    ):
+        card_hit("C-623", "青金石、经验与黑曜石进度满足条件，附魔目标排序乘 2.5")
+        mult *= 2.5
 
     return mult
 
