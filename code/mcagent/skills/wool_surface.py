@@ -17,9 +17,12 @@ from .world_memo import memo_for
 
 WOOL_RADIUS = 24
 WOOL_CLEARANCE = 12
+WOOL_SCAN_RADIUS = WOOL_RADIUS + WOOL_CLEARANCE
 WOOL_SIGHTING_S = 10.0
 _FLOCK_RADIUS = 64
 _FLOCK_RETRY_S = 50.0
+_FLOCK_EMPTY_RETRY_S = 180.0
+_FLOCK_KINDS = ("sheep", "sheep_flock")
 _FLOCK_KEY = "wool_landmark"
 
 
@@ -92,7 +95,7 @@ def flock_stance(cell: Cell) -> Point3:
 def nearest_wool_landmark(state, here: Point3) -> Cell | None:
     memo, cache = memo_for(state), voxel_cache_for(state)
     best, limit = None, _FLOCK_RADIUS
-    for kind in ("sheep", "sheep_flock"):
+    for kind in _FLOCK_KINDS:
         for cell in memo.landmarks(kind, dimension="overworld"):
             distance = dist(here, flock_stance(cell))
             if (distance > limit or (best is not None and distance == limit)
@@ -103,8 +106,20 @@ def nearest_wool_landmark(state, here: Point3) -> Cell | None:
     return best
 
 
-def cool_wool_landmark(state, cell: Cell, *, reason: str) -> None:
-    voxel_cache_for(state).mark_unreachable(_FLOCK_KEY, cell, dimension="overworld", ttl_s=_FLOCK_RETRY_S)
+def cool_wool_landmark(state, cell: Cell, *, reason: str, scan_origin: Point3 | None = None) -> None:
+    """Broaden the cooldown only when given the origin of a confirmed empty surface scan."""
+    cache = voxel_cache_for(state)
+    if scan_origin is None:
+        cache.mark_unreachable(_FLOCK_KEY, cell, dimension="overworld", ttl_s=_FLOCK_RETRY_S)
+    else:
+        memo = memo_for(state)
+        cells = {cell}
+        for kind in _FLOCK_KINDS:
+            cells.update(p for p in memo.landmarks(kind, dimension="overworld")
+                         if dist(scan_origin, flock_stance(p)) <= WOOL_SCAN_RADIUS)
+        for p in cells:
+            cache.mark_unreachable(_FLOCK_KEY, p, dimension="overworld", ttl_s=_FLOCK_EMPTY_RETRY_S)
+        card_hit("C-567", f"复扫无羊，暂缓扫描范围内 {len(cells)} 个羊群地标 {_FLOCK_EMPTY_RETRY_S:g} 秒")
     card_hit("C-430", f"暂缓羊群地标：{reason}")
 
 

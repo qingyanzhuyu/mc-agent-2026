@@ -15,7 +15,7 @@ from .mine_return import is_in_known_mine
 from .sightline import ENTITY_EYE_REACH, block_cell, eye_pos, eye_to_point_dist, feet_pos, point3, ray_clear_to_point
 from .survival_camp import _WOOLS, needs_wool_for_bed, same_color_wool_count
 from .wool_surface import (
-    WOOL_CLEARANCE, WOOL_RADIUS, WOOL_SIGHTING_S, cool_wool_landmark, flock_stance,
+    WOOL_CLEARANCE, WOOL_RADIUS, WOOL_SCAN_RADIUS, WOOL_SIGHTING_S, cool_wool_landmark, flock_stance,
     hostile_near_segment, nearest_wool_landmark, surface_cell, wool_hunt_blocker,
     wool_landmark_window, wool_opportunity, wool_sheep,
 )
@@ -59,7 +59,7 @@ def wool_pickup(state, gained, eid, mode):
     return rec("wool_pickup", gained=gained, same_color=same_color, entity_id=eid, mode=mode)
 
 
-def _scene(ex, state, status, *, kind="sheep", radius=WOOL_RADIUS + WOOL_CLEARANCE):
+def _scene(ex, state, status, *, kind="sheep", radius=WOOL_SCAN_RADIUS):
     scope, observed_at = state.world_scope(), monotonic()
     try:
         result = ex.client.get_entities(radius=radius, types=[kind] if kind == "hostile" else [kind, "hostile"])
@@ -130,25 +130,27 @@ def collect_wool_drops(ex, state, targets, *, deadline, refresh, move=None):
 
 
 def _flock_leg(ex, state, st, rows, seen_at, flock, deadline, move, validate):
+    """Return the requested arrival radius if a leg was attempted, so the rescan can verify arrival."""
     here, target = feet_pos(st), flock_stance(flock)
     distance = dist(here, target)
     if distance <= 2:
         cool_wool_landmark(state, flock, reason="已在地标旁，未发现可取毛的羊")
-        return False
+        return None
     if not surface_cell(state, ex.client, here):
-        return False
+        return None
     if not surface_cell(state, ex.client, target):
         cool_wool_landmark(state, flock, reason="地标未确认干燥地表站位")
-        return False
+        return None
     if distance > WOOL_RADIUS:
         rows, seen_at = _scene(ex, state, st, kind="hostile", radius=ceil(distance + WOOL_CLEARANCE))
     if (seen_at is None or hostile_near_segment(rows, here, target)
             or monotonic() - seen_at >= WOOL_SIGHTING_S or monotonic() >= deadline):
-        return False
+        return None
     validate(st)
     card_hit("C-430", "近场无羊，向台账羊群走一段后复扫")
-    yield from move(target, WOOL_CLEARANCE if distance > WOOL_RADIUS else 2, 14.0, "wool_landmark")
-    return True
+    rng = WOOL_CLEARANCE if distance > WOOL_RADIUS else 2
+    yield from move(target, rng, 14.0, "wool_landmark")
+    return rng
 
 
 def _blocked():
@@ -307,7 +309,7 @@ def gather_bed_wool(ex, state, st, deadline, *, dedicated, weapon, settle_hop, a
     attempted = set() if attempted is None else attempted
     failed = harvested = gained = 0
     followed_flock = None
-    rescan_flock = False
+    rescan_range = None
     while (monotonic() < deadline and failed < max_failures
            and (max_kills is None or harvested < max_kills)
            and needs_wool_for_bed(state, accept_shears=not dedicated)):
@@ -317,10 +319,14 @@ def gather_bed_wool(ex, state, st, deadline, *, dedicated, weapon, settle_hop, a
         here = feet_pos(st)
         rows, seen_at = _scene(ex, state, st)
         sheep = [(distance, e) for e in rows if wool_sheep(e) and (distance := dist(here, e["pos"])) <= WOOL_RADIUS]
-        if rescan_flock:
+        if rescan_range is not None:
             if not sheep and seen_at is not None and not is_in_known_mine(state, here):
-                cool_wool_landmark(state, followed_flock, reason="接近后复扫未发现可取毛的羊")
-            rescan_flock = False
+                arrived = dist(here, flock_stance(followed_flock)) <= rescan_range
+                empty = not any(bare(row.get("name")) == "sheep" for row in rows)
+                scan_origin = here if arrived and empty and surface_cell(state, ex.client, here) else None
+                cool_wool_landmark(state, followed_flock, reason="接近后复扫未发现可取毛的羊",
+                                   scan_origin=scan_origin)
+            rescan_range = None
         choices = [(*sheep_priority(state, e), distance, e["id"]) for distance, e in sheep
                    if e["id"] not in attempted
                    and (anchor is None or dist(anchor, e["pos"]) <= WOOL_RADIUS)
@@ -328,10 +334,11 @@ def gather_bed_wool(ex, state, st, deadline, *, dedicated, weapon, settle_hop, a
         if not choices:
             if (dedicated and followed_flock is None and not sheep and seen_at is not None
                     and wool_landmark_window(state, st) and not is_in_known_mine(state, here)
-                    and (flock := nearest_wool_landmark(state, here)) is not None
-                    and (yield from _flock_leg(ex, state, st, rows, seen_at, flock, deadline, move, validate))):
-                followed_flock, rescan_flock = flock, True
-                continue
+                    and (flock := nearest_wool_landmark(state, here)) is not None):
+                rescan_range = yield from _flock_leg(ex, state, st, rows, seen_at, flock, deadline, move, validate)
+                if rescan_range is not None:
+                    followed_flock = flock
+                    continue
             break
         cooldowns = sheep_cooldowns(state)
         # Fresh targets win; if all are cooling, try the oldest failure first.

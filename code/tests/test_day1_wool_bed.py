@@ -11,6 +11,8 @@ from mcagent.runtime import EnvBlocked, Replan
 from mcagent.skills import make
 from mcagent.skills.survival_camp import _shear_for_wool
 from mcagent.skills.testing import drive
+from mcagent.skills.voxel_cache import voxel_cache_for
+from mcagent.skills.wool_surface import nearest_wool_landmark
 from mcagent.skills.world_memo import memo_for
 from test_sprint1_survival_food import FoodWorld, _animal, _hostile
 from test_survival import SLEEP, progress
@@ -115,7 +117,7 @@ class Day1WoolBedTests(unittest.TestCase):
     def setUp(self):
         self.enterContext(patch.dict("mcagent.skills.base._COOLDOWN", clear=True))
 
-    def test_afternoon_dispatches_to_nearest_reachable_flock_then_cools_empty_landmark(self):
+    def test_afternoon_empty_flock_rescan_cools_all_landmarks_in_scan(self):
         flock = (35, 64, 0)
         world = WoolWorld(items={"stone_pickaxe": 0, "oak_planks": 3, "crafting_table": 1},
                           time_of_day=9000, blocks={(35, 63, 0): "grass_block"})
@@ -123,9 +125,11 @@ class Day1WoolBedTests(unittest.TestCase):
         memo = memo_for(state)
         memo.record_landmark("sheep", flock)
         memo.record_landmark("sheep_flock", flock)
+        memo.record_landmark("sheep", (47, 64, 0))
+        memo.record_landmark("sheep_flock", (71, 64, 0))  # exactly 36 blocks from the rescan
         memo.record_landmark("sheep_flock", (26, 64, 0))
         memo.mark_unreachable((26, 64, 0))
-        memo.record_landmark("sheep", (65, 64, 0))
+        memo.record_landmark("sheep", (100, 64, 0))
         memo.record_landmark("sheep", (27, 64, 0), dimension="the_nether")
         sight(world, state)
         self.assertTrue(day_bed_prep_ready(state, state.snapshot(), ()))
@@ -133,18 +137,45 @@ class Day1WoolBedTests(unittest.TestCase):
         skill = rules.choose_for_objective(state).skill
         self.assertTrue(dispatch_wool(skill), skill)
         before = len(world.calls)
-        with self.assertRaises(EnvBlocked) as blocked:
-            drive(skill, ex, state)
-        self.assertEqual(blocked.exception.wake_on, "cooldown")
+        with patch.object(voxel_cache_for(state), "_clock", return_value=100.0) as clock:
+            with self.assertRaises(EnvBlocked) as blocked:
+                drive(skill, ex, state)
+            self.assertEqual(blocked.exception.wake_on, "cooldown")
+            self.assertFalse(day_bed_prep_ready(state, state.snapshot(), ()))
+            self.assertFalse(make("gather_food", {"for_wool": True}).can_start(state))
+            self.assertIsNone(nearest_wool_landmark(state, state.pos))
+            clock.return_value = 279.0
+            self.assertFalse(day_bed_prep_ready(state, state.snapshot(), ()))
+            self.assertEqual(nearest_wool_landmark(state, (36.5, 64, 0.5)), (100, 64, 0))
+            clock.return_value = 280.0
+            self.assertTrue(day_bed_prep_ready(state, state.snapshot(), ()))
+            self.assertEqual(nearest_wool_landmark(state, state.pos), flock)
         calls = world.calls[before:]
         self.assertEqual([tuple(args["pos"]) for op, args in calls if op == "move_to"], [(35.5, 64, 0.5)])
         after_move = next(i for i, (op, _) in enumerate(calls) if op == "move_to")
-        self.assertTrue(any(op == "get_entities" for op, _ in calls[after_move + 1:]))
+        self.assertTrue(any(op == "get_entities" and args["radius"] == 36
+                            for op, args in calls[after_move + 1:]))
         self.assertFalse(world.attacked)
-        world.st["pos"] = [0.5, 64, 0.5]
-        state.set_status(world.status())
-        self.assertFalse(day_bed_prep_ready(state, state.snapshot(), ()))
-        self.assertFalse(make("gather_food", {"for_wool": True}).can_start(state))
+
+    def test_flock_cools_only_the_target_if_unreached_unsafe_or_rescan_sees_sheep(self):
+        flock, neighbor = (35, 64, 0), (47, 64, 0)
+        for obstacle in ("unreached", "wet_target", "sheep_outside_hunt_radius"):
+            with self.subTest(obstacle=obstacle):
+                world = WoolWorld(pos=(13.5, 64, 0.5), time_of_day=9000,
+                                  blocks={(35, 63, 0): "water" if obstacle == "wet_target" else "stone"},
+                                  entities=[sheep(1, 64.5)] if obstacle == "sheep_outside_hunt_radius" else [])
+                ex, state = world.session()
+                memo = memo_for(state)
+                memo.record_landmark("sheep", flock)
+                memo.record_landmark("sheep_flock", neighbor)
+                move_error = ApiError("path_not_found", "flock unreachable") if obstacle == "unreached" else None
+                with (patch.object(voxel_cache_for(state), "_clock", return_value=100.0) as clock,
+                      patch.object(world, "move_to", wraps=world.move_to, side_effect=move_error)):
+                    with self.assertRaises(EnvBlocked):
+                        drive(make("gather_food", {"for_wool": True}), ex, state)
+                    self.assertEqual(nearest_wool_landmark(state, state.pos), neighbor)
+                    clock.return_value = 150.0
+                    self.assertEqual(nearest_wool_landmark(state, state.pos), flock)
 
     def test_morning_shears_dispatch_to_flock_and_collect_wool_without_killing(self):
         class ShearWorld(WoolWorld):
