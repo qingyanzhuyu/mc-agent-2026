@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING, Any, Mapping, Sequence
 
 from ..cardhit import card_hit
 from ..runtime import Replan
+from ..skills.archaeology_sniffer import _sherd_count
 from ..skills.combat import DeflectSkeletonArrow, HuntMob, _allowed_vanilla_hostiles
 from ..skills.combat_scene import (
     MIN_COMBAT_HEALTH, SKELETONS, _aim, _hostile_pack_size, _hostiles_near, _hostiles_near_target, _live_hostile,
@@ -96,7 +97,7 @@ def immediate_opportunity_ready(goal_id: str, state: State, status: Mapping[str,
     )
 
 
-def local_entity_or_sleep_reason(
+def local_opportunity_reason(
     goal: GoalSpec, state: State, status: Mapping[str, Any], memo: WorldResourceMemo, *, completed_advs=(),
 ) -> str:
     if goal.id in HIVE_GOALS and not _has_hive_opportunity(goal, state, status, memo):
@@ -119,6 +120,19 @@ def local_entity_or_sleep_reason(
                 and state.count("shield") and not _has_skeleton_opportunity(state, status, memo)):
             card_hit("C-335", "持盾但未观察到骷髅，挂起 deflect_arrow")
             return "附近未观察到骷髅，暂不切入挡箭"
+        return ""
+
+    if goal.id == "craft_decorated_pot_using_only_sherds":
+        dim = state.world_scope()[0]
+        if (memo.has_landmark("trial_chambers", dimension=dim)
+                and not memo.has_landmark("archaeology", dimension=dim)
+                and _sherd_count(state) < 4
+                and not any(
+                    not memo.is_blocked(pos, dimension=dim, category="landmark")
+                    for pos in memo.landmarks("trial_chambers", dimension=dim, visited_only=True)
+                )):
+            card_hit("C-512", "四陶片仅有试炼密室线索，缺少走通的入口，暂缓派发")
+            return "尚未登记走通的试炼密室入口；待确认入口、发现考古点或备齐四片陶片后再做"
         return ""
 
     if goal.id == "sleep_in_bed" and goal.skill == SleepInBed.name:
@@ -210,7 +224,7 @@ def chain_opportunity_reason(
 ) -> tuple[str, str] | None:
     """返回阻塞节点 id 和诊断；瞬时机会缺失不写入失败台账。"""
     for node in reversed(chain):
-        reason = objective_opportunity_reason(node, status) or local_entity_or_sleep_reason(
+        reason = objective_opportunity_reason(node, status) or local_opportunity_reason(
             node, state, status, memo, completed_advs=completed_advs,
         )
         if reason:

@@ -332,6 +332,68 @@ class ExpandableObjectiveMenuTests(unittest.TestCase):
         memo.mark_unreachable(near)
         self.assertFalse(_has_hive_opportunity(wax, self.state, self.status, memo))
 
+    def test_trial_and_pale_garden_campaign_routes_wait_for_iron_tools(self):
+        ids = ("minecraft_trials_edition", "who_needs_rockets",
+               "craft_decorated_pot_using_only_sherds", "heart_transplanter")
+        ledger = tuple(GOAL_MAP[gid] for gid in ids)
+        daylight = {**self.status, "is_day": True, "time_of_day": 5000}
+        self.state.set_status({**daylight, "health": 5.1})
+        self.inventory(stone_pickaxe=1, wooden_pickaxe=1, stone_axe=1)
+        memo = memo_for(self.state)
+        memo.record_landmark("trial_chambers", [366, 20, 0])
+        memo.record_landmark("pale_garden", [366, 64, 0])
+        eligible, _ = collect_objective_candidates(self.state, ledger=ledger)
+        self.assertEqual(eligible, [])
+
+        # Make all routes expandable apart from the campaign stage gate.
+        self.state.set_status(daylight)
+        memo.record_landmark("trial_chambers", [10, 63, 0], meta={"visited": True})
+        memo.ingest_find_blocks({"blocks": [{"name": "creaking_heart", "pos": [12, 64, 0]}]})
+        eligible, _ = collect_objective_candidates(self.state, ledger=ledger)
+        self.assertEqual(eligible, [])
+        for gid in ids:
+            with self.subTest(gid=gid):
+                obj, errors = resolve_objective({"goal_id": gid}, self.state, ledger=ledger)
+                self.assertIsNone(obj)
+                self.assertIn("铁器阶段未解锁", errors[0])
+        focused, _ = collect_objective_candidates(self.state, ledger=ledger, focus_goals="who_needs_rockets")
+        self.assertIn("who_needs_rockets", {row.goal_id for row in focused})
+
+        self.inventory(iron_pickaxe=1, stone_axe=1)
+        eligible, _ = collect_objective_candidates(self.state, ledger=ledger)
+        self.assertEqual({row.goal_id for row in eligible}, set(ids))
+
+    def test_trial_pottery_waits_for_a_visited_entry_or_an_alternative(self):
+        gid = "craft_decorated_pot_using_only_sherds"
+        ledger = (GOAL_MAP[gid],)
+        self.inventory(iron_pickaxe=1)
+        self.state.set_status({**self.status, "is_day": True, "time_of_day": 5000})
+        memo = memo_for(self.state)
+        trial = (10, 63, 0)
+        memo.record_landmark("trial_chambers", trial)
+        memo.record_landmark("trial_chambers", trial, dimension="the_nether", meta={"visited": True})
+        self.assert_suspended_for_opportunity(
+            gid, "site_seen:trial_chambers_entrance", "尚未登记走通的试炼密室入口", ledger=ledger,
+        )
+        self.assertIsNone(CampaignPlanner(ledger=ledger).rule_objective(self.state))
+
+        self.inventory(iron_pickaxe=1, angler_pottery_sherd=4)
+        eligible, _ = collect_objective_candidates(self.state, ledger=ledger)
+        self.assertEqual([row.goal_id for row in eligible], [gid])
+        self.inventory(iron_pickaxe=1)
+
+        memo.record_landmark("trial_chambers", trial, meta={"visited": True})
+        eligible, _ = collect_objective_candidates(self.state, ledger=ledger)
+        self.assertEqual([row.goal_id for row in eligible], [gid])
+        memo.mark_unreachable(trial, category="landmark")
+        eligible, _ = collect_objective_candidates(self.state, ledger=ledger)
+        self.assertEqual(eligible, [])
+
+        self.inventory(iron_pickaxe=1, brush=1)
+        memo.record_landmark("archaeology", [4, 64, 2])
+        eligible, _ = collect_objective_candidates(self.state, ledger=ledger)
+        self.assertEqual([row.goal_id for row in eligible], [gid])
+
     def test_remote_fingerprints_and_biome_visits_do_not_offer_side_targets(self):
         ids = ("heart_transplanter", "wax_on", "brush_armadillo", "tadpole_in_a_bucket")
         ledger = tuple(GOAL_MAP[gid] for gid in ids)

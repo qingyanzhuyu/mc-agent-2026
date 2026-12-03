@@ -997,8 +997,10 @@ class WorldResourceMemo:
                 return any(bool(items) for (d, _), items in self._landmarks.items() if d == dim)
             return bool(self._landmarks.get((dim, k)))
 
-    def landmarks(self, kind: Optional[str] = None, *, dimension: str = "overworld") -> list[tuple[int, int, int]]:
-        """查询指定维度（及可选地标类型）已记录的地标整数格坐标列表。"""
+    def landmarks(
+        self, kind: Optional[str] = None, *, dimension: str = "overworld", visited_only: bool = False,
+    ) -> list[tuple[int, int, int]]:
+        """查询地标整数格坐标；visited_only 排除只有指纹、没有到访记录的锚点。"""
         dim = _norm_dim(dimension)
         k = bare(kind).strip().lower() if kind is not None else None
         if kind is not None and not k:
@@ -1009,9 +1011,10 @@ class WorldResourceMemo:
                     tuple(cell)
                     for (d, _), items in self._landmarks.items()
                     if d == dim
-                    for cell, _ in items
+                    for cell, meta in items if not visited_only or meta.get("visited") is True
                 ]
-            return [tuple(cell) for cell, _ in self._landmarks.get((dim, k), ())]
+            return [tuple(cell) for cell, meta in self._landmarks.get((dim, k), ())
+                    if not visited_only or meta.get("visited") is True]
 
     def landmark_accesses(
         self, kind: str, *, dimension: str = "overworld",

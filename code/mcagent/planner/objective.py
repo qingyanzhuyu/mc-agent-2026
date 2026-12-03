@@ -39,6 +39,7 @@ _OPPORTUNITY_WAKE = {
     "wax_on": ("site_seen:bee_nest", "bee_nest"),
     "lava_bucket": ("site_seen:lava", "lava"),
     "deflect_arrow": ("entity_seen:skeleton", "skeleton"),
+    "craft_decorated_pot_using_only_sherds": ("site_seen:trial_chambers_entrance", "trial_chambers_entrance"),
 }
 OBJECTIVE_MENU_HEADER = (
     "只选「可选目标」列表中的目标；「被挂起目标」说明它们现在为什么做不了。\n"
@@ -227,9 +228,9 @@ def _local_opportunity_suspension(
     goal: "GoalSpec", node: "GoalSpec", state: State, status: Mapping[str, Any], memo: WorldResourceMemo, *,
     completed_advs=(),
 ) -> Optional[SuspendedGoalInfo]:
-    from ..loop.objective_opportunities import local_entity_or_sleep_reason
+    from ..loop.objective_opportunities import local_opportunity_reason
 
-    if not (reason := local_entity_or_sleep_reason(node, state, status, memo, completed_advs=completed_advs)):
+    if not (reason := local_opportunity_reason(node, state, status, memo, completed_advs=completed_advs)):
         return None
     if node is not goal:
         reason = f"前置「{node.title}」：{reason}"
@@ -332,7 +333,7 @@ def campaign_tier_exclusions(
     state: State, ledger_map: Mapping[str, "GoalSpec"], completed_advs: Collection[str],
 ) -> dict[str, str]:
     """返回本拍战役不可选的战略根及原因；定向测试与战术展开不调用。"""
-    from ..loop.goals import IRON_OR_BETTER_PICKS
+    from ..loop.goals import IRON_OR_BETTER_PICKS, goal_landmarks_satisfied
 
     pick = best_pickaxe(state)
     if (
@@ -359,7 +360,8 @@ def campaign_tier_exclusions(
                     pending.append(gid)
         return seen
 
-    late = downstream("iron_tools", "mine_diamond", "form_obsidian", "enter_the_nether", "enchant_item")
+    side_roots = ("minecraft_trials_edition", "craft_decorated_pot_using_only_sherds", "heart_transplanter")
+    late = downstream("iron_tools", "mine_diamond", "form_obsidian", "enter_the_nether", "enchant_item", *side_roots)
     late.remove("iron_tools")  # 铁镐是阶段出口，不屏蔽它本身。
     blocked = dict.fromkeys(late, "铁器阶段未解锁（需铁及以上镐、铁镐进度、钻石或黑曜石）")
     if pick not in STONE_OR_BETTER_PICKS and "minecraft:story/upgrade_tools" not in completed_advs:
@@ -368,6 +370,10 @@ def campaign_tier_exclusions(
         for goal in ledger_map.values():
             if goal.tier != "T0_PREP" and (goal.tier != "T1" or goal.id in after_stone):
                 blocked.setdefault(goal.id, "石器阶段未解锁（需石及以上镐或石镐进度）")
+    else:
+        for gid in side_roots:
+            if (goal := ledger_map.get(gid)) is not None and goal_landmarks_satisfied(goal, memo_for(state), state=state):
+                card_hit("C-512", f"石器期屏蔽已有地标的支线 {gid} 及其下游")
     return blocked
 
 
