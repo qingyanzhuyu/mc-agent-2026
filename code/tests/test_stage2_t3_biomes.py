@@ -4,13 +4,14 @@ from __future__ import annotations
 import math
 import unittest
 from copy import deepcopy
+from itertools import takewhile
 from unittest.mock import patch
 
 from mcagent.client import ApiError
 from mcagent.loop.goals import GOAL_MAP, check_item_expr
 from mcagent.runtime import EnvBlocked, Replan, State, _EarlyMoveStall
 from mcagent.skills import landmark_nav, t3_biomes, t4_quick_exploits
-from mcagent.skills.buried_landmark import BuriedTravel, is_buried
+from mcagent.skills.buried_landmark import BuriedRouteBlocked, BuriedTravel, is_buried
 from mcagent.skills.landmark_nav import goto_known_landmark_or_biome
 from mcagent.skills.registry import REGISTRY, contract_errors
 from mcagent.skills.scripted_world import ScriptedWorld
@@ -382,6 +383,74 @@ class LandmarkNavigationTests(unittest.TestCase):
 
 
 class BuriedBiomeNavigationTests(unittest.TestCase):
+    def _descend_until(self, world, target, stop_y, *, kind="deep_dark"):
+        ex, state = world.session()
+        route = [tuple(map(math.floor, state.pos))]
+        excavation = BuriedTravel(ex, state, kind, state.st).excavate(route, target)
+        try:
+            drive(takewhile(lambda _: world.st["pos"][1] > stop_y, excavation), ex)
+        finally:
+            excavation.close()
+        self.assertEqual(world.st["pos"][1], stop_y)
+
+    def test_thin_snow_on_all_four_treads_allows_a_supported_first_step(self):
+        class SnowWorld(BiomeWorld):
+            def get_block(self, pos):
+                block = super().get_block(pos)
+                return {**block, "properties": {"layers": 1}} if block["name"] == "snow" else block
+
+        blocks = _flat_floor(y=62)
+        snow = {(1, 64, 0), (-1, 64, 0), (0, 64, 1), (0, 64, -1)}
+        blocks.update(dict.fromkeys(snow, "snow"))
+        world = SnowWorld(blocks=blocks, items={"stone_pickaxe": 1})
+        self._descend_until(world, (0, 48, 0), 63)
+        landing = tuple(map(math.floor, world.st["pos"]))
+        self.assertIn((landing[0], 64, landing[2]), snow - world.blocks.keys())
+        self.assertEqual(world.blocks[landing[0], 62, landing[2]], "stone")
+
+    def test_fingerprint_scan_starts_only_within_fourteen_levels_of_target(self):
+        target = (0, -30, 0)
+        for start_y, stop_y, scan_levels in ((120, 110, []), (-15, -17, [-16])):
+            with self.subTest(start_y=start_y):
+                class ScanWorld(BiomeWorld):
+                    def find_blocks(self, *args, **kwargs):
+                        if kwargs.get("radius") == 10:
+                            scan_levels_seen.append(self.st["pos"][1])
+                        return super().find_blocks(*args, **kwargs)
+
+                scan_levels_seen = []
+                blocks = {(x, y, z): "stone"
+                          for x in range(-3, 4) for y in range(stop_y - 1, start_y) for z in range(-3, 4)}
+                world = ScanWorld(pos=(0.5, start_y, 0.5), blocks=blocks,
+                                  items={"stone_pickaxe": 1, "cobblestone": 8})
+                self._descend_until(world, target, stop_y)
+                self.assertEqual(scan_levels_seen, scan_levels)
+
+    def test_cave_breach_is_plugged_then_descent_switches_to_a_safe_column(self):
+        for kind, count, expect_plug in (("deep_dark", 4, True), ("deep_dark", 3, False),
+                                         ("trial_chambers", 4, False)):
+            with self.subTest(kind=kind, count=count):
+                blocks = _flat_floor(y=62)
+                blocks[2, 63, 0] = "cave_air"
+                world = BiomeWorld(blocks=blocks, items={"stone_pickaxe": 1, "cobblestone": count})
+                self._descend_until(world, (0, 48, 0), 63, kind=kind)
+                self.assertEqual(world.blocks.get((1, 63, 0)), "cobblestone" if expect_plug else None)
+                self.assertEqual(tuple(map(math.floor, world.st["pos"])),
+                                 (0, 63, 1) if expect_plug else (1, 63, 0))
+
+    def test_avoid_vibration_reports_buried_cooldown_when_all_anchors_are_cooling(self):
+        world = BiomeWorld(items={"stone_pickaxe": 1})
+        ex, state = world.session()
+        memo = memo_for(state)
+        for cell in ((0, -30, 0), (10, -30, 0)):
+            memo.record_landmark("deep_dark", cell)
+            memo.mark_unreachable(cell, category="landmark", error_code="buried_route_blocked", cooldown_s=180)
+        with self.assertRaisesRegex(BuriedRouteBlocked, "冷却") as failure:
+            drive(BiomeQuickAction(action="avoid_vibration"), ex, state)
+        self.assertEqual(failure.exception.wake_on, "cooldown")
+        self.assertEqual(failure.exception.missing_predicate, "buried_access:deep_dark")
+        self.assertEqual(ex.acts, [])
+
     def test_underground_landmarks_use_twelve_block_depth_threshold(self):
         st = {"pos": [0.5, 64, 0.5]}
         for kind in ("lush_caves", "deep_dark", "amethyst_geode"):
@@ -451,9 +520,9 @@ class BuriedBiomeNavigationTests(unittest.TestCase):
             for z in range(-2, 3):
                 blocks[(x, 49, z)] = "calcite"
                 blocks[(x, 52, z)] = "smooth_basalt"
-                del blocks[(x, 50, z)], blocks[(x, 51, z)]
+                blocks[(x, 50, z)] = blocks[(x, 51, z)] = "cave_air"
         blocks[target] = "amethyst_cluster"
-        world = BiomeWorld(blocks=blocks, items={"stone_pickaxe": 1})
+        world = BiomeWorld(blocks=blocks, items={"stone_pickaxe": 1, "cobblestone": 8})
         ex, state = world.session()
         memo = memo_for(state)
         memo.record_landmark("amethyst_geode", target)

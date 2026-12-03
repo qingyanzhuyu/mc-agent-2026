@@ -4,15 +4,19 @@ from __future__ import annotations
 import math
 import time
 from collections.abc import Generator, Sequence
+from contextlib import closing
 
 from ..cardhit import card_hit
 from ..runtime import EnvBlocked, Executor, Replan, State
 from .base import failure, rec
 from .field import scan_blocks
-from .items import NAV_FAIL_CODES, SOLID_SUPPORT, bare
+from .items import AIR, NAV_FAIL_CODES, SOLID_SUPPORT, bare, total_placeable
 from .mine_return import record_mine_trail
 from .mine_shaft import horizontal_step, safe_horizontal_cell, shaft_waypoints
-from .mining import MineStepUnsafe, MiningToolUnavailable, dry_footing, mine_step, _footing, _safe_footing, safe_mine_column
+from .mining import (
+    SURFACE_MINE_COVER, MineStepUnsafe, MiningToolUnavailable, _CLEAR_WITH_COVER, _footing,
+    _safe_footing, dry_footing, mine_step, safe_mine_column,
+)
 from .mining_terrain import mining_blocks
 from .nav import NavRouteBlocked
 from .night_shelter import safe_for_night_work
@@ -51,6 +55,7 @@ _TURNS = ((1, 0), (0, 1), (-1, 0), (0, -1))
 _MAX_ROUTE_CELLS = 192
 _MAX_ROOF_BYPASS = 8
 _MIN_BURIED_DEPTH = 12
+_FINGERPRINT_SCAN_HEIGHT = 14
 _ACCESS_RETRY_S = (90.0, 300.0, 600.0)
 
 
@@ -146,15 +151,17 @@ def _room_at(
 
 def _safe_descent(
     ex: Executor, landing: Cell, seen: set[Cell], supports: set[Cell], *, solid: frozenset[str],
+    surface: bool = False,
 ) -> bool:
     x, y, z = landing
     return (landing not in seen
             and not any((x, y + dy, z) in supports for dy in (0, 1, 2))
-            and safe_mine_column(ex, landing, solid=solid, force=True))
+            and safe_mine_column(ex, landing, solid=solid, force=True, surface=surface))
 
 
 def _bypass_roof(
     ex: Executor, cell: Cell, target: Cell, seen: set[Cell], supports: set[Cell], *, solid: frozenset[str],
+    surface: bool = False,
 ) -> list[Cell]:
     """Find a level detour to a supported drop beyond the four rejected neighbors."""
     x, y, z = cell
@@ -166,7 +173,7 @@ def _bypass_roof(
             if math.hypot(xx - target[0], zz - target[2]) > _MAX_ROOF_BYPASS:
                 break
             down, flat = (xx, y - 1, zz), (xx, y, zz)
-            if lateral and _safe_descent(ex, down, seen, supports, solid=solid):
+            if lateral and _safe_descent(ex, down, seen, supports, solid=solid, surface=surface):
                 options.append(lateral)
                 break
             if (flat in seen or flat in supports or (xx, y + 1, zz) in supports
@@ -281,17 +288,33 @@ class BuriedTravel:
         complete = False
         resumable = True
         detour: list[Cell] = []
+        skipped_scan = False
 
         def before_action(st: dict, cut: Cell | None) -> None:
             if self.check(st) != route[-1]:
                 raise self.blocked("开凿站位已偏离")
             if cut is not None and (cut in supports or _protected(state, cut)
-                                    or not can_reach_block(ex, st, cut, reject_waterlogged=True)):
+                                    or not can_reach_block(ex, st, cut, reject_waterlogged=True,
+                                                           passable=_CLEAR_WITH_COVER if surface else AIR)):
                 raise MineStepUnsafe("cut", "开凿会破坏既有台阶承重，或切点受保护、不可达")
+
+        def trace_steps(steps: Generator[dict, None, object], *, surface_cut: bool = False) -> Generator[dict, None, None]:
+            with closing(steps):
+                for step in steps:
+                    if surface_cut and bare((step.get("result") or {}).get("dug")) in SURFACE_MINE_COVER:
+                        card_hit("C-803", f"{kind} 起挖清除地表雪层或地被")
+                    if step.get("reason") == "plug_cave_breach" and not step.get("error_code"):
+                        card_hit("C-803", f"{kind} 封堵开凿时暴露的自然洞口")
+                    yield step
 
         try:
             while len(route) < _MAX_ROUTE_CELLS:
-                hits = scan_blocks(ex, state, types=FINGERPRINTS[kind], radius=10, verify=False)["blocks"]
+                hits = []
+                if horizontal_only or route[-1][1] <= target[1] + _FINGERPRINT_SCAN_HEIGHT:
+                    hits = scan_blocks(ex, state, types=FINGERPRINTS[kind], radius=10, verify=False)["blocks"]
+                elif not skipped_scan:
+                    card_hit("C-803", f"{kind} 高处下掘跳过远离目标层的指纹扫描")
+                    skipped_scan = True
                 st = state.st
                 x, y, z = self.check(st)
                 if (x, y, z) != route[-1]:
@@ -301,6 +324,9 @@ class BuriedTravel:
                     card_hit("C-415", f"{kind} 已踏入有支撑净空的结构入口，停止开挖")
                     return
                 landing = None
+                surface = len(route) <= 3 and not horizontal_only
+                # Once a fingerprint is in scan range, a breach may be the room entrance.
+                seal_incidental_caves = kind in CAVE_LANDMARK_FINGERPRINTS and not hits
                 if not detour and not horizontal_only and y > target[1]:
                     # Keep the previous turn order to break equal horizontal distances.
                     turns = sorted(_TURNS[heading:] + _TURNS[:heading],
@@ -308,14 +334,19 @@ class BuriedTravel:
                     last_unsafe = None
                     for dx, dz in turns:
                         candidate = (x + dx, y - 1, z + dz)
-                        if not _safe_descent(ex, candidate, visited, supports, solid=self.solid):
+                        if not _safe_descent(ex, candidate, visited, supports, solid=self.solid, surface=surface):
                             continue
                         try:
-                            yield from mine_step(ex, state, candidate, solid=self.solid, collect_ores=(),
-                                                 plug_caves=False, before_action=before_action)
+                            yield from trace_steps(mine_step(
+                                ex, state, candidate, solid=self.solid, collect_ores=(),
+                                plug_caves=seal_incidental_caves and total_placeable(state) >= 4,
+                                before_action=before_action, surface=surface,
+                            ), surface_cut=surface)
                         except MineStepUnsafe as err:
                             fresh = state.refresh_status(ex.client, max_age_s=0, force_network=True)
-                            if self.check(fresh) != route[-1] or not dry_footing(ex, route[-1], self.solid):
+                            if self.check(fresh) != route[-1] or not dry_footing(
+                                ex, route[-1], self.solid, surface=surface,
+                            ):
                                 raise
                             last_unsafe = err
                             continue
@@ -327,7 +358,8 @@ class BuriedTravel:
                         heading = (_TURNS.index((dx, dz)) + 1) % len(_TURNS)
                         break
                     else:
-                        detour = _bypass_roof(ex, route[-1], target, visited, supports, solid=self.solid)
+                        detour = _bypass_roof(ex, route[-1], target, visited, supports,
+                                              solid=self.solid, surface=surface)
                         if not detour:
                             reason = f"阶梯列有流体、未知格或缺少承重，四向及侧壁绕行均不可用: {route[-1]}"
                             if last_unsafe is not None:
@@ -345,8 +377,11 @@ class BuriedTravel:
                             raise self.blocked("抵达指纹层但未找到可步入的结构空腔")
                     if landing in visited:
                         raise self.blocked("下掘绕回已走过的台阶")
-                    yield from horizontal_step(ex, state, landing, solid=self.solid, avoid_caves=False,
-                                               plug_caves=False, before_action=before_action)
+                    yield from trace_steps(horizontal_step(
+                        ex, state, landing, solid=self.solid, avoid_caves=False,
+                        plug_caves=seal_incidental_caves and total_placeable(state) >= 4,
+                        before_action=before_action,
+                    ))
                 if self.check(state.st) != landing:
                     raise self.blocked(f"开凿后未确认站稳在 {landing}")
                 route.append(landing)

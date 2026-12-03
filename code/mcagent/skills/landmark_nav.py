@@ -18,7 +18,7 @@ from . import nav
 from .base import failure, rec
 from .buried_landmark import (
     BuriedRouteBlocked, BuriedTravel, CAVE_LANDMARK_FINGERPRINTS, FINGERPRINTS,
-    access_route, is_buried, is_buried_route_failure, nearby_shaft_route,
+    access_route, blocked_access, is_buried, is_buried_route_failure, nearby_shaft_route,
 )
 from .items import STONE_OR_BETTER_PICKS, bare, norm_dim
 from .mining import dry_footing
@@ -510,6 +510,17 @@ def goto_known_landmark_or_biome(
             return True
     if blocked is not None:
         raise blocked
+    if allow_excavate and (dim := _norm_dim(state)) == "overworld":
+        tags = (bare(req).strip().lower() for req in label_check.replace("|", ",").split(","))
+        kind = next(("lush_caves" if tag == "axolotl" else tag
+                     for tag in tags if tag in FINGERPRINTS or tag == "axolotl"), None)
+        if kind is not None:
+            memo = memo_for(state)
+            cells = _collect_anchor_cells(state, kinds, dimension=dim)
+            if cells and all(memo.is_blocked(cell, dimension=dim, category="landmark",
+                                             error_code="buried_route_blocked") for cell in cells):
+                card_hit("C-803", f"{label_check} 全部锚点地下通路仍在冷却，不尝试地表导航")
+                raise blocked_access(kind, f"地标 {label_check} 地下通路锚点冷却中")
     return False
 
 

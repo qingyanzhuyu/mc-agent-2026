@@ -315,13 +315,14 @@ def _scan_req(ex, state, types, radius: int, msg: str, pred: str, *, entity: boo
 
 def _scan_req_or_landmark(ex, state, types, radius: int, msg: str, pred: str, *,
                           landmark: str | Sequence[str] | None = None, entity: bool = False,
-                          reach: float = ENTITY_EYE_REACH, filt=None, buried_kind: str | None = None):
+                          reach: float = ENTITY_EYE_REACH, filt=None, buried_kind: str | None = None,
+                          allow_excavate: bool = False):
     try:
         return _scan_req(ex, state, types, radius, msg, pred, entity=entity, reach=reach, filt=filt,
                          buried_kind=buried_kind)
     except EnvBlocked:
         if not landmark or not (yield from goto_known_landmark_or_biome(
-            ex, state, landmark, allow_excavate=buried_kind is not None,
+            ex, state, landmark, allow_excavate=allow_excavate,
         )):
             raise
         return _scan_req(ex, state, types, radius, msg, pred, entity=entity, reach=reach, filt=filt,
@@ -1174,7 +1175,7 @@ class CatchAquaticMob(_OverworldSkill):
         else:
             ent = yield from _scan_req_or_landmark(
                 ex, state, species, radius, "未找到可达的 axolotl", "visible_entity:axolotl",
-                landmark=("axolotl", "lush_caves"), entity=True, buried_kind="lush_caves",
+                landmark=("axolotl", "lush_caves"), entity=True, buried_kind="lush_caves", allow_excavate=True,
             )
         if state.count("water_bucket") < 1:
             yield from _fill_water_bucket(ex, state, radius, wake_on="site_seen" if target == "fish" else "chunk_moved")
@@ -1457,7 +1458,7 @@ class BiomeQuickAction(_OverworldSkill):
     def _avoid_vibration(self, ex, state, radius: int):
         hits = yield from _scan_req_or_landmark(
             ex, state, _SCULK_BLOCKS, radius, "未找到幽匿传感器或尖啸体", "visible_block:sculk_sensor",
-            landmark="deep_dark", buried_kind="deep_dark",
+            landmark="deep_dark", buried_kind="deep_dark", allow_excavate=True,
         )
         sensor_pos = tuple(hits[0]["pos"])
         memo_for(state).record_landmark("sculk_sensor", sensor_pos, dimension=_dim(state))
