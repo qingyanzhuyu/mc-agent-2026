@@ -2555,8 +2555,9 @@ class Executor:
         return self.act("place", lambda: self.client.place(item, pos, stop_on=stop_on),
                         retries=retries, _block_pos=pos)
 
-    def interact(self, pos=None, entity_id=None, item=None, *, stop_on=None) -> dict:
-        return self.act("interact", lambda: self.client.interact(pos, entity_id, item, stop_on=stop_on))
+    def interact(self, pos=None, entity_id=None, item=None, *, stop_on=None, retries: int = 2) -> dict:
+        return self.act("interact", lambda: self.client.interact(pos, entity_id, item, stop_on=stop_on),
+                        retries=retries)
 
     def use_item(self, item, target=None, ms=None, timeout_ms=None, source=None, *, stop_on=None) -> dict:
         return self.act(
@@ -2712,6 +2713,13 @@ _VOID_LAVA = frozenset({"lava", "flowing_lava"})
 _VOID_NON_SOLID = _VOID_LAVA | {"air", "cave_air", "void_air"}
 
 
+def _sleeping_overworld(st: dict) -> bool:
+    return (st.get("is_sleeping") is True
+            and str(st.get("dimension") or "").removeprefix("minecraft:") == "overworld"
+            and st.get("ready") is True and st.get("alive") is not False
+            and _move_position(st.get("pos")))
+
+
 class SafetyMonitor:
     """唯一定时 status/events 读取者；持续危险一次抢占，软危险只发布意图。"""
 
@@ -2738,6 +2746,7 @@ class SafetyMonitor:
         self.session_error: Optional[str] = None
         self._last_err_msg: str = ""
         self._lower_melee_scan_at = -math.inf
+        self._bed_wake_at = -math.inf
         self._err_repeat: int = 0
         self._last_frame: tuple | None = None
         self._quiet_frames = 0
@@ -2762,6 +2771,7 @@ class SafetyMonitor:
             or _num_field(st, "health", 20.0) <= cfg.hp_risk
             or low_food
             or st.get("nearest_hostile")  # /status reports hostiles within 24 blocks (§3.1).
+            or _sleeping_overworld(st)
             or st.get("in_water")
             or st.get("submerged")
             or st.get("in_lava")
@@ -3065,6 +3075,38 @@ class SafetyMonitor:
         if isinstance(rows, list):
             s.record_entity_observation(scope, now, st["pos"], _MELEE_OBSERVATION_RADIUS, ("hostile",), rows)
 
+    def _wake_threatened_sleeper(self) -> Optional[dict]:
+        s = self.state
+        st = s.st
+        if not _sleeping_overworld(st):
+            self._bed_wake_at = -math.inf
+            return None
+        if time.monotonic() - self._bed_wake_at < 1.0:
+            return None
+        from .skills.sleep_safety import find_occupied_bed, observe_bed_threat, wake_and_retreat
+
+        sleeping_pos = tuple(st["pos"])
+        scope = s.world_scope(), s.connection_epoch
+        try:
+            threat = observe_bed_threat(self.client, st)
+            bed = find_occupied_bed(self.client, sleeping_pos) if threat else None
+        except ApiError as exc:
+            if exc.kind == FATAL:
+                raise
+            return None  # Don't suppress the ordinary status-based safety path.
+        if bed is None:
+            return None
+        name, dist, pos = threat
+        reason = f"卧床期间 {name} 逼近至 {dist:g} 格"
+
+        def after_stop(ex):
+            self._bed_wake_at = time.monotonic()
+            for _ in wake_and_retreat(ex, s, sleeping_pos, scope, bed, pos):
+                pass  # Executor records each emergency action.
+
+        self.executor.emergency(reason, after_stop)
+        return {"kind": "flee", "severity": "urgent", "why": reason, "hostile": name, "dist": dist}
+
     def tick(self, *, force_status: Optional[bool] = None) -> Optional[dict]:
         wake = self.state._take_safety_wake()
         force = (self.continuous or wake) if force_status is None else force_status
@@ -3080,7 +3122,7 @@ class SafetyMonitor:
                 at = self.state.status_at
                 pos = st.get("pos") if st.get("ready") and st.get("busy") == "move_to" else None
         # 先处理致命状态，再查支撑与事件，避免慢请求延误已观察到的岩浆/缺氧抢占。
-        hazard = self._dispatch(reconcile=False)
+        hazard = self._dispatch(reconcile=False, inspect_sleep=True)
         self._check_support()
         hazard = self._dispatch(reconcile=True) or hazard
         self._update_pacing(wake)
@@ -3101,8 +3143,14 @@ class SafetyMonitor:
             self.state.refresh_inventory(self.client)
         return hazard
 
-    def _dispatch(self, reconcile: bool = True) -> Optional[dict]:
+    def _dispatch(self, reconcile: bool = True, *, inspect_sleep: bool = False) -> Optional[dict]:
         hazards = self.safety.hazards(self.state)
+        if inspect_sleep and not any(
+            h["kind"] in ("escape_lava", "surface", "in_wall", "void_risk", "douse") and h["severity"] == "urgent"
+            for h in hazards
+        ):
+            if (wake_hazard := self._wake_threatened_sleeper()) is not None:
+                return wake_hazard
         for hazard in hazards:
             if (
                 hazard["kind"] == "heal"

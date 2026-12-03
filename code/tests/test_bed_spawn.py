@@ -11,7 +11,7 @@ from mcagent.client import ApiError
 from mcagent.loop.bed_dispatch import choose_sleep_priority
 from mcagent.loop.goals import GOAL_MAP
 from mcagent.loop.policy import CampaignPlanner, RulePlanner
-from mcagent.runtime import EnvBlocked, Replan
+from mcagent.runtime import EnvBlocked, Replan, SafetyMonitor
 from mcagent.skills import make
 from mcagent.skills.survival_camp import _bed_head
 from mcagent.skills.testing import drive
@@ -91,6 +91,78 @@ class SpawnBedWorld(FoodWorld):
         if self.click_receipt.get("slept") is True:
             self.st["is_sleeping"] = True
         return dict(self.click_receipt)
+
+
+class SleepingBedWorld(SpawnBedWorld):
+    def __init__(self):
+        # The sleeping pose can report a foot position just outside the occupied head cell.
+        super().__init__(pos=(0.5, 64, -0.6), is_day=False, time_of_day=15000)
+        self.foot, self.head = (-1, 64, 0), (0, 64, 0)
+        self.install_bed(self.foot, self.head)
+        self.block_props[self.head]["occupied"] = True
+        self.st["is_sleeping"] = True
+
+    def interact(self, pos=None, entity_id=None, item=None, *, stop_on=None):
+        if tuple(pos) != self.head or not self.st["is_sleeping"]:
+            raise AssertionError("wake must click the occupied bed while still asleep")
+        self.calls.append(("interact", {"pos": tuple(pos)}))
+        self.block_props[self.head]["occupied"] = False
+        self.st.update(is_sleeping=False, pos=[0.5, 64.0, -0.5])
+        return {"woke": True}
+
+    def move_to(self, *args, **kwargs):
+        if self.st["is_sleeping"]:
+            raise AssertionError("cannot move while asleep")
+        return super().move_to(*args, **kwargs)
+
+
+class SleepSafetyTests(unittest.TestCase):
+    @staticmethod
+    def hostile(name, dx, *, entity_id=10):
+        return {"id": entity_id, "type": "hostile", "name": name,
+                "pos": [0.5 + dx, 64, -0.6], "health": 20}
+
+    def test_approaching_creeper_wakes_and_moves_before_damage(self):
+        world = SleepingBedWorld()
+        ex, state = world.session()
+        memo = memo_for(state)
+        memo.set_respawn_bed(world.head, world.foot, BED)
+        bound = memo.get_respawn_bed()
+        monitor = SafetyMonitor(world, state, ex)
+
+        world.st["nearest_hostile"] = {"id": 11, "name": "zombie", "dist": 7}
+        zombie = self.hostile("zombie", -7, entity_id=11)
+        world.entities = [zombie, self.hostile("creeper", 11)]
+        monitor.tick(force_status=True)
+        self.assertTrue(world.st["is_sleeping"])
+        self.assertNotIn("stop", [op for op, _ in world.calls])
+
+        world.entities = [zombie, self.hostile("creeper", 8)]
+        monitor.tick(force_status=True)
+        self.assertFalse(state.snapshot()["is_sleeping"])
+        actions = [op for op, _ in world.calls if op in ("stop", "interact", "move_to")]
+        self.assertEqual(actions, ["stop", "interact", "move_to"])
+        self.assertLess(world.st["pos"][0], 0.5)
+        self.assertIsNone(state.get_recent_hurt())
+        self.assertEqual(memo.get_respawn_bed(), bound)
+
+    def test_skeleton_at_six_blocks_wakes_but_a_natural_wake_is_not_clicked(self):
+        for naturally_wakes in (False, True):
+            with self.subTest(naturally_wakes=naturally_wakes):
+                world = SleepingBedWorld()
+                world.entities = [self.hostile("skeleton", 6)]
+                ex, state = world.session()
+                original_stop = world.stop
+
+                def stop():
+                    if naturally_wakes:
+                        world.st["is_sleeping"] = False
+                    return original_stop()
+
+                with patch.object(world, "stop", side_effect=stop):
+                    SafetyMonitor(world, state, ex).tick(force_status=True)
+                self.assertFalse(world.st["is_sleeping"])
+                self.assertEqual("interact" in ex.acts, not naturally_wakes)
 
 
 class SpawnBedTests(unittest.TestCase):
