@@ -1699,6 +1699,11 @@ class ScoutIsland(Skill):
             surfaced = float(cur[1]) >= start_y + 0.5
 
         scout_start_pos = list(cur)
+        brake_distance = self.brake_relocation_distance
+
+        def _brake_offset(x: float, z: float) -> float:
+            return math.hypot(x - scout_start_pos[0], z - scout_start_pos[2])
+
         underground = not surfaced and overworld and cur[1] < 58.0
         stalled_exit = False
         stalled_step = False
@@ -1894,6 +1899,15 @@ class ScoutIsland(Skill):
             return (_dim_of(st) == dim and st.get("on_ground") and st.get("alive", True)
                     and not any(st.get(flag) for flag in ("in_water", "in_lava", "in_vehicle", "on_fire")))
 
+        def _brake_landed() -> bool:
+            if not _dry_landed() or nav._wet(st) or _brake_offset(cur[0], cur[2]) < brake_distance:
+                return False
+            x, y, z = block_cell(cur)
+            support = _probe_block_name(
+                ex, (x, y - 1, z), anchor_cache, dim, reason="连撞外迁核对禁区外实际落脚支撑",
+            )
+            return is_safe_solid_floor(support) and not is_tree_support(support)
+
         def _record_breakout_hop(origin=None) -> None:
             nonlocal breakout, turned
             if (direction is None or not _dry_landed() or st.get("submerged")
@@ -1905,6 +1919,12 @@ class ScoutIsland(Skill):
                 turned = updated.heading != breakout.heading
                 breakout = updated
                 memo.set_scout_breakout(breakout, dimension=dim)
+
+        def _record_land_arrival(origin) -> None:
+            _record_breakout_hop(origin)
+            VISITED_ANCHORS.append((float(cur[0]), float(cur[2])))
+            if _is_valid_pos3(cur):
+                memo.mark_grid_visited(cur, dimension=dim)
 
         def _suspend_unchanged_exit(*, no_land: bool = False) -> Generator[dict, None, bool]:
             mine_stalled = underground and stalled_exit
@@ -2063,6 +2083,11 @@ class ScoutIsland(Skill):
                 return progress, p[1], abs(p[0] - ix) + abs(p[2] - iz), p
 
             ordered_drops = sorted(drops, key=descent_order)
+            if brake_distance > 0:
+                outside_drops = [p for p in ordered_drops if _brake_offset(p[0] + 0.5, p[2] + 0.5) >= brake_distance]
+                if len(outside_drops) < len(ordered_drops):
+                    card_hit("C-833", "树冠短降跳过禁区内落脚格")
+                ordered_drops = outside_drops
 
             def on_tree(p):
                 return (p[0], p[2]) in tree_columns
@@ -3029,9 +3054,9 @@ class ScoutIsland(Skill):
 
         def short_brake_hop(candidate) -> bool:
             x, _, z = candidate[-1]
-            return math.hypot(x + 0.5 - scout_start_pos[0], z + 0.5 - scout_start_pos[2]) < wake_hop
+            return _brake_offset(x + 0.5, z + 0.5) < wake_hop
 
-        if self.brake_relocation_distance:
+        if brake_distance > 0:
             cands.sort(key=short_brake_hop)
             climb_cands.sort(key=short_brake_hop)
         cooled = memo.scout_stalled_headings(cur, dimension=dim)
@@ -3041,13 +3066,17 @@ class ScoutIsland(Skill):
 
         attempts = 0
 
-        def _waypoints():
+        def _waypoints(*, report_skips=False):
             checked = []
             ordered = chain(cands, climb_cands)
             near_order = False
             while (candidate := next(ordered, None)) is not None:
                 ground, chosen = candidate[-2], candidate[-1]
                 dest = [chosen[0] + 0.5, chosen[1] + 1, chosen[2] + 0.5]
+                if brake_distance > 0 and _brake_offset(dest[0], dest[2]) < brake_distance:
+                    if report_skips:
+                        card_hit("C-833", "连撞外迁跳过仍在起点禁区内的候选落点")
+                    continue
                 if direction is not None and not forward_waypoint(direction, cur, dest):
                     continue
                 if (_is_cooled(dest) or anchor_cooling(dest)
@@ -3060,7 +3089,7 @@ class ScoutIsland(Skill):
                     ordered = iter(sorted(
                         chain(cands, climb_cands),
                         key=lambda c: (
-                            bool(self.brake_relocation_distance) and short_brake_hop(c),
+                            brake_distance > 0 and short_brake_hop(c),
                             not using_downhill and c[-1][1] + 1 - scout_start_pos[1] < -10.0,
                             steep_anchor(c), seek_chunk_exit and inside_origin_chunk(c[-1]),
                             tuple(c[-1]) in deferred_land,
@@ -3084,7 +3113,7 @@ class ScoutIsland(Skill):
         )
         last_nav_err = None
         short_revisit = False
-        for ground, chosen, dest in islice(_waypoints(), probe_budget):
+        for ground, chosen, dest in islice(_waypoints(report_skips=True), probe_budget):
             crosses_chunk = seek_chunk_exit and not inside_origin_chunk(chosen)
             if crosses_chunk and _probe_block_name(ex, chosen, vc_head, dim, force=True) not in SAFE_GROUND:
                 continue
@@ -3127,9 +3156,13 @@ class ScoutIsland(Skill):
                             and math.hypot(dest[0] - cur[0], dest[2] - cur[2]) < 5)
             if local_detour:
                 card_hit("C-435", "恶地沿可见近处坡阶精确落脚")
+            rng = 0.4 if local_detour else 2
+            if rng == 2 and brake_distance > 0 and _brake_offset(dest[0], dest[2]) < brake_distance + rng:
+                rng = 0.4
+                card_hit("C-833", "连撞外迁边界附近精确落脚，避免两格容差提前停步")
             try:
                 moved = yield from move_or_fallback(
-                    ex, state, dest, purpose=self.name, rng=0.4 if local_detour else 2,
+                    ex, state, dest, purpose=self.name, rng=rng,
                     timeout=_STARTER_HOP_S, move_fields={"fingerprints": hits}, shore_on_wet=False,
                 )
                 if not moved["ok"]:
@@ -3144,13 +3177,21 @@ class ScoutIsland(Skill):
                 message = str(e)
                 early_stall = _remember_early_stall(before_c, dest, code, message)
                 st, cur = _refresh_stance(ex, state)
-                _record_breakout_hop(before_c)
+                if brake_distance <= 0:
+                    _record_breakout_hop(before_c)
                 if nav._wet(st):
                     card_hit("C-435", "探陆寻路误入水，冷却落点后先寻岸")
-                    if (yield from _try_water_escape()):
+                    if not (yield from _try_water_escape()) or (brake_distance > 0 and nav._wet(st)):
+                        raise Replan("探陆寻路入水，停止陆地外迁") from e
+                    if brake_distance <= 0:
                         return
-                    raise Replan("探陆寻路入水，停止陆地外迁") from e
-                if code == "stalled" and not early_stall and not attempted_recovery and not surfaced and not turned:
+                if brake_distance > 0:
+                    if _brake_landed():
+                        card_hit("C-833", "寻路未报到达，但已核验禁区外干地落脚")
+                        _record_land_arrival(before_c)
+                        return
+                    _record_breakout_hop(before_c)
+                elif code == "stalled" and not early_stall and not attempted_recovery and not surfaced and not turned:
                     attempted_recovery = True
                     if (yield from _recover_with_guard(dest)):
                         return
@@ -3163,35 +3204,37 @@ class ScoutIsland(Skill):
             if nav._wet(st):
                 cool_anchor(dest)
                 card_hit("C-435", "探陆回执成功却仍在水中，冷却落点后先寻岸")
-                if (yield from _try_water_escape()):
+                if not (yield from _try_water_escape()) or (brake_distance > 0 and nav._wet(st)):
+                    raise Replan("探陆寻路入水，停止陆地外迁")
+                if brake_distance <= 0:
                     return
-                raise Replan("探陆寻路入水，停止陆地外迁")
-            arrived = list(cur)
-            revisited = (
-                land_exploration and _dry_landed() and not nav._wet(st)
-                and abs(arrived[1] - scout_start_pos[1]) <= 1.0
-                and math.dist(arrived, scout_start_pos) < 4.0
-                and near_recent_anchor(arrived[0], arrived[2])
-            )
-            if revisited:
-                short_revisit = True
-                card_hit("C-431", "陆地短跳落回最近锚点，冷却目标且不记为完成")
-            # 防止同 X/Z 假成功：原地未位移且距目标仍 > 3 格时不视为到达，继续尝试或转脱困
-            keep_trying = (revisited or (math.dist(arrived, before_c) < 0.8 and math.dist(arrived, dest) > 3.0)
-                           or (direction is not None and projection(direction, before_c, arrived) < 1.0)
-                           or (repeated_landing is not None and same_scout_recovery_area(arrived, repeated_landing)))
-            if self.brake_relocation_distance and math.hypot(
-                arrived[0] - scout_start_pos[0], arrived[2] - scout_start_pos[2],
-            ) < self.brake_relocation_distance:
-                keep_trying = True
-            if not keep_trying and overworld and _dry_landed():
-                ax, ay, az = block_cell(arrived)
-                floor = (ax, ay - 1, az)
-                if floor != tuple(chosen) and is_tree_support(_probe_block_name(
-                    ex, floor, anchor_cache, dim, reason="侦察范围内停步后的实际支撑",
-                ) or ""):
-                    keep_trying = True
-                    card_hit("C-658", "ScoutIsland 不把目标附近的树冠停步记作抵达陆地")
+            if brake_distance > 0:
+                keep_trying = not _brake_landed()
+                if not keep_trying and near_recent_anchor(cur[0], cur[2]):
+                    card_hit("C-833", "已在禁区外干地站稳，历史足迹不触发续走")
+            else:
+                arrived = cur
+                revisited = (
+                    land_exploration and _dry_landed() and not nav._wet(st)
+                    and abs(arrived[1] - scout_start_pos[1]) <= 1.0
+                    and math.dist(arrived, scout_start_pos) < 4.0
+                    and near_recent_anchor(arrived[0], arrived[2])
+                )
+                if revisited:
+                    short_revisit = True
+                    card_hit("C-431", "陆地短跳落回最近锚点，冷却目标且不记为完成")
+                # 防止同 X/Z 假成功：原地未位移且距目标仍 > 3 格时不视为到达，继续尝试或转脱困
+                keep_trying = (revisited or (math.dist(arrived, before_c) < 0.8 and math.dist(arrived, dest) > 3.0)
+                               or (direction is not None and projection(direction, before_c, arrived) < 1.0)
+                               or (repeated_landing is not None and same_scout_recovery_area(arrived, repeated_landing)))
+                if not keep_trying and overworld and _dry_landed():
+                    ax, ay, az = block_cell(arrived)
+                    floor = (ax, ay - 1, az)
+                    if floor != tuple(chosen) and is_tree_support(_probe_block_name(
+                        ex, floor, anchor_cache, dim, reason="侦察范围内停步后的实际支撑",
+                    ) or ""):
+                        keep_trying = True
+                        card_hit("C-658", "ScoutIsland 不把目标附近的树冠停步记作抵达陆地")
             if keep_trying:
                 cool_anchor(dest)
                 _record_breakout_hop()
@@ -3199,16 +3242,18 @@ class ScoutIsland(Skill):
                     break
                 cooled = memo.scout_stalled_headings(cur, dimension=dim)
                 continue
-            _record_breakout_hop(before_c)
-            VISITED_ANCHORS.append((float(arrived[0]), float(arrived[2])))
-            if _is_valid_pos3(arrived):
-                memo.mark_grid_visited(arrived, dimension=dim)
+            _record_land_arrival(before_c)
             return
 
         # 外迁失败时保留已确认的地表站位，不再走凹坑脱困。
         if nav._wet(st):
             yield from _escape_before_scout()
             return
+        if brake_distance > 0:
+            if ((yield from _try_canopy_descent()) or (yield from _try_coast_migration())) and _brake_landed():
+                return
+            card_hit("C-833", "禁区外未确认落脚，停止外迁而不执行普通近场回退")
+            raise Replan("连撞外迁未找到禁区外的干燥非树冠落点") from last_nav_err
         if surfaced or (yield from _try_canopy_descent()) or (yield from _try_coast_migration()):
             return
         if attempts == 0 and across_banks and not total_logs(state) and water_entry_locked(state):

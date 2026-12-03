@@ -367,6 +367,47 @@ class ScoutRecoveryTests(unittest.TestCase):
 
         self.assertEqual([step["pos"] for step in steps], [[17.5, 64, 0.5]])
 
+    def test_brake_relocation_finishes_at_visited_landing_beyond_minimum_distance(self):
+        target = (26.5, 64.0, 0.5)
+        world = ScoutFailureWorld(blocks={(x, 63, 0): "grass_block" for x in range(27)})
+        world.st["pos"][0] = 0.9
+        ex, state = world.session()
+        scout = make("scout_island")
+        scout.chunk_wake_distance = scout.brake_relocation_distance = 24
+        VISITED_ANCHORS.append((target[0], target[2]))
+        move_to = world.move_to
+
+        def stop_in_range(*args, **kwargs):
+            if tuple(kwargs["pos"]) == target and kwargs["rng"] == 2:
+                # G-2126: the target is 25.6 blocks away; the loose receipt stops at 23.6.
+                world.arrivals[target] = (24.5, 64.0, 0.5)
+            return move_to(*args, **kwargs)
+
+        with patch.object(world, "move_to", side_effect=stop_in_range):
+            steps = drive(scout, ex, state)
+
+        self.assertGreaterEqual(state.pos[0] - 0.9, 24)
+        self.assertEqual(state.pos, list(target))
+        final_hop = next(i for i, step in enumerate(steps) if tuple(step["pos"]) == target)
+        self.assertEqual(steps[final_hop + 1:], [])
+
+    def test_brake_relocation_does_not_retry_inner_anchors_from_canopy(self):
+        target = (28.5, 64.0, 0.5)
+        canopy = (27.5, 64.0, 0.5)
+        blocks = {(x, 63, 0): "grass_block" for x in (*range(24), 28)}
+        blocks[27, 63, 0] = "oak_leaves"
+        world = ScoutFailureWorld(blocks=blocks, arrivals={target: canopy})
+        ex, state = world.session()
+        scout = make("scout_island")
+        scout.chunk_wake_distance = scout.brake_relocation_distance = 24
+
+        with self.assertRaises(Replan):
+            drive(scout, ex, state)
+
+        moves = [tuple(args["pos"]) for op, args in world.calls if op == "move_to"]
+        self.assertEqual(moves[moves.index(target) + 1:], [])
+        self.assertEqual(state.pos, list(canopy))
+
     def test_short_dry_revisit_does_not_complete_and_cools_the_attempted_anchor(self):
         world = ScoutFailureWorld(
             blocks={(0, 63, z): "grass_block" for z in (0, -3, -5)},
