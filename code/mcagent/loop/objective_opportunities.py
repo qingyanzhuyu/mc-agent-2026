@@ -36,6 +36,7 @@ if TYPE_CHECKING:
 
 # Piggyback on the existing overworld roadside read, not on menu construction.
 OBJECTIVE_ENTITY_TYPES = ("hostile", "spider", "cat", *_FEEDS, *_FISH_SPECIES)
+BREED_PAIR_MISSING = "附近没观察到成对动物"
 
 # 仅登记使用 combat_scene.gate_reason 默认生命下限的叶技能。
 _COMBAT_ACTIONS = {
@@ -270,7 +271,7 @@ def local_opportunity_reason(
         if origin is not None and breeding_flock_anchor(state, status, species, memo):
             card_hit("C-698", "繁殖目标接受带饲料可前往的羊群地标")
             return ""
-        return "附近的成对动物缺少对应饲料" if unfed_species else "附近没观察到成对动物"
+        return "附近的成对动物缺少对应饲料" if unfed_species else BREED_PAIR_MISSING
 
     nearest = status.get("nearest_hostile") or {}
     dist = nearest.get("dist")

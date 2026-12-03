@@ -85,7 +85,7 @@ from ..skills.surface_return import (
 from ..skills.survival_camp import SleepInBed, bed_reclaim_ready, has_existing_bed
 from ..skills.survey import SurveyIsland
 from ..skills.survival import _on_ground
-from ..skills.survival_farm import wheat_seed_search_ready
+from ..skills.survival_farm import _feeding_route, wheat_seed_search_ready
 from ..skills.survival_food import (
     COOK_ONLY_COOLDOWN_KEY,
     FOOD_RESERVE_LOW_WATER,
@@ -137,7 +137,7 @@ from .mine_cooldown import MINE_RETRY_WAKE, MineRetry, earlier_mine_retry, in_mi
 from .night_prep import (
     choose_critical_food, choose_food_prep, critical_food_shortage, food_sensitive_departure, in_dusk_food_window,
 )
-from .objective_opportunities import chain_opportunity_reason
+from .objective_opportunities import BREED_PAIR_MISSING, chain_opportunity_reason
 from .opportunity import OBSERVATION_WAKES, OpportunityWait, choose_open_hunt_priority
 from .pick_restore import iron_pick_restore_needed
 from .reserve import ReservationBook, bind_reservation_book
@@ -4485,11 +4485,23 @@ class RulePlanner:
         explore_reason = ""
         sleep_wait_reason = ""
         if not ranked:
-            # 驯服、备床和挡箭被动等机会，不为其机会缺失而盲探。
-            explore_reason = next(
-                (reason for gid, reason in opportunity_reasons
-                 if gid not in ("tame_an_animal", "sleep_in_bed", "deflect_arrow")), "",
-            )
+            # 被动小目标不因缺机会而盲探；已备料但缺亲本的繁殖是次级例外。
+            for gid, reason in opportunity_reasons:
+                if gid in ("tame_an_animal", "sleep_in_bed", "deflect_arrow"):
+                    continue
+                if gid == "breed_an_animal" and (
+                    not reason.endswith(BREED_PAIR_MISSING)
+                    or not _feeding_route(self.ledger_map[gid].args_dict, state)
+                    or not CORE_MAINLINE_GOALS.isdisjoint(self._hub_suspensions)
+                    or (self._environment_blocks and any(
+                        error.wake_on == "cooldown"
+                        for error in self.blocked_targets(state, CORE_MAINLINE_GOALS, refresh=False).values()
+                    ))
+                ):
+                    card_hit("C-866", "跳过不满足外迁条件的繁殖机会缺失")
+                    continue
+                explore_reason = reason
+                break
             if opportunity_reasons and not explore_reason:
                 sleep_wait_reason = next((reason for gid, reason in opportunity_reasons if gid == "sleep_in_bed"), "")
                 if sleep_wait_reason:

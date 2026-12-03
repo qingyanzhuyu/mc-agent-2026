@@ -311,6 +311,51 @@ class ExpandableObjectiveMenuTests(unittest.TestCase):
         decision = planner._choose_goal_or_fallback(self.state, None)
         self.assertEqual(getattr(decision.skill, "name", None), "mine_stone", decision.reason)
 
+    def test_missing_breeding_pair_only_drives_exploration_with_feed_in_inventory(self):
+        self.state.set_status({**self.status, "is_day": True, "time_of_day": 5000})
+        goal = GOAL_MAP["breed_an_animal"]
+        registry = {name: REGISTRY[name] for name in (goal.skill, "mine_stone", "survey_island", "scout_island")}
+        for feed, breed_exploration in (
+            ({}, False), ({"wheat": 1}, False), ({"wheat": 2}, True),
+            ({"hay_block": 1}, True), ({"carrot": 2}, True),
+        ):
+            with self.subTest(feed=feed):
+                self.inventory(oak_planks=8, iron_pickaxe=1, **feed)
+                planner = RulePlanner(ledger=(goal,), registry=registry)
+                if breed_exploration:
+                    for expected_skill in ("survey_island", "scout_island"):
+                        decision = planner._choose_goal_or_fallback(self.state, None)
+                        self.assertEqual(getattr(decision.skill, "name", None), expected_skill, decision.reason)
+                        self.assertIn("breed_an_animal:", decision.reason)
+                else:
+                    decision = planner._choose_goal_or_fallback(self.state, None)
+                    self.assertEqual(getattr(decision.skill, "name", None), "mine_stone", decision.reason)
+
+        # Food for pigs does not make an already-observed cow pair a search target.
+        memo_for(self.state).record_objective_entities(self.state.world_scope(), [
+            dict(id=i, name="cow", type="animal", pos=[i + 2, 64, 1], health=10) for i in (1, 2)
+        ])
+        self.inventory(oak_planks=8, iron_pickaxe=1, carrot=2)
+        planner = RulePlanner(ledger=(goal,), registry=registry)
+        decision = planner._choose_goal_or_fallback(self.state, None)
+        self.assertEqual(getattr(decision.skill, "name", None), "mine_stone", decision.reason)
+
+    def test_breeding_does_not_drive_exploration_when_mainline_cools(self):
+        self.state.set_status({**self.status, "is_day": True, "time_of_day": 5000})
+        self.inventory(oak_planks=8, iron_pickaxe=1, cobblestone=16, wheat=2)
+        breed, diamond = (GOAL_MAP[gid] for gid in ("breed_an_animal", "mine_diamond"))
+        diamond = replace(diamond, prereq_goals=())
+        registry = {name: REGISTRY[name] for name in (breed.skill, diamond.skill, "scout_island")}
+        planner = RulePlanner(ledger=(breed, diamond), registry=registry)
+        planner.record_environment_block(REGISTRY[diamond.skill](**diamond.args_dict), EnvBlocked(
+            "浅层下探受阻，保留现有井道待续挖",
+            missing_predicate="reachable_diamond", searched_volume="近处", wake_on="cooldown", retry_after_s=30,
+        ), self.state)
+
+        decision = planner._choose_goal_or_fallback(self.state, None)
+        self.assertEqual(getattr(decision.skill, "name", None), "scout_island", decision.reason)
+        self.assertNotIn("breed_an_animal", decision.reason)
+
     def test_missing_bed_and_wool_do_not_drive_daytime_scouting(self):
         self.state.set_status({**self.status, "is_day": True, "time_of_day": 5000})
         self.inventory(oak_planks=8, stone_pickaxe=1, cobblestone=16)
