@@ -539,6 +539,110 @@ class TestEscapeWater(unittest.TestCase):
         self.assertTrue(state.st["in_water"])
         self.assertFalse(landed)  # Surfacing has not put the bot on dry land.
 
+    def test_surface_swims_six_blocks_past_overhang(self) -> None:
+        blocks = _basin_blocks(0, 64, 0, depth=2, radius=7)
+        blocks.update({(x, 66, z): "bedrock" for x in range(-7, 8) for z in range(-7, 8)})
+        del blocks[(6, 66, 0)]
+        world = EscapeWorld(blocks=blocks, in_water=True, submerged=True)
+
+        def swim(req):
+            if req.get("jump"):
+                self.assertEqual(world.st["pos"][:3:2], [6.5, 0.5])
+                world.st.update(pos=[6.5, 65.0, 0.5], submerged=False)
+            else:
+                self.assertTrue(req.get("forward"))
+                _swim_one_block(world, req)
+
+        world.on_control = swim
+        world.on_move = _unreachable_shore
+        ex, state = world.session()
+        skill = EmergencyEscape(intent="surface")
+
+        drive(skill, ex, state)
+
+        self.assertEqual(skill.verify_done(state), "")
+        self.assertEqual(ex.acts[:7], ["control"] * 7)
+
+    def test_surface_dives_two_cells_under_lip_before_crossing(self) -> None:
+        blocks = _basin_blocks(0, 59, 0, depth=7, radius=2)
+        for x in range(-2, 3):
+            for z in range(-2, 3):
+                blocks[(x, 66, z)] = "bedrock"
+                if (x, z) not in ((0, 0), (2, 0)):
+                    blocks[(x, 64, z)] = blocks[(x, 65, z)] = "bedrock"
+        del blocks[(2, 66, 0)]
+        world = EscapeWorld(blocks=blocks, in_water=True, submerged=True)
+        world.st["on_ground"] = False
+        route = iter([(0.5, 63), (0.5, 62), (1.5, 62), (2.5, 62),
+                      (2.5, 63), (2.5, 64), (2.5, 65)])
+
+        def swim(req):
+            x, y, _ = world.st["pos"]
+            nx, ny = next(route)
+            self.assertEqual(bool(req.get("sneak")), ny < y)
+            self.assertEqual(bool(req.get("forward")), nx != x)
+            self.assertEqual(bool(req.get("jump")), ny > y)
+            if nx != x:
+                self.assertAlmostEqual(req["yaw"], -math.pi / 2)
+            world.st.update(pos=[nx, float(ny), 0.5], submerged=ny < 65)
+
+        world.on_control = swim
+        world.on_move = _unreachable_shore
+        ex, state = world.session()
+        skill = EmergencyEscape(intent="surface")
+
+        drive(skill, ex, state)
+
+        self.assertEqual(skill.verify_done(state), "")
+        self.assertEqual(ex.acts[:7], ["control"] * 7)
+
+    def test_no_complete_route_probes_water_toward_overhead_clearance(self) -> None:
+        blocks = _basin_blocks(depth=2, radius=1)
+        for x in range(-1, 2):
+            for z in range(-1, 2):
+                blocks[(x, 66, z)] = blocks[(x, 67, z)] = "bedrock"
+        del blocks[(-1, 66, 0)]  # Some open water overhead, but no certified breathing column.
+        world = EscapeWorld(blocks=blocks, in_water=True, submerged=True)
+        ex, state = world.session()
+
+        with self.assertRaisesRegex(Replan, _NO_COVERED_EXIT):
+            _drive_result(escape_water_to_shore(ex, state, max_steps=1), ex)
+
+        req, = world.control_requests
+        self.assertTrue(req.get("forward"))
+        self.assertAlmostEqual(req["yaw"], math.pi / 2)
+        self.assertLessEqual(req["ms"], 250)
+        self.assertFalse(req.get("jump"))
+        self.assertFalse(req.get("sneak"))
+
+    def test_surface_resumes_ascent_after_probe_clears_roof(self) -> None:
+        blocks = _basin_blocks(depth=2, radius=1)
+        for x in range(-1, 2):
+            for z in range(-1, 2):
+                blocks[(x, 66, z)] = "bedrock"
+        for y in range(66, 69):
+            blocks[(0, y, 1)] = "water"  # The surface is above the covered route's ascent limit.
+        world = EscapeWorld(pos=(0.7, 64, 0.0), blocks=blocks, in_water=True, submerged=True)
+
+        def swim(req):
+            if req.get("forward"):
+                self.assertAlmostEqual(req["yaw"], math.atan2(0.2, -1.5))
+                world.st["pos"] = [0.5, 64.0, 1.5]
+            elif req.get("jump"):
+                self.assertEqual(world.st["pos"], [0.5, 64.0, 1.5])
+                world.st.update(pos=[0.5, 68.0, 1.5], submerged=False)
+
+        world.on_control = swim
+        world.on_move = _unreachable_shore
+        ex, state = world.session()
+        skill = EmergencyEscape(intent="surface")
+
+        drive(skill, ex, state)
+
+        self.assertEqual(skill.verify_done(state), "")
+        self.assertTrue(world.control_requests[0].get("forward"))
+        self.assertTrue(world.control_requests[1].get("jump"))
+
     def test_deep_surface_bypasses_floating_platform_and_reaches_real_bank(self) -> None:
         blocks = _floating_ocean_blocks()
         for z in (-12, -11, -10):
@@ -704,7 +808,7 @@ class TestEscapeWater(unittest.TestCase):
                     _drive_result(escape_water_to_shore(ex, state), ex)
                 self.assertEqual(ex.acts, [])
 
-    def test_stone_requires_pick_diggability_and_two_proven_air_cells(self) -> None:
+    def test_solid_roof_rejects_artificial_wet_undiggable_and_unverified_targets(self) -> None:
         for roof, upper, items in (
             ("stone", "air", {}),
             ({"name": "stone", "diggable": False}, "air", {"stone_pickaxe": 1}),
@@ -712,6 +816,8 @@ class TestEscapeWater(unittest.TestCase):
             ("stone", {"name": "air", "properties": {"waterlogged": True}}, {"stone_pickaxe": 1}),
             ("stone", "stone", {"stone_pickaxe": 1}),
             ("stone", "short_grass", {"stone_pickaxe": 1}),
+            ("stone_bricks", "air", {"stone_pickaxe": 1}),
+            ({"name": "andesite", "properties": {"waterlogged": True}}, "air", {"stone_pickaxe": 1}),
         ):
             with self.subTest(roof=roof, upper=upper, items=items):
                 blocks = _covered_basin(roof, open_above=True)
@@ -744,6 +850,50 @@ class TestEscapeWater(unittest.TestCase):
         self.assertEqual(steps[1]["pos"], [0, 66, 0])
         self.assertNotIn("stone", world.items)
         self.assertTrue({(0, 66, 0), (0, 67, 0), (0, 68, 0)} <= set(world.uncached_blocks))
+
+    def test_surface_breaks_natural_roof_with_available_tools(self) -> None:
+        for roof, items in (
+            ("andesite", {"stone_pickaxe": 1, "iron_pickaxe": 1}),
+            ("deepslate", {"iron_pickaxe": 1}),
+            ("grass_block", {"iron_shovel": 1}),
+            ("podzol", {}),
+            ("dirt", {}),
+        ):
+            with self.subTest(roof=roof):
+                world = EscapeWorld(blocks=_covered_basin(roof, open_above=True), items=items,
+                                    in_water=True, submerged=True)
+
+                def lift(req):
+                    if req.get("wait") is False:  # Release after the standard surface jump.
+                        return
+                    self.assertTrue(req.get("jump"))
+                    self.assertNotIn((0, 66, 0), world.blocks)
+                    world.st.update(pos=[0.5, 65.0, 0.5], submerged=False)
+
+                world.on_control = lift
+                world.on_move = _unreachable_shore
+                ex, state = world.session()
+                skill = EmergencyEscape(intent="surface")
+
+                steps = drive(skill, ex, state)
+
+                self.assertEqual(skill.verify_done(state), "")
+                self.assertEqual([s["pos"] for s in steps if s and s["op"] == "dig"], [[0, 66, 0]])
+                if "iron_pickaxe" in items:
+                    self.assertEqual(world.st["held"]["name"], "iron_pickaxe")
+
+    def test_surface_never_digs_protected_natural_roof(self) -> None:
+        for roof in ("andesite", "dirt"):
+            with self.subTest(roof=roof):
+                world = EscapeWorld(blocks=_covered_basin(roof, open_above=True), items={"iron_pickaxe": 1},
+                                    in_water=True, submerged=True)
+                ex, state = world.session()
+
+                with patch("mcagent.skills.escape.is_protected_cell", return_value=True):
+                    with self.assertRaisesRegex(Replan, _NO_COVERED_EXIT):
+                        drive(EmergencyEscape(intent="surface"), ex, state)
+
+                self.assertNotIn("dig", ex.acts)
 
     def test_rechecks_dig_after_equipping_and_opening_after_dig(self) -> None:
         for change in ("column", "held", "stone", "air", "resealed"):
