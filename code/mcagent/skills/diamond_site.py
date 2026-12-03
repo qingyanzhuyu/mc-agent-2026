@@ -6,8 +6,8 @@ import time
 
 from ..cardhit import card_hit
 from ..client import ApiError
-from ..runtime import Replan
-from .field import move_local, scan_blocks
+from ..runtime import EnvBlocked, Replan
+from .field import SOLID_SURFACE_STANCE, move_local, scan_blocks
 from .items import AIR, PASSABLE_COVER, PLACEABLE_BLOCKS, bare
 from .mining import SOLID_SUPPORT, _mine_column_cells, safe_mine_column
 from .mining_terrain import has_mining_view, mining_block, mining_blocks, section_mining_blocks
@@ -64,13 +64,25 @@ def _standing_with(read_block, cell: Cell) -> bool:
 
 _SETTLE_POLLS = 5
 _SETTLE_DELAY_S = 0.12
+_UNSAFE_STANCE = "钻石线未确认当前维度、站立承重或干燥地面，请先回到安全站位"
 
 
 def _stance_hazard(status: dict) -> bool:
     return any(status.get(flag) for flag in ("in_water", "submerged", "in_lava", "on_fire", "in_vehicle"))
 
 
-def _safe_status(ex, state, dimension: str | None = None) -> dict:
+def _grounded_dry_status(status: dict, dimension: str | None) -> bool:
+    pos = status.get("pos")
+    current_dimension = bare(status.get("dimension"))
+    return bool(
+        pos and len(pos) == 3 and current_dimension
+        and (dimension is None or current_dimension == dimension)
+        and status.get("ready") is True and status.get("alive") is True
+        and status.get("on_ground") is True and not _stance_hazard(status)
+    )
+
+
+def _settled_status(ex, state, dimension: str | None) -> dict:
     status = state.refresh_status(ex.client, max_age_s=0)
     for _ in range(_SETTLE_POLLS):
         if (status.get("on_ground") is True or status.get("ready") is not True
@@ -79,15 +91,62 @@ def _safe_status(ex, state, dimension: str | None = None) -> dict:
             break
         time.sleep(_SETTLE_DELAY_S)
         status = state.refresh_status(ex.client, max_age_s=0)
-    pos = status.get("pos")
-    current_dimension = bare(status.get("dimension"))
-    if (not pos or len(pos) != 3 or not current_dimension or status.get("ready") is not True
-            or status.get("alive") is not True or status.get("on_ground") is not True
-            or _stance_hazard(status)
-            or (dimension is not None and current_dimension != dimension)
-            or not _standing(ex, _cell(pos))):
-        raise Replan("钻石线未确认当前维度、站立承重或干燥地面，请先回到安全站位")
+    if not _grounded_dry_status(status, dimension):
+        raise Replan(_UNSAFE_STANCE)
     return status
+
+
+def _safe_status(ex, state, dimension: str | None = None) -> dict:
+    status = _settled_status(ex, state, dimension)
+    if not _standing(ex, _cell(status["pos"])):
+        raise Replan(_UNSAFE_STANCE)
+    return status
+
+
+def ensure_stable_diamond_stance(
+    ex, state, dimension: str | None = "overworld", radius: int = 4, *, before_move=None,
+):
+    """Recover only a grounded, dry starting stance; never move to settle mid-cut."""
+    status = _settled_status(ex, state, dimension)
+    origin = _cell(status["pos"])
+    if _standing(ex, origin):
+        return status
+
+    dimension = bare(status["dimension"])
+    x, y, z = origin
+    candidates = sorted(
+        ((x + dx, y, z + dz) for dx in range(-radius, radius + 1)
+         for dz in range(-radius, radius + 1) if 0 < dx * dx + dz * dz <= radius * radius),
+        key=lambda cell: math.dist(status["pos"], _center(cell)),
+    )
+    snapshot = section_mining_blocks(
+        ex, (_above(cell, dy) for cell in candidates for dy in (-1, 0, 1)),
+        dimension=dimension, force=True,
+    )
+
+    def check_start(current):
+        if not _grounded_dry_status(current, dimension) or _cell(current["pos"]) != origin:
+            raise Replan(_UNSAFE_STANCE)
+        if before_move is not None:
+            before_move(current)
+
+    for stand in candidates:
+        if _standing(ex, stand, snapshot=snapshot):
+            # The radius is measured between columns, not from the fractional start position.
+            yield from move_local(ex, state, _center(stand), rng=0, max_distance=radius + 1,
+                                  retries=0, check_start=check_start)
+            checked = _safe_status(ex, state, dimension)
+            if _cell(checked["pos"]) != stand:
+                raise Replan("钻石线短移后未确认在目标站位")
+            card_hit("C-531", "起手承重未通过，短移后确认稳定干燥站位")
+            return checked
+
+    card_hit("C-531", "附近无稳定站位，按当前脚格挂起采钻")
+    raise EnvBlocked(
+        f"钻石线当前站位及 {radius} 格内无稳定干燥地面",
+        missing_predicate=SOLID_SURFACE_STANCE, searched_volume=f"同层半径 {radius} 格",
+        wake_on="cell_or_inventory_changed",
+    )
 
 
 def _in_reach(ex, stand, target: Cell, *, reach: float) -> bool:

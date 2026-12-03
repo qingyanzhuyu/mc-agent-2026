@@ -13,7 +13,7 @@ from .camp_plan import armor_equip_slot_for
 from .diamond_site import (
     CARDINALS, CONTAINERS, DIAMOND_ORES, _above, _approach, _cell,
     _dry_name, _in_reach, _nearby, _safe_excavation, _safe_status, _stance_hazard,
-    _standing, _standing_with,
+    _standing, _standing_with, ensure_stable_diamond_stance,
 )
 from .field import DropNotCollected, _slot_item, equip_item, mine_block_batch, place_block, scan_blocks
 from .iron_lava import _approach_safe as _safe_lava_stance, _lava_source
@@ -56,7 +56,8 @@ _CLEAR_FAIL_CODES = frozenset({
 _MAX_ORES = 24
 _MIN_Y = DIAMOND_LAYER_Y
 _DEEP_BRANCH_Y = -48
-_MAX_HOLLOW_DETOURS = 3
+_MAX_HOLLOW_DETOURS = 4
+_HOLLOW_STRAIGHT_LIMIT = 4
 _DETOUR_ROCK = SOLID_SUPPORT - DIAMOND_ORES
 _PROSPECT_BUDGET_S = 420.0  # Match the mine_diamond GoalSpec attempt budget.
 _SCAN_RADIUS = 32
@@ -572,7 +573,16 @@ class MineDiamond(Skill):
         initial = state.count("diamond")
         if initial >= goal_qty:
             return
-        status = _safe_status(ex, state)
+
+        def check_relocation(status):
+            check_budget()
+            if (is_night_shelter_window(status) or shelter_at_stance(state, status) is not None
+                    or _shelter_trail(state, status)[0] is not None):
+                raise Replan("夜间或封口避难坑采钻前未确认稳定站位，不换位")
+
+        # Nearby loot is allowed in any observed dimension; descent remains Overworld-only.
+        status = yield from ensure_stable_diamond_stance(ex, state, dimension=None, before_move=check_relocation)
+        check_budget()
         trail_scope = state.world_scope()
         night_work = is_night_shelter_window(status)
         if night_work and not diamond_night_site(state, status):
@@ -1095,6 +1105,8 @@ class MineDiamond(Skill):
                         origin = _cell(status["pos"])
                         if origin == path[-1] and origin[1] > _DEEP_BRANCH_Y and hollow_detours < _MAX_HOLLOW_DETOURS:
                             hollow_detours += 1
+                            if hollow_detours == _MAX_HOLLOW_DETOURS:
+                                card_hit("C-531", "启用原上限之外的第 4 次中层绕洞")
                             ore_hint = next((ore for ore in ores if ore not in tried_ores and ore not in memo_ore_cells), None)
                             step = yield from within_budget(self._detour_around_hollow(
                                 ex, state, path, visited_columns, heading, prospect_lava,
@@ -1199,17 +1211,24 @@ class MineDiamond(Skill):
 
     def _detour_around_hollow(
         self, ex, state, path, visited_columns, heading, prospect_lava, record_advance, *,
-        ore_hint, max_steps=4,
+        ore_hint, max_steps=8,
     ):
         """Find a dry same-level route to a new descent, without plugging water or revisiting columns."""
         known_air = {_above(cell, dy) for cell in path for dy in (0, 1)}
+        x, _, z = path[-1]
+        forward = (heading if ore_hint is None
+                   else self._normalize_heading(ore_hint[0] - x, ore_hint[2] - z, heading))
+        straight_steps = 0
         for n in range(max_steps):
             origin = path[-1]
             x, y, z = origin
-            forward = (heading if ore_hint is None
-                       else self._normalize_heading(ore_hint[0] - x, ore_hint[2] - z, heading))
+            prefer_side = straight_steps >= _HOLLOW_STRAIGHT_LIMIT
             hx, hz = forward
-            for dx, dz in (forward, (-hz, hx), (hz, -hx), (-hx, -hz)):
+            sides = ((-hz, hx), (hz, -hx))
+            # Give either flank priority after four dry steps without a descent.
+            # If neither is safe, keep extending the forward route within the budget.
+            directions = (*sides, forward) if prefer_side else (forward, *sides)
+            for dx, dz in (*directions, (-hx, -hz)):
                 column = (x + dx, z + dz)
                 if column in visited_columns:  # Includes the most recent approach column.
                     continue
@@ -1242,14 +1261,20 @@ class MineDiamond(Skill):
                 status = _safe_status(ex, state, "overworld")
                 if _cell(status["pos"]) != target:
                     raise Replan("中层绕洞未确认目标落脚格，停止掘进")
-                heading = (dx, dz)
+                direction = (dx, dz)
+                if prefer_side and direction in sides:
+                    card_hit("C-531", "连续平绕未能下阶，确认 90° 侧向落脚")
+                if n == _HOLLOW_STRAIGHT_LIMIT:
+                    card_hit("C-531", "确认第 5 格水平绕洞落脚")
+                straight_steps = straight_steps + 1 if direction == forward else 1
+                forward = direction
                 record_advance(status["pos"], hollow_detour=True)
                 if n == 0:
                     card_hit("C-441", "中层下阶受阻后确认干地水平绕行落脚")
                 known_air.update((target, _above(target, 1)))
                 prospect_lava(status, changed=True)
                 step = yield from self._down_step(
-                    ex, state, target, path, visited_columns, heading, prospect_lava, recover_water=False,
+                    ex, state, target, path, visited_columns, direction, prospect_lava, recover_water=False,
                 )
                 if step is not None:
                     if step is not False:
