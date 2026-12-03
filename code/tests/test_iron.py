@@ -429,7 +429,7 @@ class SmeltIronTests(unittest.TestCase):
         self.assertEqual(skill.verify_done(state, {"iron_ingot": 0}), "")
         self.assertEqual(ex.acts, ["window/view", "window/act"])
 
-    def test_obtain_armor_prospects_and_smelts_at_seven_hp_without_food(self):
+    def test_obtain_armor_defers_prospecting_at_seven_hp_until_food_is_available(self):
         world = ProspectingWorld(
             items={"stone_pickaxe": 1, "iron_pickaxe": 1, "furnace": 1, "coal": 1},
             blocks={(1, 62, 0): "stone", (2, 63, 0): "iron_ore",
@@ -445,6 +445,12 @@ class SmeltIronTests(unittest.TestCase):
             "minecraft:story/mine_stone", "minecraft:story/upgrade_tools", "minecraft:story/smelt_iron",
         })
         with patch.dict(skill_base._COOLDOWN, clear=True):
+            decision = planner.select(state, [])
+            self.assertEqual(decision.skill.name, "gather_food", decision.reason)
+            world.items["bread"] = 4
+            world.st["food"] = 20
+            state.set_inventory(world.inventory())
+            state.set_status(world.status())
             decision = planner.select(state, [])
             self.assertIsInstance(decision.skill, SmeltIron, decision.reason)
             steps = drive(decision.skill, ex, state)

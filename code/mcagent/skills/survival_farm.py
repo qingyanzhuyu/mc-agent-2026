@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Generator
 from dataclasses import dataclass, field
 from itertools import combinations
 from time import monotonic
@@ -11,15 +12,17 @@ from ..runtime import RECENT_MOVE_STALL_S, EnvBlocked, Replan
 from .base import Param, Skill, failure, rec
 from .batch_dig import FAST_DIG_REACH
 from .camp_plan import state_dim
+from .combat_control import check_preempted, hostile_near
 from .field import (
     SOLID_SURFACE_STANCE, LocalMoveMiss, _drop_name, _ground_support, _grounded, _same_support_stance,
-    _standable_cell, clear_placement_cover, is_placement_space, move_local, place_block, scan_blocks,
-    scan_entities, settle_local_status,
+    _standable_cell, _support_cells, clear_placement_cover, is_placement_space, move_local,
+    place_block, scan_blocks, scan_entities, settle_local_status,
 )
 from .interaction import use_item_on
-from .items import AIR, SkillTerrain, bare
+from .items import AIR, NAV_FAIL_CODES, SkillTerrain, bare
 from .mine_return import is_in_known_mine, is_underground_in_mine
 from .nav import overlaps_player_aabb
+from .observations import observe_block
 from .recipes import RECIPES, _ingredient_items, craft_recipe, craft_window_backoff_reason
 from .registry import register
 from .sightline import (
@@ -47,6 +50,7 @@ _HOES = ("netherite_hoe", "diamond_hoe", "iron_hoe", "copper_hoe", "stone_hoe", 
 _TILLABLE = ("dirt", "grass_block")
 _GRASS = ("short_grass", "tall_grass", "fern", "large_fern")
 _BLOCK_RADIUS, _BLOCK_LIMIT = 12, 10
+_FOOD_WHEAT_BATCH = 3
 _ANIMAL_RADIUS = 32
 _GRASS_RADIUS, _GRASS_LIMIT, _GRASS_BATCH = 20, 32, 6
 MAX_APPROACH_FAILS = 3
@@ -247,23 +251,36 @@ def _seed_baseline(state, status):
     return _seed_scope(state, status), state.last_hurt_at, status.get("health", 20)
 
 
-def _require_seed_stance(ex, state, status, before=None, *, force=False):
+def _require_seed_stance(ex, state, status, before=None, *, force=False, farmland=False):
     if before is not None:
         scope, hurt_at, hp = _seed_baseline(state, status)
         if scope != before[0] or hurt_at > before[1] or hp < before[2]:
             raise Replan("采种期间世界已变化或角色受伤，停止采种")
-    if not _on_ground(status) or not _grounded(ex, status, force=force):
-        raise Replan("采种前未确认安全落地和脚下支撑，停止采种")
-    return status
+    if _on_ground(status):
+        if _grounded(ex, status, force=force):
+            return status
+        # A collect=True dig may leave us on farmland, which is solid but
+        # not a full-height landing block for the generic movement helpers.
+        if farmland and any(
+            bare(observe_block(ex, pos, force=force).get("name")) == "farmland"
+            for pos in _support_cells(status["pos"])
+        ):
+            return status
+    raise Replan("采种前未确认安全落地和脚下支撑，停止采种")
 
 
-def _dig_seed_source(ex, state, pos, *, collect):
+def _dig_seed_source(ex, state, pos, *, collect, food=False):
     try:
-        dug = ex.dig(pos, collect=collect, stop_on=_SEED_STOP_ON)
+        if food:
+            card_hit("C-701", "补粮收割已复核成熟的小麦")
+            dug = ex.dig(pos, collect=collect, stop_on=_SEED_STOP_ON, retries=0)
+        else:
+            dug = ex.dig(pos, collect=collect, stop_on=_SEED_STOP_ON)
     except Replan as exc:
         code, extra = failure(exc)
         if (code not in {"dig_unconfirmed", "out_of_reach", "protected_region", "nothing_to_dig", "not_loaded"}
-                or "抢占" in str(exc)):
+                or "抢占" in str(exc) or extra.get("dimension_changed")
+                or extra.get("interrupted_by") or extra.get("cause") in _SEED_STOP_ON):
             raise
         yield rec("dig", pos=pos, error_code=code, error=extra)
         return False
@@ -388,7 +405,7 @@ def _sweep_wheat_seeds(ex, state, goal_qty, status, routes, tried_stands):
     return blocked_until
 
 
-def _can_cut_grass(ex, status, pos):
+def _can_fast_dig(ex, status, pos):
     # The bridge auto-walks beyond 4.2 even with collect=False, using standing eye height.
     if status.get("sneaking") and eye_to_block_dist(status, pos, sneaking=False) > FAST_DIG_REACH:
         return False
@@ -417,7 +434,7 @@ def _gather_wheat(ex, state, goal_qty, *, radius=_GRASS_RADIUS, limit=_GRASS_LIM
         cut = 0
         terrain = None
         for pos in tuple(pending):
-            if abs(pos[1] - status["pos"][1]) > 6 or not _can_cut_grass(ex, status, pos):
+            if abs(pos[1] - status["pos"][1]) > 6 or not _can_fast_dig(ex, status, pos):
                 continue
             if terrain is None:
                 terrain = SkillTerrain(ex, (c for c in pending if eye_to_block_dist(status, c) <= FAST_DIG_REACH))
@@ -526,12 +543,14 @@ def planting_opportunity_seen(terrain, state, status, missing, after):
     )
 
 
-def _planting_stand(ex, status, pos):
+def _planting_stand(ex, status, pos, *, for_food=False):
     if _block(ex, _above(pos)) in AIR:
+        if for_food and _on_ground(status) and can_reach_block(ex, status, pos, reach=4, passable=_PASSABLE):
+            return tuple(status["pos"])
         return _stand_for(ex, status, block_pos=pos)
 
 
-def _planting_site(ex, state, seed):
+def _planting_site(ex, state, seed, *, deadline=math.inf, for_food=False):
     base = "soul_sand" if seed == "nether_wart" else "farmland"
     types = (base,) if seed == "nether_wart" else (base, *_TILLABLE)
     scan = scan_blocks(ex, state, types, radius=_BLOCK_RADIUS, limit=_BLOCK_LIMIT)
@@ -542,9 +561,15 @@ def _planting_site(ex, state, seed):
     status = state.refresh_status(ex.client, max_age_s=0)
     _require_ready(status)
     for row in candidates:
+        if monotonic() >= deadline:
+            return None
         pos = tuple(row["pos"])
-        if (stand := _planting_stand(ex, status, pos)) is not None:
+        if for_food and overlaps_player_aabb(status["pos"], _above(pos)):
+            continue  # Don't till the current footing into a shorter farmland block.
+        if (stand := _planting_stand(ex, status, pos, for_food=for_food)) is not None:
             return base, pos, stand, status
+    if monotonic() >= deadline:
+        return None
     raise _site_missing("未观察到上方净空并且有安全站位的播种地块",
                         f"reachable_planting_site:{base}", _BLOCK_RADIUS, _BLOCK_LIMIT, wake="site_seen")
 
@@ -555,6 +580,214 @@ def _require_planting_ground(status):
         card_hit("C-357", "播种启动复核未干燥落地，挂起至干地落稳")
         raise EnvBlocked("等待干燥落地再播种", missing_predicate="dry_ground_stance",
                          searched_volume="当前角色站位", wake_on="dry_ground")
+
+
+def _plant_crop(ex, state, seed, *, site=None, deadline=math.inf, check_stance=None):
+    """Select/till a site and verify one seed debit and a new crop."""
+    if monotonic() >= deadline:
+        return False
+    if site is None:
+        site = _planting_site(ex, state, seed, deadline=deadline, for_food=check_stance is not None)
+        if site is None:
+            return False
+    base, pos, stand, status = site
+    if check_stance is not None:
+        check_stance(status)
+    hoe = None
+    if base == "farmland" and _block(ex, pos) in _TILLABLE:
+        hoe = _held_hoe(state)
+        if hoe is None:
+            if monotonic() >= deadline or (check_stance is not None and not _has_farm_tools(state)):
+                return False
+            yield from _craft_wooden_hoe(ex, state)
+            if check_stance is not None:
+                check_stance(state.refresh_status(ex.client, max_age_s=0))
+            if monotonic() >= deadline:
+                return False
+            hoe = "wooden_hoe"
+            site = _planting_site(ex, state, seed, deadline=deadline, for_food=check_stance is not None)
+            if site is None:
+                return False
+            base, pos, stand, status = site
+            if check_stance is not None:
+                check_stance(status)
+    if monotonic() >= deadline:
+        return False
+    before_approach = _seed_baseline(state, status)
+    try:
+        if check_stance is not None and tuple(status["pos"]) == stand:
+            status = state.refresh_status(ex.client, max_age_s=0)
+        else:
+            status = yield from _approach(ex, state, status, stand, block_center(pos),
+                                          block_pos=pos, avoid_recent_stalls=True)
+    except LocalMoveMiss as exc:
+        code, extra = failure(exc)
+        if (code not in ("stalled", "unreachable_recent") or extra.get("dimension_changed")
+                or any(extra.get(k) not in (None, "stop") for k in ("cause", "interrupted_by"))
+                or "抢占" in str(exc)):
+            raise
+        if check_stance is None:
+            _require_seed_stance(ex, state, state.snapshot(), before_approach, force=True)
+        else:
+            check_stance(state.snapshot())
+        card_hit("C-404", "播种站位卡停或在冷却，挂起播种等待寻路冷却")
+        raise EnvBlocked(
+            "到播种地块的路线受阻，等待寻路冷却",
+            missing_predicate=f"reachable_planting_site:{base}",
+            searched_volume=f"半径 {_BLOCK_RADIUS} 格内选中的播种地块",
+            wake_on="cooldown", retry_after_s=RECENT_MOVE_STALL_S,
+        ) from exc
+    if check_stance is not None:
+        check_stance(status)
+        if not can_reach_block(ex, status, pos, reach=4, passable=_PASSABLE):
+            raise Replan("播种前未再次确认地块的交互距离和视线")
+    crop_pos = _above(pos)
+    if check_stance is not None and overlaps_player_aabb(status["pos"], crop_pos):
+        return False
+    terrain = SkillTerrain(ex, (pos, crop_pos), fresh=check_stance is not None)
+    if terrain.name(crop_pos) not in AIR:
+        raise Replan("播种前目标上方净空已变化，请换地块")
+    current = terrain.name(pos)
+    if current != base:
+        if hoe is None or current not in _TILLABLE:
+            raise Replan("地块已变化，请找空闲耕地或备相应的锄头")
+        if monotonic() >= deadline:
+            return False
+        tilled = yield from use_item_on(ex, state, pos, hoe)
+        if check_stance is not None:
+            _check_food_crop_interaction(tilled, check_stance)
+        terrain = SkillTerrain(ex, (pos, crop_pos), fresh=check_stance is not None)
+        if terrain.name(pos) != base or terrain.name(crop_pos) not in AIR:
+            raise Replan(f"耕作回执后未观察到可播种的 {base}")
+    _fresh_inventory(ex, state)
+    if monotonic() >= deadline:
+        return False
+    before = state.count(seed)
+    if check_stance is not None:
+        if before < 1:
+            return False
+        card_hit("C-701", "补粮在已复核净空的耕地播种小麦")
+    planted = yield from use_item_on(ex, state, pos, seed)
+    if check_stance is not None:
+        _check_food_crop_interaction(planted, check_stance)
+    crop = SkillTerrain(ex, (crop_pos,), fresh=check_stance is not None).name(crop_pos)
+    if crop != _CROPS[seed] or before - state.count(seed) != 1:
+        raise Replan("交互后未同时确认新作物和一粒种子的扣除，请检查基底与种子")
+    return True
+
+
+def _check_food_crop_interaction(evidence, check_stance):
+    receipt = evidence["receipt"]
+    if receipt.get("interrupted_by") or receipt.get("dimension_changed"):
+        raise Replan("补粮播种交互中断或切换维度")
+    check_stance(evidence["after"]["status"])
+
+
+def _ripe_food_wheat(block):
+    if bare(block.get("name")) != "wheat" or block.get("diggable") is False:
+        return False
+    age = (block.get("properties") or {}).get("age")
+    if age is not None:
+        return age in (7, "7")
+    growth = block.get("growth")
+    if growth is not None:
+        return growth in ([7, 7], (7, 7))
+    return block.get("mature") is True
+
+
+def farm_food_wheat(ex, state, *, deadline: float) -> Generator[dict, None, bool]:
+    """Harvest up to three local wheat crops; return whether a seed was planted.
+
+    Wheat yield is measured in inventory, not from the dig receipt. Bread
+    crafting and source cooldowns are the caller's responsibility.
+    """
+    if monotonic() >= deadline:
+        return False
+    epoch = ex._preempt_epoch
+    status = state.refresh_status(ex.client, max_age_s=0)
+    baseline = _seed_baseline(state, status)
+
+    def check_stance(current):
+        if hostile_near(current):
+            raise Replan("近敌逼近，停止补粮农作")
+        check_preempted(ex, state, epoch)
+        return _require_seed_stance(ex, state, current, baseline, force=True, farmland=True)
+
+    _require_ready(status)
+    state.refresh_inventory(ex.client)
+    before = state.count("wheat")
+    if monotonic() >= deadline:
+        return False
+    # Keep immature rows as evidence to revisit this field after its cooldown.
+    scan = scan_blocks(ex, state, ("wheat",), radius=_BLOCK_RADIUS, limit=_BLOCK_LIMIT, verify=False)
+    if not scan["ready"]:
+        raise Replan("世界区块加载尚未就绪（not_ready），暂无法扫描成熟小麦")
+    if not scan["blocks"] and not state.count(_WHEAT):
+        return False
+    status = check_stance(state.snapshot())
+    harvested = []
+    attempts = 0
+    candidates = dict.fromkeys(tuple(row["pos"]) for row in scan["blocks"] if row["name"] == "wheat")
+    for pos in candidates:
+        if attempts >= _FOOD_WHEAT_BATCH or monotonic() >= deadline:
+            break
+        if not _ripe_food_wheat(observe_block(ex, pos, force=True)):
+            continue
+        if not _can_fast_dig(ex, status, pos):
+            stand = _stand_for(ex, status, reach=FAST_DIG_REACH, block_pos=pos)
+            if stand is None or monotonic() >= deadline:
+                continue
+            try:
+                status = yield from _approach(ex, state, status, stand, reach=FAST_DIG_REACH,
+                                              block_pos=pos, avoid_recent_stalls=True)
+            except LocalMoveMiss as exc:
+                code, extra = failure(exc)
+                if (code not in (*NAV_FAIL_CODES, "localmovemiss") or "抢占" in str(exc)
+                        or extra.get("dimension_changed") or extra.get("interrupted_by")
+                        or extra.get("cause") in _SEED_STOP_ON):
+                    raise
+                status = check_stance(state.snapshot())
+                continue
+            check_stance(status)
+            if not _can_fast_dig(ex, status, pos) or not _ripe_food_wheat(observe_block(ex, pos, force=True)):
+                continue
+        if monotonic() >= deadline:
+            break
+        check_preempted(ex, state, epoch)
+        attempts += 1
+        if (yield from _dig_seed_source(ex, state, pos, collect=True, food=True)):
+            harvested.append(_above(pos, -1))
+        status = check_stance(state.refresh_status(ex.client, max_age_s=0))
+
+    if attempts:
+        _fresh_inventory(ex, state)
+        if (gained := state.count("wheat") - before) > 0:
+            yield rec("verify_harvest", item="wheat", gained=gained)
+
+    planted = False
+    for soil in harvested:
+        if monotonic() >= deadline or not state.count(_WHEAT):
+            break
+        status = check_stance(state.refresh_status(ex.client, max_age_s=0))
+        if _block(ex, soil) != "farmland" or (stand := _planting_stand(ex, status, soil, for_food=True)) is None:
+            continue
+        planted |= (yield from _plant_crop(ex, state, _WHEAT, site=("farmland", soil, stand, status),
+                                           deadline=deadline, check_stance=check_stance))
+    if planted or not state.count(_WHEAT) or monotonic() >= deadline:
+        return planted
+    for _ in range(_FOOD_WHEAT_BATCH - len(candidates) + len(harvested)):
+        if not state.count(_WHEAT) or monotonic() >= deadline:
+            break
+        try:
+            if not (yield from _plant_crop(ex, state, _WHEAT, deadline=deadline, check_stance=check_stance)):
+                break
+        except EnvBlocked as exc:
+            if exc.missing_predicate != "reachable_planting_site:farmland" or exc.wake_on != "site_seen":
+                raise
+            check_stance(state.snapshot())
+            break  # Includes an occupied/immature field with no suitable free soil.
+        planted = True
+    return planted
 
 
 @register
@@ -632,45 +865,7 @@ class PlantSeed(Skill):
             else:
                 yield from _gather_wheat(ex, state, 1, planting=True)
                 seed = _WHEAT
-        base, pos, stand, status = _planting_site(ex, state, seed)
-        if base == "farmland" and _block(ex, pos) in _TILLABLE:
-            hoe = _held_hoe(state)
-            if hoe is None:
-                yield from _craft_wooden_hoe(ex, state)
-                hoe = "wooden_hoe"
-                base, pos, stand, status = _planting_site(ex, state, seed)
-        else:
-            hoe = None
-        before_approach = _seed_baseline(state, status)
-        try:
-            yield from _approach(ex, state, status, stand, block_center(pos), block_pos=pos, avoid_recent_stalls=True)
-        except LocalMoveMiss as exc:
-            code, extra = failure(exc)
-            if (code not in ("stalled", "unreachable_recent") or extra.get("dimension_changed")
-                    or any(extra.get(k) not in (None, "stop") for k in ("cause", "interrupted_by"))):
-                raise
-            _require_seed_stance(ex, state, state.snapshot(), before_approach, force=True)
-            card_hit("C-404", "播种站位卡停或在冷却，挂起播种等待寻路冷却")
-            raise EnvBlocked(
-                "到播种地块的路线受阻，等待寻路冷却",
-                missing_predicate=f"reachable_planting_site:{base}",
-                searched_volume=f"半径 {_BLOCK_RADIUS} 格内选中的播种地块",
-                wake_on="cooldown", retry_after_s=RECENT_MOVE_STALL_S,
-            ) from exc
-        if _block(ex, _above(pos)) not in AIR:
-            raise Replan("播种前目标上方净空已变化，请换地块")
-        current = _block(ex, pos)
-        if current != base:
-            if hoe is None or current not in _TILLABLE:
-                raise Replan("地块已变化，请找空闲耕地或备相应的锄头")
-            yield from use_item_on(ex, state, pos, hoe)
-        if _block(ex, pos) != base or _block(ex, _above(pos)) not in AIR:
-            raise Replan(f"耕作回执后未观察到可播种的 {base}")
-        _fresh_inventory(ex, state)
-        before = state.count(seed)
-        yield from use_item_on(ex, state, pos, seed)
-        if _block(ex, _above(pos)) != _CROPS[seed] or before - state.count(seed) != 1:
-            raise Replan("交互后未同时确认新作物和一粒种子的扣除，请检查基底与种子")
+        yield from _plant_crop(ex, state, seed)
         yield rec("verify_crop", {"crop": _CROPS[seed],
                                  "advancement_confirmed": _has_progress(ex, _PLANT_PROGRESS)})
 

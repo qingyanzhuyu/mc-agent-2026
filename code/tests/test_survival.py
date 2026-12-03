@@ -909,7 +909,8 @@ class GatherFoodTests(unittest.TestCase):
                                 block_props={bush: {"age": 1}})
         ex, state = world.session()
         elapsed = 0.0
-        with patch.object(voxel_cache_for(state), "_clock", side_effect=lambda: elapsed):
+        with (patch.object(voxel_cache_for(state), "_clock", side_effect=lambda: elapsed),
+              patch("mcagent.skills.food_forage.monotonic", side_effect=lambda: elapsed)):
             for _ in range(2):
                 with self.assertRaises(EnvBlocked):
                     drive(make("gather_food", {"target_restore": 4, "cook": False}), ex, state)

@@ -462,21 +462,20 @@ class TestCachedFoodRoutes(unittest.TestCase):
 
 
 class TestFirstIronFoodGate(unittest.TestCase):
-    def test_first_iron_beats_empty_reserve_before_and_after_food_scan_fails(self):
+    def test_first_iron_yields_to_empty_reserve_once_then_proceeds_when_food_search_fails(self):
         items = {"stone_pickaxe": 1, "stone_sword": 1, "furnace": 1, "coal": 2}
         for food, health in ((20, 20), (16, 18), (15, 16)):
             with self.subTest(food=food, health=health):
-                _, state = FoodWorld(items=items, food=food, health=health).session()
+                ex, state = FoodWorld(items=items, food=food, health=health).session()
                 planner = CampaignPlanner(ledger=(GOAL_MAP["smelt_iron"],), strategy="legacy")
                 planner.record_environment_block(
                     make("gather_wood"),
                     EnvBlocked("无木料来源", missing_predicate="wood_source", searched_volume="nearby", wake_on="chunk_moved"),
                     state,
                 )
-                self.assertEqual(planner.select(state, []).skill.name, "smelt_iron")
-                planner.record_environment_block(
-                    make("gather_food"),
-                    EnvBlocked("无食物源", missing_predicate="food_source", searched_volume="nearby", wake_on="chunk_moved"),
-                    state,
-                )
+                provision = planner.select(state, []).skill
+                self.assertEqual(provision.name, "gather_food")
+                with self.assertRaises(EnvBlocked) as no_food:
+                    drive(provision, ex, state)
+                planner.record_environment_block(provision, no_food.exception, state)
                 self.assertEqual(planner.select(state, []).skill.name, "smelt_iron")

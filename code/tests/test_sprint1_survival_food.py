@@ -59,6 +59,7 @@ EXPECTED_FOOD_RESTORE: dict[str, int] = {
     "potato": 1,
     "beetroot": 1,
     "dried_kelp": 1,
+    "tropical_fish": 1,
     "mushroom_stew": 6,
     "beetroot_soup": 6,
     "rabbit_stew": 10,
@@ -445,7 +446,6 @@ class TestRegistryAndContract(unittest.TestCase):
 
 class TestInventoryHelpers(unittest.TestCase):
     def test_food_constants_match_vanilla_spec(self):
-        self.assertEqual(len(FOOD_RESTORE), 32)
         self.assertEqual(FOOD_RESTORE, EXPECTED_FOOD_RESTORE)
         self.assertIsInstance(COOKED_FOODS, frozenset)
         self.assertEqual(COOKED_FOODS, EXPECTED_COOKED_FOODS)

@@ -716,6 +716,10 @@ def best_food(state: "State", *, exclude: Optional[str] = None) -> Optional[str]
         if item != exclude and state.count(item) > 0:
             return item
     food = state.st.get("food")
+    if type(hp) in (int, float) and hp <= 12 and type(food) in (int, float) and food < 18:
+        if (exclude != "rotten_flesh" and state.count("rotten_flesh")
+                and not any(state.count(item) for item in EMERGENCY_HEAL_FOODS)):
+            return "rotten_flesh"
     if (type(hp) in (int, float) and hp <= 8) or (type(food) in (int, float) and food <= 6):
         return next((item for item in LAST_RESORT_FOODS if item != exclude and state.count(item) > 0), None)
     return None
@@ -1386,6 +1390,7 @@ class EatFood(Skill):
             if reason := eat_threat_reason(st):
                 raise Replan(reason)
             before_food = float(st.get("food", 20))
+            before_hp = float(st.get("health", 20))
             before_count = state.count(item)
             try:
                 res = ex.use_item(item)
@@ -1430,6 +1435,8 @@ class EatFood(Skill):
                 card_hit("C-628", "低血优先进食金苹果")
             elif item in LAST_RESORT_FOODS:
                 card_hit("C-628", "无其他食物时应急进食腐肉")
+                if 8 < before_hp <= 12 and 6 < before_food < 18:
+                    card_hit("C-701", "残血时应急吃腐肉，把饱食补到回血线")
             elif item in {
                 "cooked_rabbit", "pumpkin_pie", "rabbit_stew", "mushroom_stew", "beetroot_soup",
                 "honey_bottle", "dried_kelp", "cookie", "beetroot", "potato", "cod", "salmon", "rabbit",

@@ -124,7 +124,9 @@ from .goals import (
     resolve_active_goals,
 )
 from .mine_cooldown import MINE_RETRY_WAKE, MineRetry, earlier_mine_retry, in_mine_retry_location
-from .night_prep import choose_food_prep, in_dusk_food_window
+from .night_prep import (
+    choose_critical_food, choose_food_prep, critical_food_shortage, food_sensitive_departure, in_dusk_food_window,
+)
 from .objective_opportunities import chain_opportunity_reason
 from .opportunity import OBSERVATION_WAKES, OpportunityWait, choose_open_hunt_priority
 from .pick_restore import iron_pick_restore_needed
@@ -1695,6 +1697,12 @@ class RulePlanner:
         skill = choice.skill
         if skill is None or choice.mine_recovery:
             return choice
+        if (not choice.safety_escape and critical_food_shortage(state)
+                and food_sensitive_departure(skill, state, critical=True)):
+            gated = (self._choose_surface_return(state, "残血无粮，先返地表补给")
+                     if is_underground(state) and not return_deferred(state) else choose_critical_food(self, state))
+            return replace(gated, objective=choice.objective, objective_source=choice.objective_source,
+                           objective_trigger=choice.objective_trigger)
         if self._requires_surface_skill(skill.name, state) and is_underground(state):
             gated = self._choose_surface_return(state, f"{skill.name} 需要地表站位")
         elif choice.source == "llm":
@@ -3026,6 +3034,8 @@ class RulePlanner:
                 self._last_selected_goal_id = trade_goal.id
                 card_hit("C-258", "村庄已在近场，优先收割村内物资并交易")
                 return PlanDecision(village_trade, "rule", "兑现近场村庄物资、床位与交易机会")
+        if day is True and not night and (prep := choose_food_prep(self, state, st, dusk=False, stable_only=True)) is not None:
+            return prep
         if (
             near_surface_for_camp and day is True and not night and safe_12
             and (_needs_surface_food(food, hp) or (
@@ -3041,7 +3051,10 @@ class RulePlanner:
             else:
                 gf = self._try_make("gather_food", {"target_restore": TWO_DAY_FOOD_RESTORE, "cook": True, "hunt": True}, state)
                 if gf is not None:
-                    return PlanDecision(gf, "rule", f"食物底仓不足(有效={eff_restore}<{FOOD_RESERVE_LOW_WATER})，白天补粮")
+                    reason = f"食物底仓不足(有效={eff_restore}<{FOOD_RESERVE_LOW_WATER})，白天补粮"
+                    if eff_restore >= 14:  # Previously the proactive floor was 14.
+                        card_hit("C-701", "白天将食物底仓提高至一天量")
+                    return PlanDecision(gf, "rule", reason)
         if (
             (raw_meat_count(state) > 0 or state.count("kelp") > 0)
             and cooked_food_restore(state) < TWO_DAY_FOOD_RESTORE
@@ -4583,17 +4596,21 @@ class CampaignPlanner:
 
     def _apply_pre_mine_food_gate(self, state: State, choice: PlanDecision) -> PlanDecision:
         """白天地表首铁可直通；缺粮时优先补给，避免找不到食物就罚站。"""
-        if choice.skill is None or choice.skill.name not in ("smelt_iron", "mine_diamond"):
+        skill = choice.skill
+        if skill is None or not food_sensitive_departure(skill, state):
             return choice
-        if (self.mode == "campaign" and not choice.skill.args.get("collect_only")
-                and not choice.safety_escape and not choice.mine_recovery and not choice.environment_recovery
-                and not (choice.skill.name == "smelt_iron" and SmeltIron.has_furnace_work(state))):
+        if (self.mode == "campaign" and skill.name != "mine_stone"
+                and not (choice.safety_escape or choice.mine_recovery or choice.environment_recovery)):
             st = state.snapshot()
-            if (prep := choose_food_prep(self.rules, state, st, dusk=in_dusk_food_window(st))) is not None:
+            dusk = in_dusk_food_window(st)
+            if ((dusk or is_daytime(state) is True and not is_night_shelter_window(st))
+                    and (prep := choose_food_prep(self.rules, state, st, dusk=dusk, departing=True)) is not None):
                 return replace(
                     prep, objective=choice.objective, objective_source=choice.objective_source,
                     objective_trigger=choice.objective_trigger,
                 )
+        if skill.name not in ("smelt_iron", "mine_diamond"):
+            return choice
         st = self._pre_mine_surface_status(state, choice.skill)
         if st is None:
             return choice
@@ -4716,9 +4733,9 @@ class CampaignPlanner:
             self.reservations.reset(state)
         _camp_plan.observe_camp_advancements(state, self.rules.completed_advancements)
         self._latch_mine_failure(state, recent_failures)
-        choice = self._apply_pre_mine_food_gate(state, self._select_skill(state, recent_failures))
+        choice = self.rules._gate_surface_dispatch(state, self._select_skill(state, recent_failures))
+        choice = self._apply_pre_mine_food_gate(state, choice)
         choice = self._apply_pre_mine_wood_gate(state, choice)
-        choice = self.rules._gate_surface_dispatch(state, choice)
         if choice.mine_recovery:
             self._pre_mine_wood = None
             self._last_selected_goal_id = self.rules._last_selected_goal_id = None

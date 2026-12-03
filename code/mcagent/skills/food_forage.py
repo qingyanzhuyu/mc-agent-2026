@@ -4,15 +4,18 @@ from __future__ import annotations
 import math
 from collections.abc import Generator
 from time import monotonic, sleep
+from weakref import WeakKeyDictionary
 
 from ..cardhit import card_hit
 from ..client import ApiError
 from ..runtime import Replan
 from .base import failure, rec
-from .combat_control import check_preempted, dry_combat_stance
+from .combat_control import check_preempted, dry_combat_stance, hostile_near
 from .field import _drop_name, _stance_cells, _standable_cell, _support_snapshot, scan_blocks, scan_entities
 from .items import AIR, NAV_FAIL_CODES, SkillTerrain, bare
 from .sightline import DIG_EYE_REACH, block_cell, can_reach_block, feet_pos
+from .observations import observe_block
+from .survival import _stand_for
 from .world_memo import memo_for
 
 _FORAGE_GROUND: tuple[str, ...] = (
@@ -21,6 +24,74 @@ _FORAGE_GROUND: tuple[str, ...] = (
 FOOD_MOVE_FAILURES = frozenset((*NAV_FAIL_CODES, "timeout", "out_of_reach", "read_timeout"))
 _KELP_BLOCKS = ("kelp", "kelp_plant")
 _KELP_SIGHTLINE = AIR | {"water", "seagrass", "tall_seagrass", *_KELP_BLOCKS}
+SHORE_KELP_RADIUS = 8
+APPLE_LEAVES = ("oak_leaves", "dark_oak_leaves")
+LOCAL_FOOD_RADIUS = 12
+LOCAL_FOOD_RETRY_S = 60.0
+_source_misses = WeakKeyDictionary()
+
+
+def food_source_cooling(state, source, *, inputs=None):
+    miss = _source_misses.get(state, {}).get(source)
+    return (miss is not None and miss[0] == state.world_scope() and miss[3] == inputs
+            and monotonic() < miss[2] and math.dist(miss[1], state.pos) < LOCAL_FOOD_RADIUS)
+
+
+def cool_food_source(state, source, *, inputs=None):
+    _source_misses.setdefault(state, {})[source] = (
+        state.world_scope(), tuple(state.pos), monotonic() + LOCAL_FOOD_RETRY_S, inputs,
+    )
+
+
+def harvest_oak_apples(ex, state, *, deadline: float):
+    """A bounded ground-level sweep; never climb a canopy or dig its supporting leaves."""
+    scan = scan_blocks(ex, state, APPLE_LEAVES, radius=5, limit=12, verify=False)
+    if not scan["ready"]:
+        raise Replan("世界区块加载尚未就绪（not_ready），暂无法扫描橡树叶")
+    epoch = ex._preempt_epoch
+    before = state.count("apple")
+    dug = False
+    for row in scan["blocks"]:
+        if monotonic() >= deadline:
+            break
+        st = state.refresh_status(ex.client, max_age_s=0)
+        check_preempted(ex, state, epoch)
+        if not st.get("on_ground") or not dry_combat_stance(st) or hostile_near(st):
+            raise Replan("站位或近敌状态变化，停止采苹果")
+        pos = row["pos"]
+        x, y, z = block_cell(st["pos"])
+        if (pos[1] < y or tuple(pos) == (x, y, z) or not can_reach_block(ex, st, pos, reach=DIG_EYE_REACH)):
+            continue
+        block = observe_block(ex, pos, force=True)
+        if (bare(block.get("name")) not in APPLE_LEAVES or block.get("diggable") is False
+                or str((block.get("properties") or {}).get("persistent")).lower() == "true"):
+            continue
+        if not dug:
+            card_hit("C-701", "从干地挖可见天然橡树叶找苹果")
+        if (yield from _dig_forage(ex, pos, tool="hand")):
+            dug = True
+            state.refresh_inventory(ex.client)
+            if state.count("apple") > before:
+                return
+    if dug:
+        yield from collect_visible_drops(ex, state, {"apple"}, deadline=deadline, radius=5, max_targets=1)
+
+
+def _dig_forage(ex, pos, *, tool=None):
+    try:
+        res = ex.dig(pos, collect=True, tool=tool, stop_on=("hurt", "death"), retries=0)
+    except Replan as exc:
+        code, extra = failure(exc)
+        if (code not in {"nothing_to_dig", "out_of_reach", "dig_unconfirmed", "protected_region"}
+                or extra.get("interrupted_by") or extra.get("dimension_changed")
+                or extra.get("cause") in ("hurt", "death") or "抢占" in str(exc)):
+            raise
+        yield rec("dig", pos=pos, error_code=code)
+        return False
+    yield rec("dig", res, pos=pos)
+    if res.get("interrupted_by") or res.get("dimension_changed"):
+        raise Replan("采食挖掘被中断或切换维度")
+    return True
 
 
 def forage_move(ex, pos, *, rng, timeout: float, reason: str, stop_on=None):
@@ -131,23 +202,45 @@ def harvest_shore_kelp(ex, state, *, deadline: float) -> Generator[dict, None, N
     """从岸上挖可见的浅水海带，使用挖掘接口自带的近场拾取。"""
     if monotonic() >= deadline:
         return
-    scan = scan_blocks(ex, state, _KELP_BLOCKS, radius=5, limit=4, skill_name="gather_food", verify=False)
+    scan = scan_blocks(ex, state, _KELP_BLOCKS, radius=SHORE_KELP_RADIUS, limit=6, skill_name="gather_food", verify=False)
     if not scan["ready"]:
         raise Replan("世界区块加载尚未就绪（not_ready），暂无法扫描海带")
     blocks = scan["blocks"]
     terrain = None
+    epoch = ex._preempt_epoch
+    approached = False
     for index, block in enumerate(blocks):
         if monotonic() >= deadline:
             break
         st = state.refresh_status(ex.client, max_age_s=0)
+        check_preempted(ex, state, epoch)
         if (st.get("on_ground") is not True or not st.get("pos")
-                or st.get("in_water") or st.get("submerged") or st.get("in_lava")):
-            break
+                or not dry_combat_stance(st) or hostile_near(st)):
+            raise Replan("站位或近敌状态变化，停止采海带")
         pos = block["pos"]
-        if pos[1] < math.floor(st["pos"][1]) - 2 or not can_reach_block(
-            ex, st, pos, reach=DIG_EYE_REACH, passable=_KELP_SIGHTLINE,
-        ):
+        if pos[1] < math.floor(st["pos"][1]) - 2:
             continue
+        if not can_reach_block(ex, st, pos, reach=DIG_EYE_REACH, passable=_KELP_SIGHTLINE):
+            if approached:
+                continue
+            aim = tuple(v + 0.5 for v in pos)
+            stand = _stand_for(
+                ex, st, aim, reach=DIG_EYE_REACH, max_distance=6,
+                clear=lambda feet: can_reach_block(ex, {"pos": feet, "sneaking": st.get("sneaking")},
+                                                    pos, reach=DIG_EYE_REACH, passable=_KELP_SIGHTLINE),
+            )
+            if stand is None:
+                continue
+            approached = True
+            if not (yield from forage_move(ex, stand, rng=0.5, timeout=min(3, deadline - monotonic()),
+                                           reason="shore_kelp", stop_on=("hurt", "death"))):
+                continue
+            st = state.refresh_status(ex.client, max_age_s=0)
+            check_preempted(ex, state, epoch)
+            if not st.get("on_ground") or not dry_combat_stance(st) or hostile_near(st):
+                raise Replan("未确认安全落在干岸，停止采海带")
+            if not can_reach_block(ex, st, pos, reach=DIG_EYE_REACH, passable=_KELP_SIGHTLINE):
+                continue
         if terrain is None:
             terrain = SkillTerrain(ex, (b["pos"] for b in blocks[index:]))
         if terrain.name(pos) not in _KELP_BLOCKS:
@@ -157,15 +250,8 @@ def harvest_shore_kelp(ex, state, *, deadline: float) -> Generator[dict, None, N
         if monotonic() >= deadline:
             break
         terrain = None  # Dig can also remove the rest of a kelp column.
-        try:
-            res = ex.dig(pos, collect=True)
-        except Replan as exc:
-            code, _ = failure(exc)
-            if code not in ("nothing_to_dig", "out_of_reach", "dig_unconfirmed", "protected_region") or "抢占" in str(exc):
-                raise
-            yield rec("dig", pos=pos, error_code=code)
-        else:
-            yield rec("dig", res, pos=pos)
+        card_hit("C-701", "优先从干岸采海带补粮")
+        yield from _dig_forage(ex, pos)
     state.refresh_inventory(ex.client)
 
 

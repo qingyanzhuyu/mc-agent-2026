@@ -149,7 +149,7 @@ EDIBLE_FOODS: tuple[str, ...] = (
     "cooked_mutton", "cooked_salmon", "pumpkin_pie", "cooked_chicken", "mushroom_stew", "beetroot_soup",
     "cooked_rabbit", "cooked_cod", "bread", "baked_potato", "honey_bottle", "carrot", "apple",
     "beef", "porkchop", "melon_slice", "mutton", "rabbit", "salmon", "cod",
-    "sweet_berries", "glow_berries", "cookie", "potato", "beetroot", "dried_kelp", "chicken",
+    "tropical_fish", "sweet_berries", "glow_berries", "cookie", "potato", "beetroot", "dried_kelp", "chicken",
 )
 EMERGENCY_HEAL_FOODS = ("golden_apple", "enchanted_golden_apple")
 LAST_RESORT_FOODS = ("rotten_flesh",)
