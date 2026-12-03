@@ -623,7 +623,13 @@ def _supplies(goal: GoalSpec, state: State, *, completed_advs=()):
         if not check_item_expr(state, requirement):
             if requirement.startswith("@diamond_pick_ready:") and state.count("diamond"):
                 card_hit("C-226", f"{goal.id} 缺钻且无可用镐，进入回补候选 {name}")
-            yield requirement, name, dict(args)
+            supply_args = dict(args)
+            if (goal.id == "lava_bucket" and name == SmeltIron.name
+                    and is_night_pickaxe_window(state.st) and state.count("iron_pickaxe")
+                    and has_equipped_armor(state) and (shortfall := 3 - state.count("iron_ingot")) > 0):
+                supply_args["count"] = shortfall
+                card_hit("C-846", f"岩浆桶夜间补铁候选仅补缺少的 {shortfall} 锭")
+            yield requirement, name, supply_args
             if not goal.gather_when_blocked:
                 return
 
@@ -4059,15 +4065,26 @@ class RulePlanner:
                 if self._ready_restricted_work(mine, state) is not None:
                     return PlanDecision(mine, "rule", "保留封口，从覆盖矿道继续采钻")
 
-        if pick in STONE_OR_BETTER_PICKS and (
-            state.count("iron_ingot") < 12
-            or not has_equipped_armor(state)
-            or state.count("shield") < 1
-            or state.count("iron_pickaxe") < 1
-        ) and not (covered and (has_active_iron_lease(state) or self.environment_block("covered:smelt_iron"))):
-            iron_goal = self.ledger_map.get("smelt_iron") or GOAL_MAP["smelt_iron"]
-            if (iron := self._try_make("smelt_iron", iron_goal.args_dict, state)) is not None:
+        if pick in STONE_OR_BETTER_PICKS and not (
+            covered and (has_active_iron_lease(state) or self.environment_block("covered:smelt_iron"))
+        ):
+            iron_ingots = state.count("iron_ingot")
+            needs_gear = not state.count("iron_pickaxe") or not has_equipped_armor(state)
+            missing_shield = not state.count("shield")
+            shield_cost = _IRON_RESERVE_COSTS["shield"]
+            if needs_gear:
+                iron_goal = self.ledger_map.get("smelt_iron") or GOAL_MAP["smelt_iron"]
+                args = iron_goal.args_dict
+            elif missing_shield and iron_ingots < shield_cost and total_planks(state) + 4 * total_logs(state) >= 6:
+                args = {"count": shield_cost - iron_ingots}
+            else:
+                args = None
+                if iron_ingots < 12 or missing_shield:  # Only mark states the old fallback would send to iron.
+                    card_hit("C-846", "已有铁镐和穿戴护甲，且无可合盾的铁料缺口，跳过夜间采铁兜底")
+            if args is not None and (iron := self._try_make("smelt_iron", args, state)) is not None:
                 if (work := self._night_iron_work(iron, state, st, covered=covered, shelter=shelter)) is not None:
+                    if not needs_gear and work.skill is iron:
+                        card_hit("C-846", "夜间只补合盾缺少的 1 铁锭")
                     return work
 
         if covered:

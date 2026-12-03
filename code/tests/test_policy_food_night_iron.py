@@ -727,6 +727,51 @@ class FoodAndNightIronTests(unittest.TestCase):
         self.assertEqual(state.count("iron_ingot"), 1)
         self.assertEqual(state.count("bucket"), 1)
 
+    def night_iron_state(self, *, equipped=True, **stock):
+        world = GridWorld(pos=(0.5, 40.0, 0.5), items={
+            "iron_pickaxe": 1, "iron_sword": 1, "furnace": 1, "coal": 4,
+            "crafting_table": 1, "cobblestone": 64, **stock,
+        })
+        world.st.update(dimension="overworld", is_day=False, time_of_day=16000)
+        _, state = world.session()
+        if equipped:
+            state.set_inventory({**world.inventory(), "armor": {
+                "feet": {"name": "copper_boots", "count": 1, "slot": 8},
+            }})
+        memo_for(state).set_mine_shaft((0, 64, 0), lowest_y=40, lowest_pos=(0, 40, 0))
+        return state
+
+    def test_night_fallback_does_not_stockpile_iron_after_pick_and_armor(self):
+        make("craft_iron_gear", {"item": "shield"}).mark_failed(cooldown_s=60)
+        for stock in ({"shield": 1}, {"iron_ingot": 1, "oak_planks": 6}, {"oak_planks": 5}):
+            with self.subTest(stock=stock):
+                state = self.night_iron_state(**stock)
+                self.assertIsNone(self.planner.rules._choose_night_mining_skill(state))
+
+    def test_night_fallback_still_supplies_missing_pick_armor_or_one_iron_for_shield(self):
+        for equipped, stock, count in (
+            (True, {"iron_pickaxe": 0, "stone_pickaxe": 1, "shield": 1}, 12),
+            (False, {"iron_boots": 1, "shield": 1}, 12),
+            (True, {"oak_log": 1, "oak_planks": 2}, 1),
+        ):
+            with self.subTest(equipped=equipped, stock=stock):
+                state = self.night_iron_state(equipped=equipped, **stock)
+                self.assert_dispatch(self.planner.rules._choose_night_mining_skill(state), "smelt_iron", count=count)
+
+    def test_night_lava_bucket_goal_smelts_only_the_bucket_shortfall(self):
+        rules = RulePlanner(target_goal="lava_bucket")
+        rules.completed_advancements.add("minecraft:story/smelt_iron")
+        for ingots in (0, 2, 3):
+            with self.subTest(ingots=ingots):
+                state = self.night_iron_state(shield=1, iron_ingot=ingots)
+                memo_for(state).record_seen("lava_source", "lava", (3, 40, 0))
+                choice = rules.choose_for_objective(state)
+                if ingots < 3:
+                    self.assert_dispatch(choice, "smelt_iron", count=3 - ingots)
+                    self.assertEqual(choice.goal_work_for, "lava_bucket")
+                else:
+                    self.assert_dispatch(choice, "craft_iron_gear", item="bucket")
+
     def test_night_stone_fallback_uses_remaining_stock_after_ore_cooldown(self):
         for pick in ("stone_pickaxe", "iron_pickaxe"):
             with self.subTest(pick=pick):
