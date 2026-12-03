@@ -2,13 +2,16 @@ from __future__ import annotations
 
 import time
 import unittest
+from dataclasses import replace
 from unittest.mock import patch
 
 from mcagent.client import Client, Config, RequestDeadlineExceeded, request_deadline
 from mcagent.loop import CampaignPlanner, LoopConfig, MainLoop
 from mcagent.loop.policy import PlanDecision
+from mcagent.loop.starter_skills import GatherWood, reset_world_memo
 from mcagent.runtime import EnvBlocked
 from mcagent.skills import Skill, rec
+from mcagent.skills.base import _COOLDOWN
 from mcagent.skills.furnace_lease import lease_book_for
 from mcagent.skills.surface_return import remember_underground
 from mcagent.skills.testing import drive
@@ -23,6 +26,8 @@ class IdleFillerTests(unittest.TestCase):
         self.clock = _FakeClock(initial=0)
         self.planner = CampaignPlanner(clock=self.clock)
         self.idle = PlanDecision(None, "idle", "候选技能均在冷却", cooldown_blocked=True)
+        reset_world_memo()
+        self.addCleanup(reset_world_memo)
 
     def test_underground_filler_mines_only_reachable_observed_ore(self):
         world = RichGridWorld(blocks={(0, 63, 0): "stone", (-2, 65, 0): "coal_ore",
@@ -60,6 +65,43 @@ class IdleFillerTests(unittest.TestCase):
         self.assertTrue(dec.filler)
         self.assertEqual((dec.skill.name, dec.skill.args["count"]), ("gather_wood", 2))
 
+    def test_known_cooldown_under_eight_seconds_keeps_mainline_wait(self):
+        world = RichGridWorld(items={"oak_log": 3})
+        world.st.update(is_day=True, time_of_day=4000)
+        _, state = world.session()
+        self.assertIsNone(self.planner._choose_idle_filler(state, replace(self.idle, cooldown_remaining_s=7.9)))
+        dec = self.planner._choose_idle_filler(state, replace(self.idle, cooldown_remaining_s=8))
+        self.assertEqual(dec.skill.name, "gather_wood")
+
+    def test_day_surface_clears_sixteen_blocks_and_fifteen_seconds_since_hurt(self):
+        world = RichGridWorld(items={"oak_log": 3})
+        world.st.update(is_day=True, time_of_day=4000, nearest_hostile={"type": "zombie", "dist": 12.6})
+        _, state = world.session()
+        self.assertIsNone(self.planner._choose_idle_filler(state, self.idle))
+        world.st["nearest_hostile"]["dist"] = 20
+        state.set_status(world.status())
+        state.last_hurt_at = time.monotonic() - 10
+        state.last_hurt_info = {"source": "zombie"}
+        self.assertIsNone(self.planner._choose_idle_filler(state, self.idle))
+        state.last_hurt_at -= 6
+        self.assertEqual(self.planner._choose_idle_filler(state, self.idle).skill.name, "gather_wood")
+
+    def test_empty_inventory_can_cut_nearby_logs_during_mainline_wood_cooldown(self):
+        world = RichGridWorld(blocks={(0, 63, 0): "oak_log", (2, 64, 0): "oak_log",
+                                      (2, 65, 0): "oak_log", (5, 64, 0): "oak_log"})
+        world.st.update(is_day=True, time_of_day=4000)
+        ex, state = world.session()
+        wood = GatherWood(count=2)
+        with patch.dict(_COOLDOWN, {wood.cooldown_key(state): time.time() + 60}):
+            dec = self.planner._choose_idle_filler(state, self.idle)
+            self.assertTrue(dec.filler)
+            drive(dec.skill, ex, state)
+            self.assertTrue(wood.is_cooling(state))
+        self.assertEqual(state.count("oak_log"), 2)
+        self.assertEqual(world.blocks[(0, 63, 0)], "oak_log")
+        self.assertEqual(world.blocks[(5, 64, 0)], "oak_log")
+        self.assertEqual(ex.acts, ["dig", "dig"])
+
     def test_sealed_cave_loads_food_without_leaving(self):
         world = _Sprint15World(blocks=_sealed_room(), items={"beef": 1, "coal": 1, "furnace": 1})
         ex, state = _sealed_session(world)
@@ -87,13 +129,86 @@ class IdleFillerTests(unittest.TestCase):
         state.safe_mode_until = time.monotonic() + 60
         self.assertIsNone(self.planner._choose_idle_filler(state, self.idle))
 
+    def _loop(self, world, ex, state, *, idle_sleep_s=0):
+        return MainLoop(world, state, ex, self.planner, clock=self.clock, sleep=self.clock.sleep,
+                        config=LoopConfig(enable_monitor=False, enable_roadside_scan=False, idle_sleep_s=idle_sleep_s))
+
+    def test_no_filler_on_a_subsecond_idle_transition(self):
+        world = RichGridWorld(items={"oak_log": 3})
+        world.st.update(is_day=True, time_of_day=4000)
+        ex, state = world.session()
+        loop = self._loop(world, ex, state)
+
+        def idle(*_):
+            self.clock.advance(0.85)
+            return PlanDecision(None, "idle", "等待观测")
+
+        with patch.object(self.planner, "select", side_effect=idle):
+            result = loop.run()
+        self.assertEqual((result.skills_completed, result.skills_replan, ex.acts), (0, 0, []))
+
+    def test_tier_one_resumes_mainline_before_filler(self):
+        world = RichGridWorld(items={"oak_log": 3}, blocks={(0, 63, 0): "grass_block", (2, 64, 0): "oak_log"})
+        world.st.update(is_day=True, time_of_day=4000)
+        ex, state = world.session()
+        loop = self._loop(world, ex, state, idle_sleep_s=0.2)
+        wood = GatherWood(count=1)
+
+        def select(state, _):
+            self.assertLess(choose.call_count, 8, "Tier 1 未在有界次数内恢复主线")
+            if self.clock() == 0:
+                self.clock.advance(1.5)
+            if state.count("oak_log") >= 4:
+                return PlanDecision(None, "idle", "完成", stop_episode=True)
+            if wood.is_cooling(state):
+                return replace(self.idle, blocked_goal_id="prep_wood", cooldown_remaining_s=20)
+            return PlanDecision(wood, "rule", "主线补木")
+
+        with (patch.dict(_COOLDOWN, {wood.cooldown_key(state): time.time() + 60}),
+              patch.object(self.planner, "select", side_effect=select) as choose):
+            result = loop.run()
+        self.assertEqual(loop.failure_escalations, ["local_retry"])
+        self.assertEqual((result.skills_completed, result.skills_replan, state.count("oak_log")), (1, 0, 4))
+
+    def test_no_grass_cools_seed_filler_only_in_attempted_chunk(self):
+        world = RichGridWorld(pos=(-0.5, 64, 0.5), blocks={(-1, 63, 0): "dirt"}, items={"oak_log": 8})
+        world.st.update(is_day=True, time_of_day=4000)
+        ex, state = world.session()
+        loop = self._loop(world, ex, state)
+
+        def idle(*_):
+            self.clock.advance(1)
+            return PlanDecision(None, "idle", "无可派发工作")
+
+        with (patch.object(self.planner, "select", side_effect=idle),
+              patch.object(self.planner, "record_environment_block") as env,
+              patch("mcagent.loop.brake_ledger.record_failure") as brake):
+            result = loop.run()
+        self.assertEqual(result.skills_replan, 1)
+        env.assert_not_called()
+        brake.assert_not_called()
+        self.assertFalse(loop.recent_failures)
+        self.assertIsNone(self.planner._choose_idle_filler(state, self.idle))
+        origin = list(state.pos)
+        state.set_status({**world.status(), "pos": [0.5, 64, 0.5]})
+        self.assertEqual(self.planner._choose_idle_filler(state, self.idle).skill.name, "idle_seeds")
+        state.set_status({**world.status(), "pos": origin})
+        self.assertIsNone(self.planner._choose_idle_filler(state, self.idle))
+        self.clock.advance(90)
+        self.assertEqual(self.planner._choose_idle_filler(state, self.idle).skill.name, "idle_seeds")
+
     def _run_one_gap(self, skill):
         world = RichGridWorld()
         world.st.update(is_day=True, time_of_day=4000)
         ex, state = world.session()
-        loop = MainLoop(world, state, ex, self.planner, clock=self.clock, sleep=self.clock.sleep,
-                        config=LoopConfig(enable_monitor=False, enable_roadside_scan=False, idle_sleep_s=0))
-        with (patch.object(self.planner, "select", return_value=PlanDecision(None, "idle", "无可派发工作")) as select,
+        loop = self._loop(world, ex, state)
+
+        def idle(*_):
+            if self.clock() == 0:
+                self.clock.advance(1)
+            return PlanDecision(None, "idle", "无可派发工作")
+
+        with (patch.object(self.planner, "select", side_effect=idle) as select,
               patch.object(self.planner, "_choose_idle_filler", return_value=PlanDecision(
                   skill, "idle_filler", "填充", filler=True)),
               patch("mcagent.loop.brake_ledger.record_failure") as brake,
@@ -115,7 +230,7 @@ class IdleFillerTests(unittest.TestCase):
                                  wake_on="cooldown", retry_after_s=10)
 
         self._run_one_gap(Miss())
-        self.assertEqual(self.clock(), 0.0)
+        self.assertEqual(self.clock.sleeps, [])
 
     def test_budget_stops_before_the_next_action(self):
         calls = []

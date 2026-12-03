@@ -107,7 +107,7 @@ from ..skills.wool_hunt import nearby_wool_top_up
 from ..skills.world_memo import ALL_LOG_BLOCKS, format_memo_summary, memo_for
 from . import subgoals as subgoals_mod
 from . import brake_ledger
-from .idle_filler import choose_idle_work
+from .idle_filler import FILLER_MIN_COOLDOWN_S, choose_idle_work
 from .bed_dispatch import (
     BedWindowPause, SleepWait, choose_bed_priority, choose_sleep_priority, choose_spawn_bed_priority,
 )
@@ -5130,8 +5130,11 @@ class CampaignPlanner:
     def _choose_idle_filler(self, state: State, idle: PlanDecision) -> Optional[PlanDecision]:
         if (self.mode != "campaign" or self.target_goal or idle.skill is not None or idle.safety_escape
                 or idle.stop_episode or idle.idle_wake_on not in
-                (None, "day", MINE_RETURN_WAKE, MINE_RETRY_WAKE, ROUTINE_EXPLORE_WAKE)
-                or (idle.cooldown_remaining_s is not None and idle.cooldown_remaining_s < 1.0)):
+                (None, "day", MINE_RETURN_WAKE, MINE_RETRY_WAKE, ROUTINE_EXPLORE_WAKE)):
+            return None
+        if (remaining := idle.cooldown_remaining_s) is not None and remaining < FILLER_MIN_COOLDOWN_S:
+            if remaining >= 1.0:
+                card_hit("C-795", "主线剩余冷却不足 8 秒，保留原调度")
             return None
         skill = choose_idle_work(self.rules, state, night_hold=idle.idle_wake_on == "day")
         if skill is None:

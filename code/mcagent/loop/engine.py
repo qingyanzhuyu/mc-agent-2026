@@ -54,7 +54,7 @@ from ..skills.world_memo import (
     entity_landmark_tags, memo_for, structure_fingerprints_for,
 )
 from . import brake_ledger
-from .idle_filler import FILLER_BUDGET_S, safe_to_fill
+from .idle_filler import FILLER_BUDGET_S, FILLER_MIN_GAP_S, idle_filler_site, record_idle_filler_miss, safe_to_fill
 from .auditor import SoakObserver
 from .bed_dispatch import bed_window_pause
 from .canopy_recovery import CanopyRecovery
@@ -2252,8 +2252,13 @@ class MainLoop:
                         if wake_on == "day" or (night_hold and wake_on is None):
                             decision = self._resolve_night_hold(decision)
                             force_observation |= decision.idle_wake_on == "night_safety_recheck"
-                    if decision.skill is None and not filled_gap and isinstance(self.planner, CampaignPlanner):
-                        decision = self.planner._choose_idle_filler(self.state, decision) or decision
+                    if (decision.skill is None and not filled_gap and isinstance(self.planner, CampaignPlanner)
+                            and self._clock() - last_work_end >= FILLER_MIN_GAP_S):
+                        if (is_cooldown_idle and self._failure_tier == 0 and self._idle_spin_count == 1
+                                and not (night_shelter_stall or goal_explore_exhausted)):
+                            card_hit("C-795", "同位冷却首拍先等 Tier 1 local_retry，不插入填充")
+                        else:
+                            decision = self.planner._choose_idle_filler(self.state, decision) or decision
                     if decision.skill is None:
                         self._observe_dispatch_idle(decision, last_env_scope)
                         observe_mine_exit_recovery(self.executor, self.state)
@@ -2292,6 +2297,7 @@ class MainLoop:
                 filled_gap = decision.filler
 
                 active_skill = decision.skill
+                filler_site = idle_filler_site(self.state, active_skill) if decision.filler else None
                 if active_skill.shaft_redirect:
                     brake_ledger.start_redirect(self.state, active_skill)
                 if isinstance(self.planner, CampaignPlanner) and not decision.filler:
@@ -2394,7 +2400,7 @@ class MainLoop:
                             done = active_skill.step(self.executor, self.state)
                         else:
                             if (canopy_context != self._canopy_recovery.context(self.state, self.executor)
-                                    or self.state.in_safe_mode or self.state.safety_intent):
+                                    or not safe_to_fill(self.state)):
                                 safety_preempted = True
                                 raise Replan("填充活交还安全层")
                             with request_deadline(deadline, self._clock):
@@ -2576,6 +2582,8 @@ class MainLoop:
                         scope = active_skill.attempted_scope
                         streak = 0
                         if decision.filler:
+                            if not needs_session_recovery and not safety_preempted and code != "interrupted":
+                                record_idle_filler_miss(self.state, filler_site, self._clock())
                             skills_replan += 1
                         elif environment is not None:
                             self._path_failures.pop(scope, None)
