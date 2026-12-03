@@ -230,6 +230,7 @@ class State:
         self._totem_guard: Optional[dict[str, Any]] = None
         self.sealed_shelter: Optional[dict[str, Any]] = None
         self.last_hurt_at: float = 0.0
+        self.last_hurt_seq: int | None = None
         self.last_hurt_info: dict[str, Any] = {}
         self._hurt_entity_at = -math.inf
         self._entity_evidence_since = -math.inf
@@ -781,6 +782,7 @@ class State:
                     self._reset_in_wall()
                 elif etype == "hurt" and was_booted:
                     self.last_hurt_at = now_mono
+                    self.last_hurt_seq = seq
                     self._wake_safety()
                     self.last_hurt_info = {
                         "source": ev.get("source"),
@@ -1461,6 +1463,8 @@ _GROUND_MELEE_MOBS = frozenset({
 })
 _MELEE_VERTICAL_GAP = 3.0
 _MELEE_SCAN_AGE_S = 0.75
+_STILL_LOWER_MELEE_SCAN_AGE_S = 1.5
+_STILL_LOWER_MELEE_GAP = 3.5
 _MELEE_OBSERVATION_RADIUS = 14
 
 
@@ -1499,16 +1503,39 @@ def needs_lower_melee_observation(st: dict) -> bool:
             and _move_position(st.get("pos")))
 
 
-def _current_melee_scan(s: State, pos: list | tuple, dist: float) -> EntityObservation | None:
+def _current_melee_scan(s: State, st: dict, dist: float) -> EntityObservation | None:
+    now = time.monotonic()
+    pos = st["pos"]
     with s._lock:
         scans = s.recent_entity_observations(after=max(
-            s._entity_evidence_since, time.monotonic() - _MELEE_SCAN_AGE_S,
+            s._entity_evidence_since, now - _STILL_LOWER_MELEE_SCAN_AGE_S,
         ))
-    return max(
+        hurt_at = s.last_hurt_at
+    scan = max(
         (scan for scan in scans if (not scan.types or "hostile" in scan.types)
          and scan.radius >= dist and math.dist(pos, scan.origin) <= 0.5),
         key=lambda scan: scan.observed_at, default=None,
     )
+    if scan is None or now - scan.observed_at < _MELEE_SCAN_AGE_S:
+        return scan
+    # The extra lifetime is only evidence for the same lower mob from the same footing.
+    velocity = st.get("velocity")
+    if (tuple(pos) != scan.origin or hurt_at > scan.observed_at or st.get("held_controls")
+            or st.get("jumping") or st.get("speed") not in (0, None)
+            or (velocity is not None and (not _move_position(velocity) or any(velocity)))):
+        return None
+    nearest = st["nearest_hostile"]
+    nearest_dist = nearest.get("dist")
+    if not _move_coordinate(nearest_dist) or nearest_dist < _STILL_LOWER_MELEE_GAP:
+        return None
+    for row in scan.rows:
+        if _same_hostile(nearest, row):
+            if (pos[1] - row["pos"][1] >= _STILL_LOWER_MELEE_GAP
+                    and nearest_dist > round(math.dist(pos, row["pos"]) - 1.0, 1)
+                    and lower_melee_out_of_reach(s, st, row)):
+                return scan
+            break
+    return None
 
 
 def safety_proximity_hostile(
@@ -1537,14 +1564,14 @@ def safety_proximity_hostile(
         observed = raw
         scan = None
         if needs_lower_melee_observation(st):
-            scan = _current_melee_scan(s, pos, raw["dist"])
+            scan = _current_melee_scan(s, st, raw["dist"])
             if scan is not None:
                 observed = next((row for row in scan.rows if _same_hostile(raw, row)), raw)
         if not lower_melee_out_of_reach(s, st, observed):
             return raw
         card_hit("C-481", "安全抢占跳过干地脚下至少三格且未致伤的纯近战怪")
         if scan is None:
-            scan = _current_melee_scan(s, pos, 0.0)
+            scan = _current_melee_scan(s, st, 0.0)
         scans = (scan,) if scan is not None else ()
         attacker = s.confirmed_hurt_entity()
     if not _move_position(pos):
@@ -2821,8 +2848,11 @@ class SafetyMonitor:
         if now - self._lower_melee_scan_at < _MELEE_SCAN_AGE_S:
             return
         s = self.state
-        if (s.get_in_wall() or s.has_contact_fire(st) or s.get_support().get("risk")
-                or _current_melee_scan(s, st["pos"], st["nearest_hostile"]["dist"])):
+        if s.get_in_wall() or s.has_contact_fire(st) or s.get_support().get("risk"):
+            return
+        if scan := _current_melee_scan(s, st, st["nearest_hostile"]["dist"]):
+            if now - scan.observed_at >= _MELEE_SCAN_AGE_S:
+                card_hit("C-525", "静止且同一近战怪确认在脚下至少 3.5 格，监控延后复扫")
             return
         observe = getattr(self.client, "get_entities", None)
         if not callable(observe):

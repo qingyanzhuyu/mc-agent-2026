@@ -90,6 +90,7 @@ _DEATH_CODES = frozenset({"dead", "death_loop_cooldown"})
 # 会话级错误：交给 `_recover_session_or_respawn` 处理，而不是按瞬时故障退避
 SESSION_CODES: frozenset[str] = _DEATH_CODES | {"not_connected", "wrong_server"}
 _RELOG_COOLDOWN_S = 35.0
+_RELOG_IDLE_SCAN_S = 1.5
 _RELOG_ESCAPE_FAILURE_S = 15.0
 _RELOG_CHUNK_BACKOFF_S = 180.0
 _RELOG_PHANTOM_BACKOFF_S = 300.0
@@ -288,6 +289,7 @@ class MainLoop:
         self._radar_retry: tuple[_RadarCell, float] | None = None
         self._unreleased_busy_streak: int = 0
         self._relog_after = -math.inf
+        self._relog_scan: tuple[float, tuple, float, float] | None = None
         self._relog_teleports_to_spawn = False
         self._relog_chunk_after: dict[tuple[str, int, int], float] = {}
         self._relog_phantom_after: dict[tuple[str, int, int], float] = {}
@@ -360,7 +362,8 @@ class MainLoop:
         if not self.config.enable_mob_relog or self.state.get_in_wall() is not None:
             return False
         st = self.state.st
-        nearest_dist = (st.get("nearest_hostile") or {}).get("dist", math.inf)
+        nearest = st.get("nearest_hostile") or {}
+        nearest_dist = nearest.get("dist", math.inf)
         escape_failed = False
         if self._relog_escape_failure is not None:
             until, scope = self._relog_escape_failure
@@ -377,6 +380,23 @@ class MainLoop:
         chunk = self._relog_chunk()
         if chunk is None or now < self._relog_chunk_after.get(chunk, -math.inf):
             return False
+        if self.state.is_in_sealed_shelter():
+            return False
+        pos = self._pos_tuple(st)
+        if pos is None:
+            return False
+        hostile_id = nearest.get("id")
+        key = (hostile_id, pos[0], round(pos[1], 1), pos[2], st.get("on_ground"),
+               self.state.last_hurt_seq, self.state.world_scope(), self.state.connection_epoch)
+        hp = self.state.hp
+        if self._relog_scan is not None and active_skill is None and not escape_failed and type(hostile_id) is int:
+            last_at, last_key, last_dist, last_hp = self._relog_scan
+            if (now - last_at < _RELOG_IDLE_SCAN_S and key == last_key and hp >= last_hp
+                    and round(nearest_dist, 1) > round(last_dist - 1.0, 1)
+                    and not (nearest_dist < 3.0 <= last_dist)):
+                card_hit("C-525", "清怪重连空转且敌情未变，跳过重复实体查询")
+                return False
+        self._relog_scan = (now, key, nearest_dist, hp)
         goal = getattr(self.planner, "relog_target_goal", None) or self.config.target_goal
         target_mob = bare(active_skill.args.get("target")) if active_skill else ""
         if not target_mob and self.planner.mode == "focus":

@@ -6,6 +6,8 @@ import time
 import unittest
 from unittest.mock import patch
 
+from mcagent.loop.engine import LoopConfig, MainLoop
+from mcagent.loop.policy import CampaignPlanner
 from mcagent.runtime import Safety, SafetyMonitor
 from mcagent.skills.combat_eval import should_relog_clear_hostiles
 from mcagent.skills.safety_escape import EmergencyEscape
@@ -20,15 +22,19 @@ def hostile(name, dy, *, eid=1, dist=4.6):
 class CanopyWorld(GridWorld):
     def __init__(self, *mobs, **status):
         super().__init__(pos=(0.5, 69, 0.5), blocks={(0, 68, 0): "oak_leaves"}, items={"oak_log": 1})
+        self.st.update(is_day=False, time_of_day=16000, health=7)
+        self.st.update(status)
+        self.set_mobs(*mobs)
+        self.hurt = []
+
+    def set_mobs(self, *mobs):
         self.mobs = mobs
         nearest = min(mobs, key=lambda mob: mob["dist"])
         # The official /status response omits the entity's position (§3.1).
-        self.st.update(is_day=False, time_of_day=16000, health=7)
-        self.st.update(status)
         self.st["nearest_hostile"] = {key: nearest[key] for key in ("id", "name", "dist")}
-        self.hurt = []
 
     def get_entities(self, radius=32, types=None):
+        self.calls.append(("get_entities", {"radius": radius, "types": types}))
         return {"entities": [mob for mob in self.mobs if mob["dist"] <= radius]}
 
     def events(self, since=0, limit=100):
@@ -114,7 +120,97 @@ class CombatVerticalThreatTests(unittest.TestCase):
         with patch("mcagent.runtime.time.monotonic", return_value=now):
             monitor.tick(force_status=True)
         self.assertNotIn("stop", [op for op, _ in world.calls])
-        world.mobs = (hostile("creeper", 0),)  # Same ID and distance, different level.
-        with patch("mcagent.runtime.time.monotonic", return_value=now + 1):
+        world.set_mobs(hostile("creeper", 0))  # Same ID and distance, different level.
+        with patch("mcagent.runtime.time.monotonic", return_value=now + 1.5):
             monitor.tick(force_status=True)
         self.assertIn("stop", [op for op, _ in world.calls])
+
+    def test_monitor_reuses_stationary_lower_melee_scan_without_triggering_escape(self):
+        world = CanopyWorld(hostile("zombie", -4, dist=4), velocity=[0, 0, 0])
+        ex, state = world.session()
+        monitor = SafetyMonitor(world, state, ex)
+        with patch("mcagent.runtime.time.monotonic") as clock:
+            for beat in range(10):
+                clock.return_value = 100 + beat * 0.25
+                monitor.tick(force_status=True)
+        self.assertEqual(world.calls, [
+            ("get_entities", {"radius": 14, "types": ["hostile"]}),
+            ("get_entities", {"radius": 14, "types": ["hostile"]}),
+        ])
+
+    def test_monitor_does_not_extend_scan_for_shallower_gap_or_motion(self):
+        for dy, moving in ((-3.25, False), (-4, True)):
+            with self.subTest(dy=dy, moving=moving):
+                world = CanopyWorld(hostile("creeper", dy))
+                ex, state = world.session()
+                monitor = SafetyMonitor(world, state, ex)
+                with patch("mcagent.runtime.time.monotonic") as clock:
+                    clock.return_value = 100
+                    monitor.tick(force_status=True)
+                    self.assertNotIn("stop", [op for op, _ in world.calls])
+                    world.set_mobs(hostile("creeper", 0))
+                    if moving:
+                        world.st.update(velocity=[1, 0, 0])
+                    clock.return_value += 0.75
+                    monitor.tick(force_status=True)
+                self.assertIn("stop", [op for op, _ in world.calls])
+
+
+class RelogIdleScanTests(unittest.TestCase):
+    def setUp(self):
+        self.clock = self.enterContext(patch("mcagent.runtime.time.monotonic", return_value=100.0))
+
+    def session(self, lower_mob):
+        world = CanopyWorld(lower_mob)
+        ex, state = world.session()
+        loop = MainLoop(world, state, ex, CampaignPlanner(), clock=self.clock,
+                        config=LoopConfig(enable_monitor=False), log=lambda *_: None)
+        return world, state, loop
+
+    def test_ten_idle_beats_only_scan_twice(self):
+        world, _, loop = self.session(hostile("zombie", -4, dist=4))
+        for beat in range(10):
+            self.clock.return_value = 100 + beat * 0.25
+            self.assertFalse(loop._maybe_relog_clear_hostiles())
+        self.assertEqual(world.calls, [
+            ("get_entities", {"radius": 14, "types": ["hostile"]}),
+            ("get_entities", {"radius": 14, "types": ["hostile"]}),
+        ])
+
+    def test_new_nearest_approach_and_crossing_melee_range_scan_immediately(self):
+        for old, new in (
+            (hostile("creeper", -4), hostile("creeper", 0, eid=2, dist=4.6)),
+            (hostile("creeper", -4), hostile("creeper", 0, dist=3.6)),
+            (hostile("creeper", -3, dist=3.04), hostile("creeper", 0, dist=2.99)),
+        ):
+            with self.subTest(old=old, new=new):
+                self.clock.return_value = 100
+                world, state, loop = self.session(old)
+                self.assertFalse(loop._maybe_relog_clear_hostiles())
+                self.clock.return_value += 0.25
+                world.set_mobs(new)
+                state.set_status(world.status())
+                with patch.object(loop, "_relog_clear_hostiles"):
+                    self.assertTrue(loop._maybe_relog_clear_hostiles())
+                self.assertEqual([op for op, _ in world.calls], ["get_entities", "get_entities", "stop"])
+
+    def test_hurt_event_and_failed_escape_bypass_idle_scan_backoff(self):
+        for hurt in (True, False):
+            with self.subTest(hurt=hurt):
+                self.clock.return_value = 100
+                lower_mob = hostile("creeper", -4)
+                world, state, loop = self.session(lower_mob)
+                state.drain(world)
+                self.assertFalse(loop._maybe_relog_clear_hostiles())
+                self.clock.return_value += 0.25
+                if hurt:
+                    world.hurt.append({"seq": 1, "type": "hurt", "source": "explosion",
+                                       "source_entity": lower_mob, "damage": 2})
+                    state.drain(world)
+                else:
+                    world.set_mobs(hostile("creeper", 0))
+                    state.set_status(world.status())
+                    loop._mark_relog_escape_failure()
+                with patch.object(loop, "_relog_clear_hostiles"):
+                    self.assertTrue(loop._maybe_relog_clear_hostiles())
+                self.assertEqual([op for op, _ in world.calls], ["get_entities", "get_entities", "stop"])
