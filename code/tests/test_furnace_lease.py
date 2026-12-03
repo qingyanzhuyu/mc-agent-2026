@@ -196,6 +196,43 @@ class IronPickupRouteBackoffTests(unittest.TestCase):
             self.assertTrue(has_ready_iron_lease(state))
             self.assertIs(book.get_lease(target), lease)
 
+    def test_pickup_failure_defers_target_after_moving_beyond_failed_origin(self):
+        for rise, code in ((12, "timeout"), (12, "path_not_found"), (0, "timeout")):
+            with self.subTest(rise=rise, code=code):
+                target = (15, 17 + rise, 0)
+                world = FurnaceWorld([], pos=(0.5, 17, 0.5), items={"raw_iron": 4, "coal": 1})
+                world.blocks.update({(x, 16, 0): "stone" for x in range(15)})
+                world.blocks[target] = "furnace"
+                ex, state = world.session()
+                book = lease_book_for(state)
+                planner = RulePlanner(target_goal="iron_tools")
+
+                def fail_move(*args, **kwargs):
+                    if code == "timeout":
+                        raise ApiError("network", "ReadTimeout: no HTTP response") from ReadTimeout()
+                    raise ApiError(code, "这段路不通")
+
+                with (patch.object(book, "_clock", return_value=100.0) as clock,
+                      patch.object(world, "move_to", side_effect=fail_move) as move):
+                    lease = book.register_lease(target, input_item="raw_iron", count=4, ready_at=100.0)
+                    pickup = planner.choose_proactive_survival(state).skill
+                    self.assertTrue(pickup.args["collect_only"])
+                    with self.assertRaises(EnvBlocked) as blocked:
+                        drive(pickup, ex, state)
+                    self.assertEqual(blocked.exception.missing_predicate, "leased_furnace_reachable")
+                    move.assert_called_once()
+                    if rise:
+                        self.assertLessEqual(move.call_args.kwargs["timeout"], 8.0)
+                        self.assertNotEqual(tuple(move.call_args.kwargs["pos"]), target)
+
+                    world.st["pos"] = [8.5, 17 + rise, 0.5]
+                    state.set_status(world.status())
+                    clock.return_value = 130.0
+                    self.assertIsNone(planner.choose_proactive_survival(state))
+                    self.assertIs(book.get_lease(target), lease)
+                    clock.return_value = 160.0
+                    self.assertTrue(planner.choose_proactive_survival(state).skill.args["collect_only"])
+
 
 def open_timeout():
     return ApiError("window_timeout", "Event windowOpen did not fire within timeout of 20000ms")

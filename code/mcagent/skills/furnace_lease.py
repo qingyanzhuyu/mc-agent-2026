@@ -35,6 +35,7 @@ _IRON_LEASE_MAX_PICKUP_FAILURES = 2
 _IRON_WINDOW_RETRY_S = 60.0
 _IRON_WINDOW_REPEAT_RETRY_S = 120.0
 _IRON_APPROACH_RETRY_S = 120.0
+_IRON_APPROACH_ANY_ORIGIN_RETRY_S = 60.0
 _IRON_APPROACH_ORIGIN_RADIUS = 6.0
 _WOODS = ("oak", "spruce", "birch", "jungle", "acacia", "dark_oak", "cherry", "mangrove", "pale_oak")
 LOG_TO_PLANK_FUEL: dict[str, str] = {
@@ -225,7 +226,7 @@ class FurnaceLeaseBook:
         self._leases: dict[tuple[str, tuple[int, int, int]], FurnaceLease] = {}
         self._iron_window_backoffs: dict[tuple[str, Cell], _IronWindowBackoff] = {}
         # Route failures outlive lease release; starting in another area does not erase them.
-        self._iron_approach_failures: dict[tuple[str, tuple[int, int, int], tuple[int, int, int]], float] = {}
+        self._iron_approach_failures: dict[tuple[str, Cell, Cell | None], float] = {}
 
     def register_lease(
         self, pos: Sequence[int | float], *, dimension: str = "overworld",
@@ -389,12 +390,12 @@ class FurnaceLeaseBook:
             now = self._clock()
             return any(
                 dim == ldim and cell == target and now < until
-                and (origin is None or math.dist(origin, start) < _IRON_APPROACH_ORIGIN_RADIUS)
+                and (start is None or origin is None or math.dist(origin, start) < _IRON_APPROACH_ORIGIN_RADIUS)
                 for (ldim, target, start), until in self._iron_approach_failures.items()
             )
 
     def record_iron_approach_failure(
-        self, pos: Sequence[int | float], *, dimension: str, origin: Cell,
+        self, pos: Sequence[int | float], *, dimension: str, origin: Cell | None,
         retry_s: float = _IRON_APPROACH_RETRY_S,
     ) -> None:
         with self._lock:
@@ -405,15 +406,18 @@ class FurnaceLeaseBook:
             key = (_norm_dim(dimension), _norm_pos(pos), origin)
             failures[key] = max(failures.get(key, now), now + retry_s)
 
-    def record_iron_pickup_failure(self, lease: FurnaceLease, *, origin: tuple[int, int, int]) -> None:
-        """Defer pickup, then release after repeated failures without forgetting the failed approach."""
+    def record_iron_pickup_failure(self, lease: FurnaceLease, *, origin: Cell | None) -> None:
+        """Defer pickup from the failed origin, or from anywhere if origin is None."""
         key = (lease.dimension, lease.pos)
         with self._lock:
             if self._leases.get(key) is not lease:
                 return
             lease.pickup_failures += 1
-            retry_s = _IRON_APPROACH_RETRY_S * 2 ** (lease.pickup_failures - 1)
-            # Route backoff is local to the failed origin, not part of the batch ETA.
+            if origin is None:
+                retry_s = _IRON_APPROACH_ANY_ORIGIN_RETRY_S
+                card_hit("C-901", "铁炉接近超时或跨层失败，按炉位跨站位退避 60 秒")
+            else:
+                retry_s = _IRON_APPROACH_RETRY_S * 2 ** (lease.pickup_failures - 1)
             self.record_iron_approach_failure(lease.pos, dimension=lease.dimension, origin=origin, retry_s=retry_s)
             if lease.pickup_failures >= _IRON_LEASE_MAX_PICKUP_FAILURES:
                 self.complete_lease(lease.pos, dimension=lease.dimension)

@@ -798,8 +798,9 @@ def _descending(ex, state, dest, arrived, check, allow_edits, deadline):
 def move_or_fallback(
     ex, state, target, *, purpose, rng=1, timeout=None, allow_edits=True, reached=None, move_fields=None,
     allow_direct_after_segments=False, prefer_segmented_ascent=False, shore_on_wet=True, track_move_cells=False,
+    deadline: float | None = None, max_direct_dy: float | None = None,
 ):
-    """One bounded approach. Callers own candidate switching, resource identity and hang-up."""
+    """One bounded approach; an explicit deadline is shared by all recovery stages."""
     cell = block_cell(target)
     move_fields = move_fields or {}
     segmented_options = {"track_move_cells": True} if track_move_cells else {}
@@ -816,6 +817,9 @@ def move_or_fallback(
 
     def arrived(st):
         return _fits(st["pos"], dest, rng) and (reached is None or reached(st))
+
+    def direct_grade_ok(st):
+        return max_direct_dy is None or abs(dest[1] - st["pos"][1]) <= max_direct_dy
 
     def fallback_result(st, goal):
         if goal != dest and not _fits(st["pos"], goal, 0.4):
@@ -848,7 +852,7 @@ def move_or_fallback(
         start = monotonic()
         card_hit("C-381", "涉水起点交给已有限步登岸，不发长距寻路")
         landed = hasattr(ex.client, "find_blocks") and (yield from nav.escape_water_to_dry_shore(ex, state))
-        if allow_edits and not landed:
+        if allow_edits and not landed and (deadline is None or monotonic() < deadline):
             landed = yield from escape_water_to_shore(ex, state, max_steps=3)
         st = check()
         ok = landed and nav_control.on_dry_ground(ex, st)
@@ -865,6 +869,8 @@ def move_or_fallback(
         return err
 
     start = monotonic()
+    if deadline is not None and start >= deadline:
+        return failed(unreachable("接近目标耗尽时间预算"))
     st = check()
     wet_start = nav._wet(st)
     shore_attempted = False
@@ -894,6 +900,9 @@ def move_or_fallback(
     distance = math.dist(st["pos"], dest)
     budget = min(24.0, timeout if timeout is not None else max(6.0, 4.0 + distance / 1.8))
     began = monotonic()
+    path_deadline = began + budget if deadline is None else min(deadline, began + budget)
+    if path_deadline <= began:
+        return failed(unreachable("接近目标耗尽时间预算"))
     result = {}
     long_move = distance > 12
     dy = dest[1] - st["pos"][1]
@@ -905,7 +914,8 @@ def move_or_fallback(
     segment_needed = long_move or steep_segment or (hint != "ok" and distance > 6 and abs(dy) <= 6)
     short_ascent = (prefer_segmented_ascent and hint == "too_high" and step_rise <= 6
                     and not long_move and st.get("on_ground") is True)
-    segmented = short_ascent or (segment_needed and not local_high)
+    direct_grade = direct_grade_ok(st)
+    segmented = short_ascent or (segment_needed and not local_high) or not direct_grade
     if local_high and not segmented and segment_needed:
         card_hit("C-405", "目标高差可局部爬升，跳过对高处终点的分段寻路")
     elif long_move and manual_ascent:
@@ -914,7 +924,7 @@ def move_or_fallback(
     bounded_retry = False
     if try_pathfinder:
         try:
-            remaining = budget
+            remaining = budget if deadline is None else path_deadline - began
             if segmented:
                 if short_ascent:
                     max_hops = 4
@@ -930,7 +940,7 @@ def move_or_fallback(
                         ex, state, dest, rng=rng, max_hops=max_hops, hop_timeout=min(8.0, budget),
                         # A full-length hop samples past the first usable treads of a steep stair.
                         max_hop=4.0 if short_ascent else 10.0,
-                        deadline=began + budget,
+                        deadline=path_deadline,
                         grade=(-6, 6) if known and not steep_segment else (-3, 2),
                         shore_on_wet=False, reached=reached, **segmented_options,
                     )
@@ -945,11 +955,11 @@ def move_or_fallback(
                     # Keep the established long lease and known-stair recovery outside the new near retry.
                     long_retry = long_move and (known or isinstance(exc, nav.SegmentedRouteLimit)
                                                 or (allow_direct_after_segments and distance > DIRECT_SEGMENT_RETRY_RANGE))
-                    if (not (legacy_direct or near_retry or long_retry) or wet_start
+                    if (not direct_grade or not (legacy_direct or near_retry or long_retry) or wet_start
                             or isinstance(exc, nav.UnsafeSegmentedRoute) or failure(exc)[0] == "unreachable_recent"):
                         raise
                     retry_st = check()
-                    if nav._wet(retry_st):
+                    if nav._wet(retry_st) or not direct_grade_ok(retry_st):
                         raise
                     if near_retry:
                         retry_pos = retry_st["pos"]
@@ -967,7 +977,7 @@ def move_or_fallback(
                                 ("", "void_air", "lava", "flowing_lava") for block in blocks.values())
                                 or (rng < 1 and not nav._dry_stance(blocks, cell))):
                             raise
-                    remaining = began + budget - monotonic()
+                    remaining = path_deadline - monotonic()
                     if remaining <= 0:
                         raise
                     bounded_retry = near_retry
@@ -1045,6 +1055,10 @@ def move_or_fallback(
             if stage == "descend" and not (dy <= -2 and horizontal <= 7 and (not long_move or dy >= -6)):
                 continue
             began = monotonic()
+            if deadline is not None and began >= deadline:
+                break
+            stage_deadline = min(deadline, began + budget) if deadline is not None else began + budget
+            stairs_deadline = min(deadline, began + 20.0) if deadline is not None else began + 20.0
             try:
                 if stage == "climb_approach":
                     card_hit("C-405", "高差目标超出手动爬升范围，先向已观察的干燥路点分段近接")
@@ -1061,27 +1075,27 @@ def move_or_fallback(
                     try:
                         yield from nav.move_segmented(
                             ex, state, goal, rng=0, max_hop=6, max_hops=3, hop_timeout=min(6, budget),
-                            deadline=began + budget, grade=(-3, 2), shore_on_wet=False, reached=in_climb_range,
+                            deadline=stage_deadline, grade=(-3, 2), shore_on_wet=False, reached=in_climb_range,
                             **segmented_options,
                         )
                     except nav.NoObservedWaypoint:
-                        if not (yield from _short_climb_approach(ex, state, goal, check, began + budget)):
+                        if not (yield from _short_climb_approach(ex, state, goal, check, stage_deadline)):
                             raise
                 elif stage == "step":
                     yield from _step_approach(ex, state, goal, check, allow_edits, arrived=arrived,
-                                              deadline=began + budget)
+                                              deadline=stage_deadline)
                 elif stage == "ascend":
                     if dy == 1 and nav_control.available(ex):
                         card_hit("C-405", "短控未到达，允许手动上一个台阶")
                     if horizontal > _CLIMB_APPROACH_RANGE:
                         card_hit("C-423", "水平距超过旧门槛，进入放宽后的手动登阶")
-                    yield from _ascending(ex, state, goal, arrived, check, allow_edits, began + 20.0, st=st)
+                    yield from _ascending(ex, state, goal, arrived, check, allow_edits, stairs_deadline, st=st)
                 else:
                     if dy >= -3:
                         card_hit("C-405", "两到三格浅高差进入逐格下坡兜底")
                     elif dy < -6:
                         card_hit("C-410", "近场深落差进入最多六步的逐格下坡兜底")
-                    yield from _descending(ex, state, goal, arrived, check, allow_edits, began + 20.0)
+                    yield from _descending(ex, state, goal, arrived, check, allow_edits, stairs_deadline)
                 reason = "position_not_reached"
             except Replan as exc:
                 stage_error = _reported_failure(exc, _EDIT_ERRORS)
@@ -1101,7 +1115,7 @@ def move_or_fallback(
                 if stage == "step":
                     card_hit("C-381", "寻路失败后短控到达已确认落点")
                 return fallback_result(st, goal)
-    if not shore_attempted and nav._wet(state.st):
+    if not shore_attempted and nav._wet(state.st) and (deadline is None or monotonic() < deadline):
         if not shore_on_wet:
             card_hit("C-435", "近接误入水后交给调用方处理，不启动自动登岸")
         elif (yield from shore()) and _fits(state.pos, dest, rng):

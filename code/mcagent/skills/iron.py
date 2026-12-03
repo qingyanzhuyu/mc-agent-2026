@@ -123,6 +123,9 @@ _FURNACE_SITE_PASSES = 3  # Initial stance plus at most two retreat/reselection 
 _RECESS_CUTS = _FURNACE_AIR | SOLID_SUPPORT
 _FURNACE_RECESS = "smelt_iron_recess"
 _FURNACE_RECESS_TTL_S = 60.0
+_LEASE_APPROACH_BUDGET_S = 18.0
+_LEASE_MAX_DIRECT_DY = 6.0
+_LEASE_APPROACH_TIMEOUTS = frozenset({"timeout", "read_timeout", "move_timeout"})
 _BLAST_INPUTS = frozenset({
     "raw_iron", "iron_ore", "deepslate_iron_ore",
     "raw_gold", "gold_ore", "deepslate_gold_ore", "nether_gold_ore",
@@ -1250,10 +1253,18 @@ def _approach_furnace(
         return None
     if lease is None and book.iron_approach_deferred(pos, dimension=dimension, origin=origin):
         return None
+    cross_layer = lease is not None and abs(pos[1] - stance["pos"][1]) > _LEASE_MAX_DIRECT_DY
+    approach_deadline = None
+    if lease is not None:
+        approach_deadline = time.monotonic() + _LEASE_APPROACH_BUDGET_S
+        card_hit("C-901", "租约炉接近共用 18 秒预算，跨层只沿已观察路线")
     err = None
     try:
         moved = yield from move_or_fallback(
-            ex, state, pos, purpose=SmeltIron.name, rng=2, timeout=30.0, allow_direct_after_segments=lease is not None,
+            ex, state, pos, purpose=SmeltIron.name, rng=2,
+            timeout=_LEASE_APPROACH_BUDGET_S if lease is not None else 30.0,
+            deadline=approach_deadline, max_direct_dy=_LEASE_MAX_DIRECT_DY if lease is not None else None,
+            allow_direct_after_segments=lease is not None and not cross_layer,
             prefer_segmented_ascent=lease is not None, track_move_cells=True,
         )
     except Replan as exc:
@@ -1273,8 +1284,10 @@ def _approach_furnace(
     after = checked_stance()
     if can_reach_block(ex, after, pos, reach=STATION_EYE_REACH):
         return after
-    if lease is not None:
-        if (isinstance(err, SegmentedRouteLimit) and reason != "unreachable_recent"
+    if approach_deadline is not None:
+        remaining = approach_deadline - time.monotonic()
+        if (remaining > 0 and not cross_layer and abs(pos[1] - after["pos"][1]) <= _LEASE_MAX_DIRECT_DY
+                and isinstance(err, SegmentedRouteLimit) and reason != "unreachable_recent"
                 and not _furnace_cell_blocked(state, "move_to", pos)
                 and _dry_furnace_stance(stance) and _dry_furnace_stance(after)
                 and not state.in_safe_mode and (state.safety_intent or {}).get("severity") != "urgent"
@@ -1282,7 +1295,7 @@ def _approach_furnace(
             card_hit("C-409", "租约炉分段预算或格簇受阻，补一次短超时直达")
             try:
                 direct = attempt_cell_action(
-                    state, "move_to", pos, lambda: _bounded_move_to(ex, pos, rng=2, timeout=15.0))
+                    state, "move_to", pos, lambda: ex.move_to(pos=pos, rng=2, timeout=min(15.0, remaining), retries=0))
             except Replan as exc:
                 code, extra = failure(exc)
                 if not _is_furnace_route_miss(exc, code, extra):
@@ -1298,8 +1311,10 @@ def _approach_furnace(
                 if can_reach_block(ex, after, pos, reach=STATION_EYE_REACH):
                     return after
                 message = f"熔炉 {pos} 未到达交互距离"
+    if lease is not None:
         if reason != "unreachable_recent":
-            book.record_iron_pickup_failure(lease, origin=origin)
+            failed_origin = None if cross_layer or reason in _LEASE_APPROACH_TIMEOUTS else origin
+            book.record_iron_pickup_failure(lease, origin=failed_origin)
         # Keep the usual retry delay; a stance-only wake could strand a deferred lease.
         card_hit("C-815", "未进入租约炉交互范围不再报缺炉")
         raise EnvBlocked(
