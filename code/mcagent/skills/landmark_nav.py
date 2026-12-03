@@ -263,13 +263,16 @@ def walk_to_landmark_anchor(
             if (deep_final and state.world_scope() == scope and ex._preempt_epoch == epoch
                     and not state.safety_intent):
                 code, extra = failure(err)
+                timed_out = code in ("timeout", "read_timeout")
                 if not extra.get("target_unloaded") and (
-                    isinstance(err, nav.NavRouteBlocked) or code in ("stalled", "path_not_found")
+                    isinstance(err, nav.NavRouteBlocked) or code in ("stalled", "path_not_found") or timed_out
                 ):
                     after = state.refresh_status(ex.client, max_age_s=0)
                     _check_landmark_interruption(ex, state, scope, epoch)
                     _check_landmark_damage(st, after)
                     _check_landmark_travel(state, after)
+                    if timed_out:
+                        card_hit("C-663", f"地标 {label} 高差末段超时，冷却锚点 {cell}")
                     card_hit("C-414", f"地标 {label} 高差末段受阻，冷却锚点 {cell}")
                     raise _cool_landmark_route(state, after, cell, scope[0], label) from err
             raise

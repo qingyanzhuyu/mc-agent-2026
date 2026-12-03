@@ -6,6 +6,8 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
+from requests import ReadTimeout
+
 from mcagent.client import ApiError
 from mcagent.loop import CampaignPlanner, LoopConfig, MainLoop
 from mcagent.loop.goals import GOAL_MAP, GoalSpec, goal_landmarks_satisfied, rank_actionable_goals
@@ -490,10 +492,52 @@ class TrialLandmarkCooldownTests(unittest.TestCase):
         self.assertTrue(memo.is_blocked(self.cell, category="landmark"))
         self.assertEqual([call.kwargs["pos"][1] for call in action.call_args_list], [75.0, -3.0])
 
-    def test_shallow_stall_and_unloaded_target_are_not_landmark_route_evidence(self):
+    def test_deep_final_timeout_after_a_surface_hop_cools_the_anchor(self):
+        cell = (10, -37, 10)
+        for error in (ReadTimeout("read timed out"), ApiError("read_timeout")):
+            with self.subTest(error=error):
+                world = GridWorld(pos=(-25.5, 101, 0.5))
+                ex, state = world.session()
+                memo = memo_for(state)
+                memo.record_landmark("deep_dark", cell)
+                advance = world.move_to
+
+                def move(*args, **kwargs):
+                    if kwargs["pos"][1] == cell[1]:
+                        raise error
+                    return advance(*args, **kwargs)
+
+                with (patch.object(landmark_nav.nav, "_stand_waypoint", return_value=(0.5, 101, 0.5)),
+                      patch.object(world, "move_to", side_effect=move) as action):
+                    with self.assertRaises(landmark_nav.LandmarkRouteBlocked) as caught:
+                        drive(walk_to_landmark_anchor(ex, state, state.st, cell, label="deep_dark"), ex)
+                    self.assertEqual(caught.exception.wake_on, "chunk_moved")
+                    self.assertTrue(memo.is_blocked(cell, category="landmark", error_code="route_blocked"))
+                    with self.assertRaisesRegex(EnvBlocked, "冷却"):
+                        drive(landmark_nav.goto_known_landmark_or_biome(ex, state, "deep_dark"), ex)
+                self.assertEqual([call.kwargs["pos"] for call in action.call_args_list],
+                                 [[0.5, 101, 0.5], [10.5, -37, 10.5]])
+                self.assertEqual(action.call_args.kwargs["timeout"], 12.0)
+
+    def test_deep_final_timeout_does_not_cool_after_damage(self):
+        world, ex, state, memo = self._session()
+
+        def move(*args, **kwargs):
+            world.st["health"] = 19
+            raise ApiError("timeout")
+
+        with patch.object(world, "move_to", side_effect=move):
+            with self.assertRaisesRegex(Replan, "遇险或受伤") as caught:
+                drive(walk_to_landmark_anchor(ex, state, state.st, self.cell, label="trial_chambers"), ex)
+        self.assertNotIsInstance(caught.exception, EnvBlocked)
+        self.assertFalse(memo.is_blocked(self.cell, category="landmark"))
+
+    def test_shallow_failure_and_unloaded_target_are_not_landmark_route_evidence(self):
         for height, error in (
             (8, ApiError("stalled", "stalled_early")),
             (75, ApiError("path_not_found", extra={"target_unloaded": True})),
+            (8, ApiError("timeout")),
+            (75, ApiError("timeout", extra={"target_unloaded": True})),
         ):
             with self.subTest(height=height, error=error.code):
                 world, ex, state, memo = self._session(pos=(-12810.5, height, 25705.5))
