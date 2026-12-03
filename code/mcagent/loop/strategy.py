@@ -29,6 +29,7 @@ from .goals import (
     GoalSpec, _locality_bonus_multiplier, goal_landmarks_satisfied, has_taming_items, is_goal_achieved,
     is_prereq_satisfied, normalize_goal_ids, survival_readiness_multiplier,
 )
+from .routine_explore import ROUTINE_EXPLORE_WAKE
 from .shelter_yield import record_shelter_yield
 from .strategy_async import (
     SkillFallbackRetry,
@@ -777,14 +778,16 @@ class StrategyOrchestrator:
         base_dec = (p.rules.choose(state) if shelter_fallback is None
                     else p.rules.choose(state, shelter_fallback=shelter_fallback))
         p._last_selected_goal_id = p.rules._last_selected_goal_id
+        explore_waiting = base_dec.idle_wake_on == ROUTINE_EXPLORE_WAKE
         if (
             fallback_skill_decision is not None
             and not base_dec.stop_episode
             and not base_dec.mine_recovery
+            and not (explore_waiting and fallback_skill_decision.skill.name in ("scout_island", "survey_island"))
             and (base_dec.skill is None or base_dec.routine_fallback)
         ):
             return p.rules._gate_surface_dispatch(state, fallback_skill_decision)
-        if p.strategy == "llm" and not base_dec.mine_recovery:
+        if p.strategy == "llm" and not (base_dec.mine_recovery or explore_waiting):
             dispatch_async_skill_fallback(self, state, recent_failures, base_dec=base_dec)
 
         return replace(

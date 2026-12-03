@@ -3,7 +3,7 @@ import time
 import unittest
 from unittest.mock import patch
 
-from mcagent.loop.goals import GOALS, GOAL_STAGES
+from mcagent.loop.goals import FIRST_IRON_GOALS, GOALS, GOAL_STAGES
 from mcagent.loop.policy import CampaignPlanner, PlanDecision, RulePlanner
 from mcagent.planner.objective import Objective
 from mcagent.planner.skill_choice import validate_choice
@@ -621,6 +621,67 @@ class FoodAndNightIronTests(unittest.TestCase):
                 state.set_inventory(world.inventory())
                 selected = self.planner.rules._choose_night_mining_skill(state)
                 self.assertEqual((selected.skill.name, selected.skill.args["count"]), ("mine_stone", 12))
+
+    def test_first_iron_cooldown_excludes_lodestone_and_bounds_cross_chunk_exploration(self):
+        ledger = tuple(g for g in GOALS if g.id in FIRST_IRON_GOALS or g.id == "use_lodestone")
+        names = ("smelt_iron", "craft_iron_gear", "attune_lodestone", "survey_island", "scout_island")
+        planner = CampaignPlanner(ledger=ledger, registry={name: REGISTRY[name] for name in names},
+                                  clock=lambda: self.now)
+        world = self.ready_stone_world(cobblestone=64, oak_log=20)
+        _, state = world.session()
+        iron = planner.select(state, [])
+        self.assert_dispatch(iron, "smelt_iron")
+        planner.record_environment_block(
+            iron.skill,
+            EnvBlocked("矿路暂不可用", missing_predicate="reachable_iron_route",
+                       searched_volume="nearby", wake_on="cooldown", retry_after_s=30),
+            state,
+        )
+
+        def exhaust_without_discoveries(start_x):
+            for offset, name in enumerate(("survey_island", "scout_island") * 2):
+                world.st["pos"][0] = start_x + 32 * offset
+                state.set_status(world.status())
+                decision = planner.select(state, [])
+                self.assert_dispatch(decision, name)
+                self.assertTrue(decision.routine_fallback)
+                self.assertNotIn("use_lodestone", decision.reason)
+                planner.record_skill_outcome(decision.skill.name, ok=True)
+            world.st["pos"][0] += 32
+            state.set_status(world.status())
+            waiting = planner.select(state, [])
+            self.assertIsNone(waiting.skill, waiting.reason)
+            self.assertGreater(waiting.cooldown_remaining_s, 0)
+            self.assertFalse(waiting.env_stalled)
+            self.assertFalse(waiting.cooldown_blocked)  # No failure escalation for deliberate backoff.
+            return waiting
+
+        waiting = exhaust_without_discoveries(0.5)
+        self.now = 1
+        next_wait = planner.select(state, [])
+        self.assertIsNone(next_wait.skill, next_wait.reason)
+        self.assertEqual(next_wait.cooldown_remaining_s, waiting.cooldown_remaining_s - 1)
+
+        memo_for(state).record_landmark("village", (129, 64, 8))
+        exhaust_without_discoveries(128.5)  # Discovery reopens the budget without waiting for the timer.
+
+        self.now = 30
+        self.assert_dispatch(planner.select(state, []), "smelt_iron")
+
+    def test_dry_routine_exploration_retries_only_once_per_backoff(self):
+        planner = RulePlanner(ledger=(), registry={name: REGISTRY[name] for name in ("survey_island", "scout_island")},
+                              clock=lambda: self.now)
+        _, state = self.ready_stone_world(cobblestone=64).session()
+        for name in ("survey_island", "scout_island") * 2:
+            self.assert_dispatch(planner.choose(state), name)
+            planner.record_skill_outcome(name, ok=True)
+
+        waiting = planner.choose(state)
+        self.assertIsNone(waiting.skill)
+        self.assertGreater(waiting.cooldown_remaining_s, 0)
+        self.now += waiting.cooldown_remaining_s
+        self.assert_dispatch(planner.choose(state), "survey_island")
+        self.assertIsNone(planner.choose(state).skill)  # A dry retry does not reopen a four-dispatch burst.
 
     def test_no_startable_ranked_goal_caps_routine_scout_in_same_chunk(self):
         goal = next(g for g in GOALS if g.id == "use_lodestone")

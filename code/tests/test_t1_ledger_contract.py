@@ -57,10 +57,10 @@ class LedgerContractTests(unittest.TestCase):
                 self.assertEqual({row.id for row in resolved}, closure(goal.id))
                 self.assertEqual(len(resolved), len(closure(goal.id)))
 
-    def test_t1_scoring_and_candidate_unchanged(self):
+    def test_t1_scoring_and_candidate_limit(self):
         t1 = [goal for goal in GOALS if goal.tier == "T1" and goal.score > 0]
-        self.assertEqual((len(t1), sum(goal.score for goal in t1)), (21, 290))
-        self.assertEqual(len({goal.done_advancements[0] for goal in t1}), 21)
+        self.assertEqual((len(t1), sum(goal.score for goal in t1)), (20, 275))
+        self.assertEqual(len({goal.done_advancements[0] for goal in t1}), 20)
         for goal in t1:
             self.assertEqual(ADVANCEMENT_SCORES_V2[goal.done_advancements[0]], goal.score, goal.id)
         self.assertLessEqual(len([g for g in GOALS if g.stage == "candidate"]), 1)

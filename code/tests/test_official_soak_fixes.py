@@ -594,7 +594,7 @@ class StrategyTokenBlackHoleAndSpinTests(unittest.TestCase):
         if sched is not None and sched._worker is not None:
             sched._worker.join(timeout=2.0)
 
-    def test_strategy_llm_does_not_call_skill_fallback_when_rules_has_skill(self):
+    def test_strategy_llm_does_not_bypass_rule_exploration_or_its_backoff(self):
         # 复现官方 291 万 Token 黑洞：current_objective=None 时，rules.choose() 已经有 scout_island，
         # 不得在后台仍派发旧战术 skill_fallback LLM 调用！
         state = State()
@@ -617,12 +617,17 @@ class StrategyTokenBlackHoleAndSpinTests(unittest.TestCase):
             clock=self._clock,
         )
         with patch.object(skill_choice, "choose", wraps=skill_choice.choose) as spy_choose:
-            for _ in range(5):
+            for _ in range(4):
                 dec = planner.select(state, [])
                 self._wait_worker(planner)
                 self.assertIsNotNone(dec.skill)
                 self.assertEqual(dec.skill.name, "scout_island")
                 self.assertEqual(dec.source, "rule")
+                planner.record_skill_outcome(dec.skill.name, ok=True)
+            waiting = planner.select(state, [])
+            self._wait_worker(planner)
+            self.assertIsNone(waiting.skill, waiting.reason)
+            self.assertGreater(waiting.cooldown_remaining_s, 0)
             spy_choose.assert_not_called()
             self.assertEqual(calls["n"], 0)
 

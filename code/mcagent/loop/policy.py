@@ -124,6 +124,7 @@ from .night_prep import choose_food_prep, in_dusk_food_window
 from .objective_opportunities import chain_opportunity_reason
 from .opportunity import OBSERVATION_WAKES, OpportunityWait
 from .reserve import ReservationBook, bind_reservation_book
+from .routine_explore import ROUTINE_EXPLORE_WAKE, RoutineExploreBudget
 from .shelter_yield import DayShelterYield, record_shelter_yield
 from .side_iron import furnace_worksite
 from .subgoals import item_available, tool_ready
@@ -1128,6 +1129,8 @@ class RulePlanner:
         self._hub_restart_counts: dict[str, int] = {}
         self._last_observed_pos: tuple[str, float, float] = ("overworld", 0.0, 0.0)
         self._fallback_explore_turn: int = 0
+        self._routine_explore = RoutineExploreBudget()
+        self._routine_explore_candidate: Skill | None = None
         self._night_wood_attempted = False
         self._night_diamond_wait_until: float | None = None
         self._wood_stock_pending: Optional[tuple[Skill, State]] = None
@@ -3241,6 +3244,9 @@ class RulePlanner:
                     gid = g.id
                     break
 
+        if ok and gid is not None and skill_name not in (SurveyIsland.name, ScoutIsland.name):
+            self._routine_explore.reset()
+
         if gid is not None:
             spec = self.ledger_map.get(gid)
             if elapsed_s > 0.0:
@@ -3572,6 +3578,7 @@ class RulePlanner:
         chunk_wake: bool = False,
     ) -> tuple[Optional[Skill], str, Optional[float]]:
         """常规交替探图；首镐前仅为活动的区域挂起选择跨区外迁。"""
+        self._routine_explore_candidate = None
         if is_underground(state):
             decision = self.choose_urgent_survival_or_safe_mode(state) or self._choose_surface_return(
                 state, "地下不能用地表探索兜底",
@@ -3652,7 +3659,9 @@ class RulePlanner:
             if inst is not None:
                 if name == OverworldExpedition.name:
                     card_hit("C-258", "近场常规目标卡住，派发铁后远征")
-                self._fallback_explore_turn += 1
+                    self._fallback_explore_turn += 1
+                else:
+                    self._routine_explore_candidate = inst
                 return inst, reason, None
             if remaining is not None:
                 shortest_cooldown = min(shortest_cooldown or remaining, remaining)
@@ -3841,6 +3850,14 @@ class RulePlanner:
                     return self._environment_stall(
                         state, None, ranked_goal_id=ranked_goal_id, routine_explore_exhausted=True,
                     )
+            if skill is self._routine_explore_candidate:
+                remaining = self._routine_explore.admit(state, self._clock())
+                if remaining is not None:
+                    # This wait must not trigger tactical cooldown clearing or another relocation.
+                    return PlanDecision(None, "idle", "常规探图无新发现，暂缓再次外扩",
+                                        cooldown_remaining_s=remaining, idle_wake_on=ROUTINE_EXPLORE_WAKE)
+                self._fallback_explore_turn += 1
+            if ranked_goal_id is not None:
                 self._routine_explore_counts[key] = attempts + 1
             return PlanDecision(skill, "rule", reason, routine_fallback=True)
         cell = self._env_recovery_cell(state)
@@ -3868,6 +3885,8 @@ class RulePlanner:
         if skill is None:
             return None
         self._env_recovery_counts[cell] = attempts + 1
+        if skill is self._routine_explore_candidate:
+            self._fallback_explore_turn += 1
         if chunk_wake:
             card_hit("C-372", f"首镐换区块脱困：{skill.name} {skill.args['radius']} 格")
             if target[1].wake_on == "cell_or_inventory_changed":

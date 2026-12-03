@@ -73,7 +73,8 @@ BATCH_2F_IDS: tuple[str, ...] = (
     "spyglass_at_parrot",
 )
 STAGE2_EXPECTED_IDS: tuple[str, ...] = (
-    BATCH_1_IDS
+    ("use_lodestone",)
+    + BATCH_1_IDS
     + BATCH_2A_IDS
     + BATCH_2B_IDS
     + BATCH_2C_IDS
@@ -96,9 +97,9 @@ class Stage2LedgerContractTests(unittest.TestCase):
         t0_t1 = [g for g in stage12 if g.tier in {"T0_PREP", "T1"}]
         t0_t1_scored = [g for g in t0_t1 if g.score > 0]
         stage2 = [g for g in stage12 if g.tier in {"T2", "T3"}]
-        self.assertEqual((len(t0_t1_scored), sum(g.score for g in t0_t1_scored)), (21, 290))
-        self.assertEqual(len(stage2), 53)
-        self.assertEqual(sum(g.score for g in stage2), 1510)
+        self.assertEqual((len(t0_t1_scored), sum(g.score for g in t0_t1_scored)), (20, 275))
+        self.assertEqual(len(stage2), 54)
+        self.assertEqual(sum(g.score for g in stage2), 1525)
         self.assertEqual(sum(g.score for g in stage12), 1800)
         self.assertEqual(tuple(g.id for g in stage2), STAGE2_EXPECTED_IDS)
 
@@ -119,7 +120,7 @@ class Stage2LedgerContractTests(unittest.TestCase):
 
     def test_stage2_goals_preserve_draft_and_wip1_discipline(self):
         stage2 = [g for g in GOALS if g.tier in {"T2", "T3"}]
-        self.assertEqual(len(stage2), 53)
+        self.assertEqual(len(stage2), 54)
         for goal in stage2:
             with self.subTest(goal=goal.id):
                 self.assertEqual(goal.stage, "graduated")

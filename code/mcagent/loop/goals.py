@@ -769,7 +769,7 @@ GOALS: tuple[GoalSpec, ...] = (
     GoalSpec(
         id="use_lodestone",
         title="天涯共此石（指南针绑定磁石）",
-        tier="T1",
+        tier="T2",
         score=15,
         skill="attune_lodestone",
         prereq_goals=("iron_tools",),

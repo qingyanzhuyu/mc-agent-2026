@@ -375,6 +375,8 @@ def campaign_tier_exclusions(
                 continue
             blocked[goal.id] = "铁器阶段未解锁（暂缓 T2–T4 支线）"
             card_hit("C-546", f"铁镐前按 tier 屏蔽 {goal.tier} 支线")
+            if goal.id == "use_lodestone":
+                card_hit("C-657", "铁镐前按 T2 排除磁石目标，不以其缺口驱动探图")
             if (not before_stone
                     and goal.id in ("minecraft_trials_edition", "craft_decorated_pot_using_only_sherds", "heart_transplanter")
                     and goal_landmarks_satisfied(goal, memo_for(state), state=state)):
