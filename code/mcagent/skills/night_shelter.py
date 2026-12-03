@@ -6,6 +6,7 @@
 2. `dig3_fill1`（经典挖三填一）：脚下垂直挖深 3 格、头顶 `y-1` 封 1 块非重力实体方块，并预检可用阶梯出口；
 3. `dig2_anchor_fill1`（浅层锚点封口兜底）：当 `y-3` 为硬石且无镐时，下挖 2 格并在邻格立锚点后于 `y` 封顶。
 4. `surface_box`（地表围盒）：复用本格或邻格已有的墙壁和顶盖，补齐开口，破晓只拆自放方块出盒。
+地表无可建围盒时，先沿实测干燥、有顶板的旧矿梯退避，再考虑露天站点。
 
 出生点两格内不下挖；外迁无解时可在距出生格至少两格处用侧龛或围盒。
 沙柱与天然岩壁是露天临时避险，不视为封口避难所；沙子只作有支撑的脚下垫块。
@@ -66,6 +67,7 @@ _SPAWN_SURFACE_RADIUS = 12
 _ROCK_SITE_RADIUS = 4
 _ROCK_SITE_RETRY_S = 15.0
 _ROCK_SITE_COOLDOWN_S = 75.0
+_BOX_FALLBACK_MIN_STOCK = 10
 _SAND_TYPES = frozenset({"sand", "red_sand"})
 _SAND_SUPPORT_DEPTH = 4
 _SAND_PILLAR_HEIGHT = 3
@@ -425,6 +427,18 @@ def hostile_clear(st: Mapping[str, Any], distance: float) -> bool:
         return True
     dist = _hostile_dist(hostile, st.get("pos")) if isinstance(hostile, Mapping) else None
     return dist is not None and dist >= distance
+
+
+def _guard_shelter_excavation(state: "State", st: Mapping[str, Any]) -> None:
+    hostile = st.get("nearest_hostile")
+    dist = _hostile_dist(hostile, st.get("pos")) if isinstance(hostile, Mapping) else None
+    if (dist is not None and dist <= 8.0 and
+            (state.hp <= 14.0 or state.get_recent_hurt(max_age_s=3.0))):
+        why = f"避难开挖暂停：{bare(hostile.get('name'))} 距离 {dist:.1f}m，交回反击/脱险"
+        if not state.safety_intent and not shelter_hazard(state, st) and state.get_in_wall() is None:
+            state.set_safety_intent({"kind": "flee", "why": why, "expires_at": time.monotonic() + 3.0})
+        card_hit("C-615", "低血或刚受击且有八格内敌怪，停止露天开挖并交回安全层")
+        raise Replan(why)
 
 
 def _night_work_blocker(state: "State", st: Mapping[str, Any], *, clear_dist: float, min_hp: float) -> str:
@@ -1009,9 +1023,9 @@ def _plan_box_stations(snap, base, plan, state):
             stations[kind] = cell
     return stations
 
-def _pickless_box_stock(state):
+def _pickless_box_stock(state, *, allow_rock=False):
     items = tuple(item for item in _inventory_cap_names(state) if state.count(item)
-                  and _is_usable_cap(item, has_pick=False) and _known_box_solid({"name": item}))
+                  and _is_usable_cap(item, has_pick=allow_rock) and _known_box_solid({"name": item}))
     return items, sum(state.count(item) for item in items)
 
 
@@ -1150,6 +1164,23 @@ def _probe_shelter(
                 elif count < 9 or sum(state.count(i) for i in box_items if i in PLACEABLE_BLOCKS) < 9:
                     card_hit("C-286", "可徒手拆离的四块起建材通过原地围盒预检")
                 return plan, snap, False
+    # Apply the expanded box plan to the current grounded stance, not as a
+    # reason to jump down onto a canopy relocation candidate.
+    if excavation is None and box_cells and landing_snapshot is None and not fresh_landing:
+        # A hard block needs a pick to harvest, not to break at dawn (collect=False).
+        items, count = _pickless_box_stock(state, allow_rock=True)
+        if count >= _BOX_FALLBACK_MIN_STOCK:
+            # A sand shore can be several blocks thick; confirm a stable anchor below it.
+            shore = any(_block_name(snap.get((fx + dx, fy - 1, fz + dz))) in _SAND_TYPES
+                        for dx, dz in ((0, 0), *_CARDINAL_DIRS))
+            if shore:
+                box_cells = _box_probe_cells(origin, shore=True)
+            if _fetch_missing(box_cells):
+                plan = _plan_pickless_box(snap, origin, state, items, count, spawn=spawn)
+                if plan is not None:
+                    plan["expanded_surface_box"] = True
+                    plan["shore_box"] = shore
+                    return plan, snap, False
     return excavation, excavation_snap, excavation is None and coastal_blocked
 
 
@@ -1614,12 +1645,17 @@ def _sand_pillar_plan(ex, state, base: Cell, dim, spawn):
     return None
 
 
+def _rock_miss_stock(state: "State", caps: int) -> int:
+    box_stock = _pickless_box_stock(state, allow_rock=True)[1]
+    return box_stock if box_stock >= _BOX_FALLBACK_MIN_STOCK else caps
+
+
 def _near_rock_miss(state: "State", cell: Cell, caps: int) -> int:
     miss = getattr(state, "_night_shelter_rock_miss", None)
     if miss is None or best_pickaxe(state) is not None:
         return 0
     scope, origin, old_caps, until, misses = miss
-    if (scope == state.world_scope() and time.monotonic() < until and caps <= old_caps
+    if (scope == state.world_scope() and time.monotonic() < until and _rock_miss_stock(state, caps) <= old_caps
             and max(abs(cell[0] - origin[0]), abs(cell[2] - origin[2])) <= _ROCK_SITE_RADIUS
             and abs(cell[1] - origin[1]) <= 2):
         return misses
@@ -1821,11 +1857,26 @@ class NightShelter(Skill):
     params = {
         "max_wait_s": Param(int, "洞内最大等待秒数", default=600, min=5, max=900),
         "poll_interval_s": Param(float, "洞内等待轮询间隔秒", default=2.0, min=0.0, max=10.0),
+        "mine_refuge_only": Param(bool, "只沿已知的干燥矿井入口避险，不开挖", default=False),
     }
     goal = "safety:night_shelter"
     verified = "live"
     cooldown_s = 15.0
     work_ready: Optional[Callable[["State", dict, float], Optional[str]]] = None
+
+    def __init__(self, **args):
+        super().__init__(**args)
+        if self.args["mine_refuge_only"]:
+            self.goal = "safety:night_mine_refuge"
+
+    def can_start(self, state: "State") -> bool:
+        if not self.args["mine_refuge_only"]:
+            return super().can_start(state)
+        from .night_refuge import mine_refuge_route
+
+        st = state_snap(state)
+        return (shelter_at_stance(state, st) is None and is_night_shelter_window(st)
+                and bool(mine_refuge_route(state, st)))
 
     @classmethod
     def blocked(cls, state: "State") -> str:
@@ -1840,7 +1891,10 @@ class NightShelter(Skill):
         if not is_night_shelter_window(state_snap(state)):
             return "当前非黄昏/夜间窗口，暂无需挖洞避险"
         if _near_rock_miss(state, block_cell(state.pos), _count_cap_blocks(state)) >= 2:
-            return "无镐岩面邻近站点正在冷却"
+            from .night_refuge import mine_refuge_route
+
+            if not mine_refuge_route(state, st):
+                return "无镐岩面邻近站点正在冷却"
         return ""
 
     def _ensure_pickaxe(self, ex: "Executor", state: "State"):
@@ -1852,7 +1906,10 @@ class NightShelter(Skill):
         held = bare((inv.get("held") or {}).get("name"))
         if held == pick:
             return
-        yield rec("equip", ex.equip(pick, slot="hand", stop_on=("death",)), item=pick, slot="hand")
+        st = state.refresh_status(ex.client, max_age_s=0)
+        if shelter_at_stance(state, st) is None:
+            _guard_shelter_excavation(state, st)
+        yield rec("equip", ex.equip(pick, slot="hand", stop_on=("hurt", "death")), item=pick, slot="hand")
         inv = state.refresh_inventory(ex.client)
         if bare((inv.get("held") or {}).get("name")) != pick:
             raise Replan(f"挖掘硬方块前未确认手持 {pick}")
@@ -1882,6 +1939,11 @@ class NightShelter(Skill):
             stand = st.get("pos")
             if not stand or (math.floor(stand[0]), math.floor(stand[2])) != (x, z):
                 raise Replan("避难所补挖前已离开预定站位列")
+            if shelter_at_stance(state, st) is None:
+                _guard_shelter_excavation(state, st)
+
+        if shelter_at_stance(state, state.st) is None:
+            check_stance(state.refresh_status(ex.client, max_age_s=0))
 
         try:
             res = yield from dig_with_recovery(
@@ -2954,6 +3016,8 @@ class NightShelter(Skill):
             **info, "entered_at": time.monotonic(), "work_stations": stations,
             "exit_plan": {**plan, "placed": removable, "seal_cells": shell},
         })
+        if plan.get("expanded_surface_box"):
+            card_hit("C-615", "无法开挖的干地用实体建材补齐四墙和顶盖，并保留可拆出口")
 
     def _entry_status(self, ex, state, guard):
         st = self._settle(ex, state)
@@ -3078,7 +3142,7 @@ class NightShelter(Skill):
 
     def _record_rock_miss(self, ex, state, origin, dim, caps):
         misses = _near_rock_miss(state, origin, caps) + 1
-        state._night_shelter_rock_miss = (state.world_scope(), origin, caps,
+        state._night_shelter_rock_miss = (state.world_scope(), origin, _rock_miss_stock(state, caps),
                                          time.monotonic() + _ROCK_SITE_COOLDOWN_S, misses)
         if misses < 2:
             return
@@ -3453,15 +3517,50 @@ class NightShelter(Skill):
                 raise Replan("未确认从沙柱降至干地")
         self._completed_safely = True
 
+    def _finish_mine_refuge(self, ex, state):
+        # A safe miner can continue on the existing night work path. Without
+        # tools or with low HP, stay covered rather than immediately returning up.
+        deadline = time.monotonic() + self.args["max_wait_s"]
+        scope, landing = state.world_scope(), block_cell(state.pos)
+        while True:
+            st = state.refresh_status(ex.client, max_age_s=0)
+            _guard_shelter_excavation(state, st)
+            if (state.world_scope() != scope or not st.get("ready") or not st.get("alive")
+                    or self._ground_cell(st) != landing or shelter_hazard(state, st) or not hostile_clear(st, 8.0)):
+                raise Replan("矿道避险处境已变，交回安全层")
+            if _dawn_reached(st) or (best_pickaxe(state) and safe_for_night_work(state, st, clear_dist=12.0)):
+                break
+            hp, food = state.hp, float(st.get("food", 20))
+            if (food < 18 or (hp < 18 and food < 20)) and (item := _pick_edible_food(state)):
+                yield rec("use_item", ex.use_item(item, stop_on=("hurt", "death")), item=item)
+                state.refresh_inventory(ex.client)
+                continue
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            time.sleep(min(self.args["poll_interval_s"], remaining))
+            yield rec("shelter_wait", {"mode": "mine_refuge", "tod": st.get("time_of_day"), "hp": hp})
+        self._completed_safely = True
+
     def run(self, ex: "Executor", state: "State"):
+        from .night_refuge import mine_refuge_route, retreat_to_mine
+
         self._completed_safely = False
         st = state.refresh_status(ex.client, max_age_s=0)
-        state.refresh_inventory(ex.client)
         if (info := shelter_at_stance(state, st)) is not None:
             if not info.get("exit_plan"):
                 raise Replan("缺少当前避难所的安全出口")
             yield from self._finish_inside(ex, state, info)
             return
+        if is_night_shelter_window(st):
+            _guard_shelter_excavation(state, st)
+        if self.args["mine_refuge_only"]:
+            if not is_night_shelter_window(st) or not (yield from retreat_to_mine(ex, state, st)):
+                raise Replan("附近没有可复核干燥和顶板的已知矿梯")
+            state.refresh_inventory(ex.client)
+            yield from self._finish_mine_refuge(ex, state)
+            return
+        state.refresh_inventory(ex.client)
         hold = pending_shelter_entry(state, st)
         if hold is not None and hold.waiting(st):
             raise Replan("避难进场落脚未确认，同一台阶短期挂起")
@@ -3476,12 +3575,15 @@ class NightShelter(Skill):
         if reason:
             raise Replan(reason)
         if _near_rock_miss(state, block_cell(state.pos), _count_cap_blocks(state)) >= 2:
+            if (yield from retreat_to_mine(ex, state, st)):
+                yield from self._finish_mine_refuge(ex, state)
+                return
             raise Replan("无镐岩面邻近站点正在冷却")
 
         dim = state_dim(state)
         spawn = memo_for(state).get_spawn(dimension=dim)
         failed_entries: list[tuple[int, int, int]] = []
-        searched_landing = searched_rock = searched_coast = False
+        searched_landing = searched_rock = searched_coast = searched_mine = False
         fresh_landing = entry_recheck
 
         def recheck_landing(target: Cell, deadline: float):
@@ -3549,6 +3651,13 @@ class NightShelter(Skill):
                 continue
             if plan is not None:
                 break
+            if not searched_mine and mine_refuge_route(state, st):
+                searched_mine = True
+                fresh = state.refresh_status(ex.client, max_age_s=0)
+                _guard_shelter_excavation(state, fresh)
+                if self._ground_cell(fresh) == origin and (yield from retreat_to_mine(ex, state, fresh)):
+                    yield from self._finish_mine_refuge(ex, state)
+                    return
             if coastal_blocked and not searched_coast:
                 searched_coast = True
                 coast_site = yield from self._relocate_from_coast(ex, state, st, origin, dim=dim, spawn=spawn)

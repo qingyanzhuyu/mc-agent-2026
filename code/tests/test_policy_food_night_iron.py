@@ -1,12 +1,15 @@
 """Offline regressions for first-iron food gating and night gear priorities."""
+import time
 import unittest
 from unittest.mock import patch
 
 from mcagent.loop.goals import GOALS, GOAL_STAGES
 from mcagent.loop.policy import CampaignPlanner, PlanDecision, RulePlanner
+from mcagent.planner.objective import Objective
 from mcagent.planner.skill_choice import validate_choice
 from mcagent.runtime import EnvBlocked
 from mcagent.skills import REGISTRY, base, make
+from mcagent.skills.furnace_lease import lease_book_for
 from mcagent.skills.scripted_world import ScriptedWorld
 from mcagent.skills.survival_farm import PlantSeed
 from mcagent.skills.testing import GridWorld, drive
@@ -32,6 +35,12 @@ class FoodAndNightIronTests(unittest.TestCase):
         self.assertEqual(decision.skill.name, name, decision.reason)
         for key, value in args.items():
             self.assertEqual(decision.skill.args[key], value, decision.reason)
+
+    @staticmethod
+    def update_durable_iron_pick_inventory(world, state):
+        inv = world.inventory()
+        next(item for item in inv["items"] if item["name"] == "iron_pickaxe")["durability"] = [250, 250]
+        state.set_inventory(inv)
 
     def test_proactive_side_work_resumes_as_soon_as_the_first_pick_is_held(self):
         for name, stock, status in (
@@ -203,7 +212,7 @@ class FoodAndNightIronTests(unittest.TestCase):
                 self.assert_dispatch(planner.select(state, []), "smelt_iron")
 
     def test_iron_cooldown_keeps_side_work_deferred_when_kit_supply_is_runnable(self):
-        world = self.ready_stone_world(beef=2, coal=1)
+        world = self.ready_stone_world(coal=1)
         _, state = world.session()
         planner = CampaignPlanner(clock=lambda: self.now)
         planner.rules.completed_advancements.add("minecraft:story/mine_stone")
@@ -220,6 +229,7 @@ class FoodAndNightIronTests(unittest.TestCase):
         # but it is non-urgent and must not preempt the stone for the replacement.
         del world.items["stone_sword"]
         del world.items["cobblestone"]
+        world.items["beef"] = 2
         state.set_inventory(world.inventory())
         self.assertTrue(planner.rules.first_iron_rush(state))
         self.assert_dispatch(planner.select(state, []), "mine_stone", count=2)
@@ -363,6 +373,120 @@ class FoodAndNightIronTests(unittest.TestCase):
                 state.set_inventory(world.inventory())
                 self.assertEqual(self.planner._apply_pre_mine_food_gate(state, choice).skill.name, "scout_island")
                 self.assertIs(self.planner._apply_pre_mine_food_gate(state, choice), choice)
+
+    def test_c615_dusk_food_window_is_inclusive_even_before_the_first_pick(self):
+        for tick, expected in ((10499, False), (10500, True), (12400, True), (12401, False)):
+            with self.subTest(tick=tick):
+                world = self.ready_stone_world(stone_pickaxe=0, beef=2, coal=1)
+                world.st["time_of_day"] = tick
+                _, state = world.session()
+                decision = CampaignPlanner(strategy="legacy").select(state, [])
+                if expected:
+                    self.assert_dispatch(decision, "gather_food", cook=True, hunt=False, target_restore=16)
+                else:
+                    self.assertTrue(decision.skill is None or decision.skill.name != "gather_food", decision.reason)
+
+    def test_c615_actual_first_iron_prioritizes_cooking_and_does_not_charge_the_objective(self):
+        world = self.ready_stone_world()
+        world.st["time_of_day"] = 6000
+        _, state = world.session()
+        planner = CampaignPlanner(strategy="rule", clock=lambda: self.now)
+        old = Objective("smelt_iron", 120, started_at=self.now)
+        planner.set_objective(old, now=self.now)
+        self.assert_dispatch(planner.select(state, []), "smelt_iron")
+
+        # Neither a full raw-food stack nor pending furnace output is ready-to-eat stock.
+        world.items.update(beef=6, coal=1)
+        state.set_inventory(world.inventory())
+        lease_book_for(state).register_lease(
+            (4, 64, 0), input_item="beef", count=4, consumer="gather_food",
+            ready_at=time.monotonic() + 80,
+        )
+        prep = planner.select(state, [])
+        self.assert_dispatch(prep, "gather_food", cook=True, hunt=False, target_restore=16)
+        self.assertIs(prep.objective, old)
+        self.assertIsNone(planner.rules._last_selected_goal_id)
+        planner.record_skill_outcome(prep.skill.name, ok=False, elapsed_s=30)
+        self.assertIs(planner.current_objective, old)
+        self.assertEqual(planner.rules.ep_goal_fails.get("smelt_iron", 0), 0)
+        self.assertEqual(planner.rules.ep_goal_elapsed.get("smelt_iron", 0), 0)
+        self.assertEqual(planner._strategy._consecutive_goal_fails.get("smelt_iron", 0), 0)
+        self.assertEqual(planner._strategy.current_objective_elapsed(self.now), 0)
+
+    def test_c615_actual_diamond_prep_at_twelve_hp_with_raw_fish(self):
+        world = self.ready_stone_world(iron_pickaxe=1, cod=9, coal=1)
+        world.st.update(health=12, time_of_day=6000)
+        _, state = world.session()
+        self.update_durable_iron_pick_inventory(world, state)
+        planner = CampaignPlanner(strategy="legacy", target_goal="mine_diamond")
+        self.assert_dispatch(planner.select(state, []), "gather_food", cook=True, hunt=False, target_restore=16)
+        world.items.update(cod=0, cooked_beef=2)
+        self.update_durable_iron_pick_inventory(world, state)
+        world.st["food"] = 17
+        state.set_status(world.status())
+        self.assert_dispatch(planner.select(state, []), "eat_food")
+        world.st["food"] = 20
+        state.set_status(world.status())
+        self.assert_dispatch(planner.select(state, []), "mine_diamond")
+
+    def test_c615_first_iron_hunts_only_with_nearby_food_evidence(self):
+        world = self.ready_stone_world()
+        world.st["time_of_day"] = 6000
+        _, state = world.session()
+        self.assert_dispatch(self.planner.select(state, []), "smelt_iron")
+        cow = {"id": 1, "name": "cow", "type": "animal", "pos": [80.5, 64.0, 0.5]}
+        state.record_entity_observation(state.world_scope(), time.monotonic(), state.pos, 96, ("animal",), [cow])
+        self.assert_dispatch(self.planner.select(state, []), "smelt_iron")
+        cow["pos"] = [8.5, 64.0, 0.5]
+        state.record_entity_observation(state.world_scope(), time.monotonic(), state.pos, 48, ("animal",), [cow])
+        self.assert_dispatch(self.planner.select(state, []), "gather_food", cook=True, hunt=True)
+        world.items["cooked_beef"] = 2
+        state.set_inventory(world.inventory())
+        self.assert_dispatch(self.planner.select(state, []), "smelt_iron")
+
+    def test_c615_preserves_non_mining_furnace_dispatch_and_cooking_backoff(self):
+        for stock, collect_only in (({"raw_iron": 3}, False), ({}, True), ({}, False)):
+            with self.subTest(stock=stock, collect_only=collect_only):
+                world = self.ready_stone_world(beef=2, coal=1, **stock)
+                world.st["time_of_day"] = 6000
+                _, state = world.session()
+                with patch.dict(base._COOLDOWN, clear=True):
+                    if collect_only:
+                        lease_book_for(state).register_lease(
+                            (2, 64, 0), input_item="raw_iron", count=3, consumer="smelt_iron",
+                            ready_at=time.monotonic() - 1,
+                        )
+                    elif not stock:
+                        make("gather_food", {"hunt": False}).mark_failed(cooldown_s=60)
+                    planner = CampaignPlanner(strategy="legacy")
+                    self.assert_dispatch(planner.select(state, []), "smelt_iron", collect_only=collect_only)
+
+    def test_c615_never_overrides_night_mining_or_physical_escape_with_hunting(self):
+        world = self.ready_stone_world(iron_pickaxe=1)
+        world.st.update(is_day=False, time_of_day=16000, pos=[0.5, 60.0, 0.5])
+        _, state = world.session()
+        self.update_durable_iron_pick_inventory(world, state)
+        memo_for(state).set_mine_shaft((0, 64, 0), lowest_y=60, lowest_pos=(0, 60, 0))
+        cow = {"id": 1, "name": "cow", "type": "animal", "pos": [8.5, 64.0, 0.5]}
+        state.record_entity_observation(state.world_scope(), time.monotonic(), state.pos, 48, ("animal",), [cow])
+        planner = CampaignPlanner(strategy="legacy", target_goal="mine_diamond")
+        self.assert_dispatch(planner.select(state, []), "mine_diamond")
+        world.items.update(beef=2, coal=1)
+        world.st.update(is_day=True, time_of_day=11000, in_lava=True)
+        state.set_inventory(world.inventory())
+        state.set_status(world.status())
+        self.assert_dispatch(planner.select(state, []), "emergency_escape")
+
+    def test_c615_dusk_food_does_not_replace_close_hostile_escape(self):
+        world = self.ready_stone_world(beef=2, cooked_beef=1, coal=1)
+        world.st.update(
+            time_of_day=11000, health=12, food=14,
+            nearest_hostile={"name": "zombie", "dist": 3.5},
+        )
+        _, state = world.session()
+        decision = self.planner.select(state, [])
+        self.assertTrue(decision.safety_escape, decision.reason)
+        self.assert_dispatch(decision, "emergency_escape")
 
     def test_hunt_dispatch_requires_dry_ground(self):
         world, state, mining = self.food_gate(food=11, food_blocked=False)

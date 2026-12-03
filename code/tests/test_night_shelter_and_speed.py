@@ -482,7 +482,7 @@ class NightShelterSkillTests(unittest.TestCase):
             blocks=_flat_terrain(y3_block="dirt"),
             pos=(0.5, 64.0, 0.5),
             items={"dirt": 4},
-            tod_seq=[18000, 18000, 18000, 18050, 18100, 18200, 23600, 23650],
+            tod_seq=[18000] * 9 + [23600, 23650],
         )
         ex, state = w.session()
         sk = NightShelter(max_wait_s=10, poll_interval_s=0.0)
@@ -509,7 +509,7 @@ class NightShelterSkillTests(unittest.TestCase):
                     blocks[1, water_y, 0] = "water"
                 world = _ShelterGridWorld(
                     blocks=blocks, pos=(0.5, 62, 0.5), items={"dirt": 4},
-                    tod_seq=[18000] * 6 + [23600],
+                    tod_seq=[18000] * 9 + [23600],
                 )
                 ex, state = world.session()
                 shelter = NightShelter(max_wait_s=10, poll_interval_s=0)
@@ -887,7 +887,7 @@ class NightShelterSkillTests(unittest.TestCase):
             for y in (61, 62, 63):
                 blocks[(x, y, 0)] = "dirt"
         blocks[(6, 65, 0)] = "stone"
-        w = _ShelterGridWorld(blocks=blocks, items={"cobblestone": 16})
+        w = _ShelterGridWorld(blocks=blocks, items={"cobblestone": 9})
         w.set_dawn(18000, ("zombie", -9))
         w._tod_seq = [18000] * 20 + [23600]
         ex, state = w.session()
@@ -911,7 +911,7 @@ class NightShelterSkillTests(unittest.TestCase):
                 blocks = {(a, 63, z): "stone" for a in range(-2, 4) for z in range(-2, 3)}
                 natural = {(x, 66, 0), (x + 1, 64, 0), (x + 1, 65, 0), (x, 64, -1), (x, 65, -1)}
                 blocks.update(dict.fromkeys(natural, "stone"))
-                w = _ShelterGridWorld(blocks=blocks, items={"oak_planks": 4, "cobblestone": 16},
+                w = _ShelterGridWorld(blocks=blocks, items={"oak_planks": 4, "cobblestone": 5},
                                       tod_seq=[18000] * 20 + [23600])
                 ex, state = w.session()
                 skill = NightShelter(poll_interval_s=0.0)
@@ -926,9 +926,9 @@ class NightShelterSkillTests(unittest.TestCase):
                 self.assertIsNone(state.get_sealed_shelter())
                 self.assertEqual(skill.verify_done(state), "")
 
-    def test_pickless_rock_cannot_box_with_only_cobblestone(self):
+    def test_pickless_rock_cannot_box_below_hard_block_stock_floor(self):
         blocks = {(x, y, z): "stone" for x in range(-2, 3) for y in range(60, 64) for z in range(-2, 3)}
-        w = _ShelterGridWorld(blocks=blocks, items={"cobblestone": 16})
+        w = _ShelterGridWorld(blocks=blocks, items={"cobblestone": 9})
         ex, state = w.session()
         with self.assertRaises(NightShelterSiteBlocked):
             drive(NightShelter(poll_interval_s=0.0), ex, state)
@@ -1001,7 +1001,7 @@ class NightShelterSkillTests(unittest.TestCase):
     def test_injured_shelter_occupant_does_not_work_or_open_early(self) -> None:
         w = _ShelterGridWorld(
             blocks=_flat_terrain(), items={"dirt": 4, "stone_pickaxe": 1},
-            tod_seq=[18000, 18000, 18000, 18000, 18000, 18000, 23600],
+            tod_seq=[18000] * 9 + [23600],
         )
         w.st["health"] = 13.0
         ex, state = w.session()
@@ -2348,8 +2348,30 @@ class NightShelterSkillTests(unittest.TestCase):
         self.assertIsNone(hold.blocked_goal_id)
 
     def test_engine_releases_rejected_night_target_without_repeating_tier3(self) -> None:
-        world = _ShelterGridWorld(blocks={(0, 63, 0): "stone"}, tod_seq=[18000])
+        for site, expected_day_wait in (
+            ("exposed", False), ("sealed", True), ("adjacent_to_seal", False),
+            ("dry_mine", True), ("open_mine_record", False), ("wet_mine", False), ("threatened_mine", False),
+        ):
+            with self.subTest(site=site):
+                self._check_rejected_night_target(site, expected_day_wait)
+
+    def _check_rejected_night_target(self, site, expected_day_wait) -> None:
+        y = 54 if site.endswith("mine") or site == "open_mine_record" else 64
+        blocks = {(0, y - 1, 0): "stone"}
+        if site in ("dry_mine", "wet_mine", "threatened_mine"):
+            blocks[0, y + 2, 0] = "stone"
+        world = _ShelterGridWorld(pos=(0.5, y, 0.5), blocks=blocks, tod_seq=[18000])
+        if site == "wet_mine":
+            world.st["in_water"] = True
+        if site == "threatened_mine":
+            world.st["nearest_hostile"] = {"name": "zombie", "dist": 4.0}
         ex, state = world.session()
+        if y == 54:
+            memo_for(state).set_mine_shaft((10, 64, 0), heading=(-1, 0), lowest_pos=(0, y, 0))
+        elif site in ("sealed", "adjacent_to_seal"):
+            state.set_sealed_shelter({
+                "pos": [0 if site == "sealed" else 1, y, 0], "dim": "overworld",
+            })
         planner = CampaignPlanner(ledger=(), registry={})
         observer = Mock(server_advancements=(), target_goals=())
         logs = []
@@ -2377,17 +2399,21 @@ class NightShelterSkillTests(unittest.TestCase):
             patch.object(world, "wait_ready", world.status, create=True),
             patch.object(planner, "select", side_effect=select),
             patch.object(planner, "abandon_goal", wraps=planner.abandon_goal) as abandon,
+            patch.object(planner, "make_relocate_skill", wraps=planner.make_relocate_skill) as relocate,
             patch("mcagent.loop.engine.time.monotonic", side_effect=clock),
         ):
             result = loop.run()
 
         self.assertEqual(result.stop_reason, "goal_stopped_out")
         abandon.assert_called_once_with(NightShelter.goal, state=state)
+        relocate.assert_not_called()
         self.assertFalse(any("goal_abandoned" in msg for msg in logs), logs)
         self.assertEqual(loop.failure_tier_state, "normal")
         waits = [call.kwargs for call in observer.on_dispatch_idle.call_args_list]
-        self.assertEqual([wait["wake_on"] for wait in waits[1:]], ["day"] * 5)
-        self.assertTrue(all(wait["deadline_tod"] == SHELTER_DAWN_TICK for wait in waits[1:]), waits)
+        self.assertEqual(len(waits), 6)
+        for wait in waits[1:]:
+            self.assertEqual(wait["wake_on"] == "day", expected_day_wait, waits)
+            self.assertEqual(wait["deadline_tod"], SHELTER_DAWN_TICK if expected_day_wait else None, waits)
 
     def test_canopy_shelter_preflight_reopens_after_daybreak(self) -> None:
         world = _ShelterGridWorld(blocks={(0, 63, 0): "oak_leaves"}, tod_seq=[18000])

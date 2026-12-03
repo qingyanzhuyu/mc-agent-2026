@@ -118,6 +118,7 @@ from .goals import (
     is_goal_achieved, is_goal_stopped_out, is_prereq_satisfied, normalize_goal_ids, rank_actionable_goals,
     resolve_active_goals,
 )
+from .night_prep import choose_food_prep, in_dusk_food_window
 from .objective_opportunities import chain_opportunity_reason
 from .opportunity import OBSERVATION_WAKES, OpportunityWait
 from .reserve import ReservationBook, bind_reservation_book
@@ -2842,6 +2843,9 @@ class RulePlanner:
             gf_lease = self._try_make("gather_food", {"target_restore": TWO_DAY_FOOD_RESTORE, "cook": True, "hunt": False}, state)
             if gf_lease is not None:
                 return PlanDecision(gf_lease, "rule", "熟食熔炉租约已就绪，回炉取回熟肉防遗弃")
+        if dim == "overworld" and in_dusk_food_window(st):
+            if (prep := choose_food_prep(self, state, st, dusk=True)) is not None:
+                return prep
         trade_goal = self.ledger_map.get("trade")
         if (
             diamond is None and day is True and not night and safe_for_night_work(state, st, clear_dist=12)
@@ -4115,6 +4119,7 @@ class CampaignPlanner:
         self.max_seconds, self._clock = max(0.0, float(max_seconds)), clock
         self._started_mono = self._clock()
         self._last_pre_mine_food_scout_at: Optional[float] = None
+        self._food_prep: Optional[Skill] = None
         self._pre_mine_wood: Optional[Skill] = None
         self._mine_feedback: tuple[tuple, tuple[str, ...]] | None = None
         self._mine_surface_observer = mine_surface_observer
@@ -4245,6 +4250,8 @@ class CampaignPlanner:
         self._last_selected_goal_id = None
         if skill is self._pre_mine_wood:
             self._pre_mine_wood = None
+        if skill is self._food_prep:
+            self._food_prep = None
 
     def blocked_targets(self, state: State, target_goals: Any, *, refresh: bool = True) -> dict[str, EnvBlocked]:
         return self.rules.blocked_targets(state, target_goals, refresh=refresh)
@@ -4254,6 +4261,9 @@ class CampaignPlanner:
         completed_advs: Collection[str] = (), count_for_stop_loss: bool = True,
     ) -> None:
         self.release_skill_materials()
+        if self._food_prep is not None and skill_name == self._food_prep.name:
+            self._food_prep = None
+            count_for_stop_loss = False
         if (wood := self._pre_mine_wood) is not None and skill_name == wood.name:
             self._pre_mine_wood = None
             if not ok:
@@ -4339,6 +4349,15 @@ class CampaignPlanner:
         """白天地表首铁可直通；缺粮时优先补给，避免找不到食物就罚站。"""
         if choice.skill is None or choice.skill.name not in ("smelt_iron", "mine_diamond"):
             return choice
+        if (self.mode == "campaign" and not choice.skill.args.get("collect_only")
+                and not choice.safety_escape and not choice.mine_recovery and not choice.environment_recovery
+                and not (choice.skill.name == "smelt_iron" and SmeltIron.has_furnace_work(state))):
+            st = state.snapshot()
+            if (prep := choose_food_prep(self.rules, state, st, dusk=in_dusk_food_window(st))) is not None:
+                return replace(
+                    prep, objective=choice.objective, objective_source=choice.objective_source,
+                    objective_trigger=choice.objective_trigger,
+                )
         st = self._pre_mine_surface_status(state, choice.skill)
         if st is None:
             return choice
@@ -4451,6 +4470,7 @@ class CampaignPlanner:
                 remember_underground(state)
 
     def select(self, state: State, recent_failures: list[str]) -> PlanDecision:
+        self._food_prep = None
         self._pre_mine_wood = None
         self.rules._wood_stock_pending = None
         self.rules._day_shelter.attempt = None
@@ -4466,6 +4486,10 @@ class CampaignPlanner:
         if choice.mine_recovery:
             self._pre_mine_wood = None
             self._last_selected_goal_id = self.rules._last_selected_goal_id = None
+        if choice.objective_deferred and choice.skill is not None and choice.skill.name in ("gather_food", "eat_food"):
+            self._food_prep = choice.skill
+            self._last_selected_goal_id = self.rules._last_selected_goal_id = None
+            self._strategy._objective_skill_name = None
         if choice.skill is not None:
             self.rules._idle_unstick_since = None
         # 异步技能可替换 routine_fallback；只给实际选中的补库存实例记账。

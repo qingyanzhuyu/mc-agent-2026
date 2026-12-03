@@ -1,0 +1,91 @@
+"""Re-enter the covered prefix of a known dry mineshaft; never dig a new route."""
+from __future__ import annotations
+
+import math
+
+from ..cardhit import card_hit
+from ..client import ApiError
+from ..runtime import Replan
+from .base import failure, rec
+from .items import bare
+from .mine_return import _dry_reentry_cells, checkpoint_iron_route, iron_reentry_stance_safe
+from .mine_shaft import shaft_entry_cooling
+from .mining import SOLID_SUPPORT
+from .mining_terrain import mining_blocks
+from .sightline import block_cell
+from .surface_return import remember_underground
+from .world_memo import memo_for
+
+
+def mine_refuge_route(state, st):
+    if state.world_scope()[0] != "overworld" or not iron_reentry_stance_safe(st):
+        return ()
+    shaft = memo_for(state).get_mine_shaft(dimension="overworld")
+    if not shaft or shaft["entry"][1] - shaft["lowest_y"] < 2:
+        return ()
+    entry = block_cell(shaft["entry"])
+    if (math.dist(st["pos"], (entry[0] + 0.5, entry[1], entry[2] + 0.5)) > 48
+            or shaft_entry_cooling(state, entry, dimension="overworld")):
+        return ()
+    # Checkpoint geometry (including old straight shafts) is a proposal, not live terrain.
+    route = checkpoint_iron_route(shaft)[:9]
+    return route if route and route[-1][1] <= entry[1] - 2 else ()
+
+
+def retreat_to_mine(ex, state, st):
+    if not (route := mine_refuge_route(state, st)):
+        return False
+    scope, epoch, hurt_at = state.world_scope(), ex._preempt_epoch, state.last_hurt_at
+    hp = state.hp
+    entry = route[0]
+    here = block_cell(st["pos"])
+    start = route.index(here) if here in route else 0
+
+    def check_stance(status, target):
+        if (state.world_scope() != scope or ex._preempt_epoch != epoch or state.last_hurt_at > hurt_at
+                or state.hp < hp or state.get_recent_hurt(max_age_s=3)
+                or not iron_reentry_stance_safe(status) or block_cell(status["pos"]) != target):
+            raise Replan("退入矿道时落脚、敌情或会话已变化")
+
+    def covered(cell):
+        x, y, z = cell
+        cells = ((x, y + 2, z), (x, y + 3, z))
+        return any(bare(block.get("name")) in SOLID_SUPPORT for block in
+                   mining_blocks(ex, cells, force=True).values())
+
+    # Preflight a contiguous dry prefix to a positively observed underground landing.
+    end = None
+    for i in range(start + 1, len(route)):
+        if not _dry_reentry_cells(ex, route[i - 1], (route[i],)):
+            break
+        if route[i][1] <= entry[1] - 2 and covered(route[i]):
+            end = i
+            break
+    if end is None:
+        return False
+
+    check_stance(state.refresh_status(ex.client, max_age_s=0), here)
+    for i in range(start + int(here == route[start]), end + 1):
+        target = route[i]
+        # Recheck after each move; a wet or collapsed tread is never followed.
+        if i and not _dry_reentry_cells(ex, route[i - 1], (target,)):
+            raise Replan("已知矿梯复检不再干燥可通行")
+        check_stance(state.snapshot(), here)
+        x, y, z = target
+        dest = [x + 0.5, float(y), z + 0.5]
+        try:
+            result = ex.move_to(pos=dest, rng=0, timeout=12.0 if i == 0 else 3.0,
+                                retries=0, stop_on=("hurt", "death"))
+        except Replan as exc:
+            yield rec("move_to", pos=dest, phase="night_mine_refuge", error_code=failure(exc)[0])
+            raise
+        yield rec("move_to", result, pos=dest, phase="night_mine_refuge")
+        if result.get("interrupted_by") or result.get("dimension_changed"):
+            raise Replan("退入矿道时移动被中断") from ApiError("interrupted", extra=result)
+        here = target
+        check_stance(state.refresh_status(ex.client, max_age_s=0), here)
+    if not covered(route[end]):
+        raise Replan("抵达已知矿道，但未重新确认顶板")
+    remember_underground(state)
+    card_hit("C-615", "围盒无解后已沿复核干燥的旧矿梯退入有顶板的矿道")
+    return True
