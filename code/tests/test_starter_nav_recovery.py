@@ -442,6 +442,84 @@ class StalledNavRecoveryIntegrationTests(unittest.TestCase):
         self.assertTrue(memo_for(state).is_blocked((8, 64, 0), category="wood"))
 
 
+class GatherWoodDepthTests(unittest.TestCase):
+    def setUp(self):
+        reset_world_memo()
+        self.addCleanup(reset_world_memo)
+
+    def test_surface_scan_with_only_buried_logs_suspends_before_navigation(self):
+        world = NavRecoverySkillWorld(pos=(0.5, 83.0, 0.5), blocks={(0, 82, 0): "grass_block"})
+        ex, state = world.session()
+        find_blocks = world.find_blocks
+
+        def scan(*, types, radius, limit):
+            found = find_blocks(types=types, radius=radius, limit=limit)
+            if radius == 64 and "oak_log" in types:
+                # Reproduce the gateway payload; the grid fixture uses a spherical radius.
+                return {"blocks": [
+                    {"name": "oak_log", "pos": [44, 2, 0]},
+                    {"name": "oak_log", "pos": [44, 10, 0]},
+                ]}
+            return found
+
+        with patch.object(world, "find_blocks", side_effect=scan):
+            self._assert_exposed_log_blocked(ex, state)
+
+        memo = memo_for(state)
+        self.assertEqual([args["radius"] for op, args in world.calls if op == "find_blocks"], [32, 64])
+        self.assertEqual(memo.query("wood", include_unreachable=True), [])
+
+    def test_surface_search_ignores_buried_wood_already_in_memo(self):
+        world = NavRecoverySkillWorld(pos=(0.5, 83.0, 0.5), blocks={(0, 82, 0): "grass_block"})
+        ex, state = world.session()
+        memo = memo_for(state)
+        deep_log = (44, 10, 0)
+        memo.record_seen("wood", "oak_log", deep_log)
+
+        self._assert_exposed_log_blocked(ex, state)
+
+        # Don't erase a real observation that could be useful when standing underground.
+        self.assertEqual([entry.pos for entry in memo.query("wood")], [deep_log])
+
+    def _assert_exposed_log_blocked(self, ex, state):
+        with patch("mcagent.loop.starter_skills.move_or_fallback",
+                   side_effect=AssertionError("must not route to a buried log")):
+            with self.assertRaises(EnvBlocked) as blocked:
+                drive(make("gather_wood", {"count": 1}), ex, state, max_steps=1)
+        self.assertEqual(blocked.exception.missing_predicate, "exposed_log")
+        self.assertEqual(blocked.exception.wake_on, "chunk_moved")
+        self.assertEqual(ex.acts, [])
+
+    def test_low_surface_tree_and_deep_log_in_known_mine_remain_gatherable(self):
+        def approach(ex, state, pos, **kwargs):
+            # Simulate reaching an adjacent stand; vertical navigation is not under test.
+            stand = [pos[0] - 0.5, pos[1], pos[2] + 0.5]
+            yield rec("move_to", ex.move_to(pos=stand, rng=0.4), pos=stand)
+            return {"ok": True}
+
+        for underground, origin_y, log_y in ((False, 72, 62), (True, 65, 44)):
+            with self.subTest(underground=underground):
+                target = (4, log_y, 0)
+                blocks = {(0, origin_y - 1, 0): "stone", target: "oak_log",
+                          (4, log_y - 1, 0): "stone", (3, log_y - 1, 0): "stone"}
+                level_log = (2, origin_y, 0)
+                if underground:
+                    blocks[level_log] = "oak_log"
+                world = NavRecoverySkillWorld(pos=(0.5, origin_y, 0.5), blocks=blocks)
+                ex, state = world.session()
+                if underground:
+                    memo = memo_for(state)
+                    memo.set_mine_shaft((-1, origin_y + 1, 0), lowest_y=origin_y,
+                                        lowest_pos=(0, origin_y, 0))
+                    memo.record_seen("wood", "oak_log", level_log, status="protected")
+
+                with patch("mcagent.loop.starter_skills.move_or_fallback", side_effect=approach):
+                    drive(make("gather_wood", {"count": 1}), ex, state)
+
+                self.assertIn(("dig", {"pos": list(target)}), world.calls)
+                self.assertEqual(state.count("oak_log"), 1)
+
+
 class ScoutIslandL2PrimitivesRecoveryTests(unittest.TestCase):
     """ScoutIsland 结合 breach_1x2、step_up_1x2、sneak_bridge 与 not cands 的脱困。"""
 
