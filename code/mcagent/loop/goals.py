@@ -37,13 +37,16 @@ from ..skills.survival_camp import (
     known_bed_for_sleep, needs_wool_for_bed, plan_wool_dyeing, same_color_wool_count,
 )
 from ..skills.survival_food import cooked_food_count, inventory_food_restore, wool_weapon
+from ..skills.t2_overworld import TACTICAL_FISHING_RADIUS, fishing_bucket_ready
 from ..skills.wool_surface import WOOL_RADIUS, wool_hunt_blocker, wool_landmark_window, wool_opportunity
 from ..skills.world_memo import GoalEnvRank, WorldResourceMemo, memo_for
 from . import subgoals
 from .diamond_push import (
-    DIAMOND_READINESS_GOALS, EXACT_SIDE_TARGET_GOALS, FULL_DIAMOND_ARMOR, diamond_cost, diamond_goal_needs_pick,
+    DIAMOND_READINESS_GOALS, EXACT_SIDE_TARGET_GOALS, FISHING_OPPORTUNITY_PRIORITY, FULL_DIAMOND_ARMOR,
+    diamond_cost, diamond_goal_needs_pick,
     diamond_goal_priority, diamond_push_ready, diamond_survival_ready, golem_opportunity_ready, next_diamond_armor,
     post_iron_core_active, post_iron_core_priority, side_target_confirmed_reachable,
+    tactical_fishing_opportunity_reason,
 )
 from .goal_environment import goal_env_rank, goal_env_scope
 from .objective_opportunities import has_ominous_bottle_source, immediate_opportunity_ready, nearby_hostile_observed
@@ -1179,14 +1182,10 @@ GOALS: tuple[GoalSpec, ...] = (
         tier="T2",
         score=15,
         skill="catch_aquatic_mob",
-        skill_args=(("target", "fish"),),
+        skill_args=(("target", "fish"), ("radius", TACTICAL_FISHING_RADIUS)),
         prereq_goals=("smelt_iron",),
-        prereq_items=("bucket|water_bucket>=1",),
+        prereq_items=("@fishing_bucket_ready",),
         done_advancements=("minecraft:husbandry/tactical_fishing",),
-        gather_fallbacks=(
-            ("bucket|water_bucket|iron_ingot>=3", "smelt_iron", (("count", 3),)),
-            ("bucket|water_bucket>=1", "craft_iron_gear", (("item", "bucket"),)),
-        ),
         budget_s=240.0,
         max_fails_per_ep=3,
         stop_loss=True,
@@ -2411,6 +2410,9 @@ def eval_item_expr(state: State, expr: str) -> tuple[bool, int, int, str]:
                     )
         cur = 1 if ready else 0
         label = "背包或附近可用熔炉"
+    elif lhs == "@fishing_bucket_ready":
+        cur = int(fishing_bucket_ready(state, state.st, memo_for(state)))
+        label = "水桶、空桶或富余铁锭与近场工作台"
     elif lhs == "@pickaxe_prep_ready":
         cur = int(mine_pick_prep_item(state) is not None
                   or _gear_ready_for_goal(state, "wooden_pickaxe"))
@@ -2519,9 +2521,7 @@ def goal_opportunity_available(
         if not m.query("lava_source", dimension=dim):
             card_hit("C-330", "未见岩浆源，不给岩浆桶分配目标成本")
             return False
-    if goal.id in ("lava_bucket", "tactical_fishing"):
-        bucket_ready = state.count("bucket") or (goal.id == "tactical_fishing" and state.count("water_bucket"))
-        if not bucket_ready and not iron_pick_count(state):
+        if not state.count("bucket") and not iron_pick_count(state):
             card_hit("C-330", "未持有首把铁级镐，延后需要新桶的目标")
             return False
     if not allow_diamond_prereqs and diamond_goal_needs_pick(goal.id, state):
@@ -3507,6 +3507,14 @@ def rank_actionable_goals(
         # 先剔除不可推进的链，再给共享前置计收益；排序后同一步只保留一条链。
         if chain_available is not None and not chain_available(chain):
             continue
+        if chain_available is None and any(
+            node.id == "tactical_fishing" and tactical_fishing_opportunity_reason(
+                state, status if status is not None else state.snapshot(), resolved_memo,
+                radius=node.args_dict.get("radius", TACTICAL_FISHING_RADIUS),
+            )
+            for node in chain
+        ):
+            continue
         if any(
             (core_active or node.id == "prep_ominous_bottle")
             and side_target_confirmed_reachable(
@@ -3527,14 +3535,7 @@ def rank_actionable_goals(
                     node_downstream_score[x.id] = node_downstream_score.get(x.id, 0) + g.score
 
     # 第 2 遍：保留原始 path_score / path_cost / roi，同时按共享子图分摊成本计算 marginal_roi 排序
-    # A new fishing bucket costs three ingots; leave three for the first iron pickaxe.
-    defer_fishing_bucket = (
-        3 <= state.count("iron_ingot") < 6
-        and "minecraft:story/iron_tools" not in completed_advs
-        and not state.count("iron_pickaxe")
-        and not (state.count("bucket") or state.count("water_bucket"))
-    )
-    raw_candidates: list[tuple[tuple[bool, bool, int, int, int, float, float, int], GoalPlanStep]] = []
+    raw_candidates: list[tuple[tuple[bool, int, int, int, float, float, int], GoalPlanStep]] = []
     for g, chain in actionable_chains:
         env_retry = any(env_ranks[node.id] == GoalEnvRank.RETRY_LAST for node in chain)
         p_score = sum(x.score for x in chain if not is_goal_achieved(x, state, completed_advs, memo=resolved_memo))
@@ -3589,7 +3590,6 @@ def rank_actionable_goals(
             village_prio = int(village is not None and eye_to_block_dist(st, village) <= VILLAGE_HANDOFF)
         prio = (
             not env_retry,
-            not (defer_fishing_bucket and chain[0].id == "tactical_fishing"),
             1 if g.id in target_ids else 0,
             max(2 * sleep_prio, village_prio),
             1 if p_score > 0 else 0,
@@ -3619,13 +3619,19 @@ def rank_actionable_goals(
                 root_id, state, status, resolved_memo,
             )
             diamond_priority = diamond_goal_priority(root_id, step_id) if diamond_ready else 0
+            if root_id == step_id == "tactical_fishing" and immediate_opportunity_ready(
+                root_id, state, status, resolved_memo,
+            ):
+                diamond_priority = FISHING_OPPORTUNITY_PRIORITY
             return (step.root_goal is restore, prio[0], sleep_now,
                     diamond_priority or (post_iron_core_priority(root_id) if core_active else 0), prio)
 
         raw_candidates.sort(key=core_rank, reverse=True)
         if raw_candidates:
             first = raw_candidates[0][1]
-            if diamond_ready and diamond_goal_priority(first.root_goal.id, first.step_goal.id):
+            if first.root_goal.id == first.step_goal.id == "tactical_fishing":
+                card_hit("C-780", "近岸捞鱼已就绪，战术排序优先兑现后再推进铁后主线")
+            elif diamond_ready and diamond_goal_priority(first.root_goal.id, first.step_goal.id):
                 if any(step.root_goal.id == "obtain_armor" for _, step in raw_candidates):
                     card_hit("C-475", f"战术排序将 {first.root_goal.id} 排在铁甲前")
             elif core_active and post_iron_core_priority(first.root_goal.id):

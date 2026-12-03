@@ -324,12 +324,12 @@ class PickaxePrepTests(unittest.TestCase):
         reset_world_memo()
         self.addCleanup(reset_world_memo)
 
-    def test_fishing_prerequisite_restores_mining_in_place_without_wood(self):
+    def test_smelting_prerequisite_restores_mining_in_place_without_wood(self):
         for choose in (RulePlanner.choose_for_objective, RulePlanner.choose):
             for placed in (False, True):
                 with self.subTest(choose=choose.__name__, placed=placed):
                     blocks = {**_step_blocks("stone"), (8, 90, 0): "crafting_table"}
-                    items = {"stick": 2, "cobblestone": 3, "furnace": 1, "stone_sword": 1, "bucket": 1}
+                    items = {"stick": 2, "cobblestone": 3, "furnace": 1, "stone_sword": 1}
                     if placed:
                         items["crafting_table"] = 1
                     else:
@@ -339,7 +339,7 @@ class PickaxePrepTests(unittest.TestCase):
                     memo = memo_for(state)
                     memo.set_mine_shaft([8, 90, 0], lowest_y=59, lowest_pos=[0, 59, 0])
                     memo.record_station("crafting_table", (8, 90, 0))
-                    planner = RulePlanner(target_goal="tactical_fishing")
+                    planner = RulePlanner(target_goal="smelt_iron")
                     planner.completed_advancements.add("minecraft:story/mine_stone")
 
                     prep = choose(planner, state).skill

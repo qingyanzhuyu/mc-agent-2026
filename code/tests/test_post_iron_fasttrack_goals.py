@@ -38,6 +38,7 @@ class PostIronFastTrackTests(unittest.TestCase):
             def session(self):
                 ex, state = super().session()
                 if fish_nearby:
+                    memo_for(state).record_station("crafting_table", (1, 64, 0))
                     memo_for(state).record_objective_entities(state.world_scope(), [
                         dict(id=1, name="cod", type="other", pos=[2, 64, 0], health=3),
                     ])
@@ -132,30 +133,28 @@ class PostIronFastTrackTests(unittest.TestCase):
         self.assertEqual(state.count("iron_ingot"), 3)
         self.assert_next_skill(planner, state, "deflect_skeleton_arrow")
 
-    def test_resmelts_for_missing_gear_with_a_furnace_after_iron_advancement(self):
-        for goal, stock, count in (("deflect_arrow", 0, 1), ("tactical_fishing", 2, 3)):
-            with self.subTest(goal=goal):
-                planner = self.planner(goal)
-                picks = _SPARE_PICKS if goal == "tactical_fishing" else {}
-                _, state = self.world(
-                    {**picks, "iron_ingot": stock, "raw_iron": 3, "oak_planks": 6, "furnace": 1},
-                    fish_nearby=goal == "tactical_fishing",
-                ).session()
-                if goal == "deflect_arrow":
-                    state.set_status({**state.snapshot(), "nearest_hostile": {"name": "skeleton", "dist": 5}})
-                skill = self.assert_next_skill(planner, state, "smelt_iron")
-                self.assertEqual(skill.args["count"], count)
+    def test_resmelts_for_missing_shield_after_iron_advancement(self):
+        planner = self.planner("deflect_arrow")
+        _, state = self.world(
+            {"raw_iron": 3, "oak_planks": 6, "furnace": 1}, nearest_hostile={"name": "skeleton", "dist": 5},
+        ).session()
+        skill = self.assert_next_skill(planner, state, "smelt_iron")
+        self.assertEqual(skill.args["count"], 1)
 
-    def test_three_ingots_craft_bucket_then_empty_bucket_enables_fishing(self):
+    def test_fishing_uses_surplus_without_dispatching_iron_or_bucket_prep(self):
         planner = self.planner("tactical_fishing", completed=(_IRON_TOOLS,))
-        ingredients = {"iron_ingot": 3}
-        world = self.world({**ingredients, **_SPARE_PICKS}, fish_nearby=True)
-        state = self.craft(planner, world, "bucket", ingredients)
-        self.assertEqual(state.count("iron_ingot"), 0)
-        skill = self.assert_next_skill(planner, state, "catch_aquatic_mob")
-        self.assertEqual(skill.args["target"], "fish")
+        for ingots in (2, 3):
+            with self.subTest(ingots=ingots):
+                _, state = self.world(
+                    {**_SPARE_PICKS, "iron_ingot": ingots, "raw_iron": 3, "furnace": 1}, fish_nearby=True,
+                ).session()
+                if ingots == 2:
+                    self.assertIsNone(planner.expand_objective_skill(state)[0])
+                else:
+                    skill = self.assert_next_skill(planner, state, "catch_aquatic_mob")
+                    self.assertEqual(skill.args["target"], "fish")
 
-    def test_bucket_waits_for_first_pick_even_with_surplus_ingots(self):
+    def test_fishing_preserves_iron_for_first_pick_and_spare(self):
         planner = self.planner("iron_tools", "tactical_fishing")
         _, state = self.world({"iron_ingot": 3, "stick": 2}).session()
         ranked = rank_actionable_goals(
@@ -166,11 +165,11 @@ class PostIronFastTrackTests(unittest.TestCase):
         self.assertEqual(skill.args["item"], "iron_pickaxe")
 
         planner = self.planner("tactical_fishing")
-        _, surplus = self.world({"iron_ingot": 6}, fish_nearby=True).session()
-        self.assertIsNone(planner.expand_objective_skill(surplus)[0])
-        _, surplus = self.world({"iron_ingot": 3, "iron_pickaxe": 1}, fish_nearby=True).session()
-        skill = self.assert_next_skill(planner, surplus, "craft_iron_gear")
-        self.assertEqual(skill.args["item"], "bucket")
+        for stock in ({"iron_ingot": 6}, {"iron_pickaxe": 1, "iron_ingot": 5}):
+            _, surplus = self.world(stock, fish_nearby=True).session()
+            self.assertIsNone(planner.expand_objective_skill(surplus)[0])
+        _, surplus = self.world({"iron_ingot": 6, "iron_pickaxe": 1}, fish_nearby=True).session()
+        self.assert_next_skill(planner, surplus, "catch_aquatic_mob")
 
     def test_either_bucket_enables_fishing_after_the_funded_pickaxe(self):
         goal = GOAL_MAP["tactical_fishing"]
@@ -180,12 +179,11 @@ class PostIronFastTrackTests(unittest.TestCase):
                 _, state = self.world({"iron_ingot": 3, "stick": 2, item: 1}, fish_nearby=True).session()
                 craft = self.assert_next_skill(planner, state, "craft_iron_gear")
                 self.assertEqual(craft.args["item"], "iron_pickaxe")
-                for tools in ({}, {"iron_pickaxe": 1}):
-                    _, state = self.world({item: 1, **tools}, fish_nearby=True).session()
-                    self.assert_next_skill(planner, state, "catch_aquatic_mob")
-                    self.assertAlmostEqual(survival_readiness_multiplier(goal, goal, state, ()), 2.5)
-                    step, = rank_actionable_goals(state, (goal,))
-                    self.assertEqual(step.path_cost, 50.0)
+                _, state = self.world({item: 1, "iron_pickaxe": 1}, fish_nearby=True).session()
+                self.assert_next_skill(planner, state, "catch_aquatic_mob")
+                self.assertAlmostEqual(survival_readiness_multiplier(goal, goal, state, ()), 2.5)
+                step, = rank_actionable_goals(state, (goal,))
+                self.assertEqual(step.path_cost, 50.0)
         _, state = self.world({"iron_ingot": 3, "stick": 2}).session()
         self.assertAlmostEqual(survival_readiness_multiplier(goal, goal, state, ()), 1.0)
 

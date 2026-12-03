@@ -69,6 +69,7 @@ class ObjectiveTierGateTests(unittest.TestCase):
             "ride_a_boat_with_a_goat", "avoid_vibration", "follow_ender_eye", "throw_trident",
             "obtain_sniffer_egg", "brush_armadillo", "tactical_fishing", "prep_ominous_bottle",
         }
+        self.state.set_status({**self.state.st, "nearest_hostile": None})
         memo = memo_for(self.state)
         for kind, pos in (("deep_dark", [6, 37, 0]), ("jagged_peaks", [6, 64, 0]),
                           ("stronghold", [7, 36, 0]), ("warm_ocean_ruins", [8, 60, 0]),

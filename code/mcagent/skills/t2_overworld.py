@@ -22,16 +22,17 @@ from .furnace_lease import ensure_plank_fuel, lease_book_for
 from .interaction import _clear_posture, use_item_on
 from .items import AIR, STONE_OR_BETTER_PICKS, SkillTerrain, bare, best_pickaxe, standing_cells
 from .landmark_nav import goto_known_landmark_or_biome
-from .mine_return import ensure_crafting_table_ready
+from .mine_return import _local_crafting_table, ensure_crafting_table_ready, is_in_known_mine
 from .nav import overlaps_player_aabb
+from .night_shelter import is_night_pickaxe_window, safe_for_night_work
 from .observations import completed_advancements, observation_state, observe_block, refresh_inventory
-from .pick_budget import IRON_PICK_INGOTS, iron_pick_status
+from .pick_budget import IRON_PICK_INGOTS, iron_pick_count, iron_pick_status, iron_pick_stock_covered
 from .reach_check import move_or_fallback
 from .recipes import RECIPES, craft_recipe
 from .registry import register
 from .sightline import (
     API_DIG_EYE_REACH, DIG_EYE_REACH, ENTITY_EYE_REACH, STATION_EYE_REACH,
-    block_center, can_reach_block, eye_to_block_dist, eye_to_point_dist,
+    block_center, can_reach_block, eye_pos, eye_to_block_dist, eye_to_point_dist, feet_pos, ray_clear_to_point,
 )
 from .voxel_cache import voxel_cache_for
 from .windows import window_amount, window_section, window_view
@@ -60,6 +61,8 @@ _WAXED_COPPER = tuple(f"waxed_{c}" for c in _UNWAXED_COPPER)
 _COPPER_ORES = ("copper_ore", "deepslate_copper_ore")
 _FISH_SPECIES = ("cod", "salmon", "pufferfish", "tropical_fish")
 _FISH_BUCKETS = tuple(f"{s}_bucket" for s in _FISH_SPECIES)
+TACTICAL_FISHING_RADIUS = 20
+_BUCKET_INGOTS = dict(RECIPES["bucket"].ingredients)["iron_ingot"]
 _SCULK_BLOCKS = ("sculk_sensor", "sculk_shrieker", "calibrated_sculk_sensor")
 _WATER_PASSABLE = AIR | {"water", "flowing_water"}
 _BURNABLE_PLANK_ITEMS = tuple(f"{w}_planks" for w in _OVERWORLD_WOODS) + ("bamboo_planks",)
@@ -278,7 +281,8 @@ def _approach(ex, state, target_pos, *, reach: float = STATION_EYE_REACH, max_di
 
 
 def _scan_req(ex, state, types, radius: int, msg: str, pred: str, *, entity: bool = False,
-              reach: float = ENTITY_EYE_REACH, filt=None, wake_on="chunk_moved", buried_kind: str | None = None):
+              reach: float = ENTITY_EYE_REACH, filt=None, wake_on="chunk_moved", buried_kind: str | None = None,
+              entity_passable=None):
     scan = scan_entities(ex, state, types, radius=radius) if entity else scan_blocks(ex, state, types, radius=radius, limit=12)
     if scan.get("ready") is False:
         raise Replan("世界加载尚未就绪")
@@ -291,12 +295,20 @@ def _scan_req(ex, state, types, radius: int, msg: str, pred: str, *, entity: boo
             raise EnvBlocked(msg, missing_predicate=pred, searched_volume=f"半径 {radius} 格", wake_on=wake_on)
         return sorted(hits, key=lambda b: eye_to_block_dist(st, b["pos"]))
     targets = sorted((e for e in hits if filt is None or filt(e)), key=lambda e: eye_to_point_dist(st, e["pos"]))
-    if targets and eye_to_point_dist(st, targets[0]["pos"]) <= reach:
+
+    def usable(stance, ent):
+        return entity_passable is None or (
+            math.dist(st["pos"], ent["pos"]) <= radius
+            and math.dist(st["pos"], feet_pos(stance)) <= radius
+            and ray_clear_to_point(ex, eye_pos(stance), ent["pos"], passable=entity_passable)
+        )
+
+    if targets and eye_to_point_dist(st, targets[0]["pos"]) <= reach and usable(st, targets[0]):
         return targets[0]
     terrain = _entity_stances(ex, st, targets, reach)
     for ent in targets:
         need, dest = _reach_dest(ex, st, ent["pos"], reach, terrain=terrain)
-        if not need or dest is not None:
+        if (stance := dest if need else st) is not None and usable(stance, ent):
             return ent
     raise EnvBlocked(msg, missing_predicate=pred, searched_volume=f"半径 {radius} 格实体", wake_on=wake_on)
 
@@ -448,6 +460,62 @@ def _fill_water_bucket(ex, state, radius: int, *, wake_on="chunk_moved"):
 
 def fish_observation_types():
     return _FISH_SPECIES
+
+
+def live_fish(entity):
+    hp = entity.get("health")
+    return bare(entity.get("name")) in _FISH_SPECIES and (
+        hp is None or (type(hp) in (int, float) and math.isfinite(hp) and hp > 0)
+    )
+
+
+def fishing_stance_safe(state, st):
+    if (bare(st.get("dimension") or "overworld") != "overworld"
+            or st.get("ready") is not True or st.get("alive") is False
+            or st.get("is_day") is not True or is_night_pickaxe_window(st)
+            or st.get("on_ground") is not True or type(st.get("health")) not in (int, float)
+            or not safe_for_night_work(state, st, clear_dist=12, min_hp=12)
+            or state.is_in_sealed_shelter()):
+        return False
+    try:
+        origin = feet_pos(st)
+    except Replan:
+        return False
+    return not is_in_known_mine(state, origin)
+
+
+def _can_spend_bucket_iron(state):
+    from ..loop.reserve import reservation_book_for
+
+    if state.inventory_dirty or not iron_pick_count(state):
+        return False
+    # C-611 removed the global spare-pick floor after the first pick. Fishing still keeps it.
+    reserve = 0 if iron_pick_stock_covered(state) else IRON_PICK_INGOTS
+    book = reservation_book_for(state)
+    if book is None:
+        return state.count("iron_ingot") - reserve >= _BUCKET_INGOTS
+    reserved_for_pick = sum(entry.count for entry in book.entries
+                            if entry.for_pick and entry.item == "iron_ingot" and entry.mode != "in_transit")
+    return book.available(state, "iron_ingot") - max(0, reserve - reserved_for_pick) >= _BUCKET_INGOTS
+
+
+def fishing_bucket_ready(state, st, memo):
+    """Planning evidence only; run verifies the actual table and remaining iron."""
+    if state.inventory_dirty:
+        return False
+    if state.count("bucket") or state.count("water_bucket"):
+        return True
+    if not _can_spend_bucket_iron(state):
+        return False
+    if state.count("crafting_table"):
+        return True
+    dim = state.world_scope()[0]
+    try:
+        return any(eye_to_block_dist(st, pos) <= STATION_EYE_REACH
+                   and not memo.is_blocked(pos, dimension=dim, category="station")
+                   for pos in memo.stations("crafting_table", dimension=dim))
+    except Replan:
+        return False
 
 
 def bucket_fish_seen(terrain, status, rows, radius):
@@ -1064,18 +1132,45 @@ class CatchAquaticMob(_OverworldSkill):
 
     @classmethod
     def blocked(cls, state) -> str:
-        return "" if (state.count("water_bucket") >= 1 or state.count("bucket") >= 1) else "背包缺少水桶或空桶"
+        return "" if fishing_bucket_ready(state, state.st, memo_for(state)) else "缺水桶或空桶，也没有富余铁锭和近场工作台造桶"
+
+    def can_start(self, state) -> bool:
+        if not state.inventory_dirty and (state.count("water_bucket") or state.count("bucket")):
+            return True
+        return self.args["target"] == "fish" and fishing_stance_safe(state, state.st) and not self.blocked(state)
+
+    def _craft_fishing_bucket(self, ex, state):
+        def check():
+            if not fishing_stance_safe(state, state.st) or not _can_spend_bucket_iron(state):
+                raise Replan("就地造桶条件已变化：站位不安全或富余铁锭不足")
+
+        check()
+        table, reason = yield from _local_crafting_table(
+            ex, state, can_supply=bool(state.count("crafting_table")), allow_walk=False,
+        )
+        if table is None:
+            raise _blocked(reason, "station_ready:crafting_table", "当前站位交互距离")
+        card_hit("C-780", "鲜见可达鱼且保留备镐铁料，使用就地工作台造桶")
+        yield from craft_recipe(ex, state, "bucket", table_pos=table, check_request=check)
 
     def _delta_done(self, state, before: dict) -> bool:
         buckets = _FISH_BUCKETS if self.args["target"] == "fish" else ("axolotl_bucket",)
         return sum(state.count(b) for b in buckets) > sum(before.get(b, 0) for b in buckets)
 
     def run(self, ex, state):
-        self._begin(ex, state); target, radius = self.args["target"], self.args["radius"]
+        self._begin(ex, state)
+        target, radius = self.args["target"], self.args["radius"]
         species, buckets = (_FISH_SPECIES, _FISH_BUCKETS) if target == "fish" else (("axolotl",), ("axolotl_bucket",))
         if target == "fish":
-            ent = _scan_req(ex, state, species, radius, "未找到可达的 fish", "visible_entity:fish",
-                            entity=True, wake_on="entity_seen")
+            craft_bucket = not (state.count("bucket") or state.count("water_bucket"))
+            if craft_bucket:
+                radius = min(radius, TACTICAL_FISHING_RADIUS)
+            ent = _scan_req(
+                ex, state, species, radius, "未找到可达的 fish", "visible_entity:fish", entity=True,
+                wake_on="entity_seen", filt=live_fish, entity_passable=_WATER_PASSABLE if craft_bucket else None,
+            )
+            if craft_bucket:
+                yield from self._craft_fishing_bucket(ex, state)
         else:
             ent = yield from _scan_req_or_landmark(
                 ex, state, species, radius, "未找到可达的 axolotl", "visible_entity:axolotl",
@@ -1083,9 +1178,13 @@ class CatchAquaticMob(_OverworldSkill):
             )
         if state.count("water_bucket") < 1:
             yield from _fill_water_bucket(ex, state, radius, wake_on="site_seen" if target == "fish" else "chunk_moved")
-            refreshed = scan_entities(ex, state, species, radius=radius)
-            if refreshed.get("ready") is not False:
-                ent = next((e for e in refreshed["entities"] if e["id"] == ent["id"]), ent)
+            if target == "fish":
+                ent = _scan_req(ex, state, species, radius, "未找到可达的 fish", "visible_entity:fish",
+                                entity=True, wake_on="entity_seen", filt=live_fish)
+            else:
+                refreshed = scan_entities(ex, state, species, radius=radius)
+                if refreshed.get("ready") is not False:
+                    ent = next((e for e in refreshed["entities"] if e["id"] == ent["id"]), ent)
         yield from _approach(ex, state, ent["pos"], reach=ENTITY_EYE_REACH, max_distance=radius)
         before_b = sum(state.count(b) for b in buckets)
         yield from _use_check(ex, state, ent["id"], "water_bucket", lambda _: sum(state.count(b) for b in buckets) > before_b, "捕捉水生生物后未确认获得对应生物桶")

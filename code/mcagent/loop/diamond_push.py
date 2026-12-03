@@ -14,8 +14,8 @@ from ..skills.items import bare
 from ..skills.mine_return import is_in_known_mine
 from ..skills.night_shelter import is_night_pickaxe_window
 from ..skills.pick_budget import (
-    IRON_ARMOR_ORDER, IRON_PICK_INGOTS, deep_descent_pick_deficit, iron_pick_reserve, iron_pick_status,
-    total_iron_pick_durability,
+    IRON_ARMOR_ORDER, IRON_PICK_INGOTS, deep_descent_pick_deficit, iron_pick_count, iron_pick_reserve,
+    iron_pick_status, total_iron_pick_durability,
 )
 from ..skills.recipes import RECIPES
 from ..skills.sightline import block_center, feet_pos
@@ -23,16 +23,18 @@ from ..skills.surface_return import is_underground
 from ..skills.survival_farm import _FEEDS
 from ..skills.survival_fish import FISH_WATER_RADIUS, cached_cast_water_seen
 from ..skills.survival_food import cooked_food_count, inventory_food_restore
-from ..skills.t2_overworld import SummonIronGolem
+from ..skills.t2_overworld import (
+    TACTICAL_FISHING_RADIUS, SummonIronGolem, fishing_bucket_ready, fishing_stance_safe, live_fish,
+)
 from .subgoals import tool_ready
 
 DIAMOND_DEFERRED_GOALS = frozenset({
-    "wax_on", "breed_an_animal", "tame_an_animal", "plant_seed", "tactical_fishing",
+    "wax_on", "breed_an_animal", "tame_an_animal", "plant_seed",
     "heart_transplanter", "safely_harvest_honey", "crafters_crafting_crafters",
     "brush_armadillo", "tadpole_in_a_bucket", "leash_all_frog_variants", "axolotl_in_a_bucket",
     "ride_a_boat_with_a_goat", "spyglass_at_parrot",
 })
-SMALL_GOALS = DIAMOND_DEFERRED_GOALS | {"lava_bucket", "sleep_in_bed"}
+SMALL_GOALS = DIAMOND_DEFERRED_GOALS | {"lava_bucket", "sleep_in_bed", "tactical_fishing"}
 FULL_DIAMOND_ARMOR = "full_diamond_armor"
 DIAMOND_GEAR_PHASES = ("shiny_gear", "prep_diamond_pickaxe", FULL_DIAMOND_ARMOR)
 DIAMOND_READINESS_GOALS = frozenset(("mine_diamond", *DIAMOND_GEAR_PHASES))
@@ -54,7 +56,9 @@ _DIAMOND_PRIORITY = {
         start=len(_CORE_PRIORITY) + 1,
     )
 }
-IMMEDIATE_OPPORTUNITY_GOALS = frozenset({"deflect_arrow", "lava_bucket"})  # Sleep has its own timed opportunity.
+FISHING_OPPORTUNITY_PRIORITY = max(_DIAMOND_PRIORITY.values()) + 1
+# Sleep has its own timed opportunity.
+IMMEDIATE_OPPORTUNITY_GOALS = frozenset({"deflect_arrow", "lava_bucket", "tactical_fishing"})
 HIVE_GOALS = frozenset({"wax_on", "safely_harvest_honey"})
 _ANIMAL_TARGETS = {
     "brush_armadillo": ("armadillo",),
@@ -125,6 +129,24 @@ def _near_unblocked(memo, dim, origin, pos, radius, *, height=None, block=False)
 
 def _surface_blocked(state, dim, origin):
     return state.is_in_sealed_shelter() or (dim == "overworld" and is_in_known_mine(state, origin))
+
+
+def tactical_fishing_opportunity_reason(state, st, memo, *, radius=TACTICAL_FISHING_RADIUS):
+    try:
+        origin = feet_pos(st)
+    except Replan:
+        return "缺少当前位置，无法确认附近有可捞的鱼"
+    rows = memo.recent_objective_entities(state.world_scope(), max_age_s=12)
+    radius = min(radius, TACTICAL_FISHING_RADIUS)
+    if not any(live_fish(row) and math.dist(origin, row["pos"]) <= radius for row in rows):
+        return "附近没有观察到可捞的鱼"
+    if not fishing_stance_safe(state, st):
+        return "捞鱼需要主世界白天的安全干岸站位（生命至少 12）"
+    if not iron_pick_count(state):
+        return "捞鱼须先备齐铁级镐"
+    if not fishing_bucket_ready(state, st, memo):
+        return "捞鱼缺桶，且无法保留备镐铁料并就地造桶"
+    return ""
 
 
 def hive_opportunity_reason(goal, state, status, memo):

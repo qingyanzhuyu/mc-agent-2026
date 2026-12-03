@@ -262,6 +262,9 @@ def _defer_until_core_stage(candidate, state, status, memo, priority, core_prior
 
     if candidate.sleep_now or priority == core_priority:
         return None
+    if candidate.goal_id == "tactical_fishing" and candidate.prereqs_met and candidate.progression_priority:
+        card_hit("C-780", "钻石或铁后主线可推进时，仍保留已就绪的近岸捞鱼")
+        return None
     if diamond_active:
         return "diamond_stage_blocked_or_done", "有可推进的钻石阶段，暂缓其他目标"
     if priority:
@@ -411,7 +414,10 @@ def collect_objective_candidates(
 ) -> tuple[list[ObjectiveCandidate], list[SuspendedGoalInfo]]:
     """收集可展开的目标，按当前可行动的核心阶段挂起支线。"""
     from ..loop.context import is_daytime
-    from ..loop.diamond_push import diamond_goal_priority, diamond_push_ready, post_iron_core_active, post_iron_core_priority
+    from ..loop.diamond_push import (
+        FISHING_OPPORTUNITY_PRIORITY, diamond_goal_priority, diamond_push_ready, post_iron_core_active,
+        post_iron_core_priority,
+    )
     from ..loop.goal_environment import goal_env_rank, goal_env_scope
     from ..loop.objective_opportunities import immediate_opportunity_ready
     from ..loop.pick_restore import PICK_RESTORE_PRIORITY, iron_pick_restore_needed, iron_pick_restore_spec
@@ -488,21 +494,25 @@ def collect_objective_candidates(
         missing = tuple(node.id for node in chain[:-1])
         prereqs_met = not missing and all(goals_mod.check_item_expr(state, expr) for expr in chain[-1].prereq_items)
         sleep_now = g.id == "sleep_in_bed" and prereqs_met and immediate_opportunity_ready(g.id, state, status, memo)
+        progression_priority = (PICK_RESTORE_PRIORITY if restoring else
+                                diamond_goal_priority(g.id, chain[0].id) if diamond_ready else 0)
+        if g.id == "tactical_fishing" and prereqs_met and immediate_opportunity_ready(g.id, state, status, memo):
+            progression_priority = FISHING_OPPORTUNITY_PRIORITY
         eligible.append(ObjectiveCandidate(
             g.id, g.title, g.score, round(rem_cost, 1), prereqs_met, missing,
             clamp_budget(g.budget_s), marginal_roi=roi, sleep_now=sleep_now,
-            progression_priority=(PICK_RESTORE_PRIORITY if restoring else
-                                  diamond_goal_priority(g.id, chain[0].id) if diamond_ready else 0),
+            progression_priority=progression_priority,
             env_retry=any(goal_env_rank(memo, scope, node.id, state) == GoalEnvRank.RETRY_LAST for node in chain),
         ))
-    diamond_active = diamond_ready and any(c.progression_priority and not c.env_retry for c in eligible)
+    core_candidates = [c for c in eligible if c.goal_id != "tactical_fishing" and not c.env_retry]
+    diamond_active = diamond_ready and any(c.progression_priority for c in core_candidates)
     core_active = focus_ids is None and post_iron_core_active(state, completed_advs)
     if diamond_active or core_active or restore_pick:
         def priority(candidate):
             return candidate.progression_priority or (post_iron_core_priority(candidate.goal_id) if core_active else 0)
 
-        core_priority = max((priority(c) for c in eligible
-                             if c.progression_priority != PICK_RESTORE_PRIORITY and not c.env_retry), default=0)
+        core_priority = max((priority(c) for c in core_candidates
+                             if c.progression_priority != PICK_RESTORE_PRIORITY), default=0)
         if core_priority:
             allowed = []
             for c in eligible:

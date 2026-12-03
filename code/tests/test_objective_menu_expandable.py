@@ -280,7 +280,7 @@ class ExpandableObjectiveMenuTests(unittest.TestCase):
         self.assertEqual(planner.choose(self.state).skill.name, _Ready.name)
 
     def test_tactical_expansion_resumes_when_local_opportunity_appears(self):
-        self.inventory(bucket=1, wheat_seeds=2, white_bed=1)
+        self.inventory(iron_pickaxe=1, bucket=1, wheat_seeds=2, white_bed=1)
         self.state.set_status({**self.status, "is_day": True, "time_of_day": 5000})
         ledger = tuple(GOAL_MAP[gid] for gid in ("tactical_fishing", "breed_an_animal", "sleep_in_bed"))
         planner = RulePlanner(ledger=ledger)
@@ -292,9 +292,10 @@ class ExpandableObjectiveMenuTests(unittest.TestCase):
             dict(id=2, name="chicken", type="animal", pos=[2, 64, 0], health=4),
             dict(id=3, name="chicken", type="animal", pos=[3, 64, 0], health=4),
         ])
-        self.state.set_status(self.status)
         for goal in ledger:
             with self.subTest(gid=goal.id):
+                if goal.id == "sleep_in_bed":
+                    self.state.set_status(self.status)
                 skill, reason = planner.for_objective(goal.id).expand_objective_skill(self.state)
                 self.assertIsNotNone(skill, reason)
                 self.assertEqual(skill.name, goal.skill)
@@ -715,7 +716,7 @@ class ExpandableObjectiveMenuTests(unittest.TestCase):
         planner = CampaignPlanner(ledger=ledger, target_goal=target_ids)
         world = _Roadside()
         loop = MainLoop(world, self.state, None, planner, config=LoopConfig(enable_monitor=False), log=lambda *_: None)
-        self.inventory(stone_sword=1, wheat_seeds=2, water_bucket=1, white_bed=1)
+        self.inventory(iron_pickaxe=1, stone_sword=1, wheat_seeds=2, water_bucket=1, white_bed=1)
         hostile = dict(id=4, name="zombie", type="hostile", pos=[5.5, 64, 0.5], health=20)
         self.state.set_status({**self.status, "nearest_hostile": {**hostile, "dist": 5}})
         world.entities = [
@@ -725,17 +726,20 @@ class ExpandableObjectiveMenuTests(unittest.TestCase):
         ]
         loop._maybe_roadside_scan(force=True)
         self.assertEqual({row.goal_id for row in planner.build_context(self.state).eligible_goals},
-                         set(target_ids) - {"sleep_in_bed"})
+                         {"breed_an_animal", "kill_a_mob"})
         self.assertEqual(world.calls, 1)
 
         world.entities[1]["baby"] = True
         world.entities.append(dict(id=5, name="zombie", type="hostile", pos=[6.5, 64, 0.5], health=20))
         loop._maybe_roadside_scan(force=True)
         ctx = planner.build_context(self.state)
-        self.assertEqual({row.goal_id for row in ctx.eligible_goals}, {"tactical_fishing"})
+        self.assertEqual(ctx.eligible_goals, ())
         self.assertEqual(world.calls, 2)
         self.state.set_status(self.status)  # No nearby threat, so sleeping is now allowed.
         self.assertIn("sleep_in_bed", {row.goal_id for row in planner.build_context(self.state).eligible_goals})
+        self.state.set_status({**self.status, "is_day": True, "time_of_day": 5000})
+        self.assertEqual({row.goal_id for row in planner.build_context(self.state).eligible_goals}, {"tactical_fishing"})
+        self.assertEqual(world.calls, 2)
 
         for dim in ("the_nether", "overworld"):
             self.state.set_status({**self.status, "dimension": dim, "is_day": True, "time_of_day": 5000})

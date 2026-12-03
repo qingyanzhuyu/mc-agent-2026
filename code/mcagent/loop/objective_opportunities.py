@@ -20,10 +20,11 @@ from ..skills.survival_camp import SleepInBed, _held_bed, _sleep_window, _wool_b
 from ..skills.survival_farm import (
     BreedAnimal, _ANIMAL_RADIUS, _FEEDS, _baby, breeding_flock_anchor, can_feed_species,
 )
-from ..skills.t2_overworld import CatchAquaticMob, _FISH_SPECIES
+from ..skills.t2_overworld import TACTICAL_FISHING_RADIUS, CatchAquaticMob, _FISH_SPECIES
 from ..skills.t4_quick_exploits import CrafterChain
 from .diamond_push import (
     HIVE_GOALS, IMMEDIATE_OPPORTUNITY_GOALS, hive_opportunity_reason, side_target_confirmed_reachable,
+    tactical_fishing_opportunity_reason,
 )
 from .goal_environment import record_goal_env_failure
 
@@ -103,6 +104,8 @@ def immediate_opportunity_ready(goal_id: str, state: State, status: Mapping[str,
         )
     if goal_id not in IMMEDIATE_OPPORTUNITY_GOALS:
         return False
+    if goal_id == "tactical_fishing":
+        return not tactical_fishing_opportunity_reason(state, status, memo)
     if goal_id == "deflect_arrow":
         return bool(state.count("shield") and nearby_hostile_observed(
             state, status, memo, names=_ARROW_OPPORTUNITY_MOBS, radius=_DEFLECT_RADIUS,
@@ -227,10 +230,14 @@ def local_opportunity_reason(
             card_hit("C-524", f"驯服机会不足，跳过目标链：{reason}")
         return reason
 
+    if goal.id == "tactical_fishing" and goal.skill == CatchAquaticMob.name:
+        return tactical_fishing_opportunity_reason(
+            state, status, memo, radius=goal.args_dict.get("radius", TACTICAL_FISHING_RADIUS),
+        )
+
     breed = goal.id == "breed_an_animal" and goal.skill == BreedAnimal.name
-    fish = goal.id == "tactical_fishing" and goal.skill == CatchAquaticMob.name
     hunt = goal.id == "kill_a_mob" and goal.skill == HuntMob.name
-    if not (breed or fish or hunt):
+    if not (breed or hunt):
         return ""
 
     origin = None
@@ -264,11 +271,6 @@ def local_opportunity_reason(
             card_hit("C-698", "繁殖目标接受带饲料可前往的羊群地标")
             return ""
         return "附近的成对动物缺少对应饲料" if unfed_species else "附近没观察到成对动物"
-    if fish:
-        radius = goal.args_dict.get("radius", CatchAquaticMob.params["radius"].default)
-        if any(bare(row.get("name")) in _FISH_SPECIES and math.dist(origin, row["pos"]) <= radius for row in rows):
-            return ""
-        return "附近没有观察到可捞的鱼"
 
     nearest = status.get("nearest_hostile") or {}
     dist = nearest.get("dist")

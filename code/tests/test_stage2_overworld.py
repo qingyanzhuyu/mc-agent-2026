@@ -135,6 +135,9 @@ class OverworldTestWorld(GridWorld):
         if item == "iron_block":
             _take_any(("iron_ingot",), 9 * count)
             self.items["iron_block"] = self.items.get("iron_block", 0) + count
+        elif item == "bucket":
+            _take_any(("iron_ingot",), 3 * count)
+            self.items["bucket"] = self.items.get("bucket", 0) + count
         elif item == "shears":
             _take_any(("iron_ingot",), 2 * count)
             self.items["shears"] = self.items.get("shears", 0) + count
@@ -545,6 +548,41 @@ class AquaticAndTameTests(unittest.TestCase):
         ex2, state2 = empty.session()
         with self.assertRaises(EnvBlocked):
             drive(CatchAquaticMob(target="fish"), ex2, state2)
+
+    def test_fishing_crafts_bucket_only_after_live_shore_target_is_confirmed(self):
+        cod = {"id": 11, "name": "cod", "type": "animal", "pos": [2.5, 64.0, 0.5], "health": 3}
+        for situation in ("placed table", "portable table", "fish gone", "fish behind wall", "stale iron"):
+            with self.subTest(situation=situation):
+                blocks = {**_flat_floor(), (2, 64, 0): "water"}
+                items = {"iron_ingot": 6, "iron_pickaxe": 1}
+                if situation == "portable table":
+                    items["crafting_table"] = 1
+                else:
+                    blocks[(0, 64, 2)] = "crafting_table"
+                if situation == "fish behind wall":
+                    blocks.update({(1, 64, 0): "stone", (1, 65, 0): "stone"})
+                world = OverworldTestWorld(blocks=blocks, items=items, entities=[] if situation == "fish gone" else [cod])
+                world.st["is_day"] = True
+                ex, state = world.session()
+                memo = memo_for(state)
+                memo.ingest_find_blocks(world.find_blocks(types=["crafting_table"]))
+                memo.record_objective_entities(state.world_scope(), [cod])
+                skill = CatchAquaticMob(target="fish")
+                self.assertTrue(skill.can_start(state))
+                self.assertFalse(CatchAquaticMob(target="axolotl").can_start(state))
+                if situation == "stale iron":
+                    world.items["iron_ingot"] = 5
+                if situation in ("fish gone", "fish behind wall", "stale iron"):
+                    with self.assertRaises(Replan):
+                        drive(skill, ex, state)
+                    self.assertEqual(ex.acts, [])
+                    continue
+                drive(skill, ex, state)
+                self.assertEqual(ex.acts, (["place"] if situation == "portable table" else []) +
+                                 ["craft", "interact", "interact"])
+                self.assertEqual(state.count("iron_ingot"), 3)
+                self.assertEqual(state.count("cod_bucket"), 1)
+                self.assertEqual(skill.verify_done(state, {"cod_bucket": 0}), "")
 
     def test_tame_wolf_and_cat_and_env_blocked(self):
         wolf_w = OverworldTestWorld(

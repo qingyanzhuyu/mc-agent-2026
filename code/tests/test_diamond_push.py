@@ -35,6 +35,12 @@ def see_lava(state, level=0, dimension="overworld"):
     ]}, dimension=dimension)
 
 
+def see_fish(state, *, distance=12, health=3):
+    memo_for(state).record_objective_entities(state.world_scope(), [
+        {"id": 7, "name": "cod", "pos": [0.5 + distance, 64, 0.5], "health": health},
+    ])
+
+
 class DiamondPushTests(unittest.TestCase):
     def setUp(self):
         self.enterContext(patch.dict(base._COOLDOWN, clear=True))
@@ -224,6 +230,59 @@ class DiamondPushTests(unittest.TestCase):
                 planner.rules.completed_advancements.update({SMELTED, IRON_TOOLS})
                 decision = planner.select(state, [])
                 self.assertEqual((decision.skill.name, decision.skill.args), ("craft_iron_gear", {"item": "bucket"}))
+
+    def test_ready_shore_fishing_passes_strategy_and_dispatch_during_diamond_push(self):
+        ledger = tuple(GOAL_MAP[gid] for gid in ("smelt_iron", "mine_diamond", "lava_bucket", "tactical_fishing"))
+        completed = {SMELTED, IRON_TOOLS}
+        for picks, gear in (
+            ((("iron_pickaxe", 250),), {"bucket": 1}),
+            ((("iron_pickaxe", 250),), {"iron_ingot": 6, "crafting_table": 1}),
+            ((("iron_pickaxe", 250), ("iron_pickaxe", 120)), {"iron_ingot": 3, "crafting_table": 1}),
+        ):
+            state = state_with(*picks, **gear)
+            see_fish(state)
+            see_lava(state)
+            eligible, _ = collect_objective_candidates(state, ledger=ledger, completed_advs=completed)
+            self.assertEqual({c.goal_id: c.prereqs_met for c in eligible}, {
+                "tactical_fishing": True, "mine_diamond": True,
+            })
+            for strategy in ("legacy", "rule"):
+                with self.subTest(gear=gear, strategy=strategy):
+                    planner = CampaignPlanner(strategy=strategy, ledger=ledger)
+                    planner.rules.completed_advancements.update(completed)
+                    self.assertEqual(planner.rule_objective(state).goal_id, "tactical_fishing")
+                    skill, reason = planner.rules.for_objective("tactical_fishing").expand_objective_skill(state)
+                    self.assertIsNotNone(skill, reason)
+                    self.assertEqual((skill.name, skill.args), ("catch_aquatic_mob", {"target": "fish", "radius": 20}))
+                    if "bucket" in gear or len(picks) == 2:
+                        self.assertEqual(planner.select(state, []).skill.name, "catch_aquatic_mob")
+
+    def test_shore_fishing_waits_for_live_nearby_fish_safe_stance_and_pick_budget(self):
+        ledger = tuple(GOAL_MAP[gid] for gid in ("smelt_iron", "mine_diamond", "tactical_fishing"))
+        for label, state, fish in (
+            ("not seen", state_with(("iron_pickaxe", 250), bucket=1), None),
+            ("too far", state_with(("iron_pickaxe", 250), bucket=1), {"distance": 20.01}),
+            ("dead", state_with(("iron_pickaxe", 250), bucket=1), {"health": 0}),
+            ("no pick", state_with(("stone_pickaxe", 100), iron_ingot=9, crafting_table=1), {}),
+            ("spare reserved", state_with(("iron_pickaxe", 250), iron_ingot=5, crafting_table=1), {}),
+            ("no table", state_with(("iron_pickaxe", 250), iron_ingot=6), {}),
+            ("night", state_with(("iron_pickaxe", 250), day=False, bucket=1), {}),
+            ("wounded", state_with(("iron_pickaxe", 250), hp=11.9, bucket=1), {}),
+            ("wet", state_with(("iron_pickaxe", 250), bucket=1), {}),
+            ("mine", state_with(("iron_pickaxe", 250), bucket=1), {}),
+        ):
+            with self.subTest(label=label):
+                if label == "wet":
+                    state.set_status({**state.st, "in_water": True})
+                elif label == "mine":
+                    memo_for(state).set_mine_shaft((0, 80, 0), lowest_y=64, lowest_pos=(0, 64, 0))
+                if fish is not None:
+                    see_fish(state, **fish)
+                completed = {SMELTED, IRON_TOOLS}
+                menu, _ = collect_objective_candidates(state, ledger=ledger, completed_advs=completed)
+                self.assertNotIn("tactical_fishing", {candidate.goal_id for candidate in menu})
+                ranked = rank_actionable_goals(state, ledger, completed_advs=completed)
+                self.assertNotIn("tactical_fishing", {step.root_goal.id for step in ranked})
 
     def test_first_diamond_gate_keeps_pick_restoration_separate(self):
         state = state_with(("stone_pickaxe", 120), raw_iron=6, furnace=1, coal=2, stick=4)
