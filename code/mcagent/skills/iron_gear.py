@@ -16,7 +16,7 @@ from .base import Param, Skill, rec
 from .camp_plan import armor_equip_slot_for, empty_slot_count, is_near_camp
 from .declutter import select_junk
 from .field import _slot_item
-from .items import AIR, PLACEABLE_BLOCKS, bare, best_pickaxe
+from .items import AIR, PLACEABLE_BLOCKS, bare
 from .mine_return import ensure_crafting_table_ready, is_in_known_mine
 from .mining_terrain import mining_name
 from .night_shelter import (
@@ -451,7 +451,10 @@ def copper_gear_candidates(
     if state.inventory_dirty or not copper_work_safe(state, st):
         return
     for item in _COPPER_AUTO_GEAR:
-        if item == "copper_pickaxe" and state.count(item) and best_pickaxe(state) != item:
+        if armor_equip_slot_for(item) is None and state.count(item):
+            # /dig selects tools from the bag (API v1.3.27 §4.2); skip equip-only work.
+            if _copper_recipe_ready(item, state, st):
+                card_hit("C-504", f"跳过 {item} 的自动主手换装")
             continue
         if _copper_recipe_ready(item, state, st):
             yield CraftCopperGear.name, {"item": item}

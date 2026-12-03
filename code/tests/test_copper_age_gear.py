@@ -597,6 +597,37 @@ class CopperAgeGearTests(unittest.TestCase):
         self.assertEqual(list(copper_gear_candidates(state, state.snapshot())), [])
         self.assertIsNone(self.decide(state))
 
+    def test_auto_leaves_the_main_hand_alone_with_a_carried_copper_pick(self):
+        for held in (None, "dirt", "stone_sword"):
+            with self.subTest(held=held):
+                world = GearWorld({"copper_pickaxe": 1, "dirt": 1, "stone_sword": 1})
+                world.held = {"name": held, "count": 1} if held else None
+                _, state = world.session()
+                self.assertEqual(list(copper_gear_candidates(state, state.snapshot())), [])
+                self.assertNotIsInstance(RulePlanner().choose(state).skill, CraftCopperGear)
+
+    def test_auto_equips_carried_copper_armor_without_switching_held_tool(self):
+        world = GearWorld({"copper_pickaxe": 1, "copper_chestplate": 1, "stone_sword": 1})
+        world.held = {"name": "stone_sword", "count": 1}
+        ex, state = world.session()
+        skill = RulePlanner().choose(state).skill
+        self.assertIsInstance(skill, CraftCopperGear)
+        self.assertEqual(skill.args["item"], "copper_chestplate")
+        drive(skill, ex, state)
+        self.assertEqual(ex.acts, ["equip"])
+        self.assertEqual(world.armor["chest"]["name"], "copper_chestplate")
+        self.assertEqual(world.held["name"], "stone_sword")
+
+    def test_explicit_carried_copper_pick_can_still_equip_without_crafting(self):
+        world = GearWorld({"copper_pickaxe": 1, "stone_sword": 1}, field=True)
+        world.held = {"name": "stone_sword", "count": 1}
+        ex, state = world.session()
+        skill = CraftCopperGear(item="copper_pickaxe")
+        self.assertTrue(skill.can_start(state))
+        drive(skill, ex, state)
+        self.assertEqual(ex.acts, ["equip"])
+        self.assertEqual(world.held["name"], "copper_pickaxe")
+
     def test_automatic_gear_is_pre_iron_and_cannot_interrupt_a_target(self):
         _, state = GearWorld({"copper_ingot": 20, "stick": 2}).session()
         self.assertEqual(self.decide(state).skill.args["item"], "copper_pickaxe")
