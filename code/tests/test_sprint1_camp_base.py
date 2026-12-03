@@ -30,6 +30,7 @@ from mcagent.skills.items import bare
 from mcagent.skills.observations import observe_block
 from mcagent.skills.testing import GridWorld, drive
 from mcagent.skills.voxel_cache import reset_all_voxel_caches
+from mcagent.skills.windows import put_window_item
 from mcagent.skills.world_memo import (
     WorldResourceMemo,
     format_memo_summary,
@@ -1207,6 +1208,83 @@ class ManageCampChestSkillTests(unittest.TestCase):
         self.assertEqual(world.containers, {vault: {"iron_ingot": 3}, spare: {"iron_ingot": 3}})
         self.assertEqual(memo.get_camp()["stored_items"], {"iron_ingot": 6})
         self.assertEqual(skill.verify_done(state, before_counts={"iron_ingot": 10}), "")
+
+    def test_deposit_counts_verified_partial_success_and_avoids_full_chest(self):
+        bulk, spare = (1, 64, 0), (-1, 64, 0)
+        world = CampGridWorld(
+            blocks={**self._flat_floor(), bulk: "chest"},
+            items={"cobblestone": 673, "dirt": 64}, containers={bulk: {"cobblestone": 1228}},
+        )
+        ex, state = world.session()
+        memo = memo_for(state)
+        memo.set_camp(bulk, chests={"bulk": bulk})
+        window_act = world.window_act
+
+        def put(target, ops, **kwargs):
+            if target["pos"] == list(bulk) and ops[0]["item"] == "cobblestone":
+                # The observed slots suggest room for 500; the server fits only 242.
+                window_act(target, [{**ops[0], "count": 242}], **kwargs)
+                return {"done": [{"op": "put", "put": "cobblestone", "count": 242, "to": "container"}]}
+            return window_act(target, ops, **kwargs)
+
+        with (
+            patch.object(world, "window_act", side_effect=put) as attempt,
+            patch.object(world, "inventory", side_effect=lambda: {**GridWorld.inventory(world), "empty_slots": 4}),
+        ):
+            skill = ManageCampChest(mode="deposit")
+            drive(skill, ex, state)
+            self.assertEqual(skill._op_result["deposited"], {"cobblestone": 242})
+            self.assertEqual(state.count("cobblestone"), 431)
+            self.assertEqual(memo.get_camp()["stored_items"], {"cobblestone": 1470})
+            attempt.assert_called_once()
+            self.assertEqual(attempt.call_args.args[1][0]["count"], 500)
+
+            # The old box still appears to have room in the view, but must be skipped.
+            world.blocks[spare] = "chest"
+            memo.set_camp(bulk, chests={"vault": spare})
+            world.calls.clear()
+            drive(ManageCampChest(mode="deposit"), ex, state)
+
+        self.assertEqual(world.containers[spare], {"cobblestone": 367, "dirt": 32})
+        self.assertFalse(any(args["target"]["pos"] == list(bulk) for op, args in world.calls if op == "window_view"))
+
+    def test_put_window_item_needs_opt_in_and_both_deltas_for_partial_success(self):
+        chest, item = (1, 64, 0), "cobblestone"
+        target = {"pos": list(chest)}
+        for allow_partial, reported, removed, stored, failed, error in (
+            (True, 242, 242, 242, False, None),
+            (False, 242, 242, 242, False, "背包未确认扣除 500"),
+            (True, 242, 241, 242, False, "背包未确认扣除 242"),
+            (True, 242, 242, 241, False, "窗口 container 未确认"),
+            (True, 0, 0, 0, False, "背包未确认扣除 500"),
+            (True, 242, 242, 242, True, "背包未确认扣除 500"),
+        ):
+            with self.subTest(allow_partial=allow_partial, reported=reported, removed=removed, stored=stored, failed=failed):
+                world = CampGridWorld(blocks={chest: "chest"}, items={item: 500})
+                ex, state = world.session()
+
+                def put(*args, **kwargs):
+                    world.items[item] -= removed
+                    world.containers[chest][item] = stored
+                    receipt = {"done": [{"op": "put", "put": item, "count": reported, "to": "container"}]}
+                    if failed:
+                        receipt["failed_op"] = 0
+                    return receipt
+
+                result = {}
+
+                def flow():
+                    result.update((yield from put_window_item(
+                        ex, state, target, item, 500, "container", allow_partial=allow_partial,
+                    )))
+
+                with patch.object(world, "window_act", side_effect=put):
+                    if error is None:
+                        drive(flow(), ex)
+                        self.assertEqual(result["count"], 242)
+                    else:
+                        with self.assertRaisesRegex(Replan, error):
+                            drive(flow(), ex)
 
     def test_full_deposit_cooldown_ignores_bulk_but_wakes_on_valuables_or_new_chest(self):
         for wake in ("valuable", "new_chest", "timeout"):

@@ -548,7 +548,9 @@ def _deposit_rows(
         if put_qty < requested:
             card_hit("C-311", "按箱内实际剩余容量缩减存仓数量")
         try:
-            res = yield from put_window_item(ex, state, target, item, put_qty, to="container", view=view)
+            res = yield from put_window_item(
+                ex, state, target, item, put_qty, to="container", view=view, allow_partial=True,
+            )
         except Replan as exc:
             code, _ = _chest_failure(exc)
             text = str(exc).casefold()
@@ -573,11 +575,17 @@ def _deposit_rows(
                         pending[item] = requested - removed
                 break
             raise
-        view, moved[item] = res["view"], moved.get(item, 0) + put_qty
-        if put_qty == requested:
+        actual = res.get("count", put_qty)
+        view, moved[item] = res["view"], moved.get(item, 0) + actual
+        if actual == requested:
             del pending[item]
         else:
-            pending[item] = requested - put_qty
+            pending[item] = requested - actual
+        if actual < put_qty:
+            capacity.mark_full(cell)
+            card_hit("C-568", "部分存仓已确认，记录该箱已满并停止向该箱投放")
+            yield rec("camp_deposit_full", pos=list(cell), item=item)
+            break
     return view
 
 

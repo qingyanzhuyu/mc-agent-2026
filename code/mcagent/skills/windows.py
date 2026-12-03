@@ -149,21 +149,28 @@ def _positive_count(count: int) -> None:
 def put_window_item(
     ex: Executor, state: State, target: dict, item: str, count: int, to: str, *,
     slot: int | None = None, verify: WindowVerifier | None = None, view: dict | None = None,
+    allow_partial: bool = False,
 ) -> Generator[dict, None, dict]:
+    """Put and verify items; opting into partial transfer adds the confirmed count to the result."""
     _positive_count(count)
     item = bare(item)
     before = view if view is not None else (yield from window_view(ex, target))
     op = {"op": "put", "item": item, "count": count, "to": to}
     if slot is not None:
         op["slot"] = slot
-    receipt = yield from _put(ex, state, target, op)
+    receipt = yield from _put(ex, state, target, op, allow_partial=allow_partial)
+    actual = _put_count(receipt, op) if allow_partial else count
     view = yield from window_view(ex, target)
-    if verify is not None:
-        confirmed = verify(before, view, state)
-    else:
-        confirmed = window_amount(view, to, item, slot=slot) >= window_amount(before, to, item, slot=slot) + count
-    if not confirmed:
+    # A custom verifier can replace the full-put check, but not proof of partial storage.
+    confirmed = (verify is not None and actual == count) or (
+        window_amount(view, to, item, slot=slot) >= window_amount(before, to, item, slot=slot) + actual
+    )
+    if not confirmed or (verify is not None and not verify(before, view, state)):
         raise Replan(f"投放 {item} 后窗口 {to} 未确认，请核对槽位")
+    if actual < count:
+        card_hit("C-568", "按回执数量核实部分投放的背包扣除和窗口增量")
+    if allow_partial:
+        return {"receipt": receipt, "view": view, "count": actual}
     return {"receipt": receipt, "view": view}
 
 
@@ -183,7 +190,25 @@ def select_window_option(
     return {"receipt": receipt, "view": view}
 
 
-def _put(ex: Executor, state: State, target: dict, op: dict) -> Generator[dict, None, dict]:
+def _put_count(receipt: dict, op: dict) -> int:
+    """Only a matching single-op result can lower the expected transfer count (§4.9)."""
+    count = op["count"]
+    # Client unwraps the success envelope; an unsuccessful request raises instead.
+    if (receipt.get("ok") is False or "failed_op" in receipt
+            or receipt.get("interrupted_by") or receipt.get("dimension_changed")):
+        return count
+    done = receipt.get("done")
+    if (isinstance(done, list) and len(done) == 1 and isinstance(step := done[0], dict)
+            and step.get("op") == "put" and step.get("to") == op["to"]
+            and bare(step.get("put") or step.get("item")) == op["item"]
+            and type(reported := step.get("count")) is int and 0 <= reported < count):
+        return reported
+    return count
+
+
+def _put(
+    ex: Executor, state: State, target: dict, op: dict, *, allow_partial: bool = False,
+) -> Generator[dict, None, dict]:
     item, count = op["item"], op["count"]
     state.refresh_inventory(ex.client)
     before = state.count(item)
@@ -191,8 +216,9 @@ def _put(ex: Executor, state: State, target: dict, op: dict) -> Generator[dict, 
         raise Replan(f"窗口投放需 {count} 个 {item}，背包只有 {before} 个")
     receipt = yield from apply_window_ops(ex, state, target, [op])
     state.refresh_inventory(ex.client)
-    if state.count(item) > before - count:
-        raise Replan(f"窗口投放后背包未确认扣除 {count} 个 {item}")
+    actual = _put_count(receipt, op) if allow_partial else count
+    if actual == 0 or before - state.count(item) < actual:
+        raise Replan(f"窗口投放后背包未确认扣除 {actual or count} 个 {item}")
     return receipt
 
 
