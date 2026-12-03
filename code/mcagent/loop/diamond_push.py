@@ -50,7 +50,7 @@ _DIAMOND_PRIORITY = {
         start=len(_CORE_PRIORITY) + 1,
     )
 }
-IMMEDIATE_OPPORTUNITY_GOALS = frozenset({"sleep_in_bed", "deflect_arrow", "lava_bucket"})
+IMMEDIATE_OPPORTUNITY_GOALS = frozenset({"deflect_arrow", "lava_bucket"})  # Sleep has its own timed opportunity.
 HIVE_GOALS = frozenset({"wax_on", "safely_harvest_honey"})
 _ANIMAL_TARGETS = {
     "brush_armadillo": ("armadillo",),

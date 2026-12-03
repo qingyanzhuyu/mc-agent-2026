@@ -51,6 +51,7 @@ from ..skills.world_memo import (
     entity_landmark_tags, memo_for, structure_fingerprints_for,
 )
 from .auditor import SoakObserver
+from .bed_dispatch import bed_window_pause
 from .canopy_recovery import CanopyRecovery
 from .diamond_push import has_spare_pick
 from .flee_retry import flee_stall_active, record_flee_result
@@ -2352,8 +2353,13 @@ class MainLoop:
                                 )
                             active_skill = None
                             continue
-                        self.recent_failures.append(f"{active_skill.name}: {e}")
-                        self.log(f"[loop] 技能中断 {active_skill}: {e}")
+                        sleep_pause = (None if needs_session_recovery or code in SESSION_CODES or code == "interrupted"
+                                       else bed_window_pause(failed_name, e, self.state.st))
+                        if sleep_pause is None:
+                            self.recent_failures.append(f"{active_skill.name}: {e}")
+                            self.log(f"[loop] 技能中断 {active_skill}: {e}")
+                        else:
+                            self.log(f"[loop] 等待睡眠窗口 {active_skill}: {sleep_pause}")
                         session_interrupted = needs_session_recovery and not is_real_death and (
                             code == "not_connected"
                             or (recovery_err is not None and recovery_err.code == "not_ready")
@@ -2406,6 +2412,8 @@ class MainLoop:
                         elif escape_before is not None and code not in ("interrupted", "busy"):
                             self._observe_escape_progress(escape_before, monitor)
                         environment = e if isinstance(e, EnvBlocked) and not needs_session_recovery else None
+                        if sleep_pause is not None:
+                            environment = sleep_pause
                         route_deferred = isinstance(e, AllayApproachDeferred)
                         outcome = "env_blocked" if environment is not None else (
                             "session_interrupted" if session_interrupted else "replan"
@@ -2426,7 +2434,7 @@ class MainLoop:
                                 self._path_failures[scope] = streak
                             elif not session_interrupted:
                                 self._path_failures.pop(scope, None)
-                        if route_deferred:
+                        if route_deferred or sleep_pause is not None:
                             self._fast_fail_streak = None
                         else:
                             retry_delay = self._finish_skill_attempt(

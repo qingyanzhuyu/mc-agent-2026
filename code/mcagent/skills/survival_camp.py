@@ -4,6 +4,7 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 import math
+import re
 from time import monotonic
 from weakref import WeakKeyDictionary
 
@@ -20,7 +21,7 @@ from .observations import observe_block
 from .recipes import RECIPES, _ingredient_items, craft_recipe, crafting_table_unavailable
 from .registry import register
 from .sightline import (
-    DIG_EYE_REACH, ENTITY_EYE_REACH, STATION_EYE_REACH, block_center, can_reach_block, eye_pos, eye_to_block_dist,
+    DIG_EYE_REACH, ENTITY_EYE_REACH, STATION_EYE_REACH, block_center, can_reach_block, eye_pos, eye_to_block_dist, feet_pos,
 )
 from .survival import (
     _PLANKS, _SLEEP_PROGRESS, _SUPPORT, _above, _approach, _block, _can_reach, _cell,
@@ -43,8 +44,8 @@ _DYE_SOURCES: dict[str, tuple[tuple[str, int], ...]] = {
     "pink_dye": (("pink_tulip", 1), ("pink_petals", 1), ("peony", 2), ("cactus_flower", 1)), "cyan_dye": (("pitcher_plant", 2),),
     "light_gray_dye": (("azure_bluet", 1), ("oxeye_daisy", 1), ("white_tulip", 1)),
 }
-_BED_RADIUS, _EARLY_NIGHT_START, _NIGHT_END = 12, 12542, 23459
-_CAMP_BED_RADIUS = 48
+_BED_RADIUS, _CAMP_BED_RADIUS = 12, 48
+BED_DUSK_TICK, BED_NIGHT_START, _NIGHT_END = 11500, 12542, 23459
 _BED_CRAFT_HURT_BACKOFF_S = 30.0
 _BED_CRAFT_HURT_UNTIL: WeakKeyDictionary[State, float] = WeakKeyDictionary()
 _VILLAGE_BED_RADIUS = 16
@@ -139,25 +140,41 @@ def _reclaim_bed_if_safe(ex, state, pos, bed: str, after_st):
     return True
 
 
+def bed_day_tick(status):
+    tod = status.get("time_of_day")
+    return tod % 24000 if type(tod) in (int, float) and math.isfinite(tod) else None
+
+
 def _can_sleep_now(status):
     """§4.4 / §8 1.3.4：原版早夜 12542 起（早于 is_day 翻转的 13000）及雷暴均可入睡并返回 slept: true。"""
     if status.get("thundering") is True:
         return True
-    tod = status.get("time_of_day")
-    if isinstance(tod, (int, float)) and not isinstance(tod, bool):
-        if _EARLY_NIGHT_START <= int(tod) % 24000 <= _NIGHT_END:
-            return True
-        return True if status.get("is_day") is False else False
+    if (tick := bed_day_tick(status)) is not None:
+        return BED_NIGHT_START <= tick <= _NIGHT_END
     return (not status["is_day"]) if isinstance(status.get("is_day"), bool) else None
 
 
-def _sleep_window(status):
+_DAYTIME_DENIAL = re.compile(r"白天|\b(?:not night|can only sleep at night)\b", re.IGNORECASE)
+
+
+def daytime_sleep_denial(error):
+    while error is not None:
+        detail = str(error)
+        if _DAYTIME_DENIAL.search(detail):
+            return detail
+        error = error.__cause__
+    return None
+
+
+def _sleep_window(status, *, travelling=False):
     if status.get("ready") is not True or status.get("alive") is not True:
         raise Replan("世界加载尚未就绪或角色未存活（not_ready），请等 ready=true 后再睡")
     if bare(status.get("dimension")) != "overworld":
         raise Replan("只有确认在主世界才能点床睡觉，请先返回主世界")
     can_sleep = _can_sleep_now(status)
-    if can_sleep is False:
+    if can_sleep is False and not travelling:
+        if status.get("is_day") is False:
+            card_hit("C-645", "世界时钟不在入睡窗口，拒绝 is_day 的夜间误判")
         raise EnvBlocked("现在是白天，等到夜晚再尝试睡觉", missing_predicate="sleep_at_night",
                          searched_volume="当前主世界 /status 昼夜快照", wake_on="night")
     if can_sleep is None:
@@ -306,6 +323,43 @@ def _nearby_village_beds(status, memo):
 def nearby_village_bed(state) -> bool:
     """Read-only dispatch hint; sleep rechecks the bed, landing and night safety."""
     return bool(_nearby_village_beds(state.snapshot(), memo_for(state)))
+
+
+def _recorded_bed_target(status, memo):
+    if bare(status.get("dimension")) != "overworld":
+        return None
+    try:
+        origin = feet_pos(status)
+    except Replan:
+        return None
+    dim = "overworld"
+    camp_bed = (memo.get_camp(dimension=dim) or {}).get("bed")
+    borrowed = _village_bed_rows(memo, include_unreachable=True)
+    nearest = None
+    distance = _CAMP_BED_RADIUS
+    positions = memo.stations("bed", dimension=dim)
+    if camp_bed is not None:
+        positions = (*positions, camp_bed)
+    for pos in positions:
+        dist = math.dist(origin, block_center(pos))
+        if (dist <= distance and not memo.is_blocked(pos, dimension=dim, category="station")
+                and not any(math.dist(pos, row.pos) <= 1.5 for row in borrowed)):
+            nearest, distance = pos, dist
+    return (nearest, distance) if nearest is not None else None
+
+
+def dusk_bed_target(state, status, *, memo=None):
+    tick = bed_day_tick(status)
+    if tick is None or not BED_DUSK_TICK <= tick < BED_NIGHT_START or _can_sleep_now(status):
+        return None
+    memo = memo_for(state) if memo is None else memo
+    if (target := _recorded_bed_target(status, memo)) is None or _nearby_village_beds(status, memo):
+        return None
+    pos, distance = target
+    # Straight-line distance is only a lower bound; allow 1 block/s plus 10 s
+    # for routing and approach. The actual click always checks the live clock.
+    if distance > 6 and BED_NIGHT_START - tick <= 20 * (distance + 10):
+        return pos
 
 
 def _craft_planks_from_log(ex, state):
@@ -672,7 +726,10 @@ def _borrow_village_bed(ex, state, status, choices, *, already_achieved):
             receipt = ex.interact(pos=list(pos), stop_on=("hurt", "death"))
         except Replan as exc:
             if failure(exc)[0] == "cannot_sleep":
-                memo.mark_unreachable(pos, category="station", error_code="cannot_sleep")
+                if daytime_sleep_denial(exc) is None:
+                    memo.mark_unreachable(pos, category="station", error_code="cannot_sleep")
+                else:
+                    card_hit("C-645", "村床仅因白天拒睡，保留原床位")
             raise
         yield rec("interact", receipt, item=None, pos=list(pos))
         after = state.refresh_status(ex.client, max_age_s=0)
@@ -712,7 +769,8 @@ class SleepInBed(Skill):
 
     def can_start(self, state):
         st = state.snapshot()
-        return st.get("is_sleeping") is True or _can_sleep_now(st) is True
+        return (st.get("is_sleeping") is True or _can_sleep_now(st) is True
+                or dusk_bed_target(state, st) is not None)
 
     @classmethod
     def material_plan(cls, args: dict, state) -> tuple[tuple[str, int, str], ...]:
@@ -738,22 +796,27 @@ class SleepInBed(Skill):
         status = state.refresh_status(ex.client, max_age_s=0)
         if bare(status.get("dimension")) == "overworld" and status.get("is_sleeping") is True:
             return
-        _sleep_window(status)
+        dusk_bed = dusk_bed_target(state, status)
+        _sleep_window(status, travelling=dusk_bed is not None)
+        if dusk_bed is not None:
+            yield from self._travel_to_bed(ex, state, dusk_bed, status, early=True)
+            status = _fresh_sleep_status(ex, state)
         if choices := _nearby_village_beds(status, memo_for(state)):
             yield from _borrow_village_bed(ex, state, status, choices, already_achieved=already_achieved)
             return
         if already_achieved and not self.args["repeat"]:
             return
         existing = _existing_bed(ex, state)
-        if existing is None and (camp := memo_for(state).get_camp(dimension="overworld")) and camp.get("bed") and status.get("pos"):
-            camp_bed = tuple(camp["bed"])
-            if math.dist(status["pos"], camp_bed) <= _CAMP_BED_RADIUS:
-                if math.dist(status["pos"], camp_bed) > 6:
-                    try:
-                        yield from move_local(ex, state, camp_bed, max_distance=_CAMP_BED_RADIUS, require_move=False)
-                    except Replan:
-                        pass
-                existing = _existing_bed(ex, state)
+        if existing is None:
+            status = _fresh_sleep_status(ex, state)
+            target = _recorded_bed_target(status, memo_for(state))
+            if target is not None and target[1] > 6:
+                try:
+                    yield from self._travel_to_bed(ex, state, target[0], status)
+                except LocalMoveMiss:
+                    pass  # Preserve the portable bed / craft fallback.
+                else:
+                    existing = _existing_bed(ex, state)
         if existing:
             pos, bed = existing
         else:
@@ -826,3 +889,24 @@ class SleepInBed(Skill):
         card_hit("C-023", "已核实甜蜜的梦进度" if verified["advancement_confirmed"] else "已核实入睡")
         yield rec("verify_sleep", verified)
         yield from _reclaim_bed_if_safe(ex, state, pos, bed, evidence["after"]["status"])
+
+    @staticmethod
+    def _travel_to_bed(ex, state, pos, status, *, early=False):
+        bed = _block(ex, pos)
+        max_distance = _CAMP_BED_RADIUS + 2
+        stand = (_stand_for(ex, status, block_pos=pos, max_distance=max_distance)
+                 if bed in _BEDS and _bed_observed(ex, pos, bed) else None)
+        if stand is None:
+            raise LocalMoveMiss("已登记床位缺少安全落脚点或已不存在")
+
+        def check_start(fresh):
+            tick = bed_day_tick(fresh)
+            travelling = early and tick is not None and BED_DUSK_TICK <= tick < BED_NIGHT_START
+            _sleep_window(fresh, travelling=travelling)
+            if travelling:
+                card_hit("C-645", "按路程在黄昏提前走向已登记床位，不提前点床")
+
+        yield from move_local(
+            ex, state, stand, rng=0.5, max_distance=max_distance, retries=0, stop_on=("hurt", "death"),
+            check_start=check_start,
+        )

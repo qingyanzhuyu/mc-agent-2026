@@ -30,7 +30,7 @@ from ..skills.pick_budget import IRON_PICK_INGOTS, iron_pick_count
 from ..skills.recipes import RECIPES
 from ..skills.sightline import block_center, eye_to_block_dist, feet_pos
 from ..skills.survival_camp import (
-    _can_sleep_now, bed_planks_available, has_existing_bed, known_bed_for_sleep, needs_wool_for_bed,
+    _can_sleep_now, bed_planks_available, dusk_bed_target, has_existing_bed, known_bed_for_sleep, needs_wool_for_bed,
     plan_wool_dyeing, same_color_wool_count,
 )
 from ..skills.survival_food import cooked_food_count, inventory_food_restore, wool_weapon
@@ -84,7 +84,7 @@ FIRST_IRON_TERMINAL_GOALS = ("smelt_iron", "iron_tools")
 def first_iron_can_sleep(state: State) -> bool:
     return (
         bare(state.st.get("dimension")) == "overworld"
-        and _can_sleep_now(state.st) is True
+        and (_can_sleep_now(state.st) is True or dusk_bed_target(state, state.st) is not None)
         and (has_existing_bed(state) or (same_color_wool_count(state) >= 3 and bed_planks_available(state) >= 3))
     )
 

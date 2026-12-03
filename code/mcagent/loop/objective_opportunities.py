@@ -14,7 +14,7 @@ from ..skills.combat_scene import (
 from ..skills.iron_lava import FillLavaBucket
 from ..skills.items import bare
 from ..skills.sightline import block_center, feet_pos
-from ..skills.survival_camp import SleepInBed, _held_bed, _sleep_window, _wool_bed
+from ..skills.survival_camp import SleepInBed, _held_bed, _sleep_window, _wool_bed, dusk_bed_target
 from ..skills.survival_farm import BreedAnimal, _ANIMAL_RADIUS, _FEEDS, _WHEAT, _baby
 from ..skills.t2_overworld import CatchAquaticMob, _FISH_SPECIES
 from .diamond_push import (
@@ -75,6 +75,18 @@ def _has_skeleton_opportunity(state: State, status: Mapping[str, Any], memo: Wor
 
 
 def immediate_opportunity_ready(goal_id: str, state: State, status: Mapping[str, Any], memo: WorldResourceMemo) -> bool:
+    if goal_id == SleepInBed.name:
+        early = dusk_bed_target(state, status, memo=memo) is not None
+        try:
+            _sleep_window(status, travelling=early)
+            origin = feet_pos(status)
+        except Replan:
+            return False
+        return early or bool(_held_bed(state) or _wool_bed(state)) or any(
+            math.dist(origin, block_center(pos)) <= 6
+            and not memo.is_blocked(pos, dimension="overworld", category="station")
+            for pos in memo.stations("bed", dimension="overworld")
+        )
     if goal_id not in IMMEDIATE_OPPORTUNITY_GOALS:
         return False
     if goal_id == "deflect_arrow":
@@ -82,15 +94,8 @@ def immediate_opportunity_ready(goal_id: str, state: State, status: Mapping[str,
     dim = state.world_scope()[0]
     try:
         origin = feet_pos(status)
-        if goal_id == "sleep_in_bed":
-            _sleep_window(status)
     except Replan:
         return False
-    if goal_id == "sleep_in_bed":
-        return bool(_held_bed(state) or _wool_bed(state)) or any(
-            math.dist(origin, block_center(pos)) <= 6 and not memo.is_blocked(pos, dimension=dim)
-            for pos in memo.stations("bed", dimension=dim)
-        )
     return bool(state.count("bucket")) and any(
         math.dist(origin, block_center(e.pos)) <= 16 and not memo.is_blocked(e.pos, dimension=dim)
         for e in memo.query("lava_source", dimension=dim)
@@ -139,12 +144,12 @@ def local_opportunity_reason(
         from .goals import day_bed_prep_ready
 
         if day_bed_prep_ready(state, status, completed_advs):
-            return ""
+            return ""  # Supplies may be offered; the sleep skill still checks the clock.
         if reason := SleepInBed.blocked(state):
             return reason
         if status.get("is_sleeping") is not True:
             try:
-                _sleep_window(status)
+                _sleep_window(status, travelling=dusk_bed_target(state, status, memo=memo) is not None)
             except Replan as exc:
                 return str(exc)
         return ""

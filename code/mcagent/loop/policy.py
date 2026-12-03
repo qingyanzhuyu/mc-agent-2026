@@ -98,7 +98,7 @@ from ..skills.survival_food import (
 from ..skills.tunnel_seal import tunnel_hostile_isolated
 from ..skills.world_memo import ALL_LOG_BLOCKS, format_memo_summary, memo_for
 from . import subgoals as subgoals_mod
-from .bed_dispatch import choose_bed_priority
+from .bed_dispatch import BedWindowPause, choose_bed_priority
 from .context import DecisionContext, ObjectiveRecord, count_pending_landmark_goals, is_daytime
 from .diamond_push import (
     DIAMOND_GEAR_PHASES, FULL_DIAMOND_ARMOR, SMALL_GOALS, deep_descent_restock_needed, diamond_departure_supply,
@@ -533,8 +533,10 @@ def _uses_pick_reserve(skill: Skill) -> bool:
 
 
 def _supplies(goal: GoalSpec, state: State, *, completed_advs=()):
-    if goal.id == "sleep_in_bed" and not day_bed_prep_ready(state, state.snapshot(), completed_advs):
-        return
+    if goal.id == "sleep_in_bed":
+        # Daylight can fund a bed, but a supply fallback must never click one.
+        if not day_bed_prep_ready(state, state.snapshot(), completed_advs):
+            return
     for requirement, name, args in goal.gather_fallbacks:
         if not check_item_expr(state, requirement):
             if requirement.startswith("@diamond_pick_ready:") and state.count("diamond"):
@@ -614,6 +616,8 @@ class _EnvironmentFailure:
     def observe(
         cls, error: EnvBlocked, state: State, status: dict, *, now: float, startup: bool = False,
     ) -> _EnvironmentFailure:
+        if isinstance(error, BedWindowPause):
+            return cls(error, False, None, error.phase(status))
         if error.wake_on == "cooldown":
             return cls(error, False, None, now + error.retry_after_s)
         if error.wake_on == "food_source_moved":
@@ -761,6 +765,13 @@ class _EnvironmentBlock:
                 return replace(failure, position=current)
             return None if self._left_region(failure.position, current) else failure
         error, previous = failure.error, failure.observation
+        if isinstance(error, BedWindowPause):
+            phase = error.phase(status)
+            if (phase == "open" and previous != "open") or (phase == "dusk" and error.wake_on == "bed_dusk"):
+                return None
+            # An explicit denial can disagree with /status. Do not retry
+            # within the same apparent open window without a phase change.
+            return replace(failure, observation=phase) if phase is not None and phase != previous else failure
         wake_on = error.wake_on
         if isinstance(error, CanopyLogRouteBlocked):
             if error.landed_outside(state, status):
@@ -1255,7 +1266,8 @@ class RulePlanner:
             remember_mine_exit_block(state)
         key = skill.attempted_scope
         gid = self._last_selected_goal_id
-        if gid in SMALL_GOALS and elapsed_s is not None and _goal_uses_skill(self.ledger_map[gid], skill.name):
+        if (not isinstance(error, BedWindowPause) and gid in SMALL_GOALS and elapsed_s is not None
+                and _goal_uses_skill(self.ledger_map[gid], skill.name)):
             if elapsed_s < 1.0:
                 misses = self._quick_env_fails.get(gid, 0) + 1
                 if misses >= _SMALL_GOAL_ENV_FAIL_LIMIT:
