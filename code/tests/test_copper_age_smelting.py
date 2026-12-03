@@ -1,11 +1,14 @@
 """Copper batch priority, finite fuel/stock budget and full-bag recovery."""
+from dataclasses import replace
 from copy import deepcopy
 import math
 import unittest
 from unittest.mock import patch
 
 from mcagent.client import ApiError
-from mcagent.loop.policy import CampaignPlanner
+from mcagent.loop.goals import GOAL_MAP
+from mcagent.loop.policy import CampaignPlanner, RulePlanner
+from mcagent.planner.objective import Objective
 from mcagent.runtime import EnvBlocked, Replan
 from mcagent.skills.copper_furnace import COPPER_BATCH, _fuel_plan
 from mcagent.skills.copper_smelt import SmeltCopper
@@ -116,13 +119,13 @@ class CopperAgeSmeltingTests(unittest.TestCase):
 
     def test_preserves_last_portable_furnace_but_can_use_a_nearby_one(self):
         site = {(0, 63, 0): "stone", (0, 63, 1): "stone", (1, 64, 0): "stone"}
-        for existing, spare, iron_pick in ((False, 7, 0), (True, 0, 0), (False, 8, 0), (False, 0, 1)):
-            with self.subTest(existing=existing, spare=spare, iron_pick=iron_pick):
+        for existing, spare in ((False, 7), (True, 0), (False, 8)):
+            with self.subTest(existing=existing, spare=spare):
                 world = CopperFurnaceWorld({"furnace": 1, "raw_copper": 20, "birch_log": 9,
-                                            "cobblestone": spare, "iron_pickaxe": iron_pick},
+                                            "cobblestone": spare},
                                            blocks={**site, **({FURNACE: "furnace"} if existing else {})})
                 ex, state = world.session()
-                if not (existing or spare >= 8 or iron_pick):
+                if not (existing or spare >= 8):
                     with self.assertRaises(EnvBlocked):
                         drive(SmeltCopper(), ex, state)
                     self.assertEqual(world.ops, [])
@@ -196,6 +199,127 @@ class CopperAgeSmeltingTests(unittest.TestCase):
         self.assertEqual(state.count("copper_ingot"), 3)
         self.assertIsNone(book.get_lease(FURNACE))
         self.assertFalse(any(name == "move_to" for name, _ in world.calls))
+
+    def test_focused_iron_can_only_collect_due_copper_without_moving(self):
+        for pos, obstruction in (((0.5, 64, 0.5), False), ((0.5, 64, 0.5), True),
+                                 ((12.5, 64, 0.5), False)):
+            with self.subTest(pos=pos, obstruction=obstruction):
+                world = CopperFurnaceWorld({"raw_copper": 8, "coal": 1}, pos=pos)
+                if obstruction:
+                    world.blocks.update({(0, y, 1): "stone" for y in (64, 65)})
+                ex, state = world.session()
+                planner = RulePlanner(target_goal="smelt_iron")
+                self.assertIsNone(planner.choose_proactive_survival(state))
+                lease = ready_copper(world, state)
+                lease.ready_at = math.inf
+                self.assertIsNone(planner.choose_proactive_survival(state))
+                lease.ready_at = 0
+                choice = planner.choose_proactive_survival(state)
+                if obstruction:
+                    self.assertEqual(choice.skill.name, COPPER_BATCH)
+                    with self.assertRaises(Replan):
+                        drive(choice.skill, ex, state)
+                    self.assertEqual(ex.acts, [])
+                elif pos[0] > 10:
+                    self.assertIsNone(choice)
+                else:
+                    self.assertEqual(choice.skill.name, COPPER_BATCH)
+                    drive(choice.skill, ex, state)
+                    self.assertEqual(world.ops, [("take", "copper_ingot", FURNACE)])
+                self.assertFalse(any(name == "move_to" for name, _ in world.calls))
+
+    def test_active_campaign_objective_does_not_start_copper_before_iron(self):
+        world = CopperFurnaceWorld({"raw_copper": 8, "coal": 1, "stone_pickaxe": 1})
+        _, state = world.session()
+        planner = CampaignPlanner(strategy="rule", ledger=(replace(GOAL_MAP["smelt_iron"], prereq_goals=()),))
+        planner.set_objective(Objective("smelt_iron", 300, "继续炼铁", "rule", 0))
+        choice = planner.select(state, [])
+        self.assertEqual(choice.objective.goal_id, "smelt_iron")
+        self.assertEqual(choice.skill.name, "smelt_iron")
+
+    def test_core_targets_and_iron_equipment_skip_even_a_ready_copper_lease(self):
+        for target, piece in (("mine_diamond", None), ("shiny_gear", None), (None, "iron_pickaxe"),
+                              (None, "iron_boots")):
+            with self.subTest(target=target, piece=piece):
+                world = CopperFurnaceWorld({"raw_copper": 8, "coal": 1})
+                if piece:
+                    world.items[piece] = 1
+                _, state = world.session()
+                planner = RulePlanner(target_goal=target)
+                self.assertIsNone(planner._choose_copper_work(state, state.snapshot()))
+                ready_copper(world, state)
+                self.assertIsNone(planner._choose_copper_work(state, state.snapshot()))
+
+    def test_focused_iron_pickup_does_not_handoff_to_a_new_copper_batch(self):
+        world = CopperFurnaceWorld({"raw_copper": 8, "coal": 1})
+        ex, state = world.session()
+        world.info.update(burning=True, fuel_left=0.75)
+        world.sections["output"] = [{"name": "iron_ingot", "count": 1}]
+        book = lease_book_for(state)
+        book.register_lease(FURNACE, input_item="raw_iron", count=1, ready_at=0, burn_fuel="coal")
+        planner = CampaignPlanner(strategy="legacy", target_goal="smelt_iron")
+        choice = planner.select(state, [])
+        self.assertEqual(choice.skill.name, "smelt_iron")
+        drive(choice.skill, ex, state)
+        self.assertEqual(world.ops, [("take", "iron_ingot", FURNACE)])
+        self.assertIsNone(book.get_lease(FURNACE))
+        self.assertEqual(state.count("raw_copper"), 8)
+
+    def test_two_failed_pickup_routes_defer_the_same_furnace_for_180_seconds(self):
+        for code in ("stalled", "path_not_found"):
+            with self.subTest(code=code):
+                world = CopperFurnaceWorld({}, pos=(12.5, 64, 0.5))
+                ex, state = world.session()
+                lease = ready_copper(world, state)
+                planner = RulePlanner()
+                now = 5000
+
+                def miss(*args, **kwargs):
+                    world.st["pos"][0] += 2
+                    raise ApiError(code, "stalled_early" if code == "stalled" else "no path")
+
+                with patch("mcagent.skills.copper_smelt.monotonic", side_effect=lambda: now), \
+                        patch.object(world, "move_to", side_effect=miss) as move:
+                    for attempt in range(2):
+                        choice = planner._choose_copper_work(state, state.snapshot())
+                        self.assertEqual(choice.skill.name, COPPER_BATCH)
+                        with self.assertRaises(Replan):
+                            drive(choice.skill, ex, state)
+                        if attempt == 0:
+                            self.assertFalse(SmeltCopper().can_start(state))
+                            now += 60
+                    state.set_status({**world.status(), "pos": [13.5, 64, 0.5]})
+                    self.assertIsNone(planner._choose_copper_work(state, state.snapshot()))
+                    now += 179
+                    self.assertFalse(SmeltCopper().can_start(state))
+                    self.assertEqual(move.call_count, 2)
+                    self.assertIs(lease_book_for(state).get_lease(FURNACE), lease)
+                    now += 1
+                    self.assertTrue(SmeltCopper().can_start(state))
+
+    def test_two_failed_table_setups_defer_the_load_stance_for_180_seconds(self):
+        for table in (False, True):
+            with self.subTest(failed_route=table):
+                site = {(0, 63, 0): "stone", (0, 63, 1): "stone"}
+                world = CopperFurnaceWorld({"raw_copper": 8, "coal": 1, "cobblestone": 16}, blocks=site)
+                if table:
+                    world.blocks[(8, 64, 0)] = "crafting_table"
+                ex, state = world.session()
+                planner = RulePlanner()
+                now = 5000
+                with patch("mcagent.skills.copper_smelt.monotonic", side_effect=lambda: now), \
+                        patch.object(world, "move_to", side_effect=ApiError("stalled", "stalled_early")):
+                    for _ in range(2):
+                        choice = planner._choose_copper_work(state, state.snapshot())
+                        self.assertEqual(choice.skill.name, COPPER_BATCH)
+                        with self.assertRaises(EnvBlocked) as blocked:
+                            drive(choice.skill, ex, state)
+                        planner.record_environment_block(choice.skill, blocked.exception, state)
+                    now += 179
+                    self.assertIsNone(planner._choose_copper_work(state, state.snapshot()))
+                    self.assertEqual(world.ops, [])
+                    now += 1
+                    self.assertTrue(SmeltCopper().can_start(state))
 
     def test_full_bag_pickup_uses_one_confirmed_slot_without_spending_iron_supplies(self):
         lane_pack = {"cobblestone": 864, "dirt": 157, "diorite": 19, "granite": 22,
