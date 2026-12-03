@@ -863,7 +863,9 @@ class ObjectiveStrategyAsyncAndTriggersTests(unittest.TestCase):
                     mode="campaign", strategy="legacy", min_verified="offline",
                     target_goal=t_goal, on_objective_telemetry=obj_events.append,
                 )
-                ref_rules = RulePlanner(min_verified="offline", target_goal=t_goal, reservations=ReservationBook())
+                ref_rules = RulePlanner(
+                    min_verified="offline", target_goal=t_goal, reservations=ReservationBook(), gate_first_iron=not t_goal,
+                )
                 if extra.get("advs"):
                     legacy_cp.rules.completed_advancements.update(extra["advs"])
                     ref_rules.completed_advancements.update(extra["advs"])
@@ -902,7 +904,7 @@ class ObjectiveStrategyAsyncAndTriggersTests(unittest.TestCase):
         )
         with patch.object(ok_llm, "ask_json", side_effect=AssertionError("legacy 必须直接使用规则")):
             d_leg = cp_leg_llm.select(st_llm, [])
-        rule_skill = RulePlanner(min_verified="offline").choose(st_llm).skill
+        rule_skill = RulePlanner(min_verified="offline", gate_first_iron=True).choose(st_llm).skill
         self.assertEqual((d_leg.source, d_leg.skill.name, d_leg.skill.args), ("rule", rule_skill.name, rule_skill.args))
         self.assertIsNone(d_leg.objective)
         self.assertEqual(llm_rows, [])

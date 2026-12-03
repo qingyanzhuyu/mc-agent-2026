@@ -130,7 +130,7 @@ def shelter_mining_allowed(state, st, info):
     return info.get("kind") != "surface_box" and safe_for_shelter_work(state, st)
 
 
-def _gear_candidates(state, *, has_table):
+def _gear_candidates(state, *, has_table, first_iron=False):
     from ..loop.starter_skills import can_afford_gear
     from .iron_gear import _can_craft
 
@@ -148,6 +148,9 @@ def _gear_candidates(state, *, has_table):
             if item == "iron_sword" and (state.count("diamond_sword") or state.count("netherite_sword")):
                 continue
             if _can_craft(item, state, None if has_table else {}):
+                if first_iron and item != "iron_pickaxe" and not (item == "shield" and state.hp < 12):
+                    card_hit("C-372", "封口内优先留铁锭合成首镐")
+                    continue
                 yield "craft_iron_gear", {"item": item}
     # The station observer deliberately tests a hypothetical table before searching the room.
     if (item := _affordable_night_pickaxe(state, assume_no_table=not has_table)) is not None:
@@ -193,7 +196,7 @@ def shelter_station_needs(state, info, *, now):
     return kinds
 
 
-def shelter_work_candidates(state, info, *, now=None, extra_work=()):
+def shelter_work_candidates(state, info, *, now=None, extra_work=(), first_iron=False, defer_food=False):
     """Inventory prerequisites and priority shared by the waiting skill and planner."""
     from ..loop.starter_skills import total_cobble
 
@@ -216,8 +219,11 @@ def shelter_work_candidates(state, info, *, now=None, extra_work=()):
     if can_mine and not local_leases and not shelter_mining_safety_pause(state, info):
         yield from extra_work
     if table_work_possible:
-        yield from _gear_candidates(state, has_table=has_table)
+        yield from _gear_candidates(state, has_table=has_table, first_iron=first_iron)
     food, iron = _fueled_inputs(state)
+    if food and not food_due and defer_food:
+        card_hit("C-372", "封口内血食达标，不主动投炉烹食")
+        food = False
     if food and not food_due and _can_load(state, info, _FOOD_STATIONS, can_place=can_place):
         yield "gather_food", cook
     if iron and not iron_due and _can_load(state, info, _IRON_STATIONS, can_place=can_place):

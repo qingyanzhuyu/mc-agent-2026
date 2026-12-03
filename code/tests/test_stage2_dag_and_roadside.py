@@ -9,11 +9,15 @@ from unittest.mock import patch
 
 from mcagent.client import FATAL, ApiError
 from mcagent.loop import CampaignPlanner, GoalSpec, LoopConfig, MainLoop, reset_world_memo
+from mcagent.loop.diamond_push import POST_IRON_CORE_GOALS
 from mcagent.loop.goals import GoalPlanStep, compute_goal_marginal_rois, rank_actionable_goals
 from mcagent.loop.starter_skills import ScoutIsland
+from mcagent.loop.strategy_async import _skill_menu_registry
+from mcagent.planner.skill_choice import has_ready_skill, validate_choice
 from mcagent.runtime import State
-from mcagent.skills import Skill, base as skill_base
+from mcagent.skills import REGISTRY, Skill, base as skill_base
 from mcagent.skills.base import rec
+from mcagent.skills.survival_farm import PlantSeed
 from mcagent.skills.survey import SurveyIsland
 from mcagent.skills.testing import CountingExecutor, GridWorld, drive
 from mcagent.skills.world_memo import memo_for, reset_all_world_memos
@@ -148,6 +152,59 @@ class SharedSubgraphMarginalRoiTests(unittest.TestCase):
         st.set_status({"ready": True, "alive": True, "health": 20, "food": 20, "pos": [0.5, 64.0, 0.5]})
         st.set_inventory({"items": []})
         return st
+
+    def test_first_pick_gate_releases_side_goals_on_inventory_advancement_or_stop_loss(self):
+        for release in ("inventory", "advancement", "smelt_iron", "iron_tools"):
+            with self.subTest(release=release):
+                world = GridWorld(items={
+                    "stone_pickaxe": 1, "stone_sword": 1, "stone_axe": 1, "furnace": 1,
+                    "oak_log": 3, "wheat_seeds": 2, "stone_hoe": 1, "iron_ingot": 3,
+                    "stick": 2, "crafting_table": 1,
+                })
+                world.st.update(is_day=True, dimension="overworld", nearest_hostile={"name": "zombie", "dist": 9})
+                _, state = world.session()
+                planner = CampaignPlanner()
+
+                def hunt_is_eligible():
+                    ctx = planner.build_context(state, exclude_goals=POST_IRON_CORE_GOALS)
+                    return any(g.goal_id == "kill_a_mob" for g in ctx.eligible_goals)
+
+                self.assertTrue(planner.rules.first_iron_rush(state))
+                self.assertNotIn("plant_seed", {step.root_goal.id for step in planner.rules._rank(state)})
+                self.assertFalse(hunt_is_eligible())
+
+                if release == "inventory":
+                    world.items["iron_pickaxe"] = 1
+                    state.set_inventory(world.inventory())
+                elif release == "advancement":
+                    planner.record_skill_outcome(
+                        "craft_iron_gear", ok=True, completed_advs=("minecraft:story/iron_tools",),
+                    )
+                else:
+                    self.assertTrue(planner.abandon_goal(release, state=state))
+
+                self.assertFalse(planner.rules.first_iron_rush(state))
+                self.assertIn("plant_seed", {step.root_goal.id for step in planner.rules._rank(state)})
+                self.assertTrue(hunt_is_eligible())
+
+    def test_async_menu_preserves_ready_planting_when_opening_resources_are_saturated(self):
+        world = GridWorld(items={
+            "stone_pickaxe": 1, "stone_sword": 1, "stone_axe": 1, "furnace": 1,
+            "crafting_table": 1, "oak_log": 20, "cobblestone": 64, "wheat_seeds": 2, "stone_hoe": 1,
+        })
+        world.st.update(is_day=True, dimension="overworld")
+        _, state = world.session()
+        registry = {name: REGISTRY[name] for name in ("gather_wood", "mine_stone", PlantSeed.name)}
+        planner = CampaignPlanner(registry=registry)
+
+        self.assertTrue(planner.rules.first_iron_rush(state))
+        self.assertTrue(has_ready_skill(state, {PlantSeed.name: PlantSeed}, planner.min_verified))
+        menu = _skill_menu_registry(planner, state, async_fallback=True)
+        self.assertNotIn("gather_wood", menu)
+        self.assertNotIn("mine_stone", menu)
+        self.assertIs(menu.get(PlantSeed.name), registry[PlantSeed.name])
+        ok, errors = validate_choice({"skill": PlantSeed.name, "args": {}}, state, menu, planner.min_verified)
+        self.assertTrue(ok, errors)
 
     def test_shared_prerequisite_hub_outranks_higher_base_roi_dead_end(self) -> None:
         ledger = (

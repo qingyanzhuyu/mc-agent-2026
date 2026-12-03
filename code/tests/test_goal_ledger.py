@@ -222,7 +222,7 @@ class RankingTelemetryStopLossAndLlmHintTests(unittest.TestCase):
                 # A full iron pick covers descent from here; test the loadout, not departure restock.
                 state.set_status({**state.st, "dimension": "overworld", "is_day": day,
                                   "time_of_day": 6000 if day else 15000, "pos": [0.5, 8.0, 0.5]})
-                base_items = {"stone_pickaxe": 1, "stone_sword": 1, "crafting_table": 1,
+                base_items = {"stone_pickaxe": 1, "stone_axe": 1, "stone_sword": 1, "crafting_table": 1,
                               "furnace": 1, "oak_planks": 6, "coal": 2, "wheat_seeds": 1,
                               "cooked_beef": 4}
                 planner = CampaignPlanner(strategy=strategy, min_verified="live")

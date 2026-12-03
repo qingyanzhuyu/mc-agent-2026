@@ -70,6 +70,24 @@ DIAMOND_OR_BETTER_PICKS: frozenset[str] = frozenset({
     "diamond_pickaxe", "netherite_pickaxe",
 })
 
+FIRST_IRON_GOALS = frozenset({
+    "prep_wood", PICKAXE_PREP_GOAL, "mine_stone", "upgrade_tools",
+    "prep_stone_sword", "prep_furnace", "smelt_iron", "iron_tools",
+})
+FIRST_IRON_TERMINAL_GOALS = ("smelt_iron", "iron_tools")
+
+
+def first_iron_can_sleep(state: State) -> bool:
+    return (
+        bare(state.st.get("dimension")) == "overworld"
+        and _can_sleep_now(state.st) is True
+        and (has_existing_bed(state) or (same_color_wool_count(state) >= 3 and bed_planks_available(state) >= 3))
+    )
+
+
+def first_iron_needs_food(food: float, hp: float) -> bool:
+    return food < 12 or hp < 14
+
 
 @dataclass(frozen=True)
 class GoalSpec:
@@ -2861,6 +2879,7 @@ def _collect_unmet_chain(
     suspended_goals: Collection[str],
     memo: Any,
     allow_diamond_prereqs: bool = False,
+    node_available: Optional[Callable[[GoalSpec], bool]] = None,
 ) -> Optional[list[GoalSpec]]:
     """Return unmet goals in prerequisite-first order, or None for a blocked chain."""
     chain: list[GoalSpec] = []
@@ -2874,6 +2893,8 @@ def _collect_unmet_chain(
         if node.id in suspended_goals or is_goal_stopped_out(node, ep_goal_fails, ep_goal_elapsed):
             return False
         if not goal_opportunity_available(node, state, memo=memo, allow_diamond_prereqs=allow_diamond_prereqs):
+            return False
+        if node_available is not None and not node_available(node):
             return False
         for pid in node.active_prereqs(state):
             parent = by_id.get(pid)
@@ -3253,6 +3274,7 @@ def rank_actionable_goals(
     is_day: Optional[bool] = None,
     allow_diamond_prereqs: bool = False,
     chain_available: Optional[Callable[[Sequence[GoalSpec]], bool]] = None,
+    first_iron_only: bool = False,
 ) -> list[GoalPlanStep]:
     """对所有尚未达成且未触发止损的目标计算未满足前置链，按共享子图边际性价比降序返回可执行步列表。"""
     resolved_memo = memo if memo is not None else memo_for(state)
@@ -3263,6 +3285,21 @@ def rank_actionable_goals(
     core_active = not target_ids and post_iron_core_active(state, completed_advs)
     diamond_ready = not target_ids and diamond_push_ready(state, _resolve_is_day(state, is_day))
     status = state.snapshot() if core_active or diamond_ready else None
+    node_available = None
+    if first_iron_only:
+        sleep_ready = first_iron_can_sleep(state)
+        deferred_for_rush = False
+
+        def allow_first_iron_node(node: GoalSpec) -> bool:
+            nonlocal deferred_for_rush
+            if node.id in FIRST_IRON_GOALS or (node.id == "sleep_in_bed" and sleep_ready):
+                return True
+            if not deferred_for_rush:
+                card_hit("C-372", "规则排序推迟非首镐目标")
+                deferred_for_rush = True
+            return False
+
+        node_available = allow_first_iron_node
 
     # 第 1 遍：收集所有可执行、未达成、未止损的 (root_goal, chain)，并统计共享子图依赖度
     actionable_chains: list[tuple[GoalSpec, list[GoalSpec]]] = []
@@ -3285,6 +3322,7 @@ def rank_actionable_goals(
             g, state, by_id, completed_advs=completed_advs, ep_goal_fails=ep_goal_fails,
             ep_goal_elapsed=ep_goal_elapsed, suspended_goals=suspended_goals, memo=resolved_memo,
             allow_diamond_prereqs=allow_diamond_prereqs,
+            node_available=node_available,
         )
         if not chain:
             continue

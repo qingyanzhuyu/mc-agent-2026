@@ -17,9 +17,10 @@ from mcagent.skills.world_memo import memo_for
 from tests.test_strategy_convergence import FakeClock, _fresh_state, _ok_json, _wait_worker
 
 
-# Keep a real landmark skill, but make it eligible before the stone/iron tier gates.
+# Isolate landmark review from the opening rush and the later campaign tier gates.
 _LANDMARK_LEDGER = tuple(
     replace(g, tier="T1", est_cost_s=3.0) if g.id == "follow_ender_eye" else g for g in GOALS
+    if g.id != "iron_tools"
 )
 
 

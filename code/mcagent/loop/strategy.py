@@ -290,7 +290,7 @@ class StrategyOrchestrator:
             ep_goal_fails=rules.ep_goal_fails, ep_goal_elapsed=rules.ep_goal_elapsed, telemetry=rules.telemetry,
             environment_blocks=rules._environment_blocks, reservation_book=p.reservations,
             hub_suspensions=rules._hub_suspensions, abandoned_goals=rules._abandoned_goals,
-            exclude_goals=set(exclude_goals) | self.active_expansion_holds(state, t_now),
+            exclude_goals=set(exclude_goals) | self.active_expansion_holds(state, t_now) | rules.first_iron_exclusions(state),
         )
         if not candidates:
             return None
@@ -386,7 +386,9 @@ class StrategyOrchestrator:
             reservation_book=p.reservations,
             hub_suspensions=p.rules._hub_suspensions,
             abandoned_goals=p.rules._abandoned_goals,
-            exclude_goals=set(exclude_goals) | self.active_expansion_holds(state, t_now),
+            exclude_goals=(
+                set(exclude_goals) | self.active_expansion_holds(state, t_now) | p.rules.first_iron_exclusions(state)
+            ),
         )
 
     def emit_objective_telemetry(
@@ -501,6 +503,9 @@ class StrategyOrchestrator:
             return "no_tactical_skill", "no_skill", "missing_prereq"
         if is_goal_achieved(spec, state, p.rules.completed_advancements):
             return "goal_achieved", "achieved", "none"
+        if spec.id in p.rules.first_iron_exclusions(state):
+            card_hit("C-372", f"首镐主轴可推进，切换已持有的支线目标 {spec.id}")
+            return "first_iron_rush", "switched", "none"
         if spec.id in p.rules._abandoned_goals or spec.id in p.rules._hub_suspensions:
             return "goal_abandoned", "max_fails", self._last_failure_kind.get(spec.id, "other_replan")
         if p.rules.blocked_targets(state, spec.id, refresh=False):
@@ -596,7 +601,8 @@ class StrategyOrchestrator:
                     card_hit("C-396", f"{replaced_gid} 核心主线超时且无替代目标，允许重选")
         if rule_obj is None:
             reopened = p.rules.recover_exhausted_goals(
-                state, now=now, exclude_goals=excluded | self._side_recovery_holds(state, now),
+                state, now=now,
+                exclude_goals=excluded | self._side_recovery_holds(state, now) | p.rules.first_iron_exclusions(state),
             )
             if reopened is not None:
                 self._consecutive_goal_fails.pop(reopened, None)

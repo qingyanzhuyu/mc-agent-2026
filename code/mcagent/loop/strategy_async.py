@@ -26,7 +26,7 @@ from ..skills.iron_gear import CraftCopperGear
 from ..skills.night_shelter import is_night_shelter_window
 from ..skills.ocean_departure import DepartOceanSpawn
 from .context import is_daytime
-from .goals import is_goal_achieved
+from .goals import first_iron_can_sleep, first_iron_needs_food, is_goal_achieved
 
 if TYPE_CHECKING:
     from .policy import CampaignPlanner, PlanDecision
@@ -34,6 +34,9 @@ if TYPE_CHECKING:
 
 _SHORT_RULE_COOLDOWN_S = 10.0
 _SKILL_REJECTION_LIMIT = 2
+_FIRST_IRON_TACTICAL_SKILLS = frozenset({
+    "gather_wood", "mine_stone", "craft_gear", "craft_iron_gear", "smelt_iron", DepartOceanSpawn.name,
+})
 
 
 @dataclass(frozen=True)
@@ -129,6 +132,32 @@ def _unblocked_registry(planner: "CampaignPlanner", state: State) -> dict[str, t
     }
 
 
+def _first_iron_menu(planner: "CampaignPlanner", state: State, registry: dict[str, type[Skill]]) -> dict[str, type[Skill]]:
+    if not planner.rules.first_iron_rush(state):
+        return registry
+    candidate = {name: cls for name, cls in registry.items() if name in _FIRST_IRON_TACTICAL_SKILLS}
+    if "craft_iron_gear" in candidate and planner.rules._diagnose_skill(
+        "craft_iron_gear", {"item": "iron_pickaxe"}, state,
+    )[0] is None:
+        del candidate["craft_iron_gear"]
+    if first_iron_needs_food(float(state.st.get("food", 20)), state.hp) and "gather_food" in registry:
+        candidate["gather_food"] = registry["gather_food"]
+    if first_iron_can_sleep(state) and "sleep_in_bed" in registry:
+        candidate["sleep_in_bed"] = registry["sleep_in_bed"]
+    if candidate.keys() != registry.keys() and skill_choice.has_ready_skill(state, candidate, planner.min_verified):
+        card_hit("C-372", "仍有可选首镐技能，战术菜单推迟支线")
+        return candidate
+    return registry
+
+
+def _first_iron_skill_error(planner: "CampaignPlanner", state: State, skill: Skill) -> str:
+    if (skill.name == "craft_iron_gear" and skill.args.get("item") != "iron_pickaxe"
+            and planner.rules.first_iron_rush(state)):
+        card_hit("C-372", "首镐前拒绝战术模型消耗铁锭制作其他装备")
+        return "首把铁镐前优先保留铁锭"
+    return ""
+
+
 def _skill_menu_registry(
     planner: "CampaignPlanner", state: State, *, async_fallback: bool = False,
 ) -> dict[str, type[Skill]]:
@@ -138,7 +167,7 @@ def _skill_menu_registry(
     registry = _unblocked_registry(planner, state)
     ranked = planner.rules._rank(state) if planner.target_goal else ()
     if not async_fallback and not ranked:
-        return registry
+        return _first_iron_menu(planner, state, registry)
 
     wanted: set[str] = set()
     if ranked:
@@ -164,7 +193,7 @@ def _skill_menu_registry(
             candidate = {n: cls for n, cls in registry.items() if n != name}
             if skill_choice.has_ready_skill(state, candidate, planner.min_verified):
                 registry = candidate
-    return registry
+    return _first_iron_menu(planner, state, registry)
 
 
 def clone_state_for_worker(state: State) -> State:
@@ -400,6 +429,9 @@ def poll_async_scheduler(orch: "StrategyOrchestrator", state: State, now: float)
         elif stale_reason:
             orch.wake_after_stale_goal(goal_id)
             validated, boundary_errs = None, [f"异步目标 {goal_id} {stale_reason}"]
+        elif goal_id.strip() in p.rules.first_iron_exclusions(state):
+            card_hit("C-372", f"首镐前拒绝异步模型支线目标 {goal_id}")
+            validated, boundary_errs = None, [f"首把铁镐前推迟 {goal_id}"]
         else:
             validated, boundary_errs = objective.resolve_objective(
                 raw_choice, state, ledger=p.rules.ledger, registry=p.registry,
@@ -457,11 +489,16 @@ def poll_async_scheduler(orch: "StrategyOrchestrator", state: State, now: float)
         rejected = bool(rejected_cooldowns)
         errs: list[str] = list(payload.get("errors") or [])
         if isinstance(choice_obj, dict):
+            registry = _first_iron_menu(p, state, _unblocked_registry(p, state))
             chosen_skill, v_errs, cooldown_key = skill_choice.resolve_choice(
-                choice_obj, state, _unblocked_registry(p, state), p.min_verified,
+                choice_obj, state, registry, p.min_verified,
             )
             errs.extend(v_errs)
             rejected = chosen_skill is None
+        if chosen_skill is not None and (error := _first_iron_skill_error(p, state, chosen_skill)):
+            errs.append(error)
+            chosen_skill = None
+            rejected = True
         # 注册表过滤的是类模板（如 craft:{item}）；采纳前还要检查实参绑定后的目标。
         if chosen_skill is not None and p.rules.environment_block(
             chosen_skill.cooldown_key(state)
@@ -494,6 +531,7 @@ def poll_async_scheduler(orch: "StrategyOrchestrator", state: State, now: float)
                 "cumulative_total_tokens": cum_p + cum_c,
             })
         if chosen_skill is not None:
+            p.rules.configure_dispatch(chosen_skill, state)
             retry = orch._skill_fallback_retry
             retry.fails = 0
             retry.clear_rejections()
@@ -551,6 +589,9 @@ def select_legacy_skill_llm(planner: "CampaignPlanner", state: State, recent_fai
         used = max(1, used)
     if chosen is not None:
         planner.rules.refresh_environment_blocks(state)
+        if error := _first_iron_skill_error(planner, state, chosen):
+            errors.append(error)
+            chosen = None
     if chosen is not None and planner.rules.environment_block(chosen.cooldown_key(state)):
         errors.append(f"{chosen.goal} 环境条件尚未变化")
         chosen = None
@@ -593,6 +634,7 @@ def select_legacy_skill_llm(planner: "CampaignPlanner", state: State, recent_fai
                     break
         planner._last_selected_goal_id = matched_gid
         planner.rules._last_selected_goal_id = matched_gid
+        planner.rules.configure_dispatch(chosen, state)
         return PlanDecision(
             chosen, "llm", f"LLM 选择 {chosen}", dt_ms, used, tuple(errors), prompt_tok, comp_tok,
             environment_recovery=(

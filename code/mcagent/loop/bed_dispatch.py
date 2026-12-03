@@ -6,10 +6,10 @@ from ..skills.survival_camp import (
     _can_sleep_now, _sleep_window, has_existing_bed, nearby_village_bed, plan_wool_dyeing, same_color_wool_count,
 )
 from ..skills.survival_food import TWO_DAY_FOOD_RESTORE, has_ready_food_lease
-from .goals import check_item_expr, is_goal_achieved, is_goal_stopped_out
+from .goals import check_item_expr, first_iron_can_sleep, is_goal_achieved, is_goal_stopped_out
 
 
-def choose_bed_priority(rules, state, st, *, collect_food_first):
+def choose_bed_priority(rules, state, st, *, collect_food_first, first_iron=False):
     from .policy import PlanDecision, _supplies
 
     goal = rules.ledger_map.get("sleep_in_bed")
@@ -19,11 +19,15 @@ def choose_bed_priority(rules, state, st, *, collect_food_first):
     repeat = is_goal_achieved(goal, state, rules.completed_advancements)
     if not repeat and is_goal_stopped_out(goal, rules.ep_goal_fails, rules.ep_goal_elapsed):
         return None
-    if (_can_sleep_now(st) is True and safe_for_night_work(state, st, clear_dist=12.0)
-            and (has_existing_bed(state) or (
+    if (
+        _can_sleep_now(st) is True and safe_for_night_work(state, st, clear_dist=12.0)
+        and (first_iron_can_sleep(state) if first_iron else (
+            has_existing_bed(state) or (
                 check_item_expr(state, "@bed_wood>=3")
                 and (same_color_wool_count(state) >= 3 or plan_wool_dyeing(state) is not None)
-            ))):
+            )
+        ))
+    ):
         try:
             _sleep_window(st)
         except Replan:
@@ -42,6 +46,9 @@ def choose_bed_priority(rules, state, st, *, collect_food_first):
                 return PlanDecision(skill, "rule", "安全入睡跳过黑夜并绑定重生点")
     if not repeat:
         for requirement, name, args in _supplies(goal, state, completed_advs=rules.completed_advancements):
+            if first_iron:
+                card_hit("C-372", f"首镐前跳过备床料 {requirement}")
+                return None
             if (skill := rules._try_make(name, args, state)) is not None:
                 rules._last_selected_goal_id = goal.id
                 card_hit("C-023", f"站位安全且有备料机会，优先处理床料 {requirement}")

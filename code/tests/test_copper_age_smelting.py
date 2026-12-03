@@ -664,6 +664,7 @@ class CopperAgeSmeltingTests(unittest.TestCase):
                                    blocks={(0, 63, 0): "stone", (0, 63, 1): "stone"})
         ex, state = world.session()
         planner = CampaignPlanner(strategy="legacy")
+        planner.rules.completed_advancements.add("minecraft:story/iron_tools")
         choice = planner.select(state, [])
         self.assertEqual(choice.skill.name, COPPER_BATCH)
         with self.assertRaises(EnvBlocked) as blocked:

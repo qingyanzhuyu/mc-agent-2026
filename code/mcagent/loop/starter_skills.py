@@ -235,7 +235,9 @@ def _get_block(ex: "Executor", vc, pos, dim: str = "overworld", *, force: bool =
 
 def _scan_block(ex: "Executor", vc, pos, dim, names, *, opaque=False, need_props=False, force=False):
     """Use phase evidence first, retaining the caller's original single-read error policy."""
-    if (block := section_block(names, block_cell(pos), opaque=opaque, need_props=need_props)) is not None:
+    if names is not None and (
+        block := section_block(names, block_cell(pos), opaque=opaque, need_props=need_props)
+    ) is not None:
         return block
     if issubclass(type(ex.client), Client):
         return ex.client._read_block(pos, use_cache=not force, terrain_fallback=True)
@@ -1180,15 +1182,68 @@ def _prepare_gear_sticks(
             raise Replan("合成 stick 后木棍未增加，停止准备工具")
 
 
+def starter_pick_wood_ready(state: "State") -> bool:
+    """Budget wood for the stone pick even if the quarry needs a new table."""
+    planks, sticks, _ = _GEAR_NEEDS["stone_pickaxe"]
+    return _can_prepare_gear_wood(state, planks, sticks, assume_no_table=True)
+
+
+def has_starter_axe(state: "State") -> bool:
+    return best_axe(state) not in (None, "wooden_axe", "golden_axe")
+
+
+def missing_starter_kit(state: "State", *, furnace_ready: bool = False) -> Iterator[str]:
+    if not has_starter_axe(state):
+        yield "stone_axe"
+    if not any(state.count(item) for item in ("stone_sword", "iron_sword", "diamond_sword", "netherite_sword")):
+        yield "stone_sword"
+    if not (furnace_ready or state.count("furnace") or state.count("blast_furnace")):
+        yield "furnace"
+
+
+def starter_kit_stone_shortfall(state: "State", *, furnace_ready: bool = False) -> int:
+    """Signed cobble deficit for the kit after the stone pick, net of what is already held."""
+    return sum(_GEAR_NEEDS[item][2] for item in missing_starter_kit(state, furnace_ready=furnace_ready)) - total_cobble(state)
+
+
+def _finish_starter_kit(
+    ex: "Executor", state: "State", craft_item: Callable[[str], Iterator[dict]], *,
+    check_safety: Callable[[], None] | None,
+) -> Generator[dict, None, bool]:
+    """Batch affordable gear at this table; report whether all kit items are ready."""
+    if best_pickaxe(state) not in ("stone_pickaxe", "copper_pickaxe"):
+        return True
+
+    # The live furnace worksite check itself uses the craft stance helpers here.
+    from .side_iron import furnace_worksite
+
+    furnace_ready, _ = furnace_worksite(state, ex.client, check_table=False)
+    short_on_stone = starter_kit_stone_shortfall(state, furnace_ready=furnace_ready) > 0
+    for item in missing_starter_kit(state, furnace_ready=furnace_ready):
+        if short_on_stone and item != "stone_axe":
+            break  # An axe helps immediately; hold the rest for the next batch.
+        if (not can_afford_gear(state, item, assume_no_table=False)
+                or _gear_craft_backoff(state, item, make_table=False)):
+            continue
+        yield from _prepare_gear_sticks(ex, state, _GEAR_NEEDS[item][1], check_safety=check_safety)
+        yield from craft_item(item)
+        card_hit("C-372", f"同一张工作台顺手合成 {item}")
+    return not any(missing_starter_kit(state, furnace_ready=furnace_ready))
+
+
 def _craft_field_gear_here(
     ex: "Executor", state: "State", item: str, *, make_table: bool,
-    check_safety: Callable[[], None] | None = None,
+    check_safety: Callable[[], None] | None = None, opening_kit: bool = False,
 ) -> Generator[dict, None, bool]:
     """Try a reachable workstation or place a temporary one; never path to a table."""
     if not can_afford_gear(state, item, assume_no_table=False):
         return False
     st, _ = _refresh_stance(ex, state)
+    table_world = _table_world(state, st) if opening_kit else None
+    if opening_kit and not _dry_craft_stance(state, st):
+        return False
     dim = _dim_of(st)
+    cooled = _craft_tables_at(state, table_world, block_cell(st["pos"])) if table_world is not None else ()
     nearby = ex.client.find_blocks(types=["crafting_table"], radius=5, limit=5) or {}
     table = None
     for row in nearby.get("blocks") or ():
@@ -1197,6 +1252,9 @@ def _craft_field_gear_here(
             continue
         if craft_table_cooling(state, pos):
             card_hit("C-307", "就地制斧跳过仍在冷却的工作台")
+            continue
+        if opening_kit and (block_cell(pos) in cooled or _is_protected(pos)
+                            or _probe_block_name(ex, pos, dim=dim, force=True) != "crafting_table"):
             continue
         if can_reach_block(ex, st, pos, reach=STATION_EYE_REACH):
             table = pos
@@ -1207,7 +1265,9 @@ def _craft_field_gear_here(
             make_table and can_afford_gear(state, item, assume_no_table=True)
         ):
             return False
-        table = yield from prepare_crafting_table_spot(ex, state, st, clear_cover=False)
+        table = yield from prepare_crafting_table_spot(
+            ex, state, st, clear_cover=False, preserve_route=opening_kit, preserve_exit=opening_kit,
+        )
         if table is None or _is_protected(table):
             return False
 
@@ -1219,11 +1279,38 @@ def _craft_field_gear_here(
             yield from _craft_with_space(ex, state, "crafting_table", check_safety=check_safety)
         if check_safety is not None:
             check_safety()
+        if opening_kit:
+            now, _ = _refresh_stance(ex, state)
+            if (_table_world(state, now) != table_world or not _dry_craft_stance(state, now)
+                    or block_cell(now["pos"]) != block_cell(st["pos"])):
+                raise Replan("备料期间已离开原放台站位")
+            if (yield from prepare_crafting_table_spot(
+                ex, state, now, clear_cover=False, preserve_route=True, preserve_exit=True, expected_pos=table,
+            )) is None:
+                return False
         placed = ex.place("crafting_table", pos=table)
-        _record_station(memo_for(state), "crafting_table", table, dim)
+        if not opening_kit:
+            _record_station(memo_for(state), "crafting_table", table, dim)
         yield rec("place", placed, item="crafting_table", pos=table, reason="field_gear")
+        if opening_kit:
+            _check_local_action(placed)
+            if placed.get("dimension_changed"):
+                raise Replan("放工作台期间切换了维度")
 
-    yield from _craft_with_space(ex, state, item, table_pos=table, check_safety=check_safety, empty_retries=1)
+    def craft_local(recipe: str) -> Iterator[dict]:
+        return _craft_with_space(
+            ex, state, recipe, table_pos=table, check_safety=check_safety, empty_retries=1,
+            table_world=table_world, verify_landing=opening_kit,
+        )
+
+    yield from craft_local(item)
+    if opening_kit:
+        _record_station(memo_for(state), "crafting_table", table, dim)
+        complete = yield from _finish_starter_kit(ex, state, craft_local, check_safety=check_safety)
+        if newly_placed and not complete:
+            _record_known_table(table)
+            card_hit("C-372", "保留采石区工作台供开局套装补齐后复用")
+            return True
     if newly_placed:
         if check_safety is not None:
             check_safety()
@@ -1427,6 +1514,7 @@ class ScoutIsland(Skill):
     cooldown_s = 12.0
     verified = "live"
     wood_descent: wood_canopy.CanopyLogRouteBlocked | None = None
+    chunk_wake_distance: float = 0.0  # Internal relocation hint, not a model-selectable parameter.
 
     _idle_recovery: Optional[tuple[tuple[str, int, int], tuple[int, int, int], Callable[[], None], Optional[EnvBlocked]]] = None
 
@@ -1599,13 +1687,14 @@ class ScoutIsland(Skill):
         cands, climb_cands, downhill_cands = [], [], []
         highland = overworld and cur[1] >= 75.0 and not st.get("in_water")
         outer_positions = set()
+        wake_hop = self.chunk_wake_distance + 2.0 if self.chunk_wake_distance > 0.0 else 0.0
 
         def supplemental_land():
             # chain reaches this only after the original scan has filled the candidate lists.
             if len(land_blocks) < land_limit or land_radius < 14:
                 return
             scanned = {tuple(p) for b in land_blocks if isinstance(p := b.get("pos"), list) and len(p) == 3}
-            if (any(c[2] <= -12.0 for c in cands) and (not highland or downhill_cands)
+            if (any(c[2] <= -max(wake_hop, 12.0) for c in cands) and (not highland or downhill_cands)
                     and any(math.hypot(x - cur[0], z - cur[2]) >= 14.0 for x, _, z in scanned)):
                 return
             extra = sample_outer_land(ex.client, anchor_cache, cur, dimension=dim, radius=land_radius, ground_types=SAFE_GROUND)
@@ -2704,6 +2793,16 @@ class ScoutIsland(Skill):
             cands.sort(key=lambda c: (steep_anchor(c), tuple(c[-1]) in deferred_land))
             if cands[0] is not first_land:
                 card_hit("C-431", "常规陆地探索优先尝试更远且未近访的落点")
+        seek_chunk_exit = wake_hop > 0.0 and land_exploration
+        if seek_chunk_exit:
+            cx, cz = math.floor(scout_start_pos[0]) // 16 * 16, math.floor(scout_start_pos[2]) // 16 * 16
+
+            def inside_origin_chunk(ground_pos) -> bool:
+                # move_to can stop two blocks short; leave margin past the chunk border.
+                x, _, z = ground_pos
+                return cx - 2 <= x < cx + 18 and cz - 2 <= z < cz + 18
+
+            cands.sort(key=lambda c: (steep_anchor(c), inside_origin_chunk(c[-1]), c[2] > -wake_hop))
         if not using_downhill and outer_positions:
             # Keep ordinary land first, but let the new descent compete if those routes cannot be used.
             cands.extend(sorted((c for c in downhill_cands if tuple(c[-1]) in outer_positions), key=scout_order))
@@ -2732,7 +2831,8 @@ class ScoutIsland(Skill):
                         chain(cands, climb_cands),
                         key=lambda c: (
                             not using_downhill and c[-1][1] + 1 - scout_start_pos[1] < -10.0,
-                            steep_anchor(c), tuple(c[-1]) in deferred_land,
+                            steep_anchor(c), seek_chunk_exit and inside_origin_chunk(c[-1]),
+                            tuple(c[-1]) in deferred_land,
                             math.dist(cur, (c[-1][0] + 0.5, c[-1][1] + 1, c[-1][2] + 0.5)),
                         ),
                     ))
@@ -2754,14 +2854,18 @@ class ScoutIsland(Skill):
         last_nav_err = None
         short_revisit = False
         for ground, chosen, dest in islice(_waypoints(), probe_budget):
-            if names is None:
+            crosses_chunk = seek_chunk_exit and not inside_origin_chunk(chosen)
+            if crosses_chunk and _probe_block_name(ex, chosen, vc_head, dim, force=True) not in SAFE_GROUND:
+                continue
+            if not crosses_chunk and names is None:
                 names = section_names(
                     ex.client, anchor_head_cells(chain((chosen,), (c[-1] for c in chain(cands, climb_cands)))),
                     dimension=dim, reason="侦察移动后重新核对探索锚点净空",
                 )
             try:
                 if any(not is_clear_space(_scan_block(
-                    ex, vc_head, cell, dim, names, opaque=True, need_props=_snow_layers,
+                    ex, vc_head, cell, dim, None if crosses_chunk else names,
+                    opaque=True, need_props=_snow_layers, force=crosses_chunk,
                 )) for cell in anchor_head_cells((chosen,))):
                     continue
             except ApiError as e:
@@ -2770,6 +2874,8 @@ class ScoutIsland(Skill):
                 raise
             attempts += 1
             before_c = list(cur)
+            if crosses_chunk:
+                card_hit("C-372", "首镐外迁选择经净空校验且越过区块边界余量的落脚点")
             if radar is not None and attempts == 1 and radar_progress(chosen) > 0:
                 card_hit("C-259", "ScoutIsland 选中雷达方向的安全落点")
             if chosen[1] + 1 - scout_start_pos[1] < -10.0:
@@ -3686,6 +3792,7 @@ class CraftGear(Skill):
     _mine_exit_recovery = False
     _pickaxe_prep = False
     _PICKAXE_PREP_KEY = "craft:any_pickaxe"
+    opening_kit: bool = False
 
     @classmethod
     def for_pickaxe_prep(cls, item: str, *, local: bool) -> "CraftGear":
@@ -3852,14 +3959,24 @@ class CraftGear(Skill):
                     card_hit("C-322", "已有工作台合成窗超时且未确认产出，按台位暂避")
                 raise
 
-        def maybe_craft_axe(table: list, *, avoid_on_timeout: bool = False) -> Iterator[dict]:
-            if target != "stone_pickaxe":
-                return
-            state.refresh_inventory(ex.client)
-            if (total_cobble(state) >= 6 and not best_axe(state)
-                    and can_afford_gear(state, "stone_axe", assume_no_table=False)):
-                yield from _prepare_gear_sticks(ex, state, 2, check_safety=check_safety)
-                yield from craft_table_recipe("stone_axe", table, avoid_on_timeout=avoid_on_timeout)
+        batch_kit = self.opening_kit and local_pick is None and target in (
+            "stone_pickaxe", "stone_axe", "stone_sword", "furnace",
+        )
+
+        def finish_gear(table: list, *, avoid_on_timeout: bool = False) -> Generator[dict, None, bool]:
+            if batch_kit:
+                def craft_local(item: str) -> Iterator[dict]:
+                    return craft_table_recipe(item, table, avoid_on_timeout=avoid_on_timeout, verify_landing=True)
+
+                return (yield from _finish_starter_kit(ex, state, craft_local, check_safety=check_safety))
+
+            if target == "stone_pickaxe":
+                state.refresh_inventory(ex.client)
+                if (total_cobble(state) >= 6 and not best_axe(state)
+                        and can_afford_gear(state, "stone_axe", assume_no_table=False)):
+                    yield from _prepare_gear_sticks(ex, state, 2, check_safety=check_safety)
+                    yield from craft_table_recipe("stone_axe", table, avoid_on_timeout=avoid_on_timeout)
+            return True
 
         if shelter is not None:
             st, shelter = require_shelter_worksite(ex, state)
@@ -3873,7 +3990,7 @@ class CraftGear(Skill):
             try:
                 yield from _craft_with_space(ex, state, target, table_pos=table, check_safety=check_local,
                                              table_world=table_world, verify_landing=True)
-                yield from maybe_craft_axe(table)
+                yield from finish_gear(table)
             except CraftTableStanceBlocked:
                 # Sealed work only uses the original stance; C-189 cannot reposition here.
                 current = shelter_at_stance(state, state.snapshot())
@@ -4133,7 +4250,10 @@ class CraftGear(Skill):
             yield from craft_table_recipe(target, table, avoid_on_timeout=not newly_placed, verify_landing=True)
             pick_ready = local_pick is not None and best_pickaxe(state) is not None
             if not pick_ready:
-                yield from maybe_craft_axe(table, avoid_on_timeout=not newly_placed)
+                complete = yield from finish_gear(table, avoid_on_timeout=not newly_placed)
+                if newly_placed and not complete:
+                    card_hit("C-372", "保留就地工作台，等开局套装材料补齐")
+                    return
             if newly_placed and not night_starter:
                 reclaimed = yield from pack_mine_table(ex, state, table)
                 if not reclaimed and not pick_ready:
@@ -4185,10 +4305,12 @@ class CraftGear(Skill):
                     raise Replan("备料期间已离开原工作台会话")
                 if not local_table_ready(tpos):
                     break
-            yield from craft_table_recipe(target, tpos, avoid_on_timeout=True)
+            yield from craft_table_recipe(target, tpos, avoid_on_timeout=True, verify_landing=batch_kit)
             record_table(tpos)
             if local_pick is not None and best_pickaxe(state) is not None:
                 card_hit("C-221", "矿道就地补镐已确认入包，交还目标规划")
+            elif batch_kit:
+                yield from finish_gear(tpos, avoid_on_timeout=True)
             return
 
         if unconfirmed_tables:
@@ -4498,6 +4620,7 @@ class MineStone(Skill):
     goal = "acq:cobblestone"
     cooldown_s = 20.0
     _upgrade_spent = 0
+    opening_kit: bool = False
 
     _APPROACH_TIMEOUT_S = _STARTER_HOP_S
     _STAIR_TIMEOUT_S = 8.0
@@ -4517,7 +4640,8 @@ class MineStone(Skill):
         self, ex: "Executor", state: "State", remaining: int, *,
         check_safety: Callable[[], None] | None = None,
     ) -> Iterator[dict]:
-        if (remaining <= 2 or self._upgrade_spent or best_pickaxe(state) not in ("wooden_pickaxe", None)
+        if (self._upgrade_spent or (not self.opening_kit and remaining <= 2)
+                or best_pickaxe(state) not in ("wooden_pickaxe", None)
                 or not can_afford_gear(state, "stone_pickaxe", assume_no_table=False)):
             return
         st, cur = _refresh_stance(ex, state)
@@ -4528,9 +4652,11 @@ class MineStone(Skill):
         before = total_cobble(state)
         if (yield from _craft_field_gear_here(
             ex, state, "stone_pickaxe", make_table=True, check_safety=check_safety,
+            opening_kit=self.opening_kit,
         )):
             self._upgrade_spent = max(0, before - total_cobble(state))
-            yield from self._prepare_pickaxe(ex, state)
+            if remaining > 0:
+                yield from self._prepare_pickaxe(ex, state)
 
     @classmethod
     def blocked(cls, state: "State") -> str:
@@ -5054,10 +5180,10 @@ class MineStone(Skill):
             digs += 1
             state.refresh_inventory(ex.client)
             remaining = want - self._collected(state, start_cobble)
+            if not result.get("warning") and (self.opening_kit or (remaining > 0 and candidates)):
+                yield from self._maybe_upgrade_pick(ex, state, remaining, check_safety=check_safety)
             if remaining <= 0:
                 return
-            if not result.get("warning") and candidates:
-                yield from self._maybe_upgrade_pick(ex, state, remaining, check_safety=check_safety)
             self._check_dig_tool(state, result)
         if not digs:
             card_hit("C-364", "夜间开局原地无可安全触及石块，挂起该站位采石")
@@ -5308,10 +5434,10 @@ class MineStone(Skill):
                                         break
                                 state.refresh_inventory(ex.client)
                                 remaining = want - self._collected(state, start_cobble)
-                                if remaining <= 0:
-                                    return
                                 if not dug_res.get("warning"):
                                     yield from self._maybe_upgrade_pick(ex, state, remaining)
+                                if remaining <= 0:
+                                    return
                                 self._check_dig_tool(state, dug_res)
                         if reobserve_stair:
                             continue
@@ -5345,10 +5471,10 @@ class MineStone(Skill):
                                 vc and vc.invalidate_radius(clear_pos, radius=1, dimension=dim)
                                 state.refresh_inventory(ex.client)
                                 remaining = want - self._collected(state, start_cobble)
-                                if remaining <= 0:
-                                    return
                                 if not dug_res.get("warning"):
                                     yield from self._maybe_upgrade_pick(ex, state, remaining)
+                                if remaining <= 0:
+                                    return
                                 self._check_dig_tool(state, dug_res)
                                 if bare(_get_block(ex, vc, clear_pos, dim, force=True).get("name")) not in AIR:
                                     raise Replan("阶梯净空发生变化，停止进入并重新观察")
@@ -5506,7 +5632,7 @@ class MineStone(Skill):
                     limit = min(_STONE_BATCH_SIZE, durability[0], remaining)
                     if best_pickaxe(state) == "wooden_pickaxe":
                         to_upgrade = _GEAR_NEEDS["stone_pickaxe"][2] - total_cobble(state)
-                        if (0 < to_upgrade < remaining - 2
+                        if (0 < to_upgrade <= remaining and (self.opening_kit or to_upgrade < remaining - 2)
                                 and _can_prepare_gear_wood(state, 0, 2, assume_no_table=False)):
                             limit = min(limit, to_upgrade)
                 positions = self._stone_work_face(ex, st, cur, target, cands, limit, vc=vc, dim=dim)
@@ -5544,10 +5670,10 @@ class MineStone(Skill):
                 continue
             state.refresh_inventory(ex.client)
             remaining = want - self._collected(state, start_cobble)
-            if remaining <= 0:
-                return
             if not dug_res.get("warning"):
                 yield from self._maybe_upgrade_pick(ex, state, remaining)
+            if remaining <= 0:
+                return
             self._check_dig_tool(state, dug_res)
             if self._collected(state, start_cobble) <= before_dig_count and dig_pos == positions[-1]:
                 bad_positions.update((bx, by, bz)

@@ -693,6 +693,7 @@ class SleepInBed(Skill):
     description = "夜间优先复用安全的床并确认实际睡眠"
     verified = "live"
     params = {"repeat": Param(bool, "已有进度时仍入睡跳过黑夜", default=False)}
+    ready_materials_only = False
 
     @classmethod
     def blocked(cls, state):
@@ -760,6 +761,9 @@ class SleepInBed(Skill):
             bed = _held_bed(state)
             if bed is None:
                 _fresh_bed_craft_status(ex, state)
+                if self.ready_materials_only and _wool_bed(state) is None:
+                    card_hit("C-372", "现场复核无床或同色羊毛不足，不转染色或剪羊")
+                    raise Replan("首镐前只用已核实的床或 3 块同色羊毛")
                 if not _plank_plan(state, 3):
                     yield from _craft_planks_from_log(ex, state)
                     if not _plank_plan(state, 3):
