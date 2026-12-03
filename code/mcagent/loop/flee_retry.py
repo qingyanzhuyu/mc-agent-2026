@@ -45,6 +45,7 @@ class _FleeOscillation:
 
 _stalls: WeakKeyDictionary[State, _FleeStall] = WeakKeyDictionary()
 _oscillations: WeakKeyDictionary[State, _FleeOscillation] = WeakKeyDictionary()
+_fast_stalls: WeakKeyDictionary[State, tuple[_Scope, _Cell]] = WeakKeyDictionary()
 
 
 def flee_hostile_isolated(state: State, st: dict, client) -> bool:
@@ -63,6 +64,20 @@ def flee_retry_scope(state: State) -> _Scope:
 def clear_flee_retry(state: State) -> None:
     _stalls.pop(state, None)
     _oscillations.pop(state, None)
+    _fast_stalls.pop(state, None)
+
+
+def mark_fast_flee_stall(state: State) -> None:
+    pos = state.st.get("pos")
+    if _move_position(pos):
+        _fast_stalls[state] = (flee_retry_scope(state), block_cell(pos))
+
+
+def take_fast_flee_stall(state: State) -> bool:
+    """Offer the planner one alternative dispatch, not a new flee cooldown."""
+    stall = _fast_stalls.pop(state, None)
+    pos = state.st.get("pos")
+    return stall is not None and _move_position(pos) and stall == (flee_retry_scope(state), block_cell(pos))
 
 
 def _uncleared_threat(state: State, st: dict) -> tuple[str, int] | None:
@@ -135,6 +150,7 @@ def flee_stall_active(state: State) -> bool:
 
 
 def record_flee_result(state: State, scope: _Scope, start: _Point | None, reason: str) -> None:
+    _fast_stalls.pop(state, None)
     pos = state.st.get("pos")
     if start is None or not _move_position(pos) or flee_retry_scope(state) != scope:
         clear_flee_retry(state)

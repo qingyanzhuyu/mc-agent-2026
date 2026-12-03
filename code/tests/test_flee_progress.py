@@ -153,6 +153,47 @@ class FleeProgressTests(unittest.TestCase):
                         with self.assertRaises(Replan):
                             drive(skill, ex, state)
 
+    def test_close_melee_retreats_into_clear_water_when_dry_routes_are_blocked(self):
+        class IsolatedBank(GridWorld):
+            def __init__(self, unsafe):
+                blocks = {(0, 62, 0): "stone", **{(x, 62, 0): "water" for x in (1, 2, 3)}}
+                if unsafe == "roof":
+                    blocks[1, 64, 0] = "stone"
+                super().__init__(pos=(0.5, 63, 0.5), blocks=blocks)
+                self.zombie = {"id": 7, "name": "zombie", "pos": [-4.2, 63.0, 0.5]}
+                self.st.update(health=1.0, nearest_hostile={**self.zombie, "dist": 4.7})
+                self.unsafe = unsafe
+
+            def get_entities(self, **_):
+                entities = [self.zombie]
+                if self.unsafe == "occupied":
+                    entities.append({"id": 8, "name": "zombie", "pos": [2.5, 63.0, 0.5]})
+                return {"entities": entities}
+
+            def control(self, **keys):
+                self.calls.append(("control", keys))
+                yaw = keys["yaw"]
+                x, y, z = self.st["pos"]
+                pos = [x - 2.0 * math.sin(yaw), y, z - 2.0 * math.cos(yaw)]
+                self.st.update(pos=pos, in_water=True, on_ground=False, submerged=False,
+                               nearest_hostile={**self.zombie, "dist": math.dist(pos, self.zombie["pos"])})
+                return {"pos": pos, "moved": 2.0}
+
+        for unsafe in (None, "occupied", "roof"):
+            with self.subTest(unsafe=unsafe):
+                world = IsolatedBank(unsafe)
+                ex, state = world.session()
+                skill = EmergencyEscape(intent="flee")
+                if unsafe is None:
+                    drive(skill, ex, state)
+                    self.assertEqual(ex.acts, ["control"])
+                    self.assertTrue(state.st["in_water"])
+                    self.assertGreater(state.pos[0], 2.0)
+                else:
+                    with self.assertRaisesRegex(Replan, "脱离未完成"):
+                        drive(skill, ex, state)
+                    self.assertEqual(ex.acts, [])
+
     def test_low_health_flee_timeout_with_no_retreat_is_not_completed(self):
         for start_dist, after_dist in ((8.9, 8.9), (8.9, 9.1), (10.0, 10.0)):
             with self.subTest(start_dist=start_dist, after_dist=after_dist):

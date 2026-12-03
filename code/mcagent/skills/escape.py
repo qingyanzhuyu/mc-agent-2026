@@ -4004,6 +4004,77 @@ def _flee_close_melee(
     return False
 
 
+def _try_melee_water_retreat(
+    ex: "Executor", state: "State", st: dict, threat: Sequence[float],
+    distance: float, cache: Any, dim: str,
+) -> Generator[dict, None, bool]:
+    """Walk off a blocked bank into an observed open lane, not into unknown water."""
+    pos = _valid_vec3(st.get("pos"))
+    scan = getattr(ex.client, "get_entities", None)
+    if (pos is None or st.get("on_ground") is not True or not nav_control.available(ex)
+            or not callable(scan) or st.get("on_fire") or st.get("in_vehicle")):
+        return False
+    px, _, pz = pos
+    fx, fy, fz = block_cell(pos)
+    origin = (fx, fz)
+    # 600ms of walking cannot cover three blocks on normal ground; check the full swept body.
+    sweeps = [(dx, dz, nav_control._sweep(pos, dx, dz, 3.0, half_width=_OBSERVED_HALF_WIDTH) - {origin})
+              for dx, dz in _CARDINALS if dx * (px - threat[0]) + dz * (pz - threat[2]) > 0]
+    read = _terrain_reader(
+        ex.client, cache, dim, ((x, y, z) for _, _, cols in sweeps for x, z in cols for y in range(fy - 1, fy + 2)),
+        reason="近战走投无路时核验临水短撤通道", need_props=_wet_or_snow_props, opaque=False,
+    )
+
+    def open_water_column(x: int, z: int) -> bool:
+        feet, floor = read((x, fy, z)), read((x, fy - 1, z))
+        feet_water = bare((feet or {}).get("name")) in ("water", "flowing_water")
+        floor_water = bare((floor or {}).get("name")) in ("water", "flowing_water")
+        return ((feet_water and (floor_water or is_safe_solid_floor(floor))
+                 or floor_water and _dry_shore_space(feet))
+                and _dry_shore_space(read((x, fy + 1, z))))
+
+    lanes = [(dx, dz) for dx, dz, cols in sweeps if all(open_water_column(x, z) for x, z in cols)]
+    if not lanes:
+        return False
+    try:
+        observed = scan(radius=12, types=["hostile"])
+    except ApiError as error:
+        if error.kind == FATAL:
+            raise
+        return False
+    entities = observed.get("entities") if isinstance(observed, Mapping) else None
+    if not isinstance(entities, list):
+        return False
+    threats = [(float(threat[0]), float(threat[2]))]
+    for entity in entities:
+        if not isinstance(entity, dict):
+            return False
+        name = bare(entity.get("name")).strip().lower()
+        point = _valid_vec3(entity.get("pos"))
+        if point is None or not name or name in _RANGED_HOSTILES or name in ("drowned", "creeper"):
+            return False
+        threats.append((point[0], point[2]))
+    for dx, dz in lanes:
+        if any(dx * (x - px) + dz * (z - pz) > 0 or math.hypot(x - px - dx, z - pz - dz) < 3.5
+               for x, z in threats):
+            continue
+        scope = state.world_scope()
+        yaw = math.atan2(-dx, -dz)
+        card_hit("C-825", "低血近战无干地退路，走入已核验且远离近敌的开阔水道")
+        result = ex.control(forward=True, yaw=yaw, ms=600, stop_on=("death",))
+        yield rec("control", result, yaw=yaw, ms=600, reason="melee_water_retreat")
+        if result.get("interrupted_by") == "stop":
+            raise Replan("临水近战撤离被抢占") from ApiError("interrupted", "stop")
+        if result.get("interrupted_by") == "death":
+            return False
+        after = _refresh_status(ex, state)
+        return (state.world_scope() == scope and after.get("alive") is not False
+                and after.get("in_water") and not after.get("submerged") and not after.get("in_lava")
+                and (not safety_proximity_hostile(state, after, filter_neutral=False)
+                     or short_range_flee_confirmed(pos, distance, after, min_moved=1.5)))
+    return False
+
+
 def _try_melee_pushback(
     ex: "Executor", state: "State", entity_id: int, cache: Any, dim: str,
 ) -> Generator[dict, None, bool]:
@@ -4309,6 +4380,9 @@ def _flee_hostile(
             return True
         if close_failed and not (is_ranged or is_creeper or in_water_init):
             # The close route exhausted its guarded exits. Don't retry with blind sprint/A*.
+            if (h_name and h_name != "drowned" and h_dist <= 6.0 and h_pos is not None
+                    and (yield from _try_melee_water_retreat(ex, state, st, h_pos, h_dist, cache, dim))):
+                return True
             if h_dist < 2.5 and type(entity_id := hostile.get("id")) is int:
                 return (yield from _try_melee_pushback(ex, state, entity_id, cache, dim))
             return False

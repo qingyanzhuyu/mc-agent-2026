@@ -722,12 +722,16 @@ class TestMainLoopSafetyIntentAck(unittest.TestCase):
         self.assertIsNone(state.safety_intent)
 
     def test_pinned_flee_replans_into_scout_without_acknowledging_failure(self) -> None:
+        clock = _FakeClock()
+
         class PinnedEscapeWorld(_LoopMockClient):
             def control(self, **keys: Any) -> dict:
+                clock.sleep(keys["ms"] / 1000)
                 return {"pos": list(self.st["pos"]), "moved": 0, "on_ground": False}
 
             def move_to(self, *args, rng=1, **kwargs) -> dict:
                 if rng == 2:
+                    clock.sleep(2.0)
                     raise ApiError("timeout", "Read timed out")
                 result = super().move_to(*args, rng=rng, **kwargs)
                 self.st.pop("nearest_hostile", None)
@@ -751,6 +755,7 @@ class TestMainLoopSafetyIntentAck(unittest.TestCase):
             client, state, ex, planner,
             config=LoopConfig(max_steps=20, idle_sleep_s=0, enable_monitor=False, enable_roadside_scan=False),
             log=logs.append,
+            clock=clock, sleep=clock.sleep,
         )
         with patch("mcagent.skills.base.time.time", return_value=1000.0):
             res = loop.run()
@@ -763,7 +768,19 @@ class TestMainLoopSafetyIntentAck(unittest.TestCase):
         ))
 
     def test_pinned_creeper_in_trigger_range_replans_into_scout(self) -> None:
-        client = _PinnedCreeperTunnel()
+        clock = _FakeClock()
+
+        class TimedPinnedCreeper(_PinnedCreeperTunnel):
+            def control(self, **keys: Any) -> dict:
+                clock.sleep(keys["ms"] / 1000)
+                return super().control(**keys)
+
+            def move_to(self, *args, rng=1, **kwargs) -> dict:
+                if rng == 2:
+                    clock.sleep(1.0)
+                return super().move_to(*args, rng=rng, **kwargs)
+
+        client = TimedPinnedCreeper()
         ex, state = client.session()
         planner = CampaignPlanner(
             mode="campaign", strategy="rule", min_verified="offline",
@@ -774,6 +791,7 @@ class TestMainLoopSafetyIntentAck(unittest.TestCase):
             client, state, ex, planner,
             config=LoopConfig(max_steps=20, idle_sleep_s=0, enable_monitor=False, enable_roadside_scan=False),
             log=logs.append,
+            clock=clock, sleep=clock.sleep,
         )
         with patch("mcagent.skills.base.time.time", return_value=1000.0):
             res = loop.run()
@@ -830,6 +848,7 @@ class TestMainLoopSafetyIntentAck(unittest.TestCase):
                         started.append(self.name)
                         yield from super().run(ex, state)
                         if state.refresh_status(ex.client, max_age_s=0)["nearest_hostile"]["dist"] <= 6:
+                            clock.sleep(1.0)  # This case exercises dispatch after an ordinary cooldown.
                             raise Replan("脱离未完成：敌对生物仍处于近战威胁距离")
 
                 class InterruptedScout(_MockScoutIsland):

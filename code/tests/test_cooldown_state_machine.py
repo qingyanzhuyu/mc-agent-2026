@@ -222,7 +222,7 @@ class CooldownStateMachineTests(unittest.TestCase):
                 self.assertEqual(observed_delays, expected_seq)
                 self.assertEqual(clock.sleeps, [0.5] if duration < 1.0 else [])
 
-    def test_physical_escape_interrupts_keep_only_ordinary_cooldown(self) -> None:
+    def test_fast_physical_escape_interrupts_bypass_retry_delay(self) -> None:
         for hazard, intent, error_code, expect_backoff in (
             ({"submerged": True, "oxygen": -1}, "surface", "interrupted", False),
             ({"submerged": True}, "surface", "interrupted", False),
@@ -247,10 +247,39 @@ class CooldownStateMachineTests(unittest.TestCase):
                         state.set_status({**state.st, **hazard, "health": hp})
                         escape = EmergencyEscape(intent=intent)
                         delay = loop._finish_skill_attempt(escape, "replan", error_code, 0.8)
-                        self.assertTrue(escape.is_cooling(state))
-                        clock.advance(escape.cooldown_s)
+                        self.assertFalse(escape.is_cooling(state))
                     self.assertEqual(delay, 0.5 if expect_backoff else 0.0)
-                    self.assertEqual(escape.is_cooling(state), expect_backoff)
+                    self.assertFalse(escape.is_cooling(state))
+
+    def test_instant_flee_failures_leave_escape_available_and_offer_one_scout(self) -> None:
+        clock = _FakeClock()
+        client = _StubClient()
+        state = _make_state()
+        state.set_status({
+            **state.st, "health": 1.0,
+            "nearest_hostile": {"id": 7, "name": "zombie", "dist": 4.7, "pos": [-4.7, 64.0, 0.0]},
+        })
+        state.set_safety_intent({"kind": "flee"})
+        planner = CampaignPlanner(strategy="legacy",
+                                  registry={"emergency_escape": EmergencyEscape, "scout_island": ScoutIsland})
+        loop = MainLoop(client, state, _StubExecutor(client), planner, clock=clock, log=lambda *_: None)
+        reason = "脱离未完成：敌对生物仍处于近战威胁距离，水平位移不足 0.35m"
+        with _patch_clock(clock):
+            for attempt in range(4):
+                escape = EmergencyEscape(intent="flee")
+                try:
+                    raise Replan(reason)
+                except Replan as error:
+                    delay = loop._finish_skill_attempt(escape, "replan", "replan", 0.0, error_msg=str(error))
+                self.assertFalse(escape.is_cooling(state))
+                self.assertEqual(delay, 0.5 if attempt >= 2 else 0.0)
+                if attempt < 3:
+                    expected = "scout_island" if attempt == 2 else "emergency_escape"
+                    self.assertEqual(planner.rules._choose_safety_escape(state).skill.name, expected)
+                    self.assertEqual(planner.rules._choose_safety_escape(state).skill.name, "emergency_escape")
+            # An unavailable scout must not keep the emergency skill out of dispatch.
+            del planner.registry["scout_island"]
+            self.assertEqual(planner.rules._choose_safety_escape(state).skill.name, "emergency_escape")
 
     # ------------------------------------------------------------------
     # 2. 同位冷却空转 3 层状态机：local_retry -> relocate -> goal_abandoned -> goal_b
@@ -815,6 +844,7 @@ class CooldownStateMachineTests(unittest.TestCase):
             cooldown_s = 1.0
 
             def run(self, _ex, _st):
+                clock.advance(1.0)
                 yield rec("escape")
 
             def verify_done(self, st, before_counts):

@@ -334,6 +334,7 @@ class StalledFlee(Skill):
     cooldown_s = 1.0
 
     def run(self, ex, state):
+        ex.client.now += 1.0  # Exercise the terrain retry budget, not instantaneous failure.
         yield rec("move_to", ex.move_to(pos=state.pos))
         raise Replan(ex.client.escape_error)
 
@@ -467,7 +468,9 @@ class RelogLoopTests(unittest.TestCase):
         self.dispatch_escape()
         self.world.escape_error = "未找到可确认的安全退路"
         self.world.stop_released = False
-        self.loop.run()
+        self.loop.config.max_seconds = 0.5
+        with patch("time.monotonic", side_effect=lambda: self.world.now):
+            self.loop.run()
         self.assertNotIn("disconnect", [name for name, _ in self.world.calls])
         self.world.stop_released = True
         self.world.now += 15.0
@@ -497,6 +500,24 @@ class RelogLoopTests(unittest.TestCase):
         self.loop.config.failure_cooldown_cap_s = 0.0
         self.loop.config.idle_sleep_s = 0.0
         return self.loop.run()
+
+    def test_instant_close_flee_failures_reach_third_attempt_before_scout(self):
+        self.dispatch_escape()
+        self.world.st["health"] = 1.0
+        self.world.set_mobs([mob("zombie", 1, 4.7)])
+        self.world.escape_error = "脱离未完成：敌对生物仍处于近战威胁距离，水平位移不足 0.35m"
+        self.planner.registry["scout_island"] = EscapeScout
+        self.loop.config.enable_mob_relog = False
+        self.loop.config.max_steps = 1
+
+        self.loop.config.max_seconds = 1.0
+        with patch("time.monotonic", side_effect=lambda: self.world.now):
+            result = self.loop.run()
+
+        self.assertEqual(result.skills_replan, 3)
+        self.assertEqual(result.stop_reason, "max_steps_reached")
+        self.assertEqual([args["pos"] for name, args in self.world.calls if name == "move_to"],
+                         [[ORIGIN[0] - 2, *ORIGIN[1:]]])
 
     def test_two_zero_progress_failures_switch_to_scout_with_relog_disabled(self):
         self.run_stalled_flee(scout=True, relog=False)

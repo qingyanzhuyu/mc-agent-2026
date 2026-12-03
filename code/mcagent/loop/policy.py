@@ -116,7 +116,7 @@ from .diamond_push import (
     DIAMOND_GEAR_PHASES, FULL_DIAMOND_ARMOR, SMALL_GOALS, deep_descent_restock_needed, diamond_departure_supply,
     diamond_push_ready, diamond_survival_ready, next_core_gear_upgrade,
 )
-from .flee_retry import flee_hostile_isolated, flee_stall_active
+from .flee_retry import flee_hostile_isolated, flee_stall_active, take_fast_flee_stall
 from .floating_surface import FloatingSurfaceBudget
 from .gear_table_wait import GearTableBlocked, gear_table_block
 from .goal_environment import goal_env_hold, record_goal_env_failure
@@ -2056,7 +2056,11 @@ class RulePlanner:
         ):
             if (step := CoveredWaterRetreat.choose(state, read_block)) is not None:
                 return PlanDecision(step, "rule", "有顶水路冷却期间尝试已核验短步", safety_escape=True)
-        if esc is not None:
+        fast_scout = None
+        if (allow_scout and not mine_wait and not physical_hazard and intent == "flee"
+                and take_fast_flee_stall(state)):
+            fast_scout = self._try_make("scout_island", {"radius": 24}, state)
+        if esc is not None and fast_scout is None:
             if floating:
                 self._floating_surface.dispatch(state)
             if resume_covered:
@@ -2074,8 +2078,10 @@ class RulePlanner:
         if not mine_wait and allow_scout:  # Scout may recurse into the mine exit or edit blocks on an unverified stance.
             # 应急技能不可用或在冷却：优先换 scout 的地形脱困路线。
             radius = 16 if intent in ("surface", "douse", "escape_lava") else 24
-            sc = self._try_make("scout_island", {"radius": radius}, state)
+            sc = fast_scout or self._try_make("scout_island", {"radius": radius}, state)
             if sc is not None:
+                if fast_scout is not None:
+                    card_hit("C-825", "三次快失败后改派一次可用的探路脱险")
                 if stalled_flee:
                     card_hit("C-343", "同格逃生退避期间改派安全探路脱险")
                 if fight is not None:

@@ -59,7 +59,8 @@ from .auditor import SoakObserver
 from .bed_dispatch import bed_window_pause
 from .canopy_recovery import CanopyRecovery
 from .flee_retry import (
-    clear_flee_retry, flee_oscillation_active, flee_retry_scope, flee_stall_active, record_flee_result,
+    clear_flee_retry, flee_oscillation_active, flee_retry_scope, flee_stall_active, mark_fast_flee_stall,
+    record_flee_result,
 )
 from .gear_table_wait import observe_gear_table_wait
 from .goals import GOAL_MAP, GoalSpec, is_goal_achieved, normalize_goal_ids
@@ -897,7 +898,12 @@ class MainLoop:
         if outcome != "env_blocked" and not session_interrupted and isinstance(self.planner, CampaignPlanner):
             self.planner.rules.clear_observation_streak(skill.attempted_scope)
         cooldown_s = None
-        if outcome != "completed" and ordinary_cooldown:
+        fast_failure = (not session_interrupted and outcome != "completed" and elapsed_s < 1.0
+                        and self.state.get_in_wall() is None)
+        fast_escape = fast_failure and skill.name == "emergency_escape"
+        if fast_escape and ordinary_cooldown:
+            card_hit("C-825", "应急技能快失败后不写入冷却")
+        elif outcome != "completed" and ordinary_cooldown:
             cap = self.config.failure_cooldown_cap_s
             if path_streak >= 3:
                 cooldown_s = 3 * skill.cooldown_s if cap is None else min(cap, 1.5 * skill.cooldown_s)
@@ -905,8 +911,7 @@ class MainLoop:
                 cooldown_s = skill.cooldown_s if cap is None else min(cap, skill.cooldown_s)
 
         delay = 0.0
-        if (session_interrupted or outcome == "completed" or elapsed_s >= 1.0
-                or self.state.get_in_wall() is not None):
+        if not fast_failure:
             self._fast_fail_streak = None
         elif skill.name == "emergency_escape" and error_code == "interrupted" and (
             (st := self.state.st).get("on_fire")
@@ -915,11 +920,18 @@ class MainLoop:
             card_hit("C-362", "物理险情持续时，应急中断不计入快失败退避")
             self._fast_fail_streak = None
         else:
-            key = (skill.name, skill.attempted_scope, outcome, error_code)
+            key = (skill.name, skill.attempted_scope, "", "") if fast_escape else (
+                skill.name, skill.attempted_scope, outcome, error_code
+            )
             previous = self._fast_fail_streak
             streak = previous[1] + 1 if previous is not None and previous[0] == key else 1
             self._fast_fail_streak = (key, streak)
-            if streak >= 3:
+            if streak >= 3 and fast_escape:
+                delay = 0.5
+                if skill.args.get("intent") == "flee":
+                    mark_fast_flee_stall(self.state)
+                    card_hit("C-825", "连续快失败，允许下轮尝试一次逃生兜底但不封锁应急技能")
+            elif streak >= 3:
                 delay = 0.5 * 2 ** min(streak - 3, 4)
                 cooldown_s = max(cooldown_s or 0.0, skill.cooldown_s, min(30.0, 4.0 * streak))
                 self.log(f"[loop] 快失败退避 {skill.name} ({outcome}/{error_code}) ×{streak}: "
@@ -2560,8 +2572,10 @@ class MainLoop:
                         if failed_name == "emergency_escape" or getattr(decision, "safety_escape", False):
                             self._acknowledge_safety_intent(completed=False)
                         if flee_scope is not None:
+                            # Fast failures use the one-shot dispatch fallback, not the terrain cooldown.
+                            reason = "" if needs_session_recovery or skill_dt < 1.0 else str(e)
                             record_flee_result(
-                                self.state, flee_scope, skill_start_pos, "" if needs_session_recovery else str(e),
+                                self.state, flee_scope, skill_start_pos, reason,
                             )
                         if relog_flee and not needs_session_recovery and not self._is_dead_now() and (
                             "脱离未完成" in str(e) or "未找到可确认的安全退路" in str(e)
@@ -2712,8 +2726,9 @@ class MainLoop:
                     if not in_wall_escape and (finished_name == "emergency_escape" or getattr(decision, "safety_escape", False)):
                         self._acknowledge_safety_intent(completed=ok)
                     if flee_scope is not None:
+                        reason = "" if self._is_dead_now() or skill_dt < 1.0 else post_err
                         record_flee_result(
-                            self.state, flee_scope, skill_start_pos, "" if self._is_dead_now() else post_err,
+                            self.state, flee_scope, skill_start_pos, reason,
                         )
                     if relog_flee:
                         if ok:
