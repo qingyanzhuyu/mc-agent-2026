@@ -1787,6 +1787,38 @@ class DiamondTests(unittest.TestCase):
 
         self.assertEqual(ex.acts, ["dig"])
 
+    def test_night_shaft_resumes_daytime_descent_at_dawn_despite_hostile_behind_rock(self):
+        entry, origin = (-1, -51, 0), (0, -52, 0)
+        first, bottom = (1, -53, 0), (2, -54, 0)
+        diamond = (2, -53, -1)
+        blocks = {(x, y, z): "deepslate" for x in range(-3, 6)
+                  for y in range(-57, -47) for z in range(-4, 5)}
+        for x, y, z in (entry, origin):
+            for dy in (0, 1, 2):
+                blocks[(x, y + dy, z)] = "air"
+        # Only daytime work can mine this face: the diamond borders a natural cave.
+        blocks.update({diamond: "deepslate_diamond_ore", (2, -53, -2): "cave_air"})
+        world = ProspectWorld(start=(0.5, -52.0, 0.5), blocks=blocks, exposures={bottom: (diamond,)})
+        world.picks[IRON] = 50
+        world.st.update(is_day=False, time_of_day=15000)
+        ex, state = world.session()
+        memo_for(state).set_mine_shaft(entry, lowest_pos=origin, heading=(1, 0), route=(entry, origin))
+
+        def descend(world, *, pos, **kwargs):
+            world.st["pos"] = pos
+            if tuple(map(floor, pos)) == first:
+                world.st.update(is_day=True, time_of_day=1490,
+                                nearest_hostile={"id": 1, "name": "zombie", "dist": 5.0})
+            return {"pos": pos}
+
+        world.queue("move_to", descend, descend)
+        steps = drive(MineDiamond(count=1), ex, state)
+
+        self.assertEqual([tuple(map(floor, row["pos"])) for row in steps if row["op"] == "move_to"],
+                         [first, bottom])
+        self.assertEqual(state.count("diamond"), 1)
+        self.assertNotIn(diamond, world.blocks)
+
     def _sealed_diamond_pit(self, *, cap="cobblestone", pick_uses=20):
         cap_pos = (0, -51, 0)
         blocks = {(x, y, z): "deepslate" for x in range(-3, 4)
