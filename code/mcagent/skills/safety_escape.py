@@ -117,6 +117,10 @@ def _active_safety_kind(state: Any) -> str:
     return raw.strip().lower() if isinstance(raw, str) else ""
 
 
+def _airborne(st: Mapping[str, Any]) -> bool:
+    return st.get("on_ground") is False or st.get("in_air") is True
+
+
 def _resolve_escape_hazard_step() -> Optional[Callable[..., Generator[dict, None, bool]]]:
     """懒加载 L2 脱险原语，避免未就绪或循环导入时阻塞模块加载。"""
     try:
@@ -239,12 +243,13 @@ class EmergencyEscape(Skill):
     _wall_cleared: bool = False
     _contact_fire: bool = False
     _read_surface_block: BlockReader | None = None
+    _surface_started_wet: bool = False
     _surface_from_below: bool = False
     _surface_boat_id: int | None = None
     _night_open_water: bool = False
 
     @staticmethod
-    def _has_active_hazard(state: Any) -> bool:
+    def _has_active_hazard(state: Any, st: dict[str, Any]) -> bool:
         if callable(get_in_wall := getattr(state, "get_in_wall", None)) and get_in_wall() is not None:
             return True
         if isinstance(state, State) and state.has_contact_fire():
@@ -252,7 +257,6 @@ class EmergencyEscape(Skill):
         kind = _active_safety_kind(state)
         if kind and kind != "surface":
             return True
-        st = _state_dict(state)
         if st.get("in_water") or st.get("submerged") or st.get("in_lava") or st.get("on_fire"):
             return True
         hostile = safety_proximity_hostile(state, st, filter_neutral=False)
@@ -266,17 +270,36 @@ class EmergencyEscape(Skill):
 
     @classmethod
     def blocked(cls, state) -> str:
-        return "" if cls._has_active_hazard(state) else "当前无紧急安全风险"
+        st = _state_dict(state)
+        return "" if _airborne(st) or cls._has_active_hazard(state, st) else "当前无紧急安全风险"
 
     def can_start(self, state) -> bool:
-        if self.args["intent"] == "in_wall":
+        intent = self.args["intent"]
+        if intent == "in_wall":
             return state.get_in_wall() is not None
-        if self.args["intent"] == "douse" and isinstance(state, State):
+        st = _state_dict(state)
+        if intent == "surface":
+            if st.get("in_water") or st.get("submerged"):
+                return True
+            if self._has_active_hazard(state, st):
+                card_hit("C-887", "干地上的其他险情不再放行上浮意图")
+            return False
+        if intent == "flee":
+            active = self._has_active_hazard(state, st)
+            if _airborne(st) or _active_safety_kind(state) == "void_risk":
+                if not active:
+                    card_hit("C-887", "无近敌但已离地，允许逃生技能尝试安全落地")
+                return True
+            if active and not safety_proximity_hostile(state, st, filter_neutral=False):
+                card_hit("C-887", "无敌怪或落地风险，拒绝其他险情触发逃敌")
+                return False
+            return active
+        if intent == "douse" and isinstance(state, State):
             from .escape import passive_douse_deferred
 
-            if passive_douse_deferred(state, state.snapshot()):
+            if passive_douse_deferred(state, st):
                 return False
-        return self._has_active_hazard(state)
+        return self._has_active_hazard(state, st)
 
     def run(self, ex, state):
         intent = self.args["intent"]
@@ -298,6 +321,7 @@ class EmergencyEscape(Skill):
             if intent == "surface":
                 from .escape import open_water_surface_cooling
 
+                self._surface_started_wet = bool(st.get("in_water") or st.get("submerged"))
                 self._surface_from_below = bool(st.get("submerged") or (
                     st.get("in_water") and head_in_water(st, self._read_surface_block) is True
                 ))
@@ -313,8 +337,7 @@ class EmergencyEscape(Skill):
 
                 # Capture why we started before /status refresh can replace the airborne sample.
                 self._landing_recovery = not hostile and (
-                    st.get("on_ground") is False or st.get("in_air") is True
-                    or _active_safety_kind(state) == "void_risk"
+                    _airborne(st) or _active_safety_kind(state) == "void_risk"
                 )
 
                 name = bare(hostile.get("name")).strip().lower() if isinstance(hostile, Mapping) else ""
@@ -421,6 +444,9 @@ class EmergencyEscape(Skill):
             return "" if self._wall_cleared and state.get_in_wall() is None else "窒息未解除：尚未确认净空且无新受伤"
 
         if intent == "surface":
+            if not self._surface_started_wet:
+                card_hit("C-887", "上浮起步时身体和头部均未在水中，拒绝干地假完成")
+                return "上浮未完成：起始未在水中"
             vehicle = st.get("in_vehicle")
             if (self._surface_boat_id is not None and isinstance(vehicle, Mapping)
                     and vehicle.get("id") == self._surface_boat_id and st.get("submerged") is False):

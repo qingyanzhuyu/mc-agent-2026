@@ -581,7 +581,18 @@ class EmergencyEscapeSkillTests(unittest.TestCase):
 
         # surface
         sk_surface = make("emergency_escape", {"intent": "surface"})
-        self.assertEqual(sk_surface.verify_done(_state_with(in_water=False, submerged=False, on_ground=True), {}), "")
+        water = ScriptedWorld()
+        water.st.update(in_water=True, submerged=False, on_ground=False)
+
+        def reach_land(world, **_):
+            world.st.update(in_water=False, on_ground=True)
+            return {}
+
+        water.queue("control", reach_land, {})
+        ex, state = water.session()
+        with patch("mcagent.skills.safety_escape._resolve_escape_hazard_step", return_value=None):
+            drive(sk_surface, ex, state)
+        self.assertEqual(sk_surface.verify_done(state, {}), "")
         self.assertNotEqual(sk_surface.verify_done(_state_with(in_water=False, submerged=False, on_ground=False), {}), "")
         self.assertNotEqual(sk_surface.verify_done(_state_with(in_water=True, submerged=True, oxygen=20), {}), "")
         # A false submerged flag plus oxygen alone is not a geometric observation.

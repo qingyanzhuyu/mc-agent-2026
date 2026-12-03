@@ -2086,16 +2086,20 @@ class TestWaterSafetyDispatch(unittest.TestCase):
                     else:
                         read.assert_called_once_with(world, cell, force=True)
 
-    def test_surface_verifier_without_bound_reader_cannot_infer_surface_from_height(self) -> None:
+    def test_surface_verifier_requires_an_observed_wet_start(self) -> None:
         world = EscapeWorld(pos=(0.5, 64.0, 0.5), in_water=True)
         _, state = world.session()
         skill = EmergencyEscape(intent="surface")
         self.assertTrue(skill.verify_done(state))
         state.set_status({**state.snapshot(), "in_water": False})
-        self.assertEqual(skill.verify_done(state), "")
+        self.assertTrue(skill.verify_done(state))
 
     def test_surface_geometry_propagates_fatal_api_errors(self) -> None:
-        world = EscapeWorld(pos=(0.5, 62.2, 0.5), blocks={(0, 62, 0): "stone"})
+        blocks = _basin_blocks()
+        _normal_shore(blocks)
+        world = EscapeWorld(blocks=blocks, in_water=True)
+        world.st["on_ground"] = False
+        world.on_move = lambda _: world.st.update(in_water=False, on_ground=True)
         ex, state = world.session()
         skill = EmergencyEscape(intent="surface")
         drive(skill, ex, state)
