@@ -199,7 +199,6 @@ class FurnaceLease:
     food_approach_backoff: tuple[float, Point3] | None = field(default=None, repr=False, compare=False)
     _window_retry_at: float | None = field(default=None, repr=False, compare=False)
     burn_fuel: str | None = None  # Transient hint; a restored lease can still be collected.
-    newly_placed: bool = False  # Only live placement evidence authorizes optional reclamation.
 
 
 class FurnaceLeaseBook:
@@ -220,7 +219,6 @@ class FurnaceLeaseBook:
         consumer: str = "", returns_empty_bucket: bool = False, reservation_book: Any = None,
         state: State | None = None, fuel_item: str | None = None, fuel_count: int = 0,
         burn_fuel: str | None = None,
-        newly_placed: bool = False,
     ) -> FurnaceLease:
         """Validate, register, and optionally transfer stock reservations into transit."""
         cell, dim = _norm_pos(pos), _norm_dim(dimension)
@@ -237,7 +235,7 @@ class FurnaceLeaseBook:
             pos=cell, dimension=dim, station_kind=kind, input_item=raw_input,
             expected_output=exp_out, count=count, started_at=started, ready_at=ready,
             consumer=str(consumer), returns_empty_bucket=bool(returns_empty_bucket),
-            burn_fuel=burn_fuel, newly_placed=newly_placed,
+            burn_fuel=burn_fuel,
         )
         with self._lock:
             self._leases[(dim, cell)] = lease
