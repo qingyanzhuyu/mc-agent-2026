@@ -671,15 +671,17 @@ def _check_local_ore_drift(ex: "Executor", st: Mapping[str, Any], dim: str, expe
             uphill = dest[1] > src[1]
             upper, lower = (dest, src) if uphill else (src, dest)
             rise = upper[1] - lower[1]
+            horizontal = abs(dest[0] - src[0]) + abs(dest[2] - src[2])
             if rise == 1 and _stair_edge(upper, lower):
                 dry = _dry_reentry_cells(ex, upper, (lower,))
                 if dry and uphill:
                     card_hit("C-662", "顺采后退上一级，复核矿阶干燥承重后保留已采数量")
-            elif (dim == "overworld" and rise <= 2
-                  and abs(dest[0] - src[0]) + abs(dest[2] - src[2]) <= 2
+            elif (dim == "overworld" and rise <= 3 and horizontal <= 4
                   and is_in_known_mine(ex.state, current, recorded_only=True)):
                 dry = _dry_edge(ex, current, current, {}, force=True) is not None
-                if dry:
+                if dry and (rise > 2 or horizontal > 2):
+                    card_hit("C-758", "顺采偏移至扩展范围内的已知矿梯，鲜查干燥承重后保留本趟")
+                elif dry:
                     card_hit("C-740", "顺采偏移至两格内已知矿道，鲜查干燥承重后保留本趟")
     if not dry:
         raise Replan("顺手采矿后未确认邻近矿道站位安全")
@@ -851,6 +853,40 @@ def _walk_edge(
     if finish != start:
         raise Replan("短步移动未确认预定落脚格") from move_miss
     return None
+
+
+def _recover_step_drift(
+    ex: "Executor", st: dict, dim: str, expected: Point3, trail: list[Point3],
+) -> None:
+    current = feet_pos(st)
+    evidence: dict[Cell, dict] = {}
+    if _dry_edge(ex, current, current, evidence, force=True) is None:
+        raise Replan("顺手采矿期间离开已确认的矿道站位")
+
+    here, there = block_cell(current), block_cell(expected)
+    if here[1] == there[1]:
+        steps = abs(here[0] - there[0]) + abs(here[2] - there[2])
+        if steps <= 2:
+            anchor = trail[-1]
+            path = _plan_route(
+                ex, st, lambda status, _: block_cell(status["pos"]) == there, origin=anchor,
+                radius=3.0, steps=steps, aim=there, evidence=evidence,
+            )
+            if path is not None and (path or _dry_edge(ex, current, anchor, evidence, force=True) is not None):
+                # Add only proven level edges; _retrace will walk them back to the old trail.
+                trail.extend(reversed(path[:-1]))
+                trail.append(current)
+                card_hit("C-758", "支道开凿后干燥逼近，补齐返程短步后保留已采数量")
+                return
+        from .mine_return import is_in_known_mine
+
+        if dim != "overworld" or not is_in_known_mine(ex.state, current, recorded_only=True):
+            raise Replan("顺手采矿期间离开已确认的矿道站位")
+
+    # No verified level return edge. Stop on the proven mine landing instead of inventing one.
+    _check_local_ore_drift(ex, st, dim, expected)
+    trail[:] = [current]
+    card_hit("C-758", "支道开凿后落到已核验矿道，原地停手并保留已采数量")
 
 
 def _retrace(
@@ -1063,7 +1099,8 @@ def mine_reachable_ores_and_record(
     """Return confirmed breaks, recording sightings even when mining is disallowed.
 
     Short steps approach and collect on proven dry ground, discover exposed veins,
-    then retrace to the same entry stance. Step-mode ``max_mine`` and ``vein_cap``
+    then retrace to the same entry stance unless a dig ends on a verified mine
+    landing without a level return edge. Step-mode ``max_mine`` and ``vein_cap``
     limit dig attempts, including failed digs. ``candidates`` supplies memo
     locations, not new sightings. ``collect_in_place=False`` disables pickup.
     In-place digs stop rather than continue mining after a verified local drift.
@@ -1159,13 +1196,18 @@ def mine_reachable_ores_and_record(
         if (state.world_scope() != scope or _preempted(ex, state, epoch) or _hurt(before, st)
                 or st.get("alive") is False or _status_dimension(st, dim) != dim):
             raise Replan("interrupted: 顺手采矿期间受伤、死亡、切换维度或被抢占")
+        safe = _safe_status(st, dim, grounded=allow_step)
         displaced = expected is not None and not _at(st, expected)
         if displaced:
-            if not after_dig or len(trail) > 1:
+            if not after_dig:
                 raise Replan("顺手采矿期间离开已确认的矿道站位")
-            # Step mode can also dig from its entry without taking an ore detour.
-            _check_local_ore_drift(ex, st, dim, expected)
-        safe = _safe_status(st, dim, grounded=allow_step)
+            if len(trail) > 1:
+                if not safe:
+                    raise Replan("顺手采矿期间离开已确认的矿道站位")
+                _recover_step_drift(ex, st, dim, expected, trail)
+            else:
+                # Step mode can also dig from its entry without taking an ore detour.
+                _check_local_ore_drift(ex, st, dim, expected)
         if not safe and (after_dig or len(trail) > 1):
             raise Replan("interrupted: 顺手采矿后矿道站位不再安全")
         if safe:

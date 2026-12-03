@@ -346,6 +346,82 @@ class MineStairRetreatTests(unittest.TestCase):
                 self.assertEqual(state.count("coal"), 1)
                 self.assertEqual(state.pos, landing)
 
+    def test_ore_pickup_can_retreat_three_steps_on_recorded_mine_stairs(self):
+        coal = (1, 52, 0)
+        route = [(x + 0.5, float(52 - x), 0.5) for x in range(-4, 1)]
+
+        class PickupWorld(IronWorld):
+            def dig(self, pos, collect=True, *, stop_on=None):
+                result = super().dig(pos, collect=collect, stop_on=stop_on)
+                if collect and tuple(pos) == coal:
+                    self.st["pos"] = list(route[1])
+                return result
+
+        world = PickupWorld(items={"stone_pickaxe": 1},
+                            blocks={**{(x, 51 - x, 0): "stone" for x in range(-4, 1)}, coal: "coal_ore"})
+        world.st["pos"] = list(route[-1])
+        ex, state = world.session()
+        record_mine_trail(state, route, scope=state.world_scope(), dry_descent=True, surface_entry=True)
+
+        def sweep():
+            mined = yield from mine_reachable_ores_and_record(
+                ex, state, blocks=[{"name": "coal_ore", "pos": coal}],
+            )
+            self.assertEqual(mined, 1)
+
+        drive(sweep(), ex)
+        self.assertEqual(state.count("coal"), 1)
+        self.assertEqual(tuple(state.pos), route[1])
+
+    def test_ore_sweep_retraces_after_dry_dig_approach_but_rejects_unsafe_drift(self):
+        coal = (5, 65, 0)
+        origin = (0.5, 64.0, 0.5)
+
+        class ApproachWorld(IronWorld):
+            def dig(client, pos, collect=True, *, stop_on=None):
+                self.assertEqual(tuple(client.st["pos"]), (1.5, 64.0, 0.5))
+                self.assertFalse(collect)
+                result = super().dig(pos, collect=collect, stop_on=stop_on)
+                client.st["pos"] = list(landing)
+                if unsafe == "no_floor":
+                    x, y, z = block_cell(landing)
+                    client.blocks.pop((x, y - 1, z))
+                elif unsafe == "airborne":
+                    client.st["on_ground"] = False
+                elif unsafe == "disconnected":
+                    del client.blocks[(1, 63, 1)], client.blocks[(2, 63, 0)]
+                return result
+
+        for landing, unsafe in (
+            ((2.5, 64.0, 0.5), None),
+            ((2.5, 64.0, 1.5), None),
+            ((2.5, 64.0, 0.5), "no_floor"),
+            ((2.5, 64.0, 0.5), "airborne"),
+            ((2.5, 64.0, 1.5), "disconnected"),
+            ((4.5, 64.0, 0.5), "off_route"),
+        ):
+            with self.subTest(landing=landing, unsafe=unsafe):
+                world = ApproachWorld(items={"stone_pickaxe": 1}, blocks={coal: "coal_ore"})
+                world.st["pos"] = list(origin)
+                ex, state = world.session()
+
+                def sweep():
+                    mined = yield from mine_reachable_ores_and_record(
+                        ex, state, blocks=[{"name": "coal_ore", "pos": coal}], allow_step=True,
+                        collect_in_place=False,
+                    )
+                    self.assertEqual(mined, 1)
+
+                if unsafe is not None:
+                    with self.assertRaisesRegex(Replan, "顺手采矿期间离开已确认的矿道站位"):
+                        drive(sweep(), ex)
+                    self.assertEqual(tuple(state.pos), landing)
+                else:
+                    steps = drive(sweep(), ex)
+                    self.assertEqual(steps[-1]["reason"], "ore_sweep_return")
+                    self.assertEqual(tuple(state.pos), origin)
+                    self.assertEqual(state.count("coal"), 1)
+
     def test_field_support_contains_mining_support(self):
         self.assertEqual(SOLID_SUPPORT - _KNOWN_SUPPORT, set())
 

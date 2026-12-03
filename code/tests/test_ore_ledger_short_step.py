@@ -210,9 +210,11 @@ class OreLedgerShortStepTests(unittest.TestCase):
             world.st["pos"][0] += 0.6
 
         world.after_dig = after_dig
-        with self.assertRaises(Replan):
-            self.sweep(world, ore, allow_step=True)
-        self.assertEqual([op for op, _ in world.calls], ["move_to", "equip", "dig"])
+        count, steps, state = self.sweep(world, ore, allow_step=True)
+        self.assertEqual(count, 1)
+        self.assertEqual([step["pos"] for step in steps if step.get("reason") == "ore_sweep_return"],
+                         [[1.5, 64.0, 0.5], [0.6, 64.0, 0.5]])
+        self.assertEqual(tuple(state.pos), (0.6, 64.0, 0.5))
 
     def test_covered_diagonal_is_not_mined_or_recorded(self):
         seed, hidden = (1, 65, 0), (2, 66, 1)
