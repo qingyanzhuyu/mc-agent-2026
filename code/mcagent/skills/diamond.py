@@ -19,7 +19,8 @@ from .field import DropNotCollected, _slot_item, equip_item, mine_block_batch, p
 from .iron_lava import _approach_safe as _safe_lava_stance, _lava_source
 from .items import AIR, NAV_FAIL_CODES, PICKAXE_ORDER, PLACEABLE_BLOCKS, bare
 from .mine_return import (
-    _dry_reentry_cells, _stair_edge, carve_crafting_table_recess, continuing_dry_descent, has_open_mine_ceiling,
+    _dry_reentry_cells, _natural_mine_roof, _stair_edge, carve_crafting_table_recess,
+    continuing_dry_descent, has_open_mine_ceiling,
     is_in_known_mine, prepare_crafting_table_spot, record_mine_trail, recorded_mine_waypoints,
 )
 from .mine_shaft import (
@@ -607,34 +608,58 @@ class MineDiamond(Skill):
         deadline = monotonic() + _PROSPECT_BUDGET_S
         shelter = None
         night_work = False
+        dry_waypoints = []
 
         def check_budget():
             if monotonic() >= deadline:
                 card_hit("C-324", "到达本轮预算上限，停止继续采钻")
                 raise Replan(f"采钻已用完本轮 {_PROSPECT_BUDGET_S:g} 秒预算")
 
-        def check_worksite(status=None):
+        def check_worksite(status=None, *, move_target=None):
+            nonlocal night_work
             if status is None:
                 status = state.refresh_status(ex.client, max_age_s=0) if night_work else state.st
+            if not night_work and is_night_shelter_window(status):
+                status = state.refresh_status(ex.client, max_age_s=0)
             if state.world_scope() != trail_scope:
                 raise Replan("采钻期间切换维度或死亡，须重新核实矿道")
             if shelter is not None:
                 _require_diamond_shelter_seal(ex, state, shelter, status)
-            if ((night_work and not safe_for_night_work(state, status, clear_dist=12.0))
-                    or (not night_work and is_night_shelter_window(status))):
+            if not night_work and not is_night_shelter_window(status):
+                return
+            if not safe_for_night_work(state, status, clear_dist=12.0):
                 raise Replan("夜间矿道作业安全条件已变化")
+            if night_work:
+                return
+            if not diamond_night_site(state, status):
+                if (_world_block(status) or not status.get("pos") or status.get("on_ground") is not True
+                        or not dry_waypoints):
+                    raise Replan("夜间矿道作业安全条件已变化")
+                here = _cell(status["pos"])
+                # The move yields before its landing is recorded in the staircase.
+                on_trail = ((here == move_target and _stair_edge(_cell(dry_waypoints[-1]), here))
+                            or any(here == _cell(point) for point in dry_waypoints))
+                if (here[1] >= _cell(dry_waypoints[0])[1] or not on_trail or not _standing(ex, here)
+                        or _natural_mine_roof(ex, status["pos"]) is not True):
+                    raise Replan("夜间矿道作业安全条件已变化")
+            night_work = True
+            card_hit("C-562", "白天深钻进入黄昏且身处安全矿道，无缝切入夜间续挖")
 
-        def within_budget(flow, *, preserve_prospect=False):
+        def within_budget(flow, *, descending=False, preserve_prospect=False):
+            move_target = None
             with closing(flow):
                 while True:
                     check_budget()
-                    check_worksite()
+                    check_worksite(move_target=move_target)
                     if preserve_prospect and not same_prospect():
                         raise Replan("探钻回退分叉期间角色状态变化或安全抢占")
                     try:
-                        yield next(flow)
+                        action = next(flow)
                     except StopIteration as done:
                         return done.value
+                    move_target = (_cell(pos) if descending and not night_work and action["op"] == "move_to"
+                                   and not action.get("error_code") and (pos := action.get("pos")) else None)
+                    yield action
 
         goal_qty = self.args["count"]
         _fresh_inventory(ex, state)
@@ -668,7 +693,7 @@ class MineDiamond(Skill):
         if shelter is not None:
             night_work = True
         check_worksite(status)
-        exit_reserve = ((shelter or {}).get("exit_pick_uses") or 0) if night_work else None
+        exit_reserve = (shelter or {}).get("exit_pick_uses") or 0
         try:
             if not night_work:
                 yield from _nearby_loot(ex, state, {"diamond": goal_qty}, status)
@@ -774,7 +799,6 @@ class MineDiamond(Skill):
         started_with_two_iron = start_y > DEEP_DESCENT_TARGET_Y and state.count("iron_pickaxe") >= 2
         descent_depth = max(0, start_y - _MIN_Y)
         waypoints = [start["pos"]]
-        dry_waypoints = []
         surface_checked = surface_entry = track_primary = False
         tried_ores = set()
         skipped_high_scan = False
@@ -960,14 +984,14 @@ class MineDiamond(Skill):
         def check_night_action(status, _target):
             check_worksite(status)
 
-        before_dig = guard_enclosed_cut if night_work else None
         before_action = check_night_action if night_shaft else None
 
         def down_step(origin, heading, *, recover_water=True):
             nonlocal mark_shaft_air
             step = yield from self._down_step(
                 ex, state, origin, path, visited_columns, heading, prospect_lava,
-                exit_reserve=exit_reserve, before_dig=guard_night_cut if night_work else None,
+                exit_reserve=exit_reserve if night_work else None,
+                before_dig=guard_night_cut if night_work else None,
                 before_action=before_action, ore_preserved=ore_preserved if night_work else None,
                 known_air=known_work_air() if night_work else None,
                 allow_cave_fallback=night_shaft, recover_water=recover_water,
@@ -984,7 +1008,8 @@ class MineDiamond(Skill):
             names = [_dry_name(mining_block(ex, cell, force=True, snapshot=snapshot)) for cell in cuts]
             if any(name in DIAMOND_ORES for name in names):
                 return None  # Never use a corridor cut to destroy an unharvestable target.
-            return (yield from _terrain_picks(ex, state, names, path=path, cuts=cuts, exit_reserve=exit_reserve))
+            return (yield from _terrain_picks(ex, state, names, path=path, cuts=cuts,
+                                             exit_reserve=exit_reserve if night_work else None))
 
         def skip_branch_target(ore):
             current = _cell(state.pos)
@@ -1142,7 +1167,7 @@ class MineDiamond(Skill):
                     yield from _hand_pick(ex, state, 1)
                     stand = _safe_status(ex, state, "overworld")
                     check_worksite(stand)
-                    if exit_reserve is not None and _terrain_pick_stock(state)[1] <= exit_reserve:
+                    if night_work and _terrain_pick_stock(state)[1] <= exit_reserve:
                         raise MiningToolUnavailable("采钻须保留原出口的镐耐久")
                     if (not _in_reach(ex, stand, ore, reach=5)
                             or ore_preserved(ore, _cell(stand["pos"]))
@@ -1205,7 +1230,9 @@ class MineDiamond(Skill):
                     stop_descent = origin != path[-1] or origin[1] <= _MIN_Y
                     if not stop_descent:
                         align_descent(status["pos"], origin, before_cut=True)
-                    step = None if stop_descent else (yield from within_budget(down_step(origin, heading)))
+                    step = None if stop_descent else (
+                        yield from within_budget(down_step(origin, heading), descending=True)
+                    )
                     if step is None and not stop_descent and shelter is None:
                         status = _safe_status(ex, state, "overworld")
                         origin = _cell(status["pos"])
@@ -1247,7 +1274,7 @@ class MineDiamond(Skill):
                                 skip_target=skip_branch_target,
                                 observe_stance=observe_branch_stance,
                                 prepare_picks=prepare_branch_picks,
-                                before_dig=before_dig,
+                                before_dig=guard_enclosed_cut if night_work else None,
                                 track_primary_shaft=(
                                     shelter is None and same_prospect()
                                     and (resume_workings or (track_primary and origin == _cell(dry_waypoints[-1])))

@@ -173,9 +173,25 @@ class DiamondPushTests(unittest.TestCase):
         self.assertEqual((decision.skill.name, decision.skill.args["item"]),
                          ("craft_diamond_gear", "diamond_boots"))
 
+    def test_obsidian_then_portal_rank_before_unfunded_diamond_armor(self):
+        ledger = tuple(GOAL_MAP[gid] for gid in (
+            FULL_DIAMOND_ARMOR, "enter_the_nether", "form_obsidian", "shiny_gear",
+            "prep_diamond_pickaxe", "mine_diamond", "smelt_iron",
+        ))
+        completed = {SMELTED, IRON_TOOLS, "minecraft:story/mine_diamond", "minecraft:story/shiny_gear"}
+        planner = CampaignPlanner(strategy="rule", ledger=ledger)
+        planner.rules.completed_advancements.update(completed)
+        for obsidian, first in ((0, "form_obsidian"), (10, "enter_the_nether")):
+            with self.subTest(first=first):
+                state = state_with(("diamond_pickaxe", 250), armor={"feet": "diamond_boots"},
+                                   obsidian=obsidian, flint_and_steel=1, water_bucket=1)
+                ranked = rank_actionable_goals(state, ledger, completed_advs=completed)
+                self.assertEqual([step.root_goal.id for step in ranked[:2]], [first, FULL_DIAMOND_ARMOR])
+                self.assertEqual(planner.rule_objective(state).goal_id, first)
+
     def test_full_armor_mines_then_crafts_each_slot_and_equips_owned_pieces(self):
         goal = GOAL_MAP[FULL_DIAMOND_ARMOR]
-        planner = CampaignPlanner(strategy="rule")
+        planner = CampaignPlanner(strategy="rule", target_goal=goal.id)
         completed = planner.rules.completed_advancements
         completed.update({SMELTED, IRON_TOOLS, "minecraft:story/mine_diamond", "minecraft:story/shiny_gear"})
         worn = {"feet": "diamond_boots"}

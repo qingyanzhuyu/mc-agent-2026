@@ -37,8 +37,8 @@ _MIN_PICK_USES = 80
 
 
 POST_IRON_CORE_ORDER = (
-    "iron_tools", "obtain_armor", "mine_diamond", *DIAMOND_GEAR_PHASES,
-    "form_obsidian", "enter_the_nether",
+    "iron_tools", "obtain_armor", "mine_diamond", "shiny_gear", "prep_diamond_pickaxe",
+    "form_obsidian", "enter_the_nether", FULL_DIAMOND_ARMOR,
 )
 POST_IRON_CORE_GOALS = frozenset((*POST_IRON_CORE_ORDER, "smelt_iron"))
 _CORE_PRIORITY = {goal: priority for priority, goal in enumerate(
@@ -46,7 +46,7 @@ _CORE_PRIORITY = {goal: priority for priority, goal in enumerate(
 )}
 _DIAMOND_PRIORITY = {
     goal: priority for priority, goal in enumerate(
-        (FULL_DIAMOND_ARMOR, "prep_diamond_pickaxe", "mine_diamond", "shiny_gear"),
+        ("prep_diamond_pickaxe", "mine_diamond", "shiny_gear"),
         start=len(_CORE_PRIORITY) + 1,
     )
 }
@@ -86,7 +86,11 @@ def post_iron_core_priority(goal_id):
 
 def diamond_goal_priority(root_id, step_id):
     """Raise executable diamond phases, not their unmet wood/stone/iron dependencies."""
-    return _DIAMOND_PRIORITY.get(root_id, 0) if step_id in (root_id, "mine_diamond") else 0
+    if step_id not in (root_id, "mine_diamond"):
+        return 0
+    if root_id == FULL_DIAMOND_ARMOR:
+        card_hit("C-562", "全套钻甲不再抢跑，黑曜石与下界门可优先排序")
+    return _DIAMOND_PRIORITY.get(root_id, 0)
 
 
 def _near_unblocked(memo, dim, origin, pos, radius, *, height=None, block=False):

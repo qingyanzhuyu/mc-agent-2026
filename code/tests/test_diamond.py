@@ -723,6 +723,55 @@ class DiamondTests(unittest.TestCase):
                     drive(MineDiamond(count=1), ex, state)
                 self.assertEqual(ex.acts, [])
 
+    def test_dusk_on_new_dry_stair_continues_to_diamond_layer(self):
+        first_landing, bottom, ore = (1, -56, 0), (3, -58, 0), (3, -57, 1)
+        for hostile in (False, True):
+            with self.subTest(hostile=hostile):
+                blocks = {(x, y, z): "deepslate" for x in range(-2, 6)
+                          for y in range(-61, -51) for z in range(-2, 3)}
+                blocks.update({(0, -55, 0): "air", (0, -54, 0): "air", ore: "deepslate_diamond_ore"})
+                world = ProspectWorld(start=(0.5, -55, 0.5), blocks=blocks, exposures={bottom: (ore,)})
+                world.st.update(is_day=True, time_of_day=12599)
+                ex, state = world.session()
+                # An unrelated, deeper primary shaft cannot vouch for our new staircase.
+                memo_for(state).set_mine_shaft((30, 30, 0), lowest_y=-59, lowest_pos=(30, -59, 0))
+
+                def at_dusk():
+                    skill = MineDiamond(count=1)
+                    while not skill.step(ex, state):
+                        if skill.last["op"] == "move_to" and tuple(map(floor, world.st["pos"])) == first_landing:
+                            world.st.update(is_day=False, time_of_day=12600)
+                            if hostile:
+                                world.st["nearest_hostile"] = {"name": "zombie", "dist": 5}
+                            state.set_status(world.status())
+                        yield skill.last
+
+                if hostile:
+                    with self.assertRaisesRegex(Replan, "夜间矿道作业安全条件已变化"):
+                        drive(at_dusk(), ex)
+                    self.assertEqual(ex.acts, ["dig", "dig", "dig", "move_to"])
+                else:
+                    steps = drive(at_dusk(), ex)
+                    landings = [tuple(map(floor, row["pos"])) for row in steps if row["op"] == "move_to"]
+                    self.assertEqual(landings, [first_landing, (2, -57, 0), bottom])
+                    self.assertEqual(state.count("diamond"), 1)
+
+    def test_dusk_at_exposed_stair_entrance_stops_before_next_cut(self):
+        world = ProspectWorld(start=(0.5, 64, 0.5), blocks={
+            (0, 63, 0): "stone", **{(1, y, 0): "stone" for y in range(62, 66)},
+        }, exposures={})
+        world.st.update(is_day=True, time_of_day=12599)
+        ex, state = world.session()
+        skill = MineDiamond(count=1)
+        self.assertFalse(skill.step(ex, state))
+        self.assertEqual(ex.acts, ["dig"])
+        world.st.update(is_day=False, time_of_day=12600)
+        state.set_status(world.status())
+
+        with self.assertRaisesRegex(Replan, "夜间矿道作业安全条件已变化"):
+            drive(skill, ex, state)
+        self.assertEqual(ex.acts, ["dig"])
+
     def test_sealed_pit_descends_without_adopting_or_creating_main_shaft(self):
         for other_shaft in (False, True):
             with self.subTest(other_shaft=other_shaft):
