@@ -182,14 +182,14 @@ class WorldMemoSkillsIntegrationTests(unittest.TestCase):
         self.assertEqual(steps2[0]["pos"], [18, 64, 0])
         self.assertEqual(state.count("oak_log"), 2)
 
-        # 只剩冷却中的树时同格挂起；换一格即可重新评估。
+        # 只剩冷却中的树时挂起补木，等待离开失败区域。
         world.st["pos"] = [0.5, 64.0, 0.5]
         state.set_status(world.status())
         ex.acts.clear()
         with self.assertRaisesRegex(EnvBlocked, "冷却") as caught:
             drive(make("gather_wood", {"count": 1}), ex, state)
         self.assertEqual(ex.acts, [])
-        self.assertEqual(caught.exception.wake_on, "cell_or_inventory_changed")
+        self.assertEqual(caught.exception.wake_on, "chunk_moved")
 
     def test_gather_wood_raises_env_blocked_when_radius_64_and_memo_empty(self):
         world = MemoSkillWorld(blocks={(10, 63, 0): "grass_block"})

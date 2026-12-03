@@ -2872,9 +2872,10 @@ class GatherWood(Skill):
                 if (not cands and cooled_wood and not skipped_submerged and last_nav_err is None
                         and not bad_positions
                         and stalled_site is None and total_logs(state) == start_logs):
+                    card_hit("C-496", "原木候选仍在寻路冷却，等待区块外迁后再试")
                     raise EnvBlocked(
                         "原木候选仍在寻路冷却", missing_predicate="reachable_log_route",
-                        searched_volume="半径 64 内可见原木和共享台账", wake_on="cell_or_inventory_changed",
+                        searched_volume="半径 64 内可见原木和共享台账", wake_on="chunk_moved",
                     )
 
             if not cands:
@@ -3212,9 +3213,10 @@ class GatherWood(Skill):
                         wake_on="cell_or_inventory_changed",
                     ) from last_nav_err
             if last_nav_err is not None:
+                card_hit("C-496", "候选原木及安全接近路线已用尽，等待区块外迁后再试")
                 raise EnvBlocked(
                     f"候选原木及安全接近路线已用尽: {last_nav_err}", missing_predicate="reachable_log_route",
-                    searched_volume="已尝试的树干基部和原木簇", wake_on="cell_or_inventory_changed",
+                    searched_volume="已尝试的树干基部和原木簇", wake_on="chunk_moved",
                 ) from last_nav_err
             raise _no_wood_blocked()
 

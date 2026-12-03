@@ -5,10 +5,13 @@ from unittest.mock import patch
 
 from mcagent.client import ApiError
 from mcagent.loop import starter_skills
+from mcagent.loop.policy import RulePlanner
 from mcagent.loop.starter_skills import GatherWood, reset_world_memo
 from mcagent.runtime import EnvBlocked, Replan
+from mcagent.skills import base
 from mcagent.skills.base import failure
 from mcagent.skills.testing import drive
+from mcagent.skills.voxel_cache import voxel_cache_for
 from tests.test_loop_soak import RichGridWorld
 
 
@@ -58,6 +61,40 @@ class GatherWoodScanCacheTests(unittest.TestCase):
         self.addCleanup(reset_world_memo)
         self.now = 0.0
         self.enterContext(patch.object(starter_skills, "time", SimpleNamespace(monotonic=lambda: self.now)))
+
+    def test_exhausted_and_cooling_wood_routes_wait_for_regional_move(self):
+        log = (44, 64, 0)  # Only visible on the radius-64 scan from the failure stance.
+        for cooled, message in (
+            (False, "候选原木及安全接近路线已用尽"),
+            (True, "原木候选仍在寻路冷却"),
+        ):
+            with self.subTest(cooled=cooled), patch.dict(base._COOLDOWN, clear=True):
+                world = WoodWorld([log], failed_moves=[log])
+                world.st["is_day"] = True
+                ex, state = world.session()
+                planner = RulePlanner(registry={"gather_wood": GatherWood}, target_goal="prep_wood",
+                                      clock=lambda: self.now)
+                wood = planner.choose_for_objective(state).skill
+                self.assertIsInstance(wood, GatherWood)
+                if cooled:
+                    voxel_cache_for(state).mark_unreachable(wood.name, log)
+
+                with self.assertRaisesRegex(EnvBlocked, message) as caught:
+                    drive(wood, ex, state)
+                self.assertEqual(caught.exception.wake_on, "chunk_moved")
+                planner.record_environment_block(wood, caught.exception, state)
+
+                # A 3m step in the same chunk and a chunk crossing short of 24m both stay blocked.
+                for x in (3.5, 17.5):
+                    world.st["pos"][0] = x
+                    state.set_status(world.status())
+                    self.assertIsNone(planner.choose_for_objective(state).skill)
+                    self.assertIs(planner.environment_block("acq:wood"), caught.exception)
+
+                world.st["pos"][0] = 24.5
+                state.set_status(world.status())
+                self.assertIsInstance(planner.choose_for_objective(state).skill, GatherWood)
+                self.assertIsNone(planner.environment_block("acq:wood"))
 
     def test_stationary_failures_exhaust_both_radii_without_rescanning(self):
         a, b, c, d, e = [(x, 64, 0) for x in (8, 16, 36, 44, 52)]

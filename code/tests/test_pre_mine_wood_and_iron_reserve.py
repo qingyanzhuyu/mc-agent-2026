@@ -171,7 +171,7 @@ class PreMineWoodTests(unittest.TestCase):
                 clock.return_value += 30.0
             self.assertEqual(planner.select(state, failures).skill.name, "gather_wood")
 
-    def test_exhausted_wood_routes_release_mining_at_same_stance(self):
+    def test_exhausted_wood_routes_allow_mining_until_regional_move(self):
         trees = [(8, 109, 0), (12, 110, 0)]
         world = StairWoodWorld(trees)
         world.blocks[(1, 107, 0)] = "lava"  # The sole supported upper exit isn't safe.
@@ -192,9 +192,10 @@ class PreMineWoodTests(unittest.TestCase):
         # An unchanged stance stays blocked past all ordinary failure cooldowns.
         with patch.object(base.time, "time", return_value=base.time.time() + 180.0):
             self.assertEqual(planner.select(state, []).skill.name, "mine_stone")
-        world.st["pos"] = [0.5, 107.0, 1.5]
-        state.set_status(world.status())
-        self.assertEqual(planner.select(state, []).skill.name, "gather_wood")
+        for z, expected in ((1.5, "mine_stone"), (24.5, "gather_wood")):
+            world.st["pos"] = [0.5, 107.0, z]
+            state.set_status(world.status())
+            self.assertEqual(planner.select(state, []).skill.name, expected)
 
     def test_wood_approaches_log_outside_bridge_dig_reach(self):
         origin, log = (0.1, 104.0, 0.7), (-1, 106, 5)  # Outside the 4.2-block eye reach.
@@ -232,12 +233,12 @@ class PreMineWoodTests(unittest.TestCase):
     def test_stationary_wood_stall_or_short_approach_releases_mining(self):
         origin = (0.1, 104.0, 0.7)
         cases = (
-            ((-1, 106, 5), {}, "move_to"),
-            ((2, 104, 0), {(1, 104, 0): "stone", (1, 105, 0): "stone"}, "move_to"),
-            ((2, 104, 0), {}, "dig"),
+            ((-1, 106, 5), {}, "move_to", True),
+            ((2, 104, 0), {(1, 104, 0): "stone", (1, 105, 0): "stone"}, "move_to", False),
+            ((2, 104, 0), {}, "dig", False),
         )
-        for log, wall, expected_action in cases:
-            with self.subTest(log=log, wall=bool(wall), action=expected_action):
+        for log, wall, expected_action, regional in cases:
+            with self.subTest(log=log, wall=bool(wall), action=expected_action, regional=regional):
                 world = SightlineSkillWorld(
                     pos=origin, blocks={log: "oak_log", **wall}, stuck_moves={log: origin},
                     items={"stone_pickaxe": 1, "cooked_beef": 6, "oak_log": 1},
@@ -259,7 +260,12 @@ class PreMineWoodTests(unittest.TestCase):
                     self.assertEqual(planner.select(state, []).skill.name, "mine_stone")
                 world.st["pos"] = [0.1, 104.0, 1.7]  # Same chunk, different stance.
                 state.set_status(world.status())
-                self.assertEqual(planner.select(state, []).skill.name, "gather_wood")
+                expected = "mine_stone" if regional else "gather_wood"
+                self.assertEqual(planner.select(state, []).skill.name, expected)
+                if regional:
+                    world.st["pos"] = [0.1, 104.0, 25.7]
+                    state.set_status(world.status())
+                    self.assertEqual(planner.select(state, []).skill.name, "gather_wood")
 
     def test_wood_watchdog_stop_uses_landed_stance_to_release_mining(self):
         origin = (0.3, 100.0, 0.8)
