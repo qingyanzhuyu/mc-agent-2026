@@ -562,14 +562,19 @@ def _try_craft_spare_pick(
     class WorksiteChanged(Replan):
         pass
 
-    def at_worksite(flow: Iterator[dict], *, table_pos=None) -> Iterator[dict]:
+    def at_worksite(flow: Iterator[dict], *, table_pos=None, reclaiming=False) -> Iterator[dict]:
         while True:
             st = work_stance()
             if st is None or (table_pos is not None and not table_at(st, table_pos)):
                 raise WorksiteChanged()
             try:
-                yield next(flow)
+                step = next(flow)
             except StopIteration:
+                return
+            yield step
+            if reclaiming and step["op"] == "dig":
+                # 回收已拆台，后续拾取由回收原语核验，不能再要求原位有台。
+                yield from flow
                 return
 
     def craft_here(item: str, qty: int, *, table_pos=None) -> Iterator[dict]:
@@ -658,7 +663,7 @@ def _try_craft_spare_pick(
             # Recheck after the reclaim helper's axe equip before it can dig.
             yield from at_worksite(
                 reclaim_field_station(ex, state, _TABLE, table, dimension=dim, newly_placed=True),
-                table_pos=table,
+                table_pos=table, reclaiming=True,
             )
         except WorksiteChanged:
             pass

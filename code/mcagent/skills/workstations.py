@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Callable, Collection, Generator, Mapping, Sequence
+from time import monotonic, sleep
 from typing import TYPE_CHECKING, Any, Optional
 
 from ..cardhit import card_hit
@@ -23,8 +24,8 @@ from ..runtime import Replan
 from .base import failure, rec
 from .camp_plan import _PLAIN_STACK_FIELDS, empty_slot_count
 from .furnace_lease import lease_book_for
-from .items import PICKAXE_ORDER, SkillTerrain, bare, best_axe, best_pickaxe, norm_dim, stack_remaining_durability
-from .sightline import DIG_EYE_REACH, block_cell, can_reach_block, eye_to_block_dist
+from .items import PICKAXE_ORDER, SOLID_SUPPORT, SkillTerrain, bare, best_axe, best_pickaxe, norm_dim, stack_remaining_durability
+from .sightline import DIG_EYE_REACH, block_cell, can_reach_block, eye_to_block_dist, feet_pos
 from .voxel_cache import voxel_cache_for
 from .world_memo import BED_BLOCKS, CATEGORY_BLOCKS, memo_for
 
@@ -305,6 +306,54 @@ def _reclaim_interrupted(ex: "Executor", epoch: int, exc: Replan | ApiError) -> 
     )
 
 
+def _recover_crafting_table(ex, state, before, origin, scope, epoch):
+    from .combat_control import dry_combat_stance
+    from .food_forage import collect_visible_drops, forage_move
+    from .mining import dry_footing
+
+    def check_scope():
+        if (ex._preempt_epoch != epoch or state.world_scope() != scope
+                or (state.safety_intent or {}).get("severity") == "urgent"):
+            raise Replan("工作台掉落复核被抢占或原世界已变化")
+
+    check_scope()
+    card_hit("C-842", "拆下工作台未确认入包，等 0.3 秒后复读背包")
+    sleep(0.3)
+    check_scope()
+    state.invalidate_inventory()
+    state.refresh_inventory(ex.client)
+    if state.count("crafting_table") > before:
+        return True
+
+    deadline = monotonic() + 2.0
+
+    def approach(drop):
+        st = _state_snap(state)  # collect_visible_drops just refreshed status for the scan.
+        feet = feet_pos(st)
+        if (block_cell(feet) != origin or math.dist(feet, drop) > 2
+                or st.get("on_ground") is not True or not _reclaim_stance_safe(st)
+                or not dry_combat_stance(st) or state.in_safe_mode
+                or not dry_footing(ex, origin, SOLID_SUPPORT, allow_cover=True)):
+            return False
+        # Lean toward the drop without entering a one-block alcove or leaving the mine stance.
+        x, _, z = origin
+        dest = (x + min(0.68, max(0.32, drop[0] - x)), feet[1],
+                z + min(0.68, max(0.32, drop[2] - z)))
+        timeout = deadline - monotonic()
+        if timeout <= 0:
+            return False
+        check_scope()
+        card_hit("C-842", "在已核实承重的原脚格内靠近工作台掉落")
+        yield from forage_move(ex, dest, rng=0, timeout=timeout, reason="reclaim_station_pickup",
+                               stop_on=("hurt", "death"))
+        return True  # Even a failed move can pick up the item en route.
+
+    yield from collect_visible_drops(ex, state, {"crafting_table"}, deadline=deadline,
+                                     radius=2, max_targets=1, approach=approach)
+    check_scope()
+    return state.count("crafting_table") > before
+
+
 def reclaim_field_station(
     ex: "Executor",
     state: "State",
@@ -327,6 +376,7 @@ def reclaim_field_station(
     严格遵守 1 阻塞动作 = 1 `yield`；任何可恢复失败均安全降级返回 `False`（保留台账，不阻断已完成的主技能）。
     依赖新鲜窗口证据的回收者可在装备工具之后、发出挖掘之前通过 before_dig 重新核验。
     exact_remove 仅凭同一世界内的目标方块挖掘回执销账；skip_equip 使用 /dig 的自动选镐。
+    新放工作台拆除后以实收数量判定成功；块已消失但未入包时返回 False 并记录掉落提示。
     """
     allowed, _why, req_tool = can_reclaim_station(
         state, kind, pos, dimension=dimension, newly_placed=newly_placed, furnace_emptied=furnace_emptied,
@@ -339,7 +389,8 @@ def reclaim_field_station(
     k = bare(kind).strip().lower()
     cell = block_cell(pos)
     epoch = ex._preempt_epoch
-    scope = state.world_scope() if exact_remove else None
+    check_pickup = newly_placed and k == "crafting_table"
+    scope = state.world_scope() if exact_remove or check_pickup else None
 
     st = _state_snap(state)
     if not _reclaim_stance_safe(st):
@@ -387,6 +438,10 @@ def reclaim_field_station(
         ):
             return False
 
+    before = None
+    if check_pickup:
+        state.refresh_inventory(ex.client)
+        before = state.count(k)
     try:
         if allow_registered_field and k in _SMELTING_STATIONS:
             card_hit("C-296", "铁批收空且无活跃租约，单次挖回野炉")
@@ -403,7 +458,7 @@ def reclaim_field_station(
     if res_dig.get("interrupted_by") or res_dig.get("dimension_changed"):
         yield rec("dig", res_dig, pos=list(cell), collect=True, item=k, reason="reclaim_station")
         raise Replan("工作站回收中断或切换维度")
-    if exact_remove and (bare(res_dig.get("dug")) != k or state.world_scope() != scope):
+    if (exact_remove or check_pickup) and (bare(res_dig.get("dug")) != k or state.world_scope() != scope):
         yield rec("dig", res_dig, pos=list(cell), collect=True, item=k, reason="reclaim_station")
         return False
 
@@ -411,9 +466,15 @@ def reclaim_field_station(
     memo_for(state).remove_station(k, cell, dimension=dim, exact=exact_remove)
     if getattr(ex, "client", None) is not None:
         try:
+            if check_pickup:
+                state.invalidate_inventory()
             state.refresh_inventory(ex.client)
         except ApiError as exc:
             if not exact_remove or _reclaim_interrupted(ex, epoch, exc):
                 raise
     yield rec("dig", res_dig, pos=list(cell), collect=True, item=k, reason="reclaim_station")
+    if before is not None and state.count(k) <= before:
+        if not (yield from _recover_crafting_table(ex, state, before, block_cell(st["pos"]), scope, epoch)):
+            yield rec("station_drop_pending", pos=list(cell), item=k, dimension=dim)
+            return False
     return True

@@ -575,6 +575,30 @@ class MineStepSparePickTests(unittest.TestCase):
         self.assertEqual(world.blocks[(0, 24, -1)], "stone")
         self.assertEqual(world.blocks[(0, 23, 0)], "stone")
 
+    def test_spare_pick_rechecks_table_drop_after_the_block_is_gone(self):
+        world = _SparePickTunnel(remaining=6)
+        world.items["stone_axe"] = 1
+        ex, state = world.session()
+        memo_for(state).set_spawn([0, 64, 0])
+        dig = world.dig
+
+        def dig_with_late_drop(pos, collect=True, *, stop_on=None):
+            if world.blocks.get(tuple(pos)) == "crafting_table":
+                return {**dig(pos, collect=False, stop_on=stop_on), "gained": {}}
+            return dig(pos, collect, stop_on=stop_on)
+
+        def settle(_delay):
+            world.items["crafting_table"] += 1
+
+        with patch.object(world, "dig", side_effect=dig_with_late_drop), \
+                patch("mcagent.skills.workstations.sleep", side_effect=settle):
+            drive(mine_step(ex, state, world.landing, plug_caves=False,
+                            spare_pick_reserved=((-1, 0), (0, -1))), ex)
+
+        self.assertEqual(state.count("crafting_table"), 1)
+        self.assertEqual(state.count("stone_pickaxe"), 1)
+        self.assertEqual(block_cell(state.pos), world.landing)
+
     def test_combined_durability_above_threshold_does_not_use_materials(self):
         world = _SparePickTunnel(remaining=6, other_pick_remaining=3)
 

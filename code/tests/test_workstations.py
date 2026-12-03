@@ -1,0 +1,87 @@
+"""Field crafting table drops are distinct from the dismantled block."""
+from unittest import TestCase
+from unittest.mock import patch
+
+from mcagent.skills.testing import GridWorld, drive
+from mcagent.skills.workstations import reclaim_field_station
+from mcagent.skills.world_memo import memo_for
+
+
+class _Recess(GridWorld):
+    table = (1, 14, 0)
+    drop = {"id": 1, "type": "item", "name": "item", "item": "crafting_tablex1", "pos": [1.35, 14.15, 0.5]}
+
+    def __init__(self, *, drops=(), hostile=False):
+        super().__init__(pos=(0.5, 13.0, 0.5), items={"crafting_table": 1}, blocks={
+            (0, 12, 0): "stone", (1, 13, 0): "stone", (1, 15, 0): "stone",
+            self.table: "crafting_table",
+        })
+        self.drops = list(drops)
+        self.hostile = hostile
+
+    def dig(self, pos, collect=True, *, stop_on=None):
+        receipt = super().dig(pos, collect=False, stop_on=stop_on)
+        if self.hostile:
+            self.st["nearest_hostile"] = {"name": "zombie", "dist": 3}
+        return {**receipt, "gained": {}}
+
+    def get_entities(self, radius=32, types=None):
+        return {"entities": self.drops}
+
+    def move_to(self, *args, **kwargs):
+        receipt = super().move_to(*args, **kwargs)
+        if receipt["pos"][0] > 0.5 and any(drop == self.drop for drop in self.drops):
+            self.drops.remove(self.drop)
+            self.items["crafting_table"] += 1
+        return receipt
+
+
+class ReclaimCraftingTableTests(TestCase):
+    def _reclaim(self, world, on_wait=None):
+        ex, state = world.session()
+        memo = memo_for(state)
+        memo.record_station("crafting_table", world.table, scope="field")
+        before = state.count("crafting_table")
+        flow = reclaim_field_station(ex, state, "crafting_table", world.table,
+                                     newly_placed=True, portable_table=True)
+        reclaimed = None
+
+        def run():
+            nonlocal reclaimed
+            reclaimed = yield from flow
+
+        with patch("mcagent.skills.workstations.sleep", side_effect=on_wait):
+            steps = drive(run(), ex)
+        self.assertNotIn(world.table, memo.stations("crafting_table"))
+        return reclaimed, state.count("crafting_table") - before, steps
+
+    def test_delayed_inventory_confirms_reclaim_without_moving(self):
+        world = _Recess()
+
+        def arrive(delay):
+            if delay >= 0.3:
+                world.items["crafting_table"] += 1
+
+        reclaimed, gained, steps = self._reclaim(world, on_wait=arrive)
+        self.assertTrue(reclaimed)
+        self.assertEqual(gained, 1)
+        self.assertEqual([step["op"] for step in steps], ["dig"])
+
+    def test_recovers_nearby_drop_without_leaving_supported_foot_cell(self):
+        world = _Recess(drops=[_Recess.drop])
+        reclaimed, gained, steps = self._reclaim(world)
+        self.assertTrue(reclaimed)
+        self.assertEqual(gained, 1)
+        self.assertEqual([step["op"] for step in steps], ["dig", "move_to"])
+        self.assertEqual(tuple(int(v) for v in world.st["pos"]), (0, 13, 0))
+
+    def test_missing_drop_does_not_report_success_or_chase_other_drops(self):
+        for drops, hostile in (
+            ([{**_Recess.drop, "item": "oak_planksx1"}, {**_Recess.drop, "pos": [3.5, 13, 0.5]}], False),
+            ([_Recess.drop], True),
+        ):
+            with self.subTest(hostile=hostile):
+                reclaimed, gained, steps = self._reclaim(_Recess(drops=drops, hostile=hostile))
+                self.assertFalse(reclaimed)
+                self.assertEqual(gained, 0)
+                self.assertEqual([step["op"] for step in steps], ["dig", "station_drop_pending"])
