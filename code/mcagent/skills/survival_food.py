@@ -1,6 +1,7 @@
 """地表补粮：白天狩猎、烹煮与就地采食。"""
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 import math
 import time
@@ -21,7 +22,7 @@ from .food_forage import FOOD_MOVE_FAILURES, collect_visible_drops, forage_move,
 from .furnace import collect_furnace, load_furnace
 from .furnace_lease import (
     LOG_TO_PLANK_FUEL, FurnaceLease, FurnaceLeaseBook, best_fuel_for, collect_leased, ensure_plank_fuel,
-    lease_book_for, smelt_output_for, smelt_seconds_per_item,
+    lease_book_for, smelt_output_for, smelt_seconds_per_item, window_open_timeout,
 )
 from .items import SkillTerrain, bare
 from .mine_return import is_underground_in_mine
@@ -78,6 +79,9 @@ _STATIC_FOOD_BUDGET_S = 6.0
 _STATIC_FOOD_KEY = "gather_food:static_food"
 _STATIC_FOOD_RETRY_S = 45.0
 COOK_POLL_SLEEP_S: float = 1.5
+_FOOD_WINDOW_KEY = "gather_food:window"
+_FOOD_WINDOW_RETRY_S = 0.3
+_FOOD_WINDOW_BACKOFF_S = 15.0
 _MAX_MEMO_STATION_DIST: float = 32.0
 _MAX_FOOD_LEASE_DIST = 48.0
 _MAX_FOOD_LEASE_ELEVATION_DELTA = 18.0
@@ -222,6 +226,7 @@ def _food_leases(state, *, ready_only: bool) -> Iterator[FurnaceLease]:
     except Replan:
         feet = None
     now = monotonic()
+    cache = voxel_cache_for(state) if ready_only else None
     for lease in leases:
         if shelter is not None:
             if (lease.consumer != "gather_food" or lease.station_kind not in _FOOD_STATIONS
@@ -236,6 +241,8 @@ def _food_leases(state, *, ready_only: bool) -> Iterator[FurnaceLease]:
         if _food_approach_deferred(lease, feet, now):
             if ready_only:
                 card_hit("C-300", "冷却中的熟食炉跳过优先派发和回炉尝试")
+            continue
+        if cache is not None and cache.is_unreachable(_FOOD_WINDOW_KEY, lease.pos, dimension=dim):
             continue
         yield lease
 
@@ -323,6 +330,7 @@ def _find_or_place_stations(
     ex, state, memo_kind: str, allowed: tuple[str, ...], skill_name: str, *,
     newly_placed: Optional[set[tuple[int, int, int]]] = None, deadline: float = math.inf,
     unleased: FurnaceLeaseBook | None = None,
+    available: Callable[[tuple[int, int, int]], bool] | None = None,
 ):
     st = state.refresh_status(ex.client, max_age_s=0)
     dim, memo = _state_dim(st), memo_for(state)
@@ -334,6 +342,7 @@ def _find_or_place_stations(
     cells = [cell for cell in memo.stations(memo_kind, dimension=dim)
              if (not st.get("pos") or eye_to_block_dist(st, cell) <= _MAX_MEMO_STATION_DIST)
              and (unleased is None or unleased.get_lease(cell, dimension=dim) is None)
+             and (available is None or available(cell))
              and not cache.is_unreachable(skill_name, cell, dimension=dim, stance_cell=stance)]
     terrain = SkillTerrain(ex, cells, direct=True)
     for cell in cells:
@@ -360,6 +369,8 @@ def _find_or_place_stations(
                 cell = _cell(blk["pos"])
                 memo.record_station(kind, cell, dimension=dim)
                 if unleased is not None and unleased.get_lease(cell, dimension=dim) is not None:
+                    continue
+                if available is not None and not available(cell):
                     continue
                 found[cell] = kind
     if not found and st.get("pos") and (item := next((n for n in allowed if state.count(n) > 0), None)):
@@ -393,6 +404,19 @@ def _take_output(ex, state, target: dict, win: str, item: str, count: int, view:
     return (yield from take_container_item(ex, state, target, "output", item, count, view=view))
 
 
+def _food_window_open_error(exc: ApiError | Replan) -> ApiError | None:
+    if isinstance(exc, Replan) and (cause := window_open_timeout(exc)) is not None:
+        return cause
+    # A verified food station can report no_window before its GUI is ready.
+    cause = exc if isinstance(exc, ApiError) else exc.__cause__
+    if (isinstance(cause, ApiError) and str(exc) == str(cause)
+            and cause.code in ("no_window", "window_timeout")
+            and not (cause.extra.get("interrupted_by") or cause.extra.get("dimension_changed")
+                     or cause.extra.get("cause") in ("hurt", "death", "server_changed"))):
+        return cause
+    return None
+
+
 @register
 class GatherFood(Skill):
     name = "gather_food"
@@ -416,6 +440,7 @@ class GatherFood(Skill):
         self._before_restore, self._before_effective, self._before_cooked, self._loaded_furnace = 0, 0, 0, False
         self._lease_pickup_failure = ""
         self._lease_unreachable = False
+        self._window_deferred = False
 
     @property
     def attempted_scope(self) -> str:
@@ -495,6 +520,38 @@ class GatherFood(Skill):
             or effective_food_restore(state) > self._before_effective
         )
 
+    def _open_food_window(self, ex, state, target: dict, deadline: float):
+        if monotonic() >= deadline:
+            return None
+        scope, epoch = state.world_scope(), ex._preempt_epoch
+        for attempt in range(2):
+            try:
+                return (yield from window_view(ex, target, retries=0))
+            except (ApiError, Replan) as exc:
+                cause = _food_window_open_error(exc)
+                if cause is None or ex._preempt_epoch != epoch or state.world_scope() != scope:
+                    raise
+                if attempt:
+                    voxel_cache_for(state).mark_unreachable(
+                        _FOOD_WINDOW_KEY, target["pos"], dimension=scope[0], ttl_s=_FOOD_WINDOW_BACKOFF_S,
+                    )
+                    self._window_deferred = True
+                    card_hit("C-582", "熟食炉复开仍失败，按炉位暂缓")
+                yield rec("window_view", target=target, error_code=cause.code)
+            if attempt:
+                return None
+            if monotonic() + _FOOD_WINDOW_RETRY_S >= deadline:
+                self._window_deferred = True
+                return None
+            time.sleep(_FOOD_WINDOW_RETRY_S)
+            if (ex._preempt_epoch != epoch or state.world_scope() != scope
+                    or (state.safety_intent or {}).get("severity") == "urgent"):
+                raise Replan("等待复开熟食炉期间被安全层抢占或已离开原世界")
+            if monotonic() >= deadline:
+                self._window_deferred = True
+                return None
+            card_hit("C-582", "熟食炉开窗未就绪，短等后原位复开")
+
     def _collect_food_leases(self, ex, state, deadline: float):
         book = lease_book_for(state)
         for lease in _food_leases(state, ready_only=True):
@@ -515,12 +572,14 @@ class GatherFood(Skill):
                     return
                 target = {"pos": pos}
                 try:
-                    view = yield from window_view(ex, target)
+                    view = yield from self._open_food_window(ex, state, target, deadline)
                 except Replan as exc:
                     if failure(exc)[0] != "out_of_reach":
                         raise
                     yield rec("window_view", target=target, error_code="out_of_reach")
                 else:
+                    if view is None:
+                        continue
                     if lease.approach_failures:
                         lease.approach_failures = 0
                         lease.food_approach_backoff = None
@@ -564,12 +623,29 @@ class GatherFood(Skill):
         cooked_item = smelt_output_for(raw_item, RAW_MEAT_TO_COOKED.get(raw_item))
         dim, book = _state_dim(state.snapshot()), lease_book_for(state)
         newly_placed_furnaces: set[tuple[int, int, int]] = set()
-        stations = yield from _find_or_place_stations(
-            ex, state, "furnace", _FOOD_STATIONS, self.name,
-            newly_placed=newly_placed_furnaces, deadline=deadline,
-            unleased=book,
-        )
-        for _, pos in stations:
+        cache = voxel_cache_for(state)
+        attempted: set[tuple[int, int, int]] = set()
+
+        def available(pos):
+            if cache.is_unreachable(_FOOD_WINDOW_KEY, pos, dimension=dim):
+                self._window_deferred = True
+                return False
+            return pos not in attempted
+
+        stations = []
+        search = can_rescan = True
+        while stations or (search and monotonic() < deadline):
+            if not stations:
+                search = False
+                stations = yield from _find_or_place_stations(
+                    ex, state, "furnace", _FOOD_STATIONS, self.name,
+                    newly_placed=newly_placed_furnaces, deadline=deadline, unleased=book, available=available,
+                )
+                if not stations:
+                    break
+                stations.reverse()
+            _, pos = stations.pop()
+            attempted.add(pos)
             if book.get_lease(pos, dimension=dim) is not None:
                 continue
             if not (yield from _reach_block(ex, state, pos, STATION_EYE_REACH, deadline=deadline)):
@@ -577,7 +653,11 @@ class GatherFood(Skill):
             if monotonic() >= deadline:
                 return
             target = {"pos": list(pos)}
-            view = yield from window_view(ex, target)
+            view = yield from self._open_food_window(ex, state, target, deadline)
+            if view is None:
+                if can_rescan and pos not in newly_placed_furnaces:
+                    search, can_rescan = True, False
+                continue
             if monotonic() >= deadline:
                 return
             win = bare(view.get("window"))
@@ -631,7 +711,9 @@ class GatherFood(Skill):
                     time.sleep(COOK_POLL_SLEEP_S)
                 if monotonic() >= deadline:
                     break
-                view = yield from window_view(ex, target)
+                view = yield from self._open_food_window(ex, state, target, poll_deadline)
+                if view is None:
+                    return  # Preserve the loaded batch for a later pickup.
                 if monotonic() >= deadline:
                     break
                 if (out_amt := window_amount(view, "output", cooked_item)) > 0:
@@ -1084,6 +1166,7 @@ class GatherFood(Skill):
         self._before_cooked, self._loaded_furnace = cooked_food_count(state), False
         self._lease_pickup_failure = ""
         self._lease_unreachable = False
+        self._window_deferred = False
         if self.args["shelter_only"] or shelter_at_stance(state, st) is not None:
             if not self.args["cook"] or self.args["hunt"]:
                 raise Replan("封口避难所内只允许原地烹煮或取回熟食，不外出补粮")
@@ -1098,6 +1181,11 @@ class GatherFood(Skill):
             yield from self._cook_food(ex, state, deadline)
         if not self.args["hunt"]:
             if not self._made_progress(state):
+                if self._window_deferred:
+                    raise EnvBlocked(
+                        "熟食炉开窗未就绪，待短暂冷却后重试", missing_predicate="station_ready:furnace",
+                        searched_volume="附近熔炉或烟熏炉", wake_on="cooldown", retry_after_s=_FOOD_WINDOW_BACKOFF_S,
+                    )
                 raise EnvBlocked(
                     self._lease_pickup_failure or "未能装炉烹煮食物或取回熟食",
                     missing_predicate="station_ready:furnace",

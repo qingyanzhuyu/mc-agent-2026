@@ -8,7 +8,7 @@ from unittest.mock import patch
 
 from mcagent.client import ApiError
 from mcagent.loop.policy import RulePlanner
-from mcagent.runtime import EnvBlocked
+from mcagent.runtime import EnvBlocked, Replan
 from mcagent.skills import REGISTRY, contract_errors, make
 from mcagent.skills.base import FORBIDDEN_PARAMS
 from mcagent.skills.furnace_lease import lease_book_for
@@ -25,6 +25,7 @@ from mcagent.skills.survival_food import (
     raw_meat_count,
 )
 from mcagent.skills.testing import GridWorld, drive
+from mcagent.skills.voxel_cache import voxel_cache_for
 from mcagent.skills.world_memo import memo_for
 
 
@@ -669,6 +670,132 @@ class TestFurnaceCooking(unittest.TestCase):
         self.assertEqual(world.items.get("cooked_beef", 0), 2)
         self.assertGreater(cooked_food_count(state), before_cooked)
         self.assertEqual(skill.verify_done(state, before_counts), "")
+
+    def test_furnace_window_open_failure_retries_once_and_cooks(self):
+        pos = (2, 64, 0)
+        for code in ("no_window", "window_timeout"):
+            with self.subTest(code=code):
+                world = FoodWorld(items={"beef": 2, "coal": 1}, blocks={pos: "furnace"})
+                ex, state = world.session()
+                view = world.window_view
+                attempts = []
+
+                def open_window(target, **kwargs):
+                    attempts.append(tuple(target["pos"]))
+                    if len(attempts) == 1:
+                        raise ApiError(code, "furnace did not open a GUI")
+                    return view(target, **kwargs)
+
+                with patch.object(world, "window_view", side_effect=open_window), patch("time.sleep") as sleep:
+                    drive(GatherFood(cook=True, hunt=False), ex, state)
+
+                self.assertEqual(attempts[:2], [pos, pos])
+                sleep.assert_called_once_with(0.3)
+                self.assertEqual(state.count("cooked_beef"), 2)
+
+    def test_repeated_open_failure_skips_memo_furnace_and_scans_for_another(self):
+        bad, good = (2, 64, 0), (0, 64, 3)
+        world = FoodWorld(items={"beef": 2, "coal": 1}, blocks={bad: "furnace", good: "furnace"})
+        ex, state = world.session()
+        memo_for(state).record_station("furnace", bad, dimension="overworld")
+        view = world.window_view
+        attempts = []
+
+        def open_window(target, **kwargs):
+            pos = tuple(target["pos"])
+            attempts.append(pos)
+            if pos == bad:
+                raise ApiError("no_window", "furnace did not open a GUI")
+            return view(target, **kwargs)
+
+        with patch.object(world, "window_view", side_effect=open_window), patch("time.sleep"):
+            drive(GatherFood(cook=True, hunt=False), ex, state)
+            self.assertEqual(attempts[:3], [bad, bad, good])
+            self.assertEqual(state.count("cooked_beef"), 2)
+
+            # A new skill instance must still skip the cooled furnace.
+            world.items["beef"] = 1
+            world.items["coal"] = 1
+            attempts.clear()
+            drive(GatherFood(cook=True, hunt=False), ex, state)
+            self.assertNotIn(bad, attempts)
+            self.assertEqual(state.count("cooked_beef"), 3)
+
+    def test_only_furnace_recovers_after_window_cooldown(self):
+        pos = (2, 64, 0)
+        world = FoodWorld(items={"beef": 1, "coal": 1}, blocks={pos: "furnace"})
+        ex, state = world.session()
+        now = 1000.0
+        view = world.window_view
+        with patch.object(voxel_cache_for(state), "_clock", new=lambda: now), patch("time.sleep"), \
+             patch.object(world, "window_view", side_effect=ApiError("no_window", "did not open")) as open_window:
+            with self.assertRaises(EnvBlocked) as blocked:
+                drive(GatherFood(cook=True, hunt=False), ex, state)
+            self.assertEqual(blocked.exception.wake_on, "cooldown")
+            self.assertEqual(open_window.call_count, 2)
+
+            open_window.reset_mock(side_effect=True)
+            open_window.side_effect = view
+            with self.assertRaises(EnvBlocked):
+                drive(GatherFood(cook=True, hunt=False), ex, state)
+            open_window.assert_not_called()
+            self.assertEqual(state.count("beef"), 1)
+
+            now += blocked.exception.retry_after_s
+            drive(GatherFood(cook=True, hunt=False), ex, state)
+
+        self.assertEqual(state.count("cooked_beef"), 1)
+
+    def test_window_error_with_hurt_does_not_retry_or_switch_furnace(self):
+        world = FoodWorld(items={"beef": 1, "coal": 1}, blocks={(2, 64, 0): "furnace"})
+        ex, state = world.session()
+        hurt = ApiError("no_window", "furnace did not open a GUI", {"cause": "hurt"})
+        with patch.object(world, "window_view", side_effect=hurt) as open_window, patch("time.sleep") as sleep:
+            with self.assertRaises(Replan) as interrupted:
+                drive(GatherFood(cook=True, hunt=False), ex, state)
+        self.assertIs(interrupted.exception.__cause__, hurt)
+        open_window.assert_called_once()
+        sleep.assert_not_called()
+
+    def test_ready_food_lease_recovers_from_transient_no_window(self):
+        pos = (2, 64, 0)
+        world = FoodWorld(blocks={pos: "furnace"})
+        world.furnace["output"] = [{"name": "cooked_beef", "count": 2}]
+        ex, state = world.session()
+        book = lease_book_for(state)
+        book.register_lease(pos, input_item="beef", count=2, ready_at=0, consumer="gather_food")
+        view = world.window_view
+        with patch.object(world, "window_view",
+                          side_effect=[ApiError("no_window", "furnace did not open a GUI"),
+                                       view({"pos": list(pos)})]), patch("time.sleep"):
+            drive(GatherFood(cook=True, hunt=False), ex, state)
+        self.assertEqual(state.count("cooked_beef"), 2)
+        self.assertIsNone(book.get_lease(pos))
+
+    def test_repeated_lease_window_failure_defers_pickup_without_releasing_lease(self):
+        bad, good = (2, 64, 0), (0, 64, 3)
+        world = FoodWorld(blocks={bad: "furnace", good: "furnace"})
+        world.furnace["output"] = [{"name": "cooked_beef", "count": 2}]
+        ex, state = world.session()
+        book = lease_book_for(state)
+        lease = book.register_lease(bad, input_item="beef", count=2, ready_at=0, consumer="gather_food")
+        book.register_lease(good, input_item="beef", count=2, ready_at=1, consumer="gather_food")
+        view = world.window_view
+        attempts = []
+
+        def open_window(target, **kwargs):
+            pos = tuple(target["pos"])
+            attempts.append(pos)
+            if pos == bad:
+                raise ApiError("window_timeout", "furnace did not open a GUI")
+            return view(target, **kwargs)
+
+        with patch.object(world, "window_view", side_effect=open_window), patch("time.sleep"):
+            drive(GatherFood(cook=True, hunt=False), ex, state)
+        self.assertEqual(attempts, [bad, bad, good])
+        self.assertEqual(state.count("cooked_beef"), 2)
+        self.assertIs(book.get_lease(bad), lease)
+        self.assertFalse(GatherFood(cook=True, hunt=False).can_start(state))
 
     def test_cooks_raw_meat_via_memo_station(self):
         world = FoodWorld(
