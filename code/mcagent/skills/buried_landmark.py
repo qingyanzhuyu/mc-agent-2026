@@ -11,10 +11,7 @@ from .field import scan_blocks
 from .items import NAV_FAIL_CODES, SOLID_SUPPORT, bare
 from .mine_return import record_mine_trail
 from .mine_shaft import horizontal_step, safe_horizontal_cell, shaft_waypoints
-from .mining import (
-    MineStepUnsafe, MiningToolUnavailable, dry_footing, mine_column_lacks_support, mine_step,
-    safe_mine_column,
-)
+from .mining import MineStepUnsafe, MiningToolUnavailable, dry_footing, mine_step, safe_mine_column
 from .mining_terrain import mining_blocks
 from .nav import NavRouteBlocked
 from .night_shelter import safe_for_night_work
@@ -118,8 +115,15 @@ def _room_at(ex: Executor, st: dict, kind: str, cell: Cell, hits: list[dict], vi
             and any(other not in visited and dry_footing(ex, other, _SOLID) for other in adjacent))
 
 
-def _bypass_roof(ex: Executor, cell: Cell, target: Cell, seen: set[Cell]) -> list[Cell]:
-    """Stay on the roof until there is a supported one-block drop beside it."""
+def _safe_descent(ex: Executor, landing: Cell, seen: set[Cell], supports: set[Cell]) -> bool:
+    x, y, z = landing
+    return (landing not in seen
+            and not any((x, y + dy, z) in supports for dy in (0, 1, 2))
+            and safe_mine_column(ex, landing, solid=_SOLID, force=True))
+
+
+def _bypass_roof(ex: Executor, cell: Cell, target: Cell, seen: set[Cell], supports: set[Cell]) -> list[Cell]:
+    """Find a level detour to a supported drop beyond the four rejected neighbors."""
     x, y, z = cell
     options: list[list[Cell]] = []
     for dx, dz in _TURNS:
@@ -129,10 +133,11 @@ def _bypass_roof(ex: Executor, cell: Cell, target: Cell, seen: set[Cell]) -> lis
             if math.hypot(xx - target[0], zz - target[2]) > _MAX_ROOF_BYPASS:
                 break
             down, flat = (xx, y - 1, zz), (xx, y, zz)
-            if down not in seen and safe_mine_column(ex, down, solid=_SOLID):
-                options.append([*lateral, down])
+            if lateral and _safe_descent(ex, down, seen, supports):
+                options.append(lateral)
                 break
-            if flat in seen or not safe_horizontal_cell(ex, flat, solid=_SOLID, require_observed=True):
+            if (flat in seen or flat in supports or (xx, y + 1, zz) in supports
+                    or not safe_horizontal_cell(ex, flat, solid=_SOLID, require_observed=True)):
                 break
             lateral.append(flat)
     return min(options, key=len, default=[])
@@ -145,16 +150,13 @@ class BuriedTravel:
         self.hp = st.get("health", 20.0)
         self.check(st)
 
-    def check(self, st: dict, cut: Cell | None = None) -> Cell:
+    def check(self, st: dict) -> Cell:
         if self.state.world_scope() != self.scope or self.ex._preempt_epoch != self.epoch:
             raise Replan("地下结构通路被抢占或世界已变化")
         if (self.state.safety_intent or st.get("on_ground") is not True
                 or not safe_for_night_work(self.state, st, clear_dist=8, min_hp=14)
                 or st.get("health", 20.0) < self.hp):
             raise blocked_access(self.kind, "地下结构通路站位、血量或敌情不安全", route_failed=False)
-        if cut is not None and (_protected(self.state, cut)
-                                or not can_reach_block(self.ex, st, cut, reject_waterlogged=True)):
-            raise blocked_access(self.kind, "地下结构通路切点受保护或原地不可达")
         return block_cell(feet_pos(st))
 
     def require_dry_entry(self, cell: Cell) -> None:
@@ -201,8 +203,11 @@ class BuriedTravel:
         detour: list[Cell] = []
 
         def before_action(st: dict, cut: Cell | None) -> None:
-            if self.check(st, cut) != route[-1] or cut in supports:
-                raise blocked_access(kind, "开凿会破坏既有台阶承重或站位已偏离")
+            if self.check(st) != route[-1]:
+                raise blocked_access(kind, "开凿站位已偏离")
+            if cut is not None and (cut in supports or _protected(state, cut)
+                                    or not can_reach_block(ex, st, cut, reject_waterlogged=True)):
+                raise MineStepUnsafe("cut", "开凿会破坏既有台阶承重，或切点受保护、不可达")
 
         try:
             while len(route) < _MAX_ROUTE_CELLS:
@@ -215,31 +220,51 @@ class BuriedTravel:
                     complete = True
                     card_hit("C-415", f"{kind} 已踏入有支撑净空的结构入口，停止开挖")
                     return
-                if detour:
-                    landing = detour.pop(0)
-                elif horizontal_only or y <= target[1]:
-                    directions = sorted(_TURNS, key=lambda d: abs(x + d[0] - target[0]) + abs(z + d[1] - target[2]))
-                    dx, dz = directions[0]
-                    landing = (x + dx, y, z + dz)
-                    if abs(landing[0] - target[0]) + abs(landing[2] - target[2]) >= abs(x - target[0]) + abs(z - target[2]):
-                        raise blocked_access(kind, "抵达指纹层但未找到可步入的结构空腔")
-                else:
-                    dx, dz = _TURNS[heading]
-                    landing = (x + dx, y - 1, z + dz)
-                    if hits and mine_column_lacks_support(ex, landing, solid=_SOLID):
-                        detour = _bypass_roof(ex, route[-1], target, visited)
+                landing = None
+                if not detour and not horizontal_only and y > target[1]:
+                    # Keep the previous turn order to break equal horizontal distances.
+                    turns = sorted(_TURNS[heading:] + _TURNS[:heading],
+                                   key=lambda d: (x + d[0] - target[0]) ** 2 + (z + d[1] - target[2]) ** 2)
+                    last_unsafe = None
+                    for dx, dz in turns:
+                        candidate = (x + dx, y - 1, z + dz)
+                        if not _safe_descent(ex, candidate, visited, supports):
+                            continue
+                        try:
+                            yield from mine_step(ex, state, candidate, solid=_SOLID, collect_ores=(),
+                                                 plug_caves=False, before_action=before_action)
+                        except MineStepUnsafe as err:
+                            fresh = state.refresh_status(ex.client, max_age_s=0, force_network=True)
+                            if self.check(fresh) != route[-1] or not dry_footing(ex, route[-1], _SOLID):
+                                raise
+                            last_unsafe = err
+                            continue
+                        landing = candidate
+                        if last_unsafe is not None:
+                            card_hit("C-637", f"{kind} 开阶失败后仍在安全原脚格，换向下阶成功")
+                        elif (dx, dz) != _TURNS[heading]:
+                            card_hit("C-637", f"{kind} 按目标距离和安全列筛选改走另一方向")
+                        heading = (_TURNS.index((dx, dz)) + 1) % len(_TURNS)
+                        break
+                    else:
+                        detour = _bypass_roof(ex, route[-1], target, visited, supports)
                         if not detour:
-                            raise blocked_access(kind, "结构顶板下方悬空，未找到可安全下阶的侧壁")
+                            reason = f"阶梯列有流体、未知格或缺少承重，四向及侧壁绕行均不可用: {route[-1]}"
+                            if last_unsafe is not None:
+                                reason += f"；{last_unsafe}"
+                            raise blocked_access(kind, reason) from last_unsafe
+                        card_hit("C-637", f"{kind} 四向均无法下阶，沿侧壁绕行")
+                if landing is None:
+                    if detour:
                         landing = detour.pop(0)
-                if landing in visited:
-                    raise blocked_access(kind, "下掘绕回已走过的台阶")
-                if landing[1] < y:
-                    if not safe_mine_column(ex, landing, solid=_SOLID, force=True):
-                        raise blocked_access(kind, f"阶梯列有流体、未知格或缺少承重: {landing}")
-                    yield from mine_step(ex, state, landing, solid=_SOLID, collect_ores=(), plug_caves=False,
-                                         before_action=before_action)
-                    heading = (_TURNS.index((landing[0] - x, landing[2] - z)) + 1) % len(_TURNS)
-                else:
+                    else:
+                        dx, dz = min(_TURNS, key=lambda d: abs(x + d[0] - target[0]) + abs(z + d[1] - target[2]))
+                        landing = (x + dx, y, z + dz)
+                        if (abs(landing[0] - target[0]) + abs(landing[2] - target[2])
+                                >= abs(x - target[0]) + abs(z - target[2])):
+                            raise blocked_access(kind, "抵达指纹层但未找到可步入的结构空腔")
+                    if landing in visited:
+                        raise blocked_access(kind, "下掘绕回已走过的台阶")
                     yield from horizontal_step(ex, state, landing, solid=_SOLID, avoid_caves=False,
                                                plug_caves=False, before_action=before_action)
                 if self.check(state.st) != landing:

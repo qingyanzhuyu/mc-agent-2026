@@ -111,10 +111,9 @@ def _mine_column(ex: Executor, pos: Sequence[int], *, force: bool = False,
     return _column_from_blocks(cells, mining_blocks(ex, cells, force=force, snapshot=blocks, max_age_s=max_age_s))
 
 
-def _safe_column(column: _ColumnSnapshot, solid: frozenset[str], *, cleared: bool = False,
-                 support_in: frozenset[str] | None = None) -> bool:
+def _safe_column(column: _ColumnSnapshot, solid: frozenset[str], *, cleared: bool = False) -> bool:
     (support, roof, head, body, feet), dry, _ = column
-    return (dry and support in (solid if support_in is None else support_in)
+    return (dry and support in solid
             and (roof in solid or roof in _CLEAR_AIR)
             and all(name in _CLEAR_AIR or (not cleared and name in solid) for name in (head, body, feet)))
 
@@ -124,11 +123,6 @@ def safe_mine_column(ex: Executor, pos: Sequence[int], *,
                      blocks: Mapping[Cell, dict] | None = None, max_age_s: float | None = None) -> bool:
     """Check the support, roof, three cuts and their four horizontal faces."""
     return _safe_column(_mine_column(ex, pos, force=force, blocks=blocks, max_age_s=max_age_s), solid)
-
-
-def mine_column_lacks_support(ex: Executor, pos: Cell, *, solid: frozenset[str]) -> bool:
-    """A dry column over open air can be bypassed; fluid or unknown blocks cannot."""
-    return _safe_column(_mine_column(ex, pos, force=True), solid, support_in=_CLEAR_AIR)
 
 
 def _best_allowed_pick(state: State, allowed: frozenset[str]) -> str | None:
@@ -641,7 +635,8 @@ def mine_step(ex: Executor, state: State, pos: Sequence[int], *,
                 return ex.dig(target, collect=collect, stop_on=("hurt", "death"))
         except Replan as exc:
             code, _ = failure(exc)
-            if code == "dig_unconfirmed" or (guarded and code in _CUT_REPLAN_CODES):
+            # Route callers may recover from this failed action by cutting a different column.
+            if code == "dig_unconfirmed" or ((guarded or before_action is not None) and code in _CUT_REPLAN_CODES):
                 yield rec("dig", pos=target, collect=collect, error_code=code)
             raise
 
