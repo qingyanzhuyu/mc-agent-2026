@@ -78,13 +78,19 @@ class ObjectiveExpansionRetryTests(unittest.TestCase):
 
     def test_two_unexpandable_roots_do_not_ping_pong_or_revive_from_async(self):
         planner = self.planner(use_llm=True)
+        # Rule idle can request a tactical fallback; exercise only the objective scheduler here.
+        self.enterContext(patch("mcagent.loop.strategy.dispatch_async_skill_fallback", return_value=False))
         self.live_gate(planner, lambda goal, state: goal == "shield" or not state.count("bucket"))
         self.assertEqual({c.goal_id for c in planner.build_context(self.state).eligible_goals}, {"fish", "shield"})
         revision = planner._strategy.goal_revision
 
-        for _ in range(10):
+        for tick in range(10):
             decision = planner.select(self.state, [])
-            self.assertEqual(decision.skill.name, Scout.name)
+            if tick < 2:
+                self.assertEqual(decision.skill.name, Scout.name)
+            else:
+                self.assertIsNone(decision.skill)
+                self.assertTrue(decision.env_stalled)
             self.clock.advance(0.3)
 
         self.assertIsNone(planner.current_objective)

@@ -2,10 +2,11 @@
 import unittest
 from unittest.mock import patch
 
-from mcagent.loop.policy import CampaignPlanner, PlanDecision
+from mcagent.loop.goals import GOALS
+from mcagent.loop.policy import CampaignPlanner, PlanDecision, RulePlanner
 from mcagent.planner.skill_choice import validate_choice
 from mcagent.runtime import EnvBlocked
-from mcagent.skills import base, make
+from mcagent.skills import REGISTRY, base, make
 from mcagent.skills.scripted_world import ScriptedWorld
 from mcagent.skills.survival_farm import PlantSeed
 from mcagent.skills.testing import GridWorld, drive
@@ -236,6 +237,39 @@ class FoodAndNightIronTests(unittest.TestCase):
                 state.set_inventory(world.inventory())
                 selected = self.planner.rules._choose_night_mining_skill(state)
                 self.assertEqual((selected.skill.name, selected.skill.args["count"]), ("mine_stone", 12))
+
+    def test_no_startable_ranked_goal_caps_routine_scout_in_same_chunk(self):
+        goal = next(g for g in GOALS if g.id == "use_lodestone")
+        registry = {name: REGISTRY[name] for name in (goal.skill, "craft_iron_gear", "scout_island")}
+        planner = RulePlanner(registry, ledger=(goal,), clock=lambda: self.now)
+        world = GridWorld(items={"stone_pickaxe": 1, "crafting_table": 1})
+        world.st.update(is_day=True, time_of_day=1000)
+        _, state = world.session()
+
+        def choose_at(x):
+            world.st["pos"][0] = x
+            state.set_status(world.status())
+            return planner.choose(state)
+
+        for x in (0.5, 1.5):
+            decision = choose_at(x)
+            self.assertTrue(decision.routine_fallback, decision.reason)
+            self.assertEqual((decision.skill.name, decision.skill.args["radius"]), ("scout_island", 36))
+
+        for x in (2.5, 15.5):
+            decision = choose_at(x)
+            self.assertIsNone(decision.skill)
+            self.assertTrue(decision.env_stalled)
+            self.assertEqual(decision.blocked_goal_id, goal.id)
+
+        self.assertTrue(choose_at(16.5).routine_fallback)
+        self.assertIsNone(choose_at(15.5).skill)
+
+        world.items.update(compass=1, lodestone=1)
+        state.set_inventory(world.inventory())
+        decision = planner.choose(state)
+        self.assertIsNotNone(decision.skill, decision.reason)
+        self.assertEqual(decision.skill.name, goal.skill)
 
     def test_explicit_nether_supply_can_mine_above_night_stock_cap(self):
         world = GridWorld(items={"diamond_pickaxe": 1, "cobblestone": 80, "obsidian": 10,

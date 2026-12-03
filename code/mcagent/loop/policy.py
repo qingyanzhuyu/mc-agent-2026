@@ -164,6 +164,7 @@ _WOOD_STOCK_RETRY_MOVE = 16.0
 _WOOD_STOCK_RETRY_ASCENT = 8.0
 _ENV_BLOCK_WAKE_DIST = 24.0
 _ENV_BLOCK_TTL_S = 120.0
+_ROUTINE_EXPLORE_PER_GOAL_CELL = 2
 _IDLE_UNSTICK_WAKES = frozenset({"chunk_moved", "cell_or_inventory_changed", "pit_exit_or_inventory_changed"})
 _IDLE_UNSTICK_AFTER_S = 45.0
 _IDLE_UNSTICK_WINDOW_S = 300.0
@@ -1059,6 +1060,7 @@ class RulePlanner:
         self._close_fight: Optional[_CloseFight] = None
         self._close_hurt_receipt: Optional[tuple[float, Optional[str], dict]] = None
         self._env_recovery_counts: dict[tuple[str, int, int], int] = {}
+        self._routine_explore_counts: dict[tuple[_Chunk, str], int] = {}
         self._night_medium_scout_cells: set[tuple[str, int, int]] = set()
         self._env_recovery_death_epoch = 0
         self._max_env_recovery_per_cell: int = 4
@@ -1381,6 +1383,7 @@ class RulePlanner:
         death_epoch = state.death_epoch
         if death_epoch != self._env_recovery_death_epoch:
             self._env_recovery_counts.clear()
+            self._routine_explore_counts.clear()
             self._night_medium_scout_cells.clear()
             self._env_recovery_death_epoch = death_epoch
         st = state.snapshot()
@@ -3543,7 +3546,8 @@ class RulePlanner:
         return hub
 
     def _environment_stall(
-        self, state: State, target: Optional[tuple[str, EnvBlocked]], *, ranked_goal_id: Optional[str] = None,
+        self, state: State, target: Optional[tuple[str, EnvBlocked]], *,
+        ranked_goal_id: Optional[str] = None, routine_explore_exhausted: bool = False,
     ) -> Optional[PlanDecision]:
         if target is None and ranked_goal_id is None:
             return None
@@ -3555,6 +3559,9 @@ class RulePlanner:
             gid, block = target
             reason = f"目标 {gid} 因环境挂起（{block.missing_predicate}），无可用外迁"
             card_hit("C-340", "目标环境挂起且无可用外迁或冷却期限")
+        elif routine_explore_exhausted:
+            gid = ranked_goal_id
+            reason = f"目标 {gid} 无可启动技能，已用尽本区块常规探索预算"
         else:
             survey_prefix = SurveyIsland.goal.partition("{")[0]
             if self.environment_block(ScoutIsland.goal) is None and not any(
@@ -3572,6 +3579,7 @@ class RulePlanner:
 
     def _campaign_explore_decision(
         self, state: State, skill: Optional[Skill], reason: str, target: Optional[tuple[str, EnvBlocked]],
+        *, ranked_goal_id: Optional[str] = None,
     ) -> Optional[PlanDecision]:
         if skill is not None and skill.name not in ("scout_island", "survey_island"):
             return PlanDecision(skill, "rule", reason, objective_deferred=skill.name == ReturnToSurface.name)
@@ -3580,6 +3588,15 @@ class RulePlanner:
         if target is None:
             if skill is None:
                 return None
+            if ranked_goal_id is not None:
+                key = self._env_recovery_cell(state), ranked_goal_id
+                attempts = self._routine_explore_counts.get(key, 0)
+                if attempts >= _ROUTINE_EXPLORE_PER_GOAL_CELL:
+                    card_hit("C-542", f"{ranked_goal_id} 本区块常规探图已两次，停止重复派发")
+                    return self._environment_stall(
+                        state, None, ranked_goal_id=ranked_goal_id, routine_explore_exhausted=True,
+                    )
+                self._routine_explore_counts[key] = attempts + 1
             return PlanDecision(skill, "rule", reason, routine_fallback=True)
         cell = self._env_recovery_cell(state)
         attempts = self._env_recovery_counts.get(cell, 0)
@@ -3701,7 +3718,9 @@ class RulePlanner:
             if fb_skill is None and is_underground(state):
                 return self._choose_surface_return(state, "地下不能用地表探索兜底")
             if (
-                decision := self._campaign_explore_decision(state, fb_skill, fb_reason, env_target)
+                decision := self._campaign_explore_decision(
+                    state, fb_skill, fb_reason, env_target, ranked_goal_id=top_goal_id,
+                )
             ) is not None:
                 return decision
             if fb_cooling is not None:
