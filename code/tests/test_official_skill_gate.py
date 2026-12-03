@@ -15,6 +15,7 @@ NOT_READY_FOR_OFFICIAL: dict[str, str] = {
     "depart_ocean_spawn": "C-505 仅离线验证；需确认官方网关可游离石台、长距离游泳及登岸。",
     "enter_spawn_shelter": "C-472 仅离线验证；需验收实际回营寻路、关门及临时封口出入。",
     "return_to_overworld": "C-609 仅离线验证；待真机验收返门寻路、切维度就绪及主世界落点。",
+    "gather_string": "C-612 仅离线验证；待确认剑砍网掉落及白天孤蛛接近、撤退和拾取。",
 }
 
 

@@ -403,42 +403,62 @@ class RankingTelemetryStopLossAndLlmHintTests(unittest.TestCase):
         memo.record_landmark("sheep_flock", state.pos, dimension="overworld")
         self.assertEqual(sleep_index(), 0)
 
-    def test_daytime_combat_chains_rank_below_side_goal_without_mobs_or_string(self):
-        for goal_id in ("kill_a_mob", "fishy_business", "shoot_arrow"):
-            with self.subTest(goal=goal_id):
-                state = self._empty_state()
-                state.set_status({**state.st, "is_day": True})
-                ledger = [GOAL_MAP["breed_an_animal"], GOAL_MAP["kill_a_mob"]]
-                if goal_id != "kill_a_mob":
-                    ledger.append(GOAL_MAP[goal_id])
-                items = {"stone_sword": 1, "cooked_beef": 6, "string": 1}
-
-                def first_step():
-                    state.set_inventory({"items": [{"name": k, "count": v} for k, v in items.items()]})
-                    return rank_actionable_goals(state, tuple(ledger))[0].step_goal.id
-
-                self.assertEqual(first_step(), "breed_an_animal")
-                for mob in ("spider", "zombie"):
-                    state.set_status({**state.st, "nearest_hostile": {"name": mob, "dist": 6.0}})
-                    self.assertEqual(first_step(), "kill_a_mob")
-                state.set_status({**state.st, "nearest_hostile": None})
-                items["string"] = 2
-                self.assertEqual(first_step(), "kill_a_mob")
-
-    def test_daytime_fishing_and_shooting_still_discount_after_first_kill(self):
+    def test_daytime_hunt_keeps_its_own_opportunity_gate(self):
         state = self._empty_state()
         state.set_status({**state.st, "is_day": True})
-        completed = {"minecraft:adventure/kill_a_mob"}
-        for goal_id in ("fishy_business", "shoot_arrow"):
+        state.set_inventory({"items": [
+            {"name": "stone_sword", "count": 1}, {"name": "cooked_beef", "count": 6},
+        ]})
+        ledger = (GOAL_MAP["breed_an_animal"], GOAL_MAP["kill_a_mob"])
+        self.assertEqual(rank_actionable_goals(state, ledger)[0].step_goal.id, "breed_an_animal")
+        state.set_status({**state.st, "nearest_hostile": {"name": "zombie", "dist": 6.0}})
+        self.assertEqual(rank_actionable_goals(state, ledger)[0].step_goal.id, "kill_a_mob")
+
+    def test_string_goals_dispatch_with_exact_recipe_or_finished_gear_before_first_kill(self):
+        for goal_id, gear, count, ingredients in (
+            ("fishy_business", "fishing_rod", 2, {"stick": 3}),
+            ("shoot_arrow", "bow", 3, {"stick": 3, "arrow": 1}),
+            ("ol_betsy", "crossbow", 2, {"stick": 5, "iron_ingot": 4, "tripwire_hook": 1, "arrow": 1}),
+        ):
             with self.subTest(goal=goal_id):
-                ledger = tuple(GOAL_MAP[gid] for gid in ("smelt_iron", goal_id))
-                for count, expected in ((1, "smelt_iron"), (2, goal_id)):
-                    state.set_inventory({"items": [
-                        {"name": "stone_sword", "count": 1}, {"name": "cooked_beef", "count": 6},
-                        {"name": "string", "count": count},
-                    ]})
-                    self.assertEqual(rank_actionable_goals(state, ledger, completed_advs=completed)[0].root_goal.id,
-                                     expected)
+                state = self._empty_state()
+                state.set_status({**state.st, "dimension": "overworld", "is_day": True, "on_ground": True})
+                memo_for(state).record_landmark("mineshaft", (7, 64, 0))
+                items = {"stone_pickaxe": 1, "stone_sword": 1, **ingredients}
+                planner = RulePlanner(target_goal=goal_id, min_verified="offline")
+                if goal_id == "ol_betsy":
+                    planner.record_skill_outcome("smelt_iron", ok=True, completed_advs={"minecraft:story/smelt_iron"})
+                for stock, action in (
+                    ({"string": count - 1}, "gather_string"),
+                    ({"string": count}, GOAL_MAP[goal_id].skill),
+                    ({gear: 1}, GOAL_MAP[goal_id].skill),
+                ):
+                    state.set_inventory({"items": [{"name": k, "count": v} for k, v in {**items, **stock}.items()]})
+                    skill, reason = planner.expand_objective_skill(state)
+                    self.assertIsNotNone(skill, reason)
+                    self.assertEqual(skill.name, action, reason)
+                    if action == "gather_string":
+                        self.assertEqual(skill.args["count"], count)
+
+    def test_pillager_fallback_needs_two_strings_or_one_crossbow(self):
+        state = self._empty_state()
+        state.set_status({**state.st, "dimension": "overworld", "is_day": True, "on_ground": True})
+        goal = GOAL_MAP["whos_the_pillager_now"]
+        planner = RulePlanner(ledger=(goal,), target_goal=goal.id, min_verified="offline")
+        memo_for(state).record_landmark("pillager_outpost", (5, 64, 0))
+        ingredients = {"arrow": 2, "stone_sword": 1, "iron_ingot": 1, "tripwire_hook": 1, "stick": 3}
+        for stock, action in (
+            ({"string": 1}, "gather_string"),
+            ({"string": 2}, "biome_quick_action"),
+            ({"crossbow": 1}, "biome_quick_action"),
+        ):
+            with self.subTest(stock=stock):
+                state.set_inventory({"items": [{"name": k, "count": v} for k, v in {**ingredients, **stock}.items()]})
+                skill, reason = planner.expand_objective_skill(state)
+                self.assertIsNotNone(skill, reason)
+                self.assertEqual(skill.name, action, reason)
+                if action == "gather_string":
+                    self.assertEqual(skill.args["count"], 2)
 
     def test_ready_crossbow_ranks_first_without_a_kill_despite_stale_telemetry(self):
         state = self._empty_state()
@@ -471,28 +491,71 @@ class RankingTelemetryStopLossAndLlmHintTests(unittest.TestCase):
                 state.set_inventory({"items": [{"name": name, "count": count} for name, count in stock.items()]})
                 self.assertGreater(effective_goal_cost(GOAL_MAP["ol_betsy"], telemetry, state=state), 25.0)
 
-    def test_daytime_crossbow_missing_string_needs_a_relevant_mob_sighting(self):
+    def test_daytime_missing_crossbow_needs_a_usable_string_lead(self):
         state = self._empty_state()
         state.set_status({**state.st, "dimension": "overworld", "is_day": True, "on_ground": True})
         stock = {"string": 1, "iron_ingot": 2, "arrow": 1, "oak_log": 2, "stone_sword": 1, "cooked_beef": 6}
         state.set_inventory({"items": [{"name": name, "count": count} for name, count in stock.items()]})
         ledger = tuple(GOAL_MAP[gid] for gid in ("plant_seed", "smelt_iron", "ol_betsy"))
-        for mob, available in ((None, False), ("zombie", False), ("minecraft:spider", True), ("pillager", True)):
+        for mob in (None, "zombie", "minecraft:spider", "pillager"):
             with self.subTest(mob=mob):
-                nearest = {"name": mob, "dist": 6.0} if mob else None
+                nearest = {"id": 1, "name": mob, "dist": 6.0} if mob else None
                 state.set_status({**state.st, "nearest_hostile": nearest})
                 ranked = rank_actionable_goals(state, ledger, completed_advs={"minecraft:story/smelt_iron"})
                 roots = {step.root_goal.id for step in ranked}
                 self.assertIn("plant_seed", roots)
-                self.assertEqual("ol_betsy" in roots, available)
+                self.assertNotIn("ol_betsy", roots)
 
-        state.set_status({**state.st, "nearest_hostile": {"name": "zombie", "dist": 5}})
+        state.set_status({**state.st, "nearest_hostile": None})
         memo = memo_for(state)
         memo.record_objective_entities(state.world_scope(), [
             {"id": 1, "type": "hostile", "name": "spider", "pos": [8.5, 64, 0.5], "health": 16},
         ])
         ranked = rank_actionable_goals(state, ledger, completed_advs={"minecraft:story/smelt_iron"}, memo=memo)
         self.assertIn("ol_betsy", {step.root_goal.id for step in ranked})
+
+    def test_sniper_chain_discounts_missing_string_in_tactics_and_strategy(self):
+        for is_day, ratio in ((True, 0.15), (False, 0.05)):
+            with self.subTest(is_day=is_day):
+                state = self._empty_state()
+                state.set_status({**state.st, "dimension": "overworld", "is_day": is_day, "on_ground": True})
+                state.set_inventory({"items": [{"name": k, "count": v} for k, v in {
+                    "stone_sword": 1, "stone_pickaxe": 1, "string": 1, "stick": 3, "arrow": 1, "cooked_beef": 6,
+                }.items()]})
+                side, shoot, sniper = (GOAL_MAP[gid] for gid in ("plant_seed", "shoot_arrow", "sniper_duel"))
+                ledger = (side, shoot, sniper)
+                memo = memo_for(state)
+
+                def ranked():
+                    return rank_actionable_goals(state, ledger, memo=memo)
+
+                def candidate():
+                    menu, _ = collect_objective_candidates(state, ledger=ledger, focus_goals=(sniper.id,))
+                    return next(item for item in menu if item.goal_id == sniper.id)
+
+                without_source = candidate()
+                self.assertEqual(ranked()[0].root_goal.id, side.id)
+                memo.record_landmark("mineshaft", (7, 64, 0))
+                with_source = candidate()
+                self.assertAlmostEqual(without_source.marginal_roi, with_source.marginal_roi * ratio)
+                self.assertGreater(without_source.est_remaining_cost_s, with_source.est_remaining_cost_s)
+                self.assertEqual((ranked()[0].root_goal.id, ranked()[0].step_goal.id), (sniper.id, shoot.id))
+
+    def test_night_betsy_needs_less_priority_without_a_local_mineshaft(self):
+        state = self._empty_state()
+        state.set_status({**state.st, "pos": [0.5, 31, 0.5], "dimension": "overworld",
+                          "is_day": False, "on_ground": True})
+        state.set_inventory({"items": [{"name": "stone_sword", "count": 1}]})
+        goal = GOAL_MAP["ol_betsy"]
+        memo = memo_for(state)
+        memo.record_landmark("mineshaft", (7, 64, 0))
+
+        def weight():
+            return survival_readiness_multiplier(goal, goal, state, (), memo=memo)
+
+        without_source = weight()
+        memo.record_landmark("mineshaft", (7, 31, 0))
+        self.assertAlmostEqual(without_source, weight() * 0.05)
 
     def test_crossbow_tactics_smelt_missing_iron_but_do_not_recraft_a_carried_crossbow(self):
         state = self._empty_state()

@@ -34,7 +34,7 @@ if TYPE_CHECKING:
 
 
 # Piggyback on the existing overworld roadside read, not on menu construction.
-OBJECTIVE_ENTITY_TYPES = ("hostile", "cat", *_FEEDS, *_FISH_SPECIES)
+OBJECTIVE_ENTITY_TYPES = ("hostile", "spider", "cat", *_FEEDS, *_FISH_SPECIES)
 
 # 仅登记使用 combat_scene.gate_reason 默认生命下限的叶技能。
 _COMBAT_ACTIONS = {

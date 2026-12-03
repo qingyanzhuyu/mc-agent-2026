@@ -143,7 +143,7 @@ class TestSurvivalReadinessGates(unittest.TestCase):
             for gid in risky_ids
         }
         sighting = {"name": "spider", "dist": 6.0}
-        bare_state = _make_state(items={"stone_pickaxe": 1}, is_day=True, nearest_hostile=sighting)
+        bare_state = _make_state(items={"stone_pickaxe": 1, "string": 3}, is_day=True, nearest_hostile=sighting)
         for gid, g in risky_specs.items():
             self.assertAlmostEqual(
                 survival_readiness_multiplier(g, g, bare_state, ()),
@@ -178,14 +178,16 @@ class TestSurvivalReadinessGates(unittest.TestCase):
 
         # Holding stone_sword + cooked_beef >= 6 unlocks 1.0
         ready_beef = _make_state(
-            items={"stone_pickaxe": 1, "stone_sword": 1, "cooked_beef": 6}, is_day=True, nearest_hostile=sighting,
+            items={"stone_pickaxe": 1, "stone_sword": 1, "string": 3, "cooked_beef": 6},
+            is_day=True, nearest_hostile=sighting,
         )
         for gid, g in risky_specs.items():
             self.assertAlmostEqual(survival_readiness_multiplier(g, g, ready_beef, ()), 1.0)
 
         # Holding stone_sword + bread x4 (restore 20 >= 18) also unlocks 1.0
         ready_bread = _make_state(
-            items={"stone_pickaxe": 1, "stone_sword": 1, "bread": 4}, is_day=True, nearest_hostile=sighting,
+            items={"stone_pickaxe": 1, "stone_sword": 1, "string": 3, "bread": 4},
+            is_day=True, nearest_hostile=sighting,
         )
         for gid, g in risky_specs.items():
             self.assertAlmostEqual(survival_readiness_multiplier(g, g, ready_bread, ()), 1.0)

@@ -873,18 +873,20 @@ class CombatMaterialTests(CombatTestCase):
         self.assertEqual(HuntMob.material_plan({}, state), (("stone_sword", 1, "borrow"),))
         self.assertEqual(world.calls, before)
 
-    def test_two_strings_allow_fire_crossbow_but_shoot_mob_reserves_for_rod(self):
+    def test_ranged_loadout_uses_actual_recipe_without_reserving_rod(self):
         world = CombatWorld({"stick": 3, "string": 2, "iron_ingot": 1, "tripwire_hook": 1, "arrow": 1})
         _, state = world.session()
         expected = {("stick", 3, "consume"), ("string", 2, "consume"), ("iron_ingot", 1, "consume"),
                     ("tripwire_hook", 1, "consume"), ("arrow", 1, "consume")}
         self.assertEqual(set(FireCrossbow.material_plan({}, state)), expected)
         self.assertEqual(FireCrossbow.blocked(state), "")
-        self.assertIn("给钓竿留的 2 根", ShootMob.blocked(state))
-        self.assert_replan(world, ShootMob(), "给钓竿留的 2 根")
-        world.items["fishing_rod"] = 1
+        self.assertEqual(ShootMob.blocked(state), "")
+        world.items = {"stick": 3, "string": 3, "arrow": 1}
         state.set_inventory(world.inventory())
         self.assertEqual(ShootMob.blocked(state), "")
+        world.items["string"] = 2
+        state.set_inventory(world.inventory())
+        self.assertTrue(ShootMob.blocked(state))
 
     def test_crossbow_does_not_spend_the_hooks_plank_on_sticks(self):
         world = CombatWorld({"oak_planks": 2, "string": 2, "iron_ingot": 2, "arrow": 1}, entities=[mob()])

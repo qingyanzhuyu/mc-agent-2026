@@ -22,7 +22,6 @@ class Loadout:
     ammo: str | None
     crafts: tuple[tuple[str, int], ...]
     materials: MaterialPlan
-    reserve_fishing_strings: bool
 
 
 def carried_sword(state):
@@ -78,7 +77,7 @@ def _crossbow_wood_prep(state, requirements):
     return crafts
 
 
-def _loadout(state, weapon, ammo, *, reserve_fishing_strings=True):
+def _loadout(state, weapon, ammo):
     crafts = []
     borrowed = []
     required = Counter()
@@ -97,19 +96,12 @@ def _loadout(state, weapon, ammo, *, reserve_fishing_strings=True):
         _reserve_recipe(state, item, crafts, required)
     prep = _crossbow_wood_prep(state, required) if weapon == "crossbow" and crafts else []
     materials = tuple((item, amount, "consume") for item, amount in required.items())
-    return Loadout(weapon, ammo, (*prep, *((item, 1) for item in crafts)), (*borrowed, *materials),
-                   reserve_fishing_strings)
+    return Loadout(weapon, ammo, (*prep, *((item, 1) for item in crafts)), (*borrowed, *materials))
 
 
 def _shortages(state, plan):
-    missing = [(item, amount - state.count(item)) for item, amount, _ in plan.materials
-               if amount > state.count(item)]
-    if (plan.reserve_fishing_strings and not state.count("fishing_rod")
-            and (string := next((amount for item, amount, _ in plan.materials if item == "string"), 0))
-            and state.count("string") < string + 2):
-        missing = [(item, amount) for item, amount in missing if item != "string"]
-        missing.append(("string（含给钓竿留的 2 根）", string + 2 - state.count("string")))
-    return missing
+    return [(item, amount - state.count(item)) for item, amount, _ in plan.materials
+            if amount > state.count(item)]
 
 
 def shield_plan(state):
@@ -135,7 +127,7 @@ def ranged_plan(state, *, crossbow_only):
         ammo = _ammo_for(state, weapon, arrows_only=not crossbow_only)
         if ammo is None:
             continue
-        plan = _loadout(state, weapon, ammo, reserve_fishing_strings=not crossbow_only)
+        plan = _loadout(state, weapon, ammo)
         if not _shortages(state, plan):
             return plan
         plans.append(plan)
@@ -154,7 +146,7 @@ def crossbow_wood_ready(state) -> bool:
     ammo = _ammo_for(state, "crossbow", arrows_only=False)
     if ammo is None:  # 弹药歧义不是补木能解决的。
         return True
-    plan = _loadout(state, "crossbow", ammo, reserve_fishing_strings=False)
+    plan = _loadout(state, "crossbow", ammo)
     return not any(item in _PLANKS or item == "stick" for item, _ in _shortages(state, plan))
 
 
@@ -175,9 +167,10 @@ def prepare_loadout(ex, state, plan):
     for item, goal_qty in plan.crafts:
         if plan.weapon == "crossbow" and (item in _PLANKS or item == "stick"):
             card_hit("C-604", f"弩备料：用随身木料合成 {item}")
-        if (item == "crossbow" and not plan.reserve_fishing_strings and not state.count("fishing_rod")
-                and state.count("string") < 4):
+        if item == "crossbow" and not state.count("fishing_rod") and state.count("string") < 4:
             card_hit("C-604", "扣下悬刀按实际配方用线，不额外预留钓竿用线")
+        elif item == "bow" and not state.count("fishing_rod") and state.count("string") < 5:
+            card_hit("C-612", "弓按三根线的实际配方合成，不预留钓竿用线")
         yield from craft_recipe(ex, state, item, goal_qty=goal_qty)
     if not state.count(plan.weapon) or (plan.ammo is not None and not state.count(plan.ammo)):
         raise Replan("备料后未在背包确认武器和弹药")

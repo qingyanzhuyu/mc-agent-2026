@@ -2520,13 +2520,15 @@ class Executor:
         )
 
     def attack(self, entity_id, timeout_ms=20000, *, max_hits=None, interval_ms=None,
-               chase=None, feedback=None, stop_on=None) -> dict:
+               chase=None, feedback=None, weapon=None, stop_on=None) -> dict:
         # 限次攻击 / 原地守点挥刀（chase=False）断流重发会多打，故不重试
         extra: dict = {}
         if chase is not None:
             extra["chase"] = chase
         if feedback is not None:
             extra["feedback"] = feedback
+        if weapon is not None:
+            extra["weapon"] = weapon
         return self.act(
             "attack",
             lambda: self.client.attack(

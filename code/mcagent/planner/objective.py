@@ -177,12 +177,15 @@ def _discounted_chain_roi(
 ) -> tuple[float, float]:
     goals_mod, _ = _loop_modules()
     elapsed_s = discounted_score = 0.0
+    string_weight = 1.0
     for step in chain:
         elapsed_s += goals_mod.effective_goal_cost(step, telemetry, state=state)
+        string_weight = min(string_weight, goals_mod.string_goal_weight(step.id, state, memo))
         # 阵亡后补做已记分工具仍耗时，但不会再次得分。
         if step.score and not goals_mod.is_goal_achieved(step, state, completed_advs, memo=memo):
             discounted_score += step.score * math.exp(-elapsed_s / _DISCOUNT_HORIZON_S)
-    return elapsed_s, discounted_score / elapsed_s * _UNMET_PREREQ_DISCOUNT ** (len(chain) - 1)
+    roi = discounted_score / elapsed_s * _UNMET_PREREQ_DISCOUNT ** (len(chain) - 1)
+    return elapsed_s / string_weight, roi * string_weight
 
 
 def _make_probe_planner(

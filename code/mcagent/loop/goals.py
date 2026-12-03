@@ -20,7 +20,7 @@ from ..cardhit import card_hit
 from ..runtime import Replan, State, has_equipped_armor
 from ..skills import REGISTRY, bind_args
 from ..skills.combat_materials import AMMO, crossbow_shot_ready, crossbow_wood_ready
-from ..skills.combat_scene import SKELETONS, _live_hostile
+from ..skills.combat_scene import SKELETONS
 from ..skills.diamond import DIAMOND_ARMOR_ORDER, _already_has_gear, diamond_mining_supplied
 from ..skills.expedition import VILLAGE_HANDOFF, OverworldExpedition, village_lead
 from ..skills.furnace_lease import lease_book_for
@@ -30,6 +30,7 @@ from ..skills.night_shelter import is_night_shelter_window, safe_for_night_work
 from ..skills.pick_budget import IRON_PICK_INGOTS, iron_pick_count
 from ..skills.recipes import RECIPES
 from ..skills.sightline import block_center, eye_to_block_dist, feet_pos
+from ..skills.string_gather import string_source_observed
 from ..skills.survival_camp import (
     _can_sleep_now, bed_planks_available, dusk_bed_target, has_existing_bed, known_bed_for_sleep, needs_wool_for_bed,
     plan_wool_dyeing, same_color_wool_count,
@@ -233,7 +234,13 @@ _ARCHAEOLOGY_SNIFFER_EDITABLE: tuple[str, ...] = (
     "code/mcagent/skills/archaeology_sniffer.py",
     "code/tests/test_archaeology_sniffer.py",
 )
-_FISHING_STOCK = ("string>=2", "hunt_mob", (("target", "spider"), ("drop", "string"), ("count", 2)))
+_FISHING_STOCK = ("fishing_rod|string>=2", "gather_string", (("count", 2),))
+_BOW_STOCK = ("bow|string>=3", "gather_string", (("count", 3),))
+_CROSSBOW_STOCK = ("crossbow|string>=2", "gather_string", (("count", 2),))
+_STRING_GOAL_STOCK = {
+    "fishy_business": _FISHING_STOCK[0], "shoot_arrow": _BOW_STOCK[0],
+    "ol_betsy": _CROSSBOW_STOCK[0], "whos_the_pillager_now": _CROSSBOW_STOCK[0],
+}
 _ARROW_STOCK = ("arrow|spectral_arrow|tipped_arrow>=1", "hunt_mob",
                 (("target", "skeleton"), ("drop", "arrow"), ("count", 1)))
 
@@ -575,12 +582,13 @@ GOALS: tuple[GoalSpec, ...] = (
         tier="T1",
         score=5,
         skill="shoot_mob",
-        prereq_goals=("kill_a_mob",),
+        prereq_goals=("prep_wood",),
+        prereq_items=(_BOW_STOCK[0],),
         done_advancements=("minecraft:adventure/shoot_arrow",),
         gather_when_blocked=True,
         gather_fallbacks=(
+            _BOW_STOCK,
             _ARROW_STOCK,
-            ("string>=5", "hunt_mob", (("target", "spider"), ("drop", "string"), ("count", 5))),
             *_stick_fallbacks(3),
         ),
         budget_s=150.0,
@@ -597,11 +605,12 @@ GOALS: tuple[GoalSpec, ...] = (
         score=15,
         skill="fire_crossbow",
         prereq_goals=("smelt_iron",),  # 对挡板发射不要求先击杀。
+        prereq_items=(_CROSSBOW_STOCK[0],),
         done_advancements=("minecraft:adventure/ol_betsy",),
         gather_when_blocked=True,
         gather_fallbacks=(
+            _CROSSBOW_STOCK,
             (f"{'|'.join(AMMO)}>=1", _ARROW_STOCK[1], _ARROW_STOCK[2]),
-            ("@crossbow_or:string>=2", "hunt_mob", (("target", "spider"), ("drop", "string"), ("count", 2))),
             ("@crossbow_or:iron_ingot>=2", "smelt_iron", (("count", 2),)),
             ("@crossbow_wood>=1", "gather_wood", (("count", 2),)),
         ),
@@ -618,7 +627,8 @@ GOALS: tuple[GoalSpec, ...] = (
         tier="T1",
         score=15,
         skill="catch_fish",
-        prereq_goals=("kill_a_mob",),
+        prereq_goals=("prep_wood",),
+        prereq_items=(_FISHING_STOCK[0],),
         done_advancements=("minecraft:husbandry/fishy_business",),
         gather_when_blocked=True,
         gather_fallbacks=(
@@ -1346,11 +1356,11 @@ GOALS: tuple[GoalSpec, ...] = (
         skill="biome_quick_action",
         skill_args=(("action", "crossbow_pillager"),),
         prereq_goals=("ol_betsy",),
-        prereq_items=("crossbow|string>=1", "crossbow|iron_ingot>=1", "arrow|spectral_arrow|tipped_arrow>=2"),
+        prereq_items=(_CROSSBOW_STOCK[0], "crossbow|iron_ingot>=1", "arrow|spectral_arrow|tipped_arrow>=2"),
         done_advancements=("minecraft:adventure/whos_the_pillager_now",),
         gather_fallbacks=(
             ("arrow|spectral_arrow|tipped_arrow>=2", "hunt_mob", (("target", "skeleton"), ("drop", "arrow"), ("count", 2))),
-            ("crossbow|string>=1", "hunt_mob", (("target", "spider"), ("drop", "string"), ("count", 2))),
+            _CROSSBOW_STOCK,
             ("crossbow|iron_ingot>=1", "smelt_iron", (("count", 2),)),
         ),
         budget_s=240.0,
@@ -2328,9 +2338,9 @@ def eval_item_expr(state: State, expr: str) -> tuple[bool, int, int, str]:
     if lhs == "@crossbow_wood":
         cur = int(crossbow_wood_ready(state))
         return cur >= need, cur, need, f"弩及其备料用木材 ({cur}/{need})"
-    if lhs.startswith("@crossbow_or:"):
-        # 常规 | 会求和；持一把弩应直接满足门槛，不能和材料拼凑进度。
-        lhs = lhs.removeprefix("@crossbow_or:")
+    if lhs.startswith("@crossbow_or:") or lhs == "crossbow|string":
+        # A finished crossbow meets the whole threshold; ordinary | sums quantities.
+        lhs = "string" if lhs == "crossbow|string" else lhs.removeprefix("@crossbow_or:")
         carried = bool(state.count("crossbow"))
         cur = need if carried else state.count(lhs)
         if lhs == "string" and (carried or need <= cur < 4):
@@ -2432,6 +2442,12 @@ def eval_item_expr(state: State, expr: str) -> tuple[bool, int, int, str]:
             if n.startswith("music_disc_")
         )
         label = "任意音乐唱片"
+    elif lhs == "fishing_rod|string":
+        cur = need if state.count("fishing_rod") else state.count("string")
+        label = lhs
+    elif lhs == "bow|string":
+        cur = need if state.count("bow") or state.count("crossbow") else state.count("string")
+        label = lhs
     else:
         names = [x.strip() for x in lhs.split("|") if x.strip()]
         cur = sum(state.count(n) for n in names)
@@ -2444,23 +2460,17 @@ def check_item_expr(state: State, expr: str) -> bool:
     return eval_item_expr(state, expr)[0]
 
 
-def _crossbow_source_observed(state: State, memo: Any) -> bool:
-    sources = {"spider", "pillager"}
-    st = state.st
-    nearest = st.get("nearest_hostile")
-    if isinstance(nearest, Mapping) and bare(nearest.get("name")) in sources:
-        dist = nearest.get("dist")
-        if type(dist) in (int, float) and 0 <= dist <= 12:
-            return True
-    rows = (memo_for(state) if memo is None else memo).recent_objective_entities(state.world_scope(), max_age_s=12)
-    if not rows:
-        return False
-    try:
-        origin = feet_pos(st)
-    except Replan:
-        return False
-    return any(_live_hostile(row) and bare(row.get("name")) in sources
-               and math.dist(origin, row["pos"]) <= 12 for row in rows)
+def string_goal_weight(goal_id: str, state: State, memo: Any, *, is_day: Optional[bool] = None) -> float:
+    stock = _STRING_GOAL_STOCK.get(goal_id)
+    if not stock or bare(state.st.get("dimension") or "overworld") != "overworld" or check_item_expr(state, stock):
+        return 1.0
+    day = _resolve_is_day(state, is_day)
+    if string_source_observed(state, memo, is_day=day):
+        return 1.0
+    # A blind web scan is still possible, but only confirmed daylight allows hunting as well.
+    weight = 0.15 if day is True else 0.05
+    card_hit("C-612", f"{goal_id} 缺线且未见可用来源，排序乘 {weight}")
+    return weight
 
 
 def goal_opportunity_available(
@@ -2475,9 +2485,10 @@ def goal_opportunity_available(
     if goal.id == "adventuring_time":
         return not OverworldExpedition.blocked(state)
     if (goal.id == "ol_betsy" and bare(state.st.get("dimension") or "overworld") == "overworld"
-            and _resolve_is_day(state) is True and not state.count("crossbow") and state.count("string") < 2
-            and not _crossbow_source_observed(state, memo)):
-        card_hit("C-604", "白天缺弩和两根线，未见蜘蛛或掠夺者，暂不选扣下悬刀")
+            and _resolve_is_day(state) is True and not check_item_expr(state, _CROSSBOW_STOCK[0])
+            and not string_source_observed(state, memo_for(state) if memo is None else memo, is_day=True)):
+        card_hit("C-604", "白天缺弩和两根线，未见可采线索，暂不选扣下悬刀")
+        card_hit("C-612", "白天缺弩且无同层蜘蛛或矿井线索，暂缓扣下悬刀")
         return False
     if goal.id == "trade":
         st = state.st or {}
@@ -2986,6 +2997,10 @@ def _collect_unmet_chain(
         return None
     if len(chain) > 1:
         card_hit("C-535", "共用遍历构建含未满足前置的目标链")
+    elif (stock := _STRING_GOAL_STOCK.get(root.id)) and root.id != "whos_the_pillager_now" and (
+        check_item_expr(state, stock) and not is_goal_achieved(GOAL_MAP["kill_a_mob"], state, completed_advs, memo=memo)
+    ):
+        card_hit("C-612", f"{root.id} 丝线或成品达标，不再等待怪物猎人")
     return chain
 
 
@@ -3102,7 +3117,6 @@ _EARLY_RISKY_ROOT_GOALS: frozenset[str] = frozenset({
     "revaulting",
 })
 _EARLY_IRON_SCORE_GOALS = frozenset({"iron_tools", "obtain_armor", "lava_bucket"})
-_DAY_HUNT_ROOT_GOALS = frozenset({"kill_a_mob", "fishy_business", "shoot_arrow"})
 _EARLY_PLANT_SEEDS = ("wheat_seeds", "pumpkin_seeds", "melon_seeds", "beetroot_seeds")
 _NAKED_POST_IRON_RISKY_ROOTS: frozenset[str] = frozenset({
     "mine_diamond",
@@ -3327,13 +3341,14 @@ def survival_readiness_multiplier(
         else:
             if sleep_goal:
                 mult *= 0.1
-            # 共享前置也要降权，否则其他根目标仍会在白天派发同一个 hunt_mob。
-            if (
-                (step_goal.id == "kill_a_mob" or root_goal.id in _DAY_HUNT_ROOT_GOALS)
-                and not st.get("nearest_hostile")
-                and state.count("string") < 2
-            ):
+            if step_goal.id == "kill_a_mob" and not st.get("nearest_hostile") and state.count("string") < 2:
                 mult *= 0.15
+
+    # 工序或根目标缺线都要降权；下游狙击等不能跳过当前工序的采线成本。
+    string_weight = string_goal_weight(step_goal.id, state, resolved_memo, is_day=resolved_day)
+    if step_goal.id != root_goal.id:
+        string_weight = min(string_weight, string_goal_weight(root_goal.id, state, resolved_memo, is_day=resolved_day))
+    mult *= string_weight
 
     # 提权只给能直接执行的驯服步骤，不给其前置目标。
     if step_goal.id == root_goal.id == "tame_an_animal" and has_taming_items(state):
