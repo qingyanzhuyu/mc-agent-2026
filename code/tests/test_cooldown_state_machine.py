@@ -25,6 +25,7 @@ from mcagent.skills.base import rec
 from mcagent.skills.safety_escape import EmergencyEscape
 from mcagent.skills.scout_recovery import SCOUT_EXIT_LIMIT
 from mcagent.skills.survey import SurveyIsland
+from mcagent.skills.world_memo import memo_for
 
 
 class _FakeClock:
@@ -564,6 +565,116 @@ class CooldownStateMachineTests(unittest.TestCase):
                     self.assertNotIn(gid, planner.rules._abandoned_goals)
                     self.assertLess(suspension.suspended_at - started, 2)
                     self.assertEqual(state.count("emerald"), 1)
+
+    def test_ranked_goal_cross_chunk_scout_limit_switches_to_side_goal(self) -> None:
+        scouts = []
+        stalls = []
+
+        class _CrossChunkScout(ScoutIsland):
+            def run(self, ex, st):
+                scouts.append(self.args["radius"])
+                ex.client.pos[0] += 36
+                st.set_status(ex.client.status())
+                memo_for(st).record_landmark("unrelated_ruin", ex.client.pos)
+                yield rec("move_to")
+
+        class _Unavailable(Skill):
+            name = "unavailable_goal"
+            goal = "act:unavailable_goal"
+
+            def can_start(self, state):
+                return False
+
+        class _SideWork(Skill):
+            name = "side_work"
+            goal = "act:side_work"
+
+            def run(self, ex, st):
+                ex.client.items["emerald"] = 1
+                st.invalidate_inventory()
+                yield rec("collect")
+
+        class _WatchPlanner(_TwoGoalSwitchPlanner):
+            def select(self, state, recent_failures):
+                decision = super().select(state, recent_failures)
+                if decision.env_stalled:
+                    stalls.append((decision.blocked_goal_id, decision.skill))
+                return decision
+
+        blocked = GoalSpec(id="deflect_arrow", title="反弹箭矢", tier="T1", score=5,
+                           skill=_Unavailable.name, done_items=("arrow>=1",), stage="graduated")
+        side = GoalSpec(id="side_work", title="支线", tier="T1", score=5,
+                        skill=_SideWork.name, done_items=("emerald>=1",), stage="graduated")
+        clock = _FakeClock()
+        client = _StubClient()
+        client.items["stone_pickaxe"] = 1
+        state = _make_state()
+        state.set_inventory(client.inventory())
+        planner = _WatchPlanner(
+            goal_a=blocked, goal_b=side, strategy="legacy", clock=clock,
+            registry={cls.name: cls for cls in (_CrossChunkScout, _Unavailable, _SideWork)},
+        )
+        cfg = LoopConfig(idle_sleep_s=1, max_seconds=20, max_steps=12, target_goal=side.id,
+                         stop_on_goal=True, enable_monitor=False, enable_roadside_scan=False)
+        loop = MainLoop(client, state, _StubExecutor(client), planner, config=cfg,
+                        log=lambda *_: None, sleep=clock.sleep, clock=clock)
+        with _patch_clock(clock):
+            result = loop.run()
+
+        self.assertEqual(scouts, [36] * 6)
+        self.assertTrue(stalls)
+        self.assertTrue(all(stall == (blocked.id, None) for stall in stalls))
+        self.assertEqual(loop.failure_escalations, ["goal_abandoned"])
+        self.assertEqual(result.stop_reason, "goal_reached")
+
+    def test_ranked_goal_scout_budget_only_reopens_for_own_attempt_or_completion(self) -> None:
+        class _Supply(Skill):
+            name = "goal_supply"
+            goal = "acq:lapis"
+
+            def can_start(self, state):
+                return state.count("redstone") > 0
+
+        goal = GoalSpec(
+            id="needs_lapis", title="目标", tier="T1", score=5, skill="not_registered",
+            prereq_items=("lapis_lazuli>=1",), done_items=("emerald>=1",), stage="graduated",
+            gather_fallbacks=(("lapis_lazuli>=1", _Supply.name, ()),),
+        )
+        for event in ("proposed", "started", "achieved"):
+            with self.subTest(event=event):
+                clock = _FakeClock()
+                client = _StubClient()
+                state = _make_state()
+                planner = RulePlanner(
+                    registry={cls.name: cls for cls in (ScoutIsland, _Supply)}, ledger=(goal,), clock=clock,
+                )
+
+                def choose_at_chunk(x):
+                    client.pos[0] = x
+                    state.set_status(client.status())
+                    state.set_inventory(client.inventory())
+                    return planner.choose(state)
+
+                for i in range(6):
+                    memo_for(state).record_landmark("unrelated_ruin", (36 * i, 64, 0))
+                    self.assertIsInstance(choose_at_chunk(36 * i).skill, ScoutIsland)
+                self.assertTrue(choose_at_chunk(216).env_stalled)
+
+                if event == "achieved":
+                    client.items["emerald"] = 1
+                    self.assertIsNone(choose_at_chunk(216).blocked_goal_id)
+                else:
+                    client.items["redstone"] = 1
+                    supply = choose_at_chunk(216)
+                    self.assertIsInstance(supply.skill, _Supply, supply.reason)
+                    if event == "started":
+                        planner.record_goal_skill_start(supply)
+                client.items.clear()
+                after = choose_at_chunk(252)
+                if event == "proposed":
+                    self.assertTrue(after.env_stalled)
+                else:
+                    self.assertIsInstance(after.skill, ScoutIsland, after.reason)
 
     def test_environment_stall_preserves_shelter_wait_and_ready_local_unstick(self) -> None:
         clock = _FakeClock()

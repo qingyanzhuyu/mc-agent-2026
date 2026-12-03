@@ -197,6 +197,7 @@ _ENV_BLOCK_WAKE_DIST = 24.0
 _ENV_BLOCK_TTL_S = 120.0
 _PIT_FOOD_WAKE_ITEMS = (*FOOD_RESTORE, "kelp", "hay_block", "wheat")
 _ROUTINE_EXPLORE_PER_GOAL_CELL = 2
+_ROUTINE_EXPLORE_GOAL_STREAK_LIMIT = 6
 _IDLE_UNSTICK_WAKES = frozenset({"chunk_moved", "cell_or_inventory_changed", "pit_exit_or_inventory_changed"})
 _IDLE_UNSTICK_AFTER_S = 45.0
 _IDLE_UNSTICK_WINDOW_S = 300.0
@@ -255,6 +256,8 @@ class PlanDecision:
     objective_deferred: bool = False  # 避险、返表或有明确唤醒条件的等待；不记为战术展开失败。
     idle_wake_on: Optional[str] = None
     env_stalled: bool = False
+    routine_goal_explore_exhausted: bool = False
+    goal_work_for: str | None = None
 
     @property
     def mine_recovery(self) -> bool:
@@ -1145,11 +1148,13 @@ class RulePlanner:
         self._recovery_cooldown_keys: Collection[str] = ()
         self._last_expand_cooldown: Optional[tuple[str, float]] = None
         self._last_expand_mine_retry: Optional[MineRetry] = None
+        self._last_expand_supply_goal_id: str | None = None
         self._close_fight: Optional[_CloseFight] = None
         self._close_hurt_receipt: Optional[tuple[float, Optional[str], dict]] = None
         self._env_recovery_counts: dict[tuple[str, int, int], int] = {}
         self._first_iron_relocate_until: dict[tuple[str, int, int], float] = {}
         self._routine_explore_counts: dict[tuple[_Chunk, str], int] = {}
+        self._goal_routine_explore_streak: dict[str, int] = {}
         self._night_medium_scout_cells: set[tuple[str, int, int]] = set()
         self._env_recovery_death_epoch = 0
         self._max_env_recovery_per_cell: int = 4
@@ -1433,6 +1438,15 @@ class RulePlanner:
                     del self._environment_blocks[key]
         if probe:
             return []
+
+        for gid in tuple(self._goal_routine_explore_streak):
+            if not is_goal_achieved(self.ledger_map[gid].for_state(state), state, self.completed_advancements):
+                continue
+            if gid == "iron_tools" and iron_pick_restore_needed(
+                state, self.active_goals, self.completed_advancements, target_ids=normalize_goal_ids(self.target_goal),
+            ):
+                continue  # An old advancement does not complete a live pick-replacement step.
+            del self._goal_routine_explore_streak[gid]
 
         now = self._clock()
         woken_hubs: list[str] = []
@@ -1750,6 +1764,7 @@ class RulePlanner:
             objective_deferred=gated.objective_deferred, env_stalled=gated.env_stalled,
             routine_fallback=False, environment_recovery=False, idle_wake_on=gated.idle_wake_on,
             cooldown_blocked=gated.cooldown_blocked, cooldown_remaining_s=gated.cooldown_remaining_s,
+            goal_work_for=None,
         )
 
     def make_relocate_skill(self, state: State) -> Optional[Skill]:
@@ -2322,6 +2337,7 @@ class RulePlanner:
         """针对 `target_goal` 展开下一个可启动技能；无法展开时返回 `(None, 明确原因)`。"""
         self._last_selected_goal_id = None
         self._last_expand_cooldown = self._last_expand_mine_retry = None
+        self._last_expand_supply_goal_id = None
         target_ids = normalize_goal_ids(self.target_goal)
         if len(target_ids) == 1 and (goal := self.ledger_map.get(target_ids[0])) is not None:
             restoring_pick = goal.id == "iron_tools" and iron_pick_restore_needed(
@@ -2389,6 +2405,7 @@ class RulePlanner:
                     inst, why_not, remaining, owner = self._diagnose_supply(g, req_expr, fb_skill, fb_args, state)
                     if inst is not None:
                         self._last_selected_goal_id = owner
+                        self._last_expand_supply_goal_id = g.id
                         return inst, why_not
                     if remaining is None:
                         rec_inst, rec_why = self._recover_blocked_skill_prereq(fb_skill, state)
@@ -2714,7 +2731,7 @@ class RulePlanner:
         skill, self._last_selected_goal_id = phase
         site = "封口避难所" if sealed else "夜间已知矿道"
         card_hit("C-475", f"{site}派发钻石阶段 {skill.name} {skill.args}")
-        return PlanDecision(skill, "rule", f"在{site}推进当前钻石阶段")
+        return PlanDecision(skill, "rule", f"在{site}推进当前钻石阶段", goal_work_for=self._last_selected_goal_id)
 
     def _choose_ready_score_craft(
         self, state: State, *, local_table: bool, night_mining: bool = False, diamond: Optional[Skill] = None,
@@ -2727,7 +2744,7 @@ class RulePlanner:
             if skill is not None:
                 self._last_selected_goal_id = tactical._last_selected_goal_id
                 card_hit("C-688", f"生存检查后优先派发补镐步骤 {skill.name}")
-                return self._goal_decision(skill, reason)
+                return self._goal_decision(skill, reason, for_goal_id=tactical._last_expand_supply_goal_id)
         upgrade = next_core_gear_upgrade(state, self.completed_advancements) if local_table or night_mining else None
         pick_first = upgrade is not None and upgrade[0] == "craft_iron_gear" and (
             not iron_pick_count(state) or iron_pick_restock(state, self.completed_advancements)
@@ -2789,7 +2806,7 @@ class RulePlanner:
             return None
         if (skill := self._try_make(goal.skill, goal.args_dict, state)) is not None:
             self._last_selected_goal_id = gid
-            return PlanDecision(skill, "rule", f"就地合成，推进目标 {gid}（{goal.title}）")
+            return PlanDecision(skill, "rule", f"就地合成，推进目标 {gid}（{goal.title}）", goal_work_for=gid)
         return None
 
     def choose_proactive_survival(
@@ -3081,7 +3098,7 @@ class RulePlanner:
             elif (village_trade := self._try_make(trade_goal.skill, trade_goal.args_dict, state)) is not None:
                 self._last_selected_goal_id = trade_goal.id
                 card_hit("C-258", "村庄已在近场，优先收割村内物资并交易")
-                return PlanDecision(village_trade, "rule", "兑现近场村庄物资、床位与交易机会")
+                return self._goal_decision(village_trade, "兑现近场村庄物资、床位与交易机会")
         if day is True and not night and (prep := choose_food_prep(self, state, st, dusk=False, stable_only=True)) is not None:
             return prep
         if (
@@ -3261,7 +3278,9 @@ class RulePlanner:
         if inst is not None:
             if inst.name == ReturnToOverworld.name:
                 card_hit("C-609", "主世界战役目标先执行返门，保留原目标")
-            return self._gate_surface_dispatch(state, self._goal_decision(inst, reason))
+            return self._gate_surface_dispatch(
+                state, self._goal_decision(inst, reason, for_goal_id=self._last_expand_supply_goal_id),
+            )
         if (wait := _wait_for_mine_retry(state, self._last_expand_mine_retry)) is not None:
             return wait
         if is_underground(state) and self.blocked_targets(state, self.target_goal, refresh=False):
@@ -3390,6 +3409,12 @@ class RulePlanner:
             f"优先推进 {step_g.id}（{step_g.title}，链路 {top.path_score}分/预计{top.path_cost:.0f}s）"
             f" | {gap['summary']}"
         )
+
+    def record_goal_skill_start(self, decision: PlanDecision) -> None:
+        """Only real goal work (including a supply dispatch) breaks the exploration streak."""
+        if (decision.goal_work_for is not None and decision.skill is not None
+                and decision.skill.name not in (SurveyIsland.name, ScoutIsland.name, OverworldExpedition.name)):
+            self._goal_routine_explore_streak.pop(decision.goal_work_for, None)
 
     def record_skill_outcome(
         self,
@@ -4064,13 +4089,21 @@ class RulePlanner:
         if (is_night_shelter_window(st) or st.get("is_sleeping")
                 or shelter_at_stance(state, st) is not None):
             return None
+        goal_explore_exhausted = False
         if target is not None:
             gid, block = target
             reason = f"目标 {gid} 因环境挂起（{block.missing_predicate}），无可用外迁"
             card_hit("C-340", "目标环境挂起且无可用外迁或冷却期限")
         elif routine_explore_exhausted:
             gid = ranked_goal_id
-            reason = f"目标 {gid} 无可启动技能，已用尽本区块常规探索预算"
+            goal_explore_exhausted = (
+                self._goal_routine_explore_streak.get(gid, 0) >= _ROUTINE_EXPLORE_GOAL_STREAK_LIMIT
+            )
+            if goal_explore_exhausted:
+                card_hit("C-722", f"{gid} 连续常规探图达跨区块上限，交给目标止损")
+                reason = f"目标 {gid} 无可启动技能，已用尽跨区块常规探索预算"
+            else:
+                reason = f"目标 {gid} 无可启动技能，已用尽本区块常规探索预算"
         else:
             survey_prefix = SurveyIsland.goal.partition("{")[0]
             if self.environment_block(ScoutIsland.goal) is None and not any(
@@ -4084,6 +4117,7 @@ class RulePlanner:
         return PlanDecision(
             None, "idle", reason,
             blocked_goal_id=gid, env_stalled=True,
+            routine_goal_explore_exhausted=goal_explore_exhausted,
         )
 
     def _record_explore_fallback_dispatch(self, preference: str) -> None:
@@ -4103,6 +4137,11 @@ class RulePlanner:
             return ocean
         candidate = self._routine_explore_candidate
         if target is None:
+            streak = self._goal_routine_explore_streak.get(ranked_goal_id, 0) if ranked_goal_id is not None else 0
+            if not iron_rush and streak >= _ROUTINE_EXPLORE_GOAL_STREAK_LIMIT:
+                return self._environment_stall(
+                    state, None, ranked_goal_id=ranked_goal_id, routine_explore_exhausted=True,
+                )
             if skill is None:
                 return None
             if iron_rush:
@@ -4129,6 +4168,7 @@ class RulePlanner:
                     self._record_explore_fallback_dispatch(alternating[1])
             if ranked_goal_id is not None:
                 self._routine_explore_counts[key] = attempts + 1
+                self._goal_routine_explore_streak[ranked_goal_id] = streak + 1
             return PlanDecision(skill, "rule", reason, routine_fallback=True)
         cell = self._env_recovery_cell(state)
         attempts = self._env_recovery_counts.get(cell, 0)
@@ -4189,10 +4229,10 @@ class RulePlanner:
                              cooldown_blocked=True, blocked_goal_id=gid, cooldown_remaining_s=remaining)
         return record_shelter_yield(choice) if shelter_fallback is not None else choice
 
-    def _goal_decision(self, skill: Skill, reason: str) -> PlanDecision:
+    def _goal_decision(self, skill: Skill, reason: str, *, for_goal_id: str | None = None) -> PlanDecision:
         if self._last_selected_goal_id == FULL_DIAMOND_ARMOR:
             card_hit("C-475", f"全套钻甲阶段派发 {skill.name} {skill.args}")
-        return PlanDecision(skill, "rule", reason)
+        return PlanDecision(skill, "rule", reason, goal_work_for=for_goal_id or self._last_selected_goal_id)
 
     def _choose_goal_or_fallback(
         self, state: State, idle_since: Optional[tuple[tuple[str, int, int, int], float]],
@@ -4232,7 +4272,7 @@ class RulePlanner:
                     rem_inst, rem_why, eff_args = self._apply_nether_preflight(state, g.skill, g.args_dict)
                     if rem_inst is not None:
                         self._last_selected_goal_id = g.id
-                        return PlanDecision(rem_inst, "rule", rem_why)
+                        return self._goal_decision(rem_inst, rem_why)
                     if g.id == "prep_wood" and (ocean := self._choose_ocean_departure(state)) is not None:
                         return ocean
                     inst, _, remaining = self._diagnose_goal_skill(g, eff_args, state)
@@ -4255,7 +4295,7 @@ class RulePlanner:
                             self._last_selected_goal_id = owner
                             if iron_cooling and owner not in FIRST_IRON_GOALS:
                                 card_hit("C-372", f"首镐环境冷却，为支线 {owner} 补料")
-                            return self._goal_decision(inst, why)
+                            return self._goal_decision(inst, why, for_goal_id=g.id)
                         if remaining is not None:
                             cooling_goal_id = cooling_goal_id or owner
                             shortest_cooldown = min(shortest_cooldown or remaining, remaining)

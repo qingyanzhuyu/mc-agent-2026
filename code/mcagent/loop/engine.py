@@ -605,7 +605,8 @@ class MainLoop:
         self._tier3_last_escape_at = -math.inf
 
     def _retry_tier3_relocation(self, decision: PlanDecision) -> PlanDecision:
-        if not getattr(decision, "env_stalled", False) or self.state.in_safe_mode or is_night_shelter_window(self.state.st):
+        if (not getattr(decision, "env_stalled", False) or getattr(decision, "routine_goal_explore_exhausted", False)
+                or self.state.in_safe_mode or is_night_shelter_window(self.state.st)):
             self._tier3_env_idle_since = None
             return decision
         now = self._clock()
@@ -2100,6 +2101,7 @@ class MainLoop:
 
                     decision = self._retry_tier3_relocation(decision)
                     env_stalled = getattr(decision, "env_stalled", False)
+                    goal_explore_exhausted = getattr(decision, "routine_goal_explore_exhausted", False)
                     blocked_gid = getattr(decision, "blocked_goal_id", None)
                     target_gid = blocked_gid
                     if not target_gid and self._tier3_rejected_night_goals:
@@ -2131,9 +2133,9 @@ class MainLoop:
                             self._idle_spin_pos = cur_pos
                             self._idle_spin_count = 1
 
-                        if self._idle_spin_count >= 2:
+                        if self._idle_spin_count >= 2 or goal_explore_exhausted:
                             idle_kind = "同位环境挂起空转" if env_stalled else "同位冷却空转"
-                            if self._failure_tier == 0 and not night_shelter_stall:
+                            if self._failure_tier == 0 and not (night_shelter_stall or goal_explore_exhausted):
                                 clear_fn = getattr(self.planner, "clear_tactical_cooldowns", None)
                                 cleared = clear_fn(self.state, goal_id=blocked_gid, include_relocate=False) if callable(clear_fn) else []
                                 if cleared:
@@ -2144,7 +2146,8 @@ class MainLoop:
                                     self.log(f"[loop] {idle_kind} -> Tier 1 local_retry: 清除战术冷却 {cleared}")
                                     self._idle_spin_count = 0
                                     continue
-                            if self._failure_tier < 2:
+                            # Moving again cannot renew an exhausted cross-cell goal budget.
+                            if self._failure_tier < 2 and not goal_explore_exhausted:
                                 self._failure_tier = 2
                                 self.failure_tier_state = "relocate"
                                 self.failure_escalations.append("relocate")
@@ -2230,6 +2233,8 @@ class MainLoop:
                     continue
 
                 active_skill = decision.skill
+                if isinstance(self.planner, CampaignPlanner):
+                    self.planner.rules.record_goal_skill_start(decision)
                 last_env_scope = None
                 escape_before = (
                     self._escape_baseline() if self._failure_tier and active_skill.name in _ESCAPE_PROGRESS_SKILLS

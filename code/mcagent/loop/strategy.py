@@ -679,6 +679,7 @@ class StrategyOrchestrator:
             environment_recovery=dec.environment_recovery, objective=self.current_objective,
             objective_source=self.current_objective.source, objective_trigger=fired_trigger,
             safety_escape=dec.safety_escape,
+            goal_work_for=dec.goal_work_for,
         )
 
     def select(self, state: State, recent_failures: list[str]) -> "PlanDecision":
@@ -803,13 +804,16 @@ class StrategyOrchestrator:
         if (
             fallback_skill_decision is not None
             and not base_dec.stop_episode
+            and not base_dec.routine_goal_explore_exhausted
             and not base_dec.mine_recovery
             and not mine_wait
             and not (explore_waiting and fallback_skill_decision.skill.name in ("scout_island", "survey_island"))
             and (base_dec.skill is None or base_dec.routine_fallback)
         ):
             return p.rules._gate_surface_dispatch(state, fallback_skill_decision)
-        if p.strategy == "llm" and not (base_dec.mine_recovery or explore_waiting or mine_wait):
+        if p.strategy == "llm" and not (
+            base_dec.mine_recovery or explore_waiting or mine_wait or base_dec.routine_goal_explore_exhausted
+        ):
             dispatch_async_skill_fallback(self, state, recent_failures, base_dec=base_dec)
 
         return replace(
