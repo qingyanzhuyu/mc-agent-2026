@@ -910,6 +910,75 @@ class TestContinuousStuckDetection(unittest.TestCase):
 
         self.assertEqual(len(self.obs._incidents), 0)
 
+    def _observe_furnace(self, *, info, input_count=1, output_count=0, x=11, window="furnace"):
+        self.obs.on_step(self.skill, rec("window_view", {
+            "window": window,
+            "info": info,
+            "sections": {
+                "input": [{"name": "raw_iron", "count": input_count}] if input_count else [],
+                "output": [{"name": "iron_ingot", "count": output_count}] if output_count else [],
+            },
+        }, target={"pos": [x, 64, 10]}), self.state)
+
+    def test_burning_furnace_polls_do_not_trigger_stuck(self):
+        self.skill = make("smelt_iron", {})
+        self.obs.on_skill_start(self.skill, "rule", "testing", self.state)
+        for _ in range(self.obs.stuck_steps - 1):
+            self.obs.on_step(self.skill, rec("move_to"), self.state)
+        for i in range(15):
+            self._observe_furnace(info={"burning": True, "progress": i / 15})
+        for _ in range(self.obs.stuck_steps - 1):
+            self.obs.on_step(self.skill, rec("move_to"), self.state)
+        self.assertFalse(self.obs._incidents)
+
+    def test_furnace_progress_without_burning_flag_does_not_trigger_stuck(self):
+        self.skill = make("smelt_iron", {})
+        self.obs.on_skill_start(self.skill, "rule", "testing", self.state)
+        for i in range(15):
+            self._observe_furnace(info={"progress": i / 15})
+        for i in range(15):
+            self._observe_furnace(info={"progress": 0.4, "fuel_left": 1 - i / 15},
+                                  x=12, window="blast_furnace")
+        for i in range(15):
+            self._observe_furnace(info={"burning": False, "progress": 0},
+                                  input_count=0, output_count=i, x=13)
+        self.assertFalse(self.obs._incidents)
+
+    def test_stalled_furnace_still_triggers_p1_after_burning(self):
+        self.skill = make("smelt_iron", {})
+        self.obs.on_skill_start(self.skill, "rule", "testing", self.state)
+        self._observe_furnace(info={"burning": True, "progress": 0.9}, output_count=1)
+        for i in range(15):
+            # A cooling bar is not progress; a pre-existing output is not new output.
+            self._observe_furnace(info={"burning": False, "progress": max(0.8 - i / 10, 0),
+                                        "fuel_left": 0}, output_count=1)
+        self.assertIn(("STUCK_NO_PROGRESS", "P1"),
+                      {(inc["code"], inc["severity"]) for inc in self.obs._incidents.values()})
+
+    def test_switching_between_idle_furnaces_is_not_progress(self):
+        self.skill = make("smelt_iron", {})
+        self.obs.on_skill_start(self.skill, "rule", "testing", self.state)
+        for i in range(15):
+            self._observe_furnace(info={"burning": False, "progress": 0},
+                                  output_count=i % 2, x=11 + i % 2)
+        self.assertIn(("STUCK_NO_PROGRESS", "P1"),
+                      {(inc["code"], inc["severity"]) for inc in self.obs._incidents.values()})
+
+    def test_shelter_wait_breaks_stuck_streak_without_masking_later_stall(self):
+        self.skill = make("night_shelter", {})
+        self.obs.on_skill_start(self.skill, "rule", "testing", self.state)
+        for _ in range(self.obs.stuck_steps - 1):
+            self.obs.on_step(self.skill, rec("move_to"), self.state)
+        for i in range(15):
+            self.obs.on_step(self.skill, rec("shelter_wait", {"tod": 23000 + 20 * i}), self.state)
+        self.assertFalse(self.obs._incidents)
+        for i in range(15):
+            if i < self.obs.stuck_steps:
+                self.assertFalse(self.obs._incidents)
+            self.obs.on_step(self.skill, rec("dig" if i % 2 else "move_to"), self.state)
+        self.assertIn(("STUCK_NO_PROGRESS", "P1"),
+                      {(inc["code"], inc["severity"]) for inc in self.obs._incidents.values()})
+
 
 # ============================================================================
 # 5. 动作级零 RTT 异常捕获（DIG_TOOL_WARNING 与 MOVE_RANGE_SHORTFALL）
