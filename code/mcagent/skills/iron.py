@@ -927,7 +927,6 @@ def _approach_furnace(
     try:
         moved = yield from move_or_fallback(
             ex, state, pos, purpose=SmeltIron.name, rng=2, timeout=30.0, allow_direct_after_segments=lease is not None,
-            prefer_segmented_ascent=lease is not None,
         )
     except Replan as exc:
         code, extra = failure(exc)

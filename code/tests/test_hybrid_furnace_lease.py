@@ -538,50 +538,6 @@ class HybridFurnaceTests(unittest.TestCase):
         self.assertIn(FURNACE, memo.stations("furnace"))
         self.assertEqual(world.blocks[FURNACE], "furnace")
 
-    def test_collect_lease_six_steps_up_from_unrecorded_side_branch(self):
-        target = (7, 70, 0)
-        for interrupted in (False, True):
-            with self.subTest(interrupted=interrupted):
-                world = FurnaceWorld([_station_view(output=4)], pos=(0.5, 64, 1.4), items={})
-                world.blocks.clear()
-                world.blocks[0, 63, 1] = "stone"
-                world.blocks.update({(x, 63 + x, 0): "stone" for x in range(7)})
-                world.blocks.update({(x, 67 + x, 0): "stone" for x in range(7)})
-                world.blocks[target] = "furnace"
-                ex, state = world.session()
-                book = lease_book_for(state)
-                lease = book.register_lease(target, input_item="raw_iron", count=4, ready_at=0)
-                # The spine was recorded, but the bot is on an unrecorded side tread.
-                spine = [(x + 0.5, 64 + x, 0.5) for x in range(6, -1, -1)]
-                record_mine_trail(state, spine, scope=state.world_scope())
-
-                def walk_stairs(*args, pos, rng, **kwargs):
-                    if not 0 < pos[1] - world.st["pos"][1] <= 2:
-                        raise ApiError("path_not_found", "这段阶梯太高，无法一次走完")
-                    if interrupted:
-                        raise ApiError("interrupted", "hurt")
-                    landing = spine[0] if rng == 2 and block_cell(pos) == target else tuple(pos)
-                    self.assertIn(landing, spine)
-                    return world.move_to_observed_stance(pos=landing, rng=0, **kwargs)
-
-                with (patch.object(world, "move_to", side_effect=walk_stairs),
-                      patch.object(world, "control", create=True, return_value={"pos": list(state.pos)}),
-                      patch("mcagent.skills.reach_check.nav_control.available", return_value=True)):
-                    if interrupted:
-                        with self.assertRaisesRegex(Replan, "interrupted"):
-                            drive(SmeltIron(collect_only=True), ex, state)
-                        self.assertEqual(lease.pickup_failures, 0)
-                        self.assertEqual(world.ops(), [])
-                    else:
-                        drive(SmeltIron(collect_only=True), ex, state)
-                        self.assertEqual(state.pos, list(spine[0]))
-                        self.assertEqual(state.count("iron_ingot"), 4)
-                        self.assertIsNone(book.get_lease(target))
-                        self.assertEqual(world.ops(), [
-                            {"op": "take", "from": "output", "item": "iron_ingot", "count": 4},
-                        ])
-                self.assertTrue({"dig", "place"}.isdisjoint(ex.acts))
-
     def test_deep_lease_pickup_tries_gateway_once_after_segments_fail(self):
         for failure_mode in ("blacklist", "deadline", "no_waypoint"):
             for arrives in (False, True):
