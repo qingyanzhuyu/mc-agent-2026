@@ -5,7 +5,6 @@ import math
 from collections import Counter
 from dataclasses import dataclass
 
-from ..cardhit import card_hit
 from ..runtime import EnvBlocked, Replan
 from .base import Skill, failure, rec
 from .encounter import _completed, _retreat_clear
@@ -459,17 +458,8 @@ def acquire_books_without_sugarcane(ex, state, needed=1):
     return gained
 
 
-def _enchant_input(state):
-    item = _enchantable(state.inventory)
-    if item is not None:
-        return item
-    if state.count("leather") >= 1 and (state.count("paper") >= 3 or state.count("sugar_cane") >= 3):
-        return "book"
-    return None
-
-
-def _enchant_crafts(state, item, *, make_station=True):
-    requirements = {_STATION: 1} if make_station else {}
+def _enchant_crafts(state, item):
+    requirements = {_STATION: 1}
     if item == "book":
         requirements["book"] = 1
     return _craft_plan(state, requirements, {_STATION, "book", "paper"})
@@ -486,7 +476,7 @@ class EnchantItem(Skill):
     def blocked(cls, state):
         if _enchanted_in_bag(state.inventory):
             return ""
-        if _enchant_input(state) is None:
+        if not _enchantable(state.inventory):
             return "缺少未附魔的书或装备"
         if state.count("lapis_lazuli") < 1:
             return "缺少青金石"
@@ -496,16 +486,14 @@ class EnchantItem(Skill):
 
     @classmethod
     def material_plan(cls, args, state) -> tuple[tuple[str, int, str], ...]:
-        item = _enchant_input(state)
+        item = _enchantable(state.inventory)
         if not item or _enchanted_in_bag(state.inventory) or cls.blocked(state):
             return ()
         lapis = min(3, state.count("lapis_lazuli"), state.snapshot()["xp_level"])
         result = ((item, 1, "consume" if item == "book" else "borrow"), ("lapis_lazuli", lapis, "consume"))
         craft = _enchant_crafts(state, item)
         if craft.missing:
-            craft = _enchant_crafts(state, item, make_station=False)
-            if craft.missing:
-                return result
+            return result
         # 计划需要一件作为附魔输入；配方结果已包含原有普通书的同一份预留。
         consumables = tuple(entry for entry in result if entry[0] != "book")
         return consumables + craft.consumed
@@ -532,7 +520,7 @@ class EnchantItem(Skill):
         _site_state(ex, state)
         if reason := self.blocked(state):
             raise Replan(reason)
-        item = _enchant_input(state)
+        item = _enchantable(inventory)
         if item is None:
             if (_disenchantable_book(inventory) is not None
                     and state.count("lapis_lazuli") >= 1
@@ -570,11 +558,10 @@ class EnchantItem(Skill):
                             break
                     if pos is not None:
                         break
-        craft = _enchant_crafts(state, item, make_station=pos is None)
         if pos is None:
-            # Farm materials already in the bag take precedence over field book sources.
+            craft = _enchant_crafts(state, item)
             books_needed = (1 if state.count(_STATION) == 0 else 0) + (1 if item == "book" else 0)
-            if (craft.missing and state.count("book") < books_needed
+            if (state.count("book") < books_needed
                     and state.count(_STATION) == 0
                     and state.count("diamond") >= 2
                     and state.count("obsidian") >= 4):
@@ -582,20 +569,12 @@ class EnchantItem(Skill):
                 inventory = state.refresh_inventory(ex.client)
                 item = _enchantable(inventory) or item
                 craft = _enchant_crafts(state, item)
-            if craft.missing or not _placement_sites(ex, state):
+            sites = _placement_sites(ex, state)
+            if craft.missing or not sites:
                 raise EnvBlocked("8 格内未确认可达附魔台，需安全落点和足够配方材料",
                                  missing_predicate="station_ready:enchanting_table",
                                  searched_volume="半径 8 格 5 个附魔台候选及四邻落点", wake_on="chunk_moved")
-        if craft.steps or craft.missing:
-            if not craft.missing and any(product == "book" for product, _ in craft.steps):
-                card_hit("C-623", "用背包纸或甘蔗和皮革合成附魔用书")
-            stand = state.pos if pos is not None else None
             yield from craft.run(ex, state)
-            if pos is not None:
-                if not _face_reachable(ex, _site_state(ex, state), pos):
-                    yield from move_local(ex, state, stand, max_distance=20)
-                pos = yield from _approach_block(ex, state, (pos, _STATION, None))
-        if pos is None:
             # 合成可能走向工作台，放置候选须重新观察。
             sites = _placement_sites(ex, state)
             if not sites:

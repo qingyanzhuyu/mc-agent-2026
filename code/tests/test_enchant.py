@@ -175,46 +175,6 @@ class EnchantTests(unittest.TestCase):
         self.assertEqual(state.count("enchanted_book"), 1)
         world.assert_exhausted()
 
-    def test_cane_and_leather_supply_table_and_enchant_input(self):
-        for gear in (True, False):
-            with self.subTest(gear=gear):
-                books = 1 if gear else 2
-                pick = "diamond_pickaxe"
-                world = EnchantWorld(items={
-                    "sugar_cane": 3 * books, "leather": books, "diamond": 2, "obsidian": 4,
-                    "lapis_lazuli": 1, **({pick: 1} if gear else {}),
-                }, at_table=False, xp=1)
-                world.blocks[_TABLE] = "crafting_table"
-                world.queue("advancements", _progress())
-                world.queue("find_blocks", _find(), *[_find(("crafting_table", _TABLE))] * (books + 1))
-
-                def craft(world, item, count, **kwargs):
-                    reagents, output = {
-                        "paper": ({"sugar_cane": 3}, 3),
-                        "book": ({"paper": 3, "leather": 1}, 1),
-                        "enchanting_table": ({"book": 1, "diamond": 2, "obsidian": 4}, 1),
-                    }[item]
-                    self.assertEqual(count, 1)
-                    for material, units in reagents.items():
-                        self.assertGreaterEqual(world.items.get(material, 0), units, item)
-                        world.items[material] -= units
-                    world.items[item] = world.items.get(item, 0) + output
-                    return {"crafted": item, "gained": output}
-
-                world.queue("craft", *[craft] * (books * 2 + 1))
-                _arrange_exchange(world, item=pick if gear else "book")
-                ex, state = world.session()
-                steps = drive(EnchantItem(), ex, state)
-                evidence = next(step for step in steps if step["op"] == "enchantment_evidence")
-                self.assertTrue(evidence["advancement_confirmed"])
-                self.assertEqual(evidence["item"], pick if gear else "enchanted_book")
-                self.assertEqual(state.count("lapis_lazuli"), 0)
-                self.assertEqual(state.count("book"), 0)
-                if gear:
-                    self.assertEqual(steps[-1]["reason"], "reclaim_station")
-                    self.assertEqual(state.count("enchanting_table"), 1)
-                world.assert_exhausted()
-
     def test_missing_lapis_or_experience_replans_before_touching_window(self):
         for items, xp, message in [({_ITEM: 1}, 6, "青金石"), ({_ITEM: 1, "lapis_lazuli": 2}, 0, "经验")]:
             with self.subTest(message=message):

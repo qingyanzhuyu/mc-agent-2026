@@ -4,7 +4,6 @@ from __future__ import annotations
 from collections.abc import Generator, Mapping
 from contextlib import closing
 from dataclasses import dataclass
-from itertools import chain
 import math
 from time import monotonic
 
@@ -336,23 +335,17 @@ def collect_bonus_ores(
     max_blocks: int = 2,
     radius: int = 6,
     observed=None,
-    lapis_quota: bool = True,
 ) -> Generator[dict, None, int]:
-    """Spend an independent one-block lapis quota when short, then the ordinary bonus budget."""
+    """Record reachable bonus ores and spend one budget slot per confirmed break."""
     status = _safe_status(ex, state, "overworld")
     origin = _cell(status["pos"])
-    needs_lapis = state.count("lapis_lazuli") < 3
-    prioritize_lapis = lapis_quota and needs_lapis
-    if origin[1] > 0 or (max_blocks <= 0 and not prioritize_lapis):
+    if origin[1] > 0 or max_blocks <= 0:
         return 0
     if observed is not None:
         raw_blocks = observed.get("blocks") or ()
     else:
-        lapis = scan_blocks(ex, state, LAPIS_ORES, radius=radius, limit=4, verify=False) if prioritize_lapis else {}
-        ordinary = scan_blocks(
-            ex, state, REDSTONE_ORES if needs_lapis else BONUS_ORES, radius=radius, limit=max(4, max_blocks * 2),
-        ) if max_blocks > 0 else {}
-        raw_blocks = chain(lapis.get("blocks") or (), ordinary.get("blocks") or ())
+        scan = scan_blocks(ex, state, list(BONUS_ORES), radius=radius, limit=max(4, max_blocks * 2))
+        raw_blocks = scan.get("blocks") or ()
     candidates: list[tuple[tuple[int, int, int], str]] = []
     seen_pos: set[tuple[int, int, int]] = set()
     for block in raw_blocks:
@@ -377,21 +370,14 @@ def collect_bonus_ores(
                 dimension="overworld",
                 dist=eye_to_block_dist(status, pos),
             )
-    candidates.sort(key=lambda item: (
-        not (prioritize_lapis and item[1] in LAPIS_ORES), eye_to_block_dist(status, item[0]), item[0],
-    ))
+    candidates.sort(key=lambda item: (eye_to_block_dist(status, item[0]), item[0]))
     if _pick(_fresh_inventory(ex, state), _IRON_PICKS, 1) is None:
         return 0
     tried_set = tried if tried is not None else set()
     vc = _voxel_cache(state)
     mined = 0
-    mined_lapis = False
     for pos, bname in candidates:
-        use_lapis_quota = needs_lapis and bname in LAPIS_ORES
-        if use_lapis_quota:
-            if not prioritize_lapis or mined_lapis:
-                continue
-        elif mined >= max_blocks:
+        if mined >= max_blocks:
             break
         if pos in tried_set:
             continue
@@ -400,7 +386,7 @@ def collect_bonus_ores(
         if not (_in_reach(ex, status, pos, reach=DIG_EYE_REACH)
                 and _safe_bonus_excavation(ex, origin, pos, protected)):
             continue
-        if (mined or mined_lapis) and _pick(_fresh_inventory(ex, state), _IRON_PICKS, 1) is None:
+        if mined > 0 and _pick(_fresh_inventory(ex, state), _IRON_PICKS, 1) is None:
             break
         tried_set.add(pos)
         yield from _hand_pick(ex, state, 1)
@@ -437,16 +423,10 @@ def collect_bonus_ores(
         else:
             if memo is not None:
                 memo.mark_depleted(pos, dimension="overworld", category=category)
-        if use_lapis_quota:
-            mined_lapis = True
-            card_hit("C-623", f"使用独立青金石配额挖出 {bname}，当前持有 {state.count(drop_item)}")
-        else:
-            mined += 1
+        mined += 1
         status = _safe_status(ex, state, "overworld")
         origin = _cell(status["pos"])
-        if use_lapis_quota and origin != stand_cell:
-            raise Replan("顺采青金石后未保持已核验的矿道站位")
-    return mined + int(mined_lapis)
+    return mined
 
 
 def _can_work_local_diamonds(state, st, dimension: str, wear: int) -> bool:
@@ -836,8 +816,6 @@ class MineDiamond(Skill):
         tried_ores = set()
         skipped_high_scan = False
         surveyed_bonus = False
-        mined_lapis = False
-        lapis_scan_cell = None
         descent_stopped = False
         hollow_detours = 0
         branches_done = 0
@@ -1036,20 +1014,9 @@ class MineDiamond(Skill):
                 mark_shaft_air = False
             return step
 
-        def sweep_lapis(cell):
-            nonlocal mined_lapis, lapis_scan_cell
-            if (night_work or cell[1] > 0 or mined_lapis or state.count("lapis_lazuli") >= 3
-                    or cell == lapis_scan_cell):
-                return
-            lapis_scan_cell = cell
-            mined_lapis = bool((yield from within_budget(collect_bonus_ores(
-                ex, state, protected=path, max_blocks=0,
-            ))))
-
         def prepare_branch_picks(cuts):
             if (cuts[0][0], cuts[0][2]) in shelter_columns:
                 return None
-            yield from sweep_lapis(_cell(state.pos))
             snapshot = section_mining_blocks(ex, cuts, force=True)
             names = [_dry_name(mining_block(ex, cell, force=True, snapshot=snapshot)) for cell in cuts]
             if any(name in DIAMOND_ORES for name in names):
@@ -1257,7 +1224,7 @@ class MineDiamond(Skill):
                         visited_columns.add((landed[0], landed[2]))
                     if state.count("diamond") >= goal_qty:
                         if not (night_work or local_only) and landed[1] <= 0 and monotonic() < deadline:
-                            yield from collect_bonus_ores(ex, state, protected=path, lapis_quota=not mined_lapis)
+                            yield from collect_bonus_ores(ex, state, protected=path)
                         return
                     break
                 else:
@@ -1265,7 +1232,7 @@ class MineDiamond(Skill):
                         raise MiningToolUnavailable("残镐仅可直采近场暴露钻矿，继续探钻前请补镐")
                     if descent_stopped:
                         if not night_work and origin == path[-1] and origin[1] <= 0:
-                            yield from collect_bonus_ores(ex, state, protected=path, lapis_quota=not mined_lapis)
+                            yield from collect_bonus_ores(ex, state, protected=path)
                         break
                     if origin[1] <= 0 and not surveyed_bonus:
                         observed = scan_blocks(ex, state, BONUS_ORES, radius=6, limit=4, verify=False)
@@ -1275,7 +1242,6 @@ class MineDiamond(Skill):
                         surveyed_bonus = True
                     stop_descent = origin != path[-1] or origin[1] <= _MIN_Y
                     if not stop_descent:
-                        yield from sweep_lapis(origin)
                         align_descent(status["pos"], origin, before_cut=True)
                     step = None if stop_descent else (
                         yield from within_budget(down_step(origin, heading), descending=True)

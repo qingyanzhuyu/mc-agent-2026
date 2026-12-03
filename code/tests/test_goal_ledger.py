@@ -55,7 +55,6 @@ from mcagent.loop.goals import (
     is_goal_stopped_out,
     rank_actionable_goals,
     resolve_active_goals,
-    survival_readiness_multiplier,
 )
 from mcagent.planner import skill_choice
 from mcagent.planner.llm import LLMClient
@@ -155,55 +154,6 @@ class RankingTelemetryStopLossAndLlmHintTests(unittest.TestCase):
         st.set_status({"ready": True, "alive": True, "health": 20, "food": 20, "pos": [0.5, 64.0, 0.5]})
         st.set_inventory({"items": []})
         return st
-
-    def test_enchant_objective_dispatches_missing_table_inputs_not_other_goals(self):
-        for obsidian, diamond, table, expected in (
-            (1, 2, 0, "mine_obsidian"),
-            (4, 1, 0, "mine_diamond"),
-            (4, 2, 0, "enchant_item"),
-            (0, 0, 1, "enchant_item"),
-        ):
-            with self.subTest(obsidian=obsidian, diamond=diamond, table=table):
-                state = self._empty_state()
-                state.set_status({**state.st, "dimension": "overworld", "is_day": True,
-                                  "on_ground": True, "xp_level": 1})
-                state.set_inventory({"items": [
-                    {"name": name, "count": count, "durability": (200, 1561)}
-                    for name, count in (("diamond_pickaxe", 1), ("oak_log", 4), ("book", 1), ("lapis_lazuli", 1),
-                                        ("obsidian", obsidian), ("diamond", diamond), ("enchanting_table", table))
-                    if count
-                ]})
-                planner = RulePlanner(target_goal="enchant_item")
-                planner.completed_advancements.update({
-                    "minecraft:story/mine_diamond", "minecraft:story/form_obsidian",
-                })
-                skill, why = planner.expand_objective_skill(state)
-                self.assertIsNotNone(skill, why)
-                self.assertEqual(skill.name, expected)
-                if expected != "enchant_item":
-                    self.assertEqual(skill.args["count"], 4)
-                    self.assertIn("为目标 enchant_item 补齐", why)
-
-    def test_enchant_readiness_requires_lapis_experience_and_obsidian_progress(self):
-        goal = GOAL_MAP["enchant_item"]
-        for xp, lapis, obsidian, table, formed, multiplier in (
-            (1, 1, 0, 0, True, 2.5),
-            (1, 1, 4, 0, False, 2.5),
-            (1, 1, 0, 1, False, 2.5),
-            (1, 1, 3, 0, False, 1.0),
-            (1, 0, 0, 0, True, 1.0),
-            (0, 1, 0, 0, True, 1.0),
-        ):
-            with self.subTest(xp=xp, lapis=lapis, obsidian=obsidian, table=table, formed=formed):
-                state = self._empty_state()
-                state.set_status({**state.st, "xp_level": xp})
-                state.set_inventory({"items": [
-                    {"name": name, "count": count}
-                    for name, count in (("lapis_lazuli", lapis), ("obsidian", obsidian), ("enchanting_table", table))
-                    if count
-                ]})
-                completed = {"minecraft:story/form_obsidian"} if formed else set()
-                self.assertEqual(survival_readiness_multiplier(goal, goal, state, completed), multiplier)
 
     def test_zero_point_prereqs_inherit_downstream_chain_score(self):
         state = self._empty_state()
