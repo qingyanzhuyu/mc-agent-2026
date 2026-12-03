@@ -844,9 +844,11 @@ def _forget_stale_table(state: "State", table: object) -> None:
 class CraftTableStanceBlocked(EnvBlocked):
     """A timed worksite suspension, not evidence that the table is missing."""
 
-    def __init__(self, retry_at: float) -> None:
+    def __init__(
+        self, retry_at: float, *, message: str = "当前站位在工作台合成卡停区内，等待安全换位或退避到期",
+    ) -> None:
         super().__init__(
-            "当前站位在工作台合成卡停区内，等待安全换位或退避到期",
+            message,
             missing_predicate=CRAFT_TABLE_WORKSITE,
             searched_volume="当前工作台及可见的近场干燥落脚位",
             wake_on="cell_inventory_or_night_changed",
@@ -1036,6 +1038,11 @@ def _craft_with_space(
                 raise Replan("合成换位期间受伤")
             if not _dry_craft_stance(state, st):
                 card_hit("C-189", "合成前未证实干燥落地，拒绝合成")
+                if nav._wet(st):
+                    card_hit("C-373", "合成前复核发现涉水，挂起工作台工位")
+                    raise CraftTableStanceBlocked(
+                        time.monotonic() + _TABLE_CRAFT_FAILURE_TTL_S, message="合成前站位涉水，等待登岸",
+                    )
                 if failed_until:
                     raise CraftTableStanceBlocked(failed_until)
                 raise Replan("合成前未确认已落地且干燥")
@@ -4250,6 +4257,11 @@ class CraftGear(Skill):
 
         if night_starter:
             st = settle_local_table_stance(st)
+            if nav._wet(st):
+                card_hit("C-373", "夜间开局不寻路登岸，涉水时挂起工作台工位")
+                raise CraftTableStanceBlocked(
+                    time.monotonic() + _TABLE_CRAFT_FAILURE_TTL_S, message="夜间合成站位涉水，等待安全登岸",
+                )
             _check_night_starter(state, st, clear_dist=clear_dist)
         memo = memo_for(state)
 
@@ -4520,9 +4532,10 @@ class CraftGear(Skill):
             return True
 
         # 先复用眼前的台，不让同一批候选里的高处旧台触发返表。
+        # 涉水时即使眼距够也不备料，交给下面的接近路径先尝试登岸。
         for tb in valid_tables:
             tpos = tb["pos"]
-            if eye_to_block_dist(st, tpos) > STATION_EYE_REACH:
+            if nav._wet(st) or eye_to_block_dist(st, tpos) > STATION_EYE_REACH:
                 break
             if skip_cooled_table(tpos):
                 continue
@@ -4699,16 +4712,19 @@ class CraftGear(Skill):
 
         active_table_pos = None
         stalled_approaches = 0
+        legacy_stalls = True
         place_after_cutoff = False
         table_names = None
         for tb in valid_tables:
             tpos, from_memo = tb["pos"], bool(tb.get("from_memo"))
             if skip_cooled_table(tpos):
                 continue
-            if (from_memo and abs(tpos[1] - st["pos"][1]) > _TABLE_APPROACH_MAX_HEIGHT
-                    and can_place_local_table(st)):
+            if abs(tpos[1] - st["pos"][1]) > _TABLE_APPROACH_MAX_HEIGHT and can_place_local_table(st):
                 place_after_cutoff = True
-                card_hit("C-313", "旧工作台高差过大，停止寻台并改为就地放台")
+                if from_memo:
+                    card_hit("C-313", "旧工作台高差过大，停止寻台并改为就地放台")
+                else:
+                    card_hit("C-373", "扫描到的工作台高差过大，停止寻台并改为就地放台")
                 break
             if from_memo and eye_to_block_dist(st, tpos) <= 36.0:
                 if table_names is None:
@@ -4722,7 +4738,7 @@ class CraftGear(Skill):
                     continue
                 if probed is None and eye_to_block_dist(st, tpos) <= STATION_EYE_REACH:
                     continue
-            if not can_reach_block(ex, st, tpos, reach=STATION_EYE_REACH):
+            if nav._wet(st) or not can_reach_block(ex, st, tpos, reach=STATION_EYE_REACH):
                 if night_starter:
                     continue
                 table_names = None
@@ -4747,10 +4763,15 @@ class CraftGear(Skill):
                 except Replan as e:
                     code, extra = failure(e)
                     watchdog = watchdog_stopped(e, code, extra)
-                    if ((code not in NAV_FAIL_CODES and not (from_memo and code == "timeout")) or "抢占" in str(e)
+                    if ((code not in NAV_FAIL_CODES and code not in _TABLE_APPROACH_STALL_CODES) or "抢占" in str(e)
                             or extra.get("dimension_changed")
                             or (not watchdog and (extra.get("cause") or extra.get("interrupted_by")))):
                         raise
+                    st, _ = _refresh_stance(ex, state)
+                    if _table_world(state, st) != table_world:
+                        raise Replan("接近工作台期间离开了原会话") from e
+                    if nav._wet(st):
+                        break  # 登岸未成不是某张台的路线故障；换台会重复同一次登岸。
                     if watchdog:
                         approach_stalled = True
                         card_hit("C-358", "寻台被移动看门狗早停，暂避失败台位并继续找安全工位")
@@ -4761,19 +4782,21 @@ class CraftGear(Skill):
                     memo.mark_unreachable(
                         tpos, dimension=dim, category="station", error_code=code, reason=code, block="crafting_table",
                     )
-                    st, _ = _refresh_stance(ex, state)
-                    if _table_world(state, st) != table_world:
-                        raise Replan("接近工作台期间离开了原会话") from e
-                    if from_memo and code in _TABLE_APPROACH_STALL_CODES:
-                        stalled_approaches += 1
-                        if stalled_approaches >= 2 and can_place_local_table(st):
-                            place_after_cutoff = True
-                            card_hit("C-313", "旧工作台连续两次寻路失败，停止寻台并改为就地放台")
-                            break
+                    # unreachable 包括高差预判拦截；已有路线冷却不算一次新失败。
+                    if code not in _TABLE_APPROACH_STALL_CODES and code != "unreachable":
+                        continue
+                    stalled_approaches += 1
+                    legacy_stalls = legacy_stalls and from_memo and code != "unreachable"
+                    if stalled_approaches < 2:
+                        continue
+                    place_after_cutoff = can_place_local_table(st)
+                    if legacy_stalls and place_after_cutoff:
+                        card_hit("C-313", "旧工作台连续两次寻路失败，停止寻台并改为就地放台")
                     else:
-                        stalled_approaches = 0
-                    continue
+                        card_hit("C-373", "连续两次寻台失败，停止接近剩余工作台")
+                    break
                 stalled_approaches = 0
+                legacy_stalls = True
                 _check_local_action(moved)
                 if moved.get("dimension_changed"):
                     raise Replan("接近工作台期间切换了维度")
@@ -4792,6 +4815,15 @@ class CraftGear(Skill):
             active_table_pos = tpos
             break
 
+        if nav._wet(st):
+            card_hit("C-373", "未取得干燥合成站位，挂起工作台工位")
+            raise CraftTableStanceBlocked(
+                time.monotonic() + _TABLE_CRAFT_FAILURE_TTL_S, message="当前站位涉水，等待登岸后再合成",
+            )
+        if stalled_approaches >= 2 and not place_after_cutoff:
+            raise CraftTableStanceBlocked(
+                time.monotonic() + _TABLE_CRAFT_FAILURE_TTL_S, message="连续两次寻台失败且无法就地放台",
+            )
         if active_table_pos is None and not place_after_cutoff and (cooled := cooled_tables(st)):
             # No alternative table was found; respect the worksite backoff.
             card_hit("C-189", "失败站位无其它工位可用，等待站位变化或退避到期")
