@@ -696,6 +696,56 @@ class DiamondTests(unittest.TestCase):
                          [start, *route])
         self.assertEqual(memo_for(state).get_mine_shaft()["lowest_pos"], list(lower[-1]))
 
+    def _midlevel_fork_world(self):
+        upper = [(x, 24 - x, 0) for x in range(6)]
+        fork = upper[3]
+        lower = [(fork[0], fork[1] - n, -n) for n in range(1, fork[1] + 55)]
+        # Only the designated stair columns have diggable cuts and solid floors.
+        blocks = {(x + dx, y + dy, z + dz): "bedrock" for x, y, z in (*upper, *lower)
+                  for dx in range(-2, 3) for dy in range(-2, 4) for dz in range(-2, 3)}
+        for x, y, z in (*upper[1:], *lower):
+            blocks.update({(x, y + dy, z): "stone" for dy in range(-1, 4)})
+        blocks[(0, 23, 0)] = "stone"
+        blocks.update({(0, y, 0): "air" for y in range(24, 28)})
+        # A hollow cuts off the foot and same-level exits of the final tread.
+        for x, z in ((6, 0), (5, -1), (5, 1)):
+            blocks.update({(x, y, z): "cave_air" for y in range(17, 21)})
+        x, y, z = lower[-1]
+        ore = (x + 1, y + 1, z)
+        blocks[ore] = "deepslate_diamond_ore"
+        return ProspectWorld(start=(0.5, 24.0, 0.5), blocks=blocks, exposures={lower[-1]: (ore,)}), upper, lower
+
+    def test_midlevel_hollow_forks_two_treads_back_and_keeps_return_route(self):
+        world, upper, lower = self._midlevel_fork_world()
+        ex, state = world.session()
+
+        steps = drive(MineDiamond(count=1), ex, state, max_steps=500)
+
+        moves = [tuple(map(floor, row["pos"])) for row in steps if row["op"] == "move_to"]
+        self.assertEqual(moves, [*upper[1:], upper[-2], upper[-3], *lower])
+        self.assertEqual(state.pos[1], -54)
+        self.assertEqual(state.count("diamond"), 1)
+        route = [*upper[:-2], *lower]
+        self.assertEqual([tuple(map(floor, wp)) for wp in next(recorded_mine_waypoints(state))], route)
+        self.assertEqual(saved_shaft_route(memo_for(state).get_mine_shaft()), route)
+
+    def test_midlevel_hollow_does_not_fork_if_retreat_landing_is_unconfirmed(self):
+        world, upper, lower = self._midlevel_fork_world()
+        ex, state = world.session()
+        move = world.move_to
+
+        def stay_at_tip(*args, **kwargs):
+            if tuple(map(floor, world.st["pos"])) == upper[-1]:
+                return {"pos": kwargs["pos"]}  # Receipt claims success; /status stays at the tip.
+            return move(*args, **kwargs)
+
+        with patch.object(world, "move_to", side_effect=stay_at_tip), self.assertRaises(EnvBlocked):
+            drive(MineDiamond(count=1), ex, state)
+
+        self.assertEqual(tuple(map(floor, state.pos)), upper[-1])
+        self.assertEqual(world.blocks[lower[0]], "stone")
+        self.assertEqual([tuple(map(floor, wp)) for wp in next(recorded_mine_waypoints(state))], upper)
+
     def test_midlevel_hollow_detour_stops_before_unsafe_floor(self):
         for floor_block in ("water", "lava", "air"):
             with self.subTest(floor_block=floor_block):

@@ -11,7 +11,7 @@ from ..runtime import EnvBlocked, Replan, has_equipped_armor
 from .base import Param, Skill, failure, rec
 from .camp_plan import armor_equip_slot_for
 from .diamond_site import (
-    CARDINALS, CONTAINERS, DIAMOND_ORES, _above, _approach, _cell,
+    CARDINALS, CONTAINERS, DIAMOND_ORES, _above, _approach, _cell, _center,
     _dry_name, _in_reach, _nearby, _safe_excavation, _safe_status, _stance_hazard,
     _standing, _standing_with, ensure_stable_diamond_stance,
 )
@@ -19,7 +19,7 @@ from .field import DropNotCollected, _slot_item, equip_item, mine_block_batch, p
 from .iron_lava import _approach_safe as _safe_lava_stance, _lava_source
 from .items import AIR, NAV_FAIL_CODES, PICKAXE_ORDER, PLACEABLE_BLOCKS, bare
 from .mine_return import (
-    _stair_edge, carve_crafting_table_recess, continuing_dry_descent, has_open_mine_ceiling,
+    _dry_reentry_cells, _stair_edge, carve_crafting_table_recess, continuing_dry_descent, has_open_mine_ceiling,
     is_in_known_mine, prepare_crafting_table_spot, record_mine_trail, recorded_mine_waypoints,
 )
 from .mine_shaft import (
@@ -558,11 +558,13 @@ class MineDiamond(Skill):
                     or (not night_work and is_night_shelter_window(status))):
                 raise Replan("夜间矿道作业安全条件已变化")
 
-        def within_budget(flow):
+        def within_budget(flow, *, preserve_prospect=False):
             with closing(flow):
                 while True:
                     check_budget()
                     check_worksite()
+                    if preserve_prospect and not same_prospect():
+                        raise Replan("探钻回退分叉期间角色状态变化或安全抢占")
                     try:
                         yield next(flow)
                     except StopIteration as done:
@@ -1103,15 +1105,22 @@ class MineDiamond(Skill):
                     if step is None and not stop_descent and not night_work:
                         status = _safe_status(ex, state, "overworld")
                         origin = _cell(status["pos"])
-                        if origin == path[-1] and origin[1] > _DEEP_BRANCH_Y and hollow_detours < _MAX_HOLLOW_DETOURS:
-                            hollow_detours += 1
-                            if hollow_detours == _MAX_HOLLOW_DETOURS:
-                                card_hit("C-531", "启用原上限之外的第 4 次中层绕洞")
-                            ore_hint = next((ore for ore in ores if ore not in tried_ores and ore not in memo_ore_cells), None)
-                            step = yield from within_budget(self._detour_around_hollow(
-                                ex, state, path, visited_columns, heading, prospect_lava,
-                                record_advance, ore_hint=ore_hint,
-                            ))
+                        if origin == path[-1] and origin[1] > _DEEP_BRANCH_Y:
+                            tip, original_heading = len(path) - 1, heading
+                            if hollow_detours < _MAX_HOLLOW_DETOURS:
+                                hollow_detours += 1
+                                if hollow_detours == _MAX_HOLLOW_DETOURS:
+                                    card_hit("C-531", "启用原上限之外的第 4 次中层绕洞")
+                                ore_hint = next((ore for ore in ores if ore not in tried_ores and ore not in memo_ore_cells), None)
+                                step = yield from within_budget(self._detour_around_hollow(
+                                    ex, state, path, visited_columns, heading, prospect_lava,
+                                    record_advance, ore_hint=ore_hint,
+                                ))
+                            if step is None and tip >= 3:
+                                step = yield from within_budget(self._fork_after_hollow(
+                                    ex, state, path, waypoints, dry_waypoints, visited_columns,
+                                    tip, original_heading, prospect_lava,
+                                ), preserve_prospect=True)
                             origin = path[-1]
                     if step is None:
                         if origin == path[-1] and origin[1] <= _DEEP_BRANCH_Y:
@@ -1285,9 +1294,79 @@ class MineDiamond(Skill):
                 break
         return None
 
+    def _fork_after_hollow(
+        self, ex, state, path, waypoints, dry_waypoints, visited_columns, tip, heading, prospect_lava,
+    ):
+        """Backtrack to one of the three earlier treads at the blocked descent."""
+        hx, hz = heading
+        sides = ((-hz, hx), (hz, -hx))
+        dry_cells = list(map(_cell, dry_waypoints))
+        known_air = {_above(cell, dy) for cell in dry_cells for dy in (0, 1)}
+        known_air.update(_above(b, 2) for a, b in zip(dry_cells, dry_cells[1:]) if a[1] > b[1])
+        for i in range(tip - 1, tip - 4, -1):
+            tail = path[i:]
+            n = len(tail)
+            if (list(map(_cell, dry_waypoints[-n:])) != tail or list(map(_cell, waypoints[-n:])) != tail
+                    or not all(_stair_edge(a, b) for a, b in zip(tail, tail[1:]))):
+                break
+            x, y, z = origin = tail[0]
+            options = []
+            for dx, dz in sides:
+                landing = (x + dx, y - 1, z + dz)
+                cuts = tuple(_above(landing, dy) for dy in (0, 1, 2))
+                if ((landing[0], landing[2]) not in visited_columns
+                        and _safe_excavation(ex, origin, cuts, path, landing=landing)
+                        and not column_touches_natural_cave(ex, cuts, prev_cell=origin, known_air=known_air)):
+                    options.append(landing)
+            if not options:
+                continue
+
+            # Recheck and walk each edge; an earlier hollow detour may add a flat suffix.
+            while len(path) > i + 1:
+                current, target = path[-1], path[-2]
+                if _cell(_safe_status(ex, state, "overworld")["pos"]) != current:
+                    raise Replan("探钻回退前站位变化，停止分叉")
+                if not _dry_reentry_cells(ex, target, (current,)):
+                    return None
+                pos = list(_center(target))
+                try:
+                    result = ex.move_to(pos=pos, rng=0, timeout=5.0, retries=0, stop_on=("hurt", "death"))
+                except Replan as err:
+                    code, _ = failure(err)
+                    if isinstance(err, EnvBlocked) or "抢占" in str(err) or code not in (*NAV_FAIL_CODES, "timeout"):
+                        raise
+                    yield rec("move_to", pos=pos, reason="diamond_fork_retreat", error_code=code)
+                else:
+                    yield rec("move_to", result, pos=pos, reason="diamond_fork_retreat")
+                    if result.get("interrupted_by") or result.get("dimension_changed"):
+                        raise Replan("探钻回退中断或切换维度，停止分叉")
+                landed = _cell(_safe_status(ex, state, "overworld")["pos"])
+                if landed == current:
+                    return None
+                if landed != target:
+                    raise Replan("探钻回退未落在原路阶梯，停止分叉")
+                path.pop()
+                waypoints.pop()
+                dry_waypoints.pop()
+
+            for landing in options:
+                try:
+                    step = yield from self._cut_descent(
+                        ex, state, origin, path, visited_columns, landing, prospect_lava, fork_air=known_air,
+                    )
+                except MineStepUnsafe as exc:
+                    if exc.stage == "move" or _cell(_safe_status(ex, state, "overworld")["pos"]) != origin:
+                        raise
+                    continue
+                if step is not None:
+                    if step is not False:
+                        card_hit("C-558", "沿已确认干阶回退后，确认垂直分叉的下一级落脚")
+                    return step
+        return None
+
     def _cut_descent(
         self, ex, state, origin, path, visited_columns, landing, prospect_lava, *,
-        exit_reserve=None, before_dig=None, ore_preserved=None,
+        exit_reserve=None, before_dig=None, ore_preserved=None, fork_air=None,
     ):
         column = (landing[0], landing[2])
         cuts = tuple(_above(landing, dy) for dy in (0, 1, 2))
@@ -1298,6 +1377,12 @@ class MineDiamond(Skill):
         snapshot = section_mining_blocks(ex, cuts)
         names = [_dry_name(mining_block(ex, cell, snapshot=snapshot)) for cell in cuts]
         picks = yield from _terrain_picks(ex, state, names, path=path, cuts=cuts, exit_reserve=exit_reserve)
+
+        def guard_fork_action(status, _cell_to_cut):
+            if _cell(status["pos"]) != origin:
+                raise Replan("探钻分叉开凿时站位变化")
+            if column_touches_natural_cave(ex, cuts, prev_cell=origin, known_air=fork_air):
+                raise MineStepUnsafe("cut", "分叉目标邻接自然矿洞，停止使用该列")
 
         def observe_cut():
             status = _safe_status(ex, state, "overworld")
@@ -1324,6 +1409,8 @@ class MineDiamond(Skill):
         dest, evidence = yield from mine_step(
             ex, state, landing, allowed_picks=picks, collect_ores=(), after_dig=observe_cut,
             before_dig=guard_descent_cut if before_dig is not None else None,
+            plug_caves=fork_air is None,
+            before_action=guard_fork_action if fork_air is not None else None,
             recenter_unconfirmed=True,
         )
         if evidence:
