@@ -11,7 +11,7 @@ from weakref import WeakKeyDictionary
 from ..cardhit import card_hit
 from ..runtime import EnvBlocked, Replan
 from . import nav_control
-from .base import Param, Skill, failure, rec
+from .base import REQUIRED, Param, Skill, failure, rec
 from .camp_access import (
     CONTAINERS as _CONTAINER_BLOCKS, ChestGeometry, _deposit_origin, camp_chests, chest_approach_cells,
     chest_in_opening_reach, clear_deposit_approach, defer_deposit_approach, deposit_at_surface,
@@ -749,28 +749,40 @@ class ManageCampChest(Skill):
         reason = cls.blocked(state)
         if reason:
             return reason, cls.params
-        dim = _state_dim(state)
-        hidden = {"deposit_restart"}  # Only the proactive rule may choose an opportunistic deposit.
-        if not cls._can_setup(state, dim, memo_for(state).get_camp(dimension=dim) or {}):
-            hidden.add("setup")
         mode = cls.params["mode"]
-        return "", {"mode": replace(mode, choices=tuple(choice for choice in mode.choices if choice not in hidden))}
+        available = []
+        for choice in mode.choices:
+            if choice == "deposit_restart":
+                continue  # Only the proactive rule may choose an opportunistic deposit.
+            if cls._can_start_mode(state, choice):
+                available.append(choice)
+            elif choice != "setup":  # Setup already has its own menu gate.
+                card_hit("C-579", f"战术菜单隐藏当前不可启动的营地操作：{choice}")
+        if not available:
+            return "建箱、存仓、取箱和受控捡尸均不满足当前启动条件", {}
+        return "", {"mode": replace(mode, choices=tuple(available),
+                                    default=mode.default if mode.default in available else REQUIRED)}
 
     def can_start(self, state: "State") -> bool:
-        if self.args["mode"] == "withdraw":
-            return bool(withdraw_targets(state))
-        if self.args["mode"] == "deposit_restart":
+        mode = self.args["mode"]
+        if mode == "deposit_restart":
             site = restart_deposit_site(state)
             capacity = _DEPOSIT_CAPACITY.get(state, {}).get("overworld")
             if not site:
                 return False
             full = capacity.restart_full if capacity else None
             return not full or full[0] != site.cell or full[1] <= monotonic()
-        if self.blocked(state):
+        if mode != "withdraw" and self.blocked(state):
             return False
-        mode, dim, memo = self.args["mode"], _state_dim(state), memo_for(state)
+        return self._can_start_mode(state, mode)
+
+    @classmethod
+    def _can_start_mode(cls, state: "State", mode: str) -> bool:
+        if mode == "withdraw":
+            return bool(withdraw_targets(state))
+        dim, memo = _state_dim(state), memo_for(state)
         if mode == "setup":
-            return self._can_setup(state, dim, memo.get_camp(dimension=dim) or {})
+            return cls._can_setup(state, dim, memo.get_camp(dimension=dim) or {})
         if mode == "deposit":
             chests = camp_chests(memo.get_camp(dimension=dim) or {})
             if not chests or not (plan := compute_deposit_plan(state)):

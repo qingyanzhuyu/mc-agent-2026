@@ -186,6 +186,7 @@ class DepositFuseTests(unittest.TestCase):
                 with self.assertRaisesRegex(Replan, "window_timeout"):
                     drive(skill, ex, state)
             self.assertFalse(skill.can_start(state))
+            self.assertTrue(ManageCampChest.menu_entry(state)[0])
             self.assertEqual(view.call_count, 2)
         state.set_status({**world.status(), "dimension": "the_nether"})
         state.set_status(world.status())

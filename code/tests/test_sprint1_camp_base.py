@@ -825,6 +825,9 @@ class ManageCampChestSkillTests(unittest.TestCase):
         self.assertFalse(rec_skill.can_start(empty_state))
         memo_for(empty_state).record_death([10, 64, 0], cause="zombie", lost_items={"iron_pickaxe": 1})
         self.assertTrue(rec_skill.can_start(empty_state))
+        reason, params = ManageCampChest.menu_entry(empty_state)
+        self.assertFalse(reason)
+        self.assertEqual(params["mode"].choices, ("withdraw", "recover_corpse"))
 
     def test_setup_waits_until_back_at_known_mine_entrance(self):
         state = _make_state(pos=(26.5, 38, 0.5), items={"chest": 1})
@@ -832,7 +835,7 @@ class ManageCampChestSkillTests(unittest.TestCase):
         setup = ManageCampChest(mode="setup")
 
         self.assertFalse(setup.can_start(state))
-        self.assertNotIn("setup", ManageCampChest.menu_entry(state)[1]["mode"].choices)
+        self.assertTrue(ManageCampChest.menu_entry(state)[0])
 
         state.set_status({**state.st, "pos": [0.5, 64.0, 0.5]})
         self.assertTrue(setup.can_start(state))
@@ -845,9 +848,7 @@ class ManageCampChestSkillTests(unittest.TestCase):
         setup = ManageCampChest(mode="setup")
 
         self.assertFalse(setup.can_start(state))
-        mode_choices = ManageCampChest.menu_entry(state)[1]["mode"].choices
-        self.assertNotIn("setup", mode_choices)
-        self.assertIn("deposit", mode_choices)
+        self.assertTrue(ManageCampChest.menu_entry(state)[0])
 
         memo.set_camp([1, 64, 0], chests={"vault": [3, 64, 0]}, shelter_tier=1)
         self.assertTrue(setup.can_start(state))
@@ -855,11 +856,15 @@ class ManageCampChestSkillTests(unittest.TestCase):
 
         memo.set_camp([1, 64, 0], chests={"bulk": [5, 64, 0]})
         self.assertFalse(setup.can_start(state))
-        self.assertNotIn("setup", ManageCampChest.menu_entry(state)[1]["mode"].choices)
+        self.assertTrue(ManageCampChest.menu_entry(state)[0])
 
     def test_async_fallback_menu_hides_setup_using_camp_memo(self):
-        state = _make_state(items={"chest": 1})
-        memo_for(state).set_camp([1, 64, 0], chests={"kit": [1, 64, 0]}, shelter_tier=0)
+        chest = (1, 64, 0)
+        # A small surplus is eligible for tactical deposit without triggering proactive dispatch.
+        world = CampGridWorld(items={"chest": 1, "lapis_lazuli": 1}, blocks={chest: "chest"})
+        ex, state = world.session()
+        memo_for(state).set_camp(chest, chests={"kit": chest}, shelter_tier=0)
+        observe_camp_deposit_access(ex, state)
         prompts = []
 
         def poster(url, headers, data, timeout, proxy):
@@ -881,6 +886,7 @@ class ManageCampChestSkillTests(unittest.TestCase):
         (prompt,) = prompts
         entry = next(line for line in prompt.splitlines() if line.startswith("- manage_camp_chest("))
         self.assertNotIn("setup", entry)
+        self.assertIn("mode: deposit", entry)
         self.assertIsNone(planner.select(state, []).skill)
 
     def test_setup_with_nearby_table_and_without_table(self):
@@ -1348,6 +1354,7 @@ class ManageCampChestSkillTests(unittest.TestCase):
                     now[0] += 179
                     self.assertIsNone(planner.choose_proactive_survival(state))
                     self.assertFalse(ManageCampChest(mode="deposit").can_start(state))
+                    self.assertTrue(ManageCampChest.menu_entry(state)[0])
                     if wake == "valuable":
                         world.items["diamond"] = 2
                         state.set_inventory(world.inventory())
@@ -1359,6 +1366,9 @@ class ManageCampChestSkillTests(unittest.TestCase):
                     observe_camp_deposit_access(ex, state)
                     next_choice = planner.choose_proactive_survival(state)
                     self.assertEqual(next_choice.skill.args["mode"], "deposit")
+                    reason, params = ManageCampChest.menu_entry(state)
+                    self.assertFalse(reason)
+                    self.assertEqual(params["mode"].choices, ("deposit",))
 
                 world.calls.clear()
                 with (

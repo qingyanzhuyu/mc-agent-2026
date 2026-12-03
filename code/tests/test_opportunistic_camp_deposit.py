@@ -4,6 +4,7 @@ from unittest.mock import patch
 
 from mcagent.client import ApiError
 from mcagent.loop.policy import RulePlanner
+from mcagent.planner.skill_choice import has_ready_skill
 from mcagent.runtime import Replan
 from mcagent.skills.camp_access import observe_camp_deposit_access
 from mcagent.skills.camp_base import ManageCampChest
@@ -25,6 +26,9 @@ class OpportunisticCampDepositTests(unittest.TestCase):
         memo.set_camp(chest, chest=chest)
         planner = RulePlanner()
         observe_camp_deposit_access(ex, state)
+        reason, _ = ManageCampChest.menu_entry(state)
+        self.assertTrue(reason)
+        self.assertFalse(has_ready_skill(state, {ManageCampChest.name: ManageCampChest}))
         self.assertIsNone(planner.choose_proactive_survival(state))
         with self.assertRaises(Replan):
             drive(ManageCampChest(mode="deposit"), ex, state)
@@ -34,6 +38,10 @@ class OpportunisticCampDepositTests(unittest.TestCase):
         world.st["pos"] = [0.5, 106, 0.5]
         state.set_status(world.status())
         observe_camp_deposit_access(ex, state)
+        reason, params = ManageCampChest.menu_entry(state)
+        self.assertFalse(reason)
+        self.assertEqual(params["mode"].choices, ("deposit",))
+        self.assertEqual(params["mode"].default, "deposit")
         skill = planner.choose_proactive_survival(state).skill
         self.assertEqual(skill.args["mode"], "deposit")
         drive(skill, ex, state)
@@ -52,11 +60,18 @@ class OpportunisticCampDepositTests(unittest.TestCase):
                 memo_for(state).set_camp(chest, chest=chest, stored_items=stock)
                 withdraw = ManageCampChest(mode="withdraw")
                 self.assertTrue(withdraw.can_start(state))
+                reason, params = ManageCampChest.menu_entry(state)
+                self.assertFalse(reason)
+                self.assertEqual(params["mode"].choices, ("withdraw",))
+                self.assertTrue(params["mode"].required)
                 world.st["health"] = 7.0
                 state.set_status(world.status())
                 observe_camp_deposit_access(ex, state)
                 self.assertTrue(ManageCampChest(mode="deposit").can_start(state))
                 self.assertFalse(withdraw.can_start(state))
+                reason, params = ManageCampChest.menu_entry(state)
+                self.assertFalse(reason)
+                self.assertEqual(params["mode"].choices, ("deposit",))
                 planner = RulePlanner()
                 # No food source found: keep food search above housekeeping.
                 planner.record_environment_block(
