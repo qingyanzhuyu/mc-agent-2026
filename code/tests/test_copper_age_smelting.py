@@ -297,6 +297,46 @@ class CopperAgeSmeltingTests(unittest.TestCase):
                     now += 1
                     self.assertTrue(SmeltCopper().can_start(state))
 
+    def test_two_failed_pickup_rechecks_defer_the_same_furnace_for_180_seconds(self):
+        origin = (12.5, 64, 0.5)
+        for unsafe in (True, False):
+            with self.subTest(unsafe=unsafe):
+                world = CopperFurnaceWorld({}, pos=origin)
+                ex, state = world.session()
+                ready_copper(world, state)
+                now = 5000
+                with patch("mcagent.skills.copper_smelt.monotonic", side_effect=lambda: now):
+                    for attempt in range(2):
+                        world.st.update(pos=list(origin), on_ground=True)
+                        state.set_status(world.status())
+                        self.assertTrue(SmeltCopper().can_start(state))
+                        flow = SmeltCopper().run(ex, state)
+                        self.assertEqual(next(flow)["op"], "move_to")
+                        if unsafe:
+                            world.st["on_ground"] = False
+                        else:
+                            self.assertEqual(next(flow)["op"], "window_view")
+                            world.st["pos"] = [6.5, 64, 0.5]  # Displaced beyond reach after opening.
+                        with self.assertRaises(Replan):
+                            drive(flow, ex)
+                        self.assertEqual(world.ops, [])
+
+                        if attempt == 0:
+                            now += 59
+                            for pos in (world.st["pos"], origin):
+                                state.set_status({**world.status(), "pos": list(pos), "on_ground": True})
+                                self.assertFalse(SmeltCopper().can_start(state), pos)
+                            now += 1
+
+                    world.st.update(pos=[13.5, 64, 0.5], on_ground=True)
+                    state.set_status(world.status())
+                    now += 179
+                    self.assertFalse(SmeltCopper().can_start(state))
+                    now += 1
+                    self.assertTrue(SmeltCopper().can_start(state))
+                    drive(SmeltCopper(), ex, state)
+                    self.assertEqual(state.count("copper_ingot"), 3)
+
     def test_two_failed_table_setups_defer_the_load_stance_for_180_seconds(self):
         for table in (False, True):
             with self.subTest(failed_route=table):

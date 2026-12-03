@@ -295,7 +295,7 @@ def _defer_pickup(state, scope, lease: FurnaceLease, *origins, route_failure=Fal
     if route_failure and lease.approach_failures:
         lease.approach_failures = 0
         delays[(scope, lease.pos, None)] = now + _REPEATED_FAILURE_PAUSE
-        card_hit("C-473", "同一铜炉连续两次寻路失败，暂停回收 180 秒")
+        card_hit("C-473", "同一铜炉的接近或回收复核连续两次失败，暂停回收 180 秒")
     else:
         if route_failure:
             lease.approach_failures = 1
@@ -352,16 +352,25 @@ def _pickup(ex, state, st, lease, scope, epoch, *, local_pickup_only):
         if not _reachable(ex, st, lease.pos):
             _defer_pickup(state, scope, lease, origin, block_cell(st["pos"]), route_failure=True)
             raise Replan("铜炉移动结束但未进入交互距离")
-    lease.approach_failures = 0
 
     def check_pickup():
         now = _fresh_stance(ex, state, scope, epoch)
         state.refresh_inventory(ex.client)
-        if (state.inventory_dirty or has_outgrown_copper(state)
-                or not copper_work_safe(state, now) or not _reachable(ex, now, lease.pos)
-                or book.get_lease(lease.pos, dimension=lease.dimension) is not lease):
-            raise Replan("铜炉不再安全可达，或租约已变化")
-        return now
+        if book.get_lease(lease.pos, dimension=lease.dimension) is not lease:
+            reason = "租约已失效或被替换"
+        elif state.inventory_dirty:
+            reason = "回收前背包状态未确认"
+        elif has_outgrown_copper(state):
+            reason = "回收取消：已有铁镐或铁甲"
+        elif not copper_work_safe(state, now):
+            reason = "回收站位不安全"
+        elif not _reachable(ex, now, lease.pos):
+            reason = "不再可从当前站位交互"
+        else:
+            return now
+        _defer_pickup(state, scope, lease, origin, block_cell(now["pos"]), route_failure=True)
+        card_hit("C-498", f"铜炉{reason}，触发回收退避")
+        raise Replan(f"铜炉{reason}")
 
     try:
         check_pickup()
@@ -392,6 +401,8 @@ def _pickup(ex, state, st, lease, scope, epoch, *, local_pickup_only):
             after = _fresh_stance(ex, state, scope, epoch)
             _defer_pickup(state, scope, lease, origin, block_cell(after["pos"]))
         raise
+    # Keep the streak until every pickup recheck has passed, including those before window actions.
+    lease.approach_failures = 0
     lease_pending = book.get_lease(lease.pos, dimension=lease.dimension) is lease
     if collected:
         if local_pickup_only:
