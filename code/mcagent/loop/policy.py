@@ -2893,16 +2893,18 @@ class RulePlanner:
             attempts = self._env_recovery_counts.get(cell, 0)
             # Exposed sites can still use the short scout, subject to its own route suspension and cooldown.
             extra_shore_scout = shore_site and attempts == 1
-            low_hp_ground = blocked_ground and st.get("health", 20.0) < 16.0
-            scout_limit = self._max_env_recovery_per_cell if low_hp_ground else 1
+            scout_limit = self._max_env_recovery_per_cell if blocked_ground else 1
             if exposed_site or attempts < scout_limit or extra_shore_scout:
                 if (scout := self._try_make("scout_island", {"radius": 12}, state)) is not None:
                     if extra_shore_scout:
                         self._env_recovery_counts[cell] = 2
                         card_hit("C-364", "新站位脚下是水且无法采石封洞，用一次额外短程外迁")
-                    elif low_hp_ground:
+                    elif blocked_ground:
                         self._env_recovery_counts[cell] = attempts + 1
-                        card_hit("C-418", f"脚下 {floor} 未通过封洞预检，残血时按区块预算派发 12 格外迁")
+                        if st.get("health", 20.0) < 16.0:
+                            card_hit("C-418", f"脚下 {floor} 未通过封洞预检，残血时按区块预算派发 12 格外迁")
+                        elif attempts > 0:
+                            card_hit("C-483", f"脚下 {floor} 仍无法封洞，健康时继续用区块预算短程外迁")
                     else:
                         self._env_recovery_counts.setdefault(cell, 1)
                     if exposed_ground and not canopy_site and (state.hp < 16.0 or (attempts > 0 and not extra_shore_scout)):
@@ -2925,7 +2927,17 @@ class RulePlanner:
             # Keep the scout suspension so fallback cannot retry the same long route.
             card_hit("C-436", "封洞和短程外迁均挂起，交还常规规划与近场脱困")
             return None
-        return PlanDecision(None, "idle", f"夜间避险驻留 ({reason})", idle_wake_on="day" if shore_site else None)
+        if blocked_site is not None and not sealed and not state.in_safe_mode:
+            if shore_site and (relocation_safe or safe_for_night_work(state, st, clear_dist=12.0, min_hp=0.0)):
+                return PlanDecision(None, "idle", f"夜间避险驻留 ({reason})", idle_wake_on="day")
+            if relocation_safe:
+                card_hit("C-483", "封洞受阻且无可用短程外迁，交给停滞升级")
+                return PlanDecision(None, "idle", f"夜间无法封洞且无可用短程外迁 ({reason})",
+                                    blocked_goal_id=NightShelter.goal, env_stalled=True)
+            # Tier 2 can dispatch a longer scout; don't let it bypass the night safety gate.
+            card_hit("C-483", "封洞受阻且外迁不安全，下一拍复核险情")
+            return PlanDecision(None, "idle", f"夜间封洞受阻，等待复核站位与险情 ({reason})", safety_escape=True)
+        return PlanDecision(None, "idle", f"夜间避险驻留 ({reason})")
 
     def _choose_night_pickaxe(self, state: State, st: Mapping[str, Any]) -> Optional[PlanDecision]:
         if (not is_night_pickaxe_window(st) or st.get("on_ground") is False
