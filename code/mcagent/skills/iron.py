@@ -27,7 +27,6 @@ from .copper_furnace import (
     COPPER_BATCH, burn_capacity, give_iron_priority, known_burn_fuel, reuse_iron_furnace_for_copper,
 )
 from .copper_mining import COPPER_DIG_BUDGET, COPPER_ORE_FAMILY, collect_bonus_copper
-from .declutter import DropJunk
 from .field import (
     DropPickupUnconfirmed, LocalMoveMiss, _drop_name, _grounded, clear_placement_cover,
     collect_drops, is_placement_space, move_local, scan_entities, settle_local_status,
@@ -77,8 +76,8 @@ from .nav import (
 )
 from .observations import completed_advancements
 from .ore_ledger import (
-    mine_reachable_ores_and_record, ore_category, query_harvestable_memo_ores,
-    record_ore_observations, walk_dry_ore_route,
+    OrePickupFull, ensure_ore_pickup_space, mine_reachable_ores_and_record, ore_category,
+    query_harvestable_memo_ores, record_ore_observations, walk_dry_ore_route,
 )
 from .ore_tunnel import SHORT_IRON_ORES, SHORT_ORE_DY, SHORT_ORE_RADIUS, approach_short_ore
 from .pick_budget import iron_pick_count
@@ -531,15 +530,6 @@ class _OreDropUncollected(Replan):
         self.drop = drop
 
 
-class _OrePickupFull(EnvBlocked):
-    def __init__(self, drop: str):
-        super().__init__(
-            f"背包已满，无法拾取 {drop}；先清包腾出一格再采同一矿脉",
-            missing_predicate="iron_pickup_space", searched_volume="已同步背包",
-            wake_on="inventory_changed",
-        )
-
-
 class _UnsafeOreBatch(Replan):
     """A safety or world change invalidates the observed mining stance."""
 
@@ -560,32 +550,6 @@ def _check_ore_context(ex: "Executor", state: "State", epoch: int, scope: tuple[
 def _check_ore_receipt(result: dict) -> None:
     if result.get("interrupted_by") or result.get("dimension_changed"):
         raise _UnsafeOreBatch("采矿动作中断或切换维度")
-
-
-def _clear_ore_pickup_space(ex, state, drop, *, epoch, scope):
-    """Use the shared declutter quotas and pickup backoff, then verify room."""
-    _check_ore_context(ex, state, epoch, scope)
-    try:
-        with closing(DropJunk().run(ex, state)) as flow:
-            for step in flow:
-                yield step
-                _check_ore_context(ex, state, epoch, scope)
-                _check_ore_receipt(step["result"])
-    except Replan as err:
-        _check_ore_context(ex, state, epoch, scope)
-        code, extra = failure(err)
-        if (isinstance(err, _UnsafeOreBatch) or _is_ore_preemption(err, code)
-                or code in ("dead", "not_ready") or extra.get("cause") in ("hurt", "death", "stop")
-                or extra.get("dimension_changed") or extra.get("interrupted_by")):
-            raise
-        state.refresh_inventory(ex.client)
-        if not full_without_pickup_stack(state, (drop,)):
-            raise
-        return False  # A failed or immediately reabsorbed drop did not make room.
-    if full_without_pickup_stack(state, (drop,)):
-        return False
-    card_hit("C-786", f"满包原地清理白名单杂物，恢复 {drop} 拾取空间")
-    return True
 
 
 def _usable_ore_pick(item: dict | None) -> bool:
@@ -2634,15 +2598,16 @@ class SmeltIron(Skill):
                     and not matches_fluid(block) and dry_faces(cut) and (yield from keep_pick(cut)))
 
         def guard_pickup(st: dict) -> Generator[dict, None, dict]:
+            state.invalidate_inventory()
             state.refresh_inventory(ex.client)
-            if full_without_pickup_stack(state, ("raw_iron",)):
-                if not (yield from _clear_ore_pickup_space(ex, state, "raw_iron", epoch=epoch, scope=scope)):
-                    card_hit("C-501", "近铁短巷没有粗铁拾取空间，保留露铁")
-                    raise _OrePickupFull("raw_iron")
-                st = state.refresh_status(ex.client, max_age_s=0)
-                if not safe_stance(st, origin):
-                    raise _UnsafeOreBatch("近铁清包后未确认原站位")
-            return st
+            try:
+                checked = yield from ensure_ore_pickup_space(ex, state, "raw_iron", st, epoch=epoch, scope=scope)
+            except OrePickupFull:
+                card_hit("C-501", "近铁短巷没有粗铁拾取空间，保留露铁")
+                raise
+            if checked is not st and not safe_stance(checked, origin):
+                raise _UnsafeOreBatch("近铁清包后未确认原站位")
+            return checked
 
         if not safe_stance(status, origin):
             return None
@@ -3013,6 +2978,9 @@ class SmeltIron(Skill):
             fallback = equipped if equipped and state.count(bare(equipped.get("name"))) else None
             return inv.get("held", fallback)
 
+        if drop == "raw_iron":
+            state.invalidate_inventory()  # The approach could pick up loose terrain drops.
+
         for index, cell in enumerate(vein):
             now = current_status(cell)
             surplus = index >= max_blocks
@@ -3051,11 +3019,13 @@ class SmeltIron(Skill):
                     raise MiningToolUnavailable(f"挖掘前装备 {pick} 后未确认持有可用镐")
             if index == 0:
                 state.refresh_inventory(ex.client)
-                if drop == "raw_iron" and full_without_pickup_stack(state, (expected_drop,)):
-                    if not (yield from _clear_ore_pickup_space(ex, state, expected_drop, epoch=epoch, scope=scope)):
-                        card_hit("C-786", "清包后仍无铁矿掉落空间，未挖矿即暂停")
-                        raise _OrePickupFull(expected_drop)
-                    now = current_status(cell)
+                if drop == "raw_iron":
+                    ready_stance = yield from ensure_ore_pickup_space(
+                        ex, state, expected_drop, now, epoch=epoch, scope=scope,
+                    )
+                    if ready_stance is not now:
+                        card_hit("C-786", f"满包原地清理白名单杂物，恢复 {expected_drop} 拾取空间")
+                        now = current_status(cell)
                 # A partly filled stack may fit only one drop, not the entire planned vein.
                 merge_only = drop == "raw_iron" and empty_slot_count(state) == 0
                 before = state.count(expected_drop)
@@ -3119,12 +3089,15 @@ class SmeltIron(Skill):
             return
 
         # The final dig may move while collecting; only the world/safety context must still match.
-        current_status()
+        now = current_status()
         state.refresh_inventory(ex.client)
         has_room = True
         if (drop == "raw_iron" and state.count(expected_drop) - before < len(dug_cells)
                 and full_without_pickup_stack(state, (expected_drop,))):
-            has_room = yield from _clear_ore_pickup_space(ex, state, expected_drop, epoch=epoch, scope=scope)
+            try:
+                yield from ensure_ore_pickup_space(ex, state, expected_drop, now, epoch=epoch, scope=scope)
+            except OrePickupFull:
+                has_room = False
             current_status()
         missing = len(dug_cells) - (state.count(expected_drop) - before)
         supplement = has_room and missing > 0 and callable(getattr(ex.client, "get_entities", None))
@@ -4491,7 +4464,7 @@ class SmeltIron(Skill):
             excluded.walk_failed.difference_update(stale_walk)
             excluded.points.difference_update(stale_walk)
             card_hit("C-786", "满包失收不拉黑铁矿脉，等待清包后复采")
-            raise _OrePickupFull(err.drop) from err
+            raise OrePickupFull(err.drop) from err
         excluded.points.update(vein)
         excluded.walk_failed.difference_update(vein)
         if len(vein) > 1:
@@ -4544,7 +4517,7 @@ class SmeltIron(Skill):
                 if same_vein:
                     return
                 previous_loss = tuple(vpos)
-            except _OrePickupFull:
+            except OrePickupFull:
                 return  # This sweep is optional; smelt the batch already collected.
             except (_UnsafeOreBatch, MiningToolUnavailable):
                 raise

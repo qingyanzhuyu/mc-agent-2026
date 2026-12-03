@@ -162,6 +162,10 @@ def select_junk(state: State, reservations: ReservationBook | None = None) -> li
     return plan
 
 
+class DropUnconfirmed(Replan):
+    """A drop returned, but the bag did not confirm losing the requested items."""
+
+
 def drop_junk_in_place(ex: Executor, state: State, *, target_slots: int):
     """Use the same allowlist, reservations and pickup backoff from any safe worksite."""
     scope, epoch = state.world_scope(), ex._preempt_epoch
@@ -190,7 +194,7 @@ def drop_junk_in_place(ex: Executor, state: State, *, target_slots: int):
             raise Replan("就地清包被安全状态或世界变更中断")
         state.refresh_inventory(ex.client)
         if before - state.count(item) < count:
-            raise Replan(f"丢弃 {item} 后背包未确认减少 {count} 个")
+            raise DropUnconfirmed(f"丢弃 {item} 后背包未确认减少 {count} 个")
         slots = empty_slot_count(state)
 
 

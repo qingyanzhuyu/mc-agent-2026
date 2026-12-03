@@ -20,8 +20,10 @@ from ..cardhit import card_hit
 from ..client import ApiError, _is_local_block_error
 from ..runtime import EnvBlocked, Replan
 from .base import failure, rec
+from .camp_plan import empty_slot_count, full_without_pickup_stack
+from .declutter import DropUnconfirmed, drop_junk_in_place
 from .items import AIR, NAV_FAIL_CODES, PICKAXE_ORDER, PLACEABLE_BLOCKS, STONE_OR_BETTER_PICKS, bare
-from .mining import CARDINALS, MINE_FLUIDS, SOLID_SUPPORT, matches_fluid, under_feet
+from .mining import CARDINALS, MINE_FLUIDS, SOLID_SUPPORT, dry_footing, matches_fluid, under_feet
 from .mining_terrain import (
     MINING_PROBE_MAX_AGE_S, has_mining_view, mining_block, mining_blocks, mining_name, section_mining_blocks,
 )
@@ -456,6 +458,8 @@ def _mine_reachable_in_place(
 
     candidates.sort(key=lambda item: (item[0], item[1]))
     mined = 0
+    # Walking up to these ores may have picked up loose terrain drops.
+    state.invalidate_inventory()
     for _, _, bname, cell in candidates:
         if mined >= max_mine:
             break
@@ -498,7 +502,15 @@ def _mine_reachable_in_place(
                 continue
         if block.get("diggable") is False or block.get("harvest_tool_ok") is False:
             continue
-        if _preempted(ex, state, epoch):
+        state.refresh_inventory(ex.client)
+        product = _ORE_PRODUCTS.get(bname.removeprefix("deepslate_"), bname)
+        ready_stance = yield from ensure_ore_pickup_space(ex, state, product, st_now, epoch=epoch, scope=scope)
+        if ready_stance is not st_now:
+            st_now = ready_stance
+            block = inspect(st_now, cell)
+            if _name(block) != bname or block.get("diggable") is False or block.get("harvest_tool_ok") is False:
+                continue
+        if state.world_scope() != scope or _preempted(ex, state, epoch):
             break
         try:
             res_dig = ex.dig(list(cell), collect=True, stop_on=_STOP_ON)
@@ -824,6 +836,58 @@ def _interrupted(exc: BaseException, code: str, extra: Mapping[str, Any]) -> boo
 def _check_receipt(receipt: Mapping[str, Any]) -> None:
     if receipt.get("interrupted_by") or receipt.get("dimension_changed"):
         raise Replan("interrupted: 顺手采矿动作被中断或切换维度")
+
+
+class OrePickupFull(EnvBlocked):
+    def __init__(self, item: str):
+        super().__init__(
+            f"背包已满，无法拾取 {item}；先清包腾出一格再采同一矿脉",
+            missing_predicate="iron_pickup_space", searched_volume="已同步背包",
+            wake_on="inventory_changed",
+        )
+
+
+def ensure_ore_pickup_space(ex: Executor, state: State, item: str, st: dict, *,
+                            epoch: int, scope: tuple[str, int, int]) -> Generator[dict, None, dict]:
+    """With a synced bag, make space for one ore drop without leaving the observed stance."""
+    if not full_without_pickup_stack(state, (item,)):
+        return st
+    dim = scope[0]
+    origin = feet_pos(st)
+    hurt_at = state.last_hurt_at
+
+    def check_context(now: dict) -> None:
+        if (state.world_scope() != scope or _preempted(ex, state, epoch) or state.in_safe_mode
+                or state.last_hurt_at > hurt_at or _hurt(st, now)):
+            raise Replan("interrupted: 采矿清包期间受伤、世界变化或被抢占")
+
+    def safe_footing(now: dict) -> bool:
+        return (_safe_status(now, dim, grounded=True) and _at(now, origin)
+                and dry_footing(ex, block_cell(origin), _DRY_SUPPORT, allow_cover=True, surface=dim == "overworld"))
+
+    check_context(st)
+    if not safe_footing(st):
+        card_hit("C-813", "背包已满且未确认干地承重，不丢杂物也不挖矿")
+        raise OrePickupFull(item)
+    check_context(st)
+    now = st
+    try:
+        for step in drop_junk_in_place(ex, state, target_slots=2):
+            yield step
+            _check_receipt(step["result"])
+            now = state.refresh_status(ex.client, max_age_s=0)
+            check_context(now)
+            if not safe_footing(now):
+                raise Replan("interrupted: 采矿清包后未确认原干地站位")
+            check_context(now)
+    except DropUnconfirmed:
+        # The primitive already refreshed /inventory; a reabsorbed drop does not make room.
+        pass
+    if not empty_slot_count(state):
+        card_hit("C-813", f"清包后仍无 {item} 拾取空间，保留未挖矿石")
+        raise OrePickupFull(item)
+    card_hit("C-813", f"采 {item} 前就地清包确认腾出拾取空间")
+    return now
 
 
 def _walk_edge(
@@ -1154,6 +1218,7 @@ def mine_reachable_ores_and_record(
     restore their entry stance. Both may yield Executor actions.
     ``dig_guard`` rechecks excavation after equipping. ``collect_on_dig`` requires
     a near pickup stance and confirms collection of that item in inventory.
+    Each pickup cut checks space for the selected ore, including during a vein sweep.
     """
     if (not allow_step and not candidates and eligible_ores is None and allowed_picks is None
             and before_dig is None and after_mine is None and dig_guard is None
@@ -1231,6 +1296,8 @@ def mine_reachable_ores_and_record(
     checked: set[Cell] = set()
     attempted: set[Cell] = set()
     memo = memo_for(state)
+    if collect_in_place:
+        state.invalidate_inventory()
     inv = state.refresh_inventory(ex.client)
     equipped = ""
     mined = 0
@@ -1274,6 +1341,8 @@ def mine_reachable_ores_and_record(
                 del trail[trail.index(pos) + 1:]
             else:
                 trail.append(pos)
+            if collect_in_place:
+                state.invalidate_inventory()  # A dry step can pick up loose drops before the next ore.
             if not refresh(pos):
                 return False
         return True
@@ -1347,6 +1416,7 @@ def mine_reachable_ores_and_record(
             return preferred
         return next((p for p in legal if (picks is None or p in picks) and _has_usable_pick(state, p)), None)
 
+    pickup_blocked = None
     while (len(attempted) if allow_step or not collect else mined) < max_mine:
         ranked = None
         for cell in pending:
@@ -1434,6 +1504,21 @@ def mine_reachable_ores_and_record(
         if (_held_pick(inv, st, equipped) != pick or not _has_usable_pick(state, pick)
                 or block.get("harvest_tool_ok") is False):
             continue
+        product = _ORE_PRODUCTS.get(name.removeprefix("deepslate_"))
+        if collect_in_place:
+            try:
+                ready_stance = yield from ensure_ore_pickup_space(
+                    ex, state, collect_on_dig or product or name, st, epoch=epoch, scope=scope,
+                )
+            except OrePickupFull as err:
+                pickup_blocked = err
+                break  # Retrace the already-verified detour before handing inventory pressure to the caller.
+            if ready_stance is not st:
+                st, inv = ready_stance, state.inventory
+                block, in_reach = inspect(cell, name)
+                if (not in_reach or block.get("harvest_tool_ok") is False
+                        or _held_pick(inv, st, equipped) != pick or not _has_usable_pick(state, pick)):
+                    continue
         if dig_guard is not None and not dig_guard(cell, name):
             continue
         if _preempted(ex, state, epoch):
@@ -1445,7 +1530,6 @@ def mine_reachable_ores_and_record(
         if collect_on_dig is not None:
             drops = (collect_on_dig,)
         elif allow_step and collect_in_place:
-            product = _ORE_PRODUCTS.get(name.removeprefix("deepslate_"))
             drops = (product, name) if product and product != name else (name,) if product else _ANY_ORE_DROPS
         drop_before = sum(state.count(item) for item in drops)
         pos = list(cell)
@@ -1554,4 +1638,6 @@ def mine_reachable_ores_and_record(
     if len(trail) > 1:
         yield from _retrace(ex, state, trail, dim=dim, scope=scope, epoch=epoch)
         state.refresh_inventory(ex.client)
+    if pickup_blocked is not None:
+        raise pickup_blocked
     return mined
