@@ -57,6 +57,7 @@ from .diamond_push import has_spare_pick
 from .flee_retry import flee_stall_active, record_flee_result
 from .gear_table_wait import observe_gear_table_wait
 from .goals import GOAL_MAP, GoalSpec, is_goal_achieved, normalize_goal_ids
+from .mine_cooldown import MINE_RETRY_WAKE
 from .objective_opportunities import OBJECTIVE_ENTITY_TYPES
 from .policy import MINE_RETURN_WAKE, CampaignPlanner, PlanDecision, _is_urgent_escape_hazard, _requires_physical_escape
 
@@ -1843,6 +1844,9 @@ class MainLoop:
             environment = surface_return_hold(self.state)
             if (remaining := decision.cooldown_remaining_s) is not None:
                 deadline_mono = time.monotonic() + remaining
+        elif wake_on == MINE_RETRY_WAKE:
+            if (remaining := decision.cooldown_remaining_s) is not None:
+                deadline_mono = time.monotonic() + remaining
         else:
             environment = self._blocked_goal_environment(goal_id)
             if environment is None and last_env_scope is not None:
@@ -1852,7 +1856,7 @@ class MainLoop:
             if environment is not None:
                 wake_on = wake_on or environment.wake_on
             elif getattr(decision, "cooldown_blocked", False):
-                wake_on = "cooldown_expired"
+                wake_on = MINE_RETRY_WAKE
                 if (remaining := getattr(decision, "cooldown_remaining_s", None)) is not None:
                     deadline_mono = time.monotonic() + remaining
         observe(self.state, foot_cell=block_cell(pos), reason=decision.reason, goal_id=goal_id,
@@ -2068,6 +2072,9 @@ class MainLoop:
                             or "冷却" in (decision.reason or "")
                         )
                     )
+                    if is_cooldown_idle and getattr(decision, "idle_wake_on", None) == MINE_RETRY_WAKE:
+                        card_hit("C-318", "执行层遵守矿道短等待，不强清冷却或升级外迁")
+                        is_cooldown_idle = False
                     if is_cooldown_idle and self._failure_tier < 3:
                         if (
                             self._idle_spin_pos is not None

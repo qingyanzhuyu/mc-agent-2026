@@ -120,6 +120,7 @@ from .goals import (
     is_goal_achieved, is_goal_stopped_out, is_prereq_satisfied, normalize_goal_ids, rank_actionable_goals,
     resolve_active_goals,
 )
+from .mine_cooldown import MINE_RETRY_WAKE, MineRetry, earlier_mine_retry, in_mine_retry_location
 from .night_prep import choose_food_prep, in_dusk_food_window
 from .objective_opportunities import chain_opportunity_reason
 from .opportunity import OBSERVATION_WAKES, OpportunityWait
@@ -235,7 +236,7 @@ class PlanDecision:
     safety_escape: bool = False
     cooldown_remaining_s: Optional[float] = None
     routine_fallback: bool = False
-    objective_deferred: bool = False  # Safety/返表暂扣战术，未尝试展开目标。
+    objective_deferred: bool = False  # 避险、返表或有明确唤醒条件的等待；不记为战术展开失败。
     idle_wake_on: Optional[str] = None
     env_stalled: bool = False
 
@@ -244,6 +245,17 @@ class PlanDecision:
         return self.idle_wake_on == MINE_RETURN_WAKE or (
             self.skill is not None and self.skill.name == ReturnToSurface.name
         )
+
+
+def _wait_for_mine_retry(state: State, retry: Optional[MineRetry]) -> Optional[PlanDecision]:
+    if retry is None or not in_mine_retry_location(state):
+        return None
+    gid, remaining = retry
+    return PlanDecision(
+        None, "idle", f"留在矿道等待 {gid} 采矿线短冷却",
+        cooldown_blocked=True, blocked_goal_id=gid, cooldown_remaining_s=remaining,
+        idle_wake_on=MINE_RETRY_WAKE,
+    )
 
 
 @dataclass
@@ -1101,8 +1113,8 @@ class RulePlanner:
         self._quick_env_fails: dict[str, int] = {}
         self._abandoned_goals: set[str] = set()
         self._recovery_cooldown_keys: Collection[str] = ()
-        self._last_expand_cooldown_blocked: bool = False
-        self._last_expand_blocked_goal_id: Optional[str] = None
+        self._last_expand_cooldown: Optional[tuple[str, float]] = None
+        self._last_expand_mine_retry: Optional[MineRetry] = None
         self._close_fight: Optional[_CloseFight] = None
         self._close_hurt_receipt: Optional[tuple[float, Optional[str], dict]] = None
         self._env_recovery_counts: dict[tuple[str, int, int], int] = {}
@@ -2212,8 +2224,7 @@ class RulePlanner:
     def expand_objective_skill(self, state: State) -> tuple[Optional[Skill], str]:
         """针对 `target_goal` 展开下一个可启动技能；无法展开时返回 `(None, 明确原因)`。"""
         self._last_selected_goal_id = None
-        self._last_expand_cooldown_blocked = False
-        self._last_expand_blocked_goal_id = None
+        self._last_expand_cooldown = self._last_expand_mine_retry = None
         target_ids = normalize_goal_ids(self.target_goal)
         if len(target_ids) == 1 and (goal := self.ledger_map.get(target_ids[0])) is not None:
             if is_goal_achieved(goal, state, self.completed_advancements):
@@ -2239,7 +2250,7 @@ class RulePlanner:
             return None, "当前台账无未完成目标"
 
         reasons: list[str] = []
-        cooling_step_id: Optional[str] = None
+        cooling = mine_retry = None
         iron_rush = self.first_iron_rush(state)
         for step in ranked:
             g = step.step_goal
@@ -2264,8 +2275,9 @@ class RulePlanner:
                     if rec_inst is not None:
                         return rec_inst, rec_why
                 reasons.append(f"{g.id}: {why_not}")
-                if remaining is not None and cooling_step_id is None:
-                    cooling_step_id = g.id
+                if remaining is not None and cooling is None:
+                    cooling = g.id, remaining
+                mine_retry = earlier_mine_retry(mine_retry, g.id, g.skill, remaining)
             if not ready or g.gather_when_blocked:
                 matched_fb = False
                 for req_expr, fb_skill, fb_args in _supplies(g, state, completed_advs=self.completed_advancements):
@@ -2279,19 +2291,22 @@ class RulePlanner:
                         if rec_inst is not None:
                             return rec_inst, rec_why
                     reasons.append(f"{g.id}({req_expr}): {why_not}")
-                    if remaining is not None and cooling_step_id is None:
-                        cooling_step_id = owner
+                    if remaining is not None and cooling is None:
+                        cooling = owner, remaining
+                    if owner == g.id:
+                        mine_retry = earlier_mine_retry(mine_retry, g.id, fb_skill, remaining)
                 if not ready and not matched_fb:
                     unmet = [expr for expr in g.prereq_items if not check_item_expr(state, expr)]
                     reasons.append(f"{g.id}: 缺少前置物资 {unmet} 且无补料技能")
 
-        if cooling_step_id is not None:
+        if cooling is not None:
+            cooling_step_id, _ = cooling
             if (ns_why := _night_shelter_reason(state)) is not None:
                 ns = self._try_make("night_shelter", {}, state)
                 if ns is not None:
                     return ns, f"夜间目标 {cooling_step_id} 冷却，禁止地表外迁改为挖洞避险 ({ns_why})"
-            self._last_expand_cooldown_blocked = True
-            self._last_expand_blocked_goal_id = cooling_step_id
+            self._last_expand_cooldown = cooling
+            self._last_expand_mine_retry = mine_retry
 
         return None, "；".join(reasons[:3]) or f"目标 {ranked[0].step_goal.id} 无可启动技能"
 
@@ -3085,14 +3100,18 @@ class RulePlanner:
         inst, reason = self.expand_objective_skill(state)
         if inst is not None:
             return self._gate_surface_dispatch(state, self._goal_decision(inst, reason))
+        if (wait := _wait_for_mine_retry(state, self._last_expand_mine_retry)) is not None:
+            return wait
         if is_underground(state) and self.blocked_targets(state, self.target_goal, refresh=False):
             return self._choose_surface_return(state, "聚焦目标挂起，地下不能外迁探索")
+        gid, remaining = self._last_expand_cooldown or (None, None)
         return PlanDecision(
             None,
             "idle",
             reason,
-            cooldown_blocked=self._last_expand_cooldown_blocked,
-            blocked_goal_id=self._last_expand_blocked_goal_id,
+            cooldown_blocked=remaining is not None,
+            blocked_goal_id=gid,
+            cooldown_remaining_s=remaining,
         )
 
     def for_objective(self, goal_id: str) -> RulePlanner:
@@ -3942,6 +3961,7 @@ class RulePlanner:
         if ranked or explore_reason or (iron_rush and not self.target_goal):
             cooling_goal_id: Optional[str] = None
             shortest_cooldown = None
+            mine_retry = None
             for step in ranked:
                 g = step.step_goal
                 if iron_rush and (kit := self._opening_kit_step(g.id, state)) is not None:
@@ -3965,6 +3985,7 @@ class RulePlanner:
                     if remaining is not None:
                         cooling_goal_id = cooling_goal_id or g.id
                         shortest_cooldown = min(shortest_cooldown or remaining, remaining)
+                        mine_retry = earlier_mine_retry(mine_retry, g.id, g.skill, remaining)
                 if not ready or g.gather_when_blocked:
                     for req_expr, fb_skill, fb_args in _supplies(g, state, completed_advs=self.completed_advancements):
                         inst, why, remaining, owner = self._diagnose_supply(g, req_expr, fb_skill, fb_args, state)
@@ -3976,6 +3997,8 @@ class RulePlanner:
                         if remaining is not None:
                             cooling_goal_id = cooling_goal_id or owner
                             shortest_cooldown = min(shortest_cooldown or remaining, remaining)
+                            if owner == g.id:
+                                mine_retry = earlier_mine_retry(mine_retry, g.id, fb_skill, remaining)
 
             if (wait := self._choose_night_mine_wait(state)) is not None:
                 return wait
@@ -3999,6 +4022,12 @@ class RulePlanner:
                     (failure := block.active_failure) is not None and failure.error is error and failure.regional
                     for block in self._environment_blocks.values()
                 )
+            if (env_goal_id is None or env_goal_id in SMALL_GOALS) and (
+                wait := _wait_for_mine_retry(state, mine_retry)
+            ) is not None:
+                if env_goal_id is not None:
+                    card_hit("C-318", "井下采矿线仅短冷却，跳过地表支线环境外迁")
+                return wait
             if env_goal_id is None and not iron_cooling:
                 if SmeltIron.waiting_for_pick_replacement(state):
                     return PlanDecision(None, "idle", "等待补齐石镐或更好的镐")
