@@ -527,6 +527,71 @@ class RelogLoopTests(unittest.TestCase):
             result = self.run_stalled_flee(relog=False, error="脱离未完成：未找到可确认的安全退路")
         self.assertEqual(result.stop_reason, "max_steps_reached")
 
+    def test_three_moving_flee_failures_hold_on_mine_stairs_then_allow_relog(self):
+        self.world.st["pos"][1] = 38.0
+        self.state.set_status(self.world.status())
+        surface_return.remember_underground(self.state)
+        self.state.set_safety_intent({"kind": "flee", "severity": "soft"})
+        self.planner.registry["emergency_escape"] = StalledFlee
+        self.loop.config.enable_mob_relog = False
+        self.loop.config.failure_cooldown_cap_s = 0.0
+        self.loop.config.idle_sleep_s = 0.0
+        self.loop.config.max_steps = 5
+        self.world.escape_error = "脱离未完成：敌对生物仍处于近战威胁距离"
+        move_to = self.world.move_to
+        low = (ORIGIN[0], 38.0, ORIGIN[2])
+        high = (ORIGIN[0] + 1, 39.0, ORIGIN[2])
+        creeper = {"type": "hostile", "name": "creeper", "id": 7,
+                   "pos": [low[0], low[1], low[2] + 8.2], "dist": 8.2}
+        self.world.set_mobs([creeper])
+
+        def move_on_stairs(*args, pos, **kwargs):
+            dest = high if tuple(pos) == low else low
+            result = move_to(*args, pos=list(dest), **kwargs)
+            self.world.set_mobs([{**creeper, "dist": math.dist(dest, creeper["pos"])}])
+            self.world.now += 3.0
+            return result
+
+        with patch.object(self.world, "move_to", side_effect=move_on_stairs):
+            result = self.loop.run()
+        moves = [tuple(args["pos"]) for name, args in self.world.calls if name == "move_to"]
+        self.assertEqual(moves, [high, low, high])
+        self.assertEqual(result.steps, 3)
+        self.assertTrue(result.stop_reason.startswith("idle:"))
+
+        # No ordinary escape-failure relog was armed while relog was disabled.
+        self.loop.config.enable_mob_relog = True
+        self.assertTrue(self.loop._maybe_relog_clear_hostiles())
+        clear, = self.event_rows("relog_mob_clear")
+        self.assertEqual((clear["reason"], clear["threat"], clear["remaining_hostiles"]),
+                         ("escape_failed", "creeper", 0))
+
+    def test_covered_creeper_flee_does_not_repeat_a_timed_out_long_move(self):
+        self.world.st["pos"][1] = 38.0
+        x, y, z = map(math.floor, self.world.st["pos"])
+        self.world.blocks.update({(x + dx, y - 1, z + dz): "stone"
+                                  for dx in range(-5, 6) for dz in range(-5, 6)})
+        self.world.blocks[x, y + 2, z] = "stone"
+        self.world.set_mobs([{**mob("creeper", 7, 8), "pos": [x + 8.5, y, z + 0.5]}])
+        self.state.set_status(self.world.status())
+
+        def time_out(*args, pos, timeout, **kwargs):
+            self.world.calls.append(("move_to", {"pos": pos, "timeout": timeout}))
+            raise ApiError("timeout", "矿道长程寻路超时")
+
+        with patch.object(self.world, "move_to", side_effect=time_out):
+            for _ in range(2):
+                with self.assertRaisesRegex(Replan, "脱离未完成：敌对生物仍处于近战威胁距离"):
+                    drive(EmergencyEscape(intent="flee"), self.ex, self.state)
+            moves = [args for name, args in self.world.calls if name == "move_to"]
+            self.assertEqual([args["timeout"] for args in moves], [2.2])
+
+            # A different world session must be allowed to probe its own route.
+            self.world.st["server"] = "other"
+            with self.assertRaisesRegex(Replan, "脱离未完成"):
+                drive(EmergencyEscape(intent="flee"), self.ex, self.state)
+            self.assertEqual(self.ex.acts.count("move_to"), 2)
+
     def test_ranged_threat_beyond_relog_radius_does_not_trigger_disconnect(self):
         result = self.run_stalled_flee(distance=14.5, scout=True)
         self.assertEqual(result.steps, 3)

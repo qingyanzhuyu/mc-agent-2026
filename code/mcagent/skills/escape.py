@@ -96,6 +96,19 @@ _FLEE_DIRECTIONS = tuple(
 _WATER_DIRECTION_PENALTY = 22.0
 FLEE_MIN_HORIZONTAL_PROGRESS = 0.35
 FLEE_RELOCATE_MIN_HORIZONTAL = 2.0
+_TUNNEL_TIMEOUT_WINDOW_S = 30.0
+_TUNNEL_TIMEOUT_RADIUS = 6.0
+_CreeperRoute = tuple[tuple[str, int, int], int, int]
+
+
+@dataclass(frozen=True, slots=True)
+class _TunnelTimeout:
+    route: _CreeperRoute
+    origin: tuple[float, float, float]
+    until: float
+
+
+_tunnel_timeouts: WeakKeyDictionary[State, _TunnelTimeout] = WeakKeyDictionary()
 
 
 @dataclass(slots=True)
@@ -4034,6 +4047,41 @@ def _try_melee_pushback(
     return (yield from _try_seal_underground_tunnel(ex, state, st, h_pos, cache, dim))
 
 
+def _midrange_creeper_route(state: "State", st: dict) -> _CreeperRoute | None:
+    if any(st.get(flag) for flag in ("in_water", "submerged", "in_lava", "on_fire", "in_vehicle")):
+        return None
+    mob = st.get("nearest_hostile") or {}
+    dist = mob.get("dist")
+    if (bare(mob.get("name")) == "creeper" and type(mob.get("id")) is int
+            and isinstance(dist, (int, float)) and 6.5 <= dist < 8.5):
+        return state.world_scope(), state.connection_epoch, mob["id"]
+    return None
+
+
+def _skip_timed_out_tunnel(
+    state: "State", route: _CreeperRoute | None, origin: tuple[float, float, float],
+) -> bool:
+    previous = _tunnel_timeouts.get(state)
+    if previous is None:
+        return False
+    if (previous.route == route and time.monotonic() < previous.until
+            and math.dist(origin, previous.origin) <= _TUNNEL_TIMEOUT_RADIUS):
+        return True
+    _tunnel_timeouts.pop(state, None)
+    return False
+
+
+def _remember_tunnel_timeout(
+    ex: "Executor", state: "State", cache: Any, dim: str, route: _CreeperRoute, origin: tuple[float, float, float],
+) -> None:
+    # Don't penalize a timeout on open ground; require an observed ceiling at the launch point.
+    x, y, z = block_cell(origin)
+    roof = ((x, y + 2, z), (x, y + 3, z))
+    read = _terrain_reader(ex.client, cache, dim, roof, reason="长撤超时后核对矿道顶板", need_props=_snow_props)
+    if any(_is_solid_wall_block(read(cell)) for cell in roof):
+        _tunnel_timeouts[state] = _TunnelTimeout(route, origin, time.monotonic() + _TUNNEL_TIMEOUT_WINDOW_S)
+
+
 def _flee_hostile(
     ex: "Executor", state: "State", *, protected_steps: Optional[set[Cell]] = None,
     landing_recovery: bool = False,
@@ -5006,7 +5054,10 @@ def _flee_hostile(
 
     flee_stride = 18.0 if (is_ranged and not has_shield) else (16.0 if is_creeper else 12.0)
     local_retreat = None
-    if not (st_cur.get("in_water") or st_cur.get("submerged")):
+    before_mt = (px, py, pz)
+    creeper_route = _midrange_creeper_route(state, st_cur) if is_creeper else None
+    skip_long_move = _skip_timed_out_tunnel(state, creeper_route, before_mt)
+    if not skip_long_move and not (st_cur.get("in_water") or st_cur.get("submerged")):
         # 干地逃离若远端落点伸入河道，收缩落点到入水前的干地岸段，防止 move_to 把角色带下水
         stride_probes = (6, 8, 10, 12, int(flee_stride))
         short_probes = (2, 4, 6, 8, 10)
@@ -5034,24 +5085,30 @@ def _flee_hostile(
                     return False
     # 脱险寻路超时上限压紧至 2.2s（原 5.0s）：一旦地形/矿洞墙体导致 pathfinder 原地重算卡滞，
     # 最多 2.2s 即中止并转入实时换向疾跑跳，严禁原地站桩 5s 连吃 3~4 箭/刀致死。
-    before_mt = (px, py, pz)
-    if local_retreat is None:
+    if skip_long_move:
+        card_hit("C-764", "同矿道苦力怕仍在中距，跳过已超时的盲向寻路，改用现有防坠短撤")
+        move_error, st_after = "", st_cur
+    elif local_retreat is None:
         move_error = yield from _move_to_error(
             ex, [round(px + ux * flee_stride, 2), py, round(pz + uz * flee_stride, 2)], rng=2, timeout=2.2,
         )
     else:
         x, y, z = local_retreat
         move_error = yield from _move_to_error(ex, [x + 0.5, float(y), z + 0.5], rng=0, timeout=2.2)
-    st_after = _refresh_status(ex, state)
+    if not skip_long_move:
+        st_after = _refresh_status(ex, state)
     if st_after.get("alive") is False:
         return False
+    if move_error == "timeout" and local_retreat is None and creeper_route is not None:
+        if (state.world_scope(), state.connection_epoch) == creeper_route[:2]:
+            _remember_tunnel_timeout(ex, state, cache, dim, creeper_route, before_mt)
     if local_retreat is not None:
         landed = _valid_vec3(st_after.get("pos"))
         if (move_error or landed is None or block_cell(landed) != local_retreat
                 or st_after.get("on_ground") is not True or st_after.get("in_water") or st_after.get("submerged")):
             return False
     # Only a long retreat may fall back to sprinting; that would overrun a small platform.
-    long_retreat_moved = local_retreat is None and not move_error and retreat_progress_ok(st_after)
+    long_retreat_moved = local_retreat is None and not skip_long_move and not move_error and retreat_progress_ok(st_after)
     if local_retreat is None and not long_retreat_moved:
         st_retry = st_after
         rpos = st_retry.get("pos")
@@ -5069,7 +5126,7 @@ def _flee_hostile(
             )
             away_yaw = math.atan2(-ux, -uz)
         breached_pocket = False
-        if not in_w_retry and math.hypot(px - before_mt[0], pz - before_mt[2]) < 0.35:
+        if not (skip_long_move or in_w_retry) and math.hypot(px - before_mt[0], pz - before_mt[2]) < 0.35:
             breach_mt = _find_dry_pocket_breach_cell(ex, st_retry, state, cache, dim, away_dir=(ux, uz))
             if breach_mt is not None:
                 ok_br_mt = yield from _dig_breach_cell(ex, state, cache, dim, breach_mt)

@@ -58,7 +58,9 @@ from .idle_filler import FILLER_BUDGET_S, safe_to_fill
 from .auditor import SoakObserver
 from .bed_dispatch import bed_window_pause
 from .canopy_recovery import CanopyRecovery
-from .flee_retry import flee_stall_active, record_flee_result
+from .flee_retry import (
+    clear_flee_retry, flee_oscillation_active, flee_retry_scope, flee_stall_active, record_flee_result,
+)
 from .gear_table_wait import observe_gear_table_wait
 from .goals import GOAL_MAP, GoalSpec, is_goal_achieved, normalize_goal_ids
 from .mine_cooldown import MINE_RETRY_WAKE
@@ -405,9 +407,12 @@ class MainLoop:
             return False
         hostile_id = nearest.get("id")
         # A newly exhausted flee budget warrants a fresh scan, even with unchanged enemy and position.
-        stalled_flee = not _requires_physical_escape(st) and flee_stall_active(self.state)
+        physical_hazard = _requires_physical_escape(st)
+        oscillating_flee = not physical_hazard and flee_oscillation_active(self.state)
+        stalled_flee = not (physical_hazard or oscillating_flee) and flee_stall_active(self.state)
         key = (hostile_id, pos[0], round(pos[1], 1), pos[2], st.get("on_ground"),
-               self.state.last_hurt_seq, self.state.world_scope(), self.state.connection_epoch, stalled_flee)
+               self.state.last_hurt_seq, self.state.world_scope(), self.state.connection_epoch,
+               stalled_flee, oscillating_flee)
         hp = self.state.hp
         if self._relog_scan is not None and active_skill is None and not escape_failed and type(hostile_id) is int:
             last_at, last_key, last_dist, last_hp = self._relog_scan
@@ -423,7 +428,8 @@ class MainLoop:
             target_mob = bare(getattr(self.planner, "focus_args", {}).get("target"))
         try:
             trigger = should_relog_clear_hostiles(
-                self.executor, self.state, goal, target_mob=target_mob, escape_failed=escape_failed,
+                self.executor, self.state, goal, target_mob=target_mob,
+                escape_failed=escape_failed or oscillating_flee,
                 stalled_flee=stalled_flee,
             )
             if trigger is None:
@@ -454,6 +460,8 @@ class MainLoop:
                         if e.kind == FATAL:
                             raise
                 self.observer.on_skill_end(active_skill, "safety_preempted", self.state)
+        if oscillating_flee and not escape_failed and trigger.reason == "escape_failed":
+            card_hit("C-764", "区域逃生退避期间复核敌情与落脚后启动清怪重连")
         self._relog_clear_hostiles(trigger, chunk)
         return True
 
@@ -505,6 +513,7 @@ class MainLoop:
                 card_hit("C-557", "断线确认超时，退避并跳过本次清怪重连")
                 self._sleep(1.0)
                 return
+            clear_flee_retry(self.state)
             # API v1.3.21 §§2,7: enforce 31s from the observed disconnect, not its ack.
             self.client._last_disconnect_mono = self._clock()
             self.client.ensure_connected(min_interval_s=31.0)
@@ -2316,7 +2325,7 @@ class MainLoop:
                     before_counts = _inv_fingerprint(self.state.inventory) or {}
                 steps_at_skill_start = steps
                 flee = active_skill.name == "emergency_escape" and active_skill.args.get("intent") == "flee"
-                flee_scope = self.state.world_scope() if flee else None
+                flee_scope = flee_retry_scope(self.state) if flee else None
                 relog_flee = flee and self.config.enable_mob_relog
                 escape_step_hp = None
 
