@@ -329,6 +329,7 @@ class MainLoop:
             self.state.invalidate_inventory()
             self.state.refresh_inventory(self.client)
             self.state.drain(self.client)
+            self._canopy_recovery.mark_arrival(self)
             self._unreleased_busy_streak = 0
             self.log(f"[loop] busy 死锁重连自愈完成: pos={self.state.pos}")
             return True
@@ -509,6 +510,7 @@ class MainLoop:
             self.state.drain(self.client)
             self._unreleased_busy_streak = 0
             if not self._is_dead_now():
+                self._canopy_recovery.mark_arrival(self)
                 after = self._pos_tuple(ready)
                 if (before is not None and after is not None
                         and bare(ready.get("dimension") or "overworld") == chunk[0]
@@ -1706,6 +1708,7 @@ class MainLoop:
         pending.death_confirmed |= deaths_len > self._seen_deaths_len
         self._seen_deaths_len = deaths_len
         self._pending_session_recovery = None
+        self._canopy_recovery.mark_arrival(self)
         if not pending.death_confirmed:
             clear_shelter_mining_safety_pause(self.state)
             self.log(f"[loop] 会话恢复就绪 ({recovery_ms:.0f}ms) pos={self.state.pos}")
@@ -1908,6 +1911,7 @@ class MainLoop:
                 self.state.invalidate_inventory()  # 留给第一拍的刷新补读
                 self._note_outage(e)
             self._seen_deaths_len = len(self.state.deaths)
+            self._canopy_recovery.mark_arrival(self)
             if st.get("ready") and self._pos_tuple(st) is not None:
                 try:
                     memo_for(self.state).set_spawn(

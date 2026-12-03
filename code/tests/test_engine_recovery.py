@@ -256,7 +256,7 @@ class TestDispatchRecovery(unittest.TestCase):
             patch.object(SafetyMonitor, "start"),
             patch.object(client, "move_to", side_effect=_not_ready()),
             patch.object(client, "inventory", wraps=client.inventory) as inventory,
-            patch.object(client, "get_block", side_effect=lambda pos, *, use_cache: get_block(pos)) as block,
+            patch.object(client, "get_block", side_effect=lambda pos, *, use_cache=None: get_block(pos)) as block,
             patch.object(h.planner, "select", side_effect=[
                 PlanDecision(skill, "rule", "test"), PlanDecision(None, "rule", "end test", stop_episode=True),
             ]),
@@ -268,7 +268,8 @@ class TestDispatchRecovery(unittest.TestCase):
         self.assertEqual(result.deaths_recovered, 0)
         self.assertTrue(skill.is_cooling())
         self.assertEqual(inventory.call_count, 2)  # startup and a real read despite a clean cache
-        self.assertEqual(block.call_count, 1)  # startup only; no session recovery fence
+        # The startup fence explicitly bypasses the cache; the canopy probe also reads terrain.
+        self.assertEqual(sum(c.kwargs.get("use_cache") is False for c in block.call_args_list), 1)
         self.assertEqual(client.connect_count, 0)
 
     def test_unready_status_arriving_during_selection_prevents_dispatch(self):

@@ -12,6 +12,7 @@ from mcagent.skills import Skill, make
 from mcagent.skills.base import _COOLDOWN
 from mcagent.skills.camp_access import withdraw_on_backoff
 from mcagent.skills.camp_base import _reach_chest_for_withdraw
+from mcagent.skills.night_shelter import NightShelter
 from mcagent.skills.testing import GridWorld, drive
 
 
@@ -61,14 +62,88 @@ class FailedSkill(Skill):
 
 
 class CanopyEscapeTests(unittest.TestCase):
-    def run_loop(self, world, skills, *, clock=lambda: 10.0, min_verified="offline"):
+    def run_loop(self, world, skills, *, clock=lambda: 10.0, min_verified="offline", start_off_canopy=False):
         ex, state = world.session()
-        planner = CampaignPlanner(registry={}, ledger=(), min_verified=min_verified)
+        crown = world.st["pos"]
+        if start_off_canopy:
+            world.st["pos"] = [0.5, 82.0, 8.5]
+            world.blocks[0, 81, 8] = "dirt"
+            state.set_status(world.status())
+        planner = CampaignPlanner(registry={NightShelter.name: NightShelter}, ledger=(), min_verified=min_verified)
         decisions = (PlanDecision(skill, "rule", "test") for skill in skills)
         stop = PlanDecision(None, "idle", "test done", stop_episode=True)
         cfg = LoopConfig(enable_monitor=False, enable_mob_relog=False, enable_roadside_scan=False)
-        with patch.dict(_COOLDOWN, clear=True), patch.object(planner, "select", side_effect=lambda *_: next(decisions, stop)):
+
+        def select(*_):
+            nonlocal start_off_canopy
+            if start_off_canopy:
+                start_off_canopy = False
+                world.st["pos"] = crown
+                state.set_status(world.status())
+            return next(decisions, stop)
+
+        with patch.dict(_COOLDOWN, clear=True), patch.object(planner, "select", side_effect=select):
             return MainLoop(world, state, ex, planner, config=cfg, clock=clock, log=lambda _: None).run()
+
+    def assert_dry_landing(self, world):
+        x, y, z = map(math.floor, world.st["pos"])
+        self.assertEqual(world.blocks.get((x, y - 1, z)), "dirt")
+        self.assertTrue(world.st["on_ground"])
+        self.assertFalse(world.st.get("in_water"))
+
+    def test_first_dispatch_descends_before_night_shelter_or_other_work(self):
+        for support in ("birch_leaves", "mangrove_roots"):
+            with self.subTest(support=support):
+                world = birch_world()
+                world.blocks[0, 81, 0] = support
+                # Ordinary night shelter is due, but this is not a critical-HP hazard.
+                world.st.update(is_day=False, health=9)
+
+                def choices():
+                    self.assert_dry_landing(world)
+                    yield from ()
+
+                result = self.run_loop(world, choices())
+                self.assertEqual((result.skills_completed, result.skills_replan), (1, 0))
+                self.assertEqual([op for op, _ in world.calls], ["dig", "dig", "move_to"])
+
+    def test_respawn_rearms_descent_but_obeys_same_cell_cooldown(self):
+        for respawn_at, expected_descents in ((54.9, 1), (55.0, 2)):
+            with self.subTest(respawn_at=respawn_at):
+                world = birch_world()
+                crown, original_blocks = world.st["pos"], world.blocks.copy()
+                now = [10.0]
+
+                def choices():
+                    self.assert_dry_landing(world)
+                    now[0] = respawn_at
+                    world.st["pos"] = crown.copy()  # Auto-respawn completed before the next /status.
+                    world.blocks.update(original_blocks)
+                    yield FailedSkill("work", "dead", "died during work")
+                    if expected_descents == 2:
+                        self.assert_dry_landing(world)
+                    else:
+                        self.assertEqual(world.st["pos"], crown)
+
+                result = self.run_loop(world, choices(), clock=lambda: now[0])
+                self.assertEqual(result.deaths_recovered, 1)
+                self.assertEqual(result.skills_completed, expected_descents)
+                self.assertEqual([op for op, _ in world.calls], ["dig", "dig", "move_to"] * expected_descents)
+
+    def test_session_recovery_without_death_descends_before_next_selection(self):
+        world = birch_world()
+        crown = world.st["pos"]
+        world.st["pos"] = [0.5, 82.0, 8.5]
+        world.blocks[0, 81, 8] = "dirt"
+
+        def choices():
+            world.st["pos"] = crown
+            yield FailedSkill("work", "not_connected", "lost session")
+            self.assert_dry_landing(world)
+
+        result = self.run_loop(world, choices())
+        self.assertEqual((result.deaths_recovered, result.skills_completed), (0, 1))
+        self.assertEqual([op for op, _ in world.calls], ["dig", "dig", "move_to"])
 
     def test_three_cross_skill_stalls_escape_birch_crown_before_next_selection(self):
         world = birch_world()
@@ -83,7 +158,7 @@ class CanopyEscapeTests(unittest.TestCase):
             self.assertEqual(y, 78)
             self.assertEqual(world.blocks[x, y - 1, z], "dirt")
 
-        result = self.run_loop(world, choices())
+        result = self.run_loop(world, choices(), start_off_canopy=True)
         self.assertEqual(result.skills_replan, 3)
         self.assertEqual(result.skills_completed, 1)
         self.assertEqual([op for op, _ in world.calls], ["dig", "dig", "move_to"])
@@ -141,7 +216,7 @@ class CanopyEscapeTests(unittest.TestCase):
                     now[0] += 0.1
                 yield FailedSkill(f"stall_{i}")
 
-        result = self.run_loop(world, choices(), clock=lambda: now[0])
+        result = self.run_loop(world, choices(), clock=lambda: now[0], start_off_canopy=True)
         self.assertEqual(result.skills_replan, 11)  # Nine stalls, two failed recoveries.
         self.assertFalse(world.calls)
 
@@ -149,7 +224,8 @@ class CanopyEscapeTests(unittest.TestCase):
         for middle in (FailedSkill("moved", dx=2), FailedSkill("other", "missing_item", "no tool")):
             with self.subTest(middle=middle.name):
                 world = birch_world()
-                result = self.run_loop(world, [FailedSkill("first"), middle, FailedSkill("last")])
+                result = self.run_loop(world, [FailedSkill("first"), middle, FailedSkill("last")],
+                                       start_off_canopy=True)
                 self.assertEqual(result.skills_completed, 0)
                 self.assertFalse(world.calls)
 

@@ -11,7 +11,7 @@ from unittest.mock import patch
 from mcagent.client import ApiError, Client
 from mcagent.loop.auditor import SoakObserver
 from mcagent.loop.engine import LoopConfig, MainLoop
-from mcagent.loop.policy import CampaignPlanner
+from mcagent.loop.policy import CampaignPlanner, PlanDecision
 from mcagent.runtime import Replan
 from mcagent.skills.base import _COOLDOWN, Param, Skill, rec
 from mcagent.skills.combat_eval import evaluate_evasion_feasibility, should_relog_clear_hostiles
@@ -551,6 +551,28 @@ class RelogLoopTests(unittest.TestCase):
         self.assertEqual([name for name, _ in self.world.calls].count("disconnect"), 1)
         self.world.now = 731.0  # Ready at 131.0, not the 100.0 disconnect.
         self.assertTrue(self.loop._maybe_relog_clear_hostiles())
+
+    def test_relog_to_tree_crown_descends_before_resuming_work(self):
+        open_ground(self.world)
+        x, y, z = map(math.floor, ORIGIN)
+        x, y = x + 24, y + 4
+        spawn = [x + 0.5, y, z + 0.5]
+        landing = [x + 1.5, y - 4, z + 0.5]
+        self.world.blocks.update({(x, y - 1, z): "mangrove_roots", (x + 1, y - 5, z): "dirt"})
+        memo_for(self.state).set_spawn(spawn)
+        self.world.moves_on_ready = spawn
+        self.threat()
+
+        def select(state, _failures):
+            self.assertEqual(state.pos, landing)
+            return PlanDecision(None, "idle", "test done", stop_episode=True)
+
+        with patch.object(self.planner, "select", side_effect=select):
+            self.loop.run()
+
+        self.assertTrue(self.event_rows("relog_mob_clear")[0]["teleported_to_spawn"])
+        end, = self.event_rows("skill_end")
+        self.assertEqual((end["skill"], end["outcome"]), ("descend_canopy", "completed"))
 
     def test_large_displacement_that_does_not_end_near_spawn_keeps_normal_cooldown(self):
         memo_for(self.state).set_spawn(ORIGIN)

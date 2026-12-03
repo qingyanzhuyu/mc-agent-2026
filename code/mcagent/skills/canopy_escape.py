@@ -232,7 +232,7 @@ class DescendCanopy(Skill):
 
     @classmethod
     def blocked(cls, state):
-        return "仅由主循环在连续卡停且核实树冠地形后派发"
+        return "仅由主循环在会话就绪或连续卡停后核实树冠地形时派发"
 
     def run(self, ex, state):
         scope, epoch = state.world_scope(), ex._preempt_epoch
