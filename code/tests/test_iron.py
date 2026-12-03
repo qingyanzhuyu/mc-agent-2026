@@ -16,13 +16,14 @@ from mcagent.loop.starter_skills import ScoutIsland, reset_world_memo
 from mcagent.runtime import EnvBlocked, Replan
 from mcagent.skills import REGISTRY
 from mcagent.skills import base as skill_base
+from mcagent.skills.field import LocalMoveMiss, _KNOWN_SUPPORT, _standable_cell, move_local
 from mcagent.skills.furnace_lease import lease_book_for
 from mcagent.skills.iron import SmeltIron, _OreExclusions, _UnsafeOreBatch, _cool_iron_route, reset_iron_memo
 from mcagent.skills.iron_gear import CraftIronGear
 from mcagent.skills.iron_lava import FillLavaBucket
 from mcagent.skills.mine_return import MINE_TRAILS, record_mine_trail
 from mcagent.skills.mine_shaft import column_has_water, horizontal_step, safe_horizontal_cell
-from mcagent.skills.mining import MineStepUnsafe, MiningToolUnavailable, mine_step, safe_mine_column
+from mcagent.skills.mining import SOLID_SUPPORT, MineStepUnsafe, MiningToolUnavailable, mine_step, safe_mine_column
 from mcagent.skills.nav import _blacklist_hop
 from mcagent.skills.recipes import CraftWindowFault, craft_recipe
 from mcagent.skills.scripted_world import ScriptedWorld
@@ -181,6 +182,32 @@ class ProspectPickWorld(ProspectingWorld):
             self.items[name] -= n * count
         self.items[item] = self.items.get(item, 0) + gained * count
         return {"crafted": item, "gained": gained * count}
+
+
+class MineStairRetreatTests(unittest.TestCase):
+    def test_field_support_contains_mining_support(self):
+        self.assertEqual(SOLID_SUPPORT - _KNOWN_SUPPORT, set())
+
+    def test_local_move_returns_to_previous_stair_on_rock_support(self):
+        previous = (1.5, -30.0, 0.5)
+        for support in ("dripstone_block", "calcite", "smooth_basalt", "terracotta", "obsidian"):
+            with self.subTest(support=support):
+                world = GridWorld(pos=(0.5, -31.0, 0.5), blocks={(0, -32, 0): "stone", (1, -31, 0): support})
+                ex, state = world.session()
+                self.assertTrue(_standable_cell(ex, previous))
+                drive(move_local(ex, state, previous, require_move=True), ex)
+                self.assertEqual(tuple(state.pos), previous)
+
+    def test_local_move_still_rejects_blocked_headroom_on_dripstone(self):
+        world = GridWorld(pos=(0.5, -31.0, 0.5), blocks={
+            (0, -32, 0): "stone", (1, -31, 0): "dripstone_block", (1, -29, 0): "stone",
+        })
+        ex, state = world.session()
+        previous = (1.5, -30.0, 0.5)
+        self.assertFalse(_standable_cell(ex, previous))
+        with self.assertRaisesRegex(LocalMoveMiss, "两格净空尚未确认"):
+            drive(move_local(ex, state, previous, require_move=True), ex)
+        self.assertNotIn("move_to", ex.acts)
 
 
 class MineObservationTests(unittest.TestCase):

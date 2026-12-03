@@ -5,10 +5,12 @@ import math
 import time
 from itertools import islice
 
+from mcagent.cardhit import card_hit
+
 from ..client import ApiError, Client
 from ..runtime import EnvBlocked, Replan
 from .base import failure, rec
-from .items import AIR, NAV_FAIL_CODES, PASSABLE_COVER, PLACEABLE_BLOCKS, bare
+from .items import AIR, NAV_FAIL_CODES, PASSABLE_COVER, PLACEABLE_BLOCKS, SOLID_SUPPORT, bare
 from .nav import overlaps_player_aabb
 from .observations import fire_landing_blocked, observation_state
 from .observations import observe_block as _observed_block
@@ -19,11 +21,14 @@ from .world_memo import harvest_passive_landmarks
 
 _UNSAFE_SUPPORT = AIR | {"water", "lava", "bubble_column", "fire", "soul_fire",
                          "powder_snow", "magma_block", "cactus", "campfire", "soul_campfire"}
-_KNOWN_SUPPORT = set(PLACEABLE_BLOCKS) | {
+_FIELD_SUPPORT = frozenset(PLACEABLE_BLOCKS) | {
     "grass_block", "coarse_dirt", "rooted_dirt", "podzol", "mycelium", "bedrock", "obsidian",
     "sand", "red_sand", "gravel", "clay", "mud", "stone_bricks", "deepslate", "end_stone", "blackstone", "basalt", "soul_soil",
     "bricks", "glass", "nether_bricks", "crimson_planks", "warped_planks",
 }
+_KNOWN_SUPPORT = _FIELD_SUPPORT | SOLID_SUPPORT
+# 矿石后缀原本已放行，不算本次新增的站位。
+_NEW_MINE_SUPPORT = frozenset(name for name in SOLID_SUPPORT - _FIELD_SUPPORT if not name.endswith("_ore"))
 _SLOTS = {"hand", "off-hand", "head", "torso", "legs", "feet"}
 SOLID_SURFACE_STANCE = "solid_surface_stance"
 
@@ -180,8 +185,14 @@ def _standable_cell(ex, pos):
     x, y, z = _cell(pos)
     if (state := observation_state(ex)) is not None and fire_landing_blocked(ex, state, (x, y, z), _state_dim(state)):
         return False
-    return (_safe_support(ex, (x, y - 1, z))
-            and all(bare(_observed_block(ex, (x, y + dy, z)).get("name")) in _PASSABLE for dy in (0, 1)))
+    floor = bare(_observed_block(ex, (x, y - 1, z)).get("name"))
+    if not _is_safe_support(floor) or not all(
+        bare(_observed_block(ex, (x, y + dy, z)).get("name")) in _PASSABLE for dy in (0, 1)
+    ):
+        return False
+    if floor in _NEW_MINE_SUPPORT:
+        card_hit("C-442", "局部站位通过新增地下岩石承重与净空检查")
+    return True
 
 
 def _ground_support(ex, status, *, force=False) -> bool | None:

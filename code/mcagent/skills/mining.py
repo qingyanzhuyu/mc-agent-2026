@@ -13,7 +13,7 @@ from mcagent.cardhit import card_hit
 from ..client import ApiError
 from ..runtime import Executor, Replan, State
 from .base import failure, rec
-from .items import AIR, NAV_FAIL_CODES, PICKAXE_ORDER, STONE_OR_BETTER_PICKS, bare, block_name
+from .items import AIR, NAV_FAIL_CODES, PICKAXE_ORDER, SOLID_SUPPORT, STONE_OR_BETTER_PICKS, bare, block_name
 from .recipes import RECIPES, _ingredient_items, craft_recipe, craft_table_cooling, craft_window_backoff_reason
 from .sightline import DIG_EYE_REACH, EYE_HEIGHT_STANDING, STATION_EYE_REACH, block_cell, can_reach_block, eye_to_block_dist
 from .voxel_cache import Cell, client_get_blocks_batch, get_cached_blocks, has_batch_get_blocks, track_local_mutation
@@ -22,17 +22,6 @@ WATER_BLOCKS = frozenset({"water", "flowing_water", "bubble_column"})
 MINE_FLUIDS = WATER_BLOCKS | {"lava", "flowing_lava"}
 CARDINALS = ((1, 0), (-1, 0), (0, 1), (0, -1))
 PEEL_SURFACE = frozenset(("grass_block", "dirt", "coarse_dirt", "podzol", "leaf_litter"))
-SOLID_SUPPORT = frozenset((
-    "stone", "cobblestone", "deepslate", "cobbled_deepslate",
-    "dirt", "coarse_dirt", "grass_block", "andesite", "diorite", "granite", "tuff",
-    "calcite", "dripstone_block", "clay", "smooth_basalt", "amethyst_block",
-    "sandstone", "red_sandstone", "terracotta", "mossy_cobblestone", "stone_bricks",
-    "coal_ore", "deepslate_coal_ore", "copper_ore", "deepslate_copper_ore",
-    "lapis_ore", "deepslate_lapis_ore", "gold_ore", "deepslate_gold_ore",
-    "redstone_ore", "deepslate_redstone_ore",
-    "diamond_ore", "deepslate_diamond_ore", "emerald_ore", "deepslate_emerald_ore",
-    "iron_ore", "deepslate_iron_ore", "raw_iron_block", "raw_copper_block",
-))
 _CLEAR_AIR = AIR - {"void_air"}
 _ColumnSnapshot = tuple[tuple[str, ...], bool, dict[Cell, dict]]  # Names, fluid-free, and observed blocks.
 BeforeMiningDig = Callable[[Cell], Generator[dict, None, bool | None]]
