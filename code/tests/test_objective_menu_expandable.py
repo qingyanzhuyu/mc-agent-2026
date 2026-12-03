@@ -16,6 +16,7 @@ from mcagent.planner.objective import collect_objective_candidates, render_objec
 from mcagent.runtime import EnvBlocked, State
 from mcagent.skills import REGISTRY, Skill
 from mcagent.skills import base as skill_base
+from mcagent.skills.voxel_cache import voxel_cache_for
 from mcagent.skills.world_memo import harvest_passive_landmarks, memo_for
 
 
@@ -683,9 +684,51 @@ class ExpandableObjectiveMenuTests(unittest.TestCase):
         eligible, suspended = collect_objective_candidates(self.state, ledger=(goal,))
         self.assertEqual(eligible, [])
         self.assertIn("缺少对应饲料", suspended[0].message)
-        self.inventory(wheat=2)
+        self.assertIsNone(RulePlanner(ledger=(goal,), target_goal=goal.id).expand_objective_skill(self.state)[0])
+
+        for feed in ({"wheat": 2}, {"hay_block": 1}):
+            with self.subTest(feed=feed):
+                self.inventory(**feed)
+                self.assert_breeding_menu_and_expansion(goal)
+
+        self.inventory()
+        voxel_cache_for(self.state).ingest_find_blocks({"blocks": [
+            {"name": "wheat", "pos": [2, 64, 2], "properties": {"age": 7}},
+            {"name": "wheat", "pos": [3, 64, 2], "properties": {"age": "7"}},
+        ]}, dimension="overworld")
+        self.assert_breeding_menu_and_expansion(goal)
+
+    def test_breeding_opens_for_a_known_flock_only_with_feed_and_an_unblocked_anchor(self):
+        goal = GOAL_MAP["breed_an_animal"]
+        self.state.set_status({**self.status, "is_day": True, "time_of_day": 5000})
+        memo = memo_for(self.state)
+        pos = (40, 64, 0)
+        memo.record_landmark("sheep_flock", pos, dimension="overworld", meta={"entity": "sheep"})
+        eligible, _ = collect_objective_candidates(self.state, ledger=(goal,))
+        self.assertEqual(eligible, [])
+
+        self.inventory(hay_block=1)
+        self.assert_breeding_menu_and_expansion(goal)
+
+        memo.mark_unreachable(pos, category="landmark", error_code="no_dry_waypoint", cooldown_s=30)
+        eligible, suspended = collect_objective_candidates(self.state, ledger=(goal,))
+        self.assertEqual(eligible, [])
+        self.assertEqual(suspended[0].missing_predicate, "nearby_side_target")
+        planner = RulePlanner(ledger=(goal,), target_goal=goal.id)
+        skill, reason = planner.expand_objective_skill(self.state)
+        self.assertIsNone(skill)
+        self.assertIn("没观察到成对动物", reason)
+
+    def assert_breeding_menu_and_expansion(self, goal):
         eligible, _ = collect_objective_candidates(self.state, ledger=(goal,))
         self.assertEqual([row.goal_id for row in eligible], [goal.id])
+        choice, errors = resolve_objective({"goal_id": goal.id}, self.state, ledger=(goal,))
+        self.assertEqual(errors, [])
+        self.assertEqual(choice.goal_id, goal.id)
+        planner = RulePlanner(ledger=(goal,), target_goal=goal.id)
+        skill, reason = planner.expand_objective_skill(self.state)
+        self.assertIsNotNone(skill, reason)
+        self.assertEqual(skill.name, "breed_animal")
 
     def test_menu_probe_can_see_a_wake_without_committing_it(self):
         goal = _goal("parallel", _Ready, 5)

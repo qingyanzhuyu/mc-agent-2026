@@ -6,6 +6,8 @@ from mcagent.client import ApiError
 from mcagent.loop.policy import RulePlanner
 from mcagent.runtime import EnvBlocked, Replan
 from mcagent.skills import make, surface_return
+from mcagent.skills.field import scan_entities
+from mcagent.skills.observations import observe_block
 from mcagent.skills.scripted_world import ScriptedWorld
 from mcagent.skills.survival_camp import SleepInBed, wake_from_bed
 from mcagent.skills.survival_farm import BreedAnimal, PlantSeed
@@ -414,6 +416,145 @@ class SurvivalTests(unittest.TestCase):
         self.assertTrue(steps[-1]["result"]["advancement_confirmed"])
         self.assertEqual(world.items["wheat_seeds"], 1)
 
+    def test_breed_sheep_with_wheat_from_one_hay_block(self):
+        sheep = [_animal("sheep", i, pos) for i, pos in ((21, FIRST["pos"]), (22, SECOND["pos"]))]
+        world = SurvivalWorld({"hay_block": 1})
+        world.queue("advancements", progress(), progress(BREED))
+        world.queue("get_entities", *([entities(*sheep)] * 5))
+
+        def unpack(w, *, item, count, **_):
+            self.assertEqual((item, count), ("wheat", 1))
+            w.items["hay_block"] -= 1
+            w.items["wheat"] = 9
+            return {"crafted": item, "gained": 9}
+
+        world.queue("craft", unpack)
+        world.queue("interact", feed, feed)
+        ex, state = world.session()
+        skill = make("breed_animal", {})
+        self.assertFalse(BreedAnimal.blocked(state))
+        self.assertTrue(skill.can_start(state))
+        steps = drive(skill, ex, state)
+        world.assert_exhausted()
+        self.assertEqual(ex.acts, ["craft", "interact", "interact"])
+        self.assertEqual([(req["entity_id"], req["item"]) for op, req in world.calls if op == "interact"],
+                         [(21, "wheat"), (22, "wheat")])
+        self.assertEqual((state.count("hay_block"), state.count("wheat")), (0, 7))
+        self.assertTrue(steps[-1]["result"]["advancement_confirmed"])
+
+    def test_breed_prefers_nearer_sheep_over_a_fed_chicken_pair(self):
+        sheep = [_animal("sheep", i, pos) for i, pos in ((21, FIRST["pos"]), (22, SECOND["pos"]))]
+        chickens = [chicken(11, (3.5, 64, 0.5)), chicken(12, (4.5, 64, 0.5))]
+        world = SurvivalWorld({"wheat": 2, "wheat_seeds": 2})
+        world.queue("advancements", progress(), progress(BREED))
+        world.queue("get_entities", entities(*chickens, *sheep), *([entities(*sheep)] * 4))
+        world.queue("interact", feed, feed)
+        self.run_skill(world, "breed_animal")
+        self.assertEqual((world.items["wheat"], world.items["wheat_seeds"]), (0, 2))
+
+    def test_breed_sheep_harvests_only_enough_ripe_wheat_and_replants(self):
+        young, ripe, without_props, surplus = ((x, 64, z) for x, z in ((-1, 0), (0, 1), (1, 1), (2, 1)))
+        crops = {young: 5, ripe: 7, without_props: "7", surplus: 7}
+
+        class WheatField(SurvivalWorld):
+            def get_block(self, pos):
+                row = super().get_block(pos)
+                if row["name"] == "wheat":
+                    row["properties"] = {"age": crops[tuple(pos)]}
+                return row
+
+        world = WheatField({"wheat_seeds": 2}, extra={
+            **dict.fromkeys(crops, "wheat"), **{(x, y - 1, z): "farmland" for x, y, z in crops},
+        })
+        sheep = [_animal("sheep", i, pos) for i, pos in ((21, FIRST["pos"]), (22, SECOND["pos"]))]
+        world.queue("advancements", progress(), progress(BREED))
+        chickens = (chicken(11, (3.5, 64, 0.5)), chicken(12, (4.5, 64, 0.5)))
+        world.queue("get_entities", entities(*sheep, *chickens), *([entities(*sheep)] * 4))
+        scan = blocks(*((pos, "wheat") for pos in crops))
+        for row in scan["blocks"]:
+            if row["pos"] != without_props:
+                row["properties"] = {"age": crops[row["pos"]]}
+        world.queue("find_blocks", scan)
+
+        def harvest(w, *, pos, collect, **_):
+            self.assertTrue(collect)
+            w.blocks.pop(tuple(pos))
+            for item in ("wheat", "wheat_seeds"):
+                w.items[item] = w.items.get(item, 0) + 1
+            return {"dug": "wheat", "gained": {"wheat": 1, "wheat_seeds": 1}}
+
+        world.queue("dig", harvest, harvest)
+        world.queue("interact", plant, plant, feed, feed)
+        _, steps = self.run_skill(world, "breed_animal")
+        self.assertEqual({tuple(req["pos"]) for op, req in world.calls if op == "dig"}, {ripe, without_props})
+        self.assertEqual([(req["entity_id"], req["item"]) for op, req in world.calls
+                          if op == "interact" and req["entity_id"] is not None], [(21, "wheat"), (22, "wheat")])
+        self.assertTrue(all(world.blocks[pos] == "wheat" for pos in crops))
+        self.assertEqual((world.items["wheat"], world.items["wheat_seeds"]), (0, 2))
+        self.assertTrue(steps[-1]["result"]["advancement_confirmed"])
+
+    def test_breed_rescans_for_parents_after_reaching_a_known_sheep_flock(self):
+        world = SurvivalWorld({"wheat": 2}, is_day=True, time_of_day=6000,
+                              extra={(x, 63, z): "stone" for x in range(19, 25) for z in range(-1, 2)})
+        sheep = [_animal("sheep", i, (x, 64, 0.5)) for i, x in ((21, 21.5), (22, 22.5))]
+
+        def observe_flock(w, **_):
+            return entities(*sheep) if w.st["pos"][0] >= 19 else entities()
+
+        world.queue("advancements", progress(), progress(BREED))
+        world.queue("get_entities", *([observe_flock] * 6))
+        world.queue("interact", feed, feed)
+        ex, state = world.session()
+        memo_for(state).record_landmark("sheep_flock", (20, 64, 0), dimension="overworld")
+        steps = drive(make("breed_animal", {}), ex, state)
+        world.assert_exhausted()
+        self.assertEqual(ex.acts, ["move_to", "interact", "interact"])
+        self.assertEqual([(req["entity_id"], req["item"]) for op, req in world.calls if op == "interact"],
+                         [(21, "wheat"), (22, "wheat")])
+        self.assertTrue(steps[-1]["result"]["advancement_confirmed"])
+
+    def test_breed_visits_flock_instead_of_trying_to_feed_local_pigs_without_feed(self):
+        world = SurvivalWorld({"wheat": 2}, is_day=True, time_of_day=6000,
+                              extra={(x, 63, z): "stone" for x in range(19, 25) for z in range(-1, 2)})
+        pigs = [_animal("pig", i, pos) for i, pos in ((31, FIRST["pos"]), (32, SECOND["pos"]))]
+        sheep = [_animal("sheep", i, (x, 64, 0.5)) for i, x in ((21, 21.5), (22, 22.5))]
+        world.queue("advancements", progress(), progress(BREED))
+        world.queue("get_entities", entities(*pigs), *([entities(*sheep)] * 5))
+        world.queue("interact", feed, feed)
+        ex, state = world.session()
+        memo_for(state).record_landmark("sheep", (20, 64, 0), dimension="overworld")
+        drive(make("breed_animal", {}), ex, state)
+        world.assert_exhausted()
+        self.assertEqual(ex.acts, ["move_to", "interact", "interact"])
+        self.assertEqual([(req["entity_id"], req["item"]) for op, req in world.calls if op == "interact"],
+                         [(21, "wheat"), (22, "wheat")])
+
+    def test_breed_without_a_pair_or_flock_waits_for_entity_evidence(self):
+        world = SurvivalWorld({"wheat": 2})
+        world.queue("advancements", progress())
+        world.queue("get_entities", entities())
+        ex, state = world.session()
+        skill = make("breed_animal", {})
+        with self.assertRaises(EnvBlocked) as ctx:
+            drive(skill, ex, state)
+        self.assertEqual((ctx.exception.missing_predicate, ctx.exception.wake_on),
+                         ("reachable_pair:auto", "entity_seen"))
+        self.assertEqual(ex.acts, [])
+        world.assert_exhausted()
+        planner = RulePlanner()
+        planner.record_environment_block(skill, ctx.exception, state)
+        self.assertIsNotNone(planner.environment_block(skill.goal))
+
+        world.items = {"hay_block": 1}
+        state.set_inventory(world.inventory())
+        for x in range(3):
+            for y in range(63, 66):
+                observe_block(ex, (x, y, 0), force=True)
+        world.queue("get_entities", entities(_animal("sheep", 21, FIRST["pos"]), _animal("sheep", 22, SECOND["pos"])))
+        scan_entities(ex, state, "sheep")
+        planner.refresh_environment_blocks(state)
+        self.assertIsNone(planner.environment_block(skill.goal))
+
     def test_breed_accepts_new_nearby_juvenile_but_not_as_server_progress(self):
         world = self.breeding_world(extra_polls=1)
         world.queue("get_entities", entities(FIRST, SECOND, chicken(13, (2.1, 64, 0.5), baby=True)))
@@ -423,6 +564,8 @@ class SurvivalTests(unittest.TestCase):
     def test_breed_missing_compatible_food_replans(self):
         world = SurvivalWorld({"wheat": 1})
         world.queue("advancements", progress())
+        world.queue("get_entities", entities(_animal("cow", 21, FIRST["pos"]), _animal("cow", 22, SECOND["pos"])))
+        world.queue("find_blocks", blocks())
         with self.assertRaisesRegex(Replan, "两份 wheat"):
             self.run_skill(world, "breed_animal", animal="cow")
 

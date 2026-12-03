@@ -17,7 +17,9 @@ from ..skills.lodestone import AttuneLodestone
 from ..skills.ore_ledger import query_harvestable_memo_ores
 from ..skills.sightline import block_center, feet_pos
 from ..skills.survival_camp import SleepInBed, _held_bed, _sleep_window, _wool_bed, dusk_bed_target
-from ..skills.survival_farm import BreedAnimal, _ANIMAL_RADIUS, _FEEDS, _WHEAT, _baby
+from ..skills.survival_farm import (
+    BreedAnimal, _ANIMAL_RADIUS, _FEEDS, _baby, breeding_flock_anchor, can_feed_species,
+)
 from ..skills.t2_overworld import CatchAquaticMob, _FISH_SPECIES
 from ..skills.t4_quick_exploits import CrafterChain
 from .diamond_push import (
@@ -198,22 +200,27 @@ def local_opportunity_reason(
     if breed:
         species = goal.args_dict.get("animal", "auto")
         by_species: dict[str, list[dict]] = {}
-        has_unfed_pair = False
+        unfed_species = set()
         for row in rows:
             name = bare(row.get("name"))
-            if (name not in _FEEDS or (species != "auto" and name != species) or row.get("type") != "animal"
+            if (name not in _FEEDS or name in unfed_species or (species != "auto" and name != species)
+                    or row.get("type") != "animal"
                     or _baby(row) or row.get("in_love") is True
                     or type(row.get("health")) not in (int, float) or row["health"] <= 0
                     or math.dist(origin, row["pos"]) > _ANIMAL_RADIUS):
                 continue
             peers = by_species.setdefault(name, [])
             if any(peer["id"] != row["id"] and math.dist(peer["pos"], row["pos"]) <= 6 for peer in peers):
-                foods = _FEEDS[name]
-                if foods[0] == _WHEAT or any(state.count(food) >= 2 for food in foods):
-                    return ""  # Only the seed route can gather its own feed after finding the pair.
-                has_unfed_pair = True
+                if can_feed_species(state, status, name):
+                    if _FEEDS[name][0] == "wheat" and state.count("wheat") < 2:
+                        card_hit("C-698", "繁殖目标接受干草块或近场成熟小麦作为饲料")
+                    return ""
+                unfed_species.add(name)
             peers.append(row)
-        return "附近的成对动物缺少对应饲料" if has_unfed_pair else "附近没观察到成对动物"
+        if origin is not None and breeding_flock_anchor(state, status, species, memo):
+            card_hit("C-698", "繁殖目标接受带饲料可前往的羊群地标")
+            return ""
+        return "附近的成对动物缺少对应饲料" if unfed_species else "附近没观察到成对动物"
     if fish:
         radius = goal.args_dict.get("radius", CatchAquaticMob.params["radius"].default)
         if any(bare(row.get("name")) in _FISH_SPECIES and math.dist(origin, row["pos"]) <= radius for row in rows):
