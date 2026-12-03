@@ -15,7 +15,7 @@ from mcagent.client import ApiError
 from mcagent.loop.policy import CampaignPlanner, PlanDecision, _is_urgent_escape_hazard
 from mcagent.runtime import Replan
 from mcagent.skills.base import _COOLDOWN
-from mcagent.skills.escape import _flee_hostile, _solid_overhead, escape_hazard_step, escape_water_to_shore
+from mcagent.skills.escape import _flee_hostile, escape_hazard_step, escape_water_to_shore
 from mcagent.skills.safety_escape import EmergencyEscape
 from mcagent.skills.testing import CountingExecutor, GridWorld, drive
 from mcagent.skills.voxel_cache import get_block_snapshot, reset_all_voxel_caches
@@ -299,64 +299,6 @@ class TestEscapeWater(unittest.TestCase):
                 with self.assertRaisesRegex(Replan, _NO_COVERED_EXIT):
                     _drive_result(escape_water_to_shore(ex, state, max_steps=2), ex)
                 self.assertEqual(ex.acts, [])
-
-    def test_overhead_uses_footprint_and_prefers_the_lower_neighbor(self) -> None:
-        feet = (-5113, 61, 25607)
-        x, y, z = feet
-        roof = (x + 1, y + 2, z + 1)
-        world = EscapeWorld(blocks={roof: "stone"})
-        centered = [-5112.5, 61.2, 25607.5]
-        at_corner = [-5112.2, 61.2, 25607.8]
-        self.assertIsNone(_solid_overhead(world.get_block, feet, pos=centered))
-        self.assertEqual(_solid_overhead(world.get_block, feet, pos=at_corner), roof)
-        world.blocks[x, y + 4, z] = "stone"
-        self.assertEqual(_solid_overhead(world.get_block, feet, pos=at_corner), roof)
-
-    def test_submerged_under_side_overhang_recenters_before_jump(self) -> None:
-        x, y, z = -5113, 61, 25607
-        blocks = _basin_blocks(x, y, z, depth=2)
-        blocks[x + 1, y + 2, z] = "stone"
-        world = EscapeWorld(pos=(x + 0.8, y + 0.2, z + 0.5), blocks=blocks, in_water=True, submerged=True)
-
-        def swim(req):
-            if req.get("jump"):
-                self.assertFalse(req.get("forward"))
-                self.assertEqual(world.st["pos"], [x + 0.5, y + 0.2, z + 0.5])
-                world.st.update(pos=[x + 0.5, y + 1, z + 0.5], submerged=False)
-            elif req.get("forward"):
-                self.assertAlmostEqual(req["yaw"], math.pi / 2)
-                self.assertLessEqual(req["ms"], 200)
-                world.st["pos"] = [x + 0.5, y + 0.2, z + 0.5]
-
-        world.on_control = swim
-        world.on_move = lambda _: world.st.update(in_water=False, on_ground=True)
-        ex, state = world.session()
-        skill = EmergencyEscape(intent="surface")
-
-        drive(skill, ex, state)
-
-        self.assertEqual(ex.acts[:2], ["control", "control"])
-        self.assertEqual(skill.verify_done(state), "")
-
-    def test_overhang_does_not_jump_after_stalled_recenter_or_resealed_shaft(self) -> None:
-        for recentered in (False, True):
-            with self.subTest(recentered=recentered):
-                blocks = _basin_blocks(depth=2, radius=0)
-                blocks[1, 64, 0] = blocks[1, 65, 0] = "water"
-                world = EscapeWorld(pos=(0.8, 64.2, 0.5), blocks=blocks, in_water=True, submerged=True)
-
-                def swim(req):
-                    self.assertTrue(req.get("forward"))
-                    self.assertFalse(req.get("jump"))
-                    if recentered:
-                        world.st["pos"] = [0.5, 64.2, 0.5]
-                        world.blocks[0, 66, 0] = "stone"
-
-                world.on_control = swim
-                ex, state = world.session()
-                with self.assertRaisesRegex(Replan, _NO_COVERED_EXIT):
-                    _drive_result(escape_water_to_shore(ex, state), ex)
-                self.assertEqual(ex.acts, ["control"])
 
     def test_first_shore_failure_switches_to_connected_lower_shore(self) -> None:
         blocks = _covered_basin()

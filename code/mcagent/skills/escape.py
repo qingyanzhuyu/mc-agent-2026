@@ -37,7 +37,6 @@ if TYPE_CHECKING:
 
 Cell = tuple[int, int, int]
 PLACE_EYE_REACH: float = DIG_EYE_REACH
-_OBSERVED_HALF_WIDTH = 0.35  # 0.3 player half-width + 0.05 status rounding (§3.1).
 _WATER_BLOCKS = frozenset({"water", "flowing_water", "bubble_column"})
 _COVERED_AIR = AIR - {"void_air"}
 _COVERED_CLEAR = _COVERED_AIR | _WATER_BLOCKS
@@ -531,26 +530,16 @@ def _covered_floor(blk: Optional[dict]) -> bool:
     return bool(_covered_block_name(blk)) and not _is_water_cell(blk) and is_safe_solid_floor(blk)
 
 
-def _solid_overhead(
-    read: Callable[[Cell], Optional[dict]], feet: Cell, pos: Optional[Sequence[float]] = None,
-) -> Optional[Cell]:
+def _solid_overhead(read: Callable[[Cell], Optional[dict]], feet: Cell) -> Optional[Cell]:
     x, y, z = feet
-    center = (x, z)
-    columns = [center]
-    if pos is not None:
-        columns.extend(sorted(nav_control._sweep(pos, half_width=_OBSERVED_HALF_WIDTH) - {center}))
-    roof = None
-    for bx, bz in columns:
-        for top in range(y + 1, roof[1] if roof is not None else y + 5):
-            cell = (bx, top, bz)
-            blk = read(cell)
-            if _covered_block_name(blk) in _COVERED_CLEAR:
-                continue
-            # Unknown cells and passable cover do not prove a roof in this column.
-            if _is_solid_wall_block(blk) and is_safe_solid_floor(blk):
-                roof = cell
-            break
-    return roof
+    for top in range(y + 1, y + 5):
+        cell = (x, top, z)
+        blk = read(cell)
+        if _covered_block_name(blk) in _COVERED_CLEAR:
+            continue
+        # Passable cover, hazards, and missing observations do not prove a solid roof.
+        return cell if _is_solid_wall_block(blk) and is_safe_solid_floor(blk) else None
+    return None
 
 
 def _covered_breathing(read: Callable[[Cell], Optional[dict]], feet: Cell) -> bool:
@@ -656,29 +645,6 @@ def _find_covered_water_exit(
     return None
 
 
-def _clear_water_ascent(read: Callable[[Cell], Optional[dict]], feet: Cell) -> bool:
-    x, y, z = feet
-    return _covered_block_name(read(feet)) in _WATER_BLOCKS and all(
-        _covered_block_name(read((x, h, z))) in _COVERED_CLEAR for h in range(y + 1, y + 5)
-    )
-
-
-def _recenter_under_overhang(
-    read: Callable[[Cell], Optional[dict]], pos: Sequence[float], feet: Cell,
-) -> Optional[tuple[float, float]]:
-    x, y, z = feet
-    outer = nav_control._sweep(pos, half_width=_OBSERVED_HALF_WIDTH) - {(x, z)}
-    if (not outer or not _clear_water_ascent(read, feet)
-            or _solid_overhead(read, feet, pos=pos) is None or not _covered_water_floor(read, feet)):
-        return None
-    # Going straight toward the center only shrinks the footprint. Check the
-    # already overlapped body space, without requiring clearance above the head.
-    if any(_covered_block_name(read((bx, h, bz))) not in _COVERED_CLEAR
-           for bx, bz in outer for h in range(y, math.ceil(pos[1] + nav.PLAYER_HEIGHT))):
-        return None
-    return x + 0.5 - pos[0], z + 0.5 - pos[2]
-
-
 def _escape_covered_water(
     ex: "Executor", state: "State", st: dict, cache: Any, dim: str, steps_left: int, stone_attempted: bool,
     *, protected_steps: set[Cell],
@@ -705,38 +671,6 @@ def _escape_covered_water(
         return st, steps_left, stone_attempted
     origin = block_cell(pos)
     excluded: set[tuple[Cell, Cell]] = set()
-    if steps_left and st.get("submerged") and nav_control.available(ex) and (
-        shift := _recenter_under_overhang(fresh, pos, origin)
-    ) is not None:
-        dx, dz = shift
-        steps_left -= 1
-        card_hit("C-466", "悬挑顶板下沿已核验水格回中")
-        ok, code = yield from _control_step(
-            ex, forward=True, yaw=math.atan2(-dx, -dz), ms=min(350, max(200, int(600 * math.hypot(dx, dz)))),
-        )
-        st = _refresh_status(ex, state)
-        observations.clear()
-        if not _water_escape_active(st, dim) or code == "unsupported_api":
-            raise Replan(_NO_COVERED_EXIT)
-        if emerged():
-            return st, steps_left, stone_attempted
-        after = _valid_vec3(st.get("pos"))
-        center = (origin[0], origin[2])
-        if (ok and steps_left and st.get("submerged") and after is not None
-                and nav_control._sweep(after, half_width=_OBSERVED_HALF_WIDTH) == {center}
-                and _clear_water_ascent(fresh, feet := block_cell(after))):
-            steps_left -= 1
-            card_hit("C-466", "回中后净空复核通过，纯跳上浮")
-            _, code = yield from _control_step(ex, jump=True, ms=500)
-            st = _refresh_status(ex, state)
-            observations.clear()
-            if not _water_escape_active(st, dim) or code == "unsupported_api":
-                raise Replan(_NO_COVERED_EXIT)
-            if emerged():
-                return st, steps_left, stone_attempted
-            if (lifted := _valid_vec3(st.get("pos"))) is not None and lifted[1] - after[1] < 0.08:
-                excluded.add((feet, (feet[0], feet[1] + 1, feet[2])))
-
     while steps_left > 0 and str(st.get("dimension") or "overworld") == dim:
         pos = _valid_vec3(st.get("pos"))
         if pos is None:
@@ -748,10 +682,9 @@ def _escape_covered_water(
         vertical = (start[0], start[2]) == (target[0], target[2])
         dx, dz = target[0] + 0.5 - pos[0], target[2] + 0.5 - pos[2]
         length = math.hypot(dx, dz)
-        # Stay within the verified columns. A vertical pulse cannot clear a side overlap.
+        # Stay within the verified columns, including the player's 0.3-block half width.
         axes = (0, 2) if vertical else ((2,) if start[0] != target[0] else (0,))
-        margin = _OBSERVED_HALF_WIDTH if vertical else 0.3
-        if (any(not start[i] + margin <= pos[i] <= start[i] + (1 - margin) for i in axes)
+        if (any(not start[i] + 0.3 <= pos[i] <= start[i] + 0.7 for i in axes)
                 or not _covered_edge(fresh, start, target, headroom=math.floor(pos[1] + 1.8) - start[1])):
             excluded.add((start, target))
             continue
@@ -1022,13 +955,9 @@ def escape_water_to_shore(ex: "Executor", state: "State", *, max_steps: int = 10
 
     def under_solid_roof() -> bool:
         pos = _valid_vec3(st.get("pos"))
-        if not st.get("submerged") or pos is None:
-            return False
-        feet = block_cell(pos)
-        roof = _solid_overhead(lambda cell: _read_block(cache, ex.client, cell, dim), feet, pos=pos)
-        if roof is not None and (roof[0], roof[2]) != (feet[0], feet[2]):
-            card_hit("C-466", "水平碰撞箱重叠的悬挑格命中实心顶板")
-        return roof is not None
+        return bool(st.get("submerged") and pos is not None and _solid_overhead(
+            lambda cell: _read_block(cache, ex.client, cell, dim), block_cell(pos),
+        ))
 
     def place_shore_step(cell: Cell) -> Generator[dict, None, bool]:
         tried_places.add(cell)
@@ -3934,6 +3863,7 @@ def _flee_hostile(
     return False
 
 
+_WALL_HALF_WIDTH = 0.35  # 0.3 player half-width + 0.05 status rounding.
 _WALL_FLOORS = SOLID_SUPPORT | {"bedrock", "obsidian", "netherrack", "blackstone", "basalt"}
 _FALLING_ROOF = {"sand", "red_sand", "gravel", "suspicious_sand", "suspicious_gravel",
                  "anvil", "chipped_anvil", "damaged_anvil", "pointed_dripstone"}
@@ -3949,7 +3879,7 @@ def _wall_stance(st: dict) -> tuple[float, float, float] | None:
 
 def _wall_columns(start: Sequence[float], end: Sequence[float]) -> Iterator[tuple[int, int]]:
     # Only used for a short one-column transition; a bounding rectangle safely overapproximates the sweep.
-    w = _OBSERVED_HALF_WIDTH
+    w = _WALL_HALF_WIDTH
     for x in range(math.floor(min(start[0], end[0]) - w), math.floor(max(start[0], end[0]) + w) + 1):
         for z in range(math.floor(min(start[2], end[2]) - w), math.floor(max(start[2], end[2]) + w) + 1):
             yield x, z
