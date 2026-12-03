@@ -468,27 +468,32 @@ def _approach(ex, state, target: Cell, status, *, dimension: str, protected):
     x, y, z = _cell(status["pos"])
     stances = [(x + dx, y, z + dz) for dx, dz in CARDINALS]
     snapshot = section_mining_blocks(ex, (_above(cell, dy) for cell in stances for dy in (-1, 0, 1)))
-    last_miss = None
+    missed_stance = False
     for stand in stances:
         next_stance = {"pos": _center(stand), "sneaking": bool(status.get("sneaking"))}
         if not (_standing(ex, stand, snapshot=snapshot)
                 and _in_reach(ex, next_stance, target, reach=DIG_EYE_REACH)
                 and _safe_excavation(ex, stand, (target,), protected)):
             continue
-        if last_miss is not None:
+        if missed_stance:
             card_hit("C-771", "钻矿观察站位未到达，改试另一处已核验站位")
         card_hit("C-771", "钻矿观察站位要求精确落格，不接受一格半径内停步")
         try:
             after = yield from move_local(ex, state, next_stance["pos"], rng=0, require_move=True, retries=0)
-        except LocalMoveMiss as exc:
-            last_miss = exc
+        except LocalMoveMiss:
             after = None
         # An unsafe landing or a session change must stop the approach, not switch stances.
         status = _safe_status(ex, state, dimension)
-        if after is not None:
-            if _cell(after["pos"]) == stand and _cell(status["pos"]) == stand:
-                return status
-            last_miss = Replan("移动回执未确认到达钻矿旁的观察站位")
-    if last_miss is not None:
-        raise last_miss
+        actual = _cell(status["pos"])
+        if actual == stand:
+            if after is None or _cell(after["pos"]) != stand:
+                card_hit("C-777", "以最新安全状态确认已进入钻矿观察站位")
+            return status
+        # _safe_status already checked the actual cell's support and clearance.
+        if _in_reach(ex, status, target, reach=4) and _safe_excavation(ex, actual, (target,), protected):
+            card_hit("C-777", "未落入目标格，但实际落点可安全采掘钻矿")
+            return status
+        missed_stance = True
+    if missed_stance:
+        card_hit("C-777", "已试尽钻矿观察站位，交回上层换矿或退避")
     return None

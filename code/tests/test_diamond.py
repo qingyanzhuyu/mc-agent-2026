@@ -287,6 +287,41 @@ class DiamondApproachTests(unittest.TestCase):
         world.st["pos"] = list(pos)
         return {"pos": list(pos)}
 
+    def test_uses_fresh_status_when_first_landing_observation_missed_cell(self):
+        def move(world, *, pos, **kwargs):
+            receipt = self._stop_in_wrong_cell(world)
+
+            def observe_arrival(world, **kwargs):
+                self._land(world, pos=pos)
+                return world.st
+
+            world.queue("status", world.st.copy(), observe_arrival)
+            return receipt
+
+        world, ore = self._two_stances(move)
+        self.assertEqual(self._approach_result(world, ore)["pos"], [1.5, -58, 0.5])
+        world.assert_exhausted()
+
+    def test_uses_off_target_landing_only_if_safe_to_excavate(self):
+        landed = [1.5, -58, 1.05]
+        for flooded in (False, True):
+            with self.subTest(flooded=flooded):
+                def move(world, **kwargs):
+                    if flooded:
+                        beside_ore = (-1, -58, 4)
+                        world.blocks[beside_ore] = "water"
+                        world.invalidate_block_cache(beside_ore)
+                    return self._land(world, pos=landed)
+
+                world, ore = self._two_stances(move)
+                world.blocks[(1, -59, 1)] = "deepslate"
+                result = self._approach_result(world, ore)
+                if flooded:
+                    self.assertIsNone(result)
+                else:
+                    self.assertEqual(result["pos"], landed)
+                world.assert_exhausted()
+
     def test_switches_stance_after_wrong_cell_or_local_path_failure(self):
         for miss in (self._stop_in_wrong_cell, ApiError("stalled", "stalled_early")):
             with self.subTest(miss=miss):
@@ -296,12 +331,11 @@ class DiamondApproachTests(unittest.TestCase):
                 self.assertEqual([args["pos"] for op, args in world.calls if op == "move_to"],
                                  [[1.5, -58, 0.5], [-0.5, -58, 0.5]])
 
-    def test_replans_after_both_observed_stances_fail(self):
+    def test_returns_none_after_both_observed_stances_fail(self):
         world, ore = self._two_stances(ApiError("stalled", "stalled_early"), {"pos": [0.1, -58, 0.5]})
         world.st["pos"][0] = 0.1  # Within 0.65 of the west center, still in the origin cell.
 
-        with self.assertRaisesRegex(Replan, "移动回执未确认到达钻矿旁的观察站位"):
-            self._approach_result(world, ore)
+        self.assertIsNone(self._approach_result(world, ore))
 
         world.assert_exhausted()
 
