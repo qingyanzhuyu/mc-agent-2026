@@ -34,6 +34,19 @@ if TYPE_CHECKING:
 OXYGEN_FULL = 20  # API §3.1, Minecraft 1.21
 _MAX_STATUS_COALESCE_S = 0.08
 _NIGHT_WATER_REENTRY_S = 120.0
+SHELTER_DAWN_TICK = 23500
+
+
+def is_night_shelter_window(st: Mapping[str, Any]) -> bool:
+    """Overworld shelter window; an observed tick distinguishes dusk from daylight."""
+    if not isinstance(st, Mapping):
+        return False
+    dim = str(st.get("dimension") or "overworld").strip().removeprefix("minecraft:") or "overworld"
+    if dim != "overworld":
+        return False
+    tod = st.get("time_of_day")
+    return (12600 <= tod % 24000 <= SHELTER_DAWN_TICK
+            if _move_coordinate(tod) else st.get("is_day") is False)
 
 
 class Replan(Exception):
@@ -230,6 +243,7 @@ class State:
         self.events: deque = deque(maxlen=400)
         self.deaths: deque = deque(maxlen=20)  # 本机 monotonic 秒时间戳，免疫客户端/服务端时钟差
         self.death_epoch = 0  # 单调计数，不随近期死亡队列滚动。
+        self.night_deaths_streak = 0
         self.connection_epoch = 0  # Observed disconnects and backend/character changes, not respawns.
         self._dimension_epoch = 0
         self._world_dimension = ""
@@ -289,6 +303,8 @@ class State:
         mono_ts: Optional[float] = None,
         server_t_ms: Optional[int] = None,
         seq: Optional[int] = None,
+        *,
+        live: bool = True,
     ) -> bool:
         """去重记录一次真实死亡（融合 status.alive 翻转、status.last_death.t 与 events.death）。"""
         if seq is not None and seq in self._seen_death_seqs:
@@ -318,6 +334,8 @@ class State:
 
         self.deaths.append(ts)
         self.death_epoch += 1
+        if live and is_night_shelter_window(self.st):
+            self.night_deaths_streak += 1
         self.bump_action_epoch()
         self._entity_evidence_since = now_mono
         self.sealed_shelter = None
@@ -421,12 +439,23 @@ class State:
             self.bump_action_epoch()
             self._wake_safety()
         if was_booted and (st.get("server"), st.get("username")) != (self.st.get("server"), self.st.get("username")):
+            self.night_deaths_streak = 0
             self.connection_epoch += 1
             self._night_water_escape = None
             self.bump_action_epoch()
             self._entity_evidence_since = time.monotonic()
             self._reset_in_wall()
         self._observe_dimension(st.get("dimension"))
+        if self.night_deaths_streak:
+            previous, tick = self.st.get("time_of_day"), st.get("time_of_day")
+            skipped_daylight = _move_coordinate(previous) and _move_coordinate(tick) and (
+                tick % 24000 < previous % 24000 or tick - previous >= 24000
+            )
+            if skipped_daylight or (
+                (_move_coordinate(tick) or st.get("is_day") is True or self._world_dimension not in ("", "overworld"))
+                and not is_night_shelter_window(st)
+            ):
+                self.night_deaths_streak = 0
         prev_pos, pos = self.st.get("pos"), st.get("pos")
         if (pos != prev_pos and _move_position(pos) and _move_position(prev_pos)
                 and math.dist(pos, prev_pos) > 0.05):
@@ -462,7 +491,7 @@ class State:
                 # 若死亡刚在重启前不久发生（按墙钟 0~300s 内），按相对秒数折算进窗口以衔接崩溃恢复
                 age_s = time.time() - (ld_t_ms / 1000.0)
                 if -5.0 <= age_s <= 300.0:
-                    self._record_death(mono_ts=now_mono - max(0.0, age_s), server_t_ms=ld_t_ms)
+                    self._record_death(mono_ts=now_mono - max(0.0, age_s), server_t_ms=ld_t_ms, live=False)
                 else:
                     self._seen_death_t_ms.add(ld_t_ms)
         if self._night_water_escape is not None:
@@ -867,13 +896,13 @@ class State:
                     elif ev_t_ms is not None and ref_t_ms is not None:
                         age_s = max(0.0, (ref_t_ms - ev_t_ms) / 1000.0)
                         if age_s <= 300.0:
-                            self._record_death(mono_ts=now_mono - age_s, server_t_ms=ev_t_ms, seq=seq)
+                            self._record_death(mono_ts=now_mono - age_s, server_t_ms=ev_t_ms, seq=seq, live=False)
                         else:
                             if seq is not None:
                                 self._seen_death_seqs.add(seq)
                             self._seen_death_t_ms.add(ev_t_ms)
                     else:
-                        self._record_death(mono_ts=now_mono, server_t_ms=ev_t_ms, seq=seq)
+                        self._record_death(mono_ts=now_mono, server_t_ms=ev_t_ms, seq=seq, live=False)
                 elif etype == "spawn":
                     self.bump_action_epoch()
                     self.last_hurt_at = 0.0
