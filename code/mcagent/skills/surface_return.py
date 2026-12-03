@@ -144,6 +144,13 @@ def return_pending(state) -> bool:
     return bool(_position(state.st) is not None and (mine := _mine(state)) and mine.pending)
 
 
+def confirmed_surface(state) -> Cell | None:
+    """The verified exit in this world and life, unless a new underground signal superseded it."""
+    if (mine := _mine(state)) is not None and not (mine.pending or mine.hint):
+        return mine.surface
+    return None
+
+
 def has_usable_pick(state) -> bool:
     return bool(steps.pick_stock(state))
 
@@ -176,6 +183,7 @@ def _sky_obstruction(ex, cell):
 def _confirm(state, mine, cell):
     # Retain only the confirmed exit stance, not the previous ascent's exclusions.
     _MINES[state] = _Mine(mine.scope, surface=cell, temporary=mine.temporary)
+    mine_return.rebase_mine_trails_at_exit(state, cell)
     mine_return._PICK_WAITS.pop(state, None)
     card_hit("C-105", "实测干燥落脚及露天，解除地下门控")
 
