@@ -16,7 +16,9 @@ from .base import Skill, failure, rec
 from .items import bare, total_placeable
 from .registry import register
 from .sightline import Cell, block_cell, feet_pos
-from .terrain_scan import WATERLOGGABLE_OR_SNOW_PROPS, has_terrain_view, section_names, terrain_block
+from .terrain_scan import (
+    READ_ONLY_TERRAIN_MAX_AGE_S, WATERLOGGABLE_OR_SNOW_PROPS, has_terrain_view, section_names, terrain_block,
+)
 from .voxel_cache import get_cached_blocks
 from .world_memo import memo_for
 from .workstations import can_reclaim_station
@@ -219,6 +221,7 @@ def _sky_obstruction(ex, cell, *, force=True):
     lo = low = y + 2
     client = ex.client
     use_sections = has_terrain_view(client)
+    token_wait_until = client.terrain_view.now() + 0.25 if use_sections else None
     reason = "返表天空列读取区块段"
     while lo < 320:
         span = 16 - lo % 16 if use_sections else 24
@@ -226,11 +229,21 @@ def _sky_obstruction(ex, cell, *, force=True):
         cells = [(x, h, z) for h in range(lo, hi)]
         refresh = force and lo < low + 24
         if use_sections:
-            names = section_names(client, cells, reason=reason, dimension="overworld", force=refresh)
+            names = section_names(client, cells, reason=reason, dimension=ex.state.st.get("dimension"),
+                                  force=refresh, token_wait_until=token_wait_until)
             if names:
                 card_hit("C-594", "返表天空列使用区块段验证净空与顶板")
-            blocks = (terrain_block(client, p, reason=reason, names=names, force=refresh,
-                                    need_props=WATERLOGGABLE_OR_SNOW_PROPS) for p in cells)
+            cached = None
+            if lo >= max(128, low + 24) and len(names) < len(cells) and client.supports("get_section") is not False:
+                # Unknown high cells are not air. Reuse only recent point evidence; don't fan out.
+                card_hit("C-632", "远离近顶的高空段未观测完整，仅回退近期逐格缓存")
+                cached = client.get_blocks_batch((p for p in cells if p not in names), cache_only=True,
+                                                 max_age_s=READ_ONLY_TERRAIN_MAX_AGE_S)
+            blocks = (
+                terrain_block(client, p, reason=reason, names=names, force=refresh,
+                              need_props=WATERLOGGABLE_OR_SNOW_PROPS)
+                if cached is None or p in names else cached.get(p) or {} for p in cells
+            )
         else:
             snapshots = get_cached_blocks(ex, cells, force=refresh)
             blocks = (snapshots.get(p) or {} for p in cells)

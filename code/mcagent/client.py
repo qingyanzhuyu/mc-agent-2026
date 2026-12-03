@@ -975,8 +975,12 @@ class Client:
         support_since: float | None = None,
         use_sections: bool = True,
         max_age_s: float | None = None,
+        cache_only: bool = False,
     ) -> dict[tuple[int, int, int], dict]:
-        """并发只读批量查块；单格错误返回空条目，会话等批次错误原样上抛。"""
+        """并发只读批量查块；单格错误返回空条目，会话等批次错误原样上抛。
+
+        cache_only 只返回仍有效的逐格缓存，不请求区块段或逐格接口。
+        """
         keys: list[tuple[int, int, int]] = []
         seen: set[tuple[int, int, int]] = set()
         for pos in positions:
@@ -1004,7 +1008,7 @@ class Client:
         else:
             missing = keys
 
-        if not missing:
+        if cache_only or not missing:
             return out
 
         is_bg = self._is_background_thread()

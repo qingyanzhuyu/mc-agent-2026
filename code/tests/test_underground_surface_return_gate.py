@@ -280,6 +280,77 @@ class TerrainTreadTest(unittest.TestCase):
             self.assertEqual(surface_return._sky_obstruction(self.ex, (0, 72, 0)), leaf)
         self.assertEqual(self.gateway.reads, {leaf: 2})
 
+    def test_open_sky_finishes_with_two_section_tokens_and_no_point_reads(self):
+        state = self.ex.state
+        self.gateway.position = [5.5, 64, 5.5]
+        self.gateway.blocks[(5, 63, 5)] = "stone"
+        state.set_status(self.client.status())
+        surface_return.remember_underground(state)
+
+        view = self.client.terrain_view
+        clock = view.now
+        # Previous landing and lower-column evidence is still fresh, but its
+        # request tokens have already returned.
+        view.prefetch([(5, y, 5) for y in (63, 64, 96, 112)])
+        clock.advance(1.125)
+        view.prefetch([(16 * i, 64, 16) for i in range(-6, 7)])
+        clock.advance(0.875)
+
+        with patch.object(surface_return.time, "sleep", side_effect=clock.advance) as sleep:
+            records = drive(ReturnToSurface(), self.ex, state)
+
+        self.assertEqual(records[-1]["op"], "surface_confirmed")
+        self.assertEqual(surface_return.confirmed_surface(state), (5, 64, 5))
+        waited = sum(c.args[0] for c in sleep.call_args_list)
+        self.assertGreater(waited, 0)
+        self.assertLessEqual(waited, 0.25)
+        self.assertEqual({cy: n for (cx, cy, cz), n in self.gateway.sections.items() if cx == cz == 0},
+                         {cy: 2 if cy == 4 else 1 for cy in range(3, 20)})
+        self.assertFalse(self.gateway.reads)
+
+    def test_unloaded_high_section_does_not_wait_even_when_it_uses_the_last_token(self):
+        view = self.client.terrain_view
+        clock = view.now
+        view.prefetch([(16 * i, 64, 16) for i in range(-6, 6)])
+        clock.advance(0.875)
+        self.gateway.section_errors[(0, 14, 0)] = ApiError("not_loaded", "chunk not loaded")
+
+        with patch.object(surface_return.time, "sleep", side_effect=clock.advance) as sleep:
+            with self.assertRaisesRegex(Replan, "天空列观测未完成"):
+                surface_return._sky_obstruction(self.ex, (5, 190, 5))
+
+        sleep.assert_not_called()
+        self.assertEqual(self.gateway.sections[(0, 14, 0)], 1)
+        self.assertFalse(self.gateway.reads)
+
+    def test_unloaded_high_section_accepts_recent_but_not_old_point_evidence(self):
+        roof = (5, 224, 5)
+        self.gateway.blocks[roof] = "stone"
+        self.gateway.section_errors[(0, 14, 0)] = ApiError("not_loaded", "chunk not loaded")
+        clock = self.client.terrain_view.now
+        with patch.object(surface_return.time, "monotonic", clock):
+            self.client.get_block(roof, use_sections=False)
+            self.assertEqual(surface_return._sky_obstruction(self.ex, (5, 190, 5)), roof)
+
+            clock.advance(1.0)
+            with self.assertRaisesRegex(Replan, "天空列观测未完成"):
+                surface_return._sky_obstruction(self.ex, (5, 190, 5))
+
+        self.assertEqual(self.gateway.reads, {roof: 1})
+
+    def test_high_sky_probe_does_not_wait_past_its_budget_or_guess_open_sky(self):
+        view = self.client.terrain_view
+        clock = view.now
+        view.prefetch([(16 * i, 64, 16) for i in range(-6, 7)])
+        clock.advance(0.5)
+
+        with patch.object(surface_return.time, "sleep", side_effect=clock.advance) as sleep:
+            with self.assertRaisesRegex(Replan, "天空列观测未完成"):
+                surface_return._sky_obstruction(self.ex, (5, 190, 5))
+
+        sleep.assert_not_called()
+        self.assertFalse(self.gateway.reads)
+
 
 class SurfaceReturnTest(unittest.TestCase):
     def setUp(self):
