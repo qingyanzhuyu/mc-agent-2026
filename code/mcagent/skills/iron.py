@@ -2657,44 +2657,52 @@ class SmeltIron(Skill):
                 dx, dz = target[0] - x, target[2] - z
                 if step == _IRON_DRIFT_STEPS or not (dx or dz):
                     break
-                if abs(dx) >= abs(dz):
-                    x += 1 if dx > 0 else -1
-                else:
-                    z += 1 if dz > 0 else -1
-                if (x, z) == (target[0], target[2]):
-                    break  # Never cut the target as rock cover or stand on it.
-                ox, oy, oz = origin
-                known_air.update((ox, oy + dy, oz) for dy in (0, 1))
-                down = (x, y - 1, z)
-                if (y > target[1] and down not in protected and safe_mine_column(ex, down)
-                        and not column_touches_natural_cave(ex, down, known_air=known_air, prev_cell=origin)):
-                    landing = down
-                    advance = mine_step(ex, state, landing, before_dig=keep_pick, before_action=before_action,
-                                        collect_ores=(), plug_caves=False, known_air=known_air)
-                else:
-                    landing = (x, y, z)
-                    advance = horizontal_step(
-                        ex, state, landing, before_dig=keep_pick, before_action=before_action,
-                        protected=protected, avoid_caves=False, plug_caves=False, known_air=known_air,
-                    )
-                try:
-                    with closing(advance):
-                        for record in advance:
-                            yield record
-                            _check_ore_context(ex, state, epoch, scope)
-                            _check_ore_receipt(record.get("result") or {})
-                except (MineStepUnsafe, MineStepRouteCooling):
+                x_axis = (1 if dx > 0 else -1 if dx < 0 else 0, 0)
+                z_axis = (0, 1 if dz > 0 else -1 if dz < 0 else 0)
+                axes = (x_axis, z_axis) if abs(dx) >= abs(dz) else (z_axis, x_axis)
+                known_air.update(((x, y, z), (x, y + 1, z)))
+                for index, (sx, sz) in enumerate(axes):
+                    nx, nz = x + sx, z + sz
+                    if not (sx or sz) or (nx, nz) == (target[0], target[2]):
+                        continue  # Never cut the target as rock cover or stand on it.
+                    down = (nx, y - 1, nz)
+                    if (y > target[1] and down not in protected and safe_mine_column(ex, down)
+                            and not column_touches_natural_cave(ex, down, known_air=known_air, prev_cell=origin)):
+                        landing = down
+                        advance = mine_step(ex, state, landing, before_dig=keep_pick, before_action=before_action,
+                                            collect_ores=(), plug_caves=False, known_air=known_air)
+                    else:
+                        landing = (nx, y, nz)
+                        advance = horizontal_step(
+                            ex, state, landing, before_dig=keep_pick, before_action=before_action,
+                            protected=protected, avoid_caves=False, plug_caves=False, known_air=known_air,
+                        )
+                    try:
+                        with closing(advance):
+                            for record in advance:
+                                yield record
+                                _check_ore_context(ex, state, epoch, scope)
+                                _check_ore_receipt(record.get("result") or {})
+                    except Replan as err:
+                        if (not isinstance(err, (MineStepUnsafe, MineStepRouteCooling))
+                                and failure(err)[0] != "protected_region"):
+                            raise
+                        status = state.refresh_status(ex.client, max_age_s=0)
+                        if not safe_stance(status, origin):
+                            raise _UnsafeOreBatch("近铁横切中断后未确认原站位")
+                        continue
                     status = state.refresh_status(ex.client, max_age_s=0)
-                    if not safe_stance(status, origin):
-                        raise _UnsafeOreBatch("近铁横切中断后未确认原站位")
-                    return None
-                status = state.refresh_status(ex.client, max_age_s=0)
-                if not safe_stance(status, landing):
-                    raise _UnsafeOreBatch("近铁横切未确认干燥实底落脚")
-                if self._long_trip:
-                    self._trip_landing(origin, landing)
-                origin = landing
-                waypoints.append(status["pos"])
+                    if not safe_stance(status, landing):
+                        raise _UnsafeOreBatch("近铁横切未确认干燥实底落脚")
+                    if index:
+                        card_hit("C-809", "近铁横切主轴受阻，确认次轴干燥落脚")
+                    if self._long_trip:
+                        self._trip_landing(origin, landing)
+                    origin = landing
+                    waypoints.append(status["pos"])
+                    break
+                else:
+                    break
         finally:
             if len(waypoints) > 1:
                 record_mine_trail(state, waypoints, scope=scope, extend=True, dry_descent=True, allow_level=True)
@@ -3389,6 +3397,7 @@ class SmeltIron(Skill):
             self._begin_trip(ex, state, (yield from self._prepare_trip_entry(ex, state)))
             st0 = state.st
         restoring_pick = self._trip_restoring_pick if long_trip else pick_target is not None
+        prospect_deadline = self._trip_deadline if long_trip else prospect_started + TRIP_MINING_SECONDS
 
         def pick_target_reached():
             return (self._trip_total(state) >= self._trip_target if long_trip
@@ -3586,6 +3595,7 @@ class SmeltIron(Skill):
                     and 3.0 < math.dist(start, me) <= 64.0):
                 approach_entry = me
 
+        reopened_shaft = False
         if approach_entry is not None:
             try:
                 approached_shaft = yield from navigate_to_shaft(
@@ -3596,34 +3606,52 @@ class SmeltIron(Skill):
                 _check_ore_context(ex, state, prospect_epoch, trail_scope)
                 if after.get("ready") is False or after.get("alive") is False:
                     raise
-                _cool_iron_route(state, approach_entry, dim)
-                cool_shaft_entry(state, approach_entry, dimension=dim)
-                card_hit("C-339", "井口路线失败，冷却入口格簇并要求换区块")
-                raise _iron_route_blocked(start, approach_entry, "矿井入口不可达，需换区块") from None
-            st0 = _settle_prospect_landing(ex, state, _halt_residual_motion(ex, state))
-            _check_ore_context(ex, state, prospect_epoch, trail_scope)
-            st0, new_shaft = yield from ensure_dry(st0)
-            if new_shaft:
-                existing_shaft = None
+                entry_cell = block_cell(approach_entry)
+                here = block_cell(after["pos"]) if after.get("pos") else None
+                cool_shaft_entry(state, entry_cell, dimension=dim)
+                if (dim != "overworld" or here is None or here == entry_cell or here[1] <= SHALLOW_IRON_Y
+                        or time.monotonic() >= prospect_deadline or not iron_reentry_stance_safe(after)
+                        or state.in_safe_mode or state.is_in_sealed_shelter() or _iron_work_block(state, after)
+                        or (here[0], here[2]) in excluded_starts
+                        or is_in_known_mine(state, after["pos"], recorded_only=True)
+                        or not has_open_mine_ceiling(ex, here) or not _dry_prospect_start(ex, here, force=True)):
+                    _cool_iron_route(state, entry_cell, dim)
+                    card_hit("C-339", "井口路线失败，冷却入口格簇并要求换区块")
+                    raise _iron_route_blocked(start, entry_cell, "矿井入口不可达，需换区块") from None
+                _check_ore_context(ex, state, prospect_epoch, trail_scope)
+                st0 = after
+                bypassed_entry = avoid_entry = entry_cell
+                existing_shaft = primary_route = None
+                seed_shaft = track_primary = False
+                reopened_shaft = True
+            else:
+                st0 = _settle_prospect_landing(ex, state, _halt_residual_motion(ex, state))
+                _check_ore_context(ex, state, prospect_epoch, trail_scope)
+                st0, new_shaft = yield from ensure_dry(st0)
+                if new_shaft:
+                    existing_shaft = None
+                seed_shaft = new_shaft and can_seed_shaft(after_shore=True)
+                here = block_cell(st0.get("pos") or state.pos)
+                track_primary = seed_shaft or (
+                    not new_shaft and approached_shaft is not None
+                    and (here in shaft_waypoints(state, approached_shaft, target_y=SHALLOW_IRON_Y)
+                         or here == block_cell(approached_shaft["lowest_pos"]))
+                )
+                if approached_shaft is not None and not new_shaft:
+                    existing_shaft = approached_shaft
+                    primary_entry = block_cell(approached_shaft["entry"])
+                    saved_route = saved_shaft_route(approached_shaft)
+                    if here[1] < primary_entry[1] and here == block_cell(approached_shaft["lowest_pos"]):
+                        resumed_shaft = primary_entry, here
             cur0 = st0.get("pos") or state.pos
-            start = tuple(map(math.floor, cur0))
-            seed_shaft = new_shaft and can_seed_shaft(after_shore=True)
-            track_primary = seed_shaft or (
-                not new_shaft and approached_shaft is not None
-                and (start in shaft_waypoints(state, approached_shaft, target_y=SHALLOW_IRON_Y)
-                     or start == block_cell(approached_shaft["lowest_pos"]))
-            )
-            if approached_shaft is not None and not new_shaft:
-                existing_shaft = approached_shaft
-                primary_entry = block_cell(approached_shaft["entry"])
-                saved_route = saved_shaft_route(approached_shaft)
-                if start[1] < primary_entry[1] and start == block_cell(approached_shaft["lowest_pos"]):
-                    resumed_shaft = primary_entry, start
+            start = here
             if _batch_footing(st0) and start[1] < start_y:
                 _IRON_EARLY_STALLS.pop(state, None)
             start_y = start[1]
             start_chunk = (start[0] // 16, start[2] // 16)
             _check_blocked_chunk(start_chunk)
+            if reopened_shaft:
+                card_hit("C-809", "旧井口不可达，仅暂避入口并从实落干地重开探铁阶梯")
         if long_trip and start not in self._trip_walked:
             self._anchor_trip(ex, state, start)
 
@@ -3676,7 +3704,7 @@ class SmeltIron(Skill):
             return has_open_mine_ceiling(ex, pos) or (high_shaft and not is_underground_in_mine(ex, state))
 
         surface_checked = start if not resume_route and _batch_footing(st0) else None
-        surface_entry = surface_checked is not None and at_surface(cur0)
+        surface_entry = reopened_shaft or (surface_checked is not None and at_surface(cur0))
         primary_has_route = bool(saved_route)
         lowest_y = start_y
         deepest_trail = None
@@ -4282,7 +4310,6 @@ class SmeltIron(Skill):
             zero_rounds = 0
             round_start = cur_end
             track_shaft = track_primary and cur_end == block_cell(waypoints[-1])
-            deadline = self._trip_deadline if long_trip else prospect_started + TRIP_MINING_SECONDS
             branch_stop = None
 
             def observe_branch():
@@ -4291,7 +4318,7 @@ class SmeltIron(Skill):
                 if (st.get("alive") is False or st.get("ready") is False or not _batch_footing(st)
                         or block_cell(state.pos)[1] != cur_end[1]):
                     raise _TripRetreat("支道未确认在原矿层干燥落脚，停止续挖")
-                if time.monotonic() >= deadline:
+                if time.monotonic() >= prospect_deadline:
                     raise _TripRetreat("达到采掘时间边界，停止鱼骨续挖")
                 if not long_trip and (reason := _iron_work_block(state, st)):
                     raise _TripRetreat(reason)

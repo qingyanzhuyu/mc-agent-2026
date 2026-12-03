@@ -7,12 +7,14 @@ from unittest.mock import patch
 
 from mcagent.client import ApiError
 from mcagent.runtime import EnvBlocked, Replan
-from mcagent.skills.iron import SmeltIron, _exhausted_shafts_for, _flooded_chunks_for, _session_excluded_for
+from mcagent.skills.iron import (
+    SmeltIron, _exhausted_shafts_for, _flooded_chunks_for, _iron_route_cooling, _session_excluded_for,
+)
 from mcagent.skills.iron_trip import MIN_EXIT_USES
 from mcagent.skills.mine_return import (
     MINE_TRAILS, record_mine_trail, recorded_mine_waypoints, resume_iron_mine_trail, return_to_surface_from_mine,
 )
-from mcagent.skills.mine_shaft import shaft_entry_cooling
+from mcagent.skills.mine_shaft import navigate_to_shaft, shaft_entry_cooling
 from mcagent.skills.nav import _HOP_BLACKLIST, _hop_cluster
 from mcagent.skills.ore_ledger import can_walk_dry_ore_route, walk_dry_ore_route
 from mcagent.skills.sightline import DIG_EYE_REACH, block_cell
@@ -188,6 +190,28 @@ class IronMineResumeTests(unittest.TestCase):
                 self.assertIn((start_x + 1, 51, 0), cuts)
                 self.assertEqual(cuts[-1], world.ore)
                 self.assertFalse(any(step["op"] == "ore_route_skip" for step in steps))
+                self.assertEqual(state.count("raw_iron"), 1)
+
+    def test_walled_ore_switches_axis_without_cutting_the_blocked_column(self):
+        for barrier, cell in (("bedrock", (-8, 51, 0)), ("lava", (-8, 50, -1))):
+            with self.subTest(barrier=barrier):
+                world = WalledOreWorld(start_x=-9, ore_dy=0)
+                del world.blocks[world.ore]
+                world.ore = (0, 50, 2)
+                world.blocks.update({(x, y, side): name for (x, y, z), name in world.blocks.items()
+                                     if z == 1 for side in (2, 3)})
+                world.blocks[world.ore] = "iron_ore"
+                del world.blocks[(1, 50, 2)]
+                world.blocks[cell] = barrier
+                ex, state = world.session()
+
+                steps = drive(SmeltIron(count=1)._collect(ex, state), ex)
+
+                cuts = [tuple(step["pos"]) for step in steps if step["op"] == "dig"]
+                self.assertEqual(cuts[0], (-9, 51, 1))
+                self.assertEqual(cuts[-1], world.ore)
+                self.assertEqual(world.blocks[cell], barrier)
+                self.assertEqual(world.blocks[(-8, 50, 0)], "stone")
                 self.assertEqual(state.count("raw_iron"), 1)
 
     def test_walled_ore_from_resumed_high_mine_reuses_the_old_tail(self):
@@ -716,6 +740,88 @@ class IronMineResumeTests(unittest.TestCase):
         steps = drive(resume(), ex)
         self.assertEqual(steps, [])
         self.assertFalse(any(op == "move_to" for op, _ in world.calls))
+
+    def test_failed_old_shaft_approach_reopens_at_actual_dry_landing(self):
+        entry, landing, ore = (5, 64, 0), (3, 63, 0), (3, 63, 2)
+        world = ProspectingWorld(blocks={(3, 62, 0): "stone", ore: "iron_ore"},
+                                 items={"stone_pickaxe": 2}, exposed_after={ore: landing})
+        ex, state = world.session()
+        memo = memo_for(state)
+        old_shaft = memo.set_mine_shaft(entry, lowest_pos=(6, 63, 0))
+        move = world.move_to
+
+        def stop_short(*args, pos, **kwargs):
+            if block_cell(pos) == entry:
+                world.st["pos"] = [2.5, 64.0, 0.5]
+                raise ApiError("path_not_found", "old entrance inaccessible after partial movement")
+            return move(*args, pos=pos, **kwargs)
+
+        with patch.object(world, "move_to", side_effect=stop_short):
+            steps = drive(SmeltIron(count=1)._prospect(
+                ex, state, _session_excluded_for(world, state), in_reach_only=False,
+            ), ex)
+
+        self.assertEqual([block_cell(s["pos"]) for s in steps if s["op"] == "move_to"], [entry, landing])
+        self.assertEqual(block_cell(state.pos), landing)
+        self.assertEqual([tuple(s["pos"]) for s in steps if s["op"] == "dig"], [landing, ore])
+        self.assertEqual(state.count("raw_iron"), 1)
+        self.assertTrue(shaft_entry_cooling(state, entry, dimension="overworld"))
+        self.assertFalse(_iron_route_cooling(state, entry, "overworld"))
+        self.assertNotIn((0, 0), _exhausted_shafts_for(world, "overworld"))
+        self.assertEqual(memo.get_mine_shaft(), old_shaft)
+
+    def test_failed_old_shaft_approach_does_not_reopen_without_dry_surface_or_budget(self):
+        entry = (5, 64, 0)
+        for hazard in ("water", "roof", "expired"):
+            with self.subTest(hazard=hazard):
+                world = ProspectingWorld(blocks={(1, 62, 0): "stone"}, items={"stone_pickaxe": 2})
+                ex, state = world.session()
+                memo_for(state).set_mine_shaft(entry, lowest_pos=(6, 63, 0))
+
+                def block_entrance(*args, **kwargs):
+                    if hazard == "water":
+                        world.st["in_water"] = True
+                    elif hazard == "roof":
+                        world.blocks[(0, 66, 0)] = "stone"
+                    raise ApiError("path_not_found", "old entrance inaccessible")
+
+                with (patch.object(world, "move_to", side_effect=block_entrance),
+                      patch("mcagent.skills.iron.TRIP_MINING_SECONDS", 0 if hazard == "expired" else 400),
+                      self.assertRaises(EnvBlocked) as blocked):
+                    drive(SmeltIron(count=1)._prospect(
+                        ex, state, _session_excluded_for(world, state), in_reach_only=False,
+                    ), ex)
+
+                self.assertEqual(blocked.exception.wake_on, "chunk_moved")
+                self.assertTrue(shaft_entry_cooling(state, entry, dimension="overworld"))
+                self.assertFalse(any(op == "dig" for op, _ in world.calls))
+
+    def test_distant_surface_approach_aligns_before_following_saved_stairs(self):
+        entry, landing = (0, 64, 0), (1, 63, 0)
+        for distance, roof in ((4, False), (3, False), (4, True)):
+            with self.subTest(distance=distance, roof=roof):
+                world = ProspectingWorld(blocks={(-distance, 63, 0): "stone", (1, 62, 0): "stone"})
+                del world.blocks[landing]
+                world.st["pos"] = [-distance + 0.5, 64.0, 0.5]
+                if roof:
+                    world.blocks[(-distance, 66, 0)] = "stone"
+                ex, state = world.session()
+                memo_for(state).set_mine_shaft(entry, lowest_pos=landing, route=[entry, landing])
+                move = world.move_to
+                requests = []
+
+                def approach(*args, pos, rng, **kwargs):
+                    requests.append((block_cell(pos), rng))
+                    if block_cell(pos) == entry and rng == 1:
+                        pos = [-0.5, 64.0, 0.5]
+                    return move(*args, pos=pos, rng=rng, **kwargs)
+
+                with patch.object(world, "move_to", side_effect=approach):
+                    drive(navigate_to_shaft(ex, state, target_y=63), ex)
+
+                close_in = [(entry, 1)] if distance > 3 and not roof else []
+                self.assertEqual(requests, [*close_in, (entry, 0), (landing, 0)])
+                self.assertEqual(block_cell(state.pos), landing)
 
     def test_failed_approach_without_displacement_uses_normal_shaft_entry(self):
         alternate = (0, 96, 9)

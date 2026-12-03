@@ -21,7 +21,8 @@ from .field import settle_local_status
 from .iron_trip import _trip_hostile_position
 from .items import AIR, NAV_FAIL_CODES, STONE_OR_BETTER_PICKS, bare, pick_placeable
 from .mine_return import (
-    _dry_reentry_cells, _stair_edge, iron_reentry_stance_safe, record_mine_trail, recorded_mine_waypoints,
+    _dry_reentry_cells, _stair_edge, has_open_mine_ceiling, iron_reentry_stance_safe, record_mine_trail,
+    recorded_mine_waypoints,
 )
 from .mining import (
     CARDINALS, CONSERVATION_BLOCKS, SOLID_SUPPORT, WATER_BLOCKS, BeforeMiningDig, MineStepUnsafe, MiningToolUnavailable,
@@ -360,8 +361,22 @@ def navigate_to_shaft(
         if cur != route[0] and shaft_entry_cooling(state, entry, dimension=dimension):
             card_hit("C-463", "共享下井路线在冷却期内跳过已知不可达井口")
             raise NavRouteBlocked(f"矿井入口暂不可达: {entry}", waypoint=entry)
+        x, _, z = route[0]
+        rng = 0 if limit > 1 else 2
+        if (limit > 1 and dimension == "overworld" and _grounded_dry(st)
+                and math.hypot(st["pos"][0] - x - 0.5, st["pos"][2] - z - 0.5) > 3.0
+                and has_open_mine_ceiling(ex, cur)):
+            rng = 1
+            card_hit("C-809", "远处露天井口先用 range=1 接近")
         try:
-            st = yield from move_segmented(ex, state, route[0], rng=0 if limit > 1 else 2)
+            st = yield from move_segmented(ex, state, route[0], rng=rng)
+            if rng == 1:
+                st = settled(st)
+                if not _grounded_dry(st):
+                    raise NavRouteBlocked(f"矿井入口附近未确认干燥落脚: {entry}", waypoint=entry)
+                # A loose approach may stop in the next column; do not descend from there.
+                if block_cell(st["pos"]) != route[0]:
+                    st = yield from move_segmented(ex, state, route[0], rng=0, max_hops=1, shore_on_wet=False)
         except NavRouteBlocked:
             if _same_descent_context(ex, state, scope, epoch):
                 cool_shaft_entry(state, entry, dimension=dimension)
