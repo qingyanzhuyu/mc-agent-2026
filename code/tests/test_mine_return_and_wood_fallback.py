@@ -17,6 +17,7 @@ from mcagent.skills.sightline import can_reach_block, eye_to_block_dist
 from mcagent.skills.surface_return import observe_surface_return, remember_underground
 from mcagent.skills.t2_overworld import HarvestHoneyAndWax
 from mcagent.skills.testing import GridWorld, drive
+from mcagent.skills.voxel_cache import voxel_cache_for
 from mcagent.skills.world_memo import memo_for
 from tests.test_loop_soak import WoodPickupWorld
 from tests.test_starter_sightline import SightlineSkillWorld
@@ -531,6 +532,78 @@ class WoodShoreTests(unittest.TestCase):
             steps = drive(GatherWood(count=1), ex, state)
         self.assertEqual([(step["op"], step["pos"]) for step in steps],
                          [("move_to", [7, 64, 0]), ("dig", [7, 64, 0])])
+        self.assertEqual(state.count("birch_log"), 1)
+
+    def test_near_steep_birch_still_blocks_navigation(self):
+        # The base is 19 blocks up and 14.7 blocks horizontally from the feet.
+        base = (14, 83, 0)
+        world = SightlineSkillWorld(pos=(-0.2, 64, 0.5), blocks={
+            base: "birch_log", (14, 84, 0): "birch_log",
+            (14, 82, 0): "dirt", (13, 82, 0): "dirt",
+        })
+        ex, state = world.session()
+        with self.assertRaisesRegex(EnvBlocked, "高出站位超过十格"):
+            drive(GatherWood(count=1), ex, state)
+        self.assertEqual(ex.acts, [])
+        self.assertTrue(voxel_cache_for(state).is_unreachable("gather_wood", base))
+
+    def test_far_gentle_hillside_reaches_the_trunk_base(self):
+        base = (40, 78, 0)
+        for nearby_cliff in (False, True):
+            with self.subTest(nearby_cliff=nearby_cliff):
+                blocks = {(x, 64 + x * 13 // 40, 0): "dirt" for x in range(41)}
+                blocks.update({base: "oak_log", (40, 79, 0): "oak_log"})
+                if nearby_cliff:
+                    blocks[(14, 84, 4)] = "birch_log"
+                world = SightlineSkillWorld(pos=(0.5, 65, 0.5), blocks=blocks)
+                ex, state = world.session()
+                steps = drive(GatherWood(count=1), ex, state)
+                moves = [s["pos"] for s in steps if s["op"] == "move_to"]
+                self.assertGreater(len(moves), 1)
+                self.assertGreaterEqual(moves[-1][1], 76)
+                self.assertEqual((steps[-1]["op"], steps[-1]["pos"]), ("dig", list(base)))
+                self.assertEqual(state.count("oak_log"), 1)
+
+    def test_expanded_scan_prefers_low_trunk_over_gentle_hillside(self):
+        high = (24, 78, 0)
+        for low_y in (65, 75):
+            with self.subTest(low_y=low_y):
+                low = (-40, low_y, 0)
+                blocks = {(-x, 64 + x * (low_y - 65) // 40, 0): "dirt" for x in range(41)}
+                blocks.update({low: "oak_log", high: "birch_log", (24, 77, 0): "dirt", (23, 77, 0): "dirt"})
+                world = SightlineSkillWorld(pos=(0.5, 65, 0.5), blocks=blocks)
+                ex, state = world.session()
+                steps = drive(GatherWood(count=1), ex, state)
+                self.assertTrue(all(s["pos"][0] < 0 for s in steps if s["op"] == "move_to"))
+                self.assertEqual((steps[-1]["op"], steps[-1]["pos"]), ("dig", list(low)))
+                self.assertEqual(state.count("oak_log"), 1)
+
+    def test_memo_high_trunk_uses_resolved_base_for_rise_limit(self):
+        base, top = (40, 78, 0), (40, 91, 0)
+        blocks = {(x, 64 + x * 13 // 40, 0): "dirt" for x in range(41)}
+        blocks.update({(40, y, 0): "oak_log" for y in range(base[1], top[1] + 1)})
+        world = SightlineSkillWorld(pos=(0.5, 65, 0.5), blocks=blocks)
+        ex, state = world.session()
+        memo_for(state).mark_reachable(top, category="wood", block="oak_log")
+        with patch.object(world, "find_blocks", return_value={"blocks": []}):
+            steps = drive(GatherWood(count=1), ex, state)
+        self.assertEqual((steps[-1]["op"], steps[-1]["pos"]), ("dig", list(base)))
+        self.assertEqual(state.count("oak_log"), 1)
+
+    def test_far_steep_log_is_not_cached_as_unreachable(self):
+        base = (16, 76, 0)
+        blocks = {(x, 69 + (x - 1) * 6 // 15, 0): "dirt" for x in range(1, 17)}
+        blocks.update({base: "birch_log", (0, 64, 0): "dirt"})
+        world = SightlineSkillWorld(pos=(0.5, 65, 0.5), blocks=blocks)
+        ex, state = world.session()
+        with self.assertRaisesRegex(EnvBlocked, "高出站位超过十格"):
+            drive(GatherWood(count=1), ex, state)
+        self.assertEqual(ex.acts, [])
+        self.assertFalse(voxel_cache_for(state).is_unreachable("gather_wood", base))
+
+        world.st["pos"] = [1.5, 70, 0.5]  # Still within the voxel cache's 6-block clearing radius.
+        steps = drive(GatherWood(count=1), ex, state)
+        self.assertEqual((steps[-1]["op"], steps[-1]["pos"]), ("dig", list(base)))
         self.assertEqual(state.count("birch_log"), 1)
 
     def test_two_stationary_timeouts_only_require_relocation_at_the_shore(self):

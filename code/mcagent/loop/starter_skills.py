@@ -101,6 +101,10 @@ _WOOD_WATER_BLOCKS = WATER_BLOCKS | {"kelp", "kelp_plant", "seagrass", "tall_sea
 _WOOD_EXPAND_ABOVE = 8
 _WOOD_LOW_TRUNK_DY = 6
 _WOOD_MAX_BASE_RISE = 10
+_WOOD_GENTLE_SLOPE_MAX = 0.65
+_WOOD_GENTLE_MAX_RISE = 24
+_WOOD_GENTLE_MIN_HORIZ = 12.0
+_WOOD_HIGH_BASE_LOCAL_COOLDOWN_HORIZ = 16.0
 _STARTER_MOVE_FAILURES = _WOOD_STALL_CODES.union(NAV_FAIL_CODES)
 _STONE_STAND_CACHE = "mine_stone:stand"
 _MUD_PEEL = ("mud", "muddy_mangrove_roots", "clay", "rooted_dirt")
@@ -3510,7 +3514,7 @@ class GatherWood(Skill):
                 if canopy_stalls:
                     expanded = [b for b in expanded if not canopy_cooling(b["pos"])]
                 low_trunks = [b for b in expanded if abs(b["pos"][1] - cur[1]) <= _WOOD_LOW_TRUNK_DY] if expand_high else []
-                cands = low_trunks or (expanded if memo_fallback else cands)
+                cands = low_trunks or expanded or cands
             if memo_fallback:
                 cooled_wood = vc is not None and any(
                     vc.is_unreachable(self.name, pt, dimension=dim, stance_cell=cur_cell) for pt in live_keys
@@ -3544,11 +3548,14 @@ class GatherWood(Skill):
             if preferred_species is None:
                 preferred_species = bare(cands[0].get("name", "")) or None
 
+            max_low_y = cur[1] + _WOOD_MAX_BASE_RISE
+
             def wood_order(b):
                 pos = b["pos"]
                 dist = eye_to_block_dist(st, pos)
                 x, _, z = block_center(pos)
                 return (
+                    float(pos[1]) > max_low_y,  # 仍选到高位时，本轮没有低位候选。
                     abs(block_cell(pos)[1] - cur_cell[1]) > 2,
                     b["from_memo"],
                     b["memo_status"] not in ("live", "reachable", "untested"),
@@ -3563,22 +3570,35 @@ class GatherWood(Skill):
 
             chosen = min(cands, key=wood_order)
             target, from_memo = chosen["pos"], bool(chosen["from_memo"])
-            t_key = (int(target[0]), int(target[1]), int(target[2]))
-            if t_key[1] > cur[1] + _WOOD_MAX_BASE_RISE:
+            raw_key = t_key = (int(target[0]), int(target[1]), int(target[2]))
+            dy = t_key[1] - cur[1]
+            if dy > _WOOD_MAX_BASE_RISE:
+                # 活扫候选已经下探过；台账里的原木仍要按实际树干基部评估。
                 if from_memo:
                     base, _ = _resolve_log_base(ex, vc, t_key, cur, dim)
-                    if (base[1] <= cur[1] + _WOOD_MAX_BASE_RISE and base not in bad_positions
-                            and not _is_under_feet(cur, base) and not _is_protected(base)
-                            and not memo.is_blocked(base, dimension=dim, category="wood")
-                            and not (vc and vc.is_unreachable(self.name, base, dimension=dim, stance_cell=cur_cell))):
+                    if base != t_key:
+                        if (base in bad_positions or _is_under_feet(cur, base) or _is_protected(base)
+                                or memo.is_blocked(base, dimension=dim, category="wood")
+                                or (vc and vc.is_unreachable(self.name, base, dimension=dim, stance_cell=cur_cell))):
+                            bad_positions.add(t_key)
+                            stale_memo_skips += 1
+                            continue
                         target, t_key = list(base), base
-                if t_key[1] > cur[1] + _WOOD_MAX_BASE_RISE:
-                    card_hit("C-367", "树干基部仍过高，当前站位不寻路到树梢")
-                    bad_positions.add(t_key)
-                    vc and vc.mark_unreachable(self.name, t_key, dimension=dim, stance_cell=cur_cell)
-                    last_nav_err = Replan("没有可砍的裸露原木：已验证的树干基部高出站位超过十格")
-                    stale_memo_skips += 1
-                    continue
+                        dy = t_key[1] - cur[1]
+                if dy > _WOOD_MAX_BASE_RISE:
+                    horiz = math.hypot(t_key[0] + 0.5 - cur[0], t_key[2] + 0.5 - cur[2])
+                    if (horiz < _WOOD_GENTLE_MIN_HORIZ or dy > _WOOD_GENTLE_MAX_RISE
+                            or dy / max(horiz, 1.0) > _WOOD_GENTLE_SLOPE_MAX):
+                        card_hit("C-367", "树干基部仍过高，当前站位不寻路到树梢")
+                        bad_positions.update((raw_key, t_key))
+                        if vc is not None:
+                            if horiz < _WOOD_HIGH_BASE_LOCAL_COOLDOWN_HORIZ:
+                                vc.mark_unreachable(self.name, t_key, dimension=dim, stance_cell=cur_cell)
+                            else:
+                                card_hit("C-490", "远距树干坡度或高差超限，仅在本轮跳过")
+                        last_nav_err = Replan("没有可砍的裸露原木：已验证的树干基部高出站位超过十格")
+                        stale_memo_skips += 1
+                        continue
 
             dist = eye_to_block_dist(st, target)
             check_log = from_memo and dist <= 36.0
@@ -3653,6 +3673,8 @@ class GatherWood(Skill):
                             continue
                         if approach is not None:
                             card_hit("C-381", "高位原木改为接近已确认的干燥树干基部")
+                            if dy > _WOOD_MAX_BASE_RISE:
+                                card_hit("C-490", "无低位原木，沿缓坡接近已确认落脚点的高处树干")
                         reobserve_target = True
                         result = yield from move_or_fallback(
                             ex, state, approach if approach is not None else target,
