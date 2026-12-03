@@ -631,9 +631,11 @@ class TestMainLoopSafetyIntentAck(unittest.TestCase):
 
                     def disconnect(self):
                         self.calls.append(("disconnect", {}))
+                        self.st["ready"] = False
 
                     def ensure_connected(self, *, min_interval_s):
                         clock.sleep(min_interval_s)
+                        self.st["ready"] = True
                         self.st.pop("nearest_hostile", None)
                         if self.calls.count(("disconnect", {})) == 1:
                             self.st["pos"] = landing
@@ -643,7 +645,7 @@ class TestMainLoopSafetyIntentAck(unittest.TestCase):
                 ex, state = client.session()
                 memo_for(state).set_spawn(landing)
                 planner = CampaignPlanner(strategy="rule", registry=_make_registry(), clock=clock)
-                loop = MainLoop(client, state, ex, planner, clock=clock, log=lambda *_: None,
+                loop = MainLoop(client, state, ex, planner, clock=clock, sleep=clock.sleep, log=lambda *_: None,
                                 config=LoopConfig(enable_monitor=False, enable_mob_relog=True))
 
                 def attempt(threat):

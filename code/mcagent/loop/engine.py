@@ -436,6 +436,30 @@ class MainLoop:
         self._relog_clear_hostiles(trigger, chunk)
         return True
 
+    def _confirm_relog_disconnect(self) -> bool:
+        """Acknowledge only a lost-ready status, not the asynchronous /disconnect reply."""
+        deadline = self._clock() + 3.0
+        saw_ready = False
+        while (remaining := deadline - self._clock()) > 0:
+            try:
+                st = self.client.status(timeout=min(0.5, remaining))
+            except ApiError as e:
+                if e.code == "not_connected":
+                    return True
+                if e.kind == FATAL:
+                    raise
+            else:
+                ready = st.get("ready")
+                if ready is False:
+                    return True
+                if ready is True and not saw_ready:
+                    card_hit("C-557", "断开应答后旧会话仍显示就绪，等待断线落地")
+                    saw_ready = True
+            pause = min(0.2, deadline - self._clock())
+            if pause > 0:
+                self._sleep(pause)
+        return False
+
     def _relog_clear_hostiles(self, trigger: HostileRelog, chunk: tuple[str, int, int]) -> None:
         self._end_dispatch_idle("reconnect")
         self._failure_tier_scope = None
@@ -450,9 +474,18 @@ class MainLoop:
         error_code = ""
         try:
             before = self._pos_tuple(self.state.st)
-            # API v1.3.21 §§2,7: the client enforces 31s from the acknowledged disconnect.
             self.client.disconnect()
             clear_shelter_mining_safety_pause(self.state)
+            if not self._confirm_relog_disconnect():
+                error_code = "timeout"
+                # Let normal recovery timestamp the first observed not_connected, not the ack.
+                self.client._last_disconnect_mono = None
+                self.log("[loop] relog_mob_clear: 3s 内未确认断线，退避 1s 后交回常规会话恢复")
+                card_hit("C-557", "断线确认超时，退避并跳过本次清怪重连")
+                self._sleep(1.0)
+                return
+            # API v1.3.21 §§2,7: enforce 31s from the observed disconnect, not its ack.
+            self.client._last_disconnect_mono = self._clock()
             self.client.ensure_connected(min_interval_s=31.0)
             ready = self.client.wait_ready(timeout=60)
             ready_at = self._clock()

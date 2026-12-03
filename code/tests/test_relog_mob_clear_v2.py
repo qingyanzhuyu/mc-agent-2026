@@ -8,6 +8,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+from mcagent.client import ApiError, Client
 from mcagent.loop.auditor import SoakObserver
 from mcagent.loop.engine import LoopConfig, MainLoop
 from mcagent.loop.policy import CampaignPlanner
@@ -37,6 +38,11 @@ class RelogWorld(GridWorld):
         super().__init__(pos=ORIGIN, items={"oak_log": 1})
         self.st.update(dimension="overworld", is_day=True)
         self.now = 100.0
+        self.disconnect_delay_s = 0.0
+        self.disconnect_status_not_ready = False
+        self._disconnect_at = None
+        self._last_disconnect_mono = None
+        self.log = lambda *_: None
         self.stop_released = True
         self.mobs = []
         self.after_relog = []
@@ -65,15 +71,35 @@ class RelogWorld(GridWorld):
     def stop(self):
         return {**super().stop(), "released": self.stop_released}
 
+    def sleep(self, seconds):
+        self.now += seconds
+
+    def status(self, timeout=10):
+        if self._disconnect_at is not None and self.now >= self._disconnect_at:
+            if self.disconnect_status_not_ready:
+                return {"ready": False}
+            raise ApiError("not_connected", "disconnect completed")
+        return super().status(timeout=timeout)
+
     def disconnect(self):
         self.calls.append(("disconnect", {}))
+        self._last_disconnect_mono = self.now
+        self._disconnect_at = self.now + self.disconnect_delay_s
 
     def ensure_connected(self, *, min_interval_s):
         self.calls.append(("ensure_connected", {"min_interval_s": min_interval_s}))
-        self.now += min_interval_s
+        with patch("mcagent.client.time") as clock:
+            clock.monotonic.side_effect = lambda: self.now
+            clock.sleep.side_effect = self.sleep
+            return Client.ensure_connected(self, min_interval_s=min_interval_s)
+
+    def connect(self, timeout=20):
+        self.calls.append(("connect", {}))
+        self._disconnect_at = None
         self.set_mobs(self.after_relog)
         if self.moves_on_ready is not None:
             self.st["pos"] = self.moves_on_ready
+        return {"ok": True}
 
     def wait_ready(self, timeout=120):
         self.calls.append(("wait_ready", {}))
@@ -310,7 +336,7 @@ class RelogLoopTests(unittest.TestCase):
         self.observer = SoakObserver(self.logs.name)
         self.loop = MainLoop(self.world, self.state, self.ex, self.planner, observer=self.observer,
                              config=LoopConfig(enable_monitor=False, max_steps=3, enable_roadside_scan=False),
-                             clock=lambda: self.world.now, log=lambda *_: None)
+                             sleep=self.world.sleep, clock=lambda: self.world.now, log=lambda *_: None)
         self.enterContext(patch.dict(_COOLDOWN, clear=True))
 
     def dispatch_escape(self):
@@ -391,7 +417,7 @@ class RelogLoopTests(unittest.TestCase):
         self.assertTrue(self.loop._maybe_relog_clear_hostiles())
         self.assertEqual(self.world.calls, [
             ("get_entities", {"radius": 14}), ("stop", {}), ("disconnect", {}),
-            ("ensure_connected", {"min_interval_s": 31.0}), ("wait_ready", {}),
+            ("ensure_connected", {"min_interval_s": 31.0}), ("connect", {}), ("wait_ready", {}),
             ("get_entities", {"radius": 14}),
         ])
         self.assertEqual(self.event_rows("relog_mob_clear")[0]["remaining_hostiles"], 0)
@@ -402,6 +428,33 @@ class RelogLoopTests(unittest.TestCase):
         self.assertEqual(len(self.world.calls), before)
         self.world.now = 135.0
         self.assertTrue(self.loop._maybe_relog_clear_hostiles())
+
+    def test_relog_waits_out_stale_ready_reads_then_reconnects(self):
+        self.world.disconnect_delay_s = 0.3  # First two polls (0, 0.2s) see the old session.
+        self.threat()
+        self.assertTrue(self.loop._maybe_relog_clear_hostiles())
+        clear, = self.event_rows("relog_mob_clear")
+        self.assertEqual(clear["remaining_hostiles"], 0)
+        self.assertAlmostEqual(self.world.now, 131.4)  # 31s from observed disconnect.
+
+    def test_relog_accepts_an_explicit_not_ready_status(self):
+        self.world.disconnect_delay_s = 0.1
+        self.world.disconnect_status_not_ready = True
+        self.threat()
+        self.assertTrue(self.loop._maybe_relog_clear_hostiles())
+        clear, = self.event_rows("relog_mob_clear")
+        self.assertEqual(clear["remaining_hostiles"], 0)
+        self.assertAlmostEqual(self.world.now, 131.2)
+
+    def test_unconfirmed_disconnect_backs_off_without_reusing_old_session(self):
+        self.world.disconnect_delay_s = 3.5
+        self.threat()
+        self.assertTrue(self.loop._maybe_relog_clear_hostiles())
+        clear, = self.event_rows("relog_mob_clear")
+        self.assertEqual(clear["error_code"], "timeout")
+        self.assertIsNone(clear["remaining_hostiles"])
+        self.assertEqual(self.world.now, 104.0)
+        self.assertFalse({"ensure_connected", "connect", "wait_ready"} & {name for name, _ in self.world.calls})
 
     def test_teleport_to_spawn_backs_off_globally_for_600_seconds_after_ready(self):
         spawn = [17920, 102, 25600]
