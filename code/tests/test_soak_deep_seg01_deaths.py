@@ -42,9 +42,11 @@ class _NightStarterWorld(GridWorld):
         super().__init__(**kwargs)
         self.st.update({"dimension": "overworld", "is_day": False, "time_of_day": 18000})
         self.scans = []
+        self.water_scans = []
 
     def find_blocks(self, *, types, radius, limit):
-        self.scans.append((radius, limit))
+        scans = self.water_scans if types == ["water"] else self.scans
+        scans.append((radius, limit))
         # Deliberately report all matching blocks to exercise the client's own bounds.
         return {"blocks": [{"name": name, "pos": list(pos)} for pos, name in self.blocks.items() if name in types]}
 
@@ -410,6 +412,7 @@ class TestSoakDeepSeg01Deaths(unittest.TestCase):
         steps = drive(skill, ex, state)
 
         self.assertEqual(w.scans, [(8, 8)])
+        self.assertEqual(w.water_scans, [(8, 500)])
         self.assertEqual(ex.acts, ["dig", "dig"])
         self.assertEqual({tuple(step["pos"]) for step in steps}, near)
         self.assertEqual(set(w.blocks), excluded)

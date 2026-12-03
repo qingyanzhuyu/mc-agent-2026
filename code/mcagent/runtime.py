@@ -33,6 +33,7 @@ if TYPE_CHECKING:
 
 OXYGEN_FULL = 20  # API §3.1, Minecraft 1.21
 _MAX_STATUS_COALESCE_S = 0.08
+_NIGHT_WATER_REENTRY_S = 120.0
 
 
 class Replan(Exception):
@@ -216,6 +217,7 @@ class State:
         self._coalescible_status: tuple[Client, int, float] | None = None
         self.safety_intent: Optional[dict] = None
         self.active_escape_intent: Optional[str] = None
+        self._night_water_escape: tuple[tuple[str, int, int], float | None] | None = None
         self.risk_context = {"near_water": False, "near_void": False, "void_guard": False}
         self.support: dict = {}
         self._support_site: tuple | None = None
@@ -419,6 +421,7 @@ class State:
             self._wake_safety()
         if was_booted and (st.get("server"), st.get("username")) != (self.st.get("server"), self.st.get("username")):
             self.connection_epoch += 1
+            self._night_water_escape = None
             self.bump_action_epoch()
             self._entity_evidence_since = time.monotonic()
             self._reset_in_wall()
@@ -461,6 +464,16 @@ class State:
                     self._record_death(mono_ts=now_mono - max(0.0, age_s), server_t_ms=ld_t_ms)
                 else:
                     self._seen_death_t_ms.add(ld_t_ms)
+        if self._night_water_escape is not None:
+            scope, landed_at = self._night_water_escape
+            if scope != self.world_scope():
+                self._night_water_escape = None
+            elif (landed_at is None and alive_now and st.get("ready") is True and st.get("on_ground") is True
+                  and not any(st.get(flag) for flag in (
+                      "in_water", "submerged", "in_lava", "in_vehicle", "dimension_changing",
+                  ))):
+                self._night_water_escape = (scope, now_mono)
+                card_hit("C-435", "夜间落水后确认干地落稳，开始 120 秒禁止主动重入")
         if (
             (site := self._support_site) is not None and self._in_wall is None
             and st.get("ready") and st.get("on_ground") is True
@@ -472,6 +485,18 @@ class State:
                 self._dry_footings[-1] = (cell, now_mono)
             else:
                 self._dry_footings.append((cell, now_mono))
+
+    @_locked
+    def note_night_water_escape(self) -> None:
+        st = self.st
+        if st.get("alive", True) and not st.get("dimension_changing") and (st.get("in_water") or st.get("submerged")):
+            self._night_water_escape = (self.world_scope(), None)
+
+    @_locked
+    def night_water_reentry_locked(self) -> bool:
+        escape = self._night_water_escape
+        return bool(escape is not None and escape[0] == self.world_scope() and escape[1] is not None
+                    and time.monotonic() - escape[1] < _NIGHT_WATER_REENTRY_S)
 
     @_locked
     def set_inventory(self, inv: dict) -> None:
@@ -861,6 +886,7 @@ class State:
                     self.safety_intent = None
                 elif etype in ("kicked", "disconnected"):
                     self.connection_epoch += 1
+                    self._night_water_escape = None
                     self.bump_action_epoch()
                     self._entity_evidence_since = now_mono
                     self._reset_in_wall()

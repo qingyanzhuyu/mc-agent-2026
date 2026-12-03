@@ -1,0 +1,356 @@
+"""Offline contracts for C-435 wood radar, coastal crossings, and dry rollback."""
+import math
+import unittest
+from unittest.mock import patch
+
+from mcagent.client import ApiError, Client, Config
+from mcagent.loop.policy import RulePlanner, _extract_escape_intent
+from mcagent.loop.starter_skills import GatherWood, ScoutIsland, reset_world_memo
+from mcagent.loop.wood_migration import (
+    Waterline, can_swim, scout_coast, water_entry_locked, wood_water_route_cooling, wooded_radar,
+)
+from mcagent.runtime import EnvBlocked, Replan, State
+from mcagent.skills import escape, nav_control
+from mcagent.skills.base import _COOLDOWN
+from mcagent.skills.scripted_world import ScriptedWorld
+from mcagent.skills.survey import SurveyIsland
+from mcagent.skills.testing import CountingExecutor, drive
+from mcagent.skills.voxel_cache import voxel_cache_for
+from mcagent.skills.world_memo import memo_for
+from tests.test_terrain_view import _Clock, _Gateway
+
+
+_ORIGIN = (1.5, 64.0, 0.5)
+_BANK = (8.5, 64.0, 0.5)
+_DIM = "overworld"
+
+
+def _arrive(pos, *, wet=False, submerged=False, grounded=True, **status):
+    def reply(world, **_):
+        world.st.update(pos=list(pos), in_water=wet, submerged=submerged, on_ground=grounded, **status)
+        return {"pos": list(pos)}
+    return reply
+
+
+class _Coast(ScriptedWorld):
+    def __init__(self, *, shore=8, rise=0, log=None):
+        blocks = {(x, y, z): "stone" for x in range(-2, 2) for y in (62, 63) for z in range(-1, 2)}
+        blocks.update({(x, y, z): "water" for x in range(2, 40) for y in (61, 62) for z in range(-2, 3)})
+        if shore is not None:
+            blocks.update({(x, y, z): "grass_block" for x in range(shore, shore + 5)
+                           for y in range(62, 64 + rise) for z in range(-2, 3)})
+        if log is not None:
+            blocks[log] = "oak_log"
+        super().__init__(pos=_ORIGIN, blocks=blocks, items={"stone_axe": 1})
+        self.st.update(dimension=_DIM, oxygen=20, is_day=True, in_water=False, submerged=False)
+        self.wood_scan_radii = []
+        self.edge_reads = 0
+
+    def status(self, timeout=10):
+        if self.edge_reads:
+            self.edge_reads -= 1
+            if not self.edge_reads:
+                _arrive((2.375, 61.1, 0.5), wet=True, submerged=True, grounded=False)(self)
+        return super().status(timeout)
+
+    def find_blocks(self, types=None, radius=16, limit=64, **_):
+        if types and "oak_log" in types:
+            self.wood_scan_radii.append(radius)
+        rows = sorted((math.dist(cell, self.st["pos"]), cell, name) for cell, name in self.blocks.items()
+                      if types is None or name in types)
+        return {"blocks": [{"name": name, "pos": list(cell)} for dist, cell, name in rows if dist <= radius][:limit]}
+
+    def dig(self, *args, **kwargs):
+        if self.st["in_water"] or self.st["submerged"] or not self.st["on_ground"]:
+            raise AssertionError("wood must be cut from verified dry ground")
+        return super().dig(*args, **kwargs)
+
+    def queue_landing(self):
+        self.queue("control",
+                   _arrive((2.375, 62.7, 0.5), wet=True, grounded=False),
+                   _arrive((4.625, 62.7, 0.5), wet=True, grounded=False),
+                   _arrive((6.875, 62.7, 0.5), wet=True, grounded=False),
+                   _arrive(_BANK))
+
+
+class WoodMigrationTests(unittest.TestCase):
+    def setUp(self):
+        reset_world_memo()
+        self.addCleanup(reset_world_memo)
+        self.enterContext(patch.dict(_COOLDOWN, clear=True))
+
+    def _run(self, ex, fn, *args, **kwargs):
+        result = None
+
+        def crossing():
+            nonlocal result
+            result = yield from fn(ex, ex.state, *args, **kwargs)
+
+        steps = drive(crossing(), ex)
+        return result, steps
+
+    def _control_crossing(self, ex, target=_BANK):
+        return self._run(ex, nav_control.control_coastal_swim, target, 62, segments=1,
+                         permitted=lambda st, **phase: can_swim(ex.state, st, **phase))
+
+    def _scout_coast(self, ex, banks):
+        state = ex.state
+        return self._run(ex, scout_coast, Waterline(ex, state, _DIM), state.pos, banks, lambda _: False)
+
+    def _assert_rollback(self, world):
+        ex, state = world.session()
+        landed, steps = self._control_crossing(ex)
+        self.assertFalse(landed, "a dry return is not a successful crossing")
+        self.assertEqual(state.pos, list(_ORIGIN))
+        self.assertTrue(nav_control.on_dry_ground(ex, state.st))
+        self.assertEqual([step["reason"] for step in steps], ["coastal_swim", "coastal_return", "coastal_return"])
+        self.assertLess(math.sin(steps[0]["yaw"]), -0.9)
+        self.assertTrue(steps[1]["jump"])
+        self.assertFalse(steps[1]["forward"], "submerged rollback must lift before pressing forward")
+        self.assertTrue(steps[2]["forward"])
+        self.assertGreater(math.sin(steps[2]["yaw"]), 0.9)
+        world.assert_exhausted()
+        return steps
+
+    def test_permission_lost_at_dry_edge_reobserves_water_then_rolls_back(self):
+        world = _Coast()
+
+        def leave_bank(world, **_):
+            world.edge_reads = 2  # First status is airborne and falsely dry; next is submerged.
+            return _arrive((2.375, 63.8, 0.5), grounded=False, oxygen=10)(world)
+
+        world.queue("control", leave_bank, _arrive((2.375, 62.7, 0.5), wet=True, grounded=False), _arrive(_ORIGIN))
+        steps = self._assert_rollback(world)
+        self.assertNotIn("error_code", steps[0])
+
+    def test_entry_timeout_rolls_back_from_observed_submersion_without_replay(self):
+        world = _Coast()
+
+        def leave_bank(world, **_):
+            _arrive((2.375, 61.1, 0.5), wet=True, submerged=True, grounded=False)(world)
+            raise ApiError("timeout", "control timed out after leaving the bank")
+
+        world.queue("control", leave_bank, _arrive((2.375, 62.7, 0.5), wet=True, grounded=False), _arrive(_ORIGIN))
+        steps = self._assert_rollback(world)
+        self.assertEqual(steps[0]["error_code"], "timeout")
+        self.assertIn(("stop", {}), world.calls)
+
+    def test_new_gap_after_launch_is_reobserved_and_rolls_back(self):
+        world = _Coast()
+
+        def open_gap(world, **_):
+            for z in range(-2, 3):
+                world.blocks.pop((6, 62, z))
+            return _arrive((4.0, 62.7, 0.5), wet=True, grounded=False)(world)
+
+        world.queue("control", open_gap, _arrive(_ORIGIN))
+        ex, state = world.session()
+
+        landed, steps = self._control_crossing(ex)
+
+        self.assertFalse(landed)
+        self.assertEqual([step["reason"] for step in steps], ["coastal_swim", "coastal_return"])
+        self.assertGreater(math.sin(steps[-1]["yaw"]), 0.9)
+        self.assertTrue(nav_control.on_dry_ground(ex, state.st))
+        world.assert_exhausted()
+
+    def test_section_scan_does_not_treat_an_unknown_cell_over_void_as_water(self):
+        gateway = _Gateway()
+        gateway.position = list(_ORIGIN)
+        gateway.motion.update(on_ground=True, in_water=False, submerged=False, is_day=True, oxygen=20)
+        gateway.blocks.update({(x, y, 0): "stone" for x in (1, 8) for y in (62, 63)})
+        gateway.blocks.update({(x, 62, 0): "water" for x in (2, 4, 5, 6, 7)})
+        gateway.section_names[3, 62, 0] = "unknown"
+        client = Client(Config("http://example.invalid", "", "", max_rps=100000, block_cache_ttl_s=15), log=lambda _: None)
+        self.addCleanup(client.session.close)
+        client._call = gateway
+        client.terrain_view = type(client.terrain_view)(client, clock=_Clock())
+        state = State()
+        state.set_status(client.status())
+        ex = CountingExecutor(client, state)
+
+        self.assertEqual(self._control_crossing(ex), (False, []))
+        self.assertTrue(gateway.sections)
+        self.assertFalse(ex.acts)
+        self.assertIn((3, 62, 0), gateway.reads)
+
+    def test_scout_rejects_observed_high_and_far_banks_without_launching(self):
+        for shore, rise in ((8, 2), (30, 0)):
+            with self.subTest(shore=shore, rise=rise):
+                world = _Coast(shore=shore, rise=rise)
+                ex, state = world.session()
+                landed, steps = self._scout_coast(ex, ((shore + 0.5, 64.0 + rise, 0.5),))
+                self.assertFalse(landed)
+                self.assertEqual(steps, [])
+                self.assertFalse(ex.acts)
+                self.assertEqual(state.pos, list(_ORIGIN))
+
+    def test_coastal_control_does_not_launch_toward_a_two_block_shelf_over_water(self):
+        world = _Coast()
+        for x in range(8, 13):
+            world.blocks[x, 62, 0] = "water"  # The lip at y=63 has no solid base at the waterline.
+        ex, _ = world.session()
+
+        self.assertEqual(self._control_crossing(ex), (False, []))
+        self.assertFalse(ex.acts)
+
+    def test_scout_never_treats_a_forest_bearing_as_an_offshore_landing(self):
+        world = _Coast(shore=None)
+        world.blocks = {cell: name for cell, name in world.blocks.items()
+                        if name == "water" or (cell[0], cell[2]) == (1, 0)}
+        ex, state = world.session()
+        memo_for(state).record_landmark("forest", (96, 64, 0), meta={"radar": True})
+
+        with self.assertRaises(Replan):
+            drive(ScoutIsland(radius=24), ex, state)
+
+        self.assertFalse(set(ex.acts) & {"move_to", "control"})
+        self.assertEqual(state.pos, list(_ORIGIN))
+
+    def test_scout_uses_one_segment_to_reach_an_observed_low_bank_toward_wood(self):
+        world = _Coast()
+        world.queue_landing()
+        ex, state = world.session()
+        memo_for(state).record_landmark("forest", (96, 64, 0), meta={"radar": True})
+        with patch.object(nav_control, "control_coastal_swim", wraps=nav_control.control_coastal_swim) as swim:
+            steps = drive(ScoutIsland(radius=24), ex, state)
+        self.assertEqual(swim.call_count, 1)
+        self.assertEqual(swim.call_args.kwargs["segments"], 1)
+        self.assertTrue(any(step and step.get("reason") == "coastal_swim" for step in steps))
+        self.assertNotIn("move_to", ex.acts)
+        self.assertEqual(state.pos, list(_BANK))
+        self.assertTrue(nav_control.on_dry_ground(ex, state.st))
+        world.assert_exhausted()
+
+    def test_gather_crosses_to_a_low_bank_before_cutting(self):
+        world = _Coast(log=(10, 64, 0))
+        world.queue_landing()
+        ex, state = world.session()
+
+        steps = drive(GatherWood(count=1), ex, state)
+
+        self.assertEqual(state.count("oak_log"), 1)
+        self.assertTrue(any(step and step.get("reason") == "coastal_swim" for step in steps))
+        self.assertTrue(nav_control.on_dry_ground(ex, state.st))
+        self.assertNotIn("move_to", ex.acts)
+        world.assert_exhausted()
+
+    def test_night_escape_locks_reentry_only_after_dry_landing_for_120_seconds(self):
+        now = 100.0
+        with patch("mcagent.runtime.time.monotonic", side_effect=lambda: now):
+            world = _Coast()
+            _arrive((2.375, 62.7, 0.5), wet=True, grounded=False, is_day=False)(world)
+            ex, state = world.session()
+            self.assertEqual(_extract_escape_intent(state), ("surface", "in_water_night"))
+            self.assertTrue(water_entry_locked(state))
+            self.assertFalse(state.night_water_reentry_locked())
+
+            now = 110.0
+            _arrive((1.7, 63.8, 0.5), grounded=False, is_day=True)(world)
+            state.set_status(world.status())
+            self.assertFalse(state.night_water_reentry_locked())
+
+            now = 130.0
+            _arrive(_ORIGIN)(world)
+            state.set_status(world.status())
+            now = 249.999
+            self.assertTrue(water_entry_locked(state))
+            self.assertFalse(self._scout_coast(ex, (_BANK,))[0])
+            self.assertFalse(ex.acts)
+
+            now = 250.0
+            self.assertFalse(water_entry_locked(state))
+            world.queue_landing()
+            self.assertTrue(self._scout_coast(ex, (_BANK,))[0])
+            world.assert_exhausted()
+
+    def test_night_gather_blocks_crossing_and_cools_only_the_launch_stance(self):
+        target = (10, 64, 0)
+        world = _Coast(log=target)
+        world.st["is_day"] = False
+        ex, state = world.session()
+        wood = GatherWood(count=1)
+
+        with self.assertRaises(EnvBlocked) as blocked:
+            drive(wood, ex, state)
+
+        error = blocked.exception
+        self.assertEqual(error.missing_predicate, "wood_across_water")
+        self.assertFalse(set(ex.acts) & {"move_to", "control", "dig"})
+        cache = voxel_cache_for(state)
+        self.assertTrue(wood_water_route_cooling(cache, _DIM, (1.8, 64.0, 0.5), target))
+        self.assertTrue(wood_water_route_cooling(cache, _DIM, _ORIGIN, (11, 68, 0)))
+        self.assertFalse(wood_water_route_cooling(cache, _DIM, (0.5, 64.0, 0.5), target))
+        self.assertFalse(wood_water_route_cooling(cache, "the_nether", _ORIGIN, target))
+        self.assertFalse(wood_water_route_cooling(cache, _DIM, _ORIGIN, (16, 64, 0)))
+
+        planner = RulePlanner(ledger=())
+        planner.record_environment_block(wood, error, state)
+        state.set_status({**state.st, "pos": [1.8, 64.0, 0.5]})
+        planner.refresh_environment_blocks(state)
+        self.assertIs(planner.environment_block(wood.attempted_scope), error)
+        state.set_status({**state.st, "pos": [0.5, 64.0, 0.5]})
+        planner.refresh_environment_blocks(state)
+        self.assertIsNone(planner.environment_block(wood.attempted_scope))
+
+    def test_wet_night_approach_hands_off_to_shore_escape_on_both_move_receipts(self):
+        target, wet_site, dry_site = (7, 64, 0), (3.5, 62.7, 1.5), (3.5, 64.0, 0.5)
+        for error_code in (None, "path_not_found"):
+            with self.subTest(error_code=error_code):
+                world = _Coast(shore=7, log=target)
+                world.st["is_day"] = False
+                world.blocks.update({(x, y, 0): "stone" for x in range(2, 7) for y in (62, 63)})
+                ex, state = world.session()
+                starts = []
+
+                def approach(world, **_):
+                    receipt = _arrive(wet_site, wet=True, grounded=False)(world)
+                    if error_code:
+                        raise ApiError(error_code, "approach entered water")
+                    return receipt
+
+                def rescue(ex, state):
+                    starts.append(state.snapshot())
+                    yield {"op": "control", "result": ex.control(jump=True, ms=350)}
+                    return True
+
+                world.queue("move_to", approach)
+                world.queue("control", _arrive(dry_site))
+                with patch.object(escape, "escape_water_to_shore", rescue):
+                    with self.assertRaises(EnvBlocked) as blocked:
+                        drive(GatherWood(count=1, night_start=True), ex, state)
+
+                self.assertEqual(blocked.exception.missing_predicate, "wood_across_water")
+                self.assertEqual(ex.acts, ["move_to", "control"])
+                self.assertEqual(len(starts), 1)
+                self.assertIs(starts[0]["in_water"], True)
+                self.assertEqual(starts[0]["pos"], list(wet_site))
+                self.assertEqual(state.pos, list(dry_site))
+                self.assertTrue(nav_control.on_dry_ground(ex, state.st))
+                self.assertTrue(state.night_water_reentry_locked())
+                cache = voxel_cache_for(state)
+                self.assertTrue(wood_water_route_cooling(cache, _DIM, _ORIGIN, target))
+                self.assertFalse(wood_water_route_cooling(cache, _DIM, dry_site, target))
+                world.assert_exhausted()
+
+    def test_empty_64_scan_records_128_wood_radar_and_prioritizes_scout(self):
+        distant_log = (-96, 82, 0)
+        world = _Coast()
+        world.blocks = {(0, 79, 0): "terracotta", distant_log: "oak_log"}
+        world.st.update(pos=[0.5, 80.0, 0.5], biome="badlands")
+        ex, state = world.session()
+        memo = memo_for(state)
+        memo.record_landmark("village", (35, 80, 0), meta={"radar": True})
+        with self.assertRaises(EnvBlocked) as blocked:
+            drive(GatherWood(count=1), ex, state)
+
+        self.assertEqual(blocked.exception.missing_predicate, "exposed_log")
+        self.assertEqual(world.wood_scan_radii[-2:], [64, 128])
+        self.assertFalse(set(ex.acts) & {"move_to", "control", "dig"})
+        radar = wooded_radar(memo, state.pos, _DIM)
+        self.assertIsNotNone(radar)
+        self.assertEqual((radar.kind, radar.pos, radar.direction), ("forest", distant_log, (-1.0, 0.0)))
+
+        planner = RulePlanner(ledger=(), registry={cls.name: cls for cls in (GatherWood, ScoutIsland, SurveyIsland)})
+        scout, _, _ = planner._choose_explore_fallback(state, scout_radius=24, survey_reason="survey", scout_reason="scout")
+        self.assertIsInstance(scout, ScoutIsland)

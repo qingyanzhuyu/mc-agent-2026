@@ -34,7 +34,7 @@ class WoodWorld(RichGridWorld):
         return [
             (op, args["radius"] if op == "find_blocks" else tuple(args["pos"]))
             for op, args in self.calls
-            if op in {"find_blocks", "move_to", "dig"}
+            if op in {"move_to", "dig"} or (op == "find_blocks" and "oak_log" in (args["types"] or ()))
         ]
 
 

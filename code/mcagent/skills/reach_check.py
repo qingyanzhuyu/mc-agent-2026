@@ -795,7 +795,7 @@ def _descending(ex, state, dest, arrived, check, allow_edits, deadline):
 
 def move_or_fallback(
     ex, state, target, *, purpose, rng=1, timeout=None, allow_edits=True, reached=None, move_fields=None,
-    allow_direct_after_segments=False, prefer_segmented_ascent=False,
+    allow_direct_after_segments=False, prefer_segmented_ascent=False, shore_on_wet=True,
 ):
     """One bounded approach. Callers own candidate switching, resource identity and hang-up."""
     cell = block_cell(target)
@@ -866,7 +866,9 @@ def move_or_fallback(
     wet_start = nav._wet(st)
     shore_attempted = False
     err = None
-    if wet_start and not (yield from shore()):
+    if wet_start and (not shore_on_wet or not (yield from shore())):
+        if not shore_on_wet:
+            card_hit("C-435", "涉水起点交给调用方处理，不启动自动登岸")
         err = unreachable("未登上干岸")
     st = check()
     if err is not None:
@@ -1065,7 +1067,9 @@ def move_or_fallback(
                     card_hit("C-381", "寻路失败后短控到达已确认落点")
                 return fallback_result(st, goal)
     if not shore_attempted and nav._wet(state.st):
-        if (yield from shore()) and _fits(state.pos, dest, rng):
+        if not shore_on_wet:
+            card_hit("C-435", "近接误入水后交给调用方处理，不启动自动登岸")
+        elif (yield from shore()) and _fits(state.pos, dest, rng):
             return {"ok": True, "pos": state.pos}
     if err is None:
         err = unreachable("未确认到达安全落脚点")

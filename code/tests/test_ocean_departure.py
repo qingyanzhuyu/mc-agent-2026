@@ -297,6 +297,17 @@ class OceanDepartureTests(unittest.TestCase):
         self.assertLess(state.pos[2], -12)
         self.assertTrue(world.st["in_water"])
 
+    def test_night_emergency_landing_blocks_ocean_reentry(self):
+        world = Ocean(islet_radius=12, islet_material="ice")
+        world.st.update(time_of_day=18000)
+        _, state = world.session()
+        self.assertEqual(DepartOceanSpawn.confirmed_block(state), "")
+        state.set_status({**world.st, "in_water": True, "on_ground": False})
+        state.note_night_water_escape()
+        state.set_status(world.st)
+
+        self.assertIn("返岸冷却", DepartOceanSpawn.confirmed_block(state))
+
     def test_ice_without_water_below_does_not_prove_an_islet_on_solid_land(self):
         for substrate, shore in (("stone", False), ("packed_ice", True)):
             with self.subTest(substrate=substrate, shore=shore):

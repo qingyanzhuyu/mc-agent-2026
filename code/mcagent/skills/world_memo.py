@@ -1054,7 +1054,9 @@ class WorldResourceMemo:
                     routes.append((cell, route, meta.get("access_complete") is True))
         return routes
 
-    def query_unvisited_radar_direction(self, origin: Any, *, dimension: str = "overworld") -> Optional[RadarDirection]:
+    def query_unvisited_radar_direction(
+        self, origin: Any, *, dimension: str = "overworld", kinds: Collection[str] = _RADAR_EXPLORATION_TAGS,
+    ) -> Optional[RadarDirection]:
         """Nearest unvisited radar hint in this dimension, never a confirmed biome or route."""
         ox, oz = _extract_xz(origin)
         dim = _norm_dim(dimension)
@@ -1065,7 +1067,7 @@ class WorldResourceMemo:
             visited = self._visited_grid.get(dim, ())
             biomes = self.visited_biomes.get(dim, ())
             for (d, kind), anchors in self._landmarks.items():
-                if d != dim or kind not in _RADAR_EXPLORATION_TAGS:
+                if d != dim or kind not in kinds:
                     continue
                 if any(_biome_tag_matches(kind, biome) for biome in biomes):
                     continue

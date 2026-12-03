@@ -339,7 +339,7 @@ class ScoutRecoveryTests(unittest.TestCase):
             def move_to(self, *args, **kwargs):
                 result = super().move_to(*args, **kwargs)
                 if tuple(result["pos"]) == (6.5, 64.0, 0.5):
-                    self.st["in_water"] = False
+                    self.st.update(in_water=False, on_ground=True)
                 return result
 
         world = ShoreWorld(blocks={
@@ -348,12 +348,13 @@ class ScoutRecoveryTests(unittest.TestCase):
             (7, 63, 2): "grass_block",
             (18, 63, 0): "grass_block",
         })
-        world.st.update(in_water=True, submerged=False)
+        world.st.update(in_water=True, submerged=False, on_ground=False)
         ex, state = world.session()
         steps = drive(make("scout_island"), ex, state)
         self.assertEqual([step["pos"] for step in steps], [[6.5, 64, 0.5]])
         self.assertEqual(state.pos, [6.5, 64, 0.5])
         self.assertFalse(state.st["in_water"])
+        self.assertTrue(state.st["on_ground"])
 
     def test_dry_land_prefers_farther_fresh_anchor_over_a_short_hop(self):
         world = ScoutFailureWorld(blocks={(x, 63, 0): "grass_block" for x in (0, 6, 17)})

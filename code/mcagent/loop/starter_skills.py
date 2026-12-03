@@ -79,6 +79,10 @@ from ..skills.workstations import is_station_block, reclaim_field_station
 from ..skills.world_memo import WorldResourceMemo, is_tree_support, memo_for, reset_all_world_memos, structure_tags_for
 from . import wood_canopy
 from .gear_table_wait import gear_table_block, suspend_gear_table
+from .wood_migration import (
+    Waterline, can_swim, cool_wood_water_route, remember_night_water, scan_distant_wood, scout_coast,
+    water_entry_locked, wood_across_water_blocked, wood_water_route_cooling, wooded_radar,
+)
 
 if TYPE_CHECKING:
     from ..runtime import Executor, State
@@ -1669,7 +1673,7 @@ class ScoutIsland(Skill):
             memo.record_scout_stall(origin, heading, dimension=dim)
             return True
 
-        if _is_valid_pos3(cur):
+        if _is_valid_pos3(cur) and not nav._wet(st):
             memo.mark_grid_visited(cur, dimension=dim)
         summary = ex.client.find_blocks(radius=r, limit=64)
         memo.ingest_find_blocks(summary, dimension=dim, origin=st)
@@ -1699,6 +1703,11 @@ class ScoutIsland(Skill):
             woods = [e for e in memo.query("wood", dimension=dim, origin=st) if e.status in ("untested", "reachable") and not _is_protected(e.pos)]
             if woods and (cand_dist := eye_to_block_dist(st, woods[0].pos)) > 28.0:
                 target_wood, cur_wood_dist = woods[0], cand_dist
+        wood_radar = (wooded_radar(memo, cur, dim) if overworld and not underground and not total_logs(state)
+                      and not (state.safety_intent or state.active_escape_intent) else None)
+        badlands_detour = wood_radar is not None and bare(st.get("biome")).endswith("badlands")
+        waterline = Waterline(ex, state, dim)
+        across_banks = []
 
         # limit 适度放大至 250~350 以覆盖近处地表之外的远端陆地（bot_session.js 上限 500）
         land_radius, land_limit = min(r, 28), min(350, max(250, r * 7))
@@ -1788,6 +1797,11 @@ class ScoutIsland(Skill):
                 climb_cands.append((grid_visited_pen, visited_pen, stand_dy, closer_to_wood, wood_order, -spiral_proj, ground, p))
             elif highland and dist >= 5.0 and p[1] >= 54.0 and -18.0 <= stand_dy < -10.0:
                 downhill_cands.append((grid_visited_pen, visited_pen, -dist, closer_to_wood, wood_order, -spiral_proj, ground, p))
+            elif 2.0 <= dist < 5.0 and abs(stand_dy) <= 3.0 and (
+                badlands_detour or (overworld and not underground and not nav._wet(st) and abs(stand_dy) <= 1.0
+                                    and waterline.toward(cur, (p[0] + 0.5, p[1] + 1, p[2] + 0.5)) is not None)
+            ):
+                cands.append((grid_visited_pen, visited_pen, -dist, closer_to_wood, wood_order, -spiral_proj, ground, p))
         using_downhill = not cands and bool(downhill_cands)
         if using_downhill:
             cands = downhill_cands
@@ -1851,16 +1865,54 @@ class ScoutIsland(Skill):
             if attempted_water_escape or not nav._wet(st) or esc is None or not hasattr(esc, "escape_water_to_shore"):
                 return False
             attempted_water_escape = True
+            remember_night_water(state)
             before_esc = list(cur)
             esc_res = yield from esc.escape_water_to_shore(ex, state)
             st, cur = _refresh_stance(ex, state)
-            if esc_res and st.get("on_ground") is True and not nav._wet(st):
+            if esc_res and _dim_of(st) == dim and nav_control.on_dry_ground(ex, st):
                 VISITED_ANCHORS.append((float(cur[0]), float(cur[2])))
                 if _is_valid_pos3(cur):
                     memo.mark_grid_visited(cur, dimension=dim)
                 return True
             if _dim_of(st) == dim and math.hypot(cur[0] - before_esc[0], cur[2] - before_esc[2]) >= 0.8:
                 card_hit("C-367", "寻岸已横移但未确认登岸，不把水格写入探索锚点")
+                return True
+            return False
+
+        def _crosses_water(dest) -> bool:
+            if underground or nav._wet(st) or waterline.toward(cur, dest) is None:
+                return False
+            across_banks.append(dest)
+            if water_entry_locked(state):
+                card_hit("C-435", "夜间或返岸冷却期跳过跨水探陆落点")
+            return True
+
+        def _try_coast_migration() -> Generator[dict, None, bool]:
+            nonlocal st, cur
+            if not across_banks or underground:
+                return False
+            # Banks came from observed, clear anchors. A forest bearing only orders them.
+            bearing = wood_radar.pos if wood_radar is not None else (target_wood.pos if target_wood else None)
+            if bearing is not None:
+                across_banks.sort(key=lambda dest: math.hypot(dest[0] - bearing[0] - 0.5, dest[2] - bearing[2] - 0.5))
+            landed = yield from scout_coast(
+                ex, state, waterline, cur, across_banks, lambda p: _is_protected(p, state=state),
+            )
+            if landed is None:
+                return False
+            st, cur = _refresh_stance(ex, state)
+            if not landed and not nav._wet(st) and st.get("on_ground") is False:
+                st = settle_dry_landing(ex, state)
+                cur = st.get("pos") or cur
+            if nav._wet(st):
+                card_hit("C-435", "短渡或回撤未登岸，直接转就近寻岸")
+                yield from _try_water_escape()
+                if not nav_control.on_dry_ground(ex, st):
+                    raise Replan("渡水后已尝试就近寻岸，仍未确认干地")
+                return True
+            if landed and _dim_of(st) == dim and nav_control.on_dry_ground(ex, st):
+                VISITED_ANCHORS.append((float(cur[0]), float(cur[2])))
+                memo.mark_grid_visited(cur, dimension=dim)
                 return True
             return False
 
@@ -2750,12 +2802,14 @@ class ScoutIsland(Skill):
                     break
                 if (cooled and _scout_heading(cur, dest) in cooled) or anchor_cooling(dest):
                     continue
+                if _crosses_water(dest):
+                    continue
                 attempts += 1
                 before_s = list(cur)
                 try:
                     moved_s = yield from move_or_fallback(
                         ex, state, dest, purpose=self.name, rng=2, timeout=_STARTER_HOP_S,
-                        move_fields={"fingerprints": hits},
+                        move_fields={"fingerprints": hits}, shore_on_wet=False,
                     )
                     if not moved_s["ok"]:
                         raise moved_s["error"]
@@ -2768,10 +2822,20 @@ class ScoutIsland(Skill):
                     message = str(e)
                     _remember_early_stall(before_s, dest, code, message)
                     st, cur = _refresh_stance(ex, state)
+                    if nav._wet(st):
+                        card_hit("C-435", "地表路线意外入水，停止寻路并转寻岸")
+                        if (yield from _try_water_escape()):
+                            return True, None
+                        raise Replan("地表路线入水，未确认登岸") from e
                     cooled = memo.scout_stalled_headings(cur, dimension=dim)
                     continue
                 _check_local_action(moved_s)
                 st, cur = _refresh_stance(ex, state)
+                if nav._wet(st):
+                    card_hit("C-435", "地表路线回执后仍在水中，转寻岸")
+                    if (yield from _try_water_escape()):
+                        return True, None
+                    raise Replan("地表路线入水，未确认登岸")
                 # 防止官方服务端因同 X/Z（水平距 <= rng）直接返 ok=true 却原地未攀升（如地下 Y=52 目标正上方 Y=63）
                 climbed = (float(cur[1]) - float(before_s[1])) >= 0.8
                 reached = math.dist(cur, dest) <= 3.0
@@ -2798,8 +2862,20 @@ class ScoutIsland(Skill):
                 goal_y=surface_goal_y,
             ))
 
+        if nav._wet(st):
+            remember_night_water(state)
+            yield from nav.escape_water_to_dry_shore(ex, state)
+            st, cur = _refresh_stance(ex, state)
+            if _dim_of(st) == dim and nav_control.on_dry_ground(ex, st):
+                VISITED_ANCHORS.append((float(cur[0]), float(cur[2])))
+                memo.mark_grid_visited(cur, dimension=dim)
+                return
+            if (yield from _try_water_escape()):
+                return
+            raise Replan("探图起点在水中，未确认干岸，停止陆地寻路")
+
         if not cands and not climb_cands:
-            if (yield from _try_water_escape()) or surfaced or (yield from _try_canopy_descent()):
+            if surfaced or (yield from _try_canopy_descent()):
                 return
             if (yield from _try_underground_surface_escape()):
                 return
@@ -2809,8 +2885,8 @@ class ScoutIsland(Skill):
                 return
             raise Replan("周边未找到可安全落脚的新陆地方块（防虚空不盲走）")
 
-        radar = None
-        if (target_wood is None and not underground and not st.get("in_water")
+        radar = wood_radar
+        if (radar is None and target_wood is None and not underground
                 and not state.safety_intent and not state.active_escape_intent):
             radar = memo.query_unvisited_radar_direction(cur, dimension=dim)
 
@@ -2843,6 +2919,10 @@ class ScoutIsland(Skill):
         def steep_anchor(candidate) -> bool:
             p = candidate[-1]
             cell = (p[0], p[1] + 1, p[2])
+            if (badlands_detour and radar_progress(p) > 0
+                    and math.hypot(cell[0] + 0.5 - cur[0], cell[2] + 0.5 - cur[2]) < 5
+                    and abs(cell[1] - cur[1]) <= 3):
+                return False
             hint = reach_hint(state, cell)
             return hint == "too_high" or (hint == "too_low" and not known_stair_route(state, cell))
 
@@ -2935,12 +3015,16 @@ class ScoutIsland(Skill):
                 if e.code == "not_loaded":
                     continue
                 raise
+            if _crosses_water(dest):
+                continue
             attempts += 1
             before_c = list(cur)
             if crosses_chunk:
                 card_hit("C-372", "首镐外迁选择经净空校验且越过区块边界余量的落脚点")
             if radar is not None and attempts == 1 and radar_progress(chosen) > 0:
                 card_hit("C-259", "ScoutIsland 选中雷达方向的安全落点")
+                if wood_radar is not None:
+                    card_hit("C-435", "缺木外迁沿林地方向采用已确认的落脚点")
             if chosen[1] + 1 - scout_start_pos[1] < -10.0:
                 card_hit("C-366", "ScoutIsland 扩大高地下坡窗口并通过净空校验")
                 if not using_downhill:
@@ -2949,10 +3033,14 @@ class ScoutIsland(Skill):
                 card_hit("C-366", "ScoutIsland 采用新增群系地表落脚点")
             if view_enabled:
                 names = None
+            local_detour = (badlands_detour and radar_progress(chosen) > 0
+                            and math.hypot(dest[0] - cur[0], dest[2] - cur[2]) < 5)
+            if local_detour:
+                card_hit("C-435", "恶地沿可见近处坡阶精确落脚")
             try:
                 moved = yield from move_or_fallback(
-                    ex, state, dest, purpose=self.name, rng=2, timeout=_STARTER_HOP_S,
-                    move_fields={"fingerprints": hits},
+                    ex, state, dest, purpose=self.name, rng=0.4 if local_detour else 2,
+                    timeout=_STARTER_HOP_S, move_fields={"fingerprints": hits}, shore_on_wet=False,
                 )
                 if not moved["ok"]:
                     raise moved["error"]
@@ -2966,8 +3054,11 @@ class ScoutIsland(Skill):
                 message = str(e)
                 early_stall = _remember_early_stall(before_c, dest, code, message)
                 st, cur = _refresh_stance(ex, state)
-                if code == "stalled" and (yield from _try_water_escape()):
-                    return
+                if nav._wet(st):
+                    card_hit("C-435", "探陆寻路误入水，冷却落点后先寻岸")
+                    if (yield from _try_water_escape()):
+                        return
+                    raise Replan("探陆寻路入水，停止陆地外迁") from e
                 if code == "stalled" and not early_stall and not attempted_recovery and not surfaced:
                     attempted_recovery = True
                     if (yield from _recover_with_guard(dest)):
@@ -2978,6 +3069,12 @@ class ScoutIsland(Skill):
                 continue
             _check_local_action(moved)
             st, cur = _refresh_stance(ex, state)
+            if nav._wet(st):
+                cool_anchor(dest)
+                card_hit("C-435", "探陆回执成功却仍在水中，冷却落点后先寻岸")
+                if (yield from _try_water_escape()):
+                    return
+                raise Replan("探陆寻路入水，停止陆地外迁")
             arrived = list(cur)
             revisited = (
                 land_exploration and _dry_landed() and not nav._wet(st)
@@ -3011,8 +3108,10 @@ class ScoutIsland(Skill):
             return
 
         # 外迁失败时保留已确认的地表站位，不再走凹坑脱困。
-        if (yield from _try_water_escape()) or surfaced or (yield from _try_canopy_descent()):
+        if (yield from _try_water_escape()) or surfaced or (yield from _try_canopy_descent()) or (yield from _try_coast_migration()):
             return
+        if attempts == 0 and across_banks and not total_logs(state) and water_entry_locked(state):
+            raise wood_across_water_blocked()
         if attempts == 0 and (yield from _try_underground_surface_escape()):
             return
         # 有更高的陆地站位或身处低处才优先向上；地表水平弹跳不能当作凹坑证据。
@@ -3351,6 +3450,20 @@ class GatherWood(Skill):
         dim = _dim_of(st)
         memo = memo_for(state)
         wood_digs = _WoodDigs(ex, state, memo, vc)
+        waterline = Waterline(ex, state, dim, radius=radius)
+        skipped_across_water = False
+
+        def handle_wet_approach(after, before, target):
+            if not nav._wet(after):
+                return
+            cool_wood_water_route(vc, dim, before, target)
+            remember_night_water(state)
+            card_hit("C-435", "夜间补木误入水，冷却出发站位的原木簇并寻岸")
+            yield from escape.escape_water_to_shore(ex, state)
+            after, _ = _refresh_stance(ex, state)
+            if _dim_of(after) != dim or not nav_control.on_dry_ground(ex, after):
+                raise _dry_wood_shore_blocked()
+            raise wood_across_water_blocked()
 
         def cooled(cell):
             return cell in wood_digs.bad_positions or memo.is_blocked(cell, dimension=dim, category="wood")
@@ -3364,6 +3477,14 @@ class GatherWood(Skill):
             st, cur = _refresh_night_starter_stance(ex, state, origin, radius=radius, min_health=hp)
             if _is_under_feet(cur, pos) or cooled(block_cell(pos)):
                 continue
+            if wood_water_route_cooling(vc, dim, cur, pos):
+                skipped_across_water = True
+                continue
+            if waterline.toward(cur, block_center(pos)) is not None:
+                cool_wood_water_route(vc, dim, cur, pos)
+                card_hit("C-435", "夜间短程补木跳过并冷却隔水原木簇")
+                skipped_across_water = True
+                continue
             if not can_reach_block(ex, st, pos, reach=DIG_EYE_REACH):
                 if moved or (vc and vc.is_unreachable(self.name, pos, dimension=dim)):
                     continue
@@ -3375,10 +3496,15 @@ class GatherWood(Skill):
                     code = _starter_move_failure(ex, e)
                     vc and vc.mark_unreachable(self.name, pos, dimension=dim)
                     yield rec("move_to", pos=pos, error_code=code)
+                    after, _ = _refresh_stance(ex, state)
+                    yield from handle_wet_approach(after, cur, pos)
                     continue
                 yield rec("move_to", result, pos=pos)
                 _check_local_action(result)
-                st, cur = _refresh_night_starter_stance(ex, state, origin, radius=radius, min_health=hp)
+                st, after = _refresh_stance(ex, state)
+                yield from handle_wet_approach(st, cur, pos)
+                check_stance(st)
+                cur = after
                 if _is_under_feet(cur, pos) or not can_reach_block(ex, st, pos, reach=DIG_EYE_REACH):
                     continue
             if names is None:
@@ -3415,6 +3541,8 @@ class GatherWood(Skill):
         if total_logs(state) == start_logs:
             if wood_digs.last_unconfirmed is not None:
                 raise wood_digs.last_unconfirmed
+            if skipped_across_water:
+                raise wood_across_water_blocked()
             raise Replan("短程补木未找到可安全触及的原木")
 
     def run(self, ex: "Executor", state: "State") -> Iterator[dict]:
@@ -3431,6 +3559,7 @@ class GatherWood(Skill):
                 tried_shore = False
             elif not tried_shore:
                 tried_shore = shore_encountered = True
+                remember_night_water(state)
                 card_hit("C-367", "补木先尝试登岸，不从水中寻路去树")
                 landed = yield from escape.escape_water_to_shore(ex, state)
                 st, cur = _refresh_stance(ex, state)
@@ -3491,6 +3620,8 @@ class GatherWood(Skill):
         resolved_bases = {}
         dug_since_scan = False
         log_types = list(ALL_LOGS)
+        waterline = Waterline(ex, state, _dim_of(st))
+        skipped_across_water = False
 
         def scan_logs(radius: int, st: dict, dim: str) -> list[dict]:
             found = ex.client.find_blocks(types=log_types, radius=radius, limit=radius)
@@ -3498,10 +3629,20 @@ class GatherWood(Skill):
             vc and vc.ingest_find_blocks(found, dimension=dim, client=ex.client)
             return found.get("blocks") or []
 
+        def leave_unexpected_water(status, pos, before, target):
+            cool_wood_water_route(vc, dim, before, target)
+            card_hit("C-435", "补木接近后仍在水中，冷却出发站位的原木簇并寻岸")
+            status, _ = yield from try_shore(status, pos)
+            if _dim_of(status) != dim or nav._wet(status):
+                raise _dry_wood_shore_blocked()
+            raise wood_across_water_blocked()
+
         while total_logs(state) - start_logs < want and attempts < want + 6 and stale_memo_skips < 32:
             st, cur = yield from try_shore(*_refresh_stance(ex, state))
             wet = nav._wet(st)
             dim = _dim_of(st)
+            if bare(dim) != waterline.dim:
+                waterline = Waterline(ex, state, dim)
             cur_cell = (math.floor(cur[0]), math.floor(cur[1]), math.floor(cur[2]))
             vc and vc.clear_stance_blacklist_if_moved(cur)
             canopy_stalls = wood_canopy.active_stalls(state, cur) if not wet else ()
@@ -3563,7 +3704,7 @@ class GatherWood(Skill):
                     if memo.is_blocked(pt, dimension=dim, category="wood"):
                         continue
                     cands.append({"pos": [pt[0], pt[1], pt[2]], "name": entry.block, "from_memo": True, "memo_status": entry.status})
-                if (not cands and cooled_wood and not skipped_submerged and last_nav_err is None
+                if (not cands and cooled_wood and not skipped_submerged and not skipped_across_water and last_nav_err is None
                         and not bad_positions
                         and stalled_site is None and total_logs(state) == start_logs):
                     card_hit("C-496", "原木候选仍在寻路冷却，等待区块外迁后再试")
@@ -3656,6 +3797,18 @@ class GatherWood(Skill):
                     bad_positions.add(t_key)
                     stale_memo_skips += 1
                     continue
+            if check_water and wood_water_route_cooling(vc, dim, cur, t_key):
+                skipped_across_water = True
+                bad_positions.update((raw_key, t_key))
+                stale_memo_skips += 1
+                continue
+            if check_water and water_entry_locked(state) and waterline.toward(cur, block_center(target)) is not None:
+                cool_wood_water_route(vc, dim, cur, t_key)
+                card_hit("C-435", "夜间或返岸冷却期不寻路、不挖拾隔水原木")
+                skipped_across_water = True
+                bad_positions.update((raw_key, t_key))
+                stale_memo_skips += 1
+                continue
 
             if check_water and _is_submerged_wood_log(ex, vc, t_key, dim, names=names):
                 card_hit("C-356", "观察到原木邻水，跳过并冷却沉船原木簇")
@@ -3681,12 +3834,32 @@ class GatherWood(Skill):
             remote_memo = from_memo and dist > 36.0
             if not wet and (remote_memo or not _can_dig_wood(ex, st, target)):
                 if not remote_memo and eye_to_block_dist(st, target) <= FAST_DIG_REACH:
+                    before = cur
                     reobserve_target = True
                     yield from _clear_los(ex, state, st, target, max_clear=2, reach=FAST_DIG_REACH, vc=vc, dim=dim, soft_only=True)
                     st, cur = _refresh_stance(ex, state)
                     if nav._wet(st):
-                        continue
+                        yield from leave_unexpected_water(st, cur, before, t_key)
                 if remote_memo or not _can_dig_wood(ex, st, target):
+                    before = cur
+                    if check_water and waterline.toward(cur, block_center(target)) is not None:
+                        if can_swim(state, st) and dist <= 21:
+                            protected = lambda p: _is_protected(p, state=state)
+                            bank = log_base_stance(ex, state, target, protected=protected)
+                            if bank is not None:
+                                if (yield from scout_coast(ex, state, waterline, cur, (bank,), protected)):
+                                    scan_pos = None
+                                    continue
+                                st, cur = _refresh_stance(ex, state)
+                                if nav._wet(st):
+                                    yield from leave_unexpected_water(st, cur, before, t_key)
+                                if st.get("on_ground") is False:
+                                    raise _dry_wood_shore_blocked()
+                        cool_wood_water_route(vc, dim, before, t_key)
+                        card_hit("C-435", "隔水原木无可用近岸短渡，不发陆地寻路")
+                        bad_positions.update((raw_key, t_key))
+                        skipped_across_water = True
+                        continue
                     move_site = (dim, block_cell(cur))
                     high_target = t_key[1] - move_site[1][1] > 2
                     canopy_scope = (
@@ -3712,6 +3885,7 @@ class GatherWood(Skill):
                             ex, state, approach if approach is not None else target,
                             purpose=self.name, rng=0.4 if approach is not None else 3, timeout=_STARTER_HOP_S,
                             reached=None if approach is not None else lambda st: _can_dig_wood(ex, st, target),
+                            shore_on_wet=False,
                         )
                         if not result["ok"]:
                             raise result["error"]
@@ -3724,6 +3898,9 @@ class GatherWood(Skill):
                         raise
                     except Replan as e:
                         code = _starter_move_failure(ex, e)
+                        after, after_pos = _refresh_stance(ex, state)
+                        if nav._wet(after):
+                            yield from leave_unexpected_water(after, after_pos, before, t_key)
                         # Executor 会把 HTTP ReadTimeout 归一为 timeout；此处也覆盖显式 read_timeout。
                         submerged = code in ("read_timeout", "timeout", "path_not_found") and _is_submerged_wood_log(
                             ex, vc, t_key, dim, force=True,
@@ -3755,23 +3932,27 @@ class GatherWood(Skill):
                                 canopy_origin = tuple(cur)
                         recovering = recover_stance or recover_step
                         escaped = False
+                        if recovering:
+                            recover_st, cur = _refresh_stance(ex, state)
+                            if nav._wet(recover_st):
+                                yield from leave_unexpected_water(recover_st, cur, before, t_key)
                         try:
                             if recovering:
-                                recover_st, cur = _refresh_stance(ex, state)
-                                if not nav._wet(recover_st):
-                                    used_recovery = True
-                                    if recover_step:
-                                        escaped = yield from self._climb_path_failure_step(ex, state, move_cell)
-                                    else:
-                                        if canopy_origin is not None and state.world_scope() != canopy_scope:
-                                            raise
-                                        escaped, _ = yield from _run_nav_recovery(ex, state, cur, dest=target, stalled=True)
+                                used_recovery = True
+                                if recover_step:
+                                    escaped = yield from self._climb_path_failure_step(ex, state, move_cell)
+                                else:
+                                    if canopy_origin is not None and state.world_scope() != canopy_scope:
+                                        raise
+                                    escaped, _ = yield from _run_nav_recovery(ex, state, cur, dest=target, stalled=True)
                         finally:
-                            if not escaped and canopy_origin is None:
+                            if not escaped and canopy_origin is None and not nav._wet(state.st):
                                 self._cool_move_target(
                                     memo, vc, bad_positions, t_key, dim, code, chosen["name"],
                                     high_target=high_target, submerged=submerged,
                                 )
+                        if nav._wet(state.st):
+                            yield from leave_unexpected_water(state.st, state.pos, before, t_key)
                         direct_dig = False
                         if canopy_origin is not None:
                             # Recovery refreshes the stance after its last action.
@@ -3812,10 +3993,9 @@ class GatherWood(Skill):
                                 consecutive_stalls, move_stall_site = 0, None
                             if consecutive_stalls >= 2:
                                 memo.advance_spiral_cursor(dimension=dim)
-                                end_st, _ = _refresh_stance(ex, state)
+                                end_st, end = _refresh_stance(ex, state)
                                 if nav._wet(end_st):
-                                    consecutive_stalls, move_stall_site = 0, None
-                                    continue
+                                    yield from leave_unexpected_water(end_st, end, before, t_key)
                                 break
                             continue
                         reachable = True
@@ -3825,13 +4005,13 @@ class GatherWood(Skill):
                         no_path_cell, no_path_count = None, 0
                         st, cur = _refresh_stance(ex, state)
                         if nav._wet(st):
-                            continue
+                            yield from leave_unexpected_water(st, cur, before, t_key)
                         reachable = _can_dig_wood(ex, st, target)
                     if not reachable and eye_to_block_dist(st, target) <= FAST_DIG_REACH:
                         yield from _clear_los(ex, state, st, target, max_clear=2, reach=FAST_DIG_REACH, vc=vc, dim=dim, soft_only=True)
                         st, cur = _refresh_stance(ex, state)
                         if nav._wet(st):
-                            continue
+                            yield from leave_unexpected_water(st, cur, before, t_key)
                         reachable = _can_dig_wood(ex, st, target)
                     if not reachable:
                         # A range-based move can return before the log is actually within dig reach.
@@ -3983,6 +4163,10 @@ class GatherWood(Skill):
                     f"候选原木及安全接近路线已用尽: {last_nav_err}", missing_predicate="reachable_log_route",
                     searched_volume="已尝试的树干基部和原木簇", wake_on="chunk_moved",
                 ) from last_nav_err
+            if skipped_across_water:
+                raise wood_across_water_blocked()
+            if cached_r64_blocks == []:
+                scan_distant_wood(ex, state, memo, _dim_of(state.st))
             raise _no_wood_blocked()
 
     def verify_done(self, state: "State", before_counts: dict[str, int]) -> str:

@@ -140,7 +140,7 @@ class ScoutIslandReachIntegrationTests(unittest.TestCase):
 
     def test_water_escape_invokes_escape_module_when_stuck_in_water(self):
         world = IntegrationWorld(blocks={(0, 63, 0): "water", (0, 64, 0): "water"})
-        world.st["in_water"] = True
+        world.st.update(in_water=True, submerged=False, on_ground=False)
         ex, state = world.session()
         called = 0
 
@@ -149,7 +149,8 @@ class ScoutIslandReachIntegrationTests(unittest.TestCase):
             called += 1
             pos = [3.5, 64.0, 0.5]
             yield rec("move_to", ex_in.move_to(pos=pos, rng=1), pos=pos)
-            world.st["in_water"] = False
+            world.blocks[(3, 63, 0)] = "stone"
+            world.st.update(in_water=False, on_ground=True)
             return True
 
         with patch.object(escape_mod, "escape_water_to_shore", side_effect=fake_escape):

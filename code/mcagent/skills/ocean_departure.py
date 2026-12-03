@@ -391,6 +391,9 @@ class DepartOceanSpawn(Skill):
             return "" if (search is not None and search.departed) or SEA_SURFACE_Y - 15 <= pos[1] < 64 else "不在海面附近"
         if st.get("on_ground") is not True or not 60 <= pos[1] <= 70:
             return "未确认海面干地起点"
+        if state.night_water_reentry_locked():
+            card_hit("C-435", "夜间应急返岸后暂缓主动远游离岛")
+            return "夜间应急返岸冷却中，暂缓再次下水"
         return ""
 
     @classmethod
@@ -475,6 +478,9 @@ class DepartOceanSpawn(Skill):
                     card_hit("C-505", "站稳宽岸且 32 格内有原木，交回补木")
                     reason = "有原木的干岸已确认，交回补木"
                     return
+                if dry and state.night_water_reentry_locked():
+                    card_hit("C-435", "离岛航程靠岸后遵守夜间返岸冷却，不再起航")
+                    raise Replan("夜间应急返岸冷却中，暂缓再次下水")
                 if dry and not was_dry and search.departed:
                     exits = search.probe[3] if not traveled else _sandbar_exits(view, pos)
                     if exits:

@@ -141,6 +141,7 @@ from .starter_skills import (
     starter_pick_wood_ready,
 )
 from .wood_canopy import CanopyLogRouteBlocked
+from .wood_migration import can_swim, water_entry_locked, wooded_radar
 
 if TYPE_CHECKING:
     from .strategy import StrategyOrchestrator
@@ -205,7 +206,7 @@ _LOCAL_ENV_PREDICATES = frozenset({"mine_exit_route", "safe_night_shelter_site"}
 # Newer stance/worksite recovery paths keep their existing cell and inventory wake.
 _STANCE_ENV_PREDICATES = frozenset({
     "safe_scout_route", "reachable_log_route", "safe_placement_site:crafting_table",
-    "dry_wood_shore",
+    "dry_wood_shore", "wood_across_water",
     "shelter_pick_durability", "covered_mining_face", "covered_station:crafting_table",
     "covered_station:furnace", "station_ready:furnace",
     SOLID_SURFACE_STANCE,
@@ -382,10 +383,13 @@ def _surface_required(st: Mapping[str, Any], read_block: BlockReader | None) -> 
 
 def _extract_escape_intent(
     state: State, *, physical_only: bool = False, read_block: BlockReader | None = None,
-    hostile_isolated: bool = False,
+    hostile_isolated: bool = False, record_night_water: bool = True,
 ) -> Optional[tuple[str, str]]:
     """提取需要立即脱险的安全意图（兼容 dict/str 格式的 `state.safety_intent` 及直读物理险情）。"""
     st = state.snapshot()
+    night_water = bool(st.get("in_water") or st.get("submerged")) and is_daytime(state) is False
+    if night_water and record_night_water:
+        state.note_night_water_escape()
     if (hit := state.get_in_wall()) is not None:
         if st.get("in_lava"):
             return "escape_lava", "in_lava"
@@ -459,7 +463,7 @@ def _extract_escape_intent(
     if st.get("in_water"):
         if state.get_recent_hurt(max_age_s=6.0):
             return "surface", "in_water_recent_hurt"
-        if is_daytime(state) is False:
+        if night_water:
             return "surface", "in_water_night"
         if isinstance(hostile, Mapping) and hostile:
             try:
@@ -621,6 +625,9 @@ def _local_environment_observation(error: EnvBlocked, state: State, status: dict
     if error.missing_predicate == "dry_wood_shore":
         landed = status.get("on_ground") is True and not (status.get("in_water") or status.get("submerged"))
         return dim, cell, _inv_fingerprint(state.inventory), landed
+    if error.missing_predicate == "wood_across_water":
+        return (state.world_scope(), state.connection_epoch, cell,
+                _inv_fingerprint(state.inventory), water_entry_locked(state))
     if error.missing_predicate in _STANCE_ENV_PREDICATES:
         return dim, cell, _inv_fingerprint(state.inventory)
     return str(dim or "overworld"), cell
@@ -873,6 +880,10 @@ class _EnvironmentBlock:
         if isinstance(error, GearTableBlocked):
             return failure if gear_table_block(state, error.item) is error else None
         if isinstance(error, CraftTableStanceBlocked) and self.clock() >= error.retry_at:
+            return None
+        if error.missing_predicate == "wood_across_water" and self.clock() - self.pending_since >= _ENV_BLOCK_TTL_S:
+            if not read_only:
+                card_hit("C-435", "隔水原木路线挂起满 120 秒，允许重新核验")
             return None
         if (isinstance(error, NightShelterSiteBlocked) and wake_on != "chunk_moved"
                 and not is_night_shelter_window(status)):
@@ -1149,7 +1160,7 @@ class RulePlanner:
         self._last_observed_pos: tuple[str, float, float] = ("overworld", 0.0, 0.0)
         self._fallback_explore_turn: int = 0
         self._routine_explore = RoutineExploreBudget()
-        self._routine_explore_candidate: Skill | None = None
+        self._routine_explore_candidate: tuple[Skill, str] | None = None
         self._night_wood_attempted = False
         self._night_diamond_wait_until: float | None = None
         self._wood_stock_pending: Optional[tuple[Skill, State]] = None
@@ -1801,10 +1812,17 @@ class RulePlanner:
             return None
         mine_wait = is_underground(state) or mine_exit_recovery_active(state)
         urgent = mine_wait and _is_urgent_escape_hazard(state, read_block=read_block, hostile_isolated=hostile_isolated)
+        continue_ocean = not (
+            physical_hazard or mine_wait or fight or relog_reason or state.in_safe_mode
+            or state.get_in_wall() is not None
+        )
         physical = _extract_escape_intent(
             state, physical_only=True, read_block=read_block, hostile_isolated=hostile_isolated,
         ) if urgent else None
-        extracted = physical or _extract_escape_intent(state, read_block=read_block, hostile_isolated=hostile_isolated)
+        extracted = physical or _extract_escape_intent(
+            state, read_block=read_block, hostile_isolated=hostile_isolated,
+            record_night_water=not continue_ocean,
+        )
         if extracted is None and relog_reason is not None:
             extracted = "flee", relog_reason
         if extracted is None and fight is not None:
@@ -1824,12 +1842,16 @@ class RulePlanner:
         floating = intent == "surface" and (why == "in_water_night" or why.startswith("in_water_hostile("))
         after_drowning = (intent == "surface" and why == "in_water_recent_hurt"
                           and bare((state.get_recent_hurt(max_age_s=6.0) or {}).get("source")) == "drown")
-        if (floating or after_drowning) and not (physical_hazard or mine_wait or fight or relog_reason or state.in_safe_mode):
+        if (floating or after_drowning) and continue_ocean:
             if (ocean := self._choose_ocean_departure(state)) is not None:
                 card_hit("C-505", "计划内浮水续航，不折返海中出生石台")
                 if after_drowning:
                     card_hit("C-515", "确认已浮出水面，旧溺水伤害不再触发折返登岸")
                 return ocean
+        # Verified ocean continuation is not an emergency retreat; do not arm its next landing.
+        if (continue_ocean and (state.st.get("in_water") or state.st.get("submerged"))
+                and is_daytime(state) is False):
+            state.note_night_water_escape()
         defer_surface = floating and self._floating_surface.defers(self._clock())
         stalled_flee = intent == "flee" and stall_backoff
         esc = None if defer_surface or stalled_flee else self._build_emergency_escape(intent, state, confirmed=confirmed)
@@ -3723,10 +3745,17 @@ class RulePlanner:
                 return sc_inst, scout_reason, None
             return None, "", sc_cool
 
-        prefer_survey = (self._fallback_explore_turn % 2) == 0
+        survey_turn = self._fallback_explore_turn % 2 == 0
+        scout_preference = ""
+        if survey_turn and survey_dim == "overworld":
+            if st_snap.get("in_water") and can_swim(state, st_snap):
+                scout_preference = "白昼浮水时优先寻岸而不是通用扇区体检"
+            elif (cur_y is not None and not total_logs(state) and _environment_position(st_snap) is not None
+                  and wooded_radar(memo_for(state), pos_snap, survey_dim) is not None):
+                scout_preference = "缺木且有林地方向时，探陆外迁先于通用扇区体检"
         order = (
             (("survey_island", survey_args, survey_reason), ("scout_island", {"radius": scout_radius}, scout_reason))
-            if prefer_survey
+            if survey_turn and not scout_preference
             else (("scout_island", {"radius": scout_radius}, scout_reason), ("survey_island", survey_args, survey_reason))
         )
         if survey_dim == "overworld" and not self.target_goal:
@@ -3740,7 +3769,7 @@ class RulePlanner:
                     card_hit("C-258", "近场常规目标卡住，派发铁后远征")
                     self._fallback_explore_turn += 1
                 else:
-                    self._routine_explore_candidate = inst
+                    self._routine_explore_candidate = (inst, scout_preference if name == "scout_island" else "")
                 return inst, reason, None
             if remaining is not None:
                 shortest_cooldown = min(shortest_cooldown or remaining, remaining)
@@ -3918,6 +3947,11 @@ class RulePlanner:
             blocked_goal_id=gid, env_stalled=True,
         )
 
+    def _record_explore_fallback_dispatch(self, preference: str) -> None:
+        self._fallback_explore_turn += 1
+        if preference:
+            card_hit("C-435", preference)
+
     def _campaign_explore_decision(
         self, state: State, skill: Optional[Skill], reason: str, target: Optional[tuple[str, EnvBlocked]],
         *, ranked_goal_id: Optional[str] = None,
@@ -3928,6 +3962,7 @@ class RulePlanner:
         # A terrain-confirmed islet can explain dry_ground blocks that aren't relocation targets.
         if (ocean := self._choose_ocean_departure(state, allow_islet_recovery=True)) is not None:
             return ocean
+        candidate = self._routine_explore_candidate
         if target is None:
             if skill is None:
                 return None
@@ -3942,13 +3977,13 @@ class RulePlanner:
                     return self._environment_stall(
                         state, None, ranked_goal_id=ranked_goal_id, routine_explore_exhausted=True,
                     )
-            if skill is self._routine_explore_candidate:
+            if candidate is not None and skill is candidate[0]:
                 remaining = self._routine_explore.admit(state, self._clock())
                 if remaining is not None:
                     # This wait must not trigger tactical cooldown clearing or another relocation.
                     return PlanDecision(None, "idle", "常规探图无新发现，暂缓再次外扩",
                                         cooldown_remaining_s=remaining, idle_wake_on=ROUTINE_EXPLORE_WAKE)
-                self._fallback_explore_turn += 1
+                self._record_explore_fallback_dispatch(candidate[1])
             if ranked_goal_id is not None:
                 self._routine_explore_counts[key] = attempts + 1
             return PlanDecision(skill, "rule", reason, routine_fallback=True)
@@ -3977,8 +4012,8 @@ class RulePlanner:
         if skill is None:
             return None
         self._env_recovery_counts[cell] = attempts + 1
-        if skill is self._routine_explore_candidate:
-            self._fallback_explore_turn += 1
+        if candidate is not None and skill is candidate[0]:
+            self._record_explore_fallback_dispatch(candidate[1])
         if chunk_wake:
             card_hit("C-372", f"首镐换区块脱困：{skill.name} {skill.args['radius']} 格")
             if target[1].wake_on == "cell_or_inventory_changed":
