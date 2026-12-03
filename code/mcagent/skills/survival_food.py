@@ -1777,8 +1777,11 @@ class GatherFood(Skill):
                             yield from self._gather_berries(ex, state, fruit_deadline, local_only=False)
                         if not self._made_progress(state):
                             yield from self._gather_apples(ex, state, fruit_deadline)
-                if self._planted_wheat or self._made_progress(state) or self._target_reached(state):
+                if self._made_progress(state) or self._target_reached(state):
                     return
+                if self._planted_wheat:
+                    card_hit("C-873", "仅播种小麦未获食，挂起补粮而非报完成")
+                    break
                 if underground:
                     if attempt == 1 and not underground0 and landmark_moved:
                         card_hit("C-649", "追食物地标进入遮蔽站位，冷却地标并改按区域挂起")
@@ -1830,8 +1833,6 @@ class GatherFood(Skill):
         if self.args["for_wool"]:
             return "" if (not needs_wool_for_bed(state)
                           or wool_total(state) > self._before_wool) else "未拾到羊毛"
-        if self._planted_wheat:
-            return ""
         if (self.args["target_cooked"] or self.args["hunt"] or not self.args["cook"]) and self._target_reached(state):
             return ""
         return "" if self._made_progress(state) else "补粮结束后食物回复量与熟食均未增加且未装炉"

@@ -16,9 +16,12 @@ from mcagent.skills.base import rec
 from mcagent.skills.combat_control import ChaseResult
 from mcagent.skills.field import place_block
 from mcagent.skills.furnace_lease import lease_book_for
-from mcagent.skills.survival_food import FoodSourceWait, GatherFood, cooked_food_restore, effective_food_restore
+from mcagent.skills.survival_food import (
+    FoodSourceBlocked, FoodSourceWait, GatherFood, cooked_food_restore, effective_food_restore,
+)
 from mcagent.skills.testing import drive
 from mcagent.skills.world_memo import memo_for
+from test_food_fallback_sources import ProvisionWorld
 from test_sprint1_survival_food import FoodWorld, _animal
 
 
@@ -628,6 +631,24 @@ class TestNightCooking(unittest.TestCase):
 
 
 class TestEmergencyForage(unittest.TestCase):
+    def test_sowing_without_food_defers_immediate_redispatch(self):
+        world = ProvisionWorld(blocks={(1, 63, 0): "farmland"},
+                               items={"bread": 1, "wheat_seeds": 1}, food=17)
+        ex, state = world.session()
+        planner = CampaignPlanner(mode="focus", focus_skill="gather_food",
+                                  focus_args={"target_restore": 16}, clock=lambda: 100.0)
+        skill = planner.select(state, []).skill
+        self.assertIsInstance(skill, GatherFood)
+
+        with self.assertRaises(FoodSourceBlocked) as blocked:
+            drive(skill, ex, state)
+
+        self.assertEqual(world.blocks[(1, 64, 0)], "wheat")
+        self.assertEqual(state.count("wheat_seeds"), 0)
+        self.assertEqual(effective_food_restore(state), 5)
+        planner.record_environment_block(skill, blocked.exception, state)
+        self.assertIsNone(planner.select(state, []).skill)
+
     def test_picks_up_fallen_apples_without_leaving_barren_patch(self):
         world = FoodWorld(entities=[{"id": 1, "name": "item", "type": "item", "item": "applex2", "pos": [3.5, 64, 0.5]}])
         ex, state = world.session()

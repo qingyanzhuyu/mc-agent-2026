@@ -9,6 +9,7 @@ from mcagent.loop.starter_skills import best_food
 from mcagent.runtime import EnvBlocked, Replan
 from mcagent.skills import make
 from mcagent.skills.food_forage import harvest_oak_apples
+from mcagent.skills.survival_food import FoodSourceBlocked
 from mcagent.skills.testing import drive
 from mcagent.skills.world_memo import reset_all_world_memos
 from test_low_hp_eating import _FoodWorld as EatingWorld
@@ -76,9 +77,8 @@ class FoodFallbackTests(unittest.TestCase):
             blocks={**dict.fromkeys(plots, "farmland"), (0, 64, -2): "crafting_table"},
         )
         ex, state = world.session()
-        first = make("gather_food", {"target_restore": 5, "cook": False})
-        drive(first, ex, state)
-        self.assertEqual(first.verify_done(state), "")
+        with self.assertRaises(FoodSourceBlocked):
+            drive(make("gather_food", {"target_restore": 5, "cook": False}), ex, state)
         crops = {(x, y + 1, z) for x, y, z in plots}
         self.assertEqual({p for p in crops if world.blocks.get(p) == "wheat"}, crops)
         for crop in crops:
@@ -86,7 +86,9 @@ class FoodFallbackTests(unittest.TestCase):
         immature = (0, 64, -1)
         world.blocks[immature] = "wheat"
         world.block_props[immature] = {"age": 6}
-        drive(make("gather_food", {"target_restore": 5, "cook": False}), ex, state)
+        harvest = make("gather_food", {"target_restore": 5, "cook": False})
+        drive(harvest, ex, state)
+        self.assertEqual(harvest.verify_done(state), "")
         self.assertEqual(state.count("bread"), 1)
         self.assertEqual(world.block_props[immature]["age"], 6)
         self.assertEqual({world.block_props[crop]["age"] for crop in crops}, {0})
