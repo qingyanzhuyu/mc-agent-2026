@@ -248,24 +248,56 @@ class BatchDigAndWoodTests(unittest.TestCase):
         self.assertEqual(world.moves, [(stance, 12.0)])
         self.assertEqual(world.digs, [(low, True)])
 
-    def test_wood_switches_logs_after_single_dig_recovery_fails(self):
-        first = (2, 64, 0)
-        for spare in ((0, 64, 3), (2, 65, 0)):
-            with self.subTest(spare=spare):
+    def test_wood_cools_single_dig_and_its_upper_trunk_even_after_finding_wood(self):
+        first, upper, spare, later = (2, 64, 0), (2, 65, 0), (0, 64, 3), (0, 64, -3)
+        world = BatchWorld({
+            **dict.fromkeys((first, upper, spare), "birch_log"), (0, 63, 0): "dirt", (2, 63, 0): "dirt",
+        })
+        world.st["pos"] = [0.4, 64.0, 0.5]
+        world.dig_failures[first] = "dig_unconfirmed"
+        ex, state = world.session()
+
+        drive(GatherWood(count=1), ex, state)
+
+        self.assertEqual(world.moves, [((0.5, 64.0, 0.5), 3)])
+        self.assertEqual(world.digs, [(first, True), (first, True), (spare, True)])
+        self.assertEqual(state.count("birch_log"), 1)
+        for cell in (first, upper):
+            self.assertTrue(voxel_cache_for(state).is_unreachable(
+                "gather_wood", cell, dimension="overworld", stance_cell=(0, 64, 0),
+            ))
+            self.assertTrue(memo_for(state).is_blocked(
+                cell, dimension="overworld", category="wood", error_code="dig_unconfirmed",
+            ))
+
+        world.st["pos"] = [0.5, 64.0, -0.5]
+        world.blocks[later] = "birch_log"
+        drive(GatherWood(count=1), ex, state)
+        self.assertEqual(world.digs[3:], [(later, True)])
+        self.assertEqual(state.count("birch_log"), 2)
+
+    def test_wood_batch_first_cut_retries_once_then_switches_trees(self):
+        first, upper = (2, 64, 0), (2, 65, 0)
+        spares = (0, 64, 3), (0, 64, -3)
+        for night_start in (False, True):
+            with self.subTest(night_start=night_start):
                 world = BatchWorld({
-                    first: "oak_log", spare: "oak_log", (0, 63, 0): "dirt", (1, 63, 0): "dirt",
+                    **dict.fromkeys((first, upper, *spares), "birch_log"),
+                    (0, 63, 0): "dirt", (2, 63, 0): "dirt",
                 })
+                world.st.update(time_of_day=14000, nearest_hostile=None)
                 world.dig_failures[first] = "dig_unconfirmed"
                 ex, state = world.session()
 
-                drive(GatherWood(count=1), ex, state)
+                drive(GatherWood(count=2, night_start=night_start), ex, state)
 
-                self.assertEqual(world.digs, [(first, True), (first, True), (spare, True)])
-                self.assertEqual(state.count("oak_log"), 1)
-                self.assertTrue(voxel_cache_for(state).is_unreachable(
-                    "gather_wood", first, dimension="overworld", stance_cell=(1, 64, 0),
+                self.assertEqual(world.moves, [((0.5, 64.0, 0.5), 3)])
+                self.assertEqual(world.digs[:2], [(first, False), (first, False)])
+                self.assertCountEqual(world.digs[2:], [(cell, True) for cell in spares])
+                self.assertEqual(state.count("birch_log"), 2)
+                self.assertTrue(memo_for(state).is_blocked(
+                    first, dimension="overworld", category="wood", error_code="dig_unconfirmed",
                 ))
-                self.assertFalse(memo_for(state).is_blocked(first, dimension="overworld", category="wood"))
 
     def test_wood_cools_exhausted_unconfirmed_log_even_from_another_stance(self):
         first = (2, 64, 0)
@@ -279,7 +311,7 @@ class BatchDigAndWoodTests(unittest.TestCase):
             first, dimension="overworld", category="wood", error_code="dig_unconfirmed",
         ))
 
-        world.st["pos"] = [0.5, 64.0, 0.5]
+        world.st["pos"] = [0.5, 64.0, -0.5]
         with self.assertRaises(EnvBlocked):
             drive(GatherWood(count=1), ex, state)
         self.assertEqual(world.digs, [(first, True), (first, True)])
