@@ -256,6 +256,85 @@ class FootingAndCanopyRemedyTests(unittest.TestCase):
                     self.assertEqual(edits, [])
                     self.assertEqual(world.blocks[leaf], "spruce_leaves")
 
+    def test_blocked_canopy_cuts_standing_leaf_with_four_air_cells_below(self):
+        leaf, floor_cell = (0, 70, 0), (0, 65, 0)
+        snow = (0, 72, 1)
+        blocks = {leaf: "spruce_leaves", floor_cell: "stone", (-1, 71, 0): "cobblestone",
+                  (-1, 72, 0): "furnace", (0, 71, 1): "crafting_table", snow: "snow"}
+        world = _CanopyWorld(pos=(0.5, 71.0, 0.5), blocks=blocks, items={"cobblestone": 1},
+                             properties={snow: {"layers": 1}})
+        world.st["health"] = 17.9
+        ex, state = world.session()
+        state.drain(world)
+        dig = world.dig
+
+        def dig_and_report_fall(*args, **kwargs):
+            receipt = dig(*args, **kwargs)
+            if world.landings:
+                world.st["health"] = 15.9
+                event = {"seq": 1, "type": "hurt", "source": "fall", "damage": 2, "health": 15.9}
+                with patch.object(world, "events", return_value={"events": [event], "last_seq": 1}):
+                    state.drain(world)
+            return receipt
+
+        with patch.object(world, "dig", side_effect=dig_and_report_fall):
+            drive(make("remedy_condition", {"condition": "leaves"}), ex, state)
+        self.assertEqual([(op, tuple(args["pos"])) for op, args in world.calls], [("dig", leaf)])
+        self.assertEqual(world.landings, [66])
+        self.assertTrue(_standing(ex, (0, 66, 0)))
+
+    def test_last_resort_waits_for_fall_when_dig_receipt_arrives_first(self):
+        pos = (0.5, 71.0, 0.5)
+        world = _CanopyWorld(pos=pos, blocks={(0, 70, 0): "spruce_leaves", (0, 65, 0): "stone"})
+        ex, state = world.session()
+        status = world.status
+        stale_grounded_frame = True
+
+        def status_before_first_fall_tick(*args, **kwargs):
+            nonlocal stale_grounded_frame
+            st = status(*args, **kwargs)
+            if world.landings and stale_grounded_frame:
+                stale_grounded_frame = False
+                st["pos"] = list(pos)
+            return st
+
+        with patch.object(world, "status", side_effect=status_before_first_fall_tick):
+            drive(make("remedy_condition", {"condition": "leaves"}), ex, state)
+        self.assertEqual(tuple(state.pos), (0.5, 66.0, 0.5))
+        self.assertEqual(ex.acts, ["dig"])
+
+    def test_last_resort_drop_rejects_low_health_deeper_floor_and_wet_column(self):
+        leaf = (0, 70, 0)
+        for health, floor_y, extra, properties in (
+            (9.9, 65, {}, {}),
+            (20, 64, {}, {}),
+            (20, 65, {(0, 67, 0): "water"}, {}),
+            (20, 65, {}, {(0, 65, 0): {"waterlogged": True}}),
+        ):
+            with self.subTest(health=health, floor_y=floor_y, extra=extra, properties=properties):
+                world = _CanopyWorld(pos=(0.5, 71.0, 0.5), properties=properties,
+                                     blocks={leaf: "spruce_leaves", (0, floor_y, 0): "stone", **extra})
+                world.st["health"] = health
+                ex, state = world.session()
+                self.assertFalse(_drive_result(leaf_descent(ex, state), ex))
+                self.assertEqual(world.blocks[leaf], "spruce_leaves")
+                self.assertEqual(ex.acts, [])
+
+    def test_leaf_descent_uses_adjacent_solid_step_only_with_jump_clearance(self):
+        here, leaf, perch = (0, 71, 0), (0, 70, 0), (1, 72, 0)
+        for obstruction in (None, perch, (1, 73, 0), (0, 73, 0)):
+            with self.subTest(obstruction=obstruction):
+                blocks = {leaf: "spruce_leaves", (0, 64, 0): "stone", (1, 71, 0): "cobblestone"}
+                if obstruction is not None:
+                    blocks[obstruction] = "furnace"
+                world = _CanopyWorld(pos=(0.5, 71.0, 0.5), blocks=blocks)
+                ex, state = world.session()
+                clear = obstruction is None
+                self.assertEqual(_drive_result(leaf_descent(ex, state), ex), clear)
+                self.assertEqual(tuple(map(floor, world.st["pos"])), perch if clear else here)
+                self.assertEqual(ex.acts, ["move_to"] if clear else [])
+                self.assertEqual(world.blocks[leaf], "spruce_leaves")
+
     def test_snowy_canopy_clears_feet_and_uses_snowy_perches_to_place_pad(self):
         here, leaf, pad = (0, 69, 0), (0, 68, 0), (0, 67, 0)
         perch = (1, 69, 1)
