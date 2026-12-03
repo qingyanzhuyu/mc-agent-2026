@@ -10,6 +10,7 @@ from mcagent.loop.goals import GOAL_MAP
 from mcagent.loop.policy import CampaignPlanner, RulePlanner
 from mcagent.planner.objective import Objective
 from mcagent.runtime import EnvBlocked, Replan
+from mcagent.skills.base import failure
 from mcagent.skills.copper_furnace import COPPER_BATCH, _fuel_plan
 from mcagent.skills.copper_smelt import SmeltCopper
 from mcagent.skills.furnace_lease import lease_book_for
@@ -137,6 +138,75 @@ class CopperAgeSmeltingTests(unittest.TestCase):
                 self.assertEqual(world.items["birch_log"], 4)
                 self.assertEqual(world.sections["input"], [{"name": "raw_copper", "count": 7}])
                 self.assertFalse(any(name == "move_to" for name, _ in world.calls))
+
+    def furnace_placement_site(self, furnaces=1):
+        site = {(0, 63, 0): "stone", (1, 63, 0): "stone", (0, 63, 1): "stone"}
+        world = CopperFurnaceWorld({"raw_copper": 8, "coal": 1, "furnace": furnaces, "cobblestone": 8},
+                                   blocks=site)
+        return world, *world.session()
+
+    def test_place_failed_uses_next_cell_and_loads_carried_furnace(self):
+        world, ex, state = self.furnace_placement_site()
+        world.blocks[-1, 63, 0] = "stone"
+        book = lease_book_for(state)
+        leased = book.register_lease((0, 64, 1), input_item="beef", count=1)
+        place = world.place
+
+        def refuse_east(item, pos, **kwargs):
+            if pos == [1, 64, 0]:
+                raise ApiError("place_failed", "block update timed out")
+            return place(item, pos, **kwargs)
+
+        with patch.object(world, "place", side_effect=refuse_east) as attempts:
+            drive(SmeltCopper(), ex, state)
+
+        self.assertEqual([call.args[1] for call in attempts.call_args_list], [[1, 64, 0], [-1, 64, 0]])
+        self.assertCountEqual(world.ops, [("put", "raw_copper", (-1, 64, 0)), ("put", "coal", (-1, 64, 0))])
+        self.assertEqual(book.get_lease((-1, 64, 0)).count, 8)
+        self.assertIs(book.get_lease(leased.pos), leased)
+        self.assertEqual(world.items["cobblestone"], 8)
+
+    def test_all_placement_failures_propagate_last_error_and_keep_furnace(self):
+        world, ex, state = self.furnace_placement_site()
+
+        errors = [ApiError("place_failed", "first cell"), ApiError("place_failed", "second cell")]
+        with patch.object(world, "place", side_effect=errors) as attempts:
+            with self.assertRaisesRegex(Replan, "second cell") as raised:
+                drive(SmeltCopper(), ex, state)
+
+        self.assertEqual(failure(raised.exception)[0], "place_failed")
+        self.assertEqual([call.args[1] for call in attempts.call_args_list], [[1, 64, 0], [0, 64, 1]])
+        self.assertEqual(world.items["furnace"], 1)
+        self.assertEqual(world.ops, [])
+
+    def test_place_failed_with_furnace_already_placed_loads_it_without_spending_a_second(self):
+        world, ex, state = self.furnace_placement_site(furnaces=2)
+        place = world.place
+
+        def place_without_receipt(item, pos, **kwargs):
+            place(item, pos, **kwargs)
+            raise ApiError("place_failed", "block update timed out")
+
+        with patch.object(world, "place", side_effect=place_without_receipt) as attempts:
+            drive(SmeltCopper(), ex, state)
+
+        attempts.assert_called_once()
+        self.assertEqual(world.items["furnace"], 1)
+        self.assertEqual(lease_book_for(state).get_lease((1, 64, 0)).count, 8)
+
+    def test_placement_safety_or_disconnect_does_not_use_another_cell(self):
+        for error in (
+            ApiError("not_connected", "connection lost"),
+            ApiError("interrupted", "hurt", {"cause": "hurt", "inner_code": "place_failed"}),
+            ApiError("place_failed", "hurt during placement", {"cause": "hurt"}),
+        ):
+            with self.subTest(error=error):
+                world, ex, state = self.furnace_placement_site()
+                with patch.object(world, "place", side_effect=error) as attempts:
+                    with self.assertRaises(Replan) as raised:
+                        drive(SmeltCopper(), ex, state)
+                self.assertEqual(failure(raised.exception)[0], error.code)
+                attempts.assert_called_once()
 
     def test_only_nearby_non_deferred_iron_lease_blocks_loading(self):
         for distance, deferred, allowed in ((48, None, False), (49, None, True),

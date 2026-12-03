@@ -27,6 +27,7 @@ from .registry import register
 from .sightline import Cell, STATION_EYE_REACH, block_cell, eye_to_block_dist
 from .t2_workstations import _find_adjacent_stand
 from .windows import window_amount
+from .workstations import record_placed_station
 from .world_memo import memo_for
 
 _STATIONS = ("blast_furnace", "furnace")
@@ -276,13 +277,45 @@ def _load_at_stance(ex, state, st, scope, epoch):
         return None
     if not _allow_place(_load_site_stock(state)):
         _defer_load(state, st, scope, reserve_furnace=True)
-    pos = next((cell for cell in _placement_cells(ex, st)
-                if lease_book_for(state).get_lease(cell, dimension=dim) is None), None)
-    if pos is None:
+    origin = st["pos"]
+    origin_y = block_cell(origin)[1]
+    health, carried = state.hp, state.count(kind)
+    book = lease_book_for(state)
+    last_place_failure = None
+    for pos in _placement_cells(ex, st):
+        if book.get_lease(pos, dimension=dim) is not None:
+            continue
+        if pos[1] != origin_y:
+            card_hit("C-048", "铜炉使用有承重和净空的斜梯邻格")
+        if last_place_failure is not None:
+            card_hit("C-564", "铜炉单格放置被拒，原站位改试未租用的安全邻格")
+        try:
+            yield from place_block(ex, state, kind, pos)
+        except Replan as err:
+            if not _recoverable(err, ("place_failed",)):
+                raise
+            yield rec("place", item=kind, pos=list(pos), error_code="place_failed")
+            st = _fresh_stance(ex, state, scope, epoch)
+            state.refresh_inventory(ex.client)
+            if (st["pos"] != origin or state.hp < health or state.inventory_dirty
+                    or has_outgrown_copper(state) or not _can_work(state, st, dim)
+                    or shelter_at_stance(state, st) is not None or not _load_deficit(state, source)):
+                raise
+            # §4.3 / §5: a missed receipt is not proof that the furnace was not placed.
+            observed = bare(_fresh_block(ex, pos).get("name"))
+            if observed == kind:
+                card_hit("C-564", "放炉回执失败但已确认原格有炉，复用该炉")
+                record_placed_station(state, kind, pos, dimension=dim)
+                break
+            if not observed or state.count(kind) != carried or not _allow_place(_load_site_stock(state)):
+                raise
+            last_place_failure = err
+            continue
+        break
+    else:
+        if last_place_failure is not None:
+            raise last_place_failure
         _defer_load(state, st, scope)
-    if pos[1] != block_cell(st["pos"])[1]:
-        card_hit("C-048", "铜炉使用有承重和净空的斜梯邻格")
-    yield from place_block(ex, state, kind, pos)
     st = _fresh_stance(ex, state, scope, epoch)
     if not _can_load(ex, state, st, pos, dim):
         return None
