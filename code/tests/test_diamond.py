@@ -8,7 +8,7 @@ from mcagent.runtime import EnvBlocked, Replan
 from mcagent.skills import make
 from mcagent.skills.diamond import CraftDiamondGear, MineDiamond
 from mcagent.skills.diamond_site import _standing
-from mcagent.skills.mine_return import record_mine_trail
+from mcagent.skills.mine_return import record_mine_trail, recorded_mine_waypoints
 from mcagent.skills.mining import MiningToolUnavailable
 from mcagent.skills.nav import NavRouteBlocked
 from mcagent.skills.scripted_world import ScriptedWorld
@@ -318,6 +318,93 @@ class DiamondTests(unittest.TestCase):
         self.assertEqual(world.blocks[(1, -55, 0)], "deepslate")
         self.assertEqual(world.blocks[(0, -54, 0)], "stone")
         world.assert_exhausted()
+
+    def test_midlevel_hollow_detour_rejoins_descent_and_records_return_trail(self):
+        start = (1, 12, 0)
+        upper = [(1, 11, -1), (0, 10, -1), (0, 9, 0)]
+        detour = [(-1, 9, 0), (-2, 9, 0)]
+        lower = [(-3, 8, 0), (-4, 7, 0), (-5, 6, 0)]
+        hint, ore = (-11, 3, 0), (-5, 6, 1)
+        blocks = {(x, y, z): "stone" for x in range(-12, 4)
+                  for y in range(3, 16) for z in range(-3, 4)}
+        # Force the first three stairs to turn around the middle stance. Its
+        # east and north columns are then visited, west and south overlook air.
+        holes = (start, (1, 13, 0), (2, 10, 0), (0, 10, 0), (1, 10, 1),
+                 (1, 9, -2), (2, 9, -1), (-1, 8, -1), (0, 8, -2),
+                 (-1, 7, 0), (0, 7, 1), (-2, 7, 0),
+                 (-11, 3, 1), (-5, 7, 1),  # Exposed faces for the hint and final ore.
+                 *((x, 7, z) for x in (-2, -1) for z in (-1, 1)),
+                 *((x, y - 2, z) for x, y, _ in lower for z in (-1, 1)))
+        blocks.update(dict.fromkeys(holes, "air"))
+        blocks[hint] = blocks[ore] = "deepslate_diamond_ore"
+        world = ProspectWorld(start=(1.5, 12, 0.5), blocks=blocks,
+                              exposures={upper[-1]: (hint,), lower[-1]: (ore,)})
+        ex, state = world.session()
+
+        steps = drive(MineDiamond(count=1), ex, state)
+
+        route = upper + detour + lower
+        self.assertEqual([tuple(map(floor, row["pos"])) for row in steps if row["op"] == "move_to"], route)
+        self.assertEqual(state.count("diamond"), 1)
+        self.assertEqual([tuple(map(floor, pos)) for pos in next(recorded_mine_waypoints(state))],
+                         [start, *route])
+        self.assertEqual(memo_for(state).get_mine_shaft()["lowest_pos"], list(lower[-1]))
+
+    def test_midlevel_hollow_detour_stops_before_unsafe_floor(self):
+        for floor_block in ("water", "lava", "air"):
+            with self.subTest(floor_block=floor_block):
+                blocks = {(0, 8, 0): "stone", (1, 8, 0): "stone", (2, 8, 0): floor_block,
+                          **dict.fromkeys(((1, 9, 0), (1, 10, 0), (2, 9, 0), (2, 10, 0)), "stone")}
+                world = ProspectWorld(start=(0.5, 9, 0.5), blocks=blocks, exposures={})
+                world.items["cobblestone"] = 2  # The detour must not invoke water plugging.
+                ex, state = world.session()
+
+                with self.assertRaises(EnvBlocked) as blocked:
+                    drive(MineDiamond(count=1), ex, state)
+
+                self.assertEqual(blocked.exception.wake_on, "chunk_moved")
+                self.assertEqual(ex.acts, ["dig", "dig", "move_to"])
+                self.assertEqual(world.st["pos"], [1.5, 9, 0.5])
+                self.assertEqual(world.blocks[(2, 8, 0)], floor_block)
+                self.assertEqual(memo_for(state).get_mine_shaft()["lowest_pos"], [1, 9, 0])
+
+    def test_midlevel_hollow_detour_preserves_last_iron_use(self):
+        blocks = {(0, 8, 0): "stone", (1, 8, 0): "stone",
+                  (1, 9, 0): "stone", (1, 10, 0): "stone"}
+        world = ProspectWorld(start=(0.5, 9, 0.5), blocks=blocks, exposures={})
+        world.picks[IRON] = 2
+        ex, state = world.session()
+
+        with self.assertRaisesRegex(Replan, "耐久"):
+            drive(MineDiamond(count=1), ex, state)
+
+        self.assertEqual(ex.acts, [])
+
+    def test_midlevel_hollow_detour_stops_after_four_level_steps(self):
+        blocks = {(x, 8, 0): "stone" for x in range(6)}
+        world = ProspectWorld(start=(0.5, 9, 0.5), blocks=blocks, exposures={})
+        ex, state = world.session()
+
+        with self.assertRaises(EnvBlocked):
+            drive(MineDiamond(count=1), ex, state)
+
+        self.assertEqual(ex.acts, ["move_to"] * 4)
+        self.assertEqual(world.st["pos"], [4.5, 9, 0.5])
+        self.assertEqual(memo_for(state).get_mine_shaft()["lowest_pos"], [4, 9, 0])
+
+    def test_midlevel_hollow_detour_stops_after_three_crossings(self):
+        start = (0, 9, 0)
+        route = [(x, 9 - x // 2, 0) for x in range(1, 9)]
+        blocks = {(x, y - 1, z): "stone" for x, y, z in (start, *route)}
+        world = ProspectWorld(start=(0.5, 9, 0.5), blocks=blocks, exposures={})
+        ex, state = world.session()
+
+        with self.assertRaises(EnvBlocked):
+            drive(MineDiamond(count=1), ex, state)
+
+        moves = [tuple(map(floor, args["pos"])) for op, args in world.calls if op == "move_to"]
+        self.assertEqual(moves, route[:6])
+        self.assertEqual(memo_for(state).get_mine_shaft()["lowest_pos"], list(route[5]))
 
     def test_blocked_shaft_descends_from_current_stance_and_skips_retry(self):
         entry = (30, -53, 0)
