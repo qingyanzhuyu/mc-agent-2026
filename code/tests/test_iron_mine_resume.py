@@ -4,9 +4,11 @@ import unittest
 from mcagent.client import ApiError
 from mcagent.runtime import Replan
 from mcagent.skills.iron import SmeltIron, _session_excluded_for
-from mcagent.skills.mine_return import record_mine_trail, return_to_surface_from_mine
+from mcagent.skills.mine_return import record_mine_trail, resume_iron_mine_trail, return_to_surface_from_mine
+from mcagent.skills.nav import _HOP_BLACKLIST, _hop_cluster
 from mcagent.skills.sightline import block_cell
 from mcagent.skills.testing import drive
+from mcagent.skills.voxel_cache import voxel_cache_for
 from mcagent.skills.world_memo import memo_for
 
 from test_iron import ProspectingWorld
@@ -74,6 +76,9 @@ class IronMineResumeTests(unittest.TestCase):
     def test_after_surface_return_reenters_and_cuts_at_tail_toward_known_ore(self):
         world = ResumeWorld()
         ex, state = world.return_and_restock()
+        # A separate primary mine is available, but must not supersede the reached trail.
+        world.blocks[(0, 95, 9)] = "grass_block"
+        memo_for(state).set_mine_shaft((0, 96, 9))
         # Failure of a direct ore approach is not evidence that the block is exhausted.
         excluded = _session_excluded_for(world, state)
         excluded.points.add(ORE)
@@ -110,6 +115,58 @@ class IronMineResumeTests(unittest.TestCase):
                 self.assertFalse(any(s["op"] == "move_to" and tuple(s["pos"]) in TRAIL[1:] for s in steps))
                 self.assertEqual(steps[-1]["op"], "dig")
                 self.assertNotEqual(tuple(steps[-1]["pos"]), FIRST_CUT)
+
+    def test_navigation_blacklist_skips_entrance_without_moving(self):
+        world = ResumeWorld()
+        ex, state = world.return_and_restock()
+        status = state.refresh_status(world, max_age_s=0)
+        # Segmented movement is still cooling this entry even though the trail is eligible again.
+        voxel_cache_for(state).mark_unreachable(
+            _HOP_BLACKLIST, _hop_cluster(block_cell(ENTRY)), dimension="overworld", ttl_s=120.0,
+        )
+
+        def resume():
+            result = yield from resume_iron_mine_trail(ex, state, status, excluded=(), flooded_chunks=())
+            self.assertIsNone(result)
+
+        steps = drive(resume(), ex)
+        self.assertEqual(steps, [])
+        self.assertFalse(any(op == "move_to" for op, _ in world.calls))
+
+    def test_failed_approach_without_displacement_uses_normal_shaft_entry(self):
+        alternate = (0, 96, 9)
+        alternate_cut = (1, 97, 9)
+        for anchor in ("primary", "camp"):
+            with self.subTest(anchor=anchor):
+                world = ResumeWorld()
+                ex, state = world.return_and_restock()
+                world.blocks.update({
+                    (0, 95, 9): "grass_block",
+                    (1, 94, 9): "stone",
+                    (1, 96, 9): "stone",
+                    alternate_cut: "stone",
+                })
+                if anchor == "primary":
+                    memo_for(state).set_mine_shaft(alternate)
+                else:
+                    memo_for(state).set_camp(alternate, mine_entry=alternate)
+                world.refuse = ENTRY
+
+                steps = through_first_cut(ex, state)
+
+                self.assertIn(alternate, [block_cell(s["pos"]) for s in steps if s["op"] == "move_to"])
+                self.assertEqual(tuple(steps[-1]["pos"]), alternate_cut)
+
+    def test_stalled_first_descent_does_not_open_a_new_shaft_at_reached_entry(self):
+        world = ResumeWorld()
+        ex, state = world.return_and_restock()
+        world.refuse = TRAIL[4]
+
+        with self.assertRaises(Replan):
+            through_first_cut(ex, state)
+
+        self.assertEqual(tuple(state.pos), ENTRY)
+        self.assertFalse(any(op == "dig" for op, _ in world.calls))
 
     def test_scope_change_during_reentry_stops_before_digging_or_descent(self):
         world = ResumeWorld()

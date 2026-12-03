@@ -37,7 +37,10 @@ from .items import (
     total_placeable,
 )
 from .mining import CARDINALS, SOLID_SUPPORT, matches_fluid, prepare_mining_pick
-from .nav import NavRouteBlocked, StepUpOverlap, _held_tool_name, move_segmented, overlaps_player_aabb, step_up_1x2
+from .nav import (
+    NavRouteBlocked, StepUpOverlap, _held_tool_name, is_hop_cluster_blocked, move_segmented,
+    overlaps_player_aabb, step_up_1x2,
+)
 from .nav_control import available as control_available, control_climb_stair, stair_recenter_target
 from .observations import refresh_inventory as _fresh_inventory
 from .ore_ledger import pickaxe_for_ore, record_ore_observations, required_picks_for_ore
@@ -556,7 +559,7 @@ def _dry_stance(st: Mapping[str, Any]) -> bool:
 class MineTrailResume(NamedTuple):
     status: dict
     target: Cell | None
-    route: Sequence[Cell] = ()
+    route: Sequence[Cell]
 
 
 def iron_reentry_stance_safe(st: dict) -> bool:
@@ -591,7 +594,7 @@ def resume_iron_mine_trail(
     ex: Executor, state: State, status: dict, *,
     excluded: Collection[Cell], flooded_chunks: Collection[tuple[int, int]],
 ) -> Generator[dict, None, MineTrailResume | None]:
-    """Try one surface-connected dry route. Reobserve each group before walking it."""
+    """Recheck one dry route in groups; return a route only after reaching its tail."""
     log = _trail_log(state)
     if log is None or not iron_reentry_stance_safe(status) or state.is_in_sealed_shelter():
         return None
@@ -608,6 +611,7 @@ def resume_iron_mine_trail(
         entry, tail = candidate.waypoints[0], candidate.waypoints[-1]
         entry_dist = math.dist(cur, entry)
         if (entry_dist > _IRON_REENTRY_RADIUS
+                or is_hop_cluster_blocked(state, entry, dimension=dim)
                 or any((x // 16, z // 16) in flooded_chunks for x, _, z in map(block_cell, candidate.waypoints))):
             continue
         ore = memo.nearest_iron_for_mine_tail(tail, dimension=dim, radius=_IRON_TAIL_RADIUS,
@@ -640,11 +644,12 @@ def resume_iron_mine_trail(
             raise Replan("沿旧铁矿阶梯下井未确认安全落脚")
         return after
 
-    def route_miss(after: dict, pos: Cell) -> MineTrailResume:
+    def route_miss(after: dict, pos: Cell) -> None:
         trail.resume_after = monotonic() + _TRAIL_ENTRY_COOLDOWN_S
-        if block_cell(after["pos"]) not in (block_cell(cur), route[0]):
-            raise Replan(f"旧铁矿阶梯到 {pos} 受阻，停止下降并重新规划")
-        return MineTrailResume(after, None)
+        # Only fall through to normal shaft selection from the original cell.
+        if block_cell(after["pos"]) == block_cell(cur):
+            return None
+        raise Replan(f"旧铁矿阶梯到 {pos} 受阻，停止下降并重新规划")
 
     route = list(map(block_cell, trail.waypoints))
     i = 0
@@ -661,7 +666,6 @@ def resume_iron_mine_trail(
             return route_miss(status, route[end])
         check_context()
         if i == 0:
-            card_hit("C-319", "以近矿干井的实走阶梯替代地表重开")
             try:
                 for step in move_segmented(ex, state, trail.waypoints[0], rng=0.4):
                     yield step

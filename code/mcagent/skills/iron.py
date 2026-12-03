@@ -2240,9 +2240,12 @@ class SmeltIron(Skill):
         resumed = None if new_shaft or anchored_lease else (yield from resume_iron_mine_trail(
             ex, state, st0, excluded=excluded.points - excluded.walk_failed, flooded_chunks=flooded_chunks,
         ))
-        resume_target = None if resumed is None else resumed.target
         if resumed is not None:
             st0 = resumed.status
+            resume_target, resume_route = resumed.target, resumed.route
+            card_hit("C-319", "已沿旧干井抵达末端，从原矿道接续探铁")
+        else:
+            resume_target, resume_route = None, ()
         cur0 = st0.get("pos") or state.pos
         start = block_cell(cur0)
         start_y = start[1]
@@ -2285,17 +2288,16 @@ class SmeltIron(Skill):
             # navigate_to_shaft prefers the primary even when a camp entry is present.
             existing_shaft, new_shaft = None, True
         track_primary = (
-            resumed is None or existing_shaft is None or (
-                bool(resumed.route) and resumed.route[0] == block_cell(existing_shaft["entry"])
-            )
+            not resume_route or existing_shaft is None
+            or resume_route[0] == block_cell(existing_shaft["entry"])
         )
         entry = existing_shaft["entry"] if existing_shaft is not None else (camp or {}).get("mine_entry")
-        if resumed is None and entry is not None and _iron_route_cooling(state, entry, dim):
+        if not resume_route and entry is not None and _iron_route_cooling(state, entry, dim):
             card_hit("C-339", "绕过仍在冷却的井口，另选探矿起点")
             track_primary = existing_shaft is None
             existing_shaft = camp = None
         approach_entry = None
-        if not anchored_lease and resumed is None and existing_shaft is not None:
+        if not anchored_lease and not resume_route and existing_shaft is not None:
             low_pos = existing_shaft["lowest_pos"]
             entry_pos = existing_shaft["entry"]
             low_chunk = (int(low_pos[0]) // 16, int(low_pos[2]) // 16)
@@ -2305,7 +2307,7 @@ class SmeltIron(Skill):
                 anchor = low_pos if int(existing_shaft["lowest_y"]) >= SHALLOW_IRON_Y - 4 else entry_pos
                 if 3.0 < math.dist(start, anchor) <= 64.0:
                     approach_entry = entry_pos
-        elif not anchored_lease and resumed is None and camp is not None and camp.get("mine_entry") is not None:
+        elif not anchored_lease and not resume_route and camp is not None and camp.get("mine_entry") is not None:
             me = tuple(camp["mine_entry"])
             me_chunk = (int(me[0]) // 16, int(me[2]) // 16)
             if (me_chunk not in flooded_chunks and me_chunk not in exhausted_shafts
@@ -2363,7 +2365,7 @@ class SmeltIron(Skill):
             return False
 
         max_steps = _prospect_step_limit(start_y, long_trip)
-        visited = {(x, z) for x, _, z in resumed.route} if resumed else set()
+        visited = {(x, z) for x, _, z in resume_route}
         completed_steps = 0
         shaft_start_step = 0
         backtracks = 0
@@ -2376,7 +2378,7 @@ class SmeltIron(Skill):
         else:
             heading = self._initial_heading(start, excluded.points)
         waypoints: list[list[float]] = [[start[0] + 0.5, float(start_y), start[2] + 0.5]]
-        surface_entry = not (resumed and resumed.route) and _batch_footing(st0) and has_open_mine_ceiling(ex, cur0)
+        surface_entry = not resume_route and _batch_footing(st0) and has_open_mine_ceiling(ex, cur0)
 
         def remember_trail(*, dry: bool = True) -> None:
             record_mine_trail(state, waypoints, scope=trail_scope, dry_descent=dry, surface_entry=surface_entry)
@@ -2404,9 +2406,8 @@ class SmeltIron(Skill):
             return None
 
         reach_mod = _reach_mod()
-        if resumed is not None and resumed.route:
-            if (observed := observe_step(st0)) is not None:
-                return observed
+        if resume_route and (observed := observe_step(st0)) is not None:
+            return observed
         stance_retries = 0
         try:
             while completed_steps < max_steps:
