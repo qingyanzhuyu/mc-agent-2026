@@ -140,12 +140,10 @@ def _guard(ex: Executor, pos: Pos, dx: float, dz: float, reach: float, *,
     sx, sz = tx - ix, tz - iz
     swept = _sweep(pos, dx, dz, reach)
     names = {} if seen is None else seen
-    shallow_side_floors: list[Cell] = []
     top = max(y + 4, ty + 4) if dry_runout else y + (4 if jump else 2)
     _read_names(ex, [(x, h, z) for x, z in sorted(swept)
                      for h in range(y - (2 if unstick or ty != y else 1), top)], names)
-    flat_walk = ty == y and not (jump or swim)
-    start_cols = _sweep(pos) if flat_walk or unstick or ty < y else ()
+    start_cols = _sweep(pos) if unstick or ty < y else ()
     for x, z in swept:
         tread = landing is not None and (x, z) == (tx, tz)
         past = (x - tx) * sx + (z - tz) * sz > 0
@@ -154,9 +152,9 @@ def _guard(ex: Executor, pos: Pos, dx: float, dz: float, reach: float, *,
         floor, feet, head = (names[x, h, z] for h in (fy - 1, fy, fy + 1))
         if protected_fn and (x, z) != (ix, iz) and any(protected_fn([x, h, z]) for h in (fy, fy + 1)):
             return False
-        leaving_side = (not lip and (x, z) in start_cols
-                        and ((ix - x) * dx > 0 or (iz - z) * dz > 0))
-        if ((unstick or ty < y) and leaving_side and _full(feet) and head in _OPEN
+        if (not lip and (x, z) in start_cols and _full(feet) and head in _OPEN
+                and ((x < ix and dx > 0) or (x > ix and dx < 0)
+                     or (z < iz and dz > 0) or (z > iz and dz < 0))
                 and (not jump or names[x, y + 2, z] in _OPEN)):
             # Leaving an already-overlapped solid side (e.g. the leaf that held an
             # off-center stance). The footprint moves monotonically away from it.
@@ -188,20 +186,10 @@ def _guard(ex: Executor, pos: Pos, dx: float, dz: float, reach: float, *,
                 feet in CONTACT_FIRE_BLOCKS and (x, fy, z) in leaving_fire
             )
             head_clear = head in _OPEN or (head in CONTACT_FIRE_BLOCKS and (x, fy + 1, z) in leaving_fire)
-            if (flat_walk and not unstick and leaving_side and floor in _OPEN
-                    and feet_clear and head_clear):
-                # Check the lower supports in one batch after the rest of the sweep passes.
-                shallow_side_floors.append((x, y - 2, z))
-                shallow = True
             if not (_full(floor) or shallow) or not feet_clear or not head_clear:
                 return False
             if ty < y and lip and names[x, y + 1, z] not in _OPEN:
                 return False
-    if shallow_side_floors:
-        _read_names(ex, shallow_side_floors, names)
-        if not all(_full(names[cell]) for cell in shallow_side_floors):
-            return False
-        card_hit("C-462", "平地短控远离擦边侧格，已确认低一格实底")
     return True
 
 
