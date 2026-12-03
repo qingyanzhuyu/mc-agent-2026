@@ -452,6 +452,7 @@ def _find_or_place_stations(
     newly_placed: Optional[set[tuple[int, int, int]]] = None, deadline: float = math.inf,
     unleased: FurnaceLeaseBook | None = None,
     available: Callable[[tuple[int, int, int]], bool] | None = None,
+    on_placement_failure: Callable[[str], None] | None = None,
 ):
     st = state.refresh_status(ex.client, max_age_s=0)
     dim, memo = _state_dim(st), memo_for(state)
@@ -494,6 +495,7 @@ def _find_or_place_stations(
                 if available is not None and not available(cell):
                     continue
                 found[cell] = kind
+    place_failure = ""
     if not found and st.get("pos") and (item := next((n for n in allowed if state.count(n) > 0), None)):
         for cand in _neighbors(_cell(st["pos"])):
             if monotonic() >= deadline:
@@ -507,6 +509,8 @@ def _find_or_place_stations(
                     code, _ = failure(exc)
                     if code in ("interrupted", "dead") or "抢占" in str(exc):
                         raise
+                    if on_placement_failure is not None:
+                        place_failure = f"{item} 放置失败（{code}）：{exc}"
                     yield rec("place", item=item, pos=list(cand), error_code=code)
                     continue
                 memo.record_station(item, cand, dimension=dim)
@@ -514,6 +518,8 @@ def _find_or_place_stations(
                 if newly_placed is not None:
                     newly_placed.add(tuple(cand))
                 break
+        if not found and place_failure and on_placement_failure is not None:
+            on_placement_failure(place_failure)
     st = state.refresh_status(ex.client, max_age_s=0)
     order = {name: idx for idx, name in enumerate(allowed)}
     return sorted(((k, p) for p, k in found.items()), key=lambda r: (order.get(r[0], 9), eye_to_block_dist(st, r[1])))
@@ -566,6 +572,7 @@ class GatherFood(Skill):
         self._before_restore, self._before_effective, self._before_cooked, self._loaded_furnace = 0, 0, 0, False
         self._planted_wheat = False
         self._before_hay_restore = 0
+        self._cook_block_reason = ""
         self._lease_pickup_failure = ""
         self._lease_unreachable = False
         self._window_deferred = False
@@ -579,6 +586,18 @@ class GatherFood(Skill):
             return cooked_food_count(state)
         return effective_food_restore(state) if self.args["cook"] else inventory_food_restore(state)
 
+    def _ready_food_stock(self, state) -> int:
+        if self.args["target_cooked"] or not self.args["cook"]:
+            return self._food_stock(state)
+        return cooked_food_restore(state)
+
+    def _target_reached(self, state) -> bool:
+        if self._ready_food_stock(state) >= self._target:
+            return True
+        # Raw meat and pending leases predict future stock; they are not proof of work this run.
+        return (self.args["cook"] and not self.args["target_cooked"]
+                and self._food_stock(state) >= self._target and self._made_progress(state))
+
     def can_start(self, state) -> bool:
         st = state.snapshot()
         if self.args["hay_only"]:
@@ -590,7 +609,7 @@ class GatherFood(Skill):
                             needs_wool_for_bed(state, accept_shears=False)
                             and wool_opportunity(state, st, allow_landmark=True)
                         )))
-        if self.args["target_cooked"] and self._food_stock(state) >= self._target:
+        if self.args["target_cooked"] and self._ready_food_stock(state) >= self._target:
             return False
         if (shelter := shelter_at_stance(state, st)) is not None:
             from .shelter_work import shelter_food_ready
@@ -616,7 +635,7 @@ class GatherFood(Skill):
             return True
         if self.args["cook"] and (
             has_ready_food_lease(state)
-            or (has_cookable_food(state) and cooked_food_restore(state) < self._target)
+            or (has_cookable_food(state) and self._ready_food_stock(state) < self._target)
         ):
             return True
         return self._can_top_up_wool(state, st)
@@ -671,11 +690,16 @@ class GatherFood(Skill):
                 "熟食炉开窗未就绪，待短暂冷却后重试", missing_predicate="station_ready:furnace",
                 searched_volume="附近熔炉或烟熏炉", wake_on="cooldown", retry_after_s=_FOOD_WINDOW_BACKOFF_S,
             )
+        wake = "food_lease_ready" if self._lease_unreachable else "chunk_moved"
+        retry_after_s = 0.0
+        if self._cook_block_reason:
+            card_hit("C-728", "放炉失败且本趟无进度，暂停原地重试")
+            wake, retry_after_s = "cooldown", self.cooldown_s
         raise EnvBlocked(
-            self._lease_pickup_failure or "未能装炉烹煮食物或取回熟食",
+            self._cook_block_reason or self._lease_pickup_failure or "未能装炉烹煮食物或取回熟食",
             missing_predicate="station_ready:furnace",
             searched_volume="半径 16 格熔炉或烟熏炉、已知工作站与就绪租约",
-            wake_on="food_lease_ready" if self._lease_unreachable else "chunk_moved",
+            wake_on=wake, retry_after_s=retry_after_s,
         )
 
     def _open_food_window(self, ex, state, target: dict, deadline: float):
@@ -770,6 +794,10 @@ class GatherFood(Skill):
                     card_hit("C-300", "确认熟食炉不可达，按炉记录可达性退避")
             self._lease_pickup_failure = f"熟食熔炉 {lease.pos} 无法到达交互距离"
 
+    def _record_cook_placement_failure(self, reason: str) -> None:
+        self._cook_block_reason = reason
+        card_hit("C-728", "尝试放熟食炉失败且没有可用候选，保留放置错误")
+
     def _cook_food(self, ex, state, deadline: float, *, input_item=None):
         if not self.args["cook"] or monotonic() >= deadline:
             return
@@ -800,6 +828,7 @@ class GatherFood(Skill):
                 stations = yield from _find_or_place_stations(
                     ex, state, "furnace", _FOOD_STATIONS, self.name,
                     newly_placed=newly_placed_furnaces, deadline=deadline, unleased=book, available=available,
+                    on_placement_failure=self._record_cook_placement_failure,
                 )
                 if not stations:
                     break
@@ -899,7 +928,7 @@ class GatherFood(Skill):
                 )
             return
         if (self.args["hunt"] and is_night_shelter_window(state.refresh_status(ex.client, max_age_s=0))
-                and not self._made_progress(state)):
+                and not (self._made_progress(state) or self._target_reached(state))):
             if self._window_deferred or self._lease_unreachable:
                 card_hit("C-725", "夜间烹煮失败保留开窗冷却或租约唤醒")
             self._raise_cooking_blocked()
@@ -1212,7 +1241,7 @@ class GatherFood(Skill):
                 break
             if eid in attempted:
                 continue
-            extra = hunted >= _BASE_HUNT_ANIMALS or self._food_stock(state) >= self._target
+            extra = hunted >= _BASE_HUNT_ANIMALS or self._target_reached(state)
             if extra and (eid not in herd or empty_slot_count(state) == 0 or not _daylight_clear(state.snapshot())):
                 continue
             check_preempted(ex, state, epoch)
@@ -1254,7 +1283,7 @@ class GatherFood(Skill):
             )
 
     def _craft_hay(self, ex, state, deadline: float):
-        if not _hay_restore(state) or self._food_stock(state) >= self._target or monotonic() >= deadline:
+        if not _hay_restore(state) or self._target_reached(state) or monotonic() >= deadline:
             return
         if (wheat := state.count("wheat")) < 3:
             if not (yield from self._try_food_craft(ex, "wheat")):
@@ -1272,7 +1301,7 @@ class GatherFood(Skill):
         for _, pos in tables:
             if not (yield from _reach_block(ex, state, pos, STATION_EYE_REACH, deadline=deadline)):
                 continue
-            while monotonic() < deadline and self._food_stock(state) < self._target:
+            while monotonic() < deadline and not self._target_reached(state):
                 if (wheat := state.count("wheat")) < 3:
                     if not state.count("hay_block"):
                         break
@@ -1516,6 +1545,7 @@ class GatherFood(Skill):
             self._before_effective = effective_food_restore(state)
         self._before_cooked, self._loaded_furnace = cooked_food_count(state), False
         self._planted_wheat = False
+        self._cook_block_reason = ""
         self._lease_pickup_failure = ""
         self._lease_unreachable = False
         self._window_deferred = False
@@ -1537,16 +1567,19 @@ class GatherFood(Skill):
         hunt = self.args["hunt"]
         if hunt:
             st = state.refresh_status(ex.client, max_age_s=0)
-        if not hunt or is_night_shelter_window(st):
-            if not self._made_progress(state):
+        night = hunt and is_night_shelter_window(st)
+        if not hunt or night:
+            if not self._made_progress(state) and not (night and self._target_reached(state)):
                 if hunt:
                     card_hit("C-725", "夜间跳过狩猎且烹煮无进展，改为环境挂起")
                 self._raise_cooking_blocked()
             return
-        if self._food_stock(state) >= self._target:
+        if self._target_reached(state):
             if not portion_target:
                 yield from self._top_up_wool(ex, state, deadline)
         else:
+            if self.args["cook"] and not portion_target and self._food_stock(state) >= self._target:
+                card_hit("C-728", "有效底仓虽达标但熟食不足且无本趟进度，继续白天补粮")
             drops = FOOD_RESTORE
             if portion_target:
                 drops = _COOKED_TARGET_DROPS if self.args["cook"] else COOKED_FOODS
@@ -1566,10 +1599,10 @@ class GatherFood(Skill):
                 static_deadline = min(hunt_deadline, monotonic() + _STATIC_FOOD_BUDGET_S)
                 yield from collect_visible_drops(ex, state, drops, deadline=static_deadline,
                                                  radius=_STATIC_FOOD_RADIUS, max_targets=1)
-                if self._food_stock(state) < self._target:
+                if not self._target_reached(state):
                     yield from self._gather_hay_and_berries(ex, state, static_deadline)
                     yield from self._craft_hay(ex, state, hunt_deadline)
-                if self._food_stock(state) >= self._target:
+                if self._target_reached(state):
                     if not portion_target:
                         yield from self._top_up_wool(ex, state, hunt_deadline, attempted=attempted, hunted=hunted)
                     return
@@ -1591,7 +1624,7 @@ class GatherFood(Skill):
                 if not fish_ready and not self._made_progress(state):
                     yield from self._gather_berries(ex, state, min(hunt_deadline, monotonic() + _STATIC_FOOD_BUDGET_S),
                                                    local_only=underground)
-                    if self._food_stock(state) >= self._target or (underground and self._made_progress(state)):
+                    if self._target_reached(state) or (underground and self._made_progress(state)):
                         return
                 if attempt == 0:
                     underground0 = underground
@@ -1605,7 +1638,7 @@ class GatherFood(Skill):
                     )
                     if scan_empty is not None:
                         empty_scan = scan_empty and empty_scan is not False
-                    if not portion_target and not stuck and self._food_stock(state) >= self._target:
+                    if not portion_target and not stuck and self._target_reached(state):
                         yield from self._top_up_wool(ex, state, hunt_deadline, attempted=attempted, hunted=hunted)
                     if hunted > previous_hunted and raw_meat_count(state) > 0:
                         yield from self._cook_food(ex, state, deadline)
@@ -1637,7 +1670,7 @@ class GatherFood(Skill):
                             yield from self._gather_berries(ex, state, fruit_deadline, local_only=False)
                         if not self._made_progress(state):
                             yield from self._gather_apples(ex, state, fruit_deadline)
-                if self._made_progress(state) or self._planted_wheat or self._food_stock(state) >= self._target:
+                if self._planted_wheat or self._made_progress(state) or self._target_reached(state):
                     return
                 if underground:
                     if attempt == 1 and not underground0 and landmark_moved:
@@ -1692,6 +1725,6 @@ class GatherFood(Skill):
                           or wool_total(state) > self._before_wool) else "未拾到羊毛"
         if self._planted_wheat:
             return ""
-        if (self.args["target_cooked"] or self.args["hunt"] or not self.args["cook"]) and self._food_stock(state) >= self._target:
+        if (self.args["target_cooked"] or self.args["hunt"] or not self.args["cook"]) and self._target_reached(state):
             return ""
         return "" if self._made_progress(state) else "补粮结束后食物回复量与熟食均未增加且未装炉"

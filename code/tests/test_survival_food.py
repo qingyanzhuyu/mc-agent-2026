@@ -15,7 +15,7 @@ from mcagent.skills.base import rec
 from mcagent.skills.combat_control import ChaseResult
 from mcagent.skills.field import place_block
 from mcagent.skills.furnace_lease import lease_book_for
-from mcagent.skills.survival_food import GatherFood
+from mcagent.skills.survival_food import GatherFood, cooked_food_restore, effective_food_restore
 from mcagent.skills.testing import drive
 from mcagent.skills.world_memo import memo_for
 from test_sprint1_survival_food import FoodWorld, _animal
@@ -83,6 +83,21 @@ class TestFurnacePlacement(unittest.TestCase):
 
         self.assertEqual(world.blocks[pos], "crafting_table")
         self.assertEqual(ex.acts, ["dig"])
+
+    def test_blocked_furnace_falls_back_to_daytime_hunt_even_with_enough_raw_stock(self):
+        world = FoodWorld(
+            items={"mutton": 3, "coal": 1, "furnace": 1, "stone_sword": 1, "white_wool": 3},
+            entities=[_animal("cow", 1, (2.5, 64, 0.5))],
+        )
+        ex, state = world.session()
+        skill = GatherFood(target_restore=16, cook=True, hunt=True)
+        self.assertTrue(skill.can_start(state))
+
+        with patch.object(world, "place", side_effect=ApiError("blocked_by_self")):
+            drive(skill, ex, state)
+
+        self.assertEqual(state.count("beef"), 2)
+        self.assertEqual(skill.verify_done(state), "")
 
 
 class TestStaticHunting(unittest.TestCase):
@@ -322,33 +337,41 @@ class TestHuntSafety(unittest.TestCase):
 
 class TestNightCooking(unittest.TestCase):
     def test_furnace_collision_after_dusk_suspends_hunt_at_same_stance(self):
-        world = FoodWorld(items={"beef": 2, "coal": 1, "furnace": 1},
-                          entities=[_animal("cow", 1, (3.5, 64, 0.5))])
+        world = FoodWorld(items={"mutton": 3, "coal": 1, "furnace": 1, "stone_sword": 1},
+                          entities=[_animal("cow", 1, (2.5, 64, 0.5))])
         ex, state = world.session()
         now = 100.0
         planner = CampaignPlanner(mode="focus", focus_skill="gather_food", clock=lambda: now,
                                   focus_args={"target_restore": 16, "cook": True, "hunt": True})
+        self.assertGreaterEqual(effective_food_restore(state), 16)
+        self.assertLess(cooked_food_restore(state), 16)
         skill = planner.select(state, []).skill
         self.assertIsInstance(skill, GatherFood)
 
         # The dispatch was legal in daylight; the night window opens before execution.
         world.st["time_of_day"] = 13000
         with patch.object(world, "place", side_effect=ApiError("blocked_by_self")) as place:
-            with self.assertRaises(EnvBlocked) as blocked:
+            with self.assertRaisesRegex(EnvBlocked, "blocked_by_self") as blocked:
                 drive(skill, ex, state)
             self.assertTrue(any(call.args[0] == "furnace" for call in place.call_args_list))
 
         self.assertEqual(blocked.exception.missing_predicate, "station_ready:furnace")
-        self.assertEqual(blocked.exception.wake_on, "chunk_moved")
+        self.assertEqual(blocked.exception.wake_on, "cooldown")
+        self.assertEqual(blocked.exception.retry_after_s, skill.cooldown_s)
+        self.assertNotIn("window_act", ex.acts)
         self.assertNotIn("attack", ex.acts)
+        self.assertNotEqual(skill.verify_done(state), "")
         planner.record_environment_block(skill, blocked.exception, state)
-        for now in (100.01, 100.02):
+        for offset in (0.005, 0.010, 0.015, 0.020, 0.025, 0.030):
+            now = 100.0 + offset
             self.assertIsNone(planner.select(state, []).skill)
 
         # Even if daylight permits hunting again, the same-site failure is still recorded.
         world.st["time_of_day"] = 1000
         state.set_status(world.status())
         self.assertIsNone(planner.select(state, []).skill)
+        now = 100.0 + skill.cooldown_s
+        self.assertIsInstance(planner.select(state, []).skill, GatherFood)
 
     def test_night_dispatch_rejects_mixed_mode_but_leaves_cook_only_available(self):
         _, state = FoodWorld(items={"beef": 1, "coal": 1, "furnace": 1}, time_of_day=13000).session()
