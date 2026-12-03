@@ -19,7 +19,9 @@ import math
 import time
 import unittest
 from typing import Any, Callable, Optional
+from unittest.mock import patch
 
+from mcagent.loop.policy import RulePlanner
 from mcagent.runtime import (
     Executor,
     Replan,
@@ -34,6 +36,7 @@ from mcagent.runtime import (
 from mcagent.skills.base import _COOLDOWN
 from mcagent.skills.escape import _pick_cliff_safe_yaw, _try_seal_underground_tunnel, escape_hazard_step
 from mcagent.skills.safety_escape import EmergencyEscape
+from mcagent.skills.surface_return import remember_underground
 from mcagent.skills.testing import CountingExecutor, GridWorld, drive
 from mcagent.skills.voxel_cache import reset_all_voxel_caches, voxel_cache_for
 
@@ -557,6 +560,82 @@ class Sprint1SkillsEscapeTests(unittest.TestCase):
         self.assertEqual(sorted(s["pos"] for s in steps_64 if s), [[1, 64, 0], [1, 65, 0]])
         self.assertTrue(all(s and s.get("tunnel_seal") is True for s in steps_64))
         self.assertEqual(skill_64.verify_done(st_64), "")
+
+    def _completed_tunnel_seal(self, name="zombie"):
+        class SealWorld(_Sprint1World):
+            def get_entities(self, radius=32, types=None):
+                return {"entities": self.hostiles}
+
+        # The enderman in G-1849 stood two blocks lower, on the far side of the seal.
+        threat_pos = [-1.7, 88.0, 0.4] if name == "enderman" else [-2.4, 90.0, 0.5]
+        threat = {"id": 17, "name": name, "dist": 3.1}
+        world = SealWorld(
+            pos=(0.7, 90.0, 0.5), blocks=_tunnel_1x2_blocks(fy=90),
+            items={"cobblestone": 4}, nearest_hostile=threat,
+        )
+        world.hostiles = [{**threat, "type": "hostile", "pos": threat_pos}]
+        ex, state = world.session()
+        planner = RulePlanner(station_client=world, target_goal="smelt_iron")
+        skill = EmergencyEscape(intent="flee")
+        drive(skill, ex, state)
+        self.assertEqual(ex.acts, ["place", "place"])
+        self.assertEqual(skill.verify_done(state), "")
+        remember_underground(state)
+        return world, ex, state, planner
+
+    def test_tunnel_seal_suppresses_stale_flee_and_keeps_both_blocks_on_direct_retry(self):
+        for name in ("enderman", "zombie"):
+            with self.subTest(name=name):
+                world, ex, state, planner = self._completed_tunnel_seal(name)
+                state.set_safety_intent({"kind": "flee", "severity": "urgent", "hostile": name})
+                self.assertIsNone(planner.choose_urgent_survival_or_safe_mode(state))
+                retry = EmergencyEscape(intent="flee")
+                drive(retry, ex, state)
+                self.assertEqual(retry.verify_done(state), "")
+                self.assertEqual(ex.acts, ["place", "place"])
+                self.assertEqual(world.blocks[(-1, 90, 0)], "cobblestone")
+                self.assertEqual(world.blocks[(-1, 91, 0)], "cobblestone")
+
+    def test_tunnel_seal_does_not_mask_reopened_wall_or_changed_threat(self):
+        for cause in ("dig", "moved", "different_id", "second_mob", "new_hurt", "receipt", "lower_hp", "expired"):
+            with self.subTest(cause=cause):
+                world, ex, state, planner = self._completed_tunnel_seal()
+                if cause == "dig":
+                    ex.dig([-1, 91, 0])
+                elif cause == "moved":
+                    # Same ID and distance, but now on our side of the wall.
+                    world.hostiles[0]["pos"] = [3.8, 90.0, 0.5]
+                elif cause == "different_id":
+                    world.st["nearest_hostile"] = {**world.st["nearest_hostile"], "id": 18}
+                    world.hostiles[0]["id"] = 18
+                elif cause == "second_mob":
+                    world.hostiles.append({
+                        "id": 18, "name": "creeper", "type": "hostile", "dist": 4.0, "pos": [4.7, 90.0, 0.5],
+                    })
+                elif cause == "new_hurt":
+                    state.last_hurt_at = time.monotonic()
+                elif cause == "receipt":
+                    planner.record_close_hurt_receipt(state, {
+                        "nearest_hostile": world.st["nearest_hostile"], "health": 17.0,
+                    })
+                elif cause == "lower_hp":
+                    world.st["health"] = 17.0
+                state.set_status(world.status())
+                if cause == "expired":
+                    with patch("mcagent.skills.tunnel_seal.monotonic", return_value=time.monotonic() + 30):
+                        decision = planner.choose_urgent_survival_or_safe_mode(state)
+                else:
+                    decision = planner.choose_urgent_survival_or_safe_mode(state)
+                self.assertIsInstance(decision.skill if decision else None, EmergencyEscape)
+                self.assertEqual(decision.skill.args["intent"], "flee")
+
+    def test_tunnel_seal_does_not_mask_lava(self):
+        world, _, state, planner = self._completed_tunnel_seal()
+        world.st["in_lava"] = True
+        state.set_status(world.status())
+        decision = planner.choose_urgent_survival_or_safe_mode(state)
+        self.assertIsInstance(decision.skill if decision else None, EmergencyEscape)
+        self.assertEqual(decision.skill.args["intent"], "douse")
 
     def test_scenario_b_open_cavern_missing_side_wall_falls_through_to_flee_move(self) -> None:
         blocks = _tunnel_1x2_blocks(fy=20, x_range=range(-25, 10), left_wall=False, right_wall=True, ceiling=True)

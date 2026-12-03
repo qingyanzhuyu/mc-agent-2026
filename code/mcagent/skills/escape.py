@@ -33,6 +33,7 @@ from .mining import SOLID_SUPPORT
 from .ocean_surface import SEA_SURFACE_Y, deep_ocean_surface_keys
 from .sightline import DIG_EYE_REACH, block_cell, can_reach_block, eye_pos, eye_to_block_dist, voxel_line_cells
 from .terrain_scan import OCCLUDED, has_terrain_view, section_block, section_names, terrain_block, terrain_blocks
+from .tunnel_seal import TunnelSeal, tunnel_hostile_isolated
 from .voxel_cache import has_batch_get_blocks, voxel_cache_for
 from .world_memo import memo_for
 
@@ -2778,6 +2779,12 @@ def _try_seal_underground_tunnel(
     if not (left_solid and right_solid):
         return False
 
+    nearest = st.get("nearest_hostile") or {}
+    hostile_id = nearest.get("id")
+    world = (state.world_scope(), state.connection_epoch)
+    hurt_at, hurt_seq = state.last_hurt_at, state.last_hurt_seq
+    health = st.get("health", 20.0)
+
     placed = 0
     for cell in (foot_cell, head_cell):
         if eye_to_block_dist(st, cell) > PLACE_EYE_REACH or total_placeable(state) < 1:
@@ -2808,7 +2815,11 @@ def _try_seal_underground_tunnel(
         st_next = _refresh_status(ex, state)
         if st_next.get("pos"):
             st = st_next
-    return placed >= 2
+    if placed < 2:
+        return False
+    if type(hostile_id) is int and type(health) in (int, float):
+        state.tunnel_seal = TunnelSeal(foot_cell, (fx, fy, fz), hostile_id, world, hurt_at, hurt_seq, health)
+    return True
 
 
 def _find_skeleton_cover_cell(
@@ -4826,6 +4837,10 @@ def escape_hazard_step(ex: "Executor", state: "State", intent: str) -> Generator
         return (yield from _douse_or_escape_lava(ex, state))
     if intent == "flee":
         st = _refresh_status(ex, state)
+        if tunnel_hostile_isolated(state, st, ex.client):
+            card_hit("C-633", "已复核双格封道仍隔开同一敌怪，跳过战斗与掘壁撤离")
+            yield rec("hold_tunnel_seal")
+            return True
         if safety_proximity_hostile(state, st, filter_neutral=False):
             from .combat_eval import counterattack_hostile, decide_combat_or_flee
 

@@ -269,6 +269,7 @@ class EmergencyEscape(Skill):
             if escape_step is not None:
                 gen = escape_step(ex, state, intent)
                 sealed_places = 0
+                held_seal = False
                 cover_ok = False
                 pit_exit = None
                 ok = False
@@ -282,6 +283,8 @@ class EmergencyEscape(Skill):
                         if isinstance(step, Mapping) and not step.get("error_code"):
                             if step.get("tunnel_seal"):
                                 sealed_places += 1
+                            if step.get("op") == "hold_tunnel_seal":
+                                held_seal = True
                             if step.get("skeleton_cover"):
                                 cover_ok = True
                             if step.get("op") == "ranged_pit_exit":
@@ -291,7 +294,7 @@ class EmergencyEscape(Skill):
                     close = getattr(gen, "close", None)
                     if callable(close):
                         close()
-                self._sealed_corridor = bool(ok and sealed_places >= 2)
+                self._sealed_corridor = bool(ok and (sealed_places >= 2 or held_seal))
                 self._pit_exit_threat = pit_exit if ok else None
                 self._cover_taken = bool(ok and cover_ok and pit_exit is None)
                 if intent == "douse" and not ok and (

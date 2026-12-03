@@ -28,6 +28,7 @@ from .client import ApiError, FATAL, REPLAN, RETRY, Client
 
 if TYPE_CHECKING:
     from .skills.terrain_view import TerrainView
+    from .skills.tunnel_seal import TunnelSeal
 
 
 OXYGEN_FULL = 20  # API §3.1, Minecraft 1.21
@@ -239,6 +240,7 @@ class State:
         self._unlinked_alive_death_mono: Optional[float] = None
         self._totem_guard: Optional[dict[str, Any]] = None
         self.sealed_shelter: Optional[dict[str, Any]] = None
+        self.tunnel_seal: TunnelSeal | None = None
         self.last_hurt_at: float = 0.0
         self.last_hurt_seq: int | None = None
         self.last_hurt_info: dict[str, Any] = {}

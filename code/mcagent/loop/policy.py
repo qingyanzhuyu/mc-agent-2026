@@ -95,6 +95,7 @@ from ..skills.survival_food import (
     inventory_food_restore,
     raw_meat_count,
 )
+from ..skills.tunnel_seal import tunnel_hostile_isolated
 from ..skills.world_memo import ALL_LOG_BLOCKS, format_memo_summary, memo_for
 from . import subgoals as subgoals_mod
 from .bed_dispatch import choose_bed_priority
@@ -363,6 +364,7 @@ def _surface_required(st: Mapping[str, Any], read_block: BlockReader | None) -> 
 
 def _extract_escape_intent(
     state: State, *, physical_only: bool = False, read_block: BlockReader | None = None,
+    hostile_isolated: bool = False,
 ) -> Optional[tuple[str, str]]:
     """提取需要立即脱险的安全意图（兼容 dict/str 格式的 `state.safety_intent` 及直读物理险情）。"""
     st = state.snapshot()
@@ -410,10 +412,10 @@ def _extract_escape_intent(
     if kind == "surface" or _low_oxygen(st, 10.0 if st.get("in_water") else 6.0):
         card_hit("C-367", "没有头部浸水证据，不按旧氧量或旧意图上浮")
 
-    if kind in _ESCAPE_INTENT_KINDS:
+    if kind in _ESCAPE_INTENT_KINDS and not (kind == "flee" and hostile_isolated):
         norm = "escape_lava" if kind in ("escape_lava", "lava") else ("flee" if kind == "void_risk" else kind)
         return norm, why or norm
-    hostile = safety_proximity_hostile(state, st)
+    hostile = {} if hostile_isolated else safety_proximity_hostile(state, st)
     if kind == "heal":
         if isinstance(hostile, Mapping) and hostile:
             hname = str(hostile.get("name") or "").removeprefix("minecraft:").strip().lower()
@@ -450,7 +452,7 @@ def _extract_escape_intent(
                 return "surface", f"in_water_hostile({hdist_w:g})"
     # A real hit can still require evasive action without any confirmed close mob.
     raw_hostile = st.get("nearest_hostile")
-    if (isinstance(raw_hostile, dict)
+    if (not hostile_isolated and isinstance(raw_hostile, dict)
             and bare(raw_hostile.get("name")).strip().lower() == "enderman" and state.get_recent_hurt()):
         for hazard in Safety(state.config).hazards(state):
             if hazard.get("hurt_triggered") and (not physical_only or hazard["severity"] == "urgent"):
@@ -468,12 +470,14 @@ def _wait_for_physical_escape(why: str) -> PlanDecision:
     return PlanDecision(None, "idle", f"物理险情未解除，等待下一拍复核退路 ({why})", safety_escape=True)
 
 
-def _is_urgent_escape_hazard(state: State, *, read_block: BlockReader | None = None) -> bool:
+def _is_urgent_escape_hazard(
+    state: State, *, read_block: BlockReader | None = None, hostile_isolated: bool = False,
+) -> bool:
     """判断当前是否存在应优先于进食与 safe_mode 的致命/贴脸敌怪抢占险情。"""
     st = state.snapshot()
     if _requires_physical_escape(st, read_block=read_block) or state.has_contact_fire(st):
         return True
-    hostile = safety_proximity_hostile(state, st)
+    hostile = {} if hostile_isolated else safety_proximity_hostile(state, st)
     if isinstance(hostile, Mapping) and hostile:
         hname = str(hostile.get("name") or "").removeprefix("minecraft:").strip().lower()
         creeper_dist = float(getattr(state.config, "creeper_urgent_dist", 5.0))
@@ -511,7 +515,7 @@ def _is_urgent_escape_hazard(state: State, *, read_block: BlockReader | None = N
             return False
         kind = str(raw.get("kind") or raw.get("intent") or "").strip().lower()
         sev = str(raw.get("severity") or "").strip().lower()
-        if sev == "urgent" and kind in _ESCAPE_INTENT_KINDS:
+        if sev == "urgent" and kind in _ESCAPE_INTENT_KINDS and not (kind == "flee" and hostile_isolated):
             return True
     return False
 
@@ -1677,6 +1681,7 @@ class RulePlanner:
 
     def record_close_hurt_receipt(self, state: State, extra: dict) -> None:
         if _close_hostile(extra.get("nearest_hostile")):
+            state.tunnel_seal = None  # A live hurt receipt can precede the /events update.
             self._close_hurt_receipt = (time.monotonic(), state.st.get("dimension"), extra)
 
     def reset_close_fight(self) -> None:
@@ -1727,9 +1732,15 @@ class RulePlanner:
     def _choose_safety_escape(
         self, state: State, *, relog_reason: Optional[str] = None, close_only: bool = False,
         read_block: BlockReader | None = None, allow_scout: bool = True,
+        hostile_isolated: bool | None = None,
     ) -> Optional[PlanDecision]:
         """派发应急或地形脱困；近敌或致命物理险情未解除时不派普通作业。"""
-        fight = self._observe_close_fight(state)
+        if hostile_isolated is None:
+            hostile_isolated = tunnel_hostile_isolated(state, state.st, self.station_client)
+        if hostile_isolated:
+            self._close_fight = None
+            card_hit("C-633", "近期封道仍隔开同一敌怪且无新增受击，不重派逃生")
+        fight = None if hostile_isolated else self._observe_close_fight(state)
         if read_block is None:
             read_block = self._read_block
         physical_hazard = _requires_physical_escape(state.st, read_block=read_block)
@@ -1737,9 +1748,11 @@ class RulePlanner:
         if close_only and fight is None and not physical_hazard and not stall_backoff:
             return None
         mine_wait = is_underground(state) or mine_exit_recovery_active(state)
-        urgent = mine_wait and _is_urgent_escape_hazard(state, read_block=read_block)
-        physical = _extract_escape_intent(state, physical_only=True, read_block=read_block) if urgent else None
-        extracted = physical or _extract_escape_intent(state, read_block=read_block)
+        urgent = mine_wait and _is_urgent_escape_hazard(state, read_block=read_block, hostile_isolated=hostile_isolated)
+        physical = _extract_escape_intent(
+            state, physical_only=True, read_block=read_block, hostile_isolated=hostile_isolated,
+        ) if urgent else None
+        extracted = physical or _extract_escape_intent(state, read_block=read_block, hostile_isolated=hostile_isolated)
         if extracted is None and relog_reason is not None:
             extracted = "flee", relog_reason
         if extracted is None and fight is not None:
@@ -2341,9 +2354,12 @@ class RulePlanner:
             return self._choose_shelter_work(state, st, shelter)
         underground = shelter is None and is_underground(state)
         # 真实近敌（含受击回执）与致命物理险情先于进食及 safe_mode 普通作业。
+        hostile_isolated = tunnel_hostile_isolated(state, st, self.station_client) if shelter is None else False
         if shelter is None:
-            urgent = _is_urgent_escape_hazard(state, read_block=read_block)
-            urgent_escape = self._choose_safety_escape(state, close_only=not urgent, read_block=read_block)
+            urgent = _is_urgent_escape_hazard(state, read_block=read_block, hostile_isolated=hostile_isolated)
+            urgent_escape = self._choose_safety_escape(
+                state, close_only=not urgent, read_block=read_block, hostile_isolated=hostile_isolated,
+            )
             if urgent_escape is not None:
                 return urgent_escape
             if urgent and (underground or mine_exit_recovery_active(state)):
@@ -2368,15 +2384,17 @@ class RulePlanner:
         if shelter is not None:
             return self._choose_shelter_work(state, st, shelter)
         if underground:
-            if _extract_escape_intent(state, read_block=read_block) is not None or state.in_safe_mode:
-                return self._choose_safety_escape(state, read_block=read_block) or PlanDecision(
+            if _extract_escape_intent(state, read_block=read_block, hostile_isolated=hostile_isolated) is not None or state.in_safe_mode:
+                return self._choose_safety_escape(
+                    state, read_block=read_block, hostile_isolated=hostile_isolated,
+                ) or PlanDecision(
                     None, "idle", "地下避险驻留",
                 )
             if not return_pending(state) and mine_exit_recovery_active(state) and can_make_local_pick(state):
                 if (recovery := self._choose_mine_exit_pick_recovery(state)) is not None:
                     return recovery
         elif mine_exit_recovery_active(state):
-            recovery = (self._choose_safety_escape(state, read_block=read_block)
+            recovery = (self._choose_safety_escape(state, read_block=read_block, hostile_isolated=hostile_isolated)
                         or self._choose_mine_exit_pick_recovery(state))
             if recovery is not None:
                 return recovery
@@ -2389,7 +2407,7 @@ class RulePlanner:
                 if (reason := _night_shelter_reason(state)) is not None:
                     if (decision := self._night_surface_guard(state, st, reason)) is not None:
                         return decision
-                return (self._choose_safety_escape(state, read_block=read_block)
+                return (self._choose_safety_escape(state, read_block=read_block, hostile_isolated=hostile_isolated)
                         or PlanDecision(None, "idle", "safe_mode 夜间避险驻留"))
             for item in ("stone_sword", "stone_pickaxe", "wooden_pickaxe"):
                 if state.count(item) < 1 and can_afford_gear(state, item, assume_no_table=True):
@@ -2413,7 +2431,7 @@ class RulePlanner:
                     if ns is not None:
                         return PlanDecision(ns, "rule", f"夜间怪群压近优先挖洞封口避险 ({ns_why})")
 
-        escape = self._choose_safety_escape(state, read_block=read_block)
+        escape = self._choose_safety_escape(state, read_block=read_block, hostile_isolated=hostile_isolated)
         if escape is not None:
             return escape
         if (not underground and not self.target_goal and is_night_shelter_window(st)
