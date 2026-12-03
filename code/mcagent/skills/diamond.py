@@ -866,10 +866,7 @@ class MineDiamond(Skill):
                 raise Replan("采钻期间切换维度或死亡，须重新核实矿道")
             if shelter is not None:
                 _require_diamond_shelter_seal(ex, state, shelter, status)
-            elif not is_night_shelter_window(status):
-                if night_work:
-                    night_work = False
-                    card_hit("C-816", "普通矿井跨黎明，解除夜工状态并继续白昼采钻")
+            if not night_work and not is_night_shelter_window(status):
                 return
             if not safe_for_night_work(state, status, clear_dist=12.0):
                 raise Replan("夜间矿道作业安全条件已变化")
