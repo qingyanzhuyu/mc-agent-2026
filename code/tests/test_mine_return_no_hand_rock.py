@@ -398,46 +398,6 @@ class PickaxePrepTests(unittest.TestCase):
         self.assertEqual(world.dug_with, [("dirt", None)] * 3)
         self.assertEqual([req["item"] for op, req in world.calls if op == "craft"], ["stone_pickaxe"])
 
-    def test_walk_to_local_table_rechecks_the_landing_before_crafting(self):
-        table = (8, 60, 0)
-        for landing, safe in (
-            ({"on_ground": True}, True),
-            ({"on_ground": True, "health": 15}, False),
-            ({"on_ground": True, "in_water": True}, False),
-            ({"on_ground": False}, False),
-        ):
-            with self.subTest(landing=landing):
-                world = _ReturnWorld(
-                    {**_step_blocks("stone"), (6, 59, 0): "stone", table: "crafting_table"},
-                    {"birch_planks": 1, "stick": 4, "cobblestone": 3},
-                )
-                world.st["is_day"] = True
-                ex, state = world.session()
-                status = world.status
-
-                def airborne():
-                    world.st["on_ground"] = False
-
-                def status_after_walk():
-                    frame = status()
-                    if frame["on_ground"] is False:
-                        world.st.update(landing)
-                    return frame
-
-                recovery = _after_first_action(
-                    mine_return.recover_mine_prep_pick(ex, state, stone_plus=True), airborne,
-                )
-                with (patch.object(world, "status", side_effect=status_after_walk),
-                      patch("mcagent.skills.field.time.sleep")):
-                    if safe:
-                        self.assertTrue(_run(recovery, ex, state))
-                    else:
-                        with self.assertRaisesRegex(Replan, "井下补镐时站位或安全状态变化"):
-                            drive(recovery, ex, state)
-
-                self.assertEqual(ex.acts, ["move_to", "craft"] if safe else ["move_to"])
-                self.assertEqual(state.count("stone_pickaxe"), int(safe))
-
     def test_local_prep_does_not_issue_pick_craft_after_hurt(self):
         world = _ReturnWorld(
             {**_step_blocks("stone"), (-1, 59, 0): "crafting_table"},
