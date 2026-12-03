@@ -1002,6 +1002,67 @@ class TestEscapeWater(unittest.TestCase):
             self.assertGreater(world.st["pos"][2], before + 0.9)
         self.assertEqual(world.move_requests, [])
 
+    def test_near_spawn_swims_out_from_under_reef_before_trying_to_surface(self) -> None:
+        start = (-0.5, 61.2, -0.5)
+        world = EscapeWorld(pos=start, blocks={(0, 63, 0): "stone"}, in_water=True, submerged=True)
+        world.find_blocks_reply = {"blocks": [{"name": "stone", "pos": [0, 63, 0]}]}
+        ex, state = world.session()
+        memo_for(state).set_spawn([0, 64, 0])
+
+        def swim(req: dict) -> None:
+            x, y, z = world.st["pos"]
+            distance = math.hypot(x - start[0], z - start[2])
+            if req.get("forward"):
+                toward_spawn = -math.sin(req["yaw"]) - math.cos(req["yaw"])
+                if world.st["submerged"] and distance < 2.5:
+                    self.assertLessEqual(toward_spawn, 1e-9)
+                    self.assertFalse(req.get("jump"))
+                if toward_spawn <= 1e-9:
+                    _swim_one_block(world, req)  # The reef blocks progress toward spawn.
+            if world.st["submerged"] and req.get("jump") and distance >= 2.5:
+                world.st["pos"][1] = y + 1.0
+                world.st["submerged"] = False
+
+        world.on_control = swim
+        _drive_result(escape_water_to_shore(ex, state, max_steps=3), ex)
+        self.assertLess(world.st["pos"][0] + world.st["pos"][2], start[0] + start[2])
+        self.assertTrue(world.st["submerged"])
+        ok, _ = _drive_result(escape_water_to_shore(ex, state, max_steps=4), ex)
+
+        self.assertFalse(ok)  # Air reached, not dry land.
+        self.assertFalse(world.st["submerged"])
+
+    def test_stalled_submerged_spawn_swim_reverses_then_tries_tangent(self) -> None:
+        world = EscapeWorld(pos=(0.5, 61.2, 0.5), in_water=True, submerged=True)
+        ex, state = world.session()
+        memo_for(state).set_spawn([0, 70, 32])
+        # The first burst advances 0.2 horizontally despite gaining height.
+        world.on_control = lambda req: (
+            world.st.update(pos=[0.5, 61.7, 0.7]) if req.get("forward") else None
+        )
+        _drive_result(escape_water_to_shore(ex, state, max_steps=2), ex)
+        world.on_control = None  # The first retreat heading stalls too.
+        _drive_result(escape_water_to_shore(ex, state, max_steps=2), ex)
+        world.on_control = lambda req: _swim_one_block(world, req) if req.get("forward") else None
+        _drive_result(escape_water_to_shore(ex, state, max_steps=2), ex)
+
+        toward, reverse, _ = (r["yaw"] for r in world.control_requests if r.get("forward"))
+        self.assertGreater(-math.cos(toward), 0.9)
+        self.assertGreater(math.cos(reverse), 0.9)
+        self.assertAlmostEqual(world.st["pos"][2], 0.7)
+        self.assertAlmostEqual(abs(world.st["pos"][0] - 0.5), 1.0)
+
+    def test_high_near_spawn_turns_swimmer_away_even_without_submerged_flag(self) -> None:
+        world = EscapeWorld(pos=(-0.5, 61.2, -0.5), in_water=True)
+        world.on_control = lambda req: _swim_one_block(world, req)
+        ex, state = world.session()
+        memo_for(state).set_spawn([0, 64, 0])
+
+        _drive_result(escape_water_to_shore(ex, state, max_steps=1), ex)
+
+        x, _, z = world.st["pos"]
+        self.assertLess(x + z, -1.0)
+
     def test_open_water_detours_when_current_carries_bot_away_from_spawn(self) -> None:
         world = EscapeWorld(in_water=True)
         ex, state = world.session()

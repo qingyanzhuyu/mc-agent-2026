@@ -60,6 +60,10 @@ _SWIM_YAWS: tuple[float, ...] = (0.0, math.pi / 2, math.pi, -math.pi / 2)
 _BLIND_SWIM_LEG_PULSES = 4
 _BLIND_SWIM_TURN = math.pi * (3 - math.sqrt(5))  # Golden angle: successive legs do not close a square.
 _SWIM_DETOURS = (0.0, math.pi / 4, -math.pi / 4, math.pi / 2, -math.pi / 2)
+_SPAWN_NEAR_DIST = 3.5
+_SPAWN_RETREAT_DIST = 2.5
+_SPAWN_MIN_SWIM_ADVANCE = 0.3
+_SPAWN_RETREAT_TURNS = (0.0, math.pi / 2, -math.pi / 2)
 _SHORE_RADAR_TYPES = (
     "grass_block", "dirt", "coarse_dirt", "podzol", "mycelium", "mud",
     "sand", "red_sand", "gravel", "stone", "sandstone", "red_sandstone", "clay",
@@ -78,6 +82,18 @@ FLEE_MIN_HORIZONTAL_PROGRESS = 0.35
 
 
 @dataclass(slots=True)
+class _SpawnRetreat:
+    origin: tuple[float, float, float]
+    away_yaw: float
+    turn: int = 0
+    cleared: bool = False
+
+    @property
+    def yaw(self) -> float:
+        return math.remainder(self.away_yaw + _SPAWN_RETREAT_TURNS[self.turn], math.tau)
+
+
+@dataclass(slots=True)
 class _OpenWaterSearch:
     scope: tuple[str, int, int]
     blind_yaw: float = 0.0
@@ -86,6 +102,8 @@ class _OpenWaterSearch:
     scan_origin: tuple[float, float, float] | None = None
     rescan_at: float = 0.0
     shore: Cell | None = None
+    spawn_stalled: bool = False
+    spawn_retreat: _SpawnRetreat | None = None
 
 
 _OPEN_WATER_SEARCHES: WeakKeyDictionary[State, _OpenWaterSearch] = WeakKeyDictionary()
@@ -594,13 +612,24 @@ def _find_offshore_stance(
 def _open_water_heading(
     ex: "Executor", state: "State", cache: Any, dim: str, pos: tuple[float, float, float] | None,
     hostile_pos: tuple[float, float, float] | None, tried_shores: set[Cell],
-) -> tuple[float, _OpenWaterSearch, bool]:
+    *, submerged: bool,
+) -> tuple[float, _OpenWaterSearch, Literal["shore", "spawn", "retreat", "blind"]]:
     scope = state.world_scope()
     search = _OPEN_WATER_SEARCHES.get(state)
     if search is None or search.scope != scope:
         search = _OPEN_WATER_SEARCHES[state] = _OpenWaterSearch(scope)
 
     if pos is not None:
+        retreat = search.spawn_retreat
+        if retreat is not None and not retreat.cleared:
+            if math.hypot(pos[0] - retreat.origin[0], pos[2] - retreat.origin[2]) < _SPAWN_RETREAT_DIST:
+                return retreat.yaw, search, "retreat"
+            retreat.cleared = True
+            search.rescan_at = 0.0
+            # With no new shore, keep going outward and resume swimming up.
+            search.blind_yaw, search.blind_pulses = retreat.yaw, 0
+            card_hit("C-467", "实测横移至少 2.5 格，重新探岸或上浮")
+
         origin = search.scan_origin
         if (origin is None or time.monotonic() >= search.rescan_at
                 or math.hypot(pos[0] - origin[0], pos[2] - origin[2]) >= 4):
@@ -612,11 +641,28 @@ def _open_water_heading(
         target = shore if shore is not None else spawn
         if target is not None:
             dx, dz = target[0] + 0.5 - pos[0], target[2] + 0.5 - pos[2]
-            if math.hypot(dx, dz) >= 1.0:
+            distance = math.hypot(dx, dz)
+            if spawn is not None:
+                near_spawn = distance < _SPAWN_NEAR_DIST
+                if submerged or (near_spawn and spawn[1] > pos[1] + 2.5):
+                    if retreat is None and (near_spawn or search.spawn_stalled):
+                        away_yaw = math.atan2(dx, dz) if distance > 1e-4 else search.blind_yaw
+                        search.spawn_retreat = retreat = _SpawnRetreat(pos, away_yaw)
+                        search.detour_idx = 0
+                        card_hit("C-467", "水下贴近出生点或朝出生点游不动，改向外横游")
+                        return retreat.yaw, search, "retreat"
+                    # Don't turn back into the obstruction before getting air.
+                    if retreat is not None:
+                        target = None
+                else:
+                    search.spawn_retreat = None
+            if target is not None and distance >= 1.0:
                 card_hit("C-388", "开阔水体朝已核验的雷达干岸游" if shore is not None else "开阔水体朝已知出生点游")
                 if search.detour_idx:
                     card_hit("C-388", "直游未向目标推进，改侧向绕游")
-                return math.atan2(-dx, -dz) + _SWIM_DETOURS[search.detour_idx], search, True
+                return math.atan2(-dx, -dz) + _SWIM_DETOURS[search.detour_idx], search, (
+                    "shore" if shore is not None else "spawn"
+                )
 
     if search.blind_pulses >= _BLIND_SWIM_LEG_PULSES:
         search.blind_yaw = math.remainder(search.blind_yaw + _BLIND_SWIM_TURN, math.tau)
@@ -630,7 +676,7 @@ def _open_water_heading(
         dx, dz = pos[0] - hostile_pos[0], pos[2] - hostile_pos[2]
         if 1e-4 < math.hypot(dx, dz) <= 16.0:
             yaw = math.atan2(-dx, -dz) + math.remainder(yaw, math.pi)
-    return yaw, search, False
+    return yaw, search, "blind"
 
 
 def _find_step_cell(
@@ -1480,8 +1526,10 @@ def escape_water_to_shore(ex: "Executor", state: "State", *, max_steps: int = 10
                 break
             else:
                 hostile_pos = _valid_vec3(nh_cur.get("pos")) if nh_cur else None
-                yaw, search, guided = _open_water_heading(ex, state, cache, dim, p_cur, hostile_pos, tried_shores)
-                ok, err_code = yield from _control_step(ex, forward=True, jump=True, yaw=yaw, ms=600)
+                yaw, search, mode = _open_water_heading(
+                    ex, state, cache, dim, p_cur, hostile_pos, tried_shores, submerged=bool(st.get("submerged")),
+                )
+                ok, err_code = yield from _control_step(ex, forward=True, jump=mode != "retreat", yaw=yaw, ms=600)
                 st = _refresh_status(ex, state)
                 if not ok and err_code == "unsupported_api":
                     control_unsupported = True
@@ -1489,10 +1537,14 @@ def escape_water_to_shore(ex: "Executor", state: "State", *, max_steps: int = 10
                     after = _valid_vec3(st.get("pos"))
                     advance = (-(after[0] - p_cur[0]) * math.sin(yaw) - (after[2] - p_cur[2]) * math.cos(yaw)
                                if after is not None and p_cur is not None else 0.0)
-                    progressed = ok and advance >= 0.4
-                    if guided:
-                        search.detour_idx = 0 if progressed else (search.detour_idx + 1) % len(_SWIM_DETOURS)
-                    elif not progressed:
+                    stalled = not ok or advance < _SPAWN_MIN_SWIM_ADVANCE
+                    search.spawn_stalled = mode == "spawn" and bool(st.get("submerged")) and stalled
+                    if mode in ("shore", "spawn"):
+                        search.detour_idx = 0 if ok and advance >= 0.4 else (search.detour_idx + 1) % len(_SWIM_DETOURS)
+                    elif mode == "retreat":
+                        if stalled and (retreat := search.spawn_retreat) is not None:
+                            retreat.turn = (retreat.turn + 1) % len(_SPAWN_RETREAT_TURNS)
+                    elif not ok or advance < 0.4:
                         search.blind_pulses = _BLIND_SWIM_LEG_PULSES
                 continue
         st = _refresh_status(ex, state)
