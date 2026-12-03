@@ -13,6 +13,7 @@ from mcagent.runtime import EnvBlocked, Replan
 from mcagent.skills import make
 from mcagent.skills.base import rec
 from mcagent.skills.combat_control import ChaseResult
+from mcagent.skills.field import place_block
 from mcagent.skills.survival_food import GatherFood
 from mcagent.skills.testing import drive
 from mcagent.skills.world_memo import memo_for
@@ -39,6 +40,48 @@ class MovingCowWorld(FoodWorld):
             if (new_pos := next(self.flee_positions, None)) is not None:
                 self.entities[0]["pos"] = new_pos
         return super().move_to(x=x, z=z, y=y, entity_id=entity_id, rng=rng, pos=pos, timeout=timeout, stop_on=stop_on)
+
+
+class TestFurnacePlacement(unittest.TestCase):
+    def test_unconfirmed_cover_dig_recovers_before_placing_furnace(self):
+        pos = (1, 64, 0)
+        for cleared in (False, True):
+            with self.subTest(cleared=cleared):
+                world = FoodWorld(pos=(0.25, 64, 0.5), blocks={pos: "leaf_litter"}, items={"furnace": 1})
+                ex, state = world.session()
+                dig = world.dig
+                first = True
+
+                def dig_with_first_miss(target, collect=True, *, stop_on=None):
+                    nonlocal first
+                    if first:
+                        first = False
+                        if cleared:
+                            dig(target, collect, stop_on=stop_on)
+                        raise ApiError("dig_unconfirmed", extra={"ping_ms": 2076})
+                    return dig(target, collect, stop_on=stop_on)
+
+                with patch.object(world, "dig", side_effect=dig_with_first_miss):
+                    drive(place_block(ex, state, "furnace", pos), ex)
+
+                self.assertEqual(world.blocks[pos], "furnace")
+                self.assertNotIn("leaf_litter", world.items)
+                self.assertEqual(ex.acts, ["dig", "place"] if cleared else ["dig", "move_to", "dig", "place"])
+
+    def test_unconfirmed_cover_dig_does_not_retry_after_target_replacement(self):
+        pos = (1, 64, 0)
+        world = FoodWorld(blocks={pos: "leaf_litter"}, items={"furnace": 1})
+        ex, state = world.session()
+
+        def replace_cover_during_dig(*args, **kwargs):
+            world.blocks[pos] = "crafting_table"
+            raise ApiError("dig_unconfirmed")
+
+        with patch.object(world, "dig", side_effect=replace_cover_during_dig), self.assertRaises(Replan):
+            drive(place_block(ex, state, "furnace", pos), ex)
+
+        self.assertEqual(world.blocks[pos], "crafting_table")
+        self.assertEqual(ex.acts, ["dig"])
 
 
 class TestStaticHunting(unittest.TestCase):

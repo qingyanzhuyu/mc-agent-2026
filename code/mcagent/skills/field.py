@@ -11,6 +11,7 @@ from ..client import ApiError, Client
 from ..runtime import EnvBlocked, Replan
 from .base import failure, rec
 from .items import AIR, NAV_FAIL_CODES, PASSABLE_COVER, PLACEABLE_BLOCKS, SOLID_SUPPORT, bare
+from .mining import dry_footing, recenter_for_dig
 from .nav import overlaps_player_aabb
 from .observations import fire_landing_blocked, observation_state
 from .observations import observe_block as _observed_block
@@ -393,10 +394,63 @@ def clear_placement_cover(ex, state, pos, stance):
         return
     if not is_placement_space(before):
         raise Replan(f"放置前 {pos} 空位未确认")
+    scope, epoch = state.world_scope(), ex._preempt_epoch
+    hp, hurt_at = state.hp, state.last_hurt_at
+    dim = _state_dim(state)
+
+    def dig_cover():
+        try:
+            return ex.dig(target, collect=False)
+        finally:
+            voxel_cache_for(state).invalidate(pos, dimension=dim)
+
     try:
-        receipt = ex.dig(target, collect=False)
-    finally:
-        voxel_cache_for(state).invalidate(pos, dimension=_state_dim(state))
+        receipt = dig_cover()
+    except Replan as exc:
+        code, detail = failure(exc)
+        if (code != "dig_unconfirmed" or "抢占" in str(exc) or detail.get("interrupted_by")
+                or detail.get("dimension_changed") or detail.get("cause") in ("hurt", "death", "server_changed")):
+            raise
+        yield rec("dig", pos=target, error_code=code)
+        origin = _cell(stance.get("pos"))
+
+        def checked_stance():
+            current = state.refresh_status(ex.client, max_age_s=0)
+            if ex._preempt_epoch != epoch:
+                raise Replan("清理覆盖物恢复被安全层抢占")
+            if state.world_scope() != scope or current.get("server") != stance.get("server"):
+                raise Replan("清理覆盖物恢复期间世界已变化") from ApiError("interrupted")
+            if (not current.get("ready") or not current.get("pos") or _cell(current["pos"]) != origin
+                    or current.get("sneaking") or state.hp < hp or state.last_hurt_at > hurt_at
+                    or not _grounded(ex, current, force=True)):
+                raise exc
+            return current
+
+        checked_stance()
+        block = _fresh_block(ex, target)
+        original = bare(before.get("name"))
+        if bare(block.get("name")) in AIR:
+            card_hit("C-680", "清覆土未确认后鲜读已是空气，不补挖")
+            return
+        if bare(block.get("name")) != original or not is_placement_space(block):
+            raise
+        if not dry_footing(ex, origin, _KNOWN_SUPPORT, allow_cover=True):
+            raise
+        x, y, z = origin
+        home = [x + 0.5, float(y), z + 0.5]
+        card_hit("C-680", "清覆土未确认且原覆盖物仍在，安全回中后复核补挖")
+        yield from recenter_for_dig(ex, home)
+        current = checked_stance()
+        block = _fresh_block(ex, target)
+        if bare(block.get("name")) in AIR:
+            card_hit("C-680", "回中后鲜读覆盖物已消失，不补挖")
+            return
+        if (bare(block.get("name")) != original or not is_placement_space(block)
+                or math.dist(current["pos"], home) > 0.15
+                or not can_reach_block(ex, current, pos, reach=API_DIG_EYE_REACH,
+                                       passable=_PASSABLE, reject_waterlogged=True)):
+            raise
+        receipt = dig_cover()
     yield rec("dig", receipt, pos=target)
     cell = _cell(pos)
     names = section_names(ex.client, (cell,), dimension=_state_dim(state), force=True,
