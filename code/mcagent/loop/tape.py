@@ -270,6 +270,10 @@ class ReplayClient(Client):
 
     def call(self, path: str, body: Any = None, method: str = "POST", timeout: float = 30) -> dict:
         clean = path.lstrip("/")
+        if clean == "get_section" and (not self._queue or self._queue[0].get("path", "").lstrip("/") != clean):
+            # Older tapes lack the optional route. A speculative section read
+            # must not consume the next recorded per-cell response.
+            raise ApiError("not_loaded", "磁带下一条不是 /get_section")
         if not self._queue:
             raise ReplayExhausted(f"磁带已耗尽，待执行请求: {method.upper()} /{clean}")
         entry = self._queue.popleft()

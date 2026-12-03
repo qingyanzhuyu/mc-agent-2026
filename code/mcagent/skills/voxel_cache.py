@@ -18,11 +18,18 @@ from typing import Any, Optional
 
 from ..cardhit import card_hit
 from ..client import ApiError, Client, _block_update_radius, _is_falling_block, _is_local_block_error, _neighbor_cells
+from .terrain_view import block_name_ttl
 from .items import bare
 
 Cell = tuple[int, int, int]
 _MAX_CACHE_ENTRIES = 2048
 _Entry = tuple[float, Optional[int], dict, bool, float]  # expiry, generation, block, full snapshot, observed_at
+
+
+def _observation_ttl(block: dict, ttl: float, client_backed: bool) -> float:
+    # Client's section and per-block TTLs govern live reads. This copy is only for
+    # cached observation consumers (peek/observed_positions and edit attribution).
+    return min(ttl, block_name_ttl(bare(block.get("name")))) if client_backed else ttl
 
 
 def _counter(value: Any) -> Optional[int]:
@@ -185,15 +192,18 @@ class VoxelCache:
         ttl_s: float = 15.0,
         force: bool = False,
         require_snapshot: bool = False,
+        name_only: bool = False,
     ) -> dict:
         """Use a cached block or fetch it; require_snapshot excludes partial find_blocks rows."""
+        name_only = name_only and not require_snapshot
         cell = _norm_cell(pos)
         if cell is None:
-            return get_block_snapshot(client, pos, force=force)
+            return get_block_snapshot(client, pos, force=force, name_only=name_only, dimension=dimension)
 
         dim = _norm_dim(dimension)
         key = (dim, cell[0], cell[1], cell[2])
         eff_ttl = max(0.0, float(ttl_s))
+        client_backed = issubclass(type(client), Client)
         now = self._clock()
 
         with self._lock:
@@ -203,20 +213,22 @@ class VoxelCache:
                 if entry is not None:
                     expires_at, _, cached, full, _ = entry
                     if now < expires_at:
-                        if full or not require_snapshot:
+                        if (not client_backed and full) or (not full and not require_snapshot
+                                and (name_only or not cached.get("partial"))):
                             self._hits += 1
                             return copy.deepcopy(cached)
                     else:
                         self._blocks.pop(key, None)
             self._misses += 1
 
-        res = get_block_snapshot(client, list(cell), force=force)
+        res = get_block_snapshot(client, list(cell), force=force, name_only=name_only, dimension=dim)
         if eff_ttl > 0 and isinstance(res, dict) and bare(res.get("name")):
             stored_at = self._clock()
             with self._lock:
                 cur_gen = _client_revision(client)
                 if cur_gen == gen_before:
-                    self._blocks[key] = (stored_at + eff_ttl, cur_gen, copy.deepcopy(res), True, stored_at)
+                    expiry = stored_at + _observation_ttl(res, eff_ttl, client_backed)
+                    self._blocks[key] = (expiry, cur_gen, copy.deepcopy(res), not res.get("partial"), stored_at)
                     self._evict_if_needed_locked(stored_at)
         return copy.deepcopy(res) if isinstance(res, dict) else res
 
@@ -224,12 +236,15 @@ class VoxelCache:
         self, client: Any, positions: Sequence[Any], *, dimension: str = "overworld",
         ttl_s: float = 15.0, force: bool = False, max_workers: int = 8,
         require_snapshot: bool = False,
+        name_only: bool = False,
     ) -> dict[Cell, dict]:
         """批量查块并缓存有效快照；整批读取失败时不返回部分结果。"""
+        name_only = name_only and not require_snapshot
         cells = list(dict.fromkeys(c for p in positions if (c := _norm_cell(p)) is not None))
         if not cells:
             return {}
         dim, eff_ttl, now = _norm_dim(dimension), max(0.0, float(ttl_s)), self._clock()
+        client_backed = issubclass(type(client), Client)
         out, missing = {}, []
         with self._lock:
             gen_before = self._sync_client_gen_locked(client)
@@ -237,7 +252,8 @@ class VoxelCache:
                 key = (dim, cell[0], cell[1], cell[2])
                 if not force and eff_ttl > 0 and (entry := self._blocks.get(key)) is not None:
                     if now < entry[0]:
-                        if entry[3] or not require_snapshot:
+                        if (not client_backed and entry[3]) or (not entry[3] and not require_snapshot
+                                and (name_only or not entry[2].get("partial"))):
                             self._hits += 1
                             out[cell] = copy.deepcopy(entry[2])
                             continue
@@ -247,7 +263,9 @@ class VoxelCache:
                 missing.append(cell)
         if not missing:
             return out
-        fetched = client_get_blocks_batch(client, missing, max_workers=max_workers, use_cache=not force)
+        fetched = client_get_blocks_batch(
+            client, missing, max_workers=max_workers, use_cache=not force, name_only=name_only, dimension=dim,
+        )
         stored_at = self._clock()
         with self._lock:
             cur_gen = _client_revision(client)
@@ -255,7 +273,10 @@ class VoxelCache:
                 res = fetched.get(cell, {})
                 out[cell] = copy.deepcopy(res) if isinstance(res, dict) else {}
                 if eff_ttl > 0 and cur_gen == gen_before and isinstance(res, dict) and bare(res.get("name")):
-                    self._blocks[(dim, *cell)] = (stored_at + eff_ttl, cur_gen, copy.deepcopy(res), True, stored_at)
+                    expiry = stored_at + _observation_ttl(res, eff_ttl, client_backed)
+                    self._blocks[(dim, *cell)] = (
+                        expiry, cur_gen, copy.deepcopy(res), not res.get("partial"), stored_at,
+                    )
             if eff_ttl > 0 and cur_gen == gen_before:
                 self._evict_if_needed_locked(stored_at)
         return out
@@ -422,17 +443,25 @@ def has_batch_get_blocks(client: Any) -> bool:
     return callable(getattr(client, "get_blocks_batch", None))
 
 
-def get_block_snapshot(client: Any, pos: Any, *, force: bool = False) -> dict:
-    if force and issubclass(type(client), Client):
-        return client.get_block(pos, max_age_s=0)
+def get_block_snapshot(
+    client: Any, pos: Any, *, force: bool = False, name_only: bool = False, dimension: str | None = None,
+) -> dict:
+    if issubclass(type(client), Client):
+        return client.get_block(pos, max_age_s=0 if force else None, name_only=name_only, dimension=dimension)
     return client.get_block(pos)
 
 
-def client_get_blocks_batch(client: Any, positions: Sequence[Any], *, max_workers: int = 8, use_cache: bool = True) -> dict[Cell, dict]:
+def client_get_blocks_batch(
+    client: Any, positions: Sequence[Any], *, max_workers: int = 8, use_cache: bool = True,
+    name_only: bool = False, dimension: str | None = None,
+) -> dict[Cell, dict]:
     """统一批量查块入口；无批量接口时串行读取，单格错误才返回空条目。"""
     cells = list(dict.fromkeys(c for p in positions if (c := _norm_cell(p)) is not None))
     if not cells:
         return {}
+    if issubclass(type(client), Client):
+        return client.get_blocks_batch(cells, max_workers=max_workers, use_cache=use_cache,
+                                       name_only=name_only, dimension=dimension)
     if has_batch_get_blocks(client):
         try:
             raw = client.get_blocks_batch(cells, max_workers=max_workers, use_cache=use_cache)
@@ -444,7 +473,7 @@ def client_get_blocks_batch(client: Any, positions: Sequence[Any], *, max_worker
     out: dict[Cell, dict] = {}
     for cell in cells:
         try:
-            res = get_block_snapshot(client, list(cell), force=not use_cache)
+            res = get_block_snapshot(client, list(cell), force=not use_cache, name_only=name_only, dimension=dimension)
             out[cell] = dict(res) if isinstance(res, Mapping) else {}
         except ApiError as err:
             if not _is_local_block_error(err):

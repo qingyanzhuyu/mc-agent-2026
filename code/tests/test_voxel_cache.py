@@ -333,6 +333,18 @@ class VoxelCacheTests(unittest.TestCase):
         self.assertEqual(client.batches, [((1, 64, 0), (2, 64, 0))])
         self.assertEqual(client.calls, [[0, 64, 0], [1, 64, 0], [2, 64, 0]])
 
+    def _inject_block_reader(self, client, read):
+        if isinstance(client, Client):
+            def gateway(route, body=None, method="POST", timeout=30):
+                if route == "get_section":
+                    raise ApiError("not_loaded", "offline fault fixture has no section")
+                self.assertEqual(route, "get_block")
+                return read(body["pos"])
+
+            client._call = gateway
+        else:
+            client.get_block = read
+
     def test_batch_block_reads_propagate_non_local_api_errors(self):
         loaded, unread = (0, 64, 0), (1, 64, 0)
         for client in (_FakeClient(), Client(Config("http://example.invalid", "", ""))):
@@ -346,7 +358,7 @@ class VoxelCacheTests(unittest.TestCase):
                             raise error
                         return {"name": "stone"}
 
-                    client.get_block = get_block
+                    self._inject_block_reader(client, get_block)
                     with self.assertRaises(ApiError) as caught:
                         client_get_blocks_batch(client, [loaded, unread])
                     self.assertIs(caught.exception, error)
@@ -372,7 +384,7 @@ class VoxelCacheTests(unittest.TestCase):
                         raise result
                     return result
 
-                client.get_block = get_block
+                self._inject_block_reader(client, get_block)
                 expected = {loaded: {"name": "stone"}, unloaded: {}, invalid: {}}
                 self.assertEqual(client_get_blocks_batch(client, cells), expected)
                 self.assertEqual(get_cached_blocks(ex, cells), expected)

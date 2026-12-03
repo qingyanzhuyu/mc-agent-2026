@@ -60,7 +60,7 @@ class GetSectionBatchTests(unittest.TestCase):
         raise AssertionError(route)
 
     def cells(self):
-        # 同一区块段 (0,4,0) 里 8 格空气 + 4 格石头，外加 (1,4,0) 段 2 格空气（不够整段）
+        # 一段空气、石头和基岩，另一段只有两格空气；没有位置时石头必须逐格。
         air = [(x, 66, z) for x in range(4) for z in range(2)]
         stone = [(x, 64, 3) for x in range(4)]
         for c in stone:
@@ -71,9 +71,9 @@ class GetSectionBatchTests(unittest.TestCase):
     def test_section_fills_exact_cells_and_rest_go_per_cell(self):
         cells = self.cells()
         out = self.client.get_blocks_batch(cells, max_workers=1)
-        self.assertEqual(self.sections, Counter({(0, 4, 0): 1}))
+        self.assertEqual(self.sections, Counter({(0, 4, 0): 1, (1, 4, 0): 1}))
         per_cell = {c for c, n in self.reads.items() if n}
-        self.assertEqual(per_cell, {(x, 64, 3) for x in range(4)} | {(20, 66, 0), (21, 66, 0)})
+        self.assertEqual(per_cell, {(x, 64, 3) for x in range(4)})
         for c in cells:
             self.assertEqual(out[c]["name"], self.name_at(c))
         self.assertEqual(out[(0, 66, 0)], {"name": "air", "pos": [0, 66, 0], "properties": {}, "diggable": False,
@@ -81,8 +81,8 @@ class GetSectionBatchTests(unittest.TestCase):
         self.assertEqual(out[(5, 66, 5)]["hardness"], -1.0)
         # 第二次全走缓存
         self.client.get_blocks_batch(cells, max_workers=1)
-        self.assertEqual(sum(self.sections.values()), 1)
-        self.assertEqual(sum(self.reads.values()), 6)
+        self.assertEqual(sum(self.sections.values()), 2)
+        self.assertEqual(sum(self.reads.values()), 4)
 
     def test_old_gateway_falls_back_and_stops_probing(self):
         self.supported = False
@@ -110,15 +110,17 @@ class GetSectionBatchTests(unittest.TestCase):
 
         def racing(path, body=None, *a, **kw):
             res = real(path, body, *a, **kw)
-            if path.lstrip("/") == "get_section":
+            if path.lstrip("/") == "get_section" and body["cx"] == 0:
+                self.blocks[(0, 66, 0)] = "bedrock"
                 self.client.invalidate_block_cache((0, 66, 0), radius=0)
             return res
         self.client._call = racing
-        self.client.get_blocks_batch(cells, max_workers=1)
+        out = self.client.get_blocks_batch(cells, max_workers=1)
+        self.assertEqual(out[(0, 66, 0)]["name"], "bedrock")
         self.client._call = real
         self.reads.clear()
-        self.client.get_blocks_batch([(0, 66, 0)], max_workers=1)
-        self.assertEqual(self.reads[(0, 66, 0)], 1)
+        self.assertEqual(self.client.get_blocks_batch([(0, 66, 0)], max_workers=1)[(0, 66, 0)]["name"], "bedrock")
+        self.assertFalse(self.reads)
 
     def test_dig_tool_and_attack_weapon_are_optional(self):
         sent = []

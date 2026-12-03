@@ -168,6 +168,8 @@ class ClientBlockCacheTests(unittest.TestCase):
         self.blocks[stone] = {"name": "gravel"}
         self.assertEqual(self.client.get_block(stone)["name"], "dirt")
         self.now += 12
+        self.assertEqual(self.client.get_block(stone)["name"], "dirt")
+        self.now += 3
         self.assertEqual(self.client.get_block(stone)["name"], "gravel")
         self.assertEqual(observe_block(SimpleNamespace(client=self.client), stone, force=True)["name"], "gravel")
         self.assertEqual(self.reads[stone], 4)

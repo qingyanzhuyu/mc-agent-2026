@@ -18,12 +18,15 @@ import os
 import threading
 import time
 from collections import OrderedDict, deque
-from typing import Any, Callable, Literal, Optional
+from typing import TYPE_CHECKING, Any, Callable, Literal, Optional
 
 import requests
 
 from .cardhit import card_hit
 from .client import ApiError, FATAL, REPLAN, RETRY, Client
+
+if TYPE_CHECKING:
+    from .skills.terrain_view import TerrainView
 
 
 OXYGEN_FULL = 20  # API §3.1, Minecraft 1.21
@@ -208,6 +211,7 @@ class State:
         self._support_edit: tuple | None = None  # () means an unknown target.
         self._safety_wake = threading.Event()
         self.st: dict = {}
+        self.terrain_view: TerrainView | None = None
         self.last_seq: int = 0
         self.events: deque = deque(maxlen=400)
         self.deaths: deque = deque(maxlen=20)  # 本机 monotonic 秒时间戳，免疫客户端/服务端时钟差
@@ -689,7 +693,10 @@ class State:
             scope = (self.world_scope(), self.connection_epoch)
         if not booting:
             result = client.events(since=last_seq, limit=limit)
-            return self._consume_events(result, observed_scope=scope)
+            events = self._consume_events(result, observed_scope=scope)
+            if issubclass(type(client), Client) and scope != (self.world_scope(), self.connection_epoch):
+                client.invalidate_block_cache()
+            return events
 
         combined: list[dict] = []
         still_more = False
@@ -1812,6 +1819,8 @@ class Executor:
     def __init__(self, client: Client, state: State, log_path: Optional[str] = None, log=print):
         self.client = client
         self.state = state
+        if issubclass(type(client), Client):
+            state.terrain_view = client.terrain_view
         self.log = log
         self.log_path = log_path
         self.n_actions = 0
@@ -2498,7 +2507,13 @@ class SafetyMonitor:
         return max(self.config.observer_min_interval_s,
                    self.config.poll_risk_s if risky else self.config.poll_safe_s)
 
-    def _get_block_uncached(self, pos: list[int]) -> dict:
+    def _get_block_uncached(self, pos: list[int], *, support_since: float | None = None) -> dict:
+        if support_since is not None and (view := self.state.terrain_view) is not None:
+            cell = tuple(pos)
+            if block := view.blocks((cell,), need_harvest=False, sampled_since=support_since).get(cell):
+                card_hit("C-485", "脚下支撑检查复用本拍区块段")
+                return block
+            view.note_fallback()
         fn = self.client.get_block
         if hasattr(fn, "_mock_calls"):
             supports_use_cache = _accepts_keyword(fn, "use_cache")
@@ -2543,7 +2558,9 @@ class SafetyMonitor:
         self._fall_frame = (at, st, descending, confirmed)
         return confirmed
 
-    def _check_fall_footprint(self, evidence: dict, name: str, *, world_bottom: bool) -> None:
+    def _check_fall_footprint(
+        self, evidence: dict, name: str, *, world_bottom: bool, support_since: float | None = None,
+    ) -> None:
         from .skills.items import is_clear_space
         from .skills.voxel_cache import has_batch_get_blocks
 
@@ -2571,12 +2588,16 @@ class SafetyMonitor:
                 continue
             batch = None
             if len(cells) > 1 and has_batch_get_blocks(self.client):
-                batch = self.client.get_blocks_batch(cells, use_cache=False)
+                if support_since is not None:
+                    batch = self.client.get_blocks_batch(cells, use_cache=False, support_since=support_since)
+                else:
+                    batch = self.client.get_blocks_batch(cells, use_cache=False)
             checked = evidence.setdefault("below_checked" if dy else "aabb_checked", [])
             for cell in cells:
                 bpos = list(cell)
                 try:
-                    block = self._get_block_uncached(bpos) if batch is None else batch.get(cell, {})
+                    block = (self._get_block_uncached(bpos, support_since=support_since)
+                             if batch is None else batch.get(cell, {}))
                 except ApiError as err:
                     if err.code != "not_loaded":
                         raise
@@ -2664,9 +2685,13 @@ class SafetyMonitor:
                 evidence.update(block=block, at=cached["at"])
                 s._publish_support(revision, evidence)
                 return
+        # Support decisions can trigger an emergency stop. Reuse a section only
+        # within this probe, never from an older route plan or dig/place receipt.
+        view = s.terrain_view
+        support_since = view.now() if view is not None and self.client.cfg.block_cache_ttl_s > 0 else None
         try:
             try:
-                block = self._get_block_uncached(under)
+                block = self._get_block_uncached(under, support_since=support_since)
             except ApiError as err:
                 if guard or err.code != "not_loaded" or y > 8:
                     raise
@@ -2685,7 +2710,7 @@ class SafetyMonitor:
                         aabb_checked = []
                         for cx, cy, cz in corners:
                             cpos = [cx, cy, cz]
-                            cb = self._get_block_uncached(cpos)
+                            cb = self._get_block_uncached(cpos, support_since=support_since)
                             cname = str(cb.get("name", "")).removeprefix("minecraft:")
                             aabb_checked.append({"pos": cpos, "name": cname})
                             if cname and cname not in _VOID_NON_SOLID:
@@ -2701,7 +2726,7 @@ class SafetyMonitor:
             else:
                 world_bottom = y <= -60 and name in ("air", "cave_air", "") and not ascending
                 if confirmed_fall or name == "void_air" or world_bottom:
-                    self._check_fall_footprint(evidence, name, world_bottom=world_bottom)
+                    self._check_fall_footprint(evidence, name, world_bottom=world_bottom, support_since=support_since)
         except ApiError as e:
             evidence["error"] = e.code
             if guard:

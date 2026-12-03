@@ -370,6 +370,10 @@ def main(argv: list[str] | None = None) -> int:
         if observer is not None:
             print(f"[loop] 诊断汇总已写入: {observer.summary_path}", file=sys.stderr)
         return 1
+    finally:
+        terrain = client.terrain_view.stats()
+        print(f"整段查块 {terrain['sections']} 段、省掉逐格 {terrain['saved_block_reads']} 次、"
+              f"退回逐格 {terrain['fallback_block_reads']} 次", flush=True)
     print(f"\n[loop] 结束: {result}")
     if observer is not None:
         print(f"[loop] 诊断汇总已写入: {observer.summary_path}")

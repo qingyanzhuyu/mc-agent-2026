@@ -25,16 +25,16 @@ def observation_state(ex) -> State | None:
 
 
 def observe_block(ex, pos, *, require_snapshot: bool = True, force: bool = False) -> dict:
-    """§3.4 block evidence. Force revalidates at the server; unloaded or unready is unknown."""
+    """§3.4 block evidence; only explicit name-only reads may accept a partial from the view."""
     if isinstance(ex, CachedTerrain):
         return ex.cache.peek_block(pos, dimension=ex.dimension, require_snapshot=require_snapshot)
     try:
         if (state := observation_state(ex)) is not None:
             return voxel_cache_for(state).get_block(
                 ex.client, pos, dimension=state.st.get("dimension") or "overworld",
-                require_snapshot=require_snapshot, force=force,
+                require_snapshot=require_snapshot, force=force, name_only=not require_snapshot,
             )
-        return get_block_snapshot(ex.client, pos, force=force)
+        return get_block_snapshot(ex.client, pos, force=force, name_only=not require_snapshot)
     except ApiError as exc:
         if exc.code in ("not_loaded", "not_ready"):
             return {}

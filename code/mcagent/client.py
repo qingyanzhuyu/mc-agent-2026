@@ -32,18 +32,11 @@ MAX_RPS_CAP: float = 100_000.0
 _FAST_PATH_MIN_RPS: float = 10_000.0
 _FAST_PATH_MAX_SPACING: float = 0.0001
 
-_BLOCK_CACHE_STATIC_TTL = 12.0
+_BLOCK_CACHE_STATIC_TTL = 15.0
 _BLOCK_CACHE_AIR_TTL = 5.0
 _BLOCK_CACHE_VOLATILE_TTL = 1.5
 _BLOCK_CACHE_CAPACITY = 4096
 _AIR_BLOCKS = frozenset({"air", "cave_air", "void_air"})
-# v1.3.27 /get_section 只给方块名（埋住的格统一报 "occluded"），不给状态、硬度、能否挖。
-# 只有"没有方块状态、本来就挖不动"的方块能从方块名原样还原出 /get_block 的全部字段
-# （minecraft-data pc/1.21.11 blocks.json：states 为空且 diggable=false；canDigBlock 先看 diggable，恒为 false）。
-# 其它方块照旧逐格 /get_block，语义不变。
-_SECTION_EXACT: dict[str, float] = {"air": 0.0, "cave_air": 0.0, "void_air": 0.0, "bedrock": -1.0}
-_SECTION_MIN_CELLS = 6         # 一批里同一区块段至少这么多格没缓存才整段拿
-_SECTION_MAX_PER_BATCH = 4     # 每批最多拿几段（网关限每个 bot 20 段/秒）
 _FLUID_BLOCKS = frozenset({"water", "lava", "flowing_water", "flowing_lava", "bubble_column",
                            "kelp", "kelp_plant", "seagrass", "tall_seagrass"})
 _FLUID_ITEMS = frozenset({"bucket", "water_bucket", "lava_bucket", "powder_snow_bucket",
@@ -357,6 +350,9 @@ class RequestLimiter:
 
 class Client:
     def __init__(self, cfg: Config, log=print):
+        # skills imports Client during discovery; defer this dependency until construction.
+        from .skills.terrain_view import TerrainView
+
         self.cfg = cfg
         self._limiter = RequestLimiter(cfg.max_rps)
         self.log = log
@@ -387,6 +383,7 @@ class Client:
         self._block_world: Optional[tuple] = None
         self._block_player_cell: Optional[_Cell] = None
         self._block_position_at = float("-inf")
+        self.terrain_view = TerrainView(self)
         self._rtt_lock = threading.Lock()
         self._smoothed_rtt_s: float = 0.0
         self._load_cached_token()
@@ -760,7 +757,12 @@ class Client:
         started_at = time.monotonic()
         with self._block_cache_lock:
             generation = self._block_cache_gen
-        res = self.call("status", method="GET", timeout=timeout)
+        try:
+            res = self.call("status", method="GET", timeout=timeout)
+        except ApiError as err:
+            if err.code in ("not_connected", "not_ready"):
+                self.invalidate_block_cache()
+            raise
         if isinstance(res, dict):
             death = res.get("last_death")
             world = (res.get("server"), res.get("dimension"), res.get("ready"), res.get("alive"),
@@ -772,6 +774,7 @@ class Client:
                     self._block_world = world
                     self._block_player_cell = self._block_cache_key(res.get("pos"))
                     self._block_position_at = started_at
+                    self.terrain_view.note_status(res, elapsed=time.monotonic() - started_at)
             if not res.get("alive", True):
                 self._posture = _POSTURE_RESET.copy()
             elif self._posture is previous:
@@ -799,10 +802,12 @@ class Client:
                 self._clear_blocks_locked()
             elif (cell := self._block_cache_key(pos)) is not None:
                 self._evict_blocks_locked(cell, max(0, radius))
+                self.terrain_view.invalidate(cell, max(0, radius))
                 self._block_cache_revision += 1
                 self._last_block_edit = None
 
     def _clear_blocks_locked(self) -> None:
+        self.terrain_view.clear()
         self._block_cache.clear()
         self._block_reads.clear()
         self._block_cache_gen += 1
@@ -847,6 +852,8 @@ class Client:
             bounds = max(old_radius, radius), max(old_above, above)
             if bounds != (old_radius, old_above):
                 self._evict_blocks_locked(cell, *bounds)
+                if bounds[0] > max(1, old_radius):
+                    self.terrain_view.invalidate(cell, bounds[0], edit=True)
                 self._last_block_edit = cell, *bounds
             return bounds
 
@@ -880,13 +887,27 @@ class Client:
         self._block_cache.move_to_end(cell)
         return block
 
-    def get_block(self, pos, *, use_cache: bool = True, max_age_s: Optional[float] = None) -> dict:
-        """max_age_s=0 refreshes the cache from the server; use_cache=False neither reads nor fills it."""
+    def get_block(
+        self, pos, *, use_cache: bool = True, max_age_s: Optional[float] = None,
+        name_only: bool = False, dimension: str | None = None,
+    ) -> dict:
+        """Read full evidence by default; force and no-cache reads use /get_block."""
+        return self._read_block(pos, use_cache=use_cache, max_age_s=max_age_s,
+                                sections=True, name_only=name_only, dimension=dimension)
+
+    def _read_block(
+        self, pos, *, use_cache: bool, max_age_s: float | None = None,
+        sections: bool = False, name_only: bool = False, dimension: str | None = None,
+        terrain_fallback: bool = False,
+    ) -> dict:
         pos_list = pos if isinstance(pos, list) else list(pos)
         body = {"pos": pos_list}
         cell = self._block_cache_key(pos_list) if use_cache and self.cfg.block_cache_ttl_s > 0 else None
         if cell is None:
+            if terrain_fallback:
+                self.terrain_view.note_fallback()
             return self.call("get_block", body, timeout=10)
+
         cached = None
         with self._block_cache_lock:
             now = time.monotonic()
@@ -900,6 +921,21 @@ class Client:
 
         result = None
         try:
+            # Use a still-current per-cell observation first, including a recent
+            # forced read. Don't cold-probe a lone miss before identifying the world.
+            if sections and (max_age_s is None or max_age_s > 0) and (
+                self._block_world is not None or self.supports("get_section") is True
+            ):
+                block = self.terrain_view.blocks(
+                    (cell,), need_props=not name_only, need_harvest=not name_only,
+                    max_age_s=max_age_s, dimension=dimension,
+                ).get(cell)
+                if block is not None:
+                    return block
+                terrain_fallback = True
+            if terrain_fallback:
+                self.terrain_view.note_fallback()
+            now = time.monotonic()
             result = self.call("get_block", body, timeout=10)
             return result
         finally:
@@ -926,6 +962,9 @@ class Client:
         *,
         max_workers: int = 8,
         use_cache: bool = True,
+        name_only: bool = False,
+        dimension: str | None = None,
+        support_since: float | None = None,
     ) -> dict[tuple[int, int, int], dict]:
         """并发只读批量查块；单格错误返回空条目，会话等批次错误原样上抛。"""
         keys: list[tuple[int, int, int]] = []
@@ -957,18 +996,25 @@ class Client:
             return out
 
         is_bg = self._is_background_thread()
-        if len(missing) >= _SECTION_MIN_CELLS and self._route_support.get("get_section") is not False:
-            missing = self._fill_from_sections(missing, out, use_cache=use_cache, is_bg=is_bg)
-            if not missing:
-                return out
+        if self.cfg.block_cache_ttl_s > 0:
+            section_blocks = self.terrain_view.blocks(
+                missing, need_props=not name_only, need_harvest=not name_only and support_since is None,
+                max_age_s=0 if not use_cache and support_since is None else None,
+                sampled_since=support_since, dimension=dimension,
+            )
+            if section_blocks:
+                out.update(section_blocks)
+                missing = [cell for cell in missing if cell not in section_blocks]
+                if not missing:
+                    return out
 
         def _fetch_one(cell: tuple[int, int, int]) -> tuple[tuple[int, int, int], dict]:
             try:
                 if is_bg:
                     with self.background_observation():
-                        res = self.get_block(cell, use_cache=use_cache)
+                        res = self._read_block(cell, use_cache=use_cache, terrain_fallback=True)
                 else:
-                    res = self.get_block(cell, use_cache=use_cache)
+                    res = self._read_block(cell, use_cache=use_cache, terrain_fallback=True)
                 return cell, (res if isinstance(res, dict) else {})
             except ApiError as err:
                 if not _is_local_block_error(err):
@@ -1001,85 +1047,7 @@ class Client:
             body["cx"], body["cy"], body["cz"] = (int(v) for v in section)
         elif pos is not None:
             body["pos"] = list(pos)[:3]
-        return self.call("get_section", body, timeout=10)
-
-    @staticmethod
-    def _section_names(res: dict) -> Optional[list[str]]:
-        """把 get_section 结果解成 4096 个方块名（yzx 顺序）；格式不对返回 None。"""
-        palette, data = res.get("palette"), res.get("data")
-        if not isinstance(palette, list) or not isinstance(data, list) or res.get("order", "yzx") != "yzx":
-            return None
-        try:
-            if res.get("encoding", "rle") == "flat":
-                names = [palette[int(i)] for i in data]
-            else:
-                names = []
-                for idx, run in data:
-                    names.extend([palette[int(idx)]] * int(run))
-        except (TypeError, ValueError, IndexError):
-            return None
-        return names if len(names) == 4096 else None
-
-    def _fill_from_sections(self, missing: list[_Cell], out: dict, *, use_cache: bool, is_bg: bool) -> list[_Cell]:
-        """批量查块的整段快路：同一区块段缺得多时整段拿一次，只收能原样还原 /get_block 的格。
-
-        出任何错（旧网关、限流、超出范围、断线……）都不抛，剩下的格照旧逐格查，错误语义不变。
-        返回还要逐格查的格。
-        """
-        groups: dict[_Cell, list[_Cell]] = {}
-        for cell in missing:
-            groups.setdefault((cell[0] >> 4, cell[1] >> 4, cell[2] >> 4), []).append(cell)
-        picked = sorted((g for g in groups.items() if len(g[1]) >= _SECTION_MIN_CELLS),
-                        key=lambda g: -len(g[1]))[:_SECTION_MAX_PER_BATCH]
-        if not picked:
-            return missing
-        done: set[_Cell] = set()
-        for sec, cells in picked:
-            with self._block_cache_lock:
-                revision = self._block_cache_revision
-            try:
-                if is_bg:
-                    with self.background_observation():
-                        res = self.get_section(section=sec)
-                else:
-                    res = self.get_section(section=sec)
-            except ApiError as err:
-                if err.code in ("unsupported_api", "rate_limited"):
-                    break
-                continue
-            except Exception:  # 快路不能比逐格更脆：任何意外都交回逐格
-                break
-            names = self._section_names(res) if isinstance(res, dict) else None
-            origin = res.get("origin") if names else None
-            if names is None or list(origin or []) != [sec[0] * 16, sec[1] * 16, sec[2] * 16]:
-                continue
-            now = time.monotonic()
-            fresh: list[tuple[_Cell, dict]] = []
-            for cell in cells:
-                name = names[((cell[1] & 15) << 8) | ((cell[2] & 15) << 4) | (cell[0] & 15)]
-                hardness = _SECTION_EXACT.get(name)
-                if hardness is None:
-                    continue
-                block = {"name": name, "pos": list(cell), "properties": {}, "diggable": False,
-                         "hardness": hardness, "harvest_tool_ok": False}
-                out[cell] = block
-                done.add(cell)
-                fresh.append((cell, block))
-            if use_cache and self.cfg.block_cache_ttl_s > 0 and fresh:
-                with self._block_cache_lock:
-                    # 读的途中挖/放过方块就不进缓存，免得把旧的空气写回去
-                    if self._block_cache_revision == revision:
-                        for cell, block in fresh:
-                            if cell in self._block_reads:
-                                continue
-                            ttl = _BLOCK_CACHE_AIR_TTL if block["name"] in _AIR_BLOCKS else _BLOCK_CACHE_STATIC_TTL
-                            self._block_cache[cell] = (now, ttl, copy.deepcopy(block))
-                            self._block_cache.move_to_end(cell)
-                        while len(self._block_cache) > _BLOCK_CACHE_CAPACITY:
-                            self._block_cache.popitem(last=False)
-        if done:
-            card_hit("GW-1327", "整段查块代替逐格查询")
-        return [c for c in missing if c not in done]
+        return self.call("get_section", body, timeout=2)
 
     def get_entities(self, radius=32, types=None) -> dict:
         body: dict = {"radius": radius}
@@ -1136,16 +1104,24 @@ class Client:
         item = body.get("item")
         fluid = name == "interact" and isinstance(item, str) and item.removeprefix("minecraft:") in _FLUID_ITEMS
         actual = None
+        replacement = None
+        with self._block_cache_lock:
+            generation = self._block_cache_gen
         try:
             result = self.action(name, body, stop_on=stop_on)
             if isinstance(result, dict):
                 if name == "place":
                     actual = self._block_cache_key(result.get("pos"))
+                    placed = result.get("placed")
+                    if actual is not None and isinstance(placed, str) and not result.get("interrupted_by"):
+                        replacement = placed.removeprefix("minecraft:")
                 elif name == "interact":
                     actual = self._block_cache_key(result.get("target"))
+                elif name == "dig" and result.get("dug") and not result.get("interrupted_by"):
+                    replacement = "air"
             return result
         finally:
-            if pos is None:
+            if pos is None and actual is None:
                 with self._block_cache_lock:
                     need_pos = self._block_player_cell is None and bool(self._block_cache or self._block_reads)
                 if need_pos:
@@ -1153,18 +1129,26 @@ class Client:
                     with contextlib.suppress(ApiError):
                         self.status()
             with self._block_cache_lock:
+                if generation != self._block_cache_gen:
+                    replacement = None
                 self._block_cache_revision += 1
                 self._last_block_edit = None
                 if cell is not None:
                     radius = 2 if fluid else self._edit_radius_locked(cell) if column else 1
                     self._evict_blocks_locked(cell, radius, column)
+                    self.terrain_view.invalidate(cell, radius, column, edit=bool(column),
+                                                 replacement=replacement if actual in (None, cell) else None)
                     if column and actual in (None, cell):
                         self._last_block_edit = cell, radius, column
                 elif pos is None and self._block_player_cell is not None:
                     self._evict_blocks_locked(self._block_player_cell, 2, column)
+                    self.terrain_view.invalidate(self._block_player_cell, 2, column, edit=bool(column))
+                elif pos is None and actual is None:
+                    self._clear_blocks_locked()
                 if actual is not None and actual != cell:
                     radius = 2 if fluid else self._edit_radius_locked(actual) if column else 1
                     self._evict_blocks_locked(actual, radius, column)
+                    self.terrain_view.invalidate(actual, radius, column, edit=bool(column), replacement=replacement)
 
     def dig(self, pos, collect=True, *, tool=None, stop_on=None) -> dict:
         """tool（v1.3.27）：None/"auto" 网关自动挑最快的、同速保留手上的；"hand" 不换手上的东西；
