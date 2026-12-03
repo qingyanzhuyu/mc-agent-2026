@@ -58,6 +58,7 @@ from .ore_ledger import (
 from .pick_budget import DEEP_DESCENT_TARGET_Y, IRON_PICK_INGOTS, iron_pick_entries
 from .recipes import RECIPES, craft_recipe
 from .registry import register
+from .shelter_descent import COVERED_MINING_STAIR, CoveredMining
 from .shelter_work import (
     _seal_cells, mark_shelter_craft_path_blocked, require_shelter_worksite,
     shelter_mining_safety_pause, shelter_seals_intact,
@@ -735,7 +736,7 @@ def _connected_shaft_air(state, origin, primary_cells):
 _DAWN_PIT_BLOCK = "避难所已到黎明出洞时段，请先拆封离坑再采钻"
 
 
-def _mining_safety_block(state, st) -> str:
+def _mining_safety_block(state, st, *, covered=False) -> str:
     if reason := _world_block(st):
         return reason
     raw_hp = st.get("health", 20.0)
@@ -747,6 +748,10 @@ def _mining_safety_block(state, st) -> str:
         return "采钻前须在安全干地落地，不能涉水、触岩浆、着火或骑乘"
     if is_night_shelter_window(st):
         if not diamond_night_site(state, st):
+            if (covered and shelter_at_stance(state, st) is None
+                    and safe_for_night_work(state, st, clear_dist=12.0, min_hp=10.0)
+                    and is_in_known_mine(state, st["pos"], require_record=True)):
+                return ""  # Only the planner's restricted execution path accepts this stance.
             return "夜间采钻须从已知安全矿道或封口避难坑开始"
     elif (shelter := shelter_at_stance(state, st)) is not None and not shelter.get("exit_plan"):
         card_hit("C-778", "白天仍在避难坑，拦截采钻派发")
@@ -780,14 +785,16 @@ class MineDiamond(Skill):
     goal = "acq:diamond"
     verified = "live"
     cooldown_s = 30.0  # Stance misses have a separate local backoff.
+    covered_mining = False
+    start_from_shelter = False
 
     @classmethod
-    def blocked(cls, state) -> str:
+    def blocked(cls, state, *, covered=False) -> str:
         st = state.snapshot()
         held = state.count("diamond")
         if _stance_cooling(state):
             return "同格采钻站位失败冷却，先出洞或换位"
-        if reason := _mining_safety_block(state, st):
+        if reason := _mining_safety_block(state, st, covered=covered):
             if held:
                 card_hit("C-226", "已有钻石不再跳过采钻安全门控")
             return reason
@@ -802,7 +809,7 @@ class MineDiamond(Skill):
         if missing <= 0:
             return True
         st = state.snapshot()
-        if _stance_cooling(state) or _mining_safety_block(state, st):
+        if _stance_cooling(state) or _mining_safety_block(state, st, covered=self.covered_mining):
             return False
         if diamond_mining_supplied(state, missing, bare(st.get("dimension"))):
             return True
@@ -880,7 +887,8 @@ class MineDiamond(Skill):
                     night_work = False
                     card_hit("C-816", "普通矿井跨黎明，解除夜工状态并继续白昼采钻")
                 return
-            if not safe_for_night_work(state, status, clear_dist=12.0):
+            min_hp = 10.0 if covered_work and not self.start_from_shelter else 14.0
+            if not safe_for_night_work(state, status, clear_dist=12.0, min_hp=min_hp):
                 raise Replan("夜间矿道作业安全条件已变化")
             if night_work:
                 return
@@ -949,6 +957,22 @@ class MineDiamond(Skill):
                         raise DiamondStanceUnconfirmed(f"采钻前黎明出洞未完成：{exc}") from exc
                     yield action
             card_hit("C-776", "白天封口坑内按普通矿井起步采钻")
+
+        covered_work = self.covered_mining and is_night_shelter_window(status)
+        if covered_work:
+            trail_scope = state.world_scope()
+            night_work = True
+            cover = CoveredMining(ex, state, from_shelter=self.start_from_shelter)
+            shelter = cover.info
+            yield from within_budget(cover.prospect(
+                ores=DIAMOND_ORES, drop="diamond", target=goal_qty, allowed_picks=frozenset(_IRON_PICKS),
+                steps=140, min_y=_MIN_Y,
+            ))
+            if state.count("diamond") < goal_qty:
+                yield self._partial(initial, state.count("diamond"), goal_qty)
+                raise EnvBlocked("覆盖矿道未采齐钻石", missing_predicate=COVERED_MINING_STAIR,
+                                 searched_volume="覆盖矿道已确认矿面与阶梯", wake_on="cell_or_inventory_changed")
+            return
 
         # Nearby loot is allowed in any observed dimension; descent remains Overworld-only.
         status = yield from ensure_stable_diamond_stance(

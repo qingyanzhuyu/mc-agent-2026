@@ -722,8 +722,12 @@ def is_underground_in_mine(ex: Executor, state: State) -> bool:
     return _natural_mine_roof(ex, pos) is True
 
 
-def is_in_known_mine(state: State, pos: Sequence[float], *, recorded_only: bool = False) -> bool:
-    """凭矿道/深度确认地下；试算落点时只读已知矿道，不按假想站位裁剪返程记录。"""
+def is_in_known_mine(
+    state: State, pos: Sequence[float], *, recorded_only: bool = False, require_record: bool = False,
+) -> bool:
+    """试算落点不裁剪返程记录；require_record 要求主世界站位实际属于已知矿道。"""
+    if require_record and state.world_scope()[0] != "overworld":
+        return False
     cx, cy, cz = block_cell(pos)
     memo = memo_for(state)
 
@@ -733,21 +737,27 @@ def is_in_known_mine(state: State, pos: Sequence[float], *, recorded_only: bool 
         sx, sy, sz = shaft["entry"]
         hx, hz = shaft["heading"]
         depth = sy - cy
-        if recorded_only and (route := shaft.get("route")):
+        if require_record:
+            here = (cx, cy, cz)
+            if shaft["lowest_y"] <= cy < sy and (
+                here == block_cell(shaft["lowest_pos"]) or any(block_cell(pt) == here for pt in shaft.get("route", ()))
+            ):
+                return True
+        elif recorded_only and (route := shaft.get("route")):
             if cy < sy and [cx, cy, cz] in route:
                 return True
         elif shaft["lowest_y"] <= cy < sy and (
             (cx, cz) == (sx + depth * hx, sz + depth * hz) or [cx, cy, cz] == shaft["lowest_pos"]
         ):
             return True
-    if not recorded_only:
+    if not (recorded_only or require_record):
         _local_mine_trails(state, pos)  # Retire out-of-range return trails without discarding dry reentry routes.
     if any((shelter or pos[1] < trail[0][1]) and any(block_cell(pt) == (cx, cy, cz) for pt in trail[1:])
            for shelter in (False, True) for trail in recorded_mine_waypoints(state, shelter=shelter)):
         return True
 
     py = float(pos[1])
-    if not recorded_only and py <= 56.0:
+    if not (recorded_only or require_record) and py <= 56.0:
         ref_y = _reference_surface_y(state, "overworld", _return_trail(state, pos))
         if ref_y is not None and py <= ref_y - 8.0:
             return True
@@ -2602,6 +2612,7 @@ def _find_adjacent_table_spot(
     clear_cover: bool = True, preserve_route: bool = False, expected_pos: Sequence[int] | None = None,
     excluded: Collection[Cell] = (), preserve_exit: bool = False,
     mine_local: bool = False, force: bool = False,
+    stance_floor: Cell | None = None,
 ) -> Optional[tuple[list[int], str]]:
     cur = st.get("pos") or state.pos
     x, y, z = block_cell(cur)
@@ -2648,7 +2659,7 @@ def _find_adjacent_table_spot(
     if section_view or preserve_route or has_batch_get_blocks(ex.client):
         probe = [cell for cx, cy, cz in candidates for cell in ((cx, cy, cz), (cx, cy - 1, cz))]
         if preserve_route:
-            footing = (x, math.floor(cur[1] - 0.01), z)
+            footing = stance_floor if stance_floor is not None else (x, math.floor(cur[1] - 0.01), z)
             probe.extend((footing, (x, y, z), (x, y + 1, z)))
             # A ray to a foot-level spot can pass through the cell just above it.
             probe.extend((cx, cy + 1, cz) for cx, cy, cz in candidates)

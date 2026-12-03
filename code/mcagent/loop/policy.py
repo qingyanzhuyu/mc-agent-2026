@@ -8,7 +8,6 @@ from collections import deque
 from copy import copy
 from dataclasses import dataclass, field, replace
 from functools import cache
-from itertools import chain
 import math
 import time
 from typing import TYPE_CHECKING, Any, Callable, Collection, Iterator, Mapping, Optional
@@ -32,7 +31,7 @@ from ..skills.combat import HuntMob, HuntStanceBlocked
 from ..skills.combat_scene import gate_reason as combat_gate_reason, has_new_ground_support
 from ..skills.copper_smelt import CopperLoadSiteBlocked, copper_work_candidates
 from ..skills.declutter import PRESSURE_SLOTS
-from ..skills.diamond import diamond_craft_hold_released
+from ..skills.diamond import MineDiamond, diamond_craft_hold_released
 from ..skills.expedition import VILLAGE_HANDOFF, OverworldExpedition, village_lead
 from ..skills.escape import (
     CoveredWaterRetreat, covered_water_recovery_pending, open_water_shore_available, open_water_surface_cooling,
@@ -49,12 +48,13 @@ from ..skills.mine_return import (
     mine_exit_pick_request, mine_exit_recovery_active, remember_mine_exit_block,
     mine_pick_prep_item,
 )
-from ..skills.mining import WATER_BLOCKS
+from ..skills.mining import WATER_BLOCKS, night_mine_pick_ready
 from ..skills.nether_portal import (
     NETHER_BLOCK_REQUIREMENT, NETHER_FOOD_MIN, NETHER_FOOD_REQUIREMENT,
     nether_blast_block_shortfall, nether_preflight_missing,
 )
 from ..skills.nether_return import ReturnToOverworld, overworld_resupply_needed, overworld_return_needed
+from ..skills.night_furnace import NightFurnaceFailure, held_iron_furnaces, local_iron_furnaces
 from ..skills.night_shelter import (
     NightShelter, NightShelterLandingBlocked, NightShelterSiteBlocked, hostile_clear,
     is_night_pickaxe_window, is_night_shelter_window, pending_shelter_entry, safe_for_night_work,
@@ -68,11 +68,12 @@ from ..skills.pick_budget import (
 from ..skills.safety_escape import BlockReader, surface_escape_required
 from ..skills.recipes import RECIPES
 from ..skills.scout_recovery import SCOUT_EXIT_LIMIT, scout_pit_recovery_available, scout_trapped
+from ..skills.shelter_descent import COVERED_MINING_STAIR
 from ..skills.shelter_site import ShelterTerrainBlocked
 from ..skills.shelter_work import (
     NIGHT_FALLBACK_COBBLE_CAP,
-    night_pickaxe_target, shelter_mining_allowed, shelter_mining_safety_pause, shelter_mining_suspended,
-    shelter_work_candidates,
+    night_pickaxe_target, shelter_descent_ready, shelter_furnace_craft_ready, shelter_mining_allowed,
+    shelter_mining_safety_pause, shelter_mining_spent, shelter_mining_suspended, shelter_work_candidates,
 )
 from ..skills.sightline import STATION_EYE_REACH, block_cell, eye_to_block_dist
 from ..skills.spawn_shelter import (
@@ -146,10 +147,10 @@ from .shelter_yield import DayShelterYield, record_shelter_yield
 from .side_iron import furnace_worksite
 from .subgoals import item_available, tool_ready
 from .starter_skills import (
-    CRAFT_TABLE_WORKSITE,
+    CRAFT_TABLE_WORKSITE, NIGHT_LOCAL_FURNACE_WORKSITE, NIGHT_LOCAL_PICK_WORKSITE,
     CraftGear, CraftTableStanceBlocked,
     GatherWood, MineStone, NightStarterStoneBlocked, ScoutIsland, StoneSiteBlocked,
-    PROTECTED_ZONES, can_afford_gear, eat_threat_reason, has_known_table, total_cobble, total_logs, total_planks,
+    PROTECTED_ZONES, best_food, can_afford_gear, eat_threat_reason, has_known_table, total_cobble, total_logs, total_planks,
     has_starter_axe, missing_starter_kit, same_scout_recovery_area, starter_kit_stone_shortfall,
     starter_pick_wood_ready,
 )
@@ -231,6 +232,7 @@ _STANCE_ENV_PREDICATES = frozenset({
     "dry_wood_shore", "wood_across_water",
     "shelter_pick_durability", "covered_mining_face", "covered_station:crafting_table",
     "covered_station:furnace", "station_ready:furnace",
+    COVERED_MINING_STAIR, NIGHT_LOCAL_PICK_WORKSITE,
     SOLID_SURFACE_STANCE,
     _camp_plan.CAMP_CHEST_ACCESS,
 })
@@ -240,6 +242,10 @@ _ENV_WAKE_ITEMS = {
     "safe_night_shelter_site": (*PICKAXE_ORDER, *_CAP_BLOCK_ORDER, *_camp_plan.PLANK_ITEMS),
     "station_ready:crafting_table": ("chest", "crafting_table", *ALL_LOG_BLOCKS, *_camp_plan.PLANK_ITEMS),
 }
+_NIGHT_PICK_WORKSITE_ITEMS = (
+    "crafting_table", "stick", "bamboo", "cobblestone", "cobbled_deepslate", "blackstone",
+    *ALL_LOG_BLOCKS, *_camp_plan.PLANK_ITEMS,
+)
 
 
 @dataclass
@@ -354,6 +360,11 @@ def _at_overworld_mine_surface(state: State, st: Mapping[str, Any]) -> bool:
     )
 
 
+def _night_recovery_allowed(state: State, st: Mapping[str, Any]) -> bool:
+    return (is_night_shelter_window(st) and st.get("on_ground") is True and best_food(state) is not None
+            and safe_for_night_work(state, st, clear_dist=12.0, min_hp=10.0))
+
+
 def _night_shelter_reason(state: State) -> Optional[str]:
     """返回地表避险原因；贴脸敌怪和液体险情先交给逃生层。"""
     st = state.snapshot()
@@ -385,12 +396,14 @@ def _night_shelter_reason(state: State) -> Optional[str]:
     hp = float(st.get("health", 20.0))
     if state.in_safe_mode:
         return "safe_mode 夜间挖洞避险"
-    if hp < 14.0:
+    if hp < 10.0:
         return f"低血量夜间避险(hp={hp:.1f})"
     if not hostile_clear(st, 12.0):
         return "近处敌怪，夜间挖洞避险"
     if state.get_recent_hurt(max_age_s=3.0):
         return "最近受伤，夜间挖洞避险"
+    if hp < 14.0 and best_food(state) is None:
+        return "夜间血量偏低且无可食用补给"
     armor = _armor_points_of(state)
     if (state.count("shield") or armor >= 6.0) and any(state.count(s) for s in _SURVIVAL_SWORDS):
         return None
@@ -672,6 +685,8 @@ def _local_environment_observation(error: EnvBlocked, state: State, status: dict
     cell = tuple(map(math.floor, pos))
     if wake_on == "cell_inventory_or_night_changed":
         return state.world_scope(), cell, _inv_fingerprint(state.inventory), is_night_shelter_window(status)
+    if error.missing_predicate == NIGHT_LOCAL_PICK_WORKSITE:
+        return state.world_scope(), cell, tuple(state.count(name) for name in _NIGHT_PICK_WORKSITE_ITEMS)
     if error.missing_predicate == "dry_wood_shore":
         landed = status.get("on_ground") is True and not (status.get("in_water") or status.get("submerged"))
         return dim, cell, _inv_fingerprint(state.inventory), landed
@@ -1212,6 +1227,7 @@ class RulePlanner:
         # Outcome callbacks run after the skill; read the latest status, not its dispatch position.
         self._observed_state: State | None = None
         self._environment_blocks: dict[str, _EnvironmentBlock] = {}
+        self._night_furnace_failures: deque[tuple[bool, NightFurnaceFailure]] = deque(maxlen=8)
         self._observation_misses: dict[str, int] = {}
         self._quick_env_fails: dict[str, int] = {}
         self._abandoned_goals: set[str] = set()
@@ -1455,6 +1471,15 @@ class RulePlanner:
             # The skill owns wake conditions; a generic block would outlive them.
             self._last_selected_goal_id = None
             return
+        night_craft = isinstance(skill, CraftGear) and key == CraftGear.night_furnace_scope
+        if ((night_craft and error.missing_predicate == NIGHT_LOCAL_FURNACE_WORKSITE)
+                or (isinstance(skill, SmeltIron) and skill.night_furnace and not skill.args["collect_only"]
+                    and error.missing_predicate == "station_ready:furnace")):
+            if (miss := NightFurnaceFailure.observe(state, state.snapshot())) is not None:
+                self._night_furnace_failures.append((night_craft, miss))
+                card_hit("C-285", "夜间炉具或合炉工位确认不可用，挂起同一工作区")
+            self._last_selected_goal_id = None
+            return
         now = self._clock()
         startup = self._first_ready_at is not None and now - self._first_ready_at < FOOD_SOURCE_STARTUP_WINDOW_S
         failure = _EnvironmentFailure.observe(error, state, state.snapshot(), now=now, startup=startup)
@@ -1475,6 +1500,9 @@ class RulePlanner:
                     record(cls.goal.format(item=item))
             if skill.goal in (CraftGear._PICKAXE_PREP_KEY, CraftGear._STONE_PICK_PREP_KEY):
                 record(skill.attempted_scope)
+        elif (getattr(skill, "covered_mining", False)
+              and error.missing_predicate in (COVERED_MINING_STAIR, "shelter_pick_durability")):
+            record(f"covered:{skill.name}")
         else:
             record(skill.attempted_scope)
         self._finish_wood_stock_attempt(skill.name, ok=False, skill=skill)
@@ -2117,6 +2145,9 @@ class RulePlanner:
         name, args = goal.skill, goal.args_dict
         pickaxe_prep, stone_plus = goal.id == PICKAXE_PREP_GOAL, goal.id == "upgrade_tools"
         local_prep = (pickaxe_prep or stone_plus) and mine_pick_prep_item(state, stone_plus=stone_plus) is not None
+        if local_prep and is_night_pickaxe_window(state.st):
+            if (blocked := self.environment_block(CraftGear.night_pick_scope)) is not None:
+                return blocked
         table_wait = (
             gear_table_block(state, args.get("item", CraftGear.params["item"].default))
             if name == "craft_gear" and not local_prep else None
@@ -2218,6 +2249,8 @@ class RulePlanner:
                 return mine
         if night:
             for item in missing_starter_kit(state, furnace_ready=furnace_ready):
+                if goal_id == "smelt_iron" and item == "furnace":
+                    continue  # Ordinary night smelting owns the stationary furnace gate.
                 if (craft := self._try_make("craft_gear", {"item": item}, state)) is not None:
                     return craft
         elif goal_id == "smelt_iron" and not has_starter_axe(state):
@@ -2332,6 +2365,8 @@ class RulePlanner:
         inst = (cls.for_pickaxe_prep(**bound, local=local_prep, stone_plus=stone_plus)
                 if pickaxe_prep or local_prep else cls(**bound))
         env_blk = None if ignore_environment else self.environment_block(inst.cooldown_key(state))
+        if local_prep and not ignore_environment and is_night_pickaxe_window(state.st):
+            env_blk = env_blk or self.environment_block(CraftGear.night_pick_scope)
         if env_blk is not None:
             remaining = None
             if self._first_iron_phase(state) and (
@@ -2730,11 +2765,12 @@ class RulePlanner:
 
         if self._sleep_wait.waiting(st, self.station_client):
             return PlanDecision(None, "idle", "已入睡，等服务端唤醒")
-        if shelter is not None and (shelter.get("opening") or should_open_shelter(state, st)):
+        if shelter is not None:
             return self._choose_shelter_work(state, st, shelter)
 
         hp = float(st.get("health", 20))
         food = float(st.get("food", 20))
+        low_night_hp = hp < 14.0 and is_night_shelter_window(st)
         raw_intent = getattr(state, "safety_intent", None)
         intent_kind = (
             str(raw_intent.get("kind") or raw_intent.get("intent") or "").strip().lower()
@@ -2745,12 +2781,13 @@ class RulePlanner:
         # 没有可派发的逃生技能时，也不能在残血近敌期退回进食。
         if (
             food <= 14 or (hp < 18 and food < 20) or (intent_kind in ("heal", "eat") and food < 20)
-        ) and not eat_threat_reason(st):
+        ) and (not low_night_hp or _night_recovery_allowed(state, st)) and not eat_threat_reason(st):
             eat = self._try_make("eat_food", {}, state)
             if eat is not None:
+                if low_night_hp:
+                    eat.night_recovery = True
+                    card_hit("C-285", "夜间中低血且周边安全，先吃食回血")
                 return PlanDecision(eat, "rule", f"生存补给 hp={hp} food={food}")
-        if shelter is not None:
-            return self._choose_shelter_work(state, st, shelter)
         if underground:
             if (covered_water_recovery_pending(state) or state.in_safe_mode
                     or _extract_escape_intent(state, read_block=read_block, hostile_isolated=hostile_isolated) is not None):
@@ -2811,13 +2848,16 @@ class RulePlanner:
         if not self.target_goal and bed_reclaim_ready(state, st):
             if (sleep := choose_sleep_priority(self, state, st, first_iron=self.first_iron_rush(state))) is not None:
                 return sleep
-        if (not underground and not self.target_goal and is_night_shelter_window(st)
-                and not safe_for_night_work(state, st, clear_dist=12.0)):
-            if (craft := self._choose_night_pickaxe(state, st)) is not None:
+        if not self.target_goal and is_night_shelter_window(st):
+            if (craft := self._choose_night_mine_pick(state, st)) is not None:
                 return craft
-            if (reason := _night_shelter_reason(state)) is not None:
-                return self._night_surface_guard(state, st, reason)
-            return PlanDecision(None, "idle", "夜间险情，停止推进")
+            if not safe_for_night_work(state, st, clear_dist=12.0):
+                if (work := self._choose_night_idle_work(state, st, underground=underground)) is not None:
+                    return work
+                if not underground:
+                    if (reason := _night_shelter_reason(state)) is not None:
+                        return self._night_surface_guard(state, st, reason)
+                    return PlanDecision(None, "idle", "夜间险情，停止推进")
         bunker = self._choose_nether_landing_bunker(state)
         if bunker is not None:
             return bunker
@@ -3042,12 +3082,17 @@ class RulePlanner:
                     return sleep
             if not iron_rush and (hunt := choose_open_hunt_priority(self, state, st)) is not None:
                 return hunt
-        if night and not night_safe and not self.target_goal and not is_underground(state):
-            if (craft := self._choose_night_pickaxe(state, st)) is not None:
+        if night and not self.target_goal:
+            if (craft := self._choose_night_mine_pick(state, st)) is not None:
                 return craft
-            if (reason := _night_shelter_reason(state)) is not None:
-                return self._night_surface_guard(state, st, reason)
-            return self._choose_safety_escape(state) or PlanDecision(None, "idle", "夜间险情，停止推进")
+            if not night_safe:
+                underground = is_underground(state)
+                if (work := self._choose_night_idle_work(state, st, underground=underground)) is not None:
+                    return work
+                if not underground:
+                    if (reason := _night_shelter_reason(state)) is not None:
+                        return self._night_surface_guard(state, st, reason)
+                    return self._choose_safety_escape(state) or PlanDecision(None, "idle", "夜间险情，停止推进")
         if (not state.in_safe_mode and st.get("on_ground") is not False
                 and not any(st.get(flag) for flag in ("in_water", "submerged", "in_lava", "on_fire"))
                 and mine_exit_pick_recovery_cooling(state)):
@@ -3525,6 +3570,7 @@ class RulePlanner:
         tactical.ep_goal_fails, tactical.ep_goal_elapsed = self.ep_goal_fails, self.ep_goal_elapsed
         tactical._side_stopped_meta = self._side_stopped_meta
         tactical._environment_blocks = self._environment_blocks
+        tactical._night_furnace_failures = self._night_furnace_failures
         tactical._abandoned_goals = self._abandoned_goals
         tactical._hub_suspensions = self._hub_suspensions
         tactical._hub_restart_counts = self._hub_restart_counts
@@ -3731,16 +3777,22 @@ class RulePlanner:
                     diamond = None
 
         iron_rush = self.first_iron_rush(state)
-        candidates = chain(
-            shelter_work_candidates(
-                state, info, now=now, extra_work=diamond_candidates(), first_iron=iron_rush,
-                defer_food=iron_rush and not first_iron_needs_food(float(st.get("food", 20)), state.hp),
-            ),
-            self._copper_candidates(state, st),
+        candidates = shelter_work_candidates(
+            state, info, now=now, extra_work=diamond_candidates(), first_iron=iron_rush,
+            defer_food=iron_rush and not first_iron_needs_food(float(st.get("food", 20)), state.hp),
         )
         for name, args in candidates:
             if diamond is not None and name == diamond[0].name:
                 return diamond
+            if (skill := self._try_make(name, args, state)) is not None:
+                if name == "eat_food":
+                    skill.shelter_only = True
+                return skill, None
+        if shelter_descent_ready(state, st, info):
+            choice = self._choose_night_mining_skill(state, covered=True, shelter=info, diamond=diamond)
+            if choice is not None and choice.skill is not None:
+                return choice.skill, diamond[1] if diamond is not None and diamond[0] is choice.skill else None
+        for name, args in self._copper_candidates(state, st):
             if (skill := self._try_make(name, args, state)) is not None:
                 return skill, None
         return None
@@ -3770,17 +3822,22 @@ class RulePlanner:
                 return escape
         else:
             if (work := self._select_shelter_work(state, st, info)) is not None:
-                skill, _ = work
-                if skill.name in ("mine_diamond", "craft_diamond_gear"):
+                skill, goal_id = work
+                if skill.name in ("mine_diamond", "craft_diamond_gear") and not getattr(skill, "covered_mining", False):
                     return self._dispatch_diamond_work(work, sealed=True)
                 if skill.name == "craft_gear" and skill.args.get("item") == "iron_pickaxe":
                     card_hit("C-328", "封口避难所内派发备用铁镐")
+                if skill.name == "eat_food":
+                    card_hit("C-285", "封口避难所内优先进食回血")
+                elif getattr(skill, "covered_mining", False):
+                    self._last_selected_goal_id = goal_id
+                    card_hit("C-285", "浅洞采石已耗尽，派深层矿务并保留封口")
                 return PlanDecision(skill, "rule", "夜间留在封口避难所就地作业")
             if (wait := self._try_make("night_shelter", {}, state)) is not None:
                 if pause := shelter_mining_safety_pause(state, info):
                     card_hit("C-249", "派发封口等待，采石须重新确认安全")
                     return PlanDecision(wait, "rule", f"洞内采石暂挂，等待安全稳定 ({pause[1]})")
-                if shelter_mining_suspended(info):
+                if shelter_mining_spent(info):
                     return PlanDecision(wait, "rule", "剥土预算已用尽，封口等待新石面或天亮")
                 if (shelter_mining_allowed(state, st, info)
                         and best_pickaxe(state) in STONE_OR_BETTER_PICKS
@@ -3900,11 +3957,41 @@ class RulePlanner:
             return PlanDecision(None, "idle", f"夜间封洞受阻，等待复核站位与险情 ({reason})", safety_escape=True)
         return PlanDecision(None, "idle", f"夜间避险驻留 ({reason})")
 
+    def _choose_night_mine_pick(self, state: State, st: Mapping[str, Any]) -> Optional[PlanDecision]:
+        if (not return_pending(state) and night_mine_pick_ready(state, st)
+                and (craft := self._ready_restricted_work(CraftGear.for_night_mine_pick(), state)) is not None):
+            card_hit("C-285", "已知矿道夜间断镐，派发原地补石镐")
+            return PlanDecision(craft, "rule", "夜间井下原地补石镐")
+        return None
+
+    def _choose_night_idle_work(
+        self, state: State, st: Mapping[str, Any], *, underground: bool,
+    ) -> Optional[PlanDecision]:
+        if return_pending(state):
+            return None
+        if (state.hp < 14.0 and _night_recovery_allowed(state, st) and st.get("pos")
+                and is_in_known_mine(state, st["pos"], require_record=True)
+                and (work := self._choose_night_mining_skill(state, covered=True)) is not None):
+            card_hit("C-285", "夜间中低血且有食，继续已知覆盖矿道作业")
+            return work
+        return None if underground else self._choose_night_pickaxe(state, st)
+
+    def _ready_restricted_work(self, skill: Skill, state: State) -> Optional[Skill]:
+        if (self.registry.get(skill.name) is type(skill)
+                and skill_choice.meets_verification(type(skill), self.min_verified)
+                and not self.environment_block(skill.cooldown_key(state)) and not skill.is_cooling(state)
+                and skill.can_start(state) and self._materials_ready(skill, state)):
+            return skill
+        return None
+
     def _choose_night_pickaxe(self, state: State, st: Mapping[str, Any]) -> Optional[PlanDecision]:
         if (not is_night_pickaxe_window(st) or st.get("on_ground") is False
                 or not safe_for_night_work(state, st, clear_dist=10.0)):
             return None
         if (item := night_pickaxe_target(state, assume_no_table=False)) is not None:
+            if item == "stone_pickaxe" and (night_mine_pick_ready(state, st)
+                                            or self.environment_block(CraftGear.night_pick_scope)):
+                return None
             upgrade = self.ledger_map.get("upgrade_tools")
             if (item == "stone_pickaxe" and upgrade in self.active_goals
                     and mine_pick_prep_item(state, stone_plus=True) is not None):
@@ -3938,34 +4025,53 @@ class RulePlanner:
 
     def _choose_night_mining_skill(
         self, state: State, *, diamond: Optional[tuple[Skill, Optional[str]]] = None,
+        covered: bool = False, shelter: Optional[dict] = None,
     ) -> Optional[PlanDecision]:
         """已通过夜间安全检查，优先推进已知矿道的当前钻石阶段。"""
-        if diamond is not None:
+        if not covered and diamond is not None:
             if diamond[0].name == "mine_diamond" and self._hold_night_diamond_for_iron(state):
                 return PlanDecision(
                     None, "idle", f"近炉铁锭即将出炉，深钻出发前最多等 {_NIGHT_DIAMOND_IRON_WAIT_S:g} 秒",
                 )
             return self._dispatch_diamond_work(diamond)
-        if (choice := self._choose_ready_score_craft(state, local_table=False, night_mining=True)) is not None:
+        if not covered and (choice := self._choose_ready_score_craft(state, local_table=False, night_mining=True)) is not None:
             return choice
-        iron_ingots = state.count("iron_ingot")
+        st = state.snapshot()
 
         pick = best_pickaxe(state)
-        if pick is None:
+        if pick is None or (covered and pick not in STONE_OR_BETTER_PICKS):
             return None
 
-        if self.first_iron_rush(state) and (kit := self._opening_kit_step("smelt_iron", state, night=True)) is not None:
+        if (not covered and self.first_iron_rush(state)
+                and (kit := self._opening_kit_step("smelt_iron", state, night=True)) is not None):
             card_hit("C-372", "夜间安全时补齐开局石器与熔炉")
             return PlanDecision(kit, "rule", "夜间就地补齐开局石器与熔炉")
+
+        if covered and not self.environment_block("covered:mine_diamond"):
+            if diamond is not None and diamond[0].name == "mine_diamond":
+                mine = diamond[0]
+            else:
+                goal = self.ledger_map.get("mine_diamond") or GOAL_MAP["mine_diamond"]
+                mine = MineDiamond(**goal.args_dict) if state.count("diamond") < goal.args_dict["count"] else None
+            if mine is not None:
+                mine.covered_mining = True
+                mine.start_from_shelter = shelter is not None
+                if self._ready_restricted_work(mine, state) is not None:
+                    return PlanDecision(mine, "rule", "保留封口，从覆盖矿道继续采钻")
+
         if pick in STONE_OR_BETTER_PICKS and (
-            iron_ingots < 12
+            state.count("iron_ingot") < 12
             or not has_equipped_armor(state)
             or state.count("shield") < 1
             or state.count("iron_pickaxe") < 1
-        ):
+        ) and not (covered and (has_active_iron_lease(state) or self.environment_block("covered:smelt_iron"))):
             iron_goal = self.ledger_map.get("smelt_iron") or GOAL_MAP["smelt_iron"]
             if (iron := self._try_make("smelt_iron", iron_goal.args_dict, state)) is not None:
-                return PlanDecision(iron, "rule", "夜间无睡眠，转入矿道采铁冶炼")
+                if (work := self._night_iron_work(iron, state, st, covered=covered, shelter=shelter)) is not None:
+                    return work
+
+        if covered:
+            return None
 
         remaining = NIGHT_FALLBACK_COBBLE_CAP - total_cobble(state)
         if remaining <= 0:
@@ -4001,6 +4107,36 @@ class RulePlanner:
                     self._env_recovery_counts.setdefault(cell, 1)
                     card_hit("C-125", "夜间采石因树冠挂起，派发一次短程陆地探图")
                     return replace(decision, environment_recovery=True)
+        return None
+
+    def _night_iron_work(
+        self, iron: SmeltIron, state: State, st: Mapping[str, Any], *, covered: bool, shelter: Optional[dict],
+    ) -> Optional[PlanDecision]:
+        held = held_iron_furnaces(state)
+        # A furnace installed in the room is left to smelt_shelter_iron; descent brings its own.
+        local = local_iron_furnaces(state, st) if shelter is None else frozenset()
+        failures = {craft for craft, miss in self._night_furnace_failures if miss.blocks(state, st, local, held)}
+        if not failures and (held or local):
+            iron.night_furnace = True
+            iron.covered_mining = covered
+            iron.start_from_shelter = shelter is not None
+            return PlanDecision(iron, "rule", "夜间无睡眠，转入矿道采铁冶炼")
+
+        if (not held and True not in failures and st.get("on_ground") is True
+                and not has_active_iron_lease(state)):
+            craft = None
+            if shelter is not None:
+                if shelter_furnace_craft_ready(state, st, shelter):
+                    craft = self._try_make("craft_gear", {"item": "furnace"}, state)
+            else:
+                craft = self._ready_restricted_work(CraftGear.for_night_furnace(read_block=self._read_block), state)
+            if craft is not None:
+                card_hit("C-285", "夜间缺炉，先派发原地合成熔炉")
+                return PlanDecision(craft, "rule", "夜间炼铁前就地合成熔炉")
+        if failures:
+            card_hit("C-285", "原工作区无新增熔炉证据，维持夜间熔炉缺位锁")
+        else:
+            card_hit("C-285", "夜间无就绪炉具或安全合炉工位，跳过普通炼铁")
         return None
 
     def _iron_furnace_dispatchable(self) -> bool:

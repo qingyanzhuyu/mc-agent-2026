@@ -2777,7 +2777,8 @@ class NightShelter(Skill):
         from .registry import make
         from .shelter_work import (
             clear_shelter_mining_safety_pause, observe_shelter_stations, refresh_shelter_mining_evidence,
-            shelter_mining_allowed, shelter_mining_probe_due, shelter_mining_safety_pause, shelter_station_needs,
+            shelter_descent_ready, shelter_mining_allowed, shelter_mining_probe_due, shelter_mining_safety_pause,
+            shelter_station_needs,
             shelter_surroundings_clear, shelter_work_candidates,
         )
 
@@ -2791,16 +2792,19 @@ class NightShelter(Skill):
         if not mining_safe:
             self._mining_safe_sample = None
         kinds = shelter_station_needs(state, info, now=now)
-        if not (kinds or pause or check_face or next(shelter_work_candidates(state, info, now=now), None)):
+        if not (kinds or pause or check_face or next(shelter_work_candidates(state, info, now=now), None)
+                or (self.work_ready is not None and shelter_descent_ready(state, st, info))):
             return False
         if not shelter_surroundings_clear(ex, state, info):
             self._mining_safe_sample = None
             return False
         previous_stations = info.get("work_stations", {})
-        if kinds:
-            info = observe_shelter_stations(ex, state, st, info, kinds)
         if check_face:
             refresh_shelter_mining_evidence(ex, state, st, info, now=now)
+            if shelter_descent_ready(state, st, info):
+                kinds.update(shelter_station_needs(state, info, now=now))
+        if kinds:
+            info = observe_shelter_stations(ex, state, st, info, kinds)
         if pause:
             sample = getattr(self, "_mining_safe_sample", None)
             if sample is None or sample[0] != pause or state.last_hurt_at > sample[1]:
@@ -2831,7 +2835,7 @@ class NightShelter(Skill):
         return ready is not None
 
     def _wait_inside(self, ex: "Executor", state: "State"):
-        from .shelter_work import next_shelter_lease_check
+        from .shelter_work import next_shelter_lease_check, shelter_meal_ready
 
         now = time.monotonic()
         deadline = now + self.args["max_wait_s"]
@@ -2874,6 +2878,9 @@ class NightShelter(Skill):
                 if now >= wake_deadline:
                     return "exit"
             hp, food = float(st.get("health", 20.0)), float(st.get("food", 20.0))
+            if (self.work_ready is not None and shelter_static_allowed(state, st, info)
+                    and shelter_meal_ready(state, st) and self.work_ready(state, info, time.monotonic()) == "eat_food"):
+                return "stay"
             if (food < 18.0 or (hp < 18.0 and food < 20.0)) and (item := _pick_edible_food(state)):
                 yield rec("use_item", ex.use_item(item, stop_on=("death",)), item=item)
                 state.refresh_inventory(ex.client)

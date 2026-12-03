@@ -171,6 +171,8 @@ class NightProductiveAndBoxTests(unittest.TestCase):
                 state.set_inventory({"items": [{"name": item, "count": 1}]})
                 self.assertEqual(self.planner.choose(state).skill.name, "mine_stone" if item == "wooden_pickaxe" else "night_shelter")
                 if item == "stone_pickaxe":
+                    state.set_inventory({"items": [{"name": item, "count": 1}, {"name": "furnace", "count": 1}]})
+                    self.assertEqual(self.planner.choose(state).skill.name, "night_shelter")
                     state.set_status({**state.snapshot(), "time_of_day": 11800, "is_day": True})
                     self.assertEqual(self.planner.choose(state).skill.name, "smelt_iron")
 

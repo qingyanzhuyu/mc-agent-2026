@@ -15,7 +15,7 @@ from mcagent.skills.diamond import CraftDiamondGear, MineDiamond
 from mcagent.skills.furnace_lease import lease_book_for
 from mcagent.skills.iron import SmeltIron, _OreExclusions
 from mcagent.skills.iron_gear import CraftCopperGear, CraftIronGear, copper_gear_candidates
-from mcagent.skills.mine_return import return_to_surface_from_mine
+from mcagent.skills.mine_return import is_in_known_mine, recorded_mine_waypoints, return_to_surface_from_mine
 from mcagent.skills.mine_shaft import (
     branch_mine_level,
     column_touches_natural_cave,
@@ -27,6 +27,7 @@ from mcagent.skills.mining import MineStepUnsafe, mine_step
 from mcagent.skills.night_shelter import NightShelter
 from mcagent.skills.scripted_world import ScriptedWorld
 from mcagent.skills.shelter_work import shelter_work_candidates
+from mcagent.skills.sightline import block_cell
 from mcagent.skills.testing import GridWorld, drive
 from mcagent.skills.world_memo import memo_for, reset_all_world_memos
 
@@ -74,7 +75,7 @@ class _TunnelWorld(GridWorld):
             self.st["pos"] = [float(x), float(y if y is not None else self.st["pos"][1]), float(z)]
         return {"pos": list(self.st["pos"])}
 
-    def dig(self, pos, collect=True, *, stop_on=None):
+    def dig(self, pos, collect=True, *, tool=None, stop_on=None):
         key = (int(pos[0]), int(pos[1]), int(pos[2]))
         old = self.get_block(key)["name"]
         self.overrides[key] = "air"
@@ -478,6 +479,17 @@ class NightCheckMiningPolicyTests(unittest.TestCase):
         memo_for(state).set_mine_shaft((0, 64, 0), lowest_y=62, lowest_pos=(2, 62, 0), heading=(1, 0))
         self.assertEqual(RulePlanner().choose(state).skill.name, "eat_food")
 
+    def test_middle_health_known_mine_dispatches_only_the_covered_diamond_variant(self):
+        state = _make_night_state(
+            pos=(2.5, 62, 0.5), health=13.4, food=20, items={"iron_pickaxe": 1, "bread": 1},
+        )
+        memo_for(state).set_mine_shaft((0, 64, 0), lowest_y=62, lowest_pos=(2, 62, 0), heading=(1, 0))
+        self.assertFalse(MineDiamond().can_start(state))
+        chosen = RulePlanner().choose_urgent_survival_or_safe_mode(state).skill
+        self.assertEqual(chosen.name, "mine_diamond")
+        self.assertTrue(chosen.covered_mining)
+        self.assertFalse(chosen.start_from_shelter)
+
     def test_sealed_night_diamond_dispatch_and_wait_use_same_phase_and_cooldown(self):
         state = _make_night_state(items={"iron_pickaxe": 1, "crafting_table": 1, "diamond": 2, "cobblestone": 64})
         state.set_sealed_shelter({
@@ -488,9 +500,16 @@ class NightCheckMiningPolicyTests(unittest.TestCase):
         planner.completed_advancements.update({"minecraft:story/mine_diamond", "minecraft:story/shiny_gear"})
         skill = planner.choose(state).skill
         self.assertEqual((skill.name, skill.args), ("mine_diamond", {"count": 3}))
+        self.assertFalse(skill.covered_mining)
+        self.assertFalse(skill.start_from_shelter)
         info = state.get_sealed_shelter()
         self.assertEqual(planner._shelter_work_ready(state, info, now=100), "mine_diamond")
+        state.set_sealed_shelter({**info, "mining_exhausted": True})
+        covered = planner.choose(state).skill
+        self.assertEqual((covered.name, covered.args["count"]), ("mine_diamond", 3))
+        self.assertTrue(covered.start_from_shelter)
 
+        state.set_sealed_shelter(info)
         MineDiamond().mark_failed()
         self.assertIsInstance(planner.choose(state).skill, NightShelter)
         self.assertIsNone(planner._shelter_work_ready(state, info, now=100))
@@ -795,6 +814,177 @@ class NightCheckMiningPolicyTests(unittest.TestCase):
             "exit_cells": (exit_cell,), "exit_plan": plan, "work_stations": stations,
         })
         return world, ex, state
+
+    def _run_until_mine_landing(self, skill, ex, state):
+        try:
+            for _ in range(12):
+                if skill.step(ex, state):
+                    break
+                if is_in_known_mine(state, state.pos, require_record=True):
+                    return
+            self.fail("no verified landing")
+        finally:
+            skill.abort()
+
+    def test_at_stone_cap_empty_ore_scan_wakes_for_covered_iron_without_unsealing(self):
+        world, ex, state = self._sealed_room(
+            items={"stone_pickaxe": 1, "stone_sword": 1, "cobblestone": 64, "furnace": 1, "coal": 4},
+        )
+        planner = RulePlanner()
+        wait = planner.choose(state).skill
+        self.assertIsInstance(wait, NightShelter)
+        info = state.get_sealed_shelter()
+        seals = {cell: world.get_block(cell)["name"] for cell in info["exit_plan"]["seal_cells"]}
+
+        # Observe the actual covered ore frontier in a solid-rock room with no veins.
+        self.assertTrue(wait._wake_for_work(ex, state, state.snapshot(), info, time.monotonic()))
+        skill = planner.choose(state).skill
+        self.assertIsInstance(skill, SmeltIron)
+        self.assertTrue(skill.covered_mining)
+        self.assertTrue(skill.start_from_shelter)
+        self.assertTrue(state.is_in_sealed_shelter())
+        self.assertEqual(ex.acts, [])
+        self._run_until_mine_landing(skill, ex, state)
+        self.assertEqual(block_cell(state.pos)[1], 63)
+        self.assertEqual({cell: world.get_block(cell)["name"] for cell in seals}, seals)
+
+    def test_spent_shelter_descends_without_opening_the_exit(self):
+        for pick, skill_name, spent in (
+            ("stone_pickaxe", "smelt_iron", {"soft_budget_probe_at": float("inf")}),
+            ("iron_pickaxe", "mine_diamond", {"mining_exhausted": True}),
+        ):
+            with self.subTest(pick=pick):
+                world, ex, state = self._sealed_room(
+                    items={pick: 1, "stone_sword": 1, "furnace": 1, "coal": 4},
+                )
+                if pick == "iron_pickaxe":
+                    inv = world.inventory()
+                    next(item for item in inv["items"] if item["name"] == pick)["durability"] = [250, 250]
+                    state.set_inventory(inv)
+                info = state.get_sealed_shelter()
+                state.set_sealed_shelter({**info, **spent})
+                planner = RulePlanner()
+                wait = NightShelter()
+                wait.work_ready = planner._shelter_work_ready
+                self.assertTrue(wait._wake_for_work(ex, state, state.snapshot(), state.get_sealed_shelter(),
+                                                    time.monotonic()))
+                skill = planner.choose(state).skill
+                self.assertEqual(skill.name, skill_name)
+                self.assertTrue(skill.covered_mining)
+                self.assertTrue(skill.start_from_shelter)
+                self._run_until_mine_landing(skill, ex, state)
+                landing = tuple(state.pos)
+                x, y, z = block_cell(landing)
+                self.assertEqual(landing, tuple(world.st["pos"]))
+                self.assertEqual(y, 63)
+                self.assertEqual(world.dug, [(x, cy, z) for cy in (65, 64, 63)])
+                self.assertFalse(state.is_in_sealed_shelter())
+                self.assertEqual(list(recorded_mine_waypoints(state, shelter=True)), [[info["pos"], landing]])
+                self.assertEqual(world.get_block((0, 63, 0))["name"], "stone")
+                self.assertEqual(world.get_block((x, 62, z))["name"], "stone")
+                for cell in info["exit_plan"]["seal_cells"]:
+                    self.assertEqual(world.get_block(cell)["name"], "cobblestone")
+
+    def test_spent_shelter_stops_after_first_cut_if_safety_changes(self):
+        for change in ("seal", "health", "footing", "stance"):
+            with self.subTest(change=change):
+                world, ex, state = self._sealed_room(items={"stone_pickaxe": 1, "furnace": 1, "coal": 4})
+                info = state.get_sealed_shelter()
+                state.set_sealed_shelter({**info, "mining_exhausted": True})
+                skill = RulePlanner().choose(state).skill
+                self.assertEqual(skill.name, "smelt_iron")
+                with self.assertRaises(Replan):
+                    for step in skill.run(ex, state):
+                        if step["op"] == "dig":
+                            if change == "seal":
+                                world.overrides[info["cap"]] = "air"
+                            elif change == "health":
+                                world.st["health"] = 13.9
+                            elif change == "footing":
+                                world.overrides[(0, 63, 0)] = "air"
+                            else:
+                                world.st["pos"] = [0.5, 64.0, 1.5]
+                                world.overrides[(0, 64, 1)] = world.overrides[(0, 65, 1)] = "air"
+                self.assertEqual(len(world.dug), 1)
+                self.assertNotIn("move_to", ex.acts)
+                self.assertEqual(list(recorded_mine_waypoints(state, shelter=True)), [])
+
+    def test_spent_shelter_does_not_record_failed_landing(self):
+        world, ex, state = self._sealed_room(items={"stone_pickaxe": 1, "furnace": 1, "coal": 4})
+        info = state.get_sealed_shelter()
+        state.set_sealed_shelter({**info, "mining_exhausted": True})
+        skill = RulePlanner().choose(state).skill
+        self.assertEqual(skill.name, "smelt_iron")
+
+        def miss_landing(*args, pos, **kwargs):
+            world.st["pos"] = [pos[0], pos[1] - 1, pos[2]]
+            return {"pos": world.st["pos"]}
+
+        with patch.object(world, "move_to", side_effect=miss_landing), self.assertRaises(Replan):
+            drive(skill, ex, state)
+        self.assertEqual(len(world.dug), 3)
+        self.assertEqual(ex.acts.count("move_to"), 1)
+        self.assertFalse(state.is_in_sealed_shelter())
+        self.assertEqual(list(recorded_mine_waypoints(state, shelter=True)), [])
+
+    def test_covered_diamond_requires_a_recorded_cell_but_accepts_moderate_hp_there(self):
+        ore = (1, 51, 0)
+        world = _TunnelWorld(pos=(0.5, 50.0, 0.5), items={"iron_pickaxe": 1}, overrides={
+            (0, 50, 0): "air", (0, 51, 0): "air", ore: "diamond_ore",
+        })
+        world.st.update(is_day=False, time_of_day=15000, health=13.4)
+        ex, state = world.session()
+        skill = MineDiamond(count=1)
+        skill.covered_mining = True
+        memo = memo_for(state)
+        memo.set_mine_shaft((14, 64, 0), lowest_y=49, lowest_pos=(-1, 49, 0), heading=(-1, 0))
+        self.assertTrue(is_in_known_mine(state, state.pos))
+        self.assertFalse(is_in_known_mine(state, state.pos, require_record=True))
+        with self.assertRaises(Replan):
+            drive(skill, ex, state)
+        self.assertEqual(ex.acts, [])
+
+        route = tuple((14 - depth, 64 - depth, 0) for depth in range(16))
+        memo.set_mine_shaft(route[0], lowest_y=49, lowest_pos=route[-1], heading=(-1, 0), route=route)
+        dig = world.dig
+
+        def collect_ore(pos, collect, **kwargs):
+            self.assertEqual(tuple(pos), ore)
+            self.assertTrue(collect)
+            world.items["diamond"] = 1
+            return dig(pos, collect=collect, **kwargs)
+
+        with patch.object(world, "find_blocks", return_value={"blocks": [{"pos": ore}]}), \
+                patch.object(world, "dig", side_effect=collect_ore):
+            drive(skill, ex, state)
+        self.assertEqual(world.dug, [ore])
+        self.assertEqual(state.count("diamond"), 1)
+        self.assertNotIn("move_to", ex.acts)
+
+    def test_sealed_meal_precedes_iron_at_13_point_4_hp(self):
+        _, _, state = self._sealed_room(
+            health=13.4, items={"bread": 1, "cooked_beef": 1, "raw_iron": 1, "furnace": 1, "coal": 1},
+        )
+        state.set_status({**state.snapshot(), "food": 17})
+        meal = RulePlanner().choose(state).skill
+        self.assertEqual(meal.name, "eat_food")
+        self.assertTrue(meal.shelter_only)
+
+    def test_sealed_meal_wakes_before_idle_furnace_without_carried_fuel(self):
+        world, ex, state = self._sealed_room(
+            health=13.4, items={"bread": 1, "raw_iron": 1}, stations={"furnace": (0, 64, -1)},
+        )
+        world.st["food"] = 17
+        state.set_status(world.st)
+        info = state.get_sealed_shelter()
+        self.assertEqual([name for name, _ in shelter_work_candidates(state, info)],
+                         ["eat_food", "smelt_shelter_iron"])
+        planner = RulePlanner()
+        wait = NightShelter()
+        wait.work_ready = planner._shelter_work_ready
+        self.assertEqual(_run_gen(wait._wait_inside(ex, state)), ([], "stay"))
+        self.assertEqual(ex.acts, [])
+        self.assertEqual(planner.choose(state).skill.name, "eat_food")
 
     def test_sealed_mining_refuses_low_health_near_zombie_and_surface_box(self) -> None:
         for kind, health, hostile in (

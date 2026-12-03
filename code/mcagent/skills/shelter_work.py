@@ -13,7 +13,7 @@ from .furnace_lease import best_fuel_for, collect_leased, lease_book_for, load_a
 from .items import AIR, STONE_OR_BETTER_PICKS, bare, best_pickaxe
 from .night_shelter import (
     _HARD_DIG_BLOCKS, _SOFT_DIG_BLOCKS, _WORK_CREEPER_RADIUS, _box_shell, _box_solid,
-    _can_dig_cell, _is_solid_stable, is_night_shelter_window, safe_for_shelter_work,
+    _can_dig_cell, _is_solid_stable, hostile_clear, is_night_shelter_window, safe_for_shelter_work,
     shelter_at_stance, shelter_hazard, shelter_static_allowed, shelter_work_blocker, should_open_shelter,
 )
 from .nav import overlaps_player_aabb
@@ -120,6 +120,10 @@ def shelter_mining_suspended(info):
     return bool(info and not info.get("opening") and "soft_budget_probe_at" in info)
 
 
+def shelter_mining_spent(info):
+    return bool(info and (info.get("mining_exhausted") or shelter_mining_suspended(info)))
+
+
 def _mining_site(state, info):
     return state.world_scope(), block_cell(info["pos"]), tuple(map(tuple, _seal_cells(info))), info.get("entered_at")
 
@@ -140,6 +144,44 @@ def clear_shelter_mining_safety_pause(state, info=None):
 
 def shelter_mining_allowed(state, st, info):
     return info.get("kind") not in ("surface_box", "spawn_shelter") and safe_for_shelter_work(state, st)
+
+
+def shelter_descent_ready(state, st, info):
+    from ..loop.starter_skills import total_cobble
+
+    if not (st.get("on_ground") is True and shelter_static_allowed(state, st, info)
+            and shelter_mining_allowed(state, st, info) and hostile_clear(st, 12.0)
+            and (pick := best_pickaxe(state)) in STONE_OR_BETTER_PICKS
+            and not shelter_mining_safety_pause(state, info)
+            and next(_shelter_leases(state, info), None) is None):
+        return False
+    if shelter_mining_spent(info):
+        return True
+    if info.get("covered_ore_empty_for") != pick:
+        return False
+    cobble = total_cobble(state)
+    return cobble >= NIGHT_FALLBACK_COBBLE_CAP or stone_budget_limited(state, cobble)
+
+
+def shelter_meal_ready(state, st):
+    from ..loop.starter_skills import best_food
+
+    hp, food = st.get("health"), st.get("food")
+    return (isinstance(hp, (int, float)) and hp < 16 and isinstance(food, (int, float)) and food < 20
+            and best_food(state) is not None)
+
+
+def shelter_furnace_craft_ready(state, st, info, *, looking_for_table=False):
+    from ..loop.starter_skills import can_afford_gear
+    from .recipes import craft_table_cooling
+
+    if info.get("craft_worksite_blocked") or any(state.count(kind) for kind in _IRON_STATIONS):
+        return False
+    table = info.get("work_stations", {}).get("crafting_table")
+    if looking_for_table or (table is not None and not craft_table_cooling(state, table)):
+        return can_afford_gear(state, "furnace", assume_no_table=False)
+    return (_can_place_station(info, can_excavate=shelter_mining_allowed(state, st, info))
+            and can_afford_gear(state, "furnace", assume_no_table=True))
 
 
 def _gear_candidates(state, *, has_table, first_iron=False):
@@ -200,9 +242,12 @@ def shelter_station_needs(state, info, *, now):
     if iron:
         kinds.update(_IRON_STATIONS)
     # Reuse a table even when the inventory cannot afford to make one.
+    st = state.snapshot()
     if not info.get("craft_worksite_blocked") and (
         next(_gear_candidates(state, has_table=True), None)
         or _could_craft_furnace(state, info, food, iron, has_table=True)
+        or (shelter_descent_ready(state, st, info)
+            and shelter_furnace_craft_ready(state, st, info, looking_for_table=True))
     ):
         kinds.add("crafting_table")
     return kinds
@@ -215,6 +260,8 @@ def shelter_work_candidates(state, info, *, now=None, extra_work=(), first_iron=
     st = state.snapshot()
     if not shelter_static_allowed(state, st, info):
         return
+    if shelter_meal_ready(state, st):
+        yield "eat_food", {}
     now = monotonic() if now is None else now
     local_leases = tuple(_shelter_leases(state, info))
     food_due = any(lease.consumer == "gather_food" and lease.ready_at <= now for lease in local_leases)
@@ -229,7 +276,9 @@ def shelter_work_candidates(state, info, *, now=None, extra_work=(), first_iron=
     has_table = "crafting_table" in info.get("work_stations", {})
     table_work_possible = (has_table or can_place) and not info.get("craft_worksite_blocked")
     if can_mine and not local_leases and not shelter_mining_safety_pause(state, info):
-        yield from extra_work
+        for name, args in extra_work:
+            if name != "mine_diamond" or not (shelter_mining_spent(info) or shelter_descent_ready(state, st, info)):
+                yield name, args
     if table_work_possible:
         yield from _gear_candidates(state, has_table=has_table, first_iron=first_iron)
     food, iron = _smelt_inputs(state)
@@ -248,7 +297,7 @@ def shelter_work_candidates(state, info, *, now=None, extra_work=(), first_iron=
     entered_at = info.get("entered_at")
     if entered_at is not None and now - entered_at < 25.0:
         return
-    if info.get("mining_exhausted") or shelter_mining_suspended(info) or shelter_mining_safety_pause(state, info):
+    if shelter_mining_spent(info) or shelter_mining_safety_pause(state, info):
         return
     pick = best_pickaxe(state)
     cobble = total_cobble(state)
@@ -538,7 +587,7 @@ def _covered_face(st, frontier, terrain, air, *, materials, has_pick, probe=Fals
     return None
 
 
-def _dig_face(ex, state, info, cell, *, collect, needs_pick):
+def require_exit_pick_reserve(ex, state, info, *, needs_pick):
     if (reserve := info.get("exit_pick_uses")):
         held = state.refresh_inventory(ex.client).get("held") or {}
         durability = held.get("durability")
@@ -547,6 +596,10 @@ def _dig_face(ex, state, info, cell, *, collect, needs_pick):
                                           or not durability or durability[0] <= reserve):
             raise EnvBlocked("保留出洞用的镐耐久", missing_predicate="shelter_pick_durability",
                              searched_volume="手持镐", wake_on="cell_or_inventory_changed")
+
+
+def _dig_face(ex, state, info, cell, *, collect, needs_pick):
+    require_exit_pick_reserve(ex, state, info, needs_pick=needs_pick)
     try:
         result = ex.dig(list(cell), collect=collect, stop_on=("hurt", "death"))
     except Replan as exc:
@@ -610,12 +663,21 @@ def refresh_shelter_mining_evidence(ex, state, st, info, *, now):
             info["soft_budget_probe_at"] = now + _SOFT_BUDGET_PROBE_INTERVAL_S
             target = None
     if ore_only:
-        observed_pick = pick if target is not None else None
-        previous = info.pop("covered_ore_pick", None)
-        if observed_pick is not None:
-            info["covered_ore_pick"] = observed_pick
-        if not suspended and previous == observed_pick:
+        previous_ore = info.pop("covered_ore_pick", None)
+        previous_empty = info.pop("covered_ore_empty_for", None)
+        observed_ore = pick if target is not None else None
+        observed_empty = pick if (target is None and not info.get("opening")
+                                  and not shelter_mining_safety_pause(state, info)) else None
+        if observed_ore is not None:
+            info["covered_ore_pick"] = observed_ore
+        if observed_empty is not None:
+            info["covered_ore_empty_for"] = observed_empty
+            if previous_empty != observed_empty:
+                card_hit("C-285", "圆石已足且已探明无安全暴露矿面，允许封口下矿")
+        if not suspended and (previous_ore, previous_empty) == (observed_ore, observed_empty):
             return
+    else:
+        info.pop("covered_ore_empty_for", None)
     state.set_sealed_shelter(info)
 
 
@@ -655,6 +717,8 @@ def mine_in_shelter(ex, state, count, *, prepare_pick, check_pick):
         if shelter_mining_suspended(info):
             raise _soft_budget_blocked()
         if info.pop("covered_ore_pick", None) is not None:
+            state.set_sealed_shelter(info)
+        if info.pop("covered_ore_empty_for", None) is not None:
             state.set_sealed_shelter(info)
         pick = best_pickaxe(state)
         if not pick:

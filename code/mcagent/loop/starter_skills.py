@@ -41,8 +41,8 @@ from ..skills.mine_return import (
 )
 from ..skills.mining import (
     CARDINALS, SOLID_SUPPORT, WATER_BLOCKS, MineStepUnsafe, MiningToolUnavailable, matches_fluid, prepare_mining_pick,
-    _footing, _safe_footing, recenter_for_dig,
-    try_craft_spare_iron_pick, try_craft_spare_stone_pick,
+    _footing, _safe_footing, night_local_furnace_ready, night_mine_pick_ready, recenter_for_dig,
+    try_craft_night_furnace, try_craft_spare_iron_pick, try_craft_spare_stone_pick,
 )
 from ..skills.night_shelter import (
     hostile_clear, is_night_pickaxe_window, is_night_shelter_window, safe_for_night_work, shelter_at_stance,
@@ -93,6 +93,7 @@ from .wood_migration import (
 
 if TYPE_CHECKING:
     from ..runtime import Executor, State
+    from ..skills.safety_escape import BlockReader
 
 ALL_LOGS: tuple[str, ...] = (
     "oak_log", "birch_log", "spruce_log", "jungle_log",
@@ -768,6 +769,8 @@ _GEAR_NEEDS: dict[str, tuple[int, int, int]] = {
     "crafting_table": (4, 0, 0),
 }
 CRAFT_TABLE_WORKSITE = "crafting_table_worksite"
+NIGHT_LOCAL_FURNACE_WORKSITE = "station_ready:furnace"
+NIGHT_LOCAL_PICK_WORKSITE = "night_local_pick_worksite"
 _TABLE_PLACE_FAILURE_TTL_S = 60.0
 _TABLE_CRAFT_FAILURE_TTL_S = 60.0
 _TABLE_APPROACH_MAX_HEIGHT = 6.0
@@ -1369,6 +1372,8 @@ class EatFood(Skill):
     goal = "survive:eat"
     cooldown_s = 3.0  # card_hit: 无（只缩短默认失败冷却）
     verified = "live"
+    shelter_only = False
+    night_recovery = False
 
     @classmethod
     def blocked(cls, state: "State") -> str:
@@ -1388,9 +1393,23 @@ class EatFood(Skill):
         retry_available = True
         rejected_item = None
         while bites < 3:
-            st = state.st
+            if self.shelter_only:
+                st, _ = require_shelter_worksite(ex, state)
+            elif self.night_recovery:
+                st = state.refresh_status(ex.client, max_age_s=0)
+                if (st.get("on_ground") is not True or not is_night_shelter_window(st)
+                        or shelter_at_stance(state, st) is not None
+                        or not safe_for_night_work(state, st, clear_dist=12.0, min_hp=10.0)):
+                    card_hit("C-285", "夜间地表进食前安全条件变化，取消进食")
+                    raise Replan("夜间地表进食前安全条件已变化")
+            else:
+                st = state.st
             if reason := eat_threat_reason(st):
                 raise Replan(reason)
+            if self.shelter_only:
+                card_hit("C-285", "封口和近场安全复核通过，原地进食")
+            elif self.night_recovery:
+                card_hit("C-285", "夜间地表安全复核通过，优先进食回血")
             before_food = float(st.get("food", 20))
             before_hp = float(st.get("health", 20))
             before_count = state.count(item)
@@ -4459,6 +4478,10 @@ class CraftGear(Skill):
     _pickaxe_prep = False
     _stone_plus_prep = False
     _mining_pick_restock = False
+    _night_local = False
+    _night_read_block: BlockReader | None = None
+    night_pick_scope = "night_mine:stone_pickaxe"
+    night_furnace_scope = "night_mine:furnace"
     _PICKAXE_PREP_KEY = "craft:any_pickaxe"
     _STONE_PICK_PREP_KEY = "craft:stone_plus_pickaxe"
     opening_kit: bool = False
@@ -4484,6 +4507,21 @@ class CraftGear(Skill):
         skill = cls(item=item or "stone_pickaxe")
         skill.goal = "mine_exit:pickaxe"
         skill._mine_exit_recovery = True
+        return skill
+
+    @classmethod
+    def for_night_mine_pick(cls) -> "CraftGear":
+        skill = cls(item="stone_pickaxe")
+        skill.goal = cls.night_pick_scope
+        skill._night_local = True
+        return skill
+
+    @classmethod
+    def for_night_furnace(cls, *, read_block: BlockReader | None = None) -> "CraftGear":
+        skill = cls(item="furnace")
+        skill.goal = cls.night_furnace_scope
+        skill._night_local = True
+        skill._night_read_block = read_block
         return skill
 
     @classmethod
@@ -4543,6 +4581,10 @@ class CraftGear(Skill):
         return "缺少木板或原木"
 
     def can_start(self, state: "State") -> bool:
+        if self._night_local:
+            if self.args["item"] == "stone_pickaxe":
+                return night_mine_pick_ready(state, state.st)
+            return night_local_furnace_ready(state, state.st, read_block=self._night_read_block)
         if self._mining_pick_restock:
             return can_afford_gear(state, self.args["item"], assume_no_table=False)
         if self._pickaxe_prep and mine_pick_prep_item(state, stone_plus=self._stone_plus_prep) is not None:
@@ -4570,6 +4612,21 @@ class CraftGear(Skill):
             yield from craft_mine_exit_pick(ex, state)
             return
         target = str(self.args["item"])
+        if self._night_local:
+            if target == "stone_pickaxe":
+                crafted = yield from try_craft_spare_stone_pick(ex, state, night_local=True)
+                predicate = NIGHT_LOCAL_PICK_WORKSITE
+            else:
+                crafted = yield from try_craft_night_furnace(ex, state)
+                predicate = NIGHT_LOCAL_FURNACE_WORKSITE
+            if not crafted:
+                card_hit("C-285", f"夜间无安全近场工位合成 {target}，等待脚格或库存改变")
+                raise EnvBlocked(
+                    f"当前没有干燥净空站位、可达工作台或不占退路的空气放台格，暂停就地合成 {target}",
+                    missing_predicate=predicate, searched_volume="当前脚格、可交互工作台及相邻空气格",
+                    wake_on="cell_or_inventory_changed",
+                )
+            return
         st, origin = _refresh_stance(ex, state)
         if target == "stick":
             state.invalidate_inventory()

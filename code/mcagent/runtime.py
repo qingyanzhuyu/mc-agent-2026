@@ -1025,6 +1025,10 @@ class State:
             and isinstance(cur_pos, (list, tuple)) and len(cur_pos) >= 3
         ):
             try:
+                if info.get("departed_for_mine") and any(
+                    math.floor(float(a)) != math.floor(float(b)) for a, b in zip(s_pos[:3], cur_pos[:3])
+                ):
+                    return False
                 if math.dist(
                     (float(s_pos[0]), float(s_pos[1]), float(s_pos[2])),
                     (float(cur_pos[0]), float(cur_pos[1]), float(cur_pos[2])),
