@@ -3331,18 +3331,30 @@ class RulePlanner:
         return hub
 
     def _environment_stall(
-        self, state: State, target: Optional[tuple[str, EnvBlocked]],
+        self, state: State, target: Optional[tuple[str, EnvBlocked]], *, ranked_goal_id: Optional[str] = None,
     ) -> Optional[PlanDecision]:
-        if target is None:
+        if target is None and ranked_goal_id is None:
             return None
         st = state.snapshot()
         if (is_night_shelter_window(st) or st.get("is_sleeping")
                 or shelter_at_stance(state, st) is not None):
             return None
-        gid, block = target
-        card_hit("C-340", "目标环境挂起且无可用外迁或冷却期限")
+        if target is not None:
+            gid, block = target
+            reason = f"目标 {gid} 因环境挂起（{block.missing_predicate}），无可用外迁"
+            card_hit("C-340", "目标环境挂起且无可用外迁或冷却期限")
+        else:
+            survey_prefix = SurveyIsland.goal.partition("{")[0]
+            if self.environment_block(ScoutIsland.goal) is None and not any(
+                key.startswith(survey_prefix) and block.error is not None
+                for key, block in self._environment_blocks.items()
+            ):
+                return None
+            gid = ranked_goal_id
+            reason = f"目标 {gid} 无可启动技能，且探索受环境挂起"
+            card_hit("C-411", "白天目标无法启动且探索挂起，进入同位空转止损")
         return PlanDecision(
-            None, "idle", f"目标 {gid} 因环境挂起（{block.missing_predicate}），无可用外迁",
+            None, "idle", reason,
             blocked_goal_id=gid, env_stalled=True,
         )
 
@@ -3454,7 +3466,9 @@ class RulePlanner:
                 shortest_cooldown = min(shortest_cooldown or fb_cooling, fb_cooling)
             if (recovery := self._choose_idle_unstick(state, idle_since)) is not None:
                 return recovery
-            if shortest_cooldown is None and (stall := self._environment_stall(state, env_target)) is not None:
+            if shortest_cooldown is None and (
+                stall := self._environment_stall(state, env_target, ranked_goal_id=top_goal_id)
+            ) is not None:
                 return stall
             return PlanDecision(
                 None,

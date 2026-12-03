@@ -9,6 +9,7 @@ import dataclasses
 import json
 import tempfile
 import unittest
+from collections import deque
 from contextlib import ExitStack
 from pathlib import Path
 from unittest.mock import patch
@@ -22,6 +23,8 @@ from mcagent.skills import Param, Skill
 from mcagent.skills import base as skill_base
 from mcagent.skills.base import rec
 from mcagent.skills.safety_escape import EmergencyEscape
+from mcagent.skills.scout_recovery import SCOUT_EXIT_LIMIT
+from mcagent.skills.survey import SurveyIsland
 
 
 class _FakeClock:
@@ -436,12 +439,12 @@ class CooldownStateMachineTests(unittest.TestCase):
                         skill, EnvBlocked("当前区块无法抵达", missing_predicate=skill.goal,
                                           searched_volume="当前区块", wake_on=wake_on), state,
                     )
-                stop_loss_at = []
+                first_stop_loss = []
 
                 def sleep(seconds):
                     clock.sleep(seconds)
-                    if planner.rules._abandoned_goals and not stop_loss_at:
-                        stop_loss_at.append(clock.now - started)
+                    if planner.rules._abandoned_goals and not first_stop_loss:
+                        first_stop_loss.append((clock.now - started, set(planner.rules._abandoned_goals)))
                     # Later position observation unlocks the surviving candidate.
                     if clock.now - started >= 5.0:
                         client.pos[0] = 24.0
@@ -454,12 +457,113 @@ class CooldownStateMachineTests(unittest.TestCase):
                     result = loop.run()
 
                 self.assertEqual(result.stop_reason, "goal_reached")
-                self.assertEqual(loop.failure_escalations, ["relocate", "goal_abandoned"])
-                self.assertEqual(planner.rules._abandoned_goals, {"emerald"})
+                # C-411 lets the still-ranked, unstartable candidate stop out after emerald.
+                expected_goals = {"emerald", unavailable.id} if extra_goals else {"emerald"}
+                self.assertEqual(loop.failure_escalations, ["relocate"] + ["goal_abandoned"] * len(expected_goals))
+                self.assertEqual(planner.rules._abandoned_goals, expected_goals)
                 self.assertEqual(state.count("diamond"), 1)
                 self.assertEqual(state.count("emerald"), 0)
-                self.assertTrue(stop_loss_at)
-                self.assertLessEqual(stop_loss_at[0], 3.0)
+                self.assertTrue(first_stop_loss)
+                elapsed, first_goals = first_stop_loss[0]
+                self.assertLessEqual(elapsed, 3.0)
+                self.assertEqual(first_goals, {"emerald"})
+
+    def test_ranked_goal_without_startable_skill_escalates_when_exploration_is_blocked(self) -> None:
+        class _GroundedClient(_StubClient):
+            def status(self):
+                return {**super().status(), "on_ground": True, "time_of_day": 1000}
+
+        class _BlockedCraft(Skill):
+            name = "blocked_craft"
+            goal = "act:blocked_craft"
+
+            @classmethod
+            def blocked(cls, state):
+                return "没有可用工作台"
+
+        class _SideWork(Skill):
+            name = "side_work"
+            goal = "act:side_work"
+
+            def can_start(self, state):
+                return clock.now >= started + 2
+
+            def run(self, ex, st):
+                ex.client.items["emerald"] = 1
+                st.invalidate_inventory()
+                yield rec("collect")
+
+        side = GoalSpec(id="side_work", title="支线", tier="T1", score=5, skill=_SideWork.name,
+                        done_items=("emerald>=1",), est_cost_s=50, stage="graduated")
+        for gid, explorers in (
+            ("iron_tools", (ScoutIsland, SurveyIsland)),
+            ("iron_tools", (ScoutIsland,)),
+            ("obtain_armor", (SurveyIsland,)),
+        ):
+            with self.subTest(goal=gid, blocked_explorers=tuple(cls.name for cls in explorers)):
+                clock = _FakeClock()
+                started = clock.now
+                client = _GroundedClient()
+                client.items["stone_pickaxe"] = 1
+                state = _make_state()
+                state.set_status(client.status())
+                state.set_inventory(client.inventory())
+                goal = GoalSpec(id=gid, title="工作台前置受阻", tier="T1", score=5, skill=_BlockedCraft.name,
+                                done_items=("iron_boots>=1",), est_cost_s=10, stage="graduated")
+                planner = CampaignPlanner(
+                    registry={cls.name: cls for cls in (_BlockedCraft, _SideWork, *explorers)},
+                    ledger=(goal, side), clock=clock,
+                )
+                for cls in explorers:
+                    planner.record_environment_block(
+                        cls(), EnvBlocked("没有可走路线", missing_predicate="dry_exit",
+                                          searched_volume="近场", wake_on="chunk_moved"), state,
+                    )
+                # A same-cell retry would otherwise be due but the local exit budget is spent.
+                cell = (state.world_scope()[0], 0, 64, 0)
+                planner.rules._idle_unstick_attempts[cell] = deque([started - 50] * SCOUT_EXIT_LIMIT)
+
+                if explorers == (ScoutIsland, SurveyIsland):
+                    with _patch_clock(clock):
+                        for wait in (
+                            {"is_day": False, "time_of_day": 14000},
+                            {"is_sleeping": True},
+                        ):
+                            with self.subTest(wait=wait):
+                                state.set_status({**client.status(), **wait})
+                                decision = planner.rules.choose(state)
+                                self.assertIsNone(decision.skill)
+                                self.assertFalse(decision.env_stalled)
+
+                        state.set_status(client.status())
+                        state.set_sealed_shelter({"pos": state.pos, "cap": [0, 66, 0], "dim": "overworld"})
+                        decision = planner.rules.choose(state)
+                        self.assertIsNone(decision.skill)
+                        self.assertFalse(decision.env_stalled)
+                        state.set_sealed_shelter(None)
+
+                planner.rules._idle_unstick_since = cell, started - 50
+
+                with _patch_clock(clock):
+                    decision = planner.rules.choose(state)
+                self.assertIsNone(decision.skill)
+                self.assertFalse(decision.cooldown_blocked)
+                self.assertTrue(decision.env_stalled)
+                self.assertEqual(decision.blocked_goal_id, gid)
+
+                if explorers == (ScoutIsland, SurveyIsland):
+                    cfg = LoopConfig(idle_sleep_s=1.0, max_seconds=10.0, target_goal=side.id,
+                                     stop_on_goal=True, enable_monitor=False, enable_roadside_scan=False)
+                    loop = MainLoop(client, state, _StubExecutor(client), planner, config=cfg,
+                                    log=lambda *_: None, sleep=clock.sleep, clock=clock)
+                    with _patch_clock(clock):
+                        result = loop.run()
+                    self.assertEqual(result.stop_reason, "goal_reached")
+                    self.assertEqual(loop.failure_escalations, ["relocate", "goal_abandoned"])
+                    suspension = planner.rules._hub_suspensions[gid]
+                    self.assertNotIn(gid, planner.rules._abandoned_goals)
+                    self.assertLess(suspension.suspended_at - started, 2)
+                    self.assertEqual(state.count("emerald"), 1)
 
     def test_environment_stall_preserves_shelter_wait_and_ready_local_unstick(self) -> None:
         clock = _FakeClock()
