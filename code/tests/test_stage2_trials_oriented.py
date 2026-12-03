@@ -9,6 +9,7 @@ from unittest.mock import patch
 from mcagent.client import ApiError
 from mcagent.loop.goals import GOAL_MAP, check_item_expr
 from mcagent.runtime import EnvBlocked, Replan, State
+from mcagent.skills.recipes import RECIPES
 from mcagent.skills.registry import REGISTRY, contract_errors
 from mcagent.skills.scripted_world import ScriptedWorld
 from mcagent.skills.t2_trials_oriented import (
@@ -222,6 +223,8 @@ class TrialsWorld(ScriptedWorld):
             "wind_charge": ((("breeze_rod", 1),), 4),
             "resin_block": ((("resin_clump", 9),), 1),
             "creaking_heart": ((("resin_block", 1), ("pale_oak_log", 2)), 1),
+            "pale_oak_planks": ((("pale_oak_log", 1),), 4),
+            "crafting_table": ((("pale_oak_planks", 4),), 1),
             "lever": ((("stick", 1), ("cobblestone", 1)), 1),
             "stone_button": ((("stone", 1),), 1),
             "oak_button": ((("oak_planks", 1),), 1),
@@ -229,6 +232,10 @@ class TrialsWorld(ScriptedWorld):
         if item not in recipes:
             raise ApiError("missing_recipe", f"未知测试配方 {item}")
         ings, out_qty = recipes[item]
+        if item in ("resin_block", "creaking_heart") and not any(
+            hit["dist"] <= 4 for hit in self.find_blocks(["crafting_table"])["blocks"]
+        ):
+            raise ApiError("need_crafting_table", "没有就近工作台")
         for ing, need in ings:
             if self.items.get(ing, 0) < need * count:
                 raise ApiError("missing_item", f"合成 {item} 缺少 {ing}")
@@ -732,10 +739,140 @@ class ReadChiseledBookshelfTests(unittest.TestCase):
         self.assertEqual(world.items["writable_book"], 0)
 
 
+class PaleGardenWorld(TrialsWorld):
+    """Heart loot is an entity until the bot reaches the landing cell."""
+
+    def dig(self, pos, collect=True, *, stop_on=None):
+        loot = "creaking_heart" if self._held_has_silk() else "resin_clump"
+        before = self.items.get(loot, 0)
+        result = super().dig(pos, collect=collect, stop_on=stop_on)
+        if result["dug"] == "creaking_heart" and (gained := self.items.get(loot, 0) - before):
+            self.items[loot] = before
+            self.entities.append({
+                "id": 100, "name": "item", "type": "item", "item": f"{loot}x{gained}",
+                "pos": [pos[0] + 0.5, self.st["pos"][1], pos[2] + 0.5],
+            })
+        return result
+
+    def move_to(self, *args, **kwargs):
+        result = super().move_to(*args, **kwargs)
+        for drop in self.entities[:]:
+            if math.dist(self.st["pos"], drop["pos"]) <= 0.5:
+                loot, count = drop["item"].rsplit("x", 1)
+                self.items[loot] = self.items.get(loot, 0) + int(count)
+                self.entities.remove(drop)
+        return result
+
+
 class TransplantCreakingHeartTests(unittest.TestCase):
     def setUp(self):
         reset_all_voxel_caches()
         reset_all_world_memos()
+
+    def test_java_1_21_11_heart_recipes_require_a_table(self):
+        for item, ingredients in (
+            ("resin_block", {"resin_clump": 9}),
+            ("creaking_heart", {"pale_oak_log": 2, "resin_block": 1}),
+        ):
+            with self.subTest(item=item):
+                recipe = RECIPES[item]
+                self.assertEqual(dict(recipe.ingredients), ingredients)
+                self.assertEqual(recipe.output, 1)
+                self.assertTrue(recipe.requires_table)
+
+    def test_night_waits_for_day_unless_ready_to_place(self):
+        world = TrialsWorld(blocks={(3, 64, 1): "creaking_heart"}, items={"pale_oak_log": 2})
+        world.st.update(time_of_day=16000, biome="pale_garden")
+        ex, state = world.session()
+        with self.assertRaises(EnvBlocked) as ctx:
+            drive(TransplantCreakingHeart(), ex, state)
+        self.assertEqual(ctx.exception.wake_on, "day")
+        self.assertEqual(ex.acts, [])
+
+        del world.blocks[(3, 64, 1)]
+        world.items["creaking_heart"] = 1
+        drive(TransplantCreakingHeart(), ex, state)
+        self.assertEqual(ex.acts.count("place"), 3)
+
+    def test_second_anchor_finds_distant_hearts_and_uses_loot_to_craft_and_place(self):
+        blocks = _flat_floor(x0=0, x1=145)
+        hearts = {(134, 66, 0), (137, 66, 2), (139, 66, -2)}
+        blocks.update(dict.fromkeys(hearts, "creaking_heart"))
+        blocks.update({(x, 64, 3): "pale_oak_log" for x in range(134, 139)})
+        world = PaleGardenWorld(blocks=blocks, items={"iron_axe": 1})
+        world.silk_required_for_heart = True
+        world.st["time_of_day"] = 1000
+        ex, state = world.session()
+        memo = memo_for(state)
+        for x in (38, 94):
+            memo.record_biome("pale_garden", pos=[x, 64, 0], dimension="overworld")
+
+        skill = TransplantCreakingHeart(radius=16)
+        steps = drive(skill, ex, state)
+
+        visited = [s["pos"][0] for s in steps if s.get("landmark") == "pale_garden"]
+        self.assertIn(38.5, visited)
+        self.assertTrue(any(abs(x - 94.5) <= 4 for x in visited[visited.index(38.5) + 1:]))
+        dug = {tuple(s["pos"]) for s in steps if s["op"] == "dig"}
+        self.assertTrue(hearts <= dug)
+        self.assertEqual(world.entities, [])
+        self.assertEqual([s["item"] for s in steps if s["op"] == "craft"],
+                         ["pale_oak_planks", "crafting_table", "resin_block", "creaking_heart"])
+        self.assertEqual(world.items["resin_clump"], 0)
+        mid, = (pos for pos, name in world.blocks.items() if name == "creaking_heart")
+        for dy, name in ((-1, "pale_oak_log"), (0, "creaking_heart"), (1, "pale_oak_log")):
+            cell = mid[0], mid[1] + dy, mid[2]
+            self.assertEqual(world.get_block(cell), {"name": name, "properties": {"axis": "y"}})
+        self.assertEqual(skill.verify_done(state), "")
+
+    def test_landmark_hurt_resumes_only_without_immediate_danger(self):
+        for hp, distance, severity in ((16, None, None), (16, 10, "soft"), (8, None, None),
+                                       (16, 5, None), (16, None, "urgent")):
+            with self.subTest(hp=hp, distance=distance, severity=severity):
+                blocks = _flat_floor(x0=0, x1=66)
+                blocks.update({(59, 64, 0): "creaking_heart", (60, 64, 1): "pale_oak_log",
+                               (61, 64, 1): "pale_oak_log"})
+                world = TrialsWorld(blocks=blocks, items={"diamond_axe": 1}, item_meta={
+                    "diamond_axe": {"enchantments": [{"name": "silk_touch", "level": 1}]},
+                })
+                ex, state = world.session()
+                memo_for(state).record_biome("pale_garden", pos=[54, 64, 0])
+                move = world.move_to
+
+                def trip(*args, **kwargs):
+                    result = move(*args, **kwargs)
+                    if world.st["health"] == 20:
+                        world.st["health"] = hp
+                        if distance is not None:
+                            world.st["nearest_hostile"] = {"name": "zombie", "dist": distance}
+                        if severity:
+                            state.set_safety_intent({"kind": "flee", "severity": severity, "dist": distance})
+                    return result
+
+                skill = TransplantCreakingHeart(radius=16)
+                with patch.object(world, "move_to", side_effect=trip):
+                    if hp < 12 or distance == 5 or severity == "urgent":
+                        with self.assertRaisesRegex(Replan, "地标分段导航遇险或受伤"):
+                            drive(skill, ex, state)
+                        self.assertEqual(ex.acts, ["move_to"])
+                    else:
+                        drive(skill, ex, state)
+                        self.assertEqual(ex.acts.count("place"), 3)
+                        self.assertNotIn((59, 64, 0), world.blocks)
+
+    def test_landmark_stays_bounded_when_mild_hurt_repeats(self):
+        world = TrialsWorld(blocks=_flat_floor(x0=0, x1=60))
+        ex, state = world.session()
+        memo_for(state).record_biome("pale_garden", pos=[54, 64, 0])
+
+        def hurt_without_progress(*_args, **_kwargs):
+            world.st["health"] -= 1
+            return {"pos": world.st["pos"]}
+
+        with patch.object(world, "move_to", side_effect=hurt_without_progress):
+            with self.assertRaisesRegex(Replan, "地标分段导航遇险或受伤"):
+                drive(TransplantCreakingHeart(), ex, state)
+        self.assertEqual(ex.acts, ["move_to"] * 3)
 
     def test_places_vertical_pale_oak_and_creaking_heart_axis_y(self):
         world = TrialsWorld(items={"pale_oak_log": 2, "creaking_heart": 1})
@@ -755,7 +892,7 @@ class TransplantCreakingHeartTests(unittest.TestCase):
         blocks[(62, 64, 0)] = "creaking_heart"
         blocks[(63, 64, 0)] = "pale_oak_log"
         blocks[(63, 65, 0)] = "pale_oak_log"
-        world = TrialsWorld(
+        world = PaleGardenWorld(
             pos=(0.5, 64.0, 0.5),
             blocks=blocks,
             items={"diamond_axe": 1},
@@ -773,6 +910,7 @@ class TransplantCreakingHeartTests(unittest.TestCase):
         self.assertEqual(world.blocks[(mid[0], mid[1] - 1, mid[2])], "pale_oak_log")
         self.assertEqual(world.blocks[(mid[0], mid[1] + 1, mid[2])], "pale_oak_log")
         self.assertEqual(skill.verify_done(state), "")
+        self.assertEqual(world.entities, [])
 
     def test_pale_garden_anchor_resin_craft_route_builds_heart_and_places(self):
         blocks = _flat_floor(x0=0, x1=68, z0=-5, z1=5)

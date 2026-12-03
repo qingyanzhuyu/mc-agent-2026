@@ -119,6 +119,8 @@ RECIPES: dict[str, Recipe] = {
     "lodestone": Recipe((("chiseled_stone_bricks", 8), ("iron_ingot", 1))),
     "hay_block": Recipe((("wheat", 9),)),
     "target": Recipe((("redstone", 4), ("hay_block", 1))),
+    "resin_block": Recipe((("resin_clump", 9),)),
+    "creaking_heart": Recipe((("resin_block", 1), ("pale_oak_log", 2))),
     "glowstone": Recipe((("glowstone_dust", 4),), requires_table=False),
     "respawn_anchor": Recipe((("crying_obsidian", 6), ("glowstone", 3))),
 }
@@ -181,6 +183,7 @@ _STACKABLE_CRAFT_OUTPUTS = frozenset({
     "tripwire_hook", "book", "paper", "enchanting_table", "stone_bricks",
     "stone_brick_slab", "chiseled_stone_bricks", "lodestone", "hay_block", "target",
     "gold_ingot", "campfire", "glass_bottle", "copper_block",
+    "resin_block", "creaking_heart",
 })
 
 
