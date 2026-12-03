@@ -126,6 +126,12 @@ def side_target_confirmed_reachable(goal, state, status, memo) -> str:
         return ""
     if gid in HIVE_GOALS:
         return hive_opportunity_reason(goal, state, status, memo)
+    tame = gid == "tame_an_animal"
+    if tame:
+        from .goals import has_taming_items
+
+        if not has_taming_items(state):
+            return "背包缺少驯服食物（bone/cod/salmon）"
     species = _ANIMAL_TARGETS.get(gid)
     if species is None and gid not in _SURFACE_GOALS and not goal.requires_landmarks:
         return ""
@@ -150,7 +156,7 @@ def side_target_confirmed_reachable(goal, state, status, memo) -> str:
             return ""
         return "附近未实见可达嘎枝之心，仅有苍白之园线索不足"
     if species is not None:
-        if gid == "tame_an_animal":
+        if tame:
             species = (("wolf",) if state.count("bone") else ()) + (
                 ("cat",) if state.count("cod") or state.count("salmon") else ()
             )
@@ -160,10 +166,13 @@ def side_target_confirmed_reachable(goal, state, status, memo) -> str:
             health = row.get("health")
             if bare(row.get("name")) not in species or (isinstance(health, (int, float)) and health <= 0):
                 continue
-            if gid == "tame_an_animal" and row.get("tamed"):
+            if tame and row.get("tamed"):
                 continue
             if _near_unblocked(memo, dim, origin, row["pos"], 48):
                 return ""
+        if tame:
+            # An entity landmark doesn't preserve recency or taming state.
+            return "附近未实见水平 48 格内可驯服的狼或猫"
         if any(_near_unblocked(memo, dim, origin, pos, 48, block=True)
                for pos in memo.entity_landmark_positions(species, dimension=dim)):
             return ""

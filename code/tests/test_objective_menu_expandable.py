@@ -226,6 +226,44 @@ class ExpandableObjectiveMenuTests(unittest.TestCase):
                 self.assertIsNotNone(skill, reason)
                 self.assertEqual(skill.name, goal.skill)
 
+    def test_taming_miss_does_not_trigger_exploration_during_mainline_suspension(self):
+        self.state.set_status({**self.status, "is_day": True, "time_of_day": 5000})
+        self.inventory(oak_planks=8, stone_pickaxe=1)
+        ledger = tuple(GOAL_MAP[gid] for gid in ("prep_wood", "prep_furnace", "iron_tools", "tame_an_animal"))
+        planner = RulePlanner(ledger=ledger)
+        for gid in ("prep_furnace", "iron_tools"):
+            self.assertTrue(planner.suspend_hub_goal(gid, state=self.state, reason="max_fails"))
+
+        decision = planner._choose_goal_or_fallback(self.state, None)
+        self.assertEqual(getattr(decision.skill, "name", None), "mine_stone", decision.reason)
+
+    def test_taming_requires_recent_matching_untamed_entity_in_range(self):
+        goal = GOAL_MAP["tame_an_animal"]
+        planner = RulePlanner(ledger=(goal,), target_goal=goal.id)
+        memo = memo_for(self.state)
+        scope = self.state.world_scope()
+        wolf = dict(id=1, name="wolf", type="animal", pos=[4.5, 64, 0.5], health=8)
+        cat = dict(id=2, name="cat", type="animal", pos=[5.5, 64, 0.5], health=10)
+        memo.record_landmark("wolf", wolf["pos"], meta={"entity": "wolf"})
+        with patch.object(memo, "_clock", return_value=100.0) as clock:
+            for item, rows, age, allowed in (
+                ("bone", [], 0, False),                              # historical landmark only
+                ("bone_meal", [wolf], 0, False),                      # no usable food
+                ("bone", [cat], 0, False),                            # wrong food for the species
+                ("bone", [{**wolf, "tamed": True}], 0, False),
+                ("bone", [{**wolf, "pos": [49.5, 64, 0.5]}], 0, False),
+                ("bone", [wolf], 51, False),
+                ("bone", [wolf], 0, True),
+                ("cod", [cat], 0, True),
+                ("salmon", [cat], 0, True),
+            ):
+                with self.subTest(item=item, rows=rows, age=age):
+                    self.inventory(**{item: 1})
+                    memo.record_objective_entities(scope, rows)
+                    clock.return_value += age
+                    skill, reason = planner.expand_objective_skill(self.state)
+                    self.assertEqual(getattr(skill, "name", None), goal.skill if allowed else None, reason)
+
     def assert_suspended_for_opportunity(self, goal_id, wake_on, reason, *, ledger):
         eligible, suspended = collect_objective_candidates(self.state, ledger=ledger)
         self.assertNotIn(goal_id, {row.goal_id for row in eligible})

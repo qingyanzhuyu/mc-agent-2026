@@ -2087,11 +2087,11 @@ class RulePlanner:
                 return None, f"目标 {goal.id} 已达成"
             if not goal_opportunity_available(goal, state, allow_diamond_prereqs=self._allow_diamond_prereqs):
                 return None, f"目标 {goal.id} 尚缺现场机会或物资"
-        opportunity_reasons: list[str] = []
+        opportunity_reasons: list[tuple[str, str]] = []
         ranked = self._rank(state, opportunity_reasons=opportunity_reasons)
         if not ranked:
             if opportunity_reasons:
-                return None, "；".join(opportunity_reasons[:3])
+                return None, "；".join(reason for _, reason in opportunity_reasons[:3])
             if self.target_goal:
                 blocked = self.blocked_targets(state, self.target_goal, refresh=False)
                 if blocked:
@@ -2864,7 +2864,7 @@ class RulePlanner:
 
     def _rank(
         self, state: State, *, ignore_mainline_suspensions: bool = False,
-        opportunity_reasons: Optional[list[str]] = None,
+        opportunity_reasons: Optional[list[tuple[str, str]]] = None,
     ) -> list[GoalPlanStep]:
         self._extract_pos(state)
         active_goals = self.active_goals
@@ -2888,9 +2888,9 @@ class RulePlanner:
             status, memo = state.snapshot(), memo_for(state)
 
             def chain_available(chain):
-                if reason := chain_opportunity_reason(chain, state, status, memo, completed_advs=self.completed_advancements):
-                    card_hit("C-314", f"规则战术跳过 {reason}")
-                    opportunity_reasons.append(reason)
+                if miss := chain_opportunity_reason(chain, state, status, memo, completed_advs=self.completed_advancements):
+                    card_hit("C-314", f"规则战术跳过 {miss[1]}")
+                    opportunity_reasons.append(miss)
                     return False
                 return True
 
@@ -3516,9 +3516,15 @@ class RulePlanner:
         self, state: State, idle_since: Optional[tuple[tuple[str, int, int, int], float]],
     ) -> PlanDecision:
         # 3) 目标台账解析与按性价比顺序派发
-        opportunity_reasons: list[str] = []
+        opportunity_reasons: list[tuple[str, str]] = []
         ranked = self._rank(state, opportunity_reasons=opportunity_reasons)
-        if ranked or opportunity_reasons:
+        explore_reason = ""
+        if not ranked:
+            # 驯服等已观测机会，不为找驯服物或动物触发定向外迁。
+            explore_reason = next((reason for gid, reason in opportunity_reasons if gid != "tame_an_animal"), "")
+            if opportunity_reasons and not explore_reason:
+                card_hit("C-524", "只有驯服机会缺失，不以此触发外迁")
+        if ranked or explore_reason:
             cooling_goal_id: Optional[str] = None
             shortest_cooldown = None
             for step in ranked:
@@ -3553,9 +3559,8 @@ class RulePlanner:
 
             # 其他可执行目标已先尝试；冷却时只有确实有环境挂起的目标才值得外迁。
             top_goal_id = ranked[0].step_goal.id if ranked else None
-            explore_reason = (
-                f"目标 {top_goal_id} 未找到可启动技能" if top_goal_id else opportunity_reasons[0]
-            )
+            if top_goal_id:
+                explore_reason = f"目标 {top_goal_id} 未找到可启动技能"
             env_target = self._blocked_recovery_target(state)
             env_goal_id = None
             if env_target is not None:

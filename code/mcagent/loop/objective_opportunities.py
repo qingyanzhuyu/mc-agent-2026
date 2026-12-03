@@ -16,7 +16,9 @@ from ..skills.sightline import block_center, feet_pos
 from ..skills.survival_camp import SleepInBed, _held_bed, _sleep_window, _wool_bed
 from ..skills.survival_farm import BreedAnimal, _ANIMAL_RADIUS, _FEEDS, _WHEAT, _baby
 from ..skills.t2_overworld import CatchAquaticMob, _FISH_SPECIES
-from .diamond_push import HIVE_GOALS, IMMEDIATE_OPPORTUNITY_GOALS, hive_opportunity_reason
+from .diamond_push import (
+    HIVE_GOALS, IMMEDIATE_OPPORTUNITY_GOALS, hive_opportunity_reason, side_target_confirmed_reachable,
+)
 
 if TYPE_CHECKING:
     from ..runtime import State
@@ -133,6 +135,11 @@ def local_entity_or_sleep_reason(
                 return str(exc)
         return ""
 
+    if goal.id == "tame_an_animal":
+        if reason := side_target_confirmed_reachable(goal, state, status, memo):
+            card_hit("C-524", f"驯服机会不足，跳过目标链：{reason}")
+        return reason
+
     breed = goal.id == "breed_an_animal" and goal.skill == BreedAnimal.name
     fish = goal.id == "tactical_fishing" and goal.skill == CatchAquaticMob.name
     hunt = goal.id == "kill_a_mob" and goal.skill == HuntMob.name
@@ -200,8 +207,8 @@ def local_entity_or_sleep_reason(
 
 def chain_opportunity_reason(
     chain: Sequence[GoalSpec], state: State, status: Mapping[str, Any], memo: WorldResourceMemo, *, completed_advs=(),
-) -> str:
-    """检查尚未满足的前置和根目标，不将瞬时机会缺失写入失败台账。"""
+) -> tuple[str, str] | None:
+    """返回阻塞节点 id 和诊断；瞬时机会缺失不写入失败台账。"""
     for node in reversed(chain):
         reason = objective_opportunity_reason(node, status) or local_entity_or_sleep_reason(
             node, state, status, memo, completed_advs=completed_advs,
@@ -209,6 +216,6 @@ def chain_opportunity_reason(
         if reason:
             root = chain[-1]
             if node is root:
-                return f"{root.id}: {reason}"
-            return f"{root.id}: 前置「{node.title}」：{reason}"
-    return ""
+                return node.id, f"{root.id}: {reason}"
+            return node.id, f"{root.id}: 前置「{node.title}」：{reason}"
+    return None
