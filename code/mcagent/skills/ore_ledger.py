@@ -902,11 +902,21 @@ def _retrace(
         trail.pop()
 
 
+def _dry_walk_floor(
+    ex: "Executor", origin: Point3, forbidden_floor: Cell | None, evidence: dict[Cell, dict],
+) -> set[Cell] | None:
+    floor = _dry_edge(ex, origin, origin, evidence)
+    return floor if floor is not None and forbidden_floor not in floor else None
+
+
 def _plan_dry_walk(
     ex: "Executor", st: dict, target: Cell, *, radius: float, reach: float,
-    evidence: dict[Cell, dict] | None = None,
+    evidence: dict[Cell, dict],
 ) -> list[Point3] | None:
     origin = feet_pos(st)
+    radius = max(0.0, min(radius, 24.0))
+    if not reach and target[1] != block_cell(origin)[1]:
+        return None
     if reach:
         aligned = (target[0] + 0.5, origin[1], target[2] + 0.5)
         if (eye_to_block_dist(aligned, target, sneaking=st.get("sneaking") is True) > reach
@@ -925,7 +935,12 @@ def can_walk_dry_ore_route(
     ex: "Executor", origin: Point3, target: Cell, *, reach: float, max_radius: float,
 ) -> bool:
     """Estimate reach from a recorded stance without moving or cutting rock."""
-    return _plan_dry_walk(ex, {"pos": origin}, target, radius=max_radius, reach=reach) is not None
+    reach = max(0.0, min(reach, DIG_EYE_REACH))
+    evidence: dict[Cell, dict] = {}
+    if _dry_walk_floor(ex, origin, target if reach else None, evidence) is None:
+        card_hit("C-784", "旧井干路预估拒绝不安全的起脚格或作为支撑的目标矿")
+        return False
+    return _plan_dry_walk(ex, {"pos": origin}, target, radius=max_radius, reach=reach, evidence=evidence) is not None
 
 
 def walk_dry_ore_route(
@@ -944,19 +959,13 @@ def walk_dry_ore_route(
     if target is None or not _safe_status(st, dim, grounded=True) or _preempted(ex, state, epoch):
         return False
     scope, origin = state.world_scope(), feet_pos(st)
+    reach = max(0.0, min(reach, DIG_EYE_REACH))
+    forbidden_floor = target if reach else None
     evidence: dict[Cell, dict] = {}
-    floors = _dry_edge(ex, origin, origin, evidence)
+    floors = _dry_walk_floor(ex, origin, forbidden_floor, evidence)
     if floors is None:
         return False
-    radius = max(0.0, min(max_radius, 24.0))
-    reach = max(0.0, min(reach, DIG_EYE_REACH))
-    if not reach and target[1] != block_cell(origin)[1]:
-        return False
-
-    forbidden_floor = target if reach else None
-    if forbidden_floor in floors:
-        return False
-    path = _plan_dry_walk(ex, st, target, radius=radius, reach=reach, evidence=evidence)
+    path = _plan_dry_walk(ex, st, target, radius=max_radius, reach=reach, evidence=evidence)
     if path is None:
         return False
     trail = [origin]

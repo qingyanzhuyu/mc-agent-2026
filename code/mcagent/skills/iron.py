@@ -9,7 +9,7 @@ import time
 from collections import deque
 from contextlib import closing
 from dataclasses import dataclass, field
-from itertools import takewhile
+from itertools import chain, pairwise, takewhile
 from typing import TYPE_CHECKING, Callable, Collection, Generator, Iterator, Optional, Sequence
 from weakref import WeakKeyDictionary
 
@@ -326,6 +326,22 @@ def _sealed_cave_columns(ex: Executor, state: State, edges: _CaveEdges,
         else:
             sealed.add(column)
     return sealed
+
+
+def _blocked_prospect_edges(
+    state: State, saved_route: Sequence[Cell], blocked_chunks: set[tuple[int, int]],
+) -> dict[Cell, set[Cell]]:
+    """Do not rediscover the prefix of a recorded descent into a blocked chunk."""
+    edges: dict[Cell, set[Cell]] = {}
+    if blocked_chunks:
+        routes = chain((saved_route,), (list(map(block_cell, route)) for route in recorded_mine_waypoints(state)))
+        for route in routes:
+            blocked_ahead = False
+            for dest, origin in pairwise(reversed(route)):
+                blocked_ahead |= (dest[0] // 16, dest[2] // 16) in blocked_chunks
+                if blocked_ahead:
+                    edges.setdefault(origin, set()).add(dest)
+    return edges
 
 
 def _prospect_columns(
@@ -3121,6 +3137,8 @@ class SmeltIron(Skill):
         if long_trip and start not in self._trip_walked:
             self._anchor_trip(ex, state, start)
 
+        blocked_chunks = flooded_chunks | exhausted_shafts
+        blocked_stairs = _blocked_prospect_edges(state, saved_route, blocked_chunks)
         surface_origin = start
         attempted_starts: set[tuple[int, int]] = set()
         local_blocked = False
@@ -3128,12 +3146,17 @@ class SmeltIron(Skill):
         def eligible_surface_start(cell: Cell) -> bool:
             x, y, z = cell
             chunk = (x // 16, z // 16)
-            return (y >= SURFACE_RETRY_Y and (x, z) not in excluded_starts
+            if not (y >= SURFACE_RETRY_Y and (x, z) not in excluded_starts
                     and not _iron_route_cooling(state, cell, dim)
                     and cell != avoid_entry
                     and (x, z) not in cooled_high_columns
                     and math.hypot(x - surface_origin[0], z - surface_origin[2]) >= 3
-                    and chunk not in flooded_chunks and chunk not in exhausted_shafts)
+                    and chunk not in blocked_chunks):
+                return False
+            if cell in blocked_stairs:
+                card_hit("C-784", "移位重开探铁时跳过同一条受阻旧梯上的站位")
+                return False
+            return True
 
         def remember_shallow_start(end_y: int) -> bool:
             if 1 <= completed_steps - shaft_start_step < 8 and start_y - end_y < 6:
@@ -3238,11 +3261,19 @@ class SmeltIron(Skill):
 
         if resume_route and start_chunk in exhausted_shafts:
             # A known ore may justify reentry, but not another cut in an exhausted shaft.
-            if resume_target is not None and (yield from walk_dry_ore_route(
-                ex, state, resume_target, reach=MINING_REACH, max_radius=ore_walk_radius,
-            )):
-                card_hit("C-500", "耗尽井只交还干路可达的已知铁矿，不续挖阶梯")
-                return [list(resume_target)]
+            if resume_target is not None:
+                if (yield from walk_dry_ore_route(
+                    ex, state, resume_target, reach=MINING_REACH, max_radius=ore_walk_radius,
+                )):
+                    card_hit("C-500", "耗尽井只交还干路可达的已知铁矿，不续挖阶梯")
+                    return [list(resume_target)]
+                _check_ore_context(ex, state, prospect_epoch, trail_scope)
+                if iron_reentry_stance_safe(state.st):
+                    cool_shaft_entry(state, resume_route[0], dimension=dim)
+                    voxel_cache_for(state).mark_unreachable(
+                        self.name, resume_target, dimension=dim, stance_cell=start,
+                    )
+                    card_hit("C-784", "耗尽井底干路实走失败，冷却井口并记下站位不可达矿点")
             _check_blocked_chunk(start_chunk)
 
         cave_edges = _cave_edges_for(state, trail_scope)
@@ -3364,7 +3395,11 @@ class SmeltIron(Skill):
                 at_cooled_entry = cooled_high_entry is not None and (x, z) == (cooled_high_entry[0], cooled_high_entry[2])
                 start_excluded |= at_cooled_entry
                 available, cooled_hops = [], []
+                retired_cuts = blocked_stairs.get(origin, ())
                 for cut in cuts:
+                    if (cut[0] // 16, cut[2] // 16) in blocked_chunks or cut in retired_cuts:
+                        card_hit("C-784", "探铁跳过通往耗尽或积水区块的下一阶")
+                        continue
                     iron_cooling = _iron_route_cooling(state, cut, dim)
                     if not start_excluded and is_hop_cluster_blocked(state, cut, dimension=dim):
                         if not iron_cooling:
@@ -3372,7 +3407,7 @@ class SmeltIron(Skill):
                         cooled_hops.append(cut)
                     elif not iron_cooling:
                         available.append(cut)
-                cooled_cuts = len(available) < len(cuts)
+                skipped_cuts = len(available) < len(cuts)
                 surface = (dim == "overworld" and surface_entry and start_y >= SURFACE_RETRY_Y
                            and 0 <= start_y - y < _SURFACE_COVER_STEPS and shaft_steps < _SURFACE_COVER_STEPS
                            and (not high_shaft or has_open_mine_ceiling(ex, start)))
@@ -3394,7 +3429,7 @@ class SmeltIron(Skill):
                         bx, _, bz = next(cut for cut in columns if cut in sealed)
                         blocked_heading = (bx - x, bz - z)
                     # 水路绕行可能在身体高度拆掉同一封堵格。
-                    has_water = (not sealed and not start_excluded and not cooled_cuts
+                    has_water = (not sealed and not start_excluded and not skipped_cuts
                                  and any(column_has_water(ex, cut) for cut in available))
                     retreat_limit = 4 if blocked_heading is not None else 2
                     can_backtrack = len(waypoints) >= 2 and backtracks < retreat_limit
@@ -3427,7 +3462,7 @@ class SmeltIron(Skill):
                         if not can_recover_water or water_plug_failures >= 2:
                             can_backtrack = False
                     elif not has_water and primary_route is None and not sealed and y >= SURFACE_RETRY_Y and shaft_steps < 4 and (
-                        start_excluded or cooled_cuts or _has_surface_obstacle(ex, available, surface=surface)
+                        start_excluded or skipped_cuts or _has_surface_obstacle(ex, available, surface=surface)
                     ):
                         if long_trip and self._trip_lease is not None:
                             raise _TripRetreat("浅阶受阻，先结清当前熔炉再换位置")

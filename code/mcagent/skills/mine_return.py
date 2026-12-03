@@ -779,6 +779,8 @@ def resume_iron_mine_trail(
     excluded_entry: Cell | None = None,
 ) -> Generator[dict, None, MineTrailResume | None]:
     """Recheck a dry route to known ore or an exact (entry, bottom) pair."""
+    from .mine_shaft import shaft_entry_cooling
+
     log = _trail_log(state)
     if not iron_reentry_stance_safe(status) or state.is_in_sealed_shelter():
         return None
@@ -816,14 +818,20 @@ def resume_iron_mine_trail(
             candidate.ore_target = ore[0] if ore else None
             if ore is None:
                 continue
-        x, _, z = block_cell(tail)
-        if (x // 16, z // 16) in exhausted_shafts and (
-            ore is None or not can_walk_dry_ore_route(
+        tail_cell = block_cell(tail)
+        x, _, z = tail_cell
+        if (x // 16, z // 16) in exhausted_shafts:
+            if ore is not None and (
+                shaft_entry_cooling(state, entry, dimension=dim)
+                or voxel_cache_for(state).is_unreachable("smelt_iron", ore[0], dimension=dim, stance_cell=tail_cell)
+            ):
+                card_hit("C-784", "跳过井底干路实走失败后仍在冷却的旧井或矿点")
+                continue
+            if ore is None or not can_walk_dry_ore_route(
                 ex, tail, ore[0], reach=DIG_EYE_REACH, max_radius=ore_walk_radius,
-            )
-        ):
-            card_hit("C-500", "候选旧井井底区块已耗尽，且无可直接采到的铁矿，跳过下井")
-            continue
+            ):
+                card_hit("C-500", "候选旧井井底区块已耗尽，且无可直接采到的铁矿，跳过下井")
+                continue
         if ore is None:
             trail = candidate
             break
