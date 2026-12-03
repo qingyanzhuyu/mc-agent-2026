@@ -428,7 +428,8 @@ class GatherFood(Skill):
         st = state.snapshot()
         if self.args["for_wool"]:
             return bool(self.args["hunt"] and not self.args["shelter_only"] and not state.inventory_dirty
-                        and wool_weapon(state) and needs_wool_for_bed(state) and wool_opportunity(state, st))
+                        and wool_weapon(state) and needs_wool_for_bed(state, accept_shears=False)
+                        and wool_opportunity(state, st, allow_landmark=True))
         if (shelter := shelter_at_stance(state, st)) is not None:
             from .shelter_work import shelter_food_ready
 
@@ -1073,7 +1074,7 @@ class GatherFood(Skill):
         if dedicated:
             if not self.args["hunt"] or self.args["shelter_only"] or not (weapon := wool_weapon(state)):
                 raise Replan("专程捕羊需要启用狩猎、携带武器且不在避难所内")
-            if needs_wool_for_bed(state):
+            if needs_wool_for_bed(state, accept_shears=False):
                 yield from gather_bed_wool(ex, state, st, deadline, dedicated=True, weapon=weapon,
                                            settle_hop=self._settle_hunt_hop)
             return
@@ -1188,7 +1189,8 @@ class GatherFood(Skill):
 
     def verify_done(self, state, before_counts=None) -> str:
         if self.args["for_wool"]:
-            return "" if not needs_wool_for_bed(state) or wool_total(state) > self._before_wool else "未拾到羊毛"
+            return "" if (not needs_wool_for_bed(state, accept_shears=False)
+                          or wool_total(state) > self._before_wool) else "未拾到羊毛"
         if (self.args["hunt"] or not self.args["cook"]) and self._current_restore(state) >= self.args["target_restore"]:
             return ""
         return "" if self._made_progress(state) else "补粮结束后食物回复量与熟食均未增加且未装炉"

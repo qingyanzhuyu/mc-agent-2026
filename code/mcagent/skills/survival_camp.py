@@ -241,9 +241,9 @@ def same_color_wool_count(state):
     return max((state.count(item) for item in _WOOLS), default=0)
 
 
-def needs_wool_for_bed(state):
+def needs_wool_for_bed(state, *, accept_shears=True):
     return not (has_existing_bed(state) or same_color_wool_count(state) >= 3
-                or state.count("shears") or plan_wool_dyeing(state))
+                or (accept_shears and state.count("shears")) or plan_wool_dyeing(state))
 
 
 def bed_planks_available(state):
