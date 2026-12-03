@@ -121,33 +121,11 @@ def _danger(state, st):
             or (isinstance(dist, (int, float)) and dist < effective_hostile_flee_dist(state, bare(hostile.get("name")))))
 
 
-def _clear_surface(mine: _Mine) -> None:
-    if mine.surface is not None:
-        mine.surface = None
-        card_hit("C-465", "下探或收到矿道信号，清除已确认露天邻域")
-
-
-def _surface_exempt(mine: _Mine, cell: Cell) -> bool:
-    if (surface := mine.surface) is None:
-        return False
-    x, y, z = cell
-    sx, sy, sz = surface
-    if mine.pending or mine.hint or y <= sy - 3:
-        _clear_surface(mine)
-        return False
-    if cell == surface:
-        return True
-    if y >= sy - 1 and max(abs(x - sx), abs(z - sz)) <= 4:
-        card_hit("C-465", "沿用矿口露天邻域，跳过旧矿道判定")
-        return True
-    return False
-
-
 def is_underground(state) -> bool:
     if (pos := _position(state.st)) is None or not _overworld(state):
         return False
     if mine := _mine(state):
-        if mine.surface is not None and _surface_exempt(mine, block_cell(pos)):
+        if block_cell(pos) == mine.surface:
             return False
         if mine.pending or mine.hint:
             return True
@@ -156,11 +134,11 @@ def is_underground(state) -> bool:
 
 
 def remember_underground(state) -> None:
-    if _position(state.st) is not None and _overworld(state):
+    if (pos := _position(state.st)) is not None and _overworld(state):
         mine = _mine(state, create=True)
-        _clear_surface(mine)
-        mine.hint = True
-        mine.next_probe = 0.0
+        if mine.surface != block_cell(pos):
+            mine.hint = True
+            mine.next_probe = 0.0
 
 
 def return_pending(state) -> bool:
@@ -204,7 +182,7 @@ def _sky_obstruction(ex, cell):
 
 
 def _confirm(state, mine, cell):
-    # Keep one verified anchor for nearby slopes, not the previous ascent's exclusions.
+    # Retain only the confirmed exit stance, not the previous ascent's exclusions.
     _MINES[state] = _Mine(mine.scope, surface=cell, temporary=mine.temporary)
     mine_return.rebase_mine_trails_at_exit(state, cell)
     mine_return._PICK_WAITS.pop(state, None)
@@ -272,9 +250,9 @@ def observe_surface_return(ex, state) -> None:
     if (cell := _rest_cell(st)) is None or not _overworld(state) or _danger(state, st):
         return
     mine = _mine(state)
-    if mine and _surface_exempt(mine, cell):
-        return
     latched = mine and (mine.hint or mine.pending)
+    if mine and mine.surface == cell:
+        return
     unresolved = not latched and not is_underground(state)
     if unresolved and not _near_shaft(state, cell):
         return
@@ -293,7 +271,6 @@ def observe_surface_return(ex, state) -> None:
         if unresolved:
             if not mine_return.is_underground_in_mine(ex, state):
                 return
-            _clear_surface(mine)
             mine.hint = True
             card_hit("C-105", "低于井口且实测有矿道顶板，进入地下空间态")
         stance = steps.stance_cells(cell)
@@ -478,7 +455,6 @@ class ReturnToSurface(Skill):
     def run(self, ex, state):
         mine = _mine(state, create=True)
         resuming = mine.pending
-        _clear_surface(mine)
         mine.pending = True
         guard = _Guard(ex, state)
         try:
