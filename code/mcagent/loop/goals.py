@@ -2481,6 +2481,17 @@ def goal_opportunity_available(
     goal: GoalSpec, state: State, *, memo: Any = None, completed_advs: Collection[str] = (),
     allow_diamond_prereqs: bool = False,
 ) -> bool:
+    if "trial_chambers" in goal.requires_landmarks and (
+        goal.id == "minecraft_trials_edition" or "minecraft_trials_edition" in goal.prereq_goals
+    ):
+        # Live gear, not an advancement or a reason for this side chain to start smelting.
+        armor = state.st.get("armor_points")
+        if not (type(armor) in (int, float) and 6 <= armor <= 20
+                and not state.inventory_dirty and iron_pick_count(state)):
+            known = memo_for(state) if memo is None else memo
+            if goal_landmarks_satisfied(goal, known, state=state):
+                card_hit("C-638", f"暂缓已有地标的 {goal.id}：等待当前护甲值 ≥6 和铁级镐")
+            return False
     if goal.id == "summon_iron_golem":
         if not golem_opportunity_ready(state, completed_advs, memo=memo):
             return False  # This opportunity never expands into a mining/smelting prerequisite.

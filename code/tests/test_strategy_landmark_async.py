@@ -365,11 +365,15 @@ class BuriedLandmarkCooldownTests(unittest.TestCase):
 
     def test_goto_only_opens_unregistered_buried_access_when_excavation_is_allowed(self):
         entry = (2, 64, 0)
-        ex, state, _, _ = self.session({(2, 63, 0): "stone"})
-        with patch.object(BuriedTravel, "excavate", side_effect=lambda *_, **__: iter(())) as excavate:
+        ex, state, _, clock = self.session({(2, 63, 0): "stone"})
+        with (patch("time.monotonic", clock),
+              patch.object(BuriedTravel, "excavate", side_effect=lambda *_, **__: iter(())) as excavate):
             with self.assertRaisesRegex(EnvBlocked, "尚未登记"):
                 drive(goto_known_landmark_or_biome(ex, state, self.kind), ex)
             excavate.assert_not_called()
+            with self.assertRaisesRegex(EnvBlocked, "冷却"):
+                drive(goto_known_landmark_or_biome(ex, state, self.kind, allow_excavate=True), ex)
+            clock.advance(90.0)
             steps = drive(goto_known_landmark_or_biome(ex, state, self.kind, allow_excavate=True), ex)
         self.assertEqual([step["pos"] for step in steps], [[2.5, 64.0, 0.5]])
         excavate.assert_called_once_with([entry], self.target, horizontal_only=False)

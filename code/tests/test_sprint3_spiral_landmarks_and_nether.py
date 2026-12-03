@@ -163,7 +163,7 @@ class Sprint3LandmarkPriorGatingTests(unittest.TestCase):
             items={"iron_pickaxe": 1, "iron_sword": 1, "iron_chestplate": 1, "shield": 1, "cooked_beef": 16, "furnace": 1}
         )
         _, state = w.session()
-        state.st["on_ground"] = True
+        state.set_status({**state.st, "on_ground": True, "armor_points": 6})
         completed = {"minecraft:story/mine_stone", "minecraft:story/upgrade_tools", "minecraft:story/smelt_iron", "minecraft:story/iron_tools"}
 
         # 未记录地标的目标不进 rank 或 LLM 可选区，战略菜单保留挂起原因。

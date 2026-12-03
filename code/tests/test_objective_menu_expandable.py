@@ -507,9 +507,13 @@ class ExpandableObjectiveMenuTests(unittest.TestCase):
                 self.assertIsNone(obj)
                 self.assertIn("铁器阶段未解锁", errors[0])
         focused, _ = collect_objective_candidates(self.state, ledger=ledger, focus_goals="who_needs_rockets")
-        self.assertIn("who_needs_rockets", {row.goal_id for row in focused})
+        self.assertEqual(focused, [])
 
         self.inventory(iron_pickaxe=1, stone_axe=1)
+        eligible, _ = collect_objective_candidates(self.state, ledger=ledger)
+        self.assertEqual({row.goal_id for row in eligible}, set(ids[2:]))
+
+        self.state.set_status({**daylight, "armor_points": 6})
         eligible, _ = collect_objective_candidates(self.state, ledger=ledger)
         self.assertEqual({row.goal_id for row in eligible}, set(ids))
 

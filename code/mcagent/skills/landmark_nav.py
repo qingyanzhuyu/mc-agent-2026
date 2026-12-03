@@ -18,7 +18,7 @@ from . import nav
 from .base import failure, rec
 from .buried_landmark import (
     BuriedRouteBlocked, BuriedTravel, CAVE_LANDMARK_FINGERPRINTS, FINGERPRINTS,
-    access_route, blocked_access, is_buried, is_buried_route_failure, nearby_shaft_route,
+    access_route, is_buried, is_buried_route_failure, nearby_shaft_route,
 )
 from .items import STONE_OR_BETTER_PICKS, bare, norm_dim
 from .mining import dry_footing
@@ -363,7 +363,7 @@ def _recover_surface_entry(
         if not dry_footing(ex, cell, travel.solid, allow_cover=True):
             continue
         if travel.check(state.refresh_status(ex.client, force_network=True)) != entry:
-            raise blocked_access(travel.kind, "开凿入口换位前已偏离落脚格")
+            raise travel.blocked("开凿入口换位前已偏离落脚格")
         dest = list(nav._hop_center(cell))
         card_hit("C-738", f"{travel.kind} 入口复检失败，短步换到干燥实底邻格 {cell}")
         receipt = ex.move_to(pos=dest, rng=0, timeout=6, retries=0, stop_on=("hurt", "death"))
@@ -371,7 +371,7 @@ def _recover_surface_entry(
         if receipt.get("interrupted_by") or receipt.get("dimension_changed"):
             raise Replan("地下结构入口换位被打断或切换维度")
         if travel.check(state.refresh_status(ex.client, force_network=True)) != cell:
-            raise blocked_access(travel.kind, f"未到达地下结构入口邻格: {cell}")
+            raise travel.blocked(f"未到达地下结构入口邻格: {cell}")
         travel.require_dry_entry(cell)
         return cell
     return None
@@ -388,15 +388,16 @@ def approach_buried_structure(
     access = access_route(state, current, kind, target, partial=excavate)
     if not is_buried(kind, st, target) and not (access and current in access[1]):
         return None
+    travel = BuriedTravel(ex, state, kind, st, target=target, check_now=False)
     if not access and not excavate:
         card_hit("C-415", f"{kind} 未登记入口，后续技能不直走地下坐标")
-        raise blocked_access(kind, "地下地标尚未登记可安全通行的入口", route_failed=False)
-    travel = BuriedTravel(ex, state, kind, st)
+        raise travel.blocked("地下地标尚未登记可安全通行的入口", route_failed=False)
+    travel.check(st)
     complete = access is not None and access[2]
     if not complete:
         state.refresh_inventory(ex.client)
         if not any(state.count(pick) for pick in STONE_OR_BETTER_PICKS):
-            raise blocked_access(kind, "开凿地下结构入口需要石镐或更好的镐", route_failed=False)
+            raise travel.blocked("开凿地下结构入口需要石镐或更好的镐", route_failed=False)
     shaft = nearby_shaft_route(state, kind, target) if not access else ()
     path = access[1] if access else shaft
     try:
@@ -407,6 +408,7 @@ def approach_buried_structure(
                 yield from walk_to_landmark_anchor(ex, state, st, target, label=kind, rng=0, approach=path[0])
             moved = yield from travel.follow(state.st, path)
             if complete:
+                travel.clear_backoff()
                 return approached or moved
             route = list(path)
             if shaft:
@@ -418,18 +420,17 @@ def approach_buried_structure(
             )
             entry = travel.check(state.st)
             if _horizontal_distance(entry, target) > _BURIED_ENTRY_RADIUS:
-                raise blocked_access(kind, "未到达地标正上方 8 格")
-            try:
-                travel.require_dry_entry(entry)
-            except BuriedRouteBlocked:
+                raise travel.blocked("未到达地标正上方 8 格")
+            if not travel.has_dry_entry(entry):
                 neighbor = yield from _recover_surface_entry(travel, entry, target)
                 if neighbor is None:
-                    raise
+                    raise travel.blocked(f"结构入口净空或承重不安全: {entry}")
                 entry = neighbor
             route = [entry]
         if kind in CAVE_LANDMARK_FINGERPRINTS:
             card_hit("C-696", f"{kind} 已确认开凿站位，开始{'同层平推' if shaft else '阶梯下掘'}")
         yield from travel.excavate(route, target, horizontal_only=bool(shaft))
+        travel.clear_backoff()
         return True
     except Replan as err:
         if not is_buried_route_failure(err):
@@ -444,7 +445,7 @@ def approach_buried_structure(
             card_hit("C-674", f"{kind} 地下通路受阻，冷却地标锚点 180 秒")
         if isinstance(err, BuriedRouteBlocked):
             raise
-        raise blocked_access(kind, str(err)) from err
+        raise travel.blocked(str(err)) from err
 
 
 def goto_known_landmark_or_biome(

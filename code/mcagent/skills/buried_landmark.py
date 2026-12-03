@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import math
+import time
 from collections.abc import Generator, Sequence
 
 from ..cardhit import card_hit
@@ -50,16 +51,21 @@ _TURNS = ((1, 0), (0, 1), (-1, 0), (0, -1))
 _MAX_ROUTE_CELLS = 192
 _MAX_ROOF_BYPASS = 8
 _MIN_BURIED_DEPTH = 12
+_ACCESS_RETRY_S = (90.0, 300.0, 600.0)
 
 
 class BuriedRouteBlocked(EnvBlocked):
     """The approach or its terrain failed, not a temporary work prerequisite."""
 
 
-def blocked_access(kind: str, reason: str, *, route_failed: bool = True) -> EnvBlocked:
+def blocked_access(
+    kind: str, reason: str, *, route_failed: bool = True,
+    target: Cell | None = None, delay: float = _ACCESS_RETRY_S[0],
+) -> EnvBlocked:
     error = BuriedRouteBlocked if route_failed else EnvBlocked
-    return error(reason, missing_predicate=f"buried_access:{kind}", searched_volume=kind,
-                 wake_on="cooldown", retry_after_s=90.0)
+    return error(reason, missing_predicate=f"buried_access:{kind}",
+                 searched_volume=kind if target is None else f"{kind} {target}",
+                 wake_on="cooldown", retry_after_s=delay)
 
 
 def is_buried_route_failure(err: Replan) -> bool:
@@ -171,12 +177,46 @@ def _bypass_roof(
 
 
 class BuriedTravel:
-    def __init__(self, ex: Executor, state: State, kind: str, st: dict) -> None:
+    def __init__(
+        self, ex: Executor, state: State, kind: str, st: dict, *,
+        target: Cell | None = None, check_now: bool = True,
+    ) -> None:
         self.ex, self.state, self.kind = ex, state, kind
         self.solid = _CAVE_SOLID if kind in CAVE_LANDMARK_FINGERPRINTS else _SOLID
         self.scope, self.epoch = state.world_scope(), ex._preempt_epoch
+        self.target = target
+        self._retry_key = (self.scope[0], kind, target)
         self.hp = st.get("health", 20.0)
-        self.check(st)
+        history = getattr(state, "_buried_access_backoff", None)
+        if target is not None and history is not None and (previous := history.get(self._retry_key)) is not None:
+            remaining = previous[1] - time.monotonic()
+            if remaining > 0:
+                card_hit("C-638", f"{kind} 锚点 {target} 仍在入口退避期，跳过本次尝试")
+                raise self._access_error("地下结构入口仍在冷却", remaining, route_failed=False)
+        if check_now:
+            self.check(st)
+
+    def _access_error(self, reason: str, delay: float, *, route_failed: bool = True) -> EnvBlocked:
+        return blocked_access(self.kind, reason, route_failed=route_failed, target=self.target, delay=delay)
+
+    def blocked(self, reason: str, *, route_failed: bool = True) -> EnvBlocked:
+        delay = _ACCESS_RETRY_S[0]
+        if self.target is not None:
+            history = getattr(self.state, "_buried_access_backoff", None)
+            if history is None:
+                history = self.state._buried_access_backoff = {}
+            previous = history.get(self._retry_key)
+            level = 0 if previous is None else min(previous[0] + 1, len(_ACCESS_RETRY_S) - 1)
+            delay = _ACCESS_RETRY_S[level]
+            history[self._retry_key] = (level, time.monotonic() + delay)
+            if level:
+                card_hit("C-638", f"{self.kind} 锚点 {self.target} 再次受阻，入口退避 {delay:g}s")
+        return self._access_error(reason, delay, route_failed=route_failed)
+
+    def clear_backoff(self) -> None:
+        history = getattr(self.state, "_buried_access_backoff", None)
+        if history is not None:
+            history.pop(self._retry_key, None)
 
     def check(self, st: dict) -> Cell:
         if self.state.world_scope() != self.scope or self.ex._preempt_epoch != self.epoch:
@@ -184,28 +224,33 @@ class BuriedTravel:
         if (self.state.safety_intent or st.get("on_ground") is not True
                 or not safe_for_night_work(self.state, st, clear_dist=8, min_hp=14)
                 or st.get("health", 20.0) < self.hp):
-            raise blocked_access(self.kind, "地下结构通路站位、血量或敌情不安全", route_failed=False)
+            raise self.blocked("地下结构通路站位、血量或敌情不安全", route_failed=False)
         return block_cell(feet_pos(st))
 
-    def require_dry_entry(self, cell: Cell) -> None:
+    def has_dry_entry(self, cell: Cell) -> bool:
         footing = _footing(self.ex, cell, force=True)
         if not _safe_footing(footing, self.solid, allow_cover=True):
-            raise blocked_access(self.kind, f"结构入口净空或承重不安全: {cell}")
+            return False
         if not _safe_footing(footing, self.solid):
             card_hit("C-668", f"{self.kind} 入口放行脚下有实底的干燥地被")
+        return True
+
+    def require_dry_entry(self, cell: Cell) -> None:
+        if not self.has_dry_entry(cell):
+            raise self.blocked(f"结构入口净空或承重不安全: {cell}")
 
     def follow(self, st: dict, route: Sequence[Cell]) -> Generator[dict, None, bool]:
         ex, state = self.ex, self.state
         here = self.check(st)
         if here not in route:
-            raise blocked_access(self.kind, "未到已记录的地下结构入口")
+            raise self.blocked("未到已记录的地下结构入口")
         self.require_dry_entry(here)
         index = route.index(here)
         for i in range(index + 1, len(route)):
             landing = route[i]
             if (not dry_footing(ex, landing, self.solid)
                     or not safe_horizontal_cell(ex, landing, solid=self.solid, force=True, require_observed=True)):
-                raise blocked_access(self.kind, f"已记录通路净空、承重或流体变化: {landing}")
+                raise self.blocked(f"已记录通路净空、承重或流体变化: {landing}")
             self.check(state.st)
             if i == index + 1:
                 card_hit("C-415", f"{self.kind} 沿已记录的干燥入口逐格下行")
@@ -215,13 +260,17 @@ class BuriedTravel:
             if receipt.get("interrupted_by") or receipt.get("dimension_changed"):
                 raise Replan("地下结构通路被打断或切换维度")
             if self.check(state.refresh_status(ex.client, max_age_s=0)) != landing:
-                raise blocked_access(self.kind, f"未到达已确认的地下通路落脚格: {landing}")
+                raise self.blocked(f"未到达已确认的地下通路落脚格: {landing}")
         return index + 1 < len(route)
 
     def excavate(
-        self, route: list[Cell], target: Cell, *, horizontal_only: bool = False,
+        self, route: list[Cell], target: Cell | None = None, *, horizontal_only: bool = False,
     ) -> Generator[dict, None, None]:
         ex, state, kind = self.ex, self.state, self.kind
+        if target is None:
+            target = self.target
+            if target is None:
+                raise TypeError("BuriedTravel.excavate requires a target")
         memo = memo_for(state)
         visited = set(route)
         supports = {(x, y - 1, z) for x, y, z in route}
@@ -235,7 +284,7 @@ class BuriedTravel:
 
         def before_action(st: dict, cut: Cell | None) -> None:
             if self.check(st) != route[-1]:
-                raise blocked_access(kind, "开凿站位已偏离")
+                raise self.blocked("开凿站位已偏离")
             if cut is not None and (cut in supports or _protected(state, cut)
                                     or not can_reach_block(ex, st, cut, reject_waterlogged=True)):
                 raise MineStepUnsafe("cut", "开凿会破坏既有台阶承重，或切点受保护、不可达")
@@ -246,7 +295,7 @@ class BuriedTravel:
                 st = state.st
                 x, y, z = self.check(st)
                 if (x, y, z) != route[-1]:
-                    raise blocked_access(kind, "未在已确认的阶梯末端落地")
+                    raise self.blocked("未在已确认的阶梯末端落地")
                 if y <= target[1] + 2 and hits and _room_at(ex, st, kind, route[-1], hits, visited, solid=self.solid):
                     complete = True
                     card_hit("C-415", f"{kind} 已踏入有支撑净空的结构入口，停止开挖")
@@ -283,7 +332,7 @@ class BuriedTravel:
                             reason = f"阶梯列有流体、未知格或缺少承重，四向及侧壁绕行均不可用: {route[-1]}"
                             if last_unsafe is not None:
                                 reason += f"；{last_unsafe}"
-                            raise blocked_access(kind, reason) from last_unsafe
+                            raise self.blocked(reason) from last_unsafe
                         card_hit("C-637", f"{kind} 四向均无法下阶，沿侧壁绕行")
                 if landing is None:
                     if detour:
@@ -293,22 +342,22 @@ class BuriedTravel:
                         landing = (x + dx, y, z + dz)
                         if (abs(landing[0] - target[0]) + abs(landing[2] - target[2])
                                 >= abs(x - target[0]) + abs(z - target[2])):
-                            raise blocked_access(kind, "抵达指纹层但未找到可步入的结构空腔")
+                            raise self.blocked("抵达指纹层但未找到可步入的结构空腔")
                     if landing in visited:
-                        raise blocked_access(kind, "下掘绕回已走过的台阶")
+                        raise self.blocked("下掘绕回已走过的台阶")
                     yield from horizontal_step(ex, state, landing, solid=self.solid, avoid_caves=False,
                                                plug_caves=False, before_action=before_action)
                 if self.check(state.st) != landing:
-                    raise blocked_access(kind, f"开凿后未确认站稳在 {landing}")
+                    raise self.blocked(f"开凿后未确认站稳在 {landing}")
                 route.append(landing)
                 visited.add(landing)
                 supports.add((landing[0], landing[1] - 1, landing[2]))
-            raise blocked_access(kind, "已达地下结构通路的最大阶梯长度")
+            raise self.blocked("已达地下结构通路的最大阶梯长度")
         except MiningToolUnavailable as err:
-            raise blocked_access(kind, str(err), route_failed=False) from err
+            raise self.blocked(str(err), route_failed=False) from err
         except MineStepUnsafe as err:
             resumable = False
-            raise blocked_access(kind, str(err)) from err
+            raise self.blocked(str(err)) from err
         except Replan as err:
             resumable = not is_buried_route_failure(err)
             raise
