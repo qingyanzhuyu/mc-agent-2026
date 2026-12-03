@@ -6,8 +6,10 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from math import floor
 from typing import TYPE_CHECKING, Optional
 
+from ..cardhit import card_hit
 from ..runtime import Replan
 
 if TYPE_CHECKING:
@@ -87,7 +89,8 @@ def first_armor_trim_template(state: "State") -> Optional[str]:
 
 def block_name(ex: "Executor", pos) -> str:
     """观察一格方块的名字（不占动作锁）。"""
-    return bare(ex.client.get_block(pos).get("name", ""))
+    cell = tuple(map(floor, pos))
+    return SkillTerrain(ex, (cell,), direct=True).name(cell)
 
 
 def _extract_block_name(block: object) -> str:
@@ -132,6 +135,99 @@ def is_safe_solid_floor(block: object) -> bool:
     if not name or is_clear_space(block):
         return False
     return name not in _UNSAFE_FLOOR_BLOCKS
+
+
+def standing_cells(candidates):
+    """Floor, feet and head cells for a standability scan."""
+    return ((x, y + dy, z) for x, y, z in candidates for dy in (-1, 0, 1))
+
+
+class SkillTerrain:
+    """One read phase; don't retain across moves or edits.
+
+    Keep skill-specific predicates: the generic collision table isn't a
+    substitute for e.g. the existing snow or support-whitelist rules.
+    """
+
+    def __init__(self, ex, cells, *, fresh=False, direct=False, fallback=None):
+        from .terrain_view import TerrainView
+
+        self._ex, self._fresh, self._direct, self._fallback = ex, fresh, direct, fallback
+        view = getattr(getattr(ex, "client", None), "terrain_view", None)
+        self._view = view if isinstance(view, TerrainView) else None
+        self.used_section = False
+        self._names = {}
+        self._blocks = {}
+        if self._view is not None:
+            cells = tuple(dict.fromkeys(tuple(cell) for cell in cells))
+            if fresh:
+                self._names = {cell: block["name"] for cell, block in view.blocks(
+                    cells, need_props=False, need_harvest=False, max_age_s=0,
+                ).items()}
+            else:
+                # C-485's batch-prefetch + local name reader also retains the
+                # mask. Per-cell name()/is_solid() would retry failed sections.
+                self._names = dict(zip(cells, view._names(*cells)))
+
+    def block(self, cell):
+        """Legacy evidence for a miss or a stateful predicate; never retry a section."""
+        key = tuple(cell)
+        if key not in self._blocks:
+            self._blocks[key] = self._read_block(key)
+        return self._blocks[key]
+
+    def _read_block(self, cell):
+        if self._view is not None:
+            self._view.note_fallback()
+        pos = list(cell)
+        if self._fallback is not None:
+            return self._fallback(pos)
+        force = self._fresh or self._view is not None
+        if self._direct:
+            from .voxel_cache import get_block_snapshot
+
+            return get_block_snapshot(self._ex.client, pos, force=force)
+        from .observations import observe_block
+
+        return observe_block(self._ex, pos, force=force)
+
+    def _name(self, cell, *, geometry=False):
+        name = self._names.get(tuple(cell))
+        if name in (None, "unknown") or (name == "occluded" and not geometry):
+            return None
+        if not self.used_section:
+            self.used_section = True
+            card_hit("C-489", "计分技能用区块段证据替代逐格观察")
+        return bare(name)
+
+    def name(self, cell):
+        name = self._name(cell)
+        if name is None:
+            name = _extract_block_name(self.block(cell))
+        return "" if name in ("occluded", "unknown") else name
+
+    def geometry(self, cell):
+        """Legacy predicate input; masked cells are solid without a known name."""
+        name = self._name(cell, geometry=True)
+        return self.block(cell) if name in (None, "snow") else name
+
+    def geometry_name(self, cell):
+        """Name-level geometry token, including the anonymous solid mask."""
+        name = self._name(cell, geometry=True)
+        return _extract_block_name(self.block(cell)) if name is None else name
+
+    def is_air(self, cell):
+        return self.geometry_name(cell) in AIR
+
+    def is_clear(self, cell):
+        return is_clear_space(self.geometry(cell))
+
+    def is_floor(self, cell):
+        return is_safe_solid_floor(self.geometry(cell))
+
+    def is_standable(self, cell):
+        x, y, z = cell
+        return self.is_floor((x, y - 1, z)) and self.is_clear(cell) and self.is_clear((x, y + 1, z))
 
 
 def best_pickaxe(state: "State") -> Optional[str]:

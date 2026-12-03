@@ -5,17 +5,19 @@ from collections.abc import Generator, Iterable, Mapping, Sequence
 import math, os, time
 from typing import Any, Optional
 
+from ..cardhit import card_hit
 from ..client import ApiError
 from ..loop.subgoals import ominous_ready
-from ..runtime import EnvBlocked, Executor, Replan, State, _is_unsafe_totem_landing_block, assess_totem_armor, controlled_totem_trigger, validate_controlled_totem_conditions
+from ..runtime import EnvBlocked, Executor, Replan, State, assess_totem_armor, controlled_totem_trigger, validate_controlled_totem_conditions
 from .base import Param, Skill, rec
 from .interaction import _clear_posture, use_item_on
-from .items import AIR, bare, is_safe_solid_floor, pick_placeable, total_placeable
+from .items import SkillTerrain, bare, pick_placeable, standing_cells, total_placeable
 from .landmark_nav import goto_known_landmark_or_biome
 from .nav import step_up_1x2
 from .observations import observe_block, refresh_inventory
 from .registry import register
 from .sightline import DIG_EYE_REACH, ENTITY_EYE_REACH, STATION_EYE_REACH, block_cell, can_reach_block, eye_to_block_dist, eye_to_point_dist, feet_pos
+from .site_terrain import check_totem_pillar_base, find_micro_village_place_site
 from .t2_trials_oriented import _approach_block, _place_cell, clear_trial_wave
 from .world_memo import BED_BLOCKS, memo_for
 
@@ -28,8 +30,6 @@ _RANGED, _ARROWS = ("crossbow", "bow"), ("arrow", "spectral_arrow", "tipped_arro
 _RAID_WAVE_POLL_S, _TOTEM_FALL_POLL_S = 1.0, 0.25
 
 def _dim(state: State) -> str: return bare((state.st or {}).get("dimension")) or "overworld"
-def _is_air(ex: Executor, pos: Sequence[int]) -> bool: return bare(observe_block(ex, list(pos)).get("name")) in AIR
-def _has_floor(ex: Executor, c: tuple[int, int, int]) -> bool: return is_safe_solid_floor(observe_block(ex, [c[0], c[1] - 1, c[2]]))
 def _server_difficulty(state: State) -> str: return str((state.snapshot() or {}).get("difficulty") or os.environ.get("MC_DIFFICULTY") or getattr(getattr(state, "config", None), "difficulty", "") or "").strip().lower()
 def _is_easy_or_peaceful(state: State) -> bool: return _server_difficulty(state) in ("easy", "peaceful") or memo_for(state).has_landmark("raid_no_evoker_easy", dimension=_dim(state))
 def _is_elevated(state: State) -> bool: return bool((state.st or {}).get("elevated_column") or memo_for(state).has_landmark("totem_pillar", dimension=_dim(state)))
@@ -119,22 +119,15 @@ def _reset_posture(ex: Executor, state: State, *, force: bool = False) -> None:
 def _retreat_low_hp(ex: Executor, state: State, st: Mapping[str, Any], min_hp: float, away: Sequence[float] | None, msg: str) -> Generator[dict, None, None]:
     if st.get("alive", True) and float(st.get("health", 20)) >= min_hp: return
     if st.get("alive", True):
-        fx, fy, fz = block_cell(feet_pos(st))
-        ref = away if away is not None else (fx + 0.5, float(fy), fz + 0.5)
+        fx, fy, fz = block_cell(feet_pos(st)); ref = away if away is not None else (fx + 0.5, float(fy), fz + 0.5)
         cands = sorted(((fx + dx * s, fy + dy, fz + dz * s) for s in (4, 3, 2, 1) for dx, dz in _CARDINALS for dy in (0, 1, -1)), key=lambda c: math.hypot(c[0] + 0.5 - ref[0], c[2] + 0.5 - ref[2]), reverse=True)
-        if ret := next((c for c in cands if _has_floor(ex, c) and _is_air(ex, c) and _is_air(ex, (c[0], c[1] + 1, c[2]))), None):
+        terrain = SkillTerrain(ex, standing_cells(cands))
+        if ret := next((c for c in cands if terrain.is_floor((c[0], c[1] - 1, c[2])) and terrain.is_air(c) and terrain.is_air((c[0], c[1] + 1, c[2]))), None):
+            if terrain.used_section: card_hit("C-489", "区块段筛选不祥战斗低血量撤离位")
             dest = [ret[0] + 0.5, float(ret[1]), ret[2] + 0.5]
             try: yield rec("move_to", ex.move_to(pos=dest, rng=1), pos=dest, purpose="low_hp_retreat")
             except Replan: pass
     raise Replan(msg)
-def _find_place_near(ex: Executor, st: Mapping[str, Any], anchor: tuple[int, int, int], *, bed_footprint: bool = False) -> Optional[tuple[int, int, int]]:
-    ax, ay, az = anchor
-    def _ok(c: tuple[int, int, int]) -> bool:
-        if c == anchor or _overlaps(c, st) or not (_is_air(ex, c) and _has_floor(ex, c)) or not can_reach_block(ex, st, c, reach=DIG_EYE_REACH): return False
-        return (not bed_footprint) or (_is_air(ex, (c[0], c[1] + 1, c[2])) and any((h := (c[0] + dx, c[1], c[2] + dz)) != anchor and not _overlaps(h, st) and _is_air(ex, h) and _is_air(ex, (h[0], h[1] + 1, h[2])) and _has_floor(ex, h) for dx, dz in _CARDINALS))
-    cands = [(eye_to_block_dist(st, c), c) for dy in (0, -1, 1) for dx in range(-3, 4) for dz in range(-3, 4) if _ok(c := (ax + dx, ay + dy, az + dz))]
-    return min(cands)[1] if cands else None
-
 class _OminousCombatSkill(Skill):
     verified = "offline"
     def _begin(self, ex: Executor, state: State) -> dict:
@@ -173,9 +166,10 @@ class UnlockOminousVault(_OminousCombatSkill):
         if state.count("ominous_trial_key") < 1 and spawner is not None and total_placeable(state) >= 1:
             fx, fy, fz = block_cell(feet_pos(st)); sx, _, sz = block_cell(spawner["pos"])
             dx, dz = ((1 if sx >= fx else -1), 0) if abs(sx - fx) >= abs(sz - fz) else (0, (1 if sz >= fz else -1))
-            for lintel in ((fx + dx, fy + 1, fz + dz), (fx + dx, fy + 2, fz + dz)):
-                if _is_air(ex, lintel) and not _overlaps(lintel, st) and can_reach_block(ex, st, lintel, reach=DIG_EYE_REACH):
-                    yield from _place_cell(ex, state, pick_placeable(state), lintel); break
+            lintels = ((fx + dx, fy + 1, fz + dz), (fx + dx, fy + 2, fz + dz)); terrain = SkillTerrain(ex, lintels)
+            if lintel := next((c for c in lintels if terrain.is_air(c) and not _overlaps(c, st) and can_reach_block(ex, st, c, reach=DIG_EYE_REACH)), None):
+                if terrain.used_section: card_hit("C-489", "区块段筛选不祥刷怪笼门楣")
+                yield from _place_cell(ex, state, pick_placeable(state), lintel)
         st = state.refresh_status(ex.client, max_age_s=0)
         if state.count("ominous_trial_key") < 1 and not _has_effect(st, ("trial_omen", "bad_omen")):
             yield from _retreat_low_hp(ex, state, st, 10.0, spawner["pos"] if spawner else vpos, "血量过低（< 10.0），不饮不祥之瓶先撤离")
@@ -234,19 +228,27 @@ class WinMicroVillageRaid(_OminousCombatSkill):
         if eye_to_point_dist(st, vill["pos"]) > 4.5:
             near = [vx + 2.5, float(vy), vz + 0.5]
             yield rec("move_to", ex.move_to(pos=near, rng=1), pos=near); st = state.refresh_status(ex.client, max_age_s=0)
-        enclosure = [(vx + dx, vy, vz + dz) for dx, dz in _CARDINALS] + [(vx + dx, vy + 1, vz + dz) for dx, dz in _CARDINALS] + [(vx, vy + 2, vz)]
+        enclosure = [(vx + dx, vy + h, vz + dz) for h in (0, 1) for dx, dz in _CARDINALS] + [(vx, vy + 2, vz)]
+        terrain = None
         for idx, cell in enumerate(enclosure):
             if total_placeable(state) <= (4 if idx >= 4 else 0): break
-            if _is_air(ex, cell) and not _overlaps(cell, st) and can_reach_block(ex, st, cell, reach=DIG_EYE_REACH):
-                yield from _place_cell(ex, state, pick_placeable(state), cell); refresh_inventory(ex, state)
+            if terrain is None:
+                terrain = SkillTerrain(ex, enclosure[idx:])
+            if terrain.is_air(cell) and not _overlaps(cell, st) and can_reach_block(ex, st, cell, reach=DIG_EYE_REACH):
+                if terrain.used_section: card_hit("C-489", "区块段筛选微型村围护空位")
+                yield from _place_cell(ex, state, pick_placeable(state), cell)
+                refresh_inventory(ex, state)
+                terrain = None
         st = state.refresh_status(ex.client, max_age_s=0)
-        if (bed := _find_bed(state)) and (bcell := _find_place_near(ex, st, (vx, vy, vz), bed_footprint=True)):
+        if (bed := _find_bed(state)) and (bcell := find_micro_village_place_site(ex, st, (vx, vy, vz), bed_footprint=True)):
             yield from _place_cell(ex, state, bed, bcell); memo.record_station(bed, bcell, dimension=dim); refresh_inventory(ex, state)
-        if state.count("bell") >= 1 and (bell_cell := _find_place_near(ex, st, (vx, vy, vz))):
+        if state.count("bell") >= 1 and (bell_cell := find_micro_village_place_site(ex, st, (vx, vy, vz))):
             yield from _place_cell(ex, state, "bell", bell_cell); memo.record_station("bell", bell_cell, dimension=dim); refresh_inventory(ex, state)
         if total_placeable(state) >= 4:
             px, py, pz = block_cell(feet_pos(state.refresh_status(ex.client, max_age_s=0)))
-            dx, dz = next(((ox, oz) for ox, oz in _CARDINALS if (px + ox, py, pz + oz) != (vx, vy, vz) and _is_air(ex, (px + ox, py, pz + oz))), (1, 0))
+            terrain = SkillTerrain(ex, ((px + ox, py, pz + oz) for ox, oz in _CARDINALS))
+            dx, dz = next(((ox, oz) for ox, oz in _CARDINALS if (px + ox, py, pz + oz) != (vx, vy, vz) and terrain.is_air((px + ox, py, pz + oz))), (1, 0))
+            if terrain.used_section: card_hit("C-489", "区块段筛选微型村高柱方向")
             tower = [[px + (dx if i % 2 == 0 else 0), py + i, pz + (dz if i % 2 == 0 else 0)] for i in range(4)]
             yield from step_up_1x2(ex, state, tower)
             top = [tower[-1][0] + 0.5, float(tower[-1][1] + 1), tower[-1][2] + 0.5]
@@ -350,10 +352,7 @@ class TriggerTotemSafely(_OminousCombatSkill):
         if bare(((state.inventory or {}).get("offhand") or {}).get("name")) != "totem_of_undying": raise Replan("副手装备不死图腾未确认，禁止执行受控坠落")
         px, py, pz = block_cell(feet_pos(st))
         if not _is_elevated(state):
-            top_z_off = -(1 if (req_height - 1) % 2 == 0 else 0)
-            for chk in ([px + 1, py - 1, pz], [px + 1, py - 1, pz + top_z_off]):
-                landing = observe_block(ex, chk)
-                if not is_safe_solid_floor(landing) or _is_unsafe_totem_landing_block(bare(landing.get("name"))): raise Replan(f"落点 {chk} 非安全实心地面（{bare(landing.get('name')) or 'unknown'}），禁止受控坠落")
+            check_totem_pillar_base(ex, px, py, pz, req_height)
             if total_placeable(state) < req_height: raise Replan(f"背包垫高方块不足 {req_height} 个，无法安全搭设受控坠落高柱")
             try:
                 pillar = [[px, py + i, pz - (1 if i % 2 == 0 else 0)] for i in range(req_height)]

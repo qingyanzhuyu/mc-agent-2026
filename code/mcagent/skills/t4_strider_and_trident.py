@@ -10,8 +10,8 @@ from ..client import ApiError
 from ..runtime import EnvBlocked, Executor, Replan, State
 from .base import Param, Skill, failure, rec
 from .interaction import _clear_posture, use_item_on
-from .items import bare, is_clear_space, is_safe_solid_floor
-from .observations import observe_block, refresh_inventory
+from .items import SkillTerrain, bare, standing_cells
+from .observations import refresh_inventory
 from .registry import register
 from .sightline import ENTITY_EYE_REACH, block_cell, eye_to_block_dist, eye_to_point_dist, feet_pos
 from .strider_track import TRACK_SCAN_TYPES, is_lava_source, verify_overworld_lava_track
@@ -117,14 +117,23 @@ def _trident_has_loyalty(state: State) -> bool:
                for s in _inv_stacks(state, include_armor=False))
 def _safe_shore_near(ex: Executor, target: Sequence[float], origin: Sequence[float], *, r: int = 4) -> Optional[tuple[int, int, int]]:
     tx, ty, tz = block_cell(target)
-    cands = [c for dy in (0, 1, -1, 2) for dx in range(-r, r + 1) for dz in range(-r, r + 1)
-             if is_safe_solid_floor(observe_block(ex, [(c := (tx + dx, ty + dy, tz + dz))[0], c[1] - 1, c[2]]))
-             and is_clear_space(observe_block(ex, list(c))) and is_clear_space(observe_block(ex, [c[0], c[1] + 1, c[2]]))]
-    return min(cands, key=lambda c: (math.dist((c[0] + 0.5, float(c[1]), c[2] + 0.5), target), math.dist((c[0] + 0.5, float(c[1]), c[2] + 0.5), origin))) if cands else None
+    cands = [(tx + dx, ty + dy, tz + dz) for dy in (0, 1, -1, 2)
+             for dx in range(-r, r + 1) for dz in range(-r, r + 1)]
+    terrain = SkillTerrain(ex, standing_cells(cands))
+    best = min((c for c in cands if terrain.is_standable(c)),
+               key=lambda c: (math.dist((c[0] + 0.5, float(c[1]), c[2] + 0.5), target),
+                              math.dist((c[0] + 0.5, float(c[1]), c[2] + 0.5), origin)), default=None)
+    if best is not None and terrain.used_section: card_hit("C-489", "区块段筛选炽足兽安全岸边")
+    return best
 def _safe_land_dismount(ex: Executor, state: State) -> Generator[dict, None, None]:
     def _land_ok(c: tuple[int, int, int]) -> bool:
-        if is_safe_solid_floor(observe_block(ex, [c[0], c[1] - 1, c[2]])) and bare(observe_block(ex, list(c)).get("name")) not in _LIQUIDS: return True
-        return any(is_safe_solid_floor(observe_block(ex, [c[0] + dx, c[1] - 1, c[2] + dz])) and is_clear_space(observe_block(ex, [c[0] + dx, c[1], c[2] + dz])) for dx, dz in _CARDINALS)
+        x, y, z = c
+        sides = [(x + dx, y, z + dz) for dx, dz in _CARDINALS]
+        terrain = SkillTerrain(ex, ((sx, sy + dy, sz) for sx, sy, sz in (c, *sides) for dy in (-1, 0)))
+        safe = ((terrain.is_floor((x, y - 1, z)) and terrain.name(c) not in _LIQUIDS)
+                or any(terrain.is_floor((sx, sy - 1, sz)) and terrain.is_clear((sx, sy, sz)) for sx, sy, sz in sides))
+        if safe and terrain.used_section: card_hit("C-489", "区块段核验炽足兽下骑落点")
+        return safe
     st = state.refresh_status(ex.client, max_age_s=0)
     if not _land_ok(block_cell(feet_pos(st))):
         if (shore := _safe_shore_near(ex, feet_pos(st), feet_pos(st), r=6)) is None:
@@ -183,8 +192,12 @@ def _scan_track_grid(ex: Executor) -> dict[tuple[int, int, int], dict]:
     return {tuple(b["pos"]): b for b in hits}
 def _find_lava_start(ex: Executor, anchor: Sequence[float]) -> tuple[int, int, int]:
     ax, ay, az = block_cell(anchor)
-    return next(((ax + ox, y, az + oz) for ox, oz in ((0, 0), *_CARDINALS) for y in (ay, ay - 1, ay + 1)
-                 if is_lava_source(observe_block(ex, [ax + ox, y, az + oz]))), (ax, ay, az))
+    cells = [(ax + ox, y, az + oz) for ox, oz in ((0, 0), *_CARDINALS) for y in (ay, ay - 1, ay + 1)]
+    terrain = SkillTerrain(ex, cells)
+    # A name match narrows the scan; only a full observation can confirm lava level.
+    start = next((c for c in cells if terrain.name(c) == "lava" and is_lava_source(terrain.block(c))), None)
+    if start is not None and terrain.used_section: card_hit("C-489", "区块段筛选轨道起点后复核岩浆源")
+    return start if start is not None else (ax, ay, az)
 
 class _StriderTridentSkill(Skill):
     verified = "offline"

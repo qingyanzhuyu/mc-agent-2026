@@ -8,18 +8,18 @@ import time
 from ..cardhit import card_hit
 from ..runtime import EnvBlocked, Replan
 from .base import Param, Skill, rec
-from .encounter import _ARROWS, _retreat_clear, shoot_projectile, verify_shot_lane
+from .encounter import _ARROWS, shoot_projectile, verify_shot_lane
 from .field import (
-    _cell, _grounded, _safe_support, _standable_cell, collect_drops, equip_item, move_local, place_block,
-    scan_blocks, scan_entities,
+    _NEW_MINE_SUPPORT, _PASSABLE, _cell, _grounded, _is_safe_support, _standable_cell, _state_dim,
+    collect_drops, equip_item, move_local, place_block, scan_blocks, scan_entities,
 )
 from .furnace import collect_furnace, load_furnace
 from .furnace_lease import ensure_plank_fuel, lease_book_for
 from .interaction import _clear_posture, use_item_on
-from .items import AIR, STONE_OR_BETTER_PICKS, bare, best_pickaxe
+from .items import AIR, STONE_OR_BETTER_PICKS, SkillTerrain, bare, best_pickaxe, standing_cells
 from .landmark_nav import goto_known_landmark_or_biome
 from .mine_return import ensure_crafting_table_ready
-from .observations import completed_advancements, observe_block, refresh_inventory
+from .observations import completed_advancements, observation_state, observe_block, refresh_inventory
 from .reach_check import move_or_fallback
 from .recipes import craft_recipe
 from .registry import register
@@ -70,8 +70,8 @@ _SMELT_FUELS: tuple[tuple[str, float], ...] = (
 )
 
 
-def _obs(ex, pos) -> str: return bare(observe_block(ex, pos).get("name"))
-def _is_air(ex, pos) -> bool: return _obs(ex, pos) in AIR
+def _obs(ex, pos) -> str: return SkillTerrain(ex, (pos,)).name(pos)
+def _is_air(ex, pos) -> bool: return SkillTerrain(ex, (pos,)).is_air(pos)
 def _hdist(a, b) -> float: return math.hypot(a[0] - b[0], a[2] - b[2])
 
 
@@ -162,26 +162,71 @@ def _can_craft_crossbow(state) -> bool:
     return avail_planks >= 1 and _can_craft_sticks(state, 4, reserve_planks=1)
 
 
-def _standable_near(ex, pt, origin, reach: float = STATION_EYE_REACH, *, target_block=None, passable=AIR):
+def _centered_stance(cell):
+    x, y, z = cell
+    return x + 0.5, float(y), z + 0.5
+
+
+def _section_standable_cell(ex, terrain, cell):
+    x, y, z = cell
+    if (state := observation_state(ex)) is not None:
+        dim = _state_dim(state)
+        if state.is_known_fire_cell(cell, dim) or state.is_known_fire_cell((x, y + 1, z), dim):
+            # A remembered fire landing must be actively rechecked, not read from the section.
+            return _standable_cell(ex, cell)
+    floor = terrain.name((x, y - 1, z))
+    if not _is_safe_support(floor) or not all(terrain.geometry_name((x, y + dy, z)) in _PASSABLE for dy in (0, 1)):
+        return False
+    if floor in _NEW_MINE_SUPPORT:
+        card_hit("C-442", "局部站位通过新增地下岩石承重与净空检查")
+    return True
+
+
+def _stance_cells(pt, *, target_block=None):
     tx, ty, tz = _cell(target_block if target_block is not None else pt)
+    return ((tx + dx, ty + dy, tz + dz) for dy in (0, -1, 1, 2) for dx in range(-3, 4) for dz in range(-3, 4)
+            if target_block is None or not (dx == 0 and dz == 0 and abs(dy) <= 1))
+
+
+def _standable_near(ex, pt, origin, reach: float = STATION_EYE_REACH, *, target_block=None, passable=AIR, terrain=None):
+    cells = list(_stance_cells(pt, target_block=target_block))
+    if terrain is None:
+        terrain = SkillTerrain(ex, standing_cells(cells))
     cands = []
-    for dy in (0, -1, 1, 2):
-        for dx in range(-3, 4):
-            for dz in range(-3, 4):
-                cell = (tx + dx, ty + dy, tz + dz)
-                cand = (cell[0] + 0.5, float(cell[1]), cell[2] + 0.5)
-                if target_block is not None and dx == 0 and dz == 0 and abs(dy) <= 1:
-                    continue
-                if not _standable_cell(ex, cell):
-                    continue
-                ok = (can_reach_block(ex, cand, target_block, reach=reach, passable=passable)
-                      if target_block is not None else eye_to_point_dist(cand, pt) <= reach)
-                if ok:
-                    cands.append(cand)
+    for cell in cells:
+        if not _section_standable_cell(ex, terrain, cell):
+            continue
+        cand = _centered_stance(cell)
+        ok = (can_reach_block(ex, cand, target_block, reach=reach, passable=passable)
+              if target_block is not None else eye_to_point_dist(cand, pt) <= reach)
+        if ok:
+            cands.append(cand)
+    if cands and terrain.used_section:
+        card_hit("C-489", "主世界接近站位使用分节地形筛选")
     return min(cands, key=lambda p: math.dist(p, origin)) if cands else None
 
 
-def _reach_dest(ex, st, target_pos, reach: float, *, is_block: bool = False, passable=AIR):
+def _approach_points(st, target_pos, reach, dist):
+    if reach > 4.0:
+        mid = tuple(a + (b - a) * (max(0.0, dist - min(reach - 2.0, 18.0)) / dist)
+                    for a, b in zip(st["pos"], target_pos))
+        yield mid, ENTITY_EYE_REACH, True
+    yield target_pos, min(reach, ENTITY_EYE_REACH), False
+
+
+def _entity_stances(ex, st, rows, reach):
+    def cells():
+        for row in rows:
+            target = row["pos"]
+            dist = eye_to_point_dist(st, target)
+            if dist > reach:
+                for pt, _, _ in _approach_points(st, target, reach, dist):
+                    yield from standing_cells(_stance_cells(pt))
+
+    return SkillTerrain(ex, cells())
+
+
+def _reach_dest(ex, st, target_pos, reach: float, *, is_block: bool = False, passable=AIR, terrain=None):
     if is_block:
         if can_reach_block(ex, st, target_pos, reach=reach, passable=passable):
             return False, None
@@ -190,11 +235,13 @@ def _reach_dest(ex, st, target_pos, reach: float, *, is_block: bool = False, pas
     dist = eye_to_point_dist(st, target_pos)
     if dist <= reach:
         return False, None
-    if reach > 4.0 and dist > 0:
-        mid = tuple(a + (b - a) * (max(0.0, dist - min(reach - 2.0, 18.0)) / dist) for a, b in zip(st["pos"], target_pos))
-        if (d := _standable_near(ex, mid, st["pos"], ENTITY_EYE_REACH)) is not None and eye_to_point_dist(d, target_pos) <= reach:
-            return True, d
-    return True, _standable_near(ex, target_pos, st["pos"], min(reach, ENTITY_EYE_REACH))
+    points = tuple(_approach_points(st, target_pos, reach, dist))
+    if terrain is None:
+        terrain = SkillTerrain(ex, (c for pt, _, _ in points for c in standing_cells(_stance_cells(pt))))
+    for pt, stance_reach, check_target in points:
+        dest = _standable_near(ex, pt, st["pos"], stance_reach, terrain=terrain)
+        if not check_target or (dest is not None and eye_to_point_dist(dest, target_pos) <= reach):
+            return True, dest
 
 
 def _approach(ex, state, target_pos, *, reach: float = STATION_EYE_REACH, max_distance: int = 32, is_block: bool = False, passable=AIR):
@@ -216,8 +263,12 @@ def _scan_req(ex, state, types, radius: int, msg: str, pred: str, *, entity: boo
         if not blocks:
             raise EnvBlocked(msg, missing_predicate=pred, searched_volume=f"半径 {radius} 格", wake_on=wake_on)
         return sorted(blocks, key=lambda b: eye_to_block_dist(st, b["pos"]))
-    for ent in sorted((e for e in scan["entities"] if filt is None or filt(e)), key=lambda e: eye_to_point_dist(st, e["pos"])):
-        need, dest = _reach_dest(ex, st, ent["pos"], reach)
+    targets = sorted((e for e in scan["entities"] if filt is None or filt(e)), key=lambda e: eye_to_point_dist(st, e["pos"]))
+    if targets and eye_to_point_dist(st, targets[0]["pos"]) <= reach:
+        return targets[0]
+    terrain = _entity_stances(ex, st, targets, reach)
+    for ent in targets:
+        need, dest = _reach_dest(ex, st, ent["pos"], reach, terrain=terrain)
         if not need or dest is not None:
             return ent
     raise EnvBlocked(msg, missing_predicate=pred, searched_volume=f"半径 {radius} 格实体", wake_on=wake_on)
@@ -232,11 +283,23 @@ def _scan_req_or_landmark(ex, state, types, radius: int, msg: str, pred: str, *,
         return _scan_req(ex, state, types, radius, msg, pred, entity=entity, reach=reach, filt=filt)
 
 
+def _find_level_retreat(ex, start, away_from):
+    ox, oy, oz = start_cell = _cell(start)
+    candidates = [(ox + dx, oy, oz + dz) for dx, dz in _CARDINAL]
+    candidates.sort(key=lambda c: math.dist(_centered_stance(c), away_from), reverse=True)
+    # A same-level cardinal step visits exactly the start and destination, with no corner cells.
+    terrain = SkillTerrain(ex, standing_cells((start_cell, *candidates)))
+    dest = None
+    if _section_standable_cell(ex, terrain, start_cell):
+        dest = next((_centered_stance(c) for c in candidates if _section_standable_cell(ex, terrain, c)), None)
+    if terrain.used_section:
+        card_hit("C-489", "同高撤离使用分节地形复核起点与相邻站位")
+    return dest
+
+
 def _find_retreat(ex, state, away_from):
     st = state.refresh_status(ex.client, max_age_s=0)
-    ox, oy, oz = _cell(st["pos"])
-    cands = sorted(((ox + dx + 0.5, float(oy), oz + dz + 0.5) for dx, dz in _CARDINAL), key=lambda p: math.dist(p, away_from), reverse=True)
-    return next((c for c in cands if _retreat_clear(ex, st["pos"], c)), None)
+    return _find_level_retreat(ex, st["pos"], away_from)
 
 
 def _ready_crafting_table(ex, state, item: str, *, reserve_planks: int = 0):
@@ -260,7 +323,7 @@ def _ready_crafting_table(ex, state, item: str, *, reserve_planks: int = 0):
                 reached=lambda status: can_reach_block(ex, status, tpos, reach=STATION_EYE_REACH),
             )
             st = state.st
-            if moved["ok"] and _obs(ex, tpos) == "crafting_table" and can_reach_block(
+            if moved["ok"] and SkillTerrain(ex, (tpos,)).name(tpos) == "crafting_table" and can_reach_block(
                 ex, st, tpos, reach=STATION_EYE_REACH,
             ):
                 return tpos
@@ -306,8 +369,12 @@ def _clear_floor_site(ex, state, radius: int = 3):
     cands = sorted(((ox + dx, oy + dy, oz + dz) for dy in (0, 1, -1) for dx in range(-radius, radius + 1)
                     for dz in range(-radius, radius + 1) if (ox + dx, oz + dz) != (ox, oz)),
                    key=lambda p: eye_to_block_dist(st, p))
-    return next((p for p in cands if _is_air(ex, p) and _safe_support(ex, (p[0], p[1] - 1, p[2]))
+    terrain = SkillTerrain(ex, ((x, y + dy, z) for x, y, z in cands for dy in (0, -1)))
+    site = next((p for p in cands if terrain.is_air(p) and _is_safe_support(terrain.name((p[0], p[1] - 1, p[2])))
                  and can_reach_block(ex, st, p, reach=DIG_EYE_REACH)), None)
+    if terrain.used_section:
+        card_hit("C-489", "主世界放置点使用分节地形筛选")
+    return site
 
 
 def _use_check(ex, state, target, item: str, check, err_msg: str):
@@ -351,13 +418,19 @@ def fish_observation_types():
 
 
 def bucket_fish_seen(terrain, status, rows, radius):
+    targets = []
     for ent in rows:
         health = ent.get("health")
         if (bare(ent.get("name")) not in _FISH_SPECIES
                 or (type(health) in (int, float) and health <= 0)
                 or math.dist(status["pos"], ent["pos"]) > radius):
             continue
-        need, dest = _reach_dest(terrain, status, ent["pos"], ENTITY_EYE_REACH)
+        if eye_to_point_dist(status, ent["pos"]) <= ENTITY_EYE_REACH:
+            return True
+        targets.append(ent)
+    stances = _entity_stances(terrain, status, targets, ENTITY_EYE_REACH)
+    for ent in targets:
+        need, dest = _reach_dest(terrain, status, ent["pos"], ENTITY_EYE_REACH, terrain=stances)
         if not need or (dest is not None and math.dist(status["pos"], dest) <= radius):
             return True
     return False
@@ -377,13 +450,24 @@ def _ensure_campfire(ex, state) -> str:
 
 def _ensure_campfire_under_nest(ex, state, npos: tuple[int, int, int]):
     nx, ny, nz = npos
-    if any(_obs(ex, (nx, ny - d, nz)) in ("campfire", "soul_campfire") for d in (1, 2, 3)):
+    cells = [(nx, ny - d, nz) for d in (1, 2, 3)]
+    already_has_campfire = _has_campfire(state)
+    site_cells = [(nx, ny - d, nz) for d in (1, 2, 3, 4)]
+    terrain = SkillTerrain(ex, site_cells if already_has_campfire else cells)
+    existing = any(terrain.name(c) in ("campfire", "soul_campfire") for c in cells)
+    if terrain.used_section:
+        card_hit("C-489", "蜂巢下使用分节地形查找现有营火")
+    if existing:
         return
     campfire_item = yield from _ensure_campfire(ex, state)
     ox, oy, oz = _cell(state.refresh_status(ex.client, max_age_s=0)["pos"])
-    cpos = next(((nx, ny - d, nz) for d in (1, 2, 3)
-                 if _is_air(ex, (nx, ny - d, nz)) and _safe_support(ex, (nx, ny - d - 1, nz))
-                 and not ((nx, nz) == (ox, oz) and abs((ny - d) - oy) <= 1)), None)
+    if not already_has_campfire:
+        terrain = SkillTerrain(ex, site_cells)
+    cpos = next((c for c in cells
+                 if terrain.is_air(c) and _is_safe_support(terrain.name((c[0], c[1] - 1, c[2])))
+                 and not ((nx, nz) == (ox, oz) and abs(c[1] - oy) <= 1)), None)
+    if terrain.used_section:
+        card_hit("C-489", "蜂巢下使用分节地形筛选营火放置点")
     if cpos is None:
         raise Replan("蜂巢正下方缺少安全营火位置")
     yield from _approach(ex, state, cpos, reach=DIG_EYE_REACH, max_distance=16, is_block=True)
@@ -553,18 +637,37 @@ class SummonIronGolem(_OverworldSkill):
         st = state.refresh_status(ex.client, max_age_s=0)
         ox, oy, oz = _cell(st["pos"])
         offsets = sorted(((dx, dz) for dx in range(-3, 4) for dz in range(-3, 4) if dx or dz), key=lambda d: d[0] * d[0] + d[1] * d[1])
+        sites = []
         for by in (oy, oy - 1, oy + 1):
             for dx, dz in offsets:
                 bx, bz = ox + dx, oz + dz
-                if _safe_support(ex, (bx, by - 1, bz)):
-                    for ax, az in ((1, 0), (0, 1)):
-                        if (ox, oz) not in {(bx, bz), (bx + ax, bz + az), (bx - ax, bz - az)}:
-                            base = (bx, by, bz)
-                            pts = (base, (bx, by + 1, bz), (bx + ax, by + 1, bz + az), (bx - ax, by + 1, bz - az), (bx, by + 2, bz))
-                            if all(_is_air(ex, p) for p in (*pts, (bx + ax, by, bz + az), (bx - ax, by, bz - az))):
-                                if not carve or can_reach_block(ex, st, base, reach=STATION_EYE_REACH):
-                                    return pts
-                                break
+                base = (bx, by, bz)
+                axes = []
+                for ax, az in ((1, 0), (0, 1)):
+                    feet = ((bx + ax, by, bz + az), (bx - ax, by, bz - az))
+                    if all((x, z) != (ox, oz) for x, _, z in feet):
+                        pts = (base, (bx, by + 1, bz), (bx + ax, by + 1, bz + az), (bx - ax, by + 1, bz - az), (bx, by + 2, bz))
+                        axes.append((pts, feet))
+                sites.append(((bx, by - 1, bz), axes))
+
+        def cells():
+            for floor, axes in sites:
+                yield floor
+                for pts, feet in axes:
+                    yield from pts
+                    yield from feet
+
+        terrain = SkillTerrain(ex, cells())
+        for floor, axes in sites:
+            if not _is_safe_support(terrain.name(floor)):
+                continue
+            for pts, feet in axes:
+                if all(terrain.is_air(p) for p in (*pts, *feet)):
+                    if not carve or can_reach_block(ex, st, pts[0], reach=STATION_EYE_REACH):
+                        if terrain.used_section:
+                            card_hit("C-489", "铁傀儡使用分节地形筛选 T 字净空")
+                        return pts
+                    break
         return None
 
     def run(self, ex, state):
@@ -626,16 +729,21 @@ class SniperDuel(_OverworldSkill):
         dx, dz = px - target_pos[0], pz - target_pos[2]
         norm = math.hypot(dx, dz)
         ux, uz = (dx / norm, dz / norm) if norm > 1e-6 else (1.0, 0.0)
+        candidates = []
         for dist in (52.0, 51.0, 54.0, 56.0, 58.0, 60.0):
             for deg in (0, 15, -15, 30, -30):
                 rad = math.radians(deg)
                 rx, rz = ux * math.cos(rad) - uz * math.sin(rad), ux * math.sin(rad) + uz * math.cos(rad)
                 for dy in (0, 1, -1):
                     cell = (math.floor(target_pos[0] + rx * dist), math.floor(py) + dy, math.floor(target_pos[2] + rz * dist))
-                    dest = (cell[0] + 0.5, float(cell[1]), cell[2] + 0.5)
-                    if 50.5 <= _hdist(dest, target_pos) <= 63.0 and math.dist(st["pos"], dest) <= 64.0 and _standable_cell(ex, cell):
-                        return dest
-        return None
+                    dest = _centered_stance(cell)
+                    if 50.5 <= _hdist(dest, target_pos) <= 63.0 and math.dist(st["pos"], dest) <= 64.0:
+                        candidates.append((cell, dest))
+        terrain = SkillTerrain(ex, standing_cells(c for c, _ in candidates))
+        dest = next((p for c, p in candidates if _section_standable_cell(ex, terrain, c)), None)
+        if terrain.used_section:
+            card_hit("C-489", "狙击后退使用分节地形筛选远距安全站位")
+        return dest
 
     def run(self, ex, state):
         self._begin(ex, state); radius = self.args["radius"]
@@ -689,7 +797,7 @@ class MakeSignGlow(_OverworldSkill):
         yield from _approach(ex, state, sign_pos, reach=STATION_EYE_REACH, max_distance=16, is_block=True)
         if _dim(state) != dim:
             raise Replan("靠近告示牌时维度已变化")
-        block = bare(observe_block(ex, sign_pos, force=True).get("name"))
+        block = SkillTerrain(ex, (sign_pos,), fresh=True).name(sign_pos)
         if block not in SIGN_BLOCKS:
             if block:
                 memo_for(state).forget_seen("sign", sign_pos, dimension=dim)
@@ -969,8 +1077,12 @@ class BiomeQuickAction(_OverworldSkill):
         if eye_to_block_dist(st, sensor_pos) > 7.5:
             yield from _approach(ex, state, block_center(sensor_pos), reach=6.5, max_distance=radius, is_block=False)
         ox, oy, oz = _cell(state.refresh_status(ex.client, max_age_s=0)["pos"])
-        steps = next((((ox + dx + 0.5, float(oy), oz + dz + 0.5), (ox + 2 * dx + 0.5, float(oy), oz + 2 * dz + 0.5))
-                      for dx, dz in _CARDINAL if _standable_cell(ex, (ox + dx, oy, oz + dz)) and _standable_cell(ex, (ox + 2 * dx, oy, oz + 2 * dz))), None)
+        paths = [((ox + dx, oy, oz + dz), (ox + 2 * dx, oy, oz + 2 * dz)) for dx, dz in _CARDINAL]
+        terrain = SkillTerrain(ex, standing_cells(c for path in paths for c in path))
+        steps = next((tuple(_centered_stance(c) for c in path) for path in paths
+                      if all(_section_standable_cell(ex, terrain, c) for c in path)), None)
+        if terrain.used_section:
+            card_hit("C-489", "潜行避震使用分节地形复核两格连续站位")
         if steps is None: raise _blocked("附近缺少两格连续安全潜行地面", "standable_path:2", "四邻 2 格")
         try:
             yield rec("posture", ex.posture(sneak=True), sneak=True)
@@ -988,7 +1100,11 @@ class BiomeQuickAction(_OverworldSkill):
         yield from equip_item(ex, state, "leather_boots", slot="feet")
         hits = yield from _scan_req_or_landmark(ex, state, "powder_snow", radius, "未找到细雪方块", "visible_block:powder_snow", landmark="powder_snow")
         memo_for(state).record_landmark("powder_snow", hits[0]["pos"], dimension=_dim(state))
-        ps = next((tuple(b["pos"]) for b in hits if _is_air(ex, (b["pos"][0], b["pos"][1] + 1, b["pos"][2])) and _is_air(ex, (b["pos"][0], b["pos"][1] + 2, b["pos"][2]))), None)
+        cells = [tuple(b["pos"]) for b in hits]
+        terrain = SkillTerrain(ex, ((x, y + dy, z) for x, y, z in cells for dy in (1, 2)))
+        ps = next((c for c in cells if all(terrain.is_air((c[0], c[1] + dy, c[2])) for dy in (1, 2))), None)
+        if terrain.used_section:
+            card_hit("C-489", "细雪使用分节地形查找上方净空")
         if ps is None: raise _blocked("细雪上方净空不足", "clear_above:powder_snow", f"半径 {radius} 格")
         top = [ps[0] + 0.5, ps[1] + 1.0, ps[2] + 0.5]
         st = state.refresh_status(ex.client, max_age_s=0)

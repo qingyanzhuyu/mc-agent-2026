@@ -2,14 +2,16 @@
 from __future__ import annotations
 
 import math, time
+from collections.abc import Mapping
 from typing import Iterator, Optional, Sequence
 
+from ..cardhit import card_hit
 from ..runtime import EnvBlocked, Replan
 from . import nav
 from .base import Param, Skill, failure, rec
 from .field import scan_blocks, scan_entities
 from .interaction import _clear_posture, use_item_on
-from .items import AIR, bare, is_safe_solid_floor, total_placeable
+from .items import AIR, SkillTerrain, bare, is_safe_solid_floor, standing_cells, total_placeable
 from .nether_portal import Entry
 from .nether_site import _center, _hazard, _neighbors
 from .observations import observe_block, refresh_inventory
@@ -27,19 +29,31 @@ def _env_blocked(msg: str, pred: str, vol: str) -> EnvBlocked: return EnvBlocked
 def _dim(src) -> str:
     n = bare((src.get("dimension") if isinstance(src, dict) else (getattr(src, "st", None) or {}).get("dimension"))).strip().lower()
     return "the_end" if n in ("the_end", "end") else ("the_nether" if n in ("the_nether", "nether") else (n or "overworld"))
-def _blk_name(ex, pos) -> str: return bare(observe_block(ex, list(block_cell(pos))).get("name"))
-def _is_solid_floor(ex, pos) -> bool:
-    blk = observe_block(ex, list(block_cell(pos)))
-    return bool(name := bare(blk.get("name"))) and name not in _NON_FLOOR and is_safe_solid_floor(blk)
+def _floor_cell(terrain: SkillTerrain, cell) -> bool:
+    evidence = terrain.geometry(cell)
+    name = bare(evidence.get("name")) if isinstance(evidence, Mapping) else evidence
+    return name not in _NON_FLOOR and is_safe_solid_floor(evidence)
 def _has_solid_footing(ex, st) -> bool:
     if st.get("ready") is False or _hazard(st) or st.get("on_ground") is not True: return False
     x, y, z = feet_pos(st); fy = math.floor(y - 0.01)
     cols = dict.fromkeys(((math.floor(x), math.floor(z)), *((math.floor(x + dx), math.floor(z + dz)) for dx in (-0.35, 0.35) for dz in (-0.35, 0.35))))
-    return any(_is_solid_floor(ex, (cx, fy, cz)) for cx, cz in cols)
-def _standable(ex, cell, *, allow_portal: bool = False) -> bool:
-    x, y, z = block_cell(cell); allowed = AIR | {"end_portal"} if allow_portal else AIR
-    if allow_portal and _blk_name(ex, (x, y, z)) == "end_portal": return _blk_name(ex, (x, y + 1, z)) in allowed
-    return _is_solid_floor(ex, (x, y - 1, z)) and _blk_name(ex, (x, y, z)) in allowed and _blk_name(ex, (x, y + 1, z)) in allowed
+    cells = [(cx, fy, cz) for cx, cz in cols]
+    terrain = SkillTerrain(ex, cells)
+    footing = any(_floor_cell(terrain, cell) for cell in cells)
+    if terrain.used_section:
+        card_hit("C-489", "末地落脚列承重批查")
+    return footing
+def _standable(ex, cell, *, allow_portal: bool = False, terrain=None) -> bool:
+    x, y, z = cell = block_cell(cell)
+    if terrain is None:
+        terrain = SkillTerrain(ex, standing_cells((cell,)))
+    head, floor = (x, y + 1, z), (x, y - 1, z)
+    if allow_portal:
+        allowed = AIR | {"end_portal"}
+        if terrain.name(cell) == "end_portal":
+            return terrain.name(head) in allowed
+        return _floor_cell(terrain, floor) and terrain.name(cell) in allowed and terrain.name(head) in allowed
+    return _floor_cell(terrain, floor) and terrain.is_air(cell) and terrain.is_air(head)
 def _move_safe(ex, state, dest, *, rng: int = 1, max_distance: int = 32):
     before = state.refresh_status(ex.client, max_age_s=0)
     if (d := math.dist(feet_pos(before), dest)) > max_distance: raise Replan(f"目标超出局部移动范围 {max_distance} 格")
@@ -52,10 +66,14 @@ def _move_safe(ex, state, dest, *, rng: int = 1, max_distance: int = 32):
     return after
 def _standable_near(ex, target_cell, origin_st, *, max_r: int = 3, max_eye: float = 4.0, need_los: bool = False):
     tx, ty, tz = block_cell(target_cell)
-    valid = [s for dy in (0, -1, 1, 2) for dx in range(-max_r, max_r + 1) for dz in range(-max_r, max_r + 1)
-             if not (dx == 0 and dz == 0 and dy in (0, -1))
-             and eye_to_block_dist((s := [tx + dx + 0.5, float(ty + dy), tz + dz + 0.5]), (tx, ty, tz)) <= max_eye
-             and _standable(ex, (tx + dx, ty + dy, tz + dz)) and (not need_los or can_see_block(ex, s, (tx, ty, tz)))]
+    cells = [(tx + dx, ty + dy, tz + dz) for dy in (0, -1, 1, 2)
+             for dx in range(-max_r, max_r + 1) for dz in range(-max_r, max_r + 1)
+             if not (dx == 0 and dz == 0 and dy in (0, -1))]
+    terrain = SkillTerrain(ex, standing_cells(cells))
+    valid = [s for cell in cells if eye_to_block_dist((s := _center(cell)), (tx, ty, tz)) <= max_eye
+             and _standable(ex, cell, terrain=terrain) and (not need_los or can_see_block(ex, s, (tx, ty, tz)))]
+    if valid and terrain.used_section:
+        card_hit("C-489", "末地交互目标周围站位批查")
     return min(valid, key=lambda s: eye_to_block_dist(origin_st, block_cell(s)), default=None)
 def _approach_block(ex, state, target_cell, *, reach: float = STATION_EYE_REACH, max_distance: int = 32, need_los: bool = True, max_r: int = 3):
     st = state.refresh_status(ex.client, max_age_s=0)
@@ -69,17 +87,27 @@ def _scan_ready(ex, state, types, radius: int, *, limit: int = 12, entity: bool 
     return scan["entities" if entity else "blocks"]
 def _plan_gap_toward(ex, st, target_cell, *, max_len: int = 16):
     fx, fy, fz = block_cell(feet_pos(st)); tx, _, tz = block_cell(target_cell)
-    cx, cz, edge, gaps = fx, fz, (fx, fy, fz), []
+    cx, cz, path = fx, fz, []
     for _ in range(max_len + 16):
         if (cx, cz) == (tx, tz): break
         dx, dz = tx - cx, tz - cz
         cx, cz = (cx + (1 if dx > 0 else -1), cz) if abs(dx) >= abs(dz) else (cx, cz + (1 if dz > 0 else -1))
-        if _blk_name(ex, (cx, fy, cz)) not in AIR or _blk_name(ex, (cx, fy + 1, cz)) not in AIR: break
-        if _is_solid_floor(ex, (cx, fy - 1, cz)):
+        path.append((cx, fy, cz))
+    terrain = SkillTerrain(ex, standing_cells(path))
+    result = _scan_gap(terrain, (fx, fy, fz), path, max_len)
+    if terrain.used_section:
+        card_hit("C-489", "末地城目标方向搭桥缺口批查")
+    return result
+def _scan_gap(terrain, edge, path, max_len):
+    gaps = []
+    for x, y, z in path:
+        if not (terrain.is_air((x, y, z)) and terrain.is_air((x, y + 1, z))): break
+        floor = (x, y - 1, z)
+        if _floor_cell(terrain, floor):
             if gaps: break
-            edge = (cx, fy, cz)
-        elif _blk_name(ex, (cx, fy - 1, cz)) in AIR:
-            gaps.append((cx, fy - 1, cz))
+            edge = (x, y, z)
+        elif terrain.is_air(floor):
+            gaps.append(floor)
             if len(gaps) >= max_len: break
         else: break
     return edge, gaps
@@ -97,20 +125,36 @@ def bridge_segment(ex, state, blocks: Sequence, *, item: Optional[str] = None, m
     if not isinstance(max_blocks, int) or isinstance(max_blocks, bool) or max_blocks < 1: raise Replan("max_blocks 必须是正整数")
     st = state.refresh_status(ex.client, max_age_s=0); refresh_inventory(ex, state)
     if not _has_solid_footing(ex, st): raise Replan("搭桥起点脚下无安全实体支撑或处于危险状态，拒绝搭桥")
-    to_place, seen = [], set()
+    # Defer malformed-coordinate errors until the original sequential budget reaches them.
+    cells, invalid = {}, None
     for raw in blocks:
-        if (cell := block_cell(raw)) in seen: continue
-        seen.add(cell)
-        if _is_solid_floor(ex, cell): continue
-        if _blk_name(ex, cell) not in AIR: raise Replan(f"搭桥目标格 {list(cell)} 非空气且不可安全承重")
+        try:
+            cells[block_cell(raw)] = None
+        except Replan as exc:
+            invalid = exc
+            break
+    to_place = []
+    terrain = SkillTerrain(ex, cells)
+    for cell in cells:
+        if _floor_cell(terrain, cell): continue
+        if not terrain.is_air(cell): raise Replan(f"搭桥目标格 {list(cell)} 非空气且不可安全承重")
         to_place.append(cell)
         if len(to_place) >= max_blocks: break
+    else:
+        if invalid is not None: raise invalid
+    if terrain.used_section:
+        card_hit("C-489", "末地桥段放置前批查缺口")
     if not to_place: return []
     if (avail := total_placeable(state, item)) < len(to_place): raise Replan(f"搭桥方块不足：需 {len(to_place)} 块，当前仅 {avail} 块")
     yield from nav.sneak_bridge(ex, state, [list(c) for c in to_place], item=item)
     after = state.refresh_status(ex.client, max_age_s=0)
-    if not _has_solid_footing(ex, after) or any(not _is_solid_floor(ex, c) for c in to_place):
+    if not _has_solid_footing(ex, after):
         raise Replan("搭桥完成后未确认桥面实心方块与安全落脚支撑")
+    terrain = SkillTerrain(ex, to_place)
+    if any(not _floor_cell(terrain, c) for c in to_place):
+        raise Replan("搭桥完成后未确认桥面实心方块与安全落脚支撑")
+    if terrain.used_section:
+        card_hit("C-489", "末地桥段完成后批查桥面")
     return to_place
 
 class _EndSkill(Skill):
@@ -149,10 +193,15 @@ class EnterTheEnd(_EndSkill):
         blocks = _scan_ready(ex, state, ("end_portal_frame", "end_portal"), radius, limit=32)
         portals, frames = [b for b in blocks if b["name"] == "end_portal"], [b for b in blocks if b["name"] == "end_portal_frame"]
         if not portals and not frames:
-            for kind in ("end_portal", "end_portal_frame"):
-                for pos in memo.landmarks(kind, dimension="overworld"):
-                    if bare((blk := observe_block(ex, list(pos))).get("name")) == kind:
-                        (portals if kind == "end_portal" else frames).append({**blk, "pos": list(pos), "name": kind})
+            cells = memo.landmarks("end_portal", dimension="overworld")
+            terrain = SkillTerrain(ex, cells)
+            portals = [{"pos": list(pos), "name": "end_portal"} for pos in cells if terrain.name(pos) == "end_portal"]
+            if terrain.used_section:
+                card_hit("C-489", "末地活动传送门台账批量核验")
+            for pos in memo.landmarks("end_portal_frame", dimension="overworld"):
+                # The eye property is needed below; a section name cannot answer it.
+                if bare((blk := observe_block(ex, list(pos))).get("name")) == "end_portal_frame":
+                    frames.append({**blk, "pos": list(pos), "name": "end_portal_frame"})
         if not portals and not frames: raise _env_blocked(f"半径 {radius} 格内未发现末地传送门框或激活门", "end_portal_frame", f"半径 {radius} 格")
         if frames: memo.record_landmark("end_portal_frame", frames[0]["pos"], dimension="overworld")
         if not portals:
@@ -177,8 +226,12 @@ class EnterTheEnd(_EndSkill):
     def _traverse_end_portal(self, ex, state, pcell, radius: int):
         st = state.refresh_status(ex.client, max_age_s=0)
         start = block_cell(feet_pos(st))
-        if not _standable(ex, pcell, allow_portal=True): raise Replan("末地传送门上方净空不足")
-        adj = [n for dy in (0, 1) for n in _neighbors((pcell[0], pcell[1] + dy, pcell[2])) if _standable(ex, n)]
+        neighbors = [n for dy in (0, 1) for n in _neighbors((pcell[0], pcell[1] + dy, pcell[2]))]
+        terrain = SkillTerrain(ex, standing_cells((pcell, *neighbors)))
+        if not _standable(ex, pcell, allow_portal=True, terrain=terrain): raise Replan("末地传送门上方净空不足")
+        adj = [n for n in neighbors if _standable(ex, n, terrain=terrain)]
+        if terrain.used_section:
+            card_hit("C-489", "末地传送门与相邻入口净空批查")
         entry = Entry(pcell, () if start == pcell else tuple(adj[:1]))
         if start != pcell and entry.route and start != entry.route[0]:
             yield from _move_safe(ex, state, _center(entry.route[0]), rng=1, max_distance=radius)
@@ -281,18 +334,29 @@ class FindEndCity(_EndSkill):
     def _explore_hop(self, ex, state, st, hop: int):
         fx, fy, fz = block_cell(feet_pos(st))
         dirs = _CARDINAL[hop % 4:] + _CARDINAL[:hop % 4]
-        for dx, dz in dirs:
+        rays = [[(fx + dx * step, fy, fz + dz * step) for step in range(1, 13)] for dx, dz in dirs]
+        terrain = SkillTerrain(ex, standing_cells(c for ray in rays for c in ray))
+        for ray in rays:
             far = None
-            for step in range(1, 13):
-                if _standable(ex, (c := (fx + dx * step, fy, fz + dz * step))): far = c
+            for cell in ray:
+                if _standable(ex, cell, terrain=terrain): far = cell
                 else: break
             if far and abs(far[0] - fx) + abs(far[2] - fz) >= 4:
+                if terrain.used_section:
+                    card_hit("C-489", "末地探索四向连续安全站位批查")
                 yield from _move_safe(ex, state, _center(far), rng=1, max_distance=16); return True
         if total_placeable(state) >= 8:
-            for dx, dz in dirs:
-                edge, gaps = _plan_gap_toward(ex, st, (fx + dx * 8, fy, fz + dz * 8), max_len=min(6, total_placeable(state) - 2))
-                if gaps and (placed := (yield from self._bridge_gap(ex, state, st, edge, gaps, 8, 16))):
-                    yield from _move_safe(ex, state, [placed[-1][0] + 0.5, float(placed[-1][1] + 1), placed[-1][2] + 0.5], rng=1, max_distance=16); return True
+            paths = [ray[:8] for ray in rays]
+            for i, path in enumerate(paths):
+                if terrain is None:
+                    terrain = SkillTerrain(ex, standing_cells(c for rem in paths[i:] for c in rem))
+                edge, gaps = _scan_gap(terrain, (fx, fy, fz), path, min(6, total_placeable(state) - 2))
+                if gaps:
+                    if terrain.used_section:
+                        card_hit("C-489", "末地探索备选搭桥方向批查")
+                    terrain = None  # An attempt can move even if it places no blocks.
+                    if placed := (yield from self._bridge_gap(ex, state, st, edge, gaps, 8, 16)):
+                        yield from _move_safe(ex, state, [placed[-1][0] + 0.5, float(placed[-1][1] + 1), placed[-1][2] + 0.5], rng=1, max_distance=16); return True
         return False
 
 def _fall_rescue(ex, state, st) -> Iterator[dict]:
@@ -306,7 +370,11 @@ def _fall_rescue(ex, state, st) -> Iterator[dict]:
         aim = list(block_center(blocks[0]["pos"])) if blocks else [fx + 0.5, float(max(1, fy - 8)), fz + 0.5]
         yield rec("use_item", ex.use_item("ender_pearl", target={"pos": aim}), item="ender_pearl", target={"pos": aim}, purpose="fall_rescue")
     else:
-        land = next(((fx, fy - d, fz) for d in range(1, 8) if _blk_name(ex, (fx, fy - d, fz)) in AIR and _is_solid_floor(ex, (fx, fy - d - 1, fz))), (fx, fy - 1, fz))
+        terrain = SkillTerrain(ex, ((fx, fy - d, fz) for d in range(1, 9)))
+        land = next(((fx, y, fz) for y in range(fy - 1, fy - 8, -1)
+                     if terrain.is_air((fx, y, fz)) and _floor_cell(terrain, (fx, y - 1, fz))), (fx, fy - 1, fz))
+        if terrain.used_section:
+            card_hit("C-489", "末地坠落救援着陆列批查")
         if state.count("water_bucket") >= 1:
             yield rec("use_item", ex.use_item("water_bucket", target={"pos": list(land)}), item="water_bucket", target={"pos": list(land)}, purpose="fall_rescue")
         elif blk := next((b for b in ("hay_block", "cobweb") if state.count(b) >= 1), None):

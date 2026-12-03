@@ -5,14 +5,15 @@ import math
 from collections.abc import Generator, Iterable, Mapping, Sequence
 from typing import Any
 
+from ..cardhit import card_hit
 from ..client import ApiError
 from ..loop.subgoals import enchantment_ready, mob_collection_ready
 from ..runtime import EnvBlocked, Executor, Replan, State
 from .base import Param, Skill, failure, rec
 from .interaction import _clear_posture
-from .items import AIR, bare, best_pickaxe, is_clear_space, is_safe_solid_floor, pick_placeable, total_placeable
+from .items import AIR, SkillTerrain, bare, best_pickaxe, pick_placeable, standing_cells, total_placeable
 from .nav import step_up_1x2
-from .observations import observe_block, refresh_inventory
+from .observations import refresh_inventory
 from .registry import register
 from .sightline import (DIG_EYE_REACH, ENTITY_EYE_REACH, STATION_EYE_REACH, block_cell,
                         block_center, can_reach_block, eye_to_block_dist, eye_to_point_dist, feet_pos)
@@ -102,20 +103,29 @@ def _safe_look(ex: Executor, **kwargs: Any) -> None:
     try: ex.look(**kwargs)
     except (ApiError, Replan) as exc:
         if failure(exc)[0] != "unsupported_api": raise
-def _is_standable(ex: Executor, c: tuple[int, int, int]) -> bool:
-    return (is_safe_solid_floor(observe_block(ex, [c[0], c[1] - 1, c[2]]))
-            and is_clear_space(observe_block(ex, list(c))) and is_clear_space(observe_block(ex, [c[0], c[1] + 1, c[2]])))
+def _fill_air_cells(ex: Executor, state: State, cells: Sequence[tuple[int, int, int]], *, refresh_before: bool = False) -> Generator[dict, None, None]:
+    terrain = None
+    for idx, cell in enumerate(cells):
+        st = state.refresh_status(ex.client, max_age_s=0)
+        if terrain is None: terrain = SkillTerrain(ex, cells[idx:])
+        if not terrain.is_air(cell) or _overlaps(cell, st): continue
+        if terrain.used_section: card_hit("C-489", "区块段筛选高空支撑放置位")
+        if refresh_before: refresh_inventory(ex, state)
+        yield from _place_cell(ex, state, pick_placeable(state), cell); terrain = None
+        if not refresh_before: refresh_inventory(ex, state)
 def _overlaps(cell: tuple[int, int, int], st: dict) -> bool:
     px, py, pz = block_cell(feet_pos(st)); return cell[0] == px and cell[2] == pz and abs(cell[1] - py) <= 1
 def _approach_block(ex: Executor, state: State, cell: tuple[int, int, int], *, reach: float = STATION_EYE_REACH) -> Generator[dict, None, dict]:
     st = state.refresh_status(ex.client, max_age_s=0)
     if can_reach_block(ex, st, cell, reach=reach) and not _overlaps(cell, st): return st
     tx, ty, tz = cell
-    cands = [(tx + dx, ty + dy, tz + dz) for dy in (0, -1, 1, -2, 2) for dx in range(-3, 4) for dz in range(-3, 4)
-             if not (dx == 0 and dz == 0 and abs(dy) <= 1) and _is_standable(ex, (tx + dx, ty + dy, tz + dz))
-             and can_reach_block(ex, [tx + dx + 0.5, float(ty + dy), tz + dz + 0.5], cell, reach=reach)]
-    if not cands: raise Replan(f"目标方块 {list(cell)} 附近无实心承重站位，防坠落中止接近")
-    best = min(cands, key=lambda c: math.dist((c[0] + 0.5, float(c[1]), c[2] + 0.5), feet_pos(st)))
+    cells = [(tx + dx, ty + dy, tz + dz) for dy in (0, -1, 1, -2, 2) for dx in range(-3, 4) for dz in range(-3, 4)
+             if not (dx == 0 and dz == 0 and abs(dy) <= 1)]
+    terrain, origin = SkillTerrain(ex, standing_cells(cells)), feet_pos(st)
+    best = min((c for c in cells if terrain.is_standable(c) and can_reach_block(ex, [c[0] + 0.5, float(c[1]), c[2] + 0.5], cell, reach=reach)),
+               key=lambda c: math.dist((c[0] + 0.5, float(c[1]), c[2] + 0.5), origin), default=None)
+    if best is None: raise Replan(f"目标方块 {list(cell)} 附近无实心承重站位，防坠落中止接近")
+    if terrain.used_section: card_hit("C-489", "区块段筛选高处接近站位")
     yield rec("move_to", ex.move_to(pos=(dest := [best[0] + 0.5, float(best[1]), best[2] + 0.5]), rng=1), pos=dest)
     return state.refresh_status(ex.client, max_age_s=0)
 def _approach_ent(ex: Executor, state: State, ent: Mapping[str, Any], *, reach: float = ENTITY_EYE_REACH) -> Generator[dict, None, dict]:
@@ -193,25 +203,20 @@ class TradeWorldHeight(_T4Skill):
             ex.posture(sneak=True); state.st["sneaking"] = True; sneaking = True; refresh_inventory(ex, state)
             if state.count("obsidian") < 10 or state.count("flint_and_steel") < 1:
                 raise Replan("高空建门缺少 10 黑曜石或打火石（flint_and_steel）")
-            for cell in (*((px + u, _HIGH_PORTAL_Y - 1, pz + 1) for u in range(4)), (px, _HIGH_PORTAL_Y, pz + 1), (px + 3, _HIGH_PORTAL_Y, pz + 1)):
-                cur_st = state.refresh_status(ex.client, max_age_s=0)
-                if bare(observe_block(ex, list(cell)).get("name")) in AIR and not _overlaps(cell, cur_st):
-                    if blk := pick_placeable(state): yield from _place_cell(ex, state, blk, cell); refresh_inventory(ex, state)
-            for u, v in _PORTAL_RING:
-                cell = (px + u, _HIGH_PORTAL_Y + v, pz + 1)
-                if bare(observe_block(ex, list(cell)).get("name")) != "obsidian":
+            yield from _fill_air_cells(ex, state, (*((px + u, _HIGH_PORTAL_Y - 1, pz + 1) for u in range(4)), (px, _HIGH_PORTAL_Y, pz + 1), (px + 3, _HIGH_PORTAL_Y, pz + 1)))
+            ring, terrain = [(px + u, _HIGH_PORTAL_Y + v, pz + 1) for u, v in _PORTAL_RING], None
+            for idx, cell in enumerate(ring):
+                if terrain is None: terrain = SkillTerrain(ex, ring[idx:])
+                if terrain.name(cell) != "obsidian":
+                    if terrain.used_section: card_hit("C-489", "区块段检查高空下界门黑曜石框架")
                     cur_st = state.refresh_status(ex.client, max_age_s=0)
                     if not can_reach_block(ex, cur_st, cell, reach=DIG_EYE_REACH) or _overlaps(cell, cur_st):
                         yield from _approach_block(ex, state, cell, reach=DIG_EYE_REACH)
-                    yield from _place_cell(ex, state, "obsidian", cell)
+                    yield from _place_cell(ex, state, "obsidian", cell); terrain = None
             ignite = [px + 1, _HIGH_PORTAL_Y, pz + 1]
             yield rec("interact", ex.interact(pos=ignite, item="flint_and_steel"), pos=ignite, item="flint_and_steel")
-            for dx in (-1, 0, 1):
-                for dz in (-1, 0, 1):
-                    fcell = (px + dx, _HIGH_TRADE_Y - 1, pz + dz)
-                    cur_st = state.refresh_status(ex.client, max_age_s=0)
-                    if bare(observe_block(ex, list(fcell)).get("name")) in AIR and not _overlaps(fcell, cur_st):
-                        refresh_inventory(ex, state); yield from _place_cell(ex, state, pick_placeable(state), fcell)
+            platform = [(px + dx, _HIGH_TRADE_Y - 1, pz + dz) for dx in (-1, 0, 1) for dz in (-1, 0, 1)]
+            yield from _fill_air_cells(ex, state, platform, refresh_before=True)
             memo_for(state).record_landmark("high_altitude_portal", (px, _HIGH_PORTAL_Y, pz + 1), dimension="overworld", meta={"platform_y": _HIGH_TRADE_Y})
         finally:
             if sneaking: _clear_posture(ex, state, sneak=False); state.st["sneaking"] = False
@@ -320,12 +325,14 @@ class ArbalisticTrenchShot(_T4Skill):
         if not mob_collection_ready(state, 5, entities=ents):
             raise _env_blocked("5种唯一低血量生物尚未集齐", "mob_collection_5", "半径 16 格")
         fx, fy, fz = block_cell(feet_pos(st)); tx, ty, tz = fx + 2, fy, fz
-        for i in range(5):
-            cell = (tx + i, ty - 1, tz)
-            if (bn := bare(observe_block(ex, list(cell)).get("name"))) and bn not in (AIR | {"water", "flowing_water"}):
+        trench, terrain = [(tx + i, ty - 1, tz) for i in range(5)], None
+        for idx, cell in enumerate(trench):
+            if terrain is None: terrain = SkillTerrain(ex, trench[idx:])
+            if (bn := terrain.name(cell)) and bn not in AIR and bn not in ("water", "flowing_water"):
+                if terrain.used_section: card_hit("C-489", "区块段筛选穿透浅槽待挖格")
                 if not can_reach_block(ex, st, cell, reach=DIG_EYE_REACH): st = yield from _approach_block(ex, state, cell, reach=DIG_EYE_REACH)
-                yield from _dig_cell(ex, state, cell); st = state.refresh_status(ex.client, max_age_s=0)
-        if bare(observe_block(ex, [tx, ty - 1, tz]).get("name")) in AIR and state.count("water_bucket") >= 1:
+                yield from _dig_cell(ex, state, cell); st = state.refresh_status(ex.client, max_age_s=0); terrain = None
+        if SkillTerrain(ex, (trench[0],)).is_air(trench[0]) and state.count("water_bucket") >= 1:
             if not can_reach_block(ex, st, (tx, ty - 1, tz), reach=DIG_EYE_REACH): st = yield from _approach_block(ex, state, (tx, ty - 1, tz), reach=DIG_EYE_REACH)
             yield rec("interact", ex.interact(pos=[tx, ty - 1, tz], item="water_bucket"), pos=[tx, ty - 1, tz], item="water_bucket"); st = state.refresh_status(ex.client, max_age_s=0)
         buckets, tadpole_released = [b for b in _AQUATIC_BUCKETS if state.count(b) >= 1][:5], False
@@ -349,8 +356,11 @@ class ArbalisticTrenchShot(_T4Skill):
                 if eye_to_point_dist(st, tad["pos"]) > ENTITY_EYE_REACH: st = yield from _approach_ent(ex, state, tad, reach=ENTITY_EYE_REACH)
                 yield rec("attack", ex.attack(entity_id=tad["id"], max_hits=1), entity_id=tad["id"], max_hits=1)
         pit, fire_y = (tx - 2, ty - 1, tz), float(ty)
-        if is_safe_solid_floor(observe_block(ex, [pit[0], ty - 2, pit[2]])):
-            if bare(observe_block(ex, list(pit)).get("name")) not in AIR:
+        floor = (pit[0], ty - 2, pit[2]); terrain = SkillTerrain(ex, (floor, pit))
+        if terrain.is_floor(floor):
+            needs_dig = terrain.name(pit) not in AIR
+            if terrain.used_section: card_hit("C-489", "区块段核验穿透射击坑承重与净空")
+            if needs_dig:
                 if not can_reach_block(ex, st, pit, reach=DIG_EYE_REACH): st = yield from _approach_block(ex, state, pit, reach=DIG_EYE_REACH)
                 yield from _dig_cell(ex, state, pit)
             fire_y = float(ty - 1)

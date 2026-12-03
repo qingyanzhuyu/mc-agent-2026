@@ -5,17 +5,18 @@ import math, time
 from collections.abc import Generator, Mapping, Sequence
 from typing import Any
 
+from ..cardhit import card_hit
 from ..client import ApiError
 from ..loop.subgoals import enchantment_ready
 from ..runtime import EnvBlocked, Executor, Replan, State
 from .base import Param, Skill, failure, rec
 from .field import scan_blocks, scan_entities
 from .interaction import _clear_posture
-from .items import AIR, bare, is_clear_space, is_safe_solid_floor
-from .observations import observe_block, refresh_inventory
+from .items import AIR, SkillTerrain, bare, standing_cells
+from .observations import refresh_inventory
 from .registry import register
-from .sightline import (DIG_EYE_REACH, ENTITY_EYE_REACH, STATION_EYE_REACH, block_cell,
-                        can_reach_block, eye_to_block_dist, eye_to_point_dist, feet_pos)
+from .sightline import DIG_EYE_REACH, ENTITY_EYE_REACH, STATION_EYE_REACH, block_cell, can_reach_block, eye_to_block_dist, eye_to_point_dist, feet_pos
+from .site_terrain import find_beacon_site, obstruction_name
 from .trade_smith_brew import smith_once, trade_once
 from .voxel_cache import voxel_cache_for
 from .workstations import find_known_station, reclaim_field_station, record_placed_station
@@ -30,19 +31,13 @@ _MELEE = (*_SWORDS, "netherite_axe", "diamond_axe", "iron_axe", "stone_axe", "ma
 _DEBRIS_PICKS, _ANVIL_BLOCKS = ("netherite_pickaxe", "diamond_pickaxe"), ("anvil", "chipped_anvil", "damaged_anvil")
 _END_DIMS, _NETHER_DIMS, _WITHER_3RD_CODES = frozenset({"the_end", "end"}), frozenset({"the_nether", "nether"}), frozenset({"place_failed", "protected_region"})
 _UNBREAKABLE = frozenset({"bedrock", "end_portal_frame", "barrier", "command_block", "lava", "flowing_lava"})
-_BEACON_OFFSETS = ((2, 0), (-2, 0), (0, 2), (0, -2), (3, 0), (-3, 0), (0, 3), (0, -3), (2, 2), (-2, -2), (0, 0))
 _GRID_3X3, _SUP_OFFSETS = tuple((dx, dz) for dx in (-1, 0, 1) for dz in (-1, 0, 1)), tuple((dx, dz) for dz in (-2, -1) for dx in (-1, 0, 1))
 
 def _dim(src: Any) -> str: return bare((src if isinstance(src, Mapping) else (getattr(src, "st", None) or {})).get("dimension")).strip().lower() or "overworld"
 def _pt(c: tuple[int, int, int]) -> list[float]: return [c[0] + 0.5, float(c[1]), c[2] + 0.5]
-def _bname(ex: Executor, c: Sequence[int]) -> str: return bare(observe_block(ex, list(c)).get("name"))
-def _is_air(ex: Executor, c: Sequence[int]) -> bool: return _bname(ex, c) in AIR
 def _overlaps(c: tuple[int, int, int], p: Sequence[float]) -> bool: px, py, pz = block_cell(p); return c[0] == px and c[2] == pz and abs(c[1] - py) <= 1
-def _is_standable(ex: Executor, c: tuple[int, int, int]) -> bool:
-    return is_safe_solid_floor(observe_block(ex, [c[0], c[1] - 1, c[2]])) and is_clear_space(observe_block(ex, list(c))) and is_clear_space(observe_block(ex, [c[0], c[1] + 1, c[2]]))
 def _is_preemption(exc: BaseException) -> bool: return failure(exc)[0] in ("replan", "interrupted") or "抢占" in str(exc)
 def _pick(state: State, names: Sequence[str]) -> str | None: return next((n for n in names if state.count(n) >= 1), None)
-def _sky_clear(name: str) -> bool: return not name or name in AIR or name == "glass" or name.endswith("_stained_glass")
 def _ready(scan: dict) -> dict:
     if scan.get("ready") is False: raise Replan("世界加载尚未就绪（ready=false）")
     return scan
@@ -53,9 +48,10 @@ def _gate_inv(state: State, empty_msg: str) -> str:
 def _approach_block(ex: Executor, state: State, target: tuple[int, int, int], *, reach: float = STATION_EYE_REACH) -> Generator[dict, None, dict]:
     st = state.refresh_status(ex.client, max_age_s=0)
     if can_reach_block(ex, st, target, reach=reach) and not _overlaps(target, st["pos"]): return st
-    tx, ty, tz = target
-    cands = [(tx + dx, ty + dy, tz + dz) for dy in (0, -1, 1, -2, 2) for dx in range(-3, 4) for dz in range(-3, 4)
-             if not (dx == 0 and dz == 0 and abs(dy) <= 1) and _is_standable(ex, (tx + dx, ty + dy, tz + dz)) and can_reach_block(ex, _pt((tx + dx, ty + dy, tz + dz)), target, reach=reach)]
+    tx, ty, tz = target; cells = [(tx + dx, ty + dy, tz + dz) for dy in (0, -1, 1, -2, 2) for dx in range(-3, 4) for dz in range(-3, 4) if not (dx == 0 and dz == 0 and abs(dy) <= 1)]
+    terrain = SkillTerrain(ex, standing_cells(cells))
+    cands = [c for c in cells if terrain.is_standable(c) and can_reach_block(ex, _pt(c), target, reach=reach)]
+    if cands and terrain.used_section: card_hit("C-489", "下界终局目标周围站位批查")
     dest = _pt(min(cands, key=lambda c: math.dist(_pt(c), feet_pos(st)))) if cands else _pt(target)
     yield rec("move_to", ex.move_to(pos=dest, rng=1), pos=dest); st = state.refresh_status(ex.client, max_age_s=0)
     if eye_to_block_dist(st, target) > max(reach, DIG_EYE_REACH): raise Replan(f"接近目标方块 {list(target)} 后仍超出眼距")
@@ -68,11 +64,11 @@ def _place_cell(ex: Executor, state: State, item: str, cell: tuple[int, int, int
     r = ex.place(item, list(cell)); dim = _dim(state); voxel_cache_for(state).invalidate(cell, dimension=dim); record_placed_station(state, item, cell, dimension=dim); yield rec("place", r, item=item, pos=list(cell))
 def _reach_dig(ex: Executor, state: State, cell: tuple[int, int, int]) -> Generator[dict, None, None]:
     yield from _approach_block(ex, state, cell, reach=DIG_EYE_REACH); r = ex.dig(list(cell), collect=True); voxel_cache_for(state).invalidate(cell, dimension=_dim(state)); yield rec("dig", r, pos=list(cell))
-def _ensure_block(ex: Executor, state: State, cell: tuple[int, int, int], item: str, *, allow: Sequence[str] = ()) -> Generator[dict, None, None]:
-    cur = _bname(ex, cell)
+def _ensure_block(ex: Executor, state: State, cell: tuple[int, int, int], item: str, *, allow: Sequence[str] = (), terrain: SkillTerrain | None = None) -> Generator[dict, None, None]:
+    cur = obstruction_name(terrain if terrain is not None else SkillTerrain(ex, (cell,)), cell)
     if cur == item or (allow and cur in allow): return
     if cur and cur not in AIR:
-        if cur in _UNBREAKABLE: raise Replan(f"位置 {list(cell)} 存在不可破坏方块 {cur}")
+        if cur == "occluded" or cur in _UNBREAKABLE: raise Replan(f"位置 {list(cell)} 存在不可破坏方块 {cur}")
         yield from _reach_dig(ex, state, cell)
     yield from _approach_block(ex, state, cell, reach=DIG_EYE_REACH); yield from _place_cell(ex, state, item, cell)
 def _craft_inc(ex: Executor, state: State, item: str, count: int = 1) -> Generator[dict, None, bool]:
@@ -85,10 +81,11 @@ def _ensure_station(ex: Executor, state: State, types: Any, item: str, skill: st
         pos = block_cell(min(found, key=lambda b: eye_to_block_dist(st, b["pos"]))["pos"]); record_placed_station(state, item, pos, dimension=_dim(state)); return pos, False
     if (known := find_known_station(ex, state, item, dimension=_dim(state), max_dist=16.0)) is not None: return known, False
     if state.count(item) < 1: return None
-    ox, oy, oz = block_cell(st["pos"])
-    cands = [(eye_to_block_dist(st, c := (ox + dx, oy + dy, oz + dz)), c) for dy in (0, -1, 1) for dx in range(-3, 4) for dz in range(-3, 4)
-             if not _overlaps(c, st["pos"]) and _is_air(ex, c) and is_safe_solid_floor(observe_block(ex, [c[0], c[1] - 1, c[2]])) and can_reach_block(ex, st, c, reach=STATION_EYE_REACH)]
+    ox, oy, oz = block_cell(st["pos"]); cells = [(ox + dx, oy + dy, oz + dz) for dy in (0, -1, 1) for dx in range(-3, 4) for dz in range(-3, 4) if dx or dz]
+    terrain = SkillTerrain(ex, (at for x, y, z in cells for at in ((x, y, z), (x, y - 1, z))))
+    cands = [(eye_to_block_dist(st, c), c) for c in cells if terrain.is_air(c) and terrain.is_floor((c[0], c[1] - 1, c[2])) and can_reach_block(ex, st, c, reach=STATION_EYE_REACH)]
     if not cands: return None
+    if terrain.used_section: card_hit("C-489", "下界终局工作站放置点批查")
     yield from _place_cell(ex, state, item, pos := min(cands)[1]); return pos, True
 def _ensure_table(ex: Executor, state: State, skill: str, st: Mapping[str, Any]) -> Generator[dict, None, tuple[tuple[int, int, int], bool]]:
     for attempt_craft in (False, True):
@@ -123,13 +120,6 @@ def _wait_wither_window(ex: Executor, state: State, *, newly_summoned: bool) -> 
         hp = ents[0].get("health")
         if (isinstance(hp, (int, float)) and not isinstance(hp, bool) and float(hp) < 300.0) or (not newly_summoned and hp is None): return
         time.sleep(1.0); yield rec("wait_wither", reason="invul_window")
-def _check_sky_col(ex: Executor, x: int, y0: int, z: int) -> tuple[bool, list[int]]:
-    digs: list[int] = []
-    for y in range(y0 + 2, min(319, y0 + 64) + 1):
-        if not _sky_clear(bn := _bname(ex, [x, y, z])):
-            if bn in _UNBREAKABLE or y > y0 + 5: return False, digs
-            digs.append(y)
-    return True, digs
 def _melee_hunt(ex: Executor, state: State, mob: str, stop_item: str, stop_cnt: int, *, rounds: int,
                 min_hp: float = 0.0, step_in: list[float] | None = None, loot_drop: bool = False) -> Generator[dict, None, None]:
     shield_up = False
@@ -152,7 +142,6 @@ def _melee_hunt(ex: Executor, state: State, mob: str, stop_item: str, stop_cnt: 
         if shield_up:
             try: _clear_posture(ex, state, shield=False)
             finally: state.st["blocking"] = False
-
 @register
 class CraftNetheriteArmorSet(Skill):
     name, goal, verified = "craft_netherite_armor_set", "t4:netherite_armor", "live"
@@ -233,7 +222,6 @@ class CraftNetheriteArmorSet(Skill):
             ok = getattr(self, "_prepped", False) or (state.count(_TEMPLATE) >= len(missing) and state.count("netherite_ingot") >= len(missing) and all(state.count(f"diamond_{s}") >= 1 for s in missing))
             return "" if ok else "尚未备齐下界合金护甲模板/钻甲/下界合金锭前置套装"
         return "" if not missing else f"背包尚缺下界合金护甲：{', '.join(f'netherite_{s}' for s in missing)}"
-
 @register
 class SummonAndTrapWither(Skill):
     name, goal, verified = "summon_and_trap_wither", "t4:summon_wither", "live"
@@ -273,7 +261,7 @@ class SummonAndTrapWither(Skill):
                 raise EnvBlocked("附近未发现凋灵骷髅", missing_predicate="wither_skeleton", searched_volume="下界要塞半径 32 格", wake_on="chunk_moved")
             fx, fy, fz = block_cell(feet_pos(st)); t0 = min(skels, key=lambda e: eye_to_point_dist(st, e["pos"]))
             dx = 1 if t0["pos"][0] > fx + 0.6 else (-1 if t0["pos"][0] < fx + 0.4 else 0); dz = 1 if t0["pos"][2] > fz + 0.6 else (-1 if t0["pos"][2] < fz + 0.4 else 0)
-            if (lintel := (fx + dx, fy + 2, fz + dz))[::2] != (fx, fz) and _is_air(ex, lintel) and (sup := _pick(state, _SUPPORT_BLOCKS)) and can_reach_block(ex, st, lintel, reach=DIG_EYE_REACH):
+            if (lintel := (fx + dx, fy + 2, fz + dz))[::2] != (fx, fz) and SkillTerrain(ex, (lintel,)).is_air(lintel) and (sup := _pick(state, _SUPPORT_BLOCKS)) and can_reach_block(ex, st, lintel, reach=DIG_EYE_REACH):
                 yield from _place_cell(ex, state, sup, lintel)
             if not _pick(state, _MELEE): raise Replan("刷取头颅缺少近战武器")
             yield from _melee_hunt(ex, state, "wither_skeleton", "wither_skeleton_skull", 3, rounds=6, min_hp=8.0, loot_drop=True)
@@ -288,20 +276,35 @@ class SummonAndTrapWither(Skill):
         else:
             if state.count("wither_skeleton_skull") < 3 or (state.count("soul_sand") + state.count("soul_soil")) < 4 or state.count("obsidian") < 1:
                 raise Replan("召唤凋灵材料不足：须备齐 3 颗凋灵头颅、4 块灵魂沙/灵魂土与至少 1 块黑曜石")
-            bedrocks = _ready(scan_blocks(ex, state, "bedrock", radius=16, limit=64, skill_name=self.name))["blocks"]
-            fx, _, fz = block_cell(feet_pos(st))
+            bedrocks = _ready(scan_blocks(ex, state, "bedrock", radius=16, limit=64, skill_name=self.name))["blocks"]; fx, _, fz = block_cell(feet_pos(st))
             centers = {(block_cell(b["pos"])[0], block_cell(b["pos"])[2]) for b in bedrocks if block_cell(b["pos"])[1] == 127} | {(fx, fz)}
-            if not (valid := [(cx, cz) for cx, cz in centers if all(_bname(ex, [cx + dx, 127, cz + dz]) == "bedrock" for dx, dz in _GRID_3X3)]):
+            roof = SkillTerrain(ex, ((cx + dx, 127, cz + dz) for cx, cz in centers for dx, dz in _GRID_3X3))
+            if not (valid := [(cx, cz) for cx, cz in centers if all(roof.name((cx + dx, 127, cz + dz)) == "bedrock" for dx, dz in _GRID_3X3)]):
                 raise EnvBlocked("附近未找到 Y=127 的 3×3 平整基岩顶层", missing_predicate="bedrock_ceiling_3x3_y127", searched_volume="半径 16 格 Y=127", wake_on="chunk_moved")
+            if roof.used_section: card_hit("C-489", "凋灵基岩顶按确切材质批量核验")
             cx, cz = min(valid, key=lambda c: math.hypot(c[0] - fx, c[1] - fz))
-            for dx, dz in _GRID_3X3:
-                if (bn := _bname(ex, c126 := (cx + dx, 126, cz + dz))) and bn not in AIR:
-                    if bn in _UNBREAKABLE: raise Replan(f"Y=126 位置 {list(c126)} 存在不可破坏方块 {bn}")
+            clearance = [(cx + dx, 126, cz + dz) for dx, dz in _GRID_3X3]
+            terrain = None
+            for idx, c126 in enumerate(clearance):
+                if terrain is None:
+                    terrain = SkillTerrain(ex, clearance[idx:])
+                if (bn := obstruction_name(terrain, c126)) and bn not in AIR:
+                    if bn == "occluded" or bn in _UNBREAKABLE: raise Replan(f"Y=126 位置 {list(c126)} 存在不可破坏方块 {bn}")
+                    if terrain.used_section:
+                        card_hit("C-489", "凋灵基岩顶下方开凿候选批查")
                     yield from _reach_dig(ex, state, c126)
+                    terrain = None
             yield from _ensure_block(ex, state, (cx, 124, cz), "obsidian")
-            for dx, dz in _SUP_OFFSETS:
-                if _is_air(ex, sc := (cx + dx, 124, cz + dz)) and (sup := _pick(state, _SUPPORT_BLOCKS)):
+            supports = [(cx + dx, 124, cz + dz) for dx, dz in _SUP_OFFSETS]
+            terrain = None
+            for idx, sc in enumerate(supports):
+                if terrain is None:
+                    terrain = SkillTerrain(ex, supports[idx:])
+                if terrain.is_air(sc) and (sup := _pick(state, _SUPPORT_BLOCKS)):
+                    if terrain.used_section:
+                        card_hit("C-489", "凋灵基岩顶脚手架净空批查")
                     yield from _approach_block(ex, state, sc, reach=DIG_EYE_REACH); yield from _place_cell(ex, state, sup, sc)
+                    terrain = None
             for sp in ((cx, 125, cz), (cx, 125, cz - 1), (cx - 1, 125, cz - 1), (cx + 1, 125, cz - 1)):
                 yield from _ensure_block(ex, state, sp, "soul_sand" if state.count("soul_sand") >= 1 else "soul_soil", allow=("soul_sand", "soul_soil"))
             for idx, skp in enumerate(((cx - 1, 125, cz - 2), (cx, 125, cz - 2), (cx + 1, 125, cz - 2))):
@@ -331,7 +334,6 @@ class SummonAndTrapWither(Skill):
         if mode == "prep_skulls": return "" if state.count("wither_skeleton_skull") >= 3 else "凋灵骷髅头颅不足 3 颗"
         if mode == "summon_only": return "" if getattr(self, "_summoned", False) else "尚未确认在私域下界基岩顶召唤凋灵"
         return "" if state.count("nether_star") >= 1 else "背包尚未获得下界之星"
-
 @register
 class ActivateBeacon(Skill):
     name, goal, verified = "activate_beacon", "t4:create_beacon", "live"
@@ -354,25 +356,22 @@ class ActivateBeacon(Skill):
             tpos, tnew = yield from _ensure_table(ex, state, self.name, st)
             if not (yield from _craft_inc(ex, state, "beacon", 1)): raise Replan("合成信标后背包未确认获得 beacon")
             yield from reclaim_field_station(ex, state, "crafting_table", tpos, newly_placed=tnew)
-        fx, fy, fz = block_cell(feet_pos(st)); site, digs = None, []
-        for dx, dz in _BEACON_OFFSETS:
-            cand = (fx + dx, fy, fz + dz)
-            if not is_safe_solid_floor(observe_block(ex, [cand[0], cand[1] - 1, cand[2]])): continue
-            ok, col_digs = _check_sky_col(ex, cand[0], cand[1], cand[2])
-            if not ok: continue
-            site, digs = cand, col_digs
-            if not col_digs: break
-        if site is None: raise Replan("附近缺少无基岩或高空不透明顶块遮挡的露天平整位置，无法激活信标")
+        if (site_plan := find_beacon_site(ex, st, unbreakable=_UNBREAKABLE)) is None:
+            raise Replan("附近缺少无基岩或高空不透明顶块遮挡的露天平整位置，无法激活信标")
+        site, digs = site_plan
         bx, by, bz = site
         for y in digs: yield from _reach_dig(ex, state, (bx, y, bz))
-        for dx, dz in _GRID_3X3:
-            if _bname(ex, cell := (bx + dx, by, bz + dz)) in VALID_PYRAMID_BLOCKS: continue
+        base = [(bx + dx, by, bz + dz) for dx, dz in _GRID_3X3]
+        terrain = SkillTerrain(ex, base)
+        for idx, cell in enumerate(base):
+            if terrain.name(cell) in VALID_PYRAMID_BLOCKS: continue
             if not (blk := _pick(state, VALID_PYRAMID_BLOCKS)): raise Replan("有效矿物底座方块耗尽（已排除铜块），无法完成 3x3 金字塔")
-            yield from _ensure_block(ex, state, cell, blk, allow=VALID_PYRAMID_BLOCKS); refresh_inventory(ex, state)
+            yield from _ensure_block(ex, state, cell, blk, allow=VALID_PYRAMID_BLOCKS, terrain=terrain); refresh_inventory(ex, state)
+            terrain = SkillTerrain(ex, base[idx + 1:])
         bcell = (bx, by + 1, bz); yield from _ensure_block(ex, state, bcell, "beacon")
         # 零信标 GUI：严禁对信标调用 window_view/window_act，仅保持 10 格内确认放置与露天
         if eye_to_block_dist(state.refresh_status(ex.client, max_age_s=0), bcell) > 10.0: yield from _approach_block(ex, state, bcell, reach=STATION_EYE_REACH)
-        if _bname(ex, bcell) != "beacon": raise Replan("放置后未在金字塔顶部确认信标方块")
+        if SkillTerrain(ex, (bcell,)).name(bcell) != "beacon": raise Replan("放置后未在金字塔顶部确认信标方块")
         self._activated = True
     def verify_done(self, state: State, before_counts: dict | None = None) -> str:
         return "" if getattr(self, "_activated", False) else "信标尚未完成露天3x3金字塔激活"

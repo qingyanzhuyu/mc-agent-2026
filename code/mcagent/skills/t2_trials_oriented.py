@@ -7,10 +7,10 @@ from collections.abc import Generator, Mapping, Sequence
 from ..cardhit import card_hit
 from ..runtime import RECENT_MOVE_STALL_S, EnvBlocked, Executor, Replan, State
 from .base import Param, Skill, rec
-from .encounter import _retreat_clear, combat_melee
+from .encounter import combat_melee
 from .field import collect_drops, equip_item, place_block, scan_blocks, scan_entities
 from .interaction import _clear_posture, use_item_on
-from .items import AIR, bare, is_clear_space, is_safe_solid_floor
+from .items import AIR, SkillTerrain, bare, standing_cells
 from .landmark_nav import goto_known_landmark_or_biome
 from .observations import observe_block, refresh_inventory
 from .reach_check import move_or_fallback
@@ -24,6 +24,7 @@ from .sightline import (
     eye_to_block_dist,
     eye_to_point_dist,
 )
+from .t2_overworld import _find_level_retreat
 from .voxel_cache import voxel_cache_for
 from .world_memo import memo_for
 
@@ -41,8 +42,6 @@ _OX_STAGE = {"copper_bulb": 0, "exposed_copper_bulb": 1, "weathered_copper_bulb"
 
 def _dim(state: State) -> str: return str((state.st or {}).get("dimension") or "overworld")
 def _pt(c: tuple[int, int, int]) -> tuple[float, float, float]: return (c[0] + 0.5, float(c[1]), c[2] + 0.5)
-def _is_air(ex: Executor, pos: Sequence[int]) -> bool: return bare(observe_block(ex, list(pos)).get("name")) in AIR
-def _has_floor(ex: Executor, c: tuple[int, int, int]) -> bool: return is_safe_solid_floor(observe_block(ex, [c[0], c[1] - 1, c[2]]))
 def _is_lit(blk: dict) -> bool: return (blk.get("properties") or {}).get("lit") in (True, "true")
 def _inv_entries(state: State) -> list[dict]:
     inv = state.inventory or {}
@@ -107,10 +106,13 @@ def _pick_switch_craft(state: State) -> str | None:
 
 def _find_place_cell(ex: Executor, st: dict, radius: int = 3) -> tuple[int, int, int] | None:
     ox, oy, oz = block_cell(st["pos"])
-    cands = [(ox + dx, oy + dy, oz + dz) for dy in (0, -1, 1) for dx in range(-radius, radius + 1) for dz in range(-radius, radius + 1)
-             if not _overlaps_player((ox + dx, oy + dy, oz + dz), st["pos"])
-             and _is_air(ex, (ox + dx, oy + dy, oz + dz)) and _has_floor(ex, (ox + dx, oy + dy, oz + dz))
-             and can_reach_block(ex, st, (ox + dx, oy + dy, oz + dz), reach=DIG_EYE_REACH)]
+    cells = [(ox + dx, oy + dy, oz + dz) for dy in (0, -1, 1) for dx in range(-radius, radius + 1)
+             for dz in range(-radius, radius + 1) if not _overlaps_player((ox + dx, oy + dy, oz + dz), st["pos"])]
+    terrain = SkillTerrain(ex, ((x, y + dy, z) for x, y, z in cells for dy in (0, -1)))
+    cands = [c for c in cells if terrain.is_air(c) and terrain.is_floor((c[0], c[1] - 1, c[2]))
+             and can_reach_block(ex, st, c, reach=DIG_EYE_REACH)]
+    if terrain.used_section:
+        card_hit("C-489", "试炼放置点使用分节地形筛选")
     return min(cands, key=lambda c: eye_to_block_dist(st, c)) if cands else None
 
 def _craft_item(ex: Executor, state: State, item: str, *, need_table: bool = True, err_msg: str | None = None) -> Generator[dict, None, None]:
@@ -142,10 +144,6 @@ def _dig_block_cell(ex: Executor, state: State, cell: tuple[int, int, int], *, t
     yield rec("dig", receipt, pos=list(cell))
     refresh_inventory(ex, state)
 
-def _is_standable(ex: Executor, cell: tuple[int, int, int]) -> bool:
-    x, y, z = cell
-    return _has_floor(ex, cell) and is_clear_space(observe_block(ex, [x, y, z])) and is_clear_space(observe_block(ex, [x, y + 1, z]))
-
 def _overlaps_player(cell: tuple[int, int, int], player_pos: Sequence[float]) -> bool:
     px, py, pz = block_cell(player_pos)
     return cell[0] == px and cell[2] == pz and abs(cell[1] - py) <= 1
@@ -156,13 +154,22 @@ def _pick_switch(state: State) -> str | None:
     return next((n for r in (state.inventory or {}).get("items") or ()
                  if isinstance(r, dict) and (n := bare(r.get("name"))).endswith("_button") and state.count(n) >= 1), None)
 
-def _standable_near_block(ex: Executor, target: tuple[int, int, int], origin: Sequence[float], *, reach: float = STATION_EYE_REACH, clear=None) -> tuple[int, int, int] | None:
+def _standable_near_block(ex: Executor, target: tuple[int, int, int], origin: Sequence[float], *, reach: float = STATION_EYE_REACH, clear=None, terrain: SkillTerrain | None = None, fallback_reach: float | None = None) -> tuple[int, int, int] | None:
     tx, ty, tz = target
-    cands = [(tx + dx, ty + dy, tz + dz) for dy in (0, -1, 1, -2, 2) for dx in range(-3, 4) for dz in range(-3, 4)
-             if not (dx == 0 and dz == 0 and abs(dy) <= 1)
-             and (clear is None or clear((tx + dx, ty + dy, tz + dz)))
-             and _is_standable(ex, (tx + dx, ty + dy, tz + dz))
-             and can_reach_block(ex, _pt((tx + dx, ty + dy, tz + dz)), target, reach=reach)]
+    cells = [(tx + dx, ty + dy, tz + dz) for dy in (0, -1, 1, -2, 2) for dx in range(-3, 4)
+             for dz in range(-3, 4) if not (dx == 0 and dz == 0 and abs(dy) <= 1)]
+    if terrain is None:
+        terrain = SkillTerrain(ex, standing_cells(cells))
+
+    def candidates(max_reach):
+        return [c for c in cells if (clear is None or clear(c))
+                and terrain.is_standable(c) and can_reach_block(ex, _pt(c), target, reach=max_reach)]
+
+    cands = candidates(reach)
+    if not cands and fallback_reach is not None:
+        cands = candidates(fallback_reach)
+    if cands and terrain.used_section:
+        card_hit("C-489", "试炼目标接近站位使用分节地形筛选")
     return min(cands, key=lambda c: math.dist(_pt(c), origin)) if cands else None
 
 def _approach_block(ex: Executor, state: State, target: tuple[int, int, int], *, reach: float = STATION_EYE_REACH) -> Generator[dict, None, dict]:
@@ -188,9 +195,10 @@ def _approach_block(ex: Executor, state: State, target: tuple[int, int, int], *,
                 return False
             return True
 
-        dest_cell = _standable_near_block(ex, target, st["pos"], reach=reach, clear=available)
-        if dest_cell is None and reach < DIG_EYE_REACH:
-            dest_cell = _standable_near_block(ex, target, st["pos"], reach=DIG_EYE_REACH, clear=available)
+        dest_cell = _standable_near_block(
+            ex, target, st["pos"], reach=reach, clear=available,
+            fallback_reach=DIG_EYE_REACH if reach < DIG_EYE_REACH else None,
+        )
         if dest_cell is None:
             break
         attempted.add(dest_cell)
@@ -209,26 +217,31 @@ def _approach_block(ex: Executor, state: State, target: tuple[int, int, int], *,
                      searched_volume="目标附近 3 格", wake_on="cooldown", retry_after_s=RECENT_MOVE_STALL_S)
 
 def _find_retreat(ex: Executor, st: dict, away_from: Sequence[float]) -> list[float] | None:
-    ox, oy, oz = block_cell(st["pos"])
-    cands = sorted(([ox + dx + 0.5, float(oy), oz + dz + 0.5] for dx, dz in _CARDINALS), key=lambda p: math.dist(p, away_from), reverse=True)
-    return next((c for c in cands if _retreat_clear(ex, st["pos"], c)), None)
+    dest = _find_level_retreat(ex, st["pos"], away_from)
+    return list(dest) if dest is not None else None
 
 def _oriented_candidates(ex: Executor, cell: tuple[int, int, int], origin: Sequence[float], *, want_axis: str | None, max_sides: int) -> list[tuple[int, int, int]]:
     bx, by, bz = cell
     dy_order = (1, 0, -1, -2, 2) if want_axis == "y" else (0, -1, 1, -2, 2)
+    sides = [[(bx + dx * r, by + dy, bz + dz * r) for r in (1, 2) for dy in dy_order]
+             for dx, dz in _CARDINALS]
+    vertical = [(bx + dx, by + dy, bz + dz) for dx, dz in ((0, 0), *_CARDINALS) for dy in (2, 1, -1, -2)
+                if not (dx == 0 and dz == 0 and abs(dy) <= 1)] if want_axis == "y" else []
+    terrain = SkillTerrain(ex, standing_cells(c for group in (*sides, vertical) for c in group))
     cur_cell, cands, seen = block_cell(origin), [], set()
-    for dx, dz in _CARDINALS:
-        for r in (1, 2):
-            hit = next(((bx + dx * r, by + dy, bz + dz * r) for dy in dy_order
-                        if (bx + dx * r, by + dy, bz + dz * r) not in seen and _is_standable(ex, (bx + dx * r, by + dy, bz + dz * r))
-                        and can_reach_block(ex, _pt((bx + dx * r, by + dy, bz + dz * r)), cell, reach=DIG_EYE_REACH)), None)
-            if hit is not None: seen.add(hit); cands.append(hit); break
-    if want_axis == "y" and len(cands) < max_sides:
-        for dx, dz in ((0, 0), *_CARDINALS):
-            for dy in (2, 1, -1, -2):
-                cand = (bx + dx, by + dy, bz + dz)
-                if cand not in seen and not (dx == 0 and dz == 0 and abs(dy) <= 1) and _is_standable(ex, cand) and can_reach_block(ex, _pt(cand), cell, reach=DIG_EYE_REACH):
-                    seen.add(cand); cands.append(cand)
+    for side in sides:
+        hit = next((c for c in side if c not in seen and terrain.is_standable(c)
+                    and can_reach_block(ex, _pt(c), cell, reach=DIG_EYE_REACH)), None)
+        if hit is not None:
+            seen.add(hit)
+            cands.append(hit)
+    if len(cands) < max_sides:
+        for cand in vertical:
+            if cand not in seen and terrain.is_standable(cand) and can_reach_block(ex, _pt(cand), cell, reach=DIG_EYE_REACH):
+                seen.add(cand)
+                cands.append(cand)
+    if cands and terrain.used_section:
+        card_hit("C-489", "定向放置使用分节地形筛选多侧站位")
     cands.sort(key=lambda c: (0 if c == cur_cell else 1, math.dist(_pt(c), origin)))
     return cands[:max_sides]
 
@@ -244,7 +257,7 @@ def place_oriented(ex: Executor, state: State, pos: Sequence[float], item: str, 
     cell, item = block_cell(pos), bare(item)
     refresh_inventory(ex, state)
     if state.count(item) < 1: raise Replan(f"背包缺少要放置的 {item}")
-    if not _is_air(ex, cell): raise Replan(f"放置格 {list(cell)} 非空，无法定向放置 {item}")
+    if not SkillTerrain(ex, (cell,)).is_air(cell): raise Replan(f"放置格 {list(cell)} 非空，无法定向放置 {item}")
     st = state.refresh_status(ex.client, max_age_s=0)
     cands = _oriented_candidates(ex, cell, st["pos"], want_axis=want_axis, max_sides=max(1, int(max_sides)))
     if not cands:
@@ -277,10 +290,16 @@ def power_block_once(ex: Executor, state: State, target_pos: Sequence[float]) ->
     refresh_inventory(ex, state)
     if (sw := _pick_switch(state)) is None: raise Replan("背包缺少拉杆或按钮")
     tcell, st = block_cell(target_pos), state.refresh_status(ex.client, max_age_s=0)
-    pick_adj = lambda cur, reach: next(((tcell[0] + dx, tcell[1] + dy, tcell[2] + dz) for dx, dy, dz in _OFFSETS_6
-                                        if _is_air(ex, (tcell[0] + dx, tcell[1] + dy, tcell[2] + dz))
-                                        and not _overlaps_player((tcell[0] + dx, tcell[1] + dy, tcell[2] + dz), cur["pos"])
-                                        and can_reach_block(ex, cur, (tcell[0] + dx, tcell[1] + dy, tcell[2] + dz), reach=reach)), None)
+    cells = [(tcell[0] + dx, tcell[1] + dy, tcell[2] + dz) for dx, dy, dz in _OFFSETS_6]
+
+    def pick_adj(cur, reach):
+        terrain = SkillTerrain(ex, cells)
+        adj = next((c for c in cells if terrain.is_air(c) and not _overlaps_player(c, cur["pos"])
+                    and can_reach_block(ex, cur, c, reach=reach)), None)
+        if terrain.used_section:
+            card_hit("C-489", "红石开关使用分节地形筛选相邻空格")
+        return adj
+
     if (adj := pick_adj(st, STATION_EYE_REACH)) is None:
         st = yield from _approach_block(ex, state, tcell, reach=STATION_EYE_REACH)
         adj = pick_adj(st, DIG_EYE_REACH)
@@ -430,12 +449,20 @@ class WindChargeBounce(_TrialSkill):
         if state.count("wind_charge") < 1:
             yield from self._ensure_wind_charge(ex, state)
             st = state.refresh_status(ex.client, max_age_s=0)
-        cx, cy, cz = block_cell(st["pos"])
-        if not all(_is_air(ex, (cx, cy + dy, cz)) for dy in range(1, target_dy + 3)):
+
+        def clear_above(pos):
+            cx, cy, cz = block_cell(pos)
+            cells = [(cx, cy + dy, cz) for dy in range(1, target_dy + 3)]
+            terrain = SkillTerrain(ex, cells)
+            clear = all(terrain.is_air(c) for c in cells)
+            if terrain.used_section:
+                card_hit("C-489", "风弹弹跳使用分节地形复核头顶净空")
+            return clear
+
+        if not clear_above(st["pos"]):
             if (yield from goto_known_landmark_or_biome(ex, state, "trial_chambers")):
                 st = state.refresh_status(ex.client, max_age_s=0)
-                cx, cy, cz = block_cell(st["pos"])
-            if not all(_is_air(ex, (cx, cy + dy, cz)) for dy in range(1, target_dy + 3)):
+            if not clear_above(st["pos"]):
                 raise Replan(f"头顶净空不足 {target_dy + 2} 格，无法安全风弹弹跳")
         x, start_y, z = float(st["pos"][0]), float(st["pos"][1]), float(st["pos"][2])
         aim = [x, start_y - 0.5, z]
@@ -496,14 +523,23 @@ class ReadChiseledBookshelf(_TrialSkill):
     def _find_pair(self, ex: Executor, st: dict, radius: int) -> tuple[tuple[int, int, int], str | None] | None:
         ox, oy, oz = block_cell(st["pos"])
         lim, fallback = min(radius, 4), None
-        for dy in (0, -1, 1):
-            for dx in range(-lim, lim + 1):
-                for dz in range(-lim, lim + 1):
-                    c = (ox + dx, oy + dy, oz + dz)
-                    if _overlaps_player(c, st["pos"]) or not _is_air(ex, c) or not _has_floor(ex, c) or not can_reach_block(ex, st, c, reach=DIG_EYE_REACH): continue
-                    dirs = [(nx, nz) for nx, nz in _CARDINALS if _is_air(ex, (c[0] + nx, c[1], c[2] + nz)) and _has_floor(ex, (c[0] + nx, c[1], c[2] + nz))]
-                    if len(dirs) == 4: return c, None
-                    if dirs and fallback is None: fallback = (c, _DELTA_FACING[(dirs[0][0], 0, dirs[0][1])])
+        cells = [(ox + dx, oy + dy, oz + dz) for dy in (0, -1, 1) for dx in range(-lim, lim + 1)
+                 for dz in range(-lim, lim + 1) if not _overlaps_player((ox + dx, oy + dy, oz + dz), st["pos"])]
+        terrain = SkillTerrain(ex, ((x + dx, y + dy, z + dz) for x, y, z in cells
+                                    for dx, dz in ((0, 0), *_CARDINALS) for dy in (0, -1)))
+        for x, y, z in cells:
+            c = (x, y, z)
+            if not terrain.is_air(c) or not terrain.is_floor((x, y - 1, z)) or not can_reach_block(ex, st, c, reach=DIG_EYE_REACH):
+                continue
+            dirs = [(dx, dz) for dx, dz in _CARDINALS
+                    if terrain.is_air((x + dx, y, z + dz)) and terrain.is_floor((x + dx, y - 1, z + dz))]
+            if len(dirs) == 4:
+                fallback = (c, None)
+                break
+            if dirs and fallback is None:
+                fallback = (c, _DELTA_FACING[(dirs[0][0], 0, dirs[0][1])])
+        if terrain.used_section:
+            card_hit("C-489", "比较器与书架使用分节地形筛选相邻空位")
         return fallback
     def _run(self, ex: Executor, state: State):
         st = self._begin(ex, state)
@@ -580,12 +616,21 @@ class TransplantCreakingHeart(_TrialSkill):
     def _find_column(self, ex: Executor, st: dict, radius: int) -> tuple[int, int, int] | None:
         ox, oy, oz = block_cell(st["pos"])
         lim = min(radius, 4)
+        # Includes all candidate columns and the floor/body/head of each nearby stance.
+        extent = lim + 3
+        terrain = SkillTerrain(ex, ((ox + dx, oy + dy, oz + dz) for dy in range(-4, 5)
+                                    for dx in range(-extent, extent + 1) for dz in range(-extent, extent + 1)))
         for dy in (0, -1, 1):
             for dx in range(-lim, lim + 1):
                 for dz in range(-lim, lim + 1):
-                    base = (ox + dx, oy + dy, oz + dz)
-                    if _overlaps_player(base, st["pos"]) or not _has_floor(ex, base): continue
-                    if all(_is_air(ex, (base[0], base[1] + h, base[2])) for h in (0, 1, 2)) and _standable_near_block(ex, base, st["pos"], reach=DIG_EYE_REACH) is not None:
+                    x, y, z = base = (ox + dx, oy + dy, oz + dz)
+                    if _overlaps_player(base, st["pos"]) or not terrain.is_floor((x, y - 1, z)):
+                        continue
+                    if all(terrain.is_air((x, y + h, z)) for h in (0, 1, 2)) and _standable_near_block(
+                        ex, base, st["pos"], reach=DIG_EYE_REACH, terrain=terrain,
+                    ) is not None:
+                        if terrain.used_section:
+                            card_hit("C-489", "嘎枝之心使用分节地形筛选三格净空柱")
                         return base
         return None
     def _run(self, ex: Executor, state: State):

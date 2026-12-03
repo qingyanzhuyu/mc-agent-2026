@@ -16,11 +16,12 @@ import math
 from collections.abc import Collection, Generator, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Optional
 
+from ..cardhit import card_hit
 from ..client import ApiError
 from ..runtime import Replan
 from .base import failure, rec
 from .furnace_lease import lease_book_for
-from .items import bare, best_axe, best_pickaxe
+from .items import SkillTerrain, bare, best_axe, best_pickaxe
 from .sightline import DIG_EYE_REACH, block_cell, can_reach_block, eye_to_block_dist
 from .voxel_cache import voxel_cache_for
 from .world_memo import BED_BLOCKS, CATEGORY_BLOCKS, memo_for
@@ -126,6 +127,10 @@ def verify_or_prune_station(
         cell = block_cell(pos)
     except Exception:
         return False
+    return _verify_station_cell(SkillTerrain(ex, (cell,), direct=True), state, kind, cell, dim, expected_names)
+
+
+def _verify_station_cell(terrain, state, kind, cell, dim, expected_names) -> bool:
     k = bare(kind).strip().lower()
     allowed = {bare(n).strip().lower() for n in expected_names} if expected_names else {k}
     if k == "furnace" and not expected_names:
@@ -138,12 +143,11 @@ def verify_or_prune_station(
         allowed |= {"trapped_chest", "barrel"}
 
     try:
-        blk = ex.client.get_block(list(cell))
+        bname = terrain.name(cell).strip().lower()
     except ApiError as exc:
         if exc.code in ("not_loaded", "not_ready"):
             return False
         raise
-    bname = bare(blk.get("name")).strip().lower() if isinstance(blk, Mapping) else ""
     if bname and (bname in allowed or (k == "bed" and bname.endswith("_bed"))):
         return True
     # 方块已不在原位（被拆/被苦力怕炸毁/过期脏数据）-> 立即销账清理
@@ -185,8 +189,13 @@ def find_known_station(
             continue
         ranked.append((dist, cell))
     ranked.sort(key=lambda item: item[0])
+    if not verify:
+        return ranked[0][1] if ranked else None
+    terrain = SkillTerrain(ex, (cell for _, cell in ranked), direct=True)
     for _, cell in ranked:
-        if not verify or verify_or_prune_station(ex, state, kind, cell, dimension=dim, expected_names=expected_names):
+        if _verify_station_cell(terrain, state, kind, cell, dim, expected_names):
+            if terrain.used_section:
+                card_hit("C-489", "工作站台账按距离批量核验")
             return cell
     return None
 
@@ -298,7 +307,7 @@ def reclaim_field_station(
         if k == "crafting_table":
             if not can_reach_block(ex, st, cell, reach=DIG_EYE_REACH):
                 return False
-            if portable_table and bare(ex.client.get_block(list(cell)).get("name")) != k:
+            if portable_table and SkillTerrain(ex, (cell,), direct=True).name(cell) != k:
                 return False
         elif eye_to_block_dist(st, cell) > DIG_EYE_REACH:
             return False

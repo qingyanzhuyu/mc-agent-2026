@@ -3,17 +3,19 @@ from __future__ import annotations
 
 import math
 from collections.abc import Generator, Iterator, Mapping, Sequence
+from itertools import chain
 from typing import Any
 
+from ..cardhit import card_hit
 from ..client import ApiError
 from ..runtime import EnvBlocked, Executor, Replan, State
 from . import nav
 from .base import Skill, failure, rec
 from .field import scan_blocks, scan_entities
 from .interaction import _clear_posture
-from .items import AIR, NAV_FAIL_CODES, bare, is_safe_solid_floor, total_placeable
+from .items import NAV_FAIL_CODES, SkillTerrain, bare, is_safe_solid_floor, standing_cells, total_placeable
 from .landmark_nav import goto_known_landmark_or_biome
-from .observations import observe_block, refresh_inventory
+from .observations import refresh_inventory
 from .registry import register
 from .sightline import (
     DIG_EYE_REACH, ENTITY_EYE_REACH, STATION_EYE_REACH, block_cell, block_center,
@@ -135,68 +137,86 @@ def _criteria_remaining(state: State, adv_id: str, *, expected_criteria: Sequenc
             if isinstance(val := row.get(k), Sequence) and not isinstance(val, (str, bytes)): done.update(bare(str(c)) for c in val)
         return tuple(c for c in expected if bare(c) not in done)
 
-def _is_air(ex: Executor, cell: tuple[int, int, int]) -> bool: return bare(observe_block(ex, list(cell)).get("name")) in AIR
-def _is_solid(ex: Executor, cell: tuple[int, int, int]) -> bool: return is_safe_solid_floor(observe_block(ex, list(cell)))
-def _standable(ex: Executor, cell: tuple[int, int, int]) -> bool:
+def _standable(terrain: SkillTerrain, cell: tuple[int, int, int]) -> bool:
     x, y, z = cell
-    return _is_solid(ex, (x, y - 1, z)) and _is_air(ex, (x, y, z)) and _is_air(ex, (x, y + 1, z))
+    return terrain.is_floor((x, y - 1, z)) and terrain.is_air(cell) and terrain.is_air((x, y + 1, z))
 
 def _standable_near(ex: Executor, target: tuple[int, int, int], st: dict, *, max_r: int = 2, max_eye: float = 3.0) -> list[float] | None:
     tx, ty, tz = target
-    cands = [[tx + dx + 0.5, float(ty + dy), tz + dz + 0.5]
+    cells = [(tx + dx, ty + dy, tz + dz)
              for dy in (0, -1, 1) for dx in range(-max_r, max_r + 1) for dz in range(-max_r, max_r + 1)
-             if not (dx == 0 and dz == 0 and dy in (0, -1)) and _standable(ex, (tx + dx, ty + dy, tz + dz))
-             and eye_to_block_dist([tx + dx + 0.5, float(ty + dy), tz + dz + 0.5], target) <= max_eye]
+             if not (dx == 0 and dz == 0 and dy in (0, -1))]
+    terrain = SkillTerrain(ex, standing_cells(cells))
+    cands = [p for x, y, z in cells if _standable(terrain, (x, y, z))
+             and eye_to_block_dist((p := [x + 0.5, float(y), z + 0.5]), target) <= max_eye]
+    if cands and terrain.used_section:
+        card_hit("C-489", "末地船与蝌蚪交互站位批查")
     return min(cands, key=lambda p: eye_to_point_dist(st, p), default=None)
 
 def _plan_gap_toward(ex: Executor, st: dict, target: tuple[int, int, int], *, max_len: int = 8) -> list[tuple[int, int, int]]:
-    fx, fy, fz = block_cell(feet_pos(st)); tx, _, tz = target; cx, cz, gaps = fx, fz, []
+    fx, fy, fz = block_cell(feet_pos(st)); tx, _, tz = target; cx, cz = fx, fz
+    path = []
     for _ in range(max_len + 12):
         if (cx, cz) == (tx, tz): break
         dx, dz = tx - cx, tz - cz
         cx, cz = (cx + (1 if dx > 0 else -1), cz) if abs(dx) >= abs(dz) else (cx, cz + (1 if dz > 0 else -1))
-        if not (_is_air(ex, (cx, fy, cz)) and _is_air(ex, (cx, fy + 1, cz))): break
-        if _is_solid(ex, (cx, fy - 1, cz)):
+        path.append((cx, fy, cz))
+    terrain = SkillTerrain(ex, standing_cells(path))
+    gaps = []
+    for x, y, z in path:
+        if not (terrain.is_air((x, y, z)) and terrain.is_air((x, y + 1, z))): break
+        floor = (x, y - 1, z)
+        if terrain.is_floor(floor):
             if gaps: break
-        elif _is_air(ex, (cx, fy - 1, cz)):
-            gaps.append((cx, fy - 1, cz))
+        elif terrain.is_air(floor):
+            gaps.append(floor)
             if len(gaps) >= max_len: break
         else: break
+    if terrain.used_section:
+        card_hit("C-489", "末地船搭桥缺口批查")
     return gaps
 
-def _is_enclosed_1x1_pit(ex: Executor, cell: tuple[int, int, int]) -> bool:
-    """检查目标格四面是否均为实心方块且上方为空气（1×1 防脱逃水坑）。"""
+def _pit_cells(cell: tuple[int, int, int]):
     x, y, z = cell
-    return _is_air(ex, (x, y + 1, z)) and all(
-        _is_solid(ex, (x + dx, y, z + dz)) for dx, dz in ((1, 0), (-1, 0), (0, 1), (0, -1))
-    )
+    return ((x, y + 1, z), (x + 1, y, z), (x - 1, y, z), (x, y, z + 1), (x, y, z - 1))
+
+
+def _is_enclosed_1x1_pit(terrain: SkillTerrain, cell: tuple[int, int, int]) -> bool:
+    """检查目标格四面是否均为实心方块且上方为空气（1×1 防脱逃水坑）。"""
+    head, *walls = _pit_cells(cell)
+    return terrain.is_air(head) and all(terrain.is_floor(wall) for wall in walls)
 
 def _find_tadpole_spot(ex: Executor, state: State, st: dict, skill_name: str) -> tuple[tuple[int, int, int], bool] | None:
     """定位或规划 1×1 蝌蚪释放水坑，返回 `(cell, needs_dig)`。"""
-    waters = _scan_ready(ex, state, "water", 16, limit=8, skill=skill_name)
-    enclosed_waters = [c for b in waters if _is_enclosed_1x1_pit(ex, c := block_cell(b["pos"]))]
-    if enclosed_waters:
-        return (min(enclosed_waters, key=lambda c: eye_to_block_dist(st, c)), False)
+    waters = [block_cell(b["pos"]) for b in _scan_ready(ex, state, "water", 16, limit=8, skill=skill_name)]
     fx, fy, fz = block_cell(feet_pos(st))
+    cells = [(fx + dx, fy - 1, fz + dz) for dx in range(-3, 4) for dz in range(-3, 4) if dx or dz]
+    terrain = SkillTerrain(ex, chain(
+        (at for cell in waters for at in _pit_cells(cell)),
+        (at for x, y, z in cells for at in ((x, y, z), (x, y - 1, z), *_pit_cells((x, y, z)))),
+    ))
+    enclosed_waters = [c for c in waters if _is_enclosed_1x1_pit(terrain, c)]
+    if enclosed_waters:
+        if terrain.used_section:
+            card_hit("C-489", "蝌蚪现成水坑围护批查")
+        return (min(enclosed_waters, key=lambda c: eye_to_block_dist(st, c)), False)
     dig_pits = [
-        (fx + dx, fy - 1, fz + dz)
-        for dx in range(-3, 4) for dz in range(-3, 4)
-        if (dx or dz)
-        and _is_solid(ex, (fx + dx, fy - 1, fz + dz))
-        and _is_solid(ex, (fx + dx, fy - 2, fz + dz))
-        and _is_enclosed_1x1_pit(ex, (fx + dx, fy - 1, fz + dz))
-        and can_reach_block(ex, st, (fx + dx, fy - 1, fz + dz), reach=DIG_EYE_REACH)
+        c for c in cells
+        # An anonymous solid wall can contain water, but isn't a dig target.
+        if (bool(terrain.name(c)) and is_safe_solid_floor(terrain.block(c))
+            if terrain.geometry_name(c) == "occluded" else terrain.is_floor(c))
+        and terrain.is_floor((c[0], c[1] - 1, c[2]))
+        and _is_enclosed_1x1_pit(terrain, c)
+        and can_reach_block(ex, st, c, reach=DIG_EYE_REACH)
     ]
+    if terrain.used_section:
+        card_hit("C-489", "蝌蚪水坑施工与备用落点批查")
     if dig_pits:
         return (min(dig_pits, key=lambda c: eye_to_block_dist(st, c)), True)
     if waters:
-        return (block_cell(min(waters, key=lambda b: eye_to_block_dist(st, b["pos"]))["pos"]), False)
-    cands = [
-        (fx + dx, fy - 1, fz + dz)
-        for dx in range(-3, 4) for dz in range(-3, 4)
-        if (dx or dz) and _is_solid(ex, (fx + dx, fy - 1, fz + dz)) and _is_air(ex, (fx + dx, fy, fz + dz))
-        and can_reach_block(ex, st, (fx + dx, fy - 1, fz + dz), reach=STATION_EYE_REACH)
-    ]
+        return (min(waters, key=lambda c: eye_to_block_dist(st, c)), False)
+    cands = [c for c in cells if terrain.is_floor(c) and terrain.is_air((c[0], c[1] + 1, c[2]))
+             and can_reach_block(ex, st, c, reach=STATION_EYE_REACH)]
     best = min(cands, key=lambda c: eye_to_block_dist(st, c), default=None)
     return (best, False) if best is not None else None
 
@@ -258,12 +278,22 @@ def _is_adv_done(adv_snap: Any, adv_id: str) -> bool:
     return False
 
 def _safe_ship_deck_pt(ex: Executor, state: State, st: dict, ship_blks: list[dict], frame_cells: set[tuple[int, int, int]]) -> list[float] | None:
-    cands = []
+    decks = []
     for blk in ship_blks:
-        bx, by, bz = block_cell(blk["pos"]); deck = (bx, by + 1, bz)
-        if deck not in frame_cells and _standable(ex, deck):
-            cands.append((0 if (_is_air(ex, (bx, by + 3, bz)) and _is_air(ex, (bx, by + 4, bz))) else 1, -by, eye_to_block_dist(st, deck), deck))
+        x, y, z = block_cell(blk["pos"])
+        deck = (x, y + 1, z)
+        if deck not in frame_cells:
+            decks.append(deck)
+    terrain = SkillTerrain(ex, ((x, y + dy, z) for x, y, z in decks for dy in (-1, 0, 1, 2, 3)))
+    cands = []
+    for x, y, z in decks:
+        deck = (x, y, z)
+        if _standable(terrain, deck):
+            headroom = terrain.is_air((x, y + 2, z)) and terrain.is_air((x, y + 3, z))
+            cands.append((0 if headroom else 1, -y, eye_to_block_dist(st, deck), deck))
     if not cands: return None
+    if terrain.used_section:
+        card_hit("C-489", "末地船甲板净空与落点批查")
     best = min(cands)[3]; return [best[0] + 0.5, float(best[1]), best[2] + 0.5]
 
 def _ensure_crafting_table(ex: Executor, state: State, skill_name: str, st: dict) -> Generator[dict, None, tuple[int, int, int]]:
@@ -278,10 +308,14 @@ def _ensure_crafting_table(ex: Executor, state: State, skill_name: str, st: dict
         if state.count("crafting_table") < 1:
             raise EnvBlocked("合成拴绳需要工作台，附近无工作台且缺少 crafting_table 或木板", missing_predicate="crafting_table", searched_volume="半径 16 格", wake_on="chunk_moved")
         fx, fy, fz = block_cell(feet_pos(st))
-        cands = [(fx + dx, fy + dy, fz + dz) for dy in (0, -1, 1) for dx in range(-3, 4) for dz in range(-3, 4)
-                 if (dx or dz or dy) and _standable(ex, (fx + dx, fy + dy, fz + dz)) and can_reach_block(ex, st, (fx + dx, fy + dy, fz + dz), reach=STATION_EYE_REACH)]
+        cells = [(fx + dx, fy + dy, fz + dz) for dy in (0, -1, 1) for dx in range(-3, 4) for dz in range(-3, 4)
+                 if dx or dz or dy]
+        terrain = SkillTerrain(ex, standing_cells(cells))
+        cands = [c for c in cells if _standable(terrain, c) and can_reach_block(ex, st, c, reach=STATION_EYE_REACH)]
         if not cands: raise EnvBlocked("附近缺少可放置工作台的平整地面", missing_predicate="crafting_table", searched_volume="玩家周边 3 格", wake_on="chunk_moved")
         tpos = min(cands, key=lambda c: eye_to_block_dist(st, c))
+        if terrain.used_section:
+            card_hit("C-489", "拴绳工作台安全放置点批查")
         yield rec("place", ex.place("crafting_table", list(tpos)), item="crafting_table", pos=list(tpos)); refresh_inventory(ex, state)
     if eye_to_block_dist(state.refresh_status(ex.client, max_age_s=0), tpos) > STATION_EYE_REACH:
         dest = _standable_near(ex, tpos, st, max_r=2, max_eye=STATION_EYE_REACH) or list(block_center(tpos))

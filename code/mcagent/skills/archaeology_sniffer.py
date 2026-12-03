@@ -4,17 +4,19 @@ from __future__ import annotations
 import math
 from collections.abc import Callable, Generator, Sequence
 
+from ..cardhit import card_hit
 from ..client import ApiError
 from ..runtime import EnvBlocked, Executor, Replan, State
 from .base import Param, Skill, failure, rec
 from .field import _drop_name, place_block, scan_blocks, scan_entities
 from .interaction import _clear_posture, use_item_on
-from .items import AIR, bare, is_clear_space, is_safe_solid_floor
+from .items import AIR, SkillTerrain, bare
 from .landmark_nav import goto_known_landmark_or_biome
-from .observations import completed_advancements, observe_block, refresh_inventory
+from .observations import completed_advancements, refresh_inventory
 from .registry import register
 from .sightline import (DIG_EYE_REACH, ENTITY_EYE_REACH, STATION_EYE_REACH, block_cell,
                         block_center, can_reach_block, eye_to_block_dist, eye_to_point_dist)
+from .site_terrain import find_archaeology_approach_cell, find_sniffer_place_site
 from .voxel_cache import voxel_cache_for
 from .world_memo import memo_for
 
@@ -33,7 +35,7 @@ def _gate(state: State, ok: bool, msg: str) -> str:
     return "" if ok else msg
 def _dim(state: State) -> str: return bare((state.st or {}).get("dimension") or "overworld") or "overworld"
 def _pt(c: tuple[int, int, int]) -> tuple[float, float, float]: return (c[0] + 0.5, float(c[1]), c[2] + 0.5)
-def _obs_name(ex: Executor, pos: Sequence[int]) -> str: return bare(observe_block(ex, list(pos)).get("name"))
+def _obs_name(ex: Executor, pos: Sequence[int]) -> str: return SkillTerrain(ex, (pos,)).name(pos)
 def _env_blocked(msg: str, pred: str, vol: str, *, wake_on: str = "chunk_moved") -> EnvBlocked:
     return EnvBlocked(msg, missing_predicate=pred, searched_volume=vol, wake_on=wake_on)
 def _ready(scan: dict) -> dict:
@@ -62,27 +64,14 @@ def _read_oxygen(st: dict) -> float | None:
         if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val):
             return float(val) / 15.0 if 20.0 < float(val) <= 300.0 else float(val)
     return None
-def _is_standable(ex: Executor, c: tuple[int, int, int], *, allow_water: bool = False) -> bool:
-    x, y, z = c
-    body, head = observe_block(ex, [x, y, z]), observe_block(ex, [x, y + 1, z])
-    if allow_water and bare(body.get("name")) in _BRUSH_PASSABLE and bare(head.get("name")) in _BRUSH_PASSABLE: return True
-    return is_safe_solid_floor(observe_block(ex, [x, y - 1, z])) and is_clear_space(body) and is_clear_space(head)
-
-def _find_approach_cell(ex: Executor, target: tuple[int, int, int], st: dict, *, radius: int = 3,
-                        reach: float = STATION_EYE_REACH, allow_water: bool = False) -> tuple[int, int, int] | None:
-    tx, ty, tz = target
-    passable = _BRUSH_PASSABLE if allow_water else AIR
-    cands = [(tx + dx, ty + dy, tz + dz) for dy in (0, -1, 1, -2, 2) for dx in range(-radius, radius + 1) for dz in range(-radius, radius + 1)
-             if not (dx == 0 and dz == 0 and abs(dy) <= 1) and _is_standable(ex, (tx + dx, ty + dy, tz + dz), allow_water=allow_water)
-             and can_reach_block(ex, _pt((tx + dx, ty + dy, tz + dz)), target, reach=reach, passable=passable)]
-    return min(cands, key=lambda c: eye_to_block_dist(st, c)) if cands else None
-
 def _approach_block(ex: Executor, state: State, target: tuple[int, int, int], *, reach: float = STATION_EYE_REACH,
                     allow_water: bool = False) -> Generator[dict, None, dict]:
     st, passable = state.refresh_status(ex.client, max_age_s=0), (_BRUSH_PASSABLE if allow_water else AIR)
     if can_reach_block(ex, st, target, reach=reach, passable=passable) and not _overlaps(target, st["pos"]): return st
-    cell = _find_approach_cell(ex, target, st, radius=3, reach=reach, allow_water=allow_water) or (
-        _find_approach_cell(ex, target, st, radius=3, reach=DIG_EYE_REACH, allow_water=allow_water) if reach < DIG_EYE_REACH else None)
+    cell = find_archaeology_approach_cell(
+        ex, target, st, reach=reach, water_passable=_BRUSH_PASSABLE if allow_water else None,
+        fallback_reach=DIG_EYE_REACH if reach < DIG_EYE_REACH else None,
+    )
     if cell is None: raise _env_blocked(f"目标方块 {list(target)} 附近无安全可达站位", "standable_approach", "目标附近 3 格")
     dest = list(_pt(cell)); yield rec("move_to", ex.move_to(pos=dest, rng=1), pos=dest)
     st = state.refresh_status(ex.client, max_age_s=0)
@@ -96,23 +85,18 @@ def _approach_entity(ex: Executor, state: State, ent: dict, *, reach: float = EN
     dest = [float(v) for v in ent["pos"]]; yield rec("move_to", ex.move_to(pos=dest, rng=2), pos=dest)
     return state.refresh_status(ex.client, max_age_s=0)
 
-def _find_place_site(ex: Executor, st: dict, *, radius: int = 3, need_two_air: bool = False) -> tuple[int, int, int] | None:
-    ox, oy, oz = block_cell(st["pos"])
-    cands = [(ox + dx, oy + dy, oz + dz) for dy in (0, 1, -1) for dx in range(-radius, radius + 1) for dz in range(-radius, radius + 1)
-             if not _overlaps((ox + dx, oy + dy, oz + dz), st["pos"]) and _obs_name(ex, (ox + dx, oy + dy, oz + dz)) in AIR
-             and (not need_two_air or _obs_name(ex, (ox + dx, oy + dy + 1, oz + dz)) in AIR)
-             and is_safe_solid_floor(observe_block(ex, [ox + dx, oy + dy - 1, oz + dz]))
-             and can_reach_block(ex, st, (ox + dx, oy + dy, oz + dz), reach=DIG_EYE_REACH)]
-    return min(cands, key=lambda c: eye_to_block_dist(st, c)) if cands else None
-
 def _ensure_oxygen(ex: Executor, state: State) -> Generator[dict, None, dict]:
     st = state.refresh_status(ex.client, max_age_s=0)
     if st.get("alive") is False or float(st.get("health", 20)) < 8.0: raise Replan("角色血量过低或已死亡，安全中止考古")
     warn, ox = float(state.config.oxygen_warn), _read_oxygen(st)
     if ox is None or ox > warn: return st
     px, py, pz = block_cell(st["pos"])
-    surface = next(((px, py + dy, pz) for dy in range(1, 24)
-                    if _obs_name(ex, (px, py + dy, pz)) in AIR and _obs_name(ex, (px, py + dy + 1, pz)) in AIR), None)
+    column = [(px, py + dy, pz) for dy in range(1, 25)]
+    terrain = SkillTerrain(ex, column)
+    surface = next((ft for ft, hd in zip(column, column[1:])
+                    if terrain.is_air(ft) and terrain.is_air(hd)), None)
+    if surface is not None and terrain.used_section:
+        card_hit("C-489", "考古一次扫描上方换气视图")
     if surface is None: raise Replan(f"水下氧气不足（oxygen={ox:.1f}）且上方无换气口，安全退出考古")
     dest = list(_pt(surface)); yield rec("move_to", ex.move_to(pos=dest, rng=1), pos=dest, reason="surface_for_oxygen")
     st = state.refresh_status(ex.client, max_age_s=0)
@@ -129,7 +113,8 @@ def _collect_drops(ex: Executor, state: State, pred: Callable[[str], bool], *,
         yield rec("move_to", ex.move_to(pos=dest, rng=1), pos=dest, reason="pickup_drop")
         refresh_inventory(ex, state); return
     if fallback_cell is not None and eye_to_block_dist(st, fallback_cell) > 2.2:
-        near = _find_approach_cell(ex, fallback_cell, st, radius=2, reach=2.5, allow_water=allow_water)
+        near = find_archaeology_approach_cell(ex, fallback_cell, st, radius=2, reach=2.5,
+                                             water_passable=_BRUSH_PASSABLE if allow_water else None)
         dest = list(_pt(near)) if near is not None else list(block_center(fallback_cell))
         yield rec("move_to", ex.move_to(pos=dest, rng=1), pos=dest, reason="pickup_near_cell")
         refresh_inventory(ex, state)
@@ -181,8 +166,10 @@ def brush_for_loot(ex: Executor, state: State, skill_name: str, *, target: str, 
     for blk in blks[:_MAX_BRUSH_BLOCKS]:
         cell = block_cell(blk["pos"])
         st = yield from _ensure_oxygen(ex, state)
-        if _obs_name(ex, cell) not in _SUSPICIOUS: continue
-        in_water = bool(st.get("in_water") or st.get("submerged") or _obs_name(ex, (cell[0], cell[1] + 1, cell[2])) in _WATER_BLOCKS)
+        above = (cell[0], cell[1] + 1, cell[2])
+        terrain = SkillTerrain(ex, (cell, above))
+        if terrain.name(cell) not in _SUSPICIOUS: continue
+        in_water = bool(st.get("in_water") or st.get("submerged") or terrain.name(above) in _WATER_BLOCKS)
         try: st = yield from _approach_block(ex, state, cell, reach=DIG_EYE_REACH, allow_water=in_water)
         except EnvBlocked as exc: last_blocked = exc; continue
         approached_any = True
@@ -273,14 +260,18 @@ class HatchAndRaiseSniffer(_ArchSnifferSkill):
     def _place_egg_to_hatch(self, ex: Executor, state: State, radius: int) -> Generator[dict, None, None]:
         st = state.refresh_status(ex.client, max_age_s=0)
         moss = _ready(scan_blocks(ex, state, "moss_block", radius=min(radius, 16), limit=8, skill_name=self.name))["blocks"]
-        egg_cell = next(((c[0], c[1] + 1, c[2]) for blk in sorted(moss, key=lambda b: eye_to_block_dist(st, b["pos"]))
-                         if _obs_name(ex, ((c := block_cell(blk["pos"]))[0], c[1] + 1, c[2])) in AIR), None)
+        bases = [block_cell(b["pos"]) for b in sorted(moss, key=lambda b: eye_to_block_dist(st, b["pos"]))]
+        egg_cells = [(x, y + 1, z) for x, y, z in bases]
+        terrain = SkillTerrain(ex, egg_cells)
+        egg_cell = next((c for c in egg_cells if terrain.is_air(c)), None)
+        if egg_cell is not None and terrain.used_section:
+            card_hit("C-489", "嗅探兽从区块段筛选苔藓上方净空")
         on_moss = egg_cell is not None
-        if egg_cell is None and state.count("moss_block") >= 1 and (base := _find_place_site(ex, st, need_two_air=True)) is not None:
+        if egg_cell is None and state.count("moss_block") >= 1 and (base := find_sniffer_place_site(ex, st, need_two_air=True)) is not None:
             yield from _approach_block(ex, state, base, reach=DIG_EYE_REACH)
             yield from place_block(ex, state, "moss_block", base)
             egg_cell, on_moss = (base[0], base[1] + 1, base[2]), True
-        if (egg_cell := egg_cell or _find_place_site(ex, st)) is None: raise _env_blocked("附近缺少放置嗅探兽蛋的安全空位", "clear_site:sniffer_egg", "半径 3 格")
+        if (egg_cell := egg_cell or find_sniffer_place_site(ex, st)) is None: raise _env_blocked("附近缺少放置嗅探兽蛋的安全空位", "clear_site:sniffer_egg", "半径 3 格")
         yield from _approach_block(ex, state, egg_cell, reach=DIG_EYE_REACH)
         yield from place_block(ex, state, "sniffer_egg", egg_cell)
         refresh_inventory(ex, state)
@@ -294,9 +285,14 @@ class HatchAndRaiseSniffer(_ArchSnifferSkill):
         blks = _ready(scan_blocks(ex, state, ("farmland", *_TILLABLE), radius=min(radius, 16), limit=12, skill_name=self.name))["blocks"]
         st = state.refresh_status(ex.client, max_age_s=0)
         cands = sorted(blks, key=lambda b: (0 if bare(b["name"]) == "farmland" else 1, eye_to_block_dist(st, b["pos"])))
-        base_cell = next((c for b in cands if _obs_name(ex, ((c := block_cell(b["pos"]))[0], c[1] + 1, c[2])) in AIR), None)
+        sites = [block_cell(b["pos"]) for b in cands]
+        above_sites = [(x, y + 1, z) for x, y, z in sites]
+        terrain = SkillTerrain(ex, (*above_sites, *sites))
+        base_cell = next((c for c, above in zip(sites, above_sites) if terrain.is_air(above)), None)
+        if base_cell is not None and terrain.used_section:
+            card_hit("C-489", "嗅探兽从区块段筛选可播种地块")
         if base_cell is None: raise _env_blocked("附近未发现上方净空的耕地或可开垦草地/泥土", "reachable_planting_site:farmland", "半径 16 格")
-        if _obs_name(ex, base_cell) != "farmland":
+        if terrain.name(base_cell) != "farmland":
             if (hoe := _pick_hoe(state)) is None: raise Replan("背包缺少锄头（*_hoe），无法开垦耕地种植远古种子")
             yield from _approach_block(ex, state, base_cell, reach=STATION_EYE_REACH)
             yield from use_item_on(ex, state, base_cell, hoe)

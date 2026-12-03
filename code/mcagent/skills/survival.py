@@ -3,10 +3,11 @@ from __future__ import annotations
 
 import math
 
+from ..cardhit import card_hit
 from ..runtime import EnvBlocked, Replan
 from .field import move_local
-from .items import AIR, PASSABLE_COVER, PLACEABLE_BLOCKS, bare
-from .observations import completed_advancements, observe_block
+from .items import AIR, PASSABLE_COVER, PLACEABLE_BLOCKS, SkillTerrain, standing_cells
+from .observations import completed_advancements
 from .observations import refresh_inventory as _fresh_inventory
 from .recipes import RECIPES
 from .sightline import block_center, can_see_block, eye_to_point_dist
@@ -41,7 +42,7 @@ def _plank_plan(state, count):
 
 
 def _block(ex, pos):
-    return bare(observe_block(ex, pos).get("name"))
+    return SkillTerrain(ex, (pos,)).name(pos)
 
 
 def _cell(pos):
@@ -74,9 +75,12 @@ def _require_ready(status):
 _PASSABLE = AIR | PASSABLE_COVER
 
 
-def _standable(ex, pos):
-    return (_block(ex, _above(pos, -1)) in _SUPPORT and _block(ex, pos) in _PASSABLE
-            and _block(ex, _above(pos)) in _PASSABLE)
+def _standable(ex, pos, *, terrain=None):
+    if terrain is None:
+        terrain = SkillTerrain(ex, standing_cells((pos,)))
+    return (terrain.name(_above(pos, -1)) in _SUPPORT
+            and terrain.geometry_name(pos) in _PASSABLE
+            and terrain.geometry_name(_above(pos)) in _PASSABLE)
 
 
 def _can_reach(source, target, reach):
@@ -89,27 +93,34 @@ def _stand_for(ex, status, target=None, reach=4, clear=None, *, block_pos=None, 
         return None
     aim = block_center(block_pos) if block_pos is not None else target
     current = status["pos"]
-    if (
-        _can_reach(status, aim, reach)
-        and _standable(ex, _cell(current))
-        and (block_pos is None or can_see_block(ex, status, block_pos, passable=_PASSABLE))
-        and (clear is None or clear(current))
-    ):
-        return tuple(current)
+    here = _cell(current)
+    in_reach = _can_reach(status, aim, reach)
     cell = _cell(block_pos if block_pos is not None else aim)
     sneaking = status.get("sneaking")
     candidates = [_above(p, dy) for p in _neighbors(cell) for dy in (0, 1)]
     candidates.sort(key=lambda pos: math.dist(current, _center(pos)))
+    terrain = SkillTerrain(ex, standing_cells((here, *candidates) if in_reach else candidates))
+    if (
+        in_reach
+        and _standable(ex, here, terrain=terrain)
+        and (block_pos is None or can_see_block(ex, status, block_pos, passable=_PASSABLE))
+        and (clear is None or clear(current))
+    ):
+        if terrain.used_section:
+            card_hit("C-489", "生存交互从区块段核验当前站位")
+        return tuple(current)
     for pos in candidates:
         spot = _center(pos)
         candidate = {"pos": spot, "sneaking": sneaking}
         if (
             math.dist(current, spot) <= max_distance
             and _can_reach(candidate, aim, reach)
-            and _standable(ex, pos)
+            and _standable(ex, pos, terrain=terrain)
             and (block_pos is None or can_see_block(ex, candidate, block_pos, passable=_PASSABLE))
             and (clear is None or clear(spot))
         ):
+            if terrain.used_section:
+                card_hit("C-489", "生存交互从区块段筛选备选站位")
             return spot
     return None
 

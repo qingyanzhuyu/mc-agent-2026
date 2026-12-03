@@ -9,12 +9,12 @@ from itertools import chain
 from typing import TYPE_CHECKING, Any, Optional
 
 from ..cardhit import card_hit
-from ..client import ApiError
+from ..client import ApiError, Client
 from ..runtime import Replan, _EDIBLE_FOODS
 from .base import rec
 from .camp_plan import EDIBLE_FOODS, GEAR_SUFFIX, HIGH_VALUE_ITEMS
 from .encounter import wait_attack_cooldown, weapon_cooldown_s
-from .items import AIR, bare
+from .items import AIR, SkillTerrain, bare, standing_cells
 from .voxel_cache import voxel_cache_for
 
 if TYPE_CHECKING:
@@ -207,12 +207,11 @@ def evaluate_combat_power(state: "State", hostiles: Sequence[Mapping[str, Any]])
     return CombatPowerAssessment(self_power, enemy_power, win_ratio, weapon, fb_weapon, shield, len(hostiles), force_flee, reason)
 
 
-def _cell_passable(cache: Any, client: Any, cell: tuple[int, int, int], dim: str) -> bool:
+def _cell_passable(terrain: SkillTerrain, cell: tuple[int, int, int]) -> bool:
     x, y, z = cell
-    foot = bare(cache.get_block(client, [x, y, z], dimension=dim).get("name"))
-    head = bare(cache.get_block(client, [x, y + 1, z], dimension=dim).get("name"))
-    floor = bare(cache.get_block(client, [x, y - 1, z], dimension=dim).get("name"))
-    return foot in AIR and head in AIR and bool(floor) and floor not in AIR and floor not in _HAZARD_BLOCKS
+    return (terrain.is_air(cell) and terrain.is_air((x, y + 1, z))
+            and (floor := terrain.geometry_name((x, y - 1, z))) not in AIR
+            and bool(floor) and floor not in _HAZARD_BLOCKS)
 
 
 def evaluate_evasion_feasibility(ex: "Executor", state: "State", hostiles: Sequence[Mapping[str, Any]]) -> EvasionAssessment:
@@ -221,15 +220,22 @@ def evaluate_evasion_feasibility(ex: "Executor", state: "State", hostiles: Seque
     can_sprint = _num(st.get("food"), 20.0) > 6.0
     pos = st.get("pos")
     dim = str(st.get("dimension") or "overworld")
-    cache = voxel_cache_for(state)
     client = getattr(ex, "client", None)
 
     open_dirs = 0
     if isinstance(pos, (list, tuple)) and len(pos) >= 3 and client is not None and hasattr(client, "get_block"):
         fx, fy, fz = math.floor(float(pos[0])), math.floor(float(pos[1])), math.floor(float(pos[2]))
-        for dx, dz in ((1, 0), (-1, 0), (0, 1), (0, -1)):
-            if any(_cell_passable(cache, client, (fx + dx, fy + dy, fz + dz), dim) for dy in (0, 1, -1)):
-                open_dirs += 1
+        directions = [[(fx + dx, fy + dy, fz + dz) for dy in (0, 1, -1)]
+                      for dx, dz in ((1, 0), (-1, 0), (0, 1), (0, -1))]
+        cache = voxel_cache_for(state)
+        terrain = SkillTerrain(
+            ex, standing_cells(chain.from_iterable(directions)),
+            fallback=lambda cell: cache.get_block(client, cell, dimension=dim,
+                                                  force=issubclass(type(client), Client)),
+        )
+        open_dirs = sum(any(_cell_passable(terrain, cell) for cell in direction) for direction in directions)
+        if terrain.used_section:
+            card_hit("C-489", "撤离评估一次读取四向三层站位")
     else:
         open_dirs = 2
 

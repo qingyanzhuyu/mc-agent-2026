@@ -10,8 +10,7 @@ from ..client import ApiError
 from ..runtime import Replan
 from .base import failure, rec
 from .field import _drop_name, _standable_cell, scan_blocks, scan_entities
-from .items import AIR, NAV_FAIL_CODES, bare
-from .observations import observe_block
+from .items import AIR, NAV_FAIL_CODES, SkillTerrain, bare
 from .sightline import DIG_EYE_REACH, block_cell, can_reach_block
 from .world_memo import memo_for
 
@@ -84,7 +83,9 @@ def harvest_shore_kelp(ex, state, *, deadline: float) -> Generator[dict, None, N
     scan = scan_blocks(ex, state, _KELP_BLOCKS, radius=5, limit=4, skill_name="gather_food", verify=False)
     if not scan["ready"]:
         raise Replan("世界区块加载尚未就绪（not_ready），暂无法扫描海带")
-    for block in scan["blocks"]:
+    blocks = scan["blocks"]
+    terrain = None
+    for index, block in enumerate(blocks):
         if monotonic() >= deadline:
             break
         st = state.refresh_status(ex.client, max_age_s=0)
@@ -96,10 +97,15 @@ def harvest_shore_kelp(ex, state, *, deadline: float) -> Generator[dict, None, N
             ex, st, pos, reach=DIG_EYE_REACH, passable=_KELP_SIGHTLINE,
         ):
             continue
-        if bare(observe_block(ex, pos).get("name")) not in _KELP_BLOCKS:
+        if terrain is None:
+            terrain = SkillTerrain(ex, (b["pos"] for b in blocks[index:]))
+        if terrain.name(pos) not in _KELP_BLOCKS:
             continue
+        if terrain.used_section:
+            card_hit("C-489", "浅水海带从区块段复核采集候选")
         if monotonic() >= deadline:
             break
+        terrain = None  # Dig can also remove the rest of a kelp column.
         try:
             res = ex.dig(pos, collect=True)
         except Replan as exc:

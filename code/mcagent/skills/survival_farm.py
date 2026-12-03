@@ -17,10 +17,9 @@ from .field import (
     scan_entities, settle_local_status,
 )
 from .interaction import use_item_on
-from .items import AIR, bare
+from .items import AIR, SkillTerrain, bare
 from .mine_return import is_underground_in_mine
 from .nav import overlaps_player_aabb
-from .observations import observe_block
 from .recipes import RECIPES, _ingredient_items, craft_recipe, craft_window_backoff_reason
 from .registry import register
 from .sightline import (
@@ -128,12 +127,14 @@ def _craft_planks_from_logs(ex, state, needed_planks: int):
             break
 
 
-def _safe_table_spot(ex, stance, pos):
-    return (
-        not overlaps_player_aabb(stance["pos"], pos)
-        and bare(observe_block(ex, _above(pos, -1), force=True).get("name")) in _SUPPORT
-        and can_reach_block(ex, stance, pos, reach=STATION_EYE_REACH, reject_waterlogged=True)
-    )
+def _safe_table_spot(ex, stance, pos, *, terrain=None):
+    if overlaps_player_aabb(stance["pos"], pos):
+        return False
+    floor = _above(pos, -1)
+    if terrain is None:
+        terrain = SkillTerrain(ex, (floor,), fresh=True)
+    return (terrain.name(floor) in _SUPPORT
+            and can_reach_block(ex, stance, pos, reach=STATION_EYE_REACH, reject_waterlogged=True))
 
 
 def _place_local_table(ex, state):
@@ -141,13 +142,16 @@ def _place_local_table(ex, state):
     if not _on_ground(stance):
         raise Replan("未确认安全落地，暂停放置工作台")
     cover = None
-    for pos in _neighbors(_cell(stance["pos"])):
-        block = observe_block(ex, pos, force=True)
-        name = bare(block.get("name"))
-        if name not in AIR and (cover is not None or name != "leaf_litter" or not is_placement_space(block)):
+    candidates = _neighbors(_cell(stance["pos"]))
+    terrain = SkillTerrain(ex, (*candidates, *(_above(p, -1) for p in candidates)), fresh=True)
+    for pos in candidates:
+        name = terrain.geometry_name(pos)
+        if name not in AIR and (cover is not None or name != "leaf_litter" or not is_placement_space(terrain.block(pos))):
             continue
-        if not _safe_table_spot(ex, stance, pos):
+        if not _safe_table_spot(ex, stance, pos, terrain=terrain):
             continue
+        if terrain.used_section:
+            card_hit("C-489", "农牧工作台用新取区块段复核四邻候选")
         if name in AIR:
             break
         cover = pos
@@ -410,13 +414,19 @@ def _gather_wheat(ex, state, goal_qty, *, radius=_GRASS_RADIUS, limit=_GRASS_LIM
     while True:
         batch_pos, sneaking = status["pos"], status.get("sneaking")
         cut = 0
+        terrain = None
         for pos in tuple(pending):
             if abs(pos[1] - status["pos"][1]) > 6 or not _can_cut_grass(ex, status, pos):
                 continue
+            if terrain is None:
+                terrain = SkillTerrain(ex, (c for c in pending if eye_to_block_dist(status, c) <= FAST_DIG_REACH))
             del pending[pos]
-            if _block(ex, pos) not in _GRASS:
+            if terrain.name(pos) not in _GRASS:
                 continue
+            if terrain.used_section:
+                card_hit("C-489", "采种用区块段复核当前眼距内草丛")
             before = _seed_baseline(state, status)
+            terrain = None
             cut += (yield from _dig_seed_source(ex, state, pos, collect=False))
             status = _require_seed_stance(ex, state, state.refresh_status(ex.client, max_age_s=0), before, force=True)
             if cut == _GRASS_BATCH or (status["pos"], status.get("sneaking")) != (batch_pos, sneaking):

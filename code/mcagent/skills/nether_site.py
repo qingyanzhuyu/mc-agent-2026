@@ -3,9 +3,10 @@ from __future__ import annotations
 
 from math import floor, isfinite
 
+from ..cardhit import card_hit
 from ..runtime import Replan
 from .base import rec
-from .items import AIR, PLACEABLE_BLOCKS, bare
+from .items import AIR, PLACEABLE_BLOCKS, SkillTerrain, bare
 from .observations import observe_block
 from .sightline import eye_to_block_dist
 
@@ -28,7 +29,7 @@ def _block(ex, pos):
 
 
 def _name(ex, pos):
-    return bare(_block(ex, pos).get("name"))
+    return SkillTerrain(ex, (pos,)).name(pos)
 
 
 def _pos(status):
@@ -78,10 +79,22 @@ def _stable(ex, pos):
     return (name in SOLID or name.endswith("_ore")) and not _flag(block, "waterlogged")
 
 
-def _standable(ex, pos, *, through_portal=False):
-    allowed = AIR | {PORTAL} if through_portal else AIR
-    return (_stable(ex, _ground(pos))
-            and _name(ex, pos) in allowed and _name(ex, _above(pos)) in allowed)
+def _clearance_cells(positions):
+    for pos in positions:
+        yield pos
+        yield _above(pos)
+
+
+def _standable(ex, pos, *, through_portal=False, terrain=None):
+    # The material whitelist and the waterlogged check require a real floor observation.
+    if not _stable(ex, _ground(pos)):
+        return False
+    if terrain is None:
+        terrain = SkillTerrain(ex, _clearance_cells((pos,)))
+    if through_portal:
+        allowed = AIR | {PORTAL}
+        return terrain.name(pos) in allowed and terrain.name(_above(pos)) in allowed
+    return terrain.is_air(pos) and terrain.is_air(_above(pos))
 
 
 def _hazard(status):
@@ -89,9 +102,9 @@ def _hazard(status):
             ("on_fire", "in_lava", "in_water", "submerged", "in_vehicle")))
 
 
-def _standing(ex, status, *, through_portal=False):
+def _standing(ex, status, *, through_portal=False, terrain=None):
     return (status.get("ready") is True and not _hazard(status) and status.get("on_ground") is True
-            and _standable(ex, _cell(_pos(status)), through_portal=through_portal))
+            and _standable(ex, _cell(_pos(status)), through_portal=through_portal, terrain=terrain))
 
 
 def _near(source, target, radius=4):
@@ -103,6 +116,7 @@ def _approach(ex, start, dest):
     """Return a witnessed same-level route, choosing either of two axis-aligned paths."""
     if start[1] != dest[1] or abs(start[0] - dest[0]) + abs(start[2] - dest[2]) > 6:
         return None
+    routes = []
     for axes in ((0, 2), (2, 0)):
         steps = []
         current = list(start)
@@ -110,7 +124,12 @@ def _approach(ex, start, dest):
             while current[axis] != dest[axis]:
                 current[axis] += 1 if current[axis] < dest[axis] else -1
                 steps.append(tuple(current))
-        if all(_standable(ex, step) for step in steps):
+        routes.append(steps)
+    terrain = SkillTerrain(ex, _clearance_cells(step for steps in routes for step in steps))
+    for steps in routes:
+        if all(_standable(ex, step, terrain=terrain) for step in steps):
+            if terrain.used_section:
+                card_hit("C-489", "下界同层入口路径净空批查")
             return steps
     return None
 
@@ -120,10 +139,13 @@ def _walk(ex, state, route, dimension, *, through_portal=False):
     for dest in route:
         before = state.refresh_status(ex.client, max_age_s=0)
         x, y, z = previous = _cell(_pos(before))
-        if (_dimension(before) != dimension or not _standing(ex, before, through_portal=through_portal)
+        terrain = SkillTerrain(ex, _clearance_cells((previous, dest)))
+        if (_dimension(before) != dimension or not _standing(ex, before, through_portal=through_portal, terrain=terrain)
                 or dest[1] != y or abs(dest[0] - x) + abs(dest[2] - z) != 1
-                or not _standable(ex, dest)):
+                or not _standable(ex, dest, terrain=terrain)):
             raise Replan("下一格的承重、净空或同维度路线已经变化")
+        if terrain.used_section:
+            card_hit("C-489", "下界移动前逐步批查净空")
         yield rec("move_to", ex.move_to(pos=_center(dest), rng=0, stop_on=("hurt", "death")),
                   from_cell=list(previous), pos=list(dest))
         after = state.refresh_status(ex.client, max_age_s=0)

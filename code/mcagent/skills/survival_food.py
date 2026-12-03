@@ -16,14 +16,14 @@ from .combat_control import (
     check_interrupted, check_preempted, control_available, control_chase_and_strike,
     dry_combat_stance, entity_dead, hostile_near, world_stamp,
 )
-from .field import _fresh_block, _standable_cell, place_block, scan_blocks
+from .field import _standable_cell, place_block, scan_blocks
 from .food_forage import FOOD_MOVE_FAILURES, collect_visible_drops, forage_move, forage_surface_stride, harvest_shore_kelp
 from .furnace import collect_furnace, load_furnace
 from .furnace_lease import (
     LOG_TO_PLANK_FUEL, FurnaceLease, FurnaceLeaseBook, best_fuel_for, collect_leased, ensure_plank_fuel,
     lease_book_for, smelt_output_for, smelt_seconds_per_item,
 )
-from .items import bare
+from .items import SkillTerrain, bare
 from .mine_return import is_underground_in_mine
 from .night_shelter import is_night_shelter_window, shelter_at_stance, shelter_static_allowed
 from .observations import observe_block
@@ -329,21 +329,24 @@ def _find_or_place_stations(
     found: dict[tuple[int, int, int], str] = {}
     cache = voxel_cache_for(state)
     stance = block_cell(st["pos"]) if st.get("pos") else None
-    for cell in memo.stations(memo_kind, dimension=dim):
+    if monotonic() >= deadline:
+        return []
+    cells = [cell for cell in memo.stations(memo_kind, dimension=dim)
+             if (not st.get("pos") or eye_to_block_dist(st, cell) <= _MAX_MEMO_STATION_DIST)
+             and (unleased is None or unleased.get_lease(cell, dimension=dim) is None)
+             and not cache.is_unreachable(skill_name, cell, dimension=dim, stance_cell=stance)]
+    terrain = SkillTerrain(ex, cells, direct=True)
+    for cell in cells:
         if monotonic() >= deadline:
             return []
-        if st.get("pos") and eye_to_block_dist(st, cell) > _MAX_MEMO_STATION_DIST:
-            continue
-        if unleased is not None and unleased.get_lease(cell, dimension=dim) is not None:
-            continue
-        if cache.is_unreachable(skill_name, cell, dimension=dim, stance_cell=stance):
-            continue
         try:
-            kind = bare(ex.client.get_block(list(cell)).get("name"))
+            kind = terrain.name(cell)
         except ApiError as exc:
             if exc.code in ("not_loaded", "not_ready"):
                 continue
             raise
+        if terrain.used_section:
+            card_hit("C-489", "补粮从区块段按名称核验已知工作站")
         if kind in allowed:
             found[tuple(cell)] = kind
         else:
@@ -497,7 +500,7 @@ class GatherFood(Skill):
             if monotonic() >= deadline:
                 return
             pos, dim = list(lease.pos), lease.dimension
-            kind = bare(_fresh_block(ex, pos).get("name"))
+            kind = SkillTerrain(ex, (lease.pos,), fresh=True).name(lease.pos)
             if kind and kind != lease.station_kind:
                 book.complete_lease(pos, dimension=dim)
                 self._lease_pickup_failure = f"熟食熔炉 {lease.pos} 已不存在"
@@ -983,17 +986,27 @@ class GatherFood(Skill):
             raise Replan("世界区块加载尚未就绪（not_ready），暂无法扫描干草块或浆果丛")
         st = state.snapshot()
         dim, cache = _state_dim(st), voxel_cache_for(state)
-        for blk in sorted(scan["blocks"], key=lambda b: eye_to_block_dist(st, b["pos"])):
+        candidates = sorted(scan["blocks"], key=lambda b: eye_to_block_dist(st, b["pos"]))
+        terrain = None
+        for idx, blk in enumerate(candidates):
             if monotonic() >= deadline or self._current_restore(state) >= target_restore:
                 break
             pos, name = blk["pos"], blk["name"]
-            block = observe_block(ex, pos, force=True)
-            if bare(block.get("name")) != name:
-                continue
             is_hay = name == "hay_block"
-            age = (block.get("properties") or {}).get("age")
-            ripe = age in (2, 3, "2", "3") if age is not None else block.get("mature") is True
+            if is_hay:
+                ripe = False
+                if terrain is None:
+                    terrain = SkillTerrain(ex, (b["pos"] for b in candidates[idx:] if b["name"] == name), fresh=True)
+                if terrain.name(pos) != name:
+                    continue
+            else:
+                block = observe_block(ex, pos, force=True)
+                if bare(block.get("name")) != name:
+                    continue
+                age = (block.get("properties") or {}).get("age")
+                ripe = age in (2, 3, "2", "3") if age is not None else block.get("mature") is True
             if is_hay or ripe:
+                terrain = None  # Approaching or harvesting starts a new terrain read phase.
                 reach = DIG_EYE_REACH if is_hay else STATION_EYE_REACH
                 reachable = yield from _reach_block(ex, state, pos, reach, deadline=deadline)
                 if reachable and monotonic() < deadline:
