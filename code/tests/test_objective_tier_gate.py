@@ -81,14 +81,16 @@ class ObjectiveTierGateTests(unittest.TestCase):
                 goals = self.candidates(exclude_goals=POST_IRON_CORE_GOALS)
                 self.assertTrue(_LATE_GOALS - POST_IRON_CORE_GOALS <= goals, goals)
 
-    def test_recorded_iron_tools_or_advanced_loot_do_not_replace_a_lost_pick(self):
+    def test_lost_pick_blocks_first_diamond_but_not_recovery_after_first_diamond(self):
         for items, completed in (
             ((), ("minecraft:story/iron_tools",)), (("diamond",), ()), (("obsidian",), ()),
         ):
             with self.subTest(items=items, completed=completed):
                 self.set_items("lapis_lazuli", *items)
                 goals = self.candidates(completed_advs=completed)
-                self.assertFalse({"mine_diamond", "shiny_gear", "prep_diamond_pickaxe"} & goals, goals)
+                self.assertNotIn("mine_diamond", goals)
+                recovery_goals = {"shiny_gear", "prep_diamond_pickaxe"}
+                self.assertEqual(recovery_goals & goals, recovery_goals if "diamond" in items else set(), goals)
                 if "obsidian" in items:
                     self.assertIn("enter_the_nether", goals)
 

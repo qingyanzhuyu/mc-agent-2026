@@ -179,6 +179,10 @@ def _pick(inventory, names, minimum: int) -> str | None:
     )), None)
 
 
+def has_usable_iron_pickaxe(state) -> bool:
+    return _pick(state.inventory, ("iron_pickaxe",), 1) is not None
+
+
 def _hand_pick(ex, state, minimum: int):
     inv = _fresh_inventory(ex, state)
     pick = _pick(inv, _IRON_PICKS, minimum)
@@ -399,6 +403,12 @@ def collect_bonus_ores(
     return mined
 
 
+def diamond_mining_supplied(state, missing: int, dimension: str) -> bool:
+    """No replacement pick is needed if known stock covers the batch shortfall."""
+    return (missing <= 0 or _pick(state.inventory, _IRON_PICKS, 1) is not None
+            or (bool(dimension) and _known_stored_diamonds(state, dimension) >= missing))
+
+
 def diamond_night_site(state, st) -> bool:
     """State-only gate; execution still verifies footing, enclosure and seals."""
     if (_world_block(st) or bare(st.get("dimension")) != "overworld" or not st.get("pos")
@@ -468,6 +478,21 @@ def _in_primary_workings(state, cell, anchors):
     )
 
 
+def _mining_safety_block(state, st) -> str:
+    if reason := _world_block(st):
+        return reason
+    raw_hp = st.get("health", 20.0)
+    hp = float(raw_hp) if isinstance(raw_hp, (int, float)) and not isinstance(raw_hp, bool) and math.isfinite(raw_hp) else 20.0
+    if hp <= 8.0 and not has_equipped_armor(state) and state.count("shield") < 1:
+        return f"低血量无甲无盾(hp={hp:.1f}<=8.0)，暂缓下探深层采钻，优先补粮回血"
+    if st.get("on_ground") is not True or _stance_hazard(st):
+        card_hit("C-383", "采钻派发前拦截未落地、涉水、岩浆、着火或骑乘状态")
+        return "采钻前须在安全干地落地，不能涉水、触岩浆、着火或骑乘"
+    if is_night_shelter_window(st) and not diamond_night_site(state, st):
+        return "夜间采钻须从已知安全矿道或封口避难坑开始"
+    return ""
+
+
 @register
 class MineDiamond(Skill):
     name = "mine_diamond"
@@ -479,23 +504,30 @@ class MineDiamond(Skill):
 
     @classmethod
     def blocked(cls, state) -> str:
-        st_snap = state.snapshot()
-        if reason := _world_block(st_snap):
+        st = state.snapshot()
+        held = state.count("diamond")
+        if reason := _mining_safety_block(state, st):
+            if held:
+                card_hit("C-226", "已有钻石不再跳过采钻安全门控")
             return reason
-        if not state.count("diamond"):
-            raw_hp = st_snap.get("health", 20.0)
-            hp_val = float(raw_hp) if isinstance(raw_hp, (int, float)) and not isinstance(raw_hp, bool) and math.isfinite(raw_hp) else 20.0
-            unprotected = not has_equipped_armor(state) and state.count("shield") < 1
-            if hp_val <= 8.0 and unprotected:
-                return f"低血量无甲无盾(hp={hp_val:.1f}<=8.0)，暂缓下探深层采钻，优先补粮回血"
-            if _pick(state.inventory, _IRON_PICKS, 1) is None:
-                return "采钻需要有耐久的铁镐、钻石镐或下界合金镐"
-        if st_snap.get("on_ground") is not True or _stance_hazard(st_snap):
-            card_hit("C-383", "采钻派发前拦截未落地、涉水、岩浆、着火或骑乘状态")
-            return "采钻前须在安全干地落地，不能涉水、触岩浆、着火或骑乘"
-        if is_night_shelter_window(st_snap) and not diamond_night_site(state, st_snap):
-            return "夜间采钻须从已知安全矿道或封口避难坑开始"
+        # Class gate checks the smallest batch; the instance checks its actual count.
+        if not diamond_mining_supplied(state, cls.params["count"].min - held, bare(st.get("dimension"))):
+            return "采钻需要有耐久的铁镐、钻石镐或下界合金镐"
         return ""
+
+    def can_start(self, state) -> bool:
+        held = state.count("diamond")
+        missing = self.args["count"] - held
+        if missing <= 0:
+            return True
+        st = state.snapshot()
+        if _mining_safety_block(state, st):
+            return False
+        if diamond_mining_supplied(state, missing, bare(st.get("dimension"))):
+            return True
+        if held:
+            card_hit("C-226", f"现持 {held} 钻不足本批 {self.args['count']} 且无可用镐，拒绝采钻")
+        return False
 
     @classmethod
     def material_plan(cls, args: dict, state) -> tuple[tuple[str, int, str], ...]:
@@ -1371,16 +1403,23 @@ def _already_has_gear(item: str, state) -> bool:
     )
 
 
-def diamond_gear_inputs_ready(item: str, state, *, stored_diamonds: int = 0) -> bool:
+def _diamond_gear_missing_input(item: str, state, stored_diamonds: int) -> tuple[str, int, int] | None:
     for ingredient, qty in RECIPES[item].ingredients:
+        available = state.count(ingredient)
         if ingredient == "diamond":
-            if state.count(ingredient) + stored_diamonds < qty:
-                return False
-        elif state.count(ingredient) < qty:
+            available += stored_diamonds
+        elif available < qty:
             from ..loop.starter_skills import _can_prepare_gear_wood
 
-            return _can_prepare_gear_wood(state, 0, qty, assume_no_table=False)
-    return True
+            if _can_prepare_gear_wood(state, 0, qty, assume_no_table=False):
+                continue
+        if available < qty:
+            return ingredient, available, qty
+    return None
+
+
+def diamond_gear_inputs_ready(item: str, state, *, stored_diamonds: int = 0) -> bool:
+    return _diamond_gear_missing_input(item, state, stored_diamonds) is None
 
 
 def _equip_diamond_armor(ex, state, item):
@@ -1428,6 +1467,12 @@ class CraftDiamondGear(Skill):
         if reason := _world_block(st):
             return reason
         stored = _known_stored_diamonds(state, bare(st.get("dimension")))
+        minimum = min(qty for item in missing for ing, qty in RECIPES[item].ingredients if ing == "diamond")
+        available = state.count("diamond") + stored
+        if available < minimum:
+            if available or len(missing) < len(cls.params["item"].choices):
+                card_hit("C-226", "现有钻石不足任一未拥有钻装的最低配方，拒绝合成")
+            return f"背包和已知营地箱钻石不足，至少需要 {minimum} 颗"
         if any(diamond_gear_inputs_ready(item, state, stored_diamonds=stored) for item in missing):
             return ""
         return "背包及已知营地箱的钻石或木料不足，尚不能制作缺少的钻石装备"
@@ -1438,9 +1483,14 @@ class CraftDiamondGear(Skill):
             return (item == "diamond_pickaxe" or diamond_armor_equipped(item, state)
                     or not _world_block(state.snapshot()))
         st = state.snapshot()
-        return not _world_block(st) and diamond_gear_inputs_ready(
-            item, state, stored_diamonds=_known_stored_diamonds(state, bare(st.get("dimension"))),
-        )
+        if _world_block(st):
+            return False
+        stored = _known_stored_diamonds(state, bare(st.get("dimension")))
+        if missing := _diamond_gear_missing_input(item, state, stored):
+            ingredient, available, needed = missing
+            card_hit("C-226", f"{item} 配方缺 {ingredient}（{available}/{needed}），拒绝合成")
+            return False
+        return True
 
     @classmethod
     def material_plan(cls, args: dict, state) -> tuple[tuple[str, int, str], ...]:
@@ -1449,7 +1499,7 @@ class CraftDiamondGear(Skill):
             return ()
         ingredients = RECIPES[item].ingredients
         if not diamond_gear_inputs_ready(item, state):
-            return ()  # 背包无法自制，这一拍仍可观察容器成品。
+            return ()  # 取回已知箱内钻石前，无法预留完整配方。
         # 缺棍时现做，只预留已在背包的直接配料。
         return tuple((ingredient, usable, "consume") for ingredient, count in ingredients
                      if (usable := min(state.count(ingredient), count)))

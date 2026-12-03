@@ -34,7 +34,6 @@ FULL_DIAMOND_ARMOR = "full_diamond_armor"
 DIAMOND_GEAR_PHASES = ("shiny_gear", "prep_diamond_pickaxe", FULL_DIAMOND_ARMOR)
 DIAMOND_READINESS_GOALS = frozenset(("mine_diamond", *DIAMOND_GEAR_PHASES))
 _MIN_PICK_USES = 80
-_DIAMONDS_REQUIRED = {"mine_diamond": 1, "shiny_gear": 4, "prep_diamond_pickaxe": 3}
 
 
 POST_IRON_CORE_ORDER = (
@@ -224,10 +223,9 @@ def diamond_departure_supply(state):
 
 
 def diamond_goal_needs_pick(goal_id, state):
-    needed = _DIAMONDS_REQUIRED.get(goal_id)
-    if goal_id == FULL_DIAMOND_ARMOR and (item := next_diamond_armor(state)) and not _already_has_gear(item, state):
-        needed = diamond_cost(item)
-    if needed and state.count("diamond") < needed and not tool_ready(state, "pickaxe", "iron"):
+    # Downstream diamond goals inherit the first-diamond gate through their prerequisite.
+    # Once that prerequisite is complete, their own supply chain may replace a broken pick.
+    if goal_id == "mine_diamond" and not state.count("diamond") and not tool_ready(state, "pickaxe", "iron"):
         card_hit("C-330", "缺采钻镐且钻石不足，不从钻石目标回派炼铁")
         return True
     return False

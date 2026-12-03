@@ -15,6 +15,7 @@ from ..runtime import Replan, State
 from .base import Param, Skill, rec
 from .camp_plan import armor_equip_slot_for, empty_slot_count, is_near_camp
 from .declutter import select_junk
+from .diamond import has_usable_iron_pickaxe
 from .field import _slot_item
 from .items import AIR, PLACEABLE_BLOCKS, bare
 from .mine_return import ensure_crafting_table_ready, is_in_known_mine
@@ -77,6 +78,10 @@ def _affordable(item, state):
         if available < qty:
             return False
     return True
+
+
+def _has_gear(item, state) -> bool:
+    return has_usable_iron_pickaxe(state) if item == "iron_pickaxe" else state.count(item) > 0
 
 
 def _can_craft(item, state, shelter):
@@ -148,7 +153,7 @@ class _ExactGear(Skill):
     @classmethod
     def material_plan(cls, args: dict, state) -> tuple[tuple[str, int, str], ...]:
         item = args["item"]
-        if state.count(item):
+        if _has_gear(item, state):
             return ()
         materials: dict[str, int] = {}
         for ingredient, count in _gear_ingredients(item, state):
@@ -230,7 +235,7 @@ class CraftIronGear(_ExactGear):
 
     @classmethod
     def _item_blocker(cls, state, item, st, shelter) -> str:
-        if state.count(item):
+        if _has_gear(item, state):
             return cls._OWNED_REASON
         if not _can_craft(item, state, shelter):
             return cls._MATERIAL_REASON
@@ -254,22 +259,30 @@ class CraftIronGear(_ExactGear):
         st = state.refresh_status(ex.client, max_age_s=0)
         shelter = shelter_at_stance(state, st)
         indoor = shelter is not None
-        if indoor and not state.count(item) and not shelter_static_allowed(state, st, shelter):
+        if item == "iron_pickaxe":
+            state.refresh_inventory(ex.client)
+        needs_gear = not _has_gear(item, state)
+        if indoor and needs_gear and not shelter_static_allowed(state, st, shelter):
             raise Replan("避难所当前不适合继续制作铁器")
-        if not state.count(item) and _affordable(item, state):
+        if needs_gear and _affordable(item, state):
             yield from _prepare_ingredients(ex, state, item, indoor=indoor)
         ready_pos = None
         if not indoor and RECIPES[item].requires_table:
             state.invalidate_inventory()
             inventory = state.refresh_inventory(ex.client)
-            if not state.count(item) and has_craft_materials(item, craft_bag_counts(state, inventory)):
+            if not _has_gear(item, state) and has_craft_materials(item, craft_bag_counts(state, inventory)):
                 check_craft_window_backoff(state, item)
                 ready_pos = yield from ensure_crafting_table_ready(
                     ex, state, reserve_planks=(6 if item == "shield" else 0),
                 )
                 if ready_pos is None:
                     raise crafting_table_unavailable()
-        crafted = yield from craft_recipe(ex, state, item, goal_qty=1, shelter_only=indoor, table_pos=ready_pos)
+        goal_qty = 1
+        if item == "iron_pickaxe" and not _has_gear(item, state):
+            goal_qty += state.count(item)
+            if goal_qty > 1:
+                card_hit("C-226", "库存铁镐无可用耐久，按净增一把补造")
+        crafted = yield from craft_recipe(ex, state, item, goal_qty=goal_qty, shelter_only=indoor, table_pos=ready_pos)
         if isinstance(crafted, dict) and int(crafted.get("gained", 0) or 0) > 0:
             slot = armor_equip_slot_for(item)
             if slot is not None and state.count(item) >= 1:

@@ -20,7 +20,7 @@ from ..cardhit import card_hit
 from ..runtime import Replan, State, has_equipped_armor
 from ..skills import REGISTRY, bind_args
 from ..skills.combat_scene import SKELETONS
-from ..skills.diamond import DIAMOND_ARMOR_ORDER, _already_has_gear
+from ..skills.diamond import DIAMOND_ARMOR_ORDER, _already_has_gear, diamond_mining_supplied
 from ..skills.expedition import VILLAGE_HANDOFF, OverworldExpedition, village_lead
 from ..skills.furnace_lease import lease_book_for
 from ..skills.items import STONE_OR_BETTER_PICKS, bare, best_pickaxe, first_armor_trim_template
@@ -119,8 +119,10 @@ class GoalSpec:
             return replace(self, skill_args=args, prereq_items=(), gather_fallbacks=())
         cost = diamond_cost(item)
         need = f"diamond>={cost}"
-        return replace(self, skill_args=args, prereq_items=(need,),
-                       gather_fallbacks=((need, "mine_diamond", (("count", cost),)),))
+        return replace(
+            self, skill_args=args, prereq_items=(need,),
+            gather_fallbacks=(*_diamond_pick_fallbacks(cost), (need, "mine_diamond", (("count", cost),))),
+        )
 
 
 @dataclass(frozen=True)
@@ -203,6 +205,19 @@ def _stick_fallbacks(count: int):
     return (
         (f"@stick_stock:{count}>=1", "gather_wood", (("count", 2),)),
         (f"stick>={count}", "craft_gear", (("item", "stick"),)),
+    )
+
+
+_IRON_PICK_SMELT_FALLBACK = ("iron_ingot>=3", "smelt_iron", (("count", 6),))
+
+
+def _diamond_pick_fallbacks(count: int, *, include_sticks: bool = True):
+    # Skip all iron-pick supplies when existing picks or known diamond stock suffice.
+    ready = f"@diamond_pick_ready:{count}"
+    return (
+        (f"{ready}:{_IRON_PICK_SMELT_FALLBACK[0]}", *_IRON_PICK_SMELT_FALLBACK[1:]),
+        (f"{ready}>=1", "craft_iron_gear", (("item", "iron_pickaxe"),)),
+        *((f"{ready}:{expr}", name, args) for expr, name, args in (_stick_fallbacks(2) if include_sticks else ())),
     )
 
 
@@ -375,7 +390,7 @@ GOALS: tuple[GoalSpec, ...] = (
         must_hold_for_children=True,
         held_items=("@iron_plus_pickaxe>=1",),
         gather_fallbacks=(
-            ("iron_ingot>=3", "smelt_iron", (("count", 6),)),
+            _IRON_PICK_SMELT_FALLBACK,
             *_stick_fallbacks(2),
         ),
         budget_s=150.0,
@@ -591,9 +606,12 @@ GOALS: tuple[GoalSpec, ...] = (
         skill="mine_diamond",
         skill_args=(("count", 4),),
         prereq_goals=("iron_tools",),
+        prereq_items=("@diamond_pick_ready:4>=1",),
         done_advancements=("minecraft:story/mine_diamond",),
         done_items=("diamond>=1",),
         must_hold_for_children=False,
+        gather_when_blocked=True,
+        gather_fallbacks=_diamond_pick_fallbacks(4),
         budget_s=420.0,
         est_cost_s=260.0,
         stage="graduated",
@@ -613,6 +631,7 @@ GOALS: tuple[GoalSpec, ...] = (
         done_items=("diamond_helmet|diamond_chestplate|diamond_leggings|diamond_boots>=1",),
         gather_when_blocked=True,
         gather_fallbacks=(
+            *_diamond_pick_fallbacks(4),
             ("diamond>=4", "mine_diamond", (("count", 4),)),
         ),
         budget_s=120.0,
@@ -635,6 +654,7 @@ GOALS: tuple[GoalSpec, ...] = (
         must_hold_for_children=True,
         gather_when_blocked=True,
         gather_fallbacks=(
+            *_diamond_pick_fallbacks(3, include_sticks=False),
             ("diamond>=3", "mine_diamond", (("count", 3),)),
             *_stick_fallbacks(2),
         ),
@@ -653,7 +673,8 @@ GOALS: tuple[GoalSpec, ...] = (
         skill_args=(("item", "diamond_chestplate"),),
         prereq_goals=("shiny_gear", "prep_diamond_pickaxe"),
         prereq_items=("diamond>=8",),
-        gather_fallbacks=(("diamond>=8", "mine_diamond", (("count", 8),)),),
+        gather_when_blocked=True,
+        gather_fallbacks=(*_diamond_pick_fallbacks(8), ("diamond>=8", "mine_diamond", (("count", 8),))),
         held_items=tuple(f"{item}|{item.replace('diamond_', 'netherite_', 1)}>=1" for item in DIAMOND_ARMOR_ORDER),
         done_predicates=(FULL_DIAMOND_ARMOR,),
         must_hold_for_children=True,
@@ -2265,6 +2286,15 @@ def eval_item_expr(state: State, expr: str) -> tuple[bool, int, int, str]:
     if lhs == "@bed_wood":
         cur = need if has_existing_bed(state) else bed_planks_available(state)
         return cur >= need, cur, need, f"造床木板当量 ({cur}/{need})"
+
+    if lhs.startswith("@diamond_pick_ready:"):
+        batch, _, resource = lhs.removeprefix("@diamond_pick_ready:").partition(":")
+        missing = int(batch) - state.count("diamond")
+        if diamond_mining_supplied(state, missing, bare(state.st.get("dimension"))):
+            return True, need, need, f"已有可用采钻镐或足够钻石（目标 {batch}）"
+        if not resource:
+            return False, 0, need, f"缺少有耐久的采钻镐（钻石目标 {batch}）"
+        lhs = resource
 
     if lhs == "@logs":
         cur = total_logs(state)

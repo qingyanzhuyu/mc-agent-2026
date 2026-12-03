@@ -521,6 +521,8 @@ def _supplies(goal: GoalSpec, state: State, *, completed_advs=()):
         return
     for requirement, name, args in goal.gather_fallbacks:
         if not check_item_expr(state, requirement):
+            if requirement.startswith("@diamond_pick_ready:") and state.count("diamond"):
+                card_hit("C-226", f"{goal.id} 缺钻且无可用镐，进入回补候选 {name}")
             yield requirement, name, dict(args)
             if not goal.gather_when_blocked:
                 return

@@ -6,6 +6,9 @@ from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 from mcagent.client import ApiError
+from mcagent.loop.goals import GOAL_MAP
+from mcagent.loop.policy import RulePlanner
+from mcagent.planner.skill_choice import validate_choice
 from mcagent.runtime import EnvBlocked, Replan
 from mcagent.skills import make
 from mcagent.skills.diamond import CraftDiamondGear, MineDiamond, diamond_armor_equipped, diamond_night_site
@@ -238,6 +241,42 @@ class DiamondTests(unittest.TestCase):
         self.assertEqual(MineDiamond.blocked(state), "")
         self.assertEqual(drive(MineDiamond(), ex, state), [])
         self.assertEqual(world.calls, [])
+
+    def test_mine_gate_checks_batch_count_health_and_world(self):
+        world = DiamondWorld(items={"diamond": 1, IRON: 1}, picks={IRON: 0})
+        _, state = world.session()
+        request = {"skill": "mine_diamond", "args": {"count": 3}}
+        self.assertTrue(MineDiamond(count=1).can_start(state))
+        self.assertFalse(MineDiamond(count=3).can_start(state))
+        self.assertFalse(validate_choice(request, state)[0])
+
+        world.picks[IRON] = 1
+        state.set_inventory(world.inventory())
+        self.assertTrue(validate_choice(request, state)[0])
+        state.set_status({**state.snapshot(), "health": 8})
+        self.assertFalse(MineDiamond(count=3).can_start(state))
+        self.assertTrue(MineDiamond(count=1).can_start(state))
+        self.assertIn("低血量", MineDiamond.blocked(state))
+        state.set_status({**world.st, "ready": False})
+        self.assertFalse(MineDiamond(count=3).can_start(state))
+
+    def test_mine_without_pick_uses_enough_known_diamonds_in_current_dimension(self):
+        world = DiamondWorld(items={"diamond": 1}, blocks={CHEST: "chest"}, exposed=(CHEST,))
+        ex, state = world.session()
+        skill = MineDiamond(count=3)
+        memo = memo_for(state)
+        memo.set_camp(START, chest=CHEST, stored_items={"diamond": 2}, dimension="the_nether")
+        memo.set_camp(START, chest=CHEST, stored_items={"diamond": 1})
+        self.assertFalse(skill.can_start(state))
+        memo.set_camp(START, chest=CHEST, stored_items={"diamond": 2})
+        self.assertTrue(skill.can_start(state))
+
+        world.queue("window_view", _container("diamond", 2), _container("diamond", 0))
+        world.queue("window_act", _take)
+        self.assertEqual([row["op"] for row in drive(skill, ex, state)],
+                         ["window_view", "window_act", "window_view"])
+        self.assertEqual(state.count("diamond"), 3)
+        world.assert_exhausted()
 
     def test_mine_exact_count_credits_existing_diamond(self):
         world = DiamondWorld(items={"diamond": 3, IRON: 1},
@@ -1376,6 +1415,8 @@ class DiamondTests(unittest.TestCase):
         self.assertIn("钻石", CraftDiamondGear.blocked(state))
         memo.set_camp(START, chest=CHEST, stored_items={"diamond": 4})
         self.assertEqual(CraftDiamondGear.blocked(state), "")
+        self.assertTrue(CraftDiamondGear(item="diamond_boots").can_start(state))
+        self.assertFalse(CraftDiamondGear(item="diamond_pickaxe").can_start(state))
 
         world.queue("window_view", _container("diamond", 4), _container("diamond", 0))
         world.queue("window_act", _take)
@@ -1508,6 +1549,28 @@ class DiamondTests(unittest.TestCase):
         self.assertFalse(state.inventory["armor"])
         world.assert_exhausted()
 
+    def test_craft_start_checks_only_requested_recipe_or_gear(self):
+        for item, items, expected in (
+            ("diamond_pickaxe", {"diamond": 2, "stick": 2}, False),
+            ("diamond_pickaxe", {"diamond_boots": 1}, False),
+            ("diamond_pickaxe", {"diamond": 3, "stick": 1}, False),
+            ("diamond_pickaxe", {"diamond": 3, "stick": 2}, True),
+            ("diamond_boots", {"diamond": 3}, False),
+            ("diamond_boots", {"diamond": 4}, True),
+        ):
+            with self.subTest(item=item, items=items):
+                _, state = DiamondWorld(items=items).session()
+                skill = CraftDiamondGear(item=item)
+                self.assertEqual(skill.can_start(state), expected)
+                self.assertEqual(validate_choice({"skill": skill.name, "args": {"item": item}}, state)[0],
+                                 expected)
+
+        _, state = DiamondWorld(
+            items={"diamond": 2}, armor={"feet": {"name": "diamond_boots", "count": 1}},
+        ).session()
+        self.assertIn("钻石", CraftDiamondGear.blocked(state))
+        self.assertTrue(CraftDiamondGear(item="diamond_boots").can_start(state))
+
     def test_three_diamonds_are_not_enough_for_boots(self):
         world = DiamondWorld(items={"diamond": 3, "stick": 2}, blocks={TABLE: "crafting_table"}, exposed=(TABLE,))
         ex, state = world.session()
@@ -1586,6 +1649,109 @@ class DiamondTests(unittest.TestCase):
         drive(CraftDiamondGear(item="diamond_boots"), ex, state)
         self.assertEqual(ex.acts, ["window/view", "craft", "equip"])
         world.assert_exhausted()
+
+
+class DiamondGoalRecoveryTests(unittest.TestCase):
+    def assert_dispatch(self, planner, state, name, **args):
+        decision = planner.choose(state)
+        self.assertIsNotNone(decision.skill, decision.reason)
+        self.assertEqual(decision.skill.name, name, decision.reason)
+        for key, value in args.items():
+            self.assertEqual(decision.skill.args[key], value, decision.reason)
+        return decision.skill
+
+    def test_post_diamond_goals_restock_then_craft_without_a_surviving_iron_pick(self):
+        for goal, item, count in (
+            ("shiny_gear", "diamond_boots", 4),
+            ("prep_diamond_pickaxe", "diamond_pickaxe", 3),
+        ):
+            with self.subTest(goal=goal):
+                world = DiamondWorld(
+                    items={"diamond": 1, "stick": 2, "oak_planks": 4, "raw_iron": 3, "coal": 1, "furnace": 1},
+                    blocks={TABLE: "crafting_table"}, exposed=(TABLE,),
+                )
+                ex, state = world.session()
+                planner = RulePlanner(target_goal=goal)
+                planner.completed_advancements.update({
+                    "minecraft:story/mine_diamond", "minecraft:story/iron_tools", "minecraft:story/smelt_iron",
+                })
+                if goal == "prep_diamond_pickaxe":
+                    planner.completed_advancements.add("minecraft:story/shiny_gear")
+                self.assert_dispatch(planner, state, "smelt_iron", count=6)
+                # The furnace finishes and the ingots have been collected.
+                del world.items["raw_iron"]
+                world.items["iron_ingot"] = 3
+                state.set_inventory(world.inventory())
+                skill = self.assert_dispatch(planner, state, "craft_iron_gear", item=IRON)
+                world.queue("craft", self._craft_iron_pick)
+                self.assertEqual([row["op"] for row in drive(skill, ex, state)], ["craft"])
+                self.assert_dispatch(planner, state, "mine_diamond", count=count)
+
+                # The requested batch is now in the bag, but its last dig broke the tool.
+                del world.items[IRON]
+                world.items.update(diamond=count, iron_ingot=3)
+                state.set_inventory(world.inventory())
+                skill = self.assert_dispatch(planner, state, "craft_diamond_gear", item=item)
+                if item == "diamond_pickaxe":
+                    world.queue("craft", self._craft_sticks, _craft)
+                    expected = ["craft", "craft"]
+                else:
+                    world.queue("craft", _craft)
+                    expected = ["craft", "equip"]
+                self.assertEqual([row["op"] for row in drive(skill, ex, state)], expected)
+                self.assertEqual(state.count(item), 1)
+                world.assert_exhausted()
+
+    def test_campaign_only_recovers_pick_through_diamond_goals_after_first_diamond(self):
+        _, state = DiamondWorld(items={"iron_ingot": 3, "stick": 2}).session()
+        for goal in ("shiny_gear", "prep_diamond_pickaxe"):
+            with self.subTest(goal=goal):
+                ledger = (GOAL_MAP["mine_diamond"], GOAL_MAP[goal])
+                planner = RulePlanner(ledger=ledger)
+                if goal == "prep_diamond_pickaxe":
+                    planner.completed_advancements.add("minecraft:story/shiny_gear")
+                self.assertIsNone(planner.expand_objective_skill(state)[0])
+                planner.completed_advancements.add("minecraft:story/mine_diamond")
+                self.assert_dispatch(planner, state, "craft_iron_gear", item=IRON)
+
+    def test_mine_goal_replaces_a_depleted_pick_still_listed_in_the_bag(self):
+        world = DiamondWorld(
+            items={IRON: 1, "iron_ingot": 3, "stick": 2},
+            picks={IRON: 0}, blocks={TABLE: "crafting_table"}, exposed=(TABLE,),
+        )
+        ex, state = world.session()
+        planner = RulePlanner(target_goal="mine_diamond")
+        planner.completed_advancements.update({"minecraft:story/iron_tools", "minecraft:story/smelt_iron"})
+        skill = self.assert_dispatch(planner, state, "craft_iron_gear", item=IRON)
+        world.queue("craft", self._craft_iron_pick)
+        self.assertEqual([row["op"] for row in drive(skill, ex, state)], ["craft"])
+        self.assertEqual(state.count(IRON), 2)
+        self.assert_dispatch(planner, state, "mine_diamond", count=4)
+        world.assert_exhausted()
+
+    def test_post_diamond_goals_use_known_stock_instead_of_rebuilding_pick(self):
+        for goal, count in (("prep_diamond_pickaxe", 3), ("shiny_gear", 4)):
+            with self.subTest(goal=goal):
+                _, state = DiamondWorld(items={"diamond": 1, "iron_ingot": 3, "stick": 2}).session()
+                memo_for(state).set_camp(START, chest=CHEST, stored_items={"diamond": count - 1})
+                planner = RulePlanner(target_goal=goal)
+                if goal == "prep_diamond_pickaxe":
+                    planner.completed_advancements.add("minecraft:story/shiny_gear")
+                skill, why = planner.expand_objective_skill(state)
+                self.assertIsNotNone(skill, why)
+                self.assertEqual((skill.name, skill.args["count"]), ("mine_diamond", count), why)
+
+    def _craft_iron_pick(self, world, *, item, count, **kwargs):
+        self.assertEqual((item, count), (IRON, 1))
+        world.items.update(iron_ingot=0, stick=0, iron_pickaxe=world.items.get(IRON, 0) + 1)
+        world.picks[IRON] = 250
+        return {"crafted": item}
+
+    def _craft_sticks(self, world, *, item, count, **kwargs):
+        self.assertEqual((item, count), ("stick", 1))
+        world.items["oak_planks"] -= 2
+        world.items["stick"] = 4
+        return {"crafted": item, "gained": 4}
 
 
 if __name__ == "__main__":

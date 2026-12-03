@@ -209,22 +209,24 @@ class DiamondPushTests(unittest.TestCase):
                 decision = planner.select(state, [])
                 self.assertEqual(decision.skill.name, "mine_diamond")
 
-    def test_lost_pick_hides_unfunded_diamond_routes_not_funded_boots(self):
+    def test_lost_pick_allows_boots_or_pick_recovery_only_after_first_diamond(self):
         state = state_with(("stone_pickaxe", 120), raw_iron=6, furnace=1, coal=2, stick=4)
         ledger = tuple(GOAL_MAP[gid] for gid in ("smelt_iron", "iron_tools", "mine_diamond", "shiny_gear"))
-        for diamonds in (0, 2, 4):
-            with self.subTest(diamonds=diamonds):
+        for diamonds, expected in ((0, None), (2, "smelt_iron"), (4, "craft_diamond_gear")):
+            with self.subTest(diamonds=diamonds, expected=expected):
                 state.set_inventory({"items": [i for i in state.inventory["items"] if i["name"] != "diamond"]
                                      + [{"name": "diamond", "count": diamonds}]})
                 completed = {SMELTED, IRON_TOOLS}
                 candidates, _ = collect_objective_candidates(state, ledger=ledger, completed_advs=completed)
-                self.assertNotIn("mine_diamond", {c.goal_id for c in candidates})
+                ids = {c.goal_id for c in candidates}
+                self.assertNotIn("mine_diamond", ids)
+                self.assertEqual("shiny_gear" in ids, expected is not None)
                 valid, _ = validate_objective({"goal_id": "shiny_gear"}, state, ledger=ledger, completed_advs=completed)
-                self.assertEqual(valid, diamonds == 4)
+                self.assertEqual(valid, expected is not None)
                 planner = CampaignPlanner(strategy="rule", ledger=ledger)
                 planner.rules.completed_advancements.update(completed)
                 skill, _ = planner.rules.for_objective("shiny_gear").expand_objective_skill(state)
-                self.assertEqual(skill.name if skill else None, "craft_diamond_gear" if diamonds == 4 else None)
+                self.assertEqual(skill.name if skill else None, expected)
 
     def test_lava_requires_a_local_dimension_source_and_spare_before_crafting_bucket(self):
         ledger = (GOAL_MAP["lava_bucket"],)
