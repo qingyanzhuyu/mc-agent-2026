@@ -143,7 +143,9 @@ def bed_window_pause(skill_name, error, status):
                           searched_volume="当前主世界 /status 昼夜快照", wake_on=wake_on)
 
 
-def choose_sleep_priority(rules, state, st, *, collect_food_first=False, first_iron=False):
+def choose_sleep_priority(
+    rules, state, st, *, collect_food_first=False, first_iron=False, sealed_stance=False,
+):
     from .policy import PlanDecision
 
     if bed_reclaim_ready(state, st):
@@ -160,8 +162,10 @@ def choose_sleep_priority(rules, state, st, *, collect_food_first=False, first_i
     if not repeat and is_goal_stopped_out(goal, rules.ep_goal_fails, rules.ep_goal_elapsed):
         return None
     bound = memo_for(state).get_respawn_bed()
-    if bound is not None and (not st.get("pos") or math.dist(st["pos"], block_center(bound["pos"])) > 48):
-        return None
+    bound_dist = None
+    if bound is not None:
+        if not st.get("pos") or (bound_dist := math.dist(st["pos"], block_center(bound["pos"]))) > 48:
+            return None
     sheltered = state.is_in_sealed_shelter()
     existing = (_held_bed(state) or _nearby_known_bed(state, st)) if sheltered else has_existing_bed(state)
     ready = (
@@ -177,6 +181,9 @@ def choose_sleep_priority(rules, state, st, *, collect_food_first=False, first_i
             return None
         else:
             if (skill := rules._try_make(goal.skill, {**goal.args_dict, "repeat": repeat}, state)) is not None:
+                if sealed_stance and bound_dist is not None and bound_dist > 6:
+                    card_hit("C-865", "封口洞内跳过 6 格外的已绑定重生床")
+                    return None
                 if collect_food_first and has_ready_food_lease(state):
                     pickup = rules._try_make("gather_food", {"target_restore": TWO_DAY_FOOD_RESTORE, "hunt": False}, state)
                     if pickup is not None:

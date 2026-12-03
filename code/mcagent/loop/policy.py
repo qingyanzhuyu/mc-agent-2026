@@ -3750,6 +3750,7 @@ class RulePlanner:
             self.refresh_environment_blocks(state)
         if not self.target_goal and (sleep := choose_sleep_priority(
             self, state, state.snapshot(), first_iron=self.first_iron_rush(state),
+            sealed_stance=not info.get("opening"),
         )) is not None:
             return sleep.skill.name
         work = self._select_shelter_work(state, state.snapshot(), info, now=now)
@@ -3758,7 +3759,9 @@ class RulePlanner:
     def _choose_shelter_work(self, state: State, st: Mapping[str, Any], info: dict) -> PlanDecision:
         opening = info.get("opening") or should_open_shelter(state, st)
         if not self.target_goal and not info.get("opening") and not shelter_hazard(state, st):
-            if (sleep := choose_sleep_priority(self, state, st, first_iron=self.first_iron_rush(state))) is not None:
+            if (sleep := choose_sleep_priority(
+                self, state, st, first_iron=self.first_iron_rush(state), sealed_stance=True,
+            )) is not None:
                 return sleep
         if opening:
             if (leave := self._try_make("night_shelter", {}, state)) is not None:
