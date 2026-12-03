@@ -21,7 +21,7 @@ from .items import AIR, NAV_FAIL_CODES, PICKAXE_ORDER, PLACEABLE_BLOCKS, bare
 from .mine_return import record_mine_trail
 from .mine_shaft import (
     DIAMOND_LAYER_Y, branch_mine_level, column_has_water,
-    navigate_to_shaft, plug_or_detour_water,
+    horizontal_step, navigate_to_shaft, plug_or_detour_water, safe_horizontal_cell,
 )
 from .mining import SOLID_SUPPORT, MineStepUnsafe, MiningToolUnavailable, mine_step, try_craft_spare_iron_pick
 from .mining_terrain import mining_block, section_mining_blocks
@@ -49,6 +49,8 @@ _CLEAR_FAIL_CODES = frozenset({
 _MAX_ORES = 24
 _MIN_Y = DIAMOND_LAYER_Y
 _DEEP_BRANCH_Y = -48
+_MAX_HOLLOW_DETOURS = 3
+_DETOUR_ROCK = SOLID_SUPPORT - DIAMOND_ORES
 _PROSPECT_BUDGET_S = 420.0  # Match the mine_diamond GoalSpec attempt budget.
 _SCAN_RADIUS = 32
 
@@ -503,6 +505,7 @@ class MineDiamond(Skill):
         tried_ores = set()
         surveyed_bonus = False
         descent_stopped = False
+        hollow_detours = 0
         branches_done = 0
         mark_extended_branch = False
         branch_hits = []
@@ -524,6 +527,29 @@ class MineDiamond(Skill):
             if changed or cell != lava_stance:
                 _remember_lava(ex, state, memo, status, seen_lava)
                 lava_stance = cell
+
+        def record_advance(pos, *, hollow_detour=False):
+            nonlocal heading
+            previous = path[-1]
+            cell = _cell(pos)
+            path.append(cell)
+            waypoints.append(pos)
+            visited_columns.add((cell[0], cell[2]))
+            heading = self._normalize_heading(cell[0] - previous[0], cell[2] - previous[2], heading)
+            # The fallback trail is not connected to the primary shaft entrance.
+            if memo is None or bypass_shaft:
+                return
+            shaft = memo.get_mine_shaft(dimension="overworld")
+            if shaft is None:
+                memo.set_mine_shaft(path[0], dimension="overworld",
+                                    lowest_y=cell[1], lowest_pos=cell, heading=heading)
+            elif hollow_detour and tuple(shaft["lowest_pos"]) == previous:
+                # update_mine_shaft only replaces lowest_pos on a strictly lower Y.
+                memo.set_mine_shaft(shaft["entry"], dimension="overworld", lowest_y=cell[1],
+                                    lowest_pos=cell, heading=heading, branch_index=shaft["branch_index"])
+            else:
+                memo.update_mine_shaft(dimension="overworld",
+                                       lowest_y=cell[1], lowest_pos=cell, heading=heading)
 
         def observe_branch_stance():
             nonlocal mark_extended_branch
@@ -736,10 +762,18 @@ class MineDiamond(Skill):
                             ex, state, origin, path, visited_columns, heading, prospect_lava,
                         ))
                     )
+                    if step is None and not stop_descent:
+                        status = _safe_status(ex, state, "overworld")
+                        origin = _cell(status["pos"])
+                        if origin == path[-1] and origin[1] > _DEEP_BRANCH_Y and hollow_detours < _MAX_HOLLOW_DETOURS:
+                            hollow_detours += 1
+                            ore_hint = next((ore for ore in ores if ore not in tried_ores and ore not in memo_ore_cells), None)
+                            step = yield from within_budget(self._detour_around_hollow(
+                                ex, state, path, visited_columns, heading, prospect_lava,
+                                record_advance, ore_hint=ore_hint,
+                            ))
+                            origin = path[-1]
                     if step is None:
-                        if not stop_descent:
-                            status = _safe_status(ex, state, "overworld")
-                            origin = _cell(status["pos"])
                         if origin == path[-1] and origin[1] <= _DEEP_BRANCH_Y:
                             branches_done += 1
                             mark_extended_branch = branches_done > 2 or origin[1] > -54
@@ -768,32 +802,12 @@ class MineDiamond(Skill):
                         continue
                     if step is False:
                         continue  # A fresh scan found a new reachable diamond face during the cut.
-                    path.append(_cell(step))
-                    waypoints.append(step)
-                    visited_columns.add((path[-1][0], path[-1][2]))
-                    heading = self._normalize_heading(path[-1][0] - origin[0], path[-1][2] - origin[2], heading)
+                    record_advance(step)
                     if path[-1][1] < origin[1]:
                         stairs += 1
                         lowest_y = min(lowest_y, path[-1][1])
                         if stairs == 25:
                             card_hit("C-324", "超过原 24 级截断并确认第 25 级落脚")
-                    # The fallback trail is not connected to the primary shaft entrance.
-                    if memo is not None and not bypass_shaft:
-                        if memo.get_mine_shaft(dimension="overworld") is None:
-                            memo.set_mine_shaft(
-                                path[0],
-                                dimension="overworld",
-                                lowest_y=path[-1][1],
-                                lowest_pos=path[-1],
-                                heading=heading,
-                            )
-                        else:
-                            memo.update_mine_shaft(
-                                dimension="overworld",
-                                lowest_y=path[-1][1],
-                                lowest_pos=path[-1],
-                                heading=heading,
-                            )
                     if started_with_two_iron and path[-1][1] <= DEEP_DESCENT_TARGET_Y < origin[1]:
                         _fresh_inventory(ex, state)
                         _, wear = _terrain_pick_stock(state)
@@ -842,6 +856,69 @@ class MineDiamond(Skill):
             return (0, 1 if dz > 0 else -1)
         return fallback
 
+    def _detour_around_hollow(
+        self, ex, state, path, visited_columns, heading, prospect_lava, record_advance, *,
+        ore_hint, max_steps=4,
+    ):
+        """Find a dry same-level route to a new descent, without plugging water or revisiting columns."""
+        known_air = {_above(cell, dy) for cell in path for dy in (0, 1)}
+        for n in range(max_steps):
+            origin = path[-1]
+            x, y, z = origin
+            forward = (heading if ore_hint is None
+                       else self._normalize_heading(ore_hint[0] - x, ore_hint[2] - z, heading))
+            hx, hz = forward
+            for dx, dz in (forward, (-hz, hx), (hz, -hx), (-hx, -hz)):
+                column = (x + dx, z + dz)
+                if column in visited_columns:  # Includes the most recent approach column.
+                    continue
+                target = (column[0], y, column[1])
+                if not safe_horizontal_cell(
+                    ex, target, solid=_DETOUR_ROCK, avoid_caves=True, known_air=known_air,
+                    player_cell=origin, force=True,
+                ):
+                    continue
+                cuts = tuple(_above(target, dy) for dy in (1, 0))
+                blocks = [observe_block(ex, cell) for cell in cuts]
+                if any(block.get("diggable") is False and _dry_name(block) not in AIR for block in blocks):
+                    continue
+                picks = yield from _terrain_picks(ex, state, [_dry_name(block) for block in blocks], path=path, cuts=cuts)
+                if _cell(_safe_status(ex, state, "overworld")["pos"]) != origin:
+                    raise Replan("中层绕洞开凿前站位变化，停止掘进")
+                try:
+                    with closing(horizontal_step(
+                        ex, state, target, allowed_picks=picks, solid=_DETOUR_ROCK,
+                        avoid_caves=True, plug_caves=False, known_air=known_air,
+                    )) as flow:
+                        for action in flow:
+                            yield action
+                            if action["op"] != "move_to" and _cell(_safe_status(ex, state, "overworld")["pos"]) != origin:
+                                raise Replan("中层绕洞开凿时站位变化，停止掘进")
+                except MineStepUnsafe as exc:
+                    if exc.stage != "cut" or _cell(_safe_status(ex, state, "overworld")["pos"]) != origin:
+                        raise
+                    continue
+                status = _safe_status(ex, state, "overworld")
+                if _cell(status["pos"]) != target:
+                    raise Replan("中层绕洞未确认目标落脚格，停止掘进")
+                heading = (dx, dz)
+                record_advance(status["pos"], hollow_detour=True)
+                if n == 0:
+                    card_hit("C-441", "中层下阶受阻后确认干地水平绕行落脚")
+                known_air.update((target, _above(target, 1)))
+                prospect_lava(status, changed=True)
+                step = yield from self._down_step(
+                    ex, state, target, path, visited_columns, heading, prospect_lava, recover_water=False,
+                )
+                if step is not None:
+                    if step is not False:
+                        card_hit("C-441", "中层绕洞后确认恢复下阶")
+                    return step
+                break
+            else:
+                break
+        return None
+
     def _cut_descent(self, ex, state, origin, path, visited_columns, landing, prospect_lava):
         column = (landing[0], landing[2])
         cuts = tuple(_above(landing, dy) for dy in (0, 1, 2))
@@ -876,7 +953,7 @@ class MineDiamond(Skill):
             raise Replan("下一级落脚或回程阶梯支撑未确认，停止下探")
         return dest
 
-    def _down_step(self, ex, state, origin, path, visited_columns, heading, prospect_lava):
+    def _down_step(self, ex, state, origin, path, visited_columns, heading, prospect_lava, *, recover_water=True):
         x, y, z = origin
         dirs = (heading, *(d for d in CARDINALS if d != heading))
         try:
@@ -912,7 +989,7 @@ class MineDiamond(Skill):
                 if exc.stage == "move" or _cell(_safe_status(ex, state, "overworld")["pos"]) != origin:
                     raise
                 continue
-        if any(
+        if recover_water and any(
             (x + dx, z + dz) not in visited_columns
             and column_has_water(ex, [x + dx, y - 1, z + dz])
             for dx, dz in dirs
