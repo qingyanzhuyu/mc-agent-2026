@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Callable, Collection, Generator, Mapping, Sequence
+from dataclasses import dataclass, field
 from itertools import pairwise
 from typing import Any
 
@@ -956,6 +957,17 @@ def _scan_and_collect_bonus(
         raise MineStepUnsafe("budget", "支道余量不足，停止顺采")
     return []
 
+
+@dataclass
+class BranchProgress:
+    """Excavation evidence shared by successive fishbones on one level."""
+
+    known_air: set[Cell] = field(default_factory=set)
+    cut_cells: int = 0
+    cut_failed: bool = False
+    turn: tuple[int, int] | None = None
+
+
 def branch_mine_level(
     ex: Executor, state: State, *, level_y: int, target_ores: Collection[str],
     bonus_ores: Collection[str] = (), allowed_picks: frozenset[str] = STONE_OR_BETTER_PICKS,
@@ -971,6 +983,8 @@ def branch_mine_level(
     on_landing: Callable[[Cell, Cell], None] | None = None,
     track_primary_shaft: bool = True,
     excluded_bonus_ores: Collection[str] = (),
+    heading_override: tuple[int, int] | None = None,
+    progress: BranchProgress | None = None,
 ) -> Generator[dict, None, list[list[int]]]:
     """在固定 Y 矿层执行鱼骨挖矿法：左右支道各挖 `max_length`（默认 16）格，回主干道后沿脊柱推进 `rib_spacing`（默认 3）格。
 
@@ -981,21 +995,24 @@ def branch_mine_level(
     before_dig(cell) 返回 False 时抛 MineStepUnsafe("budget")，不另开支道。
     on_landing(origin, dest) 仅报告确认的向外步进，不报告顺采绕行或返回主干道。
     独立备用矿道传 track_primary_shaft=False，不读写主井档案。
+    progress 跨轮复用已核验的矿道空气；只有确实挖开且踏入的新格计入 cut_cells。
+    脊柱原地受阻时，turn 指向走通较远的肋骨；无可走肋骨则回头试未探的方向。
     """
     memo = memo_for(state) if track_primary_shaft else None
     shaft = {}
     if memo is not None:
         shaft = resolve_shaft_entry(ex, state, dimension=dimension)
         memo.next_mine_branch(level_y, dimension=dimension)
-    hx, hz = map(int, shaft.get("heading") or (1, 0))
+    hx, hz = heading_override or tuple(map(int, shaft.get("heading") or (1, 0)))
     if (hx, hz) not in CARDINALS:
         hx, hz = (1, 0)
     left_dir, right_dir = (-hz, hx), (hz, -hx)
     _, spine_node = _cur_cell(ex, state)
-    known_air_cells: set[Cell] = {
-        (spine_node[0], spine_node[1], spine_node[2]),
-        (spine_node[0], spine_node[1] + 1, spine_node[2]),
-    }
+    known_air_cells = progress.known_air if progress is not None else set()
+    known_air_cells.update((spine_node, (spine_node[0], spine_node[1] + 1, spine_node[2])))
+    if progress is not None:
+        progress.turn = None
+        progress.cut_failed = False
     for key in ("entry", "lowest_pos"):
         raw_p = shaft.get(key)
         if isinstance(raw_p, (list, tuple)) and len(raw_p) >= 3:
@@ -1054,7 +1071,7 @@ def branch_mine_level(
             ):
                 recovered_straight = False
                 if column_has_water(ex, [next_cell[0], next_cell[1] - 1, next_cell[2]]):
-                    if prepare_picks is not None or before_dig is not None:
+                    if prepare_picks is not None or before_dig is not None or progress is not None:
                         break
                     ok, _ = yield from plug_or_detour_water(
                         ex, state, cur_cell, direction, solid=solid, allowed_picks=allowed_picks,
@@ -1090,15 +1107,21 @@ def branch_mine_level(
             ))
             if picks is None:
                 break
+            cut = False
             try:
-                yield from horizontal_step(
+                for step in horizontal_step(
                     ex, state, next_cell, allowed_picks=picks, solid=solid,
                     avoid_caves=True, plug_caves=before_dig is None, known_air=known_air_cells,
                     before_dig=before_dig, protected=protected_shaft if before_dig is not None else (),
-                )
+                ):
+                    if progress is not None and step["op"] == "dig":
+                        cut |= bare((step.get("result") or {}).get("dug")) in solid
+                    yield step
             except MineStepUnsafe as err:
                 if err.stage == "budget":
                     raise
+                if progress is not None and err.stage == "cut":
+                    progress.cut_failed = True
                 if observe_stance is not None:
                     if err.stage != "cut":
                         raise
@@ -1110,6 +1133,8 @@ def branch_mine_level(
             known_air_cells.add((next_cell[0], next_cell[1], next_cell[2]))
             known_air_cells.add((next_cell[0], next_cell[1] + 1, next_cell[2]))
             steps_done = step_idx + 1
+            if progress is not None and cut:
+                progress.cut_cells += 1
             if on_landing is not None:
                 if before_dig is None:
                     landed, here = _cur_cell(ex, state)
@@ -1129,10 +1154,11 @@ def branch_mine_level(
         if cur_cell == node:
             return True
         dest = [node[0] + 0.5, float(node[1]), node[2] + 0.5]
-        strict = observe_stance is not None or before_dig is not None
+        guarded_return = before_dig is not None or progress is not None
+        strict = observe_stance is not None or guarded_return
         scope, epoch = state.world_scope(), ex._preempt_epoch
         try:
-            res = _bounded_move_to(ex, dest, rng=0 if before_dig is not None else 0.5 if strict else 1, timeout=20.0)
+            res = _bounded_move_to(ex, dest, rng=0 if guarded_return else 0.5 if strict else 1, timeout=20.0)
             yield rec("move_to", res, pos=dest, reason="herringbone_return_spine")
         except Replan as err:
             if _is_preemption(err) or strict:
@@ -1140,7 +1166,7 @@ def branch_mine_level(
             return False
         after, after_cell = _cur_cell(ex, state)
         if strict:
-            if after_cell != node or (before_dig is not None and (
+            if after_cell != node or (guarded_return and (
                 not _same_world(start, after) or not _grounded_dry(after)
                 or res.get("interrupted_by") or res.get("dimension_changed")
                 or state.world_scope() != scope or ex._preempt_epoch != epoch
@@ -1170,6 +1196,10 @@ def branch_mine_level(
     # 3) 返回主干道节点 -> 沿脊柱推进 rib_spacing（默认 3 格，两翼支道间保留 2 格实心岩壁不漏矿）
     if not (yield from _return_to_spine(spine_node)):
         return []
+    if progress is not None:
+        left_reach = abs(after_left[0] - spine_node[0]) + abs(after_left[2] - spine_node[2])
+        right_reach = abs(after_right[0] - spine_node[0]) + abs(after_right[2] - spine_node[2])
+        progress.turn = (left_dir if left_reach >= right_reach else right_dir) if rib_dug else (-hx, -hz)
     # 若两侧均未开凿且左右相邻完全悬空无实体岩壁（如 1 格宽孤立矿桥），不再盲目沿脊柱前推。
     if not rib_dug:
         perp_cells = [
@@ -1184,6 +1214,8 @@ def branch_mine_level(
         return hits
 
     _, end_cell = _cur_cell(ex, state)
+    if progress is not None and end_cell != spine_node:
+        progress.turn = None
     if memo is not None and end_cell != spine_node:
         memo.update_mine_shaft(dimension=dimension, lowest_y=end_cell[1], lowest_pos=end_cell)
     return []

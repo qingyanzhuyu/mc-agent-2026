@@ -23,7 +23,8 @@ from mcagent.skills import reach
 from mcagent.skills.field import LocalMoveMiss, _KNOWN_SUPPORT, _standable_cell, move_local
 from mcagent.skills.furnace_lease import lease_book_for
 from mcagent.skills.iron import (
-    SmeltIron, _OreExclusions, _UnsafeOreBatch, _cool_iron_route, _exhausted_shafts_for, reset_iron_memo,
+    TRIP_MINING_SECONDS, SmeltIron, _OreExclusions, _UnsafeOreBatch, _cool_iron_route,
+    _exhausted_shafts_for, _prospect_step_limit, reset_iron_memo,
 )
 from mcagent.skills.iron_gear import CraftIronGear
 from mcagent.skills.iron_lava import FillLavaBucket
@@ -127,6 +128,29 @@ class ProspectingWorld(IronWorld):
         result["blocks"] = [b for b in result["blocks"]
                             if self.exposed_after.get(tuple(b["pos"])) not in self.blocks]
         return result
+
+
+class IronBranchWorld(ProspectingWorld):
+    def __init__(self, *, ore=None, exposed_by=None, flooded_spine=False, blocks=None):
+        y = 16
+        if blocks is None:
+            blocks = {(x, by, z): "stone" for x in range(-17, 19) for by in range(y - 1, y + 4)
+                      for z in range(-17, 18) if (x, by, z) not in ((0, y, 0), (0, y + 1, 0))}
+        if ore is not None:
+            blocks[ore] = "iron_ore"
+        if flooded_spine:
+            blocks[(1, y, 0)] = "water"
+        super().__init__(blocks=blocks, exposed_after={ore: exposed_by} if ore is not None else {},
+                         views=[view(), view(output=1), view()])
+        self.st["pos"][1] = float(y)
+        self.pick_uses = 131
+
+    def inventory(self, timeout=10):
+        inventory = super().inventory(timeout)
+        for row in inventory["items"]:
+            if row["name"] == "stone_pickaxe":
+                row["durability"] = [self.pick_uses, 131]
+        return inventory
 
 
 class ProspectPickWorld(ProspectingWorld):
@@ -867,6 +891,91 @@ class SmeltIronTests(unittest.TestCase):
         self.assertEqual(SmeltIron().verify_done(state, {}), "")
         self.assertTrue(any(step["op"] == "window_act" for step in steps))
 
+    def test_start_below_iron_peak_has_no_descent_budget(self):
+        for long_trip in (False, True):
+            self.assertEqual(_prospect_step_limit(12, long_trip, high_shaft=False), 0)
+
+    def test_empty_first_fishbone_continues_on_same_level_and_smelts_second_rib_ore(self):
+        ore = (3, 16, 2)
+        world = IronBranchWorld(ore=ore, exposed_by=(3, 16, 1))
+        steps, _, state = self.run_skill(world, count=1)
+        digs = [tuple(step["pos"]) for step in steps if step["op"] == "dig"]
+        self.assertLess(digs.index((0, 16, 16)), digs.index((3, 16, 0)))
+        self.assertLess(digs.index((3, 16, 0)), digs.index(ore))
+        self.assertTrue(all(y >= 16 for _, y, _ in digs))
+        self.assertEqual(state.count("iron_ingot"), 1)
+        self.assertFalse(_exhausted_shafts_for(world, "overworld"))
+
+    def test_flooded_spine_turns_into_a_verified_rib_and_reaches_new_ore(self):
+        ore = (1, 16, 4)
+        world = IronBranchWorld(ore=ore, exposed_by=(1, 16, 3), flooded_spine=True)
+        ex, state = world.session()
+        steps = drive(SmeltIron(count=1, async_lease=False), ex, state, max_steps=600)
+        landings = [block_cell(step["pos"]) for step in steps if step["op"] == "move_to"]
+        self.assertIn((0, 16, 3), landings)
+        self.assertNotIn((1, 16, 0), landings)
+        self.assertEqual(world.blocks[(1, 16, 0)], "water")
+        self.assertEqual(state.count("iron_ingot"), 1)
+
+    def test_first_zero_round_checks_the_fourth_direction_before_exhaustion(self):
+        ore = (-3, 16, 1)
+        world = IronBranchWorld(ore=ore, exposed_by=(-3, 16, 0), flooded_spine=True)
+        for z in (-1, 1):
+            world.blocks[(0, 16, z)] = "bedrock"
+        steps, _, state = self.run_skill(world, count=1)
+        self.assertIn((-3, 16, 0), [block_cell(s["pos"]) for s in steps if s["op"] == "move_to"])
+        self.assertEqual(state.count("iron_ingot"), 1)
+        self.assertFalse(_exhausted_shafts_for(world, "overworld"))
+
+    def test_three_empty_fishbones_exhaust_the_shaft_only_after_new_horizontal_cuts(self):
+        world = IronBranchWorld()
+        ex, state = world.session()
+        with self.assertRaises(EnvBlocked) as blocked:
+            drive(SmeltIron(count=1), ex, state, max_steps=600)
+        feet_cuts = {tuple(args["pos"]) for op, args in world.calls if op == "dig" and args["pos"][1] == 16}
+        self.assertGreaterEqual(len(feet_cuts), 24)
+        self.assertIn((6, 16, 1), feet_cuts)
+        self.assertNotIn((9, 16, 1), feet_cuts)
+        self.assertEqual(blocked.exception.wake_on, "chunk_moved")
+        self.assertIn((0, 0), _exhausted_shafts_for(world, "overworld"))
+
+    def test_long_trip_keeps_shaft_when_only_nine_cells_are_cut_in_three_rounds(self):
+        world = IronBranchWorld()
+        for x in range(10):
+            for z in (-1, 1):
+                world.blocks[(x, 16, z)] = "bedrock"
+        ex, state = world.session()
+        with self.assertRaisesRegex(EnvBlocked, "保留原井") as blocked:
+            drive(SmeltIron(count=12), ex, state)
+        self.assertEqual(blocked.exception.wake_on, "cooldown")
+        self.assertEqual(block_cell(state.pos), (9, 16, 0))
+        self.assertFalse(_exhausted_shafts_for(world, "overworld"))
+
+    def test_long_trip_budget_can_stop_at_first_spine_end_without_exhausting_shaft(self):
+        for reason in ("时间边界", "返程耐久"):
+            with self.subTest(reason=reason):
+                world = IronBranchWorld()
+                ex, state = world.session()
+                move = world.move_to
+                with patch("mcagent.skills.iron.time.monotonic", return_value=100.0) as clock:
+                    def arrive(*args, pos, **kwargs):
+                        result = move(*args, pos=pos, **kwargs)
+                        if block_cell(pos) == (3, 16, 0):
+                            if reason == "时间边界":
+                                clock.return_value += TRIP_MINING_SECONDS
+                            else:
+                                world.pick_uses = 17
+                        return result
+
+                    world.move_to = arrive
+                    flow = SmeltIron(count=12)._prospect(ex, state, _OreExclusions(), in_reach_only=True)
+                    with self.assertRaisesRegex(EnvBlocked, reason):
+                        drive(flow, ex)
+                self.assertEqual(block_cell(state.pos), (3, 16, 0))
+                self.assertNotIn([3, 16, 1], [args["pos"] for op, args in world.calls if op == "dig"])
+                self.assertIn(12, {args["radius"] for op, args in world.calls if op == "find_blocks"})
+                self.assertFalse(_exhausted_shafts_for(world, "overworld"))
+
     @staticmethod
     def high_stair_blocks(first, last):
         return {(x, y, 0): "stone" for x in range(first, last + 1) for y in range(108 - x, 110)}
@@ -878,7 +987,7 @@ class SmeltIronTests(unittest.TestCase):
                 blocks = self.high_stair_blocks(1, x + extra) | {(0, 108, 0): "stone"}
                 blocks.update({(bx, y, z): "stone" for bx in range(x - 1, x + 2)
                                for y in range(bottom - 1, bottom + 3) for z in range(1, 5)})
-                world = IronWorld(blocks=blocks)
+                world = IronBranchWorld(blocks=blocks)
                 world.st["pos"][1] = 109.0
                 ex, state = world.session()
 
@@ -1222,8 +1331,8 @@ class SmeltIronTests(unittest.TestCase):
                 self.assertFalse(any(s["op"] == "craft" for s in steps[first_cut:]))
                 self.assertEqual(state.count("stone_pickaxe"), 1)
 
-    def test_prospecting_has_total_descent_budget_and_keeps_support(self):
-        start_y = 16
+    def test_prospect_from_above_peak_has_total_descent_budget_and_keeps_support(self):
+        start_y = 18
         blocks = {(x, y, 0): "stone" for x in range(1, 8)
                   for y in range(start_y - 1 - x, start_y)}
         world = IronWorld(blocks=blocks)

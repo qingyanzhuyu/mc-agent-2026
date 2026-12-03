@@ -51,6 +51,7 @@ from .mine_return import (
 )
 from .mine_return import _entry_cooling as trail_entry_cooling
 from .mine_shaft import (
+    BranchProgress,
     DEEP_SHAFT_MAX_Y, DEEP_SHAFT_MIN_DROP, branch_mine_level, column_has_water, column_touches_natural_cave,
     cool_shaft_entry, horizontal_step, navigate_to_shaft, plug_or_detour_water, remember_shaft_descent, saved_shaft_route,
     shaft_entry_cooling, shaft_entry_recently_blocked, shaft_waypoints,
@@ -136,6 +137,8 @@ PROSPECT_RADIUS = 8
 PROSPECT_WIDE_STRIDE = 4
 SHALLOW_IRON_Y = 16
 _IRON_BRANCH_MAX_Y = SHALLOW_IRON_Y + 3
+_IRON_BRANCH_ROUNDS = 3
+_IRON_BRANCH_EXHAUSTED_CELLS = 24
 MAX_PROSPECT_STEPS = 56
 _HIGH_SHAFT_Y = 72
 _IRON_BAND_TOP = SHALLOW_IRON_Y + 8
@@ -1373,14 +1376,20 @@ class _TripRetreat(EnvBlocked):
                          searched_volume="当前干燥矿道与已核验返路", wake_on="cooldown", retry_after_s=30.0)
 
 
+class _IronBranchIncomplete(EnvBlocked):
+    """The search did not justify leaving or exhausting this shaft."""
+
+
 def _prospect_step_limit(start_y: int, long_trip: bool, *, high_shaft: bool) -> int:
     if high_shaft:
         # Landings can include backtracking or a small stance adjustment.
         return max(MAX_PROSPECT_STEPS, start_y - SHALLOW_IRON_Y + 8)
+    if start_y <= SHALLOW_IRON_Y:
+        return 0
     if long_trip:
         return min(112, max(MAX_PROSPECT_STEPS, start_y - SHALLOW_IRON_Y + 8))
     depth = start_y - SHALLOW_IRON_Y
-    return min(MAX_PROSPECT_STEPS, max(PROSPECT_STEPS, depth + 4 if depth > 0 else depth))
+    return min(MAX_PROSPECT_STEPS, max(PROSPECT_STEPS, depth + 4))
 
 
 def _near_high_shaft(state: State, shaft: dict | None, cur: Cell) -> bool:
@@ -2109,7 +2118,8 @@ class SmeltIron(Skill):
                 self._furnace_phase = True
                 error = error or err
                 yield rec("iron_trip_smelt_deferred", reason=str(err))
-        if (error is not None and (self._trip_underground or len(self._trip_walked) > 1)
+        if (error is not None and not isinstance(error, _IronBranchIncomplete)
+                and (self._trip_underground or len(self._trip_walked) > 1)
                 and (self._trip_exit_y is None or state.pos[1] < self._trip_exit_y - 4)
                 and not self._trip_interrupted(ex, state) and refresh_worksite(ex, state) is not None):
             card_hit("C-237", "触线保存炉内进度后沿现有矿道返程")
@@ -2730,6 +2740,7 @@ class SmeltIron(Skill):
         in_reach_only: bool, checked_wide_shallow: bool = False,
     ) -> Iterator[dict]:
         # API §3.3 只返回暴露矿，不能据空扫描断言环境无矿。
+        prospect_started = time.monotonic()
         high_shaft = _high_iron_context(state, block_cell(state.pos))
         if not high_shaft and not in_reach_only:
             candidates = self._ore_candidates(ex, state, radius=64, excluded=excluded)
@@ -3470,6 +3481,7 @@ class SmeltIron(Skill):
 
         cur_end = tuple(map(math.floor, (state.refresh_status(ex.client, max_age_s=0).get("pos") or state.pos)))
         branch_empty = False
+        incomplete_branch = False
         branch_top = _IRON_BAND_TOP if high_shaft else _IRON_BRANCH_MAX_Y
         searched_layer = not (water_blocked or local_blocked or cave_limited) and cur_end[1] <= branch_top
         if searched_layer:
@@ -3477,53 +3489,98 @@ class SmeltIron(Skill):
                 stance = state.st if state.st.get("pos") is not None else state.pos
                 return excluded.blocks_walk(ex, stance, cell)
 
-            options = {}
+            progress = BranchProgress() if cur_end[1] <= SHALLOW_IRON_Y else None
+            heading_override = None
+            zero_rounds = 0
+            round_start = cur_end
+            track_shaft = track_primary and cur_end == block_cell(waypoints[-1])
+            deadline = self._trip_deadline if long_trip else prospect_started + TRIP_MINING_SECONDS
             branch_stop = None
-            if long_trip:
-                yield from self._trip_checkpoint(ex, state, excluded.points)
-                if self._trip_total(state) >= self.args["count"]:
-                    return []
 
-                def guard_branch(cell):
-                    nonlocal branch_stop
-                    try:
+            def observe_branch():
+                _check_ore_context(ex, state, prospect_epoch, trail_scope)
+                st = state.st
+                if (st.get("alive") is False or st.get("ready") is False or not _batch_footing(st)
+                        or block_cell(state.pos)[1] != cur_end[1]):
+                    raise _TripRetreat("支道未确认在原矿层干燥落脚，停止续挖")
+                if time.monotonic() >= deadline:
+                    raise _TripRetreat("达到采掘时间边界，停止鱼骨续挖")
+                if not long_trip and (reason := _iron_work_block(state, st)):
+                    raise _TripRetreat(reason)
+
+            def guard_branch(cell):
+                nonlocal branch_stop
+                try:
+                    if long_trip:
                         yield from self._trip_guard(ex, state, cuts=1, protected=(cell,), prepare=False)
-                    except _TripRetreat as err:
-                        branch_stop = err
-                        return False
-                    return True
+                    else:
+                        observe_branch()
+                        if sum(trip_picks(state)) <= MIN_EXIT_USES:
+                            raise _TripRetreat("继续开凿支道将耗尽返程耐久")
+                except _TripRetreat as err:
+                    branch_stop = err
+                    return False
+                return True
 
-                yield from self._trip_guard(ex, state, cuts=2, protected=self._trip_protected())
-                options = dict(before_dig=guard_branch, on_landing=self._trip_landing,
-                               collect_bonus=self._trip_first_ingot)
+            if not long_trip and not high_shaft and start_y <= SHALLOW_IRON_Y:
+                card_hit("C-570", "已在铁矿峰值或更低层，跳过向下斜挖")
             if high_shaft and cur_end[1] > _IRON_BRANCH_MAX_Y:
                 card_hit("C-345", "在主产带内以实际井底高度展开平推")
             elif cur_end[1] > SHALLOW_IRON_Y:
                 card_hit("C-459", "在 Y=17–19 的实际落点尝试支矿")
-            try:
-                branch_ores = yield from branch_mine_level(
-                    ex,
-                    state,
-                    level_y=cur_end[1],
-                    target_ores=IRON_ORES,
-                    bonus_ores=_COAL_ORES,
-                    scan_radius=6 if long_trip else 16,
-                    max_length=16,
-                    scan_stride=3,
-                    dimension=dim,
-                    excluded=excluded.points | self._trip_protected() if long_trip else excluded.points,
-                    skip_target=skip_target if excluded.caves else None,
-                    track_primary_shaft=track_primary and cur_end == block_cell(waypoints[-1]),
-                    excluded_bonus_ores=COPPER_ORE_FAMILY,
-                    **options,
-                )
-            except MineStepUnsafe as err:
-                if branch_stop is not None and err.stage == "budget":
-                    raise branch_stop from err
-                raise
-            if branch_ores or state.count("raw_iron") >= 1 or state.count("raw_iron_block") >= 1:
-                return branch_ores
-            branch_empty = True
+            for round_index in range(_IRON_BRANCH_ROUNDS if progress is not None else 1):
+                if long_trip:
+                    yield from self._trip_checkpoint(ex, state, excluded.points)
+                    if self._trip_total(state) >= self.args["count"]:
+                        return []
+                    yield from self._trip_guard(ex, state, cuts=2, protected=self._trip_protected())
+                    card_hit("C-570", "长趟鱼骨使用半径 12 扫描暴露矿")
+                if progress is not None:
+                    observe_branch()
+                    previous_cuts = progress.cut_cells
+                    if round_index:
+                        card_hit("C-570", "脊柱受阻后改向续挖鱼骨" if progress.turn
+                                 else "从已推进的脊柱端点续挖鱼骨")
+                try:
+                    branch_ores = yield from branch_mine_level(
+                        ex,
+                        state,
+                        level_y=cur_end[1],
+                        target_ores=IRON_ORES,
+                        bonus_ores=_COAL_ORES,
+                        scan_radius=12 if long_trip else 16,
+                        max_length=16,
+                        scan_stride=3,
+                        dimension=dim,
+                        excluded=excluded.points | self._trip_protected() if long_trip else excluded.points,
+                        skip_target=skip_target if excluded.caves else None,
+                        track_primary_shaft=track_shaft,
+                        excluded_bonus_ores=COPPER_ORE_FAMILY,
+                        collect_bonus=not long_trip or self._trip_first_ingot,
+                        on_landing=self._trip_landing if long_trip else None,
+                        before_dig=guard_branch if long_trip or progress is not None else None,
+                        observe_stance=observe_branch if progress is not None else None,
+                        heading_override=heading_override,
+                        progress=progress,
+                    )
+                except MineStepUnsafe as err:
+                    if branch_stop is not None and err.stage == "budget":
+                        raise branch_stop from err
+                    raise
+                if branch_ores or self.has_iron_input(state):
+                    return branch_ores
+                if progress is None:
+                    break
+                end_cell = block_cell(state.pos)
+                observe_branch()
+                stalled = not progress.cut_failed and end_cell == round_start and progress.cut_cells == previous_cuts
+                zero_rounds = zero_rounds + 1 if stalled else 0
+                if zero_rounds == 2:
+                    break
+                heading_override = progress.turn or heading_override
+                round_start = end_cell
+            branch_empty = progress is None or progress.cut_cells >= _IRON_BRANCH_EXHAUSTED_CELLS or zero_rounds == 2
+            incomplete_branch = not branch_empty
 
         end = tuple(map(math.floor, state.pos))
         if water_blocked:
@@ -3567,17 +3624,20 @@ class SmeltIron(Skill):
                 card_hit("C-113", "未达有效下探门槛，不标记区块耗尽")
         scan_scope = (f"浅壁半径 {_HIGH_ORE_RADIUS}" if high_shaft else
                       f"仅查近场 {MINING_REACH} 格" if in_reach_only else "半径 32/64")
-        raise EnvBlocked(
+        blocked = _IronBranchIncomplete if incomplete_branch else EnvBlocked
+        raise blocked(
             f"{scan_scope} 内未找到可采的暴露铁矿，"
             f"安全阶梯探矿仍未发现（Y={start_y} 到 {end[1]}，走完 {completed_steps}/{max_steps} 级，"
             f"浅矿目标 Y≈{SHALLOW_IRON_Y}）；"
-            + ("保留原井，等待续挖" if incomplete_high else
+            + ("保留原井，等待续挖" if incomplete_high or incomplete_branch else
                "可换附近起挖柱位" if local_blocked else "需换区域探索"),
             missing_predicate="exposed_iron",
             searched_volume=(f"起点 {start} 暴露矿扫描{scan_scope}；"
                              f"跳过 {len(excluded.points)} 个已试矿点与 {len(excluded.caves)} 个洞簇；"
                              f"至 {end} 阶梯 {completed_steps}/{max_steps} 级"),
-            wake_on="cell_or_inventory_changed" if local_blocked else "chunk_moved",
+            wake_on=("cooldown" if incomplete_branch else "cell_or_inventory_changed" if local_blocked
+                     else "chunk_moved"),
+            retry_after_s=30.0 if incomplete_branch else 0.0,
         )
 
     def _skip_uncollected_ore(self, ex, state, pos, vein, previous_loss, candidates, excluded: _OreExclusions):
