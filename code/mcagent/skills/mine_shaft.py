@@ -5,6 +5,7 @@
 """
 from __future__ import annotations
 
+import logging
 import math
 from collections.abc import Callable, Collection, Generator, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -15,7 +16,7 @@ from ..cardhit import card_hit
 from ..runtime import EnvBlocked, Executor, Replan, State
 from .base import failure, rec
 from .field import settle_local_status
-from .items import AIR, STONE_OR_BETTER_PICKS, bare, pick_placeable
+from .items import AIR, NAV_FAIL_CODES, STONE_OR_BETTER_PICKS, bare, pick_placeable
 from .mine_return import (
     _dry_reentry_cells, _stair_edge, iron_reentry_stance_safe, record_mine_trail, recorded_mine_waypoints,
 )
@@ -30,6 +31,9 @@ from .mining_terrain import (
 from .nav import NavRouteBlocked, _move_hop, is_hop_cluster_blocked, move_segmented
 from .observations import fire_landing_blocked
 from .ore_ledger import (
+    _hurt as _ore_sweep_hurt,
+    _interrupted as _ore_sweep_interrupted,
+    _safe_status as _ore_sweep_safe_status,
     mine_reachable_ores_and_record,
     ore_category,
     ores_for_dimension,
@@ -38,6 +42,8 @@ from .ore_ledger import (
 from .sightline import DIG_EYE_REACH, block_cell, block_center, can_reach_block, eye_pos, eye_to_block_dist, voxel_line_cells
 from .voxel_cache import get_block_snapshot, track_local_mutation, voxel_cache_for
 from .world_memo import memo_for
+
+_LOG = logging.getLogger(__name__)
 
 Cell = tuple[int, int, int]
 IRON_LAYER_Y, DIAMOND_LAYER_Y = 16, -58
@@ -57,6 +63,7 @@ _GRAVITY_OR_UTILITY_BLOCKS: frozenset[str] = frozenset({
 })
 _FACES: tuple[Cell, ...] = ((1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0, -1))
 _DIG_FAIL_CODES = frozenset({"dig_unconfirmed", "out_of_reach", "protected_region"})
+_BONUS_NAV_MISSES = frozenset((*NAV_FAIL_CODES, "timeout", "read_timeout", "out_of_reach"))
 _ENTRY_CATEGORY = "mine_shaft_entry"
 _ENTRY_BLOCKED = "shaft_entry_blocked"
 _LEGACY_ENTRY_CATEGORY = "mine_shaft"
@@ -934,32 +941,55 @@ def _scan_and_collect_bonus(
 
     swept = False
     edited = False
-    for step in mine_reachable_ores_and_record(
-        ex, state, blocks=blocks_list, dimension=dim, excluded=bonus_excluded,
-        target_ores=target_set, allowed_picks=allowed_picks, max_mine=8, allow_step=True,
-        step_radius=6.0, vein_cap=12, before_dig=guard if before_dig is not None else None,
-        excluded_bonus_ores=excluded_bonus_ores,
-    ):
-        swept = True
-        if step.get("op") == "dig" and (pos := step.get("pos")) is not None:
-            tried_bonus.add(block_cell(pos))
-            result = step.get("result")
-            if isinstance(result, Mapping) and bare(result.get("dug")) == step.get("item"):
+    missed_ore = miss_code = miss_error = None
+    try:
+        for step in mine_reachable_ores_and_record(
+            ex, state, blocks=blocks_list, dimension=dim, excluded=bonus_excluded,
+            target_ores=target_set, allowed_picks=allowed_picks, max_mine=8, allow_step=True,
+            step_radius=6.0, vein_cap=12, before_dig=guard if before_dig is not None else None,
+            excluded_bonus_ores=excluded_bonus_ores,
+        ):
+            swept = True
+            if step.get("op") == "dig" and (pos := step.get("pos")) is not None:
+                tried_bonus.add(block_cell(pos))
+                result = step.get("result")
+                if isinstance(result, Mapping) and bare(result.get("dug")) == step.get("item"):
+                    edited = True
+                    if not result.get("warning"):
+                        card_hit("C-237", "沿已核验短路顺采支道伴生矿")
+            elif step.get("op") == "place":
                 edited = True
-                if not result.get("warning"):
-                    card_hit("C-237", "沿已核验短路顺采支道伴生矿")
-        elif step.get("op") == "place":
-            edited = True
-        yield step
-    if swept or vetoed:
+            elif (ore_pos := step.get("ore_pos")) is not None:
+                # The sweeper may handle the miss and retrace without raising.
+                missed_ore, miss_code = ore_pos, step["error_code"]
+            yield step
+    except Replan as err:
+        code, extra = failure(err)
+        if _ore_sweep_interrupted(err, code, extra) or not _same_descent_context(ex, state, scope, epoch):
+            raise
+        if code == "replan":
+            code = str(err).partition(":")[0].strip()
+        if code not in _BONUS_NAV_MISSES:
+            raise
+        miss_code, miss_error = code, err
+    if swept or vetoed or miss_code is not None:
         after, here = _cur_cell(ex, state)
-        if (here != cur_cell or state.world_scope() != scope or ex._preempt_epoch != epoch
+        if (here != cur_cell or not _same_descent_context(ex, state, scope, epoch)
                 or not _same_world(st, after) or not _grounded_dry(after)
+                or (miss_code is not None and (_ore_sweep_hurt(st, after)
+                                               or not _ore_sweep_safe_status(after, dim, grounded=True)))
                 or not dry_footing(ex, here, solid) or not safe_horizontal_cell(ex, here, solid=solid, force=True)):
+            if miss_error is not None:
+                raise miss_error
             raise Replan("支道顺采后未确认返回原有安全矿道格，停止延伸")
     if vetoed:
         card_hit("C-237", "保留返程耐久，停止顺采支道伴生矿")
         raise MineStepUnsafe("budget", "支道余量不足，停止顺采")
+    if miss_code is not None:
+        if missed_ore is not None:
+            tried_bonus.add(missed_ore)
+        _LOG.warning("支道顺采不可达（%s，矿格 %s），从 %s 继续开凿", miss_code, missed_ore, cur_cell)
+        card_hit("C-726", "跳过不可达伴生矿，从已核验的原脚格继续开凿")
     return [], edited
 
 

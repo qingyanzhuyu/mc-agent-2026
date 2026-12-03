@@ -801,13 +801,18 @@ def _walk_edge(
     # §4.1: range=0 requests the exact position; a partial landing is not safe.
     pos = list(dest)
     arrived = False
+    move_miss = None
     try:
         receipt = ex.move_to(pos=pos, rng=0, retries=0, timeout=5.0, stop_on=_STOP_ON)
     except (ApiError, Replan) as exc:
         code, extra = failure(exc)
-        yield rec("move_to", pos=pos, reason=reason, error_code=code)
+        step = rec("move_to", pos=pos, reason=reason, error_code=code)
+        if forbidden_floor is not None:
+            step["ore_pos"] = forbidden_floor
+        yield step
         if _interrupted(exc, code, extra) or code not in _WALK_MISSES:
             raise
+        move_miss = exc
     else:
         yield rec("move_to", receipt, pos=pos, reason=reason)
         _check_receipt(receipt)
@@ -825,7 +830,7 @@ def _walk_edge(
         card_hit("C-237", reason)
         return floor | landing
     if finish != start:
-        raise Replan("短步移动未确认预定落脚格")
+        raise Replan("短步移动未确认预定落脚格") from move_miss
     return None
 
 
