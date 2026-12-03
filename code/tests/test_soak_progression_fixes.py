@@ -119,9 +119,9 @@ class ProgressionFixesTests(unittest.TestCase):
         self.assertNotIn("raw_iron", dep)
 
     def test_unarmored_overworld_prioritizes_armor_over_nether_strider_and_allay(self):
-        """seg-24..31: after respawn (story/iron_tools done, no armor), obtain_armor beats ride_strider & allay."""
+        """After replacing the lost iron pick, iron armor still beats the strider and allay goals."""
         st = _make_state(
-            items={"stone_pickaxe": 1, "stone_sword": 1, "cooked_beef": 6, "furnace": 1, "raw_iron": 6},
+            items={"iron_pickaxe": 1, "stone_sword": 1, "cooked_beef": 6, "furnace": 1, "raw_iron": 6},
             is_day=True,
         )
         memo = memo_for(st)

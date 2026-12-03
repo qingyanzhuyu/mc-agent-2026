@@ -1,9 +1,10 @@
-"""Offline goal expansion for the shield and fish-bucket routes."""
+"""Offline goal expansion for early iron equipment and the fish-bucket route."""
 import unittest
 from unittest.mock import patch
 
-from mcagent.loop.goals import GOAL_MAP, rank_actionable_goals, survival_readiness_multiplier
+from mcagent.loop.goals import GOAL_MAP, is_goal_achieved, rank_actionable_goals, survival_readiness_multiplier
 from mcagent.loop.policy import RulePlanner
+from mcagent.planner.objective import collect_objective_candidates
 from mcagent.skills.base import _COOLDOWN
 from mcagent.skills.scripted_world import ScriptedWorld
 from mcagent.skills.testing import drive
@@ -12,6 +13,7 @@ from mcagent.skills.world_memo import memo_for
 _SMELTED = "minecraft:story/smelt_iron"
 _IRON_TOOLS = "minecraft:story/iron_tools"
 _SPARE_PICKS = {"iron_pickaxe": 1, "diamond_pickaxe": 1}
+_ARMOR = GOAL_MAP["obtain_armor"]
 
 
 class PostIronFastTrackTests(unittest.TestCase):
@@ -68,6 +70,54 @@ class PostIronFastTrackTests(unittest.TestCase):
         drive(skill, ex, state)
         world.assert_exhausted()
         return state
+
+    def test_without_a_pickaxe_armor_cannot_start_its_own_iron_trip(self):
+        planner = self.planner("iron_tools", "obtain_armor")
+        _, state = self.world({
+            "stone_pickaxe": 1, "furnace": 1, "coal": 1, "oak_log": 3,
+            "iron_ingot": 1, "leather": 7, "copper_ingot": 4,
+        }).session()
+
+        self.assert_next_skill(planner, state, "smelt_iron")
+        ranked = rank_actionable_goals(state, planner.active_goals, completed_advs=planner.completed_advancements)
+        self.assertEqual(ranked[0].root_goal.id, "iron_tools")
+        self.assertFalse(is_goal_achieved(_ARMOR, state))
+        skill, reason = planner.for_objective(_ARMOR.id).expand_objective_skill(state)
+        self.assertIsNone(skill, reason)
+        candidates, _ = collect_objective_candidates(
+            state, ledger=planner.ledger, completed_advs=planner.completed_advancements,
+        )
+        self.assertIn("iron_tools", {row.goal_id for row in candidates})
+        self.assertNotIn(_ARMOR.id, {row.goal_id for row in candidates})
+
+    def test_iron_boots_cannot_spend_the_first_pickaxe_budget(self):
+        planner = self.planner("iron_tools", "obtain_armor", completed=(_IRON_TOOLS,)).for_objective(_ARMOR.id)
+        _, state = self.world({"iron_ingot": 6, "stick": 2}).session()
+
+        # A past advancement does not replace a lost pickaxe.
+        ranked = rank_actionable_goals(
+            state, planner.active_goals, completed_advs=planner.completed_advancements, target_goal=_ARMOR.id,
+        )
+        self.assertNotIn(_ARMOR.id, {step.root_goal.id for step in ranked})
+        _, state = self.world({"iron_ingot": 7, "stick": 2}).session()
+        skill = self.assert_next_skill(planner, state, "craft_iron_gear")
+        self.assertEqual(skill.args["item"], "iron_boots")
+
+    def test_first_pickaxe_then_boots_from_the_remaining_four_ingots(self):
+        planner = self.planner("iron_tools", "obtain_armor")
+        world = self.world({"iron_ingot": 7, "stick": 2})
+
+        state = self.craft(planner, world, "iron_pickaxe", {"iron_ingot": 3, "stick": 2})
+        self.assertEqual(state.count("iron_ingot"), 4)
+        state = self.craft(planner, world, "iron_boots", {"iron_ingot": 4})
+        self.assertTrue(is_goal_achieved(_ARMOR, state))
+        self.assertEqual(state.count("iron_pickaxe"), 1)
+
+    def test_armor_completion_still_requires_an_iron_piece(self):
+        for item, achieved in (("leather_boots", False), ("copper_helmet", False), ("iron_helmet", True)):
+            with self.subTest(item=item):
+                _, state = self.world({item: 1}).session()
+                self.assertEqual(is_goal_achieved(_ARMOR, state), achieved)
 
     def test_funded_pickaxe_crafts_before_shield_and_leaves_spare_pick_reserve(self):
         planner = self.planner("iron_tools", "deflect_arrow")

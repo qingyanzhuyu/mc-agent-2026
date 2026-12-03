@@ -180,7 +180,7 @@ class Soak5hSeg01FixesTests(unittest.TestCase):
         """smelt_iron 已解锁但死后空包时，应自动回溯到 gather_wood 重建木镐->石镐->熔炉链。"""
         state = self._state_with_items({})
         planner = RulePlanner(
-            target_goal="obtain_armor",
+            target_goal="iron_tools",
             min_verified="offline",
             include_stages=GOAL_STAGES,
         )

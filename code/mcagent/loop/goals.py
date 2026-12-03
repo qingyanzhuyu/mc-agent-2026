@@ -26,6 +26,8 @@ from ..skills.furnace_lease import lease_book_for
 from ..skills.items import STONE_OR_BETTER_PICKS, bare, best_pickaxe, first_armor_trim_template
 from ..skills.mine_return import is_in_known_mine, mine_pick_prep_item
 from ..skills.night_shelter import is_night_shelter_window, safe_for_night_work
+from ..skills.pick_budget import IRON_PICK_INGOTS, iron_pick_count
+from ..skills.recipes import RECIPES
 from ..skills.sightline import block_center, eye_to_block_dist, feet_pos
 from ..skills.survival_camp import (
     _can_sleep_now, bed_planks_available, has_existing_bed, known_bed_for_sleep, needs_wool_for_bed,
@@ -55,6 +57,8 @@ DEFAULT_CAMPAIGN_STAGES: tuple[str, ...] = ("candidate", "graduated", "live")
 OFFICIAL_CAMPAIGN_STAGES: tuple[str, ...] = ("graduated", "live")
 GOAL_TIERS: tuple[str, ...] = ("T0_PREP", "T1", "T2", "T3", "T4_PREP", "T4")
 PICKAXE_PREP_GOAL = "prep_wooden_pickaxe"
+_IRON_BOOTS_INGOTS = dict(RECIPES["iron_boots"].ingredients)["iron_ingot"]
+_IRON_BOOTS_INPUT = f"iron_ingot>={_IRON_BOOTS_INGOTS}"
 
 # These dependencies may back off or relocate but must not be retired for the episode.
 CORE_MAINLINE_GOALS = frozenset({
@@ -425,11 +429,11 @@ GOALS: tuple[GoalSpec, ...] = (
         skill="craft_iron_gear",
         skill_args=(("item", "iron_boots"),),
         prereq_goals=("smelt_iron",),
-        prereq_items=("iron_ingot>=4",),
+        prereq_items=(_IRON_BOOTS_INPUT,),
         done_advancements=("minecraft:story/obtain_armor",),
         done_items=("iron_helmet|iron_chestplate|iron_leggings|iron_boots>=1",),
         gather_fallbacks=(
-            ("iron_ingot>=4", "smelt_iron", (("count", 6),)),
+            (_IRON_BOOTS_INPUT, "smelt_iron", (("count", 6),)),
         ),
         budget_s=150.0,
         max_fails_per_ep=3,
@@ -2416,6 +2420,11 @@ def goal_opportunity_available(
         village = village_lead(state, st, memo)
         if village is not None and eye_to_block_dist(st, village) > VILLAGE_HANDOFF:
             return False  # 渡水或长程绕行由远征负责，不令交易技能直接跨未知地形。
+    if (goal.id == "obtain_armor" and goal.skill == "craft_iron_gear"
+            and state.count("iron_ingot") < IRON_PICK_INGOTS + _IRON_BOOTS_INGOTS
+            and not iron_pick_count(state)):
+        card_hit("C-569", "无铁级镐且铁靴预算不足，跳过铁甲目标及其补铁链")
+        return False
     if goal.id == "lava_bucket":
         dim = (state.st or {}).get("dimension") or "overworld"
         m = memo_for(state) if memo is None else memo

@@ -1529,7 +1529,7 @@ class ManageCampChestSkillTests(unittest.TestCase):
                 for item in stock:
                     self.assertEqual(state.count(item), 1, item)
 
-    def test_campaign_keeps_armor_prerequisites_without_nearby_respawn_stock(self):
+    def test_campaign_rebuilds_pickaxe_prerequisites_without_nearby_respawn_stock(self):
         for after_death, chest_x, stock in (
             (False, 9, {"wooden_pickaxe": 1}),
             (True, 30, {"wooden_pickaxe": 1}),
@@ -1542,7 +1542,7 @@ class ManageCampChestSkillTests(unittest.TestCase):
                     state._record_death()
                 chest = (chest_x, 64, 0)
                 memo_for(state).set_camp(chest, chest=chest, stored_items=stock)
-                planner = CampaignPlanner(target_goal="obtain_armor")
+                planner = CampaignPlanner(target_goal="iron_tools")
 
                 self.assertEqual(planner.select(state, []).skill.name, "gather_wood")
 
