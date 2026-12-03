@@ -112,6 +112,7 @@ _HUNT_MAX_HOPS = 2
 _RABBIT_HUNT_RADIUS = 8.0
 _RABBIT_HUNT_BUDGET_S = 2.5
 _HUNT_REACQUIRE_DIST = 3.5
+_HUNT_MIN_HOP_GAIN = 3.0
 _HUNT_MELEE_RANGE = 1.6  # 猎物脚底距离上限；眼距另行校验。
 _HUNT_CONTROL_RANGE = 10.0
 _HUNT_MAX_HEIGHT_DELTA = 12.0
@@ -1180,7 +1181,7 @@ class GatherFood(Skill):
         sidestep_used = False
         obstacle_hop_used = False
         for _ in range(1 if rabbit else _HUNT_MAX_ROUNDS):
-            previous_pos = None
+            previous_pos = previous_dist = None
             while monotonic() < deadline:
                 st = state.refresh_status(ex.client, max_age_s=0)
                 validate(st)
@@ -1269,14 +1270,18 @@ class GatherFood(Skill):
                     return False, stalls
                 same_snapshot = previous_pos is not None and math.dist(previous_pos, cur_pos) <= _HUNT_REACQUIRE_DIST
                 if same_snapshot and not blocked_hop:
-                    if not rabbit and not ever_hit:
-                        _cool_hunt_prey(state, eid, "insufficient_reacquire")
-                    return False, stalls
+                    closing_gap = (not rabbit and not ever_hit and previous_dist is not None
+                                   and dist <= previous_dist - _HUNT_MIN_HOP_GAIN
+                                   and (dist > _HUNT_CONTROL_RANGE or not has_control))
+                    if not closing_gap:
+                        if not rabbit and not ever_hit:
+                            _cool_hunt_prey(state, eid, "insufficient_reacquire")
+                        return False, stalls
                 timeout = min(10.0 if dist > _HUNT_FAR_MOVE_DISTANCE else 6.0, deadline - monotonic())
                 if timeout <= 0:
                     return False, stalls
                 hops += 1
-                previous_pos = cur_pos
+                previous_pos, previous_dist = cur_pos, dist
                 res, error = None, None
                 check_preempted(ex, state, epoch)
                 if blocked_hop:
@@ -1284,6 +1289,8 @@ class GatherFood(Skill):
                     if same_snapshot:
                         card_hit("C-703", "近接后实时追击零步受阻，准许未跑远的猎物绕障一次")
                     card_hit("C-478", "实时狩猎零步受阻，向猎物最新坐标绕障一次")
+                elif same_snapshot:
+                    card_hit("C-822", "上一跳拉近至少 3 格，继续接近未跑远的猎物")
                 if rabbit:
                     card_hit("C-724", "近场兔子只向最新坐标短追一次")
                 try:

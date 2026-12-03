@@ -429,6 +429,56 @@ class TestStaticHunting(unittest.TestCase):
 
 
 class TestControlHunting(unittest.TestCase):
+    def test_timed_out_coordinate_hop_only_retries_if_it_closed_the_gap(self):
+        for landed_x, caught in ((26.5, True), (3.0, False)):
+            with self.subTest(landed_x=landed_x):
+                prey = _animal("cow", 1, (40.5, 64, 0.5))
+                world = FoodWorld(
+                    items={"stone_sword": 1}, entities=[prey],
+                    blocks={(x, 63, 0): "grass_block" for x in range(26, 42)},
+                )
+                ex, state = world.session()
+                move = world.move_to
+                hops = []
+                now = time.monotonic()
+
+                def move_to(*args, pos=None, timeout=None, **kwargs):
+                    nonlocal now
+                    if pos == prey["pos"] and any(e["id"] == prey["id"] for e in world.entities):
+                        hops.append(timeout)
+                        if len(hops) == 1 or not caught:
+                            now += timeout
+                            world.st["pos"] = [landed_x, 64, 0.5]
+                            raise ApiError("timeout", "coordinate chase timed out")
+                        pos = [39.5, 64, 0.5]
+                    return move(*args, pos=pos, timeout=timeout, **kwargs)
+
+                def strike(**request):
+                    self.assertEqual(request["hit"], 1)
+                    self.assertEqual(world.st["pos"], [39.5, 64, 0.5])
+                    world.attack(1, chase=False)
+                    return {"hits": [{"entity": {"id": 1}}]}
+
+                with (patch("mcagent.skills.survival_food.monotonic", new=lambda: now),
+                      patch.object(world, "move_to", new=move_to),
+                      patch.object(world, "control", create=True, side_effect=strike) as control):
+                    if caught:
+                        drive(GatherFood(target_restore=4, cook=False), ex, state)
+                        self.assertEqual(hops, [10.0, 6.0])
+                        self.assertEqual(control.call_count, 1)
+                        self.assertEqual(state.count("beef"), 2)
+                    else:
+                        with self.assertRaises(EnvBlocked):
+                            drive(GatherFood(target_restore=4, cook=False), ex, state)
+                        self.assertEqual(hops, [10.0])
+                        cooldown_end = now + 60
+                        for now, expected in ((cooldown_end - 0.01, 1), (cooldown_end, 2)):
+                            world.st["pos"] = [0.5, 64, 0.5]
+                            with self.assertRaises(EnvBlocked):
+                                drive(GatherFood(target_restore=4, cook=False), ex, state)
+                            self.assertEqual(len(hops), expected)
+                        control.assert_not_called()
+
     def test_unstable_first_prey_is_skipped_after_landing_and_second_is_collected(self):
         world = FoodWorld(health=9, food=12, entities=[
             _animal("cow", 1, (1.0, 64, 0.5)), _animal("pig", 2, (1.5, 64, 0.5)),
