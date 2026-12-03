@@ -43,10 +43,15 @@ class _Hold:
     parked_at: float = 0.0
     retry_count: int = 0
     no_resupply: bool = False
+    no_route_with_pick: bool = False
 
     @property
     def released(self) -> bool:
-        return self.no_resupply and self.retry_count >= 1
+        if self.no_resupply:
+            return self.retry_count >= 1
+        # An open tread can fail transiently even without a change to its voxels.
+        limit = len(_RETRY_DELAYS) if self.failed_open else 1
+        return self.no_route_with_pick and self.retry_count >= limit
 
     @property
     def retry_at(self) -> float:
@@ -54,7 +59,7 @@ class _Hold:
 
     def error(self) -> EnvBlocked:
         return EnvBlocked(self.reason, missing_predicate="mine_exit_route", wake_on="cell_or_inventory_changed",
-                          searched_volume="原路与 12 跳/32 站位内干燥通路及可达工位")
+                          searched_volume=f"原路与 12 跳/32 站位内干燥通路、可达工位及最多 {steps.LEVEL_BYPASS_HOPS} 格换柱")
 
 
 @dataclass(slots=True)
@@ -391,7 +396,7 @@ def observe_surface_return(ex, state) -> None:
             mine.failed_work.clear()
             card_hit("C-105", "原路、工位或补给证据变化，恢复返表")
         else:
-            mine.retry_cell, mine.retry_count = cell, min(hold.retry_count + 1, len(_RETRY_DELAYS) - 1)
+            mine.retry_cell, mine.retry_count = cell, min(hold.retry_count + 1, len(_RETRY_DELAYS))
             for edge in tuple(mine.failed_steps):
                 if cell in edge:
                     del mine.failed_steps[edge]
@@ -568,7 +573,10 @@ def _park(mine, hold):
     mine.probe_cell = hold.cell
     if hold.released:
         mine.pending, mine.hint = False, True
-        card_hit("C-474", "同格二次无补镐条件，释放调度，等待实证变化再返表")
+        if hold.no_route_with_pick:
+            card_hit("C-552", "余镐够用但同格重探无安全退路，放行地下调度")
+        else:
+            card_hit("C-474", "同格二次无补镐条件，释放调度，等待实证变化再返表")
     card_hit("C-105", "有证据的矿道返表挂起")
     raise hold.error()
 
@@ -686,6 +694,11 @@ class ReturnToSurface(Skill):
                         if route:
                             relocated.add(route[-2].dest)
                             card_hit("C-105", "死角沿干燥短路换柱后开新阶")
+                        elif not need_pick:
+                            route = search.bypass_for_stairs(cell, stock, relocated)
+                            if route:
+                                relocated.add(route[-2].dest)
+                                card_hit("C-552", "无干燥回连，平挖换到可登阶的干燥柱")
                 if not route and job is None and station and not mine.last_link_used:
                     route, job = _last_link(ex, search, cell, candidates, station)
                     if route:
@@ -741,9 +754,10 @@ class ReturnToSurface(Skill):
             work = "无需补镐" if not need_pick else "无已核验可用工位" if station else "已用完本轮补镐预算"
             remaining = "、".join(f"{item}={left if left is not None else '未知'}" for item, left in steps.pick_stock(state))
             reason = f"矿道返表受阻：无安全回连或可登短阶；工位：{work}；余镐：{remaining or '无'}（硬块 {len(hard)}）"
-            no_resupply = (station is not None and station.complete and not station.can_place
-                           and not state.inventory_dirty and steps.complete(search.blocks, search.blocks))
+            observed = not state.inventory_dirty and steps.complete(search.blocks, search.blocks)
+            no_resupply = observed and station is not None and station.complete and not station.can_place
             _park(mine, _Hold(cell, reason, {p: steps.fingerprint(b) for p, b in search.blocks.items()},
                               state.inventory, hard, station.checked if station else {},
-                              failed_open=search.failed_open, no_resupply=no_resupply))
+                              failed_open=search.failed_open, no_resupply=no_resupply,
+                              no_route_with_pick=observed and not need_pick))
         raise Replan("地下矿道尚未返表，从已核验落点继续")

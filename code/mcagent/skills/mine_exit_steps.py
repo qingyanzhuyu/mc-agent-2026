@@ -33,6 +33,7 @@ _FLOORS = SOLID_SUPPORT | _SOFT | frozenset(PLACEABLE_BLOCKS) | {"bedrock", "obs
 PICK_RESERVE = 6
 _MIN_ASCENT_RUN = 3
 _MAX_ASCENT_RUN = 4
+LEVEL_BYPASS_HOPS = 3
 LAST_LINK_ROCK = mine_return._TABLE_RECESS_ROCK | {
     "cobblestone", "deepslate", "cobbled_deepslate", "calcite", "dripstone_block", "smooth_basalt",
     "sandstone", "red_sandstone", "terracotta", "mossy_cobblestone", "stone_bricks",
@@ -295,6 +296,56 @@ class StepSearch:
                     return (*path, step)
         return ()
 
+    def bypass_for_stairs(self, start, stock, tried):
+        """Try short straight level cuts, but only with a dry upward tread at the end."""
+        x, y, z = start
+        best = ()
+        for dx, dz in CARDINALS:
+            approach = []
+            hard = ()
+            origin = start
+            limit = len(best) - 2 if best else LEVEL_BYPASS_HOPS
+            for dist in range(1, limit + 1):
+                cell = x + dist * dx, y, z + dist * dz
+                step = self._level_step(origin, cell)
+                if step is None:
+                    break
+                approach.append(step)
+                hard += step.hard
+                if hard and not capable_picks(stock, hard):
+                    break
+                origin = cell
+                if cell in tried or not any(hop.cuts for hop in approach):
+                    continue
+                visited = {start, *(hop.dest for hop in approach)}
+                for stair in self.new_stairs(cell, stock):
+                    if above(stair.dest, -1) not in visited and capable_picks(stock, (*hard, *stair.hard)):
+                        best = (*approach, stair)
+                        break
+                else:
+                    continue
+                break
+            if len(best) == 2:
+                break
+        return best
+
+    def _level_step(self, origin, dest):
+        base, feet, head = stance_cells(dest)
+        blocks = self.read((base, feet, head))
+        if not floor(blocks[base]):
+            return None
+        cuts = tuple(p for p in (feet, head) if not clear(blocks[p]))
+        if any(not _can_cut(p, blocks[p]) for p in cuts):
+            return None
+        checks = {p for cut in cuts for p in faces(cut)}
+        if checks:
+            self.read(checks)
+        if not all(dry(blocks[p]) for p in checks) or not all(_stable_roof(blocks[above(p, 1)]) for p in cuts):
+            return None
+        hard = tuple(name(blocks[p]) for p in cuts if name(blocks[p]) not in _SOFT)
+        step = Step(dest, cuts, hard=hard)
+        return step if self.allows(origin, step) else None
+
     def with_takeoff_roof(self, origin, step, stock):
         if step.dest[1] <= origin[1]:
             return step
@@ -351,17 +402,8 @@ class StepSearch:
         """One supported tread or a flat doorway, never a newly placed pad."""
         x, y, z = origin
         for dx, dz in CARDINALS:
-            dest = x + dx, y, z + dz
-            base, feet, head = stance_cells(dest)
-            blocks = self.read((base, feet, head))
-            if not floor(blocks[base]):
-                continue
-            cuts = tuple(p for p in (feet, head) if not clear(blocks[p]))
-            hard = tuple(name(blocks[p]) for p in cuts if name(blocks[p]) not in _SOFT)
-            step = Step(dest, cuts, hard=hard)
-            if (hard and all(n in LAST_LINK_ROCK for n in hard) and self.allows(origin, step)
-                    and all(_can_cut(p, blocks[p]) and all(dry(self.read(faces(p))[c]) for c in faces(p))
-                            for p in cuts)):
+            step = self._level_step(origin, (x + dx, y, z + dz))
+            if step and step.hard and all(n in LAST_LINK_ROCK for n in step.hard):
                 yield step
         for step in stairs:
             if (step.pad is None and 0 < len(step.hard) <= LAST_LINK_MAX_ROCK
@@ -561,11 +603,11 @@ def execute_step(guard, origin, step, reserved, *, reserve=PICK_RESERVE, last_li
         st, current = guard.landing()
         if current != origin:
             return current, "凿阶前脚格变化"
-        support = (above(dest, -1),) if last_link else ()
+        support = (above(dest, -1),) if last_link or dest[1] == origin[1] else ()
         blocks = read(ex, sorted({*support, *(face for cut in step.cuts[index:] for face in faces(cut))}))
         if support and (not floor(blocks[support[0]]) or any(
                 not _stable_roof(blocks[above(cut, 1)]) for cut in step.cuts[index:])):
-            return origin, "紧急回连落脚或顶板不稳定"
+            return origin, "回连落脚或顶板不稳定"
         if clear(blocks[p]):
             continue
         n = name(blocks[p])

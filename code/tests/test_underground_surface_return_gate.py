@@ -555,6 +555,60 @@ class SurfaceReturnTest(unittest.TestCase):
         self.assertEqual(world.cuts, [rock])
         self.assertEqual(world.placed, [])
 
+    def test_water_above_takeoff_bypasses_rock_at_same_height_before_climbing(self):
+        first, second, exit_pos = (1.5, 59, 0.5), (2.5, 59, 0.5), (3.5, 60, 0.5)
+        first_wall = ((1, 59, 0), (1, 60, 0))
+        second_wall = ((2, 59, 0), (2, 60, 0))
+        blocks = {
+            (0, 58, 0): "stone", (0, 61, 0): "granite", (-1, 61, 0): "water",
+            (1, 58, 0): "stone", (1, 61, 0): "granite", (1, 61, -1): "water",
+            (2, 58, 0): "stone", (2, 61, 0): "diorite", (3, 59, 0): "stone",
+            **dict.fromkeys(first_wall, "granite"), **dict.fromkeys(second_wall, "diorite"),
+        }
+        for obstruction in ({}, {(2, 60, 1): "water"}, {(2, 58, 0): "air"}):
+            with self.subTest(obstruction=obstruction):
+                world = ExitWorld({**blocks, **obstruction}, {"stone_pickaxe": 1},
+                                  route=(START, first, second, exit_pos))
+                ex, state = self.session(world)
+                if obstruction:
+                    with self.assertRaises(EnvBlocked):
+                        drive(ReturnToSurface(), ex, state)
+                    self.assertEqual(world.cuts, [])
+                    self.assertEqual(world.moves, [ENTRY])
+                else:
+                    records = drive(ReturnToSurface(), ex, state)
+                    self.assertEqual(records[-1]["op"], "surface_confirmed")
+                    self.assertEqual(world.cuts, [*first_wall, *second_wall, (2, 61, 0)])
+                    self.assertEqual(world.moves, [ENTRY, first, second, exit_pos])
+
+    def test_healthy_pick_and_no_dry_route_release_local_dispatch_until_terrain_changes(self):
+        world = ExitWorld({(0, 58, 0): "stone", (0, 61, 0): "bedrock"}, {"iron_pickaxe": 1})
+        ex, state = self.session(world)
+        rules = RulePlanner(ledger=(), min_verified="live")
+        with self.assertRaisesRegex(EnvBlocked, "工位：无需补镐"):
+            drive(rules.make_relocate_skill(state), ex, state)
+        self.clock.return_value += 45
+        surface_return.observe_surface_return(ex, state)
+        with self.assertRaisesRegex(EnvBlocked, "工位：无需补镐"):
+            drive(rules.choose(state).skill, ex, state)
+
+        local = type("LocalTask", (base.Skill,), {"name": "drop_junk", "goal": "local"})()
+        with patch.object(rules, "expand_objective_skill", return_value=(local, "local")):
+            self.clock.return_value += 120
+            surface_return.observe_surface_return(ex, state)
+            self.assertTrue(surface_return.is_underground(state))
+            self.assertIs(rules.choose_for_objective(state).skill, local)
+            self.assertIsNone(rules.make_relocate_skill(state))
+
+        # Fresh dry geometry allows the previously deferred return to retake priority.
+        world.blocks[0, 61, 0] = "granite"
+        world.blocks[1, 59, 0] = "stone"
+        world.edges.add((START, EAST))
+        self.clock.return_value += 15
+        surface_return.observe_surface_return(ex, state)
+        self.assertEqual(drive(rules.choose(state).skill, ex, state)[-1]["op"], "surface_confirmed")
+        self.assertEqual(world.cuts, [(0, 61, 0)])
+
     def test_parked_healthy_pick_retries_unchanged_failed_edge_with_capped_backoff(self):
         world = ExitWorld({**FLOOR, (1, 59, 0): "stone"}, {"stone_pickaxe": 1})
         ex, state = self.session(world)
