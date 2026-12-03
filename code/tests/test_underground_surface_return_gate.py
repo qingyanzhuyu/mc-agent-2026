@@ -326,6 +326,27 @@ class TerrainTreadTest(unittest.TestCase):
                          dict.fromkeys(range(4, 20), 1))
         self.assertFalse(self.gateway.reads)
 
+    def test_missing_near_sky_section_recovers_the_roof_with_one_batch(self):
+        roof = (5, 70, 5)
+        self.gateway.blocks[roof] = "stone"
+        self.gateway.section_errors[(0, 4, 0)] = ApiError("not_loaded", "section unavailable")
+        with patch.object(self.client, "get_blocks_batch", wraps=self.client.get_blocks_batch) as batch:
+            self.assertEqual(surface_return._sky_obstruction(self.ex, (5, 64, 5)), roof)
+
+        batch.assert_called_once()
+        self.assertEqual(self.gateway.sections, {(0, 4, 0): 1})
+        self.assertEqual(self.gateway.reads, {(5, y, 5): 1 for y in range(66, 80)})
+
+    def test_missing_near_sections_do_not_fan_out_past_one_forced_batch(self):
+        for cy in (4, 5):
+            self.gateway.section_errors[(0, cy, 0)] = ApiError("not_loaded", "section unavailable")
+
+        with self.assertRaisesRegex(Replan, "天空列观测未完成"):
+            surface_return._sky_obstruction(self.ex, (5, 64, 5))
+
+        self.assertEqual(self.gateway.sections, {(0, 4, 0): 1, (0, 5, 0): 1})
+        self.assertEqual(self.gateway.reads, {(5, y, 5): 1 for y in range(66, 80)})
+
     def test_unloaded_high_section_does_not_wait_even_when_it_uses_the_last_token(self):
         view = self.client.terrain_view
         clock = view.now

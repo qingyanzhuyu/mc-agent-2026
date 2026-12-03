@@ -15,6 +15,7 @@ from ..runtime import EnvBlocked, Replan, effective_hostile_flee_dist
 from . import mine_exit_steps as steps, mine_exit_supply as supply, mine_return, nav_control
 from .base import Skill, failure, rec
 from .items import AIR, bare, total_placeable
+from .ocean_surface import SEA_SURFACE_Y
 from .registry import register
 from .sightline import Cell, block_cell, feet_pos
 from .terrain_scan import (
@@ -100,6 +101,7 @@ class _Mine:
     hint: bool = False
     surface: Cell | None = None
     pending: bool = False
+    refuge_entry_y: int | None = None
     known: set[Cell] = field(default_factory=set)
     walked: set[Cell] = field(default_factory=set)
     reserved: set[tuple[int, int]] = field(default_factory=set)
@@ -196,6 +198,7 @@ def reset_pending_return(state) -> bool:
                             or mine.return_trip is not None or mine.probe_cell is not None):
         return False
     mine.pending = mine.hint = False
+    mine.refuge_entry_y = None
     mine.hold = mine.return_trip = mine.probe_cell = None
     mine.last_stalled_band = None
     return True
@@ -224,13 +227,18 @@ def _outside_return_area(mine: _Mine, pos) -> bool:
             and all((x - a) ** 2 + (z - c) ** 2 >= 24 ** 2 for a, c in mine.entries))
 
 
-def is_underground(state) -> bool:
-    if (pos := _position(state.st)) is None or not _overworld(state):
+def is_underground(state, *, ex=None) -> bool:
+    st = state.st
+    if (pos := _position(st)) is None or not _overworld(state):
         return False
     if mine := _mine(state):
         if mine.surface is not None and _surface_exempt(mine, block_cell(pos)):
             return False
         if mine.pending or mine.hint:
+            if ex is not None and _outside_night_refuge(ex, state, mine, st, pos):
+                reset_pending_return(state)
+                card_hit("C-734", "夜间浅洞撤至露天海面或井口高度，清除返表状态")
+                return False
             if _outside_return_area(mine, pos) and not mine_return.is_in_known_mine(state, pos):
                 reset_pending_return(state)
                 card_hit("C-707", "远离旧矿道且当前位置无地下证据，清除残留返表")
@@ -240,11 +248,12 @@ def is_underground(state) -> bool:
     return mine_return.is_in_known_mine(state, pos)
 
 
-def remember_underground(state) -> None:
+def remember_underground(state, *, refuge_entry_y: int | None = None) -> None:
     if _position(state.st) is not None and _overworld(state):
         mine = _mine(state, create=True)
         _clear_surface(mine)
         mine.hint = True
+        mine.refuge_entry_y = refuge_entry_y
         mine.next_probe = 0.0
 
 
@@ -287,18 +296,20 @@ class _MissingVoxels(Replan):
     pass
 
 
-def _sky_obstruction(ex, cell, *, force=True):
+def _sky_obstruction(ex, cell, *, force=True, max_rise=None):
     # §3.4.1 provides geometry, not a sky flag. Scan upward and stop at the first roof.
     x, y, z = cell
     lo = low = y + 2
+    top = 320 if max_rise is None else min(320, y + max_rise + 1)
     client = ex.client
     use_sections = has_terrain_view(client)
     # A full surface column needs 16 sections; local tokens return after one second.
     token_wait_until = client.terrain_view.now() + 1.1 if use_sections else None  # card_hit: 无（仅调整等待上限）
     reason = "返表天空列读取区块段"
-    while lo < 320:
+    used_batch = False
+    while lo < top:
         span = 16 - lo % 16 if use_sections else 24
-        hi = min(lo + span, 320)
+        hi = min(lo + span, top)
         cells = [(x, h, z) for h in range(lo, hi)]
         refresh = force and lo < low + 24
         if use_sections:
@@ -306,18 +317,29 @@ def _sky_obstruction(ex, cell, *, force=True):
                                   force=refresh, token_wait_until=token_wait_until)
             if names:
                 card_hit("C-594", "返表天空列使用区块段验证净空与顶板")
-            cached = None
-            if lo >= max(128, low + 24) and len(names) < len(cells) and client.supports("get_section") is not False:
-                # Unknown high cells are not air. Reuse only recent point evidence; don't fan out.
-                card_hit("C-632", "远离近顶的高空段未观测完整，仅回退近期逐格缓存")
-                cached = client.get_blocks_batch((p for p in cells if p not in names), cache_only=True,
-                                                 max_age_s=READ_ONLY_TERRAIN_MAX_AGE_S)
+            snapshots = {}
+            if len(names) < len(cells):
+                if client.supports("get_section") is False:
+                    use_sections = False
+                else:
+                    missing = [p for p in cells if p not in names]
+                    far = lo >= max(128, low + 24)
+                    if not far and not used_batch:
+                        used_batch = True
+                        card_hit("C-734", "近空区块段不全，仅对缺格强刷一次逐格批读")
+                        snapshots = client.get_blocks_batch(missing, use_cache=False, use_sections=False)
+                    else:
+                        # Unknown high cells are not air. Do not fan out beyond the one near batch.
+                        if far:
+                            card_hit("C-632", "远离近顶的高空段未观测完整，仅回退近期逐格缓存")
+                        snapshots = client.get_blocks_batch(missing, cache_only=True,
+                                                            max_age_s=READ_ONLY_TERRAIN_MAX_AGE_S)
             blocks = (
                 terrain_block(client, p, reason=reason, names=names, force=refresh,
                               need_props=WATERLOGGABLE_OR_SNOW_PROPS)
-                if cached is None or p in names else cached.get(p) or {} for p in cells
+                if p in names else snapshots.get(p) or {} for p in cells
             )
-        else:
+        if not use_sections:
             snapshots = get_cached_blocks(ex, cells, force=refresh)
             blocks = (snapshots.get(p) or {} for p in cells)
         for p, block in zip(cells, blocks):
@@ -327,6 +349,28 @@ def _sky_obstruction(ex, cell, *, force=True):
                 return p
         lo = hi
     return None
+
+
+def _outside_night_refuge(ex, state, mine, st, pos):
+    entry_y = mine.refuge_entry_y
+    if entry_y is None:
+        return False
+    coastal_water = pos[1] >= SEA_SURFACE_Y - 1 and (st.get("in_water") or st.get("submerged"))
+    if pos[1] < entry_y and not coastal_water:
+        return False
+    cell = block_cell(pos)
+    try:
+        if _sky_obstruction(ex, cell, max_rise=16) is not None:
+            return False
+    except _MissingVoxels:
+        return False
+    except ApiError as err:
+        if err.kind == FATAL:
+            raise
+        return False
+    current = _position(state.st)
+    return (current is not None and block_cell(current) == cell and mine.scope == _scope(state)
+            and not mine_return.is_in_known_mine(state, current, recorded_only=True))
 
 
 def _pillar_exit(ex, state, st, cell, obstruction, known=()):
@@ -454,9 +498,12 @@ def _hold_changed(ex, state, st, cell, mine, hold):
 def observe_surface_return(ex, state) -> None:
     """Read-only wake probe for a parked return or an in-place craft candidate."""
     st = state.st
+    mine = _mine(state)
+    # A refuge exit is positional evidence, not permission to act during danger or in water.
+    if mine and mine.refuge_entry_y is not None and not is_underground(state, ex=ex):
+        return
     if (cell := _rest_cell(st)) is None or not _overworld(state) or _danger(state, st):
         return
-    mine = _mine(state)
     if mine and _surface_exempt(mine, cell):
         return
     unresolved = not is_underground(state)

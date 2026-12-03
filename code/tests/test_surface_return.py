@@ -1,6 +1,8 @@
 """Regression for the handoff from a confirmed mine exit to surface skills."""
 import unittest
+from unittest.mock import patch
 
+from mcagent.client import ApiError
 from mcagent.runtime import EnvBlocked
 from mcagent.skills import mine_return, surface_return
 from mcagent.skills.scripted_world import ScriptedWorld
@@ -15,14 +17,14 @@ EXIT_CELL = (-1, 63, 0)
 OLD_ENTRY = (-7.5, 70, 0.5)
 
 
-def park_return(test, world, ex, state):
+def park_return(test, world, ex, state, *, refuge_entry_y=None):
     x, y, z = block_cell(state.pos)
     world.blocks.update({
         (x + dx, y + dy, z + dz): "stone"
         for dx in range(-2, 3) for dz in range(-2, 3) for dy in range(-1, 4)
         if dx != 0 or dz != 0 or dy not in (0, 1)
     })
-    surface_return.remember_underground(state)
+    surface_return.remember_underground(state, refuge_entry_y=refuge_entry_y)
     with test.assertRaises(EnvBlocked):
         drive(surface_return.ReturnToSurface(), ex, state)
     test.assertTrue(surface_return.return_pending(state))
@@ -55,6 +57,58 @@ class StaleSurfaceReturnTest(unittest.TestCase):
         state.set_status(world.status())
         self.assertTrue(surface_return.is_underground(state))
         self.assertTrue(surface_return.return_pending(state))
+
+
+class NightRefugeExitTest(unittest.TestCase):
+    def test_wet_sea_exit_clears_the_hint_even_before_dry_landing(self):
+        for flag in ("in_water", "submerged"):
+            with self.subTest(flag=flag):
+                world = ScriptedWorld(pos=(0.5, 59, 0.5), blocks={(0, 61, 0): "stone"})
+                ex, state = world.session()
+                surface_return.remember_underground(state, refuge_entry_y=64)
+                self.assertTrue(surface_return.is_underground(state))
+                world.st.update(pos=[6.5, 63, 0.5], on_ground=False, **{flag: True})
+                state.set_status(world.status())
+
+                surface_return.observe_surface_return(ex, state)
+
+                self.assertFalse(surface_return.is_underground(state))
+                self.assertEqual(surface_return.ReturnToSurface.blocked(state), "不在已知地下矿道")
+
+    def test_shore_at_entry_height_clears_a_parked_return(self):
+        world = ScriptedWorld(pos=(0.5, 59, 0.5))
+        ex, state = world.session()
+        park_return(self, world, ex, state, refuge_entry_y=63)
+        # Near the entry and under threat: no full ascent or safe-landing confirmation is needed.
+        world.st.update(pos=[6.5, 63, 0.5], on_ground=True, nearest_hostile={"name": "spider", "dist": 3})
+        world.blocks[(6, 62, 0)] = "stone"
+        state.set_status(world.status())
+
+        surface_return.observe_surface_return(ex, state)
+
+        self.assertFalse(surface_return.is_underground(state))
+        self.assertFalse(surface_return.return_pending(state))
+        self.assertIsNone(surface_return.surface_return_hold(state))
+
+    def test_refuge_hint_survives_a_roof_or_an_unobserved_sky_cell(self):
+        for unknown in (False, True):
+            with self.subTest(unknown=unknown):
+                world = ScriptedWorld(pos=(0.5, 59, 0.5), blocks={(6, 79, 0): "stone"})
+                ex, state = world.session()
+                surface_return.remember_underground(state, refuge_entry_y=64)
+                world.st.update(pos=[6.5, 63, 0.5], on_ground=False, in_water=True)
+                state.set_status(world.status())
+                read = world.get_block
+
+                def get_block(pos):
+                    if unknown and tuple(pos) == (6, 65, 0):
+                        raise ApiError("not_loaded", "no observation")
+                    return read(pos)
+
+                with patch.object(world, "get_block", side_effect=get_block):
+                    surface_return.observe_surface_return(ex, state)
+
+                self.assertTrue(surface_return.is_underground(state))
 
 
 class SurfaceReturnHandoffTest(unittest.TestCase):

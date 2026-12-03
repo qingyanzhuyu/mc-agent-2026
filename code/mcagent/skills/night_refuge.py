@@ -86,6 +86,6 @@ def retreat_to_mine(ex, state, st):
         check_stance(state.refresh_status(ex.client, max_age_s=0), here)
     if not covered(route[end]):
         raise Replan("抵达已知矿道，但未重新确认顶板")
-    remember_underground(state)
+    remember_underground(state, refuge_entry_y=entry[1])
     card_hit("C-615", "围盒无解后已沿复核干燥的旧矿梯退入有顶板的矿道")
     return True
