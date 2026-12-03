@@ -54,6 +54,7 @@ _EXPANSION_STATUS_KEYS = ("ready", "alive", "on_ground", "in_water", "submerged"
 _STARTUP_MILESTONES = frozenset({"mine_stone", "upgrade_tools", "smelt_iron"})
 _UTILITY_SURVIVAL_SKILLS: frozenset[str] = frozenset({
     "eat_food", "scout_island", "survey_island", "gather_food", "manage_camp_chest",
+    "drop_junk",
 })
 _NON_OBJECTIVE_BUDGET_SKILLS = _UTILITY_SURVIVAL_SKILLS | {
     "night_shelter", "emergency_escape", "build_spawn_shelter", "heal_up", "sleep_in_bed",

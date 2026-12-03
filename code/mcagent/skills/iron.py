@@ -4381,6 +4381,13 @@ class SmeltIron(Skill):
             if state.count("iron_ingot") > start_ingots:
                 return
             raise Replan(f"检查背包后：{reason}")
+        if empty_slot_count(state) == 0 and not self.has_iron_input(state):
+            card_hit("C-739", "开工复核发现背包已满且没有粗铁，停止探采")
+            raise EnvBlocked(
+                "背包已满且没有粗铁可继续冶炼，先腾出一格再探采",
+                missing_predicate="iron_pickup_space", searched_volume="已同步背包",
+                wake_on="inventory_changed",
+            )
         local_only = self.has_iron_input(state) and (
             self.prospecting_cooling() or best_pickaxe(state) not in STONE_OR_BETTER_PICKS
         )

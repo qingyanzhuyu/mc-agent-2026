@@ -207,6 +207,16 @@ def empty_slot_count(state: "State") -> Optional[int]:
     return None
 
 
+def full_without_pickup_stack(state: "State", items: Collection[str]) -> bool:
+    """Whether a confirmed full bag has no plain, partially filled 64-stack for these drops."""
+    return empty_slot_count(state) == 0 and not any(
+        isinstance(stack, Mapping) and bare(stack.get("name")) in items
+        and stack.keys() <= _PLAIN_STACK_FIELDS
+        and type(stack.get("count")) is int and 0 < stack["count"] < 64
+        for stack in state.inventory.get("items") or ()
+    )
+
+
 def classify_chest_role(item: str) -> str:
     """按 docs/15 §四 将物品归入 `kit`（应急热备）/ `vault`（战略金库）/ `bulk`（建材杂物）。"""
     name = bare(item).strip().lower()

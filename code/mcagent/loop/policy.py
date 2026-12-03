@@ -158,6 +158,12 @@ _CRITICAL_ESCAPE_HP = 4.0
 _HURT_RECEIPT_TTL_S = 1.0
 _SURVIVAL_SWORDS: tuple[str, ...] = ("stone_sword", "iron_sword", "diamond_sword", "netherite_sword")
 _PRE_MINE_WOOD_SKILLS = frozenset({"mine_stone", "smelt_iron", "mine_diamond"})
+_PICKUP_STACK_ITEMS = {
+    "smelt_iron": ("raw_iron",),
+    "mine_diamond": ("diamond",),
+    "mine_stone": ("cobblestone", "cobbled_deepslate"),
+    "gather_wood": ALL_LOG_BLOCKS,
+}
 _PRE_MINE_WOOD_MAX_BACKOFF_S = 30.0
 _LOW_HP_SHIELD_THRESHOLD = 12.0
 _FIRST_IRON_SURVEY_AFTER = 2
@@ -1722,9 +1728,20 @@ class RulePlanner:
             # 模型结果可以跨拍；采纳具体技能前重新核实是否已进入返表处境。
             gated = self._required_surface_return(state)
         else:
-            return choice
+            gated = None
         if gated is None:
-            return choice
+            drops = _PICKUP_STACK_ITEMS.get(skill.name)
+            if (drops is None or choice.safety_escape or state.in_safe_mode
+                    or not _camp_plan.full_without_pickup_stack(state, drops)
+                    or (skill.name == "smelt_iron"
+                        and (skill.args.get("collect_only") or SmeltIron.has_furnace_work(state)))
+                    or (skill.name == "mine_diamond" and state.count("diamond") >= skill.args["count"])
+                    or not _on_ground(state.st) or not hostile_clear(state.st, 12.0)
+                    or (junk := self._try_make("drop_junk", {}, state)) is None):
+                return choice
+            self._last_selected_goal_id = None
+            card_hit("C-739", f"满包且掉落无可堆叠槽，先清包再派发 {skill.name}")
+            gated = PlanDecision(junk, "rule", f"{skill.name} 的掉落无处拾取，先清包腾格")
         return replace(
             choice, skill=gated.skill, source=gated.source, reason=gated.reason,
             objective_deferred=gated.objective_deferred, env_stalled=gated.env_stalled,
@@ -3654,9 +3671,10 @@ class RulePlanner:
                 return PlanDecision(mine, "rule", "夜间安全采集开局圆石")
         if allow_wood and pick is None and not wooden_pick_ready and not self._night_wood_attempted:
             if (wood := self._try_make("gather_wood", {"count": 3, "night_start": True}, state)) is not None:
-                if not is_underground(state):
+                choice = self._gate_surface_dispatch(state, PlanDecision(wood, "rule", "夜间安全短程补木"))
+                if choice.skill is wood and not is_underground(state):
                     self._night_wood_attempted = True
-                return PlanDecision(wood, "rule", "夜间安全短程补木")
+                return choice
         return None
 
     def _choose_night_mining_skill(
@@ -4761,16 +4779,20 @@ class CampaignPlanner:
             # 不标为采矿目标冷却，避免引擎放弃目标或提前解除补木退避。
             retry = "地表补木" if name == "gather_wood" else "合成随身工作台"
             return replace(choice, skill=None, source="idle", reason=f"下矿前等待重新尝试{retry}")
+        work = replace(choice, skill=supply_skill, source="rule", routine_fallback=False, reason=reason)
         if name == "gather_wood":
             if (ocean := self.rules._choose_ocean_departure(state, allow_islet_recovery=True)) is not None:
                 card_hit("C-732", "下矿前补木将离开孤台，改派离岛寻岸")
                 return ocean
+            work = self.rules._gate_surface_dispatch(state, work)
+            if work.skill is not supply_skill:
+                return work
             self._pre_mine_wood = supply_skill
             if axe_ready and args["count"] > 4:
                 card_hit("C-372", "石斧到手，一趟补齐采铁木料")
         if is_diamond:
             card_hit("C-475", f"确认地表下钻前派发 {name} {args}")
-        return replace(choice, skill=supply_skill, source="rule", routine_fallback=False, reason=reason)
+        return work
 
     def _latch_mine_failure(self, state: State, failures: list[str]) -> None:
         scope = state.world_scope(), state.st.get("server")

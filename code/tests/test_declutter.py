@@ -1,15 +1,18 @@
 """Offline regression for local bag relief and per-container deposit fuses."""
 from copy import deepcopy
+import time
 import unittest
 from unittest.mock import patch
 
 from mcagent.client import ApiError
-from mcagent.loop.policy import RulePlanner
+from mcagent.loop.policy import CampaignPlanner, RulePlanner
 from mcagent.loop.reserve import ReservationBook, bind_reservation_book
 from mcagent.runtime import Replan
 from mcagent.skills.camp_access import observe_camp_deposit_access
 from mcagent.skills.camp_base import ManageCampChest
 from mcagent.skills.declutter import DropJunk, select_junk
+from mcagent.skills.furnace_lease import lease_book_for
+from mcagent.skills.iron import SmeltIron
 from mcagent.skills.testing import drive
 from mcagent.skills.world_memo import memo_for
 from test_sprint1_camp_base import CampGridWorld, ControlCampGridWorld
@@ -79,6 +82,87 @@ class DeclutterTests(unittest.TestCase):
                          [{"item": "tuff", "count": 3}, {"item": "rotten_flesh", "count": 4}])
         self.assertEqual(state.inventory["empty_slots"], 1)
         self.assertFalse(DropJunk().can_start(state))
+
+
+class PickupDispatchTests(unittest.TestCase):
+    @staticmethod
+    def iron_world(*stock, night=False):
+        stacks = [
+            ("stone_pickaxe", 1), ("stone_axe", 1), ("stone_sword", 1), ("furnace", 1),
+            ("crafting_table", 1), ("oak_log", 8), ("coal", 2), ("cooked_beef", 6),
+            *(("cobblestone", 64),) * 17, ("cobbled_deepslate", 64), ("dirt", 64), ("dirt", 18),
+            *stock, *(("stone", 64),) * (8 - len(stock)),
+        ]
+        world = BagWorld(stacks, blocks={(0, 63, 0): "stone", (1, 64, 0): "iron_ore"})
+        world.st.update(is_day=not night, time_of_day=16000 if night else 6000)
+        return world
+
+    def test_full_bag_clears_before_iron_prospecting_then_resumes(self):
+        for night in (False, True):
+            with self.subTest(night=night):
+                ex, state = self.iron_world(night=night).session()
+                planner = RulePlanner(target_goal=None if night else "smelt_iron", gate_first_iron=night)
+                decision = planner.choose(state)
+                self.assertEqual(decision.skill.name, "drop_junk", decision.reason)
+                drive(decision.skill, ex, state)
+                self.assertGreaterEqual(state.inventory["empty_slots"], 1)
+                decision = planner.choose(state)
+                self.assertEqual(decision.skill.name, "smelt_iron", decision.reason)
+                self.assertFalse(decision.skill.args["collect_only"])
+
+    def test_full_bag_does_not_delay_ready_iron_lease_or_owned_smelting_input(self):
+        for stock in (("raw_iron", 3), ("raw_iron_block", 1), ("iron_ingot", 1)):
+            with self.subTest(stock=stock):
+                _, state = self.iron_world(stock).session()
+                collect_only = stock[0] == "iron_ingot"
+                if collect_only:
+                    lease_book_for(state).register_lease(
+                        (2, 64, 0), input_item="raw_iron", count=3, consumer="smelt_iron",
+                        ready_at=time.monotonic() - 1,
+                    )
+                decision = RulePlanner(target_goal="smelt_iron").choose(state)
+                self.assertEqual(decision.skill.name, "smelt_iron", decision.reason)
+                self.assertEqual(decision.skill.args["collect_only"], collect_only)
+
+    def test_full_bag_diamond_and_wood_dispatch_require_a_partial_matching_stack(self):
+        for name, drop, gear in (
+            ("mine_diamond", "diamond", [("iron_pickaxe", 1, {"durability": [250, 250]})]),
+            ("gather_wood", "birch_log", [("stone_axe", 1)]),
+        ):
+            for count in ((0, 1) if name == "mine_diamond" else (0, 1, 64)):
+                with self.subTest(name=name, count=count):
+                    stock = [(drop, count)] if count else []
+                    world = BagWorld([
+                        *gear, *stock, ("tuff", 1), *(("stone", 64),) * (35 - len(gear) - len(stock)),
+                    ])
+                    world.st.update(is_day=True, time_of_day=6000)
+                    _, state = world.session()
+                    decision = CampaignPlanner(mode="focus", focus_skill=name).select(state, [])
+                    self.assertEqual(decision.skill.name, name if count == 1 else "drop_junk", decision.reason)
+
+    def test_night_starter_can_gather_wood_after_clearing(self):
+        world = BagWorld([("cooked_beef", 6), ("tuff", 1), *(("stone", 64),) * 34])
+        world.st.update(is_day=False, time_of_day=16000)
+        ex, state = world.session()
+        planner = RulePlanner(gate_first_iron=True)
+        decision = planner.choose(state)
+        self.assertEqual(decision.skill.name, "drop_junk", decision.reason)
+        drive(decision.skill, ex, state)
+        decision = planner.choose(state)
+        self.assertEqual(decision.skill.name, "gather_wood", decision.reason)
+        self.assertTrue(decision.skill.args["night_start"])
+
+    def test_iron_execution_rechecks_space_before_digging(self):
+        world = self.iron_world()
+        spare = world.stacks.pop()
+        ex, state = world.session()
+        decision = RulePlanner(target_goal="smelt_iron").choose(state)
+        self.assertIsInstance(decision.skill, SmeltIron)
+        world.stacks.append(spare)  # Pickup after planning, before the skill refreshes inventory.
+        with self.assertRaisesRegex(Replan, "背包已满"):
+            drive(decision.skill, ex, state)
+        self.assertEqual(ex.acts, [])
+        self.assertEqual(world.get_block((1, 64, 0))["name"], "iron_ore")
 
 
 class PickupBackoffTests(unittest.TestCase):
