@@ -4235,11 +4235,11 @@ class RulePlanner:
                     (failure := block.active_failure) is not None and failure.error is error and failure.regional
                     for block in self._environment_blocks.values()
                 )
-            if (env_goal_id is None or env_goal_id in SMALL_GOALS) and (
+            if env_goal_id not in CORE_MAINLINE_GOALS and (
                 wait := _wait_for_mine_retry(state, mine_retry)
             ) is not None:
                 if env_goal_id is not None:
-                    card_hit("C-318", "井下采矿线仅短冷却，跳过地表支线环境外迁")
+                    card_hit("C-318", f"井下采矿线仅短冷却，不因 {env_goal_id} 环境挂起返表外迁")
                 return wait
             if env_goal_id is None and not iron_cooling:
                 if SmeltIron.waiting_for_pick_replacement(state):

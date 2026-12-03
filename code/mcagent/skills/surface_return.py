@@ -283,6 +283,12 @@ def confirmed_surface(state) -> Cell | None:
     return None
 
 
+def has_surface_exemption(state, cell: Cell) -> bool:
+    """Whether the observed foot cell is covered by the verified exit."""
+    mine = _mine(state)
+    return mine is not None and _surface_exempt(mine, cell)
+
+
 def has_usable_pick(state) -> bool:
     return bool(steps.pick_stock(state))
 

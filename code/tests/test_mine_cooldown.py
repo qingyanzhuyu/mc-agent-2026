@@ -4,6 +4,7 @@ from unittest.mock import patch
 
 from mcagent.loop.engine import LoopConfig, MainLoop
 from mcagent.loop.goals import GOAL_MAP
+from mcagent.loop.mine_cooldown import MINE_RETRY_WAKE, in_mine_retry_location
 from mcagent.loop.policy import CampaignPlanner, RulePlanner
 from mcagent.planner.objective import Objective
 from mcagent.runtime import EnvBlocked, State
@@ -11,7 +12,8 @@ from mcagent.skills import REGISTRY, rec
 from mcagent.skills.base import _COOLDOWN
 from mcagent.skills.diamond import MineDiamond
 from mcagent.skills.iron import SmeltIron
-from mcagent.skills.testing import CountingExecutor
+from mcagent.skills.surface_return import ReturnToSurface
+from mcagent.skills.testing import CountingExecutor, drive
 from mcagent.skills.world_memo import memo_for
 from tests.test_loop_soak import RichGridWorld
 
@@ -35,6 +37,10 @@ class MineCooldownTests(unittest.TestCase):
         memo_for(self.state).record_seen("lava_source", "lava", [15, 70, 0])
         _COOLDOWN[SmeltIron.goal] = self.now + 15
 
+    def enter_deep_branch(self):
+        memo_for(self.state).set_mine_shaft([0, 69, 0], lowest_pos=[53, 16, 0])
+        self.move(16, x=56.5)  # Three blocks off the stair and beyond the entry's 48-block radius.
+
     def move(self, y, *, x=14.5):
         self.state.set_status({"pos": [x, y, 0.5], "dimension": "overworld", "ready": True,
                                "alive": True, "health": 20, "food": 20, "is_day": True, "on_ground": True})
@@ -56,6 +62,29 @@ class MineCooldownTests(unittest.TestCase):
         decision = rules.choose(self.state)
         self.assertIsNone(decision.skill)
         self.assertTrue(decision.cooldown_blocked)
+        self.assertEqual(decision.idle_wake_on, MINE_RETRY_WAKE)
+        self.assertEqual((decision.blocked_goal_id, decision.cooldown_remaining_s), ("smelt_iron", 15))
+        self.now += 15
+        self.assertEqual(rules.choose(self.state).skill.name, "smelt_iron")
+
+    def test_blocked_axolotl_goal_does_not_send_deep_miner_to_surface(self):
+        self.enter_deep_branch()
+        memo_for(self.state).record_landmark("lush_caves", (58, 16, 0))
+        ledger = tuple(GOAL_MAP[gid] for gid in ("smelt_iron", "kill_a_mob", "kill_axolotl_target"))
+        registry = dict(self.registry, assist_axolotl_hunt=REGISTRY["assist_axolotl_hunt"])
+        rules = RulePlanner(registry, ledger, clock=self.clock)
+        rules.completed_advancements.add("minecraft:adventure/kill_a_mob")
+        rules.record_environment_block(
+            registry["assist_axolotl_hunt"](),
+            EnvBlocked("繁茂洞穴地表不可达", missing_predicate="landmark:reachable:lush_caves",
+                       searched_volume="地标锚点", wake_on="chunk_moved"),
+            self.state,
+        )
+        self.assertIn("kill_axolotl_target", rules.blocked_targets(self.state, "kill_axolotl_target"))
+
+        decision = rules.choose(self.state)
+        self.assertIsNone(decision.skill)
+        self.assertEqual(decision.idle_wake_on, MINE_RETRY_WAKE)
         self.assertEqual((decision.blocked_goal_id, decision.cooldown_remaining_s), ("smelt_iron", 15))
         self.now += 15
         self.assertEqual(rules.choose(self.state).skill.name, "smelt_iron")
@@ -98,12 +127,75 @@ class MineCooldownTests(unittest.TestCase):
         self.assertEqual(resumed.skill.name, "mine_diamond")
         self.assertIs(resumed.objective, objective)
 
+    def test_defers_lush_caves_landmark_until_leaving_deep_branch(self):
+        self.enter_deep_branch()
+        self.inventory(self.items | {"iron_pickaxe": 1, "stone_sword": 1})
+        ledger = tuple(GOAL_MAP[gid] for gid in (
+            "smelt_iron", "iron_tools", "mine_diamond", "shiny_gear", "kill_a_mob", "kill_axolotl_target",
+        ))
+        registry = dict(self.registry, mine_diamond=MineDiamond, assist_axolotl_hunt=REGISTRY["assist_axolotl_hunt"])
+        planner = CampaignPlanner(registry=registry, ledger=ledger, clock=self.clock)
+        planner.rules.completed_advancements.update({"minecraft:story/smelt_iron", "minecraft:adventure/kill_a_mob"})
+        objective = Objective("shiny_gear", 120, "推进钻石线", "rule", self.now)
+        planner.set_objective(objective)
+        _COOLDOWN[MineDiamond.goal] = self.now + 15
+        self.assertEqual(planner.select(self.state, []).idle_wake_on, MINE_RETRY_WAKE)
+
+        memo_for(self.state).record_landmark("lush_caves", (58, 16, 0))
+        # Hold the scoring result fixed; the scenario tests when the opportunity is considered.
+        side = Objective("kill_axolotl_target", 120, "调查繁茂洞穴", "rule", self.now)
+        with patch.object(planner._strategy, "rule_objective", return_value=side):
+            waiting = planner.select(self.state, [])
+            self.assertIsNone(waiting.objective_trigger)
+            self.assertIs(waiting.objective, objective)
+            self.assertEqual(waiting.idle_wake_on, MINE_RETRY_WAKE)
+            self.now += 15
+            resumed = planner.select(self.state, [])
+            self.assertIs(resumed.objective, objective)
+            self.assertEqual(resumed.skill.name, "mine_diamond")
+            self.move(69, x=0.5)
+            surfaced = planner.select(self.state, [])
+            self.assertEqual(surfaced.objective_trigger, "landmark_opportunity")
+            self.assertIs(surfaced.objective, side)
+
     def test_depth_below_shaft_counts_even_off_the_recorded_staircase(self):
         # Y=63 is not on the recorded staircase and above the absolute Y<=56 known-mine heuristic.
         self.move(63, x=9.5)
         rules = RulePlanner(self.registry, self.ledger, clock=self.clock)
         self.block_lava(rules)
         self.assertEqual(rules.choose(self.state).cooldown_remaining_s, 15)
+
+    def test_shallow_recorded_steps_do_not_count_as_a_deep_mine(self):
+        route = [[depth, 69 - depth, 0] for depth in range(7)]
+        memo_for(self.state).set_mine_shaft(route[0], lowest_pos=route[-1], route=route)
+        for depth in (2, 3, 5, 6):
+            with self.subTest(depth=depth):
+                self.move(69 - depth, x=depth + 0.5)
+                self.assertEqual(in_mine_retry_location(self.state), depth == 6)
+
+    def test_confirmed_surface_near_shaft_exempts_low_terrain(self):
+        self.move(62, x=9.5)
+        world = RichGridWorld(pos=self.state.pos, blocks={(9, 61, 0): "stone"}, items=self.items)
+        world.st.update(dimension="overworld", is_day=True)
+        records = drive(ReturnToSurface(), CountingExecutor(world, self.state), self.state)
+        self.assertEqual(records[-1]["op"], "surface_confirmed")
+
+        for x, y in ((9, 62), (10, 61)):
+            with self.subTest(surface=(x, y)):
+                self.move(y, x=x + 0.5)
+                self.assertFalse(in_mine_retry_location(self.state))
+                rules = RulePlanner(self.registry, self.ledger, clock=self.clock)
+                self.block_lava(rules)
+                self.assertEqual(rules.choose(self.state).skill.name, "scout_island")
+
+    def test_distant_low_ground_does_not_take_the_mine_retry(self):
+        for y in (62, 56):
+            with self.subTest(y=y):
+                self.move(y, x=65.5)
+                self.assertFalse(in_mine_retry_location(self.state))
+                rules = RulePlanner(self.registry, self.ledger, clock=self.clock)
+                self.block_lava(rules)
+                self.assertNotEqual(rules.choose(self.state).idle_wake_on, MINE_RETRY_WAKE)
 
     def test_surface_long_cooldown_and_missing_pick_do_not_prevent_relocation(self):
         for y, timeout, items, expected in (

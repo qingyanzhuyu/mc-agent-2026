@@ -3,8 +3,12 @@ from __future__ import annotations
 
 import math
 
+from mcagent.cardhit import card_hit
+
 from ..runtime import State
 from ..skills.mine_return import is_in_known_mine
+from ..skills.sightline import block_cell
+from ..skills.surface_return import has_surface_exemption
 from ..skills.world_memo import memo_for
 from .goals import CORE_MAINLINE_GOALS
 
@@ -29,7 +33,20 @@ def in_mine_retry_location(state: State) -> bool:
     if (dim != "overworld" or not isinstance(pos, (list, tuple)) or len(pos) != 3
             or not all(type(v) in (int, float) and math.isfinite(v) for v in pos)):
         return False
-    if is_in_known_mine(state, pos):
-        return True
     shaft = memo_for(state).get_mine_shaft(dimension=dim)
-    return shaft is not None and pos[1] < shaft["entry"][1] - 6
+    x, y, z = pos
+    # Shallow recorded treads are still part of the entrance, not a costly descent.
+    if shaft is not None and y > shaft["entry"][1] - 6:
+        return False
+    if has_surface_exemption(state, block_cell(pos)):
+        return False
+    if is_in_known_mine(state, pos, recorded_only=True):
+        card_hit("C-318", "已走入登记的深矿道，可保护主线续探")
+        return True
+    if shaft is not None:
+        for key in ("entry", "lowest_pos"):
+            ax, _, az = shaft[key]
+            if math.hypot(x - ax - 0.5, z - az - 0.5) <= 48:
+                card_hit("C-318", "深于井口至少六格且距矿井锚点48格内，保护偏离矿梯的支道")
+                return True
+    return False

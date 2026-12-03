@@ -29,7 +29,7 @@ from .goals import (
     GoalSpec, _locality_bonus_multiplier, goal_landmarks_satisfied, has_taming_items, is_goal_achieved,
     is_prereq_satisfied, normalize_goal_ids, survival_readiness_multiplier,
 )
-from .mine_cooldown import MINE_RETRY_WAKE
+from .mine_cooldown import MINE_RETRY_WAKE, in_mine_retry_location
 from .pick_restore import iron_pick_restore_needed
 from .routine_explore import ROUTINE_EXPLORE_WAKE
 from .shelter_yield import record_shelter_yield
@@ -490,7 +490,7 @@ class StrategyOrchestrator:
         *,
         died_since_last: bool,
         day_night_flipped: bool,
-        landmark_ready: bool,
+        landmark: Optional[_LandmarkChange],
     ) -> Optional[tuple[str, str, str]]:
         p = self.planner
         if self._deferred_trigger:
@@ -501,7 +501,7 @@ class StrategyOrchestrator:
         if day_night_flipped:
             return "day_night_changed", "switched", "none"
         if self.current_objective is None:
-            if landmark_ready and self._empty_retry_origin is not None:
+            if landmark is not None and self._empty_retry_origin is not None:
                 return "landmark_opportunity", "switched", "none"
             return ("initial", "none", "none") if self._empty_retry_due(state, now) else None
         spec = p.rules.ledger_map.get(self.current_objective.goal_id)
@@ -531,7 +531,12 @@ class StrategyOrchestrator:
             self._consecutive_goal_fails.get(spec.id, 0), p.rules.ep_goal_fails.get(spec.id, 0),
         ) >= spec.max_fails_per_ep:
             return "max_fails_reached", "max_fails", self._last_failure_kind.get(spec.id, "other_replan")
-        if landmark_ready:
+        if landmark is not None:
+            if spec.id in CORE_MAINLINE_GOALS and in_mine_retry_location(state):
+                if landmark is not self._deferred_landmark:
+                    self._deferred_landmark = landmark
+                    card_hit("C-318", "深矿道主线优先，将新地标机会保留到出井后")
+                return None
             return "landmark_opportunity", "switched", "none"
         if p.review_interval_s > 0.0 and (now - self._last_objective_decision_at) >= p.review_interval_s:
             return "periodic_review", "switched", "none"
@@ -746,7 +751,7 @@ class StrategyOrchestrator:
             state, now,
             died_since_last=died_since_last,
             day_night_flipped=day_night_flipped,
-            landmark_ready=landmark is not None,
+            landmark=landmark,
         )) is not None:
             trigger, old_outcome, f_kind = trig_info
             if landmark is not None:
