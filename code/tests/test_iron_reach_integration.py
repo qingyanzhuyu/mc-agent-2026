@@ -37,10 +37,6 @@ class _ReachIronWorld(GridWorld):
         self.last_view = _furnace_view()
         self.track_held = track_held
 
-    def inventory(self, timeout=10):
-        inv = super().inventory(timeout)
-        return {**inv, "empty_slots": 36 - len(inv["items"])}
-
     def equip(self, item, slot="hand", *, stop_on=None) -> dict:
         res = super().equip(item, slot=slot, stop_on=stop_on)
         if self.track_held and slot == "hand":
