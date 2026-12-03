@@ -14,7 +14,9 @@ from .base import Param, Skill, rec
 from .items import bare
 from .mining import WATER_BLOCKS, matches_fluid
 from .nav_control import control_flee_burst, control_surface_jump
+from .ocean_surface import SEA_SURFACE_Y, surface_wave_pos
 from .registry import register
+from .sightline import block_cell
 from .terrain_scan import OCCLUDED, has_terrain_view, terrain_block
 from .voxel_cache import get_block_snapshot
 
@@ -64,6 +66,36 @@ def head_in_water(st: Mapping[str, Any], read_block: BlockReader | None) -> bool
     if not isinstance(name, str) or bare(name).strip().lower() in ("", "unknown", OCCLUDED):
         return None
     return matches_fluid(block, _HEAD_WATER_BLOCKS)
+
+
+def ocean_swell(st: Mapping[str, Any], read_block: BlockReader | None) -> bool:
+    """Only observed air directly above the sea column can disarm a wave sample."""
+    if read_block is None or (pos := surface_wave_pos(st, min_oxygen=10)) is None:
+        return False
+    x, _, z = block_cell(pos)
+    try:
+        for y in (SEA_SURFACE_Y, SEA_SURFACE_Y + 1):
+            block = read_block((x, y, z))
+            if not isinstance(block, Mapping) or bare(block.get("name")) not in ("air", "cave_air"):
+                return False
+    except ApiError as exc:
+        if exc.kind == FATAL:
+            raise
+        return False
+    return True
+
+
+def surface_escape_required(
+    st: Mapping[str, Any], read_block: BlockReader | None, *, state: State | None = None,
+) -> bool:
+    if st.get("submerged"):
+        if state is None:
+            return True
+        from .escape import open_water_surface_cooling
+
+        return not open_water_surface_cooling(state, st, read_block=read_block)
+    oxygen = st.get("oxygen")
+    return bool(st.get("in_water") and _is_number(oxygen) and oxygen <= 6 and head_in_water(st, read_block))
 
 
 def _state_dict(state: Any) -> dict[str, Any]:
@@ -264,9 +296,14 @@ class EmergencyEscape(Skill):
             st = _state_dict(state)
             self._start_pos = _valid_pos(st.get("pos"))
             if intent == "surface":
+                from .escape import open_water_surface_cooling
+
                 self._surface_from_below = bool(st.get("submerged") or (
                     st.get("in_water") and head_in_water(st, self._read_surface_block) is True
                 ))
+                if (st.get("submerged") and state.get_in_wall() is None
+                        and open_water_surface_cooling(state, st, read_block=self._read_surface_block)):
+                    self._surface_from_below = False  # A wave is not a rescue; this attempt needs a dry landing.
                 self._night_open_water = False
             hostile = safety_proximity_hostile(state, st, filter_neutral=False) if intent == "flee" else None
             dist = hostile.get("dist") if isinstance(hostile, Mapping) else None

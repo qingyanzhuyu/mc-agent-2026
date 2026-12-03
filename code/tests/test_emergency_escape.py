@@ -2,6 +2,7 @@
 import unittest
 from unittest.mock import patch
 
+from mcagent.loop.floating_surface import FloatingSurfaceBudget
 from mcagent.loop.policy import CampaignPlanner
 from mcagent.runtime import Replan
 from mcagent.skills import make
@@ -103,6 +104,75 @@ class OpenWaterEmergencyEscapeTests(unittest.TestCase):
                     with self.assertRaisesRegex(Replan, "登岸未完成"):
                         drive(self.surface(planner, state), ex, state)
                     last_miss = self.now
+
+    def cool_open_water(self, world):
+        ex, state, planner = self.session(world)
+        for _ in range(2):
+            with self.assertRaisesRegex(Replan, "登岸未完成"):
+                drive(self.surface(planner, state), ex, state)
+            self.now += 2
+        return ex, state, planner
+
+    def test_swell_does_not_redispatch_surface_or_clear_floating_budget(self):
+        world = OpenOceanWorld(daytime=True)
+        world.st["nearest_hostile"] = {"name": "drowned", "dist": 17}
+        ex, state, planner = self.cool_open_water(world)
+        budget = FloatingSurfaceBudget()
+        budget.dispatch(state)
+        budget.dispatch(state)
+        self.assertTrue(budget.defers(self.now))
+        for _ in range(12):
+            for y, submerged in ((61.3, True), (62.6, False)):
+                self.now += 0.65
+                world.st.update(pos=[0.5, y, 0.5], submerged=submerged, oxygen=20)
+                state.set_status(world.status())
+                budget.observe(state, state.st)
+                self.assertTrue(budget.defers(self.now))
+                self.assertIsNone(planner.select(state, []).skill)
+        self.assertEqual(ex.acts, [])
+
+        world.st.update(pos=[0.5, 61.3, 0.5], submerged=True)
+        state.set_status(world.status())
+        with self.assertRaisesRegex(Replan, "登岸未完成"):
+            drive(make("emergency_escape", {"intent": "surface"}), ex, state)
+        self.assertEqual(ex.acts, [])
+
+        world.st["oxygen"] = 11
+        state.set_status(world.status())
+        budget.observe(state, state.st)
+        self.assertFalse(budget.attempted)
+
+    def test_cooling_does_not_mask_oxygen_depth_or_unverified_air(self):
+        for y, oxygen, top in ((61.3, 9, "air"), (60.4, 20, "air"),
+                               (61.3, 20, "stone"), (61.3, 20, None)):
+            with self.subTest(y=y, oxygen=oxygen, top=top):
+                world = OpenOceanWorld()
+                _, state, planner = self.cool_open_water(world)
+                world.st.update(pos=[0.5, y, 0.5], submerged=True, oxygen=oxygen)
+                world.blocks[(0, 64, 0)] = top
+                state.set_status(world.status())
+                self.assertEqual(self.surface(planner, state).args["intent"], "surface")
+
+    def test_cooling_allows_new_waterline_tread_during_swell(self):
+        for needs_step in (False, True):
+            with self.subTest(needs_step=needs_step):
+                world = OpenOceanWorld()
+                ex, state, planner = self.cool_open_water(world)
+                self.assertIsNone(planner.select(state, []).skill)
+                self.now += 25  # Still cooling from the second shore miss.
+                world.blocks[(1, 61 if needs_step else 62, 0)] = "stone"
+                if needs_step:
+                    world.items["cobblestone"] = 1
+                    state.set_inventory(world.inventory())
+                world.invalidate_block_cache()
+                world.st.update(pos=[0.5, 61.3, 0.5], submerged=True)
+                state.set_status(world.status())
+                world.on_move = lambda _: world.st.update(in_water=False, submerged=False, on_ground=True)
+                drive(self.surface(planner, state), ex, state)
+                self.assertFalse(state.st["in_water"])
+                self.assertEqual("place" in ex.acts, needs_step)
+                self.assertFalse(any(keys.get("jump") and not keys.get("forward")
+                                     for keys in world.control_requests))
 
     def test_shallow_step_precedes_blind_swimming(self):
         world = OpenOceanWorld(items={"cobblestone": 1})

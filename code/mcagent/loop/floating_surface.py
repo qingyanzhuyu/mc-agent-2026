@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING
 
 from ..cardhit import card_hit
 from ..runtime import Replan
+from ..skills.ocean_surface import SEA_SURFACE_Y, surface_wave_pos
 from ..skills.sightline import Cell, block_cell
 
 if TYPE_CHECKING:
@@ -36,14 +37,20 @@ class FloatingSurfaceBudget:
         if self._scope is None:
             return
         cell = _foot_cell(st) if st.get("in_water") is True else None
+        swell = surface_wave_pos(st, min_oxygen=12) is not None
+        changed_cell = self._cell is not None and cell is not None and cell != self._cell
+        vertical_only = (changed_cell and swell and cell[::2] == self._cell[::2]
+                         and SEA_SURFACE_Y - 2 <= self._cell[1] <= SEA_SURFACE_Y)
         if (
             (st.get("in_water") is False and st.get("on_ground") is True)
-            or st.get("submerged") or state.world_scope() != self._scope
-            or (self._cell is not None and cell is not None and cell != self._cell)
+            or (st.get("submerged") and not swell) or state.world_scope() != self._scope
+            or (changed_cell and not vertical_only)
         ):
             self._scope = self._cell = self._resume_at = None
             self._attempts = 0
         elif cell is not None:
+            if swell and (st.get("submerged") or vertical_only):
+                card_hit("C-852", "同一海面脚列短暂起伏，保留登岸退避")
             self._cell = cell
 
     def dispatch(self, state: State) -> None:

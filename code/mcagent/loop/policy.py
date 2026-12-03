@@ -35,7 +35,8 @@ from ..skills.declutter import PRESSURE_SLOTS
 from ..skills.diamond import diamond_craft_hold_released
 from ..skills.expedition import VILLAGE_HANDOFF, OverworldExpedition, village_lead
 from ..skills.escape import (
-    CoveredWaterRetreat, covered_water_recovery_pending, open_water_surface_cooling, passive_douse_deferred,
+    CoveredWaterRetreat, covered_water_recovery_pending, open_water_shore_available, open_water_surface_cooling,
+    passive_douse_deferred,
 )
 from ..skills.field import SOLID_SURFACE_STANCE
 from ..skills.furnace_lease import FurnaceLease, best_fuel_for
@@ -64,7 +65,7 @@ from ..skills.ocean_departure import DepartOceanSpawn
 from ..skills.pick_budget import (
     IRON_PICK_INGOTS, PRE_MINE_LOG_EQUIV, iron_pick_count, iron_pick_restock, iron_pick_status, pre_mine_wood_equivalent,
 )
-from ..skills.safety_escape import BlockReader, head_in_water
+from ..skills.safety_escape import BlockReader, surface_escape_required
 from ..skills.recipes import RECIPES
 from ..skills.scout_recovery import SCOUT_EXIT_LIMIT, scout_pit_recovery_available, scout_trapped
 from ..skills.shelter_site import ShelterTerrainBlocked
@@ -417,12 +418,6 @@ def _low_oxygen(st: Mapping[str, Any], threshold: float) -> bool:
     return type(oxygen) in (int, float) and math.isfinite(oxygen) and oxygen <= threshold
 
 
-def _surface_required(st: Mapping[str, Any], read_block: BlockReader | None) -> bool:
-    return bool(st.get("submerged") or (
-        st.get("in_water") and _low_oxygen(st, 6.0) and head_in_water(st, read_block) is True
-    ))
-
-
 def _extract_escape_intent(
     state: State, *, physical_only: bool = False, read_block: BlockReader | None = None,
     hostile_isolated: bool = False, record_night_water: bool = True,
@@ -468,7 +463,7 @@ def _extract_escape_intent(
         kind = ""  # A monitor message can lag behind the verified retreat.
     if st.get("in_lava"):
         return "escape_lava", "in_lava"
-    if _surface_required(st, read_block):
+    if surface_escape_required(st, read_block, state=state):
         if st.get("submerged"):
             return "surface", "submerged"
         card_hit("C-367", "氧气≤6且观察到头格为水，立即上浮")
@@ -529,8 +524,10 @@ def _extract_escape_intent(
     return None
 
 
-def _requires_physical_escape(st: Mapping[str, Any], *, read_block: BlockReader | None = None) -> bool:
-    return bool(st.get("in_lava") or _surface_required(st, read_block))
+def _requires_physical_escape(
+    st: Mapping[str, Any], *, read_block: BlockReader | None = None, state: State | None = None,
+) -> bool:
+    return bool(st.get("in_lava") or surface_escape_required(st, read_block, state=state))
 
 
 def _wait_for_physical_escape(why: str) -> PlanDecision:
@@ -543,7 +540,7 @@ def _is_urgent_escape_hazard(
 ) -> bool:
     """判断当前是否存在应优先于进食与 safe_mode 的致命/贴脸敌怪抢占险情。"""
     st = state.snapshot()
-    if _requires_physical_escape(st, read_block=read_block) or state.has_contact_fire(st):
+    if _requires_physical_escape(st, read_block=read_block, state=state) or state.has_contact_fire(st):
         return True
     hostile = {} if hostile_isolated else safety_proximity_hostile(state, st)
     if isinstance(hostile, Mapping) and hostile:
@@ -1990,8 +1987,10 @@ class RulePlanner:
         fight = None if hostile_isolated else self._observe_close_fight(state)
         if read_block is None:
             read_block = self._read_block
-        physical_hazard = _requires_physical_escape(state.st, read_block=read_block)
-        open_water_backoff = not physical_hazard and open_water_surface_cooling(state, state.st)
+        physical_hazard = _requires_physical_escape(state.st, read_block=read_block, state=state)
+        open_water_backoff = not physical_hazard and open_water_surface_cooling(
+            state, state.st, read_block=read_block,
+        )
         stall_backoff = not physical_hazard and flee_stall_active(state)
         if close_only and fight is None and not physical_hazard and not stall_backoff:
             return None
@@ -2016,6 +2015,8 @@ class RulePlanner:
         resume_covered = extracted is None and covered_recovery and not close_only
         if resume_covered:
             extracted = "surface", "有顶水路仍未脱水"
+        if extracted is None and open_water_backoff and continue_ocean and not close_only:
+            extracted = "surface", "in_water_shore_backoff"
         if extracted is None:
             return _wait_for_physical_escape("等待复核水或岩浆险情") if physical_hazard else None
         intent, why = extracted
@@ -2029,7 +2030,8 @@ class RulePlanner:
         # Preserve mine-exit handling for physical hazards, not unlimited retries against a close hostile.
         confirmed = relog_reason is not None or (urgent and (fight is None or intent != "flee"))
         floating = intent == "surface" and not physical_hazard and (
-            covered_recovery or why == "in_water_night" or why.startswith("in_water_hostile(")
+            covered_recovery or why in ("in_water_night", "in_water_shore_backoff")
+            or why.startswith("in_water_hostile(")
         )
         after_drowning = (intent == "surface" and why == "in_water_recent_hurt"
                           and bare((state.get_recent_hurt(max_age_s=6.0) or {}).get("source")) == "drown")
@@ -2048,6 +2050,12 @@ class RulePlanner:
             else self._floating_surface.defers(self._clock())
         )
         if open_water_backoff and (floating or after_drowning):
+            if continue_ocean and open_water_shore_available(state, read_block):
+                if (shore := self._build_emergency_escape("surface", state)) is not None:
+                    card_hit("C-852", "海面退避中发现近岸落脚或垫脚机会")
+                    return PlanDecision(shore, "rule", "开阔水域退避中尝试已观察的近岸", safety_escape=True)
+            if state.st.get("submerged"):
+                card_hit("C-852", "已核验海面净空与氧量，波浪下沉不抢占上浮")
             return PlanDecision(None, "idle", "开阔水域无可达干岸，浮面等待复查", safety_escape=True)
         stalled_flee = intent == "flee" and stall_backoff
         esc = None if defer_surface or stalled_flee else self._build_emergency_escape(intent, state, confirmed=confirmed)
@@ -2660,7 +2668,7 @@ class RulePlanner:
         night = is_night_shelter_window(st)
         waiting = hold is not None and (airborne or night) and hold.waiting(st)
         physical = airborne and (
-            shelter_entry_falling(st) or _requires_physical_escape(st, read_block=read_block)
+            shelter_entry_falling(st) or _requires_physical_escape(st, read_block=read_block, state=state)
             or state.get_in_wall() is not None or state.has_contact_fire(st) or st.get("on_fire")
             or ((night or landing_block is not None or waiting) and shelter_hazard(state, st))
         )
@@ -2692,8 +2700,8 @@ class RulePlanner:
         self._sleep_wait.observe(state, st)
         self._floating_surface.observe(state, st)
         read_block = self._read_block
-        if read_block is not None and st.get("in_water") and not st.get("submerged") and _low_oxygen(st, 6.0):
-            read_block = cache(read_block)  # At most one read of the same head cell per decision.
+        if read_block is not None and (st.get("submerged") or (st.get("in_water") and _low_oxygen(st, 6.0))):
+            read_block = cache(read_block)  # Share the head/sea-column observation within this decision.
         shelter = shelter_at_stance(state, st)
         if shelter is None:
             if (entry := self._choose_unsettled_shelter(state, st, read_block=read_block)) is not None:
@@ -2703,7 +2711,7 @@ class RulePlanner:
         if state.has_contact_fire(st):
             card_hit("C-227", "接触火焰期间拦截补粮补木等常规派发")
             return self._choose_safety_escape(state) or PlanDecision(None, "idle", "等待确认已脱离火格")
-        if _requires_physical_escape(st, read_block=read_block):
+        if _requires_physical_escape(st, read_block=read_block, state=state):
             return self._choose_safety_escape(state, read_block=read_block)
         if shelter is not None and shelter_hazard(state, st):
             return self._choose_shelter_work(state, st, shelter)

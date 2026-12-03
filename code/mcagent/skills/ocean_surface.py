@@ -3,16 +3,33 @@ from __future__ import annotations
 
 import math
 from itertools import product
+from typing import Any, Mapping
+
+from ..runtime import Replan
 
 from .items import AIR
 from .nav import PLAYER_HEIGHT
 from .nav_control import _sweep, is_water_block
-from .sightline import block_cell
+from .sightline import Point3, block_cell, feet_pos
 
 SEA_SURFACE_Y = 63  # First air block above open overworld ocean.
 _OPEN = AIR - {"void_air"}
 _HALF_WIDTH = 0.35  # Include /status position rounding in the player's swept footprint.
 _EXIT_RADIUS = 3
+
+
+def surface_wave_pos(st: Mapping[str, Any], *, min_oxygen: float) -> Point3 | None:
+    """A sea-level water sample eligible to be bobbing, before terrain proof."""
+    oxygen = st.get("oxygen")
+    if (st.get("in_water") is not True or st.get("in_lava")
+            or str(st.get("dimension") or "overworld").removeprefix("minecraft:") != "overworld"
+            or type(oxygen) not in (int, float) or not math.isfinite(oxygen) or oxygen < min_oxygen):
+        return None
+    try:
+        pos = feet_pos(st)
+    except Replan:
+        return None
+    return pos if SEA_SURFACE_Y - 2 <= pos[1] < SEA_SURFACE_Y + 1 else None
 
 
 def deep_ocean_surface_keys(view, pos):
