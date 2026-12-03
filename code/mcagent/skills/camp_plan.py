@@ -8,10 +8,9 @@ from typing import TYPE_CHECKING, Any, Optional
 from weakref import WeakKeyDictionary
 
 from ..runtime import Replan
-from .items import PICKAXE_ORDER, STONE_OR_BETTER_PICKS, bare, best_pickaxe
-from .pick_budget import PRE_MINE_LOG_EQUIV, iron_pick_reserve, pre_mine_wood_equivalent
-from .recipes import RECIPES, _ingredient_items
-from .sightline import Cell, STATION_EYE_REACH, block_cell, point3
+from .items import PICKAXE_ORDER, STONE_OR_BETTER_PICKS, bare
+from .recipes import RECIPES
+from .sightline import Cell, STATION_EYE_REACH, point3
 from .world_memo import ALL_LOG_BLOCKS, memo_for
 
 if TYPE_CHECKING:
@@ -196,107 +195,9 @@ def _excess_best_one(
     return out
 
 
-_RESTART_PICKS = ("stone_pickaxe", "wooden_pickaxe")
-_RESTART_MATERIALS = (("stick", 2), ("cobblestone", 3))
-_STONE_INPUTS = _ingredient_items("#stone_crafting_materials")
-_TABLE_WOOD = {p: _ingredient_items(RECIPES[p].ingredients[0][0]) for p in PLANK_ITEMS}
-
-
-def restart_chest(camp: Mapping) -> Cell | None:
-    primary = (camp.get("chests") or {}).get("kit") or camp.get("chest")
-    return block_cell(primary) if primary is not None else None
-
-
-def restart_kit_for(camp: Mapping, cell: Cell | None = None) -> Mapping | None:
-    kit = camp.get("restart_kit")
-    if kit and (tagged := block_cell(kit["cell"])) == restart_chest(camp) and (cell is None or tagged == cell):
-        return kit
-    return None
-
-
-def _restart_recipe(plank: str | None) -> tuple[tuple[str, int], ...]:
-    # Put the table materials first. A partial write cannot then look like a finished table-less kit.
-    return ((plank, 4), *_RESTART_MATERIALS) if plank else _RESTART_MATERIALS
-
-
-def _restart_contents(stored: Mapping[str, int]) -> tuple[tuple[str, int], ...]:
-    if pick := next((p for p in _RESTART_PICKS if stored.get(p, 0) >= 1), None):
-        return ((pick, 1),)
-    recipe = _restart_recipe(next((p for p in PLANK_ITEMS if stored.get(p, 0)), None))
-    return recipe if all(stored.get(item, 0) >= qty for item, qty in recipe) else ()
-
-
-def _sound_restart_picks(state: State, item: str, min_uses: int) -> int:
-    total = 0
-    for stack in state.inventory.get("items") or ():
-        if not isinstance(stack, Mapping) or bare(stack.get("name")) != item:
-            continue
-        wear = stack.get("durability")
-        if wear is None or (isinstance(wear, (tuple, list)) and wear and type(wear[0]) is int and wear[0] >= min_uses):
-            total += int(stack["count"])
-    return total
-
-
-def _restart_deposit(state: State, reserved: Mapping[str, int], stored: Mapping[str, int], table_ready: bool):
-    if (state_dim(state) != "overworld" or state.inventory_dirty
-            or best_pickaxe(state) != "stone_pickaxe" or _restart_contents(stored)):
-        return []
-    stone = _sound_restart_picks(state, "stone_pickaxe", 32) - reserved.get("stone_pickaxe", 0)
-    if stone < 1:
-        return []
-    stick_hold = max(reserved.get("stick", 0), iron_pick_reserve(state, "stick"))
-
-    def avail(item):
-        return max(0, state.count(item) - (stick_hold if item == "stick" else reserved.get(item, 0)))
-
-    def keeps_spare(plan, picks):
-        if picks >= 2:
-            return True
-
-        def left(item):
-            return avail(item) - plan.get(item, 0)
-
-        return (picks >= 1 and sum(left(p) for p in _STONE_INPUTS) >= 3 and left("stick") >= 2
-                and (left("crafting_table") >= 1 or any(
-                    left(p) + 4 * sum(map(left, logs)) >= 4 for p, logs in _TABLE_WOOD.items()
-                )))
-
-    if not stored:
-        if keeps_spare({}, stone - 1):
-            return [("stone_pickaxe", 1)]
-        if _sound_restart_picks(state, "wooden_pickaxe", 8) > reserved.get("wooden_pickaxe", 0) and keeps_spare({}, stone):
-            return [("wooden_pickaxe", 1)]
-    tagged_wood = next((p for p in PLANK_ITEMS if stored.get(p, 0)), None)
-    choices = (tagged_wood,) if tagged_wood else ((None,) if table_ready else PLANK_ITEMS)
-    wood_floor = min(PRE_MINE_LOG_EQUIV, pre_mine_wood_equivalent(avail))
-    for plank in choices:
-        plan = {p: short for p, n in _restart_recipe(plank) if (short := n - stored.get(p, 0)) > 0}
-        if (all(avail(p) >= n for p, n in plan.items()) and keeps_spare(plan, stone)
-                and pre_mine_wood_equivalent(lambda p: avail(p) - plan.get(p, 0)) >= wood_floor):
-            return list(plan.items())
-    return []
-
-
-def restart_withdraw_plan(state: State, stored: Mapping[str, int], kit: Mapping | None) -> tuple[tuple[str, int], ...]:
-    if (not kit or not state.death_epoch or state_dim(state) != "overworld"
-            or state.inventory_dirty or best_pickaxe(state)):
-        return ()
-    death = memo_for(state).get_last_death(dimension="overworld")
-    if (not death or death["recorded_at"] <= kit["stocked_at"]
-            or not any(death["lost_items"].get(p) for p in PICKAXE_ORDER)):
-        return ()
-    package = _restart_contents(kit["items"])
-    return package if all(stored.get(p, 0) >= n for p, n in package) else ()
-
-
-def compute_deposit_plan(
-    state: State, *, reservations: ReservationBook | None = None, include_bulk: bool | None = None,
-    restart_stock: Mapping[str, int] | None = None, restart_table: bool = False,
-) -> list[tuple[str, int]]:
+def compute_deposit_plan(state: "State", *, reservations: Optional["ReservationBook"] = None, include_bulk: Optional[bool] = None) -> list[tuple[str, int]]:
     """按随身配额计算应存入营地箱的富余物资清单 `[(item, qty), ...]`，严格尊重 `ReservationBook` 预留。"""
     reserved = _reserved_item_counts(state, reservations)
-    if restart_stock is not None:
-        return _restart_deposit(state, reserved, restart_stock, restart_table)
     plan = _excess_best_one(state, PICKAXE_ORDER, STONE_OR_BETTER_PICKS, reserved=reserved)
     plan.extend(_excess_best_one(state, SWORD_ORDER, STONE_OR_BETTER_SWORDS, reserved=reserved))
     if (shields := state.count("shield") - (1 + reserved.get("shield", 0))) > 0:
@@ -363,19 +264,12 @@ def _take_if_missing(state: "State", stored: Mapping[str, int], order: Sequence[
     return next((x for x in order if stored.get(x, 0) >= 1), None)
 
 
-def compute_withdraw_plan(
-    state: State, stored_items: Mapping[str, int], *, restart_kit: Mapping | None = None, allow_restart: bool = True,
-) -> list[tuple[str, int]]:
+def compute_withdraw_plan(state: "State", stored_items: Mapping[str, int]) -> list[tuple[str, int]]:
     """根据身上缺口与箱内已知存货计算应取出的补给清单（成品优先，缺成品时取基础料室内快造）。"""
     stored: dict[str, int] = {}
     for raw_k, raw_v in (stored_items or {}).items():
         if (name := bare(raw_k)) and isinstance(raw_v, int) and not isinstance(raw_v, bool) and raw_v > 0:
             stored[name] = stored.get(name, 0) + raw_v
-    if restart_kit:
-        if allow_restart and (restart := restart_withdraw_plan(state, stored, restart_kit)):
-            return list(restart)
-        for item, qty in restart_kit["items"].items():
-            stored[item] = max(0, stored.get(item, 0) - qty)
     slots = ((PICKAXE_ORDER, STONE_OR_BETTER_PICKS), (SWORD_ORDER, None), (("shield",), None), *((ARMOR_BY_SLOT[s], None) for s in ARMOR_SLOTS))
     plan = [(item, 1) for order, owned in slots if (item := _take_if_missing(state, stored, order, owned))]
     if sum(state.count(f) for f in EDIBLE_FOODS) < 6:
@@ -418,7 +312,7 @@ def needs_camp_withdraw(state: "State") -> bool:
     camp = memo_for(state).get_camp(dimension=state_dim(state))
     has_any_chest = isinstance(camp, Mapping) and (bool(camp.get("chest")) or bool(camp.get("chests")))
     stored = camp.get("stored_items") if has_any_chest else None
-    return bool(stored and compute_withdraw_plan(state, stored, restart_kit=restart_kit_for(camp)))
+    return isinstance(stored, Mapping) and bool(stored) and bool(compute_withdraw_plan(state, stored))
 
 
 def is_near_camp(state: "State", max_dist: float = 48.0) -> bool:

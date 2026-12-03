@@ -15,13 +15,12 @@ from ..runtime import Executor, Replan, State
 from . import nav_control
 from .camp_plan import (
     INTERACT_EYE_REACH, SWORD_ORDER, classify_chest_role, compute_deposit_plan, compute_withdraw_plan,
-    deposit_chest_fused, fused_deposit_chests, observe_fused_deposit_geometry, restart_chest, restart_kit_for, state_snap,
+    deposit_chest_fused, fused_deposit_chests, observe_fused_deposit_geometry, state_snap,
 )
-from .field import _grounded, _standable_cell
+from .field import _standable_cell
 from .items import PLACEABLE_BLOCKS, bare, best_pickaxe
-from .mine_return import has_open_mine_ceiling, is_in_known_mine, is_underground_in_mine
-from .night_shelter import is_night_shelter_window, safe_for_night_work
-from .recipes import craft_table_cooling
+from .mine_return import has_open_mine_ceiling, is_in_known_mine
+from .night_shelter import safe_for_night_work
 from .sightline import Cell, Point3, block_cell, block_center, can_reach_block, eye_pos, eye_to_block_dist, point3, voxel_line_cells
 from .voxel_cache import get_cached_blocks
 from .world_memo import memo_for
@@ -119,18 +118,15 @@ def withdraw_targets(state: State, *, max_eye_dist: float = _MAX_TRIP) -> list[t
         ]
     split = len(chests) >= 2
     bare_respawn = not stock and state.death_epoch > 0 and not best_pickaxe(state) and not any(state.count(s) for s in SWORD_ORDER)
-    kit = restart_kit_for(camp)
-    routine_needed = bool(stock and compute_withdraw_plan(state, stock, restart_kit=kit, allow_restart=False))
+    needed = bool(stock and compute_withdraw_plan(state, stock))
     targets = {}
     for role, cell in candidates:
-        local_kit = restart_kit_for(camp, cell)
         if split and role in by_role:
-            wanted = bool(compute_withdraw_plan(state, by_role[role], restart_kit=local_kit))
+            wanted = needed and bool(compute_withdraw_plan(state, by_role[role]))
         else:
-            # Aggregate stock can suggest a routine source, but only the tagged box can supply the restart kit.
-            wanted = (routine_needed
-                      or bool(local_kit and compute_withdraw_plan(state, stock, restart_kit=local_kit))
-                      or (bare_respawn and role not in by_role and eye_to_block_dist(status, cell) <= INTERACT_EYE_REACH))
+            # Do not interrupt routine work to inspect an unverified stock ledger.
+            wanted = needed or (bare_respawn and role not in by_role
+                                and eye_to_block_dist(status, cell) <= INTERACT_EYE_REACH)
         if (wanted and withdraw_route_allowed(state, status, dim, cell, origin, max_eye_dist=max_eye_dist)
                 and not withdraw_on_backoff(state, dim, cell, origin)):
             targets.setdefault(cell, role or "kit")
@@ -292,88 +288,6 @@ def _observe_deposit_opportunity(ex: Executor, state: State, status: Mapping) ->
         probe.site, probe.stands, probe.check_after = site, stands, now + _RECHECK_S
 
 
-class _RestartSite(NamedTuple):
-    scope: tuple[str, int, int]
-    origin: Point3
-    sneaking: bool
-    cell: Cell
-    until: float
-    openable: bool
-    table: Cell | None
-
-
-_RESTART_SITES: WeakKeyDictionary[State, _RestartSite] = WeakKeyDictionary()
-
-
-def _restart_candidate(state: State):
-    from ..loop.context import is_daytime
-
-    st, scope = state_snap(state), state.world_scope()
-    if (scope[0] != "overworld" or state.inventory_dirty or best_pickaxe(state) != "stone_pickaxe"
-            or st.get("on_ground") is not True or state.active_escape_intent
-            or (state.safety_intent or {}).get("severity") == "urgent"
-            or is_daytime(state) is not True or is_night_shelter_window(st)
-            or not safe_for_night_work(state, st, clear_dist=12.0) or state.is_in_sealed_shelter()):
-        return None
-    camp = memo_for(state).get_camp(dimension="overworld") or {}
-    if (cell := restart_chest(camp)) is None:
-        return None
-    try:
-        origin = point3(st.get("pos"))
-    except Replan:
-        return None
-    if (eye_to_block_dist(st, cell) > INTERACT_EYE_REACH or deposit_chest_fused(state, cell)
-            or is_in_known_mine(state, origin)):
-        return None
-    kit = restart_kit_for(camp, cell)
-    return st, (scope, origin, bool(st.get("sneaking")), cell), kit["items"] if kit else {}
-
-
-def local_restart_table(ex: Executor, state: State) -> Cell | None:
-    st = state_snap(state)
-    for cell in memo_for(state).stations("crafting_table", dimension="overworld"):
-        if (eye_to_block_dist(st, cell) <= INTERACT_EYE_REACH and not craft_table_cooling(state, cell)
-                and bare(get_cached_blocks(ex, (cell,), force=True).get(cell, {}).get("name")) == "crafting_table"
-                and fresh_chest_sightline(ex, st, cell)):
-            return cell
-    return None
-
-
-def restart_deposit_site(state: State, *, reservations=None) -> _RestartSite | None:
-    if (site := _RESTART_SITES.get(state)) is None or not site.openable or site.until <= monotonic():
-        return None
-    if (candidate := _restart_candidate(state)) is None:
-        return None
-    _, stance, stock = candidate
-    if site[:4] == stance and compute_deposit_plan(
-        state, reservations=reservations, restart_stock=stock, restart_table=site.table is not None,
-    ):
-        return site
-    return None
-
-
-def _observe_restart_site(ex: Executor, state: State) -> None:
-    if (candidate := _restart_candidate(state)) is None:
-        return
-    st, stance, stock = candidate
-    now = monotonic()
-    site = _RESTART_SITES.get(state)
-    if site and site[:4] == stance and now < site.until:
-        return
-    if not (possible := compute_deposit_plan(state, restart_stock=stock, restart_table=True)):
-        return
-    scope, _, _, cell = stance
-    try:
-        geometry = observe_chest_geometry(ex, cell)
-        openable = bool(geometry and geometry.openable and _grounded(ex, st, force=True)
-                        and fresh_chest_sightline(ex, st, cell) and not is_underground_in_mine(ex, state))
-        table = local_restart_table(ex, state) if openable and not possible[0][0].endswith("_pickaxe") else None
-    except ApiError:
-        return
-    if scope == state.world_scope():
-        _RESTART_SITES[state] = _RestartSite(*stance, now + _RECHECK_S, openable, table)
-
-
 def chest_approach_cells(ex: Executor, status: Mapping, cell: Cell, *, short_step: bool = False):
     x, y, z = cell
     origin = point3(status.get("pos"))
@@ -425,11 +339,10 @@ def record_withdraw_backoff(state: State, dim: str, cell: Cell, *, origin: Point
 
 
 def observe_camp_deposit_access(ex: Executor, state: State) -> None:
-    """Sample nearby deposit and restart opportunities and recheck fused boxes without walking or opening."""
+    """Sample nearby opportunities and recheck fused boxes without walking or opening."""
     status = state_snap(state)
     if not status.get("pos") or status.get("ready") is False or status.get("alive") is False:
         return
-    _observe_restart_site(ex, state)
     scope, now = state.world_scope(), monotonic()
     for cell, record in tuple(fused_deposit_chests(state)):
         if now < record.check_after or eye_to_block_dist(status, cell) > INTERACT_EYE_REACH:

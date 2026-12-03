@@ -15,8 +15,8 @@ from .base import Param, Skill, failure, rec
 from .camp_access import (
     CONTAINERS as _CONTAINER_BLOCKS, ChestGeometry, _deposit_origin, camp_chests, chest_approach_cells,
     chest_in_opening_reach, clear_deposit_approach, defer_deposit_approach, deposit_at_surface,
-    deposit_local_chests, deposit_short_approach_worthwhile, local_restart_table, observe_chest_geometry,
-    observed_deposit_access, recheck_deposit_stand, restart_deposit_site,
+    deposit_local_chests, deposit_short_approach_worthwhile, observe_chest_geometry, observed_deposit_access,
+    recheck_deposit_stand,
     record_withdraw_backoff, withdraw_on_backoff, withdraw_route_allowed, withdraw_safe, withdraw_targets,
 )
 from .camp_plan import (
@@ -26,7 +26,6 @@ from .camp_plan import (
     adjacent_to_any_chest as _adjacent_to_any_chest, aggregate_container as _aggregate_container,
     clear_deposit_failure, deposit_chest_fused, record_deposit_failure,
     armor_equip_slot_for, classify_chest_role, compute_deposit_plan, compute_withdraw_plan, deposit_limits,
-    empty_slot_count, restart_kit_for, restart_withdraw_plan,
     has_chest_or_materials as _has_chest_or_materials, has_surplus_for_deposit,
     is_near_camp, is_protected_cell as _is_protected_cell, needs_camp_withdraw,
     record_protected_cell as _record_protected_cell, state_dim as _state_dim, state_snap as _state_snap,
@@ -37,7 +36,7 @@ from .field import (
     scan_entities, settle_local_status,
 )
 from .items import AIR, NAV_FAIL_CODES, PICKAXE_ORDER, STONE_OR_BETTER_PICKS, bare, is_safe_solid_floor
-from .mine_return import is_in_known_mine, is_underground_in_mine
+from .mine_return import is_in_known_mine
 from .nav import overlaps_player_aabb
 from .observations import refresh_inventory
 from .reach_check import move_or_fallback
@@ -71,7 +70,6 @@ class _DepositCapacity:
     retry_at: float = 0.0
     known_chests: set[Cell] = field(default_factory=set)
     valuables: dict[str, int] = field(default_factory=dict)
-    restart_full: tuple[Cell, float] | None = None
 
     def waiting(self, state: State, chests: set[Cell]) -> bool:
         return (monotonic() < self.retry_at and chests <= self.known_chests
@@ -412,26 +410,15 @@ def _backoff_window_timeout(
         record_withdraw_backoff(state, scope[0], chest_pos, geometry=geometry)
 
 
-def _open_specific_chest(ex: Executor, state: State, chest_pos: Cell, *,
-                         deposit_camp: Mapping | None = None, stand: Point3 | None = None, local_only: bool = False):
+def _open_specific_chest(ex: "Executor", state: "State", chest_pos: Cell, *,
+                         deposit_camp: Mapping | None = None, stand: Point3 | None = None):
     status = state.refresh_status(ex.client, max_age_s=0)
     scope, epoch = state.world_scope(), ex._preempt_epoch
-    withdraw = deposit_camp is None and not local_only
-    if local_only:
-        geometry = observe_chest_geometry(ex, chest_pos)
-        if (geometry is None or not geometry.openable or not _grounded(ex, status, force=True)
-                or is_underground_in_mine(ex, state)):
-            raise Replan("重启包存箱前未确认安全地表开箱站位")
-        if not chest_in_opening_reach(ex, status, chest_pos):
-            raise Replan("重启包只从当前站位开窗，不接近箱子")
-        if state.world_scope() != scope or ex._preempt_epoch != epoch:
-            raise Replan("重启包存仓被安全状态或世界变更中断")
-    elif deposit_camp is None:
-        geometry = yield from _reach_chest_for_withdraw(ex, state, status, chest_pos)
-    else:
-        geometry = yield from _reach_deposit_chest(ex, state, status, chest_pos, deposit_camp, stand)
-        if _deposit_origin(state, _state_snap(state)) is None:
-            raise _DepositDeferred("当前状态不宜进行营地存仓")
+    withdraw = deposit_camp is None
+    geometry = yield from (_reach_chest_for_withdraw(ex, state, status, chest_pos) if withdraw
+                           else _reach_deposit_chest(ex, state, status, chest_pos, deposit_camp, stand))
+    if not withdraw and _deposit_origin(state, _state_snap(state)) is None:
+        raise _DepositDeferred("当前状态不宜进行营地存仓")
     target = {"pos": list(chest_pos)}
     try:
         view = yield from window_view(ex, target, retries=0)
@@ -477,19 +464,15 @@ def _find_or_create_camp_chest(
     return chest_pos
 
 
-def _storage_slots(view: dict, geometry: ChestGeometry) -> int:
-    kind = bare(view.get("window"))
-    double = kind in ("generic_9x6", "large_chest", "double_chest") or (
-        kind in ("chest", "trapped_chest") and geometry.kind in ("left", "right")
-    )
-    return 54 if double else 27
-
-
 def _deposit_rows(
     ex: "Executor", state: "State", cell: Cell, target: dict, view: dict, geometry: ChestGeometry,
     items: Sequence[str], pending: dict[str, int], moved: dict[str, int], capacity: _DepositCapacity,
 ):
-    slots = _storage_slots(view, geometry)
+    kind = bare(view.get("window"))
+    double = kind in ("generic_9x6", "large_chest", "double_chest") or (
+        kind in ("chest", "trapped_chest") and geometry.kind in ("left", "right")
+    )
+    slots = 54 if double else 27
     for item in items:
         available, room = deposit_limits(state.refresh_inventory(ex.client), view, item, slots)
         if (requested := min(pending[item], available)) <= 0:
@@ -558,8 +541,8 @@ def _expand_camp_storage(ex: "Executor", state: State, dim: str, chests: set[Cel
         return None
 
 
-def _withdraw_from_view(ex: Executor, state: State, target: dict, view: dict, moved: dict[str, int], *, kit: Mapping | None):
-    for item, qty in compute_withdraw_plan(state, _aggregate_container(view), restart_kit=kit, allow_restart=False):
+def _withdraw_from_view(ex: "Executor", state: "State", target: dict, view: dict, moved: dict[str, int]):
+    for item, qty in compute_withdraw_plan(state, _aggregate_container(view)):
         try:
             res = yield from take_container_item(ex, state, target, "container", item, qty, view=view, view_retries=0)
         except Replan as exc:
@@ -572,52 +555,6 @@ def _withdraw_from_view(ex: Executor, state: State, target: dict, view: dict, mo
         if res.get("inventory_full"):
             break
     return view
-
-
-def _transfer_restart(
-    ex: Executor, state: State, role: str, cell: Cell, target: dict, view: dict,
-    rows: Sequence[tuple[str, int]], tagged: Mapping[str, int], *, putting: bool,
-):
-    """Apply one window batch. Reserve only the quantity confirmed by its post-action view (§4.9)."""
-    stock = _aggregate_container(view)
-    memo, scope, epoch = memo_for(state), state.world_scope(), ex._preempt_epoch
-    op, area, sign = ("put", "to", 1) if putting else ("take", "from", -1)
-    ops = [{"op": op, area: "container", "item": item, "count": qty} for item, qty in rows]
-
-    def reconcile(after):
-        if not isinstance(after, dict) or not is_storage_window(after):
-            return None
-        if state.world_scope() != scope:
-            raise Replan("重启包窗口操作期间世界已变更")
-        observed = _aggregate_container(after)
-        memo.update_camp_stored(observed, dimension=scope[0], role=role)
-        moved = {item: min(qty, delta) for item, qty in rows
-                 if (delta := sign * (observed.get(item, 0) - stock.get(item, 0))) > 0}
-        if moved:
-            counts = dict(tagged)
-            for item, qty in moved.items():
-                counts[item] = counts.get(item, 0) + sign * qty
-            counts = {item: min(qty, observed[item]) for item, qty in counts.items() if qty > 0 and observed.get(item, 0)}
-            memo.update_camp_restart_kit(cell, counts)
-            card_hit("C-197", f"{'就地存入' if putting else '清包后取出'}开荒重启包：{moved}")
-        return moved
-
-    try:
-        receipt = ex.window_act(target, ops, stop_on=["hurt", "death"])
-    except Replan as exc:
-        code, extra = _chest_failure(exc)
-        if code and "window" in extra:
-            reconcile(extra["window"])
-            yield rec("window_act", target=target, error_code=code, error=extra)
-        raise
-    moved = reconcile(receipt.get("window"))
-    yield rec("window_act", receipt, target=target)
-    if (receipt.get("interrupted_by") or receipt.get("dimension_changed")
-            or state.world_scope() != scope or ex._preempt_epoch != epoch):
-        raise Replan("重启包窗口操作已中断")
-    if moved is None:
-        moved = reconcile((yield from window_view(ex, target, retries=0)))
-    return moved or {}
 
 
 def _auto_equip_withdrawn(ex: "Executor", state: "State", withdrawn: Mapping[str, int]):
@@ -643,9 +580,7 @@ def _auto_equip_withdrawn(ex: "Executor", state: "State", withdrawn: Mapping[str
 class ManageCampChest(Skill):
     name, goal, verified, cooldown_s = "manage_camp_chest", "camp:{mode}", "live", 10.0
     description = "在营地建箱存富余物资、重生开箱自动穿甲重装或受控捡尸"
-    params = {"mode": Param(str, "营地操作模式", default="deposit", choices=(
-        "deposit", "withdraw", "setup", "recover_corpse", "deposit_restart",
-    ))}
+    params = {"mode": Param(str, "营地操作模式", default="deposit", choices=("deposit", "withdraw", "setup", "recover_corpse"))}
 
     @classmethod
     def blocked(cls, state: "State") -> str:
@@ -690,22 +625,14 @@ class ManageCampChest(Skill):
         if reason:
             return reason, cls.params
         dim = _state_dim(state)
-        hidden = {"deposit_restart"}  # Only the proactive rule may choose an opportunistic deposit.
-        if not cls._can_setup(state, dim, memo_for(state).get_camp(dimension=dim) or {}):
-            hidden.add("setup")
+        if cls._can_setup(state, dim, memo_for(state).get_camp(dimension=dim) or {}):
+            return "", cls.params
         mode = cls.params["mode"]
-        return "", {"mode": replace(mode, choices=tuple(choice for choice in mode.choices if choice not in hidden))}
+        return "", {"mode": replace(mode, choices=tuple(choice for choice in mode.choices if choice != "setup"))}
 
     def can_start(self, state: "State") -> bool:
         if self.args["mode"] == "withdraw":
             return bool(withdraw_targets(state))
-        if self.args["mode"] == "deposit_restart":
-            site = restart_deposit_site(state)
-            capacity = _DEPOSIT_CAPACITY.get(state, {}).get("overworld")
-            if not site:
-                return False
-            full = capacity.restart_full if capacity else None
-            return not full or full[0] != site.cell or full[1] <= monotonic()
         if self.blocked(state):
             return False
         mode, dim, memo = self.args["mode"], _state_dim(state), memo_for(state)
@@ -786,62 +713,6 @@ class ManageCampChest(Skill):
                     continue
         memo.clear_last_death(dimension=dim)
         self._op_result = {"mode": "recover_corpse", "death_pos": list(death_pos)}
-
-    def _run_restart_deposit(self, ex: Executor, state: State, memo: Any):
-        site = restart_deposit_site(state)
-        if site is None:
-            raise Replan("不再位于可原地开窗的安全地表营地")
-        cell = site.cell
-        camp = memo.get_camp(dimension="overworld") or {}
-        role = next((r for r, pos in camp_chests(camp).items() if pos == cell), "kit")
-        _, target, view, geometry = yield from _open_specific_chest(ex, state, cell, local_only=True)
-        memo.update_camp_stored(_aggregate_container(view), role=role)
-        st = state.refresh_status(ex.client, max_age_s=0)
-        refresh_inventory(ex, state)
-        if (current := restart_deposit_site(state)) is None or current.cell != cell:
-            raise Replan("开箱后重启包存仓条件已变")
-        kit = restart_kit_for(memo.get_camp(dimension="overworld") or {}, cell)
-        tagged = kit["items"] if kit else {}
-        plan = compute_deposit_plan(state, restart_stock=tagged, restart_table=False)
-        # Crafting tables only matter for a material kit; a tool deposit needs no additional probe.
-        if not plan or not plan[0][0].endswith("_pickaxe"):
-            plan = compute_deposit_plan(state, restart_stock=tagged, restart_table=local_restart_table(ex, state) is not None)
-        if not plan or not _grounded(ex, st, force=True):
-            raise Replan("实读箱存货与背包后无完整重启包可安全存入")
-
-        occupied = len(view["sections"]["container"])
-        need_slots = 0
-        for item, qty in plan:
-            available, merge_room = deposit_limits(state.inventory, view, item, occupied)
-            if available < qty:
-                raise Replan("重启包还有材料未确认可移入箱")
-            need_slots += merge_room < qty
-        if need_slots > _storage_slots(view, geometry) - occupied:
-            capacity = _DEPOSIT_CAPACITY.setdefault(state, {}).setdefault("overworld", _DepositCapacity())
-            capacity.restart_full = (cell, monotonic() + _FULL_RECHECK_S)
-            raise Replan("营地箱无整份重启包所需空间，不拆包存")
-        scope, epoch = state.world_scope(), ex._preempt_epoch
-        try:
-            moved = yield from _transfer_restart(ex, state, role, cell, target, view, plan, tagged, putting=True)
-        except Replan as exc:
-            if (_chest_failure(exc)[0] == "window_timeout"
-                    and state.world_scope() == scope and ex._preempt_epoch == epoch):
-                record_deposit_failure(state, cell, geometry)
-            raise
-        if moved != dict(plan):
-            raise Replan("箱存货未确认整份重启包入箱")
-        clear_deposit_failure(state, cell)
-        self._op_result = {"mode": "deposit_restart", "chest": list(cell), "deposited": moved}
-
-    def _craft_restart_pick(self, ex: Executor, state: State, table: Cell | None):
-        if table is None:
-            _find_place_spot(ex, state, require_top_air=False)
-            yield from craft_recipe(ex, state, "crafting_table", goal_qty=1)
-            table = yield from _place_with_protection_retry(
-                ex, state, "crafting_table", "overworld", require_top_air=False, local_only=True,
-            )
-            memo_for(state).record_station("crafting_table", table, dimension="overworld")
-        yield from craft_recipe(ex, state, "stone_pickaxe", goal_qty=1, table_pos=table)
 
     def _run_deposit(self, ex: "Executor", state: State, status: dict, dim: str, memo: Any):
         plan = compute_deposit_plan(state)
@@ -983,16 +854,12 @@ class ManageCampChest(Skill):
         if mode == "deposit":
             yield from self._run_deposit(ex, state, status, dim, memo)
             return
-        if mode == "deposit_restart":
-            yield from self._run_restart_deposit(ex, state, memo)
-            return
         camp = memo.get_camp(dimension=dim) or {}
         targets = withdraw_targets(state)
         if not targets:
             raise Replan("当前没有可派发的营地取箱目标")
         capacity = _DEPOSIT_CAPACITY.get(state, {}).get(dim)
         moved: dict[str, int] = {}
-        restarted_pick = False
         primary_pos = None
         access_block = None
         for role, cell in targets:
@@ -1009,44 +876,11 @@ class ManageCampChest(Skill):
             scope, epoch = state.world_scope(), ex._preempt_epoch
             before = sum(moved.values())
             try:
-                kit = restart_kit_for(camp, cpos)
-                stock = _aggregate_container(view)
-                if restart := restart_withdraw_plan(state, stock, kit):
-                    free = empty_slot_count(state)
-                    if free is not None and free < sum(not state.count(item) for item, _ in restart):
-                        raise Replan("背包未留足整份重启包空间")
-                    pack = dict(restart)
-                    materials = "cobblestone" in pack
-                    table = local_restart_table(ex, state) if materials else None
-                    if not _same_withdraw_context(ex, state, scope, epoch):
-                        raise Replan("重启包取用已中断")
-                    received = yield from _transfer_restart(
-                        ex, state, role, cpos, target, view, tuple(reversed(restart)), kit["items"], putting=False,
-                    )
-                    if received != pack:
-                        raise Replan("箱存货未确认整份重启包取出")
-                    refresh_inventory(ex, state)
-                    for item, qty in received.items():
-                        moved[item] = moved.get(item, 0) + qty
-                    if capacity is not None:
-                        capacity.full_until.pop(cpos, None)
-                        capacity.retry_at = 0.0
-                        if capacity.restart_full and capacity.restart_full[0] == cpos:
-                            capacity.restart_full = None
-                    if materials and (table is not None or any(p in pack for p in _PLANK_ITEMS)):
-                        if not _same_withdraw_context(ex, state, scope, epoch):
-                            raise Replan("已取出重启包材料，但当前不宜原地合成")
-                        yield from self._craft_restart_pick(ex, state, table)
-                        restarted_pick = True
-                        card_hit("C-197", "清包后用营地重启包就地合成石镐")
-                    break
-                view = yield from _withdraw_from_view(ex, state, target, view, moved, kit=kit)
+                view = yield from _withdraw_from_view(ex, state, target, view, moved)
             except Replan as exc:
                 _backoff_window_timeout(ex, state, cpos, geometry, scope, epoch, exc)
                 raise
             if capacity is not None and sum(moved.values()) > before:
-                if capacity.restart_full and capacity.restart_full[0] == cpos:
-                    capacity.restart_full = None
                 if capacity.full_until.pop(cpos, None) is not None or capacity.retry_at:
                     capacity.retry_at = 0.0
                     card_hit("C-325", "取箱释放仓位，重新允许存仓")
@@ -1062,9 +896,7 @@ class ManageCampChest(Skill):
             yield from _auto_equip_withdrawn(ex, state, moved)
         if not memo.camp_has_recovery_kit(dimension=dim):
             memo.set_camp_kit_depleted(True, dimension=dim)
-        self._op_result = {
-            "mode": mode, "chest": list(primary_pos), "withdrawn": moved, "restarted_pick": restarted_pick,
-        }
+        self._op_result = {"mode": mode, "chest": list(primary_pos), "withdrawn": moved}
 
     def verify_done(self, state: "State", before_counts: Optional[dict[str, int]] = None) -> str:
         mode, dim, memo = self.args["mode"], _state_dim(state), memo_for(state)
@@ -1079,12 +911,10 @@ class ManageCampChest(Skill):
             return ""
         if not isinstance(res, Mapping) or res.get("mode") != mode:
             return f"尚未完成营地箱子 {mode} 操作"
-        if mode in ("deposit", "deposit_restart"):
+        if mode == "deposit":
             deposited = res.get("deposited") or {}
             if not deposited:
                 return "尚未确认向营地箱子存入物资"
             return "存箱后背包中未确认对应物资减少" if (before_counts is not None and not any(state.count(k) < before_counts.get(k, 0) for k in deposited)) else ""
-        if res.get("restarted_pick"):
-            return "" if state.count("stone_pickaxe") else "取出重启包后未确认石镐产出"
         withdrawn = res.get("withdrawn") or {}
         return "取箱后背包中未确认补给物资增加" if (before_counts is not None and withdrawn and not any(state.count(k) > before_counts.get(k, 0) for k in withdrawn)) else ""
