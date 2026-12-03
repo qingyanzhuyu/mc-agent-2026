@@ -8,11 +8,12 @@ from mcagent.client import ApiError
 from mcagent.loop import starter_skills
 from mcagent.loop.goals import GOAL_MAP
 from mcagent.loop.policy import CampaignPlanner, RulePlanner
+from mcagent.loop.reserve import ReservationBook, bind_reservation_book, check_craft_pick_reserve
 from mcagent.runtime import EnvBlocked, Replan
 from mcagent.skills import base, make
 from mcagent.skills.base import rec
 from mcagent.skills.furnace_lease import lease_book_for
-from mcagent.skills.mine_return import observe_pre_mine_surface
+from mcagent.skills.mine_return import mine_exit_recovery_active, observe_pre_mine_surface, remember_mine_exit_block
 from mcagent.skills.reach import settle_dry_landing
 from mcagent.skills.testing import GridWorld, drive
 from mcagent.skills.world_memo import memo_for
@@ -364,6 +365,63 @@ class IronReserveTests(unittest.TestCase):
         world = GridWorld(pos=(0.5, y, 0.5), items={"iron_ingot": iron, "cooked_beef": 6, **items})
         world.st.update(health=hp, is_day=not night, dimension="overworld")
         return world.session()[1]
+
+    def assert_stick_craft_allowed(self, state, item, allowed):
+        book = ReservationBook()
+        bind_reservation_book(state, book)
+        self.assertIs(book.can_reserve_plan(
+            state, "craft", (("stick", 2, "consume"),), craft_item=item,
+        ), allowed)
+        if allowed:
+            check_craft_pick_reserve(state, item, 1, None)
+        else:
+            with self.assertRaisesRegex(Replan, f"合成 {item} 不能动用备用铁镐预留的 stick"):
+                check_craft_pick_reserve(state, item, 1, None)
+
+    def test_cheap_pick_can_spend_sticks_when_wood_replaces_them(self):
+        for item, wood, allowed in (
+            ("stone_pickaxe", {"oak_planks": 4}, True),
+            ("stone_pickaxe", {"oak_log": 1}, True),
+            ("stone_pickaxe", {"oak_planks": 1, "birch_planks": 1}, False),
+            ("copper_pickaxe", {"warped_stem": 1}, True),
+            ("wooden_pickaxe", {"oak_planks": 5}, True),
+            ("wooden_pickaxe", {"oak_planks": 4}, False),
+        ):
+            with self.subTest(item=item, wood=wood):
+                state = self.state(3, stick=2, cobblestone=3, copper_ingot=3, **wood)
+                self.assertFalse(mine_exit_recovery_active(state))
+                self.assert_stick_craft_allowed(state, item, allowed)
+
+    def test_only_stone_and_copper_spend_last_sticks_to_save_a_healthy_pick(self):
+        for pick, uses, maximum, item, allowed in (
+            ("iron_pickaxe", 100, 250, "stone_pickaxe", True),
+            ("diamond_pickaxe", 100, 1561, "copper_pickaxe", True),
+            ("iron_pickaxe", 99, 250, "stone_pickaxe", False),
+            ("iron_pickaxe", 100, 250, "stone_axe", False),
+        ):
+            with self.subTest(pick=pick, uses=uses, item=item):
+                state = self.state(3, stick=2, cobblestone=3, copper_ingot=3, **{pick: 1})
+                inv = state.inventory
+                state.set_inventory({**inv, "items": [
+                    {**row, "durability": [uses, maximum]} if row["name"] == pick else row
+                    for row in inv["items"]
+                ]})
+                self.assert_stick_craft_allowed(state, item, allowed)
+
+    def test_mine_exit_recovery_can_spend_last_sticks_on_a_pick(self):
+        for item in ("stone_pickaxe", "copper_pickaxe"):
+            with self.subTest(item=item):
+                state = self.state(3, y=40, stick=2, cobblestone=3, copper_ingot=3)
+                remember_mine_exit_block(state)
+                self.assertTrue(mine_exit_recovery_active(state))
+                self.assert_stick_craft_allowed(state, item, True)
+
+    def test_sticks_reserved_by_another_consumer_cannot_refill_pick_floor(self):
+        state = self.state(3, stick=4, cobblestone=3)
+        book = ReservationBook()
+        sticks = (("stick", 2, "consume"),)
+        self.assertTrue(book.reserve_plan(state, "other", sticks))
+        self.assertFalse(book.can_reserve_plan(state, "craft", sticks, craft_item="stone_pickaxe"))
 
     def test_missing_sticks_send_safe_surface_to_wood_not_boots(self):
         planner = RulePlanner()

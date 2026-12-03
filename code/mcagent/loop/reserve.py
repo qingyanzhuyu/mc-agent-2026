@@ -11,7 +11,10 @@ import weakref
 from ..cardhit import card_hit
 from ..runtime import Replan, State
 from ..skills.items import bare
-from ..skills.pick_budget import IRON_SURVIVAL_GEAR, core_iron_gear_reserve, iron_pick_reserve
+from ..skills.pick_budget import (
+    IRON_PICK_STICKS, IRON_SURVIVAL_GEAR, _MIN_TOTAL_USES, core_iron_gear_reserve,
+    iron_pick_entries, iron_pick_reserve,
+)
 
 ReservationMode = Literal["consume", "borrow", "in_transit"]
 StockMode = Literal["consume", "borrow"]
@@ -20,6 +23,30 @@ _BUCKETS = frozenset((
     "cod_bucket", "salmon_bucket", "pufferfish_bucket", "tropical_fish_bucket",
     "axolotl_bucket", "tadpole_bucket",
 ))
+_STICK_RESERVE_PICKS = frozenset(("wooden_pickaxe", "stone_pickaxe", "copper_pickaxe"))
+
+
+def _spare_stick_capacity(state: State, spend_sticks: int, *, wooden_picks: int = 0) -> int:
+    """Count remaining sticks plus complete, same-wood batches craftable on hand."""
+    from ..skills.recipes import RECIPES, _ingredient_items
+
+    left = state.count("stick") - spend_sticks
+    stick_recipe = RECIPES["stick"]
+    plank_tag, batch_cost = stick_recipe.ingredients[0]
+    plank_cost = wooden_picks * RECIPES["wooden_pickaxe"].ingredients[0][1]
+    batches = lost_batches = 0
+    for plank in _ingredient_items(plank_tag):
+        recipe = RECIPES[plank]
+        stock = state.count(plank) + recipe.output * sum(
+            state.count(source) for source in _ingredient_items(recipe.ingredients[0][0])
+        )
+        batches += stock // batch_cost
+        if plank_cost and stock >= plank_cost:
+            # The gateway chooses the wood type for the pickaxe; budget for the worst choice.
+            lost_batches = max(lost_batches, stock // batch_cost - (stock - plank_cost) // batch_cost)
+    if plank_cost and not lost_batches:
+        return left
+    return left + (batches - lost_batches) * stick_recipe.output
 
 
 @dataclass(frozen=True)
@@ -107,6 +134,24 @@ class ReservationBook:
                 and not floor and available - count < cls._pick_floor(state, item, reserved)):
             card_hit("C-397", f"铁级镐耐久够，允许用铁锭补 {craft_item} 而不留备镐料")
         if available - floor < count:
+            if item == "stick" and craft_item in _STICK_RESERVE_PICKS:
+                from ..skills.mine_return import mine_exit_recovery_active
+
+                if mine_exit_recovery_active(state):
+                    if craft_item == "copper_pickaxe":
+                        card_hit("C-545", "返表补铜镐允许动用备用铁镐的木棍")
+                    return True
+                wooden_picks = (count + IRON_PICK_STICKS - 1) // IRON_PICK_STICKS if craft_item == "wooden_pickaxe" else 0
+                unavailable = state.count("stick") - available
+                if _spare_stick_capacity(state, count + unavailable, wooden_picks=wooden_picks) >= IRON_PICK_STICKS:
+                    card_hit("C-545", f"余木能补回备用铁镐的木棍，放行 {craft_item}")
+                    return True
+                if craft_item != "wooden_pickaxe" and any(
+                    name in ("iron_pickaxe", "diamond_pickaxe") and left is not None and left >= _MIN_TOTAL_USES
+                    for name, _, left in iron_pick_entries(state)
+                ):
+                    card_hit("C-545", f"有耐久充足的铁镐或钻镐，放行 {craft_item} 分担磨损")
+                    return True
             card_hit("C-328", f"备用铁镐预留挡住 {item}×{count}，可用库存 {available}")
             return False
         return True
@@ -280,11 +325,6 @@ def check_craft_pick_reserve(state: State, item: str, count: int, client: Any) -
             continue
         if state.inventory_dirty:
             state.refresh_inventory(client)
-        if name == "stick" and item in ("stone_pickaxe", "wooden_pickaxe"):
-            from ..skills.mine_return import mine_exit_recovery_active
-
-            if mine_exit_recovery_active(state):
-                continue
         available, needed = state.count(name), cost * count
         if available >= needed and not ReservationBook._fits_pick_floor(
             state, name, needed, available, craft_item=item,
