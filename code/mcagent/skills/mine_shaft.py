@@ -202,7 +202,9 @@ def shaft_entry_recently_blocked(state: State, entry: Sequence[int], *, dimensio
     return _shaft_entry_blocked(state, entry, dimension, _ENTRY_REPLACEMENT_WINDOW)
 
 
-def cool_shaft_entry(state: State, entry: Sequence[int], *, dimension: str) -> None:
+def cool_shaft_entry(
+    state: State, entry: Sequence[int], *, dimension: str, ttl_s: float | None = None,
+) -> None:
     if not shaft_entry_cooling(state, entry, dimension=dimension):
         memo = memo_for(state)
         # Continue a C-375 record in place so the first retry counts as a repeat.
@@ -211,7 +213,7 @@ def cool_shaft_entry(state: State, entry: Sequence[int], *, dimension: str) -> N
             category, code = _LEGACY_ENTRY_CATEGORY, _LEGACY_ENTRY_BLOCKED
         else:
             category, code = _ENTRY_CATEGORY, _ENTRY_BLOCKED
-        memo.mark_unreachable(entry, dimension=dimension, category=category, error_code=code)
+        memo.mark_unreachable(entry, dimension=dimension, category=category, error_code=code, cooldown_s=ttl_s)
         card_hit("C-463", "把不可达井口的短期冷却写入世界台账")
 
 

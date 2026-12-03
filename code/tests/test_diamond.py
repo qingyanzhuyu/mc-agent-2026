@@ -1352,6 +1352,68 @@ class DiamondTests(unittest.TestCase):
         self.assertEqual(blocked.exception.wake_on, "cooldown")
         self.assertEqual(ex.acts, [])
 
+    def test_repeated_shallow_shaft_stall_cools_entry_and_starts_a_local_stair(self):
+        entry, tip = (-3, 58, 0), (0, 55, 0)
+        local, landing = (18, 60, 0), (19, 59, 0)
+        world = self._blocked_stair_world(y=tip[1])
+        world.blocks.update({(18, 59, 0): "stone", (19, 58, 0): "stone", landing: "stone"})
+        ex, state = world.session()
+        memo = memo_for(state)
+        memo.set_mine_shaft(entry, lowest_pos=tip)
+
+        with patch.object(memo, "_clock", return_value=100.0) as clock:
+            # A prior approach miss has expired; a descent stall still gets only 300 seconds.
+            cool_shaft_entry(state, entry, dimension="overworld")
+            clock.return_value = 401.0
+            for wake in ("cooldown", "chunk_moved"):
+                with self.assertRaises(EnvBlocked) as blocked:
+                    drive(MineDiamond(count=1), ex, state)
+                self.assertEqual(blocked.exception.wake_on, wake)
+                self.assertEqual(shaft_entry_cooling(state, entry, dimension="overworld"),
+                                 wake == "chunk_moved")
+                clock.return_value += 31.0
+            self.assertEqual(ex.acts, [])
+
+            world.st["pos"] = [local[0] + 0.5, local[1], local[2] + 0.5]
+            world.calls.clear()
+
+            def open_first_stair():
+                with closing(MineDiamond(count=1).run(ex, state)) as flow:
+                    for step in flow:
+                        yield step
+                        if tuple(map(floor, state.pos)) == landing:
+                            return
+
+            drive(open_first_stair(), ex)
+            self.assertEqual([tuple(row["pos"]) for op, row in world.calls if op == "dig"], [landing])
+            self.assertEqual([tuple(map(floor, row["pos"])) for op, row in world.calls if op == "move_to"],
+                             [landing])
+            clock.return_value = 732.0
+            self.assertFalse(shaft_entry_cooling(state, entry, dimension="overworld"))
+
+    def test_stalled_tip_does_not_cool_shaft_after_a_lower_tread_is_reached(self):
+        entry, tip, lower = (-3, 58, 0), (0, 55, 0), (1, 54, 0)
+        world = self._blocked_stair_world(y=tip[1])
+        ex, state = world.session()
+        memo = memo_for(state)
+        memo.set_mine_shaft(entry, lowest_pos=tip)
+
+        with self.assertRaises(EnvBlocked):
+            drive(MineDiamond(count=1), ex, state)
+
+        # Open one more dry tread, then block every further descent from it.
+        for pos, name in {
+            (2, 56, 0): "stone", (1, 56, 0): "stone",
+            (2, 53, 0): "bedrock", (1, 53, 1): "bedrock", (1, 53, -1): "bedrock",
+        }.items():
+            world.blocks[pos] = name
+            world.invalidate_block_cache(pos)
+        with self.assertRaises(EnvBlocked) as blocked:
+            drive(MineDiamond(count=1), ex, state)
+        self.assertEqual(memo.get_mine_shaft()["lowest_y"], lower[1])
+        self.assertEqual(blocked.exception.wake_on, "cooldown")
+        self.assertFalse(shaft_entry_cooling(state, entry, dimension="overworld"))
+
     def test_shallow_shaft_crosses_two_open_treads_and_resumes_from_recorded_tip(self):
         entry = (0, 40, 0)
         treads = [(0, 40, 1), (0, 40, 2)]

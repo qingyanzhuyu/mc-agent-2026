@@ -64,6 +64,7 @@ from .shelter_work import (
     shelter_mining_safety_pause, shelter_seals_intact,
 )
 from .sightline import DIG_EYE_REACH, STATION_EYE_REACH, eye_to_block_dist, feet_pos
+from .voxel_cache import VoxelCache
 from .windows import is_storage_window, take_container_item, window_amount, window_view
 from .workstations import reclaim_field_station
 
@@ -806,6 +807,8 @@ _StanceKey = tuple[tuple[str, int, int], Cell]
 _STANCE_COOLDOWN_S = 120.0
 _LAST_STANCE_MISS: WeakKeyDictionary[State, _StanceKey] = WeakKeyDictionary()
 _STANCE_COOLDOWNS: WeakKeyDictionary[State, dict[_StanceKey, float]] = WeakKeyDictionary()
+# Only the immediately preceding attempt can form a streak; tie it to the session cache.
+_LAST_SHALLOW_STALL: WeakKeyDictionary[VoxelCache, tuple[tuple[str, int, int], Cell, int]] = WeakKeyDictionary()
 
 
 def _stance_key(state) -> _StanceKey | None:
@@ -903,6 +906,8 @@ class MineDiamond(Skill):
 
     def _mine(self, ex, state):
         deadline = monotonic() + _PROSPECT_BUDGET_S
+        vc = _voxel_cache(state)
+        previous_shallow_stall = _LAST_SHALLOW_STALL.pop(vc, None) if vc is not None else None
         shelter = None
         night_work = False
         dry_waypoints = []
@@ -1096,6 +1101,10 @@ class MineDiamond(Skill):
             resume_shallow = bool(not night_work and not bypass_shaft and existing_shaft
                                   and start_cell == _cell(existing_shaft["lowest_pos"]) and start_cell[1] > _MIN_Y)
             redirect_route = recorded_workings(state, start["pos"]) if self.shaft_redirect and shelter is None else ()
+            if (bypass_shaft and redirect_route and redirect_route[0] == entry_pos
+                    and existing_shaft is not None and existing_shaft["lowest_y"] > _DIAMOND_MAX_GEN_Y):
+                redirect_route = ()
+                card_hit("C-896", "已冷却的浅井不接受原井换向提示")
             if redirect_route and not night_work and start_cell[1] > _MIN_Y:
                 resume_shallow = True
             resume_workings = resume_workings or resume_shallow or bool(redirect_route)
@@ -1145,6 +1154,7 @@ class MineDiamond(Skill):
             if initial < collected < goal_qty:
                 yield self._partial(initial, collected, goal_qty)
             raise
+        shaft_start = (_cell(existing_shaft["entry"]), existing_shaft["lowest_y"]) if existing_shaft else None
         path = [_cell(start["pos"])]
         night_shaft = night_work and shelter is None
         verified_air = (
@@ -1195,7 +1205,6 @@ class MineDiamond(Skill):
         )
         redirect = self.shaft_redirect if redirect_route else 0
         stairs = 0
-        vc = _voxel_cache(state)
         reach_mod = _reach_mod()
 
         def remember_trail(*, checkpoint=False):
@@ -1291,10 +1300,11 @@ class MineDiamond(Skill):
                 yield from try_fill_mine_lava(ex, state, status, sources=sources)
 
         def record_advance(pos, *, hollow_detour=False):
-            nonlocal existing_shaft, heading, track_primary
+            nonlocal existing_shaft, heading, track_primary, lowest_y
             previous = path[-1]
             cell = _cell(pos)
             path.append(cell)
+            lowest_y = min(lowest_y, cell[1])
             waypoints.append(pos)
             connected_step = _stair_edge(previous, cell)
             if connected_step and cell[1] == previous[1]:
@@ -2224,7 +2234,6 @@ class MineDiamond(Skill):
                     record_advance(step)
                     if path[-1][1] < origin[1]:
                         stairs += 1
-                        lowest_y = min(lowest_y, path[-1][1])
                         if shelter is not None and stairs == 1 and not shelter_trail:
                             card_hit("C-475", "保留避难坑封口，从内部确认下探落脚")
                         if stairs == 25:
@@ -2274,21 +2283,37 @@ class MineDiamond(Skill):
                 if shallow_stopped:
                     remember_shallow_tip()
 
+        shallow_entry_cooled = False
+        if (shallow_stopped and track_primary and not bypass_shaft and shaft_start is not None
+                and origin == path[-1] and origin[1] == shaft_start[1] == lowest_y > _DIAMOND_MAX_GEN_Y
+                and vc is not None and same_prospect()):
+            stall = (trail_scope, *shaft_start)
+            if stall == previous_shallow_stall:
+                cool_shaft_entry(state, shaft_start[0], dimension="overworld", ttl_s=300.0)
+                shallow_entry_cooled = True
+                card_hit("C-896", f"Y={lowest_y} 浅井连续两次下探无进展，冷却入口 300 秒")
+            else:
+                _LAST_SHALLOW_STALL[vc] = stall
+
         collected = state.count("diamond")
         if collected:
             yield self._partial(initial, collected, goal_qty)
         descent_evidence = ("；下探否决 " + ", ".join(f"{d}={why}" for d, why in descent_reasons.items())
                             if descent_reasons else "")
-        next_step = "浅层下探受阻，保留现有井道待续挖" if shallow_stopped else (
-            "已停在可观察范围内，请换区块找安全暴露矿"
-        )
+        wait_for_retry = shallow_stopped and not shallow_entry_cooled
+        if shallow_entry_cooled:
+            next_step = "浅层下探连续受阻，井口已冷却，请换区块另开干燥井道"
+        elif wait_for_retry:
+            next_step = "浅层下探受阻，保留现有井道待续挖"
+        else:
+            next_step = "已停在可观察范围内，请换区块找安全暴露矿"
         raise EnvBlocked(
             f"钻石现持 {collected}/{goal_qty}，{next_step}",
             missing_predicate="reachable_diamond",
             searched_volume=f"半径 {_SCAN_RADIUS} 格暴露面，Y={start_y} 至 {lowest_y}，"
                             f"{stairs}/{descent_depth} 级阶梯，{len(tried_ores)} 个已采矿点{descent_evidence}",
-            wake_on="cooldown" if shallow_stopped else "chunk_moved",
-            retry_after_s=self.cooldown_s if shallow_stopped else 0.0,
+            wake_on="cooldown" if wait_for_retry else "chunk_moved",
+            retry_after_s=self.cooldown_s if wait_for_retry else 0.0,
         )
 
     @staticmethod
