@@ -1613,6 +1613,14 @@ def safety_proximity_hostile(
     return {}
 
 
+def _num_field(st: dict, key: str, default: float) -> float:
+    value = st.get(key, default)
+    if isinstance(value, (int, float)):
+        return float(value)
+    card_hit("C-581", f"/status {key} 非数值，安全监控使用缺省值")
+    return default
+
+
 class Safety:
     """纯判断：urgent 抢占，soft 留给执行层在动作边界切换技能。"""
 
@@ -1695,7 +1703,7 @@ class Safety:
                 "soft" if suppress_safe_mode_urgent else "urgent",
                 remaining_s=round(s.safe_mode_remaining, 1),
             )
-        hp = float(st.get("health", 20))
+        hp = _num_field(st, "health", 20.0)
         if hp <= self.config.hp_crit:
             add("heal", f"血量 {hp}", "soft")
         raw_food = st.get("food")
@@ -2558,7 +2566,7 @@ class SafetyMonitor:
 
     def _is_risk_state(self, st: dict) -> bool:
         cfg = self.config
-        tod = float(st.get("time_of_day", 0)) % 24000
+        tod = _num_field(st, "time_of_day", 0.0) % 24000
         raw_food = st.get("food")
         low_food = (
             isinstance(raw_food, (int, float))
@@ -2571,7 +2579,7 @@ class SafetyMonitor:
             or not st.get("pos")
             or (cfg.night_start <= tod <= cfg.night_end and not self.state.is_in_sealed_shelter())
             or "nether" in (st.get("dimension") or "")
-            or float(st.get("health", 20)) <= cfg.hp_risk
+            or _num_field(st, "health", 20.0) <= cfg.hp_risk
             or low_food
             or st.get("nearest_hostile")  # /status reports hostiles within 24 blocks (§3.1).
             or st.get("in_water")
@@ -2595,7 +2603,7 @@ class SafetyMonitor:
     def _update_pacing(self, wake: bool) -> None:
         st = self.state.st
         pos = st.get("pos")
-        hp = float(st.get("health", 20))
+        hp = _num_field(st, "health", 20.0)
         world = st.get("server"), st.get("dimension")
         prev = self._last_frame
         self._last_frame = (pos, hp, world)

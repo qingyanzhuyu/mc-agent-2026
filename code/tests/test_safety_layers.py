@@ -257,6 +257,29 @@ class MonitorTests(unittest.TestCase):
         self.s.set_risk_context(near_water=True)
         self.assertEqual(self.mon.next_interval(), 0.25)
 
+    def test_unready_status_with_null_fields_keeps_polling_events_until_recovery(self):
+        self.tick()
+        self.tick()
+        self.assertEqual(self.mon.next_interval(), self.s.config.poll_safe_s)
+
+        self.c.events = Mock(wraps=self.c.events)
+        self.assertIsNone(self.tick(ready=False, time_of_day=None, health=None, speed=None, xp_level=None))
+        self.assertEqual(self.mon.next_interval(), self.s.config.poll_risk_s)
+        self.c.events.assert_called_once()
+
+        self.assertIsNone(self.tick(ready=True, time_of_day=0, health=20))
+        self.assertEqual(self.mon.next_interval(), self.s.config.poll_risk_s)
+        self.tick()
+        self.assertEqual(self.mon.next_interval(), self.s.config.poll_safe_s)
+
+    def test_ready_status_with_nonnumeric_fields_uses_missing_field_defaults(self):
+        self.assertIsNone(self.tick(time_of_day="unknown", health="unknown"))
+        self.assertIsNone(self.tick())
+        self.assertEqual(self.mon.next_interval(), self.s.config.poll_safe_s)
+
+        self.assertEqual(self.tick(health=7)["kind"], "heal")
+        self.assertEqual(self.mon.next_interval(), self.s.config.poll_risk_s)
+
     def test_void_guard_negative_coords_half_slab_and_unknown(self):
         self.s.set_risk_context(void_guard=True)
         self.tick(pos=[-0.5, 64.5, -1.5])
