@@ -18,6 +18,7 @@ from mcagent.skills.nether_core import (
     BASTION_LOOT, ChargeRespawnAnchor, DistractPiglin, HuntBlaze, HuntWitherSkull,
     LootBastion, MineAncientDebris, drop_item, ensure_gold_armor, loot_container_items,
 )
+from mcagent.skills.nether_portal import nether_preflight_ready
 from mcagent.skills.registry import REGISTRY, contract_errors
 from mcagent.skills.testing import GridWorld, drive
 from mcagent.skills.voxel_cache import reset_all_voxel_caches, voxel_cache_for
@@ -192,6 +193,16 @@ class NetherCoreTests(unittest.TestCase):
         self.assertEqual(err.exception.missing_predicate, pred)
         if wake:
             self.assertEqual(err.exception.wake_on, wake)
+
+    def test_nether_preflight_accepts_iron_or_diamond_without_gold_or_camp_kit(self):
+        for armor in ("iron_chestplate", "diamond_chestplate"):
+            with self.subTest(armor=armor), patch("mcagent.skills.nether_portal.card_hit") as hit:
+                world = GridWorld(items={armor: 1, "shield": 1, "flint_and_steel": 1,
+                                         "bread": 8, "cobblestone": 32})
+                world.st["dimension"] = "overworld"
+                _, state = world.session()
+                self.assertTrue(nether_preflight_ready(state))
+                self.assertIn("C-592", {call.args[0] for call in hit.call_args_list})
 
     def test_registry_contracts_and_dimension_guards(self):
         l3 = (MineAncientDebris, HuntBlaze, LootBastion, ChargeRespawnAnchor, DistractPiglin, HuntWitherSkull)

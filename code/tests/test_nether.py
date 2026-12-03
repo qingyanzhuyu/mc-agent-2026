@@ -9,9 +9,10 @@ from mcagent.loop.policy import RulePlanner
 from mcagent.planner.skill_choice import menu, validate_choice
 from mcagent.runtime import EnvBlocked, Replan, State
 from mcagent.skills import REGISTRY
+from mcagent.skills.camp_access import observe_camp_deposit_access
 from mcagent.skills.diamond import CraftDiamondGear, MineDiamond
 from mcagent.skills.nether import BuildAndEnterPortal, GatherFlint, MineObsidian
-from mcagent.skills.nether_portal import Frame
+from mcagent.skills.nether_portal import Frame, nether_preflight_ready
 from mcagent.skills.scripted_world import ScriptedWorld
 from mcagent.skills.testing import GridWorld, drive
 from mcagent.skills.world_memo import memo_for
@@ -53,6 +54,11 @@ class NetherWorld(ScriptedWorld):
                 slot["durability"] = [15, 100]
         inv["held"] = next((it for it in inv["items"] if it["name"] == self.held), None)
         return inv
+
+
+def _departure_supplies(armor="iron_chestplate", **items):
+    return {"obsidian": 10, armor: 1, "shield": 1, "flint_and_steel": 1,
+            "cooked_beef": 8, "cobblestone": 32, **items}
 
 
 def _equip(world, *, item, slot, **kwargs):
@@ -422,6 +428,129 @@ class PortalTests(unittest.TestCase):
         self.assertEqual(state.count("obsidian"), 0)
         self.assertFalse(steps[-1]["advancement_confirmed"])
         world.assert_exhausted()
+
+    def test_policy_minimum_loadout_builds_ignites_and_crosses_with_bunker_enabled(self):
+        world = NetherWorld(items=_departure_supplies())
+        world.queue("place", *([_place] * 13))
+        world.queue("dig", _dig, _dig, _dig)
+        world.queue("interact", _activate(_FRAME))
+        world.queue("move_to", _arrive())
+        world.queue("advancements", {"advancements": [
+            {"id": "minecraft:story/enter_the_nether", "status": "completed"},
+        ]})
+        ex, state = world.session()
+        planner = RulePlanner()
+        # Exercise the actual portal flow. The shelter suite covers placement of the bunker.
+        with patch("mcagent.skills.nether.build_nether_bunker_flow", return_value=iter(())) as bunker:
+            supplement, reason, args = planner._apply_nether_preflight(state, "build_and_enter_portal", {})
+            self.assertIsNone(supplement, reason)
+            self.assertTrue(args["strict_preflight"])
+            self.assertTrue(BuildAndEnterPortal(**args).can_start(state))
+            steps = drive(BuildAndEnterPortal(**args), ex, state)
+        self.assertTrue(steps[-1]["advancement_confirmed"])
+        bunker.assert_called_once()
+        world.assert_exhausted()
+
+    def test_preflight_requests_food_by_portion_and_keeps_strict_gate_if_supply_unavailable(self):
+        world = NetherWorld(items=_departure_supplies(cooked_beef=7, stone_sword=1, sweet_berries=24))
+        world.st.update(is_day=True, time_of_day=1000)
+        _, state = world.session()
+        self.assertFalse(nether_preflight_ready(state))
+        planner = RulePlanner()
+        skill, reason, args = planner._apply_nether_preflight(state, "build_and_enter_portal", {})
+        self.assertEqual(skill.name, "gather_food", reason)
+        self.assertEqual(skill.args["target_cooked"], 8)
+        world.st.update(is_day=False, time_of_day=17000)
+        state.set_status(world.status())
+        skill, reason, args = planner._apply_nether_preflight(state, "build_and_enter_portal", {})
+        self.assertIsNone(skill, reason)
+        self.assertFalse(BuildAndEnterPortal(**args).can_start(state))
+
+    def test_preflight_nearby_backup_is_attempted_only_once_even_if_chest_open_fails(self):
+        chest = (1, 64, 0)
+        world = NetherWorld(extra={chest: "chest"}, items=_departure_supplies(obsidian=11, chest=1))
+        world.queue("window_view", ApiError("no_window", "fixture chest failed to open"))
+        ex, state = world.session()
+        memo_for(state).set_camp([0, 64, 0], chest=chest, shelter_tier=1)
+        observe_camp_deposit_access(ex, state)
+        planner = RulePlanner()
+        supplement, reason, _ = planner._apply_nether_preflight(state, "build_and_enter_portal", {})
+        self.assertIsNotNone(supplement, reason)
+        self.assertEqual(supplement.name, "manage_camp_chest")
+        with self.assertRaises(Replan):
+            drive(supplement, ex, state)
+        supplement, reason, args = planner._apply_nether_preflight(state, "build_and_enter_portal", {})
+        self.assertIsNone(supplement, reason)
+        self.assertTrue(BuildAndEnterPortal(**args).can_start(state))
+        self.assertEqual(ex.acts, ["window/view"])
+        world.assert_exhausted()
+
+    def test_preflight_backup_keeps_the_ten_frame_blocks(self):
+        chest = (1, 64, 0)
+        world = NetherWorld(extra={chest: "chest"}, items=_departure_supplies(obsidian=11, golden_boots=1))
+        world.queue("window_view",
+                    {"window": "chest", "sections": {"container": []}},
+                    {"window": "chest", "sections": {"container": [{"name": "obsidian", "count": 1}]}})
+
+        def put(w, *, target, ops, **kwargs):
+            self.assertEqual(target, {"pos": list(chest)})
+            self.assertEqual(ops, [{"op": "put", "to": "container", "item": "obsidian", "count": 1}])
+            w.items["obsidian"] -= 1
+            return {"done": 1}
+
+        world.queue("window_act", put)
+        ex, state = world.session()
+        memo_for(state).set_camp([0, 64, 0], chest=chest, shelter_tier=1)
+        observe_camp_deposit_access(ex, state)
+        skill, reason, args = RulePlanner()._apply_nether_preflight(state, "build_and_enter_portal", {})
+        self.assertIsNotNone(skill, reason)
+        drive(skill, ex, state)
+        self.assertFalse(skill.verify_done(state, before_counts={"obsidian": 11}))
+        self.assertEqual(state.count("obsidian"), 10)
+        self.assertEqual(state.count("golden_boots"), 1)
+        self.assertTrue(BuildAndEnterPortal(**args).can_start(state))
+        world.assert_exhausted()
+
+    def test_preflight_skips_non_surplus_portal_stock_or_no_local_camp(self):
+        chest = (1, 64, 0)
+        for camp, extras in (([0, 64, 0], {}), ([40, 64, 0], {"obsidian": 11}), (None, {"chest": 1})):
+            with self.subTest(camp=camp, extras=extras):
+                world = NetherWorld(extra={chest: "chest"}, items=_departure_supplies(**extras))
+                ex, state = world.session()
+                if camp is not None:
+                    memo_for(state).set_camp(camp, chest=chest, shelter_tier=1)
+                    observe_camp_deposit_access(ex, state)
+                skill, reason, args = RulePlanner()._apply_nether_preflight(state, "build_and_enter_portal", {})
+                self.assertIsNone(skill, reason)
+                self.assertTrue(BuildAndEnterPortal(**args).can_start(state))
+
+    def test_gold_armor_is_equipped_before_traversal_or_skipped_on_item_failure(self):
+        for succeeds in (True, False):
+            with self.subTest(succeeds=succeeds):
+                world = _active_world()
+                world.items.update(_departure_supplies(golden_boots=1))
+                armor = {}
+                inventory = world.inventory
+                world.inventory = lambda timeout=10: {**inventory(timeout), "armor": dict(armor)}
+
+                def equip_gold(w, *, item, slot, **kwargs):
+                    self.assertEqual((item, slot), ("golden_boots", "feet"))
+                    armor[slot] = {"name": item, "count": 1, "slot": 36}
+                    w.items[item] = 0
+                    return {"equipped": armor[slot]}
+
+                if succeeds:
+                    world.queue("equip", equip_gold)
+                else:
+                    world.queue("equip", ApiError("missing_item", "fixture item disappeared"))
+                world.queue("move_to", _arrive())
+                world.queue("advancements", {"advancements": []})
+                steps, _, _ = self.run_skill(world, strict_preflight=True)
+                ops = [op for op, _ in world.calls]
+                self.assertLess(ops.index("equip"), ops.index("move_to"))
+                self.assertEqual(steps[-1]["op"], "portal_landing")
+                self.assertEqual(bool(armor), succeeds)
+                world.assert_exhausted()
 
     def test_new_gate_uses_ten_obsidian_and_reclaims_roof_support(self):
         world = NetherWorld(items={"obsidian": 10, "flint_and_steel": 1, "cobblestone": 1})

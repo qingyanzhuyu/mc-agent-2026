@@ -4,10 +4,11 @@ from __future__ import annotations
 from ..runtime import Replan
 from .base import Param, Skill, rec
 from .interaction import use_item_on
+from .nether_core import ensure_gold_armor
 from .nether_mining import _durable_pick, _gather_flint, _harvest_obsidian, _take_available
 from .nether_portal import (
     Entry, _choose_build_plan, _find_activated_portal, _material_scaffold, build_pattern,
-    nether_preflight_missing, traverse_portal, verify_portal_landing,
+    nether_preflight_missing, nether_preflight_ready, traverse_portal, verify_portal_landing,
 )
 from .nether_site import (
     OBSIDIAN, PORTAL, _cell, _dimension, _ground, _name, _near, _pos, _standing, _walk,
@@ -96,7 +97,7 @@ class BuildAndEnterPortal(Skill):
     description = "复用活动门或补齐最小门框，进入下界后停步核验"
     params = {
         "allow_lava_ignition": Param(bool, "岩浆引火备选开关，待实测", default=False),
-        "strict_preflight": Param(bool, "跨门进下界前是否强制执行七项行前检查清单", default=False),
+        "strict_preflight": Param(bool, "跨门进下界前是否强制检查护甲、盾牌、打火石、熟食和建材", default=False),
         "auto_bunker": Param(bool, "落地后是否立即建 3x3 圆石防恶魂碉堡", default=False),
     }
     goal = "route:nether"
@@ -114,6 +115,10 @@ class BuildAndEnterPortal(Skill):
         if state.count(OBSIDIAN) >= 10 or memo_for(state).has_active_portal(dimension="overworld"):
             return ""
         return "未发现已点燃的主世界下界门，建门需先备齐 10 块黑曜石"
+
+    def can_start(self, state):
+        return (_dimension(state.st) == "nether" or not self.args["strict_preflight"]
+                or nether_preflight_ready(state))
 
     @classmethod
     def material_plan(cls, args: dict, state) -> tuple[tuple[str, int, str], ...]:
@@ -150,6 +155,7 @@ class BuildAndEnterPortal(Skill):
             entry = yield from self._prepare_portal(ex, state, start)
         memo = memo_for(state)
         memo.record_active_portal(entry.foot, dimension="overworld")
+        yield from ensure_gold_armor(ex, state, optional=True)
         landing = yield from traverse_portal(ex, state, entry)
         if isinstance(landing, dict) and landing.get("pos"):
             memo.record_active_portal(landing["pos"], dimension="the_nether")

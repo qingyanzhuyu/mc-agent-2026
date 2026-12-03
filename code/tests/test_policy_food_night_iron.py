@@ -503,9 +503,9 @@ class FoodAndNightIronTests(unittest.TestCase):
         self.assertIsNotNone(decision.skill, decision.reason)
         self.assertEqual(decision.skill.name, goal.skill)
 
-    def test_explicit_nether_supply_can_mine_above_night_stock_cap(self):
-        world = GridWorld(items={"diamond_pickaxe": 1, "cobblestone": 80, "obsidian": 10,
-                                 "flint_and_steel": 1, "shield": 1, "cooked_beef": 24})
+    def test_explicit_nether_supply_requests_only_the_missing_blast_blocks_at_night(self):
+        world = GridWorld(items={"diamond_pickaxe": 1, "cobblestone": 26, "cobbled_deepslate": 5,
+                                 "obsidian": 10, "flint_and_steel": 1, "shield": 1, "cooked_beef": 8})
         world.st.update(dimension="overworld", is_day=False, time_of_day=16000)
         _, state = world.session()
         state.set_inventory({**world.inventory(), "armor": {
@@ -516,6 +516,7 @@ class FoodAndNightIronTests(unittest.TestCase):
         }})
         skill, reason, _ = self.planner.rules._apply_nether_preflight(state, "build_and_enter_portal", {})
         self.assertEqual(skill.name, "mine_stone", reason)
+        self.assertEqual(skill.args["count"], 1)
 
     def test_dusk_only_crafts_at_safe_surface_distance(self):
         world = GridWorld(items={"stone_pickaxe": 1, "iron_ingot": 3, "stick": 2})

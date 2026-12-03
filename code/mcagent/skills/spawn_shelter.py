@@ -861,18 +861,22 @@ def build_nether_bunker_flow(ex: "Executor", state: "State", memo: Any, *, skill
         pcell = block_cell(blks[0]["pos"])
         cx, cy, cz = pcell[0], min(pcell[1], cy) if abs(pcell[1] - cy) <= 2 else pcell[1], pcell[2]
     placed = 0
-    # 3×3 围墙 + 封顶，严禁覆盖 nether_portal / obsidian，留一侧出口
+    # 3×3 内腔：22 格墙（留门）、一格屋檐作屋顶贴面、9 格顶。外角不围内腔。
     door = {(cx, cy, cz + 2), (cx, cy + 1, cz + 2)}
     cells = [
         (cx + dx, cy + dy, cz + dz) for dy in (0, 1) for dx in range(-2, 3) for dz in range(-2, 3)
-        if max(abs(dx), abs(dz)) == 2 and (cx + dx, cy + dy, cz + dz) not in door
-    ] + [(cx + dx, cy + 2, cz + dz) for dx in range(-1, 2) for dz in range(-1, 2)]
+        if (abs(dx) == 2) != (abs(dz) == 2) and (cx + dx, cy + dy, cz + dz) not in door
+    ] + [(cx - 2, cy + 2, cz)] + [
+        (cx + dx, cy + 2, cz + dz) for dx in (-1, 0, 1) for dz in (0, -1, 1)
+    ]
     for cell in cells:
         if (blk := _pick_blast_block(ex, state)) is None:
             break
         # The structural placement guard already refuses portal and obsidian.
         if (yield from _place_structural(ex, state, cell, blk, memo=memo, dim="the_nether")):
             placed += 1
+    if placed == len(cells):
+        card_hit("C-592", "32 格预算内完成下界碉堡")
     chest_pos: Optional[tuple[int, int, int]] = None
     refresh_inventory(ex, state)
     if state.count("chest") < 1:

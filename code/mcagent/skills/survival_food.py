@@ -62,6 +62,7 @@ RAW_MEAT_TO_COOKED: dict[str, str] = {
     "beef": "cooked_beef", "porkchop": "cooked_porkchop", "mutton": "cooked_mutton",
     "chicken": "cooked_chicken", "rabbit": "cooked_rabbit", "cod": "cooked_cod", "salmon": "cooked_salmon",
 }
+_COOKED_TARGET_DROPS = COOKED_FOODS | RAW_MEAT_TO_COOKED.keys() | {"kelp"}
 PASSIVE_FOOD_MOBS: tuple[str, ...] = ("cow", "pig", "sheep", "chicken", "rabbit")
 _WEAPONS = (
     "netherite_sword", "diamond_sword", "iron_sword", "stone_sword", "wooden_sword",
@@ -423,6 +424,7 @@ class GatherFood(Skill):
     description = "白天补粮至两天量(32点)或烹煮食物，足量后勿重复调用"
     params = {
         "target_restore": Param(int, "目标食物总回复量（32点≈两天）", default=TWO_DAY_FOOD_RESTORE, min=4, max=64),
+        "target_cooked": Param(int, "目标熟食/即食份数，非零时替代饱食回复量目标", default=0, min=0, max=64),
         "cook": Param(bool, "是否尽量烹煮原料", default=True),
         "hunt": Param(bool, "不足时是否外出狩猎或采食（仅烹煮/取炉时设为False）", default=True),
         "shelter_only": Param(bool, "只允许在封口避难所原地烹煮或取炉", default=False),
@@ -434,6 +436,7 @@ class GatherFood(Skill):
 
     def __init__(self, **args):
         super().__init__(**args)
+        self._target = self.args["target_cooked"] or self.args["target_restore"]
         if self.args["for_wool"]:
             self.goal = WOOL_GATHER_GOAL
         self._before_wool = 0
@@ -446,7 +449,9 @@ class GatherFood(Skill):
     def attempted_scope(self) -> str:
         return self.goal if self.args["hunt"] or self.args["for_wool"] else COOK_ONLY_COOLDOWN_KEY
 
-    def _current_restore(self, state) -> int:
+    def _food_stock(self, state) -> int:
+        if self.args["target_cooked"]:
+            return cooked_food_count(state)
         return effective_food_restore(state) if self.args["cook"] else inventory_food_restore(state)
 
     def can_start(self, state) -> bool:
@@ -455,6 +460,8 @@ class GatherFood(Skill):
             return bool(self.args["hunt"] and not self.args["shelter_only"] and not state.inventory_dirty
                         and wool_weapon(state) and needs_wool_for_bed(state, accept_shears=False)
                         and wool_opportunity(state, st, allow_landmark=True))
+        if self.args["target_cooked"] and self._food_stock(state) >= self._target:
+            return False
         if (shelter := shelter_at_stance(state, st)) is not None:
             from .shelter_work import shelter_food_ready
 
@@ -472,12 +479,11 @@ class GatherFood(Skill):
         if hostile_near(st):
             card_hit("C-424", "附近有敌怪，拒绝启动狩猎补粮")
             return False
-        target = self.args["target_restore"]
-        if self._current_restore(state) < target:
+        if self._food_stock(state) < self._target:
             return True
         if self.args["cook"] and (
             has_ready_food_lease(state)
-            or (has_cookable_food(state) and cooked_food_restore(state) < target)
+            or (has_cookable_food(state) and cooked_food_restore(state) < self._target)
         ):
             return True
         return self._can_top_up_wool(state, st)
@@ -616,6 +622,8 @@ class GatherFood(Skill):
         if not self.args["cook"] or monotonic() >= deadline:
             return
         yield from self._collect_food_leases(ex, state, deadline)
+        if self.args["target_cooked"] and self._food_stock(state) >= self._target:
+            return
         raw_item = _cooking_input(state)
         raw_qty = state.count(raw_item)
         if not raw_qty or not _has_cooking_fuel(state) or monotonic() >= deadline:
@@ -673,6 +681,8 @@ class GatherFood(Skill):
             if monotonic() >= deadline:
                 return
             qty = min(raw_qty, state.count(raw_item))
+            if self.args["target_cooked"]:
+                qty = min(qty, self._target - self._food_stock(state))
             if not window_section(view, "input") and qty > 0:
                 has_loaded_fuel = bool(window_section(view, "fuel"))
                 fuel_item, fuel_count = "", 0
@@ -959,7 +969,7 @@ class GatherFood(Skill):
         fresh, _ = self._observe_prey(ex, state.snapshot(), eid)
         return fresh is None, stalls
 
-    def _hunt_animals(self, ex, state, target_restore: int, attempted: set[int], hunted: int, deadline: float,
+    def _hunt_animals(self, ex, state, attempted: set[int], hunted: int, deadline: float,
                       *, before_forage, epoch, seen_prey: set[int]):
         if len(attempted) - hunted >= MAX_HUNT_ATTEMPTS or monotonic() >= deadline:
             return hunted, False, None
@@ -1000,7 +1010,7 @@ class GatherFood(Skill):
         for _, _, _, _, eid in sorted(prey):
             if (monotonic() >= deadline or hunted >= MAX_HUNT_ANIMALS_PER_RUN
                     or len(attempted) - hunted >= MAX_HUNT_ATTEMPTS
-                    or self._current_restore(state) >= target_restore):
+                    or self._food_stock(state) >= self._target):
                 break
             if eid in attempted:
                 continue
@@ -1034,11 +1044,11 @@ class GatherFood(Skill):
                 max_kills=MAX_HUNT_ANIMALS_PER_RUN - hunted,
             )
 
-    def _craft_hay(self, ex, state, target_restore: int, deadline: float):
+    def _craft_hay(self, ex, state, deadline: float):
         if state.count("hay_block") > 0 and monotonic() < deadline:
             yield rec("craft", ex.craft("wheat", 1), item="wheat", count=1)
             _refresh_inv(ex, state)
-        if state.count("wheat") < 3 or self._current_restore(state) >= target_restore:
+        if state.count("wheat") < 3 or self._food_stock(state) >= self._target:
             return
         placed: set[tuple[int, int, int]] = set()
         tables = yield from _find_or_place_stations(
@@ -1050,7 +1060,7 @@ class GatherFood(Skill):
                 continue
             for _ in range(6):
                 if (monotonic() >= deadline or state.count("wheat") < 3
-                        or self._current_restore(state) >= target_restore):
+                        or self._food_stock(state) >= self._target):
                     break
                 yield rec("craft", ex.craft("bread", 1), item="bread", count=1)
                 _refresh_inv(ex, state)
@@ -1060,10 +1070,11 @@ class GatherFood(Skill):
                 )
             return
 
-    def _gather_hay_and_berries(self, ex, state, target_restore: int, deadline: float):
+    def _gather_hay_and_berries(self, ex, state, deadline: float):
         if monotonic() >= deadline:
             return
-        scan = scan_blocks(ex, state, ("hay_block", "sweet_berry_bush"), radius=_STATIC_FOOD_RADIUS,
+        sources = ("hay_block",) if self.args["target_cooked"] else ("hay_block", "sweet_berry_bush")
+        scan = scan_blocks(ex, state, sources, radius=_STATIC_FOOD_RADIUS,
                            limit=8, skill_name=_STATIC_FOOD_KEY, verify=False)
         if scan["ready"] is False:
             raise Replan("世界区块加载尚未就绪（not_ready），暂无法扫描干草块或浆果丛")
@@ -1072,7 +1083,7 @@ class GatherFood(Skill):
         candidates = sorted(scan["blocks"], key=lambda b: eye_to_block_dist(st, b["pos"]))
         terrain = None
         for idx, blk in enumerate(candidates):
-            if monotonic() >= deadline or self._current_restore(state) >= target_restore:
+            if monotonic() >= deadline or self._food_stock(state) >= self._target:
                 break
             pos, name = blk["pos"], blk["name"]
             is_hay = name == "hay_block"
@@ -1102,7 +1113,7 @@ class GatherFood(Skill):
                             yield from collect_visible_drops(ex, state, {item}, deadline=deadline, radius=8, max_targets=1)
                         if state.count(item) > before:
                             if is_hay:
-                                yield from self._craft_hay(ex, state, target_restore, deadline)
+                                yield from self._craft_hay(ex, state, deadline)
                             continue
             cache.mark_unreachable(_STATIC_FOOD_KEY, pos, dimension=dim, ttl_s=_STATIC_FOOD_RETRY_S)
 
@@ -1167,6 +1178,9 @@ class GatherFood(Skill):
         self._lease_pickup_failure = ""
         self._lease_unreachable = False
         self._window_deferred = False
+        portion_target = self.args["target_cooked"]
+        if portion_target and self._food_stock(state) >= self._target:
+            return
         if self.args["shelter_only"] or shelter_at_stance(state, st) is not None:
             if not self.args["cook"] or self.args["hunt"]:
                 raise Replan("封口避难所内只允许原地烹煮或取回熟食，不外出补粮")
@@ -1193,10 +1207,14 @@ class GatherFood(Skill):
                     wake_on="food_lease_ready" if self._lease_unreachable else "chunk_moved",
                 )
             return
-        st, target_restore = state.refresh_status(ex.client, max_age_s=0), self.args["target_restore"]
-        if self._current_restore(state) >= target_restore:
-            yield from self._top_up_wool(ex, state, deadline)
+        st = state.refresh_status(ex.client, max_age_s=0)
+        if self._food_stock(state) >= self._target:
+            if not portion_target:
+                yield from self._top_up_wool(ex, state, deadline)
         elif not is_night_shelter_window(st):
+            drops = FOOD_RESTORE
+            if portion_target:
+                drops = _COOKED_TARGET_DROPS if self.args["cook"] else COOKED_FOODS
             attempted: set[int] = set()
             seen_prey: set[int] = set()
             empty_scan = None
@@ -1209,12 +1227,13 @@ class GatherFood(Skill):
                 epoch = ex._preempt_epoch
                 before_forage = state.refresh_status(ex.client, max_age_s=0)
                 static_deadline = min(hunt_deadline, monotonic() + _STATIC_FOOD_BUDGET_S)
-                yield from collect_visible_drops(ex, state, FOOD_RESTORE, deadline=static_deadline,
+                yield from collect_visible_drops(ex, state, drops, deadline=static_deadline,
                                                  radius=_STATIC_FOOD_RADIUS, max_targets=1)
-                if self._current_restore(state) < target_restore:
-                    yield from self._gather_hay_and_berries(ex, state, target_restore, static_deadline)
-                if self._current_restore(state) >= target_restore:
-                    yield from self._top_up_wool(ex, state, hunt_deadline, attempted=attempted, hunted=hunted)
+                if self._food_stock(state) < self._target:
+                    yield from self._gather_hay_and_berries(ex, state, static_deadline)
+                if self._food_stock(state) >= self._target:
+                    if not portion_target:
+                        yield from self._top_up_wool(ex, state, hunt_deadline, attempted=attempted, hunted=hunted)
                     return
                 state.refresh_status(ex.client, max_age_s=0)
                 underground = is_underground_in_mine(ex, state)
@@ -1223,12 +1242,12 @@ class GatherFood(Skill):
                 else:
                     previous_hunted = hunted
                     hunted, stuck, scan_empty = yield from self._hunt_animals(
-                        ex, state, target_restore, attempted, hunted, hunt_deadline,
+                        ex, state, attempted, hunted, hunt_deadline,
                         before_forage=before_forage, epoch=epoch, seen_prey=seen_prey,
                     )
                     if scan_empty is not None:
                         empty_scan = scan_empty and empty_scan is not False
-                    if not stuck and self._current_restore(state) >= target_restore:
+                    if not portion_target and not stuck and self._food_stock(state) >= self._target:
                         yield from self._top_up_wool(ex, state, hunt_deadline, attempted=attempted, hunted=hunted)
                     if hunted > previous_hunted and raw_meat_count(state) > 0:
                         yield from self._cook_food(ex, state, deadline)
@@ -1237,7 +1256,7 @@ class GatherFood(Skill):
                     yield from harvest_shore_kelp(ex, state, deadline=hunt_deadline)
                     if state.count("kelp") > 0:
                         yield from self._cook_food(ex, state, deadline)
-                if self._made_progress(state) or self._current_restore(state) >= target_restore:
+                if self._made_progress(state) or self._food_stock(state) >= self._target:
                     return
                 if underground:
                     raise EnvBlocked("矿道内无可就地获取的食物，暂不追击地表猎物",
@@ -1279,6 +1298,6 @@ class GatherFood(Skill):
         if self.args["for_wool"]:
             return "" if (not needs_wool_for_bed(state, accept_shears=False)
                           or wool_total(state) > self._before_wool) else "未拾到羊毛"
-        if (self.args["hunt"] or not self.args["cook"]) and self._current_restore(state) >= self.args["target_restore"]:
+        if (self.args["target_cooked"] or self.args["hunt"] or not self.args["cook"]) and self._food_stock(state) >= self._target:
             return ""
         return "" if self._made_progress(state) else "补粮结束后食物回复量与熟食均未增加且未装炉"

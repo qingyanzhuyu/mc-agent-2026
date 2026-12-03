@@ -3,6 +3,9 @@ from __future__ import annotations
 
 import math
 from collections.abc import Generator, Sequence
+
+from ..cardhit import card_hit
+from ..client import ApiError
 from ..runtime import EnvBlocked, Executor, Replan, State
 from .base import Param, Skill, failure, rec
 from .encounter import combat_melee, shoot_projectile, verify_shot_lane
@@ -13,6 +16,7 @@ from .landmark_nav import goto_known_landmark_or_biome
 from .mining import MineStepUnsafe, mine_step, reach_ore, sort_ore_candidates
 from .recipes import _table_position
 from .registry import register
+from .shelter_repair import local_failure
 from .sightline import DIG_EYE_REACH, STATION_EYE_REACH, can_reach_block, eye_to_block_dist
 from .voxel_cache import voxel_cache_for
 from .windows import is_storage_window, take_container_item, window_amount, window_section, window_view
@@ -142,15 +146,26 @@ def drop_item(ex: Executor, state: State, item: str, count: int = 1) -> Generato
         raise Replan(f"丢弃 {item} 后背包未确认减少 {count} 个")
     return {"receipt": receipt, "item": item, "dropped": before - after, "before": before, "after": after}
 
-def ensure_gold_armor(ex: Executor, state: State) -> Generator[dict, None, bool]:
-    """确认已穿戴任意金护甲；未穿戴但包内有时立即装备一件。"""
+def ensure_gold_armor(ex: Executor, state: State, *, optional: bool = False) -> Generator[dict, None, bool]:
+    """确认已穿戴任意金护甲；未穿戴但包内有时装备一件。"""
     armor = state.refresh_inventory(ex.client).get("armor") or {}
     if isinstance(armor, dict) and any(bare((armor.get(s) or {}).get("name")) in _GOLD_NAMES for s in ("head", "torso", "chest", "legs", "feet")):
         return True
     for piece, slot in _GOLD_ARMOR:
-        if state.count(piece) >= 1:
+        if not state.count(piece):
+            continue
+        scope, epoch = state.world_scope(), ex._preempt_epoch
+        try:
             yield from equip_item(ex, state, piece, slot)
-            return True
+        except (ApiError, Replan) as exc:
+            if (not optional or state.world_scope() != scope or ex._preempt_epoch != epoch
+                    or not local_failure(exc, {"missing_item", "equip_failed", "replan"})):
+                raise
+            yield rec("equip", item=piece, slot=slot, error_code=failure(exc)[0])
+            return False
+        if optional:
+            card_hit("C-592", "跨门前顺手穿戴已有金甲")
+        return True
     return False
 
 def loot_container_items(ex: Executor, state: State, pos: Sequence[float], *, wanted: tuple[str, ...] = ()) -> Generator[dict, None, list[str]]:

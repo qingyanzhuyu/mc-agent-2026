@@ -26,6 +26,7 @@ from ..skills import REGISTRY, Skill, bind_args, make
 from ..skills import base as skill_base
 from ..skills import camp_plan as _camp_plan
 from ..skills.camp_access import restart_deposit_site, withdraw_targets
+from ..skills.camp_base import NETHER_BACKUP_MODE
 from ..skills.combat import HuntMob, HuntStanceBlocked
 from ..skills.combat_scene import gate_reason as combat_gate_reason, has_new_ground_support
 from ..skills.copper_smelt import CopperLoadSiteBlocked, copper_work_candidates
@@ -43,7 +44,10 @@ from ..skills.mine_return import (
     mine_pick_prep_item,
 )
 from ..skills.mining import WATER_BLOCKS
-from ..skills.nether_portal import nether_preflight_missing
+from ..skills.nether_portal import (
+    NETHER_BLOCK_REQUIREMENT, NETHER_FOOD_MIN, NETHER_FOOD_REQUIREMENT,
+    nether_blast_block_shortfall, nether_preflight_missing,
+)
 from ..skills.night_shelter import (
     NightShelter, NightShelterLandingBlocked, NightShelterSiteBlocked, hostile_clear,
     is_night_pickaxe_window, is_night_shelter_window, pending_shelter_entry, safe_for_night_work,
@@ -1059,6 +1063,7 @@ class RulePlanner:
         self._side_stopped_meta: dict[str, tuple[float, _ChunkPosition | None]] = {}
         self.ep_goal_elapsed: dict[str, float] = {}
         self._last_selected_goal_id: Optional[str] = None
+        self._nether_backup_attempt: tuple[State, tuple[str, int, int]] | None = None
         # Outcome callbacks run after the skill; read the latest status, not its dispatch position.
         self._observed_state: State | None = None
         self._environment_blocks: dict[str, _EnvironmentBlock] = {}
@@ -2094,27 +2099,19 @@ class RulePlanner:
         cls_params = getattr(cls, "params", {}) or {} if cls is not None else {}
         if "auto_bunker" in cls_params:
             eff_args["auto_bunker"] = True
+        if "strict_preflight" in cls_params:
+            eff_args["strict_preflight"] = True
 
         missing = nether_preflight_missing(state)
         if not missing:
-            if "strict_preflight" in cls_params:
-                eff_args["strict_preflight"] = True
-            return None, "", eff_args
-
-        if "camp_kit_backup" in missing:
-            _camp_plan.observe_camp_advancements(state, self.completed_advancements)
-            if _camp_plan.is_near_camp(state, max_dist=96.0) and _camp_plan.has_surplus_for_deposit(
-                state, reservations=self.reservations
-            ):
-                cand, _, _ = self._diagnose_skill("manage_camp_chest", {"mode": "deposit"}, state)
+            attempt = state, state.world_scope()
+            if self._nether_backup_attempt != attempt and cls is not None and not cls.blocked(state):
+                cand, _, _ = self._diagnose_skill("manage_camp_chest", {"mode": NETHER_BACKUP_MODE}, state)
                 if cand is not None:
-                    return cand, "下界行前检查：先向主世界营地热备箱存仓备份", eff_args
-            else:
-                ow_camp = memo_for(state).get_camp(dimension="overworld")
-                if not (isinstance(ow_camp, Mapping) and (ow_camp.get("chest") or ow_camp.get("chests"))) and _camp_plan.has_chest_or_materials(state):
-                    cand, _, _ = self._diagnose_skill("manage_camp_chest", {"mode": "setup"}, state)
-                    if cand is not None:
-                        return cand, "下界行前检查：先建立主世界营地热备箱", eff_args
+                    self._nether_backup_attempt = attempt
+                    card_hit("C-592", "下界行前已有可原地开的营地箱，仅一次存富余")
+                    return cand, "下界行前：就近存一次富余物资，不建箱", eff_args
+            return None, "", eff_args
 
         if "flint_and_steel" in missing:
             if state.count("iron_ingot") >= 1 and state.count("flint") >= 1:
@@ -2141,17 +2138,20 @@ class RulePlanner:
                     if cand is not None:
                         return cand, f"下界行前检查：先合成铁甲({piece})", eff_args
 
-        if "cooked_food>=24" in missing:
+        if NETHER_FOOD_REQUIREMENT in missing:
             if is_daytime(state) is not False:
-                cand, _, _ = self._diagnose_skill("gather_food", {"target_restore": 64, "cook": True}, state)
+                cand, _, _ = self._diagnose_skill("gather_food", {"target_cooked": NETHER_FOOD_MIN}, state)
                 if cand is not None:
-                    return cand, "下界行前检查：白天补足熟食至 24 份以上", eff_args
+                    card_hit("C-592", "按熟食份数派发下界补粮")
+                    return cand, f"下界行前检查：白天补足 {NETHER_FOOD_MIN} 份熟食", eff_args
 
-        if "cobblestone>=96" in missing:
+        if NETHER_BLOCK_REQUIREMENT in missing:
             if best_pickaxe(state) in STONE_OR_BETTER_PICKS:
-                cand, _, _ = self._diagnose_skill("mine_stone", {"count": 32}, state)
+                shortfall = nether_blast_block_shortfall(state)
+                cand, _, _ = self._diagnose_skill("mine_stone", {"count": shortfall}, state)
                 if cand is not None:
-                    return cand, "下界行前检查：补挖圆石至 96 块以上", eff_args
+                    card_hit("C-592", f"按下界建材缺额补挖 {shortfall} 块圆石")
+                    return cand, f"下界行前检查：补挖 {shortfall} 块圆石", eff_args
 
         return None, "", eff_args
 

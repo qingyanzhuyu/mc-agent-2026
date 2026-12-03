@@ -55,6 +55,22 @@ _ADJACENT = ((1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (1, -1), (-1, 1), (-1, -1
 _RING_SHIFTS = ((8, 0), (-8, 0), (0, 8), (0, -8), (8, 8), (-8, 8), (8, -8), (-8, -8))
 _LOG_PLANK_PAIRS = tuple((log, log.removesuffix("_log") + "_planks") for log in ALL_LOG_BLOCKS)
 _FULL_RECHECK_S = 180.0
+NETHER_BACKUP_MODE = "deposit_nether_backup"
+_NETHER_CAMP_DIST = 32
+_PORTAL_OBSIDIAN = 10
+
+
+def _deposit_plan(state: State, mode: str) -> list[tuple[str, int]]:
+    plan = compute_deposit_plan(state)
+    if mode != NETHER_BACKUP_MODE:
+        return plan
+    # Regular carry quotas keep one shield, the best armor in each slot, food and blast blocks.
+    # Also keep the frame stock and any gold armor for the piglins.
+    obsidian_excess = max(0, state.count("obsidian") - _PORTAL_OBSIDIAN)
+    return [(item, qty if item != "obsidian" else min(qty, obsidian_excess))
+            for item, qty in plan
+            if (item != "obsidian" or obsidian_excess)
+            and not (item.startswith("golden_") and armor_equip_slot_for(item))]
 
 
 def _carried_valuables(state: State) -> dict[str, int]:
@@ -700,12 +716,12 @@ class ManageCampChest(Skill):
     name, goal, verified, cooldown_s = "manage_camp_chest", "camp:{mode}", "live", 10.0
     description = "在营地建箱存富余物资、重生开箱自动穿甲重装或受控捡尸"
     params = {"mode": Param(str, "营地操作模式", default="deposit", choices=(
-        "deposit", "withdraw", "setup", "recover_corpse", "deposit_restart",
+        "deposit", "withdraw", "setup", "recover_corpse", "deposit_restart", NETHER_BACKUP_MODE,
     ))}
 
     @classmethod
     def material_plan(cls, args: dict, state: State) -> tuple[tuple[str, int, str], ...]:
-        return deposit_material_plan(state) if args["mode"] == "deposit" else ()
+        return deposit_material_plan(state) if args["mode"] in ("deposit", NETHER_BACKUP_MODE) else ()
 
     @classmethod
     def blocked(cls, state: "State") -> str:
@@ -752,8 +768,8 @@ class ManageCampChest(Skill):
         mode = cls.params["mode"]
         available = []
         for choice in mode.choices:
-            if choice == "deposit_restart":
-                continue  # Only the proactive rule may choose an opportunistic deposit.
+            if choice in ("deposit_restart", NETHER_BACKUP_MODE):
+                continue  # Only rules may select a purpose-specific backup deposit.
             if cls._can_start_mode(state, choice):
                 available.append(choice)
             elif choice != "setup":  # Setup already has its own menu gate.
@@ -783,9 +799,14 @@ class ManageCampChest(Skill):
         dim, memo = _state_dim(state), memo_for(state)
         if mode == "setup":
             return cls._can_setup(state, dim, memo.get_camp(dimension=dim) or {})
-        if mode == "deposit":
+        if mode in ("deposit", NETHER_BACKUP_MODE):
             chests = camp_chests(memo.get_camp(dimension=dim) or {})
-            if not chests or not (plan := compute_deposit_plan(state)):
+            if mode == NETHER_BACKUP_MODE and (
+                dim != "overworld" or not is_near_camp(state, max_dist=_NETHER_CAMP_DIST)
+                or memo.camp_has_recovery_kit(dimension=dim)
+            ):
+                return False
+            if not chests or not (plan := _deposit_plan(state, mode)):
                 return False
             capacity = _DEPOSIT_CAPACITY.get(state, {}).get(dim)
             if capacity and capacity.retry_at and capacity.waiting(state, set(chests.values())):
@@ -800,7 +821,7 @@ class ManageCampChest(Skill):
                     card_hit("C-217", "尚未返表或不在营地近场，保留待存物资而不派发")
                 return False
             access = observed_deposit_access(state, st)
-            allow_short = deposit_short_approach_worthwhile(plan)
+            allow_short = mode == "deposit" and deposit_short_approach_worthwhile(plan)
             return any(cell in access and (access[cell] is None or allow_short) for cell in local.values())
         try:
             pos = point3(_state_snap(state).get("pos"), label="当前坐标")
@@ -917,7 +938,11 @@ class ManageCampChest(Skill):
         yield from craft_recipe(ex, state, "stone_pickaxe", goal_qty=1, table_pos=table)
 
     def _run_deposit(self, ex: "Executor", state: State, status: dict, dim: str, memo: Any):
-        plan = compute_deposit_plan(state)
+        mode = self.args["mode"]
+        local_backup = mode == NETHER_BACKUP_MODE
+        if local_backup and (dim != "overworld" or not is_near_camp(state, max_dist=_NETHER_CAMP_DIST)):
+            raise _DepositDeferred("下界行前备份仅在主世界营地 32 格内顺手存仓")
+        plan = _deposit_plan(state, mode)
         if not plan:
             raise Replan("当前背包没有需要存入营地箱子的未预留富余物资")
         camp = memo.get_camp(dimension=dim) or {}
@@ -950,7 +975,7 @@ class ManageCampChest(Skill):
         access_blocks: dict[Cell, Replan] = {}
         primary = None
         observed = observed_deposit_access(state, status)
-        can_move = (deposit_short_approach_worthwhile(plan)
+        can_move = (not local_backup and deposit_short_approach_worthwhile(plan)
                     and not any(stand is None and cell not in full for cell, stand in observed.items()))
 
         def deposit_at(role: str, cell: Cell, items: list[str]):
@@ -1015,7 +1040,7 @@ class ManageCampChest(Skill):
             if not moved and access_blocks and not tried:
                 self._waiting_for_storage = all(isinstance(exc, _DepositDeferred) for exc in access_blocks.values())
                 raise next(iter(access_blocks.values()))
-            if full:
+            if full and not local_backup:
                 expanded = yield from _expand_camp_storage(ex, state, dim, known)
                 if expanded is not None:
                     index = next(i for i in range(1, len(all_chests) + 2) if f"{_CAMP_OVERFLOW_PREFIX}{i}" not in all_chests)
@@ -1040,7 +1065,7 @@ class ManageCampChest(Skill):
             raise Replan("营地箱未能容纳任何计划物资")
         if memo.camp_has_recovery_kit(dimension=dim):
             memo.set_camp_kit_depleted(False, dimension=dim)
-        self._op_result = {"mode": "deposit", "chest": list(primary), "deposited": moved}
+        self._op_result = {"mode": mode, "chest": list(primary), "deposited": moved}
 
     def run(self, ex: "Executor", state: "State"):
         self._op_result: Optional[dict[str, Any]] = None
@@ -1053,7 +1078,7 @@ class ManageCampChest(Skill):
             yield from (self._run_setup(ex, state, dim, memo) if mode == "setup" else self._run_recover_corpse(ex, state, status, dim, memo))
             return
         refresh_inventory(ex, state)
-        if mode == "deposit":
+        if mode in ("deposit", NETHER_BACKUP_MODE):
             yield from self._run_deposit(ex, state, status, dim, memo)
             return
         if mode == "deposit_restart":
@@ -1152,7 +1177,7 @@ class ManageCampChest(Skill):
             return ""
         if not isinstance(res, Mapping) or res.get("mode") != mode:
             return f"尚未完成营地箱子 {mode} 操作"
-        if mode in ("deposit", "deposit_restart"):
+        if mode in ("deposit", "deposit_restart", NETHER_BACKUP_MODE):
             deposited = res.get("deposited") or {}
             if not deposited:
                 return "尚未确认向营地箱子存入物资"

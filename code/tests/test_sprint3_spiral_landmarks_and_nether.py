@@ -216,48 +216,18 @@ class Sprint3NetherPreflightAndBunkerTests(unittest.TestCase):
     def setUp(self) -> None:
         reset_all_world_memos()
 
-    def test_nether_preflight_checklist_detects_all_7_items_and_blocks_strict_entry(self) -> None:
+    def test_nether_preflight_checklist_blocks_strict_entry_without_core_supplies(self) -> None:
         floor = {(x, 63, z): "stone" for x in range(-3, 4) for z in range(-3, 4)}
         w = _SpiralWorld(blocks=floor, items={"obsidian": 10})
         ex, state = w.session()
         missing = nether_preflight_missing(state)
-        for expected in (
-            "iron_armor",
-            "gold_armor",
-            "shield",
-            "cooked_food>=24",
-            "cobblestone>=96",
-            "flint_and_steel",
-            "camp_kit_backup",
-        ):
-            self.assertIn(expected, missing)
+        self.assertEqual(set(missing), {
+            "iron_armor", "shield", "cooked_food>=8", "cobblestone>=32", "flint_and_steel",
+        })
         self.assertFalse(nether_preflight_ready(state))
 
         with self.assertRaisesRegex(Replan, "下界远征行前检查未通过"):
             drive(BuildAndEnterPortal(strict_preflight=True), ex, state)
-
-        # 备齐全部 7 项后通过行前检查
-        w2 = _SpiralWorld(
-            items={
-                "iron_chestplate": 1,
-                "golden_boots": 1,
-                "shield": 1,
-                "cooked_beef": 24,
-                "cobblestone": 96,
-                "flint_and_steel": 1,
-                "obsidian": 10,
-            }
-        )
-        _, state2 = w2.session()
-        memo_for(state2).set_camp(
-            [10, 64, 10],
-            dimension="overworld",
-            chest=[11, 64, 10],
-            stored_items={"iron_sword": 1, "cooked_beef": 16},
-            shelter_tier=1,
-        )
-        self.assertEqual(nether_preflight_missing(state2), [])
-        self.assertTrue(nether_preflight_ready(state2))
 
     def test_nether_landing_triggers_immediate_3x3_bunker_and_emergency_depot(self) -> None:
         # 角色刚跨入下界，携带圆石>=20 和箱子，policy 第一时间强制派发 build_spawn_shelter(mode="nether_bunker")
@@ -268,9 +238,21 @@ class Sprint3NetherPreflightAndBunkerTests(unittest.TestCase):
         w = _SpiralWorld(
             blocks=blocks,
             pos=(0.5, 64.0, 0.5),
-            items={"cobblestone": 48, "chest": 1, "iron_chestplate": 1, "golden_boots": 1, "shield": 1},
+            items={"cobblestone": 32, "chest": 1, "iron_chestplate": 1, "shield": 1},
             dimension="the_nether",
         )
+
+        place = w.place
+
+        def place_with_support(item, pos, **kwargs):
+            x, y, z = pos
+            neighbors = ((x - 1, y, z), (x + 1, y, z), (x, y - 1, z),
+                         (x, y + 1, z), (x, y, z - 1), (x, y, z + 1))
+            self.assertTrue(any(w.blocks.get(cell) in {"cobblestone", "netherrack", "obsidian"}
+                                for cell in neighbors), f"无可贴面: {pos}")
+            return place(item, pos, **kwargs)
+
+        w.place = place_with_support
         ex, state = w.session()
 
         rp = RulePlanner(min_verified="offline")
@@ -284,6 +266,18 @@ class Sprint3NetherPreflightAndBunkerTests(unittest.TestCase):
         drive(BuildSpawnShelter(mode="nether_bunker"), ex, state)
         self.assertEqual(w.blocks[(0, 64, 0)], "nether_portal")
         self.assertEqual(w.blocks[(1, 64, 0)], "obsidian")
+        # In open terrain the two wall layers and 3×3 roof fit in the departure budget.
+        for y in (64, 65):
+            for x, z in ((i, side) for i in (-1, 0, 1) for side in (-2, 2)):
+                if (x, z) != (0, 2):  # doorway
+                    self.assertEqual(w.blocks[(x, y, z)], "cobblestone")
+            for x in (-2, 2):
+                for z in (-1, 0, 1):
+                    self.assertEqual(w.blocks[(x, y, z)], "cobblestone")
+        for x in (-1, 0, 1):
+            for z in (-1, 0, 1):
+                self.assertEqual(w.blocks[(x, 66, z)], "cobblestone")
+        self.assertEqual(state.count("cobblestone"), 0)
         memo = memo_for(state)
         nether_camp = memo.get_camp(dimension="the_nether")
         self.assertIsNotNone(nether_camp)

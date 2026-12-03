@@ -7,6 +7,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from itertools import islice
 
+from ..cardhit import card_hit
 from ..runtime import EnvBlocked, Replan
 from .base import failure, rec
 from .field import equip_item, place_block, scan_blocks
@@ -15,6 +16,7 @@ from .nether_site import (
     OBSIDIAN, PORTAL, SCAFFOLDS, _above, _approach, _cell, _center, _dimension, _ground,
     _hazard, _name, _near, _neighbors, _pos, _stable, _standable, _standing, _walk,
 )
+from .shelter_repair import BLAST_BLOCKS
 from .survival_food import cooked_food_count
 from .world_memo import memo_for
 
@@ -26,8 +28,10 @@ _POLL_LIMIT = 12
 _PROTECTION_ARMOR = frozenset(
     f"{t}_{s}" for t in ("iron", "diamond", "netherite") for s in ("helmet", "chestplate", "leggings", "boots")
 )
-_PIGLIN_GOLD_ARMOR = ("golden_boots", "golden_helmet")
-_PREFLIGHT_BLAST_BLOCKS = ("cobblestone", "cobbled_deepslate", "stone_bricks", "blackstone")
+NETHER_FOOD_MIN = 8
+NETHER_BLAST_BLOCK_MIN = 32
+NETHER_FOOD_REQUIREMENT = f"cooked_food>={NETHER_FOOD_MIN}"
+NETHER_BLOCK_REQUIREMENT = f"cobblestone>={NETHER_BLAST_BLOCK_MIN}"
 
 
 @dataclass(frozen=True)
@@ -365,21 +369,32 @@ def _equipped_item_names(state) -> set[str]:
     return names
 
 
+def nether_blast_block_shortfall(state) -> int:
+    return max(0, NETHER_BLAST_BLOCK_MIN - sum(state.count(item) for item in BLAST_BLOCKS))
+
+
 def nether_preflight_missing(state) -> list[str]:
     """Return missing mandatory Nether expedition pre-flight checklist item codes."""
     equipped = _equipped_item_names(state)
+    food = cooked_food_count(state)
+    blast_blocks = sum(state.count(item) for item in BLAST_BLOCKS)
     checks = (
         ("iron_armor", bool(equipped & _PROTECTION_ARMOR) or any(state.count(a) >= 1 for a in _PROTECTION_ARMOR)),
-        ("gold_armor", any(a in equipped or state.count(a) >= 1 for a in _PIGLIN_GOLD_ARMOR)),
         ("shield", state.count("shield") >= 1 or "shield" in equipped),
-        ("cooked_food>=24", cooked_food_count(state) >= 24),
-        ("cobblestone>=96", sum(state.count(b) for b in _PREFLIGHT_BLAST_BLOCKS) >= 96),
+        (NETHER_FOOD_REQUIREMENT, food >= NETHER_FOOD_MIN),
+        (NETHER_BLOCK_REQUIREMENT, blast_blocks >= NETHER_BLAST_BLOCK_MIN),
         ("flint_and_steel", state.count("flint_and_steel") >= 1),
-        ("camp_kit_backup", memo_for(state).camp_has_recovery_kit(dimension="overworld")),
     )
-    return [code for code, ok in checks if not ok]
+    missing = [code for code, ok in checks if not ok]
+    if not missing and (
+        food < 24 or blast_blocks < 96
+        or not any(item in equipped or state.count(item) for item in ("golden_boots", "golden_helmet"))
+        or not memo_for(state).camp_has_recovery_kit(dimension="overworld")
+    ):
+        card_hit("C-592", "放行旧清单仍会拦下的下界行前装备")
+    return missing
 
 
 def nether_preflight_ready(state) -> bool:
-    """Return True when all 7 Nether expedition pre-flight items are satisfied."""
+    """Return whether the mandatory Nether expedition supplies are ready."""
     return not nether_preflight_missing(state)

@@ -415,19 +415,23 @@ class TestRegistryAndContract(unittest.TestCase):
 
         skill = make("gather_food")
         self.assertIsInstance(skill, GatherFood)
-        self.assertEqual(skill.args, {"target_restore": 32, "cook": True, "hunt": True, "shelter_only": False, "for_wool": False})
+        self.assertEqual(skill.args, {"target_restore": 32, "target_cooked": 0, "cook": True, "hunt": True,
+                                      "shelter_only": False, "for_wool": False})
 
     def test_gather_food_param_bounds_and_types(self):
         self.assertEqual(make("gather_food", {"target_restore": 4, "cook": False}).args,
-                         {"target_restore": 4, "cook": False, "hunt": True, "shelter_only": False, "for_wool": False})
+                         {"target_restore": 4, "target_cooked": 0, "cook": False, "hunt": True,
+                          "shelter_only": False, "for_wool": False})
         self.assertEqual(make("gather_food", {"target_restore": 32, "cook": True, "hunt": False,
                                              "shelter_only": True}).args,
-                         {"target_restore": 32, "cook": True, "hunt": False, "shelter_only": True, "for_wool": False})
+                         {"target_restore": 32, "target_cooked": 0, "cook": True, "hunt": False,
+                          "shelter_only": True, "for_wool": False})
         self.assertEqual(make("gather_food", {"target_restore": 64}).args["target_restore"], 64)
         for bad in (
             {"target_restore": 3},
             {"target_restore": 65},
             {"target_restore": True},
+            {"target_cooked": -1},
             {"cook": "yes"},
             {"hunt": "no"},
             {"shelter_only": "yes"},
@@ -1174,6 +1178,19 @@ class TestFallbackFoodSources(unittest.TestCase):
         self.assertGreaterEqual(state.count("bread"), 3)
         self.assertGreaterEqual(inventory_food_restore(state), 12)
         self.assertEqual(skill.verify_done(state, before_counts), "")
+
+    def test_cooked_count_target_crafts_one_bread_despite_already_having_enough_restore_points(self):
+        world = FoodWorld(
+            blocks={(2, 64, 0): "hay_block", (-2, 64, 0): "crafting_table"},
+            entities=[], is_day=True, items={"rabbit_stew": 7, "stone_sword": 1},
+        )
+        ex, state = world.session()
+        skill = make("gather_food", {"target_cooked": 8})
+        self.assertGreater(inventory_food_restore(state), 64)
+        self.assertTrue(skill.can_start(state))
+        drive(skill, ex, state)
+        self.assertEqual(state.count("bread"), 1)
+        self.assertFalse(skill.can_start(state))
 
     def test_fallback_sweet_berry_bush_interacts_without_digging(self):
         bush1 = (5, 64, 0)
