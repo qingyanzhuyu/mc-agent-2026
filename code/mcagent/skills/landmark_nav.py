@@ -20,7 +20,7 @@ from .buried_landmark import (
     BuriedRouteBlocked, BuriedTravel, FINGERPRINTS, access_route, blocked_access, is_buried,
     is_buried_route_failure, nearby_shaft_route,
 )
-from .items import NAV_FAIL_CODES, STONE_OR_BETTER_PICKS, bare, norm_dim
+from .items import STONE_OR_BETTER_PICKS, bare, norm_dim
 from .night_shelter import is_night_shelter_window, safe_for_night_work
 from .sightline import Cell, Point3, block_cell, block_center, eye_to_block_dist, feet_pos
 from .world_memo import WorldResourceMemo, memo_for
@@ -31,6 +31,7 @@ _MIN_HOP = 20.0
 _LEG_TIMEOUT = 12.0
 _MAX_LEGS = 8
 _DEEP_VERTICAL_GAP = 12.0
+_ROUTE_COOLDOWN_S = 120.0
 _LANDMARK_SUPPORT = nav._HOP_SUPPORT | {"moss_block", "pale_moss_block", "soul_sand", "soul_soil"}
 
 
@@ -118,13 +119,16 @@ def _horizontal_distance(a: Point3, b: Point3) -> float:
     return math.hypot(a[0] - b[0], a[2] - b[2])
 
 
-def _surface_waypoint(ex: Executor, state: State, dim: str, cur: Point3, cell: Cell) -> Point3 | None:
+def _surface_waypoint(
+    ex: Executor, state: State, dim: str, cur: Point3, cell: Cell, *, excluded: Cell | None = None,
+) -> Point3 | None:
     x, _, z = cell
     y = math.floor(cur[1])
     offsets = sorted(((dx, dz) for dx in range(-3, 4) for dz in range(-3, 4)),
                      key=lambda d: abs(d[0]) + abs(d[1]))
     ys = (0, 1, -1, 2, -2, 3, -3, 4, -4, 5, -5, 6, -6)
-    candidates = [(x + dx, y + dy, z + dz) for dx, dz in offsets for dy in ys]
+    candidates = [(x + dx, y + dy, z + dz) for dx, dz in offsets for dy in ys
+                  if (x + dx, y + dy, z + dz) != excluded]
     return nav._stand_waypoint(ex, state, dim, candidates, support=_LANDMARK_SUPPORT)
 
 
@@ -203,9 +207,10 @@ def _landmark_region(state: State, st: dict, label: str) -> tuple[str, tuple[int
 
 def _cool_landmark_route(state: State, st: dict, cell: Cell, dimension: str, label: str) -> LandmarkRouteBlocked:
     memo = memo_for(state)
-    memo.mark_unreachable(cell, dimension=dimension, category="landmark", error_code="route_blocked")
+    memo.mark_unreachable(cell, dimension=dimension, category="landmark",
+                          error_code="route_blocked", cooldown_s=_ROUTE_COOLDOWN_S)
     key, chunk = _landmark_region(state, st, label)
-    memo.record_blocked_region(key, chunk, ttl_s=120.0)
+    memo.record_blocked_region(key, chunk, ttl_s=_ROUTE_COOLDOWN_S)
     card_hit("C-546", f"地标 {label} 路线受阻，冷却失败区块 120 秒")
     return LandmarkRouteBlocked(label)
 
@@ -215,14 +220,16 @@ def walk_to_landmark_anchor(
     surface: bool = False,
 ) -> Generator[dict, None, None]:
     # Some callers select a stand cell beside the landmark; cooldown still belongs to the anchor.
+    pinned_approach = approach is not None and not surface
     approach = cell if approach is None else approach
     cx, _, cz = block_center(approach)
     dest = (cx, float(approach[1]), cz)
     field_travel = not any(tag in label.lower() for tag in ("shelter", "bunker", "camp"))
     rng = max(0, int(rng))
-    exact = surface or rng == 0
     scope, epoch = state.world_scope(), ex._preempt_epoch
     attempted: set[Cell] = set()
+    stalled_hops = 0
+    failed_final: Cell | None = None
     for leg in range(_MAX_LEGS):
         _check_landmark_interruption(ex, state, scope, epoch)
         if field_travel and st.get("on_ground") is False:
@@ -237,13 +244,16 @@ def walk_to_landmark_anchor(
         distance = _horizontal_distance(cur, dest)
         final = distance <= _MAX_LEG
         direct = leg == 0 and final and not surface
+        arrival_rng = 0 if surface else (2 if failed_final is not None else rng)
+        exact = arrival_rng == 0
         deep_final = final and abs(cur[1] - dest[1]) >= _DEEP_VERTICAL_GAP
         # A nearby shelter allows retreat; a segmented trip still needs safe departure.
         if field_travel or not direct:
             _check_landmark_travel(state, st)
         if final:
             # Surface travel aims for a dry stand cell, not the buried block.
-            target = _surface_waypoint(ex, state, scope[0], cur, approach) if surface else dest
+            target = (_surface_waypoint(ex, state, scope[0], cur, approach, excluded=failed_final)
+                      if surface else dest)
         else:
             candidates = _toward_landmark(cur, dest, distance, attempted)
             target = nav._stand_waypoint(ex, state, scope[0], candidates, support=_LANDMARK_SUPPORT)
@@ -260,25 +270,44 @@ def walk_to_landmark_anchor(
         if leg == 0 and not final:
             card_hit("C-333", f"远距地标 {label} 改走已核实的干燥航点")
         try:
-            yield from _landmark_leg(ex, target, rng=0 if exact or not final else rng,
+            yield from _landmark_leg(ex, target, rng=arrival_rng if final else 0,
                                      timeout=30.0 if direct else _LEG_TIMEOUT, label=label)
         except Replan as err:
-            if (deep_final and state.world_scope() == scope and ex._preempt_epoch == epoch
-                    and not state.safety_intent):
-                code, extra = failure(err)
-                timed_out = code in ("timeout", "read_timeout")
-                if not extra.get("target_unloaded") and (
-                    isinstance(err, nav.NavRouteBlocked) or code in ("stalled", "path_not_found") or timed_out
-                ):
-                    after = state.refresh_status(ex.client, max_age_s=0)
-                    _check_landmark_interruption(ex, state, scope, epoch)
-                    _check_landmark_damage(st, after)
-                    _check_landmark_travel(state, after)
-                    if timed_out:
-                        card_hit("C-663", f"地标 {label} 高差末段超时，冷却锚点 {cell}")
-                    card_hit("C-414", f"地标 {label} 高差末段受阻，冷却锚点 {cell}")
-                    raise _cool_landmark_route(state, after, cell, scope[0], label) from err
-            raise
+            # Allay delivery owns its outpost backoff and allows an early retry from a mine exit.
+            if label == "pillager_outpost" and not deep_final:
+                raise
+            code, extra = failure(err)
+            timed_out = code in ("timeout", "read_timeout")
+            if extra.get("target_unloaded") or not (
+                isinstance(err, nav.NavRouteBlocked) or code in ("stalled", "path_not_found") or timed_out
+            ):
+                raise
+            _check_landmark_interruption(ex, state, scope, epoch)
+            after = state.refresh_status(ex.client, max_age_s=0)
+            _check_landmark_interruption(ex, state, scope, epoch)
+            _check_landmark_damage(st, after)
+            _check_landmark_travel(state, after)
+            if not final:
+                attempted.add(block_cell(target))
+                stalled_hops += 1
+                if stalled_hops < 2 and leg + 1 < _MAX_LEGS:
+                    card_hit("C-695", f"地标 {label} 中段受阻，排除航点后改走偏移航点")
+                    st = after
+                    continue
+            elif (failed_final is None and arrival_rng < 2 and leg + 1 < _MAX_LEGS
+                  and not (pinned_approach and exact)):
+                # A caller-pinned exact entry cannot be replaced by a nearby stance.
+                failed_final = block_cell(target)
+                card_hit("C-695", f"地标 {label} 末段受阻，改走干燥邻格或放宽接近范围")
+                st = after
+                continue
+            if deep_final:
+                if timed_out:
+                    card_hit("C-663", f"地标 {label} 高差末段超时，冷却锚点 {cell}")
+                card_hit("C-414", f"地标 {label} 高差末段受阻，冷却锚点 {cell}")
+            if not deep_final or failed_final is not None:
+                card_hit("C-695", f"地标 {label} 航段受阻，冷却锚点 {cell}")
+            raise _cool_landmark_route(state, after, cell, scope[0], label) from err
         after = state.refresh_status(ex.client, max_age_s=0)
         _check_landmark_interruption(ex, state, scope, epoch)
         _check_landmark_damage(st, after)
@@ -289,9 +318,13 @@ def walk_to_landmark_anchor(
         if exact:
             if final and st.get("on_ground") is not False and block_cell(cur) == block_cell(target):
                 return
-        elif math.dist(cur, dest) <= rng or math.dist(block_cell(cur), approach) <= rng:
+        elif math.dist(cur, dest) <= arrival_rng or math.dist(block_cell(cur), approach) <= arrival_rng:
             return
         if final:
+            if failed_final is not None:
+                _check_landmark_travel(state, st)
+                card_hit("C-695", f"地标 {label} 补试末段仍未到达，冷却锚点 {cell}")
+                raise _cool_landmark_route(state, st, cell, scope[0], label)
             if surface:
                 raise nav.NavRouteBlocked("未到达深埋地标上方的开工站位")
             if deep_final:
@@ -305,6 +338,7 @@ def walk_to_landmark_anchor(
                 raise nav.NavRouteBlocked("地标分段导航连续两段无进展")
         else:
             attempted.clear()
+            stalled_hops = 0
     raise nav.NavRouteBlocked("地标分段导航已耗尽本轮航段预算")
 
 
@@ -376,6 +410,7 @@ def goto_known_landmark_or_biome(
     rng: int = 4,
     min_dist: float = 8.0,
     try_alternate_anchors: bool = False,
+    allow_excavate: bool = False,
 ) -> Generator[dict, None, bool]:
     """L2 原语：若当前维度台账已记录目标地标或群系锚点，导航至最近锚点并返回 `True`。
 
@@ -383,8 +418,9 @@ def goto_known_landmark_or_biome(
     - 若最近锚点已在 `min_dist` 格内，不发多余 `move_to`，返回 `False`；
     - 远距使用已确认可站立的航点，每次移动都先 yield，再复查状态。
     - 有可导航锚点但出行门槛不满足时挂起当前目标，而非回报未找到锚点。
-    - 分段无干燥航点或高差末段确认受阻时冷却锚点；允许备选时改试其他未冷却锚点。
+    - 分段无干燥航点或确认受阻时冷却锚点；允许备选时改试其他未冷却锚点。
     - 同区块重试受阻地标前检查 120 秒冷却；本次导航仍可尝试备选锚点。
+    - 仅在 `allow_excavate=True` 时允许为已识别的地下地标开凿未登记通路。
     """
     st = state.refresh_status(ex.client, max_age_s=0)
     label_check = kinds if isinstance(kinds, str) else ",".join(str(k) for k in kinds)
@@ -406,7 +442,11 @@ def goto_known_landmark_or_biome(
                         anchor[1] in memo_for(state).landmarks(kind)
                         or access_route(state, block_cell(feet_pos(st)), kind, anchor[1]) is not None
                     ):
-                        entered = yield from approach_buried_structure(ex, state, st, kind, anchor[1], excavate=False)
+                        if allow_excavate:
+                            card_hit("C-695", f"地标 {kind} 启用地下通路开凿")
+                        entered = yield from approach_buried_structure(
+                            ex, state, st, kind, anchor[1], excavate=allow_excavate,
+                        )
                         if entered is not None:
                             return entered
             yield from walk_to_landmark_anchor(ex, state, st, anchor[1], label=label_check, rng=rng)

@@ -7,16 +7,19 @@ import unittest
 from dataclasses import replace
 from unittest.mock import patch
 
+from mcagent.client import ApiError
 from mcagent.loop import CampaignPlanner, reset_world_memo
 from mcagent.loop.diamond_push import side_target_confirmed_reachable
 from mcagent.loop.goals import GOALS, GOAL_MAP
 from mcagent.planner import llm as llm_mod
 from mcagent.planner.llm import LLMClient
 from mcagent.planner.objective import Objective
-from mcagent.runtime import EnvBlocked
+from mcagent.runtime import EnvBlocked, Replan
 from mcagent.skills import base as skill_base
 from mcagent.skills.buried_landmark import BuriedTravel, blocked_access
-from mcagent.skills.landmark_nav import LandmarkRouteBlocked
+from mcagent.skills.landmark_nav import (
+    LandmarkRouteBlocked, goto_known_landmark_or_biome, walk_to_landmark_anchor,
+)
 from mcagent.skills.mine_return import has_return_mine_trail
 from mcagent.skills.mining import MiningToolUnavailable
 from mcagent.skills.survey import DiscoverStructure
@@ -232,6 +235,116 @@ class LandmarkAsyncTests(unittest.TestCase):
                     self.assertEqual(selected.objective_trigger, reason)
 
 
+class LandmarkRouteRecoveryTests(unittest.TestCase):
+    kind = "bee_nest"
+    first_hop = (27.5, 64, 0.5)
+    offset_hop = (27.5, 64, -0.5)
+    target = (48, 64, 0)
+
+    def session(self, target, *, blocks=None):
+        world = GridWorld(blocks=blocks)
+        world.st.update(dimension="overworld", is_day=True)
+        ex, state = world.session()
+        clock = FakeClock()
+        with patch("mcagent.skills.world_memo.WorldResourceMemo", return_value=WorldResourceMemo(clock=clock)):
+            memo = memo_for(state)
+        memo.record_landmark(self.kind, target)
+        return world, ex, state, memo, clock
+
+    def test_stalled_middle_leg_replans_to_observed_offset_waypoint(self):
+        world, ex, state, memo, _ = self.session(
+            self.target, blocks={(27, 63, 0): "stone", (27, 63, -1): "stone"},
+        )
+        move = world.move_to
+
+        def stall_first(*args, **kwargs):
+            if tuple(kwargs["pos"]) == self.first_hop:
+                raise ApiError("stalled", "stalled_early")
+            return move(*args, **kwargs)
+
+        with patch.object(world, "move_to", side_effect=stall_first):
+            steps = drive(goto_known_landmark_or_biome(ex, state, self.kind), ex)
+        self.assertEqual([tuple(step["pos"]) for step in steps],
+                         [self.first_hop, self.offset_hop, (48.5, 64, 0.5)])
+        self.assertFalse(memo.is_blocked(self.target, category="landmark"))
+
+    def test_two_stalled_middle_legs_cool_anchor_and_region_for_120_seconds(self):
+        world, ex, state, memo, clock = self.session(
+            self.target, blocks={(27, 63, 0): "stone", (27, 63, -1): "stone"},
+        )
+        with patch.object(world, "move_to", side_effect=ApiError("stalled", "stalled_early")) as move:
+            with self.assertRaises(LandmarkRouteBlocked) as blocked:
+                drive(goto_known_landmark_or_biome(ex, state, self.kind), ex)
+            self.assertEqual(blocked.exception.wake_on, "chunk_moved")
+            self.assertEqual([tuple(call.kwargs["pos"]) for call in move.call_args_list],
+                             [self.first_hop, self.offset_hop])
+
+        # A second anchor in the same route scope cannot retrigger a new attempt yet.
+        memo.record_landmark(self.kind, (18, 64, 0))
+        clock.advance(119.99)
+        self.assertTrue(memo.is_blocked(self.target, category="landmark"))
+        with self.assertRaisesRegex(LandmarkRouteBlocked, "冷却"):
+            drive(goto_known_landmark_or_biome(ex, state, self.kind), ex)
+        self.assertEqual(ex.acts, ["move_to", "move_to"])
+        clock.advance(0.01)
+        self.assertFalse(memo.is_blocked(self.target, category="landmark"))
+        drive(goto_known_landmark_or_biome(ex, state, self.kind), ex)
+        self.assertEqual(state.pos, [18.5, 64.0, 0.5])
+
+    def test_shallow_final_retries_once_at_range_two_then_tries_alternate_anchor(self):
+        target, alternate = (16, 64, 0), (0, 64, 20)
+        world, ex, state, memo, _ = self.session(target)
+        memo.record_landmark(self.kind, alternate)
+        move = world.move_to
+
+        def stall_nearest(*args, **kwargs):
+            if kwargs["pos"] == [16.5, 64.0, 0.5]:
+                raise ApiError("stalled", "stalled_early")
+            return move(*args, **kwargs)
+
+        with patch.object(world, "move_to", side_effect=stall_nearest) as action:
+            drive(goto_known_landmark_or_biome(ex, state, self.kind, rng=1, try_alternate_anchors=True), ex)
+        self.assertEqual([(call.kwargs["pos"], call.kwargs["rng"]) for call in action.call_args_list],
+                         [([16.5, 64.0, 0.5], 1), ([16.5, 64.0, 0.5], 2), ([0.5, 64.0, 20.5], 1)])
+        self.assertEqual(state.pos, [0.5, 64.0, 20.5])
+        self.assertTrue(memo.is_blocked(target, category="landmark"))
+        self.assertFalse(memo.is_blocked(alternate, category="landmark"))
+
+    def test_surface_final_switches_to_a_verified_dry_neighbor(self):
+        target = (16, 44, 0)
+        world, ex, state, memo, _ = self.session(
+            target, blocks={(16, 63, 0): "stone", (16, 63, -1): "stone"},
+        )
+        move = world.move_to
+
+        def stall_above_target(*args, **kwargs):
+            if kwargs["pos"] == [16.5, 64.0, 0.5]:
+                raise ApiError("path_not_found")
+            return move(*args, **kwargs)
+
+        with patch.object(world, "move_to", side_effect=stall_above_target) as action:
+            drive(walk_to_landmark_anchor(ex, state, state.st, target, label=self.kind, rng=0, surface=True), ex)
+        self.assertEqual([(call.kwargs["pos"], call.kwargs["rng"]) for call in action.call_args_list],
+                         [([16.5, 64.0, 0.5], 0), ([16.5, 64.0, -0.5], 0)])
+        self.assertEqual(state.pos, [16.5, 64.0, -0.5])
+        self.assertFalse(memo.is_blocked(target, category="landmark"))
+
+    def test_stalled_middle_leg_that_costs_health_does_not_retry_or_cool(self):
+        world, ex, state, memo, _ = self.session(
+            self.target, blocks={(27, 63, 0): "stone", (27, 63, -1): "stone"},
+        )
+
+        def stall_and_take_damage(*args, **kwargs):
+            world.st["health"] -= 1
+            raise ApiError("stalled", "stalled_early")
+
+        with patch.object(world, "move_to", side_effect=stall_and_take_damage) as move:
+            with self.assertRaisesRegex(Replan, "遇险或受伤"):
+                drive(goto_known_landmark_or_biome(ex, state, self.kind), ex)
+        move.assert_called_once()
+        self.assertFalse(memo.is_blocked(self.target, category="landmark"))
+
+
 class BuriedLandmarkCooldownTests(unittest.TestCase):
     kind = "trial_chambers"
     target = (2, 44, 0)
@@ -249,6 +362,17 @@ class BuriedLandmarkCooldownTests(unittest.TestCase):
             memo = memo_for(state)
         memo.record_landmark(self.kind, self.target)
         return ex, state, memo, clock
+
+    def test_goto_only_opens_unregistered_buried_access_when_excavation_is_allowed(self):
+        entry = (2, 64, 0)
+        ex, state, _, _ = self.session({(2, 63, 0): "stone"})
+        with patch.object(BuriedTravel, "excavate", side_effect=lambda *_, **__: iter(())) as excavate:
+            with self.assertRaisesRegex(EnvBlocked, "尚未登记"):
+                drive(goto_known_landmark_or_biome(ex, state, self.kind), ex)
+            excavate.assert_not_called()
+            steps = drive(goto_known_landmark_or_biome(ex, state, self.kind, allow_excavate=True), ex)
+        self.assertEqual([step["pos"] for step in steps], [[2.5, 64.0, 0.5]])
+        excavate.assert_called_once_with([entry], self.target, horizontal_only=False)
 
     def test_failed_excavation_cools_anchor_for_planner_and_discovery(self):
         # The fresh scan reports a closer fingerprint of the same memoized landmark.

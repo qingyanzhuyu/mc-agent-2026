@@ -10,6 +10,7 @@ from mcagent.client import ApiError
 from mcagent.loop.goals import GOAL_MAP
 from mcagent.loop.policy import RulePlanner
 from mcagent.runtime import EnvBlocked, Replan
+from mcagent.skills.landmark_nav import LandmarkRouteBlocked
 from mcagent.skills.survival_camp import SleepInBed, nearby_village_bed
 from mcagent.skills.t2_workstations import TradeVillager
 from mcagent.skills.testing import GridWorld, drive
@@ -215,16 +216,20 @@ class VillageTradeTests(unittest.TestCase):
                 self.assertEqual("window/act" in ex.acts, not confirm)
                 self.assertNotEqual(trade.verify_done(state), "")
 
-    def test_failed_landmark_leg_preserves_navigation_failure(self):
+    def test_failed_landmark_leg_cools_route_without_losing_failure_evidence(self):
         class BlockedRoute(VillageWorld):
             def move_to(self, *args, **kwargs):
                 raise ApiError("path_not_found", "village approach blocked")
 
         world = BlockedRoute(entity=None)
         ex, state = world.session()
-        memo_for(state).record_landmark("village", (18, 64, 0))
-        with self.assertRaisesRegex(Replan, "village approach blocked"):
+        memo = memo_for(state)
+        anchor = (18, 64, 0)
+        memo.record_landmark("village", anchor)
+        with self.assertRaises(LandmarkRouteBlocked) as blocked:
             drive(TradeVillager().run(ex, state), ex)
+        self.assertRegex(str(blocked.exception.__cause__), "village approach blocked")
+        self.assertTrue(memo.is_blocked(anchor, category="landmark"))
         self.assertEqual(ex.acts, ["move_to"])
 
     def test_hay_payment_bounded_and_sale_precedes_bread(self):

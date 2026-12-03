@@ -532,11 +532,9 @@ class TrialLandmarkCooldownTests(unittest.TestCase):
         self.assertNotIsInstance(caught.exception, EnvBlocked)
         self.assertFalse(memo.is_blocked(self.cell, category="landmark"))
 
-    def test_shallow_failure_and_unloaded_target_are_not_landmark_route_evidence(self):
+    def test_unloaded_target_is_not_landmark_route_evidence(self):
         for height, error in (
-            (8, ApiError("stalled", "stalled_early")),
-            (75, ApiError("path_not_found", extra={"target_unloaded": True})),
-            (8, ApiError("timeout")),
+            (8, ApiError("path_not_found", extra={"target_unloaded": True})),
             (75, ApiError("timeout", extra={"target_unloaded": True})),
         ):
             with self.subTest(height=height, error=error.code):
