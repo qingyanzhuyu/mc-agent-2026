@@ -7,20 +7,25 @@ from __future__ import annotations
 
 import math
 from collections.abc import Callable, Collection, Generator, Mapping, Sequence
+from itertools import pairwise
 from typing import Any
 
 from ..cardhit import card_hit
 from ..runtime import EnvBlocked, Executor, Replan, State
 from .base import failure, rec
+from .field import settle_local_status
 from .items import AIR, STONE_OR_BETTER_PICKS, bare, pick_placeable
-from .mine_return import recorded_mine_waypoints
+from .mine_return import (
+    _dry_reentry_cells, _stair_edge, iron_reentry_stance_safe, record_mine_trail, recorded_mine_waypoints,
+)
 from .mining import (
     CARDINALS, SOLID_SUPPORT, WATER_BLOCKS, BeforeMiningDig, MineStepUnsafe, MiningToolUnavailable,
     _cut_allowed_picks, _mine_column_cells, _require_mining_pick, dry_footing, matches_fluid, prepare_mining_pick,
     safe_mine_column, under_feet,
 )
 from .mining_terrain import has_mining_view, mining_blocks, mining_name, mining_names, section_mining_blocks
-from .nav import NavRouteBlocked, move_segmented
+from .nav import NavRouteBlocked, _move_hop, is_hop_cluster_blocked, move_segmented
+from .observations import fire_landing_blocked
 from .ore_ledger import (
     mine_reachable_ores_and_record,
     ore_category,
@@ -33,6 +38,8 @@ from .world_memo import memo_for
 
 Cell = tuple[int, int, int]
 IRON_LAYER_Y, DIAMOND_LAYER_Y = 16, -58
+DEEP_SHAFT_MAX_Y = 32
+DEEP_SHAFT_MIN_DROP = 12
 HERRINGBONE_RIB_LENGTH = 16
 HERRINGBONE_RIB_SPACING = 3
 BONUS_BRANCH_ORES: tuple[str, ...] = (
@@ -47,6 +54,12 @@ _GRAVITY_OR_UTILITY_BLOCKS: frozenset[str] = frozenset({
 })
 _FACES: tuple[Cell, ...] = ((1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0, -1))
 _DIG_FAIL_CODES = frozenset({"dig_unconfirmed", "out_of_reach", "protected_region"})
+_ENTRY_CATEGORY = "mine_shaft_entry"
+_ENTRY_BLOCKED = "shaft_entry_blocked"
+_LEGACY_ENTRY_CATEGORY = "mine_shaft"
+_LEGACY_ENTRY_BLOCKED = "route_blocked"
+_ENTRY_BACKOFF = (300.0, 1800.0)
+_ENTRY_REPLACEMENT_WINDOW = (1800.0, 3600.0)
 
 
 def _is_preemption(err: BaseException) -> bool:
@@ -114,6 +127,104 @@ def resolve_shaft_entry(
     return memo.set_mine_shaft(anchor, dimension=dimension, lowest_y=anchor[1], lowest_pos=anchor, heading=default_heading)
 
 
+def _shaft_entry_blocked(state: State, entry: Sequence[int], dimension: str, windows: tuple[float, float]) -> bool:
+    memo = memo_for(state)
+    for category, code in ((_ENTRY_CATEGORY, _ENTRY_BLOCKED), (_LEGACY_ENTRY_CATEGORY, _LEGACY_ENTRY_BLOCKED)):
+        if memo.is_blocked(
+            entry, dimension=dimension, category=category, error_code=code,
+            unreachable_cooldown_s=windows[0], repeated_unreachable_cooldown_s=windows[1],
+        ):
+            return True
+    return False
+
+
+def shaft_entry_cooling(state: State, entry: Sequence[int], *, dimension: str) -> bool:
+    return _shaft_entry_blocked(state, entry, dimension, _ENTRY_BACKOFF)
+
+
+def shaft_entry_recently_blocked(state: State, entry: Sequence[int], *, dimension: str) -> bool:
+    # A first failure can justify takeover even after navigation may retry the old entrance.
+    return _shaft_entry_blocked(state, entry, dimension, _ENTRY_REPLACEMENT_WINDOW)
+
+
+def cool_shaft_entry(state: State, entry: Sequence[int], *, dimension: str) -> None:
+    if not shaft_entry_cooling(state, entry, dimension=dimension):
+        memo = memo_for(state)
+        # Continue a C-375 record in place so the first retry counts as a repeat.
+        if memo.is_blocked(entry, dimension=dimension, category=_LEGACY_ENTRY_CATEGORY,
+                           error_code=_LEGACY_ENTRY_BLOCKED, unreachable_cooldown_s=math.inf):
+            category, code = _LEGACY_ENTRY_CATEGORY, _LEGACY_ENTRY_BLOCKED
+        else:
+            category, code = _ENTRY_CATEGORY, _ENTRY_BLOCKED
+        memo.mark_unreachable(entry, dimension=dimension, category=category, error_code=code)
+        card_hit("C-463", "把不可达井口的短期冷却写入世界台账")
+
+
+def saved_shaft_route(shaft: Mapping[str, Any] | None) -> list[Cell]:
+    if not shaft or not isinstance((saved := shaft.get("route")), (list, tuple)) or len(saved) < 2:
+        return []
+    route = list(map(block_cell, saved))
+    if (route[0] != block_cell(shaft["entry"]) or len(set(route)) != len(route)
+            or not all(_stair_edge(a, b) for a, b in pairwise(route))):
+        return []
+    return route
+
+
+def _same_descent_context(ex: Executor, state: State, scope: tuple[str, int, int], epoch: int) -> bool:
+    return (state.world_scope() == scope and ex._preempt_epoch == epoch
+            and state.st.get("ready") is not False and state.st.get("alive") is not False
+            and (state.safety_intent or {}).get("severity") != "urgent")
+
+
+def remember_shaft_descent(
+    ex: Executor, state: State, waypoints: Sequence[Sequence[float]], *, scope: tuple[str, int, int],
+    epoch: int, surface_entry: bool, checkpoint: bool = False, water_blocked: bool = False,
+    bypassed_entry: Cell | None = None, extend: bool = False,
+) -> Cell | None:
+    """Record a walked segment; persist only a deep, dry route connected to an entrance."""
+    if len(waypoints) < 2:
+        return None
+    if water_blocked:
+        record_mine_trail(state, waypoints, scope=scope, reusable_only=checkpoint, extend=extend)
+        return None
+
+    dim = scope[0]
+    memo = memo_for(state)
+    primary = memo.get_mine_shaft(dimension=dim)
+    same_context = _same_descent_context(ex, state, scope, epoch)
+    saved = saved_shaft_route(primary) if same_context else []
+    route = record_mine_trail(
+        state, waypoints, scope=scope, extend=extend, dry_descent=True, surface_entry=surface_entry,
+        saved_route=saved, reusable_only=checkpoint, bridge_executor=ex if same_context else None,
+    )
+    if not route or not same_context or not _same_descent_context(ex, state, scope, epoch):
+        return None
+    entry, low = block_cell(route[0]), block_cell(route[-1])
+    old = block_cell(primary["entry"]) if primary else None
+    if entry == bypassed_entry or shaft_entry_cooling(state, entry, dimension=dim):
+        return None
+    if low[1] > DEEP_SHAFT_MAX_Y or entry[1] - low[1] < DEEP_SHAFT_MIN_DROP:
+        return entry if entry == old else None
+    if old == entry and saved and low[1] >= saved[-1][1]:
+        return entry
+    if (primary is not None and old != entry and old != bypassed_entry and primary["lowest_y"] <= low[1]
+            and not shaft_entry_recently_blocked(state, primary["entry"], dimension=dim)):
+        return None
+
+    cells = list(map(block_cell, route))
+    prev = cells[-2]
+    heading = (low[0] - prev[0], low[2] - prev[2])
+    if heading not in CARDINALS:
+        heading = tuple(primary["heading"]) if primary is not None else CARDINALS[0]
+    if old == entry:
+        memo.update_mine_shaft(dimension=dim, lowest_y=low[1], lowest_pos=low, heading=heading, route=cells)
+        card_hit("C-463", "实走至更深落点，同步保存主井阶梯")
+    else:
+        memo.set_mine_shaft(entry, dimension=dim, lowest_y=low[1], lowest_pos=low, heading=heading, route=cells)
+        card_hit("C-463", "由实走干燥深井接管主矿井并保存转折路点")
+    return entry
+
+
 def _shaft_route(state: State, entry: Cell, low: Cell, target_y: int) -> list[Cell]:
     """Join recent trail fragments only at matching observed cells."""
     links: dict[Cell, Cell] = {}
@@ -133,9 +244,7 @@ def _shaft_route(state: State, entry: Cell, low: Cell, target_y: int) -> list[Ce
     return route
 
 
-def shaft_waypoints(state: State, shaft: Mapping[str, Any], *, target_y: int) -> list[Cell]:
-    """Return the observed route connected to the recorded entrance."""
-    entry, low = block_cell(shaft["entry"]), block_cell(shaft["lowest_pos"])
+def _recent_shaft_route(state: State, entry: Cell, low: Cell, target_y: int) -> list[Cell]:
     route = _shaft_route(state, entry, low, target_y)
     if len(route) == 1 and low != entry:
         # A camp marker may describe the floor; trail cells describe feet.
@@ -144,6 +253,18 @@ def shaft_waypoints(state: State, shaft: Mapping[str, Any], *, target_y: int) ->
         if len(foot_route) > 1:
             return foot_route
     return route
+
+
+def _shaft_route_limit(route: Sequence[Cell], target_y: int) -> int:
+    return next((i + 1 for i, cell in enumerate(route) if cell[1] <= target_y), len(route))
+
+
+def shaft_waypoints(state: State, shaft: Mapping[str, Any], *, target_y: int) -> list[Cell]:
+    """Return the observed route connected to the recorded entrance."""
+    if saved := saved_shaft_route(shaft):
+        end = _shaft_route_limit(saved, target_y)
+        return saved if end == len(saved) else saved[:end]
+    return _recent_shaft_route(state, block_cell(shaft["entry"]), block_cell(shaft["lowest_pos"]), target_y)
 
 
 def navigate_to_shaft(
@@ -156,27 +277,61 @@ def navigate_to_shaft(
     shaft = resolve_shaft_entry(ex, state, dimension=dimension, max_camp_dist=max_dist)
     entry = block_cell(shaft["entry"])
     low = block_cell(shaft["lowest_pos"])
-    route = shaft_waypoints(state, shaft, target_y=target_y)
-    if cur in route[1:]:
-        idx = route.index(cur)
-    elif cur == low and cur[1] < entry[1]:
-        return shaft
-    else:
+    saved = saved_shaft_route(shaft)
+    route = saved or _recent_shaft_route(state, entry, low, target_y)
+    limit = _shaft_route_limit(saved, target_y) if saved else len(route)
+    scope, epoch = state.world_scope(), ex._preempt_epoch
+
+    def settled(status: dict) -> dict:
+        if not _same_descent_context(ex, state, scope, epoch):
+            raise Replan("主井下探期间角色状态变化或安全抢占")
+        if status.get("on_ground") is False:
+            status = settle_local_status(ex, state)
+            if not _same_descent_context(ex, state, scope, epoch):
+                raise Replan("主井下探期间角色状态变化或安全抢占")
+        return status
+
+    if saved:
+        st = settled(st)
+        if not st.get("pos"):
+            raise Replan("主井下探未确认当前位置")
+        cur = block_cell(st["pos"])
+    on_saved_route = bool(saved)
+    idx = next((i for i, cell in enumerate(route) if cell == cur and (on_saved_route or i > 0)), -1)
+    if idx < 0:
+        if cur == low and cur[1] < entry[1]:
+            return shaft
         if math.dist(cur, entry) > max_dist:
             return shaft
+        if cur != route[0] and shaft_entry_cooling(state, entry, dimension=dimension):
+            card_hit("C-463", "共享下井路线在冷却期内跳过已知不可达井口")
+            raise NavRouteBlocked(f"矿井入口暂不可达: {entry}", waypoint=entry)
         try:
-            st = yield from move_segmented(ex, state, route[0], rng=0 if len(route) > 1 else 2)
+            st = yield from move_segmented(ex, state, route[0], rng=0 if limit > 1 else 2)
         except NavRouteBlocked:
+            if _same_descent_context(ex, state, scope, epoch):
+                cool_shaft_entry(state, entry, dimension=dimension)
             card_hit("C-339", "井口未到达，向调用方报告入口路线失败而非井内交接")
             raise
+        if saved:
+            st = settled(st)
+        if ((not saved or iron_reentry_stance_safe(st)) and st.get("pos") and block_cell(st["pos"]) == route[0]
+                and _same_descent_context(ex, state, scope, epoch)):
+            memo = memo_for(state)
+            memo.forget_seen(_ENTRY_CATEGORY, entry, dimension=dimension)
+            memo.forget_seen(_LEGACY_ENTRY_CATEGORY, entry, dimension=dimension)
         idx = 0
+    initial_idx = idx
     try:
-        while idx + 1 < len(route):
+        while idx + 1 < limit:
             start = route[idx]
+            anchor = route[idx + 1]
+            if saved and (not iron_reentry_stance_safe(st) or block_cell(st["pos"]) != start):
+                raise NavRouteBlocked(f"持久化矿梯到 {anchor} 未确认干燥落脚", waypoint=anchor)
             direction = tuple(b - a for a, b in zip(start, route[idx + 1]))
             pos = st["pos"]
             end = idx + 1
-            while end < len(route):
+            while end < limit:
                 wp = route[end]
                 point = (wp[0] + 0.5, wp[1], wp[2] + 0.5)
                 if (math.dist(pos, point) > 8 or abs(pos[1] - point[1]) > 6
@@ -185,11 +340,35 @@ def navigate_to_shaft(
                 end += 1
             if end == idx + 1:
                 break
+            anchor = route[end - 1]
+            if saved:
+                dry_group = (not is_hop_cluster_blocked(state, anchor, dimension=dimension)
+                             and not fire_landing_blocked(ex, state, anchor, dimension)
+                             and _dry_reentry_cells(ex, start, route[idx + 1:end]))
+                if not _same_descent_context(ex, state, scope, epoch):
+                    raise Replan("主井阶梯复核期间角色状态变化或安全抢占")
+                if not dry_group:
+                    raise NavRouteBlocked(f"持久化矿梯到 {anchor} 未确认干燥落脚", waypoint=anchor)
+                x, y, z = anchor
+                point = (x + 0.5, y, z + 0.5)
+                # Only send the revalidated anchor; an adaptive hop could leave this staircase.
+                st = yield from _move_hop(ex, state, st, point, dest=point, rng=0, timeout=12.0,
+                                         reason="saved_shaft_route")
+                st = settled(st)
+                if not iron_reentry_stance_safe(st) or block_cell(st["pos"]) != anchor:
+                    raise NavRouteBlocked(f"持久化矿梯未确认到达 {anchor}", waypoint=anchor)
+            else:
+                st = yield from move_segmented(ex, state, anchor, max_hop=8.0, rng=0)
             idx = end - 1
-            anchor = route[idx]
-            st = yield from move_segmented(ex, state, anchor, max_hop=8.0, rng=0)
     except NavRouteBlocked as err:
         yield rec("shaft_nav_fallback", pos=list(anchor), error_code=failure(err)[0])
+    if saved and idx > initial_idx and _same_descent_context(ex, state, scope, epoch):
+        if initial_idx == 0:
+            record_mine_trail(
+                state, [(x + 0.5, float(y), z + 0.5) for x, y, z in route[:idx + 1]],
+                scope=scope, dry_descent=True, surface_entry=True,
+            )
+        card_hit("C-463", "分段重验并走通检查点保存的主井阶梯")
     return shaft
 
 

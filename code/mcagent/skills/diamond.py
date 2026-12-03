@@ -18,10 +18,12 @@ from .diamond_site import (
 from .field import DropNotCollected, equip_item, mine_block_batch, place_block, scan_blocks
 from .iron_lava import _approach_safe as _safe_lava_stance, _lava_source
 from .items import AIR, NAV_FAIL_CODES, PICKAXE_ORDER, PLACEABLE_BLOCKS, bare
-from .mine_return import record_mine_trail
+from .mine_return import _stair_edge, continuing_dry_descent, has_open_mine_ceiling, record_mine_trail
 from .mine_shaft import (
-    DIAMOND_LAYER_Y, branch_mine_level, column_has_water,
-    horizontal_step, navigate_to_shaft, plug_or_detour_water, safe_horizontal_cell,
+    DEEP_SHAFT_MAX_Y, DEEP_SHAFT_MIN_DROP, DIAMOND_LAYER_Y, _same_descent_context,
+    branch_mine_level, column_has_water, cool_shaft_entry, horizontal_step, navigate_to_shaft,
+    plug_or_detour_water, remember_shaft_descent, safe_horizontal_cell, saved_shaft_route,
+    shaft_entry_cooling, shaft_entry_recently_blocked, shaft_waypoints,
 )
 from .mining import SOLID_SUPPORT, MineStepUnsafe, MiningToolUnavailable, mine_step, try_craft_spare_iron_pick
 from .mining_terrain import mining_block, section_mining_blocks
@@ -453,44 +455,61 @@ class MineDiamond(Skill):
             raise
         if state.count("diamond") >= goal_qty:
             return
-        start = _safe_status(ex, state, "overworld")
-        if _pick(_fresh_inventory(ex, state), _IRON_PICKS, 1) is None:
-            looted = state.count("diamond")
-            if initial < looted < goal_qty:
-                yield self._partial(initial, looted, goal_qty)
-            raise Replan("开采暴露钻矿前请补有耐久的铁镐、钻石镐或下界合金镐")
-        memo = _world_memo(state)
-        existing_shaft = memo.get_mine_shaft(dimension="overworld") if memo is not None else None
-        camp = memo.get_camp(dimension="overworld") if (memo is not None and existing_shaft is None) else None
-        start_cell = _cell(start["pos"])
-        if existing_shaft is not None:
-            entry_pos = _cell(existing_shaft["entry"])
-            approach_shaft = (
-                start_cell[1] > existing_shaft["lowest_y"] + 2
-                and min(math.dist(start_cell, existing_shaft["lowest_pos"]), math.dist(start_cell, entry_pos)) <= 64.0
-            )
-        else:
-            entry = (camp or {}).get("mine_entry")
-            entry_pos = _cell(entry) if entry is not None else None
-            approach_shaft = (entry_pos is not None and 3.0 < math.dist(start_cell, entry_pos) <= 64.0
-                              and start_cell[1] >= entry_pos[1] - 2)
-        bypass_shaft = entry_pos is not None and memo.is_blocked(
-            entry_pos, dimension="overworld", category="mine_shaft", error_code="route_blocked",
-        )
+        trail_scope, prospect_epoch = state.world_scope(), ex._preempt_epoch
+
+        def same_prospect():
+            return _same_descent_context(ex, state, trail_scope, prospect_epoch)
+
         try:
-            if approach_shaft:
-                if bypass_shaft:
-                    card_hit("C-375", "跳过冷却中的井口，在当前站位探钻")
+            # _safe_status settles dry airborne samples before accepting the stance.
+            start = _safe_status(ex, state, "overworld")
+            if _pick(_fresh_inventory(ex, state), _IRON_PICKS, 1) is None:
+                raise Replan("开采暴露钻矿前请补有耐久的铁镐、钻石镐或下界合金镐")
+            memo = _world_memo(state)
+            existing_shaft = memo.get_mine_shaft(dimension="overworld") if memo is not None else None
+            primary_route = saved_shaft_route(existing_shaft)
+            start_cell = _cell(start["pos"])
+            if existing_shaft is not None:
+                entry_pos = _cell(existing_shaft["entry"])
+                if primary_route:
+                    approach_shaft = start_cell != primary_route[-1] and (
+                        start_cell in primary_route
+                        or (start_cell[1] > primary_route[-1][1] and math.dist(start_cell, entry_pos) <= 64.0)
+                    )
                 else:
+                    approach_shaft = (
+                        start_cell[1] > existing_shaft["lowest_y"] + 2
+                        and min(math.dist(start_cell, existing_shaft["lowest_pos"]),
+                                math.dist(start_cell, entry_pos)) <= 64.0
+                    )
+            else:
+                camp = memo.get_camp(dimension="overworld") if memo is not None else None
+                entry = (camp or {}).get("mine_entry")
+                entry_pos = _cell(entry) if entry is not None else None
+                approach_shaft = (entry_pos is not None and 3.0 < math.dist(start_cell, entry_pos) <= 64.0
+                                  and start_cell[1] >= entry_pos[1] - 2)
+            bypass_shaft = entry_pos is not None and shaft_entry_cooling(state, entry_pos, dimension="overworld")
+            entry_failed = False
+            if bypass_shaft:
+                if approach_shaft:
+                    card_hit("C-375", "跳过冷却中的井口，在当前站位探钻")
+                card_hit("C-463", "探钻绕开台账冷却中的旧井口")
+            elif approach_shaft:
+                if (existing_shaft is not None and continuing_dry_descent(state, start_cell, other_than=entry_pos)
+                        and shaft_entry_recently_blocked(state, entry_pos, dimension="overworld")):
+                    card_hit("C-463", "旧井可重试，但继续已确认的备用干阶")
+                else:
+                    if not same_prospect():
+                        raise Replan("探钻前角色状态变化或安全抢占")
                     try:
-                        yield from navigate_to_shaft(ex, state, target_y=DIAMOND_LAYER_Y, dimension="overworld", max_dist=64.0)
+                        approached_shaft = yield from within_budget(navigate_to_shaft(
+                            ex, state, target_y=DIAMOND_LAYER_Y, dimension="overworld", max_dist=64.0,
+                        ))
                     except NavRouteBlocked:
-                        memo.mark_unreachable(entry_pos, dimension="overworld", category="mine_shaft",
-                                              error_code="route_blocked", block="air")
-                        bypass_shaft = True
-                    start = _safe_status(ex, state, "overworld")
-                    if bypass_shaft:
-                        card_hit("C-375", "井口路线受阻，冷却入口并从重新确认的干地探钻")
+                        bypass_shaft = entry_failed = True
+                    else:
+                        existing_shaft = approached_shaft
+                        primary_route = saved_shaft_route(existing_shaft)
         except Replan:
             collected = state.count("diamond")
             if initial < collected < goal_qty:
@@ -501,7 +520,8 @@ class MineDiamond(Skill):
         started_with_two_iron = start_y > DEEP_DESCENT_TARGET_Y and state.count("iron_pickaxe") >= 2
         descent_depth = max(0, start_y - _MIN_Y)
         waypoints = [start["pos"]]
-        trail_scope = state.world_scope()
+        dry_waypoints = []
+        surface_checked = surface_entry = track_primary = False
         tried_ores = set()
         surveyed_bonus = False
         descent_stopped = False
@@ -521,6 +541,59 @@ class MineDiamond(Skill):
         vc = _voxel_cache(state)
         reach_mod = _reach_mod()
 
+        def remember_trail(*, checkpoint=False):
+            nonlocal existing_shaft, primary_route, track_primary
+            if remember_shaft_descent(
+                ex, state, dry_waypoints, scope=trail_scope, epoch=prospect_epoch, surface_entry=surface_entry,
+                checkpoint=checkpoint, bypassed_entry=entry_pos if bypass_shaft else None,
+            ) is not None:
+                track_primary = True
+                if memo is not None:
+                    existing_shaft = memo.get_mine_shaft(dimension="overworld")
+                    primary_route = saved_shaft_route(existing_shaft)
+
+        def align_descent(point, origin, *, before_cut=False):
+            nonlocal surface_checked, surface_entry, track_primary, start_y, lowest_y, descent_depth
+            if not dry_waypoints:
+                # Only the first freshly confirmed landing after approach anchors either trail.
+                if origin != path[0]:
+                    path[0] = origin
+                    visited_columns.clear()
+                    visited_columns.add((origin[0], origin[2]))
+                    start_y = lowest_y = origin[1]
+                    descent_depth = max(0, start_y - _MIN_Y)
+                    card_hit("C-463", "探钻以实际落脚点校正起点")
+                waypoints[0] = point
+                dry_waypoints.append(point)
+                if not bypass_shaft and existing_shaft is not None:
+                    track_primary = origin == _cell(existing_shaft["lowest_pos"]) or origin in primary_route
+                    if not track_primary and not primary_route:
+                        route = shaft_waypoints(state, existing_shaft, target_y=DIAMOND_LAYER_Y)
+                        for i, cell in enumerate(route):
+                            # Legacy return trails can contain side trips, not just dry staircase steps.
+                            if i and not _stair_edge(route[i - 1], cell):
+                                break
+                            if origin == cell:
+                                track_primary = True
+                                break
+            elif origin != _cell(dry_waypoints[-1]):
+                remember_trail()
+                for i in range(len(dry_waypoints) - 2, -1, -1):
+                    if origin == _cell(dry_waypoints[i]):
+                        del dry_waypoints[i + 1:]
+                        return
+                dry_waypoints[:] = [point]
+                surface_checked = surface_entry = track_primary = False
+            if before_cut and len(dry_waypoints) == 1 and not surface_checked:
+                # Classify the entrance from the confirmed dry stance immediately before the first cut.
+                surface_checked = True
+                surface_entry = (
+                    (not track_primary or origin == _cell(existing_shaft["entry"]))
+                    and has_open_mine_ceiling(ex, point)
+                )
+                if surface_entry:
+                    card_hit("C-463", "确认干燥露天落脚后保留地表井口")
+
         def prospect_lava(status, *, changed=False):
             nonlocal lava_stance
             cell = _cell(status["pos"])
@@ -529,27 +602,50 @@ class MineDiamond(Skill):
                 lava_stance = cell
 
         def record_advance(pos, *, hollow_detour=False):
-            nonlocal heading
+            nonlocal existing_shaft, heading, track_primary
             previous = path[-1]
             cell = _cell(pos)
             path.append(cell)
             waypoints.append(pos)
+            connected_step = _stair_edge(previous, cell)
+            if connected_step and cell[1] == previous[1]:
+                # A horizontal detour may return to a previous landing, not extend the trail.
+                for point in reversed(dry_waypoints):
+                    landing = _cell(point)
+                    if landing[1] != previous[1]:
+                        break
+                    if landing == cell:
+                        connected_step = False
+                        break
+            if connected_step:
+                dry_waypoints.append(pos)
+            else:
+                align_descent(pos, cell)
             visited_columns.add((cell[0], cell[2]))
             heading = self._normalize_heading(cell[0] - previous[0], cell[2] - previous[2], heading)
-            # The fallback trail is not connected to the primary shaft entrance.
-            if memo is None or bypass_shaft:
-                return
-            shaft = memo.get_mine_shaft(dimension="overworld")
-            if shaft is None:
-                memo.set_mine_shaft(path[0], dimension="overworld",
-                                    lowest_y=cell[1], lowest_pos=cell, heading=heading)
-            elif hollow_detour and tuple(shaft["lowest_pos"]) == previous:
-                # update_mine_shaft only replaces lowest_pos on a strictly lower Y.
-                memo.set_mine_shaft(shaft["entry"], dimension="overworld", lowest_y=cell[1],
-                                    lowest_pos=cell, heading=heading, branch_index=shaft["branch_index"])
-            else:
-                memo.update_mine_shaft(dimension="overworld",
-                                       lowest_y=cell[1], lowest_pos=cell, heading=heading)
+            if memo is not None and connected_step and not bypass_shaft and not primary_route and same_prospect():
+                if existing_shaft is None:
+                    existing_shaft = memo.set_mine_shaft(
+                        _cell(dry_waypoints[0]), dimension="overworld",
+                        lowest_y=cell[1], lowest_pos=cell, heading=heading,
+                    )
+                    track_primary = True
+                elif track_primary:
+                    if hollow_detour and _cell(existing_shaft["lowest_pos"]) == previous:
+                        # update_mine_shaft only replaces lowest_pos on a strictly lower Y.
+                        existing_shaft = memo.set_mine_shaft(
+                            existing_shaft["entry"], dimension="overworld", lowest_y=cell[1],
+                            lowest_pos=cell, heading=heading, branch_index=existing_shaft["branch_index"],
+                        )
+                    else:
+                        existing_shaft = memo.update_mine_shaft(
+                            dimension="overworld", lowest_y=cell[1], lowest_pos=cell, heading=heading,
+                        )
+            if connected_step and cell[1] <= DEEP_SHAFT_MAX_Y and (
+                len(dry_waypoints) == 2
+                or cell[1] in (DEEP_SHAFT_MAX_Y, _cell(dry_waypoints[0])[1] - DEEP_SHAFT_MIN_DROP)
+            ):
+                remember_trail(checkpoint=True)
 
         def observe_branch_stance():
             nonlocal mark_extended_branch
@@ -589,9 +685,18 @@ class MineDiamond(Skill):
             while len(tried_ores) < _MAX_ORES:
                 check_budget()
                 status = _safe_status(ex, state, "overworld")
+                if not same_prospect():
+                    raise Replan("探钻期间角色状态变化或安全抢占")
+                if entry_failed:
+                    cool_shaft_entry(state, entry_pos, dimension="overworld")
+                    entry_failed = False
+                    card_hit("C-375", "井口路线受阻，冷却入口并从重新确认的干地探钻")
+                    card_hit("C-463", "探钻从受阻井口切换到独立干阶")
                 if vc is not None:
                     vc.clear_stance_blacklist_if_moved(status["pos"])
                 origin = _cell(status["pos"])
+                if not dry_waypoints:
+                    align_descent(status["pos"], origin)
                 prospect_lava(status)
                 ores = _nearby(ex, state, DIAMOND_ORES, radius=_SCAN_RADIUS, limit=_MAX_ORES)
                 ores.extend(cell for raw in branch_hits if (cell := tuple(raw)) not in ores)
@@ -757,6 +862,8 @@ class MineDiamond(Skill):
                                                     origin={"pos": observed["origin"]})
                         surveyed_bonus = True
                     stop_descent = origin != path[-1] or origin[1] <= _MIN_Y
+                    if not stop_descent:
+                        align_descent(status["pos"], origin, before_cut=True)
                     step = None if stop_descent else (
                         yield from within_budget(self._down_step(
                             ex, state, origin, path, visited_columns, heading, prospect_lava,
@@ -793,7 +900,9 @@ class MineDiamond(Skill):
                                 skip_target=skip_branch_target,
                                 observe_stance=observe_branch_stance,
                                 prepare_picks=prepare_branch_picks,
-                                track_primary_shaft=not bypass_shaft,
+                                track_primary_shaft=(
+                                    track_primary and origin == _cell(dry_waypoints[-1]) and same_prospect()
+                                ),
                             ))
                             if branch_hits or path[-1] != origin:
                                 continue
@@ -830,7 +939,9 @@ class MineDiamond(Skill):
                 yield self._partial(initial, collected, goal_qty)
             raise
         finally:
-            record_mine_trail(state, waypoints, scope=trail_scope)
+            if len(waypoints) > 1 and waypoints != dry_waypoints:
+                record_mine_trail(state, waypoints, scope=trail_scope)
+            remember_trail()
 
         collected = state.count("diamond")
         if collected:

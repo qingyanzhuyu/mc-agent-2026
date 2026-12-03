@@ -232,40 +232,72 @@ def _stair_edge(a: Cell, b: Cell) -> bool:
 
 def record_mine_trail(
     state: State, waypoints: Sequence[Sequence[float]], *, scope: tuple[str, int, int], extend: bool = False,
-    dry_descent: bool = False, surface_entry: bool = False,
-) -> None:
-    """scope 取自下探前，防止中断清理时跨死亡或切维补记旧坐标。"""
+    dry_descent: bool = False, surface_entry: bool = False, saved_route: Sequence[Cell] = (),
+    reusable_only: bool = False, bridge_executor: Executor | None = None,
+) -> Sequence[Sequence[float]] | None:
+    """Record an exit trail and return its full route only if connected to a dry entrance."""
     log = _trail_log(state)
     if scope != state.world_scope() or state.st.get("alive") is False or len(waypoints) < 2:
-        return
+        return None
     min_drop = 0 if extend else 1.5
     if not dry_descent and waypoints[0][1] - waypoints[-1][1] <= min_drop:
-        return
+        return None
     route = [tuple(wp) for wp in waypoints]
-    parent = None
+    now = monotonic()
     if dry_descent:
         cells = list(map(block_cell, route))
-        dry_descent = all(_stair_edge(a, b) for a, b in zip(cells, cells[1:]))
-        if dry_descent and log is not None:
-            for previous in reversed(log.trails):
-                if not previous.dry_reentry or previous.resume_after > monotonic():
-                    continue
-                join = next((i for i, wp in enumerate(previous.waypoints) if block_cell(wp) == cells[0]), None)
-                if join is not None:
-                    route[:0] = previous.waypoints[:join]
-                    if join == len(previous.waypoints) - 1:
-                        parent = previous
-                    surface_entry = True
-                    break
-    if route[0][1] - route[-1][1] <= min_drop:
-        return
+        unique = set(cells)
+        dry_descent = len(unique) == len(cells) and all(_stair_edge(a, b) for a, b in zip(cells, cells[1:]))
+        if dry_descent:
+            prefixes = [t.waypoints for t in reversed(log.trails)
+                        if t.dry_reentry and t.resume_after <= now] if log else []
+            if saved_route:
+                prefixes.append([(x + 0.5, float(y), z + 0.5) for x, y, z in saved_route])
+            bridge = None
+            for prefix in prefixes:
+                previous = list(map(block_cell, prefix))
+                if cells[0] in previous:
+                    # Open sky above an already walked stair does not discard its entrance.
+                    join = previous.index(cells[0])
+                    if unique.isdisjoint(previous[:join]):
+                        route[:0] = prefix[:join]
+                        surface_entry = True
+                        break
+                elif (bridge is None and bridge_executor is not None and not surface_entry
+                      and previous[-1][1] > cells[0][1] and _stair_edge(previous[-1], cells[0])
+                      and unique.isdisjoint(previous)):
+                    bridge = prefix, previous[-1]
+            else:
+                if bridge is not None and bridge_executor is not None:
+                    prefix, tail = bridge
+                    try:
+                        verified = _dry_reentry_cells(bridge_executor, tail, cells[:1])
+                    except ApiError as err:
+                        if err.kind == FATAL:
+                            raise
+                        verified = False
+                    if scope != state.world_scope() or state.st.get("alive") is False:
+                        return None
+                    if verified:
+                        route[:0] = prefix
+                        surface_entry = True
+                        card_hit("C-463", "重新核验缺失一级的干燥阶梯并接回地表井口")
+    reusable = dry_descent and surface_entry and route[0][1] > route[-1][1]
+    if not reusable and (reusable_only or route[0][1] - route[-1][1] <= min_drop):
+        return None
     if log is None:
         log = MINE_TRAILS[state] = _TrailLog(scope)
-    now = monotonic()
-    if dry_descent and surface_entry:
+    if reusable:
+        for previous in reversed(log.trails):
+            if not previous.dry_reentry or previous.resume_after > now:
+                continue
+            if all(block_cell(a) == block_cell(b) for a, b in zip(previous.waypoints, route)):
+                if len(previous.waypoints) >= len(route) and previous.return_end is not None:
+                    return route
+                if len(previous.waypoints) <= len(route):
+                    log.trails.remove(previous)
+                    break
         target = memo_for(state).nearest_iron_for_mine_tail(route[-1], dimension=scope[0], radius=_IRON_TAIL_RADIUS)
-        if parent is not None:
-            log.trails.remove(parent)
         log.trails.append(_MineTrail(route, now, dry_reentry=True, ore_target=target[0] if target else None))
     elif (extend and log.trails and not log.trails[-1].dry_reentry
           and block_cell(log.trails[-1].waypoints[-1]) == block_cell(waypoints[0])):
@@ -274,7 +306,9 @@ def record_mine_trail(
     else:
         log.trails.append(_MineTrail(route, now))
     if len(log.trails) > 6:
-        del log.trails[0]
+        # Short underground work must not evict the only known route to daylight.
+        del log.trails[next((i for i, t in enumerate(log.trails[:-1]) if not t.dry_reentry), 0)]
+    return route if reusable else None
 
 
 def rebase_mine_trails_at_exit(state: State, exit_cell: Cell) -> None:
@@ -295,6 +329,15 @@ def rebase_mine_trails_at_exit(state: State, exit_cell: Cell) -> None:
             if (end := trail.return_end) is not None and end != -1:
                 trail.return_end = end - start if end > start else None
         card_hit("C-480", "用已确认的低处露天出口截断旧矿道高入口")
+
+
+def continuing_dry_descent(state: State, cell: Cell, *, other_than: Cell) -> bool:
+    log = _trail_log(state)
+    return log is not None and any(
+        trail.dry_reentry and block_cell(trail.waypoints[0]) not in (cell, other_than)
+        and any(block_cell(wp) == cell for wp in trail.waypoints)
+        for trail in log.trails
+    )
 
 
 def recorded_mine_waypoints(state: State) -> Iterator[Sequence[Sequence[float]]]:
@@ -640,6 +683,7 @@ def resume_iron_mine_trail(
     ex: Executor, state: State, status: dict, *,
     excluded: Collection[Cell], flooded_chunks: Collection[tuple[int, int]],
     shaft: tuple[Cell, Cell] | None = None,
+    excluded_entry: Cell | None = None,
 ) -> Generator[dict, None, MineTrailResume | None]:
     """Recheck a dry route to known ore or an exact (entry, bottom) pair."""
     log = _trail_log(state)
@@ -657,6 +701,9 @@ def resume_iron_mine_trail(
         if not candidate.dry_reentry or candidate.resume_after > now:
             continue
         entry, tail = candidate.waypoints[0], candidate.waypoints[-1]
+        if excluded_entry == block_cell(entry):
+            card_hit("C-463", "恢复会话内铁矿轨迹时跳过冷却中的旧井口")
+            continue
         if shaft is not None and (block_cell(entry), block_cell(tail)) != shaft:
             continue
         entry_dist = math.dist(cur, entry)

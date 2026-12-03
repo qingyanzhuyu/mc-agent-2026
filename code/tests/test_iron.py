@@ -3,8 +3,11 @@ from __future__ import annotations
 
 import copy
 import math
+import tempfile
 import unittest
 from dataclasses import replace
+from functools import partial
+from pathlib import Path
 from unittest.mock import patch
 
 from requests import ReadTimeout
@@ -16,6 +19,7 @@ from mcagent.loop.starter_skills import ScoutIsland, reset_world_memo
 from mcagent.runtime import EnvBlocked, Replan
 from mcagent.skills import REGISTRY
 from mcagent.skills import base as skill_base
+from mcagent.skills import reach
 from mcagent.skills.field import LocalMoveMiss, _KNOWN_SUPPORT, _standable_cell, move_local
 from mcagent.skills.furnace_lease import lease_book_for
 from mcagent.skills.iron import (
@@ -24,11 +28,15 @@ from mcagent.skills.iron import (
 from mcagent.skills.iron_gear import CraftIronGear
 from mcagent.skills.iron_lava import FillLavaBucket
 from mcagent.skills.mine_return import MINE_TRAILS, record_mine_trail, return_to_surface_from_mine
-from mcagent.skills.mine_shaft import column_has_water, horizontal_step, safe_horizontal_cell
+from mcagent.skills.mine_shaft import (
+    column_has_water, horizontal_step, navigate_to_shaft, safe_horizontal_cell,
+    shaft_entry_cooling, shaft_entry_recently_blocked,
+)
 from mcagent.skills.mining import SOLID_SUPPORT, MineStepUnsafe, MiningToolUnavailable, mine_step, safe_mine_column
 from mcagent.skills.nav import _blacklist_hop
 from mcagent.skills.recipes import CraftWindowFault, craft_recipe
 from mcagent.skills.scripted_world import ScriptedWorld
+from mcagent.skills.sightline import block_cell
 from mcagent.skills.testing import GridWorld, drive
 from mcagent.skills.voxel_cache import voxel_cache_for
 from mcagent.skills.world_memo import memo_for
@@ -934,6 +942,113 @@ class SmeltIronTests(unittest.TestCase):
                 self.assertEqual(state.pos, [3.5, 63.0, 1.5])
                 self.assertTrue(state.st["on_ground"])
                 self.assertEqual(memo_for(state).get_mine_shaft()["lowest_pos"], list(side))
+
+    def test_promotes_dry_shaft_after_airborne_start_and_first_cooldown_expiry(self):
+        dim = "overworld"
+        entry, turn, old = (0, 44, 0), (3, 41, 0), (3, 43, -2)
+        route = ([(x, 44 - x, 0) for x in range(4)]
+                 + [(3, 41 - z, z) for z in range(1, 11)])
+        shallow = route[2]
+        shallow_ore, deep_ore = (2, 43, -1), (4, 32, 10)
+        outside = [-2.5, 44.0, 0.5]
+        world = ProspectingWorld(
+            items={"iron_pickaxe": 1, "furnace": 1, "coal": 2},
+            exposed_after={shallow_ore: shallow, deep_ore: route[-1]},
+            views=[view(), view(output=1), view()] * 2,
+        )
+        world.blocks = {(x, by, z): "stone" for x, y, z in route[1:] for by in range(y - 1, y + 3)}
+        world.blocks.update({
+            (0, 43, 0): "stone", (-3, 43, 0): "stone", (3, 42, -2): "stone",
+            shallow_ore: "iron_ore", deep_ore: "iron_ore",
+            (2, 43, 1): "furnace", (2, 32, 10): "furnace",
+        })
+        world.st.update(pos=outside, dimension=dim)
+        ex, state = world.session()
+        memo = memo_for(state)
+        old_shaft = memo.set_mine_shaft(old, lowest_pos=(3, -15, -2))
+        move, read_status = world.move_to, world.status
+        refused = []
+
+        def move_with_blocked_old_entrance(*args, pos, **kwargs):
+            dest = block_cell(pos)
+            if dest == old:
+                refused.append(old)
+                raise ApiError("path_not_found", "old shaft entrance is blocked")
+            if dest == route[-1]:
+                # The route must already be published at Y=32, not just on exit.
+                self.assertEqual(memo.get_mine_shaft().get("route"), list(map(list, route[:-1])))
+            return move(*args, pos=pos, **kwargs)
+
+        def land_late(timeout=10):
+            nonlocal airborne_reads
+            if world.st["on_ground"] is False and any(
+                op == "find_blocks" and args["radius"] == 64 for op, args in world.calls
+            ):
+                if airborne_reads == 0:
+                    world.st.update(pos=[0.5, 44.0, 0.5], on_ground=True)
+                else:
+                    airborne_reads -= 1
+            return read_status(timeout=timeout)
+
+        def landings():
+            return [block_cell(args["pos"]) for op, args in world.calls if op == "move_to"]
+
+        with (patch.object(memo, "_clock", return_value=100.0) as clock,
+              patch.object(voxel_cache_for(state), "_clock", clock),
+              patch.object(world, "move_to", move_with_blocked_old_entrance)):
+            with self.assertRaisesRegex(EnvBlocked, "矿井入口不可达"):
+                drive(SmeltIron(count=1), ex, state)
+            self.assertEqual(refused, [old])
+            self.assertTrue(shaft_entry_cooling(state, old, dimension=dim))
+
+            # Still airborne after the initial bounded wait; land in the same block cell.
+            world.calls.clear()
+            world.st.update(pos=[0.5, 44.8, 0.5], on_ground=False)
+            airborne_reads = 6
+            settle = partial(reach.settle_dry_landing, sleep_fn=lambda _: None)
+            with (patch.object(reach, "settle_dry_landing", settle),
+                  patch.object(world, "status", land_late)):
+                drive(SmeltIron(count=1), ex, state)
+            self.assertEqual(state.count("iron_ingot"), 1)
+            self.assertEqual(landings(), route[1:3])
+            self.assertEqual(memo.get_mine_shaft(), old_shaft)
+
+            # Redispatch on the shallow tail after the first navigation retry is allowed.
+            clock.return_value += 301.0
+            self.assertFalse(shaft_entry_cooling(state, old, dimension=dim))
+            self.assertTrue(shaft_entry_recently_blocked(state, old, dimension=dim))
+            world.calls.clear()
+            drive(SmeltIron(count=1), ex, state)
+            self.assertEqual(refused, [old])
+            self.assertEqual(state.count("iron_ingot"), 2)
+            self.assertEqual(landings(), route[3:])
+
+        shaft = memo.get_mine_shaft()
+        self.assertEqual(shaft["entry"], list(entry))
+        self.assertEqual(shaft["lowest_pos"], list(route[-1]))
+        self.assertEqual(shaft["route"], list(map(list, route)))
+        checkpoint = Path(self.enterContext(tempfile.TemporaryDirectory())) / "memo.json"
+        memo.save_checkpoint(checkpoint)
+        for flooded in (False, True):
+            with self.subTest(flooded=flooded):
+                if flooded:
+                    world.blocks[route[4]] = "water"
+                world.st["pos"] = outside
+                replay_ex, replay_state = world.session()
+                self.assertNotIn(replay_state, MINE_TRAILS)
+                self.assertTrue(memo_for(replay_state).load_checkpoint(checkpoint))
+                with patch.object(memo_for(replay_state), "_clock", return_value=401.0):
+                    self.assertFalse(shaft_entry_cooling(replay_state, old, dimension=dim))
+                    self.assertTrue(shaft_entry_recently_blocked(replay_state, old, dimension=dim))
+                world.calls.clear()
+                steps = drive(navigate_to_shaft(replay_ex, replay_state, target_y=16), replay_ex)
+                self.assertEqual(landings()[0], entry)
+                if flooded:
+                    self.assertIn("shaft_nav_fallback", [step["op"] for step in steps])
+                    self.assertIn(block_cell(replay_state.pos), route[:4])
+                else:
+                    self.assertIn(turn, landings()[:-1])
+                    self.assertEqual(block_cell(replay_state.pos), route[-1])
 
     @patch.dict(skill_base._COOLDOWN, clear=True)
     def test_all_stair_hops_cooling_suspends_prospect_without_blocking_smelting(self):

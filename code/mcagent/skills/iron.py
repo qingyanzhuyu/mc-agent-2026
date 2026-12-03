@@ -43,13 +43,15 @@ from .items import (
     bare, best_pickaxe,
 )
 from .mine_return import (
-    _reference_surface_y, has_open_mine_ceiling, iron_reentry_stance_safe, is_in_known_mine, is_underground_in_mine,
-    record_mine_trail, recorded_mine_waypoints, resume_iron_mine_trail, return_to_surface_from_mine,
+    _dry_reentry_cells, _reference_surface_y, _stair_edge, continuing_dry_descent,
+    has_open_mine_ceiling, iron_reentry_stance_safe, is_in_known_mine, is_underground_in_mine,
+    recorded_mine_waypoints, resume_iron_mine_trail, return_to_surface_from_mine,
 )
-from .mine_return import _entry_cooling as shaft_entry_cooling
+from .mine_return import _entry_cooling as trail_entry_cooling
 from .mine_shaft import (
-    branch_mine_level, column_has_water, column_touches_natural_cave, navigate_to_shaft, plug_or_detour_water,
-    shaft_waypoints,
+    DEEP_SHAFT_MAX_Y, DEEP_SHAFT_MIN_DROP, branch_mine_level, column_has_water, column_touches_natural_cave,
+    cool_shaft_entry, navigate_to_shaft, plug_or_detour_water, remember_shaft_descent, saved_shaft_route,
+    shaft_entry_cooling, shaft_entry_recently_blocked, shaft_waypoints,
 )
 from .mining import (
     CARDINALS, MINE_FLUIDS, SOLID_SUPPORT, WATER_BLOCKS,
@@ -645,6 +647,19 @@ def _reach_mod():
         return reach
     except ImportError:
         return None
+
+
+def _settle_prospect_landing(ex: "Executor", state: "State", status: dict) -> dict:
+    if status.get("on_ground") is False and not any(
+        status.get(flag) for flag in ("in_water", "submerged", "in_lava")
+    ):
+        settle = getattr(_reach_mod(), "settle_dry_landing", None)
+        if settle is not None:
+            landed = settle(ex, state)
+            if _batch_footing(landed):
+                card_hit("C-463", "探铁先等干地落脚，再确定井口起点")
+            return landed
+    return status
 
 
 def _bounded_move_to(ex: "Executor", pos, *, rng: int = 2, timeout: float = 30.0):
@@ -1437,6 +1452,7 @@ class SmeltIron(Skill):
             raise _dry_prospect_blocked("身处岩浆中无法向下开挖探矿阶梯，请先换干燥地形")
         if st.get("in_water") or st.get("submerged"):
             st = yield from _land_for_prospect(ex, state, st)
+        st = _settle_prospect_landing(ex, state, st)
         ground = refresh_worksite(ex, state, status=st)
         _check_ore_context(ex, state, epoch, scope)
         if ground is not None:
@@ -2365,7 +2381,8 @@ class SmeltIron(Skill):
                             card_hit("C-428", "地表跳过没有已知矿井进路的远处下方铁矿")
                         return False
                     if far_descent and any(
-                        shaft_entry_cooling(state, entry) or _iron_route_cooling(state, entry, dim)
+                        trail_entry_cooling(state, entry) or _iron_route_cooling(state, entry, dim)
+                        or shaft_entry_cooling(state, entry, dimension=dim)
                         for entry in shaft_entries
                     ):
                         card_hit("C-428", "矿井入口冷却中，跳过远处下方铁矿")
@@ -2464,12 +2481,36 @@ class SmeltIron(Skill):
             self._begin_trip(ex, state, (yield from self._prepare_trip_entry(ex, state)))
             st0 = state.st
         trail_scope = state.world_scope()
+        prospect_epoch = ex._preempt_epoch
+        settled = _settle_prospect_landing(ex, state, st0)
+        _check_ore_context(ex, state, prospect_epoch, trail_scope)
+        if settled is not st0:
+            st0, landed = yield from ensure_dry(settled)
+            new_shaft |= landed
         dim = trail_scope[0]
         flooded_chunks = _flooded_chunks_for(ex.client, dim)
         exhausted_shafts = _exhausted_shafts_for(ex.client, dim)
         excluded_starts = _shallow_starts_for(ex.client, dim)
         memo = memo_for(state)
-        existing_shaft = None if new_shaft else memo.get_mine_shaft(dimension=dim)
+        primary = memo.get_mine_shaft(dimension=dim)
+        primary_entry = block_cell(primary["entry"]) if primary else None
+        saved_route = saved_shaft_route(primary)
+        bypassed_entry = None
+        if primary_entry is not None:
+            iron_cooling = _iron_route_cooling(state, primary_entry, dim)
+            if iron_cooling and not shaft_entry_recently_blocked(state, primary_entry, dimension=dim):
+                cool_shaft_entry(state, primary_entry, dimension=dim)
+            if iron_cooling or shaft_entry_cooling(state, primary_entry, dimension=dim):
+                bypassed_entry = primary_entry
+                card_hit("C-463", "绕过仍在冷却的主井口，另选探矿起点")
+        # A retryable primary must not interrupt work already on its standby.
+        avoid_entry = bypassed_entry
+        if (avoid_entry is None and primary_entry is not None
+                and shaft_entry_recently_blocked(state, primary_entry, dimension=dim)
+                and continuing_dry_descent(state, block_cell(st0.get("pos") or state.pos), other_than=primary_entry)):
+            avoid_entry = primary_entry
+            card_hit("C-463", "旧井重试到期但仍在备用干阶上，沿备用阶梯续挖")
+        existing_shaft = None if new_shaft or avoid_entry is not None else primary
 
         def is_excluded_shallow_shaft(shaft: dict | None) -> bool:
             if shaft is None:
@@ -2477,7 +2518,6 @@ class SmeltIron(Skill):
             x, y, z = shaft["entry"]
             return (x, z) in excluded_starts and y - shaft["lowest_y"] < 6
 
-        prospect_epoch = ex._preempt_epoch
         cur = block_cell(st0.get("pos") or state.pos)
         primary_route = None
         if (dim == "overworld" and _near_high_shaft(state, existing_shaft, cur)
@@ -2499,7 +2539,7 @@ class SmeltIron(Skill):
         if not new_shaft and (not anchored_lease or primary_route is not None):
             resumed = yield from resume_iron_mine_trail(
                 ex, state, st0, excluded=excluded.points - excluded.walk_failed, flooded_chunks=flooded_chunks,
-                shaft=primary_route,
+                excluded_entry=avoid_entry, shaft=primary_route,
             )
         if primary_route is not None and resumed is None:
             raise EnvBlocked(
@@ -2543,19 +2583,32 @@ class SmeltIron(Skill):
         if restock and not restock_at_entry:
             yield from try_craft_spare_stone_pick(ex, state, surface_spare=True)
 
-        camp = memo.get_camp(dimension=dim) if existing_shaft is None and not new_shaft else None
+        def can_seed_shaft(*, after_shore: bool = False) -> bool:
+            shaft = memo.get_mine_shaft(dimension=dim)
+            return shaft is None or (
+                not shaft.get("route") and (after_shore or is_excluded_shallow_shaft(shaft))
+                and not shaft_entry_recently_blocked(state, shaft["entry"], dimension=dim)
+            )
+
+        camp = memo.get_camp(dimension=dim) if primary is None and not new_shaft else None
         if is_excluded_shallow_shaft(existing_shaft):
-            # navigate_to_shaft prefers the primary even when a camp entry is present.
-            existing_shaft, new_shaft = None, True
-        track_primary = (
-            not resume_route or existing_shaft is None
-            or resume_route[0] == block_cell(existing_shaft["entry"])
+            existing_shaft = None
+        seed_shaft = can_seed_shaft(after_shore=new_shaft)
+
+        def on_primary_route(cell: Cell) -> bool:
+            return existing_shaft is not None and (
+                cell in saved_route or cell == primary_entry or cell == block_cell(existing_shaft["lowest_pos"])
+            )
+
+        track_primary = seed_shaft or on_primary_route(start) or (
+            bool(resume_route) and existing_shaft is not None and resume_route[0] == primary_entry
         )
-        entry = existing_shaft["entry"] if existing_shaft is not None else (camp or {}).get("mine_entry")
-        if not resume_route and entry is not None and _iron_route_cooling(state, entry, dim):
+        entry = (camp or {}).get("mine_entry")
+        if not resume_route and entry is not None and (
+            _iron_route_cooling(state, entry, dim) or shaft_entry_cooling(state, entry, dimension=dim)
+        ):
             card_hit("C-339", "绕过仍在冷却的井口，另选探矿起点")
-            track_primary = existing_shaft is None
-            existing_shaft = camp = None
+            camp = None
         approach_entry = None
         if not anchored_lease and not resume_route and existing_shaft is not None:
             low_pos = existing_shaft["lowest_pos"]
@@ -2565,7 +2618,12 @@ class SmeltIron(Skill):
             if (low_chunk not in flooded_chunks and low_chunk not in exhausted_shafts
                     and entry_chunk not in flooded_chunks and entry_chunk not in exhausted_shafts):
                 anchor = low_pos if int(existing_shaft["lowest_y"]) >= SHALLOW_IRON_Y - 4 else entry_pos
-                if 3.0 < math.dist(start, anchor) <= 64.0:
+                if saved_route:
+                    needs_approach = (start_y > max(SHALLOW_IRON_Y, saved_route[-1][1])
+                                      and (start in saved_route or math.dist(start, entry_pos) <= 64.0))
+                else:
+                    needs_approach = 3.0 < math.dist(start, anchor) <= 64.0
+                if needs_approach:
                     approach_entry = entry_pos
         elif not anchored_lease and not resume_route and camp is not None and camp.get("mine_entry") is not None:
             me = tuple(camp["mine_entry"])
@@ -2576,25 +2634,36 @@ class SmeltIron(Skill):
                 approach_entry = me
 
         if approach_entry is not None:
-            epoch = ex._preempt_epoch
             try:
-                yield from navigate_to_shaft(ex, state, target_y=SHALLOW_IRON_Y, dimension=dim, max_dist=64.0)
+                approached_shaft = yield from navigate_to_shaft(
+                    ex, state, target_y=SHALLOW_IRON_Y, dimension=dim, max_dist=64.0,
+                )
             except NavRouteBlocked:
                 after = state.refresh_status(ex.client, max_age_s=0)
-                _check_ore_context(ex, state, epoch, trail_scope)
+                _check_ore_context(ex, state, prospect_epoch, trail_scope)
                 if after.get("ready") is False or after.get("alive") is False:
                     raise
                 _cool_iron_route(state, approach_entry, dim)
+                cool_shaft_entry(state, approach_entry, dimension=dim)
                 card_hit("C-339", "井口路线失败，冷却入口格簇并要求换区块")
                 raise _iron_route_blocked(start, approach_entry, "矿井入口不可达，需换区块") from None
-            st0 = _halt_residual_motion(ex, state)
-            if state.world_scope() != trail_scope:
-                raise Replan("探矿期间角色状态或维度变化，停止下挖")
+            st0 = _settle_prospect_landing(ex, state, _halt_residual_motion(ex, state))
+            _check_ore_context(ex, state, prospect_epoch, trail_scope)
             st0, new_shaft = yield from ensure_dry(st0)
             if new_shaft:
                 existing_shaft = None
             cur0 = st0.get("pos") or state.pos
             start = tuple(map(math.floor, cur0))
+            seed_shaft = new_shaft and can_seed_shaft(after_shore=True)
+            track_primary = seed_shaft or (
+                not new_shaft and approached_shaft is not None
+                and (start in shaft_waypoints(state, approached_shaft, target_y=SHALLOW_IRON_Y)
+                     or start == block_cell(approached_shaft["lowest_pos"]))
+            )
+            if approached_shaft is not None and not new_shaft:
+                existing_shaft = approached_shaft
+                primary_entry = block_cell(approached_shaft["entry"])
+                saved_route = saved_shaft_route(approached_shaft)
             if _batch_footing(st0) and start[1] < start_y:
                 _IRON_EARLY_STALLS.pop(state, None)
             start_y = start[1]
@@ -2602,8 +2671,6 @@ class SmeltIron(Skill):
             _check_blocked_chunk(start_chunk)
         if long_trip and start not in self._trip_walked:
             self._anchor_trip(ex, state, start)
-        if anchored_lease and existing_shaft is not None:
-            track_primary = start in (block_cell(existing_shaft["entry"]), block_cell(existing_shaft["lowest_pos"]))
 
         surface_origin = start
         attempted_starts: set[tuple[int, int]] = set()
@@ -2614,6 +2681,7 @@ class SmeltIron(Skill):
             chunk = (x // 16, z // 16)
             return (y >= SURFACE_RETRY_Y and (x, z) not in excluded_starts
                     and not _iron_route_cooling(state, cell, dim)
+                    and cell != avoid_entry
                     and math.hypot(x - surface_origin[0], z - surface_origin[2]) >= 3
                     and chunk not in flooded_chunks and chunk not in exhausted_shafts)
 
@@ -2641,9 +2709,12 @@ class SmeltIron(Skill):
         else:
             heading = self._initial_heading(start, excluded.points)
         waypoints: list[list[float]] = [[start[0] + 0.5, float(start_y), start[2] + 0.5]]
-        surface_entry = not resume_route and _batch_footing(st0) and (
-            has_open_mine_ceiling(ex, cur0) or (high_shaft and not is_underground_in_mine(ex, state))
-        )
+        def at_surface(pos: Sequence[float]) -> bool:
+            return has_open_mine_ceiling(ex, pos) or (high_shaft and not is_underground_in_mine(ex, state))
+
+        surface_checked = start if not resume_route and _batch_footing(st0) else None
+        surface_entry = surface_checked is not None and at_surface(cur0)
+        primary_has_route = bool(saved_route)
         lowest_y = start_y
         deepest_trail = None
 
@@ -2652,11 +2723,68 @@ class SmeltIron(Skill):
             if high_shaft and deepest_trail is None and waypoints[-1][1] == lowest_y:
                 deepest_trail = waypoints.copy()
 
-        def remember_trail(*, dry: bool = True) -> None:
-            record_mine_trail(
-                state, deepest_trail if deepest_trail is not None else waypoints,
-                scope=trail_scope, extend=high_shaft, dry_descent=dry, surface_entry=surface_entry,
-            )
+        def remember_trail(*, checkpoint: bool = False) -> None:
+            nonlocal existing_shaft, primary_entry, saved_route, track_primary, primary_has_route, seed_shaft
+            trail = waypoints if checkpoint or deepest_trail is None else deepest_trail
+            if remember_shaft_descent(
+                ex, state, trail, scope=trail_scope, epoch=prospect_epoch, surface_entry=surface_entry,
+                checkpoint=checkpoint, water_blocked=water_blocked, bypassed_entry=bypassed_entry,
+                extend=high_shaft,
+            ) is not None:
+                track_primary, seed_shaft = True, False
+                existing_shaft = memo.get_mine_shaft(dimension=dim)
+                primary_entry = block_cell(existing_shaft["entry"])
+                saved_route = saved_shaft_route(existing_shaft)
+                primary_has_route = bool(saved_route)
+
+        def align_trail(status: dict, origin: Cell) -> None:
+            nonlocal waypoints, surface_entry, surface_checked, track_primary, seed_shaft
+            nonlocal start, start_y, start_chunk, max_steps, high_shaft, lowest_y, deepest_trail
+            if not _batch_footing(status):
+                return
+            tail = block_cell(waypoints[-1])
+            if (len(waypoints) == 1 and completed_steps == shaft_start_step
+                    and not resume_route and surface_checked != origin):
+                ox, oy, oz = origin
+                if tail != origin:
+                    chunk = (ox // 16, oz // 16)
+                    _check_blocked_chunk(chunk)
+                    start, start_y, start_chunk = origin, oy, chunk
+                    lowest_y, deepest_trail = oy, None
+                    high_shaft |= dim == "overworld" and oy >= _HIGH_SHAFT_Y
+                    if long_trip:
+                        self._trip_high_shaft = high_shaft
+                    max_steps = shaft_start_step + _prospect_step_limit(oy, long_trip, high_shaft=high_shaft)
+                    track_primary = seed_shaft or on_primary_route(origin)
+                waypoints[0] = [ox + 0.5, float(oy), oz + 0.5]
+                surface_checked = origin
+                surface_entry = at_surface(status["pos"])
+                if surface_entry:
+                    card_hit("C-463", "确认首阶前已落在露天井口，补记地表前缀")
+                return
+            if tail == origin:
+                return
+            for i in range(len(waypoints) - 2, -1, -1):
+                if block_cell(waypoints[i]) == origin:
+                    preserve_bottom()
+                    remember_trail()
+                    del waypoints[i + 1:]
+                    card_hit("C-463", "顺采回到已走阶梯，截断旧尾并从实落格续接")
+                    return
+            ox, oy, oz = origin
+            point = [ox + 0.5, float(oy), oz + 0.5]
+            if _stair_edge(tail, origin) and _dry_reentry_cells(ex, tail, (origin,)):
+                preserve_bottom()
+                waypoints.append(point)
+                return
+            remember_trail()
+            waypoints = [point]
+            lowest_y, deepest_trail = oy, None
+            surface_checked = origin
+            surface_entry = at_surface(status["pos"])
+            seed_shaft = can_seed_shaft()
+            track_primary = seed_shaft or on_primary_route(origin)
+            card_hit("C-463", "偏离已走阶梯且不能续接，封存旧段并另记实落起点")
 
         cave_edges = _cave_edges_for(state, trail_scope)
         pickup_attempted = False
@@ -2680,7 +2808,6 @@ class SmeltIron(Skill):
                 return self._ore_candidates(ex, state, excluded=excluded, status=status) or None
             return None
 
-        reach_mod = _reach_mod()
         if long_trip and high_shaft and resume_route:
             if (yield from self._trip_sweep(ex, state, excluded.points, max_mine=6, iron_only=True)):
                 return []
@@ -2693,13 +2820,8 @@ class SmeltIron(Skill):
                 status = _halt_residual_motion(ex, state)
                 if state.world_scope() != trail_scope:
                     raise Replan("探矿期间角色状态或维度变化，停止下挖")
-                if (reach_mod is not None and hasattr(reach_mod, "settle_dry_landing")
-                        and status.get("on_ground") is False
-                        and not (status.get("in_water") or status.get("submerged"))
-                        and not status.get("in_lava")):
-                    status = reach_mod.settle_dry_landing(ex, state)
-                if state.world_scope() != trail_scope:
-                    raise Replan("探矿期间角色状态或维度变化，停止下挖")
+                status = _settle_prospect_landing(ex, state, status)
+                _check_ore_context(ex, state, prospect_epoch, trail_scope)
                 status, landed = yield from ensure_dry(status)
                 if state.world_scope() != trail_scope or status.get("alive") is False:
                     raise Replan("探矿期间角色状态或维度变化，停止下挖")
@@ -2720,13 +2842,17 @@ class SmeltIron(Skill):
                     high_shaft = dim == "overworld" and y >= _HIGH_SHAFT_Y
                     if high_shaft:
                         max_steps = completed_steps + _prospect_step_limit(y, long_trip, high_shaft=True)
+                    surface_checked = origin if _batch_footing(status) else None
                     surface_entry = _batch_footing(status) and has_open_mine_ceiling(ex, status["pos"])
                     resume_target = None
                     visited.clear()
                     heading = self._initial_heading(start, excluded.points)
                     backtracks = stance_retries = water_plug_failures = 0
                     shaft_start_step = completed_steps
-                    existing_shaft, new_shaft, track_primary = None, True, True
+                    existing_shaft = None
+                    seed_shaft = track_primary = can_seed_shaft(after_shore=True)
+                else:
+                    align_trail(status, origin)
                 if long_trip:
                     yield from self._trip_checkpoint(ex, state, excluded.points)
                     if self._trip_total(state) >= self.args["count"]:
@@ -2797,8 +2923,7 @@ class SmeltIron(Skill):
                                 cur_rec = st_rec.get("pos") or state.pos
                                 nx, ny, nz = map(math.floor, cur_rec)
                                 if (nx, ny, nz) != (x, y, z):
-                                    preserve_bottom()
-                                    waypoints.append([nx + 0.5, float(ny), nz + 0.5])
+                                    align_trail(st_rec, (nx, ny, nz))
                                     visited.add((nx, nz))
                                 continue
                             water_plug_failures += 1
@@ -2832,16 +2957,14 @@ class SmeltIron(Skill):
                             self._anchor_trip(ex, state, start)
                             self._trip_high_shaft = high_shaft
                         waypoints = [[start[0] + 0.5, float(start_y), start[2] + 0.5]]
+                        surface_checked = start
                         surface_entry = has_open_mine_ceiling(ex, waypoints[0])
                         resume_target = None
                         visited.clear()
                         completed_steps = shaft_start_step = backtracks = water_plug_failures = stance_retries = 0
                         heading = self._initial_heading(start, excluded.points)
                         existing_shaft = None
-                        primary = memo.get_mine_shaft(dimension=dim)
-                        new_shaft = is_excluded_shallow_shaft(primary)
-                        # Do not attach a disconnected staircase to another primary shaft.
-                        track_primary = primary is None or new_shaft
+                        seed_shaft = track_primary = can_seed_shaft()
                         yield rec("iron_prospect_restart", pos=list(start), previous_start=list(previous_start),
                                   completed_steps=shaft_steps)
                         continue
@@ -2855,6 +2978,7 @@ class SmeltIron(Skill):
                         if sealed and origin != block_cell(waypoints[-1]):
                             break
                         prev = waypoints[-2]
+                        remember_trail()
                         status = yield from move_local(ex, state, prev, require_move=True)
                         if tuple(map(math.floor, status.get("pos") or state.pos)) != tuple(map(math.floor, prev)):
                             raise Replan("未确认退到上一阶，保留原阶梯轨迹供退出")
@@ -2903,7 +3027,9 @@ class SmeltIron(Skill):
                             return []
                         continue
                     if err.stage == "stance" and stance_retries < 4:
-                        if err.raised_stance is not None and block_cell(waypoints[-1]) == (x, y, z):
+                        if (err.raised_stance is not None and block_cell(waypoints[-1]) == origin
+                                and (len(waypoints) == 1
+                                     or _stair_edge(block_cell(waypoints[-2]), err.raised_stance))):
                             _, raised_y, _ = err.raised_stance
                             preserve_bottom()
                             waypoints[-1] = [x + 0.5, float(raised_y), z + 0.5]
@@ -2951,18 +3077,19 @@ class SmeltIron(Skill):
                 _IRON_EARLY_STALLS.pop(state, None)
                 if cooled_hops:
                     ex.log(f"[iron_prospect_hop_cooling] origin={origin} confirmed_landing={tuple(pos)}")
-                if track_primary:
-                    if new_shaft or memo.get_mine_shaft(dimension=dim) is None:
-                        memo.set_mine_shaft(
-                            start, dimension=dim, lowest_y=int(pos[1]), lowest_pos=pos, heading=heading,
-                        )
-                        new_shaft = False
-                    elif not high_shaft or pos[1] < lowest_y:
-                        memo.update_mine_shaft(
-                            dimension=dim, lowest_y=int(pos[1]), lowest_pos=pos, heading=heading,
-                        )
+                if track_primary and not primary_has_route:
+                    _check_ore_context(ex, state, prospect_epoch, trail_scope)
+                    if seed_shaft:
+                        memo.set_mine_shaft(block_cell(waypoints[0]), dimension=dim, lowest_pos=dest, heading=heading)
+                        seed_shaft = False
+                    elif not high_shaft or dest[1] < lowest_y:
+                        memo.update_mine_shaft(dimension=dim, lowest_pos=dest, heading=heading)
                 if pos[1] < lowest_y:
                     lowest_y, deepest_trail = pos[1], None
+                if dest[1] <= DEEP_SHAFT_MAX_Y and (
+                    len(waypoints) == 2 or dest[1] in (DEEP_SHAFT_MAX_Y, waypoints[0][1] - DEEP_SHAFT_MIN_DROP)
+                ):
+                    remember_trail(checkpoint=True)
                 if coal_cut and not pickup_attempted:
                     landing = block_cell(dest)
                     pickup_cell = yield from _pickup_stair_drop(
@@ -2972,9 +3099,7 @@ class SmeltIron(Skill):
                         pickup_attempted = True
                         if pickup_cell != landing:
                             preserve_bottom()
-                            px, py, pz = pickup_cell
-                            waypoints.append([px + 0.5, float(py), pz + 0.5])
-                            visited.add((px, pz))
+                            visited.add((pickup_cell[0], pickup_cell[2]))
                             if long_trip:
                                 self._trip_landing(landing, pickup_cell)
                 if long_trip and iron_cut:
@@ -2984,9 +3109,7 @@ class SmeltIron(Skill):
                     )
                     if pickup_cell is not None and pickup_cell != landing:
                         preserve_bottom()
-                        px, py, pz = pickup_cell
-                        waypoints.append([px + 0.5, float(py), pz + 0.5])
-                        visited.add((px, pz))
+                        visited.add((pickup_cell[0], pickup_cell[2]))
                         self._trip_landing(landing, pickup_cell)
                 if long_trip and (high_shaft or completed_steps % 2 == 0):
                     if high_shaft and iron_cut:
@@ -3015,7 +3138,7 @@ class SmeltIron(Skill):
                     yield from self._bonus_copper(ex, state, excluded=excluded.points)
         finally:
             if completed_steps > shaft_start_step:
-                remember_trail(dry=not water_blocked)
+                remember_trail()
 
         cur_end = tuple(map(math.floor, (state.refresh_status(ex.client, max_age_s=0).get("pos") or state.pos)))
         branch_empty = False
@@ -3062,6 +3185,7 @@ class SmeltIron(Skill):
                     dimension=dim,
                     excluded=excluded.points | self._trip_protected() if long_trip else excluded.points,
                     skip_target=skip_target if excluded.caves else None,
+                    track_primary_shaft=track_primary and cur_end == block_cell(waypoints[-1]),
                     excluded_bonus_ores=COPPER_ORE_FAMILY,
                     **options,
                 )

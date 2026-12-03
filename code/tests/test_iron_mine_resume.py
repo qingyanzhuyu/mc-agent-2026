@@ -73,6 +73,21 @@ def through_first_cut(ex, state):
 
 
 class IronMineResumeTests(unittest.TestCase):
+    def test_extending_underground_uses_retained_surface_prefix_only_with_dry_bridge(self):
+        for wet in (False, True):
+            with self.subTest(wet=wet):
+                world = ResumeWorld()
+                world.blocks[block_cell(TRAIL[13])] = "water" if wet else "air"
+                ex, state = world.session()
+                scope = state.world_scope()
+                record_mine_trail(state, TRAIL[:13], scope=scope, dry_descent=True, surface_entry=True)
+                for z in range(1, 8):
+                    record_mine_trail(state, [(0, 50, z), (1, 48, z)], scope=scope)
+                joined = record_mine_trail(
+                    state, TRAIL[13:16], scope=scope, dry_descent=True, bridge_executor=ex,
+                )
+                self.assertEqual(joined, None if wet else TRAIL[:16])
+
     def test_after_surface_return_reenters_and_cuts_at_tail_toward_known_ore(self):
         world = ResumeWorld()
         ex, state = world.return_and_restock()

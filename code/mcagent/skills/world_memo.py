@@ -370,16 +370,29 @@ def _parse_heading(value: Any) -> Optional[list[int]]:
     return [dx, dz] if (dx, dz) in _CARDINAL_HEADINGS else None
 
 
+def _parse_shaft_route(value: Sequence[Any], entry: Cell) -> tuple[Cell, ...] | None:
+    cells: list[Cell] = []
+    for item in value:
+        cell = _parse_cell(item)
+        if cell is None:
+            return None
+        cells.append(cell)
+    return tuple(cells) if len(cells) > 1 and cells[0] == entry else None
+
+
 def _copy_shaft(shaft: Mapping[str, Any]) -> dict[str, Any]:
     raw_bi = shaft.get("branch_index")
     branch_index = {str(k): int(v) for k, v in raw_bi.items()} if isinstance(raw_bi, Mapping) else {}
-    return {
+    out = {
         "entry": [int(v) for v in shaft["entry"]],
         "lowest_y": int(shaft["lowest_y"]),
         "lowest_pos": [int(v) for v in shaft["lowest_pos"]],
         "heading": [int(v) for v in shaft["heading"]],
         "branch_index": branch_index,
     }
+    if route := shaft.get("route"):
+        out["route"] = [list(cell) for cell in route]
+    return out
 
 
 def _is_recovery_kit_item(name: str) -> bool:
@@ -718,9 +731,14 @@ class WorldResourceMemo:
     def mark_depleted(self, pos: Any, *, dimension: str = "overworld", category: Optional[str] = None) -> ResourceEntry:
         return self._update_status(pos, "depleted", dimension=dimension, category=category, count_attempt=False)
 
-    def is_blocked(self, pos: Any, *, dimension: str = "overworld", category: Optional[str] = None, unreachable_cooldown_s: Optional[float] = None, error_code: Optional[str] = None) -> bool:
-        """判断目标格是否受限，可限定为指定失败原因。"""
+    def is_blocked(
+        self, pos: Any, *, dimension: str = "overworld", category: Optional[str] = None,
+        unreachable_cooldown_s: Optional[float] = None, error_code: Optional[str] = None,
+        repeated_unreachable_cooldown_s: Optional[float] = None,
+    ) -> bool:
+        """Check a cell, optionally using a longer cooldown after multiple attempts."""
         dim, cell, cd = _norm_dim(dimension), block_cell(pos), self._cooldown(unreachable_cooldown_s)
+        repeat_cd = cd if repeated_unreachable_cooldown_s is None else self._cooldown(repeated_unreachable_cooldown_s)
         with self._lock:
             now = float(self._clock())
             if category is None:
@@ -732,8 +750,11 @@ class WorldResourceMemo:
                 return True
             entries = ([e for k, e in self._entries.items() if k[0] == dim and k[2] == cell] if category is None
                        else [e for k in ((dim, category, cell), (dim, _FALLBACK_CAT, cell)) if (e := self._entries.get(k)) is not None])
-            return any((error_code is None or e.error_code == error_code) and self._is_entry_blocked(e, now, cd)
-                       for e in entries)
+            return any(
+                (error_code is None or e.error_code == error_code)
+                and self._is_entry_blocked(e, now, repeat_cd if e.attempts >= 2 else cd)
+                for e in entries
+            )
 
     def query(self, category: str, *, dimension: str = "overworld", origin: Any = None, include_unreachable: bool = False, unreachable_cooldown_s: Optional[float] = None) -> list[ResourceEntry]:
         """Return candidates, excluding protected, depleted, and segment-blacklisted resources."""
@@ -1646,6 +1667,7 @@ class WorldResourceMemo:
         lowest_pos: Any = None,
         heading: Sequence[int] = (1, 0),
         branch_index: Optional[Mapping[str, int]] = None,
+        route: Sequence[Sequence[int]] = (),
     ) -> dict[str, Any]:
         """创建或覆盖指定维度的主矿井档案并返回防御性副本。"""
         dim = _norm_dim(dimension)
@@ -1677,6 +1699,11 @@ class WorldResourceMemo:
             "heading": head,
             "branch_index": norm_branches,
         }
+        if route:
+            cells = _parse_shaft_route(route, entry_cell)
+            if cells is None or cells[-1] != low_cell:
+                raise ValueError("矿井路线必须连接井口与实走最低点")
+            shaft["route"] = cells
         with self._lock:
             self._mine_shafts[dim] = shaft
             return _copy_shaft(shaft)
@@ -1690,6 +1717,7 @@ class WorldResourceMemo:
         heading: Optional[Sequence[int]] = None,
         branch_level: Optional[int] = None,
         branch_idx: Optional[int] = None,
+        route: Sequence[Sequence[int]] = (),
     ) -> Optional[dict[str, Any]]:
         """增量更新主矿井的最低点、朝向或支道进度，不存在时返回 `None`。"""
         dim = _norm_dim(dimension)
@@ -1711,6 +1739,13 @@ class WorldResourceMemo:
             existing = self._mine_shafts.get(dim)
             if existing is None:
                 return None
+            if route:
+                cells = _parse_shaft_route(route, tuple(existing["entry"]))
+                if cells is None or cells[-1] != lp:
+                    raise ValueError("矿井路线必须连接井口与实走最低点")
+                saved = existing.get("route")
+                if not saved or cells[-1][1] < saved[-1][1]:
+                    existing["route"] = cells
             if new_low_y is not None and new_low_y < int(existing["lowest_y"]):
                 existing["lowest_y"] = new_low_y
                 if lp is not None:
@@ -2428,6 +2463,12 @@ class WorldResourceMemo:
                         "heading": head,
                         "branch_index": branch_index_out,
                     }
+                    if "route" in shaft_raw:
+                        raw_route = shaft_raw["route"]
+                        if not isinstance(raw_route, list) or (route := _parse_shaft_route(raw_route, entry_cell)) is None:
+                            return False
+                        # Legacy lowest_pos may be deeper than the verified staircase.
+                        new_mine_shafts[dim]["route"] = route
 
             new_station_meta: dict[tuple[str, str, Cell], dict[str, Any]] = {}
             if "station_meta" in data:

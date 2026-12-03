@@ -1,6 +1,8 @@
 import unittest
 from copy import deepcopy
 from math import floor
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 from mcagent.client import ApiError
@@ -9,6 +11,9 @@ from mcagent.skills import make
 from mcagent.skills.diamond import CraftDiamondGear, MineDiamond
 from mcagent.skills.diamond_site import _standing
 from mcagent.skills.mine_return import record_mine_trail, recorded_mine_waypoints
+from mcagent.skills.mine_shaft import (
+    cool_shaft_entry, saved_shaft_route, shaft_entry_cooling, shaft_entry_recently_blocked,
+)
 from mcagent.skills.mining import MiningToolUnavailable
 from mcagent.skills.nav import NavRouteBlocked
 from mcagent.skills.scripted_world import ScriptedWorld
@@ -454,7 +459,7 @@ class DiamondTests(unittest.TestCase):
             steps = drive(MineDiamond(count=1), ex, state)
             self.assertEqual([tuple(row["pos"]) for row in steps if row["op"] == "dig"], [*cuts, deep_ore])
             self.assertEqual(state.count("diamond"), 1)
-            self.assertTrue(memo.is_blocked(entry, category="mine_shaft", error_code="route_blocked"))
+            self.assertTrue(shaft_entry_cooling(state, entry, dimension="overworld"))
             self.assertEqual(memo.get_mine_shaft(), shaft)
 
             world.st["pos"] = list(START)
@@ -480,6 +485,191 @@ class DiamondTests(unittest.TestCase):
                     with self.assertRaisesRegex(Replan, "安全站位"):
                         drive(MineDiamond(count=1), ex, state)
                 self.assertEqual(ex.acts, [])
+
+    def test_retry_after_one_failure_then_cool_down_longer_after_second(self):
+        entry = (5, -53, 0)
+        ores = (ORE, (0, -52, 2), (0, -52, -2))
+        world = DiamondWorld(items={IRON: 1}, held=IRON, picks={IRON: 20},
+                             blocks=dict.fromkeys(ores, "diamond_ore"))
+        world.queue("dig", *(_dig("diamond") for _ in ores))
+        ex, state = world.session()
+        memo = memo_for(state)
+        shaft = memo.set_mine_shaft(entry, lowest_pos=(7, -56, 0))
+        with (
+            patch.object(memo, "_clock", return_value=100.0) as clock,
+            patch("mcagent.skills.diamond.navigate_to_shaft",
+                  side_effect=NavRouteBlocked("井口路线受阻")) as navigate,
+        ):
+            world.exposed = [ores[0]]
+            drive(MineDiamond(count=1), ex, state)
+            self.assertTrue(shaft_entry_cooling(state, entry, dimension="overworld"))
+            clock.return_value = 399.0  # 299 seconds after the first failure.
+            self.assertTrue(shaft_entry_cooling(state, entry, dimension="overworld"))
+            clock.return_value = 401.0
+            self.assertFalse(shaft_entry_cooling(state, entry, dimension="overworld"))
+            self.assertTrue(shaft_entry_recently_blocked(state, entry, dimension="overworld"))
+            world.exposed = [ores[1]]
+            drive(MineDiamond(count=2), ex, state)
+            clock.return_value = 702.0
+            self.assertTrue(shaft_entry_cooling(state, entry, dimension="overworld"))
+            world.exposed = [ores[2]]
+            drive(MineDiamond(count=3), ex, state)
+            self.assertEqual(navigate.call_count, 2)
+            clock.return_value = 2200.0  # 1799 seconds after the second failure.
+            self.assertTrue(shaft_entry_cooling(state, entry, dimension="overworld"))
+            clock.return_value = 2202.0
+            self.assertFalse(shaft_entry_cooling(state, entry, dimension="overworld"))
+        self.assertEqual(memo.get_mine_shaft(), shaft)
+        self.assertEqual(state.count("diamond"), 3)
+        world.assert_exhausted()
+
+    def _drive_staircase_past_blocked_primary(
+        self, *, inherited, target_y, airborne_reads=0, stale_grounded=False,
+        prefix_gap=0, after_cooldown=False,
+    ):
+        # Turn near the entrance so the route cannot be projected backward from its tail.
+        route = [(0, 64, 0), (0, 63, 1)] + [(x, 62 - x, 2) for x in range(63 - target_y)]
+        waypoints = [(x + 0.5, float(y), z + 0.5) for x, y, z in route]
+        start_idx = 28 if inherited else 0  # SmeltIron stopped at Y=36.
+        blocks = {(x, y - 1, z): "stone" for x, y, z in route}
+        for x, y, z in route[start_idx + 1:]:
+            blocks.update({(x, y + dy, z): "stone" for dy in (0, 1, 2)})
+        if inherited:
+            x, y, z = route[start_idx]
+            blocks[(x, y + 8, z)] = "stone"
+        sx, sy, sz = route[start_idx]
+        if stale_grounded:
+            blocks[(sx, sy - 1, sz - 1)] = "stone"
+            blocks[(sx, sy + 8, sz - 1)] = "stone"
+        x, y, z = route[-1]
+        ore = (x, y, z + 2)
+        blocks[ore] = "deepslate_diamond_ore"
+        world = ProspectWorld(start=waypoints[start_idx], blocks=blocks, exposures={route[-1]: (ore,)})
+        ex, state = world.session()
+        memo = memo_for(state)
+        old_entry = (-10, 64, -8)
+        old_shaft = memo.set_mine_shaft(old_entry, lowest_y=16, lowest_pos=(-10, 16, 40), heading=(0, 1))
+        read_status = world.status
+
+        def sample_status(**kwargs):
+            nonlocal airborne_reads, stale_grounded
+            status = read_status(**kwargs)
+            if world.calls:  # The first loot scan is complete.
+                if stale_grounded:
+                    self.assertFalse(ex.acts)
+                    stale_grounded = False
+                    status["pos"] = [sx + 0.5, float(sy), sz - 0.5]
+                elif airborne_reads:
+                    self.assertFalse(ex.acts)
+                    airborne_reads -= 1
+                    status.update(on_ground=False, pos=[sx + 0.5, sy + 0.25, sz - 0.5])
+            return status
+
+        with (
+            patch.object(memo, "_clock", return_value=100.0) as clock,
+            patch.object(world, "status", side_effect=sample_status),
+            patch("mcagent.skills.diamond_site.time.sleep"),
+        ):
+            cool_shaft_entry(state, old_entry, dimension="overworld")
+            if inherited:
+                record_mine_trail(state, waypoints[:start_idx + 1 - prefix_gap], scope=state.world_scope(),
+                                  dry_descent=True, surface_entry=True)
+            if after_cooldown:
+                clock.return_value = 1899.0  # 1799 seconds after the only failure.
+                self.assertFalse(shaft_entry_cooling(state, old_entry, dimension="overworld"))
+                self.assertTrue(shaft_entry_recently_blocked(state, old_entry, dimension="overworld"))
+            steps = drive(MineDiamond(count=1), ex, state)
+            if after_cooldown:
+                clock.return_value = 1901.0
+                self.assertFalse(shaft_entry_recently_blocked(state, old_entry, dimension="overworld"))
+        self.assertEqual(airborne_reads, 0)
+        self.assertEqual([tuple(map(floor, row["pos"])) for row in steps if row["op"] == "move_to"],
+                         route[start_idx + 1:])
+        self.assertEqual(state.count("diamond"), 1)
+        return world, memo, old_shaft, route
+
+    def test_blocked_primary_is_replaced_by_surface_connected_diamond_descent(self):
+        for inherited, gap, elapsed in ((False, 0, False), (True, 0, False), (True, 1, False), (True, 0, True)):
+            with self.subTest(inherited=inherited, prefix_gap=gap, after_cooldown=elapsed):
+                _, memo, _, route = self._drive_staircase_past_blocked_primary(
+                    inherited=inherited, target_y=32, prefix_gap=gap, after_cooldown=elapsed,
+                )
+                shaft = memo.get_mine_shaft()
+                self.assertEqual(saved_shaft_route(shaft), route)
+                self.assertEqual(tuple(shaft["entry"]), route[0])
+                self.assertEqual(shaft["lowest_y"], 32)
+                self.assertEqual(tuple(shaft["lowest_pos"]), route[-1])
+
+    def test_diamond_descent_anchors_route_at_confirmed_landing(self):
+        for stale_grounded in (False, True):
+            with self.subTest(stale_grounded=stale_grounded):
+                _, memo, _, route = self._drive_staircase_past_blocked_primary(
+                    inherited=False, target_y=32, airborne_reads=5, stale_grounded=stale_grounded,
+                )
+                self.assertEqual(saved_shaft_route(memo.get_mine_shaft()), route)
+
+    def test_diamond_descent_does_not_act_if_landing_never_settles(self):
+        world = DiamondWorld(items={IRON: 1}, held=IRON, picks={IRON: 20},
+                             blocks={ORE: "diamond_ore"}, exposed=(ORE,))
+        ex, state = world.session()
+        read_status = world.status
+
+        def sample_status(**kwargs):
+            status = read_status(**kwargs)
+            if world.calls:
+                status["on_ground"] = False
+            return status
+
+        with patch.object(world, "status", side_effect=sample_status), patch("mcagent.skills.diamond_site.time.sleep"):
+            with self.assertRaisesRegex(Replan, "安全站位"):
+                drive(MineDiamond(count=1), ex, state)
+        self.assertEqual(ex.acts, [])
+        self.assertIsNone(memo_for(state).get_mine_shaft())
+
+    def test_deeper_blocked_primary_is_unchanged_before_diamond_descent_qualifies(self):
+        for elapsed in (False, True):
+            with self.subTest(after_cooldown=elapsed):
+                _, memo, old_shaft, _ = self._drive_staircase_past_blocked_primary(
+                    inherited=True, target_y=33, after_cooldown=elapsed,
+                )
+                self.assertEqual(memo.get_mine_shaft(), old_shaft)
+
+    def test_unrelated_underground_descent_does_not_extend_primary(self):
+        ore = (2, -54, 0)
+        world = ProspectWorld(
+            start=START,
+            blocks={**dict.fromkeys(CUTS, "deepslate"), (1, -55, 0): "deepslate",
+                    (0, -45, 0): "stone", ore: "deepslate_diamond_ore"},
+            exposures={STAIR: (ore,)},
+        )
+        ex, state = world.session()
+        memo = memo_for(state)
+        primary = memo.set_mine_shaft((30, 64, 0), lowest_pos=(30, -52, 30))
+        drive(MineDiamond(count=1), ex, state)
+        self.assertEqual(state.count("diamond"), 1)
+        self.assertEqual(memo.get_mine_shaft(), primary)
+
+    def test_diamond_uses_promoted_route_after_checkpoint_reload(self):
+        world, memo, _, route = self._drive_staircase_past_blocked_primary(inherited=False, target_y=32)
+        x, y, z = route[0]
+        world.st["pos"] = [x + 0.5, float(y), z + 0.5]
+        x, y, z = route[-1]
+        ore = (x, y, z - 2)
+        world.blocks[ore] = "deepslate_diamond_ore"
+        world.exposures[route[-1]] = (ore,)
+        ex, restarted = world.session()
+        restored = memo_for(restarted)
+        with TemporaryDirectory() as tmp:
+            checkpoint = Path(tmp) / "memo.json"
+            memo.save_checkpoint(checkpoint)
+            self.assertTrue(restored.load_checkpoint(checkpoint))
+        self.assertEqual(saved_shaft_route(restored.get_mine_shaft()), route)
+        steps = drive(MineDiamond(count=2), ex, restarted)
+        moves = [tuple(map(floor, row["pos"])) for row in steps if row["op"] == "move_to"]
+        self.assertEqual(moves[0], route[2])
+        self.assertEqual(moves[-1], route[-1])
+        self.assertEqual([tuple(row["pos"]) for row in steps if row["op"] == "dig"], [ore])
+        self.assertEqual(restarted.count("diamond"), 2)
 
     def test_mine_descends_from_leaf_litter_without_clearing_it(self):
         feet, landing, ore = (0, 64, 0), (1, 63, 0), (2, 63, 0)
