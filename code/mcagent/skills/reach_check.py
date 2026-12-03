@@ -11,13 +11,14 @@ from ..client import ApiError
 from ..runtime import Replan
 from . import nav, nav_control
 from .base import failure, rec
+from .batch_dig import FAST_DIG_REACH
 from .camp_plan import is_protected_cell
 from .escape import escape_water_to_shore
 from .furnace_lease import has_active_furnace_lease
 from .items import AIR, NAV_FAIL_CODES, PICKAXE_ORDER, bare, best_pickaxe, is_clear_space, pick_placeable, total_placeable
 from .mining import CARDINALS, MineStepUnsafe, MiningToolUnavailable, mine_step, safe_mine_column
 from .observations import fire_landing_blocked, observe_block
-from .sightline import block_cell, can_reach_block, eye_to_block_dist
+from .sightline import block_cell, can_reach_block, eye_to_block_dist, sight_envelope
 from .terrain_scan import OCCLUDED, section_block, section_names, terrain_block, terrain_blocks
 from .voxel_cache import voxel_cache_for
 from .world_memo import memo_for
@@ -31,6 +32,9 @@ _STOP = ("hurt", "death")
 _STEP_RANGE = 3.05
 _CLIMB_APPROACH_RANGE = 6.5
 _CLIMB_RANGE = 7.5
+_MANGROVE_ROOTS = frozenset({"mangrove_roots", "muddy_mangrove_roots"})
+_WOOD_STANCE_SUPPORT = nav._HOP_SUPPORT | _MANGROVE_ROOTS
+_WOOD_STANCE_OFFSETS = tuple((dx, dz) for dx in range(-2, 3) for dz in range(-2, 3) if dx or dz)
 
 
 def reach_hint(state, target, *, target_block=None, known_stairs=None) -> Literal["ok", "too_high", "too_low", "wet"]:
@@ -72,14 +76,67 @@ def _read_receipts(state, ex, cells):
 
 
 def log_base_stance(ex, state, log, *, protected):
-    """Find dry footing beside the lowest reachable part of an observed trunk column."""
-    x, y, z = block_cell(log)
+    """Find safe footing with a cuttable view of the observed trunk or its lower base."""
+    x, y, z = target = block_cell(log)
     dim = str(state.st.get("dimension") or "overworld")
     cur = state.pos
-    candidates = [(x + dx, y + dy, z + dz) for dy in (0, -1, -2, 1, -3)
-                  for dx, dz in CARDINALS if not protected((x + dx, y + dy, z + dz))]
-    candidates.sort(key=lambda c: (abs(y - c[1]) > 2, abs(c[1] - cur[1]) > 2, math.dist(cur, _center(c))))
-    return nav._stand_waypoint(ex, state, dim, candidates, reason="批量核验木材目标旁的站位和承重")
+    reason = "批量核验木材目标旁的站位和承重"
+    cache = voxel_cache_for(state)
+    column = [(x, y - drop, z) for drop in range(7)]
+    blocks = terrain_blocks(ex.client, column, dimension=dim, cache=cache, reason="批量核验目标下方的树干列")
+    name = bare(blocks[target].get("name"))
+    if not name:
+        return None
+    if not nav.is_resource_wood(name):
+        # move_or_fallback also uses this for generic solid targets.
+        candidates = [(x + dx, y + dy, z + dz) for dy in (0, -1, -2, 1, -3)
+                      for dx, dz in CARDINALS if not protected((x + dx, y + dy, z + dz))]
+        candidates.sort(key=lambda c: (abs(y - c[1]) > 2, abs(c[1] - cur[1]) > 2, math.dist(cur, _center(c))))
+        return nav._stand_waypoint(ex, state, dim, candidates, reason=reason)
+
+    base = target
+    for cell in column[1:]:
+        if not bare(blocks[cell].get("name")).endswith("_log") or protected(cell):
+            break
+        base = cell
+    base_y = base[1]
+    targets = (target, base) if base != target else (target,)
+    # Below the first two layers, keep probing two more for mud or dry root tops
+    # under a mangrove arch. The cut target remains the log, never a root.
+    reachable = {}
+    for dy in (0, -1, -2, -3, -4, 1):
+        for dx, dz in _WOOD_STANCE_OFFSETS:
+            cell = (x + dx, base_y + dy, z + dz)
+            stance = _center(cell)
+            cuts = tuple(cut for cut in targets if eye_to_block_dist(stance, cut) <= FAST_DIG_REACH)
+            if cuts and not protected(cell):
+                reachable[cell] = cuts
+    candidates = sorted(reachable, key=lambda c: (
+        max(abs(x - c[0]), abs(z - c[2])) == 2, abs(base_y - c[1]) > 2, math.dist(cur, _center(c)),
+    ))
+    names = nav._stance_sections(ex, dim, candidates, reason=reason)
+    while candidates:
+        stance = nav._stand_waypoint(ex, state, dim, candidates, support=_WOOD_STANCE_SUPPORT,
+                                     names=names, reason=reason)
+        if stance is None:
+            return None
+        cell = block_cell(stance)
+        for cut in reachable[cell]:
+            missing = [p for p in sight_envelope(stance, cut) if p not in blocks]
+            blocks.update(terrain_blocks(ex.client, missing, dimension=dim, cache=cache,
+                                         reason="批量核验站位到原木的视线"))
+            if can_reach_block(ex, stance, cut, reach=FAST_DIG_REACH, passable=_OPEN, cache=blocks):
+                if cut != target or not -3 <= cell[1] - y <= 1:
+                    card_hit("C-533", "下探原木基部或更低站位后确认可砍")
+                if abs(x - cell[0]) + abs(z - cell[2]) > 1:
+                    card_hit("C-533", "扩展至斜向或第二圈后确认可砍站位")
+                floor = terrain_block(ex.client, (cell[0], cell[1] - 1, cell[2]), dimension=dim, cache=cache,
+                                      names=names, reason=reason, opaque=False)
+                if bare(floor.get("name")) in _MANGROVE_ROOTS:
+                    card_hit("C-533", "确认干燥红树林根顶可站且能砍到原木")
+                return stance
+        candidates = candidates[candidates.index(cell) + 1:]
+    return None
 
 
 def known_stair_route(state, target):

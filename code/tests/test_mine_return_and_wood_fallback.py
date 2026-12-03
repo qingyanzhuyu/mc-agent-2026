@@ -10,7 +10,10 @@ from mcagent.loop.starter_skills import CraftGear, GatherWood
 from mcagent.runtime import EnvBlocked, Replan
 from mcagent.skills import nav
 from mcagent.skills.base import _COOLDOWN, rec
+from mcagent.skills.batch_dig import FAST_DIG_REACH
 from mcagent.skills.mine_return import _climb_out_stairs, is_underground_in_mine
+from mcagent.skills.reach_check import log_base_stance
+from mcagent.skills.sightline import can_reach_block, eye_to_block_dist
 from mcagent.skills.surface_return import observe_surface_return, remember_underground
 from mcagent.skills.t2_overworld import HarvestHoneyAndWax
 from mcagent.skills.testing import GridWorld, drive
@@ -351,6 +354,83 @@ class WoodStockFallbackTests(unittest.TestCase):
         self.assertEqual(choose(), "scout_island")
         remember_underground(self.state)
         self.assertEqual(choose(), "return_to_surface")
+
+
+class WoodBaseStanceTests(unittest.TestCase):
+    def test_mangrove_has_a_dry_stance_two_blocks_from_the_trunk(self):
+        log = (0, 68, 0)
+        for floor in ("mud", "mangrove_roots", "muddy_mangrove_roots"):
+            with self.subTest(floor=floor):
+                world = _BatchWorld(pos=(2.5, 64, 0.5), blocks={
+                    log: "mangrove_log",
+                    **{(0, y, 0): "mangrove_roots" for y in range(65, 68)},
+                    (2, 63, 0): floor,
+                })
+                ex, state = world.session()
+                stance = log_base_stance(ex, state, log, protected=lambda _: False)
+                self.assertEqual(stance, (2.5, 64, 0.5))
+                self.assertLessEqual(eye_to_block_dist(stance, log), FAST_DIG_REACH)
+                self.assertTrue(can_reach_block(ex, stance, log, reach=FAST_DIG_REACH))
+
+    def test_mangrove_approach_moves_to_footing_then_harvests(self):
+        log = (0, 68, 0)
+        world = SightlineSkillWorld(pos=(4.5, 64, 0.5), blocks={
+            log: "mangrove_log",
+            **{(0, y, 0): "mangrove_roots" for y in range(65, 68)},
+            (2, 63, 0): "mud",
+            (3, 63, 0): "mud",
+            (4, 63, 0): "mud",
+        })
+        ex, state = world.session()
+        steps = drive(GatherWood(count=1), ex, state)
+        self.assertEqual([(step["op"], step["pos"]) for step in steps],
+                         [("move_to", [2.5, 64, 0.5]), ("dig", list(log))])
+        self.assertEqual(state.count("mangrove_log"), 1)
+
+    def test_contiguous_trunk_can_be_cut_from_its_lower_base(self):
+        log, base = (0, 70, 0), (0, 64, 0)
+        world = _BatchWorld(pos=(2.5, 64, 2.5), blocks={
+            **{(0, y, 0): "birch_log" for y in range(64, 71)},
+            (1, 63, 1): "dirt",
+            (2, 63, 2): "dirt",
+        })
+        ex, state = world.session()
+        stance = log_base_stance(ex, state, log, protected=lambda _: False)
+        self.assertEqual(stance, (1.5, 64, 1.5))
+        self.assertGreater(eye_to_block_dist(stance, log), FAST_DIG_REACH)
+        self.assertTrue(can_reach_block(ex, stance, base, reach=FAST_DIG_REACH))
+
+    def test_mangrove_skips_wet_or_occluded_footing(self):
+        log = (0, 68, 0)
+        for obstacle in ("waterlogged", "wall"):
+            with self.subTest(obstacle=obstacle):
+                world = _BatchWorld(pos=(2.5, 64, 0.5), blocks={
+                    log: "mangrove_log",
+                    **{(0, y, 0): "muddy_mangrove_roots" for y in range(65, 68)},
+                    (2, 63, 0): "mangrove_roots",
+                    (-2, 63, 0): "mud",
+                })
+                if obstacle == "wall":
+                    world.blocks.update({(1, y, 0): "stone" for y in range(64, 71)})
+
+                def get_block(pos):
+                    block = GridWorld.get_block(world, pos)
+                    if obstacle == "waterlogged" and tuple(pos) == (2, 63, 0):
+                        block["properties"] = {"waterlogged": True}
+                    return block
+
+                ex, state = world.session()
+                with patch.object(world, "get_block", side_effect=get_block):
+                    stance = log_base_stance(ex, state, log, protected=lambda _: False)
+                self.assertEqual(stance, (-1.5, 64, 0.5))
+
+    def test_floating_canopy_has_no_stance_with_ground_outside_eye_reach(self):
+        log = (0, 71, 0)
+        for blocks in ({}, {(1, 63, 0): "dirt", (2, 65, 2): "dirt"}):
+            with self.subTest(blocks=blocks):
+                world = _BatchWorld(blocks={log: "oak_log", **blocks})
+                ex, state = world.session()
+                self.assertIsNone(log_base_stance(ex, state, log, protected=lambda _: False))
 
 
 class WoodShoreTests(unittest.TestCase):
