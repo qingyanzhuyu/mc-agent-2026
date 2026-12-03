@@ -56,12 +56,14 @@ def remedy_for(
     if "无法到达交互距离" in reason:
         card_hit("C-835", "熟食炉无法到达交互距离，不派空炉补救")
         return None
+    # The build skill already handles night fallback; a pit cannot fix the missing foundation.
     if skill_name == "build_spawn_shelter" and "平坦" in reason and "地基" in reason:
-        if not is_night:
+        if is_night:
+            card_hit("C-878", "夜间建棚平坦地基选址失败不再重复派挖洞补救")
+        else:
             card_hit("C-835", "白天避难所无平坦地基，不派夜间挖坑")
-            return None
-        condition = "pit"
-    elif skill_name == "descend_canopy" and ("树冠脱困短阶" in reason or "安全落点" in reason):
+        return None
+    if skill_name == "descend_canopy" and ("树冠脱困短阶" in reason or "安全落点" in reason):
         condition = "leaves"
     elif (any(text in reason for text in ("落点不稳", "干燥实底", "站立承重"))
           or "未确认" in reason and "承重" in reason):

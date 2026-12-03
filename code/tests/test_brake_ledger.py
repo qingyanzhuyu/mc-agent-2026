@@ -15,6 +15,7 @@ from mcagent.skills import base as skill_base
 from mcagent.skills.base import rec
 from mcagent.skills.iron import _exhausted_shafts_for
 from mcagent.skills.mine_return import record_mine_trail
+from mcagent.skills.shelter_site import ShelterTerrainBlocked
 from mcagent.skills.testing import drive
 from test_cooldown_state_machine import _FakeClock, _patch_clock, _StubClient, _StubExecutor
 from tests.test_loop_soak import RichGridWorld
@@ -225,6 +226,23 @@ class BrakeLedgerTests(unittest.TestCase):
             self.record(message="站位受阻 [-20, 70, 81]，共 4 次", error=error, outcome="env_blocked")
         self.assertIsInstance(self.rules.choose(self.state).skill, _Fix)
         self.assertIsInstance(self.rules.choose(self.state).skill, _Work)
+
+    def test_shelter_flat_site_failure_has_no_remedy(self):
+        reason = "选址预算内未找到平坦或可轻量整平的干燥 5×5 避难所地基"
+        self.assertIsNone(brake_ledger.remedy_for("build_spawn_shelter", reason, None))
+
+    def test_repeated_shelter_flat_site_failure_skips_remedy_but_keeps_area_ban(self):
+        name = "build_spawn_shelter"
+        error = ShelterTerrainBlocked((0, 64, 0))
+        reason = str(error)
+        for is_day in (True, False):
+            with self.subTest(is_day=is_day):
+                self.state = State()
+                self.move(0, is_day=is_day)
+                for _ in range(2):
+                    self.assertIsNone(self.record(name, reason, error=error, outcome="env_blocked"))
+                self.assertIsNone(brake_ledger.take_response(self.state, now=self.clock()))
+                self.assertEqual(self.record(name, reason, error=error, outcome="env_blocked").action, "area_ban")
 
     def test_third_failure_bans_from_first_site_not_last_and_expires(self):
         self.record()

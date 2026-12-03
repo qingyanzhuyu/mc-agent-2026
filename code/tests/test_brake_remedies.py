@@ -447,44 +447,20 @@ class DispatchRemedyTests(unittest.TestCase):
         self.assertEqual(world.items.get("crafting_table", 0), 0)
         self.assertEqual(len(memo_for(state).stations("crafting_table")), 1)
 
-    def test_no_flat_site_dispatch_prefers_vertical_pit_over_available_alcove_at_night(self):
-        reason = "选址预算内未找到平坦或可轻量整平的干燥 5×5 避难所地基"
-        error = EnvBlocked(reason, missing_predicate="shelter_flat_site", searched_volume="选址范围",
-                           wake_on="chunk_moved")
-        self.assertIsNone(remedy_for("build_spawn_shelter", reason, error, is_night=False))
-        self.assertEqual(remedy_for("build_spawn_shelter", reason, error, is_night=True),
-                         ("remedy_condition", {"condition": "pit"}))
-        _, day_state = _ShelterGridWorld(blocks=_flat_terrain(), tod_seq=[6000]).session()
-        for _ in range(2):
-            self.assertIsNone(record_failure(
-                day_state, "build_spawn_shelter", "env_blocked", "env_blocked", reason, error, now=10.0,
-            ))
-
+    def test_build_with_no_flat_site_digs_vertical_pit_at_night_without_claiming_camp(self):
         blocks = _flat_terrain()
         blocks.update({(x, y, z): "dirt" for x in (1, 2, 3) for y in (64, 65, 66) for z in (-1, 0, 1)})
-        world = _NightUntilSealedWorld(blocks=blocks, items={"dirt": 4}, tod_seq=[18000])
-        ex, state = world.session()
-        for _ in range(2):
-            response = record_failure(
-                state, "build_spawn_shelter", "env_blocked", "env_blocked", reason, error, now=10.0,
-            )
-        skill = make(*response.remedy)
-        drive(skill, ex, state)
-        first_dig = next(args["pos"] for op, args in world.calls if op == "dig")
-        self.assertEqual(first_dig, [0, 63, 0])
-        self.assertTrue(any(op == "place" and args["pos"] == [0, 63, 0] for op, args in world.calls))
-
-    def test_build_with_no_flat_site_digs_in_without_claiming_a_permanent_camp(self):
-        world = _NightUntilSealedWorld(
-            blocks=_flat_terrain(), items={"cobblestone": 64, "stone_pickaxe": 1}, tod_seq=[18000],
-        )
+        world = _NightUntilSealedWorld(blocks=blocks, items={"cobblestone": 64, "stone_pickaxe": 1},
+                                      tod_seq=[18000])
         ex, state = world.session()
         with patch("mcagent.skills.spawn_shelter.select_shelter_site",
                    side_effect=ShelterTerrainBlocked((0, 64, 0))) as select:
             with self.assertRaisesRegex(EnvBlocked, "未找到平坦"):
                 drive(BuildSpawnShelter(), ex, state)
         self.assertEqual(select.call_count, 1)
-        self.assertTrue(any(op == "dig" and args["pos"] == [0, 63, 0] for op, args in world.calls))
+        first_dig = next(args["pos"] for op, args in world.calls if op == "dig")
+        self.assertEqual(first_dig, [0, 63, 0])
+        self.assertTrue(any(op == "place" and args["pos"] == [0, 63, 0] for op, args in world.calls))
         self.assertIsNone(memo_for(state).get_camp(dimension="overworld"))
 
     def test_pit_fallback_does_not_dig_in_daylight(self):
