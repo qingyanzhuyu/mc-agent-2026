@@ -95,6 +95,87 @@ class WoodRecoveryTests(unittest.TestCase):
         self.assertEqual(steps[0]["error_code"], "unreachable")
         self.assertEqual(state.count("oak_log"), 1)
 
+    def test_stationary_unconfirmed_streak_ends_round_before_third_tree(self):
+        first, second, third = (1, 64, 0), (0, 64, 2), (0, 64, -3)
+
+        class DigFailureWorld(RichGridWorld):
+            def dig(self, pos, **kwargs):
+                if tuple(pos) in (first, second):
+                    self.calls.append(("dig", {"pos": list(pos)}))
+                    raise ApiError("dig_unconfirmed", "injected dig failure")
+                return super().dig(pos, **kwargs)
+
+        world = DigFailureWorld(blocks={
+            **dict.fromkeys((first, second, third), "birch_log"), (0, 63, 0): "dirt",
+        })
+        ex, state = world.session()
+        with self.assertRaisesRegex(Replan, "dig_unconfirmed"):
+            drive(make("gather_wood", {"count": 1}), ex, state)
+        self.assertEqual(
+            [tuple(args["pos"]) for op, args in world.calls if op == "dig"],
+            [first, first, second, second],
+        )
+        drive(make("gather_wood", {"count": 1}), ex, state)
+        self.assertEqual(state.count("birch_log"), 1)
+        self.assertNotIn(third, world.blocks)
+
+    def test_wood_dig_checks_delayed_confirmation_before_realigning(self):
+        first = (2, 64, 0)
+
+        class DelayedConfirmationWorld(RichGridWorld):
+            def dig(self, pos, **kwargs):
+                super().dig(pos, **kwargs)
+                raise ApiError("dig_unconfirmed", "injected late confirmation")
+
+        world = DelayedConfirmationWorld(blocks={first: "birch_log", (0, 63, 0): "dirt"})
+        ex, state = world.session()
+        drive(make("gather_wood", {"count": 1}), ex, state)
+        self.assertEqual(ex.acts, ["dig"])
+        self.assertEqual(state.count("birch_log"), 1)
+
+    def test_wood_skips_out_of_reach_and_unconfirmed_without_safe_footing(self):
+        first, spare = (2, 64, 0), (0, 64, 3)
+        for code in ("out_of_reach", "dig_unconfirmed"):
+            with self.subTest(code=code):
+                class DigFailureWorld(RichGridWorld):
+                    def dig(self, pos, **kwargs):
+                        if tuple(pos) == first:
+                            self.calls.append(("dig", {"pos": list(pos)}))
+                            raise ApiError(code, "injected dig failure")
+                        return super().dig(pos, **kwargs)
+
+                world = DigFailureWorld(blocks={first: "birch_log", spare: "birch_log", (0, 63, 0): "water"})
+                ex, state = world.session()
+                drive(make("gather_wood", {"count": 1}), ex, state)
+                self.assertEqual(
+                    [(op, tuple(args["pos"])) for op, args in world.calls if op in ("dig", "move_to")],
+                    [("dig", first), ("dig", spare)],
+                )
+                self.assertEqual(state.count("birch_log"), 1)
+
+    def test_wood_does_not_retry_if_realign_does_not_land_on_dry_ground(self):
+        first, spare = (2, 64, 0), (0, 64, 3)
+
+        class UnsafeLandingWorld(RichGridWorld):
+            def dig(self, pos, **kwargs):
+                if tuple(pos) == first:
+                    raise ApiError("dig_unconfirmed", "injected dig failure")
+                return super().dig(pos, **kwargs)
+
+            def move_to(self, *args, **kwargs):
+                result = super().move_to(*args, **kwargs)
+                self.st.update(in_water=in_water, on_ground=False)
+                return result
+
+        for in_water in (False, True):
+            with self.subTest(in_water=in_water):
+                world = UnsafeLandingWorld(blocks={first: "birch_log", spare: "birch_log", (0, 63, 0): "dirt"})
+                ex, state = world.session()
+                with self.assertRaisesRegex(Replan, "安全状态变化"):
+                    drive(make("gather_wood", {"count": 1}), ex, state)
+                self.assertEqual(ex.acts, ["dig", "move_to"])
+                self.assertIn(spare, world.blocks)
+
     def test_all_failed_clusters_suspend_wood_and_keep_last_move_diagnostic(self):
         blocks = {(x, 64, 0): "oak_log" for x in range(6, 16)}
         world = WoodFailureWorld(blocks=blocks,
