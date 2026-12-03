@@ -44,6 +44,119 @@ class CraftWorld(GridWorld):
         return result
 
 
+class FullCraftWorld(CraftWorld):
+    """Inject pickups just before a craft request or immediately after a drop."""
+
+    def __init__(self, items, *, craft_pickups=(), drop_pickups=()):
+        stacks = sum((count + 63) // 64 for count in items.values())
+        super().__init__(
+            items={**items, "moss_block": (36 - stacks) * 64},
+            crafts=[({"gained": 1}, {"crafting_table": 1, "oak_planks": -4})],
+        )
+        self.craft_pickups = deque(craft_pickups)
+        self.drop_pickups = deque(drop_pickups)
+
+    def inventory(self, timeout=10):
+        rows = [
+            {"name": name, "count": min(64, count - offset)}
+            for name, count in self.items.items() for offset in range(0, count, 64)
+        ]
+        return {"items": [dict(row, slot=i) for i, row in enumerate(rows)], "empty_slots": 36 - len(rows)}
+
+    def _pickup(self, pickups):
+        if pickups:
+            for name, count in pickups.popleft().items():
+                self.items[name] = self.items.get(name, 0) + count
+
+    def drop(self, item, count=1, *, stop_on=None):
+        self.calls.append(("drop", {"item": item, "count": count}))
+        self.items[item] -= count
+        receipt = {"inventory": {name: count for name, count in self.items.items() if count}}
+        self._pickup(self.drop_pickups)
+        return receipt
+
+    def craft(self, item, count=1, *, stop_on=None):
+        self._pickup(self.craft_pickups)
+        if not self.inventory()["empty_slots"]:
+            self.calls.append(("craft", {"item": item, "count": count}))
+            raise ApiError("inventory_full", "bag full", {"gained": 0, "empty_slots": 0})
+        return super().craft(item, count, stop_on=stop_on)
+
+
+class CraftSlotRecoveryTests(unittest.TestCase):
+    def test_mine_buffers_one_pickup_before_first_craft_in_both_paths(self):
+        for run in (craft_recipe, _craft_with_space):
+            with self.subTest(run=run.__name__):
+                world = FullCraftWorld(
+                    {"oak_planks": 5, "diorite": 1, "cobblestone": 320},
+                    craft_pickups=[{"granite": 1}],
+                )
+                world.st["pos"] = [2.5, 62, 0.5]
+                ex, state = world.session()
+                memo_for(state).set_mine_shaft((0, 64, 0), lowest_y=62, lowest_pos=(2, 62, 0))
+
+                drive(run(ex, state, "crafting_table"), ex)
+
+                self.assertEqual(ex.acts, ["drop", "drop", "craft"])
+                self.assertEqual(world.items["crafting_table"], 1)
+                self.assertEqual(world.items["cobblestone"], 256)
+
+    def test_inventory_full_retries_with_two_slots_and_defers_refilled_junk(self):
+        world = FullCraftWorld(
+            {"oak_planks": 5, "diorite": 1, "dirt": 128, "cobblestone": 320},
+            craft_pickups=[{"granite": 1}, {"andesite": 1}],
+        )
+        ex, state = world.session()
+
+        steps = drive(craft_recipe(ex, state, "crafting_table", empty_retries=0), ex)
+
+        self.assertEqual(ex.acts, ["drop", "craft", "drop", "drop", "craft"])
+        self.assertEqual([s["item"] for s in steps if s["op"] == "drop"], ["diorite", "dirt", "cobblestone"])
+        self.assertEqual(steps[1]["error_code"], "inventory_full")
+        self.assertEqual((world.items["crafting_table"], world.items["granite"]), (1, 1))
+
+    def test_refill_without_net_slot_progress_stops_before_another_craft(self):
+        world = FullCraftWorld(
+            {"oak_planks": 5, "diorite": 1, "dirt": 128, "cobblestone": 320},
+            craft_pickups=[{"granite": 1}],
+            drop_pickups=[{}, {"dirt": 64}],
+        )
+        ex, state = world.session()
+
+        with self.assertRaisesRegex(Replan, "inventory_full.*未能安全腾出空槽"):
+            drive(craft_recipe(ex, state, "crafting_table"), ex)
+
+        self.assertEqual(ex.acts, ["drop", "craft", "drop"])
+        self.assertEqual(world.inventory()["empty_slots"], 0)
+        self.assertEqual(world.items["cobblestone"], 320)
+
+    def test_slot_clearing_opt_out_survives_inventory_full(self):
+        for opts in ({"allow_slot_clear": False}, {"guard_nonstackable_output": True}):
+            with self.subTest(**opts):
+                world = FullCraftWorld({"oak_planks": 5, "cobblestone": 320}, craft_pickups=[{"granite": 1}])
+                world.items["moss_block"] -= 64
+                ex, state = world.session()
+
+                with self.assertRaisesRegex(Replan, "inventory_full"):
+                    drive(craft_recipe(ex, state, "crafting_table", **opts), ex)
+
+                self.assertEqual(ex.acts, ["craft"])
+                self.assertEqual(world.items["cobblestone"], 320)
+
+    def test_repeated_refills_cannot_exceed_two_clear_rounds(self):
+        world = FullCraftWorld(
+            {"oak_planks": 4, "cobblestone": 640},
+            craft_pickups=[{}, {"moss_block": 128}, {"moss_block": 128}],
+        )
+        ex, state = world.session()
+
+        with self.assertRaisesRegex(Replan, "inventory_full"):
+            drive(craft_recipe(ex, state, "crafting_table"), ex)
+
+        self.assertEqual(ex.acts, ["craft", "drop", "drop", "craft", "drop", "drop", "craft"])
+        self.assertEqual(world.items["oak_planks"], 4)
+
+
 class CraftRecipeTests(unittest.TestCase):
     def run_recipe(self, world, item, *, goal_qty=1):
         ex, state = world.session()
