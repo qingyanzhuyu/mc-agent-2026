@@ -85,6 +85,7 @@ _SHORE_RADAR_TYPES = (
     "grass_block", "dirt", "coarse_dirt", "podzol", "mycelium", "mud",
     "sand", "red_sand", "gravel", "stone", "sandstone", "red_sandstone", "clay",
 )
+_HIGH_SHORE_OFFSETS = (3, 4)  # Bearings, never pathfinder destinations from the waterline.
 _SHORE_OFFSETS: tuple[tuple[int, int], ...] = tuple(
     sorted(
         ((dx, dz) for dx in range(-6, 7) for dz in range(-6, 7) if (dx, dz) != (0, 0)),
@@ -789,6 +790,7 @@ def _find_dry_shore(
     avoid_tips: bool = False,
     min_horizontal: float = 0.0,
     foot_y: int | None = None,
+    include_high: bool = False,
 ) -> Optional[Cell]:
     pos = st.get("pos")
     if not pos or len(pos) < 3:
@@ -804,8 +806,11 @@ def _find_dry_shore(
     cols: Iterable[tuple[int, int, int]] = islice(all_cols, max(0, max_cols))
     extra: Sequence[tuple[int, int, int]] = ()
     names: Mapping[Cell, str] = {}
-    if has_terrain_view(ex.client):
-        cols, extra = list(cols), list(all_cols)
+    view_enabled = has_terrain_view(ex.client)
+    if include_high or view_enabled:
+        cols = list(cols)
+    if view_enabled:
+        extra = list(all_cols)
         neighbors = _CARDINALS if avoid_tips else ()
         names = section_names(
             ex.client, ((fx + dx + ax, fy + dy, fz + dz + az) for _, dx, dz in chain(cols, extra)
@@ -833,6 +838,21 @@ def _find_dry_shore(
                 ex, cache, dim, fy, columns, tried_shores, names, section_only=section_only,
             )) is not None:
                 return shore
+    if include_high:
+        # Probe the higher band only after exhausting the original shoreline search.
+        high_names = section_names(
+            ex.client, ((fx + dx, fy + dy, fz + dz) for _, dx, dz in chain(cols, extra)
+                        for dy in range(2, 6)),
+            dimension=dim, reason="找不到低岸时探测陡岸脚格",
+        )
+        for search_cols, section_only in ((cols, False), (extra if high_names else (), True)):
+            for _, ring_cols in groupby(search_cols, key=lambda col: col[0]):
+                cells = [(fx + dx, fy + dy, fz + dz) for _, dx, dz in ring_cols
+                         for dy in _HIGH_SHORE_OFFSETS if (fx + dx, fy + dy, fz + dz) not in tried_shores]
+                shore = next(_standable_shores(ex, cache, dim, cells, high_names, section_only=section_only), None)
+                if shore is not None:
+                    card_hit("C-854", "低岸搜索无结果，找到高 3–4 格的近岸向导")
+                    return shore
     return None
 
 
@@ -867,26 +887,40 @@ def _find_offshore_stance(
         return None
 
     fx, fy, fz = block_cell(pos)
-    candidates = []
+    candidates, high_candidates = [], []
     for row in rows:
         floor = _valid_vec3(row.get("pos")) if isinstance(row, dict) else None
         if floor is None:
             continue
         x, y, z = block_cell(floor)
         feet = (x, y + 1, z)
-        if (x, z) != (fx, fz) and fy - 1 <= feet[1] <= fy + 2 and feet not in tried_shores:
+        if (x, z) == (fx, fz) or feet in tried_shores:
+            continue
+        dy = feet[1] - fy
+        if -1 <= dy <= 2:
             candidates.append(feet)
-    return min(
-        _standable_shores(ex, cache, dim, candidates),
-        key=lambda cell: (cell[0] + 0.5 - pos[0]) ** 2 + (cell[2] + 0.5 - pos[2]) ** 2,
-        default=None,
-    )
+        elif dy in _HIGH_SHORE_OFFSETS:
+            high_candidates.append(feet)
+    for cells in (candidates, high_candidates):
+        if not cells:
+            continue
+        shore = min(
+            _standable_shores(ex, cache, dim, cells),
+            key=lambda cell: (cell[0] + 0.5 - pos[0]) ** 2 + (cell[2] + 0.5 - pos[2]) ** 2,
+            default=None,
+        )
+        if shore is not None:
+            if cells is high_candidates:
+                card_hit("C-854", "雷达低岸未通过核验，改用高 3–4 格的干岸向导")
+            return shore
+    return None
 
 
 def _recent_swim_footing(
     state: "State", pos: tuple[float, float, float], search: _OpenWaterSearch, tried: set[Cell],
 ) -> Cell | None:
     px, py, pz = pos
+    swim_column = math.floor(px), math.floor(pz)
     fy = math.floor(py)
     bank = search.bypassed_shore
     best, best_dist = None, 64.0 ** 2
@@ -895,13 +929,15 @@ def _recent_swim_footing(
         if cell is None or cell in tried:
             continue
         x, y, z = cell
-        if not fy - 1 <= y <= fy + 2:
-            continue  # Cave treads and high ledges are not waterline bearings.
+        if not fy - 2 <= y <= fy + 5:
+            continue  # Ignore treads too far above or below the waterline to guide this swim.
         if bank is not None and y >= bank[1] and (x - bank[0]) ** 2 + (z - bank[2]) ** 2 <= 36:
             continue
         dist = (x + 0.5 - px) ** 2 + (z + 0.5 - pz) ** 2
-        if 1.0 <= dist < best_dist:
+        if dist < best_dist and (dist >= 1.0 or (y > fy + 2 and (x, z) != swim_column)):
             best, best_dist = cell, dist
+    if best is not None and not fy - 1 <= best[1] <= fy + 2:
+        card_hit("C-854", "保留旧高度窗口外的近期干地脚格作为回游向导")
     return best
 
 
@@ -933,15 +969,18 @@ def _above_water(state: "State", pos: tuple[float, float, float]) -> bool:
 def _open_water_heading(
     ex: "Executor", state: "State", cache: Any, dim: str, pos: tuple[float, float, float] | None,
     hostile_pos: tuple[float, float, float] | None, tried_shores: set[Cell],
-    *, submerged: bool,
-) -> tuple[float, _OpenWaterSearch, Literal["shore", "spawn", "retreat", "blind"]]:
+    *, submerged: bool, local_bank: Cell | None = None,
+) -> tuple[float, _OpenWaterSearch, Literal["shore", "spawn", "retreat", "blind"], Cell | None]:
     search = _open_water_search(state)
 
     if pos is not None:
+        fy = math.floor(pos[1])
+        if local_bank is not None:
+            search.spawn_retreat = None
         retreat = search.spawn_retreat
         if retreat is not None and not retreat.cleared:
             if math.hypot(pos[0] - retreat.origin[0], pos[2] - retreat.origin[2]) < _SPAWN_RETREAT_DIST:
-                return retreat.yaw, search, "retreat"
+                return retreat.yaw, search, "retreat", None
             retreat.cleared = True
             search.rescan_at = 0.0
             # With no new shore, keep going outward and resume swimming up.
@@ -949,20 +988,24 @@ def _open_water_heading(
             card_hit("C-467", "实测横移至少 2.5 格，重新探岸或上浮")
 
         origin = search.scan_origin
-        if (origin is None or time.monotonic() >= search.rescan_at
-                or math.hypot(pos[0] - origin[0], pos[2] - origin[2]) >= 4):
+        if local_bank is None and (origin is None or time.monotonic() >= search.rescan_at
+                                   or math.hypot(pos[0] - origin[0], pos[2] - origin[2]) >= 4):
             search.shore = _find_offshore_stance(ex, cache, dim, pos, tried_shores)
             search.scan_origin, search.rescan_at = pos, time.monotonic() + 5
 
-        shore = search.shore if search.shore not in tried_shores else None
+        shore = local_bank or (search.shore if search.shore not in tried_shores else None)
         bypassed = search.bypassed_shore
         if bypassed is not None and shore is not None and _floating_ocean_bank(ex, cache, dim, shore):
             tried_shores.add(shore)
             card_hit("C-566", "离岛后忽略雷达发现的悬空高岸")
             shore = None
+        if submerged and shore is not None and shore[1] > fy + 2:
+            shore = None  # A high ledge is not an underwater exit from a reef or overhang.
         if shore is None:
             search.recent_shore = _recent_swim_footing(state, pos, search, tried_shores)
         footing = search.recent_shore if shore is None else None
+        if submerged and footing is not None and footing[1] > fy + 2:
+            footing = None
         spawn = memo_for(state).get_spawn(dimension=dim) if shore is None and footing is None else None
         if bypassed is not None and spawn is not None and (
             spawn[1] >= bypassed[1] and math.hypot(spawn[0] - bypassed[0], spawn[2] - bypassed[2]) <= 6
@@ -981,22 +1024,22 @@ def _open_water_heading(
                         search.spawn_retreat = retreat = _SpawnRetreat(pos, away_yaw)
                         search.detour_idx = 0
                         card_hit("C-467", "水下贴近出生点或朝出生点游不动，改向外横游")
-                        return retreat.yaw, search, "retreat"
+                        return retreat.yaw, search, "retreat", None
                     # Don't turn back into the obstruction before getting air.
                     if retreat is not None:
                         target = None
                 else:
                     search.spawn_retreat = None
-            if target is not None and distance >= 1.0:
+            if target is not None and (distance >= 1.0 or (spawn is None and target[1] > fy + 2)):
                 if footing is not None:
                     card_hit("C-733", "无雷达干岸，朝最近的已观测干地脚格短控回游")
-                else:
+                elif local_bank is None:
                     card_hit("C-388", "开阔水体朝已核验的雷达干岸游" if shore is not None else "开阔水体朝已知出生点游")
                 if search.detour_idx:
                     card_hit("C-388", "直游未向目标推进，改侧向绕游")
                 return math.atan2(-dx, -dz) + _SWIM_DETOURS[search.detour_idx], search, (
                     "spawn" if spawn is not None else "shore"
-                )
+                ), (target if spawn is None else None)
 
     if search.blind_pulses >= _BLIND_SWIM_LEG_PULSES:
         search.blind_yaw = math.remainder(search.blind_yaw + _BLIND_SWIM_TURN, math.tau)
@@ -1010,7 +1053,7 @@ def _open_water_heading(
         dx, dz = pos[0] - hostile_pos[0], pos[2] - hostile_pos[2]
         if 1e-4 < math.hypot(dx, dz) <= 16.0:
             yaw = math.atan2(-dx, -dz) + math.remainder(yaw, math.pi)
-    return yaw, search, "blind"
+    return yaw, search, "blind", None
 
 
 def _find_step_cell(
@@ -2047,6 +2090,7 @@ def escape_water_to_shore(
             p_cur = _valid_vec3(st.get("pos"))
             cur_cell = block_cell(p_cur) if p_cur is not None else None
             cur_fy = cur_cell[1] if cur_cell is not None else None
+            high_bank = None
             if shore is None:
                 if under_hostile_fire and p_cur is not None:
                     ents = _collect_nearby_hostiles(ex, p_cur[0], p_cur[1], p_cur[2], nh_cur or {}, radius=18)
@@ -2066,6 +2110,7 @@ def escape_water_to_shore(
                     shore = _find_dry_shore(
                         ex, st, cache, dim, tried_shores, max_radius=1 if shore_only else 6,
                         foot_y=SEA_SURFACE_Y - 1 if shore_only else None,
+                        include_high=not shore_only and not st.get("submerged"),
                     )
             # Only high banks retain the second attempt that gates long lateral relocation.
             if shore is None and failed_shore is not None and cur_fy is not None and _is_dry_standable(
@@ -2076,6 +2121,8 @@ def escape_water_to_shore(
                 else:
                     card_hit("C-365", "已试过的低岸唇不原地重撞")
                     failed_shore = None
+            if not shore_only and shore is not None and cur_fy is not None and shore[1] > cur_fy + 2:
+                high_bank, shore = shore, None
             shore_climbable = shore is not None and (cur_fy is None or shore[1] <= cur_fy + 1)
             if not shore_climbable and st.get("submerged") and not shore_only:
                 if under_solid_roof():
@@ -2103,10 +2150,20 @@ def escape_water_to_shore(
             if not shore_climbable and not using_step:
                 state.refresh_inventory(ex.client)
                 if total_placeable(state) >= 1:
-                    step_cell = _find_step_cell(ex, state, st, cache, dim, tried_places, at_waterline=shore_only)
+                    if (high_bank is None and shore is None and not (shore_only or st.get("submerged"))
+                            and p_cur is not None and cur_cell is not None):
+                        recent = _recent_swim_footing(state, p_cur, _open_water_search(state), tried_shores)
+                        if recent is not None and recent[1] > cur_cell[1] + 2 and max(
+                            abs(recent[0] - cur_cell[0]), abs(recent[2] - cur_cell[2]),
+                        ) <= 2:
+                            high_bank = recent
+                    step_cell = _find_step_cell(ex, state, st, cache, dim, tried_places,
+                                                bank=high_bank, at_waterline=shore_only)
                 if step_cell is None and not bank_dug and not shore_only:
                     soft_dig = _find_soft_bank_dig_cell(ex, st, cache, dim, tried_digs, tried_places)
             if step_cell is not None:
+                if high_bank is not None:
+                    card_hit("C-854", "沿陡岸方向放置有支撑的一格登岸垫脚")
                 yield from place_shore_step(step_cell)
             elif soft_dig is not None:
                 bank_dug = True
@@ -2203,8 +2260,9 @@ def escape_water_to_shore(
                 break
             else:
                 hostile_pos = _valid_vec3(nh_cur.get("pos")) if nh_cur else None
-                yaw, search, mode = _open_water_heading(
+                yaw, search, mode, swim_shore = _open_water_heading(
                     ex, state, cache, dim, p_cur, hostile_pos, tried_shores, submerged=bool(st.get("submerged")),
+                    local_bank=high_bank,
                 )
                 if (stop_at_open_water and mode in ("blind", "spawn") and not st.get("submerged")
                         and covered_water_recovery_pending(state)):
@@ -2231,12 +2289,38 @@ def escape_water_to_shore(
                         _note_shoreless_surface(search, pos)
                         return False
                     continue  # A boat action changed the observed stance; rescan before doing anything else.
+                swim_ms = 600
+                if (swim_shore is not None and p_cur is not None and cur_fy is not None
+                        and swim_shore[1] > cur_fy + 2 and not st.get("submerged")):
+                    # The high feet cell is a bearing only. Close the water gap, then
+                    # slide along a checked lane and rescan for a ramp or usable tread.
+                    dx, dz = swim_shore[0] + 0.5 - p_cur[0], swim_shore[2] + 0.5 - p_cur[2]
+                    gap = math.hypot(dx, dz)
+                    can_approach = gap >= 1.5 and nav_control._swim_lane(
+                        ex, p_cur, dx / gap, dz / gap, min(1.5, gap - 0.5),
+                    )
+                    if not can_approach or search.detour_idx:
+                        card_hit("C-854", "陡岸不可直登，尝试沿核验的切向水道寻找低坡")
+                        slid = yield from nav_control.control_shore_slide(ex, state, swim_shore)
+                        st = state.snapshot()
+                        if slid is not None:
+                            search.detour_idx = 0
+                            if slid:
+                                continue
+                            return (yield from finish_shore(p_cur)) is True
+                        if not can_approach:
+                            return (yield from finish_shore(p_cur)) is True
+                        if not active() or not st.get("in_water") or st.get("submerged") or _valid_vec3(st.get("pos")) != p_cur:
+                            continue
+                    yaw = math.atan2(-dx, -dz)
+                    card_hit("C-854", "沿已验证水道短游靠近陡岸")
+                    swim_ms = 350
                 started_night_swim = (night_surface and not night_open_water and mode != "retreat"
                                       and cur_cell is not None and _observed_open_water(state, cur_cell))
                 if started_night_swim:
                     night_open_water = True
                 ok, err_code = yield from _control_step(
-                    ex, forward=True, jump=mode != "retreat", yaw=yaw, ms=600,
+                    ex, forward=True, jump=mode != "retreat", yaw=yaw, ms=swim_ms,
                     record_extra={"night_open_water": True} if started_night_swim else None,
                 )
                 st = _refresh_status(ex, state)

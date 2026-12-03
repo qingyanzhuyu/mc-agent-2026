@@ -1348,6 +1348,65 @@ class TestEscapeWater(unittest.TestCase):
                 self.assertEqual(ok, not flooded)
                 self.assertEqual(world.st["pos"], [1.5, 64.0, 0.5])
 
+    def test_high_bank_guides_step_placement_toward_the_cliff(self) -> None:
+        blocks = {(0, y, 0): "water" for y in range(59, 63)}
+        for x in (-1, 1):
+            blocks[(x, 61, 0)] = "stone"
+            blocks[(x, 62, 0)] = "water"
+        blocks.update({(-2, y, 0): "stone" for y in range(61, 65)})
+        world = EscapeWorld(pos=(0.5, 62.2, 0.5), blocks=blocks, items={"cobblestone": 2}, in_water=True)
+        world.st["on_ground"] = False
+        ex, state = world.session()
+
+        _, steps = _drive_result(escape_water_to_shore(ex, state, max_steps=1, stop_at_open_water=True), ex)
+
+        self.assertEqual(ex.acts, ["place"])
+        self.assertEqual(steps[0]["pos"], [-1, 62, 0])
+
+    def test_high_bank_slides_to_a_lower_exit_without_pathfinding_up_the_wall(self) -> None:
+        blocks = {(0, y, z): "water" for y in range(59, 63) for z in range(8)}
+        blocks.update({(1, y, 0): "stone" for y in range(59, 66)})
+        # Beyond the point-read shore search until the bot first moves one cell along the bank.
+        blocks[(1, 61, 5)] = "stone"
+        world = EscapeWorld(pos=(0.5, 62.2, 0.5), blocks=blocks, in_water=True)
+        world.st["on_ground"] = False
+        world.on_control = lambda req: _swim_one_block(world, req) if req.get("forward") else None
+        world.on_move = lambda _: world.st.update(in_water=False, on_ground=True)
+        ex, state = world.session()
+        memo_for(state).set_spawn([0, 68, -24])
+
+        ok, steps = _drive_result(escape_water_to_shore(ex, state, stop_at_open_water=True), ex)
+
+        self.assertTrue(ok)
+        self.assertEqual(steps[0]["reason"], "shore_slide")
+        self.assertEqual([req["pos"] for req in world.move_requests], [[1.5, 62.0, 5.5]])
+
+    def test_high_radar_and_recent_footing_guide_swim_instead_of_open_water_backoff(self) -> None:
+        for source, bank_x in (("radar", 8), ("history", 2)):
+            with self.subTest(source=source):
+                blocks = {(x, y, 0): "water" for x in range(3) for y in range(58, 63)}
+                blocks[(bank_x, 65, 0)] = "stone"
+                start = (0.5, 62.2, 0.5) if source == "radar" else (bank_x + 0.5, 66, 0.5)
+                world = EscapeWorld(pos=start, blocks=blocks, in_water=source == "radar")
+                ex, state = world.session()
+                if source == "radar":
+                    world.find_blocks_reply = {"blocks": [{"name": "stone", "pos": [bank_x, 65, 0]}]}
+                else:
+                    # Recently observed dry ground can still guide us when the voxel is no longer visible.
+                    world.blocks[(bank_x, 65, 0)] = None
+                world.st.update(pos=[0.5, 62.2 if source == "radar" else 61.8, 0.5],
+                                in_water=True, on_ground=False)
+                state.set_status(world.status())
+                memo_for(state).set_spawn([0, 68, -24])
+                world.on_control = lambda req: _swim_one_block(world, req) if req.get("forward") else None
+
+                ok, _ = _drive_result(escape_water_to_shore(ex, state, max_steps=1, stop_at_open_water=True), ex)
+
+                self.assertFalse(ok)
+                self.assertGreater(state.pos[0], 1.4)
+                self.assertAlmostEqual(state.pos[2], 0.5)
+                self.assertEqual(world.move_requests, [])
+
     def test_two_failed_climbs_swim_tangent_and_rescan_for_a_lower_shore(self) -> None:
         blocks = {(0, y, z): "water" for y in (61, 62) for z in range(-15, 1)}
         blocks.update({(1, y, 0): "sandstone" for y in (62, 63)})
