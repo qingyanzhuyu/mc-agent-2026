@@ -96,11 +96,11 @@ class MiningReobserveTests(unittest.TestCase):
         self.assertEqual(world.blocks[(10, 82, 0)], "dirt")
 
     def test_ep0002_stair_peels_surface_without_collecting_before_mining_stone(self):
-        # Replay the grass, dirt and support in seq 202–210, with a second
-        # exposed stone beside the landing. Leaf litter is a separate variant.
+        # Replay the surface cuts in seq 202–210. Raise the initial feet by a
+        # snow layer so the supporting stone is below the direct-dig band.
         for upper in ("grass_block", "leaf_litter"):
             with self.subTest(upper=upper):
-                world = RichGridWorld(pos=(190.7, 75, 96.5), blocks={
+                world = RichGridWorld(pos=(190.7, 75.125, 96.5), blocks={
                     (191, 76, 96): upper,
                     (191, 75, 96): "dirt",
                     (191, 73, 96): "stone",
@@ -137,9 +137,8 @@ class MiningReobserveTests(unittest.TestCase):
                 self.calls.append(("get_block", {"pos": list(pos)}))
                 return super().get_block(pos)
 
-        # Only the stone and initial stance are from ep41. The neighboring
-        # support is a synthetic continuation that must be observed before use.
-        world = ObservedWorld(pos=(-2.3, 65, 30.5), blocks={
+        # Adapt the ep41 stance so the shallow stone is just outside direct dig reach.
+        world = ObservedWorld(pos=(-2.1, 65, 30.5), blocks={
             (-4, 63, 33): "stone", (-3, 63, 33): "sandstone",
         }, items={"wooden_pickaxe": 1})
         world.st["held"] = {"name": "wooden_pickaxe"}
@@ -157,7 +156,7 @@ class MiningReobserveTests(unittest.TestCase):
         for floor, roof in (("air", "air"), ("water", "air"),
                             ("lava", "air"), ("sandstone", "sand")):
             with self.subTest(floor=floor, roof=roof):
-                world = RichGridWorld(pos=(-2.3, 65, 30.5), blocks={
+                world = RichGridWorld(pos=(-2.1, 65, 30.5), blocks={
                     (-4, 63, 33): "stone", (-3, 63, 33): floor,
                     (-3, 66, 33): roof,
                 }, items={"wooden_pickaxe": 1})
@@ -193,7 +192,9 @@ class MiningReobserveTests(unittest.TestCase):
                 self.calls.append(("move_to", {"pos": kwargs["pos"]}))
                 raise ApiError("path_not_found", "no approach")
 
+        # In eye range but behind a wall, so safe side landings are required.
         world = UnreachableWorld(pos=(0.5, 65, 0.5), blocks={
+            (1, 65, 0): "dirt", (1, 66, 0): "dirt",
             (3, 63, 0): "stone", (2, 63, 0): "sandstone",
             (4, 63, 0): "sandstone", (3, 63, 1): "sandstone",
             (3, 63, -1): "sandstone",
@@ -212,7 +213,7 @@ class MiningReobserveTests(unittest.TestCase):
                 self.st["pos"] = [3.5, 64, 0.5]
                 return {"pos": list(self.st["pos"])}
 
-        world = ImpreciseWorld(pos=(0.5, 65, 0.5), blocks={
+        world = ImpreciseWorld(pos=(0.0, 65, 0.5), blocks={
             (3, 63, 0): "stone", (2, 63, 0): "sandstone",
         }, items={"wooden_pickaxe": 1})
         world.st["held"] = {"name": "wooden_pickaxe"}

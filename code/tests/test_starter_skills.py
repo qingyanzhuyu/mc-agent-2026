@@ -153,6 +153,8 @@ class MineStoneFurnaceLeaseTests(unittest.TestCase):
     def test_shallow_approach_skips_the_leased_stance(self):
         leased, stone = (1, 63, 0), (2, 62, 0)
         world = StoneWorld({stone: "stone", (1, 62, 0): "terracotta", (2, 62, 1): "terracotta"})
+        # Keep both side landings viable, but start outside direct dig reach.
+        world.st["pos"] = [-1.5, 64.0, 0.5]
         ex, state = world.session()
         self._lease(state, leased)
 
@@ -331,7 +333,8 @@ class MineStoneStopLossTests(unittest.TestCase):
         for hazard, cell in (("air", (7, 56, 0)), ("flowing_water", (7, 56, 0)),
                              ("red_sand", (7, 60, 0)), ("lava", (7, 60, 0))):
             with self.subTest(hazard=hazard):
-                blocks = {(x, y, 0): "terracotta" for x in range(11) for y in range(54, 64)}
+                # Isolate the original stair: no alternate dry-digdown floor on this ridge.
+                blocks = {(x, y, 0): "calcite" for x in range(11) for y in range(54, 64)}
                 blocks[cell] = hazard
                 world = StoneWorld(blocks)
                 ex, state = world.session()
@@ -344,6 +347,5 @@ class MineStoneStopLossTests(unittest.TestCase):
                 self.assertEqual(world.moves, [
                     ((i + 0.5, 64.0 - i, 0.5), 8.0) for i in range(1, first_unsafe_step)
                 ])
-                self.assertEqual(world.blocks[(first_unsafe_step, 64 - first_unsafe_step, 0)], "terracotta")
-                if first_unsafe_step == 6:
-                    self.assertEqual(world.blocks[(7, 57, 0)], "terracotta")
+                self.assertEqual(world.blocks[(first_unsafe_step, 64 - first_unsafe_step, 0)], "calcite")
+                self.assertEqual(world.blocks[(7, 57, 0)], "calcite")

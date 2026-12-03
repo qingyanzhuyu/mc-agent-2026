@@ -322,7 +322,7 @@ class MineStoneStairToolTests(unittest.TestCase):
             with self.subTest(ore=ore_name):
                 world = MineStoneGridWorld({
                     head: "andesite", ore: ore_name, (1, 62, 0): "bedrock",
-                    (-1, 62, 0): "bedrock", (-2, 62, 0): "stone",
+                    (-1, 62, 0): "bedrock", (-2, 61, 0): "stone",
                 }, pick_uses={pick: 8}, unscanned=(ore,))
                 ex, state = world.session()
 
@@ -356,7 +356,7 @@ class MineStoneStairToolTests(unittest.TestCase):
         head, ore = (1, 65, 0), (1, 64, 0)
         world = MineStoneGridWorld({
             head: "andesite", ore: "iron_ore", (1, 62, 0): "bedrock",
-            (-1, 62, 0): "bedrock", (-2, 62, 0): "stone",
+            (-1, 62, 0): "bedrock", (-2, 61, 0): "stone",
         }, pick_uses={"stone_pickaxe": 1, "wooden_pickaxe": 8}, unscanned=(ore,))
         ex, state = world.session()
 
@@ -364,7 +364,7 @@ class MineStoneStairToolTests(unittest.TestCase):
 
         self.assertEqual(
             [(tuple(s["pos"]), s["result"]["tool"]) for s in steps if s["op"] == "dig"],
-            [(head, "stone_pickaxe"), ((-2, 62, 0), "wooden_pickaxe")],
+            [(head, "stone_pickaxe"), ((-2, 61, 0), "wooden_pickaxe")],
         )
         self.assertEqual(world.blocks[ore], "iron_ore")
         self.assertIn(ore, {entry.pos for entry in memo_for(state).query("iron_ore")})
@@ -374,14 +374,14 @@ class MineStoneStairToolTests(unittest.TestCase):
         ore = (1, 65, 0)
         world = MineStoneGridWorld({
             ore: "iron_ore", (1, 62, 0): "bedrock",
-            (-1, 62, 0): "bedrock", (-2, 62, 0): "stone",
+            (-1, 62, 0): "bedrock", (-2, 61, 0): "stone",
         }, pick_uses={"stone_pickaxe": 1, "wooden_pickaxe": 8}, rollback_cell=ore, unscanned=(ore,))
         ex, state = world.session()
 
         drive(make("mine_stone", {"count": 1}), ex, state)
 
         digs = [tuple(args["pos"]) for op, args in world.calls if op == "dig"]
-        self.assertEqual(digs, [ore, (-2, 62, 0)])
+        self.assertEqual(digs, [ore, (-2, 61, 0)])
         self.assertEqual(world.blocks[ore], "iron_ore")
         self.assertIn(ore, {entry.pos for entry in memo_for(state).query("iron_ore")})
         self.assertEqual(state.count("cobblestone"), 1)
@@ -390,7 +390,7 @@ class MineStoneStairToolTests(unittest.TestCase):
         ore = (1, 65, 0)
         world = MineStoneGridWorld({
             ore: "iron_ore", (1, 62, 0): "bedrock", (0, 63, 0): "andesite",
-            (0, 63, 1): "andesite", (-1, 62, 1): "bedrock", (-2, 62, 1): "stone",
+            (0, 63, 1): "andesite", (-1, 62, 1): "bedrock", (-2, 61, 1): "stone",
         }, pick_uses={"stone_pickaxe": 8, "wooden_pickaxe": 8}, unscanned=(ore,))
         ex, state = world.session()
         dig, move_to = world.dig, world.move_to
@@ -414,7 +414,7 @@ class MineStoneStairToolTests(unittest.TestCase):
 
         self.assertIn([0.5, 64.0, 1.5], [s["pos"] for s in steps if s["op"] == "move_to"])
         digs = [tuple(args["pos"]) for op, args in world.calls if op == "dig"]
-        self.assertEqual(digs, [ore, (-2, 62, 1)])
+        self.assertEqual(digs, [ore, (-2, 61, 1)])
         self.assertEqual(world.blocks[ore], "iron_ore")
         self.assertEqual(state.count("cobblestone"), 1)
 
@@ -477,7 +477,7 @@ class MineStoneStairToolTests(unittest.TestCase):
     def test_mine_stone_prepares_pick_again_before_ghost_block_redig(self):
         cell = (1, 65, 0)
         world = MineStoneGridWorld({
-            (1, 62, 0): "bedrock", cell: "terracotta", (2, 62, 0): "stone",
+            (1, 62, 0): "bedrock", cell: "terracotta", (2, 61, 0): "stone",
         }, rollback_cell=cell)
         ex, state = world.session()
 

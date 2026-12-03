@@ -1,14 +1,15 @@
-"""Offline regressions for surface and stair mining at a riverbank."""
+"""Offline regressions for surface and stair mining at riverbanks, on wet ground and under canopies."""
 import unittest
 from unittest.mock import patch
 
 from mcagent.client import ApiError
-from mcagent.loop.starter_skills import MineStone, reset_world_memo
+from mcagent.loop.starter_skills import MineStone, StoneSiteBlocked, reset_world_memo
 from mcagent.runtime import EnvBlocked, Replan
 from mcagent.skills.testing import GridWorld, drive
 from mcagent.skills.voxel_cache import voxel_cache_for
 from mcagent.skills.world_memo import memo_for
 from tests.test_loop_soak import MineStoneGridWorld, RichGridWorld
+from tests.test_starter_skills import StoneWorld
 
 
 class _Riverbank(GridWorld):
@@ -379,3 +380,119 @@ class MineStoneSurfaceStanceTests(unittest.TestCase):
             drive(skill, ex, state)
         self.assertEqual(ex.acts, ["equip"])
         self.assertEqual(world.blocks[blocker], "oak_log")
+
+
+class MineStoneDryDigdownTests(unittest.TestCase):
+    def setUp(self):
+        reset_world_memo()
+        self.addCleanup(reset_world_memo)
+
+    def test_low_canopy_is_reported_only_when_support_is_not_continuous(self):
+        for cover in ("mangrove_leaves", "mangrove_roots"):
+            for gap in ("water", "air", "mangrove_leaves", "dirt"):
+                with self.subTest(cover=cover, gap=gap):
+                    world = RichGridWorld(pos=(0.5, 72, 0.5), items={"wooden_pickaxe": 1}, blocks={
+                        (0, 71, 0): cover, (0, 70, 0): "dirt", (0, 69, 0): gap, (0, 68, 0): "dirt",
+                    })
+                    world.st["held"] = {"name": "wooden_pickaxe"}
+                    ex, state = world.session()
+
+                    with self.assertRaises(StoneSiteBlocked) as caught:
+                        drive(MineStone(count=1), ex, state)
+
+                    self.assertEqual(caught.exception.canopy_cell, None if gap == "dirt" else (0, 72, 0))
+                    self.assertEqual(ex.acts, [])
+
+    def test_mud_height_opens_the_stair_one_block_below_feet(self):
+        world = StoneWorld({(0, 62, 0): "mud", (1, 62, 0): "mud", (1, 61, 0): "dirt", (2, 60, 0): "stone"})
+        world.st["pos"] = [0.5, 62.875, 0.5]
+        ex, state = world.session()
+
+        steps = drive(MineStone(count=1), ex, state)
+
+        self.assertEqual([(s["op"], s["pos"]) for s in steps], [
+            ("dig", [1, 62, 0]), ("move_to", [1.5, 62.0, 0.5]), ("dig", [2, 60, 0]),
+        ])
+        self.assertNotIn("mud", world.items)
+        self.assertEqual(world.blocks[1, 61, 0], "dirt")
+        self.assertEqual(state.count("cobblestone"), 1)
+
+    def test_peeling_soil_does_not_equip_a_pick_over_the_current_tool(self):
+        world = StoneWorld({})
+        world.items["wooden_shovel"] = 1
+        world.st["held"] = {"name": "wooden_shovel"}
+        ex, state = world.session()
+        skill = MineStone(count=1)
+
+        for name in ("mud", "muddy_mangrove_roots", "clay", "rooted_dirt"):
+            with self.subTest(name=name):
+                self.assertEqual(drive(skill._prepare_stair_pickaxe(ex, state, name, [1, 63, 0]), ex), [])
+
+    def test_shallow_side_stone_is_dug_without_moving_or_cutting_support(self):
+        world = StoneWorld({(0, 62, 0): "mud", (0, 61, 0): "stone", (2, 61, 0): "stone"})
+        world.st["pos"] = [0.5, 62.875, 0.5]
+        ex, state = world.session()
+
+        steps = drive(MineStone(count=1), ex, state)
+
+        self.assertEqual([(s["op"], s["pos"]) for s in steps], [("dig", [2, 61, 0])])
+        self.assertEqual(world.blocks[0, 61, 0], "stone")
+        self.assertEqual(state.count("cobblestone"), 1)
+
+    def _marsh(self):
+        water = {(x, 62, z) for x, z in ((1, 0), (-1, 0), (0, 1), (0, -1))}
+        # The flooded columns have solid floors: a floor-only preflight would accept them.
+        blocks = {(x, 61, z): "dirt" for x, _, z in water}
+        blocks.update(dict.fromkeys(water, "water"))
+        blocks[0, 62, 0] = "mud"
+        for x in range(6, 12):
+            for z in range(-1, 2):
+                for y in range(60, 65):
+                    blocks[x, y, z] = "mud" if y >= 63 else "dirt"
+        blocks[10, 61, 0] = "stone"
+        world = StoneWorld(blocks)
+        world.st["pos"] = [0.5, 62.875, 0.5]
+        return world, water
+
+    def test_moves_to_dry_high_ground_then_cuts_through_soil_to_stone(self):
+        world, water = self._marsh()
+        ex, state = world.session()
+
+        steps = drive(MineStone(count=1), ex, state)
+
+        self.assertEqual(world.moves[0], ((6.5, 65.0, 0.5), 12.0))
+        self.assertEqual(steps[0]["op"], "move_to")
+        cuts = [s for s in steps if s["op"] == "dig"]
+        self.assertGreaterEqual(len({s["pos"][1] for s in cuts}), 4)
+        self.assertTrue(all(s["pos"][0] >= 7 for s in cuts))
+        self.assertEqual(cuts[-1]["pos"], [10, 61, 0])
+        self.assertEqual(state.count("cobblestone"), 1)
+        self.assertTrue(all(world.blocks[cell] == "water" for cell in water))
+
+    def test_move_receipt_without_actual_landing_does_not_start_stair(self):
+        world, _ = self._marsh()
+        ex, state = world.session()
+
+        with patch.object(world, "move_to", side_effect=lambda *args, **kw: {"pos": kw["pos"]}) as move:
+            with self.assertRaises(StoneSiteBlocked):
+                drive(MineStone(count=1), ex, state)
+
+        destinations = {tuple(call.kwargs["pos"]) for call in move.call_args_list}
+        self.assertEqual(len(destinations), 3)
+        self.assertEqual(ex.acts, ["move_to"] * 3)
+
+    def test_rejects_dry_landing_if_adjacent_stair_face_is_waterlogged(self):
+        floor, side = (6, 63, 0), (7, 63, 1)
+        world = StoneWorld({floor: "grass_block", (7, 62, 0): "dirt", side: "mangrove_roots"})
+        original_get = world.get_block
+
+        def get_block(pos):
+            if tuple(pos) == side:
+                return {"name": "mangrove_roots", "properties": {"waterlogged": "true"}}
+            return original_get(pos)
+
+        ex, state = world.session()
+        with patch.object(world, "get_block", side_effect=get_block):
+            with self.assertRaises(StoneSiteBlocked):
+                drive(MineStone(count=1), ex, state)
+        self.assertEqual(ex.acts, [])

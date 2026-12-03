@@ -245,20 +245,20 @@ class MiningToolsTests(unittest.TestCase):
 
         world = FailedStairWorld(blocks={
             (1, 63, 0): "dirt", (1, 62, 0): "dirt",
-            (2, 62, 0): "stone", (2, 61, 0): "stone",
+            (2, 61, 0): "stone",
             (0, 63, 1): "dirt", (0, 62, 1): "dirt",
-            (0, 62, 2): "stone", (0, 61, 2): "stone",
+            (0, 61, 2): "stone",
         })
         ex, state = world.session()
         steps = drive(make("mine_stone", {"count": 1}), ex, state)
         self.assertEqual(ex.acts, ["dig", "move_to", "dig", "move_to", "dig"])
         self.assertEqual(steps[1]["error_code"], "path_not_found")
         self.assertEqual(steps[2]["pos"], [0, 63, 1])
-        self.assertEqual(world.blocks[(2, 62, 0)], "stone")
+        self.assertEqual(world.blocks[(2, 61, 0)], "stone")
 
         # A fresh dispatch from the same approach must not try the failed east landing again.
         world.st["pos"] = [0.5, 64, 0.5]
-        world.blocks[(0, 62, 2)] = "stone"
+        world.blocks[(0, 61, 2)] = "stone"
         before = len(world.calls)
         drive(make("mine_stone", {"count": 1}), ex, state)
         self.assertEqual(

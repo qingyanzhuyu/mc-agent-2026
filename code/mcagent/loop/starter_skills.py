@@ -100,7 +100,8 @@ _WOOD_LOW_TRUNK_DY = 6
 _WOOD_MAX_BASE_RISE = 10
 _STARTER_MOVE_FAILURES = _WOOD_STALL_CODES.union(NAV_FAIL_CODES)
 _STONE_STAND_CACHE = "mine_stone:stand"
-PEEL_SURFACE: tuple[str, ...] = ("grass_block", "dirt", "coarse_dirt", "podzol", "leaf_litter")
+_MUD_PEEL = ("mud", "muddy_mangrove_roots", "clay", "rooted_dirt")
+PEEL_SURFACE: tuple[str, ...] = ("grass_block", "dirt", "coarse_dirt", "podzol", "leaf_litter", *_MUD_PEEL)
 _SCOUT_BIOME_GROUND = (
     "terracotta", "red_terracotta", "orange_terracotta", "yellow_terracotta",
     "white_terracotta", "light_gray_terracotta", "brown_terracotta",
@@ -4324,6 +4325,11 @@ class StoneSiteBlocked(EnvBlocked):
         return self.canopy_cell is not None and _is_valid_pos3(pos) and block_cell(pos) == self.canopy_cell
 
 
+def _stone_stair_cell(pos) -> tuple[int, int, int]:
+    # 泥巴、灵魂沙等 7/8 高碰撞盒仍占脚下整格。
+    return math.floor(pos[0]), math.floor(pos[1] + 0.15), math.floor(pos[2])
+
+
 def _is_unsupported_stone_stance(ex: "Executor", cur: list[float], vc, dim: str) -> bool:
     if bare(dim) != "overworld":
         return False
@@ -4331,15 +4337,19 @@ def _is_unsupported_stone_stance(ex: "Executor", cur: list[float], vc, dim: str)
     under_y = math.floor(cur[1] - 0.01)
     names = section_names(ex.client, ((x, under_y - depth, z) for depth in range(4)),
                           dimension=dim, force=True, reason="采石挂起前核对脚下树冠与悬空")
+    canopy = False
     for depth in range(4):
         name = _probe_block_name(ex, [x, under_y - depth, z], vc=vc, dim=dim, force=True, names=names)
-        # 高度本身不算证据；高处直接踩在叶子上，或脚下四格都已确认无实底。
-        if name and name.endswith("_leaves"):
-            if depth == 0 and cur[1] >= 95.0:
+        leaves = bool(name and name.endswith("_leaves"))
+        if depth == 0 and (leaves or name == "mangrove_roots"):
+            canopy = True
+        elif canopy:
+            if leaves or is_clear_space(name) or name in WATER_BLOCKS:
+                card_hit("C-393", "叶面或红树根下四格内有断层，按树冠悬空处理")
                 return True
-        elif not is_clear_space(name):
+        elif not leaves and not is_clear_space(name):
             return False
-    return True
+    return not canopy
 
 
 @register
@@ -4362,6 +4372,7 @@ class MineStone(Skill):
     _STONE_COOLDOWN_S = 180.0
     _STAIR_STEP_LIMIT = 10
     _STAIR_FLUIDS = WATER_BLOCKS | {"kelp", "kelp_plant", "seagrass", "tall_seagrass", "lava", "flowing_lava"}
+    _DRY_DIGDOWN_GROUND = ("grass_block", "dirt", "mud", "coarse_dirt", "sandstone", "terracotta", "clay", "stone")
     _FALLING_BLOCKS = frozenset({"sand", "red_sand", "gravel"})
     _ORDINARY_ROCK = frozenset((*STONE_Targets, "andesite", "diorite", "granite", "tuff"))
     _CHEAP_PICKS = ("copper_pickaxe", "stone_pickaxe")
@@ -4458,9 +4469,11 @@ class MineStone(Skill):
                 card_hit("C-204", "缺少合规镐，保留实测矿块并跳过开挖")
                 return False
             yield from prepare_mining_pick(ex, state, allowed=frozenset((pick,)))
+        elif name in PEEL_SURFACE:
+            if name in _MUD_PEEL:
+                card_hit("C-393", "阶梯剥离泥土覆盖层，不切换到镐")
         elif (
-            name not in PEEL_SURFACE
-            and name not in ("sand", "red_sand", "gravel", "clay", "snow", "snow_layer", "snow_block", "powder_snow", "leaves")
+            name not in ("sand", "red_sand", "gravel", "snow", "snow_layer", "snow_block", "powder_snow", "leaves")
             and not name.endswith("_leaves")
         ):
             yield from self._prepare_pickaxe(ex, state, ordinary=name in self._ORDINARY_ROCK, reserve=reserve)
@@ -4553,6 +4566,66 @@ class MineStone(Skill):
                 card_hit("C-198", "预检矿种所需镐级不足，未开挖即换列")
                 return False
         return True
+
+    def _stair_start_dirs(self, ex, state, start, vc, dim, memo, stair_columns):
+        ix, fy, iz = start
+        if has_terrain_view(ex.client):
+            names = section_names(
+                ex.client, (cell for dx, dz in CARDINALS
+                            for cell in self._stair_cells(ix + dx, fy - 1, iz + dz, start)),
+                dimension=dim, reason="采石四向开阶候选地形与矿种",
+            )
+        else:
+            names = _prefetch_blocks(
+                ex, vc, [(ix + dx, fy + k, iz + dz) for dx, dz in CARDINALS for k in (-2, 0, 2)],
+                dim, reason="采石四向开阶候选地形与矿种",
+            )
+        for dx, dz in CARDINALS:
+            sx, sz = ix + dx, iz + dz
+            cell = (sx, fy - 1, sz)
+            if ((sx, sz) in stair_columns
+                    or self._stone_cell_protected(state, cell, "开阶选向跳过活跃熔炉租约列", stair=True)
+                    or (vc and vc.is_unreachable(_STONE_STAND_CACHE, cell, dimension=dim))
+                    or memo.is_blocked(cell, dimension=dim, unreachable_cooldown_s=0)):
+                continue
+            blocks = self._read_safe_stair_column(ex, sx, fy - 1, sz, vc, dim, prev_cell=start, names=names)
+            if blocks is not None and self._stair_column_has_tools(ex, state, sx, fy - 1, sz, dim, blocks):
+                yield dx, dz
+
+    def _dry_digdown_landing(self, ex, site, vc, dim, *, force=False) -> bool:
+        x, y, z = site
+        floor, head = (x, y - 1, z), (x, y + 1, z)
+        blocks = terrain_blocks(
+            ex.client, [floor, site, head], cache=vc, dimension=dim, force=force, opaque=False,
+            need_props=True, require_snapshot=True, reason="采石干地起阶点承重、净空与流体",
+        )
+        return (
+            bare(blocks[floor].get("name")) in self._DRY_DIGDOWN_GROUND
+            and is_clear_space(blocks[site]) and is_clear_space(blocks[head])
+            and not any(matches_fluid(block, self._STAIR_FLUIDS) for block in blocks.values())
+        )
+
+    def _find_dry_digdown_site(self, ex, state, cur, vc, dim, memo, stair_columns, tried, *, radius=14):
+        """Rank observed solid terrain by height, then distance; reject wet or unworkable starts."""
+        found = ex.client.find_blocks(types=list(self._DRY_DIGDOWN_GROUND), radius=radius, limit=128)
+        current = _stone_stair_cell(cur)
+        ranked = []
+        for row in found.get("blocks") or ():
+            if not _is_valid_pos3(pos := row.get("pos")) or pos[1] < 63:
+                continue
+            x, y, z = block_cell(pos)
+            site = (x, y + 1, z)
+            if (site == current or site in tried or (x, z) in stair_columns
+                    or self._stone_cell_protected(state, site, "寻干地跳过活跃熔炉租约落点")
+                    or (vc and vc.is_unreachable(_STONE_STAND_CACHE, site, dimension=dim))
+                    or memo.is_blocked(site, dimension=dim, unreachable_cooldown_s=0)):
+                continue
+            ranked.append((-y, math.hypot(x + 0.5 - cur[0], z + 0.5 - cur[2]), site))
+        for _, _, site in sorted(ranked):
+            if (self._dry_digdown_landing(ex, site, vc, dim)
+                    and next(self._stair_start_dirs(ex, state, site, vc, dim, memo, stair_columns), None) is not None):
+                return site
+        return None
 
     def _dig_stair_block(self, ex, state, pos, name, vc, dim, *, check_stair) -> Generator[dict, None, dict | None]:
         def prepare():
@@ -4708,11 +4781,11 @@ class MineStone(Skill):
             and not memo.is_blocked(pos, dimension=dim)
         )
 
-    def _surface_candidates(self, state, st, cur, cur_cell, stones, memo, bad_positions, vc, dim, *, local_only):
+    def _surface_candidates(self, ex, state, st, cur, cur_cell, stones, memo, bad_positions, vc, dim, *, local_only):
         ranked = []
         for pos in stones:
             y = pos[1]
-            if y < cur[1] - 1.5 or _is_under_feet(cur, pos):
+            if y < cur[1] - 2.0 or _is_under_feet(cur, pos):
                 continue
             dist = eye_to_block_dist(st, pos)
             if local_only and dist > DIG_EYE_REACH:
@@ -4721,6 +4794,10 @@ class MineStone(Skill):
                 continue
             if not self._stone_available(state, pos, memo, bad_positions, vc, dim, cur_cell):
                 continue
+            if y < cur[1] - 1.5:
+                if dist > DIG_EYE_REACH or not can_reach_block(ex, st, pos, reach=DIG_EYE_REACH):
+                    continue
+                card_hit("C-393", "眼距与视线已确认，纳入脚斜下方的浅石")
             ranked.append((dist, pos))
         ranked.sort(key=lambda item: item[0])
         return [pos for _, pos in ranked]
@@ -4894,10 +4971,10 @@ class MineStone(Skill):
 
         def require_dry_stair_stance(status):
             nonlocal stair_origin
-            if status.get("in_water") or status.get("submerged"):
+            if status.get("in_water") or status.get("submerged") or status.get("in_lava"):
                 stair_origin = None
-                card_hit("C-369", "采石检测到角色入水，停止阶梯作业并交还安全层")
-                raise Replan("采石阶梯作业中角色已入水，停止下探")
+                card_hit("C-369", "采石检测到角色入水或岩浆，停止阶梯作业并交还安全层")
+                raise Replan("采石阶梯作业中角色已入水或岩浆，停止下探")
 
         def approach_stone(stone, dest, *, rng):
             nonlocal surface_move_fails, start_local_stair, stair_origin
@@ -4955,22 +5032,23 @@ class MineStone(Skill):
                         st, cur = self._refresh_dry_surface_stance(ex, state)
                         dim = _dim_of(st)
                         cur_cell = (math.floor(cur[0]), math.floor(cur[1]), math.floor(cur[2]))
+            stair_cell = _stone_stair_cell(cur)
             if stair_origin is not None:
                 ox, oy, oz, dx, dz = stair_origin
                 prev = stair_step - 1
-                if cur_cell != (ox + prev * dx, oy - prev, oz + prev * dz):
+                if stair_cell != (ox + prev * dx, oy - prev, oz + prev * dz):
                     stair_origin = None
 
             local_only = surface_move_fails >= self._SURFACE_FAIL_LIMIT
             cands = []
             if start_local_stair:
-                # 第二次远距失败之后，不扫石也不追逐下一个露头，直接从实测站位开阶梯。
+                # 远距失败或已抵达干地后，跳过露头搜索，直接从实测站位开阶梯。
                 start_local_stair = False
             else:
                 if (scan_origin is not None and dim == scan_origin[0]
                         and math.hypot(cur[0] - scan_origin[1], cur[2] - scan_origin[2]) <= 4.0):
                     cands = self._surface_candidates(
-                        state, st, cur, cur_cell, stones, memo, bad_positions, vc, dim, local_only=local_only,
+                        ex, state, st, cur, cur_cell, stones, memo, bad_positions, vc, dim, local_only=local_only,
                     )
                 if not cands:
                     found = ex.client.find_blocks(types=list(STONE_Targets), radius=24, limit=48)
@@ -4978,7 +5056,7 @@ class MineStone(Skill):
                     stones = [list(pos) for b in found.get("blocks") or [] if _is_valid_pos3(pos := b.get("pos"))]
                     scan_origin = (dim, cur[0], cur[2])
                     cands = self._surface_candidates(
-                        state, st, cur, cur_cell, stones, memo, bad_positions, vc, dim, local_only=local_only,
+                        ex, state, st, cur, cur_cell, stones, memo, bad_positions, vc, dim, local_only=local_only,
                     )
             target = cands[0] if cands else None
 
@@ -4988,38 +5066,17 @@ class MineStone(Skill):
                         return
                     raise last_unconfirmed
                 require_dry_stair_stance(st)
+                can_open_stair = True
                 if stair_origin is None and stair_steps_taken < self._STAIR_STEP_LIMIT:
-                    ix, fy, iz = math.floor(cur[0]), math.floor(cur[1]), math.floor(cur[2])
+                    ix, fy, iz = stair_cell
                     stair_columns.add((ix, iz))
-                    if has_terrain_view(ex.client):
-                        names = section_names(
-                            ex.client, (cell for dx, dz in CARDINALS
-                                        for cell in self._stair_cells(ix + dx, fy - 1, iz + dz, cur_cell)),
-                            dimension=dim, reason="采石四向开阶候选地形与矿种",
-                        )
-                    else:
-                        names = _prefetch_blocks(
-                            ex, vc, [(ix + dx, fy + k, iz + dz) for dx, dz in CARDINALS for k in (-2, 0, 2)],
-                            dim, reason="采石四向开阶候选地形与矿种",
-                        )
-                    safe_stair_dirs: list[tuple[int, int]] = []
-                    for dx, dz in ((1, 0), (-1, 0), (0, 1), (0, -1)):
-                        sx1, sz1 = ix + dx, iz + dz
-                        cell = (sx1, fy - 1, sz1)
-                        if ((sx1, sz1) in stair_columns
-                                or self._stone_cell_protected(state, cell, "开阶选向跳过活跃熔炉租约列", stair=True)
-                                or (vc and vc.is_unreachable(_STONE_STAND_CACHE, cell, dimension=dim))
-                                or memo.is_blocked(cell, dimension=dim, unreachable_cooldown_s=0)):
-                            continue
-                        blocks = self._read_safe_stair_column(ex, sx1, fy - 1, sz1, vc, dim, prev_cell=cur_cell, names=names)
-                        if blocks is not None and self._stair_column_has_tools(ex, state, sx1, fy - 1, sz1, dim, blocks):
-                            safe_stair_dirs.append((dx, dz))
-                    if safe_stair_dirs and self.args["night_fallback"] and is_night_pickaxe_window(st):
+                    safe_stair_dirs = list(self._stair_start_dirs(ex, state, stair_cell, vc, dim, memo, stair_columns))
+                    if self.args["night_fallback"] and is_night_pickaxe_window(st):
                         state.refresh_inventory(ex.client)
-                        if iron_pick_status(state) != "ok":
+                        can_open_stair = iron_pick_status(state) == "ok"
+                        if safe_stair_dirs and not can_open_stair:
                             card_hit("C-328", "铁级镐不足，夜间兜底采石不开新长梯")
-                            safe_stair_dirs.clear()
-                    if safe_stair_dirs:
+                    if safe_stair_dirs and can_open_stair:
                         chosen_dir = safe_stair_dirs[0]
                         if callable(column_touches_natural_cave) and len(safe_stair_dirs) > 1:
                             non_cave_dir = next(
@@ -5034,6 +5091,8 @@ class MineStone(Skill):
                             if non_cave_dir is not None:
                                 chosen_dir = non_cave_dir
                         stair_origin, stair_step = (ix, fy, iz, chosen_dir[0], chosen_dir[1]), 1
+                        if fy != cur_cell[1]:
+                            card_hit("C-393", "以非整高地面的上方整格为起点开阶")
                 if stair_origin is not None and stair_steps_taken < self._STAIR_STEP_LIMIT:
                     ox, ofy, oz, dx, dz = stair_origin
                     sx, sy, sz = ox + stair_step * dx, ofy - stair_step, oz + stair_step * dz
@@ -5044,12 +5103,12 @@ class MineStone(Skill):
                                 and not (vc and vc.is_unreachable(_STONE_STAND_CACHE, cell, dimension=dim))
                                 and not memo.is_blocked(cell, dimension=dim, unreachable_cooldown_s=0))
                     stair_blocks = self._read_safe_stair_column(
-                        ex, sx, sy, sz, vc, dim, prev_cell=cur_cell, force=True,
+                        ex, sx, sy, sz, vc, dim, prev_cell=stair_cell, force=True,
                     ) if eligible else None
                     if stair_blocks is not None and (
                         stair_step == 1 or self._stair_column_has_tools(ex, state, sx, sy, sz, dim, stair_blocks)
                     ):
-                        prev_cell = cur_cell
+                        prev_cell = stair_cell
 
                         def check_stair(status, *, recheck_column=False, observed_block=None):
                             nonlocal stair_origin
@@ -5166,16 +5225,16 @@ class MineStone(Skill):
                             continue
                         check_stair(state.refresh_status(ex.client, max_age_s=0), recheck_column=True)
                         step_dest = [sx + 0.5, float(sy), sz + 0.5]
-                        start_cell = tuple(map(math.floor, state.pos))
+                        start_cell = _stone_stair_cell(state.pos)
                         move = self._move(ex, step_dest, rng=1, timeout=self._STAIR_TIMEOUT_S)
                         yield move
-                        require_dry_stair_stance(state.refresh_status(ex.client, max_age_s=0))
+                        after, landed = _refresh_stance(ex, state)
+                        require_dry_stair_stance(after)
                         if "error_code" in move:
                             stair_origin = None
                             vc and vc.mark_unreachable(_STONE_STAND_CACHE, cell, dimension=dim)
                             continue
-                        landed = move["result"].get("pos") or state.pos
-                        if start_cell == prev_cell and tuple(map(math.floor, landed)) == (sx, sy, sz):
+                        if start_cell == prev_cell and _stone_stair_cell(landed) == cell:
                             px, py, pz = prev_cell
                             record_mine_trail(
                                 state, ((px + 0.5, float(py), pz + 0.5), step_dest),
@@ -5209,6 +5268,29 @@ class MineStone(Skill):
                         stone, dest = shallow
                         approach_moves += 1
                         yield approach_stone(stone, dest, rng=1)
+                        continue
+                if (can_open_stair and stair_steps_taken < self._STAIR_STEP_LIMIT and approach_moves < 3
+                        and bare(dim) == "overworld" and st.get("on_ground") and not st.get("in_vehicle")):
+                    site = self._find_dry_digdown_site(ex, state, cur, vc, dim, memo, stair_columns, tried_approaches)
+                    if site is not None:
+                        tried_approaches.add(site)
+                        approach_moves += 1
+                        x, y, z = site
+                        dest = [x + 0.5, float(y), z + 0.5]
+                        card_hit("C-393", "本地无安全下阶列，移动到已核验的干地起阶点")
+                        move = self._move(ex, dest, rng=0, timeout=self._APPROACH_TIMEOUT_S)
+                        yield move
+                        after, landed = _refresh_stance(ex, state)
+                        require_dry_stair_stance(after)
+                        if (_dim_of(after) != dim or not after.get("on_ground") or after.get("in_vehicle")
+                                or after.get("alive") is False or after.get("ready") is False):
+                            raise Replan("寻干地后未确认同维度稳定落地，停止采石")
+                        if _stone_stair_cell(landed) == site:
+                            if not self._dry_digdown_landing(ex, site, vc, dim, force=True):
+                                raise Replan("寻干地落脚点已不适合开阶，停止采石")
+                            start_local_stair = True
+                        elif vc is not None:
+                            vc.mark_unreachable(_STONE_STAND_CACHE, site, dimension=dim)
                         continue
                 canopy_cell = cur_cell if _is_unsupported_stone_stance(ex, cur, vc, dim) else None
                 card_hit("C-125", "采石与浅层接近无安全路线，按区块挂起采石")
