@@ -102,10 +102,11 @@ from .subgoals import item_available, tool_ready
 from .starter_skills import (
     CRAFT_TABLE_WORKSITE,
     CraftGear, CraftTableStanceBlocked,
-    MineStone, NightStarterStoneBlocked, ScoutIsland, StoneSiteBlocked,
+    GatherWood, MineStone, NightStarterStoneBlocked, ScoutIsland, StoneSiteBlocked,
     PROTECTED_ZONES, can_afford_gear, eat_threat_reason, has_known_table, total_cobble, total_logs, total_planks,
     same_scout_recovery_area,
 )
+from .wood_canopy import CanopyLogRouteBlocked
 
 if TYPE_CHECKING:
     from .strategy import StrategyOrchestrator
@@ -708,6 +709,13 @@ class _EnvironmentBlock:
             return None if self._left_region(failure.position, current) else failure
         error, previous = failure.error, failure.observation
         wake_on = error.wake_on
+        if isinstance(error, CanopyLogRouteBlocked):
+            if error.landed_outside(state, status):
+                if not read_only:
+                    card_hit("C-209", "确认站稳并离开旧树冠，提前重开补木")
+                return None
+            if state.world_scope() != error.scope:
+                return None
         if wake_on == "cooldown":
             return None if self.clock() >= previous else failure
         if wake_on == "dry_ground":
@@ -2268,6 +2276,13 @@ class RulePlanner:
                 if self.target_goal:
                     card_hit("C-432", "重生缺装且近处有可取补给，保留目标并优先取箱")
                 return PlanDecision(wd, "rule", "重生/缺装回营地箱取装备")
+        wood_block = self.environment_block(GatherWood.goal)
+        if (not night or night_safe) and isinstance(wood_block, CanopyLogRouteBlocked):
+            scout = self._try_make("scout_island", {"radius": 12}, state)
+            if isinstance(scout, ScoutIsland):
+                scout.wood_descent = wood_block
+                card_hit("C-209", "同冠两簇受阻，交给 ScoutIsland 安全短降")
+                return PlanDecision(scout, "rule", "补木受阻，从旧树冠安全短降", environment_recovery=True)
         if self.target_goal:
             return None
 

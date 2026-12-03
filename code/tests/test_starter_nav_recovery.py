@@ -9,6 +9,7 @@
 """
 from __future__ import annotations
 
+from dataclasses import replace
 import math
 from typing import Any, Callable, Iterator, Optional, Sequence
 import unittest
@@ -16,6 +17,7 @@ from unittest.mock import patch
 
 from mcagent.client import ApiError
 from mcagent.loop import reset_world_memo
+from mcagent.loop.goals import GOAL_MAP
 from mcagent.loop.policy import RulePlanner
 from mcagent.loop.starter_skills import (
     KNOWN_TABLES,
@@ -711,6 +713,122 @@ class ScoutCanopyDescentTests(unittest.TestCase):
         _COOLDOWN.clear()
         self.addCleanup(reset_world_memo)
         self.addCleanup(_COOLDOWN.clear)
+
+    def test_wood_stalls_handoff_to_scout_until_confirmed_descent(self):
+        first, neighbor, second = (5, 111, 0), (6, 111, 0), (-6, 111, 0)
+        same_crown = (1.5, 116, 0.5)
+        lower, other_approach = (3.5, 113, 0.5), (-3.5, 113, 0.5)
+        world = NavRecoverySkillWorld(
+            pos=(0.5, 115, 0.5),
+            blocks={
+                (0, 114, 0): "oak_leaves", (1, 115, 0): "oak_leaves",
+                (2, 114, 0): "oak_leaves", (3, 112, 0): "grass_block",
+                (-4, 112, 0): "grass_block",
+                (5, 110, 0): "dirt", (6, 110, 0): "dirt", (-6, 110, 0): "dirt",
+                first: "oak_log", neighbor: "oak_log", second: "birch_log",
+            },
+            move_failures={lower: ["stalled"], other_approach: "stalled"},
+        )
+        world.st.update(dimension="overworld", is_day=True)
+        ex, state = world.session()
+        wood, scout = make("gather_wood", {"count": 1}), make("scout_island")
+        prep_wood = replace(GOAL_MAP["prep_wood"], skill_args=(("count", 1),))
+        planner = RulePlanner(ledger=(prep_wood,), registry={s.name: type(s) for s in (wood, scout)})
+
+        def recover(ex, state, **kwargs):
+            yield rec("move_to_recover", ex.move_to(pos=same_crown), pos=same_crown)
+
+        with patch.object(nav, "recover_move", side_effect=recover):
+            with self.assertRaises(EnvBlocked) as blocked:
+                drive(wood, ex, state)
+        self.assertEqual(
+            [tuple(args["pos"]) for op, args in world.calls if op == "move_to"],
+            [lower, same_crown, other_approach],
+        )
+        planner.record_environment_block(wood, blocked.exception, state)
+
+        # An inventory change and an airborne position below the crown are not landings.
+        state.set_status({**state.st, "pos": list(lower), "on_ground": False})
+        planner.refresh_environment_blocks(state)
+        self.assertIsNotNone(planner.environment_block(wood.goal))
+        state.set_status({**state.st, "pos": list(same_crown), "on_ground": True})
+        state.set_inventory({"items": [{"name": "dirt", "count": 1}]})
+        choice = planner.choose(state)
+        self.assertEqual(choice.skill.name, scout.name)
+        self.assertTrue(choice.environment_recovery)
+
+        # A step back to Y115 is still the original crown; continue to supported Y113.
+        world.calls.clear()
+        drive(choice.skill, ex, state)
+        self.assertEqual(
+            [tuple(args["pos"]) for op, args in world.calls if op == "move_to"],
+            [(2.5, 115, 0.5), lower],
+        )
+        self.assertEqual(state.pos, list(lower))
+        world.calls.clear()
+        wood = planner.choose(state).skill
+        self.assertEqual(wood.name, "gather_wood")
+        drive(wood, ex, state)
+        self.assertNotIn(first, world.blocks)
+        self.assertFalse(any(op == "move_to" for op, _ in world.calls))
+
+    def test_wood_skips_same_crown_cluster_on_a_new_run(self):
+        log, neighbor = (5, 110, 0), (6, 110, 0)
+        approach, same_crown = (3.5, 113, 0.5), (1.5, 116, 0.5)
+        world = NavRecoverySkillWorld(
+            pos=(0.5, 115, 0.5),
+            blocks={
+                (0, 114, 0): "oak_leaves", (1, 115, 0): "oak_leaves", (3, 112, 0): "grass_block",
+                (5, 109, 0): "dirt", (6, 109, 0): "dirt",
+                log: "oak_log", neighbor: "oak_log",
+            },
+            move_failures={approach: "stalled"},
+        )
+        ex, state = world.session()
+
+        def recover(ex, state, **kwargs):
+            yield rec("move_to_recover", ex.move_to(pos=same_crown))
+
+        with patch.object(nav, "recover_move", side_effect=recover):
+            with self.assertRaises(Replan):
+                drive(make("gather_wood", {"count": 1}), ex, state)
+        self.assertEqual([tuple(args["pos"]) for op, args in world.calls if op == "move_to"], [approach, same_crown])
+        world.calls.clear()
+        with self.assertRaisesRegex(EnvBlocked, "原木候选仍在寻路冷却"):
+            drive(make("gather_wood", {"count": 1}), ex, state)
+        self.assertFalse(any(op == "move_to" for op, _ in world.calls))
+
+    def test_wood_digs_directly_when_same_crown_recovery_opens_sightline(self):
+        log = (1, 111, 0)
+        landing = (2.2, 114, 0.5)
+        world = NavRecoverySkillWorld(
+            pos=(0.5, 115, 0.5),
+            blocks={
+                (0, 114, 0): "oak_leaves", (2, 113, 0): "oak_leaves",
+                log: "oak_log", (1, 110, 0): "dirt",
+            },
+            move_failures={log: "stalled"},
+        )
+        ex, state = world.session()
+
+        # The reach wrapper skips a direct route at this height difference.
+        # Inject its already-recorded stall to isolate the caller's post-recovery reach check.
+        def stalled_approach(ex, state, target, **kwargs):
+            try:
+                ex.move_to(pos=target)
+            except Replan as err:
+                yield rec("move_to", pos=target, error_code="stalled")
+                return {"ok": False, "error": err}
+            self.fail("expected the injected move to stall")
+
+        def recover(ex, state, **kwargs):
+            yield rec("move_to_recover", ex.move_to(pos=landing))
+
+        with (patch("mcagent.loop.starter_skills.move_or_fallback", side_effect=stalled_approach),
+              patch.object(nav, "recover_move", side_effect=recover)):
+            drive(make("gather_wood", {"count": 1}), ex, state)
+        self.assertEqual(state.count("oak_log"), 1)
+        self.assertEqual([tuple(args["pos"]) for op, args in world.calls if op == "move_to"], [log, landing])
 
     def test_scout_height_window_uses_standing_height(self):
         world = NavRecoverySkillWorld(

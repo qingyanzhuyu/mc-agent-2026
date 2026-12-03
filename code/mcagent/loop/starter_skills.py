@@ -67,6 +67,7 @@ from ..skills.sightline import (
 from ..skills.voxel_cache import client_get_blocks_batch, get_cached_blocks
 from ..skills.workstations import reclaim_field_station
 from ..skills.world_memo import WorldResourceMemo, memo_for, reset_all_world_memos, structure_tags_for
+from . import wood_canopy
 from .gear_table_wait import gear_table_block, suspend_gear_table
 
 if TYPE_CHECKING:
@@ -1246,6 +1247,7 @@ class ScoutIsland(Skill):
     goal = "explore:island"
     cooldown_s = 12.0
     verified = "live"
+    wood_descent: wood_canopy.CanopyLogRouteBlocked | None = None
 
     _idle_recovery: Optional[tuple[tuple[str, int, int], tuple[int, int, int], Callable[[], None], Optional[EnvBlocked]]] = None
 
@@ -1587,7 +1589,20 @@ class ScoutIsland(Skill):
                                  if (y := levels.get((x + ax, z + az))) is not None and y < fy)
                 elif level is not None:
                     drops.add((x, level, z))
-            for x, y, z in sorted(drops, key=lambda p: (p[1], abs(p[0] - ix) + abs(p[2] - iz), p))[:3]:
+
+            def descent_order(p):
+                if handoff is None:
+                    progress = 0
+                elif not wood_canopy.same_canopy(handoff.origin, (p[0] + 0.5, p[1], p[2] + 0.5)):
+                    progress = 0
+                else:
+                    # Prefer a one-block drop with a known onward step over bouncing back onto a dead end.
+                    progress = 1 if any(
+                        0 < p[1] - levels.get((p[0] + dx, p[2] + dz), p[1]) <= 3 for dx, dz in dirs
+                    ) else 2
+                return progress, p[1], abs(p[0] - ix) + abs(p[2] - iz), p
+
+            for x, y, z in sorted(drops, key=descent_order)[:3]:
                 dest = [x + 0.5, float(y), z + 0.5]
                 try:
                     moved = _bounded_move_to(ex, dest, rng=0.4, timeout=8.0)
@@ -1609,6 +1624,17 @@ class ScoutIsland(Skill):
                 if cell != (ix, fy, iz):
                     return False
             return False
+
+        handoff = self.wood_descent
+        if handoff is not None:
+            # A one-block step may lead to another safe step but does not reopen wood by itself.
+            for _ in range(2):
+                if state.world_scope() != handoff.scope or not (yield from _try_canopy_descent()):
+                    break
+                if handoff.landed_outside(state, st):
+                    card_hit("C-209", "ScoutIsland 经已核验的短降落点离开旧树冠")
+                    return
+            raise Replan("未确认离开旧树冠，停止短降")
 
         def _try_staircase_climb_out(
             *,
@@ -2775,6 +2801,10 @@ class GatherWood(Skill):
             dim = _dim_of(st)
             cur_cell = (math.floor(cur[0]), math.floor(cur[1]), math.floor(cur[2]))
             vc and vc.clear_stance_blacklist_if_moved(cur)
+            canopy_stalls = wood_canopy.active_stalls(state, cur) if not wet else ()
+
+            def canopy_cooling(pos) -> bool:
+                return any(stall.covers(pos) for stall in canopy_stalls) and not _can_dig_wood(ex, st, pos)
 
             now = time.monotonic()
             reused_scan = not (
@@ -2792,6 +2822,8 @@ class GatherWood(Skill):
                 ex, state, st, cur, dim, memo, vc, cur_cell, bad_positions, cached_near_blocks, resolved_bases,
                 direct_only=wet,
             )
+            if canopy_stalls:
+                cands = [b for b in cands if not canopy_cooling(b["pos"])]
 
             memo_fallback = not wet and not cands
             expand_high = not wet and bool(cached_near_blocks) and all(
@@ -2808,17 +2840,21 @@ class GatherWood(Skill):
                 expanded, live_keys = _collect_live_woods(
                     ex, state, st, cur, dim, memo, vc, cur_cell, bad_positions, cached_r64_blocks, resolved_bases,
                 )
+                if canopy_stalls:
+                    expanded = [b for b in expanded if not canopy_cooling(b["pos"])]
                 low_trunks = [b for b in expanded if abs(b["pos"][1] - cur[1]) <= _WOOD_LOW_TRUNK_DY] if expand_high else []
                 cands = low_trunks or (expanded if memo_fallback else cands)
             if memo_fallback:
                 cooled_wood = vc is not None and any(
                     vc.is_unreachable(self.name, pt, dimension=dim, stance_cell=cur_cell) for pt in live_keys
                 )
+                if canopy_stalls:
+                    cooled_wood |= any(canopy_cooling(pt) for pt in live_keys)
                 for entry in memo.query("wood", dimension=dim, origin=st, include_unreachable=True):
                     pt = entry.pos
                     if pt in live_keys or pt in bad_positions or _is_under_feet(cur, pt) or _is_protected(pt):
                         continue
-                    if vc and vc.is_unreachable(self.name, pt, dimension=dim, stance_cell=cur_cell):
+                    if (vc and vc.is_unreachable(self.name, pt, dimension=dim, stance_cell=cur_cell)) or canopy_cooling(pt):
                         cooled_wood = True
                         continue
                     if memo.is_blocked(pt, dimension=dim, category="wood"):
@@ -2920,6 +2956,10 @@ class GatherWood(Skill):
                 if remote_memo or not _can_dig_wood(ex, st, target):
                     move_site = (dim, block_cell(cur))
                     high_target = t_key[1] - move_site[1][1] > 2
+                    canopy_scope = (
+                        state.world_scope() if bare(dim) == "overworld" and cur[1] - t_key[1] >= 4
+                        and wood_canopy.dry_landed(st) else None
+                    )
                     try:
                         approach = log_base_stance(
                             ex, state, target, protected=lambda p: _is_protected(p, state=state),
@@ -2966,51 +3006,91 @@ class GatherWood(Skill):
                         recover_step = no_path_count == 2 and not used_recovery
                         recover_stance = (code == "stalled" and not used_recovery and not high_target
                                           and state.st.get("on_ground") is not False)
+                        # Use the request origin, not the stance a stalled path or recovery left us on.
+                        canopy_origin = None
+                        if code in _WOOD_STALL_CODES and not submerged and canopy_scope is not None:
+                            if state.world_scope() != canopy_scope:
+                                raise
+                            x, y, z = move_site[1]
+                            if any(wood_canopy.same_canopy(stall.origin, cur) for stall in canopy_stalls) or (
+                                (_probe_block_name(ex, (x, y - 1, z), vc=vc, dim=dim) or "").endswith("_leaves")
+                            ):
+                                canopy_origin = tuple(cur)
+                        recovering = recover_stance or recover_step
                         escaped = False
                         try:
-                            if recover_stance or recover_step:
+                            if recovering:
                                 recover_st, cur = _refresh_stance(ex, state)
                                 if not nav._wet(recover_st):
                                     used_recovery = True
                                     if recover_step:
                                         escaped = yield from self._climb_path_failure_step(ex, state, move_cell)
                                     else:
+                                        if canopy_origin is not None and state.world_scope() != canopy_scope:
+                                            raise
                                         escaped, _ = yield from _run_nav_recovery(ex, state, cur, dest=target, stalled=True)
                         finally:
-                            if not escaped:
+                            if not escaped and canopy_origin is None:
                                 self._cool_move_target(
                                     memo, vc, bad_positions, t_key, dim, code, chosen["name"],
                                     high_target=high_target, submerged=submerged,
                                 )
-                        if escaped:
-                            # 卡的是旧站位而非目标；已确认移位，可从新站位重新选目标。
-                            consecutive_stalls, move_stall_site = 0, None
-                            stalled_site = None
-                            no_path_cell, no_path_count = None, 0
-                            scan_pos = None
-                            continue
-                        last_nav_err = e
-                        if code in _WOOD_STALL_CODES:
-                            consecutive_stalls = consecutive_stalls + 1 if move_stall_site == move_site else 1
-                            move_stall_site = move_site
-                        else:
-                            consecutive_stalls, move_stall_site = 0, None
-                        if consecutive_stalls >= 2:
-                            memo.advance_spiral_cursor(dimension=dim)
-                            end_st, _ = _refresh_stance(ex, state)
-                            if nav._wet(end_st):
+                        direct_dig = False
+                        if canopy_origin is not None:
+                            # Recovery refreshes the stance after its last action.
+                            st = state.st if recovering else _refresh_stance(ex, state)[0]
+                            if st.get("on_ground") is False:
+                                st = settle_dry_landing(ex, state)
+                            if state.world_scope() != canopy_scope or not wood_canopy.dry_landed(st):
+                                raise
+                            cur = st["pos"]
+                            direct_dig = not _is_under_feet(cur, target) and _can_dig_wood(ex, st, target)
+                            if direct_dig:
+                                reused_scan = True  # Recheck the log before digging from the new stance.
+                                moved_for_target = True
+                                card_hit("C-209", "恢复后视线与眼距已可直接砍伐，不再寻路")
+                            elif wood_canopy.same_canopy(canopy_origin, cur):
+                                escaped = False
+                                prior = wood_canopy.remember_stall(state, canopy_origin, t_key, cur)
+                                card_hit("C-209", "低处树簇寻路失败后仍在同冠，保留出发邻域冷却")
+                                if prior is not None:
+                                    memo.advance_spiral_cursor(dimension=dim)
+                                    card_hit("C-209", "同冠第二个树簇失败，挂起补木直到安全离冠或冷却到期")
+                                    raise wood_canopy.CanopyLogRouteBlocked(state, prior) from e
+                            else:
+                                escaped = True
+                        if not direct_dig:
+                            if escaped:
+                                # 卡的是旧站位而非目标；已确认移位，可从新站位重新选目标。
                                 consecutive_stalls, move_stall_site = 0, None
+                                stalled_site = None
+                                no_path_cell, no_path_count = None, 0
+                                scan_pos = None
                                 continue
-                            break
-                        continue
-                    _check_local_action(result)
-                    moved_for_target = True
-                    consecutive_stalls, move_stall_site = 0, None
-                    no_path_cell, no_path_count = None, 0
-                    st, cur = _refresh_stance(ex, state)
-                    if nav._wet(st):
-                        continue
-                    reachable = _can_dig_wood(ex, st, target)
+                            last_nav_err = e
+                            if code in _WOOD_STALL_CODES:
+                                consecutive_stalls = consecutive_stalls + 1 if move_stall_site == move_site else 1
+                                move_stall_site = move_site
+                            else:
+                                consecutive_stalls, move_stall_site = 0, None
+                            if consecutive_stalls >= 2:
+                                memo.advance_spiral_cursor(dimension=dim)
+                                end_st, _ = _refresh_stance(ex, state)
+                                if nav._wet(end_st):
+                                    consecutive_stalls, move_stall_site = 0, None
+                                    continue
+                                break
+                            continue
+                        reachable = True
+                    else:
+                        _check_local_action(result)
+                        moved_for_target = True
+                        consecutive_stalls, move_stall_site = 0, None
+                        no_path_cell, no_path_count = None, 0
+                        st, cur = _refresh_stance(ex, state)
+                        if nav._wet(st):
+                            continue
+                        reachable = _can_dig_wood(ex, st, target)
                     if not reachable and eye_to_block_dist(st, target) <= FAST_DIG_REACH:
                         yield from _clear_los(ex, state, st, target, max_clear=2, reach=FAST_DIG_REACH, vc=vc, dim=dim, soft_only=True)
                         st, cur = _refresh_stance(ex, state)
