@@ -45,9 +45,10 @@ POST_IRON_CORE_ORDER = (
     "iron_tools", "mine_diamond", "shiny_gear", "obtain_armor",  # card_hit: 无（仅调整静态核心目标顺序）
     "prep_diamond_pickaxe",
     "summon_iron_golem",
-    "form_obsidian", "enter_the_nether", FULL_DIAMOND_ARMOR,
+    "form_obsidian", "enter_the_nether",
 )
-POST_IRON_CORE_GOALS = frozenset((*POST_IRON_CORE_ORDER, "smelt_iron"))
+# Keep the armor goal exempt from side-target evidence checks, not ahead of scoring goals.
+POST_IRON_CORE_GOALS = frozenset((*POST_IRON_CORE_ORDER, FULL_DIAMOND_ARMOR, "smelt_iron"))
 _CORE_PRIORITY = {goal: priority for priority, goal in enumerate(
     reversed((*POST_IRON_CORE_ORDER, "smelt_iron")), start=1,
 )}
@@ -108,7 +109,10 @@ def post_iron_core_active(state, completed_advs):
 
 
 def post_iron_core_priority(goal_id):
-    return _CORE_PRIORITY.get(goal_id, 0)
+    priority = _CORE_PRIORITY.get(goal_id, 0)
+    if goal_id == FULL_DIAMOND_ARMOR and not priority:
+        card_hit("C-859", "全套钻甲按零核心优先级参与排序，不再挂起正分支线")
+    return priority
 
 
 def diamond_goal_priority(root_id, step_id):

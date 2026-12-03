@@ -970,6 +970,33 @@ class FoodAndNightIronTests(unittest.TestCase):
         self.assertEqual(skill.name, "mine_stone", reason)
         self.assertEqual(skill.args["count"], 1)
 
+    def test_blocked_obsidian_releases_fishing_before_unfunded_diamond_armor(self):
+        ids = {"prep_wood", "smelt_iron", "iron_tools", "mine_diamond", "shiny_gear",
+               "prep_diamond_pickaxe", "form_obsidian", "enter_the_nether",
+               "full_diamond_armor", "fishy_business"}
+        planner = CampaignPlanner(strategy="rule", ledger=tuple(g for g in GOALS if g.id in ids),
+                                  clock=lambda: self.now)
+        planner.rules.completed_advancements.update(
+            f"minecraft:story/{goal}" for goal in ("smelt_iron", "iron_tools", "mine_diamond", "shiny_gear")
+        )
+        world = self.ready_stone_world(diamond_pickaxe=1, fishing_rod=1, water_bucket=1, cooked_beef=4)
+        _, state = world.session()
+        inv = world.inventory()
+        next(item for item in inv["items"] if item["name"] == "diamond_pickaxe")["durability"] = [250, 1561]
+        state.set_inventory({**inv, "armor": {"feet": {"name": "diamond_boots"}}})
+
+        self.assertEqual(planner.rule_objective(state).goal_id, "form_obsidian")
+        planner.record_environment_block(
+            make("mine_obsidian", {"count": 1}),
+            EnvBlocked("安全来源耗尽，黑曜石实持 0/1", missing_predicate="safe_obsidian_source",
+                       searched_volume="nearby", wake_on="chunk_moved"),
+            state,
+        )
+        self.assertEqual(planner.rule_objective(state).goal_id, "fishy_business")
+
+        planner.rules.completed_advancements.add("minecraft:husbandry/fishy_business")
+        self.assertEqual(planner.rule_objective(state).goal_id, "full_diamond_armor")
+
     def test_shelter_window_defers_surface_iron_pick_even_at_safe_distance(self):
         world = GridWorld(items={"stone_pickaxe": 1, "iron_ingot": 3, "stick": 2})
         world.st.update(is_day=True, time_of_day=12600, nearest_hostile={"name": "zombie", "dist": 11.5})
