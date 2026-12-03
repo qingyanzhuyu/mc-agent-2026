@@ -168,7 +168,7 @@ class FoodAndNightIronTests(unittest.TestCase):
                 world = self.ready_stone_world(shield=1, **stock)
                 world.st.update(is_day=False, time_of_day=12600)
                 _, state = world.session()
-                self.assert_dispatch(RulePlanner(gate_first_iron=True).choose(state), "smelt_iron")
+                self.assert_dispatch(RulePlanner(gate_first_iron=True).choose(state), "night_shelter")
 
     def test_first_pick_food_and_health_cutoffs_are_inclusive(self):
         for food, hp, name in (
@@ -733,6 +733,7 @@ class FoodAndNightIronTests(unittest.TestCase):
                 world = GridWorld(items={pick: 1, "furnace": 1, "coal": 4, "cobblestone": 57})
                 world.st.update(dimension="overworld", is_day=False, time_of_day=16000)
                 _, state = world.session()
+                memo_for(state).set_mine_shaft((-2, 66, 0), lowest_y=64, lowest_pos=(0, 64, 0), heading=(1, 0))
                 for deepslate, want in ((23, None), (7, None), (6, 1), (0, 7)):
                     with self.subTest(deepslate=deepslate):
                         world.items["cobbled_deepslate"] = deepslate
@@ -853,6 +854,9 @@ class FoodAndNightIronTests(unittest.TestCase):
                 ("legs", "iron_leggings"), ("feet", "golden_boots"),
             )
         }})
+        exposed_skill, _, _ = self.planner.rules._apply_nether_preflight(state, "build_and_enter_portal", {})
+        self.assertIsNone(exposed_skill)
+        memo_for(state).set_mine_shaft((-2, 66, 0), lowest_y=64, lowest_pos=(0, 64, 0), heading=(1, 0))
         skill, reason, _ = self.planner.rules._apply_nether_preflight(state, "build_and_enter_portal", {})
         self.assertEqual(skill.name, "mine_stone", reason)
         self.assertEqual(skill.args["count"], 1)

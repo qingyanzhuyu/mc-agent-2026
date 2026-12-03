@@ -31,7 +31,9 @@ class AsyncObjectiveRevalidationTests(unittest.TestCase):
             self.observer = SoakObserver(self.enterContext(TemporaryDirectory()), ledger=_LEDGER)
 
     def _start(self, goal_id: str, *, is_day: bool = True):
-        state = _fresh_state(is_day=is_day, pos=[123.5, 42.0, -456.5], on_ground=True)
+        state = _fresh_state(
+            is_day=is_day, time_of_day=6000 if is_day else 12550, pos=[123.5, 42.0, -456.5], on_ground=True,
+        )
         state.set_inventory({"items": [
             {"name": name, "count": count} for name, count in {
                 "stone_pickaxe": 1, "stone_sword": 1, "furnace": 1, "coal": 4,
@@ -75,7 +77,7 @@ class AsyncObjectiveRevalidationTests(unittest.TestCase):
 
     def test_in_flight_at_dusk_keeps_rule_goal_until_safe_reply_arrives(self) -> None:
         planner, state, release = self._start("smelt_iron")
-        state.set_status({**state.st, "is_day": False})
+        state.set_status({**state.st, "is_day": False, "time_of_day": 12550})
         at_dusk = planner.select(state, [])
         self.assertEqual((at_dusk.objective_trigger, at_dusk.objective_source), ("day_night_changed", "rule"))
         release.set()
@@ -84,7 +86,7 @@ class AsyncObjectiveRevalidationTests(unittest.TestCase):
 
     def test_reply_finishing_during_dusk_rule_selection_is_not_overwritten(self) -> None:
         planner, state, release = self._start("smelt_iron")
-        state.set_status({**state.st, "is_day": False})
+        state.set_status({**state.st, "is_day": False, "time_of_day": 12550})
         pick_rule = planner._strategy.rule_objective
 
         def finish_before_dispatch(*args, **kwargs):
@@ -101,7 +103,7 @@ class AsyncObjectiveRevalidationTests(unittest.TestCase):
         self.clock.advance(state.config.model_timeout_s + 1.0)
         release.set()
         _wait_worker(planner)
-        state.set_status({**state.st, "is_day": True})
+        state.set_status({**state.st, "is_day": True, "time_of_day": 23600})
         decision = planner.select(state, [])
         self.assertEqual(decision.objective_trigger, "day_night_changed")
         self._assert_adopted(decision, "plant_seed", "day_night_changed", "timeout")
@@ -118,6 +120,7 @@ class AsyncObjectiveRevalidationTests(unittest.TestCase):
         self.clock.advance(state.config.model_timeout_s + 1.0)
         release.set()
         _wait_worker(planner)
+        state.set_status({**state.st, "time_of_day": 16000})
         self._assert_rejected(planner.select(state, []), "当前夜间行动风险过高", "timeout")
 
     def test_late_reply_rechecks_whether_the_skill_can_still_start(self) -> None:

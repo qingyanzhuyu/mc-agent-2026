@@ -992,7 +992,8 @@ class TestContextAndStrategyIntegration(unittest.TestCase):
         self.assertIn(dec_day.objective.goal_id, ("plant_seed", "breed_an_animal"))
 
         clock2.advance(1.0)
-        st_ug.set_status({**st_ug.snapshot(), "is_day": False})
+        memo_for(st_ug).set_mine_shaft((-2, 64, 0), lowest_y=62, lowest_pos=(0, 62, 0), heading=(1, 0))
+        st_ug.set_status({**st_ug.snapshot(), "is_day": False, "pos": [0.5, 62.0, 0.5]})
         dec_night = planner_ug.select(st_ug, [])
         self.assertIsNotNone(dec_night.objective)
         self.assertEqual(dec_night.objective_trigger, "day_night_changed")

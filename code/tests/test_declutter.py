@@ -101,6 +101,8 @@ class PickupDispatchTests(unittest.TestCase):
         for night in (False, True):
             with self.subTest(night=night):
                 ex, state = self.iron_world(night=night).session()
+                if night:
+                    memo_for(state).set_mine_shaft((-2, 66, 0), lowest_y=64, lowest_pos=(0, 64, 0), heading=(1, 0))
                 planner = RulePlanner(target_goal=None if night else "smelt_iron", gate_first_iron=night)
                 decision = planner.choose(state)
                 self.assertEqual(decision.skill.name, "drop_junk", decision.reason)

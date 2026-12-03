@@ -354,6 +354,8 @@ class PreMineWoodTests(unittest.TestCase):
             with self.subTest(status=status, target=target):
                 ex, state = self.state(**status)
                 planner = self.planner(ex, target_goal=target)
+                if status.get("is_day") is False:
+                    memo_for(state).set_mine_shaft((-6, 64, 0), lowest_y=58, lowest_pos=(0, 58, 0), heading=(1, 0))
                 self.assertEqual(planner.select(state, []).skill.name, "smelt_iron")
 
 
@@ -438,6 +440,7 @@ class IronReserveTests(unittest.TestCase):
                 wood = planner.choose_proactive_survival(state).skill
                 self.assertEqual((wood.name, wood.args["night_start"]), ("gather_wood", night))
         underground = self.state(4, night=True, y=40, stone_pickaxe=1)
+        memo_for(underground).set_mine_shaft((-24, 64, 0), lowest_y=40, lowest_pos=(0, 40, 0), heading=(1, 0))
         self.assertEqual(planner.choose_proactive_survival(underground).skill.name, "smelt_iron")
         with_wood = self.state(4, night=True, y=40, stone_pickaxe=1, oak_log=1)
         pick = planner.choose_proactive_survival(with_wood).skill

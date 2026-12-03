@@ -396,6 +396,22 @@ def _night_shelter_reason(state: State) -> Optional[str]:
     return f"缺少夜间防卫装备(armor={armor:.0f})"
 
 
+def _exposed_mine_stance(state: State) -> bool:
+    # is_underground includes known mine stances, but not confirmed surface cells.
+    return not state.is_in_sealed_shelter() and not is_underground(state)
+
+
+def _night_open_mine_blocked(skill: Skill, state: State) -> bool:
+    if (
+        (skill.name == SmeltIron.name and not skill.args.get("collect_only")
+         or skill.name == MineStone.name and not skill.args.get("night_start"))
+        and is_night_shelter_window(state.st) and _exposed_mine_stance(state)
+    ):
+        card_hit("C-826", f"夜间露天拦截可开新阶梯的 {skill.name}")
+        return True
+    return False
+
+
 def _low_oxygen(st: Mapping[str, Any], threshold: float) -> bool:
     oxygen = st.get("oxygen")
     return type(oxygen) in (int, float) and math.isfinite(oxygen) and oxygen <= threshold
@@ -2227,6 +2243,8 @@ class RulePlanner:
                 or (not internal_remedy and not inst.can_start(state))
                 or not self._materials_ready(inst, state)):
             return None
+        if _night_open_mine_blocked(inst, state):
+            return None
         self.configure_dispatch(inst, state)
         return inst
 
@@ -2311,6 +2329,8 @@ class RulePlanner:
             return None, f"技能 {name}({bound}) 当前不可启动（can_start=False）", None
         if not self._materials_ready(inst, state):
             return None, f"技能 {name} 的物资被预留、数量不足或库存待刷新", None
+        if _night_open_mine_blocked(inst, state):
+            return None, "夜间露天开矿前先避险", None
         cooldown_key = inst.cooldown_key(state)
         if cooldown_key not in self._recovery_cooldown_keys:
             remaining = skill_base._COOLDOWN.get(cooldown_key, 0.0) - time.time()
@@ -3312,9 +3332,15 @@ class RulePlanner:
               and (mining := self._choose_night_mining_skill(state, diamond=diamond)) is not None):
             return mining
 
-        # 8.5 缺乏夜间防卫能力且没有可做事项时就地封洞；不再露天罚站过夜。
-        if night and (reason := _night_shelter_reason(state)) is not None:
-            return self._night_surface_guard(state, st, reason)
+        # 8.5 无掩护不能开新阶梯；即使已经有防卫装备，也先去避险。
+        if night:
+            reason = _night_shelter_reason(state)
+            if (reason is None and night_safe and best_pickaxe(state) in STONE_OR_BETTER_PICKS
+                    and _exposed_mine_stance(state)):
+                reason = "夜间露天开矿前先避险"
+                card_hit("C-826", "夜间有防卫装备仍先避险，不以盾甲替代掩护")
+            if reason is not None:
+                return self._night_surface_guard(state, st, reason)
 
         # 9. 有可用营地箱时优先存富余；包将满且无可派发存仓时就地清包。
         if safe_12:

@@ -338,8 +338,9 @@ class NightCheckMiningPolicyTests(unittest.TestCase):
         assert dec_dia is not None and dec_dia.skill is not None
         self.assertEqual(dec_dia.skill.name, "mine_diamond")
 
-        # 3) 夜间无床 + 石镐 + 熔炉 -> 转入矿道采铁冶炼
-        st_iron = _make_night_state(items={"stone_pickaxe": 1, "furnace": 1, "coal": 4}, time_of_day=15000)
+        # 3) 夜间无床 + 石镐 + 熔炉 + 已进入矿道 -> 采铁冶炼
+        st_iron = _make_night_state(items={"stone_pickaxe": 1, "furnace": 1, "coal": 4}, pos=(2.5, 62, 0.5))
+        memo_for(st_iron).set_mine_shaft((0, 64, 0), lowest_y=62, lowest_pos=(2, 62, 0), heading=(1, 0))
         dec_iron = planner.choose_survival_or_safe_mode(st_iron)
         assert dec_iron is not None and dec_iron.skill is not None
         self.assertEqual(dec_iron.skill.name, "smelt_iron")
@@ -380,6 +381,37 @@ class NightCheckMiningPolicyTests(unittest.TestCase):
         dec_mob = planner.choose_survival_or_safe_mode(st_mob)
         assert dec_mob is not None and dec_mob.skill is not None
         self.assertEqual(dec_mob.skill.name, "night_shelter")
+
+    def test_clear_night_surface_shelters_before_opening_iron_or_stone_stairs(self):
+        for pick, cooling in (("stone_pickaxe", False), ("iron_pickaxe", True)):
+            with self.subTest(pick=pick, iron_cooling=cooling), patch.dict(skill_base._COOLDOWN, clear=True):
+                if cooling:
+                    SmeltIron().mark_failed()
+                state = _make_night_state(
+                    pos=(0.5, 88, 0.5),
+                    items={pick: 1, "stone_sword": 1, "furnace": 1, "coal": 4, "shield": int(cooling)},
+                )
+                # Standing at an old entrance after relog is not the same as being down in the mine.
+                memo_for(state).set_mine_shaft((0, 88, 0), lowest_y=86, lowest_pos=(2, 86, 0), heading=(1, 0))
+                decision = RulePlanner().choose(state)
+                self.assertIsInstance(decision.skill, NightShelter, decision.reason)
+
+    def test_night_surface_does_not_revert_to_iron_mining_when_shelter_is_cooling(self):
+        state = _make_night_state(items={"stone_pickaxe": 1, "furnace": 1, "coal": 4})
+        planner = RulePlanner()
+        NightShelter().mark_failed()
+        decision = planner.choose(state)
+        self.assertIsNone(decision.skill, decision.reason)
+        skill_base._COOLDOWN.clear()
+        self.assertIsInstance(planner.choose(state).skill, NightShelter)
+
+    def test_sealed_night_pit_still_dispatches_local_stone_mining(self):
+        state = _make_night_state(items={"stone_pickaxe": 1, "stone_sword": 1, "furnace": 1, "coal": 4})
+        state.set_sealed_shelter({
+            "pos": state.pos, "dim": "overworld", "kind": "dig3_fill1", "cap": (0, 66, 0),
+            "exit_plan": {"seal_cells": ((0, 66, 0),)},
+        })
+        self.assertEqual(RulePlanner().choose(state).skill.name, "mine_stone")
 
     def test_known_night_mine_dispatch_follows_diamond_phase_inventory_target(self):
         mined = "minecraft:story/mine_diamond"
