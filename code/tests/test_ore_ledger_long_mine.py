@@ -394,11 +394,9 @@ class LongIronTripTests(unittest.TestCase):
                 world = TripWorld(y=64, items={'stone_pickaxe': 1, 'coal': 1, 'raw_iron': carried,
                                               'furnace': 1}, views=[view(), view(output=1), view()])
                 ore = (1, 64, 0)
-                furnace = (0, 64, -1)
                 world.blocks = {(0, 63, 0): 'oak_leaves', ore: 'iron_ore',
-                                (0, 62, 0): 'iron_ore', furnace: 'furnace'}
+                                (0, 62, 0): 'iron_ore', (0, 64, -1): 'furnace'}
                 ex, state = world.session()
-                memo_for(state).record_station('furnace', furnace, scope='camp')
 
                 steps = drive(iron.SmeltIron(count=12), ex, state)
 
