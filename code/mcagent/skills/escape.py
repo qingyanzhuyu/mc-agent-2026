@@ -33,7 +33,7 @@ from .mining import SOLID_SUPPORT
 from .ocean_surface import SEA_SURFACE_Y, deep_ocean_surface_keys
 from .sightline import DIG_EYE_REACH, block_cell, can_reach_block, eye_pos, eye_to_block_dist, voxel_line_cells
 from .terrain_scan import OCCLUDED, has_terrain_view, section_block, section_names, terrain_block, terrain_blocks
-from .tunnel_seal import TunnelSeal, tunnel_hostile_isolated
+from .tunnel_seal import TunnelSeal, protected_tunnel_seal, tunnel_hostile_isolated
 from .voxel_cache import get_block_snapshot, has_batch_get_blocks, voxel_cache_for
 from .world_memo import memo_for
 
@@ -3372,6 +3372,27 @@ def _fast_breach_name(name: str, has_pick: bool) -> bool:
     return False
 
 
+def _avoids_recent_seal(state: "State", *cells: Cell) -> bool:
+    seal = protected_tunnel_seal(state)
+    if seal is not None and any(cell in cells for cell in seal.cells):
+        card_hit("C-849", "撤退候选会经过或拆到近期封道，改搜其他出口")
+        return False
+    return True
+
+
+def _retreat_crosses_recent_seal(state: "State", start: Sequence[float], end: Sequence[float]) -> bool:
+    seal = protected_tunnel_seal(state)
+    if seal is None:
+        return False
+    cells = seal.cells
+    for dy in (0, 1):
+        ray = voxel_line_cells((start[0], start[1] + dy, start[2]), (end[0], end[1] + dy, end[2]))
+        if any(cell in cells for cell in islice(ray, 1, None)):
+            card_hit("C-849", "盲向长撤会穿过近期封道，改用近场退路")
+            return True
+    return False
+
+
 def _find_dry_pocket_breach_cell(
     ex: "Executor",
     st: dict,
@@ -3430,6 +3451,8 @@ def _find_dry_pocket_breach_cell(
         align = dx * ax + dz * az
         if not is_clear_space(h_blk):
             continue
+        if not _avoids_recent_seal(state, foot_cell, head_cell, under_cell):
+            continue
         # 优先 A：挖掉脚部 1 格即成 2 格高平步门洞（如自封的圆石/泥土墙）
         if _is_fast_breachable(foot_dig := dig_evidence(foot_cell, f_blk), has_pick):
             soft_bonus = 2.0 if _is_soft_overhang(bare(foot_dig.get("name"))) else 0.0
@@ -3437,6 +3460,7 @@ def _find_dry_pocket_breach_cell(
         # 次选 B：脚部为 1 格台阶、中间空、头顶 y+2 顶石卡头 -> 挖掉 y+2 即可一步上台阶
         elif (
             _is_solid_wall_block(f_blk)
+            and _avoids_recent_seal(state, ceil_cell)
             and _is_fast_breachable(ceil_dig := dig_evidence(ceil_cell, c_blk), has_pick)
         ):
             soft_bonus = 2.0 if _is_soft_overhang(bare(ceil_dig.get("name"))) else 0.0
@@ -3465,6 +3489,8 @@ def _dig_breach_cell(
                 latest = _read_dig_block(cache, ex.client, breach_cell, dim)
                 if not _is_fast_breachable(latest, True) or bare(latest.get("name")) != bname:
                     return False
+    if not _avoids_recent_seal(state, breach_cell):
+        return False
     breach_pos = list(breach_cell)
     return (yield from _exec_step(
         "dig",
@@ -3783,6 +3809,8 @@ def _try_climb_ranged_pit(
 
     def stand(cell: Cell) -> Generator[dict, None, bool]:
         x, y, z = cell
+        if not _avoids_recent_seal(state, cell, (x, y + 1, z), (x, y - 1, z)):
+            return False
         if not _is_dry_standable(cache, ex.client, cell, dim, fresh=has_terrain_view(ex.client)):
             return False
         target = [x + 0.5, float(y), z + 0.5]
@@ -3810,6 +3838,8 @@ def _try_climb_ranged_pit(
                 rim = (rx, fy + rise, rz)
                 if not _is_dry_standable(cache, ex.client, rim, dim, read=block):
                     continue
+                if not _avoids_recent_seal(state, rim, (rx, fy + rise + 1, rz), (rx, fy + rise - 1, rz)):
+                    continue
                 if distance == 2 and rise == 2:
                     # 有一步台阶但被单格墙/顶卡住：只拆一格，随后踏上已知安全的坑沿。
                     first = (nx, fy + 1, nz)
@@ -3818,6 +3848,7 @@ def _try_climb_ranged_pit(
                         dig = head if clear(first) and not clear(head) else first if clear(head) and not clear(first) else None
                         if (
                             dig is not None
+                            and _avoids_recent_seal(state, first, head, (nx, fy, nz))
                             and _is_fast_breachable(_read_dig_block(cache, ex.client, dig, dim),
                                                     bool(best_pickaxe(state)))
                             and can_reach_block(ex, st, dig)
@@ -3841,7 +3872,8 @@ def _try_climb_ranged_pit(
                     added: set[Cell] = set()
                     plan: list[tuple[Cell, list[list[int]]]] = []
                     for x, y, z in steps:
-                        if not all(clear((x, y + dy, z)) for dy in (0, 1, 2)):
+                        if (not _avoids_recent_seal(state, (x, y, z), (x, y + 1, z), (x, y - 1, z))
+                                or not all(clear((x, y + dy, z)) for dy in (0, 1, 2))):
                             break
                         column = []
                         for by in range(y - 1, fy - 2, -1):
@@ -4993,7 +5025,7 @@ def _flee_hostile(
 
             if st_cur.get("submerged"):
                 roof = _find_soft_overhang(ex, st_cur, cache, dim, tried_digs_flee, protected_steps)
-                if roof is not None:
+                if roof is not None and _avoids_recent_seal(state, roof):
                     tried_digs_flee.add(roof)
                     roof_pos = list(roof)
                     yield from _exec_step(
@@ -5003,8 +5035,10 @@ def _flee_hostile(
                     st_cur = _refresh_status(ex, state)
                     continue
                 if _observed_roof(ex.client, cache, dim, block_cell(current_pos)):
+                    seal = protected_tunnel_seal(state)
                     st_cur, steps_left, roof_attempted = yield from _escape_covered_water(
-                        ex, state, st_cur, cache, dim, steps_left + 1, roof_attempted, protected_steps=protected_steps,
+                        ex, state, st_cur, cache, dim, steps_left + 1, roof_attempted,
+                        protected_steps=protected_steps if seal is None else protected_steps.union(seal.cells),
                     )
                     continue
 
@@ -5061,7 +5095,7 @@ def _flee_hostile(
                         continue
                     if not bank_dug:
                         notch = _find_soft_bank_dig_cell(ex, st_cur, cache, dim, tried_digs_flee, protected_steps)
-                        if notch is not None:
+                        if notch is not None and _avoids_recent_seal(state, notch):
                             bank_dug = True
                             tried_digs_flee.add(notch)
                             dig_pos = list(notch)
@@ -5334,6 +5368,10 @@ def _flee_hostile(
             else:
                 card_hit("C-370", "远撤与全部缩步均入水，检查相邻干格")
                 local_retreat = _adjacent_dry_retreat(ex, (px, py, pz), ux, uz, cache, dim)
+                if local_retreat is not None:
+                    x, y, z = local_retreat
+                    if not _avoids_recent_seal(state, local_retreat, (x, y + 1, z), (x, y - 1, z)):
+                        local_retreat = None
                 if local_retreat is None:
                     if h_name and not (is_ranged or is_creeper):
                         island_escape = yield from _flee_water_platform(
@@ -5346,17 +5384,21 @@ def _flee_hostile(
                     return False
     # 脱险寻路超时上限压紧至 2.2s（原 5.0s）：一旦地形/矿洞墙体导致 pathfinder 原地重算卡滞，
     # 最多 2.2s 即中止并转入实时换向疾跑跳，严禁原地站桩 5s 连吃 3~4 箭/刀致死。
+    sealed_route = False
     if skip_long_move:
         card_hit("C-764", "同矿道苦力怕仍在中距，跳过已超时的盲向寻路，改用现有防坠短撤")
         move_error, st_after = "", st_cur
     elif local_retreat is None:
-        move_error = yield from _move_to_error(
-            ex, [round(px + ux * flee_stride, 2), py, round(pz + uz * flee_stride, 2)], rng=2, timeout=2.2,
-        )
+        target = [round(px + ux * flee_stride, 2), py, round(pz + uz * flee_stride, 2)]
+        sealed_route = _retreat_crosses_recent_seal(state, before_mt, target)
+        if sealed_route:
+            move_error, st_after = "", st_cur
+        else:
+            move_error = yield from _move_to_error(ex, target, rng=2, timeout=2.2)
     else:
         x, y, z = local_retreat
         move_error = yield from _move_to_error(ex, [x + 0.5, float(y), z + 0.5], rng=0, timeout=2.2)
-    if not skip_long_move:
+    if not (skip_long_move or sealed_route):
         st_after = _refresh_status(ex, state)
     if st_after.get("alive") is False:
         return False
@@ -5369,7 +5411,8 @@ def _flee_hostile(
                 or st_after.get("on_ground") is not True or st_after.get("in_water") or st_after.get("submerged")):
             return False
     # Only a long retreat may fall back to sprinting; that would overrun a small platform.
-    long_retreat_moved = local_retreat is None and not skip_long_move and not move_error and retreat_progress_ok(st_after)
+    long_retreat_moved = (local_retreat is None and not (skip_long_move or sealed_route)
+                          and not move_error and retreat_progress_ok(st_after))
     if local_retreat is None and not long_retreat_moved:
         st_retry = st_after
         rpos = st_retry.get("pos")

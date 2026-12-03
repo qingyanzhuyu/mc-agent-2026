@@ -2,19 +2,23 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from math import dist
 from time import monotonic
 from typing import TYPE_CHECKING, Any
 
+from ..cardhit import card_hit
 from ..client import ApiError, Client
 from ..runtime import Replan, effective_hostile_flee_dist
-from .items import PLACEABLE_BLOCKS, bare
-from .sightline import Cell, block_cell, feet_pos, point3, voxel_line_cells
+from .items import PLACEABLE_BLOCKS, SOLID_SUPPORT, bare
+from .sightline import Cell, Point3, block_cell, eye_pos, feet_pos, point3, voxel_line_cells
 from .voxel_cache import get_block_snapshot
 
 if TYPE_CHECKING:
     from ..runtime import State
 
 _SEAL_TTL_S = 25.0
+_SEAL_PROTECT_S = 30.0
+_NEAR_THREAT_DIST = 9.5
 
 
 @dataclass(frozen=True, slots=True)
@@ -28,14 +32,22 @@ class TunnelSeal:
     health: float
     sealed_at: float = field(default_factory=monotonic)
 
+    @property
+    def cells(self) -> tuple[Cell, Cell]:
+        x, y, z = self.foot
+        return self.foot, (x, y + 1, z)
+
+    def recent(self, state: State, max_age_s: float) -> bool:
+        return (monotonic() - self.sealed_at < max_age_s
+                and (state.world_scope(), state.connection_epoch) == self.world)
+
     def applies(self, state: State, st: dict) -> bool:
         hostile = st.get("nearest_hostile")
         intent = state.safety_intent
         health = st.get("health")
         intent_kind = (intent.get("kind") or intent.get("intent")) if isinstance(intent, dict) else intent
         return (
-            monotonic() - self.sealed_at < _SEAL_TTL_S
-            and (state.world_scope(), state.connection_epoch) == self.world
+            self.recent(state, _SEAL_TTL_S)
             and state.last_hurt_at <= self.hurt_at and state.last_hurt_seq == self.hurt_seq
             and type(health) in (int, float) and health >= self.health
             and st.get("ready") is not False and st.get("alive") is not False and st.get("on_ground") is True
@@ -46,6 +58,27 @@ class TunnelSeal:
                      and intent.get("at", 0.0) >= self.sealed_at)
             and isinstance(hostile, dict) and hostile.get("id") == self.hostile_id
         )
+
+
+def protected_tunnel_seal(state: State) -> TunnelSeal | None:
+    """Protect the blocks briefly even if changed threats invalidate the hold."""
+    seal = state.tunnel_seal
+    return seal if seal is not None and seal.recent(state, _SEAL_PROTECT_S) else None
+
+
+def _behind_other_wall(client: Any, st: dict, pos: Point3, mob: Point3, seal: TunnelSeal) -> bool:
+    # Confirm both body and eye cover. An unloaded cell or a partial block
+    # is not evidence that an off-axis mob is isolated.
+    ey, my = eye_pos(st), eye_pos(mob)
+    body_start = (pos[0], pos[1] + 0.5, pos[2])
+    body_end = (mob[0], mob[1] + 0.5, mob[2])
+    seal_cells = seal.cells
+    dim = seal.world[0][0]
+    return all(any(
+        cell not in seal_cells and bare(get_block_snapshot(client, cell, force=True, dimension=dim).get("name"))
+        in SOLID_SUPPORT
+        for cell in voxel_line_cells(start, end)[1:-1]
+    ) for start, end in ((ey, my), (body_start, body_end)))
 
 
 def tunnel_hostile_isolated(state: State, st: dict, client: Any) -> bool:
@@ -62,21 +95,39 @@ def tunnel_hostile_isolated(state: State, st: dict, client: Any) -> bool:
         radius = max(12.0, effective_hostile_flee_dist(state, "skeleton"), state.config.creeper_urgent_dist)
         kwargs = {"timeout": 2.0} if isinstance(client, Client) else {}
         rows = get_entities(radius=radius, types=["hostile"], **kwargs).get("entities")
-        # Don't hide an actionable second mob behind the first entry in /status.
-        if not isinstance(rows, list) or len(rows) != 1 or not isinstance(rows[0], dict):
+        # §3.5 caps the scan at 40 entities; a saturated list is not complete.
+        if not isinstance(rows, list) or not 0 < len(rows) < 40:
             return False
-        if rows[0].get("id") != seal.hostile_id:
+        seen_original = False
+        expanded = len(rows) > 1
+        y = seal.foot[1]
+        ray_start = (pos[0], y + 0.5, pos[2])
+        for row in rows:
+            if not isinstance(row, dict):
+                return False
+            original = row.get("id") == seal.hostile_id
+            seen_original |= original
+            mob = point3(row.get("pos"), label="敌怪脚底坐标")
+            distance = dist(pos, mob)
+            name = bare(row.get("name"))
+            # Keep longer-range threats in play when the safety threshold is larger.
+            if not original and distance > _NEAR_THREAT_DIST:
+                threshold = effective_hostile_flee_dist(state, name)
+                if name == "creeper":
+                    threshold = max(threshold, state.config.creeper_urgent_dist)
+                if distance >= threshold:
+                    continue
+            if abs(mob[1] - y) <= 2 and seal.foot in voxel_line_cells(
+                ray_start, (mob[0], y + 0.5, mob[2]),
+            )[1:-1]:
+                expanded |= not y - (2 if name == "enderman" else 0) <= mob[1] < y + 1
+            elif not _behind_other_wall(client, st, pos, mob, seal):
+                return False
+            else:
+                expanded = True
+        if not seen_original:
             return False
-        mob = point3(rows[0].get("pos"), label="敌怪脚底坐标")
-        x, y, z = seal.foot
-        # Check the actual seal column in the horizontal ray. Endermen can be on
-        # the lower side of the passage, with their head still at tunnel height.
-        lower = 2 if bare(rows[0].get("name")) == "enderman" else 0
-        if not y - lower <= mob[1] < y + 1:
-            return False
-        if seal.foot not in voxel_line_cells((pos[0], y + 0.5, pos[2]), (mob[0], y + 0.5, mob[2]))[1:-1]:
-            return False
-        for cell in (seal.foot, (x, y + 1, z)):
+        for cell in seal.cells:
             block = get_block_snapshot(client, cell, force=True, dimension=seal.world[0][0])
             if bare(block.get("name")) not in PLACEABLE_BLOCKS:
                 return False
@@ -84,4 +135,8 @@ def tunnel_hostile_isolated(state: State, st: dict, client: Any) -> bool:
         return False
     # Observation calls can race with a new hurt/status from the safety monitor.
     latest = state.st
-    return state.tunnel_seal is seal and latest.get("pos") == st.get("pos") and seal.applies(state, latest)
+    if state.tunnel_seal is not seal or latest.get("pos") != st.get("pos") or not seal.applies(state, latest):
+        return False
+    if expanded:
+        card_hit("C-849", "双格封道仍完整，台阶或其他敌怪未破坏隔离")
+    return True

@@ -17,8 +17,10 @@ from mcagent.runtime import Replan
 from mcagent.skills import surface_return
 from mcagent.skills.base import _COOLDOWN, Param, Skill, rec
 from mcagent.skills.combat_eval import evaluate_evasion_feasibility, should_relog_clear_hostiles
+from mcagent.skills.escape import _flee_hostile
 from mcagent.skills.safety_escape import EmergencyEscape
 from mcagent.skills.testing import GridWorld, drive
+from mcagent.skills.tunnel_seal import tunnel_hostile_isolated
 from mcagent.skills.world_memo import memo_for
 from tests.test_surface_return import park_return
 
@@ -484,6 +486,86 @@ class FleeRetryTests(unittest.TestCase):
         record_flee_result(state, scope, ORIGIN, self.far_stall)
         self.assertTrue(flee_stall_active(state))
         self.assertFalse(flee_oscillation_active(state))
+
+
+class TunnelSealRetryTests(unittest.TestCase):
+    def _seal(self, world, threat):
+        x, y, z = map(math.floor, ORIGIN)
+        open_ground(world)
+        world.items.update(cobblestone=2, stone_pickaxe=1)
+        world.blocks.update({(x - 1, y + dy, z + dz): "stone" for dy in (0, 1) for dz in (-1, 1)})
+        world.blocks[(x, y + 2, z)] = "stone"
+        world.set_mobs([threat])
+        ex, state = world.session()
+        steps = drive(EmergencyEscape(intent="flee"), ex, state)
+        self.assertEqual([s["pos"] for s in steps if s.get("tunnel_seal")],
+                         [[x - 1, y, z], [x - 1, y + 1, z]])
+        return ex, state
+
+    def test_stepped_tunnel_and_distant_walled_mob_do_not_restart_flee(self):
+        for dy, far_mob in ((1, None), (-1, None), (0, "zombie"), (0, "skeleton")):
+            with self.subTest(dy=dy, far_mob=far_mob):
+                world = RelogWorld()
+                if far_mob:
+                    world.st["health"] = 6.0  # Scan includes shooters out to 14 m.
+                creeper = mob("creeper", 7, -7, dy=dy)
+                ex, state = self._seal(world, creeper)
+                if far_mob:
+                    x, y, z = map(math.floor, ORIGIN)
+                    world.blocks.update({(x + 3, y + h, z): "stone" for h in (0, 1)})
+                    world.set_mobs([creeper, mob(far_mob, 8, 13)])
+                state.set_status(world.status())
+                self.assertTrue(tunnel_hostile_isolated(state, state.st, world))
+                steps = drive(EmergencyEscape(intent="flee"), ex, state)
+                self.assertEqual([s["op"] for s in steps], ["hold_tunnel_seal"])
+                self.assertEqual(ex.acts, ["place", "place"])
+
+    def test_second_near_mob_must_be_behind_the_seal_or_other_solid_cover(self):
+        world = RelogWorld()
+        creeper = mob("creeper", 7, -7)
+        _, state = self._seal(world, creeper)
+        world.set_mobs([creeper, mob("zombie", 8, -8, dy=1)])
+        state.set_status(world.status())
+        self.assertTrue(tunnel_hostile_isolated(state, state.st, world))
+
+        world.set_mobs([creeper, mob("zombie", 8, 8)])
+        state.set_status(world.status())
+        self.assertFalse(tunnel_hostile_isolated(state, state.st, world))
+        x, y, z = map(math.floor, ORIGIN)
+        world.blocks.update({(x + 3, y + h, z): "stone" for h in (0, 1)})
+        self.assertTrue(tunnel_hostile_isolated(state, state.st, world))
+
+    def test_failed_retreat_cannot_breach_either_seal_block_before_expiry(self):
+        class BlockedRetreatWorld(RelogWorld):
+            def move_to(self, *args, **kwargs):
+                self.calls.append(("blocked_move", {"pos": kwargs["pos"]}))
+                raise ApiError("path_not_found", "石坑没有已开启的退路")
+
+        for level in (0, 1):
+            with self.subTest(level=level):
+                world = BlockedRetreatWorld()
+                ex, state = self._seal(world, mob("creeper", 7, -7))
+                seal = state.tunnel_seal
+                x, y, z = map(math.floor, ORIGIN)
+                y += level
+                cut = (x - 1, y, z)
+                world.blocks.pop((x - 1, y + 1, z), None)
+                for dx, dz in ((1, 0), (0, 1), (0, -1)):
+                    for h in (0, 1):
+                        world.blocks[(x + dx, y + h, z + dz)] = "bedrock"
+                world.st["pos"][1] = y
+                world.set_mobs([mob("creeper", 8, 7.5)])
+
+                with patch("mcagent.skills.tunnel_seal.monotonic", return_value=seal.sealed_at + 29):
+                    drive(_flee_hostile(ex, state), ex)
+                self.assertEqual(world.blocks.get(cut), "cobblestone")
+                self.assertNotIn("dig", ex.acts)
+                self.assertNotIn("blocked_move", [name for name, _ in world.calls])
+
+                with patch("mcagent.skills.tunnel_seal.monotonic", return_value=seal.sealed_at + 31):
+                    drive(_flee_hostile(ex, state), ex)
+                self.assertNotIn(cut, world.blocks)
+                self.assertIn("blocked_move", [name for name, _ in world.calls])
 
 
 class RelogLoopTests(unittest.TestCase):
