@@ -752,6 +752,48 @@ class IronMineResumeTests(unittest.TestCase):
         self.assertEqual(tuple(state.pos), ENTRY)
         self.assertFalse(any(op == "dig" for op, _ in world.calls))
 
+    def test_hostile_at_old_entrance_cools_route_and_skips_it_after_escape(self):
+        for checkpoint in (False, True):
+            with self.subTest(checkpoint=checkpoint):
+                world = ResumeWorld()
+                ex, state = self.restart_with_shaft(world, route=TRAIL)
+                entry, bottom = block_cell(ENTRY), block_cell(TAIL)
+                if not checkpoint:
+                    record_mine_trail(state, TRAIL, scope=state.world_scope(),
+                                      dry_descent=True, surface_entry=True)
+                status = world.status
+
+                def status_with_hostile():
+                    observed = status()
+                    if block_cell(observed["pos"]) == entry:
+                        observed["nearest_hostile"] = {"id": 1, "name": "skeleton", "dist": 6.8}
+                    return observed
+
+                def resume():
+                    return resume_iron_mine_trail(
+                        ex, state, state.refresh_status(world, max_age_s=0),
+                        excluded=(), flooded_chunks=(), exhausted_shafts=(), shaft=(entry, bottom),
+                    )
+
+                with (patch.object(world, "status", side_effect=status_with_hostile),
+                      patch("mcagent.skills.mine_return.monotonic", return_value=100.0)):
+                    with self.assertRaisesRegex(Replan, "沿旧铁矿阶梯下井未确认安全落脚"):
+                        drive(resume(), ex)
+                    self.assertEqual([tuple(p["pos"]) for op, p in world.calls if op == "move_to"], [ENTRY])
+                    self.assertFalse(any(op == "dig" for op, _ in world.calls))
+                    if not checkpoint:
+                        self.assertEqual(MINE_TRAILS[state].trails[-1].resume_after, 130.0)
+                    self.assertTrue(shaft_entry_cooling(state, entry, dimension="overworld"))
+
+                    # Safety has moved the bot away; the next dispatch sees safe footing again.
+                    world.st["pos"] = list(SURFACE)
+                    world.calls.clear()
+                    self.assertEqual(drive(resume(), ex), [])
+                    self.assertFalse(any(op == "move_to" for op, _ in world.calls))
+                    steps = through_first_cut(ex, state)
+                    self.assertEqual(tuple(steps[-1]["pos"]), (1, 97, 5))
+                    self.assertFalse(any(op == "move_to" and tuple(p["pos"]) in TRAIL for op, p in world.calls))
+
     def test_descent_preemption_cools_only_void_risk_and_allows_retry_after_expiry(self):
         for checkpoint in (False, True):
             for kind in ("void_risk", "flee"):

@@ -861,6 +861,8 @@ def resume_iron_mine_trail(
     cur: Point3 = tuple(status["pos"])
     scope, epoch = state.world_scope(), ex._preempt_epoch
     dim = scope[0]
+    if shaft is not None and shaft_entry_cooling(state, shaft[0], dimension=dim):
+        return None  # Also covers routes rebuilt from a checkpoint without a live trail.
     memo = memo_for(state)
     now = monotonic()
     best = None
@@ -969,6 +971,12 @@ def _follow_iron_mine_trail(
             after = settle_local_status(ex, state)
         check_context()
         if not iron_reentry_stance_safe(after):
+            trail.resume_after = monotonic() + _TRAIL_ENTRY_COOLDOWN_S
+            if shaft is not None:
+                from .mine_shaft import cool_shaft_entry
+
+                cool_shaft_entry(state, route[0], dimension=dim)
+            card_hit("C-847", "旧铁矿阶梯落脚不安全，冷却轨迹并暂避已知井口")
             raise Replan("沿旧铁矿阶梯下井未确认安全落脚")
         return after
 
