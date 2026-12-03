@@ -265,6 +265,56 @@ class CopperAgeSmeltingTests(unittest.TestCase):
         self.assertIsNone(book.get_lease(FURNACE))
         self.assertEqual(state.count("raw_copper"), 8)
 
+    def test_pickup_waits_for_dry_landing_but_not_for_water(self):
+        for hazard in ({}, {"in_water": True}, {"submerged": True}):
+            with self.subTest(hazard=hazard):
+                world = CopperFurnaceWorld({}, pos=(12.5, 64, 0.5))
+                ex, state = world.session()
+                lease = ready_copper(world, state)
+                status_reads = 0
+                read_status = world.status
+
+                def status():
+                    nonlocal status_reads
+                    st = read_status()
+                    if world.calls and world.calls[-1][0] == "move_to":
+                        status_reads += 1
+                        if status_reads <= 2:
+                            st["pos"][1] += 0.9
+                            st.update(on_ground=False, **hazard)
+                    return st
+
+                with patch.object(world, "status", side_effect=status), \
+                        patch("mcagent.skills.field.time.sleep") as sleep:
+                    if hazard:
+                        with self.assertRaisesRegex(Replan, "铜炉回收站位不安全"):
+                            drive(SmeltCopper(), ex, state)
+                        sleep.assert_not_called()
+                    else:
+                        drive(SmeltCopper(), ex, state)
+
+                if hazard:
+                    self.assertEqual(ex.acts, ["move_to"])
+                    self.assertIs(lease_book_for(state).get_lease(FURNACE), lease)
+                else:
+                    self.assertEqual(state.count("copper_ingot"), 3)
+                    self.assertIsNone(lease_book_for(state).get_lease(FURNACE))
+
+    def test_load_waits_for_dry_landing_before_deposit(self):
+        world = CopperFurnaceWorld({"raw_copper": 8, "coal": 1})
+        ex, state = world.session()
+        flow = SmeltCopper().run(ex, state)
+        self.assertEqual(next(flow)["op"], "window_view")
+        world.st.update(pos=[0.5, 64.9, 0.5], on_ground=False)
+
+        def land(_delay):
+            world.st.update(pos=[0.5, 64, 0.5], on_ground=True)
+
+        with patch("mcagent.skills.field.time.sleep", side_effect=land):
+            drive(flow, ex)
+        self.assertEqual(world.sections["input"], [{"name": "raw_copper", "count": 8}])
+        self.assertEqual(lease_book_for(state).get_lease(FURNACE).count, 8)
+
     def test_two_failed_pickup_routes_defer_the_same_furnace_for_180_seconds(self):
         for code in ("stalled", "path_not_found"):
             with self.subTest(code=code):

@@ -252,7 +252,7 @@ def _load_at_stance(ex, state, st, scope, epoch):
             raise
         if table is None:
             _defer_load(state, _fresh_stance(ex, state, scope, epoch), scope, table_origin=origin)
-        st = _fresh_stance(ex, state, scope, epoch)
+        st = _fresh_stance(ex, state, scope, epoch, settle=True)
         state.refresh_inventory(ex.client)
         if (state.inventory_dirty or has_outgrown_copper(state) or not _can_work(state, st, dim)
                 or not _load_deficit(state, source)
@@ -348,7 +348,7 @@ def _pickup(ex, state, st, lease, scope, epoch, *, local_pickup_only):
             raise
         yield rec("move_to", result, pos=dest, reason="copper_pickup")
         _check_receipt(result)
-        st = _fresh_stance(ex, state, scope, epoch)
+        st = _fresh_stance(ex, state, scope, epoch, settle=True)
         if not _reachable(ex, st, lease.pos):
             _defer_pickup(state, scope, lease, origin, block_cell(st["pos"]), route_failure=True)
             raise Replan("铜炉移动结束但未进入交互距离")

@@ -7,6 +7,7 @@ import time
 from ..cardhit import card_hit
 from ..runtime import Replan
 from .base import failure, rec
+from .field import settle_local_status
 from .furnace_lease import (
     EXTENDED_FUEL_BURNS, IRON_LEASE_RADIUS, RAW_LOG_FUELS, checked_smelting_station, collect_leased, lease_book_for,
 )
@@ -20,6 +21,7 @@ COPPER_BATCH = "smelt_copper"
 _MAX_INDEPENDENT_BATCH = 8
 _FUEL_SLOT_LIMIT = 64
 _WINDOW_ERRORS = ("not_loaded", "out_of_reach", "no_window", "window_timeout", "section_full", "inventory_full")
+_UNSAFE_LANDING_FLAGS = ("in_water", "submerged", "in_lava", "on_fire", "in_vehicle")
 
 
 def _interrupted(receipt):
@@ -107,13 +109,23 @@ def _reachable(ex, st, pos):
     return can_reach_block(ex, st, pos, reach=STATION_EYE_REACH, reject_waterlogged=True)
 
 
-def _fresh_stance(ex, state, scope, epoch):
-    st = state.refresh_status(ex.client, max_age_s=0)
+def _require_current_stance(ex, state, st, scope, epoch):
     intent = state.safety_intent or {}
     urgent = intent.get("severity") == "urgent" and time.monotonic() < intent.get("expires_at", math.inf)
     if (state.world_scope() != scope or ex._preempt_epoch != epoch or urgent
             or st.get("ready") is False or st.get("alive") is False or not st.get("pos")):
         raise Replan("铜炉操作被抢占、角色未就绪或世界状态变化")
+
+
+def _fresh_stance(ex, state, scope, epoch, *, settle=False):
+    st = state.refresh_status(ex.client, max_age_s=0)
+    _require_current_stance(ex, state, st, scope, epoch)
+    if (settle and st.get("on_ground") is False
+            and not any(st.get(flag) for flag in _UNSAFE_LANDING_FLAGS)):
+        st = settle_local_status(ex, state)
+        _require_current_stance(ex, state, st, scope, epoch)
+        if st.get("on_ground") is True and not any(st.get(flag) for flag in _UNSAFE_LANDING_FLAGS):
+            card_hit("C-555", "铜炉作业短等干地落稳后继续复核")
     return st
 
 
@@ -139,7 +151,7 @@ def _load(ex, state, pos, kind, view, *, scope, epoch, minimum, source, burn_fue
     from ..loop.reserve import reserved_item_counts
 
     dim = scope[0]
-    st = _fresh_stance(ex, state, scope, epoch)
+    st = _fresh_stance(ex, state, scope, epoch, settle=True)
     state.invalidate_inventory()
     state.refresh_inventory(ex.client)
     if (state.inventory_dirty or not _can_load(ex, state, st, pos, dim)
