@@ -57,12 +57,19 @@ class CopperFurnaceWorld(GridWorld):
         return {"window": "furnace", "sections": deepcopy(self.sections), "info": dict(self.info)}
 
     def craft(self, item, count=1, *, stop_on=None):
-        assert item == "furnace" and count == 1
-        assert "crafting_table" in self.blocks.values() and self.items["cobblestone"] >= 8
+        assert count == 1
+        if item == "furnace":
+            assert "crafting_table" in self.blocks.values()
+        ingredient, cost, gained = {
+            "furnace": ("cobblestone", 8, 1),
+            "crafting_table": ("oak_planks", 4, 1),
+            "oak_planks": ("oak_log", 1, 4),
+        }[item]
+        assert self.items.get(ingredient, 0) >= cost
         self.calls.append(("craft", {"item": item}))
-        self.items["cobblestone"] -= 8
-        self.items[item] = self.items.get(item, 0) + 1
-        return {"crafted": item, "gained": 1, "used_table": True}
+        self.items[ingredient] -= cost
+        self.items[item] = self.items.get(item, 0) + gained
+        return {"crafted": item, "gained": gained, "used_table": item == "furnace"}
 
     def drop(self, item, count=1, *, stop_on=None):
         self.ops.append(("drop", item, count))
@@ -133,7 +140,7 @@ class CopperAgeSmeltingTests(unittest.TestCase):
         for spare, table in ((7, True), (16, False)):
             with self.subTest(spare=spare, table=table):
                 world = CopperFurnaceWorld({"furnace": 1, "raw_copper": 8, "coal": 1,
-                                            "cobblestone": spare, "oak_planks": 8},
+                                            "cobblestone": spare},
                                            blocks={**site, **({(2, 64, 0): "crafting_table"} if table else {})})
                 ex, state = world.session()
                 with self.assertRaises(EnvBlocked):
@@ -160,6 +167,72 @@ class CopperAgeSmeltingTests(unittest.TestCase):
                 self.assertEqual(state.count("furnace"), 1)
                 self.assertEqual(state.count("cobblestone"), 8 * carried)
                 self.assertEqual(lease_book_for(state).get_lease((1, 64, 0)).count, 8)
+
+    def test_crafts_spare_furnace_and_reclaims_temporary_table_before_loading(self):
+        pos = (1, 64, 0)
+        for supply, count in (("crafting_table", 1), ("oak_planks", 4), ("oak_log", 1)):
+            with self.subTest(supply=supply):
+                world = CopperFurnaceWorld(
+                    {"furnace": 1, "cobblestone": 8, "raw_copper": 8, "coal": 1, supply: count},
+                    blocks={(0, 63, 0): "stone", (1, 63, 0): "stone"},
+                )
+                ex, state = world.session()
+                drive(SmeltCopper(), ex, state)
+                setup = {
+                    "crafting_table": [],
+                    "oak_planks": [("craft", "crafting_table")],
+                    "oak_log": [("craft", "oak_planks"), ("craft", "crafting_table")],
+                }[supply]
+                self.assertEqual([(op, args.get("item")) for op, args in world.calls],
+                                 setup + [("place", "crafting_table"), ("craft", "furnace"),
+                                          ("dig", None), ("place", "furnace")])
+                self.assertEqual(world.blocks[pos], "furnace")  # Only usable slot was occupied by the table.
+                self.assertNotIn(pos, memo_for(state).stations("crafting_table"))
+                self.assertEqual(state.count("crafting_table"), 1)
+                self.assertEqual(state.count("furnace"), 1)
+                self.assertEqual(state.count("cobblestone"), 0)
+                self.assertEqual(world.sections["input"], [{"name": "raw_copper", "count": 8}])
+                self.assertEqual(world.sections["fuel"], [{"name": "coal", "count": 1}])
+                self.assertEqual(lease_book_for(state).get_lease(pos).count, 8)
+
+    def test_reclaims_temporary_table_when_furnace_craft_fails(self):
+        world, ex, state = self.furnace_placement_site(furnaces=1)
+        world.items["crafting_table"] = 1
+        with patch.object(world, "craft", side_effect=ApiError("need_crafting_table", "工作台窗口失败")):
+            with self.assertRaises(CopperLoadSiteBlocked):
+                drive(SmeltCopper(), ex, state)
+        self.assertEqual(state.count("crafting_table"), 1)
+        self.assertNotIn("crafting_table", world.blocks.values())
+        self.assertEqual(state.count("furnace"), 1)
+        self.assertEqual(world.ops, [])
+
+    def test_aborting_after_placing_temporary_table_does_not_issue_cleanup_actions(self):
+        world, ex, state = self.furnace_placement_site(furnaces=1)
+        world.items["crafting_table"] = 1
+        skill = SmeltCopper()
+        self.assertFalse(skill.step(ex, state))
+        self.assertEqual(skill.last["op"], "place")
+        skill.abort()
+        self.assertIn("crafting_table", world.blocks.values())
+        self.assertEqual([op for op, _ in world.calls], ["place"])
+        self.assertEqual(world.ops, [])
+
+    def test_temporary_table_reclaim_stops_if_stance_becomes_unsafe_after_equip(self):
+        world, ex, state = self.furnace_placement_site(furnaces=1)
+        world.items.update(crafting_table=1, stone_axe=1)
+        flow = SmeltCopper().run(ex, state)
+        for step in flow:
+            if step["op"] == "equip":
+                world.st["in_water"] = True
+                break
+        else:
+            self.fail("未走到回收工作台前的装备动作")
+        with self.assertRaises(Replan):
+            drive(flow, ex)
+        self.assertIn("crafting_table", world.blocks.values())
+        self.assertNotIn("dig", [op for op, _ in world.calls])
+        self.assertEqual(state.count("furnace"), 2)
+        self.assertEqual(world.ops, [])
 
     def test_reuses_unleased_furnace_within_eight_blocks_instead_of_crafting(self):
         for existing in (FURNACE, (6, 64, 0)):
@@ -748,7 +821,7 @@ class CopperAgeSmeltingTests(unittest.TestCase):
                     self.assertEqual(state.count("copper_ingot"), 3)
 
     def test_first_table_miss_blocks_loading_until_table_stock_or_deadline(self):
-        for wake in ("table", "planks", "deadline"):
+        for wake in ("table", "planks", "log", "deadline"):
             with self.subTest(wake=wake):
                 world, ex, state = self.furnace_placement_site(furnaces=1, cobblestone=16)
                 world.items["oak_planks"] = 3
@@ -772,6 +845,9 @@ class CopperAgeSmeltingTests(unittest.TestCase):
                     elif wake == "planks":
                         world.items["oak_planks"] += 1
                         state.set_inventory(world.inventory())
+                    elif wake == "log":
+                        world.items["oak_log"] = 1
+                        state.set_inventory(world.inventory())
                     else:
                         now += 29
                         self.assertEqual(_work(state, state.snapshot()), (None, 0))
@@ -785,7 +861,8 @@ class CopperAgeSmeltingTests(unittest.TestCase):
                 world, ex, state = self.furnace_placement_site(furnaces=1, cobblestone=16)
                 world.items["oak_planks"] = planks
                 state.set_inventory(world.inventory())
-                with patch("mcagent.skills.copper_smelt.monotonic", return_value=5000):
+                with patch("mcagent.skills.copper_smelt.monotonic", return_value=5000), \
+                        patch.object(world, "place", side_effect=ApiError("place_failed", "工作台放置失败")):
                     with self.assertRaisesRegex(CopperLoadSiteBlocked, "没有找到已核实可达的工作台"):
                         drive(SmeltCopper(), ex, state)
 
@@ -808,7 +885,8 @@ class CopperAgeSmeltingTests(unittest.TestCase):
                 planner = RulePlanner()
                 now = 5000
                 with patch("mcagent.skills.copper_smelt.monotonic", side_effect=lambda: now), \
-                        patch.object(world, "move_to", side_effect=ApiError("stalled", "stalled_early")):
+                        patch.object(world, "move_to", side_effect=ApiError("stalled", "stalled_early")), \
+                        patch.object(world, "place", side_effect=ApiError("place_failed", "工作台放置失败")):
                     for attempt in range(2):
                         choice = planner._choose_copper_work(state, state.snapshot())
                         self.assertEqual(choice.skill.name, COPPER_BATCH)

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import math
+from contextlib import closing
 from dataclasses import dataclass
 from time import monotonic
 from weakref import WeakKeyDictionary
@@ -13,13 +14,13 @@ from .camp_plan import empty_slot_count
 from .copper_furnace import (
     COPPER_BATCH, COPPER_LEASE_RADIUS, _MAX_INDEPENDENT_BATCH, _WINDOW_ERRORS, _can_load, _can_work,
     _check_receipt, _copper_deficit, _fresh_stance, _fuel_plan, _inspect, _iron_pending, _load, _load_deficit,
-    _reachable, _recoverable, nearby_copper_lease,
+    _reachable, _recoverable, _require_current_stance, nearby_copper_lease,
 )
 from .field import _fresh_block, _is_safe_support, place_block
 from .furnace_lease import FurnaceLease, collect_leased, lease_book_for
 from .iron_gear import _disposable_stack, copper_gear_candidates, copper_work_safe, has_outgrown_copper
 from .items import AIR, NAV_FAIL_CODES, bare
-from .mine_return import _local_crafting_table
+from .mine_return import _local_crafting_table, _plank_types
 from .mining import CARDINALS, matches_fluid
 from .nav import overlaps_player_aabb
 from .night_shelter import is_night_shelter_window, shelter_at_stance
@@ -35,8 +36,7 @@ _STATIONS = ("blast_furnace", "furnace")
 _PLACE_AIR = AIR - {"void_air"}
 _STONE_INGREDIENT, _STONE_COST = RECIPES["furnace"].ingredients[0]
 _STONE = _ingredient_items(_STONE_INGREDIENT)
-_PLANK_INGREDIENT, _TABLE_PLANK_COST = RECIPES["crafting_table"].ingredients[0]
-_TABLE_PLANKS = _ingredient_items(_PLANK_INGREDIENT)
+_, _TABLE_PLANK_COST = RECIPES["crafting_table"].ingredients[0]
 _PICKUP_RADIUS = 48
 _REUSE_RADIUS = 8
 _PICKUP_PAUSE = 60
@@ -86,7 +86,7 @@ class _LoadBackoff:
         had_table, had_planks = self.table_stock
         return (not _allow_place(stock[0])
                 and (had_table or not state.count("crafting_table"))
-                and (had_planks or not _has_table_planks(state)))
+                and (had_planks or not _has_table_materials(state)))
 
     def blocks(self, state, cell, stock, now):
         cooling = now < self.until
@@ -133,8 +133,8 @@ def _load_site_stock(state):
     return _portable_furnaces(state), min(2, stone // _STONE_COST)
 
 
-def _has_table_planks(state):
-    return any(state.count(item) >= _TABLE_PLANK_COST for item in _TABLE_PLANKS)
+def _has_table_materials(state):
+    return any(qty >= _TABLE_PLANK_COST for qty in _plank_types(state))
 
 
 def _portable_furnaces(state):
@@ -285,7 +285,7 @@ def _defer_load(state, st, scope, *, reserve_furnace=False, table_origin=None):
     if table_origin is None:
         until = now + _LOAD_PAUSE
     else:
-        table_stock = (bool(state.count("crafting_table")), _has_table_planks(state))
+        table_stock = (bool(state.count("crafting_table")), _has_table_materials(state))
         without_table_supplies = table_stock == (False, False)
         first_table_miss = not any(
             entry.table_stock is not None
@@ -389,6 +389,35 @@ def _load_existing(ex, state, st, scope, epoch, source):
     return None
 
 
+def _reclaim_load_table(ex, state, pos, scope, epoch):
+    def safe_to_collect():
+        try:
+            now = _fresh_stance(ex, state, scope, epoch)
+        except Replan:
+            return False
+        state.refresh_inventory(ex.client)
+        return (not state.inventory_dirty
+                and (empty_slot_count(state) or 0 < state.count("crafting_table") < 64)
+                and copper_work_safe(state, now) and shelter_at_stance(state, now) is None)
+
+    if not safe_to_collect():
+        return
+    before = state.count("crafting_table")
+    with closing(reclaim_field_station(
+        ex, state, "crafting_table", pos, dimension=scope[0], newly_placed=True, portable_table=True,
+    )) as reclaim:
+        for step in reclaim:
+            yield step
+            if step["op"] == "equip" and (
+                not safe_to_collect()
+                or not can_reach_block(ex, state.snapshot(), pos, reach=DIG_EYE_REACH, reject_waterlogged=True)
+                or bare(_fresh_block(ex, pos).get("name")) != "crafting_table"
+            ):
+                return
+    if state.count("crafting_table") > before:
+        card_hit("C-767", "收回合铜炉使用的临时工作台")
+
+
 def _load_at_stance(ex, state, st, scope, epoch):
     dim = scope[0]
     source = "无待炼铁料，独立装炉"
@@ -419,34 +448,60 @@ def _load_at_stance(ex, state, st, scope, epoch):
         if next(placement_cells(st), None) is None:
             _defer_load(state, st, scope)
         origin = block_cell(st["pos"])
+        temp_table = None
+
+        def on_placed(pos):
+            nonlocal temp_table
+            temp_table = pos
+            card_hit("C-767", "就地放置随身或现合工作台，补造铜炉")
+
+        def check_setup(now):
+            _require_current_stance(ex, state, now, scope, epoch)
+            if not _can_work(state, now, dim) or shelter_at_stance(state, now) is not None:
+                raise Replan("站位已不适合准备铜炉工作台")
+
+        def defer_missing_table():
+            now = _fresh_stance(ex, state, scope, epoch)
+            if state.inventory_dirty:
+                state.refresh_inventory(ex.client)
+            _defer_load(state, now, scope, table_origin=origin)
+
         try:
-            table, _ = yield from _local_crafting_table(ex, state, can_supply=False)
+            try:
+                table, _ = yield from _local_crafting_table(
+                    ex, state, can_supply=bool(state.count("crafting_table") or _has_table_materials(state)),
+                    check_local_setup=check_setup, on_placed=on_placed,
+                )
+                if table is None:
+                    if portable == 1:
+                        card_hit("C-602", "未核实可达工作台，不动用铁线最后一座便携炉")
+                    defer_missing_table()
+                st = _fresh_stance(ex, state, scope, epoch, settle=True)
+                state.refresh_inventory(ex.client)
+                portable, craftable = _load_site_stock(state)
+                if (state.inventory_dirty or has_outgrown_copper(state) or not _can_work(state, st, dim)
+                        or shelter_at_stance(state, st) is not None or not _load_deficit(state, source)
+                        or portable + craftable < 2):
+                    return None
+                if not _allow_place(portable):
+                    # The temporary table may occupy the only furnace cell until cleanup.
+                    if temp_table is None and next(placement_cells(st), None) is None:
+                        _defer_load(state, st, scope)
+                    yield from craft_recipe(ex, state, "furnace", goal_qty=2 - state.count("blast_furnace"),
+                                            table_pos=table)
+                    crafted_spare = True
+                    card_hit("C-602", "用工作台合成额外熔炉，留够两座后才允许放铜炉")
+            except GeneratorExit:
+                # Skill.abort() closes the generator; never start another action there.
+                temp_table = None
+                raise
+            finally:
+                if temp_table is not None:
+                    yield from _reclaim_load_table(ex, state, temp_table, scope, epoch)
         except Replan as err:
             if _recoverable(err, _TABLE_ERRORS):
-                _defer_load(state, _fresh_stance(ex, state, scope, epoch), scope, table_origin=origin)
+                defer_missing_table()
             raise
-        if table is None:
-            if portable == 1:
-                card_hit("C-602", "未核实可达工作台，不动用铁线最后一座便携炉")
-            _defer_load(state, _fresh_stance(ex, state, scope, epoch), scope, table_origin=origin)
-        st = _fresh_stance(ex, state, scope, epoch, settle=True)
-        state.refresh_inventory(ex.client)
-        portable, craftable = _load_site_stock(state)
-        if (state.inventory_dirty or has_outgrown_copper(state) or not _can_work(state, st, dim)
-                or shelter_at_stance(state, st) is not None or not _load_deficit(state, source)
-                or portable + craftable < 2):
-            return None
-        if not _allow_place(portable):
-            if next(placement_cells(st), None) is None:
-                _defer_load(state, st, scope)
-            try:
-                yield from craft_recipe(ex, state, "furnace", goal_qty=2 - state.count("blast_furnace"), table_pos=table)
-            except Replan as err:
-                if _recoverable(err, _TABLE_ERRORS):
-                    _defer_load(state, _fresh_stance(ex, state, scope, epoch), scope, table_origin=origin)
-                raise
-            crafted_spare = True
-            card_hit("C-602", "用已有工作台合成额外熔炉，留够两座后才允许放铜炉")
         if entries := _load_backoffs.get(state, {}).get(scope):
             entries[:] = [entry for entry in entries if entry.table_stock is None
                           or not (entry.without_table_supplies or entry.matches(origin))]
