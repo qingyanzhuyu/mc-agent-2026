@@ -22,9 +22,10 @@ from .world_memo import memo_for
 from .workstations import can_reclaim_station
 
 _ASCENT_STEP_BUDGET = 48
+_MAX_ASCENT_STEPS = 128
 _PROBE_S = 15.0
 _RETRY_DELAYS = (45.0, 90.0, 120.0)
-_RELOCATION_LIMIT = 3
+_RELOCATION_LIMIT = 6
 _REPAIR_LIMIT = 2
 _REPAIR_ERRORS = steps.MOVE_ERRORS | mine_return._STEP_PLACE_ERRORS | {
     "replan", "missing_item", "missing_ingredients", "need_crafting_table", "inventory_full", "no_window", "no_recipe",
@@ -733,7 +734,23 @@ class ReturnToSurface(Skill):
         tried_pillars = set()
         tried_cut_pillars = set()
         allow_batch = True
-        for _ in range(_ASCENT_STEP_BUDGET):
+        max_y = cell[1]
+        used = stalled = 0
+
+        def steps_left():
+            return min(_MAX_ASCENT_STEPS - used, _ASCENT_STEP_BUDGET - stalled)
+
+        def count_treads(landing, count=1):
+            nonlocal used, stalled, max_y
+            if used <= _ASCENT_STEP_BUDGET < used + count:
+                card_hit("C-616", "净爬升重置停滞预算，本趟继续超过原 48 步")
+            used += count
+            if landing[1] > max_y:
+                max_y, stalled = landing[1], 0
+            else:
+                stalled += count
+
+        while True:
             mine.walked.add(cell)
             mine.reserved.add((cell[0], cell[2]))
             obstruction = _sky_obstruction(ex, cell)
@@ -747,29 +764,39 @@ class ReturnToSurface(Skill):
                     st, current = yield from _follow_known(guard, mine, cell, resuming=resuming)
                 if current != cell:
                     cell = current
+                    count_treads(cell)
                     continue
             column = cell[::2]
             if column not in tried_pillars and (dest := _pillar_exit(ex, state, st, cell, obstruction, mine.known)):
+                if not steps_left():
+                    break
                 tried_pillars.add(column)
                 st, actual = yield from steps.execute_pillar(guard, cell, dest)
                 if actual != cell:
                     cell = actual
+                    count_treads(cell)
                     continue
             if obstruction is None and column not in tried_pillars:
                 st, landed = guard.landing()
                 if landed != cell:
                     cell = landed
+                    if not steps_left():
+                        break
+                    count_treads(cell)
                     continue
                 _confirm(state, mine, cell)
                 yield rec("surface_confirmed", pos=list(cell))
                 return
+            if not steps_left():
+                break
             search = steps.StepSearch(ex, mine.known, mine.walked, mine.failed_steps, mine.reserved, total_placeable(state))
             if obstruction is not None:
                 search.read((obstruction,))
             route, job, batched = search.open_route(cell, batch=allow_batch)
             allow_batch = True
-            if batched:
+            if batched and len(route) <= steps_left():
                 st, cell = yield from steps.execute_run(guard, cell, route)
+                count_treads(cell, len(route))
                 # A failed batch is not evidence that the component treads fail.
                 # Replan one individual tread from the observed landing.
                 allow_batch = cell == route[-1].dest
@@ -820,21 +847,31 @@ class ReturnToSurface(Skill):
                     elif stock and len(relocated) < _RELOCATION_LIMIT:
                         route = search.relocate_for_stairs(cell, stock, relocated, min_y=cell[1] - 2)
                         if route:
-                            relocated.add(route[-2].dest)
                             card_hit("C-105", "死角沿干燥短路换柱后开新阶")
-                        elif not need_pick:
-                            route = search.bypass_for_stairs(cell, stock, relocated)
-                            if route:
-                                relocated.add(route[-2].dest)
+                        elif not need_pick or steps.has_exit_pick(stock, ()):
+                            route = search.bypass_for_stairs(cell, stock, relocated, entries=mine.entries)
+                            if route and route[0].level_escape:
+                                card_hit("C-616", "八格内无可登阶，沿已验干燥平巷换柱脱顶")
+                            elif route:
                                 card_hit("C-552", "无干燥回连，平挖换到可登阶的干燥柱")
+                                if len(route) > 4:
+                                    card_hit("C-616", "平绕超过原三格探测范围后接上新阶")
+                        if route:
+                            endpoint = route[-1] if route[0].level_escape else route[-2]
+                            relocated.add(endpoint.dest)
+                            if len(relocated) == 4:
+                                card_hit("C-616", "继续第四次干燥换柱")
                 if not route and job is None and station and not mine.last_link_used:
                     route, job = _last_link(ex, search, cell, candidates, station)
                     if route:
                         mine.last_link_used = last_link = True
             route_start = cell
             for step in route:
+                if not steps_left():
+                    break
                 origin = cell
                 if not search.allows(origin, step):
+                    count_treads(origin)
                     job = None
                     break
                 if step.dest[1] > origin[1] and not (step.cuts or step.pad):
@@ -846,6 +883,7 @@ class ReturnToSurface(Skill):
                 except _LandingUnavailable:
                     steps.remember_failure(ex, origin, step, mine.failed_steps)
                     raise
+                count_treads(actual)
                 if reason is None and actual == cell == step.dest:
                     mine.walked.add(cell)
                     mine.approaches[cell] = origin
@@ -857,13 +895,15 @@ class ReturnToSurface(Skill):
                 yield rec("mine_tread_failed", origin=list(origin), target=list(step.dest), pos=list(cell),
                           reason=reason or "短阶未落到目标格")
                 break
-            if job is not None:
+            if job is not None and steps_left():
                 if route and hard and not last_link:
                     visited = (route_start, *(step.dest for step in route[:-1]))
                     mine.return_trip = cell, tuple(steps.Step(p) for p in reversed(visited)), hard
                 state.invalidate_inventory()
                 state.refresh_inventory(ex.client)
                 if station.covered():
+                    if not route:
+                        count_treads(cell)
                     card_hit("C-105", "到工位复核已有够用镐，略过合成")
                     continue
                 repairs += 1
@@ -877,6 +917,8 @@ class ReturnToSurface(Skill):
                     mine.failed_work.add((cell, job))
                     yield rec("mine_exit_supply_failed", pos=list(cell), reason=str(err))
                 st, cell = guard.landing()
+                if not route:
+                    count_treads(cell)
             if route or job is not None:
                 continue
             work = "无需补镐" if not need_pick else "无已核验可用工位" if station else "已用完本轮补镐预算"

@@ -164,6 +164,21 @@ class TerrainTreadTest(unittest.TestCase):
         state.set_inventory(self.client.inventory())
         self.guard = surface_return._Guard(self.ex, state)
 
+    def test_eight_column_bypass_reuses_section_snapshot_for_stair_and_wall_checks(self):
+        self.gateway.position = [0.5, 58, 0.5]
+        self.ex.state.set_status(self.client.status())
+        self.gateway.blocks.update({(x, y, 0): "stone" for x in range(1, 9) for y in (57, 58, 59, 60)})
+        self.gateway.blocks.update({(x, 61, 0): "sand" for x in range(8)})
+        self.gateway.blocks[9, 58, 0] = "stone"
+
+        search = mine_exit_steps.StepSearch(self.ex, set(), set(), {}, set(), 0)
+        route = search.bypass_for_stairs((0, 58, 0), (("stone_pickaxe", 129),), set())
+
+        self.assertEqual([hop.dest for hop in route], [(x, 58, 0) for x in range(1, 9)] + [(9, 59, 0)])
+        self.assertFalse(self.gateway.reads)
+        self.assertTrue(self.gateway.sections)
+        self.assertEqual(max(self.gateway.sections.values()), 1)
+
     def test_stair_excavation_uses_sections_without_point_probes(self):
         start, middle, end = (5, 55, 5), (6, 56, 5), (7, 57, 5)
         materials = {(6, 56, 5): "stone", (6, 57, 5): "deepslate",
@@ -789,6 +804,40 @@ class SurfaceReturnTest(unittest.TestCase):
                 self.assertEqual(tuple(world.st["pos"]), route[-1])
                 self.assertEqual(world.cuts, [])
 
+    def test_deep_stairs_return_in_one_run_and_respect_total_tread_limit(self):
+        for rises in (70, 128, 129):
+            with self.subTest(rises=rises):
+                route = tuple((i + 0.5, -58 + i, 0.5) for i in range(rises + 1))
+                blocks = {(i, -59 + i, 0): "stone" for i in range(rises + 1)}
+                blocks.update({(i, -54 + i, 0): "stone" for i in range(rises)})
+                world = ExitWorld(blocks, start=route[0], route=route)
+                ex, state = world.session()
+                surface_return.remember_underground(state)
+
+                if rises <= 128:
+                    self.assertEqual(drive(ReturnToSurface(), ex, state)[-1]["op"], "surface_confirmed")
+                    self.assertEqual(surface_return.confirmed_surface(state), (rises, -58 + rises, 0))
+                else:
+                    with self.assertRaisesRegex(Replan, "地下矿道尚未返表"):
+                        drive(ReturnToSurface(), ex, state)
+                    self.assertIsNone(surface_return.confirmed_surface(state))
+                self.assertEqual(world.moves, list(route[1:129]))
+
+    def test_no_net_climb_stops_after_48_treads_even_in_multi_hop_routes(self):
+        blocks = {**FLOOR, (1, 58, 0): "stone", (1, 64, 0): "stone"}
+        other = (1.5, 59, 0.5)
+        world = ExitWorld(blocks, route=(START, other, START))
+        ex, state = world.session()
+        surface_return.remember_underground(state)
+        route = (mine_exit_steps.Step((1, 59, 0)), mine_exit_steps.Step((0, 59, 0)))
+
+        with patch.object(mine_exit_steps.StepSearch, "open_route", return_value=(route, None, False)):
+            with self.assertRaisesRegex(Replan, "地下矿道尚未返表"):
+                drive(ReturnToSurface(), ex, state)
+
+        self.assertEqual(world.moves, [other, START] * 24)
+        self.assertIsNone(surface_return.confirmed_surface(state))
+
     def test_landing_accepts_one_block_slip_after_original_sampling_window(self):
         clock = _FakeClock(initial=0)
         slipped = (1.5, 58, 0.5)
@@ -1058,6 +1107,55 @@ class SurfaceReturnTest(unittest.TestCase):
                     self.assertEqual(records[-1]["op"], "surface_confirmed")
                     self.assertEqual(world.cuts, [*first_wall, *second_wall, (2, 61, 0)])
                     self.assertEqual(world.moves, [ENTRY, first, second, exit_pos])
+
+    def test_sandstone_bypass_finds_stair_six_columns_away(self):
+        route = tuple((x + 0.5, 58, 0.5) for x in range(7)) + ((7.5, 59, 0.5),)
+        blocks = {(x, 57, 0): "sandstone" for x in range(7)}
+        blocks.update({(x, 60, 0): "sandstone" for x in range(7)})
+        blocks.update({(x, 61, 0): "sand" for x in range(6)})
+        walls = [(x, y, 0) for x in range(1, 7) for y in (58, 59)]
+        blocks.update(dict.fromkeys(walls, "sandstone"))
+        blocks[7, 58, 0] = "sandstone"
+        world = ExitWorld(blocks, {"stone_pickaxe": 1}, start=route[0], route=route)
+        ex, state = world.session()
+        surface_return.remember_underground(state)
+
+        self.assertEqual(drive(ReturnToSurface(), ex, state)[-1]["op"], "surface_confirmed")
+        self.assertEqual(world.moves, list(route[1:]))
+        self.assertEqual(world.cuts, [*walls, (6, 60, 0)])
+
+    def test_sandstone_bypass_can_advance_without_a_stair_then_turn_out(self):
+        route = tuple((x + 0.5, 58, 0.5) for x in range(5)) + (
+            (4.5, 58, 1.5), (4.5, 58, 2.5), (4.5, 59, 3.5))
+        blocks = {(x, y, 0): "sandstone" for x in range(6) for y in (57, 58, 59, 60)}
+        blocks.update({(x, 61, 0): "sand" for x in range(6)})
+        blocks.pop((0, 58, 0))
+        blocks.pop((0, 59, 0))
+        blocks.update({(4, y, z): "sandstone" for z in (1, 2) for y in (57, 58, 59, 60)})
+        blocks.update({(4, 61, 1): "sand", (4, 58, 3): "sandstone"})
+        for pick_left, obstruction, works in (
+            (16, {}, True),
+            (15, {}, False),
+            (129, {(2, 59, -1): "water"}, False),
+            (129, {(2, 60, 0): "sand"}, False),
+            (129, {(2, 57, 0): "air"}, False),
+        ):
+            with self.subTest(pick_left=pick_left, obstruction=obstruction):
+                world = ExitWorld({**blocks, **obstruction}, {"stone_pickaxe": 1}, start=route[0], route=route)
+                world.pick_left = pick_left
+                ex, state = world.session()
+                surface_return.remember_underground(state)
+
+                if works:
+                    self.assertEqual(drive(ReturnToSurface(), ex, state)[-1]["op"], "surface_confirmed")
+                    self.assertEqual(world.moves, list(route[1:]))
+                    self.assertTrue(all(blocks[p] == "sandstone" for p in world.cuts))
+                    self.assertEqual(world.blocks[4, 61, 0], "sand")
+                else:
+                    with self.assertRaises(EnvBlocked):
+                        drive(ReturnToSurface(), ex, state)
+                    self.assertEqual(world.moves, [])
+                    self.assertEqual(world.cuts, [])
 
     def test_healthy_pick_and_no_dry_route_release_local_dispatch_until_terrain_changes(self):
         world = ExitWorld({(0, 58, 0): "stone", (0, 61, 0): "bedrock"}, {"iron_pickaxe": 1})

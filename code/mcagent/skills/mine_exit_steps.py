@@ -47,7 +47,9 @@ CUT_PILLAR_MIN_RISE = 6
 CUT_PILLAR_RESERVE = 8
 _MIN_ASCENT_RUN = 3
 _MAX_ASCENT_RUN = 4
-LEVEL_BYPASS_HOPS = 3
+LEVEL_BYPASS_HOPS = 8
+_LEVEL_ESCAPE_HOPS = 4
+_LEVEL_ESCAPE_PICK = 16
 LAST_LINK_ROCK = mine_return._TABLE_RECESS_ROCK | {
     "cobblestone", "deepslate", "cobbled_deepslate", "calcite", "dripstone_block", "smooth_basalt",
     "sandstone", "red_sandstone", "terracotta", "mossy_cobblestone", "stone_bricks",
@@ -205,6 +207,18 @@ class Step:
     cuts: tuple[Cell, ...] = ()
     pad: Cell | None = None
     hard: tuple[str, ...] = ()
+    level_escape: bool = False
+
+
+def _level_clearance(dest):
+    x, y, z = dest
+    return (above(dest, -1), above(dest, 2),
+            *((x + dx, y + dy, z + dz) for dx, dz in CARDINALS for dy in (0, 1)))
+
+
+def _safe_level(cells, blocks):
+    base, roof, *walls = cells
+    return floor(blocks[base]) and _stable_roof(blocks[roof]) and all(dry(blocks[p]) for p in walls)
 
 
 def _transition(origin, dest):
@@ -230,6 +244,8 @@ def remember_failure(ex, origin, step, failed):
     cells = {*stance_cells(origin), *_transition(origin, dest), *stance_cells(runout), above(runout, 2)}
     if dest[1] > origin[1]:
         cells.update(faces(above(origin, 3)))
+    if step.level_escape:
+        cells.update(_level_clearance(dest))
     cells.update(p for cut in step.cuts for p in faces(cut))
     observed = read(ex, sorted(cells))
     failed[origin, dest] = {p: fingerprint(b) for p, b in observed.items() if name(b)}
@@ -471,11 +487,14 @@ class StepSearch:
         self.ex, self.known, self.walked = ex, known, walked
         self.failed, self.reserved, self.pad_count = failed, reserved, pad_count
         self.blocks = {}
+        self._bypass_snapshot = None
         self.failed_open: set[tuple[Cell, Cell]] = set()
 
     def read(self, cells, *, snapshot=None):
         missing = sorted(set(cells) - self.blocks.keys())
         if missing:
+            if snapshot is None:
+                snapshot = self._bypass_snapshot
             self.blocks.update(read(self.ex, missing, snapshot=snapshot))
         return self.blocks
 
@@ -568,13 +587,34 @@ class StepSearch:
                     return (*path, step)
         return ()
 
-    def bypass_for_stairs(self, start, stock, tried):
-        """Try short straight level cuts, but only with a dry upward tread at the end."""
+    def bypass_for_stairs(self, start, stock, tried, *, entries=()):
+        """Prefer a short cut to a stair; otherwise advance one verified level segment."""
         x, y, z = start
+        if has_mining_view(self.ex):
+            # Prefetch each section once for the corridors and their possible exit treads.
+            # Unrepresented cells are read on demand, not treated as safe solid blocks.
+            probes = set()
+            for dx, dz in CARDINALS:
+                for dist in range(1, LEVEL_BYPASS_HOPS + 1):
+                    cell = x + dist * dx, y, z + dist * dz
+                    probes.update(faces(cell))
+                    probes.update(faces(above(cell, 1)))
+                    probes.update(faces(above(cell, 2)))
+                    probes.update(faces(above(cell, 3)))
+                    for a, b in CARDINALS:
+                        dest = cell[0] + a, y + 1, cell[2] + b
+                        probes.add(above(dest, -2))
+                        probes.update(faces(dest))
+                        probes.update(faces(above(dest, 1)))
+            self._bypass_snapshot = _section_blocks(self.ex, sorted(probes - self.blocks.keys()))
+        sturdy = tuple((kind, left) for kind, left in stock
+                       if kind in STONE_OR_BETTER_PICKS and left is not None and left >= _LEVEL_ESCAPE_PICK)
         best = ()
+        escapes = []
         for dx, dz in CARDINALS:
             approach = []
             hard = ()
+            cutting = False
             origin = start
             limit = len(best) - 2 if best else LEVEL_BYPASS_HOPS
             for dist in range(1, limit + 1):
@@ -584,11 +624,17 @@ class StepSearch:
                     break
                 approach.append(step)
                 hard += step.hard
+                cutting |= bool(step.cuts)
                 if hard and not capable_picks(stock, hard):
                     break
                 origin = cell
-                if cell in tried or not any(hop.cuts for hop in approach):
+                if cell in tried or not cutting:
                     continue
+                if (not best and dist == _LEVEL_ESCAPE_HOPS and cell not in self.walked
+                        and sturdy and capable_picks(sturdy, hard)):
+                    rank = (sum(hop.dest in self.walked for hop in approach),
+                            min((abs(cell[0] - a) + abs(cell[2] - b) for a, b in entries), default=0))
+                    escapes.append((rank, tuple(approach)))
                 visited = {start, *(hop.dest for hop in approach)}
                 for stair in self.new_stairs(cell, stock):
                     if above(stair.dest, -1) not in visited and capable_picks(stock, (*hard, *stair.hard)):
@@ -599,7 +645,13 @@ class StepSearch:
                 break
             if len(best) == 2:
                 break
-        return best
+        if best:
+            return best
+        for _, segment in sorted(escapes, key=lambda candidate: candidate[0]):
+            clearance = (_level_clearance(hop.dest) for hop in segment)
+            if all(_safe_level(cells, self.read(cells)) for cells in clearance):
+                return tuple(Step(hop.dest, hop.cuts, hard=hop.hard, level_escape=True) for hop in segment)
+        return ()
 
     def _level_step(self, origin, dest):
         base, feet, head = stance_cells(dest)
@@ -641,7 +693,7 @@ class StepSearch:
         candidates = []
         transitions = [(x + dx, y + 1, z + dz) for dx, dz in CARDINALS]
         snapshot = None
-        if has_mining_view(self.ex):
+        if self._bypass_snapshot is None and has_mining_view(self.ex):
             probes = {p for dest in transitions for p in (*_transition(origin, dest), above(dest, -2))}
             snapshot = _section_blocks(self.ex, sorted(probes - self.blocks.keys()))
             if snapshot:
@@ -661,7 +713,7 @@ class StepSearch:
             if any(not _can_cut(p, blocks[p]) for p in cuts):
                 continue
             faces_snapshot = None
-            if cuts and has_mining_view(self.ex):
+            if cuts and self._bypass_snapshot is None and has_mining_view(self.ex):
                 probes = {face for p in cuts for face in faces(p)}
                 faces_snapshot = _section_blocks(self.ex, sorted(probes - self.blocks.keys()))
             if any(not dry(self.read(faces(p), snapshot=faces_snapshot)[face]) for p in cuts for face in faces(p)):
@@ -885,6 +937,10 @@ def _recover_step_dig(guard, origin, p, expected, *, support, retry):
 def execute_step(guard, origin, step, reserved, *, reserve=PICK_RESERVE, last_link=False):
     ex, state = guard.ex, guard.state
     dest = step.dest
+    if step.level_escape:
+        checks = _level_clearance(dest)
+        if not _safe_level(checks, read(ex, checks)):
+            return origin, "平挖脱顶的承重、侧壁或顶板已变化"
     if last_link:
         rock_left = LAST_LINK_MAX_ROCK
     elif step.hard:
