@@ -874,6 +874,12 @@ def _box_replaceable(blk: Any) -> bool:
     return (is_clear_space(blk) or _block_name(blk) == "grass") and not _is_waterlogged(blk)
 
 
+def _box_wall_matches(placed: str, observed: str) -> bool:
+    # Grass can spread to exposed dirt or die under a cover while the bot waits.
+    # Preserve ownership only for that in-place change, not other dirt-dropping blocks.
+    return placed == observed or (placed in ("dirt", "grass_block") and observed in ("dirt", "grass_block"))
+
+
 def _box_neighbors(cell):
     x, y, z = cell
     return ((x + dx, y + dy, z + dz) for dx, dy, dz in _BOX_FACES)
@@ -2751,7 +2757,7 @@ class NightShelter(Skill):
         )
         # 只拆本技能确认放下的块；若原出口塌落、进水或变高，重新从预检的邻格选路。
         removable = {cell for cell, item in placed.items()
-                     if _block_name(snap.get(cell)) == item and not is_protected_cell(cell)}
+                     if _box_wall_matches(item, _block_name(snap.get(cell))) and not is_protected_cell(cell)}
         exits = list(_box_exits(snap, base, removable))
         if not exits:
             raise Replan("围盒没有仍可安全拆出的近场出口")
@@ -2764,9 +2770,12 @@ class NightShelter(Skill):
             blk = point_block(ex.client, cell, force=True)
             if _box_replaceable(blk):
                 continue
-            if _block_name(blk) != placed[cell] or not can_reach_block(ex, st, cell, passable=_CAP_SIGHT_PASSABLE):
+            name = _block_name(blk)
+            if not _box_wall_matches(placed[cell], name) or not can_reach_block(ex, st, cell, passable=_CAP_SIGHT_PASSABLE):
                 raise Replan("围盒出口方块已变化或不可原地触达")
-            yield from self._dig_at(ex, state, cell, target_name=placed[cell], collect=False, dim=dim)
+            if name != placed[cell]:
+                card_hit("C-561", f"拆除在泥土和草方块间自然转化的自放围盒块：{placed[cell]} → {name}")
+            yield from self._dig_at(ex, state, cell, target_name=name, collect=False, dim=dim)
             if not _box_replaceable(point_block(ex.client, cell, force=True)):
                 raise Replan("围盒出口拆除后未确认净空")
         if prepare:

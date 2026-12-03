@@ -333,6 +333,35 @@ class NightProductiveAndBoxTests(unittest.TestCase):
         self.assertEqual(tuple(map(math.floor, world.st["pos"])), (1, 63, 0))
         self.assertIsNone(state.get_sealed_shelter())
 
+    def test_box_reopens_only_safe_downhill_exit_after_wall_dirt_grows_grass(self):
+        blocks = _rock_floor()
+        del blocks[-1, 63, 0]
+        for x, z in ((1, 0), (0, -1), (0, 1)):
+            for y in (64, 65, 66):
+                blocks[x, y, z] = "stone"
+        blocks[-2, 65, 0] = "grass_block"
+        world = _NightWorld(blocks=blocks, items={"dirt": 4}, dawn_at=25)
+        ex, state = world.session()
+        self._run(world, NightShelter(max_wait_s=5), ex, state)
+        exit_cell = (-1, 63, 0)
+        upper_wall = (-1, 65, 0)
+        self.assertEqual(state.get_sealed_shelter()["exit_cells"], (exit_cell,))
+        self.assertEqual(world.blocks[upper_wall], "dirt")
+
+        world.blocks[upper_wall] = "grass_block"
+        world.now = world.dawn_at
+        state.set_status(world.status())
+        steps = self._run(world, self._choose_wait(state), ex, state)
+
+        self.assertEqual(
+            [(tuple(step["pos"]), step["result"]["dug"]) for step in steps if step["op"] == "dig"],
+            [(upper_wall, "grass_block"), ((-1, 64, 0), "dirt")],
+        )
+        self.assertEqual(tuple(map(math.floor, world.st["pos"])), exit_cell)
+        self.assertEqual(world.blocks[-1, 62, 0], "stone")
+        self.assertEqual(world.blocks[-2, 65, 0], "grass_block")
+        self.assertIsNone(state.get_sealed_shelter())
+
     def _choose_wait(self, state):
         waiting = self.planner.choose(state).skill
         self.assertIsInstance(waiting, NightShelter)
