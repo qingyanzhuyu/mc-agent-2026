@@ -996,6 +996,65 @@ class DiamondTests(unittest.TestCase):
         world.items["cobblestone"] = fill
         return world
 
+    def test_surface_descent_clears_only_dry_ground_cover(self):
+        y = 60
+        feet = (0, y, 0)
+        cover = (1, y, 0)
+        landing = (1, y - 1, 0)
+        for name, properties, diggable, rejection in (
+            ("snow", {"layers": 1}, True, None),
+            ("short_grass", {}, True, None),
+            ("snow", {"layers": 3}, True, "cut_not_solid:snow"),
+            ("snow", {"layers": 1, "waterlogged": "true"}, True, "cut_fluid"),
+            ("short_grass", {}, False, "cut_not_solid:short_grass"),
+            ("vine", {}, True, "cut_not_solid:vine"),
+            ("glow_lichen", {}, True, "cut_not_solid:glow_lichen"),
+            ("spruce_leaves", {}, True, "cut_not_solid:spruce_leaves"),
+        ):
+            with self.subTest(name=name, properties=properties, diggable=diggable):
+                blocks = {(x, by, z): "grass_block" if by == y - 1 else "stone"
+                          for x in range(-2, 3) for z in range(-2, 3) for by in range(y - 3, y)}
+                for x, z in ((0, 1), (-1, 0), (0, -1)):
+                    blocks[x, y - 1, z] = "bedrock"
+                blocks.update({feet: "snow", cover: name})
+                world = ProspectWorld(start=(0.5, y, 0.5), blocks=blocks, exposures={})
+                world.st["is_day"] = True
+                get_block = world.get_block
+
+                def observe(pos, **kwargs):
+                    block = get_block(pos, **kwargs)
+                    if tuple(pos) == cover and block["name"] == name:
+                        return {**block, "properties": properties, "diggable": diggable}
+                    if tuple(pos) == feet and block["name"] == "snow":
+                        return {**block, "properties": {"layers": 1}}
+                    return block
+
+                ex, state = world.session()
+                steps = []
+
+                def first_stair():
+                    with closing(MineDiamond(count=1).run(ex, state)) as flow:
+                        for step in flow:
+                            steps.append(step)
+                            yield step
+                            if state.pos[1] < y:
+                                return
+
+                with patch.object(world, "get_block", observe):
+                    if rejection is None:
+                        drive(first_stair(), ex)
+                        self.assertEqual([tuple(step["pos"]) for step in steps if step["op"] == "dig"],
+                                         [cover, landing])
+                        self.assertEqual(tuple(map(floor, state.pos)), landing)
+                        self.assertNotIn(cover, world.blocks)
+                        self.assertEqual(world.blocks[feet], "snow")
+                    else:
+                        with self.assertRaises(EnvBlocked):
+                            drive(first_stair(), ex)
+                        reasons = next(step["result"]["reasons"] for step in steps if step["op"] == "descent_blocked")
+                        self.assertEqual(reasons["east"], rejection)
+                        self.assertEqual(ex.acts, [])
+
     def test_shallow_descent_fills_cave_face_before_first_cut(self):
         for hazard in ("air", "cave_air"):
             with self.subTest(hazard=hazard):

@@ -42,7 +42,7 @@ from .mine_shaft import (
 )
 from .mining import (
     CONSERVATION_BLOCKS, CONSERVATION_PICKS, SOLID_SUPPORT, MineStepUnsafe, MiningToolUnavailable,
-    low_conservation_pick_budget, mine_step, restock_conservation_pick, select_conservation_pick,
+    cuttable_ground_cover, low_conservation_pick_budget, mine_step, restock_conservation_pick, select_conservation_pick,
     try_craft_spare_iron_pick,
 )
 from .mining_terrain import mining_block, mining_blocks, section_mining_blocks
@@ -2436,6 +2436,7 @@ class MineDiamond(Skill):
             plug_caves=fork_air is None,
             before_action=guard_fork_action if fork_air is not None else before_action,
             recenter_unconfirmed=True,
+            ground_cover=any(cuttable_ground_cover(name, observed[cell]) for cell, name in zip(cuts, names)),
         )
         if evidence:
             return False

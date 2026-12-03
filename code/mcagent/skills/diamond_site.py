@@ -12,7 +12,9 @@ from .base import failure, rec
 from .canopy_escape import CanopyRouteUnavailable, DescendCanopy, _canopy
 from .field import SOLID_SURFACE_STANCE, LocalMoveMiss, move_local, scan_blocks
 from .items import AIR, MINE_WORKSTATION_FLOORS, PASSABLE_COVER, PLACEABLE_BLOCKS, bare
-from .mining import SOLID_SUPPORT, _mine_column_cells, _thin_snow, matches_fluid, safe_mine_column
+from .mining import (
+    SOLID_SUPPORT, _mine_column_cells, _thin_snow, cuttable_ground_cover, matches_fluid, safe_mine_column,
+)
 from .mining_terrain import has_mining_view, mining_block, mining_blocks, section_mining_blocks
 from .nav import overlaps_player_aabb
 from .night_shelter import is_night_shelter_window
@@ -268,7 +270,9 @@ def _descent_obstruction(read, landing: Cell, cuts, protected, *, repair, known_
         name = _dry_name(block)
         if not name:
             return _DescentRejection("cut_fluid" if bare(block.get("name")) else "unobserved")
-        if name not in AIR and (name not in SOLID_SUPPORT or block.get("diggable") is False):
+        if name not in AIR and not (
+            (name in SOLID_SUPPORT and block.get("diggable") is not False) or cuttable_ground_cover(name, block)
+        ):
             return _DescentRejection(f"cut_not_solid:{name}")
         if name == "void_air":
             return _DescentRejection("unobserved")
@@ -394,7 +398,8 @@ def _observe_excavation(
             if issue is not None:
                 return reject(issue.reason, issue.repairs)
         try:
-            if not safe_mine_column(ex, landing, blocks=batch if section_backed else None, force=force):
+            if not safe_mine_column(ex, landing, blocks=batch if section_backed else None, force=force,
+                                    ground_cover=True):
                 return reject("landing_column")
         except ApiError as exc:
             if exc.code != "not_loaded":
@@ -402,14 +407,21 @@ def _observe_excavation(
             return reject("unobserved")
     for cut in cuts:
         x, y, z = cut
-        if _dry_name(read_blk(_above(cut, 1))) not in _STABLE | AIR:
+        above = _above(cut, 1)
+        roof = read_blk(above)
+        roof_name = _dry_name(roof)
+        if roof_name not in _STABLE | AIR and not (
+            landing is not None and above in cuts and cuttable_ground_cover(roof_name, roof)
+        ):
             return reject("roof")
         if not all(_dry_name(read_blk((x + dx, y + dy, z + dz))) for dx, dy, dz in _FACES):
             return reject("face_fluid")
         block = read_blk(cut)
         allowed = AIR | SOLID_SUPPORT if landing is not None else DIAMOND_ORES
         name = _dry_name(block)
-        if name not in allowed or (name not in AIR and block.get("diggable") is False):
+        if (name not in allowed or (name not in AIR and block.get("diggable") is False)) and not (
+            landing is not None and cuttable_ground_cover(name, block)
+        ):
             return reject(f"cut_not_solid:{name}")
     return batch
 

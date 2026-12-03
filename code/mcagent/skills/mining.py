@@ -36,6 +36,9 @@ PEEL_SURFACE = frozenset(("grass_block", "dirt", "coarse_dirt", "podzol", "leaf_
 _CLEAR_AIR = AIR - {"void_air"}
 _CLEAR_WITH_COVER = _CLEAR_AIR | PASSABLE_COVER
 SURFACE_MINE_COVER = PASSABLE_COVER | {"snow", "snow_block"}
+_GROUND_COVER = PASSABLE_COVER - {"vine", "glow_lichen"}
+_GROUND_CUT_NAMES = _GROUND_COVER | {"snow"}
+_CLEAR_WITH_GROUND_COVER = _CLEAR_AIR | _GROUND_COVER
 _ColumnSnapshot = tuple[tuple[str, ...], bool, dict[Cell, dict]]  # Names, fluid-free, and observed blocks.
 BeforeMiningDig = Callable[[Cell], Generator[dict, None, bool | None]]
 _STONE_PICK_ONLY = frozenset({"stone_pickaxe"})
@@ -129,9 +132,14 @@ def _thin_snow(block: dict) -> bool:
     return "layers" in (block.get("properties") or {}) and is_clear_space(block)
 
 
+def cuttable_ground_cover(name: str, block: dict) -> bool:
+    """A dry cut (not a support or roof) may clear low ground cover."""
+    return (name in _GROUND_COVER or (name == "snow" and _thin_snow(block))) and block.get("diggable") is not False
+
+
 def _safe_column(
     column: _ColumnSnapshot, solid: frozenset[str], pos: Sequence[int], *,
-    cleared: bool = False, surface: bool = False,
+    cleared: bool = False, surface: bool = False, ground_cover: bool = False,
 ) -> bool:
     (support, roof, head, body, feet), dry, blocks = column
     if surface and dry:
@@ -145,18 +153,22 @@ def _safe_column(
                 and all(name in _CLEAR_AIR or (not cleared and (
                     name in solid or name == "snow_block" or surface_cover(name, dy)
                 )) for name, dy in ((head, 2), (body, 1), (feet, 0))))
-    return (dry and support in solid
-            and (roof in solid or roof in _CLEAR_AIR)
-            and all(name in _CLEAR_AIR or (not cleared and name in solid) for name in (head, body, feet)))
+    if not dry or support not in solid or (roof not in solid and roof not in _CLEAR_AIR):
+        return False
+    if ground_cover and not cleared:
+        x, y, z = pos
+        return all(name in _CLEAR_AIR or name in solid or cuttable_ground_cover(name, blocks[x, y + dy, z])
+                   for dy, name in ((2, head), (1, body), (0, feet)))
+    return all(name in _CLEAR_AIR or (not cleared and name in solid) for name in (head, body, feet))
 
 
 def safe_mine_column(ex: Executor, pos: Sequence[int], *,
                      solid: frozenset[str] = SOLID_SUPPORT, force: bool = False,
                      blocks: Mapping[Cell, dict] | None = None, max_age_s: float | None = None,
-                     surface: bool = False) -> bool:
+                     surface: bool = False, ground_cover: bool = False) -> bool:
     """Check the support, roof, three cuts and their four horizontal faces."""
     column = _mine_column(ex, pos, force=force, blocks=blocks, max_age_s=max_age_s)
-    return _safe_column(column, solid, pos, surface=surface)
+    return _safe_column(column, solid, pos, surface=surface, ground_cover=ground_cover)
 
 
 def _best_allowed_pick(state: State, allowed: frozenset[str]) -> str | None:
@@ -715,6 +727,7 @@ def mine_step(ex: Executor, state: State, pos: Sequence[int], *,
               recenter_unconfirmed: bool = False,
               dig_resync_stances: set[Cell] | None = None,
               surface: bool = False,
+              ground_cover: bool = False,
               ) -> Generator[dict, None, tuple[list[float] | None, Any]]:
     """Descend one column and pass the confirmed landing status to after_step.
 
@@ -729,6 +742,7 @@ def mine_step(ex: Executor, state: State, pos: Sequence[int], *,
     Iron prospecting shares dig_resync_stances with its branches to spend at most one move per footing.
     before_action(status, cell) runs just before a cut; cell is None before descent.
     surface admits dry cover and full snow blocks only for a caller's surface entry treads.
+    ground_cover admits only dry, diggable low cover in the three cut cells.
     """
     if len(pos) != 3 or any(type(axis) is not int for axis in pos):
         raise Replan("阶梯落点需要三个整数坐标")
@@ -740,6 +754,7 @@ def mine_step(ex: Executor, state: State, pos: Sequence[int], *,
     above_landing = (x, y + 1, z)
     scope = state.world_scope()
     guarded = before_dig is not None
+    cover_names = SURFACE_MINE_COVER if surface else _GROUND_CUT_NAMES if ground_cover else ()
     cut_epoch = ex._preempt_epoch
     spare_columns = None
     if not guarded and spare_pick_reserved is not None and "stone_pickaxe" in allowed_picks:
@@ -787,7 +802,7 @@ def mine_step(ex: Executor, state: State, pos: Sequence[int], *,
 
     def check_column(status: dict, column: _ColumnSnapshot, phase: str, *, cleared: bool = False,
                      stage: str = "cut", expected: Cell = origin) -> None:
-        if not _safe_column(column, solid, pos, cleared=cleared, surface=surface):
+        if not _safe_column(column, solid, pos, cleared=cleared, surface=surface, ground_cover=ground_cover):
             detail = diagnostic(phase, expected, status, column[0])
             message = f"探矿阶梯承重/净空变化，停止挖掘以保留支撑: {detail} fluid_free={column[1]}"
             if stage == "landed":
@@ -795,13 +810,13 @@ def mine_step(ex: Executor, state: State, pos: Sequence[int], *,
             raise MineStepUnsafe(stage, message)
 
     def can_reach_cut(status: dict, cell: Cell, column: _ColumnSnapshot) -> bool:
-        if not surface:
+        if not (surface or ground_cover):
             return can_reach_block(ex, status, cell, reject_waterlogged=True)
         # Only the observed thin layer under the miner's feet may be treated as clear.
         foot = column[2].get(origin)
         cache = ({origin: {"name": "air"}} if foot and _dry_name(foot) == "snow" and _thin_snow(foot)
                  else None)
-        return can_reach_block(ex, status, cell, passable=_CLEAR_WITH_COVER,
+        return can_reach_block(ex, status, cell, passable=_CLEAR_WITH_COVER if surface else _CLEAR_WITH_GROUND_COVER,
                                reject_waterlogged=True, cache=cache)
 
     def recovery_status_ok(status: dict) -> bool:
@@ -883,7 +898,8 @@ def mine_step(ex: Executor, state: State, pos: Sequence[int], *,
                         raise
                     block = observe_block(ex, cell, force=True)
                     if (_dry_name(block) == name and block.get("diggable") is not False
-                            and (not guarded or (surface and name in SURFACE_MINE_COVER)
+                            and (not ground_cover or name not in cover_names or cuttable_ground_cover(name, block))
+                            and (not guarded or name in cover_names
                                  or block.get("harvest_tool_ok") is not False)
                             and recovery_status_ok(state.st)):
                         card_hit("C-506", "目标仍在且原站位安全，探矿阶梯仅补挖一次")
@@ -1035,7 +1051,7 @@ def mine_step(ex: Executor, state: State, pos: Sequence[int], *,
             continue
         if not guarded and tool is not None and name != cut_name:
             raise MineStepUnsafe("cut", "探矿目标变化，停止使用指定镐")
-        clearing_cover = surface and name in SURFACE_MINE_COVER
+        clearing_cover = name in cover_names
         collect = name.endswith("_ore") if collect_ores is None else name in collect_ores
         if guarded:
             collect = False
@@ -1105,6 +1121,8 @@ def mine_step(ex: Executor, state: State, pos: Sequence[int], *,
             if grounded_at(after_dig_status, origin):
                 raise MineStepUnsafe("cut", message)
             raise Replan(message)
+        if ground_cover and clearing_cover:
+            card_hit("C-821", "采钻切阶确认清掉干燥薄雪或低矮地被")
         if guarded:
             card_hit("C-237", "预留返程耐久后确认开凿一格阶梯")
         if _best_allowed_pick(state, allowed_picks) is None:
