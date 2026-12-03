@@ -31,6 +31,7 @@ if TYPE_CHECKING:
 
 
 OXYGEN_FULL = 20  # API §3.1, Minecraft 1.21
+_MAX_STATUS_COALESCE_S = 0.08
 
 
 class Replan(Exception):
@@ -110,11 +111,14 @@ class RuntimeConfig:
     model_min_interval_s: float = 20.0
     model_review_s: float = 240.0
     model_failure_count: float = 2.0
+    status_coalesce_s: float = _MAX_STATUS_COALESCE_S
 
     @classmethod
     def load(cls):
         values = {f.name: float(os.environ.get("MC_" + f.name.upper(), f.default)) for f in fields(cls)}
-        if any(not math.isfinite(v) or v <= 0 for v in values.values()):
+        if not 0 <= values["status_coalesce_s"] <= _MAX_STATUS_COALESCE_S:
+            raise ValueError("MC_STATUS_COALESCE_S 必须在 [0, 0.08] 秒内")
+        if any(not math.isfinite(v) or v <= 0 for key, v in values.items() if key != "status_coalesce_s"):
             raise ValueError("MC 运行时阈值必须为有限正数")
         # 兼容已有 .env 中按旧网关 300 刻度配置的阈值（旧默认值为 80）。
         if OXYGEN_FULL < values["oxygen_warn"] <= 300:
@@ -206,6 +210,9 @@ class State:
         self.inventory_dirty = True
         self._inventory_generation = 0
         self._status_generation = 0
+        self._action_epoch = 0
+        self._status_mutations = 0
+        self._coalescible_status: tuple[Client, int, float] | None = None
         self.safety_intent: Optional[dict] = None
         self.active_escape_intent: Optional[str] = None
         self.risk_context = {"near_water": False, "near_void": False, "void_guard": False}
@@ -249,6 +256,29 @@ class State:
         self._entity_observations: deque[EntityObservation] = deque(maxlen=8)
 
     @_locked
+    def bump_action_epoch(self) -> None:
+        self._action_epoch += 1
+
+    @_locked
+    def _begin_status_mutation(self) -> None:
+        self._status_mutations += 1
+        self._action_epoch += 1
+
+    @_locked
+    def _end_status_mutation(self) -> None:
+        self._action_epoch += 1
+        self._status_mutations -= 1
+
+    @contextlib.contextmanager
+    def _status_mutation(self):
+        # Concurrent /stop, /posture and session changes need a counter, not a busy flag.
+        self._begin_status_mutation()
+        try:
+            yield
+        finally:
+            self._end_status_mutation()
+
+    @_locked
     def _record_death(
         self,
         mono_ts: Optional[float] = None,
@@ -283,6 +313,7 @@ class State:
 
         self.deaths.append(ts)
         self.death_epoch += 1
+        self.bump_action_epoch()
         self._entity_evidence_since = now_mono
         self.sealed_shelter = None
         self._clear_fire_contact()
@@ -298,6 +329,7 @@ class State:
         if dim and dim != self._world_dimension:
             if self._world_dimension:
                 self._dimension_epoch += 1
+                self.bump_action_epoch()
                 self._entity_evidence_since = time.monotonic()
                 self._clear_fire_contact()
             self._world_dimension = dim
@@ -375,17 +407,26 @@ class State:
 
     @_locked
     def set_status(self, st: dict) -> None:
+        self._coalescible_status = None
         was_booted = self._status_booted
         prev_alive = self.st.get("alive", True)
         hp = st.get("health", 20)
         prev_hp = self.st.get("health", 20)
         if _move_coordinate(hp) and _move_coordinate(prev_hp) and hp < prev_hp:
+            self.bump_action_epoch()
             self._wake_safety()
         if was_booted and (st.get("server"), st.get("username")) != (self.st.get("server"), self.st.get("username")):
             self.connection_epoch += 1
+            self.bump_action_epoch()
             self._entity_evidence_since = time.monotonic()
             self._reset_in_wall()
         self._observe_dimension(st.get("dimension"))
+        prev_pos, pos = self.st.get("pos"), st.get("pos")
+        if (pos != prev_pos and _move_position(pos) and _move_position(prev_pos)
+                and math.dist(pos, prev_pos) > 0.05):
+            self.bump_action_epoch()
+        if was_booted and (st.get("ready"), st.get("alive")) != (self.st.get("ready"), self.st.get("alive")):
+            self.bump_action_epoch()
         self.st = copy.deepcopy(st)
         self._update_support_site()
         self.status_at = time.monotonic()
@@ -449,6 +490,7 @@ class State:
     def patch_action(self, result: dict, *, action: str = "") -> None:
         # 动作返回只更新已知字段，不能把整份旧 status 冒充为新鲜状态。
         self._status_generation += 1
+        self.bump_action_epoch()
         if isinstance(transition := result.get("dimension_changed"), dict):
             self._observe_dimension(transition.get("to"))
         for key in ("pos", "health", "food"):
@@ -469,19 +511,28 @@ class State:
                     self._wake_safety()
 
     def refresh_status(
-        self, client: Client, max_age_s: Optional[float] = None, *, timeout_s: float | None = None,
+        self, client: Client, max_age_s: Optional[float] = None, *,
+        timeout_s: float | None = None, force_network: bool = False,
     ) -> dict:
+        """Read status; force_network bypasses both TTL caching and zero-TTL coalescing."""
         ttl = self.config.status_ttl_s if max_age_s is None else max_age_s
+        window = min(self.config.status_coalesce_s, _MAX_STATUS_COALESCE_S)
         deadline = None if timeout_s is None else time.monotonic() + timeout_s
         # 锁内再次判断，合并主循环与 monitor 的并发补读。
         if not self._status_fetch.acquire(timeout=-1 if timeout_s is None else timeout_s):
             raise TimeoutError("status fetch is already in flight")
         try:
             with self._lock:
-                # 非正 TTL 显式强制补读，即使粗时钟下两次读数完全相同。
-                if ttl > 0 and self.st and time.monotonic() - self.status_at <= ttl:
-                    return copy.deepcopy(self.st)
+                if not force_network:
+                    now = time.monotonic()
+                    if ttl > 0 and self.st and now - self.status_at <= ttl:
+                        return copy.deepcopy(self.st)
+                    if max_age_s == 0 and window > 0 and self._can_coalesce_status(client, now, window):
+                        card_hit("C-548", "复用 80ms 内无动作的安全落地状态，省去 /status")
+                        return copy.deepcopy(self.st)
                 generation = self._status_generation
+                epoch = self._action_epoch
+                self._coalescible_status = None
             if deadline is None:
                 result = client.status()
             else:
@@ -489,13 +540,39 @@ class State:
                 if remaining <= 0:
                     raise TimeoutError("no budget left for a fresh status read")
                 result = client.status(timeout=remaining)
+            received_at = time.monotonic()
             with self._lock:
                 if generation == self._status_generation:
                     self.set_status(result)
+                    # A read crossing either action boundary or a safety event cannot seed reuse.
+                    if (window > 0 and epoch == self._action_epoch and not self._status_mutations
+                            and issubclass(type(client), Client)):
+                        self._coalescible_status = (client, epoch, received_at)
                 # 读取途中有动作完成：丢弃可能过时的快照，下一次补读。
                 return copy.deepcopy(self.st)
         finally:
             self._status_fetch.release()
+
+    def _can_coalesce_status(self, client: Client, now: float, window: float) -> bool:
+        stamp = self._coalescible_status
+        if (stamp is None or stamp[0] is not client or stamp[1] != self._action_epoch
+                or now - min(stamp[2], self.status_at) > window or self._status_mutations):
+            return False
+        st = self.st
+        velocity = st.get("velocity")
+        intent = self.safety_intent
+        return (
+            st.get("ready") is True and st.get("alive") is True and _dry_grounded(st)
+            and not (st.get("on_fire") or st.get("dimension_changing") or st.get("busy")
+                     or st.get("jumping") or st.get("held_controls") or st.get("speed"))
+            and (velocity is None or (isinstance(velocity, (list, tuple)) and not any(velocity)))
+            # /events is pull-only (§3.6); an unread page can hide a hurt event.
+            and not (self._events_have_more or self._event_fetch.locked() or self._safety_wake.is_set()
+                     or self.active_escape_intent or self._in_wall or self.support.get("risk"))
+            and (not intent or (isinstance(intent, dict) and intent.get("severity") == "soft"))
+            and not self.has_contact_fire(st)
+            and client._can_coalesce_status()
+        )
 
     def refresh_inventory(self, client: Client) -> dict:
         with self._inventory_fetch:
@@ -770,6 +847,7 @@ class State:
                     else:
                         self._record_death(mono_ts=now_mono, server_t_ms=ev_t_ms, seq=seq)
                 elif etype == "spawn":
+                    self.bump_action_epoch()
                     self.last_hurt_at = 0.0
                     self._entity_evidence_since = now_mono
                     self.last_hurt_info = {}
@@ -781,9 +859,11 @@ class State:
                     self.safety_intent = None
                 elif etype in ("kicked", "disconnected"):
                     self.connection_epoch += 1
+                    self.bump_action_epoch()
                     self._entity_evidence_since = now_mono
                     self._reset_in_wall()
                 elif etype == "hurt" and was_booted:
+                    self.bump_action_epoch()
                     self.last_hurt_at = now_mono
                     self.last_hurt_seq = seq
                     self._wake_safety()
@@ -826,6 +906,8 @@ class State:
                             card_hit("C-202", "同会话首个窒息事件抢占普通动作")
                         first_seq = prior.first_seq if prior is not None else seq
                         self._in_wall = InWallHurt(seq, first_seq, now_mono, self._in_wall_episode)
+                elif etype in ("vehicle", "server_confirmed"):
+                    self.bump_action_epoch()
                 elif etype == "death_loop":
                     self.safe_mode_until = max(self.safe_mode_until, now_mono + self.SAFE_COOLDOWN_S)
         return out
@@ -1937,6 +2019,7 @@ class Executor:
         self.state = state
         if issubclass(type(client), Client):
             state.terrain_view = client.terrain_view
+            client._status_mutation = state._status_mutation
         self.log = log
         self.log_path = log_path
         self.n_actions = 0
@@ -2056,6 +2139,7 @@ class Executor:
     def emergency(self, reason: str, escape_fn: Optional[Callable[["Executor"], Any]] = None) -> Any:
         """安全层最高优先级抢占：挂起后续普通动作 -> 立即 POST /stop -> 独占执行逃生动作序列。"""
         tid = threading.get_ident()
+        self.state._begin_status_mutation()
         with self._cond:
             self._emergency_pending += 1
             self._preempt_epoch += 1
@@ -2074,6 +2158,7 @@ class Executor:
                 self._emergency_tid = prev_em_tid
                 self._emergency_pending -= 1
                 self._cond.notify_all()
+            self.state._end_status_mutation()
 
     def _run_move_attempt(self, fn: Callable[[], dict], started_at: float, epoch: int) -> dict:
         move = _MoveAttempt(started_at)
@@ -2160,6 +2245,7 @@ class Executor:
 
         t0 = time.time()
         attempt = 0
+        self.state._begin_status_mutation()
         try:
             if name in ("dig", "place"):
                 block_target = tuple(map(math.floor, _block_pos)) if _move_position(_block_pos) else ()
@@ -2274,6 +2360,7 @@ class Executor:
                         continue
                     raise Replan(e.message if isinstance(e, _EarlyMoveStall) else str(e)) from e
         finally:
+            self.state._end_status_mutation()
             if name in ("dig", "place"):
                 self._invalidate_support_cache(block_target, editing=False)
             if name in NON_IDEMPOTENT_ACTIONS or name in ("dig", "attack", "equip"):
@@ -2464,7 +2551,8 @@ class Executor:
 
     def _act_without_lock(self, name: str, call: Callable[[], dict]) -> dict:
         t0 = time.time()
-        res = call()
+        with self.state._status_mutation():
+            res = call()
         self._record({
             "t": round(t0, 3), "name": name, "ms": round((time.time() - t0) * 1000),
             "ok": True, "attempt": 1, "result": _shrink(res),
@@ -2482,7 +2570,8 @@ class Executor:
 
     def stop(self, *, raise_on_error: bool = False) -> None:
         try:
-            res = self.client.stop()
+            with self.state._status_mutation():
+                res = self.client.stop()
             if isinstance(res, dict) and res.get("released") is False:
                 raise ApiError("busy", "/stop 等待后动作仍未退出", res)
         except Exception as e:
@@ -2893,7 +2982,7 @@ class SafetyMonitor:
             getattr(self.executor, "_in_flight_move", None)
             if self.executor.active_action == "move_to" else None
         )
-        self.state.refresh_status(self.client, max_age_s=0 if force else None)
+        self.state.refresh_status(self.client, force_network=force)
         self._observe_lower_melee(self.state.st)
         if move is not None:
             with self.state._lock:

@@ -15,9 +15,10 @@ from typing import Any, Optional
 import unittest
 from unittest.mock import Mock, patch
 
-from mcagent.client import ApiError
+from mcagent.client import ApiError, Client, Config
 from mcagent.loop import reset_world_memo
 from mcagent.loop.starter_skills import KNOWN_TABLES, _craft_with_space, has_known_table
+from mcagent.loop.tape import ReplayClient
 from mcagent.runtime import Executor, Replan, RuntimeConfig, SafetyMonitor, State
 from mcagent.skills import make, nav
 from mcagent.skills.base import _COOLDOWN, failure
@@ -195,6 +196,149 @@ class _SlottedCraftWorld(RichGridWorld):
         self.calls.append(("drop", {"item": item, "count": count}))
         self.items[item] -= count
         return {"inventory": dict(self.items)}
+
+
+class StatusCoalescingTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.now = 100.0
+        clock = patch("mcagent.runtime.time.monotonic", side_effect=lambda: self.now)
+        clock.start()
+        self.addCleanup(clock.stop)
+        self.status = {
+            "ready": True, "alive": True, "on_ground": True,
+            "pos": [0.5, 64.0, 0.5], "velocity": [0, 0, 0], "health": 20,
+        }
+        self.client = Client(Config("http://offline.invalid", "", "", token_file=""))
+        self.client.call = Mock(side_effect=lambda *_args, **_kw: copy.deepcopy(self.status))
+        self.addCleanup(self.client.session.close)
+        self.state = State(RuntimeConfig())
+
+    def refresh(self, **kwargs) -> dict:
+        return self.state.refresh_status(self.client, max_age_s=0, **kwargs)
+
+    def test_four_reads_in_twenty_ms_reuse_only_the_unmodified_response(self) -> None:
+        first = self.refresh()
+        first["pos"][1] = -64
+        for self.now in (100.005, 100.012, 100.020):
+            self.assertEqual(self.refresh(), self.status)
+        self.client.call.assert_called_once_with("status", method="GET", timeout=10)
+        self.status["pos"][1] = 63
+        self.now = 100.081
+        self.assertEqual(self.refresh()["pos"][1], 63)
+        self.assertEqual(self.client.call.call_count, 2)
+
+    def test_epoch_force_and_safety_intent_each_require_network(self) -> None:
+        self.refresh()
+        self.state.bump_action_epoch()
+        self.refresh()
+        self.refresh(force_network=True)
+        self.state.set_safety_intent({"kind": "flee", "severity": "urgent"})
+        self.refresh()
+        self.assertEqual(self.client.call.call_count, 4)
+
+    def test_moving_unsafe_or_unready_status_is_never_reused(self) -> None:
+        for key, unsafe in (
+            ("on_ground", False), ("ready", False), ("alive", False), ("in_water", True),
+            ("submerged", True), ("in_lava", True), ("on_fire", True), ("in_vehicle", {"id": 1}),
+            ("held_controls", {"keys": ["forward"]}), ("jumping", True), ("velocity", [1, 0, 0]),
+        ):
+            with self.subTest(key=key):
+                baseline = self.status
+                self.status = {**baseline, key: unsafe}
+                self.state = State(RuntimeConfig())
+                self.client.call.reset_mock()
+                self.refresh()
+                self.assertEqual(self.refresh(), self.status)
+                self.assertEqual(self.client.call.call_count, 2)
+                self.status = baseline
+
+    def test_fake_client_and_config_zero_preserve_zero_ttl(self) -> None:
+        with patch.dict("os.environ", {"MC_STATUS_COALESCE_S": "0"}):
+            self.state = State()
+        self.refresh()
+        self.refresh()
+        self.assertEqual(self.client.call.call_count, 2)
+        fake = Mock(spec=Client)
+        fake.status.return_value = copy.deepcopy(self.status)
+        self.state = State(RuntimeConfig())
+        for _ in range(2):
+            self.state.refresh_status(fake, max_age_s=0)
+        self.assertEqual(fake.status.call_count, 2)
+
+    def test_actions_require_fresh_status_during_and_after_the_request(self) -> None:
+        for action, path in (
+            (lambda ex: ex.dig([3, 64, 0]), "dig"),
+            (lambda ex: ex.move_to(pos=[2, 64, 0]), "move_to"),
+            (lambda ex: ex.posture(sneak=True), "posture"),
+            (lambda ex: ex.stop(), "stop"),
+            (lambda ex: ex.client.disconnect(), "disconnect"),
+            (lambda ex: ex.client.connect(), "connect"),
+        ):
+            with self.subTest(path=path):
+                self.state = State(RuntimeConfig())
+                ex = Executor(self.client, self.state, log=lambda *_: None)
+
+                def respond(route, *args, **kwargs):
+                    if route == "status":
+                        return copy.deepcopy(self.status)
+                    self.assertEqual(route, path)
+                    self.refresh()
+                    self.refresh()
+                    return {}
+
+                self.client.call = Mock(side_effect=respond)
+                self.refresh()
+                action(ex)
+                self.refresh()
+                self.assertEqual(
+                    [call.args[0] for call in self.client.call.call_args_list],
+                    ["status", path, "status", "status", "status"],
+                )
+
+    def test_read_that_raced_a_hurt_event_cannot_seed_coalescing(self) -> None:
+        self.state._consume_events({"events": []})  # Drain startup history.
+        self.refresh()
+
+        def status_with_hurt(*args, **kwargs):
+            self.state._consume_events({"events": [{"type": "hurt", "seq": 1}], "last_seq": 1})
+            return copy.deepcopy(self.status)
+
+        self.client.call.side_effect = status_with_hurt
+        self.refresh(force_network=True)
+        self.client.call.side_effect = lambda *_args, **_kw: {**self.status, "health": 17}
+        self.state._take_safety_wake()
+        self.assertEqual(self.refresh()["health"], 17)
+
+    def test_continuous_monitor_forces_network(self) -> None:
+        self.refresh()
+        ex = Executor(self.client, self.state, log=lambda *_: None)
+        monitor = SafetyMonitor(self.client, self.state, ex, continuous=True)
+        self.state.set_inventory({"inventory": {}})
+        monitor.tick()
+        self.assertEqual([call.args[0] for call in self.client.call.call_args_list],
+                         ["status", "status", "events"])
+
+    def test_unread_event_backlog_requires_network_until_drained(self) -> None:
+        self.refresh()
+        self.state._consume_events({"events": [], "has_more": True})
+        self.refresh()
+        self.refresh()
+        self.assertEqual(self.client.call.call_count, 3)
+        self.state._consume_events({"events": [], "has_more": False})
+        self.refresh()
+        self.assertEqual(self.client.call.call_count, 3)
+
+    def test_replay_respects_recorded_status_calls(self) -> None:
+        for n_status in (1, 2):
+            with self.subTest(n_status=n_status):
+                self.state = State(RuntimeConfig())
+                tape = [{"path": "status", "result": self.status}] * n_status
+                tape.append({"path": "get_block", "result": {"name": "stone"}})
+                replay = ReplayClient(tape, state=self.state)
+                self.addCleanup(replay.session.close)
+                for _ in range(2):
+                    self.assertEqual(self.state.refresh_status(replay, max_age_s=0), self.status)
+                self.assertEqual(replay.call("get_block")["name"], "stone")
 
 
 class SupportAndPatchActionTests(unittest.TestCase):

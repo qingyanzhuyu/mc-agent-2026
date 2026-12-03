@@ -19,6 +19,7 @@ import threading
 import time
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from datetime import datetime, timezone
 from typing import Any, Optional
 
@@ -371,6 +372,7 @@ class Client:
         self._posture = _POSTURE_RESET.copy()
         self._route_support: dict[str, bool] = {}
         self._last_disconnect_mono: Optional[float] = None
+        self._status_mutation = nullcontext  # Bound by Executor when a State tracks this session.
         self.auto_wait_ready_on_relogin: bool = True
         self._bg_tls = threading.local()
         self._block_cache_lock = threading.Lock()
@@ -752,6 +754,9 @@ class Client:
         raise ApiError("not_ready", f"{timeout}s 内没 ready，最后状态: {json.dumps(last, ensure_ascii=False)[:300]}")
 
     # ---- 观察 ----------------------------------------------------------
+    def _can_coalesce_status(self) -> bool:
+        return True
+
     def status(self, timeout: float = 10) -> dict:
         previous = self._posture
         started_at = time.monotonic()
@@ -1306,19 +1311,21 @@ class Client:
         return self.call("stop", {}, timeout=15)
 
     def connect(self, timeout=20) -> dict:
-        try:
-            return self.call("connect", {}, timeout=timeout)
-        finally:
-            self.invalidate_block_cache()
+        with self._status_mutation():
+            try:
+                return self.call("connect", {}, timeout=timeout)
+            finally:
+                self.invalidate_block_cache()
 
     def disconnect(self) -> dict:
-        try:
-            res = self.call("disconnect", {}, timeout=20)
-            self._posture = _POSTURE_RESET.copy()
-            self._last_disconnect_mono = time.monotonic()
-            return res
-        finally:
-            self.invalidate_block_cache()
+        with self._status_mutation():
+            try:
+                res = self.call("disconnect", {}, timeout=20)
+                self._posture = _POSTURE_RESET.copy()
+                self._last_disconnect_mono = time.monotonic()
+                return res
+            finally:
+                self.invalidate_block_cache()
 
 
 # ---------------------------------------------------------------- 自检

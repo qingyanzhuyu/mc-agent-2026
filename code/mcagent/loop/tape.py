@@ -258,6 +258,10 @@ class ReplayClient(Client):
             raise ApiError("not_ready", "回放状态未 ready")
         return st
 
+    def _can_coalesce_status(self) -> bool:
+        # A recorded /status is authoritative even when replay compresses its timing.
+        return not self._queue or self._queue[0].get("path", "").lstrip("/") != "status"
+
     def _peek_invalidate_cache_if_needed(self) -> None:
         """离线回放耗时≈0ms，若下一条磁带记录是 status/inventory，失效本地 TTL 缓存以对齐真实调用序。"""
         if self._bound_state is None or not self._queue:
