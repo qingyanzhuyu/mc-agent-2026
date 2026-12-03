@@ -60,6 +60,10 @@ class MineStepUnsafe(Replan):
         self.plugged_cell = plugged_cell
 
 
+class MineStepRouteCooling(Replan):
+    """Segmented navigation cooled the landing; the miner is still safe at the origin."""
+
+
 class MiningToolUnavailable(Replan):
     """The required pick is missing or the dig returned a tool warning (API §4.2)."""
 
@@ -681,7 +685,7 @@ def mine_step(ex: Executor, state: State, pos: Sequence[int], *,
         return dest, after_step(current) if after_step is not None else None
     check_column(current, column, "下阶前", cleared=True, stage="move")
 
-    from .nav import NavRouteBlocked, move_segmented
+    from .nav import NavRouteBlocked, is_hop_cluster_blocked, move_segmented
 
     epoch, hp, hurt_at = ex._preempt_epoch, current.get("health", 20), state.last_hurt_at
 
@@ -770,6 +774,7 @@ def mine_step(ex: Executor, state: State, pos: Sequence[int], *,
     if wait_reason is None and grounded_at(current, landing) and not grounded_at(state.st, landing):
         wait_reason = "landing_changed"
     if wait_reason is not None or not grounded_at(current, landing):
+        at_safe_origin = wait_reason is None and grounded_at(current, origin) and grounded_at(state.st, origin)
         cell = cell_at(current)
         if wait_reason is None:
             if cell is None or (cell[0], cell[2]) != (x, z):
@@ -782,7 +787,12 @@ def mine_step(ex: Executor, state: State, pos: Sequence[int], *,
                 wait_reason = "not_grounded"
         detail = diagnostic("下阶后", landing, current, column[0])
         suffix = f"; {move_error}" if move_error else ""
-        raise Replan(f"{message}: {detail} wait_reason={wait_reason} wait_ms={wait_ms}{suffix}") from move_error
+        detail = f"{detail} wait_reason={wait_reason} wait_ms={wait_ms}{suffix}"
+        if (at_safe_origin and move_error is not None
+                and is_hop_cluster_blocked(state, landing, dimension=scope[0])):
+            card_hit("C-235", "下阶落脚簇冷却且仍在干燥起点，向探矿选点层透传")
+            raise MineStepRouteCooling(f"{message}: {detail}") from move_error
+        raise Replan(f"{message}: {detail}") from move_error
     if airborne:
         ex.log(f"[stair_landing_wait] expected={landing} wait_reason=landed landing_delay_ms={landing_delay_ms}")
     return dest, after_step(current) if after_step is not None else None

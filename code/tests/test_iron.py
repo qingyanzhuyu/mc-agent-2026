@@ -23,6 +23,7 @@ from mcagent.skills.iron_lava import FillLavaBucket
 from mcagent.skills.mine_return import MINE_TRAILS, record_mine_trail
 from mcagent.skills.mine_shaft import column_has_water, horizontal_step, safe_horizontal_cell
 from mcagent.skills.mining import MineStepUnsafe, MiningToolUnavailable, mine_step, safe_mine_column
+from mcagent.skills.nav import _blacklist_hop
 from mcagent.skills.recipes import CraftWindowFault, craft_recipe
 from mcagent.skills.scripted_world import ScriptedWorld
 from mcagent.skills.testing import GridWorld, drive
@@ -780,6 +781,74 @@ class SmeltIronTests(unittest.TestCase):
         self.assertEqual(SmeltIron().verify_done(state, {}), "")
         self.assertTrue(any(step["op"] == "window_act" for step in steps))
 
+    def test_prospect_skips_cooled_hop_and_confirms_safe_side_landing(self):
+        front, side, wet = (4, 63, 0), (3, 63, 1), (2, 63, 0)
+        ore = (3, 63, 2)
+        for cool_after_cut in (False, True):
+            with self.subTest(cool_after_cut=cool_after_cut):
+                world = ProspectingWorld(
+                    blocks={(4, 62, 0): "stone", (3, 62, 1): "stone",
+                            (2, 62, 0): "stone", (2, 64, 0): "water", ore: "iron_ore"},
+                    exposed_after={ore: side},
+                )
+                world.st["pos"][0] = 3.5
+                ex, state = world.session()
+                _blacklist_hop(state, "the_nether", side, side)
+                if cool_after_cut:
+                    dig = world.dig
+
+                    def cool_front_after_dig(pos, **kwargs):
+                        result = dig(pos, **kwargs)
+                        if tuple(pos) == front:
+                            _blacklist_hop(state, "overworld", front, front)
+                        return result
+
+                    world.dig = cool_front_after_dig
+                else:
+                    _blacklist_hop(state, "overworld", front, front)
+                drive(SmeltIron()._prospect(ex, state, _OreExclusions(), in_reach_only=False), ex)
+                digs = [tuple(args["pos"]) for op, args in world.calls if op == "dig"]
+                self.assertEqual(digs, [front, side] if cool_after_cut else [side])
+                self.assertEqual(world.blocks[wet], "stone")
+                moves = [args["pos"] for op, args in world.calls if op == "move_to"]
+                self.assertEqual(moves, [[3.5, 63.0, 1.5]])
+                self.assertEqual(state.pos, [3.5, 63.0, 1.5])
+                self.assertTrue(state.st["on_ground"])
+                self.assertEqual(memo_for(state).get_mine_shaft()["lowest_pos"], list(side))
+
+    @patch.dict(skill_base._COOLDOWN, clear=True)
+    def test_all_stair_hops_cooling_suspends_prospect_without_blocking_smelting(self):
+        cuts = [(1, 63, 0), (-1, 63, 0), (0, 63, 1), (0, 63, -1)]
+        world = IronWorld(blocks={(x, y - 1, z): "stone" for x, y, z in cuts},
+                          views=[view(), view(output=1), view()])
+        world.st["is_day"] = True
+        ex, state = world.session()
+        for cut in cuts:
+            _blacklist_hop(state, "overworld", cut, cut)
+        goal = replace(GOAL_MAP["smelt_iron"], prereq_goals=(), skill_args=(("count", 1),))
+        planner = CampaignPlanner(ledger=(goal,), target_goal=goal.id)
+        skill = planner.select(state, []).skill
+        self.assertIsInstance(skill, SmeltIron)
+        with self.assertRaises(EnvBlocked) as blocked:
+            drive(skill, ex, state)
+        self.assertEqual(blocked.exception.missing_predicate, "reachable_iron_route")
+        self.assertEqual(blocked.exception.wake_on, "chunk_moved")
+        planner.record_environment_block(skill, blocked.exception, state)
+        self.assertNotIsInstance(planner.select(state, []).skill, SmeltIron)
+        with self.assertRaises(EnvBlocked):
+            drive(SmeltIron(count=1), ex, state)
+        self.assertEqual(ex.acts, [])
+
+        world.items["raw_iron"] = 1
+        state.invalidate_inventory()
+        state.refresh_inventory(world)
+        smelting = planner.select(state, []).skill
+        self.assertIsInstance(smelting, SmeltIron)
+        drive(smelting, ex, state)
+        self.assertEqual(state.count("iron_ingot"), 1)
+        self.assertIn({"op": "put", "item": "raw_iron", "count": 1, "to": "input"},
+                      [action for op, args in world.calls if op == "window_act" for action in args["ops"]])
+
     def test_prospect_replaces_broken_pick_on_site_and_reclaims_its_table(self):
         for supplies, recipes in (
             ({"stick": 2, "crafting_table": 1}, ["stone_pickaxe"]),
@@ -941,8 +1010,10 @@ class SmeltIronTests(unittest.TestCase):
             world.st["pos"] = old
             return result
         world.move_to = stays_put
-        with self.assertRaisesRegex(Replan, "未确认到达落脚点"):
+        with self.assertRaises(EnvBlocked) as blocked:
             self.run_skill(world)
+        self.assertEqual(blocked.exception.missing_predicate, "reachable_iron_route")
+        self.assertEqual(world.st["pos"], [0.5, 64.0, 0.5])
         self.assertEqual(sum(op == "move_to" for op, _ in world.calls), 1)
         self.assertEqual(world.blocks[(2, 63, 0)], "stone")
 

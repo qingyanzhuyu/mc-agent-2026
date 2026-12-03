@@ -158,6 +158,11 @@ def _hop_cluster(pos: Pos) -> tuple[int, int, int]:
     return x // 4, y // 4, z // 4
 
 
+def is_hop_cluster_blocked(state: "State", cell: Pos, *, dimension: str) -> bool:
+    """Whether segmented navigation currently cools the cell's target cluster."""
+    return voxel_cache_for(state).is_unreachable(_HOP_BLACKLIST, _hop_cluster(cell), dimension=dimension)
+
+
 def _hop_stance(cell: tuple[int, int, int]) -> tuple[tuple[int, int, int], ...]:
     x, y, z = cell
     return cell, (x, y + 1, z), (x, y - 1, z)
@@ -310,7 +315,7 @@ def move_segmented(
         cur = st["pos"]
         if (max_hops is not None and hops >= max_hops) or (deadline is not None and monotonic() >= deadline):
             raise SegmentedRouteLimit("分段移动耗尽路点或时间预算")
-        if cache.is_unreachable(_HOP_BLACKLIST, _hop_cluster(cell), dimension=dim):
+        if is_hop_cluster_blocked(state, cell, dimension=dim):
             raise SegmentedRouteLimit(f"分段目标格簇暂不可达: {cell}")
         limit = min(max_hop, 8.0 if _wet(st) else 10.0)
         distance = math.dist(cur, point)

@@ -45,11 +45,14 @@ from .mine_shaft import (
     shaft_waypoints,
 )
 from .mining import (
-    CARDINALS, MINE_FLUIDS, SOLID_SUPPORT, WATER_BLOCKS, MineStepUnsafe, MiningToolUnavailable,
+    CARDINALS, MINE_FLUIDS, SOLID_SUPPORT, WATER_BLOCKS,
+    MineStepRouteCooling, MineStepUnsafe, MiningToolUnavailable,
     dry_footing, matches_fluid, mine_step, prepare_mining_pick,
     safe_mine_column, try_craft_spare_stone_pick, under_feet,
 )
-from .nav import NavRouteBlocked, SegmentedRouteLimit, _hop_cluster, move_segmented, overlaps_player_aabb
+from .nav import (
+    NavRouteBlocked, SegmentedRouteLimit, _hop_cluster, is_hop_cluster_blocked, move_segmented, overlaps_player_aabb,
+)
 from .observations import completed_advancements
 from .ore_ledger import (
     mine_reachable_ores_and_record, ore_category, query_harvestable_memo_ores,
@@ -2461,7 +2464,15 @@ class SmeltIron(Skill):
                     cuts = [cut for cut in cuts if cut not in sealed]
                 shaft_steps = completed_steps - shaft_start_step
                 start_excluded = shaft_steps == 0 and (start[0], start[2]) in excluded_starts
-                available = [cut for cut in cuts if not _iron_route_cooling(state, cut, dim)]
+                available, cooled_hops = [], []
+                for cut in cuts:
+                    iron_cooling = _iron_route_cooling(state, cut, dim)
+                    if not start_excluded and is_hop_cluster_blocked(state, cut, dimension=dim):
+                        if not iron_cooling:
+                            _cool_iron_route(state, cut, dim)
+                        cooled_hops.append(cut)
+                    elif not iron_cooling:
+                        available.append(cut)
                 cooled_cuts = len(available) < len(cuts)
                 safe_candidates = [] if start_excluded else [list(cut) for cut in available if safe_mine_column(ex, cut)]
                 non_cave = [
@@ -2469,6 +2480,15 @@ class SmeltIron(Skill):
                     if not column_touches_natural_cave(ex, cand, prev_cell=origin)
                 ]
                 pos = (non_cave or safe_candidates)[0] if safe_candidates else None
+                if cooled_hops:
+                    _check_ore_context(ex, state, prospect_epoch, trail_scope)
+                    card_hit("C-235", "探矿选点跳过分段导航冷却簇")
+                    ex.log(f"[iron_prospect_hop_cooling] origin={origin} "
+                           f"clusters={sorted({_hop_cluster(cut) for cut in cooled_hops})} "
+                           f"skipped={cooled_hops} safe={safe_candidates} selected={pos}")
+                    if pos is None:
+                        card_hit("C-235", "无未冷却的安全落脚方向，挂起探铁")
+                        raise _iron_route_blocked(origin, cooled_hops[0], "探矿阶梯没有未冷却的安全落脚方向")
                 if pos is None:
                     cave_limited |= bool(sealed)
                     # 水路绕行可能在身体高度拆掉同一封堵格。
@@ -2611,6 +2631,15 @@ class SmeltIron(Skill):
                     if _iron_move_stalled_early(err):
                         after = state.refresh_status(ex.client, max_age_s=0)
                         _record_iron_early_stall(ex, state, origin, pos, after, epoch=prospect_epoch, scope=trail_scope)
+                    if isinstance(err, MineStepRouteCooling):
+                        _check_ore_context(ex, state, prospect_epoch, trail_scope)
+                        if state.count("raw_iron_block"):
+                            yield from self._unpack_raw_iron_blocks(ex, state)
+                        if state.count("raw_iron"):
+                            return []
+                        # Reconsider this cut only through the cooldown filter; don't mistake it for a visited stair.
+                        visited.discard((pos[0], pos[2]))
+                        continue
                     raise
                 stance_retries = 0
                 heading = (pos[0] - x, pos[2] - z)
@@ -2621,6 +2650,8 @@ class SmeltIron(Skill):
                     if completed_steps == MAX_PROSPECT_STEPS + 1:
                         card_hit("C-237", "实际落地越过旧 56 级探矿上限")
                 _IRON_EARLY_STALLS.pop(state, None)
+                if cooled_hops:
+                    ex.log(f"[iron_prospect_hop_cooling] origin={origin} confirmed_landing={tuple(pos)}")
                 if track_primary:
                     if new_shaft or memo.get_mine_shaft(dimension=dim) is None:
                         memo.set_mine_shaft(
