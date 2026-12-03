@@ -31,7 +31,6 @@ from .items import (
     PICKAXE_ORDER,
     PLACEABLE_BLOCKS,
     bare,
-    block_name,
     is_clear_space,
     is_safe_solid_floor,
     pick_placeable,
@@ -41,6 +40,7 @@ from .mining import SOLID_SUPPORT, MiningToolUnavailable
 from .observations import fire_landing_blocked, observe_block, refresh_inventory
 from .ore_ledger import DIAMOND_OR_BETTER_PICK_ORDER, required_picks_for_ore
 from .sightline import DIG_EYE_REACH, block_cell, can_reach_block, eye_to_block_dist
+from .terrain_scan import OCCLUDED, has_terrain_view, section_names, terrain_block, terrain_blocks
 from .voxel_cache import get_block_snapshot, voxel_cache_for
 
 if TYPE_CHECKING:
@@ -178,17 +178,43 @@ def _dry_stance(
             and all(bare(b.get("name")) in _DRY_AIR if shore else is_clear_space(b) for b in (feet, head)))
 
 
+def _stance_sections(ex, dim, candidates, *, reason):
+    return section_names(ex.client, (p for cell in candidates for p in _hop_stance(cell)),
+                         reason=reason, dimension=dim)
+
+
 def _stand_waypoint(
     ex: "Executor", state: "State", dim: str, candidates: list[tuple[int, int, int]], *, shore: bool = False,
-    support: frozenset[str] = _HOP_SUPPORT,
+    support: frozenset[str] = _HOP_SUPPORT, names: Mapping[tuple[int, int, int], str] | None = None,
+    reason: str = "沿分段走廊批量观察候选落点",
 ) -> Optional[Pos]:
     cache = voxel_cache_for(state)
     pending = [cell for cell in candidates
                if not cache.is_unreachable(_HOP_BLACKLIST, _hop_cluster(cell), dimension=dim)
                and not fire_landing_blocked(ex, state, cell, dim)]
+    if names is None:
+        names = _stance_sections(ex, dim, pending, reason=reason)
+    if names:
+        for cell in pending:
+            feet, head, floor = _hop_stance(cell)
+            if any(p in names and not (names[p] in _DRY_AIR if shore else is_clear_space(names[p]))
+                   for p in (feet, head)):
+                continue
+            if (floor_name := names.get(floor)) and floor_name != OCCLUDED and floor_name not in support:
+                continue
+            blocks = terrain_blocks(
+                ex.client, (feet, head, floor), names=names, reason=reason,
+                dimension=dim, cache=cache, need_props=True, opaque=False,
+            )
+            if _dry_stance(blocks, cell, shore=shore, support=support):
+                return _hop_center(cell)
+        return None
     for start in range(0, len(pending), 8):
         group = pending[start:start + 8]
-        blocks = cache.get_blocks_batch(ex.client, [p for cell in group for p in _hop_stance(cell)], dimension=dim)
+        blocks = terrain_blocks(
+            ex.client, [p for cell in group for p in _hop_stance(cell)], names=names, dimension=dim,
+            cache=cache, reason=reason,
+        )
         for cell in group:
             if _dry_stance(blocks, cell, shore=shore, support=support):
                 return _hop_center(cell)
@@ -246,7 +272,7 @@ def escape_water_to_dry_shore(ex: "Executor", state: "State") -> Generator[dict,
         if 0 <= cell[1] - cur[1] <= 6 and math.dist(cur, _hop_center(cell)) <= 8:
             candidates.append(cell)
     candidates.sort(key=lambda cell: math.dist(cur, _hop_center(cell)))
-    target = _stand_waypoint(ex, state, dim, candidates, shore=True)
+    target = _stand_waypoint(ex, state, dim, candidates, shore=True, reason="批量核验八格内候选干岸")
     if target is None:
         return False
     st = _nav_status(ex, state, st)
@@ -325,7 +351,12 @@ def move_segmented(
             if fire_landing_blocked(ex, state, cell, dim):
                 raise UnsafeSegmentedRoute(f"分段目标为近期火格: {cell}")
             if avoid_water:
-                blocks = cache.get_blocks_batch(ex.client, _hop_stance(cell), dimension=dim)
+                # A loose arrival vetoes fluid; a precise arrival also requires a safe floor material.
+                blocks = terrain_blocks(
+                    ex.client, _hop_stance(cell), cache=cache, dimension=dim,
+                    reason="分段终点的脚格、头格与承重", opaque=rng >= 1,
+                    need_props=lambda name: name != OCCLUDED,
+                )
                 if any(_wet_block(b) or bare(b.get("name")) in ("lava", "flowing_lava") for b in blocks.values()
                        ) or (rng < 1 and not _dry_stance(blocks, cell)):
                     raise UnsafeSegmentedRoute(f"分段目标不是干燥落点: {cell}")
@@ -377,6 +408,30 @@ def _read_block(ex: "Executor", pos: Pos, *, force: bool = False) -> Optional[di
             return None
         raise
     return res if isinstance(res, dict) else None
+
+
+def _geometry_name(block: str | dict | None) -> str:
+    return bare(block.get("name")) if isinstance(block, dict) else block or ""
+
+
+def _local_geometry(ex, state, cells, *, reason, names=None, force=False):
+    """Prefetch a read-only recovery phase; use exact reads for missing names and snow state."""
+    dim = str(state.st.get("dimension") or "overworld")
+    use_view = has_terrain_view(ex.client)
+    if names is None:
+        names = section_names(ex.client, cells, reason=reason, dimension=dim, force=force)
+
+    def read(cell, *, need_props=True, opaque=True):
+        cell = tuple(cell)
+        name = names.get(cell)
+        if name and (opaque or name != OCCLUDED) and (not need_props or name != "snow"):
+            return name
+        if not use_view:
+            return _read_block(ex, cell, force=force)
+        return terrain_block(ex.client, cell, names={}, reason=reason, dimension=dim,
+                             force=force, require_snapshot=need_props) or None
+
+    return read
 
 
 def _order_directions(start_pos: Sequence[float], dest: Optional[Pos]) -> list[tuple[int, int]]:
@@ -563,7 +618,7 @@ def _breach_blocks(
         name = bare(blk.get("name")).strip()
         if name in AIR:
             continue
-        if not name or blk.get("diggable") is False or (automatic and _is_forbidden_breach_name(name)):
+        if not name or name == OCCLUDED or blk.get("diggable") is False or (automatic and _is_forbidden_breach_name(name)):
             raise NavRouteBlocked(f"破障格 {pos} 未确认可挖")
         wood = _is_axe_block(name)
         needs_pick = not (wood or _is_soft_breach_name(name))
@@ -636,18 +691,34 @@ def step_up_1x2(ex: "Executor", state: "State", blocks: Sequence[Pos],
     首格重叠时尝试退到安全的当前格中心，否则由调用者换点；后续格重叠时先迈到上一块顶上。
     移动后复查站位，已有方块的格跳过。
     """
+    dim = str(state.st.get("dimension") or "overworld")
+    reason = "交替垫高前核验可用的放置格"
+    names = None
+    use_view = has_terrain_view(ex.client)
+
+    def air_at(pos):
+        if (name := names.get(block_cell(pos))) is None:
+            # Keep the live read's error policy, including unloaded cells.
+            name = bare(get_block_snapshot(ex.client, pos, force=use_view, dimension=dim).get("name"))
+        return name in AIR
+
     last: Optional[Pos] = None
-    for pos in blocks:
-        if block_name(ex, pos) in AIR:
+    for i, pos in enumerate(blocks):
+        if names is None:
+            names = section_names(ex.client, (block_cell(p) for p in blocks[i:]), reason=reason, dimension=dim)
+        if air_at(pos):
             cur = _fresh_pos(ex, state)
             if overlaps_player_aabb(cur, pos):
                 if last is None:
                     x, y, z = map(math.floor, cur)
                     top = [x + 0.5, float(y), z + 0.5]
                     if (cur[1] != y or state.st.get("on_ground") is not True
-                            or overlaps_player_aabb(top, pos)
-                            or not is_safe_solid_floor(_read_block(ex, (x, y - 1, z)))
-                            or not all(is_clear_space(_read_block(ex, (x, y + dy, z))) for dy in (0, 1))):
+                            or overlaps_player_aabb(top, pos)):
+                        raise StepUpOverlap(f"首个垫块 {pos} 与自身站位重叠")
+                    geometry = _local_geometry(ex, state, _hop_stance((x, y, z)),
+                                               reason="首个垫块与人重叠时核验回中所需的承重和净空")
+                    if (not is_safe_solid_floor(geometry((x, y - 1, z), opaque=False))
+                            or not all(is_clear_space(geometry((x, y + dy, z))) for dy in (0, 1))):
                         raise StepUpOverlap(f"首个垫块 {pos} 与自身站位重叠")
                     # 同格微调必须到格心，不能在 0.4 格内原地返回。
                     yield rec("step_up_to", ex.move_to(pos=top, rng=0, timeout=2.0, retries=0), pos=top)
@@ -657,13 +728,18 @@ def step_up_1x2(ex: "Executor", state: "State", blocks: Sequence[Pos],
                         yield rec("step_up_to", ex.move_to(pos=top, rng=0.4, timeout=20.0, retries=0), pos=top)
                 if overlaps_player_aabb(_fresh_pos(ex, state), pos):
                     raise StepUpOverlap(f"移动后垫块 {pos} 仍与自身站位重叠")
-                if block_name(ex, pos) not in AIR:
+                dim = str(state.st.get("dimension") or "overworld")
+                names = section_names(ex.client, (block_cell(pos),),
+                                      reason="移动避开垫块后重新确认目标格为空气", dimension=dim, force=True)
+                if not air_at(pos):
+                    names = None
                     last = pos
                     continue
             state.refresh_inventory(ex.client)
             block = pick_placeable(state, item)
             res = ex.place(block, pos)
             _invalidate_voxel(state, pos)
+            names = None
             yield rec("place", res, item=block, pos=pos)
         last = pos
 
@@ -701,9 +777,17 @@ def recover_move(
         return math.dist(cur, start_pos) >= min_displacement
 
     # Step 1: 清理自身所在垂直两格（软方块/落雪/蜘蛛网等）
-    for y in (fy, fy + 1):
-        pos = [fx, y, fz]
-        blk = _read_block(ex, pos)
+    dim = str(state.st.get("dimension") or "overworld")
+    cover_cells = ((fx, fy, fz), (fx, fy + 1, fz))
+    names = None
+    for i, cell in enumerate(cover_cells):
+        if names is None:
+            names = section_names(ex.client, cover_cells[i:], dimension=dim,
+                                  reason="脱困时扫描自身脚格与头格的可清理覆盖物")
+        if (cover := names.get(cell)) and cover != OCCLUDED and not _is_soft_cover(cover):
+            continue
+        pos = list(cell)
+        blk = _read_block(ex, pos, force=True)
         if blk is None:
             continue
         name = bare(blk.get("name", "")).strip()
@@ -722,6 +806,7 @@ def recover_move(
                     raise
                 code, _ = failure(e)
                 yield rec("dig", pos=pos, error_code=code)
+            names = None
             if _moved_enough():
                 return
 
@@ -729,6 +814,11 @@ def recover_move(
     dirs = _order_directions(cur, dest)
 
     # Step 3 (tactic a): 迈向无障碍的相邻格 (水平/上一格/下一格)
+    geometry = _local_geometry(
+        ex, state, ((x, fy + dy, z) for x, z in ((fx, fz), *((fx + dx, fz + dz) for dx, dz in dirs))
+                    for dy in range(-2, 3)),
+        reason="近场脱困预读四邻同层与上下层净空和地面",
+    )
     tactic_a_attempted = False
     for dx, dz in dirs:
         if tactic_a_attempted:
@@ -737,13 +827,13 @@ def recover_move(
         for ny in (fy, fy + 1, fy - 1):
             if _is_protected(protected_fn, [nx, ny, nz]) or _is_protected(protected_fn, [nx, ny + 1, nz]):
                 continue
-            if not is_safe_solid_floor(_read_block(ex, [nx, ny - 1, nz])):
+            if not is_safe_solid_floor(geometry([nx, ny - 1, nz], opaque=False)):
                 continue
-            if not (is_clear_space(_read_block(ex, [nx, ny, nz])) and is_clear_space(_read_block(ex, [nx, ny + 1, nz]))):
+            if not all(is_clear_space(geometry([nx, y, nz])) for y in (ny, ny + 1)):
                 continue
-            if ny == fy + 1 and not is_clear_space(_read_block(ex, [fx, fy + 2, fz])):
+            if ny == fy + 1 and not is_clear_space(geometry([fx, fy + 2, fz])):
                 continue
-            if ny == fy - 1 and not is_clear_space(_read_block(ex, [nx, fy + 1, nz])):
+            if ny == fy - 1 and not is_clear_space(geometry([nx, fy + 1, nz])):
                 continue
 
             tactic_a_attempted = True
@@ -757,12 +847,21 @@ def recover_move(
     has_pick = bool(_best_dig_tool(inv, PICKAXE_ORDER))
     has_axe = bool(_best_dig_tool(inv, AXE_ORDER))
 
+    reason = "近场破障前预读候选挡路方块、顶板与脚下支撑"
+    names = section_names(
+        ex.client, ((fx + dx, fy + dy, fz + dz) for dx, dz in dirs for dy in range(-1, 3)),
+        reason=reason, dimension=str(state.st.get("dimension") or "overworld"),
+    )
+    geometry = _local_geometry(ex, state, (), reason=reason, names=names)
     for dx, dz in dirs:
         nx, nz = fx + dx, fz + dz
-        b_top = _read_block(ex, [nx, fy + 1, nz])
-        b_bot = _read_block(ex, [nx, fy, nz])
-        b_floor = _read_block(ex, [nx, fy - 1, nz])
-        b_roof = _read_block(ex, [nx, fy + 2, nz])
+        if all((name := names.get((nx, fy + dy, nz))) and name != "snow" and is_clear_space(name)
+               for dy in (0, 1)):
+            continue
+        b_top = _read_block(ex, [nx, fy + 1, nz], force=True)
+        b_bot = _read_block(ex, [nx, fy, nz], force=True)
+        b_floor = geometry([nx, fy - 1, nz], opaque=False)
+        roof_name = _geometry_name(geometry([nx, fy + 2, nz], need_props=False, opaque=False)).strip()
 
         if b_top is None or b_bot is None:
             continue
@@ -770,10 +869,7 @@ def recover_move(
             continue
         if not is_safe_solid_floor(b_floor):
             continue
-        if b_roof is None:
-            continue
-        roof_name = bare(b_roof.get("name", "")).strip()
-        if not roof_name or roof_name in _UNSAFE_ROOF_BLOCKS:
+        if not roof_name or roof_name == OCCLUDED or roof_name in _UNSAFE_ROOF_BLOCKS:
             continue
         blocks = [[nx, fy + 1, nz], [nx, fy, nz]]
         if any(_is_protected(protected_fn, pos) or has_active_furnace_lease(state, pos) for pos in blocks):
@@ -795,11 +891,12 @@ def recover_move(
             return
 
         if not breach_failed:
-            if (
-                is_clear_space(_read_block(ex, [nx, fy, nz]))
-                and is_clear_space(_read_block(ex, [nx, fy + 1, nz]))
-                and is_safe_solid_floor(_read_block(ex, [nx, fy - 1, nz]))
-            ):
+            landing = (nx, fy, nz)
+            feet, head, floor = _hop_stance(landing)
+            read = _local_geometry(ex, state, (feet, head, floor), force=True,
+                                   reason="破障后重新扫描落点净空与承重")
+            if (is_clear_space(read(feet)) and is_clear_space(read(head))
+                    and is_safe_solid_floor(read(floor, opaque=False))):
                 yield from _step([nx + 0.5, float(fy), nz + 0.5])
                 if _moved_enough():
                     return
@@ -808,23 +905,26 @@ def recover_move(
     # Step 5 (tactic c): step_up_1x2 垫高翻越 2 格高台
     state.refresh_inventory(ex.client)
     if total_placeable(state) >= 2:
-        b_fx1 = _read_block(ex, [fx, fy + 1, fz])
+        geometry = _local_geometry(
+            ex, state, ((x, fy + dy, z) for x, z in ((fx, fz), *((fx + dx, fz + dz) for dx, dz in dirs))
+                        for dy in range(-1, 4)),
+            reason="垫高脱困前预读高台与侧柱净空和支撑",
+        )
+        own_head = _geometry_name(geometry([fx, fy + 1, fz], need_props=False))
         bot_col_ok = (
-            b_fx1 is not None
-            and bare(b_fx1.get("name", "")) in AIR
+            own_head in AIR
             and not _is_protected(protected_fn, [fx, fy + 1, fz])
-            and is_clear_space(_read_block(ex, [fx, fy + 2, fz]))
-            and is_clear_space(_read_block(ex, [fx, fy + 3, fz]))
+            and all(is_clear_space(geometry([fx, fy + dy, fz])) for dy in (2, 3))
         )
         if bot_col_ok:
             cur = _fresh_pos(ex, state)
             for dx, dz in dirs:
                 nx, nz = fx + dx, fz + dz
-                b_n0 = _read_block(ex, [nx, fy, nz])
-                b_n1 = _read_block(ex, [nx, fy + 1, nz])
+                b_n0 = geometry([nx, fy, nz])
+                b_n1 = geometry([nx, fy + 1, nz], opaque=False)
                 if b_n0 is None or is_clear_space(b_n0) or not is_safe_solid_floor(b_n1):
                     continue
-                if not (is_clear_space(_read_block(ex, [nx, fy + 2, nz])) and is_clear_space(_read_block(ex, [nx, fy + 3, nz]))):
+                if not all(is_clear_space(geometry([nx, fy + dy, nz])) for dy in (2, 3)):
                     continue
                 if _is_protected(protected_fn, [nx, fy + 2, nz]) or _is_protected(protected_fn, [nx, fy + 3, nz]):
                     continue
@@ -838,18 +938,18 @@ def recover_move(
                         continue
                     if _is_protected(protected_fn, [ax, fy, az]) or _is_protected(protected_fn, [ax, fy + 1, az]):
                         continue
-                    if not is_safe_solid_floor(_read_block(ex, [ax, fy - 1, az])):
+                    if not is_safe_solid_floor(geometry([ax, fy - 1, az], opaque=False)):
                         continue
-                    if not (is_clear_space(_read_block(ex, [ax, fy + 1, az])) and is_clear_space(_read_block(ex, [ax, fy + 2, az]))):
+                    if not all(is_clear_space(geometry([ax, fy + dy, az])) for dy in (1, 2)):
                         continue
-                    b_a0 = _read_block(ex, [ax, fy, az])
-                    if b_a0 is None:
-                        continue
-                    name_a0 = bare(b_a0.get("name", "")).strip()
+                    side_foot = (ax, fy, az)
+                    name_a0 = _geometry_name(geometry(side_foot, need_props=False, opaque=False)).strip()
                     if name_a0 in AIR:
                         candidates.append((0, (ax, az), False))
-                    elif _is_soft_cover(name_a0) and b_a0.get("diggable") is not False:
-                        candidates.append((1, (ax, az), True))
+                    elif _is_soft_cover(name_a0):
+                        b_a0 = _read_block(ex, side_foot, force=True) or {}
+                        if _is_soft_cover(bare(b_a0.get("name")).strip()) and b_a0.get("diggable") is not False:
+                            candidates.append((1, (ax, az), True))
 
                 if not candidates:
                     continue
@@ -899,6 +999,11 @@ def recover_move(
     state.refresh_inventory(ex.client)
     avail = total_placeable(state)
     if avail >= 1:
+        geometry = _local_geometry(
+            ex, state, ((fx + k * dx, fy + dy, fz + k * dz)
+                        for dx, dz in dirs for k in range(1, 5) for dy in (-1, 0, 1)),
+            reason="搭桥前批量核验四向间隙与对岸承重",
+        )
         tactic_d_attempted = False
         for dx, dz in dirs:
             if tactic_d_attempted:
@@ -906,9 +1011,9 @@ def recover_move(
             bridge_cells: list[Pos] = []
             for k in range(1, 5):
                 cx, cz = fx + k * dx, fz + k * dz
-                b_floor = _read_block(ex, [cx, fy - 1, cz])
-                b_h0 = _read_block(ex, [cx, fy, cz])
-                b_h1 = _read_block(ex, [cx, fy + 1, cz])
+                b_floor = geometry([cx, fy - 1, cz], opaque=False)
+                b_h0 = geometry([cx, fy, cz])
+                b_h1 = geometry([cx, fy + 1, cz])
 
                 if not (is_clear_space(b_h0) and is_clear_space(b_h1)):
                     break
@@ -948,8 +1053,7 @@ def recover_move(
 
                 if (
                     k <= 3
-                    and b_floor is not None
-                    and bare(b_floor.get("name", "")) in _BRIDGE_GAP_BLOCKS
+                    and _geometry_name(b_floor) in _BRIDGE_GAP_BLOCKS
                     and not _is_protected(protected_fn, [cx, fy - 1, cz])
                 ):
                     bridge_cells.append([cx, fy - 1, cz])
@@ -964,27 +1068,24 @@ _SOLID_FLOOR: frozenset[str] = frozenset(PLACEABLE_BLOCKS) | {
 }
 
 
-def _supported(ex: "Executor", pos: Pos) -> bool:
-    """检查玩家脚下四个碰撞角是否均踩在实体方块上。"""
+def _footprint(pos: Pos) -> list[tuple[int, int, int]]:
     x, y, z = float(pos[0]), float(pos[1]), float(pos[2])
     floor_y = math.floor(y - 0.01)
-    footprint = {
+    return sorted({
         (math.floor(x + dx), floor_y, math.floor(z + dz))
         for dx in (-0.35, 0.35)
         for dz in (-0.35, 0.35)
-    }
-    try:
-        return all(
-            block_name(ex, [px, py, pz]) in _SOLID_FLOOR
-            for px, py, pz in sorted(footprint)
-        )
-    except ApiError as e:
-        if e.code in ("not_loaded", "not_ready"):
-            return False
-        raise
+    })
 
 
-def _dig_stand(ex: "Executor", cur: Pos, target: Pos) -> Optional[list[float]]:
+def _supported(ex: "Executor", state: "State", pos: Pos) -> bool:
+    """检查玩家脚下四个碰撞角是否均踩在实体方块上。"""
+    footprint = _footprint(pos)
+    read = _local_geometry(ex, state, footprint, reason="补挖前核验当前脚位四角承重")
+    return all(_geometry_name(read(cell, need_props=False, opaque=False)) in _SOLID_FLOOR for cell in footprint)
+
+
+def _dig_stand(ex: "Executor", state: "State", cur: Pos, target: Pos) -> Optional[list[float]]:
     """从当前格四邻寻找距离目标更近且脚下有支撑、头脚空间为空气的站位。"""
     x, y, z = map(math.floor, cur)
     tx, tz = math.floor(target[0]), math.floor(target[2])
@@ -992,20 +1093,18 @@ def _dig_stand(ex: "Executor", cur: Pos, target: Pos) -> Optional[list[float]]:
     sides.sort(
         key=lambda p: eye_to_block_dist([p[0] + 0.5, float(y), p[1] + 0.5], target, sneaking=False)
     )
-    for sx, sz in sides:
-        stand = [sx + 0.5, float(y), sz + 0.5]
-        if (sx, sz) == (tx, tz):
-            continue
-        if eye_to_block_dist(stand, target, sneaking=False) > 4.0:
-            continue
-        try:
-            if _supported(ex, stand) and all(
-                block_name(ex, [sx, y + dy, sz]) in AIR for dy in (0, 1)
-            ):
-                return stand
-        except ApiError as e:
-            if e.code not in ("not_loaded", "not_ready"):
-                raise
+    candidates = [(sx, y, sz) for sx, sz in sides if (sx, sz) != (tx, tz)
+                  and eye_to_block_dist((sx + 0.5, y, sz + 0.5), target, sneaking=False) <= 4.0]
+    read = _local_geometry(
+        ex, state, (p for cell in candidates for p in _hop_stance(cell)),
+        reason="补挖换位预读四邻净空和承重",
+    )
+    for cell in candidates:
+        feet, head, floor = _hop_stance(cell)  # The centered 0.7-wide footprint fits in one cell.
+        if (_geometry_name(read(floor, need_props=False, opaque=False)) in _SOLID_FLOOR
+                and all(_geometry_name(read(p, need_props=False)) in AIR for p in (feet, head))):
+            sx, sy, sz = cell
+            return [sx + 0.5, float(sy), sz + 0.5]
     return None
 
 
@@ -1055,7 +1154,7 @@ def dig_with_recovery(
                 check_stance(st)
             if (not st.get("pos") or not st.get("ready") or not st.get("alive", True)
                     or st.get("on_ground") is not True or st.get("sneaking") or _wet(st)
-                    or st.get("in_lava") or st.get("on_fire") or not _supported(ex, st["pos"])):
+                    or st.get("in_lava") or st.get("on_fire") or not _supported(ex, state, st["pos"])):
                 raise pending
             return st
 
@@ -1077,7 +1176,7 @@ def dig_with_recovery(
                 raise
             if not allow_step or stand is not None:
                 break
-            stand = _dig_stand(ex, st["pos"], pos)
+            stand = _dig_stand(ex, state, st["pos"], pos)
             if stand is None:
                 break
             guard_interrupt()

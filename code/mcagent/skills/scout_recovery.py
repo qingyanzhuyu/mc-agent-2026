@@ -20,6 +20,7 @@ from .nav import overlaps_player_aabb
 from .observations import observe_block, refresh_inventory
 from .reach import settle_dry_landing
 from .sightline import block_cell, can_reach_block
+from .terrain_scan import OCCLUDED, section_block, section_names
 
 _FALLING = frozenset({"sand", "red_sand", "gravel"})
 _SOFT = _FALLING | {"dirt", "grass_block", "coarse_dirt", "rooted_dirt", "podzol", "clay", "mud", "snow_block"}
@@ -52,23 +53,47 @@ def _air(block: dict) -> bool:
     return bare(block.get("name")) in _AIR and not matches_fluid(block)
 
 
+def _floor_name(name: str) -> bool:
+    return name in _SUPPORT or name.endswith(("_terracotta", "_log", "_leaves"))
+
+
 def _solid_floor(block: dict) -> bool:
-    name = bare(block.get("name"))
-    return not matches_fluid(block) and (name in _SUPPORT or name.endswith(("_terracotta", "_log", "_leaves")))
+    return not matches_fluid(block) and _floor_name(bare(block.get("name")))
+
+
+def _cut_tier(name: str, *, pit: bool) -> int | None:
+    if name in _SOFT or not pit and (name in _COVER or name.endswith("_leaves")):
+        return 1
+    if pit and (name in _HARD or name.endswith("_terracotta")):
+        return 2
+    return None
 
 
 def _cut_cost(block: dict, *, pit: bool) -> int | None:
     if _air(block):
         return 0
-    name, hardness = bare(block.get("name")), block.get("hardness")
-    if (block.get("diggable") is not True or matches_fluid(block)
-            or type(hardness) not in (int, float)):
-        return None
-    if 0 <= hardness <= 0.6 and (name in _SOFT or not pit and (name in _COVER or name.endswith("_leaves"))):
-        return 1
-    if pit and 0 <= hardness <= 1.5 and (name in _HARD or name.endswith("_terracotta")):
-        return 2
+    tier = _cut_tier(bare(block.get("name")), pit=pit)
+    hardness = block.get("hardness")
+    if (tier is not None and block.get("diggable") is True and not matches_fluid(block)
+            and type(hardness) in (int, float) and 0 <= hardness <= (0.6 if tier == 1 else 1.5)):
+        return tier
     return None
+
+
+def _floor_cells(cell: Cell) -> tuple[Cell, Cell]:
+    x, y, z = cell
+    return cell, (x, y - 1, z)
+
+
+def _cut_neighbors(cell: Cell) -> tuple[Cell, ...]:
+    x, y, z = cell
+    return ((x, y + 1, z), *((x + dx, y, z + dz) for dx, dz in CARDINALS))
+
+
+def _cuts_stencil(cells):
+    for cell in cells:
+        yield cell
+        yield from _cut_neighbors(cell)
 
 
 def _dry_stance(st: dict) -> bool:
@@ -84,35 +109,70 @@ class _LocalExit:
         self.start = block_cell(st["pos"])
         self.scope = state.world_scope()
         self.seen: dict[Cell, dict] = {}
+        self.names: dict[Cell, str] | None = None
+        self.headings: list[int] = []
 
-    def read(self, cell: Cell) -> dict:
+    def prefetch(self, cells=None) -> dict[Cell, str]:
+        if self.names is None:
+            self.names = section_names(self.ex.client, self.exit_cells() if cells is None else cells,
+                                       reason="探路出口批量核验踏步、破障与跳跃跑道",
+                                       dimension=self.scope[0], force=True)
+        return self.names
+
+    def known_name(self, cell: Cell) -> str:
+        return bare(self.seen[cell].get("name")) if cell in self.seen else self.prefetch().get(cell, "")
+
+    def read(self, cell: Cell, *, require_dig: bool = False) -> dict:
         if cell not in self.seen:
+            if not require_dig and (block := section_block(self.prefetch(), cell, need_props=True, opaque=False)):
+                return block
             self.seen[cell] = observe_block(self.ex, cell, force=True)
         return self.seen[cell]
 
+    def air(self, cell: Cell) -> bool:
+        if cell not in self.seen and (name := self.known_name(cell)):
+            return name in _AIR
+        return _air(self.read(cell))
+
+    def cut_cost(self, cell: Cell, *, pit: bool) -> int | None:
+        if cell not in self.seen and (name := self.known_name(cell)):
+            if name in _AIR:
+                return 0
+            if name != OCCLUDED and _cut_tier(name, pit=pit) is None:
+                return None
+        return _cut_cost(self.read(cell, require_dig=True), pit=pit)
+
+    def dry_floor(self, cell: Cell) -> bool:
+        name = self.known_name(cell)
+        return not (name and name != OCCLUDED and not _floor_name(name)) and _solid_floor(self.read(cell))
+
     def floor(self, cell: Cell) -> bool:
-        block = self.read(cell)
-        if not _solid_floor(block):
+        if not self.dry_floor(cell):
             return False
-        if bare(block["name"]) not in _FALLING:
+        if bare(self.read(cell)["name"]) not in _FALLING:
             return True
-        base = self.read((cell[0], cell[1] - 1, cell[2]))
-        return _solid_floor(base) and bare(base["name"]) not in _FALLING
+        base = (cell[0], cell[1] - 1, cell[2])
+        return self.dry_floor(base) and bare(self.read(base)["name"]) not in _FALLING
 
     def dry_cut(self, cell: Cell) -> bool:
-        x, y, z = cell
+        roof, *sides = _cut_neighbors(cell)
 
-        def dry(block: dict) -> bool:
-            return _air(block) or _solid_floor(block) or _cut_cost(block, pit=False) == 1
+        def dry(at: Cell, *, overhead: bool = False) -> bool:
+            if self.air(at):
+                return True
+            if overhead:
+                name = self.known_name(at)
+                if not name or name == OCCLUDED:
+                    name = bare(self.read(at).get("name"))
+                if name in _FALLING:
+                    return False
+            return self.dry_floor(at) or self.cut_cost(at, pit=False) == 1
 
-        roof = self.read((x, y + 1, z))
-        return (bare(roof.get("name")) not in _FALLING and dry(roof)
-                and all(dry(self.read((x + dx, y, z + dz))) for dx, dz in CARDINALS))
+        return dry(roof, overhead=True) and all(map(dry, sides))
 
     def clear(self, cells: tuple[Cell, ...], *, pit: bool) -> Flow:
         for cell in cells:
-            block = self.read(cell)
-            cost = _cut_cost(block, pit=pit)
+            cost = self.cut_cost(cell, pit=pit)
             if cost == 0:
                 continue
             if (cost is None or self.protected(cell) or not self.dry_cut(cell)
@@ -129,8 +189,9 @@ class _LocalExit:
             )):
                 return False
             self.st = self.state.refresh_status(self.ex.client, max_age_s=0)
-            self.seen.clear()
-            if not self.same_stance() or not _air(self.read(cell)):
+            if not self.same_stance():
+                return False
+            if not self.air(cell):
                 return False
         return True
 
@@ -145,11 +206,15 @@ class _LocalExit:
                 or self.state.safety_intent or self.state.active_escape_intent):
             return False
         cell = block_cell(self.st["pos"])
-        self.seen.clear()
-        return (cell != self.start and cell[1] >= min_y
-                and self.floor((cell[0], cell[1] - 1, cell[2])) and not scout_trapped(self.state, cell))
+        if cell == self.start or cell[1] < min_y:
+            return False
+        floor = (cell[0], cell[1] - 1, cell[2])
+        self.prefetch(_floor_cells(floor))
+        return self.floor(floor) and not scout_trapped(self.state, cell)
 
     def action(self, op: str, perform: Callable[[], dict], *, recoverable, reason: str, **fields) -> Flow:
+        self.seen.clear()
+        self.names = None
         try:
             result = perform()
         except Replan as err:
@@ -183,12 +248,13 @@ class _LocalExit:
 
     def pit(self, headings: list[int], attempted: set[int]) -> Flow:
         x, y, z = self.start
-        if not _air(self.read((x, y + 2, z))):
+        overhead = (x, y + 2, z)
+        if not self.air(overhead):
             return False
         candidates = []
         for heading, foot, head in self.treads(headings, rise=1):
             cells = (foot, head)
-            costs = tuple(_cut_cost(self.read(cell), pit=True) for cell in cells)
+            costs = tuple(self.cut_cost(cell, pit=True) for cell in cells)
             if None in costs or not self.floor((foot[0], y, foot[2])):
                 continue
             cuts = [cell for cell, cost in zip(cells, costs) if cost]
@@ -202,13 +268,41 @@ class _LocalExit:
         _, heading, cells = min(candidates, key=lambda option: option[0])
         attempted.add(heading)
         foot = cells[0]
-        if (not (yield from self.clear(cells, pit=True)) or not self.floor((foot[0], y, foot[2]))
-                or not all(_air(self.read(cell)) for cell in cells)):
+        if not (yield from self.clear(cells, pit=True)):
+            return False
+        if not self.floor((foot[0], y, foot[2])) or not all(map(self.air, cells)):
             return False
         if (yield from self.walk(foot)):
             return True
         return (self.same_stance() and nav_control.available(self.ex) and self.runout(heading, 3)
                 and (yield from self.jump(heading, ms=375)))
+
+    def rise_cells(self, heading: int):
+        x, y, z = self.start
+        dx, dz = CARDINALS[heading]
+        cx, cz = x + dx, z + dz
+        foot, head = (cx, y + 1, cz), (cx, y + 2, cz)
+        return (*_floor_cells((cx, y, cz)), foot, head, *_cut_neighbors(foot), *_cut_neighbors(head))
+
+    def level_cells(self, heading: int):
+        x, y, z = self.start
+        dx, dz = CARDINALS[heading]
+        cx, cz = x + dx, z + dz
+        return (*_floor_cells((cx, y - 1, cz)), *((cx, y + dy, cz) for dy in (0, 1, 2)))
+
+    def exit_cells(self):
+        x, y, z = self.start
+        yield from _floor_cells((x, y - 1, z))
+        for dx, dz in CARDINALS:
+            yield from _floor_cells((x + dx, y, z + dz))
+        yield from _cuts_stencil(((x, y + 2, z),))
+        yield self.start
+        yield x, y + 1, z
+        for heading in self.headings:
+            yield from self.rise_cells(heading)
+            yield from self.level_cells(heading)
+            dx, dz = CARDINALS[heading]
+            yield from ((x + i * dx, y + dy, z + i * dz) for i in range(1, 8) for dy in range(-1, 5))
 
     def runout(self, heading: int, steps: int) -> bool:
         """A sustained press may auto-jump again. Prove the whole lane or a wall that stops it."""
@@ -216,8 +310,9 @@ class _LocalExit:
         px, py, pz = self.st["pos"]
         dx, dz = CARDINALS[heading]
         # Status rounds to 0.1; a centered lane keeps the 0.6-wide body inside the sampled column.
-        if (py != y or abs((pz - z if dx else px - x) - 0.5) > 0.15 or (self.st.get("speed") or 0) > 0.1
-                or not all(_air(self.read((x, y + dy, z))) for dy in (0, 1, 2))):
+        if py != y or abs((pz - z if dx else px - x) - 0.5) > 0.15 or (self.st.get("speed") or 0) > 0.1:
+            return False
+        if not all(self.air((x, y + dy, z)) for dy in (0, 1, 2)):
             return False
         for i in range(1, steps + 1):
             cx, cz = x + i * dx, z + i * dz
@@ -226,10 +321,10 @@ class _LocalExit:
             if (self.protected(feet) or self.protected(head) or not self.floor(floor)
                     or scout_trapped(self.state, feet)):
                 return False
-            if i > 1 and all(_solid_floor(self.read(cell)) for cell in (feet, head, (cx, y + 3, cz))):
+            if i > 1 and all(map(self.dry_floor, (feet, head, (cx, y + 3, cz)))):
                 return True
-            if not (all(_air(self.read(cell)) for cell in (feet, head))
-                    and all(_air(block := self.read((cx, y + dy, cz))) or _solid_floor(block) for dy in (3, 4))):
+            if not (self.air(feet) and self.air(head)
+                    and all(self.air(cell) or self.dry_floor(cell) for cell in ((cx, y + 3, cz), (cx, y + 4, cz)))):
                 return False
         return True
 
@@ -247,11 +342,11 @@ class _LocalExit:
     def slope(self, headings: list[int], attempted: set[int], *, may_walk: bool) -> Flow:
         x, y, z = self.start
         overhead = (x, y + 2, z)
-        roof = self.read((x, y + 3, z))
+        roof = (x, y + 3, z)
         for heading, foot, head in self.treads(headings, rise=1):
             if (not self.floor((foot[0], y, foot[2])) or not nav_control.available(self.ex)
-                    or any(_cut_cost(self.read(cell), pit=False) is None for cell in (overhead, foot, head))
-                    or not (_air(roof) or _solid_floor(roof))):
+                    or any(self.cut_cost(cell, pit=False) is None for cell in (overhead, foot, head))
+                    or not (self.air(roof) or self.dry_floor(roof))):
                 continue
             attempted.add(heading)
             if (yield from self.clear((overhead, foot, head), pit=False)):
@@ -270,15 +365,16 @@ class _LocalExit:
                 px, _, pz = pad
                 head = (px, y + 2, pz)
                 if (self.protected(head) or scout_trapped(self.state, foot) or not self.floor((px, y - 1, pz))
-                        or not all(_air(self.read(cell)) for cell in (pad, foot, head))
+                        or not all(map(self.air, (pad, foot, head)))
                         or overlaps_player_aabb(self.st["pos"], pad)
                         or not can_reach_block(self.ex, self.st, (px, y - 1, pz), reject_waterlogged=True, cache=self.seen)):
                     continue
                 attempted.add(heading)
-                if (not (yield from self.clear((overhead,), pit=False))
-                        or overlaps_player_aabb(self.st["pos"], pad)
+                if not (yield from self.clear((overhead,), pit=False)):
+                    return False
+                if (overlaps_player_aabb(self.st["pos"], pad)
                         or not self.floor((px, y - 1, pz))
-                        or not all(_air(self.read(cell)) for cell in (pad, foot, head))):
+                        or not all(map(self.air, (pad, foot, head)))):
                     return False
                 item = pick_placeable(self.state)
                 card_hit("C-378", "换未尝试方向，在有承重的脚边放一格踏步")
@@ -287,10 +383,10 @@ class _LocalExit:
                     reason="scout_physical_pad",
                     recoverable={"protected_region", "place_failed", "no_support", "blocked_by_self", "out_of_reach", "missing_item"},
                 )
-                self.seen.clear()
                 self.st = self.state.refresh_status(self.ex.client, max_age_s=0)
-                if (not placed or not self.same_stance() or not self.floor(pad)
-                        or not all(_air(self.read(cell)) for cell in (foot, head))):
+                if not placed or not self.same_stance():
+                    return False
+                if not self.floor(pad) or not (self.air(foot) and self.air(head)):
                     return False
                 if nav_control.available(self.ex) and self.runout(heading, 3):
                     return (yield from self.jump(heading, ms=375))
@@ -298,7 +394,7 @@ class _LocalExit:
 
         if may_walk:
             for heading, foot, head in self.treads(fresh, rise=0):
-                if self.floor((foot[0], y - 1, foot[2])) and all(_air(self.read(c)) for c in (foot, head)):
+                if self.floor((foot[0], y - 1, foot[2])) and self.air(foot) and self.air(head):
                     attempted.add(heading)
                     return (yield from self.walk(foot))
         return False
@@ -321,10 +417,11 @@ def scout_local_exit(
     if site is None:
         sites[key] = site = _Attempts()
     x, y, z = route.start
+    headings = sorted((h for h in range(len(CARDINALS)) if h not in site.headings), key=avoid.__contains__)
+    route.headings = headings
     if not route.floor((x, y - 1, z)):
         return False
     refresh_inventory(ex, state)
-    headings = sorted((h for h in range(len(CARDINALS)) if h not in site.headings), key=avoid.__contains__)
     enclosed = all(route.floor((x + dx, y, z + dz)) for dx, dz in CARDINALS)
     if enclosed and best_pickaxe(state):
         return False  # The regular mining staircase handles equipped exits.

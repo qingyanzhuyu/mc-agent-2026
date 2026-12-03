@@ -4,7 +4,7 @@ from __future__ import annotations
 import math
 import time
 from dataclasses import dataclass
-from itertools import product
+from itertools import chain, product
 
 from ..cardhit import card_hit
 from ..client import ApiError
@@ -13,7 +13,7 @@ from .base import failure, rec
 from .field import _KNOWN_SUPPORT
 from .items import AIR, NAV_FAIL_CODES, PASSABLE_COVER, bare
 from .sightline import block_cell, eye_pos, feet_pos, point3, ray_clear_to_point
-from .voxel_cache import client_get_blocks_batch
+from .terrain_scan import OCCLUDED, has_terrain_view, section_names, terrain_blocks
 
 _OPEN = AIR - {"void_air"}
 _PASSABLE = _OPEN | (PASSABLE_COVER - {"vine"})
@@ -79,9 +79,16 @@ def swing_cooldown_s(receipt) -> float:
     return max(0.55, interval / 1000) if type(interval) in (int, float) and interval > 0 else 1.667
 
 
-def _read(ex, blocks, cells):
+def _scan(ex, blocks, cells, *, reason):
+    return section_names(ex.client, (c for c in cells if c not in blocks), force=True, reason=reason)
+
+
+def _read(ex, blocks, cells, names=None):
     if missing := [c for c in cells if c not in blocks]:
-        blocks.update(client_get_blocks_batch(ex.client, missing, use_cache=False))
+        blocks.update(terrain_blocks(
+            ex.client, missing, force=True, need_props=_needs_dry_state,
+            names=names, reason="近战扫掠地形与视线，通行格和承重格核对含水状态",
+        ))
 
 
 def _name(blocks, cell):
@@ -93,6 +100,20 @@ def _name(blocks, cell):
 
 def _solid(name):
     return name in _KNOWN_SUPPORT or name.endswith(("_log", "_wood", "_ore", "_planks", "_wool"))
+
+
+def _needs_dry_state(name):
+    return name in _PASSABLE or _solid(name)
+
+
+def _support(ex, blocks, cell, name):
+    if name == OCCLUDED:
+        # The mask blocks clearance but cannot prove a dry, allowed tread or riser.
+        blocks.update(terrain_blocks(
+            ex.client, (cell,), force=True, names={}, reason="近战复核遮蔽承重格的材质与含水状态",
+        ))
+        name = _name(blocks, cell)
+    return _solid(name)
 
 
 def _column_entries(feet, dx=0, dz=0, *, margin=_HALF_WIDTH):
@@ -114,13 +135,25 @@ def _columns(feet, dx=0, dz=0):
     return (cell for cell, _ in _column_entries(feet, dx, dz))
 
 
-def _floors(ex, blocks, y, cols):
-    _read(ex, blocks, ((x, y + dy, z) for x, z in cols for dy in (-1, 0, 1)))
+def _floor_cells(y, cols):
+    return ((x, y + dy, z) for x, z in cols for dy in (-1, 0, 1))
+
+
+def _floors(ex, blocks, y, cols, names=None):
+    _read(ex, blocks, _floor_cells(y, cols), names)
     for x, z in cols:
         yield x, z, *(_name(blocks, (x, y + dy, z)) for dy in (-1, 0, 1))
 
 
-def _lane(ex, feet, yaw, blocks, *, jumping=False):
+def _lane_cells(feet, yaw, *, jumping=False):
+    _, y, _ = block_cell(feet)
+    ux, uz = -math.sin(yaw), -math.cos(yaw)
+    if not jumping:
+        yield from ((x, h, z) for x, z in _columns(feet, ux * 2.5, uz * 2.5) for h in range(y - 3, y + 2))
+    yield from ((x, h, z) for x, z in _columns(feet, ux * 3.5, uz * 3.5) for h in range(y - 2, y + 4))
+
+
+def _lane(ex, feet, yaw, blocks, *, jumping=False, names=None):
     """True=登一阶，False=直行，None=未证实安全。距离包含释放按键后的滑行。"""
     x, y, z = block_cell(feet)
     travel = 3.5 if jumping else 2.5
@@ -128,31 +161,36 @@ def _lane(ex, feet, yaw, blocks, *, jumping=False):
     entries = dict(_column_entries(feet, dx, dz))
     cols = tuple(sorted(entries, key=entries.__getitem__))
     center_entries = dict(_column_entries(feet, dx, dz, margin=0)) if jumping else {}
+    if names is None and has_terrain_view(ex.client):
+        names = _scan(ex, blocks, _lane_cells(feet, yaw, jumping=jumping),
+                      reason="近战在同一次区块段扫描内核验直行与跳跃的净空和承重")
     tread_at = math.inf
     second_riser = False
     drops = []
-    for cx, cz, floor, foot, head in _floors(ex, blocks, y, cols):
+    for cx, cz, floor, foot, head in _floors(ex, blocks, y, cols, names):
         if head not in _PASSABLE:
             # 先让中心越过第一阶边缘；后方实心第二阶仅挡住本次跳跃，不当作落脚点。
-            if not (entries[cx, cz] > tread_at and _solid(foot) and _solid(head)):
+            if not (entries[cx, cz] > tread_at and _support(ex, blocks, (cx, y, cz), foot)
+                    and _support(ex, blocks, (cx, y + 1, cz), head)):
                 return None
             second_riser = True
         elif foot not in _PASSABLE:
-            if (cx, cz) == (x, z) or not _solid(foot) or head not in _OPEN:
+            if (cx, cz) == (x, z) or not _support(ex, blocks, (cx, y, cz), foot) or head not in _OPEN:
                 return None
             if not jumping:
-                return _lane(ex, feet, yaw, blocks, jumping=True)
+                return _lane(ex, feet, yaw, blocks, jumping=True, names=names)
             tread_at = min(tread_at, center_entries.get((cx, cz), math.inf))
-        elif not _solid(floor):
+        elif not _support(ex, blocks, (cx, y - 1, cz), floor):
             if (cx, cz) == (x, z) or floor not in _PASSABLE or entries[cx, cz] > tread_at:
                 return None
             drops.append((cx, cz))
     depths = (2,) if jumping else (2, 3)
-    _read(ex, blocks, ((cx, y - d, cz) for cx, cz in drops for d in depths))
+    _read(ex, blocks, ((cx, y - d, cz) for cx, cz in drops for d in depths), names)
     for cx, cz in drops:
         for d in depths:
-            name = _name(blocks, (cx, y - d, cz))
-            if _solid(name):
+            cell = cx, y - d, cz
+            name = _name(blocks, cell)
+            if _support(ex, blocks, cell, name):
                 break
             if name not in _PASSABLE:
                 return None
@@ -160,7 +198,7 @@ def _lane(ex, feet, yaw, blocks, *, jumping=False):
             return None
     if jumping:
         clearance = tuple((cx, y + dy, cz) for cx, cz in cols for dy in (2, 3))
-        _read(ex, blocks, clearance)
+        _read(ex, blocks, clearance, names)
         if any(_name(blocks, c) not in _OPEN for c in clearance):
             return None
         if second_riser:
@@ -168,13 +206,13 @@ def _lane(ex, feet, yaw, blocks, *, jumping=False):
     return jumping
 
 
-def _level_clear(ex, feet, dest, blocks, *, peel_from_edge=False):
+def _level_clear(ex, feet, dest, blocks, *, peel_from_edge=False, names=None):
     x, y, z = block_cell(feet)
     dx, dz = dest[0] - feet[0], dest[2] - feet[2]
-    for cx, cz, floor, foot, head in _floors(ex, blocks, y, tuple(_columns(feet, dx, dz))):
+    for cx, cz, floor, foot, head in _floors(ex, blocks, y, tuple(_columns(feet, dx, dz)), names):
         if foot not in _PASSABLE or head not in _PASSABLE:
             return False
-        if not _solid(floor):
+        if not _support(ex, blocks, (cx, y - 1, cz), floor):
             # 只能从脚边已擦到的空列离开，不能踏入无承重的新列。
             peeling = (cx - x) * dx < 0 or (cz - z) * dz < 0
             if not (peel_from_edge and peeling and floor in _OPEN):
@@ -200,43 +238,54 @@ def _sidestep(ex, feet, pos):
     if math.hypot(dx, dz) < 0.1:
         return None
     offsets = ((0, -1), (0, 1)) if abs(dx) >= abs(dz) else ((-1, 0), (1, 0))
-    candidates = [(x + ax + 0.5, y, z + az + 0.5) for ax, az in offsets]
+    candidates = sorted(((x + ax + 0.5, y, z + az + 0.5) for ax, az in offsets), key=lambda p: math.dist(p, pos))
     blocks = {}
-    return next((p for p in sorted(candidates, key=lambda p: math.dist(p, pos))
-                 if _level_clear(ex, feet, p, blocks, peel_from_edge=True)), None)
+    names = _scan(
+        ex, blocks, chain.from_iterable(
+            _floor_cells(y, _columns(feet, p[0] - feet[0], p[2] - feet[2])) for p in candidates
+        ), reason="近战侧移批量校验两条候选路线的净空与承重",
+    )
+    return next((p for p in candidates if _level_clear(ex, feet, p, blocks, peel_from_edge=True, names=names)), None)
 
 
 def _ray_box(start, end):
     return product(*(range(math.floor(min(a, b)), math.floor(max(a, b)) + 1) for a, b in zip(start, end)))
 
 
-def _clear_ray(ex, eye, aim, blocks, *, airborne=False):
-    cells = tuple(_ray_box(eye, aim))
-    if airborne:
-        if any(c not in blocks for c in cells):
-            return False
-    else:
-        _read(ex, blocks, cells)
+def _clear_ray(ex, eye, aim, blocks, *, names=None):
+    _read(ex, blocks, _ray_box(eye, aim), names)
     return (_name(blocks, block_cell(aim)) in _PASSABLE
             and ray_clear_to_point(ex, eye, aim, passable=_PASSABLE, reject_waterlogged=True, cache=blocks))
 
 
-def _crit_ready(ex, st, feet, eye, aim, reach, blocks):
+def _crit_apex(ex, st, feet, eye, aim, reach):
     v = st.get("velocity")
     apex = (eye[0], eye[1] + 1.25, eye[2])
     if (not v or math.hypot(v[0], v[2]) > 0.2 or st.get("health", 20) < 14
             or abs(feet[1] - round(feet[1])) > 0.05 or math.dist(apex, aim) > reach
             or any(st.get(k) for k in ("sneaking", "blocking", "jumping", "effects", "using_item"))
             or (getattr(ex.client, "smoothed_rtt_s", 0) or 0) > 0.15):
-        return False
+        return None
+    return apex
+
+
+def _crit_cells(feet, eye, aim, apex):
     y = round(feet[1])
     cols = tuple(_columns(feet))
-    _read(ex, blocks, ((x, y + dy, z) for x, z in cols for dy in (-1, 0, 1, 2, 3)))
-    if any(not _solid(_name(blocks, (x, y - 1, z)))
+    stance_cells = tuple((x, y + dy, z) for x, z in cols for dy in (-1, 0, 1, 2, 3))
+    ray_start = eye[0], min(eye[1], aim[1]), eye[2]
+    ray_end = aim[0], max(apex[1], aim[1]), aim[2]
+    return y, cols, stance_cells, ray_start, ray_end
+
+
+def _crit_ready(ex, eye, aim, apex, blocks, crit_cells, names):
+    y, cols, stance_cells, ray_start, ray_end = crit_cells
+    _read(ex, blocks, stance_cells, names)
+    if any(not _support(ex, blocks, (x, y - 1, z), _name(blocks, (x, y - 1, z)))
            or any(_name(blocks, (x, y + dy, z)) not in _OPEN for dy in (0, 1, 2, 3)) for x, z in cols):
         return False
-    _read(ex, blocks, _ray_box((eye[0], min(eye[1], aim[1]), eye[2]), (aim[0], max(apex[1], aim[1]), aim[2])))
-    return _clear_ray(ex, apex, aim, blocks, airborne=True)
+    _read(ex, blocks, _ray_box(ray_start, ray_end), names)
+    return _clear_ray(ex, apex, aim, blocks, names=names)
 
 
 def hostile_near(st, entities=(), feet=None, prey=None):
@@ -371,8 +420,25 @@ def _chase(ex, state, eid, result, max_steps, reach, allow_crit, passive, max_di
             dx, dy, dz = (aim[i] - eye[i] for i in range(3))
             horizontal = math.hypot(dx, dz)
             yaw, pitch = math.atan2(-dx, -dz), math.atan2(dy, horizontal)
-            blocks = {} if grounded else crit[1]
-            can_strike = math.dist(eye, aim) <= reach and _clear_ray(ex, eye, aim, blocks, airborne=not grounded)
+            blocks = {} if grounded else crit[2]
+            in_reach = math.dist(eye, aim) <= reach
+            may_advance = grounded and horizontal >= 0.1 and abs(feet[1] - round(feet[1])) <= 0.05
+            apex = None
+            if (grounded and in_reach and dist <= strike_feet_dist and ready_at <= now
+                    and allow_crit and crit is None and steps + 1 < max_steps):
+                apex = _crit_apex(ex, st, feet, eye, aim, reach)
+            crit_cells = _crit_cells(feet, eye, aim, apex) if apex else None
+            ray_allowed = in_reach and (grounded or all(c in blocks for c in _ray_box(eye, aim)))
+            names = None
+            if grounded and has_terrain_view(ex.client):
+                names = _scan(
+                    ex, blocks, chain(
+                        _ray_box(eye, aim) if ray_allowed else (),
+                        chain(crit_cells[2], _ray_box(*crit_cells[3:])) if crit_cells else (),
+                        _lane_cells(feet, yaw) if may_advance else (),
+                    ), reason="近战合并当前射线、暴击准备和追击跑道的区块段扫描",
+                )
+            can_strike = ray_allowed and _clear_ray(ex, eye, aim, blocks, names=names)
             if can_strike and dist > strike_feet_dist:
                 card_hit("C-400", "猎物有视线但脚底距未到近身范围，先追不挥空")
                 can_strike = False
@@ -381,14 +447,14 @@ def _chase(ex, state, eid, result, max_steps, reach, allow_crit, passive, max_di
                     time.sleep(max(0, min(ready_at, deadline, now + 0.15) - time.monotonic()))
                     yield rec("wait_cooldown", entity_id=eid)
                     continue
-                if (allow_crit and grounded and crit is None and steps + 1 < max_steps
-                        and _crit_ready(ex, st, feet, eye, aim, reach, blocks)):
-                    crit = (feet, blocks)
+                if apex and _crit_ready(ex, eye, aim, apex, blocks, crit_cells, names):
+                    # Carry only the envelope, then observe it after the jump and before checking descent.
+                    crit = (feet, tuple(blocks), {})
                     keys, reason = {"jump": True, "ms": 150}, "combat_crit_jump"
                 else:
                     keys, reason = {"hit": 1}, "combat_crit_strike" if air_strike else "combat_strike"
             elif grounded:
-                jump = _lane(ex, feet, yaw, blocks) if horizontal >= 0.1 and abs(feet[1] - round(feet[1])) <= 0.05 else None
+                jump = _lane(ex, feet, yaw, blocks, names=names) if may_advance else None
                 if jump is None:
                     if (not passive or not allow_sidestep or result.sidestep_used
                             or deadline - time.monotonic() < 3 or not (dest := _sidestep(ex, feet, pos))):
@@ -446,6 +512,7 @@ def _chase(ex, state, eid, result, max_steps, reach, allow_crit, passive, max_di
                 state.foraging_passive = previous_foraging
         if reply is None:
             legacy = True
+            crit = None
             card_hit("C-145", "旧网关不支持 control，切回兼容近战")
             yield rec("control", entity_id=eid, reason=reason, error_code="unsupported_api", **keys)
             continue
@@ -464,6 +531,8 @@ def _chase(ex, state, eid, result, max_steps, reach, allow_crit, passive, max_di
         yield rec("control", reply, entity_id=eid, reason=reason, yaw=yaw, pitch=pitch, **keys)
         check_interrupted(reply)
         steps += 1
+        if reason == "combat_crit_jump" and time.monotonic() < deadline:
+            _read(ex, crit[2], crit[1])
         if striking:
             crit = None
             swings += 1

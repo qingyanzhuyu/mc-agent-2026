@@ -11,15 +11,30 @@ from ..cardhit import card_hit
 from ..client import FATAL, ApiError
 from ..runtime import Replan, State, effective_hostile_flee_dist, safety_proximity_hostile
 from .base import Param, Skill, rec
+from .items import bare
 from .mining import WATER_BLOCKS, matches_fluid
 from .nav_control import control_flee_burst, control_surface_jump
 from .registry import register
+from .terrain_scan import OCCLUDED, has_terrain_view, terrain_block
 from .voxel_cache import get_block_snapshot
 
 
 BlockReader = Callable[[tuple[int, int, int]], Mapping[str, Any] | None]
 _HEAD_WATER_BLOCKS = WATER_BLOCKS | {"kelp", "kelp_plant", "seagrass", "tall_seagrass"}
 _OPEN_OCEAN_SURFACE_Y = 62.2
+
+
+def _head_water_props(name: str) -> bool:
+    # This is the legacy occupancy test, not a source/flowing water-level test.
+    # Other named blocks can hold water only when their actual state says so.
+    return name not in _HEAD_WATER_BLOCKS
+
+
+def _read_head_cell(client: Any, cell: tuple[int, int, int]) -> dict:
+    if not has_terrain_view(client):
+        return get_block_snapshot(client, cell, force=True)
+    return terrain_block(client, cell, reason="上浮前后头格水体复核", force=True,
+                         need_props=_head_water_props, opaque=False)
 
 
 def _is_number(val: Any) -> bool:
@@ -46,7 +61,7 @@ def head_in_water(st: Mapping[str, Any], read_block: BlockReader | None) -> bool
             raise
         return None
     name = block.get("name") if isinstance(block, Mapping) else None
-    if not isinstance(name, str) or not name.strip():
+    if not isinstance(name, str) or bare(name).strip().lower() in ("", "unknown", OCCLUDED):
         return None
     return matches_fluid(block, _HEAD_WATER_BLOCKS)
 
@@ -219,7 +234,7 @@ class EmergencyEscape(Skill):
     def run(self, ex, state):
         intent = self.args["intent"]
         if intent == "surface":
-            self._read_surface_block = partial(get_block_snapshot, ex.client, force=True)
+            self._read_surface_block = partial(_read_head_cell, ex.client)
         setter = getattr(state, "set_active_escape", None)
         if callable(setter):
             setter(intent)
@@ -242,7 +257,6 @@ class EmergencyEscape(Skill):
             self._start_hostile_dist = dist if _is_number(dist) else None
             if intent == "flee":
                 from .escape import flee_progress_start_dist
-                from .items import bare
 
                 name = bare(hostile.get("name")).strip().lower() if isinstance(hostile, Mapping) else ""
                 self._start_flee_clearance = flee_progress_start_dist(state, name)

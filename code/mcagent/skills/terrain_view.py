@@ -112,6 +112,7 @@ class TerrainView:
         self._sections: OrderedDict[_Key, _Snapshot] = OrderedDict()
         self._pending: dict[_Key, _Flight] = {}
         self._dimension = 'overworld'
+        self._scope_epoch = 0
         self._position: tuple[float, float, float] | None = None
         self._position_at = float('-inf')
         self._ready = True  # A standalone batch can read air/bedrock without status.
@@ -132,6 +133,7 @@ class TerrainView:
             self._position_at = self.now() - elapsed
 
     def _clear_locked(self) -> None:
+        self._scope_epoch += 1
         self._sections.clear()
         for flight in self._pending.values():
             flight.invalidated = True
@@ -330,37 +332,41 @@ class TerrainView:
 
     def prefetch_names(
         self, cells: Iterable[Cell], *, force: bool = False, dimension: str | None = None,
-        opaque: Collection[Cell] = (),
+        opaque: Collection[Cell] | bool = (),
     ) -> dict[Cell, str]:
         """Read a name snapshot without reconstructing /get_block fields.
 
-        A caller can opt specific geometry-only cells into the opaque solid
-        marker. Failed or stale section reads never yield a marker.
+        Pass selected geometry-only cells or True for all cells. Failed or
+        stale section reads never yield an opaque solid marker.
         """
         with self._lock:
-            dim = self._dimension
-        if dimension is not None and dim != dimension:
+            dim, epoch = self._dimension, self._scope_epoch
+        if dimension is not None and dim.removeprefix('minecraft:') != dimension.removeprefix('minecraft:'):
             return {}
         since = self.now() if force else float('-inf')
         out = {}
         for section, group in self._groups(cells).items():
             key = dim, section
-            loaded = self._load(key, group, since, force=force)
-            if force and not loaded:
+            if not self._load(key, group, since, force=force):
                 continue
             with self._lock:
+                if epoch != self._scope_epoch:
+                    return {}
                 now = self.now()
                 snap = self._sections.get(key)
-                if self._dimension != dim or snap is None or not self._in_range(section, now):
+                if snap is None or not self._in_range(section, now):
                     continue
                 for i, cell in group.items():
                     name = snap.name(i, now, since)
-                    if name not in _UNKNOWN_NAMES or (name == 'occluded' and cell in opaque):
+                    if name not in _UNKNOWN_NAMES or (
+                        name == 'occluded' and (opaque is True or (opaque is not False and cell in opaque))
+                    ):
                         out[cell] = name
-        if out:
-            with self._lock:
-                self._saved += len(out)
-        return out
+        with self._lock:
+            if epoch != self._scope_epoch or not self._ready:
+                return {}
+            self._saved += len(out)
+            return out
 
     def invalidate(self, cell: Cell, radius: int, above: int = 0, *, edit: bool = False,
                    replacement: str | None = None) -> None:

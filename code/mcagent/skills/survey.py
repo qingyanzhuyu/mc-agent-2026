@@ -3,7 +3,8 @@ from __future__ import annotations
 
 import math
 from collections.abc import Mapping, Sequence
-from typing import Any, Generator, Optional
+from itertools import chain
+from typing import Any, Callable, Generator, Optional
 
 from ..cardhit import card_hit
 from ..client import ApiError
@@ -16,6 +17,7 @@ from .observations import observe_block
 from .registry import register
 from .scout_recovery import scout_trapped
 from .sightline import block_cell, eye_to_block_dist, feet_pos
+from .terrain_scan import OCCLUDED, has_terrain_view, section_names, terrain_block, terrain_blocks
 from .voxel_cache import has_batch_get_blocks, voxel_cache_for
 from .world_memo import SPIRAL_RING_RADII, STRUCTURE_FINGERPRINTS, entity_landmark_tags, memo_for, structure_tags_for
 
@@ -25,6 +27,10 @@ _NETHER_ADJ_HAZARDS: frozenset[str] = frozenset({"lava", "flowing_lava", "fire",
 _NETHER_OVERHEAD_HAZARDS: frozenset[str] = frozenset({"lava", "flowing_lava", "fire", "soul_fire"})
 _CARDINALS: tuple[tuple[int, int], ...] = ((1, 0), (-1, 0), (0, 1), (0, -1))
 _PASSABLE: frozenset[str] = AIR | PASSABLE_COVER
+_SHORT_HEIGHTS = (0, 1, -1)
+_WAYPOINT_HEIGHTS = (*_SHORT_HEIGHTS, 2, -2)
+_Cell = tuple[int, int, int]
+_NameAt = Callable[[_Cell, bool], str]
 _REQUIRED_DIM: dict[str, str] = {"nether_fortress": "the_nether", "bastion_remnant": "the_nether", "nether_biomes": "the_nether", "stronghold": "overworld", "trial_chambers": "overworld"}
 _ENTITY_LANDMARKS: dict[str, str] = {"villager": "village", "iron_golem": "village", "pillager": "pillager_outpost", "allay": "pillager_outpost", "breeze": "trial_chambers", "blaze": "nether_fortress", "wither_skeleton": "nether_fortress", "piglin_brute": "bastion_remnant", "sheep": "sheep_flock"}
 
@@ -175,46 +181,78 @@ def _blocked_check(state: Any, not_ready_msg: str, empty_msg: str, *, allowed_di
     has_items = any(isinstance(r, dict) and int(r.get("count", 0)) >= 1 for r in ((state.inventory or {}).get("items") or ()))
     return empty_msg if (cur_dim == "overworld" and not has_items and not memo_for(state).has_landmark(dimension=cur_dim)) else ""
 
-def _block_name_at(ex: Any, cache: Any, cell: tuple[int, int, int], dim: str, *, allow_fallback: bool = True) -> str:
-    try:
-        blk = cache.get_block(ex.client, cell, dimension=dim)
-    except ApiError as exc:
-        if exc.code not in ("not_loaded", "not_ready"):
-            raise
-        blk = None
-    if allow_fallback and (not isinstance(blk, Mapping) or not blk.get("name")):
-        blk = observe_block(ex, list(cell))
-    return bare(blk.get("name")).strip().lower() if isinstance(blk, Mapping) else ""
+def _waypoint_reader(ex, cache, dim, names, *, reason, batch_cells=(), allow_fallback=True) -> _NameAt:
+    client = ex.client
+    terrain = has_terrain_view(client)
+    blocks = {}
+    if batch_cells:
+        if terrain:
+            blocks = terrain_blocks(client, (cell for cell in batch_cells if cell not in names),
+                                    names={}, dimension=dim, reason=reason)
+        else:
+            cache.get_blocks_batch(client, batch_cells, dimension=dim)
 
-def _is_standable_dry(ex: Any, cache: Any, wx: int, wy: int, wz: int, dim: str, *, allow_fallback: bool = True) -> bool:
-    support = _block_name_at(ex, cache, (wx, wy - 1, wz), dim, allow_fallback=allow_fallback)
+    def read(cell: _Cell, opaque: bool) -> str:
+        if (name := names.get(cell)) and (opaque or name != OCCLUDED):
+            return name
+        if terrain:
+            if cell not in blocks:
+                block = terrain_block(client, cell, names={}, dimension=dim, reason=reason)
+                if allow_fallback and not block.get("name"):
+                    block = terrain_block(client, cell, names={}, dimension=dim, reason=reason)
+                blocks[cell] = block
+            block = blocks[cell]
+        else:
+            try:
+                block = cache.get_block(client, cell, dimension=dim)
+            except ApiError as exc:
+                if exc.code not in ("not_loaded", "not_ready"):
+                    raise
+                block = None
+            if allow_fallback and (not isinstance(block, Mapping) or not block.get("name")):
+                block = observe_block(ex, list(cell))
+        return bare(block.get("name")).strip().lower() if isinstance(block, Mapping) else ""
+
+    return read
+
+
+def _is_standable_dry(read: _NameAt, wx: int, wy: int, wz: int) -> bool:
+    support = read((wx, wy - 1, wz), False)
     if not support or support in _HAZARD_BLOCKS or support in PASSABLE_COVER:
         return False
     return (
-        _block_name_at(ex, cache, (wx, wy, wz), dim, allow_fallback=allow_fallback) in _PASSABLE
-        and _block_name_at(ex, cache, (wx, wy + 1, wz), dim, allow_fallback=allow_fallback) in _PASSABLE
+        read((wx, wy, wz), True) in _PASSABLE
+        and read((wx, wy + 1, wz), True) in _PASSABLE
     )
 
-def _is_nether_safe_waypoint(ex: Any, cache: Any, wx: int, wy: int, wz: int, dim: str, *, allow_fallback: bool = True) -> bool:
-    if not _is_standable_dry(ex, cache, wx, wy, wz, dim, allow_fallback=allow_fallback):
+def _is_nether_safe_waypoint(read: _NameAt, wx: int, wy: int, wz: int, dim: str) -> bool:
+    if not _is_standable_dry(read, wx, wy, wz):
         return False
     if dim != "the_nether":
         return True
-    if _block_name_at(ex, cache, (wx, wy + 2, wz), dim, allow_fallback=allow_fallback) in _NETHER_OVERHEAD_HAZARDS:
+    overhead = read((wx, wy + 2, wz), False)
+    if overhead in _NETHER_OVERHEAD_HAZARDS:
         return False
     supported_neighbors = 0
     for dx, dz in _CARDINALS:
         nx, nz = wx + dx, wz + dz
-        nb_body = _block_name_at(ex, cache, (nx, wy, nz), dim, allow_fallback=allow_fallback)
-        nb_floor = _block_name_at(ex, cache, (nx, wy - 1, nz), dim, allow_fallback=allow_fallback)
+        nb_body = read((nx, wy, nz), False)
+        nb_floor = read((nx, wy - 1, nz), False)
         if nb_body in _NETHER_ADJ_HAZARDS or nb_floor in _NETHER_ADJ_HAZARDS:
             return False
         if (nb_floor and nb_floor not in _HAZARD_BLOCKS and nb_floor not in PASSABLE_COVER) or (
-            (nb_low := _block_name_at(ex, cache, (nx, wy - 2, nz), dim, allow_fallback=allow_fallback))
+            (nb_low := read((nx, wy - 2, nz), False))
             and nb_low not in _HAZARD_BLOCKS and nb_low not in PASSABLE_COVER
         ):
             supported_neighbors += 1
     return supported_neighbors >= 2
+
+def _stand_cells(wx: int, wy: int, wz: int, dim: str):
+    yield from ((wx, wy + k, wz) for k in (-1, 0, 1))
+    if dim == "the_nether":
+        yield wx, wy + 2, wz
+        yield from ((wx + dx, wy + k, wz + dz) for dx, dz in _CARDINALS for k in (0, -1, -2))
+
 
 def _pick_ray_waypoint(
     ex: Any, state: Any, origin: tuple[float, float, float], dim: str,
@@ -223,20 +261,30 @@ def _pick_ray_waypoint(
 ) -> Optional[list[float]]:
     ox, oy, oz = origin
     base_y, cache, memo = math.floor(oy), voxel_cache_for(state), memo_for(state)
+    columns = []
     for deg in angle_offsets_deg:
         rad = math.radians(deg)
         c, s = math.cos(rad), math.sin(rad)
         rx, rz = ux * c - uz * s, ux * s + uz * c
         for dist in dists:
             wx, wz = math.floor(ox + dist * rx), math.floor(oz + dist * rz)
-            if memo.is_near_void_edge((wx, wz), dimension=dim):
+            if not memo.is_near_void_edge((wx, wz), dimension=dim):
+                columns.append((wx, wz))
+    offsets = _WAYPOINT_HEIGHTS
+    reason = "体检射线落点与邻格地形"
+    names = section_names(
+        ex.client, (cell for x, z in columns for dy in offsets for cell in _stand_cells(x, base_y + dy, z, dim)),
+        dimension=dim, reason=reason,
+    )
+    read = _waypoint_reader(ex, cache, dim, names, reason=reason)
+
+    for wx, wz in columns:
+        for dy in offsets:
+            if scout_trapped(state, (wx, base_y + dy, wz)):
+                card_hit("C-378", "射线探路避开已确认困点")
                 continue
-            for dy in (0, 1, -1, 2, -2):
-                if scout_trapped(state, (wx, base_y + dy, wz)):
-                    card_hit("C-378", "射线探路避开已确认困点")
-                    continue
-                if _is_nether_safe_waypoint(ex, cache, wx, base_y + dy, wz, dim):
-                    return [wx + 0.5, float(base_y + dy), wz + 0.5]
+            if _is_nether_safe_waypoint(read, wx, base_y + dy, wz, dim):
+                return [wx + 0.5, float(base_y + dy), wz + 0.5]
     return None
 
 def _extract_eye_bearing(origin: tuple[float, float, float], receipt: Any) -> Optional[float]:
@@ -266,6 +314,7 @@ def _spiral_anchor(memo: Any, st: Mapping[str, Any], dim: str) -> tuple[float, f
         spawn = memo.set_spawn(feet_pos(st), dimension=dim)
     return (float(spawn[0]), float(spawn[1]), float(spawn[2]))
 
+
 def _pick_overworld_waypoint(
     ex: Any, state: Any, origin: tuple[float, float, float],
     columns: Sequence[tuple[int, int]], dy_list: tuple[int, ...], *, check_void: bool,
@@ -280,33 +329,66 @@ def _pick_overworld_waypoint(
         dy for h in range(2, max_descent + 1) for dy in (h, -h)
         if dy not in dy_list and (h <= 2 or 0 < dy <= 6 or dy < 0 and oy + dy - 1 >= 54)
     )
-    sampled_y: set[int] = set()
-    blocks = {}
-    for extended, offsets in enumerate((dy_list, expanded)):
-        ys = {oy + dy + k for dy in offsets for k in (-1, 0, 1)}
-        if extended and check_void:
-            ys.update(shallow)
-            # For surface searches, sample down to Y=48, not below the survey depth.
-            bottom = min(48, oy - 8)
-            ys.update(y for y in (oy - 8, oy - 16, oy - 24, 62, bottom) if bottom <= y < oy)
-        probe = [(x, y, z) for x, z in columns for y in sorted(ys - sampled_y)]
+    ordinary_y = {oy + dy + k for dy in dy_list for k in (-1, 0, 1)}
+    expanded_y = {oy + dy + k for dy in expanded for k in (-1, 0, 1)}
+    if check_void:
+        # For surface searches, sample down to Y=48, not below the survey depth.
+        bottom = min(48, oy - 8)
+        expanded_y.update(shallow)
+        expanded_y.update(y for y in (oy - 8, oy - 16, oy - 24, 62, bottom) if bottom <= y < oy)
+    stages = ((dy_list, ordinary_y, sorted(ordinary_y)), (expanded, expanded_y, sorted(expanded_y - ordinary_y)))
+    reason = "体检扇区普通落脚、扩展高度与深层"
+    client = ex.client
+    terrain = has_terrain_view(client)
+    names = section_names(
+        client, chain(floors, ((x, y, z) for _, _, heights in stages for x, z in columns for y in heights)),
+        dimension="overworld", reason=reason,
+    )
+    blocks: dict[_Cell, dict] = {}
+
+    def name_at(cell: _Cell) -> str:
+        return bare(blocks[cell].get("name")) if cell in blocks else names.get(cell, "")
+
+    def value(cell: _Cell):
+        if cell in blocks:
+            return blocks[cell]
+        name = names.get(cell)
+        return None if name == "snow" else name
+
+    def safe_floor(cell: _Cell) -> bool:
+        if name_at(cell) != OCCLUDED:
+            return is_safe_solid_floor(value(cell))
+        # Opaque proves geometry, not a safe floor material.
+        if cell not in blocks:
+            blocks[cell] = terrain_block(client, cell, names=names, opaque=False,
+                                         dimension="overworld", reason=reason)
+        return name_at(cell) != OCCLUDED and is_safe_solid_floor(blocks[cell])
+
+    for extended, (offsets, ys, probe_ys) in enumerate(stages):
+        probe = [(x, y, z) for x, z in columns for y in probe_ys]
         if not extended:
             probe.extend(floors)
-        blocks.update(cache.get_blocks_batch(ex.client, probe))
-        sampled_y.update(ys)
-        if not extended and is_safe_solid_floor(blocks.get(floors[0])):
+        if terrain:
+            blocks.update(terrain_blocks(
+                client, (cell for cell in probe if names.get(cell) in (None, "snow")),
+                names={}, dimension="overworld", reason=reason,
+            ))
+        else:
+            blocks.update(cache.get_blocks_batch(client, probe))
+        if not extended and safe_floor(floors[0]):
             memo.prune_void_edges_near(origin)
 
         candidates = []
         for x, z in columns:
             # Take positive evidence before applying the blacklist, even in a preloaded checkpoint.
-            if any(is_safe_solid_floor(blocks.get((x, y, z))) for y in ys):
+            column = [(x, y, z) for y in ys]
+            if (any(name_at(cell) != OCCLUDED and is_safe_solid_floor(value(cell)) for cell in column)
+                    or any(name_at(cell) == OCCLUDED and safe_floor(cell) for cell in column)):
                 memo.prune_void_edges_near((x, z))
             for dy in offsets:
                 y = oy + dy
-                if (is_safe_solid_floor(blocks.get((x, y - 1, z)))
-                        and is_clear_space(blocks.get((x, y, z)))
-                        and is_clear_space(blocks.get((x, y + 1, z)))):
+                if (is_clear_space(value((x, y, z))) and is_clear_space(value((x, y + 1, z)))
+                        and safe_floor((x, y - 1, z))):
                     if scout_trapped(state, (x, y, z)):
                         card_hit("C-378", "扇区体检避开已确认困点")
                         continue
@@ -318,11 +400,11 @@ def _pick_overworld_waypoint(
                     card_hit("C-366", "SurveyIsland 扩大高度探测后找到安全站位")
                 return [x + 0.5, float(y), z + 0.5]
 
-    if check_void and any(is_safe_solid_floor(blocks.get(cell)) for cell in floors):
+    if check_void and any(safe_floor(cell) for cell in floors):
         for x, z in columns:
-            if not all(bare(blocks.get((x, y, z), {}).get("name")) in AIR for y in shallow):
+            if not all(name_at((x, y, z)) in AIR for y in shallow):
                 continue
-            deeper = [bare(blocks.get((x, y, z), {}).get("name")) for y in sampled_y if y < oy - 4]
+            deeper = [name_at((x, y, z)) for _, _, heights in stages for y in heights if y < oy - 4]
             if any(name and name not in AIR for name in deeper):
                 card_hit("C-366", "SurveyIsland 浅层全空但深层非空气，不记虚空")
             elif deeper and all(name in ("air", "void_air") for name in deeper) and memo.record_void_edge((x, z)):
@@ -349,52 +431,55 @@ def _pick_sector_waypoint(
         if (vlen := math.hypot(vx, vz)) >= 4.0:
             ux, uz = vx / vlen, vz / vlen
     base_y, cache, memo = math.floor(oy), voxel_cache_for(state), memo_for(state)
-    raw_rtt = getattr(getattr(ex, "client", None), "smoothed_rtt_s", 0.0)
+    raw_rtt = getattr(ex.client, "smoothed_rtt_s", 0.0)
     high_rtt = (float(raw_rtt) if isinstance(raw_rtt, (int, float)) and not isinstance(raw_rtt, bool) else 0.0) > 0.25
-    if high_rtt:
-        raw_dists = (min(radius, 32), 16, 8)
-        dy_list = (0, 1, -1)
-    else:
-        raw_dists = (min(radius, 48), min(radius, 40), 32, 24, 16, 8, 4)
-        dy_list = (0, 1, -1, 2, -2)
-    eff_dists = list(dict.fromkeys(d for d in raw_dists if 1 <= d <= radius)) or [max(1, min(radius, 4))]
+    full_dists = (min(radius, 48), min(radius, 40), 32, 24, 16, 8, 4)
+
+    def ray_columns(dists):
+        eff = dict.fromkeys(d for d in dists if 1 <= d <= radius) or [max(1, min(radius, 4))]
+        return [(math.floor(ox + d * ux), math.floor(oz + d * uz)) for d in eff]
+
+    dy_list = _SHORT_HEIGHTS if high_rtt else _WAYPOINT_HEIGHTS
+    columns = ray_columns((min(radius, 32), 16, 8) if high_rtt else full_dists)
+    check_void = not high_rtt or base_y >= 58
     if dim == "overworld":
-        columns = [(math.floor(ox + d * ux), math.floor(oz + d * uz)) for d in eff_dists]
-        return _pick_overworld_waypoint(ex, state, origin, columns, dy_list, check_void=not high_rtt or base_y >= 58)
-    batched = False
-    if has_batch_get_blocks(getattr(ex, "client", None)):
-        probe_cells = [
-            (math.floor(ox + d * ux), base_y + dy + k, math.floor(oz + d * uz))
-            for d in eff_dists for dy in dy_list for k in (-1, 0, 1)
-        ]
-        probe_cells.extend((math.floor(ox), base_y - k, math.floor(oz)) for k in (1, 2))
-        if not high_rtt or base_y >= 58:
-            probe_cells.extend((math.floor(ox + d * ux), base_y - 4, math.floor(oz + d * uz)) for d in eff_dists)
-        cache.get_blocks_batch(ex.client, probe_cells, dimension=dim)
-        batched = True
-    allow_fb = not batched
-    has_origin_floor = any(
-        (b := _block_name_at(ex, cache, (math.floor(ox), base_y - k, math.floor(oz)), dim, allow_fallback=allow_fb))
-        and b not in AIR
-        for k in (1, 2)
+        return _pick_overworld_waypoint(ex, state, origin, columns, dy_list, check_void=check_void)
+    origin_floors = [(math.floor(ox), base_y - k, math.floor(oz)) for k in (1, 2)]
+    reason = "体检扇区非主世界落点与虚空边界"
+    names = section_names(
+        ex.client, (
+            *origin_floors,
+            *(cell for x, z in columns for dy in dy_list for cell in _stand_cells(x, base_y + dy, z, dim)),
+            *((x, base_y + dy, z) for x, z in columns for dy in range(-4, 3)),
+        ),
+        dimension=dim, reason=reason,
     )
-    for dist in eff_dists:
-        wx, wz = math.floor(ox + dist * ux), math.floor(oz + dist * uz)
+    batch_cells = []
+    batched = has_batch_get_blocks(ex.client)
+    if batched:
+        batch_cells = [(x, base_y + dy + k, z) for x, z in columns for dy in dy_list for k in (-1, 0, 1)]
+        batch_cells.extend(origin_floors)
+        if check_void:
+            batch_cells.extend((x, base_y - 4, z) for x, z in columns)
+    read = _waypoint_reader(ex, cache, dim, names, reason=reason, batch_cells=batch_cells, allow_fallback=not batched)
+
+    has_origin_floor = any((b := read(cell, True)) and b not in AIR for cell in origin_floors)
+    for wx, wz in columns:
         if memo.is_near_void_edge((wx, wz), dimension=dim):
             continue
         for dy in dy_list:
             if scout_trapped(state, (wx, base_y + dy, wz)):
                 card_hit("C-378", "扇区体检避开已确认困点")
                 continue
-            if _is_nether_safe_waypoint(ex, cache, wx, base_y + dy, wz, dim, allow_fallback=allow_fb):
+            if _is_nether_safe_waypoint(read, wx, base_y + dy, wz, dim):
                 return [wx + 0.5, float(base_y + dy), wz + 0.5]
         if has_origin_floor:
             if dim == "the_nether":
-                down_col = [_block_name_at(ex, cache, (wx, base_y - k, wz), dim, allow_fallback=allow_fb) for k in range(1, 5)]
+                down_col = [read((wx, base_y - k, wz), False) for k in range(1, 5)]
                 if all(down_col) and (all(b in AIR for b in down_col) or any(b in ("lava", "flowing_lava") for b in down_col)):
                     memo.record_void_edge((wx, wz), dimension=dim)
             else:
-                col = [_block_name_at(ex, cache, (wx, base_y + dy, wz), dim, allow_fallback=allow_fb) for dy in range(-4, 3)]
+                col = [read((wx, base_y + dy, wz), True) for dy in range(-4, 3)]
                 if all(col) and all(b in AIR for b in col):
                     memo.record_void_edge((wx, wz), dimension=dim)
     return None
@@ -403,10 +488,14 @@ def _pick_approach_dest(ex: Any, state: Any, target_cell: tuple[int, int, int], 
     tx, ty, tz = target_cell
     cache = voxel_cache_for(state)
     cands = [(tx, ty + 1, tz)] + [(tx + dx, ty + dy, tz + dz) for dx, dz in ((1, 0), (-1, 0), (0, 1), (0, -1)) for dy in (0, 1, -1)]
-    if has_batch_get_blocks(getattr(ex, "client", None)):
-        cache.get_blocks_batch(ex.client, [(cx, cy + k, cz) for cx, cy, cz in cands for k in (-1, 0, 1)], dimension=dim)
+    cells = [(cx, cy + k, cz) for cx, cy, cz in cands for k in (-1, 0, 1)]
+    reason = "结构指纹接近落脚位"
+    names = section_names(ex.client, cells, dimension=dim, reason=reason)
+    read = _waypoint_reader(ex, cache, dim, names, reason=reason,
+                            batch_cells=cells if has_batch_get_blocks(ex.client) else ())
+
     for cx, cy, cz in cands:
-        if _is_standable_dry(ex, cache, cx, cy, cz, dim):
+        if _is_standable_dry(read, cx, cy, cz):
             return [cx + 0.5, float(cy), cz + 0.5]
     return [tx + 0.5, float(ty + 1), tz + 0.5]
 

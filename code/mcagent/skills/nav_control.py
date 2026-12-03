@@ -10,10 +10,11 @@ from ..cardhit import card_hit
 from ..client import ApiError
 from ..runtime import CONTACT_FIRE_BLOCKS, Replan
 from .base import failure, rec
+from .block_table import BLOCK_TABLE
 from .items import AIR, PASSABLE_COVER, PLACEABLE_BLOCKS, bare, is_clear_space, is_safe_solid_floor
 from .mining import SOLID_SUPPORT
 from .sightline import block_cell
-from .voxel_cache import client_get_blocks_batch
+from .terrain_scan import OCCLUDED, has_terrain_view, section_names, terrain_blocks
 
 if TYPE_CHECKING:
     from ..runtime import Executor, State
@@ -39,6 +40,11 @@ _STAIR_BACKOFF_MIN_FACE = 0.18
 _STAIR_TAKEOFF_MARGIN = 0.48
 _SHORT_STAIR_MS = 250
 _SHORT_STAIR_REACH = 1.18
+
+
+def _needs_state(name: str) -> bool:
+    # Fluid level is irrelevant here. Other visible blocks may carry waterlogging or snow layers.
+    return name != OCCLUDED and name not in _SWIM_CLEAR and name not in _LAVA_CLEAR
 
 
 def available(ex: Executor) -> bool:
@@ -92,11 +98,36 @@ def _sweep(pos: Pos, dx: float = 0, dz: float = 0, reach: float = 0, *,
     return cols
 
 
-def _read_names(ex: Executor, cells: list[Cell], names: dict[Cell, str]) -> None:
+def _read_names(ex: Executor, cells: list[Cell], names: dict[Cell, str],
+                snapshot: dict[Cell, str] | None = None) -> None:
     missing = [c for c in cells if c not in names]
-    for cell, block in client_get_blocks_batch(ex.client, missing, use_cache=False).items():
+    if not missing:
+        return
+    reason = "短控扫掠体积直接读取区块段，保留含水方块复查"
+    if snapshot is None:
+        snapshot = section_names(ex.client, missing, force=True, reason=reason)
+    exact = []
+    for cell in missing:
+        name = snapshot.get(cell)
+        info = BLOCK_TABLE.get(name)
+        if name and (not _needs_state(name) or (info is not None and not info.has_states)):
+            names[cell] = name
+        else:
+            exact.append(cell)
+    for cell, block in terrain_blocks(ex.client, exact, force=True, names={}, reason=reason).items():
         waterlogged = (block.get("properties") or {}).get("waterlogged") in (True, "true")
         names[cell] = "" if waterlogged else bare(block.get("name"))
+
+
+def _scan_sweeps(ex, pos, lanes, heights, *, half_width=_HALF_WIDTH, reason, dimension=None):
+    if not has_terrain_view(ex.client):
+        return {}
+    cols = set()
+    for dx, dz, reach in lanes:
+        cols.update(_sweep(pos, dx, dz, reach, half_width=half_width))
+    y = math.floor(pos[1])
+    return section_names(ex.client, ((x, y + h, z) for x, z in sorted(cols) for h in heights),
+                         force=True, reason=reason, dimension=dimension)
 
 
 def on_dry_ground(ex: Executor, st: dict) -> bool:
@@ -115,7 +146,9 @@ def on_dry_ground(ex: Executor, st: dict) -> bool:
     if floor == feet:
         return False
     head = (x, y + 1, z)
-    blocks = client_get_blocks_batch(ex.client, [feet, head, floor], use_cache=False)
+    blocks = terrain_blocks(ex.client, (feet, head, floor), force=True, opaque=False,
+                            need_props=_needs_state, dimension=st.get("dimension"),
+                            reason="登岸用区块段核验支撑与净空，含水和雪层仍查状态")
     if not all(bare(block.get("name")) for block in blocks.values()):
         card_hit("C-367", "脚格、头格或承重未观测，不确认登岸")
         return False
@@ -131,13 +164,15 @@ def on_dry_ground(ex: Executor, st: dict) -> bool:
 
 def _full(name: str) -> bool:
     # §3.4 offers no collision shape: don't infer a full floor from unknown/slab blocks.
-    return name in _FULL or name.endswith(("_log", "_wood", "_leaves", "_wool", "_planks", "_concrete"))
+    return (name == OCCLUDED or name in _FULL
+            or name.endswith(("_log", "_wood", "_leaves", "_wool", "_planks", "_concrete")))
 
 
 def _guard(ex: Executor, pos: Pos, dx: float, dz: float, reach: float, *,
            landing: Cell | None = None, swim: bool = False, jump: bool = False,
            unstick: bool = False, protected_fn: Protect = None, seen: dict[Cell, str] | None = None,
-           leaving_fire: frozenset[Cell] = frozenset(), dry_runout: bool = False) -> bool:
+           leaving_fire: frozenset[Cell] = frozenset(), dry_runout: bool = False,
+           snapshot: dict[Cell, str] | None = None) -> bool:
     ix, y, iz = block_cell(pos)
     tx, ty, tz = landing if landing is not None else (ix, y, iz)
     sx, sz = tx - ix, tz - iz
@@ -145,9 +180,21 @@ def _guard(ex: Executor, pos: Pos, dx: float, dz: float, reach: float, *,
     names = {} if seen is None else seen
     shallow_side_floors: list[Cell] = []
     top = max(y + 4, ty + 4) if dry_runout else y + (4 if jump else 2)
-    _read_names(ex, [(x, h, z) for x, z in sorted(swept)
-                     for h in range(y - (2 if unstick or ty != y else 1), top)], names)
     flat_walk = ty == y and not (jump or swim)
+    lower = 2 if unstick or ty != y else 1
+    if snapshot is None:
+        bottom = y - (2 if flat_walk else lower)
+        snapshot = section_names(ex.client, ((x, h, z) for x, z in sorted(swept) for h in range(bottom, top)),
+                                 force=True, reason="短控扫掠体积与候选下层支撑批量扫描")
+    _read_names(ex, [(x, h, z) for x, z in sorted(swept) for h in range(y - lower, top)], names, snapshot)
+    if dry_runout:
+        # Solidity alone does not certify the dry runway's safe floor material.
+        opaque_floors = [(x, ty - 1, z) for x, z in sorted(swept)
+                         if ((x, z) == (tx, tz) or (x - tx) * sx + (z - tz) * sz > 0)
+                         and names[x, ty - 1, z] == OCCLUDED]
+        for cell in opaque_floors:
+            names.pop(cell)
+        _read_names(ex, opaque_floors, names, {})
     start_cols = _sweep(pos) if flat_walk or unstick or ty < y else ()
     left_side_obstacle = False
     for x, z in swept:
@@ -210,7 +257,7 @@ def _guard(ex: Executor, pos: Pos, dx: float, dz: float, reach: float, *,
             if ty < y and lip and names[x, y + 1, z] not in _OPEN:
                 return False
     if shallow_side_floors:
-        _read_names(ex, shallow_side_floors, names)
+        _read_names(ex, shallow_side_floors, names, snapshot)
         if not all(_full(names[cell]) for cell in shallow_side_floors):
             return False
         card_hit("C-462", "平地短控远离擦边侧格，已确认低一格实底")
@@ -264,9 +311,8 @@ def stair_face_distance(pos: Pos, start: Cell, direction: tuple[int, int]) -> fl
     return 0.5 - dx * (pos[0] - start[0] - 0.5) - dz * (pos[2] - start[2] - 0.5)
 
 
-def _rise_direction(ex: Executor, pos: Pos, target: Cell, *, swim: bool = False, sneak: bool = False,
-                    protected_fn: Protect = None, seen: dict[Cell, str] | None = None,
-                    reach: float | None = None, min_face_distance: float = _HALF_WIDTH) -> tuple[float, float] | None:
+def _rise_heading(pos: Pos, target: Cell, *, swim: bool = False,
+                  min_face_distance: float = _HALF_WIDTH) -> tuple[float, float] | None:
     start = block_cell(pos)
     tx, ty, tz = target
     sx, sz = tx - start[0], tz - start[2]
@@ -275,10 +321,19 @@ def _rise_direction(ex: Executor, pos: Pos, target: Cell, *, swim: bool = False,
     dx, dz, dist = _unit(pos, (tx + 0.5, ty, tz + 0.5))
     if dist > 1.65 or (not swim and stair_face_distance(pos, start, (sx, sz)) < min_face_distance):
         return None
-    if not _guard(ex, pos, dx, dz, reach if reach is not None else (2.0 if not sneak else 1.6), landing=target,
-                  swim=swim, jump=True, protected_fn=protected_fn, seen=seen):
-        return None
     return dx, dz
+
+
+def _rise_direction(ex: Executor, pos: Pos, target: Cell, *, swim: bool = False, sneak: bool = False,
+                    protected_fn: Protect = None, seen: dict[Cell, str] | None = None,
+                    reach: float | None = None, min_face_distance: float = _HALF_WIDTH,
+                    snapshot: dict[Cell, str] | None = None) -> tuple[float, float] | None:
+    heading = _rise_heading(pos, target, swim=swim, min_face_distance=min_face_distance)
+    distance = reach if reach is not None else (1.6 if sneak else 2.0)
+    if heading is None or not _guard(ex, pos, *heading, distance, landing=target, swim=swim, jump=True,
+                                    protected_fn=protected_fn, seen=seen, snapshot=snapshot):
+        return None
+    return heading
 
 
 def stair_recenter_target(ex: Executor, pos: Pos, target: Cell) -> tuple[float, float, float] | None:
@@ -287,12 +342,23 @@ def stair_recenter_target(ex: Executor, pos: Pos, target: Cell) -> tuple[float, 
     center = (x + 0.5, float(y), z + 0.5)
     dx, dz, dist = _unit(pos, center)
     names: dict[Cell, str] = {}
-    if target[1] != y + 1 or dist <= 0.15 or _rise_direction(ex, center, target, seen=names) is None:
+    if target[1] != y + 1 or dist <= 0.15:
+        return None
+    rise_dx, rise_dz = target[0] - x, target[2] - z
+    if abs(rise_dx) + abs(rise_dz) != 1:
+        return None
+    cols = _sweep(pos, dx, dz, dist, half_width=0.30 - 1e-9)
+    snapshot = {}
+    if has_terrain_view(ex.client):
+        takeoff = _sweep(center, rise_dx, rise_dz, 2.0)
+        cells = ((sx, h, sz) for sx, sz in sorted(takeoff | cols)
+                 for h in (range(y - 2, y + 4) if (sx, sz) in takeoff else (y - 1, y, y + 1)))
+        snapshot = section_names(ex.client, cells, force=True, reason="回中走廊及居中起跳踏面合并扫描")
+    if _rise_direction(ex, center, target, seen=names, snapshot=snapshot) is None:
         return None
     # The centered footprint is entirely in (x, z). Moving straight inward
     # cannot enter a new outer column; keep checking body clearance in all of them.
-    cols = _sweep(pos, dx, dz, dist, half_width=0.30 - 1e-9)
-    _read_names(ex, [(sx, h, sz) for sx, sz in sorted(cols) for h in (y - 1, y, y + 1)], names)
+    _read_names(ex, [(sx, h, sz) for sx, sz in sorted(cols) for h in (y - 1, y, y + 1)], names, snapshot)
     leaving_unsupported_edge = False
     for sx, sz in cols:
         if names[sx, y, sz] not in _OPEN or names[sx, y + 1, sz] not in _OPEN:
@@ -319,21 +385,31 @@ def _rise(ex: Executor, state: State, pos: Pos, target: Cell, *, reason: str, ms
     """None: no safe press. False: attempted, but no verified landing."""
     # Scoped, recorded stairs keep their existing recentering and landing checks.
     min_face = _STAIR_BACKOFF_MIN_FACE if confirm_landing is None else _HALF_WIDTH
+    initial_heading = _rise_heading(pos, target, swim=swim, min_face_distance=min_face)
+    if initial_heading is None:
+        return None
+    start = x, y, z = block_cell(pos)
+    sx, sz = direction = (target[0] - x, target[2] - z)
+    face = stair_face_distance(pos, start, direction)
+    distance = reach if reach is not None else (1.6 if sneak else 2.0)
+    lanes = [(*initial_heading, distance)]
+    if short_fallback:
+        lanes.append((*initial_heading, _SHORT_STAIR_REACH))
+    if not swim and face < _STAIR_TAKEOFF_MARGIN:
+        lanes.append((-sx, -sz, 0.45 if face < _HALF_WIDTH else 0.35))
+    snapshot = _scan_sweeps(ex, pos, lanes, range(-2, 4), dimension=state.st.get("dimension"),
+                            reason="登阶前合并起跳路径和可能用到的微退路径")
     seen: dict[Cell, str] = {}
     heading = _rise_direction(ex, pos, target, swim=swim, sneak=sneak, protected_fn=protected_fn,
-                              reach=reach, min_face_distance=min_face, seen=seen)
+                              reach=reach, min_face_distance=min_face, seen=seen, snapshot=snapshot)
     shortened = heading is None and short_fallback
     if shortened:
         reach, ms = _SHORT_STAIR_REACH, _SHORT_STAIR_MS
         heading = _rise_direction(ex, pos, target, swim=swim, sneak=sneak, protected_fn=protected_fn,
-                                  reach=reach, min_face_distance=min_face, seen=seen)
+                                  reach=reach, min_face_distance=min_face, seen=seen, snapshot=snapshot)
     if heading is None or (can_press is not None and not can_press(pos)):
         return None
     if not swim:
-        start = block_cell(pos)
-        x, y, z = start
-        sx, sz = direction = (target[0] - x, target[2] - z)
-        face = stair_face_distance(pos, start, direction)
         if face < _STAIR_TAKEOFF_MARGIN:
             scope = state.world_scope()
             yaw = math.atan2(-sx, -sz)
@@ -342,8 +418,11 @@ def _rise(ex: Executor, state: State, pos: Pos, target: Cell, *, reason: str, ms
                 flush = face < _HALF_WIDTH
                 backoff_ms, backoff_reach = (240, 0.45) if flush else (150, 0.35)
                 seen.clear()
+                if attempt:
+                    snapshot = _scan_sweeps(ex, pos, ((-sx, -sz, backoff_reach),), range(-2, 2),
+                                            dimension=st.get("dimension"), reason="微退后重新观察第二次微退路径")
                 if (not _guard(ex, pos, -sx, -sz, backoff_reach, unstick=True,
-                               protected_fn=protected_fn, seen=seen)
+                               protected_fn=protected_fn, seen=seen, snapshot=snapshot)
                         or not _full(seen[x, y - 1, z])):
                     return False if attempt else None
                 if flush:
@@ -384,7 +463,10 @@ def _rise(ex: Executor, state: State, pos: Pos, target: Cell, *, reason: str, ms
         x, y, z = target
         floor, head = (x, y - 1, z), (x, y + 1, z)
         names: dict[Cell, str] = {}
-        _read_names(ex, [floor, target, head], names)
+        cells = [floor, target, head]
+        snapshot = section_names(ex.client, cells, force=True, dimension=state.st.get("dimension"),
+                                 reason="登阶松键后重新核验落点承重和净空")
+        _read_names(ex, cells, names, snapshot)
         return _full(names[floor]) and names[target] in _OPEN and names[head] in _OPEN
     st, after = _after_jump(ex, state, pos)
     return bool(after and st.get("on_ground") and _dry(st) and block_cell(after) == target)
@@ -398,8 +480,12 @@ def control_unstick(ex: Executor, state: State, dest: Pos | None = None, *, prot
         return False
     ux, uz, _ = _unit(pos, dest) if dest is not None else (0, 0, 0)
     seen: dict[Cell, str] = {}
-    for dx, dz in sorted(_DIRECTIONS, key=lambda d: -(d[0] * ux + d[1] * uz)):
-        if not _guard(ex, pos, dx, dz, 2.15, jump=True, unstick=True, protected_fn=protected_fn, seen=seen):
+    directions = sorted(_DIRECTIONS, key=lambda d: -(d[0] * ux + d[1] * uz))
+    snapshot = _scan_sweeps(ex, pos, ((dx, dz, 2.15) for dx, dz in directions), range(-2, 4),
+                            reason="脱困尝试的所有短跳方向共用一次地形扫描", dimension=st.get("dimension"))
+    for dx, dz in directions:
+        if not _guard(ex, pos, dx, dz, 2.15, jump=True, unstick=True, protected_fn=protected_fn, seen=seen,
+                      snapshot=snapshot):
             continue
         if not (yield from _pulse(ex, "unstick", forward=True, jump=True, yaw=math.atan2(-dx, -dz), ms=350)):
             return False
@@ -437,19 +523,22 @@ def control_step_to(ex: Executor, state: State, target_pos: Pos, *, sneak: bool 
         ms = 300
         if height and slow:
             break  # Sneak would stop us at the upper edge.
+        distances = (0.9, 0.65) if slow else (1.75, 1.15) if height else (1.75, 0.9, 0.65)
+        snapshot = _scan_sweeps(ex, pos, ((dx, dz, max(dist, d)) for d in distances), range(-2, 2),
+                                reason="同一步的快慢脉冲和下层支撑合并扫描", dimension=st.get("dimension"))
         if not slow and not _guard(ex, pos, dx, dz, max(dist, 1.75), landing=landing,
-                                   protected_fn=protected_fn, seen=seen):
+                                   protected_fn=protected_fn, seen=seen, snapshot=snapshot):
             if height:
                 # Shorter press when the verified lower tread has limited runout.
                 ms = 200
                 if not _guard(ex, pos, dx, dz, max(dist, 1.15), landing=landing,
-                              protected_fn=protected_fn, seen=seen):
+                              protected_fn=protected_fn, seen=seen, snapshot=snapshot):
                     break
             else:
                 slow = True
-        if slow and not _guard(ex, pos, dx, dz, max(dist, 0.9), protected_fn=protected_fn, seen=seen):
+        if slow and not _guard(ex, pos, dx, dz, max(dist, 0.9), protected_fn=protected_fn, seen=seen, snapshot=snapshot):
             ms = 200
-            if not _guard(ex, pos, dx, dz, max(dist, 0.65), protected_fn=protected_fn, seen=seen):
+            if not _guard(ex, pos, dx, dz, max(dist, 0.65), protected_fn=protected_fn, seen=seen, snapshot=snapshot):
                 break
         before = pos
         if not (yield from _pulse(ex, "step", forward=True, sneak=slow, yaw=math.atan2(-dx, -dz), ms=ms)):
@@ -475,14 +564,17 @@ def control_leave_fire(ex: Executor, state: State, st: dict, scope: tuple,
     sides = sorted(((x + dx, y, z + dz) for dx, dz in _CARDINAL),
                    key=lambda c: math.hypot(c[0] + 0.5 - pos[0], c[2] + 0.5 - pos[2]))
     seen: dict[Cell, str] = {}
+    headings = [(cell, *_unit(pos, (cell[0] + 0.5, y, cell[2] + 0.5))) for cell in sides]
+    reaches = (1.1,) if st.get("sneaking") else (1.75, 1.1)
+    snapshot = _scan_sweeps(ex, pos, ((dx, dz, max(dist, reach)) for _, dx, dz, dist in headings for reach in reaches),
+                            range(-2, 2), reason="脱离接触火的四邻及快慢跑道合并扫描", dimension=st.get("dimension"))
     # Prefer normal walking with verified runout; sneak can stop at the edge of a narrow ledge.
     for sneak, ms, reach in ((False, 300, 1.75), (True, 450, 1.1)):
         if not sneak and st.get("sneaking"):
             continue
-        for cell in sides:
+        for cell, dx, dz, dist in headings:
             tx, _, tz = cell
-            dx, dz, dist = _unit(pos, (tx + 0.5, y, tz + 0.5))
-            if not _guard(ex, pos, dx, dz, max(dist, reach), seen=seen, leaving_fire=burning):
+            if not _guard(ex, pos, dx, dz, max(dist, reach), seen=seen, leaving_fire=burning, snapshot=snapshot):
                 continue
             if seen[cell] in CONTACT_FIRE_BLOCKS or seen[tx, y + 1, tz] in CONTACT_FIRE_BLOCKS:
                 continue
@@ -525,17 +617,23 @@ def control_climb_stair(ex: Executor, state: State, step_dir: tuple[int, int], *
     return True
 
 
-def _shore_direction(ex: Executor, pos: Pos, shore: Cell, protected_fn: Protect,
-                     seen: dict[Cell, str]) -> tuple[float, float] | None:
+def _shore_approach(ex: Executor, pos: Pos, shore: Cell, protected_fn: Protect, seen: dict[Cell, str], *,
+                    runouts: tuple[float, ...], dimension: str | None):
     x, y, z = block_cell(pos)
     tx, ty, tz = shore
     if ty - y not in (0, 1) or max(abs(tx - x), abs(tz - z)) != 1:
         return None
     dx, dz, dist = _unit(pos, (tx + 0.5, ty, tz + 0.5))
-    if dist > 1.85 or not _guard(ex, pos, dx, dz, min(dist + 0.35, 1.7),
-                                landing=shore, swim=True, jump=True, protected_fn=protected_fn, seen=seen):
+    if dist > 1.85:
         return None
-    return dx, dz
+    near = min(dist + 0.35, 1.7)
+    top = 5 if 7.5 in runouts and ty > y else 4
+    snapshot = _scan_sweeps(ex, pos, ((dx, dz, r) for r in (near, *runouts)), range(-2, top),
+                            reason="合并近岸前跳路径与候选的岸上延伸跑道", dimension=dimension)
+    if not _guard(ex, pos, dx, dz, near, landing=shore, swim=True, jump=True,
+                  protected_fn=protected_fn, seen=seen, snapshot=snapshot):
+        return None
+    return dx, dz, snapshot
 
 
 def control_shore_climb(ex: Executor, state: State, shore_cell: Cell, *, protected_fn: Protect = None,
@@ -548,12 +646,15 @@ def control_shore_climb(ex: Executor, state: State, shore_cell: Cell, *, protect
         return None
     scope = state.world_scope()
     seen: dict[Cell, str] = {}
-    heading = _shore_direction(ex, pos, shore_cell, protected_fn, seen)
-    if heading is None:
-        return None
     needs_float = pos[1] < shore_cell[1] - 0.35
+    runouts = (7.5, 4.5) if inland else (4.5,)
+    approach = _shore_approach(ex, pos, shore_cell, protected_fn, seen,
+                              runouts=() if needs_float else runouts, dimension=st.get("dimension"))
+    if approach is None:
+        return None
     if needs_float:
-        if (not _can_surface_jump(ex, pos, _SWIM_CLEAR, half_width=0.30 - 1e-9)
+        if (not _can_surface_jump(ex, pos, _SWIM_CLEAR, half_width=0.30 - 1e-9,
+                                  snapshot=approach[2], seen=seen)
                 or state.world_scope() != scope):
             return None
         card_hit("C-365", "登岸脚位偏低，先只按跳上浮 450ms")
@@ -565,17 +666,18 @@ def control_shore_climb(ex: Executor, state: State, shore_cell: Cell, *, protect
             return False
         pos = raised
         seen.clear()
-        heading = _shore_direction(ex, pos, shore_cell, protected_fn, seen)
-        if heading is None:
+        approach = _shore_approach(ex, pos, shore_cell, protected_fn, seen,
+                                  runouts=runouts, dimension=st.get("dimension"))
+        if approach is None:
             return False
-    dx, dz = heading
+    dx, dz, snapshot = approach
     # Bound the longer press (and coast after release) by an observed dry runway.
     if inland and _guard(ex, pos, dx, dz, 7.5, landing=shore_cell, swim=True, jump=True,
-                         protected_fn=protected_fn, seen=seen, dry_runout=True):
+                         protected_fn=protected_fn, seen=seen, dry_runout=True, snapshot=snapshot):
         ms = 1250
         card_hit("C-367", "已核验岸内连续净空与实底，持续前跳 1.25 秒")
     elif _guard(ex, pos, dx, dz, 4.5, landing=shore_cell, swim=True, jump=True,
-                protected_fn=protected_fn, seen=seen):
+                protected_fn=protected_fn, seen=seen, snapshot=snapshot):
         ms = 850
         card_hit("C-379", "确认岸内净空及承重后延长前跳")
     else:
@@ -600,11 +702,11 @@ def control_shore_climb(ex: Executor, state: State, shore_cell: Cell, *, protect
 
 
 def _swim_lane(ex: Executor, pos: Pos, dx: float, dz: float, reach: float, *,
-               seen: dict[Cell, str] | None = None) -> bool:
+               seen: dict[Cell, str] | None = None, snapshot: dict[Cell, str] | None = None) -> bool:
     y = math.floor(pos[1])
     cols = _sweep(pos, dx, dz, reach, half_width=0.30 - 1e-9)
     names = {} if seen is None else seen
-    _read_names(ex, [(x, h, z) for x, z in sorted(cols) for h in range(y - 1, y + 3)], names)
+    _read_names(ex, [(x, h, z) for x, z in sorted(cols) for h in range(y - 1, y + 3)], names, snapshot)
     for x, z in cols:
         floor, feet, head, upper = (names[x, h, z] for h in range(y - 1, y + 3))
         # Stay in observed water, including when the jumper's feet briefly clear the surface.
@@ -630,12 +732,15 @@ def control_shore_slide(ex: Executor, state: State, blocked_shore: Cell) -> Gene
     tx, tz = -uz, ux
     scope = state.world_scope()
     seen: dict[Cell, str] = {}
-    for dx, dz, side in (
+    directions = (
         (tx, tz, 1), (-tx, -tz, -1),
         ((tx - ux) * _DIAG, (tz - uz) * _DIAG, 1),
         ((-tx - ux) * _DIAG, (-tz - uz) * _DIAG, -1),
-    ):
-        if not _swim_lane(ex, pos, dx, dz, 2.5, seen=seen):
+    )
+    snapshot = _scan_sweeps(ex, pos, ((dx, dz, 2.5) for dx, dz, _ in directions), range(-1, 3),
+                            half_width=0.30 - 1e-9, reason="登岸换向的候选水道合并扫描", dimension=st.get("dimension"))
+    for dx, dz, side in directions:
+        if not _swim_lane(ex, pos, dx, dz, 2.5, seen=seen, snapshot=snapshot):
             continue
         if state.world_scope() != scope:
             return None
@@ -663,7 +768,11 @@ def control_swim_along_shore(
     x, _, z = block_cell(start)
     sx, sz = shore_cell[0] - x, shore_cell[2] - z
     tangents = ((0, -1), (0, 1)) if abs(sx) >= abs(sz) else ((-1, 0), (1, 0))
-    heading = next(((dx, dz) for dx, dz in tangents if _swim_lane(ex, start, dx, dz, 12.0)), None)
+    snapshot = _scan_sweeps(ex, start, ((dx, dz, 12.0) for dx, dz in tangents), range(-1, 3),
+                            half_width=0.30 - 1e-9, reason="换岸段的双向水道合并扫描", dimension=st.get("dimension"))
+    seen: dict[Cell, str] | None = {} if snapshot else None
+    heading = next(((dx, dz) for dx, dz in tangents
+                    if _swim_lane(ex, start, dx, dz, 12.0, seen=seen, snapshot=snapshot)), None)
     if heading is None:
         return 0, False
     dx, dz = heading
@@ -702,14 +811,16 @@ def control_flee_burst(ex: Executor, state: State, threat_pos: Pos, *, steps: in
             break
         ux, uz, dist = _unit(pos, threat_pos)
         seen: dict[Cell, str] = {}
-        candidates = sorted(_DIRECTIONS, key=lambda d: d[0] * ux + d[1] * uz)
+        candidates = sorted(
+            (d for d in _DIRECTIONS if d[0] * ux + d[1] * uz < -0.01
+             and (direction is None or d[0] * direction[0] + d[1] * direction[1] >= 0.7)),
+            key=lambda d: d[0] * ux + d[1] * uz,
+        )
+        snapshot = _scan_sweeps(ex, pos, ((dx, dz, 4.5) for dx, dz in candidates), range(-1, 4),
+                                reason="撤离候选的冲刺跳跑道合并扫描", dimension=st.get("dimension"))
         for dx, dz in candidates:
-            if dx * ux + dz * uz >= -0.01:
-                continue
-            if direction is not None and dx * direction[0] + dz * direction[1] < 0.7:
-                continue
             # Sprint-jump can coast beyond the first two cells after releasing the keys.
-            if _guard(ex, pos, dx, dz, 4.5, jump=True, seen=seen):
+            if _guard(ex, pos, dx, dz, 4.5, jump=True, seen=seen, snapshot=snapshot):
                 break
         else:
             break
@@ -730,11 +841,16 @@ def control_flee_burst(ex: Executor, state: State, threat_pos: Pos, *, steps: in
     return progressed and st.get("alive") is not False and _dry(st)
 
 
-def _can_surface_jump(ex: Executor, pos: Pos, allowed: set[str], *, half_width: float = _HALF_WIDTH) -> bool:
+def _can_surface_jump(ex: Executor, pos: Pos, allowed: set[str], *, half_width: float = _HALF_WIDTH,
+                      dimension: str | None = None, snapshot: dict[Cell, str] | None = None,
+                      seen: dict[Cell, str] | None = None) -> bool:
     y = block_cell(pos)[1]
-    names: dict[Cell, str] = {}
-    _read_names(ex, [(x, h, z) for x, z in sorted(_sweep(pos, half_width=half_width)) for h in range(y, y + 4)], names)
-    return all(name in allowed for name in names.values())
+    cells = [(x, h, z) for x, z in sorted(_sweep(pos, half_width=half_width)) for h in range(y, y + 4)]
+    names = {} if seen is None else seen
+    if snapshot is None:
+        snapshot = section_names(ex.client, cells, force=True, dimension=dimension, reason="流体上浮前核验四层头顶净空")
+    _read_names(ex, cells, names, snapshot)
+    return all(names[cell] in allowed for cell in cells)
 
 
 def control_surface_jump(ex: Executor, state: State) -> Flow:
@@ -745,7 +861,7 @@ def control_surface_jump(ex: Executor, state: State) -> Flow:
     if pos is None or _dry(st):
         return False
     allowed = _LAVA_CLEAR if st.get("in_lava") else _SWIM_CLEAR
-    if not _can_surface_jump(ex, pos, allowed):
+    if not _can_surface_jump(ex, pos, allowed, dimension=st.get("dimension")):
         return False
     if not (yield from _pulse(ex, "surface_jump", jump=True, ms=500, stop_on=("death",))):
         return False

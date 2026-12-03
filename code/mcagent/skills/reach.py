@@ -8,6 +8,7 @@ from __future__ import annotations
 import math
 import time
 from collections.abc import Collection, Generator, Mapping, Sequence
+from itertools import chain
 from typing import TYPE_CHECKING, Any, Callable, Optional
 
 from ..client import ApiError
@@ -20,6 +21,7 @@ from .sightline import (
     DIG_EYE_REACH, block_cell, block_center, can_reach_block, can_see_block,
     eye_pos, eye_to_block_dist, feet_pos, voxel_line_cells,
 )
+from .terrain_scan import OCCLUDED, section_names, terrain_block
 from .voxel_cache import voxel_cache_for
 
 if TYPE_CHECKING:
@@ -89,7 +91,7 @@ def _is_dry(st: Mapping[str, Any]) -> bool:
 def _can_clear_block(
     ex: "Executor", st: Mapping[str, Any], cache: Any, cell: tuple[int, int, int],
     blk: dict, name: str, *, reach: float, dimension: str, protected_fn: Optional[Callable[[list[int]], bool]],
-    soft_only: bool,
+    soft_only: bool, names: Mapping[tuple[int, int, int], str],
 ) -> bool:
     if eye_to_block_dist(st, cell) > reach or _is_protected(protected_fn, cell):
         return False
@@ -99,8 +101,13 @@ def _can_clear_block(
         return False
     if not name or name in _FORBIDDEN_LOS_BLOCKS or name in ("bed", "shulker_box") or name.endswith(("_bed", "_shulker_box")):
         return False
-    above = _read_cached_block(ex.client, cache, (cx, cy + 1, cz), dimension=dimension)
-    if above is None or bare(above.get("name")).strip() in _LAVA_BLOCKS:
+    roof = (cx, cy + 1, cz)
+    roof_name = names.get(roof)
+    if not roof_name:
+        above = terrain_block(ex.client, roof, names={}, cache=cache, dimension=dimension,
+                              reason="清除挡路方块前复核上方是否为岩浆", force=True)
+        roof_name = bare(above.get("name")).strip()
+    if not roof_name or roof_name in _LAVA_BLOCKS:
         return False
     if name in _SOFT_CLEAR_BLOCKS or (name.endswith("_leaves") and len(name) > len("_leaves")):
         return True
@@ -120,16 +127,27 @@ def select_column_base(
         allowed = {bare(n).strip() for n in match_names if bare(n).strip()}
     else:
         allowed = set()
+    drops = max(0, int(max_drop))
+    reason = "沿木材目标柱批量查找最低同名格"
+    names = section_names(client, ((bx, by - dy, bz) for dy in range(1 if allowed else 0, drops + 1)),
+                          reason=reason, dimension=dim)
+
+    def name_at(cell):
+        name = names.get(cell)
+        if name and name != OCCLUDED:
+            return name
+        block = terrain_block(client, cell, names={}, reason=reason, cache=cache, dimension=dim)
+        name = bare(block.get("name")).strip()
+        return "" if name == OCCLUDED else name
+
     if not allowed:
-        head = _read_cached_block(client, cache, (bx, by, bz), dimension=dim)
-        head_name = bare(head.get("name")).strip() if head else ""
+        head_name = name_at((bx, by, bz))
         if not head_name or head_name in AIR:
             return [bx, by, bz]
         allowed = {head_name}
     lowest_y = by
-    for dy in range(1, max(0, int(max_drop)) + 1):
-        blk = _read_cached_block(client, cache, (bx, by - dy, bz), dimension=dim)
-        if blk is None or bare(blk.get("name")).strip() not in allowed:
+    for dy in range(1, drops + 1):
+        if name_at((bx, by - dy, bz)) not in allowed:
             break
         lowest_y = by - dy
     return [bx, lowest_y, bz]
@@ -166,11 +184,16 @@ def clear_line_of_sight(
     for _ in range(max(0, int(max_clear))):
         dim = _dim_of(st)
         blocker: Optional[tuple[int, int, int]] = None
-        for cell in voxel_line_cells(eye_pos(st), block_center(target)):
-            if cell == target:
-                break
-            blk = _read_cached_block(ex.client, cache, cell, dimension=dim)
-            name = bare(blk.get("name")).strip() if blk else ""
+        ray = voxel_line_cells(eye_pos(st), block_center(target))
+        ray.pop()  # The target itself is never a blocker.
+        reason = "清理视线前定位中心射线首个实障并检查其上方"
+        roofs = ((x, y + 1, z) for x, y, z in ray)
+        names = section_names(ex.client, chain(ray, roofs), reason=reason, dimension=dim)
+        for cell in ray:
+            name = names.get(cell)
+            if not name:
+                blk = terrain_block(ex.client, cell, names={}, reason=reason, cache=cache, dimension=dim)
+                name = bare(blk.get("name")).strip()
             if not name:
                 return False
             if name not in AIR:
@@ -183,6 +206,7 @@ def clear_line_of_sight(
         name = bare(blk.get("name")).strip()
         if not _can_clear_block(
             ex, st, cache, cell, blk, name, reach=reach, dimension=dim, protected_fn=protected_fn, soft_only=soft_only,
+            names=names,
         ):
             return False
         # A nearer log is a resource, not cover to discard while trying to reach another log.
@@ -206,6 +230,7 @@ def clear_line_of_sight(
             blk = _read_cached_block(ex.client, cache, cell, dimension=dim, force=True) or {}
             if bare(blk.get("name")).strip() != name or not _can_clear_block(
                 ex, st, cache, cell, blk, name, reach=reach, dimension=dim, protected_fn=protected_fn, soft_only=soft_only,
+                names={},
             ):
                 return False
         if needs_pick and blk.get("harvest_tool_ok") is False:
@@ -218,7 +243,7 @@ def clear_line_of_sight(
                 check_stance(fresh)
             if not fresh.get("pos") or not _can_clear_block(
                 ex, fresh, cache, cell, blk, name, reach=reach, dimension=dim,
-                protected_fn=protected_fn, soft_only=soft_only,
+                protected_fn=protected_fn, soft_only=soft_only, names={},
             ):
                 raise Replan("清理视线补挖前方块不再安全可挖") from ApiError("out_of_reach")
 

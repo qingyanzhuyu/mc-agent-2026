@@ -15,6 +15,7 @@ from .nav import overlaps_player_aabb
 from .observations import fire_landing_blocked, observation_state
 from .observations import observe_block as _observed_block
 from .sightline import API_DIG_EYE_REACH, can_reach_block
+from .terrain_scan import OCCLUDED, has_terrain_view, section_names, terrain_block, terrain_blocks
 from .voxel_cache import has_batch_get_blocks, voxel_cache_for
 from .world_memo import harvest_passive_landmarks
 
@@ -127,14 +128,32 @@ def scan_blocks(
     if skip_verify:
         hits = [{**candidate, "pos": list(pos), "name": name} for candidate, name, pos in filtered]
         return _finish_scan(state, snapshot, observed_at, radius, "blocks", hits)
+    reason = "有界方块搜索用区块段排除已变更候选，命中仍复读完整快照"
+    section = section_names(ex.client, (pos for _, _, pos in filtered), dimension=dim, force=True,
+                            reason=reason)
+
+    def may_match(name, pos):
+        seen = section.get(pos)
+        return not seen or seen == OCCLUDED or (seen in names if names else seen == name)
+
     prefetched = {}
-    if len(filtered) > 1 and has_batch_get_blocks(getattr(ex, "client", None)):
-        prefetched = cache.get_blocks_batch(
-            ex.client, [pos for _, _, pos in filtered], dimension=dim, force=True,
-        )
+    if len(filtered) > 1 and has_batch_get_blocks(ex.client):
+        cells = [pos for _, name, pos in filtered if may_match(name, pos)]
+        if has_terrain_view(ex.client):
+            prefetched = terrain_blocks(ex.client, cells, names={}, dimension=dim, force=True, reason=reason)
+        else:
+            prefetched = cache.get_blocks_batch(ex.client, cells, dimension=dim, force=True)
     hits = []
     for candidate, name, pos in filtered:
-        observed = prefetched.get(pos) if pos in prefetched else _observed_block(ex, pos)
+        if not may_match(name, pos):
+            cache.invalidate(pos, dimension=dim)
+            continue
+        if pos in prefetched:
+            observed = prefetched[pos]
+        elif has_terrain_view(ex.client):
+            observed = terrain_block(ex.client, pos, names={}, dimension=dim, force=True, reason=reason)
+        else:
+            observed = _observed_block(ex, pos)
         if not isinstance(observed, dict):
             observed = {}
         if _block_matches(observed, names or {name}, properties, mature):
@@ -173,21 +192,47 @@ def _is_safe_support(name: str) -> bool:
     return name in _KNOWN_SUPPORT or name.endswith("_ore")
 
 
+def _support_snapshot(ex, cells, *, dimension=None, force=False):
+    return section_names(getattr(ex, "client", None), cells, dimension=dimension, force=force,
+                         reason="场地移动复核先扫支撑和净空的区块段")
+
+
+def _support_name(ex, cell, names, *, dimension=None, force=False, opaque=False):
+    if (name := names.get(cell)) and (opaque or name != OCCLUDED):
+        return name
+    if has_terrain_view(getattr(ex, "client", None)):
+        return bare(terrain_block(ex.client, cell, names=names, dimension=dimension, force=force, opaque=opaque,
+                                  reason="场地移动复核先扫支撑和净空的区块段").get("name"))
+    return bare(_observed_block(ex, cell, force=force).get("name"))
+
+
 def _safe_support(ex, pos, *, force=False):
-    return _is_safe_support(bare(_observed_block(ex, pos, force=force).get("name")))
+    cell = _cell(pos)
+    names = _support_snapshot(ex, (cell,), force=force)
+    name = _support_name(ex, cell, names, force=force)
+    return _is_safe_support(name)
 
 
 _PASSABLE = AIR | PASSABLE_COVER
 
 
-def _standable_cell(ex, pos):
+def _stance_cells(cell):
+    x, y, z = cell
+    return (x, y - 1, z), cell, (x, y + 1, z)
+
+
+def _standable_cell(ex, pos, *, names=None):
     """当前可见整格站位；局部移动和撤离的前置证据。"""
     x, y, z = _cell(pos)
     if (state := observation_state(ex)) is not None and fire_landing_blocked(ex, state, (x, y, z), _state_dim(state)):
         return False
-    floor = bare(_observed_block(ex, (x, y - 1, z)).get("name"))
+    cells = _stance_cells((x, y, z))
+    dim = _state_dim(state) if state is not None else None
+    if names is None:
+        names = _support_snapshot(ex, cells, dimension=dim)
+    floor = _support_name(ex, cells[0], names, dimension=dim)
     if not _is_safe_support(floor) or not all(
-        bare(_observed_block(ex, (x, y + dy, z)).get("name")) in _PASSABLE for dy in (0, 1)
+        _support_name(ex, cell, names, dimension=dim, opaque=True) in _PASSABLE for cell in cells[1:]
     ):
         return False
     if floor in _NEW_MINE_SUPPORT:
@@ -195,23 +240,27 @@ def _standable_cell(ex, pos):
     return True
 
 
-def _ground_support(ex, status, *, force=False) -> bool | None:
+def _ground_support(ex, status, *, force=False, names=None) -> bool | None:
     """Return None if no solid support was found but at least one column is unknown."""
     if (status.get("on_ground") is not True or not status.get("alive", True)
             or status.get("in_lava") or status.get("in_water")
             or status.get("in_vehicle") or status.get("on_fire")):
         return False
     unknown = False
-    for cell in _support_cells(status.get("pos")):
-        name = bare(_observed_block(ex, cell, force=force).get("name"))
+    cells = tuple(_support_cells(status.get("pos")))
+    dim = status.get("dimension")
+    if names is None:
+        names = _support_snapshot(ex, cells, dimension=dim, force=force)
+    for cell in cells:
+        name = _support_name(ex, cell, names, dimension=dim, force=force)
         if _is_safe_support(name):
             return True
         unknown |= not name
     return None if unknown else False
 
 
-def _grounded(ex, status, *, force=False):
-    return _ground_support(ex, status, force=force) is True
+def _grounded(ex, status, *, force=False, names=None):
+    return _ground_support(ex, status, force=force, names=names) is True
 
 
 def _support_cells(pos):
@@ -260,9 +309,15 @@ def move_local(ex, state, pos, *, rng=1, max_distance=16, require_move=False, re
         raise LocalMoveMiss(f"目标超出局部移动范围 {max_distance} 格")
     if entity_id is None and not require_move and distance <= rng + 0.09 and _grounded(ex, before):
         return before
-    if not _standable_cell(ex, pos):
+    names = None
+    if entity_id is not None and has_terrain_view(ex.client):
+        names = _support_snapshot(
+            ex, (*_stance_cells(_cell(pos)), *_support_cells(before.get("pos"))),
+            dimension=before.get("dimension"),
+        )
+    if not _standable_cell(ex, pos, names=names):
         raise LocalMoveMiss(f"位置 {pos} 的承重和两格净空尚未确认")
-    if entity_id is not None and not _grounded(ex, before):
+    if entity_id is not None and not _grounded(ex, before, names=names):
         raise Replan("尝试拾取前未确认安全落脚")
     target = {"pos": list(pos)} if entity_id is None else {"entity_id": entity_id}
     options = {} if retries is None else {"retries": retries}
@@ -297,7 +352,7 @@ def move_local(ex, state, pos, *, rng=1, max_distance=16, require_move=False, re
     # GoalNear 的停步距离与 /status 坐标舍入允许少量误差；
     # 上层仍以眼距/视线或背包增量验收。
     arrival_range = rng if entity_id is None else 0.5
-    if math.dist(_position(after.get("pos")), pos) > arrival_range + 0.65 or not _grounded(ex, after):
+    if math.dist(_position(after.get("pos")), pos) > arrival_range + 0.65 or not _grounded(ex, after, force=True):
         raise LocalMoveMiss(f"移动后未确认安全到达 {pos} 附近")
     return after
 
@@ -339,7 +394,11 @@ def clear_placement_cover(ex, state, pos, stance):
     finally:
         voxel_cache_for(state).invalidate(pos, dimension=_state_dim(state))
     yield rec("dig", receipt, pos=target)
-    if bare(_fresh_block(ex, target).get("name")) not in AIR:
+    cell = _cell(pos)
+    names = section_names(ex.client, (cell,), dimension=_state_dim(state), force=True,
+                          reason="清理覆盖物后用区块段复核目标是否为空")
+    name = names.get(cell) or bare(_fresh_block(ex, target).get("name"))
+    if name not in AIR:
         raise Replan(f"清理覆盖物后 {pos} 空位未确认")
 
 
@@ -348,7 +407,7 @@ def place_block(ex, state, item, pos, *, expected_block=None, properties=None):
     item = bare(item)
     pos = _cell(pos)
     names = {bare(expected_block or item)}
-    before = _observed_block(ex, pos)
+    before = _fresh_block(ex, pos) if properties else _observed_block(ex, pos)
     if _block_matches(before, names, properties):
         return before
     if not is_placement_space(before):
@@ -367,7 +426,7 @@ def place_block(ex, state, item, pos, *, expected_block=None, properties=None):
     receipt = ex.place(item, pos=list(pos))
     voxel_cache_for(state).invalidate(pos, dimension=_state_dim(state))
     yield rec("place", receipt, item=item, pos=list(pos))
-    after = _observed_block(ex, pos)
+    after = _fresh_block(ex, pos) if properties else _observed_block(ex, pos)
     if not _block_matches(after, names, properties):
         raise Replan(f"放置后 {pos} 未确认 {expected_block or item} 及要求属性")
     from .workstations import record_placed_station
@@ -505,7 +564,11 @@ def mine_block_batch(ex, state, positions, *, block_types, drop, count=1, tool=N
                 raise Replan(f"挖掘后未收到 {drop}：手持工具带有 silk_touch（精准采集），请换无精准采集的工具")
             if held_before and not _equip_matches(_slot_item(inv, "hand"), held_before, None):
                 raise Replan("挖掘后手持工具已变化或损坏，请重新装备")
-        remaining = bare(_observed_block(ex, pos, force=True).get("name"))
+        names_after = section_names(ex.client, (pos,), dimension=dim, force=True,
+                                    reason="挖掘后用区块段复核目标身份变化")
+        remaining = names_after.get(pos)
+        if not remaining or remaining == OCCLUDED:
+            remaining = bare(_observed_block(ex, pos, force=True).get("name"))
         if not remaining or remaining == bare(block.get("name")):
             raise Replan(f"挖掘后未确认目标格 {pos} 已发生改变")
         if warning:
@@ -533,6 +596,17 @@ def _drop_name(entity):
     return bare(name if sep and count.isascii() and count.isdigit() and int(count) > 0 else item)
 
 
+def _drop_stance_cells(entities, attempted, item):
+    for entity in entities:
+        if not isinstance(entity, dict) or entity.get("id") in attempted or _drop_name(entity) != item:
+            continue
+        try:
+            yield from _stance_cells(_cell(entity["pos"]))
+        except (KeyError, Replan):
+            # Let the actual candidate walk retain its normal validation order.
+            continue
+
+
 class DropPickupUnconfirmed(Replan):
     """尝试靠近现场掉落物后，背包未确认收齐。"""
 
@@ -556,9 +630,12 @@ def collect_drops(ex, state, item, count=1, *, radius=8, max_targets=4, observed
             candidates = scan["entities"]
         else:
             candidates = observed
+        names = None
+        if isinstance(candidates, (list, tuple)):
+            names = _support_snapshot(ex, _drop_stance_cells(candidates, attempted, item), dimension=_state_dim(state))
         target = next((entity for entity in candidates
                        if entity["id"] not in attempted and _drop_name(entity) == item
-                       and _standable_cell(ex, entity["pos"])), None)
+                       and _standable_cell(ex, entity["pos"], names=names)), None)
         if target is None:
             break
         attempted.add(target["id"])

@@ -1,17 +1,18 @@
 """水体/岩浆/火焰/敌对生物紧急脱困原语（L2）。
 
 所有阻塞动作均通过 `Executor` 发出，遵守"一次动作后立即 yield 一条记录"契约；
-只读观察经 `voxel_cache_for(state)` / `ex.client.find_blocks` 完成。安全抢占 `Replan` 立即原样上抛。
+地形扫描使用 §3.4.1，缺失名称或状态时退回单块观察。安全抢占 `Replan` 立即原样上抛。
 """
 from __future__ import annotations
 
 import math
 import time
 from collections import deque
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import closing
 from dataclasses import dataclass
-from itertools import groupby, islice
+from functools import cache as memoize
+from itertools import chain, groupby, islice
 from typing import TYPE_CHECKING, Any, Callable, Generator, Literal, Optional
 from weakref import WeakKeyDictionary
 
@@ -31,7 +32,8 @@ from .items import (
 from .mining import SOLID_SUPPORT
 from .ocean_surface import deep_ocean_surface_keys
 from .sightline import DIG_EYE_REACH, block_cell, can_reach_block, eye_pos, eye_to_block_dist, voxel_line_cells
-from .voxel_cache import client_get_blocks_batch, has_batch_get_blocks, voxel_cache_for
+from .terrain_scan import OCCLUDED, has_terrain_view, section_block, section_names, terrain_block, terrain_blocks
+from .voxel_cache import has_batch_get_blocks, voxel_cache_for
 from .world_memo import memo_for
 
 if TYPE_CHECKING:
@@ -127,11 +129,17 @@ def _refresh_status(ex: "Executor", state: "State") -> dict:
     return state.refresh_status(ex.client, max_age_s=0) or {}
 
 
-def _read_block(cache: Any, client: Any, cell: Cell, dim: str, *, fresh: bool = False) -> Optional[dict]:
+def _read_block(
+    cache: Any, client: Any, cell: Cell, dim: str, *, fresh: bool = False, section_attempted: bool = False,
+) -> Optional[dict]:
     try:
-        blk = client.get_block(list(cell), use_cache=False) if fresh else cache.get_block(
-            client, list(cell), dimension=dim,
-        )
+        if section_attempted:
+            # Keep the single-cell reader's distinction between a local error and {}.
+            blk = client._read_block(cell, use_cache=not fresh, dimension=dim, terrain_fallback=True)
+        elif fresh:
+            blk = client.get_block(list(cell), use_cache=False)
+        else:
+            blk = cache.get_block(client, list(cell), dimension=dim)
     except ApiError as err:
         if err.code in ("not_loaded", "not_ready"):
             return None
@@ -139,12 +147,13 @@ def _read_block(cache: Any, client: Any, cell: Cell, dim: str, *, fresh: bool = 
     return blk if isinstance(blk, dict) else None
 
 
-def _prefetch_cells(ex: "Executor", cache: Any, cells: Sequence[Cell], dim: str) -> None:
-    """Batch-prefetch candidate cells into `cache` when `client.get_blocks_batch` is available."""
-    if not cells:
-        return
-    client = getattr(ex, "client", None)
-    if not has_batch_get_blocks(client) or not callable(getattr(cache, "get_blocks_batch", None)):
+def _read_dig_block(cache: Any, client: Any, cell: Cell, dim: str) -> Optional[dict]:
+    view_enabled = has_terrain_view(client)
+    return _read_block(cache, client, cell, dim, fresh=view_enabled, section_attempted=view_enabled)
+
+
+def _prefetch_legacy(client: Any, cache: Any, cells: Sequence[Cell], dim: str) -> None:
+    if not cells or not has_batch_get_blocks(client) or not callable(getattr(cache, "get_blocks_batch", None)):
         return
     try:
         cache.get_blocks_batch(client, cells, dimension=dim)
@@ -154,22 +163,75 @@ def _prefetch_cells(ex: "Executor", cache: Any, cells: Sequence[Cell], dim: str)
         raise
 
 
+def _snow_props(name: str) -> bool:
+    return name == "snow"
+
+
+def _wet_or_snow_props(name: str) -> bool:
+    # Named water already resolves the wet test; snow needs its layers for clearance.
+    return name != OCCLUDED and not nav_control.is_water_block(name)
+
+
+def _covered_props(name: str) -> bool:
+    # This decision tests water occupancy, not the water's level.
+    return name != OCCLUDED and name not in _WATER_BLOCKS
+
+
+def _terrain_reader(
+    client: Any, cache: Any, dim: str, cells: Iterable[Cell], *, reason: str,
+    need_props: bool | Callable[[str], bool] = _covered_props, opaque: bool = True,
+    fresh: bool = False, prefetch_legacy: bool = False, names: Mapping[Cell, str] | None = None,
+) -> Callable[[Cell], Optional[dict]]:
+    """Pin one read phase, preserving lazy single-cell fallback and its errors."""
+    if not has_terrain_view(client):
+        if prefetch_legacy:
+            _prefetch_legacy(client, cache, list(cells), dim)
+
+        def read_legacy(cell: Cell) -> Optional[dict]:
+            return _read_block(cache, client, cell, dim, fresh=fresh)
+
+        return memoize(read_legacy) if fresh else read_legacy
+    if names is None:
+        names = section_names(client, cells, reason=reason, dimension=dim, force=fresh)
+
+    @memoize
+    def read(cell: Cell) -> Optional[dict]:
+        if (block := section_block(names, cell, need_props=need_props, opaque=opaque)) is not None:
+            return block
+        return _read_block(cache, client, cell, dim, fresh=fresh, section_attempted=True)
+
+    return read
+
+
 def _dry_shore_space(block: Optional[dict]) -> bool:
     return bool(block and bare(block.get("name")) != "void_air" and not _is_water_cell(block)
                 and is_clear_space(block))
 
 
-def _is_dry_standable(cache: Any, client: Any, cell: Cell, dim: str) -> bool:
+def _shore_space_name(name: str) -> bool:
+    # Snow's default is only a candidate; the exact layers are checked below.
+    return name != "void_air" and is_clear_space(name)
+
+
+def _is_dry_standable(
+    cache: Any, client: Any, cell: Cell, dim: str, *,
+    read: Callable[[Cell], Optional[dict]] | None = None, fresh: bool = False,
+) -> bool:
     sx, sy, sz = cell
-    # 先查 body：在洞穴岩壁与水体中 85%+ 候选格 body 为实心岩/水，单次 get_block 即可短路淘汰
-    body = _read_block(cache, client, cell, dim)
+    floor, head = (sx, sy - 1, sz), (sx, sy + 1, sz)
+    if read is None:
+        read = _terrain_reader(client, cache, dim, (cell, floor, head), reason="干燥立足格",
+                               need_props=_wet_or_snow_props, fresh=fresh, opaque=not fresh)
+    body = read(cell)
     if not _dry_shore_space(body):
         return False
-    below = _read_block(cache, client, (sx, sy - 1, sz), dim)
+    below = read(floor)
+    if bare((below or {}).get("name")) == OCCLUDED and has_terrain_view(client):
+        # The floor must be safe and dry, not merely opaque at the expected height.
+        below = _read_block(cache, client, floor, dim, fresh=fresh, section_attempted=True)
     if _is_water_cell(below) or not is_safe_solid_floor(below):
         return False
-    above = _read_block(cache, client, (sx, sy + 1, sz), dim)
-    return _dry_shore_space(above)
+    return _dry_shore_space(read(head))
 
 
 def _exec_step(
@@ -267,9 +329,15 @@ def _find_soft_overhang(
     if pos is None:
         return None
     fx, fy, fz = block_cell(pos)
+    reason = "松软顶板和上方净空"
+    view_enabled = has_terrain_view(ex.client)
+    names = section_names(ex.client, ((fx, y, fz) for y in range(fy + 1, fy + 8)),
+                          dimension=dim, reason=reason, force=view_enabled)
+    read = _terrain_reader(ex.client, cache, dim, (), names=names, reason=reason,
+                           opaque=False, fresh=view_enabled)
     y0: Optional[int] = None
     for y in range(fy + 1, fy + 5):
-        name = _covered_block_name(_read_block(cache, ex.client, (fx, y, fz), dim))
+        name = _covered_block_name(read((fx, y, fz)))
         if not name or name == "void_air":
             return None
         if name not in _COVERED_CLEAR:
@@ -286,13 +354,18 @@ def _find_soft_overhang(
         return None
     count = 0
     for k in range(4):
-        blk = _read_block(cache, ex.client, (fx, y0 + k, fz), dim)
-        if blk is None:
-            return None
+        cell = (fx, y0 + k, fz)
+        blk = read(cell)
         name = _covered_block_name(blk)
-        if k < 3 and _is_soft_overhang(name) and blk.get("diggable") is not False:
-            count += 1
-            continue
+        if k < 3 and _is_soft_overhang(name):
+            if "diggable" not in blk and names.get(cell) not in (None, OCCLUDED):
+                blk = _read_dig_block(cache, ex.client, cell, dim)
+                name = _covered_block_name(blk)
+            if k == 0:
+                lowest_name = name
+            if _is_soft_overhang(name) and blk.get("diggable") is not False:
+                count += 1
+                continue
         if not count or name not in _COVERED_AIR:
             return None
         if lowest_name in _UNSTABLE_SHORE:
@@ -312,9 +385,28 @@ def _shore_columns(max_radius: int) -> Iterator[tuple[int, int, int]]:
         yield ring, dx, dz
 
 
-def _standable_shores(ex: "Executor", cache: Any, dim: str, cells: list[Cell]) -> Iterator[Cell]:
-    # Each uncached cell is an RPC. Only clear, dry bodies warrant floor/head reads.
-    blocks = cache.get_blocks_batch(ex.client, cells, dimension=dim, require_snapshot=True)
+def _standable_shores(
+    ex: "Executor", cache: Any, dim: str, cells: list[Cell], names: Mapping[Cell, str] | None = None,
+    *, section_only: bool = False,
+) -> Iterator[Cell]:
+    reason = "干岸候选脚格、支撑及净空"
+    if names is None:
+        names = section_names(ex.client, ((x, y + dy, z) for x, y, z in cells for dy in (0, -1, 1)),
+                              dimension=dim, reason=reason)
+    if section_only:
+        # Past the old RPC budget, consider only fully observed stances.
+        def observed(cell: Cell) -> Optional[dict]:
+            return section_block(names, cell, need_props=_wet_or_snow_props, opaque=False)
+
+        for x, y, z in cells:
+            below = observed((x, y - 1, z))
+            if (is_safe_solid_floor(below) and not _is_water_cell(below)
+                    and _dry_shore_space(observed((x, y, z))) and _dry_shore_space(observed((x, y + 1, z)))):
+                yield x, y, z
+        return
+    bodies = (cell for cell in cells if not (name := names.get(cell)) or _shore_space_name(name))
+    blocks = terrain_blocks(ex.client, bodies, cache=cache, dimension=dim, reason=reason, names=names,
+                            need_props=_wet_or_snow_props)
     candidates = []
     missing: dict[Cell, None] = {}
     for cell in cells:
@@ -322,6 +414,10 @@ def _standable_shores(ex: "Executor", cache: Any, dim: str, cells: list[Cell]) -
             continue
         x, y, z = cell
         floor, head = (x, y - 1, z), (x, y + 1, z)
+        floor_name, head_name = names.get(floor), names.get(head)
+        if ((floor_name and floor_name != "snow" and not is_safe_solid_floor(floor_name))
+                or (head_name and not _shore_space_name(head_name))):
+            continue
         if floor in blocks and (_is_water_cell(blocks[floor]) or not is_safe_solid_floor(blocks[floor])):
             continue
         if head in blocks and not _dry_shore_space(blocks[head]):
@@ -332,7 +428,8 @@ def _standable_shores(ex: "Executor", cache: Any, dim: str, cells: list[Cell]) -
         if head not in blocks:
             missing[head] = None
     if missing:
-        blocks.update(cache.get_blocks_batch(ex.client, list(missing), dimension=dim, require_snapshot=True))
+        blocks.update(terrain_blocks(ex.client, missing, cache=cache, dimension=dim, reason=reason, names=names,
+                                     need_props=_wet_or_snow_props, opaque=False))
     for cell, floor, head in candidates:
         below = blocks.get(floor)
         if is_safe_solid_floor(below) and not _is_water_cell(below) and _dry_shore_space(blocks.get(head)):
@@ -341,20 +438,36 @@ def _standable_shores(ex: "Executor", cache: Any, dim: str, cells: list[Cell]) -
 
 def _find_shore_in_ring(
     ex: "Executor", cache: Any, dim: str, fy: int,
-    columns: Sequence[tuple[int, int]], tried_shores: set[Cell],
+    columns: Sequence[tuple[int, int]], tried_shores: set[Cell], names: Mapping[Cell, str],
+    *, section_only: bool = False,
 ) -> Optional[Cell]:
     # Check directly climbable heights first; only then look for a two-block ledge.
     for heights in ((0, 1, -1), (2,)):
         cells = [(x, fy + dy, z) for x, z in columns for dy in heights if (x, fy + dy, z) not in tried_shores]
-        if cells and (shore := next(_standable_shores(ex, cache, dim, cells), None)) is not None:
+        if cells and (shore := next(_standable_shores(
+            ex, cache, dim, cells, names, section_only=section_only,
+        ), None)) is not None:
             return shore
     return None
 
 
-def _shore_water_sides(ex: "Executor", cache: Any, dim: str, shore: Cell) -> set[tuple[int, int]]:
+def _shore_water_sides(
+    ex: "Executor", cache: Any, dim: str, shore: Cell, names: Mapping[Cell, str] | None = None,
+) -> set[tuple[int, int]]:
     x, y, z = shore
     cells = [(x + dx, h, z + dz) for dx, dz in _CARDINALS for h in (y, y - 1)]
-    blocks = cache.get_blocks_batch(ex.client, cells, dimension=dim, require_snapshot=True)
+    reason = "识别岸边临水侧"
+    if names is None:
+        names = section_names(ex.client, cells, dimension=dim, reason=reason)
+    # Retain legacy batching without section evidence. Otherwise, only an open,
+    # dry body cell makes the water state below it relevant.
+    probes = cells[::2] if names else cells
+    blocks = terrain_blocks(ex.client, probes, cache=cache, dimension=dim, reason=reason,
+                            need_props=_wet_or_snow_props, opaque=False, names=names)
+    if names:
+        floors = (floor for body, floor in zip(cells[::2], cells[1::2]) if _dry_shore_space(blocks.get(body)))
+        blocks.update(terrain_blocks(ex.client, floors, cache=cache, dimension=dim, reason=reason,
+                                     need_props=_wet_or_snow_props, opaque=False, names=names))
     sides = set()
     for dx, dz in _CARDINALS:
         body = blocks.get((x + dx, y, z + dz))
@@ -370,16 +483,28 @@ def _backed_shore(
     """Prefer continuing inland, including one step up onto a drier tread."""
     x, y, z = shore
     sx, sz = x + 0.5 - approach[0], z + 0.5 - approach[2]
-    directions = sorted(_CARDINALS, key=lambda d: -(sx * d[0] + sz * d[1]))
+    directions = [direction for direction in sorted(_CARDINALS, key=lambda d: -(sx * d[0] + sz * d[1]))
+                  if direction not in water_sides]
+    if not directions:
+        return None
+    reason = "岸内立足、攀岸净空与临水侧"
+    names = section_names(
+        ex.client, chain(
+            ((x, y + 2, z),),
+            ((x + dx + ax, y + h, z + dz) for dx, dz in directions
+             for ax, az in ((0, 0), *_CARDINALS) for h in (-1, 0, 1, 2)),
+        ),
+        dimension=dim, reason=reason,
+    )
+    read = _terrain_reader(ex.client, cache, dim, (), reason=reason, names=names,
+                           need_props=_wet_or_snow_props)
     for dx, dz in directions:
-        if (dx, dz) in water_sides:
-            continue
         for dy in (0, 1):
             inland = (x + dx, y + dy, z + dz)
             if ((excluded is None or inland not in excluded)
-                    and _is_dry_standable(cache, ex.client, inland, dim)
-                    and (dy == 0 or _dry_shore_space(_read_block(cache, ex.client, (x, y + 2, z), dim)))
-                    and len(_shore_water_sides(ex, cache, dim, inland)) < len(water_sides)):
+                    and _is_dry_standable(cache, ex.client, inland, dim, read=read)
+                    and (dy == 0 or _dry_shore_space(read((x, y + 2, z))))
+                    and len(_shore_water_sides(ex, cache, dim, inland, names)) < len(water_sides)):
                 return inland
     return None
 
@@ -399,18 +524,39 @@ def _find_dry_shore(
     if not pos or len(pos) < 3:
         return None
     fx, fy, fz = block_cell(pos)
-    cols = islice(_shore_columns(max_radius), max(0, max_cols))
-    for _, ring_cols in groupby(cols, key=lambda col: col[0]):
-        columns = [(fx + dx, fz + dz) for _, dx, dz in ring_cols]
-        if avoid_tips:
-            cells = [(x, fy + dy, z) for x, z in columns for dy in (0, 1, -1)
-                     if (x, fy + dy, z) not in tried_shores]
-            for shore in _standable_shores(ex, cache, dim, cells):
-                if len(_shore_water_sides(ex, cache, dim, shore)) < 3:
-                    return shore
-            continue
-        if (shore := _find_shore_in_ring(ex, cache, dim, fy, columns, tried_shores)) is not None:
-            return shore
+    all_cols = _shore_columns(max_radius)
+    cols: Iterable[tuple[int, int, int]] = islice(all_cols, max(0, max_cols))
+    extra: Sequence[tuple[int, int, int]] = ()
+    names: Mapping[Cell, str] = {}
+    if has_terrain_view(ex.client):
+        cols, extra = list(cols), list(all_cols)
+        neighbors = _CARDINALS if avoid_tips else ()
+        names = section_names(
+            ex.client, ((fx + dx + ax, fy + dy, fz + dz + az) for _, dx, dz in chain(cols, extra)
+                        for ax, az in ((0, 0), *neighbors) for dy in range(-2, 4)),
+            dimension=dim, reason="按原有环序挑选干岸及临水侧",
+        )
+    # Keep the original winner if there is one; fallback reads stay inside its old budget.
+    for search_cols, section_only in ((cols, False), (extra if names else (), True)):
+        for _, ring_cols in groupby(search_cols, key=lambda col: col[0]):
+            columns = [(fx + dx, fz + dz) for _, dx, dz in ring_cols]
+            if avoid_tips:
+                cells = [(x, fy + dy, z) for x, z in columns for dy in (0, 1, -1)
+                         if (x, fy + dy, z) not in tried_shores]
+                for shore in _standable_shores(ex, cache, dim, cells, names, section_only=section_only):
+                    x, y, z = shore
+                    if section_only and any(
+                        section_block(names, (x + dx, h, z + dz), need_props=_wet_or_snow_props, opaque=False) is None
+                        for dx, dz in _CARDINALS for h in (y, y - 1)
+                    ):
+                        continue
+                    if len(_shore_water_sides(ex, cache, dim, shore, names)) < 3:
+                        return shore
+                continue
+            if (shore := _find_shore_in_ring(
+                ex, cache, dim, fy, columns, tried_shores, names, section_only=section_only,
+            )) is not None:
+                return shore
     return None
 
 
@@ -500,6 +646,17 @@ def _find_step_cell(
         directions = sorted((d for d in _CARDINALS if sx * d[0] + sz * d[1] > 0),
                             key=lambda d: -(sx * d[0] + sz * d[1]))
     allowed = _WATER_BLOCKS if bank is not None else _COVERED_CLEAR
+    read = _terrain_reader(
+        ex.client, cache, dim,
+        ((fx + dx + ox, sy + dy, fz + dz + oz)
+         for sy in ((fy,) if st.get("submerged") else (fy, fy + 1)) for dx, dz in directions
+         for ox, dy, oz in ((0, 0, 0), (0, 1, 0), (0, 2, 0), (0, -1, 0),
+                            (1, 0, 0), (-1, 0, 0), (0, 0, 1), (0, 0, -1))),
+        reason="上岸垫脚位、净空及相邻支撑",
+    )
+    exact = None
+    if has_terrain_view(ex.client):
+        exact = memoize(lambda cell: _read_block(cache, ex.client, cell, dim, section_attempted=True))
     for sy in (fy, fy + 1):
         if sy > fy and st.get("submerged"):
             card_hit("C-368", "潜水时跳过头高垫脚层，保留水平通路")
@@ -507,10 +664,9 @@ def _find_step_cell(
         for dx, dz in directions:
             x, z = fx + dx, fz + dz
             cand = (x, sy, z)
-            if cand in tried_places or _covered_block_name(_read_block(cache, ex.client, cand, dim)) not in allowed:
+            if cand in tried_places or _covered_block_name(read(cand)) not in allowed:
                 continue
-            if any(_covered_block_name(_read_block(cache, ex.client, (x, y, z), dim)) not in _COVERED_AIR
-                   for y in (sy + 1, sy + 2)):
+            if any(_covered_block_name(read((x, y, z))) not in _COVERED_AIR for y in (sy + 1, sy + 2)):
                 continue
             if bank is not None and (
                 nav.overlaps_player_aabb(pos, cand) or is_protected_cell(cand)
@@ -519,7 +675,7 @@ def _find_step_cell(
             ):
                 continue
             for ox, oy, oz in ((0, -1, 0), (1, 0, 0), (-1, 0, 0), (0, 0, 1), (0, 0, -1)):
-                if _covered_floor(_read_block(cache, ex.client, (x + ox, sy + oy, z + oz), dim)):
+                if _covered_floor(_covered_support(read, (x + ox, sy + oy, z + oz), exact)):
                     return cand
     return None
 
@@ -556,6 +712,17 @@ def _solid_overhead(
     return roof
 
 
+def _observed_roof(
+    client: Any, cache: Any, dim: str, feet: Cell, pos: Sequence[float] | None = None,
+    *, fresh: bool = False,
+) -> Optional[Cell]:
+    x, y, z = feet
+    columns = {(x, z)} if pos is None else nav_control._sweep(pos, half_width=_OBSERVED_HALF_WIDTH) | {(x, z)}
+    read = _terrain_reader(client, cache, dim, ((bx, h, bz) for bx, bz in columns for h in range(y + 1, y + 5)),
+                           reason="水上实心顶板", need_props=_snow_props, fresh=fresh)
+    return _solid_overhead(read, feet, pos=pos)
+
+
 def _covered_breathing(read: Callable[[Cell], Optional[dict]], feet: Cell) -> bool:
     x, y, z = feet
     return (
@@ -565,11 +732,23 @@ def _covered_breathing(read: Callable[[Cell], Optional[dict]], feet: Cell) -> bo
     )
 
 
-def _covered_water_support(read: Callable[[Cell], Optional[dict]], cell: Cell) -> _CoveredSupport | None:
+def _covered_support(
+    read: Callable[[Cell], Optional[dict]], cell: Cell, exact: Callable[[Cell], Optional[dict]] | None,
+) -> Optional[dict]:
+    block = read(cell)
+    # Opaque evidence blocks motion, but does not certify safe footing material.
+    if exact is not None and _covered_block_name(block) == OCCLUDED:
+        return exact(cell)
+    return block
+
+
+def _covered_water_support(
+    read: Callable[[Cell], Optional[dict]], cell: Cell, exact: Callable[[Cell], Optional[dict]] | None = None,
+) -> _CoveredSupport | None:
     """Accept a safe floor or three consecutive observed water blocks below feet."""
     x, y, z = cell
     for below in range(y - 1, y - 4, -1):
-        block = read((x, below, z))
+        block = _covered_support(read, (x, below, z), exact)
         if _covered_block_name(block) in _WATER_BLOCKS:
             continue
         return "floor" if _covered_floor(block) else None
@@ -584,12 +763,13 @@ def _in_covered_bounds(cell: Cell, origin: Cell) -> bool:
 
 def _covered_edge(
     read: Callable[[Cell], Optional[dict]], start: Cell, target: Cell, *, headroom: int = 1,
+    exact: Callable[[Cell], Optional[dict]] | None = None,
 ) -> _CoveredSupport | None:
     x, y, z = start
     tx, ty, tz = target
     if _covered_block_name(read(start)) not in _WATER_BLOCKS:
         return None
-    start_support = _covered_water_support(read, start)
+    start_support = _covered_water_support(read, start, exact)
     # Only level swimming and ascent can rely on deep water instead of a floor.
     if start_support is None or (ty < y and start_support == "deep_water"):
         return None
@@ -602,23 +782,25 @@ def _covered_edge(
            for top in range(ty, head_y + 1)):
         return None
     if _covered_block_name(read(target)) in _WATER_BLOCKS:
-        target_support = _covered_water_support(read, target)
+        target_support = _covered_water_support(read, target, exact)
         if target_support is None or (ty < y and target_support == "deep_water"):
             return None
         return "deep_water" if start_support == "deep_water" else target_support
-    if start_support != "floor" or (tx, tz) == (x, z) or not _covered_floor(read((tx, ty - 1, tz))):
+
+    def safe_floor(cell: Cell) -> bool:
+        return _covered_floor(_covered_support(read, cell, exact))
+
+    if start_support != "floor" or (tx, tz) == (x, z) or not safe_floor((tx, ty - 1, tz)):
         return None
     if _covered_block_name(read((tx, ty + 1, tz))) not in _COVERED_AIR:
         return None
     # A dry landing must have supported runout or a solid backstop. A timed
     # keypress cannot promise to stop before an unobserved or unsupported edge.
     rx, rz = 2 * tx - x, 2 * tz - z
-    forward = [read((rx, top, rz)) for top in range(ty, head_y + 1)]
-    if all(_covered_floor(blk) for blk in forward):
+    forward = [_covered_support(read, (rx, top, rz), exact) for top in range(ty, head_y + 1)]
+    if all(_covered_floor(block) for block in forward):
         return "floor"
-    if all(_covered_block_name(blk) in _COVERED_CLEAR for blk in forward) and _covered_floor(
-        read((rx, ty - 1, rz))
-    ):
+    if all(_covered_block_name(block) in _COVERED_CLEAR for block in forward) and safe_floor((rx, ty - 1, rz)):
         return "floor"
     return None
 
@@ -635,12 +817,20 @@ def _find_covered_water_exit(
     origin = start if origin is None else origin
     if not _in_covered_bounds(start, origin):
         return None
-    observed: dict[Cell, Optional[dict]] = {}
-
-    def read(cell: Cell) -> Optional[dict]:
-        if cell not in observed:
-            observed[cell] = _read_block(cache, ex.client, cell, dim)
-        return observed[cell]
+    ox, oy, oz = origin
+    view_enabled = has_terrain_view(ex.client)
+    # A route can inspect a one-column runout, supports three below and air two above.
+    read = _terrain_reader(
+        ex.client, cache, dim,
+        ((x, y, z) for x in range(ox - 5, ox + 6) for z in range(oz - 5, oz + 6)
+         for y in range(oy - 6, oy + 5)),
+        reason="有顶水路与第一安全转移格",
+    )
+    exact = None
+    if view_enabled:
+        exact = memoize(lambda cell: _read_block(cache, ex.client, cell, dim, section_attempted=True))
+    else:
+        read = memoize(read)
 
     queue = deque([(start, start)])
     seen = {start}
@@ -653,11 +843,12 @@ def _find_covered_water_exit(
         for target in neighbors:
             if target in seen or not _in_covered_bounds(target, origin) or (excluded and (cell, target) in excluded):
                 continue
-            if _covered_edge(read, cell, target, headroom=headroom) is None:
+            if _covered_edge(read, cell, target, headroom=headroom, exact=exact) is None:
                 continue
             first_step = target if cell == start else first
             if _covered_block_name(read(target)) in _COVERED_AIR:
-                if _is_dry_standable(cache, ex.client, target, dim):
+                if _is_dry_standable(cache, ex.client, target, dim,
+                                     read=read if view_enabled else None):
                     return first_step
                 continue
             if _covered_breathing(read, target):
@@ -676,11 +867,12 @@ def _clear_water_ascent(read: Callable[[Cell], Optional[dict]], feet: Cell) -> b
 
 def _recenter_under_overhang(
     read: Callable[[Cell], Optional[dict]], pos: Sequence[float], feet: Cell,
+    exact: Callable[[Cell], Optional[dict]] | None = None,
 ) -> Optional[tuple[float, float]]:
     x, y, z = feet
     outer = nav_control._sweep(pos, half_width=_OBSERVED_HALF_WIDTH) - {(x, z)}
     if (not outer or not _clear_water_ascent(read, feet)
-            or _solid_overhead(read, feet, pos=pos) is None or _covered_water_support(read, feet) != "floor"):
+            or _solid_overhead(read, feet, pos=pos) is None or _covered_water_support(read, feet, exact) != "floor"):
         return None
     # Going straight toward the center only shrinks the footprint. Check the
     # already overlapped body space, without requiring clearance above the head.
@@ -694,12 +886,10 @@ def _escape_covered_water(
     ex: "Executor", state: "State", st: dict, cache: Any, dim: str, steps_left: int, stone_attempted: bool,
     *, protected_steps: set[Cell],
 ) -> Generator[dict, None, tuple[dict, int, bool]]:
-    observations: dict[Cell, Optional[dict]] = {}
+    view_enabled = has_terrain_view(ex.client)
 
-    def fresh(cell: Cell) -> Optional[dict]:
-        if cell not in observations:
-            observations[cell] = _read_block(cache, ex.client, cell, dim, fresh=True)
-        return observations[cell]
+    def exact(cell: Cell) -> Optional[dict]:
+        return _read_block(cache, ex.client, cell, dim, fresh=True, section_attempted=True)
 
     def emerged() -> bool:
         if st.get("submerged"):
@@ -707,7 +897,12 @@ def _escape_covered_water(
         if not st.get("in_water"):
             return True
         pos = _valid_vec3(st.get("pos"))
-        return pos is not None and _covered_breathing(fresh, block_cell(pos))
+        if pos is None:
+            return False
+        x, y, z = feet = block_cell(pos)
+        read = _terrain_reader(ex.client, cache, dim, ((x, y + h, z) for h in range(3)),
+                               reason="有顶水路脱水净空复核", fresh=True)
+        return _covered_breathing(read, feet)
 
     pos = _valid_vec3(st.get("pos"))
     if pos is None or str(st.get("dimension") or "overworld") != dim:
@@ -715,9 +910,28 @@ def _escape_covered_water(
     if emerged():
         return st, steps_left, stone_attempted
     origin = block_cell(pos)
+
+    def recenter() -> Optional[tuple[float, float]]:
+        x, y, z = origin
+        cols = nav_control._sweep(pos, half_width=_OBSERVED_HALF_WIDTH)
+        if cols == {(x, z)}:
+            return None
+        read = _terrain_reader(
+            ex.client, cache, dim,
+            ((bx, h, bz) for bx, bz in cols | {(x, z)} for h in range(y - 3, y + 5)),
+            reason="悬挑顶板下回中复核", fresh=True,
+        )
+        return _recenter_under_overhang(read, pos, origin, exact if view_enabled else None)
+
+    def ascent(pos_now: Sequence[float]) -> bool:
+        x, y, z = feet = block_cell(pos_now)
+        read = _terrain_reader(ex.client, cache, dim, ((x, h, z) for h in range(y, y + 5)),
+                               reason="回中后垂直上浮净空", fresh=True)
+        return _clear_water_ascent(read, feet)
+
     excluded: set[tuple[Cell, Cell]] = set()
     if steps_left and st.get("submerged") and nav_control.available(ex) and (
-        shift := _recenter_under_overhang(fresh, pos, origin)
+        shift := recenter()
     ) is not None:
         dx, dz = shift
         steps_left -= 1
@@ -726,7 +940,6 @@ def _escape_covered_water(
             ex, forward=True, yaw=math.atan2(-dx, -dz), ms=min(350, max(200, int(600 * math.hypot(dx, dz)))),
         )
         st = _refresh_status(ex, state)
-        observations.clear()
         if not _water_escape_active(st, dim) or code == "unsupported_api":
             raise Replan(_NO_COVERED_EXIT)
         if emerged():
@@ -735,17 +948,17 @@ def _escape_covered_water(
         center = (origin[0], origin[2])
         if (ok and steps_left and st.get("submerged") and after is not None
                 and nav_control._sweep(after, half_width=_OBSERVED_HALF_WIDTH) == {center}
-                and _clear_water_ascent(fresh, feet := block_cell(after))):
+                and ascent(after)):
             steps_left -= 1
             card_hit("C-466", "回中后净空复核通过，纯跳上浮")
             _, code = yield from _control_step(ex, jump=True, ms=500)
             st = _refresh_status(ex, state)
-            observations.clear()
             if not _water_escape_active(st, dim) or code == "unsupported_api":
                 raise Replan(_NO_COVERED_EXIT)
             if emerged():
                 return st, steps_left, stone_attempted
             if (lifted := _valid_vec3(st.get("pos"))) is not None and lifted[1] - after[1] < 0.08:
+                feet = block_cell(after)
                 excluded.add((feet, (feet[0], feet[1] + 1, feet[2])))
 
     while steps_left > 0 and str(st.get("dimension") or "overworld") == dim:
@@ -762,9 +975,20 @@ def _escape_covered_water(
         # Stay within the verified columns. A vertical pulse cannot clear a side overlap.
         axes = (0, 2) if vertical else ((2,) if start[0] != target[0] else (0,))
         margin = _OBSERVED_HALF_WIDTH if vertical else 0.3
-        headroom = math.floor(pos[1] + 1.8) - start[1]
-        if (any(not start[i] + margin <= pos[i] <= start[i] + (1 - margin) for i in axes)
-                or (support := _covered_edge(fresh, start, target, headroom=headroom)) is None):
+        if any(not start[i] + margin <= pos[i] <= start[i] + (1 - margin) for i in axes):
+            excluded.add((start, target))
+            continue
+        x, y, z = start
+        tx, ty, tz = target
+        headroom = math.floor(pos[1] + 1.8) - y
+        read = _terrain_reader(
+            ex.client, cache, dim,
+            ((bx, h, bz) for bx, bz in ((x, z), (tx, tz), (2 * tx - x, 2 * tz - z))
+             for h in range(min(y, ty) - 3, max(y, ty) + max(1, headroom) + 1)),
+            reason="有顶水路第一步临行动复核", fresh=True,
+        )
+        support = _covered_edge(read, start, target, headroom=headroom, exact=exact if view_enabled else None)
+        if support is None:
             excluded.add((start, target))
             continue
         if support == "deep_water":
@@ -779,7 +1003,6 @@ def _escape_covered_water(
                 ex, forward=True, yaw=math.atan2(-dx, -dz), ms=min(350, max(100, int(250 * length))),
             )
         st = _refresh_status(ex, state)
-        observations.clear()
         if str(st.get("dimension") or "overworld") != dim:
             raise Replan(_NO_COVERED_EXIT)
         after = _valid_vec3(st.get("pos"))
@@ -806,7 +1029,13 @@ def _escape_covered_water(
     feet = block_cell(pos)
     if not _in_covered_bounds(feet, origin):
         raise Replan(_NO_COVERED_EXIT)
-    target = _solid_overhead(fresh, feet)
+    rx, ry, rz = feet
+    reason = "破顶前复核顶板、水柱和上方净空"
+    columns = tuple((rx, h, rz) for h in range(ry, ry + 7))
+    names = section_names(ex.client, columns, reason=reason, dimension=dim, force=True)
+    roof_read = _terrain_reader(ex.client, cache, dim, (), names=names, reason=reason,
+                                fresh=True)
+    target = _solid_overhead(roof_read, feet)
     if target is None:
         raise Replan(_NO_COVERED_EXIT)
     if target in protected_steps:
@@ -815,27 +1044,44 @@ def _escape_covered_water(
     tx, ty, tz = target
     upper = ((tx, ty + 1, tz), (tx, ty + 2, tz))
 
-    def checked_stone() -> bool:
+    def checked_stone(read: Callable[[Cell], Optional[dict]] | None = None) -> bool:
         pos_now = _valid_vec3(st.get("pos"))
         if pos_now is None:
             return False
         fx, fy, fz = block_cell(pos_now)
         if ((fx, fz) != (tx, tz) or not fy < ty <= fy + 4 or not _in_covered_bounds((fx, fy, fz), origin)
-                or not (tx + 0.3 <= pos_now[0] <= tx + 0.7 and tz + 0.3 <= pos_now[2] <= tz + 0.7)
-                or _covered_block_name(fresh((fx, fy, fz))) not in _WATER_BLOCKS):
+                or not (tx + 0.3 <= pos_now[0] <= tx + 0.7 and tz + 0.3 <= pos_now[2] <= tz + 0.7)):
             return False
-        blocks = {(tx, y, tz): fresh((tx, y, tz)) or {} for y in range(fy + 1, ty + 3)}
-        return (
-            _covered_block_name(blocks[target]) == "stone"
-            and blocks[target].get("diggable") is not False
-            and all(_covered_block_name(blocks[cell]) in _COVERED_AIR for cell in upper)
-            and all(_covered_block_name(blocks[(tx, y, tz)]) in _COVERED_CLEAR for y in range(fy + 1, ty))
-            and can_reach_block(
-                ex, st, target, passable=_COVERED_CLEAR, reject_waterlogged=True, face_fallback=False, cache=blocks,
-            )
+        initial = read is not None
+        if read is None:
+            read = _terrain_reader(ex.client, cache, dim, ((tx, y, tz) for y in range(fy, ty + 3)),
+                                   reason="换镐后复核破顶净空", fresh=True)
+        if _covered_block_name(read((fx, fy, fz))) not in _WATER_BLOCKS:
+            return False
+        roof = read(target) if initial or not view_enabled else None
+        if initial and _covered_block_name(roof) not in ("stone", OCCLUDED):
+            return False
+        if view_enabled and (not initial or target in names):
+            roof = _read_dig_block(cache, ex.client, target, dim)
+        if _covered_block_name(roof) != "stone" or roof.get("diggable") is False:
+            return False
+        blocks = {target: roof}
+        for cell in upper:
+            blk = read(cell)
+            if _covered_block_name(blk) not in _COVERED_AIR:
+                return False
+            blocks[cell] = blk
+        for y in range(fy + 1, ty):
+            cell = (tx, y, tz)
+            blk = read(cell)
+            if _covered_block_name(blk) not in _COVERED_CLEAR:
+                return False
+            blocks[cell] = blk
+        return can_reach_block(
+            ex, st, target, passable=_COVERED_CLEAR, reject_waterlogged=True, face_fallback=False, cache=blocks,
         )
 
-    if not checked_stone():
+    if not checked_stone(roof_read):
         raise Replan(_NO_COVERED_EXIT)
     held = bare((st.get("held") or {}).get("name"))
     if held not in PICKAXE_ORDER:
@@ -846,7 +1092,6 @@ def _escape_covered_water(
         steps_left -= 1
         equipped = yield from _exec_step("equip", lambda: ex.equip(pick, "hand"), item=pick, slot="hand")
         st = _refresh_status(ex, state)
-        observations.clear()
         if str(st.get("dimension") or "overworld") != dim:
             raise Replan(_NO_COVERED_EXIT)
         if emerged():
@@ -862,7 +1107,6 @@ def _escape_covered_water(
         on_ok=lambda: cache.invalidate(target, dimension=dim), pos=dig_pos,
     )
     st = _refresh_status(ex, state)
-    observations.clear()
     if not dug or str(st.get("dimension") or "overworld") != dim:
         raise Replan(_NO_COVERED_EXIT)
     while True:
@@ -876,14 +1120,15 @@ def _escape_covered_water(
             tx + 0.3 <= pos[0] <= tx + 0.7 and tz + 0.3 <= pos[2] <= tz + 0.7
         ):
             break
-        if not all(_covered_block_name(fresh((tx, y, tz))) in _COVERED_CLEAR for y in range(fy, ty + 1)):
+        read = _terrain_reader(ex.client, cache, dim, ((tx, y, tz) for y in range(fy, ty + 3)),
+                               reason="破顶后上浮空道复核", fresh=True)
+        if not all(_covered_block_name(read((tx, y, tz))) in _COVERED_CLEAR for y in range(fy, ty + 1)):
             break
-        if not all(_covered_block_name(fresh(cell)) in _COVERED_AIR for cell in upper):
+        if not all(_covered_block_name(read(cell)) in _COVERED_AIR for cell in upper):
             break
         steps_left -= 1
         ok, _ = yield from _control_step(ex, jump=True, ms=400)
         st = _refresh_status(ex, state)
-        observations.clear()
         after = _valid_vec3(st.get("pos"))
         if not ok or after is None or after[1] - pos[1] < 0.08 or (
             str(st.get("dimension") or "overworld") != dim or (math.floor(after[0]), math.floor(after[2])) != (tx, tz)
@@ -1039,7 +1284,7 @@ def escape_water_to_shore(ex: "Executor", state: "State", *, max_steps: int = 10
         if not st.get("submerged") or pos is None:
             return False
         feet = block_cell(pos)
-        roof = _solid_overhead(lambda cell: _read_block(cache, ex.client, cell, dim), feet, pos=pos)
+        roof = _observed_roof(ex.client, cache, dim, feet, pos)
         if roof is not None and (roof[0], roof[2]) != (feet[0], feet[2]):
             card_hit("C-466", "水平碰撞箱重叠的悬挑格命中实心顶板")
         return roof is not None
@@ -1274,7 +1519,8 @@ def _observe_contact_fire(ex: "Executor", state: "State", st: dict, scope: tuple
     cells = list(fire_contact_cells(pos))
     if not cells or st.get("ready") is False or st.get("alive") is False:
         return None, frozenset()
-    blocks = client_get_blocks_batch(ex.client, cells, use_cache=False)
+    blocks = terrain_blocks(ex.client, cells, reason="接触火焰及脱离后的火格复核",
+                            dimension=str(st.get("dimension") or "overworld"), force=True, opaque=False)
     names = {cell: bare(blocks.get(cell, {}).get("name")) for cell in cells}
     contact = state.note_fire_contact(scope, pos, names, observed_at)
     return contact, frozenset(cell for cell, name in names.items() if name in CONTACT_FIRE_BLOCKS)
@@ -1505,6 +1751,7 @@ def _path_enters_water(
     dim: str,
     *,
     probes: tuple[int, ...] = (2, 4, 6),
+    read: Callable[[Cell], Optional[dict]] | None = None,
 ) -> bool:
     """检测干地逃离方向前 probes 格是否会直接踏入河道/深水（防止干地遇怪反跳进溺尸河里）。"""
     norm = math.hypot(cx, cz)
@@ -1512,20 +1759,23 @@ def _path_enters_water(
         return False
     ux, uz = cx / norm, cz / norm
     _, fy, _ = block_cell([px, py, pz])
+    if read is None:
+        read = _terrain_reader(ex.client, cache, dim, _water_probe_cells(px, py, pz, [(cx, cz)], probes),
+                               reason="逃离方向前方水体", need_props=_wet_or_snow_props, opaque=False)
     checked: set[tuple[int, int]] = set()
     for dist in probes:
         bx, bz = math.floor(px + ux * dist), math.floor(pz + uz * dist)
         if (bx, bz) in checked:
             continue
         checked.add((bx, bz))
-        blk_body = _read_block(cache, ex.client, (bx, fy, bz), dim)
+        blk_body = read((bx, fy, bz))
         if _is_water_cell(blk_body):
             return True
-        blk_floor = _read_block(cache, ex.client, (bx, fy - 1, bz), dim)
+        blk_floor = read((bx, fy - 1, bz))
         if _is_water_cell(blk_floor) and (blk_body is None or is_clear_space(blk_body)):
             return True
         if blk_floor is not None and is_clear_space(blk_floor) and (blk_body is None or is_clear_space(blk_body)):
-            blk_drop = _read_block(cache, ex.client, (bx, fy - 2, bz), dim)
+            blk_drop = read((bx, fy - 2, bz))
             if _is_water_cell(blk_drop):
                 return True
     return False
@@ -1587,11 +1837,23 @@ def _find_safe_dry_shore_away(
             else:
                 yield ring, sx, sz, min_clearance - 0.85 * math.hypot(cx - px, cz - pz)
 
-    cols = islice(safe_columns(), max(0, max_cols))
-    for _, ring_cols in groupby(cols, key=lambda col: col[0]):
-        columns = [(x, z) for _, x, z, _ in sorted(ring_cols, key=lambda col: -col[3])]
-        if (shore := _find_shore_in_ring(ex, cache, dim, fy, columns, tried_shores)) is not None:
-            return shore
+    all_cols = safe_columns()
+    cols: Iterable[tuple[int, int, int, float]] = islice(all_cols, max(0, max_cols))
+    extra: Sequence[tuple[int, int, int, float]] = ()
+    names: Mapping[Cell, str] = {}
+    if has_terrain_view(ex.client):
+        cols, extra = list(cols), list(all_cols)
+        names = section_names(
+            ex.client, ((x, fy + dy, z) for _, x, z, _ in chain(cols, extra) for dy in range(-2, 4)),
+            dimension=dim, reason="避开敌怪的干岸候选环",
+        )
+    for search_cols, section_only in ((cols, False), (extra if names else (), True)):
+        for _, ring_cols in groupby(search_cols, key=lambda col: col[0]):
+            columns = [(x, z) for _, x, z, _ in sorted(ring_cols, key=lambda col: -col[3])]
+            if (shore := _find_shore_in_ring(
+                ex, cache, dim, fy, columns, tried_shores, names, section_only=section_only,
+            )) is not None:
+                return shore
     return None
 
 
@@ -1648,26 +1910,29 @@ def _resolve_flee_vector(
         is_close_fast = bool(close_fast) and (nearest_pos is not None)
     water_probes: tuple[int, ...] = (1, 2, 3) if is_close_fast else (2, 4, 6)
 
-    def _eval_dir(c: tuple[float, float]) -> float:
-        sc = _score_escape_dir(px, pz, c[0], c[1], threats, attacker_id, in_water=in_water)
-        if avoid_water and _path_enters_water(ex, px, py, pz, c[0], c[1], cache, dim, probes=water_probes):
-            sc -= _WATER_DIRECTION_PENALTY
-        return sc
+    def water_reader(dirs: Sequence[tuple[float, float]], *, batch: bool = False) -> Callable[[Cell], Optional[dict]]:
+        return _terrain_reader(ex.client, cache, dim, _water_probe_cells(px, py, pz, dirs, probes=water_probes),
+                               reason="比较退路方向的水体探针", need_props=_wet_or_snow_props,
+                               opaque=False, prefetch_legacy=batch)
 
     if len(threats) == 1:
         hx, hz, _, d, _ = threats[0]
         if d >= 1e-6:
             ux0, uz0 = (px - hx) / d, (pz - hz) / d
-            if not avoid_water or not _path_enters_water(ex, px, py, pz, ux0, uz0, cache, dim, probes=water_probes):
+            if not avoid_water:
+                return ux0, uz0, nearest_pos
+            alternatives = sorted(_FLEE_DIRECTIONS, key=lambda c: -(ux0 * c[0] + uz0 * c[1]))
+            read = water_reader([(ux0, uz0), *alternatives]) if has_terrain_view(ex.client) else None
+            if not _path_enters_water(ex, px, py, pz, ux0, uz0, cache, dim, probes=water_probes, read=read):
                 return ux0, uz0, nearest_pos
             wet_score = _score_escape_dir(px, pz, ux0, uz0, threats, attacker_id, in_water=in_water) - _WATER_DIRECTION_PENALTY
             # Against one threat, the geometric score decreases with deviation from directly away.
-            for cx, cz in sorted(_FLEE_DIRECTIONS, key=lambda c: -(ux0 * c[0] + uz0 * c[1])):
+            for cx, cz in alternatives:
                 if (cx - ux0) ** 2 + (cz - uz0) ** 2 < 1e-12:
                     continue
                 if _score_escape_dir(px, pz, cx, cz, threats, attacker_id, in_water=in_water) <= wet_score:
                     break
-                if not _path_enters_water(ex, px, py, pz, cx, cz, cache, dim, probes=water_probes):
+                if not _path_enters_water(ex, px, py, pz, cx, cz, cache, dim, probes=water_probes, read=read):
                     return cx, cz, nearest_pos
             return ux0, uz0, nearest_pos
     elif len(threats) >= 2:
@@ -1691,30 +1956,36 @@ def _resolve_flee_vector(
                 key=lambda c: _score_escape_dir(px, pz, c[0], c[1], threats, attacker_id, in_water=in_water),
             )
             return best_dir[0], best_dir[1], nearest_pos
+        view_enabled = has_terrain_view(ex.client)
         if is_close_fast:
             best_geo = max(
                 candidates,
                 key=lambda c: _score_escape_dir(px, pz, c[0], c[1], threats, attacker_id, in_water=in_water),
             )
-            _prefetch_cells(
-                ex, cache, _water_probe_cells(px, py, pz, [best_geo], probes=water_probes), dim,
-            )
-            if not _path_enters_water(ex, px, py, pz, best_geo[0], best_geo[1], cache, dim, probes=water_probes):
+            read = water_reader(candidates if view_enabled else [best_geo], batch=True)
+            if not _path_enters_water(ex, px, py, pz, best_geo[0], best_geo[1], cache, dim,
+                                      probes=water_probes, read=read):
                 return best_geo[0], best_geo[1], nearest_pos
-        _prefetch_cells(
-            ex, cache, _water_probe_cells(px, py, pz, candidates, probes=water_probes), dim,
-        )
-        best_dir = max(candidates, key=_eval_dir)
+        if not is_close_fast or not view_enabled:
+            read = water_reader(candidates, batch=True)
+
+        def score_dir(c: tuple[float, float]) -> float:
+            score = _score_escape_dir(px, pz, *c, threats, attacker_id, in_water=in_water)
+            if _path_enters_water(ex, px, py, pz, *c, cache, dim, probes=water_probes, read=read):
+                score -= _WATER_DIRECTION_PENALTY
+            return score
+
+        best_dir = max(candidates, key=score_dir)
         return best_dir[0], best_dir[1], nearest_pos
 
     fx, fy, fz = block_cell([px, py, pz])
-    _prefetch_cells(
-        ex, cache,
-        [(fx + dx, fy + ky, fz + dz) for dx, dz in _CARDINALS for ky in (-1, 0, 1)],
-        dim,
+    read = _terrain_reader(
+        ex.client, cache, dim,
+        ((fx + dx, fy + ky, fz + dz) for dx, dz in _CARDINALS for ky in (-1, 0, 1)),
+        reason="无敌怪方向时的邻近干格", need_props=_wet_or_snow_props, prefetch_legacy=True,
     )
     for dx, dz in _CARDINALS:
-        if _is_dry_standable(cache, ex.client, (fx + dx, fy, fz + dz), dim):
+        if _is_dry_standable(cache, ex.client, (fx + dx, fy, fz + dz), dim, read=read):
             return float(dx), float(dz), None
     return 1.0, 0.0, None
 
@@ -1726,22 +1997,18 @@ def _is_ranged_los_blocked(
     hp = _valid_vec3(h_pos)
     if hp is None:
         return False
-    p_cell = block_cell([px, py, pz])
-    h_cell = block_cell(hp)
-    skip = {
-        p_cell,
-        (p_cell[0], p_cell[1] + 1, p_cell[2]),
-        h_cell,
-        (h_cell[0], h_cell[1] + 1, h_cell[2]),
-    }
-    p_eye = (px, py + 1.62, pz)
-    h_eye = (hp[0], hp[1] + 1.62, hp[2])
-    for cell in voxel_line_cells(p_eye, h_eye):
-        if cell in skip:
-            continue
-        if _is_solid_wall_block(_read_block(cache, ex.client, cell, dim)):
-            return True
-    return False
+    cells = _ranged_los_cells((px, py, pz), hp)
+    read = _terrain_reader(ex.client, cache, dim, cells, reason="远程敌怪射线遮挡",
+                           need_props=_snow_props, opaque=True)
+    return any(_is_solid_wall_block(read(cell)) for cell in cells)
+
+
+def _ranged_los_cells(pos: Sequence[float], threat: Sequence[float]) -> list[Cell]:
+    p_cell, h_cell = block_cell(pos), block_cell(threat)
+    skip = {p_cell, (p_cell[0], p_cell[1] + 1, p_cell[2]), h_cell, (h_cell[0], h_cell[1] + 1, h_cell[2])}
+    eye = (pos[0], pos[1] + 1.62, pos[2])
+    target = (threat[0], threat[1] + 1.62, threat[2])
+    return [cell for cell in voxel_line_cells(eye, target) if cell not in skip]
 
 
 def _sprint_yaw_probe_cells(
@@ -1770,6 +2037,11 @@ def _sprint_yaw_probe_cells(
     return cells
 
 
+def _sprint_near_cells(fx: int, fy: int, fz: int) -> list[Cell]:
+    return [(fx, fy, fz), *((fx, fy - depth, fz) for depth in range(2, 7)),
+            *((fx + dx, fy - depth, fz + dz) for depth in range(1, 5) for dx, dz in _CARDINALS)]
+
+
 def _is_sprint_yaw_safe(
     ex: "Executor",
     px: float,
@@ -1781,26 +2053,31 @@ def _is_sprint_yaw_safe(
     *,
     lookahead: int = 5,
     avoid_water: bool = False,
+    read: Callable[[Cell], Optional[dict]] | None = None,
 ) -> bool:
     """检查沿 yaw 疾跑前冲 1..lookahead 格是否存在 >3 格深坑/悬崖、岩浆或（干地逃敌时）水面。"""
     fx, fy, fz = block_cell([px, py, pz])
-    under = _read_block(cache, ex.client, (fx, fy - 1, fz), dim)
+    shared = has_terrain_view(ex.client)
+    if read is None:
+        read = _terrain_reader(
+            ex.client, cache, dim,
+            _sprint_yaw_probe_cells(px, py, pz, (yaw,), lookahead=lookahead, include_under=True)
+            + (_sprint_near_cells(fx, fy, fz) if shared else []),
+            reason="冲刺方向岩浆、积水与深坑", need_props=_wet_or_snow_props, opaque=False,
+        )
+    under = read((fx, fy - 1, fz))
     if under is None or not bare(under.get("name")):
         return True
     if not is_safe_solid_floor(under):
         # 脚下悬空/起跳滞空（如刚跳到峡谷崖壁边 Y+1/+2）时，向下扩探至 dy=-6 与邻列实心/水体，
         # 防止把真实深崖滞空误判为空壳单测世界而放行冲崖入水。
-        probe_cells = (
-            (fx, fy, fz),
-            (fx, fy - 2, fz), (fx, fy - 3, fz), (fx, fy - 4, fz), (fx, fy - 5, fz), (fx, fy - 6, fz),
-            (fx + 1, fy - 1, fz), (fx - 1, fy - 1, fz), (fx, fy - 1, fz + 1), (fx, fy - 1, fz - 1),
-            (fx + 1, fy - 2, fz), (fx - 1, fy - 2, fz), (fx, fy - 2, fz + 1), (fx, fy - 2, fz - 1),
-            (fx + 1, fy - 3, fz), (fx - 1, fy - 3, fz), (fx, fy - 3, fz + 1), (fx, fy - 3, fz - 1),
-            (fx + 1, fy - 4, fz), (fx - 1, fy - 4, fz), (fx, fy - 4, fz + 1), (fx, fy - 4, fz - 1),
-        )
-        _prefetch_cells(ex, cache, probe_cells, dim)
+        probe_cells = _sprint_near_cells(fx, fy, fz)
+        near = read
+        if not shared:
+            near = _terrain_reader(ex.client, cache, dim, probe_cells, reason="滞空时邻格与下方地形",
+                                   prefetch_legacy=True)
         has_terrain = any(
-            (nb := _read_block(cache, ex.client, cell, dim)) is not None
+            (nb := near(cell)) is not None
             and (is_safe_solid_floor(nb) or _is_water_cell(nb))
             for cell in probe_cells
         )
@@ -1815,7 +2092,7 @@ def _is_sprint_yaw_safe(
         checked.add((cx, cz))
         has_floor = False
         for dy in (1, 0, -1, -2, -3):
-            blk = _read_block(cache, ex.client, (cx, fy + dy, cz), dim)
+            blk = read((cx, fy + dy, cz))
             if blk is None:
                 has_floor = True
                 break
@@ -1867,37 +2144,38 @@ def _pick_cliff_safe_yaw(
         if not any(_yaw_diff(cand, ty) < 0.65 for ty in tried_yaws)
     ]
     away = [(idx, cand) for idx, cand in candidates if not _toward_hostile(cand)]
-    primary_cands = [cand for idx, cand in away if idx < 5]
-    secondary_cands = [cand for idx, cand in away if idx >= 5]
-    _prefetch_cells(
-        ex, cache,
-        _sprint_yaw_probe_cells(px, py, pz, primary_cands, lookahead=lookahead, include_under=True),
-        dim,
-    )
-    secondary_prefetched = False
-
-    def _ensure_secondary(idx: int) -> None:
-        nonlocal secondary_prefetched
-        if idx >= 5 and not secondary_prefetched and secondary_cands:
-            _prefetch_cells(
-                ex, cache,
-                _sprint_yaw_probe_cells(px, py, pz, secondary_cands, lookahead=lookahead),
-                dim,
-            )
-            secondary_prefetched = True
+    toward = [cand for _, cand in candidates if _toward_hostile(cand)]
+    if has_terrain_view(ex.client):
+        read = _terrain_reader(
+            ex.client, cache, dim,
+            _sprint_yaw_probe_cells(px, py, pz, [cand for _, cand in candidates],
+                                    lookahead=lookahead, include_under=True)
+            + _sprint_near_cells(*block_cell((px, py, pz))),
+            reason="候选逃跑角度的悬崖与积水", need_props=_wet_or_snow_props, opaque=False,
+        )
+    else:
+        read = None
+        _prefetch_legacy(ex.client, cache, _sprint_yaw_probe_cells(
+            px, py, pz, [cand for idx, cand in away if idx < 5], lookahead=lookahead, include_under=True,
+        ), dim)
+    secondary = [cand for idx, cand in away if idx >= 5] if read is None else []
 
     for aw in ((True, False) if avoid_water else (False,)):
         for idx, cand in away:
-            _ensure_secondary(idx)
-            if _is_sprint_yaw_safe(ex, px, py, pz, cand, cache, dim, lookahead=lookahead, avoid_water=aw):
+            if idx >= 5 and secondary:
+                _prefetch_legacy(ex.client, cache, _sprint_yaw_probe_cells(
+                    px, py, pz, secondary, lookahead=lookahead,
+                ), dim)
+                secondary.clear()
+            if _is_sprint_yaw_safe(ex, px, py, pz, cand, cache, dim, lookahead=lookahead, avoid_water=aw, read=read):
                 return cand
     if h_unit is not None:
         # 仅当所有非直冲方向均不可用时，才考虑未试过的朝敌方向。
-        toward = [cand for _, cand in candidates if _toward_hostile(cand)]
-        _prefetch_cells(ex, cache, _sprint_yaw_probe_cells(px, py, pz, toward, lookahead=lookahead), dim)
+        if read is None:
+            _prefetch_legacy(ex.client, cache, _sprint_yaw_probe_cells(px, py, pz, toward, lookahead=lookahead), dim)
         for aw in ((True, False) if avoid_water else (False,)):
             for cand in toward:
-                if _is_sprint_yaw_safe(ex, px, py, pz, cand, cache, dim, lookahead=lookahead, avoid_water=aw):
+                if _is_sprint_yaw_safe(ex, px, py, pz, cand, cache, dim, lookahead=lookahead, avoid_water=aw, read=read):
                     return cand
     return None
 
@@ -1913,11 +2191,14 @@ def _is_yaw_wall_blocked(
     if (sx, sz) == (0, 0):
         return False
     fx, fy, fz = block_cell([px, py, pz])
-    b_head = _read_block(cache, ex.client, (fx + sx, fy + 1, fz + sz), dim)
+    x, z = fx + sx, fz + sz
+    read = _terrain_reader(ex.client, cache, dim, ((x, fy + dy, z) for dy in (1, 0, 2)),
+                           reason="撤退方向相邻实心墙", need_props=_snow_props, opaque=True)
+    b_head = read((x, fy + 1, z))
     if not _is_solid_wall_block(b_head):
         return False
-    b_foot = _read_block(cache, ex.client, (fx + sx, fy, fz + sz), dim)
-    b_top = _read_block(cache, ex.client, (fx + sx, fy + 2, fz + sz), dim)
+    b_foot = read((x, fy, z))
+    b_top = read((x, fy + 2, z))
     return _is_solid_wall_block(b_foot) or _is_solid_wall_block(b_top)
 
 
@@ -2005,10 +2286,10 @@ def _pick_alternate_escape_yaw(
         sx, sz = int(round(nx)), int(round(nz))
         if (sx, sz) != (0, 0) and (sx, sz) not in probe_offsets:
             probe_offsets.append((sx, sz))
-    _prefetch_cells(
-        ex, cache,
-        [(fx + sx, fy + ky, fz + sz) for sx, sz in probe_offsets for ky in (-2, -1, 0, 1, 2)],
-        dim,
+    read = _terrain_reader(
+        ex.client, cache, dim,
+        ((fx + sx, fy + ky, fz + sz) for sx, sz in probe_offsets for ky in (-2, -1, 0, 1, 2)),
+        reason="换向候选干地与通水格", need_props=_wet_or_snow_props, opaque=not in_water, prefetch_legacy=True,
     )
     for ox, oz in candidate_dirs:
         norm = math.hypot(ox, oz)
@@ -2023,11 +2304,11 @@ def _pick_alternate_escape_yaw(
         if (sx, sz) == (0, 0):
             continue
         for dy in (0, 1, -1):
-            if _is_dry_standable(cache, ex.client, (fx + sx, fy + dy, fz + sz), dim):
+            if _is_dry_standable(cache, ex.client, (fx + sx, fy + dy, fz + sz), dim, read=read):
                 return cand_yaw
         if in_water:
-            foot_w = _read_block(cache, ex.client, (fx + sx, fy, fz + sz), dim)
-            head_w = _read_block(cache, ex.client, (fx + sx, fy + 1, fz + sz), dim)
+            foot_w = read((fx + sx, fy, fz + sz))
+            head_w = read((fx + sx, fy + 1, fz + sz))
             if (
                 foot_w is not None
                 and head_w is not None
@@ -2057,9 +2338,10 @@ def _needs_step_jump(
     if (sx, sz) == (0, 0):
         return False
     fx, fy, fz = block_cell([px, py, pz])
-    foot = _read_block(cache, ex.client, (fx + sx, fy, fz + sz), dim)
-    head = _read_block(cache, ex.client, (fx + sx, fy + 1, fz + sz), dim)
-    above = _read_block(cache, ex.client, (fx + sx, fy + 2, fz + sz), dim)
+    x, z = fx + sx, fz + sz
+    read = _terrain_reader(ex.client, cache, dim, ((x, fy + dy, z) for dy in (0, 1, 2)),
+                           reason="单级跳步净空", need_props=_snow_props, opaque=True)
+    foot, head, above = (read((x, fy + dy, z)) for dy in (0, 1, 2))
     return bool(
         _is_solid_wall_block(foot)
         and head is not None and is_clear_space(head)
@@ -2068,9 +2350,10 @@ def _needs_step_jump(
 
 
 def _is_fast_breachable(blk: Optional[dict], has_pick: bool) -> bool:
-    if blk is None or blk.get("diggable") is False:
-        return False
-    name = bare(blk.get("name"))
+    return bool(blk and blk.get("diggable") is not False and _fast_breach_name(bare(blk.get("name")), has_pick))
+
+
+def _fast_breach_name(name: str, has_pick: bool) -> bool:
     if not name or name in AIR or name in _FLUID_OR_FIRE or name in ("bedrock", "obsidian", "crying_obsidian"):
         return False
     if _is_soft_overhang(name) or name.endswith("_leaves") or name.endswith("_planks") or name.endswith("_log"):
@@ -2097,15 +2380,16 @@ def _find_dry_pocket_breach_cell(
     if pos is None:
         return None
     fx, fy, fz = block_cell(pos)
-    _prefetch_cells(
-        ex, cache,
-        [(fx + dx, fy + ky, fz + dz) for dx, dz in _CARDINALS for ky in (-1, 0, 1, 2)],
-        dim,
-    )
+    client = ex.client
+    reason = "干坑出口与破拆候选地形"
+    cells = [(fx + dx, fy + ky, fz + dz) for dx, dz in _CARDINALS for ky in (-1, 0, 1, 2)]
+    names = section_names(client, cells, dimension=dim, reason=reason)
+    read = _terrain_reader(client, cache, dim, cells, names=names, reason=reason,
+                           need_props=_snow_props, prefetch_legacy=True)
     # 若四向任一方向存在 2 格高平步通道，则并非封闭 1×1 坑，无需破墙
     for dx, dz in _CARDINALS:
-        f_blk = _read_block(cache, ex.client, (fx + dx, fy, fz + dz), dim)
-        h_blk = _read_block(cache, ex.client, (fx + dx, fy + 1, fz + dz), dim)
+        f_blk = read((fx + dx, fy, fz + dz))
+        h_blk = read((fx + dx, fy + 1, fz + dz))
         if f_blk is None or h_blk is None:
             return None
         if is_clear_space(f_blk) and is_clear_space(h_blk):
@@ -2113,35 +2397,43 @@ def _find_dry_pocket_breach_cell(
 
     has_pick = bool(best_pickaxe(state))
     ax, az = away_dir if away_dir is not None else (0.0, 0.0)
+
+    def dig_evidence(cell: Cell, observed: Optional[dict]) -> Optional[dict]:
+        name = bare((observed or {}).get("name"))
+        if ((name != OCCLUDED and not _fast_breach_name(name, has_pick))
+                or eye_to_block_dist(st, cell) > DIG_EYE_REACH):
+            return None
+        if cell in names and "diggable" not in observed:
+            return _read_dig_block(cache, client, cell, dim)
+        return observed
+
     scored: list[tuple[float, Cell]] = []
     for dx, dz in _CARDINALS:
         foot_cell = (fx + dx, fy, fz + dz)
         head_cell = (fx + dx, fy + 1, fz + dz)
         ceil_cell = (fx + dx, fy + 2, fz + dz)
         under_cell = (fx + dx, fy - 1, fz + dz)
-        f_blk = _read_block(cache, ex.client, foot_cell, dim)
-        h_blk = _read_block(cache, ex.client, head_cell, dim)
-        c_blk = _read_block(cache, ex.client, ceil_cell, dim)
-        u_blk = _read_block(cache, ex.client, under_cell, dim)
+        f_blk = read(foot_cell)
+        h_blk = read(head_cell)
+        c_blk = read(ceil_cell)
+        u_blk = read(under_cell)
+        if names.get(under_cell) == OCCLUDED:
+            u_blk = _read_block(cache, client, under_cell, dim, section_attempted=True)
         if u_blk is not None and bare(u_blk.get("name")) in ("lava", "flowing_lava"):
             continue
         align = dx * ax + dz * az
+        if not is_clear_space(h_blk):
+            continue
         # 优先 A：挖掉脚部 1 格即成 2 格高平步门洞（如自封的圆石/泥土墙）
-        if (
-            _is_fast_breachable(f_blk, has_pick)
-            and h_blk is not None and is_clear_space(h_blk)
-            and eye_to_block_dist(st, foot_cell) <= DIG_EYE_REACH
-        ):
-            soft_bonus = 2.0 if _is_soft_overhang(bare(f_blk.get("name"))) else 0.0
+        if _is_fast_breachable(foot_dig := dig_evidence(foot_cell, f_blk), has_pick):
+            soft_bonus = 2.0 if _is_soft_overhang(bare(foot_dig.get("name"))) else 0.0
             scored.append((10.0 + soft_bonus + align, foot_cell))
         # 次选 B：脚部为 1 格台阶、中间空、头顶 y+2 顶石卡头 -> 挖掉 y+2 即可一步上台阶
         elif (
             _is_solid_wall_block(f_blk)
-            and h_blk is not None and is_clear_space(h_blk)
-            and _is_fast_breachable(c_blk, has_pick)
-            and eye_to_block_dist(st, ceil_cell) <= DIG_EYE_REACH
+            and _is_fast_breachable(ceil_dig := dig_evidence(ceil_cell, c_blk), has_pick)
         ):
-            soft_bonus = 2.0 if _is_soft_overhang(bare(c_blk.get("name"))) else 0.0
+            soft_bonus = 2.0 if _is_soft_overhang(bare(ceil_dig.get("name"))) else 0.0
             scored.append((5.0 + soft_bonus + align, ceil_cell))
     if not scored:
         return None
@@ -2153,13 +2445,20 @@ def _dig_breach_cell(
     ex: "Executor", state: "State", cache: Any, dim: str, breach_cell: Cell,
 ) -> Generator[dict, None, bool]:
     """破拆封闭坑壁方块前自动切出最优镐（非松软方块），避免空手/拿圆石慢挖 7s 触发 DIG_TOOL_WARNING。"""
-    blk = _read_block(cache, ex.client, breach_cell, dim)
+    blk = _read_dig_block(cache, ex.client, breach_cell, dim)
     bname = bare(blk.get("name")) if isinstance(blk, dict) else ""
+    view_enabled = has_terrain_view(ex.client)
+    if view_enabled and not _is_fast_breachable(blk, bool(best_pickaxe(state))):
+        return False
     if bname and not _is_soft_overhang(bname):
         pick = best_pickaxe(state)
         held_name = bare(((state.snapshot() or {}).get("held") or {}).get("name"))
         if pick and held_name != pick and hasattr(ex, "equip"):
             yield from _exec_step("equip", lambda p=pick: ex.equip(p), item=pick)
+            if view_enabled:
+                latest = _read_dig_block(cache, ex.client, breach_cell, dim)
+                if not _is_fast_breachable(latest, True) or bare(latest.get("name")) != bname:
+                    return False
     breach_pos = list(breach_cell)
     return (yield from _exec_step(
         "dig",
@@ -2177,6 +2476,15 @@ def _find_soft_bank_dig_cell(
     if pos is None:
         return None
     fx, fy, fz = block_cell(pos)
+    reason = "软岸开口周围积水与支撑"
+    view_enabled = has_terrain_view(ex.client)
+    names = section_names(
+        ex.client, ((fx + dx + ax, fy + dy, fz + dz + az) for dx, dz in _CARDINALS
+                    for ax, az in ((0, 0), *_CARDINALS) for dy in (-1, 0, 1, 2)),
+        reason=reason, dimension=dim, force=view_enabled,
+    )
+    read = _terrain_reader(ex.client, cache, dim, (), names=names, reason=reason,
+                           opaque=False, fresh=view_enabled)
     loose_notch = None
     enclosed: Optional[bool] = None
     for dx, dz in _CARDINALS:
@@ -2187,19 +2495,20 @@ def _find_soft_bank_dig_cell(
                 continue
             if cand in tried_digs or eye_to_block_dist(st, cand) > DIG_EYE_REACH:
                 continue
-            blk = _read_block(cache, ex.client, cand, dim)
-            if blk is None or blk.get("diggable") is False:
+            observed = names.get(cand)
+            if observed and observed != OCCLUDED and not _is_soft_overhang(observed):
                 continue
+            blk = _read_dig_block(cache, ex.client, cand, dim) if view_enabled else read(cand)
             name = _covered_block_name(blk)
-            if not _is_soft_overhang(name):
+            if not _is_soft_overhang(name) or blk.get("diggable") is False:
                 continue
             x, _, z = cand
-            if not _covered_floor(_read_block(cache, ex.client, (x, sy - 1, z), dim)):
+            if not _covered_floor(read((x, sy - 1, z))):
                 continue
-            if _covered_block_name(_read_block(cache, ex.client, (x, sy + 1, z), dim)) not in _COVERED_AIR:
+            if _covered_block_name(read((x, sy + 1, z))) not in _COVERED_AIR:
                 continue
             if any(
-                (side := _covered_block_name(_read_block(cache, ex.client, (x + ax, sy, z + az), dim)))
+                (side := _covered_block_name(read((x + ax, sy, z + az))))
                 in ("", "void_air", "lava", "flowing_lava") or nav_control.is_water_block(side)
                 for ax, az in _CARDINALS
             ):
@@ -2209,7 +2518,7 @@ def _find_soft_bank_dig_cell(
                 return cand
             if enclosed is None:
                 enclosed = all(
-                    _covered_floor(_read_block(cache, ex.client, (fx + ax, fy, fz + az), dim))
+                    _covered_floor(read((fx + ax, fy, fz + az)))
                     for ax, az in _CARDINALS
                 )
                 if not enclosed:
@@ -2229,12 +2538,18 @@ def _try_seal_underground_tunnel(
     px, py, pz = p
     fx, fy, fz = block_cell([px, py, pz])
 
-    underground = (
-        py < 58.0
-        or _is_solid_wall_block(_read_block(cache, ex.client, (fx, fy + 2, fz), dim))
-        or _is_solid_wall_block(_read_block(cache, ex.client, (fx, fy + 3, fz), dim))
-    )
-    if not underground:
+    hx, hz = hp[0] - px, hp[2] - pz
+    d = math.hypot(hx, hz)
+    dx, dz = ((1 if hx > 0 else -1), 0) if abs(hx) >= abs(hz) else (0, (1 if hz > 0 else -1))
+    foot_cell, head_cell = (fx + dx, fy, fz + dz), (fx + dx, fy + 1, fz + dz)
+    left = (fx + dx - dz, fz + dz + dx)
+    right = (fx + dx + dz, fz + dz - dx)
+    roof = ((fx, fy + 2, fz), (fx, fy + 3, fz)) if py >= 58.0 else ()
+    cross_section = (foot_cell, head_cell, (left[0], fy, left[1]), (left[0], fy + 1, left[1]),
+                     (right[0], fy, right[1]), (right[0], fy + 1, right[1]))
+    read = _terrain_reader(ex.client, cache, dim, chain(roof, cross_section if 1.5 <= d <= 10.0 else ()),
+                           reason="封道洞顶、横截面与两侧实墙", need_props=_snow_props)
+    if roof and not any(_is_solid_wall_block(read(cell)) for cell in roof):
         return False
 
     if getattr(state, "inventory_dirty", False):
@@ -2245,27 +2560,15 @@ def _try_seal_underground_tunnel(
     if total_placeable(state) < 2:
         return False
 
-    hx, hz = hp[0] - px, hp[2] - pz
-    d = math.hypot(hx, hz)
     if not (1.5 <= d <= 10.0):
         return False
 
-    dx, dz = ((1 if hx > 0 else -1), 0) if abs(hx) >= abs(hz) else (0, (1 if hz > 0 else -1))
-    foot_cell = (fx + dx, fy, fz + dz)
-    head_cell = (fx + dx, fy + 1, fz + dz)
-    foot_blk = _read_block(cache, ex.client, foot_cell, dim)
-    head_blk = _read_block(cache, ex.client, head_cell, dim)
+    foot_blk, head_blk = read(foot_cell), read(head_cell)
     if not (foot_blk and head_blk and is_clear_space(foot_blk) and is_clear_space(head_blk)):
         return False
 
-    left_solid = (
-        _is_solid_wall_block(_read_block(cache, ex.client, (fx + dx - dz, fy, fz + dz + dx), dim))
-        or _is_solid_wall_block(_read_block(cache, ex.client, (fx + dx - dz, fy + 1, fz + dz + dx), dim))
-    )
-    right_solid = (
-        _is_solid_wall_block(_read_block(cache, ex.client, (fx + dx + dz, fy, fz + dz - dx), dim))
-        or _is_solid_wall_block(_read_block(cache, ex.client, (fx + dx + dz, fy + 1, fz + dz - dx), dim))
-    )
+    left_solid = any(_is_solid_wall_block(read((left[0], y, left[1]))) for y in (fy, fy + 1))
+    right_solid = any(_is_solid_wall_block(read((right[0], y, right[1]))) for y in (fy, fy + 1))
     if not (left_solid and right_solid):
         return False
 
@@ -2273,6 +2576,11 @@ def _try_seal_underground_tunnel(
     for cell in (foot_cell, head_cell):
         if eye_to_block_dist(st, cell) > PLACE_EYE_REACH or total_placeable(state) < 1:
             break
+        if placed and has_terrain_view(ex.client):
+            latest = terrain_block(ex.client, cell, cache=cache, dimension=dim, force=True,
+                                   reason="封道第一块后复核上格", need_props=_snow_props)
+            if not is_clear_space(latest):
+                break
         block = pick_placeable(state)
         cell_pos = list(cell)
         ok = yield from _exec_step(
@@ -2304,51 +2612,45 @@ def _find_skeleton_cover_cell(
     if hp is None:
         return None
     fx, fy, fz = block_cell([px, py, pz])
-    hx, hy, hz = hp
-    skel_cell = block_cell([hx, hy, hz])
-    skel_eye = (hx, hy + 1.62, hz)
+    hx, _, hz = hp
+    cells = [(fx + dx, fy + dy, fz + dz) for dx, dz in _CARDINALS for dy in (0, 1, -1)]
+    stance_cells = [(fx + dx, fy + h, fz + dz) for dx, dz in _CARDINALS for h in (-2, -1, 0, 1, 2)]
+    view_enabled = has_terrain_view(ex.client)
+    rays = {}
+    names = None
+    if view_enabled:
+        rays = {c: _ranged_los_cells((c[0] + 0.5, float(c[1]), c[2] + 0.5), hp) for c in cells}
+        names = section_names(ex.client, chain(stance_cells, (v for ray in rays.values() for v in ray)),
+                              reason="骷髅掩体候选脚格与射线", dimension=dim)
 
-    _prefetch_cells(
-        ex, cache,
-        [(fx + dx, fy + ky, fz + dz) for dx, dz in _CARDINALS for ky in (-2, -1, 0, 1, 2)],
-        dim,
+    read = _terrain_reader(
+        ex.client, cache, dim,
+        stance_cells, names=names,
+        reason="骷髅掩体旁干燥候选脚格", need_props=_wet_or_snow_props, prefetch_legacy=True,
     )
 
-    standable: list[tuple[float, int, Cell, set[Cell]]] = []
-    los_cells: list[Cell] = []
-    for dx, dz in _CARDINALS:
-        for dy in (0, 1, -1):
-            cand = (fx + dx, fy + dy, fz + dz)
-            if not _is_dry_standable(cache, ex.client, cand, dim):
-                continue
-            dist_h = math.hypot((cand[0] + 0.5) - hx, (cand[2] + 0.5) - hz)
-            if dist_h < 1.5:
-                continue
-            cand_eye = (cand[0] + 0.5, cand[1] + 1.62, cand[2] + 0.5)
-            skip = {
-                (cand[0], cand[1], cand[2]),
-                (cand[0], cand[1] + 1, cand[2]),
-                skel_cell,
-                (skel_cell[0], skel_cell[1] + 1, skel_cell[2]),
-            }
-            standable.append((dist_h, dy, cand, skip))
-            for cell in voxel_line_cells(cand_eye, skel_eye):
-                if cell not in skip:
-                    los_cells.append(cell)
+    standable: list[tuple[float, int, Cell, list[Cell]]] = []
+    for cand in cells:
+        if not _is_dry_standable(cache, ex.client, cand, dim, read=read):
+            continue
+        center = (cand[0] + 0.5, float(cand[1]), cand[2] + 0.5)
+        dist_h = math.hypot(center[0] - hx, center[2] - hz)
+        if dist_h < 1.5:
+            continue
+        ray = rays[cand] if view_enabled else _ranged_los_cells(center, hp)
+        standable.append((dist_h, cand[1] - fy, cand, ray))
 
     if not standable:
         return None
-    _prefetch_cells(ex, cache, los_cells, dim)
+    read = _terrain_reader(
+        ex.client, cache, dim, (cell for _, _, _, ray in standable for cell in ray),
+        names=names, reason="候选掩体射线遮挡", need_props=_snow_props, prefetch_legacy=True,
+    )
 
     candidates: list[tuple[float, int, Cell]] = []
-    for dist_h, dy, cand, skip in standable:
-        cand_eye = (cand[0] + 0.5, cand[1] + 1.62, cand[2] + 0.5)
-        for cell in voxel_line_cells(cand_eye, skel_eye):
-            if cell in skip:
-                continue
-            if _is_solid_wall_block(_read_block(cache, ex.client, cell, dim)):
-                candidates.append((-dist_h, abs(dy), cand))
-                break
+    for dist_h, dy, cand, ray in standable:
+        if any(_is_solid_wall_block(read(cell)) for cell in ray):
+            candidates.append((-dist_h, abs(dy), cand))
     if not candidates:
         return None
     return min(candidates, key=lambda item: (item[0], item[1]))[2]
@@ -2384,18 +2686,26 @@ def _try_place_ranged_barricade(
             state.refresh_inventory(ex.client)
         except AttributeError:
             pass
-    if total_placeable(state) < 1 or _is_ranged_los_blocked(ex, *p, h_pos, cache, dim):
+    if total_placeable(state) < 1:
         return False
 
     # 选射线穿过的脚前邻格；已有矮墙时只需补上方的一块。
-    for target in voxel_line_cells(eye_pos(p), eye_pos(hp)):
+    targets = [cell for cell in voxel_line_cells(eye_pos(p), eye_pos(hp))
+               if max(abs(cell[0] - fx), abs(cell[2] - fz)) == 1 and cell[1] in (fy, fy + 1)]
+    los = _ranged_los_cells(p, hp)
+    reason = "远程掩体放置空间、支撑与射线"
+    names = section_names(ex.client, chain(los, ((x, h, z) for x, y, z in targets for h in range(fy - 1, y + 1))),
+                          dimension=dim, reason=reason)
+    wall = _terrain_reader(ex.client, cache, dim, (), names=names, reason=reason, need_props=_snow_props)
+    if any(_is_solid_wall_block(wall(cell)) for cell in los):
+        return False
+    read = _terrain_reader(ex.client, cache, dim, (), names=names, reason=reason, need_props=_snow_props, opaque=False)
+    for target in targets:
         x, y, z = target
-        if max(abs(x - fx), abs(z - fz)) != 1 or y not in (fy, fy + 1):
-            continue
-        if bare((_read_block(cache, ex.client, target, dim) or {}).get("name")) not in _COVERED_AIR:
+        if bare((read(target) or {}).get("name")) not in _COVERED_AIR:
             continue
         support = (x, y - 1, z)
-        floor = _read_block(cache, ex.client, support, dim)
+        floor = read(support)
         cells = (target,)
         if not is_safe_solid_floor(floor):
             if (
@@ -2405,12 +2715,17 @@ def _try_place_ranged_barricade(
                 continue
             cells = (support, target)
             support = (x, fy - 1, z)
-            if not is_safe_solid_floor(_read_block(cache, ex.client, support, dim)):
+            if not is_safe_solid_floor(read(support)):
                 continue
         if not can_reach_block(ex, st, support, reach=PLACE_EYE_REACH):
             continue
         hostile = st.get("nearest_hostile") or {}
-        for cell in cells:
+        for index, cell in enumerate(cells):
+            if index and has_terrain_view(ex.client):
+                upper = terrain_block(ex.client, cell, cache=cache, dimension=dim, force=True,
+                                      reason="掩体第一块后复核上格")
+                if bare(upper.get("name")) not in _COVERED_AIR:
+                    return False
             if total_placeable(state) < 1 or not can_reach_block(ex, st, cell, reach=PLACE_EYE_REACH):
                 return False
             item = pick_placeable(state)
@@ -2440,8 +2755,11 @@ def _try_climb_ranged_pit(
     """短梯最多升三格；先确认整条路线，且每一级都必须实际踩上去。"""
     fx, fy, fz = block_cell(st["pos"])
 
-    def block(cell: Cell) -> Optional[dict]:
-        return _read_block(cache, ex.client, cell, dim)
+    columns = ((fx, fz), *((fx + d * dx, fz + d * dz) for dx, dz in _CARDINALS for d in (1, 2)))
+    block = _terrain_reader(
+        ex.client, cache, dim, ((x, y, z) for x, z in columns for y in range(fy - 1, fy + 5)),
+        reason="远程敌怪石坑台阶与坑沿", need_props=_wet_or_snow_props, opaque=False,
+    )
 
     def clear(cell: Cell) -> bool:
         b = block(cell)
@@ -2449,7 +2767,7 @@ def _try_climb_ranged_pit(
 
     def stand(cell: Cell) -> Generator[dict, None, bool]:
         x, y, z = cell
-        if not _is_dry_standable(cache, ex.client, cell, dim):
+        if not _is_dry_standable(cache, ex.client, cell, dim, fresh=has_terrain_view(ex.client)):
             return False
         target = [x + 0.5, float(y), z + 0.5]
         if not (yield from _move_to_bounded(ex, target, rng=0, timeout=2.2, ranged_pit_step=True)):
@@ -2474,7 +2792,7 @@ def _try_climb_ranged_pit(
             rx, rz = fx + distance * dx, fz + distance * dz
             for rise in (2, 3):
                 rim = (rx, fy + rise, rz)
-                if not _is_dry_standable(cache, ex.client, rim, dim):
+                if not _is_dry_standable(cache, ex.client, rim, dim, read=block):
                     continue
                 if distance == 2 and rise == 2:
                     # 有一步台阶但被单格墙/顶卡住：只拆一格，随后踏上已知安全的坑沿。
@@ -2483,7 +2801,9 @@ def _try_climb_ranged_pit(
                     if is_safe_solid_floor(block((nx, fy, nz))) and clear((nx, fy + 3, nz)):
                         dig = head if clear(first) and not clear(head) else first if clear(head) and not clear(first) else None
                         if (
-                            dig is not None and _is_fast_breachable(block(dig), bool(best_pickaxe(state)))
+                            dig is not None
+                            and _is_fast_breachable(_read_dig_block(cache, ex.client, dig, dim),
+                                                    bool(best_pickaxe(state)))
                             and can_reach_block(ex, st, dig)
                         ):
                             return (
@@ -2527,9 +2847,14 @@ def _try_climb_ranged_pit(
                     for dest, cells in plan:
                         for cell in cells:
                             current = _refresh_status(ex, state)
-                            if current.get("alive") is False or not can_reach_block(
-                                ex, current, [cell[0], cell[1] - 1, cell[2]], reach=PLACE_EYE_REACH,
-                            ):
+                            support = (cell[0], cell[1] - 1, cell[2])
+                            if (current.get("alive") is False or str(current.get("dimension") or dim) != dim
+                                    or not can_reach_block(ex, current, support, reach=PLACE_EYE_REACH)):
+                                return False
+                            if has_terrain_view(ex.client) and not is_safe_solid_floor(terrain_block(
+                                ex.client, support, cache=cache, dimension=dim, force=True,
+                                reason="石坑垫步前复核本级支撑", need_props=_snow_props, opaque=False,
+                            )):
                                 return False
                             try:
                                 # 每次只铺一格；台阶移动仍走紧急逃生的 2.2s 上限。
@@ -2710,6 +3035,22 @@ def _pick_melee_exit(
 
     if recover:
         fx, fy, fz = block_cell(pos)
+        stance_cells = [(fx + dx, fy + h, fz + dz) for dx, dz in _CARDINALS for h in (-1, 0, 1, 2)]
+        hp = _valid_vec3(threat)
+        rays: dict[Cell, list[Cell]] = {}
+        names = None
+        reason = "近战脱困邻格落脚与掩体射线"
+        if hp is not None and has_terrain_view(ex.client):
+            for sx, sz in _CARDINALS:
+                for h in (0, 1):
+                    landing = (fx + sx, fy + h, fz + sz)
+                    center = (landing[0] + 0.5, float(landing[1]), landing[2] + 0.5)
+                    rays[landing] = _ranged_los_cells(center, hp)
+            names = section_names(ex.client, chain(stance_cells, (v for ray in rays.values() for v in ray)),
+                                  dimension=dim, reason=reason)
+        read = _terrain_reader(ex.client, cache, dim, stance_cells, names=names, reason=reason,
+                               need_props=_wet_or_snow_props)
+        wall = _terrain_reader(ex.client, cache, dim, (), names=names, reason=reason, need_props=_snow_props)
         landings = []
         for sx, sz in _CARDINALS:
             for step_height in (0, 1):
@@ -2718,10 +3059,12 @@ def _pick_melee_exit(
                 dx, dz = center[0] - px, center[2] - pz
                 dist = math.hypot(dx, dz)
                 yaw = math.atan2(-dx, -dz)
-                if not allowed(yaw, dx, dz) or not _is_dry_standable(cache, ex.client, landing, dim):
+                if not allowed(yaw, dx, dz) or not _is_dry_standable(cache, ex.client, landing, dim, read=read):
                     continue
                 # Cover is a route preference, not evidence a melee mob stopped pursuing.
-                covered = _is_ranged_los_blocked(ex, *center, threat, cache, dim)
+                covered = any(_is_solid_wall_block(wall(cell)) for cell in rays[landing]) if rays else (
+                    _is_ranged_los_blocked(ex, *center, threat, cache, dim)
+                )
                 if covered or step_height:
                     landings.append((not covered, _yaw_diff(yaw, away_yaw), yaw, dx / dist, dz / dist, landing))
         for _, _, yaw, dx, dz, landing in sorted(landings):
@@ -2871,7 +3214,8 @@ def _flee_hostile(
             and not any(not lower_melee_out_of_reach(state, st, ent) for ent in
                         _collect_nearby_hostiles(ex, px, py, pz, hostile, radius=18))):
         fx, fy, fz = block_cell([px, py, pz])
-        under = _read_block(cache, ex.client, (fx, fy - 1, fz), dim)
+        under = terrain_block(ex.client, (fx, fy - 1, fz), cache=cache, dimension=dim,
+                              reason="坠落风险下当前支撑", need_props=_snow_props, opaque=False)
         if st.get("on_ground") is True and under is not None and is_safe_solid_floor(under):
             return True
         safe_ground = _find_dry_shore(ex, st, cache, dim, set())
@@ -2889,7 +3233,8 @@ def _flee_hostile(
                 spos = st_safe.get("pos")
                 if isinstance(spos, (list, tuple)) and len(spos) >= 3:
                     sfx, sfy, sfz = block_cell(spos)
-                    s_under = _read_block(cache, ex.client, (sfx, sfy - 1, sfz), dim)
+                    s_under = terrain_block(ex.client, (sfx, sfy - 1, sfz), cache=cache, dimension=dim,
+                                            reason="退到干地后的落脚支撑", need_props=_snow_props, opaque=False)
                     if s_under is not None and is_safe_solid_floor(s_under):
                         return True
         return False
@@ -3411,7 +3756,7 @@ def _flee_hostile(
                     )
                     st_cur = _refresh_status(ex, state)
                     continue
-                if _solid_overhead(lambda c: _read_block(cache, ex.client, c, dim), block_cell(current_pos)):
+                if _observed_roof(ex.client, cache, dim, block_cell(current_pos)):
                     st_cur, steps_left, stone_attempted = yield from _escape_covered_water(
                         ex, state, st_cur, cache, dim, steps_left + 1, stone_attempted, protected_steps=protected_steps,
                     )
@@ -3721,12 +4066,19 @@ def _flee_hostile(
     if not (st_cur.get("in_water") or st_cur.get("submerged")):
         # 干地逃离若远端落点伸入河道，收缩落点到入水前的干地岸段，防止 move_to 把角色带下水
         stride_probes = (6, 8, 10, 12, int(flee_stride))
-        _prefetch_cells(ex, cache, _water_probe_cells(px, py, pz, [(ux, uz)], probes=stride_probes), dim)
-        if _path_enters_water(ex, px, py, pz, ux, uz, cache, dim, probes=stride_probes):
-            _prefetch_cells(ex, cache, _water_probe_cells(px, py, pz, [(ux, uz)], probes=(2, 4, 6, 8, 10)), dim)
+        short_probes = (2, 4, 6, 8, 10)
+        view_enabled = has_terrain_view(ex.client)
+        read = _terrain_reader(
+            ex.client, cache, dim,
+            _water_probe_cells(px, py, pz, [(ux, uz)], stride_probes + short_probes if view_enabled else stride_probes),
+            reason="远撤终点与缩步水体探针", need_props=_wet_or_snow_props, opaque=False, prefetch_legacy=True,
+        )
+        if _path_enters_water(ex, px, py, pz, ux, uz, cache, dim, probes=stride_probes, read=read):
+            if not view_enabled:
+                _prefetch_legacy(ex.client, cache, _water_probe_cells(px, py, pz, [(ux, uz)], short_probes), dim)
             for cand_stride in (10.0, 8.0, 6.0, 4.0):
                 if cand_stride < flee_stride and not _path_enters_water(
-                    ex, px, py, pz, ux, uz, cache, dim, probes=tuple(range(2, int(cand_stride) + 1, 2)),
+                    ex, px, py, pz, ux, uz, cache, dim, probes=tuple(range(2, int(cand_stride) + 1, 2)), read=read,
                 ):
                     flee_stride = cand_stride
                     break
@@ -3954,6 +4306,7 @@ def _flee_hostile(
 
 
 _WALL_FLOORS = SOLID_SUPPORT | {"bedrock", "obsidian", "netherrack", "blackstone", "basalt"}
+_WALL_CUTTABLE = SOLID_SUPPORT | {"gravel", "sand", "red_sand"}
 _FALLING_ROOF = {"sand", "red_sand", "gravel", "suspicious_sand", "suspicious_gravel",
                  "anvil", "chipped_anvil", "damaged_anvil", "pointed_dripstone"}
 _WALL_UNSAFE = _FLUID_OR_FIRE | {"void_air", "powder_snow"}
@@ -3981,7 +4334,8 @@ def _wall_body(pos: tuple[float, float, float]) -> tuple[Cell, ...]:
 
 
 def _wall_name(block: dict) -> str:
-    return "" if _is_water_cell(block) else bare(block.get("name"))
+    name = bare(block.get("name"))
+    return "" if name in ("unknown", OCCLUDED) or _is_water_cell(block) else name
 
 
 def _wall_supported(pos: tuple[float, float, float], blocks: dict[Cell, dict]) -> bool:
@@ -3997,10 +4351,13 @@ def _wall_supported(pos: tuple[float, float, float], blocks: dict[Cell, dict]) -
     )
 
 
-def _wall_observe(ex: "Executor", pos: tuple[float, float, float]) -> tuple[tuple[Cell, ...], dict[Cell, dict]]:
+def _wall_observe(
+    ex: "Executor", pos: tuple[float, float, float], names: Mapping[Cell, str] | None = None,
+) -> tuple[tuple[Cell, ...], dict[Cell, dict]]:
     body = _wall_body(pos)
     floors = [(x, round(pos[1]) - 1, z) for x, z in _wall_columns(pos, pos)]
-    return body, client_get_blocks_batch(ex.client, [*floors, *body], use_cache=False)
+    return body, terrain_blocks(ex.client, [*floors, *body], reason="窒息足下支撑与碰撞箱净空",
+                                names=names, force=True, need_props=_wet_or_snow_props, opaque=False)
 
 
 def _wall_clear(pos: tuple[float, float, float], body: Sequence[Cell], blocks: dict[Cell, dict]) -> bool:
@@ -4030,7 +4387,7 @@ def _confirm_wall_clear(ex: "Executor", state: "State", hit: "InWallHurt") -> bo
 
 
 def _wall_retreat(ex: "Executor", pos: tuple[float, float, float], target: Cell,
-                  blocks: dict[Cell, dict]) -> dict | None:
+                  blocks: dict[Cell, dict], names: Mapping[Cell, str]) -> dict | None:
     sx, sy, sz = block_cell(pos)
     tx, ty, tz = target
     height = ty - sy
@@ -4063,7 +4420,10 @@ def _wall_retreat(ex: "Executor", pos: tuple[float, float, float], target: Cell,
             clear.update((x, y, z) for y in range(ty, sy + 2))
         else:
             return None  # Do not cross an unverified side column.
-    blocks.update(client_get_blocks_batch(ex.client, sorted((floors | clear) - blocks.keys()), use_cache=False))
+    blocks.update(terrain_blocks(
+        ex.client, sorted((floors | clear) - blocks.keys()), names=names,
+        reason="窒息候选短退的支撑与净空", force=True, need_props=_wet_or_snow_props, opaque=False,
+    ))
     if (any(_wall_name(blocks[cell]) not in _WALL_FLOORS for cell in floors)
             or any(_wall_name(blocks[cell]) not in _COVERED_AIR for cell in clear)):
         return None
@@ -4072,7 +4432,8 @@ def _wall_retreat(ex: "Executor", pos: tuple[float, float, float], target: Cell,
 
 
 def _wall_cut(ex: "Executor", state: "State", st: dict, pos: tuple[float, float, float],
-              footings: Sequence[Cell], body: Sequence[Cell], blocks: dict[Cell, dict]) -> Cell | None:
+              footings: Sequence[Cell], body: Sequence[Cell], blocks: dict[Cell, dict],
+              names: Mapping[Cell, str]) -> Cell | None:
     blockers = [cell for cell in body if _wall_name(blocks[cell]) not in _COVERED_AIR]
     if len(blockers) != 1:
         return None
@@ -4086,9 +4447,16 @@ def _wall_cut(ex: "Executor", state: "State", st: dict, pos: tuple[float, float,
             or not y <= by < y + (1.45 if st.get("sneaking") else 1.75)
             or block_cell(eye_pos(st)) == target or is_protected_cell(target)
             or (bx, by + 1, bz) in footings
-            or _wall_name(block) not in SOLID_SUPPORT | {"gravel", "sand", "red_sand"}
+            or _wall_name(block) not in _WALL_CUTTABLE):
+        return None
+    if "diggable" not in block and target in names:
+        # §3.4.1 has no live diggability or tool verdict.
+        block = terrain_blocks(ex.client, (target,), names={}, reason="窒息破拆实时工具判定",
+                               force=True, opaque=False).get(target, {})
+    if (_wall_name(block) not in _WALL_CUTTABLE
             or block.get("diggable") is not True or block.get("harvest_tool_ok") is not True):
         return None
+    blocks[target] = block
     above = (bx, by + 1, bz)
     shelter = state.get_sealed_shelter() or {}
     if bare(st.get("dimension") or "overworld") == shelter.get("dim", "overworld"):
@@ -4096,7 +4464,10 @@ def _wall_cut(ex: "Executor", state: "State", st: dict, pos: tuple[float, float,
         if any(target == tuple(cell) for cell in seals if cell):
             return None
     neighbors = [above, (bx, by - 1, bz), *((bx + dx, by, bz + dz) for dx, dz in _CARDINALS)]
-    blocks.update(client_get_blocks_batch(ex.client, [c for c in neighbors if c not in blocks], use_cache=False))
+    blocks.update(terrain_blocks(
+        ex.client, (c for c in neighbors if c not in blocks), reason="窒息破拆相邻流体与坠落危险",
+        names=names, force=True, need_props=_wet_or_snow_props, opaque=False,
+    ))
     if (_wall_name(blocks[above]) in _FALLING_ROOF
             or any(not (name := _wall_name(blocks[c])) or name in _WALL_UNSAFE
                    for c in neighbors)):
@@ -4124,7 +4495,18 @@ def _escape_in_wall(ex: "Executor", state: "State") -> Generator[dict, None, boo
             return None, latest
         return current, latest
 
-    body, blocks = _wall_observe(ex, pos)
+    sx, sy, sz = block_cell(pos)
+
+    def wall_evidence() -> dict[Cell, str]:
+        # Include the short retreat's runout and every possible blocker neighbor.
+        return section_names(
+            ex.client, ((sx + dx, sy + h, sz + dz) for dx in range(-2, 3) for dz in range(-2, 3)
+                        for h in range(-2, 4)),
+            dimension=str(st.get("dimension") or "overworld"), reason="窒息站位、短退与破拆邻格", force=True,
+        )
+
+    names = wall_evidence()
+    body, blocks = _wall_observe(ex, pos, names)
     if _wall_clear(pos, body, blocks):
         if _confirm_wall_clear(ex, state, hit):
             return True
@@ -4134,20 +4516,20 @@ def _escape_in_wall(ex: "Executor", state: "State") -> Generator[dict, None, boo
         if current is None or current is hit:
             return False
         hit = current
-        body, blocks = _wall_observe(ex, pos)
+        names = wall_evidence()
+        body, blocks = _wall_observe(ex, pos, names)
     if not _wall_supported(pos, blocks) or any(
         not (name := _wall_name(blocks[cell])) or name in _WALL_UNSAFE for cell in body
     ):
         return False
 
-    sx, sy, sz = block_cell(pos)
     footings = state.recent_dry_footings()
     if nav_control.available(ex):
         # Prefer the most recent other tread. Without usable history, try newly
         # observed same-level or one-block-down exits, never an exploratory jump.
         side_cells = ((sx + dx, sy + height, sz + dz) for height in (0, -1) for dx, dz in _CARDINALS)
         for target in dict.fromkeys((*footings, *side_cells)):
-            if (keys := _wall_retreat(ex, pos, target, blocks)) is None:
+            if (keys := _wall_retreat(ex, pos, target, blocks, names)) is None:
                 continue
             current, latest = recheck()
             if current is None or (keys["sneak"] is False and (latest.get("speed") or 0) > 0.8):
@@ -4164,7 +4546,7 @@ def _escape_in_wall(ex: "Executor", state: "State") -> Generator[dict, None, boo
                 "start_pos": pos, "target": target,
             })
             return _confirm_wall_clear(ex, state, current)
-    target = _wall_cut(ex, state, st, pos, footings, body, blocks)
+    target = _wall_cut(ex, state, st, pos, footings, body, blocks, names)
     if target is None:
         return False
     current, latest = recheck()

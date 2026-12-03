@@ -58,6 +58,8 @@ def _lava_track(
 ) -> tuple[dict[tuple[int, int, int], str], dict[tuple[int, int, int], dict[str, Any]]]:
     blocks: dict[tuple[int, int, int], str] = {}
     props: dict[tuple[int, int, int], dict[str, Any]] = {}
+    if lava_block == "lava" and lava_props is None:
+        lava_props = {"level": 0}  # Source level is returned by typed /find_blocks and /get_block.
     for i in range(length):
         cx, cz = start_x + i * dx, z + i * dz
         blocks[(cx, y, cz)] = lava_block

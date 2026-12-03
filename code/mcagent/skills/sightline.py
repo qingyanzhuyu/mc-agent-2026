@@ -12,12 +12,14 @@ from __future__ import annotations
 
 import math
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
-from itertools import product
+from itertools import chain, product
 from typing import TYPE_CHECKING, Any
 
 from ..runtime import Replan
+from .block_table import BLOCK_TABLE
 from .items import AIR, bare
-from .observations import observation_state, observe_block
+from .observations import CachedTerrain, observation_state, observe_block
+from .terrain_scan import OCCLUDED, has_terrain_view, section_names, terrain_block, terrain_blocks
 from .voxel_cache import has_batch_get_blocks, voxel_cache_for
 
 if TYPE_CHECKING:
@@ -148,6 +150,10 @@ def sight_envelope(source: Any, target: Cell) -> Iterator[Cell]:
     return (cell for cell in product(xs, ys, zs) if cell != target)
 
 
+def _has_block(cache: dict[Cell, dict], cell: Cell, reject_waterlogged: bool) -> bool:
+    return cell in cache and not (reject_waterlogged and isinstance(cache[cell], dict) and cache[cell].get("partial"))
+
+
 def _is_cell_passable(
     ex: "Executor",
     cell: Cell,
@@ -155,17 +161,111 @@ def _is_cell_passable(
     reject_waterlogged: bool,
     cache: dict[Cell, dict],
     read_block: Callable[[Cell], dict] | None,
+    *,
+    names: Mapping[Cell, str] | None = None,
+    dimension: str | None = None,
 ) -> bool:
-    if cell not in cache:
-        cache[cell] = (read_block(cell) if read_block is not None
-                       else observe_block(ex, list(cell), require_snapshot=reject_waterlogged))
-    block = cache[cell]
+    if _has_block(cache, cell, reject_waterlogged):
+        block = cache[cell]
+    else:
+        if read_block is not None:
+            block = read_block(cell)
+        else:
+            name = names.get(cell) if names is not None else None
+            if name == OCCLUDED or (name and name not in passable_names):
+                return False
+            if name and (not reject_waterlogged or ((info := BLOCK_TABLE.get(name)) is not None and not info.has_states)):
+                return True
+            if names is None:
+                block = observe_block(ex, list(cell), require_snapshot=reject_waterlogged)
+            else:
+                block = terrain_block(ex.client, cell, names={}, reason="视线逐格复核",
+                                      dimension=dimension, require_snapshot=reject_waterlogged)
+        # The supplied mapping may later be used for a state or tool check.
+        if not isinstance(block, dict) or not block.get("partial"):
+            cache[cell] = block
     if not isinstance(block, dict):
         return False
     if reject_waterlogged and (block.get("properties") or {}).get("waterlogged") in (True, "true"):
         return False
     name = bare(block.get("name"))
-    return bool(name) and name in passable_names
+    return bool(name) and name != OCCLUDED and name in passable_names
+
+
+def _covered_ray_cells(s: Point3, aim: Point3, end_cell: Cell) -> Iterator[Cell | None]:
+    """Walk the legacy ray, including its conservative edge and vertex neighbors."""
+    cell = block_cell(s)
+    delta = tuple(b - a for a, b in zip(s, aim))
+    sign = tuple(1 if d > 0 else -1 for d in delta)
+    if any((end_cell[i] - cell[i]) * sign[i] < 0 or (d == 0 and cell[i] != end_cell[i])
+           for i, d in enumerate(delta)):
+        yield None
+        return
+    while cell != end_cell:
+        yield cell
+        crossings = tuple(
+            ((cell[i] + (sign[i] > 0)) - s[i]) / d if cell[i] != end_cell[i] else math.inf
+            for i, d in enumerate(delta)
+        )
+        first = min(crossings)
+        if not math.isfinite(first):
+            yield None
+            return
+        hit = tuple(math.isclose(t, first, rel_tol=0.0, abs_tol=1e-9) for t in crossings)
+        stepped = tuple(v + sign[i] if hit[i] else v for i, v in enumerate(cell))
+        if sum(hit) > 1:
+            yield from (corner for corner in product(*(tuple({a, b}) for a, b in zip(cell, stepped)))
+                        if corner not in (cell, stepped))
+        cell = stepped
+
+
+def _prefetch_ray(ex, cells, cache, reject_waterlogged, *, reason, dimension):
+    return section_names(
+        ex.client, (c for c in cells if c is not None and not _has_block(cache, c, reject_waterlogged)),
+        reason=reason, dimension=dimension,
+    )
+
+
+def _trace_ray(
+    ex, s, aim, target, passable, reject_waterlogged, cache, state, dimension, names=None, path=None, *, read_block,
+) -> bool:
+    if block_cell(s) == target:
+        return True
+    if read_block is None and state is not None and has_batch_get_blocks(ex.client):
+        if names is None:
+            missing = [c for c in voxel_line_cells(s, aim)
+                       if c != target and not _has_block(cache, c, reject_waterlogged)]
+            if len(missing) >= 2:
+                fetched = voxel_cache_for(state).get_blocks_batch(
+                    ex.client, missing, dimension=dimension or "overworld", require_snapshot=reject_waterlogged,
+                )
+                cache.update((c, b) for c, b in fetched.items() if b and not b.get("partial"))
+        else:
+            # A partial failure need not re-read good sections or probe beyond a known wall.
+            missing = []
+            for c in path:
+                if c is None:
+                    break
+                if _has_block(cache, c, reject_waterlogged):
+                    continue
+                if (name := names.get(c)) is None:
+                    missing.append(c)
+                elif name == OCCLUDED or name not in passable:
+                    break
+            if len(missing) >= 2:
+                fetched = terrain_blocks(
+                    ex.client, missing, names={}, reason="视线缺失段逐格复核", dimension=dimension,
+                    require_snapshot=reject_waterlogged,
+                )
+                cache.update(fetched)
+    if path is None:
+        path = _covered_ray_cells(s, aim, target)
+    return all(
+        c is not None and _is_cell_passable(
+            ex, c, passable, reject_waterlogged, cache, read_block, names=names, dimension=dimension,
+        )
+        for c in path
+    )
 
 
 def ray_clear_to_point(
@@ -182,50 +282,23 @@ def ray_clear_to_point(
     """检查从 `start` 到 `aim_point`（落于 `target_cell` 内）的直线体素路径是否无遮挡。
 
     当射线恰好擦过体素棱边或顶点时，保守要求相邻夹角格也全部可穿透，防止隔对角双石缝误判可见。
-    When supplied, read_block owns cache misses instead of the default observation and batch path.
+    When supplied, read_block owns cache misses instead of the default observation and prefetch paths.
     """
     s = point3(start, label="射线起点")
     aim = point3(aim_point, label="瞄准点")
     end_cell = block_cell(aim) if target_cell is None else block_cell(target_cell)
-    cell = block_cell(s)
-    if cell == end_cell:
-        return True
-
-    passable_set = frozenset(bare(name) for name in passable)
     block_cache = cache if cache is not None else {}
-    if read_block is None and (state := observation_state(ex)) is not None and has_batch_get_blocks(ex.client):
-        line_cells = [c for c in voxel_line_cells(s, aim) if c != end_cell and c not in block_cache]
-        if len(line_cells) >= 2:
-            fetched = voxel_cache_for(state).get_blocks_batch(
-                ex.client, line_cells, dimension=state.st.get("dimension") or "overworld",
-                require_snapshot=reject_waterlogged,
-            )
-            block_cache.update((cell, block) for cell, block in fetched.items() if block)
-    delta = tuple(b - a for a, b in zip(s, aim))
-    sign = tuple(1 if d > 0 else -1 for d in delta)
-
-    while cell != end_cell:
-        if not _is_cell_passable(ex, cell, passable_set, reject_waterlogged, block_cache, read_block):
-            return False
-        crossings = tuple(
-            ((cell[i] + (sign[i] > 0)) - s[i]) / d if cell[i] != end_cell[i] else math.inf
-            for i, d in enumerate(delta)
-        )
-        first = min(crossings)
-        if not math.isfinite(first):
-            return False
-        hit = tuple(math.isclose(t, first, rel_tol=0.0, abs_tol=1e-9) for t in crossings)
-        stepped = tuple(v + sign[i] if hit[i] else v for i, v in enumerate(cell))
-        if sum(hit) > 1:
-            corners = product(*(tuple({a, b}) for a, b in zip(cell, stepped)))
-            if any(
-                not _is_cell_passable(ex, corner, passable_set, reject_waterlogged, block_cache, read_block)
-                for corner in corners
-                if corner not in (cell, stepped)
-            ):
-                return False
-        cell = stepped
-    return True
+    use_default_reader = read_block is None and not isinstance(ex, CachedTerrain)
+    state = observation_state(ex) if use_default_reader else None
+    dim = (state.st.get("dimension") or "overworld") if state is not None else None
+    names = path = None
+    if use_default_reader and has_terrain_view(getattr(ex, "client", None)):
+        path = tuple(_covered_ray_cells(s, aim, end_cell))
+        names = _prefetch_ray(ex, path, block_cache, reject_waterlogged, reason="点射线覆盖格与夹角", dimension=dim)
+    return _trace_ray(
+        ex, s, aim, end_cell, frozenset(bare(name) for name in passable),
+        reject_waterlogged, block_cache, state, dim, names, path, read_block=read_block,
+    )
 
 
 def can_see_block(
@@ -244,28 +317,52 @@ def can_see_block(
 
     1. 先测「眼睛 → 方块球心」主射线；
     2. 若球心被顶板/台阶边缘轻擦遮挡且 `face_fallback=True`，再测朝向玩家且邻格已暴露为可穿透的方块表面中心；
-    3. 单次调用内共享 `get_block` 缓存，同一体素最多查询一次。
+    3. 单次调用内共享方块证据；地形段只用于本次几何判定，不写入调用方的逐格快照缓存。
     """
     eye = eye_pos(source, sneaking=sneaking)
     target = block_cell(block_pos)
+    if block_cell(eye) == target:
+        return True
     center = block_center(target)
     block_cache = cache if cache is not None else {}
     passable_set = frozenset(bare(name) for name in passable)
 
-    if ray_clear_to_point(
-        ex,
-        eye,
-        center,
-        target_cell=target,
-        passable=passable_set,
-        reject_waterlogged=reject_waterlogged,
-        cache=block_cache,
+    use_default_reader = read_block is None and not isinstance(ex, CachedTerrain)
+    state = observation_state(ex) if use_default_reader else None
+    dim = source.get("dimension") if isinstance(source, Mapping) else None
+    if not dim and state is not None:
+        dim = state.st.get("dimension") or "overworld"
+    use_view = use_default_reader and has_terrain_view(getattr(ex, "client", None))
+    names = path = None
+    if use_view:
+        path = tuple(_covered_ray_cells(eye, center, target))
+        rays = [(neighbor, aim, tuple(_covered_ray_cells(eye, aim, target)))
+                for neighbor, aim in _facing_rays(eye, target, center)] if face_fallback else ()
+        face_cells = (cell for neighbor, _, ray in rays for cell in chain((neighbor,), ray))
+        names = _prefetch_ray(ex, chain(path, face_cells), block_cache, reject_waterlogged,
+                              reason="合并目标中心、候选暴露面及夹角格的视线扫描", dimension=dim)
+    if _trace_ray(
+        ex, eye, center, target, passable_set, reject_waterlogged, block_cache, state, dim, names, path,
         read_block=read_block,
     ):
         return True
     if not face_fallback:
         return False
 
+    if not use_view:
+        rays = ((neighbor, aim, None) for neighbor, aim in _facing_rays(eye, target, center))
+    for neighbor, aim, path in rays:
+        if _is_cell_passable(
+            ex, neighbor, passable_set, reject_waterlogged, block_cache, read_block, names=names, dimension=dim,
+        ) and _trace_ray(
+            ex, eye, aim, target, passable_set, reject_waterlogged, block_cache, state, dim, names, path,
+            read_block=read_block,
+        ):
+            return True
+    return False
+
+
+def _facing_rays(eye: Point3, target: Cell, center: Point3) -> Iterator[tuple[Cell, Point3]]:
     bx, by, bz = target
     for nx, ny, nz in _FACE_NORMALS:
         if nx == -1 and eye[0] >= bx:
@@ -281,25 +378,11 @@ def can_see_block(
         if nz == 1 and eye[2] <= bz + 1:
             continue
         neighbor = (bx + nx, by + ny, bz + nz)
-        if not _is_cell_passable(ex, neighbor, passable_set, reject_waterlogged, block_cache, read_block):
-            continue
-        face_aim = (
+        yield neighbor, (
             center[0] + _FACE_INSET * nx,
             center[1] + _FACE_INSET * ny,
             center[2] + _FACE_INSET * nz,
         )
-        if ray_clear_to_point(
-            ex,
-            eye,
-            face_aim,
-            target_cell=target,
-            passable=passable_set,
-            reject_waterlogged=reject_waterlogged,
-            cache=block_cache,
-            read_block=read_block,
-        ):
-            return True
-    return False
 
 
 def can_reach_block(

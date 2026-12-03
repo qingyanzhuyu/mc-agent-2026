@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import math
-from itertools import islice
+from itertools import chain, islice
 from time import monotonic, sleep
 from typing import Literal
 
@@ -18,6 +18,7 @@ from .items import AIR, NAV_FAIL_CODES, PICKAXE_ORDER, bare, best_pickaxe, is_cl
 from .mining import CARDINALS, MineStepUnsafe, MiningToolUnavailable, mine_step, safe_mine_column
 from .observations import fire_landing_blocked, observe_block
 from .sightline import block_cell, can_reach_block, eye_to_block_dist
+from .terrain_scan import OCCLUDED, section_block, section_names, terrain_block, terrain_blocks
 from .voxel_cache import voxel_cache_for
 from .world_memo import memo_for
 
@@ -62,9 +63,11 @@ def _fits(pos, dest, rng):
     return math.dist(pos, dest) <= rng or math.dist(block_cell(pos), block_cell(dest)) <= rng
 
 
-def _read(state, ex, cells, *, force=False):
-    return voxel_cache_for(state).get_blocks_batch(
-        ex.client, cells, dimension=str(state.st.get("dimension") or "overworld"), force=force,
+def _read_receipts(state, ex, cells):
+    """Dig eligibility and post-action evidence require real per-block receipts."""
+    return terrain_blocks(
+        ex.client, cells, names={}, reason="逐格核验破障回执",
+        cache=voxel_cache_for(state), dimension=str(state.st.get("dimension") or "overworld"), force=True,
     )
 
 
@@ -76,7 +79,7 @@ def log_base_stance(ex, state, log, *, protected):
     candidates = [(x + dx, y + dy, z + dz) for dy in (0, -1, -2, 1, -3)
                   for dx, dz in CARDINALS if not protected((x + dx, y + dy, z + dz))]
     candidates.sort(key=lambda c: (abs(y - c[1]) > 2, abs(c[1] - cur[1]) > 2, math.dist(cur, _center(c))))
-    return nav._stand_waypoint(ex, state, dim, candidates)
+    return nav._stand_waypoint(ex, state, dim, candidates, reason="批量核验木材目标旁的站位和承重")
 
 
 def known_stair_route(state, target):
@@ -134,10 +137,13 @@ def _reported_failure(exc, codes):
     raise exc
 
 
+def _soft_obstacle_name(name):
+    return name.endswith("_leaves") or name in ("vine", "cobweb", "snow")
+
+
 def _dry_soft_obstacle(block):
-    name = bare(block.get("name"))
-    return ((name.endswith("_leaves") or name in ("vine", "cobweb", "snow"))
-            and block.get("diggable") is not False and not nav._wet_block(block))
+    return (_soft_obstacle_name(bare(block.get("name"))) and block.get("diggable") is not False
+            and not nav._wet_block(block))
 
 
 def _dry_leaf(block):
@@ -146,7 +152,7 @@ def _dry_leaf(block):
 
 def _safe_soft_roof(block):
     name = bare(block.get("name"))
-    return name and not nav._wet_block(block) and name not in nav._UNSAFE_ROOF_BLOCKS and name != "void_air"
+    return name and name not in (OCCLUDED, "void_air") and not nav._wet_block(block) and name not in nav._UNSAFE_ROOF_BLOCKS
 
 
 def _soft_step(ex, state, landing, check, allow_edits, *, unstick=True, arrived=None, leaf_cells=None):
@@ -165,7 +171,10 @@ def _soft_step(ex, state, landing, check, allow_edits, *, unstick=True, arrived=
         if leaf_only and ty != y:
             return False
         edits = leaf_cells if leaf_only else ((tx, ty + 1, tz), (tx, ty, tz), (x, y + 2, z))
-        for cell in edits:
+        dim = str(st.get("dimension") or "overworld")
+        reason = "短步破障前扫描候选软障及顶板"
+        names = None
+        for i, cell in enumerate(edits):
             if _protected(state, cell):
                 if leaf_only:
                     return False
@@ -173,7 +182,14 @@ def _soft_step(ex, state, landing, check, allow_edits, *, unstick=True, arrived=
             if block_cell(st["pos"]) != origin or st.get("on_ground") is not True or nav._wet(st):
                 return False
             cx, cy, cz = cell
-            roof = observe_block(ex, (cx, cy + 1, cz), force=True)
+            roof_cell = (cx, cy + 1, cz)
+            if names is None:
+                names = section_names(ex.client, (p for a, b, c in edits[i:] for p in ((a, b, c), (a, b + 1, c))),
+                                      reason=reason, dimension=dim, force=True)
+            if not leaf_only and (name := names.get(cell)) and name != OCCLUDED and not _soft_obstacle_name(name):
+                continue
+            roof = terrain_block(ex.client, roof_cell, names=names, need_props=True, opaque=False,
+                                 force=True, dimension=dim, reason=reason)
             if not _safe_soft_roof(roof):
                 if leaf_only:
                     return False
@@ -190,6 +206,7 @@ def _soft_step(ex, state, landing, check, allow_edits, *, unstick=True, arrived=
             result = ex.dig(list(cell), collect=False, retries=0, stop_on=_STOP)
             yield rec("dig", result, pos=list(cell), reason="reach_soft_step")
             _checked(result)
+            names = None
             st = check()
         if (yield from nav_control.control_step_to(ex, state, landing, max_steps=2)):
             return True
@@ -206,12 +223,18 @@ def _cardinal_neighbor(a, b):
 
 
 def _step_waypoints(ex, state, dim, candidates, sides):
+    reason = "短步兜底批量核验沿目标走廊和可进步侧格的落点"
+    names = None
     for side_step, pending in ((False, candidates), (True, sides)):
         while pending:
-            waypoint = nav._stand_waypoint(ex, state, dim, pending)
+            if names is None:
+                cells = pending if side_step else chain(pending, sides)
+                names = nav._stance_sections(ex, dim, cells, reason=reason)
+            waypoint = nav._stand_waypoint(ex, state, dim, pending, names=names, reason=reason)
             if waypoint is None:
                 break
             yield waypoint, side_step
+            names = None  # The caller tried a control step before asking for another landing.
             pending = pending[pending.index(block_cell(waypoint)) + 1:]
 
 
@@ -223,7 +246,7 @@ def _leaf_waypoint(ex, state, dim, origin, candidates, sides):
                     or fire_landing_blocked(ex, state, cell, dim)):
                 continue
             feet, head, floor = nav._hop_stance(cell)
-            blocks = _read(state, ex, (feet, head, floor), force=True)
+            blocks = _read_receipts(state, ex, (feet, head, floor))
             leaves = tuple(p for p in (head, feet) if _dry_leaf(blocks[p]))
             if not leaves or any(_protected(state, p) for p in leaves):
                 continue
@@ -308,31 +331,66 @@ def _step_approach(ex, state, goal, check, allow_edits, *, arrived, deadline):
 
 def _collect_fill(ex, state, check, deadline, *, max_cuts):
     """Take only reachable, dry side blocks; don't dig support, overhead or a protected cell."""
-    x, y, z = block_cell(state.pos)
+    origin = x, y, z = block_cell(state.pos)
     cells = [(x + dx, y + dy, z + dz) for dx, dz in CARDINALS for dy in (1, 0)]
-    cells = [(cx, cy, cz) for cx, cy, cz in cells if not _protected(state, (cx, cy, cz))]
-    cols = _read(state, ex, [p for cx, cy, cz in cells for p in (
-        (cx, cy, cz), (cx, cy + 1, cz), (cx, cy + 2, cz), *((cx + dx, cy, cz + dz) for dx, dz in CARDINALS),
-    )], force=True)
+    cells = [cell for cell in cells if not _protected(state, cell)]
+    dim = str(state.st.get("dimension") or "overworld")
+    reason = "采踏步材料前扫描侧格、顶板及天然踏面"
+    names = None
+    geometry = {}
+    natural_treads = None
+
+    def surroundings(cell):
+        cx, cy, cz = cell
+        return ((cx, cy + 1, cz), (cx, cy + 2, cz), *((cx + dx, cy, cz + dz) for dx, dz in CARDINALS))
+
+    def read_geometry(cells):
+        geometry.update(terrain_blocks(
+            ex.client, (p for p in cells if p not in geometry), names=names, force=True,
+            need_props=True, opaque=False, dimension=dim, reason=reason,
+        ))
+
+    def candidate(cell, i):
+        nonlocal names, geometry, natural_treads
+        if names is None:
+            volume = [p for c in cells[i:] for p in (c, *surroundings(c))]
+            names = section_names(ex.client, volume, dimension=dim, force=True, reason=reason)
+            geometry = {} if names else _read_receipts(state, ex, volume)
+        if natural_treads is None:
+            # Protect the natural steps that existed before this pass, not ledges
+            # exposed by its own first cut. Recheck hazards and dig eligibility below.
+            floors = [c for c in cells[i:] if c[1] == y and names.get(c) in (_FILL | {None, OCCLUDED})]
+            read_geometry((a, b + h, c) for a, b, c in floors for h in (0, 1, 2))
+            natural_treads = {c for c in floors if nav._dry_stance(geometry, (c[0], y + 1, c[2]))}
+        if cell in natural_treads:
+            return ""
+        if (name := names.get(cell)) and name != OCCLUDED and name not in _FILL:
+            return ""
+        # A block may also have been read as a neighbor; only exact receipts
+        # establish diggability, even when its section name cannot have states.
+        b = _read_receipts(state, ex, (cell,))[cell] if names else geometry[cell]
+        name = bare(b.get("name"))
+        if name not in _FILL or b.get("diggable") is False or nav._wet_block(b):
+            return ""
+        roof, _, *sides = surroundings(cell)
+        read_geometry((roof, *sides))
+        geometry[cell] = b
+        if any(not bare(geometry[p].get("name")) or nav._wet_block(geometry[p])
+               or bare(geometry[p].get("name")) in ("lava", "flowing_lava") for p in sides):
+            return ""
+        roof_name = bare(geometry[roof].get("name"))
+        return name if roof_name and roof_name not in nav._UNSAFE_ROOF_BLOCKS else ""
+
     picks = best_pickaxe(state)
     cuts = 0
-    for cell in cells:
+    for i, cell in enumerate(cells):
         st = check()
-        cx, cy, cz = cell
-        b = cols[cell]
-        name = bare(b.get("name"))
         if (cuts >= max_cuts or total_placeable(state) >= 4 or monotonic() >= deadline
-                or block_cell(st["pos"]) != (x, y, z)):
+                or block_cell(st["pos"]) != origin):
             break
-        sides = [cols[(cx + dx, cy, cz + dz)] for dx, dz in CARDINALS]
-        if (name not in _FILL or b.get("diggable") is False or (name not in ("dirt", "grass_block") and not picks)
-                or any(not bare(side.get("name")) or nav._wet_block(side)
-                       or bare(side.get("name")) in ("lava", "flowing_lava") for side in (*sides, b))):
-            continue
-        if cy == y and nav._dry_stance(cols, (cx, cy + 1, cz)):
-            continue  # Never turn a usable natural stair into construction material.
-        roof = bare(cols[cx, cy + 1, cz].get("name"))
-        if (not roof or roof in nav._UNSAFE_ROOF_BLOCKS or not can_reach_block(ex, st, cell, reach=4.2)
+        name = candidate(cell, i)
+        if (not name or (name not in ("dirt", "grass_block") and not picks)
+                or not can_reach_block(ex, st, cell, reach=4.2)
                 or st.get("on_ground") is not True or nav._wet(st)):
             continue
         picks = best_pickaxe(state)
@@ -342,11 +400,15 @@ def _collect_fill(ex, state, check, deadline, *, max_cuts):
             result = ex.equip(picks, stop_on=_STOP)
             yield rec("equip", result, item=picks)
             _checked(result)
+            names = None
             st = check()
-            if block_cell(st["pos"]) != (x, y, z) or not can_reach_block(ex, st, cell, reach=4.2):
+            if block_cell(st["pos"]) != origin or not can_reach_block(ex, st, cell, reach=4.2):
                 break
+            if candidate(cell, i) != name:
+                continue
         result = ex.dig(list(cell), collect=True, retries=0, stop_on=_STOP)
         cuts += 1
+        names = None
         yield rec("dig", result, pos=list(cell), reason="reach_fill_material")
         _checked(result)
         state.refresh_inventory(ex.client)
@@ -359,11 +421,22 @@ def _clear_climb_obstacles(ex, state, obstacles, origin, check, deadline):
         if (monotonic() >= deadline or block_cell(st["pos"]) != origin
                 or st.get("on_ground") is not True or nav._wet(st)):
             return False
-        blocks = _read(state, ex, (cell, roof), force=True)
-        b = blocks[cell]
+        dim = str(st.get("dimension") or "overworld")
+        reason = "登阶破障前重读障碍及顶板，才允许下一次挖掘"
+        names = section_names(ex.client, (cell, roof), force=True, dimension=dim, reason=reason)
+        if names:
+            # An empty cell can be skipped; an actual edit still requires a diggable receipt.
+            b = section_block(names, cell, need_props=True, opaque=False)
+            if not b or bare(b.get("name")) not in _OPEN:
+                b = _read_receipts(state, ex, (cell,))[cell]
+        else:
+            blocks = _read_receipts(state, ex, (cell, roof))
+            b = blocks[cell]
         if bare(b.get("name")) in _OPEN and not nav._wet_block(b):
-            continue  # Removing a lower block may already have removed its cover.
-        if (_protected(state, cell) or not _dry_soft_obstacle(b) or not _safe_soft_roof(blocks[roof])
+            continue  # An earlier cut may already have removed the cover.
+        roof_block = (terrain_block(ex.client, roof, names=names, force=True, need_props=True,
+                                    opaque=False, dimension=dim, reason=reason) if names else blocks[roof])
+        if (_protected(state, cell) or not _dry_soft_obstacle(b) or not _safe_soft_roof(roof_block)
                 or not can_reach_block(ex, st, cell, reach=4.2)):
             return False
         card_hit("C-423", "登阶前清除已核验的干燥软障")
@@ -371,6 +444,71 @@ def _clear_climb_obstacles(ex, state, obstacles, origin, check, deadline):
         yield rec("dig", result, pos=list(cell), reason="reach_climb_obstacle")
         _checked(result)
     return True
+
+
+def _climb_steps(ex, state, origin, dest, directions, *, allow_edits, placed, dimension):
+    x, y, z = origin
+    floor = (x, y - 1, z)
+    takeoff_head = (x, y + 2, z)
+    origin_dist = math.dist(_center(origin), dest)
+    candidates = []
+    for dx, dz in directions:
+        tread = (x + dx, y, z + dz)
+        land = (tread[0], y + 1, tread[2])
+        distance = math.dist(_center(land), dest)
+        if distance >= origin_dist:  # Never build away from the approach corridor.
+            continue
+        lower = (tread[0], y - 1, tread[2])
+        head = (tread[0], y + 2, tread[2])
+        candidates.append(((dx, dz), distance, tread, lower, land, head))
+    reason = "登阶前批量观察相邻踏面、头格与上方顶板"
+    section = section_names(
+        ex.client, (c for _, _, tread, lower, land, head in candidates
+                    for c in (tread, lower, land, head, floor, takeoff_head, (head[0], head[1] + 1, head[2]))),
+        reason=reason, dimension=dimension, force=True,
+    )
+    blocks = {}
+    reread = set()
+    cache = voxel_cache_for(state)
+
+    def read(cells):
+        blocks.update(terrain_blocks(
+            ex.client, (c for c in cells if c not in blocks), names=section, cache=cache,
+            dimension=dimension, reason=reason, force=True, need_props=True, opaque=False,
+        ))
+
+    steps = []
+    for direction, distance, tread, lower, land, head in candidates:
+        cells = (tread, lower, land, head, floor, takeoff_head)
+        read(cells)
+        names = {c: bare(blocks[c].get("name")) for c in cells}
+        if any(nav._wet_block(blocks[c]) for c in cells) or not nav_control._full(names[floor]):
+            continue
+        obstacles = tuple((p, (p[0], p[1] + 1, p[2])) for p in (takeoff_head, land, head) if names[p] not in _OPEN)
+        if obstacles:
+            if not allow_edits or any(not _soft_obstacle_name(names[p]) for p, _ in obstacles):
+                continue
+            exact = [p for p, _ in obstacles if p not in reread and section_block(section, p, need_props=True, opaque=False)]
+            blocks.update(_read_receipts(state, ex, exact))
+            reread.update(exact)
+            if any(not _dry_soft_obstacle(blocks[p]) or _protected(state, p) for p, _ in obstacles):
+                continue
+            read(roof for _, roof in obstacles)
+            if any(not _safe_soft_roof(blocks[roof]) for _, roof in obstacles):
+                continue
+        if nav_control._full(names[tread]):
+            fill = ()
+        elif names[tread] in _OPEN and nav_control._full(names[lower]):
+            fill = (tread,)
+        elif names[tread] in _OPEN and names[lower] in _OPEN:
+            # Anchor one cell sideways into the existing takeoff's floor.
+            fill = (lower, tread)
+        else:
+            continue
+        if fill and (not allow_edits or placed + len(fill) > 6 or any(_protected(state, p) for p in fill)):
+            continue
+        steps.append((len(fill), distance, direction, fill, obstacles))
+    return steps
 
 
 def _ascending(ex, state, dest, arrived, check, allow_edits, deadline, *, st):
@@ -401,56 +539,38 @@ def _ascending(ex, state, dest, arrived, check, allow_edits, deadline, *, st):
         if climbed == 6:
             break
         visited.add(origin)
-        steps = []
-        for dx, dz in CARDINALS:
-            tread = (x + dx, y, z + dz)
-            land = (tread[0], y + 1, tread[2])
-            # Only build into the approach corridor, never climb away aimlessly.
-            if math.dist(_center(land), dest) >= math.dist(_center(origin), dest):
-                continue
-            lower = (tread[0], y - 1, tread[2])
-            head = (tread[0], y + 2, tread[2])
-            cells = [tread, lower, land, head, (x, y - 1, z), (x, y + 2, z)]
-            blocks = _read(state, ex, cells, force=True)
-            names = {c: bare(blocks[c].get("name")) for c in cells}
-            if (any(nav._wet_block(b) for b in blocks.values())
-                    or not nav_control._full(names[cells[-2]])):
-                continue
-            obstacles = tuple((p, (p[0], p[1] + 1, p[2])) for p in (cells[-1], land, head)
-                              if names[p] not in _OPEN)
-            if obstacles:
-                if not allow_edits or any(not _dry_soft_obstacle(blocks[p]) or _protected(state, p)
-                                          for p, _ in obstacles):
-                    continue
-                blocks.update(_read(state, ex, [roof for _, roof in obstacles if roof not in blocks], force=True))
-                if any(not _safe_soft_roof(blocks[roof]) for _, roof in obstacles):
-                    continue
-            if nav_control._full(names[tread]):
-                fill = ()
-            elif names[tread] in _OPEN and nav_control._full(names[lower]):
-                fill = (tread,)
-            elif names[tread] in _OPEN and names[lower] in _OPEN:
-                # Anchor one cell sideways into the existing takeoff's floor.
-                fill = (lower, tread)
-            else:
-                continue
-            if fill and (not allow_edits or placed + len(fill) > 6 or any(_protected(state, p) for p in fill)):
-                continue
-            steps.append((len(fill), math.dist(_center(land), dest), (dx, dz), fill, obstacles))
+        dim = str(st.get("dimension") or "overworld")
+        steps = _climb_steps(ex, state, origin, dest, CARDINALS, allow_edits=allow_edits, placed=placed, dimension=dim)
         steps.sort()
         moved = False
-        for i, (_, _, direction, fill, obstacles) in enumerate(steps):
-            if obstacles and not (yield from _clear_climb_obstacles(ex, state, obstacles, origin, check, deadline)):
+        plans = {step[2]: step for step in steps}
+        stale = False
+        for i, (_, _, direction, _, _) in enumerate(steps):
+            if stale:
+                refreshed = _climb_steps(
+                    ex, state, origin, dest, (step[2] for step in steps[i:]),
+                    allow_edits=allow_edits, placed=placed, dimension=dim,
+                )
+                plans = {step[2]: step for step in refreshed}
+                stale = False
+            if direction not in plans:
                 continue
+            _, _, _, fill, obstacles = plans[direction]
+            if obstacles:
+                stale = True
+                if not (yield from _clear_climb_obstacles(ex, state, obstacles, origin, check, deadline)):
+                    continue
             if fill:
                 state.refresh_inventory(ex.client)
                 if total_placeable(state) < len(fill) and cuts_left:
+                    stale = True
                     cuts_left -= (yield from _collect_fill(ex, state, check, deadline, max_cuts=cuts_left))
                 if total_placeable(state) < len(fill):
                     continue
                 for p in fill:
                     st = check()
-                    b = observe_block(ex, p, force=True)
+                    b = terrain_block(ex.client, p, force=True, dimension=dim, need_props=True,
+                                      reason="放置登阶踏步前重新核实该格为空气")
                     if (monotonic() >= deadline or block_cell(st["pos"]) != origin or nav._wet(st)
                             or st.get("on_ground") is not True or _protected(state, p) or nav._wet_block(b)
                             or bare(b.get("name")) not in _OPEN or nav.overlaps_player_aabb(st["pos"], p)
@@ -475,6 +595,7 @@ def _ascending(ex, state, dest, arrived, check, allow_edits, deadline, *, st):
             if fill:
                 break  # Don't start building another tread after a failed built step.
             if result is False and i + 1 < len(steps):
+                stale = True
                 st = check()
                 if block_cell(st["pos"]) != origin or st.get("on_ground") is not True or nav._wet(st):
                     return False
@@ -528,7 +649,9 @@ def _short_climb_approach(ex, state, goal, check, deadline):
         x, _, z = block_cell(st["pos"])
         corridor = nav._corridor_waypoints(st["pos"], goal, 2.5, grade=(-1, 1))
         candidates = [p for p in corridor if abs(p[0] - x) + abs(p[2] - z) == 1]
-        landing = nav._stand_waypoint(ex, state, str(st.get("dimension") or "overworld"), candidates)
+        landing = nav._stand_waypoint(
+            ex, state, str(st.get("dimension") or "overworld"), candidates, reason="登阶近接核验前方相邻站位",
+        )
         if landing is None or monotonic() >= deadline:
             break
         card_hit("C-423", "分段无路点，短控靠近已观测的干地廊道")
@@ -564,16 +687,21 @@ def _descending(ex, state, dest, arrived, check, allow_edits, deadline):
         edges = [c for c in edges if c not in visited and math.dist(_center(c), dest) <= math.dist(_center(origin), dest) + 0.8]
         edges.sort(key=lambda c: (c[1] == y, math.dist(_center(c), dest)))
         dim = str(state.st.get("dimension") or "overworld")
+        reason = "逐级下坡沿近邻批量观察低一级与同层站位"
+        names = None
         moved = False
         for cell in edges:
             if monotonic() >= deadline:
                 return False
-            if not nav._stand_waypoint(ex, state, dim, [cell]):
+            if names is None:
+                names = nav._stance_sections(ex, dim, edges, reason=reason)
+            if not nav._stand_waypoint(ex, state, dim, [cell], names=names, reason=reason):
                 continue
             if (yield from nav_control.control_step_to(ex, state, _center(cell), max_steps=2)):
                 card_hit("C-405", "下坡优先走已确认的下一级或同层旁格，不先挖路")
                 moved = True
                 break
+            names = None
             st = check()
             if block_cell(st["pos"]) != origin or st.get("on_ground") is not True or nav._wet(st):
                 return False
@@ -687,8 +815,10 @@ def move_or_fallback(
     if err is not None:
         event("unreachable", False, start, str(err))
         return failed(err)
-    b = observe_block(ex, cell)
+    reason = "近接选路前核验目标格的液体、含水和净空"
     dim = str(st.get("dimension") or "overworld")
+    b = terrain_block(ex.client, cell, cache=voxel_cache_for(state), dimension=dim,
+                      reason=reason, need_props=True, opaque=False)
     if (nav._wet_block(b) or bare(b.get("name")) in ("lava", "flowing_lava")
             or fire_landing_blocked(ex, state, cell, dim)):
         err = unreachable("目标为流体或火格")
@@ -712,7 +842,8 @@ def move_or_fallback(
     segmented = segment_needed and not local_high
     if local_high and segment_needed:
         card_hit("C-405", "目标高差可局部爬升，跳过对高处终点的分段寻路")
-    if segmented or hint == "ok" or known:
+    try_pathfinder = segmented or hint == "ok" or known
+    if try_pathfinder:
         try:
             remaining = budget
             if segmented:
@@ -772,6 +903,9 @@ def move_or_fallback(
 
     if not nav._wet(st):
         goal = dest
+        if rng >= 1 and try_pathfinder:
+            b = terrain_block(ex.client, cell, dimension=dim, force=True, need_props=True, opaque=False,
+                              reason="寻路后重新核验目标净空以决定是否改走旁格")
         if rng >= 1 and not is_clear_space(b) and b.get("name"):
             stance = log_base_stance(ex, state, cell, protected=lambda _: False)
             if stance is not None and _fits(stance, dest, rng):

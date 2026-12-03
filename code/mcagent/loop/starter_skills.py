@@ -70,7 +70,8 @@ from ..skills.sightline import (
 )
 from ..skills.survival import _on_ground
 from ..skills.surface_return import pack_mine_table
-from ..skills.voxel_cache import client_get_blocks_batch, get_cached_blocks
+from ..skills.terrain_scan import OCCLUDED, has_terrain_view, section_block, section_names, terrain_blocks
+from ..skills.voxel_cache import has_batch_get_blocks
 from ..skills.workstations import reclaim_field_station
 from ..skills.world_memo import WorldResourceMemo, memo_for, reset_all_world_memos, structure_tags_for
 from . import wood_canopy
@@ -230,12 +231,27 @@ def _get_block(ex: "Executor", vc, pos, dim: str = "overworld", *, force: bool =
     return vc.get_block(ex.client, pos, dimension=dim, force=force) if vc is not None else ex.client.get_block(pos)
 
 
-def _prefetch_blocks(ex: "Executor", vc, positions, dim: str = "overworld") -> None:
-    if vc is None:
-        return
-    from ..skills.voxel_cache import has_batch_get_blocks
-    if has_batch_get_blocks(getattr(ex, "client", None)):
+def _scan_block(ex: "Executor", vc, pos, dim, names, *, opaque=False, need_props=False, force=False):
+    """Use phase evidence first, retaining the caller's original single-read error policy."""
+    if (block := section_block(names, block_cell(pos), opaque=opaque, need_props=need_props)) is not None:
+        return block
+    if issubclass(type(ex.client), Client):
+        return ex.client._read_block(pos, use_cache=not force, terrain_fallback=True)
+    if need_props and vc is not None:
+        return vc.get_block(ex.client, pos, dimension=dim, force=force, require_snapshot=True)
+    return _get_block(ex, vc, pos, dim, force=force)
+
+
+def _snow_layers(name: str) -> bool:
+    return name == "snow"
+
+
+def _prefetch_blocks(ex: "Executor", vc, positions, dim: str, *, reason: str):
+    if has_terrain_view(ex.client):
+        return section_names(ex.client, positions, dimension=dim, reason=reason)
+    if vc is not None and has_batch_get_blocks(ex.client):
         vc.get_blocks_batch(ex.client, positions, dimension=dim)
+    return {}
 
 
 def _record_known_table(pos) -> None:
@@ -353,28 +369,47 @@ def _run_nav_recovery(
     return math.dist(after, before_pos) >= min_displacement, after
 
 
-def _probe_block_name(ex: "Executor", pos: list, vc=None, dim: str = "overworld", *, force: bool = False) -> Optional[str]:
+def _probe_block_name(
+    ex: "Executor", pos, vc=None, dim: str = "overworld", *, force: bool = False,
+    names=None, reason: str | None = None,
+) -> Optional[str]:
     """只读查询目标格方块名；未加载或未就绪时返回 None。"""
     try:
+        if reason is not None:
+            names = section_names(ex.client, (block_cell(pos),), dimension=dim, reason=reason, force=force)
+        if names is not None:
+            name = names.get(block_cell(pos))
+            if name and name != OCCLUDED:
+                return bare(name)
         if force and isinstance(ex.client, Client):
-            return bare(ex.client.get_block(pos, use_cache=False).get("name"))
-        return bare(_get_block(ex, vc, pos, dim, force=force).get("name"))
+            block = ex.client.get_block(pos, use_cache=False)
+        elif names is not None:
+            block = _scan_block(ex, vc, pos, dim, names, force=force)
+        else:
+            block = _get_block(ex, vc, pos, dim, force=force)
+        name = bare(block.get("name"))
+        return None if name in (OCCLUDED, "unknown") else name
     except ApiError as e:
         if e.code in ("not_loaded", "not_ready"):
             return None
         raise
 
 
-def _touches_fluid(ex: "Executor", pos, *, vc=None, dim: str = "overworld") -> bool:
-    """检查六邻面和上方两层的侧邻；缺少方块观测时不能确认干燥。"""
+def _fluid_cells(pos):
     x, y, z = block_cell(pos)
-    cells = [(x, y - 1, z), (x, y + 1, z)]
-    cells.extend((x + dx, y + dy, z + dz) for dy in (0, 1, 2) for dx, dz in CARDINALS)
-    blocks = (
-        vc.get_blocks_batch(ex.client, cells, dimension=dim, require_snapshot=True)
-        if vc is not None else client_get_blocks_batch(ex.client, cells)
+    return ((x, y - 1, z), (x, y + 1, z),
+            *((x + dx, y + dy, z + dz) for dy in (0, 1, 2) for dx, dz in CARDINALS))
+
+
+def _touches_fluid(ex: "Executor", pos, *, vc=None, dim: str = "overworld", names=None, force=False) -> bool:
+    """检查六邻面和上方两层的侧邻；缺少方块观测时不能确认干燥。"""
+    cells = _fluid_cells(pos)
+    blocks = terrain_blocks(
+        ex.client, cells, cache=vc, dimension=dim, names=names, force=force, opaque=False,
+        need_props=True, require_snapshot=True, reason="采石核对邻域流体及含水方块",
     )
-    return any(not block.get("name") or matches_fluid(block) for block in blocks.values())
+    return any(not (block := blocks.get(cell)) or bare(block.get("name")) in ("", OCCLUDED, "unknown")
+               or matches_fluid(block) for cell in cells)
 
 
 def _clear_los(
@@ -407,10 +442,17 @@ def _clear_los(
         ))
     cur, tcell, eye = st.get("pos") or state.pos, (int(target[0]), int(target[1]), int(target[2])), eye_pos(st)
     ecell, cleared = (math.floor(eye[0]), math.floor(eye[1]), math.floor(eye[2])), 0
-    for cell in voxel_line_cells(eye, block_center(tcell)):
+    ray = voxel_line_cells(eye, block_center(tcell))
+    names = None
+    for cell in ray:
         if cleared >= max_clear or cell in (ecell, tcell):
             continue
-        bname = _probe_block_name(ex, list(cell), vc=vc, dim=dim)
+        if names is None:
+            names = section_names(ex.client, (at for at in ray if at not in (ecell, tcell)),
+                                  dimension=dim, reason="开局备用清障射线")
+        bname = _probe_block_name(ex, list(cell), vc=vc, dim=dim, names=names)
+        if names.get(cell) == bname and bname in _SOFT_LOS_BLOCKS:
+            bname = _probe_block_name(ex, list(cell), vc=vc, dim=dim, force=True)
         if not bname or bname in AIR:
             continue
         if bname not in _SOFT_LOS_BLOCKS or _is_under_feet(cur, list(cell)) or protected_fn(cell):
@@ -422,6 +464,7 @@ def _clear_los(
                 ex, state, list(cell), collect=False, target_name=bname, allow_step=False, check_stance=check_stance,
             )
             cleared += 1
+            names = None
         except Replan as e:
             if (code := failure(e)[0]) in ("unreachable", "dig_timeout", "path_not_found"):
                 yield rec("dig", pos=list(cell), error_code=code)
@@ -490,60 +533,69 @@ def _beside_wood_shore(ex: "Executor", site: tuple[int, int, int]) -> bool:
     cells = [(x + dx, y + dy, z + dz) for dx, dz in CARDINALS for dy in (0, -1)]
     # Waterlogging on a solid neighbour alone doesn't make this a water route.
     return any(bare(block.get("name")) in _WOOD_WATER_BLOCKS
-               for block in client_get_blocks_batch(ex.client, cells, use_cache=False).values())
+               for block in terrain_blocks(ex.client, cells, force=True,
+                                           reason="补木核对岸边水面").values())
 
 
-def _is_submerged_wood_log(ex: "Executor", vc, pt: tuple[int, int, int], dim: str, *, force: bool = False) -> bool:
-    if bare(dim) != "overworld":
-        return False
+def _wood_water_cells(pt: tuple[int, int, int]):
     x, y, z = pt
     neighbors = [(x, y + 1, z), *((x + dx, y, z + dz) for dx, dz in CARDINALS)]
     if y <= 61:
         # 深水船体也可能只从底面露出；低海拔本身不是有水的证据。
         neighbors.append((x, y - 1, z))
-    blocks = (vc.get_blocks_batch(ex.client, neighbors, dimension=dim, force=force) if vc is not None
-              else client_get_blocks_batch(ex.client, neighbors, use_cache=not force))
+    return neighbors
+
+
+def _is_submerged_wood_log(
+    ex: "Executor", vc, pt: tuple[int, int, int], dim: str, *, force: bool = False, names=None,
+) -> bool:
+    if bare(dim) != "overworld":
+        return False
+    blocks = terrain_blocks(
+        ex.client, _wood_water_cells(pt), cache=vc, dimension=dim, force=force, names=names,
+        reason="补木核对原木邻水",
+    )
     return any(bare(block.get("name")) in _WOOD_WATER_BLOCKS for block in blocks.values())
 
 
-def _is_floating_canopy_log(ex: "Executor", vc, pt: tuple[int, int, int], dim: str) -> bool:
+def _is_floating_canopy_log(ex: "Executor", vc, pt: tuple[int, int, int], dim: str, *, names) -> bool:
     """检查原木是否悬空在真实地表上方 >=4 格（树干底部已被砍空，move_to(rng=3) 必然 stalled）。"""
     x, y, z = pt
-    for dy in (1, 2, 3, 4):
-        b = _probe_block_name(ex, [x, y - dy, z], vc=vc, dim=dim)
-        if not b or (b not in AIR and not b.endswith("_leaves")):
-            return False
-    for dy in range(5, 11):
-        b = _probe_block_name(ex, [x, y - dy, z], vc=vc, dim=dim)
-        if b and b not in AIR and not b.endswith("_leaves"):
+    for dy in range(1, 11):
+        cell = (x, y - dy, z)
+        name = _probe_block_name(ex, cell, vc=vc, dim=dim, names=names)
+        if dy <= 4:
+            if not name or (name not in AIR and not name.endswith("_leaves")):
+                return False
+        elif name and name not in AIR and not name.endswith("_leaves"):
             return True
     return False
 
 
+def _log_base_depth(y, cur) -> int:
+    return 16 if y > cur[1] + _WOOD_EXPAND_ABOVE else 8
+
+
 def _resolve_log_base(
-    ex: "Executor", state: "State", vc, pt: tuple[int, int, int], cur: list[float], dim: str,
+    ex: "Executor", vc, pt: tuple[int, int, int], cur: list[float], dim: str, *, names=None,
 ) -> tuple[tuple[int, int, int], Optional[str]]:
     """沿树干下探到最低一节原木，避免直接寻路高处树冠。"""
-    reach_mod = _reach_mod()
-    if reach_mod is not None and hasattr(reach_mod, "select_column_base"):
-        base = reach_mod.select_column_base(
-            ex.client, state, pt, match_names=ALL_LOGS, max_drop=16 if pt[1] > cur[1] + _WOOD_EXPAND_ABOVE else 8,
-        )
-        if isinstance(base, (list, tuple)) and len(base) >= 3:
-            bpt = (int(base[0]), int(base[1]), int(base[2]))
-            return bpt, _probe_block_name(ex, list(bpt), vc=vc, dim=dim) if bpt != pt else None
-    x, y, z, resolved_name = pt[0], pt[1], pt[2], None
-    for _ in range(16):
-        below = _probe_block_name(ex, [x, y - 1, z], vc=vc, dim=dim)
-        if below and below in ALL_LOGS:
-            y, resolved_name = y - 1, below
-        else:
+    x, y, z = pt
+    resolved_name = None
+    depth = _log_base_depth(y, cur)
+    if names is None:
+        names = section_names(ex.client, ((x, y - dy, z) for dy in range(1, depth + 1)),
+                              dimension=dim, reason="补木原木柱下探")
+    for _ in range(depth):
+        below = _probe_block_name(ex, [x, y - 1, z], vc=vc, dim=dim, names=names)
+        if below not in ALL_LOGS:
             break
+        y, resolved_name = y - 1, below
     return (x, y, z), resolved_name
 
 
 def _collect_live_woods(
-    ex: "Executor", state: "State", st: dict, cur: list[float], dim: str,
+    ex: "Executor", st: dict, cur: list[float], dim: str,
     memo: WorldResourceMemo, vc, cur_cell: tuple[int, int, int],
     bad_positions: set[tuple[int, int, int]], blocks: list,
     resolved_bases: dict[tuple[int, int, int], tuple[tuple[int, int, int], Optional[str]]],
@@ -552,6 +604,7 @@ def _collect_live_woods(
     cands: list[dict] = []
     live_keys: set[tuple[int, int, int]] = set()
     seen_pts: set[tuple[int, int, int]] = set()
+    names = None
     for b in blocks:
         p = b.get("pos") if isinstance(b, dict) else None
         if not (isinstance(p, list) and len(p) == 3):
@@ -566,7 +619,18 @@ def _collect_live_woods(
             pt, base_name = raw_pt, None
         else:
             if raw_pt not in resolved_bases:
-                resolved_bases[raw_pt] = _resolve_log_base(ex, state, vc, raw_pt, cur, dim)
+                if names is None:
+                    bases = (
+                        tuple(map(int, p)) for row in blocks
+                        if isinstance(row, dict) and isinstance(p := row.get("pos"), list) and _is_valid_pos3(p)
+                    )
+                    names = section_names(
+                        ex.client, ((x, y - dy, z) for x, y, z in bases
+                                    if (x, y, z) not in resolved_bases and (x, y, z) not in bad_positions
+                                    for dy in range(1, _log_base_depth(y, cur) + 1)),
+                        dimension=dim, reason="补木批量核对候选树干柱",
+                    )
+                resolved_bases[raw_pt] = _resolve_log_base(ex, vc, raw_pt, cur, dim, names=names)
             pt, base_name = resolved_bases[raw_pt]
         live_keys.add(pt)
         if pt in seen_pts:
@@ -761,10 +825,25 @@ def _dry_craft_stance(state: "State", st: dict) -> bool:
     )
 
 
-def _craft_floor(ex: "Executor", pos) -> bool:
-    x, _, z = block_cell(pos)
-    floor = observe_block(ex, (x, math.floor(pos[1] - 0.01), z), force=True)
-    return is_safe_solid_floor(floor) and not matches_fluid(floor)
+def _craft_floor(ex: "Executor", pos, *, block=None) -> bool:
+    if block is None:
+        x, _, z = block_cell(pos)
+        block = observe_block(ex, (x, math.floor(pos[1] - 0.01), z), force=True)
+    return is_safe_solid_floor(block) and not matches_fluid(block)
+
+
+def _craft_contact(ex: "Executor", st: dict, table, *, check_floor: bool) -> bool:
+    dim = _dim_of(st)
+    if check_floor:
+        x, _, z = block_cell(st["pos"])
+        cell = (x, math.floor(st["pos"][1] - 0.01), z)
+        names = section_names(ex.client, (cell, block_cell(table)), dimension=dim, force=True,
+                              reason="工作台换位核对干燥踏面和原台")
+        if not _craft_floor(ex, st["pos"], block=section_block(names, cell, opaque=False, need_props=True)):
+            return False
+    else:
+        names = None
+    return _probe_block_name(ex, table, dim=dim, force=True, names=names) == "crafting_table"
 
 
 def _craft_reposition(ex: "Executor", state: "State", st: dict, world: _TableWorld,
@@ -772,13 +851,23 @@ def _craft_reposition(ex: "Executor", state: "State", st: dict, world: _TableWor
     """Find a dry, continuous short walk or a single backed rise, with a visible table at the end."""
     x, y, z = block_cell(st["pos"])
     blocks: dict[_TableCell, dict] = {}
+    names = section_names(
+        ex.client, chain(((x, y + 2, z),),
+                         ((x + n * dx, y + dy, z + n * dz)
+                          for dx, dz in CARDINALS for n in (1, 2, 3) for dy in range(-1, 2)),
+                         ((x + dx, y + 2, z + dz) for dx, dz in CARDINALS)),
+        dimension=_dim_of(st), force=True, reason="工作台换位连续干地与净空",
+    )
 
     def read(cell: _TableCell) -> dict:
         if cell not in blocks:
-            blocks[cell] = observe_block(ex, cell, force=True)
+            block = section_block(names, cell, opaque=False, need_props=True)
+            blocks[cell] = observe_block(ex, cell, force=True) if block is None else block
         return blocks[cell]
 
     def clear(cell: _TableCell) -> bool:
+        if names.get(cell) == OCCLUDED:
+            return False
         block = read(cell)
         return is_clear_space(block) and not matches_fluid(block)
 
@@ -813,8 +902,8 @@ def _try_craft_reposition(ex: "Executor", state: "State", world: _TableWorld, ta
         raise Replan("合成卡停后受伤或世界状态已变化") from None
     if (is_night_pickaxe_window(st) or is_night_shelter_window(st)
             or shelter_at_stance(state, st) is not None or not hostile_clear(st, 8.0)
-            or not _dry_craft_stance(state, st) or not _craft_floor(ex, st["pos"])
-            or _probe_block_name(ex, table, force=True) != "crafting_table"):
+            or not _dry_craft_stance(state, st)
+            or not _craft_contact(ex, st, table, check_floor=True)):
         return None
     dest = _craft_reposition(ex, state, st, world, table)
     if dest is None:
@@ -898,8 +987,7 @@ def _craft_with_space(
                 card_hit("C-189", "同工作台同高失败脚格邻域仍在退避，跳过合成")
                 raise CraftTableStanceBlocked(until)
             if ((repositioned_to is not None and feet != repositioned_to)
-                    or ((verify_landing or repositioned_to is not None) and not _craft_floor(ex, st["pos"]))
-                    or _probe_block_name(ex, table_pos, force=True) != "crafting_table"
+                    or not _craft_contact(ex, st, table_pos, check_floor=verify_landing or repositioned_to is not None)
                     or not can_reach_block(ex, st, table_pos, reach=STATION_EYE_REACH, reject_waterlogged=True)):
                 if failed_until:
                     raise CraftTableStanceBlocked(failed_until)
@@ -1234,8 +1322,23 @@ def _jump_stalled_scout_step(
     lateral = z - iz if dx else x - ix
     if abs(lateral - 0.5) > 0.2 + 1e-9:
         return False
+    bx, bz = nx + dx, nz + dz
+    side = -1 if lateral < 0.5 else 1
+    names = section_names(
+        ex.client, chain(
+            ((ix, y, iz) for y in range(fy - 1, fy + 4)),
+            ((nx, y, nz) for y in range(fy, fy + 4)),
+            ((bx, y, bz) for y in range(fy + 1, fy + 4)),
+            ((x + side * abs(dz), y, z + side * abs(dx))
+             for x, z in ((ix, iz), (nx, nz), (bx, bz)) for y in range(fy, fy + 4)
+             if abs(lateral - 0.5) > 0.15),
+        ),
+        dimension=_dim_of(st), force=True, reason="侦察卡步跳跃核对稳定踏面与侧翼",
+    )
 
-    def read(x: int, y: int, z: int) -> str:
+    def read(x: int, y: int, z: int, *, opaque: bool = False) -> str:
+        if (name := names.get((x, y, z))) and (opaque or name != OCCLUDED):
+            return bare(name)
         return bare(ex.client.get_block([x, y, z], use_cache=False).get("name"))
 
     def stable(name: str) -> bool:
@@ -1244,11 +1347,10 @@ def _jump_stalled_scout_step(
     def benign(name: str) -> bool:
         return name in AIR or stable(name)
 
-    bx, bz = nx + dx, nz + dz
     try:
         if not (stable(read(ix, fy - 1, iz)) and stable(read(nx, fy, nz)) and stable(read(bx, fy + 1, bz))):
             return False
-        if any(read(x, y, z) not in AIR for x, y, z in (
+        if any(read(x, y, z, opaque=True) not in AIR for x, y, z in (
             (ix, fy, iz), (ix, fy + 1, iz), (ix, fy + 2, iz), (nx, fy + 1, nz), (nx, fy + 2, nz),
         )):
             return False
@@ -1258,7 +1360,6 @@ def _jump_stalled_scout_step(
             return False
         # /status rounds to 0.1; at a reported 0.3/0.7 the 0.6-wide body may overlap the flank.
         if abs(lateral - 0.5) > 0.15:
-            side = -1 if lateral < 0.5 else 1
             if not all(benign(read(x + side * abs(dz), y, z + side * abs(dx)))
                        for x, z in ((ix, iz), (nx, nz), (bx, bz)) for y in range(fy, fy + 4)):
                 return False
@@ -1430,7 +1531,9 @@ class ScoutIsland(Skill):
         if overworld and (edges := memo.void_edges(dimension=dim)):
             if st.get("on_ground") and any(math.hypot(cur[0] - x, cur[2] - z) <= 10.0 for x, z in edges):
                 x, y, z = map(math.floor, cur)
-                if is_safe_solid_floor(_probe_block_name(ex, [x, y - 1, z], anchor_cache, dim)):
+                if is_safe_solid_floor(_probe_block_name(
+                    ex, [x, y - 1, z], anchor_cache, dim, reason="侦察立足地面撤销虚空边界",
+                )):
                     memo.prune_void_edges_near(cur, dimension=dim)
             for block in land_blocks:
                 p = block.get("pos")
@@ -1592,7 +1695,7 @@ class ScoutIsland(Skill):
             ):
                 return False
             ix, fy, iz = map(math.floor, cur)
-            support = _probe_block_name(ex, [ix, fy - 1, iz], dim=dim)
+            support = _probe_block_name(ex, [ix, fy - 1, iz], dim=dim, reason="侦察树冠短降起点叶片")
             if not support or not support.endswith("_leaves"):
                 return False
             checked_canopy = True
@@ -1604,32 +1707,41 @@ class ScoutIsland(Skill):
             # Two cardinal steps at most; an intermediate cell must be level and have its own floor.
             columns = [(ix + dx, iz + dz) for dx in range(-2, 3) for dz in range(-2, 3)
                        if 1 <= abs(dx) + abs(dz) <= 2]
-            blocks = client_get_blocks_batch(
-                ex.client, [(x, y, z) for x, z in columns for y in range(fy - 4, fy + 2)], use_cache=False,
-            )
-            levels: dict[tuple[int, int], int] = {}
-            for x, z in columns:
-                if not is_clear_space(blocks.get((x, fy + 1, z))):
-                    continue
-                for y in range(fy, fy - 5, -1):
-                    block = blocks.get((x, y, z))
-                    if is_clear_space(block):
+
+            def descent_levels() -> dict[tuple[int, int], int]:
+                blocks = terrain_blocks(
+                    ex.client, ((x, y, z) for x, z in columns for y in range(fy - 4, fy + 2)),
+                    dimension=dim, force=True, opaque=False, need_props=_snow_layers, reason="侦察树冠短降路线",
+                )
+                levels = {}
+                for x, z in columns:
+                    if not is_clear_space(blocks.get((x, fy + 1, z))):
                         continue
-                    name = bare((block or {}).get("name"))
-                    if y < fy and (name.endswith("_leaves") or name in SAFE_GROUND and name not in _SCOUT_UNSTABLE_STEP_FLOORS):
-                        if not _is_protected((x, y + 1, z)):
-                            levels[x, z] = y + 1
-                    break
+                    for y in range(fy, fy - 5, -1):
+                        block = blocks.get((x, y, z))
+                        if is_clear_space(block):
+                            continue
+                        name = bare((block or {}).get("name"))
+                        if y < fy and (name.endswith("_leaves")
+                                       or name in SAFE_GROUND and name not in _SCOUT_UNSTABLE_STEP_FLOORS):
+                            if not _is_protected((x, y + 1, z)):
+                                levels[x, z] = y + 1
+                        break
+                return levels
 
             dirs = ((1, 0), (-1, 0), (0, 1), (0, -1))
-            drops: set[tuple[int, int, int]] = set()
-            for dx, dz in dirs:
-                x, z = ix + dx, iz + dz
-                if (level := levels.get((x, z))) == fy:
-                    drops.update((x + ax, y, z + az) for ax, az in dirs
-                                 if (y := levels.get((x + ax, z + az))) is not None and y < fy)
-                elif level is not None:
-                    drops.add((x, level, z))
+
+            def drop_cells(levels):
+                for dx, dz in dirs:
+                    x, z = ix + dx, iz + dz
+                    if (level := levels.get((x, z))) == fy:
+                        yield from ((x + ax, y, z + az) for ax, az in dirs
+                                    if (y := levels.get((x + ax, z + az))) is not None and y < fy)
+                    elif level is not None:
+                        yield x, level, z
+
+            levels = descent_levels()
+            drops = set(drop_cells(levels))
 
             def descent_order(p):
                 if handoff is None:
@@ -1643,7 +1755,14 @@ class ScoutIsland(Skill):
                     ) else 2
                 return progress, p[1], abs(p[0] - ix) + abs(p[2] - iz), p
 
+            usable = drops
             for x, y, z in sorted(drops, key=descent_order)[:3]:
+                if usable is None:
+                    usable = set(drop_cells(descent_levels()))
+                if (x, y, z) not in usable:
+                    continue
+                if has_terrain_view(ex.client):
+                    usable = None
                 dest = [x + 0.5, float(y), z + 0.5]
                 try:
                     moved = _bounded_move_to(ex, dest, rng=0.4, timeout=8.0)
@@ -1692,8 +1811,10 @@ class ScoutIsland(Skill):
             if start_y >= 62.0 and not has_higher_goal:
                 ix, fy, iz = block_cell(cur)
                 sides = [(ix + dx, iz + dz) for dx, dz in CARDINALS]
-                walls = get_cached_blocks(
-                    ex, [(x, y, z) for x, z in sides for y in (fy, fy + 1)], state=state, dimension=dim,
+                walls = terrain_blocks(
+                    ex.client, ((x, y, z) for x, z in sides for y in (fy, fy + 1)),
+                    cache=_voxel_cache(state), dimension=dim, opaque=False, require_snapshot=True,
+                    reason="侦察地表三面坑壁",
                 )
                 if sum(any(bare(walls.get((x, y, z), {}).get("name")) in _SCOUT_PIT_WALLS
                            for y in (fy, fy + 1)) for x, z in sides) < 3:
@@ -1723,6 +1844,33 @@ class ScoutIsland(Skill):
                 else target_y + 3.5
             )
 
+            def cardinal_cells(x, y, z, depths, heights):
+                return ((x + dx * d, y + h, z + dz * d)
+                        for dx, dz in CARDINALS for d in depths for h in heights)
+
+            names = {}
+
+            def material(pos):
+                return bare(_scan_block(ex, vc, pos, dim, names).get("name", ""))
+
+            def clear_at(x, y, z):
+                return is_clear_space(_scan_block(ex, vc, [x, y, z], dim, names,
+                                                  opaque=True, need_props=_snow_layers))
+
+            def corridor(x, y, z, dx, dz, length):
+                for k in range(1, length + 1):
+                    px, pz = x + dx * k, z + dz * k
+                    mid_b = clear_at(px, y, pz)
+                    mid_h = clear_at(px, y + 1, pz)
+                    mid_f = material([px, y - 1, pz])
+                    if not (mid_f and mid_f not in AIR and mid_f not in unsafe and mid_b and mid_h):
+                        break
+                    yield k
+
+            def step_cells(x, y, z, dirs):
+                yield x, y + 2, z
+                yield from ((x + dx, y + h, z + dz) for dx, dz in dirs for h in range(4))
+
             # 若身处已知保护区（禁挖禁放），先沿远离最近保护区中心的方向移出 6 格边界再开梯/搭路
             if _is_protected(cur, radius=6.0) and PROTECTED_ZONES:
                 nearest_p = min(PROTECTED_ZONES, key=lambda pt: math.hypot(cur[0] - pt[0], cur[2] - pt[1]))
@@ -1734,23 +1882,22 @@ class ScoutIsland(Skill):
                     key=lambda d: -(d[0] * ux + d[1] * uz),
                 )
                 ix0, fy0, iz0 = math.floor(cur[0]), math.floor(cur[1]), math.floor(cur[2])
+                exit_names = None
                 for dx, dz in ordered_dirs:
+                    if exit_names is None:
+                        exit_names = section_names(
+                            ex.client, cardinal_cells(ix0, fy0, iz0, range(1, 8), (-1, 0, 1)),
+                            dimension=dim, reason="侦察脱离保护区连续干地与净空",
+                        )
+                    names = exit_names
                     best_k = 0
-                    for k in range(1, 8):
-                        px, pz = ix0 + dx * k, iz0 + dz * k
-                        mid_b = _get_block(ex, vc, [px, fy0, pz], dim)
-                        mid_h = _get_block(ex, vc, [px, fy0 + 1, pz], dim)
-                        mid_f = bare(_get_block(ex, vc, [px, fy0 - 1, pz], dim).get("name", ""))
-                        if not (
-                            mid_f and mid_f not in AIR and mid_f not in unsafe
-                            and is_clear_space(mid_b) and is_clear_space(mid_h)
-                        ):
-                            break
-                        best_k = k
+                    for best_k in corridor(ix0, fy0, iz0, dx, dz, 7):
+                        px, pz = ix0 + dx * best_k, iz0 + dz * best_k
                         if not _is_protected([px + 0.5, float(fy0), pz + 0.5], radius=6.0):
                             break
                     if best_k >= 1:
                         exit_dest = [ix0 + dx * best_k + 0.5, float(fy0), iz0 + dz * best_k + 0.5]
+                        exit_names = None
                         try:
                             moved_p = _bounded_move_to(ex, exit_dest, rng=0.4)
                         except Replan as e:
@@ -1776,13 +1923,13 @@ class ScoutIsland(Skill):
                 if (_is_protected([nx, fy, nz])
                         or any(_is_protected([nx, fy + k, nz], state=state) for k in (1, 2))):
                     return False
-                floor_n = bare(_get_block(ex, vc, [nx, fy, nz], dim).get("name", ""))
+                floor_n = material([nx, fy, nz])
                 if not floor_n or floor_n in AIR or floor_n in unsafe:
                     return False
-                roof_n = bare(_get_block(ex, vc, [nx, fy + 3, nz], dim).get("name", ""))
-                head_n = bare(_get_block(ex, vc, [ix, fy + 2, iz], dim).get("name", ""))
-                s1_n = bare(_get_block(ex, vc, [nx, fy + 1, nz], dim).get("name", ""))
-                s2_n = bare(_get_block(ex, vc, [nx, fy + 2, nz], dim).get("name", ""))
+                roof_n = material([nx, fy + 3, nz])
+                head_n = material([ix, fy + 2, iz])
+                s1_n = material([nx, fy + 1, nz])
+                s2_n = material([nx, fy + 2, nz])
                 if roof_n in liquids or any(bn in unsafe for bn in (head_n, s1_n, s2_n)):
                     return False
                 if head_n and head_n not in AIR and _is_protected([ix, fy + 2, iz], state=state):
@@ -1816,14 +1963,16 @@ class ScoutIsland(Skill):
                 if last_stair_dir in dir_order:
                     dir_order.remove(last_stair_dir)
                     dir_order.insert(0, last_stair_dir)
-                _prefetch_blocks(
-                    ex, vc,
-                    [[ix, fy + 2, iz]] + [
-                        [ix + dx, fy + k, iz + dz]
-                        for dx, dz in dir_order for k in (0, 1, 2, 3)
-                    ],
-                    dim,
-                )
+                if has_terrain_view(ex.client):
+                    names = section_names(
+                        ex.client, chain(step_cells(ix, fy, iz, dir_order),
+                                         cardinal_cells(ix, fy, iz, range(1, 5), range(-1, 4))),
+                        dimension=dim, reason="侦察挖阶梯候选和接近路线",
+                    )
+                else:
+                    names = _prefetch_blocks(
+                        ex, vc, list(step_cells(ix, fy, iz, dir_order)), dim, reason="侦察挖阶梯相邻候选",
+                    )
                 for allow_fs in (False, True):
                     for dx, dz in dir_order:
                         if _valid_step_dir(ix, fy, iz, dx, dz, bool(pick), allow_falling_solid=allow_fs):
@@ -1836,27 +1985,24 @@ class ScoutIsland(Skill):
                 if chosen_dir is None:
                     # 凹坑中央四邻均为空时，沿四向扫描 1~3 格内的坑壁并先贴近再向上挖阶梯；
                     # 先找非流沙/砂砾顶，若四向全为沙/砂砾坑则降级允许向沙/砂砾方向开凿。
+                    approach_names = names
                     for allow_fs in (False, True):
                         for step_dist in (1, 2, 3):
                             for dx, dz in dir_order:
+                                if approach_names is None:
+                                    approach_names = section_names(
+                                        ex.client, cardinal_cells(ix, fy, iz, range(1, 5), range(-1, 4)),
+                                        dimension=dim, reason="侦察坑内接近可开凿阶梯",
+                                    )
+                                names = approach_names
                                 mx, mz = ix + dx * step_dist, iz + dz * step_dist
                                 if not _valid_step_dir(mx, fy, mz, dx, dz, bool(pick), allow_falling_solid=allow_fs):
                                     continue
-                                path_clear = True
-                                for k in range(1, step_dist + 1):
-                                    px, pz = ix + dx * k, iz + dz * k
-                                    mid_b = _get_block(ex, vc, [px, fy, pz], dim)
-                                    mid_h = _get_block(ex, vc, [px, fy + 1, pz], dim)
-                                    mid_f = bare(_get_block(ex, vc, [px, fy - 1, pz], dim).get("name", ""))
-                                    if not (
-                                        mid_f and mid_f not in AIR and mid_f not in unsafe
-                                        and is_clear_space(mid_b) and is_clear_space(mid_h)
-                                    ):
-                                        path_clear = False
-                                        break
+                                path_clear = max(corridor(ix, fy, iz, dx, dz, step_dist), default=0) == step_dist
                                 if not path_clear:
                                     continue
                                 step_dest = [mx + 0.5, float(fy), mz + 0.5]
+                                approach_names = None
                                 try:
                                     moved_m = _bounded_move_to(ex, step_dest, rng=0.4)
                                 except Replan as e:
@@ -1867,6 +2013,11 @@ class ScoutIsland(Skill):
                                 _check_local_action(moved_m)
                                 st, cur = _refresh_stance(ex, state)
                                 ix, fy, iz = math.floor(cur[0]), math.floor(cur[1]), math.floor(cur[2])
+                                names = section_names(
+                                    ex.client, chain(step_cells(ix, fy, iz, ((dx, dz),)),
+                                                     step_cells(mx, fy, mz, ((dx, dz),)) if step_dist == 1 else ()),
+                                    dimension=dim, reason="侦察贴壁移动后重新选阶",
+                                )
                                 if _valid_step_dir(ix, fy, iz, dx, dz, bool(pick), allow_falling_solid=allow_fs):
                                     chosen_dir = (ix + dx, fy, iz + dz)
                                     overhead_cells = [[ix, fy + 2, iz]]
@@ -1887,13 +2038,27 @@ class ScoutIsland(Skill):
                 nx, fy, nz = chosen_dir
                 dig_targets = [
                     p for p in (*overhead_cells, [nx, fy + 1, nz], [nx, fy + 2, nz])
-                    if (bn := bare(_get_block(ex, vc, p, dim).get("name", ""))) and bn not in AIR
+                    if (bn := material(p)) and bn not in AIR
                 ]
                 if dig_targets and pick and bare((state.st.get("held") or {}).get("name")) != pick:
                     yield rec("equip", ex.equip(pick, "hand"), item=pick)
                     st, cur = _refresh_stance(ex, state)
                 stair_dig_aborted = False
-                for dig_pos in dig_targets:
+                dig_names = names
+                for i, dig_pos in enumerate(dig_targets):
+                    if dig_names is None:
+                        dig_names = section_names(
+                            ex.client, (block_cell(p) for p in dig_targets[i:]),
+                            dimension=dim, force=True, reason="侦察挖阶后重新核对剩余挖掘格",
+                        )
+                    if i:
+                        name = bare(_scan_block(ex, vc, dig_pos, dim, dig_names, force=True).get("name"))
+                        if name in AIR:
+                            continue
+                        if not name or name in unsafe or (not pick and not _is_soft(name)):
+                            stair_dig_aborted = True
+                            break
+                    dig_names = None
                     try:
                         # 挖脱困阶梯一律 collect=False，避免官方服每挖一块额外触发 2~5s 捡掉落物寻路
                         yield from nav.dig_with_recovery(ex, state, dig_pos, collect=False)
@@ -1984,6 +2149,7 @@ class ScoutIsland(Skill):
                     pick_h = best_pickaxe(state)
                     allowed_harvest = harvestable_placeable | (pickaxe_harvestable if pick_h else set())
                     harvested = 0
+                    harvest_names = None
                     for dy_off in (0, -1):
                         if harvested >= 3:
                             break
@@ -1993,19 +2159,30 @@ class ScoutIsland(Skill):
                             hp = [ix + dx, fy + dy_off, iz + dz]
                             if _is_protected(hp, state=state):
                                 continue
-                            hname = bare(_get_block(ex, vc, hp, dim).get("name", ""))
+                            if harvest_names is None:
+                                harvest_names = section_names(
+                                    ex.client, (
+                                        (ix + dx + ax, fy + dy, iz + dz + az)
+                                        for dx, dz in CARDINALS for ax, az in ((0, 0), *CARDINALS)
+                                        for dy in (-2, -1, 0, 1)
+                                    ),
+                                    dimension=dim, reason="侦察垫脚料材质及邻近流体",
+                                )
+                            names = harvest_names
+                            hname = material(hp)
                             if hname not in allowed_harvest:
                                 continue
                             if dy_off == -1:
-                                under_h = bare(_get_block(ex, vc, [hp[0], hp[1] - 1, hp[2]], dim).get("name", ""))
+                                under_h = material([hp[0], hp[1] - 1, hp[2]])
                                 if not under_h or under_h in AIR or under_h in unsafe:
                                     continue
                             near_liquid = any(
-                                bare(_get_block(ex, vc, [hp[0] + adx, hp[1] + ady, hp[2] + adz], dim).get("name", "")) in liquids
+                                material([hp[0] + adx, hp[1] + ady, hp[2] + adz]) in liquids
                                 for adx, ady, adz in ((0, 1, 0), (1, 0, 0), (-1, 0, 0), (0, 0, 1), (0, 0, -1))
                             )
                             if near_liquid:
                                 continue
+                            harvest_names = None
                             if hname in pickaxe_harvestable and pick_h and bare((state.st.get("held") or {}).get("name")) != pick_h:
                                 yield rec("equip", ex.equip(pick_h, "hand"), item=pick_h)
                                 st, cur = _refresh_stance(ex, state)
@@ -2027,8 +2204,16 @@ class ScoutIsland(Skill):
                 # 宽坑中央搭柱前先贴近坑壁（1~3 格内），确保搭到顶后可直接跨上坑沿而非悬在坑中央孤柱上
                 if total_placeable(state) > 0:
                     ix, fy, iz = math.floor(cur[0]), math.floor(cur[1]), math.floor(cur[2])
+
+                    def wall_route_names():
+                        return section_names(
+                            ex.client, cardinal_cells(ix, fy, iz, range(1, 5), (-1, 0, 1)),
+                            dimension=dim, reason="侦察搭柱前寻找连续干地与坑壁",
+                        )
+
+                    approach_names = names = wall_route_names()
                     adjacent_wall = any(
-                        (wn := bare(_get_block(ex, vc, [ix + dx, fy, iz + dz], dim).get("name", "")))
+                        (wn := material([ix + dx, fy, iz + dz]))
                         and wn not in AIR and wn not in unsafe
                         for dx, dz in ((1, 0), (-1, 0), (0, 1), (0, -1))
                     )
@@ -2036,25 +2221,18 @@ class ScoutIsland(Skill):
                         approached = False
                         for step_dist in (1, 2, 3):
                             for dx, dz in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+                                if approach_names is None:
+                                    approach_names = wall_route_names()
+                                names = approach_names
                                 wx, wz = ix + dx * (step_dist + 1), iz + dz * (step_dist + 1)
-                                wall_n = bare(_get_block(ex, vc, [wx, fy, wz], dim).get("name", ""))
+                                wall_n = material([wx, fy, wz])
                                 if not wall_n or wall_n in AIR or wall_n in unsafe:
                                     continue
-                                path_clear = True
-                                for k in range(1, step_dist + 1):
-                                    px, pz = ix + dx * k, iz + dz * k
-                                    mid_b = _get_block(ex, vc, [px, fy, pz], dim)
-                                    mid_h = _get_block(ex, vc, [px, fy + 1, pz], dim)
-                                    mid_f = bare(_get_block(ex, vc, [px, fy - 1, pz], dim).get("name", ""))
-                                    if not (
-                                        mid_f and mid_f not in AIR and mid_f not in unsafe
-                                        and is_clear_space(mid_b) and is_clear_space(mid_h)
-                                    ):
-                                        path_clear = False
-                                        break
+                                path_clear = max(corridor(ix, fy, iz, dx, dz, step_dist), default=0) == step_dist
                                 if not path_clear:
                                     continue
                                 wall_dest = [ix + dx * step_dist + 0.5, float(fy), iz + dz * step_dist + 0.5]
+                                approach_names = None
                                 try:
                                     moved_w = _bounded_move_to(ex, wall_dest, rng=0.4)
                                 except Replan as e:
@@ -2074,10 +2252,14 @@ class ScoutIsland(Skill):
                     if float(cur[1]) >= climb_cap_y - 0.2:
                         break
                     ix, fy, iz = math.floor(cur[0]), math.floor(cur[1]), math.floor(cur[2])
-                    head_blk = _get_block(ex, vc, [ix, fy + 2, iz], dim)
+                    names = section_names(
+                        ex.client, ((ix, fy + dy, iz) for dy in (2, 3)),
+                        dimension=dim, reason="侦察搭柱头顶净空及顶板",
+                    )
+                    head_blk = _scan_block(ex, vc, [ix, fy + 2, iz], dim, names, need_props=_snow_layers)
                     if not is_clear_space(head_blk):
                         head_name = bare(head_blk.get("name", ""))
-                        roof_above = bare(_get_block(ex, vc, [ix, fy + 3, iz], dim).get("name", ""))
+                        roof_above = material([ix, fy + 3, iz])
                         state.refresh_inventory(ex.client)
                         pick = best_pickaxe(state)
                         can_clear_head = (
@@ -2117,20 +2299,25 @@ class ScoutIsland(Skill):
                     # 已至少抬升 1 格后，先检查是否已触达非搭柱坑沿（高 1 格且上方两格净空）：跨出无需额外垫块
                     if _layer > 0:
                         stepped_rim = False
+                        rim_names = None
                         for dx, dz in ((1, 0), (-1, 0), (0, 1), (0, -1)):
                             rx, rz = ix + dx, iz + dz
                             if (rx, rz) in pillar_cols or _is_protected([rx, fy, rz]):
                                 continue
-                            rim_floor = bare(_get_block(ex, vc, [rx, fy, rz], dim).get("name", ""))
+                            if rim_names is None:
+                                rim_names = section_names(
+                                    ex.client, cardinal_cells(ix, fy, iz, (1,), (0, 1, 2)),
+                                    dimension=dim, reason="侦察搭柱跨出非搭柱坑沿",
+                                )
+                            names = rim_names
+                            rim_floor = material([rx, fy, rz])
                             if not rim_floor or rim_floor in AIR or rim_floor in unsafe:
                                 continue
-                            if not (
-                                is_clear_space(_get_block(ex, vc, [rx, fy + 1, rz], dim))
-                                and is_clear_space(_get_block(ex, vc, [rx, fy + 2, rz], dim))
-                            ):
+                            if not (clear_at(rx, fy + 1, rz) and clear_at(rx, fy + 2, rz)):
                                 continue
                             rim_dest = [rx + 0.5, float(fy + 1), rz + 0.5]
                             before_rim_y = float(cur[1])
+                            rim_names = None
                             try:
                                 moved_r = _bounded_move_to(ex, rim_dest, rng=0.4)
                             except Replan as e:
@@ -2154,31 +2341,37 @@ class ScoutIsland(Skill):
                         break
 
                     # 挑选相邻列构建 1 块或两列交替 2 块台阶
+                    names = section_names(
+                        ex.client, chain(
+                            cardinal_cells(ix, fy, iz, (1,), range(-2, 3)),
+                            ((ix + dx + ax, fy + 1, iz + dz + az)
+                             for dx, dz in CARDINALS for ax, az in CARDINALS),
+                        ),
+                        dimension=dim, reason="侦察交替垫脚列净空及支撑",
+                    )
                     step_options: list[tuple[tuple[int, int, int], int, int, list[list[int]]]] = []
                     for dx, dz in ((1, 0), (-1, 0), (0, 1), (0, -1)):
                         nx, nz = ix + dx, iz + dz
                         if _is_protected([nx, fy, nz]):
                             continue
                         if not (
-                            is_clear_space(_get_block(ex, vc, [nx, fy, nz], dim))
-                            and is_clear_space(_get_block(ex, vc, [nx, fy + 1, nz], dim))
-                            and is_clear_space(_get_block(ex, vc, [nx, fy + 2, nz], dim))
+                            clear_at(nx, fy, nz) and clear_at(nx, fy + 1, nz) and clear_at(nx, fy + 2, nz)
                         ):
                             continue
-                        below1_blk = _get_block(ex, vc, [nx, fy - 1, nz], dim)
+                        below1_blk = _scan_block(ex, vc, [nx, fy - 1, nz], dim, names, need_props=_snow_layers)
                         below1 = bare(below1_blk.get("name", ""))
                         place_seq: list[list[int]] = []
                         if below1 and below1 not in AIR and below1 not in unsafe:
                             place_seq = [[nx, fy, nz]]
                         elif is_clear_space(below1_blk) and not _is_protected([nx, fy - 1, nz]):
-                            below2 = bare(_get_block(ex, vc, [nx, fy - 2, nz], dim).get("name", ""))
+                            below2 = material([nx, fy - 2, nz])
                             if below2 and below2 not in AIR and below2 not in unsafe:
                                 place_seq = [[nx, fy - 1, nz], [nx, fy, nz]]
                         if not place_seq or avail_blocks < len(place_seq):
                             continue
                         is_partner = 0 if (_layer > 0 and (nx, nz) in pillar_cols) else 1
                         near_wall = 0 if any(
-                            (wn := bare(_get_block(ex, vc, [nx + wdx, fy + 1, nz + wdz], dim).get("name", "")))
+                            (wn := material([nx + wdx, fy + 1, nz + wdz]))
                             and wn not in AIR and wn not in unsafe
                             for wdx, wdz in ((1, 0), (-1, 0), (0, 1), (0, -1))
                         ) else 1
@@ -2190,7 +2383,10 @@ class ScoutIsland(Skill):
                         x, y, z = block_cell(cur)
                         below = [(x, y - 1, z), (x, y - 2, z)]
                         sides = [(x + dx, y - 1, z + dz) for dx, dz in CARDINALS]
-                        base = get_cached_blocks(ex, below + sides, state=state, dimension=dim)
+                        base = terrain_blocks(
+                            ex.client, below + sides, cache=vc, dimension=dim, opaque=False, require_snapshot=True,
+                            reason="侦察孤柱垫块材质与周围悬空",
+                        )
                         if (all(bare(base.get(p, {}).get("name")) in _SCOUT_PILLAR_BLOCKS for p in below)
                                 and sum(bare(base.get(p, {}).get("name")) in AIR for p in sides) >= 3):
                             card_hit("C-412", "脚下两格为垫块且三面悬空，停止续垫孤柱")
@@ -2304,8 +2500,10 @@ class ScoutIsland(Skill):
                             and not memo.is_near_void_edge(p, dimension=dim, margin=8.0)):
                         rims.append((x, y, z))
                 if rims:
-                    cells = get_cached_blocks(
-                        ex, [(x, y + dy, z) for x, y, z in rims for dy in (0, 1, 2)], state=state, dimension=dim,
+                    cells = terrain_blocks(
+                        ex.client, ((x, y + dy, z) for x, y, z in rims for dy in (0, 1, 2)),
+                        cache=_voxel_cache(state), dimension=dim, opaque=False, require_snapshot=True,
+                        need_props=_snow_layers, reason="侦察反复落回困点时的近处高沿",
                     )
                     rim_y = min((
                         y + 1.0 for x, y, z in rims
@@ -2503,20 +2701,31 @@ class ScoutIsland(Skill):
                     ))
                     near_order = True
 
-        # 预取头 16 个站位；早停后重用排序，但不把冷却扇区算入余下的验点预算。
-        shortlist = list(islice(_waypoints(), 16))
+        # The original verification and move limits also bound which anchors may be tried.
         vc_head = anchor_cache
-        if shortlist:
-            _prefetch_blocks(
-                ex, vc_head,
-                [[ch[0], ch[1] + dy, ch[2]] for _, ch, _ in shortlist for dy in (1, 2)],
-                dim,
-            )
+        probe_budget = 16
+        view_enabled = has_terrain_view(ex.client)
+
+        def anchor_head_cells(positions):
+            return ((ch[0], ch[1] + dy, ch[2]) for ch in positions for dy in (1, 2))
+
+        first = [ch for _, ch, _ in islice(_waypoints(), probe_budget)]
+
+        names = _prefetch_blocks(
+            ex, vc_head, list(anchor_head_cells(first)), dim, reason="侦察探索锚点批量净空",
+        )
         last_nav_err = None
         short_revisit = False
-        for ground, chosen, dest in islice(_waypoints(), 16):
+        for ground, chosen, dest in islice(_waypoints(), probe_budget):
+            if names is None:
+                names = section_names(
+                    ex.client, anchor_head_cells(chain((chosen,), (c[-1] for c in chain(cands, climb_cands)))),
+                    dimension=dim, reason="侦察移动后重新核对探索锚点净空",
+                )
             try:
-                if any(not is_clear_space(_get_block(ex, vc_head, [chosen[0], chosen[1] + dy, chosen[2]], dim)) for dy in (1, 2)):
+                if any(not is_clear_space(_scan_block(
+                    ex, vc_head, cell, dim, names, opaque=True, need_props=_snow_layers,
+                )) for cell in anchor_head_cells((chosen,))):
                     continue
             except ApiError as e:
                 if e.code == "not_loaded":
@@ -2532,6 +2741,8 @@ class ScoutIsland(Skill):
                     card_hit("C-427", "常规落脚路线没用上，尝试外环下坡")
             if ground in _SCOUT_BIOME_GROUND:
                 card_hit("C-366", "ScoutIsland 采用新增群系地表落脚点")
+            if view_enabled:
+                names = None
             try:
                 moved = yield from move_or_fallback(
                     ex, state, dest, purpose=self.name, rng=2, timeout=_STARTER_HOP_S,
@@ -2722,6 +2933,7 @@ class GatherWood(Skill):
         digs = 0
         vc = _voxel_cache(state)
         dim = _dim_of(st)
+        names = None
         for pos in candidates:
             st, cur = _refresh_night_starter_stance(ex, state, origin, radius=radius, min_health=hp)
             if _is_under_feet(cur, pos):
@@ -2730,6 +2942,7 @@ class GatherWood(Skill):
                 if moved or (vc and vc.is_unreachable(self.name, pos, dimension=dim)):
                     continue
                 moved = True
+                names = None
                 try:
                     result = ex.move_to(pos=pos, rng=2, timeout=4.0, retries=0, stop_on=("hurt", "death"))
                 except Replan as e:
@@ -2742,8 +2955,14 @@ class GatherWood(Skill):
                 st, cur = _refresh_night_starter_stance(ex, state, origin, radius=radius, min_health=hp)
                 if _is_under_feet(cur, pos) or not can_reach_block(ex, st, pos, reach=DIG_EYE_REACH):
                     continue
-            if (name := _probe_block_name(ex, pos)) not in ALL_LOGS:
+            if names is None:
+                names = section_names(
+                    ex.client, (block_cell(p) for p in candidates if eye_to_block_dist(st, p) <= DIG_EYE_REACH),
+                    dimension=dim, reason="夜间短程补木核对候选原木",
+                )
+            if (name := _probe_block_name(ex, pos, dim=dim, names=names)) not in ALL_LOGS:
                 continue
+            names = None
             yield from nav.prepare_wood_axe(ex, state)
             result = yield from nav.dig_with_recovery(
                 ex, state, pos, target_name=name, stop_on=("hurt", "death"), allow_step=False,
@@ -2861,7 +3080,7 @@ class GatherWood(Skill):
                 resolved_bases.clear()
                 dug_since_scan = False
             cands, _ = _collect_live_woods(
-                ex, state, st, cur, dim, memo, vc, cur_cell, bad_positions, cached_near_blocks, resolved_bases,
+                ex, st, cur, dim, memo, vc, cur_cell, bad_positions, cached_near_blocks, resolved_bases,
                 direct_only=wet,
             )
             if canopy_stalls:
@@ -2880,7 +3099,7 @@ class GatherWood(Skill):
                     cached_r64_blocks = scan_logs(64, st, dim)
                     reused_scan = False
                 expanded, live_keys = _collect_live_woods(
-                    ex, state, st, cur, dim, memo, vc, cur_cell, bad_positions, cached_r64_blocks, resolved_bases,
+                    ex, st, cur, dim, memo, vc, cur_cell, bad_positions, cached_r64_blocks, resolved_bases,
                 )
                 if canopy_stalls:
                     expanded = [b for b in expanded if not canopy_cooling(b["pos"])]
@@ -2941,7 +3160,7 @@ class GatherWood(Skill):
             t_key = (int(target[0]), int(target[1]), int(target[2]))
             if t_key[1] > cur[1] + _WOOD_MAX_BASE_RISE:
                 if from_memo:
-                    base, _ = _resolve_log_base(ex, state, vc, t_key, cur, dim)
+                    base, _ = _resolve_log_base(ex, vc, t_key, cur, dim)
                     if (base[1] <= cur[1] + _WOOD_MAX_BASE_RISE and base not in bad_positions
                             and not _is_under_feet(cur, base) and not _is_protected(base)
                             and not memo.is_blocked(base, dimension=dim, category="wood")
@@ -2955,19 +3174,32 @@ class GatherWood(Skill):
                     stale_memo_skips += 1
                     continue
 
-            if from_memo and eye_to_block_dist(st, target) <= 36.0:
-                probed = _probe_block_name(ex, target, vc=vc, dim=dim)
+            dist = eye_to_block_dist(st, target)
+            check_log = from_memo and dist <= 36.0
+            check_water = not wet and bare(dim) == "overworld"
+            check_canopy = dist > FAST_DIG_REACH
+            x, y, z = t_key
+            names = section_names(
+                ex.client, chain(
+                    (t_key,) if check_log else (),
+                    _wood_water_cells(t_key) if check_water else (),
+                    ((x, y - dy, z) for dy in range(1, 11)) if check_canopy else (),
+                ),
+                dimension=dim, reason="补木核对选中原木、邻水和树冠下方",
+            )
+            if check_log:
+                probed = _probe_block_name(ex, target, vc=vc, dim=dim, names=names)
                 if probed is not None and probed not in ALL_LOGS:
                     memo.mark_depleted(t_key, dimension=dim, category="wood")
                     bad_positions.add(t_key)
                     stale_memo_skips += 1
                     continue
-                if probed is None and eye_to_block_dist(st, target) <= DIG_EYE_REACH:
+                if probed is None and dist <= DIG_EYE_REACH:
                     bad_positions.add(t_key)
                     stale_memo_skips += 1
                     continue
 
-            if not wet and _is_submerged_wood_log(ex, vc, t_key, dim):
+            if check_water and _is_submerged_wood_log(ex, vc, t_key, dim, names=names):
                 card_hit("C-356", "观察到原木邻水，跳过并冷却沉船原木簇")
                 self._cool_move_target(
                     memo, vc, bad_positions, t_key, dim, "submerged_log", chosen["name"],
@@ -2977,8 +3209,7 @@ class GatherWood(Skill):
                 stale_memo_skips += 1
                 continue
 
-            if (eye_to_block_dist(st, target) > FAST_DIG_REACH
-                    and _is_floating_canopy_log(ex, vc, t_key, dim)):
+            if check_canopy and _is_floating_canopy_log(ex, vc, t_key, dim, names=names):
                 bad_positions.update((t_key[0], t_key[1] + dy, t_key[2]) for dy in range(5))
                 memo.mark_unreachable(
                     t_key, dimension=dim, category="wood", error_code="floating_canopy", block=chosen["name"],
@@ -2988,10 +3219,11 @@ class GatherWood(Skill):
                 continue
 
             attempts += 1
-            moved_for_target = False
-            remote_memo = from_memo and eye_to_block_dist(st, target) > 36.0
+            reobserve_target = False
+            remote_memo = from_memo and dist > 36.0
             if not wet and (remote_memo or not _can_dig_wood(ex, st, target)):
                 if not remote_memo and eye_to_block_dist(st, target) <= FAST_DIG_REACH:
+                    reobserve_target = True
                     yield from _clear_los(ex, state, st, target, max_clear=2, reach=FAST_DIG_REACH, vc=vc, dim=dim, soft_only=True)
                     st, cur = _refresh_stance(ex, state)
                     if nav._wet(st):
@@ -3015,6 +3247,7 @@ class GatherWood(Skill):
                             continue
                         if approach is not None:
                             card_hit("C-381", "高位原木改为接近已确认的干燥树干基部")
+                        reobserve_target = True
                         result = yield from move_or_fallback(
                             ex, state, approach if approach is not None else target,
                             purpose=self.name, rng=0.4 if approach is not None else 3, timeout=_STARTER_HOP_S,
@@ -3056,7 +3289,8 @@ class GatherWood(Skill):
                                 raise
                             x, y, z = move_site[1]
                             if any(wood_canopy.same_canopy(stall.origin, cur) for stall in canopy_stalls) or (
-                                (_probe_block_name(ex, (x, y - 1, z), vc=vc, dim=dim) or "").endswith("_leaves")
+                                (_probe_block_name(ex, (x, y - 1, z), vc=vc, dim=dim,
+                                                   reason="补木卡停后核对出发树冠") or "").endswith("_leaves")
                             ):
                                 canopy_origin = tuple(cur)
                         recovering = recover_stance or recover_step
@@ -3127,7 +3361,6 @@ class GatherWood(Skill):
                         reachable = True
                     else:
                         _check_local_action(result)
-                        moved_for_target = True
                         consecutive_stalls, move_stall_site = 0, None
                         no_path_cell, no_path_count = None, 0
                         st, cur = _refresh_stance(ex, state)
@@ -3152,11 +3385,13 @@ class GatherWood(Skill):
 
             target_name = chosen["name"]
             cached_target = reused_scan and not from_memo
-            if cached_target or (from_memo and moved_for_target):
+            if cached_target or reobserve_target:
                 if from_memo:
                     st, cur = _refresh_stance(ex, state)
-                # 复用扫描仅用来选目标；真正挖前确认该格仍是原木。
-                probed = _probe_block_name(ex, target, vc=vc, dim=dim, force=cached_target)
+                if _dim_of(st) != dim:
+                    continue
+                # 复用扫描或移动、清障后，真正挖前确认该格仍是原木。
+                probed = _probe_block_name(ex, target, vc=vc, dim=dim, force=True, reason="补木挖前复核原木")
                 if probed is not None and probed not in ALL_LOGS:
                     memo.mark_depleted(t_key, dimension=dim, category="wood")
                     bad_positions.add(t_key)
@@ -3567,8 +3802,8 @@ class CraftGear(Skill):
             memo.mark_reachable(pos, dimension=dim, category="station", block="crafting_table")
             _record_station(memo, "crafting_table", pos, dim)
 
-        def probe_table(pos: list, *, force: bool = False) -> Optional[str]:
-            name = _probe_block_name(ex, pos, force=force)
+        def probe_table(pos: list, *, force: bool = False, names=None) -> Optional[str]:
+            name = _probe_block_name(ex, pos, dim=dim, force=force, names=names)
             if name is not None and name != "crafting_table":
                 _forget_known_table(pos)
                 memo.mark_depleted(pos, dimension=dim, category="station")
@@ -3734,10 +3969,11 @@ class CraftGear(Skill):
                 card_hit("C-221", "矿道就地补镐已确认入包，交还目标规划")
 
         unconfirmed_tables: set[tuple[int, int, int]] = set()
+        local_table_names = None
 
-        def local_table_ready(pos: list) -> bool:
+        def local_table_ready(pos: list, *, names=None) -> bool:
             # 扫描结果和留台台账都可能过期；视线检查不验证终点方块的类型。
-            if probe_table(pos, force=True) != "crafting_table":
+            if probe_table(pos, force=True, names=names) != "crafting_table":
                 unconfirmed_tables.add(tuple(pos))
                 return False
             return can_reach_block(ex, st, pos, reach=STATION_EYE_REACH)
@@ -3747,7 +3983,15 @@ class CraftGear(Skill):
             tpos = tb["pos"]
             if eye_to_block_dist(st, tpos) > STATION_EYE_REACH:
                 break
-            if skip_cooled_table(tpos) or not local_table_ready(tpos):
+            if skip_cooled_table(tpos):
+                continue
+            if local_table_names is None:
+                local_table_names = section_names(
+                    ex.client, (block_cell(row["pos"]) for row in valid_tables
+                                if eye_to_block_dist(st, row["pos"]) <= STATION_EYE_REACH),
+                    dimension=dim, force=True, reason="工作台就地复用候选",
+                )
+            if not local_table_ready(tpos, names=local_table_names):
                 continue
             require_materials(assume_no_table=False)
             scope = state.world_scope()
@@ -3845,7 +4089,14 @@ class CraftGear(Skill):
             tb for tb in valid_tables
             if abs(float(tb["pos"][1]) - float(cur_pos_now[1])) <= _TABLE_APPROACH_MAX_HEIGHT
             and eye_to_block_dist(st, tb["pos"]) <= 16.0
-            and (not tb.get("from_memo") or _probe_block_name(ex, tb["pos"]) == "crafting_table")
+        ]
+        table_names = section_names(
+            ex.client, (block_cell(tb["pos"]) for tb in local_level_tables if tb.get("from_memo")),
+            dimension=dim, reason="工作台同高度台账核对",
+        )
+        local_level_tables = [
+            tb for tb in local_level_tables if not tb.get("from_memo")
+            or _probe_block_name(ex, tb["pos"], dim=dim, names=table_names) == "crafting_table"
         ]
         if (
             not night_starter
@@ -3876,6 +4127,7 @@ class CraftGear(Skill):
         active_table_pos = None
         stalled_approaches = 0
         place_after_cutoff = False
+        table_names = None
         for tb in valid_tables:
             tpos, from_memo = tb["pos"], bool(tb.get("from_memo"))
             if skip_cooled_table(tpos):
@@ -3886,7 +4138,13 @@ class CraftGear(Skill):
                 card_hit("C-313", "旧工作台高差过大，停止寻台并改为就地放台")
                 break
             if from_memo and eye_to_block_dist(st, tpos) <= 36.0:
-                probed = probe_table(tpos)
+                if table_names is None:
+                    table_names = section_names(
+                        ex.client, (block_cell(row["pos"]) for row in valid_tables if row.get("from_memo")
+                                    and eye_to_block_dist(st, row["pos"]) <= 36.0),
+                        dimension=dim, reason="工作台接近路线台账核对",
+                    )
+                probed = probe_table(tpos, names=table_names)
                 if probed is not None and probed != "crafting_table":
                     continue
                 if probed is None and eye_to_block_dist(st, tpos) <= STATION_EYE_REACH:
@@ -3894,6 +4152,7 @@ class CraftGear(Skill):
             if not can_reach_block(ex, st, tpos, reach=STATION_EYE_REACH):
                 if night_starter:
                     continue
+                table_names = None
                 try:
                     moved = yield from move_or_fallback(
                         ex, state, tpos, purpose=self.name, rng=2, timeout=30.0,
@@ -4027,8 +4286,10 @@ def _is_unsupported_stone_stance(ex: "Executor", cur: list[float], vc, dim: str)
         return False
     x, z = math.floor(cur[0]), math.floor(cur[2])
     under_y = math.floor(cur[1] - 0.01)
+    names = section_names(ex.client, ((x, under_y - depth, z) for depth in range(4)),
+                          dimension=dim, force=True, reason="采石挂起前核对脚下树冠与悬空")
     for depth in range(4):
-        name = _probe_block_name(ex, [x, under_y - depth, z], vc=vc, dim=dim, force=True)
+        name = _probe_block_name(ex, [x, under_y - depth, z], vc=vc, dim=dim, force=True, names=names)
         # 高度本身不算证据；高处直接踩在叶子上，或脚下四格都已确认无实底。
         if name and name.endswith("_leaves"):
             if depth == 0 and cur[1] >= 95.0:
@@ -4168,50 +4429,62 @@ class MineStone(Skill):
         self._require_pickaxe(state)
 
     @staticmethod
-    def _touches_lava(ex: "Executor", pos, vc=None, dim: str = "overworld") -> bool:
-        """检查目标方块六邻面及正上方 2 格是否紧邻岩浆，严禁挖破岩浆池引火烧身。"""
-        bx, by, bz = int(pos[0]), int(pos[1]), int(pos[2])
-        neighbors = (
-            [bx + 1, by, bz], [bx - 1, by, bz],
-            [bx, by, bz + 1], [bx, by, bz - 1],
-            [bx, by + 1, bz], [bx, by - 1, bz],
-        )
+    def _lava_cells(pos):
+        x, y, z = map(int, pos)
+        return ((x + 1, y, z), (x - 1, y, z), (x, y, z + 1), (x, y, z - 1), (x, y + 1, z), (x, y - 1, z))
+
+    @classmethod
+    def _touches_lava(cls, ex: "Executor", pos, vc=None, dim: str = "overworld", *, names=None, force=False) -> bool:
+        """检查目标方块六邻面是否紧邻岩浆，严禁挖破岩浆池引火烧身。"""
+        neighbors = cls._lava_cells(pos)
+        if names is None:
+            names = section_names(ex.client, neighbors, dimension=dim, force=force, reason="采石核对作业面邻接熔岩")
         for nb in neighbors:
-            name = bare(_get_block(ex, vc, nb, dim).get("name", ""))
+            name = bare(_scan_block(ex, vc, nb, dim, names, opaque=True, force=force).get("name"))
             if name in ("lava", "flowing_lava"):
                 return True
         return False
 
-    @classmethod
-    def _safe_stair_column(cls, ex, x, y, z, vc, dim, *, prev_cell=None, force=False) -> bool:
-        floor_pos, roof_pos = (x, y - 1, z), (x, y + 3, z)
-        cells = [floor_pos, roof_pos, *((x, y + dy, z) for dy in (0, 1, 2))]
+    @staticmethod
+    def _stair_cells(x, y, z, prev_cell=None):
+        cells = [(x, y - 1, z), (x, y + 3, z), *((x, y + dy, z) for dy in (0, 1, 2))]
         for dx, dz in CARDINALS:
             nx, nz = x + dx, z + dz
             if prev_cell is None or (nx, nz) != (prev_cell[0], prev_cell[2]):
                 cells.extend((nx, y + dy, nz) for dy in (0, 1, 2))
-        blocks = (
-            vc.get_blocks_batch(ex.client, cells, dimension=dim, force=force, require_snapshot=True)
-            if vc is not None else client_get_blocks_batch(ex.client, cells, use_cache=not force)
+        return cells
+
+    @classmethod
+    def _safe_stair_column(cls, ex, x, y, z, vc, dim, *, prev_cell=None, force=False) -> bool:
+        return cls._read_safe_stair_column(ex, x, y, z, vc, dim, prev_cell=prev_cell, force=force) is not None
+
+    @classmethod
+    def _read_safe_stair_column(cls, ex, x, y, z, vc, dim, *, prev_cell=None, force=False, names=None):
+        cells = cls._stair_cells(x, y, z, prev_cell)
+        floor_pos, roof_pos = cells[:2]
+        blocks = terrain_blocks(
+            ex.client, cells, cache=vc, dimension=dim, names=names, force=force, opaque=False,
+            need_props=True, require_snapshot=True, reason="采石阶梯列干地与含水方块",
         )
-        floor = blocks[floor_pos]
+        floor = blocks.get(floor_pos, {})
         if not is_safe_solid_floor(floor) or bare(floor.get("name")).endswith(("_leaves", "_log", "_wood")):
-            return False
+            return None
         # 挖开三格净空后，不能让顶板流体或落沙/砾石灌入。
-        roof = bare(blocks[roof_pos].get("name"))
+        roof = bare(blocks.get(roof_pos, {}).get("name"))
         if not roof or roof in cls._STAIR_FLUIDS or roof in cls._FALLING_BLOCKS:
-            return False
+            return None
         if any(matches_fluid(block, cls._STAIR_FLUIDS) for block in blocks.values()):
             card_hit("C-369", "采石阶梯列内或邻格有流体或含水方块，拒绝下探")
-            return False
-        return all(block.get("name") for block in blocks.values())
+            return None
+        return blocks if all(bare(blocks.get(cell, {}).get("name")) not in ("", OCCLUDED, "unknown")
+                             for cell in cells) else None
 
     @staticmethod
-    def _stair_column_has_tools(ex, state, x, y, z, vc, dim) -> bool:
+    def _stair_column_has_tools(ex, state, x, y, z, dim, blocks) -> bool:
         ores = []
         for clear_y in (y + 2, y + 1, y):
             pos = [x, clear_y, z]
-            name = _probe_block_name(ex, pos, vc, dim)
+            name = bare(blocks[x, clear_y, z].get("name"))
             if required_picks_for_ore(name):
                 ores.append({"name": name, "pos": pos})
         if ores:
@@ -4378,9 +4651,17 @@ class MineStone(Skill):
         return [pos for _, pos in ranked]
 
     def _shallow_stone_approach(self, ex, state, cur, stones, tried, vc, dim):
-        for p in stones[:4]:
-            if (not math.floor(cur[1]) - 2 <= p[1] < cur[1] - 1.5
-                    or _probe_block_name(ex, p, vc=vc, dim=dim) not in STONE_Targets):
+        shallow = [p for p in stones[:4] if math.floor(cur[1]) - 2 <= p[1] < cur[1] - 1.5]
+        names = section_names(
+            ex.client, (
+                cell for p in shallow for x, y, z in (tuple(map(int, p)),)
+                for cell in chain(((x, y, z),),
+                                  (c for dx, dz in CARDINALS for c in self._stair_cells(x + dx, y + 1, z + dz)))
+            ),
+            dimension=dim, reason="采石浅层接近目标材质与邻列安全",
+        )
+        for p in shallow:
+            if _probe_block_name(ex, p, vc=vc, dim=dim, names=names) not in STONE_Targets:
                 continue
             x, y, z = map(int, p)
             sides = sorted(((x + dx, z + dz) for dx, dz in ((1, 0), (-1, 0), (0, 1), (0, -1))),
@@ -4392,8 +4673,8 @@ class MineStone(Skill):
                         or (vc and vc.is_unreachable(_STONE_STAND_CACHE, key, dimension=dim))):
                     continue
                 tried.add(key)
-                if (self._safe_stair_column(ex, sx, y + 1, sz, vc=vc, dim=dim)
-                        and all(bare(_get_block(ex, vc, [sx, y + dy, sz], dim).get("name", "")) in AIR for dy in (1, 2, 3))):
+                blocks = self._read_safe_stair_column(ex, sx, y + 1, sz, vc, dim, names=names)
+                if blocks is not None and all(bare(blocks[sx, y + dy, sz].get("name")) in AIR for dy in (1, 2, 3)):
                     return p, [sx + 0.5, y + 1, sz + 0.5]
         return None
 
@@ -4406,6 +4687,11 @@ class MineStone(Skill):
         sight_cache = {tuple(target): cleared}
         selected = {tuple(target)}
         rejected = set()
+        names = section_names(
+            ex.client, (cell for pos in cands if eye_to_block_dist(st, pos) <= FAST_DIG_REACH
+                        for cell in chain((block_cell(pos),), _fluid_cells(pos))),
+            dimension=dim, reason="采石扩展连通作业面材质及邻域流体",
+        )
         while len(face) < limit:
             for pos in cands:
                 cell = tuple(pos)
@@ -4415,10 +4701,10 @@ class MineStone(Skill):
                     continue
                 if not can_reach_block(ex, st, pos, reach=FAST_DIG_REACH, cache=sight_cache):
                     continue
-                if _probe_block_name(ex, pos, vc=vc, dim=dim) not in STONE_Targets:
+                if _probe_block_name(ex, pos, vc=vc, dim=dim, names=names) not in STONE_Targets:
                     rejected.add(cell)
                     continue
-                if _touches_fluid(ex, pos, vc=vc, dim=dim):
+                if _touches_fluid(ex, pos, vc=vc, dim=dim, names=names):
                     card_hit("C-484", "采石批量工作面跳过邻域未确认干燥的石块")
                     rejected.add(cell)
                     continue
@@ -4450,10 +4736,16 @@ class MineStone(Skill):
         while candidates and digs < want:
             yield from self._prepare_pickaxe(ex, state, ordinary=True)
             st, cur = _refresh_night_starter_stance(ex, state, origin, radius=1.0, min_health=hp)
+            dim = _dim_of(st)
+            names = section_names(
+                ex.client, (cell for pos in candidates if eye_to_block_dist(st, pos) <= DIG_EYE_REACH
+                            for cell in chain((block_cell(pos),), self._lava_cells(pos))),
+                dimension=dim, reason="夜间短程采石材质与邻接熔岩",
+            )
             for i, pos in enumerate(candidates):
                 if (_is_under_feet(cur, pos) or not can_reach_block(ex, st, pos, reach=DIG_EYE_REACH)
-                        or (name := _probe_block_name(ex, pos)) not in STONE_Targets
-                        or self._touches_lava(ex, pos)):
+                        or (name := _probe_block_name(ex, pos, dim=dim, names=names)) not in STONE_Targets
+                        or self._touches_lava(ex, pos, dim=dim, names=names)):
                     continue
                 candidates.pop(i)
                 break
@@ -4615,14 +4907,17 @@ class MineStone(Skill):
                 if stair_origin is None and stair_steps_taken < self._STAIR_STEP_LIMIT:
                     ix, fy, iz = math.floor(cur[0]), math.floor(cur[1]), math.floor(cur[2])
                     stair_columns.add((ix, iz))
-                    _prefetch_blocks(
-                        ex, vc,
-                        [
-                            [ix + dx, fy + k, iz + dz]
-                            for dx, dz in ((1, 0), (-1, 0), (0, 1), (0, -1)) for k in (-2, 0, 2)
-                        ],
-                        dim,
-                    )
+                    if has_terrain_view(ex.client):
+                        names = section_names(
+                            ex.client, (cell for dx, dz in CARDINALS
+                                        for cell in self._stair_cells(ix + dx, fy - 1, iz + dz, cur_cell)),
+                            dimension=dim, reason="采石四向开阶候选地形与矿种",
+                        )
+                    else:
+                        names = _prefetch_blocks(
+                            ex, vc, [(ix + dx, fy + k, iz + dz) for dx, dz in CARDINALS for k in (-2, 0, 2)],
+                            dim, reason="采石四向开阶候选地形与矿种",
+                        )
                     safe_stair_dirs: list[tuple[int, int]] = []
                     for dx, dz in ((1, 0), (-1, 0), (0, 1), (0, -1)):
                         sx1, sz1 = ix + dx, iz + dz
@@ -4632,10 +4927,10 @@ class MineStone(Skill):
                                 or (vc and vc.is_unreachable(_STONE_STAND_CACHE, cell, dimension=dim))
                                 or memo.is_blocked(cell, dimension=dim, unreachable_cooldown_s=0)):
                             continue
-                        if bare(_get_block(ex, vc, [sx1, fy, sz1], dim).get("name", "")) == "crafting_table":
+                        if bare(_scan_block(ex, vc, [sx1, fy, sz1], dim, names).get("name")) == "crafting_table":
                             continue
-                        if (self._safe_stair_column(ex, sx1, fy - 1, sz1, vc, dim, prev_cell=cur_cell)
-                                and self._stair_column_has_tools(ex, state, sx1, fy - 1, sz1, vc, dim)):
+                        blocks = self._read_safe_stair_column(ex, sx1, fy - 1, sz1, vc, dim, prev_cell=cur_cell, names=names)
+                        if blocks is not None and self._stair_column_has_tools(ex, state, sx1, fy - 1, sz1, dim, blocks):
                             safe_stair_dirs.append((dx, dz))
                     if safe_stair_dirs and self.args["night_fallback"] and is_night_pickaxe_window(st):
                         state.refresh_inventory(ex.client)
@@ -4662,12 +4957,16 @@ class MineStone(Skill):
                     sx, sy, sz = ox + stair_step * dx, ofy - stair_step, oz + stair_step * dz
                     cell = (sx, sy, sz)
                     # 临时远距冷却不阻止就地开挖；永久的保护和耗尽记录仍有效。
-                    if ((sx, sz) not in stair_columns
-                            and not self._stone_cell_protected(state, cell, "开阶步进遇到活跃熔炉租约列，重新选向", stair=True)
-                            and not (vc and vc.is_unreachable(_STONE_STAND_CACHE, cell, dimension=dim))
-                            and not memo.is_blocked(cell, dimension=dim, unreachable_cooldown_s=0)
-                            and self._safe_stair_column(ex, sx, sy, sz, vc, dim, prev_cell=cur_cell, force=True)
-                            and (stair_step == 1 or self._stair_column_has_tools(ex, state, sx, sy, sz, vc, dim))):
+                    eligible = ((sx, sz) not in stair_columns
+                                and not self._stone_cell_protected(state, cell, "开阶步进遇到活跃熔炉租约列，重新选向", stair=True)
+                                and not (vc and vc.is_unreachable(_STONE_STAND_CACHE, cell, dimension=dim))
+                                and not memo.is_blocked(cell, dimension=dim, unreachable_cooldown_s=0))
+                    stair_blocks = self._read_safe_stair_column(
+                        ex, sx, sy, sz, vc, dim, prev_cell=cur_cell, force=True,
+                    ) if eligible else None
+                    if stair_blocks is not None and (
+                        stair_step == 1 or self._stair_column_has_tools(ex, state, sx, sy, sz, dim, stair_blocks)
+                    ):
                         prev_cell = cur_cell
 
                         def check_stair(status, *, recheck_column=False, observed_block=None):
@@ -4686,16 +4985,27 @@ class MineStone(Skill):
                         stair_steps_taken += 1
                         reobserve_stair = False
                         dug_stair_cells: dict[int, str] = {}
+                        cut_cells = tuple((sx, clear_y, sz) for clear_y in (sy + 2, sy + 1, sy))
+                        cut_names = None
                         for clear_y in (sy + 2, sy + 1, sy):
                             clear_pos = [sx, clear_y, sz]
                             if has_active_furnace_lease(state, clear_pos):
                                 card_hit("C-494", "开阶清格遇到活跃熔炉租约，放弃该列")
                                 stair_origin, reobserve_stair = None, True
                                 break
-                            blk = _get_block(ex, vc, clear_pos, dim)
+                            if stair_blocks is not None:
+                                blk = stair_blocks[sx, clear_y, sz]
+                            else:
+                                if cut_names is None:
+                                    cut_names = section_names(
+                                        ex.client, cut_cells, dimension=dim, force=True,
+                                        reason="采石开阶净空待挖材质与含水状态",
+                                    )
+                                blk = _scan_block(ex, vc, clear_pos, dim, cut_names, need_props=True, force=True)
                             bname = bare(blk.get("name", ""))
                             check_stair(st, observed_block=blk)
                             if bname and bname not in AIR and bname != "crafting_table":
+                                stair_blocks = cut_names = None  # The dig can expose or flood the rest of the column.
                                 dug_res = yield from self._dig_stair_block(
                                     ex, state, clear_pos, bname, vc, dim, check_stair=check_stair,
                                 )
@@ -4731,13 +5041,17 @@ class MineStone(Skill):
                                 self._check_dig_tool(state, dug_res)
                         if reobserve_stair:
                             continue
+                        cut_names = None
                         for clear_y in (sy + 2, sy + 1, sy):
                             clear_pos = [sx, clear_y, sz]
                             if has_active_furnace_lease(state, clear_pos):
                                 card_hit("C-494", "开阶净空复查遇到活跃熔炉租约，放弃该列")
                                 stair_origin, reobserve_stair = None, True
                                 break
-                            blk = _get_block(ex, vc, clear_pos, dim, force=True)
+                            if cut_names is None:
+                                cut_names = section_names(ex.client, cut_cells, dimension=dim, force=True,
+                                                          reason="采石入阶前复核整列净空及含水状态")
+                            blk = _scan_block(ex, vc, clear_pos, dim, cut_names, need_props=True, force=True)
                             check_stair(st, observed_block=blk)
                             bname = bare(blk.get("name", ""))
                             prev_name = dug_stair_cells.get(clear_y)
@@ -4746,6 +5060,7 @@ class MineStone(Skill):
                                 if (not bname or bname != prev_name
                                         or bname in self._FALLING_BLOCKS or bname in ("crafting_table", "bedrock")):
                                     raise Replan("阶梯净空发生变化，停止进入并重新观察")
+                                cut_names = None
                                 check_stair(state.refresh_status(ex.client, max_age_s=0), recheck_column=True)
                                 dug_res = yield from self._dig_stair_block(
                                     ex, state, clear_pos, bname, vc, dim, check_stair=check_stair,
@@ -4820,16 +5135,20 @@ class MineStone(Skill):
                 )
 
             t_key = (int(target[0]), int(target[1]), int(target[2]))
-            if _probe_block_name(ex, target, vc=vc, dim=dim) not in STONE_Targets:
+            names = section_names(ex.client, chain((t_key,), _fluid_cells(t_key)),
+                                  dimension=dim, reason="采石露头目标材质及邻域流体")
+            if _probe_block_name(ex, target, vc=vc, dim=dim, names=names) not in STONE_Targets:
                 bad_positions.add(t_key)
                 continue
-            if _touches_fluid(ex, t_key, vc=vc, dim=dim):
+            if _touches_fluid(ex, t_key, vc=vc, dim=dim, names=names):
                 card_hit("C-484", "浅层采石跳过邻域未确认干燥的目标")
                 bad_positions.add(t_key)
                 vc and vc.mark_unreachable("mine_stone", t_key, dimension=dim, stance_cell=cur_cell)
                 continue
+            reobserve_target = False
             if not can_reach_block(ex, st, target, reach=DIG_EYE_REACH):
                 if eye_to_block_dist(st, target) <= DIG_EYE_REACH:
+                    reobserve_target = True
                     yield from _clear_los(
                         ex, state, st, target, max_clear=1, reach=DIG_EYE_REACH, vc=vc, dim=dim,
                         protect_fluids=True, check_stance=self._require_dry_surface_stance,
@@ -4847,6 +5166,7 @@ class MineStone(Skill):
                     yield move
                     if failed:
                         continue
+                    reobserve_target = True
             dig_pos, dug_res = target, None
             try:
                 yield from self._prepare_pickaxe(ex, state, ordinary=True)
@@ -4855,6 +5175,20 @@ class MineStone(Skill):
                     bad_positions.add(t_key)
                     vc and vc.mark_unreachable("mine_stone", t_key, dimension=dim, stance_cell=cur_cell)
                     continue
+                if reobserve_target:
+                    if _dim_of(st) != dim:
+                        continue
+                    names = section_names(
+                        ex.client, chain((t_key,), _fluid_cells(t_key)),
+                        dimension=dim, force=True, reason="采石接近后复核目标材质及邻域流体",
+                    )
+                    if _probe_block_name(ex, target, vc=vc, dim=dim, force=True, names=names) not in STONE_Targets:
+                        bad_positions.add(t_key)
+                        continue
+                    if _touches_fluid(ex, t_key, vc=vc, dim=dim, names=names, force=True):
+                        card_hit("C-484", "浅层采石跳过邻域未确认干燥的目标")
+                        bad_positions.add(t_key)
+                        continue
                 before_dig_count = self._collected(state, start_cobble)
                 held = state.inventory.get("held", st.get("held")) or {}
                 durability = held.get("durability")
