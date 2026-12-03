@@ -74,15 +74,12 @@ class ObjectiveTierGateTests(unittest.TestCase):
                 self.assertFalse(_LATE_GOALS & self.candidates())
                 self.set_items("lapis_lazuli", *items)
                 goals = self.candidates(completed_advs=completed_advs)
-                if "iron_pickaxe" in items:
-                    self.assertEqual(goals, {"obtain_armor"})
-                    for gid in ("shiny_gear", "enter_the_nether"):
-                        other_core = POST_IRON_CORE_GOALS - {gid}
-                        self.assertIn(gid, self.candidates(exclude_goals=other_core))
-                    goals = self.candidates(exclude_goals=POST_IRON_CORE_GOALS)
-                    self.assertTrue(_LATE_GOALS - POST_IRON_CORE_GOALS <= goals, goals)
-                else:
-                    self.assertTrue(_LATE_GOALS <= goals, goals)
+                self.assertEqual(goals, {"shiny_gear"})
+                for gid in ("shiny_gear", "enter_the_nether"):
+                    other_core = POST_IRON_CORE_GOALS - {gid}
+                    self.assertIn(gid, self.candidates(exclude_goals=other_core))
+                goals = self.candidates(exclude_goals=POST_IRON_CORE_GOALS)
+                self.assertTrue(_LATE_GOALS - POST_IRON_CORE_GOALS <= goals, goals)
 
     def test_recorded_iron_tools_or_advanced_loot_do_not_replace_a_lost_pick(self):
         for items, completed in (

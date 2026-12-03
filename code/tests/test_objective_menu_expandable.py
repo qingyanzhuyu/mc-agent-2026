@@ -331,7 +331,7 @@ class ExpandableObjectiveMenuTests(unittest.TestCase):
             self.assertEqual({row.goal_id for row in eligible}, {"heart_transplanter"})
 
     def test_post_iron_core_order_and_wax_only_after_core_is_blocked(self):
-        order = ("obtain_armor", "mine_diamond", "prep_diamond_pickaxe", "shiny_gear",
+        order = ("shiny_gear", "mine_diamond", "prep_diamond_pickaxe", "obtain_armor",
                  "form_obsidian", "enter_the_nether")
         # Isolate ranking from the prerequisites of the real DAG; every stage can start.
         core = tuple(replace(_goal(gid, _Ready, i), est_cost_s=5) for i, gid in enumerate(order, 1))
@@ -352,7 +352,7 @@ class ExpandableObjectiveMenuTests(unittest.TestCase):
                 if gid != "wax_on":
                     self.assertNotIn("wax_on", {row.goal_id for row in eligible})
                     self.assertEqual(next(row.wake_on for row in suspended if row.goal_id == "wax_on"),
-                                     "core_blocked_or_nether_done")
+                                     "diamond_stage_blocked_or_done" if gid in order[:3] else "core_blocked_or_nether_done")
                     self.assertIsNone(resolve_objective({"goal_id": "wax_on"}, self.state, **kwargs)[0])
                     for later in set(order) - excluded - {gid}:
                         self.assertIsNone(resolve_objective({"goal_id": later}, self.state, **kwargs)[0])

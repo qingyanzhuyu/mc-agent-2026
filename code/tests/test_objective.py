@@ -7,7 +7,7 @@ from unittest.mock import patch
 from mcagent.loop import GOAL_MAP, CampaignPlanner
 from mcagent.planner.objective import Objective, _remaining_chain, collect_objective_candidates, validate_objective
 from mcagent.runtime import State
-from mcagent.skills import base
+from mcagent.skills import base, make
 from mcagent.skills.world_memo import memo_for
 
 
@@ -86,7 +86,7 @@ class ObjectiveRankingTests(unittest.TestCase):
         self.assertIn(decision.objective.goal_id, {"mine_stone", "upgrade_tools", "smelt_iron"})
         self.assertEqual(decision.skill.name, "gather_wood")
 
-    def test_fresh_iron_targets_a_quick_iron_goal_before_diamond_armor(self) -> None:
+    def test_first_iron_pick_opens_unscouted_diamond_priority(self) -> None:
         state = _state(crafting_table=1, oak_log=3, cobblestone=8, stone_pickaxe=1,
                        stone_sword=1, furnace=1, stick=4, iron_ingot=7)
         planner = CampaignPlanner(strategy="rule")
@@ -96,13 +96,22 @@ class ObjectiveRankingTests(unittest.TestCase):
         self.assertNotIn("obtain_armor", by_id)
         self.assertEqual(planner.rule_objective(state).goal_id, "iron_tools")
 
-        after_pickaxe = _state(crafting_table=1, oak_log=3, cobblestone=8, iron_pickaxe=1,
-                               stone_sword=1, furnace=1, stick=2, iron_ingot=7)
-        # Advancing the first stage wakes armor before any diamond work.
-        candidates, _ = collect_objective_candidates(after_pickaxe)
-        by_id = {c.goal_id: c for c in candidates}
-        self.assertEqual(by_id["obtain_armor"].est_remaining_cost_s, 15)
-        self.assertNotIn("shiny_gear", by_id)
+        after_pickaxe = _state(crafting_table=1, oak_log=3, cobblestone=8, iron_pickaxe=2,
+                               stone_sword=1, furnace=1, stick=2, iron_ingot=7, shield=1, compass=1,
+                               crafter=1, hopper=1, dropper=1, redstone=2, lever=1)
+        after_pickaxe.set_status({**after_pickaxe.st, "nearest_hostile": {"name": "skeleton", "dist": 12}})
+        # No diamond observation: the mine itself is how we get that evidence.
+        candidates, suspended = collect_objective_candidates(after_pickaxe)
+        self.assertEqual(candidates[0].goal_id, "shiny_gear")
+        self.assertFalse(candidates[0].unscouted_resource)
+        deferred = {c.goal_id for c in suspended if c.wake_on == "diamond_stage_blocked_or_done"}
+        self.assertTrue({"obtain_armor", "deflect_arrow", "crafters_crafting_crafters", "use_lodestone"} <= deferred,
+                        deferred)
+        self.assertEqual(planner.rule_objective(after_pickaxe).goal_id, "shiny_gear")
+        self.assertFalse(validate_objective({"goal_id": "obtain_armor"}, after_pickaxe)[0])
+
+        # A cooling mine is not an executable diamond stage.
+        make("mine_diamond", {"count": 4}).mark_failed(cooldown_s=60)
         self.assertEqual(planner.rule_objective(after_pickaxe).goal_id, "obtain_armor")
 
         # 已有空桶，装岩浆不触碰首把铁镐的 3 锭预留。

@@ -6,10 +6,13 @@ import math
 
 from ..cardhit import card_hit
 from ..runtime import Replan
-from ..skills.diamond import DIAMOND_ARMOR_ORDER, _already_has_gear, diamond_gear_inputs_ready
+from ..skills.diamond import (
+    DIAMOND_ARMOR_ORDER, _already_has_gear, diamond_armor_equipped, diamond_gear_inputs_ready, diamond_night_site,
+)
 from ..skills.iron_gear import _affordable
 from ..skills.items import bare
 from ..skills.mine_return import is_in_known_mine
+from ..skills.night_shelter import is_night_pickaxe_window
 from ..skills.pick_budget import (
     IRON_ARMOR_ORDER, IRON_PICK_INGOTS, core_iron_gear_reserve, deep_descent_pick_deficit,
     iron_pick_count, iron_pick_status, total_iron_pick_durability,
@@ -27,19 +30,27 @@ DIAMOND_DEFERRED_GOALS = frozenset({
     "ride_a_boat_with_a_goat", "spyglass_at_parrot",
 })
 SMALL_GOALS = DIAMOND_DEFERRED_GOALS | {"lava_bucket", "sleep_in_bed"}
-DIAMOND_READINESS_GOALS = frozenset({"mine_diamond", "prep_diamond_pickaxe"})
+FULL_DIAMOND_ARMOR = "full_diamond_armor"
+DIAMOND_GEAR_PHASES = ("shiny_gear", "prep_diamond_pickaxe", FULL_DIAMOND_ARMOR)
+DIAMOND_READINESS_GOALS = frozenset(("mine_diamond", *DIAMOND_GEAR_PHASES))
 _MIN_PICK_USES = 80
 _DIAMONDS_REQUIRED = {"mine_diamond": 1, "shiny_gear": 4, "prep_diamond_pickaxe": 3}
 
 
 POST_IRON_CORE_ORDER = (
-    "iron_tools", "obtain_armor", "mine_diamond", "prep_diamond_pickaxe",
-    "shiny_gear", "form_obsidian", "enter_the_nether",
+    "iron_tools", "obtain_armor", "mine_diamond", *DIAMOND_GEAR_PHASES,
+    "form_obsidian", "enter_the_nether",
 )
 POST_IRON_CORE_GOALS = frozenset((*POST_IRON_CORE_ORDER, "smelt_iron"))
 _CORE_PRIORITY = {goal: priority for priority, goal in enumerate(
     reversed((*POST_IRON_CORE_ORDER, "smelt_iron")), start=1,
 )}
+_DIAMOND_PRIORITY = {
+    goal: priority for priority, goal in enumerate(
+        (FULL_DIAMOND_ARMOR, "prep_diamond_pickaxe", "mine_diamond", "shiny_gear"),
+        start=len(_CORE_PRIORITY) + 1,
+    )
+}
 IMMEDIATE_OPPORTUNITY_GOALS = frozenset({"sleep_in_bed", "deflect_arrow", "lava_bucket"})
 HIVE_GOALS = frozenset({"wax_on", "safely_harvest_honey"})
 _ANIMAL_TARGETS = {
@@ -72,6 +83,11 @@ def post_iron_core_active(state, completed_advs):
 
 def post_iron_core_priority(goal_id):
     return _CORE_PRIORITY.get(goal_id, 0)
+
+
+def diamond_goal_priority(root_id, step_id):
+    """Raise executable diamond phases, not their unmet wood/stone/iron dependencies."""
+    return _DIAMOND_PRIORITY.get(root_id, 0) if step_id in (root_id, "mine_diamond") else 0
 
 
 def _near_unblocked(memo, dim, origin, pos, radius, *, height=None, block=False):
@@ -164,14 +180,44 @@ def diamond_survival_ready(state, hp):
         return False
     if cooked_food_count(state) >= 4:
         return True
-    if inventory_food_restore(state) >= 16 or (hp >= 18 and (state.st.get("food") or 0) >= 18):
+    restore = inventory_food_restore(state)
+    if restore >= 16 or (hp >= 20 and state.st.get("food") == 20):
         card_hit("C-387", "熟食不足四份时凭食物储备或当前血饱放行采钻")
+        return True
+    if restore > 0:
+        card_hit("C-475", "血量达标且有可回复饱食度的食物，放行钻石线")
         return True
     return False
 
 
+def next_diamond_armor(state):
+    return next((item for item in DIAMOND_ARMOR_ORDER if not diamond_armor_equipped(item, state)), None)
+
+
+def diamond_cost(item):
+    return next(qty for ingredient, qty in RECIPES[item].ingredients if ingredient == "diamond")
+
+
+def diamond_departure_supply(state):
+    from .starter_skills import can_afford_gear, total_logs, total_planks
+
+    reserve = 4 * total_logs(state) + total_planks(state) + state.count("stick")
+    if state.count("crafting_table"):
+        if reserve >= 16:
+            return None
+        deficit = 16 - reserve
+    else:
+        # Keep the four planks spent on the table out of the descent reserve.
+        if reserve >= 20 and can_afford_gear(state, "crafting_table"):
+            return "craft_gear", {"item": "crafting_table"}
+        deficit = 20 - reserve
+    return "gather_wood", {"count": min(4, max(1, math.ceil(deficit / 4)))}
+
+
 def diamond_goal_needs_pick(goal_id, state):
     needed = _DIAMONDS_REQUIRED.get(goal_id)
+    if goal_id == FULL_DIAMOND_ARMOR and (item := next_diamond_armor(state)) and not _already_has_gear(item, state):
+        needed = diamond_cost(item)
     if needed and state.count("diamond") < needed and not tool_ready(state, "pickaxe", "iron"):
         card_hit("C-330", "缺采钻镐且钻石不足，不从钻石目标回派炼铁")
         return True
@@ -181,12 +227,11 @@ def diamond_goal_needs_pick(goal_id, state):
 def _diamond_push_context_ready(state, is_day):
     st = state.st
     hp = st.get("health")
-    pos = st.get("pos")
     return (bare(st.get("dimension") or "overworld") == "overworld"
             and not state.inventory_dirty
             and (iron_pick_status(state) == "ok" or tool_ready(state, "pickaxe", "iron", _MIN_PICK_USES))
             and type(hp) in (int, float) and math.isfinite(hp) and diamond_survival_ready(state, hp)
-            and (is_day is True or (pos and is_in_known_mine(state, pos))))
+            and ((is_day is True and not is_night_pickaxe_window(st)) or diamond_night_site(state, st)))
 
 
 def _deep_descent_deficit_with_iron(state):
@@ -215,14 +260,6 @@ def diamond_push_ready(state, is_day):
     return True
 
 
-def diamond_priority_roi(roi, side_roi):
-    """Boost just enough to beat side goals, even if their measured costs are very low."""
-    if 0 < roi <= side_roi:
-        card_hit("C-330", "持健康铁级镐，挖钻 ROI 提到小目标前")
-        return roi * ((side_roi + 1e-6) / roi)
-    return roi
-
-
 def has_spare_pick(state):
     return (not state.inventory_dirty and iron_pick_count(state) >= 2
             and tool_ready(state, "pickaxe", "iron", _MIN_PICK_USES))
@@ -237,21 +274,19 @@ def next_core_gear_upgrade(state, completed_advs) -> tuple[str, dict, str, str |
     """Choose an in-bag upgrade; callers still enforce safety, worksite and cooldown."""
     if state.inventory_dirty:
         return None
-    diamonds = state.count("diamond")
-    if diamonds >= 3:
-        if not _already_has_gear("diamond_pickaxe", state):
-            if diamond_gear_inputs_ready("diamond_pickaxe", state):
-                return ("craft_diamond_gear", {"item": "diamond_pickaxe"},
-                        "钻石与木料已齐，先升级钻石镐", "prep_diamond_pickaxe")
-        else:
-            for item in DIAMOND_ARMOR_ORDER:
-                if _already_has_gear(item, state):
-                    continue
-                # Save up for the next priority slot instead of spending 5 on a helmet first.
-                if diamond_gear_inputs_ready(item, state):
-                    gid = "shiny_gear" if item == "diamond_boots" and _SHINY_GEAR not in completed_advs else None
-                    return "craft_diamond_gear", {"item": item}, f"钻石已足，补齐 {item}", gid
-                break
+    shiny_done = _SHINY_GEAR in completed_advs or any(_already_has_gear(item, state) for item in DIAMOND_ARMOR_ORDER)
+    if not shiny_done and diamond_gear_inputs_ready("diamond_boots", state):
+        card_hit("C-475", "钻石足够做靴，先于钻石镐兑现钻石护体")
+        return "craft_diamond_gear", {"item": "diamond_boots"}, "先兑现钻石护体，再升级钻石镐", "shiny_gear"
+    if not _already_has_gear("diamond_pickaxe", state):
+        # If we lost the mining pick, three diamonds can restore the ability to mine the fourth.
+        if (shiny_done or not tool_ready(state, "pickaxe", "iron")) and diamond_gear_inputs_ready("diamond_pickaxe", state):
+            return ("craft_diamond_gear", {"item": "diamond_pickaxe"},
+                    "钻石与木料已齐，升级钻石镐", "prep_diamond_pickaxe")
+    elif (piece := next_diamond_armor(state)) is not None:
+        if _already_has_gear(piece, state) or diamond_gear_inputs_ready(piece, state):
+            gid = "shiny_gear" if piece == "diamond_boots" and not shiny_done else FULL_DIAMOND_ARMOR
+            return "craft_diamond_gear", {"item": piece}, f"补齐并穿戴 {piece}", gid
 
     ingots = state.count("iron_ingot")
     if ingots < 1 or (surplus := ingots - core_iron_gear_reserve(state)) <= 0:

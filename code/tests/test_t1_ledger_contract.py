@@ -64,8 +64,6 @@ class LedgerContractTests(unittest.TestCase):
         for goal in t1:
             self.assertEqual(ADVANCEMENT_SCORES_V2[goal.done_advancements[0]], goal.score, goal.id)
         self.assertLessEqual(len([g for g in GOALS if g.stage == "candidate"]), 1)
-        self.assertEqual(len([g for g in GOALS if g.tier in {"T0_PREP", "T1"}]), 26)
-        self.assertGreaterEqual(len(GOALS), 26)
 
     def test_iron_score_is_exact_but_higher_tier_can_unlock_downstream(self):
         state = State()

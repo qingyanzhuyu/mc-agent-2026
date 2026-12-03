@@ -246,10 +246,10 @@ class RankingTelemetryStopLossAndLlmHintTests(unittest.TestCase):
                     ({"iron_ingot": 6, "iron_pickaxe": 1, "shield": 1}, ("craft_iron_gear", "iron_boots")),
                     ({"iron_ingot": 8, "iron_pickaxe": 1, "iron_boots": 1, "shield": 1},
                      ("craft_iron_gear", "iron_chestplate")),
-                    ({"diamond": 3, "iron_pickaxe": 1, "iron_boots": 1, "shield": 1},
-                     ("craft_diamond_gear", "diamond_pickaxe")),
-                    ({"diamond": 4, "diamond_pickaxe": 1, "iron_boots": 1, "shield": 1},
+                    ({"diamond": 4, "iron_pickaxe": 1, "iron_boots": 1, "shield": 1},
                      ("craft_diamond_gear", "diamond_boots")),
+                    ({"diamond": 3, "iron_pickaxe": 1, "diamond_boots": 1, "shield": 1},
+                     ("craft_diamond_gear", "diamond_pickaxe")),
                 ):
                     skill = choose(planner, **stock)
                     self.assertEqual((skill.name, skill.args.get("item")), expected)

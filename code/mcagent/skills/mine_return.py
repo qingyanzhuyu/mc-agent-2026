@@ -124,6 +124,7 @@ class _MineTrail:
     ore_target: Cell | None = None
     return_end: int | None = -1  # Last confirmed index for ascent; None retires only the return route.
     resume_after: float = 0.0
+    shelter: bool = False
 
 
 @dataclass(slots=True)
@@ -233,21 +234,43 @@ def _stair_edge(a: Cell, b: Cell) -> bool:
 def record_mine_trail(
     state: State, waypoints: Sequence[Sequence[float]], *, scope: tuple[str, int, int], extend: bool = False,
     dry_descent: bool = False, surface_entry: bool = False, saved_route: Sequence[Cell] = (),
-    reusable_only: bool = False, bridge_executor: Executor | None = None,
+    reusable_only: bool = False, bridge_executor: Executor | None = None, shelter: bool = False,
 ) -> Sequence[Sequence[float]] | None:
     """Record an exit trail and return its full route only if connected to a dry entrance."""
     log = _trail_log(state)
     if scope != state.world_scope() or state.st.get("alive") is False or len(waypoints) < 2:
         return None
     min_drop = 0 if extend else 1.5
-    if not dry_descent and waypoints[0][1] - waypoints[-1][1] <= min_drop:
+    joined_tail = None
+    joined_prefix: Sequence[tuple[float, float, float]] = ()
+    cells = tuple(map(block_cell, waypoints)) if extend or dry_descent else ()
+    stair_route = all(_stair_edge(a, b) for a, b in zip(cells, cells[1:]))
+    if extend and log is not None and stair_route:
+        joined_tail = next((
+            trail for trail in reversed(log.trails)
+            if trail.shelter == shelter and trail.return_end == -1 and block_cell(trail.waypoints[-1]) == cells[0]
+        ), None)
+        if joined_tail is None and not dry_descent:
+            # A side branch can start at an intermediate tread on its return trail.
+            for trail in reversed(log.trails):
+                if trail.shelter != shelter or trail.return_end != -1:
+                    continue
+                join = next((i for i, wp in enumerate(trail.waypoints) if block_cell(wp) == cells[0]), None)
+                if join is not None:
+                    joined_prefix = trail.waypoints[:join]
+                    break
+    flat_shelter_route = shelter and extend and stair_route
+    has_join = joined_tail is not None or bool(joined_prefix)
+    allow_shallow = (flat_shelter_route or has_join) and not reusable_only
+    if not (dry_descent or allow_shallow) and waypoints[0][1] - waypoints[-1][1] <= min_drop:
         return None
     route = [tuple(wp) for wp in waypoints]
     now = monotonic()
+    dry_prefix: Sequence[tuple[float, float, float]] = ()
+    dry_descent = dry_descent and stair_route and not shelter
     if dry_descent:
-        cells = list(map(block_cell, route))
         unique = set(cells)
-        dry_descent = len(unique) == len(cells) and all(_stair_edge(a, b) for a, b in zip(cells, cells[1:]))
+        dry_descent = len(unique) == len(cells)
         if dry_descent:
             prefixes = [t.waypoints for t in reversed(log.trails)
                         if t.dry_reentry and t.resume_after <= now] if log else []
@@ -260,7 +283,7 @@ def record_mine_trail(
                     # Open sky above an already walked stair does not discard its entrance.
                     join = previous.index(cells[0])
                     if unique.isdisjoint(previous[:join]):
-                        route[:0] = prefix[:join]
+                        dry_prefix = prefix[:join]
                         surface_entry = True
                         break
                 elif (bridge is None and bridge_executor is not None and not surface_entry
@@ -279,15 +302,18 @@ def record_mine_trail(
                     if scope != state.world_scope() or state.st.get("alive") is False:
                         return None
                     if verified:
-                        route[:0] = prefix
+                        dry_prefix = prefix
                         surface_entry = True
                         card_hit("C-463", "重新核验缺失一级的干燥阶梯并接回地表井口")
-    reusable = dry_descent and surface_entry and route[0][1] > route[-1][1]
-    if not reusable and (reusable_only or route[0][1] - route[-1][1] <= min_drop):
+    drop = (dry_prefix[0] if dry_prefix else route[0])[1] - route[-1][1]
+    reusable = dry_descent and surface_entry and drop > 0
+    if not reusable and (reusable_only or (not allow_shallow and drop <= min_drop)):
         return None
     if log is None:
         log = MINE_TRAILS[state] = _TrailLog(scope)
     if reusable:
+        if dry_prefix:
+            route[:0] = dry_prefix
         for previous in reversed(log.trails):
             if not previous.dry_reentry or previous.resume_after > now:
                 continue
@@ -299,15 +325,21 @@ def record_mine_trail(
                     break
         target = memo_for(state).nearest_iron_for_mine_tail(route[-1], dimension=scope[0], radius=_IRON_TAIL_RADIUS)
         log.trails.append(_MineTrail(route, now, dry_reentry=True, ore_target=target[0] if target else None))
-    elif (extend and log.trails and not log.trails[-1].dry_reentry
-          and block_cell(log.trails[-1].waypoints[-1]) == block_cell(waypoints[0])):
-        log.trails[-1].waypoints.extend(route[1:])
-        log.trails[-1].recorded_at = now
+    elif joined_tail is not None and not joined_tail.dry_reentry:
+        joined_tail.waypoints.extend(route[1:])
+        joined_tail.recorded_at = now
     else:
-        log.trails.append(_MineTrail(route, now))
-    if len(log.trails) > 6:
+        if joined_tail is not None:
+            # Keep the dry iron route independent of a diamond branch at its tail.
+            route[:0] = joined_tail.waypoints[:-1]
+        elif joined_prefix:
+            route[:0] = joined_prefix
+        log.trails.append(_MineTrail(route, now, shelter=shelter))
+    same_kind = [trail for trail in log.trails if trail.shelter == shelter]
+    if len(same_kind) > 6:
         # Short underground work must not evict the only known route to daylight.
-        del log.trails[next((i for i, t in enumerate(log.trails[:-1]) if not t.dry_reentry), 0)]
+        evicted = same_kind[0] if shelter else next((t for t in same_kind[:-1] if not t.dry_reentry), same_kind[0])
+        log.trails.remove(evicted)
     return route if reusable else None
 
 
@@ -340,11 +372,12 @@ def continuing_dry_descent(state: State, cell: Cell, *, other_than: Cell) -> boo
     )
 
 
-def recorded_mine_waypoints(state: State) -> Iterator[Sequence[Sequence[float]]]:
-    """下井用的同会话轨迹；不套用从井底返程的距离限制。"""
+def recorded_mine_waypoints(state: State, *, shelter: bool = False) -> Iterator[Sequence[Sequence[float]]]:
+    """Same-session main mining routes, or return routes under an emergency shelter."""
     if (log := _trail_log(state)) is not None:
         for trail in log.trails:
-            yield trail.waypoints
+            if trail.shelter == shelter:
+                yield trail.waypoints
 
 
 def _retire_return_trail(state: State, trail: _MineTrail, *, reason: str) -> None:
@@ -376,9 +409,18 @@ def _entry_cooling(state: State, entry: Sequence[float]) -> bool:
 
 
 def _return_trail(state: State, cur: Sequence[float]) -> _MineTrail | None:
-    for trail in reversed(_local_mine_trails(state, cur)):
+    local = _local_mine_trails(state, cur)
+    if (shelter := state.get_sealed_shelter()) is not None and shelter.get("pos") and shelter.get("cap"):
+        root, here = block_cell(shelter["pos"]), block_cell(cur)
+        if here != root:
+            for trail in reversed(local):
+                if (trail.shelter and trail.return_end == -1 and block_cell(trail.waypoints[0]) == root
+                        and any(block_cell(wp) == here for wp in trail.waypoints[1:])
+                        and not _entry_cooling(state, trail.waypoints[0])):
+                    return trail
+    for trail in reversed(local):
         entry = trail.waypoints[0]
-        if entry[1] > cur[1] + 2.0 and not _entry_cooling(state, entry):
+        if not trail.shelter and entry[1] > cur[1] + 2.0 and not _entry_cooling(state, entry):
             return trail
     return None
 
@@ -429,7 +471,7 @@ def _reference_surface_y(state: State, dim: str, trail: _MineTrail | None = None
     spawn = memo.get_spawn(dimension=dim)
     if isinstance(spawn, (list, tuple)) and len(spawn) >= 3:
         anchors.append(spawn)
-    if trail is not None:
+    if trail is not None and not trail.shelter:
         anchors.append(trail.waypoints[0])
     x, _, z = state.pos
     nearby = {block_cell(p): float(p[1]) for p in anchors
@@ -612,8 +654,8 @@ def is_in_known_mine(state: State, pos: Sequence[float]) -> bool:
         ):
             return True
     _local_mine_trails(state, pos)  # Retire out-of-range return trails without discarding dry reentry routes.
-    if any(pos[1] < trail[0][1] and any(block_cell(pt) == (cx, cy, cz) for pt in trail)
-           for trail in recorded_mine_waypoints(state)):
+    if any((shelter or pos[1] < trail[0][1]) and any(block_cell(pt) == (cx, cy, cz) for pt in trail[1:])
+           for shelter in (False, True) for trail in recorded_mine_waypoints(state, shelter=shelter)):
         return True
 
     py = float(pos[1])
@@ -2070,6 +2112,8 @@ def return_to_surface_from_mine(
     shaft_entry = shaft["entry"] if shaft is not None else None
 
     def _at_surface(pt: Sequence[float]) -> bool:
+        if trail is not None and trail.shelter and block_cell(pt) == block_cell(trail.waypoints[0]):
+            return False  # The designated retreat point is inside the seal, not the surface.
         return _surface_reached(ex, pt, ref_y, min_target_y=min_target_y, shaft_entry=shaft_entry)
 
     trail_failed = False
@@ -2081,6 +2125,9 @@ def return_to_surface_from_mine(
         if (return_end := trail.return_end) is not None and return_end != -1:
             wps = wps[:return_end + 1]
         last_idx = idx = segment_tail = len(wps) - 1
+        if trail.shelter:
+            # Resume at the actual recorded tread, not at a farther tail on this fork.
+            idx = next(i for i, wp in enumerate(wps) if block_cell(cur) == block_cell(wp)) - 1
 
         def recover_stall(epoch: int) -> Generator[dict, None, bool]:
             nonlocal idx
@@ -2098,7 +2145,7 @@ def return_to_surface_from_mine(
                 trail_failed = True
                 break
             distance = math.dist(cur, wp)
-            if idx > 0 and distance <= (_TRAIL_TAIL_SKIP_RADIUS if idx == last_idx else 8.0):
+            if not trail.shelter and idx > 0 and distance <= (_TRAIL_TAIL_SKIP_RADIUS if idx == last_idx else 8.0):
                 # 只有跳过后下一跳仍在就地范围内，才能省掉近邻航点。
                 if _local_waypoint(cur, wps[idx - 1]):
                     idx -= 1
@@ -2113,7 +2160,7 @@ def return_to_surface_from_mine(
             )
             prev_cell = block_cell(cur)
             ok, cur = yield from _try_move_wp(
-                ex, state, wp, reason="return_mine_trail", trail=trail,
+                ex, state, wp, reason="return_mine_trail", trail=trail, rng=0 if trail.shelter else 2,
                 recover_stall=recover_stall if may_recover else None,
             )
             if state.world_scope() != scope or state.st.get("alive") is False:
@@ -2121,7 +2168,9 @@ def return_to_surface_from_mine(
                 return False
             if not _dry_stance(state.st):
                 return False
-            if not ok or (block_cell(cur) == prev_cell and block_cell(wp) != prev_cell):
+            if not ok or (trail.shelter and block_cell(cur) != block_cell(wp)) or (
+                block_cell(cur) == prev_cell and block_cell(wp) != prev_cell
+            ):
                 if ok:
                     _retire_return_trail(state, trail, reason="no_displacement")
                 failed_hops.add(block_cell(wp))
@@ -2132,6 +2181,8 @@ def return_to_surface_from_mine(
                 return True
             segment_tail = idx
             idx -= 1
+        if trail.shelter:
+            return False  # Do not abandon an intact sealed return route for main-shaft/terrain fallbacks.
 
     if trail_failed:
         if target_y is None:
@@ -2174,7 +2225,8 @@ def return_to_surface_from_mine(
 
 def _table_route_columns(state: State) -> set[tuple[int, int]]:
     # Reserve headroom as well as feet, including room to jump on a stair.
-    columns = {(x, z) for trail in recorded_mine_waypoints(state) for x, _, z in map(block_cell, trail)}
+    columns = {(x, z) for shelter in (False, True)
+               for trail in recorded_mine_waypoints(state, shelter=shelter) for x, _, z in map(block_cell, trail)}
     dim = state.world_scope()[0]
     memo = memo_for(state)
     if shaft := memo.get_mine_shaft(dimension=dim):

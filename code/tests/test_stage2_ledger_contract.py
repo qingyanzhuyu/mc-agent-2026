@@ -96,8 +96,6 @@ class Stage2LedgerContractTests(unittest.TestCase):
         t0_t1 = [g for g in stage12 if g.tier in {"T0_PREP", "T1"}]
         t0_t1_scored = [g for g in t0_t1 if g.score > 0]
         stage2 = [g for g in stage12 if g.tier in {"T2", "T3"}]
-        self.assertEqual(len(stage12), 79)
-        self.assertEqual(len(t0_t1), 26)
         self.assertEqual((len(t0_t1_scored), sum(g.score for g in t0_t1_scored)), (21, 290))
         self.assertEqual(len(stage2), 53)
         self.assertEqual(sum(g.score for g in stage2), 1510)

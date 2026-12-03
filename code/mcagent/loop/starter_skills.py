@@ -684,6 +684,7 @@ _GEAR_NEEDS: dict[str, tuple[int, int, int]] = {
     "wooden_pickaxe": (3, 2, 0), "stone_pickaxe": (0, 2, 3), "stone_axe": (0, 2, 3),
     "iron_pickaxe": (0, IRON_PICK_STICKS, 0),
     "stone_sword": (0, 1, 2), "furnace": (0, 0, 8),
+    "crafting_table": (4, 0, 0),
 }
 CRAFT_TABLE_WORKSITE = "crafting_table_worksite"
 _TABLE_PLACE_FAILURE_TTL_S = 60.0
@@ -710,6 +711,8 @@ def _excluded_table_spots(state: "State", site: _TablePlaceSite) -> set[_TableCe
 def can_afford_gear(state: "State", item: str, *, assume_no_table: bool = True) -> bool:
     if item == "stick":
         return total_planks(state) + 4 * total_logs(state) >= 2 or state.count("bamboo") >= 2
+    if item == "crafting_table":
+        assume_no_table = False
     if item not in _GEAR_NEEDS:
         return False
     if item == "iron_pickaxe" and state.count("iron_ingot") < IRON_PICK_INGOTS:
@@ -756,7 +759,7 @@ def _gear_craft_backoff(state: "State", target: str, *, make_table: bool = True)
     if (planks and (reason := craft_window_backoff_reason(state, "oak_planks"))
             and all(state.count(p) < planks for p in ALL_PLANKS)):
         return reason
-    if (make_table and (reason := craft_window_backoff_reason(state, "crafting_table"))
+    if (make_table and target != "crafting_table" and (reason := craft_window_backoff_reason(state, "crafting_table"))
             and state.count("crafting_table") < 1 and not has_known_table(state.pos)):
         card_hit("C-348", "基础装备需要新制工作台，2×2 槽位退避中不派发")
         return reason
@@ -3503,7 +3506,8 @@ class CraftGear(Skill):
         "item": Param(
             str,
             "stick 限无棍且有2木板/2竹子（原木可拆）；石镐缺棍缺木先 gather_wood",
-            choices=("wooden_pickaxe", "stone_pickaxe", "iron_pickaxe", "stone_axe", "stone_sword", "furnace", "stick"),
+            choices=("wooden_pickaxe", "stone_pickaxe", "iron_pickaxe", "stone_axe", "stone_sword", "furnace", "stick",
+                     "crafting_table"),
             default="wooden_pickaxe",
         ),
     }
@@ -3570,6 +3574,8 @@ class CraftGear(Skill):
                 return f"铁锭不足（需 {IRON_PICK_INGOTS} 块）"
         elif state.count(target) >= 1 or (target == "wooden_pickaxe" and best_pickaxe(state) is not None):
             return cls._OWNED_REASON
+        if target == "crafting_table":
+            return _gear_craft_backoff(state, target) if can_afford_gear(state, target) else "缺少四块同种木板"
         if can_afford_gear(state, target, assume_no_table=False):
             if gear_table_block(state, target) is not None:
                 return "当前站位无可达工作台，先补原木或安全换位找台"
@@ -3646,6 +3652,10 @@ class CraftGear(Skill):
             if check_safety is not None:
                 check_safety()
             yield from craft_recipe(ex, state, "stick", goal_qty=state.count("stick") + 1)
+            return
+        if target == "crafting_table":
+            yield from _prepare_recipe_planks(ex, state, _GEAR_NEEDS[target][0], target, check_safety=check_safety)
+            yield from _craft_with_space(ex, state, target, check_safety=check_safety)
             return
         p_need, s_need, c_need = _GEAR_NEEDS[target]
         dim = _dim_of(st)

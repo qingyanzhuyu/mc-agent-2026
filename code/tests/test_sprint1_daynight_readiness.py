@@ -251,7 +251,7 @@ class TestSurvivalReadinessGates(unittest.TestCase):
                     self.assertAlmostEqual(survival_readiness_multiplier(spec, spec, state, completed), expected)
 
     def test_post_iron_foundation_gate_progression_and_armor_shield_unlock(self) -> None:
-        # 1) 铁期加权；满足血食的挖钻不再降权，但裸装钻甲和跨维仍为 0.2x。
+        # 1) 铁期加权；满足血食的钻石阶段不降权，裸装跨维仍为 0.2x。
         post_smelt = _make_state(
             items={"stone_pickaxe": 1, "stone_sword": 1, "cooked_beef": 6, "furnace": 1, "stick": 4, "iron_ingot": 4},
             is_day=True,
@@ -261,7 +261,7 @@ class TestSurvivalReadinessGates(unittest.TestCase):
             survival_readiness_multiplier(GOAL_MAP["iron_tools"], GOAL_MAP["iron_tools"], post_smelt, completed),
             2.5,
         )
-        for naked_gid, expected in (("shiny_gear", 0.2), ("mine_diamond", 1.0), ("enter_the_nether", 0.2)):
+        for naked_gid, expected in (("shiny_gear", 1.0), ("mine_diamond", 1.0), ("enter_the_nether", 0.2)):
             self.assertAlmostEqual(
                 survival_readiness_multiplier(GOAL_MAP[naked_gid], GOAL_MAP[naked_gid], post_smelt, completed),
                 expected,
@@ -319,7 +319,8 @@ class TestSurvivalReadinessGates(unittest.TestCase):
         diamond_slot_root = next(
             s.root_goal.id for s in ranked_naked if s.step_goal.id == "mine_diamond"
         )
-        self.assertLess(idx_naked["obtain_armor"], idx_naked[diamond_slot_root])
+        self.assertEqual(diamond_slot_root, "shiny_gear")
+        self.assertLess(idx_naked[diamond_slot_root], idx_naked["obtain_armor"])
         for side_gid in ("deflect_arrow", "lava_bucket"):
             self.assertLess(idx_naked[diamond_slot_root], idx_naked[side_gid])
 
@@ -364,12 +365,12 @@ class TestSurvivalReadinessGates(unittest.TestCase):
             )
             completed_iron = completed_pick | {"minecraft:story/obtain_armor", "minecraft:story/lava_bucket"}
             ranked_geared = rank_actionable_goals(geared, GOALS, completed_advs=completed_iron, is_day=True)
-            self.assertEqual(ranked_geared[0].root_goal.id, "mine_diamond")
+            self.assertEqual(ranked_geared[0].root_goal.id, "shiny_gear")
             self.assertIn("deflect_arrow", {step.root_goal.id for step in ranked_geared})
             ranked_geared = rank_actionable_goals(
                 geared, GOALS, completed_advs=completed_iron | {"minecraft:story/deflect_arrow"}, is_day=True,
             )
-            self.assertEqual(ranked_geared[0].root_goal.id, "mine_diamond")
+            self.assertEqual(ranked_geared[0].root_goal.id, "shiny_gear")
             self.assertNotIn("deflect_arrow", {step.root_goal.id for step in ranked_geared})
 
     def test_raw_step_roi_fields_unmodified_by_multiplier(self) -> None:

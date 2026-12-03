@@ -16,6 +16,7 @@ from mcagent.skills.base import _COOLDOWN
 from mcagent.skills.furnace import load_furnace
 from mcagent.skills.furnace_lease import collect_leased, lease_book_for
 from mcagent.skills.iron import SmeltIron, _collect_station, has_active_iron_lease, has_ready_iron_lease
+from mcagent.skills.mine_return import record_mine_trail
 from mcagent.skills.sightline import block_cell
 from mcagent.skills.t2_overworld import _smelt_copper_ingots
 from mcagent.skills.testing import drive
@@ -93,6 +94,12 @@ class NightDiamondIronPickupTests(unittest.TestCase):
         )
         self.world.st.update(dimension="overworld", is_day=False, time_of_day=16000)
         self.ex, self.state = self.world.session()
+        # Both the furnace stance and the far end are in a known mine at night.
+        record_mine_trail(
+            self.state,
+            [(0.5, 67 - step, -2.5 + step) for step in range(3)] + [(x + 0.5, 64, 0.5) for x in range(10)],
+            scope=self.state.world_scope(),
+        )
         self.book = lease_book_for(self.state)
         self.enterContext(patch.object(self.book, "_clock", side_effect=lambda: self.now))
 

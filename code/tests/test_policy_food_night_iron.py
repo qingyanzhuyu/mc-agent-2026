@@ -69,7 +69,7 @@ class FoodAndNightIronTests(unittest.TestCase):
             (14, 15, "smelt_iron", True),
             (14, 20, "smelt_iron", True),
             (13, 20, "smelt_iron", False),
-            (20, 20, "mine_diamond", True),
+            (19, 20, "mine_diamond", True),
         ):
             with self.subTest(food=food, hp=hp, skill=skill, smelted=smelted):
                 completed = self.planner.rules.completed_advancements
@@ -77,14 +77,22 @@ class FoodAndNightIronTests(unittest.TestCase):
                 if smelted:
                     completed.add("minecraft:story/smelt_iron")
                 items = {"iron_pickaxe": 1} if smelted else {}
-                if food < 14 or skill == "mine_diamond":
-                    items["bread"] = 1  # 5 restore is not enough for a reserve-bound descent.
+                if food < 14:
+                    items["bread"] = 1  # Five restore is not enough for the iron provision gate.
                 _, state, choice = self.food_gate(food=food, hp=hp, skill=skill, items=items, food_blocked=False)
                 decision = self.planner._apply_pre_mine_food_gate(state, choice)
                 self.assertEqual(decision.skill.name, "gather_food")
 
+    def test_diamond_food_gate_accepts_full_stats_or_food_with_good_health(self):
+        for food, hp, items in ((20, 20, {}), (17, 14, {"bread": 1})):
+            with self.subTest(food=food, hp=hp):
+                _, state, choice = self.food_gate(
+                    food=food, hp=hp, items=items, skill="mine_diamond", food_blocked=False,
+                )
+                self.assertIs(self.planner._apply_pre_mine_food_gate(state, choice), choice)
+
     def test_low_food_and_deep_mining_fail_open_after_one_blocked_food_scout(self):
-        for food, skill in ((13, "smelt_iron"), (20, "mine_diamond")):
+        for food, skill in ((13, "smelt_iron"), (19, "mine_diamond")):
             with self.subTest(food=food, skill=skill):
                 self.now += 600
                 world, state, choice = self.food_gate(food=food, skill=skill, items={
@@ -202,6 +210,7 @@ class FoodAndNightIronTests(unittest.TestCase):
         world.assert_exhausted()
         equips = [(args["item"], args["slot"]) for op, args in world.calls if op == "equip"]
         self.assertEqual(equips, [("shield", "off-hand"), ("iron_boots", "feet"), ("iron_chestplate", "torso")])
+        memo_for(state).set_mine_shaft((0, 64, 0), lowest_y=40, lowest_pos=(0, 40, 0))
         self.assertEqual(self.planner.select(state, []).skill.name, "mine_diamond")
         self.assertEqual(state.count("iron_ingot"), 1)
         self.assertEqual(state.count("bucket"), 0)

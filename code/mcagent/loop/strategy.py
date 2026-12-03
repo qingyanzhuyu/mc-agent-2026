@@ -23,10 +23,7 @@ from ..skills.night_shelter import is_night_shelter_window
 from ..skills.surface_return import ReturnToSurface
 from ..skills.world_memo import memo_for
 from .context import DecisionContext, ObjectiveRecord, build_decision_context, classify_failure_kind, is_daytime
-from .diamond_push import (
-    DIAMOND_DEFERRED_GOALS, SMALL_GOALS, diamond_priority_roi, diamond_push_ready,
-    post_iron_core_active, post_iron_core_priority,
-)
+from .diamond_push import DIAMOND_DEFERRED_GOALS, post_iron_core_active, post_iron_core_priority
 from .goals import (
     CORE_MAINLINE_GOALS,
     GoalSpec, _locality_bonus_multiplier, goal_landmarks_satisfied, has_taming_items, is_goal_achieved,
@@ -299,11 +296,10 @@ class StrategyOrchestrator:
 
         focused = set(normalize_goal_ids(p.target_goal))
         memo = memo_for(state)
-        defer_unscouted = prefer_near_term or objective.has_quick_iron_candidate(candidates)
         bootstrap = not self.is_iron_complete(state)
         core_active = not focused and post_iron_core_active(state, rules.completed_advancements)
 
-        def rank_key(c: objective.ObjectiveCandidate) -> tuple[bool, bool, int, bool, bool, float]:
+        def rank_key(c: objective.ObjectiveCandidate) -> tuple[bool, bool, int, bool, float]:
             root = rules.ledger_map[c.goal_id]
             step = rules.ledger_map[c.missing_prereqs[0]] if c.missing_prereqs else root
             is_focused = root.id in focused
@@ -325,23 +321,13 @@ class StrategyOrchestrator:
                 mult *= 1.6
             return (
                 is_focused,
-                root.id == step.id == "sleep_in_bed" and mult >= 5.0,
-                post_iron_core_priority(root.id) if core_active else 0,
-                not (defer_unscouted and c.unscouted_resource),
+                c.sleep_now,
+                c.progression_priority or (post_iron_core_priority(root.id) if core_active else 0),
                 prefer_near_term and c.score > 0 and len(c.missing_prereqs) <= 1,
                 (c.marginal_roi or 0.0) * mult,
             )
 
-        diamond = next((c for c in candidates if c.goal_id == "mine_diamond" and c.prereqs_met), None)
-        if diamond is not None and not (core_active or focused) and diamond_push_ready(state, is_daytime(state)):
-            keys = {c.goal_id: rank_key(c) for c in candidates}
-            key = keys[diamond.goal_id]
-            side_roi = max((v[-1] for gid, v in keys.items()
-                            if gid in SMALL_GOALS and v[:-1] == key[:-1]), default=0.0)
-            keys[diamond.goal_id] = (*key[:-1], diamond_priority_roi(key[-1], side_roi))
-            best = max(candidates, key=lambda c: keys[c.goal_id])
-        else:
-            best = max(candidates, key=rank_key)
+        best = max(candidates, key=rank_key)
         if direct_goal is not None:
             if best.goal_id != direct_goal or not best.prereqs_met:
                 return None  # 不抢占排序更高的目标，也不抢占去补前置。

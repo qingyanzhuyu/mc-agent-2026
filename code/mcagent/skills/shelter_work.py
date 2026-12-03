@@ -175,7 +175,7 @@ def shelter_station_needs(state, info, *, now):
     return kinds
 
 
-def shelter_work_candidates(state, info, *, now=None):
+def shelter_work_candidates(state, info, *, now=None, extra_work=()):
     """Inventory prerequisites and priority shared by the waiting skill and planner."""
     from ..loop.starter_skills import total_cobble
 
@@ -195,6 +195,8 @@ def shelter_work_candidates(state, info, *, now=None):
     can_place = _can_place_station(info, can_excavate=can_mine)
     has_table = "crafting_table" in info.get("work_stations", {})
     table_work_possible = (has_table or can_place) and not info.get("craft_worksite_blocked")
+    if can_mine and not local_leases and not shelter_mining_safety_pause(state, info):
+        yield from extra_work
     if table_work_possible:
         yield from _gear_candidates(state, has_table=has_table)
     food, iron = _fueled_inputs(state)

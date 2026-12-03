@@ -20,6 +20,7 @@ from ..cardhit import card_hit
 from ..runtime import Replan, State, has_equipped_armor
 from ..skills import REGISTRY, bind_args
 from ..skills.combat_scene import SKELETONS
+from ..skills.diamond import DIAMOND_ARMOR_ORDER, _already_has_gear
 from ..skills.expedition import VILLAGE_HANDOFF, OverworldExpedition, village_lead
 from ..skills.furnace_lease import lease_book_for
 from ..skills.items import STONE_OR_BETTER_PICKS, bare, best_pickaxe, first_armor_trim_template
@@ -35,8 +36,8 @@ from ..skills.wool_surface import WOOL_RADIUS, wool_hunt_blocker, wool_opportuni
 from ..skills.world_memo import memo_for
 from . import subgoals
 from .diamond_push import (
-    DIAMOND_READINESS_GOALS, EXACT_SIDE_TARGET_GOALS, SMALL_GOALS, diamond_goal_needs_pick,
-    diamond_priority_roi, diamond_push_ready, diamond_survival_ready, has_spare_pick,
+    DIAMOND_READINESS_GOALS, EXACT_SIDE_TARGET_GOALS, FULL_DIAMOND_ARMOR, diamond_cost, diamond_goal_needs_pick,
+    diamond_goal_priority, diamond_push_ready, diamond_survival_ready, has_spare_pick, next_diamond_armor,
     post_iron_core_active, post_iron_core_priority, side_target_confirmed_reachable,
 )
 from .objective_opportunities import immediate_opportunity_ready
@@ -58,7 +59,8 @@ PICKAXE_PREP_GOAL = "prep_wooden_pickaxe"
 # These dependencies may back off or relocate but must not be retired for the episode.
 CORE_MAINLINE_GOALS = frozenset({
     "prep_wood", "mine_stone", "upgrade_tools", "prep_furnace", "smelt_iron",
-    "iron_tools", "mine_diamond", "prep_diamond_pickaxe", "form_obsidian", "enter_the_nether",
+    "iron_tools", "mine_diamond", "shiny_gear", "prep_diamond_pickaxe", FULL_DIAMOND_ARMOR,
+    "form_obsidian", "enter_the_nether",
 })
 
 IRON_OR_BETTER_PICKS: frozenset[str] = frozenset({
@@ -108,6 +110,17 @@ class GoalSpec:
         if self.id == PICKAXE_PREP_GOAL and mine_pick_prep_item(state) is not None:
             return ()
         return self.prereq_goals
+
+    def for_state(self, state: State) -> GoalSpec:
+        if self.id != FULL_DIAMOND_ARMOR or (item := next_diamond_armor(state)) is None:
+            return self
+        args = (("item", item),)
+        if _already_has_gear(item, state):
+            return replace(self, skill_args=args, prereq_items=(), gather_fallbacks=())
+        cost = diamond_cost(item)
+        need = f"diamond>={cost}"
+        return replace(self, skill_args=args, prereq_items=(need,),
+                       gather_fallbacks=((need, "mine_diamond", (("count", cost),)),))
 
 
 @dataclass(frozen=True)
@@ -608,7 +621,8 @@ GOALS: tuple[GoalSpec, ...] = (
         score=0,
         skill="craft_diamond_gear",
         skill_args=(("item", "diamond_pickaxe"),),
-        prereq_goals=("mine_diamond",),
+        prereq_goals=("mine_diamond", "shiny_gear"),
+        prereq_items=("diamond>=3",),
         done_items=("@diamond_plus_pickaxe>=1",),
         must_hold_for_children=True,
         gather_when_blocked=True,
@@ -621,6 +635,24 @@ GOALS: tuple[GoalSpec, ...] = (
         stage="graduated",
         editable_files=("code/mcagent/skills/diamond.py", "code/mcagent/skills/diamond_site.py",
                         "code/tests/test_diamond.py"),
+    ),
+    GoalSpec(
+        id=FULL_DIAMOND_ARMOR,
+        title="全套钻石甲（逐件采钻、合成并穿戴）",
+        tier="T0_PREP",
+        score=0,
+        skill="craft_diamond_gear",
+        skill_args=(("item", "diamond_chestplate"),),
+        prereq_goals=("shiny_gear", "prep_diamond_pickaxe"),
+        prereq_items=("diamond>=8",),
+        gather_fallbacks=(("diamond>=8", "mine_diamond", (("count", 8),)),),
+        held_items=tuple(f"{item}|{item.replace('diamond_', 'netherite_', 1)}>=1" for item in DIAMOND_ARMOR_ORDER),
+        done_predicates=(FULL_DIAMOND_ARMOR,),
+        must_hold_for_children=True,
+        budget_s=600.0,
+        est_cost_s=420.0,
+        stage="graduated",
+        editable_files=("code/mcagent/skills/diamond.py", "code/tests/test_diamond_push.py"),
     ),
     GoalSpec(
         id="form_obsidian",
@@ -1908,7 +1940,7 @@ GOALS: tuple[GoalSpec, ...] = (
         tier="T4",
         score=100,
         skill="craft_netherite_armor_set",
-        prereq_goals=("prep_netherite_upgrade_set",),
+        prereq_goals=(FULL_DIAMOND_ARMOR, "prep_netherite_upgrade_set"),
         done_advancements=("minecraft:nether/netherite_armor",),
         done_items=(
             "netherite_helmet>=1",
@@ -2370,6 +2402,9 @@ def _eval_done_predicate(state: State, expr: str, memo: Any = None) -> bool:
         lhs = raw
         threshold = 1
 
+    if lhs == FULL_DIAMOND_ARMOR:
+        return not state.inventory_dirty and next_diamond_armor(state) is None
+
     if lhs.startswith("enchantment_ready:"):
         parts = lhs.split(":", 2)
         if len(parts) != 3:
@@ -2683,13 +2718,7 @@ _QUICK_CRAFT_SKILLS = frozenset({"craft_gear", "craft_iron_gear", "craft_diamond
 
 
 def craft_inputs_ready(goal: GoalSpec, state: State) -> bool:
-    if not _craft_materials_ready(goal, state):
-        return False
-    if (goal.id == "shiny_gear" and not subgoals.tool_ready(state, "pickaxe", "diamond")
-            and (state.count("stick") >= 2 or can_afford_gear(state, "stick"))):
-        card_hit("C-387", "本地快合成不给钻石靴抢用可制作首把钻石镐的钻石")
-        return False
-    return True
+    return _craft_materials_ready(goal.for_state(state), state)
 
 
 def _craft_materials_ready(goal: GoalSpec, state: State) -> bool:
@@ -2924,6 +2953,7 @@ _NAKED_POST_IRON_RISKY_ROOTS: frozenset[str] = frozenset({
     "mine_diamond",
     "shiny_gear",
     "prep_diamond_pickaxe",
+    FULL_DIAMOND_ARMOR,
     "form_obsidian",
     "enter_the_nether",
 })
@@ -2938,6 +2968,7 @@ _NIGHT_UNDERGROUND_GOALS: frozenset[str] = frozenset({
     "obtain_armor",
     "shiny_gear",
     "prep_diamond_pickaxe",
+    FULL_DIAMOND_ARMOR,
     "enchant_item",
 })
 _NIGHT_SURFACE_GOALS: frozenset[str] = frozenset({
@@ -3169,11 +3200,13 @@ def rank_actionable_goals(
 ) -> list[GoalPlanStep]:
     """对所有尚未达成且未触发止损的目标计算未满足前置链，按共享子图边际性价比降序返回可执行步列表。"""
     resolved_memo = memo if memo is not None else memo_for(state)
+    active_goals = tuple(g.for_state(state) for g in active_goals)
     by_id = {g.id: g for g in active_goals}
     order_idx = {g.id: idx for idx, g in enumerate(active_goals)}
     target_ids = set(normalize_goal_ids(target_goal))
     core_active = not target_ids and post_iron_core_active(state, completed_advs)
-    status = state.snapshot() if core_active else None
+    diamond_ready = not target_ids and diamond_push_ready(state, _resolve_is_day(state, is_day))
+    status = state.snapshot() if core_active or diamond_ready else None
 
     def _unmet_chain(root: GoalSpec) -> Optional[list[GoalSpec]]:
         chain: list[GoalSpec] = []
@@ -3337,28 +3370,25 @@ def rank_actionable_goals(
             card_hit("C-337", "未进末地也可直接推进青蛙变体")
         raw_candidates.append((prio, step))
 
-    if not core_active and not target_ids and diamond_push_ready(state, _resolve_is_day(state, is_day)):
-        for i, (prio, step) in enumerate(raw_candidates):
-            if step.root_goal.id == step.step_goal.id == "mine_diamond":
-                side_roi = max((key[4] for key, side in raw_candidates
-                                if key[:4] == prio[:4] and side.step_goal.id in SMALL_GOALS), default=0.0)
-                priority_roi = diamond_priority_roi(prio[4], side_roi)
-                raw_candidates[i] = (prio[:4] + (priority_roi,) + prio[5:], step)
-                break
-
-    if core_active and any(post_iron_core_priority(step.root_goal.id) for _, step in raw_candidates):
-        if any(not post_iron_core_priority(step.root_goal.id) for _, step in raw_candidates):
-            card_hit("C-387", "战术排序将铁后核心步骤排在支线之前")
-
+    if core_active or diamond_ready:
         def core_rank(item):
             prio, step = item
-            root_id = step.root_goal.id
-            sleep_now = root_id == step.step_goal.id == "sleep_in_bed" and immediate_opportunity_ready(
+            root_id, step_id = step.root_goal.id, step.step_goal.id
+            sleep_now = root_id == step_id == "sleep_in_bed" and immediate_opportunity_ready(
                 root_id, state, status, resolved_memo,
             )
-            return sleep_now, post_iron_core_priority(root_id), prio
+            diamond_priority = diamond_goal_priority(root_id, step_id) if diamond_ready else 0
+            return sleep_now, diamond_priority or (post_iron_core_priority(root_id) if core_active else 0), prio
 
         raw_candidates.sort(key=core_rank, reverse=True)
+        if raw_candidates:
+            first = raw_candidates[0][1]
+            if diamond_ready and diamond_goal_priority(first.root_goal.id, first.step_goal.id):
+                if any(step.root_goal.id == "obtain_armor" for _, step in raw_candidates):
+                    card_hit("C-475", f"战术排序将 {first.root_goal.id} 排在铁甲前")
+            elif core_active and post_iron_core_priority(first.root_goal.id):
+                if any(not post_iron_core_priority(step.root_goal.id) for _, step in raw_candidates):
+                    card_hit("C-387", "战术排序将铁后核心步骤排在支线之前")
     else:
         raw_candidates.sort(key=lambda item: item[0], reverse=True)
 
@@ -3381,6 +3411,7 @@ def diagnose_goal_gap(
     memo: Any = None,
 ) -> dict[str, Any]:
     """诊断目标当前尚未达成的精确卡点（已完成前置、缺失前置、瓶颈目标与物资缺口）。"""
+    goal = goal.for_state(state)
     resolved_memo = memo if memo is not None else memo_for(state)
     by_id = {g.id: g for g in ledger}
     ordered_prereqs: list[GoalSpec] = []
@@ -3399,7 +3430,7 @@ def diagnose_goal_gap(
     completed_prereqs = [p.id for p in ordered_prereqs if is_prereq_satisfied(p, state, completed_advs, memo=resolved_memo)]
     missing_prereqs = [p.id for p in ordered_prereqs if not is_prereq_satisfied(p, state, completed_advs, memo=resolved_memo)]
 
-    bottleneck = by_id[missing_prereqs[0]] if missing_prereqs else goal
+    bottleneck = by_id[missing_prereqs[0]].for_state(state) if missing_prereqs else goal
     missing_items: list[str] = []
     expected_items = bottleneck.done_items
     if bottleneck.id != goal.id and bottleneck.must_hold_for_children:

@@ -11,6 +11,7 @@ from mcagent.loop.policy import RulePlanner
 from mcagent.loop.starter_skills import CraftGear, CraftTableStanceBlocked
 from mcagent.runtime import State
 from mcagent.skills import base as skill_base
+from mcagent.skills.diamond import MineDiamond
 from mcagent.skills.furnace_lease import lease_book_for
 from mcagent.skills.iron import SmeltIron, _OreExclusions
 from mcagent.skills.mine_return import return_to_surface_from_mine
@@ -131,7 +132,7 @@ def _make_night_state(
     }
     inv_items = [
         {"name": name, "count": count,
-         **({"durability": [250, 250]} if name == "iron_pickaxe" else {})}
+         **({"durability": [250, 250]} if name in ("iron_pickaxe", "diamond_pickaxe") else {})}
         for name, count in (items or {}).items() if count > 0
     ]
     st.inventory = {"items": inv_items, "held": inv_items[0] if inv_items else None, "empty_slots": 20}
@@ -329,8 +330,9 @@ class NightCheckMiningPolicyTests(unittest.TestCase):
         assert dec_bed is not None and dec_bed.skill is not None
         self.assertEqual(dec_bed.skill.name, "sleep_in_bed")
 
-        # 2) 夜间无床 + 铁镐 + 健康 -> 转入矿道采钻
-        st_dia = _make_night_state(items={"iron_pickaxe": 1, "stone_sword": 1}, time_of_day=15000)
+        # 2) 夜间无床 + 铁镐 + 健康 + 已知矿道 -> 采钻
+        st_dia = _make_night_state(items={"iron_pickaxe": 1, "stone_sword": 1}, pos=(2.5, 62, 0.5))
+        memo_for(st_dia).set_mine_shaft((0, 64, 0), lowest_y=62, lowest_pos=(2, 62, 0), heading=(1, 0))
         dec_dia = planner.choose_survival_or_safe_mode(st_dia)
         assert dec_dia is not None and dec_dia.skill is not None
         self.assertEqual(dec_dia.skill.name, "mine_diamond")
@@ -377,6 +379,85 @@ class NightCheckMiningPolicyTests(unittest.TestCase):
         dec_mob = planner.choose_survival_or_safe_mode(st_mob)
         assert dec_mob is not None and dec_mob.skill is not None
         self.assertEqual(dec_mob.skill.name, "night_shelter")
+
+    def test_known_night_mine_dispatch_follows_diamond_phase_inventory_target(self):
+        mined = "minecraft:story/mine_diamond"
+        shiny = "minecraft:story/shiny_gear"
+        boots = {"feet": "diamond_boots"}
+        chest = {**boots, "chest": "diamond_chestplate"}
+        legs = {**chest, "legs": "diamond_leggings"}
+        for pick, advancements, worn, held, target in (
+            ("iron_pickaxe", (), {}, 0, 4),
+            ("iron_pickaxe", (mined, shiny), boots, 2, 3),
+            ("diamond_pickaxe", (mined, shiny), boots, 7, 8),
+            ("diamond_pickaxe", (mined, shiny), chest, 6, 7),
+            ("diamond_pickaxe", (mined, shiny), legs, 4, 5),
+        ):
+            with self.subTest(pick=pick, held=held, target=target):
+                state = _make_night_state(
+                    pos=(0.5, -54, 0.5), items={pick: 1, "diamond": held, "crafting_table": 1},
+                )
+                state.set_inventory({**state.inventory, "armor": {slot: {"name": item} for slot, item in worn.items()}})
+                memo_for(state).set_mine_shaft((12, 64, 0), lowest_y=-54, lowest_pos=(0, -54, 0))
+                planner = RulePlanner()
+                planner.completed_advancements.update({"minecraft:story/iron_tools", *advancements})
+                decision = planner.choose_survival_or_safe_mode(state)
+                self.assertIsNotNone(decision)
+                self.assertIsNotNone(decision.skill, decision.reason)
+                self.assertEqual((decision.skill.name, decision.skill.args), ("mine_diamond", {"count": target}))
+
+    def test_night_diamond_dispatch_requires_known_site_and_active_phase(self):
+        for pos, ledger, focus in (
+            ((0.5, 64, 0.5), None, None),
+            ((2.5, 62, 0.5), (), None),
+            ((2.5, 62, 0.5), None, "mine_stone"),
+        ):
+            with self.subTest(pos=pos, ledger=ledger, focus=focus):
+                state = _make_night_state(pos=pos, items={"iron_pickaxe": 1, "crafting_table": 1})
+                memo_for(state).set_mine_shaft((0, 64, 0), lowest_y=62, lowest_pos=(2, 62, 0), heading=(1, 0))
+                planner = RulePlanner(target_goal=focus, **({} if ledger is None else {"ledger": ledger}))
+                self.assertNotEqual(getattr(planner.choose(state).skill, "name", None), "mine_diamond")
+
+    def test_cooling_diamond_phase_does_not_block_safe_night_stone_work(self):
+        state = _make_night_state(pos=(2.5, 62, 0.5), items={"iron_pickaxe": 1, "cobblestone": 15})
+        memo_for(state).set_mine_shaft((0, 64, 0), lowest_y=62, lowest_pos=(2, 62, 0), heading=(1, 0))
+        MineDiamond().mark_failed()
+        SmeltIron().mark_failed()
+        skill = RulePlanner().choose(state).skill
+        self.assertEqual((skill.name, skill.args["night_fallback"]), ("mine_stone", True))
+
+    def test_immediate_food_precedes_ready_diamond_work_in_known_shaft(self):
+        state = _make_night_state(pos=(2.5, 62, 0.5), food=14, items={"iron_pickaxe": 1, "bread": 1})
+        memo_for(state).set_mine_shaft((0, 64, 0), lowest_y=62, lowest_pos=(2, 62, 0), heading=(1, 0))
+        self.assertEqual(RulePlanner().choose(state).skill.name, "eat_food")
+
+    def test_sealed_night_diamond_dispatch_and_wait_use_same_phase_and_cooldown(self):
+        state = _make_night_state(items={"iron_pickaxe": 1, "crafting_table": 1, "diamond": 2, "cobblestone": 64})
+        state.set_sealed_shelter({
+            "pos": state.pos, "dim": "overworld", "kind": "dig3_fill1", "cap": (0, 66, 0),
+            "exit_plan": {"seal_cells": ((0, 66, 0),)},
+        })
+        planner = RulePlanner(target_goal="prep_diamond_pickaxe")
+        planner.completed_advancements.update({"minecraft:story/mine_diamond", "minecraft:story/shiny_gear"})
+        skill = planner.choose(state).skill
+        self.assertEqual((skill.name, skill.args), ("mine_diamond", {"count": 3}))
+        info = state.get_sealed_shelter()
+        self.assertEqual(planner._shelter_work_ready(state, info, now=100), "mine_diamond")
+
+        MineDiamond().mark_failed()
+        self.assertIsInstance(planner.choose(state).skill, NightShelter)
+        self.assertIsNone(planner._shelter_work_ready(state, info, now=100))
+
+        state.set_inventory({**state.inventory, "items": [
+            {"name": "diamond_pickaxe", "count": 1, "durability": [1561, 1561]},
+            {"name": "diamond", "count": 8},
+            {"name": "crafting_table", "count": 1},
+        ], "armor": {"feet": {"name": "diamond_boots"}}})
+        armor = RulePlanner(target_goal="full_diamond_armor")
+        armor.completed_advancements.update(planner.completed_advancements)
+        skill = armor.choose(state).skill
+        self.assertEqual((skill.name, skill.args), ("craft_diamond_gear", {"item": "diamond_chestplate"}))
+        self.assertEqual(armor._shelter_work_ready(state, info, now=100), skill.name)
 
     def test_healthy_night_spawn_gets_one_wood_trip_then_crafts_and_mines(self) -> None:
         planner = RulePlanner(min_verified="offline")
@@ -513,7 +594,7 @@ class NightCheckMiningPolicyTests(unittest.TestCase):
         for pick, cobble in (("stone_pickaxe", 31), ("iron_pickaxe", 63)):
             with self.subTest(pick=pick, cobble=cobble):
                 world, ex, state = self._sealed_worksite(pick=pick, cobble=cobble)
-                planner = RulePlanner()
+                planner = RulePlanner(target_goal="mine_stone")
                 mine = planner.choose(state).skill
                 self.assertEqual(mine.name, "mine_stone")
                 drive(mine, ex, state)
@@ -532,7 +613,7 @@ class NightCheckMiningPolicyTests(unittest.TestCase):
             with self.subTest(face=face, pick=pick, under=under):
                 world, ex, state = self._sealed_worksite(face=face, pick=pick, cobble=cobble)
                 world.blocks[1, 64, 0] = under
-                planner = RulePlanner()
+                planner = RulePlanner(target_goal="mine_stone")
                 wait = planner.choose(state).skill
                 self.assertIsInstance(wait, NightShelter)
                 world.queue("get_entities", {"entities": []})
@@ -605,7 +686,7 @@ class NightCheckMiningPolicyTests(unittest.TestCase):
                 world, ex, state = self._sealed_room(
                     items={pick: 1, "cobblestone": cap - 2, "cobbled_deepslate": 1},
                 )
-                planner = RulePlanner()
+                planner = RulePlanner(target_goal="mine_stone")
                 mine = planner.choose(state).skill
                 self.assertEqual(mine.name, "mine_stone")
                 drive(mine, ex, state)

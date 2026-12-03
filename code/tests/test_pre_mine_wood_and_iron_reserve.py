@@ -17,6 +17,7 @@ from mcagent.skills.reach import settle_dry_landing
 from mcagent.skills.testing import GridWorld, drive
 from mcagent.skills.world_memo import memo_for
 from tests.test_gather_wood_scan_cache import StairWoodWorld
+from tests.test_loop_soak import RichGridWorld
 from tests.test_starter_sightline import SightlineSkillWorld
 
 
@@ -52,21 +53,46 @@ class PreMineWoodTests(unittest.TestCase):
             planner.record_skill_outcome(wood.name, ok=True, elapsed_s=45)
         self.assertEqual(planner.select(state, []).skill.name, "mine_stone")
 
-    def test_deep_mining_waits_for_ten_equivalent_logs(self):
-        for goal in ("smelt_iron", "mine_diamond"):
-            with self.subTest(goal=goal):
-                ex, state = self.state(items={"iron_pickaxe": 1, "oak_log": 4, "birch_planks": 19, "stick": 15})
-                world = ex.client
-                inv = world.inventory()
+    def test_deep_iron_mining_waits_for_ten_equivalent_logs(self):
+        ex, state = self.state(items={"iron_pickaxe": 1, "oak_log": 4, "birch_planks": 19, "stick": 15})
+        inv = ex.client.inventory()
+        next(row for row in inv["items"] if row["name"] == "iron_pickaxe")["durability"] = [230, 250]
+        state.set_inventory(inv)
+        planner = self.planner(ex)
+        wood = planner.select(state, []).skill
+        self.assertEqual((wood.name, wood.args["count"]), ("gather_wood", 1))
+        next(row for row in inv["items"] if row["name"] == "oak_log")["count"] = 5
+        state.set_inventory(inv)
+        planner.record_skill_outcome(wood.name, ok=True)
+        self.assertEqual(planner.select(state, []).skill.name, "smelt_iron")
+
+    def test_diamond_departure_provisions_portable_table_without_spending_wood_reserve(self):
+        class ProvisionWorld(RichGridWorld):
+            def inventory(self, timeout=10):
+                inv = super().inventory(timeout)
                 next(row for row in inv["items"] if row["name"] == "iron_pickaxe")["durability"] = [230, 250]
-                state.set_inventory(inv)
-                planner = self.planner(ex, goal)
+                return inv
+
+        for supply in ({"oak_log": 4}, {"oak_planks": 16}):
+            with self.subTest(supply=supply):
+                world = ProvisionWorld(pos=(0.5, 68, 0.5), items={"iron_pickaxe": 1, **supply},
+                                       blocks={(0, 67, 0): "stone", (1, 68, 0): "crafting_table"})
+                world.st.update(is_day=True, dimension="overworld")
+                ex, state = world.session()
+                planner = self.planner(ex, "mine_diamond", target_goal="mine_diamond")
+
                 wood = planner.select(state, []).skill
                 self.assertEqual((wood.name, wood.args["count"]), ("gather_wood", 1))
-                next(row for row in inv["items"] if row["name"] == "oak_log")["count"] = 5
-                state.set_inventory(inv)
+                world.items["oak_log"] = world.items.get("oak_log", 0) + 1
+                state.set_inventory(world.inventory())
                 planner.record_skill_outcome(wood.name, ok=True)
-                self.assertEqual(planner.select(state, []).skill.name, goal)
+                table = planner.select(state, []).skill
+                self.assertEqual((table.name, table.args["item"]), ("craft_gear", "crafting_table"))
+                drive(table, ex, state)
+                self.assertEqual(state.count("crafting_table"), 1)
+                self.assertEqual(4 * state.count("oak_log") + state.count("oak_planks"), 16)
+                self.assertNotIn("place", ex.acts)
+                self.assertEqual(planner.select(state, []).skill.name, "mine_diamond")
 
     def test_collect_only_retains_ready_furnace_pickup(self):
         ex, state = self.state()
