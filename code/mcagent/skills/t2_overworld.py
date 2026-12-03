@@ -3,7 +3,6 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 import math
-import os
 import time
 
 from ..cardhit import card_hit
@@ -189,8 +188,7 @@ def _stance_cells(pt, *, target_block=None):
             if target_block is None or not (dx == 0 and dz == 0 and abs(dy) <= 1))
 
 
-def _standable_near(ex, pt, origin, reach: float = STATION_EYE_REACH, *,
-                    target_block=None, passable=_PASSABLE, terrain=None):
+def _standable_near(ex, pt, origin, reach: float = STATION_EYE_REACH, *, target_block=None, passable=AIR, terrain=None):
     cells = list(_stance_cells(pt, target_block=target_block))
     if terrain is None:
         terrain = SkillTerrain(ex, standing_cells(cells))
@@ -205,12 +203,7 @@ def _standable_near(ex, pt, origin, reach: float = STATION_EYE_REACH, *,
             cands.append(cand)
     if cands and terrain.used_section:
         card_hit("C-489", "主世界接近站位使用分节地形筛选")
-    dest = min(cands, key=lambda p: math.dist(p, origin)) if cands else None
-    if (dest is not None and target_block is not None and passable is _PASSABLE
-            and os.getenv("MCAGENT_CARD_HITS")
-            and not can_reach_block(ex, dest, target_block, reach=reach, passable=AIR)):
-        card_hit("C-625", "地被不再遮挡选中的安全站位")
-    return dest
+    return min(cands, key=lambda p: math.dist(p, origin)) if cands else None
 
 
 def _approach_points(st, target_pos, reach, dist):
@@ -233,12 +226,9 @@ def _entity_stances(ex, st, rows, reach):
     return SkillTerrain(ex, cells())
 
 
-def _reach_dest(ex, st, target_pos, reach: float, *, is_block: bool = False, passable=_PASSABLE, terrain=None):
+def _reach_dest(ex, st, target_pos, reach: float, *, is_block: bool = False, passable=AIR, terrain=None):
     if is_block:
         if can_reach_block(ex, st, target_pos, reach=reach, passable=passable):
-            if (passable is _PASSABLE and os.getenv("MCAGENT_CARD_HITS")
-                    and not can_reach_block(ex, st, target_pos, reach=reach, passable=AIR)):
-                card_hit("C-625", "视线穿过地被，原地可触达目标")
             return False, None
         return True, _standable_near(ex, block_center(target_pos), st["pos"], min(reach, DIG_EYE_REACH),
                                      target_block=target_pos, passable=passable)
@@ -254,8 +244,7 @@ def _reach_dest(ex, st, target_pos, reach: float, *, is_block: bool = False, pas
             return True, dest
 
 
-def _approach(ex, state, target_pos, *, reach: float = STATION_EYE_REACH, max_distance: int = 32,
-              is_block: bool = False, passable=_PASSABLE):
+def _approach(ex, state, target_pos, *, reach: float = STATION_EYE_REACH, max_distance: int = 32, is_block: bool = False, passable=AIR):
     need, dest = _reach_dest(ex, state.refresh_status(ex.client, max_age_s=0), target_pos, reach, is_block=is_block, passable=passable)
     if need:
         if dest is None:
@@ -948,11 +937,9 @@ class HarvestHoneyAndWax(_OverworldSkill):
         if state.count("shears") < 1:
             raise Replan("背包缺少蜜脾与剪刀，无法采集蜜脾")
         npos = yield from self._find_full_nest(ex, state, radius)
-        yield from _approach(ex, state, npos, reach=STATION_EYE_REACH, max_distance=radius,
-                             is_block=True, passable=_PASSABLE)
+        yield from _approach(ex, state, npos, reach=STATION_EYE_REACH, max_distance=radius, is_block=True)
         yield from _ensure_campfire_under_nest(ex, state, npos)
-        yield from _approach(ex, state, npos, reach=STATION_EYE_REACH, max_distance=radius,
-                             is_block=True, passable=_PASSABLE)
+        yield from _approach(ex, state, npos, reach=STATION_EYE_REACH, max_distance=radius, is_block=True)
         before_hc = state.count("honeycomb")
         ev = yield from use_item_on(ex, state, npos, "shears")
         if state.count("honeycomb") <= before_hc:

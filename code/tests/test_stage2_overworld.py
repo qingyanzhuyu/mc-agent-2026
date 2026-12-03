@@ -657,31 +657,6 @@ class HarvestHoneyAndWaxTests(unittest.TestCase):
                 else:
                     self.assertEqual(world.blocks[copper], "waxed_copper_block")
 
-    def test_wax_on_shears_nest_through_ground_cover(self):
-        nest, copper = (3, 64, 0), (5, 64, 1)
-        blocks = _flat_floor()
-        # The overhang and campfire block the vertical faces; every side ray crosses ground cover.
-        blocks.update({
-            nest: "bee_nest", copper: "copper_block",
-            (3, 65, 0): "birch_log", (3, 63, 0): "campfire",
-            (2, 64, 0): "leaf_litter", (3, 64, -1): "wildflowers",
-            (4, 64, 0): "short_grass", (3, 64, 1): "leaf_litter",
-        })
-        for start_x, needs_move in ((0.5, False), (-3.5, True)):
-            with self.subTest(start_x=start_x):
-                world = OverworldTestWorld(
-                    pos=(start_x, 64.0, 0.5), blocks=blocks,
-                    items={"shears": 1}, honey_levels={nest: 5},
-                )
-                ex, state = world.session()
-                drive(HarvestHoneyAndWax(mode="wax_on"), ex, state)
-                shear_index = world.calls.index(
-                    ("interact", {"pos": list(nest), "entity_id": None, "item": "shears"})
-                )
-                self.assertEqual(any(op == "move_to" for op, _ in world.calls[:shear_index]), needs_move)
-                self.assertEqual(state.count("honeycomb"), 2)
-                self.assertEqual(world.blocks[copper], "waxed_copper_block")
-
     def test_honey_places_campfire_beneath_nest_before_interacting(self):
         blocks = _flat_floor()
         blocks[(2, 66, 0)] = "bee_nest"
