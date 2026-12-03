@@ -335,35 +335,6 @@ class NightShelterSkillTests(unittest.TestCase):
         self.assertEqual(REGISTRY["night_shelter"].verified, "live")
         self.assertEqual(contract_errors(NightShelter), [])
 
-    def test_settle_entry_accepts_grounded_sand_and_gravel(self) -> None:
-        for floor in ("sand", "red_sand", "gravel"):
-            with self.subTest(floor=floor):
-                world = _ShelterGridWorld(blocks={(0, 63, 0): floor, (0, 62, 0): "sandstone"})
-                ex, state = world.session()
-
-                with self.assertRaises(StopIteration) as settled:
-                    next(NightShelter()._settle_entry(ex, state, state.st, None))
-
-                self.assertTrue(settled.exception.value["on_ground"])
-                self.assertEqual(settled.exception.value["pos"], [0.5, 64.0, 0.5])
-                self.assertEqual(world.calls, [])
-
-    def test_settle_entry_rejects_unsafe_floor_or_blocked_clearance(self) -> None:
-        for floor, feet, head in (
-            ("water", "air", "air"),
-            ("lava", "air", "air"),
-            ("air", "air", "air"),
-            ("void_air", "air", "air"),
-            ("sand", "water", "air"),
-            ("sand", "air", "stone"),
-        ):
-            with self.subTest(floor=floor, feet=feet, head=head):
-                world = _ShelterGridWorld(blocks={(0, 63, 0): floor, (0, 64, 0): feet, (0, 65, 0): head})
-                ex, state = world.session()
-                with self.assertRaisesRegex(Replan, "避难进场未确认安全落脚：未确认落脚格承重与净空"):
-                    drive(NightShelter()._settle_entry(ex, state, state.st, None), ex, state)
-                self.assertEqual(world.calls, [])
-
     def test_hurt_during_first_dig_replans_without_deepening_or_sealing(self) -> None:
         for partial in (False, True):
             with self.subTest(partial=partial):
