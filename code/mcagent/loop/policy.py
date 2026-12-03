@@ -64,6 +64,7 @@ from ..skills.shelter_work import (
     shelter_work_candidates,
 )
 from ..skills.sightline import STATION_EYE_REACH, block_cell, eye_to_block_dist
+from ..skills.spawn_shelter import BuildSpawnShelter, near_complete_shelter_offer
 from ..skills.surface_return import (
     ReturnToSurface, can_make_local_pick, has_usable_pick, is_underground, remember_underground, return_pending,
     landing_retry_remaining, return_deferred,
@@ -111,6 +112,7 @@ from .goals import (
 from .objective_opportunities import chain_opportunity_reason
 from .opportunity import OBSERVATION_WAKES, OpportunityWait
 from .reserve import ReservationBook, bind_reservation_book
+from .shelter_yield import DayShelterYield, record_shelter_yield
 from .side_iron import furnace_worksite
 from .subgoals import item_available, tool_ready
 from .starter_skills import (
@@ -1052,6 +1054,7 @@ class RulePlanner:
         self._env_recovery_death_epoch = 0
         self._max_env_recovery_per_cell: int = 4
         self._clock: Callable[[], float] = clock
+        self._day_shelter = DayShelterYield(clock)
         self._read_block = read_block
         self._floating_surface = FloatingSurfaceBudget()
         self._first_ready_at: Optional[float] = None
@@ -1204,6 +1207,9 @@ class RulePlanner:
     def record_environment_block(
         self, skill: Skill, error: EnvBlocked, state: State, *, elapsed_s: Optional[float] = None,
     ) -> None:
+        self._day_shelter.finish_attempt(
+            skill.name, False, elapsed_s or 0.0, self.completed_advancements, self.active_goals, skill=skill,
+        )
         self._extract_pos(state)
         if isinstance(skill, ReturnToSurface) or (
             skill.name == "gather_wood" and error.missing_predicate == "mine_exit_route"
@@ -2448,7 +2454,25 @@ class RulePlanner:
             return PlanDecision(skill, "rule", f"就地合成，推进目标 {gid}（{goal.title}）")
         return None
 
-    def choose_proactive_survival(self, state: State) -> Optional[PlanDecision]:
+    def choose_proactive_survival(
+        self, state: State, *, shelter_fallback: Optional[list[PlanDecision]] = None,
+    ) -> Optional[PlanDecision]:
+        postponed: list[PlanDecision] = []
+        choice = self._choose_proactive_survival(state, postponed)
+        if not postponed:
+            return choice
+        shelter = postponed[0]
+        if choice is not None:
+            return record_shelter_yield(choice)
+        if shelter_fallback is not None:
+            shelter_fallback.append(shelter)
+            return None
+        choice = self._gate_surface_dispatch(
+            state, self._choose_goal_or_fallback(state, None, shelter_fallback=shelter),
+        )
+        return record_shelter_yield(choice)
+
+    def _choose_proactive_survival(self, state: State, postponed: list[PlanDecision]) -> Optional[PlanDecision]:
         """Sprint 1.4 主动生存策略层（营地存取、受控捡尸、食物底仓、夜宿跳过、铁盾补齐）。"""
         if not self.target_goal and (bunker := self._choose_nether_landing_bunker(state)) is not None:
             return bunker
@@ -2628,6 +2652,15 @@ class RulePlanner:
 
         # 6.6 白天优先炼铁；黄昏无床时允许提前建避难所，已入夜维持原策略。
         shelter_tier = int(camp.get("shelter_tier", 0)) if isinstance(camp, Mapping) else 0
+        daytime_build = day is True and not night
+        yielding = daytime_build and self._day_shelter.active(state, self.completed_advancements)
+        if (yielding and dim == "overworld" and safe_12 and near_surface_for_camp and shelter_tier < 1
+                and near_complete_shelter_offer(state)):
+            resume = self._try_make(BuildSpawnShelter.name, {"mode": "tier1_shelter"}, state)
+            if isinstance(resume, BuildSpawnShelter):
+                resume.near_complete_only = True
+                card_hit("C-274", "施工让位期间仅派发可接近的近完工原址，不允许另选地基")
+                return PlanDecision(resume, "rule", "原址避难所只差少量结构格，优先收口")
         if (
             dim == "overworld"
             and safe_12
@@ -2642,6 +2675,11 @@ class RulePlanner:
             )
         ):
             sh_sk = self._try_make("build_spawn_shelter", {"mode": "tier1_shelter"}, state)
+            if daytime_build and isinstance(sh_sk, BuildSpawnShelter):
+                self._day_shelter.attempt = sh_sk, state
+                if yielding:
+                    postponed.append(PlanDecision(sh_sk, "rule", "无其它可推进事项，继续建造出生点 Tier 1 避难所"))
+                    sh_sk = None
             if sh_sk is not None:
                 return PlanDecision(sh_sk, "rule", "圆石充足，建造出生点 5x5 圆石防爆避难所(Tier 1)")
 
@@ -2798,8 +2836,10 @@ class RulePlanner:
             and eye_to_block_dist(st, village) > VILLAGE_HANDOFF
         )
 
-    def _choose_proactive_dispatch(self, state: State) -> Optional[PlanDecision]:
-        if (choice := self.choose_proactive_survival(state)) is None:
+    def _choose_proactive_dispatch(
+        self, state: State, *, shelter_fallback: Optional[list[PlanDecision]] = None,
+    ) -> Optional[PlanDecision]:
+        if (choice := self.choose_proactive_survival(state, shelter_fallback=shelter_fallback)) is None:
             return None
         gated = self._gate_surface_dispatch(state, choice)
         # A deferred exit must not let a proactive surface proposal mask local objectives.
@@ -2946,6 +2986,9 @@ class RulePlanner:
         """同步服务端已达成进度，并将本轮技能耗时与失败次数记入对应目标以支持单轮止损。"""
         if completed_advs:
             self.completed_advancements.update(completed_advs)
+        self._day_shelter.finish_attempt(skill_name, ok, elapsed_s, self.completed_advancements, self.active_goals)
+        if ok and (goal := self.ledger_map.get(self._last_selected_goal_id)) is not None:
+            self._day_shelter.confirm_goal(goal, skill_name, self.completed_advancements)
         self._finish_wood_stock_attempt(skill_name, ok=ok)
         if (selected := self._last_selected_goal_id) in SMALL_GOALS:
             if _goal_uses_skill(self.ledger_map[selected], skill_name):
@@ -3505,15 +3548,25 @@ class RulePlanner:
         self._env_recovery_counts[cell] = attempts + 1
         return PlanDecision(skill, "rule", reason, environment_recovery=True)
 
-    def choose(self, state: State) -> PlanDecision:
+    def choose(self, state: State, *, shelter_fallback: Optional[PlanDecision] = None) -> PlanDecision:
         idle_since, self._idle_unstick_since = self._idle_unstick_since, None
         self._last_selected_goal_id = None
         self._wood_stock_pending = None
         self.refresh_environment_blocks(state)
-        urgent = self.choose_survival_or_safe_mode(state)
-        if urgent is not None:
-            return urgent
-        return self._gate_surface_dispatch(state, self._choose_goal_or_fallback(state, idle_since))
+        if shelter_fallback is None:
+            self._day_shelter.attempt = None
+            urgent = self.choose_urgent_survival_or_safe_mode(state) or self._required_surface_return(state)
+            if urgent is not None:
+                return urgent
+            postponed: list[PlanDecision] = []
+            proactive = self._choose_proactive_dispatch(state, shelter_fallback=postponed)
+            if proactive is not None:
+                return proactive
+            shelter_fallback = postponed[0] if postponed else None
+        choice = self._gate_surface_dispatch(
+            state, self._choose_goal_or_fallback(state, idle_since, shelter_fallback=shelter_fallback),
+        )
+        return record_shelter_yield(choice) if shelter_fallback is not None else choice
 
     def _goal_decision(self, skill: Skill, reason: str) -> PlanDecision:
         if self._last_selected_goal_id == FULL_DIAMOND_ARMOR:
@@ -3522,6 +3575,7 @@ class RulePlanner:
 
     def _choose_goal_or_fallback(
         self, state: State, idle_since: Optional[tuple[tuple[str, int, int, int], float]],
+        *, shelter_fallback: Optional[PlanDecision] = None,
     ) -> PlanDecision:
         # 3) 目标台账解析与按性价比顺序派发
         opportunity_reasons: list[tuple[str, str]] = []
@@ -3564,6 +3618,9 @@ class RulePlanner:
 
             if (wait := self._choose_night_mine_wait(state)) is not None:
                 return wait
+
+            if shelter_fallback is not None:
+                return shelter_fallback
 
             # 其他可执行目标已先尝试；冷却时只有确实有环境挂起的目标才值得外迁。
             top_goal_id = ranked[0].step_goal.id if ranked else None
@@ -3618,6 +3675,9 @@ class RulePlanner:
                 blocked_goal_id=cooling_goal_id or env_goal_id or top_goal_id,
                 cooldown_remaining_s=shortest_cooldown,
             )
+
+        if shelter_fallback is not None:
+            return shelter_fallback
 
         if self.target_goal:
             if self.blocked_targets(state, self.target_goal, refresh=False):
@@ -4078,6 +4138,7 @@ class CampaignPlanner:
     def select(self, state: State, recent_failures: list[str]) -> PlanDecision:
         self._pre_mine_wood = None
         self.rules._wood_stock_pending = None
+        self.rules._day_shelter.attempt = None
         bind_reservation_book(state, self.reservations)
         self.release_skill_materials()
         if not self.reservations.observe(state) and not state.inventory_dirty:

@@ -29,6 +29,7 @@ from .goals import (
     GoalSpec, _locality_bonus_multiplier, goal_landmarks_satisfied, has_taming_items, is_goal_achieved,
     is_prereq_satisfied, normalize_goal_ids, survival_readiness_multiplier,
 )
+from .shelter_yield import record_shelter_yield
 from .strategy_async import (
     SkillFallbackRetry,
     dispatch_async_objective, dispatch_async_skill_fallback, invalidate_pending_async, poll_async_scheduler,
@@ -742,13 +743,16 @@ class StrategyOrchestrator:
         if fired_trigger is None and self._take_taming_opportunity(state, now):
             fired_trigger = "t2_inventory_opportunity"
 
-        if (proactive := p.rules._choose_proactive_dispatch(state)) is not None:
+        postponed_shelter: list[PlanDecision] = []
+        proactive = p.rules._choose_proactive_dispatch(state, shelter_fallback=postponed_shelter)
+        if proactive is not None:
             p._last_selected_goal_id = p.rules._last_selected_goal_id
             return replace(
                 proactive, objective=self.current_objective,
                 objective_source=self.current_objective.source if self.current_objective else None,
                 objective_trigger=fired_trigger,
             )
+        shelter_fallback = postponed_shelter[0] if postponed_shelter else None
 
         # Like the regular dispatch path, probe at most two objectives in one tick.
         for _ in range(2):
@@ -756,7 +760,7 @@ class StrategyOrchestrator:
                 break
             expanded = self._try_expand_current(state, fired_trigger, now)
             if expanded.skill is not None or expanded.objective_deferred:
-                return expanded
+                return record_shelter_yield(expanded) if shelter_fallback is not None else expanded
             failed_gid, fired_trigger = self.current_objective.goal_id, "no_tactical_skill"
             self._switch_objective(
                 state, trigger=fired_trigger, old_outcome="no_skill", now=now, exclude_goals={failed_gid},
@@ -764,7 +768,8 @@ class StrategyOrchestrator:
                 failure_detail=expanded.reason,
             )
 
-        base_dec = p.rules.choose(state)
+        base_dec = (p.rules.choose(state) if shelter_fallback is None
+                    else p.rules.choose(state, shelter_fallback=shelter_fallback))
         p._last_selected_goal_id = p.rules._last_selected_goal_id
         if (
             fallback_skill_decision is not None

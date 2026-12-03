@@ -1,0 +1,68 @@
+"""Session-local yield after an expensive automatic daytime shelter failure."""
+from __future__ import annotations
+
+from collections.abc import Callable, Collection
+from dataclasses import dataclass
+from typing import TYPE_CHECKING
+
+from ..cardhit import card_hit
+from ..skills.spawn_shelter import BuildSpawnShelter
+from .goals import GoalSpec, is_goal_achieved
+
+if TYPE_CHECKING:
+    from ..runtime import State
+    from ..skills.base import Skill
+    from .policy import PlanDecision
+
+
+@dataclass(frozen=True)
+class _Hold:
+    state: State
+    until: float
+    advancements: frozenset[str]
+    achieved_goals: frozenset[str]
+
+
+class DayShelterYield:
+    def __init__(self, clock: Callable[[], float]):
+        self._clock = clock
+        self._hold: _Hold | None = None
+        self.attempt: tuple[BuildSpawnShelter, State] | None = None
+
+    def active(self, state: State, advancements: Collection[str]) -> bool:
+        hold = self._hold
+        if hold is None or hold.state is not state:
+            return False
+        if self._clock() >= hold.until or not hold.advancements.issuperset(advancements):
+            self._hold = None
+            return False
+        return True
+
+    def finish_attempt(
+        self, skill_name: str, ok: bool, elapsed_s: float, advancements: Collection[str],
+        goals: Collection[GoalSpec], *, skill: Skill | None = None,
+    ) -> None:
+        attempt, self.attempt = self.attempt, None
+        if attempt is None or ok or elapsed_s <= 45.0:
+            return
+        built, state = attempt
+        if (skill_name != built.name or (skill is not None and skill is not built)
+                or not built.started_new_tier1 or self.active(state, advancements)):
+            return
+        self._hold = _Hold(
+            state, self._clock() + 240.0, frozenset(advancements),
+            frozenset(g.id for g in goals if is_goal_achieved(g, state, advancements)),
+        )
+
+    def confirm_goal(self, goal: GoalSpec, skill_name: str, advancements: Collection[str]) -> None:
+        hold = self._hold
+        if (hold is not None and goal.skill == skill_name and skill_name not in ("gather_wood", BuildSpawnShelter.name)
+                and goal.id not in hold.achieved_goals and self.active(hold.state, advancements)
+                and not hold.state.inventory_dirty and is_goal_achieved(goal, hold.state, advancements)):
+            self._hold = None
+
+
+def record_shelter_yield(choice: PlanDecision) -> PlanDecision:
+    if choice.skill is not None and choice.skill.name != BuildSpawnShelter.name:
+        card_hit("C-274", f"日间完整建棚长失败后让位，改派 {choice.skill.name}")
+    return choice

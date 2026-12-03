@@ -1,0 +1,161 @@
+from __future__ import annotations
+
+import unittest
+from unittest.mock import patch
+
+from mcagent.loop.goals import GoalSpec
+from mcagent.loop.policy import CampaignPlanner
+from mcagent.runtime import EnvBlocked, Replan
+from mcagent.skills import REGISTRY, spawn_shelter
+from mcagent.skills.spawn_shelter import BuildSpawnShelter
+from mcagent.skills.testing import GridWorld, drive
+
+
+class DayShelterYieldTests(unittest.TestCase):
+    def setUp(self):
+        self.now = 1000.0
+        self.world = GridWorld(items={"cobblestone": 60, "iron_pickaxe": 1,
+                                     "crafting_table": 1, "oak_planks": 2})
+        self.world.st.update(dimension="overworld", time_of_day=6000)
+        self.ex, self.state = self.world.session()
+        self.registry = {name: REGISTRY[name] for name in (
+            "build_spawn_shelter", "craft_gear", "gather_wood", "gather_food",
+            "night_shelter", "emergency_escape",
+        )}
+        furnace = GoalSpec("camp_furnace", "合成熔炉", "T0_PREP", 0, "craft_gear",
+                           skill_args=(("item", "furnace"),), prereq_items=("crafting_table>=1",),
+                           done_items=("furnace>=1",), stage="graduated")
+        sticks = GoalSpec("camp_sticks", "合成木棍", "T0_PREP", 0, "craft_gear",
+                          skill_args=(("item", "stick"),), prereq_goals=(furnace.id,),
+                          done_items=("stick>=4",), stage="graduated")
+        self.goals = (furnace, sticks)
+
+    def planner(self, *, strategy="rule", goals=True, **kwargs):
+        return CampaignPlanner(registry=self.registry, ledger=self.goals if goals else (),
+                               strategy=strategy, clock=lambda: self.now, **kwargs)
+
+    def select(self, planner):
+        return planner.select(self.state, []).skill
+
+    def fail_new_shelter(self, planner, elapsed=90.0, *, environment=False):
+        skill = self.select(planner)
+        self.assertIsInstance(skill, BuildSpawnShelter)
+        failure = (EnvBlocked("无地基", missing_predicate="shelter_flat_site",
+                              searched_volume="出生点外缘", wake_on="chunk_moved")
+                   if environment else Replan("地基不可达"))
+        with patch.object(spawn_shelter, "select_shelter_site", side_effect=failure):
+            with self.assertRaises(type(failure)) as caught:
+                drive(skill, self.ex, self.state)
+        self.now += elapsed
+        if environment:
+            planner.record_environment_block(skill, caught.exception, self.state, elapsed_s=elapsed)
+        else:
+            planner.record_skill_outcome(skill.name, ok=False, elapsed_s=elapsed)
+        return self.now
+
+    def set_status(self, **changes):
+        self.world.st.update(changes)
+        self.state.set_status(self.world.status())
+
+    def test_long_failure_yields_to_goal_until_240_seconds_even_after_move_and_reconnect(self):
+        for strategy in ("legacy", "rule"):
+            with self.subTest(strategy=strategy):
+                planner = self.planner(strategy=strategy)
+                start = self.fail_new_shelter(planner)
+                self.assertEqual(self.select(planner).name, "craft_gear")
+                self.set_status(ready=False)
+                self.world.items["oak_log"] = 1
+                self.state.set_inventory(self.world.inventory())
+                planner.record_skill_outcome("gather_wood", ok=True)
+                self.set_status(ready=True, pos=[32.5, 64.0, 0.5])
+                self.now = start + 239.9
+                self.assertEqual(self.select(planner).name, "craft_gear")
+                self.now = start + 240.0
+                self.assertIsInstance(self.select(planner), BuildSpawnShelter)
+
+    def test_short_failure_does_not_defer(self):
+        planner = self.planner()
+        self.fail_new_shelter(planner, elapsed=45.0)
+        self.assertIsInstance(self.select(planner), BuildSpawnShelter)
+
+    def test_long_environment_failure_remains_deferred_after_local_block_clears(self):
+        planner = self.planner()
+        self.fail_new_shelter(planner, environment=True)
+        self.set_status(pos=[32.5, 64.0, 0.5])
+        self.assertEqual(self.select(planner).name, "craft_gear")
+
+    def test_only_confirmed_objective_completion_or_new_server_advancement_releases(self):
+        for release in ("goal", "advancement"):
+            with self.subTest(release=release):
+                self.world.items.pop("furnace", None)
+                self.state.set_inventory(self.world.inventory())
+                planner = self.planner()
+                old = {"minecraft:story/smelt_iron"}
+                planner.record_skill_outcome("smelt_iron", ok=True, completed_advs=old)
+                self.fail_new_shelter(planner)
+                step = self.select(planner)
+                self.assertEqual(step.name, "craft_gear")
+                planner.record_skill_outcome(step.name, ok=True, completed_advs=old)
+                step = self.select(planner)
+                self.assertEqual(step.name, "craft_gear")
+                if release == "goal":
+                    self.world.items["furnace"] = 1
+                    self.state.set_inventory(self.world.inventory())
+                    planner.record_skill_outcome(step.name, ok=True, completed_advs=old)
+                else:
+                    planner.record_skill_outcome(step.name, ok=False, completed_advs=old | {"minecraft:story/iron_tools"})
+                self.assertIsInstance(self.select(planner), BuildSpawnShelter)
+
+    def test_proactive_food_takes_precedence_during_yield(self):
+        planner = self.planner(goals=False)
+        self.fail_new_shelter(planner)
+        self.set_status(food=13)
+        self.assertEqual(self.select(planner).name, "gather_food")
+
+    def test_no_candidate_keeps_construction_and_does_not_extend_original_window(self):
+        planner = self.planner()
+        # The incomplete furnace goal cannot start without its declared table prerequisite.
+        self.world.items.pop("crafting_table")
+        self.world.items.pop("oak_planks")
+        self.state.set_inventory(self.world.inventory())
+        start = self.fail_new_shelter(planner)
+        self.fail_new_shelter(planner)
+        self.world.items["crafting_table"] = 1
+        self.state.set_inventory(self.world.inventory())
+        self.now = start + 240.0
+        self.assertIsInstance(self.select(planner), BuildSpawnShelter)
+
+    def test_dusk_night_explicit_and_nether_paths_do_not_yield(self):
+        planner = self.planner()
+        self.fail_new_shelter(planner)
+        focus = self.planner(mode="focus", focus_skill="build_spawn_shelter")
+        self.assertIsInstance(self.select(focus), BuildSpawnShelter)
+        self.set_status(time_of_day=12650)
+        self.assertIsInstance(self.select(planner), BuildSpawnShelter)
+        self.set_status(time_of_day=15000, health=12, nearest_hostile={"name": "zombie", "dist": 10})
+        self.assertEqual(self.select(planner).name, "night_shelter")
+        self.set_status(dimension="the_nether", health=20, nearest_hostile=None)
+        self.assertEqual(self.select(planner).args["mode"], "nether_bunker")
+
+    def test_long_automatic_dusk_failure_does_not_start_daytime_yield(self):
+        planner = self.planner()
+        self.set_status(time_of_day=12650)
+        self.fail_new_shelter(planner)
+        self.set_status(time_of_day=6000)
+        self.assertIsInstance(self.select(planner), BuildSpawnShelter)
+
+    def test_resume_offer_cannot_fall_through_to_full_site_selection(self):
+        planner = self.planner()
+        self.fail_new_shelter(planner)
+        # C-245 is independent: offer its resume path, then test stale readiness and disappearance
+        # before the new-site fallback. Neither may scan for a different foundation.
+        for still_offered in (False, True):
+            with self.subTest(still_offered=still_offered), patch.object(
+                spawn_shelter, "near_complete_shelter_ready", return_value=True, create=True,
+            ) as offer:
+                resume = self.select(planner)
+                self.assertIsInstance(resume, BuildSpawnShelter)
+                offer.return_value = still_offered
+                with patch.object(spawn_shelter, "select_shelter_site", side_effect=AssertionError("new site search")):
+                    with self.assertRaises(Replan):
+                        drive(resume, self.ex, self.state)

@@ -645,6 +645,12 @@ def build_nether_bunker_flow(ex: "Executor", state: "State", memo: Any, *, skill
     return {"mode": "nether_bunker", "center": [cx, cy, cz], "placed": placed, "chest": list(chest_pos) if chest_pos else None}
 
 
+def near_complete_shelter_offer(state: "State") -> bool:
+    # C-245 owns the blueprint, material and approach checks when present.
+    ready = globals().get("near_complete_shelter_ready")
+    return ready is not None and ready(state)
+
+
 @register
 class BuildSpawnShelter(Skill):
     name = "build_spawn_shelter"
@@ -653,6 +659,8 @@ class BuildSpawnShelter(Skill):
     goal = "camp:shelter:{mode}"
     verified = "live"
     cooldown_s = 20.0
+    started_new_tier1 = False
+    near_complete_only = False  # Internal dispatch constraint, not a model parameter.
 
     @classmethod
     def blocked(cls, state: "State") -> str:
@@ -705,6 +713,8 @@ class BuildSpawnShelter(Skill):
             return
         if dim != "overworld":
             raise Replan("tier1_shelter 模式仅在主世界执行")
+        if self.near_complete_only and not near_complete_shelter_offer(state):
+            raise Replan("近完工避难所已不可续建")
         if _terrain_scan_paused(state, st):
             raise Replan(_TERRAIN_PAUSE_REASON)
 
@@ -728,6 +738,9 @@ class BuildSpawnShelter(Skill):
             failed_sites[:] = [row for row in failed_sites if row[0] > now]
             blocked = {center for _, center, start in failed_sites if math.dist(start, origin) < _SITE_RETRY_DIST}
             try:
+                if self.near_complete_only:
+                    raise Replan("近完工续建不允许重新选址")
+                self.started_new_tier1 = True
                 site = select_shelter_site(ex, state, dim, excluded=excluded | blocked)
             except EnvBlocked as exc:
                 if isinstance(exc, ShelterTerrainBlocked):
