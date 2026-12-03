@@ -557,6 +557,87 @@ class DiamondTests(unittest.TestCase):
         self.assertEqual(state.count("diamond"), 1)
         world.assert_exhausted()
 
+    def _night_shaft(self, *, saved=True, ore_landing=(2, 8, 0)):
+        route = ((1, 12, -2), (1, 11, -1), (0, 11, -1), (0, 10, 0))
+        blocks = {(x, y, z): "stone" for x in range(-3, 6)
+                  for y in range(5, 17) for z in range(-4, 4)}
+        for x, y, z in route:
+            for dy in (0, 1, 2):
+                blocks[x, y + dy, z] = "air"
+        x, y, z = ore_landing
+        ore = (x + 1, y + 1, z)
+        blocks[ore] = "deepslate_diamond_ore"
+        world = ProspectWorld(start=(0.5, 10, 0.5), blocks=blocks, exposures={ore_landing: (ore,)})
+        world.st.update({"is_day": False, "time_of_day": 15000})
+        ex, state = world.session()
+        # A legacy shaft may have the right bottom but no entrance-connected route.
+        entry = route[0] if saved else (1, 13, -2)
+        memo_for(state).set_mine_shaft(
+            entry, lowest_pos=route[-1], heading=(-1, 0), route=route if saved else (),
+        )
+        if not saved:
+            record_mine_trail(state, route, scope=state.world_scope(), dry_descent=True, surface_entry=True)
+        return world, ex, state
+
+    def test_night_shaft_recognizes_its_own_air_and_prefers_two_enclosed_stairs(self):
+        for saved in (True, False):
+            with self.subTest(saved=saved):
+                world, ex, state = self._night_shaft(saved=saved)
+                # West (preferred heading) is a real cave; east adjoins the cut at
+                # (1, 11, -1) in the old stair. The other two floors are unusable.
+                world.blocks.update({(-2, 10, 0): "cave_air", (0, 8, -1): "water", (0, 8, 1): "water"})
+
+                steps = drive(MineDiamond(count=1), ex, state)
+
+                self.assertEqual([tuple(map(floor, row["pos"])) for row in steps if row["op"] == "move_to"],
+                                 [(1, 9, 0), (2, 8, 0)])
+                self.assertEqual(state.count("diamond"), 1)
+
+    def test_night_shaft_uses_dry_stairs_when_all_safe_directions_touch_a_cave(self):
+        world, ex, state = self._night_shaft()
+        world.blocks.update({(-1, 8, 0): "air", (0, 8, -1): "water", (0, 8, 1): "water",
+                             (1, 9, 1): "cave_air"})
+
+        steps = drive(MineDiamond(count=1), ex, state)
+
+        self.assertEqual([tuple(map(floor, row["pos"])) for row in steps if row["op"] == "move_to"],
+                         [(1, 9, 0), (2, 8, 0)])
+        self.assertEqual(state.count("diamond"), 1)
+
+    def test_night_shaft_detours_horizontally_over_a_missing_stair_support(self):
+        world, ex, state = self._night_shaft(ore_landing=(2, 9, 0))
+        world.blocks.update({(1, 8, 0): "air", (-1, 9, 0): "water",
+                             (0, 9, -1): "water", (0, 9, 1): "water"})
+
+        steps = drive(MineDiamond(count=1), ex, state)
+
+        self.assertEqual([tuple(map(floor, row["pos"])) for row in steps if row["op"] == "move_to"],
+                         [(1, 10, 0), (2, 9, 0)])
+        self.assertEqual(state.count("diamond"), 1)
+
+    def test_night_shaft_wont_cut_into_water(self):
+        world, ex, state = self._night_shaft()
+        world.blocks.update(dict.fromkeys(((1, 10, 0), (-1, 10, 0), (0, 10, -1), (0, 10, 1)), "water"))
+        world.items["cobblestone"] = 4
+
+        with self.assertRaises(EnvBlocked):
+            drive(MineDiamond(count=1), ex, state)
+
+        self.assertEqual(ex.acts, [])
+
+    def test_night_shaft_stops_between_fallback_cuts_if_hostile_approaches(self):
+        world, ex, state = self._night_shaft()
+        world.blocks.update({(-1, 8, 0): "air", (0, 8, -1): "water", (0, 8, 1): "water",
+                             (1, 9, 1): "cave_air"})
+        skill = MineDiamond(count=1)
+        self.assertFalse(skill.step(ex, state))
+        world.st["nearest_hostile"] = {"name": "zombie", "dist": 5.0, "pos": [0.5, 10.0, 5.5]}
+
+        with self.assertRaisesRegex(Replan, "夜间矿道作业安全条件已变化"):
+            drive(skill, ex, state)
+
+        self.assertEqual(ex.acts, ["dig"])
+
     def _sealed_diamond_pit(self, *, cap="cobblestone", pick_uses=20):
         cap_pos = (0, -51, 0)
         blocks = {(x, y, z): "deepslate" for x in range(-3, 4)
