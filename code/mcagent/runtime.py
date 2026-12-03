@@ -234,6 +234,7 @@ class State:
         self._dimension_epoch = 0
         self._world_dimension = ""
         self.inventory: dict = {}
+        self.completed_advancements: set[str] = set()
         self.safe_mode_until: float = 0.0
         self._status_booted: bool = False
         self._events_booted: bool = False

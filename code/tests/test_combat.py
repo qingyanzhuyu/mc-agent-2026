@@ -8,6 +8,7 @@ from mcagent.client import ApiError
 from mcagent.loop.goals import GoalSpec
 from mcagent.loop.policy import CampaignPlanner, RulePlanner
 from mcagent.loop.starter_skills import CraftGear
+from mcagent.loop.strategy_async import clone_state_for_worker
 from mcagent.runtime import EnvBlocked, Replan, SafetyMonitor, State
 from mcagent.skills import base as skill_base
 from mcagent.skills import make
@@ -610,6 +611,43 @@ class HuntMobTests(CombatTestCase):
 
 
 class DeflectTests(CombatTestCase):
+    def test_completed_progress_blocks_with_shield_and_nearby_skeleton(self):
+        world = CombatWorld({"shield": 1})
+        world.st["nearest_hostile"] = {"name": "skeleton", "dist": 10}
+        _, state = world.session()
+        state.completed_advancements = {DEFLECT}
+        for current in (state, clone_state_for_worker(state)):
+            self.assertIn("已完成 deflect_arrow", DeflectSkeletonArrow.blocked(current))
+
+    def test_nearby_skeleton_is_required_even_with_shield(self):
+        world = CombatWorld({"shield": 1})
+        for nearest in (None, {"name": "zombie", "dist": 5}, {"name": "skeleton", "dist": 24.1}):
+            with self.subTest(nearest=nearest):
+                world.st["nearest_hostile"] = nearest
+                _, state = world.session()
+                self.assertIn("未观察到骷髅", DeflectSkeletonArrow.blocked(state))
+
+    def test_nearest_skeleton_allows_unfinished_deflection(self):
+        world = CombatWorld({"shield": 1})
+        world.st["nearest_hostile"] = {"name": "minecraft:skeleton", "dist": 10}
+        _, state = world.session()
+        self.assertEqual(DeflectSkeletonArrow.blocked(state), "")
+
+    def test_recent_skeleton_scan_uses_current_position_and_reaches_worker(self):
+        world = CombatWorld({"shield": 1})
+        world.st["nearest_hostile"] = {"name": "zombie", "dist": 5}
+        _, state = world.session()
+        state.record_entity_observation(
+            state.world_scope(), monotonic(), state.pos, 32, ("hostile",),
+            [mob("parched", pos=(24.5, 64, 0.5))],
+        )
+        self.assertEqual(DeflectSkeletonArrow.blocked(state), "")
+        self.assertEqual(DeflectSkeletonArrow.blocked(clone_state_for_worker(state)), "")
+
+        world.st["pos"] = [-0.5, 64, 0.5]
+        state.set_status(world.status())
+        self.assertIn("未观察到骷髅", DeflectSkeletonArrow.blocked(state))
+
     def test_daytime_parched_equips_offhand_and_releases(self):
         world = CombatWorld({"shield": 1}, entities=[mob("parched")])
         world.st["is_day"] = True

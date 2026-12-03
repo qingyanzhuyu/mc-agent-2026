@@ -206,6 +206,9 @@ def clone_state_for_worker(state: State) -> State:
     snap.safe_mode_until = state.safe_mode_until
     snap.status_at = state.status_at
     snap.deaths = state.deaths.copy()
+    snap.completed_advancements = state.completed_advancements.copy()
+    snap._world_dimension, snap.death_epoch, snap._dimension_epoch = state.world_scope()
+    snap._entity_observations.extend(reversed(state.recent_entity_observations(after=-math.inf)))
     # TerrainView belongs to the live session; terrain-dependent confirmation stays on the main thread.
     snap._snapshot_has_terrain_view = state.terrain_view is not None
     return snap

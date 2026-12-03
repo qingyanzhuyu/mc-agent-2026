@@ -744,20 +744,30 @@ class ExpandableObjectiveMenuTests(unittest.TestCase):
         self.assert_suspended_for_opportunity(goal.id, "entity_seen:skeleton", "未观察到骷髅", ledger=ledger)
 
         memo = memo_for(self.state)
-        skeleton = dict(id=3, name="minecraft:skeleton", type="hostile", pos=[5.5, 64, 0.5])
-        with patch.object(memo, "_clock", return_value=100.0) as clock:
-            memo.record_objective_entities(self.state.world_scope(), [skeleton])
+        world = _Roadside()
+        world.entities = [dict(id=3, name="minecraft:skeleton", type="hostile", pos=[5.5, 64, 0.5])]
+        loop = MainLoop(world, self.state, None, CampaignPlanner(ledger=ledger),
+                        config=LoopConfig(enable_monitor=False), log=lambda *_: None)
+        with patch("time.monotonic", return_value=100.0) as clock, patch.object(memo, "_clock", clock):
+            loop._maybe_roadside_scan(force=True)
             eligible, _ = collect_objective_candidates(self.state, ledger=ledger)
             self.assertEqual([row.goal_id for row in eligible], [goal.id])
+            clock.return_value = 115.1
+            eligible, _ = collect_objective_candidates(self.state, ledger=ledger)
+            self.assertNotIn(goal.id, [row.goal_id for row in eligible])
             clock.return_value = 120.1
             self.assert_suspended_for_opportunity(goal.id, "entity_seen:skeleton", "未观察到骷髅", ledger=ledger)
 
-        for name in ("skeleton", "stray", "bogged", "parched"):
+        for name, supported in (("skeleton", True), ("parched", True), ("stray", False), ("bogged", False)):
             with self.subTest(name=name):
                 self.state.set_status({**self.status, "nearest_hostile": {"name": name, "dist": 5}})
                 obj, errors = resolve_objective({"goal_id": goal.id}, self.state, ledger=ledger)
-                self.assertEqual(errors, [])
-                self.assertEqual(obj.goal_id, goal.id)
+                if supported:
+                    self.assertEqual(errors, [])
+                    self.assertEqual(obj.goal_id, goal.id)
+                else:
+                    self.assertIsNone(obj)
+                    self.assertIn("未观察到骷髅", errors[0])
 
     def test_existing_roadside_scan_reopens_opportunities_without_planning_io(self):
         target_ids = ("breed_an_animal", "kill_a_mob", "tactical_fishing", "sleep_in_bed")

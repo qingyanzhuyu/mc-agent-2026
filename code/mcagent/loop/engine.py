@@ -1447,6 +1447,7 @@ class MainLoop:
         if self.observer is not None:
             completed_advs.update(self.observer.server_advancements)
             self._server_advancements.update(completed_advs)
+        self.state.completed_advancements = completed_advs
         if hasattr(self.planner, "rules") and hasattr(self.planner.rules, "completed_advancements"):
             self.planner.rules.completed_advancements.update(completed_advs)
         if self.observer is not None:

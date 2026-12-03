@@ -38,6 +38,7 @@ _SECONDARY_MELEE_MOBS = frozenset(("husk", "drowned", "slime", "silverfish", "en
 _HUNT_DISTANCE = 10
 _HUNT_ISOLATION = 6.0
 _SHIELD_KNOCKBACK_LIMIT = 2.5
+_DEFLECT_HINT_RADIUS = 24  # API §3.1 nearest_hostile range; run verifies a closer encounter.
 
 
 @lru_cache(maxsize=1)
@@ -415,7 +416,29 @@ class DeflectSkeletonArrow(Skill):
 
     @classmethod
     def blocked(cls, state):
-        return gate_reason(state, state.snapshot()) or blocked_loadout(state, shield_plan(state))
+        if DEFLECT in (getattr(state, "completed_advancements", None) or ()):
+            card_hit("C-895", "挡箭进度已完成，禁止再次派发格挡")
+            return "已完成 deflect_arrow，无需再格挡骷髅箭"
+        status = state.snapshot()
+        if reason := gate_reason(state, status) or blocked_loadout(state, shield_plan(state)):
+            return reason
+        nearest = status.get("nearest_hostile")
+        if isinstance(nearest, dict) and bare(nearest.get("name")) in SKELETONS:
+            distance = nearest.get("dist")
+            if type(distance) in (int, float) and 0 <= distance <= _DEFLECT_HINT_RADIUS:
+                return ""
+        try:
+            origin = _position(status.get("pos"))
+        except Replan:
+            origin = None
+        if origin is not None and any(
+            _shield_source(row) and math.dist(origin, row["pos"]) <= _DEFLECT_HINT_RADIUS
+            for scan in state.recent_entity_observations(after=-math.inf)
+            for row in scan.rows
+        ):
+            return ""
+        card_hit("C-895", "24 格内无骷髅观测，禁止派发格挡")
+        return "附近未观察到骷髅，暂不触发格挡"
 
     @classmethod
     def material_plan(cls, args: dict, state) -> MaterialPlan:
