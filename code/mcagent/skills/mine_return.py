@@ -21,7 +21,7 @@ from ..cardhit import card_hit
 from ..client import FATAL, ApiError
 from ..runtime import EnvBlocked, Executor, Replan, Safety, State
 from .base import failure, rec
-from .camp_plan import is_protected_cell
+from .camp_plan import empty_slot_count, is_protected_cell
 from .field import settle_local_status
 from .items import (
     AIR,
@@ -1109,18 +1109,20 @@ def _exit_recipe(state: State, ore: str = "") -> tuple[str | None, tuple[int, ..
     return ("stone_pickaxe" if stone else "wooden_pickaxe"), costs, can_supply, ""
 
 
-def mine_pick_prep_item(state: State) -> str | None:
-    """Recipe inputs for a missing pick in a known mine; verify the worksite at runtime."""
+def mine_pick_prep_item(state: State, *, stone_plus: bool = False) -> str | None:
+    """Recipe inputs for restoring the requested mining capability in a known mine."""
     st = state.st
+    pick = best_pickaxe(state)
+    has_pick = pick in STONE_OR_BETTER_PICKS if stone_plus else pick is not None
     if (state.world_scope()[0] != "overworld" or state.inventory_dirty or not st.get("pos")
-            or best_pickaxe(state) is not None or not _safe_pick_stance(st)
+            or has_pick or not _safe_pick_stance(st)
             or shelter_at_stance(state, st) is not None or not is_in_known_mine(state, st["pos"])
             or mine_exit_pick_recovery_cooling(state) or mine_exit_pick_backoff_remaining(state) > 0):
         return None
-    return _exit_recipe(state)[0]
+    return _exit_recipe(state, ore="iron_ore" if stone_plus else "")[0]
 
 
-def recover_mine_prep_pick(ex: Executor, state: State) -> Generator[dict, None, bool]:
+def recover_mine_prep_pick(ex: Executor, state: State, *, stone_plus: bool = False) -> Generator[dict, None, bool]:
     """Reuse exit recovery's local worksite without starting a surface return."""
     start = state.st
     scope, hp, hurt_at = state.world_scope(), state.hp, state.last_hurt_at
@@ -1134,11 +1136,14 @@ def recover_mine_prep_pick(ex: Executor, state: State) -> Generator[dict, None, 
             raise Replan("井下补镐时站位或安全状态变化")
 
     check(start)
-    with closing(_recover_climb_pick(ex, state, allow_walk=not is_night_pickaxe_window(start))) as recovery:
+    with closing(_recover_climb_pick(
+        ex, state, ore="iron_ore" if stone_plus else "", allow_walk=not is_night_pickaxe_window(start), craft_spare=True,
+    )) as recovery:
         for step in recovery:
             yield step
             check(state.refresh_status(ex.client, max_age_s=0))
-    return best_pickaxe(state) is not None
+    pick = best_pickaxe(state)
+    return pick in STONE_OR_BETTER_PICKS if stone_plus else pick is not None
 
 
 def _make_matching_planks(
@@ -1155,7 +1160,7 @@ def _make_matching_planks(
 
 def _recover_climb_pick(
     ex: Executor, state: State, *, ore: str = "", replace_worn: bool = False, budget: _ExitWalkBudget | None = None,
-    allow_walk: bool = True,
+    allow_walk: bool = True, craft_spare: bool = False,
 ) -> Generator[dict, None, _PickFailure | None]:
     """就地补能开路的镐；不递归返表，不借造台消耗最后的镐。"""
     state.refresh_inventory(ex.client)
@@ -1183,6 +1188,16 @@ def _recover_climb_pick(
         if pick == "wooden_pickaxe":
             yield from _make_matching_planks(ex, state, 3)
         yield from craft_recipe(ex, state, pick, goal_qty=before + 1, table_pos=table, empty_retries=1)
+        if (craft_spare and pick == "stone_pickaxe" and state.count(pick) < 2
+                and (empty_slot_count(state) or 0) > 0 and state.count("cobblestone") >= 3):
+            if state.count("stick") < 2 and any(state.count(plank) >= 2 for plank in _PLANK_INPUTS):
+                yield from craft_recipe(ex, state, "stick", goal_qty=2, empty_retries=0, allow_slot_clear=False)
+            if state.count("stick") >= 2 and (empty_slot_count(state) or 0) > 0:
+                spare = yield from craft_recipe(
+                    ex, state, pick, goal_qty=2, table_pos=table, guard_nonstackable_output=True,
+                )
+                if spare["gained"]:
+                    card_hit("C-497", "井下同一工作台补造的备用石镐已入包")
     except Replan as err:
         code, _ = failure(err)
         transient = (isinstance(err, CraftWindowFault) or code in ("replan", "window_timeout", "no_window")

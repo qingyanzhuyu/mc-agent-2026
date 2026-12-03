@@ -1209,8 +1209,11 @@ class RulePlanner:
             bound, errs = bind_args(cls, sargs or {})
             if not errs:
                 yield cls(**bound).cooldown_key(state)
-                if goal_id == PICKAXE_PREP_GOAL and sname == spec.skill and issubclass(cls, CraftGear):
-                    yield cls._PICKAXE_PREP_KEY
+                if sname == spec.skill and issubclass(cls, CraftGear):
+                    if goal_id == PICKAXE_PREP_GOAL:
+                        yield cls._PICKAXE_PREP_KEY
+                    elif goal_id == "upgrade_tools":
+                        yield cls._STONE_PICK_PREP_KEY
 
     def _clear_single_goal_cooldown(self, goal_id: str, state: State) -> None:
         for key in self._goal_cooldown_keys(goal_id, state):
@@ -1384,7 +1387,7 @@ class RulePlanner:
             for item in cls.params["item"].choices:
                 if item != "stick":
                     record(cls.goal.format(item=item))
-            if skill.goal == CraftGear._PICKAXE_PREP_KEY:
+            if skill.goal in (CraftGear._PICKAXE_PREP_KEY, CraftGear._STONE_PICK_PREP_KEY):
                 record(skill.attempted_scope)
         else:
             record(skill.attempted_scope)
@@ -1917,7 +1920,8 @@ class RulePlanner:
             return error
         goal = goal.for_state(state)
         name, args = goal.skill, goal.args_dict
-        local_prep = goal.id == PICKAXE_PREP_GOAL and mine_pick_prep_item(state) is not None
+        pickaxe_prep, stone_plus = goal.id == PICKAXE_PREP_GOAL, goal.id == "upgrade_tools"
+        local_prep = (pickaxe_prep or stone_plus) and mine_pick_prep_item(state, stone_plus=stone_plus) is not None
         table_wait = (
             gear_table_block(state, args.get("item", CraftGear.params["item"].default))
             if name == "craft_gear" and not local_prep else None
@@ -1940,8 +1944,8 @@ class RulePlanner:
         bound, errors = bind_args(cls, args)
         if errors:
             return None
-        inst = (cls.for_pickaxe_prep(**bound, local=local_prep)
-                if goal.id == PICKAXE_PREP_GOAL and name == goal.skill and issubclass(cls, CraftGear)
+        inst = (cls.for_pickaxe_prep(**bound, local=local_prep, stone_plus=stone_plus)
+                if (pickaxe_prep or local_prep) and name == goal.skill and issubclass(cls, CraftGear)
                 else cls(**bound))
         return self.environment_block(inst.cooldown_key(state))
 
@@ -2063,6 +2067,8 @@ class RulePlanner:
             return self._diagnose_skill(ReturnToOverworld.name, {}, state)
         if goal.id == PICKAXE_PREP_GOAL:
             return self._diagnose_skill(goal.skill, args, state, pickaxe_prep=True)
+        if goal.id == "upgrade_tools":
+            return self._diagnose_skill(goal.skill, args, state, stone_plus=True)
         return self._diagnose_skill(goal.skill, args, state)
 
     def _choose_ocean_departure(self, state: State, *, allow_islet_recovery: bool = False) -> Optional[PlanDecision]:
@@ -2073,7 +2079,7 @@ class RulePlanner:
 
     def _diagnose_skill(self, name: str, args: Optional[dict], state: State, *,
                         ignore_environment: bool = False,
-                        pickaxe_prep: bool = False) -> tuple[Optional[Skill], str, Optional[float]]:
+                        pickaxe_prep: bool = False, stone_plus: bool = False) -> tuple[Optional[Skill], str, Optional[float]]:
         """检查单个技能，只有失败冷却是唯一阻塞时才返回剩余秒数。"""
         if self._requires_surface_skill(name, state) and return_deferred(state):
             return None, "当前矿道返表暂缓，此技能需要地表", None
@@ -2083,13 +2089,16 @@ class RulePlanner:
         if not skill_choice.meets_verification(cls, self.min_verified):
             return None, f"技能 {name} 验证等级为 {cls.verified}，低于要求 {self.min_verified}", None
         pickaxe_prep = pickaxe_prep and issubclass(cls, CraftGear)
-        local_prep = pickaxe_prep and mine_pick_prep_item(state) is not None
+        local_prep = (pickaxe_prep or (stone_plus and issubclass(cls, CraftGear))) and mine_pick_prep_item(
+            state, stone_plus=stone_plus,
+        ) is not None
         if not local_prep and (blk := cls.blocked(state)):
             return None, f"技能 {name} 前置受阻（{blk}）", None
         bound, arg_errs = bind_args(cls, args or {})
         if arg_errs:
             return None, f"技能 {name} 参数非法（{' | '.join(arg_errs)}）", None
-        inst = cls.for_pickaxe_prep(**bound, local=local_prep) if pickaxe_prep else cls(**bound)
+        inst = (cls.for_pickaxe_prep(**bound, local=local_prep, stone_plus=stone_plus)
+                if pickaxe_prep or local_prep else cls(**bound))
         env_blk = None if ignore_environment else self.environment_block(inst.cooldown_key(state))
         if env_blk is not None:
             remaining = None
@@ -3617,7 +3626,15 @@ class RulePlanner:
                 or not safe_for_night_work(state, st, clear_dist=10.0)):
             return None
         if (item := night_pickaxe_target(state, assume_no_table=False)) is not None:
-            if (craft := self._try_make("craft_gear", {"item": item}, state)) is not None:
+            upgrade = self.ledger_map.get("upgrade_tools")
+            if (item == "stone_pickaxe" and upgrade in self.active_goals
+                    and mine_pick_prep_item(state, stone_plus=True) is not None):
+                craft, _, _ = self._diagnose_goal_skill(upgrade, upgrade.args_dict, state)
+                if craft is not None:
+                    self._last_selected_goal_id = upgrade.id
+            else:
+                craft = self._try_make("craft_gear", {"item": item}, state)
+            if craft is not None:
                 if not can_afford_gear(state, item):
                     card_hit("C-212", "安全夜间站位允许一次近场确认现有工作台")
                 return PlanDecision(craft, "rule", f"黄昏/夜间先就地合成 {item}，再转地下作业")

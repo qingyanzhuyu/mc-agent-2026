@@ -133,7 +133,9 @@ class GoalSpec:
         return dict(self.skill_args)
 
     def active_prereqs(self, state: State) -> tuple[str, ...]:
-        if self.id == PICKAXE_PREP_GOAL and mine_pick_prep_item(state) is not None:
+        if self.id in (PICKAXE_PREP_GOAL, "upgrade_tools") and mine_pick_prep_item(
+            state, stone_plus=self.id == "upgrade_tools",
+        ) is not None:
             return ()
         if (self.id == "upgrade_tools" and check_item_expr(state, _STONE_PICK_INPUT)
                 and mine_pick_prep_item(state) is None):
@@ -338,14 +340,13 @@ GOALS: tuple[GoalSpec, ...] = (
         skill="craft_gear",
         skill_args=(("item", "stone_pickaxe"),),
         prereq_goals=("prep_wooden_pickaxe", "mine_stone"),
-        prereq_items=("@gear_ready:stone_pickaxe>=1",),
+        prereq_items=("@stone_pick_prep_ready>=1",),
         done_advancements=("minecraft:story/upgrade_tools",),
-        done_items=("stone_pickaxe|iron_pickaxe|diamond_pickaxe|netherite_pickaxe>=1",),
+        done_items=("@stone_plus_pickaxe>=1",),  # card_hit: 无（静态台账判据）
         must_hold_for_children=True,
-        held_items=("@stone_plus_pickaxe>=1",),
         gather_fallbacks=(
             (_STONE_PICK_INPUT, "mine_stone", (("count", 8),)),
-            ("@gear_ready:stone_pickaxe>=1", "gather_wood", (("count", 2),)),
+            ("@stone_pick_prep_ready>=1", "gather_wood", (("count", 2),)),
         ),
         budget_s=150.0,
         est_cost_s=20.0,
@@ -2407,6 +2408,10 @@ def eval_item_expr(state: State, expr: str) -> tuple[bool, int, int, str]:
         cur = int(mine_pick_prep_item(state) is not None
                   or _gear_ready_for_goal(state, "wooden_pickaxe"))
         label = "可补任意镐的材料"
+    elif lhs == "@stone_pick_prep_ready":
+        cur = int(mine_pick_prep_item(state, stone_plus=True) is not None
+                  or _gear_ready_for_goal(state, "stone_pickaxe"))
+        label = "可补石镐的材料"
     elif lhs.startswith("@gear_ready:"):
         gear_item = lhs.split(":", 1)[1].strip()
         cur = int(_gear_ready_for_goal(state, gear_item))
