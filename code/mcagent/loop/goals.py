@@ -802,9 +802,7 @@ GOALS: tuple[GoalSpec, ...] = (
         score=15,
         skill="attune_lodestone",
         prereq_goals=("iron_tools",),
-        prereq_items=("compass>=1",),
         done_advancements=("minecraft:adventure/use_lodestone",),
-        gather_fallbacks=(("compass>=1", "craft_iron_gear", (("item", "compass"),)),),
         budget_s=320.0,
         max_fails_per_ep=2,
         stop_loss=True,
@@ -3392,6 +3390,14 @@ def survival_readiness_multiplier(
     ):
         card_hit("C-623", "青金石、经验与黑曜石进度满足条件，附魔目标排序乘 2.5")
         mult *= 2.5
+
+    if dim == "overworld" and step_goal.id == root_goal.id:
+        if root_goal.id == "use_lodestone" and REGISTRY["attune_lodestone"].materials_ready(state):
+            card_hit("C-622", "磁石与指南针齐料，磁石目标提权 2.5 倍")
+            mult *= 2.5
+        elif root_goal.id == "crafters_crafting_crafters" and not REGISTRY["crafter_chain"].blocked(state):
+            card_hit("C-622", "合成器链齐料，目标提权 3 倍")
+            mult *= 3.0
 
     return mult
 

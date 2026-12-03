@@ -201,7 +201,6 @@ def local_opportunity_reason(
             return "尚未获取红石或指南针，待深矿采得红石后再绑定磁石"
         return ""
     if goal.id == "crafters_crafting_crafters" and goal.skill == CrafterChain.name:
-        # The skill consumes assembled components and has no material-prep step.
         if state.ready and (blocked := CrafterChain.blocked(state)):
             if record_env_miss and not state.inventory_dirty:
                 record_goal_env_failure(goal.id, state, CrafterChain.missing_environment(state, blocked))

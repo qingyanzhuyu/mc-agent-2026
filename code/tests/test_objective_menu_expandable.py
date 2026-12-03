@@ -192,13 +192,15 @@ class ExpandableObjectiveMenuTests(unittest.TestCase):
         planner.completed_advancements.update(completed)
         for supplies, expected in (
             ({}, {}),
-            (dict(redstone=1, **components), {lodestone: "craft_iron_gear"}),
+            (dict(redstone=1, **components), {lodestone: "attune_lodestone"}),
             (dict(compass=1), {lodestone: "attune_lodestone"}),
-            (dict(redstone=2), {lodestone: "craft_iron_gear"}),
-            (dict(redstone=2, **components), {lodestone: "craft_iron_gear", crafter: "crafter_chain"}),
+            (dict(redstone=2), {lodestone: "attune_lodestone"}),
+            (dict(redstone=2, **components), {lodestone: "attune_lodestone", crafter: "crafter_chain"}),
+            (dict(iron_ingot=15, redstone=6, cobblestone=15, oak_log=6, coal=2),
+             {lodestone: "attune_lodestone", crafter: "crafter_chain"}),
         ):
             with self.subTest(supplies=supplies):
-                self.inventory(**base, **supplies)
+                self.inventory(**(base | supplies))
                 eligible, suspended = collect_objective_candidates(self.state, completed_advs=completed)
                 self.assertEqual({row.goal_id for row in eligible} & {lodestone, crafter}, expected.keys())
                 reasons = {row.goal_id: row.message for row in suspended}
@@ -207,8 +209,6 @@ class ExpandableObjectiveMenuTests(unittest.TestCase):
                     if gid in expected:
                         self.assertIsNotNone(skill, reason)
                         self.assertEqual(skill.name, expected[gid])
-                        if skill.name == "craft_iron_gear":
-                            self.assertEqual(skill.args["item"], "compass")
                     else:
                         self.assertIsNone(skill)
                         self.assertIn(missing, reason)
