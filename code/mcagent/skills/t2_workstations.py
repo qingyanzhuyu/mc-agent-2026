@@ -4,9 +4,10 @@ from __future__ import annotations
 import math
 import time
 from typing import Optional
+from weakref import WeakKeyDictionary
 
 from ..cardhit import card_hit
-from ..runtime import EnvBlocked, Replan
+from ..runtime import EnvBlocked, Replan, State
 from .base import Param, Skill, failure, rec
 from .field import (
     LocalMoveMiss, _cell, _grounded, _observed_block, _standable_cell,
@@ -37,6 +38,9 @@ _ARMOR_SUFFIXES = ("_helmet", "_chestplate", "_leggings", "_boots")
 _BREW_INGREDIENTS = {"mundane": "redstone", "weakness": "fermented_spider_eye", "weakness_splash": "fermented_spider_eye"}
 _MERCHANTS = ("villager", "wandering_trader")
 _MERCHANT_SCAN = dict(label="村民或流浪商人", pred="villager", wake_on="chunk_moved")
+_MERCHANT_RETRY_S = 45.0
+_MERCHANT_NO_WINDOW_RETRY_S = 120.0
+_UNAVAILABLE_MERCHANT_UNTIL: WeakKeyDictionary[State, dict[tuple[tuple[str, int, int], int], float]] = WeakKeyDictionary()
 
 
 def _find_adjacent_stand(ex, pos, *, origin=None, max_dist: Optional[float] = None, stand_filter=None):
@@ -314,13 +318,28 @@ class TradeVillager(Skill):
                     _check_merchant_stance(state, state.refresh_status(ex.client, max_age_s=0), scope)
                     try:
                         ordered = _scan_sorted_entities(ex, state, _MERCHANTS, radius, **_MERCHANT_SCAN)
+                        last_miss = None
                     except EnvBlocked as miss:
                         last_miss = miss
         if state.world_scope() != scope:
             raise Replan("观察商人时世界已变化")
 
-        for entity in ordered[:6]:
+        unavailable_until = _UNAVAILABLE_MERCHANT_UNTIL.setdefault(state, {})
+        now = time.monotonic()
+        for key, deadline in tuple(unavailable_until.items()):
+            if key[0] != scope or deadline <= now:
+                del unavailable_until[key]
+
+        attempts_left = 6
+        for entity in ordered:
+            if attempts_left == 0:
+                break
             eid = entity["id"]
+            key = (scope, eid)
+            if key in unavailable_until:
+                card_hit("C-665", "接近前跳过仍在冷却的商人")
+                continue
+            attempts_left -= 1
 
             def check_start():
                 st, current = _find_merchant(ex, state, eid, scope, 8)
@@ -349,9 +368,13 @@ class TradeVillager(Skill):
                 result = yield from trade_once(ex, state, eid, preferred_items=("emerald",) if village else (),
                                                check_start=check_start, prepare_emerald=prepare if local_visit else None)
             except (TradeUnavailable, LocalMoveMiss) as exc:
-                _, info = failure(exc)
+                code, info = failure(exc)
                 if info.get("interrupted_by") or info.get("dimension_changed") or info.get("cause") in ("hurt", "death", "stop"):
                     raise
+                if isinstance(exc, TradeUnavailable):
+                    delay = _MERCHANT_NO_WINDOW_RETRY_S if code == "no_window" else _MERCHANT_RETRY_S
+                    unavailable_until[key] = time.monotonic() + delay
+                    card_hit("C-665", f"商人不可交易，暂缓该实体 {delay:g} 秒")
                 last_miss = exc
                 continue
             self._trade_result = result
@@ -371,7 +394,15 @@ class TradeVillager(Skill):
                 refresh_inventory(ex, state)
                 yield from visit.stock_bread(self._trade_result["got"] if self._trade_result else {})
         if self._trade_result is None:
-            raise last_miss or Replan("村民没有当前背包可支付且可用的交易选项")
+            if not ordered and last_miss is not None:
+                raise last_miss
+            message = f"附近商人暂不可交易：{last_miss}" if last_miss else "附近商人均在冷却中"
+            card_hit("C-665", "没有可交易的商人，按冷却挂起交易")
+            raise EnvBlocked(
+                message, missing_predicate="tradable_villager",
+                searched_volume=f"半径 {radius} 格{_MERCHANT_SCAN['label']}",
+                wake_on="cooldown", retry_after_s=_MERCHANT_RETRY_S,
+            ) from last_miss
 
     def verify_done(self, state, before_counts=None) -> str:
         items = _got_items(self._trade_result.get("got")) if isinstance(self._trade_result, dict) else {}

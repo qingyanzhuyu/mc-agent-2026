@@ -4,6 +4,7 @@ from __future__ import annotations
 from copy import deepcopy
 from math import dist
 import unittest
+from unittest.mock import patch
 
 from mcagent.client import ApiError
 from mcagent.loop.goals import GOAL_MAP
@@ -35,7 +36,8 @@ class VillageWorld(GridWorld):
         self.interrupt_walk = False
         self.occupied = set()
         self.confirm_sale = True
-        self.views = 0
+        self.viewed_merchants = []
+        self.no_window_ids = set()
         self.price_after_craft = None
 
     def find_blocks(self, types=None, radius=16, limit=20, **kwargs):
@@ -86,7 +88,10 @@ class VillageWorld(GridWorld):
         return {"window": "merchant", "options": options, "sections": {}}
 
     def window_view(self, target, *, stop_on=None):
-        self.views += 1
+        eid = target["entity_id"]
+        self.viewed_merchants.append(eid)
+        if eid in self.no_window_ids:
+            raise ApiError("no_window", "villager did not open a GUI")
         return self._window()
 
     def window_act(self, target, ops, *, stop_on=None):
@@ -123,6 +128,68 @@ class VillageWorld(GridWorld):
 
 
 class VillageTradeTests(unittest.TestCase):
+    @patch("mcagent.skills.t2_workstations.time")
+    def test_no_window_blocks_same_merchant_before_approach_until_expiry(self, clock):
+        world = VillageWorld(items={"stick": 4}, offers=[offer(0, "stick", 4)])
+        world.villagers[0]["pos"] = [6.5, 64, 0.5]
+        world.no_window_ids.add(1)
+        ex, state = world.session()
+        clock.monotonic.return_value = 100
+
+        with self.assertRaises(EnvBlocked) as caught:
+            drive(TradeVillager(), ex, state)
+        blocked = caught.exception
+        self.assertEqual((blocked.missing_predicate, blocked.wake_on, blocked.retry_after_s),
+                         ("tradable_villager", "cooldown", 45.0))
+        self.assertEqual(ex.acts, ["move_to", "window/view"])
+
+        # Back at the starting position: retrying the same entity would require another walk.
+        world.st["pos"] = [0.5, 64, 0.5]
+        state.set_status(world.status())
+        ex.acts.clear()
+        clock.monotonic.return_value = 219
+        with self.assertRaises(EnvBlocked):
+            drive(TradeVillager(), ex, state)
+        self.assertEqual(ex.acts, [])
+        self.assertEqual(world.viewed_merchants, [1])
+
+        clock.monotonic.return_value = 220
+        world.no_window_ids.clear()
+        drive(TradeVillager(), ex, state)
+        self.assertEqual(world.viewed_merchants, [1, 1])
+        self.assertEqual(state.count("emerald"), 1)
+
+    def test_no_window_falls_through_to_another_merchant(self):
+        world = VillageWorld(items={"stick": 4}, offers=[offer(0, "stick", 4)])
+        world.no_window_ids.add(1)
+        world.villagers.append({"id": 2, "name": "villager", "pos": [3.5, 64, 0.5]})
+        ex, state = world.session()
+
+        records = drive(TradeVillager(), ex, state)
+
+        self.assertEqual(world.viewed_merchants, [1, 2])
+        self.assertEqual([r["entity_id"] for r in records if r["op"] == "trade_evidence"], [2])
+        self.assertEqual(state.count("emerald"), 1)
+
+    @patch("mcagent.skills.t2_workstations.time")
+    def test_unaffordable_merchant_is_rechecked_after_45_seconds(self, clock):
+        world = VillageWorld(items={"apple": 1}, offers=[offer(0, "apple", 2)])
+        ex, state = world.session()
+        clock.monotonic.return_value = 100
+        with self.assertRaises(EnvBlocked):
+            drive(TradeVillager(), ex, state)
+
+        world.items["apple"] = 2
+        clock.monotonic.return_value = 144
+        with self.assertRaises(EnvBlocked):
+            drive(TradeVillager(), ex, state)
+        self.assertEqual(world.viewed_merchants, [1])
+
+        clock.monotonic.return_value = 145
+        drive(TradeVillager(), ex, state)
+        self.assertEqual(world.viewed_merchants, [1, 1])
+        self.assertEqual(state.count("emerald"), 1)
+
     def test_active_emerald_quote_gets_only_missing_sticks_before_sale(self):
         world = VillageWorld(items={"oak_log": 5, "stick": 28, "apple": 1}, local_window=True,
                              offers=[offer(0, "stick", 1, available=False), offer(1, "apple", 1, "bread"),
