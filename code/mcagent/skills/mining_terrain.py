@@ -8,6 +8,7 @@ from ..client import ApiError, Client
 from .items import bare
 from .observations import observe_block
 from .sightline import block_cell
+from .terrain_scan import WATERLOGGABLE_OR_SNOW_PROPS
 from .voxel_cache import get_block_snapshot, get_cached_blocks
 
 
@@ -28,19 +29,25 @@ def _dimension(ex, state, dimension):
 
 def section_mining_blocks(ex, cells, *, state=None, dimension=None, force=False, need_props=True, opaque=(),
                           max_age_s: float | None = None):
-    """Prefetch a sparse snapshot; share only within one read-only probe."""
+    """Prefetch a probe-local snapshot; by default require water/collision states."""
     if not has_mining_view(ex):
         return {}
     view = ex.client.terrain_view
     dim = _dimension(ex, state, dimension)
-    if need_props:
-        blocks = view.blocks(cells, need_props=True, need_harvest=False,
+    if need_props is not False:
+        default_props = need_props is True
+        props = WATERLOGGABLE_OR_SNOW_PROPS if default_props else need_props
+        blocks = view.blocks(cells, need_props=props, need_harvest=False,
                              max_age_s=0 if force else max_age_s, dimension=dim)
         if blocks:
             for block in blocks.values():
                 # Reach/harvest metadata must come from an actual single-block read.
                 block.pop("harvest_tool_ok", None)
-            card_hit("C-487", "采矿安全包络用区块段复用无状态方块，状态方块保留逐格复核")
+                # The view still omits properties on named blocks with irrelevant states.
+                if default_props and "properties" not in block:
+                    card_hit("C-666", "采矿包络复用明确实名的无关状态方块，免逐格读取")
+                    default_props = False
+            card_hit("C-487", "采矿安全包络复用区块段快照，缺少所需状态时逐格复核")
         return blocks
     names = _section_names(view, cells, dim, force, opaque, max_age_s)
     return {cell: {"name": name} for cell, name in names.items()}

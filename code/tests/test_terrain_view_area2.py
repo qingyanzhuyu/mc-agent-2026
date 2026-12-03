@@ -12,7 +12,7 @@ from mcagent.skills.iron import _prospect_columns
 from mcagent.skills.iron_lava import _observed_route
 from mcagent.skills.mine_return import _has_solid_mine_ceiling
 from mcagent.skills.mining import dry_footing, mine_step, safe_mine_column
-from mcagent.skills.mining_terrain import MINING_PROBE_MAX_AGE_S
+from mcagent.skills.mining_terrain import MINING_PROBE_MAX_AGE_S, mining_blocks
 from mcagent.skills.ore_ledger import _exposed_neighbors, _pickup_site, mine_reachable_ores_and_record
 from mcagent.skills.testing import CountingExecutor, drive
 from test_terrain_view import _Clock, _Gateway
@@ -21,7 +21,8 @@ from test_terrain_view import _Clock, _Gateway
 class _MiningGateway(_Gateway):
     def block_at(self, cell):
         name = self.name_at(cell)
-        if name in ("oak_slab", "diamond_ore"):
+        if name in ("oak_slab", "diamond_ore", "deepslate", "grass_block", "leaf_litter",
+                    "deepslate_redstone_ore", "oak_stairs", "chest", "snow", "sculk_vein"):
             return {"name": name, "pos": list(cell), "diggable": True,
                     "properties": self.properties.get(cell, {})}
         return super().block_at(cell)
@@ -47,6 +48,64 @@ class TerrainViewMiningTests(unittest.TestCase):
         client.status()
         single = SimpleNamespace(get_block=lambda pos: gateway.block_at(tuple(pos)))
         return SimpleNamespace(client=client), SimpleNamespace(client=single)
+
+    def test_mining_snapshot_skips_point_reads_for_irrelevant_states(self):
+        gateway = _MiningGateway()
+        names = {(5, -20, 5): "deepslate", (6, -20, 5): "deepslate_redstone_ore",
+                 (5, 64, 5): "grass_block", (5, 65, 5): "leaf_litter", (6, 64, 5): "stone"}
+        gateway.blocks.update(names)
+        section, _ = self.paths(gateway)
+        with (patch.object(section.client, "get_block", wraps=section.client.get_block) as get_block,
+              patch.object(section.client, "get_blocks_batch", wraps=section.client.get_blocks_batch) as batch):
+            blocks = mining_blocks(section, names, need_props=True)
+
+        self.assertEqual({cell: block["name"] for cell, block in blocks.items()}, names)
+        self.assertEqual(gateway.sections, {(0, -2, 0): 1, (0, 4, 0): 1})
+        self.assertFalse(gateway.reads)
+        get_block.assert_not_called()
+        batch.assert_not_called()
+        for cell, name in names.items():
+            if name != "stone":
+                self.assertNotIn("properties", blocks[cell])
+
+    def test_mining_snapshot_keeps_fluid_collision_and_occluded_point_reads(self):
+        gateway = _MiningGateway()
+        layout = {
+            (5, 65, 5): ("water", {"level": 7}),
+            (6, 65, 5): ("lava", {"level": 3}),
+            (7, 65, 5): ("oak_stairs", {"waterlogged": True}),
+            (8, 65, 5): ("chest", {"waterlogged": True}),
+            (9, 65, 5): ("oak_slab", {"waterlogged": False, "type": "top"}),
+            (10, 65, 5): ("snow", {"layers": 3}),
+            (11, 65, 5): ("sculk_vein", {"waterlogged": True}),
+            (12, 65, 5): ("bedrock", {}),
+        }
+        for cell, (name, properties) in layout.items():
+            gateway.blocks[cell] = name
+            gateway.properties[cell] = properties
+        hidden = (12, 65, 5)
+        gateway.section_names[hidden] = "occluded"
+        section, _ = self.paths(gateway)
+
+        blocks = mining_blocks(section, layout, need_props=True, opaque={hidden})
+
+        self.assertEqual({cell: (block["name"], block["properties"]) for cell, block in blocks.items()}, layout)
+        self.assertEqual(gateway.sections, {(0, 4, 0): 1})
+        self.assertEqual(gateway.reads, Counter(layout.keys()))
+
+    def test_mining_snapshot_respects_explicit_property_predicate(self):
+        gateway = _MiningGateway()
+        grass, log = (5, 65, 5), (6, 65, 5)
+        gateway.blocks.update({grass: "grass_block", log: "oak_log"})
+        gateway.properties[grass] = {"snowy": True}
+        section, _ = self.paths(gateway)
+
+        blocks = mining_blocks(section, (grass, log), need_props=lambda name: name == "grass_block")
+
+        self.assertEqual(blocks[grass]["properties"], {"snowy": True})
+        self.assertEqual(blocks[log]["name"], "oak_log")
+        self.assertNotIn("properties", blocks[log])
+        self.assertEqual(gateway.reads, {grass: 1})
 
     def test_mining_column_keeps_fluid_and_named_cut_checks(self):
         pos = (5, 65, 5)
