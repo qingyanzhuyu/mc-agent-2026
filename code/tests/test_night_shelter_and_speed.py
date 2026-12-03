@@ -124,22 +124,26 @@ class _ShelterGridWorld(GridWorld):
 class _FirstShelterDropWorld(_ShelterGridWorld):
     """The first grass block drops dirt at the rim, not into inventory."""
 
-    def __init__(self, *, offset=1.5, hurt_on_pickup=False):
+    def __init__(self, *, offset=1.5, hurt_on_pickup=False, empty_item_scans=0):
         super().__init__(blocks=_flat_terrain(), tod_seq=[18000] * 20 + [23600])
         self.drop = {"id": 17, "type": "item", "name": "item", "item": "dirtx1",
                      "pos": [0.5 + offset, 64.0, 0.5]}
         self.drop_visible = False
+        self.empty_item_scans = empty_item_scans
         self.hurt_on_pickup = hurt_on_pickup
         self.pickup_moves = []
 
     def dig(self, pos, collect=True, *, stop_on=None):
         if not self.calls and pos == [0, 63, 0]:
             self.drop_visible = True
-            collect = False
+            return {**super().dig(pos, collect=False, stop_on=stop_on), "gained": {}}
         return super().dig(pos, collect=collect, stop_on=stop_on)
 
     def get_entities(self, radius=32, types=None):
         if types and "item" in types and self.drop_visible:
+            if self.empty_item_scans:
+                self.empty_item_scans -= 1
+                return {"entities": []}
             return {"entities": [self.drop] if math.dist(self.drop["pos"], self.st["pos"]) <= radius else []}
         return super().get_entities(radius, types)
 
@@ -459,13 +463,59 @@ class NightShelterSkillTests(unittest.TestCase):
         self.assertIn(("place", {"item": "dirt", "pos": [0, 63, 0]}), w.calls)
         self.assertEqual(skill.verify_done(state), "")
 
+    def test_first_cap_waits_for_delayed_grass_drop_before_deepening(self):
+        w = _FirstShelterDropWorld(empty_item_scans=1)
+        ex, state = w.session()
+        skill = NightShelter(poll_interval_s=0.0)
+        with patch("mcagent.skills.night_shelter.time.sleep"):
+            steps = drive(skill, ex, state)
+        self.assertTrue(steps[0]["collect"])
+        self.assertEqual(steps[1]["entity_id"], w.drop["id"])
+        self.assertEqual((steps[3]["op"], steps[3]["pos"]), ("dig", [0, 62, 0]))
+        self.assertIn(("place", {"item": "dirt", "pos": [0, 63, 0]}), w.calls)
+        self.assertEqual(skill.verify_done(state), "")
+
+    def test_first_cap_uses_dirt_that_enters_inventory_during_wait(self):
+        w = _FirstShelterDropWorld(empty_item_scans=1)
+        ex, state = w.session()
+        skill = NightShelter(poll_interval_s=0.0)
+
+        def deliver_dirt(seconds):
+            if seconds > 0 and w.drop_visible:
+                w.items["dirt"] = 1
+                w.drop_visible = False
+
+        with patch("mcagent.skills.night_shelter.time.sleep", side_effect=deliver_dirt):
+            steps = drive(skill, ex, state)
+        self.assertEqual((steps[1]["op"], steps[1]["pos"]), ("dig", [0, 62, 0]))
+        self.assertEqual(w.pickup_moves, [])
+        self.assertIn(("place", {"item": "dirt", "pos": [0, 63, 0]}), w.calls)
+        self.assertEqual(skill.verify_done(state), "")
+
+    def test_first_cap_stops_if_hurt_while_waiting_for_grass_drop(self):
+        w = _FirstShelterDropWorld(empty_item_scans=1)
+        ex, state = w.session()
+
+        def take_damage(_):
+            w.st["health"] -= 3
+
+        with patch("mcagent.skills.night_shelter.time.sleep", side_effect=take_damage), self.assertRaisesRegex(
+            Replan, "入场期间会话变化或受伤",
+        ):
+            drive(NightShelter(poll_interval_s=0.0), ex, state)
+        self.assertEqual(ex.acts, ["dig"])
+        self.assertIsNone(state.get_sealed_shelter())
+
     def test_first_cap_does_not_chase_out_of_range_or_continue_after_hurt(self):
         for offset, hurt in ((2.5, False), (1.5, True)):
             with self.subTest(offset=offset, hurt=hurt):
                 w = _FirstShelterDropWorld(offset=offset, hurt_on_pickup=hurt)
                 ex, state = w.session()
-                with self.assertRaisesRegex(Replan, "局部移动已中断" if hurt else "停止加深"):
+                with patch("mcagent.skills.night_shelter.time.sleep") as sleep, self.assertRaisesRegex(
+                    Replan, "局部移动已中断" if hurt else "停止加深",
+                ):
                     drive(NightShelter(poll_interval_s=0.0), ex, state)
+                self.assertEqual(sleep.call_count, 0 if hurt else 3)
                 self.assertEqual(len(w.pickup_moves), int(hurt))
                 self.assertEqual(ex.acts, ["dig", "move_to"])
                 self.assertEqual(w.blocks[(0, 62, 0)], "dirt")

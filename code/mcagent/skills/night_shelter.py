@@ -9,7 +9,7 @@
 
 出生点两格内不下挖；外迁无解时可在距出生格至少两格处用侧龛或围盒。
 沙柱与天然岩壁是露天临时避险，不视为封口避难所；沙子只作有支撑的脚下垫块。
-依赖掉落封顶时须先核实首格掉落入包。
+依赖掉落封顶时须先核实首格掉落入包；已知有可用掉落时，原地短暂复查背包与近场实体。
 Y≤63 时，只有水线附近的四向邻格均已核验无水才允许垂直下挖。
 低位临水站位不能竖挖时，优先退向预检通过的高处干地；到位后复检再建造。
 树冠/悬空站位无可用方案时，有界预检干地的避难方案后才尝试换向寻路或一格短降；站稳并重新预检后才开挖。
@@ -70,6 +70,8 @@ _PILLAR_THREATS = tuple(sorted(_RANGED_HOSTILES | {
     "spider", "cave_spider", "vex", "shulker", "breeze", "evoker",
 }))
 _FIRST_CAP_PICKUP_RADIUS = 2.5
+_FIRST_CAP_SYNC_RETRIES = 3
+_FIRST_CAP_SYNC_INTERVAL_S = 0.12
 _LANDING_MAX_DESCENT = 8
 _LANDING_SCAN_RADIUS = math.ceil(math.hypot(_LANDING_RADIUS, _LANDING_MAX_DESCENT + 1))
 _LANDING_BUDGET_S = 12.0
@@ -2698,17 +2700,25 @@ class NightShelter(Skill):
         return None
 
     def _recover_first_cap(self, ex, state, origin, dug_name, *, dim, guard):
-        st = self._entry_status(ex, state, guard)
         x, y, z = origin
         pit = (x, y - 1, z)
-        if self._ground_cell(st) not in (origin, pit):
-            raise Replan("首格下挖后未站稳在浅坑附近")
-
-        gained = 0
-        if is_night_shelter_window(st) and hostile_clear(st, _ROCK_HOSTILE_CLEARANCE + _FIRST_CAP_PICKUP_RADIUS):
-            expected = (dug_name, _CAP_DROP_ALIASES.get(dug_name))
+        alias = _CAP_DROP_ALIASES.get(dug_name)
+        expected = (dug_name, alias)
+        has_pick = best_pickaxe(state) is not None
+        retries = _FIRST_CAP_SYNC_RETRIES if (
+            dug_name in _GUARANTEED_CAP_DROPS and _is_usable_cap(alias or dug_name, has_pick=has_pick)
+        ) else 0
+        for attempt in range(retries + 1):
+            st = self._entry_status(ex, state, guard)
+            if self._ground_cell(st) not in (origin, pit):
+                raise Replan("首格下挖后未站稳在浅坑附近")
+            if attempt:
+                refresh_inventory(ex, state)
+                if _pick_cap_block(state) is not None:
+                    break
+            if not (is_night_shelter_window(st) and hostile_clear(st, _ROCK_HOSTILE_CLEARANCE + _FIRST_CAP_PICKUP_RADIUS)):
+                break
             pos = feet_pos(st)
-            has_pick = best_pickaxe(state) is not None
             drops = ex.client.get_entities(radius=_FIRST_CAP_PICKUP_RADIUS, types=("item",))
             for drop in drops.get("entities") or ():
                 target = _entity_position(drop)
@@ -2727,8 +2737,15 @@ class NightShelter(Skill):
                 if gained > 0:
                     card_hit("C-286", "浅坑近场主动捡回首格封顶块")
                 break
+            else:
+                if attempt < retries:
+                    if attempt == 0:
+                        card_hit("C-450", "首格掉落尚不可拾取，短等后复查背包与近场实体")
+                    time.sleep(_FIRST_CAP_SYNC_INTERVAL_S)
+                    continue
+            break  # One pickup movement at most; only observations are retried.
 
-        if not gained:
+        if _pick_cap_block(state) is None:
             refresh_inventory(ex, state)
         st = self._entry_status(ex, state, guard)
         if _pick_cap_block(state) is None:
