@@ -204,6 +204,39 @@ class RichGridWorld(GridWorld):
         return {"used": item, "food": self.st["food"]}
 
 
+class WoodPickupWorld(RichGridWorld):
+    """Script one observed stack of cut logs and its pickup; no drop physics."""
+
+    pickup_id = 12
+
+    def __init__(self, *args, pickup_pos, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.pickup_pos = pickup_pos
+        self.pending_wood = {}
+
+    def dig(self, pos, collect=True, *, stop_on=None):
+        result = super().dig(pos, collect=collect, stop_on=stop_on)
+        name = result.get("dug", "")
+        if not collect and name.endswith("_log"):
+            self.pending_wood[name] = self.pending_wood.get(name, 0) + 1
+        return result
+
+    def get_entities(self, radius=32, types=None):
+        if types == ["item"] and self.pending_wood:
+            (name, count), = self.pending_wood.items()
+            return {"entities": [{"id": self.pickup_id, "type": "item",
+                                  "pos": list(self.pickup_pos), "item": f"{name}x{count}"}]}
+        return super().get_entities(radius=radius, types=types)
+
+    def move_to(self, *args, entity_id=None, pos=None, **kwargs):
+        if entity_id == self.pickup_id and self.pending_wood:
+            pos = self.pickup_pos
+            for name, count in self.pending_wood.items():
+                self.items[name] = self.items.get(name, 0) + count
+            self.pending_wood.clear()
+        return super().move_to(*args, entity_id=entity_id, pos=pos, **kwargs)
+
+
 class MineStoneGridWorld(RichGridWorld):
     def __init__(self, blocks, *, rollback_cell=None, reject_plug=False, pick_uses=None, unscanned=()):
         self.pick_uses = pick_uses or {}
@@ -514,7 +547,7 @@ class StarterSkillsContractTests(unittest.TestCase):
             (3, 64, 0): "stone", (3, 65, 0): "stone", (4, 64, 0): "stone",
             (10, 63, 0): "grass_block",
         }
-        world = RichGridWorld(blocks=blocks, items={"bread": 1})
+        world = WoodPickupWorld(blocks=blocks, items={"bread": 1}, pickup_pos=[1.5, 64, 0.5])
         world.st["food"] = 12
         ex, state = world.session()
 
@@ -540,6 +573,7 @@ class StarterSkillsContractTests(unittest.TestCase):
         drive(make("scout_island", {"radius": 20}), ex, state)
 
     def test_protected_region_marks_blacklist_and_scout_moves_away(self):
+        self.addCleanup(reset_world_memo)
         blocks = {(2, 64, 0): "oak_log", (14, 63, 0): "grass_block"}
         world = RichGridWorld(blocks=blocks)
         world.protected_blocks.add((2, 64, 0))
@@ -805,7 +839,7 @@ class AuditorNoiseAndTapeReplayTests(unittest.TestCase):
         blocks[(6, 64, 0)] = "birch_log"
         blocks[(6, 65, 0)] = "birch_log"
 
-        world = RichGridWorld(blocks=blocks)
+        world = WoodPickupWorld(blocks=blocks, pickup_pos=[5.5, 64, 0.5])
         ex, state = world.session()
 
         # 1) scout_island 在密集地形下仍能找到 >=5 格外的远端陆地
@@ -825,7 +859,8 @@ class AuditorNoiseAndTapeReplayTests(unittest.TestCase):
 
         with patch.object(world, "move_to", side_effect=approach_tree) as move:
             drive(make("gather_wood", {"count": 3}), ex, state)
-        self.assertEqual([call.kwargs["pos"] for call in move.call_args_list], [[6, 64, 0]])
+        self.assertEqual([(call.kwargs.get("pos"), call.kwargs.get("entity_id")) for call in move.call_args_list],
+                         [([6, 64, 0], None), (None, world.pickup_id)])
         state.refresh_inventory(world)
         # 悬空 (1,69,0) 被跳过，成功砍下 2 块可达白桦原木并正常完成（不抛 Replan）
         self.assertEqual(state.count("birch_log"), 2)

@@ -13,6 +13,7 @@ from mcagent.skills.reach_check import _step_approach, known_stair_route, move_o
 from mcagent.skills.scripted_world import ScriptedWorld
 from mcagent.skills.testing import GridWorld, drive
 from mcagent.skills.world_memo import memo_for
+from tests.test_loop_soak import WoodPickupWorld
 
 
 class ReachCheckTests(unittest.TestCase):
@@ -187,19 +188,20 @@ class ReachCheckTests(unittest.TestCase):
         self.assertEqual(state.pos, dest)
 
     def test_high_log_approaches_dry_base_and_digs_low_to_high(self):
-        class HighExposure(GridWorld):
+        class HighExposure(WoodPickupWorld):
             def find_blocks(self, types=None, radius=16, limit=20, **kwargs):
                 return {'blocks': [{'name': 'birch_log', 'pos': [5, 69, 0]}]}
 
         blocks = {(5, y, 0): 'birch_log' for y in range(67, 70)}
         blocks.update({(5, 66, 0): 'dirt', (4, 64, 0): 'dirt', (0, 63, 0): 'dirt'})
-        world = HighExposure(blocks=blocks, items={'wooden_axe': 1})
+        world = HighExposure(blocks=blocks, items={'wooden_axe': 1}, pickup_pos=[4.5, 65, 0.5])
         ex, state = world.session()
         drive(GatherWood(count=2), ex, state)
         moves = [tuple(a['pos']) for method, a in world.calls if method == 'move_to']
         digs = [a['pos'] for method, a in world.calls if method == 'dig']
-        self.assertEqual([tuple(map(math.floor, p)) for p in moves], [(4, 65, 0)])
+        self.assertEqual([tuple(map(math.floor, p)) for p in moves], [(4, 65, 0), (4, 65, 0)])
         self.assertEqual(digs[:2], [[5, 67, 0], [5, 68, 0]])
+        self.assertEqual(state.count("birch_log"), 2)
 
     def test_builds_confirmed_stairs_and_can_collect_missing_material(self):
         for dirt in (0, 3):

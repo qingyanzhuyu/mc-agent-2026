@@ -26,7 +26,7 @@ from ..skills import escape, nav, nav_control
 from ..skills.batch_dig import DIG_TARGET_ERRORS, FAST_DIG_REACH, batch_dig_and_collect
 from ..skills.base import REQUIRED, Param, Skill, failure, rec
 from ..skills.copper_mining import COPPER_DIG_BUDGET, COPPER_ORE_FAMILY, collect_bonus_copper
-from ..skills.field import settle_local_status
+from ..skills.field import collect_drops, settle_local_status
 from ..skills.furnace_lease import has_active_furnace_lease
 from ..skills.items import (
     AIR, NAV_FAIL_CODES, STONE_OR_BETTER_PICKS, bare, best_axe, best_pickaxe, is_clear_space,
@@ -72,7 +72,7 @@ from ..skills.sightline import (
 from ..skills.survival import _on_ground
 from ..skills.surface_return import pack_mine_table
 from ..skills.terrain_scan import OCCLUDED, has_terrain_view, section_block, section_names, terrain_blocks
-from ..skills.voxel_cache import has_batch_get_blocks
+from ..skills.voxel_cache import has_batch_get_blocks, track_local_mutation
 from ..skills.workstations import is_station_block, reclaim_field_station
 from ..skills.world_memo import WorldResourceMemo, memo_for, reset_all_world_memos, structure_tags_for
 from . import wood_canopy
@@ -2886,6 +2886,7 @@ class GatherWood(Skill):
     cooldown_s = 20.0
 
     _axe_logs_spent = 0
+    _batch_dig_errors = DIG_TARGET_ERRORS | {"stalled"}
 
     def _cool_move_target(self, memo, vc, bad_positions, target, dim, code, block, *, high_target, submerged=False):
         memo.mark_unreachable(target, dimension=dim, category="wood", error_code=code, reason=code, block=block)
@@ -2951,6 +2952,98 @@ class GatherWood(Skill):
         finally:
             self._axe_logs_spent = max(0, before - total_logs(state))
 
+    def _gather_trunk(
+        self, ex: Executor, state: State, target, name: str, remaining: int, *,
+        dim: str, vc, excluded: Callable[[tuple[int, int, int]], bool],
+        night_origin: list[float] | None = None, night_radius: float = 0, night_hp: float = 0,
+    ) -> Generator[dict, None, int]:
+        """Batch a contiguous column, then make one bounded pickup sweep."""
+        if remaining < 2 or name not in ALL_LOGS:
+            return 0
+        st = state.refresh_status(ex.client, max_age_s=0)
+        origin = st.get("pos")
+        if not _is_valid_pos3(origin) or st.get("on_ground") is not True or nav._wet(st):
+            return 0
+        scope, server, epoch = state.world_scope(), st.get("server"), ex._preempt_epoch
+        hp, hurt_at = st.get("health", 20), state.last_hurt_at
+
+        def check_site(status):
+            if (ex._preempt_epoch != epoch or (state.safety_intent or {}).get("severity") == "urgent"
+                    or state.world_scope() != scope or status.get("server") != server or _dim_of(status) != dim
+                    or status.get("pos") != origin or status.get("on_ground") is not True
+                    or not status.get("ready") or not status.get("alive", True) or state.in_safe_mode
+                    or status.get("health", 20) < hp or state.last_hurt_at > hurt_at or nav._wet(status)
+                    or any(status.get(flag) for flag in ("in_lava", "in_vehicle", "on_fire"))):
+                raise Replan("同树干连挖站位或安全状态变化")
+            if night_origin is not None:
+                _check_night_starter_stance(state, status, night_origin, radius=night_radius, min_health=night_hp)
+
+        def can_cut(cell, status, *, force=False):
+            return (not _is_under_feet(origin, cell) and not _is_protected(cell, state=state)
+                    and _can_dig_wood(ex, status, cell)
+                    and _probe_block_name(ex, cell, vc=vc, dim=dim, force=force) == name
+                    and not excluded(cell))
+
+        x, y, z = root = block_cell(target)
+        if not can_cut(root, st):
+            return 0
+        positions = deque([root])
+        limit = min(remaining, 4)
+        for direction, append in ((-1, positions.appendleft), (1, positions.append)):
+            for n in range(1, limit):
+                cell = (x, y + direction * n, z)
+                if len(positions) == limit or not can_cut(cell, st):
+                    break
+                append(cell)
+        if len(positions) < 2:
+            return 0
+
+        dug = 0
+        error = None
+        for cell in positions:
+            if dug:
+                st = state.refresh_status(ex.client, max_age_s=0)
+            check_site(st)
+            if not can_cut(cell, st, force=True):
+                break
+            pos = list(cell)
+            if not dug:
+                card_hit("C-347", "同站位连挖同一树干，关闭逐块寻路拾取")
+            try:
+                with track_local_mutation(ex, state, cell, dimension=dim):
+                    result = ex.dig(pos, collect=False, stop_on=("hurt", "death"))
+            except Replan as exc:
+                code, _ = failure(exc)
+                if "抢占" in str(exc) or (code not in self._batch_dig_errors and code != "protected_region"):
+                    raise
+                yield rec("dig", pos=pos, error_code=code)
+                if code == "protected_region":
+                    raise
+                error = exc
+                break
+            yield rec("dig", result, pos=pos, collect=False)
+            _check_local_action(result)
+            if result.get("dimension_changed") or bare(result.get("dug")) != name:
+                raise Replan("同树干连挖后原木或世界变化")
+            dug += 1
+            if result.get("warning"):
+                break
+
+        if dug:
+            check_site(state.refresh_status(ex.client, max_age_s=0))
+            drops = ex.client.get_entities(radius=6, types=["item"]).get("entities") or ()
+            # Only drops below this cut span and near the trunk; never chase another tree.
+            top = positions[dug - 1][1] + 1.5
+            local = [
+                drop for drop in drops if type(drop.get("id")) is int and _is_valid_pos3(p := drop.get("pos"))
+                and math.hypot(p[0] - (x + 0.5), p[2] - (z + 0.5)) <= 1.5 and origin[1] - 1 <= p[1] <= top
+                and (night_origin is None or math.dist(night_origin, p) <= night_radius)
+            ]
+            yield from collect_drops(ex, state, name, dug, radius=6, max_targets=dug, observed=local)
+        if error is not None:
+            raise error
+        return dug
+
     def _gather_nearby_at_night(self, ex: "Executor", state: "State", st: dict, origin: list[float]) -> Iterator[dict]:
         _check_night_starter(state, st)
         radius = 8
@@ -2970,6 +3063,7 @@ class GatherWood(Skill):
         digs = 0
         vc = _voxel_cache(state)
         dim = _dim_of(st)
+        candidate_cells = set(map(block_cell, candidates))
         names = None
         for pos in candidates:
             st, cur = _refresh_night_starter_stance(ex, state, origin, radius=radius, min_health=hp)
@@ -3001,6 +3095,15 @@ class GatherWood(Skill):
                 continue
             names = None
             yield from nav.prepare_wood_axe(ex, state)
+            batch = yield from self._gather_trunk(
+                ex, state, pos, name, want - digs, dim=dim, vc=vc, excluded=lambda cell: cell not in candidate_cells,
+                night_origin=origin, night_radius=radius, night_hp=hp,
+            )
+            if batch:
+                digs += batch
+                if total_logs(state) - start_logs >= want or digs >= want:
+                    break
+                continue
             result = yield from nav.dig_with_recovery(
                 ex, state, pos, target_name=name, stop_on=("hurt", "death"), allow_step=False,
                 check_stance=lambda st: _check_night_starter_stance(state, st, origin, radius=radius, min_health=hp),
@@ -3439,6 +3542,7 @@ class GatherWood(Skill):
                 target_name = probed
 
             no_path_cell, no_path_count = None, 0
+            dig_key, batched = t_key, False
             try:
                 yield from nav.prepare_wood_axe(ex, state)
                 if wet:
@@ -3446,34 +3550,63 @@ class GatherWood(Skill):
                     if _dim_of(st) != dim or _is_under_feet(cur, target) or not _can_dig_wood(ex, st, target):
                         continue
                     card_hit("C-367", "登岸未成，只砍当前眼距及视线可达原木")
-                dug_res = yield from nav.dig_with_recovery(
-                    ex, state, target, target_name=target_name, allow_step=not wet,
-                    stop_on=("hurt", "death") if wet else None,
-                )
-                if wet:
-                    _check_local_action(dug_res)
-                dug_since_scan = bare(dug_res.get("dug")) in ALL_LOGS
-                if vc is not None:
-                    vc.invalidate(t_key, dimension=dim)
-                memo.mark_reachable(t_key, dimension=dim, category="wood", block=chosen["name"])
-                after_name = _probe_block_name(ex, target, vc=vc, dim=dim)
-                if after_name is not None and after_name not in ALL_LOGS:
-                    memo.mark_depleted(t_key, dimension=dim, category="wood")
+                else:
+                    def excluded(cell: tuple[int, int, int]) -> bool:
+                        return (cell in bad_positions or memo.is_blocked(cell, dimension=dim, category="wood")
+                                or (vc is not None and vc.is_unreachable(
+                                    self.name, cell, dimension=dim, stance_cell=block_cell(cur),
+                                ))
+                                or (cell != t_key and _is_submerged_wood_log(ex, vc, cell, dim)))
+
+                    with closing(self._gather_trunk(
+                        ex, state, target, bare(target_name), want - (total_logs(state) - start_logs),
+                        dim=dim, vc=vc, excluded=excluded,
+                    )) as trunk:
+                        for step in trunk:
+                            if step["op"] == "dig":
+                                batched, dig_key = True, tuple(step["pos"])
+                                receipt = step["result"] or {}
+                                if bare(receipt.get("dug")) in ALL_LOGS and not (
+                                    receipt.get("interrupted_by") or receipt.get("dimension_changed")
+                                ):
+                                    dug_since_scan = True
+                                    memo.mark_depleted(dig_key, dimension=dim, category="wood")
+                            yield step
+                if not batched:
+                    dug_res = yield from nav.dig_with_recovery(
+                        ex, state, target, target_name=target_name, allow_step=not wet,
+                        stop_on=("hurt", "death") if wet else None,
+                    )
+                    if wet:
+                        _check_local_action(dug_res)
+                    dug_since_scan = bare(dug_res.get("dug")) in ALL_LOGS
+                    if vc is not None:
+                        vc.invalidate(t_key, dimension=dim)
+                    memo.mark_reachable(t_key, dimension=dim, category="wood", block=chosen["name"])
+                    after_name = _probe_block_name(ex, target, vc=vc, dim=dim)
+                    if after_name is not None and after_name not in ALL_LOGS:
+                        memo.mark_depleted(t_key, dimension=dim, category="wood")
                 consecutive_stalls, move_stall_site, dig_stalls = 0, None, 0
                 retry_nearest = False
             except Replan as e:
                 code, _ = failure(e)
                 if code == "protected_region":
-                    _mark_protected(target)
-                    memo.mark_protected(t_key, dimension=dim, category="wood", block=chosen["name"])
-                    raise Replan(f"原木 {target} 位于出生点保护区，已标记外迁") from e
-                if code in ("unreachable", "dig_timeout", "path_not_found", "stalled"):
-                    bad_positions.add(t_key)
-                    memo.mark_unreachable(t_key, dimension=dim, category="wood", error_code=code, block=chosen["name"])
+                    _mark_protected(dig_key)
+                    memo.mark_protected(dig_key, dimension=dim, category="wood", block=chosen["name"])
+                    raise Replan(f"原木 {list(dig_key)} 位于出生点保护区，已标记外迁") from e
+                if "抢占" not in str(e) and (
+                    code in ("unreachable", "dig_timeout", "path_not_found", "stalled")
+                    or batched and code in self._batch_dig_errors
+                ):
+                    bad_positions.add(dig_key)
+                    memo.mark_unreachable(dig_key, dimension=dim, category="wood", error_code=code, block=chosen["name"])
                     if vc is not None:
-                        vc.mark_unreachable("gather_wood", t_key, dimension=dim, stance_cell=block_cell(cur))
+                        vc.mark_unreachable(self.name, dig_key, dimension=dim, stance_cell=block_cell(cur))
                     last_nav_err = e
-                    yield rec("dig", pos=target, error_code=code)
+                    if batched:
+                        state.refresh_inventory(ex.client)
+                    else:
+                        yield rec("dig", pos=target, error_code=code)
                     if code == "stalled":
                         stalled_site = (dim, block_cell(cur))
                         retry_nearest = True

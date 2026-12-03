@@ -248,8 +248,8 @@ class BatchDigAndWoodTests(unittest.TestCase):
         self.assertEqual(world.moves, [(stance, 12.0)])
         self.assertEqual(world.digs, [(low, True)])
 
-    def test_wood_keeps_per_log_collection_without_an_axe(self):
-        trunk = [(2, y, 0) for y in range(64, 67)]
+    def test_wood_keeps_per_log_collection_across_trunk_gaps(self):
+        trunk = [(2, y, 0) for y in (64, 66, 68)]
         world = BatchWorld(dict.fromkeys(trunk, "oak_log"))
         ex, state = world.session()
         drive(GatherWood(count=3), ex, state)

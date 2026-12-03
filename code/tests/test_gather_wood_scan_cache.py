@@ -151,7 +151,7 @@ class GatherWoodScanCacheTests(unittest.TestCase):
                 ])
 
     def test_successful_dig_refreshes_scan_without_displacement(self):
-        base, top = (2, 64, 0), (2, 65, 0)
+        base, top = (2, 64, 0), (2, 66, 0)  # Separate cuts, so each changes the scan snapshot.
         world = WoodWorld([base, top])
         ex, state = world.session()
 

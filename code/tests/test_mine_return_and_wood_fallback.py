@@ -7,7 +7,7 @@ from unittest.mock import patch
 from mcagent.client import ApiError
 from mcagent.loop.policy import MINE_RETURN_WAKE, CampaignPlanner, PlanDecision, RulePlanner
 from mcagent.loop.starter_skills import CraftGear, GatherWood
-from mcagent.runtime import EnvBlocked
+from mcagent.runtime import EnvBlocked, Replan
 from mcagent.skills import nav
 from mcagent.skills.base import _COOLDOWN, rec
 from mcagent.skills.mine_return import _climb_out_stairs, is_underground_in_mine
@@ -15,6 +15,7 @@ from mcagent.skills.surface_return import observe_surface_return, remember_under
 from mcagent.skills.t2_overworld import HarvestHoneyAndWax
 from mcagent.skills.testing import GridWorld, drive
 from mcagent.skills.world_memo import memo_for
+from tests.test_loop_soak import WoodPickupWorld
 from tests.test_starter_sightline import SightlineSkillWorld
 
 _WOOD_STOCK = "维持木料安全库存"
@@ -111,6 +112,72 @@ class MineExitLedgeTests(unittest.TestCase):
         self.assertCountEqual([s["pos"] for s in steps
                                if s["op"] == "place" and s.get("error_code") == "step_up_overlap"],
                               [[x, y + 1, z] for x, y, z in floors])
+
+
+class WoodTrunkBatchTests(unittest.TestCase):
+    def _world(self, trunk, *, interrupt=None):
+        trace = []
+
+        class TrunkWorld(WoodPickupWorld):
+            def dig(self, pos, collect=True, *, stop_on=None):
+                trace.append(("dig", tuple(pos), collect, stop_on))
+                if interrupt and tuple(pos) == trunk[1]:
+                    return {"interrupted_by": interrupt}
+                return super().dig(pos, collect=collect, stop_on=stop_on)
+
+            def get_entities(self, radius=32, types=None):
+                if types == ["item"]:
+                    trace.append(("scan",))
+                return super().get_entities(radius=radius, types=types)
+
+            def move_to(self, *args, entity_id=None, **kwargs):
+                trace.append(("move", entity_id))
+                return super().move_to(*args, entity_id=entity_id, **kwargs)
+
+        x, _, z = trunk[0]
+        world = TrunkWorld(
+            blocks={**dict.fromkeys(trunk, "oak_log"), (0, 63, 0): "dirt", (x, 63, z): "dirt"},
+            pickup_pos=[x + 0.5, 64, z + 0.5],
+        )
+        world.st.update(dimension="overworld", time_of_day=14000, nearest_hostile=None)
+        return world, trace
+
+    def test_three_reachable_logs_defer_pickup_on_both_wood_paths(self):
+        trunk = [(2, y, 0) for y in range(64, 67)]
+        for night_start in (False, True):
+            with self.subTest(night_start=night_start):
+                world, trace = self._world(trunk)
+                ex, state = world.session()
+                drive(GatherWood(count=3, night_start=night_start), ex, state)
+                self.assertEqual(trace, [
+                    *(("dig", cell, False, ("hurt", "death")) for cell in trunk),
+                    ("scan",), ("move", world.pickup_id),
+                ])
+                self.assertEqual(state.count("oak_log"), 3)
+
+    def test_log_outside_fast_reach_keeps_single_pickup(self):
+        lower, upper = (4, 64, 0), (4, 65, 0)
+        world, trace = self._world([lower, upper])
+        world.st["pos"][0] = 0.4  # Lower log is beyond FAST_DIG_REACH but within normal dig reach.
+        ex, state = world.session()
+        drive(GatherWood(count=2, night_start=True), ex, state)
+
+        self.assertEqual(trace, [
+            ("dig", upper, True, ("hurt", "death")), ("dig", lower, True, ("hurt", "death")),
+        ])
+        self.assertEqual(state.count("oak_log"), 2)
+
+    def test_interrupted_cut_does_not_start_another_cut_or_pickup(self):
+        trunk = [(2, y, 0) for y in range(64, 67)]
+        for cause in ("hurt", "death"):
+            with self.subTest(cause=cause):
+                world, trace = self._world(trunk, interrupt=cause)
+                ex, state = world.session()
+                with self.assertRaisesRegex(Replan, cause):
+                    drive(GatherWood(count=3), ex, state)
+                self.assertEqual(trace, [
+                    ("dig", trunk[0], False, ("hurt", "death")), ("dig", trunk[1], False, ("hurt", "death")),
+                ])
 
 
 class WoodStockFallbackTests(unittest.TestCase):
