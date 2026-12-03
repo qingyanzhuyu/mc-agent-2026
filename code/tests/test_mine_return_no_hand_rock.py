@@ -64,6 +64,32 @@ class _ReturnWorld(RichGridWorld):
         return result
 
 
+class _ConservationWorld(_ReturnWorld):
+    def __init__(self, blocks, spare, *, items=None, ignore_tool=False):
+        super().__init__(blocks, {"iron_pickaxe": 1, spare: 1, **(items or {})}, held=spare)
+        self.pick_uses = {"iron_pickaxe": 10, spare: 100}
+        self.requested_tools = []
+        self.ignore_tool = ignore_tool
+
+    def inventory(self, timeout=10):
+        inv = super().inventory(timeout)
+        for row in inv["items"]:
+            if row["name"] in self.pick_uses:
+                row["durability"] = [self.pick_uses[row["name"]], {"iron_pickaxe": 250, "stone_pickaxe": 131,
+                                                                  "copper_pickaxe": 190}[row["name"]]]
+                if row["name"] == self.held:
+                    inv["held"] = row
+        return inv
+
+    def dig(self, pos, collect=True, *, tool=None, stop_on=None):
+        self.requested_tools.append(tool)
+        # On these rocks the gateway's auto choice is iron even with the spare in hand.
+        self.held = "iron_pickaxe" if self.ignore_tool or tool is None else tool
+        self._need(self.held)
+        self.pick_uses[self.held] -= 1
+        return {**super().dig(pos, collect, stop_on=stop_on), "tool": f"minecraft:{self.held}"}
+
+
 def _step_blocks(material):
     return {
         (0, 58, 0): "stone", (1, 59, 0): "stone",
@@ -726,6 +752,56 @@ class MineReturnNoHandRockTests(unittest.TestCase):
         memo.set_mine_shaft([0, 60, 0])
         self.assertTrue(_run(mine_return.return_to_surface_from_mine(ex, state), ex, state))
         self.assertFalse(ex.acts)
+
+
+class MineReturnConservationTests(unittest.TestCase):
+    def test_return_stairs_conserve_iron_across_common_rocks_and_copper_ore(self):
+        blocks = {**_step_blocks("stone"), (1, 60, 0): "deepslate", (1, 61, 0): "deepslate_copper_ore"}
+        for spare in ("stone_pickaxe", "copper_pickaxe"):
+            with self.subTest(spare=spare):
+                world = _ConservationWorld(blocks, spare)
+                ex, state = world.session()
+                self.assertTrue(_run(mine_return.return_to_surface_from_mine(ex, state), ex, state))
+                self.assertEqual(world.requested_tools, [spare] * 3)
+                self.assertEqual(world.pick_uses, {"iron_pickaxe": 10, spare: 97})
+                self.assertNotIn("equip", ex.acts)
+
+    def test_return_stairs_do_not_use_stone_to_cut_diamond_ore(self):
+        ore = (1, 60, 0)
+        world = _ConservationWorld({**_step_blocks("stone"), ore: "diamond_ore"}, "stone_pickaxe")
+        ex, state = world.session()
+        self.assertTrue(_run(mine_return.return_to_surface_from_mine(ex, state), ex, state))
+        self.assertEqual(world.dug_with, [("stone", "stone_pickaxe"), ("diamond_ore", "iron_pickaxe"),
+                                          ("stone", "stone_pickaxe")])
+        self.assertEqual(world.pick_uses["iron_pickaxe"], 9)
+
+    def test_return_stops_cutting_if_gateway_used_iron_despite_the_request(self):
+        world = _ConservationWorld(_step_blocks("stone"), "stone_pickaxe", ignore_tool=True)
+        ex, state = world.session()
+        with self.assertRaisesRegex(Replan, "预期 stone_pickaxe.*iron_pickaxe"):
+            drive(mine_return.return_to_surface_from_mine(ex, state), ex, state)
+        self.assertEqual(world.requested_tools, ["stone_pickaxe"])
+        self.assertEqual(world.blocks[(1, 60, 0)], "stone")
+
+    def test_table_recess_and_niche_conserve_iron(self):
+        blocks = {
+            (x, y, z): "stone"
+            for x, z in ((1, 0), (-1, 0), (0, 1), (0, -1))
+            for y in range(58, 62)
+        }
+        blocks.update({(2, 59, 0): "stone", (1, 59, 1): "stone", (1, 59, -1): "stone"})
+        for recess in (True, False):
+            with self.subTest(recess=recess):
+                world = _ConservationWorld(blocks, "stone_pickaxe", items={"crafting_table": 1})
+                ex, state = world.session()
+                if recess:
+                    flow = mine_return.carve_crafting_table_recess(ex, state, state.st, check_safety=lambda: None)
+                else:
+                    flow = mine_return._place_local_crafting_table(ex, state)
+                self.assertEqual(_run(flow, ex, state), [1, 59, 0])
+                self.assertEqual(world.requested_tools, ["stone_pickaxe"] * (1 if recess else 2))
+                self.assertEqual(world.pick_uses["iron_pickaxe"], 10)
+                self.assertNotIn("equip", ex.acts)
 
 
 class MineReturnStanceTests(unittest.TestCase):

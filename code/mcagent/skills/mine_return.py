@@ -11,6 +11,7 @@ import math
 from collections.abc import Callable, Collection, Generator, Iterable, Iterator, Mapping, Sequence
 from contextlib import closing
 from dataclasses import dataclass, field
+from itertools import chain
 from statistics import median
 from time import monotonic, sleep
 from typing import Any, NamedTuple, Optional
@@ -34,6 +35,7 @@ from .items import (
     is_clear_space,
     is_safe_solid_floor,
     pick_placeable,
+    stack_remaining_durability,
     total_placeable,
 )
 from .mining import CARDINALS, SOLID_SUPPORT, matches_fluid, prepare_mining_pick
@@ -47,7 +49,7 @@ from .nav import (
 from .nav_control import available as control_available, control_climb_stair, stair_recenter_target
 from .night_shelter import is_night_pickaxe_window, safe_for_night_work, shelter_at_stance
 from .observations import refresh_inventory as _fresh_inventory
-from .ore_ledger import pickaxe_for_ore, record_ore_observations, required_picks_for_ore
+from .ore_ledger import IRON_OR_BETTER_PICK_ORDER, pickaxe_for_ore, record_ore_observations, required_picks_for_ore
 from .recipes import (
     RECIPES, CraftWindowFault, _ingredient_items, check_craft_window_backoff, craft_recipe, craft_table_cooling,
     craft_window_backoff_reason,
@@ -68,6 +70,11 @@ _VALID_TABLE_SUPPORTS = SOLID_SUPPORT | _SOFT_HAND_DIG | frozenset((*_PLANK_INPU
 _TABLE_OPEN_CELLS = AIR | PASSABLE_COVER
 # Restrict the existing worksite recess to common rock; it is not a mining route.
 _TABLE_RECESS_ROCK = frozenset({"stone", "andesite", "diorite", "granite", "tuff"})
+_EXIT_CONSERVATION_BLOCKS = _TABLE_RECESS_ROCK | {
+    "cobblestone", "deepslate", "cobbled_deepslate", "calcite", "dripstone_block", "smooth_basalt",
+    "sandstone", "red_sandstone", "terracotta", "mossy_cobblestone", "stone_bricks",
+    "coal_ore", "deepslate_coal_ore", "copper_ore", "deepslate_copper_ore", "raw_copper_block",
+}
 _TABLE_RECESS_BACKING = SOLID_SUPPORT | {"bedrock"}
 _UNSAFE_CLIMB: frozenset[str] = frozenset({
     "bedrock", "obsidian", "crying_obsidian", "crafting_table", "chest", "furnace",
@@ -1024,6 +1031,29 @@ def _make_local_planks(ex: Executor, state: State, needed: int) -> Generator[dic
             shortfall -= batches * output
 
 
+def _exit_conservation_pick(block: str, inv: Mapping[str, Any]) -> str | None:
+    """Use a cheap pick for known stone-tier blocks only when there is a better pick to save."""
+    if block not in _EXIT_CONSERVATION_BLOCKS:
+        return None
+    spare = None
+    has_better = False
+    for stack in chain(inv.get("items") or (), (inv.get("held"),)):
+        if not isinstance(stack, Mapping):
+            continue
+        name = bare(stack.get("name"))
+        if name in IRON_OR_BETTER_PICK_ORDER:
+            has_better = True
+        elif name in ("copper_pickaxe", "stone_pickaxe") and (stack_remaining_durability(stack) or 0) > 0:
+            if spare is None or name == "copper_pickaxe":
+                spare = name
+    return spare if has_better else None
+
+
+def _require_exit_dig_tool(result: dict, tool: str | None) -> None:
+    if tool is not None and (actual := bare(result.get("tool"))) != tool:
+        raise Replan(f"返表挖掘回执工具不符：预期 {tool}，实际 {actual or '未报告'}")
+
+
 def _single_pick_left(state: State) -> int | None:
     pick = best_pickaxe(state)
     if pick is None or sum(state.count(name) for name in PICKAXE_ORDER) != 1:
@@ -1723,6 +1753,7 @@ def _climb_out_stairs(
         for cell in cuts:
             ready = recovered = equip_attempted = False
             equipped_pick = None
+            tool = None
             while True:
                 st, cut_pos, _ = _cur_status(ex, state)
                 if state.world_scope() != scope or not _dry_stance(st):
@@ -1794,6 +1825,9 @@ def _climb_out_stairs(
                     if remaining <= 0:
                         interrupted_by_pick_loss = (checked[stance, ore], ore)
                         break
+                if tool := _exit_conservation_pick(bn, inv):
+                    ready = True
+                    break  # §4.2: the explicit /dig tool selects and equips the spare.
                 held = bare((inv.get("held", st.get("held")) or {}).get("name"))
                 if held == pick or ("held" not in inv and equipped_pick == pick):
                     ready = True
@@ -1832,7 +1866,11 @@ def _climb_out_stairs(
             ):
                 break  # 同格已不可达，保留该边的失败标记。
             try:
-                res = ex.dig(list(cell), collect=False)
+                if tool:
+                    card_hit("C-711", "返表开阶指定石/铜镐，保留高阶镐耐久")
+                    res = ex.dig(list(cell), collect=False, tool=tool)
+                else:
+                    res = ex.dig(list(cell), collect=False)
             except Replan as err:
                 if _is_preemption(err) or failure(err)[0] not in _STEP_DIG_ERRORS:
                     raise
@@ -1842,6 +1880,7 @@ def _climb_out_stairs(
             yield rec("dig", res, pos=list(cell), reason="mine_return_climb")
             if cause := res.get("interrupted_by"):
                 raise Replan(f"矿井返表开阶被中断：{cause}")
+            _require_exit_dig_tool(res, tool)
         else:
             if need_place or cuts:
                 st, step_pos, _ = _cur_status(ex, state)
@@ -2633,7 +2672,8 @@ def carve_crafting_table_recess(
         if now is None:
             continue
         inv = state.refresh_inventory(ex.client)
-        if (_held_tool_name(inv.get("held", now.get("held"))) not in PICKAXE_ORDER
+        tool = _exit_conservation_pick(bare(blocks[cell].get("name")), inv)
+        if (tool is None and _held_tool_name(inv.get("held", now.get("held"))) not in PICKAXE_ORDER
                 and (pick := best_pickaxe(state))):
             card_hit("C-350", "工作台硬岩凹位开挖前显式切镐")
             equipped = ex.equip(pick, slot="hand")
@@ -2646,12 +2686,17 @@ def carve_crafting_table_recess(
             if carve_stance(blocks, cell, sides) is None:
                 return None
         pos = list(cell)
-        dug = ex.dig(pos, collect=False, stop_on=("hurt", "death"))
+        if tool:
+            card_hit("C-711", "工作台一格硬岩凹位指定石/铜镐")
+            dug = ex.dig(pos, collect=False, stop_on=("hurt", "death"), tool=tool)
+        else:
+            dug = ex.dig(pos, collect=False, stop_on=("hurt", "death"))
         yield rec("dig", dug, pos=pos, reason="carve_crafting_table_recess")
         if cause := dug.get("interrupted_by"):
             raise Replan(f"工作台凹位开挖中断：{cause}")
         if dug.get("dimension_changed"):
             raise Replan("工作台凹位开挖期间切换了维度")
+        _require_exit_dig_tool(dug, tool)
         now = checked_stance()
         blocks = mining_blocks(ex, probe, state=state, dimension=dim, force=True)
         if (bare(blocks.get(cell, {}).get("name")) in AIR and backing_is_solid(blocks, sides)
@@ -2764,11 +2809,18 @@ def _place_local_crafting_table(
             sup, roof, b0, b1 = (_probe_name(ex, c, snapshot=snapshot) for c in column)
             if sup in SOLID_SUPPORT and roof in SOLID_SUPPORT and b0 in (AIR | SOLID_SUPPORT) and b1 in (AIR | SOLID_SUPPORT):
                 for cell in ([cand[0], y + 1, cand[2]], cand):
-                    if _probe_name(ex, cell) not in AIR:
-                        yield from prepare_mining_pick(ex, state)
-                        dug = ex.dig(cell, collect=True)
+                    name = _probe_name(ex, cell)
+                    if name not in AIR:
+                        tool = _exit_conservation_pick(name, state.refresh_inventory(ex.client))
+                        if tool is None:
+                            yield from prepare_mining_pick(ex, state)
+                            dug = ex.dig(cell, collect=True)
+                        else:
+                            card_hit("C-711", "临时工作台双格凹位指定石/铜镐")
+                            dug = ex.dig(cell, collect=True, tool=tool)
                         vc.invalidate(cell, dimension=dim)
                         yield rec("dig", dug, pos=cell, reason="carve_table_niche")
+                        _require_exit_dig_tool(dug, tool)
                 _, cur, _ = _cur_status(ex, state)
                 if overlaps_player_aabb(cur, cand):
                     continue
