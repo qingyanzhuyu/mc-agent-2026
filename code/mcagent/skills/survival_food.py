@@ -40,7 +40,7 @@ from .survival_camp import _WOOLS, needs_wool_for_bed
 from .voxel_cache import voxel_cache_for
 from .windows import put_window_item, take_container_item, window_amount, window_section, window_view
 from .workstations import reclaim_field_station
-from .wool_hunt import gather_bed_wool, sheep_priority, wool_pickup, wool_total
+from .wool_hunt import gather_bed_wool, nearby_wool_top_up, sheep_priority, wool_pickup, wool_total
 from .wool_surface import WOOL_RADIUS, wool_opportunity, wool_sheep
 from .world_memo import memo_for
 
@@ -539,8 +539,11 @@ class GatherFood(Skill):
             return not self.args["shelter_only"] and not self.args["for_wool"] and _nearby_hay_seen(state, st)
         if self.args["for_wool"]:
             return bool(self.args["hunt"] and not self.args["shelter_only"] and not state.inventory_dirty
-                        and wool_weapon(state) and needs_wool_for_bed(state, accept_shears=False)
-                        and wool_opportunity(state, st, allow_landmark=True))
+                        and (wool_weapon(state) or state.count("shears"))
+                        and (nearby_wool_top_up(state, st) or (
+                            needs_wool_for_bed(state, accept_shears=False)
+                            and wool_opportunity(state, st, allow_landmark=True)
+                        )))
         if self.args["target_cooked"] and self._food_stock(state) >= self._target:
             return False
         if (shelter := shelter_at_stance(state, st)) is not None:
@@ -1372,9 +1375,10 @@ class GatherFood(Skill):
             return
         self._before_wool = wool_total(state)
         if dedicated:
-            if not self.args["hunt"] or self.args["shelter_only"] or not (weapon := wool_weapon(state)):
-                raise Replan("专程捕羊需要启用狩猎、携带武器且不在避难所内")
-            if needs_wool_for_bed(state, accept_shears=False):
+            weapon = wool_weapon(state)
+            if not self.args["hunt"] or self.args["shelter_only"] or not (weapon or state.count("shears")):
+                raise Replan("专程备羊毛需要启用狩猎、携带武器或剪刀且不在避难所内")
+            if needs_wool_for_bed(state, accept_shears=False) or nearby_wool_top_up(state, st):
                 yield from gather_bed_wool(ex, state, st, deadline, dedicated=True, weapon=weapon,
                                            settle_hop=self._settle_hunt_hop)
             return

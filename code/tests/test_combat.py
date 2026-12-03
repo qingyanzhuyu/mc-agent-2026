@@ -1,11 +1,12 @@
 """离线的战斗夹具。世界变化由用例的回执明确安排。"""
 import unittest
 from copy import deepcopy
+from time import monotonic
 from unittest.mock import patch
 
 from mcagent.client import ApiError
 from mcagent.loop.goals import GoalSpec
-from mcagent.loop.policy import CampaignPlanner
+from mcagent.loop.policy import CampaignPlanner, RulePlanner
 from mcagent.loop.starter_skills import CraftGear
 from mcagent.runtime import EnvBlocked, Replan, SafetyMonitor, State
 from mcagent.skills import base as skill_base
@@ -303,6 +304,65 @@ class HuntMobTests(CombatTestCase):
         self.assertEqual(state.count("string"), 2)
         self.assertEqual(progress_records(records), [{KILL_MOB: True}])
         world.assert_exhausted()
+
+    def test_first_kill_can_take_a_lone_zombie_without_cover(self):
+        world = CombatWorld({"stone_sword": 1}, held="stone_sword", entities=[mob("zombie")])
+        del world.blocks[1, 65, 2], world.blocks[1, 65, 3]
+        world.attack_result(progress=(KILL_MOB,))
+        ex, _, records = self.run_skill(world, HuntMob())
+        self.assertEqual(ex.acts, ["attack"])
+        self.assertEqual(progress_records(records), [{KILL_MOB: True}])
+
+    def test_rules_dispatch_scanned_lone_zombie_before_soft_night_retreat(self):
+        zombie = mob("zombie", pos=(7.5, 64, 0.5))
+        world = CombatWorld({"stone_sword": 1}, held="stone_sword", entities=[zombie])
+        del world.blocks[1, 65, 2], world.blocks[1, 65, 3]
+        world.st["nearest_hostile"] = {"id": zombie["id"], "name": "zombie", "dist": 7}
+        world.control_supported = True
+        ex, state = world.session()
+        state.record_entity_observation(state.world_scope(), monotonic(), state.pos, 32, ("hostile",), [zombie])
+
+        def approach(w, **request):
+            self.assertTrue(request["forward"])
+            w.st["pos"] = [5.5, 64, 0.5]
+            return {"pos": w.st["pos"]}
+
+        def strike(w, **request):
+            self.assertEqual(request["hit"], 1)
+            w.entities.clear()
+            w.seen.add(KILL_MOB)
+            return {"hits": [{"entity": {"id": zombie["id"]}}]}
+
+        world.queue("control", approach, strike)
+        skill = RulePlanner().choose(state).skill
+        self.assertIsInstance(skill, HuntMob)
+        self.assertEqual(progress_records(drive(skill, ex, state)), [{KILL_MOB: True}])
+        world.assert_exhausted()
+
+    def test_open_ground_does_not_admit_a_second_hostile_creeper_or_low_health(self):
+        for name, hp, extra in (("zombie", 20, [mob("skeleton", identifier=92, pos=(-12, 64, 0.5))]),
+                                ("creeper", 20, []), ("zombie", 15, [])):
+            with self.subTest(name=name, hp=hp, extra=extra):
+                world = CombatWorld({"stone_sword": 1}, held="stone_sword", entities=[mob(name), *extra])
+                del world.blocks[1, 65, 2], world.blocks[1, 65, 3]
+                world.st["health"] = hp
+                self.assert_env(world, HuntMob(target=name), f"safe_hostile:{name}", "entity_seen")
+
+    def test_open_ground_stops_pursuit_on_new_hostile_or_hp_below_twelve(self):
+        for low_hp in (False, True):
+            with self.subTest(low_hp=low_hp):
+                world = CombatWorld({"stone_sword": 1}, held="stone_sword", entities=[mob("zombie")])
+                del world.blocks[1, 65, 2], world.blocks[1, 65, 3]
+
+                def swing(w, **_):
+                    if low_hp:
+                        w.st["health"] = 11
+                    else:
+                        w.entities.append(mob("skeleton", identifier=92, pos=(-12, 64, 0.5)))
+                    return {"killed": False, "hits": 1}
+
+                world.queue("attack", swing)
+                self.assert_replan(world, HuntMob(), "低于 12|第二只", ("attack", "move_to"))
 
     def hunt_planner(self, *, other_goals=(), clock=None):
         self.enterContext(patch.dict(skill_base._COOLDOWN, clear=True))

@@ -6,18 +6,21 @@ import math
 from dataclasses import replace
 from functools import lru_cache
 from pathlib import Path
+from time import monotonic
 
 from ..cardhit import card_hit
 from ..client import ApiError
 from ..runtime import EnvBlocked, Replan
 from .base import Param, Skill, rec
 from .combat_materials import (
-    ROCKET, MaterialPlan, blocked_loadout, carried_sword, prepare_loadout, ranged_plan, shield_plan,
+    ROCKET, SWORDS, MaterialPlan, blocked_loadout, carried_sword, prepare_loadout, ranged_plan, shield_plan,
 )
 from .combat_scene import (
-    DEFLECT, KILL_MOB, OL_BETSY, SHOOT_ARROW, SKELETONS, CrowdAmbush, check_after_action, completed,
-    confirm_progress, find_encounter, gate_reason, has_open_field_kit, interrupted, prepared_scene, refresh_encounter,
-    select_encounter, stop_activity, UnsupportedCombatStart,
+    DEFLECT, KILL_MOB, OL_BETSY, SHOOT_ARROW, SKELETONS, SOLO_HUNT_CLEARANCE, SOLO_HUNT_DISTANCE,
+    SOLO_HUNT_MOBS, SOLO_HUNT_SCAN_RADIUS,
+    CrowdAmbush, check_after_action, check_solo_hunt, completed, confirm_progress, find_encounter, gate_reason,
+    has_open_field_kit, interrupted, prepared_scene, refresh_encounter, select_encounter, stop_activity,
+    UnsupportedCombatStart, solo_hunt_area_clear,
 )
 from .encounter import combat_melee, dump_water_crowd_control, pillar_up, shoot_projectile
 from .field import SOLID_SURFACE_STANCE, _cell, _position, collect_drops, equip_item, scan_blocks
@@ -95,22 +98,47 @@ def _hunt_rank(entity, origin_pos):
     return (tier, math.dist(_position(entity["pos"]), origin_pos))
 
 
-def _hunt_scene_options(state, requested, allowed):
+def _hunt_scene_options(state, requested, allowed, *, first_kill=False):
     candidates = allowed - {"creeper"} if requested == "any" else {requested}
     return dict(
         predicate=lambda entity: _hostile(entity) and bare(entity.get("name")) in candidates,
         max_distance=_HUNT_DISTANCE, rank_key=_hunt_rank, target_isolation_radius=_HUNT_ISOLATION,
         max_pack_size=3, allow_open_field_mobs=_PREFERRED_HUNT_MOBS if has_open_field_kit(state) else (),
+        allow_solo_hunt=first_kill and carried_sword(state) in SWORDS[:-2],
     )
 
 
-def hunt_encounter_seen(terrain, state, status, scan, requested):
+def solo_hunt_seen(state, status):
+    """A fresh complete scan can nominate a short first-kill opportunity, not authorize swings."""
+    if gate_reason(state, status, min_health=16) or carried_sword(state) not in SWORDS[:-2]:
+        return False
+    hostile = status.get("nearest_hostile") or {}
+    if bare(hostile.get("name")) not in SOLO_HUNT_MOBS:
+        return False
+    distance = hostile.get("dist")
+    if type(distance) not in (int, float) or not 6 < distance <= SOLO_HUNT_DISTANCE:
+        return False
+    scan = next((scan for scan in state.recent_entity_observations(after=monotonic() - 3)
+                 if not scan.types or "hostile" in scan.types), None)
+    if scan is None or math.dist(scan.origin, status["pos"]) + SOLO_HUNT_DISTANCE + SOLO_HUNT_CLEARANCE > scan.radius:
+        return False
+    target = next((row for row in scan.rows
+                   if row["id"] == hostile.get("id") and _hostile(row)
+                   and bare(row.get("name")) in SOLO_HUNT_MOBS), None)
+    return bool(target and solo_hunt_area_clear(scan.rows, status["pos"], target))
+
+
+def hunt_encounter_seen(terrain, state, status, scan, requested, *, first_kill=False):
     """A species-only or truncated sighting cannot prove that a target is isolated."""
     if gate_reason(state, status):
         return False
     if math.dist(scan.origin, status["pos"]) + _HUNT_ISOLATION >= scan.radius:
         return False
-    options = _hunt_scene_options(state, requested, _allowed_vanilla_hostiles())
+    options = _hunt_scene_options(state, requested, _allowed_vanilla_hostiles(), first_kill=first_kill)
+    if (scan.types and "hostile" not in scan.types) or (
+        math.dist(scan.origin, status["pos"]) + SOLO_HUNT_DISTANCE + SOLO_HUNT_CLEARANCE > scan.radius
+    ):
+        options["allow_solo_hunt"] = False
     eligible = options["predicate"]
     # Only consider targets whose 8-block pack neighborhood was wholly observed.
     options["predicate"] = lambda entity: (
@@ -168,9 +196,20 @@ def _defend_crowd_and_engage(ex, state, scene, crowd):
 
 def _melee_with_stop(ex, state, scene, *, tactic: str):
     """执行近战追击并在结束时停止攻击姿态、复核状态。"""
+    guard = None
+    if scene.solo_hunt:
+        card_hit("C-510", "首次怪物猎人：同高短退路已确认，无掩体迎击落单近战怪")
+        scope = state.world_scope()
+
+        def guard(target, *, status=None, entities=None):
+            if state.world_scope() != scope:
+                raise Replan("开阔地交战期间世界已变化")
+            return check_solo_hunt(ex, state, target, status=status, entities=entities)
+
     try:
         evidence = yield from combat_melee(
-            ex, state, scene.target, retreat_pos=scene.retreat, timeout_ms=3000, radius=10, tactic=tactic)
+            ex, state, scene.target, retreat_pos=scene.retreat, timeout_ms=3000, radius=10, tactic=tactic,
+            guard=guard, guard_radius=SOLO_HUNT_SCAN_RADIUS if guard else 0)
     finally:
         stop_activity(ex, state, busy="attack")
     check_after_action(ex, state, scene, stay=False, allow_minor_hurt=True)
@@ -200,6 +239,7 @@ class HuntMob(Skill):
     params = {
         "target": _HuntTargetParam(str, default="any"),
         "drop": Param(str, "需要的掉落物类型，none 为只击杀", default="none", choices=("none", *_DROPS)),
+        "solo_only": Param(bool, "仅核对首次进度的安全开阔地机会", default=False),
         "count": Param(int, "掉落物最终持有量下限", default=1, min=1, max=16),
     }
 
@@ -237,10 +277,14 @@ class HuntMob(Skill):
         requested = bare(self.args["target"])
         if requested != "any" and requested not in allowed:
             raise Replan(f"{requested} 不属于 1.21.11 击杀判据")
-        options = _hunt_scene_options(state, requested, allowed)
+        options = _hunt_scene_options(state, requested, allowed, first_kill=drop == "none")
+        if self.args["solo_only"]:
+            options["solo_only"] = True
+            if not options["allow_solo_hunt"]:
+                raise Replan("首次猎怪需要石剑或更高等级的剑")
         try:
             scene = select_encounter(
-                ex, state, description="有掩体退路的落单目标敌对生物",
+                ex, state, description="有安全退路的落单目标敌对生物",
                 missing=f"safe_hostile:{requested}", wake_on="entity_seen", check_start_support=True, **options,
             )
         except UnsupportedCombatStart as exc:
@@ -259,7 +303,7 @@ class HuntMob(Skill):
                 crowd_defended = True
                 evidence = yield from _defend_crowd_and_engage(ex, state, scene, ambush.crowd)
             if not crowd_defended:
-                if (scene.open_field and bare(scene.target.get("name")) == "zombie"
+                if (scene.open_field and not scene.solo_hunt and bare(scene.target.get("name")) == "zombie"
                         and state.count("shield") < 1 and total_placeable(state) >= 3
                         and (yield from pillar_up(ex, state, height=3))):
                     crowd_defended = True

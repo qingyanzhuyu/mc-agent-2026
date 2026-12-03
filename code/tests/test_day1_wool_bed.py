@@ -4,6 +4,7 @@ import unittest
 from unittest.mock import patch
 
 from mcagent.client import ApiError
+from mcagent.loop.bed_dispatch import choose_bed_priority
 from mcagent.loop.engine import LoopConfig, MainLoop
 from mcagent.loop.goals import day_bed_prep_ready
 from mcagent.loop.policy import CampaignPlanner, RulePlanner
@@ -62,7 +63,7 @@ class WoolWorld(FoodWorld):
 
     def interact(self, pos=None, entity_id=None, item=None, **kwargs):
         assert self.blocks[tuple(pos)] == "white_bed"
-        assert self.st["time_of_day"] >= 12542
+        assert self.st["time_of_day"] >= 12542 or self.st.get("thundering") is True
         self.st["is_sleeping"] = self.slept = True
         return {"slept": True}
 
@@ -292,6 +293,72 @@ class Day1WoolBedTests(unittest.TestCase):
             self.assertTrue(world.slept)
             self.assertEqual(state.count("white_bed"), before - 1)
         self.assertIsNone(rules.choose(state).skill)
+
+    def test_sleep_precedes_night_wait_when_hostile_is_outside_sleep_clearance(self):
+        for sealed, distance in ((False, 8.6), (False, 10), (True, 10)):
+            with self.subTest(sealed=sealed, distance=distance):
+                world = WoolWorld(items={"white_bed": 1}, time_of_day=14000, is_day=False,
+                                  nearest_hostile={"id": 99, "name": "zombie", "dist": distance})
+                ex, state = world.session()
+                if sealed:
+                    state.set_sealed_shelter({"pos": state.pos, "dim": "overworld"})
+                rules = RulePlanner()
+                self.assertEqual(choose_bed_priority(rules, state, state.snapshot(),
+                                                     collect_food_first=False).skill.name, "sleep_in_bed")
+                drive(rules.choose(state).skill, ex, state)
+                self.assertTrue(world.slept)
+
+    def test_thunderstorm_uses_local_bed_materials_during_daylight(self):
+        table = (-2, 64, 1)
+        world = WoolWorld(items={"white_wool": 3, "oak_planks": 3}, blocks={table: "crafting_table"},
+                          thundering=True, armor_points=6, time_of_day=4000)
+        ex, state = world.session()
+        memo_for(state).record_station("crafting_table", table)
+        drive(RulePlanner().choose(state).skill, ex, state)
+        self.assertTrue(world.slept)
+        self.assertEqual(ex.acts, ["craft", "place", "interact"])
+
+    def test_recovers_placed_bed_after_natural_wake(self):
+        world = WoolWorld(items={"white_bed": 1}, time_of_day=14000, is_day=False)
+        ex, state = world.session()
+        rules = RulePlanner()
+        drive(rules.choose(state).skill, ex, state)
+        self.assertEqual(state.count("white_bed"), 0)
+        self.assertIsNone(rules.choose(state).skill)
+        world.st.update(is_sleeping=False, is_day=True, time_of_day=0)
+        state.set_status(world.status())
+        rules.completed_advancements.add(SLEEP)
+        drive(rules.choose(state).skill, ex, state)
+        self.assertEqual(state.count("white_bed"), 1)
+        self.assertEqual(ex.acts.count("dig"), 1)
+
+    def test_morning_top_up_matching_wool_from_a_nearby_flock(self):
+        for memo_only in (False, True):
+            with self.subTest(memo_only=memo_only):
+                floor = {(x, 63, 0): "stone" for x in range(26, 33)}
+                world = WoolWorld(items={"white_wool": 2, "cooked_beef": 4}, blocks=floor,
+                                  entities=[sheep(1, 29.5, color="white"), sheep(2, 3.5, color="black")])
+                ex, state = world.session()
+                if memo_only:
+                    memo_for(state).record_landmark("sheep_flock", (29, 64, 0))
+                else:
+                    sight(world, state)
+                rules = RulePlanner()
+                skill = choose_bed_priority(rules, state, state.snapshot(), collect_food_first=False).skill
+                self.assertTrue(dispatch_wool(skill))
+                drive(skill, ex, state)
+                self.assertEqual(world.attacked, [1])
+                self.assertEqual(state.count("white_wool"), 3)
+
+    def test_daylight_top_up_uses_shears_instead_of_killing_sheep(self):
+        world = EdgeWoolWorld(items={"white_wool": 2, "shears": 1}, entities=[sheep(2, 2.5, color="white")])
+        ex, state = world.session()
+        sight(world, state)
+        skill = choose_bed_priority(RulePlanner(), state, state.snapshot(), collect_food_first=False).skill
+        drive(skill, ex, state)
+        self.assertEqual(world.attacked, [])
+        self.assertTrue(world.entities[0]["sheared"])
+        self.assertEqual(state.count("white_wool"), 3)
 
     def test_missing_table_keeps_wood_fallback_available_until_both_recipes_are_funded(self):
         world = WoolWorld(items={"white_wool": 3, "oak_log": 1}, time_of_day=9000)

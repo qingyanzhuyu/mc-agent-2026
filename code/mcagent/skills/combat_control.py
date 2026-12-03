@@ -155,7 +155,7 @@ def _lane_cells(feet, yaw, *, jumping=False):
     yield from ((x, h, z) for x, z in _columns(feet, ux * 3.5, uz * 3.5) for h in range(y - 2, y + 4))
 
 
-def _lane(ex, feet, yaw, blocks, *, jumping=False, names=None):
+def _lane(ex, feet, yaw, blocks, *, jumping=False, flat_only=False, names=None):
     """True=登一阶，False=直行，None=未证实安全。距离包含释放按键后的滑行。"""
     x, y, z = block_cell(feet)
     travel = 3.5 if jumping else 2.5
@@ -177,13 +177,13 @@ def _lane(ex, feet, yaw, blocks, *, jumping=False, names=None):
                 return None
             second_riser = True
         elif foot not in _PASSABLE:
-            if (cx, cz) == (x, z) or not _support(ex, blocks, (cx, y, cz), foot) or head not in _OPEN:
+            if flat_only or (cx, cz) == (x, z) or not _support(ex, blocks, (cx, y, cz), foot) or head not in _OPEN:
                 return None
             if not jumping:
                 return _lane(ex, feet, yaw, blocks, jumping=True, names=names)
             tread_at = min(tread_at, center_entries.get((cx, cz), math.inf))
         elif not _support(ex, blocks, (cx, y - 1, cz), floor):
-            if (cx, cz) == (x, z) or floor not in _PASSABLE or entries[cx, cz] > tread_at:
+            if flat_only or (cx, cz) == (x, z) or floor not in _PASSABLE or entries[cx, cz] > tread_at:
                 return None
             drops.append((cx, cz))
     depths = (2,) if jumping else (2, 3)
@@ -328,19 +328,21 @@ def _move(ex, pos, rng, timeout, reason, **fields):
 def control_chase_and_strike(ex, state, entity_id, *, max_steps=16, stop_dist=2.7, allow_crit=False,
                              abort_on_hostile=False, max_chase_dist=10.0, target_name=None, radius=32,
                              max_swings=None, deadline=math.inf, fallback=True, allow_snapshot=True,
-                             allow_sidestep=False, strike_feet_dist=math.inf):
+                             allow_sidestep=False, strike_feet_dist=math.inf, guard=None):
     """按最新坐标追砍；control 挥砍可另外限制脚底距，不替代眼距和遮挡检查。"""
     result = ChaseResult()
     result.reason = yield from _chase(ex, state, entity_id, result, max_steps, min(stop_dist, 3.0), allow_crit,
                                       abort_on_hostile, max_chase_dist, target_name, radius, max_swings,
-                                      deadline, fallback, allow_snapshot, allow_sidestep, strike_feet_dist)
+                                      deadline, fallback, allow_snapshot, allow_sidestep, strike_feet_dist, guard)
     return result
 
 
 def _chase(ex, state, eid, result, max_steps, reach, allow_crit, passive, max_dist, target_name,
-           radius, max_swings, deadline, fallback, allow_snapshot, allow_sidestep, strike_feet_dist):
+           radius, max_swings, deadline, fallback, allow_snapshot, allow_sidestep, strike_feet_dist, guard):
     legacy = not control_available(ex)
-    types = ([target_name, "hostile"] if passive else [target_name]) if target_name else None
+    types = ["hostile"] if guard is not None else (
+        ([target_name, "hostile"] if passive else [target_name]) if target_name else None
+    )
     start = state.snapshot()
     world, epoch, hp = world_stamp(start), ex._preempt_epoch, start.get("health", 20)
     steps = swings = misses = air_polls = 0
@@ -350,6 +352,8 @@ def _chase(ex, state, eid, result, max_steps, reach, allow_crit, passive, max_di
     while True:
         st, entities, target = _observe(ex, state, eid, radius, types, world, epoch)
         result.target = target
+        if guard is not None:
+            guard(target or {"id": eid, "pos": hit_pos or feet_pos(st)}, status=st, entities=entities)
         feet = feet_pos(st)
         pos = point3(target["pos"]) if target and target.get("pos") else None
         dist = math.dist(feet, pos) if pos is not None else None
@@ -460,7 +464,7 @@ def _chase(ex, state, eid, result, max_steps, reach, allow_crit, passive, max_di
                 else:
                     keys, reason = {"hit": 1}, "combat_crit_strike" if air_strike else "combat_strike"
             elif grounded:
-                jump = _lane(ex, feet, yaw, blocks, names=names) if may_advance else None
+                jump = _lane(ex, feet, yaw, blocks, flat_only=guard is not None, names=names) if may_advance else None
                 if jump is None:
                     if (not passive or not allow_sidestep or result.sidestep_used
                             or deadline - time.monotonic() < 3 or not (dest := _sidestep(ex, feet, pos))):
@@ -508,7 +512,7 @@ def _chase(ex, state, eid, result, max_steps, reach, allow_crit, passive, max_di
             state.foraging_passive = True
         try:
             reply = ex.control(**keys, yaw=yaw, pitch=pitch,
-                               stop_on=("death",) if striking or not passive else ("hurt", "death"))
+                               stop_on=("hurt", "death") if guard is not None or (passive and not striking) else ("death",))
         except (ApiError, Replan) as exc:
             if failure(exc)[0] != "unsupported_api" or "抢占" in str(exc):
                 raise

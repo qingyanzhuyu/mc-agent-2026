@@ -13,7 +13,7 @@ from .food_forage import FOOD_MOVE_FAILURES, collect_visible_drops, forage_move
 from .items import AIR, PASSABLE_COVER, bare
 from .mine_return import is_in_known_mine
 from .sightline import ENTITY_EYE_REACH, block_cell, eye_pos, eye_to_point_dist, feet_pos, point3, ray_clear_to_point
-from .survival_camp import _WOOLS, needs_wool_for_bed, same_color_wool_count
+from .survival_camp import _WOOLS, has_existing_bed, needs_wool_for_bed, plan_wool_dyeing, same_color_wool_count
 from .wool_surface import (
     WOOL_CLEARANCE, WOOL_RADIUS, WOOL_SCAN_RADIUS, WOOL_SIGHTING_S, cool_wool_landmark, flock_stance,
     hostile_near_segment, nearest_wool_landmark, surface_cell, wool_hunt_blocker,
@@ -21,6 +21,7 @@ from .wool_surface import (
 )
 
 _STOP_ON = ("hurt", "death")
+_TOP_UP_RADIUS = 32
 _ATTACK_FAILURES = FOOD_MOVE_FAILURES | {"not_found", "no_such_entity", "blocked_by_wall"}
 _SWING_CLEAR = AIR | PASSABLE_COVER
 _SHEEP_COOLDOWN_S = 90.0
@@ -47,6 +48,26 @@ def sheep_priority(state, sheep):
     wool = bare(sheep.get("color")).removesuffix("_wool") + "_wool"
     # Known matching wool first, then unknown color before a known mismatch.
     return (-state.count(wool), 1) if wool in _WOOLS else (0, 0)
+
+
+def _matching_sheep(state, sheep):
+    wool = bare(sheep.get("color")).removesuffix("_wool") + "_wool"
+    return wool_sheep(sheep) and (
+        wool not in _WOOLS or state.count(wool) > 0 or not same_color_wool_count(state)
+    )
+
+
+def nearby_wool_top_up(state, st):
+    stock = same_color_wool_count(state)
+    if ((0 < stock < 3 or state.count("shears")) and stock < 3
+            and not has_existing_bed(state) and plan_wool_dyeing(state) is None):
+        opportunity = wool_opportunity(state, st, radius=_TOP_UP_RADIUS, allow_landmark=True,
+                                       matches=lambda sheep: _matching_sheep(state, sheep))
+        if opportunity is not None and (
+            opportunity.flock is None or dist(feet_pos(st), flock_stance(opportunity.flock)) <= _TOP_UP_RADIUS
+        ):
+            return opportunity
+    return None
 
 
 def wool_total(state):
@@ -189,7 +210,7 @@ def _take_wool(ex, state, eid, pos, deadline, observed_at, *, shear, mode, valid
     return result is not None if shear else bool(result and result.get("killed") is True)
 
 
-def _harvest_sheep(ex, state, eid, anchor, deadline, *, shear, mode, dedicated, validate, refresh, move):
+def _harvest_sheep(ex, state, eid, anchor, deadline, *, shear, mode, dedicated, validate, refresh, move, radius):
     hops, swings = 2, 3
     reason = "time_budget"
     while monotonic() < deadline:
@@ -197,14 +218,14 @@ def _harvest_sheep(ex, state, eid, anchor, deadline, *, shear, mode, dedicated, 
         if reason := wool_hunt_blocker(state, st, dedicated=dedicated):
             break
         here = feet_pos(st)
-        rows, observed_at = _scene(ex, state, st)
+        rows, observed_at = _scene(ex, state, st, radius=radius + WOOL_CLEARANCE)
         sheep = next((e for e in rows if e.get("id") == eid and wool_sheep(e)), None)
         if sheep is None:
             reason = "sheep_gone_or_scan_full"
             break
         pos = point3(sheep["pos"])
         distance = dist(here, pos)
-        if distance > WOOL_RADIUS or (anchor is not None and dist(anchor, pos) > WOOL_RADIUS):
+        if distance > radius or (anchor is not None and dist(anchor, pos) > radius):
             reason = "sheep_outside_radius"
             break
         if hostile_near_segment(rows, here, pos):
@@ -238,6 +259,8 @@ def _harvest_sheep(ex, state, eid, anchor, deadline, *, shear, mode, dedicated, 
             break
         if (yield from _take_wool(ex, state, eid, pos, deadline, observed_at,
                                   shear=shear, mode=mode, validate=validate, refresh=refresh)):
+            if shear and radius == _TOP_UP_RADIUS:
+                card_hit("C-510", "白天在已核实的安全羊群旁用剪刀备床料")
             return pos
         swings -= 1
         if shear:
@@ -252,7 +275,9 @@ def _harvest_sheep(ex, state, eid, anchor, deadline, *, shear, mode, dedicated, 
 
 def gather_bed_wool(ex, state, st, deadline, *, dedicated, weapon, settle_hop, attempted=None,
                     max_failures=4, max_kills=None):
-    opportunity = wool_opportunity(state, st, dedicated=dedicated, allow_landmark=dedicated)
+    top_up = nearby_wool_top_up(state, st) if dedicated else None
+    radius = _TOP_UP_RADIUS if top_up is not None else WOOL_RADIUS
+    opportunity = top_up or wool_opportunity(state, st, dedicated=dedicated, allow_landmark=dedicated)
     if opportunity is None:
         if dedicated:
             raise _blocked()
@@ -291,10 +316,11 @@ def gather_bed_wool(ex, state, st, deadline, *, dedicated, weapon, settle_hop, a
 
     here = feet_pos(st)
     if (entry := opportunity.exit_pos) is not None:
-        rows, seen_at = _scene(ex, state, st, radius=2 * WOOL_RADIUS + WOOL_CLEARANCE)
+        rows, seen_at = _scene(ex, state, st, radius=WOOL_RADIUS + radius + WOOL_CLEARANCE)
         if (seen_at is None or not surface_cell(state, ex.client, entry, mine_mouth=True)
                 or hostile_near_segment(rows, here, entry)
-                or not any(wool_sheep(e) and dist(entry, e["pos"]) <= WOOL_RADIUS
+                or not any(wool_sheep(e) and (top_up is None or _matching_sheep(state, e))
+                           and dist(entry, e["pos"]) <= radius
                            and not hostile_near_segment(rows, entry, e["pos"])
                            and surface_cell(state, ex.client, e["pos"]) for e in rows)
                 or monotonic() - seen_at >= WOOL_SIGHTING_S or monotonic() >= deadline):
@@ -317,8 +343,10 @@ def gather_bed_wool(ex, state, st, deadline, *, dedicated, weapon, settle_hop, a
         if wool_hunt_blocker(state, st, dedicated=dedicated):
             break
         here = feet_pos(st)
-        rows, seen_at = _scene(ex, state, st)
-        sheep = [(distance, e) for e in rows if wool_sheep(e) and (distance := dist(here, e["pos"])) <= WOOL_RADIUS]
+        rows, seen_at = _scene(ex, state, st, radius=radius + WOOL_CLEARANCE)
+        sheep = [(distance, e) for e in rows
+                 if (wool_sheep(e) if top_up is None else _matching_sheep(state, e))
+                 and (distance := dist(here, e["pos"])) <= radius]
         if rescan_range is not None:
             if not sheep and seen_at is not None and not is_in_known_mine(state, here):
                 arrived = dist(here, flock_stance(followed_flock)) <= rescan_range
@@ -329,7 +357,7 @@ def gather_bed_wool(ex, state, st, deadline, *, dedicated, weapon, settle_hop, a
             rescan_range = None
         choices = [(*sheep_priority(state, e), distance, e["id"]) for distance, e in sheep
                    if e["id"] not in attempted
-                   and (anchor is None or dist(anchor, e["pos"]) <= WOOL_RADIUS)
+                   and (anchor is None or dist(anchor, e["pos"]) <= radius)
                    and not hostile_near_segment(rows, here, e["pos"])]
         if not choices:
             if (dedicated and followed_flock is None and not sheep and seen_at is not None
@@ -346,6 +374,8 @@ def gather_bed_wool(ex, state, st, deadline, *, dedicated, weapon, settle_hop, a
         if cooldowns and choice != min(choices):
             card_hit("C-438", f"捕羊绕过仍冷却的首选，改试羊 {choice[-1]}")
         eid = choice[-1]
+        if top_up is not None and choice[-2] > WOOL_RADIUS:
+            card_hit("C-510", "在 24–32 格内现场复核同色羊，提前补齐床料")
         attempted.add(eid)
         if failed:
             card_hit("C-023", "前一只羊失败，改试另一只观测到的羊")
@@ -360,7 +390,8 @@ def gather_bed_wool(ex, state, st, deadline, *, dedicated, weapon, settle_hop, a
             check_interrupted(result)
         before = wool_total(state)
         harvested_at = yield from _harvest_sheep(ex, state, eid, anchor, deadline, shear=shear, mode=mode,
-                                                dedicated=dedicated, validate=validate, refresh=refresh, move=move)
+                                                dedicated=dedicated, validate=validate, refresh=refresh, move=move,
+                                                radius=radius)
         if harvested_at is None:
             cool_sheep(cooldowns, eid)
             failed += 1
@@ -400,5 +431,5 @@ def gather_bed_wool(ex, state, st, deadline, *, dedicated, weapon, settle_hop, a
         else:
             failed += 1
             yield rec("wool_hunt_blocked", entity_id=eid, reason="wool_not_collected", mode=mode)
-    if dedicated and not gained and needs_wool_for_bed(state, accept_shears=False):
+    if dedicated and not gained and (top_up is not None or needs_wool_for_bed(state, accept_shears=False)):
         raise _blocked()

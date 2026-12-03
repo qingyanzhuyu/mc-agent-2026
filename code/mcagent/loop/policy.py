@@ -76,7 +76,7 @@ from ..skills.surface_return import (
     ReturnToSurface, can_make_local_pick, has_usable_pick, is_underground, remember_underground, return_pending,
     landing_retry_remaining, return_deferred,
 )
-from ..skills.survival_camp import SleepInBed, has_existing_bed
+from ..skills.survival_camp import SleepInBed, bed_reclaim_ready, has_existing_bed
 from ..skills.survey import SurveyIsland
 from ..skills.survival import _on_ground
 from ..skills.survival_farm import wheat_seed_search_ready
@@ -99,9 +99,10 @@ from ..skills.survival_food import (
     raw_meat_count,
 )
 from ..skills.tunnel_seal import tunnel_hostile_isolated
+from ..skills.wool_hunt import nearby_wool_top_up
 from ..skills.world_memo import ALL_LOG_BLOCKS, format_memo_summary, memo_for
 from . import subgoals as subgoals_mod
-from .bed_dispatch import BedWindowPause, choose_bed_priority
+from .bed_dispatch import BedWindowPause, choose_bed_priority, choose_sleep_priority
 from .context import DecisionContext, ObjectiveRecord, count_pending_landmark_goals, is_daytime
 from .diamond_push import (
     DIAMOND_GEAR_PHASES, FULL_DIAMOND_ARMOR, SMALL_GOALS, deep_descent_restock_needed, diamond_departure_supply,
@@ -125,7 +126,7 @@ from .goals import (
 from .mine_cooldown import MINE_RETRY_WAKE, MineRetry, earlier_mine_retry, in_mine_retry_location
 from .night_prep import choose_food_prep, in_dusk_food_window
 from .objective_opportunities import chain_opportunity_reason
-from .opportunity import OBSERVATION_WAKES, OpportunityWait
+from .opportunity import OBSERVATION_WAKES, OpportunityWait, choose_open_hunt_priority
 from .reserve import ReservationBook, bind_reservation_book
 from .routine_explore import ROUTINE_EXPLORE_WAKE, RoutineExploreBudget
 from .shelter_yield import DayShelterYield, record_shelter_yield
@@ -551,8 +552,12 @@ def _uses_pick_reserve(skill: Skill) -> bool:
 
 def _supplies(goal: GoalSpec, state: State, *, completed_advs=()):
     if goal.id == "sleep_in_bed":
+        st = state.snapshot()
+        if not state.inventory_dirty and nearby_wool_top_up(state, st) is not None:
+            yield "same_color_wool", "gather_food", {"for_wool": True, "cook": False}
+            return
         # Daylight can fund a bed, but a supply fallback must never click one.
-        if not day_bed_prep_ready(state, state.snapshot(), completed_advs):
+        if not day_bed_prep_ready(state, st, completed_advs):
             return
     for requirement, name, args in goal.gather_fallbacks:
         if not check_item_expr(state, requirement):
@@ -2402,7 +2407,11 @@ class RulePlanner:
             return self._choose_safety_escape(state) or PlanDecision(None, "idle", "等待确认已脱离火格")
         if _requires_physical_escape(st, read_block=read_block):
             return self._choose_safety_escape(state, read_block=read_block)
-        if shelter is not None and (shelter.get("opening") or should_open_shelter(state, st)):
+        if shelter is not None and (
+            shelter_hazard(state, st) or (
+                st.get("is_sleeping") is not True and (shelter.get("opening") or should_open_shelter(state, st))
+            )
+        ):
             return self._choose_shelter_work(state, st, shelter)
         underground = shelter is None and is_underground(state)
         # 真实近敌（含受击回执）与致命物理险情先于进食及 safe_mode 普通作业。
@@ -2416,6 +2425,9 @@ class RulePlanner:
                 return urgent_escape
             if urgent and (underground or mine_exit_recovery_active(state)):
                 return PlanDecision(None, "idle", "紧急险情未解除，暂停井下作业")
+
+        if st.get("is_sleeping") is True:
+            return PlanDecision(None, "idle", "已入睡，等服务端唤醒")
 
         hp = float(st.get("health", 20))
         food = float(st.get("food", 20))
@@ -2451,9 +2463,6 @@ class RulePlanner:
             if recovery is not None:
                 return recovery
 
-        if st.get("is_sleeping") is True:
-            return PlanDecision(None, "idle", "已入睡，等服务端唤醒")
-
         if state.in_safe_mode:
             if not self.target_goal and is_night_shelter_window(st):
                 if (reason := _night_shelter_reason(state)) is not None:
@@ -2467,6 +2476,14 @@ class RulePlanner:
                     if c is not None:
                         return PlanDecision(c, "rule", f"safe_mode 期间原地合成 {item}")
             return PlanDecision(None, "idle", f"safe_mode 避险驻留中（剩 {state.safe_mode_remaining:.0f}s）")
+
+        if not underground and not urgent and not self.target_goal:
+            iron_rush = self.first_iron_rush(state)
+            if not safe_for_night_work(state, st, clear_dist=12.0):
+                if (sleep := choose_sleep_priority(self, state, st, first_iron=iron_rush)) is not None:
+                    return sleep
+            if not iron_rush and (hunt := choose_open_hunt_priority(self, state, st)) is not None:
+                return hunt
 
         # 夜间/黄昏怪多且敌怪在 6.5m+（苦力怕 8m+）缓冲外时，优先就地挖洞封口而非反复盲跑拉怪
         if not self.target_goal and not state.get_recent_hurt(max_age_s=2.0) and (ns_why := _night_shelter_reason(state)):
@@ -2486,6 +2503,9 @@ class RulePlanner:
         escape = self._choose_safety_escape(state, read_block=read_block, hostile_isolated=hostile_isolated)
         if escape is not None:
             return escape
+        if not self.target_goal and bed_reclaim_ready(state, st):
+            if (sleep := choose_sleep_priority(self, state, st, first_iron=self.first_iron_rush(state))) is not None:
+                return sleep
         if (not underground and not self.target_goal and is_night_shelter_window(st)
                 and not safe_for_night_work(state, st, clear_dist=12.0)):
             if (craft := self._choose_night_pickaxe(state, st)) is not None:
@@ -2702,6 +2722,13 @@ class RulePlanner:
         if not night:
             self._night_wood_attempted = False
         night_safe = night and safe_for_night_work(state, st, clear_dist=12.0)
+        iron_rush = self.first_iron_rush(state)
+        if not self.target_goal and not state.in_safe_mode and not is_underground(state):
+            if night and not night_safe:
+                if (sleep := choose_sleep_priority(self, state, st, first_iron=iron_rush)) is not None:
+                    return sleep
+            if not iron_rush and (hunt := choose_open_hunt_priority(self, state, st)) is not None:
+                return hunt
         if night and not night_safe and not self.target_goal and not is_underground(state):
             if (craft := self._choose_night_pickaxe(state, st)) is not None:
                 return craft
@@ -2778,7 +2805,6 @@ class RulePlanner:
             return self._choose_copper_work(state, st)
 
         food = float(st.get("food", 20))
-        iron_rush = self.first_iron_rush(state)
         defer_food = iron_rush and not first_iron_needs_food(food, hp)
         dim = str(st.get("dimension") or "overworld").removeprefix("minecraft:").strip().lower() or "overworld"
         day = is_daytime(state)
@@ -3363,11 +3389,18 @@ class RulePlanner:
     def _shelter_work_ready(self, state: State, info: dict, now: float) -> Optional[str]:
         if self._environment_blocks:
             self.refresh_environment_blocks(state)
+        if not self.target_goal and (sleep := choose_sleep_priority(
+            self, state, state.snapshot(), first_iron=self.first_iron_rush(state),
+        )) is not None:
+            return sleep.skill.name
         work = self._select_shelter_work(state, state.snapshot(), info, now=now)
         return work[0].name if work is not None else None
 
     def _choose_shelter_work(self, state: State, st: Mapping[str, Any], info: dict) -> PlanDecision:
         opening = info.get("opening") or should_open_shelter(state, st)
+        if not self.target_goal and not info.get("opening") and not shelter_hazard(state, st):
+            if (sleep := choose_sleep_priority(self, state, st, first_iron=self.first_iron_rush(state))) is not None:
+                return sleep
         if opening:
             if (leave := self._try_make("night_shelter", {}, state)) is not None:
                 return PlanDecision(leave, "rule", "从已记录的避难所出口出坑")

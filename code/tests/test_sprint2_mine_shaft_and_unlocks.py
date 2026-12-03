@@ -337,9 +337,9 @@ class Sprint2HuntMobOpenFieldTests(unittest.TestCase):
         kill_rec = next(r for r in records if r["op"] == "combat_kill_receipt")
         self.assertEqual(kill_rec["tactic"], "bunker_hit")
 
-    def test_open_field_without_shield_or_armor_remains_blocked(self) -> None:
+    def test_open_field_below_first_kill_health_floor_remains_blocked(self) -> None:
         spider = {"id": 43, "name": "spider", "type": "hostile", "pos": [4.5, 64.0, 0.5], "health": 16}
-        world = _OpenFieldCombatWorld({"stone_sword": 1}, entities=[spider], held="stone_sword")
+        world = _OpenFieldCombatWorld({"stone_sword": 1}, entities=[spider], held="stone_sword", health=15)
         ex, state = world.session()
         with self.assertRaises(EnvBlocked):
             drive(HuntMob(target="spider"), ex, state)

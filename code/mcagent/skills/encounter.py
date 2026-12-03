@@ -75,11 +75,11 @@ def _line_cells(start, end):
     return voxel_line_cells(start, end)
 
 
-def _retreat_clear(ex, start, retreat_pos):
+def _retreat_clear(ex, start, retreat_pos, *, max_distance=6):
     if retreat_pos is None:
         return False
     start_cell, retreat = _cell(start), _cell(retreat_pos)
-    if start_cell == retreat or start_cell[1] != retreat[1] or math.dist(retreat_pos, start) > 6:
+    if start_cell == retreat or start_cell[1] != retreat[1] or math.dist(retreat_pos, start) > max_distance:
         return False
     # 只复核同一高度的短退路。对角步同时查两侧，避免误把墙角视为可通行。
     start_center = (start_cell[0] + 0.5, start_cell[1], start_cell[2] + 0.5)
@@ -404,7 +404,8 @@ def dump_water_crowd_control(ex, state):
 
 
 def combat_melee(ex, state, entity, *, retreat_pos, timeout_ms=8000, radius=8,
-                 advancement=None, advancement_polls=3, tactic="auto", max_rounds=6, land_control=True):
+                 advancement=None, advancement_polls=3, tactic="auto", max_rounds=6, land_control=True,
+                 guard=None, guard_radius=0):
     """§3.2、§3.5、§3.7、§4.6、§4.11、§4.16、§4.17：支持 auto/kite/bunker_hit/direct 的单目标近战。"""
     _bounded(timeout_ms, 1, 20000, "交战超时")
     _bounded(radius, 1, 16, "近战观察半径")
@@ -434,6 +435,7 @@ def combat_melee(ex, state, entity, *, retreat_pos, timeout_ms=8000, radius=8,
             kite = resolved == "kite"
             legacy_hits = 1 if kite else (2 if has_shield else None)
             burst_ms = min(timeout_ms, 3000) if legacy_hits else timeout_ms
+            stop_on = ("hurt", "death") if guard is not None else ("death",)
             can_control = control_available(ex)
             controlled = weapon_checked = False
             last_hit_at = 0.0
@@ -455,6 +457,8 @@ def combat_melee(ex, state, entity, *, retreat_pos, timeout_ms=8000, radius=8,
                         after, killed = fresh, True
                         break
                     target = fresh
+                if guard is not None:
+                    st = guard(target)
                 if shield_raised:
                     shield_raised = _set_shield_guard(ex, state, False)
                 in_range = math.dist(_position(st["pos"]), target["pos"]) <= _CONTROL_MELEE_RANGE
@@ -475,9 +479,10 @@ def combat_melee(ex, state, entity, *, retreat_pos, timeout_ms=8000, radius=8,
                     if world_stamp(state.snapshot()) != world:
                         raise Replan("近战准备期间世界已改变")
                     burst = yield from control_chase_and_strike(
-                        ex, state, target["id"], target_name=bare(target["name"]), radius=control_radius,
+                        ex, state, target["id"], target_name=bare(target["name"]),
+                        radius=max(control_radius, guard_radius),
                         max_chase_dist=_CONTROL_MELEE_RANGE, max_swings=1 if legacy_hits else max_rounds,
-                        allow_crit=not kite, fallback=False, allow_snapshot=False, deadline=deadline,
+                        allow_crit=not kite, fallback=False, allow_snapshot=False, deadline=deadline, guard=guard,
                     )
                     if burst.reason == "unsupported_api":
                         can_control = False
@@ -492,14 +497,18 @@ def combat_melee(ex, state, entity, *, retreat_pos, timeout_ms=8000, radius=8,
                 if not controlled:
                     check_preempted(ex, state, epoch)
                     options = {"max_hits": legacy_hits} if legacy_hits else {}
+                    if guard is not None:
+                        options["chase"] = False  # Do not let the gateway pathfind off the verified flat lane.
                     try:
-                        receipt = ex.attack(target["id"], timeout_ms=burst_ms, stop_on=("death",), **options)
+                        receipt = ex.attack(target["id"], timeout_ms=burst_ms, stop_on=stop_on, **options)
                     except Replan as exc:
                         _translate_attack_replan(ex, state, target, exc)
                     yield rec("attack", receipt, entity_id=target["id"], tactic=resolved, **options)
                     check_interrupted(receipt)
                     after = _current_entity(ex, state, target, radius, required=False)
                     killed = _check_killed(receipt, after, require_receipt_killed=not legacy_hits)
+                if guard is not None:
+                    st = guard(after or target)
                 last_hit_at = time.monotonic()
                 if killed or not legacy_hits:
                     break
@@ -517,7 +526,7 @@ def combat_melee(ex, state, entity, *, retreat_pos, timeout_ms=8000, radius=8,
                             raise Replan("风筝近战未确认当前站位的后撤路径")
                         check_preempted(ex, state, epoch)
                         try:
-                            back_res = ex.control(back=True, ms=450, yaw=yaw, stop_on=("death",))
+                            back_res = ex.control(back=True, ms=450, yaw=yaw, stop_on=stop_on)
                         except (ApiError, Replan) as exc:
                             if failure(exc)[0] != "unsupported_api" or "抢占" in str(exc):
                                 raise
@@ -529,7 +538,7 @@ def combat_melee(ex, state, entity, *, retreat_pos, timeout_ms=8000, radius=8,
                     if not can_control and retreat_pos is not None:
                         pos = list(retreat_pos)
                         check_preempted(ex, state, epoch)
-                        mv = ex.move_to(pos=pos, rng=1, stop_on=("death",))
+                        mv = ex.move_to(pos=pos, rng=1, stop_on=stop_on)
                         yield rec("move_to", mv, tactic="kite_retreat", pos=pos)
                         check_interrupted(mv)
                 if after is not None:

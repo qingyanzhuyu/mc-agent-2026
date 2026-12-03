@@ -34,6 +34,10 @@ _IRON_PLUS_ARMOR = frozenset(
 )
 _CARDINAL = ((1, 0), (-1, 0), (0, 1), (0, -1))
 _SCAN_RADIUS = 20
+SOLO_HUNT_DISTANCE = 8
+SOLO_HUNT_CLEARANCE = 14
+SOLO_HUNT_SCAN_RADIUS = 24
+SOLO_HUNT_MOBS = frozenset(("zombie", "husk", "spider", "slime"))
 
 
 class UnsupportedCombatStart(Replan):
@@ -65,6 +69,7 @@ class Encounter:
     max_distance: int
     splash_radius: int
     open_field: bool = False
+    solo_hunt: bool = False
 
 
 def gate_reason(state, status, *, min_health: float = MIN_COMBAT_HEALTH):
@@ -181,6 +186,58 @@ def _live_hostile(entity) -> bool:
     return health is None or (type(health) in (int, float) and health > 0)
 
 
+def solo_hunt_area_clear(entities, origin, target):
+    if len(entities) >= 40:  # §3.5: a capped scan cannot prove isolation.
+        return False
+    for entity in entities:
+        if not _live_hostile(entity) or entity.get("id") == target["id"]:
+            continue
+        pos = _position(entity.get("pos"))
+        if min(math.dist(pos, origin), math.dist(pos, target["pos"])) <= SOLO_HUNT_CLEARANCE:
+            return False
+    return True
+
+
+def _read_solo_hostiles(ex):
+    try:
+        scan = ex.client.get_entities(radius=SOLO_HUNT_SCAN_RADIUS, types=["hostile"])
+    except ApiError as exc:
+        if exc.code != "not_ready":
+            raise
+        raise Replan("世界区块或实体加载尚未就绪（not_ready），暂缓战斗选怪") from exc
+    rows = scan.get("entities")
+    if scan.get("ready") is False or not isinstance(rows, list):
+        raise Replan("无法复核敌怪观测完整性")
+    if any(not isinstance(row, dict) or type(row.get("id")) is not int for row in rows):
+        raise Replan("无法复核敌怪观测完整性")
+    return rows
+
+
+def check_solo_hunt(ex, state, target, *, status=None, entities=None):
+    """Recheck before moves/swings and after one-hit bursts, including across cooldowns."""
+    if entities is None:
+        entities = _read_solo_hostiles(ex)
+        status = state.refresh_status(ex.client, max_age_s=0)
+    if type(status.get("health")) in (int, float) and status["health"] < 12:
+        card_hit("C-510", "开阔地猎怪生命低于 12，中止追击")
+        raise Replan("开阔地交战生命低于 12，停止追击")
+    if reason := gate_reason(state, status, min_health=12):
+        raise Replan(reason)
+    current = next((row for row in entities if row.get("id") == target["id"]), None)
+    nearest = status.get("nearest_hostile") or {}
+    distance = nearest.get("dist")
+    if (type(distance) in (int, float) and distance <= SOLO_HUNT_CLEARANCE
+            and type(nearest.get("id")) is int and nearest["id"] != target["id"]):
+        card_hit("C-510", "状态发现 14 格内第二只敌怪，中止开阔地追击")
+        raise Replan("状态发现 14 格内第二只敌怪，停止追击")
+    if not solo_hunt_area_clear(entities, status["pos"], current or target):
+        card_hit("C-510", "开阔地猎怪失去落单条件，中止追击")
+        raise Replan("无法确认落单：扫描饱和或 14 格内有第二只敌怪，停止追击")
+    if current is not None and math.dist(status["pos"], current["pos"]) > SOLO_HUNT_DISTANCE:
+        raise Replan("开阔地猎怪超出短程追击范围")
+    return status
+
+
 def _hostiles_near(entities, target_id, origin):
     return any(entity["id"] != target_id and entity.get("type") == "hostile"
                and math.dist(_position(entity["pos"]), origin) <= 6 for entity in entities)
@@ -246,18 +303,23 @@ def _clear_shot(ex, state, scene, entities):
         entities, target_id, scene.origin, scene.aim, scene.splash_radius)
 
 
-def _observe(ex, state, previous=None, *, check_start_support=False):
+def _observe(ex, state, previous=None, *, check_start_support=False, hostiles_only=False):
     origin = _safe_status(ex, state, previous, stay=True, check_start_support=check_start_support)
-    observed = scan_entities(ex, state, radius=_SCAN_RADIUS)
-    if observed.get("ready") is False:
-        raise Replan("世界区块或实体加载尚未就绪（not_ready），暂缓战斗选怪")
-    echoed = state.snapshot()
+    if hostiles_only:
+        rows = _read_solo_hostiles(ex)
+        echoed = state.refresh_status(ex.client, max_age_s=0)
+    else:
+        observed = scan_entities(ex, state, radius=_SCAN_RADIUS)
+        rows = observed["entities"]
+        echoed = state.snapshot()
+        if observed.get("ready") is False:
+            raise Replan("世界区块或实体加载尚未就绪（not_ready），暂缓战斗选怪")
     if (
         echoed.get("dimension") != origin["dimension"] or echoed.get("alive") is not True
         or echoed.get("health", -1) < origin["health"] or _cell(echoed["pos"]) != _cell(origin["pos"])
     ):
         raise Replan("实体复查时站位或生命已变化")
-    return origin, observed["entities"]
+    return origin, rows
 
 
 def _no_entity(description, missing, wake_on="chunk_moved"):
@@ -268,7 +330,7 @@ def _no_entity(description, missing, wake_on="chunk_moved"):
 def find_encounter(ex, state, origin, entities, predicate, *, max_distance, aimed=False,
                    backstops=(), min_distance=2, splash_radius=0, rank_key=None,
                    target_isolation_radius=0.0, max_pack_size=0,
-                   allow_open_field_mobs: Collection[str] = ()):
+                   allow_open_field_mobs: Collection[str] = (), allow_solo_hunt=False, solo_only=False):
     candidates = [entity for entity in entities if predicate(entity)]
     if rank_key is not None:
         candidates.sort(key=lambda entity: rank_key(entity, origin["pos"]))
@@ -289,16 +351,24 @@ def find_encounter(ex, state, origin, entities, predicate, *, max_distance, aime
                 continue
             if max_pack_size > 0 and _hostile_pack_size(entities, _position(target["pos"])) >= max_pack_size:
                 continue
-        retreat = _retreat(ex, origin, aim)
-        open_field = False
-        if retreat is None and target is not None and bare(target.get("name")) in allow_open_field_mobs:
+        retreat = None if solo_only else _retreat(ex, origin, aim)
+        open_field = solo_hunt = False
+        name = bare(target.get("name")) if target else ""
+        if retreat is None and not solo_only and name in allow_open_field_mobs:
             retreat = _open_retreat(ex, origin, aim)
-            if retreat is not None:
-                open_field = True
+            open_field = retreat is not None
+        if (retreat is None and allow_solo_hunt and target is not None
+                and name in SOLO_HUNT_MOBS
+                and not gate_reason(state, origin, min_health=16)
+                and math.dist(origin["pos"], target["pos"]) <= SOLO_HUNT_DISTANCE
+                and solo_hunt_area_clear(entities, origin["pos"], target)
+                and _retreat_clear(ex, origin["pos"], target["pos"], max_distance=SOLO_HUNT_DISTANCE)):
+            retreat = _open_retreat(ex, origin, aim)
+            open_field = solo_hunt = retreat is not None
         if retreat is None:
             continue
         scene = Encounter(origin, retreat, target, aim, min_distance, max_distance, splash_radius,
-                          open_field=open_field)
+                          open_field=open_field, solo_hunt=solo_hunt)
         if not aimed or _clear_shot(ex, state, scene, entities):
             return scene, bool(candidates)
     return None, bool(candidates)
@@ -306,7 +376,8 @@ def find_encounter(ex, state, origin, entities, predicate, *, max_distance, aime
 
 def select_encounter(ex, state, predicate, *, description, missing, night_source=False,
                      check_start_support=False, wake_on=None, **options):
-    origin, entities = _observe(ex, state, check_start_support=check_start_support)
+    origin, entities = _observe(ex, state, check_start_support=check_start_support,
+                                hostiles_only=options.get("allow_solo_hunt", False))
     scene, has_candidates = find_encounter(ex, state, origin, entities, predicate, **options)
     if scene is not None:
         return scene
@@ -319,7 +390,7 @@ def _backstop_present(ex, origin, aim):
 
 
 def refresh_encounter(ex, state, scene, *, aimed=False):
-    origin, entities = _observe(ex, state, scene.origin)
+    origin, entities = _observe(ex, state, scene.origin, hostiles_only=scene.solo_hunt)
     target = scene.target
     if target is not None:
         target = next((entity for entity in entities if entity["id"] == scene.target["id"]
@@ -330,6 +401,12 @@ def refresh_encounter(ex, state, scene, *, aimed=False):
             raise Replan("交战目标已离开视野或死亡，停止动作")
     aim = _aim(target) if target is not None else scene.aim
     target_id = target["id"] if target else None
+    if scene.solo_hunt:
+        check_solo_hunt(ex, state, target, status=origin, entities=entities)
+        if origin["health"] < 16 or not _retreat_clear(
+            ex, origin["pos"], target["pos"], max_distance=SOLO_HUNT_DISTANCE
+        ):
+            raise Replan("开阔地交战前未确认 16 点生命和同高接战路线")
     if _hostiles_near(entities, target_id, origin["pos"]):
         crowd = crowd_melee_hostiles(entities, origin["pos"], radius=5.0)
         if len(crowd) >= 2:
@@ -342,7 +419,7 @@ def refresh_encounter(ex, state, scene, *, aimed=False):
     ):
         raise Replan("交战距离、旁侧敌对或掩体退路已变化")
     current = Encounter(origin, scene.retreat, target, aim, scene.min_distance,
-                        scene.max_distance, scene.splash_radius, open_field=scene.open_field)
+                        scene.max_distance, scene.splash_radius, open_field=scene.open_field, solo_hunt=scene.solo_hunt)
     if aimed and not _clear_shot(ex, state, current, entities):
         raise Replan("射界不再安全")
     return current

@@ -678,11 +678,11 @@ class TestSurvivalPolicyLayer(unittest.TestCase):
             self.assertIsNotNone(dec.skill)
             self.assertEqual(dec.skill.name, "sleep_in_bed")
 
-        # Does NOT trigger sleep_in_bed when hostile <= 12 (dist=11.0 falls back to relaxed night_shelter)
+        # A hostile inside sleep clearance still blocks the sleep fast path.
         st_near_mob = _make_state(
             items={"white_bed": 1, "cooked_beef": 4},
             is_day=False,
-            nearest_hostile={"name": "zombie", "dist": 11.0},
+            nearest_hostile={"name": "zombie", "dist": 8.0},
         )
         dec_near = RulePlanner(min_verified="offline").choose_survival_or_safe_mode(st_near_mob)
         if dec_near is not None and dec_near.skill is not None:
