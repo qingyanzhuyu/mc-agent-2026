@@ -1,13 +1,18 @@
-"""Offline regressions for main-loop startup."""
+"""Offline regressions for main-loop startup and stall recovery."""
 import tempfile
 import unittest
 from unittest.mock import patch
 
 from mcagent.client import ApiError
-from mcagent.loop import CampaignPlanner, LoopConfig, MainLoop, SoakObserver
+from mcagent.loop import CampaignPlanner, GoalSpec, LoopConfig, MainLoop, SoakObserver
 from mcagent.loop.policy import PlanDecision
-from mcagent.runtime import State
+from mcagent.loop.starter_skills import ScoutIsland
+from mcagent.runtime import EnvBlocked, State
+from mcagent.skills import Param, Skill, rec
+from mcagent.skills import base as skill_base
+from mcagent.skills.survey import SurveyIsland
 from mcagent.skills.testing import CountingExecutor
+from tests.test_cooldown_state_machine import _FakeClock
 from tests.test_loop_soak import RichGridWorld
 
 
@@ -43,3 +48,129 @@ class TestCampaignStartupAdvancements(unittest.TestCase):
             with patch.object(planner, "select", side_effect=select) as first_select:
                 loop.run()
         first_select.assert_called_once()
+
+
+class TestTier3EnvironmentRecovery(unittest.TestCase):
+    def setUp(self):
+        self.clock = _FakeClock(initial=0.0)
+        self.world = RichGridWorld(blocks={(0, 63, 0): "grass_block", (1, 64, 0): "oak_log"})
+        self.world.st.update(dimension="overworld", time_of_day=1000, is_day=True)
+        self.ex, self.state = self.world.session()
+
+    def run_loop(self, planner, *, max_seconds, sleep=None):
+        cfg = LoopConfig(max_seconds=max_seconds, idle_sleep_s=1.0, enable_monitor=False,
+                         enable_roadside_scan=False)
+        loop = MainLoop(self.world, self.state, self.ex, planner, config=cfg,
+                        clock=self.clock, sleep=sleep or self.clock.sleep, log=lambda *_: None)
+        with (patch("mcagent.loop.engine.time.monotonic", self.clock),
+              patch("mcagent.skills.base.time.time", self.clock),
+              patch.dict(skill_base._COOLDOWN, clear=True)):
+            return loop.run()
+
+    def test_abandons_two_blocked_goals_then_dispatches_available_wood(self):
+        armor_goals = ("obtain_armor", "deflect_arrow")
+
+        class _Acquire(Skill):
+            name = "get_iron_gear"
+            goal = "test:iron_gear:{item}"
+            params = {"item": Param(str, "装备")}
+
+        class _CollectWood(Skill):
+            name = "gather_wood"
+            goal = "test:wood"
+            params = {"count": Param(int, "数量", default=1)}
+
+            def can_start(self, state):
+                # The alternative becomes available once both blocked goals are dropped.
+                return not state.count("oak_log") and set(armor_goals) <= planner.rules._abandoned_goals
+
+            def run(self, ex, _state):
+                yield rec("dig", ex.dig((1, 64, 0)))
+
+        gear = tuple(zip(armor_goals, ("iron_chestplate", "shield")))
+        ledger = tuple(
+            GoalSpec(gid, gid, "T1", 5, _Acquire.name, skill_args=(("item", item),),
+                     done_items=(f"{item}>=1",), stage="graduated")
+            for gid, item in gear
+        ) + (GoalSpec("collect_wood", "收集木料", "T1", 5, _CollectWood.name,
+                      done_items=("oak_log>=1",), stage="graduated"),)
+        planner = CampaignPlanner(
+            strategy="legacy", ledger=ledger, clock=self.clock,
+            registry={cls.name: cls for cls in (_Acquire, _CollectWood, ScoutIsland, SurveyIsland)},
+        )
+        for skill, predicate in (
+            *((_Acquire(item=item), "reachable_iron_route") for _, item in gear),
+            (ScoutIsland(radius=36), "scout_route"),
+            (SurveyIsland(radius=48, sectors=1), "survey_route"),
+        ):
+            planner.record_environment_block(
+                skill, EnvBlocked("当前区块无路线", missing_predicate=predicate,
+                                  searched_volume="当前区块", wake_on="chunk_moved"), self.state,
+            )
+
+        result = self.run_loop(planner, max_seconds=10.0)
+
+        self.assertEqual(planner.rules._abandoned_goals, set(armor_goals))
+        self.assertEqual(result.skills_completed, 1)
+        self.assertEqual(self.world.items.get("oak_log"), 1)
+
+    def test_locked_tier3_retries_relocation_at_60s_then_waits_90s_if_unavailable(self):
+        self.check_relocation_backoff(overnight=False)
+
+    def test_night_breaks_continuous_daytime_environment_idle(self):
+        self.check_relocation_backoff(overnight=True)
+
+    def check_relocation_backoff(self, overnight):
+        first_retry = 140.0 if overnight else 60.0
+        second_retry = first_retry + 90.0
+        moved = []
+        clock = self.clock
+
+        class _Scout(Skill):
+            name = "scout_island"
+            goal = "test:relocate_c443"
+            params = {"radius": Param(int, "半径", default=36)}
+
+            def can_start(self, _state):
+                return clock() > first_retry
+
+            def run(self, ex, _state):
+                moved.append(clock())
+                yield rec("move_to", ex.move_to(x=8, z=0))
+
+        goals = tuple(f"blocked_{i}" for i in range(7))
+        planner = CampaignPlanner(
+            clock=self.clock, registry={_Scout.name: _Scout},
+            ledger=tuple(GoalSpec(gid, gid, "T1", 5, _Scout.name,
+                                  done_items=("iron_ingot>=1",), stage="graduated") for gid in goals),
+        )
+
+        def select(_state, _failures):
+            if moved:
+                return PlanDecision(None, "idle", "已外迁", stop_episode=True)
+            gid = next((g for g in goals if g not in planner.rules._abandoned_goals), goals[-1])
+            return PlanDecision(None, "idle", "因环境挂起，无可用外迁", env_stalled=True, blocked_goal_id=gid)
+
+        def sleep(seconds):
+            self.clock.sleep(seconds)
+            if overnight:
+                night = 40.0 <= self.clock() < 80.0
+                self.world.st.update(time_of_day=15000 if night else 1000, is_day=not night)
+            if self.clock() == first_retry + 1:
+                _Scout().mark_failed(cooldown_s=300.0)
+
+        attempts = []
+        make_relocate = planner.make_relocate_skill
+
+        def relocate(state):
+            attempts.append(self.clock())
+            return make_relocate(state)
+
+        with patch.object(planner, "select", side_effect=select), \
+             patch.object(planner, "make_relocate_skill", side_effect=relocate):
+            result = self.run_loop(planner, max_seconds=second_retry + 10, sleep=sleep)
+
+        self.assertEqual(planner.rules._abandoned_goals, set(goals[:6]))
+        self.assertEqual(attempts, [1.0, first_retry, second_retry])
+        self.assertEqual(moved, [second_retry])
+        self.assertEqual(result.skills_completed, 1)

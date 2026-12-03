@@ -430,9 +430,11 @@ class CooldownStateMachineTests(unittest.TestCase):
                     ledger=goals + extra_goals, clock=clock,
                 )
                 for skill in (_Collect(gem="emerald"), _Collect(gem="diamond"), _Scout(), _Survey()):
+                    # Diamond waits for a changed worksite rather than competing for Tier 3 stop-loss.
+                    wake_on = "cell_inventory_or_night_changed" if skill.goal == "acq:diamond" else "chunk_moved"
                     planner.record_environment_block(
                         skill, EnvBlocked("当前区块无法抵达", missing_predicate=skill.goal,
-                                          searched_volume="当前区块", wake_on="chunk_moved"), state,
+                                          searched_volume="当前区块", wake_on=wake_on), state,
                     )
                 stop_loss_at = []
 

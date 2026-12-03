@@ -35,7 +35,7 @@ from ..skills.furnace_lease import lease_book_for
 from ..skills.iron import SmeltIron, SmeltSafetyInterrupted
 from ..skills.items import bare, is_safe_solid_floor
 from ..skills.mine_return import observe_mine_exit_recovery
-from ..skills.night_shelter import SHELTER_DAWN_TICK, is_night_pickaxe_window
+from ..skills.night_shelter import SHELTER_DAWN_TICK, is_night_pickaxe_window, is_night_shelter_window
 from ..skills.ore_ledger import ores_for_dimension, record_ore_observations
 from ..skills.shelter_work import clear_shelter_mining_safety_pause
 from ..skills.sightline import block_cell
@@ -101,6 +101,9 @@ _RADAR_CELL_SIZE = 32
 _RADAR_Y_OFFSET = _RADAR_CELL_SIZE // 2  # Keep the usual surface band (Y=48..79) together.
 _RadarCell = tuple[str, int, int, int]  # Dimension, X/Y/Z grids; the exploration map stays 2D.
 _SAFETY_RECHECK_S = 0.25
+_TIER3_MAX_ABANDONED_GOALS = 6
+_TIER3_ESCAPE_IDLE_S = 60.0
+_TIER3_ESCAPE_BACKOFF_S = 90.0
 
 
 _ESCAPE_PROGRESS_SKILLS = frozenset({"scout_island", "survey_island", "emergency_escape"})
@@ -260,6 +263,9 @@ class MainLoop:
         self.failure_tier_state: str = "normal"
         self.failure_escalations: list[str] = []
         self._relocated_cells: set[tuple[str, int, int]] = set()
+        self._tier3_abandoned_goals: set[str] = set()
+        self._tier3_env_idle_since: Optional[float] = None
+        self._tier3_last_escape_at: float = -math.inf
         self._checkpoint_achieved_goals: set[str] = set()
         self._checkpoint_lease_signature: tuple[tuple, ...] = ()
         self._last_roadside_scan_at: float = float(self._clock())
@@ -504,7 +510,7 @@ class MainLoop:
             notify(stalled)
 
     def _reset_failure_tier(self, pos: Optional[tuple[float, float, float]] = None) -> None:
-        if self._failure_tier == 3:
+        if self._failure_tier == 3 or self._tier3_abandoned_goals:
             self._set_cooldown_stalled(False)
         self._idle_spin_count = 0
         self._idle_spin_pos = pos
@@ -512,6 +518,34 @@ class MainLoop:
         self._failure_tier_pos = pos
         self._failure_tier_scope = None
         self.failure_tier_state = "normal"
+        self._tier3_abandoned_goals.clear()
+        self._tier3_env_idle_since = None
+        self._tier3_last_escape_at = -math.inf
+
+    def _retry_tier3_relocation(self, decision: PlanDecision) -> PlanDecision:
+        if not getattr(decision, "env_stalled", False) or self.state.in_safe_mode or is_night_shelter_window(self.state.st):
+            self._tier3_env_idle_since = None
+            return decision
+        now = self._clock()
+        if self._tier3_env_idle_since is None:
+            self._tier3_env_idle_since = now
+        if (
+            self._failure_tier != 3
+            or now - self._tier3_env_idle_since < _TIER3_ESCAPE_IDLE_S
+            or now - self._tier3_last_escape_at < _TIER3_ESCAPE_BACKOFF_S
+        ):
+            return decision
+
+        self._tier3_last_escape_at = now  # No available skill also consumes this attempt.
+        self._relocated_cells.discard(self._cell_key(self.state))
+        card_hit("C-443", "白天环境停滞满 60 秒，放开同格外迁限制并尝试脱困")
+        make_relocate = getattr(self.planner, "make_relocate_skill", None)
+        # The factory clears tactical cooldowns (including relocation) after its safety guards.
+        skill = make_relocate(self.state) if callable(make_relocate) else None
+        self.log(f"[loop] Tier 3 白天长停滞外迁: {skill if skill is not None else '仍无可用外迁'}")
+        if skill is None:
+            return decision
+        return PlanDecision(skill, "rule", f"Tier 3 白天长停滞外迁: {decision.reason}")
 
     def _escape_scope(self) -> Optional[_WorldScope]:
         st = self.state.st
@@ -1586,6 +1620,7 @@ class MainLoop:
             )
 
     def _end_dispatch_idle(self, reason: str) -> None:
+        self._tier3_env_idle_since = None
         if (finish := getattr(self.observer, "end_dispatch_idle", None)) is not None:
             finish(self.state, reason)
 
@@ -1819,6 +1854,7 @@ class MainLoop:
                         stop_reason = "goal_stopped_out"
                         break
 
+                    decision = self._retry_tier3_relocation(decision)
                     env_stalled = getattr(decision, "env_stalled", False)
                     is_cooldown_idle = (
                         not self.state.in_safe_mode
@@ -1877,7 +1913,7 @@ class MainLoop:
                             if decision.skill is None:
                                 self._failure_tier = 3
                                 self.failure_tier_state = "goal_abandoned"
-                                self.failure_escalations.append("goal_abandoned")
+                                self._idle_spin_count = 0
                                 target_gid = blocked_gid
                                 if not target_gid:
                                     cur_obj = getattr(self.planner, "current_objective", None)
@@ -1887,16 +1923,24 @@ class MainLoop:
                                     ranked = self.planner.rules._rank(self.state)
                                     if ranked:
                                         target_gid = ranked[0].step_goal.id
-                                abandon_fn = getattr(self.planner, "abandon_goal", None)
-                                abandoned = abandon_fn(target_gid, state=self.state) if (callable(abandon_fn) and target_gid) else False
-                                # 本次同位停滞已止损；保留其他技能冷却，让规划器正常切换候选。
-                                self._set_cooldown_stalled(True)
-                                self.log(f"[loop] {idle_kind} -> Tier 3 goal_abandoned: target={target_gid} abandoned={abandoned}")
-                                self._idle_spin_count = 0
-                                if abandoned:
-                                    if env_stalled:
-                                        card_hit("C-340", f"Tier 3 止损环境挂起目标 {target_gid}")
-                                    continue
+                                if (
+                                    target_gid not in self._tier3_abandoned_goals
+                                    and len(self._tier3_abandoned_goals) < _TIER3_MAX_ABANDONED_GOALS
+                                ):
+                                    self.failure_escalations.append("goal_abandoned")
+                                    abandon_fn = getattr(self.planner, "abandon_goal", None)
+                                    abandoned = bool(target_gid and callable(abandon_fn) and abandon_fn(target_gid, state=self.state))
+                                    # 保留其他技能冷却，让规划器正常切换候选。
+                                    self._set_cooldown_stalled(True)
+                                    self.log(f"[loop] {idle_kind} -> Tier 3 goal_abandoned: target={target_gid} abandoned={abandoned}")
+                                    if abandoned and target_gid:
+                                        self._tier3_abandoned_goals.add(target_gid)
+                                        if len(self._tier3_abandoned_goals) < _TIER3_MAX_ABANDONED_GOALS:
+                                            self._failure_tier = 2
+                                            card_hit("C-443", f"已止损 {target_gid}，同位仍允许切换不同的挂起目标")
+                                        if env_stalled:
+                                            card_hit("C-340", f"Tier 3 止损环境挂起目标 {target_gid}")
+                                        continue
                                 exhausted_fn = getattr(getattr(self.planner, "rules", None), "targets_exhausted", None)
                                 if callable(exhausted_fn) and exhausted_fn(self.state):
                                     stop_reason = "goal_stopped_out"
@@ -1918,6 +1962,7 @@ class MainLoop:
                             stop_reason = f"idle:{decision.reason}"
                             break
                         continue
+                self._tier3_env_idle_since = None
                 # Selection can run while the monitor publishes a new status.
                 if self._defer_unready_dispatch(pre_inv_fp):
                     if callable(release := getattr(self.planner, "release_skill_materials", None)):
