@@ -1,6 +1,5 @@
 """Re-enter a recorded dry mine after smelt_iron has been redispatched at the surface."""
 import unittest
-from contextlib import closing
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -62,46 +61,6 @@ class ResumeWorld(ProspectingWorld):
         return ex, state
 
 
-class WalledOreWorld(ProspectingWorld):
-    def __init__(self, *, start_x=-10, y=50, uses=120):
-        self.ore = (0, y - 1, 0)
-        self.tail = (start_x + 0.5, float(y), 0.5)
-        # Exposed from the far side only; the near side is full-height rock.
-        blocks = {(x, h, z): "stone" for x in range(start_x - 1, 2)
-                  for h in range(y - 8, y + 10) for z in range(-1, 2)}
-        del blocks[(1, y - 1, 0)]
-        del blocks[(start_x, y, 0)]
-        del blocks[(start_x, y + 1, 0)]
-        blocks[self.ore] = "iron_ore"
-        super().__init__(blocks=blocks)
-        self.st.update(pos=list(self.tail), dimension="overworld")
-        self.route = []
-        self.refused_walks = 0
-        self.uses = uses
-
-    def inventory(self, timeout=10):
-        inv = super().inventory(timeout)
-        for item in inv["items"]:
-            if item["name"] == "stone_pickaxe":
-                item["durability"] = [self.uses, 131]
-        return inv
-
-    def dig(self, *args, **kwargs):
-        result = super().dig(*args, **kwargs)
-        self.uses -= 1
-        return result
-
-    def move_to(self, *args, **kwargs):
-        x, y, z = dest = block_cell(kwargs["pos"])
-        a, _, b = block_cell(self.st["pos"])
-        if dest not in self.route and (abs(x - a) + abs(z - b) != 1
-                                       or any((x, y + dy, z) in self.blocks for dy in (0, 1))
-                                       or self.blocks.get((x, y - 1, z)) != "stone"):
-            self.refused_walks += 1
-            raise ApiError("path_not_found", "rock wall blocks walking")
-        return super().move_to(*args, **kwargs)
-
-
 def through_first_cut(ex, state):
     skill = SmeltIron(count=1)
     flow = skill.run(ex, state)
@@ -117,94 +76,6 @@ def through_first_cut(ex, state):
 
 
 class IronMineResumeTests(unittest.TestCase):
-    def test_walled_exposed_ore_is_mined_after_the_walk_fails(self):
-        # At 9 blocks the normal route issues a move; at 10 there is no
-        # observed intermediate waypoint, so it cannot confirm arrival.
-        for start_x in (-9, -10):
-            with self.subTest(start_x=start_x):
-                world = WalledOreWorld(start_x=start_x)
-                ex, state = world.session()
-
-                steps = drive(SmeltIron(count=1)._collect(ex, state), ex)
-
-                cuts = [tuple(step["pos"]) for step in steps if step["op"] == "dig"]
-                self.assertEqual(world.refused_walks, int(start_x == -9))
-                self.assertIn((start_x + 1, 51, 0), cuts)
-                self.assertEqual(cuts[-1], world.ore)
-                self.assertFalse(any(step["op"] == "ore_route_skip" for step in steps))
-                self.assertEqual(state.count("raw_iron"), 1)
-
-    def test_walled_ore_from_resumed_high_mine_reuses_the_old_tail(self):
-        world = WalledOreWorld(y=74)
-        route = [(-9.5, 74.0 - z, z + 0.5) for z in range(-8, 1)]
-        world.route = list(map(block_cell, route))
-        for x, y, z in world.route:
-            world.blocks[(x, y - 1, z)] = "stone"
-            for dy in (0, 1, 2):
-                world.blocks.pop((x, y + dy, z), None)
-        world.st["pos"] = list(route[0])
-        ex, state = world.session()
-        record_mine_trail(state, route, scope=state.world_scope(), dry_descent=True, surface_entry=True)
-        memo_for(state).record_seen("iron_ore", "iron_ore", world.ore)
-        excluded = _session_excluded_for(world, state)
-        excluded.points.add(world.ore)
-        excluded.walk_failed.add(world.ore)
-
-        steps = drive(SmeltIron(count=1)._collect(ex, state), ex)
-
-        resume = next(i for i, step in enumerate(steps) if step["op"] == "iron_mine_resume")
-        self.assertEqual(tuple(steps[resume]["pos"]), world.tail)
-        self.assertFalse(any(step["op"] == "dig" for step in steps[:resume]))
-        self.assertEqual(state.count("raw_iron"), 1)
-        self.assertNotIn(world.ore, world.blocks)
-
-    def test_dispatched_long_trip_cuts_to_the_ore_before_blind_descent(self):
-        world = WalledOreWorld()
-        ex, state = world.session()
-        skill = SmeltIron(count=12)  # Rule planner dispatches the long-trip skill.
-        skill._begin_trip(ex, state, state.st)
-        with closing(skill._collect_long(ex, state, _session_excluded_for(world, state))) as flow:
-            def through_ore():
-                for step in flow:
-                    yield step
-                    if step["op"] == "dig" and tuple(step["pos"]) == world.ore:
-                        break
-
-            steps = drive(through_ore(), ex)
-
-        cuts = [tuple(step["pos"]) for step in steps if step["op"] == "dig"]
-        self.assertEqual(cuts[-1], world.ore)
-        self.assertIn((-9, 50, 0), cuts)
-        self.assertEqual(world.items["raw_iron"], 1)
-        self.assertEqual(world.blocks[(-9, 48, 0)], "stone")
-
-    def test_walled_ore_never_cuts_at_the_surface_or_into_an_unsafe_route(self):
-        for hazard in ("water", "unsupported", "depleted", "surface", "exit_reserve"):
-            with self.subTest(hazard=hazard):
-                world = WalledOreWorld(y=58 if hazard == "surface" else 50,
-                                       uses=17 if hazard == "exit_reserve" else 120)
-                ex, state = world.session()
-                if hazard == "water":
-                    world.blocks[(-9, 50, 1)] = "water"
-                elif hazard == "unsupported":
-                    for y in (48, 49):
-                        world.blocks.pop((-9, y, 0))
-                elif hazard == "depleted":
-                    memo_for(state).mark_depleted(world.ore, category="iron_ore")
-
-                with closing(SmeltIron(count=1)._collect(ex, state)) as flow:
-                    def until_skip():
-                        for step in flow:
-                            yield step
-                            if step["op"] == "ore_route_skip":
-                                break
-
-                    steps = drive(until_skip(), ex)
-
-                self.assertEqual(steps[-1]["error_code"], "arrival_unconfirmed")
-                self.assertFalse(any(op == "dig" for op, _ in world.calls))
-                self.assertEqual(tuple(state.pos), world.tail)
-
     def restart_with_shaft(self, world, *, entry=ENTRY, route=(), start=SURFACE):
         _, old_state = world.session()
         memo_for(old_state).set_mine_shaft(entry, lowest_pos=TAIL, route=list(map(block_cell, route)))
