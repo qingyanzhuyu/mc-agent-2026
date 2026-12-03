@@ -16,7 +16,7 @@ from mcagent.skills.testing import drive
 from mcagent.skills.voxel_cache import voxel_cache_for
 from mcagent.skills.world_memo import memo_for
 
-from test_iron import ProspectingWorld
+from tests.test_iron import ProspectingWorld  # card_hit: 无（仅修复单测导入）
 
 ENTRY = (0.5, 96.0, 0.5)
 TRAIL = [(x + 0.5, float(96 - x), 0.5) for x in range(23)]
