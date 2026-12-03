@@ -639,8 +639,8 @@ def is_underground_in_mine(ex: Executor, state: State) -> bool:
     return _natural_mine_roof(ex, pos) is True
 
 
-def is_in_known_mine(state: State, pos: Sequence[float]) -> bool:
-    """仅凭主世界矿道/深度记录确认地下，不发观察请求。"""
+def is_in_known_mine(state: State, pos: Sequence[float], *, recorded_only: bool = False) -> bool:
+    """凭矿道/深度确认地下；试算落点时只读已知矿道，不按假想站位裁剪返程记录。"""
     cx, cy, cz = block_cell(pos)
     memo = memo_for(state)
 
@@ -650,17 +650,21 @@ def is_in_known_mine(state: State, pos: Sequence[float]) -> bool:
         sx, sy, sz = shaft["entry"]
         hx, hz = shaft["heading"]
         depth = sy - cy
-        if shaft["lowest_y"] <= cy < sy and (
+        if recorded_only and (route := shaft.get("route")):
+            if cy < sy and [cx, cy, cz] in route:
+                return True
+        elif shaft["lowest_y"] <= cy < sy and (
             (cx, cz) == (sx + depth * hx, sz + depth * hz) or [cx, cy, cz] == shaft["lowest_pos"]
         ):
             return True
-    _local_mine_trails(state, pos)  # Retire out-of-range return trails without discarding dry reentry routes.
+    if not recorded_only:
+        _local_mine_trails(state, pos)  # Retire out-of-range return trails without discarding dry reentry routes.
     if any((shelter or pos[1] < trail[0][1]) and any(block_cell(pt) == (cx, cy, cz) for pt in trail[1:])
            for shelter in (False, True) for trail in recorded_mine_waypoints(state, shelter=shelter)):
         return True
 
     py = float(pos[1])
-    if py <= 56.0:
+    if not recorded_only and py <= 56.0:
         ref_y = _reference_surface_y(state, "overworld", _return_trail(state, pos))
         if ref_y is not None and py <= ref_y - 8.0:
             return True
