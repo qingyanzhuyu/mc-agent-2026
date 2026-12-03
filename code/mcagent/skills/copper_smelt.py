@@ -37,6 +37,7 @@ _STONE = _ingredient_items(_STONE_INGREDIENT)
 _PICKUP_RADIUS = 48
 _WAIT_RADIUS = 16
 _PICKUP_PAUSE = 60
+_SHELTER_PICKUP_PAUSE = 600
 _PICKUP_ROUTE_PAUSES = (_PICKUP_PAUSE, 600, 1200, 2400)
 _LOAD_PAUSE = 45
 _REPEATED_FAILURE_PAUSE = 180
@@ -47,6 +48,7 @@ _POST_IRON_GOALS = frozenset({
     "mine_diamond", "shiny_gear", "prep_diamond_pickaxe", "form_obsidian", "enter_the_nether",
 })
 _pickup_backoffs: WeakKeyDictionary = WeakKeyDictionary()
+_shelter_pickup_backoffs: WeakKeyDictionary = WeakKeyDictionary()
 _load_backoffs: WeakKeyDictionary = WeakKeyDictionary()
 
 
@@ -112,7 +114,35 @@ def _remote_pickup_block(st, deficit):
     return ""
 
 
+def _shelter_station(shelter, pos):
+    return any(tuple(cell) == pos for cell in shelter.get("work_stations", {}).values())
+
+
+def _shelter_pickup_delays(state, scope, origin, shelter):
+    if (entry := _shelter_pickup_backoffs.get(state)) is not None:
+        key, delays = entry
+        if shelter is not None and key == (scope, origin, shelter.get("entered_at")):
+            return delays
+        _shelter_pickup_backoffs.pop(state, None)
+    return None
+
+
+def _defer_shelter_pickup(state, scope, lease, origin, shelter):
+    if _shelter_station(shelter, lease.pos):
+        _defer_pickup(state, scope, lease, origin)
+    else:
+        delays = _shelter_pickup_delays(state, scope, origin, shelter)
+        if delays is None:
+            delays = {}
+            _shelter_pickup_backoffs[state] = ((scope, origin, shelter.get("entered_at")), delays)
+        delays[lease.pos] = monotonic() + _SHELTER_PICKUP_PAUSE
+    raise Replan("避难所内铜炉不可原地交互")
+
+
 def _work(state, st, *, mark_remote_gate=False, local_pickup_only=False):
+    shelter = shelter_at_stance(state, st)
+    if shelter is None:
+        _shelter_pickup_backoffs.pop(state, None)
     if state.inventory_dirty or not copper_work_safe(state, st):
         return None, 0
     if has_outgrown_copper(state):
@@ -124,16 +154,20 @@ def _work(state, st, *, mark_remote_gate=False, local_pickup_only=False):
     scope = state.world_scope()
     dim = scope[0]
     book = lease_book_for(state)
-    shelter = shelter_at_stance(state, st)
     origin = block_cell(st["pos"])
     now = monotonic()
     delays = _pickup_backoffs.get(state, {})
+    shelter_delays = _shelter_pickup_delays(state, scope, origin, shelter)
     deficit = _copper_deficit(state)
     denied_remote = ""
     remote = None
     for lease in book.ready_leases(dimension=dim):
         if (lease.consumer != COPPER_BATCH or delays.get((scope, lease.pos, None), 0) > now
                 or delays.get((scope, lease.pos, origin), 0) > now):
+            continue
+        if (shelter_delays and shelter_delays.get(lease.pos, 0) > now
+                and not _shelter_station(shelter, lease.pos)):
+            card_hit("C-587", "同一避难站位跳过已确认不可原地交互的墙外铜炉")
             continue
         distance = eye_to_block_dist(st, lease.pos)
         if distance <= STATION_EYE_REACH:
@@ -341,13 +375,12 @@ def _pickup(ex, state, st, lease, scope, epoch, *, local_pickup_only):
     origin = block_cell(st["pos"])
     stationary = _reachable(ex, st, lease.pos)
     if not stationary:
+        if (shelter := shelter_at_stance(state, st)) is not None:
+            _defer_shelter_pickup(state, scope, lease, origin, shelter)
         if local_pickup_only:
             _defer_pickup(state, scope, lease, origin)
             card_hit("C-473", "主目标期间近场铜炉被挡，不为收铜移动")
             raise Replan("近场铜炉不能原地交互，不打断主目标绕路")
-        if shelter_at_stance(state, st) is not None:
-            _defer_pickup(state, scope, lease, origin)
-            raise Replan("避难所内铜炉不可原地交互")
         if reason := _remote_pickup_block(st, _copper_deficit(state)):
             _defer_pickup(state, scope, lease, origin)
             raise Replan(f"{reason}，不绕路回收铜炉")
@@ -365,13 +398,12 @@ def _pickup(ex, state, st, lease, scope, epoch, *, local_pickup_only):
         distance = eye_to_block_dist(st, lease.pos)
         if state.inventory_dirty or book.get_lease(lease.pos, dimension=lease.dimension) is not lease:
             raise Replan("铜炉背包或租约已变化，不开始移动")
+        if (shelter := shelter_at_stance(state, st)) is not None:
+            _defer_shelter_pickup(state, scope, lease, origin, shelter)
         if reason := _remote_pickup_block(st, _copper_deficit(state)):
             raise Replan(f"{reason}，不去远处回收铜炉")
         if distance > _PICKUP_RADIUS or has_outgrown_copper(state) or not _can_work(state, st, lease.dimension):
             raise Replan("铜炉超出回收范围或不再适合移动")
-        if shelter_at_stance(state, st) is not None:
-            _defer_pickup(state, scope, lease, origin)
-            raise Replan("避难所内铜炉不可原地交互")
         if stand is None:
             _defer_pickup(state, scope, lease, route_failure=True)
             card_hit("C-559", "铜炉周围没有确认视线通畅的安全站位，不盲走到炉边")

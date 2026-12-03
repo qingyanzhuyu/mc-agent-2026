@@ -187,6 +187,8 @@ class CopperAgeGearTests(unittest.TestCase):
             drive(CraftCopperGear(item="copper_chestplate"), ex, state)
         self.assertEqual(ex.acts, ["craft"])
         world.blocks[(2, 64, 0)] = "crafting_table"
+        world.st["pos"] = [4.5, 64, 0.5]  # Leave the failed setup stance while the old table is cooling.
+        state.set_status(world.status())
         drive(CraftCopperGear(item="copper_chestplate"), ex, state)
         self.assertEqual(ex.acts, ["craft", "craft", "equip"])
 

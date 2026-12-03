@@ -12,9 +12,11 @@ from mcagent.planner.objective import Objective
 from mcagent.runtime import EnvBlocked, Replan
 from mcagent.skills.base import failure
 from mcagent.skills.copper_furnace import COPPER_BATCH, _fuel_plan
-from mcagent.skills.copper_smelt import SmeltCopper
+from mcagent.skills.copper_smelt import SmeltCopper, _work
 from mcagent.skills.furnace_lease import lease_book_for
 from mcagent.skills.iron import LONG_TRIP_COUNT, SmeltIron
+from mcagent.skills.iron_gear import CraftCopperGear, copper_gear_candidates
+from mcagent.skills.recipes import crafting_table_unavailable
 from mcagent.skills.testing import GridWorld, drive
 from mcagent.skills.world_memo import memo_for
 
@@ -269,6 +271,103 @@ class CopperAgeSmeltingTests(unittest.TestCase):
         self.assertEqual(state.count("copper_ingot"), 3)
         self.assertIsNone(book.get_lease(FURNACE))
         self.assertFalse(any(name == "move_to" for name, _ in world.calls))
+
+    def test_shelter_wall_defers_due_copper_until_exit(self):
+        for local_only in (False, True):
+            with self.subTest(local_pickup_only=local_only):
+                blocks = {
+                    (0, 63, -1): "stone", (0, 66, -1): "stone",
+                    (0, 64, 1): "stone", (0, 65, 1): "stone",
+                    (1, 63, 2): "stone", FURNACE: "furnace",
+                }
+                world = CopperFurnaceWorld({}, blocks=blocks, pos=(0.5, 64, -0.5))
+                world.st.update(is_day=False, time_of_day=13000)
+                ex, state = world.session()
+                shelter = {"dim": "overworld", "pos": [0, 64, -1], "cap": [0, 66, -1], "entered_at": 5000}
+                state.set_sealed_shelter(shelter)
+                lease = ready_copper(world, state)
+                smelt = SmeltCopper(local_pickup_only=local_only)
+                now = 5000
+                with patch("mcagent.skills.copper_smelt.monotonic", side_effect=lambda: now):
+                    with self.assertRaisesRegex(Replan, "避难所内铜炉不可原地交互"):
+                        drive(smelt, ex, state)
+                    for now in (5060, 5300, 5500):
+                        self.assertEqual(_work(state, state.snapshot(), local_pickup_only=local_only), (None, 0))
+                    self.assertEqual(ex.acts, [])
+                    self.assertIs(lease_book_for(state).get_lease(FURNACE), lease)
+                    world.st["pos"] = [1.5, 64, 2.5]
+                    state.set_status(world.status())
+                    self.assertTrue(smelt.can_start(state))
+                    drive(SmeltCopper(local_pickup_only=local_only), ex, state)
+                self.assertEqual(world.ops, [("take", "copper_ingot", FURNACE)])
+
+    def test_shelter_pickup_retry_wakes_at_deadline_or_when_furnace_becomes_a_workstation(self):
+        for wake in ("deadline", "workstation", "new_shelter"):
+            with self.subTest(wake=wake):
+                world = CopperFurnaceWorld({}, blocks={
+                    (0, 63, 0): "stone", (0, 66, 0): "stone",
+                    (0, 64, 1): "stone", (0, 65, 1): "stone", FURNACE: "furnace",
+                })
+                world.st.update(is_day=False, time_of_day=13000)
+                ex, state = world.session()
+                shelter = {"dim": "overworld", "pos": [0, 64, 0], "cap": [0, 66, 0], "entered_at": 5000}
+                state.set_sealed_shelter(shelter)
+                ready_copper(world, state)
+                now = 5000
+                with patch("mcagent.skills.copper_smelt.monotonic", side_effect=lambda: now):
+                    with self.assertRaisesRegex(Replan, "避难所内铜炉不可原地交互"):
+                        drive(SmeltCopper(), ex, state)
+                    now += 59
+                    self.assertFalse(SmeltCopper().can_start(state))
+                    if wake == "deadline":
+                        now = 5599
+                        self.assertFalse(SmeltCopper().can_start(state))
+                        now = 5600
+                    elif wake == "workstation":
+                        state.set_sealed_shelter({**shelter, "work_stations": {"furnace": list(FURNACE)}})
+                    else:
+                        state.set_sealed_shelter({**shelter, "entered_at": now})
+                    for y in (64, 65):
+                        del world.blocks[0, y, 1]
+                    world.invalidate_block_cache()
+                    drive(SmeltCopper(), ex, state)
+                self.assertEqual(world.ops, [("take", "copper_ingot", FURNACE)])
+
+    def test_copper_gear_table_failure_defers_other_recipes_until_stance_stock_or_time_changes(self):
+        gear_choices = [("craft_copper_gear", {"item": item}) for item in ("copper_pickaxe", "copper_boots")]
+        for wake in ("move", "stock", "deadline"):
+            with self.subTest(wake=wake):
+                world = CopperFurnaceWorld({"copper_ingot": 4, "stick": 2}, blocks={(0, 63, 0): "stone"})
+                ex, state = world.session()
+
+                def candidates():
+                    return list(copper_gear_candidates(state, state.snapshot()))
+
+                self.assertEqual(candidates(), gear_choices)
+                now = 5000
+                with patch("mcagent.skills.iron_gear.time.monotonic", side_effect=lambda: now):
+                    with self.assertRaisesRegex(Replan, "工作台"):
+                        if wake == "stock":
+                            with patch("mcagent.skills.iron_gear.ensure_crafting_table_ready",
+                                       side_effect=crafting_table_unavailable()):
+                                drive(CraftCopperGear(item="copper_pickaxe"), ex, state)
+                        else:
+                            drive(CraftCopperGear(item="copper_pickaxe"), ex, state)
+                    now += 119
+                    self.assertEqual(candidates(), [])
+                    self.assertFalse(CraftCopperGear(item="copper_boots").can_start(state))
+                    if wake == "move":
+                        world.st["pos"][0] += 2
+                        state.set_status(world.status())
+                        self.assertEqual(candidates(), [])
+                        world.st["pos"][0] += 2
+                        state.set_status(world.status())
+                    elif wake == "stock":
+                        world.items["crafting_table"] = 1
+                        state.set_inventory(world.inventory())
+                    else:
+                        now += 1
+                    self.assertEqual(candidates(), gear_choices)
 
     def test_focused_iron_can_only_collect_due_copper_without_moving(self):
         for pos, obstruction in (((0.5, 64, 0.5), False), ((0.5, 64, 0.5), True),

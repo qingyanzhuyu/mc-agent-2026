@@ -11,7 +11,7 @@ from typing import Any
 from weakref import WeakKeyDictionary
 
 from ..cardhit import card_hit
-from ..runtime import Replan, State
+from ..runtime import EnvBlocked, Replan, State
 from .base import Param, Skill, rec
 from .camp_plan import armor_equip_slot_for, empty_slot_count, is_near_camp
 from .declutter import select_junk
@@ -38,7 +38,7 @@ from .recipes import (
     has_craft_materials,
 )
 from .registry import register
-from .sightline import DIG_EYE_REACH, STATION_EYE_REACH, can_reach_block, eye_to_block_dist
+from .sightline import Cell, DIG_EYE_REACH, STATION_EYE_REACH, block_cell, can_reach_block, eye_to_block_dist
 from .workstations import reclaim_field_station
 from .world_memo import ALL_LOG_BLOCKS, memo_for
 
@@ -53,6 +53,8 @@ _COPPER_GEAR = (*_COPPER_AUTO_GEAR, "copper_axe", "copper_leggings")
 _STICK_TOOLS = frozenset({"iron_pickaxe", "copper_pickaxe", "copper_axe"})
 _COPPER_CRAFT_PAUSE_S = 30.0
 _COPPER_CRAFT_PAUSES: WeakKeyDictionary[State, tuple[tuple[str, int, int], float]] = WeakKeyDictionary()
+_COPPER_TABLE_BACKOFF_S = 120.0
+_COPPER_TABLE_BACKOFFS: WeakKeyDictionary[State, tuple[tuple[str, int, int], Cell, float, int]] = WeakKeyDictionary()
 _DISCARDABLE_RUBBLE = frozenset({"andesite", "diorite", "granite", "tuff", "dirt", "cobblestone"})
 _KEEP_BUILDING_BLOCKS = 32
 _BUILDING_BLOCKS = frozenset(name for name in PLACEABLE_BLOCKS if not name.endswith("_planks"))
@@ -429,6 +431,18 @@ def _disposable_stack(state: State) -> tuple[str, int] | None:
     return (chosen[1], chosen[0]) if chosen is not None else None
 
 
+def _copper_table_backoff(state, st):
+    if (entry := _COPPER_TABLE_BACKOFFS.get(state)) is None:
+        return False
+    scope, origin, until, table_count = entry
+    if (scope != state.world_scope() or time.monotonic() >= until
+            or math.dist(origin, block_cell(st["pos"])) >= 3
+            or state.count("crafting_table") > table_count):
+        _COPPER_TABLE_BACKOFFS.pop(state, None)
+        return False
+    return True
+
+
 def _copper_recipe_ready(item, state, st, *, check_space=True):
     if has_outgrown_copper(state):
         if state.count(item) or state.count("copper_ingot") >= dict(RECIPES[item].ingredients)["copper_ingot"]:
@@ -447,6 +461,9 @@ def _copper_recipe_ready(item, state, st, *, check_space=True):
     if item == "copper_pickaxe" and not _copper_pick_needed(state):
         return False
     if not _can_craft(item, state, shelter_at_stance(state, st)):
+        return False
+    if _copper_table_backoff(state, st):
+        card_hit("C-587", "同一站位没有可用工作台，跳过其他待造铜器")
         return False
     if not check_space:
         return True
@@ -551,6 +568,18 @@ class CraftCopperGear(_ExactGear):
         def active(now, *, local_table=False):
             return (state.world_scope() == scope and ex._preempt_epoch == epoch
                     and copper_work_safe(state, now, local_table=local_table))
+
+        def suspend_missing_table(err, now, *, local_table=False):
+            if (not isinstance(err, EnvBlocked) or err.missing_predicate not in (
+                "station_ready:crafting_table", "covered_station:crafting_table",
+            ) or state.inventory_dirty or not active(now, local_table=local_table)):
+                return None
+            from ..loop.starter_skills import CraftTableStanceBlocked
+
+            until = time.monotonic() + _COPPER_TABLE_BACKOFF_S
+            _COPPER_TABLE_BACKOFFS[state] = (scope, block_cell(now["pos"]), until, state.count("crafting_table"))
+            # The planner's stance wake must not extend our backoff to the whole chunk.
+            return CraftTableStanceBlocked(until)
 
         def check_setup(now):
             check_craft_window_backoff(state, item)
@@ -660,11 +689,14 @@ class CraftCopperGear(_ExactGear):
                 if (_slot_name(state, slot) != item
                         and not _copper_recipe_ready(item, state, now, check_space=False)):
                     raise Replan(f"铜器合成前装备槽或材料已变化：{item}")
-        except Replan:
+        except Replan as err:
             now = state.snapshot()
+            blocked = suspend_missing_table(err, now)
             if (newly_placed is not None and not state.inventory_dirty
                     and empty_slot_count(state) and active(now, local_table=True)):
                 yield from _reclaim_aborted_table(ex, state, newly_placed, scope=scope, item=item, epoch=epoch)
+            if blocked is not None:
+                raise blocked from err
             raise
         slots = empty_slot_count(state)
         if state.count(item):
@@ -687,6 +719,10 @@ class CraftCopperGear(_ExactGear):
         except EmptyCraftReceipt as receipt:
             _confirm_empty_receipt(ex, state, item, slot, receipt, scope=scope, stance=now["pos"], slots=slots,
                                    epoch=epoch)
+        except Replan as err:
+            if (blocked := suspend_missing_table(err, state.snapshot(), local_table=True)) is not None:
+                raise blocked from err
+            raise
         return slots
 
     def run(self, ex, state):
