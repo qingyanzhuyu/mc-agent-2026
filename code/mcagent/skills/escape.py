@@ -4593,7 +4593,10 @@ def escape_hazard_step(ex: "Executor", state: "State", intent: str) -> Generator
     if intent == "in_wall":
         return (yield from _escape_in_wall(ex, state))
     if intent == "surface" and state.st.get("submerged") and (yield from _surface_deep_ocean(ex, state)):
-        return True
+        st = _refresh_status(ex, state)
+        if st.get("in_water") is False and st.get("submerged") is False:
+            return True
+        card_hit("C-543", "深水上浮后未确认脱水，接续登岸")
     if intent in ("surface", "escape_water"):
         return (yield from escape_water_to_shore(ex, state))
     if intent in ("douse", "escape_lava"):

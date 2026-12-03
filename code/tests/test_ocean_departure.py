@@ -282,6 +282,7 @@ class OceanDepartureTests(unittest.TestCase):
 
     def test_drowning_under_the_platform_swims_clear_before_surfacing(self):
         world = Ocean()
+        world.stall = True  # The emergency shore search cannot land on the platform.
         world.st.update(pos=[0.5, 60.4, 0.5], time_of_day=18000, in_water=True,
                         submerged=True, on_ground=False, oxygen=4)
         choice, ex, state, planner = self.choose(world)
@@ -292,10 +293,13 @@ class OceanDepartureTests(unittest.TestCase):
             world.calls.append(("control", keys))
             x, y, z = world.st["pos"]
             if keys.get("forward"):
-                self.assertFalse(keys.get("jump"))
+                if world.st["submerged"]:
+                    self.assertFalse(keys.get("jump"))
+                else:
+                    self.assertTrue(keys.get("jump"))
                 yaw = keys["yaw"]
                 world.st.update(pos=[x - 1.0 * math.sin(yaw), y, z - 1.0 * math.cos(yaw)])
-            else:
+            elif world.st["submerged"]:
                 self.assertTrue(keys["jump"])
                 self.assertTrue(x < -1.35 or x > 2.35 or z < -1.35 or z > 2.35)
                 world.st.update(pos=[x, 62.8, z], submerged=False, oxygen=20)
@@ -307,6 +311,8 @@ class OceanDepartureTests(unittest.TestCase):
             drive(choice.skill, ex, state)
         self.assertFalse(state.st["submerged"])
         self.assertTrue(state.st["in_water"])
+        self.assertTrue(any(name == "move_to" or (keys.get("forward") and keys.get("jump"))
+                            for name, keys in world.calls))
         state.last_hurt_at = time.monotonic()
         state.last_hurt_info = {"source": "minecraft:drown"}
         self.assertEqual(planner.choose(state).skill.name, DepartOceanSpawn.name)

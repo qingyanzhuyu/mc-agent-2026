@@ -8,6 +8,7 @@ from __future__ import annotations
 import math
 import time
 import unittest
+from types import SimpleNamespace
 from typing import Any, Callable, Optional
 from unittest.mock import patch
 
@@ -1093,6 +1094,32 @@ class TestEscapeWater(unittest.TestCase):
 
                 self.assertTrue(ok)
                 self.assertEqual(ex.acts, ["move_to"])
+
+    def test_hazard_surface_continues_to_shore_after_only_head_leaves_water(self) -> None:
+        blocks = {(x, y, 0): "water" for x in range(3) for y in range(60, 63)}
+        blocks[(3, 62, 0)] = "stone"
+        world = EscapeWorld(pos=(0.5, 61.0, 0.5), blocks=blocks, in_water=True, submerged=True)
+        world.st.update(on_ground=False)
+        ex, state = world.session()
+        state.terrain_view = SimpleNamespace(
+            prefetch_names=lambda cells: {cell: blocks.get(cell, "air") for cell in cells},
+        )
+
+        def surface(req):
+            self.assertTrue(req.get("jump"))
+            self.assertFalse(req.get("forward"))
+            world.st.update(pos=[0.5, 62.8, 0.5], submerged=False)
+
+        world.on_control = surface
+        world.on_move = lambda _: world.st.update(in_water=False, on_ground=True)
+
+        ok, _ = _drive_result(escape_hazard_step(ex, state, "surface"), ex)
+
+        self.assertTrue(ok)
+        self.assertEqual(ex.acts, ["control", "move_to"])
+        self.assertEqual(state.pos, [3.5, 63.0, 0.5])
+        self.assertIs(state.st["in_water"], False)
+        self.assertIs(state.st["submerged"], False)
 
     def test_hazard_douse_with_water_bucket_equips_and_uses_item(self) -> None:
         world = EscapeWorld(
