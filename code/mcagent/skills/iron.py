@@ -62,7 +62,7 @@ from .mining import (
     CARDINALS, CONSERVATION_BLOCKS, MINE_FLUIDS, SOLID_SUPPORT, SURFACE_MINE_COVER, WATER_BLOCKS,
     MineStepRouteCooling, MineStepUnsafe, MiningToolUnavailable,
     _mine_column_cells, dry_footing, low_conservation_pick_budget, matches_fluid, mine_step, prepare_mining_pick,
-    recenter_for_dig, restock_conservation_pick, safe_mine_column, try_craft_spare_stone_pick, under_feet,
+    restock_conservation_pick, safe_mine_column, try_craft_spare_stone_pick, under_feet,
 )
 from .mining_terrain import (
     MINING_PROBE_MAX_AGE_S, has_mining_view, mining_block, mining_blocks, mining_name, mining_names, section_mining_blocks,
@@ -110,8 +110,6 @@ _FURNACE_DIAGONALS = ((1, 1), (1, -1), (-1, 1), (-1, -1))
 _FURNACE_OPEN_CELLS = ((0, CARDINALS), (1, CARDINALS), (-1, CARDINALS), (0, _FURNACE_DIAGONALS))
 _FURNACE_SITE_PASSES = 3  # Initial stance plus at most two retreat/reselection passes.
 _RECESS_CUTS = _FURNACE_AIR | SOLID_SUPPORT
-_FURNACE_RECESS = "smelt_iron_recess"
-_FURNACE_RECESS_TTL_S = 60.0
 _BLAST_INPUTS = frozenset({
     "raw_iron", "iron_ore", "deepslate_iron_ore",
     "raw_gold", "gold_ore", "deepslate_gold_ore", "nether_gold_ore",
@@ -795,8 +793,6 @@ def _prepare_furnace_spot(
     x, y, z = origin = block_cell(st["pos"])
     dim = _station_dimension(st)
     scope = state.world_scope()
-    epoch, server = ex._preempt_epoch, st.get("server")
-    vc = voxel_cache_for(state)
     use_view = has_mining_view(ex)
     planes = [
         (dy, directions, [(x + dx, y + dy, z + dz) for dx, dz in directions
@@ -811,30 +807,9 @@ def _prepare_furnace_spot(
 
     def checked_stance() -> dict:
         fresh = _furnace_stance(ex, state, dim)
-        if state.world_scope() != scope or fresh.get("server") != server or ex._preempt_epoch != epoch:
+        if state.world_scope() != scope:
             raise Replan("准备熔炉落点期间世界状态已变化，需重新选址")
         return fresh
-
-    def recess_cooling(pos: Cell) -> bool:
-        if not vc.is_unreachable(_FURNACE_RECESS, pos, dimension=dim):
-            return False
-        card_hit("C-763", "选熔炉位时跳过仍在冷却的壁龛")
-        return True
-
-    def dig_recess(target: list[int]) -> Generator[dict, None, bool]:
-        try:
-            dug = ex.dig(target, collect=False, stop_on=("hurt", "death"))
-        except Replan as exc:
-            code, detail = failure(exc)
-            if (code != "dig_unconfirmed" or _is_ore_preemption(exc, code) or detail.get("interrupted_by")
-                    or detail.get("dimension_changed") or detail.get("cause") in ("hurt", "death", "server_changed")):
-                raise
-            yield rec("dig", pos=target, error_code=code)
-            return False
-        yield rec("dig", dug, pos=target)
-        if dug.get("interrupted_by") or dug.get("dimension_changed"):
-            raise Replan("熔炉壁龛开挖被打断")
-        return True
 
     for dy, directions, targets in planes:
         py = y + dy
@@ -857,8 +832,6 @@ def _prepare_furnace_spot(
             if not can_reach_block(ex, st, pos, reach=STATION_EYE_REACH,
                                    passable=_FURNACE_AIR if air else _FURNACE_COVER,
                                    reject_waterlogged=True, cache=blocks):
-                continue
-            if recess_cooling(pos):
                 continue
             if not air:
                 yield from clear_placement_cover(ex, state, pos, st)
@@ -884,7 +857,8 @@ def _prepare_furnace_spot(
         bx, bz = x + dx, z + dz
         pos, head = (bx, y, bz), (bx, y + 1, bz)
         floor, roof = (bx, y - 1, bz), (bx, y + 2, bz)
-        if ((bx, bz) in keep_clear or not _dry_furnace_support(blocks[floor], SOLID_SUPPORT)
+        if ((bx, bz) in keep_clear or overlaps_player_aabb(st["pos"], pos)
+                or overlaps_player_aabb(st["pos"], head) or not _dry_furnace_support(blocks[floor], SOLID_SUPPORT)
                 or any(bare(blocks[c].get("name")) not in _RECESS_CUTS for c in (pos, head))
                 or all(_dry_furnace_air(blocks[c]) for c in (pos, head))):
             continue
@@ -898,8 +872,6 @@ def _prepare_furnace_spot(
     )
     for pos, head, floor, envelope in recesses:
         bx, _, bz = pos
-        if any(overlaps_player_aabb(st["pos"], c) for c in (pos, head)):
-            continue
 
         def safe_recess(snapshot: dict[Cell, dict]) -> bool:
             # The uncut roof need not bear weight, but must not release liquid or falling blocks.
@@ -915,60 +887,8 @@ def _prepare_furnace_spot(
                                    max_age_s=MINING_PROBE_MAX_AGE_S)
         if sections and len(recesses) > 1:
             card_hit("C-532", "熔炉壁龛候选共用只读安全包络")
-        if not safe_recess(snapshots) or recess_cooling(pos):
+        if not safe_recess(snapshots):
             continue
-
-        def recover_cut(cut: Cell, target: list[int], original: str, hp: float, hurt_at: float
-                        ) -> Generator[dict, None, tuple[dict, bool]]:
-            def recovery_stance() -> dict:
-                current = checked_stance()
-                if (state.hp < hp or state.last_hurt_at > hurt_at or not _safe_furnace_relocation(current)):
-                    raise Replan("熔炉壁龛挖掘未确认后，站位不安全或受到攻击")
-                return current
-
-            def observed_cut(current: dict) -> tuple[str, dict[Cell, dict]]:
-                if block_cell(current["pos"]) != origin or any(
-                    overlaps_player_aabb(current["pos"], c) for c in (pos, head)
-                ):
-                    return "", {}
-                fresh = mining_blocks(ex, envelope, state=state, dimension=dim, force=True)
-                if not safe_recess(fresh) or (cut == pos and not _dry_furnace_air(fresh[head])):
-                    return "", fresh
-                return bare(fresh[cut].get("name")), fresh
-
-            current = recovery_stance()
-            name, _ = observed_cut(current)
-            if name in _FURNACE_AIR:
-                card_hit("C-763", "壁龛开挖未确认但鲜读目标已清空，不补挖")
-                return current, True
-            if name != original or current.get("sneaking") or not dry_footing(
-                ex, origin, _FURNACE_SUPPORTS, allow_cover=True,
-            ):
-                return current, False
-
-            home = [x + 0.5, float(y), z + 0.5]
-            card_hit("C-763", "壁龛开挖未确认且原块仍在，回中后复核")
-            try:
-                yield from recenter_for_dig(ex, home)
-            except Replan as exc:
-                code, detail = failure(exc)
-                if detail.get("interrupted_by") or not _is_furnace_route_miss(exc, code, detail):
-                    raise
-                return recovery_stance(), False
-
-            current = recovery_stance()
-            name, fresh = observed_cut(current)
-            if name in _FURNACE_AIR:
-                card_hit("C-763", "壁龛回中后鲜读目标已清空，不补挖")
-                return current, True
-            if (name != original or math.dist(current["pos"], home) > 0.15 or current.get("sneaking")
-                    or not dry_footing(ex, origin, _FURNACE_SUPPORTS, allow_cover=True)
-                    or not can_reach_block(ex, current, cut, reach=DIG_EYE_REACH,
-                                           reject_waterlogged=True, cache=fresh)):
-                return current, False
-            cleared = yield from dig_recess(target)
-            return recovery_stance(), cleared
-
         for cut in (head, pos):
             if _dry_furnace_air(snapshots[cut]):
                 continue
@@ -991,23 +911,16 @@ def _prepare_furnace_spot(
             target = list(cut)
             card_hit("C-246", "原地清理熔炉壁龛，不追拾掉落物")
             sections = None  # Never reuse the candidate snapshot after an edit.
-            hp, hurt_at = state.hp, state.last_hurt_at
-            cleared = yield from dig_recess(target)
-            if cleared:
-                st = checked_stance()
-            else:
-                st, cleared = yield from recover_cut(cut, target, bare(snapshots[cut].get("name")), hp, hurt_at)
-            if not cleared:
-                keep_clear.add((bx, bz))
-                vc.mark_unreachable(_FURNACE_RECESS, pos, dimension=dim, ttl_s=_FURNACE_RECESS_TTL_S)
-                card_hit("C-763", "壁龛无法安全回中或补挖未确认，冷却该方向并重新选址")
+            dug = ex.dig(target, collect=False, stop_on=("hurt", "death"))
+            yield rec("dig", dug, pos=target)
+            if dug.get("interrupted_by") or dug.get("dimension_changed"):
+                raise Replan("熔炉壁龛开挖被打断")
+            st = checked_stance()
             if block_cell(st["pos"]) != origin:
                 if not _safe_furnace_relocation(st) or not dry_footing(ex, block_cell(st["pos"]), _FURNACE_SUPPORTS):
                     raise Replan("熔炉壁龛开挖后站位变化，未确认安全落地")
                 keep_clear.add((bx, bz))  # Never finish or place in the abandoned recess.
                 return None, st
-            if not cleared:
-                break
             snapshots = mining_blocks(ex, envelope, state=state, dimension=dim, force=True)
             if (not _dry_furnace_stance(st) or not safe_recess(snapshots)
                     or not _dry_furnace_air(snapshots[cut]) or not _dry_furnace_air(snapshots[head])
