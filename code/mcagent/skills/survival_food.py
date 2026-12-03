@@ -879,16 +879,29 @@ class GatherFood(Skill):
             win = bare(view.get("window"))
             if win not in _FOOD_STATIONS:
                 continue
-            existing_output = next((item for slot in window_section(view, "output")
-                                    if (item := bare(slot.get("name"))) in COOKED_FOODS), "")
             used = False
-            if existing_output and (out := window_amount(view, "output", existing_output)) > 0:
-                view = (yield from _take_output(ex, state, target, win, existing_output, out, view))["view"]
-                if existing_output != cooked_item:
+            for slot in window_section(view, "output"):
+                out_name = bare(slot.get("name"))
+                out_count = int(slot.get("count", 0))
+                if out_count <= 0 or (out_name != cooked_item and out_name not in COOKED_FOODS):
+                    continue
+                scope, epoch = state.world_scope(), ex._preempt_epoch
+                try:
+                    view = (yield from _take_output(ex, state, target, win, out_name, out_count, view))["view"]
+                except Replan as exc:
+                    if (failure(exc)[0] != "inventory_full" or
+                            ex._preempt_epoch != epoch or state.world_scope() != scope):
+                        raise
+                    yield rec("furnace_take_blocked", target=target, item=out_name, error_code="inventory_full")
+                    break
+                if out_name != cooked_item:
                     card_hit("C-796", "熟食炉有产物先取出")
-                    return  # Confirmed food in the bag; don't risk another batch masking that progress.
+                    card_hit("C-779", "收走炉内与当前原料不同的熟食")
+                _refresh_inv(ex, state)
                 used = True
-            if any(bare(s.get("name")) != cooked_item for s in window_section(view, "output")):
+            if used and self._target_reached(state):
+                return
+            if window_section(view, "output"):
                 continue
             if monotonic() >= deadline:
                 return

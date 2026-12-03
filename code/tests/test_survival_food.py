@@ -107,7 +107,7 @@ class TestCookingOutput(unittest.TestCase):
         world = FoodWorld(blocks={pos: "furnace"}, items={"mutton": 1, "coal": 1})
         world.furnace["output"] = [{"name": "cooked_beef", "count": 1}]
         ex, state = world.session()
-        skill = GatherFood(target_cooked=2, cook=True, hunt=False)
+        skill = GatherFood(target_cooked=1, cook=True, hunt=False)
         self.assertTrue(skill.can_start(state))
         self.assertIsNone(lease_book_for(state).get_lease(pos))
 
@@ -120,6 +120,52 @@ class TestCookingOutput(unittest.TestCase):
         }])
         self.assertEqual(state.count("cooked_beef"), 1)
         self.assertEqual(skill.verify_done(state), "")
+
+    def test_collects_other_cooked_food_before_loading_only_if_still_needed(self):
+        for target, expected_input in ((16, []), (32, [{"name": "mutton", "count": 1}])):
+            with self.subTest(target=target):
+                world = FoodWorld(items={"mutton": 1, "oak_planks": 1},
+                                  blocks={(2, 64, 0): "furnace"}, delayed_furnace=True)
+                world.furnace["output"] = [{"name": "minecraft:cooked_porkchop", "count": 3}]
+                ex, state = world.session()
+
+                with patch("mcagent.skills.survival_food.card_hit") as hit, patch("time.sleep"):
+                    drive(GatherFood(hunt=False, target_restore=target), ex, state)
+
+                self.assertEqual(state.count("cooked_porkchop"), 3)
+                self.assertEqual(world.furnace["output"], [])
+                self.assertEqual(world.furnace["input"], expected_input)
+                self.assertEqual(state.count("mutton"), 0 if expected_input else 1)
+                first_ops = next(req["ops"] for op, req in world.calls if op == "window_act")
+                self.assertEqual(first_ops, [{"op": "take", "from": "output", "item": "cooked_porkchop", "count": 3}])
+                self.assertIn("C-779", [call.args[0] for call in hit.call_args_list])
+
+    def test_leaves_nonfood_output_untouched(self):
+        world = FoodWorld(items={"mutton": 1, "oak_planks": 1}, blocks={(2, 64, 0): "furnace"})
+        world.furnace["output"] = [{"name": "iron_ingot", "count": 3}]
+        ex, state = world.session()
+
+        with self.assertRaises(EnvBlocked):
+            drive(GatherFood(hunt=False, target_restore=16), ex, state)
+
+        self.assertEqual(world.furnace["output"], [{"name": "iron_ingot", "count": 3}])
+        self.assertFalse(any(op == "window_act" for op, _ in world.calls))
+
+    def test_skips_loading_when_cooked_output_will_not_fit(self):
+        world = FoodWorld(items={"mutton": 1, "oak_planks": 1}, blocks={(2, 64, 0): "furnace"})
+        world.furnace["output"] = [{"name": "cooked_porkchop", "count": 3}]
+        ex, state = world.session()
+
+        with patch.object(world, "window_act", side_effect=ApiError("inventory_full")) as act:
+            with self.assertRaises(EnvBlocked):
+                drive(GatherFood(hunt=False, target_restore=16), ex, state)
+
+        act.assert_called_once_with(
+            {"pos": [2, 64, 0]}, [{"op": "take", "from": "output", "item": "cooked_porkchop", "count": 3}],
+            stop_on=None,
+        )
+        self.assertEqual(world.furnace["output"], [{"name": "cooked_porkchop", "count": 3}])
+        self.assertEqual(world.furnace["input"], [])
 
     def test_takes_smoker_output_without_touching_occupied_input(self):
         class SmokerWorld(FoodWorld):
