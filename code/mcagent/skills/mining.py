@@ -141,7 +141,7 @@ def _thin_snow(block: dict) -> bool:
 
 
 def cuttable_ground_cover(name: str, block: dict) -> bool:
-    """A dry cut (not a support or roof) may clear low ground cover."""
+    """Recognize diggable low cover from a dry name; it cannot provide support."""
     return (name in _GROUND_COVER or (name == "snow" and _thin_snow(block))) and block.get("diggable") is not False
 
 
@@ -161,8 +161,12 @@ def _safe_column(
                 and all(name in _CLEAR_AIR or (not cleared and (
                     name in solid or name == "snow_block" or surface_cover(name, dy)
                 )) for name, dy in ((head, 2), (body, 1), (feet, 0))))
-    if not dry or support not in solid or (roof not in solid and roof not in _CLEAR_AIR):
+    if not dry or support not in solid:
         return False
+    if roof not in solid and roof not in _CLEAR_AIR:
+        x, y, z = pos
+        if not (ground_cover and cuttable_ground_cover(roof, blocks[x, y + 3, z])):
+            return False
     if ground_cover and not cleared:
         x, y, z = pos
         return all(name in _CLEAR_AIR or name in solid or cuttable_ground_cover(name, blocks[x, y + dy, z])
@@ -1042,7 +1046,7 @@ def mine_step(ex: Executor, state: State, pos: Sequence[int], *,
     before_action(status, cell) runs just before a cut; cell is None before descent.
     Strict covered descent requires that hook and never repositions or collects during cutting.
     surface admits dry cover and full snow blocks only for a caller's surface entry treads.
-    ground_cover admits only dry, diggable low cover in the three cut cells.
+    ground_cover admits dry, diggable low cover in cuts and above the top cut.
     """
     if len(pos) != 3 or any(type(axis) is not int for axis in pos):
         raise Replan("阶梯落点需要三个整数坐标")

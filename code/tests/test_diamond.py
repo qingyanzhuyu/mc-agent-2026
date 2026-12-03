@@ -1110,6 +1110,48 @@ class DiamondTests(unittest.TestCase):
                         self.assertEqual(reasons["east"], rejection)
                         self.assertEqual(ex.acts, [])
 
+    def test_descent_admits_only_dry_diggable_low_cover_above_top_cut(self):
+        y = 66
+        origin, landing, roof = (0, y, 0), (1, y - 1, 0), (1, y + 2, 0)
+        for name, properties, diggable, allowed in (
+            ("short_grass", {}, True, True),
+            ("leaf_litter", {}, True, True),
+            ("snow", {"layers": 1}, True, True),
+            ("spruce_leaves", {}, True, False),
+            ("water", {}, True, False),
+            ("vine", {}, True, False),
+            ("snow", {"layers": 3}, True, False),
+            ("snow", {"layers": 1, "waterlogged": "true"}, True, False),
+            ("short_grass", {}, False, False),
+        ):
+            with self.subTest(name=name, properties=properties, diggable=diggable):
+                world = self._blocked_stair_world(y=y, hazard="stone")
+                world.blocks[1, y + 1, 0] = "grass_block"
+                world.blocks[roof] = name
+                get_block = world.get_block
+
+                def observe(pos, **kwargs):
+                    block = get_block(pos, **kwargs)
+                    if tuple(pos) == roof:
+                        return {**block, "properties": properties, "diggable": diggable}
+                    return block
+
+                ex, state = world.session()
+                with patch.object(world, "get_block", observe):
+                    steps = drive(MineDiamond(count=1)._down_step(
+                        ex, state, origin, [origin], {(0, 0)}, (1, 0), lambda *_: None,
+                        directions=((1, 0),), recover_water=False,
+                    ), ex)
+                if allowed:
+                    self.assertEqual([tuple(step["pos"]) for step in steps if step["op"] == "dig"],
+                                     [(1, y + 1, 0), (1, y, 0), landing])
+                    self.assertEqual(tuple(map(floor, state.pos)), landing)
+                    self.assertEqual(world.blocks[roof], name)
+                else:
+                    reasons = next(step["result"]["reasons"] for step in steps if step["op"] == "descent_blocked")
+                    self.assertEqual(reasons["east"], "roof")
+                    self.assertEqual(ex.acts, [])
+
     def test_shallow_descent_fills_cave_face_before_first_cut(self):
         for hazard in ("air", "cave_air"):
             with self.subTest(hazard=hazard):

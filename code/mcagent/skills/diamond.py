@@ -2583,6 +2583,10 @@ class MineDiamond(Skill):
             ):
                 raise MineStepUnsafe("cut", "开凿目标邻接未核验矿洞")
 
+        roof = observed[_above(landing, 3)]
+        roof_cover = cuttable_ground_cover(_dry_name(roof), roof)
+        if roof_cover:
+            card_hit("C-851", "下探阶梯放行顶格外的干燥低矮地被或薄雪")
         # Let the descent pass over drops; pickup pathfinding can leave origin mid-cut.
         dest, evidence = yield from mine_step(
             ex, state, landing, allowed_picks=picks, collect_ores=(), after_dig=observe_cut,
@@ -2591,7 +2595,7 @@ class MineDiamond(Skill):
             plug_caves=fork_air is None,
             before_action=guard_fork_action if fork_air is not None else before_action,
             recenter_unconfirmed=True,
-            ground_cover=any(cuttable_ground_cover(name, observed[cell]) for cell, name in zip(cuts, names)),
+            ground_cover=roof_cover or any(cuttable_ground_cover(name, observed[cell]) for cell, name in zip(cuts, names)),
         )
         if evidence:
             return False

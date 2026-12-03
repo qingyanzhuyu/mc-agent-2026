@@ -291,7 +291,8 @@ def _descent_obstruction(read, landing: Cell, cuts, protected, *, repair, known_
     """Identify a veto and, only if no other veto exists, the exact cells that could clear it."""
     support, roof, *column = _mine_column_cells(landing)
     floor = _dry_name(read(support))
-    ceiling = _dry_name(read(roof))
+    ceiling = read(roof)
+    ceiling_name = _dry_name(ceiling)
     for cut in cuts:
         block = read(cut)
         name = _dry_name(block)
@@ -303,7 +304,7 @@ def _descent_obstruction(read, landing: Cell, cuts, protected, *, repair, known_
             return _DescentRejection(f"cut_not_solid:{name}")
         if name == "void_air":
             return _DescentRejection("unobserved")
-    if ceiling not in SOLID_SUPPORT | _PATCH_AIR:
+    if ceiling_name not in SOLID_SUPPORT | _PATCH_AIR and not cuttable_ground_cover(ceiling_name, ceiling):
         return _DescentRejection("roof")
     holes = []
     reason = None
@@ -319,7 +320,7 @@ def _descent_obstruction(read, landing: Cell, cuts, protected, *, repair, known_
         if name in ("", "void_air") or matches_fluid(block):
             return _DescentRejection("face_fluid" if raw and raw != "void_air" else "unobserved")
         elif (repair and cell not in known_air and cell not in protected
-              and (name == "cave_air" or (name == "air" and ceiling in SOLID_SUPPORT))
+              and (name == "cave_air" or (name == "air" and ceiling_name in SOLID_SUPPORT))
               # An intact wall cannot be plugged from this tread; preserve the ordinary
               # dry-stair choice until the face is open. Fluid never gets this exception.
               and _dry_name(read((landing[0], cell[1], landing[2]))) in _PATCH_AIR):
@@ -438,7 +439,7 @@ def _observe_excavation(
         roof = read_blk(above)
         roof_name = _dry_name(roof)
         if roof_name not in _STABLE | AIR and not (
-            landing is not None and above in cuts and cuttable_ground_cover(roof_name, roof)
+            landing is not None and cuttable_ground_cover(roof_name, roof)
         ):
             return reject("roof")
         if not all(_dry_name(read_blk((x + dx, y + dy, z + dz))) for dx, dy, dz in _FACES):
