@@ -44,7 +44,7 @@ from .objective_opportunities import immediate_opportunity_ready
 from .starter_skills import (
     can_afford_gear,
     gear_prerequisite_ready,
-    has_known_table,
+    known_gear_table,
     total_cobble,
     total_logs,
     total_planks,
@@ -2226,19 +2226,13 @@ GOAL_MAP: dict[str, GoalSpec] = {g.id: g for g in GOALS}
 # 物资表达式求值与目标达成判据
 # ============================================================================
 
-def _known_gear_table(state: State) -> bool:
-    if has_known_table(state.pos):
-        return True
-    pos = state.st.get("pos")
-    if not isinstance(pos, (list, tuple)) or len(pos) != 3:
-        return False
-    dim = state.world_scope()[0]
-    memo = memo_for(state)
-    return any(
-        math.dist(pos, block_center(table)) <= 24.0
-        and not memo.is_blocked(table, dimension=dim, category="station")
-        for table in memo.stations("crafting_table", dimension=dim)
-    )
+def _gear_ready_for_goal(state: State, item: str) -> bool:
+    assume_no_table = not known_gear_table(state)
+    ready = gear_prerequisite_ready(state, item, assume_no_table=assume_no_table)
+    if (not ready and assume_no_table and item in ("wooden_pickaxe", "stone_pickaxe")
+            and gear_prerequisite_ready(state, item, assume_no_table=False)):
+        card_hit("C-530", f"{item} 目标同时预算工作台，木料不足时继续补木")
+    return ready
 
 
 def eval_item_expr(state: State, expr: str) -> tuple[bool, int, int, str]:
@@ -2286,7 +2280,7 @@ def eval_item_expr(state: State, expr: str) -> tuple[bool, int, int, str]:
     elif lhs == "@wood_for_pickaxe":
         ready = (
             best_pickaxe(state) is not None
-            or gear_prerequisite_ready(state, "wooden_pickaxe")
+            or _gear_ready_for_goal(state, "wooden_pickaxe")
         )
         cur = 1 if ready else 0
         label = "木镐所需原木/木板"
@@ -2314,12 +2308,11 @@ def eval_item_expr(state: State, expr: str) -> tuple[bool, int, int, str]:
         label = "背包或附近可用熔炉"
     elif lhs == "@pickaxe_prep_ready":
         cur = int(mine_pick_prep_item(state) is not None
-                  or gear_prerequisite_ready(state, "wooden_pickaxe"))
+                  or _gear_ready_for_goal(state, "wooden_pickaxe"))
         label = "可补任意镐的材料"
     elif lhs.startswith("@gear_ready:"):
         gear_item = lhs.split(":", 1)[1].strip()
-        assume_no_table = gear_item not in ("wooden_pickaxe", "stone_pickaxe") and not _known_gear_table(state)
-        cur = int(gear_prerequisite_ready(state, gear_item, assume_no_table=assume_no_table))
+        cur = int(_gear_ready_for_goal(state, gear_item))
         label = f"合成 {gear_item} 所需材料与工作台条件"
     elif lhs == "@armor_trim_template":
         cur = int(first_armor_trim_template(state) is not None)

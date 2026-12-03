@@ -339,6 +339,7 @@ class PickaxePrepTests(unittest.TestCase):
                     memo_for(state).set_mine_shaft([8, 90, 0], lowest_y=59, lowest_pos=[0, 59, 0])
                     skill = CraftGear(item="wooden_pickaxe")
                 else:
+                    memo_for(state).record_station("crafting_table", (-1, 59, 0))
                     skill = RulePlanner(target_goal="prep_wooden_pickaxe").choose_for_objective(state).skill
 
                 drive(skill, ex, state)

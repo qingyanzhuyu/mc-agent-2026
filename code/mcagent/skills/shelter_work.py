@@ -75,6 +75,23 @@ def _can_load(state, info, kinds, *, can_place):
 
 
 def night_pickaxe_target(state, *, assume_no_table=True):
+    from ..loop.starter_skills import known_gear_table
+    from .recipes import craft_table_cooling
+
+    target = _affordable_night_pickaxe(state, assume_no_table=assume_no_table)
+    if assume_no_table or target is None or known_gear_table(state):
+        return target
+    if (info := shelter_at_stance(state, state.st)) is not None:
+        table = info.get("work_stations", {}).get("crafting_table")
+        if table is not None and not craft_table_cooling(state, table):
+            return target
+    funded = _affordable_night_pickaxe(state, assume_no_table=True)
+    if funded != target:
+        card_hit("C-530", f"夜间无已知工作台，不派发木料不足的 {target}")
+    return funded
+
+
+def _affordable_night_pickaxe(state, *, assume_no_table):
     from ..loop.starter_skills import can_afford_gear
 
     pick = best_pickaxe(state)
@@ -132,7 +149,8 @@ def _gear_candidates(state, *, has_table):
                 continue
             if _can_craft(item, state, None if has_table else {}):
                 yield "craft_iron_gear", {"item": item}
-    if (item := night_pickaxe_target(state, assume_no_table=not has_table)) is not None:
+    # The station observer deliberately tests a hypothetical table before searching the room.
+    if (item := _affordable_night_pickaxe(state, assume_no_table=not has_table)) is not None:
         yield "craft_gear", {"item": item}
     if (not any(state.count(s) for s in ("stone_sword", "iron_sword", "diamond_sword", "netherite_sword"))
             and can_afford_gear(state, "stone_sword", assume_no_table=not has_table)):

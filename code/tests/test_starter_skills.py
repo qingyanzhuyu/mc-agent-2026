@@ -4,12 +4,88 @@ from unittest.mock import patch
 from requests import ReadTimeout
 
 from mcagent.client import ApiError
-from mcagent.loop.starter_skills import MineStone, reset_world_memo
+from mcagent.loop.goals import check_item_expr
+from mcagent.loop.policy import RulePlanner
+from mcagent.loop.starter_skills import KNOWN_TABLES, MineStone, reset_world_memo
 from mcagent.runtime import Replan
 from mcagent.skills.furnace_lease import lease_book_for
+from mcagent.skills.shelter_work import night_pickaxe_target
 from mcagent.skills.testing import drive
-from mcagent.skills.world_memo import WorldResourceMemo
+from mcagent.skills.world_memo import WorldResourceMemo, memo_for
 from tests.test_loop_soak import RichGridWorld
+
+
+class PickaxeTableReadinessTests(unittest.TestCase):
+    _WOOD_EXPRS = ("@wood_for_pickaxe>=1", "@pickaxe_prep_ready>=1", "@gear_ready:wooden_pickaxe>=1")
+
+    def setUp(self):
+        reset_world_memo()
+        self.addCleanup(reset_world_memo)
+
+    def _assert_wood_ready(self, state, ready):
+        for expr in self._WOOD_EXPRS:
+            with self.subTest(expr=expr):
+                self.assertEqual(check_item_expr(state, expr), ready)
+        self.assertEqual(night_pickaxe_target(state, assume_no_table=False), "wooden_pickaxe" if ready else None)
+
+    def test_two_logs_keep_wood_gathering_until_pick_and_table_are_funded(self):
+        world = RichGridWorld(
+            blocks={(x, 63, z): "dirt" for x in range(-2, 3) for z in range(-2, 3)},
+            items={"mangrove_log": 2},
+        )
+        world.st.update(is_day=True, time_of_day=1000)
+        ex, state = world.session()
+        planner = RulePlanner(target_goal="prep_wooden_pickaxe")
+
+        self._assert_wood_ready(state, False)
+        self.assertEqual(planner.choose_for_objective(state).skill.name, "gather_wood")
+
+        world.items["mangrove_log"] = 3
+        state.set_inventory(world.inventory())
+        self._assert_wood_ready(state, True)
+        skill = planner.choose_for_objective(state).skill
+        self.assertEqual((skill.name, skill.args["item"]), ("craft_gear", "wooden_pickaxe"))
+        drive(skill, ex, state)
+        self.assertEqual(state.count("wooden_pickaxe"), 1)
+
+    def test_two_logs_can_use_a_ready_nearby_table_or_a_table_in_the_bag(self):
+        world = RichGridWorld(items={"mangrove_log": 2})
+        _, state = world.session()
+        memo = memo_for(state)
+        memo.record_station("crafting_table", (40, 64, 0))
+        memo.record_station("crafting_table", (1, 64, 0), dimension="the_nether")
+        self._assert_wood_ready(state, False)
+
+        table = (1, 64, 0)
+        memo.record_station("crafting_table", table)
+        self._assert_wood_ready(state, True)
+        memo.mark_unreachable(table, category="station", block="crafting_table", error_code="window_timeout")
+        KNOWN_TABLES.append(table)
+        self._assert_wood_ready(state, False)
+
+        world.items["crafting_table"] = 1
+        state.set_inventory(world.inventory())
+        self._assert_wood_ready(state, True)
+
+    def test_stone_pickaxe_budgets_its_own_sticks_and_table(self):
+        world = RichGridWorld(items={"wooden_pickaxe": 1, "cobblestone": 3, "mangrove_planks": 5})
+        _, state = world.session()
+        self.assertFalse(check_item_expr(state, "@gear_ready:stone_pickaxe>=1"))
+        self.assertIsNone(night_pickaxe_target(state, assume_no_table=False))
+        world.items["mangrove_planks"] = 6
+        state.set_inventory(world.inventory())
+        self.assertTrue(check_item_expr(state, "@gear_ready:stone_pickaxe>=1"))
+        self.assertEqual(night_pickaxe_target(state, assume_no_table=False), "stone_pickaxe")
+
+    def test_night_pickaxe_reuses_a_registered_table_only_at_the_current_shelter(self):
+        world = RichGridWorld(items={"mangrove_log": 2})
+        _, state = world.session()
+        state.set_sealed_shelter({"pos": state.pos, "dim": "overworld",
+                                  "work_stations": {"crafting_table": (1, 64, 0)}})
+        self.assertEqual(night_pickaxe_target(state, assume_no_table=False), "wooden_pickaxe")
+        world.st["pos"] = [4.5, 64, 0.5]
+        state.set_status(world.status())
+        self.assertIsNone(night_pickaxe_target(state, assume_no_table=False))
 
 
 class StoneWorld(RichGridWorld):

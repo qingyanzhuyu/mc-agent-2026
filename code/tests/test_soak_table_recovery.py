@@ -64,6 +64,7 @@ class TableRecoveryTests(unittest.TestCase):
     def test_unreachable_table_blocks_all_table_dependent_recipes_without_blocking_wood_supply(self):
         world = TableFailureWorld(items={"oak_planks": 3, "stick": 2, "cobblestone": 7})
         ex, state = world.session()
+        memo_for(state).record_station("crafting_table", (6, 66, 0))
         goals = ("prep_wood", "prep_wooden_pickaxe", "mine_stone", "upgrade_tools")
         planner = RulePlanner(target_goal="prep_wooden_pickaxe", ledger=tuple(GOAL_MAP[g] for g in goals))
         first = planner.choose(state).skill

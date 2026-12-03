@@ -266,11 +266,33 @@ def _forget_known_table(pos) -> None:
     KNOWN_TABLES[:] = [t for t in KNOWN_TABLES if math.dist(t, pos) > 1.0]
 
 
-def has_known_table(pos, radius: float = 16.0) -> bool:
+def has_known_table(
+    pos, radius: float = 16.0, *, memo: WorldResourceMemo | None = None, dimension: str = "overworld",
+) -> bool:
     if not (isinstance(pos, (list, tuple)) and len(pos) >= 3):
         return False
     p = (float(pos[0]), float(pos[1]), float(pos[2]))
-    return any(math.dist(p, t) <= radius and not _is_protected(t) for t in KNOWN_TABLES)
+    return any(
+        math.dist(p, t) <= radius and not _is_protected(t)
+        and (memo is None or not memo.is_blocked(t, dimension=dimension, category="station"))
+        for t in KNOWN_TABLES
+    )
+
+
+def known_gear_table(state: "State") -> bool:
+    """Whether the gear budget may reuse a carried or nearby recorded table."""
+    if state.count("crafting_table") > 0:
+        return True
+    pos = state.st.get("pos")
+    if not isinstance(pos, (list, tuple)) or len(pos) != 3:
+        return False
+    dim = state.world_scope()[0]
+    memo = memo_for(state)
+    return has_known_table(pos, memo=memo, dimension=dim) or any(
+        math.dist(pos, block_center(table)) <= 24.0
+        and not memo.is_blocked(table, dimension=dim, category="station")
+        for table in memo.stations("crafting_table", dimension=dim)
+    )
 
 
 def _mark_protected(pos) -> None:

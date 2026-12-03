@@ -830,19 +830,20 @@ class AuditorNoiseAndTapeReplayTests(unittest.TestCase):
         # 悬空 (1,69,0) 被跳过，成功砍下 2 块可达白桦原木并正常完成（不抛 Replan）
         self.assertEqual(state.count("birch_log"), 2)
 
-        # 2) 仅有 2 原木（8 木板）且无台：允许一次确认，无台时暂停到材料或台位变化。
+        # 2) 仅有 2 原木且无台：补木冷却不能成为派发缺料合成的理由。
         make("gather_wood").mark_failed()
         planner = CampaignPlanner(mode="campaign", min_verified="offline")
         dec = planner.select(state, [])
-        self.assertEqual(dec.skill.goal, "craft:wooden_pickaxe")
-        before = list(ex.acts)
-        with self.assertRaises(EnvBlocked) as raised:
-            drive(dec.skill, ex, state)
-        self.assertEqual(ex.acts, before)
-        planner.record_environment_block(dec.skill, raised.exception, state)
-        dec = planner.select(state, [])
         self.assertIsNone(dec.skill)
         self.assertTrue(dec.cooldown_blocked)
+
+        table = (5, 64, 1)
+        world.blocks[table] = "crafting_table"
+        memo_for(state).record_station("crafting_table", table)
+        dec = planner.select(state, [])
+        self.assertEqual(dec.skill.goal, "craft:wooden_pickaxe")
+        drive(dec.skill, ex, state)
+        self.assertEqual(state.count("wooden_pickaxe"), 1)
 
     def test_physical_isolation_between_mcagent_and_tools(self):
         mcagent_root = Path(__file__).resolve().parent.parent / "mcagent"
