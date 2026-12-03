@@ -201,6 +201,42 @@ class OpenWaterEmergencyEscapeTests(unittest.TestCase):
                         drive(skill, ex, state)
                 self.assertEqual(ex.acts, ["use_item", "interact"])
 
+    def test_unsafe_covered_roof_is_left_intact_and_escape_probes_sideways(self):
+        for depth, oxygen, roof in (
+            (8, 14, ("stone",)),
+            (8, 14, ("deepslate", "stone", "stone")),
+            (8, 14, ("podzol", "mycelium")),
+            (2, 11, ("dirt", "deepslate")),
+        ):
+            with self.subTest(depth=depth, oxygen=oxygen, roof=roof):
+                blocks = _basin_blocks(fy=44 - depth, depth=depth)
+                blocks.update({(x, 44, z): "bedrock" for x in range(-1, 2) for z in range(-1, 2)})
+                # The eastern water column reaches air above the route search's ascent limit.
+                blocks.update({(1, y, 0): "water" for y in range(44, 47)})
+                blocks.update({(0, y, 0): material for y, material in enumerate(roof, 44)})
+                world = EscapeWorld(pos=(0.5, 42, 0.5), blocks=blocks, items={"iron_pickaxe": 1},
+                                    in_water=True, submerged=True)
+                world.st.update(on_ground=False, oxygen=oxygen)
+
+                def swim(req):
+                    if req.get("forward"):
+                        _swim_one_block(world, req)
+                    elif req.get("jump") and world.st["submerged"]:
+                        self.assertAlmostEqual(world.st["pos"][0], 1.5)
+                        world.st["pos"][1] = 46.5
+                        world.st.update(submerged=False, oxygen=20)
+
+                world.on_control = swim
+                ex, state, planner = self.session(world)
+                drive(self.surface(planner, state), ex, state)
+
+                self.assertNotIn("equip", ex.acts)
+                self.assertNotIn("dig", ex.acts)
+                sweep, rise = world.control_requests[:2]
+                self.assertTrue(sweep.get("forward") and not sweep.get("jump"))
+                self.assertTrue(rise.get("jump") and not rise.get("forward"))
+                self.assertFalse(state.st["submerged"])
+
     def test_multilayer_cave_roof_is_cut_bottom_up_and_then_used_to_breathe(self):
         for material, pick in (("andesite", "stone_pickaxe"), ("deepslate", "iron_pickaxe")):
             with self.subTest(material=material):
@@ -208,7 +244,7 @@ class OpenWaterEmergencyEscapeTests(unittest.TestCase):
                 blocks.update({(0, 44, 0): material, (0, 45, 0): "dirt", (0, 46, 0): "tuff"})
                 world = EscapeWorld(pos=(0.5, 42, 0.5), blocks=blocks, items={pick: 1},
                                     in_water=True, submerged=True)
-                world.st["oxygen"] = 14
+                world.st.update(on_ground=False, oxygen=12)
 
                 def lift(req):
                     self.assertTrue(req["jump"])

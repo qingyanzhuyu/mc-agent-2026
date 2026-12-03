@@ -1679,8 +1679,12 @@ def _try_break_covered_roof(
     if not _in_covered_bounds(feet, origin, _COVERED_SWIM_RADIUS):
         return st, steps_left, False
     view_enabled = has_terrain_view(ex.client)
-    reason = "破顶前复核顶板、水柱和上方净空"
-    read = _terrain_reader(ex.client, cache, dim, ((x, h, z) for h in range(y, y + 8)),
+    reason = "破顶前复核顶板、水柱、脚下支撑和上方净空"
+
+    def exact_support(cell: Cell) -> Optional[dict]:
+        return _read_block(cache, ex.client, cell, dim, fresh=True, section_attempted=True)
+
+    read = _terrain_reader(ex.client, cache, dim, ((x, h, z) for h in range(y - 3, y + 8)),
                            reason=reason, fresh=True)
     roof = _solid_overhead(read, feet)
     if roof is None:
@@ -1750,6 +1754,16 @@ def _try_break_covered_roof(
                     break
             layered = len(cuts) > 1 or target != roof
             needs_pick = layered or material in _COVERED_ROCK
+            if needs_pick and st.get("on_ground") is not True and _covered_water_support(
+                read, (fx, fy, fz), exact_support if view_enabled else None,
+            ) != "floor":
+                card_hit("C-855", "脚下无已确认的实底支撑，跳过岩石或多层顶板")
+                return st, steps_left, attempted
+            if layered and any(kind in _COVERED_ROCK for _, kind, _ in cuts):
+                oxygen = st.get("oxygen")
+                if not (isinstance(oxygen, (int, float)) and 12 <= oxygen < math.inf):
+                    card_hit("C-855", "氧气未达 12，停止开凿多层岩石顶板")
+                    return st, steps_left, attempted
             held = bare((st.get("held") or {}).get("name"))
             if len(cuts) > 1 and steps_left <= len(cuts) + int(held not in PICKAXE_ORDER):
                 break
@@ -1787,7 +1801,8 @@ def _try_break_covered_roof(
                     return _refresh_status(ex, state), steps_left, True
                 cut_through = target[1]
         st = _refresh_status(ex, state)
-        read = _terrain_reader(ex.client, cache, dim, ((x, h, z) for h in range(y, roof_y + 4)),
+        # The next stance can be as low as roof_y - 4, with support three cells below.
+        read = _terrain_reader(ex.client, cache, dim, ((x, h, z) for h in range(roof_y - 7, roof_y + 4)),
                                reason=reason, fresh=True)
     return st, steps_left, attempted
 
