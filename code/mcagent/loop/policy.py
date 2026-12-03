@@ -4688,6 +4688,10 @@ class CampaignPlanner:
         ):
             sc = self.rules._try_make("scout_island", {"radius": 12}, state)
             if sc is not None:
+                if (ocean := self.rules._choose_ocean_departure(state, allow_islet_recovery=True)) is not None:
+                    self._last_selected_goal_id = self.rules._last_selected_goal_id = None
+                    card_hit("C-732", "下矿前寻粮短探将离开孤台，改派离岛寻岸")
+                    return ocean
                 self._last_pre_mine_food_scout_at = now
                 return PlanDecision(sc, "rule", f"下矿前食物底仓不足(有效={restore}<8)，短程外迁寻粮（600s 内一次）")
         # 没有可派发的补粮动作时保留原计划；在这里返回 idle 不会触发脱困。
@@ -4738,6 +4742,9 @@ class CampaignPlanner:
             retry = "地表补木" if name == "gather_wood" else "合成随身工作台"
             return replace(choice, skill=None, source="idle", reason=f"下矿前等待重新尝试{retry}")
         if name == "gather_wood":
+            if (ocean := self.rules._choose_ocean_departure(state, allow_islet_recovery=True)) is not None:
+                card_hit("C-732", "下矿前补木将离开孤台，改派离岛寻岸")
+                return ocean
             self._pre_mine_wood = supply_skill
             if axe_ready and args["count"] > 4:
                 card_hit("C-372", "石斧到手，一趟补齐采铁木料")

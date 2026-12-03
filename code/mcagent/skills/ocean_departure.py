@@ -19,7 +19,7 @@ from .ocean_surface import SEA_SURFACE_Y, deep_ocean_surface_keys
 from .recipes import BOAT_PLANKS
 from .registry import register
 from .sightline import block_cell, eye_to_block_dist, point3
-from .world_memo import ALL_LOG_BLOCKS
+from .world_memo import ALL_LOG_BLOCKS, memo_for
 
 _DIAG = math.sqrt(0.5)
 _DIRECTIONS = ((0, -1), (_DIAG, -_DIAG), (1, 0), (_DIAG, _DIAG),
@@ -36,6 +36,8 @@ _WOOD = (*_LOGS, *BOAT_PLANKS.values(), "warped_planks", "crimson_planks", "wood
          "wooden_axe", "wooden_sword", "wooden_shovel", "wooden_hoe")
 _RECOVERY_SCAN_RADIUS = 24
 _RECOVERY_COLLAR_RADIUS = 5
+_DRIFT_RADIUS = 18
+_ISLET_MAX_FOOT_Y = 70
 _OPEN = AIR - {"void_air"}
 _SEA_ICE = ("ice", "packed_ice", "blue_ice")
 _ICE_RING = _OPEN | {*_SEA_ICE, "snow"}
@@ -108,8 +110,24 @@ def _standable(names, cell):
             and is_clear_space(names.get((x, y + 1, z))))
 
 
+def _near_wet_foothold(view, x, z, recovery):
+    if recovery:
+        # A reconnect can leave us in the water beside a raised rock ledge.
+        nearby = [(x + dx, h, z + dz) for dx in range(-3, 4) for dz in range(-3, 4)
+                  for h in range(SEA_SURFACE_Y + 1, _ISLET_MAX_FOOT_Y + 1)]
+        names = view.prefetch_names(standing_cells(nearby))
+        return any(_standable(names, cell) for cell in nearby)
+    nearby = [(x + dx, SEA_SURFACE_Y + dy, z + dz) for dx in range(-3, 4) for dz in range(-3, 4)
+              for dy in (-1, 0, 1)]
+    names = view.prefetch_names(nearby)
+    return any(h == SEA_SURFACE_Y and _floor(name) and is_water_block(names.get((a, h - 1, b)))
+               and names.get((a, h + 1, b)) in _OPEN for (a, h, b), name in names.items())
+
+
 def _islet(view, pos, *, wet, recovery=False):
     x, fy, z = block_cell(pos)
+    if wet and not _near_wet_foothold(view, x, z, recovery):
+        return False
     y = SEA_SURFACE_Y if wet or recovery else min(fy - 1, SEA_SURFACE_Y)
     outer = [(x + dx, y, z + dz) for dx in range(-8, 9) for dz in range(-8, 9)
              if 4 <= dx * dx + dz * dz <= 64]
@@ -150,30 +168,23 @@ def _islet(view, pos, *, wet, recovery=False):
             return False
         card_hit("C-551", "开水环不足，确认无林浮冰起点并放行离岛")
         return True
-    if not wet:
-        return _floor(base)
-    if recovery:
-        # A reconnect can leave us in the water beside a raised rock ledge.
-        nearby = [(x + dx, h, z + dz) for dx in range(-3, 4) for dz in range(-3, 4)
-                  for h in range(SEA_SURFACE_Y + 1, 71)]
-        names = view.prefetch_names(standing_cells(nearby))
-        return any(_standable(names, cell) for cell in nearby)
-    # Recover an accidental fall (or a reconnect already in water) only beside
-    # a verified floating foothold, not in an arbitrary river or near a bank.
-    nearby = [(x + dx, y + dy, z + dz) for dx in range(-3, 4) for dz in range(-3, 4)
-              for dy in (-1, 0, 1)]
-    names = view.prefetch_names(nearby)
-    return any(h == y and _floor(name) and is_water_block(names.get((a, h - 1, b)))
-               and names.get((a, h + 1, b)) in _OPEN for (a, h, b), name in names.items())
+    return wet or _floor(base)
 
 
-def _islet_resources_clear(client):
+def _islet_resources_clear(client, *, types=_ISLET_RESOURCES, radius=_RECOVERY_SCAN_RADIUS):
     try:
-        return not _rows(client, _ISLET_RESOURCES, _RECOVERY_SCAN_RADIUS)
+        result = client.find_blocks(types=types, radius=radius, limit=250)
     except ApiError as err:
         if err.kind == FATAL:
             raise
         return False
+    rows = result["blocks"]
+    # Exposed seabed ore or submerged logs do not make the dry islet resourceful.
+    if result["total"] > len(rows) or any((p := _position(row)) is None or p[1] >= SEA_SURFACE_Y for row in rows):
+        return False
+    if rows:
+        card_hit("C-732", "仅发现水线下的资源，不再阻止孤台离岛")
+    return True
 
 
 def _open_water(view, cols):
@@ -181,6 +192,34 @@ def _open_water(view, cols):
     return all(is_water_block(names.get((x, SEA_SURFACE_Y - 1, z)))
                and (names.get((x, SEA_SURFACE_Y, z)) in _OPEN
                     or is_water_block(names.get((x, SEA_SURFACE_Y, z)))) for x, z in cols)
+
+
+def _drifted_islet(view, pos, spawn):
+    x, _, z = block_cell(pos)
+    if not _open_water(view, ((x + dx * _RECOVERY_COLLAR_RADIUS, z + dz * _RECOVERY_COLLAR_RADIUS)
+                              for dx, dz in _DIRECTIONS[::2])):
+        return False
+    # Prioritize the observed spawn chunk; it is a search hint, not terrain proof.
+    chunks = {(spawn[0] >> 4, spawn[2] >> 4): []} if spawn else {}
+    for dx in range(-_DRIFT_RADIUS, _DRIFT_RADIUS + 1):
+        for dz in range(-_DRIFT_RADIUS, _DRIFT_RADIUS + 1):
+            if dx * dx + dz * dz <= _DRIFT_RADIUS ** 2:
+                a, b = x + dx, z + dz
+                chunks.setdefault((a >> 4, b >> 4), []).append((a, b))
+    # Check the waterline across chunks before spending the remaining section budget above it.
+    for floor_y in (SEA_SURFACE_Y, SEA_SURFACE_Y + 1):
+        for cols in chunks.values():
+            if floor_y == SEA_SURFACE_Y:
+                surface = view.prefetch_names((a, floor_y, b) for a, b in cols)
+                cols = [(a, b) for (a, _, b), name in surface.items() if _floor(name)]
+                if not cols:
+                    continue
+            names = view.prefetch_names((a, h, b) for a, b in cols
+                                        for h in range(floor_y, _ISLET_MAX_FOOT_Y + 2))
+            if any(_standable(names, cell) and _islet(view, cell, wet=False, recovery=True)
+                   for cell in names if floor_y < cell[1] <= _ISLET_MAX_FOOT_Y):
+                return True
+    return False
 
 
 def _sandbar_exits(view, pos):
@@ -389,7 +428,7 @@ class DepartOceanSpawn(Skill):
             return "本次海上搜索已走完八个方位"
         if _wet(st):
             return "" if (search is not None and search.departed) or SEA_SURFACE_Y - 15 <= pos[1] < 64 else "不在海面附近"
-        if st.get("on_ground") is not True or not 60 <= pos[1] <= 70:
+        if st.get("on_ground") is not True or not 60 <= pos[1] <= _ISLET_MAX_FOOT_Y:
             return "未确认海面干地起点"
         if state.night_water_reentry_locked():
             card_hit("C-435", "夜间应急返岸后暂缓主动远游离岛")
@@ -445,6 +484,12 @@ class DepartOceanSpawn(Skill):
             card_hit("C-566", "应急换岸后已离开浮台近场，沿已验证浮台续接离岛")
             if recovery:
                 card_hit("C-689", "带木且应急换岸后仍在孤岛外水域，接续离岛")
+        elif (wet and _drifted_islet(view, pos, memo_for(state).get_spawn())
+              and _islet_resources_clear(view._client, types=_LOGS, radius=64)
+              and (not recovery or _islet_resources_clear(view._client))):
+            search.departed = True
+            reason = ""
+            card_hit("C-732", "落水漂离近场后，重新确认无林孤台并接续离岛")
         search.probe = site, now, reason, exits
         return reason
 

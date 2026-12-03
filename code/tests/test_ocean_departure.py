@@ -1,10 +1,12 @@
 import math
 import time
 import unittest
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import patch
 
 from mcagent.client import ApiError, Client
+from mcagent.loop.goals import GOAL_MAP
 from mcagent.loop.policy import CampaignPlanner, RulePlanner
 from mcagent.loop.strategy_async import clone_state_for_worker
 from mcagent.planner.skill_choice import resolve_choice
@@ -15,6 +17,7 @@ from mcagent.skills.base import failure
 from mcagent.skills.ocean_departure import DepartOceanSpawn
 from mcagent.skills.terrain_view import TerrainView
 from mcagent.skills.testing import GridWorld, drive
+from mcagent.skills.world_memo import memo_for
 
 
 class Ocean(GridWorld):
@@ -207,6 +210,39 @@ class OceanDepartureTests(unittest.TestCase):
                 self.assertGreater(state.pos[0], x + 2.5)
                 choice.skill.abort()
                 self.assertEqual(DepartOceanSpawn.confirmed_block(state), "")
+
+    def test_swimmer_drifted_from_raised_islet_can_depart_and_land(self):
+        for wood in (0, 4):
+            with self.subTest(wood=wood):
+                world = Ocean({(74, 65, 0): "oak_log", (-44, 53, 16): "jungle_log", (13, 48, -6): "coal_ore"},
+                              beach=True, islet_top=64)
+                world.items["birch_log"] = wood
+                world.st.update(pos=[7.8, 62.8, -15.8], in_water=True, on_ground=False)
+                ex, state = world.session()
+                drive(DepartOceanSpawn(), ex, state)
+                self.assertFalse(state.st["in_water"])
+                self.assertGreaterEqual(state.pos[0], 65)
+
+    def test_drift_recovery_prioritizes_observed_spawn_without_ignoring_distance(self):
+        for dx, dz in ((18, 0), (-18, 0), (0, 18), (0, -18), (19, 0)):
+            with self.subTest(dx=dx, dz=dz):
+                world = Ocean(islet_radius=0, islet_top=64)
+                world.items["birch_log"] = 4
+                world.st.update(pos=[dx + 0.5, 62.8, dz + 0.5], in_water=True, on_ground=False)
+                _, state = world.session()
+                memo_for(state).set_spawn((0.5, 65.0, 0.5))
+                self.assertEqual(DepartOceanSpawn.confirmed_block(state) == "", dx != 19)
+
+    def test_drift_recovery_requires_isolated_platform_and_no_nearby_logs(self):
+        for world in (
+            Ocean(islet_radius=-1),
+            Ocean(islet_radius=-1, sand_height=lambda x, z: 64 if z >= 0 else 0),
+            Ocean({(55, 64, 0): "birch_log"}, islet_top=64),
+        ):
+            with self.subTest(land=world.islet_radius, logs=world.trees):
+                world.st.update(pos=[7.8, 62.8, -15.8], in_water=True, on_ground=False)
+                _, state = world.session()
+                self.assertNotEqual(DepartOceanSpawn.confirmed_block(state), "")
 
     def test_carrying_wood_does_not_depart_from_a_continuous_coast(self):
         for world in (
@@ -681,3 +717,23 @@ class OceanDepartureTests(unittest.TestCase):
         planner = CampaignPlanner(strategy="rule")
         planner.rules.station_client = world
         self.assertEqual(planner.select(state, []).skill.name, DepartOceanSpawn.name)
+
+    def test_campaign_pre_mine_provision_gates_depart_before_scouting_or_wood(self):
+        for hp, ordinary in ((13, "scout_island"), (20, "gather_wood")):
+            for islet in (True, False):
+                with self.subTest(hp=hp, islet=islet):
+                    world = Ocean({(13, 48, -6): "coal_ore"}, islet_top=64, land=not islet)
+                    world.items.update(birch_log=4, stone_pickaxe=1, stone_axe=1, stone_sword=1)
+                    world.st.update(health=hp, food=16)
+                    _, state = world.session()
+                    planner = CampaignPlanner(
+                        strategy="rule", ledger=(replace(GOAL_MAP["smelt_iron"], prereq_goals=()),),
+                        mine_surface_observer=lambda _: True,
+                    )
+                    planner.rules.station_client = world
+                    planner.record_environment_block(REGISTRY["gather_food"](), EnvBlocked(
+                        "无动物", missing_predicate="food_source", searched_volume="nearby", wake_on="chunk_moved",
+                    ), state)
+                    choice = planner.select(state, [])
+                    self.assertIsNotNone(choice.skill, choice.reason)
+                    self.assertEqual(choice.skill.name, DepartOceanSpawn.name if islet else ordinary, choice.reason)
