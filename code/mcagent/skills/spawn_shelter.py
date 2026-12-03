@@ -1454,6 +1454,9 @@ class BuildSpawnShelter(Skill):
             list(work.center), dimension=dim, chests=placed_chests or None,
             shelter_tier=tier, mine_entry=list(bp["mine_entry"]), **placed_stations,
         )
+        retry_at = _refuge_cooldowns(state, scope[0]).pop(work.center, None)
+        if retry_at is not None and monotonic() < retry_at:
+            card_hit("C-869", "营地全壳及出口验收通过，解除原址冷却")
         memo.clear_shelter_work(work.center, dimension=dim, server=scope[1])
         if resumed:
             card_hit("C-245", "原址全壳与实走出口均验收，升为正式营地")
@@ -1475,6 +1478,18 @@ class BuildSpawnShelter(Skill):
 
 _REFUGE_KIND = "spawn_shelter"
 _REFUGE_RADIUS = 48.0
+_REFUGE_RETRY_S = 300.0
+
+
+class _RefugeCheckFailed(Replan):
+    """Observed shell, entrance, or sealing material failed preflight."""
+
+
+def _refuge_cooldowns(state: "State", world_scope: tuple[str, int, int]) -> dict[Cell, float]:
+    entry = getattr(state, "_spawn_refuge_cooldowns", None)
+    if entry is None or entry[0] != world_scope:
+        entry = state._spawn_refuge_cooldowns = (world_scope, {})
+    return entry[1]
 
 
 def _foot_center(cell: Cell) -> Point3:
@@ -1496,7 +1511,13 @@ def _nearby_refuge(state: "State", st: Mapping[str, Any]) -> dict | None:
         return None
     if (camp := recorded_spawn_shelter(state)) is not None:
         try:
-            if math.dist(feet_pos(st), _foot_center(block_cell(camp["pos"]))) <= _REFUGE_RADIUS:
+            center = block_cell(camp["pos"])
+            if math.dist(feet_pos(st), _foot_center(center)) <= _REFUGE_RADIUS:
+                cooldowns = _refuge_cooldowns(state, state.world_scope())
+                if (retry_at := cooldowns.get(center)) is not None:
+                    if monotonic() < retry_at:
+                        return None
+                    del cooldowns[center]
                 return camp
         except Replan:
             pass
@@ -1533,6 +1554,8 @@ def _refuge_shell(ex: "Executor", center: Cell):
     cells = spawn_shelter_shell_cells(center)
     blocks = shelter_blocks(ex.client, cells, force=True, needs_state=needs_dry_state,
                             solid_only=cells, reason="camp_refuge_shell")
+    if not all(blocks.values()):
+        raise Replan("营地墙顶尚未完整观测")
     for direction in _DOOR_DIRECTIONS:
         passage = shelter_passage(center, direction)
         x, y, z = passage[1]
@@ -1548,7 +1571,31 @@ def _refuge_shell(ex: "Executor", center: Cell):
             return passage, threshold, shell, "", ()
         elif all(plug := tuple(_refuge_plug_at(blocks[p], p) for p in threshold)):
             return passage, threshold, shell, "", plug
-    raise Replan("营地墙顶不完整或没有可安全关闭的入口")
+    raise _RefugeCheckFailed("营地墙顶不完整或没有可安全关闭的入口")
+
+
+def _refuge_entry(ex: "Executor", state: "State", center: Cell):
+    passage, threshold, shell, door, existing_plug = _refuge_shell(ex, center)
+    inner, entry, outer = passage
+    plug = ""
+    if not door:
+        refresh_inventory(ex, state)
+        plug = next((item for item in _CAP_BLOCK_ORDER
+                     if _refuge_plug_material(item) and state.count(item) >= 2), "")
+        if not plug or any(is_protected_cell(p) for p in threshold):
+            raise _RefugeCheckFailed("无门营地缺少可徒手拆除的临时封口")
+    x, y, z = entry
+    support_cell = (x, y - 1, z)
+    cells = (*shelter_stance_cells(inner), support_cell, *shelter_stance_cells(outer))
+    read = shelter_block_reader(ex, cells, force=True, reason="camp_refuge_passage")
+    blocks = {cell: read(cell) for cell in cells}
+    if not all(blocks.values()):
+        raise Replan("营地入口尚未完整观测")
+    support = blocks[support_cell]
+    if (not is_safe_solid_floor(support) or matches_fluid(support)
+            or not all(shelter_exit_cell_is_dry(blocks.__getitem__, p) for p in (inner, outer))):
+        raise _RefugeCheckFailed("营地入口没有确认的干燥通道")
+    return passage, threshold, shell, door, existing_plug, plug
 
 
 def spawn_shelter_seals_intact(ex: "Executor", info: Mapping[str, Any], *, force: bool = False) -> bool:
@@ -1628,24 +1675,15 @@ class EnterSpawnShelter(Skill):
             return False  # A safety check does not replace the destination check in move_segmented.
 
         center = block_cell(camp["pos"])
-        passage, threshold, shell, door, existing_plug = _refuge_shell(ex, center)
+        try:
+            passage, threshold, shell, door, existing_plug, plug = _refuge_entry(ex, state, center)
+        except _RefugeCheckFailed as exc:
+            # Observations may overlap Safety's polling. Do not blame the camp if danger arrived.
+            check(state.refresh_status(ex.client, max_age_s=0))
+            _refuge_cooldowns(state, scope[0])[center] = monotonic() + _REFUGE_RETRY_S
+            card_hit("C-869", f"营地入口预检失败，原址冷却 300 秒：{exc}")
+            raise
         inner, entry, outer = passage
-        plug = ""
-        if not door:
-            refresh_inventory(ex, state)
-            plug = next((item for item in _CAP_BLOCK_ORDER
-                         if _refuge_plug_material(item) and state.count(item) >= 2), "")
-            if not plug or any(is_protected_cell(p) for p in threshold):
-                raise Replan("无门营地缺少可徒手拆除的临时封口")
-        x, y, z = entry
-        read = shelter_block_reader(
-            ex, (cell for stance in passage for cell in shelter_stance_cells(stance)),
-            force=True, reason="camp_refuge_passage",
-        )
-        support = read((x, y - 1, z))
-        if (not is_safe_solid_floor(support) or matches_fluid(support)
-                or not all(shelter_exit_cell_is_dry(read, p) for p in (inner, outer))):
-            raise Replan("营地入口没有确认的干燥通道")
         st = state.refresh_status(ex.client, max_age_s=0)
         check(st)
         here = block_cell(st["pos"])

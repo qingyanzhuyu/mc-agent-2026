@@ -10,7 +10,7 @@ from mcagent.skills import shelter_repair, spawn_shelter
 from mcagent.skills.night_shelter import NightShelter
 from mcagent.skills.shelter_site import evaluate_shelter_site, select_shelter_site, shelter_passage
 from mcagent.skills.sightline import STATION_EYE_REACH, block_cell, can_reach_block
-from mcagent.skills.spawn_shelter import BuildSpawnShelter, _place_structural, shelter_blueprint
+from mcagent.skills.spawn_shelter import BuildSpawnShelter, EnterSpawnShelter, _place_structural, shelter_blueprint
 from mcagent.skills.testing import GridWorld, drive
 from mcagent.skills.world_memo import ShelterWork, memo_for
 from tests.test_shelter_site_fast_scan import _floor, _ShelterRouteWorld
@@ -572,6 +572,101 @@ class Tier1ResumeTests(unittest.TestCase):
             dimension="overworld", server=state.snapshot().get("server"),
         )
         return world, ex, state
+
+    def _night_refuge(self, gaps=_GAPS, *, dirt=2):
+        world, ex, state = self._shell(gaps, 3, start=_PASSAGE[2])
+        world.items["dirt"] = dirt
+        world.st.update(is_day=False, time_of_day=18000)
+        state.set_status(world.status())
+        memo_for(state).set_camp(_CENTER, shelter_tier=1)
+        return world, ex, state
+
+    def test_damaged_refuge_falls_back_to_night_shelter_until_build_is_verified(self):
+        world, ex, state = self._night_refuge()
+        planner = RulePlanner()
+        entry = planner._night_surface_guard(state, state.snapshot(), "夜间避险").skill
+        self.assertIsInstance(entry, EnterSpawnShelter)
+        with self.assertRaisesRegex(Replan, "营地墙顶不完整"):
+            drive(entry, ex, state)
+        self.assertEqual(ex.acts, [])
+        self.assertIsNone(spawn_shelter._nearby_refuge(state, state.snapshot()))
+        self.assertTrue(EnterSpawnShelter.blocked(state))
+        self.assertIsInstance(planner._night_surface_guard(state, state.snapshot(), "夜间避险").skill, NightShelter)
+
+        # Exercise completion of the recorded work without changing the planner's build policy.
+        world.st.update(is_day=True, time_of_day=6000)
+        state.set_status(world.status())
+        build = BuildSpawnShelter()
+        with self._no_new_site():
+            drive(build, ex, state)
+        self.assertEqual(build.verify_done(state), "")
+        world.st.update(is_day=False, time_of_day=18000)
+        state.set_status(world.status())
+        entry = planner._night_surface_guard(state, state.snapshot(), "夜间避险").skill
+        self.assertIsInstance(entry, EnterSpawnShelter)
+        drive(entry, ex, state)
+        self.assertEqual(entry.verify_done(state), "")
+
+    def test_entry_preflight_failures_cool_only_the_failed_center_for_five_minutes(self):
+        for dry_passage in (False, True):
+            with self.subTest(dry_passage=dry_passage):
+                self.now = 1000.0
+                world, ex, state = self._night_refuge(set(), dirt=0 if dry_passage else 2)
+                if not dry_passage:
+                    world.blocks[_PASSAGE[2]] = "water"
+                with self.assertRaisesRegex(Replan, "无门营地缺少" if dry_passage else "没有确认的干燥通道"):
+                    drive(EnterSpawnShelter(), ex, state)
+                self.assertTrue(EnterSpawnShelter.blocked(state))
+                memo = memo_for(state)
+                memo.set_camp((8, 64, 0), shelter_tier=1)
+                self.assertFalse(EnterSpawnShelter.blocked(state))
+                memo.set_camp(_CENTER, shelter_tier=1)
+                self.now += 299
+                self.assertTrue(EnterSpawnShelter.blocked(state))
+                self.now += 1
+                self.assertFalse(EnterSpawnShelter.blocked(state))
+
+    def test_damaged_refuge_cooldown_does_not_cross_world_scope(self):
+        world, ex, state = self._night_refuge()
+        with self.assertRaisesRegex(Replan, "营地墙顶不完整"):
+            drive(EnterSpawnShelter(), ex, state)
+        self.assertTrue(EnterSpawnShelter.blocked(state))
+        state.set_status({**world.status(), "dimension": "the_nether"})
+        state.set_status(world.status())
+        self.assertFalse(EnterSpawnShelter.blocked(state))
+
+    def test_danger_during_shell_check_does_not_cool_camp(self):
+        for changes in ({"health": 18}, {"nearest_hostile": {"name": "zombie", "dist": 5}}):
+            with self.subTest(changes=changes):
+                world, ex, state = self._night_refuge()
+                get_block = world.get_block
+                safe = world.status()
+
+                def danger_during_read(pos, **kwargs):
+                    world.st.update(changes)
+                    return get_block(pos)
+
+                with (patch.object(world, "get_block", side_effect=danger_during_read),
+                      self.assertRaisesRegex(Replan, "回营期间受伤或站位不安全")):
+                    drive(EnterSpawnShelter(), ex, state)
+                state.set_status(safe)
+                self.assertFalse(EnterSpawnShelter.blocked(state))
+
+    def test_incomplete_terrain_reads_do_not_cool_camp(self):
+        for cell in (_PASSAGE[2], (0, 66, 0)):
+            with self.subTest(cell=cell):
+                world, ex, state = self._night_refuge(set())
+                get_block = world.get_block
+
+                def not_loaded(pos, **kwargs):
+                    if tuple(pos) == cell:
+                        raise ApiError("not_loaded")
+                    return get_block(pos)
+
+                with (patch.object(world, "get_block", side_effect=not_loaded),
+                      self.assertRaisesRegex(Replan, "尚未完整观测")):
+                    drive(EnterSpawnShelter(), ex, state)
+                self.assertFalse(EnterSpawnShelter.blocked(state))
 
     def test_52_of_55_repairs_through_linked_doorway_when_exterior_has_no_sight(self):
         world, ex, state = self._shell(_GAPS, 3)
