@@ -21,7 +21,8 @@ class Ocean(GridWorld):
 
     _block_cache_key = staticmethod(Client._block_cache_key)
 
-    def __init__(self, trees=(), *, land=False, beach=False, islet_radius=1, sand_height=None):
+    def __init__(self, trees=(), *, land=False, beach=False, islet_radius=1, sand_height=None,
+                 islet_material="stone", islet_substrate="water"):
         super().__init__()
         self.st.update(dimension="overworld", time_of_day=3000, in_water=False, submerged=False, oxygen=20)
         self.trees = dict(trees)
@@ -30,6 +31,8 @@ class Ocean(GridWorld):
         self.land = land
         self.sand_height = sand_height or (lambda x, z: 63 if beach and x >= 65 else 0)
         self.islet_radius = islet_radius
+        self.islet_material = islet_material
+        self.islet_substrate = islet_substrate
         self.stall = False
         self.tick = 1.0
         self.view = TerrainView(self, clock=lambda: self.tick)
@@ -55,6 +58,8 @@ class Ocean(GridWorld):
         self.sections.append(section)
         ox, oy, oz = (v * 16 for v in section)
         palette = ["air", "water", "stone", "sand"]
+        palette.extend(name for name in (self.islet_material, self.islet_substrate) if name not in palette)
+        surface, substrate = palette.index(self.islet_material), palette.index(self.islet_substrate)
         data = []
         sand = {(x, z): self.sand_height(x, z) for z in range(oz, oz + 16) for x in range(ox, ox + 16)}
         for y in range(oy, oy + 16):
@@ -64,8 +69,8 @@ class Ocean(GridWorld):
                         idx = 2
                     elif 63 <= sand[x, z] and y <= sand[x, z]:
                         idx = 3
-                    elif y == 63 and max(abs(x), abs(z)) <= self.islet_radius:
-                        idx = 2
+                    elif 60 <= y <= 63 and max(abs(x), abs(z)) <= self.islet_radius:
+                        idx = surface if y == 63 else substrate
                     else:
                         idx = 1 if y <= 62 else 0
                     if data and data[-1][0] == idx:
@@ -128,6 +133,66 @@ class OceanDepartureTests(unittest.TestCase):
     def test_wooded_shore_uses_normal_wood_route(self):
         choice, _, _, _ = self.choose(Ocean({(3, 64, 0): "oak_log"}.items(), land=True))
         self.assertEqual(choice.skill.name, "gather_wood")
+
+    def test_woodless_sea_ice_departs_across_ice_and_swims_to_wooded_shore(self):
+        for ice, substrate in (("ice", "water"), ("packed_ice", "water"),
+                               ("blue_ice", "water"), ("packed_ice", "packed_ice")):
+            with self.subTest(ice=ice, substrate=substrate):
+                world = Ocean({(74, 65, 0): "oak_log"}, beach=True, islet_radius=12,
+                              islet_material=ice, islet_substrate=substrate)
+                choice, ex, state, _ = self.choose(world)
+                self.assertEqual(DepartOceanSpawn.confirmed_block(state), "")
+                self.assertEqual(choice.skill.name, DepartOceanSpawn.name)
+                choice.skill.step(ex, state)
+                self.assertEqual(world.calls[0][0], "move_to")
+                self.assertGreater(state.pos[0], 13)
+                self.assertAlmostEqual(state.pos[2], 0.5)
+                self.assertTrue(world.st["in_water"])
+                drive(choice.skill, ex, state)
+                self.assertTrue(state.st["on_ground"])
+                self.assertGreaterEqual(state.pos[0], 65)
+
+    def test_at_night_failed_local_wood_probe_hands_off_to_departure_without_waiting(self):
+        world = Ocean(islet_radius=12, islet_material="ice")
+        world.st.update(time_of_day=18000)
+        choice, ex, state, planner = self.choose(world)
+        self.assertEqual(choice.skill.name, "gather_wood")
+        with self.assertRaisesRegex(Replan, "短程补木未找到"):
+            drive(choice.skill, ex, state)
+        self.assertFalse(world.calls)
+        departure = planner.choose(state).skill
+        self.assertEqual(departure.name, DepartOceanSpawn.name)
+        self.addCleanup(departure.abort)
+        departure.step(ex, state)
+        self.assertLess(state.pos[2], -12)
+        self.assertTrue(world.st["in_water"])
+
+    def test_ice_without_water_below_does_not_prove_an_islet_on_solid_land(self):
+        for substrate, shore in (("stone", False), ("packed_ice", True)):
+            with self.subTest(substrate=substrate, shore=shore):
+                _, state = Ocean(land=shore, islet_radius=12, islet_material="packed_ice",
+                                 islet_substrate=substrate).session()
+                self.assertTrue(DepartOceanSpawn.confirmed_block(state))
+
+    def test_ice_probe_rechecks_for_logs_out_to_64_only_after_cache_expires(self):
+        for log_x in (31, 63):
+            with self.subTest(log_x=log_x):
+                world = Ocean(islet_radius=12, islet_material="ice")
+                _, state = world.session()
+                with patch.object(ocean_departure, "time", SimpleNamespace(monotonic=lambda: world.tick)):
+                    self.assertEqual(DepartOceanSpawn.confirmed_block(state), "")
+                    world.trees[(log_x, 64, 0)] = "oak_log"
+                    world.tick += 1
+                    self.assertEqual(DepartOceanSpawn.confirmed_block(state), "")
+                    world.tick += 1
+                    world.status()
+                    self.assertTrue(DepartOceanSpawn.confirmed_block(state))
+
+    def test_ice_probe_requires_a_successful_log_scan(self):
+        world = Ocean(islet_radius=12, islet_material="ice")
+        _, state = world.session()
+        with patch.object(world, "find_blocks", side_effect=ApiError("timeout", "scan unavailable")):
+            self.assertTrue(DepartOceanSpawn.confirmed_block(state))
 
     def test_nearest_far_log_beats_underwater_sand_and_hands_off_on_dry_land(self):
         world = Ocean({(74, 65, 0): "oak_log", (3, 59, 0): "sand"}.items(), beach=True)

@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 from weakref import WeakKeyDictionary
 
 from ..cardhit import card_hit
+from ..client import FATAL, ApiError
 from ..runtime import Replan
 from .base import Skill, failure, rec
 from .block_table import BLOCK_TABLE
@@ -32,6 +33,8 @@ _SAND_CUE_MIN, _SANDBAR_EXIT_REACH = 24, 12
 _WOOD = (*_LOGS, *BOAT_PLANKS.values(), "warped_planks", "crimson_planks", "wooden_pickaxe",
          "wooden_axe", "wooden_sword", "wooden_shovel", "wooden_hoe")
 _OPEN = AIR - {"void_air"}
+_SEA_ICE = ("ice", "packed_ice", "blue_ice")
+_ICE_RING = _OPEN | {*_SEA_ICE, "snow"}
 _MAX_S, _MAX_DISTANCE, _LEG_MIN = 360, 600, 160
 _MISS_CODES = {"path_not_found", "stalled", "timeout", "unreachable", "unreachable_recent"}
 _STOP = ("hurt", "death")
@@ -105,6 +108,7 @@ def _islet(view, pos, *, wet):
              if 4 <= dx * dx + dz * dz <= 64]
     footing = (x, fy - 1, z)
     names = view.prefetch_names((*outer, *((a, h - 1, c) for a, h, c in outer), footing))
+    base = names.get(footing)
     water = [(a, c) for a, h, c in outer if is_water_block(names.get((a, h, c))) or
              names.get((a, h, c)) in _OPEN and is_water_block(names.get((a, h - 1, c)))]
     open_columns = sum(names.get(cell) in _OPEN or is_water_block(names.get(cell)) for cell in outer)
@@ -112,9 +116,26 @@ def _islet(view, pos, *, wet):
     if open_columns <= len(outer) / 2 or not all(
         any((a - x) * dx + (c - z) * dz >= 3 for a, c in water) for dx, dz in _DIRECTIONS[::2]
     ):
-        return False
+        if wet or base not in _SEA_ICE or not _floor(base):
+            return False
+        below = view.prefetch_names((x, fy - dy, z) for dy in (2, 3, 4)).values()
+        # An ice-only ring can identify thick sea ice, but not ice over observed solid land.
+        if not any(map(is_water_block, below)) and (
+            any(name not in _ICE_RING for name in below)
+            or not all((name := names.get(cell)) in _ICE_RING or is_water_block(name) for cell in outer)
+        ):
+            return False
+        try:
+            if _rows(view._client, _LOGS, 64):
+                return False
+        except ApiError as err:
+            if err.kind == FATAL:
+                raise
+            return False
+        card_hit("C-551", "开水环不足，确认无林浮冰起点并放行离岛")
+        return True
     if not wet:
-        return _floor(names.get(footing))
+        return _floor(base)
     # Recover an accidental fall (or a reconnect already in water) only beside
     # a verified floating foothold, not in an arbitrary river or near a bank.
     nearby = [(x + dx, y + dy, z + dz) for dx in range(-3, 4) for dz in range(-3, 4)
