@@ -523,9 +523,7 @@ class TrialLandmarkCooldownTests(unittest.TestCase):
         world.st["dimension"] = "overworld"
         ex, state = world.session()
         memo = memo_for(state)
-        # Test ordinary navigation with tags that do not use a dedicated buried route.
-        label, other_label = "village", "pillager_outpost"
-        memo.record_landmark(label, (1, 40, 0))
+        memo.record_landmark("deep_dark", (1, 40, 0))
         now = 1000.0
 
         def approach(label):
@@ -534,38 +532,38 @@ class TrialLandmarkCooldownTests(unittest.TestCase):
         with (patch.object(memo, "_clock", side_effect=lambda: now),
               patch.object(world, "move_to", side_effect=ApiError("path_not_found")) as move):
             with self.assertRaisesRegex(EnvBlocked, "地下或地形阻隔"):
-                approach(label)
+                approach("deep_dark")
             move.assert_called_once()
 
             # Another anchor for the same label cannot provoke a move from the same chunk.
-            memo.record_landmark(label, (1, 12, 0))
+            memo.record_landmark("deep_dark", (1, 12, 0))
             world.st["pos"] = [-2.5, 64, 0.5]
             now += 119.99
             with self.assertRaisesRegex(EnvBlocked, "冷却"):
-                approach(label)
+                approach("deep_dark")
             move.assert_called_once()
 
             now = 1120.0
             with self.assertRaisesRegex(EnvBlocked, "地下或地形阻隔"):
-                approach(label)
+                approach("deep_dark")
             self.assertEqual(move.call_count, 2)
 
             # Neither a different label nor a new origin chunk inherits the regional block.
-            memo.record_landmark(other_label, (1, 15, 0))
+            memo.record_landmark("lush_caves", (1, 15, 0))
             with self.assertRaisesRegex(EnvBlocked, "地下或地形阻隔"):
-                approach(other_label)
+                approach("lush_caves")
             world.st["pos"] = [0.5, 64, 0.5]
             with self.assertRaisesRegex(EnvBlocked, "地下或地形阻隔"):
-                approach(label)
+                approach("deep_dark")
             self.assertEqual(move.call_count, 4)
 
             # Returning to the same position after a dimension change makes a new scope.
             for dim in ("the_nether", "overworld"):
                 world.st["dimension"] = dim
                 state.set_status(world.status())
-            memo.record_landmark(label, (1, -10, 0))
+            memo.record_landmark("deep_dark", (1, -10, 0))
             with self.assertRaisesRegex(EnvBlocked, "地下或地形阻隔"):
-                approach(label)
+                approach("deep_dark")
             self.assertEqual(move.call_count, 5)
 
     def test_deep_final_stall_after_a_surface_hop(self):

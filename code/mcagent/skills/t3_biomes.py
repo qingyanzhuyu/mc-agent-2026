@@ -9,7 +9,6 @@ from ..cardhit import card_hit
 from ..runtime import EnvBlocked, Executor, Replan, State, has_equipped_armor
 from .allay_approach import ALLAY_RADIUS, allay_approach_blocked, approach_allay_outpost
 from .base import Param, Skill, rec
-from .buried_landmark import filter_buried_hits
 from .encounter import _ARROWS, combat_melee, shoot_projectile
 from .field import _grounded, equip_item, place_block, scan_blocks, scan_entities
 from .interaction import _clear_posture, use_item_on
@@ -49,11 +48,8 @@ def _req_ents(ex: Executor, state: State, types, radius: int, msg: str, pred: st
     ents = _ready(scan_entities(ex, state, types, radius=radius))["entities"]
     if not ents: raise _env_blocked(msg, pred, f"半径 {radius} 格实体")
     return ents
-def _req_blks(ex: Executor, state: State, types, radius: int, msg: str, pred: str, skill: str = "",
-              *, buried_kind: str | None = None) -> list[dict]:
+def _req_blks(ex: Executor, state: State, types, radius: int, msg: str, pred: str, skill: str = "") -> list[dict]:
     blks = _ready(scan_blocks(ex, state, types, radius=radius, limit=8, skill_name=skill))["blocks"]
-    if buried_kind is not None:
-        blks = filter_buried_hits(state.st, buried_kind, blks)
     if not blks: raise _env_blocked(msg, pred, f"半径 {radius} 格")
     return blks
 def _req_ents_or_landmark(ex: Executor, state: State, types, radius: int, msg: str, pred: str, landmark: str) -> Generator[dict, None, list[dict]]:
@@ -61,15 +57,11 @@ def _req_ents_or_landmark(ex: Executor, state: State, types, radius: int, msg: s
     except EnvBlocked:
         if not (yield from goto_known_landmark_or_biome(ex, state, landmark)): raise
         return _req_ents(ex, state, types, radius, msg, pred)
-def _req_blks_or_landmark(ex: Executor, state: State, types, radius: int, msg: str, pred: str,
-                          landmark: str, skill: str = "", *, allow_excavate: bool = False) -> Generator[dict, None, list[dict]]:
-    buried_kind = landmark if allow_excavate else None
-    try:
-        return _req_blks(ex, state, types, radius, msg, pred, skill=skill, buried_kind=buried_kind)
+def _req_blks_or_landmark(ex: Executor, state: State, types, radius: int, msg: str, pred: str, landmark: str, skill: str = "") -> Generator[dict, None, list[dict]]:
+    try: return _req_blks(ex, state, types, radius, msg, pred, skill=skill)
     except EnvBlocked:
-        if not (yield from goto_known_landmark_or_biome(ex, state, landmark, allow_excavate=allow_excavate)):
-            raise
-        return _req_blks(ex, state, types, radius, msg, pred, skill=skill, buried_kind=buried_kind)
+        if not (yield from goto_known_landmark_or_biome(ex, state, landmark)): raise
+        return _req_blks(ex, state, types, radius, msg, pred, skill=skill)
 def _inv_entries(state: State) -> list[dict]:
     inv = state.inventory or {}
     return [r for r in (inv.get("items") or ()) if isinstance(r, dict)] + [inv[k] for k in ("held", "offhand") if isinstance(inv.get(k), dict)]
@@ -258,10 +250,7 @@ class KillNearSculkCatalyst(_BiomeSkill):
     def blocked(cls, state: State) -> str: return _gate(state, state.hp >= 10 and (_pick_melee(state) is not None or _has_bow(state)), "生命值不足 10 或缺少近战武器/弓箭")
     def _run(self, ex: Executor, state: State):
         st, radius = self._begin(ex, state), self.args["radius"]
-        cats = yield from _req_blks_or_landmark(
-            ex, state, "sculk_catalyst", radius, f"半径 {radius} 格内未发现幽匿催发体",
-            "visible_block:sculk_catalyst", "deep_dark", self.name, allow_excavate=True,
-        )
+        cats = yield from _req_blks_or_landmark(ex, state, "sculk_catalyst", radius, f"半径 {radius} 格内未发现幽匿催发体", "visible_block:sculk_catalyst", "deep_dark", self.name)
         st = state.refresh_status(ex.client, max_age_s=0)
         ccenter = block_center(min(cats, key=lambda b: eye_to_block_dist(st, b["pos"]))["pos"])
         mobs = [e for e in _ready(scan_entities(ex, state, None, radius=radius))["entities"]
@@ -280,11 +269,6 @@ class KillNearSculkCatalyst(_BiomeSkill):
             yield from shoot_projectile(ex, state, entity=target, weapon="bow", retreat_pos=retreat, max_distance=min(32, radius))
         self._done = True
 
-def _scan_axolotls(ex: Executor, state: State, radius: int) -> list[dict]:
-    hits = _ready(scan_entities(ex, state, "axolotl", radius=radius))["entities"]
-    return filter_buried_hits(state.st, "lush_caves", hits)
-
-
 @register
 class AssistAxolotlHunt(_BiomeSkill):
     name, goal, description = "assist_axolotl_hunt", "t3:axolotl_hunt", "协助美西螈击杀水生猎物触发并肩作战"
@@ -295,22 +279,22 @@ class AssistAxolotlHunt(_BiomeSkill):
     def blocked(cls, state: State) -> str: return _gate(state, state.hp >= 10 and _pick_melee(state, allow_trident=True) is not None, "生命值不足 10 或缺少近战武器（剑/斧/三叉戟/重锤）")
     def _run(self, ex: Executor, state: State):
         st, radius = self._begin(ex, state), self.args["radius"]
-        axos = _scan_axolotls(ex, state, radius)
+        axos = _ready(scan_entities(ex, state, "axolotl", radius=radius))["entities"]
         if not axos and state.count("axolotl_bucket") >= 1:
             if waters := _ready(scan_blocks(ex, state, "water", radius=min(radius, 16), limit=6, skill_name=self.name))["blocks"]:
                 wpos = block_cell(min(waters, key=lambda b: eye_to_block_dist(st, b["pos"]))["pos"])
                 yield from _approach_block(ex, state, wpos, reach=STATION_EYE_REACH)
                 yield from use_item_on(ex, state, wpos, "axolotl_bucket")
-                axos = _scan_axolotls(ex, state, radius)
-        if not axos and (yield from goto_known_landmark_or_biome(ex, state, "lush_caves", allow_excavate=True)):
+                axos = _ready(scan_entities(ex, state, "axolotl", radius=radius))["entities"]
+        if not axos and (yield from goto_known_landmark_or_biome(ex, state, "lush_caves")):
             st = state.refresh_status(ex.client, max_age_s=0)
-            axos = _scan_axolotls(ex, state, radius)
+            axos = _ready(scan_entities(ex, state, "axolotl", radius=radius))["entities"]
             if not axos and state.count("axolotl_bucket") >= 1:
                 if waters := _ready(scan_blocks(ex, state, "water", radius=min(radius, 16), limit=6, skill_name=self.name))["blocks"]:
                     wpos = block_cell(min(waters, key=lambda b: eye_to_block_dist(st, b["pos"]))["pos"])
                     yield from _approach_block(ex, state, wpos, reach=STATION_EYE_REACH)
                     yield from use_item_on(ex, state, wpos, "axolotl_bucket")
-                    axos = _scan_axolotls(ex, state, radius)
+                    axos = _ready(scan_entities(ex, state, "axolotl", radius=radius))["entities"]
         if not axos: raise _env_blocked(f"半径 {radius} 格内未发现美西螈", "visible_entity:axolotl", f"半径 {radius} 格实体")
         axo = min(axos, key=lambda e: eye_to_point_dist(st, e["pos"]))
         preys = [e for e in _ready(scan_entities(ex, state, _AQUATIC_PREY, radius=radius))["entities"] if math.dist(e["pos"], axo["pos"]) <= 16.0]

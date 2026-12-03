@@ -9,12 +9,9 @@ from unittest.mock import patch
 from mcagent.client import ApiError
 from mcagent.loop.goals import GOAL_MAP, check_item_expr
 from mcagent.runtime import EnvBlocked, Replan, State, _EarlyMoveStall
-from mcagent.skills import landmark_nav
-from mcagent.skills.buried_landmark import BuriedTravel, is_buried
 from mcagent.skills.landmark_nav import goto_known_landmark_or_biome
 from mcagent.skills.registry import REGISTRY, contract_errors
 from mcagent.skills.scripted_world import ScriptedWorld
-from mcagent.skills.t2_overworld import BiomeQuickAction, CatchAquaticMob
 from mcagent.skills.t3_biomes import (
     AllayDeliverItem,
     AssistAxolotlHunt,
@@ -379,107 +376,6 @@ class LandmarkNavigationTests(unittest.TestCase):
         self.assertEqual(len(moves), 2)
         self.assertNotEqual(moves[0], moves[1])
         self.assertEqual(state.pos, start)
-
-
-class BuriedBiomeNavigationTests(unittest.TestCase):
-    def test_underground_landmarks_use_twelve_block_depth_threshold(self):
-        st = {"pos": [0.5, 64, 0.5]}
-        for kind in ("lush_caves", "deep_dark", "amethyst_geode"):
-            with self.subTest(kind=kind):
-                self.assertTrue(is_buried(kind, st, (0, 52, 0)))
-                self.assertFalse(is_buried(kind, st, (0, 53, 0)))
-
-    def test_skills_reach_the_dry_excavation_entry_instead_of_walking_to_depth(self):
-        cases = (
-            (CatchAquaticMob(target="axolotl", radius=64), "lush_caves", "lush_caves", 20, None),
-            (CatchAquaticMob(target="axolotl"), "axolotl", "lush_caves", 20, None),
-            (AssistAxolotlHunt(radius=64), "lush_caves", "lush_caves", 20, None),
-            (KillNearSculkCatalyst(), "deep_dark", "deep_dark", -40, None),
-            (BiomeQuickAction(action="avoid_vibration"), "deep_dark", "deep_dark", -40, None),
-            (KillNearSculkCatalyst(), "deep_dark", "deep_dark", 48, "sculk_catalyst"),
-            (BiomeQuickAction(action="avoid_vibration"), "deep_dark", "deep_dark", 48, "sculk_sensor"),
-        )
-        for skill, tag, kind, depth, block in cases:
-            with self.subTest(skill=skill.name, tag=tag, depth=depth):
-                target = (6, depth, 0)
-                # At radius 64 a deep entity is observable even before stepping underground.
-                entities = [{"id": 1, "name": "axolotl", "type": "animal", "pos": [6.5, depth, 0.5]}] if tag == "lush_caves" else []
-                world = BiomeWorld(
-                    items={"stone_pickaxe": 1, "iron_sword": 1, "water_bucket": 1},
-                    blocks={target: block} if block else None,
-                    entities=entities,
-                )
-                ex, state = world.session()
-                memo_for(state).record_landmark(tag, target)
-                with (
-                    patch.object(landmark_nav, "approach_buried_structure", wraps=landmark_nav.approach_buried_structure) as approach,
-                    patch.object(BuriedTravel, "excavate", autospec=True, side_effect=Replan("stop at dry entry")) as dig,
-                    self.assertRaisesRegex(Replan, "stop at dry entry"),
-                ):
-                    drive(skill, ex, state)
-                approach.assert_called_once()
-                self.assertEqual(approach.call_args.args[-2:], (kind, target))
-                self.assertIs(approach.call_args.kwargs["excavate"], True)
-                self.assertEqual(dig.call_args.args[1:], ([(6, 64, 0)], target))
-                self.assertEqual(ex.acts, ["move_to"])
-
-    def test_lush_caves_reuses_a_connected_mine_bottom_at_y20(self):
-        route = [(x, 32 - x, 0) for x in range(13)]
-        target = (16, 20, 0)
-        world = BiomeWorld(
-            pos=(0.5, 32, 0.5), blocks={(x, y - 1, z): "stone" for x, y, z in route},
-            items={"stone_pickaxe": 1},
-        )
-        ex, state = world.session()
-        memo = memo_for(state)
-        memo.set_mine_shaft(route[0], lowest_pos=route[-1], route=route)
-        memo.record_landmark("lush_caves", target)
-        with (
-            patch.object(BuriedTravel, "excavate", autospec=True, side_effect=Replan("stop at mine bottom")) as dig,
-            self.assertRaisesRegex(Replan, "stop at mine bottom"),
-        ):
-            drive(goto_known_landmark_or_biome(ex, state, "lush_caves", allow_excavate=True), ex)
-        self.assertEqual(dig.call_args.args[1:], (route, target))
-        self.assertIs(dig.call_args.kwargs["horizontal_only"], True)
-        self.assertEqual([tuple(map(math.floor, m["pos"])) for op, m in world.calls if op == "move_to"], route[1:])
-
-    def test_geode_fingerprint_completes_a_supported_route_through_the_roof(self):
-        target = (6, 50, 0)
-        blocks = {(x, y, z): "stone"
-                  for x in range(-2, 14) for y in range(49, 64) for z in range(-8, 9)}
-        for x in range(4, 9):
-            for z in range(-2, 3):
-                blocks[(x, 49, z)] = "calcite"
-                blocks[(x, 52, z)] = "smooth_basalt"
-                del blocks[(x, 50, z)], blocks[(x, 51, z)]
-        blocks[target] = "amethyst_cluster"
-        world = BiomeWorld(blocks=blocks, items={"stone_pickaxe": 1})
-        ex, state = world.session()
-        memo = memo_for(state)
-        memo.record_landmark("amethyst_geode", target)
-
-        drive(goto_known_landmark_or_biome(ex, state, "amethyst_geode", allow_excavate=True), ex)
-
-        (anchor, route, complete), = memo.landmark_accesses("amethyst_geode")
-        self.assertTrue(complete)
-        self.assertEqual(anchor, target)
-        self.assertIn("dig", ex.acts)
-        self.assertLessEqual(route[-1][1], 52)
-        self.assertEqual(world.blocks[target], "amethyst_cluster")
-
-    def test_new_entries_require_both_opt_in_and_stone_or_better_pick(self):
-        for picks, allow_excavate, expected in (
-            ({"wooden_pickaxe": 1}, True, "石镐"),
-            ({"stone_pickaxe": 1}, False, "尚未登记"),
-        ):
-            with self.subTest(picks=picks, allow_excavate=allow_excavate):
-                ex, state = BiomeWorld(items=picks).session()
-                memo_for(state).record_landmark("amethyst_geode", (6, 20, 0))
-                with self.assertRaisesRegex(EnvBlocked, expected):
-                    drive(goto_known_landmark_or_biome(
-                        ex, state, "amethyst_geode", allow_excavate=allow_excavate,
-                    ), ex)
-                self.assertEqual(ex.acts, [])
 
 
 class BiomeContractTests(unittest.TestCase):

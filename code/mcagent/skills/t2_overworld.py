@@ -9,7 +9,6 @@ import time
 from ..cardhit import card_hit
 from ..runtime import EnvBlocked, Replan
 from .base import Param, Skill, failure, rec
-from .buried_landmark import filter_buried_hits
 from .combat_control import entity_dead, world_stamp
 from .encounter import _ARROWS, _completed, _hp_critical, _retreat_clear, shoot_projectile, verify_shot_lane
 from .field import (
@@ -278,19 +277,17 @@ def _approach(ex, state, target_pos, *, reach: float = STATION_EYE_REACH, max_di
 
 
 def _scan_req(ex, state, types, radius: int, msg: str, pred: str, *, entity: bool = False,
-              reach: float = ENTITY_EYE_REACH, filt=None, wake_on="chunk_moved", buried_kind: str | None = None):
+              reach: float = ENTITY_EYE_REACH, filt=None, wake_on="chunk_moved"):
     scan = scan_entities(ex, state, types, radius=radius) if entity else scan_blocks(ex, state, types, radius=radius, limit=12)
     if scan.get("ready") is False:
         raise Replan("世界加载尚未就绪")
     st = state.refresh_status(ex.client, max_age_s=0)
-    hits = scan["entities" if entity else "blocks"]
-    if buried_kind is not None:
-        hits = filter_buried_hits(st, buried_kind, hits)
     if not entity:
-        if not hits:
+        blocks = scan["blocks"]
+        if not blocks:
             raise EnvBlocked(msg, missing_predicate=pred, searched_volume=f"半径 {radius} 格", wake_on=wake_on)
-        return sorted(hits, key=lambda b: eye_to_block_dist(st, b["pos"]))
-    targets = sorted((e for e in hits if filt is None or filt(e)), key=lambda e: eye_to_point_dist(st, e["pos"]))
+        return sorted(blocks, key=lambda b: eye_to_block_dist(st, b["pos"]))
+    targets = sorted((e for e in scan["entities"] if filt is None or filt(e)), key=lambda e: eye_to_point_dist(st, e["pos"]))
     if targets and eye_to_point_dist(st, targets[0]["pos"]) <= reach:
         return targets[0]
     terrain = _entity_stances(ex, st, targets, reach)
@@ -301,19 +298,13 @@ def _scan_req(ex, state, types, radius: int, msg: str, pred: str, *, entity: boo
     raise EnvBlocked(msg, missing_predicate=pred, searched_volume=f"半径 {radius} 格实体", wake_on=wake_on)
 
 
-def _scan_req_or_landmark(ex, state, types, radius: int, msg: str, pred: str, *,
-                          landmark: str | Sequence[str] | None = None, entity: bool = False,
-                          reach: float = ENTITY_EYE_REACH, filt=None, buried_kind: str | None = None):
+def _scan_req_or_landmark(ex, state, types, radius: int, msg: str, pred: str, *, landmark: str | Sequence[str] | None = None, entity: bool = False, reach: float = ENTITY_EYE_REACH, filt=None):
     try:
-        return _scan_req(ex, state, types, radius, msg, pred, entity=entity, reach=reach, filt=filt,
-                         buried_kind=buried_kind)
+        return _scan_req(ex, state, types, radius, msg, pred, entity=entity, reach=reach, filt=filt)
     except EnvBlocked:
-        if not landmark or not (yield from goto_known_landmark_or_biome(
-            ex, state, landmark, allow_excavate=buried_kind is not None,
-        )):
+        if not landmark or not (yield from goto_known_landmark_or_biome(ex, state, landmark)):
             raise
-        return _scan_req(ex, state, types, radius, msg, pred, entity=entity, reach=reach, filt=filt,
-                         buried_kind=buried_kind)
+        return _scan_req(ex, state, types, radius, msg, pred, entity=entity, reach=reach, filt=filt)
 
 
 def _find_level_retreat(ex, start, away_from):
@@ -1079,7 +1070,7 @@ class CatchAquaticMob(_OverworldSkill):
         else:
             ent = yield from _scan_req_or_landmark(
                 ex, state, species, radius, "未找到可达的 axolotl", "visible_entity:axolotl",
-                landmark=("axolotl", "lush_caves"), entity=True, buried_kind="lush_caves",
+                landmark="lush_caves", entity=True,
             )
         if state.count("water_bucket") < 1:
             yield from _fill_water_bucket(ex, state, radius, wake_on="site_seen" if target == "fish" else "chunk_moved")
@@ -1346,10 +1337,7 @@ class BiomeQuickAction(_OverworldSkill):
         return False
 
     def _avoid_vibration(self, ex, state, radius: int):
-        hits = yield from _scan_req_or_landmark(
-            ex, state, _SCULK_BLOCKS, radius, "未找到幽匿传感器或尖啸体", "visible_block:sculk_sensor",
-            landmark="deep_dark", buried_kind="deep_dark",
-        )
+        hits = yield from _scan_req_or_landmark(ex, state, _SCULK_BLOCKS, radius, "未找到幽匿传感器或尖啸体", "visible_block:sculk_sensor", landmark="deep_dark")
         sensor_pos = tuple(hits[0]["pos"])
         memo_for(state).record_landmark("sculk_sensor", sensor_pos, dimension=_dim(state))
         st = state.refresh_status(ex.client, max_age_s=0)

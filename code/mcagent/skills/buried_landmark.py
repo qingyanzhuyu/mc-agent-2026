@@ -19,17 +19,9 @@ from .reach_check import _protected
 from .sightline import Cell, block_cell, can_reach_block, can_see_block, feet_pos
 from .world_memo import STRUCTURE_FINGERPRINTS, memo_for
 
-CAVE_LANDMARK_FINGERPRINTS = {
-    "lush_caves": ("moss_block", "clay", "azalea", "flowering_azalea", "cave_vines",
-                   "cave_vines_plant", "spore_blossom", "glow_lichen"),
-    "deep_dark": ("sculk", *STRUCTURE_FINGERPRINTS["deep_dark"], "sculk_sensor",
-                  "sculk_vein", "deepslate_bricks"),
-    "amethyst_geode": ("amethyst_cluster", *STRUCTURE_FINGERPRINTS["amethyst_geode"], "smooth_basalt"),
-}
 FINGERPRINTS = {
     "trial_chambers": (*STRUCTURE_FINGERPRINTS["trial_chambers"], "tuff_bricks"),
     "stronghold": (*STRUCTURE_FINGERPRINTS["stronghold"], "stone_bricks", "mossy_stone_bricks"),
-    **CAVE_LANDMARK_FINGERPRINTS,
 }
 _ROOM_SHELL = {
     "trial_chambers": frozenset({
@@ -39,13 +31,9 @@ _ROOM_SHELL = {
           for block in ("cut_copper", "copper_grate")),
     }),
     "stronghold": frozenset({"stone_bricks", "cracked_stone_bricks", "mossy_stone_bricks"}),
-    "lush_caves": frozenset({"moss_block", "clay", "stone", "deepslate", "tuff"}),
-    "deep_dark": frozenset({"sculk", "deepslate", "tuff", "deepslate_bricks"}),
-    "amethyst_geode": frozenset({"smooth_basalt", "calcite", "amethyst_block"}),
 }
-# Cave shells must not expand the accepted footing for trials and strongholds.
-_SOLID = SOLID_SUPPORT.union(_ROOM_SHELL["trial_chambers"], _ROOM_SHELL["stronghold"])
-_CAVE_SOLID = _SOLID.union(*(_ROOM_SHELL[kind] for kind in CAVE_LANDMARK_FINGERPRINTS))
+# Shared by surface waypoint selection and the fresh entry and descent checks.
+_SOLID: frozenset[str] = SOLID_SUPPORT.union(*_ROOM_SHELL.values())
 _TURNS = ((1, 0), (0, 1), (-1, 0), (0, -1))
 _MAX_ROUTE_CELLS = 192
 _MAX_ROOF_BYPASS = 8
@@ -72,16 +60,13 @@ def is_buried(kind: str, st: dict, target: Cell) -> bool:
 
 
 def filter_buried_hits(st: dict, kind: str, hits: list[dict]) -> list[dict]:
-    """An exposed block or observed entity below us is not a direct walking target."""
+    """A scan can see an exposed block below an intact, unwalkable roof."""
     if not hits or kind not in FINGERPRINTS:
         return hits
     low_y = feet_pos(st)[1] - _MIN_BURIED_DEPTH
     nearby = [hit for hit in hits if block_cell(hit["pos"])[1] > low_y]
     if len(nearby) < len(hits):
-        if kind in CAVE_LANDMARK_FINGERPRINTS:
-            card_hit("C-696", f"{kind} 隔层扫描命中不作为直接行走目标")
-        else:
-            card_hit("C-415", f"{kind} 深埋扫描命中不作为直接行走目标")
+        card_hit("C-415", f"{kind} 深埋扫描命中不作为直接行走目标")
     return nearby
 
 
@@ -100,21 +85,16 @@ def access_route(
                default=None)
 
 
-def nearby_shaft_route(state: State, kind: str, target: Cell) -> tuple[Cell, ...]:
+def nearby_shaft_route(state: State, target: Cell) -> tuple[Cell, ...]:
     shaft = memo_for(state).get_mine_shaft()
     if shaft is None:
         return ()
     low = block_cell(shaft["lowest_pos"])
-    # Cave landmarks can match an existing mine level above the structure-only cutoff.
-    if (low[1] >= 20 and kind not in CAVE_LANDMARK_FINGERPRINTS
-            or not 0 <= low[1] - target[1] <= 2 or math.dist(low, target) > 64):
+    # A horizontal drift can only open a room at a compatible depth.
+    if low[1] >= 20 or not 0 <= low[1] - target[1] <= 2 or math.dist(low, target) > 64:
         return ()
     route = tuple(shaft_waypoints(state, shaft, target_y=low[1]))
-    if route[-1] != low or not _connected(route):
-        return ()
-    if low[1] >= 20:
-        card_hit("C-696", f"{kind} 复用 Y={low[1]} 的同层矿井")
-    return route
+    return route if route[-1] == low and _connected(route) else ()
 
 
 def _center(cell: Cell) -> list[float]:
@@ -122,9 +102,7 @@ def _center(cell: Cell) -> list[float]:
     return [x + 0.5, float(y), z + 0.5]
 
 
-def _room_at(
-    ex: Executor, st: dict, kind: str, cell: Cell, hits: list[dict], visited: set[Cell], *, solid: frozenset[str],
-) -> bool:
+def _room_at(ex: Executor, st: dict, kind: str, cell: Cell, hits: list[dict], visited: set[Cell]) -> bool:
     if not any(abs(hit["pos"][1] - cell[1]) <= 3 and can_see_block(ex, st, hit["pos"])
                for hit in hits):
         return False
@@ -135,21 +113,17 @@ def _room_at(
     around = [(x, y - 1, z), (x, y + 2, z), *adjacent, *((a, y + 1, c) for a, _, c in adjacent)]
     shell = _ROOM_SHELL[kind]
     return (any(bare(block.get("name")) in shell for block in mining_blocks(ex, around, need_props=False).values())
-            and any(other not in visited and dry_footing(ex, other, solid) for other in adjacent))
+            and any(other not in visited and dry_footing(ex, other, _SOLID) for other in adjacent))
 
 
-def _safe_descent(
-    ex: Executor, landing: Cell, seen: set[Cell], supports: set[Cell], *, solid: frozenset[str],
-) -> bool:
+def _safe_descent(ex: Executor, landing: Cell, seen: set[Cell], supports: set[Cell]) -> bool:
     x, y, z = landing
     return (landing not in seen
             and not any((x, y + dy, z) in supports for dy in (0, 1, 2))
-            and safe_mine_column(ex, landing, solid=solid, force=True))
+            and safe_mine_column(ex, landing, solid=_SOLID, force=True))
 
 
-def _bypass_roof(
-    ex: Executor, cell: Cell, target: Cell, seen: set[Cell], supports: set[Cell], *, solid: frozenset[str],
-) -> list[Cell]:
+def _bypass_roof(ex: Executor, cell: Cell, target: Cell, seen: set[Cell], supports: set[Cell]) -> list[Cell]:
     """Find a level detour to a supported drop beyond the four rejected neighbors."""
     x, y, z = cell
     options: list[list[Cell]] = []
@@ -160,11 +134,11 @@ def _bypass_roof(
             if math.hypot(xx - target[0], zz - target[2]) > _MAX_ROOF_BYPASS:
                 break
             down, flat = (xx, y - 1, zz), (xx, y, zz)
-            if lateral and _safe_descent(ex, down, seen, supports, solid=solid):
+            if lateral and _safe_descent(ex, down, seen, supports):
                 options.append(lateral)
                 break
             if (flat in seen or flat in supports or (xx, y + 1, zz) in supports
-                    or not safe_horizontal_cell(ex, flat, solid=solid, require_observed=True)):
+                    or not safe_horizontal_cell(ex, flat, solid=_SOLID, require_observed=True)):
                 break
             lateral.append(flat)
     return min(options, key=len, default=[])
@@ -173,7 +147,6 @@ def _bypass_roof(
 class BuriedTravel:
     def __init__(self, ex: Executor, state: State, kind: str, st: dict) -> None:
         self.ex, self.state, self.kind = ex, state, kind
-        self.solid = _CAVE_SOLID if kind in CAVE_LANDMARK_FINGERPRINTS else _SOLID
         self.scope, self.epoch = state.world_scope(), ex._preempt_epoch
         self.hp = st.get("health", 20.0)
         self.check(st)
@@ -189,9 +162,9 @@ class BuriedTravel:
 
     def require_dry_entry(self, cell: Cell) -> None:
         footing = _footing(self.ex, cell, force=True)
-        if not _safe_footing(footing, self.solid, allow_cover=True):
+        if not _safe_footing(footing, _SOLID, allow_cover=True):
             raise blocked_access(self.kind, f"结构入口净空或承重不安全: {cell}")
-        if not _safe_footing(footing, self.solid):
+        if not _safe_footing(footing, _SOLID):
             card_hit("C-668", f"{self.kind} 入口放行脚下有实底的干燥地被")
 
     def follow(self, st: dict, route: Sequence[Cell]) -> Generator[dict, None, bool]:
@@ -203,8 +176,8 @@ class BuriedTravel:
         index = route.index(here)
         for i in range(index + 1, len(route)):
             landing = route[i]
-            if (not dry_footing(ex, landing, self.solid)
-                    or not safe_horizontal_cell(ex, landing, solid=self.solid, force=True, require_observed=True)):
+            if (not dry_footing(ex, landing, _SOLID)
+                    or not safe_horizontal_cell(ex, landing, solid=_SOLID, force=True, require_observed=True)):
                 raise blocked_access(self.kind, f"已记录通路净空、承重或流体变化: {landing}")
             self.check(state.st)
             if i == index + 1:
@@ -247,7 +220,7 @@ class BuriedTravel:
                 x, y, z = self.check(st)
                 if (x, y, z) != route[-1]:
                     raise blocked_access(kind, "未在已确认的阶梯末端落地")
-                if y <= target[1] + 2 and hits and _room_at(ex, st, kind, route[-1], hits, visited, solid=self.solid):
+                if y <= target[1] + 2 and hits and _room_at(ex, st, kind, route[-1], hits, visited):
                     complete = True
                     card_hit("C-415", f"{kind} 已踏入有支撑净空的结构入口，停止开挖")
                     return
@@ -259,14 +232,14 @@ class BuriedTravel:
                     last_unsafe = None
                     for dx, dz in turns:
                         candidate = (x + dx, y - 1, z + dz)
-                        if not _safe_descent(ex, candidate, visited, supports, solid=self.solid):
+                        if not _safe_descent(ex, candidate, visited, supports):
                             continue
                         try:
-                            yield from mine_step(ex, state, candidate, solid=self.solid, collect_ores=(),
+                            yield from mine_step(ex, state, candidate, solid=_SOLID, collect_ores=(),
                                                  plug_caves=False, before_action=before_action)
                         except MineStepUnsafe as err:
                             fresh = state.refresh_status(ex.client, max_age_s=0, force_network=True)
-                            if self.check(fresh) != route[-1] or not dry_footing(ex, route[-1], self.solid):
+                            if self.check(fresh) != route[-1] or not dry_footing(ex, route[-1], _SOLID):
                                 raise
                             last_unsafe = err
                             continue
@@ -278,7 +251,7 @@ class BuriedTravel:
                         heading = (_TURNS.index((dx, dz)) + 1) % len(_TURNS)
                         break
                     else:
-                        detour = _bypass_roof(ex, route[-1], target, visited, supports, solid=self.solid)
+                        detour = _bypass_roof(ex, route[-1], target, visited, supports)
                         if not detour:
                             reason = f"阶梯列有流体、未知格或缺少承重，四向及侧壁绕行均不可用: {route[-1]}"
                             if last_unsafe is not None:
@@ -296,7 +269,7 @@ class BuriedTravel:
                             raise blocked_access(kind, "抵达指纹层但未找到可步入的结构空腔")
                     if landing in visited:
                         raise blocked_access(kind, "下掘绕回已走过的台阶")
-                    yield from horizontal_step(ex, state, landing, solid=self.solid, avoid_caves=False,
+                    yield from horizontal_step(ex, state, landing, solid=_SOLID, avoid_caves=False,
                                                plug_caves=False, before_action=before_action)
                 if self.check(state.st) != landing:
                     raise blocked_access(kind, f"开凿后未确认站稳在 {landing}")
