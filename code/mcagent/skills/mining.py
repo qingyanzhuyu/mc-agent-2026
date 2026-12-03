@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 import time
 from collections.abc import Callable, Collection, Generator, Iterator, Mapping, Sequence
+from itertools import chain
 from time import monotonic
 from typing import Any
 
@@ -13,7 +14,10 @@ from mcagent.cardhit import card_hit
 from ..client import ApiError
 from ..runtime import Executor, Replan, State
 from .base import failure, rec
-from .items import AIR, NAV_FAIL_CODES, PICKAXE_ORDER, SOLID_SUPPORT, STONE_OR_BETTER_PICKS, bare
+from .items import (
+    AIR, NAV_FAIL_CODES, PICKAXE_ORDER, SOLID_SUPPORT, STONE_OR_BETTER_PICKS, bare, best_pickaxe,
+    stack_remaining_durability,
+)
 from .mining_terrain import has_mining_view, mining_blocks, mining_name, mining_names, section_mining_blocks
 from .observations import observe_block
 from .pick_budget import IRON_PICK_INGOTS
@@ -29,6 +33,8 @@ _CLEAR_AIR = AIR - {"void_air"}
 _ColumnSnapshot = tuple[tuple[str, ...], bool, dict[Cell, dict]]  # Names, fluid-free, and observed blocks.
 BeforeMiningDig = Callable[[Cell], Generator[dict, None, bool | None]]
 _STONE_PICK_ONLY = frozenset({"stone_pickaxe"})
+_STONE_SPARE_REPLACEABLE = frozenset({"stone_pickaxe", "copper_pickaxe", "iron_pickaxe"})
+_STONE_SPARE_USES = 8
 _STONE_RECIPE_MATERIALS = _ingredient_items(RECIPES["stone_pickaxe"].ingredients[0][0])
 _TABLE = "crafting_table"
 _CUT_REPLAN_CODES = frozenset({"dig_unconfirmed", "out_of_reach", "protected_region"})
@@ -122,6 +128,28 @@ def mine_column_lacks_support(ex: Executor, pos: Cell, *, solid: frozenset[str])
 
 def _best_allowed_pick(state: State, allowed: frozenset[str]) -> str | None:
     return next((item for item in PICKAXE_ORDER if item in allowed and state.count(item) > 0), None)
+
+
+def _low_pick_budget(state: State, allowed: frozenset[str]) -> bool:
+    inv = state.inventory or {}
+    # The hand mirrors a hotbar slot in items; offhand may be listed separately.
+    slots = set()
+    total = 0
+    for row in chain(inv.get("items") or (), (inv.get("offhand"),)):
+        if not isinstance(row, Mapping) or bare(row.get("name")) not in allowed:
+            continue
+        slot = row.get("slot")
+        if slot is not None:
+            if slot in slots:
+                continue
+            slots.add(slot)
+        left = stack_remaining_durability(row)
+        if left is None:
+            return False
+        total += max(0, left) * row.get("count", 1)
+        if total > _STONE_SPARE_USES:
+            return False
+    return total > 0
 
 
 def prepare_mining_pick(ex: Executor, state: State, *,
@@ -259,10 +287,11 @@ def _spare_table_spot(ex: Executor, status: dict, reserved: Collection[tuple[int
 
 def try_craft_spare_stone_pick(
     ex: Executor, state: State, *, reserved_columns: Collection[tuple[int, int]] = (),
-    surface_spare: bool = False,
+    surface_spare: bool = False, can_carve: bool = False, preemptive: bool = False,
 ) -> Generator[dict, None, bool]:
     return (yield from _try_craft_spare_pick(
         ex, state, "stone_pickaxe", reserved_columns=reserved_columns, surface_spare=surface_spare,
+        can_carve=can_carve, preemptive=preemptive,
     ))
 
 
@@ -276,11 +305,12 @@ def try_craft_spare_iron_pick(
 
 def _try_craft_spare_pick(
     ex: Executor, state: State, pick: str, *, reserved_columns: Collection[tuple[int, int]],
-    surface_spare: bool = False, can_carve: bool = False,
+    surface_spare: bool = False, can_carve: bool = False, preemptive: bool = False,
 ) -> Generator[dict, None, bool]:
     """Make one pick without moving or blocking the shaft."""
     from .mine_return import (
-        _find_adjacent_table_spot, carve_crafting_table_recess, is_underground_in_mine, recorded_mine_waypoints,
+        _find_adjacent_table_spot, _soft_table_cell, _table_route_columns, carve_crafting_table_recess,
+        is_underground_in_mine, recorded_mine_waypoints,
     )
     from .night_shelter import hostile_clear
     from .workstations import reclaim_field_station, record_placed_station
@@ -288,19 +318,25 @@ def _try_craft_spare_pick(
     state.refresh_inventory(ex.client)
     before = state.count(pick)
     iron = pick == "iron_pickaxe"
-    if (not iron and before != int(surface_spare)) or craft_window_backoff_reason(state, pick):
+    if craft_window_backoff_reason(state, pick):
+        return False
+    if not iron and (before > 1 if preemptive else before != int(surface_spare)):
         return False
     if iron:
         if state.count("iron_ingot") < IRON_PICK_INGOTS or not is_underground_in_mine(ex, state):
             return False
     elif sum(state.count(item) for item in _STONE_RECIPE_MATERIALS) < 3:
         return False
+    if preemptive and not is_underground_in_mine(ex, state):
+        return False
     origin = block_cell(state.pos)
     scope = state.world_scope()
+    epoch = ex._preempt_epoch
 
     def work_stance() -> dict | None:
         st = state.refresh_status(ex.client, max_age_s=0)
         if (state.world_scope() != scope or st.get("ready") is False or st.get("alive") is False
+                or ex._preempt_epoch != epoch or (state.safety_intent or {}).get("severity") == "urgent"
                 or st.get("on_ground") is not True or state.in_safe_mode or state.is_in_sealed_shelter()
                 or any(st.get(key) for key in ("in_water", "submerged", "in_lava", "in_vehicle", "on_fire"))
                 or not hostile_clear(st, 8.0)
@@ -341,7 +377,7 @@ def _try_craft_spare_pick(
     excluded: Collection[Cell] = ()
 
     def find_spot(st, *, expected=None):
-        if not iron:
+        if not iron and not can_carve:
             return _spare_table_spot(ex, st, reserved_columns)
         found = _find_adjacent_table_spot(
             ex, state, st, clear_cover=False, preserve_route=True, preserve_exit=True,
@@ -355,7 +391,7 @@ def _try_craft_spare_pick(
             (math.floor(wp[0]), math.floor(wp[2]))
             for trail in recorded_mine_waypoints(state) for wp in trail
         )}
-        if iron:
+        if iron or can_carve:
             excluded = {(x, origin[1] + dy, z) for x, z in reserved_columns for dy in (0, 1)}
         spot = find_spot(st)
         if spot is None and not can_carve:
@@ -388,10 +424,30 @@ def _try_craft_spare_pick(
                 if work_stance() is None:
                     raise WorksiteChanged("井下补镐凹位开挖期间站位不再安全")
 
-            recess = yield from carve_crafting_table_recess(
-                ex, state, st, check_safety=check_safety, preserve_route=True,
-                excluded=excluded, allow_deepslate=True,
-            )
+            if iron or best_pickaxe(state):
+                recess = yield from carve_crafting_table_recess(
+                    ex, state, st, check_safety=check_safety, preserve_route=True,
+                    excluded=excluded, allow_deepslate=True,
+                )
+            else:
+                # After a break, don't try to dig a hard-rock recess by hand.
+                recess = _soft_table_cell(ex, state, st)
+                if recess is None or recess in excluded or (recess[0], recess[2]) in _table_route_columns(state):
+                    return False
+                check_safety()
+                target = list(recess)
+                try:
+                    with track_local_mutation(ex, state, recess, dimension=dim):
+                        dug = ex.dig(target, collect=False, stop_on=("hurt", "death"))
+                except Replan as err:
+                    yield rec("dig", pos=target, reason="clear_soft_table_spot", error_code=failure(err)[0])
+                    raise
+                yield rec("dig", dug, pos=target, reason="clear_soft_table_spot")
+                if dug.get("interrupted_by") or dug.get("dimension_changed"):
+                    raise Replan("井下补镐清理软块被中断")
+                check_safety()
+                if find_spot(state.st, expected=recess) != recess:
+                    return False
             if recess is None:
                 return False
             spot = tuple(recess)
@@ -508,6 +564,10 @@ def mine_step(ex: Executor, state: State, pos: Sequence[int], *,
     scope = state.world_scope()
     guarded = before_dig is not None
     cut_epoch = ex._preempt_epoch
+    spare_columns = None
+    if not guarded and spare_pick_reserved is not None and "stone_pickaxe" in allowed_picks:
+        spare_columns = {*spare_pick_reserved, (x, z), (2 * cx - x, 2 * cz - z)}
+    spare_attempted = False
 
     corrected = False
 
@@ -697,7 +757,8 @@ def mine_step(ex: Executor, state: State, pos: Sequence[int], *,
     for dy in (2, 1, 0):
         cell = (x, y + dy, z)
         target = list(cell)
-        if mining_name(ex, cell, strict=True) in _CLEAR_AIR:
+        observed = mining_name(ex, cell, strict=True)
+        if observed in _CLEAR_AIR:
             known_air_set.add(cell)
             continue
         phase = "挖后" if dug else "前置"
@@ -734,6 +795,21 @@ def mine_step(ex: Executor, state: State, pos: Sequence[int], *,
             picks = _cut_allowed_picks(state, planned, cell, allowed_picks, current)
         receipt_pick = yield from prepare_mining_pick(ex, state, allowed=picks)
         current = state.refresh_status(ex.client, max_age_s=0)
+        if (spare_columns is not None and not spare_attempted and recovery_status_ok(current)
+                and _low_pick_budget(state, picks)):
+            from .ore_ledger import required_picks_for_ore
+
+            required = required_picks_for_ore(observed)
+            if not required or "stone_pickaxe" in required:
+                spare_attempted = True
+                if (yield from try_craft_spare_stone_pick(
+                        ex, state, reserved_columns=spare_columns, can_carve=True, preemptive=True)):
+                    card_hit("C-571", "井下镐总耐久不超过八次，开凿前补成一把石镐")
+                current = state.refresh_status(ex.client, max_age_s=0)
+                if not recovery_status_ok(current):
+                    raise Replan("探矿补镐后站位变化或被抢占")
+                receipt_pick = yield from prepare_mining_pick(ex, state, allowed=picks)
+                current = state.refresh_status(ex.client, max_age_s=0)
         if not dry_same_world(current):
             raise Replan(f"探矿阶梯站位不安全: {diagnostic(phase, origin, current)}")
         # Recheck after action yields without trusting a prior route-selection snapshot.
@@ -810,15 +886,18 @@ def mine_step(ex: Executor, state: State, pos: Sequence[int], *,
         if _best_allowed_pick(state, allowed_picks) is None:
             if guarded:
                 raise MiningToolUnavailable("预留返程的工具在开凿后未确认")
-            if (bare(result.get("tool")) != "stone_pickaxe" or "stone_pickaxe" not in allowed_picks
-                    or spare_pick_reserved is None
-                    or not grounded_at(state.refresh_status(ex.client, max_age_s=0), origin)
-                    or not (yield from try_craft_spare_stone_pick(
-                        ex, state, reserved_columns={
-                            *spare_pick_reserved, (x, z), (2 * cx - x, 2 * cz - z),
-                        },
-                    ))):
+            from .mine_return import is_underground_in_mine
+
+            tool = bare(result.get("tool"))
+            if (tool not in _STONE_SPARE_REPLACEABLE or spare_columns is None
+                    or not recovery_status_ok(state.refresh_status(ex.client, max_age_s=0))):
                 raise MiningToolUnavailable("探矿工具告警或已无所需镐，停止开凿")
+            underground = is_underground_in_mine(ex, state)
+            if ((not underground and tool != "stone_pickaxe") or not (yield from try_craft_spare_stone_pick(
+                    ex, state, reserved_columns=spare_columns, can_carve=underground))):
+                raise MiningToolUnavailable("探矿工具告警或已无所需镐，停止开凿")
+            if underground:
+                card_hit("C-571", f"井下 {tool} 耗尽，补成石镐继续探矿")
             yield from prepare_mining_pick(ex, state, allowed=_STONE_PICK_ONLY)
         if plug_caves and not guarded:
             from .mine_shaft import plug_cave_breach
