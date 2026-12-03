@@ -11,7 +11,7 @@ from .base import rec
 from .camp_plan import is_protected_cell
 from .field import settle_local_status
 from .items import AIR, PICKAXE_ORDER, STONE_OR_BETTER_PICKS, bare
-from .mine_return import _table_route_columns
+from .mine_return import _table_route_columns, has_open_mine_ceiling
 from .mining import CARDINALS, SOLID_SUPPORT, _footing, _safe_footing, dry_footing, matches_fluid
 from .mining_terrain import MINING_PROBE_MAX_AGE_S, has_mining_view, mining_blocks, section_mining_blocks
 from .nav import overlaps_player_aabb
@@ -27,6 +27,7 @@ from .world_memo import memo_for
 
 MIN_EXIT_USES = 17
 SHALLOW_TRIP_DEPTH = 10
+SURFACE_RETRY_Y = 56
 _TABLE = "crafting_table"
 _PICK_USES = {"stone_pickaxe": 131, "iron_pickaxe": 250}
 _GEAR_SLOTS = {
@@ -124,12 +125,22 @@ def check_trip_worksite(ex, state, *, status=None):
     if (state.world_scope() != scope or (bare(st.get("dimension")) or scope[0]) != scope[0]
             or st.get("on_ground") is not True):
         return None, _UNSAFE_FOOTING
-    footing = _footing(ex, block_cell(st["pos"]), max_age_s=MINING_PROBE_MAX_AGE_S)
-    if not _safe_footing(footing, _FLOORS, allow_cover=True) or state.world_scope() != scope:
+    cell = block_cell(st["pos"])
+    footing = _footing(ex, cell, max_age_s=MINING_PROBE_MAX_AGE_S)
+    normal_footing = _safe_footing(footing, _FLOORS, allow_cover=True)
+    if not normal_footing:
+        if not (scope[0] == "overworld" and cell[1] >= SURFACE_RETRY_Y
+                and ("snow" in footing or footing[0] == "snow_block")
+                and dry_footing(ex, cell, _FLOORS, max_age_s=MINING_PROBE_MAX_AGE_S, surface=True)
+                and has_open_mine_ceiling(ex, cell)):
+            return None, _UNSAFE_FOOTING
+    if state.world_scope() != scope:
         return None, _UNSAFE_FOOTING
+    if not normal_footing:
+        card_hit("C-741", "长趟探铁在露天雪地确认干燥作业站位")
     if has_mining_view(ex):
         card_hit("C-532", "井下作业站位用限龄快照复核干燥落脚")
-    if not _safe_footing(footing, _FLOORS):
+    if normal_footing and not _safe_footing(footing, _FLOORS):
         card_hit("C-656", "探铁确认承重干地，放行脚格或头格的无阻地被")
     if airborne:
         card_hit("C-237", "等到实际干燥落地后继续探铁")

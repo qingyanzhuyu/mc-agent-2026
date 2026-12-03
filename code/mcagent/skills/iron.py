@@ -39,7 +39,7 @@ from .furnace_lease import (
 from .iron_gear import next_early_iron_gear
 from .iron_lava import try_fill_mine_lava
 from .iron_trip import (
-    MIN_EXIT_USES, SHALLOW_TRIP_DEPTH, check_trip_worksite, craft_trip_gear, dry_trip_status,
+    MIN_EXIT_USES, SHALLOW_TRIP_DEPTH, SURFACE_RETRY_Y, check_trip_worksite, craft_trip_gear, dry_trip_status,
     refresh_worksite, trip_furnace, trip_picks,
 )
 from .items import (
@@ -59,7 +59,7 @@ from .mine_shaft import (
     shaft_entry_cooling, shaft_entry_recently_blocked, shaft_waypoints,
 )
 from .mining import (
-    CARDINALS, MINE_FLUIDS, SOLID_SUPPORT, WATER_BLOCKS,
+    CARDINALS, MINE_FLUIDS, SOLID_SUPPORT, SURFACE_MINE_COVER, WATER_BLOCKS,
     MineStepRouteCooling, MineStepUnsafe, MiningToolUnavailable,
     _mine_column_cells, dry_footing, matches_fluid, mine_step, prepare_mining_pick,
     safe_mine_column, try_craft_spare_stone_pick, under_feet,
@@ -159,13 +159,14 @@ FIRST_TRIP_BATCH = 4
 TRIP_MINING_SECONDS = 400.0
 _TRIP_CANOPY_RADIUS = 12
 _UPGRADE_ORES = ("diamond_ore", "gold_ore", "redstone_ore", "emerald_ore")
-SURFACE_RETRY_Y = 56
+_SURFACE_COVER_STEPS = 4  # A snow block under the surface layer can be the fourth tread's roof.
 SURFACE_START_TTL_S = 120.0
 _IRON_ROUTE_TTL_S = 60.0
 _IRON_ROUTE = "smelt_iron_route"
-_SURFACE_FLOORS = tuple(sorted(SOLID_SUPPORT))
+_SURFACE_SUPPORT = SOLID_SUPPORT | {"snow_block"}
+_SURFACE_FLOORS = tuple(sorted(_SURFACE_SUPPORT))
 _LAVA_BLOCKS = MINE_FLUIDS - WATER_BLOCKS
-_NOT_SURFACE_OBSTACLES = AIR | SOLID_SUPPORT | MINE_FLUIDS | {"", "unknown"}
+_NOT_SURFACE_OBSTACLES = AIR | SOLID_SUPPORT | MINE_FLUIDS | {"", "unknown"} | SURFACE_MINE_COVER
 MAX_ORE_ROUTE_FAILURES = 3
 _CAVE_BREACH_TTL_S = 120.0
 _UNSEALED_BLOCKS = AIR | MINE_FLUIDS
@@ -323,7 +324,9 @@ def _sealed_cave_columns(ex: Executor, state: State, edges: _CaveEdges,
     return sealed
 
 
-def _prospect_columns(ex: Executor, cuts: Sequence[Cell], origin: Cell) -> tuple[list[list[int]], list[list[int]]]:
+def _prospect_columns(
+    ex: Executor, cuts: Sequence[Cell], origin: Cell, *, surface: bool = False,
+) -> tuple[list[list[int]], list[list[int]]]:
     """Rank safe stairs without reopening the same section for every direction."""
     snapshot = None
     if cuts and has_mining_view(ex):
@@ -339,25 +342,40 @@ def _prospect_columns(ex: Executor, cuts: Sequence[Cell], origin: Cell) -> tuple
 
     safe = [list(cut) for cut in cuts if safe_mine_column(
         ex, cut, blocks=snapshot, max_age_s=MINING_PROBE_MAX_AGE_S if snapshot is not None else None,
+        surface=surface,
     )]
     return safe, [cut for cut in safe if not column_touches_natural_cave(ex, cut, prev_cell=origin, snapshot=snapshot)]
 
 
-def _has_surface_obstacle(ex: "Executor", cuts: Sequence[Cell]) -> bool:
+def _has_surface_obstacle(ex: "Executor", cuts: Sequence[Cell], *, surface: bool) -> bool:
     # Inspect the support/roof/cut cells. A plain drop is not an obstacle.
     names = set(mining_names(ex, [(x, y + dy, z) for x, y, z in cuts for dy in range(-1, 4)]).values())
-    return not (names & _LAVA_BLOCKS) and bool(names - _NOT_SURFACE_OBSTACLES)
+    if names & _LAVA_BLOCKS:
+        return False
+    if names - _NOT_SURFACE_OBSTACLES:
+        return True
+    cover = bool(names & SURFACE_MINE_COVER)
+    if surface and cover:
+        card_hit("C-741", "不再把地表雪被和地被当作换井口障碍")
+    return cover and not surface
 
 
 def _dry_prospect_start(ex: "Executor", cell: Cell, *, force: bool = False) -> bool:
     x, y, z = cell
     use_view = has_mining_view(ex)
-    return dry_footing(
-        ex, cell, SOLID_SUPPORT, force=force and not use_view,
-        max_age_s=MINING_PROBE_MAX_AGE_S if use_view else None, allow_cover=True,
-    ) and any(
-        safe_mine_column(ex, cut) and not column_has_water(ex, cut)
-        for cut in ((x + dx, y - 1, z + dz) for dx, dz in CARDINALS)
+    max_age_s = MINING_PROBE_MAX_AGE_S if use_view else None
+
+    def dry_start(surface: bool) -> bool:
+        return dry_footing(
+            ex, cell, SOLID_SUPPORT, force=force and not use_view,
+            max_age_s=max_age_s, allow_cover=True, surface=surface,
+        ) and any(
+            safe_mine_column(ex, cut, surface=surface) and not column_has_water(ex, cut)
+            for cut in ((x + dx, y - 1, z + dz) for dx, dz in CARDINALS)
+        )
+
+    return dry_start(False) or (
+        y >= SURFACE_RETRY_Y and dry_start(True) and has_open_mine_ceiling(ex, cell)
     )
 
 
@@ -385,25 +403,32 @@ def _retry_surface_start(
     sites = []
     for block in found.get("blocks") or ():
         pos = block.get("pos")
+        name = bare(block.get("name"))
         if (not isinstance(pos, (list, tuple)) or len(pos) != 3
-                or any(type(v) is not int for v in pos) or bare(block.get("name")) not in SOLID_SUPPORT):
+                or any(type(v) is not int for v in pos) or name not in _SURFACE_SUPPORT):
             continue
         x, floor_y, z = pos
         cell = (x, floor_y + 1, z)
+        if name == "snow_block" and cell[1] < SURFACE_RETRY_Y:
+            continue
         dest = (x + 0.5, float(cell[1]), z + 0.5)
         distance = math.dist(origin, dest)
         if distance <= radius and eligible(cell):
-            sites.append((distance, cell, dest))
-    for _, cell, dest in sorted(sites):
+            sites.append((distance, cell, dest, name))
+    for _, cell, dest, name in sorted(sites):
         column = (cell[0], cell[2])
         current_column = (math.floor(current[0]), math.floor(current[2]))
         if (column == current_column or column in attempted or not eligible(cell)
                 or math.dist(current, dest) > radius or not _dry_prospect_start(ex, cell)):
             continue
         attempted.add(column)
+        if name == "snow_block":
+            card_hit("C-741", "露出的整块雪经干地复核后作为移位开井候选")
         card_hit("C-113", "浅阶受阻后尝试移位重开")
         try:
-            after = yield from move_local(ex, state, dest, max_distance=radius, require_move=True)
+            after = yield from move_local(
+                ex, state, dest, max_distance=radius, require_move=True, allow_surface_snow=cell[1] >= SURFACE_RETRY_Y,
+            )
             if not dry_status(after):
                 raise Replan("探矿移位后未确认在同一维度干地落脚")
             landing = after["pos"]
@@ -1657,7 +1682,7 @@ class SmeltIron(Skill):
         if origin in self._trip_return_path:
             return
         if (not is_in_known_mine(state, origin) and has_open_mine_ceiling(ex, origin)
-                and dry_footing(ex, origin, SOLID_SUPPORT, allow_cover=True)):
+                and dry_footing(ex, origin, SOLID_SUPPORT, allow_cover=True, surface=origin[1] >= SURFACE_RETRY_Y)):
             self._trip_exit_y = origin[1]
             self._trip_return_path.add(origin)
             return
@@ -1670,7 +1695,8 @@ class SmeltIron(Skill):
             if (entry[1] <= origin[1] or (self._trip_exit_y is not None and entry[1] < self._trip_exit_y - 3)
                     or not (route := self._trip_route(entry, origin))):
                 continue
-            if (dry_footing(ex, entry, SOLID_SUPPORT, allow_cover=True) and has_open_mine_ceiling(ex, entry)
+            if (has_open_mine_ceiling(ex, entry)
+                    and dry_footing(ex, entry, SOLID_SUPPORT, allow_cover=True, surface=entry[1] >= SURFACE_RETRY_Y)
                     and all(dry_footing(ex, pos, SOLID_SUPPORT) for pos in route[1:])):
                 self._trip_exit_y = entry[1]
                 self._trip_return_path.update((entry, *route))
@@ -3158,7 +3184,12 @@ class SmeltIron(Skill):
                     elif not iron_cooling:
                         available.append(cut)
                 cooled_cuts = len(available) < len(cuts)
-                safe_candidates, non_cave = ([], []) if start_excluded else _prospect_columns(ex, available, origin)
+                surface = (dim == "overworld" and surface_entry and start_y >= SURFACE_RETRY_Y
+                           and 0 <= start_y - y < _SURFACE_COVER_STEPS and shaft_steps < _SURFACE_COVER_STEPS
+                           and (not high_shaft or has_open_mine_ceiling(ex, start)))
+                safe_candidates, non_cave = ([], []) if start_excluded else _prospect_columns(
+                    ex, available, origin, surface=surface,
+                )
                 pos = (non_cave or safe_candidates)[0] if safe_candidates else None
                 if cooled_hops:
                     _check_ore_context(ex, state, prospect_epoch, trail_scope)
@@ -3207,7 +3238,7 @@ class SmeltIron(Skill):
                                 card_hit("C-676", "长趟无租约且首阶遇水，标记积水区块等待换区")
                             break
                     elif primary_route is None and not sealed and y >= SURFACE_RETRY_Y and shaft_steps < 4 and (
-                        start_excluded or cooled_cuts or _has_surface_obstacle(ex, available)
+                        start_excluded or cooled_cuts or _has_surface_obstacle(ex, available, surface=surface)
                     ):
                         if long_trip and self._trip_lease is not None:
                             raise _TripRetreat("浅阶受阻，先结清当前熔炉再换位置")
@@ -3292,7 +3323,7 @@ class SmeltIron(Skill):
                 try:
                     coal_cut = iron_cut = False
                     with closing(mine_step(
-                        ex, state, pos, collect_ores=_IRON_VEIN_ORES, spare_pick_reserved=visited,
+                        ex, state, pos, collect_ores=_IRON_VEIN_ORES, spare_pick_reserved=visited, surface=surface,
                         **budget,
                     )) as cuts_flow:
                         while True:
@@ -3333,7 +3364,8 @@ class SmeltIron(Skill):
                     if completed_steps > shaft_start_step:
                         continue
                     if err.stage == "cut" and (sealed or any(
-                        (cut[0], cut[2]) not in visited and safe_mine_column(ex, cut) for cut in available
+                        (cut[0], cut[2]) not in visited and safe_mine_column(ex, cut, surface=surface)
+                        for cut in available
                     )):
                         continue
                     raise

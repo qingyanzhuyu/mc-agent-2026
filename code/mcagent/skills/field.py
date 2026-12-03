@@ -231,7 +231,7 @@ def _stance_cells(cell):
     return (x, y - 1, z), cell, (x, y + 1, z)
 
 
-def _standable_cell(ex, pos, *, names=None):
+def _standable_cell(ex, pos, *, names=None, allow_surface_snow=False):
     """当前可见整格站位；局部移动和撤离的前置证据。"""
     x, y, z = _cell(pos)
     if (state := observation_state(ex)) is not None and fire_landing_blocked(ex, state, (x, y, z), _state_dim(state)):
@@ -241,10 +241,12 @@ def _standable_cell(ex, pos, *, names=None):
     if names is None:
         names = _support_snapshot(ex, cells, dimension=dim)
     floor = _support_name(ex, cells[0], names, dimension=dim)
-    if not _is_safe_support(floor) or not all(
-        _support_name(ex, cell, names, dimension=dim, opaque=True) in _PASSABLE for cell in cells[1:]
-    ):
+    if not _is_safe_support(floor):
         return False
+    if not all(_support_name(ex, cell, names, dimension=dim, opaque=True) in _PASSABLE for cell in cells[1:]):
+        if not allow_surface_snow or not dry_footing(ex, (x, y, z), SOLID_SUPPORT, surface=True):
+            return False
+        card_hit("C-741", "探铁移位前复核干燥薄雪，不把它当作净空阻挡")
     if floor in _NEW_MINE_SUPPORT:
         card_hit("C-442", "局部站位通过新增地下岩石承重与净空检查")
     return True
@@ -328,7 +330,7 @@ def settle_local_status(ex, state):
 
 
 def move_local(ex, state, pos, *, rng=1, max_distance=16, require_move=False, retries=None, entity_id=None,
-               stop_on=None, check_start=None, avoid_recent_stalls=False):
+               stop_on=None, check_start=None, avoid_recent_stalls=False, allow_surface_snow=False):
     """§3.1、§3.4、§4.1：验证站位；指定已观测掉落物时走到实体的拾取距离。"""
     if type(rng) not in (int, float) or not 0 <= rng <= 4:
         raise Replan("局部移动到达范围必须在 0–4 格之间")
@@ -348,7 +350,7 @@ def move_local(ex, state, pos, *, rng=1, max_distance=16, require_move=False, re
             ex, (*_stance_cells(_cell(pos)), *_support_cells(before.get("pos"))),
             dimension=before.get("dimension"),
         )
-    if not _standable_cell(ex, pos, names=names):
+    if not _standable_cell(ex, pos, names=names, allow_surface_snow=allow_surface_snow):
         raise LocalMoveMiss(f"位置 {pos} 的承重和两格净空尚未确认")
     if entity_id is not None and not _grounded(ex, before, names=names):
         raise Replan("尝试拾取前未确认安全落脚")

@@ -25,6 +25,7 @@ from mcagent.skills.furnace_lease import lease_book_for
 from mcagent.skills.iron import (
     TRIP_MINING_SECONDS, SmeltIron, _OreExclusions, _UnsafeOreBatch, _cave_edges_for,
     _cool_iron_route, _exhausted_shafts_for, _flooded_chunks_for, _prospect_step_limit, reset_iron_memo,
+    _retry_surface_start,
 )
 from mcagent.skills.iron_gear import CraftIronGear
 from mcagent.skills.iron_lava import FillLavaBucket
@@ -150,6 +151,42 @@ class ProspectingWorld(IronWorld):
         result = super().find_blocks(*args, **kwargs)
         result["blocks"] = [b for b in result["blocks"]
                             if self.exposed_after.get(tuple(b["pos"])) not in self.blocks]
+        return result
+
+
+class SnowProspectingWorld(ProspectingWorld):
+    def __init__(self):
+        # The scripted scan lists exposed surface blocks before hidden rock.
+        blocks = {(x, y, z): ("snow" if y == 68 else "snow_block" if y == 67 else
+                              "dirt" if y == 66 else "stone")
+                  for y in range(68, 49, -1) for x in range(-1, 8) for z in range(-1, 2)}
+        ore = (6, 63, 0)
+        blocks[ore] = "iron_ore"
+        # The snowpack hides the rock/soil from find_blocks, as on the recorded start.
+        hidden = {pos: (0, 68, 0) for pos in blocks if pos[1] < 67}
+        hidden[ore] = (5, 63, 0)
+        super().__init__(blocks=blocks, exposed_after=hidden, views=[view(), view(output=1), view()])
+        self.blocks = blocks
+        self.st["pos"][1] = 68.0
+        self.snow_properties = {"layers": "1"}
+
+    def get_block(self, pos):
+        block = super().get_block(pos)
+        if block["name"] == "snow":
+            block["properties"] = dict(self.snow_properties)
+        if block["name"] in ("snow", "snow_block"):
+            block["harvest_tool_ok"] = False
+        return block
+
+    def inventory(self, timeout=10):
+        inv = super().inventory(timeout)
+        next(row for row in inv["items"] if row["name"] == "stone_pickaxe")["durability"] = [131, 131]
+        return inv
+
+    def dig(self, pos, collect=True, *, stop_on=None):
+        result = super().dig(pos, collect=collect, stop_on=stop_on)
+        if result["dug"] in ("snow", "snow_block"):
+            result["warning"] = "Tool may not harvest drops"
         return result
 
 
@@ -1147,6 +1184,70 @@ class SmeltIronTests(unittest.TestCase):
         self.assertEqual(state.count("iron_ingot"), 1)
         self.assertEqual(SmeltIron().verify_done(state, {}), "")
         self.assertTrue(any(step["op"] == "window_act" for step in steps))
+
+    def test_prospects_and_smelts_from_snowpack_without_relocating(self):
+        world = SnowProspectingWorld()
+        steps, _, state = self.run_skill(world, count=1)
+
+        moves = [block_cell(args["pos"]) for op, args in world.calls if op == "move_to"]
+        self.assertEqual(moves[:5], [(1, 67, 0), (2, 66, 0), (3, 65, 0), (4, 64, 0), (5, 63, 0)])
+        self.assertEqual([step["result"]["dug"] for step in steps if step["op"] == "dig"][:2],
+                         ["snow", "snow_block"])
+        self.assertEqual(world.blocks[(0, 67, 0)], "snow_block")  # Original footing is not cut.
+        self.assertEqual(state.count("iron_ingot"), 1)
+
+    def test_long_trip_starts_on_snowpack_and_confirms_the_return_entrance(self):
+        world = SnowProspectingWorld()
+        ex, state = world.session()
+        skill = SmeltIron(count=12, async_lease=True)
+        move = world.move_to
+        with patch("mcagent.skills.iron.time.monotonic", return_value=100.0) as clock:
+            def arrive(*args, pos, **kwargs):
+                receipt = move(*args, pos=pos, **kwargs)
+                if block_cell(receipt["pos"]) == (2, 66, 0):
+                    clock.return_value += TRIP_MINING_SECONDS
+                return receipt
+
+            world.move_to = arrive
+            with self.assertRaisesRegex(EnvBlocked, "时间边界"):
+                drive(skill, ex, state)
+        self.assertEqual(block_cell(state.pos), (2, 66, 0))
+
+    def test_snowpack_relocation_can_use_an_exposed_snow_block_floor(self):
+        world = SnowProspectingWorld()
+        ex, state = world.session()
+        dest = (3, 68, 0)
+        steps = drive(_retry_surface_start(ex, state, state.st, lambda cell: cell == dest, set()), ex)
+
+        self.assertEqual(block_cell(state.pos), dest)
+        self.assertEqual([step["op"] for step in steps], ["move_to"])
+
+    def test_snowpack_never_allows_wet_cover_or_gravity_roofs(self):
+        for hazard in ("waterlogged snow", "thick snow", "sand", "gravel"):
+            with self.subTest(hazard=hazard):
+                world = SnowProspectingWorld()
+                if hazard == "waterlogged snow":
+                    world.snow_properties["waterlogged"] = "true"
+                elif hazard == "thick snow":
+                    world.snow_properties["layers"] = "8"
+                else:
+                    for dx, y, dz in list(world.blocks):
+                        if y == 68 and (dx, dz) != (0, 0):
+                            world.blocks[(dx, 70, dz)] = hazard
+                ex, state = world.session()
+                with self.assertRaises(EnvBlocked):
+                    drive(SmeltIron(), ex, state)
+                self.assertFalse(any(op == "dig" for op, _ in world.calls))
+
+    def test_underground_mine_step_still_rejects_surface_blocks(self):
+        for block in ("snow_block", "short_grass"):
+            with self.subTest(block=block):
+                world = IronWorld(blocks={(0, 39, 0): "stone", (1, 38, 0): "stone", (1, 40, 0): block})
+                world.st["pos"][1] = 40.0
+                ex, state = world.session()
+                with self.assertRaises(MineStepUnsafe):
+                    drive(mine_step(ex, state, (1, 39, 0)), ex)
+                self.assertFalse(ex.acts)
 
     def test_long_trip_without_lease_marks_flooded_start_and_waits_for_new_chunk(self):
         platform = {(x, 63, z): "stone" for x in range(7, 10) for z in range(7, 10)}
