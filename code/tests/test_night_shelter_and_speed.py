@@ -2154,7 +2154,7 @@ class NightShelterSkillTests(unittest.TestCase):
         self.assertIsNone(planner.rules.environment_block(scout.goal))
         self.assertIsInstance(planner.select(state, []).skill, NightShelter)
 
-    def test_air_floor_allows_repeat_relocation_but_stone_keeps_same_life_limit(self) -> None:
+    def test_air_and_stone_floors_allow_repeat_short_relocation(self) -> None:
         for floor in ("cave_air", "stone"):
             with self.subTest(floor=floor):
                 world = _ShelterGridWorld(blocks={(0, 63, 0): floor}, tod_seq=[18000])
@@ -2168,12 +2168,51 @@ class NightShelterSkillTests(unittest.TestCase):
                 planner.record_environment_block(shelter, blocked.exception, state)
                 if floor == "cave_air":
                     state.set_status({**state.snapshot(), "health": 13.0})
-                self.assertEqual(getattr(planner.choose(state).skill, "name", None), "scout_island")
-                retry = planner.choose(state)
-                if floor == "stone":
-                    self.assertEqual(retry.source, "idle")
-                else:
-                    self.assertEqual(getattr(retry.skill, "name", None), "scout_island")
+                for _ in range(2):
+                    scout = planner.choose(state).skill
+                    self.assertIsNotNone(scout)
+                    self.assertEqual((scout.name, scout.args["radius"]), ("scout_island", 12))
+
+    def test_pickless_grass_shelter_failure_uses_chunk_budget_then_escalates(self) -> None:
+        world = _ShelterGridWorld(
+            blocks={(x, y, 0): "grass_block" if y == 63 else "stone"
+                    for x in (0, 1) for y in range(60, 64)},
+            items={"dirt": 1}, tod_seq=[18000],
+        )
+        ex, state = world.session()
+        planner = RulePlanner(ledger=(), registry={name: REGISTRY[name] for name in ("night_shelter", "scout_island")})
+
+        # The first short scout only reaches the adjacent grass block in the same chunk.
+        for x in (0, 1):
+            world.st["pos"] = [x + 0.5, 64.0, 0.5]
+            state.set_status(world.status())
+            shelter = planner.choose(state).skill
+            self.assertIsInstance(shelter, NightShelter)
+            with self.assertRaises(NightShelterSiteBlocked) as failed:
+                drive(shelter, ex, state)
+            self.assertEqual(failed.exception.floor, "grass_block")
+            planner.record_environment_block(shelter, failed.exception, state)
+            decision = planner.choose(state)
+            self.assertIsNotNone(decision.skill, decision.reason)
+            self.assertEqual((decision.skill.name, decision.skill.args["radius"]), ("scout_island", 12))
+
+        # Further scouts find no better stance. The budget is for the chunk, not the foot cell.
+        for _ in range(planner._max_env_recovery_per_cell - 2):
+            scout = planner.choose(state).skill
+            self.assertIsNotNone(scout)
+            self.assertEqual((scout.name, scout.args["radius"]), ("scout_island", 12))
+        stalled = planner.choose(state)
+        self.assertIsNone(stalled.skill)
+        self.assertTrue(stalled.env_stalled, stalled.reason)
+        self.assertEqual(stalled.blocked_goal_id, NightShelter.goal)
+        self.assertIsNone(stalled.idle_wake_on)
+
+        # The generic Tier 2 relocation must not bypass the night safety check.
+        world.st["nearest_hostile"] = {"name": "zombie", "dist": 11.0}
+        state.set_status(world.status())
+        hold = planner.choose(state)
+        self.assertIsNone(hold.skill)
+        self.assertTrue(hold.safety_escape, hold.reason)
 
     def test_canopy_shelter_preflight_reopens_after_daybreak(self) -> None:
         world = _ShelterGridWorld(blocks={(0, 63, 0): "oak_leaves"}, tod_seq=[18000])
