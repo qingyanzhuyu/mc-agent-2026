@@ -74,6 +74,17 @@ def _state_dict(state: Any) -> dict[str, Any]:
     return dict(st) if isinstance(st, Mapping) else {}
 
 
+
+def _active_safety_kind(state: Any) -> str:
+    raw = getattr(state, "safety_intent", None)
+    if isinstance(raw, Mapping):
+        expires_at = raw.get("expires_at")
+        if _is_number(expires_at) and time.monotonic() >= expires_at:
+            return ""
+        raw = raw.get("kind") or raw.get("intent")
+    return raw.strip().lower() if isinstance(raw, str) else ""
+
+
 def _resolve_escape_hazard_step() -> Optional[Callable[..., Generator[dict, None, bool]]]:
     """懒加载 L2 脱险原语，避免未就绪或循环导入时阻塞模块加载。"""
     try:
@@ -187,6 +198,9 @@ class EmergencyEscape(Skill):
     _start_pos: Optional[tuple[float, float, float]] = None
     _start_hostile_dist: Optional[float] = None
     _start_flee_clearance: float = 6.0
+    _landing_recovery: bool = False
+    _flee_step_ok: bool | None = None
+    _read_landing_support: Callable[[Mapping[str, Any]], bool] | None = None
     _sealed_corridor: bool = False
     _cover_taken: bool = False
     _pit_exit_threat: Optional[int] = None
@@ -201,13 +215,7 @@ class EmergencyEscape(Skill):
             return True
         if isinstance(state, State) and state.has_contact_fire():
             return True
-        kind = getattr(state, "safety_intent", None)
-        if isinstance(kind, Mapping):
-            expires_at = kind.get("expires_at")
-            kind = kind.get("kind") or kind.get("intent")
-            if _is_number(expires_at) and time.monotonic() >= expires_at:
-                kind = None
-        kind = kind.strip().lower() if isinstance(kind, str) else ""
+        kind = _active_safety_kind(state)
         if kind and kind != "surface":
             return True
         st = _state_dict(state)
@@ -258,6 +266,12 @@ class EmergencyEscape(Skill):
             if intent == "flee":
                 from .escape import flee_progress_start_dist
 
+                # Capture why we started before /status refresh can replace the airborne sample.
+                self._landing_recovery = not hostile and (
+                    st.get("on_ground") is False or st.get("in_air") is True
+                    or _active_safety_kind(state) == "void_risk"
+                )
+
                 name = bare(hostile.get("name")).strip().lower() if isinstance(hostile, Mapping) else ""
                 self._start_flee_clearance = flee_progress_start_dist(state, name)
             self._sealed_corridor = False
@@ -267,7 +281,8 @@ class EmergencyEscape(Skill):
                 intent == "douse" and isinstance(state, State) and state.has_contact_fire(st) and not st.get("in_lava")
             )
             if escape_step is not None:
-                gen = escape_step(ex, state, intent)
+                gen = (escape_step(ex, state, intent, landing_recovery=True) if self._landing_recovery
+                       else escape_step(ex, state, intent))
                 sealed_places = 0
                 held_seal = False
                 cover_ok = False
@@ -316,12 +331,17 @@ class EmergencyEscape(Skill):
                     clear_pending_water_steps(state)
                 return True
             if intent == "flee":
+                self._flee_step_ok = bool(ok)
+                self._read_landing_support = None
+                if self._landing_recovery and not ok:
+                    from .escape import has_landing_support
+
+                    self._read_landing_support = partial(has_landing_support, ex.client)
                 # Skill.step() treats any generator return as success. Fail here so
                 # the loop keeps the hazard active and can dispatch its scout fallback.
                 if reason := self.verify_done(state):
                     raise Replan(reason)
-                if not ok:
-                    raise Replan("脱离未完成：未找到可确认的安全退路")
+                return True
             return ok
         finally:
             if callable(setter):
@@ -370,18 +390,30 @@ class EmergencyEscape(Skill):
             return "灭火/脱岩浆未完成：仍处于着火或岩浆中"
 
         if intent == "flee":
+            step_error = "脱离未完成：未找到可确认的安全退路" if self._flee_step_ok is False else ""
             if self._sealed_corridor or self._cover_taken:
                 return ""
             hostile = safety_proximity_hostile(state, st, filter_neutral=False)
             if not hostile:
-                if self._start_hostile_dist is None and (start := self._start_pos) is not None:
-                    from .escape import FLEE_RELOCATE_MIN_HORIZONTAL
+                if self._start_hostile_dist is None:
+                    from .escape import FLEE_RELOCATE_MIN_HORIZONTAL, is_dry_landing
 
+                    start = self._start_pos
                     pos = _valid_pos(st.get("pos"))
-                    if pos is None or math.hypot(pos[0] - start[0], pos[2] - start[2]) < FLEE_RELOCATE_MIN_HORIZONTAL:
+                    short = start is not None and (
+                        pos is None or math.hypot(pos[0] - start[0], pos[2] - start[2]) < FLEE_RELOCATE_MIN_HORIZONTAL
+                    )
+                    if self._landing_recovery:
+                        read = self._read_landing_support
+                        if not is_dry_landing(st) or not (self._flee_step_ok or (read and read(st))):
+                            return "脱离未完成：尚未确认安全落地"
+                        if short or not self._flee_step_ok:
+                            card_hit("C-723", "坠落按安全落地证据验收，不再强求外迁")
+                        return ""
+                    if short:
                         card_hit("C-630", "无敌怪起步的逃生未达到外迁位移，不记为完成")
                         return "脱离未完成：无敌对生物时水平位移不足 2 格"
-                return ""
+                return step_error
             if hostile is not st.get("nearest_hostile"):
                 st["nearest_hostile"] = hostile
             from .escape import (
@@ -408,17 +440,17 @@ class EmergencyEscape(Skill):
                 card_hit("C-312", "逃生验收拒绝仅靠起跑时已满足的距离，交回主循环失败处理")
                 return "脱离未完成：远距撤退未产生 1.5m 水平位移，也未拉开 2m 敌距"
             if _is_number(dist) and dist >= safe_dist:
-                return ""
+                return step_error
             if (
                 self._pit_exit_threat is not None and hostile.get("id") == self._pit_exit_threat
                 and _is_number(dist) and dist >= 4.5
             ):
-                return ""
+                return step_error
             if start is not None and cur_pos is not None:
                 if math.dist(start, cur_pos) >= 4.0:
-                    return ""
+                    return step_error
                 if short_range_flee_confirmed(start, self._start_hostile_dist, st, min_moved=1.5):
-                    return ""
+                    return step_error
             if is_creeper and _is_number(dist) and dist >= 7.0:
                 card_hit("C-294", "苦力怕仍在旧 7m 验收范围外、但未达到新安全距")
             return "脱离未完成：敌对生物仍处于近战威胁距离"

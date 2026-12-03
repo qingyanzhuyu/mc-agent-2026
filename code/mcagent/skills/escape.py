@@ -270,6 +270,21 @@ def _snow_props(name: str) -> bool:
     return name == "snow"
 
 
+
+def is_dry_landing(st: Mapping[str, Any]) -> bool:
+    return (st.get("on_ground") is True and st.get("alive") is not False and st.get("ready") is not False
+            and not any(st.get(flag) for flag in ("in_water", "submerged", "in_lava", "on_fire", "in_vehicle")))
+
+
+def has_landing_support(client: Any, st: Mapping[str, Any], *, cache: Any = None) -> bool:
+    if (pos := _valid_vec3(st.get("pos"))) is None:
+        return False
+    x, y, z = block_cell(pos)
+    under = terrain_block(client, (x, y - 1, z), cache=cache, dimension=str(st.get("dimension") or "overworld"),
+                          reason="坠落风险下当前支撑", need_props=_snow_props, opaque=False)
+    return bare(under.get("name")) not in (OCCLUDED, "unknown") and is_safe_solid_floor(under)
+
+
 def _wet_or_snow_props(name: str) -> bool:
     # Named water already resolves the wet test; snow needs its layers for clearance.
     return name != OCCLUDED and not nav_control.is_water_block(name)
@@ -3536,6 +3551,7 @@ def _try_melee_pushback(
 
 def _flee_hostile(
     ex: "Executor", state: "State", *, protected_steps: Optional[set[Cell]] = None,
+    landing_recovery: bool = False,
 ) -> Generator[dict, None, bool]:
     st = _refresh_status(ex, state)
     start_pos = _valid_vec3(st.get("pos"))
@@ -3597,10 +3613,12 @@ def _flee_hostile(
     if (not (st.get("in_water") or st.get("submerged")) and not hostile
             and not any(not lower_melee_out_of_reach(state, st, ent) for ent in
                         _collect_nearby_hostiles(ex, px, py, pz, hostile, radius=18))):
-        fx, fy, fz = block_cell([px, py, pz])
-        under = terrain_block(ex.client, (fx, fy - 1, fz), cache=cache, dimension=dim,
-                              reason="坠落风险下当前支撑", need_props=_snow_props, opaque=False)
-        if st.get("on_ground") is True and under is not None and is_safe_solid_floor(under):
+        if st.get("on_ground") is True and has_landing_support(ex.client, st, cache=cache):
+            if landing_recovery:
+                if not is_dry_landing(st):
+                    return False
+                card_hit("C-723", "坠落抢占后已踩稳干地，不再强制外迁")
+                return True
             if st.get("in_vehicle") or st.get("in_lava") or st.get("on_fire") or state.is_in_sealed_shelter():
                 return False
             dest = _find_dry_shore(
@@ -4993,7 +5011,9 @@ def _surface_deep_ocean(ex: "Executor", state: "State") -> Generator[dict, None,
     return False
 
 
-def escape_hazard_step(ex: "Executor", state: "State", intent: str) -> Generator[dict, None, bool]:
+def escape_hazard_step(
+    ex: "Executor", state: "State", intent: str, *, landing_recovery: bool = False,
+) -> Generator[dict, None, bool]:
     """按安全意图分派单轮应急脱困流程（遭遇敌怪时先评估双方战力与躲避可行性，决定反杀或规避）。"""
     if intent == "in_wall":
         return (yield from _escape_in_wall(ex, state))
@@ -5020,5 +5040,5 @@ def escape_hazard_step(ex: "Executor", state: "State", intent: str) -> Generator
             if decision.action == "fight":
                 if (yield from counterattack_hostile(ex, state, decision)):
                     return True
-        return (yield from _flee_hostile(ex, state))
+        return (yield from _flee_hostile(ex, state, landing_recovery=landing_recovery))
     return False

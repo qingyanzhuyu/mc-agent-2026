@@ -74,6 +74,85 @@ class FleeProgressTests(unittest.TestCase):
             drive(EmergencyEscape(intent="flee"), ex, state)
         self.assertEqual(ex.acts, [])
 
+    def test_void_risk_flee_completes_after_one_block_landing(self):
+        for fall_intent in (None, {"kind": "void_risk"}):
+            with self.subTest(fall_intent=fall_intent):
+                world = GridWorld(blocks={(1, 63, 0): "stone"})
+                world.st["on_ground"] = False
+                ex, state = world.session()
+                state.set_safety_intent(fall_intent)
+                move_to = world.move_to
+
+                def land(*args, **kwargs):
+                    result = move_to(*args, **kwargs)
+                    world.st["on_ground"] = True
+                    state.set_safety_intent(None)
+                    return result
+
+                skill = EmergencyEscape(intent="flee")
+                with patch.object(world, "move_to", side_effect=land):
+                    drive(skill, ex, state)
+                self.assertEqual(state.pos, [1.5, 64.0, 0.5])
+                self.assertEqual(skill.verify_done(state), "")
+
+    def test_void_risk_flee_already_on_safe_ground_does_not_relocate(self):
+        for already_landed in (False, True):
+            with self.subTest(already_landed=already_landed):
+                world = GridWorld(blocks={(0, 63, 0): "stone", (3, 63, 0): "stone"})
+                world.st["on_ground"] = already_landed
+                ex, state = world.session()
+                state.set_safety_intent({"kind": "void_risk"})
+                world.st["on_ground"] = True  # May land before the primitive refreshes /status.
+                skill = EmergencyEscape(intent="flee")
+                drive(skill, ex, state)
+                self.assertEqual(state.pos, [0.5, 64.0, 0.5])
+                self.assertEqual(ex.acts, [])
+                self.assertEqual(skill.verify_done(state), "")
+
+    def test_void_risk_flee_requires_dry_ground_even_after_move_ack(self):
+        for hazard in ("on_ground", "in_water", "submerged", "in_lava", "on_fire"):
+            with self.subTest(hazard=hazard):
+                world = GridWorld(blocks={(2, 63, 0): "stone"})
+                world.st["on_ground"] = False
+                ex, state = world.session()
+                state.set_safety_intent({"kind": "void_risk"})
+                move_to = world.move_to
+
+                def unsafe_move(*args, **kwargs):
+                    result = move_to(*args, **kwargs)
+                    world.st.update(on_ground=True)
+                    world.st[hazard] = hazard != "on_ground"
+                    return result
+
+                with patch.object(world, "move_to", side_effect=unsafe_move):
+                    with self.assertRaises(Replan):
+                        drive(EmergencyEscape(intent="flee"), ex, state)
+                self.assertEqual(state.pos, [2.5, 64.0, 0.5])
+
+    def test_void_risk_flee_accepts_observed_support_without_step_success(self):
+        for floor in ("stone", "air"):
+            with self.subTest(floor=floor):
+                world = GridWorld(blocks={(0, 63, 0): floor})
+                world.st["on_ground"] = False
+                ex, state = world.session()
+                state.set_safety_intent({"kind": "void_risk"})
+
+                def settled_without_action(ex, state, intent, **kwargs):
+                    world.st["on_ground"] = True
+                    state.refresh_status(ex.client, max_age_s=0)
+                    yield from ()
+                    return False
+
+                skill = EmergencyEscape(intent="flee")
+                with patch("mcagent.skills.safety_escape._resolve_escape_hazard_step",
+                           return_value=settled_without_action):
+                    if floor == "stone":
+                        drive(skill, ex, state)
+                        self.assertEqual(skill.verify_done(state), "")
+                    else:
+                        with self.assertRaises(Replan):
+                            drive(skill, ex, state)
+
     def test_low_health_flee_timeout_with_no_retreat_is_not_completed(self):
         for start_dist, after_dist in ((8.9, 8.9), (8.9, 9.1), (10.0, 10.0)):
             with self.subTest(start_dist=start_dist, after_dist=after_dist):
