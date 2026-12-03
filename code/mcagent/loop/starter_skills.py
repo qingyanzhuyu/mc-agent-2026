@@ -5186,6 +5186,12 @@ class CraftGear(Skill):
                  or (higher_table_available()
                      and ((underground_now and not local_level_tables) or has_return_mine_trail(state, cur_pos_now))))
         ):
+            if local_pick is None and (
+                state.count("crafting_table") or can_afford_gear(state, target, assume_no_table=True)
+            ):
+                card_hit("C-699", "井下有就地工位材料但无安全工位，挂起而非为高处旧台返表")
+                raise table_worksite_blocked("井下有就地放台材料，但当前站位没有安全工位")
+
             def target_gained() -> bool:
                 if self._pickaxe_prep:
                     return state.world_scope() == table_world[0] and best_pickaxe(state) is not None

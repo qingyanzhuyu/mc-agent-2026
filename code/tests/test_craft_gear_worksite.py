@@ -184,6 +184,75 @@ class CraftGearWorksiteTests(unittest.TestCase):
             memo_for(state).record_station("crafting_table", table)
         return world, ex, state
 
+    def deep_furnace_worksite(self, stock, *, head_wall="stone", sealed_head=False):
+        old_table = (5, 69, 0)
+        blocks = {
+            (0, 32, 0): "stone", (1, 33, 0): "stone",  # Exit stair.
+            **{(0, y, z): "stone" for y in (33, 34) for z in (-1, 1)},
+            (-1, 33, 0): "deepslate", (-1, 34, 0): head_wall,
+            old_table: "crafting_table",
+        }
+        if sealed_head:
+            blocks.update({(-2, 34, 0): "deepslate_coal_ore", (-1, 35, 0): "deepslate",
+                           (-1, 34, -1): "iron_ore", (-1, 34, 1): "stone"})
+        world = RichGridWorld(pos=(0.5, 33, 0.5), blocks=blocks, items={"cobblestone": 8, **stock})
+        ex, state = world.session()
+        record_mine_trail(state, [(4.5, 69, 0.5), (1.5, 34, 0.5), state.pos], scope=state.world_scope())
+        memo_for(state).record_station("crafting_table", old_table)
+        return world, ex, state
+
+    def test_underground_furnace_with_local_materials_never_returns_to_high_old_table(self):
+        for stock, table_count in (
+            ({"crafting_table": 1, "stone_pickaxe": 1}, 1),
+            ({"oak_log": 1}, 0),
+            ({"oak_log": 1, "stone_pickaxe": 1}, 1),
+        ):
+            with self.subTest(stock=stock):
+                world, ex, state = self.deep_furnace_worksite(stock)
+                original = world.blocks.copy()
+                with (patch("mcagent.loop.starter_skills.return_to_surface_from_mine") as retreat,
+                      self.assertRaises(EnvBlocked) as blocked):
+                    drive(make("craft_gear", {"item": "furnace"}), ex, state)
+                retreat.assert_not_called()
+                self.assertEqual(blocked.exception.wake_on, "cell_inventory_or_night_changed")
+                self.assertEqual(state.pos, [0.5, 33, 0.5])
+                self.assertEqual(state.count("crafting_table"), table_count)
+                self.assertEqual(world.blocks, original)
+                self.assertNotIn("move_to", ex.acts)
+
+    def test_underground_furnace_carves_and_places_at_eye_level_if_foot_site_is_unbacked(self):
+        for wall in ("stone", "deepslate", "deepslate_gold_ore"):
+            with self.subTest(wall=wall):
+                stock = {"crafting_table": 1, "stone_pickaxe": 1}
+                if wall == "deepslate_gold_ore":
+                    stock["iron_pickaxe"] = 1
+                world, ex, state = self.deep_furnace_worksite(stock, head_wall=wall, sealed_head=True)
+                inventory = world.inventory
+                with patch.object(world, "inventory", side_effect=lambda **kw: {
+                    **inventory(**kw), "held": {"name": "stone_pickaxe"},
+                }):
+                    steps = drive(make("craft_gear", {"item": "furnace"}), ex, state)
+                local_ops = [step for step in steps if step.get("reason") in (
+                    "carve_crafting_table_recess", "craft_gear_local_table",
+                )]
+                self.assertEqual([(step["op"], step["pos"]) for step in local_ops],
+                                 [("dig", [-1, 34, 0]), ("place", [-1, 34, 0])])
+                if wall == "deepslate_gold_ore":
+                    self.assertEqual((steps[0]["op"], steps[0]["item"]), ("equip", "iron_pickaxe"))
+                self.assertEqual(state.count("furnace"), 1)
+                self.assertEqual(world.blocks[-1, 33, 0], "deepslate")
+                self.assertEqual(world.blocks[1, 33, 0], "stone")
+                self.assertNotIn("move_to", ex.acts)
+
+    def test_eye_level_ore_is_not_carved_with_an_inadequate_pick(self):
+        world, ex, state = self.deep_furnace_worksite(
+            {"crafting_table": 1, "stone_pickaxe": 1}, head_wall="deepslate_gold_ore", sealed_head=True,
+        )
+        with self.assertRaises(EnvBlocked):
+            drive(make("craft_gear", {"item": "furnace"}), ex, state)
+        self.assertEqual(world.blocks[-1, 34, 0], "deepslate_gold_ore")
+        self.assertEqual(ex.acts, [])
+
     def test_underground_furnace_carves_one_recess_without_returning_or_blocking_stair(self):
         for trail, pick, held in (
             (True, "stone_pickaxe", {"name": "crafting_table"}),
@@ -299,11 +368,14 @@ class CraftGearWorksiteTests(unittest.TestCase):
             with self.subTest(stock=stock, hazard=hazard):
                 world, ex, state = self.furnace_worksite({"stick": 1, **stock})
                 world.st.update(on_ground=False, **hazard)
+                blocked = (self.assertRaises(EnvBlocked) if stock
+                           else self.assertRaisesRegex(Replan, "mine return"))
                 with (self.landing_clock(lambda _: None) as elapsed,
                       patch("mcagent.loop.starter_skills.return_to_surface_from_mine",
-                            side_effect=Replan("mine return chosen")),
-                      self.assertRaisesRegex(Replan, "mine return")):
+                            side_effect=Replan("mine return chosen")) as retreat,
+                      blocked):
                     drive(make("craft_gear", {"item": "stone_sword"}), ex, state)
+                self.assertEqual(retreat.call_count, 0 if stock else 1)
                 self.assertEqual(ex.acts, [])
                 if should_wait:
                     self.assertAlmostEqual(elapsed(), 0.6, delta=0.11)

@@ -242,10 +242,20 @@ class CraftGearReuseTableTests(unittest.TestCase):
                     cover = (17, 70, 0)
                     blocks = {(19, 68, 0): "podzol", (19, 69, 0): "leaf_litter",
                               refused: "stone", cover: "leaf_litter", (17, 71, 0): "oak_leaves"}
-                world, ex, state = self._deep_furnace_exit(blocks, crafting_table=1)
+                world, ex, state = self._deep_furnace_exit(blocks)
                 site = (state.world_scope(), world.st.get("server"), (18, 69, 0))
                 cooldown = {state: {(site, refused): math.inf}} if previously_refused else {}
-                with patch.dict(_TABLE_PLACE_FAILURES, cooldown):
+                move_to = world.move_to
+
+                def pick_up_table(*args, **kwargs):
+                    result = move_to(*args, **kwargs)
+                    if tuple(world.st["pos"]) == (18.5, 69.0, 0.5):
+                        world.items["crafting_table"] = 1
+                        state.invalidate_inventory()
+                    return result
+
+                with (patch.dict(_TABLE_PLACE_FAILURES, cooldown),
+                      patch.object(world, "move_to", side_effect=pick_up_table)):
                     steps = drive(CraftGear(item="furnace"), ex, state)
 
                 self.assertEqual(steps[0]["reason"], "return_mine_trail")

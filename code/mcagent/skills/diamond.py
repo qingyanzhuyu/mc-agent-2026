@@ -2683,8 +2683,7 @@ def _diamond_table_spot(ex, state, st, *, in_mine, enclosed, check_safety):
         if (spot is None and _pick(_fresh_inventory(ex, state), _IRON_PICKS, 2)
                 and _terrain_pick_stock(state)[1] > reserve + 1):
             spot = yield from carve_crafting_table_recess(
-                ex, state, st, check_safety=check_safety,
-                preserve_route=True, allow_deepslate=True, excluded=excluded,
+                ex, state, st, check_safety=check_safety, preserve_route=True, excluded=excluded,
             )
         return spot
     neighbors = [(x + dx, y, z + dz) for dx, dz in CARDINALS]

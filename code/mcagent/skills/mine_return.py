@@ -50,7 +50,8 @@ from .nav_control import available as control_available, control_climb_stair, st
 from .night_shelter import is_night_pickaxe_window, safe_for_night_work, shelter_at_stance
 from .observations import refresh_inventory as _fresh_inventory
 from .ore_ledger import (
-    IRON_OR_BETTER_PICK_ORDER, can_walk_dry_ore_route, pickaxe_for_ore, record_ore_observations, required_picks_for_ore,
+    IRON_OR_BETTER_PICK_ORDER, OVERWORLD_ALL_ORES, can_walk_dry_ore_route, pickaxe_for_ore, record_ore_observations,
+    required_picks_for_ore,
 )
 from .recipes import (
     RECIPES, CraftWindowFault, _ingredient_items, check_craft_window_backoff, craft_recipe, craft_table_cooling,
@@ -70,8 +71,10 @@ _SOFT_HAND_DIG: frozenset[str] = frozenset({
 })
 _VALID_TABLE_SUPPORTS = SOLID_SUPPORT | _SOFT_HAND_DIG | frozenset((*_PLANK_INPUTS, *PLACEABLE_BLOCKS, *ALL_LOG_BLOCKS))
 _TABLE_OPEN_CELLS = AIR | PASSABLE_COVER
-# Restrict the existing worksite recess to common rock; it is not a mining route.
+# Restrict the recess to common rock and ores; it is not a mining route.
 _TABLE_RECESS_ROCK = frozenset({"stone", "andesite", "diorite", "granite", "tuff"})
+_TABLE_RECESS_ORES = frozenset(name for name in OVERWORLD_ALL_ORES if name.endswith("_ore"))
+_TABLE_RECESS_DIGGABLE = _TABLE_RECESS_ROCK | _TABLE_RECESS_ORES | {"deepslate"}
 _EXIT_CONSERVATION_BLOCKS = _TABLE_RECESS_ROCK | {
     "cobblestone", "deepslate", "cobbled_deepslate", "calcite", "dripstone_block", "smooth_basalt",
     "sandstone", "red_sandstone", "terracotta", "mossy_cobblestone", "stone_bricks",
@@ -2694,9 +2697,9 @@ def prepare_crafting_table_spot(
 
 def carve_crafting_table_recess(
     ex: Executor, state: State, st: dict, *, check_safety: Callable[[], None],
-    preserve_route: bool = False, excluded: Collection[Cell] = (), allow_deepslate: bool = False,
+    preserve_route: bool = False, excluded: Collection[Cell] = (),
 ) -> Generator[dict, None, Optional[list[int]]]:
-    """Open one backed side cell, leaving the standing floor and staircase intact."""
+    """Open one backed side cell at feet or eye level without cutting into the staircase."""
     origin = st.get("pos") or state.pos
     stance = block_cell(origin)
     x, y, z = stance
@@ -2725,7 +2728,7 @@ def carve_crafting_table_recess(
     def carve_stance(blocks: dict, cell: Cell, sides: tuple[Cell, ...]) -> dict | None:
         block = blocks.get(cell, {})
         rock = bare(block.get("name"))
-        if ((rock not in _TABLE_RECESS_ROCK and not (allow_deepslate and rock == "deepslate"))
+        if (rock not in _TABLE_RECESS_DIGGABLE
                 or block.get("diggable") is False
                 or not backing_is_solid(blocks, sides)):
             return None
@@ -2736,13 +2739,13 @@ def carve_crafting_table_recess(
         return now
 
     def candidates():
-        for dx, dz in CARDINALS:
-            cell = (x + dx, y, z + dz)
+        for dx, dy, dz in _TABLE_NEAR:
+            bx, by, bz = cell = (x + dx, y + dy, z + dz)
             if (cell in excluded or (cell[0], cell[2]) in reserved or overlaps_player_aabb(origin, cell)
                     or is_protected_cell(cell) or memo.is_blocked(cell, dimension=dim)):
                 continue
             # All faces except the player's dry cell must stay closed and provide a solid floor.
-            sides = tuple((cell[0] + ox, y + oy, cell[2] + oz)
+            sides = tuple((bx + ox, by + oy, bz + oz)
                           for ox, oy, oz in _BLOCK_FACES if (ox, oy, oz) != (-dx, 0, -dz))
             probe = (cell, *sides, footing) if preserve_route else (cell, *sides)
             yield cell, sides, probe
@@ -2759,10 +2762,22 @@ def carve_crafting_table_recess(
         now = carve_stance(blocks, cell, sides)
         if now is None:
             continue
+        rock = bare(blocks[cell].get("name"))
         inv = state.refresh_inventory(ex.client)
-        tool = _exit_conservation_pick(bare(blocks[cell].get("name")), inv)
-        if (tool is None and _held_tool_name(inv.get("held", now.get("held"))) not in PICKAXE_ORDER
-                and (pick := best_pickaxe(state))):
+        tool = _exit_conservation_pick(rock, inv)
+        pick = None
+        if tool is None:
+            held = _held_tool_name(inv.get("held", now.get("held")))
+            if rock in _TABLE_RECESS_ORES:
+                if held not in required_picks_for_ore(rock):
+                    pick = pickaxe_for_ore(state, rock)
+                    if pick is None:
+                        continue
+            elif held not in PICKAXE_ORDER:
+                pick = best_pickaxe(state)
+                if pick is None and rock == "deepslate":
+                    continue
+        if pick is not None:
             card_hit("C-350", "工作台硬岩凹位开挖前显式切镐")
             equipped = ex.equip(pick, slot="hand")
             yield rec("equip", equipped, item=pick)
@@ -2771,8 +2786,12 @@ def carve_crafting_table_recess(
             if _held_tool_name(equipped.get("held", equipped.get("equipped"))) != pick:
                 raise Replan(f"工作台凹位开挖前未确认手持 {pick}")
             blocks = mining_blocks(ex, probe, state=state, dimension=dim, force=True)
-            if carve_stance(blocks, cell, sides) is None:
+            if bare(blocks[cell].get("name")) != rock or carve_stance(blocks, cell, sides) is None:
                 return None
+        if rock in _TABLE_RECESS_ORES:
+            card_hit("C-699", "凹位开挖选中适配当前镐级的矿石")
+        if cell[1] > y:
+            card_hit("C-699", "脚层无安全凹位，改开凿封闭的眼层侧壁")
         pos = list(cell)
         if tool:
             card_hit("C-711", "工作台一格硬岩凹位指定石/铜镐")

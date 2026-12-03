@@ -270,7 +270,7 @@ class CraftGearMineReturnTests(unittest.TestCase):
         reset_world_memo()
         self.addCleanup(reset_world_memo)
 
-    def test_finishes_at_the_temporary_table_when_the_requested_pick_is_crafted(self):
+    def test_mine_return_stops_at_the_temporary_table_when_the_requested_pick_is_crafted(self):
         old_table = (8, 90, 0)
         blocks = {
             **_step_blocks("dirt"),
@@ -289,11 +289,11 @@ class CraftGearMineReturnTests(unittest.TestCase):
                 world.blocked_destinations.add(old_table)
                 ex, state = world.session()
                 memo_for(state).record_station("crafting_table", old_table, dimension="overworld")
-                gear = CraftGear(item=target)
+                steps = drive(mine_return.return_to_surface_from_mine(
+                    ex, state, stop_after_pick=lambda: state.count(target) > 0,
+                ), ex, state)
 
-                steps = drive(gear, ex, state)
-
-                self.assertEqual(gear.verify_done(state, {}), "")
+                self.assertEqual(state.count(target), 1)
                 self.assertEqual(state.pos, [1.5, 60.0, 0.5])
                 self.assertIn("temp_crafting_table", [step.get("reason") for step in steps])
                 self.assertEqual(

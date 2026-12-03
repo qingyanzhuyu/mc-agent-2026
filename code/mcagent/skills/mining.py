@@ -581,8 +581,7 @@ def _try_craft_spare_pick(
 
             if iron or best_pickaxe(state):
                 recess = yield from carve_crafting_table_recess(
-                    ex, state, st, check_safety=check_safety, preserve_route=True,
-                    excluded=excluded, allow_deepslate=True,
+                    ex, state, st, check_safety=check_safety, preserve_route=True, excluded=excluded,
                 )
             else:
                 # After a break, don't try to dig a hard-rock recess by hand.

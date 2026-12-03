@@ -1,5 +1,6 @@
 """CraftGear keeps furnace work on the current mine route when possible."""
 import unittest
+from unittest.mock import patch
 
 from mcagent.client import ApiError
 from mcagent.loop.starter_skills import CraftGear, reset_world_memo
@@ -57,7 +58,7 @@ class CraftGearMineRecoveryTests(unittest.TestCase):
         blocks[table] = "crafting_table"
         blocks.pop((15, 48, 1))
         blocks.pop((15, 49, 1))
-        world = _FurnaceWorld(blocks)
+        world = _FurnaceWorld(blocks, items={"iron_pickaxe": 1})
         ex, state = world.session()
         memo_for(state).record_station("crafting_table", table)
 
@@ -69,17 +70,28 @@ class CraftGearMineRecoveryTests(unittest.TestCase):
                           if s["op"] == "move_to" and s.get("reason") == "mine_return_climb"], list(range(34, 49)))
         self.assertNotIn("place", ex.acts)
 
-    def test_after_surface_return_places_carried_table_before_approaching_old_table(self):
+    def test_after_surface_return_places_newly_acquired_table_before_approaching_old_table(self):
         surface = (0.5, 69, 0.5)
         old_table = (40, 69, 0)
         blocks = {**_boxed_start(), (1, 33, 0): "bedrock", (1, 34, 0): "bedrock",
-                  (0, 68, 0): "stone", (1, 68, 0): "stone", old_table: "crafting_table"}
-        world = _FurnaceWorld(blocks)
+                  (0, 68, 0): "stone", (1, 68, 0): "stone", (-1, 68, 0): "stone",
+                  old_table: "crafting_table"}
+        world = _FurnaceWorld(blocks, items={"iron_pickaxe": 1})
         ex, state = world.session()
         record_mine_trail(state, [surface, state.pos], scope=state.world_scope())
         memo_for(state).record_station("crafting_table", old_table)
 
-        steps = drive(CraftGear(item="furnace"), ex, state)
+        move_to = world.move_to
+
+        def pick_up_table(*args, **kwargs):
+            result = move_to(*args, **kwargs)
+            if tuple(world.st["pos"]) == surface:
+                world.items["crafting_table"] = 1
+                state.invalidate_inventory()
+            return result
+
+        with patch.object(world, "move_to", side_effect=pick_up_table):
+            steps = drive(CraftGear(item="furnace"), ex, state)
 
         self.assertEqual([tuple(s["pos"]) for s in steps if s["op"] == "move_to"], [surface])
         self.assertEqual(world.crafted_at, [(surface, (1, 69, 0))])
