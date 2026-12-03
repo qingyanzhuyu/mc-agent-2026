@@ -2530,7 +2530,6 @@ class RulePlanner:
                 return PlanDecision(sh_sk, "rule", "圆石充足，建造出生点 5x5 圆石防爆避难所(Tier 1)")
 
         # 7. Food Reserve Gate & Ready Food Lease Retrieval
-        # 床料/剪毛仍由前面的备床分支派发；这里仅派补粮，已知食源由技能在近场搜空后处理。
         if safe_12 and lease_hp_ok and has_ready_food_lease(state):
             gf_lease = self._try_make("gather_food", {"target_restore": TWO_DAY_FOOD_RESTORE, "cook": True, "hunt": False}, state)
             if gf_lease is not None:
