@@ -1,6 +1,7 @@
 """Regressions for bounded hunting, emergency forage and first iron."""
 from __future__ import annotations
 
+import time
 import unittest
 from unittest.mock import patch
 
@@ -15,7 +16,7 @@ from mcagent.skills.base import rec
 from mcagent.skills.combat_control import ChaseResult
 from mcagent.skills.field import place_block
 from mcagent.skills.furnace_lease import lease_book_for
-from mcagent.skills.survival_food import GatherFood, cooked_food_restore, effective_food_restore
+from mcagent.skills.survival_food import FoodSourceWait, GatherFood, cooked_food_restore, effective_food_restore
 from mcagent.skills.testing import drive
 from mcagent.skills.world_memo import memo_for
 from test_sprint1_survival_food import FoodWorld, _animal
@@ -119,6 +120,23 @@ class TestStaticHunting(unittest.TestCase):
         self.assertEqual(state.pos, [28.5, 64, 0.5])
         self.assertNotIn("attack", ex.acts)
 
+    def test_exhausted_coordinate_chase_cools_the_same_prey_for_sixty_seconds(self):
+        for flee, moves in (([[8.5, 64, 0.5]], 1), ([[10.5, 64, 0.5], [15.5, 64, 0.5]], 2)):
+            with self.subTest(flee=flee):
+                world = MovingCowWorld()
+                ex, state = world.session()
+                with patch("mcagent.skills.survival_food.monotonic") as clock:
+                    for now, expected in ((100.0, moves), (159.99, 0), (160.0, moves)):
+                        clock.return_value = now
+                        world.st["pos"] = [0.5, 64, 0.5]
+                        world.entities[0]["pos"] = [5.5, 64, 0.5]
+                        world.flee_positions = iter(flee)
+                        world.hops.clear()
+                        with self.assertRaises(EnvBlocked):
+                            drive(GatherFood(target_restore=4, cook=False), ex, state)
+                        self.assertEqual(len(world.hops), expected)
+                self.assertNotIn("attack", ex.acts)
+
     def test_read_timeout_stops_once_and_skips_to_other_prey(self):
         world = MovingCowWorld(timeout=True)
         world.entities.append(_animal("pig", 2, (6.5, 64, 0.5)))
@@ -194,8 +212,8 @@ class TestControlHunting(unittest.TestCase):
             def move_to(self, *args, **kwargs):
                 raise ApiError("path_not_found", "blocked fallback hop")
 
-        for reason, move_steps in (("unsafe_stance", 0), ("blocked", 0),
-                                   ("blocked", 1), ("sidestep_failed", 0)):
+        for reason, move_steps in (("unsafe_stance", 0), ("blocked", 0), ("blocked", 1),
+                                   ("sidestep_failed", 0), ("out_of_range", 1)):
             with self.subTest(reason=reason, move_steps=move_steps):
                 world = BlockedHopWorld(entities=[_animal("cow", 1)])
                 ex, state = world.session()
@@ -204,7 +222,10 @@ class TestControlHunting(unittest.TestCase):
                 def chase(ex, state, eid, **_):
                     pursued.append(eid)
                     yield rec("stub_chase")
-                    return ChaseResult(reason=reason, target=world.entities[0], move_steps=move_steps)
+                    target = world.entities[0]
+                    if reason == "out_of_range":
+                        target = {**target, "pos": [12.5, 64, 0.5]}
+                    return ChaseResult(reason=reason, target=target, move_steps=move_steps)
 
                 args = {"target_restore": 4, "cook": False}
                 with (patch("mcagent.skills.survival_food.control_available", return_value=True),
@@ -241,6 +262,95 @@ class TestControlHunting(unittest.TestCase):
 
                 self.assertEqual(pursued, [1])
                 self.assertNotIn("attack", ex.acts)
+
+
+class TestOpportunisticRabbitHunting(unittest.TestCase):
+    def test_far_rabbits_are_ignored_and_near_rabbits_yield_to_better_food(self):
+        for x, source in ((20.5, None), (20.5, "cow"), (20.5, "berry"), (1.5, "cow"), (1.5, "berry")):
+            with self.subTest(x=x, source=source):
+                rabbit = _animal("rabbit", 1, (x, 64, 0.5))
+                entities = [rabbit]
+                if source == "cow":
+                    entities.append(_animal("cow", 2, (5.5, 64, 0.5)))
+                bush = (0, 64, 2)
+                world = FoodWorld(
+                    entities=entities, blocks={bush: "sweet_berry_bush"} if source == "berry" else {},
+                    block_props={bush: {"age": 3}} if source == "berry" else {},
+                    items={"fishing_rod": 1} if source == "berry" else {},
+                )
+                ex, state = world.session()
+                skill = GatherFood(target_restore=16, cook=False)
+                if source is None:
+                    with self.assertRaises(EnvBlocked):
+                        drive(skill, ex, state)
+                    self.assertNotIn("move_to", ex.acts)
+                else:
+                    drive(skill, ex, state)
+                    self.assertEqual(state.count("beef" if source == "cow" else "sweet_berries"),
+                                     2 if source == "cow" else 3)
+                self.assertNotIn(rabbit["pos"], [req["pos"] for op, req in world.calls if op == "move_to"])
+                self.assertNotIn(1, [req["entity_id"] for op, req in world.calls if op == "attack"])
+
+    def test_near_rabbit_gets_one_approach_then_cools_if_it_escapes(self):
+        world = MovingCowWorld()
+        world.entities[0]["name"] = "rabbit"
+        ex, state = world.session()
+        with patch("mcagent.skills.survival_food.monotonic") as clock:
+            started = time.monotonic()
+            for elapsed, escapes, expected in ((0.0, True, 1), (59.99, False, 0), (60.0, False, 1)):
+                clock.return_value = started + elapsed
+                world.st["pos"] = [0.5, 64, 0.5]
+                world.entities[0]["pos"] = [8.5, 64, 0.5]  # Exact local radius.
+                world.flee_positions = iter(([13.5, 64, 0.5],) if escapes else ())
+                world.hops.clear()
+                skill = GatherFood(target_restore=4, cook=False)
+                if elapsed < 60.0:
+                    with self.assertRaises(EnvBlocked):
+                        drive(skill, ex, state)
+                    self.assertNotIn("attack", ex.acts)
+                else:
+                    drive(skill, ex, state)
+                    self.assertEqual(state.count("rabbit"), 1)
+                self.assertEqual(len(world.hops), expected)
+
+    def test_near_rabbits_share_one_short_pursuit_budget(self):
+        world = MovingCowWorld([9.5, 64, 0.5])
+        world.entities[0]["name"] = "rabbit"
+        world.entities.append(_animal("rabbit", 2, (7.5, 64, 0.5)))
+        ex, state = world.session()
+        move_to = world.move_to
+
+        with patch("mcagent.skills.survival_food.monotonic", return_value=100.0) as clock:
+            def slow_move(*args, **kwargs):
+                result = move_to(*args, **kwargs)
+                clock.return_value = 102.5
+                return result
+
+            with (patch.object(world, "move_to", side_effect=slow_move), self.assertRaises(EnvBlocked)):
+                drive(GatherFood(target_restore=4, cook=False), ex, state)
+        self.assertEqual([req["pos"] for op, req in world.calls if op == "move_to"], [[5.5, 64, 0.5]])
+        self.assertNotIn("attack", ex.acts)
+
+    def test_no_walk_to_a_remembered_rabbit(self):
+        world = FoodWorld(food=17)
+        ex, state = world.session()
+        memo_for(state).record_landmark("rabbit", (60, 64, 0))
+        with self.assertRaises(EnvBlocked):
+            drive(GatherFood(target_restore=4, cook=False), ex, state)
+        self.assertNotIn("move_to", ex.acts)
+
+    def test_wait_wakes_when_a_far_rabbit_comes_within_eight_blocks(self):
+        rabbit = _animal("rabbit", 1, (20.5, 64, 0.5))
+        world = FoodWorld(entities=[rabbit])
+        ex, state = world.session()
+        with self.assertRaises(EnvBlocked) as blocked:
+            drive(GatherFood(target_restore=4, cook=False), ex, state)
+        wait = FoodSourceWait.observe(blocked.exception, state, now=0.0, startup=False)
+        state.record_entity_observation(state.world_scope(), time.monotonic(), state.pos, 48, ("animal",), [rabbit])
+        self.assertFalse(wait.wake_reason(state, state.snapshot(), now=10.0))
+        rabbit["pos"] = [8.5, 64, 0.5]
+        state.record_entity_observation(state.world_scope(), time.monotonic(), state.pos, 48, ("animal",), [rabbit])
+        self.assertTrue(wait.wake_reason(state, state.snapshot(), now=10.0))
 
 
 class TestDenseForage(unittest.TestCase):

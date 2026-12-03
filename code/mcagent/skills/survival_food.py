@@ -107,6 +107,8 @@ _CHUNK_WIDTH = 16
 _HUNT_ATTACK_TIMEOUT_MS = 2500
 _HUNT_MAX_ROUNDS: int = 4
 _HUNT_MAX_HOPS = 2
+_RABBIT_HUNT_RADIUS = 8.0
+_RABBIT_HUNT_BUDGET_S = 2.5
 _HUNT_REACQUIRE_DIST = 3.5
 _HUNT_MELEE_RANGE = 1.6  # 猎物脚底距离上限；眼距另行校验。
 _HUNT_CONTROL_RANGE = 10.0
@@ -172,7 +174,10 @@ def _hunt_prey_cooldowns(state: State) -> dict[int, float]:
 
 def _cool_hunt_prey(state: State, eid: int, reason: str) -> None:
     _hunt_prey_cooldowns(state)[eid] = monotonic() + _HUNT_PREY_RETRY_S
-    card_hit("C-653", f"放弃当前猎物并冷却：{reason}")
+    if reason in ("blocked", "sidestep_failed", "unsafe_stance"):
+        card_hit("C-653", f"放弃当前猎物并冷却：{reason}")
+    else:
+        card_hit("C-724", f"放弃追丢或未捕获的猎物并冷却：{reason}")
 
 
 class FoodSourceBlocked(EnvBlocked):
@@ -226,10 +231,16 @@ class FoodSourceWait:
             return "近场备选食源退避已满，复查成熟度或可达性"
         if self.local_retry_at == math.inf and local_food_seen(state, origin, after=self.after):
             return "观察到新的近场备选食源，解除补粮挂起"
+        cooldowns = _hunt_prey_cooldowns(state)
         for scan in state.recent_entity_observations(after=self.after):
             for row in scan.rows:
-                if (_is_food_prey(row) and row["id"] not in self.seen_prey
-                        and math.dist(origin, row["pos"]) <= FOOD_SOURCE_SCAN_RADIUS):
+                if not _is_food_prey(row) or row["id"] in self.seen_prey or row["id"] in cooldowns:
+                    continue
+                distance = math.dist(origin, row["pos"])
+                if bare(row.get("name")) == "rabbit":
+                    if distance <= _RABBIT_HUNT_RADIUS:
+                        return "8 格内发现新兔子，解除补粮挂起"
+                elif distance <= FOOD_SOURCE_SCAN_RADIUS:
                     return "48 格内发现新猎物，解除补粮挂起"
         return "开段实体列表为空，五秒后复核一次" if self.retry_empty else ""
 
@@ -583,6 +594,7 @@ class GatherFood(Skill):
         self._lease_pickup_failure = ""
         self._lease_unreachable = False
         self._window_deferred = False
+        self._rabbit_deadline: float | None = None
 
     @property
     def attempted_scope(self) -> str:
@@ -1004,7 +1016,7 @@ class GatherFood(Skill):
         drift = math.hypot(end[0] - before[0], end[2] - before[2])
         return stalls + 1 if drift < _HUNT_STALL_DRIFT else 0
 
-    def _hunt_single_animal(self, ex, state, eid: int, stalls: int, deadline: float, *, herd_origin=None):
+    def _hunt_single_animal(self, ex, state, eid: int, stalls: int, deadline: float, *, herd_origin=None, rabbit=False):
         """追击只走已观察坐标；返回击杀结果及连续低位移失败次数。"""
         epoch = ex._preempt_epoch
         previous = state.snapshot()
@@ -1022,7 +1034,9 @@ class GatherFood(Skill):
             yield rec("equip", ex.equip(w, "hand"), item=w, slot="hand")
         hops = 0
         ever_hit = False
-        has_control = control_available(ex)
+        # Rabbits get one short coordinate approach, never the multi-step live chase.
+        has_control = not rabbit and control_available(ex)
+        max_hops = 1 if rabbit else _HUNT_MAX_HOPS
 
         def in_herd_patch(st, target):
             return herd_origin is None or (
@@ -1031,7 +1045,7 @@ class GatherFood(Skill):
 
         sidestep_used = False
         obstacle_hop_used = False
-        for _ in range(_HUNT_MAX_ROUNDS):
+        for _ in range(1 if rabbit else _HUNT_MAX_ROUNDS):
             previous_pos = None
             while monotonic() < deadline:
                 st = state.refresh_status(ex.client, max_age_s=0)
@@ -1057,6 +1071,8 @@ class GatherFood(Skill):
                     card_hit("C-145", "首次追击前短暂腾空，踩稳并重扫猎物后继续")
                 cur_pos = fresh["pos"]
                 dist = math.dist(before, cur_pos)
+                if rabbit and dist > _RABBIT_HUNT_RADIUS:
+                    return False, stalls
                 blocked_hop = False
                 if has_control and dist <= _HUNT_CONTROL_RANGE:
                     yield rec("food_hunt_control", entity_id=eid, reason="enter", initial_dist=dist,
@@ -1086,6 +1102,9 @@ class GatherFood(Skill):
                         continue
                     if chase.reason == "hostile_near":
                         raise Replan(f"终止狩猎：{chase.reason}")
+                    if chase.reason == "out_of_range" and not ever_hit:
+                        _cool_hunt_prey(state, eid, chase.reason)
+                        return False, stalls
                     grounded = _on_ground(st)
                     if grounded and chase.reason in ("blocked", "out_of_range"):
                         cur_pos = chase.target["pos"]
@@ -1110,10 +1129,14 @@ class GatherFood(Skill):
                         continue
                 if dist <= _HUNT_MELEE_RANGE and eye_to_point_dist(st, cur_pos) <= ENTITY_EYE_REACH:
                     break
-                if hops >= _HUNT_MAX_HOPS:
+                if hops >= max_hops:
+                    if not rabbit and not ever_hit:
+                        _cool_hunt_prey(state, eid, "max_hops")
                     return False, stalls
                 same_snapshot = previous_pos is not None and math.dist(previous_pos, cur_pos) <= _HUNT_REACQUIRE_DIST
                 if same_snapshot and not blocked_hop:
+                    if not rabbit and not ever_hit:
+                        _cool_hunt_prey(state, eid, "insufficient_reacquire")
                     return False, stalls
                 timeout = min(10.0 if dist > _HUNT_FAR_MOVE_DISTANCE else 6.0, deadline - monotonic())
                 if timeout <= 0:
@@ -1127,6 +1150,8 @@ class GatherFood(Skill):
                     if same_snapshot:
                         card_hit("C-703", "近接后实时追击零步受阻，准许未跑远的猎物绕障一次")
                     card_hit("C-478", "实时狩猎零步受阻，向猎物最新坐标绕障一次")
+                if rabbit:
+                    card_hit("C-724", "近场兔子只向最新坐标短追一次")
                 try:
                     card_hit("C-400", "坐标追击用 1 格到达半径，避免在挥刀范围外停步")
                     res = ex.move_to(pos=cur_pos, rng=1, timeout=timeout, retries=0, stop_on=("hurt", "death"),
@@ -1197,7 +1222,7 @@ class GatherFood(Skill):
         return fresh is None, stalls
 
     def _hunt_animals(self, ex, state, attempted: set[int], hunted: int, deadline: float,
-                      *, before_forage, epoch, seen_prey: set[int]):
+                      *, before_forage, epoch, seen_prey: set[int], berries_deferred=False):
         if len(attempted) - hunted >= MAX_HUNT_ATTEMPTS or monotonic() >= deadline:
             return hunted, False, None
         scope, observed_at = state.world_scope(), monotonic()
@@ -1219,24 +1244,28 @@ class GatherFood(Skill):
         for ent in entities:
             if not _is_food_prey(ent):
                 continue
-            seen_prey.add(ent["id"])
-            if ent["id"] in attempted:
-                continue
-            if ent["id"] in cooldowns:
-                card_hit("C-653", "略过仍在 60 秒冷却内的猎物")
-                continue
+            rabbit = bare(ent.get("name")) == "rabbit"
             try:
                 pos = point3(ent["pos"])
+                dist = math.dist(origin, pos)
+                if rabbit and dist > _RABBIT_HUNT_RADIUS:
+                    card_hit("C-724", "跳过 8 格外的兔子")
+                    continue
+                seen_prey.add(ent["id"])
+                if ent["id"] in attempted:
+                    continue
+                if ent["id"] in cooldowns:
+                    card_hit("C-653", "略过仍在 60 秒冷却内的猎物")
+                    continue
                 if abs(pos[1] - origin[1]) > _HUNT_MAX_HEIGHT_DELTA:
                     card_hit("C-447", "跳过与站位高差超过 12 格的猎物")
                     continue
                 if not any(math.dist(pos, point3(h["pos"])) <= 8.0 for h in hostiles):
-                    dist = math.dist(origin, pos)
                     far = dist > _HUNT_NEAR_RADIUS
                     wool_prey = need_wool and dist <= WOOL_RADIUS and wool_sheep(ent)
                     color_rank = sheep_priority(state, ent) if wool_prey else (0, 0)
-                    prey.append((far, not wool_prey, color_rank, dist, ent["id"]))
-                    if dist <= _HUNT_CONTROL_RANGE and abs(pos[1] - origin[1]) <= 2:
+                    prey.append((rabbit, far, not wool_prey, color_rank, dist, ent["id"]))
+                    if not rabbit and dist <= _HUNT_CONTROL_RANGE and abs(pos[1] - origin[1]) <= 2:
                         nearby_prey[ent["id"]] = pos
             except Replan:
                 continue
@@ -1247,7 +1276,7 @@ class GatherFood(Skill):
             if len(herd) <= _BASE_HUNT_ANIMALS:
                 herd.clear()
         stalls = 0
-        for _, _, _, _, eid in sorted(prey):
+        for rabbit, _, _, _, _, eid in sorted(prey):
             if (monotonic() >= deadline or hunted >= MAX_HUNT_ANIMALS_PER_RUN
                     or len(attempted) - hunted >= MAX_HUNT_ATTEMPTS):
                 break
@@ -1258,12 +1287,34 @@ class GatherFood(Skill):
             extra = hunted >= _BASE_HUNT_ANIMALS or self._target_reached(state)
             if extra and (eid not in herd or empty_slot_count(state) == 0 or not _daylight_clear(state.snapshot())):
                 continue
+            if rabbit and berries_deferred and not self._made_progress(state):
+                berries_deferred = False
+                yield from self._gather_berries(ex, state, min(deadline, monotonic() + _STATIC_FOOD_BUDGET_S),
+                                               local_only=False)
+                self._validate_hunt_stance(ex, state, state.snapshot(), before_forage, epoch)
+            if rabbit and self._made_progress(state):
+                card_hit("C-724", "已有其他补粮进展，跳过候补兔子")
+                break
+            if rabbit:
+                now = monotonic()
+                if self._rabbit_deadline is None:
+                    self._rabbit_deadline = now + _RABBIT_HUNT_BUDGET_S
+                rabbit_deadline = min(deadline, self._rabbit_deadline)
+                if now >= rabbit_deadline:
+                    card_hit("C-724", "本趟兔子共用的短追时限已到")
+                    break
             check_preempted(ex, state, epoch)
             attempted.add(eid)
             before_drops = {item: state.count(item) for item in _HUNT_DROPS}
             if extra:
                 card_hit("C-509", "超过普通狩猎限额，继续捕猎近场安全畜群")
                 killed, stalls = yield from self._hunt_single_animal(ex, state, eid, stalls, deadline, herd_origin=origin)
+            elif rabbit:
+                killed, stalls = yield from self._hunt_single_animal(
+                    ex, state, eid, stalls, rabbit_deadline, rabbit=True,
+                )
+                if not killed:
+                    _cool_hunt_prey(state, eid, "rabbit_short_attempt")
             else:
                 killed, stalls = yield from self._hunt_single_animal(ex, state, eid, stalls, deadline)
             if stalls >= _HUNT_STALL_LIMIT:
@@ -1496,7 +1547,12 @@ class GatherFood(Skill):
         anchor = None
         best_dist = math.inf
         for kind in _FOOD_LANDMARK_KINDS:
-            for cell in memo.landmarks(kind, dimension=dim):
+            cells = memo.landmarks(kind, dimension=dim)
+            if kind == "rabbit":
+                if cells:
+                    card_hit("C-724", "不向台账中的兔子旧坐标赶路")
+                continue
+            for cell in cells:
                 x, y, z = cell
                 dest = (x + 0.5, y, z + 0.5)
                 distance = math.dist(origin, dest)
@@ -1648,7 +1704,7 @@ class GatherFood(Skill):
                     previous_hunted = hunted
                     hunted, stuck, scan_empty = yield from self._hunt_animals(
                         ex, state, attempted, hunted, hunt_deadline,
-                        before_forage=before_forage, epoch=epoch, seen_prey=seen_prey,
+                        before_forage=before_forage, epoch=epoch, seen_prey=seen_prey, berries_deferred=fish_ready,
                     )
                     if scan_empty is not None:
                         empty_scan = scan_empty and empty_scan is not False
