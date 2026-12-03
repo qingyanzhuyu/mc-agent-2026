@@ -365,18 +365,44 @@ def _probe_block_name(ex: "Executor", pos: list, vc=None, dim: str = "overworld"
         raise
 
 
+def _touches_fluid(ex: "Executor", pos, *, vc=None, dim: str = "overworld") -> bool:
+    """检查六邻面和上方两层的侧邻；缺少方块观测时不能确认干燥。"""
+    x, y, z = block_cell(pos)
+    cells = [(x, y - 1, z), (x, y + 1, z)]
+    cells.extend((x + dx, y + dy, z + dz) for dy in (0, 1, 2) for dx, dz in CARDINALS)
+    blocks = (
+        vc.get_blocks_batch(ex.client, cells, dimension=dim, require_snapshot=True)
+        if vc is not None else client_get_blocks_batch(ex.client, cells)
+    )
+    return any(not block.get("name") or matches_fluid(block) for block in blocks.values())
+
+
 def _clear_los(
     ex: "Executor", state: "State", st: dict, target, *,
     max_clear: int = 2, reach: float = DIG_EYE_REACH, vc=None, dim: str = "overworld",
-    soft_only: bool = False, check_stance: Callable[[dict], None] | None = None,
+    soft_only: bool = False, protect_fluids: bool = False, check_stance: Callable[[dict], None] | None = None,
 ) -> Generator[dict, None, bool]:
     """优先调用 `reach.clear_line_of_sight` 清理软遮挡，缺失时回退内联软方块清理。"""
     if eye_to_block_dist(st, target) > reach:
         return False
+
+    def protected_berm(cell):
+        if _is_protected(cell):
+            return True
+        try:
+            if _touches_fluid(ex, cell, vc=vc, dim=dim):
+                card_hit("C-484", "采石清视线跳过邻域未确认干燥的遮挡格")
+                return True
+        except ApiError:
+            # reach 的回调异常会被视为不保护；观察失败时不能放行挖掘。
+            return True
+        return False
+
+    protected_fn = protected_berm if protect_fluids else _is_protected
     reach_mod = _reach_mod()
     if reach_mod is not None and hasattr(reach_mod, "clear_line_of_sight"):
         return (yield from reach_mod.clear_line_of_sight(
-            ex, state, target, max_clear=max_clear, reach=reach, protected_fn=_is_protected, soft_only=soft_only,
+            ex, state, target, max_clear=max_clear, reach=reach, protected_fn=protected_fn, soft_only=soft_only,
             check_stance=check_stance,
         ))
     cur, tcell, eye = st.get("pos") or state.pos, (int(target[0]), int(target[1]), int(target[2])), eye_pos(st)
@@ -387,7 +413,7 @@ def _clear_los(
         bname = _probe_block_name(ex, list(cell), vc=vc, dim=dim)
         if not bname or bname in AIR:
             continue
-        if bname not in _SOFT_LOS_BLOCKS or _is_protected(cell) or _is_under_feet(cur, list(cell)):
+        if bname not in _SOFT_LOS_BLOCKS or _is_under_feet(cur, list(cell)) or protected_fn(cell):
             break
         if check_stance is not None:
             check_stance(state.refresh_status(ex.client, max_age_s=0))
@@ -4389,7 +4415,11 @@ class MineStone(Skill):
                     continue
                 if not can_reach_block(ex, st, pos, reach=FAST_DIG_REACH, cache=sight_cache):
                     continue
-                if _probe_block_name(ex, pos, vc=vc, dim=dim) not in STONE_Targets or self._touches_lava(ex, pos, vc=vc, dim=dim):
+                if _probe_block_name(ex, pos, vc=vc, dim=dim) not in STONE_Targets:
+                    rejected.add(cell)
+                    continue
+                if _touches_fluid(ex, pos, vc=vc, dim=dim):
+                    card_hit("C-484", "采石批量工作面跳过邻域未确认干燥的石块")
                     rejected.add(cell)
                     continue
                 face.append(pos)
@@ -4793,7 +4823,8 @@ class MineStone(Skill):
             if _probe_block_name(ex, target, vc=vc, dim=dim) not in STONE_Targets:
                 bad_positions.add(t_key)
                 continue
-            if self._touches_lava(ex, target, vc=vc, dim=dim):
+            if _touches_fluid(ex, t_key, vc=vc, dim=dim):
+                card_hit("C-484", "浅层采石跳过邻域未确认干燥的目标")
                 bad_positions.add(t_key)
                 vc and vc.mark_unreachable("mine_stone", t_key, dimension=dim, stance_cell=cur_cell)
                 continue
@@ -4801,7 +4832,7 @@ class MineStone(Skill):
                 if eye_to_block_dist(st, target) <= DIG_EYE_REACH:
                     yield from _clear_los(
                         ex, state, st, target, max_clear=1, reach=DIG_EYE_REACH, vc=vc, dim=dim,
-                        check_stance=self._require_dry_surface_stance,
+                        protect_fluids=True, check_stance=self._require_dry_surface_stance,
                     )
                     st, cur = _refresh_stance(ex, state)
                     self._require_dry_surface_stance(st)

@@ -8,7 +8,7 @@ from mcagent.runtime import EnvBlocked, Replan
 from mcagent.skills.testing import GridWorld, drive
 from mcagent.skills.voxel_cache import voxel_cache_for
 from mcagent.skills.world_memo import memo_for
-from tests.test_loop_soak import MineStoneGridWorld
+from tests.test_loop_soak import MineStoneGridWorld, RichGridWorld
 
 
 class _Riverbank(GridWorld):
@@ -52,6 +52,63 @@ class MineStoneRiverbankTests(unittest.TestCase):
     def setUp(self):
         reset_world_memo()
         self.addCleanup(reset_world_memo)
+
+    def test_shallow_stone_preserves_the_dirt_berm_in_its_line_of_sight(self):
+        berm = (-25598, 60, 15390)
+        behind_berm = (-25598, 60, 15391)
+        dry_stone = (-25598, 60, 15384)
+        for wet in (False, True):
+            with self.subTest(wet=wet):
+                world = RichGridWorld(pos=(-25597.5, 59, 15388.5), blocks={
+                    berm: "dirt", behind_berm: "stone", dry_stone: "stone",
+                    (-25599, 60, 15390): "water" if wet else "air",
+                }, items={"stone_pickaxe": 1})
+                world.st["held"] = {"name": "stone_pickaxe"}
+                ex, state = world.session()
+
+                with patch.object(world, "move_to", side_effect=ApiError("path_not_found", "no detour")):
+                    drive(MineStone(count=1), ex, state)
+
+                digs = [tuple(args["pos"]) for op, args in world.calls if op == "dig"]
+                self.assertEqual(digs, [dry_stone] if wet else [berm, behind_berm])
+                self.assertEqual(state.count("cobblestone"), 1)
+
+    def test_shallow_stone_skips_the_closest_stone_if_it_borders_fluid(self):
+        berm = (-25598, 60, 15390)
+        dry_stone = (-25598, 60, 15385)
+        for cell, fluid in (
+            ((-25599, 60, 15390), "water"),
+            ((-25598, 59, 15390), "flowing_water"),
+            ((-25598, 61, 15390), "lava"),
+            ((-25597, 61, 15390), "flowing_water"),
+            ((-25598, 62, 15391), "water"),
+        ):
+            with self.subTest(cell=cell, fluid=fluid):
+                world = RichGridWorld(pos=(-25597.5, 59, 15388.5), blocks={
+                    berm: "stone", dry_stone: "stone", cell: fluid,
+                }, items={"stone_pickaxe": 1})
+                world.st["held"] = {"name": "stone_pickaxe"}
+                ex, state = world.session()
+
+                drive(MineStone(count=1), ex, state)
+
+                digs = [tuple(args["pos"]) for op, args in world.calls if op == "dig"]
+                self.assertEqual(digs, [dry_stone])
+                self.assertEqual(state.count("cobblestone"), 1)
+
+    def test_stone_batch_cannot_extend_into_a_wet_berm(self):
+        first, berm, dry_stone = (1, 62, 0), (2, 62, 0), (-2, 62, 0)
+        world = RichGridWorld(pos=(0.5, 61, 0.5), blocks={
+            first: "stone", berm: "stone", dry_stone: "stone", (3, 62, 0): "water",
+        }, items={"stone_pickaxe": 1})
+        world.st["held"] = {"name": "stone_pickaxe", "durability": [32, 131]}
+        ex, state = world.session()
+
+        drive(MineStone(count=2), ex, state)
+
+        digs = [tuple(args["pos"]) for op, args in world.calls if op == "dig"]
+        self.assertEqual(digs, [first, dry_stone])
+        self.assertEqual(state.count("cobblestone"), 2)
 
     def test_river_next_to_middle_cut_blocks_start_of_stair(self):
         world = _Riverbank()
