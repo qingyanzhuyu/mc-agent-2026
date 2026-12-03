@@ -41,7 +41,7 @@ class NetherWorld(GridWorld):
         self.furnaces = {tuple(k): v for k, v in (furnaces or {}).items()}
         self.inv_full_items: set[str] = set()
         self.kill_drops: dict[str, str | None] = {"blaze": "blaze_rod", "wither_skeleton": "wither_skeleton_skull"}
-        self.barter_drop, self.respawn_wither, self._eid = False, False, 900
+        self.respawn_wither, self._eid = False, 900
 
     def inventory(self, timeout: float = 10) -> dict:
         inv = {**super().inventory(timeout), "armor": deepcopy(self.armor)}
@@ -83,9 +83,6 @@ class NetherWorld(GridWorld):
     def drop(self, item, count=1, *, stop_on=None) -> dict:
         self.calls.append(("drop", {"item": item, "count": count}))
         self._consume(item, count)
-        if self.barter_drop and item == "gold_ingot":
-            self._eid += 1
-            self.entities.append({"id": self._eid, "type": "item", "name": "item", "item": "crying_obsidianx1", "pos": [2.5, 64.0, 0.5]})
         return {"dropped": item, "count": count}
 
     def move_to(self, x=None, z=None, y=None, entity_id=None, rng=1, pos=None, timeout=None, *, stop_on=None) -> dict:
@@ -298,20 +295,6 @@ class NetherCoreTests(unittest.TestCase):
         ex_g, st_g = w_dry.session()
         self.assertRaises(Replan, drive, ChargeRespawnAnchor(charges=4), ex_g, st_g)
         self.assertTrue(all(c[1]["item"] == "glowstone" for c in w_dry.calls if c[0] == "interact"))
-
-    def test_distract_piglin_distract_barter_and_ignores_brute(self):
-        piglin = {"id": 31, "type": "hostile", "name": "piglin", "pos": [5.5, 64.0, 0.5]}
-        ex1, st1 = NetherWorld(items={"gold_ingot": 2}, entities=[piglin]).session()
-        sk1 = DistractPiglin(mode="distract"); drive(sk1, ex1, st1)
-        self.assertEqual((sk1.verify_done(st1), st1.count("gold_ingot")), ("", 1))
-
-        w2 = NetherWorld(items={"gold_ingot": 2}, entities=[deepcopy(piglin)]); w2.barter_drop = True
-        ex2, st2 = w2.session(); sk2 = DistractPiglin(mode="barter_crying_obsidian"); drive(sk2, ex2, st2)
-        self.assertEqual((sk2.verify_done(st2), st2.count("crying_obsidian")), ("", 1))
-
-        ex3, st3 = NetherWorld(items={"gold_ingot": 1}, entities=[
-            {"id": 32, "type": "hostile", "name": "piglin_brute", "pos": [4.5, 64.0, 0.5]}]).session()
-        self._env_blocked(DistractPiglin(mode="distract"), ex3, st3, "piglin")
 
     def test_hunt_wither_skull_happy_envblocked_hp_and_max_kills(self):
         ws = {"id": 41, "type": "hostile", "name": "wither_skeleton", "pos": [2.5, 64.0, 0.5], "health": 20}

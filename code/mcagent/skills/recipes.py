@@ -85,6 +85,9 @@ RECIPES: dict[str, Recipe] = {
     "iron_sword": Recipe((("iron_ingot", 2), ("stick", 1))),
     "flint_and_steel": Recipe((("iron_ingot", 1), ("flint", 1)), requires_table=False),
     "shears": Recipe((("iron_ingot", 2),), requires_table=False),
+    "gold_ingot": Recipe((("gold_nugget", 9),)),
+    "golden_boots": Recipe((("gold_ingot", 4),)),
+    "golden_helmet": Recipe((("gold_ingot", 5),)),
     "compass": Recipe((("iron_ingot", 4), ("redstone", 1))),
     "diamond_boots": Recipe((("diamond", 4),)),
     "diamond_chestplate": Recipe((("diamond", 8),)),
@@ -166,6 +169,7 @@ _STACKABLE_CRAFT_OUTPUTS = frozenset({
     "stick", "crafting_table", "pumpkin_seeds", "furnace", "compass", "arrow",
     "tripwire_hook", "book", "paper", "enchanting_table", "stone_bricks",
     "stone_brick_slab", "chiseled_stone_bricks", "lodestone", "hay_block", "target",
+    "gold_ingot",
 })
 
 
