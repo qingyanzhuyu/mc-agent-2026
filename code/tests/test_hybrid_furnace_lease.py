@@ -74,6 +74,117 @@ def food_residue():
     return view
 
 
+class NightDiamondIronPickupTests(unittest.TestCase):
+    def setUp(self):
+        class DiamondFurnaceWorld(FurnaceWorld):
+            def inventory(self, timeout=10):
+                inv = super().inventory(timeout)
+                for row in inv["items"]:
+                    if row["name"] == "iron_pickaxe":
+                        row["durability"] = [250, 250]
+                return inv
+
+        self.enterContext(patch.dict(_COOLDOWN, clear=True))
+        self.now = 100.0
+        self.planner = CampaignPlanner(strategy="legacy", clock=lambda: self.now)
+        self.world = DiamondFurnaceWorld(
+            [_station_view(output=3)],
+            items={"iron_pickaxe": 2, "shield": 1, "stone_sword": 1},
+        )
+        self.world.st.update(dimension="overworld", is_day=False, time_of_day=16000)
+        self.ex, self.state = self.world.session()
+        self.book = lease_book_for(self.state)
+        self.enterContext(patch.object(self.book, "_clock", side_effect=lambda: self.now))
+
+    def lease(self, *, pos=FURNACE, eta=7.0, dimension="overworld"):
+        return self.book.register_lease(
+            pos, input_item="raw_iron", count=3, ready_at=self.now + eta, dimension=dimension,
+        )
+
+    def select(self):
+        return self.planner.select(self.state, [])
+
+    def test_wait_then_collect_iron_before_departing_for_diamonds(self):
+        self.lease()
+        wait = self.select()
+        self.assertIsNone(wait.skill)
+        self.assertEqual(wait.source, "idle")
+        self.assertFalse(wait.cooldown_blocked)
+        self.now += 7
+        pickup = self.select().skill
+        self.assertEqual(pickup.name, "smelt_iron")
+        self.assertTrue(pickup.args["collect_only"])
+        drive(pickup, self.ex, self.state)
+        self.assertEqual(self.state.count("iron_ingot"), 3)
+        self.assertEqual(self.select().skill.name, "mine_diamond")
+
+    def test_ineligible_lease_does_not_hold_deep_mining(self):
+        cases = (
+            {"pos": (8, 64, 0)}, {"pos": (2, 61, 0)}, {"eta": 12.1},
+            {"dimension": "the_nether"},
+        )
+        for kwargs in cases:
+            with self.subTest(lease=kwargs):
+                lease = self.lease(**kwargs)
+                self.assertEqual(self.select().skill.name, "mine_diamond")
+                self.book.complete_lease(lease.pos, dimension=lease.dimension)
+
+    def test_route_miss_or_pickup_backoff_does_not_hold_deep_mining(self):
+        lease = self.lease()
+        self.assertIsNone(self.select().skill)
+        self.book.record_iron_window_timeout(lease)
+        self.assertEqual(self.select().skill.name, "mine_diamond")
+
+        lease = self.lease()
+        self.book.record_iron_pickup_failure(lease, origin=(0, 64, 0))
+        self.now += 6  # Backed-off ready_at is now within 12s, but the route still failed.
+        self.assertEqual(self.select().skill.name, "mine_diamond")
+
+        self.lease()
+        self.book.record_iron_approach_failure(FURNACE, dimension="overworld", origin=(0, 64, 0))
+        self.assertEqual(self.select().skill.name, "mine_diamond")
+
+    def test_furnace_skill_cooldown_does_not_hold_deep_mining(self):
+        self.lease()
+        SmeltIron(collect_only=True).mark_failed(cooldown_s=60)
+        self.assertEqual(self.select().skill.name, "mine_diamond")
+
+    def test_partial_pickup_cannot_extend_the_departure_wait_budget(self):
+        self.lease(eta=12)
+        self.assertIsNone(self.select().skill)
+        self.now += 11.5
+        self.world.views = [_station_view(input_count=2, output=1)]
+        pickup = self.select().skill
+        self.assertTrue(pickup.args["collect_only"])
+        drive(pickup, self.ex, self.state)
+        self.assertEqual(self.state.count("iron_ingot"), 1)
+        self.assertIsNone(self.select().skill)
+        self.now += 0.5
+        self.assertEqual(self.select().skill.name, "mine_diamond")
+        self.assertEqual(self.select().skill.name, "mine_diamond")
+
+    def test_walking_out_of_pickup_neighborhood_ends_the_wait(self):
+        self.lease()
+        self.assertIsNone(self.select().skill)
+        self.world.st["pos"] = [9.5, 64.0, 0.5]
+        self.state.set_status(self.world.status())
+        self.assertEqual(self.select().skill.name, "mine_diamond")
+
+    def test_local_craft_and_sudden_hazard_take_priority_over_wait(self):
+        self.lease()
+        self.assertIsNone(self.select().skill)
+        self.world.items.update(iron_pickaxe=1, iron_ingot=3, stick=2, crafting_table=1)
+        self.state.set_inventory(self.world.inventory())
+        craft = self.select().skill
+        self.assertEqual((craft.name, craft.args["item"]), ("craft_gear", "iron_pickaxe"))
+
+        self.world.st["in_lava"] = True
+        self.state.set_status(self.world.status())
+        escape = self.select()
+        self.assertTrue(escape.safety_escape)
+        self.assertEqual(escape.skill.name, "emergency_escape")
+
+
 class HybridFurnaceTests(unittest.TestCase):
     def setUp(self):
         self.enterContext(patch("mcagent.skills.iron.POLL_SECONDS", 0.01))

@@ -33,7 +33,7 @@ from ..skills.declutter import PRESSURE_SLOTS
 from ..skills.expedition import VILLAGE_HANDOFF, OverworldExpedition, village_lead
 from ..skills.field import SOLID_SURFACE_STANCE
 from ..skills.furnace_lease import best_fuel_for
-from ..skills.iron import SmeltIron, has_active_iron_lease, has_ready_iron_lease
+from ..skills.iron import SmeltIron, has_active_iron_lease, has_departure_iron_lease, has_ready_iron_lease
 from ..skills.iron_gear import IRON_ARMOR
 from ..skills.items import AIR, PICKAXE_ORDER, PLACEABLE_BLOCKS, bare, best_axe, best_pickaxe
 from ..skills.landmark_nav import landmark_travel_ready
@@ -132,6 +132,7 @@ _SURVIVAL_SWORDS: tuple[str, ...] = ("stone_sword", "iron_sword", "diamond_sword
 _PRE_MINE_WOOD_SKILLS = frozenset({"mine_stone", "smelt_iron", "mine_diamond"})
 _PRE_MINE_WOOD_MAX_BACKOFF_S = 30.0
 _LOW_HP_SHIELD_THRESHOLD = 12.0
+_NIGHT_DIAMOND_IRON_WAIT_S = 12.0
 _IRON_RESERVE_COSTS = {
     item: dict(RECIPES[item].ingredients)["iron_ingot"] for item in (*IRON_ARMOR, "shield")
 }
@@ -1065,6 +1066,7 @@ class RulePlanner:
         self._last_observed_pos: tuple[str, float, float] = ("overworld", 0.0, 0.0)
         self._fallback_explore_turn: int = 0
         self._night_wood_attempted = False
+        self._night_diamond_wait_until: float | None = None
         self._wood_stock_pending: Optional[tuple[Skill, State]] = None
         self._wood_stock_failures: Optional[_WoodStockFailures] = None
         self.recon_interval_s: float = max(0.0, float(recon_interval_s))
@@ -2635,10 +2637,13 @@ class RulePlanner:
             return craft
 
         # 8.2 无床夜间：先补开局工具，已有石镐再走地下采矿线。
+        mine_window = is_night_pickaxe_window(st)
+        if not mine_window:
+            self._night_diamond_wait_until = None
         if best_pickaxe(state) not in STONE_OR_BETTER_PICKS:
             if night_safe and (starter := self._choose_night_starter(state, allow_wood=near_surface_for_camp)) is not None:
                 return starter
-        elif (is_night_pickaxe_window(st) and (night_safe or safe_for_night_work(state, st, clear_dist=12.0))
+        elif (mine_window and (night_safe or safe_for_night_work(state, st, clear_dist=12.0))
               and (mining := self._choose_night_mining_skill(state)) is not None):
             return mining
 
@@ -3108,6 +3113,10 @@ class RulePlanner:
         for sname, sargs, reason in candidates:
             sk = self._try_make(sname, sargs, state)
             if sk is not None:
+                if sname == "mine_diamond" and self._hold_night_diamond_for_iron(state):
+                    return PlanDecision(
+                        None, "idle", f"近炉铁锭即将出炉，深钻出发前最多等 {_NIGHT_DIAMOND_IRON_WAIT_S:g} 秒",
+                    )
                 return PlanDecision(sk, "rule", reason)
         remaining = NIGHT_FALLBACK_COBBLE_CAP - total_cobble(state)
         if remaining <= 0:
@@ -3141,6 +3150,22 @@ class RulePlanner:
                     card_hit("C-125", "夜间采石因树冠挂起，派发一次短程陆地探图")
                     return PlanDecision(scout, "rule", reason, environment_recovery=True)
         return None
+
+    def _hold_night_diamond_for_iron(self, state: State) -> bool:
+        smelt = self.registry.get("smelt_iron")
+        if (smelt is None or not skill_choice.meets_verification(smelt, self.min_verified)
+                or self.environment_block(SmeltIron.furnace_scope)
+                or time.time() < skill_base._COOLDOWN.get(SmeltIron.furnace_scope, 0.0)
+                or not has_departure_iron_lease(state, max_eta_s=_NIGHT_DIAMOND_IRON_WAIT_S)):
+            self._night_diamond_wait_until = None
+            return False
+        now = self._clock()
+        if self._night_diamond_wait_until is None:
+            self._night_diamond_wait_until = now + _NIGHT_DIAMOND_IRON_WAIT_S
+        if now >= self._night_diamond_wait_until:
+            return False
+        card_hit("C-210", "夜间深钻让位给即将出炉的近场铁锭，规则层等待上限 12 秒")
+        return True
 
     def _choose_explore_fallback(
         self,

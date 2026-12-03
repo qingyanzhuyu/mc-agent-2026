@@ -195,29 +195,52 @@ def _candidate_iron_window_stance(st: dict, pos: Sequence[float]) -> bool:
             and eye_to_block_dist(st, pos) <= STATION_EYE_REACH)
 
 
-def _nearby_iron_lease(state: "State", *, due_only: bool) -> FurnaceLease | None:
+def _nearby_iron_lease(
+    state: "State", *, lead_s: float | None = None, near_departure: bool = False,
+) -> FurnaceLease | None:
     st = state.snapshot()
     pos = st.get("pos")
     if not isinstance(pos, (list, tuple)) or len(pos) != 3:
         return None
+    if near_departure:
+        if not _dry_furnace_stance(st):
+            return None
+        try:
+            origin = block_cell(pos)
+        except Replan:
+            return None
     dim = str(st.get("dimension") or "overworld")
     book = lease_book_for(state)
-    leases = (book.ready_leases(dimension=dim, lead_s=IRON_LEASE_PICKUP_LEAD_S)
-              if due_only else book.active_leases(dimension=dim))
+    leases = (book.active_leases(dimension=dim) if lead_s is None
+              else book.ready_leases(dimension=dim, lead_s=lead_s))
     for lease in leases:
-        if lease.expected_output == "iron_ingot" and math.dist(pos, lease.pos) <= IRON_LEASE_RADIUS:
+        if lease.expected_output != "iron_ingot":
+            continue
+        if not near_departure:
+            if math.dist(pos, lease.pos) <= IRON_LEASE_RADIUS:
+                return lease
+            continue
+        # Field furnaces may be at foot or head height, but not on another mining level.
+        if (lease.count > 0 and not lease.pickup_failures and abs(origin[1] - lease.pos[1]) <= 1
+                and math.dist(pos, block_center(lease.pos)) <= 6.0
+                and not book.iron_approach_deferred(lease.pos, dimension=lease.dimension, origin=origin)):
             return lease
     return None
 
 
 def has_ready_iron_lease(state: "State") -> bool:
     """Whether a nearby iron lease is dispatchable, respecting pickup and open backoffs."""
-    return _nearby_iron_lease(state, due_only=True) is not None
+    return _nearby_iron_lease(state, lead_s=IRON_LEASE_PICKUP_LEAD_S) is not None
 
 
 def has_active_iron_lease(state: "State") -> bool:
     """Whether a nearby iron lease is active, regardless of pickup readiness."""
-    return _nearby_iron_lease(state, due_only=False) is not None
+    return _nearby_iron_lease(state) is not None
+
+
+def has_departure_iron_lease(state: "State", *, max_eta_s: float) -> bool:
+    """Whether delaying departure could pay off locally, without probing a route."""
+    return _nearby_iron_lease(state, lead_s=max_eta_s, near_departure=True) is not None
 
 
 def _flooded_chunks_for(client: object, dim: str) -> set[tuple[int, int]]:
@@ -3802,7 +3825,7 @@ class SmeltIron(Skill):
         state.refresh_inventory(ex.client)
         self._furnace_phase = self.has_furnace_work(state)
         start_ingots = state.count("iron_ingot")
-        if (ready := _nearby_iron_lease(state, due_only=True)) is not None:
+        if (ready := _nearby_iron_lease(state, lead_s=IRON_LEASE_PICKUP_LEAD_S)) is not None:
             self._furnace_phase = True
             if self.prospecting_cooling():
                 card_hit("C-148", "探矿冷却中，领取到期铁锭租约")
