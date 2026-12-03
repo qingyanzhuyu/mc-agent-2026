@@ -227,6 +227,42 @@ class TestControlHunting(unittest.TestCase):
                 self.assertNotIn("attack", ex.acts)
 
 
+class TestDenseForage(unittest.TestCase):
+    def test_eight_hay_blocks_are_collected_before_processing_bread(self):
+        pile = {(2, y, z): "hay_block" for y in (64, 65) for z in range(-1, 3)}
+        world = FoodWorld(blocks={**pile, (-2, 64, 0): "crafting_table"})
+        ex, state = world.session()
+
+        drive(make("gather_food", {"cook": False}), ex, state)
+
+        self.assertEqual({tuple(req["pos"]) for op, req in world.calls if op == "dig"}, pile.keys())
+        self.assertGreaterEqual(state.count("bread") * 5, 32)
+        self.assertEqual(state.count("hay_block") * 9 + state.count("wheat") + state.count("bread") * 3, 72)
+
+    def test_near_herd_is_not_cut_short_at_the_normal_food_target(self):
+        world = FoodWorld(items={"stone_sword": 1}, entities=[
+            _animal("cow", i, (x, 64, 0.5))
+            for i, x in enumerate((1.5, 2.5, 3.5, 4.5, 5.5, 14.5), 1)
+        ])
+        ex, state = world.session()
+
+        drive(make("gather_food", {"cook": False}), ex, state)
+
+        self.assertEqual([req["entity_id"] for op, req in world.calls if op == "attack"], [1, 2, 3, 4, 5])
+        self.assertEqual(state.count("beef"), 10)
+
+    def test_mature_berries_keep_going_past_32_but_stop_at_96(self):
+        bushes = {(x, 64, 0) for x in (1, 2, 3)}
+        world = FoodWorld(items={"sweet_berries": 45}, blocks=dict.fromkeys(bushes, "sweet_berry_bush"),
+                          block_props=dict.fromkeys(bushes, {"age": 3}))
+        ex, state = world.session()
+
+        drive(make("gather_food", {"target_restore": 192, "cook": False}), ex, state)
+
+        self.assertEqual(state.count("sweet_berries"), 48)
+        self.assertEqual(len([req for op, req in world.calls if op == "interact"]), 1)
+
+
 class TestHuntSafety(unittest.TestCase):
     def test_nearby_hostile_blocks_hunt_on_dry_ground(self):
         world = FoodWorld(items={"stone_sword": 1}, on_ground=True,

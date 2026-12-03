@@ -93,6 +93,7 @@ from ..skills.survival_food import (
     cooked_food_restore,
     effective_food_restore,
     food_hunt_stance_ready,
+    food_reserve_label,
     has_ready_food_lease,
     inventory_food_restore,
     raw_meat_count,
@@ -1037,12 +1038,12 @@ def build_state_summary(state: State, *, goal_hint: str = "") -> str:
     st = state.snapshot()
     pick = best_pickaxe(state) or "无"
     eff_food = effective_food_restore(state)
-    food_tag = "够2天-勿补粮" if eff_food >= TWO_DAY_FOOD_RESTORE else f"约{eff_food / (TWO_DAY_FOOD_RESTORE / 2.0):.1f}天"
+    food_tag = food_reserve_label(eff_food)
     lines = [
         f"位置={st.get('pos')} 维度={st.get('dimension', 'overworld')} 昼夜={'白天' if st.get('is_day', True) else '夜晚'}({st.get('time_of_day')})",
         f"血量={st.get('health', 20)} 饱食={st.get('food', 20)} 氧气={st.get('oxygen', OXYGEN_FULL)} 安全模式={state.in_safe_mode}",
         f"最近敌对={ (st.get('nearest_hostile') or {}).get('name', '无') } 距离={ (st.get('nearest_hostile') or {}).get('dist', '-') }",
-        f"物资：最优镐={pick} 食物有效={eff_food}/{TWO_DAY_FOOD_RESTORE}({food_tag}) 原木={total_logs(state)} 木板={total_planks(state)} 木棍={state.count('stick')} "
+        f"物资：最优镐={pick} 食物有效={eff_food}({food_tag}) 原木={total_logs(state)} 木板={total_planks(state)} 木棍={state.count('stick')} "
         f"工作台={state.count('crafting_table')} 圆石={total_cobble(state)} 熔炉={state.count('furnace')} 石剑={state.count('stone_sword')}",
     ]
     if PROTECTED_ZONES:
@@ -2933,6 +2934,9 @@ class RulePlanner:
         if dim == "overworld" and in_dusk_food_window(st):
             if (prep := choose_food_prep(self, state, st, dusk=True)) is not None:
                 return prep
+        if dim == "overworld" and day is True and not night and safe_12 and not is_underground(state):
+            if (hay := self._try_make("gather_food", {"hay_only": True, "hunt": False, "cook": False}, state)) is not None:
+                return PlanDecision(hay, "rule", "白天顺手收已观测的近场干草，不外出寻粮")
         trade_goal = self.ledger_map.get("trade")
         if (
             diamond is None and day is True and not night and safe_for_night_work(state, st, clear_dist=12)
@@ -2963,7 +2967,7 @@ class RulePlanner:
             else:
                 gf = self._try_make("gather_food", {"target_restore": TWO_DAY_FOOD_RESTORE, "cook": True, "hunt": True}, state)
                 if gf is not None:
-                    return PlanDecision(gf, "rule", f"食物底仓不足(有效={eff_restore}<{FOOD_RESERVE_LOW_WATER})，白天补粮至两天量({TWO_DAY_FOOD_RESTORE})")
+                    return PlanDecision(gf, "rule", f"食物底仓不足(有效={eff_restore}<{FOOD_RESERVE_LOW_WATER})，白天补粮")
         if (
             (raw_meat_count(state) > 0 or state.count("kelp") > 0)
             and cooked_food_restore(state) < TWO_DAY_FOOD_RESTORE

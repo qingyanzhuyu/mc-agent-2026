@@ -116,6 +116,29 @@ class IronWorld(GridWorld):
         return {}
 
 
+class VeinWorld(IronWorld):
+    def __init__(self, blocks, *, uses=40, slots=2, items=None):
+        super().__init__(blocks=blocks, items=items)
+        self.slots = slots
+        self.st["held"] = {"name": "stone_pickaxe", "durability": [uses, 131]}
+
+    def inventory(self, timeout=10):
+        inv = super().inventory(timeout)
+        held = copy.deepcopy(self.st["held"])
+        inv["held"] = held
+        for item in inv["items"]:
+            if item["name"] == held["name"]:
+                item["durability"] = held["durability"]
+        if self.slots is not None:
+            inv["empty_slots"] = self.slots
+        return inv
+
+    def dig(self, pos, collect=True, *, stop_on=None):
+        result = super().dig(pos, collect=collect, stop_on=stop_on)
+        self.st["held"]["durability"][0] -= 1
+        return result
+
+
 class ProspectingWorld(IronWorld):
     """显式安排揭开表层后的暴露矿；不模拟矿物生成、重力或寻路。"""
 
@@ -619,6 +642,106 @@ class SmeltIronTests(unittest.TestCase):
         summary = next(s for s in steps if s["op"] == "ore_batch_summary")
         self.assertEqual((summary["vein_size"], summary["pickup_calls"], summary["raw_iron_gained"]), (3, 1, 2))
 
+    def test_mine_finishes_visible_connected_iron_past_demand(self):
+        vein = [(2, 65, z) for z in (0, 1, -1, 2)]
+        separate, hidden = (-2, 65, 0), (3, 65, 0)
+        world = VeinWorld(dict.fromkeys((*vein, separate, hidden), "iron_ore"))
+        ex, state = world.session()
+        with patch("mcagent.skills.iron.card_hit") as hit:
+            steps = drive(SmeltIron(count=2)._mine(
+                ex, state, list(vein[0]), ("iron_ore",), "raw_iron",
+                candidates=[list(p) for p in (*vein, separate, hidden)], max_blocks=2,
+            ), ex)
+        cuts = [step for step in steps if step["op"] == "dig"]
+        self.assertEqual([tuple(s["pos"]) for s in cuts], vein)
+        self.assertEqual([s["collect"] for s in cuts], [False, False, False, True])
+        self.assertEqual(ex.acts, ["dig"] * 4)
+        self.assertEqual(state.count("raw_iron"), 4)
+        self.assertEqual([c.args[0] for c in hit.call_args_list].count("C-509"), 1)
+
+    def test_smelt_iron_keeps_surplus_from_its_first_reachable_batch(self):
+        vein = [(2, 65, z) for z in (0, 1, -1, 2)]
+        furnace = (0, 64, -2)
+        world = VeinWorld(dict.fromkeys(vein, "iron_ore") | {furnace: "furnace"})
+        world.views = [view(), view(output=2), view()]
+        with patch("mcagent.skills.iron.card_hit") as hit:
+            steps, ex, state = self.run_skill(world, count=2)
+        self.assertEqual([s["vein_size"] for s in steps if s["op"] == "ore_batch_summary"], [4])
+        self.assertNotIn("move_to", ex.acts)
+        self.assertEqual((state.count("iron_ingot"), state.count("raw_iron")), (2, 2))
+        self.assertEqual([c.args[0] for c in hit.call_args_list].count("C-509"), 1)
+
+    def test_mine_keeps_requested_cuts_when_surplus_is_unsafe(self):
+        vein = [(2, 65, z) for z in (0, 1, 2, 3)]
+        for fault in ("water", "lava", "durability", "full", "unknown_slots"):
+            with self.subTest(fault=fault):
+                blocks = dict.fromkeys(vein, "iron_ore")
+                if fault in ("water", "lava"):
+                    blocks[(3, 65, 2)] = fault  # Unsafe third cut cannot connect the fourth.
+                world = VeinWorld(blocks, uses=19 if fault == "durability" else 40,
+                                  slots={"full": 0, "unknown_slots": None}.get(fault, 2))
+                ex, state = world.session()
+                with patch("mcagent.skills.iron.card_hit") as hit:
+                    steps = drive(SmeltIron(count=2)._mine(
+                        ex, state, list(vein[0]), ("iron_ore",), "raw_iron",
+                        candidates=list(map(list, vein)), max_blocks=2,
+                    ), ex)
+                cuts = [s for s in steps if s["op"] == "dig"]
+                self.assertEqual([tuple(s["pos"]) for s in cuts], vein[:2])
+                self.assertEqual([s["collect"] for s in cuts], [False, True])
+                self.assertEqual(ex.acts, ["dig", "dig"])
+                self.assertEqual(state.count("raw_iron"), 2)
+                self.assertNotIn("C-509", [c.args[0] for c in hit.call_args_list])
+
+    def test_mine_caps_one_connected_batch_at_twelve(self):
+        wall = [(2, y, z) for y in (65, 64, 66) for z in (0, 1, -1, 2, -2)]
+        world = VeinWorld(dict.fromkeys(wall, "deepslate_iron_ore"))
+        ex, state = world.session()
+        steps = drive(SmeltIron(count=2)._mine(
+            ex, state, list(wall[0]), ("deepslate_iron_ore",), "raw_iron",
+            candidates=list(map(list, wall)), max_blocks=2,
+        ), ex)
+        self.assertEqual([s["collect"] for s in steps if s["op"] == "dig"], [False] * 11 + [True])
+        self.assertEqual(ex.acts, ["dig"] * 12)
+        self.assertEqual(state.count("raw_iron"), 12)
+        self.assertEqual(sum(cell in world.blocks for cell in wall), 3)
+
+    def test_mine_rechecks_new_fluid_before_first_surplus_cut(self):
+        vein = [(2, 65, z) for z in (0, 1, 2)]
+        world = VeinWorld(dict.fromkeys(vein, "iron_ore"))
+        ex, state = world.session()
+
+        def flow():
+            for step in SmeltIron(count=2)._mine(
+                ex, state, list(vein[0]), ("iron_ore",), "raw_iron",
+                candidates=list(map(list, vein)), max_blocks=2,
+            ):
+                yield step
+                if step["op"] == "dig" and tuple(step["pos"]) == vein[1]:
+                    world.blocks[(3, 65, 2)] = "lava"
+                    world.invalidate_block_cache()
+
+        with patch("mcagent.skills.iron.card_hit") as hit:
+            drive(flow(), ex)
+        self.assertEqual(ex.acts, ["dig", "dig"])
+        self.assertEqual(world.blocks[vein[-1]], "iron_ore")
+        self.assertEqual(state.count("raw_iron"), 2)
+        self.assertNotIn("C-509", [c.args[0] for c in hit.call_args_list])
+
+    def test_local_fuel_takes_surplus_only_from_reachable_coal_cluster(self):
+        for ore in ("coal_ore", "deepslate_coal_ore"):
+            with self.subTest(ore=ore):
+                vein = [(2, 65, z) for z in (0, 1, -1)]
+                separate = (-3, 65, 0)
+                world = VeinWorld(dict.fromkeys((*vein, separate), ore), items={"stone_pickaxe": 1})
+                ex, state = world.session()
+                with patch("mcagent.skills.iron.card_hit") as hit:
+                    drive(SmeltIron(count=9)._mine_local_fuel_coal(ex, state, 9), ex)
+                self.assertEqual({tuple(a["pos"]) for op, a in world.calls if op == "dig"}, set(vein))
+                self.assertEqual(ex.acts, ["dig"] * 3)
+                self.assertEqual(state.count("coal"), 3)
+                self.assertEqual([c.args[0] for c in hit.call_args_list].count("C-509"), 1)
+
     def test_vein_stops_after_first_dig_on_unsafe_change(self):
         for change in ("stance", "preemption", "dimension", "death", "broken_pick", "warning", "blocked_los"):
             with self.subTest(change=change):
@@ -1068,6 +1191,10 @@ class SmeltIronTests(unittest.TestCase):
         self.assertEqual(memo_for(state).get_mine_shaft()["lowest_y"], 100)
 
     def test_high_first_iron_batch_smelts_three_from_near_or_freshly_exposed_vein(self):
+        class RoomyWorld(ProspectingWorld):
+            def inventory(self, timeout=10):
+                return {**super().inventory(timeout), "empty_slots": 2}
+
         for descend in (False, True):
             with self.subTest(descend=descend):
                 y = 108 if descend else 109
@@ -1078,9 +1205,9 @@ class SmeltIronTests(unittest.TestCase):
                 if descend:
                     ground |= self.high_stair_blocks(1, 2) | {(2, 107, z): "stone" for _, _, z in vein}
                     cover = (1, 109, 0)
-                world = ProspectingWorld(blocks=ground | vein | {remote: "iron_ore"},
-                                         views=[view(), view(output=3), view()],
-                                         exposed_after=dict.fromkeys(vein, cover))
+                world = RoomyWorld(blocks=ground | vein | {remote: "iron_ore"},
+                                   views=[view(), view(output=3), view()],
+                                   exposed_after=dict.fromkeys(vein, cover))
                 world.st["pos"][1] = 109.0
 
                 _, _, state = self.run_skill(world, count=10)

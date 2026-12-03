@@ -9,9 +9,10 @@ import math
 from time import monotonic
 
 from ..cardhit import card_hit
+from ..client import ApiError
 from ..runtime import EnvBlocked, Replan, has_equipped_armor
 from .base import Param, Skill, failure, rec
-from .camp_plan import armor_equip_slot_for
+from .camp_plan import _PLAIN_STACK_FIELDS, armor_equip_slot_for, empty_slot_count
 from .diamond_site import (
     CARDINALS, CONTAINERS, DIAMOND_ORES, Cell, _above, _approach, _cell, _center,
     _dry_name, _in_reach, _nearby, _observe_excavation, _safe_excavation, _safe_status, _stance_hazard,
@@ -32,7 +33,7 @@ from .mine_shaft import (
     safe_horizontal_cell, saved_shaft_route, shaft_entry_cooling, shaft_entry_recently_blocked, shaft_waypoints,
 )
 from .mining import SOLID_SUPPORT, MineStepUnsafe, MiningToolUnavailable, mine_step, try_craft_spare_iron_pick
-from .mining_terrain import mining_block, section_mining_blocks
+from .mining_terrain import mining_block, mining_blocks, section_mining_blocks
 from .nav import NavRouteBlocked
 from .night_shelter import is_night_shelter_window, safe_for_night_work, shelter_at_stance
 from .observations import observe_block, refresh_inventory as _fresh_inventory
@@ -61,6 +62,9 @@ _CLEAR_FAIL_CODES = frozenset({
     "timeout", "replan",
 })
 _MAX_ORES = 24
+_MAX_EXTRA_DIAMOND_ORES = 8
+_DIAMOND_DIG_SKIPS = frozenset(("dig_unconfirmed", "out_of_reach", "protected_region"))
+_EXTRA_DIG_SKIPS = _DIAMOND_DIG_SKIPS | {"nothing_to_dig", "undiggable", "inventory_full", "not_loaded"}
 _MIN_Y = DIAMOND_LAYER_Y
 _DEEP_BRANCH_Y = -48
 _MAX_HOLLOW_DETOURS = 4
@@ -199,6 +203,29 @@ def _pick(inventory, names, minimum: int) -> str | None:
     return next((name for name in names if any(
         bare(entry.get("name")) == name and _durable(entry, minimum) for entry in entries
     )), None)
+
+
+def _ore_faces(cell):
+    x, y, z = cell
+    return ((x + dx, y + dy, z + dz) for dx, dy, dz in _FACES)
+
+
+def _can_spare_diamond_dig(state, inventory) -> bool:
+    held = inventory.get("held") or {}
+    if bare(held.get("name")) not in _IRON_PICKS or not _durable(held, 2) or _has_silk(held):
+        return False
+    # §4.2: Executor's default auto tool can choose a faster harvestable pick.
+    items = inventory.get("items") or ()
+    if any(bare(entry.get("name")) in _IRON_PICKS
+           and (not _durable(entry, 2) or _has_silk(entry)) for entry in items):
+        return False
+    if (empty_slot_count(state) or 0) > 0:
+        return True
+    # Unknown empty slots are not evidence of room, but a plain diamond stack is.
+    room = sum(64 - entry["count"] for entry in items
+               if bare(entry.get("name")) == "diamond" and entry.keys() <= _PLAIN_STACK_FIELDS
+               and type(entry.get("count")) is int and 0 < entry["count"] < 64)
+    return room >= 4  # One Fortune III break can drop up to four diamonds.
 
 
 def has_sufficient_iron_pick_wear(state) -> bool:
@@ -824,6 +851,7 @@ class MineDiamond(Skill):
         waypoints = [start["pos"]]
         surface_checked = surface_entry = track_primary = False
         tried_ores = set()
+        mined_ores = set()
         skipped_high_scan = False
         surveyed_bonus = False
         mined_lapis = False
@@ -1066,6 +1094,147 @@ class MineDiamond(Skill):
                     ))
                     or not _safe_excavation(ex, current, (ore,), path))
 
+        def mark_diamond_depleted(ore):
+            if vc is not None:
+                vc.invalidate(ore, dimension="overworld")
+            if memo is not None:
+                memo.mark_depleted(ore, dimension="overworld", category=ore_category("diamond_ore") or "diamond_ore")
+
+        def note_failed_diamond_dig(ore, origin, code):
+            if vc is not None:
+                vc.mark_unreachable("mine_diamond", ore, dimension="overworld", stance_cell=origin)
+            if memo is not None:
+                if code == "protected_region":
+                    memo.mark_protected(ore, dimension="overworld", category="diamond_ore")
+                else:
+                    memo.mark_unreachable(ore, dimension="overworld", category="diamond_ore", error_code=code)
+
+        def sweep_vein(seed, status):
+            """Dig exposed faces in place; return whether to continue legacy bonus work."""
+            stance = tuple(status["pos"])
+            origin = _cell(stance)
+            hp, last_hurt = state.hp, state.last_hurt_at
+
+            def guard_context():
+                if not same_prospect() or state.hp < hp or state.last_hurt_at > last_hurt:
+                    raise Replan("补采钻矿时角色状态变化、受击或安全抢占")
+
+            def same_stance(sample):
+                return (sample.get("on_ground") is True and not _stance_hazard(sample)
+                        and tuple(sample.get("pos") or ()) == stance)
+
+            def can_spare_dig(inventory):
+                return ((not exit_reserve or _terrain_pick_stock(state)[1] > exit_reserve)
+                        and _can_spare_diamond_dig(state, inventory))
+
+            guard_context()
+            if monotonic() >= deadline:
+                return False
+            connected, pending, frontier = {seed}, [seed], set()
+            while pending:
+                for neighbor in _ore_faces(pending.pop()):
+                    if neighbor in mined_ores:
+                        if neighbor not in connected:
+                            connected.add(neighbor)
+                            pending.append(neighbor)
+                    elif neighbor not in tried_ores:
+                        frontier.add(neighbor)
+
+            inventory = state.inventory
+            for _ in range(_MAX_EXTRA_DIAMOND_ORES):
+                guard_context()
+                if monotonic() >= deadline:
+                    return False
+                check_worksite(status)
+                if not frontier or not can_spare_dig(inventory):
+                    return True
+                # §3.3 is the exposure gate. Point/section reads only revalidate
+                # sight, safety and harvestability; they do not discover ore targets.
+                scan = scan_blocks(ex, state, DIAMOND_ORES, radius=7, limit=64,
+                                   skill_name=self.name, verify=False)
+                guard_context()
+                if (not scan["ready"] or bare(scan["dimension"]) != "overworld"
+                        or tuple(scan["origin"] or ()) != stance or not same_stance(state.st)):
+                    return False
+                status = state.st
+                check_worksite(status)
+                hits = [block for block in scan["blocks"] if tuple(block["pos"]) in frontier]
+                if memo is not None and hits:
+                    record_ore_observations(state, hits, dimension="overworld", origin=status)
+                hits.sort(key=lambda block: (eye_to_block_dist(status, block["pos"]), block["pos"]))
+                for hit in hits:
+                    if monotonic() >= deadline:
+                        return False
+                    ore = tuple(hit["pos"])
+                    if not _in_reach(ex, status, ore, reach=DIG_EYE_REACH) or ore_preserved(ore, origin):
+                        continue
+                    if not _safe_excavation(ex, origin, (ore,), path):
+                        continue
+                    faces = tuple(_ore_faces(ore))
+                    neighbors = mining_blocks(ex, faces, force=True)
+                    if not all(_dry_name(neighbors.get(cell) or {}) for cell in faces):
+                        continue
+                    block = observe_block(ex, ore, force=True)
+                    if (_dry_name(block) not in DIAMOND_ORES or block.get("diggable") is False
+                            or block.get("harvest_tool_ok") is False):
+                        continue
+                    break
+                else:
+                    return True
+
+                inventory = _fresh_inventory(ex, state)
+                guard_context()
+                if monotonic() >= deadline:
+                    return False
+                was_night_work = night_work
+                check_worksite(state.st)
+                if not same_stance(state.st) or (not was_night_work and night_work and ore_preserved(ore, origin)):
+                    return False
+                if not can_spare_dig(inventory):
+                    return True
+                before = state.count("diamond")
+                tried_ores.add(ore)
+                try:
+                    receipt = ex.dig(list(ore), collect=True, stop_on=("hurt", "death"), retries=0)
+                except Replan as exc:
+                    guard_context()
+                    code, detail = failure(exc)
+                    if code not in _EXTRA_DIG_SKIPS or detail.get("cause") in ("stop", "hurt", "death"):
+                        raise
+                    if code in _DIAMOND_DIG_SKIPS:
+                        note_failed_diamond_dig(ore, origin, code)
+                    yield rec("dig", pos=list(ore), error_code=code, error=detail)
+                    check_worksite(state.refresh_status(ex.client, max_age_s=0))
+                    guard_context()
+                    return False
+                if vc is not None:
+                    vc.invalidate(ore, dimension="overworld")
+                if bare(receipt.get("dug")) in DIAMOND_ORES and not receipt.get("interrupted_by"):
+                    card_hit("C-509", "原地补采达到目标后同脉的暴露钻矿")
+                yield rec("dig", receipt, pos=list(ore))
+                if cause := receipt.get("interrupted_by"):
+                    raise Replan(f"补采钻矿中断：{cause}") from ApiError("interrupted", extra=receipt)
+                try:
+                    status = _safe_status(ex, state, "overworld")
+                except Replan:
+                    guard_context()
+                    return False
+                guard_context()
+                check_worksite(status)
+                remaining = bare(observe_block(ex, ore, force=True).get("name"))
+                guard_context()
+                if not remaining or remaining in DIAMOND_ORES:
+                    return False
+                mark_diamond_depleted(ore)
+                inventory = _fresh_inventory(ex, state)
+                guard_context()
+                if (not same_stance(status) or receipt.get("warning")
+                        or state.count("diamond") <= before):
+                    return False
+                frontier.discard(ore)
+                frontier.update(cell for cell in faces if cell not in tried_ores)
+            return True
+
         try:
             while len(tried_ores) < _MAX_ORES:
                 check_budget()
@@ -1223,28 +1392,14 @@ class MineDiamond(Skill):
                                                     drop="diamond", count=1, max_blocks=1)
                     except Replan as exc:
                         code, _ = failure(exc)
-                        if code in {"dig_unconfirmed", "out_of_reach", "protected_region"}:
-                            if vc is not None:
-                                vc.mark_unreachable("mine_diamond", ore, dimension="overworld", stance_cell=origin)
-                            if memo is not None:
-                                if code == "protected_region":
-                                    memo.mark_protected(ore, dimension="overworld", category="diamond_ore")
-                                else:
-                                    memo.mark_unreachable(
-                                        ore, dimension="overworld", category="diamond_ore", error_code=code,
-                                    )
+                        if code in _DIAMOND_DIG_SKIPS:
+                            note_failed_diamond_dig(ore, origin, code)
                             _safe_status(ex, state, "overworld")
                             yield rec("ore_skip", pos=list(ore), error_code=code)
                             break
                         raise
-                    if vc is not None:
-                        vc.invalidate(ore, dimension="overworld")
-                    if memo is not None:
-                        memo.mark_depleted(
-                            ore,
-                            dimension="overworld",
-                            category=ore_category("diamond_ore") or "diamond_ore",
-                        )
+                    mark_diamond_depleted(ore)
+                    mined_ores.add(ore)
                     if local_only:
                         card_hit("C-661", "残镐确认采到近场暴露钻矿，不启动下探或支道")
                     after_mine = _safe_status(ex, state, "overworld")
@@ -1255,7 +1410,8 @@ class MineDiamond(Skill):
                         waypoints.append(after_mine["pos"])
                         visited_columns.add((landed[0], landed[2]))
                     if state.count("diamond") >= goal_qty:
-                        if not (night_work or local_only) and landed[1] <= 0 and monotonic() < deadline:
+                        stable = yield from sweep_vein(ore, after_mine)
+                        if not (night_work or local_only) and stable and landed[1] <= 0 and monotonic() < deadline:
                             yield from collect_bonus_ores(ex, state, protected=path, lapis_quota=not mined_lapis)
                         return
                     break

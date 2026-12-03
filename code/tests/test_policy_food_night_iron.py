@@ -14,6 +14,7 @@ from mcagent.skills.scripted_world import ScriptedWorld
 from mcagent.skills.survival_farm import PlantSeed
 from mcagent.skills.testing import GridWorld, drive
 from mcagent.skills.world_memo import memo_for
+from test_sprint1_survival_food import FoodWorld
 
 
 class FoodAndNightIronTests(unittest.TestCase):
@@ -105,6 +106,38 @@ class FoodAndNightIronTests(unittest.TestCase):
                     self.assertIsNone(decision)
                 else:
                     self.assert_dispatch(decision, name)
+
+    def test_at_low_water_reserve_does_not_leave_the_main_line_to_forage(self):
+        planner = RulePlanner(min_verified="offline")
+        world = FoodWorld(items={"bread": 2, "apple": 1, "stone_sword": 1}, food=13)
+        _, state = world.session()
+
+        decision = planner.choose_proactive_survival(state)
+        self.assertTrue(decision is None or decision.skill.name != "gather_food")
+
+        world.items["apple"] = 0
+        state.set_inventory(world.inventory())
+        self.assertEqual(planner.choose_proactive_survival(state).skill.name, "gather_food")
+
+    def test_known_hay_allows_harvest_without_an_active_food_trip(self):
+        class HayWorld(FoodWorld):
+            def inventory(self, timeout=10):
+                return {**super().inventory(timeout), "empty_slots": 32}
+
+        for threat in (None, {"name": "zombie", "dist": 10}):
+            with self.subTest(threat=threat):
+                world = HayWorld(items={"bread": 8}, blocks={(2, 64, 0): "hay_block"},
+                                 nearest_hostile=threat)
+                ex, state = world.session()
+                memo_for(state).ingest_find_blocks(world.find_blocks(types=["hay_block"]))
+                decision = RulePlanner(min_verified="offline").choose_proactive_survival(state)
+                if threat is not None:
+                    self.assertTrue(decision is None or decision.skill.name != "gather_food")
+                    continue
+                drive(decision.skill, ex, state)
+                self.assertEqual(state.count("hay_block"), 1)
+                self.assertNotIn("attack", ex.acts)
+                self.assertNotIn("move_to", ex.acts)
 
     def test_iron_chunk_block_gets_wide_scout_then_survey_with_same_chunk_backoff(self):
         world = self.ready_stone_world()

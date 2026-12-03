@@ -312,12 +312,14 @@ class Day1WoolBedTests(unittest.TestCase):
                 drive(make("gather_food", {"cook": False}), ex, state)
                 self.assertEqual(world.attacked, [1] if hp >= 8 else [])
 
-    def test_ordinary_hunt_continues_after_restore_target_at_most_three_kills(self):
-        world = WoolWorld(entities=[sheep(i, 2.5 + i) for i in range(1, 5)])
-        ex, state = world.session()
-        drive(make("gather_food", {"target_restore": 4, "cook": False}), ex, state)
-        self.assertEqual(world.attacked, [1, 2, 3])
-        self.assertEqual(state.count("white_wool"), 3)
+    def test_wool_topup_stops_at_three_but_a_nearby_herd_can_supply_more_food(self):
+        for fourth_x, expected in ((11.5, [1, 2, 3]), (6.5, [1, 2, 3, 4])):
+            with self.subTest(fourth_x=fourth_x):
+                world = WoolWorld(entities=[sheep(i, x) for i, x in enumerate((3.5, 4.5, 5.5, fourth_x), 1)])
+                ex, state = world.session()
+                drive(make("gather_food", {"target_restore": 4, "cook": False}), ex, state)
+                self.assertEqual(world.attacked, expected)
+                self.assertEqual(state.count("white_wool"), len(expected))
 
     def test_productive_timeout_rescans_moving_sheep_beyond_six_second_cap(self):
         world = TimeoutWorld(productive=True, items={"white_wool": 2}, entities=[sheep(1, 15.5)])

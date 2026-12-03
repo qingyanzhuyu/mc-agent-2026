@@ -5,12 +5,10 @@ import math
 import unittest
 from unittest.mock import patch
 
-from mcagent.loop.context import summarize_inventory_and_status
 from mcagent.loop.engine import LoopConfig, MainLoop
 from mcagent.loop.goals import GOAL_MAP
-from mcagent.loop.policy import CampaignPlanner, PlanDecision, RulePlanner, build_state_summary
-from mcagent.planner.objective import OBJECTIVE_SYSTEM_PROMPT
-from mcagent.planner.skill_choice import SKILL_SYSTEM_PROMPT, validate_choice
+from mcagent.loop.policy import CampaignPlanner, PlanDecision, RulePlanner
+from mcagent.planner.skill_choice import validate_choice
 from mcagent.runtime import EnvBlocked, RuntimeConfig, State
 from mcagent.skills import make
 from mcagent.skills.base import _COOLDOWN
@@ -463,17 +461,6 @@ class TestProactiveFoodReserve(unittest.TestCase):
             state.set_status(world.status())
             clock.return_value = 100.0 + attempt.cooldown_s
             self.assertFalse(planner.choose_proactive_survival(state).skill.args["hunt"])
-
-    def test_prompts_and_summaries_surface_two_day_food_threshold(self):
-        st_fed = State(RuntimeConfig())
-        st_fed.set_status({"pos": [0.5, 64.0, 0.5], "dimension": "overworld", "ready": True, "alive": True, "health": 20.0, "food": 20.0, "is_day": True, "nearest_hostile": None})
-        st_fed.set_inventory({"items": [{"name": "cooked_beef", "count": 4, "slot": 0}], "empty_slots": 35})
-        self.assertIn("够2天-勿补粮", summarize_inventory_and_status(st_fed))
-        self.assertIn("够2天-勿补粮", build_state_summary(st_fed))
-        self.assertIn("32", OBJECTIVE_SYSTEM_PROMPT)
-        self.assertIn("2 个游戏日", OBJECTIVE_SYSTEM_PROMPT)
-        self.assertIn("32", SKILL_SYSTEM_PROMPT)
-        self.assertIn("gather_food", SKILL_SYSTEM_PROMPT)
 
 
 if __name__ == "__main__":

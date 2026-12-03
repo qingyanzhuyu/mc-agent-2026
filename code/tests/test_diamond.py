@@ -394,6 +394,131 @@ class DiamondTests(unittest.TestCase):
         self.assertEqual(state.count("diamond"), 4)
         world.assert_exhausted()
 
+    def test_mine_sweeps_only_goal_vein_through_already_mined_diamond(self):
+        first, left, right, goal = (1, -52, 0), (1, -52, -1), (1, -52, 1), (2, -52, 0)
+        # One extra extends the goal block; the other joins the vein only at `left`.
+        beyond_goal, beyond_left, unrelated = (3, -52, 0), (1, -52, -2), (0, -52, 3)
+        blocks = dict.fromkeys((first, left, right, goal, beyond_goal, beyond_left, unrelated), "diamond_ore")
+        world = DiamondWorld(items={IRON: 1}, held=IRON, picks={IRON: 30}, blocks=blocks,
+                             exposed=(first, left, right, goal, beyond_left, unrelated))
+        world.queue("dig", _dig("diamond"), _dig("diamond"), _dig("diamond"),
+                    _dig("diamond", expose=beyond_goal), _dig("diamond"), _dig("diamond"))
+        ex, state = world.session()
+        memo = memo_for(state)
+        with patch("mcagent.skills.diamond.card_hit") as hit:
+            rows = drive(MineDiamond(count=4), ex, state)
+        self.assertEqual(ex.acts, ["dig"] * 6)
+        dug = [tuple(row["pos"]) for row in rows]
+        self.assertEqual(dug[:4], [first, left, right, goal])
+        self.assertCountEqual(dug[4:], [beyond_goal, beyond_left])
+        self.assertEqual(state.count("diamond"), 6)
+        self.assertEqual(sum(call.args[0] == "C-509" for call in hit.call_args_list), 2)
+        self.assertEqual({entry.pos for entry in memo.query("diamond_ore")}, {unrelated})
+        world.assert_exhausted()
+
+    def test_mine_sweeps_at_most_eight_extras(self):
+        vein = [(x, -52, z) for x in range(1, 4) for z in (-1, 0, 1)] + [(4, -52, 0)]
+        world = DiamondWorld(items={IRON: 1}, held=IRON, picks={IRON: 30},
+                             blocks=dict.fromkeys(vein, "diamond_ore"), exposed=vein)
+        world.queue("dig", *[_dig("diamond") for _ in range(9)])
+        ex, state = world.session()
+        drive(MineDiamond(count=1), ex, state)
+        self.assertEqual(ex.acts, ["dig"] * 9)
+        self.assertEqual(state.count("diamond"), 9)
+        self.assertEqual(sum(pos in world.blocks for pos in vein), 1)
+        world.assert_exhausted()
+
+    def test_mine_stops_at_goal_if_extra_faces_fluid_or_risks_last_pick_use(self):
+        extra = (-3, -52, 0)
+        for unsafe in ("water", "lava", "wear"):
+            with self.subTest(unsafe=unsafe):
+                world = DiamondWorld(items={"diamond": 3, IRON: 1}, held=IRON, picks={IRON: 20},
+                                     blocks={ORE: "diamond_ore", extra: "deepslate_diamond_ore"},
+                                     exposed=(ORE,))
+
+                def reach_goal(world, *, pos, **kwargs):
+                    if unsafe == "wear":
+                        world.picks[IRON] = 1
+                    else:
+                        world.blocks[(-3, -51, 0)] = unsafe
+                    return _dig("diamond", expose=extra)(world, pos=pos)
+
+                world.queue("dig", reach_goal)
+                ex, state = world.session()
+                with patch("mcagent.skills.diamond.card_hit") as hit:
+                    self.assertEqual([row["op"] for row in drive(MineDiamond(count=4), ex, state)], ["dig"])
+                self.assertEqual(ex.acts, ["dig"])
+                self.assertEqual(state.count("diamond"), 4)
+                self.assertIn(extra, world.blocks)
+                self.assertFalse(any(call.args[0] == "C-509" for call in hit.call_args_list))
+                world.assert_exhausted()
+
+    def test_mine_does_not_risk_extra_with_unknown_capacity_and_unmatched_diamond_stack(self):
+        extra = (-3, -52, 0)
+        world = DiamondWorld(items={"diamond": 3, IRON: 1}, held=IRON, picks={IRON: 20},
+                             blocks={ORE: "diamond_ore", extra: "diamond_ore"}, exposed=(ORE,))
+        base_inventory = world.inventory
+
+        def inventory(timeout=10):
+            result = base_inventory(timeout)
+            for item in result["items"]:
+                if item["name"] == "diamond":
+                    item["custom_name"] = "Keepsake"
+            return result
+
+        world.inventory = inventory
+        world.queue("dig", _dig("diamond", expose=extra))
+        ex, state = world.session()
+        drive(MineDiamond(count=4), ex, state)
+        self.assertEqual(ex.acts, ["dig"])
+        self.assertEqual(state.count("diamond"), 4)
+        world.assert_exhausted()
+
+    def test_mine_stops_extra_sweep_at_budget_without_losing_goal_success(self):
+        extra = (-3, -52, 0)
+        world = DiamondWorld(items={"diamond": 3, IRON: 1}, held=IRON, picks={IRON: 20},
+                             blocks={ORE: "diamond_ore", extra: "diamond_ore"}, exposed=(ORE,))
+        now = 0.0
+
+        def expire_after_goal(world, *, pos, **kwargs):
+            nonlocal now
+            now = 421.0
+            return _dig("diamond", expose=extra)(world, pos=pos)
+
+        world.queue("dig", expire_after_goal)
+        ex, state = world.session()
+        with patch("mcagent.skills.diamond.monotonic", side_effect=lambda: now):
+            drive(MineDiamond(count=4), ex, state)
+        self.assertEqual(ex.acts, ["dig"])
+        self.assertEqual(state.count("diamond"), 4)
+        world.assert_exhausted()
+
+    def test_mine_propagates_interruption_or_death_during_extra_dig(self):
+        extra = (-3, -52, 0)
+        for code in ("interrupted", "dead"):
+            with self.subTest(code=code):
+                world = DiamondWorld(items={"diamond": 3, IRON: 1}, held=IRON, picks={IRON: 20},
+                                     blocks={ORE: "diamond_ore", extra: "diamond_ore"}, exposed=(ORE,))
+                world.queue("dig", _dig("diamond", expose=extra), ApiError(code, code))
+                ex, state = world.session()
+                with self.assertRaisesRegex(Replan, code):
+                    drive(MineDiamond(count=4), ex, state)
+                self.assertEqual(ex.acts, ["dig", "dig"])
+                self.assertEqual(state.count("diamond"), 4)
+                world.assert_exhausted()
+
+    def test_mine_does_not_sweep_vein_when_loot_already_met_goal(self):
+        world = DiamondWorld(items={IRON: 1}, held=IRON, picks={IRON: 20},
+                             blocks={CHEST: "chest", ORE: "diamond_ore"}, exposed=(CHEST, ORE))
+        world.queue("window_view", _container("diamond", 1), _container("diamond", 0))
+        world.queue("window_act", _take)
+        ex, state = world.session()
+        drive(MineDiamond(count=1), ex, state)
+        self.assertNotIn("dig", ex.acts)
+        self.assertEqual(state.count("diamond"), 1)
+        self.assertIn(ORE, world.blocks)
+        world.assert_exhausted()
+
     def test_loot_diamond_before_tool_requirement_one_window_op(self):
         world = DiamondWorld(blocks={CHEST: "chest"}, exposed=(CHEST,))
         world.queue("window_view", _container("diamond", 1), _container("diamond", 0))
@@ -700,7 +825,7 @@ class DiamondTests(unittest.TestCase):
         self.assertEqual(
             {(args["y"], args["radius"]) for op, args in world.calls
              if op == "find_blocks" and DIAMOND_ORES.intersection(args["types"])},
-            {(y, radius) for y in range(18, 22) for radius in (5, 32)},
+            {(y, radius) for y in range(18, 22) for radius in (5, 32)} | {(18, 7)},  # Goal-vein sweep.
         )
         self.assertEqual([tuple(row["pos"]) for row in steps if row["op"] == "dig"], [*cuts[:10], ore])
         self.assertEqual(tuple(map(floor, state.pos)), landings[2])  # No move into the half-cut stair.
