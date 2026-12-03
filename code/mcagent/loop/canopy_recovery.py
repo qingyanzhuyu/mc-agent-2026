@@ -12,6 +12,7 @@ from ..skills.sightline import Cell, Point3, block_cell
 from .policy import CampaignPlanner, PlanDecision
 
 _STALLS = {"stalled", "stalled_early", "path_not_found"}
+_RETRY_RADIUS_SQ = 4 ** 2
 _Context = tuple[tuple[str, int, int], int | None]
 
 
@@ -71,6 +72,16 @@ class CanopyRecovery:
         else:
             self._streak = _Streak(context, start)
 
+    def _cooling_down(self, cell: Cell, now: float) -> bool:
+        if self._retry_after.get(cell, 0.0) > now:
+            return True
+        x, y, z = cell
+        for (sx, sy, sz), until in self._retry_after.items():
+            if until > now and sy == y and (sx - x) ** 2 + (sz - z) ** 2 <= _RETRY_RADIUS_SQ:
+                card_hit("C-762", "同层四格内已尝试树冠脱困，沿用冷却")
+                return True
+        return False
+
     def choose(self, loop, pos: Point3 | None) -> PlanDecision | None:
         arrival, self._arrival = self._arrival, None
         streak = self._streak
@@ -89,7 +100,7 @@ class CanopyRecovery:
                 return None
             if streak.count < 3:
                 return None
-        if self._retry_after.get(cell, 0.0) > loop._clock():
+        if self._cooling_down(cell, loop._clock()):
             return None
         try:
             st = state.refresh_status(ex.client, max_age_s=0)
@@ -117,7 +128,7 @@ class CanopyRecovery:
             return None
         self.reset()
         now, cell = loop._clock(), block_cell(pos)
-        if context != self.context(state, ex) or self._retry_after.get(cell, 0.0) > now:
+        if context != self.context(state, ex) or self._cooling_down(cell, now):
             return None
         self._retry_after = {site: until for site, until in self._retry_after.items() if until > now}
         self._retry_after[cell] = now + 45.0

@@ -11,6 +11,7 @@ from mcagent.runtime import EnvBlocked, Replan
 from mcagent.skills import Skill, make
 from mcagent.skills.base import _COOLDOWN
 from mcagent.skills.camp_access import withdraw_on_backoff
+from mcagent.skills.canopy_escape import canopy_candidate
 from mcagent.skills.camp_base import _reach_chest_for_withdraw
 from mcagent.skills.night_shelter import NightShelter
 from mcagent.skills.testing import GridWorld, drive
@@ -91,6 +92,36 @@ class CanopyEscapeTests(unittest.TestCase):
         self.assertTrue(world.st["on_ground"])
         self.assertFalse(world.st.get("in_water"))
 
+    def test_ground_with_leaves_in_only_one_direction_is_not_a_candidate(self):
+        world = GridWorld(blocks={
+            (0, 63, 0): "grass_block", (1, 64, 0): "oak_leaves", (1, 65, 0): "oak_leaves",
+        })
+        ex, state = world.session()
+        self.assertFalse(canopy_candidate(ex, state, world.status(), dispatch=True))
+
+    def test_two_canopy_walls_require_no_open_solid_neighbor(self):
+        for floor, expected in (("grass_block", False), ("water", True)):
+            with self.subTest(floor=floor):
+                world = GridWorld(blocks={
+                    (0, 63, 0): "grass_block", (1, 64, 0): "oak_leaves",
+                    (0, 65, 1): "vine", (-1, 63, 0): floor,
+                })
+                ex, state = world.session()
+                self.assertEqual(canopy_candidate(ex, state, world.status(), dispatch=True), expected)
+
+    def test_leaf_and_hanging_support_remain_dispatch_candidates(self):
+        for support in ("oak_leaves", "pale_hanging_moss"):
+            with self.subTest(support=support):
+                world = GridWorld(blocks={(0, 63, 0): support})
+                ex, state = world.session()
+                self.assertTrue(canopy_candidate(ex, state, world.status(), dispatch=True))
+
+    def test_airborne_pose_with_short_landing_remains_a_candidate(self):
+        world = GridWorld(blocks={(0, 61, 0): "grass_block"})
+        world.st["on_ground"] = False
+        ex, state = world.session()
+        self.assertTrue(canopy_candidate(ex, state, world.status(), dispatch=True))
+
     def test_first_dispatch_descends_before_night_shelter_or_other_work(self):
         for support in ("birch_leaves", "mangrove_roots"):
             with self.subTest(support=support):
@@ -145,6 +176,35 @@ class CanopyEscapeTests(unittest.TestCase):
         self.assertEqual((result.deaths_recovered, result.skills_completed), (0, 1))
         self.assertEqual([op for op, _ in world.calls], ["dig", "dig", "move_to"])
 
+    def test_completed_descent_cools_down_nearby_same_level_reconnects(self):
+        for dx, dy, dz, reconnect_at, expected_descents in (
+            (4, 0, 0, 54.9, 1),
+            (4, 0, 0, 55.0, 2),
+            (5, 0, 0, 54.9, 2),
+            (3, 0, 3, 54.9, 2),
+            (4, 1, 0, 54.9, 2),
+        ):
+            with self.subTest(offset=(dx, dy, dz), reconnect_at=reconnect_at):
+                world = birch_world()
+                relocated_crown = [0.5 + dx, 82.0 + dy, 0.5 + dz]
+                relocated_blocks = {(x + dx, y + dy, z + dz): name for (x, y, z), name in world.blocks.items()}
+                now = [10.0]
+
+                def choices():
+                    self.assert_dry_landing(world)
+                    now[0] = reconnect_at
+                    world.st["pos"] = relocated_crown.copy()
+                    world.blocks = relocated_blocks
+                    yield FailedSkill("work", "not_connected", "lost session")
+                    if expected_descents == 1:
+                        self.assertEqual(world.st["pos"], relocated_crown)
+                    else:
+                        self.assert_dry_landing(world)
+
+                result = self.run_loop(world, choices(), clock=lambda: now[0])
+                self.assertEqual(result.skills_completed, expected_descents)
+                self.assertEqual([op for op, _ in world.calls], ["dig", "dig", "move_to"] * expected_descents)
+
     def test_three_cross_skill_stalls_escape_birch_crown_before_next_selection(self):
         world = birch_world()
 
@@ -170,6 +230,7 @@ class CanopyEscapeTests(unittest.TestCase):
             blocks[x, 65, z] = "mangrove_leaves"
         world = CanopyWorld(blocks=blocks)
         ex, state = world.session()
+        self.assertTrue(canopy_candidate(ex, state, world.status(), dispatch=True))
         drive(make("descend_canopy", {}), ex, state)
         self.assertEqual(ex.acts[:3], ["dig", "dig", "move_to"])
         head, feet = [tuple(call["pos"]) for _, call in world.calls[:2]]

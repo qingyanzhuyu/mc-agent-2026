@@ -79,20 +79,42 @@ def canopy_candidate(ex, state, st: dict, *, dispatch: bool = False) -> bool:
         x, y, z = cell = block_cell(st.get("pos"))
     except Replan:
         return False
+    grounded = st.get("on_ground") is True
     falling = st.get("on_ground") is False
     column = _drop_column(cell, 10 if falling else 1)
-    nearby = [column[0], *((x + dx, y + dy, z + dz) for dx, dz in _DIRS for dy in (0, 1))]
-    blocks = section_blocks(ex.client, (*nearby, *column[1:]), dimension="overworld", force=True,
-                            needs_state=needs_dry_state if falling else None, reason="canopy_candidate")
+    sides = [(x + dx, z + dz) for dx, dz in _DIRS]
+    nearby = [column[0], *((sx, y + dy, sz) for sx, sz in sides for dy in (0, 1))]
+    blocks = section_blocks(
+        ex.client, (*nearby, *column[1:]), dimension="overworld", force=True,
+        needs_state=lambda name: (falling or (grounded and name in _OPEN)) and needs_dry_state(name),
+        reason="canopy_candidate",
+    )
     blocks.update(point_blocks(ex.client, [p for p in nearby if p not in blocks], force=True))
-    names = (bare(blocks[p].get("name")) for p in nearby)
-    if not any(_canopy(name) or (not dispatch and name in _HANGING) for name in names):
-        if not falling:
+    floor = bare(blocks[column[0]].get("name"))
+    if grounded and _solid(floor) and not _canopy(floor):
+        walls = 0
+        open_floors = []
+        for sx, sz in sides:
+            feet, head = blocks[sx, y, sz], blocks[sx, y + 1, sz]
+            if any(_canopy(name) or name in _HANGING for name in
+                   (bare(feet.get("name")), bare(head.get("name")))):
+                walls += 1  # One wall per direction, regardless of its height.
+            elif _name(feet) in _OPEN and _name(head) in _OPEN:
+                open_floors.append((sx, y - 1, sz))
+        if walls < 2 or any(_solid(_name(block)) for block in
+                            point_blocks(ex.client, open_floors, force=True).values()):
+            if walls:
+                card_hit("C-762", "实底站位未被树叶或根系困住，不派发树冠脱困")
             return False
-        blocks.update(point_blocks(ex.client, [p for p in column if p not in blocks], force=True))
-        depth, name = _first_obstruction(column, blocks)
-        if depth < 2 or not (_solid(name) or name == "water"):
-            return False
+    elif floor not in _HANGING:
+        names = (bare(blocks[p].get("name")) for p in nearby)
+        if not any(_canopy(name) or (not dispatch and name in _HANGING) for name in names):
+            if not falling:
+                return False
+            blocks.update(point_blocks(ex.client, [p for p in column if p not in blocks], force=True))
+            depth, name = _first_obstruction(column, blocks)
+            if depth < 2 or not (_solid(name) or name == "water"):
+                return False
     return not is_underground_in_mine(ex, state)
 
 
