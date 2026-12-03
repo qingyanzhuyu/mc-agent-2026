@@ -33,7 +33,7 @@ from ..skills.combat_scene import gate_reason as combat_gate_reason, has_new_gro
 from ..skills.copper_smelt import CopperLoadSiteBlocked, copper_work_candidates
 from ..skills.declutter import PRESSURE_SLOTS
 from ..skills.expedition import VILLAGE_HANDOFF, OverworldExpedition, village_lead
-from ..skills.escape import open_water_surface_cooling
+from ..skills.escape import CoveredWaterRetreat, covered_water_recovery_pending, open_water_surface_cooling
 from ..skills.field import SOLID_SURFACE_STANCE
 from ..skills.furnace_lease import FurnaceLease, best_fuel_for
 from ..skills.iron import SmeltIron, departure_iron_lease, has_active_iron_lease, has_ready_iron_lease
@@ -1943,6 +1943,7 @@ class RulePlanner:
         if close_only and fight is None and not physical_hazard and not stall_backoff:
             return None
         mine_wait = is_underground(state) or mine_exit_recovery_active(state)
+        covered_recovery = mine_wait and covered_water_recovery_pending(state)
         urgent = mine_wait and _is_urgent_escape_hazard(state, read_block=read_block, hostile_isolated=hostile_isolated)
         continue_ocean = not (
             physical_hazard or mine_wait or fight or relog_reason or state.in_safe_mode
@@ -1959,6 +1960,9 @@ class RulePlanner:
             extracted = "flee", relog_reason
         if extracted is None and fight is not None:
             extracted = "flee", "状态或受击确认近敌"
+        resume_covered = extracted is None and covered_recovery and not close_only
+        if resume_covered:
+            extracted = "surface", "有顶水路仍未脱水"
         if extracted is None:
             return _wait_for_physical_escape("等待复核水或岩浆险情") if physical_hazard else None
         intent, why = extracted
@@ -1971,7 +1975,9 @@ class RulePlanner:
             return PlanDecision(esc, "rule", f"方块窒息应急脱险 ({why})", safety_escape=True)
         # Preserve mine-exit handling for physical hazards, not unlimited retries against a close hostile.
         confirmed = relog_reason is not None or (urgent and (fight is None or intent != "flee"))
-        floating = intent == "surface" and (why == "in_water_night" or why.startswith("in_water_hostile("))
+        floating = intent == "surface" and not physical_hazard and (
+            covered_recovery or why == "in_water_night" or why.startswith("in_water_hostile(")
+        )
         after_drowning = (intent == "surface" and why == "in_water_recent_hurt"
                           and bare((state.get_recent_hurt(max_age_s=6.0) or {}).get("source")) == "drown")
         if (floating or after_drowning) and continue_ocean:
@@ -1984,14 +1990,24 @@ class RulePlanner:
         if (continue_ocean and (state.st.get("in_water") or state.st.get("submerged"))
                 and is_daytime(state) is False):
             state.note_night_water_escape()
-        defer_surface = floating and self._floating_surface.defers(self._clock())
+        defer_surface = floating and (
+            self._floating_surface.defers(self._clock(), max_delay_s=20.0) if covered_recovery
+            else self._floating_surface.defers(self._clock())
+        )
         if open_water_backoff and (floating or after_drowning):
             return PlanDecision(None, "idle", "开阔水域无可达干岸，浮面等待复查", safety_escape=True)
         stalled_flee = intent == "flee" and stall_backoff
         esc = None if defer_surface or stalled_flee else self._build_emergency_escape(intent, state, confirmed=confirmed)
+        if covered_recovery and intent == "surface" and fight is None and relog_reason is None and (
+            not physical_hazard or (esc is not None and esc.is_cooling(state))
+        ):
+            if (step := CoveredWaterRetreat.choose(state, read_block)) is not None:
+                return PlanDecision(step, "rule", "有顶水路冷却期间尝试已核验短步", safety_escape=True)
         if esc is not None:
             if floating:
                 self._floating_surface.dispatch(state)
+            if resume_covered:
+                card_hit("C-737", "井下仍涉水，恢复有界脱险复查而非无限驻留")
             if fight is not None:
                 fight.attempted_escape = True
             return PlanDecision(esc, "rule", f"安全意图应急脱险 ({intent}: {why})", safety_escape=True)
@@ -2663,7 +2679,8 @@ class RulePlanner:
         if shelter is not None:
             return self._choose_shelter_work(state, st, shelter)
         if underground:
-            if _extract_escape_intent(state, read_block=read_block, hostile_isolated=hostile_isolated) is not None or state.in_safe_mode:
+            if (covered_water_recovery_pending(state) or state.in_safe_mode
+                    or _extract_escape_intent(state, read_block=read_block, hostile_isolated=hostile_isolated) is not None):
                 return self._choose_safety_escape(
                     state, read_block=read_block, hostile_isolated=hostile_isolated,
                 ) or PlanDecision(

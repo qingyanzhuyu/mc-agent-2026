@@ -4,10 +4,12 @@ from unittest.mock import patch
 
 from mcagent.loop.policy import CampaignPlanner
 from mcagent.runtime import Replan
+from mcagent.skills import make
 from mcagent.skills.base import _COOLDOWN
+from mcagent.skills.surface_return import remember_underground
 from mcagent.skills.testing import drive
 
-from test_escape_water import EscapeWorld
+from test_escape_water import EscapeWorld, _basin_blocks, _swim_one_block
 
 
 class OpenOceanWorld(EscapeWorld):
@@ -128,3 +130,93 @@ class OpenWaterEmergencyEscapeTests(unittest.TestCase):
                     with self.assertRaisesRegex(Replan, "登岸未完成"):
                         drive(skill, ex, state)
                 self.assertEqual(ex.acts, ["use_item", "interact"])
+
+    def test_multilayer_cave_roof_is_cut_bottom_up_and_then_used_to_breathe(self):
+        for material, pick in (("andesite", "stone_pickaxe"), ("deepslate", "iron_pickaxe")):
+            with self.subTest(material=material):
+                blocks = _basin_blocks(fy=42, depth=2, radius=0)
+                blocks.update({(0, 44, 0): material, (0, 45, 0): "dirt", (0, 46, 0): "tuff"})
+                world = EscapeWorld(pos=(0.5, 42, 0.5), blocks=blocks, items={pick: 1},
+                                    in_water=True, submerged=True)
+                world.st["oxygen"] = 14
+
+                def lift(req):
+                    self.assertTrue(req["jump"])
+                    self.assertTrue(all((0, y, 0) not in world.blocks for y in (44, 45, 46)))
+                    world.st.update(pos=[0.5, 44, 0.5], submerged=False, oxygen=20)
+
+                world.on_control = lift
+                ex, state, planner = self.session(world)
+                steps = drive(self.surface(planner, state), ex, state)
+                self.assertEqual([(s["op"], s.get("pos")) for s in steps if s["op"] in ("dig", "control")],
+                                 [("dig", [0, 44, 0]), ("dig", [0, 45, 0]), ("dig", [0, 46, 0]), ("control", None)])
+                self.assertEqual(state.st["held"]["name"], pick)
+                self.assertFalse(state.st["submerged"])
+
+    def test_underground_surface_cooldown_yields_to_observed_dry_exit(self):
+        blocks = _basin_blocks(fy=42, depth=2, radius=0)
+        blocks[(0, 44, 0)] = "stone_bricks"
+        world = EscapeWorld(pos=(0.5, 42, 0.5), blocks=blocks, in_water=True, submerged=True)
+        world.st.update(time_of_day=6000, oxygen=17)
+        ex, state, planner = self.session(world)
+        remember_underground(state)
+        for i in range(3):
+            skill = self.surface(planner, state)
+            with self.assertRaisesRegex(Replan, "实心顶板下无已验证脱险路径"):
+                drive(skill, ex, state)
+            skill.mark_failed(cooldown_s=12 if i == 2 else 1)
+            self.now += 1
+
+        def land(req):
+            self.assertTrue(req["forward"])
+            _swim_one_block(world, req)
+            world.st.update(in_water=False, on_ground=True)
+
+        # The current cell becomes breathable; nearby air alone is not enough
+        # without a floor and safe runout.
+        world.st.update(submerged=False, oxygen=20)
+        world.blocks[(0, 43, 0)] = "air"
+        state.set_status(world.status())
+        self.assertIsNone(planner.select(state, []).skill)
+        world.blocks.update({(1, 42, 0): "air", (1, 43, 0): "air", (1, 41, 0): "stone",
+                             (2, 42, 0): "stone", (2, 43, 0): "stone"})
+        world.invalidate_block_cache()
+        world.on_control = land
+        self.now += 2
+        self.assertTrue(make("emergency_escape", {"intent": "surface"}).is_cooling(state))
+        decision = planner.select(state, [])
+        self.assertIsNotNone(decision.skill)
+        drive(decision.skill, ex, state)
+        self.assertEqual(ex.acts, ["control"])
+        self.assertFalse(state.st["in_water"])
+        self.assertEqual(planner.select(state, []).skill.name, "return_to_surface")
+
+    def test_covered_pocket_rechecks_within_30_seconds_if_a_dry_exit_is_not_yet_observed(self):
+        blocks = _basin_blocks(fy=42, depth=2, radius=0)
+        blocks[(0, 44, 0)] = "stone_bricks"
+        world = EscapeWorld(pos=(0.5, 42, 0.5), blocks=blocks, in_water=True, submerged=True)
+        world.st.update(time_of_day=15000, oxygen=17)
+        ex, state, planner = self.session(world)
+        remember_underground(state)
+        skill = self.surface(planner, state)
+        with self.assertRaisesRegex(Replan, "实心顶板下无已验证脱险路径"):
+            drive(skill, ex, state)
+        world.st.update(submerged=False, oxygen=20)
+        world.blocks[(0, 43, 0)] = "air"
+        state.set_status(world.status())
+
+        # Keep the same wetted stance and simulate four failed shore attempts.
+        # The open-water budget would wait 60 s after the third, then 180 s.
+        skill = self.surface(planner, state)
+        for _ in range(4):
+            started = self.now
+            skill.mark_failed(cooldown_s=12)
+            for elapsed in range(1, 31):
+                self.now = started + elapsed
+                next_decision = planner.select(state, [])
+                if next_decision.skill is not None:
+                    skill = next_decision.skill
+                    self.assertEqual(skill.name, "emergency_escape")
+                    break
+            else:
+                self.fail("井下已换气，但 30 秒内没有重新派发脱险")

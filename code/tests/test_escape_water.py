@@ -76,7 +76,7 @@ class EscapeWorld(GridWorld):
             self.on_equip()
         return res
 
-    def dig(self, pos, collect=True, *, stop_on=None) -> dict:
+    def dig(self, pos, collect=True, *, tool=None, stop_on=None) -> dict:
         key = (math.floor(pos[0]), math.floor(pos[1]), math.floor(pos[2]))
         res = super().dig(key, collect=collect, stop_on=stop_on)
         if self.on_dig is not None:
@@ -814,7 +814,9 @@ class TestEscapeWater(unittest.TestCase):
             ({"name": "stone", "diggable": False}, "air", {"stone_pickaxe": 1}),
             ("stone", None, {"stone_pickaxe": 1}),
             ("stone", {"name": "air", "properties": {"waterlogged": True}}, {"stone_pickaxe": 1}),
-            ("stone", "stone", {"stone_pickaxe": 1}),
+            ("stone", {"name": "stone", "diggable": False}, {"stone_pickaxe": 1}),
+            ("stone", "lava", {"stone_pickaxe": 1}),
+            ("stone", "gravel", {"stone_pickaxe": 1}),
             ("stone", "short_grass", {"stone_pickaxe": 1}),
             ("stone_bricks", "air", {"stone_pickaxe": 1}),
             ({"name": "andesite", "properties": {"waterlogged": True}}, "air", {"stone_pickaxe": 1}),

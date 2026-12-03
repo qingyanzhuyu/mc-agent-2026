@@ -53,11 +53,14 @@ class FloatingSurfaceBudget:
         self._attempts += 1
         self._resume_at = None  # A new delay starts after this attempt, not during it.
 
-    def defers(self, now: float) -> bool:
+    def defers(self, now: float, *, max_delay_s: float = _BACKOFF_S[-1]) -> bool:
         if self._attempts < 2:
             return False
         if self._resume_at is None:
             delay = _BACKOFF_S[min(self._attempts - 2, len(_BACKOFF_S) - 1)]
+            if delay > max_delay_s:
+                delay = max_delay_s
+                card_hit("C-737", "有顶水路换气后限制同格复查等待")
             self._resume_at = now + delay
             if self._attempts == 2:
                 card_hit("C-367", "两次登岸后仍漂在水面，先暂缓 20 秒")
