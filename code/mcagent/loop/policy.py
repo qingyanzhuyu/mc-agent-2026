@@ -2962,7 +2962,9 @@ class RulePlanner:
             elif (gf_cook := self._try_make("gather_food", {
                 "target_restore": TWO_DAY_FOOD_RESTORE, "cook": True, "hunt": False,
             }, state)) is not None:
-                return PlanDecision(gf_cook, "rule", "营地有熔炉、食材与燃料，仅烹煮食物(不狩猎)")
+                if near_surface_for_camp or _needs_surface_food(food, hp) or not is_underground(state):
+                    return PlanDecision(gf_cook, "rule", "营地有熔炉、食材与燃料，仅烹煮食物(不狩猎)")
+                card_hit("C-584", "井下血量与饱食充足，推迟仅烹煮，不为生肉返表")
 
         if (craft := self._choose_night_pickaxe(state, st)) is not None:
             return craft

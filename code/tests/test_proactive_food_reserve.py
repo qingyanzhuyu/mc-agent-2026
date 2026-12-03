@@ -7,6 +7,7 @@ from unittest.mock import patch
 
 from mcagent.loop.context import summarize_inventory_and_status
 from mcagent.loop.engine import LoopConfig, MainLoop
+from mcagent.loop.goals import GOAL_MAP
 from mcagent.loop.policy import CampaignPlanner, PlanDecision, RulePlanner, build_state_summary
 from mcagent.planner.objective import OBJECTIVE_SYSTEM_PROMPT
 from mcagent.planner.skill_choice import SKILL_SYSTEM_PROMPT, validate_choice
@@ -366,6 +367,38 @@ class TestProactiveFoodReserve(unittest.TestCase):
         self.assertFalse(ok_choice)
         self.assertTrue(errs)
         self.assertTrue(make("gather_food", {"target_restore": 64, "cook": True}).can_start(st_fed))
+
+    @patch.dict(_COOLDOWN, clear=True)
+    def test_cook_only_waits_in_a_healthy_mine_but_not_for_an_existing_lease(self):
+        planner = RulePlanner(ledger=tuple(GOAL_MAP[goal] for goal in ("upgrade_tools", "prep_furnace", "smelt_iron")))
+        _, state = GridWorld(
+            pos=(18.5, 46.0, 0.5),
+            items={"stone_pickaxe": 1, "porkchop": 2, "coal": 4, "furnace": 1},
+        ).session()
+        memo_for(state).set_mine_shaft((0, 64, 0), lowest_pos=(18, 46, 0))
+        underground = {**state.snapshot(), "food": 18, "health": 20, "is_day": True}
+        state.set_status(underground)
+        self.assertEqual(planner.choose(state).skill.name, "smelt_iron")
+
+        # Check the proactive proposal: urgent eating and the surface gate still run at dispatch.
+        for food, health in ((10, 20), (14, 20), (18, 15)):
+            with self.subTest(food=food, health=health):
+                state.set_status({**underground, "food": food, "health": health})
+                skill = planner.choose_proactive_survival(state).skill
+                self.assertEqual((skill.name, skill.args["cook"], skill.args["hunt"]), ("gather_food", True, False))
+
+        state.set_status({**underground, "pos": [0.5, 64.0, 0.5]})
+        skill = planner.choose(state).skill
+        self.assertEqual((skill.name, skill.args["cook"], skill.args["hunt"]), ("gather_food", True, False))
+
+        state.set_status(underground)
+        book = lease_book_for(state)
+        lease = book.register_lease(
+            (19, 46, 0), dimension="overworld", station_kind="furnace",
+            input_item="porkchop", expected_output="cooked_porkchop", count=2, consumer="gather_food",
+        )
+        lease.ready_at = 0
+        self.assertEqual(planner.choose(state).skill.name, "return_to_surface")
 
     def test_cook_only_no_progress_blocks_redispatch_until_leaving_failure_area_without_hunting(self):
         planner = RulePlanner(min_verified="offline")
