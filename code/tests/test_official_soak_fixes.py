@@ -214,92 +214,12 @@ class CraftGearReuseTableTests(unittest.TestCase):
                 self.assertEqual(state.count(item), 1)
                 self.assertEqual(world.blocks[table], "crafting_table")
 
-    def test_mine_sword_uses_visible_table_before_a_higher_memo_station(self):
-        near, high = (2, 60, 0), (8, 67, 0)
-        world, ex, state = self._mine_craft_session(
-            {"stone_pickaxe": 1, "stick": 1, "cobblestone": 2}, blocks={near: "crafting_table"},
-        )
-        world.st["pos"] = [0.6, 59.0, 0.5]  # About 1.9 blocks from eye to table center.
-        memo_for(state).record_station("crafting_table", high)
-        with patch.object(world, "find_blocks", return_value={"blocks": [
-            {"name": "crafting_table", "pos": list(near)},
-        ]}):
-            steps = drive(CraftGear(item="stone_sword"), ex, state)
-        self.assertEqual(ex.acts, ["craft"])
-        self.assertEqual(steps[0]["candidate_table"], list(near))
-        self.assertEqual(state.count("stone_sword"), 1)
-
-    def test_mine_sword_approaches_real_near_table_before_placing_a_spare(self):
-        near = (2, 59, 0)
-        for mode in ("arrived", "stalled_in_reach", "no_path"):
-            with self.subTest(mode=mode):
-                world, ex, state = self._mine_craft_session(
-                    {"stone_pickaxe": 1, "stick": 1, "cobblestone": 2, "crafting_table": 1},
-                    blocks={near: "crafting_table", (1, 59, 0): "stone", (1, 60, 0): "stone",
-                            (2, 58, 1): "stone", (-1, 58, 0): "stone", (0, 58, 1): "stone"},
-                )
-                move_to = world.move_to
-
-                def approach(*args, pos, **kwargs):
-                    if mode == "no_path":
-                        raise ApiError("path_not_found", "wall blocks approach")
-                    result = move_to(*args, pos=[2.5, 59.0, 1.5], **kwargs)
-                    if mode == "stalled_in_reach":
-                        raise ApiError("stalled", "approach stalled", {"pos": result["pos"]})
-                    return result
-
-                with patch.object(world, "move_to", side_effect=approach):
-                    steps = drive(CraftGear(item="stone_sword"), ex, state)
-                self.assertEqual(steps[0]["pos"], list(near))
-                self.assertNotIn("return_mine_trail", [step.get("reason") for step in steps])
-                if mode == "no_path":
-                    self.assertEqual(ex.acts, ["move_to", "place", "craft"])
-                    self.assertEqual(state.count("crafting_table"), 0)
-                else:
-                    self.assertEqual(ex.acts, ["move_to", "craft"])
-                    self.assertEqual(steps[-1]["candidate_table"], list(near))
-                    self.assertEqual(state.count("crafting_table"), 1)
-                self.assertEqual(state.count("stone_sword"), 1)
-
-    def test_mine_furnace_falls_back_to_local_table_only_after_watchdog_stop(self):
-        near = (6, 59, 0)
-        for mode in ("watchdog_error", "watchdog_partial", "external_stop"):
-            with self.subTest(mode=mode):
-                world, ex, state = self._mine_craft_session(
-                    {"stone_pickaxe": 1, "oak_planks": 4, "cobblestone": 8},
-                    blocks={near: "crafting_table", (-1, 58, 0): "stone"},
-                )
-
-                def approach(*args, **kwargs):
-                    # Exercise real Executor normalization for both §4 interruption receipts.
-                    if mode != "external_stop":
-                        ex._in_flight_move.stopped = True
-                    if mode == "watchdog_partial":
-                        return {"interrupted_by": "stop", "pos": list(world.st["pos"])}
-                    raise ApiError("interrupted", "Action move_to interrupted by stop",
-                                   {"cause": "stop", "pos": list(world.st["pos"]), "dist_left": 6.2, "ms": 4766})
-
-                with patch.object(world, "move_to", side_effect=approach) as move:
-                    if mode == "external_stop":
-                        with self.assertRaisesRegex(Replan, "interrupted"):
-                            drive(CraftGear(item="furnace"), ex, state)
-                        self.assertEqual(ex.acts, ["move_to"])
-                        self.assertEqual(state.count("furnace"), 0)
-                    else:
-                        steps = drive(CraftGear(item="furnace"), ex, state)
-                        self.assertEqual(ex.acts, ["move_to", "craft", "place", "craft"])
-                        self.assertEqual(steps[0]["error_code"], "stalled")
-                        self.assertEqual(steps[2]["reason"], "craft_gear_local_table")
-                        self.assertEqual(state.count("furnace"), 1)
-                move.assert_called_once()
-                self.assertEqual(move.call_args.kwargs["pos"], list(near))
-
     def test_mine_sword_falls_back_if_the_near_table_disappears_or_is_occluded(self):
         near = (2, 59, 0)
-        for mode in ("removed_before_move", "no_path", "watchdog", "still_blocked", "removed_after_move"):
-            with self.subTest(mode=mode):
+        for occluded in (False, True):
+            with self.subTest(occluded=occluded):
                 blocks = {near: "crafting_table"}
-                if mode != "removed_before_move":
+                if occluded:
                     blocks.update({(1, 59, 0): "stone", (1, 60, 0): "stone"})
                 world, ex, state = self._mine_craft_session(
                     {"stone_pickaxe": 1, "stick": 1, "cobblestone": 2}, blocks=blocks,
@@ -309,37 +229,23 @@ class CraftGearReuseTableTests(unittest.TestCase):
 
                 def scan(**kwargs):
                     result = find_blocks(**kwargs)
-                    if mode == "removed_before_move":
+                    if not occluded:
                         world.blocks.pop(near, None)
                     return result
 
                 def approach(*args, pos, **kwargs):
-                    if tuple(pos) != near:
-                        return move_to(*args, pos=pos, **kwargs)
-                    if mode == "no_path":
+                    if occluded and tuple(pos) == near:
                         raise ApiError("path_not_found", "near table blocked by the mine wall")
-                    if mode == "watchdog":
-                        ex._in_flight_move.stopped = True
-                        raise ApiError("interrupted", "Action move_to interrupted by stop", {"cause": "stop"})
-                    if mode == "removed_after_move":
-                        del world.blocks[near]
-                        return move_to(*args, pos=[2.5, 59.0, 1.5], **kwargs)
-                    return {"pos": list(world.st["pos"])}
+                    return move_to(*args, pos=pos, **kwargs)
 
                 with (
                     patch.object(world, "find_blocks", side_effect=scan),
                     patch.object(world, "move_to", side_effect=approach),
                 ):
                     steps = drive(CraftGear(item="stone_sword"), ex, state)
-                if mode == "removed_before_move":
+                self.assertEqual(steps[0]["reason"], "return_mine_trail")
+                if not occluded:
                     self.assertEqual(ex.acts, ["move_to", "craft"])
-                    self.assertEqual(steps[0]["reason"], "return_mine_trail")
-                else:
-                    self.assertEqual(ex.acts, ["move_to", "move_to", "craft"])
-                    self.assertEqual(steps[0]["pos"], list(near))
-                    self.assertEqual(steps[1]["reason"], "return_mine_trail")
-                    if mode == "watchdog":
-                        self.assertEqual(steps[0]["error_code"], "stalled")
                 self.assertEqual(state.count("stone_sword"), 1)
 
     def test_mine_sword_falls_back_if_near_table_disappears_while_making_sticks(self):

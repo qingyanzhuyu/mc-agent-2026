@@ -3655,26 +3655,24 @@ class CraftGear(Skill):
             )):
                 _forget_known_table(table)
 
-        skipped_tables: set[_TableCell] = set()
+        unconfirmed_tables: set[tuple[int, int, int]] = set()
 
-        def confirm_table(pos: list) -> bool:
-            # 扫描结果和留台台账均可能过期；视线检查不验证终点方块的类型。
-            if probe_table(pos, force=True) == "crafting_table":
-                return True
-            skipped_tables.add(tuple(pos))
-            return False
+        def local_table_ready(pos: list) -> bool:
+            # 扫描结果和留台台账都可能过期；视线检查不验证终点方块的类型。
+            if probe_table(pos, force=True) != "crafting_table":
+                unconfirmed_tables.add(tuple(pos))
+                return False
+            return can_reach_block(ex, st, pos, reach=STATION_EYE_REACH)
 
-        def table_reachable(pos: list) -> bool:
-            return can_reach_block(ex, st, pos, reach=STATION_EYE_REACH, reject_waterlogged=True)
-
-        def watchdog_stopped(err: Replan, code: str, extra: dict) -> bool:
-            # Executor 自己的看门狗可把错误或部分成功的 /stop 回执转成 stalled_early。
-            return (code == "stalled" and str(err) == "stalled_early"
-                    and all(extra.get(k) in (None, "stop") for k in ("cause", "interrupted_by")))
-
-        def reuse_local_table(tpos: list, *, approached: bool = False) -> Generator[dict, None, bool]:
-            nonlocal st
+        # 先复用眼前的台，不让同一批候选里的高处旧台触发返表。
+        for tb in valid_tables:
+            tpos = tb["pos"]
+            if eye_to_block_dist(st, tpos) > STATION_EYE_REACH:
+                break
+            if skip_cooled_table(tpos) or not local_table_ready(tpos):
+                continue
             require_materials(assume_no_table=False)
+            scope = state.world_scope()
             prepared = False
             for step in chain(
                 _prepare_gear_sticks(ex, state, s_need, check_safety=check_safety),
@@ -3684,77 +3682,16 @@ class CraftGear(Skill):
                 yield step
             if prepared:
                 st, _ = _refresh_stance(ex, state)
-                if _table_world(state, st) != table_world or st.get("alive") is False or st.get("ready") is False:
+                if state.world_scope() != scope or st.get("alive") is False:
                     raise Replan("备料期间已离开原工作台会话")
-                if not confirm_table(tpos) or skip_cooled_table(tpos) or not table_reachable(tpos):
-                    return False
-            if approached:
-                card_hit("C-183", "短程找台后确认井下工作台可交互，复用而不返表或放台")
-                yield from craft_at_table(tpos, newly_placed=False)
-            else:
-                yield from craft_table_recipe(target, tpos, avoid_on_timeout=True)
-            record_table(tpos)
-            return True
-
-        # 先复用眼前的真台，高处台账不能抢占原地合成。
-        for tb in valid_tables:
-            tpos = tb["pos"]
-            if eye_to_block_dist(st, tpos) > STATION_EYE_REACH:
-                break
-            if not skip_cooled_table(tpos) and confirm_table(tpos) and table_reachable(tpos):
-                if (yield from reuse_local_table(tpos)):
-                    return
-                break  # 备料后站位可能变了，原有距离顺序已失效。
-
-        def on_local_level(pos: list) -> bool:
-            return (abs(pos[1] - st["pos"][1]) <= _TABLE_APPROACH_MAX_HEIGHT
-                    and eye_to_block_dist(st, pos) <= 16.0)
-
-        if not night_starter and local_placement_allowed(st):
-            for tb in valid_tables:
-                tpos = tb["pos"]
-                if (tuple(tpos) in skipped_tables or not on_local_level(tpos)
-                        or tpos[1] > st["pos"][1] + 2.0 or skip_cooled_table(tpos)):
-                    continue
-                if not (has_return_mine_trail(state, st["pos"]) or is_underground_in_mine(ex, state)):
+                if not local_table_ready(tpos):
                     break
-                if not confirm_table(tpos):
-                    continue
-                watchdog = False
-                if not table_reachable(tpos):
-                    health, hurt_at = state.hp, state.last_hurt_at
-                    card_hit("C-183", "井下真台不能原地交互，在放台或返表之前短距接近")
-                    try:
-                        moved = _bounded_move_to(ex, tpos)
-                    except Replan as e:
-                        code, extra = failure(e)
-                        watchdog = watchdog_stopped(e, code, extra)
-                        if (extra.get("dimension_changed")
-                                or (not watchdog and (extra.get("cause") or extra.get("interrupted_by")))):
-                            raise
-                        yield rec("move_to", pos=tpos, error_code=_starter_move_failure(ex, e))
-                    else:
-                        yield rec("move_to", moved, pos=tpos)
-                        _check_local_action(moved)
-                        if moved.get("dimension_changed"):
-                            raise Replan("接近工作台期间切换了维度")
-                    st, _ = _refresh_stance(ex, state)
-                    if (_table_world(state, st) != table_world or not local_placement_allowed(st)
-                            or state.hp < health or state.last_hurt_at > hurt_at
-                            or shelter_at_stance(state, st) is not None):
-                        raise Replan("接近工作台期间会话或安全状态变化")
-                    if not confirm_table(tpos):
-                        continue
-                if (not skip_cooled_table(tpos) and table_reachable(tpos) and _craft_floor(ex, st["pos"])
-                        and (yield from reuse_local_table(tpos, approached=True))):
-                    return
-                # 只在本轮跳过，不把短距预算不足记成该工作台全局不可达。
-                skipped_tables.add(tuple(tpos))
-                if watchdog:
-                    card_hit("C-183", "短距接近被看门狗早停，本轮跳过该台并继续选台或兜底")
+            yield from craft_table_recipe(target, tpos, avoid_on_timeout=True)
+            record_table(tpos)
+            return
 
-        if skipped_tables:
-            valid_tables = [tb for tb in valid_tables if tuple(tb["pos"]) not in skipped_tables]
+        if unconfirmed_tables:
+            valid_tables = [tb for tb in valid_tables if tuple(tb["pos"]) not in unconfirmed_tables]
 
         # A verified spot is cheaper than returning to the mine entrance or pathing to remote tables.
         if not night_starter:
@@ -3826,7 +3763,8 @@ class CraftGear(Skill):
         underground_now = not night_starter and is_underground_in_mine(ex, state)
         local_level_tables = [
             tb for tb in valid_tables
-            if on_local_level(tb["pos"])
+            if abs(float(tb["pos"][1]) - float(cur_pos_now[1])) <= _TABLE_APPROACH_MAX_HEIGHT
+            and eye_to_block_dist(st, tb["pos"]) <= 16.0
             and (not tb.get("from_memo") or _probe_block_name(ex, tb["pos"]) == "crafting_table")
         ]
         if (
@@ -3887,7 +3825,9 @@ class CraftGear(Skill):
                     raise
                 except Replan as e:
                     code, extra = failure(e)
-                    watchdog = watchdog_stopped(e, code, extra)
+                    # Executor's own watchdog keeps the /stop receipt but is not a safety preemption.
+                    watchdog = (code == "stalled" and str(e) == "stalled_early"
+                                and all(extra.get(k) in (None, "stop") for k in ("cause", "interrupted_by")))
                     if ((code not in NAV_FAIL_CODES and not (from_memo and code == "timeout")) or "抢占" in str(e)
                             or extra.get("dimension_changed")
                             or (not watchdog and (extra.get("cause") or extra.get("interrupted_by")))):
