@@ -653,10 +653,15 @@ def _check_local_ore_drift(ex: "Executor", st: Mapping[str, Any], dim: str, expe
         src, dest = block_cell(expected), block_cell(current)
         if src[1] == dest[1] and math.dist(expected, current) <= 1.0:
             dry = _dry_edge(ex, current, current, {}, force=True) is not None
-        elif dest[1] < src[1]:
+        elif abs(dest[1] - src[1]) == 1:
             from .mine_return import _dry_reentry_cells, _stair_edge
 
-            dry = _stair_edge(src, dest) and _dry_reentry_cells(ex, src, (dest,))
+            # Reentry verifies descending stair geometry, even if pickup moved uphill.
+            uphill = dest[1] > src[1]
+            upper, lower = (dest, src) if uphill else (src, dest)
+            dry = _stair_edge(upper, lower) and _dry_reentry_cells(ex, upper, (lower,))
+            if dry and uphill:
+                card_hit("C-662", "顺采后退上一级，复核矿阶干燥承重后保留已采数量")
     if not dry:
         raise Replan("顺手采矿后未确认邻近矿道站位安全")
     card_hit("C-599", "原位顺采偏移后确认干燥落脚，保留已采数量并停手")
