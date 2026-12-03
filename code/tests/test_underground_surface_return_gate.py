@@ -178,6 +178,64 @@ class SurfaceReturnTest(unittest.TestCase):
         self.assertEqual(drive(ReturnToSurface(), ex, state)[-1]["op"], "surface_confirmed")
         self.assertEqual(world.placed, [("cobblestone", (1, 59, 0))])
 
+    def test_unconfirmed_cut_rechecks_then_finishes_padded_tread(self):
+        cut = (1, 60, 0)
+        for broken_on_first_attempt in (True, False):
+            with self.subTest(broken_on_first_attempt=broken_on_first_attempt):
+                world = ExitWorld({**FLOOR, (1, 58, 0): "stone", cut: "dirt"},
+                                  {"cobblestone": 1}, route=(START, EAST))
+                ex, state = self.session(world, (ENTRY, (-0.5, 60, 0.5), START))
+                dig = world.dig
+                attempts = []
+
+                def lose_first_confirmation(pos, collect=True, *, stop_on=None):
+                    attempts.append((tuple(pos), collect, stop_on))
+                    if len(attempts) == 1:
+                        if broken_on_first_attempt:
+                            dig(pos, collect=collect, stop_on=stop_on)
+                        raise ApiError("dig_unconfirmed", "server confirmation timed out")
+                    return dig(pos, collect=collect, stop_on=stop_on)
+
+                with patch.object(world, "dig", side_effect=lose_first_confirmation), patch("time.sleep"):
+                    records = drive(ReturnToSurface(), ex, state)
+
+                self.assertEqual(attempts, [(cut, False, ("hurt", "death"))] * (1 if broken_on_first_attempt else 2))
+                self.assertNotIn("mine_tread_failed", [r["op"] for r in records])
+                self.assertEqual(world.placed, [("cobblestone", (1, 59, 0))])
+                self.assertEqual(world.moves[-1], EAST)
+                self.assertEqual(records[-1]["op"], "surface_confirmed")
+
+    def test_unconfirmed_cut_stops_after_one_retry_or_safety_preemption(self):
+        origin, cut = (0, 59, 0), (1, 60, 0)
+        step = mine_exit_steps.Step(cut, cuts=(cut,))
+        for preempt in (False, True):
+            with self.subTest(preempt=preempt):
+                world = ExitWorld({**FLOOR, (1, 59, 0): "stone", cut: "dirt"})
+                ex, state = world.session()
+                guard = surface_return._Guard(ex, state)
+                outcome = []
+
+                def tread():
+                    outcome.append((yield from mine_exit_steps.execute_step(guard, origin, step, set())))
+
+                def pause(seconds):
+                    if preempt and seconds == 0.2:
+                        ex.emergency("抢占补挖")
+
+                with (patch.object(world, "dig", side_effect=ApiError("dig_unconfirmed", "still blocked")) as dig,
+                      patch("time.sleep", side_effect=pause)):
+                    if preempt:
+                        with self.assertRaises(Replan) as err:
+                            drive(tread(), ex)
+                        self.assertEqual(base.failure(err.exception)[0], "interrupted")
+                    else:
+                        drive(tread(), ex)
+                        self.assertEqual(outcome, [(origin, "凿阶未确认")])
+
+                self.assertEqual(dig.call_count, 1 if preempt else 2)
+                self.assertEqual(world.blocks[cut], "dirt")
+                self.assertEqual(world.moves, [])
+
     def test_failed_control_recenters_retries_and_then_uses_exact_move(self):
         off_center = (0.5, 59, 0.32)
         takeoffs = []

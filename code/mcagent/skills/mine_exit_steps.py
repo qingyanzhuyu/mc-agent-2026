@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import math
+import time
 from collections import deque
 from dataclasses import dataclass
 
@@ -368,7 +369,7 @@ class StepSearch:
                 yield step
 
 
-def action(op, call, pos, *, reason="mine_surface_tread", allow_no_drops=False):
+def action(op, call, pos, *, reason="mine_surface_tread", allow_no_drops=False, recover_unconfirmed=None):
     try:
         result = call()
     except (ApiError, Replan) as err:
@@ -376,6 +377,8 @@ def action(op, call, pos, *, reason="mine_surface_tread", allow_no_drops=False):
         if code not in _STEP_ERRORS or mine_return._is_preemption(err):
             raise
         yield rec(op, pos=list(pos), error_code=code, reason=reason)
+        if code == "dig_unconfirmed" and recover_unconfirmed is not None:
+            return (yield from recover_unconfirmed())
         return False
     yield rec(op, result, pos=list(pos), reason=reason)
     return not (op == "dig" and result.get("warning") and bare(result.get("dug")) not in _SOFT
@@ -514,6 +517,36 @@ def execute_run(guard, origin, run):
     return guard.landing()
 
 
+def _recover_step_dig(guard, origin, p, expected):
+    """A late §4.2 block update can clear a tread after the failed receipt."""
+    ex = guard.ex
+    if guard.landing()[1] != origin:
+        return False
+    try:
+        block = get_block_snapshot(ex.client, list(p), force=True)
+    except ApiError as err:
+        if err.code == "not_loaded":
+            return False
+        raise
+    if not clear(block):
+        if name(block) != expected:
+            return False
+        time.sleep(0.2)
+        st, current = guard.landing()
+        if current != origin:
+            return False
+        blocks = read(ex, faces(p))
+        if not clear(blocks[p]):
+            if name(blocks[p]) != expected or not _safe_cut(ex, st, p, blocks):
+                return False
+            guard.check()
+            card_hit("C-516", "凿阶未确认，原站位复核后仅补挖一次")
+            return (yield from action("dig", lambda: ex.dig(
+                list(p), collect=False, stop_on=STOP_ON, retries=0), p))
+    card_hit("C-516", "凿阶未确认后复查已净空，继续登阶")
+    return True
+
+
 def execute_step(guard, origin, step, reserved, *, reserve=PICK_RESERVE, last_link=False):
     ex, state = guard.ex, guard.state
     dest = step.dest
@@ -564,7 +597,9 @@ def execute_step(guard, origin, step, reserved, *, reserve=PICK_RESERVE, last_li
         else:
             if dest[1] > origin[1] and p == above(origin, 3):
                 card_hit("C-453", "起跳前预清已核验干燥且余镐足够的顶板")
-            dug = yield from guard.flow(action("dig", lambda: ex.dig(list(p), collect=False, stop_on=STOP_ON), p))
+            dug = yield from guard.flow(action(
+                "dig", lambda: ex.dig(list(p), collect=False, stop_on=STOP_ON), p,
+                recover_unconfirmed=lambda: _recover_step_dig(guard, origin, p, n)))
         state.refresh_inventory(ex.client)
         if not dug:
             return guard.landing()[1], "凿阶未确认"
