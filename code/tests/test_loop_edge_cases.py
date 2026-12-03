@@ -965,19 +965,27 @@ class TestContinuousStuckDetection(unittest.TestCase):
                       {(inc["code"], inc["severity"]) for inc in self.obs._incidents.values()})
 
     def test_shelter_wait_breaks_stuck_streak_without_masking_later_stall(self):
-        self.skill = make("night_shelter", {})
-        self.obs.on_skill_start(self.skill, "rule", "testing", self.state)
-        for _ in range(self.obs.stuck_steps - 1):
-            self.obs.on_step(self.skill, rec("move_to"), self.state)
-        for i in range(15):
-            self.obs.on_step(self.skill, rec("shelter_wait", {"tod": 23000 + 20 * i}), self.state)
-        self.assertFalse(self.obs._incidents)
-        for i in range(15):
-            if i < self.obs.stuck_steps:
-                self.assertFalse(self.obs._incidents)
-            self.obs.on_step(self.skill, rec("dig" if i % 2 else "move_to"), self.state)
-        self.assertIn(("STUCK_NO_PROGRESS", "P1"),
-                      {(inc["code"], inc["severity"]) for inc in self.obs._incidents.values()})
+        observer = SoakObserver(Path(self.tmp.name) / "shelter")
+        shelter = make("night_shelter", {})
+        observer.on_skill_start(shelter, "rule", "testing", self.state)
+
+        for _ in range(11):
+            observer.on_step(shelter, {"op": "dig"}, self.state)
+        for _ in range(20):
+            observer.on_step(shelter, rec("shelter_wait", {"mode": "dig3_fill1"}), self.state)
+        self.assertEqual(list(observer.incidents_dir.glob("*.json")), [])
+
+        for i in range(11):
+            self.state.patch_action({"pos": [10.0 + i * 0.02, 64.0, 10.0]})
+            observer.on_step(shelter, {"op": "move_to"}, self.state)
+        self.assertEqual(list(observer.incidents_dir.glob("*.json")), [])
+
+        observer.on_step(shelter, {"op": "move_to"}, self.state)
+        (path,) = observer.incidents_dir.glob("*.json")
+        incident = json.loads(path.read_text(encoding="utf-8"))
+        self.assertEqual(incident["code"], "STUCK_NO_PROGRESS")
+        self.assertEqual(incident["severity"], "P1")
+        self.assertEqual(incident["detail"]["skill"], "night_shelter")
 
 
 # ============================================================================

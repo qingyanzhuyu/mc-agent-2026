@@ -543,9 +543,12 @@ class SoakObserver:
         self._check_step_cheap(skill, rec_copy, state, client=client)
 
         # 2) 连续无进展卡死检测
+        # 主动等待打断连续作业窗口，恢复行动后重新累计。
         if step_row["op"] == "shelter_wait":
             self._stuck_window.clear()
             card_hit("C-641", "避难所原地等待中断无进展计数")
+            if skill.name == "night_shelter":
+                card_hit("C-655", "夜间避险等待步跳过无进展检测并重置窗口")
             return
         if step_row["op"] == "window_view" and self._is_active_furnace_poll(step_row):
             self._stuck_window.clear()
