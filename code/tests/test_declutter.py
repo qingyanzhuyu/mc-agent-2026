@@ -117,16 +117,28 @@ class PickupBackoffTests(unittest.TestCase):
         drive(decision.skill, self.ex, self.state)
         self.assertEqual(self.ex.acts, ["drop", "drop"])
 
-    def test_new_junk_can_be_dropped_but_mixed_pickup_still_blocks(self):
-        self.refill("diorite", "granite")
+    def test_mixed_junk_drops_only_new_types_and_restarts_backoff(self):
+        self.refill()
         self.assertTrue(DropJunk.blocked(self.state))
-        self.refill("granite")
+        self.now += 50
+        drive(DropJunk(), self.ex, self.state)
+        self.now += 2
+        self.refill()
+        self.assertTrue(DropJunk.blocked(self.state))
+
+        self.now += 2
+        self.refill("diorite", "granite")
         self.assertFalse(DropJunk.blocked(self.state))
         drive(DropJunk(), self.ex, self.state)
         self.assertEqual([args["item"] for op, args in self.world.calls if op == "drop"],
-                         ["diorite", "granite"])
+                         ["diorite", "diorite", "granite"])
+        self.refill("diorite", "granite")
+        self.now += 49
+        self.assertTrue(DropJunk.blocked(self.state))
+        self.now += 1
+        self.assertFalse(DropJunk.blocked(self.state))
 
-    def test_pending_skill_rechecks_live_bag_and_cooldown_expires(self):
+    def test_pending_skill_rechecks_live_bag(self):
         self.refill("granite")
         skill = DropJunk()
         self.assertTrue(skill.can_start(self.state))
@@ -134,8 +146,41 @@ class PickupBackoffTests(unittest.TestCase):
         drive(skill, self.ex, self.state)
         self.assertEqual(self.ex.acts, ["drop"])
         self.assertTrue(DropJunk.blocked(self.state))
-        self.now = 125.0
+
+    def test_same_cell_pickups_back_off_exponentially_without_sliding(self):
+        self.now += 24  # First same-cell observation at t+26, after the old timeout.
+        for attempt, delay in enumerate((50, 100, 200, 300, 300), start=1):
+            with self.subTest(delay=delay, attempt=attempt):
+                self.refill()
+                start = self.now
+                self.assertTrue(DropJunk.blocked(self.state))
+                self.now = start + 1
+                self.assertTrue(DropJunk.blocked(self.state))
+                self.now = start + delay - 1
+                self.assertTrue(DropJunk.blocked(self.state))
+                self.assertEqual(self.ex.acts, ["drop"] * attempt)
+                self.now = start + delay
+                self.assertFalse(DropJunk.blocked(self.state))
+                drive(DropJunk(), self.ex, self.state)
+                self.now += 2
+
+        self.refill()
+        self.assertTrue(DropJunk.blocked(self.state))
+        self.world.st["pos"] = [4.0, 64, 0.5]
+        self.state.set_status(self.world.status())
         self.assertFalse(DropJunk.blocked(self.state))
+        drive(DropJunk(), self.ex, self.state)
+        self.now += 2
+        self.refill()
+        self.assertTrue(DropJunk.blocked(self.state))
+        self.now += 50
+        self.assertFalse(DropJunk.blocked(self.state))
+
+    def test_same_junk_after_despawn_window_without_prior_pickup_can_be_dropped(self):
+        self.now += 300
+        self.refill()
+        drive(DropJunk(), self.ex, self.state)
+        self.assertEqual(self.ex.acts, ["drop", "drop"])
 
     def test_returning_to_same_dimension_does_not_restore_pickup_backoff(self):
         self.refill()

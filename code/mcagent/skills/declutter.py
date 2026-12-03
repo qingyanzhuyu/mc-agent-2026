@@ -14,7 +14,7 @@ from .camp_plan import empty_slot_count
 from .items import bare
 from .observations import refresh_inventory
 from .registry import register
-from .sightline import Cell, Point3, block_cell, feet_pos
+from .sightline import Point3, feet_pos
 
 if TYPE_CHECKING:
     from ..loop.reserve import ReservationBook
@@ -43,17 +43,24 @@ _PLAIN_FIELDS = frozenset({"name", "count", "slot"})
 PRESSURE_SLOTS = 2
 _TARGET_SLOTS = 4
 _PICKUP_BACKOFF_S = 25.0
+_PICKUP_BACKOFF_CAP_S = 300.0
+_PICKUP_BACKOFF_MAX_HITS = 4  # 25s * 2**4 reaches the cap.
 _PICKUP_BACKOFF_RADIUS = 3.0
 
 
+_WorldScope = tuple[str, int, int]
+
+
 class _RecentDrop(NamedTuple):
-    until: float
+    scope: _WorldScope
     pos: Point3
     items: set[str]
+    hits: int
+    dropped_at: float
+    until: float | None  # None until the current drop's first suspected pickup.
 
 
-_WorldScope = tuple[str, int, int]
-_RECENT_DROPS: WeakKeyDictionary[State, dict[tuple[_WorldScope, Cell], _RecentDrop]] = WeakKeyDictionary()
+_RECENT_DROPS: WeakKeyDictionary[State, _RecentDrop] = WeakKeyDictionary()
 
 
 def _observed_pos(state: State) -> Point3 | None:
@@ -63,31 +70,56 @@ def _observed_pos(state: State) -> Point3 | None:
         return None
 
 
+def _nearby_drop(state: State, scope: _WorldScope, pos: Point3) -> _RecentDrop | None:
+    recent = _RECENT_DROPS.get(state)
+    if recent is not None and (
+        recent.scope != scope or dist(pos, recent.pos) >= _PICKUP_BACKOFF_RADIUS
+    ):
+        del _RECENT_DROPS[state]
+        return None
+    return recent
+
+
 def _remember_drop(state: State, scope: _WorldScope, pos: Point3, item: str) -> None:
-    sites = _RECENT_DROPS.setdefault(state, {})
-    site = (scope, block_cell(pos))
+    recent = _nearby_drop(state, scope, pos)
     now = monotonic()
-    recent = sites.get(site)
-    items = recent.items if recent is not None and now < recent.until else set()
-    items.add(item)
-    sites[site] = _RecentDrop(now + _PICKUP_BACKOFF_S, pos, items)
+    if recent is None:
+        _RECENT_DROPS[state] = _RecentDrop(scope, pos, {item}, 0, now, None)
+        return
+    # Keep the original location as the anchor; shuffling within 3m cannot reset it.
+    hits = recent.hits if item in recent.items else 0
+    if hits < recent.hits:
+        card_hit("C-580", "丢弃本站位的新杂物，重置吸回退避级别")
+    recent.items.add(item)
+    _RECENT_DROPS[state] = recent._replace(hits=hits, dropped_at=now, until=None)
 
 
-def _pickup_backoff(state: State, plan: list[tuple[str, int]]) -> str:
-    sites = _RECENT_DROPS.get(state)
-    if not sites or (pos := _observed_pos(state)) is None:
-        return ""
-    scope, now = state.world_scope(), monotonic()
-    picked_back_up = False
-    for site, recent in list(sites.items()):
-        if site[0] != scope or now >= recent.until or dist(pos, recent.pos) >= _PICKUP_BACKOFF_RADIUS:
-            del sites[site]
-        elif not picked_back_up and any(item in recent.items for item, _ in plan):
-            picked_back_up = True
-    if picked_back_up:
+def _pickup_backoff(state: State, plan: list[tuple[str, int]]) -> list[tuple[str, int]]:
+    """Filter same-site repeat drops; new junk can still free slots during backoff."""
+    if not plan or state not in _RECENT_DROPS or (pos := _observed_pos(state)) is None:
+        return plan
+    recent = _nearby_drop(state, state.world_scope(), pos)
+    if recent is None:
+        return plan
+    fresh = [row for row in plan if row[0] not in recent.items]
+    if fresh:
+        return fresh
+
+    now = monotonic()
+    until = recent.until
+    if until is None:
+        if now - recent.dropped_at >= _PICKUP_BACKOFF_CAP_S:
+            return plan  # Too late to infer pickup from this drop.
+        # One hit per actual drop round, not per planner/menu check.
+        hits = min(recent.hits + 1, _PICKUP_BACKOFF_MAX_HITS)
+        delay = min(_PICKUP_BACKOFF_CAP_S, _PICKUP_BACKOFF_S * 2**hits)
+        until = now + delay
+        _RECENT_DROPS[state] = recent._replace(hits=hits, until=until)
+        card_hit("C-580", f"同位再次满包且仅有已丢杂物，退避 {delay:g} 秒")
+    if now < until:
         card_hit("C-402", "近站位满包且疑似吸回刚丢的杂物，暂缓再次清包")
-        return "疑似在原地吸回刚丢的杂物，暂缓重复清包"
-    return ""
+        return []
+    return plan
 
 
 def select_junk(state: State, reservations: ReservationBook | None = None) -> list[tuple[str, int]]:
@@ -143,7 +175,7 @@ class DropJunk(Skill):
         plan = select_junk(state)
         if not plan:
             return "没有可安全丢弃的杂物"
-        return _pickup_backoff(state, plan)
+        return "" if _pickup_backoff(state, plan) else "疑似在原地吸回刚丢的杂物，暂缓重复清包"
 
     def run(self, ex: Executor, state: State):
         scope, epoch = state.world_scope(), ex._preempt_epoch
@@ -155,8 +187,8 @@ class DropJunk(Skill):
         while slots is not None and slots < _TARGET_SLOTS:
             if state.world_scope() != scope or ex._preempt_epoch != epoch:
                 raise Replan("就地清包被安全状态或世界变更中断")
-            plan = [row for row in select_junk(state) if row[0] not in attempted]
-            if not plan or _pickup_backoff(state, plan):
+            plan = _pickup_backoff(state, [row for row in select_junk(state) if row[0] not in attempted])
+            if not plan:
                 return
             item, count = plan[0]
             attempted.add(item)
