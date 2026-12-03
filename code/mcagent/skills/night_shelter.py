@@ -6,6 +6,7 @@
 2. `dig3_fill1`（经典挖三填一）：脚下垂直挖深 3 格、头顶 `y-1` 封 1 块非重力实体方块，并预检可用阶梯出口；
 3. `dig2_anchor_fill1`（浅层锚点封口兜底）：当 `y-3` 为硬石且无镐时，下挖 2 格并在邻格立锚点后于 `y` 封顶。
 4. `surface_box`（地表围盒）：复用本格或邻格已有的墙壁和顶盖，补齐开口，破晓只拆自放方块出盒。
+两种竖坑都要求站位脚、头两层的四向侧壁均由已确认的实心整块封闭。
 地表无可建围盒时，先沿实测干燥、有顶板的旧矿梯退避，再考虑露天站点。
 
 出生点两格内不下挖；外迁无解时可在距出生格至少两格处用侧龛或围盒。
@@ -582,13 +583,14 @@ def can_dig_night_shelter(state: "State") -> bool:
 
 
 def _collect_core_probe_cells(fx: int, fy: int, fz: int, *, allow_vertical: bool) -> list[tuple[int, int, int]]:
-    """总是查脚下四格；只有允许竖挖时才查起跳净空与出口邻壁。"""
+    """总是查脚下四格；允许竖挖时同时预取两种坑的侧壁、净空与出口承重。"""
     if not allow_vertical:
         return [
             *((fx, fy - depth, fz) for depth in range(1, 5)),
             *((fx + dx, fy + dy, fz + dz) for dx, dz in _CARDINAL_DIRS for dy in (-1, 0)),
         ]
     cells: set[tuple[int, int, int]] = {(fx, fy + dy, fz) for dy in range(-4, 3)}
+    # -3/-2 是深坑侧壁，-2/-1 是浅坑侧壁；0 用于锚点和低位临水检查。
     for dx, dz in _CARDINAL_DIRS:
         for dy in (-3, -2, -1, 0):
             cells.add((fx + dx, fy + dy, fz + dz))
@@ -772,15 +774,18 @@ def _plan_dig3_fill1(
     if inv_caps + guaranteed_drops < 1:
         return None
 
-    # 周围 4 邻：y-1..y-3 无流体/落沙，且 y-1 至少有一侧实心提供 place 支撑面
+    # y-1 是封顶放置的支撑层；其下两层是坑内头、脚的侧壁。
     has_ref_support = False
     for ndx, ndz in _CARDINAL_DIRS:
         for dy in (-1, -2, -3):
             nb = snap.get((fx + ndx, fy + dy, fz + ndz))
             if _is_hazard_above(nb):
                 return None
-            if dy == -1 and _is_solid_non_fluid(nb):
-                has_ref_support = True
+            if dy == -1:
+                has_ref_support = has_ref_support or _is_solid_non_fluid(nb)
+            elif not _known_box_solid(nb):
+                card_hit("C-659", "挖三填一坑的头脚侧壁未封严，拒绝下挖")
+                return None
     if not has_ref_support:
         return None
 
@@ -839,7 +844,11 @@ def _plan_dig2_anchor_fill1(
 
     for ndx, ndz in _CARDINAL_DIRS:
         for dy in (-1, -2):
-            if _is_hazard_above(snap.get((fx + ndx, fy + dy, fz + ndz))):
+            nb = snap.get((fx + ndx, fy + dy, fz + ndz))
+            if _is_hazard_above(nb):
+                return None
+            if not _known_box_solid(nb):
+                card_hit("C-659", "挖二锚点坑的头脚侧壁未封严，拒绝下挖")
                 return None
 
     anchors: list[tuple[int, int]] = []
@@ -847,11 +856,8 @@ def _plan_dig2_anchor_fill1(
         acell = (fx + adx, fy, fz + adz)
         if is_protected_cell(acell):
             continue
-        if (
-            _is_solid_non_fluid(snap.get((fx + adx, fy - 1, fz + adz)))
-            and is_clear_space(snap.get(acell))
-            and not _is_hazard_above(snap.get((fx + adx, fy + 1, fz + adz)))
-        ):
+        # 该锚点下方就是上面已核验的整块侧壁。
+        if is_clear_space(snap.get(acell)) and not _is_hazard_above(snap.get((fx + adx, fy + 1, fz + adz))):
             anchors.append((adx, adz))
     if not anchors:
         return None

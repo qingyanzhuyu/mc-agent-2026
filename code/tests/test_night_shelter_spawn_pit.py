@@ -50,7 +50,8 @@ class NightShelterSpawnPitTests(unittest.TestCase):
     def test_moves_out_of_spawn_radius_before_either_vertical_plan(self):
         for pos, y3, depth in (((0.5, 64, 0.5), "dirt", 3), ((2.5, 64, -1.5), "stone", 2)):
             with self.subTest(pos=pos, y3=y3):
-                world = _ShelterGridWorld(blocks=_flat_terrain(y3_block=y3), pos=pos, items={"dirt": 2})
+                # Leave a full buried shell past the farthest candidate inside the probe radius.
+                world = _ShelterGridWorld(blocks=_flat_terrain(y3_block=y3, radius=6), pos=pos, items={"dirt": 2})
                 steps = self._run(world)
                 op, move = world.calls[0]
                 self.assertEqual(op, "move_to")

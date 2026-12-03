@@ -257,10 +257,10 @@ class _StalledStairShelterWorld(_ShelterGridWorld):
         return super().place(item, pos, stop_on=stop_on)
 
 
-def _flat_terrain(*, y3_block: str = "dirt") -> dict[tuple[int, int, int], str]:
+def _flat_terrain(*, y3_block: str = "dirt", radius: int = 5) -> dict[tuple[int, int, int], str]:
     blocks: dict[tuple[int, int, int], str] = {}
-    for x in range(-5, 6):
-        for z in range(-5, 6):
+    for x in range(-radius, radius + 1):
+        for z in range(-radius, radius + 1):
             blocks[(x, 63, z)] = "grass_block"
             blocks[(x, 62, z)] = "dirt"
             blocks[(x, 61, z)] = y3_block
@@ -277,6 +277,9 @@ def _coastal_tip_terrain(shelter_y: int) -> dict[tuple[int, int, int], str]:
         (-1, 62, 0): "water", (0, 62, -1): "water", (0, 62, 1): "seagrass",
         (1, 62, 0): "bedrock", (2, 62, 0): "bedrock", (3, min(63, shelter_y - 1), 0): "bedrock",
     })
+    # The first dry site at x=4 still has a buried wall on the shoreward side.
+    for depth in (2, 3):
+        blocks.setdefault((3, shelter_y - depth, 0), "dirt")
     return blocks
 
 
@@ -1725,7 +1728,11 @@ class NightShelterSkillTests(unittest.TestCase):
         steps = drive(NightShelter(poll_interval_s=0), ex, state)
         first_dig = next(step["pos"] for step in steps if step["op"] == "dig")
         self.assertNotEqual(first_dig, [0, 63, 0])
-        self.assertIn(first_dig, [step["pos"] for step in steps if step["op"] == "place"])
+        # The neighboring site shares the void at deep-pit foot height, so seal the shallower pit.
+        x, _, z = first_dig
+        cuts = [step["pos"] for step in steps if step["op"] == "dig"]
+        self.assertEqual(cuts[:2], [[x, 63, z], [x, 62, z]])
+        self.assertIn([x, 64, z], [step["pos"] for step in steps if step["op"] == "place"])
         self.assertEqual(w.blocks[(0, 63, 0)], "grass_block")
 
     def test_surface_move_timeout_blocks_the_failed_route(self) -> None:
@@ -1945,8 +1952,12 @@ class NightShelterSkillTests(unittest.TestCase):
         # Both remote route targets must have a shelter plan before the path budget is exercised.
         for x, y, z, dx, dz in ((3, 68, 0, 0, 1), (0, 67, -3, 0, -1)):
             blocks.update({(x, y - depth, z): "dirt" for depth in (2, 3, 4)})
+            blocks.update({(x + sx, y - depth, z + sz): "dirt"
+                           for sx, sz in ((1, 0), (-1, 0), (0, 1), (0, -1)) for depth in (2, 3)})
             blocks.update({(x + n * dx, y - 4 + n, z + n * dz): "dirt" for n in (1, 2, 3)})
             blocks[(x + dx, y - 1, z + dz)] = "dirt"  # side face for the seal
+        # Preserve the solid east wall at the western short-drop landing.
+        blocks[(-2, 61, 0)] = blocks[(-2, 62, 0)] = "dirt"
         return blocks
 
     def test_canopy_first_route_stalls_then_rechecks_and_seals_on_alternate(self) -> None:
