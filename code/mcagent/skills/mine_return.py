@@ -693,6 +693,40 @@ class MineTrailResume(NamedTuple):
     route: Sequence[Cell]
 
 
+class IronMineRouteMiss(Replan):
+    """An exact shaft failed after moving; do not start digging from that landing."""
+
+
+def checkpoint_iron_route(shaft: Mapping[str, Any]) -> list[Cell]:
+    from .mine_shaft import saved_shaft_route
+
+    entry, bottom = block_cell(shaft["entry"]), block_cell(shaft["lowest_pos"])
+    if shaft.get("route"):
+        route = saved_shaft_route(shaft)
+        return route if route and route[-1] == bottom else []
+    x, y, z = entry
+    dx, dz = shaft["heading"]
+    depth = y - bottom[1]
+    # Legacy checkpoints lack turns: only infer a straight tread per level, within world height.
+    if not (0 < depth < 384 and (dx, dz) in CARDINALS
+            and (x + dx * depth, z + dz * depth) == (bottom[0], bottom[2])):
+        return []
+    return [(x + dx * i, y - i, z + dz * i) for i in range(depth + 1)]
+
+
+def _iron_stair_runs(route: Sequence[Cell], start: int, stop: int) -> Iterator[tuple[int, int]]:
+    while start < stop:
+        dx, dy, dz = (b - a for a, b in zip(route[start], route[start + 1]))
+        end = start + 1
+        while end < min(stop, start + _IRON_REENTRY_HOP):
+            x, y, z = route[end]
+            if route[end + 1] != (x + dx, y + dy, z + dz):
+                break
+            end += 1
+        yield start, end
+        start = end
+
+
 def iron_reentry_stance_safe(st: dict) -> bool:
     hostile = st.get("nearest_hostile")
     dist = hostile.get("dist") if isinstance(hostile, Mapping) else None
@@ -729,27 +763,32 @@ def resume_iron_mine_trail(
 ) -> Generator[dict, None, MineTrailResume | None]:
     """Recheck a dry route to known ore or an exact (entry, bottom) pair."""
     log = _trail_log(state)
-    if log is None or not iron_reentry_stance_safe(status) or state.is_in_sealed_shelter():
+    if not iron_reentry_stance_safe(status) or state.is_in_sealed_shelter():
+        return None
+    if log is None and shaft is None:
         return None
     cur: Point3 = tuple(status["pos"])
-    cur_cell = block_cell(cur)
-    scope, epoch = log.scope, ex._preempt_epoch
+    scope, epoch = state.world_scope(), ex._preempt_epoch
     dim = scope[0]
     memo = memo_for(state)
     now = monotonic()
     best = None
     trail = None
-    for candidate in log.trails if shaft is None else reversed(log.trails):
-        if not candidate.dry_reentry or candidate.resume_after > now:
+    matched = False
+    trails = log.trails if log is not None else ()
+    for candidate in trails if shaft is None else reversed(trails):
+        if not candidate.dry_reentry:
             continue
         entry, tail = candidate.waypoints[0], candidate.waypoints[-1]
+        if shaft is not None:
+            if (block_cell(entry), block_cell(tail)) != shaft:
+                continue
+            matched = True
         if excluded_entry == block_cell(entry):
             card_hit("C-463", "恢复会话内铁矿轨迹时跳过冷却中的旧井口")
             continue
-        if shaft is not None and (block_cell(entry), block_cell(tail)) != shaft:
-            continue
         entry_dist = math.dist(cur, entry)
-        if ((shaft is None and entry_dist > _IRON_REENTRY_RADIUS)
+        if (candidate.resume_after > now or (shaft is None and entry_dist > _IRON_REENTRY_RADIUS)
                 or is_hop_cluster_blocked(state, entry, dimension=dim)
                 or any((x // 16, z // 16) in flooded_chunks for x, _, z in map(block_cell, candidate.waypoints))):
             continue
@@ -761,8 +800,40 @@ def resume_iron_mine_trail(
         candidate.ore_target = ore[0] if ore else None
         if ore is not None and (best is None or (ore[1], entry_dist) < best):
             best, trail = (ore[1], entry_dist), candidate
-    if trail is None:
+    if trail is not None:
+        return (yield from _follow_iron_mine_trail(ex, state, status, trail, shaft, flooded_chunks, scope, epoch))
+    if shaft is None or matched:  # A persisted route must not bypass the live route's cooldown.
         return None
+    primary = memo.get_mine_shaft(dimension=dim)
+    if primary is None or (block_cell(primary["entry"]), block_cell(primary["lowest_pos"])) != shaft:
+        return None
+    entry, _ = shaft
+    route = checkpoint_iron_route(primary)
+    if (not route or entry == excluded_entry or is_hop_cluster_blocked(state, entry, dimension=dim)
+            or any((x // 16, z // 16) in flooded_chunks for x, _, z in route)):
+        return None
+    waypoints = [(x + 0.5, float(y), z + 0.5) for x, y, z in route]
+    trail = _MineTrail(waypoints, now, return_end=None)
+    try:
+        return (yield from _follow_iron_mine_trail(
+            ex, state, status, trail, shaft, flooded_chunks, scope, epoch, recovered_route=route,
+        ))
+    finally:
+        # Only expose the prefix actually verified and reached, never a guessed or blocked tail.
+        if trail.return_end is not None and trail.return_end > 0 and record_mine_trail(
+            state, waypoints[:trail.return_end + 1], scope=scope, dry_descent=True, surface_entry=True,
+        ):
+            card_hit("C-540", "重启后从主井档案核验并恢复已到达的干燥矿梯")
+
+
+def _follow_iron_mine_trail(
+    ex: Executor, state: State, status: dict, trail: _MineTrail, shaft: tuple[Cell, Cell] | None,
+    flooded_chunks: Collection[tuple[int, int]], scope: tuple[str, int, int], epoch: int, *,
+    recovered_route: Sequence[Cell] = (),
+) -> Generator[dict, None, MineTrailResume | None]:
+    cur: Point3 = tuple(status["pos"])
+    cur_cell = block_cell(cur)
+    dim = scope[0]
 
     target = trail.ore_target if shaft is None else None
     if shaft is None and (target is None or is_underground_in_mine(ex, state)):
@@ -771,7 +842,7 @@ def resume_iron_mine_trail(
     if target is not None:
         name = _probe_name(ex, target, force=True)
         if name and name not in ores:
-            memo.mark_depleted(target, dimension=dim, category="iron_ore")
+            memo_for(state).mark_depleted(target, dimension=dim, category="iron_ore")
             return None
 
     def check_context() -> None:
@@ -794,9 +865,19 @@ def resume_iron_mine_trail(
         # Only fall through to normal shaft selection from the original cell.
         if block_cell(after["pos"]) == cur_cell:
             return None
-        raise Replan(f"旧铁矿阶梯到 {pos} 受阻，停止下降并重新规划")
+        error = IronMineRouteMiss if shaft is not None else Replan
+        raise error(f"旧铁矿阶梯到 {pos} 受阻，停止下降并重新规划")
 
-    route = list(map(block_cell, trail.waypoints))
+    route = recovered_route or list(map(block_cell, trail.waypoints))
+
+    def check_recovered_exit(index: int) -> bool:
+        if recovered_route:
+            for begin, end in _iron_stair_runs(route, 0, index):
+                dry = _dry_reentry_cells(ex, route[begin], route[begin + 1:end + 1])
+                check_context()
+                if not dry:
+                    return False
+        return True
 
     def approach(index: int, *, short: bool = False) -> Generator[dict, None, dict | None]:
         wp = trail.waypoints[index]
@@ -825,11 +906,15 @@ def resume_iron_mine_trail(
             status = checked_status()
             if block_cell(status["pos"]) != cur_cell:
                 return route_miss(status, cur_cell)
+            if not check_recovered_exit(i):
+                return route_miss(status, cur_cell)
+            if recovered_route:
+                trail.return_end = i
         elif (abs(cur[1] - bottom[1]) <= 1
               and math.dist(cur, trail.waypoints[-1]) <= _IRON_BOTTOM_APPROACH_RADIUS):
             if (cur_cell[0] // 16, cur_cell[2] // 16) in flooded_chunks:
                 return None
-            dry = _dry_reentry_cells(ex, bottom, ())
+            dry = check_recovered_exit(len(route) - 1) and _dry_reentry_cells(ex, bottom, ())
             check_context()
             if not dry:
                 return route_miss(status, bottom)
@@ -843,14 +928,7 @@ def resume_iron_mine_trail(
                 return None
             approach_entry = True
 
-    while i < len(route) - 1:
-        dx, dy, dz = (b - a for a, b in zip(route[i], route[i + 1]))
-        end = i + 1
-        while end < min(len(route) - 1, i + _IRON_REENTRY_HOP):
-            x, y, z = route[end]
-            if route[end + 1] != (x + dx, y + dy, z + dz):
-                break
-            end += 1
+    for i, end in _iron_stair_runs(route, i, len(route) - 1):
         steps = route[i + 1:end + 1]
         dry = _dry_reentry_cells(ex, route[i], steps)
         check_context()
@@ -886,7 +964,6 @@ def resume_iron_mine_trail(
             return route_miss(status, route[end])
         if shaft is None or end < len(route) - 1:
             trail.return_end = end
-        i = end
 
     if shaft is not None:
         if block_cell(status["pos"]) != route[-1]:
@@ -902,7 +979,7 @@ def resume_iron_mine_trail(
     else:
         if target is not None and (name := _probe_name(ex, target, force=True)) not in ores:
             if name:
-                memo.mark_depleted(target, dimension=dim, category="iron_ore")
+                memo_for(state).mark_depleted(target, dimension=dim, category="iron_ore")
             trail.ore_target = None
         check_context()
     yield rec("iron_mine_resume", pos=list(status["pos"]), entry=route[0], target=target)

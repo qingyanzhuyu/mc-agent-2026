@@ -43,9 +43,9 @@ from .items import (
     bare, best_pickaxe,
 )
 from .mine_return import (
-    _dry_reentry_cells, _reference_surface_y, _stair_edge, continuing_dry_descent,
-    has_open_mine_ceiling, iron_reentry_stance_safe, is_in_known_mine, is_underground_in_mine,
-    recorded_mine_waypoints, resume_iron_mine_trail, return_to_surface_from_mine,
+    IronMineRouteMiss, _dry_reentry_cells, _reference_surface_y, _stair_edge, checkpoint_iron_route,
+    continuing_dry_descent, has_open_mine_ceiling, iron_reentry_stance_safe, is_in_known_mine,
+    is_underground_in_mine, recorded_mine_waypoints, resume_iron_mine_trail, return_to_surface_from_mine,
 )
 from .mine_return import _entry_cooling as trail_entry_cooling
 from .mine_shaft import (
@@ -1290,7 +1290,8 @@ def _near_high_shaft(state: State, shaft: dict | None, cur: Cell) -> bool:
         return False
     return (math.dist(cur, shaft["entry"]) <= 64 or math.dist(cur, shaft["lowest_pos"]) <= 8
             or (shaft["lowest_y"] <= cur[1] <= shaft["entry"][1]
-                and cur in shaft_waypoints(state, shaft, target_y=shaft["lowest_y"])))
+                and (cur in shaft_waypoints(state, shaft, target_y=shaft["lowest_y"])
+                     or (not shaft.get("route") and cur in checkpoint_iron_route(shaft)))))
 
 
 def _high_iron_context(state: State, cur: Cell) -> bool:
@@ -2536,18 +2537,26 @@ class SmeltIron(Skill):
             st0 = state.refresh_status(ex.client, max_age_s=0)
             _check_ore_context(ex, state, prospect_epoch, trail_scope)
         resumed = None
+        displaced = None
         if not new_shaft and (not anchored_lease or primary_route is not None):
-            resumed = yield from resume_iron_mine_trail(
-                ex, state, st0, excluded=excluded.points - excluded.walk_failed, flooded_chunks=flooded_chunks,
-                excluded_entry=avoid_entry, shaft=primary_route,
-            )
+            try:
+                resumed = yield from resume_iron_mine_trail(
+                    ex, state, st0, excluded=excluded.points - excluded.walk_failed, flooded_chunks=flooded_chunks,
+                    excluded_entry=avoid_entry, shaft=primary_route,
+                )
+            except IronMineRouteMiss as err:
+                displaced = err
         if primary_route is not None and resumed is None:
-            raise EnvBlocked(
-                "未确认干燥原井路径，保留高海拔矿井，不在井口重开",
-                missing_predicate="reachable_iron_route",
-                searched_volume=f"当前位置 {cur} 至原井底 {primary_route[1]}",
-                wake_on="cell_or_inventory_changed",
-            )
+            _check_ore_context(ex, state, prospect_epoch, trail_scope)
+            if not iron_reentry_stance_safe(st0) or state.is_in_sealed_shelter():
+                raise EnvBlocked("井口续探等待安全落脚", missing_predicate="safe_iron_stance",
+                                 searched_volume=f"当前位置 {cur}", wake_on="cooldown", retry_after_s=30.0)
+            bypassed_entry = avoid_entry = primary_route[0]
+            cool_shaft_entry(state, bypassed_entry, dimension=dim)
+            card_hit("C-540", "原高井复核失败，暂避井口并允许另选探矿起点")
+            if displaced is not None:
+                raise _iron_route_blocked(cur, bypassed_entry, "原井中途受阻，保留已核验回程") from displaced
+            primary_route = existing_shaft = None
         if resumed is not None:
             st0 = resumed.status
             resume_target, resume_route = resumed.target, resumed.route
@@ -2561,6 +2570,12 @@ class SmeltIron(Skill):
         start = block_cell(cur0)
         start_y = start[1]
         start_chunk = (start[0] // 16, start[2] // 16)
+        cooled_high_entry = bypassed_entry if bypassed_entry is not None and bypassed_entry[1] >= _HIGH_SHAFT_Y else None
+        cooled_high_route = set(saved_route or checkpoint_iron_route(primary)) if cooled_high_entry is not None else set()
+        cooled_high_columns = {(x, z) for x, _, z in cooled_high_route}
+        if (cooled_high_entry is not None and start[1] < cooled_high_entry[1]
+                and (start in cooled_high_route or start == block_cell(primary["lowest_pos"]))):
+            raise _iron_route_blocked(start, cooled_high_entry, "当前仍在暂避的原井阶梯，先退出")
 
         def _check_blocked_chunk(chunk: tuple[int, int]) -> None:
             if chunk in flooded_chunks:
@@ -2682,6 +2697,7 @@ class SmeltIron(Skill):
             return (y >= SURFACE_RETRY_Y and (x, z) not in excluded_starts
                     and not _iron_route_cooling(state, cell, dim)
                     and cell != avoid_entry
+                    and (x, z) not in cooled_high_columns
                     and math.hypot(x - surface_origin[0], z - surface_origin[2]) >= 3
                     and chunk not in flooded_chunks and chunk not in exhausted_shafts)
 
@@ -2875,6 +2891,8 @@ class SmeltIron(Skill):
                     cuts = [cut for cut in cuts if cut not in sealed]
                 shaft_steps = completed_steps - shaft_start_step
                 start_excluded = shaft_steps == 0 and (start[0], start[2]) in excluded_starts
+                at_cooled_entry = cooled_high_entry is not None and (x, z) == (cooled_high_entry[0], cooled_high_entry[2])
+                start_excluded |= at_cooled_entry
                 available, cooled_hops = [], []
                 for cut in cuts:
                     iron_cooling = _iron_route_cooling(state, cut, dim)
@@ -2942,6 +2960,8 @@ class SmeltIron(Skill):
                             ex, state, status, eligible_surface_start, attempted_starts,
                         )
                         if new_start is None:
+                            if at_cooled_entry:
+                                raise _iron_route_blocked(origin, cooled_high_entry, "旧井口附近未找到安全的新起点")
                             local_blocked = True
                             break
                         if shaft_steps:

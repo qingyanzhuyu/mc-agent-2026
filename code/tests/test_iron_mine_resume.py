@@ -1,10 +1,13 @@
 """Re-enter a recorded dry mine after smelt_iron has been redispatched at the surface."""
 import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
 
 from mcagent.client import ApiError
-from mcagent.runtime import Replan
+from mcagent.runtime import EnvBlocked, Replan
 from mcagent.skills.iron import SmeltIron, _session_excluded_for
-from mcagent.skills.mine_return import record_mine_trail, resume_iron_mine_trail, return_to_surface_from_mine
+from mcagent.skills.mine_return import MINE_TRAILS, record_mine_trail, resume_iron_mine_trail, return_to_surface_from_mine
+from mcagent.skills.mine_shaft import shaft_entry_cooling
 from mcagent.skills.nav import _HOP_BLACKLIST, _hop_cluster
 from mcagent.skills.sightline import block_cell
 from mcagent.skills.testing import drive
@@ -73,6 +76,82 @@ def through_first_cut(ex, state):
 
 
 class IronMineResumeTests(unittest.TestCase):
+    def restart_with_shaft(self, world, *, entry=ENTRY, route=(), start=SURFACE):
+        _, old_state = world.session()
+        memo_for(old_state).set_mine_shaft(entry, lowest_pos=TAIL, route=list(map(block_cell, route)))
+        with TemporaryDirectory() as tmp:
+            checkpoint = Path(tmp) / "world.json"
+            memo_for(old_state).save_checkpoint(checkpoint)
+            world.st["pos"] = list(start)
+            ex, state = world.session()
+            self.assertTrue(memo_for(state).load_checkpoint(checkpoint))
+        self.assertNotIn(state, MINE_TRAILS)
+        world.calls.clear()
+        return ex, state
+
+    def test_restart_resumes_turned_checkpoint_or_legacy_straight_stair(self):
+        for saved in (False, True):
+            with self.subTest(saved=saved):
+                world = ResumeWorld()
+                entry = (0.5, 96.0, -0.5) if saved else ENTRY
+                world.blocks[(0, 95, -1)] = "stone"
+                route = [entry, *TRAIL] if saved else []
+                ex, state = self.restart_with_shaft(world, entry=entry, route=route)
+                excluded = _session_excluded_for(world, state)
+                excluded.points.add(ORE)
+                excluded.walk_failed.add(ORE)
+
+                steps = through_first_cut(ex, state)
+
+                moves = [tuple(step["pos"]) for step in steps if step["op"] == "move_to"]
+                self.assertEqual(moves[0], entry)
+                if saved:
+                    self.assertIn(ENTRY, moves[1:-1])
+                self.assertEqual(moves[-1], TAIL)
+                self.assertEqual(tuple(steps[-1]["pos"]), FIRST_CUT)
+
+    def test_stale_checkpoint_backs_off_and_prospects_from_a_different_column(self):
+        for start in (SURFACE, ENTRY):
+            with self.subTest(start=start):
+                world = ResumeWorld()
+                world.blocks[block_cell(TRAIL[2])] = "water"
+                ex, state = self.restart_with_shaft(world, route=TRAIL, start=start)
+
+                steps = through_first_cut(ex, state)
+
+                self.assertEqual(tuple(steps[-1]["pos"]), (1, 97, 5))
+                moves = [tuple(step["pos"]) for step in steps if step["op"] == "move_to"]
+                self.assertEqual(moves, [SURFACE] if start == ENTRY else [])
+                self.assertTrue(shaft_entry_cooling(state, ENTRY, dimension="overworld"))
+                self.assertEqual(memo_for(state).get_mine_shaft()["route"], [list(block_cell(p)) for p in TRAIL])
+
+    def test_restart_on_middle_tread_does_not_descend_past_an_unverified_exit(self):
+        world = ResumeWorld()
+        world.blocks[block_cell(TRAIL[2])] = "water"
+        ex, state = self.restart_with_shaft(world, route=TRAIL, start=TRAIL[4])
+
+        for _ in range(2):
+            with self.assertRaises(EnvBlocked) as blocked:
+                through_first_cut(ex, state)
+            self.assertEqual(blocked.exception.wake_on, "chunk_moved")
+        self.assertTrue(shaft_entry_cooling(state, ENTRY, dimension="overworld"))
+        self.assertFalse(any(op in ("move_to", "dig") for op, _ in world.calls))
+
+    def test_checkpoint_descent_stall_preserves_only_reached_return_prefix(self):
+        world = ResumeWorld()
+        ex, state = self.restart_with_shaft(world, route=TRAIL)
+        world.refuse = TRAIL[8]
+
+        with self.assertRaises(Replan):
+            through_first_cut(ex, state)
+
+        self.assertEqual(tuple(state.pos), TRAIL[4])
+        self.assertTrue(shaft_entry_cooling(state, ENTRY, dimension="overworld"))
+        steps = drive(return_to_surface_from_mine(ex, state, max_climb_steps=0), ex)
+        self.assertTrue(steps)
+        self.assertTrue(all(tuple(step["pos"]) in TRAIL[:5] for step in steps))
+        self.assertEqual(tuple(state.pos), ENTRY)
+
     def test_extending_underground_uses_retained_surface_prefix_only_with_dry_bridge(self):
         for wet in (False, True):
             with self.subTest(wet=wet):
