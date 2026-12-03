@@ -82,6 +82,42 @@ class NavControlTests(unittest.TestCase):
                 world = ScriptedWorld(blocks=floor() | bad)
                 self.assertEqual(self.run_flow(world, nav_control.control_step_to, target), (False, []))
 
+    def test_flat_walk_leaves_only_a_verified_shallow_start_edge(self):
+        start = (-25595.7, 70, 25612.7)
+        east = (-25594.5, 70, 25612.5)
+        west = (-25597.5, 70, 25612.5)
+        edge = (-25597, 69, 25612)
+        below = (-25597, 68, 25612)
+        edge_feet = (-25597, 70, 25612)
+        blocks = {(x, 69, z): "grass_block"
+                  for x in range(-25598, -25593) for z in (25612, 25613, 25614)}
+        blocks.update({edge: "air", below: "grass_block"})
+
+        world = ScriptedWorld(pos=start, blocks=blocks)
+        world.queue("control", at(east), {"released": True})
+        ok, records = self.run_flow(world, nav_control.control_step_to, east)
+        self.assertTrue(ok)
+        self.assertTrue(records[0]["forward"])
+        self.assertFalse(records[0].get("jump"))
+
+        for target, changes, protected in (
+            (east, {below: "air"}, None),
+            (east, {below: "water"}, None),
+            (east, {below: ""}, None),  # No observed block name.
+            (east, {edge: "water"}, None),
+            (east, {edge_feet: "oak_leaves"}, None),
+            (east, {(-25597, 71, 25612): "stone"}, None),
+            (east, {}, edge_feet),
+            (west, {}, None),
+            ((start[0], 70, 25613.5), {}, None),
+        ):
+            with self.subTest(target=target, changes=changes, protected=protected):
+                world = ScriptedWorld(pos=start, blocks=blocks | changes)
+                self.assertEqual(self.run_flow(
+                    world, nav_control.control_step_to, target,
+                    protected_fn=lambda cell: tuple(cell) == protected,
+                ), (False, []))
+
     def test_one_cell_walk_shortens_pulse_envelope_at_edge(self):
         world = ScriptedWorld(blocks={(0, 63, 0): "stone", (1, 63, 0): "stone"})
         world.queue("control", at((1.0, 64, 0.5)), at((1.5, 64, 0.5)), {"released": True})
