@@ -350,6 +350,42 @@ class DiamondTests(unittest.TestCase):
         self.assertEqual(world.blocks[(0, -54, 0)], "stone")
         world.assert_exhausted()
 
+    def test_descent_cuts_side_ore_without_pickup_moving_the_bot(self):
+        origin, landing = (0, 24, 0), (1, 23, 0)
+        start, dest = [0.5, 24.0, 0.5], [1.5, 23.0, 0.5]
+
+        def dig_ore(world, *, pos, collect, **kwargs):
+            result = _dig()(world, pos=pos)
+            if collect:
+                # Simulate the gateway chasing the drop into the newly cleared column.
+                world.st["pos"] = dest
+            return result
+
+        def descend(world, *, pos, **kwargs):
+            self.assertEqual(world.st["pos"], start)
+            world.st["pos"] = pos
+            return {"pos": pos}
+
+        for ore in ("coal_ore", "copper_ore", "iron_ore"):
+            with self.subTest(ore=ore):
+                world = DiamondWorld(items={IRON: 1}, held=IRON, picks={IRON: 20}, blocks={
+                    (0, 23, 0): "stone", (1, 22, 0): "stone",
+                    (1, 25, 0): "stone", (1, 24, 0): "stone", landing: ore,
+                })
+                world.st["pos"] = start
+                world.queue("dig", _dig(), _dig(), dig_ore)
+                world.queue("move_to", descend)
+                ex, state = world.session()
+
+                flow = MineDiamond()._cut_descent(
+                    ex, state, origin, [origin], {(0, 0)}, landing, lambda *args, **kwargs: None,
+                )
+                steps = drive(flow, ex)
+
+                self.assertEqual([row["op"] for row in steps], ["dig", "dig", "dig", "move_to"])
+                self.assertEqual(world.st["pos"], dest)
+                world.assert_exhausted()
+
     def _sealed_diamond_pit(self, *, cap="cobblestone", pick_uses=20):
         cap_pos = (0, -51, 0)
         blocks = {(x, y, z): "deepslate" for x in range(-3, 4)

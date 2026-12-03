@@ -1263,8 +1263,9 @@ class MineDiamond(Skill):
         def guard_descent_cut(cell):
             yield from before_dig(cell, cuts)
 
+        # Let the descent pass over drops; pickup pathfinding can leave origin mid-cut.
         dest, evidence = yield from mine_step(
-            ex, state, landing, allowed_picks=picks, after_dig=observe_cut,
+            ex, state, landing, allowed_picks=picks, collect_ores=(), after_dig=observe_cut,
             before_dig=guard_descent_cut if before_dig is not None else None,
         )
         if evidence:
@@ -1272,6 +1273,8 @@ class MineDiamond(Skill):
         after = _safe_status(ex, state, "overworld")
         if _cell(after["pos"]) != landing or not all(_standing(ex, cell) for cell in path[-2:]):
             raise Replan("下一级落脚或回程阶梯支撑未确认，停止下探")
+        if before_dig is None and any(name.endswith("_ore") for name in names):
+            card_hit("C-536", "有矿阶梯关闭挖掘内拾取并确认下阶落脚")
         return dest
 
     def _down_step(
