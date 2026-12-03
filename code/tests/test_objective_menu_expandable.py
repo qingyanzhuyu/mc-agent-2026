@@ -43,8 +43,8 @@ class ObjectiveMenuExpandableTests(unittest.TestCase):
 
     def test_missing_wood_does_not_bypass_combat_health_gate(self):
         combat_goals = {"deflect_arrow", "kill_a_mob", "shoot_arrow", "ol_betsy"}
-        # Give the ranged goals enough string, but leave the wood preparation unresolved.
-        self.state.set_inventory({"items": [{"name": "string", "count": 3}]})
+        # Supply string and ammo so the health gate is reached, but leave wood preparation unresolved.
+        self.state.set_inventory({"items": [{"name": "string", "count": 3}, {"name": "arrow", "count": 1}]})
         hostile = dict(id=1, name="spider", type="hostile", pos=[5.5, 64, 0.5], health=16)
         skeleton = dict(id=2, name="skeleton", type="hostile", pos=[0.5, 64, 12.5], health=20)
         self.set_health(7.2, hostile=hostile, nearby=(skeleton,))

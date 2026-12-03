@@ -19,6 +19,7 @@ from typing import Any, Callable, Collection, Mapping, Optional, Sequence
 from ..cardhit import card_hit
 from ..runtime import Replan, State, has_equipped_armor
 from ..skills import REGISTRY, bind_args
+from ..skills.combat import _HUNT_DISTANCE
 from ..skills.combat_materials import AMMO, crossbow_shot_ready, crossbow_wood_ready
 from ..skills.combat_scene import SKELETONS
 from ..skills.diamond import DIAMOND_ARMOR_ORDER, _already_has_gear, diamond_mining_supplied
@@ -45,7 +46,7 @@ from .diamond_push import (
     post_iron_core_active, post_iron_core_priority, side_target_confirmed_reachable,
 )
 from .goal_environment import goal_env_rank, goal_env_scope
-from .objective_opportunities import has_ominous_bottle_source, immediate_opportunity_ready
+from .objective_opportunities import has_ominous_bottle_source, immediate_opportunity_ready, nearby_hostile_observed
 from .pick_restore import iron_pick_restore_needed, iron_pick_restore_spec
 from .starter_skills import (
     can_afford_gear,
@@ -617,7 +618,7 @@ GOALS: tuple[GoalSpec, ...] = (
         budget_s=150.0,
         max_fails_per_ep=3,
         stop_loss=True,
-        est_cost_s=50.0,
+        est_cost_s=150.0,
         stage="graduated",
         editable_files=_COMBAT_EDITABLE,
     ),
@@ -2479,12 +2480,25 @@ def goal_opportunity_available(
         return True
     if goal.id == "adventuring_time":
         return not OverworldExpedition.blocked(state)
-    if (goal.id == "ol_betsy" and bare(state.st.get("dimension") or "overworld") == "overworld"
-            and _resolve_is_day(state) is True and not check_item_expr(state, _CROSSBOW_STOCK[0])
-            and not string_source_observed(state, memo_for(state) if memo is None else memo, is_day=True)):
-        card_hit("C-604", "白天缺弩和两根线，未见可采线索，暂不选扣下悬刀")
-        card_hit("C-612", "白天缺弩且无同层蜘蛛或矿井线索，暂缓扣下悬刀")
-        return False
+    if goal.id == "ol_betsy":
+        st = state.st
+        if (bare(st.get("dimension") or "overworld") == "overworld"
+                and not check_item_expr(state, _CROSSBOW_STOCK[0])):
+            resolved_day = _resolve_is_day(state)
+            memo = memo_for(state) if memo is None else memo
+            if not string_source_observed(state, memo, is_day=resolved_day):
+                if resolved_day is True:
+                    card_hit("C-604", "白天缺弩和两根线，未见可采线索，暂不选扣下悬刀")
+                    card_hit("C-612", "白天缺弩且无同层蜘蛛或矿井线索，暂缓扣下悬刀")
+                else:
+                    card_hit("C-760", "未确认白昼且缺弩缺线，无可采矿井线索，暂缓扣下悬刀")
+                return False
+        # Match the existing skeleton hunt fallback; other hostiles don't unlock it.
+        if not any(state.count(item) for item in AMMO) and not nearby_hostile_observed(
+            state, st, memo_for(state) if memo is None else memo, names=("skeleton",), radius=_HUNT_DISTANCE,
+        ):
+            card_hit("C-760", "弩无可用弹药且近场未见可猎取箭的骷髅，暂缓扣下悬刀")
+            return False
     if goal.id == "trade":
         st = state.st or {}
         village = village_lead(state, st, memo)
@@ -2891,6 +2905,7 @@ def effective_goal_cost(
     if not funded and goal.est_cost_without_items_s is not None:
         estimate = goal.est_cost_without_items_s
     cost = max(1.0, estimate)
+    using_estimate = True
     row = telemetry.get(goal.id) if telemetry else None
     if isinstance(row, Mapping):
         episodes = int(row.get("episodes", 0) or 0)
@@ -2900,8 +2915,13 @@ def effective_goal_cost(
             if hits > 0 and p50_s > 0.0:
                 hit_rate = float(row.get("hit_rate", 0.0) or 0.0)
                 cost = max(1.0, p50_s / max(0.15, hit_rate))
+                using_estimate = False
             elif episodes >= 3 and hits == 0:
                 cost *= 4.0
+    if goal.id == "ol_betsy" and (using_estimate or cost < estimate):
+        # Fast historical shots don't estimate the time to restock.
+        cost = max(cost, estimate)
+        card_hit("C-760", "弩射尚未备妥，采用至少 150 秒的备料成本")
     return min(cost, 15.0) if funded else cost
 
 

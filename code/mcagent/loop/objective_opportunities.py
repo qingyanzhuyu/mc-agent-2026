@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import math
-from typing import TYPE_CHECKING, Any, Mapping, Sequence
+from typing import TYPE_CHECKING, Any, Collection, Mapping, Sequence
 
 from ..cardhit import card_hit
 from ..runtime import Replan
@@ -67,11 +67,15 @@ def _has_hive_opportunity(goal: GoalSpec, state: State, status: Mapping[str, Any
     return not hive_opportunity_reason(goal, state, status, memo)
 
 
-def _has_skeleton_opportunity(state: State, status: Mapping[str, Any], memo: WorldResourceMemo) -> bool:
+def nearby_hostile_observed(
+    state: State, status: Mapping[str, Any], memo: WorldResourceMemo, *,
+    names: Collection[str], radius: float,
+) -> bool:
+    """Reuse a near-field hint; the eventual skill acquires its own target."""
     nearest = status.get("nearest_hostile")
-    if isinstance(nearest, Mapping) and bare(nearest.get("name")) in _ARROW_OPPORTUNITY_MOBS:
+    if isinstance(nearest, Mapping) and bare(nearest.get("name")) in names:
         dist = nearest.get("dist")
-        if type(dist) in (float, int) and 0 <= dist <= _DEFLECT_RADIUS:
+        if type(dist) in (float, int) and 0 <= dist <= radius:
             return True
     rows = memo.recent_objective_entities(state.world_scope(), max_age_s=20)
     if not rows:
@@ -80,8 +84,8 @@ def _has_skeleton_opportunity(state: State, status: Mapping[str, Any], memo: Wor
         origin = feet_pos(status)
     except Replan:
         return False
-    return any(_live_hostile(row) and bare(row.get("name")) in _ARROW_OPPORTUNITY_MOBS
-               and math.dist(origin, row["pos"]) <= _DEFLECT_RADIUS for row in rows)
+    return any(_live_hostile(row) and bare(row.get("name")) in names
+               and math.dist(origin, row["pos"]) <= radius for row in rows)
 
 
 def immediate_opportunity_ready(goal_id: str, state: State, status: Mapping[str, Any], memo: WorldResourceMemo) -> bool:
@@ -100,7 +104,9 @@ def immediate_opportunity_ready(goal_id: str, state: State, status: Mapping[str,
     if goal_id not in IMMEDIATE_OPPORTUNITY_GOALS:
         return False
     if goal_id == "deflect_arrow":
-        return bool(state.count("shield") and _has_skeleton_opportunity(state, status, memo))
+        return bool(state.count("shield") and nearby_hostile_observed(
+            state, status, memo, names=_ARROW_OPPORTUNITY_MOBS, radius=_DEFLECT_RADIUS,
+        ))
     dim = state.world_scope()[0]
     try:
         origin = feet_pos(status)
@@ -155,7 +161,9 @@ def local_opportunity_reason(
     if goal.id == "deflect_arrow" and goal.skill == DeflectSkeletonArrow.name:
         health = status.get("health")
         if (type(health) in (int, float) and math.isfinite(health) and health >= MIN_COMBAT_HEALTH
-                and not _has_skeleton_opportunity(state, status, memo)):
+                and not nearby_hostile_observed(
+                    state, status, memo, names=_ARROW_OPPORTUNITY_MOBS, radius=_DEFLECT_RADIUS,
+                )):
             card_hit("C-335", "未观察到骷髅，挂起 deflect_arrow")
             if not state.count("shield"):
                 card_hit("C-721", "无盾且未观察到骷髅，挂起 deflect_arrow")

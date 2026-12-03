@@ -52,6 +52,7 @@ from mcagent.loop.goals import (
     DEFAULT_CAMPAIGN_STAGES,
     OFFICIAL_CAMPAIGN_STAGES,
     effective_goal_cost,
+    goal_opportunity_available,
     is_goal_stopped_out,
     rank_actionable_goals,
     resolve_active_goals,
@@ -556,6 +557,67 @@ class RankingTelemetryStopLossAndLlmHintTests(unittest.TestCase):
         without_source = weight()
         memo.record_landmark("mineshaft", (7, 31, 0))
         self.assertAlmostEqual(without_source, weight() * 0.05)
+
+    def test_night_betsy_needs_a_local_mineshaft_when_short_on_string(self):
+        state = self._empty_state()
+        state.set_status({**state.st, "dimension": "overworld", "is_day": False, "on_ground": True})
+        goal = GOAL_MAP["ol_betsy"]
+        ledger = (GOAL_MAP["plant_seed"], GOAL_MAP["smelt_iron"], goal)
+        stock = [{"name": "stone_sword", "count": 1}, {"name": "stone_pickaxe", "count": 1}]
+        state.set_inventory({"items": stock})
+        self.assertFalse(goal_opportunity_available(goal, state))
+        menu, _ = collect_objective_candidates(
+            state, ledger=ledger, completed_advs={"minecraft:story/smelt_iron"},
+        )
+        self.assertNotIn(goal.id, {candidate.goal_id for candidate in menu})
+
+        state.set_inventory({"items": [*stock, {"name": "arrow", "count": 1}]})
+        memo = memo_for(state)
+        memo.record_objective_entities(state.world_scope(), [
+            {"id": 1, "type": "hostile", "name": "spider", "pos": [8.5, 64, 0.5], "health": 16},
+        ])
+        self.assertFalse(goal_opportunity_available(goal, state))
+        memo.record_landmark("mineshaft", (7, 64, 0))
+        self.assertTrue(goal_opportunity_available(goal, state))
+
+    def test_unloaded_crossbow_needs_a_nearby_arrow_hunt(self):
+        state = self._empty_state()
+        state.set_status({**state.st, "dimension": "overworld", "is_day": False, "on_ground": True})
+        state.set_inventory({"items": [
+            {"name": "crossbow", "count": 1}, {"name": "stone_sword", "count": 1},
+        ]})
+        goal = GOAL_MAP["ol_betsy"]
+        memo = memo_for(state)
+        memo.record_landmark("mineshaft", (7, 64, 0))  # A string lead does not provide ammunition.
+        for nearest, expected in (
+            (None, False),
+            ({"name": "pillager", "dist": 8.0}, False),
+            ({"name": "skeleton", "dist": 18.0}, False),
+            ({"name": "minecraft:skeleton", "dist": 8.0}, True),
+        ):
+            with self.subTest(nearest=nearest):
+                state.set_status({**state.st, "nearest_hostile": nearest})
+                self.assertEqual(goal_opportunity_available(goal, state), expected)
+
+        state.set_status({**state.st, "nearest_hostile": {"name": "zombie", "dist": 7.0}})
+        memo.record_objective_entities(state.world_scope(), [
+            {"id": 1, "type": "hostile", "name": "skeleton", "pos": [8.5, 64, 0.5], "health": 20},
+        ])
+        self.assertTrue(goal_opportunity_available(goal, state))
+
+    def test_betsy_uses_prep_cost_until_a_shot_is_ready(self):
+        state = self._empty_state()
+        state.set_status({**state.st, "dimension": "overworld", "is_day": False, "on_ground": True})
+        goal = GOAL_MAP["ol_betsy"]
+        telemetry = {goal.id: {"episodes": 4, "hits": 4, "hit_rate": 1.0, "p50_elapsed_s": 25.0}}
+        self.assertGreaterEqual(effective_goal_cost(goal, state=state), 150.0)
+        self.assertGreaterEqual(effective_goal_cost(goal, telemetry, state=state), 150.0)
+
+        state.set_inventory({"items": [
+            {"name": "crossbow", "count": 1}, {"name": "firework_rocket", "count": 1},
+        ]})
+        self.assertTrue(goal_opportunity_available(goal, state))
+        self.assertEqual(effective_goal_cost(goal, telemetry, state=state), 25.0)
 
     def test_crossbow_tactics_smelt_missing_iron_but_do_not_recraft_a_carried_crossbow(self):
         state = self._empty_state()
