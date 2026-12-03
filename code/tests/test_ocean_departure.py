@@ -11,6 +11,7 @@ from mcagent.planner.skill_choice import resolve_choice
 from mcagent.runtime import EnvBlocked, Replan
 from mcagent.skills import ocean_departure
 from mcagent.skills import REGISTRY
+from mcagent.skills.base import failure
 from mcagent.skills.ocean_departure import DepartOceanSpawn
 from mcagent.skills.terrain_view import TerrainView
 from mcagent.skills.testing import GridWorld, drive
@@ -110,6 +111,42 @@ class Ocean(GridWorld):
             return {"pos": self.st["pos"]}
         yaw = keys["yaw"]
         return self._arrive(x - 2 * math.sin(yaw), z - 2 * math.cos(yaw))
+
+
+class HitOcean(Ocean):
+    def __init__(self, *, hp=14, hit_again=False):
+        super().__init__({(74, 65, 0): "oak_log"}, beach=True, islet_radius=-1)
+        self.st.update(pos=[0.5, 62.8, 0.5], in_water=True, on_ground=False)
+        self.hit_hp = hp
+        self.hit_again = hit_again
+        self.action_starts = []
+
+    def session(self):
+        ex, state = super().session()
+        ocean_departure._search(state).departed = True
+        return ex, state
+
+    def get_entities(self, radius=32, types=None):
+        mob = {"name": "skeleton", "pos": [14.0, 62.8, 0.5]}
+        # It only appears after the first action, east of the post-hit position.
+        return {"entities": [mob] if len(self.calls) == 1 and (types is None or mob["name"] in types) else []}
+
+    def move_to(self, x, z, **args):
+        self.action_starts.append(tuple(self.st["pos"]))
+        if not self.calls:
+            self.calls.append(("move_to", {"x": x, "z": z, **args}))
+            self._arrive(10.5, 0.5)
+            self.st["health"] = self.hit_hp
+            raise ApiError("interrupted", "hit in water", {"cause": "hurt", "health": self.hit_hp})
+        return super().move_to(x, z, **args)
+
+    def control(self, **keys):
+        self.action_starts.append(tuple(self.st["pos"]))
+        result = super().control(**keys)
+        if len(self.calls) == 2 and self.hit_again:
+            self.st["health"] = 10
+            result.update(interrupted_by="hurt", health=10)
+        return result
 
 
 class OceanDepartureTests(unittest.TestCase):
@@ -363,6 +400,92 @@ class OceanDepartureTests(unittest.TestCase):
         self.assertGreater(abs(control[1]["yaw"]), 0.1)
         self.assertLess(state.pos[2], 0.5)
         choice.skill.abort()
+
+    def test_close_drowned_blocks_toward_but_not_away_or_across(self):
+        pos = (0.5, 62.8, 0.5)
+        threats = [(4.0, 61, 0.5)]
+        for (dx, dz), allowed in (((1, 0), False), ((-1, 0), True), ((0, -1), True), ((0, 1), True)):
+            with self.subTest(direction=(dx, dz)):
+                self.assertEqual(ocean_departure._avoid_drowned(dx, dz, pos, threats, 24), allowed)
+
+    def test_blind_departure_can_swim_across_a_close_drowned(self):
+        world = Ocean(islet_radius=-1)
+        world.st.update(pos=[0.5, 62.8, 0.5], in_water=True, on_ground=False)
+        world.drowned = [(0.5, 61, -3.0)]
+        ex, state = world.session()
+        ocean_departure._search(state).departed = True
+        with patch.object(ocean_departure, "time", SimpleNamespace(
+            monotonic=lambda: 360.0 if world.calls else 0.0,
+        )):
+            with self.assertRaisesRegex(Replan, "360 秒"):
+                drive(DepartOceanSpawn(), ex, state)
+        self.assertGreater(abs(state.pos[0] - 0.5), 20)
+        self.assertAlmostEqual(state.pos[2], 0.5)
+
+    def test_first_ocean_hit_sprints_away_and_delays_pathfinding(self):
+        world = HitOcean()
+        ex, state = world.session()
+        drive(DepartOceanSpawn(), ex, state)
+
+        name, keys = world.calls[1]
+        self.assertEqual(name, "control")
+        self.assertTrue(keys["forward"] and keys["jump"] and keys["sprint"])
+        self.assertEqual(keys["ms"], 1200)
+        self.assertIn("hurt", keys["stop_on"])
+        x0, _, z0 = world.action_starts[1]
+        x1, _, z1 = world.action_starts[2]
+        self.assertLess(x1, x0)  # Away from the fresh skeleton, not toward the log cue.
+        self.assertGreater(abs(z1 - z0), 1.0)  # Prefer a lateral escape to a 180° retreat.
+
+        path_retry = next(i for i, (op, _) in enumerate(world.calls) if i >= 2 and op == "move_to")
+        traveled = sum(math.dist(a[::2], b[::2]) for a, b in
+                       zip(world.action_starts[1:path_retry], world.action_starts[2:path_retry + 1]))
+        self.assertGreaterEqual(traveled + 1e-9, 16)
+        self.assertLess(traveled, 18.001)
+        self.assertTrue(state.st["on_ground"])
+        self.assertGreaterEqual(state.pos[0], 65)
+
+    def test_low_health_or_second_ocean_hit_hands_off_the_hurt(self):
+        for hp, hit_again, expected_ops in ((5, False, ["move_to"]), (14, True, ["move_to", "control"])):
+            with self.subTest(hp=hp, hit_again=hit_again):
+                world = HitOcean(hp=hp, hit_again=hit_again)
+                ex, state = world.session()
+                with self.assertRaises(Replan) as failure_info:
+                    drive(DepartOceanSpawn(), ex, state)
+                self.assertEqual([name for name, _ in world.calls], expected_ops)
+                code, extra = failure(failure_info.exception)
+                self.assertEqual(code, "interrupted")
+                self.assertEqual(extra.get("cause", extra.get("interrupted_by")), "hurt")
+
+    def test_ocean_hit_does_not_sprint_through_a_blocked_water_lane(self):
+        world = HitOcean()
+        world.sand_height = lambda x, z: 63 if x == 9 or not -1 <= z <= 1 else 0
+        ex, state = world.session()
+        with self.assertRaisesRegex(Replan, "没有已观测的开阔水面退路"):
+            drive(DepartOceanSpawn(), ex, state)
+        self.assertEqual([name for name, _ in world.calls], ["move_to"])
+
+    def test_ocean_hit_does_not_sprint_after_safety_takes_over(self):
+        for takeover in ("epoch", "safe_mode", "critical_hp"):
+            with self.subTest(takeover=takeover):
+                world = HitOcean()
+                ex, state = world.session()
+                query = world.get_entities
+
+                def observe(**args):
+                    if world.calls:
+                        if takeover == "epoch":
+                            ex._preempt_epoch += 1
+                        elif takeover == "safe_mode":
+                            state.safe_mode_until = time.monotonic() + 60
+                        else:
+                            world.st["health"] = 6
+                            state.set_status(world.status())
+                    return query(**args)
+
+                with patch.object(world, "get_entities", side_effect=observe), self.assertRaises(Replan):
+                    drive(DepartOceanSpawn(), ex, state)
+                self.assertEqual([name for name, _ in world.calls], ["move_to"])
 
     def test_low_oxygen_gets_vertical_control_before_more_swimming(self):
         world = Ocean()

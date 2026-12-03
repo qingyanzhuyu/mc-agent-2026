@@ -38,6 +38,9 @@ _ICE_RING = _OPEN | {*_SEA_ICE, "snow"}
 _MAX_S, _MAX_DISTANCE, _LEG_MIN = 360, 600, 160
 _MISS_CODES = {"path_not_found", "stalled", "timeout", "unreachable", "unreachable_recent"}
 _STOP = ("hurt", "death")
+_SEA_HOSTILES = ("drowned", "skeleton", "zombie", "phantom")
+_THREAT_CLEARANCE = 5.0
+_DODGE_MS, _DODGE_PATH_DELAY = 1200, 16
 
 
 @dataclass
@@ -271,28 +274,65 @@ def _clear_up(view, pos):
     return all(names.get(cell) in _OPEN or is_water_block(names.get(cell)) for cell in cells)
 
 
-def _avoid_drowned(dx, dz, pos, threats, dist):
+def _threats(client):
+    threats = []
+    for row in client.get_entities(radius=12, types=_SEA_HOSTILES)["entities"]:
+        name = bare(row.get("name"))
+        if name in _SEA_HOSTILES and (pos := _position(row)) is not None:
+            threats.append(pos)
+            if name != "drowned":
+                card_hit("C-573", "将沿岸骷髅、僵尸或幻翼纳入航线避让")
+    return threats
+
+
+def _avoid_drowned(dx, dz, pos, threats, reach):
     for x, _, z in threats:
         x, z = x - pos[0], z - pos[2]
-        fwd = x * dx + z * dz
-        if fwd <= 0:  # Already swimming away from this mob.
+        dot = x * dx + z * dz
+        if dot <= 0:  # The closest point is here; distance increases once we swim.
             continue
-        t = min(dist, fwd)
-        if math.hypot(x - dx * t, z - dz * t) < 5:
+        t = min(reach, dot)
+        if math.hypot(x - dx * t, z - dz * t) < _THREAT_CLEARANCE:
             return False
     return True
 
 
 def _route(view, pos, dx, dz, reach, threats, *, offsets=(0, 1, -1, 2, -2), water_end=False):
     for offset in offsets:
-        angle = offset * math.pi / 4
-        cos, sin = math.cos(angle), math.sin(angle)
-        a, b = dx * cos - dz * sin, dx * sin + dz * cos
+        # Exact quarter turns keep an orthogonal route from rounding toward a close mob.
+        sin, north = _DIRECTIONS[offset % 8]
+        a, b = -dx * north - dz * sin, dx * sin - dz * north
         if water_end and not _open_water(view, _sweep((pos[0] + reach * a, pos[1], pos[2] + reach * b))):
             continue
         if _avoid_drowned(a, b, pos, threats, reach) and _lane(view, pos, a, b, reach):
+            if any(math.hypot(x - pos[0], z - pos[2]) < _THREAT_CLEARANCE for x, _, z in threats):
+                card_hit("C-573", "放行背离或横穿近身敌怪的已核验航线")
             if offset and threats and not _avoid_drowned(dx, dz, pos, threats, reach):
                 card_hit("C-505", "避开溺尸，换到已观测的侧向航线")
+            return a, b
+    return None
+
+
+def _dodge_route(view, pos, dx, dz, reach, threats):
+    nearest = min(threats, key=lambda p: math.hypot(p[0] - pos[0], p[2] - pos[2]), default=pos)
+    tx, tz = nearest[0] - pos[0], nearest[2] - pos[2]
+
+    def rank(route):
+        a, b = route
+        alignment = a * dx + b * dz
+        return alignment < -_DIAG - 1e-9, a * tx + b * tz, -alignment
+
+    water = range(min(math.floor(pos[1]), SEA_SURFACE_Y - 1), SEA_SURFACE_Y)
+    surface = range(SEA_SURFACE_Y, SEA_SURFACE_Y + 3)
+    heights = range(water.start, surface.stop)
+    for a, b in sorted(_DIRECTIONS, key=rank):
+        if a * tx + b * tz > 0 or not _avoid_drowned(a, b, pos, threats, reach):
+            continue
+        cols = _sweep(pos, a, b, reach)
+        names = view.prefetch_names((x, y, z) for x, z in cols for y in heights)
+        if all(all(is_water_block(names.get((x, y, z))) for y in water)
+               and all((name := names.get((x, y, z))) in _OPEN or is_water_block(name) for y in surface)
+               for x, z in cols):
             return a, b
     return None
 
@@ -370,6 +410,7 @@ class DepartOceanSpawn(Skill):
         reason, cue_kind = "被中断", "续游"
         lead, rescan_at, retry_path_at = None, 24.0, 0.0
         was_dry, exits = False, ()
+        pending_hurt = None
         try:
             st = state.refresh_status(ex.client, max_age_s=0)
             start = pos = point3(st.get("pos"))
@@ -426,7 +467,18 @@ class DepartOceanSpawn(Skill):
                         card_hit("C-505", "航段预算已用完，记录走过的方向")
                     raise Replan("离岛远游达到 360 秒或 600 格预算")
                 surfacing = bool(st.get("submerged"))
-                if surfacing:
+                # A pending hurt receipt permits exactly one evasive pulse; another hit hands it back.
+                if pending_hurt is not None:
+                    ms = min(_DODGE_MS, int((left - 0.15) * 150))
+                    route = (_dodge_route(view, pos, dx, dz, ms / 150 + 0.15, _threats(ex.client))
+                             if ms >= 50 else None)
+                    if route is None:
+                        raise Replan("受击后没有已观测的开阔水面退路") from pending_hurt
+                    a, b = route
+                    op, args = "control", dict(forward=True, jump=True, sprint=True, yaw=math.atan2(-a, -b),
+                                               pitch=0, ms=ms, stop_on=_STOP)
+                elif surfacing:
+                    dx, dz = _DIRECTIONS[heading]
                     keys = deep_ocean_surface_keys(view, pos)
                     if keys is None:
                         if not _clear_up(view, pos):
@@ -449,8 +501,7 @@ class DepartOceanSpawn(Skill):
                         if (d := math.hypot(a, b)) > 2:
                             dx, dz = a / d, b / d
                             reach = min(reach, d)
-                    threats = [p for row in ex.client.get_entities(radius=12, types=("drowned",))["entities"]
-                               if bare(row.get("name")) == "drowned" and (p := _position(row)) is not None]
+                    threats = _threats(ex.client)
                     route = _route(view, pos, dx, dz, reach, threats) if traveled >= retry_path_at else None
                     if route is not None:
                         a, b = route
@@ -483,21 +534,38 @@ class DepartOceanSpawn(Skill):
                     continue
                 if ex._preempt_epoch != epoch:
                     raise Replan("离岛动作被安全层抢占")
+                if pending_hurt is not None:
+                    if state.in_safe_mode or state.hp <= 6 or not _wet(state.st):
+                        raise Replan("离岛受击后不再满足续游条件") from pending_hurt
+                    card_hit("C-573", "海中首击后沿已核验的开阔水面短控疾游，暂缓寻路")
                 if op == "move_to":
                     args["timeout"] = min(6.0, seconds_left)
                 else:
                     args["ms"] = min(args["ms"], int(seconds_left * 1000))
-                result = None
+                action_error = hurt = None
                 try:
                     result = ex.move_to(**args) if op == "move_to" else ex.control(**args)
                 except Replan as err:
-                    code, _ = failure(err)
-                    if op != "move_to" or code not in _MISS_CODES or ex._preempt_epoch != epoch:
+                    code, extra = failure(err)
+                    if code == "interrupted" and extra.get("cause") == "hurt" and not extra.get("dimension_changed"):
+                        action_error, hurt = err, extra
+                    if ex._preempt_epoch != epoch or (hurt is None and (op != "move_to" or code not in _MISS_CODES)):
                         raise
+                    result = None
                     yield rec(op, error_code=code, **args)
                 else:
+                    if result.get("interrupted_by") == "hurt" and not result.get("dimension_changed"):
+                        hurt = result
                     yield rec(op, result, **args)
                 st = state.refresh_status(ex.client, max_age_s=0)
+                if hurt is not None:
+                    cause = action_error or ApiError("interrupted", "航行受击中断", hurt)
+                    if (pending_hurt is not None or ex._preempt_epoch != epoch or state.in_safe_mode
+                            or not _wet(st) or st.get("health", 20) <= 6 or hurt.get("health", 20) <= 6
+                            or st.get("ready") is not True or st.get("alive") is False or st.get("in_lava")
+                            or _search(state) is not search):
+                        raise Replan("离岛受击，交回安全层") from cause
+                    pending_hurt = cause
                 after = point3(st.get("pos"))
                 if _search(state) is not search:
                     raise Replan("航行被安全层或会话中断")
@@ -509,6 +577,12 @@ class DepartOceanSpawn(Skill):
                 hx, hz = _DIRECTIONS[heading]
                 search.progress += mx * hx + mz * hz
                 search.departed |= bool(_wet(st)) or traveled >= 8
+                if hurt is not None:
+                    retry_path_at = max(retry_path_at, traveled + _DODGE_PATH_DELAY)
+                    if progress:
+                        no_progress = 0
+                    continue
+                pending_hurt = None
                 if result and (result.get("interrupted_by") or result.get("dimension_changed")):
                     raise Replan("航行被安全层或会话中断")
                 if op == "move_to" and (result is None or not progress):
