@@ -239,7 +239,8 @@ def _outside_return_area(mine: _Mine, pos) -> bool:
             and all((x - a) ** 2 + (z - c) ** 2 >= 24 ** 2 for a, c in mine.entries))
 
 
-def is_underground(state, *, ex=None) -> bool:
+def is_underground(state, *, ex=None, recorded_only: bool = False) -> bool:
+    """Check the latched underground state or mine geometry, optionally ignoring depth alone."""
     st = state.st
     if (pos := _position(st)) is None or not _overworld(state):
         return False
@@ -257,7 +258,7 @@ def is_underground(state, *, ex=None) -> bool:
                 return False
             return True
     # Relative height alone also matches open hillsides beside a shaft.
-    return mine_return.is_in_known_mine(state, pos)
+    return mine_return.is_in_known_mine(state, pos, recorded_only=recorded_only)
 
 
 def remember_underground(state, *, refuge_entry_y: int | None = None) -> None:

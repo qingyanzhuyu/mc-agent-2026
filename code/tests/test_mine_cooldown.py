@@ -12,7 +12,7 @@ from mcagent.skills import REGISTRY, rec
 from mcagent.skills.base import _COOLDOWN
 from mcagent.skills.diamond import MineDiamond
 from mcagent.skills.iron import SmeltIron
-from mcagent.skills.surface_return import ReturnToSurface
+from mcagent.skills.surface_return import ReturnToSurface, remember_underground
 from mcagent.skills.testing import CountingExecutor, drive
 from mcagent.skills.world_memo import memo_for
 from tests.test_loop_soak import RichGridWorld
@@ -55,6 +55,54 @@ class MineCooldownTests(unittest.TestCase):
                        searched_volume="半径 16 格", wake_on="chunk_moved"),
             self.state,
         )
+
+    def test_campaign_waits_for_diamond_when_iron_needs_environment_recovery(self):
+        self.inventory(self.items | {"iron_pickaxe": 1, "cobblestone": 16})
+        ledger = tuple(GOAL_MAP[gid] for gid in ("smelt_iron", "iron_tools", "mine_diamond"))
+        planner = CampaignPlanner(registry=dict(self.registry, mine_diamond=MineDiamond),
+                                  ledger=ledger, strategy="legacy", clock=self.clock)
+        planner.rules.record_environment_block(
+            SmeltIron(),
+            EnvBlocked("未确认井下铁矿", missing_predicate="exposed_iron",
+                       searched_volume="矿道", wake_on="chunk_moved"),
+            self.state,
+        )
+        _COOLDOWN[MineDiamond.goal] = self.now + 15
+
+        decision = planner.select(self.state, [])
+        self.assertIsNone(decision.skill, decision.reason)
+        self.assertEqual(decision.idle_wake_on, MINE_RETRY_WAKE)
+        self.assertEqual((decision.blocked_goal_id, decision.cooldown_remaining_s), ("mine_diamond", 15))
+
+        self.now += 15
+        self.assertEqual(planner.select(self.state, []).skill.name, "mine_diamond")
+
+    def test_campaign_without_ranked_goals_waits_only_for_a_retryable_mine_skill(self):
+        self.move(26, x=65.5)
+        remember_underground(self.state)
+        self.inventory(self.items | {"iron_pickaxe": 1, "cobblestone": 16})
+        planner = CampaignPlanner(registry=dict(self.registry, mine_diamond=MineDiamond),
+                                  ledger=(GOAL_MAP["mine_diamond"],), clock=self.clock)
+        planner.rules.completed_advancements.add("minecraft:story/mine_diamond")
+        _COOLDOWN[MineDiamond.goal] = self.now + 30
+
+        decision = planner.select(self.state, [])
+        self.assertIsNone(decision.skill, decision.reason)
+        self.assertEqual(decision.idle_wake_on, MINE_RETRY_WAKE)
+        self.assertEqual((decision.blocked_goal_id, decision.cooldown_remaining_s), ("smelt_iron", 15))
+
+        planner.rules.record_environment_block(
+            SmeltIron(),
+            EnvBlocked("未确认井下铁矿", missing_predicate="exposed_iron",
+                       searched_volume="矿道", wake_on="chunk_moved"),
+            self.state,
+        )
+        decision = planner.select(self.state, [])
+        self.assertIsNone(decision.skill, decision.reason)
+        self.assertEqual((decision.blocked_goal_id, decision.cooldown_remaining_s), ("mine_diamond", 30))
+
+        self.now += 30
+        self.assertEqual(planner.select(self.state, []).skill.name, "return_to_surface")
 
     def test_side_environment_block_waits_for_iron_retry(self):
         rules = RulePlanner(self.registry, self.ledger, clock=self.clock)

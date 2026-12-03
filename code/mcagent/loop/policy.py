@@ -293,15 +293,17 @@ class PlanDecision:
         )
 
 
-def _wait_for_mine_retry(state: State, retry: Optional[MineRetry]) -> Optional[PlanDecision]:
-    if retry is None or not in_mine_retry_location(state):
-        return None
+def _mine_retry_decision(retry: MineRetry) -> PlanDecision:
     gid, remaining = retry
     return PlanDecision(
         None, "idle", f"留在矿道等待 {gid} 采矿线短冷却",
         cooldown_blocked=True, blocked_goal_id=gid, cooldown_remaining_s=remaining,
         idle_wake_on=MINE_RETRY_WAKE,
     )
+
+
+def _wait_for_mine_retry(state: State, retry: Optional[MineRetry]) -> Optional[PlanDecision]:
+    return _mine_retry_decision(retry) if retry is not None and in_mine_retry_location(state) else None
 
 
 @dataclass
@@ -2410,6 +2412,7 @@ class RulePlanner:
 
     def _diagnose_skill(self, name: str, args: Optional[dict], state: State, *,
                         ignore_environment: bool = False,
+                        report_environment_cooldown: bool = True,
                         pickaxe_prep: bool = False, stone_plus: bool = False,
                         safety_return: bool = False) -> tuple[Optional[Skill], str, Optional[float]]:
         """检查单个技能，只有失败冷却是唯一阻塞时才返回剩余秒数。"""
@@ -2438,7 +2441,7 @@ class RulePlanner:
             env_blk = env_blk or self.environment_block(CraftGear.night_pick_scope)
         if env_blk is not None:
             remaining = None
-            if self._first_iron_phase(state) and (
+            if report_environment_cooldown and self._first_iron_phase(state) and (
                 name == "smelt_iron" or name == "craft_iron_gear" and bound.get("item") == "iron_pickaxe"
             ):
                 remaining = self._env_cooldown_remaining(env_blk)
@@ -4326,9 +4329,20 @@ class RulePlanner:
         """常规交替探图；首镐前仅为活动的区域挂起选择跨区外迁。"""
         self._routine_explore_candidate = None
         if is_underground(state):
-            return (self.choose_urgent_survival_or_safe_mode(state)
-                    or self._wait_for_iron_before_surface(state)
-                    or self._choose_surface_return(state, "地下不能用地表探索兜底"))
+            prior = self.choose_urgent_survival_or_safe_mode(state) or self._wait_for_iron_before_surface(state)
+            if prior is not None:
+                return prior
+            if not self.target_goal:
+                # Even an empty ranking can hide a cooling mining skill (e.g. its advancement is done).
+                retry = None
+                for name in ("mine_diamond", SmeltIron.name):
+                    _, _, remaining = self._diagnose_skill(name, {}, state, report_environment_cooldown=False)
+                    retry = earlier_mine_retry(retry, name, name, remaining)
+                # The ascent guard is conservative: depth alone can also describe low open ground.
+                if retry is not None and (in_mine_retry_location(state) or is_underground(state, recorded_only=True)):
+                    card_hit("C-817", f"{retry[0]} 仅战术短冷却，地下探索兜底改为等待")
+                    return _mine_retry_decision(retry)
+            return self._choose_surface_return(state, "地下不能用地表探索兜底")
 
         st_snap = state.snapshot()
         if nearby_land_only:
