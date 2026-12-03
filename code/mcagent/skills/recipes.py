@@ -119,6 +119,8 @@ RECIPES: dict[str, Recipe] = {
     "lodestone": Recipe((("chiseled_stone_bricks", 8), ("iron_ingot", 1))),
     "hay_block": Recipe((("wheat", 9),)),
     "target": Recipe((("redstone", 4), ("hay_block", 1))),
+    "glowstone": Recipe((("glowstone_dust", 4),), requires_table=False),
+    "respawn_anchor": Recipe((("crying_obsidian", 6), ("glowstone", 3))),
 }
 
 # stick_from_bamboo_item.json；后端可在两个分支都有材料时自行选配方。

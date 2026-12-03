@@ -8,6 +8,7 @@ from unittest.mock import patch
 
 import mcagent.skills  # noqa: F401
 from mcagent.client import ApiError
+from mcagent.loop.goals import GOAL_MAP, survival_readiness_multiplier
 from mcagent.loop.reserve import ReservationBook
 from mcagent.runtime import EnvBlocked, Replan
 from mcagent.skills.base import _COOLDOWN
@@ -91,19 +92,46 @@ class NetherWorld(GridWorld):
         kept = []
         for e in self.entities:
             if e.get("type") == "item" and math.dist((px, py, pz), e["pos"]) <= 1.5:
-                n = str(e.get("item", "")).rpartition("x")[0] or e.get("item")
-                self.items[n] = self.items.get(n, 0) + 1
+                n, sep, count = str(e.get("item", "")).rpartition("x")
+                item = n if sep else e["item"]
+                self.items[item] = self.items.get(item, 0) + (int(count) if sep else 1)
             else:
                 kept.append(e)
         self.entities = kept
         return res
 
+    def dig(self, pos, collect=True, *, stop_on=None) -> dict:
+        if self.blocks.get(tuple(pos)) != "glowstone":
+            return super().dig(pos, collect=collect, stop_on=stop_on)
+        receipt = super().dig(pos, collect=False, stop_on=stop_on)
+        x, y, z = pos
+        while self.blocks.get((x, y - 1, z), "air") == "air":
+            y -= 1
+            if y < 60:
+                return receipt
+        self._eid += 1
+        self.entities.append({"id": self._eid, "type": "item", "name": "item",
+                              "item": "glowstone_dustx4", "pos": [x + 0.5, y + 0.1, z + 0.5]})
+        return receipt
+
+    def place(self, item, pos=None, *, stop_on=None) -> dict:
+        receipt = super().place(item, pos, stop_on=stop_on)
+        if item == "respawn_anchor":
+            self.block_props[tuple(pos)] = {"charges": 0}
+        return receipt
+
     def craft(self, item, count=1, *, stop_on=None) -> dict:
         self.calls.append(("craft", {"item": item, "count": count}))
-        if item != "respawn_anchor":
+        if item == "glowstone":
+            self._consume("glowstone_dust", 4 * count)
+        elif item == "respawn_anchor":
+            if "crafting_table" not in self.blocks.values():
+                raise ApiError("need_crafting_table", item)
+            self._consume("crying_obsidian", 6 * count)
+            self._consume("glowstone", 3 * count)
+        else:
             raise ApiError("unknown_recipe", item)
-        self._consume("crying_obsidian", 6 * count); self._consume("glowstone", 3 * count)
-        self.items["respawn_anchor"] = self.items.get("respawn_anchor", 0) + count
+        self.items[item] = self.items.get(item, 0) + count
         return {"crafted": item, "gained": count}
 
     def interact(self, pos=None, entity_id=None, item=None, *, stop_on=None) -> dict:
@@ -285,7 +313,11 @@ class NetherCoreTests(unittest.TestCase):
 
         for dim in ("overworld", "the_end"):
             self.assertTrue(ChargeRespawnAnchor.blocked(NetherWorld(dimension=dim).session()[1]))
-        w_d = NetherWorld(blocks={(1, 64, 0): "respawn_anchor"}, items={"glowstone": 2}, block_props={(1, 64, 0): {"charges": 0}})
+            world = NetherWorld(dimension=dim, items={"respawn_anchor": 1, "glowstone": 4})
+            ex_out, st_out = world.session()
+            self.assertRaises(Replan, drive, ChargeRespawnAnchor(), ex_out, st_out)
+            self.assertFalse(world.calls)
+        w_d = NetherWorld(blocks={(1, 64, 0): "respawn_anchor"}, items={"glowstone": 4}, block_props={(1, 64, 0): {"charges": 0}})
         ex_d, st_d = w_d.session(); orig = w_d.interact
         w_d.interact = lambda *a, **kw: (orig(*a, **kw), w_d.st.update(dimension="overworld"))[0]
         self.assertRaises(Replan, drive, ChargeRespawnAnchor(charges=4), ex_d, st_d)
@@ -294,7 +326,79 @@ class NetherCoreTests(unittest.TestCase):
         w_dry = NetherWorld(blocks={(1, 64, 0): "respawn_anchor"}, items={"glowstone": 1}, block_props={(1, 64, 0): {"charges": 1}})
         ex_g, st_g = w_dry.session()
         self.assertRaises(Replan, drive, ChargeRespawnAnchor(charges=4), ex_g, st_g)
-        self.assertTrue(all(c[1]["item"] == "glowstone" for c in w_dry.calls if c[0] == "interact"))
+        self.assertFalse(any(op == "interact" for op, _ in w_dry.calls))
+        self.assertEqual(w_dry.block_props[(1, 64, 0)]["charges"], 1)
+
+    def _assert_anchor_full(self, world):
+        anchor, = [pos for pos, block in world.blocks.items() if block == "respawn_anchor"]
+        self.assertEqual(world.block_props[anchor]["charges"], 4)
+        return anchor
+
+    def test_charge_respawn_anchor_harvests_safe_cluster_only(self):
+        safe = {(-2, 65, -1), (-1, 65, -1), (0, 66, -1), (1, 65, -1),
+                (2, 65, -1), (3, 66, 1), (5, 66, 0)}
+        hazards = {(0, 66, 2), (1, 66, 2), (-4, 66, 0)}
+        floor = {(x, 63, z): "netherrack" for x in (5, 6) for z in (-1, 0, 1)}
+        world = NetherWorld(blocks={**floor, **dict.fromkeys(safe | hazards, "glowstone"),
+                                    (0, 63, 2): "lava", (-4, 63, 0): "air"},
+                            items={"crying_obsidian": 6, "crafting_table": 1})
+        ex, st = world.session()
+        drive(ChargeRespawnAnchor(), ex, st)
+        self._assert_anchor_full(world)
+        self.assertEqual({tuple(args["pos"]) for op, args in world.calls if op == "dig"}, safe)
+        self.assertEqual((world.items["glowstone_dust"], world.items["glowstone"]), (0, 0))
+        self.assertEqual([args["item"] for op, args in world.calls if op == "interact"], ["glowstone"] * 4)
+
+    def test_charge_respawn_anchor_compacts_inventory_only_in_both_nether_dimensions(self):
+        for dim in ("nether", "the_nether"):
+            with self.subTest(dimension=dim):
+                world = NetherWorld(blocks={(0, 64, 1): "crafting_table"}, dimension=dim,
+                                    items={"crying_obsidian": 6, "glowstone_dust": 28})
+                ex, st = world.session()
+                drive(ChargeRespawnAnchor(), ex, st)
+                self._assert_anchor_full(world)
+                self.assertFalse(any(op == "dig" for op, _ in world.calls))
+                self.assertEqual((world.items["crying_obsidian"], world.items["glowstone_dust"]), (0, 0))
+
+    def test_charge_respawn_anchor_compacts_only_the_remaining_charges(self):
+        for existing in (True, False):
+            with self.subTest(existing=existing):
+                anchor = (1, 64, 0)
+                world = NetherWorld(
+                    blocks={anchor: "respawn_anchor"} if existing else {},
+                    block_props={anchor: {"charges": 2}} if existing else {},
+                    items={"glowstone_dust": 28, "respawn_anchor": int(not existing)},
+                )
+                ex, st = world.session()
+                drive(ChargeRespawnAnchor(), ex, st)
+                self._assert_anchor_full(world)
+                self.assertEqual(world.items["glowstone_dust"], 20 if existing else 12)
+
+    def test_charge_respawn_anchor_stops_when_click_does_not_charge(self):
+        anchor = (1, 64, 0)
+        world = NetherWorld(blocks={anchor: "respawn_anchor"}, block_props={anchor: {"charges": 2}},
+                            items={"glowstone": 2})
+        original = world.interact
+
+        def unconfirmed(*args, **kwargs):
+            receipt = original(*args, **kwargs)
+            world.block_props[anchor]["charges"] = 2
+            return receipt
+
+        world.interact = unconfirmed
+        ex, st = world.session()
+        self.assertRaises(Replan, drive, ChargeRespawnAnchor(), ex, st)
+        self.assertEqual([op for op, _ in world.calls if op == "interact"], ["interact"])
+
+    def test_charge_respawn_anchor_priority_only_for_material_ready_nether_step(self):
+        goal = GOAL_MAP["charge_respawn_anchor"]
+        prereq = GOAL_MAP["obtain_crying_obsidian"]
+        for dim, obsidian, expected in (("nether", 6, 2.5), ("the_nether", 6, 2.5),
+                                        ("overworld", 6, 1.0), ("nether", 5, 1.0)):
+            with self.subTest(dimension=dim, obsidian=obsidian):
+                _, st = NetherWorld(dimension=dim, items={"crying_obsidian": obsidian}).session()
+                self.assertEqual(survival_readiness_multiplier(goal, goal, st, ()), expected)
+                self.assertEqual(survival_readiness_multiplier(prereq, goal, st, ()), 1.0)
 
     def test_hunt_wither_skull_happy_envblocked_hp_and_max_kills(self):
         ws = {"id": 41, "type": "hostile", "name": "wither_skeleton", "pos": [2.5, 64.0, 0.5], "health": 20}

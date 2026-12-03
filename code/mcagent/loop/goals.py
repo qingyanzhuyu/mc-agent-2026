@@ -3336,6 +3336,10 @@ def survival_readiness_multiplier(
     if betsy_ready:
         card_hit("C-604", "铁后已有可射弹药与弩或其材料，扣下悬刀排序乘 3.5")
         mult *= 3.5
+    if (step_goal.id == root_goal.id == "charge_respawn_anchor"
+            and dim in ("nether", "the_nether") and state.count("crying_obsidian") >= 6):
+        card_hit("C-618", "下界已有六块哭泣黑曜石，直接充能目标提权")
+        mult *= 2.5
 
     if (
         root_goal.id == "enchant_item"

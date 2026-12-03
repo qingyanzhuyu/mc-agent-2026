@@ -11,24 +11,25 @@ from .base import Param, Skill, failure, rec
 from .combat_control import check_interrupted, entity_dead
 from .encounter import combat_melee, shoot_projectile, verify_shot_lane
 from .field import _cell, _drop_name, _observed_block, _standable_cell, collect_drops, equip_item, move_local, place_block, scan_blocks, scan_entities
-from .interaction import use_item_on
 from .items import AIR, bare
 from .landmark_nav import goto_known_landmark_or_biome
 from .nether_debris import MIN_DEBRIS_HP, debris_pick, excavate_debris
+from .nether_glowstone import supply_glowstone
 from .nether_gold import (
     BARTER_LIMIT, GOLD_ARMOR, NUGGETS_PER_INGOT, ensure_gold_armor, gold_pick,
     level_lane_clear, nether_work_guard, prepare_nether_gold, wearing_gold_armor,
 )
+from .nether_site import _stable
 from .observations import completed_advancements
-from .recipes import _table_position
+from .recipes import _table_position, craft_recipe
 from .registry import register
+from .shelter_repair import local_failure
 from .sightline import STATION_EYE_REACH, can_reach_block, eye_pos, eye_to_block_dist, ray_clear_to_point
 from .windows import is_storage_window, take_container_item, window_amount, window_section, window_view
 from .world_memo import memo_for
 from .workstations import find_known_station, reclaim_field_station
 
 _SWORDS = ("netherite_sword", "diamond_sword", "iron_sword", "stone_sword")
-_LAVA = frozenset({"lava", "flowing_lava"})
 _BASTION_BLOCKS = frozenset({"blackstone", "polished_blackstone_bricks", "gilded_blackstone", "gold_block", "cracked_polished_blackstone_bricks", "chiseled_polished_blackstone"})
 BASTION_LOOT: tuple[str, ...] = ("netherite_upgrade_smithing_template", "ancient_debris", "netherite_scrap", "netherite_ingot", "crying_obsidian", "gold_ingot", "obsidian", "arrow")
 _LOOT_RANK = {n: i for i, n in enumerate((*BASTION_LOOT, "enchanted_golden_apple", "golden_apple", "diamond", "emerald", "iron_ingot", "ender_pearl", "blaze_rod", "gold_nugget"))}
@@ -91,8 +92,9 @@ def _find_place_cell(ex: Executor, st: dict) -> list[int] | None:
     for dy in (0, 1):
         for dx, dz in _CARDINALS:
             cand = (cx + dx, cy + dy, cz + dz)
-            below = bare(_observed_block(ex, (cand[0], cand[1] - 1, cand[2])).get("name"))
-            if bare(_observed_block(ex, cand).get("name")) in AIR and below and below not in (AIR | _LAVA | {"fire", "soul_fire"}):
+            if (bare(_observed_block(ex, cand).get("name")) in (AIR - {"void_air"})
+                    and _stable(ex, (cand[0], cand[1] - 1, cand[2]))
+                    and can_reach_block(ex, st, cand, reach=STATION_EYE_REACH, reject_waterlogged=True)):
                 return list(cand)
     return None
 
@@ -257,58 +259,106 @@ class LootBastion(Skill):
         ok = getattr(self, "_looted", []) or (before_counts and any(state.count(i) > before_counts.get(i, 0) for i in BASTION_LOOT))
         return "" if ok else "未从堡垒箱子取得任何战利品"
 
+def _check_anchor_dimension(st: dict) -> None:
+    if not _in_nether(st):
+        raise Replan("严禁在非下界维度操作重生锚（防爆炸）")
+    if not st.get("ready") or st.get("alive") is False:
+        raise Replan("下界尚未就绪，停止操作重生锚")
+
+
+def _anchor_charges(ex: Executor, pos) -> int:
+    block = _observed_block(ex, pos, force=True)
+    charges = str((block.get("properties") or {}).get("charges"))
+    if bare(block.get("name")) != "respawn_anchor" or charges not in ("0", "1", "2", "3", "4"):
+        raise Replan("未确认目标仍是重生锚及其当前充能，停止右键")
+    return int(charges)
+
+
 @register
 class ChargeRespawnAnchor(Skill):
     name, goal, verified = "charge_respawn_anchor", "nether:respawn_anchor", "live"
-    description = "仅在下界制作/放置并用萤石充能重生锚（严禁非下界操作）"
+    description = "仅在下界补齐萤石物资、制作/放置重生锚并充能"
     params = {"charges": Param(int, "充能次数", default=4, min=1, max=4)}
     @classmethod
     def blocked(cls, state: State) -> str:
         return _nether_gate(state)
     def run(self, ex: Executor, state: State):
         self._charges_done, target_charges = 0, self.args["charges"]
-        _nether_status(ex, state, "严禁在非下界维度操作重生锚（防爆炸）")
+
+        def check_request():
+            st = state.refresh_status(ex.client, max_age_s=0)
+            _check_anchor_dimension(st)
+            return st
+
+        check_request()
         _fresh_bag(ex, state)
-        if anchors := _scan_blocks_ready(ex, state, "respawn_anchor", radius=16, limit=4, skill_name=self.name):
-            anchor_pos = _cell(anchors[0]["pos"])
-            self._charges_done = min(int((anchors[0].get("properties") or {}).get("charges", 0) or 0), target_charges)
-        else:
-            if state.count("respawn_anchor") < 1:
-                if state.count("crying_obsidian") < 6 or state.count("glowstone") < 3:
-                    raise Replan("合成重生锚缺少哭泣的黑曜石（需 6）或萤石（需 3）")
-                temp_table_pos = None
-                try:
-                    yield from _table_position(ex, state)
-                except EnvBlocked:
-                    if (known := find_known_station(ex, state, "crafting_table", dimension="the_nether", max_dist=16.0)) is not None:
-                        if eye_to_block_dist(state.refresh_status(ex.client, max_age_s=0), known) > STATION_EYE_REACH:
-                            yield from _move_to_cell(ex, state, known, rng=2)
-                    else:
-                        if state.count("crafting_table") < 1 or (tpos := _find_place_cell(ex, state.refresh_status(ex.client, max_age_s=0))) is None:
-                            raise
-                        yield from place_block(ex, state, "crafting_table", tpos)
-                        temp_table_pos = tuple(tpos)
-                before_cnt = state.count("respawn_anchor")
-                yield rec("craft", ex.craft("respawn_anchor", 1), item="respawn_anchor", count=1)
-                if _fresh_bag(ex, state).count("respawn_anchor") <= before_cnt:
-                    raise Replan("合成重生锚后背包未确认增加")
-                if temp_table_pos is not None:
-                    yield from reclaim_field_station(ex, state, "crafting_table", temp_table_pos, dimension="the_nether", newly_placed=True)
-            if (place_cell := _find_place_cell(ex, state.refresh_status(ex.client, max_age_s=0))) is None:
+        anchors = _scan_blocks_ready(ex, state, "respawn_anchor", radius=16, limit=4, skill_name=self.name)
+        check_request()
+        anchor_pos = _cell(anchors[0]["pos"]) if anchors else None
+        if anchor_pos is not None:
+            self._charges_done = _anchor_charges(ex, anchor_pos)
+        if self._charges_done >= target_charges:
+            return
+        needs_craft = anchor_pos is None and state.count("respawn_anchor") < 1
+        if needs_craft and state.count("crying_obsidian") < 6:
+            raise EnvBlocked("合成重生锚需要 6 个哭泣的黑曜石", missing_predicate="crying_obsidian>=6",
+                             searched_volume="附近重生锚与背包", wake_on="inventory_changed")
+        needed = target_charges - self._charges_done + (3 if needs_craft else 0)
+        yield from supply_glowstone(ex, state, needed, check_status=_check_anchor_dimension)
+
+        if needs_craft:
+            temp_table = None
+            try:
+                table = yield from _table_position(ex, state)
+            except EnvBlocked:
+                st = check_request()
+                table = find_known_station(ex, state, "crafting_table", max_dist=16.0)
+                if table is not None:
+                    if not can_reach_block(ex, st, table, reach=STATION_EYE_REACH):
+                        yield from _move_to_cell(ex, state, table, rng=2)
+                else:
+                    table = _find_place_cell(ex, st) if state.count("crafting_table") else None
+                    if table is None:
+                        raise
+                    yield from place_block(ex, state, "crafting_table", table, check_status=_check_anchor_dimension)
+                    temp_table = table
+            yield from craft_recipe(ex, state, "respawn_anchor", table_pos=table,
+                                    allow_slot_clear=False, check_request=check_request)
+            if temp_table is not None:
+                check_request()
+                yield from reclaim_field_station(ex, state, "crafting_table", temp_table, newly_placed=True)
+
+        st = check_request()
+        if anchor_pos is None:
+            place_cell = _find_place_cell(ex, st)
+            if place_cell is None:
                 raise Replan("未找到可放置重生锚的安全空位")
-            yield from place_block(ex, state, "respawn_anchor", place_cell)
-            anchor_pos = tuple(place_cell)
-        if eye_to_block_dist(state.refresh_status(ex.client, max_age_s=0), anchor_pos) > STATION_EYE_REACH:
+            yield from place_block(ex, state, "respawn_anchor", place_cell, check_status=_check_anchor_dimension)
+            anchor_pos = _cell(place_cell)
+        elif eye_to_block_dist(st, anchor_pos) > STATION_EYE_REACH:
             yield from _move_to_cell(ex, state, anchor_pos, rng=2)
         while self._charges_done < target_charges:
-            _nether_status(ex, state, "已离开下界，立即中止重生锚充能（防爆炸）")
+            st = check_request()
+            before = _anchor_charges(ex, anchor_pos)
+            if before >= target_charges:
+                self._charges_done = before
+                return
+            if not can_reach_block(ex, st, anchor_pos, reach=STATION_EYE_REACH, reject_waterlogged=True):
+                raise Replan("未确认可原地触达重生锚，停止充能")
             if _fresh_bag(ex, state).count("glowstone") < 1:
                 raise Replan("背包缺少萤石（glowstone），停止充能（严禁空手右键）")
-            yield from use_item_on(ex, state, anchor_pos, "glowstone")
-            self._charges_done += 1
+            check_request()
+            receipt = ex.interact(pos=list(anchor_pos), item="glowstone", stop_on=("hurt", "death"))
+            yield rec("interact", receipt, pos=list(anchor_pos), item="glowstone")
+            if receipt.get("interrupted_by") or receipt.get("dimension_changed"):
+                raise Replan("重生锚充能已中断")
+            check_request()
+            self._charges_done = _anchor_charges(ex, anchor_pos)
+            if self._charges_done <= before:
+                raise Replan("未确认重生锚充能增加，停止重复交互")
     def verify_done(self, state: State, before_counts=None) -> str:
         if not _in_nether(state.st):
-            return "当前不在下界（the_nether），重生锚状态不安全"
+            return "当前不在下界，重生锚状态不安全"
         done, need = getattr(self, "_charges_done", 0), self.args["charges"]
         return "" if done >= need else f"重生锚充能次数不足（已完成 {done}/{need}）"
 
