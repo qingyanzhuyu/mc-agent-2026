@@ -5,7 +5,7 @@ import unittest
 from unittest.mock import patch
 
 from mcagent.loop.policy import CampaignPlanner
-from mcagent.runtime import EnvBlocked, Replan
+from mcagent.runtime import Replan
 from mcagent.skills import base as skill_base
 from mcagent.skills.night_shelter import NightShelter
 from mcagent.skills.testing import drive
@@ -136,20 +136,18 @@ class ShelterEntryTests(unittest.TestCase):
                     drive(NightShelter(), ex, state)
                 self.assertEqual(ex.acts, [])
 
-    def test_airborne_hold_does_not_expire_and_near_enemy_uses_safety(self):
+    def test_expired_wait_does_not_repeat_failed_move_and_near_enemy_uses_safety(self):
         world = StairLipWorld(landing="stalled")
         ex, state = world.session()
         planner = CampaignPlanner(strategy="rule", min_verified="offline")
         with patch("mcagent.skills.night_shelter.time.monotonic") as clock:
             clock.return_value = 100
-            skill = planner.select(state, []).skill
-            with self.assertRaises(EnvBlocked) as blocked:
-                drive(skill, ex, state)
-            planner.record_environment_block(skill, blocked.exception, state)
+            with self.assertRaises(Replan):
+                drive(planner.select(state, []).skill, ex, state)
             clock.return_value = 131
             world.ys = deque((83.9, 84.0) * 5)
-            state.refresh_status(world, max_age_s=0)
-            self.assertEqual(planner.select(state, []).idle_wake_on, "night_shelter_landing")
+            with self.assertRaisesRegex(Replan, "同一台阶已尝试移位"):
+                drive(planner.select(state, []).skill, ex, state)
             self.assertEqual(ex.acts, ["control"])
             world.st["nearest_hostile"] = {"name": "zombie", "dist": 2.0}
             state.refresh_status(world, max_age_s=0)

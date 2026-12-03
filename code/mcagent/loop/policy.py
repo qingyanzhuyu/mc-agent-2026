@@ -45,9 +45,9 @@ from ..skills.mine_return import (
 from ..skills.mining import WATER_BLOCKS
 from ..skills.nether_portal import nether_preflight_missing
 from ..skills.night_shelter import (
-    NightShelter, NightShelterLandingBlocked, NightShelterSiteBlocked, hostile_clear,
-    is_night_pickaxe_window, is_night_shelter_window, pending_shelter_entry, safe_for_night_work,
-    shelter_at_stance, shelter_entry_falling, shelter_entry_in_column, shelter_hazard, should_open_shelter,
+    NightShelter, NightShelterSiteBlocked, hostile_clear, is_night_pickaxe_window, is_night_shelter_window,
+    pending_shelter_entry, safe_for_night_work,
+    shelter_at_stance, shelter_hazard, should_open_shelter,
     _CAP_BLOCK_ORDER,
 )
 from ..skills.pick_budget import (
@@ -589,8 +589,6 @@ class _EnvironmentFailure:
             # 只记最后一次补粮失败的位置，不继承通用区块黑名单。
             return cls(error, False, _environment_position(status),
                        FoodSourceWait.observe(error, state, now=now, startup=startup))
-        if isinstance(error, NightShelterLandingBlocked):
-            return cls(error, False, None, None)  # The exception owns the observed column and world.
         predicate = error.missing_predicate
         if isinstance(error, GearTableBlocked):
             return cls(error, False, None, None)
@@ -738,21 +736,6 @@ class _EnvironmentBlock:
                 return None
             if state.world_scope() != error.scope:
                 return None
-        if isinstance(error, NightShelterLandingBlocked):
-            if state.world_scope() != error.scope:
-                reason = "世界代次变化"
-            elif status.get("ready") is not True or status.get("alive") is not True:
-                return failure
-            elif status.get("on_ground") is True:
-                reason = "首次确认落地"
-            elif (error.column is not None and current is not None and not shelter_entry_falling(status)
-                  and not shelter_entry_in_column(current[1], current[2], error.column)):
-                reason = "离开挂起落脚列"
-            else:
-                return failure
-            if not read_only:
-                card_hit("C-250", f"{reason}，解除避难进场挂起（原列 {error.column}，当前 {status.get('pos')}）")
-            return None
         if wake_on == "cooldown":
             return None if self.clock() >= previous else failure
         if wake_on == "dry_ground":
@@ -2141,45 +2124,6 @@ class RulePlanner:
                 return PlanDecision(nb_sk, "rule", "刚入下界尚未建防恶魂碉堡，优先在传送门周圈建 3×3 圆石碉堡与应急箱")
         return None
 
-    def _choose_unsettled_shelter(
-        self, state: State, st: dict, *, read_block: BlockReader | None, allow_entry: bool = True,
-    ) -> Optional[PlanDecision]:
-        landing_block = None
-        block = self._environment_blocks.get(NightShelter.goal)
-        if block is not None and isinstance(block.error, NightShelterLandingBlocked):
-            # Mine-exit/safety routing can enter here before the normal planner refresh.
-            block.refresh(state, st, _environment_position(st))
-            landing_block = block.error
-        hold = pending_shelter_entry(state, st)
-        airborne = st.get("on_ground") is False
-        night = is_night_shelter_window(st)
-        waiting = hold is not None and (airborne or night) and hold.waiting(st)
-        physical = airborne and (
-            shelter_entry_falling(st) or _requires_physical_escape(st, read_block=read_block)
-            or state.get_in_wall() is not None or state.has_contact_fire(st) or st.get("on_fire")
-            or ((night or landing_block is not None or waiting) and shelter_hazard(state, st))
-        )
-        try_entry = allow_entry and (
-            (hold is not None and (st.get("on_ground") is not True or night))
-            or (airborne and not mine_exit_recovery_active(state) and _night_shelter_reason(state) is not None)
-        )
-        if not (physical or landing_block is not None or waiting or try_entry):
-            return None
-        if physical:
-            card_hit("C-250", "悬空坠落或水火等险情优先交给安全层")
-        if (escape := self._choose_safety_escape(state, read_block=read_block, allow_scout=False)) is not None:
-            return escape
-        if physical:
-            return PlanDecision(None, "idle", "等待安全层确认悬空险情解除", safety_escape=True)
-        if landing_block is not None:
-            return PlanDecision(None, "idle", str(landing_block), idle_wake_on=landing_block.wake_on)
-        if try_entry and not waiting:
-            if (entry := self._try_make("night_shelter", {}, state)) is not None:
-                return PlanDecision(entry, "rule", "避难进场先确认安全落脚")
-        if hold is not None:
-            card_hit("C-251", "同台阶暂不重派避难或普通作业，等待落脚证据")
-        return PlanDecision(None, "idle", "避难进场未确认安全落脚，暂停普通作业")
-
     def choose_urgent_survival_or_safe_mode(self, state: State) -> Optional[PlanDecision]:
         """在一切目标之上的致命抢占脱险、生存补给、`safe_mode` 避险与软安全意图处理。"""
         self._last_selected_goal_id = None
@@ -2188,10 +2132,6 @@ class RulePlanner:
         read_block = self._read_block
         if read_block is not None and st.get("in_water") and not st.get("submerged") and _low_oxygen(st, 6.0):
             read_block = cache(read_block)  # At most one read of the same head cell per decision.
-        shelter = shelter_at_stance(state, st)
-        if shelter is None:
-            if (entry := self._choose_unsettled_shelter(state, st, read_block=read_block)) is not None:
-                return entry
         if state.get_in_wall() is not None:
             return self._choose_safety_escape(state)
         if state.has_contact_fire(st):
@@ -2199,6 +2139,7 @@ class RulePlanner:
             return self._choose_safety_escape(state) or PlanDecision(None, "idle", "等待确认已脱离火格")
         if _requires_physical_escape(st, read_block=read_block):
             return self._choose_safety_escape(state, read_block=read_block)
+        shelter = shelter_at_stance(state, st)
         if shelter is not None and (shelter.get("opening") or should_open_shelter(state, st)):
             return self._choose_shelter_work(state, st, shelter)
         underground = shelter is None and is_underground(state)
@@ -2229,6 +2170,18 @@ class RulePlanner:
                 return PlanDecision(eat, "rule", f"生存补给 hp={hp} food={food}")
         if shelter is not None:
             return self._choose_shelter_work(state, st, shelter)
+        entry_hold = pending_shelter_entry(state, st)
+        if ((entry_hold is not None and (st.get("on_ground") is not True or is_night_shelter_window(st)))
+                or (st.get("on_ground") is False and not mine_exit_recovery_active(state)
+                    and _night_shelter_reason(state) is not None)):
+            if (escape := self._choose_safety_escape(state, read_block=read_block, allow_scout=False)) is not None:
+                return escape
+            if entry_hold is None or not entry_hold.waiting(st):
+                if (entry := self._try_make("night_shelter", {}, state)) is not None:
+                    return PlanDecision(entry, "rule", "避难进场先确认安全落脚")
+            if entry_hold is not None:
+                card_hit("C-251", "同台阶暂不重派避难或普通作业，等待落脚证据")
+            return PlanDecision(None, "idle", "避难进场未确认安全落脚，暂停普通作业")
         if underground:
             if _extract_escape_intent(state, read_block=read_block) is not None or state.in_safe_mode:
                 return self._choose_safety_escape(state, read_block=read_block) or PlanDecision(
@@ -3747,13 +3700,6 @@ class CampaignPlanner:
 
     def _select_focus(self, state: State) -> PlanDecision:
         assert self.focus_skill is not None
-        self.rules.refresh_environment_blocks(state)
-        st = state.snapshot()
-        if shelter_at_stance(state, st) is None:
-            entry = self.rules._choose_unsettled_shelter(state, st, read_block=self.rules._read_block, allow_entry=False)
-            if entry is not None:
-                self._last_selected_goal_id = self.rules._last_selected_goal_id = None
-                return entry
         self._last_selected_goal_id = self.target_goal if (self.target_goal in self.rules.ledger_map) else None
         if (escape := self.rules._choose_safety_escape(state, close_only=True)) is not None:
             self._last_selected_goal_id = None
@@ -3764,6 +3710,7 @@ class CampaignPlanner:
             esc = self.rules._choose_safety_escape(state)
             if esc is not None:
                 return esc
+        self.rules.refresh_environment_blocks(state)
         cls = self.registry.get(self.focus_skill)
         if cls is not None and not skill_choice.meets_verification(cls, self.min_verified):
             return PlanDecision(None, "idle", f"focus 技能 {self.focus_skill} 需要 verified={self.min_verified}，当前为 {cls.verified}")
