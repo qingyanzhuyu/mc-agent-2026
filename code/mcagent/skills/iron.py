@@ -255,9 +255,9 @@ def has_active_iron_lease(state: "State") -> bool:
     return _nearby_iron_lease(state) is not None
 
 
-def has_departure_iron_lease(state: "State", *, max_eta_s: float) -> bool:
-    """Whether delaying departure could pay off locally, without probing a route."""
-    return _nearby_iron_lease(state, lead_s=max_eta_s, near_departure=True) is not None
+def departure_iron_lease(state: "State", *, max_eta_s: float) -> FurnaceLease | None:
+    """Return the near-field batch worth a short departure hold, without probing a route."""
+    return _nearby_iron_lease(state, lead_s=max_eta_s, near_departure=True)
 
 
 def _flooded_chunks_for(client: object, dim: str) -> set[tuple[int, int]]:

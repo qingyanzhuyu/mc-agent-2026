@@ -417,5 +417,7 @@ class WoodMigrationTests(unittest.TestCase):
         self.assertEqual((radar.kind, radar.pos, radar.direction), ("forest", distant_log, (-1.0, 0.0)))
 
         planner = RulePlanner(ledger=(), registry={cls.name: cls for cls in (GatherWood, ScoutIsland, SurveyIsland)})
-        scout, _, _ = planner._choose_explore_fallback(state, scout_radius=24, survey_reason="survey", scout_reason="scout")
+        scout = planner._choose_explore_fallback(
+            state, scout_radius=24, survey_reason="survey", scout_reason="scout",
+        ).skill
         self.assertIsInstance(scout, ScoutIsland)

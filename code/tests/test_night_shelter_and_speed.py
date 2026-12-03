@@ -2911,9 +2911,9 @@ class RelaxedNightPolicyTests(unittest.TestCase):
     def test_underground_explore_fallback_skips_survey_island(self) -> None:
         planner = RulePlanner(min_verified="live")
         st_ug = _make_state(items={"stone_pickaxe": 1}, is_day=True, time_of_day=6000, pos=(100.5, 52.0, -50.5))
-        sk, _, _ = planner._choose_explore_fallback(
+        sk = planner._choose_explore_fallback(
             st_ug, scout_radius=36, survey_reason="survey", scout_reason="scout",
-        )
+        ).skill
         self.assertIsNotNone(sk)
         assert sk is not None
         self.assertEqual(sk.name, "scout_island")

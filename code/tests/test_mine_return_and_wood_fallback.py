@@ -349,10 +349,10 @@ class WoodStockFallbackTests(unittest.TestCase):
         planner = RulePlanner(ledger=())
 
         def choose():
-            skill, _, _ = planner._choose_explore_fallback(
+            decision = planner._choose_explore_fallback(
                 self.state, scout_radius=12, scout_reason="附近陆地", nearby_land_only=True,
             )
-            return skill.name
+            return decision.skill.name
 
         self.assertEqual(choose(), "scout_island")
         remember_underground(self.state)

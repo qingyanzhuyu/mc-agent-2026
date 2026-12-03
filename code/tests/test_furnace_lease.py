@@ -1,4 +1,4 @@
-"""Fault injection for opening a furnace with an active iron lease."""
+"""Offline coverage for iron furnace lease persistence, recovery, and dispatch."""
 from __future__ import annotations
 
 import tempfile
@@ -9,14 +9,114 @@ from unittest.mock import patch
 from requests import ReadTimeout
 
 from mcagent.client import ApiError
-from mcagent.loop.policy import RulePlanner
+from mcagent.loop.goals import GOAL_MAP
+from mcagent.loop.policy import CampaignPlanner, RulePlanner
 from mcagent.loop.reserve import ReservationBook
-from mcagent.runtime import Replan
+from mcagent.runtime import EnvBlocked, Replan
 from mcagent.skills.furnace_lease import FurnaceLeaseBook, collect_leased, lease_book_for
 from mcagent.skills.iron import SmeltIron
+from mcagent.skills.surface_return import remember_underground
 from mcagent.skills.testing import drive
 from mcagent.skills.world_memo import WorldResourceMemo, memo_for
 from test_hybrid_furnace_lease import FURNACE, FurnaceWorld, _station_view
+
+
+class UndergroundIronDispatchTests(unittest.TestCase):
+    furnace = (2, 21, 0)
+
+    def setUp(self):
+        self.now = 100.0
+        self.world = FurnaceWorld([_station_view(output=2)], pos=(0.5, 21.0, 0.5), items={
+            "iron_ingot": 2, "stone_pickaxe": 1, "stone_sword": 1,
+            "cobblestone": 16, "oak_log": 3, "stick": 2, "crafting_table": 1,
+        })
+        self.world.blocks.update({self.furnace: "furnace", (0, 20, 0): "stone", (0, 21, -1): "crafting_table"})
+        self.world.st.update(dimension="overworld", is_day=True, time_of_day=6000)
+        self.ex, self.state = self.world.session()
+        remember_underground(self.state)
+        self.book = lease_book_for(self.state)
+        self.enterContext(patch.object(self.book, "_clock", side_effect=lambda: self.now))
+        self.enterContext(patch.dict("mcagent.skills.base._COOLDOWN", clear=True))
+
+    def lease(self, *, eta=15.0, pos=furnace):
+        return self.book.register_lease(pos, input_item="raw_iron", count=2, ready_at=self.now + eta)
+
+    def planner(self, *, ledger=(), strategy="legacy"):
+        planner = CampaignPlanner(ledger=ledger, strategy=strategy, clock=lambda: self.now)
+        planner.rules.station_client = self.world
+        return planner
+
+    def test_iron_tools_waits_without_crafting_a_spare_furnace_then_collects(self):
+        self.lease()
+        goal = GOAL_MAP["iron_tools"]
+        planner = self.planner(ledger=(goal, GOAL_MAP["prep_furnace"]), strategy="rule")
+        supply, _, _, _ = planner.rules._diagnose_supply(goal, "iron_ingot>=3", "smelt_iron", {"count": 6}, self.state)
+        self.assertIsNone(supply)
+        waiting = planner.select(self.state, [])
+        self.assertIsNone(waiting.skill)
+        self.assertEqual(waiting.idle_wake_on, "iron_lease_ready")
+        self.assertFalse(waiting.cooldown_blocked)
+        self.now += 15
+        pickup = planner.select(self.state, []).skill
+        self.assertEqual(pickup.name, "smelt_iron")
+        self.assertTrue(pickup.args["collect_only"])
+        drive(pickup, self.ex, self.state)
+        self.assertEqual(self.state.count("iron_ingot"), 4)
+        gear = planner.select(self.state, []).skill
+        self.assertEqual((gear.name, gear.args["item"]), ("craft_iron_gear", "iron_pickaxe"))
+
+    def test_direct_prep_furnace_is_only_suppressed_without_unloaded_iron(self):
+        self.lease()
+        prep = GOAL_MAP["prep_furnace"]
+        rules = self.planner().rules
+        self.assertIsNone(rules._diagnose_goal_skill(prep, prep.args_dict, self.state)[0])
+        for item in ("raw_iron", "raw_iron_block"):
+            with self.subTest(input=item):
+                self.world.items[item] = 1
+                self.state.set_inventory(self.world.inventory())
+                craft, _, _ = rules._diagnose_goal_skill(prep, prep.args_dict, self.state)
+                self.assertEqual((craft.name, craft.args["item"]), ("craft_gear", "furnace"))
+                del self.world.items[item]
+
+    def test_wait_budget_does_not_restart_if_batch_eta_is_extended(self):
+        lease = self.lease(eta=24.0)
+        planner = self.planner()
+        self.assertIsNone(planner.select(self.state, []).skill)
+        self.now += 24
+        lease.ready_at = self.now + 10
+        self.assertIsNone(planner.select(self.state, []).skill)
+        self.now += 1
+        self.assertEqual(planner.select(self.state, []).skill.name, "return_to_surface")
+        self.book.complete_lease(lease.pos)
+        self.lease()
+        self.assertEqual(planner.select(self.state, []).idle_wake_on, "iron_lease_ready")
+
+    def test_ineligible_lease_does_not_prevent_underground_fallback(self):
+        planner = self.planner()
+        for parameters in ({"eta": 25.1}, {"pos": (2, 24, 0)}, {"pos": (7, 21, 0)}):
+            with self.subTest(lease=parameters):
+                lease = self.lease(**parameters)
+                self.assertEqual(planner.select(self.state, []).skill.name, "return_to_surface")
+                self.book.complete_lease(lease.pos)
+        lease = self.lease()
+        with patch.dict("mcagent.skills.base._COOLDOWN"):
+            SmeltIron(collect_only=True).mark_failed(cooldown_s=60)
+            self.assertEqual(planner.select(self.state, []).skill.name, "return_to_surface")
+        planner.rules.record_environment_block(
+            SmeltIron(collect_only=True),
+            EnvBlocked("炉窗工位受阻", missing_predicate="station_ready:furnace",
+                       searched_volume="近场炉位", wake_on="cooldown", retry_after_s=60),
+            self.state,
+        )
+        self.assertEqual(planner.select(self.state, []).skill.name, "return_to_surface")
+        self.book.complete_lease(lease.pos)
+
+    def test_emergency_preempts_waiting_for_iron(self):
+        self.lease()
+        planner = self.planner()
+        self.assertIsNone(planner.select(self.state, []).skill)
+        self.state.set_status({**self.world.status(), "in_lava": True})
+        self.assertEqual(planner.select(self.state, []).skill.name, "emergency_escape")
 
 
 class FurnaceLeaseCheckpointTests(unittest.TestCase):
