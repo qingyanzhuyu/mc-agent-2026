@@ -305,6 +305,12 @@ class EmergencyEscape(Skill):
             if intent == "surface":
                 if reason := self.verify_done(state):
                     raise Replan(reason)
+                # C-515 can complete surfacing while the bot is still swimming.
+                st = _state_dict(state)
+                if isinstance(state, State) and st.get("in_water") is False and st.get("on_ground") is True:
+                    from .escape import clear_pending_water_steps
+
+                    clear_pending_water_steps(state)
                 return True
             if intent == "flee":
                 # Skill.step() treats any generator return as success. Fail here so

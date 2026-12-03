@@ -10,7 +10,7 @@ import time
 from collections import deque
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import closing
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import cache as memoize
 from itertools import chain, groupby, islice
 from typing import TYPE_CHECKING, Any, Callable, Generator, Literal, Optional
@@ -107,6 +107,63 @@ class _OpenWaterSearch:
 
 
 _OPEN_WATER_SEARCHES: WeakKeyDictionary[State, _OpenWaterSearch] = WeakKeyDictionary()
+_WATER_STEP_BACKOFF_S = 20.0
+
+
+@dataclass(slots=True)
+class _WaterStepBackoff:
+    scope: tuple[str, int, int]
+    pending: dict[Cell, float] = field(default_factory=dict)
+    blocked: dict[Cell, float] = field(default_factory=dict)
+
+
+_WATER_STEP_BACKOFF: WeakKeyDictionary[State, _WaterStepBackoff] = WeakKeyDictionary()
+
+
+def _water_step_backoff(state: State, *, create: bool = False) -> _WaterStepBackoff | None:
+    backoff = _WATER_STEP_BACKOFF.get(state)
+    if backoff is None and not create:
+        return None
+    scope = state.world_scope()
+    if backoff is not None and backoff.scope != scope:
+        del _WATER_STEP_BACKOFF[state]
+        backoff = None
+    if backoff is None and create:
+        backoff = _WATER_STEP_BACKOFF[state] = _WaterStepBackoff(scope)
+    if backoff is not None:
+        now = time.monotonic()
+        for entries in (backoff.pending, backoff.blocked):
+            for cell in [cell for cell, until in entries.items() if now >= until]:
+                del entries[cell]
+    return backoff
+
+
+def _remember_water_step(state: State, cache: Any, dim: str, cell: Cell) -> None:
+    cache.invalidate(cell, dimension=dim)
+    backoff = _water_step_backoff(state, create=True)
+    assert backoff is not None
+    backoff.pending[cell] = time.monotonic() + _WATER_STEP_BACKOFF_S
+
+
+def clear_pending_water_steps(state: State) -> None:
+    if (backoff := _WATER_STEP_BACKOFF.get(state)) is not None:
+        backoff.pending.clear()
+
+
+def _back_off_water_steps(state: State, st: dict, dim: str) -> None:
+    if not st.get("submerged") or not _water_escape_active(st, dim):
+        return
+    backoff = _water_step_backoff(state)
+    pos = _valid_vec3(st.get("pos"))
+    if backoff is None or not backoff.pending or pos is None:
+        return
+    fx, fy, fz = block_cell(pos)
+    for cell in tuple(backoff.pending):
+        x, y, z = cell
+        if abs(x - fx) <= 1 and abs(z - fz) <= 1 and 1 <= y - fy <= 4:
+            del backoff.pending[cell]
+            backoff.blocked[cell] = time.monotonic() + _WATER_STEP_BACKOFF_S
+            card_hit("C-526", "垫脚后仍困水下，将附近失败放置格跨派发短期拉黑")
 
 
 def _is_preemption(err: BaseException) -> bool:
@@ -680,7 +737,8 @@ def _open_water_heading(
 
 
 def _find_step_cell(
-    ex: "Executor", st: dict, cache: Any, dim: str, tried_places: set[Cell], *, bank: Optional[Cell] = None,
+    ex: "Executor", state: "State", st: dict, cache: Any, dim: str, tried_places: set[Cell],
+    *, bank: Optional[Cell] = None,
 ) -> Optional[Cell]:
     pos = _valid_vec3(st.get("pos"))
     if pos is None:
@@ -691,7 +749,7 @@ def _find_step_cell(
         sx, sz = bank[0] - fx, bank[2] - fz
         directions = sorted((d for d in _CARDINALS if sx * d[0] + sz * d[1] > 0),
                             key=lambda d: -(sx * d[0] + sz * d[1]))
-    allowed = _WATER_BLOCKS if bank is not None else _COVERED_CLEAR
+    backoff = _water_step_backoff(state)
     read = _terrain_reader(
         ex.client, cache, dim,
         ((fx + dx + ox, sy + dy, fz + dz + oz)
@@ -707,6 +765,7 @@ def _find_step_cell(
         if sy > fy and st.get("submerged"):
             card_hit("C-368", "潜水时跳过头高垫脚层，保留水平通路")
             break
+        allowed = _COVERED_CLEAR if bank is None and sy > fy else _WATER_BLOCKS
         for dx, dz in directions:
             x, z = fx + dx, fz + dz
             cand = (x, sy, z)
@@ -721,8 +780,21 @@ def _find_step_cell(
             ):
                 continue
             for ox, oy, oz in ((0, -1, 0), (1, 0, 0), (-1, 0, 0), (0, 0, 1), (0, 0, -1)):
-                if _covered_floor(_covered_support(read, (x + ox, sy + oy, z + oz), exact)):
-                    return cand
+                if not _covered_floor(_covered_support(read, (x + ox, sy + oy, z + oz), exact)):
+                    continue
+                if sy > fy:
+                    card_hit("C-526", "已有放置参照，但垫脚顶面比当前脚格高两格，拒绝封顶")
+                    return None
+                if oy == 0 and not _is_dry_standable(cache, ex.client, (x + ox, sy + 1, z + oz), dim):
+                    card_hit("C-526", "水中垫脚无实底且侧面不是干岸")
+                    continue
+                if backoff is not None and any(
+                    abs(bx - x) <= 1 and abs(bz - z) <= 1 and abs(by - sy) <= 1
+                    for bx, by, bz in backoff.blocked
+                ):
+                    card_hit("C-526", "拒绝在短期黑名单的失败垫脚格附近继续放块")
+                    break
+                return cand
     return None
 
 
@@ -937,6 +1009,10 @@ def _escape_covered_water(
     def exact(cell: Cell) -> Optional[dict]:
         return _read_block(cache, ex.client, cell, dim, fresh=True, section_attempted=True)
 
+    def no_exit() -> Replan:
+        _back_off_water_steps(state, st, dim)
+        return Replan(_NO_COVERED_EXIT)
+
     def emerged() -> bool:
         if st.get("submerged"):
             return False
@@ -952,7 +1028,7 @@ def _escape_covered_water(
 
     pos = _valid_vec3(st.get("pos"))
     if pos is None or str(st.get("dimension") or "overworld") != dim:
-        raise Replan(_NO_COVERED_EXIT)
+        raise no_exit()
     if emerged():
         return st, steps_left, stone_attempted
     origin = block_cell(pos)
@@ -987,7 +1063,7 @@ def _escape_covered_water(
         )
         st = _refresh_status(ex, state)
         if not _water_escape_active(st, dim) or code == "unsupported_api":
-            raise Replan(_NO_COVERED_EXIT)
+            raise no_exit()
         if emerged():
             return st, steps_left, stone_attempted
         after = _valid_vec3(st.get("pos"))
@@ -1000,7 +1076,7 @@ def _escape_covered_water(
             _, code = yield from _control_step(ex, jump=True, ms=500)
             st = _refresh_status(ex, state)
             if not _water_escape_active(st, dim) or code == "unsupported_api":
-                raise Replan(_NO_COVERED_EXIT)
+                raise no_exit()
             if emerged():
                 return st, steps_left, stone_attempted
             if (lifted := _valid_vec3(st.get("pos"))) is not None and lifted[1] - after[1] < 0.08:
@@ -1050,7 +1126,7 @@ def _escape_covered_water(
             )
         st = _refresh_status(ex, state)
         if str(st.get("dimension") or "overworld") != dim:
-            raise Replan(_NO_COVERED_EXIT)
+            raise no_exit()
         after = _valid_vec3(st.get("pos"))
         # Check the full cells before projecting progress, including the two levels of a drop.
         if after is not None and block_cell(after) in (start, target):
@@ -1065,16 +1141,16 @@ def _escape_covered_water(
         if not st.get("submerged") and (not st.get("in_water") or (directed and emerged())):
             return st, steps_left, stone_attempted
         if code == "unsupported_api":
-            raise Replan(_NO_COVERED_EXIT)
+            raise no_exit()
 
     if not steps_left or stone_attempted or not st.get("submerged") or str(st.get("dimension") or "overworld") != dim:
-        raise Replan(_NO_COVERED_EXIT)
+        raise no_exit()
     pos = _valid_vec3(st.get("pos"))
     if pos is None:
-        raise Replan(_NO_COVERED_EXIT)
+        raise no_exit()
     feet = block_cell(pos)
     if not _in_covered_bounds(feet, origin):
-        raise Replan(_NO_COVERED_EXIT)
+        raise no_exit()
     rx, ry, rz = feet
     reason = "破顶前复核顶板、水柱和上方净空"
     columns = tuple((rx, h, rz) for h in range(ry, ry + 7))
@@ -1083,10 +1159,10 @@ def _escape_covered_water(
                                 fresh=True)
     target = _solid_overhead(roof_read, feet)
     if target is None:
-        raise Replan(_NO_COVERED_EXIT)
+        raise no_exit()
     if target in protected_steps:
         card_hit("C-367", "实心顶板脱困跳过本轮刚放置的垫脚格")
-        raise Replan(_NO_COVERED_EXIT)
+        raise no_exit()
     tx, ty, tz = target
     upper = ((tx, ty + 1, tz), (tx, ty + 2, tz))
 
@@ -1128,23 +1204,23 @@ def _escape_covered_water(
         )
 
     if not checked_stone(roof_read):
-        raise Replan(_NO_COVERED_EXIT)
+        raise no_exit()
     held = bare((st.get("held") or {}).get("name"))
     if held not in PICKAXE_ORDER:
         state.refresh_inventory(ex.client)
         pick = best_pickaxe(state)
         if pick is None:
-            raise Replan(_NO_COVERED_EXIT)
+            raise no_exit()
         steps_left -= 1
         equipped = yield from _exec_step("equip", lambda: ex.equip(pick, "hand"), item=pick, slot="hand")
         st = _refresh_status(ex, state)
         if str(st.get("dimension") or "overworld") != dim:
-            raise Replan(_NO_COVERED_EXIT)
+            raise no_exit()
         if emerged():
             return st, steps_left, True
         if (not equipped or not steps_left or not st.get("submerged")
                 or bare((st.get("held") or {}).get("name")) not in PICKAXE_ORDER or not checked_stone()):
-            raise Replan(_NO_COVERED_EXIT)
+            raise no_exit()
 
     steps_left -= 1
     dig_pos = list(target)
@@ -1154,7 +1230,7 @@ def _escape_covered_water(
     )
     st = _refresh_status(ex, state)
     if not dug or str(st.get("dimension") or "overworld") != dim:
-        raise Replan(_NO_COVERED_EXIT)
+        raise no_exit()
     while True:
         if emerged():
             return st, steps_left, True
@@ -1180,7 +1256,7 @@ def _escape_covered_water(
             str(st.get("dimension") or "overworld") != dim or (math.floor(after[0]), math.floor(after[2])) != (tx, tz)
         ):
             break
-    raise Replan(_NO_COVERED_EXIT)
+    raise no_exit()
 
 
 def _water_escape_active(st: dict, dim: str) -> bool:
@@ -1298,6 +1374,7 @@ def escape_water_to_shore(ex: "Executor", state: "State", *, max_steps: int = 10
         st, landed = _water_landing(ex, state, st, dim)
         if landed and not settling:
             _OPEN_WATER_SEARCHES.pop(state, None)
+            clear_pending_water_steps(state)
         return landed
 
     def finish_shore(approach: Sequence[float], *, advance: bool = True) -> Generator[dict, None, Optional[bool]]:
@@ -1323,6 +1400,7 @@ def escape_water_to_shore(ex: "Executor", state: "State", *, max_steps: int = 10
                 st = _refresh_status(ex, state)
                 return check_landing()
         _OPEN_WATER_SEARCHES.pop(state, None)
+        clear_pending_water_steps(state)
         return True
 
     def under_solid_roof() -> bool:
@@ -1341,7 +1419,7 @@ def escape_water_to_shore(ex: "Executor", state: "State", *, max_steps: int = 10
 
         def remember_step() -> None:
             nonlocal placed_shore
-            cache.invalidate(cell, dimension=dim)
+            _remember_water_step(state, cache, dim, cell)
             placed_shore = (cell[0], cell[1] + 1, cell[2])
 
         return (yield from _exec_step(
@@ -1447,7 +1525,7 @@ def escape_water_to_shore(ex: "Executor", state: "State", *, max_steps: int = 10
             if not shore_climbable and not using_step:
                 state.refresh_inventory(ex.client)
                 if total_placeable(state) >= 1:
-                    step_cell = _find_step_cell(ex, st, cache, dim, tried_places)
+                    step_cell = _find_step_cell(ex, state, st, cache, dim, tried_places)
                 if step_cell is None and not bank_dug:
                     soft_dig = _find_soft_bank_dig_cell(ex, st, cache, dim, tried_digs, tried_places)
             if step_cell is not None:
@@ -1504,7 +1582,7 @@ def escape_water_to_shore(ex: "Executor", state: "State", *, max_steps: int = 10
                       and st.get("in_water") and st.get("submerged") is False and not hostile_nearby()):
                     state.refresh_inventory(ex.client)
                     if total_placeable(state) and (
-                        step_cell := _find_step_cell(ex, st, cache, dim, tried_places, bank=failed_shore)
+                        step_cell := _find_step_cell(ex, state, st, cache, dim, tried_places, bank=failed_shore)
                     ) is not None:
                         steps_left -= 1
                         card_hit("C-365", "登岸失败，在朝岸的水格放一块可攀台阶")
@@ -3783,6 +3861,7 @@ def _flee_hostile(
             px, py, pz = current_pos
             if landed:
                 _OPEN_WATER_SEARCHES.pop(state, None)
+                clear_pending_water_steps(state)
                 nh_bank = st_cur.get("nearest_hostile") or {}
                 if not isinstance(nh_bank, dict) or not nh_bank:
                     return True
@@ -3853,13 +3932,13 @@ def _flee_hostile(
                 if target is None or target[1] > fy + 1:
                     if getattr(state, "inventory_dirty", False):
                         state.refresh_inventory(ex.client)
-                    step = _find_step_cell(ex, st_cur, cache, dim, protected_steps) if total_placeable(state) else None
+                    step = _find_step_cell(ex, state, st_cur, cache, dim, protected_steps) if total_placeable(state) else None
                     if step is not None:
                         protected_steps.add(step)
                         step_pos, block = list(step), pick_placeable(state)
                         placed = yield from _exec_step(
                             "place", lambda: ex.place(block, pos=step_pos), item=block, pos=step_pos,
-                            on_ok=lambda: cache.invalidate(step, dimension=dim),
+                            on_ok=lambda: _remember_water_step(state, cache, dim, step),
                         )
                         st_cur = _refresh_status(ex, state)
                         if placed:

@@ -480,6 +480,59 @@ class TestEscapeWater(unittest.TestCase):
                         _drive_result(escape_water_to_shore(ex, state, max_steps=3), ex)
                     self.assertEqual(ex.acts, [])
 
+    def test_surface_bobbing_does_not_extend_an_isolated_roof_over_deep_water(self) -> None:
+        blocks = {(x, y, z): "water" for x in range(-8, 9) for z in range(-8, 9) for y in range(55, 63)}
+        blocks[(0, 63, 0)] = "stone"
+        world = EscapeWorld(pos=(1.5, 61.8, 0.5), blocks=blocks, items={"cobblestone": 3},
+                            in_water=True, submerged=False)
+
+        world.on_move = _unreachable_shore
+        ex, state = world.session()
+        _drive_result(escape_water_to_shore(ex, state, max_steps=2), ex)
+        # Bob one cell higher and drift beside the lone block's open face.
+        world.st["pos"] = [2.5, 62.1, 0.5]
+        _drive_result(escape_water_to_shore(ex, state, max_steps=2), ex)
+        self.assertEqual(world.items["cobblestone"], 3)
+        self.assertNotIn("place", ex.acts)
+
+    def test_covered_replan_backs_off_nearby_water_treads_across_dispatches(self) -> None:
+        tread, neighbor = (1, 64, 0), (0, 64, 1)
+        world = EscapeWorld(blocks={
+            (0, 64, 0): "water",
+            tread: "water",
+            (1, 63, 0): "stone",
+        }, items={"cobblestone": 3}, in_water=True)
+        ex, state = world.session()
+
+        def slip_under_tread(dest):
+            self.assertEqual(dest, [1.5, 65.0, 0.5])
+            world.st.update(pos=[1.5, 62.0, 0.5], submerged=True, on_ground=False)
+            world.blocks[(1, 62, 0)] = world.blocks[(1, 63, 0)] = "water"
+            world.invalidate_block_cache()
+            raise ApiError("path_not_found", "slipped under tread")
+
+        world.on_move = slip_under_tread
+        with patch("mcagent.skills.escape.time") as clock:
+            clock.monotonic.return_value = 100.0
+            with self.assertRaisesRegex(Replan, _NO_COVERED_EXIT):
+                drive(EmergencyEscape(intent="surface"), ex, state)
+            self.assertEqual(world.blocks[tread], "cobblestone")
+
+            # Surface again, but the original tread has no clearance. A new
+            # dispatch must not extend it by placing another block next to it.
+            world.st.update(pos=[0.5, 64.0, 0.5], submerged=False)
+            state.set_status(world.status())
+            world.blocks.update({(1, 65, 0): "stone", neighbor: "water", (0, 63, 1): "stone"})
+            world.invalidate_block_cache()
+            world.on_move = _unreachable_shore
+            with self.assertRaisesRegex(Replan, "^登岸未完成：仍处于水中$"):
+                drive(EmergencyEscape(intent="surface"), ex, state)
+            self.assertEqual(world.blocks[neighbor], "water")
+
+            clock.monotonic.return_value += 60.0
+            _drive_result(escape_water_to_shore(ex, state, max_steps=1), ex)
+            self.assertEqual(world.blocks[neighbor], "cobblestone")
+
     def test_submerged_step_needs_dry_feet_and_head_and_cannot_be_placed_at_head_height(self) -> None:
         for feet, head, places in (
             ("water", "air", False),  # A head-height tread would have dry clearance.
