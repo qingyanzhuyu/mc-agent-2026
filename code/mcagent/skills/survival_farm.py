@@ -18,18 +18,19 @@ from .field import (
 )
 from .interaction import use_item_on
 from .items import AIR, SkillTerrain, bare
-from .mine_return import is_underground_in_mine
+from .mine_return import is_in_known_mine, is_underground_in_mine
 from .nav import overlaps_player_aabb
 from .recipes import RECIPES, _ingredient_items, craft_recipe, craft_window_backoff_reason
 from .registry import register
 from .sightline import (
-    DIG_EYE_REACH, ENTITY_EYE_REACH, STATION_EYE_REACH, block_center, can_reach_block, eye_to_block_dist,
+    DIG_EYE_REACH, ENTITY_EYE_REACH, STATION_EYE_REACH, block_cell, block_center, can_reach_block, eye_to_block_dist,
 )
 from .survival import (
     _BREED_PROGRESS, _PASSABLE, _PLANKS, _PLANT_PROGRESS, _SUPPORT, _above, _approach, _block,
     _can_reach, _cell, _center, _fresh_inventory, _has_progress, _neighbors, _on_ground,
     _plank_plan, _require_ready, _site_missing, _stand_for,
 )
+from .surface_return import confirmed_surface
 from .voxel_cache import voxel_cache_for
 from .workstations import reclaim_field_station
 
@@ -571,6 +572,12 @@ class PlantSeed(Skill):
         if not _on_ground(status):
             card_hit("C-357", "播种候选未确认干燥落地，禁止派发")
             return "等待干燥落地再播种"
+        if ((pos := status.get("pos")) and state.world_scope()[0] == "overworld"
+                and not state.is_in_sealed_shelter()
+                and ((surface := confirmed_surface(state)) is None or block_cell(pos) != surface)
+                and is_in_known_mine(state, pos)):
+            card_hit("C-583", "已知地下矿道内过滤播种候选")
+            return "身处地下矿道，需先返回地表后再播种"
         seed = _find_seed(state)
         if not seed and not _has_farm_tools(state):
             return "先备种子、锄头或木锄原料"

@@ -5,13 +5,14 @@ from unittest.mock import patch
 from mcagent.client import ApiError
 from mcagent.loop.policy import RulePlanner
 from mcagent.runtime import EnvBlocked, Replan
-from mcagent.skills import make
+from mcagent.skills import make, surface_return
 from mcagent.skills.scripted_world import ScriptedWorld
 from mcagent.skills.survival_camp import SleepInBed, wake_from_bed
 from mcagent.skills.survival_farm import BreedAnimal, PlantSeed
 from mcagent.skills.survival_fish import CatchFish
 from mcagent.skills.testing import drive
 from mcagent.skills.voxel_cache import voxel_cache_for
+from mcagent.skills.world_memo import memo_for
 from test_sprint1_survival_food import FoodWorld, _animal
 
 
@@ -676,6 +677,38 @@ class SurvivalTests(unittest.TestCase):
                 world = SurvivalWorld(items)
                 _, state = world.session()
                 self.assertEqual(PlantSeed.blocked(state) == "", expect_unblocked)
+
+    def test_plant_objective_is_blocked_in_known_mine_until_return_to_entrance(self):
+        entry, bottom = (0, 64, 0), (4, 60, 0)
+        world = SurvivalWorld({"wheat_seeds": 1, "stone_hoe": 1, "stone_pickaxe": 1},
+                              pos=[4.5, 60, 0.5], is_day=True)
+        _, state = world.session()
+        memo_for(state).set_mine_shaft(entry, lowest_pos=bottom)
+        planner = RulePlanner(target_goal="plant_seed")
+
+        skill, reason = planner.expand_objective_skill(state)
+        self.assertIsNone(skill)
+        self.assertIn("地下矿道", reason)
+        self.assertIn("地下矿道", PlantSeed.blocked(state))
+
+        state.set_status({**world.status(), "pos": [0.5, 64, 0.5]})
+        self.assertIsInstance(planner.expand_objective_skill(state)[0], PlantSeed)
+
+    def test_plant_allows_verified_surface_even_if_old_shaft_matches(self):
+        exit_cell = (4, 60, 0)
+        world = SurvivalWorld({"wheat_seeds": 1, "stone_hoe": 1}, pos=[4.5, 60, 0.5])
+        _, state = world.session()
+        memo_for(state).set_mine_shaft((0, 64, 0), lowest_pos=exit_cell)
+        surface_return._confirm(state, surface_return._mine(state, create=True), exit_cell)
+
+        self.assertEqual(PlantSeed.blocked(state), "")
+
+    def test_plant_nether_wart_ignores_overworld_shaft_at_same_coordinates(self):
+        world = SurvivalWorld({"nether_wart": 1}, dimension="the_nether", pos=[4.5, 60, 0.5])
+        _, state = world.session()
+        memo_for(state).set_mine_shaft((0, 64, 0), lowest_pos=(4, 60, 0))
+
+        self.assertEqual(PlantSeed.blocked(state), "")
 
     def test_plant_crafts_planks_sticks_table_and_hoe_from_raw_logs(self):
         world = SurvivalWorld({"wheat_seeds": 1, "oak_log": 2}, extra={FIELD: "dirt"})
