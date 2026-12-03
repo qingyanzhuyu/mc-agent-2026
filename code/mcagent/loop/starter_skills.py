@@ -4465,13 +4465,17 @@ class CraftGear(Skill):
         memo = memo_for(state)
 
         valid_tables: list[dict] = []
-        seen_table_cells: set[tuple[int, int, int]] = set()
+        seen_table_cells: set[_TableCell] = set()
+        skipped_tables: set[_TableCell] = set()
         skipped_cooled_table = False
         approach_stalled = False
 
         def _add_table_cand(pos_raw, *, from_memo: bool) -> None:
             nonlocal skipped_cooled_table, approach_stalled
             if not _is_valid_pos3(pos_raw) or _is_protected(pos_raw):
+                return
+            cell = block_cell(pos_raw)
+            if cell in skipped_tables:
                 return
             if memo.is_blocked(pos_raw, dimension=dim, category="station"):
                 if not approach_stalled:
@@ -4482,13 +4486,12 @@ class CraftGear(Skill):
                 if not skipped_cooled_table:
                     skipped_cooled_table = craft_table_cooling(state, pos_raw)
                 return
-            cell = (math.floor(pos_raw[0]), math.floor(pos_raw[1]), math.floor(pos_raw[2]))
             if cell in seen_table_cells:
                 return
             if eye_to_block_dist(st, pos_raw) > 64.0:
                 return
             seen_table_cells.add(cell)
-            valid_tables.append({"name": "crafting_table", "pos": [cell[0], cell[1], cell[2]], "from_memo": from_memo})
+            valid_tables.append({"name": "crafting_table", "pos": list(cell), "from_memo": from_memo})
 
         def scan_nearby_tables(radius: int) -> None:
             nearby_resp = ex.client.find_blocks(types=["crafting_table"], radius=radius, limit=5)
@@ -4497,20 +4500,27 @@ class CraftGear(Skill):
                 if isinstance(b.get("pos"), list) and len(b["pos"]) == 3:
                     _add_table_cand(b["pos"], from_memo=False)
 
-        scan_nearby_tables(5 if night_starter else 16)
-        if not night_starter:
-            for e in memo.query("station", dimension=dim, origin=st):
-                if e.block == "crafting_table" and e.status in ("untested", "reachable"):
-                    _add_table_cand(e.pos, from_memo=True)
-            if hasattr(memo, "stations"):
-                for spos in memo.stations("crafting_table", dimension=dim):
-                    _add_table_cand(spos, from_memo=True)
-            camp = memo.get_camp(dimension=dim) if hasattr(memo, "get_camp") else None
-            if isinstance(camp, dict) and camp.get("crafting_table") is not None:
-                _add_table_cand(camp["crafting_table"], from_memo=True)
-            for kpos in KNOWN_TABLES:
-                _add_table_cand(kpos, from_memo=True)
-        valid_tables.sort(key=lambda b: eye_to_block_dist(st, b["pos"]))
+        def scan_tables() -> None:
+            nonlocal skipped_cooled_table, approach_stalled
+            valid_tables.clear()
+            seen_table_cells.clear()
+            skipped_cooled_table = approach_stalled = False
+            scan_nearby_tables(5 if night_starter else 16)
+            if not night_starter:
+                for e in memo.query("station", dimension=dim, origin=st):
+                    if e.block == "crafting_table" and e.status in ("untested", "reachable"):
+                        _add_table_cand(e.pos, from_memo=True)
+                if hasattr(memo, "stations"):
+                    for spos in memo.stations("crafting_table", dimension=dim):
+                        _add_table_cand(spos, from_memo=True)
+                camp = memo.get_camp(dimension=dim) if hasattr(memo, "get_camp") else None
+                if isinstance(camp, dict) and camp.get("crafting_table") is not None:
+                    _add_table_cand(camp["crafting_table"], from_memo=True)
+                for kpos in KNOWN_TABLES:
+                    _add_table_cand(kpos, from_memo=True)
+            valid_tables.sort(key=lambda b: eye_to_block_dist(st, b["pos"]))
+
+        scan_tables()
 
         def record_table(pos: list) -> None:
             _record_known_table(pos)
@@ -4565,6 +4575,34 @@ class CraftGear(Skill):
                 searched_volume="眼前工作台、相邻脚格与头格、可封闭侧壁",
                 wake_on="cell_inventory_or_night_changed",
             )
+
+        def prepare_local_table_spot(
+            now: dict, *, excluded: set[_TableCell], preserve_exit: bool, just_surfaced: bool = False,
+        ) -> Generator[dict, None, tuple[Optional[list], dict]]:
+            site = placement_site(now)
+            if just_surfaced and (site[:2] != table_world or not local_placement_allowed(now)
+                                  or shelter_at_stance(state, now) is not None):
+                raise Replan("就地放台前站位已不安全或会话已切换")
+            health, hurt_at = state.hp, state.last_hurt_at
+            spot = yield from prepare_crafting_table_spot(
+                ex, state, now, clear_cover=False, preserve_route=True, excluded=excluded, preserve_exit=preserve_exit,
+            )
+            if spot is not None:
+                return spot, now
+            spot = yield from prepare_crafting_table_spot(
+                ex, state, now, clear_cover=True, preserve_route=True, excluded=excluded, preserve_exit=preserve_exit,
+            )
+            now = state.snapshot()
+            if (not local_placement_allowed(now) or placement_site(now) != site
+                    or state.hp < health or state.last_hurt_at > hurt_at
+                    or (just_surfaced and shelter_at_stance(state, now) is not None)):
+                raise Replan("清理放台落点时站位、会话或安全状态变化")
+            if spot is not None:
+                if just_surfaced:
+                    card_hit("C-693", "返表落点没有安全空气格，清理地被后取得放台位")
+                else:
+                    card_hit("C-313", "没有安全空气格时清理地被，就地放工作台")
+            return spot, now
 
         def place_with_recovery(spot: list, *, local: bool) -> Generator[dict, None, tuple[list, bool]]:
             site = placement_site(state.snapshot())
@@ -4630,12 +4668,13 @@ class CraftGear(Skill):
                 return spot, True
 
         def place_table(
-            spot: Optional[list] = None, *, preserve_route: bool = False,
+            spot: Optional[list] = None, *, preserve_route: bool = False, surface_cell: _TableCell | None = None,
         ) -> Generator[dict, None, tuple[list, bool]]:
             local = spot is not None
             try:
                 if spot is None:
                     now, _ = _refresh_stance(ex, state)
+                    just_surfaced = surface_cell is not None and block_cell(now["pos"]) == surface_cell
                     if preserve_route and (_table_world(state, now) != table_world or not local_placement_allowed(now)):
                         raise Replan("就地放台前站位已不安全或会话已切换")
                     if night_starter:
@@ -4643,12 +4682,17 @@ class CraftGear(Skill):
                     excluded = _excluded_table_spots(state, placement_site(now))
                     cooled = cooled_tables(now)
                     excluded.update(cooled)
-                    mine_worksite = not night_starter and is_underground_in_mine(ex, state)
-                    spot = yield from prepare_crafting_table_spot(
-                        ex, state, now, clear_cover=not excluded,
-                        preserve_route=mine_worksite or preserve_route or bool(excluded),
-                        excluded=excluded, preserve_exit=mine_worksite,
-                    )
+                    if just_surfaced:
+                        spot, _ = yield from prepare_local_table_spot(
+                            now, excluded=excluded, preserve_exit=True, just_surfaced=True,
+                        )
+                    else:
+                        mine_worksite = not night_starter and is_underground_in_mine(ex, state)
+                        spot = yield from prepare_crafting_table_spot(
+                            ex, state, now, clear_cover=not excluded,
+                            preserve_route=mine_worksite or preserve_route or bool(excluded),
+                            excluded=excluded, preserve_exit=mine_worksite,
+                        )
                     if spot is None and night_starter and not excluded:
                         spot = yield from carve_crafting_table_recess(ex, state, now, check_safety=check_local)
                     if spot is None:
@@ -4685,8 +4729,6 @@ class CraftGear(Skill):
                     _forget_known_table(table)
             if pick_ready:
                 card_hit("C-221", "矿道就地补镐已确认入包，交还目标规划")
-
-        skipped_tables: set[_TableCell] = set()
 
         def confirm_table(pos: list, *, names=None) -> bool:
             # Scan results and memo entries can be stale; line of sight does not prove block type.
@@ -4816,7 +4858,9 @@ class CraftGear(Skill):
         if skipped_tables:
             valid_tables = [tb for tb in valid_tables if tuple(tb["pos"]) not in skipped_tables]
 
-        def try_place_local_table(*, recovery: str = "") -> Generator[dict, None, bool]:
+        def try_place_local_table(
+            *, recovery: str = "", surface_cell: _TableCell | None = None,
+        ) -> Generator[dict, None, bool]:
             nonlocal st
             if not night_starter:
                 st = settle_local_table_stance(st)
@@ -4824,22 +4868,14 @@ class CraftGear(Skill):
                 return False
             scope, server, site = placement_site(st)
             mine_worksite = not night_starter and is_underground_in_mine(ex, state)
+            just_surfaced = surface_cell is not None and site == surface_cell
+            preserve_exit = mine_worksite or just_surfaced
             health, hurt_at = state.hp, state.last_hurt_at
             excluded = _excluded_table_spots(state, (scope, server, site))
             excluded.update(cooled_tables(st))
-            spot = yield from prepare_crafting_table_spot(
-                ex, state, st, clear_cover=False, preserve_route=True, excluded=excluded, preserve_exit=mine_worksite,
+            spot, st = yield from prepare_local_table_spot(
+                st, excluded=excluded, preserve_exit=preserve_exit, just_surfaced=just_surfaced,
             )
-            if spot is None:
-                spot = yield from prepare_crafting_table_spot(
-                    ex, state, st, clear_cover=True, preserve_route=True, excluded=excluded, preserve_exit=mine_worksite,
-                )
-                st = state.snapshot()
-                if (_table_world(state, st) != (scope, server) or not local_placement_allowed(st)
-                        or block_cell(st["pos"]) != site or state.hp < health or state.last_hurt_at > hurt_at):
-                    raise Replan("清理放台落点时站位、会话或安全状态变化")
-                if spot is not None:
-                    card_hit("C-313", "没有安全空气格时清理地被，就地放工作台")
             try_recess = spot is None and mine_worksite and has_recess_pick(st)
             if spot is not None or try_recess:
                 yield from _prepare_gear_sticks(ex, state, s_need, check_safety=check_safety)
@@ -4875,7 +4911,7 @@ class CraftGear(Skill):
                     elif spot is not None:
                         spot = yield from prepare_crafting_table_spot(
                             ex, state, st, clear_cover=False, preserve_route=True, expected_pos=spot,
-                            excluded=excluded, preserve_exit=mine_worksite,
+                            excluded=excluded, preserve_exit=preserve_exit,
                         )
                     if spot is not None:
                         table, newly_placed = yield from place_table(spot)
@@ -4891,6 +4927,7 @@ class CraftGear(Skill):
         if (yield from try_place_local_table()):
             return
 
+        surface_cell: _TableCell | None = None
         cur_pos_now = st.get("pos") or state.pos
         underground_now = not night_starter and is_underground_in_mine(ex, state)
         recovery_health, recovery_hurt_at = state.hp, state.last_hurt_at
@@ -4914,7 +4951,9 @@ class CraftGear(Skill):
         def safe_recovery_stance(now: dict) -> bool:
             return safe_after_approach(now, recovery_health, recovery_hurt_at)
 
-        def try_recovered_worksite(placement_hit: str) -> Generator[dict, None, bool]:
+        def try_recovered_worksite(
+            placement_hit: str, *, surface_cell: _TableCell | None = None,
+        ) -> Generator[dict, None, bool]:
             nonlocal st
             st = settle_local_table_stance(st)
             if not safe_recovery_stance(st):
@@ -4925,7 +4964,7 @@ class CraftGear(Skill):
                 if (yield from reuse_local_table(tpos, verify_landing=True)):
                     card_hit("C-691", "返程落脚后复用已可达的工作台，不再继续返表找台")
                     return True
-            return (yield from try_place_local_table(recovery=placement_hit))
+            return (yield from try_place_local_table(recovery=placement_hit, surface_cell=surface_cell))
 
         if underground_now and can_place_local_table(st) and not higher_table_available():
             def short_worksite(now: dict) -> bool:
@@ -4980,7 +5019,7 @@ class CraftGear(Skill):
                     return True
                 return False
 
-            yield from return_to_surface_from_mine(
+            surfaced = yield from return_to_surface_from_mine(
                 ex, state, stop_after_pick=target_gained if craft_pick else None,
                 stop_at_stance=stop_at_worksite,
             )
@@ -4994,12 +5033,18 @@ class CraftGear(Skill):
             if (_table_world(state, st) != table_world or state.hp < recovery_health
                     or state.last_hurt_at > recovery_hurt_at or st.get("alive") is False or st.get("ready") is False):
                 raise Replan("矿道返程后会话或安全状态变化")
-            if (yield from try_recovered_worksite("返程落脚后优先在安全空位放随身工作台")):
+            if surfaced:
+                surface_cell = block_cell(cur_pos_now)
+            if (yield from try_recovered_worksite("返程落脚后优先在安全空位放随身工作台", surface_cell=surface_cell)):
                 return
-            valid_tables = sorted(
-                (tb for tb in valid_tables if tuple(tb["pos"]) not in skipped_tables),
-                key=lambda tb: eye_to_block_dist(st, tb["pos"]),
-            )
+            if surfaced:
+                scan_tables()
+                card_hit("C-693", "返表后从新站位重扫并重排工作台候选")
+            else:
+                valid_tables = sorted(
+                    (tb for tb in valid_tables if tuple(tb["pos"]) not in skipped_tables),
+                    key=lambda tb: eye_to_block_dist(st, tb["pos"]),
+                )
 
         if local_pick is not None and (night_starter or is_underground_in_mine(ex, state)):
             # Do not start another remote workbench approach on the same failed site.
@@ -5137,7 +5182,7 @@ class CraftGear(Skill):
         if not reusing_table:
             yield from prepare_table()
             active_table_pos, newly_placed_table = yield from place_table(
-                preserve_route=place_after_cutoff or approach_stalled,
+                preserve_route=place_after_cutoff or approach_stalled, surface_cell=surface_cell,
             )
         yield from _prepare_recipe_planks(ex, state, p_need, target, check_safety=check_safety)
         yield from craft_at_table(active_table_pos, newly_placed=newly_placed_table)

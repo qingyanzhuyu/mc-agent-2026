@@ -19,6 +19,7 @@ from mcagent.loop.engine import LoopConfig, MainLoop
 from mcagent.loop.policy import CampaignPlanner, PlanDecision
 from mcagent.loop.starter_skills import (
     KNOWN_TABLES,
+    _TABLE_PLACE_FAILURES,
     CraftGear,
     GatherWood,
     MineStone,
@@ -192,6 +193,65 @@ class CraftGearReuseTableTests(unittest.TestCase):
         ex, state = world.session()
         record_mine_trail(state, [(7.5, 67.0, 0.5), origin], scope=state.world_scope())
         return world, ex, state
+
+    def _deep_furnace_exit(self, blocks, **items):
+        bottom, mouth = (0.5, 33.0, 0.5), (18.5, 69.0, 0.5)
+        world = GridWorld(
+            pos=bottom,
+            blocks={(0, 32, 0): "stone", (0, 35, 0): "stone", (1, 42, 0): "crafting_table",
+                    (18, 68, 0): "podzol", **blocks},
+            items={"cobblestone": 8, **items},
+        )
+        ex, state = world.session()
+        record_mine_trail(state, [mouth, bottom], scope=state.world_scope())
+        return world, ex, state
+
+    def test_mine_furnace_rescans_from_exit_and_reuses_new_surface_table(self):
+        for x in (19, 26):
+            with self.subTest(x=x):
+                table = (x, 69, 0)
+                world, ex, state = self._deep_furnace_exit({
+                    table: "crafting_table", (x - 1, 68, 0): "podzol",
+                })
+                move_to = world.move_to
+
+                def approach(*args, pos, **kwargs):
+                    # The pathfinder stops beside the solid table, not inside it.
+                    if tuple(pos) == table:
+                        pos = [x - 0.5, 69.0, 0.5]
+                    return move_to(*args, pos=pos, **kwargs)
+
+                with patch.object(world, "move_to", side_effect=approach):
+                    steps = drive(CraftGear(item="furnace"), ex, state)
+
+                self.assertEqual(ex.acts, ["move_to", "craft"] if x == 19 else ["move_to", "move_to", "craft"])
+                self.assertEqual(steps[0]["reason"], "return_mine_trail")
+                self.assertEqual(steps[-1]["candidate_table"], list(table))
+                self.assertEqual(state.count("furnace"), 1)
+
+    def test_mine_furnace_clears_exit_cover_without_blocking_the_way_out(self):
+        refused = (17, 69, 0)
+        for previously_refused in (False, True):
+            with self.subTest(previously_refused=previously_refused):
+                if previously_refused:
+                    cover = (19, 69, 0)
+                    blocks = {(19, 68, 0): "podzol", (17, 68, 0): "podzol", cover: "leaf_litter"}
+                else:
+                    # The covered east step is the only dry exit. The raised west
+                    # spot can hold a table but has no headroom to walk through.
+                    cover = (17, 70, 0)
+                    blocks = {(19, 68, 0): "podzol", (19, 69, 0): "leaf_litter",
+                              refused: "stone", cover: "leaf_litter", (17, 71, 0): "oak_leaves"}
+                world, ex, state = self._deep_furnace_exit(blocks, crafting_table=1)
+                site = (state.world_scope(), world.st.get("server"), (18, 69, 0))
+                cooldown = {state: {(site, refused): math.inf}} if previously_refused else {}
+                with patch.dict(_TABLE_PLACE_FAILURES, cooldown):
+                    steps = drive(CraftGear(item="furnace"), ex, state)
+
+                self.assertEqual(steps[0]["reason"], "return_mine_trail")
+                self.assertEqual((steps[1]["reason"], steps[1]["pos"]), ("clear_crafting_table_spot", list(cover)))
+                self.assertEqual([s["pos"] for s in steps if s["op"] == "place"], [list(cover)])
+                self.assertEqual(state.count("furnace"), 1)
 
     def test_mine_sword_and_furnace_reuse_the_left_pickaxe_table_without_returning(self):
         world, ex, state = self._mine_craft_session(
