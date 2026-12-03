@@ -2505,18 +2505,19 @@ def goal_opportunity_available(
             and bare(state.st.get("dimension") or "overworld") == "overworld"
             and not check_item_expr(state, _STRING_GOAL_STOCK[goal.id])):
         resolved_day = _resolve_is_day(state)
-        # Keep the discounted scouting option for bow and rod on the surface in daylight.
-        if goal.id == "ol_betsy" or resolved_day is not True or is_underground(state):
-            memo = memo_for(state) if memo is None else memo
-            if not string_source_observed(state, memo, is_day=resolved_day):
-                if goal.id != "ol_betsy":
-                    card_hit("C-818", f"{goal.id} 缺线，且地下或未确认白昼时没有可用线源，暂缓目标")
-                elif resolved_day is True:
-                    card_hit("C-604", "白天缺弩和两根线，未见可采线索，暂不选扣下悬刀")
-                    card_hit("C-612", "白天缺弩且无同层蜘蛛或矿井线索，暂缓扣下悬刀")
+        memo = memo_for(state) if memo is None else memo
+        if not string_source_observed(state, memo, is_day=resolved_day):
+            if goal.id != "ol_betsy":
+                if resolved_day is True and not is_underground(state):
+                    card_hit("C-872", f"{goal.id} 白天地表缺线且未见线源，暂缓目标")
                 else:
-                    card_hit("C-760", "未确认白昼且缺弩缺线，无可采矿井线索，暂缓扣下悬刀")
-                return False
+                    card_hit("C-818", f"{goal.id} 缺线，且地下或未确认白昼时没有可用线源，暂缓目标")
+            elif resolved_day is True:
+                card_hit("C-604", "白天缺弩和两根线，未见可采线索，暂不选扣下悬刀")
+                card_hit("C-612", "白天缺弩且无同层蜘蛛或矿井线索，暂缓扣下悬刀")
+            else:
+                card_hit("C-760", "未确认白昼且缺弩缺线，无可采矿井线索，暂缓扣下悬刀")
+            return False
     if goal.id == "ol_betsy":
         st = state.st
         # Match the existing skeleton hunt fallback; other hostiles don't unlock it.

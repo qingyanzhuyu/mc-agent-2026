@@ -3,10 +3,11 @@ from math import dist
 from unittest.mock import patch
 
 from mcagent.loop import GOAL_MAP, RulePlanner
+from mcagent.planner.skill_choice import from_choice, validate_choice
 from mcagent.runtime import EnvBlocked
 from mcagent.skills.string_gather import GatherString, _lone_spider, string_source_observed
 from mcagent.skills.testing import GridWorld, drive
-from mcagent.skills.world_memo import memo_for
+from mcagent.skills.world_memo import harvest_passive_landmarks, memo_for
 from mcagent.client import ApiError
 
 
@@ -78,11 +79,38 @@ class StringWorld(GridWorld):
 
 
 class GatherStringTests(unittest.TestCase):
+    def test_no_observed_source_blocks_tactical_choice_on_surface_and_in_shaft(self):
+        choice = {"skill": "gather_string", "args": {"count": 2}}
+        for y, is_day in ((64, True), (64, False), (59, True)):
+            with self.subTest(y=y, is_day=is_day):
+                world = StringWorld(stock=1)
+                world.st.update(pos=[0.5, y, 0.5], is_day=is_day)
+                _, state = world.session()
+                if y == 59:
+                    memo_for(state).set_mine_shaft((0, 72, 0), lowest_pos=(0, y, 0))
+                self.assertIn("线源", GatherString.blocked(state))
+                self.assertFalse(validate_choice(choice, state, min_verified="offline")[0])
+
+    def test_tactical_count_above_held_stock_still_requires_a_source(self):
+        spider = mob()
+        _, state = StringWorld(mobs=[spider], stock=2).session()
+
+        def valid(count):
+            return validate_choice({"skill": "gather_string", "args": {"count": count}},
+                                   state, min_verified="offline")[0]
+
+        self.assertTrue(valid(2))
+        self.assertFalse(valid(3))
+        memo_for(state).record_objective_entities(state.world_scope(), [spider])
+        self.assertTrue(valid(3))
+
     def test_web_first_uses_held_sword_and_counts_only_missing_string(self):
         world = StringWorld(webs=((2, 64, 0), (3, 64, 0)), mobs=[mob()], stock=1)
         ex, state = world.session()
+        harvest_passive_landmarks(state, blocks=[{"name": "cobweb", "pos": [2, 64, 0]}])
+        skill = from_choice({"skill": "gather_string"}, state, min_verified="offline")
         with patch("mcagent.skills.string_gather.card_hit") as hit:
-            drive(GatherString(), ex, state)
+            drive(skill, ex, state)
         self.assertEqual(state.count("string"), 2)
         self.assertEqual(world.calls, [
             ("equip", {"slot": "hand", "item": "stone_sword"}),
@@ -147,10 +175,13 @@ class GatherStringTests(unittest.TestCase):
         self.assertEqual((next_skill.name, next_skill.args["count"]), ("gather_string", 3))
 
     def test_daytime_neutral_spider_is_reobserved_and_drops_are_collected(self):
-        world = StringWorld(mobs=[mob()])
+        spider = mob()
+        world = StringWorld(mobs=[spider])
         ex, state = world.session()
+        memo_for(state).record_objective_entities(state.world_scope(), [spider])
+        skill = from_choice({"skill": "gather_string", "args": {"count": 1}}, state, min_verified="offline")
         with patch("mcagent.skills.string_gather.wait_attack_cooldown"):
-            drive(GatherString(), ex, state)
+            drive(skill, ex, state)
         self.assertEqual(state.count("string"), 2)
         self.assertEqual(ex.acts, ["equip", "attack", "attack", "move_to"])
         self.assertEqual([a for action, a in world.calls if action == "attack"],

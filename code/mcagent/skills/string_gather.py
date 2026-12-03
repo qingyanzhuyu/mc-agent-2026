@@ -75,6 +75,13 @@ def string_source_observed(state, memo, *, is_day):
                and day_hunt_clear(None, st, rows, row["id"]) for row in rows)
 
 
+def _string_source_blocker(state, st):
+    if string_source_observed(state, memo_for(state), is_day=overworld_day(st)):
+        return ""
+    card_hit("C-872", "缺线且未见线源，拦截采线派发")
+    return "未观测到可用线源（蜘蛛网、同层矿井或白天落单蜘蛛）"
+
+
 def _require_footing(ex, state, st, *, hp=12):
     if reason := gate_reason(state, st, min_health=hp):
         raise _unavailable(reason)
@@ -376,9 +383,19 @@ class GatherString(Skill):
 
     @classmethod
     def blocked(cls, state):
-        return gate_reason(state, state.snapshot(), min_health=12) or (
-            "" if carried_sword(state) else "采线需要一把剑"
-        )
+        st = state.snapshot()
+        if reason := gate_reason(state, st, min_health=12):
+            return reason
+        if not carried_sword(state):
+            return "采线需要一把剑"
+        return _string_source_blocker(state, st) if state.count("string") < 2 else ""
+
+    def can_start(self, state):
+        if not super().can_start(state):
+            return False
+        # The menu gate already checked sources below the default stock.
+        held = state.count("string")
+        return not (2 <= held < self.args["count"] and _string_source_blocker(state, state.snapshot()))
 
     def run(self, ex, state):
         refresh_inventory(ex, state)
