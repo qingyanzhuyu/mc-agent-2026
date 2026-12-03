@@ -460,19 +460,15 @@ class EmergencyEscape(Skill):
             is_ranged = h_name in _RANGED_HOSTILES
             if is_creeper:
                 safe_dist = creeper_flee_clearance(state)
-            elif is_ranged:
-                safe_dist = effective_hostile_flee_dist(state, h_name)
             else:
-                safe_dist = 6.0
+                safe_dist = effective_hostile_flee_dist(state, h_name)
             dist = hostile.get("dist")
             cur_pos = _valid_pos(st.get("pos"))
             start = self._start_pos
             stalled = start is not None and cur_pos is not None and math.hypot(
                 cur_pos[0] - start[0], cur_pos[2] - start[2],
             ) < FLEE_MIN_HORIZONTAL_PROGRESS
-            if stalled and (not _is_number(dist) or dist < (
-                safe_dist if is_creeper else effective_hostile_flee_dist(state, h_name)
-            )):
+            if stalled and (not _is_number(dist) or dist < safe_dist):
                 if is_creeper and _is_number(dist) and dist >= 7.0:
                     card_hit("C-294", "苦力怕仍在旧 7m 验收范围外、但未达到新安全距")
                 card_hit("C-294", "未封道或进掩体，水平停滞且敌怪仍触发逃生")
@@ -502,6 +498,13 @@ class EmergencyEscape(Skill):
                 if _is_number(dist) and dist >= 6.0:
                     card_hit("C-774", "仍在远程敌怪的实际逃生半径内，拒绝按旧 6 格距离验收")
                 return step_error or "脱离未完成：远程敌怪仍在有效逃生距离内"
+            if (
+                not is_creeper and _is_number(dist) and dist >= self._start_flee_clearance
+                and self._start_hostile_dist is not None and self._start_hostile_dist >= self._start_flee_clearance
+            ):
+                # A sidestep that starts and ends at range is not a close-range burst.
+                card_hit("C-834", "近战撤退仍未达到扩大的逃生距离，拒绝按旧 6 格验收")
+                return "脱离未完成：敌对生物仍处于近战威胁距离"
             if start is not None and cur_pos is not None:
                 if math.dist(start, cur_pos) >= 4.0:
                     return step_error

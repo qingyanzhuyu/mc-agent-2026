@@ -11,6 +11,7 @@ from unittest.mock import patch
 from mcagent.client import ApiError, Client
 from mcagent.loop.auditor import SoakObserver
 from mcagent.loop.engine import LoopConfig, MainLoop
+from mcagent.loop.flee_retry import flee_oscillation_active, flee_retry_scope, flee_stall_active, record_flee_result
 from mcagent.loop.policy import CampaignPlanner, PlanDecision
 from mcagent.runtime import Replan
 from mcagent.skills import surface_return
@@ -370,7 +371,7 @@ class CoveredSkeletonWorld(RelogWorld):
         return {"pos": list(pos), "moved": 1.5}
 
 
-class RangedCoverRetryTests(unittest.TestCase):
+class EscapeVerificationTests(unittest.TestCase):
     def setUp(self):
         self.world = CoveredSkeletonWorld()
         self.ex, self.state = self.world.session()
@@ -397,6 +398,19 @@ class RangedCoverRetryTests(unittest.TestCase):
             del self.world.blocks[cell]
         self.assertEqual(self.planner.select(self.state, []).skill.name, EmergencyEscape.name)
 
+    def test_armored_flee_gives_way_after_one_sidestep_behind_cover_within_eight_blocks(self):
+        self.world.st["armor_points"] = 5
+        self.world.mobs[0]["pos"][0] = 7.3  # 6.8 m before the sidestep, still under 8 m afterward.
+        self.state.set_status(self.world.status())
+        self.state.set_safety_intent({"kind": "flee", "severity": "soft"})
+
+        drive(EmergencyEscape(intent="flee"), self.ex, self.state)
+        with self.assertRaisesRegex(Replan, "掩体.*退避"):
+            drive(EmergencyEscape(intent="flee"), self.ex, self.state)
+
+        self.assertEqual(self.ex.acts, ["control"])
+        self.assertEqual(self.planner.select(self.state, []).skill.name, DigUntilInterrupted.name)
+
     def test_second_shooter_cancels_hold_even_if_nearest_hostile_has_not_changed(self):
         drive(EmergencyEscape(intent="flee"), self.ex, self.state)
         with self.assertRaisesRegex(Replan, "掩体.*退避"):
@@ -420,6 +434,56 @@ class RangedCoverRetryTests(unittest.TestCase):
                 drive(EmergencyEscape(intent="flee"), self.ex, self.state)
             destination = [0.5, 25.0, 5.0]  # A 0.5 m step crosses the actual 10 m threshold.
             drive(EmergencyEscape(intent="flee"), self.ex, self.state)
+
+    def test_critical_melee_retreat_requires_the_expanded_clearance_after_a_sidestep(self):
+        def retreat(ex, state, intent):
+            result = ex.move_to(pos=destination)
+            state.refresh_status(ex.client, max_age_s=0)
+            yield rec("move_to", result)
+            return True
+
+        self.world.st["health"] = 2
+        self.world.mobs = [{"id": 7, "type": "hostile", "name": "zombie", "pos": [9.0, 25.0, 0.5]}]
+        self.state.set_status(self.world.status())
+        with patch("mcagent.skills.escape.escape_hazard_step", retreat):
+            destination = [0.5, 25.0, 2.0]  # Valid movement, but still 8.63 m from the zombie.
+            with self.assertRaisesRegex(Replan, "脱离未完成"):
+                drive(EmergencyEscape(intent="flee"), self.ex, self.state)
+            destination = [-1.0, 25.0, 2.0]  # Now beyond the 9 m clearance.
+            drive(EmergencyEscape(intent="flee"), self.ex, self.state)
+
+
+class FleeRetryTests(unittest.TestCase):
+    far_stall = "脱离未完成：远距撤退未产生 1.5m 水平位移，也未拉开 2m 敌距"
+
+    def test_three_moving_far_or_ranged_failures_activate_regional_backoff(self):
+        for reason in (self.far_stall, "脱离未完成：远程敌怪仍在有效逃生距离内"):
+            with self.subTest(reason=reason):
+                world = RelogWorld()
+                world.set_mobs([mob("skeleton", 7, 8.5)])
+                _, state = world.session()
+                scope = flee_retry_scope(state)
+                other = (ORIGIN[0], ORIGIN[1], ORIGIN[2] + 1)
+                for attempt, (start, end) in enumerate(((ORIGIN, other), (other, ORIGIN), (ORIGIN, other)), 1):
+                    world.st["pos"] = list(end)
+                    state.set_status(world.status())
+                    record_flee_result(state, scope, start, reason)
+                    self.assertEqual(flee_oscillation_active(state), attempt == 3)
+
+                world.set_mobs([mob("skeleton", 7, 3.5)])
+                state.set_status(world.status())
+                self.assertFalse(flee_oscillation_active(state))
+
+    def test_two_same_cell_far_stalls_activate_cell_backoff(self):
+        world = RelogWorld()
+        world.set_mobs([mob("zombie", 7, 8.5)])
+        _, state = world.session()
+        scope = flee_retry_scope(state)
+        record_flee_result(state, scope, ORIGIN, self.far_stall)
+        self.assertFalse(flee_stall_active(state))
+        record_flee_result(state, scope, ORIGIN, self.far_stall)
+        self.assertTrue(flee_stall_active(state))
+        self.assertFalse(flee_oscillation_active(state))
 
 
 class RelogLoopTests(unittest.TestCase):

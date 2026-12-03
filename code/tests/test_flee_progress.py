@@ -222,14 +222,19 @@ class FleeProgressTests(unittest.TestCase):
                     self.assertNotEqual(skill.verify_done(state), "")
                     self.assertEqual(state.pos, start)
 
-    def test_low_health_flee_accepts_real_retreat_or_new_clearance(self):
-        for moved, after_dist in ((1.5, 8.9), (0, 10.9)):
+    def test_low_health_flee_from_range_requires_new_clearance(self):
+        for moved, after_dist, escaped in ((1.5, 8.9, False), (1.5, 9.0, True), (0, 10.9, True)):
             with self.subTest(moved=moved, after_dist=after_dist):
                 world = PursuitWorld("zombie", 8.9, health=7.0, sprint_moved=moved, sprint_dist=after_dist)
                 ex, state = world.session()
                 skill = EmergencyEscape(intent="flee")
-                drive(skill, ex, state)
-                self.assertEqual(skill.verify_done(state), "")
+                if escaped:
+                    drive(skill, ex, state)
+                    self.assertEqual(skill.verify_done(state), "")
+                else:
+                    with self.assertRaisesRegex(Replan, "脱离未完成"):
+                        drive(skill, ex, state)
+                    self.assertNotEqual(skill.verify_done(state), "")
 
     def test_timeout_preserves_retreat_from_start(self):
         world = PursuitWorld("zombie", 2.0, sprint_moved=2.25, sprint_dist=3.25, timeout_dist=4.5)

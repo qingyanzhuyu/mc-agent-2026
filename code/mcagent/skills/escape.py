@@ -2929,7 +2929,8 @@ def _ranged_los_cells(pos: Sequence[float], threat: Sequence[float]) -> list[Cel
 
 _RANGED_HOLD_WINDOW_S = 15.0
 _RANGED_HOLD_RADIUS = 3.0
-_RANGED_HOLD_MIN_DIST = 8.0  # The safety monitor may urgently preempt at or below this distance.
+_RANGED_HOLD_CLOSE_DIST = 4.5
+_RANGED_URGENT_DIST = 8.0  # The safety monitor may urgently preempt at or below this distance.
 
 
 @dataclass(frozen=True, slots=True)
@@ -2980,7 +2981,7 @@ def _verify_ranged_hold(state: "State", st: dict, client: Any, hold: _RangedHold
     if name not in _RANGED_HOSTILES or type(dist) not in (int, float) or not math.isfinite(dist):
         return None
     flee_dist = effective_hostile_flee_dist(state, name)
-    if (not _RANGED_HOLD_MIN_DIST < dist < flee_dist
+    if (not _RANGED_HOLD_CLOSE_DIST < dist < max(flee_dist, _RANGED_URGENT_DIST)
             or not callable(get_entities := getattr(client, "get_entities", None))):
         return None
     pos = st["pos"]
@@ -2991,7 +2992,7 @@ def _verify_ranged_hold(state: "State", st: dict, client: Any, hold: _RangedHold
         nearby = get_entities(radius=max(12.0, flee_dist), types=["hostile"], **kwargs).get("entities")
         if (not isinstance(nearby, list) or len(nearby) != 1 or not isinstance(mob := nearby[0], dict)
                 or mob.get("id") != hold.hostile_id or (threat := _valid_vec3(mob.get("pos"))) is None
-                or math.dist(pos, threat) <= _RANGED_HOLD_MIN_DIST):
+                or math.dist(pos, threat) <= _RANGED_HOLD_CLOSE_DIST):
             return None
         ray = _ranged_los_cells(pos, threat)
         walls = ray if hold.wall is None else ((hold.wall,) if hold.wall in ray else ())
@@ -4572,13 +4573,12 @@ def _flee_hostile(
                 h_pos is not None and _is_ranged_los_blocked(ex, px, py, pz, h_pos, cache, dim)
             )
             # Existing cover buys one local retreat, not repeated sidesteps against the same shooter.
-            all_hostiles_far = h_dist >= 4.5 and all(
-                math.hypot(px - float(ep[0]), pz - float(ep[2])) >= 4.5
+            all_hostiles_far = h_dist >= _RANGED_HOLD_CLOSE_DIST and all(
+                math.hypot(px - float(ep[0]), pz - float(ep[2])) >= _RANGED_HOLD_CLOSE_DIST
                 for ent in _collect_nearby_hostiles(ex, px, py, pz, hostile, radius=10)
                 if (ep := _valid_vec3(ent.get("pos"))) is not None
             )
-            track_hold = h_name in _RANGED_HOSTILES and h_dist > _RANGED_HOLD_MIN_DIST
-            hold = _ranged_holds.get(state) if track_hold and already_los_blocked and all_hostiles_far else None
+            hold = _ranged_holds.get(state) if already_los_blocked and all_hostiles_far else None
             repeated_hold = hold is not None and hold.matches(state, st)
             if repeated_hold:
                 card_hit("C-774", "同一实心掩体附近仍有同一射手，跳过重复的短冲")
@@ -4589,6 +4589,8 @@ def _flee_hostile(
                             until=time.monotonic() + _RANGED_HOLD_WINDOW_S,
                         )
                         card_hit("C-774", "复核同一射手仍被实墙隔开，短时让出逃生调度")
+                        if h_dist <= _RANGED_URGENT_DIST:
+                            card_hit("C-834", "8 格内同一射手仍被实墙隔开，阻止再次掩体短冲")
                     raise Replan("实心掩体仍隔开同一远程敌怪，短时退避复查")
             if already_los_blocked and all_hostiles_far and not repeated_hold:
                 hold_pref_yaw = (
@@ -4610,10 +4612,10 @@ def _flee_hostile(
                     hold = _RangedHold(
                         (px, py, pz), entity_id, (state.world_scope(), state.connection_epoch),
                         state.hp, state.last_hurt_at, state.last_hurt_seq, time.monotonic() + _RANGED_HOLD_WINDOW_S,
-                    ) if track_hold and type(entity_id) is int else None
+                    ) if h_name in _RANGED_HOSTILES and type(entity_id) is int else None
                     ok_hold, _ = yield from _control_step(
                         ex,
-                        record_extra={"skeleton_cover": True, "ranged_hold": track_hold},
+                        record_extra={"skeleton_cover": True, "ranged_hold": True},
                         forward=True,
                         sprint=True,
                         jump=(not zero_stall) or _needs_step_jump(ex, px, py, pz, safe_hold_yaw, cache, dim),
@@ -4627,22 +4629,23 @@ def _flee_hostile(
                     hp_after = _valid_vec3(st_hold.get("pos")) or (px, py, pz)
                     moved_hold_xz = math.hypot(hp_after[0] - px, hp_after[2] - pz)
                     if moved_hold_xz >= 0.5:
-                        if not track_hold:
-                            # Preserve the close barricade burst; do not send it out into slower A*.
-                            return True
                         after_hostile = safety_proximity_hostile(state, st_hold, filter_neutral=False)
                         after_dist = after_hostile.get("dist")
                         after_name = bare(after_hostile.get("name")).strip().lower()
                         clearance = creeper_flee_clearance(state) if after_name == "creeper" else (
                             effective_hostile_flee_dist(state, after_name)
                         )
-                        if not after_hostile or (type(after_dist) in (int, float) and after_dist >= clearance):
+                        if not after_hostile or (
+                            type(after_dist) in (int, float) and after_dist >= max(clearance, _RANGED_URGENT_DIST)
+                        ):
                             _ranged_holds.pop(state, None)
                             return True
                         if hold is not None and hold.matches(state, st_hold):
                             wall = _verify_ranged_hold(state, st_hold, ex.client, hold)
                             _ranged_holds[state] = replace(hold, wall=wall)
                             if wall is not None:
+                                if h_dist <= _RANGED_URGENT_DIST:
+                                    card_hit("C-834", "8 格内的掩体短冲后仍有实墙遮挡，登记退避证据")
                                 yield rec("hold_ranged_cover", threat_id=hold.hostile_id)
                                 return True
                             card_hit("C-774", "短冲未脱离射程且未确认仍有实墙遮挡，继续搜退路")

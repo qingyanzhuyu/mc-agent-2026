@@ -596,7 +596,15 @@ class EmergencyEscapeSkillTests(unittest.TestCase):
         # flee
         sk_flee = make("emergency_escape", {"intent": "flee"})
         self.assertEqual(sk_flee.verify_done(_state_with(nearest_hostile=None), {}), "")
-        self.assertEqual(sk_flee.verify_done(_state_with(nearest_hostile={"name": "zombie", "dist": 6.0}), {}), "")
+        self.assertEqual(sk_flee.verify_done(_state_with(
+            health=20, armor_points=5, nearest_hostile={"name": "zombie", "dist": 6.0},
+        ), {}), "")
+        self.assertNotEqual(sk_flee.verify_done(_state_with(
+            health=20, nearest_hostile={"name": "zombie", "dist": 6.0},
+        ), {}), "")
+        self.assertEqual(sk_flee.verify_done(_state_with(
+            health=20, nearest_hostile={"name": "zombie", "dist": 9.0},
+        ), {}), "")
         self.assertNotEqual(sk_flee.verify_done(_state_with(nearest_hostile={"name": "zombie", "dist": 2.5}), {}), "")
 
         # flee 位移 >= 4.0 格时即使敌对生物仍近也判定通过
