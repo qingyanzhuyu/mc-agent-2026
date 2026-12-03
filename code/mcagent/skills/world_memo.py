@@ -33,6 +33,13 @@ ALL_LOG_BLOCKS: tuple[str, ...] = (
     "oak_log", "birch_log", "spruce_log", "jungle_log", "acacia_log",
     "dark_oak_log", "cherry_log", "mangrove_log", "pale_oak_log",
 )
+
+
+def is_tree_support(name: str) -> bool:
+    """Classify a bare block name for surface landing and camp placement."""
+    return name.endswith("_leaves") or name in ALL_LOG_BLOCKS
+
+
 BED_BLOCKS: tuple[str, ...] = tuple(
     f"{c}_bed" for c in ("white", "orange", "magenta", "light_blue", "yellow", "lime", "pink", "gray",
                          "light_gray", "cyan", "purple", "blue", "brown", "green", "red", "black")

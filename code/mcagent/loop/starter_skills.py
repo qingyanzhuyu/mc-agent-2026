@@ -76,7 +76,7 @@ from ..skills.surface_return import pack_mine_table
 from ..skills.terrain_scan import OCCLUDED, has_terrain_view, section_block, section_names, terrain_blocks
 from ..skills.voxel_cache import has_batch_get_blocks, track_local_mutation
 from ..skills.workstations import is_station_block, reclaim_field_station
-from ..skills.world_memo import WorldResourceMemo, memo_for, reset_all_world_memos, structure_tags_for
+from ..skills.world_memo import WorldResourceMemo, is_tree_support, memo_for, reset_all_world_memos, structure_tags_for
 from . import wood_canopy
 from .gear_table_wait import gear_table_block, suspend_gear_table
 
@@ -1861,8 +1861,8 @@ class ScoutIsland(Skill):
             ):
                 return False
             ix, fy, iz = map(math.floor, cur)
-            support = _probe_block_name(ex, [ix, fy - 1, iz], dim=dim, reason="侦察树冠短降起点叶片")
-            if not support or not support.endswith("_leaves"):
+            support = _probe_block_name(ex, [ix, fy - 1, iz], dim=dim, reason="侦察树冠短降起点支撑")
+            if not is_tree_support(support or ""):
                 return False
             checked_canopy = True
 
@@ -1874,12 +1874,12 @@ class ScoutIsland(Skill):
             columns = [(ix + dx, iz + dz) for dx in range(-2, 3) for dz in range(-2, 3)
                        if 1 <= abs(dx) + abs(dz) <= 2]
 
-            def descent_levels() -> dict[tuple[int, int], int]:
+            def descent_levels() -> tuple[dict[tuple[int, int], int], set[tuple[int, int]]]:
                 blocks = terrain_blocks(
                     ex.client, ((x, y, z) for x, z in columns for y in range(fy - 4, fy + 2)),
                     dimension=dim, force=True, opaque=False, need_props=_snow_layers, reason="侦察树冠短降路线",
                 )
-                levels = {}
+                levels, tree_columns = {}, set()
                 for x, z in columns:
                     if not is_clear_space(blocks.get((x, fy + 1, z))):
                         continue
@@ -1888,12 +1888,14 @@ class ScoutIsland(Skill):
                         if is_clear_space(block):
                             continue
                         name = bare((block or {}).get("name"))
-                        if y < fy and (name.endswith("_leaves")
-                                       or name in SAFE_GROUND and name not in _SCOUT_UNSTABLE_STEP_FLOORS):
+                        tree = is_tree_support(name)
+                        if y < fy and (tree or name in SAFE_GROUND and name not in _SCOUT_UNSTABLE_STEP_FLOORS):
                             if not _is_protected((x, y + 1, z)):
                                 levels[x, z] = y + 1
+                                if tree:
+                                    tree_columns.add((x, z))
                         break
-                return levels
+                return levels, tree_columns
 
             dirs = ((1, 0), (-1, 0), (0, 1), (0, -1))
 
@@ -1906,7 +1908,7 @@ class ScoutIsland(Skill):
                     elif level is not None:
                         yield x, level, z
 
-            levels = descent_levels()
+            levels, tree_columns = descent_levels()
             drops = set(drop_cells(levels))
 
             def descent_order(p):
@@ -1921,15 +1923,25 @@ class ScoutIsland(Skill):
                     ) else 2
                 return progress, p[1], abs(p[0] - ix) + abs(p[2] - iz), p
 
+            ordered_drops = sorted(drops, key=descent_order)
+
+            def on_tree(p):
+                return (p[0], p[2]) in tree_columns
+
+            tree_was_first = bool(ordered_drops and on_tree(ordered_drops[0]))
+            ordered_drops.sort(key=on_tree)
             usable = drops
-            for x, y, z in sorted(drops, key=descent_order)[:3]:
+            for x, y, z in ordered_drops[:3]:
                 if usable is None:
-                    usable = set(drop_cells(descent_levels()))
+                    fresh_levels, _ = descent_levels()
+                    usable = set(drop_cells(fresh_levels))
                 if (x, y, z) not in usable:
                     continue
                 if has_terrain_view(ex.client):
                     usable = None
                 dest = [x + 0.5, float(y), z + 0.5]
+                if tree_was_first and (x, z) not in tree_columns:
+                    card_hit("C-658", "ScoutIsland 短降优先尝试非树冠落点")
                 try:
                     moved = _bounded_move_to(ex, dest, rng=0.4, timeout=8.0)
                 except Replan as e:
@@ -2966,8 +2978,17 @@ class ScoutIsland(Skill):
                 short_revisit = True
                 card_hit("C-431", "陆地短跳落回最近锚点，冷却目标且不记为完成")
             # 防止同 X/Z 假成功：原地未位移且距目标仍 > 3 格时不视为到达，继续尝试或转脱困
-            if (revisited or (math.dist(arrived, before_c) < 0.8 and math.dist(arrived, dest) > 3.0)
-                    or (repeated_landing is not None and same_scout_recovery_area(arrived, repeated_landing))):
+            keep_trying = (revisited or (math.dist(arrived, before_c) < 0.8 and math.dist(arrived, dest) > 3.0)
+                           or (repeated_landing is not None and same_scout_recovery_area(arrived, repeated_landing)))
+            if not keep_trying and overworld and _dry_landed():
+                ax, ay, az = block_cell(arrived)
+                floor = (ax, ay - 1, az)
+                if floor != tuple(chosen) and is_tree_support(_probe_block_name(
+                    ex, floor, anchor_cache, dim, reason="侦察范围内停步后的实际支撑",
+                ) or ""):
+                    keep_trying = True
+                    card_hit("C-658", "ScoutIsland 不把目标附近的树冠停步记作抵达陆地")
+            if keep_trying:
                 cool_anchor(dest)
                 if attempts >= 3:
                     break

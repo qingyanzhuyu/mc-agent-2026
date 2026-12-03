@@ -23,7 +23,9 @@ from .sightline import block_cell, eye_to_block_dist, feet_pos
 from .survival import _on_ground
 from .terrain_scan import OCCLUDED, has_terrain_view, section_names, terrain_block, terrain_blocks
 from .voxel_cache import has_batch_get_blocks, voxel_cache_for
-from .world_memo import SPIRAL_RING_RADII, STRUCTURE_FINGERPRINTS, entity_landmark_tags, memo_for, structure_tags_for
+from .world_memo import (
+    SPIRAL_RING_RADII, STRUCTURE_FINGERPRINTS, entity_landmark_tags, is_tree_support, memo_for, structure_tags_for,
+)
 
 NETHER_BIOMES: frozenset[str] = frozenset({"nether_wastes", "soul_sand_valley", "crimson_forest", "warped_forest", "basalt_deltas"})
 _HAZARD_BLOCKS: frozenset[str] = AIR | {"water", "lava", "flowing_water", "flowing_lava", "bubble_column", "fire", "soul_fire", "powder_snow", "magma_block", "cactus", "campfire", "soul_campfire", "sweet_berry_bush"}
@@ -322,8 +324,9 @@ def _spiral_anchor(memo: Any, st: Mapping[str, Any], dim: str) -> tuple[float, f
 def _pick_overworld_waypoint(
     ex: Any, state: Any, origin: tuple[float, float, float],
     columns: Sequence[tuple[int, int]], dy_list: tuple[int, ...], *, check_void: bool,
+    deferred_canopy: Optional[list[list[float]]] = None,
 ) -> Optional[list[float]]:
-    """Prefer ordinary landings; probe larger height changes only if none are usable."""
+    """Prefer non-tree support across both height windows; retain the first safe canopy."""
     ox, oy, oz = map(math.floor, origin)
     memo, cache = memo_for(state), voxel_cache_for(state)
     floors = [(ox, oy - k, oz) for k in (1, 2)]
@@ -368,6 +371,7 @@ def _pick_overworld_waypoint(
                                          dimension="overworld", reason=reason)
         return name_at(cell) != OCCLUDED and is_safe_solid_floor(blocks[cell])
 
+    canopy = None
     for extended, (offsets, ys, probe_ys) in enumerate(stages):
         probe = [(x, y, z) for x, z in columns for y in probe_ys]
         if not extended:
@@ -391,18 +395,38 @@ def _pick_overworld_waypoint(
                 memo.prune_void_edges_near((x, z))
             for dy in offsets:
                 y = oy + dy
+                floor = (x, y - 1, z)
                 if (is_clear_space(value((x, y, z))) and is_clear_space(value((x, y + 1, z)))
-                        and safe_floor((x, y - 1, z))):
+                        and safe_floor(floor)):
                     if scout_trapped(state, (x, y, z)):
                         card_hit("C-378", "扇区体检避开已确认困点")
                         continue
-                    candidates.append((x, y, z))
-                    break
-        for x, y, z in candidates:
-            if not memo.is_near_void_edge((x, z)):
-                if extended:
-                    card_hit("C-366", "SurveyIsland 扩大高度探测后找到安全站位")
-                return [x + 0.5, float(y), z + 0.5]
+                    tree = is_tree_support(name_at(floor))
+                    candidates.append((x, y, z, tree))
+                    if not tree:
+                        break
+        for x, y, z, tree in candidates:
+            if memo.is_near_void_edge((x, z)):
+                continue
+            if tree:
+                if canopy is None:
+                    canopy = (x, y, z, extended)
+                continue
+            if canopy is not None:
+                card_hit("C-658", "SurveyIsland 优先选择非树冠安全落点")
+            if extended:
+                card_hit("C-366", "SurveyIsland 扩大高度探测后找到安全站位")
+            return [x + 0.5, float(y), z + 0.5]
+
+    if canopy is not None:
+        x, y, z, extended = canopy
+        if extended:
+            card_hit("C-366", "SurveyIsland 扩大高度探测后找到安全站位")
+        dest = [x + 0.5, float(y), z + 0.5]
+        if deferred_canopy is None:
+            return dest
+        deferred_canopy.append(dest)
+        return None
 
     if check_void and any(safe_floor(cell) for cell in floors):
         for x, z in columns:
@@ -421,6 +445,7 @@ def _pick_sector_waypoint(
     sector_idx: int, total_sectors: int, radius: int,
     *, ring_radius: Optional[int] = None, anchor: Optional[tuple[float, float, float]] = None,
     direction: Optional[tuple[float, float]] = None,
+    deferred_canopy: Optional[list[list[float]]] = None,
 ) -> Optional[list[float]]:
     """沿扇区或环形目标射线探测经方块验证的干燥安全落脚路点，并避开虚空/熔岩海与悬崖边缘。"""
     if direction is not None:
@@ -447,7 +472,9 @@ def _pick_sector_waypoint(
     columns = ray_columns((min(radius, 32), 16, 8) if high_rtt else full_dists)
     check_void = not high_rtt or base_y >= 58
     if dim == "overworld":
-        return _pick_overworld_waypoint(ex, state, origin, columns, dy_list, check_void=check_void)
+        return _pick_overworld_waypoint(
+            ex, state, origin, columns, dy_list, check_void=check_void, deferred_canopy=deferred_canopy,
+        )
     origin_floors = [(math.floor(ox), base_y - k, math.floor(oz)) for k in (1, 2)]
     reason = "体检扇区非主世界落点与虚空边界"
     names = section_names(
@@ -550,17 +577,33 @@ def survey_sector(
     cur_biome, discovered_tags, total_ingested = _sample_site(ex, state, memo, st, dim, sector_idx, scan_r)
     origin = feet_pos(st)
     wp = None
+    deferred_canopy = None
+    radar_canopy = False
     if prefer_radar and not _has_active_threat(state, st):
         hint = memo.query_unvisited_radar_direction(origin, dimension=dim)
         if hint is not None:
             dx = hint.pos[0] + 0.5 - origin[0]
             dz = hint.pos[2] + 0.5 - origin[2]
             hop_radius = max(1, min(eff_r, round(math.hypot(dx, dz))))
-            wp = _pick_sector_waypoint(ex, state, origin, dim, sector_idx, total_sectors, hop_radius, direction=hint.direction)
+            deferred_canopy = [] if dim == "overworld" else None
+            wp = _pick_sector_waypoint(
+                ex, state, origin, dim, sector_idx, total_sectors, hop_radius,
+                direction=hint.direction, deferred_canopy=deferred_canopy,
+            )
+            radar_canopy = bool(deferred_canopy)
             if wp is not None:
                 card_hit("C-259", "SurveyIsland 选中雷达方向的安全落点")
     if wp is None:
-        wp = _pick_sector_waypoint(ex, state, origin, dim, sector_idx, total_sectors, eff_r, ring_radius=ring_radius, anchor=anchor)
+        wp = _pick_sector_waypoint(
+            ex, state, origin, dim, sector_idx, total_sectors, eff_r,
+            ring_radius=ring_radius, anchor=anchor, deferred_canopy=deferred_canopy,
+        )
+        if wp is None and deferred_canopy:
+            wp = deferred_canopy[0]
+            if radar_canopy:
+                card_hit("C-259", "SurveyIsland 选中雷达方向的安全落点")
+        elif wp is not None and radar_canopy:
+            card_hit("C-658", "SurveyIsland 雷达方向只有树冠，改走扇区的非树冠安全落点")
     moved = (yield from _move_step(ex, wp, sector=sector_idx, avoid_recent_stalls=True)) if wp is not None else False
     if moved:
         st2 = state.refresh_status(ex.client, max_age_s=0)

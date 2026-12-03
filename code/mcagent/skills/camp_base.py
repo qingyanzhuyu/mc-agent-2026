@@ -46,7 +46,7 @@ from .recipes import _table_position, craft_bag_counts, craft_once, craft_recipe
 from .registry import register
 from .sightline import Cell, Point3, block_cell, can_reach_block, eye_to_block_dist, feet_pos, point3
 from .windows import is_storage_window, put_window_item, take_container_item, window_amount, window_view
-from .world_memo import ALL_LOG_BLOCKS, _CAMP_OVERFLOW_PREFIX, memo_for
+from .world_memo import ALL_LOG_BLOCKS, _CAMP_OVERFLOW_PREFIX, is_tree_support, memo_for
 
 if TYPE_CHECKING:
     from ..runtime import Executor, State
@@ -113,10 +113,6 @@ def _no_camp_place_spot() -> EnvBlocked:
     return EnvBlocked("周围未找到可安全放置营地设施的实心支撑空位", missing_predicate="camp_place_spot", searched_volume="角色周围 1 格实心支撑平面", wake_on="chunk_moved")
 
 
-def _is_tree_support(name: str) -> bool:
-    return name in ALL_LOG_BLOCKS or name.endswith("_leaves")
-
-
 def _require_camp_chest_stance(ex: "Executor", state: "State", status: dict) -> dict:
     unsettled = status.get("on_ground") is False
     if unsettled:
@@ -130,7 +126,7 @@ def _require_camp_chest_stance(ex: "Executor", state: "State", status: dict) -> 
         solid = False
         for x, y, z in cells:
             floor = _observed_block(ex, (x, y - depth, z))
-            if _is_tree_support(bare(floor.get("name"))):
+            if is_tree_support(bare(floor.get("name"))):
                 break
             solid |= is_safe_solid_floor(floor)
         else:
@@ -171,7 +167,7 @@ def _find_place_spot(
                 if overlaps_player_aabb(player, cand):
                     card_hit("C-208", "营地选点跳过与玩家碰撞箱相交的合规候选")
                     continue
-                if for_chest and _is_tree_support(bare(floor.get("name"))):
+                if for_chest and is_tree_support(bare(floor.get("name"))):
                     card_hit("C-395", "跳过由自然原木或树叶承托的箱位")
                     continue
                 return cand

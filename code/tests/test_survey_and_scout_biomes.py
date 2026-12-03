@@ -6,7 +6,7 @@ import unittest
 
 from mcagent.loop.starter_skills import ScoutIsland, _scout_anchor_cluster, reset_world_memo
 from mcagent.runtime import EnvBlocked
-from mcagent.skills.survey import _pick_sector_waypoint
+from mcagent.skills.survey import SurveyIsland, _pick_sector_waypoint
 from mcagent.skills.testing import drive
 from mcagent.skills.voxel_cache import voxel_cache_for
 from mcagent.skills.world_memo import WorldResourceMemo, memo_for
@@ -107,6 +107,57 @@ class SurveyAndScoutBiomeTests(unittest.TestCase):
         ex, state = world.session()
         drive(ScoutIsland(), ex, state)
         self.assertEqual(world.move_calls, [[8.5, 99, 0.5]])
+
+    def test_scout_retries_land_anchor_if_range_stops_on_canopy(self):
+        class RangeStopWorld(_SurveyGridWorld):
+            def move_to(self, x=None, z=None, *, pos=None, rng=1, **kwargs):
+                if pos == [10.5, 78, 0.5] and rng >= 1:
+                    pos = [9.5, 78, 0.5]
+                return super().move_to(x, z, pos=pos, rng=rng, **kwargs)
+
+        world = RangeStopWorld(pos=(0.5, 78, 0.5), biome="dark_forest", blocks={
+            (0, 77, 0): "grass_block", (10, 77, 0): "grass_block",
+            (9, 77, 0): "dark_oak_leaves", (6, 77, 0): "grass_block",
+        })
+        ex, state = world.session()
+        drive(ScoutIsland(radius=16), ex, state)
+        self.assertEqual(world.move_calls, [[9.5, 78, 0.5], [6.5, 78, 0.5]])
+
+    def test_scout_short_descent_prefers_grass_over_lower_canopy_step(self):
+        world = _SurveyGridWorld(pos=(0.5, 78, 0.5), biome="dark_forest", blocks={
+            (0, 77, 0): "dark_oak_leaves", (0, 74, 1): "dark_oak_leaves",
+            (1, 76, 0): "grass_block",
+        })
+        ex, state = world.session()
+        drive(ScoutIsland(radius=16), ex, state)
+        self.assertEqual(world.move_calls, [[1.5, 77, 0.5]])
+
+    def test_survey_prefers_even_expanded_height_grass_over_tree_support(self):
+        for tree in ("dark_oak_leaves", "dark_oak_log"):
+            for grass_x, grass_y in ((8, 76), (16, 72), (None, None)):
+                with self.subTest(tree=tree, grass_x=grass_x, grass_y=grass_y):
+                    blocks = {(0, 76, 0): "grass_block", (16, 77, 0): tree}
+                    if grass_x is not None:
+                        blocks[grass_x, grass_y, 0] = "grass_block"
+                    world = _BatchSurveyWorld(
+                        pos=(0.5, 77, 0.5), blocks=blocks, biome="dark_forest",
+                    )
+                    ex, state = world.session()
+                    drive(SurveyIsland(sectors=1, radius=16), ex, state)
+                    expected = [grass_x + 0.5, grass_y + 1, 0.5] if grass_x is not None else [16.5, 78, 0.5]
+                    self.assertEqual(world.move_calls, [expected])
+
+    def test_survey_radar_canopy_does_not_outrank_sector_ground(self):
+        for has_grass in (True, False):
+            with self.subTest(has_grass=has_grass):
+                blocks = {(0, 76, 0): "grass_block", (0, 77, 16): "dark_oak_leaves"}
+                if has_grass:
+                    blocks[16, 76, 0] = "grass_block"
+                world = _SurveyGridWorld(pos=(0.5, 77, 0.5), blocks=blocks, biome="dark_forest")
+                ex, state = world.session()
+                memo_for(state).record_landmark("village", (0, 78, 32), meta={"radar": True})
+                drive(SurveyIsland(sectors=1, radius=16), ex, state)
+                self.assertEqual(world.move_calls, [[16.5, 77, 0.5] if has_grass else [0.5, 78, 16.5]])
 
     def test_survey_finds_canyon_landing_and_removes_stale_edge(self):
         world = _BatchSurveyWorld(pos=(0.5, 102, 0.5), blocks={
