@@ -10,14 +10,14 @@ import time
 from collections import deque
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import closing
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import cache as memoize
 from itertools import chain, groupby, islice
 from typing import TYPE_CHECKING, Any, Callable, Generator, Literal, Optional
 from weakref import WeakKeyDictionary
 
 from ..cardhit import card_hit
-from ..client import ApiError, _is_falling_block
+from ..client import FATAL, ApiError, Client, _is_falling_block
 from ..runtime import (
     CONTACT_FIRE_BLOCKS, Replan, effective_hostile_flee_dist, fire_contact_cells, has_equipped_armor,
     lower_melee_out_of_reach, safety_proximity_hostile,
@@ -34,7 +34,7 @@ from .ocean_surface import SEA_SURFACE_Y, deep_ocean_surface_keys
 from .sightline import DIG_EYE_REACH, block_cell, can_reach_block, eye_pos, eye_to_block_dist, voxel_line_cells
 from .terrain_scan import OCCLUDED, has_terrain_view, section_block, section_names, terrain_block, terrain_blocks
 from .tunnel_seal import TunnelSeal, tunnel_hostile_isolated
-from .voxel_cache import has_batch_get_blocks, voxel_cache_for
+from .voxel_cache import get_block_snapshot, has_batch_get_blocks, voxel_cache_for
 from .world_memo import memo_for
 
 if TYPE_CHECKING:
@@ -2705,6 +2705,95 @@ def _ranged_los_cells(pos: Sequence[float], threat: Sequence[float]) -> list[Cel
     return [cell for cell in voxel_line_cells(eye, target) if cell not in skip]
 
 
+_RANGED_HOLD_WINDOW_S = 15.0
+_RANGED_HOLD_RADIUS = 3.0
+_RANGED_HOLD_MIN_DIST = 8.0  # The safety monitor may urgently preempt at or below this distance.
+
+
+@dataclass(frozen=True, slots=True)
+class _RangedHold:
+    origin: tuple[float, float, float]
+    hostile_id: int
+    world: tuple[tuple[str, int, int], int]
+    health: float
+    hurt_at: float
+    hurt_seq: int | None
+    until: float
+    wall: Cell | None = None
+    cooling: bool = False
+
+    def matches(self, state: "State", st: Mapping[str, Any]) -> bool:
+        hostile = st.get("nearest_hostile")
+        return (
+            time.monotonic() < self.until and (state.world_scope(), state.connection_epoch) == self.world
+            and state.last_hurt_at <= self.hurt_at and state.last_hurt_seq == self.hurt_seq
+            and state.hp >= self.health and isinstance(hostile, dict) and hostile.get("id") == self.hostile_id
+            and (pos := _valid_vec3(st.get("pos"))) is not None
+            and math.dist(pos, self.origin) <= _RANGED_HOLD_RADIUS
+        )
+
+
+_ranged_holds: WeakKeyDictionary[State, _RangedHold] = WeakKeyDictionary()
+
+
+def _ranged_hold_hazard(state: "State", st: dict) -> bool:
+    intent = state.safety_intent
+    return (
+        not is_dry_landing(st) or state.get_in_wall() is not None
+        or state.has_contact_fire(st) or bool(state.get_support().get("risk"))
+        or intent == "void_risk" or isinstance(intent, Mapping) and (
+            intent.get("kind") == "void_risk" or intent.get("severity") == "urgent"
+            or intent.get("source") == "hurt_interrupt"
+        )
+    )
+
+
+def _verify_ranged_hold(state: "State", st: dict, client: Any, hold: _RangedHold) -> Cell | None:
+    """Only defer a soft flee with one confirmed shooter and a full block in its current ray."""
+    if not hold.matches(state, st) or _ranged_hold_hazard(state, st):
+        return None
+    hostile = st["nearest_hostile"]
+    name = bare(hostile.get("name")).strip().lower()
+    dist = hostile.get("dist")
+    if name not in _RANGED_HOSTILES or type(dist) not in (int, float) or not math.isfinite(dist):
+        return None
+    flee_dist = effective_hostile_flee_dist(state, name)
+    if (not _RANGED_HOLD_MIN_DIST < dist < flee_dist
+            or not callable(get_entities := getattr(client, "get_entities", None))):
+        return None
+    pos = st["pos"]
+    if hold.cooling and block_cell(pos) != block_cell(hold.origin):
+        return None
+    try:
+        kwargs = {"timeout": 2.0} if isinstance(client, Client) else {}
+        nearby = get_entities(radius=max(12.0, flee_dist), types=["hostile"], **kwargs).get("entities")
+        if (not isinstance(nearby, list) or len(nearby) != 1 or not isinstance(mob := nearby[0], dict)
+                or mob.get("id") != hold.hostile_id or (threat := _valid_vec3(mob.get("pos"))) is None
+                or math.dist(pos, threat) <= _RANGED_HOLD_MIN_DIST):
+            return None
+        ray = _ranged_los_cells(pos, threat)
+        walls = ray if hold.wall is None else ((hold.wall,) if hold.wall in ray else ())
+        wall = next((cell for cell in walls if bare(get_block_snapshot(
+            client, cell, force=True, dimension=hold.world[0][0],
+        ).get("name")) in SOLID_SUPPORT), None)
+    except ApiError as err:
+        if err.kind == FATAL:
+            raise
+        return None
+    latest = state.st
+    return wall if latest.get("pos") == pos and hold.matches(state, latest) and not _ranged_hold_hazard(state, latest) else None
+
+
+def ranged_hold_isolated(state: "State", st: dict, client: Any) -> bool:
+    hold = _ranged_holds.get(state)
+    if hold is None or not hold.cooling:
+        return False
+    if _verify_ranged_hold(state, st, client, hold) is not None:
+        return True
+    _ranged_holds.pop(state, None)
+    return False
+
+
 def _sprint_yaw_probe_cells(
     px: float,
     py: float,
@@ -4148,14 +4237,26 @@ def _flee_hostile(
             already_los_blocked = bool(
                 h_pos is not None and _is_ranged_los_blocked(ex, px, py, pz, h_pos, cache, dim)
             )
-            # 若刚建完挡箭墙或已处于实心掩体后方（射界已切断且 18 格内所有敌怪均 >=4.5 格尚不能瞬间贴脸），
-            # 沿背敌避墙安全轴带跳疾跑退离；若被角落/墙体/隐形边界卡住导致位移 <0.5 格，记录受阻朝向并落入反半球换向逻辑。
+            # Existing cover buys one local retreat, not repeated sidesteps against the same shooter.
             all_hostiles_far = h_dist >= 4.5 and all(
                 math.hypot(px - float(ep[0]), pz - float(ep[2])) >= 4.5
                 for ent in _collect_nearby_hostiles(ex, px, py, pz, hostile, radius=10)
                 if (ep := _valid_vec3(ent.get("pos"))) is not None
             )
-            if already_los_blocked and all_hostiles_far:
+            track_hold = h_name in _RANGED_HOSTILES and h_dist > _RANGED_HOLD_MIN_DIST
+            hold = _ranged_holds.get(state) if track_hold and already_los_blocked and all_hostiles_far else None
+            repeated_hold = hold is not None and hold.matches(state, st)
+            if repeated_hold:
+                card_hit("C-774", "同一实心掩体附近仍有同一射手，跳过重复的短冲")
+                if (wall := _verify_ranged_hold(state, st, ex.client, hold)) is not None:
+                    if not hold.cooling:
+                        _ranged_holds[state] = replace(
+                            hold, origin=(px, py, pz), wall=wall, cooling=True,
+                            until=time.monotonic() + _RANGED_HOLD_WINDOW_S,
+                        )
+                        card_hit("C-774", "复核同一射手仍被实墙隔开，短时让出逃生调度")
+                    raise Replan("实心掩体仍隔开同一远程敌怪，短时退避复查")
+            if already_los_blocked and all_hostiles_far and not repeated_hold:
                 hold_pref_yaw = (
                     _pick_alternate_escape_yaw(
                         ex, px, py, pz, ux, uz, cache, dim,
@@ -4171,9 +4272,14 @@ def _flee_hostile(
                     hostile_dir=(-ux, -uz) if h_pos is not None else None,
                 )
                 if safe_hold_yaw is not None:
+                    entity_id = hostile.get("id")
+                    hold = _RangedHold(
+                        (px, py, pz), entity_id, (state.world_scope(), state.connection_epoch),
+                        state.hp, state.last_hurt_at, state.last_hurt_seq, time.monotonic() + _RANGED_HOLD_WINDOW_S,
+                    ) if track_hold and type(entity_id) is int else None
                     ok_hold, _ = yield from _control_step(
                         ex,
-                        record_extra={"skeleton_cover": True},
+                        record_extra={"skeleton_cover": True, "ranged_hold": track_hold},
                         forward=True,
                         sprint=True,
                         jump=(not zero_stall) or _needs_step_jump(ex, px, py, pz, safe_hold_yaw, cache, dim),
@@ -4184,11 +4290,29 @@ def _flee_hostile(
                     note_ranged_control(ok_hold, (px, py, pz), st_hold.get("pos"))
                     if st_hold.get("alive") is False:
                         return False
-                    hp_after = st_hold.get("pos") or [px, py, pz]
-                    moved_hold_xz = math.hypot(float(hp_after[0]) - px, float(hp_after[2]) - pz)
+                    hp_after = _valid_vec3(st_hold.get("pos")) or (px, py, pz)
+                    moved_hold_xz = math.hypot(hp_after[0] - px, hp_after[2] - pz)
                     if moved_hold_xz >= 0.5:
-                        return True
-                    px, py, pz = float(hp_after[0]), float(hp_after[1]), float(hp_after[2])
+                        if not track_hold:
+                            # Preserve the close barricade burst; do not send it out into slower A*.
+                            return True
+                        after_hostile = safety_proximity_hostile(state, st_hold, filter_neutral=False)
+                        after_dist = after_hostile.get("dist")
+                        after_name = bare(after_hostile.get("name")).strip().lower()
+                        clearance = creeper_flee_clearance(state) if after_name == "creeper" else (
+                            effective_hostile_flee_dist(state, after_name)
+                        )
+                        if not after_hostile or (type(after_dist) in (int, float) and after_dist >= clearance):
+                            _ranged_holds.pop(state, None)
+                            return True
+                        if hold is not None and hold.matches(state, st_hold):
+                            wall = _verify_ranged_hold(state, st_hold, ex.client, hold)
+                            _ranged_holds[state] = replace(hold, wall=wall)
+                            if wall is not None:
+                                yield rec("hold_ranged_cover", threat_id=hold.hostile_id)
+                                return True
+                            card_hit("C-774", "短冲未脱离射程且未确认仍有实墙遮挡，继续搜退路")
+                    px, py, pz = hp_after
                     burst_blocked = True
                     tried_yaws.append(safe_hold_yaw)
                     if moved_hold_xz < 0.35:

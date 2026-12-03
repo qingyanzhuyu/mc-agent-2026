@@ -100,7 +100,6 @@ from ..skills.survival_food import (
     inventory_food_restore,
     raw_meat_count,
 )
-from ..skills.tunnel_seal import tunnel_hostile_isolated
 from ..skills.wool_hunt import nearby_wool_top_up
 from ..skills.world_memo import ALL_LOG_BLOCKS, format_memo_summary, memo_for
 from . import subgoals as subgoals_mod
@@ -112,7 +111,7 @@ from .diamond_push import (
     DIAMOND_GEAR_PHASES, FULL_DIAMOND_ARMOR, SMALL_GOALS, deep_descent_restock_needed, diamond_departure_supply,
     diamond_push_ready, diamond_survival_ready, next_core_gear_upgrade,
 )
-from .flee_retry import flee_stall_active
+from .flee_retry import flee_hostile_isolated, flee_stall_active
 from .floating_surface import FloatingSurfaceBudget
 from .gear_table_wait import GearTableBlocked, gear_table_block
 from .goal_environment import goal_env_hold, record_goal_env_failure
@@ -1953,10 +1952,9 @@ class RulePlanner:
     ) -> Optional[PlanDecision]:
         """派发应急或地形脱困；近敌或致命物理险情未解除时不派普通作业。"""
         if hostile_isolated is None:
-            hostile_isolated = tunnel_hostile_isolated(state, state.st, self.station_client)
+            hostile_isolated = flee_hostile_isolated(state, state.st, self.station_client)
         if hostile_isolated:
             self._close_fight = None
-            card_hit("C-633", "近期封道仍隔开同一敌怪且无新增受击，不重派逃生")
         fight = None if hostile_isolated else self._observe_close_fight(state)
         if read_block is None:
             read_block = self._read_block
@@ -2669,7 +2667,7 @@ class RulePlanner:
             return self._choose_shelter_work(state, st, shelter)
         underground = shelter is None and is_underground(state)
         # 真实近敌（含受击回执）与致命物理险情先于进食及 safe_mode 普通作业。
-        hostile_isolated = tunnel_hostile_isolated(state, st, self.station_client) if shelter is None else False
+        hostile_isolated = flee_hostile_isolated(state, st, self.station_client) if shelter is None else False
         if shelter is None:
             urgent = _is_urgent_escape_hazard(state, read_block=read_block, hostile_isolated=hostile_isolated)
             urgent_escape = self._choose_safety_escape(

@@ -16,7 +16,8 @@ from mcagent.runtime import Replan
 from mcagent.skills import surface_return
 from mcagent.skills.base import _COOLDOWN, Param, Skill, rec
 from mcagent.skills.combat_eval import evaluate_evasion_feasibility, should_relog_clear_hostiles
-from mcagent.skills.testing import GridWorld
+from mcagent.skills.safety_escape import EmergencyEscape
+from mcagent.skills.testing import GridWorld, drive
 from mcagent.skills.world_memo import memo_for
 from tests.test_surface_return import park_return
 
@@ -344,6 +345,80 @@ class EscapeScout(Skill):
 
     def run(self, ex, state):
         yield rec("move_to", ex.move_to(pos=[state.pos[0] - 2, *state.pos[1:]]))
+
+
+class CoveredSkeletonWorld(RelogWorld):
+    def __init__(self):
+        super().__init__()
+        self.st["pos"] = [0.5, 25.0, 0.5]
+        self.mobs = [{"id": 7, "type": "hostile", "name": "skeleton", "pos": [9.5, 25.0, 0.5]}]
+        self.blocks.update({(x, 24, z): "stone" for x in range(-20, 11) for z in range(-6, 7)})
+        self.cover = [(3, y, z) for y in (25, 26) for z in range(3)]
+        self.blocks.update(dict.fromkeys(self.cover, "stone"))
+
+    def status(self, timeout=10):
+        st = super().status(timeout=timeout)
+        mobs = [{**m, "dist": math.dist(st["pos"], m["pos"])} for m in self.mobs]
+        st["nearest_hostile"] = min(mobs, key=lambda m: m["dist"], default=None)
+        return st
+
+    def control(self, **keys):
+        self.calls.append(("control", keys))
+        pos = self.st["pos"]
+        pos[2] = 2.0 if pos[2] == 0.5 else 0.5
+        return {"pos": list(pos), "moved": 1.5}
+
+
+class RangedCoverRetryTests(unittest.TestCase):
+    def setUp(self):
+        self.world = CoveredSkeletonWorld()
+        self.ex, self.state = self.world.session()
+        self.planner = CampaignPlanner(mode="focus", focus_skill=DigUntilInterrupted.name, registry={
+            DigUntilInterrupted.name: DigUntilInterrupted, EmergencyEscape.name: EmergencyEscape,
+        })
+        self.planner.rules.station_client = self.world
+
+    def test_same_covered_skeleton_gives_way_to_work_instead_of_another_sidestep(self):
+        first = drive(EmergencyEscape(intent="flee"), self.ex, self.state)
+        self.assertTrue(any(step.get("skeleton_cover") for step in first))
+        self.assertAlmostEqual(math.dist(self.state.pos, (0.5, 25.0, 0.5)), 1.5)
+        self.state.set_safety_intent({"kind": "flee", "severity": "soft"})
+        with self.assertRaisesRegex(Replan, "掩体.*退避"):
+            drive(EmergencyEscape(intent="flee"), self.ex, self.state)
+
+        for _ in range(3):
+            decision = self.planner.select(self.state, [])
+            self.assertEqual(decision.skill.name, DigUntilInterrupted.name)
+        self.assertEqual(self.ex.acts, ["control"])
+
+        # Removing the wall while keeping the same stance and enemy must release the hold.
+        for cell in self.world.cover:
+            del self.world.blocks[cell]
+        self.assertEqual(self.planner.select(self.state, []).skill.name, EmergencyEscape.name)
+
+    def test_second_shooter_cancels_hold_even_if_nearest_hostile_has_not_changed(self):
+        drive(EmergencyEscape(intent="flee"), self.ex, self.state)
+        with self.assertRaisesRegex(Replan, "掩体.*退避"):
+            drive(EmergencyEscape(intent="flee"), self.ex, self.state)
+        self.state.set_safety_intent({"kind": "flee", "severity": "soft"})
+        self.world.mobs.append({"id": 8, "type": "hostile", "name": "pillager", "pos": [-9.0, 25.0, 2.0]})
+        self.state.set_status(self.world.status())
+        self.assertEqual(self.planner.select(self.state, []).skill.name, EmergencyEscape.name)
+
+    def test_open_retreat_does_not_count_until_outside_effective_ranged_distance(self):
+        def retreat(ex, state, intent):
+            result = ex.move_to(pos=destination)
+            state.refresh_status(ex.client, max_age_s=0)
+            yield rec("move_to", result)
+            return True
+
+        self.world.blocks.clear()
+        with patch("mcagent.skills.escape.escape_hazard_step", retreat):
+            destination = [0.5, 25.0, 4.5]  # Moves four blocks but only clears 9.85 m.
+            with self.assertRaisesRegex(Replan, "远程敌怪仍在有效逃生距离内"):
+                drive(EmergencyEscape(intent="flee"), self.ex, self.state)
+            destination = [0.5, 25.0, 5.0]  # A 0.5 m step crosses the actual 10 m threshold.
+            drive(EmergencyEscape(intent="flee"), self.ex, self.state)
 
 
 class RelogLoopTests(unittest.TestCase):

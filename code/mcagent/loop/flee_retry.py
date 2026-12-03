@@ -1,4 +1,4 @@
-"""Same-cell retry budget for emergency_escape(flee) without horizontal progress."""
+"""Dispatch guards for stalled retreats and confirmed hostile isolation."""
 from __future__ import annotations
 
 import math
@@ -8,8 +8,9 @@ from weakref import WeakKeyDictionary
 
 from ..cardhit import card_hit
 from ..runtime import State, _move_position
-from ..skills.escape import FLEE_MIN_HORIZONTAL_PROGRESS
+from ..skills.escape import FLEE_MIN_HORIZONTAL_PROGRESS, ranged_hold_isolated
 from ..skills.sightline import block_cell
+from ..skills.tunnel_seal import tunnel_hostile_isolated
 
 _FLEE_FAILURE_WINDOW_S = 30.0
 _FLEE_BACKOFF_S = 15.0
@@ -28,6 +29,15 @@ class _FleeStall:
 
 
 _stalls: WeakKeyDictionary[State, _FleeStall] = WeakKeyDictionary()
+
+
+def flee_hostile_isolated(state: State, st: dict, client) -> bool:
+    # A verified barrier permits other work; C-343's unverified stall only
+    # defers escape retries and keeps its existing scout / relog fallbacks.
+    if tunnel_hostile_isolated(state, st, client):
+        card_hit("C-633", "近期封道仍隔开同一敌怪且无新增受击，不重派逃生")
+        return True
+    return ranged_hold_isolated(state, st, client)
 
 
 def flee_stall_active(state: State) -> bool:
