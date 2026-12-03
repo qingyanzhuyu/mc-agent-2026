@@ -553,7 +553,7 @@ class ExpeditionTests(unittest.TestCase):
                 else:
                     with self.assertRaises(EnvBlocked) as blocked:
                         drive(skill, ex, state)
-                    self.assertEqual(blocked.exception.wake_on, "chunk_moved")
+                    self.assertEqual(blocked.exception.wake_on, "cooldown")
                     self.assertEqual(ex.acts, [])
 
     def test_unexpected_mine_landing_blocks_retry_across_return_to_exit(self) -> None:
@@ -612,6 +612,45 @@ class ExpeditionTests(unittest.TestCase):
         ex, state = world.session()
         drive(make("overworld_expedition"), ex, state)
         self.assertEqual(state.pos, [72.5, 64, .5])
+
+    def test_first_hop_blockage_cools_down_across_chunk_boundary(self) -> None:
+        world = self._world()
+        world.st["pos"] = [15.5, 64, .5]
+        world.blocks = {(15, 63, 0): "grass_block"}
+        ex, state = world.session()
+        skill = make("overworld_expedition")
+        clock = _Clock()
+        planner = RulePlanner(ledger=(), registry={skill.name: type(skill)}, clock=clock)
+
+        with self.assertRaisesRegex(EnvBlocked, "远征未找到连续干地") as blocked:
+            drive(skill, ex, state)
+        self.assertEqual(ex.acts, [])
+        error = blocked.exception
+        self.assertEqual(error.wake_on, "cooldown")
+        delay = max(45.0, skill.cooldown_s)
+        self.assertEqual(error.retry_after_s, delay)
+        planner.record_environment_block(skill, error, state)
+
+        clock.advance(5.0)
+        world.st["pos"] = [16.5, 64, .5]  # A short scout step into the next chunk.
+        state.refresh_status(ex.client, max_age_s=0)
+        planner.refresh_environment_blocks(state)
+        self.assertIs(planner.environment_block(skill.goal), error)
+
+        clock.advance(delay - 5.0)
+        planner.refresh_environment_blocks(state)
+        self.assertIsNone(planner.environment_block(skill.goal))
+
+    def test_route_blockage_after_short_progress_still_wakes_on_chunk_move(self) -> None:
+        world = self._world()
+        world.blocks = {(x, 63, 0): "grass_block" for x in range(3)}
+        ex, state = world.session()
+
+        with self.assertRaisesRegex(EnvBlocked, "远征未找到连续干地") as blocked:
+            drive(make("overworld_expedition"), ex, state)
+
+        self.assertEqual(state.pos, [2.5, 64, .5])
+        self.assertEqual(blocked.exception.wake_on, "chunk_moved")
 
     def test_unverified_water_has_no_walking_destination_across_it(self) -> None:
         world = self._world()

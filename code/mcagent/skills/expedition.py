@@ -249,9 +249,14 @@ class OverworldExpedition(Skill):
         scan_at = _LEG
 
         def finish_at_blockage(point, reason, volume):
-            if max(traveled, _horizontal(start, point)) >= _LEG:
+            displacement = _horizontal(start, point)
+            if max(traveled, displacement) >= _LEG:
                 card_hit("C-258", "已推进至少一段，遇地形阻断正常交权")
                 return
+            if traveled == 0 and displacement < 4:
+                card_hit("C-850", "远征零推进且离起点不足 4 格，改为定时冷却")
+                raise EnvBlocked(reason, missing_predicate="expedition_route", searched_volume=volume,
+                                 wake_on="cooldown", retry_after_s=max(45.0, self.cooldown_s))
             raise EnvBlocked(reason, missing_predicate="expedition_route", searched_volume=volume, wake_on="chunk_moved")
 
         def settle_hop():
