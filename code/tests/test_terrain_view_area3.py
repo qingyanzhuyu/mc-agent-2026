@@ -2,29 +2,30 @@
 import math
 from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 from mcagent.client import ApiError, Client, Config
 from mcagent.loop.starter_skills import MineStone
-from mcagent.runtime import State
+from mcagent.runtime import Executor, State
 from mcagent.skills.combat_control import _lane
 from mcagent.skills.escape import _find_covered_water_exit, _standable_shores
 from mcagent.skills.field import _standable_cell
-from mcagent.skills.nav import _stand_waypoint
+from mcagent.skills.nav import UnsafeSegmentedRoute, _stand_waypoint, move_segmented
 from mcagent.skills.nav_control import on_dry_ground
 from mcagent.skills.reach import select_column_base
 from mcagent.skills.sightline import ray_clear_to_point
 from mcagent.skills.strider_track import verify_overworld_lava_track
 from mcagent.skills.survey import _pick_approach_dest
+from mcagent.skills.terrain_scan import terrain_block, terrain_blocks
 from mcagent.skills.voxel_cache import voxel_cache_for
 from test_terrain_view import _Clock, _Gateway
 
 
 class _Terrain(_Gateway):
     def block_at(self, cell):
-        if self.name_at(cell) == "oak_stairs":
-            return {"name": "oak_stairs", "properties": self.properties[cell], "pos": list(cell)}
-        if self.name_at(cell) == "snow":
-            return {"name": "snow", "properties": self.properties[cell], "pos": list(cell)}
+        name = self.name_at(cell)
+        if name in {"oak_stairs", "oak_slab", "snow", "grass_block", "deepslate", "furnace"}:
+            return {"name": name, "properties": self.properties.get(cell, {}), "pos": list(cell)}
         if self.name_at(cell) == "magma_block":
             return {"name": "magma_block", "properties": {}, "pos": list(cell)}
         return super().block_at(cell)
@@ -247,6 +248,84 @@ class TerrainArea3Tests(unittest.TestCase):
                     if sections:
                         self.assertEqual(sum(world.sections.values()), 2)
                         self.assertFalse(world.reads)
+
+    def test_melee_and_short_control_share_recent_section_until_dig(self):
+        ex, world = self.make_world(sections=True)
+        clock = ex.client.terrain_view.now
+        feet, floor = (1.5, 70.0, 1.5), (1, 69, 1)
+        world.position[:] = feet
+        world.motion.update(on_ground=True, in_water=False, submerged=False)
+        st = ex.client.status()
+        for x in range(1, 6):
+            world.blocks[x, 69, 1] = "stone"
+
+        for check in range(6):
+            if check % 2:
+                self.assertTrue(on_dry_ground(ex, st))
+            else:
+                self.assertIs(_lane(ex, feet, -math.pi / 2, {}), False)
+            clock.advance(0.05)
+        self.assertEqual(world.sections, {(0, 4, 0): 1})
+        self.assertFalse(world.reads)
+
+        Executor(ex.client, ex.state, log=lambda _: None).dig(list(floor), collect=False)
+        self.assertFalse(on_dry_ground(ex, st))
+        self.assertEqual(world.sections, {(0, 4, 0): 2})
+
+        world.blocks[floor] = "stone"  # change not caused by the bot
+        clock.advance(0.36)
+        self.assertTrue(on_dry_ground(ex, st))
+        self.assertEqual(world.sections, {(0, 4, 0): 3})
+
+    def test_exact_fallback_keeps_the_same_max_age_and_force_wins(self):
+        ex, world = self.make_world(sections=True)
+        cell = (1, 65, 1)
+        world.blocks[cell] = "oak_slab"
+        world.properties[cell] = {"waterlogged": False}
+        clock = ex.client.terrain_view.now
+        with patch("mcagent.client.time.monotonic", clock):
+            self.assertEqual(terrain_block(ex.client, cell, need_props=True, max_age_s=0.35,
+                                           reason="test")["properties"], {"waterlogged": False})
+            world.properties[cell] = {"waterlogged": True}
+            clock.advance(0.1)
+            self.assertEqual(terrain_blocks(ex.client, (cell,), need_props=True, max_age_s=0.35,
+                                            reason="test")[cell]["properties"], {"waterlogged": False})
+            self.assertEqual(world.reads, {cell: 1})
+            clock.advance(0.26)
+            self.assertEqual(terrain_blocks(ex.client, (cell,), need_props=True, max_age_s=0.35,
+                                            reason="test")[cell]["properties"], {"waterlogged": True})
+            world.properties[cell] = {"waterlogged": False}
+            self.assertEqual(terrain_block(ex.client, cell, need_props=True, max_age_s=0.35,
+                                           force=True, reason="test")["properties"], {"waterlogged": False})
+        self.assertEqual(world.reads, {cell: 3})
+        self.assertEqual(world.sections, {(0, 4, 0): 3})
+
+    def test_segmented_final_approach_reads_properties_only_where_needed(self):
+        target, floor = (3, 70, 1), (3, 69, 1)
+        for name in ("grass_block", "oak_log", "deepslate", "furnace", "water", "snow", "oak_slab"):
+            with self.subTest(name=name):
+                ex, world = self.make_world(sections=True)
+                world.position[:] = (1.5, 70.0, 1.5)
+                world.blocks[floor] = "stone"
+
+                def move_to(*, pos, **_):
+                    world.position[:] = pos
+                    return {"pos": pos}
+
+                ex.move_to = move_to
+                exact = name in {"water", "snow", "oak_slab"}
+                cell = target if exact else floor
+                world.blocks[cell] = name
+                world.properties[target] = {"layers": 4} if name == "snow" else {"waterlogged": True}
+                route = move_segmented(ex, ex.state, target, rng=0 if name == "snow" else 1)
+                if exact:
+                    with self.assertRaises(UnsafeSegmentedRoute):
+                        next(route)
+                else:
+                    list(route)
+                    self.assertEqual(world.position, [3.5, 70, 1.5])
+                self.assertEqual(world.reads, {cell: 1} if exact else {})
+                self.assertEqual(world.sections, {(0, 4, 0): 1})
 
     def test_survey_approach_keeps_the_first_safe_stance(self):
         target = (4, 64, 4)

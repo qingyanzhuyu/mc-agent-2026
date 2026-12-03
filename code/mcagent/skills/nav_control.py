@@ -14,7 +14,7 @@ from .block_table import BLOCK_TABLE
 from .items import AIR, PASSABLE_COVER, PLACEABLE_BLOCKS, bare, is_clear_space, is_safe_solid_floor
 from .mining import SOLID_SUPPORT
 from .sightline import block_cell
-from .terrain_scan import OCCLUDED, has_terrain_view, section_names, terrain_blocks
+from .terrain_scan import OCCLUDED, READ_ONLY_TERRAIN_MAX_AGE_S, has_terrain_view, section_names, terrain_blocks
 
 if TYPE_CHECKING:
     from ..runtime import Executor, State
@@ -105,7 +105,7 @@ def _read_names(ex: Executor, cells: list[Cell], names: dict[Cell, str],
         return
     reason = "短控扫掠体积直接读取区块段，保留含水方块复查"
     if snapshot is None:
-        snapshot = section_names(ex.client, missing, force=True, reason=reason)
+        snapshot = section_names(ex.client, missing, max_age_s=READ_ONLY_TERRAIN_MAX_AGE_S, reason=reason)
     exact = []
     for cell in missing:
         name = snapshot.get(cell)
@@ -127,7 +127,7 @@ def _scan_sweeps(ex, pos, lanes, heights, *, half_width=_HALF_WIDTH, reason, dim
         cols.update(_sweep(pos, dx, dz, reach, half_width=half_width))
     y = math.floor(pos[1])
     return section_names(ex.client, ((x, y + h, z) for x, z in sorted(cols) for h in heights),
-                         force=True, reason=reason, dimension=dimension)
+                         max_age_s=READ_ONLY_TERRAIN_MAX_AGE_S, reason=reason, dimension=dimension)
 
 
 def on_dry_ground(ex: Executor, st: dict) -> bool:
@@ -146,7 +146,7 @@ def on_dry_ground(ex: Executor, st: dict) -> bool:
     if floor == feet:
         return False
     head = (x, y + 1, z)
-    blocks = terrain_blocks(ex.client, (feet, head, floor), force=True, opaque=False,
+    blocks = terrain_blocks(ex.client, (feet, head, floor), max_age_s=READ_ONLY_TERRAIN_MAX_AGE_S, opaque=False,
                             need_props=_needs_state, dimension=st.get("dimension"),
                             reason="登岸用区块段核验支撑与净空，含水和雪层仍查状态")
     if not all(bare(block.get("name")) for block in blocks.values()):
@@ -185,7 +185,7 @@ def _guard(ex: Executor, pos: Pos, dx: float, dz: float, reach: float, *,
     if snapshot is None:
         bottom = y - (2 if flat_walk else lower)
         snapshot = section_names(ex.client, ((x, h, z) for x, z in sorted(swept) for h in range(bottom, top)),
-                                 force=True, reason="短控扫掠体积与候选下层支撑批量扫描")
+                                 max_age_s=READ_ONLY_TERRAIN_MAX_AGE_S, reason="短控扫掠体积与候选下层支撑批量扫描")
     _read_names(ex, [(x, h, z) for x, z in sorted(swept) for h in range(y - lower, top)], names, snapshot)
     if dry_runout:
         # Solidity alone does not certify the dry runway's safe floor material.
@@ -353,7 +353,8 @@ def stair_recenter_target(ex: Executor, pos: Pos, target: Cell) -> tuple[float, 
         takeoff = _sweep(center, rise_dx, rise_dz, 2.0)
         cells = ((sx, h, sz) for sx, sz in sorted(takeoff | cols)
                  for h in (range(y - 2, y + 4) if (sx, sz) in takeoff else (y - 1, y, y + 1)))
-        snapshot = section_names(ex.client, cells, force=True, reason="回中走廊及居中起跳踏面合并扫描")
+        snapshot = section_names(ex.client, cells, max_age_s=READ_ONLY_TERRAIN_MAX_AGE_S,
+                                 reason="回中走廊及居中起跳踏面合并扫描")
     if _rise_direction(ex, center, target, seen=names, snapshot=snapshot) is None:
         return None
     # The centered footprint is entirely in (x, z). Moving straight inward
@@ -464,7 +465,8 @@ def _rise(ex: Executor, state: State, pos: Pos, target: Cell, *, reason: str, ms
         floor, head = (x, y - 1, z), (x, y + 1, z)
         names: dict[Cell, str] = {}
         cells = [floor, target, head]
-        snapshot = section_names(ex.client, cells, force=True, dimension=state.st.get("dimension"),
+        snapshot = section_names(ex.client, cells, max_age_s=READ_ONLY_TERRAIN_MAX_AGE_S,
+                                 dimension=state.st.get("dimension"),
                                  reason="登阶松键后重新核验落点承重和净空")
         _read_names(ex, cells, names, snapshot)
         return _full(names[floor]) and names[target] in _OPEN and names[head] in _OPEN
@@ -848,7 +850,8 @@ def _can_surface_jump(ex: Executor, pos: Pos, allowed: set[str], *, half_width: 
     cells = [(x, h, z) for x, z in sorted(_sweep(pos, half_width=half_width)) for h in range(y, y + 4)]
     names = {} if seen is None else seen
     if snapshot is None:
-        snapshot = section_names(ex.client, cells, force=True, dimension=dimension, reason="流体上浮前核验四层头顶净空")
+        snapshot = section_names(ex.client, cells, max_age_s=READ_ONLY_TERRAIN_MAX_AGE_S,
+                                 dimension=dimension, reason="流体上浮前核验四层头顶净空")
     _read_names(ex, cells, names, snapshot)
     return all(names[cell] in allowed for cell in cells)
 

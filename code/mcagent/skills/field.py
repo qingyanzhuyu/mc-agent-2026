@@ -15,7 +15,9 @@ from .nav import overlaps_player_aabb
 from .observations import fire_landing_blocked, observation_state
 from .observations import observe_block as _observed_block
 from .sightline import API_DIG_EYE_REACH, can_reach_block
-from .terrain_scan import OCCLUDED, has_terrain_view, section_names, terrain_block, terrain_blocks
+from .terrain_scan import (
+    OCCLUDED, READ_ONLY_TERRAIN_MAX_AGE_S, has_terrain_view, section_names, terrain_block, terrain_blocks,
+)
 from .voxel_cache import has_batch_get_blocks, voxel_cache_for
 from .world_memo import harvest_passive_landmarks
 
@@ -129,8 +131,8 @@ def scan_blocks(
         hits = [{**candidate, "pos": list(pos), "name": name} for candidate, name, pos in filtered]
         return _finish_scan(state, snapshot, observed_at, radius, "blocks", hits)
     reason = "有界方块搜索用区块段排除已变更候选，命中仍复读完整快照"
-    section = section_names(ex.client, (pos for _, _, pos in filtered), dimension=dim, force=True,
-                            reason=reason)
+    section = section_names(ex.client, (pos for _, _, pos in filtered), dimension=dim,
+                            max_age_s=READ_ONLY_TERRAIN_MAX_AGE_S, reason=reason)
 
     def may_match(name, pos):
         seen = section.get(pos)
@@ -140,7 +142,8 @@ def scan_blocks(
     if len(filtered) > 1 and has_batch_get_blocks(ex.client):
         cells = [pos for _, name, pos in filtered if may_match(name, pos)]
         if has_terrain_view(ex.client):
-            prefetched = terrain_blocks(ex.client, cells, names={}, dimension=dim, force=True, reason=reason)
+            prefetched = terrain_blocks(ex.client, cells, names={}, dimension=dim,
+                                        max_age_s=READ_ONLY_TERRAIN_MAX_AGE_S, reason=reason)
         else:
             prefetched = cache.get_blocks_batch(ex.client, cells, dimension=dim, force=True)
     hits = []
@@ -151,7 +154,8 @@ def scan_blocks(
         if pos in prefetched:
             observed = prefetched[pos]
         elif has_terrain_view(ex.client):
-            observed = terrain_block(ex.client, pos, names={}, dimension=dim, force=True, reason=reason)
+            observed = terrain_block(ex.client, pos, names={}, dimension=dim,
+                                     max_age_s=READ_ONLY_TERRAIN_MAX_AGE_S, reason=reason)
         else:
             observed = _observed_block(ex, pos)
         if not isinstance(observed, dict):

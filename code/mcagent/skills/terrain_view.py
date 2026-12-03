@@ -162,7 +162,8 @@ class TerrainView:
         self._issued.append(now)
         return True
 
-    def _load(self, key: _Key, indexes: Iterable[int], since: float, *, force: bool) -> bool:
+    def _load(self, key: _Key, indexes: Iterable[int], since: float, *, force: bool,
+              record_recent_reuse: bool = False) -> bool:
         with self._lock:
             now = self.now()
             if key[0] != self._dimension or not self._in_range(key[1], now):
@@ -170,6 +171,8 @@ class TerrainView:
             snap = self._sections.get(key)
             if not force and snap is not None and all(snap.name(i, now, since) is not None for i in indexes):
                 self._sections.move_to_end(key)
+                if record_recent_reuse:
+                    card_hit('C-547', '只读地形检查复用近期区块段，省去强刷')
                 return True
             flight = self._pending.get(key)
             leader = flight is None
@@ -332,22 +335,24 @@ class TerrainView:
 
     def prefetch_names(
         self, cells: Iterable[Cell], *, force: bool = False, dimension: str | None = None,
-        opaque: Collection[Cell] | bool = (),
+        opaque: Collection[Cell] | bool = (), max_age_s: float | None = None,
     ) -> dict[Cell, str]:
         """Read a name snapshot without reconstructing /get_block fields.
 
         Pass selected geometry-only cells or True for all cells. Failed or
         stale section reads never yield an opaque solid marker.
+        A bounded age tightens per-cell TTLs; force still requires a new sample.
         """
         with self._lock:
             dim, epoch = self._dimension, self._scope_epoch
         if dimension is not None and dim.removeprefix('minecraft:') != dimension.removeprefix('minecraft:'):
             return {}
-        since = self.now() if force else float('-inf')
+        now = self.now() if force or max_age_s is not None else float('-inf')
+        since = now - max_age_s if not force and max_age_s is not None else now
         out = {}
         for section, group in self._groups(cells).items():
             key = dim, section
-            if not self._load(key, group, since, force=force):
+            if not self._load(key, group, since, force=force, record_recent_reuse=max_age_s is not None):
                 continue
             with self._lock:
                 if epoch != self._scope_epoch:

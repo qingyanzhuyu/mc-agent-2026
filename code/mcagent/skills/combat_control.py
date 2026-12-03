@@ -13,7 +13,7 @@ from .base import failure, rec
 from .field import _KNOWN_SUPPORT
 from .items import AIR, NAV_FAIL_CODES, PASSABLE_COVER, bare
 from .sightline import block_cell, eye_pos, feet_pos, point3, ray_clear_to_point
-from .terrain_scan import OCCLUDED, has_terrain_view, section_names, terrain_blocks
+from .terrain_scan import OCCLUDED, READ_ONLY_TERRAIN_MAX_AGE_S, has_terrain_view, section_names, terrain_blocks
 
 _OPEN = AIR - {"void_air"}
 _PASSABLE = _OPEN | (PASSABLE_COVER - {"vine"})
@@ -80,13 +80,14 @@ def swing_cooldown_s(receipt) -> float:
 
 
 def _scan(ex, blocks, cells, *, reason):
-    return section_names(ex.client, (c for c in cells if c not in blocks), force=True, reason=reason)
+    return section_names(ex.client, (c for c in cells if c not in blocks),
+                         max_age_s=READ_ONLY_TERRAIN_MAX_AGE_S, reason=reason)
 
 
 def _read(ex, blocks, cells, names=None):
     if missing := [c for c in cells if c not in blocks]:
         blocks.update(terrain_blocks(
-            ex.client, missing, force=True, need_props=_needs_dry_state,
+            ex.client, missing, max_age_s=READ_ONLY_TERRAIN_MAX_AGE_S, need_props=_needs_dry_state,
             names=names, reason="近战扫掠地形与视线，通行格和承重格核对含水状态",
         ))
 
@@ -110,7 +111,8 @@ def _support(ex, blocks, cell, name):
     if name == OCCLUDED:
         # The mask blocks clearance but cannot prove a dry, allowed tread or riser.
         blocks.update(terrain_blocks(
-            ex.client, (cell,), force=True, names={}, reason="近战复核遮蔽承重格的材质与含水状态",
+            ex.client, (cell,), max_age_s=READ_ONLY_TERRAIN_MAX_AGE_S, names={},
+            reason="近战复核遮蔽承重格的材质与含水状态",
         ))
         name = _name(blocks, cell)
     return _solid(name)

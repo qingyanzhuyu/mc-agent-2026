@@ -40,7 +40,9 @@ from .mining import SOLID_SUPPORT, MiningToolUnavailable
 from .observations import fire_landing_blocked, observe_block, refresh_inventory
 from .ore_ledger import DIAMOND_OR_BETTER_PICK_ORDER, required_picks_for_ore
 from .sightline import DIG_EYE_REACH, block_cell, can_reach_block, eye_to_block_dist
-from .terrain_scan import OCCLUDED, has_terrain_view, section_names, terrain_block, terrain_blocks
+from .terrain_scan import (
+    OCCLUDED, WATERLOGGABLE_OR_SNOW_PROPS, has_terrain_view, section_names, terrain_block, terrain_blocks,
+)
 from .voxel_cache import get_block_snapshot, voxel_cache_for
 
 if TYPE_CHECKING:
@@ -355,7 +357,7 @@ def move_segmented(
                 blocks = terrain_blocks(
                     ex.client, _hop_stance(cell), cache=cache, dimension=dim,
                     reason="分段终点的脚格、头格与承重", opaque=rng >= 1,
-                    need_props=lambda name: name != OCCLUDED,
+                    need_props=WATERLOGGABLE_OR_SNOW_PROPS,
                 )
                 if any(_wet_block(b) or bare(b.get("name")) in ("lava", "flowing_lava") for b in blocks.values()
                        ) or (rng < 1 and not _dry_stance(blocks, cell)):

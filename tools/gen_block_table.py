@@ -20,6 +20,9 @@ DANGER = frozenset({
 DYNAMIC_STATES = frozenset({
     "age", "lit", "moisture", "open", "power", "powered", "distance", "extended", "waterlogged",
 })
+NAV_GEOMETRY_STATES = frozenset({"waterlogged", "layers", "drag", "extended", "short", "bottom"})
+NAV_FLUID_LEVELS = frozenset({"water", "lava", "water_cauldron", "powder_snow_cauldron"})
+NAV_OPENABLE = ("_door", "_trapdoor", "_fence_gate")
 PICKAXE_TIERS = (
     ("wooden", {"wooden_pickaxe", "golden_pickaxe"}),
     ("stone", {"stone_pickaxe", "copper_pickaxe"}),
@@ -67,6 +70,7 @@ def main() -> None:
     name_by_id = {str(item["id"]): item["name"] for item in items}
 
     groups = {}
+    nav_states = []
     for block in sorted(blocks, key=lambda b: b["name"]):
         name = block["name"]
         tools = {
@@ -76,6 +80,10 @@ def main() -> None:
         }
         min_pickaxe = next((tier for tier, pickaxes in PICKAXE_TIERS if pickaxes & tools), None)
         states = block["states"]
+        state_names = {state["name"] for state in states}
+        if (NAV_GEOMETRY_STATES & state_names or name in NAV_FLUID_LEVELS
+                or ("open" in state_names and name.endswith(NAV_OPENABLE))):
+            nav_states.append(name)
         info = (
             bool(states),
             block["boundingBox"],
@@ -86,7 +94,7 @@ def main() -> None:
             name in FLUID,
             name in FALLING or name.endswith(("_anvil", "_concrete_powder")),
             name in DANGER,
-            any(state["name"] in DYNAMIC_STATES for state in states),
+            bool(DYNAMIC_STATES & state_names),
         )
         groups.setdefault(info, []).append(name)
 
@@ -100,6 +108,14 @@ def main() -> None:
         ), sep="\n")
         print("        )),")
     print("    )\n    for name in names\n}")
+    print("\n# States relevant to water or collision; unrelated states do not require point reads.")
+    print("NAV_STATE_BLOCKS = frozenset((")
+    print(*wrap(
+        " ".join(f"{name!r}," for name in nav_states), width=96,
+        initial_indent=" " * 4, subsequent_indent=" " * 4,
+        break_long_words=False, break_on_hyphens=False,
+    ), sep="\n")
+    print("))")
 
 
 if __name__ == "__main__":

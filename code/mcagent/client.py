@@ -918,6 +918,8 @@ class Client:
                 ticket = object()
                 self._block_reads[cell] = ticket
         if cached is not None:
+            if terrain_fallback and max_age_s is not None:
+                card_hit("C-547", "逐格回退复用近期完整方块状态")
             return copy.deepcopy(cached)
 
         result = None
@@ -967,6 +969,7 @@ class Client:
         dimension: str | None = None,
         support_since: float | None = None,
         use_sections: bool = True,
+        max_age_s: float | None = None,
     ) -> dict[tuple[int, int, int], dict]:
         """并发只读批量查块；单格错误返回空条目，会话等批次错误原样上抛。"""
         keys: list[tuple[int, int, int]] = []
@@ -985,10 +988,12 @@ class Client:
             with self._block_cache_lock:
                 now = time.monotonic()
                 for key in keys:
-                    if (block := self._cached_block_locked(key, now)) is not None:
+                    if (block := self._cached_block_locked(key, now, max_age_s)) is not None:
                         out[key] = block
                     else:
                         missing.append(key)
+            if out and not use_sections and max_age_s is not None:
+                card_hit("C-547", "逐格回退复用近期完整方块状态")
             for key, block in out.items():
                 out[key] = copy.deepcopy(block)
         else:
@@ -1001,7 +1006,7 @@ class Client:
         if use_sections and self.cfg.block_cache_ttl_s > 0:
             section_blocks = self.terrain_view.blocks(
                 missing, need_props=not name_only, need_harvest=not name_only and support_since is None,
-                max_age_s=0 if not use_cache and support_since is None else None,
+                max_age_s=0 if not use_cache and support_since is None else max_age_s,
                 sampled_since=support_since, dimension=dimension,
             )
             if section_blocks:
@@ -1014,9 +1019,9 @@ class Client:
             try:
                 if is_bg:
                     with self.background_observation():
-                        res = self._read_block(cell, use_cache=use_cache, terrain_fallback=True)
+                        res = self._read_block(cell, use_cache=use_cache, terrain_fallback=True, max_age_s=max_age_s)
                 else:
-                    res = self._read_block(cell, use_cache=use_cache, terrain_fallback=True)
+                    res = self._read_block(cell, use_cache=use_cache, terrain_fallback=True, max_age_s=max_age_s)
                 return cell, (res if isinstance(res, dict) else {})
             except ApiError as err:
                 if not _is_local_block_error(err):

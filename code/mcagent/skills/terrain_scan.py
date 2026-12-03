@@ -9,12 +9,24 @@ from collections.abc import Callable, Iterable, Mapping
 
 from ..cardhit import card_hit
 from ..client import ApiError, Client
-from .block_table import BLOCK_TABLE
+from .block_table import BLOCK_TABLE, NAV_STATE_BLOCKS
 from .terrain_view import Cell, TerrainView
 from .voxel_cache import client_get_blocks_batch, get_block_snapshot
 
 OCCLUDED = 'occluded'
+READ_ONLY_TERRAIN_MAX_AGE_S = 0.35
 _Props = bool | Callable[[str], bool]
+
+
+def WATERLOGGABLE_OR_SNOW_PROPS(name: str) -> bool:
+    """Require point evidence for states that affect water or collision."""
+    if name == OCCLUDED:
+        return False
+    if name in NAV_STATE_BLOCKS or (info := BLOCK_TABLE.get(name)) is None:
+        return True
+    if info.has_states:
+        card_hit('C-547', '分段终点仅有无关状态，直接采用区块段方块名')
+    return False
 
 
 def has_terrain_view(client) -> bool:
@@ -23,10 +35,10 @@ def has_terrain_view(client) -> bool:
 
 
 def section_names(client, cells: Iterable[Cell], *, reason: str, dimension: str | None = None,
-                  force: bool = False) -> dict[Cell, str]:
+                  force: bool = False, max_age_s: float | None = None) -> dict[Cell, str]:
     """Prefetch each relevant section once, then use the returned local snapshot."""
     if has_terrain_view(client) and (names := client.terrain_view.prefetch_names(
-        cells, dimension=dimension, force=force, opaque=True,
+        cells, dimension=dimension, force=force, opaque=True, max_age_s=max_age_s,
     )):
         card_hit('C-488', reason)
         return names
@@ -47,11 +59,12 @@ def section_block(names: Mapping[Cell, str], cell: Cell, *, need_props: _Props =
     return {'name': name}
 
 
-def _ordinary_block(client, cell, *, cache, dimension, force, require_snapshot):
+def _ordinary_block(client, cell, *, cache, dimension, force, require_snapshot, max_age_s):
     if issubclass(type(client), Client):
         # Section evidence was already attempted. Do not cold-probe it again
         # on a failed section or on a cell that needs actual block state.
-        return client._read_block(cell, use_cache=not force, terrain_fallback=True)
+        return client._read_block(cell, use_cache=not force, terrain_fallback=True, max_age_s=max_age_s)
+    force = force or max_age_s is not None  # Legacy cache has no bounded-age read.
     if cache is not None:
         return cache.get_block(client, cell, dimension=dimension or 'overworld', force=force,
                                require_snapshot=require_snapshot)
@@ -60,16 +73,18 @@ def _ordinary_block(client, cell, *, cache, dimension, force, require_snapshot):
 
 def terrain_block(client, cell: Cell, *, reason: str, cache=None, dimension: str | None = None,
                   force: bool = False, need_props: _Props = False, opaque: bool = True,
-                  names: Mapping[Cell, str] | None = None, require_snapshot: bool = False) -> dict:
+                  names: Mapping[Cell, str] | None = None, require_snapshot: bool = False,
+                  max_age_s: float | None = None) -> dict:
     cell = tuple(cell)
     if names is None:
-        names = section_names(client, (cell,), reason=reason, dimension=dimension, force=force)
+        names = section_names(client, (cell,), reason=reason, dimension=dimension, force=force,
+                              max_age_s=max_age_s)
     block = section_block(names, cell, need_props=need_props, opaque=opaque)
     if block is not None:
         return block
     try:
         block = _ordinary_block(client, cell, cache=cache, dimension=dimension, force=force,
-                                require_snapshot=require_snapshot or bool(need_props))
+                                require_snapshot=require_snapshot or bool(need_props), max_age_s=max_age_s)
         return block if isinstance(block, dict) else {}
     except ApiError as err:
         if err.code in ('not_loaded', 'not_ready'):
@@ -80,13 +95,15 @@ def terrain_block(client, cell: Cell, *, reason: str, cache=None, dimension: str
 def terrain_blocks(client, cells: Iterable[Cell], *, reason: str, cache=None,
                    dimension: str | None = None, force: bool = False, need_props: _Props = False,
                    opaque: bool = True, names: Mapping[Cell, str] | None = None,
-                   require_snapshot: bool = False) -> dict[Cell, dict]:
+                   require_snapshot: bool = False, max_age_s: float | None = None) -> dict[Cell, dict]:
     cells = tuple(dict.fromkeys(tuple(cell) for cell in cells))
     if not cells:
         return {}
     if names is None:
-        names = section_names(client, cells, reason=reason, dimension=dimension, force=force)
+        names = section_names(client, cells, reason=reason, dimension=dimension, force=force,
+                              max_age_s=max_age_s)
     if not issubclass(type(client), Client):
+        force = force or max_age_s is not None
         if cache is not None:
             return cache.get_blocks_batch(client, cells, dimension=dimension or 'overworld',
                                           force=force, require_snapshot=require_snapshot or bool(need_props))
@@ -98,5 +115,6 @@ def terrain_blocks(client, cells: Iterable[Cell], *, reason: str, cache=None,
         else:
             out[cell] = block
     if missing:
-        out.update(client.get_blocks_batch(missing, use_cache=not force, use_sections=False))
+        out.update(client.get_blocks_batch(missing, use_cache=not force, use_sections=False,
+                                           max_age_s=max_age_s))
     return out
