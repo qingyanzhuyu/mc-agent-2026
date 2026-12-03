@@ -2,14 +2,113 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Generator
+from collections.abc import Callable, Collection, Generator, Mapping
 
+from ..cardhit import card_hit
 from ..runtime import Executor, Replan, State
-from .base import failure
+from .base import failure, rec
+from .camp_plan import empty_slot_count
+from .declutter import _PLAIN_FIELDS, select_junk
 from .items import bare
 from .windows import (
-    _positive_count, _put, _receipt_inventory_full, _take, apply_window_ops, window_amount, window_section, window_view,
+    _output_take_scope, _positive_count, _put, _take, window_amount, window_section, window_view,
 )
+
+
+def _furnace_has_room(state: State, view: dict, section: str, item: str, count: int) -> bool:
+    if empty_slot_count(state):
+        return True  # The furnace section holds at most one stack.
+    slots = window_section(view, section)
+    if len(slots) != 1 or not slots[0].keys() <= _PLAIN_FIELDS:
+        return False  # Same-name stacks may have incompatible components.
+    sizes = [
+        row["count"] for row in state.inventory.get("items") or ()
+        if isinstance(row, Mapping) and bare(row.get("name")) == item
+        and row.keys() <= _PLAIN_FIELDS and type(row.get("count")) is int and row["count"] > 0
+    ]
+    if section == "output":
+        # §4.9: the entire vanilla smelting output must fit, even for a smaller request.
+        count = slots[0]["count"]
+        limit = 64
+    elif item == "bucket":
+        limit = 16
+    elif item in ("coal", "charcoal"):
+        limit = 64
+    else:
+        # Other fuels include nonstackable items. Use only an observed lower bound.
+        limit = max(max(sizes, default=0), slots[0]["count"])
+    return sum(max(0, limit - size) for size in sizes) >= count
+
+
+def _free_slot_for_furnace(
+    ex: Executor, state: State, target_item: str, scope: tuple, protected: Collection[str],
+) -> Generator[dict, None, bool]:
+    state.refresh_inventory(ex.client)
+    if state.inventory_dirty or _output_take_scope(ex, state) != scope:
+        return False
+    excess = {name: count for name, count in select_junk(state) if name != target_item and name not in protected}
+    stacks: dict[str, list[int]] = {}
+    for row in state.inventory.get("items") or ():
+        if isinstance(row, Mapping) and (name := bare(row.get("name"))) in excess:
+            stacks.setdefault(name, []).append(row["count"])
+    candidates = []
+    for name, sizes in stacks.items():
+        sizes.sort()
+        count = sizes[-1]
+        # §4.13 drops by name. Clear one slot regardless of stack order, without
+        # crossing the allowlisted excess or being able to clear a second slot.
+        if count <= excess[name] and (len(sizes) == 1 or count < sizes[0] + sizes[1]):
+            candidates.append((count, name))
+    if not candidates:
+        return False
+    count, name = min(candidates)
+    before = state.count(name)
+    receipt = ex.drop(name, count, stop_on=("hurt", "death"))
+    yield rec("drop", receipt, item=name, count=count)
+    if receipt.get("interrupted_by") or receipt.get("dimension_changed"):
+        raise Replan("熔炉就地清槽动作被中断")
+    state.refresh_inventory(ex.client)
+    return (not state.inventory_dirty and _output_take_scope(ex, state) == scope
+            and before - state.count(name) == count)
+
+
+def _take_with_space(
+    ex: Executor, state: State, target: dict, view: dict, section: str, item: str, count: int, *,
+    failure_message: str | None = None, allow_partial_on_full: bool = False,
+    check_safety: Callable[[], None] | None = None, protected: Collection[str] = (),
+) -> Generator[dict, None, tuple[dict, int, bool]]:
+    if check_safety is not None:
+        check_safety()
+    scope = _output_take_scope(ex, state)
+    try:
+        return (yield from _take(ex, state, target, section, item, count,
+                                 failure_message=failure_message, allow_partial_on_full=allow_partial_on_full))
+    except Replan as exc:
+        if failure(exc)[0] != "inventory_full" or scope is None or _output_take_scope(ex, state) != scope:
+            raise
+        # The rejection may not carry window reconciliation metadata. Yield
+        # before a drop even when the failed take did not produce a step record.
+        yield rec("furnace_take_blocked", target=target, item=item, error_code="inventory_full")
+        if check_safety is not None:
+            check_safety()
+        if not (yield from _free_slot_for_furnace(ex, state, item, scope, protected)):
+            raise
+        if not _furnace_has_room(state, view, section, item, count):
+            raise
+        if check_safety is not None:
+            check_safety()
+        if _output_take_scope(ex, state) != scope:
+            raise
+        try:
+            result = yield from _take(ex, state, target, section, item, count,
+                                      failure_message=failure_message, allow_partial_on_full=allow_partial_on_full)
+        except Replan as retry:
+            if failure(retry)[0] != "inventory_full" or _output_take_scope(ex, state) != scope:
+                raise
+        else:
+            card_hit("C-563", f"熔炉满包就地清槽后取回 {section} 的 {result[1]} 个 {item}")
+            return result
+        raise
 
 
 def inspect_furnace(ex: Executor, target: dict) -> Generator[dict, None, dict]:
@@ -79,24 +178,21 @@ def load_furnace(
         old_item, old_count = bare(witness.get("name")), witness.get("count")
         if len(fuel_slot) != 1 or not old_item or type(old_count) is not int or old_count < 1:
             raise Replan(f"熔炉 {pos} fuel 槽观测不明确，停止换料")
-        previous = state.count(old_item)
+        missing = f"熔炉 {pos} 换燃料时未确认收到 {old_count} 个 {old_item}"
         try:
-            if check_safety is not None:
-                check_safety()
-            take_receipt = yield from apply_window_ops(ex, state, target, [
-                {"op": "take", "from": "fuel"},
-            ])
+            take_receipt, gained, inv_full = yield from _take_with_space(
+                ex, state, target, view, "fuel", old_item, old_count,
+                failure_message=missing, allow_partial_on_full=True,
+                check_safety=check_safety, protected=required,
+            )
         except Replan as exc:
             if failure(exc)[0] == "inventory_full":
                 state.refresh_inventory(ex.client)
                 raise Replan(f"背包已满（inventory_full），熔炉 {pos} 换燃料无法取出 {old_item}；物品留在燃料槽") from exc
             raise
         receipts.append(take_receipt)
-        state.refresh_inventory(ex.client)
-        if state.count(old_item) < previous + old_count:
-            if _receipt_inventory_full(take_receipt):
-                raise Replan(f"背包已满（inventory_full），熔炉 {pos} 换燃料仅部分取出 {old_item}，燃料槽仍有余量")
-            raise Replan(f"熔炉 {pos} 换燃料时未确认收到 {old_count} 个 {old_item}")
+        if gained < old_count and inv_full:
+            raise Replan(f"背包已满（inventory_full），熔炉 {pos} 换燃料仅部分取出 {old_item}，燃料槽仍有余量")
     for to, item, count in inputs:
         if check_safety is not None:
             check_safety()
@@ -126,8 +222,8 @@ def collect_furnace(
                if item == "iron_ingot" and section == "output" else None)
     # §4.9：output 成品区只能整组取，放不下报 inventory_full；fuel 在不要求清空时允许部分取出。
     allow_partial = section == "fuel" and not require_empty
-    receipt, gained, inv_full = yield from _take(
-        ex, state, target, section, bare(item), amount,
+    receipt, gained, inv_full = yield from _take_with_space(
+        ex, state, target, view, section, bare(item), amount,
         failure_message=message, allow_partial_on_full=allow_partial,
     )
     after = None
