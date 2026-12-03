@@ -865,6 +865,10 @@ def _solid_overhead(
                 continue
             # Unknown cells and passable cover do not prove a roof in this column.
             if _is_solid_wall_block(blk) and is_safe_solid_floor(blk):
+                if (pos is not None and (bx, bz) != center and top == y + 1
+                        and nav_control._surface_side_wall(pos, (bx, y, bz), lambda c: _covered_block_name(read(c)))):
+                    card_hit("C-482", "顶板扫描排除仅擦到观测余量的整列岸墙")
+                    break
                 roof = cell
             break
     return roof
@@ -876,7 +880,9 @@ def _observed_roof(
 ) -> Optional[Cell]:
     x, y, z = feet
     columns = {(x, z)} if pos is None else nav_control._sweep(pos, half_width=_OBSERVED_HALF_WIDTH) | {(x, z)}
-    read = _terrain_reader(client, cache, dim, ((bx, h, bz) for bx, bz in columns for h in range(y + 1, y + 5)),
+    cells = ((bx, h, bz) for bx, bz in columns
+             for h in range(y + 1 if (bx, bz) == (x, z) else y, y + 5))
+    read = _terrain_reader(client, cache, dim, cells,
                            reason="水上实心顶板", need_props=_snow_props, fresh=fresh)
     return _solid_overhead(read, feet, pos=pos)
 
@@ -1558,10 +1564,16 @@ def escape_water_to_shore(ex: "Executor", state: "State", *, max_steps: int = 10
                     continue
                 if not surface_pulsed and not control_unsupported and nav_control.available(ex):
                     card_hit("C-368", "水下无可直接登岸点，先检查垂直上浮再选垫脚")
-                    surface_pulsed = True
-                    yield from nav_control.control_surface_jump(ex, state)
+                    jumped = yield from nav_control.control_surface_jump(ex, state)
                     st = state.snapshot()
-                    continue
+                    if jumped is not None:
+                        surface_pulsed = True
+                        continue
+                    card_hit("C-482", "未发上浮脉冲，保留本轮试跳机会")
+                    if not active():
+                        return False
+                    if not st.get("submerged") or _valid_vec3(st.get("pos")) != p_cur:
+                        continue
             step_cell = soft_dig = None
             if not shore_climbable and not using_step:
                 state.refresh_inventory(ex.client)

@@ -17,6 +17,7 @@ from mcagent.loop.policy import CampaignPlanner, PlanDecision, _is_urgent_escape
 from mcagent.runtime import Replan
 from mcagent.skills.base import _COOLDOWN
 from mcagent.skills.escape import _flee_hostile, _solid_overhead, escape_hazard_step, escape_water_to_shore
+from mcagent.skills.nav_control import control_surface_jump
 from mcagent.skills.safety_escape import EmergencyEscape
 from mcagent.skills.testing import CountingExecutor, GridWorld, drive
 from mcagent.skills.voxel_cache import get_block_snapshot, reset_all_voxel_caches
@@ -195,6 +196,15 @@ def _unreachable_shore(_dest) -> None:
     raise ApiError("path_not_found", "blocked")
 
 
+def _river_bank_world() -> EscapeWorld:
+    x, z = -25598, 15390
+    blocks = {(x, y, z): name for y, name in enumerate(("water", "water", "air", "air"), start=59)}
+    blocks.update({(x, y, z + 1): "dirt" for y in range(59, 63)})
+    world = EscapeWorld(pos=(-25597.4, 59.2, 15390.7), blocks=blocks, in_water=True, submerged=True)
+    world.st.update(on_ground=False, oxygen=4)
+    return world
+
+
 class TestEscapeWater(unittest.TestCase):
     def setUp(self) -> None:
         reset_all_voxel_caches()
@@ -260,6 +270,62 @@ class TestEscapeWater(unittest.TestCase):
         self.assertEqual(steps, [])
         self.assertEqual(ex.acts, [])
         self.assertEqual(world.calls, [])
+
+    def test_surface_jump_at_full_bank_tangent_sends_pure_jump(self) -> None:
+        world = _river_bank_world()
+
+        def rise(req):
+            if req.get("jump"):
+                self.assertFalse(any(req.get(key) for key in ("forward", "back", "left", "right")))
+                world.st.update(pos=[-25597.4, 60.2, 15390.7], submerged=False)
+
+        world.on_control = rise
+        ex, state = world.session()
+
+        progressed, _ = _drive_result(control_surface_jump(ex, state), ex)
+
+        self.assertTrue(progressed)
+        self.assertFalse(state.snapshot()["submerged"])
+
+    def test_surface_jump_refuses_overhang_unknown_cell_and_body_overlap(self) -> None:
+        for case, changed, z in (
+            ("center roof", {(-25598, 61, 15390): "stone"}, 15390.7),
+            ("side overhang", {(-25598, 59, 15391): "water", (-25598, 60, 15391): "water"}, 15390.7),
+            ("unknown bank", {(-25598, 62, 15391): None}, 15390.7),
+            ("body overlap", {}, 15390.71),
+        ):
+            with self.subTest(case=case):
+                world = _river_bank_world()
+                world.blocks.update(changed)
+                world.st["pos"][2] = z
+                ex, state = world.session()
+
+                _drive_result(control_surface_jump(ex, state), ex)
+
+                self.assertEqual(world.control_requests, [])
+
+    def test_surface_jump_budget_is_spent_on_a_press_not_on_a_blocked_guard(self) -> None:
+        for blocked in (True, False):
+            with self.subTest(blocked=blocked):
+                blocks = {(0, 64, 0): "water", (0, 65, 0): "water", (0, 65, -2): "stone"}
+                if blocked:
+                    blocks[(0, 66, 1)] = None  # Unobserved; blocks a jump but does not prove a roof.
+                world = EscapeWorld(pos=(0.5, 64.2, 0.7), blocks=blocks, in_water=True, submerged=True)
+                world.st["on_ground"] = False
+
+                def recenter(dest):
+                    world.st["pos"] = [0.5, 64.2, 0.5]
+                    _unreachable_shore(dest)
+
+                world.on_move = recenter
+                ex, state = world.session()
+
+                _, steps = _drive_result(escape_water_to_shore(ex, state, max_steps=2), ex)
+
+                # The failed approach shifts the footprint away from the unknown cell.
+                # An actual pulse that gained no height consumes the attempt.
+                actions = [s["op"] for s in steps if s and (s["op"] == "move_to" or s.get("jump"))]
+                self.assertEqual(actions, ["move_to", "control"] if blocked else ["control", "move_to"])
 
     def test_submerged_under_two_dirt_layers_breaks_one_per_yield_and_surfaces(self) -> None:
         # 脚底 y=62，头 y=63 为水，y=64、y=65 为两层泥土，y=66 为空气；四面石墙围死仅能破顶
@@ -1512,6 +1578,28 @@ class TestWaterSafetyDispatch(unittest.TestCase):
                 drive(skill, ex, state)
                 self.assertTrue(state.snapshot()["in_water"])
                 self.assertEqual(skill.verify_done(state), "")
+
+    def test_emergency_surface_breathes_at_steep_bank_before_pathfinding(self) -> None:
+        world = _river_bank_world()
+        world.blocks[(-25600, 60, 15390)] = "stone"  # Dry feet are two cells above the starting feet.
+        world.blocks[(-25598, 59, 15391)] = "granite"  # The logged bank had rock under the dirt.
+
+        def rise(req):
+            if len(world.control_requests) == 1 and req.get("jump"):
+                self.assertFalse(any(req.get(key) for key in ("forward", "back", "left", "right")))
+                world.st.update(pos=[-25597.4, 60.2, 15390.7], submerged=False)
+
+        world.on_control = rise
+        world.on_move = _unreachable_shore
+        ex, state = world.session()
+        skill = EmergencyEscape(intent="surface")
+
+        steps = drive(skill, ex, state)
+
+        self.assertEqual(steps[0]["op"], "control")
+        self.assertTrue(world.control_requests[0]["jump"])
+        self.assertTrue(state.snapshot()["in_water"])
+        self.assertEqual(skill.verify_done(state), "")
 
     def test_surface_completion_uses_fresh_geometry_not_oxygen(self) -> None:
         world = EscapeWorld(

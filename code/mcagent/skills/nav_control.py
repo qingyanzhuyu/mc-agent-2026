@@ -36,6 +36,7 @@ _SWIM_CLEAR = _OPEN | _WATER
 _LAVA_CLEAR = _OPEN | {"lava", "flowing_lava"}
 _WALK_CLEAR = _OPEN | PASSABLE_COVER
 _HALF_WIDTH = 0.31
+_BODY_HALF_WIDTH = 0.30 - 1e-9  # A tangent block face does not intersect the body.
 _STAIR_BACKOFF_MIN_FACE = 0.18
 _STAIR_TAKEOFF_MARGIN = 0.48
 _SHORT_STAIR_MS = 250
@@ -347,7 +348,7 @@ def stair_recenter_target(ex: Executor, pos: Pos, target: Cell) -> tuple[float, 
     rise_dx, rise_dz = target[0] - x, target[2] - z
     if abs(rise_dx) + abs(rise_dz) != 1:
         return None
-    cols = _sweep(pos, dx, dz, dist, half_width=0.30 - 1e-9)
+    cols = _sweep(pos, dx, dz, dist, half_width=_BODY_HALF_WIDTH)
     snapshot = {}
     if has_terrain_view(ex.client):
         takeoff = _sweep(center, rise_dx, rise_dz, 2.0)
@@ -655,7 +656,7 @@ def control_shore_climb(ex: Executor, state: State, shore_cell: Cell, *, protect
     if approach is None:
         return None
     if needs_float:
-        if (not _can_surface_jump(ex, pos, _SWIM_CLEAR, half_width=0.30 - 1e-9,
+        if (not _can_surface_jump(ex, pos, _SWIM_CLEAR, half_width=_BODY_HALF_WIDTH,
                                   snapshot=approach[2], seen=seen)
                 or state.world_scope() != scope):
             return None
@@ -706,7 +707,7 @@ def control_shore_climb(ex: Executor, state: State, shore_cell: Cell, *, protect
 def _swim_lane(ex: Executor, pos: Pos, dx: float, dz: float, reach: float, *,
                seen: dict[Cell, str] | None = None, snapshot: dict[Cell, str] | None = None) -> bool:
     y = math.floor(pos[1])
-    cols = _sweep(pos, dx, dz, reach, half_width=0.30 - 1e-9)
+    cols = _sweep(pos, dx, dz, reach, half_width=_BODY_HALF_WIDTH)
     names = {} if seen is None else seen
     _read_names(ex, [(x, h, z) for x, z in sorted(cols) for h in range(y - 1, y + 3)], names, snapshot)
     for x, z in cols:
@@ -843,29 +844,50 @@ def control_flee_burst(ex: Executor, state: State, threat_pos: Pos, *, steps: in
     return progressed and st.get("alive") is not False and _dry(st)
 
 
+def _surface_side_wall(pos: Pos, foot: Cell, read_name: Callable[[Cell], str]) -> bool:
+    """A continuous bank beyond the nominal body, not a roof over open space."""
+    x, y, z = foot
+    return (x, z) not in _sweep(pos, half_width=_BODY_HALF_WIDTH) and all(
+        _full(read_name((x, h, z))) for h in range(y, y + 4)
+    )
+
+
 def _can_surface_jump(ex: Executor, pos: Pos, allowed: set[str], *, half_width: float = _HALF_WIDTH,
-                      dimension: str | None = None, snapshot: dict[Cell, str] | None = None,
+                      allow_bank: bool = False, dimension: str | None = None,
+                      snapshot: dict[Cell, str] | None = None,
                       seen: dict[Cell, str] | None = None) -> bool:
     y = block_cell(pos)[1]
-    cells = [(x, h, z) for x, z in sorted(_sweep(pos, half_width=half_width)) for h in range(y, y + 4)]
+    cols = sorted(_sweep(pos, half_width=half_width))
+    heights = range(y, y + 4)
+    cells = [(x, h, z) for x, z in cols for h in heights]
     names = {} if seen is None else seen
     if snapshot is None:
         snapshot = section_names(ex.client, cells, max_age_s=READ_ONLY_TERRAIN_MAX_AGE_S,
                                  dimension=dimension, reason="流体上浮前核验四层头顶净空")
     _read_names(ex, cells, names, snapshot)
-    return all(names[cell] in allowed for cell in cells)
+    bank = False
+    for x, z in cols:
+        if all(names[x, h, z] in allowed for h in heights):
+            continue
+        if not allow_bank or not _surface_side_wall(pos, (x, y, z), names.__getitem__):
+            return False
+        bank = True
+    if bank:
+        card_hit("C-482", "上浮净空通过：仅安全余量擦到整列实心岸墙")
+    return True
 
 
-def control_surface_jump(ex: Executor, state: State) -> Flow:
-    """Emergency vertical pulse in fluid, only under an observed open column."""
+def control_surface_jump(ex: Executor, state: State) -> Generator[dict, None, bool | None]:
+    """None: no pulse requested; False: pulse attempted without a verified rise."""
     if not available(ex):
-        return False
+        return None
     st, pos = _observe(ex, state)
     if pos is None or _dry(st):
-        return False
-    allowed = _LAVA_CLEAR if st.get("in_lava") else _SWIM_CLEAR
-    if not _can_surface_jump(ex, pos, allowed, dimension=st.get("dimension")):
-        return False
+        return None
+    in_lava = st.get("in_lava")
+    allowed = _LAVA_CLEAR if in_lava else _SWIM_CLEAR
+    if not _can_surface_jump(ex, pos, allowed, allow_bank=not in_lava, dimension=st.get("dimension")):
+        return None
     if not (yield from _pulse(ex, "surface_jump", jump=True, ms=500, stop_on=("death",))):
         return False
     yield from _release(ex)
