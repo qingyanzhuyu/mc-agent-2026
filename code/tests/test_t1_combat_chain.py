@@ -37,6 +37,29 @@ class T1CombatChainTests(CombatTestCase):
         request = next(args for op, args in world.calls if op == "shoot")
         self.assertEqual((request["weapon"], request["entity_id"]), ("crossbow", target["id"]))
 
+    def test_craft_from_two_strings_and_logs_then_shoot_only_the_backstop(self):
+        world = CombatWorld({"iron_ingot": 2, "string": 2, "arrow": 1, "oak_log": 2})
+        world.st["is_day"] = True
+        world.workbench()
+        backstop = (9, 65, 0)
+        world.blocks[backstop] = "stone"
+        world.visible_blocks.append(backstop)
+        world.craft_batch("oak_planks", {"oak_log": 1}, output=4)
+        world.craft_batch("stick", {"oak_planks": 2}, output=4)
+        world.craft_batch("tripwire_hook", {"iron_ingot": 1, "oak_planks": 1, "stick": 1}, output=2)
+        world.craft_batch("crossbow", {"iron_ingot": 1, "stick": 3, "string": 2, "tripwire_hook": 1})
+        world.shot(progress=(OL_BETSY,))
+
+        goal = GOAL_MAP["ol_betsy"]
+        executor, state, records = self.run_skill(world, make(goal.skill, goal.args_dict))
+        self.assertEqual(executor.acts, ["craft", "craft", "craft", "craft", "shoot"])
+        self.assertEqual((state.count("oak_log"), state.count("oak_planks"), state.count("tripwire_hook")), (1, 1, 1))
+        self.assertEqual((state.count("crossbow"), state.count("string"), state.count("arrow")), (1, 0, 0))
+        request = next(args for op, args in world.calls if op == "shoot")
+        self.assertEqual((request["pos"], request["entity_id"]), ([9.5, 65.5, 0.5], None))
+        self.assertEqual(progress_records(records), [{OL_BETSY: True, SHOOT_ARROW: False}])
+        self.assert_observed_goals(world, state, {"ol_betsy": True, "shoot_arrow": False, "kill_a_mob": False})
+
     def test_skeleton_is_deflected_then_killed_in_the_same_world(self):
         target = mob()
         world = CombatWorld({"shield": 1, "stone_sword": 1}, entities=[target], held="stone_sword")

@@ -350,7 +350,7 @@ class RankingTelemetryStopLossAndLlmHintTests(unittest.TestCase):
         self.assertEqual(sleep_index(), 0)
 
     def test_daytime_combat_chains_rank_below_side_goal_without_mobs_or_string(self):
-        for goal_id in ("kill_a_mob", "fishy_business", "shoot_arrow", "ol_betsy"):
+        for goal_id in ("kill_a_mob", "fishy_business", "shoot_arrow"):
             with self.subTest(goal=goal_id):
                 state = self._empty_state()
                 state.set_status({**state.st, "is_day": True})
@@ -385,6 +385,105 @@ class RankingTelemetryStopLossAndLlmHintTests(unittest.TestCase):
                     ]})
                     self.assertEqual(rank_actionable_goals(state, ledger, completed_advs=completed)[0].root_goal.id,
                                      expected)
+
+    def test_ready_crossbow_ranks_first_without_a_kill_despite_stale_telemetry(self):
+        state = self._empty_state()
+        state.set_status({**state.st, "dimension": "overworld", "is_day": True, "on_ground": True})
+        ledger = tuple(GOAL_MAP[gid] for gid in ("plant_seed", "smelt_iron", "kill_a_mob", "ol_betsy"))
+        completed = {"minecraft:story/smelt_iron"}
+        # The competitor beats the unweighted 15/25 shot even without the sword/food penalty.
+        telemetry = {
+            "plant_seed": {"episodes": 4, "hits": 4, "hit_rate": 1.0, "p50_elapsed_s": 5.0},
+            "ol_betsy": {"episodes": 8, "hits": 1, "hit_rate": 0.125, "p50_elapsed_s": 140.0},
+        }
+        recipe = {"string": 2, "iron_ingot": 2, "arrow": 1, "oak_log": 2}
+        for stock in (
+            recipe,
+            *({"crossbow": 1, ammo: 1} for ammo in ("arrow", "spectral_arrow", "tipped_arrow", "firework_rocket")),
+        ):
+            with self.subTest(stock=stock):
+                state.set_inventory({"items": [{"name": name, "count": count} for name, count in stock.items()]})
+                ranked = rank_actionable_goals(state, ledger, completed_advs=completed, telemetry=telemetry)
+                self.assertEqual([step.root_goal.id for step in ranked[:2]], ["ol_betsy", "plant_seed"])
+                self.assertEqual([goal.id for goal in ranked[0].chain], ["ol_betsy"])
+                self.assertEqual(ranked[0].path_cost, 25.0)
+
+        for stock in (
+            {**recipe, "iron_ingot": 1},
+            {"crossbow": 1, "flint": 1, "stick": 1, "feather": 1},  # Craftable is not carried ammo.
+            {"crossbow": 1, "arrow": 1, "spectral_arrow": 1},
+        ):
+            with self.subTest(stock=stock):
+                state.set_inventory({"items": [{"name": name, "count": count} for name, count in stock.items()]})
+                self.assertGreater(effective_goal_cost(GOAL_MAP["ol_betsy"], telemetry, state=state), 25.0)
+
+    def test_daytime_crossbow_missing_string_needs_a_relevant_mob_sighting(self):
+        state = self._empty_state()
+        state.set_status({**state.st, "dimension": "overworld", "is_day": True, "on_ground": True})
+        stock = {"string": 1, "iron_ingot": 2, "arrow": 1, "oak_log": 2, "stone_sword": 1, "cooked_beef": 6}
+        state.set_inventory({"items": [{"name": name, "count": count} for name, count in stock.items()]})
+        ledger = tuple(GOAL_MAP[gid] for gid in ("plant_seed", "smelt_iron", "ol_betsy"))
+        for mob, available in ((None, False), ("zombie", False), ("minecraft:spider", True), ("pillager", True)):
+            with self.subTest(mob=mob):
+                nearest = {"name": mob, "dist": 6.0} if mob else None
+                state.set_status({**state.st, "nearest_hostile": nearest})
+                ranked = rank_actionable_goals(state, ledger, completed_advs={"minecraft:story/smelt_iron"})
+                roots = {step.root_goal.id for step in ranked}
+                self.assertIn("plant_seed", roots)
+                self.assertEqual("ol_betsy" in roots, available)
+
+        state.set_status({**state.st, "nearest_hostile": {"name": "zombie", "dist": 5}})
+        memo = memo_for(state)
+        memo.record_objective_entities(state.world_scope(), [
+            {"id": 1, "type": "hostile", "name": "spider", "pos": [8.5, 64, 0.5], "health": 16},
+        ])
+        ranked = rank_actionable_goals(state, ledger, completed_advs={"minecraft:story/smelt_iron"}, memo=memo)
+        self.assertIn("ol_betsy", {step.root_goal.id for step in ranked})
+
+    def test_crossbow_tactics_smelt_missing_iron_but_do_not_recraft_a_carried_crossbow(self):
+        state = self._empty_state()
+        state.set_status({**state.st, "dimension": "overworld", "is_day": True, "on_ground": True})
+        ledger = tuple(GOAL_MAP[gid] for gid in ("smelt_iron", "kill_a_mob", "ol_betsy"))
+        planner = RulePlanner(ledger=ledger, target_goal="ol_betsy")
+        planner.record_skill_outcome("smelt_iron", ok=True, completed_advs={"minecraft:story/smelt_iron"})
+
+        # Two healthy picks satisfy the existing reserve without leaving extra recipe iron.
+        picks = [{"name": "iron_pickaxe", "count": 1, "durability": [250, 250], "slot": slot}
+                 for slot in (0, 1)]
+        furnace = {"furnace": 1, "raw_iron": 2, "coal": 1}
+        recipe = {"string": 2, "arrow": 1, "oak_log": 2}
+        for stock, expected in (
+            ({**furnace, **recipe}, "smelt_iron"),
+            ({**recipe, "iron_ingot": 2}, "fire_crossbow"),
+            ({**furnace, "crossbow": 1, "arrow": 1}, "fire_crossbow"),
+            # A blocked shot must not fall through to resupplying parts for a second crossbow.
+            ({**furnace, "crossbow": 1, "arrow": 1, "spectral_arrow": 1}, None),
+        ):
+            with self.subTest(stock=stock):
+                state.set_inventory({"items": [
+                    *picks, *({"name": name, "count": count} for name, count in stock.items()),
+                ]})
+                skill, reason = planner.expand_objective_skill(state)
+                self.assertEqual(skill.name if skill else None, expected, reason)
+                if expected == "smelt_iron":
+                    self.assertEqual(skill.args["count"], 2)
+
+    def test_ready_crossbow_does_not_bypass_combat_safety(self):
+        state = self._empty_state()
+        state.set_status({**state.st, "dimension": "overworld", "is_day": True, "on_ground": True})
+        state.set_inventory({"items": [{"name": "crossbow", "count": 1}, {"name": "arrow", "count": 1}]})
+        planner = RulePlanner(ledger=(GOAL_MAP["smelt_iron"], GOAL_MAP["ol_betsy"]), target_goal="ol_betsy")
+        planner.record_skill_outcome("smelt_iron", ok=True, completed_advs={"minecraft:story/smelt_iron"})
+        skill, reason = planner.expand_objective_skill(state)
+        self.assertIsNotNone(skill, reason)
+        self.assertEqual(skill.name, "fire_crossbow")
+
+        healthy_status = state.snapshot()
+        for unsafe in ({"health": 13}, {"on_ground": False}, {"in_water": True}):
+            with self.subTest(unsafe=unsafe):
+                state.set_status({**healthy_status, **unsafe})
+                skill, reason = planner.expand_objective_skill(state)
+                self.assertIsNone(skill, reason)
 
     def test_plant_seed_ranks_higher_only_for_supported_early_seeds(self):
         state = self._empty_state()

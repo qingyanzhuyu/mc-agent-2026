@@ -711,6 +711,46 @@ class RangedTests(CombatTestCase):
         self.assertEqual(state.count("tripwire_hook"), 1)
         self.assertEqual(state.count("string"), 2)
 
+    def test_crossbow_crafts_sticks_and_hook_from_mixed_planks(self):
+        world = CombatWorld({
+            "oak_planks": 1, "spruce_planks": 1, "birch_planks": 1,
+            "string": 2, "iron_ingot": 2, "arrow": 1,
+        }, entities=[mob()])
+        world.workbench()
+        world.craft_batch("stick", {"oak_planks": 1, "spruce_planks": 1}, output=4)
+        world.craft_batch("tripwire_hook", {"stick": 1, "iron_ingot": 1, "birch_planks": 1}, output=2)
+        world.craft_batch("crossbow", {"stick": 3, "string": 2, "iron_ingot": 1, "tripwire_hook": 1})
+        world.shot(progress=(OL_BETSY, SHOOT_ARROW))
+
+        _, initial = world.session()
+        self.assertEqual(FireCrossbow.blocked(initial), "")
+        self.assertEqual(set(FireCrossbow.material_plan({}, initial)), {
+            ("oak_planks", 1, "consume"), ("spruce_planks", 1, "consume"), ("birch_planks", 1, "consume"),
+            ("string", 2, "consume"), ("iron_ingot", 2, "consume"), ("arrow", 1, "consume"),
+        })
+        ex, state, records = self.run_skill(world, FireCrossbow())
+        self.assertEqual(ex.acts, ["craft", "craft", "craft", "shoot"])
+        self.assertEqual(state.count("stick"), 0)
+        self.assertEqual(state.count("string"), 0)
+        self.assertEqual(state.count("tripwire_hook"), 1)
+        self.assertEqual(state.count("crossbow"), 1)
+        self.assertEqual(state.count("arrow"), 0)
+        self.assertEqual(progress_records(records), [{SHOOT_ARROW: True, OL_BETSY: True}])
+
+    def test_crossbow_tops_up_partial_sticks_with_existing_hook(self):
+        world = CombatWorld({
+            "stick": 2, "oak_planks": 2, "string": 2, "iron_ingot": 1, "tripwire_hook": 1, "arrow": 1,
+        }, entities=[mob()])
+        world.workbench()
+        world.craft_batch("stick", {"oak_planks": 2}, output=4)
+        world.craft_batch("crossbow", {"stick": 3, "string": 2, "iron_ingot": 1, "tripwire_hook": 1})
+        world.shot(progress=(OL_BETSY, SHOOT_ARROW))
+
+        ex, state, _ = self.run_skill(world, FireCrossbow())
+        self.assertEqual(ex.acts, ["craft", "craft", "shoot"])
+        self.assertEqual(state.count("stick"), 3)
+        self.assertEqual(state.count("oak_planks"), 0)
+
     def test_arrow_recipe_four_outputs_then_uses_one(self):
         world = CombatWorld({"bow": 1, "flint": 1, "stick": 1, "feather": 1}, entities=[mob()])
         world.workbench()
@@ -771,16 +811,23 @@ class CombatMaterialTests(CombatTestCase):
         self.assertEqual(HuntMob.material_plan({}, state), (("stone_sword", 1, "borrow"),))
         self.assertEqual(world.calls, before)
 
-    def test_two_strings_require_existing_rod_or_more_supply(self):
+    def test_two_strings_allow_fire_crossbow_but_shoot_mob_reserves_for_rod(self):
         world = CombatWorld({"stick": 3, "string": 2, "iron_ingot": 1, "tripwire_hook": 1, "arrow": 1})
         _, state = world.session()
         expected = {("stick", 3, "consume"), ("string", 2, "consume"), ("iron_ingot", 1, "consume"),
                     ("tripwire_hook", 1, "consume"), ("arrow", 1, "consume")}
         self.assertEqual(set(FireCrossbow.material_plan({}, state)), expected)
-        self.assert_replan(world, FireCrossbow(), "给钓竿留的 2 根")
+        self.assertEqual(FireCrossbow.blocked(state), "")
+        self.assertIn("给钓竿留的 2 根", ShootMob.blocked(state))
+        self.assert_replan(world, ShootMob(), "给钓竿留的 2 根")
         world.items["fishing_rod"] = 1
         state.set_inventory(world.inventory())
-        self.assertEqual(FireCrossbow.blocked(state), "")
+        self.assertEqual(ShootMob.blocked(state), "")
+
+    def test_crossbow_does_not_spend_the_hooks_plank_on_sticks(self):
+        world = CombatWorld({"oak_planks": 2, "string": 2, "iron_ingot": 2, "arrow": 1}, entities=[mob()])
+        world.workbench()
+        self.assert_replan(world, FireCrossbow(), "还缺")
 
     def test_empty_uninitialized_menu_remains_blocked(self):
         for skill in (HuntMob, DeflectSkeletonArrow, FireCrossbow, ShootMob):

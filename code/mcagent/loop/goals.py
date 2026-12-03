@@ -19,7 +19,8 @@ from typing import Any, Callable, Collection, Mapping, Optional, Sequence
 from ..cardhit import card_hit
 from ..runtime import Replan, State, has_equipped_armor
 from ..skills import REGISTRY, bind_args
-from ..skills.combat_scene import SKELETONS
+from ..skills.combat_materials import AMMO, crossbow_shot_ready, crossbow_wood_ready
+from ..skills.combat_scene import SKELETONS, _live_hostile
 from ..skills.diamond import DIAMOND_ARMOR_ORDER, _already_has_gear, diamond_mining_supplied
 from ..skills.expedition import VILLAGE_HANDOFF, OverworldExpedition, village_lead
 from ..skills.furnace_lease import lease_book_for
@@ -582,13 +583,14 @@ GOALS: tuple[GoalSpec, ...] = (
         tier="T1",
         score=15,
         skill="fire_crossbow",
-        prereq_goals=("smelt_iron", "kill_a_mob"),
+        prereq_goals=("smelt_iron",),  # 对挡板发射不要求先击杀。
         done_advancements=("minecraft:adventure/ol_betsy",),
         gather_when_blocked=True,
         gather_fallbacks=(
-            ("arrow|spectral_arrow|tipped_arrow|firework_rocket>=1", _ARROW_STOCK[1], _ARROW_STOCK[2]),
-            ("string>=4", "hunt_mob", (("target", "spider"), ("drop", "string"), ("count", 4))),
-            *_stick_fallbacks(4),
+            (f"{'|'.join(AMMO)}>=1", _ARROW_STOCK[1], _ARROW_STOCK[2]),
+            ("@crossbow_or:string>=2", "hunt_mob", (("target", "spider"), ("drop", "string"), ("count", 2))),
+            ("@crossbow_or:iron_ingot>=2", "smelt_iron", (("count", 2),)),
+            ("@crossbow_wood>=1", "gather_wood", (("count", 2),)),
         ),
         budget_s=150.0,
         max_fails_per_ep=3,
@@ -2308,6 +2310,19 @@ def eval_item_expr(state: State, expr: str) -> tuple[bool, int, int, str]:
     if lhs == "@bed_wood":
         cur = need if has_existing_bed(state) else bed_planks_available(state)
         return cur >= need, cur, need, f"造床木板当量 ({cur}/{need})"
+    if lhs == "@crossbow_wood":
+        cur = int(crossbow_wood_ready(state))
+        return cur >= need, cur, need, f"弩及其备料用木材 ({cur}/{need})"
+    if lhs.startswith("@crossbow_or:"):
+        # 常规 | 会求和；持一把弩应直接满足门槛，不能和材料拼凑进度。
+        lhs = lhs.removeprefix("@crossbow_or:")
+        carried = bool(state.count("crossbow"))
+        cur = need if carried else state.count(lhs)
+        if lhs == "string" and (carried or need <= cur < 4):
+            card_hit("C-604", "已持弩或已有两根线，不补四根线")
+        elif lhs == "iron_ingot" and cur < need:
+            card_hit("C-604", "缺弩且铁锭不足，启用两锭补铁候选")
+        return cur >= need, cur, need, f"弩或 {lhs} ({cur}/{need})"
 
     if lhs.startswith("@diamond_pick_ready:"):
         batch, _, resource = lhs.removeprefix("@diamond_pick_ready:").partition(":")
@@ -2410,11 +2425,35 @@ def check_item_expr(state: State, expr: str) -> bool:
     return eval_item_expr(state, expr)[0]
 
 
+def _crossbow_source_observed(state: State, memo: Any) -> bool:
+    sources = {"spider", "pillager"}
+    st = state.st
+    nearest = st.get("nearest_hostile")
+    if isinstance(nearest, Mapping) and bare(nearest.get("name")) in sources:
+        dist = nearest.get("dist")
+        if type(dist) in (int, float) and 0 <= dist <= 12:
+            return True
+    rows = (memo_for(state) if memo is None else memo).recent_objective_entities(state.world_scope(), max_age_s=12)
+    if not rows:
+        return False
+    try:
+        origin = feet_pos(st)
+    except Replan:
+        return False
+    return any(_live_hostile(row) and bare(row.get("name")) in sources
+               and math.dist(origin, row["pos"]) <= 12 for row in rows)
+
+
 def goal_opportunity_available(
     goal: GoalSpec, state: State, *, memo: Any = None, allow_diamond_prereqs: bool = False,
 ) -> bool:
     if goal.id == "adventuring_time":
         return not OverworldExpedition.blocked(state)
+    if (goal.id == "ol_betsy" and bare(state.st.get("dimension") or "overworld") == "overworld"
+            and _resolve_is_day(state) is True and not state.count("crossbow") and state.count("string") < 2
+            and not _crossbow_source_observed(state, memo)):
+        card_hit("C-604", "白天缺弩和两根线，未见蜘蛛或掠夺者，暂不选扣下悬刀")
+        return False
     if goal.id == "trade":
         st = state.st or {}
         village = village_lead(state, st, memo)
@@ -2797,6 +2836,9 @@ def effective_goal_cost(
     state: Optional[State] = None,
 ) -> float:
     """估算实测或静态成本；原料齐备时最多计 15 秒制作，不重算备料成本。"""
+    if goal.id == "ol_betsy" and state is not None and crossbow_shot_ready(state):
+        card_hit("C-604", "扣下悬刀已有武器材料和弹药，剩余成本按 25 秒估算")
+        return 25.0
     # 持种时只计播种；历史遥测混入了找种子的用时。
     if (goal.id == "plant_seed" and state is not None and not state.inventory_dirty
             and any(state.count(seed) for seed in _EARLY_PLANT_SEEDS)):
@@ -3168,15 +3210,19 @@ def survival_readiness_multiplier(
     has_shield = state.count("shield") >= 1
     has_iron_armor = _has_iron_protection(state)
 
+    lookup = active_goals_by_id if active_goals_by_id is not None else GOAL_MAP
+    smelt_iron_spec = lookup.get("smelt_iron") or GOAL_MAP["smelt_iron"]
+    betsy_ready = (step_goal.id == root_goal.id == "ol_betsy"
+                   and is_goal_achieved(smelt_iron_spec, state, completed_advs, memo=resolved_memo)
+                   and crossbow_shot_ready(state))
+
     mult = 1.0
 
     # (a) Early Readiness Gate
-    if not (has_sword and has_food_reserve) and root_goal.id in _EARLY_RISKY_ROOT_GOALS:
+    if not betsy_ready and not (has_sword and has_food_reserve) and root_goal.id in _EARLY_RISKY_ROOT_GOALS:
         mult *= 0.35
 
     # (b) Post-Iron Survival Foundation Gate
-    lookup = active_goals_by_id if active_goals_by_id is not None else GOAL_MAP
-    smelt_iron_spec = lookup.get("smelt_iron") or GOAL_MAP.get("smelt_iron")
     iron_ingots = state.count("iron_ingot")
     if (
         root_goal.id in _EARLY_IRON_SCORE_GOALS
@@ -3264,6 +3310,9 @@ def survival_readiness_multiplier(
 
     # 提权只给能直接执行的驯服步骤，不给其前置目标。
     if step_goal.id == root_goal.id == "tame_an_animal" and has_taming_items(state):
+        mult *= 3.5
+    if betsy_ready:
+        card_hit("C-604", "铁后已有可射弹药与弩或其材料，扣下悬刀排序乘 3.5")
         mult *= 3.5
 
     return mult
