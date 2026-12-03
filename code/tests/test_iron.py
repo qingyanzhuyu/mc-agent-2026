@@ -18,10 +18,12 @@ from mcagent.skills import REGISTRY
 from mcagent.skills import base as skill_base
 from mcagent.skills.field import LocalMoveMiss, _KNOWN_SUPPORT, _standable_cell, move_local
 from mcagent.skills.furnace_lease import lease_book_for
-from mcagent.skills.iron import SmeltIron, _OreExclusions, _UnsafeOreBatch, _cool_iron_route, reset_iron_memo
+from mcagent.skills.iron import (
+    SmeltIron, _OreExclusions, _UnsafeOreBatch, _cool_iron_route, _exhausted_shafts_for, reset_iron_memo,
+)
 from mcagent.skills.iron_gear import CraftIronGear
 from mcagent.skills.iron_lava import FillLavaBucket
-from mcagent.skills.mine_return import MINE_TRAILS, record_mine_trail
+from mcagent.skills.mine_return import MINE_TRAILS, record_mine_trail, return_to_surface_from_mine
 from mcagent.skills.mine_shaft import column_has_water, horizontal_step, safe_horizontal_cell
 from mcagent.skills.mining import SOLID_SUPPORT, MineStepUnsafe, MiningToolUnavailable, mine_step, safe_mine_column
 from mcagent.skills.nav import _blacklist_hop
@@ -806,6 +808,97 @@ class SmeltIronTests(unittest.TestCase):
         self.assertEqual(state.count("iron_ingot"), 1)
         self.assertEqual(SmeltIron().verify_done(state, {}), "")
         self.assertTrue(any(step["op"] == "window_act" for step in steps))
+
+    @staticmethod
+    def high_stair_blocks(first, last):
+        return {(x, y, 0): "stone" for x in range(first, last + 1) for y in range(108 - x, 110)}
+
+    def test_high_shaft_branches_at_y16_or_a_dry_floor_in_the_band(self):
+        for bottom, extra in ((16, 2), (17, 0), (24, 0)):
+            with self.subTest(bottom=bottom):
+                x = 109 - bottom
+                blocks = self.high_stair_blocks(1, x + extra) | {(0, 108, 0): "stone"}
+                blocks.update({(bx, y, z): "stone" for bx in range(x - 1, x + 2)
+                               for y in range(bottom - 1, bottom + 3) for z in range(1, 5)})
+                world = IronWorld(blocks=blocks)
+                world.st["pos"][1] = 109.0
+                ex, state = world.session()
+
+                with self.assertRaises(EnvBlocked):
+                    drive(SmeltIron(), ex, state, max_steps=1000)
+
+                self.assertEqual(memo_for(state).get_mine_shaft()["lowest_pos"], [x, bottom, 0])
+                digs = [args["pos"] for op, args in world.calls if op == "dig"]
+                self.assertIn([x, bottom, 1], digs)
+                self.assertTrue(all(pos[1] >= bottom for pos in digs))
+
+    def test_high_shaft_stopped_at_y53_stays_reusable_after_surface_restock(self):
+        world = IronWorld(blocks=self.high_stair_blocks(1, 56) | {(0, 108, 0): "stone"})
+        world.st["pos"][1] = 109.0
+        ex, state = world.session()
+
+        with self.assertRaises(EnvBlocked):
+            drive(SmeltIron(), ex, state, max_steps=600)
+        self.assertEqual(memo_for(state).get_mine_shaft()["lowest_pos"], [56, 53, 0])
+        self.assertFalse(_exhausted_shafts_for(world, "overworld"))
+        drive(return_to_surface_from_mine(ex, state, target_y=112, max_climb_steps=0), ex)
+        self.assertEqual(state.pos, [0.5, 109.0, 0.5])
+
+        world.blocks.update(self.high_stair_blocks(57, 93))
+        world.invalidate_block_cache(full=True)
+        world.calls.clear()
+        with self.assertRaises(EnvBlocked):
+            drive(SmeltIron(), ex, state, max_steps=600)
+
+        first_cut = next(i for i, (op, _) in enumerate(world.calls) if op == "dig")
+        moves = [args["pos"] for op, args in world.calls[:first_cut] if op == "move_to"]
+        self.assertEqual(moves[-1], [56.5, 53.0, 0.5])
+        self.assertEqual(world.calls[first_cut][1]["pos"][0], 57)
+        shaft = memo_for(state).get_mine_shaft()
+        self.assertEqual((shaft["entry"], shaft["lowest_y"]), ([0, 109, 0], 16))
+
+    def test_high_shaft_does_not_walk_a_flooded_stair_or_recut_at_entry(self):
+        route = [(x + 0.5, 109.0 - x, 0.5) for x in range(10)]
+        blocks = {(x, 108 - x, 0): "stone" for x in range(10)}
+        blocks[(2, 107, 0)] = "water"
+        world = IronWorld(blocks=blocks)
+        world.st["pos"][1] = 109.0
+        ex, state = world.session()
+        memo_for(state).set_mine_shaft((0, 109, 0), lowest_y=100, lowest_pos=(9, 100, 0))
+        record_mine_trail(state, route, scope=state.world_scope(), dry_descent=True, surface_entry=True)
+
+        with self.assertRaises(EnvBlocked):
+            drive(SmeltIron(), ex, state)
+
+        self.assertFalse(any(op in ("dig", "move_to") for op, _ in world.calls))
+        self.assertEqual(memo_for(state).get_mine_shaft()["lowest_y"], 100)
+
+    def test_high_first_iron_batch_smelts_three_from_near_or_freshly_exposed_vein(self):
+        for descend in (False, True):
+            with self.subTest(descend=descend):
+                y = 108 if descend else 109
+                vein = {(2, y, z): "iron_ore" for z in (-1, 0, 1, 2)}
+                ground = {(x, 108, z): "stone" for x in range(-2, 5) for z in range(-2, 3)}
+                remote = (25, 109, 0)
+                cover = None
+                if descend:
+                    ground |= self.high_stair_blocks(1, 2) | {(2, 107, z): "stone" for _, _, z in vein}
+                    cover = (1, 109, 0)
+                world = ProspectingWorld(blocks=ground | vein | {remote: "iron_ore"},
+                                         views=[view(), view(output=3), view()],
+                                         exposed_after=dict.fromkeys(vein, cover))
+                world.st["pos"][1] = 109.0
+
+                _, _, state = self.run_skill(world, count=10)
+
+                self.assertEqual(state.count("iron_ingot"), 3)
+                self.assertEqual(sum(p in world.blocks for p in vein), 1)
+                self.assertEqual(world.blocks[remote], "iron_ore")
+                shaft = memo_for(state).get_mine_shaft()
+                if descend:
+                    self.assertEqual(shaft["lowest_pos"], [1, 108, 0])
+                else:
+                    self.assertIsNone(shaft)
 
     def test_prospect_skips_cooled_hop_and_confirms_safe_side_landing(self):
         front, side, wet = (4, 63, 0), (3, 63, 1), (2, 63, 0)

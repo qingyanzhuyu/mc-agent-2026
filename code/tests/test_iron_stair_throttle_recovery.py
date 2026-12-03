@@ -44,14 +44,19 @@ class IronStairScanTests(unittest.TestCase):
         drive(run(), ex)
         return found
 
-    def test_wide_scans_every_four_landings_even_when_entering_iron_band(self):
-        # Step seven reaches Y=72; it cannot scan wide again so soon after step four.
-        world = ProspectWorld(start_y=79, length=8, ore=(25, 71, 0), exposed_by=(8, 71, 0))
-        self.assertEqual(self.prospect(world), [[25, 71, 0]])
+    def test_regular_shaft_widens_after_every_four_landings(self):
+        world = ProspectWorld(start_y=67, length=8, ore=(25, 59, 0), exposed_by=(8, 59, 0))
+        self.assertEqual(self.prospect(world), [[25, 59, 0]])
         self.assertEqual(world.iron_scans, [
             (0, 64), (1, 8), (2, 8), (3, 8), (4, 8), (4, 32),
             (5, 8), (6, 8), (7, 8), (8, 8), (8, 32),
         ])
+
+    def test_high_shaft_landing_scans_shallow_ore_beyond_eight_blocks(self):
+        world = ProspectWorld(start_y=79, length=8, ore=(19, 71, 0), exposed_by=(8, 71, 0))
+        self.assertEqual(self.prospect(world), [[19, 71, 0]])
+        self.assertEqual(world.st["pos"], [8.5, 71.0, 0.5])
+        self.assertEqual(world.iron_scans, [(x, 16) for x in range(9)])
 
     def test_ore_exposed_by_upper_cut_is_found_after_landing(self):
         world = ProspectWorld(start_y=64, length=1, ore=(2, 63, 0), exposed_by=(1, 65, 0))

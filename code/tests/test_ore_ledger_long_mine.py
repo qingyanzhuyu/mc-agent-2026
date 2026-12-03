@@ -7,13 +7,13 @@ from mcagent.skills import iron
 from mcagent.skills.iron_trip import craft_trip_gear, trip_picks
 from mcagent.skills.testing import GridWorld, drive
 from mcagent.skills.world_memo import memo_for
-from test_iron import IronWorld, view
+from test_iron import ProspectingWorld, view
 from test_iron_stair_throttle_recovery import ProspectWorld
 
 
-class TripWorld(IronWorld):
-    def __init__(self, *, items, y=40, views=None, uses=131):
-        super().__init__(items=items, views=views)
+class TripWorld(ProspectingWorld):
+    def __init__(self, *, items, y=40, views=None, uses=131, exposed_after=None):
+        super().__init__(items=items, views=views, exposed_after=exposed_after)
         self.st['pos'] = [0.5, float(y), 0.5]
         self.blocks = {(x, y - 1, z): 'stone' for x in range(-2, 7) for z in range(-2, 4)}
         self.held = self.boots = None
@@ -103,7 +103,11 @@ class LongIronTripTests(unittest.TestCase):
 
             def dig(self, pos, collect=True, *, stop_on=None):
                 self.uses -= 1
-                return super().dig(pos, collect=collect, stop_on=stop_on)
+                result = super().dig(pos, collect=collect, stop_on=stop_on)
+                if result["dug"] == "iron_ore" and not collect:
+                    self.items["raw_iron"] = self.items.get("raw_iron", 0) + 1
+                    result["gained"] = {"raw_iron": 1}
+                return result
 
         for spare in (True, False):
             with self.subTest(spare=spare):
@@ -118,6 +122,7 @@ class LongIronTripTests(unittest.TestCase):
                 if spare:
                     drive(flow, ex, max_steps=1000)
                     self.assertEqual(world.st['pos'][1], 16)
+                    self.assertEqual(state.count("raw_iron"), 1)
                 else:
                     with self.assertRaises(EnvBlocked):
                         drive(flow, ex, max_steps=1000)
@@ -321,3 +326,49 @@ class LongIronTripTests(unittest.TestCase):
         self.assertLess(start, cuts[4])
         self.assertEqual(state.count('iron_ingot'), 12)
         self.assertEqual(state.count('raw_iron'), 0)
+
+    def test_first_three_high_ore_are_loaded_before_finishing_the_vein(self):
+        for stair, existing_ingots in ((False, 0), (True, 2)):
+            with self.subTest(stair=stair, existing_ingots=existing_ingots):
+                x, y = (1, 108) if stair else (9, 109)
+                vein = {(x + dx, y, z) for dx in range(1, 5) for z in (1, 2, 3)}
+                cover = (1, 108, 0)
+                items = {'stone_pickaxe': 1, 'coal': 3, 'furnace': 1}
+                if existing_ingots:
+                    items['iron_ingot'] = existing_ingots
+                world = TripWorld(items=items, y=109, views=[view(), view(output=3), view(), view(output=9)],
+                                  exposed_after=dict.fromkeys(vein, cover) if stair else None)
+                furnace = (1, 108, -1) if stair else (-1, 109, 0)
+                if stair:
+                    # A one-step cut leads from the surface floor to a dry shelf.
+                    world.blocks = {(bx + 1, by - 1, bz): name for (bx, by, bz), name in world.blocks.items()}
+                    world.blocks.update(dict.fromkeys(((0, 108, 0), cover, (1, 109, 0), (1, 110, 0)), 'stone'))
+                else:
+                    world.blocks.update(dict.fromkeys(
+                        ((bx, 108, bz) for bx in range(7, 15) for bz in range(-2, 4)), 'stone',
+                    ))
+                world.blocks[furnace] = 'furnace'
+                world.blocks.update(dict.fromkeys(vein, 'iron_ore'))
+                ex, state = world.session()
+
+                drive(iron.SmeltIron(count=12), ex, state)
+
+                cuts = [i for i, (op, args) in enumerate(world.calls)
+                        if op == 'dig' and tuple(args['pos']) in vein]
+                loads = [(i, action['count']) for i, (op, args) in enumerate(world.calls)
+                         if op == 'window_act' for action in args['ops']
+                         if action['op'] == 'put' and action['to'] == 'input' and action['item'] == 'raw_iron']
+                self.assertEqual(len(cuts), 12)
+                self.assertEqual([count for _, count in loads], [3, 9])
+                first_load = loads[0][0]
+                self.assertLess(cuts[2], first_load)
+                self.assertLess(first_load, cuts[3])
+                if stair:
+                    opened = next(i for i, (op, args) in enumerate(world.calls)
+                                  if op == 'dig' and tuple(args['pos']) == cover)
+                    landed = next(i for i, (op, args) in enumerate(world.calls)
+                                  if op == 'move_to' and args['pos'] == [1.5, 108.0, 0.5])
+                    self.assertLess(opened, landed)
+                    self.assertLess(landed, cuts[0])
+                self.assertEqual(state.count('iron_ingot'), existing_ingots + 12)
+                self.assertEqual(state.count('raw_iron'), 0)

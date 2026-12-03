@@ -196,7 +196,8 @@ class IronProspectSurfaceRetryTests(unittest.TestCase):
             clock.return_value += 180.
             with self.assertRaises(EnvBlocked):
                 self.prospect(ex, state)
-            self.assertIn(((1.5, 101., 0.5), 1), world.move_requests)
+            self.assertEqual(world.move_requests, [((2.5, 100.0, 0.5), 0.4)])
+            self.assertEqual(memo_for(state).get_mine_shaft()["entry"], [0, 102, 0])
 
     def test_dry_shaft_exhausts_both_chunks_only_after_an_empty_iron_layer_branch(self):
         for start_y, length, expected in ((38, 12, set()), (32, 17, {(0, 0), (1, 0)})):

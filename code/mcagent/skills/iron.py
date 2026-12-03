@@ -132,6 +132,10 @@ PROSPECT_WIDE_STRIDE = 4
 SHALLOW_IRON_Y = 16
 _IRON_BRANCH_MAX_Y = SHALLOW_IRON_Y + 3
 MAX_PROSPECT_STEPS = 56
+_HIGH_SHAFT_Y = 72
+_IRON_BAND_TOP = SHALLOW_IRON_Y + 8
+_HIGH_ORE_RADIUS = 16
+_FIRST_PICK_INGOTS = 3
 LONG_TRIP_COUNT = 12
 FIRST_TRIP_BATCH = 4
 # Leave 140s of the goal budget for settling the furnace and retreating.
@@ -1232,11 +1236,37 @@ class _TripRetreat(EnvBlocked):
                          searched_volume="当前干燥矿道与已核验返路", wake_on="cooldown", retry_after_s=30.0)
 
 
-def _prospect_step_limit(start_y: int, long_trip: bool) -> int:
+def _prospect_step_limit(start_y: int, long_trip: bool, *, high_shaft: bool) -> int:
+    if high_shaft:
+        # Landings can include backtracking or a small stance adjustment.
+        return max(MAX_PROSPECT_STEPS, start_y - SHALLOW_IRON_Y + 8)
     if long_trip:
         return min(112, max(MAX_PROSPECT_STEPS, start_y - SHALLOW_IRON_Y + 8))
     depth = start_y - SHALLOW_IRON_Y
     return min(MAX_PROSPECT_STEPS, max(PROSPECT_STEPS, depth + 4 if depth > 0 else depth))
+
+
+def _near_high_shaft(state: State, shaft: dict | None, cur: Cell) -> bool:
+    if (shaft is None or shaft["entry"][1] < _HIGH_SHAFT_Y
+            or not SHALLOW_IRON_Y <= shaft["lowest_y"] < shaft["entry"][1]):
+        return False
+    return (math.dist(cur, shaft["entry"]) <= 64 or math.dist(cur, shaft["lowest_pos"]) <= 8
+            or (shaft["lowest_y"] <= cur[1] <= shaft["entry"][1]
+                and cur in shaft_waypoints(state, shaft, target_y=shaft["lowest_y"])))
+
+
+def _high_iron_context(state: State, cur: Cell) -> bool:
+    dim = state.world_scope()[0]
+    return dim == "overworld" and (cur[1] >= _HIGH_SHAFT_Y or _near_high_shaft(
+        state, memo_for(state).get_mine_shaft(dimension=dim), cur,
+    ))
+
+
+def _first_high_pick_batch(state: State, high_shaft: bool) -> int:
+    if (high_shaft and state.count("iron_ingot") < _FIRST_PICK_INGOTS
+            and best_pickaxe(state) in ("stone_pickaxe", "copper_pickaxe")):
+        return _FIRST_PICK_INGOTS
+    return 0
 
 
 @register
@@ -1455,6 +1485,7 @@ class SmeltIron(Skill):
         self._trip_walked: set[Cell] = set()
         self._trip_exit_y = _reference_surface_y(state, self._trip_scope[0])
         self._trip_origin = block_cell(st["pos"])
+        self._trip_high_shaft = _high_iron_context(state, self._trip_origin)
         self._trip_underground = is_underground_in_mine(ex, state)
         self._anchor_trip(ex, state, self._trip_origin)
 
@@ -1589,15 +1620,28 @@ class SmeltIron(Skill):
         return (self._trip_smelted + state.count("raw_iron") + 9 * state.count("raw_iron_block")
                 + (self._trip_lease.count if self._trip_lease else 0))
 
+    def _trip_batch_threshold(self, state):
+        return _first_high_pick_batch(state, self._trip_high_shaft) or FIRST_TRIP_BATCH
+
     def _trip_sweep(self, ex, state, excluded, *, max_mine, iron_only=False, blocks=None):
-        origin, keep_open = block_cell(state.pos), self._trip_protected()
+        origin = block_cell(state.pos)
+        threshold = self._trip_batch_threshold(state)
+        high_scan = self._trip_high_shaft and iron_only and blocks is None
+        if high_scan:
+            candidates = self._ore_candidates(
+                ex, state, excluded=_OreExclusions(points=set(excluded)), near_shallow=True, status=state.st,
+            )
+            blocks = _observed_ore_rows(ex, candidates)
+            if not blocks:
+                return 0
+        keep_open = self._trip_protected()
         retreat = None
         raw_before = state.count("raw_iron")
         reserve = self._trip_reserve(state)
 
         def new_batch():
             # Short-step sweeps must retrace before installing a worksite.
-            return self._trip_lease is None and raw_before < FIRST_TRIP_BATCH <= state.count("raw_iron")
+            return self._trip_lease is None and raw_before < threshold <= state.count("raw_iron")
 
         def guard(cell):
             nonlocal retreat
@@ -1610,6 +1654,8 @@ class SmeltIron(Skill):
             except _TripRetreat as err:
                 retreat = err
                 return False  # Return from temporary ore stances before handling the stop.
+            if high_scan and eye_to_block_dist(origin, cell) > PROSPECT_RADIUS:
+                card_hit("C-345", "长趟采铁走到干燥浅壁露铁的采掘站位")
             return True
 
         def after_mine():
@@ -1623,6 +1669,7 @@ class SmeltIron(Skill):
             ex, state, blocks=blocks, allow_scan=blocks is None, scan_radius=8, max_mine=max_mine,
             excluded=excluded | keep_open, eligible_ores=eligible, allow_step=True,
             excluded_bonus_ores=COPPER_ORE_FAMILY,
+            step_radius=_HIGH_ORE_RADIUS if high_scan else 6.0,
             before_dig=guard, after_mine=after_mine,
         )
         if retreat is not None:
@@ -1842,13 +1889,16 @@ class SmeltIron(Skill):
         if state.count("raw_iron_block"):
             yield from self._unpack_raw_iron_blocks(ex, state)
         raw = state.count("raw_iron")
-        if raw >= FIRST_TRIP_BATCH:
+        threshold = self._trip_batch_threshold(state)
+        if raw >= threshold:
             count = min(raw, self.args["count"] - self._trip_smelted)
             key = (block_cell(st["pos"]), count, tuple(state.count(n) for n, _ in _fuels_for(state)))
             if count > 0 and key != self._trip_batch_attempt:
                 self._trip_batch_attempt = key
                 yield from self._trip_first_fuel(ex, state, excluded)
-                yield from self.start_smelt_lease(ex, state, count=count)
+                started = yield from self.start_smelt_lease(ex, state, count=count)
+                if started and raw < FIRST_TRIP_BATCH:
+                    card_hit("C-345", "长趟采铁已提前投炉首批铁镐用铁")
 
     def _finish_trip_smelting(self, ex, state, excluded, *, retreat):
         if self._trip_lease is not None:
@@ -1882,10 +1932,13 @@ class SmeltIron(Skill):
                 return
             if (yield from self._trip_sweep(ex, state, excluded.points, max_mine=12, iron_only=True)):
                 continue
+            before_prospect = self._trip_total(state)
             candidates = yield from self._prospect(ex, state, excluded, in_reach_only=True, checked_wide_shallow=True)
             if self._trip_total(state) >= self.args["count"]:
                 return
             if not candidates:
+                if self._trip_high_shaft and self._trip_total(state) > before_prospect:
+                    continue  # Sweep the rest of the exposed vein before another cut.
                 raise _TripRetreat("探矿无下一块可采铁，先结清熔炉")
             rows = _observed_ore_rows(ex, candidates)
             if not (yield from self._trip_sweep(ex, state, excluded.points, max_mine=12, iron_only=True, blocks=rows)):
@@ -2227,8 +2280,11 @@ class SmeltIron(Skill):
         in_reach_only: bool = False,
         max_dy: Optional[float] = None,
         status: dict | None = None,
+        near_shallow: bool = False,
     ) -> list[list[int]]:
-        if radius is None:
+        if near_shallow:
+            radius, max_dy = _HIGH_ORE_RADIUS, 4.0
+        elif radius is None:
             radius = math.ceil(API_DIG_EYE_REACH) if in_reach_only else RADIUS
         limit = 16 if in_reach_only else 64
         found = ex.client.find_blocks(types=list(IRON_ORES), radius=radius, limit=limit)
@@ -2262,6 +2318,8 @@ class SmeltIron(Skill):
             nonlocal nearby_shaft, shaft_entries
             dy = abs(pos[1] - cur[1])
             if dy > _UNDERGROUND_ORE_DY or (max_dy is not None and dy > max_dy):
+                return False
+            if near_shallow and math.dist(cur, block_center(pos)) > _HIGH_ORE_RADIUS:
                 return False
             if tuple(pos) in excluded.points or under_feet(cur, pos):
                 return False
@@ -2312,7 +2370,7 @@ class SmeltIron(Skill):
                 state,
                 ("iron_ore",),
                 dimension=dim,
-                max_dist=float(radius if radius <= 8 else max(radius, 48)),
+                max_dist=float(radius if near_shallow or radius <= 8 else max(radius, 48)),
                 excluded=excluded.points,
                 origin=stance,
             )
@@ -2354,11 +2412,12 @@ class SmeltIron(Skill):
         in_reach_only: bool, checked_wide_shallow: bool = False,
     ) -> Iterator[dict]:
         # API §3.3 只返回暴露矿，不能据空扫描断言环境无矿。
-        if not in_reach_only:
+        high_shaft = _high_iron_context(state, block_cell(state.pos))
+        if not high_shaft and not in_reach_only:
             candidates = self._ore_candidates(ex, state, radius=64, excluded=excluded)
             if candidates:
                 return candidates
-        elif not checked_wide_shallow:
+        elif not high_shaft and not checked_wide_shallow:
             shallow_wide = self._ore_candidates(ex, state, radius=64, excluded=excluded, max_dy=12.0)
             if shallow_wide:
                 return shallow_wide
@@ -2384,22 +2443,61 @@ class SmeltIron(Skill):
         trail_scope = state.world_scope()
         dim = trail_scope[0]
         flooded_chunks = _flooded_chunks_for(ex.client, dim)
+        exhausted_shafts = _exhausted_shafts_for(ex.client, dim)
+        excluded_starts = _shallow_starts_for(ex.client, dim)
+        memo = memo_for(state)
+        existing_shaft = None if new_shaft else memo.get_mine_shaft(dimension=dim)
+
+        def is_excluded_shallow_shaft(shaft: dict | None) -> bool:
+            if shaft is None:
+                return False
+            x, y, z = shaft["entry"]
+            return (x, z) in excluded_starts and y - shaft["lowest_y"] < 6
+
+        prospect_epoch = ex._preempt_epoch
+        cur = block_cell(st0.get("pos") or state.pos)
+        primary_route = None
+        if (dim == "overworld" and _near_high_shaft(state, existing_shaft, cur)
+                and not is_excluded_shallow_shaft(existing_shaft)):
+            entry, bottom = block_cell(existing_shaft["entry"]), block_cell(existing_shaft["lowest_pos"])
+            if all((x // 16, z // 16) not in flooded_chunks and (x // 16, z // 16) not in exhausted_shafts
+                   for x, _, z in (entry, bottom)):
+                primary_route = (entry, bottom)
         anchored_lease = long_trip and self._trip_lease is not None
-        resumed = None if new_shaft or anchored_lease else (yield from resume_iron_mine_trail(
-            ex, state, st0, excluded=excluded.points - excluded.walk_failed, flooded_chunks=flooded_chunks,
-        ))
+        if primary_route is not None and anchored_lease and cur != primary_route[1]:
+            raise _TripRetreat("先结清当前熔炉，再沿原井续挖")
+        restock = not long_trip and state.count("stone_pickaxe") == 1 and best_pickaxe(state) == "stone_pickaxe"
+        restock_at_entry = restock and primary_route is not None and cur != primary_route[1]
+        if restock_at_entry:
+            yield from try_craft_spare_stone_pick(ex, state, surface_spare=True)
+            st0 = state.refresh_status(ex.client, max_age_s=0)
+            _check_ore_context(ex, state, prospect_epoch, trail_scope)
+        resumed = None
+        if not new_shaft and (not anchored_lease or primary_route is not None):
+            resumed = yield from resume_iron_mine_trail(
+                ex, state, st0, excluded=excluded.points - excluded.walk_failed, flooded_chunks=flooded_chunks,
+                shaft=primary_route,
+            )
+        if primary_route is not None and resumed is None:
+            raise EnvBlocked(
+                "未确认干燥原井路径，保留高海拔矿井，不在井口重开",
+                missing_predicate="reachable_iron_route",
+                searched_volume=f"当前位置 {cur} 至原井底 {primary_route[1]}",
+                wake_on="cell_or_inventory_changed",
+            )
         if resumed is not None:
             st0 = resumed.status
             resume_target, resume_route = resumed.target, resumed.route
-            card_hit("C-319", "已沿旧干井抵达末端，从原矿道接续探铁")
+            if primary_route is None:
+                card_hit("C-319", "已沿旧干井抵达末端，从原矿道接续探铁")
+            elif cur != primary_route[1]:
+                _IRON_EARLY_STALLS.pop(state, None)
         else:
             resume_target, resume_route = None, ()
         cur0 = st0.get("pos") or state.pos
         start = block_cell(cur0)
         start_y = start[1]
         start_chunk = (start[0] // 16, start[2] // 16)
-        exhausted_shafts = _exhausted_shafts_for(ex.client, dim)
-        excluded_starts = _shallow_starts_for(ex.client, dim)
 
         def _check_blocked_chunk(chunk: tuple[int, int]) -> None:
             if chunk in flooded_chunks:
@@ -2419,17 +2517,8 @@ class SmeltIron(Skill):
 
         if resume_target is None:
             _check_blocked_chunk(start_chunk)
-        if not long_trip and state.count("stone_pickaxe") == 1 and best_pickaxe(state) == "stone_pickaxe":
+        if restock and not restock_at_entry:
             yield from try_craft_spare_stone_pick(ex, state, surface_spare=True)
-
-        memo = memo_for(state)
-        existing_shaft = None if new_shaft else memo.get_mine_shaft(dimension=dim)
-
-        def is_excluded_shallow_shaft(shaft: dict | None) -> bool:
-            if shaft is None:
-                return False
-            x, y, z = shaft["entry"]
-            return (x, z) in excluded_starts and y - shaft["lowest_y"] < 6
 
         camp = memo.get_camp(dimension=dim) if existing_shaft is None and not new_shaft else None
         if is_excluded_shallow_shaft(existing_shaft):
@@ -2512,7 +2601,10 @@ class SmeltIron(Skill):
                 return True
             return False
 
-        max_steps = _prospect_step_limit(start_y, long_trip)
+        high_shaft = dim == "overworld" and (start_y >= _HIGH_SHAFT_Y or primary_route is not None)
+        if long_trip:
+            self._trip_high_shaft = high_shaft
+        max_steps = _prospect_step_limit(start_y, long_trip, high_shaft=high_shaft)
         visited = {(x, z) for x, _, z in resume_route}
         completed_steps = 0
         shaft_start_step = 0
@@ -2526,19 +2618,31 @@ class SmeltIron(Skill):
         else:
             heading = self._initial_heading(start, excluded.points)
         waypoints: list[list[float]] = [[start[0] + 0.5, float(start_y), start[2] + 0.5]]
-        surface_entry = not resume_route and _batch_footing(st0) and has_open_mine_ceiling(ex, cur0)
+        surface_entry = not resume_route and _batch_footing(st0) and (
+            has_open_mine_ceiling(ex, cur0) or (high_shaft and not is_underground_in_mine(ex, state))
+        )
+        lowest_y = start_y
+        deepest_trail = None
+
+        def preserve_bottom() -> None:
+            nonlocal deepest_trail
+            if high_shaft and deepest_trail is None and waypoints[-1][1] == lowest_y:
+                deepest_trail = waypoints.copy()
 
         def remember_trail(*, dry: bool = True) -> None:
-            record_mine_trail(state, waypoints, scope=trail_scope, dry_descent=dry, surface_entry=surface_entry)
+            record_mine_trail(
+                state, deepest_trail if deepest_trail is not None else waypoints,
+                scope=trail_scope, extend=high_shaft, dry_descent=dry, surface_entry=surface_entry,
+            )
 
         cave_edges = _cave_edges_for(state, trail_scope)
         pickup_attempted = False
-        prospect_epoch = ex._preempt_epoch
 
         def observe_step(status: dict) -> list | None:
             candidates = self._ore_candidates(
                 ex, state, radius=PROSPECT_RADIUS, excluded=excluded,
                 in_reach_only=in_reach_only, status=status,
+                near_shallow=high_shaft,
             )
             if (resume_target is not None and resume_target in excluded.walk_failed
                     and iron_reentry_stance_safe(status) and not under_feet(status["pos"], resume_target)
@@ -2549,13 +2653,17 @@ class SmeltIron(Skill):
             if candidates or (not long_trip and self.has_iron_input(state)):
                 return candidates
             # Count landings, not cuts or retries; entering the iron band never adds an extra scan.
-            if not in_reach_only and completed_steps % PROSPECT_WIDE_STRIDE == 0:
+            if not high_shaft and not in_reach_only and completed_steps % PROSPECT_WIDE_STRIDE == 0:
                 return self._ore_candidates(ex, state, excluded=excluded, status=status) or None
             return None
 
         reach_mod = _reach_mod()
-        if resume_route and (observed := observe_step(st0)) is not None:
-            return observed
+        if long_trip and high_shaft and resume_route:
+            if (yield from self._trip_sweep(ex, state, excluded.points, max_mine=6, iron_only=True)):
+                return []
+        elif resume_route or (high_shaft and not long_trip):
+            if (observed := observe_step(st0)) is not None:
+                return observed
         stance_retries = 0
         try:
             while completed_steps < max_steps:
@@ -2584,6 +2692,11 @@ class SmeltIron(Skill):
                         remember_trail()
                     start, start_y, start_chunk = (x, y, z), y, next_chunk
                     waypoints = [[x + 0.5, float(y), z + 0.5]]
+                    lowest_y, deepest_trail = y, None
+                    primary_route = None
+                    high_shaft = dim == "overworld" and y >= _HIGH_SHAFT_Y
+                    if high_shaft:
+                        max_steps = completed_steps + _prospect_step_limit(y, long_trip, high_shaft=True)
                     surface_entry = _batch_footing(status) and has_open_mine_ceiling(ex, status["pos"])
                     resume_target = None
                     visited.clear()
@@ -2595,8 +2708,8 @@ class SmeltIron(Skill):
                     yield from self._trip_checkpoint(ex, state, excluded.points)
                     if self._trip_total(state) >= self.args["count"]:
                         return []
-                    if y <= SHALLOW_IRON_Y:
-                        break
+                if (long_trip or high_shaft) and y <= SHALLOW_IRON_Y:
+                    break
                 visited.add((x, z))
                 preferred = heading
                 if (resume_target is not None and resume_target[1] < y
@@ -2661,6 +2774,7 @@ class SmeltIron(Skill):
                                 cur_rec = st_rec.get("pos") or state.pos
                                 nx, ny, nz = map(math.floor, cur_rec)
                                 if (nx, ny, nz) != (x, y, z):
+                                    preserve_bottom()
                                     waypoints.append([nx + 0.5, float(ny), nz + 0.5])
                                     visited.add((nx, nz))
                                 continue
@@ -2670,7 +2784,7 @@ class SmeltIron(Skill):
                             flooded_chunks.add((x // 16, z // 16))
                             flooded_chunks.add(start_chunk)
                             break
-                    elif not sealed and y >= SURFACE_RETRY_Y and shaft_steps < 4 and (
+                    elif primary_route is None and not sealed and y >= SURFACE_RETRY_Y and shaft_steps < 4 and (
                         start_excluded or cooled_cuts or _has_surface_obstacle(ex, available)
                     ):
                         if long_trip and self._trip_lease is not None:
@@ -2688,9 +2802,12 @@ class SmeltIron(Skill):
                         start = new_start
                         start_y = start[1]
                         start_chunk = (start[0] // 16, start[2] // 16)
-                        max_steps = _prospect_step_limit(start_y, long_trip)
+                        high_shaft = dim == "overworld" and start_y >= _HIGH_SHAFT_Y
+                        lowest_y, deepest_trail = start_y, None
+                        max_steps = _prospect_step_limit(start_y, long_trip, high_shaft=high_shaft)
                         if long_trip:
                             self._anchor_trip(ex, state, start)
+                            self._trip_high_shaft = high_shaft
                         waypoints = [[start[0] + 0.5, float(start_y), start[2] + 0.5]]
                         surface_entry = has_open_mine_ceiling(ex, waypoints[0])
                         resume_target = None
@@ -2708,6 +2825,8 @@ class SmeltIron(Skill):
                     elif start_excluded:
                         local_blocked = True
                         break
+                    if high_shaft and y <= _IRON_BAND_TOP and not (has_water or cave_limited):
+                        break  # Search this dry level before backing out of the iron band.
                     # 沿已验证的阶梯后退一级尝试侧向分支。
                     if len(waypoints) >= 2 and backtracks < 2:
                         if sealed and origin != block_cell(waypoints[-1]):
@@ -2717,6 +2836,7 @@ class SmeltIron(Skill):
                         if tuple(map(math.floor, status.get("pos") or state.pos)) != tuple(map(math.floor, prev)):
                             raise Replan("未确认退到上一阶，保留原阶梯轨迹供退出")
                         backtracks += 1
+                        preserve_bottom()
                         waypoints.pop()
                         continue
                     break
@@ -2762,7 +2882,8 @@ class SmeltIron(Skill):
                     if err.stage == "stance" and stance_retries < 4:
                         if err.raised_stance is not None and block_cell(waypoints[-1]) == (x, y, z):
                             _, raised_y, _ = err.raised_stance
-                            waypoints[-1][1] = float(raised_y)
+                            preserve_bottom()
+                            waypoints[-1] = [x + 0.5, float(raised_y), z + 0.5]
                             if start == (x, y, z):
                                 start, start_y = err.raised_stance, raised_y
                             yield rec("stair_reanchor", pos=err.raised_stance, reason=str(err))
@@ -2794,6 +2915,10 @@ class SmeltIron(Skill):
                 heading = (pos[0] - x, pos[2] - z)
                 waypoints.append(dest)
                 completed_steps += 1
+                if high_shaft:
+                    old_limit = _prospect_step_limit(start_y, long_trip, high_shaft=False)
+                    if completed_steps - shaft_start_step == old_limit + 1:
+                        card_hit("C-345", "高海拔铁井实际越过旧探矿级数上限")
                 if long_trip:
                     self._trip_landing(origin, block_cell(dest))
                     if completed_steps == MAX_PROSPECT_STEPS + 1:
@@ -2809,10 +2934,12 @@ class SmeltIron(Skill):
                             start, dimension=dim, lowest_y=int(pos[1]), lowest_pos=pos, heading=heading,
                         )
                         new_shaft = False
-                    else:
+                    elif not high_shaft or pos[1] < lowest_y:
                         memo.update_mine_shaft(
                             dimension=dim, lowest_y=int(pos[1]), lowest_pos=pos, heading=heading,
                         )
+                if pos[1] < lowest_y:
+                    lowest_y, deepest_trail = pos[1], None
                 if coal_cut and not pickup_attempted:
                     landing = block_cell(dest)
                     pickup_cell = yield from _pickup_stair_drop(
@@ -2821,6 +2948,7 @@ class SmeltIron(Skill):
                     if pickup_cell is not None:
                         pickup_attempted = True
                         if pickup_cell != landing:
+                            preserve_bottom()
                             px, py, pz = pickup_cell
                             waypoints.append([px + 0.5, float(py), pz + 0.5])
                             visited.add((px, pz))
@@ -2832,15 +2960,18 @@ class SmeltIron(Skill):
                         ex, state, landing, epoch=prospect_epoch, scope=trail_scope, item="raw_iron",
                     )
                     if pickup_cell is not None and pickup_cell != landing:
+                        preserve_bottom()
                         px, py, pz = pickup_cell
                         waypoints.append([px + 0.5, float(py), pz + 0.5])
                         visited.add((px, pz))
                         self._trip_landing(landing, pickup_cell)
-                if long_trip and completed_steps % 2 == 0:
-                    yield from self._trip_sweep(ex, state, excluded.points, max_mine=6)
-                    if self._trip_total(state) >= self.args["count"]:
+                if long_trip and (high_shaft or completed_steps % 2 == 0):
+                    if high_shaft and iron_cut:
+                        yield from self._trip_checkpoint(ex, state, excluded.points)
+                    mined = yield from self._trip_sweep(ex, state, excluded.points, max_mine=6, iron_only=high_shaft)
+                    if (high_shaft and mined) or self._trip_total(state) >= self.args["count"]:
                         return []
-                observation = observe_step(state.st)
+                observation = None if long_trip and high_shaft else observe_step(state.st)
                 if observation is not None:
                     if state.count("raw_iron_block"):
                         yield from self._unpack_raw_iron_blocks(ex, state)
@@ -2865,7 +2996,9 @@ class SmeltIron(Skill):
 
         cur_end = tuple(map(math.floor, (state.refresh_status(ex.client, max_age_s=0).get("pos") or state.pos)))
         branch_empty = False
-        if not water_blocked and not local_blocked and not cave_limited and cur_end[1] <= _IRON_BRANCH_MAX_Y:
+        branch_top = _IRON_BAND_TOP if high_shaft else _IRON_BRANCH_MAX_Y
+        searched_layer = not (water_blocked or local_blocked or cave_limited) and cur_end[1] <= branch_top
+        if searched_layer:
             def skip_target(cell) -> bool:
                 stance = state.st if state.st.get("pos") is not None else state.pos
                 return excluded.blocks_walk(ex, stance, cell)
@@ -2889,7 +3022,9 @@ class SmeltIron(Skill):
                 yield from self._trip_guard(ex, state, cuts=2, protected=self._trip_protected())
                 options = dict(before_dig=guard_branch, on_landing=self._trip_landing,
                                collect_bonus=self._trip_first_ingot)
-            if cur_end[1] > SHALLOW_IRON_Y:
+            if high_shaft and cur_end[1] > _IRON_BRANCH_MAX_Y:
+                card_hit("C-345", "在主产带内以实际井底高度展开平推")
+            elif cur_end[1] > SHALLOW_IRON_Y:
                 card_hit("C-459", "在 Y=17–19 的实际落点尝试支矿")
             try:
                 branch_ores = yield from branch_mine_level(
@@ -2932,9 +3067,21 @@ class SmeltIron(Skill):
                 wake_on="chunk_moved",
             )
         shaft_steps = completed_steps - shaft_start_step
-        if ((shaft_steps >= 8 or (shaft_steps >= max_steps and end[1] <= SHALLOW_IRON_Y))
-                and (start_y - end[1] >= 6 or end[1] <= SHALLOW_IRON_Y + 16)):
-            if branch_empty and end[1] <= _IRON_BRANCH_MAX_Y:
+        incomplete_high = high_shaft and not searched_layer and (shaft_steps > 0 or primary_route is not None)
+        if incomplete_high:
+            local_blocked = True
+            if primary_route is None:
+                remember_shallow_start(end[1])
+            if lowest_y > _IRON_BAND_TOP and shaft_steps >= 8:
+                card_hit("C-345", "未抵主产带，保留半截铁井而不标耗尽")
+        elif (high_shaft and searched_layer) or (
+            (shaft_steps >= 8 or (shaft_steps >= max_steps and end[1] <= SHALLOW_IRON_Y))
+            and (start_y - end[1] >= 6 or end[1] <= SHALLOW_IRON_Y + 16)
+        ):
+            if branch_empty and ((high_shaft and searched_layer) or end[1] <= _IRON_BRANCH_MAX_Y):
+                if primary_route is not None:
+                    x, _, z = primary_route[0]
+                    exhausted_shafts.add((x // 16, z // 16))
                 exhausted_shafts.add(start_chunk)
                 exhausted_shafts.add((end[0] // 16, end[2] // 16))
             else:
@@ -2943,12 +3090,14 @@ class SmeltIron(Skill):
             local_blocked = remember_shallow_start(end[1])
             if not local_blocked and shaft_steps:
                 card_hit("C-113", "未达有效下探门槛，不标记区块耗尽")
-        scan_scope = f"仅查近场 {MINING_REACH} 格" if in_reach_only else "半径 32/64"
+        scan_scope = (f"浅壁半径 {_HIGH_ORE_RADIUS}" if high_shaft else
+                      f"仅查近场 {MINING_REACH} 格" if in_reach_only else "半径 32/64")
         raise EnvBlocked(
             f"{scan_scope} 内未找到可采的暴露铁矿，"
             f"安全阶梯探矿仍未发现（Y={start_y} 到 {end[1]}，走完 {completed_steps}/{max_steps} 级，"
             f"浅矿目标 Y≈{SHALLOW_IRON_Y}）；"
-            + ("可换附近起挖柱位" if local_blocked else "需换区域探索"),
+            + ("保留原井，等待续挖" if incomplete_high else
+               "可换附近起挖柱位" if local_blocked else "需换区域探索"),
             missing_predicate="exposed_iron",
             searched_volume=(f"起点 {start} 暴露矿扫描{scan_scope}；"
                              f"跳过 {len(excluded.points)} 个已试矿点与 {len(excluded.caves)} 个洞簇；"
@@ -3031,6 +3180,9 @@ class SmeltIron(Skill):
         if reason := _iron_work_block(state, status):
             raise Replan(reason)
         cur_col = (status.get("pos") or state.pos) if isinstance(status, dict) else state.pos
+        high_shaft = _high_iron_context(state, block_cell(cur_col))
+        first_batch = _first_high_pick_batch(state, high_shaft)
+        target = min(self.args["count"], first_batch) if first_batch else self.args["count"]
         route_failures = (
             sum(1 for p in excluded.points if math.hypot(p[0] - cur_col[0], p[2] - cur_col[2]) <= 32.0)
             if isinstance(cur_col, (list, tuple)) and len(cur_col) >= 3
@@ -3041,7 +3193,9 @@ class SmeltIron(Skill):
         for _ in range(self.args["count"] + MAX_ORE_ROUTE_FAILURES + 4):
             # 同一深洞常返回多块矿。直达预算用完后，只试一次 64 格浅表露矿便切入近场阶梯探矿。
             in_reach_only = route_failures >= MAX_ORE_ROUTE_FAILURES
-            candidates = self._ore_candidates(ex, state, excluded=excluded, in_reach_only=in_reach_only)
+            candidates = self._ore_candidates(
+                ex, state, excluded=excluded, in_reach_only=in_reach_only, near_shallow=high_shaft,
+            )
             if not candidates:
                 if state.count("raw_iron"):
                     return
@@ -3055,17 +3209,18 @@ class SmeltIron(Skill):
                     previous_loss = None
                 if in_reach_only:
                     checked_wide_shallow = True
-                if state.count("raw_iron") >= self.args["count"]:
-                    yield from self._sweep_adjacent_vein(ex, state, excluded)
-                    return
+                if state.count("raw_iron") >= target:
+                    break
                 if state.count("raw_iron") and not candidates:
                     return
             pos = candidates[0]
+            if high_shaft and eye_to_block_dist(state.st, pos) > PROSPECT_RADIUS:
+                card_hit("C-345", "探铁优先尝试 16 格内浅壁露铁")
             origin, epoch, scope = block_cell(state.pos), ex._preempt_epoch, state.world_scope()
             try:
                 yield from self._mine(
                     ex, state, pos, IRON_ORES, "raw_iron", candidates=candidates, excluded=excluded,
-                    max_blocks=self.args["count"] - state.count("raw_iron"),
+                    max_blocks=target - state.count("raw_iron"),
                 )
             except _OreDropUncollected as err:
                 same_vein, has_more = yield from self._skip_uncollected_ore(
@@ -3158,9 +3313,13 @@ class SmeltIron(Skill):
                 continue
             _IRON_EARLY_STALLS.pop(state, None)
             previous_loss = None
-            if state.count("raw_iron") >= self.args["count"]:
+            if state.count("raw_iron") >= target:
+                break
+        if state.count("raw_iron") >= target:
+            if first_batch:
+                card_hit("C-345", "首批铁镐用铁已齐，不扫余矿，立即转入熔炼")
+            else:
                 yield from self._sweep_adjacent_vein(ex, state, excluded)
-                return
 
     def _prepare_fuel(self, ex: "Executor", state: "State", count: int) -> Iterator[dict]:
         fuels = _fuels_for(state)

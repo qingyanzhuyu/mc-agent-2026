@@ -972,7 +972,7 @@ def mine_reachable_ores_and_record(
 
         # §4.2: stay comfortably inside the API's auto-approach threshold.
         reach = FAST_DIG_REACH
-    radius = max(0.0, min(step_radius, 6.0)) if allow_step else reach
+    radius = max(0.0, min(step_radius, 16.0)) if allow_step else reach
     remaining = int(radius) if allow_step else 0
     skip = {bare(n).strip().lower() for n in target_ores} if skip_target_ores else set()
     skip.update(bare(name).strip().lower() for name in excluded_bonus_ores)
