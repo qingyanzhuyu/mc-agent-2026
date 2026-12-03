@@ -357,6 +357,58 @@ class NightShelterSkillTests(unittest.TestCase):
         self.assertEqual(REGISTRY["night_shelter"].verified, "live")
         self.assertEqual(contract_errors(NightShelter), [])
 
+    def _mine_refuge_world(self, *, spider_y=63, cap="cobblestone"):
+        world = _ShelterGridWorld(
+            blocks={(0, 58, 0): "stone", (0, 61, 0): cap},
+            pos=(0.5, 59.0, 0.5), tod_seq=[18000, 18000, 23600],
+        )
+        dx = math.sqrt(7.0 ** 2 - (spider_y - 59) ** 2)
+        world.st["nearest_hostile"] = {"id": 1, "name": "spider", "dist": 7.0}
+        world.hostiles = [{**world.st["nearest_hostile"], "pos": [0.5 + dx, spider_y, 0.5]}]
+        return world
+
+    def test_mine_refuge_waits_for_dawn_under_spider_even_at_low_health(self):
+        world = self._mine_refuge_world()
+        world.st["health"] = 12
+        ex, state = world.session()
+        skill = NightShelter(poll_interval_s=1)
+
+        with patch("mcagent.skills.night_shelter.time.sleep"):
+            steps = drive(skill._finish_mine_refuge(ex, state), ex, state)
+
+        self.assertEqual([(step["op"], step["result"]["mode"]) for step in steps],
+                         [("shelter_wait", "mine_refuge")])
+        self.assertEqual(state.st["time_of_day"], 23600)
+        self.assertEqual(state.pos, [0.5, 59.0, 0.5])
+        self.assertEqual(ex.acts, [])
+        self.assertFalse(state.safety_intent)
+        self.assertEqual(skill.verify_done(state), "")
+
+    def test_mine_refuge_replans_when_hostiles_are_not_proven_isolated(self):
+        for threat in ("same_level", "recent_hurt", "open_roof", "missing_spider", "second_hostile", "flooded"):
+            with self.subTest(threat=threat):
+                world = self._mine_refuge_world(
+                    spider_y=59 if threat == "same_level" else 63,
+                    cap="air" if threat == "open_roof" else "cobblestone",
+                )
+                if threat in ("missing_spider", "second_hostile"):
+                    other_y = 63 if threat == "missing_spider" else 59
+                    dx = math.sqrt(7.5 ** 2 - (other_y - 59) ** 2)
+                    other = {"id": 2, "name": "zombie", "pos": [0.5 + dx, other_y, 0.5], "dist": 7.5}
+                    world.hostiles = [other] if threat == "missing_spider" else [*world.hostiles, other]
+                if threat == "flooded":
+                    world.st["in_water"] = True
+                ex, state = world.session()
+                if threat == "recent_hurt":
+                    state.last_hurt_at = time.monotonic()
+                    state.last_hurt_info = {"source": "mob_attack"}
+
+                with patch("mcagent.skills.night_shelter.time.sleep") as sleep, self.assertRaises(Replan):
+                    drive(NightShelter()._finish_mine_refuge(ex, state), ex, state)
+
+                sleep.assert_not_called()
+                self.assertEqual(ex.acts, [])
+
     def test_settle_entry_accepts_grounded_sand_and_gravel(self) -> None:
         for floor in ("sand", "red_sand", "gravel"):
             with self.subTest(floor=floor):

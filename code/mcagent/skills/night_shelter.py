@@ -34,7 +34,7 @@ from ..runtime import EnvBlocked, Replan
 from . import nav_control
 from .base import Param, Skill, failure, rec
 from .camp_plan import COOKED_FOOD_ORDER, EDIBLE_FOODS, is_protected_cell, record_protected_cell, state_dim, state_snap
-from .combat_eval import evaluate_combat_power
+from .combat_eval import _RELOG_THROUGH_COVER_MOBS, evaluate_combat_power
 from .escape import _RANGED_HOSTILES
 from .encounter import pillar_up
 from .field import _drop_name, collect_drops
@@ -47,7 +47,7 @@ from .pick_budget import iron_pick_status
 from .recipes import RECIPES, _ingredient_items, craft_recipe
 from .registry import register
 from .shelter_terrain import needs_dry_state, point_block, point_blocks, section_blocks, shelter_block, shelter_blocks
-from .sightline import Cell, Point3, block_cell, can_reach_block, feet_pos
+from .sightline import Cell, Point3, block_cell, can_reach_block, feet_pos, point3
 from .voxel_cache import voxel_cache_for
 from .world_memo import memo_for
 
@@ -64,6 +64,8 @@ _SPAWN_PIT_RADIUS = 2
 _LANDING_RADIUS = 6
 _ROCK_SOFT_RADIUS = 16
 _ROCK_HOSTILE_CLEARANCE = 8
+_MINE_REFUGE_HOSTILE_RADIUS = 8
+_MINE_REFUGE_HOSTILE_Y_GAP = 4.0
 _COASTAL_RADIUS = 16
 _SPAWN_SURFACE_RADIUS = 12
 _ROCK_SITE_RADIUS = 4
@@ -429,6 +431,53 @@ def hostile_clear(st: Mapping[str, Any], distance: float) -> bool:
         return True
     dist = _hostile_dist(hostile, st.get("pos")) if isinstance(hostile, Mapping) else None
     return dist is not None and dist >= distance
+
+
+def _mine_refuge_hostiles_isolated(ex: "Executor", state: "State", st: dict, landing: Cell) -> bool:
+    hostile = st.get("nearest_hostile")
+    if (state.get_recent_hurt(max_age_s=4.0) or not isinstance(hostile, Mapping)
+            or type(hostile.get("id")) is not int):
+        return False
+    dist = _hostile_dist(hostile, st.get("pos"))
+    if dist is None or dist < _MINE_REFUGE_HOSTILE_Y_GAP:
+        return False
+    scope = state.world_scope()
+    try:
+        # §3.1 may omit coordinates and only shows the closest mob; another mob can be on our level.
+        response = ex.client.get_entities(radius=_MINE_REFUGE_HOSTILE_RADIUS, types=["hostile"])
+        mobs = response.get("entities")
+        if response.get("ready") is False or not isinstance(mobs, list):
+            return False
+        matched = below = False
+        player_y = feet_pos(st)[1]
+        for mob in mobs:
+            if not isinstance(mob, Mapping) or bare(mob.get("name")) in _RELOG_THROUGH_COVER_MOBS:
+                return False
+            dy = point3(mob.get("pos"))[1] - player_y
+            if abs(dy) < _MINE_REFUGE_HOSTILE_Y_GAP:
+                return False
+            matched |= mob.get("id") == hostile["id"]
+            below |= dy < 0
+        if not matched:
+            return False
+        x, y, z = landing
+        # Use the same two roof levels as the refuge entry check, but require a known intact block.
+        if not any(_known_box_solid(point_block(ex.client, (x, y + dy, z), force=True)) for dy in (2, 3)):
+            return False
+        if below and not _known_box_solid(point_block(ex.client, (x, y - 1, z), force=True)):
+            return False
+    except (ApiError, Replan):
+        return False
+
+    latest = state.st
+    nearest = latest.get("nearest_hostile")
+    return (
+        state.world_scope() == scope and latest.get("pos") == st["pos"]
+        and latest.get("ready") and latest.get("alive") and latest.get("on_ground")
+        and (hostile_clear(latest, _MINE_REFUGE_HOSTILE_RADIUS)
+             or (isinstance(nearest, Mapping) and nearest.get("id") == hostile["id"]))
+        and not shelter_hazard(state, latest) and not state.get_recent_hurt(max_age_s=4.0)
+    )
 
 
 def _guard_shelter_excavation(state: "State", st: Mapping[str, Any]) -> None:
@@ -3541,10 +3590,15 @@ class NightShelter(Skill):
         scope, landing = state.world_scope(), block_cell(state.pos)
         while True:
             st = state.refresh_status(ex.client, max_age_s=0)
-            _guard_shelter_excavation(state, st)
-            if (state.world_scope() != scope or not st.get("ready") or not st.get("alive")
-                    or self._ground_cell(st) != landing or shelter_hazard(state, st) or not hostile_clear(st, 8.0)):
-                raise Replan("矿道避险处境已变，交回安全层")
+            unsafe = (state.world_scope() != scope or not st.get("ready") or not st.get("alive")
+                      or self._ground_cell(st) != landing or shelter_hazard(state, st))
+            close_hostile = not hostile_clear(st, _MINE_REFUGE_HOSTILE_RADIUS)
+            if not unsafe and close_hostile and _mine_refuge_hostiles_isolated(ex, state, st, landing):
+                card_hit("C-729", "近敌隔层且掩体完好，留在矿道避险")
+            else:
+                _guard_shelter_excavation(state, st)
+                if unsafe or close_hostile:
+                    raise Replan("矿道避险处境已变，交回安全层")
             if _dawn_reached(st) or (best_pickaxe(state) and safe_for_night_work(state, st, clear_dist=12.0)):
                 break
             hp, food = state.hp, float(st.get("food", 20))
