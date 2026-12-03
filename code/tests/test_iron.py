@@ -88,9 +88,13 @@ class IronWorld(GridWorld):
             raise ApiError("missing_item", f"不支持夹具配方 {item}")
         return {"crafted": item, "count": count}
 
-    def dig(self, pos, collect=True, *, stop_on=None):
+    def dig(self, pos, collect=True, *, tool=None, stop_on=None):
+        if tool is not None:
+            self._need(tool)
         result = super().dig(pos, collect=collect, stop_on=stop_on)
         self.calls[-1][1]["collect"] = collect
+        if tool is not None:
+            self.calls[-1][1]["tool"] = result["tool"] = tool
         name = result["dug"]
         # 此用例显式安排的掉落；不声称是通用矿石/附魔规则。
         if name in ("iron_ore", "deepslate_iron_ore", "coal_ore", "deepslate_coal_ore"):

@@ -591,6 +591,9 @@ class MineStepSparePickTests(unittest.TestCase):
             with self.subTest(pick=pick):
                 world = _SparePickTunnel(remaining=9, pick=pick, break_on_first_cut=True,
                                          adjacent="crafting_table")
+                if pick == "iron_pickaxe":
+                    # A stone cut now replenishes a cheap pick before the forced break.
+                    world.blocks[1, 25, 0] = "gold_ore"
 
                 steps = self._descend(world)
 

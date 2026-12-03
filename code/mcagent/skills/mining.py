@@ -22,7 +22,7 @@ from .mining_terrain import (
     MINING_PROBE_MAX_AGE_S, has_mining_view, mining_blocks, mining_name, mining_names, section_mining_blocks,
 )
 from .observations import observe_block
-from .pick_budget import IRON_PICK_INGOTS
+from .pick_budget import IRON_PICK_INGOTS, iron_pick_entries
 from .recipes import RECIPES, _ingredient_items, craft_recipe, craft_table_cooling, craft_window_backoff_reason
 from .sightline import DIG_EYE_REACH, EYE_HEIGHT_STANDING, STATION_EYE_REACH, block_cell, can_reach_block, eye_to_block_dist
 from .voxel_cache import Cell, client_get_blocks_batch, has_batch_get_blocks, track_local_mutation
@@ -37,6 +37,16 @@ SURFACE_MINE_COVER = PASSABLE_COVER | {"snow", "snow_block"}
 _ColumnSnapshot = tuple[tuple[str, ...], bool, dict[Cell, dict]]  # Names, fluid-free, and observed blocks.
 BeforeMiningDig = Callable[[Cell], Generator[dict, None, bool | None]]
 _STONE_PICK_ONLY = frozenset({"stone_pickaxe"})
+CONSERVATION_PICKS = ("copper_pickaxe", "stone_pickaxe")
+# Only name a cheaper tool when the observed block is safe to harvest at stone tier.
+CONSERVATION_BLOCKS = frozenset({
+    "stone", "deepslate", "cobblestone", "cobbled_deepslate", "tuff", "granite", "diorite", "andesite",
+    "calcite", "dripstone_block", "sandstone", "red_sandstone", "terracotta", "clay",
+    "smooth_basalt", "amethyst_block", "mossy_cobblestone", "stone_bricks",
+    "dirt", "coarse_dirt", "grass_block", "rooted_dirt", "podzol", "sand", "red_sand", "gravel",
+    "coal_ore", "deepslate_coal_ore", "iron_ore", "deepslate_iron_ore", "copper_ore", "deepslate_copper_ore",
+    "lapis_ore", "deepslate_lapis_ore", "raw_iron_block", "raw_copper_block",
+})
 _STONE_SPARE_REPLACEABLE = frozenset({"stone_pickaxe", "copper_pickaxe", "iron_pickaxe"})
 _STONE_SPARE_USES = 8
 _STONE_RECIPE_MATERIALS = _ingredient_items(RECIPES["stone_pickaxe"].ingredients[0][0])
@@ -173,10 +183,105 @@ def _low_pick_budget(state: State, allowed: frozenset[str]) -> bool:
     return total > 0
 
 
+def low_conservation_pick_budget(
+    state: State, allowed: Collection[str], *, threshold: int = _STONE_SPARE_USES,
+) -> bool:
+    """Include a broken/missing cheap pick, but never count iron-tier wear toward its budget."""
+    if not any(pick in allowed for pick in CONSERVATION_PICKS) or not any(
+        left is not None and left > 0 for _, _, left in iron_pick_entries(state, include_offhand=False)
+    ):
+        return False
+    inv = state.inventory
+    offhand = (inv.get("offhand") or {}).get("slot")
+    total = 0
+    for row in inv.get("items") or ():
+        if (not isinstance(row, Mapping) or not row.get("count")
+                or (offhand is not None and row.get("slot") == offhand)):
+            continue
+        name = bare(row.get("name"))
+        if name not in CONSERVATION_PICKS or name not in allowed:
+            continue
+        left = stack_remaining_durability(row)
+        if left is None:
+            return False
+        total += max(0, left)
+        if total > threshold:
+            return False
+    return True
+
+
+def select_conservation_pick(
+    state: State, target_name: str, allowed_picks: Collection[str], *,
+    minimum: int = 2, guarded: bool = False,
+) -> str | None:
+    """Choose a named low-tier pick without spending a guarded return spare."""
+    if bare(target_name) not in CONSERVATION_BLOCKS:
+        return None
+    reserve = 0
+    if guarded:
+        from .iron_trip import MIN_EXIT_USES
+
+        reserve = MIN_EXIT_USES
+    inv = state.inventory
+    offhand_slot = (inv.get("offhand") or {}).get("slot")
+    best = {}
+    high_pick = False
+    spares = 0
+    for row in inv.get("items") or ():
+        if (not isinstance(row, Mapping) or not row.get("count")
+                or (offhand_slot is not None and row.get("slot") == offhand_slot)):
+            continue
+        pick = bare(row.get("name"))
+        if pick not in STONE_OR_BETTER_PICKS or (left := stack_remaining_durability(row) or 0) <= 0:
+            continue
+        if reserve and left >= reserve:
+            spares += 1  # Picks are unstackable; held is a mirror, not a separate tool.
+        if pick in CONSERVATION_PICKS:
+            best[pick] = max(left, best.get(pick, 0))
+        else:
+            high_pick = True
+    if not high_pick:
+        return None
+    if spares > 2:
+        reserve = 0
+
+    held = inv.get("held") or {}
+    held_name = bare(held.get("name"))
+    held_left = stack_remaining_durability(held) or 0
+    for pick in CONSERVATION_PICKS:
+        if pick not in allowed_picks:
+            continue
+        # §4.2 retains the matching hand, even if another slot of that name lasts longer.
+        left = held_left if pick == held_name and held_left > 0 else best.get(pick, 0)
+        if left >= minimum and not (reserve and reserve <= left < reserve + minimum):
+            return pick
+    return None
+
+
+def _prepare_cut_pick(
+    ex: Executor, state: State, name: str, allowed: frozenset[str], *, guarded: bool,
+) -> Generator[dict, None, tuple[str | None, str]]:
+    inv = state.refresh_inventory(ex.client)
+    tool = select_conservation_pick(state, name, allowed, minimum=1, guarded=guarded)
+    held = inv.get("held") or {}
+    if tool is not None and (not guarded or (
+        bare(held.get("name")) in allowed and (stack_remaining_durability(held) or 0) > 0
+    )):
+        # The existing hand still witnesses harvest permission. /dig selects the named instance.
+        return tool, ""
+    receipt_pick = yield from _equip_mining_pick(ex, state, inv, allowed)
+    if tool is not None:
+        tool = select_conservation_pick(state, name, allowed, minimum=1, guarded=guarded)
+    return tool, receipt_pick
+
+
 def prepare_mining_pick(ex: Executor, state: State, *,
                         allowed: frozenset[str] = STONE_OR_BETTER_PICKS) -> Generator[dict, None, str]:
-    # /dig selects the fastest tool itself. This only guards the harvest tier.
-    inv = state.refresh_inventory(ex.client)
+    return (yield from _equip_mining_pick(ex, state, state.refresh_inventory(ex.client), allowed))
+
+
+def _equip_mining_pick(ex: Executor, state: State, inv: dict, allowed: frozenset[str]) -> Generator[dict, None, str]:
+    # With automatic /dig this guards the harvest tier, not the tool the gateway will use.
     pick = _best_allowed_pick(state, allowed)
     if pick is None:
         raise MiningToolUnavailable("挖掘前检查背包缺石镐或更好的镐" if allowed == STONE_OR_BETTER_PICKS
@@ -330,6 +435,16 @@ def try_craft_spare_stone_pick(
     ))
 
 
+def restock_conservation_pick(
+    ex: Executor, state: State, *, reserved_columns: Collection[tuple[int, int]],
+) -> Generator[dict, None, bool]:
+    if (yield from try_craft_spare_stone_pick(
+            ex, state, reserved_columns=reserved_columns, can_carve=True, preemptive=True)):
+        card_hit("C-491", "廉价镐余量不足时井下补石镐，避免切回铁级镐")
+        return True
+    return False
+
+
 def try_craft_spare_iron_pick(
     ex: Executor, state: State, *, reserved_columns: Collection[tuple[int, int]], can_carve: bool,
 ) -> Generator[dict, None, bool]:
@@ -355,7 +470,7 @@ def _try_craft_spare_pick(
     iron = pick == "iron_pickaxe"
     if craft_window_backoff_reason(state, pick):
         return False
-    if not iron and (before > 1 if preemptive else before != int(surface_spare)):
+    if not iron and not preemptive and before != int(surface_spare):
         return False
     if iron:
         if state.count("iron_ingot") < IRON_PICK_INGOTS or not is_underground_in_mine(ex, state):
@@ -491,6 +606,8 @@ def _try_craft_spare_pick(
             if recess is None:
                 return False
             spot = tuple(recess)
+            state.refresh_inventory(ex.client)
+            before = state.count(pick)  # Opening the recess can break the last cheap pick.
         for item, qty in planks.items():
             yield from craft_here(item, qty)
         if make_table:
@@ -672,7 +789,7 @@ def mine_step(ex: Executor, state: State, pos: Sequence[int], *,
         return (grounded_at(status, origin) and guarded_status_ok(status)
                 and bool(status.get("ready")) and status.get("alive", True) and not state.in_safe_mode)
 
-    def dig_cut(status: dict, cell: Cell, target: list[int], collect: bool, *,
+    def dig_cut(status: dict, cell: Cell, target: list[int], collect: bool, tool: str | None, *,
                 retry: bool = False) -> Generator[dict, None, dict]:
         # Do not let drop pathfinding pull a guarded miner into a half-cut column.
         if before_action is not None:
@@ -680,8 +797,8 @@ def mine_step(ex: Executor, state: State, pos: Sequence[int], *,
         try:
             with track_local_mutation(ex, state, target, dimension=str(start.get("dimension") or "overworld")):
                 if guarded or retry:
-                    return ex.dig(target, collect=collect, stop_on=("hurt", "death"), retries=0)
-                return ex.dig(target, collect=collect, stop_on=("hurt", "death"))
+                    return ex.dig(target, collect=collect, tool=tool, stop_on=("hurt", "death"), retries=0)
+                return ex.dig(target, collect=collect, tool=tool, stop_on=("hurt", "death"))
         except Replan as exc:
             code, _ = failure(exc)
             # Route callers may recover from this failed action by cutting a different column.
@@ -690,11 +807,11 @@ def mine_step(ex: Executor, state: State, pos: Sequence[int], *,
             raise
 
     def cut_with_confirmation(
-        status: dict, cell: Cell, target: list[int], name: str, collect: bool,
+        status: dict, cell: Cell, target: list[int], name: str, collect: bool, tool: str | None,
         picks: frozenset[str], receipt_pick: str,
     ) -> Generator[dict, None, dict]:
         try:
-            return (yield from dig_cut(status, cell, target, collect))
+            return (yield from dig_cut(status, cell, target, collect, tool))
         except Replan as exc:
             if failure(exc)[0] != "dig_unconfirmed":
                 raise
@@ -743,7 +860,7 @@ def mine_step(ex: Executor, state: State, pos: Sequence[int], *,
                                  or block.get("harvest_tool_ok") is not False)
                             and recovery_status_ok(state.st)):
                         card_hit("C-506", "目标仍在且原站位安全，探矿阶梯仅补挖一次")
-                        return (yield from dig_cut(status, cell, target, collect, retry=True))
+                        return (yield from dig_cut(status, cell, target, collect, tool, retry=True))
             if _dry_name(block) in _CLEAR_AIR and recovery_status_ok(state.st):
                 card_hit("C-506", "探矿阶梯复查确认目标已清空，跳过补挖")
                 return {"dug": name, "confirmed_by": "get_block"}
@@ -849,23 +966,27 @@ def mine_step(ex: Executor, state: State, pos: Sequence[int], *,
                 raise Replan(f"探矿耐久检查后站位变化: {diagnostic(phase, origin, current)}")
             state.refresh_inventory(ex.client)
             picks = _cut_allowed_picks(state, planned, cell, allowed_picks, current)
-        receipt_pick = yield from prepare_mining_pick(ex, state, allowed=picks)
+        cut_name = planned or observed
+        tool, receipt_pick = yield from _prepare_cut_pick(ex, state, cut_name, picks, guarded=guarded)
         current = state.refresh_status(ex.client, max_age_s=0)
-        if (spare_columns is not None and not spare_attempted and recovery_status_ok(current)
-                and _low_pick_budget(state, picks)):
-            from .ore_ledger import required_picks_for_ore
+        if spare_columns is not None and not spare_attempted and recovery_status_ok(current):
+            cheap_low = bare(cut_name) in CONSERVATION_BLOCKS and low_conservation_pick_budget(state, picks)
+            if cheap_low or _low_pick_budget(state, picks):
+                from .ore_ledger import required_picks_for_ore
 
-            required = required_picks_for_ore(observed)
-            if not required or "stone_pickaxe" in required:
-                spare_attempted = True
-                if (yield from try_craft_spare_stone_pick(
-                        ex, state, reserved_columns=spare_columns, can_carve=True, preemptive=True)):
-                    card_hit("C-571", "井下镐总耐久不超过八次，开凿前补成一把石镐")
-                current = state.refresh_status(ex.client, max_age_s=0)
-                if not recovery_status_ok(current):
-                    raise Replan("探矿补镐后站位变化或被抢占")
-                receipt_pick = yield from prepare_mining_pick(ex, state, allowed=picks)
-                current = state.refresh_status(ex.client, max_age_s=0)
+                required = required_picks_for_ore(cut_name)
+                if not required or "stone_pickaxe" in required:
+                    spare_attempted = True
+                    if cheap_low:
+                        yield from restock_conservation_pick(ex, state, reserved_columns=spare_columns)
+                    elif (yield from try_craft_spare_stone_pick(
+                            ex, state, reserved_columns=spare_columns, can_carve=True, preemptive=True)):
+                        card_hit("C-571", "井下镐总耐久不超过八次，开凿前补成一把石镐")
+                    current = state.refresh_status(ex.client, max_age_s=0)
+                    if not recovery_status_ok(current):
+                        raise Replan("探矿补镐后站位变化或被抢占")
+                    tool, receipt_pick = yield from _prepare_cut_pick(ex, state, cut_name, picks, guarded=guarded)
+                    current = state.refresh_status(ex.client, max_age_s=0)
         if not dry_same_world(current):
             raise Replan(f"探矿阶梯站位不安全: {diagnostic(phase, origin, current)}")
         # Recheck the terrain view, not an earlier route snapshot; local edits invalidate it.
@@ -885,6 +1006,8 @@ def mine_step(ex: Executor, state: State, pos: Sequence[int], *,
         if name in _CLEAR_AIR:
             known_air_set.add(cell)
             continue
+        if not guarded and tool is not None and name != cut_name:
+            raise MineStepUnsafe("cut", "探矿目标变化，停止使用指定镐")
         clearing_cover = surface and name in SURFACE_MINE_COVER
         collect = name.endswith("_ore") if collect_ores is None else name in collect_ores
         if guarded:
@@ -916,7 +1039,7 @@ def mine_step(ex: Executor, state: State, pos: Sequence[int], *,
                 column[2][cell].get("diggable") is False or not can_reach_cut(current, cell, column)):
             raise MineStepUnsafe("cut", "探矿地表覆盖物不可开凿或不在安全视线内")
         try:
-            result = yield from cut_with_confirmation(current, cell, target, name, collect, picks, receipt_pick)
+            result = yield from cut_with_confirmation(current, cell, target, name, collect, tool, picks, receipt_pick)
         except MineStepUnsafe:
             raise
         except Replan as exc:
@@ -929,6 +1052,11 @@ def mine_step(ex: Executor, state: State, pos: Sequence[int], *,
                     grounded_at(after_err, origin) and (not guarded or guarded_status_ok(after_err))):
                 raise MineStepUnsafe("cut", f"探矿阶梯开凿 {target} 返回 {code}，改试其他方向") from exc
             raise
+        used = bare(result.get("tool"))
+        if tool is not None and used == tool and not (
+            result.get("warning") or result.get("interrupted_by") or result.get("dimension_changed")
+        ):
+            card_hit("C-491", f"阶梯开凿确认使用 {tool}，保留铁级镐耐久")
         yield rec("dig", result, pos=target, collect=collect)
         if result.get("interrupted_by") or result.get("dimension_changed"):
             raise Replan("探矿阶梯开凿中断或切换维度，停止下行")
@@ -936,8 +1064,8 @@ def mine_step(ex: Executor, state: State, pos: Sequence[int], *,
         state.refresh_inventory(ex.client)
         # Surface cover is removed, not harvested. A shovel or a missing-drops
         # warning does not invalidate the cut; the envelope still has to clear.
-        if not clearing_cover and (result.get("warning") or (
-                guarded and result.get("tool") and bare(result["tool"]) not in picks)):
+        mismatch = used and (used != tool if tool is not None else guarded and used not in picks)
+        if not clearing_cover and (result.get("warning") or mismatch):
             raise MiningToolUnavailable("探矿工具告警或已无所需镐，停止开凿")
         # Refresh the whole edited envelope once so later checks share its evidence.
         column = _mine_column(ex, pos, force=True)
@@ -957,16 +1085,15 @@ def mine_step(ex: Executor, state: State, pos: Sequence[int], *,
                 raise MiningToolUnavailable("预留返程的工具在开凿后未确认")
             from .mine_return import is_underground_in_mine
 
-            tool = bare(result.get("tool"))
-            if (tool not in _STONE_SPARE_REPLACEABLE or spare_columns is None
+            if (used not in _STONE_SPARE_REPLACEABLE or spare_columns is None
                     or not recovery_status_ok(state.refresh_status(ex.client, max_age_s=0))):
                 raise MiningToolUnavailable("探矿工具告警或已无所需镐，停止开凿")
             underground = is_underground_in_mine(ex, state)
-            if ((not underground and tool != "stone_pickaxe") or not (yield from try_craft_spare_stone_pick(
+            if ((not underground and used != "stone_pickaxe") or not (yield from try_craft_spare_stone_pick(
                     ex, state, reserved_columns=spare_columns, can_carve=underground))):
                 raise MiningToolUnavailable("探矿工具告警或已无所需镐，停止开凿")
             if underground:
-                card_hit("C-571", f"井下 {tool} 耗尽，补成石镐继续探矿")
+                card_hit("C-571", f"井下 {used} 耗尽，补成石镐继续探矿")
             yield from prepare_mining_pick(ex, state, allowed=_STONE_PICK_ONLY)
         if plug_caves and not guarded:
             from .mine_shaft import plug_cave_breach

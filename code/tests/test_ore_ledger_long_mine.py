@@ -196,19 +196,30 @@ class LongIronTripTests(unittest.TestCase):
 
     def test_y105_reaches_y16_with_backup_and_y95_without(self):
         class DeepWorld(ProspectWorld):
-            uses = 500
+            def __init__(self, **kwargs):
+                super().__init__(**kwargs)
+                self.uses = {"stone_pickaxe": 131, "diamond_pickaxe": 500}
 
             def inventory(self, timeout=10):
                 inv = super().inventory(timeout)
                 for row in inv['items']:
                     if row['name'].endswith('_pickaxe'):
-                        row['durability'] = [self.uses, 1561]
+                        name = row['name']
+                        row['durability'] = [self.uses[name], 131 if name == "stone_pickaxe" else 1561]
                 inv['held'] = next(row for row in inv['items'] if row['name'] == self.st['held']['name'])
                 return inv
 
-            def dig(self, pos, collect=True, *, stop_on=None):
-                self.uses -= 1
+            def equip(self, item, slot="hand", *, stop_on=None):
+                result = super().equip(item, slot, stop_on=stop_on)
+                self.st['held'] = {"name": item}
+                return result
+
+            def dig(self, pos, collect=True, *, tool=None, stop_on=None):
+                used = tool or ("diamond_pickaxe" if self.items.get("diamond_pickaxe") else "stone_pickaxe")
+                self.uses[used] -= 1
+                self.st['held'] = {"name": used}
                 result = super().dig(pos, collect=collect, stop_on=stop_on)
+                result["tool"] = used
                 if result["dug"] == "iron_ore" and not collect:
                     self.items["raw_iron"] = self.items.get("raw_iron", 0) + 1
                     result["gained"] = {"raw_iron": 1}
@@ -228,6 +239,7 @@ class LongIronTripTests(unittest.TestCase):
                     drive(flow, ex, max_steps=1000)
                     self.assertEqual(world.st['pos'][1], 16)
                     self.assertEqual(state.count("raw_iron"), 1)
+                    self.assertEqual(world.uses["stone_pickaxe"], 17)
                 else:
                     with self.assertRaises(EnvBlocked):
                         drive(flow, ex, max_steps=1000)

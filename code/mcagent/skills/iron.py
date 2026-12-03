@@ -59,10 +59,10 @@ from .mine_shaft import (
     shaft_entry_cooling, shaft_entry_recently_blocked, shaft_waypoints,
 )
 from .mining import (
-    CARDINALS, MINE_FLUIDS, SOLID_SUPPORT, SURFACE_MINE_COVER, WATER_BLOCKS,
+    CARDINALS, CONSERVATION_BLOCKS, MINE_FLUIDS, SOLID_SUPPORT, SURFACE_MINE_COVER, WATER_BLOCKS,
     MineStepRouteCooling, MineStepUnsafe, MiningToolUnavailable,
-    _mine_column_cells, dry_footing, matches_fluid, mine_step, prepare_mining_pick,
-    safe_mine_column, try_craft_spare_stone_pick, under_feet,
+    _mine_column_cells, dry_footing, low_conservation_pick_budget, matches_fluid, mine_step, prepare_mining_pick,
+    restock_conservation_pick, safe_mine_column, try_craft_spare_stone_pick, under_feet,
 )
 from .mining_terrain import (
     MINING_PROBE_MAX_AGE_S, has_mining_view, mining_block, mining_blocks, mining_name, mining_names, section_mining_blocks,
@@ -3422,6 +3422,12 @@ class SmeltIron(Skill):
                 if long_trip:
                     keep_open = {(pos[0], pos[1] + dy, pos[2]) for dy in range(-1, 4)}
                     yield from self._trip_guard(ex, state, cuts=3, descending=True, protected=keep_open)
+                    if low_conservation_pick_budget(state, STONE_OR_BETTER_PICKS, threshold=MIN_EXIT_USES + 3):
+                        names = mining_names(ex, ((pos[0], pos[1] + dy, pos[2]) for dy in (0, 1, 2)), dimension=dim)
+                        if any(name in CONSERVATION_BLOCKS for name in names.values()):
+                            yield from restock_conservation_pick(ex, state, reserved_columns=visited)
+                            yield from self._trip_guard(ex, state, cuts=3, descending=True, protected=keep_open,
+                                                        prepare=False)
 
                     def before_dig(_):
                         yield from self._trip_guard(ex, state, cuts=1, protected=keep_open, prepare=False)
@@ -3626,11 +3632,14 @@ class SmeltIron(Skill):
                 return True
 
             def prepare_branch(cells):
-                cuts = sum(name not in AIR for name in mining_names(
-                    ex, cells, state=state, dimension=dim, opaque=cells,
-                ).values())
+                names = mining_names(ex, cells, state=state, dimension=dim, opaque=cells)
+                cuts = sum(name not in AIR for name in names.values())
                 if cuts and long_trip:
-                    yield from self._trip_guard(ex, state, cuts=cuts, protected=cells)
+                    if at_iron_layer:
+                        yield from self._trip_guard(ex, state, cuts=cuts, protected=cells)
+                    else:
+                        observe_branch()
+                        state.refresh_inventory(ex.client)
                 elif cuts:
                     if progress is not None:
                         observe_branch()
@@ -3641,6 +3650,13 @@ class SmeltIron(Skill):
                         protected=(*cells, *(block_cell(wp) for wp in waypoints)),
                     )):
                         card_hit("C-611", "浅铁层支道就地补石镐后继续开凿")
+                if (cuts and any(name in CONSERVATION_BLOCKS for name in names.values())
+                        and low_conservation_pick_budget(
+                            state, STONE_OR_BETTER_PICKS, threshold=MIN_EXIT_USES + cuts,
+                        )):
+                    reserved = {(x, z) for x, _, z in cells}
+                    reserved.update((x, z) for x, _, z in map(block_cell, waypoints))
+                    yield from restock_conservation_pick(ex, state, reserved_columns=reserved)
                 return STONE_OR_BETTER_PICKS
 
             if at_iron_layer:
@@ -3688,7 +3704,7 @@ class SmeltIron(Skill):
                         on_landing=self._trip_landing if long_trip else None,
                         before_dig=guard_branch if long_trip or progress is not None else None,
                         observe_stance=observe_branch if progress is not None else None,
-                        prepare_picks=prepare_branch if at_iron_layer else None,
+                        prepare_picks=prepare_branch if at_iron_layer or long_trip else None,
                         on_scan=fill_prospect_lava if at_iron_layer else None,
                         heading_override=heading_override,
                         progress=progress,

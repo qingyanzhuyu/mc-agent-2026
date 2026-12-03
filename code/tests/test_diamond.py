@@ -113,19 +113,20 @@ class ProspectWorld(DiamondWorld):
         self.exposed.extend(self.exposures.pop(cell, ()))
         return result
 
-    def dig(self, pos, collect=True, *, stop_on=None):
+    def dig(self, pos, collect=True, *, tool=None, stop_on=None):
         cell = tuple(pos)
         name = self.blocks[cell]
-        # Model /dig's ability to auto-select iron even if a spare is held.
-        assert self.picks[IRON] > 0
-        self.picks[IRON] -= 1
-        if self.picks[IRON] == 0 and self.spare_iron:
+        used = tool or IRON
+        assert self.picks[used] > 0
+        self.picks[used] -= 1
+        self.held = used
+        if used == IRON and self.picks[IRON] == 0 and self.spare_iron:
             self.items[IRON] -= 1
             self.picks[IRON] = self.spare_iron.pop(0)
         self.invalidate_block_cache(cell)
-        self.calls.append(("dig", {"pos": list(pos)}))
+        self.calls.append(("dig", {"pos": list(pos), "tool": tool}))
         return {**_dig("diamond" if name == "deepslate_diamond_ore" and collect else None)(self, pos=pos),
-                "tool": IRON}
+                "tool": used}
 
 
 def _equip(world, *, item, **kwargs):
@@ -1852,9 +1853,8 @@ class DiamondTests(unittest.TestCase):
                                       exposures={(0, y, 3): more})
                 world.exposed.append(first)
                 if limit == "wear":
+                    # With no cheap spare, the fallback still spends and guards iron wear.
                     world.picks[IRON] = 6
-                    world.items["stone_pickaxe"] = 1
-                    world.picks["stone_pickaxe"] = 100
                     lapis = (-1, y + 1, 2)
                     world.blocks[lapis] = "deepslate_lapis_ore"
                     world.exposures[(0, y, 2)] = (lapis,)
@@ -1961,29 +1961,28 @@ class DiamondTests(unittest.TestCase):
                 self.assertEqual([args["pos"] for name, args in world.calls if name == "dig"], [list(cuts[0])])
                 self.assertEqual(ex.acts, ["dig"])
 
-    def test_held_stone_spare_does_not_avoid_iron_wear(self):
+    def test_low_iron_reaches_diamond_layer_without_spending_wear_on_stairs(self):
+        start_y = -48
+        landings = [(x, start_y - x, 0) for x in range(1, 11)]
+        ore = (10, -57, 2)
+        blocks = {(0, start_y - 1, 0): "stone", ore: "deepslate_diamond_ore"}
+        for x, y, z in landings:
+            blocks.update({(x, y + dy, z): "deepslate" for dy in (-1, 0, 1, 2)})
+        world = ProspectWorld(start=(0.5, start_y, 0.5), blocks=blocks, exposures={landings[-1]: (ore,)})
         stone = "stone_pickaxe"
-        world = DiamondWorld(items={IRON: 1, stone: 1}, held=stone, picks={IRON: 20, stone: 15},
-                             blocks={**dict.fromkeys(CUTS, "deepslate"), (1, -55, 0): "deepslate",
-                                     ORE: "diamond_ore"})
-
-        def cut(world, *, pos, **kwargs):
-            self.assertEqual(world.held, IRON)
-            world.picks[IRON] -= 1
-            return _dig(expose=ORE)(world, pos=pos)
-
-        def harvest(world, *, pos, **kwargs):
-            self.assertEqual(world.held, IRON)
-            return _dig("diamond")(world, pos=pos)
-
-        world.queue("dig", cut, harvest)
+        world.items.update({stone: 1, "iron_ingot": 3})
+        world.picks.update({IRON: 8, stone: 100})
         world.queue("equip", _equip)
         ex, state = world.session()
         drive(MineDiamond(count=1), ex, state)
+        self.assertEqual(state.pos[1], -58)
         self.assertEqual(state.count("diamond"), 1)
+        self.assertEqual(world.picks, {IRON: 7, stone: 70})
+        self.assertNotIn("craft", ex.acts)
+        self.assertEqual([req["tool"] for op, req in world.calls if op == "dig"], [stone] * 30 + [None])
         world.assert_exhausted()
 
-    def test_spare_stone_cannot_risk_last_iron_on_auto_selecting_gateway(self):
+    def test_stone_budget_does_not_bypass_required_iron_reserve(self):
         stone = "stone_pickaxe"
         world = DiamondWorld(items={IRON: 1, stone: 1}, held=stone, picks={IRON: 3, stone: 131},
                              blocks={**dict.fromkeys(CUTS, "deepslate"), (1, -55, 0): "deepslate"})

@@ -23,9 +23,9 @@ from .mine_return import (
     _dry_reentry_cells, _stair_edge, iron_reentry_stance_safe, record_mine_trail, recorded_mine_waypoints,
 )
 from .mining import (
-    CARDINALS, SOLID_SUPPORT, WATER_BLOCKS, BeforeMiningDig, MineStepUnsafe, MiningToolUnavailable,
-    _cut_allowed_picks, _mine_column_cells, _require_mining_pick, dry_footing, matches_fluid, prepare_mining_pick,
-    safe_mine_column, under_feet,
+    CARDINALS, CONSERVATION_BLOCKS, SOLID_SUPPORT, WATER_BLOCKS, BeforeMiningDig, MineStepUnsafe, MiningToolUnavailable,
+    _cut_allowed_picks, _mine_column_cells, _prepare_cut_pick, _require_mining_pick, dry_footing,
+    low_conservation_pick_budget, matches_fluid, restock_conservation_pick, safe_mine_column, under_feet,
 )
 from .mining_terrain import (
     MINING_PROBE_MAX_AGE_S, has_mining_view, mining_blocks, mining_name, mining_names, section_mining_blocks,
@@ -110,17 +110,18 @@ def _grounded_dry(status: Mapping[str, Any]) -> bool:
 
 def _dig_and_record(
     ex: Executor, state: State, pos: list[int], *, collect: bool, dim: str,
+    tool: str | None = None,
     guarded_picks: frozenset[str] | None = None,
     stop_on: tuple[str, ...] = (),
 ) -> Generator[dict, None, bool]:
     try:
         with track_local_mutation(ex, state, pos, dimension=dim):
             if guarded_picks is not None:
-                res = ex.dig(pos, collect=False, stop_on=("hurt", "death"), retries=0)
+                res = ex.dig(pos, collect=False, tool=tool, stop_on=("hurt", "death"), retries=0)
             elif stop_on:
-                res = ex.dig(pos, collect=collect, stop_on=stop_on)
+                res = ex.dig(pos, collect=collect, tool=tool, stop_on=stop_on)
             else:
-                res = ex.dig(pos, collect=collect)
+                res = ex.dig(pos, collect=collect, tool=tool)
     except Replan as err:
         code, _ = failure(err)
         if not _is_preemption(err) and code in _DIG_FAIL_CODES:
@@ -128,15 +129,21 @@ def _dig_and_record(
                 yield rec("dig", pos=pos, error_code=code)
             return False
         raise
+    used = bare(res.get("tool"))
+    if tool is not None and used == tool and not (
+        res.get("warning") or res.get("interrupted_by") or res.get("dimension_changed")
+    ):
+        card_hit("C-491", f"水平掘进确认使用 {tool}，保留铁级镐耐久")
     yield rec("dig", res, pos=pos)
-    if guarded_picks is not None:
+    if guarded_picks is not None or tool is not None:
         if res.get("interrupted_by") or res.get("dimension_changed"):
             raise Replan("interrupted: 支道挖掘被中断或切换维度")
     elif stop_on and (res.get("interrupted_by") or res.get("dimension_changed") or res.get("warning")):
         raise Replan("水平掘进挖掘中断或工具告警")
     state.refresh_inventory(ex.client)
-    if guarded_picks is not None:
-        if res.get("warning") or (res.get("tool") and bare(res["tool"]) not in guarded_picks):
+    if tool is not None or guarded_picks is not None:
+        mismatch = used and (used != tool if tool is not None else used not in guarded_picks)
+        if res.get("warning") or mismatch:
             raise MiningToolUnavailable("支道挖掘工具告警，停止开凿")
     return True
 
@@ -713,11 +720,13 @@ def horizontal_step(
     avoid_caves: bool = True, plug_caves: bool = True, known_air: Collection[Sequence[int]] = (),
     before_dig: BeforeMiningDig | None = None, protected: Collection[Cell] = (),
     before_action: Callable[[dict, Cell | None], None] | None = None,
+    spare_pick_reserved: Collection[tuple[int, int]] | None = None,
 ) -> Generator[dict, None, list[float]]:
     """Cut one adjacent horizontal cell; guarded cuts cannot seal or collect.
 
     before_action(status, cell) runs just before a cut; cell is None before moving.
     Route cuts require observed faces and do not collect drops.
+    Unguarded cuts can replenish a cheap pick while preserving the supplied travel columns.
     """
     if len(target_cell) != 3:
         raise Replan("水平掘进目标需要三维整数坐标")
@@ -739,6 +748,7 @@ def horizontal_step(
     landing = (x, y, z)
     cuts = ((x, y + 1, z), landing)
     scope, epoch = state.world_scope(), ex._preempt_epoch
+    spare_attempted = False
 
     def require_uninterrupted() -> None:
         if ex._preempt_epoch != epoch or (state.safety_intent or {}).get("severity") == "urgent":
@@ -798,8 +808,20 @@ def horizontal_step(
             require_guarded_stance(st, here, origin)
             state.refresh_inventory(ex.client)
             picks = _cut_allowed_picks(state, name, cell, allowed_picks, st)
-        receipt_pick = yield from prepare_mining_pick(ex, state, allowed=picks)
+        tool, receipt_pick = yield from _prepare_cut_pick(ex, state, name, picks, guarded=before_dig is not None)
         cur_st, cur_c = _cur_cell(ex, state)
+        if (before_dig is None and spare_pick_reserved is not None and not spare_attempted
+                and cur_c == origin and _grounded_dry(cur_st) and name in CONSERVATION_BLOCKS
+                and low_conservation_pick_budget(state, picks)):
+            spare_attempted = True
+            yield from restock_conservation_pick(
+                ex, state, reserved_columns={*spare_pick_reserved, (cx, cz), (x, z), (2 * cx - x, 2 * cz - z)},
+            )
+            cur_st, cur_c = _cur_cell(ex, state)
+            if state.world_scope() != scope or ex._preempt_epoch != epoch or not _grounded_dry(cur_st):
+                raise Replan("支道补镐后站位变化或被抢占")
+            tool, receipt_pick = yield from _prepare_cut_pick(ex, state, name, picks, guarded=False)
+            cur_st, cur_c = _cur_cell(ex, state)
         if before_dig is not None:
             require_guarded_stance(cur_st, cur_c, origin)
         if (
@@ -822,6 +844,8 @@ def horizontal_step(
         if actual in AIR:
             known_air_set.add(cell)
             continue
+        if before_dig is None and tool is not None and actual != name:
+            raise MineStepUnsafe("cut", "支道开凿目标变化，停止使用指定镐")
         if actual not in solid:
             raise MineStepUnsafe("cut", f"水平掘进目标方块 {actual} 非安全岩体")
         if before_dig is not None:
@@ -837,7 +861,7 @@ def horizontal_step(
         if before_action is not None:
             before_action(cur_st, cell)
         dug = yield from _dig_and_record(
-            ex, state, tpos, collect=actual.endswith("_ore") and before_action is None, dim=dim,
+            ex, state, tpos, collect=actual.endswith("_ore") and before_action is None, dim=dim, tool=tool,
             guarded_picks=picks if before_dig is not None else None,
             stop_on=("hurt", "death") if before_action is not None else (),
         )
@@ -1317,6 +1341,7 @@ def branch_mine_level(
                     ex, state, next_cell, allowed_picks=picks, solid=solid,
                     avoid_caves=True, plug_caves=before_dig is None, known_air=known_air_cells,
                     before_dig=before_dig, protected=protected_shaft if before_dig is not None else (),
+                    spare_pick_reserved=corridor_visited if prepare_picks is None else None,
                 ):
                     if step["op"] == "dig" and (dug := bare((step.get("result") or {}).get("dug"))) and dug not in AIR:
                         last_empty_scan = None

@@ -33,7 +33,11 @@ from .mine_shaft import (
     horizontal_step, navigate_to_shaft, plug_or_detour_water, remember_shaft_descent,
     safe_horizontal_cell, saved_shaft_route, shaft_entry_cooling, shaft_entry_recently_blocked, shaft_waypoints,
 )
-from .mining import SOLID_SUPPORT, MineStepUnsafe, MiningToolUnavailable, mine_step, try_craft_spare_iron_pick
+from .mining import (
+    CONSERVATION_BLOCKS, CONSERVATION_PICKS, SOLID_SUPPORT, MineStepUnsafe, MiningToolUnavailable,
+    low_conservation_pick_budget, mine_step, restock_conservation_pick, select_conservation_pick,
+    try_craft_spare_iron_pick,
+)
 from .mining_terrain import mining_block, mining_blocks, section_mining_blocks
 from .nav import NavRouteBlocked
 from .night_shelter import is_night_shelter_window, safe_for_night_work, shelter_at_stance
@@ -275,33 +279,42 @@ def _terrain_picks(ex, state, names, *, path, cuts=(), water_detour=False, exit_
     remaining = _MAX_TERRAIN_CUT_USES if water_detour else sum(name not in AIR for name in names)
     if not remaining:
         return frozenset(_IRON_PICKS)
-    inv = _fresh_inventory(ex, state)
+    _fresh_inventory(ex, state)
     picks, wear = _terrain_pick_stock(state)
+    cheaper = not water_detour and any(name in CONSERVATION_BLOCKS for name in names)
+    if (cheaper and all(name in AIR or name in CONSERVATION_BLOCKS for name in names)
+            and (exit_reserve is None or wear > exit_reserve)
+            and any(left is not None and left >= max(8, exit_reserve or 0)
+                    for _, _, left in iron_pick_entries(state, include_offhand=False))):
+        target = next(name for name in names if name in CONSERVATION_BLOCKS)
+        if exit_reserve is None and low_conservation_pick_budget(state, CONSERVATION_PICKS):
+            reserved = {(x, z) for x, _, z in chain(path, cuts)}
+            yield from restock_conservation_pick(ex, state, reserved_columns=reserved)
+            _fresh_inventory(ex, state)  # A worksite may have spent a dig.
+            picks, wear = _terrain_pick_stock(state)
+        if tool := select_conservation_pick(state, target, CONSERVATION_PICKS,
+                                            minimum=1, guarded=exit_reserve is not None):
+            card_hit("C-491", f"常规开凿按 {tool} 预算，保留铁级镐及出口耐久")
+            return picks.union(CONSERVATION_PICKS)
     if exit_reserve is not None:
         # The gateway may auto-select another pick; budget confirmed stock, not the held mirror.
         if wear <= remaining + exit_reserve:
             raise MiningToolUnavailable("开凿须保留原出口的镐耐久")
-        return picks
+        return picks.union(CONSERVATION_PICKS) if cheaper else picks
     if wear <= remaining + 12 and state.count("iron_ingot") >= IRON_PICK_INGOTS:
         reserved = {(x, z) for x, _, z in (*path, *cuts)}
         restocked = yield from try_craft_spare_iron_pick(ex, state, reserved_columns=reserved, can_carve=wear > 1)
-        inv = _fresh_inventory(ex, state)  # A failed worksite may have cost one dig.
+        _fresh_inventory(ex, state)  # A failed worksite may have cost one dig.
         picks, new_wear = _terrain_pick_stock(state)
         if restocked:
             if new_wear <= max(wear, remaining):
                 raise MiningToolUnavailable("井下补镐后未确认可用铁镐耐久，停止开凿")
             card_hit("C-413", "井下就地补铁镐，确认耐久增加后继续采钻")
-            return picks
+            return picks.union(CONSERVATION_PICKS) if cheaper else picks
         wear = new_wear
     if wear <= remaining:
         raise MiningToolUnavailable("开凿可能耗尽采钻所需的铁镐耐久，请补镐")
-    held = inv.get("held") or {}
-    # The gateway's bestHarvestTool can switch away from a held stone pick; it is
-    # not a wear-saving option while carrying an iron-tier pick for diamonds.
-    if (not water_detour and bare(held.get("name")) == "stone_pickaxe" and _durable(held, remaining + 1)
-            and not any(name.endswith("_ore") for name in names)):
-        card_hit("C-413", "不再用手持石镐估算开凿耐久，按网关自动选铁级镐预算")
-    return picks
+    return picks.union(CONSERVATION_PICKS) if cheaper else picks
 
 
 def _remember_lava(ex, state, memo, status, seen):
@@ -1702,6 +1715,7 @@ class MineDiamond(Skill):
                                     ex, state, path, visited_columns, heading, prospect_lava,
                                     record_advance, down_step, ore_hint=ore_hint, known_air=known_work_air(),
                                     before_dig=guard_night_cut if night_shaft else None, before_action=before_action,
+                                    exit_reserve=exit_reserve if night_shaft else None,
                                 ))
                             if step is None and tip >= 3 and not night_work:
                                 step = yield from within_budget(self._fork_after_hollow(
@@ -1780,7 +1794,7 @@ class MineDiamond(Skill):
 
     def _detour_around_hollow(
         self, ex, state, path, visited_columns, heading, prospect_lava, record_advance, down_step, *,
-        ore_hint, known_air, before_dig=None, before_action=None, max_steps=8,
+        ore_hint, known_air, before_dig=None, before_action=None, exit_reserve=None, max_steps=8,
     ):
         """Find a dry same-level route to a new descent, without plugging water or revisiting columns."""
         x, _, z = path[-1]
@@ -1815,7 +1829,7 @@ class MineDiamond(Skill):
                     continue
                 if snapshot:
                     card_hit("C-513", "中层绕洞使用区块段快照复用开凿格")
-                picks = yield from _terrain_picks(ex, state, names, path=path, cuts=cuts)
+                picks = yield from _terrain_picks(ex, state, names, path=path, cuts=cuts, exit_reserve=exit_reserve)
                 if _cell(_safe_status(ex, state, "overworld")["pos"]) != origin:
                     raise Replan("中层绕洞开凿前站位变化，停止掘进")
                 try:
@@ -1823,6 +1837,7 @@ class MineDiamond(Skill):
                         ex, state, target, allowed_picks=picks, solid=_DETOUR_ROCK,
                         avoid_caves=True, plug_caves=False, known_air=known_air,
                         before_dig=before_dig, before_action=before_action,
+                        spare_pick_reserved=visited_columns if before_dig is None else None,
                     )) as flow:
                         for action in flow:
                             yield action
@@ -1992,6 +2007,7 @@ class MineDiamond(Skill):
         dest, evidence = yield from mine_step(
             ex, state, landing, allowed_picks=picks, collect_ores=(), after_dig=observe_cut,
             before_dig=guard_descent_cut if before_dig is not None else None,
+            spare_pick_reserved=visited_columns if before_dig is None else None,
             plug_caves=fork_air is None,
             before_action=guard_fork_action if fork_air is not None else before_action,
             recenter_unconfirmed=True,
