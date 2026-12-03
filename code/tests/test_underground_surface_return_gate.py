@@ -1253,6 +1253,63 @@ class SurfaceReturnTest(unittest.TestCase):
                     self.assertEqual(world.moves, [])
                     self.assertEqual(world.cuts, [])
 
+    def test_shallow_cut_loop_stays_parked_despite_changes_inside_the_same_band(self):
+        low, mid, high = (0.5, 56, 0.5), (1.5, 57, 0.5), (2.5, 58, 0.5)
+        first = ((0, 57, 1), (0, 58, 1))
+        second = ((0, 57, -1), (0, 58, -1))
+        world = ExitWorld({
+            (0, 55, 0): "stone", (1, 56, 0): "stone", (2, 57, 0): "stone",
+            (0, 62, 0): "bedrock", (1, 62, 0): "bedrock", (2, 62, 0): "bedrock",
+            (0, 56, 1): "stone", **dict.fromkeys(first, "sandstone"),
+        }, {"stone_pickaxe": 1}, start=high, route=(high, mid, low, mid, high))
+        ex, state = world.session()
+        rules = RulePlanner(ledger=(), min_verified="live")
+        surface_return.remember_underground(state)
+
+        with self.assertRaisesRegex(EnvBlocked, "无安全回连或可登短阶"):
+            drive(rules.make_relocate_skill(state), ex, state)
+        self.assertEqual(world.moves[:2], [mid, low])
+        self.assertEqual(tuple(state.pos), high)
+        self.assertCountEqual(world.cuts, first)
+
+        world.blocks.update({(0, 56, -1): "stone", **dict.fromkeys(second, "sandstone")})
+        self.clock.return_value += 45
+        surface_return.observe_surface_return(ex, state)
+        with self.assertRaisesRegex(EnvBlocked, "无安全回连或可登短阶"):
+            drive(rules.make_relocate_skill(state), ex, state)
+        self.assertEqual(tuple(state.pos), high)
+        self.assertCountEqual(world.cuts, (*first, *second))
+
+        # A nearby voxel edit, more inventory and a small displacement must not
+        # turn the second short-tread failure into another immediate attempt.
+        exit_pos = (2.5, 59, -0.5)
+        world.blocks[2, 58, -1] = "stone"
+        world.items["cobblestone"] = 1
+        world.edges.add((high, exit_pos))
+        attempted_moves = world.moves.copy()
+        for elapsed, pos in ((15, high), (45, mid), (90, high), (119, high)):
+            self.clock.return_value = 145 + elapsed
+            world.st["pos"] = list(pos)
+            state.set_status(world.status())
+            surface_return.observe_surface_return(ex, state)
+            self.assertTrue(surface_return.return_deferred(state))
+            self.assertIsNone(rules.make_relocate_skill(state))
+        self.assertEqual(world.moves, attempted_moves)
+        self.assertCountEqual(world.cuts, (*first, *second))
+
+        del world.blocks[2, 58, -1], world.items["cobblestone"]
+        self.clock.return_value = 265
+        surface_return.observe_surface_return(ex, state)
+        self.assertTrue(surface_return.return_deferred(state))
+        self.assertIsNone(rules.make_relocate_skill(state))
+
+        world.blocks[2, 58, -1] = "stone"
+        self.clock.return_value += 15
+        surface_return.observe_surface_return(ex, state)
+        self.assertEqual(drive(rules.make_relocate_skill(state), ex, state)[-1]["op"], "surface_confirmed")
+        self.assertEqual(tuple(state.pos), exit_pos)
+        self.assertCountEqual(world.cuts, (*first, *second))
+
     def test_healthy_pick_and_no_dry_route_release_local_dispatch_until_terrain_changes(self):
         world = ExitWorld({(0, 58, 0): "stone", (0, 61, 0): "bedrock"}, {"iron_pickaxe": 1})
         ex, state = self.session(world)

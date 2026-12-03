@@ -14,7 +14,7 @@ from ..client import FATAL, ApiError
 from ..runtime import EnvBlocked, Replan, effective_hostile_flee_dist
 from . import mine_exit_steps as steps, mine_exit_supply as supply, mine_return, nav_control
 from .base import Skill, failure, rec
-from .items import bare, total_placeable
+from .items import AIR, bare, total_placeable
 from .registry import register
 from .sightline import Cell, block_cell, feet_pos
 from .terrain_scan import (
@@ -28,11 +28,32 @@ _ASCENT_STEP_BUDGET = 48
 _MAX_ASCENT_STEPS = 128
 _PROBE_S = 15.0
 _RETRY_DELAYS = (45.0, 90.0, 120.0)
+_STALL_MAX_Y_SPAN = 3
+_STALL_RADIUS = 6
 _RELOCATION_LIMIT = 6
 _REPAIR_LIMIT = 2
 _REPAIR_ERRORS = steps.MOVE_ERRORS | mine_return._STEP_PLACE_ERRORS | {
     "replan", "missing_item", "missing_ingredients", "need_crafting_table", "inventory_full", "no_window", "no_recipe",
 }
+
+
+@dataclass(frozen=True, slots=True)
+class _TreadBand:
+    cell: Cell
+    low_y: int
+    high_y: int
+
+    def contains(self, cell: Cell | None) -> bool:
+        return (cell is not None and self.low_y <= cell[1] <= self.high_y
+                and max(abs(cell[0] - self.cell[0]), abs(cell[2] - self.cell[2])) <= _STALL_RADIUS)
+
+    def join(self, previous: _TreadBand) -> _TreadBand | None:
+        low, high = min(self.low_y, previous.low_y), max(self.high_y, previous.high_y)
+        if high - low <= _STALL_MAX_Y_SPAN:
+            band = _TreadBand(self.cell, low, high)
+            if band.contains(previous.cell):
+                return band
+        return None
 
 
 @dataclass(slots=True)
@@ -49,9 +70,12 @@ class _Hold:
     retry_count: int = 0
     no_resupply: bool = False
     no_route_with_pick: bool = False
+    stalled_band: _TreadBand | None = None
 
     @property
     def released(self) -> bool:
+        if self.stalled_band is not None:
+            return True
         if self.no_resupply:
             return self.retry_count >= 1
         # An open tread can fail transiently even without a change to its voxels.
@@ -60,6 +84,9 @@ class _Hold:
 
     @property
     def retry_at(self) -> float:
+        if self.stalled_band is not None:
+            # Ignore in-band changes for one full backoff; then require fresh evidence as for other released holds.
+            return self.parked_at + _RETRY_DELAYS[-1]
         return self.parked_at + _RETRY_DELAYS[min(self.retry_count, len(_RETRY_DELAYS) - 1)]
 
     def error(self) -> EnvBlocked:
@@ -82,6 +109,7 @@ class _Mine:
     failed_steps: dict = field(default_factory=dict)
     failed_work: set = field(default_factory=set)
     hold: _Hold | None = None
+    last_stalled_band: _TreadBand | None = None
     retry_cell: Cell | None = None
     retry_count: int = 0
     next_probe: float = 0.0
@@ -169,6 +197,7 @@ def reset_pending_return(state) -> bool:
         return False
     mine.pending = mine.hint = False
     mine.hold = mine.return_trip = mine.probe_cell = None
+    mine.last_stalled_band = None
     return True
 
 
@@ -225,7 +254,10 @@ def return_pending(state) -> bool:
 
 def return_deferred(state) -> bool:
     mine = _mine(state)
-    return bool(mine and mine.hold and mine.hold.released and mine.hold.cell == _rest_cell(state.st))
+    if mine and (hold := mine.hold) is not None and hold.released:
+        cell = _rest_cell(state.st)
+        return hold.stalled_band.contains(cell) if hold.stalled_band is not None else hold.cell == cell
+    return False
 
 
 def landing_retry_remaining(state) -> float | None:
@@ -446,7 +478,7 @@ def observe_surface_return(ex, state) -> None:
     if now < mine.next_probe and mine.probe_cell == cell:
         return
     mine.next_probe, mine.probe_cell = now + _PROBE_S, cell
-    if hold is not None and not hold.released and now < hold.retry_at:
+    if hold is not None and (not hold.released or hold.stalled_band is not None) and now < hold.retry_at:
         mine.next_probe = min(mine.next_probe, hold.retry_at)
     pillar_retry = False
     try:
@@ -493,6 +525,10 @@ def observe_surface_return(ex, state) -> None:
                 card_hit("C-539", "矿道边缘承重恢复，落点挂起提前解除")
             card_hit("C-517", "脚格恢复干燥承重，不等背包刷新即恢复返表")
             return
+        # A failed attempt may itself change the fingerprint or finish one tread over.
+        # Confirmed open sky can still release the hold above; do not re-dig this band yet.
+        if hold.stalled_band is not None and now < hold.retry_at and hold.stalled_band.contains(cell):
+            return
         state.invalidate_inventory()
         inv = state.refresh_inventory(ex.client)
         ready_inventory = not state.inventory_dirty and inv.get("ready") is not False and isinstance(inv.get("items"), list)
@@ -535,6 +571,9 @@ class _Guard:
     def __init__(self, ex, state):
         self.ex, self.state = ex, state
         self.scope, self.hp, self.preempt = _scope(state), state.hp, ex._preempt_epoch
+        self.low_y: int | None = None
+        self.high_y: int | None = None
+        self.cut_tread = False
 
     def check(self):
         st = self.state.refresh_status(self.ex.client, max_age_s=0)
@@ -562,6 +601,10 @@ class _Guard:
                     continue
             if delay == extended_delay:
                 card_hit("C-452", "原采样窗后确认干燥承重落脚，继续返表")
+            if self.low_y is None or cell[1] < self.low_y:
+                self.low_y = cell[1]
+            if self.high_y is None or cell[1] > self.high_y:
+                self.high_y = cell[1]
             return st, cell
         raise _LandingUnavailable("返表落点不稳：未确认干燥承重脚格")
 
@@ -607,6 +650,10 @@ class _Guard:
                     record = next(flow)
                 except StopIteration as done:
                     return done.value
+                if (not self.cut_tread and record.get("op") == "dig"
+                        and record.get("reason") in ("mine_surface_tread", "mine_exit_last_link")
+                        and (dug := bare((record.get("result") or {}).get("dug"))) and dug not in AIR):
+                    self.cut_tread = True
                 yield record
                 if cause := (record.get("result") or {}).get("interrupted_by"):
                     raise Replan("返表动作被抢占") from ApiError("interrupted", str(cause), {"cause": cause})
@@ -727,7 +774,9 @@ def _park(mine, hold):
     mine.probe_cell = hold.cell
     if hold.released:
         mine.pending, mine.hint = False, True
-        if hold.no_route_with_pick:
+        if hold.stalled_band is not None:
+            card_hit("C-718", "同片短阶两次开挖未净升，暂缓返表并释放地下调度")
+        elif hold.no_route_with_pick:
             card_hit("C-552", "余镐够用但同格重探无安全退路，放行地下调度")
         else:
             card_hit("C-474", "同格二次无补镐条件，释放调度，等待实证变化再返表")
@@ -779,7 +828,9 @@ class ReturnToSurface(Skill):
 
     def _ascend(self, guard, mine, *, resuming):
         ex, state = guard.ex, guard.state
+        previous_stall, mine.last_stalled_band = mine.last_stalled_band, None
         st, cell = guard.landing()
+        start_y = cell[1]
         state.refresh_inventory(ex.client)
         _remember_route(state, mine)  # The legacy helper may prune return waypoints on failure.
         tried_known = False
@@ -980,8 +1031,16 @@ class ReturnToSurface(Skill):
             reason = f"矿道返表受阻：无安全回连或可登短阶；工位：{work}；余镐：{remaining or '无'}（硬块 {len(hard)}）"
             observed = not state.inventory_dirty and steps.complete(search.blocks, search.blocks)
             no_resupply = observed and station is not None and station.complete and not station.can_place
+            stalled_band = None
+            if (guard.cut_tread and cell[1] <= start_y and guard.low_y is not None and guard.high_y is not None
+                    and guard.high_y - guard.low_y <= _STALL_MAX_Y_SPAN):
+                band = _TreadBand(cell, guard.low_y, guard.high_y)
+                stalled_band = band.join(previous_stall) if previous_stall is not None else None
+                mine.last_stalled_band = stalled_band or band
+                if stalled_band is not None:
+                    reason += "；同片短阶往返未净升，暂缓返表"
             _park(mine, _Hold(cell, reason, {p: steps.fingerprint(b) for p, b in search.blocks.items()},
                               state.inventory, hard, station.checked if station else {},
                               failed_open=search.failed_open, no_resupply=no_resupply,
-                              no_route_with_pick=observed and not need_pick))
+                              no_route_with_pick=observed and not need_pick, stalled_band=stalled_band))
         raise Replan("地下矿道尚未返表，从已核验落点继续")
