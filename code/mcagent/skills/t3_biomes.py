@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import math, sys
 from collections.abc import Generator, Mapping, Sequence
+from functools import partial
 
 from ..client import ApiError
 from ..cardhit import card_hit
@@ -21,14 +22,21 @@ from .sightline import (DIG_EYE_REACH, ENTITY_EYE_REACH, STATION_EYE_REACH, bloc
                         block_center, can_reach_block, can_see_block, eye_to_block_dist, eye_to_point_dist)
 from .t2_overworld import _find_level_retreat
 from .t_common import (
+    approach_entity,
+    approach_interaction_block as _approach_block,
     cell_overlaps as _overlaps,
     cell_point as _pt,
     chunk_env_blocked as _env_blocked,
+    find_place_cell as _find_place_cell,
+    inv_dict_entries as _inv_entries,
     raw_skill_dim as _dim,
     require_scan_ready as _ready,
+    standable_near as _standable_near,
 )
 from .voxel_cache import voxel_cache_for
 from .workstations import find_known_station, reclaim_field_station, record_placed_station
+
+_approach_ent = partial(approach_entity, stand_radius=2)
 
 _MELEE = ("netherite_sword", "diamond_sword", "iron_sword", "stone_sword", "netherite_axe", "diamond_axe", "iron_axe", "stone_axe", "mace", "wooden_sword")
 _AQUATIC_PREY = ("drowned", "guardian", "elder_guardian", "squid", "glow_squid", "cod", "salmon", "pufferfish", "tropical_fish", "tadpole")
@@ -70,9 +78,6 @@ def _req_blks_or_landmark(ex: Executor, state: State, types, radius: int, msg: s
         if not (yield from goto_known_landmark_or_biome(ex, state, landmark, allow_excavate=allow_excavate)):
             raise
         return _req_blks(ex, state, types, radius, msg, pred, skill=skill, buried_kind=buried_kind)
-def _inv_entries(state: State) -> list[dict]:
-    inv = state.inventory or {}
-    return [r for r in (inv.get("items") or ()) if isinstance(r, dict)] + [inv[k] for k in ("held", "offhand") if isinstance(inv.get(k), dict)]
 def _pick_melee(state: State, *, allow_trident: bool = False) -> str | None:
     return next((w for w in (("trident", *_MELEE) if allow_trident else _MELEE) if state.count(w) >= 1), None) or next(
         (n for r in _inv_entries(state) if (n := bare(r.get("name"))) and state.count(n) >= 1 and (n.endswith(("_sword", "_axe")) or n == "mace" or (allow_trident and n == "trident"))), None)
@@ -130,16 +135,6 @@ def _has_silk_val(obj: object) -> bool:
 def _find_silk_tool(state: State) -> str | None:
     return next((n for r in _inv_entries(state) if (n := bare(r.get("name"))) and n not in ("book", "enchanted_book")
                  and state.count(n) >= 1 and (_has_silk_val(r.get("enchantments")) or _has_silk_val(r.get("components")))), None)
-def _find_place_cell(ex: Executor, st: dict, radius: int = 3) -> tuple[int, int, int] | None:
-    ox, oy, oz = block_cell(st["pos"])
-    cells = [(ox + dx, oy + dy, oz + dz) for dy in (0, -1, 1) for dx in range(-radius, radius + 1)
-             for dz in range(-radius, radius + 1) if not _overlaps((ox + dx, oy + dy, oz + dz), st["pos"])]
-    terrain = SkillTerrain(ex, ((x, y + dy, z) for x, y, z in cells for dy in (0, -1)))
-    cands = [c for c in cells if terrain.is_air(c) and terrain.is_floor((c[0], c[1] - 1, c[2]))
-             and can_reach_block(ex, st, c, reach=DIG_EYE_REACH)]
-    if terrain.used_section:
-        card_hit("C-489", "群系技能放置点使用分节地形筛选")
-    return min(cands, key=lambda c: eye_to_block_dist(st, c)) if cands else None
 def _craft_item(ex: Executor, state: State, item: str, *, need_table: bool = True, err_msg: str | None = None) -> Generator[dict, None, None]:
     tpos: tuple[int, int, int] | None = None
     newly_placed = False
@@ -166,38 +161,6 @@ def _craft_item(ex: Executor, state: State, item: str, *, need_table: bool = Tru
         raise Replan(err_msg or f"合成 {item} 后背包数量未增加")
     if tpos is not None and newly_placed:
         yield from reclaim_field_station(ex, state, "crafting_table", tpos, newly_placed=newly_placed)
-def _standable_near(ex: Executor, target: Sequence[float], origin: Sequence[float], radius: int = 3, *, blk: tuple[int, int, int] | None = None, reach: float = STATION_EYE_REACH, fallback_reach: float | None = None) -> tuple[int, int, int] | None:
-    tx, ty, tz = blk if blk is not None else block_cell(target)
-    cells = [(tx + dx, ty + dy, tz + dz) for dy in (0, -1, 1, -2, 2) for dx in range(-radius, radius + 1)
-             for dz in range(-radius, radius + 1) if blk is None or not (dx == 0 and dz == 0 and abs(dy) <= 1)]
-    terrain = SkillTerrain(ex, standing_cells(cells))
-
-    def candidates(max_reach):
-        return [c for c in cells if terrain.is_standable(c)
-                and (blk is None or can_reach_block(ex, _pt(c), blk, reach=max_reach))]
-
-    cands = candidates(reach)
-    if not cands and fallback_reach is not None:
-        cands = candidates(fallback_reach)
-    if cands and terrain.used_section:
-        card_hit("C-489", "群系站位或引诱路点使用分节地形筛选")
-    return min(cands, key=(lambda c: math.dist(_pt(c), origin)) if blk is not None else (lambda c: (math.dist(_pt(c), target), math.dist(_pt(c), origin)))) if cands else None
-def _approach_block(ex: Executor, state: State, target: tuple[int, int, int], *, reach: float = STATION_EYE_REACH) -> Generator[dict, None, dict]:
-    st = state.refresh_status(ex.client, max_age_s=0)
-    if can_reach_block(ex, st, target, reach=reach) and not _overlaps(target, st["pos"]): return st
-    cell = _standable_near(ex, target, st["pos"], 3, blk=target, reach=reach, fallback_reach=DIG_EYE_REACH)
-    if cell is None: raise _env_blocked(f"目标方块 {list(target)} 附近无安全可达站位", "standable_approach", "目标附近 3 格")
-    dest = list(_pt(cell)); yield rec("move_to", ex.move_to(pos=dest, rng=1), pos=dest)
-    st = state.refresh_status(ex.client, max_age_s=0)
-    if eye_to_block_dist(st, target) > DIG_EYE_REACH: raise Replan(f"接近目标方块 {list(target)} 后仍超出眼距")
-    return st
-def _approach_ent(ex: Executor, state: State, ent: dict, *, reach: float = ENTITY_EYE_REACH) -> Generator[dict, None, dict]:
-    st = state.refresh_status(ex.client, max_age_s=0)
-    if eye_to_point_dist(st, ent["pos"]) <= reach: return st
-    cell = _standable_near(ex, ent["pos"], st["pos"], 2)
-    dest = list(_pt(cell)) if cell is not None else [float(v) for v in ent["pos"]]
-    yield rec("move_to", ex.move_to(pos=dest, rng=2), pos=dest)
-    return state.refresh_status(ex.client, max_age_s=0)
 def _find_retreat(ex: Executor, st: dict, away_from: Sequence[float]) -> list[float] | None:
     dest = _find_level_retreat(ex, st["pos"], away_from)
     return list(dest) if dest is not None else None

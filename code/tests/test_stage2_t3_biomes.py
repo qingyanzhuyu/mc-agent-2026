@@ -9,7 +9,7 @@ from unittest.mock import patch
 from mcagent.client import ApiError
 from mcagent.loop.goals import GOAL_MAP, check_item_expr
 from mcagent.runtime import EnvBlocked, Replan, State, _EarlyMoveStall
-from mcagent.skills import landmark_nav
+from mcagent.skills import landmark_nav, t3_biomes, t4_quick_exploits
 from mcagent.skills.buried_landmark import BuriedTravel, is_buried
 from mcagent.skills.landmark_nav import goto_known_landmark_or_biome
 from mcagent.skills.registry import REGISTRY, contract_errors
@@ -499,6 +499,49 @@ class BiomeContractTests(unittest.TestCase):
                 self.assertTrue(cls.blocked(empty_ready))
                 self.assertTrue(cls().verify_done(empty_ready))
         self.assertNotIn("lure_entity", REGISTRY)
+
+    def test_biome_and_quick_block_approaches_keep_dig_reach_and_blocked_evidence(self):
+        target = (8, 64, 3)
+        for module in (t3_biomes, t4_quick_exploits):
+            with self.subTest(module=module.__name__):
+                world = GridWorld(blocks={target: "crafting_table"})
+                ex, state = world.session()
+                with self.assertRaises(EnvBlocked) as caught:
+                    drive(module._approach_block(ex, state, target), ex)
+                self.assertEqual(caught.exception.evidence(), {
+                    "message": "目标方块 [8, 64, 3] 附近无安全可达站位",
+                    "missing_predicate": "standable_approach",
+                    "searched_volume": "目标附近 3 格",
+                    "wake_on": "chunk_moved",
+                })
+                self.assertEqual(ex.acts, [])
+
+                world.blocks[(5, 63, 0)] = "stone"
+                ex, state = world.session()
+                steps = drive(module._approach_block(ex, state, target), ex)
+                self.assertEqual([s["pos"] for s in steps if s["op"] == "move_to"], [[5.5, 64.0, 0.5]])
+
+                world.st["pos"] = [0.5, 64.0, 0.5]
+                real_move = world.move_to
+
+                def stop_one_cell_short(*args, pos, **kwargs):
+                    return real_move(*args, pos=[4.5, 64.0, 0.5], **kwargs)
+
+                with patch.object(world, "move_to", side_effect=stop_one_cell_short):
+                    with self.assertRaisesRegex(Replan, "接近目标方块 .* 后仍超出眼距"):
+                        drive(module._approach_block(ex, state, target), ex)
+
+    def test_biome_and_quick_entity_approaches_keep_supported_stand_and_coordinate_fallback(self):
+        entity = {"pos": [8.5, 66.0, 0.5]}
+        for module in (t3_biomes, t4_quick_exploits):
+            for blocks, expected in (
+                ({(7, 63, 0): "stone"}, [7.5, 64.0, 0.5]),
+                ({}, entity["pos"]),
+            ):
+                with self.subTest(module=module.__name__, blocks=blocks):
+                    ex, state = GridWorld(blocks=blocks).session()
+                    steps = drive(module._approach_ent(ex, state, entity), ex)
+                    self.assertEqual([(s["op"], s["pos"]) for s in steps], [("move_to", expected)])
 
     def test_abort_cleans_up_active_posture(self):
         world = BiomeWorld(

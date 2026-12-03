@@ -229,6 +229,48 @@ class ActionContracts(unittest.TestCase):
         steps = drive(approach_block_cell(ex, state, target), ex)
         self.assertEqual([(s["op"], s["pos"]) for s in steps], [("move_to", [5.5, 64.0, 0.5])])
 
+    def test_block_approach_switches_stands_and_skips_the_failed_stand_next_time(self):
+        origin = [0.5, 64.0, 0.5]
+        target, first, second = (8, 64, 0), (5, 64, 0), (6, 64, 0)
+        world = GridWorld(pos=origin, blocks={
+            target: "stone", (5, 63, 0): "stone", (6, 63, 0): "stone", (4, 64, 0): "water",
+        })
+        ex, state = world.session()
+        real_move = world.move_to
+        first_pos, second_pos = list(cell_point(first)), list(cell_point(second))
+        attempted = []
+
+        def move(*args, pos, **kwargs):
+            attempted.append(pos)
+            if pos == first_pos:
+                raise ApiError("path_not_found", "首选站位无路")
+            return real_move(*args, pos=pos, **kwargs)
+
+        with patch.object(world, "move_to", side_effect=move):
+            drive(approach_block_cell(ex, state, target), ex)
+            self.assertEqual(state.pos, second_pos)
+            self.assertEqual(attempted, [first_pos, second_pos])
+
+            world.st["pos"] = origin
+            drive(approach_block_cell(ex, state, target), ex)
+            self.assertEqual(state.pos, second_pos)
+            self.assertEqual(attempted, [first_pos, second_pos, second_pos])
+
+    def test_block_approach_does_not_try_another_stand_after_damage(self):
+        target = (8, 64, 0)
+        world = GridWorld(blocks={target: "stone", (5, 63, 0): "stone", (6, 63, 0): "stone"})
+        ex, state = world.session()
+        real_move = world.move_to
+
+        def move(*args, **kwargs):
+            world.st["health"] = 15
+            return real_move(*args, **kwargs)
+
+        with patch.object(world, "move_to", side_effect=move) as attempted:
+            with self.assertRaisesRegex(Replan, "安全状态或会话变化抢占"):
+                drive(approach_block_cell(ex, state, target), ex)
+            self.assertEqual(attempted.call_count, 1)
+
     def test_block_approach_keeps_nether_fallback_out_of_arbalistic(self):
         ex, state = GridWorld().session()
         target = (7, 64, 0)
