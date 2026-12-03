@@ -12,6 +12,7 @@ from .base import failure, rec
 from .canopy_escape import CanopyRouteUnavailable, DescendCanopy, _canopy
 from .field import SOLID_SURFACE_STANCE, LocalMoveMiss, move_local, scan_blocks
 from .items import AIR, MINE_WORKSTATION_FLOORS, PASSABLE_COVER, PLACEABLE_BLOCKS, bare
+from .mine_shaft import _same_descent_context
 from .mining import (
     SOLID_SUPPORT, _mine_column_cells, _thin_snow, cuttable_ground_cover, matches_fluid, safe_mine_column,
 )
@@ -177,8 +178,11 @@ def ensure_stable_diamond_stance(
         return status
 
     dimension = bare(status["dimension"])
+    scope, epoch = state.world_scope(), ex._preempt_epoch
 
     def check_start(current):
+        if not _same_descent_context(ex, state, scope, epoch):
+            raise Replan("采钻换位期间角色状态变化或安全抢占")
         if not _grounded_dry_status(current, dimension) or _cell(current["pos"]) != origin:
             raise DiamondStanceUnconfirmed(_UNSAFE_STANCE)
         if before_move is not None:
@@ -200,23 +204,22 @@ def ensure_stable_diamond_stance(
         return checked
 
     floor = _dry_name(mining_block(ex, _above(origin, -1), snapshot=snapshot))
-    descent_miss = ""
+    descent_miss = None
     if (floor and floor not in _STABLE and dimension == "overworld"
             and not is_night_shelter_window(status) and not state.is_in_sealed_shelter()):
         check_start(status)
-        actions = ex.n_actions
         try:
             yield from DescendCanopy().run(ex, state, landing_floors=_STABLE)
         except CanopyRouteUnavailable as exc:
-            if _canopy(floor):
-                card_hit("C-861", "树冠无安全短降路线，挂起本区采钻并让位外迁")
-                raise DiamondStanceBlocked(
-                    f"采钻未确认树冠短降落点：{exc}", missing_predicate="solid_ground",
-                    searched_volume="树冠短阶和安全落点", wake_on="chunk_moved",
-                ) from exc
-            if ex.n_actions != actions:
-                raise DiamondStanceUnconfirmed(f"采钻未确认树冠短降落点：{exc}") from exc
-            descent_miss = f"；短降未找到实底：{exc}"
+            # A partial descent can change the search level and starting column.
+            status = _settled_status(ex, state, dimension)
+            origin = _cell(status["pos"])
+            check_start(status)
+            if _standing(ex, origin, force=True):
+                card_hit("C-863", "短降未报成功，鲜读已确认实底站位")
+                return status
+            descent_miss = exc
+            card_hit("C-863", "树冠短降失败，改查同层半径内实底")
         else:
             checked = _safe_status(ex, state, dimension)
             if not _standing(ex, _cell(checked["pos"])):
@@ -237,15 +240,33 @@ def ensure_stable_diamond_stance(
 
     for stand in candidates:
         if _standing(ex, stand, snapshot=snapshot):
-            checked = yield from move_to_stand(stand)
+            try:
+                checked = yield from move_to_stand(stand)
+            except LocalMoveMiss:
+                if descent_miss is None:
+                    raise
+                check_start(_settled_status(ex, state, dimension))
+                continue
             card_hit("C-531", "起手承重未通过，短移后确认稳定干燥站位")
             return checked
 
-    card_hit("C-531", "附近无稳定站位，按当前脚格挂起采钻")
+    if descent_miss is not None:
+        card_hit("C-863", "短降和同层实底换位均不可用，挂起采钻")
+        if _canopy(floor):
+            card_hit("C-861", "树冠无安全短降路线，挂起本区采钻并让位外迁")
+            raise DiamondStanceBlocked(
+                f"采钻未确认树冠短降落点：{descent_miss}", missing_predicate="solid_ground",
+                searched_volume="树冠短阶和安全落点", wake_on="chunk_moved",
+            ) from descent_miss
+        detail = f"；短降未找到实底：{descent_miss}"
+    else:
+        card_hit("C-531", "附近无稳定站位，按当前脚格挂起采钻")
+        detail = ""
     raise DiamondStanceBlocked(
-        f"钻石线当前站位及 {radius} 格内无稳定干燥地面{descent_miss}",
+        f"钻石线当前站位及 {radius} 格内无稳定干燥地面{detail}",
         missing_predicate=SOLID_SURFACE_STANCE, searched_volume=f"同层半径 {radius} 格",
-        wake_on="cell_or_inventory_changed",
+        wake_on="cooldown" if descent_miss is not None else "cell_or_inventory_changed",
+        retry_after_s=30.0 if descent_miss is not None else 0.0,
     )
 
 

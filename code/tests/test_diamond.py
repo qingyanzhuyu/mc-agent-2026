@@ -13,10 +13,11 @@ from mcagent.planner.skill_choice import validate_choice
 from mcagent.runtime import EnvBlocked, Replan, State
 from mcagent.skills import make
 from mcagent.skills.base import rec
+from mcagent.skills.canopy_escape import CanopyRouteUnavailable, DescendCanopy
 from mcagent.skills.diamond import (
     CraftDiamondGear, MineDiamond, collect_bonus_ores, diamond_armor_equipped, diamond_night_site,
 )
-from mcagent.skills.diamond_site import DIAMOND_ORES, _approach, _safe_status, _standing
+from mcagent.skills.diamond_site import DIAMOND_ORES, DiamondStanceBlocked, _approach, _safe_status, _standing
 from mcagent.skills.field import DropNotCollected, SOLID_SURFACE_STANCE
 from mcagent.skills.mine_return import record_mine_trail, recorded_mine_waypoints, return_to_surface_from_mine
 from mcagent.skills.mine_shaft import (
@@ -463,6 +464,48 @@ class DiamondTests(unittest.TestCase):
                                  [("move_to", (1.5, 15.0, 0.5)), ("dig", ore)])
                 self.assertEqual(state.count("diamond"), 1)
 
+    def test_mine_moves_to_solid_ground_after_canopy_descent_misses(self):
+        stand, ore = (2, 16, 0), (3, 16, 0)
+        for support in ("spruce_leaves", "snow"):
+            with self.subTest(support=support):
+                world = ProspectWorld(start=(0.5, 16, 0.5), blocks={
+                    (0, 15, 0): support, (1, 15, 0): "dirt_path",
+                    (2, 15, 0): "grass_block", ore: "deepslate_diamond_ore",
+                }, exposures={stand: (ore,)})
+                ex, state = world.session()
+                with patch.object(DescendCanopy, "run", side_effect=CanopyRouteUnavailable("短降无落点")):
+                    steps = drive(MineDiamond(count=1), ex, state)
+
+                self.assertEqual([(row["op"], tuple(row["pos"])) for row in steps],
+                                 [("move_to", (2.5, 16.0, 0.5)), ("dig", ore)])
+                self.assertEqual(state.count("diamond"), 1)
+
+    def test_mine_rebases_footing_search_after_partial_canopy_descent(self):
+        lower, stand, ore = (1.5, 15.0, 0.5), (3, 15, 0), (4, 15, 0)
+        world = ProspectWorld(start=(0.5, 16, 0.5), blocks={
+            (0, 15, 0): "spruce_leaves", (1, 14, 0): "spruce_leaves",
+            (2, 14, 0): "grass_block", (3, 14, 0): "grass_block", ore: "deepslate_diamond_ore",
+        }, exposures={stand: (ore,)})
+
+        def descend(ex, state, *, landing_floors):
+            yield rec("move_to", ex.move_to(pos=lower, rng=0), pos=lower)
+            raise CanopyRouteUnavailable("短降未到达实底")
+
+        def move(world, *, pos, **kwargs):
+            world.st["pos"] = list(pos)
+            return {"pos": list(pos)}
+
+        world.queue("move_to", move, ApiError("path_not_found"), move)
+        ex, state = world.session()
+        with patch.object(DescendCanopy, "run", side_effect=descend):
+            steps = drive(MineDiamond(count=1), ex, state)
+
+        self.assertEqual([(row["op"], tuple(row["pos"])) for row in steps], [
+            ("move_to", lower), ("move_to", (2.5, 15.0, 0.5)),
+            ("move_to", (3.5, 15.0, 0.5)), ("dig", ore),
+        ])
+        self.assertEqual(state.count("diamond"), 1)
+
     def test_two_same_cell_stance_failures_cool_only_that_cell_for_120_seconds(self):
         world = ProspectWorld(start=(0.5, 80, 0.5), blocks={(0, 79, 0): "spruce_leaves"}, exposures={})
         ex, state = world.session()
@@ -470,7 +513,7 @@ class DiamondTests(unittest.TestCase):
         with patch("mcagent.skills.diamond.monotonic", return_value=100.0) as clock:
             for cooling in (False, True):
                 skill = MineDiamond(count=1)
-                with self.assertRaisesRegex(Replan, "树冠.*落点"):
+                with self.assertRaisesRegex(DiamondStanceBlocked, "树冠.*落点"):
                     drive(skill, ex, state)
                 skill.mark_failed()
                 self.assertEqual(MineDiamond(count=1).is_cooling(state), cooling)
@@ -503,18 +546,30 @@ class DiamondTests(unittest.TestCase):
         self.assertEqual(tuple(map(floor, steps[0]["pos"])), stand)
         self.assertEqual(state.count("diamond"), 1)
 
-    def test_mine_blocks_on_footing_when_no_stable_stance_in_radius(self):
+    def test_mine_blocks_redispatch_after_failed_descent_without_stable_footing(self):
         world = ProspectWorld(start=(0.5, 19, 0.5), blocks={
-            (0, 18, 0): "dirt_path", (1, 18, 0): "water", (5, 18, 0): "stone",
+            (0, 18, 0): "snow", (1, 18, 0): "water", (5, 18, 0): "stone",
         }, exposures={})
         ex, state = world.session()
+        clock = _Clock()
+        planner = RulePlanner(registry={MineDiamond.name: MineDiamond}, ledger=(), clock=clock)
+        args = {"count": 1}
+        skill = planner._try_make("mine_diamond", args, state)
+        self.assertIsNotNone(skill)
 
-        with self.assertRaises(EnvBlocked) as blocked:
-            drive(MineDiamond(count=1), ex, state)
+        with patch.object(DescendCanopy, "run", side_effect=CanopyRouteUnavailable("短降无落点")):
+            with self.assertRaises(DiamondStanceBlocked) as blocked:
+                drive(skill, ex, state)
 
         self.assertEqual(blocked.exception.missing_predicate, SOLID_SURFACE_STANCE)
-        self.assertEqual(blocked.exception.wake_on, "cell_or_inventory_changed")
         self.assertEqual(ex.acts, [])
+        planner.record_environment_block(skill, blocked.exception, state)
+        clock.advance(29.99)
+        planner.refresh_environment_blocks(state)
+        self.assertIsNone(planner._try_make("mine_diamond", args, state, ignore_cooldown=True))
+        clock.now = 130.0
+        planner.refresh_environment_blocks(state)
+        self.assertIsNotNone(planner._try_make("mine_diamond", args, state))
 
     def test_mine_does_not_relocate_from_hazard_or_unconfirmed_landing(self):
         for status in ({"in_water": True}, {"on_fire": True}, {"on_ground": False}, {"ready": False}):
