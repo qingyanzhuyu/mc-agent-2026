@@ -198,7 +198,8 @@ def _bank_exists(ex, hop: _Hop, origin: Point3, cache: dict[Cell, dict], *, pref
     ))
 
 
-def _next_hop(ex, st, pos: Point3, origin: Point3, rejected: set[Cell], remaining: int) -> _Hop | None:
+def _next_hop(ex, st, pos: Point3, origin: Point3, rejected: set[Cell], remaining: int, *,
+              arrived=_escaped, allow_water=True) -> _Hop | None:
     ox, _, oz = block_cell(origin)
     y = block_cell(pos)[1]
     # Dry hops never rise. A swimming or bank check can read up to y + 3.
@@ -218,7 +219,7 @@ def _next_hop(ex, st, pos: Point3, origin: Point3, rejected: set[Cell], remainin
         wet = swimming and first is None
         hops = _hops(ex, here, origin, cache, swimming=wet,
                      allow_cut=not wet and (first is not None or st.get("on_ground") is True),
-                     allow_water=not wet and left > 1 and st.get("is_day") is True, prefetched=True)
+                     allow_water=allow_water and not wet and left > 1 and st.get("is_day") is True, prefetched=True)
         for hop in sorted(hops, key=lambda h: (h.cell[1], h.cell[::2] == block_cell(here)[::2], len(h.cuts))):
             if hop.cell in seen or (first is None and hop.cell in rejected):
                 continue
@@ -231,7 +232,7 @@ def _next_hop(ex, st, pos: Point3, origin: Point3, rejected: set[Cell], remainin
                 if water is None and _bank_exists(ex, hop, origin, cache, prefetched=True):
                     water = first or hop
                 continue  # Search all dry routes before choosing a shallow-water one.
-            if _escaped(origin, _center(hop.cell), hop.floor):
+            if arrived(origin, _center(hop.cell), hop.floor):
                 return first or hop
             if left > 1 and not wet:
                 seen.add(hop.cell)
@@ -246,6 +247,10 @@ def _check_receipt(receipt: dict) -> None:
         raise Replan("树冠脱困期间切维")
 
 
+class CanopyRouteUnavailable(Replan):
+    """No safe short route from the observed stance."""
+
+
 @register
 class DescendCanopy(Skill):
     name = "descend_canopy"
@@ -256,7 +261,7 @@ class DescendCanopy(Skill):
     def blocked(cls, state):
         return "仅由主循环在会话就绪或连续卡停后核实树冠地形时派发"
 
-    def run(self, ex, state):
+    def run(self, ex, state, *, landing_floors: frozenset[str] | None = None):
         scope, epoch = state.world_scope(), ex._preempt_epoch
 
         def check_context(st):
@@ -266,8 +271,18 @@ class DescendCanopy(Skill):
 
         st = state.refresh_status(ex.client, max_age_s=0)
         origin = feet_pos(st)
-        if not canopy_candidate(ex, state, st):
-            raise Replan("未确认主世界地表树冠或可落地的悬空站位")
+        if landing_floors is None:
+            if not canopy_candidate(ex, state, st):
+                raise Replan("未确认主世界地表树冠或可落地的悬空站位")
+            arrived = _escaped
+        else:
+            # The mining caller has already ruled out stable support at the start.
+            check_context(st)
+            if is_underground_in_mine(ex, state):
+                raise CanopyRouteUnavailable("已知矿道内不执行地表短降")
+
+            def arrived(start, pos, floor):
+                return floor in landing_floors and block_cell(pos) != block_cell(start)
         rejected: dict[Cell, set[Cell]] = {}
         move_failed = False
         for remaining in range(_MAX_HOPS, -1, -1):
@@ -278,7 +293,7 @@ class DescendCanopy(Skill):
             grounded = st.get("on_ground") is True
             if not _wet(st):
                 depth, floor = _below(ex, here, 1 if grounded else _MAX_DROP + 1)
-                if grounded and _escaped(origin, pos, floor):
+                if grounded and arrived(origin, pos, floor):
                     card_hit("C-359", "复核实底落地，确认脱离树冠困点")
                     return
                 if not grounded and (not _solid(floor) or depth - 1 + pos[1] - here[1] > _MAX_DROP):
@@ -286,7 +301,8 @@ class DescendCanopy(Skill):
             if not remaining:
                 break
             tried = rejected.setdefault(here, set())
-            hop = _next_hop(ex, st, pos, origin, tried, remaining)
+            hop = _next_hop(ex, st, pos, origin, tried, remaining,
+                            arrived=arrived, allow_water=landing_floors is None)
             if hop is None:
                 break
             tried.add(hop.cell)
@@ -345,4 +361,5 @@ class DescendCanopy(Skill):
             else:
                 yield rec("move_to", receipt, pos=dest, reason="canopy_landing")
                 _check_receipt(receipt)
-        raise Replan("没有可确认的树冠脱困短阶或安全落点")
+        error = Replan if landing_floors is None else CanopyRouteUnavailable
+        raise error("没有可确认的树冠脱困短阶或安全落点")

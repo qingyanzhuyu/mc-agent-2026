@@ -7,16 +7,18 @@ from dataclasses import dataclass
 from itertools import chain
 import math
 from time import monotonic
+from weakref import WeakKeyDictionary
 
 from ..cardhit import card_hit
 from ..client import ApiError
-from ..runtime import EnvBlocked, Replan, has_equipped_armor
+from ..runtime import EnvBlocked, Replan, State, has_equipped_armor
 from .base import Param, Skill, failure, rec
 from .camp_plan import _PLAIN_STACK_FIELDS, armor_equip_slot_for, empty_slot_count
 from .diamond_site import (
-    CARDINALS, CONTAINERS, DIAMOND_ORES, Cell, _above, _approach, _cell, _center,
+    CARDINALS, CONTAINERS, DIAMOND_ORES, Cell, DiamondStanceBlocked, DiamondStanceUnconfirmed,
+    _above, _approach, _cell, _center,
     _DescentRejection, _dry_name, _in_reach, _nearby, _observe_excavation, _patch_descent_faces,
-    _safe_excavation, _safe_status, _stance_hazard,
+    _safe_excavation, _safe_status, _settled_status, _stance_hazard,
     _standing, _standing_with, ensure_stable_diamond_stance,
 )
 from .field import DropNotCollected, _slot_item, equip_item, mine_block_batch, place_block, scan_blocks
@@ -42,7 +44,9 @@ from .mining import (
 )
 from .mining_terrain import mining_block, mining_blocks, section_mining_blocks
 from .nav import NavRouteBlocked
-from .night_shelter import is_night_shelter_window, safe_for_night_work, shelter_at_stance
+from .night_shelter import (
+    NightShelter, is_night_shelter_window, safe_for_night_work, shelter_at_stance, should_open_shelter,
+)
 from .observations import observe_block, refresh_inventory as _fresh_inventory
 from .ore_ledger import (
     OVERWORLD_ALL_ORES, ore_category,
@@ -55,7 +59,7 @@ from .shelter_work import (
     _seal_cells, mark_shelter_craft_path_blocked, require_shelter_worksite,
     shelter_mining_safety_pause, shelter_seals_intact,
 )
-from .sightline import DIG_EYE_REACH, STATION_EYE_REACH, eye_to_block_dist
+from .sightline import DIG_EYE_REACH, STATION_EYE_REACH, eye_to_block_dist, feet_pos
 from .windows import is_storage_window, take_container_item, window_amount, window_view
 from .workstations import reclaim_field_station
 
@@ -595,7 +599,17 @@ def _require_diamond_shelter_seal(ex, state, shelter, st):
             or not shelter_seals_intact(ex, state, shelter)):
         raise Replan("钻石作业时避难所封口已无法确认")
     if not is_night_shelter_window(st):
-        raise Replan("避难所已到黎明出洞时段")
+        raise DiamondStanceUnconfirmed("避难所已到黎明出洞时段")
+
+
+def _leave_diamond_shelter(ex, state, shelter):
+    if not shelter.get("opening") and not should_open_shelter(state, state.st):
+        raise Replan("尚未确认黎明出洞条件")
+    yield from NightShelter().run(ex, state)
+    status = _settled_status(ex, state, "overworld")
+    if state.get_sealed_shelter() is not None or _cell(status["pos"]) == _cell(shelter["pos"]):
+        raise Replan("尚未确认离开避难坑")
+    return status
 
 
 def _in_primary_workings(state, cell, anchors):
@@ -640,10 +654,28 @@ def _mining_safety_block(state, st) -> str:
     if is_night_shelter_window(st):
         if not diamond_night_site(state, st):
             return "夜间采钻须从已知安全矿道或封口避难坑开始"
-    elif shelter_at_stance(state, st) is not None:
+    elif (shelter := shelter_at_stance(state, st)) is not None and not shelter.get("exit_plan"):
         card_hit("C-778", "白天仍在避难坑，拦截采钻派发")
         return _DAWN_PIT_BLOCK
     return ""
+
+
+_StanceKey = tuple[tuple[str, int, int], Cell]
+_STANCE_COOLDOWN_S = 120.0
+_LAST_STANCE_MISS: WeakKeyDictionary[State, _StanceKey] = WeakKeyDictionary()
+_STANCE_COOLDOWNS: WeakKeyDictionary[State, dict[_StanceKey, float]] = WeakKeyDictionary()
+
+
+def _stance_key(state) -> _StanceKey | None:
+    try:
+        return state.world_scope(), _cell(feet_pos(state.st))
+    except Replan:
+        return None
+
+
+def _stance_cooling(state) -> bool:
+    records = _STANCE_COOLDOWNS.get(state)
+    return bool(records and records.get(_stance_key(state), 0.0) > monotonic())
 
 
 @register
@@ -653,12 +685,14 @@ class MineDiamond(Skill):
     params = {"count": Param(int, "本批目标库存，已有钻石抵扣", default=4, min=1, max=16)}
     goal = "acq:diamond"
     verified = "live"
-    cooldown_s = 30.0  # Keep the ordinary failure backoff for footing changes after dispatch.
+    cooldown_s = 30.0  # Stance misses have a separate local backoff.
 
     @classmethod
     def blocked(cls, state) -> str:
         st = state.snapshot()
         held = state.count("diamond")
+        if _stance_cooling(state):
+            return "同格采钻站位失败冷却，先出洞或换位"
         if reason := _mining_safety_block(state, st):
             if held:
                 card_hit("C-226", "已有钻石不再跳过采钻安全门控")
@@ -674,7 +708,7 @@ class MineDiamond(Skill):
         if missing <= 0:
             return True
         st = state.snapshot()
-        if _mining_safety_block(state, st):
+        if _stance_cooling(state) or _mining_safety_block(state, st):
             return False
         if diamond_mining_supplied(state, missing, bare(st.get("dimension"))):
             return True
@@ -696,6 +730,34 @@ class MineDiamond(Skill):
         return ((pick, 1, "borrow"),)
 
     def run(self, ex, state):
+        self._local_stance_failure = False
+        if _stance_cooling(state) and state.count("diamond") < self.args["count"]:
+            raise Replan("同格采钻站位失败冷却，先出洞或换位")
+        previous = _LAST_STANCE_MISS.pop(state, None)
+        scope, epoch = state.world_scope(), ex._preempt_epoch
+        try:
+            yield from self._mine(ex, state)
+        except (DiamondStanceUnconfirmed, DiamondStanceBlocked):
+            if _same_descent_context(ex, state, scope, epoch) and (key := _stance_key(state)) is not None:
+                self._local_stance_failure = True
+                if previous == key:
+                    now = monotonic()
+                    active = {cell: until for cell, until in _STANCE_COOLDOWNS.get(state, {}).items() if until > now}
+                    active[key] = now + _STANCE_COOLDOWN_S
+                    _STANCE_COOLDOWNS[state] = active
+                    card_hit("C-776", "同格采钻站位失败冷却")
+                else:
+                    _LAST_STANCE_MISS[state] = key
+            raise
+
+    def is_cooling(self, state=None) -> bool:
+        return (state is not None and _stance_cooling(state)) or super().is_cooling(state)
+
+    def mark_failed(self, *, cooldown_s=None) -> None:
+        if not getattr(self, "_local_stance_failure", False):
+            super().mark_failed(cooldown_s=cooldown_s)
+
+    def _mine(self, ex, state):
         deadline = monotonic() + _PROSPECT_BUDGET_S
         shelter = None
         night_work = False
@@ -766,21 +828,38 @@ class MineDiamond(Skill):
             check_budget()
             if (is_night_shelter_window(status) or shelter_at_stance(state, status) is not None
                     or _shelter_trail(state, status)[0] is not None):
-                raise Replan("夜间或封口避难坑采钻前未确认稳定站位，不换位")
+                raise DiamondStanceUnconfirmed("夜间或封口避难坑采钻前未确认稳定站位，不换位")
+
+        status = _settled_status(ex, state, None)
+        if not is_night_shelter_window(status) and (pit := shelter_at_stance(state, status)) is not None:
+            scope, epoch = state.world_scope(), ex._preempt_epoch
+            with closing(_leave_diamond_shelter(ex, state, pit)) as exit_flow:
+                while True:
+                    check_budget()
+                    if not _same_descent_context(ex, state, scope, epoch):
+                        raise Replan("黎明出洞期间角色状态变化或安全抢占")
+                    try:
+                        action = next(exit_flow)
+                    except StopIteration as done:
+                        status = done.value
+                        break
+                    except Replan as exc:
+                        raise DiamondStanceUnconfirmed(f"采钻前黎明出洞未完成：{exc}") from exc
+                    yield action
+            card_hit("C-776", "白天封口坑内按普通矿井起步采钻")
 
         # Nearby loot is allowed in any observed dimension; descent remains Overworld-only.
-        status = yield from ensure_stable_diamond_stance(ex, state, dimension=None, before_move=check_relocation)
+        status = yield from ensure_stable_diamond_stance(
+            ex, state, dimension=None, before_move=check_relocation, status=status,
+        )
         check_budget()
         trail_scope = state.world_scope()
         night_work = is_night_shelter_window(status)
         if night_work and not diamond_night_site(state, status):
             raise Replan("夜间采钻前未确认安全矿道或封口避难坑")
-        shelter = shelter_at_stance(state, status)
+        shelter = shelter_at_stance(state, status) if night_work else None
         shelter_trail, continuation = (), False
         if shelter is not None:
-            if not night_work:
-                card_hit("C-778", "采钻启动时白天仍在避难坑，原地停止")
-                raise Replan(_DAWN_PIT_BLOCK)
             if not _excavatable_shelter(shelter):
                 raise Replan("此类避难所没有可安全下探的封口岩壁")
             status, shelter = require_shelter_worksite(ex, state, excavating=True)
@@ -2185,7 +2264,7 @@ class MineDiamond(Skill):
             return False
         after = _safe_status(ex, state, "overworld")
         if _cell(after["pos"]) != landing or not all(_standing(ex, cell) for cell in path[-2:]):
-            raise Replan("下一级落脚或回程阶梯支撑未确认，停止下探")
+            raise DiamondStanceUnconfirmed("下一级落脚或回程阶梯支撑未确认，停止下探")
         if before_dig is None and any(name.endswith("_ore") for name in names):
             card_hit("C-536", "有矿阶梯关闭挖掘内拾取并确认下阶落脚")
         return dest

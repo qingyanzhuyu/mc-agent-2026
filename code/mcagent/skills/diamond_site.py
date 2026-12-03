@@ -9,12 +9,14 @@ from ..cardhit import card_hit
 from ..client import ApiError
 from ..runtime import EnvBlocked, Replan
 from .base import failure, rec
+from .canopy_escape import CanopyRouteUnavailable, DescendCanopy, _canopy
 from .field import SOLID_SURFACE_STANCE, LocalMoveMiss, move_local, scan_blocks
 from .items import AIR, MINE_WORKSTATION_FLOORS, PASSABLE_COVER, PLACEABLE_BLOCKS, bare
-from .mining import SOLID_SUPPORT, _mine_column_cells, matches_fluid, safe_mine_column
+from .mining import SOLID_SUPPORT, _mine_column_cells, _thin_snow, matches_fluid, safe_mine_column
 from .mining_terrain import has_mining_view, mining_block, mining_blocks, section_mining_blocks
 from .nav import overlaps_player_aabb
-from .sightline import DIG_EYE_REACH, can_reach_block
+from .night_shelter import is_night_shelter_window
+from .sightline import DIG_EYE_REACH, block_center, can_reach_block, feet_pos
 from .voxel_cache import client_get_blocks_batch, has_batch_get_blocks, track_local_mutation
 
 Cell = tuple[int, int, int]
@@ -71,16 +73,49 @@ def _standing_with(read_block, cell: Cell) -> bool:
     floor = _dry_name(read_block(_above(cell, -1)))
     if floor not in _STABLE:
         return False
-    feet = _dry_name(read_block(cell))
-    if feet not in AIR and feet not in PASSABLE_COVER:
+    foot_block = read_block(cell)
+    feet = _dry_name(foot_block)
+    thin_snow = feet == "snow" and _thin_snow(foot_block)
+    if feet not in AIR and feet not in PASSABLE_COVER and not thin_snow:
         return False
     if _dry_name(read_block(_above(cell, 1))) not in AIR:
         return False
+    if thin_snow:
+        card_hit("C-776", "雪层或格边站位确认承重")
     if feet in PASSABLE_COVER:
         card_hit("C-383", "脚格为可通行地被，确认承重和头部净空后允许采钻站位")
     if floor in MINE_WORKSTATION_FLOORS:
         card_hit("C-640", "钻石线核验整格工位承重")
     return True
+
+
+def _edge_support(ex, pos, *, snapshot, force=False) -> Cell | None:
+    """A neighboring full block can support grounded feet straddling a grid edge."""
+    x, y, z = origin = _cell(pos)
+    nearby = [(x + dx, y, z + dz) for dx in (-1, 0, 1) for dz in (-1, 0, 1)
+              if (dx or dz) and overlaps_player_aabb(pos, (x + dx, y, z + dz))]
+    if not nearby:
+        return None
+    floor = _dry_name(mining_block(ex, _above(origin, -1), snapshot=snapshot, force=force))
+    feet = mining_block(ex, origin, snapshot=snapshot, force=force)
+    foot_name = _dry_name(feet)
+    if (not (floor in AIR or _canopy(floor))
+            or not (foot_name in AIR or foot_name in PASSABLE_COVER or (foot_name == "snow" and _thin_snow(feet)))
+            or _dry_name(mining_block(ex, _above(origin, 1), snapshot=snapshot, force=force)) not in AIR):
+        return None
+    snapshot = section_mining_blocks(ex, (_above(cell, dy) for cell in nearby for dy in (-1, 0, 1)), force=force)
+    for cell in sorted(nearby, key=lambda cell: math.dist(pos, block_center(cell))):
+        if _standing(ex, cell, snapshot=snapshot, force=force):
+            return cell
+    return None
+
+
+class DiamondStanceUnconfirmed(Replan):
+    """The actor is not confirmed on a usable footing."""
+
+
+class DiamondStanceBlocked(EnvBlocked):
+    """No usable local footing found during recovery."""
 
 
 _SETTLE_POLLS = 5
@@ -113,27 +148,76 @@ def _settled_status(ex, state, dimension: str | None) -> dict:
         time.sleep(_SETTLE_DELAY_S)
         status = state.refresh_status(ex.client, max_age_s=0)
     if not _grounded_dry_status(status, dimension):
-        raise Replan(_UNSAFE_STANCE)
+        raise DiamondStanceUnconfirmed(_UNSAFE_STANCE)
     return status
 
 
 def _safe_status(ex, state, dimension: str | None = None, *, force=False) -> dict:
     status = _settled_status(ex, state, dimension)
-    if not _standing(ex, _cell(status["pos"]), force=force):
-        raise Replan(_UNSAFE_STANCE)
+    pos = feet_pos(status)
+    cell = _cell(pos)
+    snapshot = section_mining_blocks(ex, (_above(cell, dy) for dy in (-1, 0, 1)), force=force)
+    if not _standing(ex, cell, snapshot=snapshot, force=force):
+        if _edge_support(ex, pos, snapshot=snapshot, force=force) is None:
+            raise DiamondStanceUnconfirmed(_UNSAFE_STANCE)
+        card_hit("C-776", "雪层或格边站位确认承重")
     return status
 
 
 def ensure_stable_diamond_stance(
-    ex, state, dimension: str | None = "overworld", radius: int = 4, *, before_move=None,
+    ex, state, dimension: str | None = "overworld", radius: int = 4, *, before_move=None, status=None,
 ):
     """Recover only a grounded, dry starting stance; never move to settle mid-cut."""
-    status = _settled_status(ex, state, dimension)
-    origin = _cell(status["pos"])
-    if _standing(ex, origin):
+    if status is None:
+        status = _settled_status(ex, state, dimension)
+    pos = feet_pos(status)
+    origin = _cell(pos)
+    snapshot = section_mining_blocks(ex, (_above(origin, dy) for dy in (-1, 0, 1)))
+    if _standing(ex, origin, snapshot=snapshot):
         return status
 
     dimension = bare(status["dimension"])
+
+    def check_start(current):
+        if not _grounded_dry_status(current, dimension) or _cell(current["pos"]) != origin:
+            raise DiamondStanceUnconfirmed(_UNSAFE_STANCE)
+        if before_move is not None:
+            before_move(current)
+
+    def move_to_stand(stand):
+        # The radius is measured between columns, not from the fractional start position.
+        yield from move_local(ex, state, _center(stand), rng=0, max_distance=radius + 1,
+                              retries=0, check_start=check_start)
+        checked = _safe_status(ex, state, dimension)
+        if _cell(checked["pos"]) != stand:
+            raise DiamondStanceUnconfirmed("钻石线短移后未确认在目标站位")
+        return checked
+
+    if (edge := _edge_support(ex, pos, snapshot=snapshot)) is not None:
+        # Mining trails use integer treads. Center over the actual support before cutting.
+        checked = yield from move_to_stand(edge)
+        card_hit("C-776", "雪层或格边站位确认承重")
+        return checked
+
+    floor = _dry_name(mining_block(ex, _above(origin, -1), snapshot=snapshot))
+    descent_miss = ""
+    if (floor and floor not in _STABLE and dimension == "overworld"
+            and not is_night_shelter_window(status) and not state.is_in_sealed_shelter()):
+        check_start(status)
+        actions = ex.n_actions
+        try:
+            yield from DescendCanopy().run(ex, state, landing_floors=_STABLE)
+        except CanopyRouteUnavailable as exc:
+            if _canopy(floor) or ex.n_actions != actions:
+                raise DiamondStanceUnconfirmed(f"采钻未确认树冠短降落点：{exc}") from exc
+            descent_miss = f"；短降未找到实底：{exc}"
+        else:
+            checked = _safe_status(ex, state, dimension)
+            if not _standing(ex, _cell(checked["pos"])):
+                raise DiamondStanceUnconfirmed("短降后未确认实底中心站位，暂缓采钻")
+            card_hit("C-776", "树冠上先下树再起步采钻")
+            return checked
+
     x, y, z = origin
     candidates = sorted(
         ((x + dx, y, z + dz) for dx in range(-radius, radius + 1)
@@ -145,26 +229,15 @@ def ensure_stable_diamond_stance(
         dimension=dimension, force=True,
     )
 
-    def check_start(current):
-        if not _grounded_dry_status(current, dimension) or _cell(current["pos"]) != origin:
-            raise Replan(_UNSAFE_STANCE)
-        if before_move is not None:
-            before_move(current)
-
     for stand in candidates:
         if _standing(ex, stand, snapshot=snapshot):
-            # The radius is measured between columns, not from the fractional start position.
-            yield from move_local(ex, state, _center(stand), rng=0, max_distance=radius + 1,
-                                  retries=0, check_start=check_start)
-            checked = _safe_status(ex, state, dimension)
-            if _cell(checked["pos"]) != stand:
-                raise Replan("钻石线短移后未确认在目标站位")
+            checked = yield from move_to_stand(stand)
             card_hit("C-531", "起手承重未通过，短移后确认稳定干燥站位")
             return checked
 
     card_hit("C-531", "附近无稳定站位，按当前脚格挂起采钻")
-    raise EnvBlocked(
-        f"钻石线当前站位及 {radius} 格内无稳定干燥地面",
+    raise DiamondStanceBlocked(
+        f"钻石线当前站位及 {radius} 格内无稳定干燥地面{descent_miss}",
         missing_predicate=SOLID_SURFACE_STANCE, searched_volume=f"同层半径 {radius} 格",
         wake_on="cell_or_inventory_changed",
     )

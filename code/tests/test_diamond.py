@@ -16,7 +16,7 @@ from mcagent.skills.base import rec
 from mcagent.skills.diamond import (
     CraftDiamondGear, MineDiamond, collect_bonus_ores, diamond_armor_equipped, diamond_night_site,
 )
-from mcagent.skills.diamond_site import DIAMOND_ORES, _approach, _standing
+from mcagent.skills.diamond_site import DIAMOND_ORES, _approach, _safe_status, _standing
 from mcagent.skills.field import SOLID_SURFACE_STANCE
 from mcagent.skills.mine_return import record_mine_trail, recorded_mine_waypoints, return_to_surface_from_mine
 from mcagent.skills.mine_shaft import (
@@ -98,7 +98,7 @@ class ProspectWorld(DiamondWorld):
                                 for i, left in enumerate(self.spare_iron))
         return inv
 
-    def get_block(self, pos):
+    def get_block(self, pos, *, use_cache=True):
         block = super().get_block(pos)
         if block["name"] == "lava":
             block["properties"] = {"level": 0 if pos[2] > 0 else 1}
@@ -388,6 +388,74 @@ class DiamondTests(unittest.TestCase):
                 })
                 ex, _ = world.session()
                 self.assertEqual(_standing(ex, feet), allowed)
+
+    def test_standing_accepts_only_observed_thin_dry_snow(self):
+        feet = tuple(map(floor, START))
+        for props, allowed in (
+            ({"layers": 1}, True), ({"layers": "2"}, True), ({"layers": 3}, False),
+            ({}, False), ({"layers": 1, "waterlogged": "true"}, False),
+        ):
+            with self.subTest(props=props):
+                world = DiamondWorld(blocks={(0, -54, 0): "grass_block"})
+                read = world.get_block
+                ex, _ = world.session()
+                with patch.object(world, "get_block", side_effect=lambda pos: (
+                    {"name": "snow", "properties": props} if tuple(pos) == feet else read(pos)
+                )):
+                    self.assertEqual(_standing(ex, feet), allowed)
+
+    def test_mine_centers_over_verified_support_at_a_negative_grid_edge(self):
+        stand, ore = (0, 16, 0), (1, 16, 0)
+        world = ProspectWorld(start=(-0.2, 16, 0.5), blocks={
+            (0, 15, 0): "grass_block", ore: "deepslate_diamond_ore",
+        }, exposures={stand: (ore,)})
+        ex, state = world.session()
+        self.assertEqual(_safe_status(ex, state, "overworld")["pos"], [-0.2, 16, 0.5])
+
+        steps = drive(MineDiamond(count=1), ex, state)
+
+        self.assertEqual([(row["op"], tuple(row["pos"])) for row in steps],
+                         [("move_to", (0.5, 16.0, 0.5)), ("dig", ore)])
+        self.assertEqual(state.count("diamond"), 1)
+
+    def test_mine_descends_to_solid_ground_before_harvesting(self):
+        stand, ore = (1, 15, 0), (2, 15, 0)
+        for floor_name in ("spruce_leaves", "dirt_path"):
+            with self.subTest(floor=floor_name):
+                world = ProspectWorld(start=(0.5, 19, 0.5), blocks={
+                    (0, 18, 0): floor_name, (1, 14, 0): "dirt", ore: "deepslate_diamond_ore",
+                }, exposures={stand: (ore,)})
+                ex, state = world.session()
+
+                steps = drive(MineDiamond(count=1), ex, state)
+
+                self.assertEqual([(row["op"], tuple(row["pos"])) for row in steps],
+                                 [("move_to", (1.5, 15.0, 0.5)), ("dig", ore)])
+                self.assertEqual(state.count("diamond"), 1)
+
+    def test_two_same_cell_stance_failures_cool_only_that_cell_for_120_seconds(self):
+        world = ProspectWorld(start=(0.5, 80, 0.5), blocks={(0, 79, 0): "spruce_leaves"}, exposures={})
+        ex, state = world.session()
+        planner = RulePlanner(registry={MineDiamond.name: MineDiamond}, ledger=())
+        with patch("mcagent.skills.diamond.monotonic", return_value=100.0) as clock:
+            for cooling in (False, True):
+                skill = MineDiamond(count=1)
+                with self.assertRaisesRegex(Replan, "树冠.*落点"):
+                    drive(skill, ex, state)
+                skill.mark_failed()
+                self.assertEqual(MineDiamond(count=1).is_cooling(state), cooling)
+            self.assertEqual(ex.acts, [])
+            self.assertIsNone(planner._try_make("mine_diamond", {"count": 1}, state, ignore_cooldown=True))
+            self.assertFalse(validate_choice({"skill": "mine_diamond", "args": {"count": 1}}, state)[0])
+            world.st["pos"] = [1.5, 80, 0.5]
+            state.set_status(world.status())
+            self.assertIsNotNone(planner._try_make("mine_diamond", {"count": 1}, state))
+            world.st["pos"] = [0.7, 80, 0.1]
+            state.set_status(world.status())
+            clock.return_value = 219.99
+            self.assertTrue(MineDiamond(count=1).is_cooling(state))
+            clock.return_value = 220.0
+            self.assertIsNotNone(planner._try_make("mine_diamond", {"count": 1}, state))
 
     def test_mine_moves_to_stable_footing_before_harvesting(self):
         start = (0.5, 16, 0.5)
@@ -1359,7 +1427,7 @@ class DiamondTests(unittest.TestCase):
         record_mine_trail(state, (START, landing), scope=state.world_scope(), extend=True, shelter=True)
         return world, ex, state
 
-    def test_daylight_blocks_mining_in_sealed_pit(self):
+    def test_daylight_pit_with_no_exit_plan_blocks_and_cools_without_digging_blindly(self):
         world, ex, state = self._sealed_diamond_pit()
         world.st.update(is_day=True, time_of_day=1000)
         state.set_status(world.status())
@@ -1367,9 +1435,41 @@ class DiamondTests(unittest.TestCase):
 
         self.assertIn("拆封离坑", skill.blocked(state))
         self.assertFalse(skill.can_start(state))
-        with self.assertRaisesRegex(Replan, "拆封离坑"):
-            drive(skill, ex, state)
+        for cooling in (False, True):
+            with self.assertRaisesRegex(Replan, "黎明出洞未完成.*安全出口"):
+                drive(MineDiamond(count=1), ex, state)
+            self.assertEqual(MineDiamond(count=1).is_cooling(state), cooling)
         self.assertEqual(ex.acts, [])
+        self.assertTrue(state.is_in_sealed_shelter())
+
+    def test_daylight_sealed_pit_exits_before_ordinary_diamond_descent(self):
+        world, ex, state = self._sealed_diamond_pit(pick_uses=100)
+        first, exit_cell, landing = (1, -52, 0), (2, -51, 0), (3, -52, 0)
+        ore = (3, -51, 1)
+        cap = (0, -51, 0)
+        world.st.update(is_day=True, time_of_day=600)
+        state.set_status(world.status())
+        state.set_sealed_shelter({
+            **state.get_sealed_shelter(), "entrance": cap, "exit_cells": (first, exit_cell),
+            "exit_plan": {"mode": "dig2", "stand_y": -53, "cap_cell": cap},
+        })
+        for x in (0, 1, 2):
+            for y in (-50, -49):
+                world.blocks.pop((x, y, 0), None)
+        world.blocks.pop(exit_cell)
+        world.blocks[ore] = "deepslate_diamond_ore"
+        world.exposures[landing] = (ore,)
+        skill = MineDiamond(count=1)
+
+        self.assertEqual(skill.blocked(state), "")
+        self.assertTrue(skill.can_start(state))
+        steps = drive(skill, ex, state)
+
+        self.assertEqual([tuple(map(floor, row["pos"])) for row in steps if row["op"] == "move_to"],
+                         [first, exit_cell, landing])
+        self.assertNotIn(cap, world.blocks)
+        self.assertIsNone(state.get_sealed_shelter())
+        self.assertEqual(state.count("diamond"), 1)
 
     def test_daylight_mines_diamonds_in_old_shelter_trail(self):
         world, ex, state = self._daytime_shelter_trail()
