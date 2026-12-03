@@ -9,7 +9,7 @@ from unittest.mock import patch
 from mcagent.loop.engine import LoopConfig, MainLoop
 from mcagent.loop.policy import CampaignPlanner
 from mcagent.runtime import Replan, Safety, SafetyMonitor
-from mcagent.skills.combat_eval import should_relog_clear_hostiles
+from mcagent.skills.combat_eval import observe_active_relog_hostiles, should_relog_clear_hostiles
 from mcagent.skills.safety_escape import EmergencyEscape
 from mcagent.skills.testing import GridWorld, drive
 
@@ -174,6 +174,54 @@ class RelogRockCoverTests(unittest.TestCase):
             with self.subTest(other_hostiles=len(others)):
                 _, ex, state = self.session(witch, *others)
                 self.assertIsNone(should_relog_clear_hostiles(ex, state, None))
+
+    def test_cave_spiders_below_deepslate_do_not_complete_a_pack(self):
+        player_pos = [-5.5, 1.0, -25588.6]
+        positions = ([-6.3, -0.5, -25581], [-16, -5, -25593.8], [-16.5, -5, -25592.8])
+        mobs = [
+            {"id": eid, "name": "cave_spider", "type": "hostile", "pos": pos,
+             "dist": math.dist(player_pos, pos)}
+            for eid, pos in enumerate(positions, 1)
+        ]
+        world = CanopyWorld(*mobs, pos=player_pos, health=19.26)
+        world.blocks.update({
+            (x, 0, z): "deepslate" for x in range(-17, -3) for z in range(-25595, -25579)
+        })
+        # A wall also blocks the near-level spider, which must still be counted.
+        world.blocks.update({(-6, y, -25586): "deepslate" for y in (1, 2)})
+        ex, state = world.session()
+        self.assertEqual([mob["id"] for mob in observe_active_relog_hostiles(ex, state)], [1])
+        self.assertIsNone(should_relog_clear_hostiles(ex, state, None))
+
+    def test_non_phasing_hostiles_four_blocks_below_or_above_are_filtered(self):
+        for name, y, rock_y in (("skeleton", 57, 60), ("zombie", 65, 63)):
+            with self.subTest(name=name):
+                mob = {**hostile(name, 0, dist=4.5), "pos": [2.5, y, 0.5]}
+                world, ex, state = self.session(mob, covered=False)
+                world.blocks.update({(x, rock_y, 0): "deepslate" for x in range(3)})
+                self.assertIsNone(should_relog_clear_hostiles(ex, state, None, escape_failed=True))
+
+    def test_cave_spider_with_a_clear_sightline_still_triggers(self):
+        for y, cover_y in ((61, None), (56, 59), (56, 61)):
+            with self.subTest(y=y, cover_y=cover_y):
+                mob = {**hostile("cave_spider", 0, dist=math.hypot(5, y - 61)), "pos": [5.5, y, 0.5]}
+                world, ex, state = self.session(mob, covered=False)
+                if cover_y is not None:
+                    # The block covers only the lower ray at Y=59 or only the upper at Y=61.
+                    world.blocks[(2, cover_y, 0)] = "deepslate"
+                trigger = should_relog_clear_hostiles(ex, state, None, escape_failed=True)
+                self.assertEqual((trigger.reason, trigger.threat), ("escape_failed", "cave_spider"))
+
+    def test_confirmed_cave_spider_attacker_is_not_filtered_by_rock(self):
+        mob = {**hostile("cave_spider", 0, dist=5.4), "pos": [2.5, 56, 0.5]}
+        world, ex, state = self.session(mob)
+        self.assertIsNone(should_relog_clear_hostiles(ex, state, None, escape_failed=True))
+        state.drain(world)
+        world.hurt.append({"seq": 1, "type": "hurt", "damage": 2, "source": "mob_attack",
+                           "source_entity": {"id": mob["id"], "name": mob["name"]}})
+        state.drain(world)
+        trigger = should_relog_clear_hostiles(ex, state, None, escape_failed=True)
+        self.assertEqual((trigger.reason, trigger.threat), ("escape_failed", "cave_spider"))
 
     def test_clear_shot_still_triggers_at_same_level_or_across_open_gap(self):
         for pos in ([3.5, 61, 0.5], [2.5, 56, 0.5]):

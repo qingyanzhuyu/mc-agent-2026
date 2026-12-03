@@ -326,7 +326,7 @@ def _relog_is_day(state: "State") -> Optional[bool]:
 
 def _relog_hostile_blocked(ex: "Executor", st: Mapping, mob: Mapping) -> bool:
     name = mob["name"]
-    if name not in NEVER_MELEE_MOBS or name in _RELOG_THROUGH_COVER_MOBS:
+    if name in _RELOG_THROUGH_COVER_MOBS:
         return False
     if name == "creeper" and mob["dist"] <= 4.5:
         return False
@@ -356,7 +356,10 @@ def observe_active_relog_hostiles(ex: "Executor", state: "State") -> list[dict[s
             if name in _RELOG_NEUTRAL_MOBS or (name == "spider" and is_day is not False):
                 continue
             if _relog_hostile_blocked(ex, st, mob):
-                card_hit("C-717", "异层高危怪被整块地形遮挡，不计入重连威胁")
+                if name in NEVER_MELEE_MOBS:
+                    card_hit("C-717", "异层高危怪被整块地形遮挡，不计入重连威胁")
+                else:
+                    card_hit("C-868", "异层敌怪的双视线均被整块地形遮挡，不计入重连威胁")
                 continue
         active.append(mob)
     return active
