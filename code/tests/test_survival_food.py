@@ -101,6 +101,72 @@ class TestFurnacePlacement(unittest.TestCase):
         self.assertEqual(skill.verify_done(state), "")
 
 
+class TestCookingOutput(unittest.TestCase):
+    def test_takes_unleased_furnace_output_even_though_input_and_fuel_are_empty(self):
+        pos = (2, 64, 0)
+        world = FoodWorld(blocks={pos: "furnace"}, items={"mutton": 1, "coal": 1})
+        world.furnace["output"] = [{"name": "cooked_beef", "count": 1}]
+        ex, state = world.session()
+        skill = GatherFood(target_cooked=2, cook=True, hunt=False)
+        self.assertTrue(skill.can_start(state))
+        self.assertIsNone(lease_book_for(state).get_lease(pos))
+
+        drive(skill, ex, state)
+
+        actions = [req for op, req in world.calls if op == "window_act"]
+        self.assertEqual(actions, [{
+            "target": {"pos": list(pos)},
+            "ops": [{"op": "take", "from": "output", "item": "cooked_beef", "count": 1}],
+        }])
+        self.assertEqual(state.count("cooked_beef"), 1)
+        self.assertEqual(skill.verify_done(state), "")
+
+    def test_takes_smoker_output_without_touching_occupied_input(self):
+        class SmokerWorld(FoodWorld):
+            def window_view(self, target, *, stop_on=None):
+                view = super().window_view(target, stop_on=stop_on)
+                view["window"] = "smoker"
+                return view
+
+        pos = (2, 64, 0)
+        world = SmokerWorld(blocks={pos: "smoker"}, items={"mutton": 1, "coal": 1})
+        world.furnace["input"] = [{"name": "chicken", "count": 1}]
+        world.furnace["output"] = [{"name": "cooked_beef", "count": 1}]
+        ex, state = world.session()
+        skill = GatherFood(target_cooked=2, cook=True, hunt=False)
+        self.assertTrue(skill.can_start(state))
+
+        drive(skill, ex, state)
+
+        actions = [req for op, req in world.calls if op == "window_act"]
+        self.assertEqual(actions, [{
+            "target": {"pos": list(pos)},
+            "ops": [{"op": "take", "from": "output", "item": "cooked_beef", "count": 1}],
+        }])
+        self.assertEqual(world.furnace, {
+            "input": [{"name": "chicken", "count": 1}], "fuel": [], "output": [],
+        })
+        self.assertEqual(state.count("cooked_beef"), 1)
+        self.assertEqual(skill.verify_done(state), "")  # A verified pickup counts even below target.
+
+    def test_window_receipt_alone_does_not_count_as_pickup(self):
+        world = FoodWorld(blocks={(2, 64, 0): "furnace"}, items={"mutton": 1, "coal": 1})
+        world.furnace["output"] = [{"name": "cooked_beef", "count": 1}]
+        ex, state = world.session()
+        skill = GatherFood(target_cooked=2, cook=True, hunt=False)
+        receipt = {
+            "done": [{"op": "take", "from": "output", "took": {"cooked_beef": 1}}],
+            "window": {"window": "furnace", "sections": {"input": [], "fuel": [], "output": []}},
+        }
+
+        with patch.object(world, "window_act", return_value=receipt), patch("mcagent.skills.windows.sleep"):
+            with self.assertRaisesRegex(Replan, "背包未确认收到"):
+                drive(skill, ex, state)
+
+        self.assertEqual(state.count("cooked_beef"), 0)
+        self.assertNotEqual(skill.verify_done(state), "")
+
+
 class TestStaticHunting(unittest.TestCase):
     def test_refreshes_moving_prey_and_uses_two_short_coordinate_moves(self):
         world = MovingCowWorld([10.5, 64, 0.5])

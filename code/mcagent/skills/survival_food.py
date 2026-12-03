@@ -879,10 +879,14 @@ class GatherFood(Skill):
             win = bare(view.get("window"))
             if win not in _FOOD_STATIONS:
                 continue
+            existing_output = next((item for slot in window_section(view, "output")
+                                    if (item := bare(slot.get("name"))) in COOKED_FOODS), "")
             used = False
-            if (out := window_amount(view, "output", cooked_item)) > 0:
-                view = (yield from _take_output(ex, state, target, win, cooked_item, out, view))["view"]
-                _refresh_inv(ex, state)
+            if existing_output and (out := window_amount(view, "output", existing_output)) > 0:
+                view = (yield from _take_output(ex, state, target, win, existing_output, out, view))["view"]
+                if existing_output != cooked_item:
+                    card_hit("C-796", "熟食炉有产物先取出")
+                    return  # Confirmed food in the bag; don't risk another batch masking that progress.
                 used = True
             if any(bare(s.get("name")) != cooked_item for s in window_section(view, "output")):
                 continue

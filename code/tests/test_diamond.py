@@ -899,7 +899,7 @@ class DiamondTests(unittest.TestCase):
         return world
 
     def test_shallow_descent_fills_cave_face_before_first_cut(self):
-        for hazard in ("air", "cave_air", "lava", "water"):
+        for hazard in ("air", "cave_air"):
             with self.subTest(hazard=hazard):
                 world = self._blocked_stair_world(fill=32, hazard=hazard)
                 ex, state = world.session()
@@ -918,6 +918,74 @@ class DiamondTests(unittest.TestCase):
                 self.assertEqual(ex.acts, ["place", "dig", "dig", "move_to"])
                 self.assertEqual(world.blocks[2, 61, 0], "cobblestone")
                 self.assertEqual(tuple(map(floor, state.pos)), (1, 59, 0))
+
+    def _fluid_stair_world(self, *, fill, fluid="water"):
+        world = self._blocked_stair_world(y=49, fill=fill, hazard="stone")
+        world.st["pos"][0] = 0.65
+        for dx, dz in ((-1, 0), (0, -1), (0, 1)):
+            for y in (47, 48, 49):
+                world.blocks[dx, y, dz] = "bedrock"
+        # The upper cut is wet as well as its faces. Level 0 sources must be
+        # placed before the flowing water, even though the cut comes first in the scan.
+        cuts_and_faces = {(1, 50, 0): 2, (2, 50, 0): 0, (1, 50, 1): 0, (1, 50, -1): 0}
+        for cell in cuts_and_faces:
+            world.blocks[cell] = fluid
+        get_block = world.get_block
+
+        def block_with_level(pos, *, use_cache=True):
+            block = get_block(pos, use_cache=use_cache)
+            if block["name"] == fluid:
+                block["properties"] = {"level": cuts_and_faces[tuple(pos)]}
+            return block
+
+        world.get_block = block_with_level
+        return world
+
+    def test_water_sources_are_plugged_before_flow_and_descent(self):
+        world = self._fluid_stair_world(fill=4)
+        ex, state = world.session()
+
+        def first_stair():
+            with closing(MineDiamond(count=1).run(ex, state)) as flow:
+                for step in flow:
+                    yield step
+                    if state.pos[1] < 49:
+                        return
+
+        steps = drive(first_stair(), ex)
+        self.assertEqual(steps[0]["result"]["reasons"]["east"], "cut_fluid")
+        self.assertEqual(ex.acts, ["place"] * 4 + ["dig"] * 3 + ["move_to"])
+        plugged = [tuple(step["pos"]) for step in steps if step["op"] == "place"]
+        self.assertEqual(set(plugged[:3]), {(2, 50, 0), (1, 50, 1), (1, 50, -1)})
+        self.assertEqual(plugged[3], (1, 50, 0))
+        self.assertTrue(all(world.blocks[cell] == "cobblestone" for cell in plugged[:3]))
+        self.assertEqual(world.st["pos"], [1.5, 48.0, 0.5])
+
+    def test_descends_after_covering_lava_beyond_two_solid_blocks(self):
+        world = self._blocked_stair_world(y=49, fill=1, hazard="stone")
+        world.st["pos"][0] = 0.2
+        world.blocks.update({(1, 49, 0): "air", (2, 49, 0): "air", (2, 48, 0): "lava"})
+        ex, state = world.session()
+        origin = (0, 49, 0)
+        steps = drive(MineDiamond(count=1)._down_step(
+            ex, state, origin, [origin], {(-1, 0), (0, -1), (0, 1)}, (1, 0),
+            lambda *args, **kwargs: None,
+        ), ex)
+        self.assertEqual(steps[0]["result"]["reasons"]["east"], "face_fluid")
+        self.assertEqual(ex.acts, ["place", "dig", "move_to"])
+        self.assertEqual(world.blocks[2, 48, 0], "cobblestone")
+        self.assertEqual(world.st["pos"], [1.5, 48.0, 0.5])
+
+    def test_descent_preserves_shaft_without_fluid_isolation_or_plug_stock(self):
+        for fill, fluid in ((4, "lava"), (0, "water")):
+            with self.subTest(fluid=fluid):
+                world = self._fluid_stair_world(fill=fill, fluid=fluid)
+                ex, state = world.session()
+                with self.assertRaises(EnvBlocked) as blocked:
+                    drive(MineDiamond(count=1), ex, state)
+                self.assertIn("保留现有井道待续挖", str(blocked.exception))
+                self.assertEqual(ex.acts, [])
+                self.assertEqual(world.blocks[1, 50, 0], fluid)
 
     def test_descent_patches_air_support_but_not_over_lava(self):
         for below in ("stone", "lava"):
@@ -947,14 +1015,14 @@ class DiamondTests(unittest.TestCase):
                     self.assertEqual(ex.acts, ["place", "move_to"])
                     self.assertEqual(world.blocks[1, 58, 0], "cobblestone")
 
-    def test_unconfirmed_lava_cover_never_authorizes_a_dig(self):
-        world = self._blocked_stair_world(fill=32, hazard="lava")
+    def test_unconfirmed_water_plug_never_authorizes_a_dig(self):
+        world = self._blocked_stair_world(fill=32, hazard="water")
         world.queue("place", *[{"placed": "cobblestone"}] * 4)  # The world stays unchanged.
         ex, state = world.session()
         with self.assertRaises(EnvBlocked):
             drive(MineDiamond(count=1), ex, state)
         self.assertEqual(ex.acts, ["place"] * 4)
-        self.assertEqual(world.blocks[2, 61, 0], "lava")
+        self.assertEqual(world.blocks[2, 61, 0], "water")
 
     def test_unfillable_shallow_stair_reasons_reach_step_log_and_environment_block(self):
         world = self._blocked_stair_world()
@@ -1465,15 +1533,16 @@ class DiamondTests(unittest.TestCase):
                          [(1, 10, 0), (2, 9, 0)])
         self.assertEqual(state.count("diamond"), 1)
 
-    def test_night_shaft_wont_cut_into_water(self):
+    def test_night_shaft_plugs_water_before_mining_a_dry_enclosed_tread(self):
         world, ex, state = self._night_shaft()
-        world.blocks.update(dict.fromkeys(((1, 10, 0), (-1, 10, 0), (0, 10, -1), (0, 10, 1)), "water"))
-        world.items["cobblestone"] = 4
+        world.blocks.update({(1, 11, 0): "water", (-1, 8, 0): "bedrock",
+                             (0, 8, -1): "bedrock", (0, 8, 1): "bedrock"})
+        world.items["cobblestone"] = 1
 
-        with self.assertRaises(EnvBlocked):
-            drive(MineDiamond(count=1), ex, state)
-
-        self.assertEqual(ex.acts, [])
+        steps = drive(MineDiamond(count=1), ex, state)
+        self.assertEqual(ex.acts[:5], ["place", "dig", "dig", "dig", "move_to"])
+        self.assertEqual(next(step["pos"] for step in steps if step["op"] == "place"), [1, 11, 0])
+        self.assertEqual(state.count("diamond"), 1)
 
     def test_night_shaft_stops_between_fallback_cuts_if_hostile_approaches(self):
         world, ex, state = self._night_shaft()

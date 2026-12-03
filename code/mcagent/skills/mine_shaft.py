@@ -28,9 +28,9 @@ from .mining import (
     low_conservation_pick_budget, matches_fluid, restock_conservation_pick, safe_mine_column, under_feet,
 )
 from .mining_terrain import (
-    MINING_PROBE_MAX_AGE_S, has_mining_view, mining_blocks, mining_name, mining_names, section_mining_blocks,
+    MINING_PROBE_MAX_AGE_S, has_mining_view, mining_block, mining_blocks, mining_name, mining_names, section_mining_blocks,
 )
-from .nav import NavRouteBlocked, _move_hop, is_hop_cluster_blocked, move_segmented
+from .nav import NavRouteBlocked, _move_hop, is_hop_cluster_blocked, move_segmented, overlaps_player_aabb
 from .observations import fire_landing_blocked
 from .ore_ledger import (
     _hurt as _ore_sweep_hurt,
@@ -67,6 +67,10 @@ _GRAVITY_OR_UTILITY_BLOCKS: frozenset[str] = frozenset({
     "crafting_table", "chest", "anvil", "chipped_anvil", "damaged_anvil",
 })
 _FACES: tuple[Cell, ...] = ((1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0, -1))
+_PLUG_WATER = WATER_BLOCKS - {"bubble_column"}
+_PLUG_LAVA = frozenset({"lava", "flowing_lava"})
+_PLUG_FLUIDS = _PLUG_WATER | _PLUG_LAVA
+_DESCENT_PLUG_BLOCKS = ("cobblestone", "cobbled_deepslate", "dirt")
 _DIG_FAIL_CODES = frozenset({"dig_unconfirmed", "out_of_reach", "protected_region"})
 _BONUS_NAV_MISSES = frozenset((*NAV_FAIL_CODES, "timeout", "read_timeout", "out_of_reach"))
 _ENTRY_CATEGORY = "mine_shaft_entry"
@@ -931,20 +935,112 @@ def _detour_check(
             return True, d
     return None
 
+
+def _lava_plug_isolated(ex: Executor, status: Mapping[str, Any], origin: Cell, cell: Cell) -> bool:
+    # Do not cover lava below the player's footprint, even across an intact floor.
+    if overlaps_player_aabb(status["pos"], (cell[0], origin[1], cell[2])):
+        return False
+    # Require two consecutive full, dry blocks on the low line from footing to lava.
+    # This barrier is separate from the sightline used to place against the exposed face.
+    between = voxel_line_cells(status["pos"], block_center(cell))[1:-1]
+    if len(between) < 2:
+        return False
+    blocks = mining_blocks(ex, between, force=True)
+    solids = (bare(blocks[c].get("name")) in _SOLID_ENCLOSURE and not matches_fluid(blocks[c])
+              for c in between)
+    return any(a and b for a, b in pairwise(solids))
+
+
+def plug_descent_fluids(
+    ex: Executor, state: State, origin: Cell, landing: Cell, *,
+    protected: Collection[Cell], max_blocks: int, guard: Callable[[Mapping[str, Any], Cell], bool] | None,
+) -> Generator[dict, None, set[str] | None]:
+    """Replace liquid in the three cuts or their six-neighbor envelope without moving."""
+    scope, epoch = state.world_scope(), ex._preempt_epoch
+    state.refresh_inventory(ex.client)
+    stock = sum(state.count(item) for item in _DESCENT_PLUG_BLOCKS)
+    if max_blocks <= 0 or not stock:
+        return None
+    blocks = mining_blocks(ex, _mine_column_cells(landing), force=True)
+    targets = [(cell, name) for cell, block in blocks.items()
+               if (name := bare(block.get("name"))) in _PLUG_FLUIDS]
+    if len(targets) > min(stock, max_blocks) or any(cell in protected for cell, _ in targets):
+        return None
+
+    def current_stance():
+        status, here = _cur_cell(ex, state)
+        if not _same_descent_context(ex, state, scope, epoch):
+            raise Replan("下探封堵期间中断或切换维度")
+        if here != origin or not _grounded_dry(status) or not dry_footing(ex, origin, SOLID_SUPPORT):
+            return None
+        return status
+
+    if not targets:
+        return set()
+    status = current_stance()
+    if status is None:
+        return None
+    if any(not _lava_plug_isolated(ex, status, origin, cell) for cell, name in targets if name in _PLUG_LAVA):
+        return None
+    targets.sort(key=lambda target: (
+        target[1] != "water" or str((blocks[target[0]].get("properties") or {}).get("level")) != "0",
+        -eye_to_block_dist(status, target[0]),
+    ))
+    plugged = set()
+    for cell, original in targets:
+        if (status is None or (guard is not None and not guard(status, cell))
+                or overlaps_player_aabb(status["pos"], cell)):
+            return None
+        name = bare(mining_block(ex, cell, force=True).get("name"))
+        liquid = _PLUG_WATER if original in _PLUG_WATER else _PLUG_LAVA
+        if name in AIR - {"void_air"} or name in SOLID_SUPPORT:
+            continue  # The source plug may have drained this flow. The caller rechecks the full cut.
+        if (name not in liquid
+                or (liquid == _PLUG_LAVA and not _lava_plug_isolated(ex, status, origin, cell))
+                or not can_reach_block(ex, status, cell, reach=PLACE_EYE_REACH,
+                                       passable=AIR | _PLUG_WATER, reject_waterlogged=True)):
+            return None
+        item = next((item for item in _DESCENT_PLUG_BLOCKS if state.count(item)), None)
+        if item is None:
+            return None
+        pos = list(cell)
+        kind = "water" if liquid == _PLUG_WATER else "lava"
+        try:
+            with track_local_mutation(ex, state, cell, kind="fluid"):
+                receipt = ex.place(item, pos=pos, stop_on=("hurt", "death"), retries=0)
+        except Replan as exc:
+            if _is_preemption(exc):
+                raise
+            yield rec("place", pos=pos, item=item, reason=f"plug_{kind}", error_code=failure(exc)[0])
+            return None
+        yield rec("place", receipt, pos=pos, item=item, reason=f"plug_{kind}")
+        if receipt.get("interrupted_by") or receipt.get("dimension_changed"):
+            raise Replan("下探封堵期间中断或切换维度")
+        status = current_stance()
+        if status is None or bare(mining_block(ex, cell, force=True).get("name")) != item:
+            return None
+        plugged.add(kind)
+        state.refresh_inventory(ex.client)
+    return plugged
+
+
 def plug_or_detour_water(
     ex: Executor, state: State, origin: Sequence[int], heading: tuple[int, int], *,
     solid: frozenset[str] = SOLID_SUPPORT, allowed_picks: frozenset[str] = STONE_OR_BETTER_PICKS,
     visited: Collection[tuple[int, int]] = (), excluded_cols: Collection[tuple[int, int]] = (),
+    plug: bool = True,
 ) -> Generator[dict, None, tuple[bool, tuple[int, int]]]:
     """遇水先封堵，失败则侧向开凿 1–2 格，避开已走或已封堵的 (x, z) 列。"""
     ox, oy, oz = int(origin[0]), int(origin[1]), int(origin[2])
     dx, dz = int(heading[0]), int(heading[1])
     fwd_col = [ox + dx, oy - 1, oz + dz]
-    probe = [(ox + dx, oy - 1 + dy, oz + dz) for dy in (0, 1, 2, -1)]
-    st = state.refresh_status(ex.client, max_age_s=0) or {}
-    dim, stance = str(st.get("dimension") or "overworld"), (st if st.get("pos") is not None else state.pos)
-    blocks = mining_blocks(ex, probe, state=state, dimension=dim)
-    water_cells = [list(c) for c in probe if matches_fluid(blocks.get(c), WATER_BLOCKS)]
+    water_cells = []
+    if plug:
+        probe = [(ox + dx, oy - 1 + dy, oz + dz) for dy in (0, 1, 2, -1)]
+        st = state.refresh_status(ex.client, max_age_s=0) or {}
+        dim, stance = str(st.get("dimension") or "overworld"), (st if st.get("pos") is not None else state.pos)
+        blocks = mining_blocks(ex, probe, state=state, dimension=dim)
+        water_cells = [list(c) for c in probe if matches_fluid(blocks.get(c), WATER_BLOCKS)]
     if water_cells and (blk := _choose_plug_block(ex, state)) is not None:
         for wpos in water_cells:
             if eye_to_block_dist(stance, wpos) > PLACE_EYE_REACH:

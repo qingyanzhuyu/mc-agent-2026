@@ -36,7 +36,7 @@ from .mine_shaft import (
     DEEP_SHAFT_MAX_Y, DEEP_SHAFT_MIN_DROP, DIAMOND_LAYER_Y, _same_descent_context,
     HERRINGBONE_RIB_SPACING, BranchProgress,
     branch_mine_level, column_has_water, column_touches_natural_cave, cool_shaft_entry,
-    horizontal_step, navigate_to_shaft, plug_or_detour_water, remember_shaft_descent,
+    horizontal_step, navigate_to_shaft, plug_descent_fluids, plug_or_detour_water, remember_shaft_descent,
     safe_horizontal_cell, saved_shaft_route, shaft_entry_cooling, shaft_entry_recently_blocked, shaft_waypoints,
 )
 from .mining import (
@@ -1314,6 +1314,15 @@ class MineDiamond(Skill):
 
         def down_step(origin, heading, *, recover_water=True, ore_hint=None, directions=None):
             nonlocal mark_shaft_air
+            guarded_night = night_work
+
+            def guard_fluid_patch(status, target):
+                check_budget()
+                check_worksite(status)
+                if not same_prospect():
+                    raise Replan("下探封堵期间角色状态变化或安全抢占")
+                return guarded_night == night_work and (target[0], target[2]) not in shelter_columns
+
             descent_reasons.clear()
             patch_allowed = shelter is None and not night_work and origin[1] > -54
             patch_air = ({_above(cell, dy) for cell in chain(path, shaft_route if resume_shallow else ())
@@ -1326,7 +1335,7 @@ class MineDiamond(Skill):
                 known_air=known_work_air() if night_work else None,
                 allow_cave_fallback=night_shaft, recover_water=recover_water, ore_hint=ore_hint,
                 reasons=descent_reasons, patch_guard=guard_day_patch if patch_allowed else None,
-                patch_air=patch_air,
+                patch_air=patch_air, fluid_guard=guard_fluid_patch,
                 directions=directions,
             )
             if step and _cell(step)[1] < origin[1] and mark_shaft_air:
@@ -2392,7 +2401,7 @@ class MineDiamond(Skill):
         self, ex, state, origin, path, visited_columns, heading, prospect_lava, *,
         recover_water=True, exit_reserve=None, before_dig=None, ore_preserved=None,
         known_air=None, allow_cave_fallback=False, before_action=None, ore_hint=None,
-        reasons=None, patch_guard=None, patch_air=None,
+        reasons=None, patch_guard=None, patch_air=None, fluid_guard=None,
         directions=None,
     ):
         x, y, z = origin
@@ -2484,46 +2493,73 @@ class MineDiamond(Skill):
                 safe_dirs.clear()
         card_hit("C-775", "记录下探四向否决原因")
         yield rec("descent_blocked", {"y": y, "reasons": reasons.copy()})
-        if patch_guard is not None:
-            remaining = _MAX_STAIR_PATCH
-            for dx, dz in dirs:
-                if (dx, dz) not in rejected or not rejected[dx, dz].repairs:
+        remaining = _MAX_STAIR_PATCH
+        fluid_vetoes = ("cut_fluid", "face_fluid")
+
+        def bounded_patch(flow):
+            nonlocal remaining
+            with closing(flow):
+                while True:
+                    try:
+                        action = next(flow)
+                    except StopIteration as done:
+                        return done.value
+                    remaining -= 1
+                    yield action
+
+        for dx, dz in dirs:
+            prior = rejected.get((dx, dz))
+            if remaining == 0 or prior is None or not (prior.repairs or prior.reason in fluid_vetoes):
+                continue
+            landing = (x + dx, y - 1, z + dz)
+            if ore_hint is not None and ore_hint in (landing, _above(landing, -1)):
+                continue
+            issue = _DescentRejection()
+            observed = probe(landing, issue=issue, force=True)
+            fluid_recovery = issue.reason in fluid_vetoes or (observed is not None and prior.reason in fluid_vetoes)
+            plugged = ()
+            if observed is None and fluid_recovery:
+                protected = {_above(cell, dy) for cell in {origin, *path} for dy in (-1, 0, 1)}
+                protected.update(patch_air or known_air or ())
+                plugged = yield from bounded_patch(plug_descent_fluids(
+                    ex, state, origin, landing, protected=protected, max_blocks=remaining, guard=fluid_guard,
+                ))
+                if plugged is None:
                     continue
-                landing = (x + dx, y - 1, z + dz)
-                if ore_hint is not None and ore_hint in (landing, _above(landing, -1)):
+                observed = probe(landing, force=True)
+            elif observed is None and patch_guard is not None and 0 < len(issue.repairs) <= remaining:
+                if (yield from bounded_patch(_patch_descent_faces(
+                    ex, state, origin, landing, issue.repairs, guard=patch_guard,
+                ))):
+                    observed = probe(landing, issue=_DescentRejection(), force=True)
+            if observed is None:
+                continue
+            if fluid_recovery:
+                if fluid_guard is not None and not fluid_guard(_safe_status(ex, state, "overworld"), landing):
                     continue
-                issue = _DescentRejection()
-                observed = probe(landing, issue=issue, force=True)
-                if observed is None and 0 < len(issue.repairs) <= remaining:
-                    with closing(_patch_descent_faces(
-                        ex, state, origin, landing, issue.repairs, guard=patch_guard,
-                    )) as flow:
-                        while True:
-                            try:
-                                action = next(flow)
-                            except StopIteration as done:
-                                if done.value:
-                                    observed = probe(landing, issue=_DescentRejection(), force=True)
-                                break
-                            remaining -= 1
-                            yield action
-                if observed is None:
+                if enclosed and column_touches_natural_cave(ex, landing, prev_cell=origin, known_air=known_air):
                     continue
-                if not patch_guard(_safe_status(ex, state, "overworld")):
-                    break
-                try:
-                    step = yield from self._cut_descent(
-                        ex, state, origin, path, visited_columns, landing, prospect_lava,
-                        initial_observed=observed,
-                    )
-                except MineStepUnsafe as exc:
-                    if exc.stage == "move" or _cell(_safe_status(ex, state, "overworld")["pos"]) != origin:
-                        raise
-                    continue
-                if step is not None:
-                    if step is not False and issue.repairs:
+            elif patch_guard is not None and not patch_guard(_safe_status(ex, state, "overworld")):
+                break
+            try:
+                step = yield from self._cut_descent(
+                    ex, state, origin, path, visited_columns, landing, prospect_lava,
+                    exit_reserve=exit_reserve, before_dig=before_dig, ore_preserved=ore_preserved,
+                    known_air=known_air, before_action=before_action, initial_observed=observed,
+                )
+            except MineStepUnsafe as exc:
+                if exc.stage == "move" or _cell(_safe_status(ex, state, "overworld")["pos"]) != origin:
+                    raise
+                continue
+            if step is not None:
+                if step is not False:
+                    if "water" in plugged:
+                        card_hit("C-796", "下探遇水用方块堵住后续挖")
+                    if "lava" in plugged:
+                        card_hit("C-796", "下探遇岩浆盖块后续挖")
+                    if not fluid_recovery and issue.repairs:
                         card_hit("C-775", "下探遇洞补块后确认落脚")
-                    return step
+                return step
         if recover_water and not enclosed and any(
             (x + dx, z + dz) not in visited_columns
             and column_has_water(ex, [x + dx, y - 1, z + dz])
@@ -2531,7 +2567,7 @@ class MineDiamond(Skill):
         ):
             picks = yield from _terrain_picks(ex, state, (), path=path, water_detour=True)
             recovered, new_heading = yield from plug_or_detour_water(
-                ex, state, origin, heading, allowed_picks=picks, visited=visited_columns,
+                ex, state, origin, heading, allowed_picks=picks, visited=visited_columns, plug=False,
             )
             if recovered:
                 cur_st = _safe_status(ex, state, "overworld")

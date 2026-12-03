@@ -28,8 +28,6 @@ _FLUID = {"water", "flowing_water", "lava", "flowing_lava", "bubble_column",
           "seagrass", "tall_seagrass", "kelp", "kelp_plant"}
 _FACES = ((1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0, -1))
 _PATCH_AIR = AIR - {"void_air"}
-_PATCH_FLUID = {"water", "flowing_water", "lava", "flowing_lava"}
-_PATCH_TARGETS = _PATCH_AIR | _PATCH_FLUID
 _PATCH_BLOCKS = ("cobblestone", "cobbled_deepslate", *(
     name for name in PLACEABLE_BLOCKS if name in SOLID_SUPPORT and name not in {"cobblestone", "cobbled_deepslate"}
 ))
@@ -288,10 +286,7 @@ def _descent_obstruction(read, landing: Cell, cuts, protected, *, repair, known_
         raw = bare(block.get("name"))
         name = _dry_name(block)
         if name in ("", "void_air") or matches_fluid(block):
-            if not repair or raw not in _PATCH_FLUID or cell in protected or cell in known_air:
-                return _DescentRejection("face_fluid" if raw and raw != "void_air" else "unobserved")
-            reason = "face_fluid"
-            holes.append(cell)
+            return _DescentRejection("face_fluid" if raw and raw != "void_air" else "unobserved")
         elif (repair and cell not in known_air and cell not in protected
               and (name == "cave_air" or (name == "air" and ceiling in SOLID_SUPPORT))
               # An intact wall cannot be plugged from this tread; preserve the ordinary
@@ -324,7 +319,7 @@ def _patch_descent_faces(ex, state, origin: Cell, landing: Cell, repairs: tuple[
                 or not can_reach_block(ex, status, cell, reach=DIG_EYE_REACH, reject_waterlogged=True)):
             return False
         block = mining_block(ex, cell, force=True)
-        if bare(block.get("name")) not in _PATCH_TARGETS:
+        if bare(block.get("name")) not in _PATCH_AIR:
             return False
         item = next((name for name in _PATCH_BLOCKS if state.count(name) > 0), None)
         if item is None:
